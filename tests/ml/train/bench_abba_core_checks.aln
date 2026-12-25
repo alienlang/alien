@@ -1,0 +1,430 @@
+;;; tests/ml/train/bench_abba_core_checks.aln -- Pure checks of bench/ml/train/bench_abba_core.aln: settings, GPU tables,
+;;; child arguments, hostile child output, statistics and file size limits. Expected numbers come from the former Python
+;;; benchmark, gpu_specs.py, Python's statistics module and an independent SplitMix64.
+(module bench_abba_core_checks
+  (export core-checks)
+  (import bench_abba_core :as core)
+  (import result :as res)
+
+  (type StrList (list str))
+  (type F64List (list f64))
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_abba_core: " label))))
+
+  ;; ---- Settings ----
+
+  ;; Required options, which every valid command line has.
+  (def- basics () -> StrList
+    (list "--alien-bin" "a" "--py-bin=p" "--pt-script" "s" "--out" "o"))
+
+  ;; Require that additional options are refused with a message.
+  (def- refuses ((more StrList) (msg str)) -> bool
+    (match (core/parse-args (append (basics) more))
+      ((core/Bad found) (require (equal found msg) (cat (string-join more " ") ": " found)))
+      (_ (require nil (cat "accepted " (string-join more " "))))))
+
+  ;; Require one message for each value of an option.
+  (def- refuses-values ((option str) (values StrList) (msg str)) -> bool
+    (or (null values)
+        (and (refuses (list (cat option "=" (car values))) msg) (refuses-values option (cdr values) msg))))
+
+  ;; Settings of a valid command line.
+  (def- plan-of ((args StrList)) -> core/Plan
+    (match (core/parse-args args)
+      ((core/Settings p) p)
+      ((core/Bad msg) (error (cat "bench_abba_core: refused " (string-join args " ") ": " msg)))
+      (_ (error "bench_abba_core: unexpected help"))))
+
+  ;; Names of workloads.
+  (def- names ((ws (list core/Workload)) (acc StrList)) -> StrList
+    (if (null ws) (reverse acc) (names (cdr ws) (cons (core/workload-name (car ws)) acc))))
+
+  ;; Defaults, all options together, and paths that look like options.
+  (def- check-plans () -> bool
+    (let ((d (plan-of (basics)))
+          (p (plan-of (list "--out=-o=1" "--alien-bin=-a" "--py-bin=-p" "--pt-script=-s" "--workloads" " W4_8B_grpo,,W1_1B_full " "--blocks" "2147483647"
+                            "--warmup=0" "--steps=1" "--compile-mode" "eager" "--fp8" "1" "--peak-tflops=1.5e2"))))
+      (require (and (equal (names (core/plan-workloads d) nil) (list "W1_1B_none" "W2_3B_full" "W3_8B_lora" "W4_8B_grpo"))
+                    (fx= (core/plan-blocks d) 5) (fx= (core/plan-warmup d) 10) (fx= (core/plan-steps d) 30)
+                    (equal (core/plan-mode d) "default") (not (core/plan-fp8 d)) (null (core/plan-peak d)) (equal (core/plan-alien d) "a"))
+               "defaults")
+      (require (and (equal (names (core/plan-workloads p) nil) (list "W4_8B_grpo" "W1_1B_full")) (fx= (core/plan-blocks p) 2147483647)
+                    (fx= (core/plan-warmup p) 0) (fx= (core/plan-steps p) 1) (equal (core/plan-mode p) "eager") (core/plan-fp8 p)
+                    (equal (core/plan-peak p) 150.0) (equal (core/plan-out p) "-o=1") (equal (core/plan-alien p) "./-a")
+                    (equal (core/plan-python p) "./-p") (equal (core/plan-script p) "./-s"))
+               "all options")))
+
+  ;; Malformed command lines. An error wins over help.
+  (def- check-refusals () -> bool
+    (let ((count " must be an integer from "))
+      (refuses (list "--bogus") "unknown argument \"--bogus\"")
+      (refuses (list "x") "unknown argument \"x\"")
+      (refuses (list "--help=1") "unknown argument \"--help=1\"")
+      (refuses (list "--help" "--block" "5") "unknown argument \"--block\"")
+      (refuses (list "--out" "x") "repeated option --out")
+      (refuses (list "--blocks") "missing value of --blocks")
+      (refuses (list "--blocks" "-1") "missing value of --blocks")
+      (refuses (list "--blocks" "--steps" "5") "missing value of --blocks")
+      (refuses (list "--blocks=") "missing value of --blocks")
+      (refuses-values "--blocks" (list "0" "-1" "+1" "1.0" " 1" "1 " "2147483648" "99999999999999999999999" "x") (cat "--blocks" count "1 to 2147483647"))
+      (refuses-values "--warmup" (list "-1" "2147483648" "1e1") (cat "--warmup" count "0 to 2147483647"))
+      (refuses-values "--steps" (list "0" "2147483648") (cat "--steps" count "1 to 2147483647"))
+      (refuses-values "--fp8" (list "2" "true" "00") "--fp8 must be 0 or 1")
+      (refuses-values "--compile-mode" (list "Eager") "invalid --compile-mode \"Eager\"")
+      (refuses-values "--peak-tflops" (list "0" "0.5" "-1" "nan" "inf" "1000000000001" "1e13" "1e999" "0x10" " 5" "5 " "5,5" "true") "--peak-tflops must be a number from 1 to 1e12")
+      (refuses-values "--workloads" (list "," " , ") "--workloads names no workload")
+      (refuses (list "--workloads" "W1_1B_none,W9") "unknown workload \"W9\"")
+      (refuses (list "--workloads" "W1_1B_none,W1_1B_none") "repeated workload W1_1B_none")
+      (require (match (core/parse-args (list "--alien-bin" "a" "--py-bin" "p" "--pt-script" "s"))
+                 ((core/Bad msg) (equal msg "missing required option --out")) (_ nil)) "missing --out")
+      (require (match (core/parse-args (list "-h")) ((core/Help) t) (_ nil)) "-h")
+      (require (match (core/parse-args (append (basics) (list "--help"))) ((core/Help) t) (_ nil)) "--help")))
+
+  ;; ---- Workloads and GPUs ----
+
+  ;; Known workload.
+  (def- workload ((name str)) -> core/Workload
+    (let ((w (core/workload-named name))) (if (null w) (error (cat "bench_abba_core: no workload " name)) w)))
+
+  ;; FLOPs of a step and utilization of 312 TFLOPS at 354.115 ms, as bench_pytorch_ref.py computes them.
+  (def- check-flops () -> bool
+    (let ((row (lambda ((name str) (flops f64) (mfu f64)) -> bool
+                 (require (and (f64= (core/useful-flops (workload name)) flops) (f64= (core/mfu-pct (workload name) 354.115 312.0) mfu)) name))))
+      (row "W1_1B_none" 64039572996096.0 57.96)
+      (row "W1_1B_full" 64039572996096.0 57.96)
+      (row "W2_3B_full" 83283677282304.0 75.38)
+      (row "W3_8B_lora" 261174813786112.0 236.39)
+      (row "W4_8B_grpo" 750674383994880.0 679.44)
+      (require (null (core/workload-named "w1_1b_none")) "unknown workload")))
+
+  ;; Peaks of a GPU by name with an unknown architecture.
+  (def- check-peak ((bf16 (? f64)) (fp8 (? f64)) (gpus StrList)) -> bool
+    (or (null gpus)
+        (and (require (and (equal (core/bf16-peak (car gpus)) bf16) (equal (core/fp8-peak (car gpus) "unknown" bf16) fp8))
+                      (cat "peaks of " (car gpus)))
+             (check-peak bf16 fp8 (cdr gpus)))))
+
+  ;; The lookup table and the fallbacks of gpu_specs.py.
+  (def- check-gpus () -> bool
+    (let ((arch (lambda ((capability str) (expected str)) -> bool (require (equal (core/sm-arch capability) expected) (cat "capability " capability)))))
+      (check-peak 312.0 nil (list "NVIDIA A100-SXM4-80GB" "NVIDIA PG509-210" "a100"))
+      (check-peak 756.5 1513.0 (list "NVIDIA H100 PCIe"))
+      (check-peak 835.5 1671.0 (list "NVIDIA H100 NVL"))
+      (check-peak 989.4 1978.8 (list "NVIDIA H100 80GB HBM3" "H800" "NVIDIA H200" "GH200 480GB"))
+      (check-peak 2250.0 4500.0 (list "NVIDIA B200"))
+      (check-peak 2500.0 5000.0 (list "NVIDIA GB200"))
+      (check-peak nil nil (list "" "unknown" "NVIDIA V100" "A30" "A100 MIG 1g.10gb" "NVIDIA H100 mig"))
+      (require (and (equal (core/fp8-peak "x" "sm_90a" 500.25) 1000.5) (null (core/fp8-peak "x" "sm_80" 500.25))
+                    (null (core/fp8-peak "H100 MIG" "sm_91" 500.0)) (null (core/fp8-peak "H100" "sm_90a" nil))) "FP8 peak by architecture")
+      (arch "9.0" "sm_90a") (arch "10.0" "sm_100a") (arch "8.0" "sm_80") (arch "12.1" "sm_121")
+      (arch "" "unknown") (arch "9" "unknown") (arch "x.0" "unknown") (arch "9.0.1" "unknown") (arch "9." "unknown") (arch "-1.0" "unknown")))
+
+  ;; Which GPU CUDA_VISIBLE_DEVICES selects: a UUID, "only" for the single GPU of the host, or "none".
+  (def- selected ((visible (? str))) -> str
+    (match (core/selector-of visible) ((core/Uuid uuid) uuid) ((core/OnlyGpu) "only") ((core/NoGpu) "none")))
+
+  ;; One complete telemetry line.
+  (def- smi-line () -> str
+    "GPU-aa, NVIDIA PG509-210, 8.0, 580.126.09, 330.00, 54.44, 32, 210, 1512, 81920\n")
+
+  ;; Selection of the GPU, incomplete telemetry, and a GPU without any.
+  (def- check-smi () -> bool
+    (let ((bad (lambda ((line str)) -> bool (require (null (core/parse-smi line)) (cat "accepted telemetry " line)))))
+      (require (and (equal (selected nil) "only") (equal (selected " 0 ,1") "only") (equal (selected "") "none") (equal (selected "1,0") "none")
+                    (equal (selected "GPU-aa,GPU-bb") "GPU-aa") (equal (selected " mig-cc") "mig-cc") (equal (selected "-1") "none")) "CUDA_VISIBLE_DEVICES")
+      (require (and (equal (core/only-uuid "GPU-aa\r\n") "GPU-aa") (null (core/only-uuid "GPU-aa\nGPU-bb\n")) (null (core/only-uuid "\n"))
+                    (null (core/only-uuid "-L"))) "only UUID")
+      (bad "") (bad "GPU-aa, x, 8.0, 580, 330, 54, 32, 210, 1512") (bad "GPU-aa, x, 8.0, 580, 330, [N/A], 32, 210, 1512, 81920")
+      (bad "GPU-aa, x, 8.0, 580, 330, nan, 32, 210, 1512, 81920") (bad "GPU-aa, x, 8.0, 580, 330, 1e999, 32, 210, 1512, 81920")
+      (require (equal (core/gpu-json (core/gpu-of (core/parse-smi (smi-line)) nil))
+                      (cat "{\"gpu_name\":\"NVIDIA PG509-210\",\"gpu_uuid\":\"GPU-aa\",\"sm_arch\":\"sm_80\",\"compute_cap\":\"8.0\",\"total_vram_gib\":80.0,"
+                           "\"peak_bf16_tflops\":312.0,\"peak_fp8_tflops\":null,\"driver\":\"580.126.09\",\"power_limit_w\":330.0,\"power_draw_w\":54.44,"
+                           "\"temp_c\":32.0,\"sm_mhz\":210.0,\"mem_mhz\":1512.0}")) "telemetry")
+      (require (equal (core/gpu-json (core/gpu-of nil 500.0))
+                      (cat "{\"gpu_name\":\"unknown\",\"gpu_uuid\":\"unknown\",\"sm_arch\":\"unknown\",\"compute_cap\":\"unknown\",\"total_vram_gib\":null,"
+                           "\"peak_bf16_tflops\":500.0,\"peak_fp8_tflops\":null,\"telemetry_status\":\"nvidia_smi_unavailable_or_unmapped\"}")) "no telemetry")
+      (require (null (core/gpu-bf16 (core/gpu-of nil nil))) "unknown peak")))
+
+  ;; ---- Children ----
+
+  ;; Arguments of both arms, the clock and the schedule.
+  (def- check-children () -> bool
+    (let ((p (plan-of (append (basics) (list "--fp8" "1" "--warmup" "3" "--steps" "7")))) (w (workload "W4_8B_grpo")))
+      (require (equal (string-join (core/alien-argv p "bin" w) " ")
+                      (cat "bin --workload W4_8B_grpo --preset 3 --mode 2 --batch 32 --seq-len 512 --grad-accum 1 --lora-r 16 --ckpt-mode 1 "
+                           "--graph 1 --deterministic 0 --fp8 1 --warmup 3 --steps 7")) "Alien arguments")
+      (require (equal (string-join (core/pytorch-argv p "py" w nil 5 989.4 "1.000002") " ")
+                      (cat "py s --workload W4_8B_grpo --compile-mode default --chunked 0 --pure-bf16 0 --fp8 1 --warmup 3 --steps 5 "
+                           "--t0-monotonic 1.000002 --peak-tflops 989.4")) "PyTorch arguments")
+      (require (and (equal (core/monotonic-text 12000034999) "12.000034") (equal (core/monotonic-text 999999999) "0.999999")) "clock")
+      (require (and (equal (core/block-order 0) "ABBA") (equal (core/block-order 1) "BAAB") (equal (core/block-order 4) "ABBA")) "schedule")
+      (require (and (core/warmup-retry-p "[ERR] warmup_unstable\n" "") (core/warmup-retry-p "" "warmup_unstable") (not (core/warmup-retry-p "x" ""))) "retry")
+      (require (equal (core/excerpt " a\tb\nc\r\n") "a b c") "excerpt")))
+
+  ;; Alien result with one more member, which can be empty.
+  (def- alien-line ((more str)) -> str
+    (cat "{\"workload\":\"W1_1B_none\",\"tok_per_s\":1000,\"cold_start_s\":1.5,\"host_submit_us\":2,\"slab_gib\":3,\"driver_delta_gib\":4" more "}"))
+
+  ;; PyTorch result of an FP8 run with 64 converted layers and one more member.
+  (def- torch-line ((more str)) -> str
+    (cat "{\"workload\":\"W1_1B_none\",\"tok_per_s\":1000,\"step_ms\":10,\"cold_start_s\":1.5,\"host_submit_us\":2,\"mfu_pct\":3,\"mfu_bf16_equiv_pct\":4,"
+         "\"alloc_gib\":5,\"reserved_gib\":6" more "}"))
+
+  ;; Settings of an FP8 benchmark.
+  (def- fp8-plan () -> core/Plan
+    (plan-of (append (basics) (list "--fp8" "1"))))
+
+  ;; Error for the output of an Alien run, or "".
+  (def- alien-error ((out str)) -> str
+    (match (core/parse-alien (plan-of (basics)) (workload "W1_1B_none") 312.0 0.0 0 out) ((res/Ok _) "") ((res/Err e) e)))
+
+  ;; Error for the output of a PyTorch run, or "".
+  (def- torch-error ((out str)) -> str
+    (match (core/parse-pytorch (fp8-plan) (workload "W1_1B_none") 5 0 out) ((res/Ok _) "") ((res/Err e) e)))
+
+  ;; Checked PyTorch run.
+  (def- torch-run ((more str)) -> core/Run
+    (match (core/parse-pytorch (fp8-plan) (workload "W1_1B_none") 5 1 (torch-line more)) ((res/Ok r) r) ((res/Err e) (error e))))
+
+  ;; An integer of 351 digits, which JSON allows but binary64 does not.
+  (def- huge ((n i64) (acc StrList)) -> str
+    (if (fx= n 0) (cat "1" (string-join acc "")) (huge (fx- n 1) (cons "0000000000" acc))))
+
+  ;; Require an error for every step_ms that is no usable number.
+  (def- bad-steps ((values StrList) (msg str)) -> bool
+    (or (null values)
+        (let ((found (alien-error (alien-line (cat ",\"step_ms\":" (car values))))))
+          (and (require (string-eq-at found 0 msg) (cat "step_ms " (car values) ": " found)) (bad-steps (cdr values) msg)))))
+
+  ;; Malformed, incomplete and hostile output of both arms.
+  (def- check-output () -> bool
+    (let ((big (huge 35 nil)) (ok (alien-line ",\"step_ms\":2.5")))
+      (let ((alien (lambda ((out str) (msg str)) -> bool (require (string-eq-at (alien-error out) 0 msg) (cat out ": " (alien-error out)))))
+            (torch (lambda ((more str) (msg str)) -> bool
+                     (require (equal (torch-error (torch-line more)) msg) (cat more ": " (torch-error (torch-line more)))))))
+        (require (and (equal (alien-error ok) "") (equal (alien-error (cat "{bad\nnoise\n" ok "\r\nmore {noise}\n\n")) "") (equal (alien-error ok) "")) "result line")
+        (alien "" "printed no JSON line")
+        (alien (cat " " ok) "printed no JSON line")
+        (alien (cat ok "\n{\n") "printed invalid JSON: ")
+        (alien (cat ok ok) "printed invalid JSON: ")
+        (alien (alien-line ",\"step_ms\":1,\"step_ms\":1") "printed invalid JSON: ")
+        (alien (alien-line (cat ",\"step_ms\":1,\"x\":[{\"y\":" big "}]")) "printed an integer outside the binary64 range")
+        (alien (alien-line (cat ",\"step_ms\":1,\"x\":-" big)) "printed an integer outside the binary64 range")
+        (alien "{\"workload\":\"W1_1B_full\"}" "printed no result for this workload")
+        (alien "{\"workload\":1}" "printed no result for this workload")
+        (alien "{}" "printed no result for this workload")
+        (alien (alien-line "") "printed a missing or invalid step_ms")
+        (bad-steps (list "NaN" "Infinity" "-Infinity" "1e999" "-1e999" "01" "+1") "printed invalid JSON: ")
+        (bad-steps (list "null" "true" "false" "\"1\"" "[]" "{}" "-1" "0" "0.0009" "1000000000001" "1e300") "printed a missing or invalid step_ms")
+        (alien (alien-line ",\"step_ms\":1,\"committed_steps\":-1") "printed an invalid committed_steps")
+        (alien (alien-line ",\"step_ms\":1,\"committed_steps\":1.0") "printed an invalid committed_steps")
+        (alien (alien-line ",\"step_ms\":1,\"found_nonfinite\":null") "printed an invalid committed_steps")
+        (torch "" "")
+        (torch ",\"nvml_source\":\"nvidia_smi\"" "printed a missing or invalid nvml_peak_gib")
+        (torch ",\"nvml_source\":\"nvidia_smi\",\"nvml_peak_gib\":7" "")
+        (torch ",\"nvml_source\":\"torch_reserved_fallback\",\"nvml_peak_gib\":null" "")
+        (torch ",\"nvml_source\":null" "printed an invalid nvml_source")
+        (torch ",\"compile_scope\":1" "printed an invalid compile_scope")
+        (torch ",\"torchao_version\":1" "printed an invalid torchao_version")
+        (torch ",\"fp8_recipe\":[]" "printed an invalid fp8_recipe"))))
+
+  ;; torchao metadata of FP8 runs: every run needs it, and all runs must agree except for the number of layers.
+  (def- check-recipes () -> bool
+    (let* ((meta (lambda ((version str) (recipe str)) -> str (cat ",\"torchao_version\":" version ",\"fp8_recipe\":" recipe)))
+           (good (torch-run (meta "\"0.1\"" "{\"recipe\":\"tensorwise\",\"x\":1,\"converted_linears\":64}")))
+           (fault (lambda ((version str) (recipe str) (msg str)) -> bool
+                    (require (equal (core/recipe-error (fp8-plan) (core/run-signature good) (list good (torch-run (meta version recipe)))) msg) msg))))
+      (require (null (core/recipe-error (fp8-plan) (core/run-signature good) (list good good))) "equal recipes")
+      (require (null (core/recipe-error (plan-of (basics)) "" (list (torch-run "")))) "BF16 needs no recipe")
+      (fault "null" "null" "has no torchao_version")
+      (fault "\" \"" "{}" "has no torchao_version")
+      (fault "\"0.1\"" "null" "has no tensorwise fp8_recipe")
+      (fault "\"0.1\"" "{\"recipe\":\"rowwise\",\"converted_linears\":64}" "has no tensorwise fp8_recipe")
+      (fault "\"0.1\"" "{\"recipe\":\"tensorwise\",\"converted_linears\":63}" "does not have 64 converted_linears")
+      (fault "\"0.2\"" "{\"recipe\":\"tensorwise\",\"x\":1,\"converted_linears\":64}" "has other torchao FP8 metadata than the first run")
+      (fault "\"0.1\"" "{\"recipe\":\"tensorwise\",\"x\":2,\"converted_linears\":64}" "has other torchao FP8 metadata than the first run")
+      (require (fx>= (string-find (core/run-json good) "\"warmup_retries\":1" 0) 0) "retry count")))
+
+  ;; ---- Statistics ----
+
+  ;; First n values of a sequence below span. It has ties when n is larger.
+  (def- sequence ((n i64) (span i64) (acc F64List)) -> F64List
+    (if (fx= n 0) acc (sequence (fx- n 1) span (cons (f64 (fxmod (fx* n 7919) span)) acc))))
+
+  ;; Numbers less than x and equal to x.
+  (def- ranks ((xs F64List) (x f64) (less i64) (equals i64)) -> (pair i64 i64)
+    (cond ((null xs) (cons less equals))
+          ((f64< (car xs) x) (ranks (cdr xs) x (fx+ less 1) equals))
+          (t (ranks (cdr xs) x less (if (f64= (car xs) x) (fx+ equals 1) equals)))))
+
+  ;; Require that every selected number has its rank.
+  (def- check-ranks ((xs F64List) (k i64)) -> bool
+    (or (fx= k (length xs))
+        (let ((r (ranks xs (core/select xs k) 0 0)))
+          (and (require (and (fx<= (car r) k) (fx< k (fx+ (car r) (cdr r)))) (cat "rank " (str k) " of " (str (length xs)))) (check-ranks xs (fx+ k 1))))))
+
+  ;; Check all ranks of lists of 1 to n numbers.
+  (def- check-lengths ((n i64)) -> bool
+    (or (fx= n 0) (and (check-ranks (sequence n 101 nil) 0) (check-ranks (sequence n 3 nil) 0) (check-lengths (fx- n 1)))))
+
+  ;; Ascending list (0.0 1.0 ... (n-1).0) built tail-recursively.
+  (def- ascending ((n i64) (acc F64List)) -> F64List
+    (if (fx= n 0) acc (ascending (fx- n 1) (cons (f64 (fx- n 1)) acc))))
+
+  ;; Selection, quartiles, rounding and seeded intervals.
+  (def- check-statistics () -> bool
+    (let ((xs (sequence 20 101 nil)) (many (sequence 99990 99991 nil)) (sorted40k (ascending 40000 nil))
+          (text (lambda ((x f64) (places i64) (expected str)) -> bool (require (equal (core/fixed x places) expected) (cat "fixed " expected))))
+          (quartiles (lambda ((ys F64List) (a f64) (b f64)) -> bool
+                       (require (and (f64= (core/quartile ys 1) a) (f64= (core/quartile ys 3) b)) (cat "quartiles " (str a))))))
+      (check-lengths 40)
+      (require (and (f64= (core/median many) 49995.5) (f64= (core/select many 12345) 12346.0)) "permutation of 1 to 99990")
+      (require (and (f64= (core/select sorted40k 0) 0.0) (f64= (core/select sorted40k 20000) 20000.0)
+                    (f64= (core/select sorted40k 39999) 39999.0)) "40000 sorted elements")
+      (require (and (f64= (core/median (list 3.0)) 3.0) (f64= (core/median (list 3.0 1.0 2.0)) 2.0) (f64= (core/median (list 4.0 1.0 3.0 2.0)) 2.5)) "medians")
+      (quartiles (list 3.0 1.0 2.0 10.0) 1.25 8.25)
+      (quartiles (list 3.0 1.0 2.0 10.0 4.5) 1.5 7.25)
+      (quartiles (list 3.0 1.0 2.0 10.0 4.5 7.25) 1.75 7.9375)
+      (text 2.675 2 "2.67") (text 0.125 2 "0.12") (text 0.375 2 "0.38") (text 1.0005 3 "1.000") (text 999.9996 3 "1000.000") (text 0.00005 4 "0.0001")
+      (text 1000000000000000.0 1 "1000000000000000.0") (text 5.0e-324 3 "0.000") (text (f64- 0.0 0.0) 1 "0.0") (text 0.05 1 "0.1")
+      (require (and (f64= (core/round-to 2.675 2) 2.67) (f64= (core/round-to 123456789012.3456 3) 123456789012.346)) "round-to")
+      (require (equal (core/bootstrap-ci nil) (cons 0.0 0.0)) "interval of 0")
+      (require (equal (core/bootstrap-ci (list 2.12345)) (cons 2.12345 2.12345)) "interval of 1 unrounded")
+      (require (equal (core/bootstrap-ci (list 1.0 2.0 4.0 8.0 16.0)) (cons 1.0 16.0)) "interval of 5")
+      (require (equal (core/bootstrap-ci xs) (cons 26.5 67.5)) "interval of 20 distinct numbers")
+      (require (equal (core/bootstrap-ci (list 0.0 1.0 4.0 9.0 16.0 25.0 36.0 12.0 27.0 7.0 26.0 10.0 33.0 21.0 11.0 3.0 34.0 30.0 28.0 28.0)) (cons 9.5 27.5))
+               "interval of 20")
+      ;; Here the neighbors of ranks 50 and 1950 among the 2000 medians differ, so the exact ranks matter.
+      (require (equal (core/bootstrap-ci (sequence 20 997 nil)) (cons 341.5 811.5)) "interval with a smaller rank 1949")
+      (require (equal (core/bootstrap-ci (sequence 20 983 nil)) (cons 192.5 632.5)) "interval with a smaller rank 49")
+      (require (equal (core/bootstrap-ci (sequence 20 827 nil)) (cons 250.0 562.5)) "interval with a larger rank 51")
+      (require (equal (core/bootstrap-ci (sequence 20 150 nil)) (cons 49.5 111.5)) "interval with a larger rank 1951")
+      (require (equal (core/bootstrap-ci (list 2.5)) (cons 2.5 2.5)) "interval of 1")
+      ;; The largest ratio of two accepted measurements still rounds.
+      (require (f64= (core/round-to (f64/ 1000000000000.0 0.001) 4) 1000000000000000.0) "largest ratio")))
+
+  ;; ---- File size limits and /proc parsers ----
+
+  ;; Soft limit in the layout of /proc/self/limits, fdinfo offsets/flags, and /proc/<pid>/stat parsing.
+  (def- check-limits () -> bool
+    (let* ((lim-doc (lambda ((soft str)) -> str (cat "Max cpu time  1  2  seconds\nMax file size             " soft "      unlimited    bytes\n")))
+           (admits (lambda ((soft str) (size i64) (expected bool)) -> bool
+                     (require (equal (core/limit-admits (funcall lim-doc soft) size) expected) (cat "limit " soft))))
+           (fd-ok (lambda ((soft str) (info str) (fsize int) (n i64) (expected bool) (label str)) -> bool
+                    (require (equal (core/fd-limit-admits (funcall lim-doc soft) info fsize n) expected) label)))
+           (st1 (core/proc-stat-fields "1234 (weird ) name) S 100 200 300 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n")))
+      (admits "unlimited" 1000000 t) (admits "0" 0 t) (admits "0" 1 nil) (admits "16" 17 nil) (admits "17" 17 t)
+      (admits "00000000000000000017" 17 t) (admits "000000000000000000017" 17 nil)
+      (admits "9223372036854775807" 17 t) (admits "9223372036854775808" 17 nil) (admits "18446744073709551614" 17 nil) (admits "x" 1 nil)
+      (require (not (core/limit-admits "" 0)) "no limits")
+      ;; Sol M1: strict complete "\n"-terminated column-0 /proc/self/limits parsing.
+      (require (core/limit-admits "Max file size\tunlimited\tunlimited\tbytes\n" 100) "limit tab-separated unlimited")
+      (require (core/limit-admits "Max file size\t100\tunlimited\tbytes\n" 100) "limit tab-separated finite")
+      (require (core/limit-unlimited-p "Max file size\tunlimited\tunlimited\tbytes\n") "limit-unlimited-p tab")
+      (require (not (core/limit-admits "Max file sizeunlimited      unlimited    bytes\n" 0)) "limit no hspace after label")
+      (require (not (core/limit-unlimited-p "Max file sizeunlimited      unlimited    bytes\n")) "limit-unlimited-p no hspace")
+      (require (not (core/limit-admits "Max file size             unlimited      unlimited    bytes" 0)) "limit truncated unlimited no nl")
+      (require (not (core/limit-unlimited-p "Max file size             unlimited      unlimited    bytes")) "limit-unlimited-p truncated no nl")
+      (require (not (core/limit-admits "Max file size             100      unlimited    bytes" 10)) "limit truncated finite no nl")
+      (require (not (core/limit-admits "Max file size             100\n" 10)) "limit missing trailing hspace")
+      (require (not (core/limit-admits "Max file size             unlimited\n" 10)) "limit unlimited missing trailing hspace")
+      (require (not (core/limit-admits " Max file size             unlimited      unlimited    bytes\n" 0)) "limit leading space non-col0")
+      (require (not (core/limit-unlimited-p " Max file size             unlimited      unlimited    bytes\n")) "limit-unlimited-p leading space")
+      (require (not (core/limit-admits "foo Max file size          unlimited      unlimited    bytes\n" 0)) "limit mid-line non-col0")
+      (require (not (core/limit-admits "Max file size             100      unlimited    bytes\nMax file size             200      unlimited    bytes\n" 50)) "limit duplicate row")
+      (require (not (core/limit-unlimited-p "Max file size             unlimited      unlimited    bytes\nMax file size             unlimited      unlimited    bytes\n")) "limit-unlimited-p duplicate row")
+      ;; R4 Neon M1 + Sol M1 + Opus L1/L2: full /proc/self/limits row validation (hard limit, units, CR, pair consistency, trailing truncation).
+      (require (core/limit-admits "Max file size             4096                 8192                 bytes     \n" 4096) "limit finite soft < hard")
+      (require (not (core/limit-admits "Max file size             4096                 8192                 bytes     \n" 4097)) "limit finite soft < hard exceeds")
+      (require (core/limit-admits "Max file size 4096 4096 bytes\n" 4096) "limit finite soft == hard")
+      (require (core/limit-admits "Max file size 0 0 bytes\t \n" 0) "limit zero soft == hard trailing hspace")
+      (require (core/limit-admits "Max file size 9223372036854775807 9223372036854775807 bytes\n" 17) "limit INT64_MAX soft == hard")
+      (require (not (core/limit-admits "Max file size 100 garbage\n" 10)) "limit 100 garbage")
+      (require (not (core/limit-admits "Max file size 4096 garbage\n" 10)) "limit 4096 garbage")
+      (require (not (core/limit-admits "Max file size 4096 garbage bytes\n" 10)) "limit 4096 garbage bytes")
+      (require (not (core/limit-admits "Max file size 4096 8192 bytes extra\n" 10)) "limit trailing extra token")
+      (require (not (core/limit-admits "Max file size unlimited \n" 0)) "limit unlimited missing hard and units")
+      (require (not (core/limit-unlimited-p "Max file size unlimited \n")) "limit-unlimited-p missing hard and units")
+      (require (not (core/limit-admits "Max file size unlimited unlimited \n" 0)) "limit missing units")
+      (require (not (core/limit-unlimited-p "Max file size unlimited unlimited \n")) "limit-unlimited-p missing units")
+      (require (not (core/limit-admits "Max file size unlimited 10 bytes\n" 0)) "limit impossible unlimited soft with finite hard")
+      (require (not (core/limit-unlimited-p "Max file size unlimited 10 bytes\n")) "limit-unlimited-p impossible unlimited soft with finite hard")
+      (require (not (core/limit-admits "Max file size 4096 10 bytes\n" 1)) "limit impossible soft > hard")
+      ;; R5 Sol M2 + L1: unsigned 64-bit Linux rlim_t hard limit up to 2^64 - 2 (rejecting >= 2^64 - 1) and indented duplicates.
+      (require (core/limit-admits "Max file size 4096 9223372036854775808 bytes\n" 4096) "limit hard == 2^63 admits soft")
+      (require (not (core/limit-admits "Max file size 4096 9223372036854775808 bytes\n" 4097)) "limit hard == 2^63 rejects > soft")
+      (require (core/limit-admits "Max file size 4096 18446744073709551614 bytes\n" 4096) "limit hard == 2^64-2 admits soft")
+      (require (not (core/limit-admits "Max file size 4096 18446744073709551614 bytes\n" 4097)) "limit hard == 2^64-2 rejects > soft")
+      (require (core/limit-admits "Max file size 9223372036854775807 18446744073709551614 bytes\n" 17) "limit INT64_MAX soft with 2^64-2 hard")
+      (require (core/limit-admits "Max file size 004096 4096 bytes\n" 4096) "limit leading-zero soft == hard")
+      (require (not (core/limit-admits "Max file size 004097 4096 bytes\n" 1)) "limit leading-zero soft > hard")
+      (require (not (core/limit-admits "Max file size 4096 18446744073709551615 bytes\n" 1)) "limit hard == 2^64-1 rejected")
+      (require (not (core/limit-admits "Max file size 4096 18446744073709551616 bytes\n" 1)) "limit hard == 2^64 rejected")
+      (require (not (core/limit-admits "Max file size 18446744073709551615 unlimited bytes\n" 1)) "limit soft == 2^64-1 rejected")
+      (require (not (core/limit-admits "Max file size 9223372036854775808 9223372036854775807 bytes\n" 1)) "limit u64 soft > hard")
+      (require (not (core/limit-admits "Max file size 18446744073709551614 9223372036854775808 bytes\n" 1)) "limit 20-digit soft > 19-digit hard")
+      (require (not (core/limit-admits "Max file size 9223372036854775808 18446744073709551614 bytes\n" 1)) "limit soft > INT64_MAX admits nothing")
+      (require (not (core/limit-admits "Max file size unlimited 9223372036854775808 bytes\n" 0)) "limit unlimited soft with finite u64 hard")
+      (require (not (core/limit-unlimited-p "Max file size unlimited 18446744073709551614 bytes\n")) "limit-unlimited-p unlimited soft with finite u64 hard")
+      (require (not (core/limit-admits "Max file size unlimited unlimited bytes\n  Max file size 10000 1 bytes\n" 0)) "limit indented duplicate after valid")
+      (require (not (core/limit-unlimited-p "Max file size unlimited unlimited bytes\n  Max file size 10000 1 bytes\n")) "limit-unlimited-p indented duplicate after valid")
+      (require (not (core/limit-admits "Max file size 4096 unlimited bytes\n\tMax file size 10000 1 bytes\n" 10)) "limit tab-indented duplicate after valid")
+      (require (not (core/limit-admits "  Max file size 10000 1 bytes\nMax file size unlimited unlimited bytes\n" 0)) "limit indented duplicate before valid")
+      (require (not (core/limit-unlimited-p "\tMax file size unlimited unlimited bytes\nMax file size unlimited unlimited bytes\n")) "limit-unlimited-p tab-indented before valid")
+      (require (not (core/limit-admits "Max file size 4096 8192 seconds\n" 1)) "limit wrong units finite")
+      (require (not (core/limit-admits "Max file size unlimited unlimited seconds\n" 0)) "limit wrong units unlimited")
+      (require (not (core/limit-unlimited-p "Max file size unlimited unlimited seconds\n")) "limit-unlimited-p wrong units")
+      (require (not (core/limit-admits "Max file size unlimited unlimited bytes\r\n" 0)) "limit CRLF unlimited")
+      (require (not (core/limit-unlimited-p "Max file size unlimited unlimited bytes\r\n")) "limit-unlimited-p CRLF")
+      (require (not (core/limit-admits "Max file size unlimited unlimited bytes \r\n" 0)) "limit space CRLF unlimited")
+      (require (not (core/limit-admits "Max file size 4096 8192 bytes\r\n" 1)) "limit CRLF finite")
+      (require (not (core/limit-admits "Max file size 100 unlimited bytes\nMax file size 200 garbage\n" 10)) "limit duplicate row bad second")
+      (require (not (core/limit-admits "Max file size 200 garbage\nMax file size 100 unlimited bytes\n" 10)) "limit duplicate row bad first")
+      (require (not (core/limit-admits "Max file size unlimited unlimited bytes\nMax open files 1024" 0)) "limit valid row then truncated trailing line")
+      (require (not (core/limit-unlimited-p "Max file size unlimited unlimited bytes\nMax open files 1024")) "limit-unlimited-p valid row then truncated trailing line")
+      (require (not (core/limit-admits "Max file size 100 unlimited bytes\nMax open files 1024" 10)) "limit valid finite row then truncated trailing line")
+      (require (and (core/limit-unlimited-p (funcall lim-doc "unlimited")) (not (core/limit-unlimited-p (funcall lim-doc "100")))
+                    (not (core/limit-unlimited-p ""))) "limit-unlimited-p")
+      (fd-ok "unlimited" "pos:\t0\nflags:\t0100001\n" 0 1000 t "fd unlimited")
+      (fd-ok "10" "pos:\t0\nflags:\t0100001\n" 500 10 t "fd trunc exact fit")
+      (fd-ok "10" "pos:\t0\nflags:\t0100001\n" 500 11 nil "fd trunc exceeds")
+      (fd-ok "15" "pos:\t5\nflags:\t0100002\n" 500 10 t "fd rdwr at pos 5 exact fit")
+      (fd-ok "14" "pos:\t5\nflags:\t0100002\n" 500 10 nil "fd rdwr at pos 5 exceeds")
+      (fd-ok "15" "pos:\t0\nflags:\t0102001\n" 5 10 t "fd append uses st_size exact fit")
+      (fd-ok "14" "pos:\t0\nflags:\t0102001\n" 5 10 nil "fd append uses st_size exceeds")
+      (fd-ok "9223372036854775807" "pos:\t9223372036854775807\nflags:\t0100001\n" 0 1 nil "fd pos+len overflow INT64_MAX")
+      (fd-ok "9223372036854775808" "pos:\t0\nflags:\t0100001\n" 0 1 nil "fd limit > INT64_MAX")
+      (fd-ok "100" "flags:\t0100001\n" 0 1 nil "fd missing pos")
+      (fd-ok "100" "pos:\t0\n" 0 1 nil "fd missing flags")
+      (fd-ok "100" "pos:\t-1\nflags:\t0100001\n" 0 1 nil "fd negative pos")
+      (fd-ok "100" "pos:\t0\nflags:\t0108001\n" 0 1 nil "fd non-octal flags")
+      (fd-ok "100" "pos:\t0\nflags:\t0100001\n" -1 1 nil "fd negative file size")
+      ;; Sol M1: strict complete "\n"-terminated column-0 /proc/self/fdinfo/<fd> parsing.
+      (fd-ok "100" "pos:\t0\nflags:\t0" 0 1 nil "fd unterminated flags")
+      (fd-ok "100" "flags:\t0100001\npos:\t0" 0 1 nil "fd unterminated pos")
+      (fd-ok "100" "pos:\t0\nflags:\t0100001\nino:\t123" 0 1 nil "fd truncated trailing line")
+      (fd-ok "100" "pos: 0\nflags:\t0100001\n" 0 1 nil "fd space after pos")
+      (fd-ok "100" "pos:\t0\nflags: 0100001\n" 0 1 nil "fd space after flags")
+      (fd-ok "100" " pos:\t0\nflags:\t0100001\n" 0 1 nil "fd non-col0 pos")
+      (fd-ok "100" "pos:\t0\n flags:\t0100001\n" 0 1 nil "fd non-col0 flags")
+      (fd-ok "100" "pos:\t0 \nflags:\t0100001\n" 0 1 nil "fd trailing space on pos")
+      (fd-ok "100" "pos:\t0 junk\nflags:\t0100001\n" 0 1 nil "fd trailing garbage on pos")
+      (fd-ok "100" "pos:\t0\nflags:\t0100001 junk\n" 0 1 nil "fd trailing garbage on flags")
+      (fd-ok "100" "pos:\t0\r\nflags:\t0100001\n" 0 1 nil "fd CR on pos")
+      (fd-ok "100" "pos:\t0\nflags:\t0100001\npos:\t500\n" 0 1 nil "fd duplicate pos")
+      (fd-ok "100" "pos:\t0\nflags:\t0100001\nflags:\t0102001\n" 0 1 nil "fd duplicate flags")
+      (fd-ok "100" "pos:\t\nflags:\t0100001\n" 0 1 nil "fd empty pos")
+      (fd-ok "100" "pos:\t0\nflags:\t\n" 0 1 nil "fd empty flags")
+      (require (and (not (null st1)) (equal (at st1 0) "S") (= (at st1 1) 200) (= (at st1 2) 300) (= (at st1 3) 987654)) "proc-stat-fields")
+      (require (null (core/proc-stat-fields "malformed")) "proc-stat-fields malformed")
+      (require (and (equal (core/parse-pos-int "42") 42) (null (core/parse-pos-int "0")) (null (core/parse-pos-int "abc"))) "parse-pos-int")
+      (require (and (equal (core/parse-nonneg-int "0") 0) (equal (core/parse-nonneg-int "9223372036854775807") 9223372036854775807)
+                    (null (core/parse-nonneg-int "-1")) (null (core/parse-nonneg-int "9223372036854775808"))) "parse-nonneg-int")))
+
+  ;; Run all checks.
+  (def core-checks () -> bool
+    (and (check-plans) (check-refusals) (check-flops) (check-gpus) (check-smi) (check-children) (check-output) (check-recipes)
+         (check-statistics) (check-limits)))
+)

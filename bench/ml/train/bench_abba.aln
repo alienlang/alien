@@ -1,0 +1,743 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/train/bench_abba.aln -- Balanced ABBA/BAAB benchmark of AlienTrain-GPU against tuned PyTorch.
+;;; Every run is an isolated process. For each workload:
+;;;   1. one PyTorch run with empty caches measures the clean cold start and fills the warm caches of that arm
+;;;   2. blocks of two Alien and two PyTorch runs alternate between ABBA and BAAB, with GPU telemetry per block
+;;;   3. one PyTorch run with unchunked cross entropy is a companion, whose failure is only recorded
+;;; Any failure before the atomic rename of the results file ends the benchmark with status 1 and leaves an old
+;;; results file as it was. Successful atomic rename (fd-renameat2) is the commit point: once committed, a failure
+;;; writing the final "Wrote <out>" confirmation to stdout emits a best-effort warning to stderr and exits 0.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/ml/train bench/ml/train/bench_abba.aln --help
+;;; alien-run shows all output at the end. To see progress, compile this file with build/alien --bin and run the result.
+;;;
+;;; Stopping this program with a signal leaves the current run, which ends by itself or at its time limit, and the private
+;;; directory of its caches below TMPDIR.
+;;;
+;;; Results are written under a random name and renamed. The rename works on names, so the output directory must not be
+;;; shared with hostile processes.
+(import bench_abba_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str (? str))))
+(type Result (tuple i64 str str))
+(type Runs (list core/Run))
+
+;; What every run needs: settings, programs, the UUID by which nvidia-smi knows the GPU, and the GPU with both peaks.
+;; The FP8 peak is 0 without --fp8 1.
+(struct Job (plan core/Plan) (alien str) (python str) (smi (? str)) (uuid (? str)) (gpu core/Gpu) (bf16 f64) (fp8 f64))
+
+;; ---- Low-level file & stdio guards ----
+
+;; True for the mode of a regular file.
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; True for the mode of a directory.
+(def- dir-mode-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+;; True for the mode of a private mode-0600 FIFO (named pipe).
+(def- fifo-mode-p ((mode i64)) -> bool
+  (and (fx= (fxand mode 61440) 4096) (fx= (fxand mode 511) 384)))
+
+;; True on macOS, which has no /proc.
+(def- macos-p () -> bool !fs-ro
+  (and (null (sys-lstat "/proc/self")) (sh/file-p "/System/Library/CoreServices/SystemVersion.plist")))
+
+;; At most 64 KiB of a regular file that is no link, or nil.
+(def- read-small ((path str)) -> (? str) (!fs !try)
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (match (rio/try-result (lambda () -> (? str) (let ((text (fd-pread fd 65536 0))) (if (stringp text) text nil))))
+          ((res/Ok v) v)
+          ((res/Err _e) nil))
+        (fd-close fd)))))
+
+;; True when writing byte-len bytes to fd 1 or fd 2 is allowed by RLIMIT_FSIZE without raising SIGXFSZ.
+;; On non-macOS, fails closed if fd-fstat fails or if fd is a regular file with unreadable/malformed limits or fdinfo.
+(def- stdio-admits-p ((fd i64) (byte-len i64)) -> bool (!fs !try)
+  (if (or (fx<= byte-len 0) (macos-p))
+    t
+    (let ((st (fd-fstat fd)))
+      (cond
+        ((not (vecp st)) nil)
+        ((not (regular-p (at st 3))) t)
+        (t (let ((limits (read-small "/proc/self/limits"))
+                 (info (read-small (cat "/proc/self/fdinfo/" (str fd)))))
+             (and (not (null limits)) (not (null info))
+                  (core/fd-limit-admits limits info (at st 4) byte-len))))))))
+
+;; Write all bytes of text from off to fd 1, looping on short writes.
+(def- write-all-1 ((text str) (off i64)) -> bool !io
+  (if (fx>= off (len text))
+    t
+    (let ((n (sys-fd-write-bytes 1 text off (fx- (len text) off))))
+      (and (fx> n 0) (write-all-1 text (fx+ off n))))))
+
+;; Write all bytes of text from off to fd 2, looping on short writes.
+(def- write-all-2 ((text str) (off i64)) -> bool !io
+  (if (fx>= off (len text))
+    t
+    (let ((n (sys-fd-write-bytes 2 text off (fx- (len text) off))))
+      (and (fx> n 0) (write-all-2 text (fx+ off n))))))
+
+;; Try to write text to fd 1 honoring RLIMIT_FSIZE; returns t iff every byte was written.
+(def- try-write-fd1 ((text str)) -> bool (!io !fs !try)
+  (if (not (stdio-admits-p 1 (len text)))
+    nil
+    (match (rio/try-result (lambda () -> bool (write-all-1 text 0)))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil))))
+
+;; Write to stdout, and raise if any byte cannot be written or would exceed RLIMIT_FSIZE.
+(def- say ((text str)) -> bool (!io !fs !try)
+  (or (try-write-fd1 text) (error "cannot write to standard output")))
+
+;; Best-effort guarded error message on stderr; never triggers SIGXFSZ and always returns status.
+(def- complain ((msg str) (status i64)) -> i64 (!io !fs !try)
+  (let ((line (cat "bench_abba.aln: " (core/trim msg) "\n")))
+    (if (stdio-admits-p 2 (len line))
+      (rio/try-result (lambda () -> bool (write-all-2 line 0))))
+    status))
+
+;; Value of a check, or its error.
+(def- (checked a) ((r (res/Result a str)) (label str)) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label " " e)))))
+
+;; ---- FD-relative private temporary directory (zero cwd calls) ----
+
+;; Strip trailing slashes while preserving "/" as "/".
+(def- trim-slashes ((path str)) -> str
+  (let ((n (len path)))
+    (if (and (fx> n 1) (string-eq-at path (fx- n 1) "/")) (trim-slashes (sub path 0 (fx- n 1))) path)))
+
+;; Join a base directory path and a single child entry name.
+(def- join-path ((base str) (name str)) -> str
+  (if (equal base "/") (cat "/" name) (cat base "/" name)))
+
+;; True when entry name under parent still refers to the same open directory fd (same dev, ino, S_IFDIR).
+(def- same-dir-p ((parent i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd)) (st (fd-fstatat parent name 1)))
+    (and (vecp own) (vecp st) (dir-mode-p (at own 3)) (dir-mode-p (at st 3))
+         (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Restore owner rwx on a verified non-symlink subdirectory inside our private temp dir if a child locked it.
+(def- ensure-dir-rwx ((parent i64) (name str) (path str)) -> bool (!fs-ro !exec)
+  (let ((st (fd-fstatat parent name 1)))
+    (if (and (vecp st) (dir-mode-p (at st 3)) (not (fx= (fxand (at st 3) 448) 448)))
+      (fx= (at (sh/exec-cmd (list "chmod" "700" "--" path) "") 0) 0)
+      t)))
+
+;; Remove a verified non-symlink subdirectory name under parent using FD-relative traversal.
+(def- remove-subdir ((parent i64) (parent-path str) (name str)) -> bool (!fs !exec)
+  (let ((sub-path (join-path parent-path name)))
+    (ensure-dir-rwx parent name sub-path)
+    (let ((subfd (fd-openat parent name 576 0)))
+      (if (fx< subfd 0)
+        nil
+        (progn
+          (unwind-protect (if (same-dir-p parent name subfd) (clear-dir-fd subfd sub-path)) (fd-close subfd))
+          (let ((st (fd-fstatat parent name 1)))
+            (if (and (vecp st) (dir-mode-p (at st 3))) (fx= (fd-unlinkat parent name 512) 0) nil)))))))
+
+;; Unlink all entries of an open directory fd without following symlinks.
+(def- unlink-tree-entries ((dirfd i64) (dir-path str) (entries StrList)) -> bool (!fs !exec)
+  (if (null entries)
+    t
+    (let* ((entry (car entries)) (st (fd-fstatat dirfd entry 1)))
+      (if (and (vecp st) (dir-mode-p (at st 3)))
+        (remove-subdir dirfd dir-path entry)
+        (fd-unlinkat dirfd entry 0))
+      (unlink-tree-entries dirfd dir-path (cdr entries)))))
+
+;; Read and remove every entry inside an open directory fd.
+(def- clear-dir-fd ((dirfd i64) (dir-path str)) -> bool (!fs !exec)
+  (let ((entries (fd-readdir dirfd)))
+    (if (or (null entries) (pairp entries)) (unlink-tree-entries dirfd dir-path entries) nil)))
+
+;; Create a fresh random mode-0700 directory inside parent-fd, retrying on EEXIST.
+(def- create-private-dir ((parent-fd i64) (tries i64)) -> (? str) !fs
+  (if (fx<= tries 0)
+    nil
+    (let* ((name (cat "bench_abba." (sh/rand-hex 12))) (rc (fd-mkdirat parent-fd name 448)))
+      (cond ((fx= rc 0) name) ((fx= rc -17) (create-private-dir parent-fd (fx- tries 1))) (t nil)))))
+
+;; Base directory for temporary files: TMPDIR if set and non-empty, else /tmp. Never calls cwd.
+(def- temp-root () -> str !exec
+  (let* ((env (sh/getenv-many (list "TMPDIR"))) (val (map-get-or env "TMPDIR" "")))
+    (if (equal val "") "/tmp" (trim-slashes val))))
+
+;; Create a private mode-0700 directory below TMPDIR, pass (path, dir-fd) to thunk, and remove it FD-relatively.
+(def- (with-private-dir a !e) ((thunk (fn (str i64) a !e))) -> a (!io !fs !exec !try !e)
+  (let* ((base (temp-root)) (parent-fd (fd-open base 512 0)))
+    (if (fx< parent-fd 0)
+      (error (cat "cannot open temporary directory root " base))
+      (unwind-protect
+        (let ((name (create-private-dir parent-fd 16)))
+          (if (null name)
+            (error (cat "cannot create private temporary directory in " base))
+            (let* ((dir-path (join-path base name)) (dir-fd (fd-openat parent-fd name 576 0)))
+              (if (or (fx< dir-fd 0) (not (same-dir-p parent-fd name dir-fd)))
+                (progn (if (fx>= dir-fd 0) (fd-close dir-fd)) (error (cat "cannot open private temporary directory " dir-path)))
+                (let* ((tr (unwind-protect
+                             (rio/try-result (lambda () -> a (funcall thunk dir-path dir-fd)))
+                             (unwind-protect
+                               (if (same-dir-p parent-fd name dir-fd)
+                                 (progn
+                                   (ensure-dir-rwx parent-fd name dir-path)
+                                   (clear-dir-fd dir-fd dir-path)
+                                   (if (same-dir-p parent-fd name dir-fd) (fd-unlinkat parent-fd name 512))))
+                               (fd-close dir-fd))))
+                       (left (vecp (fd-fstatat parent-fd name 1))))
+                  (match tr
+                    ((res/Err e) (error (if left (cat e " (and failed to remove " dir-path ")") e)))
+                    ((res/Ok v) (if left (error (cat "cannot remove temporary directory " dir-path)) v))))))))
+        (fd-close parent-fd)))))
+
+;; Create directory name under dirfd with mode, accepting EEXIST.
+(def- mkdir-at-ok ((dirfd i64) (name str) (mode i64)) -> bool !fs
+  (let ((rc (fd-mkdirat dirfd name mode))) (or (fx= rc 0) (fx= rc -17))))
+
+;; ---- Bounded child execution with session/process-group teardown ----
+
+;; True when RLIMIT_FSIZE is unlimited (so child stdio can safely redirect to private mode-0600 files).
+(def- unlimited-fsize-p () -> bool (!fs !try)
+  (if (macos-p)
+    t
+    (let ((limits (read-small "/proc/self/limits")))
+      (and (not (null limits)) (core/limit-unlimited-p limits)))))
+
+;; Monotonic start time (clock ticks) of this process from /proc/self/stat, or 0 if unavailable.
+(def- self-start-time () -> int (!fs !try)
+  (if (macos-p)
+    0
+    (let ((text (read-small "/proc/self/stat")))
+      (if (null text)
+        0
+        (let ((fs (core/proc-stat-fields text))) (if (null fs) 0 (at fs 3)))))))
+
+;; Read all bytes from an open file descriptor from offset off.
+(def- read-all-fd ((fd i64) (off i64) (acc StrList)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (let ((c (fd-pread fd 65536 off))) (if (stringp c) c nil))))
+    ((res/Ok chunk)
+     (if (or (null chunk) (fx= (len chunk) 0))
+       (string-join (reverse acc) "")
+       (read-all-fd fd (fx+ off (len chunk)) (cons chunk acc))))
+    ((res/Err _e) (string-join (reverse acc) ""))))
+
+;; Read a private regular file inside dir-fd without following symlinks.
+(def- read-private-file ((dir-fd i64) (name str)) -> str (!fs !try)
+  (let ((fd (fd-openat dir-fd name 448 0)))
+    (if (fx< fd 0) "" (unwind-protect (read-all-fd fd 0 nil) (fd-close fd)))))
+
+;; Scan /proc entries for live (non-zombie) processes in process group or session pgid started at or after min-t.
+;; Filters by caller UID (when non-root) and substring " <pgid> " before full stat parsing for fast sweeps on large hosts.
+(def- session-survivors ((proc-fd i64) (entries StrList) (pgid i64) (pgid-pat str) (my-uid i64) (min-t int) (acc StrList)) -> StrList (!io !fs !try)
+  (if (null entries)
+    acc
+    (let* ((e (car entries)) (pid (core/parse-pos-int e)))
+      (if (null pid)
+        (session-survivors proc-fd (cdr entries) pgid pgid-pat my-uid min-t acc)
+        (let ((skip-uid (and (fx> my-uid 0)
+                             (let ((st (fd-fstatat proc-fd e 1)))
+                               (or (not (vecp st)) (not (fx= (at st 2) my-uid)))))))
+          (if skip-uid
+            (session-survivors proc-fd (cdr entries) pgid pgid-pat my-uid min-t acc)
+            (let ((sfd (fd-openat proc-fd (cat e "/stat") 64 0)))
+              (if (fx< sfd 0)
+                (session-survivors proc-fd (cdr entries) pgid pgid-pat my-uid min-t acc)
+                (let* ((text (unwind-protect
+                               (match (rio/try-result (lambda () -> u8-vec (sys-fd-read-bytes sfd 4096)))
+                                 ((res/Ok bv) (let ((n (u8-vec-len bv))) (if (fx> n 0) (bytes-from-tvec bv 0 n) nil)))
+                                 ((res/Err _e) nil))
+                               (fd-close sfd)))
+                       (hit (and (not (null text)) (fx>= (string-find text pgid-pat 0) 0)
+                                 (let ((fs (core/proc-stat-fields text)))
+                                   (and (not (null fs)) (not (equal (at fs 0) "Z")) (not (equal (at fs 0) "X"))
+                                        (or (= (at fs 1) pgid) (= (at fs 2) pgid)) (or (= min-t 0) (>= (at fs 3) min-t)))))))
+                  (session-survivors proc-fd (cdr entries) pgid pgid-pat my-uid min-t (if hit (cons e acc) acc)))))))))))
+
+;; Reap any remaining processes in process group or session pgid started at or after min-t.
+(def- sweep-session-loop ((pgid i64) (min-t int) (tries i64)) -> bool (!io !fs !exec !try !actors)
+  (if (or (fx<= pgid 1) (fx<= tries 0) (macos-p))
+    t
+    (let ((pfd (fd-open "/proc" 576 0)))
+      (if (fx< pfd 0)
+        t
+        (let* ((st (fd-fstatat pfd "self" 0)) (my-uid (if (vecp st) (at st 2) 0))
+               (pgid-pat (cat " " (str pgid) " "))
+               (survivors (unwind-protect
+                            (let ((es (fd-readdir pfd)))
+                              (if (pairp es) (session-survivors pfd es pgid pgid-pat my-uid min-t nil) nil))
+                            (fd-close pfd))))
+          (if (null survivors)
+            t
+            (progn
+              (sh/exec-cmd (append (list "/bin/sh" "-c" "kill -s KILL -- \"$@\"" "_") survivors) "")
+              (recv-timeout 10)
+              (sweep-session-loop pgid min-t (fx- tries 1)))))))))
+
+;; Parse "PGID T0" metadata emitted by runner-sh and sweep any remaining session/pgrp survivors.
+(def- sweep-from-meta ((meta str) (fallback-t0 int)) -> bool (!io !fs !exec !try !actors)
+  (let* ((m (core/trim meta)) (sp (string-find m " " 0))
+         (pgid (core/parse-pos-int (if (fx< sp 0) m (sub m 0 sp))))
+         (wt0 (if (fx< sp 0) nil (core/parse-nonneg-int (sub m (fx+ sp 1) (len m)))))
+         (t0 (if (or (null wt0) (= wt0 0)) fallback-t0 wt0)))
+    (if (not (null pgid)) (sweep-session-loop pgid t0 20) t)))
+
+;; Flatten EnvPairs into (k1 v1 k2 v2 ...) for the child runner.
+(def- flatten-env ((env EnvPairs) (acc StrList)) -> StrList
+  (if (null env)
+    (reverse acc)
+    (let* ((p (car env)) (v (cdr p)))
+      (if (null v)
+        (flatten-env (cdr env) acc)
+        (flatten-env (cdr env) (cons v (cons (car p) acc)))))))
+
+;; POSIX shell wrapper (dash and bash safe) that launches a child in its own session (setsid) under timeout -k 2,
+;; waits for the direct child, tears down its process group via POSIX kill -s KILL / kill -s 0, and reports "PGID T0".
+;; When ctl is non-empty (finite RLIMIT_FSIZE FIFO mode), readiness ("S\n") and "PGID T0\n" go to fd 3 (closed in child).
+(def- runner-sh () -> str
+  (cat "secs=$1; out=$2; err=$3; ctl=$4; ne=$5; shift 5\n"
+       "while [ \"$ne\" -gt 0 ]; do k=$1; v=$2; shift 2; ne=$((ne - 1)); export \"$k=$v\"; done\n"
+       "SETSID=$(PATH=/usr/bin:/bin:$PATH command -v setsid 2>/dev/null || :)\n"
+       "TIMEOUT=$(PATH=/usr/bin:/bin:$PATH command -v timeout 2>/dev/null || :)\n"
+       "read_t0() {\n"
+       "  t0=0\n"
+       "  [ -r /proc/self/stat ] || return 0\n"
+       "  IFS= read -r l < /proc/self/stat 2>/dev/null || return 0\n"
+       "  r=${l##*') '}; old_ifs=$IFS; set -f; IFS=' '; set -- $r; set +f; IFS=$old_ifs\n"
+       "  t0=${20:-0}\n"
+       "}\n"
+       "kill_pgrp() {\n"
+       "  g=$1\n"
+       "  if kill -s KILL -- \"-$g\" 2>/dev/null; then\n"
+       "    i=0\n"
+       "    while [ \"$i\" -lt 20 ] && kill -s 0 -- \"-$g\" 2>/dev/null; do\n"
+       "      kill -s KILL -- \"-$g\" 2>/dev/null || :\n"
+       "      i=$((i + 1)); sleep 0.01 2>/dev/null || :\n"
+       "    done\n"
+       "  fi\n"
+       "}\n"
+       "read_t0\n"
+       "if [ -n \"$ctl\" ]; then\n"
+       "  exec 2>/dev/null 3>\"$ctl\"\n"
+       "  printf 'S\\n' >&3\n"
+       "  if [ -n \"$SETSID\" ] && [ -n \"$TIMEOUT\" ]; then \"$SETSID\" \"$TIMEOUT\" -k 2 -- \"$secs\" \"$@\" </dev/null >\"$out\" 2>\"$err\" 3>&- &\n"
+       "  elif [ -n \"$TIMEOUT\" ]; then \"$TIMEOUT\" -k 2 -- \"$secs\" \"$@\" </dev/null >\"$out\" 2>\"$err\" 3>&- &\n"
+       "  else \"$@\" </dev/null >\"$out\" 2>\"$err\" 3>&- & fi\n"
+       "  pgid=$!; rc=0; wait \"$pgid\" || rc=$?\n"
+       "  kill_pgrp \"$pgid\"\n"
+       "  printf '%s %s\\n' \"$pgid\" \"$t0\" >&3\n"
+       "  exec 3>&-\n"
+       "  exit \"$rc\"\n"
+       "else\n"
+       "  if [ -n \"$SETSID\" ] && [ -n \"$TIMEOUT\" ]; then \"$SETSID\" \"$TIMEOUT\" -k 2 -- \"$secs\" \"$@\" </dev/null >\"$out\" 2>\"$err\" &\n"
+       "  elif [ -n \"$TIMEOUT\" ]; then \"$TIMEOUT\" -k 2 -- \"$secs\" \"$@\" </dev/null >\"$out\" 2>\"$err\" &\n"
+       "  else \"$@\" </dev/null >\"$out\" 2>\"$err\" & fi\n"
+       "  pgid=$!; rc=0; wait \"$pgid\" || rc=$?\n"
+       "  kill_pgrp \"$pgid\"\n"
+       "  printf '%s %s\\n' \"$pgid\" \"$t0\"\n"
+       "  exit \"$rc\"\n"
+       "fi\n"))
+
+;; Non-blocking read of up to 4096 bytes (stack-buffered, zero mmap) from an O_NONBLOCK FIFO fd.
+;; Returns #(1 chunk) on data, #(0 "") on EOF / no writer yet, or #(-1 "") on EAGAIN.
+(def- try-read-nb ((fd i64)) -> (tuple i64 str) (!io !fs-ro !try)
+  (match (rio/try-result (lambda () -> u8-vec (sys-fd-read-bytes fd 4096)))
+    ((res/Err _e) (vec -1 ""))
+    ((res/Ok bv)
+     (let ((n (u8-vec-len bv)))
+       (if (fx= n 0) (vec 0 "") (vec 1 (bytes-from-tvec bv 0 n)))))))
+
+;; Drain up to budget chunks from a non-blocking FIFO fd, returning (got-any . chunks).
+(def- drain-nb ((fd i64) (acc StrList) (budget i64) (got bool)) -> (pair bool StrList) (!io !fs-ro !try)
+  (if (fx<= budget 0)
+    (cons got acc)
+    (let ((r (try-read-nb fd)))
+      (if (fx= (at r 0) 1)
+        (drain-nb fd (cons (at r 1) acc) (fx- budget 1) t)
+        (cons got acc)))))
+
+;; Final non-blocking drain after child exit and session sweep.
+(def- drain-final ((fd i64) (acc StrList) (budget i64)) -> StrList (!io !fs-ro !try)
+  (if (fx<= budget 0)
+    acc
+    (let ((r (try-read-nb fd)))
+      (if (fx= (at r 0) 1) (drain-final fd (cons (at r 1) acc) (fx- budget 1)) acc))))
+
+;; True once ctl-text has both the startup readiness line ("S\n") and the completion metadata line ("PGID T0\n").
+(def- ctl-has-meta-p ((s str)) -> bool
+  (let ((nl1 (string-find s "\n" 0)))
+    (and (fx>= nl1 0) (fx>= (string-find s "\n" (fx+ nl1 1)) 0))))
+
+;; Extract the metadata line after the startup readiness line in ctl-text.
+(def- ctl-meta ((s str)) -> str
+  (let ((nl1 (string-find s "\n" 0)))
+    (if (fx< nl1 0) "" (core/trim (sub s (fx+ nl1 1) (len s))))))
+
+;; Concurrently drain child stdout/stderr FIFOs and poll ctl-fd until runner-sh finishes waiting on the direct child.
+(def- poll-fifos ((out-fd i64) (err-fd i64) (ctl-fd i64) (out-acc StrList) (err-acc StrList)
+                  (ctl-text str) (ctl-seen bool) (start-dl int) (hard-dl int)) -> (tuple str StrList StrList) (!io !fs-ro !try !actors)
+  (let* ((od (drain-nb out-fd out-acc 64 nil))
+         (ed (drain-nb err-fd err-acc 64 nil))
+         (cr (try-read-nb ctl-fd))
+         (cst (at cr 0))
+         (ctl1 (if (fx= cst 1) (cat ctl-text (at cr 1)) ctl-text))
+         (seen1 (or ctl-seen (fx= cst -1) (fx= cst 1))))
+    (cond
+      ((or (ctl-has-meta-p ctl1) (and (fx= cst 0) seen1)) (vec ctl1 (cdr od) (cdr ed)))
+      (t (let ((now (sys-time-ns)))
+           (if (or (and (not seen1) (>= now start-dl)) (>= now hard-dl))
+             (vec ctl1 (cdr od) (cdr ed))
+             (progn
+               (if (not (or (car od) (car ed) (fx= cst 1))) (recv-timeout 2))
+               (poll-fifos out-fd err-fd ctl-fd (cdr od) (cdr ed) ctl1 seen1 start-dl hard-dl))))))))
+
+;; Open a verified mode-0600 FIFO inside dir-fd with O_RDONLY | O_NOFOLLOW | O_NONBLOCK (192), or return -1.
+(def- open-fifo-ro ((dir-fd i64) (name str)) -> i64 !fs
+  (let ((fd (fd-openat dir-fd name 192 0)))
+    (if (fx< fd 0)
+      -1
+      (let ((st (fd-fstat fd)))
+        (if (and (vecp st) (fifo-mode-p (at st 3))) fd (progn (fd-close fd) -1))))))
+
+;; Run argv under finite RLIMIT_FSIZE using private mode-0600 FIFOs (exempt from RLIMIT_FSIZE) and native session sweep.
+(def- run-bounded-fifos ((dir-path str) (dir-fd i64) (secs i64) (ne i64) (eflat StrList) (argv StrList)) -> Result (!io !fs !exec !try !actors)
+  (let* ((tok (sh/rand-hex 8)) (out-name (cat ".out." tok)) (err-name (cat ".err." tok)) (ctl-name (cat ".ctl." tok))
+         (out-path (join-path dir-path out-name)) (err-path (join-path dir-path err-name)) (ctl-path (join-path dir-path ctl-name)))
+    (if (not (fx= (at (sh/exec-cmd (list "mkfifo" "-m" "600" "--" out-path err-path ctl-path) "") 0) 0))
+      (progn
+        (fd-unlinkat dir-fd out-name 0) (fd-unlinkat dir-fd err-name 0) (fd-unlinkat dir-fd ctl-name 0)
+        (vec 127 "" "cannot create private child pipes"))
+      (let ((out-fd (open-fifo-ro dir-fd out-name)) (err-fd (open-fifo-ro dir-fd err-name)) (ctl-fd (open-fifo-ro dir-fd ctl-name)))
+        (unwind-protect
+          (if (or (fx< out-fd 0) (fx< err-fd 0) (fx< ctl-fd 0))
+            (vec 127 "" "cannot open private child pipes")
+            (let* ((fallback-t0 (self-start-time))
+                   (now (sys-time-ns))
+                   (grace-s (if (fx< secs 60) (if (fx> secs 0) secs 1) 60))
+                   (start-dl (+ now (* grace-s 1000000000)))
+                   (hard-dl (+ now (* (+ secs 20) 1000000000)))
+                   (cmd (append (list "/bin/sh" "-c" (runner-sh) "_" (str secs) out-path err-path ctl-path (str ne))
+                                (append eflat argv)))
+                   (h (proc-spawn cmd))
+                   (_c (rio/try-result (lambda () -> bool (proc-write h nil))))
+                   (pr (rio/try-result (lambda () -> (tuple str StrList StrList)
+                                         (poll-fifos out-fd err-fd ctl-fd nil nil "" nil start-dl hard-dl))))
+                   (rc (proc-wait h)))
+              (match pr
+                ((res/Err e) (error e))
+                ((res/Ok res)
+                 (sweep-from-meta (ctl-meta (at res 0)) fallback-t0)
+                 (let ((outs (drain-final out-fd (at res 1) 16384))
+                       (errs (drain-final err-fd (at res 2) 16384)))
+                   (vec rc (string-join (reverse outs) "") (string-join (reverse errs) "")))))))
+          (progn
+            (if (fx>= out-fd 0) (fd-close out-fd))
+            (if (fx>= err-fd 0) (fd-close err-fd))
+            (if (fx>= ctl-fd 0) (fd-close ctl-fd))
+            (fd-unlinkat dir-fd out-name 0)
+            (fd-unlinkat dir-fd err-name 0)
+            (fd-unlinkat dir-fd ctl-name 0)))))))
+
+;; Run argv with timeout secs, env overrides, and strict session teardown. When RLIMIT_FSIZE is unlimited, child
+;; stdout/stderr go to private mode-0600 files inside dir-fd; when finite, they go to private mode-0600 FIFOs
+;; (exempt from RLIMIT_FSIZE) drained concurrently while runner-sh reports PGID/T0 for native Alien session sweep.
+(def- run-bounded-in ((dir-path str) (dir-fd i64) (secs i64) (env EnvPairs) (argv StrList)) -> Result (!io !fs !exec !try !actors)
+  (let* ((eflat (flatten-env env nil)) (ne (fx/ (length eflat) 2)))
+    (if (not (unlimited-fsize-p))
+      (run-bounded-fifos dir-path dir-fd secs ne eflat argv)
+      (let* ((tok (sh/rand-hex 8)) (out-name (cat ".out." tok)) (err-name (cat ".err." tok))
+             (out-fd (fd-openat dir-fd out-name 78 384)) (err-fd (fd-openat dir-fd err-name 78 384)))
+        (if (or (fx< out-fd 0) (fx< err-fd 0))
+          (progn
+            (if (fx>= out-fd 0) (progn (fd-close out-fd) (fd-unlinkat dir-fd out-name 0)))
+            (if (fx>= err-fd 0) (progn (fd-close err-fd) (fd-unlinkat dir-fd err-name 0)))
+            (vec 127 "" "cannot create private child output files"))
+          (progn
+            (fd-close out-fd)
+            (fd-close err-fd)
+            (unwind-protect
+              (let* ((fallback-t0 (self-start-time))
+                     (out-path (join-path dir-path out-name)) (err-path (join-path dir-path err-name))
+                     (r (sh/exec-cmd (append (list "/bin/sh" "-c" (runner-sh) "_" (str secs) out-path err-path "" (str ne))
+                                             (append eflat argv)) "")))
+                (sweep-from-meta (at r 1) fallback-t0)
+                (vec (at r 0) (read-private-file dir-fd out-name) (read-private-file dir-fd err-name)))
+              (progn (fd-unlinkat dir-fd out-name 0) (fd-unlinkat dir-fd err-name 0)))))))))
+
+;; ---- Programs ----
+
+;; True for a regular file, or a link to one, that this user can execute. Only the kernel knows the latter.
+(def- runnable-p ((path str)) -> bool (!fs-ro !exec !try)
+  (match (rio/try-result (lambda () -> bool (and (sh/file-p path) (fx= (at (sh/exec-cmd (list "test" "-x" path) "") 0) 0))))
+    ((res/Ok ok) ok)
+    ((res/Err _e) nil)))
+
+;; First executable file called name in the absolute entries of a PATH value from column i, or nil.
+(def- on-path ((name str) (path str) (i i64)) -> (? str) (!fs-ro !exec !try)
+  (if (fx>= i (len path))
+    nil
+    (let* ((colon (string-find path ":" i)) (end (if (fx< colon 0) (len path) colon)) (file (cat (sub path i end) "/" name)))
+      (if (and (string-eq-at path i "/") (runnable-p file)) file (on-path name path (fx+ end 1))))))
+
+;; Path of a program given by path or by name, or nil.
+(def- program ((name str) (path str)) -> (? str) (!fs-ro !exec !try)
+  (cond ((fx< (string-find name "/" 0) 0) (on-path name path 0))
+        ((runnable-p name) name)
+        (t nil)))
+
+;; Path of a program that must be there.
+(def- needed ((option str) (name str) (path str)) -> str (!fs-ro !exec !try)
+  (let ((file (program name path))) (if (null file) (error (cat option " is no executable file: " name)) file)))
+
+;; Path of a script that must be there.
+(def- script ((path str)) -> str !fs-ro
+  (if (sh/file-p path) path (error (cat "--pt-script is no file: " path))))
+
+;; ---- GPU ----
+
+;; Output of a successful nvidia-smi query using an existing private directory, or nil. A query has 5 seconds.
+(def- smi-output-in ((smi (? str)) (args StrList) (dir-path str) (dir-fd i64)) -> (? str) (!io !fs !exec !try !actors)
+  (if (null smi)
+    nil
+    (let ((r (run-bounded-in dir-path dir-fd 5 nil (cons smi args)))) (if (fx= (at r 0) 0) (at r 1) nil))))
+
+;; Output of a successful nvidia-smi query with its own short-lived private directory, or nil. A query has 5 seconds.
+(def- smi-output ((smi (? str)) (args StrList)) -> (? str) (!io !fs !exec !try !actors)
+  (if (null smi)
+    nil
+    (with-private-dir (lambda ((dir-path str) (dir-fd i64)) -> (? str) (smi-output-in smi args dir-path dir-fd)))))
+
+;; UUID of logical CUDA device 0, or nil when nvidia-smi cannot tell which GPU that is.
+(def- find-uuid ((smi (? str)) (visible (? str))) -> (? str) (!io !fs !exec !try !actors)
+  (match (core/selector-of visible)
+    ((core/NoGpu) nil)
+    ((core/Uuid uuid) uuid)
+    ((core/OnlyGpu) (let ((out (smi-output smi (core/uuid-query)))) (if (null out) nil (core/only-uuid out))))))
+
+;; Current telemetry of the GPU outside a workload, or nil.
+(def- telemetry ((smi (? str)) (uuid (? str))) -> (? core/Smi) (!io !fs !exec !try !actors)
+  (let ((out (if (null uuid) nil (smi-output smi (core/telemetry-query uuid))))) (if (null out) nil (core/parse-smi out))))
+
+;; Current telemetry of the GPU inside a workload's private directory, or nil.
+(def- telemetry-in ((smi (? str)) (uuid (? str)) (dir-path str) (dir-fd i64)) -> (? core/Smi) (!io !fs !exec !try !actors)
+  (let ((out (if (null uuid) nil (smi-output-in smi (core/telemetry-query uuid) dir-path dir-fd))))
+    (if (null out) nil (core/parse-smi out))))
+
+;; ---- Runs ----
+
+;; Raise for a failed run, with the end of its diagnostics. timeout(1) reports a run that took too long as 124.
+(def- (failed a) ((label str) (r Result) (secs i64)) -> a
+  (error (cat label " failed with status " (str (at r 0)) (if (fx= (at r 0) 124) (cat " (limit " (str secs) " s)") "")
+              ": " (core/excerpt (if (equal (at r 2) "") (at r 1) (at r 2))))))
+
+;; Run Alien once, and once more when only the warmup check failed. dir holds the private CUDA cache of this arm.
+(def- run-alien ((job Job) (w core/Workload) (dir str) (dir-fd i64) (retries i64)) -> core/Run (!io !fs !exec !try !actors)
+  (let* ((p (job-plan job)) (label (cat "Alien run of " (core/workload-name w)))
+         (r (run-bounded-in dir dir-fd 600 (list (cons "CUDA_CACHE_PATH" (cat dir "/alien")))
+              (core/alien-argv p (job-alien job) w))))
+    (cond ((fx= (at r 0) 0) (checked (core/parse-alien p w (job-bf16 job) (job-fp8 job) retries (at r 1)) label))
+          ((and (fx= retries 0) (core/warmup-retry-p (at r 1) (at r 2))) (run-alien job w dir dir-fd 1))
+          (t (failed label r 600)))))
+
+;; Create the three PyTorch cache subdirectories inside dir-fd/cache-name without path traversal.
+(def- ensure-pytorch-caches ((dir-fd i64) (cache-name str)) -> bool !fs
+  (if (not (mkdir-at-ok dir-fd cache-name 448))
+    nil
+    (let ((cfd (fd-openat dir-fd cache-name 576 0)))
+      (if (fx< cfd 0)
+        nil
+        (unwind-protect
+          (and (mkdir-at-ok cfd "inductor" 448) (mkdir-at-ok cfd "triton" 448) (mkdir-at-ok cfd "cuda" 448))
+          (fd-close cfd))))))
+
+;; Start PyTorch with its three compiler caches in dir/cache-name, which is created if missing.
+(def- start-pytorch ((job Job) (w core/Workload) (dir str) (dir-fd i64) (cache-name str) (chunked bool) (steps i64)) -> Result (!io !fs !exec !try !actors)
+  (let* ((cache (join-path dir cache-name)) (inductor (cat cache "/inductor")) (triton (cat cache "/triton")) (cuda (cat cache "/cuda")))
+    (if (not (ensure-pytorch-caches dir-fd cache-name)) (error (cat "cannot create caches in " cache)))
+    (run-bounded-in dir dir-fd 900
+      (list (cons "TORCHINDUCTOR_CACHE_DIR" inductor) (cons "TRITON_CACHE_DIR" triton) (cons "CUDA_CACHE_PATH" cuda))
+      (core/pytorch-argv (job-plan job) (job-python job) w chunked steps (job-bf16 job) (core/monotonic-text (sys-time-ns))))))
+
+;; Run PyTorch with the warm caches of a workload, and once more after status 2, which reports a failed warmup check.
+(def- run-pytorch ((job Job) (w core/Workload) (dir str) (dir-fd i64) (chunked bool) (retries i64)) -> core/Run (!io !fs !exec !try !actors)
+  (let* ((p (job-plan job)) (steps (core/plan-steps p)) (r (start-pytorch job w dir dir-fd "warm" chunked steps))
+         (label (cat (if chunked "PyTorch run of " "unchunked PyTorch run of ") (core/workload-name w))))
+    (cond ((fx= (at r 0) 0) (checked (core/parse-pytorch p w steps retries (at r 1)) label))
+          ((and (fx= (at r 0) 2) (fx= retries 0)) (run-pytorch job w dir dir-fd chunked 1))
+          (t (failed label r 900)))))
+
+;; Run PyTorch with empty caches for five steps. After success they become the warm caches. A second try starts with
+;; empty ones too.
+(def- run-clean ((job Job) (w core/Workload) (dir str) (dir-fd i64) (retries i64)) -> core/Run (!io !fs !exec !try !actors)
+  (let* ((cache-name (cat "clean-" (str retries))) (r (start-pytorch job w dir dir-fd cache-name t 5))
+         (label (cat "clean PyTorch run of " (core/workload-name w))))
+    (cond ((fx= (at r 0) 0)
+           (if (not (sys-rename (join-path dir cache-name) (join-path dir "warm")))
+             (error (cat "cannot promote clean caches in " dir)))
+           (checked (core/parse-pytorch (job-plan job) w 5 retries (at r 1)) label))
+          ((and (fx= (at r 0) 2) (fx= retries 0))
+           (remove-subdir dir-fd dir cache-name)
+           (run-clean job w dir dir-fd 1))
+          (t (failed label r 900)))))
+
+;; ---- Blocks ----
+
+;; Runs of both arms and telemetry of the blocks, latest first.
+(struct Log (alien Runs) (torch Runs) (blocks StrList))
+
+;; Perform the runs of a block from position i of its order.
+(def- run-block ((job Job) (w core/Workload) (dir str) (dir-fd i64) (order str) (i i64) (log Log)) -> Log (!io !fs !exec !try !actors)
+  (cond ((fx= i (len order)) log)
+        ((string-eq-at order i "A")
+         (run-block job w dir dir-fd order (fx+ i 1)
+           (make-log (cons (run-alien job w dir dir-fd 0) (log-alien log)) (log-torch log) (log-blocks log))))
+        (t (run-block job w dir dir-fd order (fx+ i 1)
+             (make-log (log-alien log) (cons (run-pytorch job w dir dir-fd t 0) (log-torch log)) (log-blocks log))))))
+
+;; Perform all blocks from the given one, with telemetry before each.
+(def- run-blocks ((job Job) (w core/Workload) (dir str) (dir-fd i64) (block i64) (log Log)) -> Log (!io !fs !exec !try !actors)
+  (if (fx= block (core/plan-blocks (job-plan job)))
+    log
+    (let ((gpu (core/live-gpu (job-gpu job) (telemetry-in (job-smi job) (job-uuid job) dir dir-fd))))
+      (run-blocks job w dir dir-fd (fx+ block 1)
+        (run-block job w dir dir-fd (core/block-order block) 0
+          (make-log (log-alien log) (log-torch log) (cons (core/block-json block gpu) (log-blocks log))))))))
+
+;; Raise when the torchao metadata of an FP8 run is bad or differs from that of the first run of the benchmark.
+(def- check-recipes ((job Job) (w core/Workload) (first str) (runs Runs)) -> bool
+  (let ((bad (core/recipe-error (job-plan job) first runs)))
+    (or (null bad) (error (cat "PyTorch run of " (core/workload-name w) " " bad)))))
+
+;; Perform all runs of a workload with caches in dir. first is the FP8 recipe of the first run of the benchmark, or nil
+;; for the first workload. Returns the recipe and the report.
+(def- run-workload ((job Job) (w core/Workload) (first (? str)) (dir str) (dir-fd i64)) -> (pair str core/Report) (!io !fs !exec !try !actors)
+  (let* ((clean (run-clean job w dir dir-fd 0)) (recipe (if (null first) (core/run-signature clean) first)))
+    (check-recipes job w recipe (list clean))
+    (let* ((log (run-blocks job w dir dir-fd 0 (make-log nil nil nil)))
+           (standard (rio/try-result (lambda () -> core/Run (run-pytorch job w dir dir-fd nil 0)))))
+      (check-recipes job w recipe (match standard ((res/Ok run) (cons run (log-torch log))) ((res/Err _e) (log-torch log))))
+      (cons recipe
+            (core/report (job-plan job) w clean (reverse (log-alien log)) (reverse (log-torch log))
+              (match standard ((res/Ok run) (core/run-json run)) ((res/Err e) (core/error-json e))) (reverse (log-blocks log)))))))
+
+;; Perform all workloads, each with its own private directory, and return the results of each in order.
+(def- run-all ((job Job) (ws (list core/Workload)) (first (? str)) (acc StrList)) -> StrList (!io !fs !exec !try !actors)
+  (if (null ws)
+    (reverse acc)
+    (let ((w (car ws)))
+      (say (cat "=== Benchmarking " (core/workload-name w) " (" (str (core/plan-blocks (job-plan job))) " ABBA/BAAB blocks) ===\n"))
+      (let ((done (with-private-dir (lambda ((dir str) (dir-fd i64)) -> (pair str core/Report) (run-workload job w first dir dir-fd)))))
+        (say (core/report-line (cdr done)))
+        (run-all job (cdr ws) (car done) (cons (core/report-entry (cdr done)) acc))))))
+
+;; ---- Results file ----
+
+;; Open a subdirectory without following a link and return -errno on failure. If create is set, make a missing one.
+(def- enter ((dir i64) (name str) (create bool)) -> i64 !fs
+  (let ((fd (fd-openat dir name 576 0)))
+    (if (and create (fx= fd -2)) (progn (fd-mkdirat dir name 511) (fd-openat dir name 576 0)) fd)))
+
+;; Open each directory of a path up to its last slash in turn and return a descriptor of the last one, or -errno.
+;; Consumes dir.
+(def- walk ((dir i64) (path str) (i i64) (create bool)) -> i64 !fs
+  (let ((slash (string-find path "/" i)))
+    (cond ((or (fx< dir 0) (fx< slash 0)) dir)
+          ((fx= slash i) (walk dir path (fx+ i 1) create))
+          (t (let ((next (enter dir (sub path i slash) create))) (fd-close dir) (walk next path (fx+ slash 1) create))))))
+
+;; True when a name is missing or a regular file, not a link.
+(def- replaceable-p ((dir i64) (name str)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir name 1))) (if (vecp st) (regular-p (at st 3)) (equal st -2))))
+
+;; True when a name still refers to the open file. Its inode number cannot be reused while it is open.
+(def- same-file-p ((dir i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd)) (st (fd-fstatat dir name 1)))
+    (and (vecp own) (vecp st) (regular-p (at st 3)) (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Write a new file (O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW, mode 0644 less the umask), read it back and rename it to the
+;; results. On failure the new file is removed and old results stay as they were. A file that took the name of the new
+;; one is left.
+(def- publish ((dir i64) (name str) (text str)) -> bool (!fs !try)
+  (let* ((tmp (cat ".bench_abba." (sh/rand-hex 12))) (fd (fd-openat dir tmp 78 420)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (let ((r (rio/try-result
+                   (lambda () -> bool
+                     (and (fx= (fd-pwrite fd text 0) (len text)) (fx= (fd-fdatasync fd) 0)
+                          (equal (fd-pread fd (fx+ (len text) 1) 0) text) (replaceable-p dir name)
+                          (same-file-p dir tmp fd) (fx= (fd-renameat2 dir tmp dir name 0) 0))))))
+          (or (match r ((res/Ok ok) ok) ((res/Err _e) nil))
+              (progn (if (same-file-p dir tmp fd) (fd-unlinkat dir tmp 0)) nil)))
+        (fd-close fd)))))
+
+;; Raise when the file size limit does not admit size bytes. The signal for such a write would end this program and
+;; leave the new file behind. Without a readable limit nothing is written, except on macOS, which has no /proc.
+(def- check-limit ((size i64)) -> bool (!fs !try)
+  (let ((limits (read-small "/proc/self/limits")))
+    (cond ((not (null limits)) (or (core/limit-admits limits size) (error "results exceed the file size limit")))
+          ((macos-p) t)
+          (t (error "cannot read the file size limit")))))
+
+;; Check the results file, or replace it when there is a text, and raise on failure. Trailing "/", ".", and ".." are
+;; rejected before walking or creating any parent directory. A check leaves missing directories alone.
+(def- results-file ((path str) (text (? str))) -> bool (!fs !try)
+  (let ((name (sh/basename path)))
+    (if (or (fx= (len path) 0) (string-eq-at path (fx- (len path) 1) "/") (equal name ".") (equal name ".."))
+      (error (cat "not a regular file: " path)))
+    (check-limit (if (null text) 0 (len text)))
+    (let ((dir (walk (fd-open (if (string-eq-at path 0 "/") "/" ".") 576 0) path 0 (not (null text)))))
+      (cond ((and (fx= dir -2) (null text)) t)
+            ((fx< dir 0)
+             (error (cat "cannot open the directory of " path " (errno " (str (fx- 0 dir))
+                         "); every directory of the path must be readable and not a link")))
+            (t (unwind-protect
+                 (cond ((not (replaceable-p dir name)) (error (cat "not a regular file: " path)))
+                       ((null text) t)
+                       (t (or (publish dir name text) (error (cat "cannot write " path)))))
+                 (fd-close dir)))))))
+
+;; ---- Entry ----
+
+;; Peak that must be known.
+(def- known ((peak (? f64)) (msg str)) -> f64
+  (if (null peak) (error msg) peak))
+
+;; Find the programs and the GPU, with peaks that are known for the requested precision.
+(def- job-for ((p core/Plan)) -> Job (!io !fs !exec !try !actors)
+  (let* ((env (sh/getenv-many (list "PATH" "CUDA_VISIBLE_DEVICES"))) (path (map-get-or env "PATH" ""))
+         (alien (needed "--alien-bin" (core/plan-alien p) path)) (python (needed "--py-bin" (core/plan-python p) path))
+         (smi (on-path "nvidia-smi" path 0))
+         (uuid (find-uuid smi (if (has env "CUDA_VISIBLE_DEVICES") (map-get-or env "CUDA_VISIBLE_DEVICES" "") nil)))
+         (gpu (core/gpu-of (telemetry smi uuid) (core/plan-peak p)))
+         (bf16 (known (core/gpu-bf16 gpu) "unknown BF16 peak TFLOPS of the GPU; pass --peak-tflops")))
+    (make-job p alien python smi uuid gpu bf16
+              (if (core/plan-fp8 p) (known (core/gpu-fp8 gpu) "unknown FP8 peak TFLOPS of the GPU for --fp8 1") 0.0))))
+
+;; Check the inputs and the results file, perform all runs, commit the results, and print confirmation.
+;; Once results-file commits via fd-renameat2, a failed stdout confirmation warns best-effort on stderr and exits 0.
+(def- start ((p core/Plan)) -> i64 (!io !fs !exec !try !actors)
+  (let ((out (core/plan-out p)))
+    (script (core/plan-script p))
+    (results-file out nil)
+    (let ((job (job-for p)))
+      (results-file out (core/results-json p (job-gpu job) (run-all job (core/plan-workloads p) nil nil)))
+      (if (not (try-write-fd1 (cat "Wrote " out "\n")))
+        (complain "warning: results written, but cannot write confirmation to standard output" 0)
+        0))))
+
+;; Read the command line and return the exit status.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Bad msg) (complain (cat msg "; see --help") 2))
+    (cli (match (rio/try-result (lambda () -> i64 (match cli ((core/Settings p) (start p)) (_ (if (say (core/help-text)) 0 1)))))
+           ((res/Ok status) status)
+           ((res/Err msg) (complain msg 1))))))

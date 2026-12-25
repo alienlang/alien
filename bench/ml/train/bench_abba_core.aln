@@ -1,0 +1,940 @@
+;;; bench/ml/train/bench_abba_core.aln -- Pure half of the balanced ABBA/BAAB training benchmark.
+;;; Settings, GPU detection, child arguments, checks of the JSON that children print, statistics and results JSON.
+;;; Compiles with --caps none. bench_abba.aln performs the effects.
+
+(module bench_abba_core
+  (export StrList StrMap Cli Help Bad Settings parse-args help-text
+          Plan plan-alien plan-python plan-script plan-workloads plan-blocks plan-warmup plan-steps plan-mode plan-fp8
+          plan-peak plan-out Workload workload-name workload-named useful-flops mfu-pct
+          bf16-peak fp8-peak sm-arch Selector NoGpu OnlyGpu Uuid selector-of only-uuid uuid-query telemetry-query
+          Smi parse-smi Gpu gpu-of gpu-bf16 gpu-fp8 gpu-json live-gpu
+          alien-argv pytorch-argv monotonic-text block-order warmup-retry-p
+          Run run-signature run-json parse-alien parse-pytorch recipe-error
+          select median quartile bootstrap-ci fixed round-to
+          block-json error-json Report report-entry report-line report results-json trim excerpt
+          limit-admits limit-unlimited-p fd-limit-admits proc-stat-fields parse-pos-int parse-nonneg-int)
+  (import result :as res)
+  (import sjson :as j)
+  (import devtools.prop :as prop)
+
+  (type StrList (list str))
+  (type StrMap (map str str))
+  (type F64List (list f64))
+  (type Fields (list (pair str str)))
+
+  ;; ---- Text ----
+
+  ;; True when text holds a part.
+  (def- holds-p ((text str) (part str)) -> bool
+    (fx>= (string-find text part 0) 0))
+
+  ;; True for ASCII whitespace.
+  (def- blank-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Bytes lo to hi of a text without the blanks at both ends.
+  (def- trim-range ((text str) (lo i64) (hi i64)) -> str
+    (cond ((fx>= lo hi) "")
+          ((blank-p (byte text lo)) (trim-range text (fx+ lo 1) hi))
+          ((blank-p (byte text (fx- hi 1))) (trim-range text lo (fx- hi 1)))
+          (t (sub text lo hi))))
+
+  ;; Text without the blanks at both ends.
+  (def trim ((text str)) -> str
+    (trim-range text 0 (len text)))
+
+  ;; Trimmed fields between the commas of a text from column i.
+  (def- split ((text str) (i i64) (acc StrList)) -> StrList
+    (let ((comma (string-find text "," i)))
+      (if (fx< comma 0)
+        (reverse (cons (trim-range text i (len text)) acc))
+        (split text (fx+ comma 1) (cons (trim-range text i comma) acc)))))
+
+  ;; Printable ASCII bytes of a text from column i. Blanks become spaces and other bytes "?".
+  (def- printable ((text str) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (len text))
+      (strbuf-to-str out)
+      (let ((b (byte text i)))
+        (printable text (fx+ i 1) (strbuf-push-byte! out (cond ((blank-p b) 32) ((and (fx> b 32) (fx< b 127)) b) (t 63)))))))
+
+  ;; End of the diagnostics of a child, at most 1000 bytes, safe for a terminal and for JSON.
+  (def excerpt ((text str)) -> str
+    (let ((tail (trim text)))
+      (printable tail (if (fx> (len tail) 1000) (fx- (len tail) 1000) 0) (strbuf-new 1000))))
+
+  ;; ---- Workloads ----
+
+  ;; Shape of a certified workload. mode is 0 for pretraining, 1 for LoRA and 2 for GRPO. A vocabulary has 128256 rows.
+  (struct Workload (name str) (preset i64) (mode i64) (batch i64) (seq i64) (lora i64) (ckpt i64)
+                   (layers i64) (hidden i64) (inter i64) (heads i64) (kv-heads i64) (head-dim i64))
+
+  ;; Workloads in the order of the scorecard. The shapes are the PRESETS of bench_pytorch_ref.py.
+  (def- workloads () -> (list Workload)
+    (list (make-workload "W1_1B_none" 1 0 4 2048 0 0 16 2048 8192 32 8 64)
+          (make-workload "W1_1B_full" 1 0 4 2048 0 1 16 2048 8192 32 8 64)
+          (make-workload "W2_3B_full" 2 0 2 2048 0 1 28 3072 8192 24 8 128)
+          (make-workload "W3_8B_lora" 3 1 4 2048 16 1 32 4096 14336 32 8 128)
+          (make-workload "W4_8B_grpo" 3 2 32 512 16 1 32 4096 14336 32 8 128)))
+
+  ;; Search the remaining workloads for a name.
+  (def- find-workload ((name str) (known (list Workload))) -> (? Workload)
+    (cond ((null known) nil)
+          ((equal (workload-name (car known)) name) (car known))
+          (t (find-workload name (cdr known)))))
+
+  ;; Workload of a name, or nil.
+  (def workload-named ((name str)) -> (? Workload)
+    (find-workload name (workloads)))
+
+  ;; Useful model FLOPs of one step, as in bench_pytorch_ref.py. Every term is an integer below 2^53, so f64 is exact.
+  (def useful-flops ((w Workload)) -> f64
+    (let* ((layers (workload-layers w)) (h (workload-hidden w)) (i (workload-inter w)) (r (workload-lora w))
+           (q (fx* (workload-heads w) (workload-head-dim w))) (kv (fx* (workload-kv-heads w) (workload-head-dim w)))
+           (tokens (fx* (workload-batch w) (workload-seq w)))
+           (linear (fx* tokens (fx+ (fx* layers (fx+ (fx+ (fx* h (fx+ q (fx* 2 kv))) (fx* q h)) (fx* 3 (fx* h i))))
+                                    (fx* 128256 h))))
+           (attention (fx* (fx* layers q) (fx/ (fx* tokens (fx+ (workload-seq w) 1)) 2)))
+           (lora (fx* tokens (fx* layers (fx* r (fx+ (fx+ (fx+ (fx* 5 h) q) i)
+                                                    (fx+ (fx+ q (fx* 2 kv)) (fx* 2 (fx+ h i))))))))
+           (tuned (fx+ (fx+ (fx* 4 linear) (fx* 6 lora)) (fx* 12 attention))))
+      (f64 (case (workload-mode w)
+             (0 (fx+ (fx* 6 linear) (fx* 12 attention)))
+             (1 tuned)
+             (else (fx+ tuned (fx+ (fx* 2 linear) (fx* 4 attention))))))))
+
+  ;; ---- Command line ----
+
+  ;; Checked settings. Paths of children cannot be taken for options. peak is nil unless given.
+  (struct Plan (alien str) (python str) (script str) (workloads (list Workload)) (blocks i64) (warmup i64) (steps i64)
+               (mode str) (fp8 bool) (peak (? f64)) (out str))
+
+  ;; Result of a command line.
+  (data Cli (Help) (Bad (msg str)) (Settings (plan Plan)))
+
+  ;; Every option that takes a value.
+  (def- options () -> StrList
+    (list "--alien-bin" "--py-bin" "--pt-script" "--workloads" "--blocks" "--warmup" "--steps" "--compile-mode" "--fp8"
+          "--peak-tflops" "--out"))
+
+  ;; True when a list holds a string.
+  (def- member-p ((x str) (xs StrList)) -> bool
+    (and (not (null xs)) (or (equal (car xs) x) (member-p x (cdr xs)))))
+
+  ;; True when all bytes from column i are decimal digits.
+  (def- digits-p ((text str) (i i64)) -> bool
+    (or (fx>= i (len text)) (and (fx>= (byte text i) 48) (fx<= (byte text i) 57) (digits-p text (fx+ i 1)))))
+
+  ;; Integer of 1 to 19 digits from lo to hi, or nil.
+  (def- integer-in ((text str) (lo int) (hi int)) -> (? int)
+    (if (and (fx> (len text) 0) (fx<= (len text) 19) (digits-p text 0))
+      (let ((n (string-to-number text))) (if (and (>= n lo) (<= n hi)) n nil))
+      nil))
+
+  ;; JSON number from lo to hi, or nil.
+  (def- (measure a) ((x a) (lo f64) (hi f64)) -> (? f64)
+    (if (or (numberp x) (f64p x))
+      (let ((v (f64 x))) (if (and (or (f64> v lo) (f64= v lo)) (or (f64< v hi) (f64= v hi))) v nil))
+      nil))
+
+  ;; Largest measurement. Divisors are at least 0.001, so every ratio stays below 2^52 and can be rounded exactly.
+  (def- largest () -> f64 1000000000000.0)
+
+  ;; Nonnegative number in the JSON grammar without blanks, which starts and ends with a digit, or nil.
+  (def- number-in ((text str) (lo f64) (hi f64)) -> (? f64)
+    (if (or (equal text "") (not (digits-p (sub text 0 1) 0)) (not (digits-p text (fx- (len text) 1))))
+      nil
+      (let ((r (j/decode text))) (if (eq (car r) 'ok) (measure (cdr r) lo hi) nil))))
+
+  ;; Path of a program or script that starts with no dash.
+  (def- plain-path ((path str)) -> str
+    (if (string-eq-at path 0 "-") (cat "./" path) path))
+
+  ;; Workloads of a comma-separated list. Blank entries are skipped.
+  (def- read-workloads ((names StrList) (seen StrMap) (acc (list Workload))) -> (res/Result (list Workload) str)
+    (if (null names)
+      (if (null acc) (res/Err "--workloads names no workload") (res/Ok (reverse acc)))
+      (let* ((name (car names)) (w (workload-named name)))
+        (cond ((equal name "") (read-workloads (cdr names) seen acc))
+              ((null w) (res/Err (cat "unknown workload " (format-sexp name))))
+              ((has seen name) (res/Err (cat "repeated workload " name)))
+              (t (read-workloads (cdr names) (put seen name "") (cons w acc)))))))
+
+  ;; First required option that is missing, or nil.
+  (def- missing ((names StrList) (given StrMap)) -> (? str)
+    (cond ((null names) nil) ((has given (car names)) (missing (cdr names) given)) (t (car names))))
+
+  ;; Check the values of all options.
+  (def- check-settings ((given StrMap)) -> Cli
+    (let* ((value (lambda ((name str) (default str)) -> str (map-get-or given name default)))
+           (absent (missing (list "--alien-bin" "--py-bin" "--pt-script" "--out") given))
+           (blocks (integer-in (value "--blocks" "5") 1 2147483647))
+           (warmup (integer-in (value "--warmup" "10") 0 2147483647))
+           (steps (integer-in (value "--steps" "30") 1 2147483647))
+           (mode (value "--compile-mode" "default")) (fp8 (value "--fp8" "0")) (peak (value "--peak-tflops" ""))
+           (tflops (number-in peak 1.0 (largest))))
+      (cond
+        ((not (null absent)) (Bad (cat "missing required option " absent)))
+        ((null blocks) (Bad "--blocks must be an integer from 1 to 2147483647"))
+        ((null warmup) (Bad "--warmup must be an integer from 0 to 2147483647"))
+        ((null steps) (Bad "--steps must be an integer from 1 to 2147483647"))
+        ((not (member-p mode (list "eager" "default" "reduce-overhead" "max-autotune-no-cudagraphs")))
+         (Bad (cat "invalid --compile-mode " (format-sexp mode))))
+        ((not (or (equal fp8 "0") (equal fp8 "1"))) (Bad "--fp8 must be 0 or 1"))
+        ((and (null tflops) (has given "--peak-tflops")) (Bad "--peak-tflops must be a number from 1 to 1e12"))
+        (t (match (read-workloads (split (value "--workloads" "W1_1B_none,W2_3B_full,W3_8B_lora,W4_8B_grpo") 0 nil) (map) nil)
+             ((res/Err msg) (Bad msg))
+             ((res/Ok ws)
+              (Settings (make-plan (plain-path (value "--alien-bin" "")) (plain-path (value "--py-bin" ""))
+                                   (plain-path (value "--pt-script" "")) ws (fixnum-of blocks) (fixnum-of warmup)
+                                   (fixnum-of steps) mode (equal fp8 "1") tflops (value "--out" "")))))))))
+
+  ;; Checked integer as a fixnum.
+  (def- fixnum-of ((n (? int))) -> i64
+    (if (and (not (null n)) (fixnump n)) n 0))
+
+  ;; Collect "--name VALUE" and "--name=VALUE". An error anywhere wins over help.
+  (def- scan-args ((args StrList) (given StrMap) (wants-help bool)) -> Cli
+    (if (null args)
+      (if wants-help (Help) (check-settings given))
+      (let* ((arg (car args)) (rest (cdr args)) (eq-at (string-find arg "=" 0)) (joined (fx>= eq-at 0))
+             (flag (if joined (sub arg 0 eq-at) arg))
+             (value (if joined (sub arg (fx+ eq-at 1) (len arg)) (list-head-or rest ""))))
+        (cond
+          ((or (equal arg "--help") (equal arg "-h")) (scan-args rest given t))
+          ((not (member-p flag (options))) (Bad (cat "unknown argument " (format-sexp arg))))
+          ((has given flag) (Bad (cat "repeated option " flag)))
+          ((or (equal value "") (and (not joined) (string-eq-at value 0 "-"))) (Bad (cat "missing value of " flag)))
+          (t (scan-args (if joined rest (cdr rest)) (put given flag value) wants-help))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; Help text.
+  (def help-text () -> str
+    (cat "usage: bench_abba.aln [-h] --alien-bin PROGRAM --py-bin PROGRAM --pt-script FILE --out FILE [OPTION]...\n\n"
+         "Benchmark AlienTrain-GPU against tuned PyTorch in balanced ABBA and BAAB blocks of isolated processes.\n\n"
+         "  -h, --help             show this help and exit\n"
+         "  --alien-bin PROGRAM    compiled AlienTrain-GPU benchmark (required)\n"
+         "  --py-bin PROGRAM       Python with PyTorch (required)\n"
+         "  --pt-script FILE       bench_pytorch_ref.py (required)\n"
+         "  --out FILE             results JSON, replaced atomically, mode 0644 less the umask (required). Missing directories\n"
+         "                         are created. No directory of the path may be a symbolic link, and each must be readable\n"
+         "  --workloads LIST       comma-separated: W1_1B_none, W1_1B_full, W2_3B_full, W3_8B_lora, W4_8B_grpo;\n"
+         "                         default W1_1B_none,W2_3B_full,W3_8B_lora,W4_8B_grpo\n"
+         "  --blocks N             blocks per workload, two runs per arm each; default 5. Certified results need at\n"
+         "                         least 5 blocks (10 runs per arm)\n"
+         "  --warmup N             warmup steps, from 0; default 10\n"
+         "  --steps N              timed steps, from 1; default 30\n"
+         "  --compile-mode MODE    eager, default, reduce-overhead or max-autotune-no-cudagraphs; default \"default\"\n"
+         "  --fp8 0|1              1 compares Alien FP8 with torchao Float8 on Hopper; default 0\n"
+         "  --peak-tflops X        dense BF16 peak TFLOPS from 1 to 1e12; default: looked up from the GPU name\n\n"
+         "Integers have at most 2147483647 as value. A value that starts with a dash, such as the file -x, must be\n"
+         "given as --out=-x. A program without a slash is looked up in PATH. Repeated options are errors.\n\n"
+         "nvidia-smi describes the GPU. With several GPUs, set CUDA_VISIBLE_DEVICES to a GPU UUID or pass --peak-tflops.\n"
+         "Compiler caches of both arms live in private directories below TMPDIR, which are removed at the end.\n\n"
+         "exit status: 0 success; 1 a failed run, check or write; 2 a bad command line\n"))
+
+  ;; ---- Rounding ----
+
+  ;; num / 2^shift rounded to the nearest integer, ties to even, for num < 2^67 and shift > 0.
+  (def- half-even ((num int) (shift i64)) -> int
+    (if (fx> shift 70)
+      0
+      (let* ((half (fx/ shift 2)) (d (* (fxshl 1 half) (fxshl 1 (fx- shift half)))) (q (/ num d)) (twice (* 2 (mod num d))))
+        (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q))))
+
+  ;; Decimal text of 0 <= x < 2^52 with 1 to 4 places, rounded once from the exact binary value like Python.
+  (def fixed ((x f64) (places i64)) -> str
+    (let* ((bits (f64->bits (if (f64> x 0.0) x 0.0))) (e (/ bits 4503599627370496))
+           (scale (case places (1 10) (2 100) (3 1000) (else 10000)))
+           (n (half-even (* scale (+ (mod bits 4503599627370496) 4503599627370496)) (fx- 1075 (if (fixnump e) e 0))))
+           (frac (str (mod n scale))))
+      (cat (str (/ n scale)) "." (sub "000" 0 (fx- places (len frac))) frac)))
+
+  ;; Number nearest to that text.
+  (def round-to ((x f64) (places i64)) -> f64
+    (option-f64 (number-in (fixed x places) 0.0 4503599627370496.0)))
+
+  ;; Number that is known to be present.
+  (def- option-f64 ((x (? f64))) -> f64
+    (if (null x) 0.0 x))
+
+  ;; Model FLOPs utilization in percent of a dense peak.
+  (def mfu-pct ((w Workload) (step-ms f64) (peak f64)) -> f64
+    (round-to (f64/ (f64* 100.0 (f64/ (useful-flops w) (f64* step-ms 0.001))) (f64* peak 1000000000000.0)) 2))
+
+  ;; ---- GPU ----
+
+  ;; True when text holds any of the parts.
+  (def- any-in-p ((text str) (parts StrList)) -> bool
+    (and (not (null parts)) (or (holds-p text (car parts)) (any-in-p text (cdr parts)))))
+
+  ;; Dense BF16 peak TFLOPS of a full GPU by name, or nil. The table is that of gpu_specs.py, which the PyTorch
+  ;; reference scripts still use. Change both together.
+  (def bf16-peak ((gpu str)) -> (? f64)
+    (let ((name (string-downcase gpu)))
+      (cond ((holds-p name "mig") nil)
+            ((holds-p name "gb200") 2500.0)
+            ((holds-p name "b200") 2250.0)
+            ((holds-p name "h200") 989.4)
+            ((any-in-p name (list "h100" "h800"))
+             (cond ((holds-p name "pcie") 756.5) ((holds-p name "nvl") 835.5) (t 989.4)))
+            ((any-in-p name (list "a100" "pg509")) 312.0)
+            (t nil))))
+
+  ;; Dense FP8 peak TFLOPS of a Hopper or Blackwell GPU with a known BF16 peak, or nil.
+  (def fp8-peak ((gpu str) (arch str) (bf16 (? f64))) -> (? f64)
+    (let ((name (string-downcase gpu)))
+      (if (and (not (null bf16))
+               (or (member-p arch (list "sm_90a" "sm_90" "sm_100a" "sm_100"))
+                   (and (any-in-p name (list "h100" "h200" "h800" "b200")) (not (holds-p name "mig")))))
+        (round-to (f64* 2.0 bf16) 1)
+        nil)))
+
+  ;; SM architecture of a compute capability such as "9.0", or "unknown".
+  (def sm-arch ((capability str)) -> str
+    (let* ((dot (string-find capability "." 0))
+           (major (if (fx< dot 0) nil (integer-in (sub capability 0 dot) 0 999)))
+           (minor (if (fx< dot 0) nil (integer-in (sub capability (fx+ dot 1) (len capability)) 0 999))))
+      (cond ((or (null major) (null minor)) "unknown")
+            ((and (= major 9) (= minor 0)) "sm_90a")
+            ((and (= major 10) (= minor 0)) "sm_100a")
+            (t (cat "sm_" (str major) (str minor))))))
+
+  ;; How nvidia-smi can name logical CUDA device 0: not at all, as the only GPU of the host, or by UUID.
+  (data Selector (NoGpu) (OnlyGpu) (Uuid (uuid str)))
+
+  ;; Selector for a value of CUDA_VISIBLE_DEVICES, which is nil when unset. CUDA and nvidia-smi can number GPUs
+  ;; differently, so index 0 is only clear on a host with one GPU.
+  (def selector-of ((visible (? str))) -> Selector
+    (if (null visible)
+      (OnlyGpu)
+      (let* ((comma (string-find visible "," 0)) (first (trim (if (fx< comma 0) visible (sub visible 0 comma))))
+             (low (string-downcase first)))
+        (cond ((or (string-eq-at low 0 "gpu-") (string-eq-at low 0 "mig-")) (Uuid first))
+              ((equal first "0") (OnlyGpu))
+              (t (NoGpu))))))
+
+  ;; Arguments of nvidia-smi that list the UUIDs of all GPUs.
+  (def uuid-query () -> StrList
+    (list "--query-gpu=uuid" "--format=csv,noheader"))
+
+  ;; UUID in the only line of that list, or nil.
+  (def only-uuid ((csv str)) -> (? str)
+    (let ((line (trim csv)))
+      (if (or (equal line "") (string-eq-at line 0 "-") (fx>= (string-find line "\n" 0) 0)) nil line)))
+
+  ;; Arguments of nvidia-smi for the telemetry of one GPU.
+  (def telemetry-query ((uuid str)) -> StrList
+    (list "-i" uuid
+          "--query-gpu=uuid,name,compute_cap,driver_version,power.limit,power.draw,temperature.gpu,clocks.sm,clocks.mem,memory.total"
+          "--format=csv,noheader,nounits"))
+
+  ;; Telemetry of one GPU.
+  (struct Smi (uuid str) (name str) (capability str) (driver str) (limit f64) (draw f64) (temp f64) (sm f64) (mem f64) (vram f64))
+
+  ;; Numbers of all fields, or nil when one is unavailable.
+  (def- numbers ((fields StrList) (acc F64List)) -> (? F64List)
+    (if (null fields)
+      (reverse acc)
+      (let ((v (number-in (car fields) 0.0 (largest)))) (if (null v) nil (numbers (cdr fields) (cons v acc))))))
+
+  ;; Telemetry in the first line of a CSV answer, or nil when it is incomplete.
+  (def parse-smi ((csv str)) -> (? Smi)
+    (let* ((text (trim csv)) (nl (string-find text "\n" 0)) (line (if (fx< nl 0) text (sub text 0 nl)))
+           (fields (split line 0 nil)))
+      (if (fx< (length fields) 10)
+        nil
+        (let ((values (numbers (list (nth 4 fields) (nth 5 fields) (nth 6 fields) (nth 7 fields) (nth 8 fields) (nth 9 fields)) nil)))
+          (if (null values)
+            nil
+            (make-smi (nth 0 fields) (nth 1 fields) (nth 2 fields) (nth 3 fields) (nth 0 values) (nth 1 values) (nth 2 values)
+                      (nth 3 values) (nth 4 values) (round-to (f64/ (nth 5 values) 1024.0) 2)))))))
+
+  ;; Identity and peaks of the GPU with its telemetry, if any.
+  (struct Gpu (name str) (uuid str) (capability str) (vram (? f64)) (bf16 (? f64)) (fp8 (? f64)) (smi (? Smi)))
+
+  ;; Describe a GPU by telemetry and a given BF16 peak, either of which may be missing.
+  (def gpu-of ((smi (? Smi)) (peak (? f64))) -> Gpu
+    (let* ((name (if (null smi) "unknown" (smi-name smi)))
+           (capability (if (null smi) "unknown" (smi-capability smi)))
+           (bf16 (if (null peak) (bf16-peak name) peak)))
+      (make-gpu name (if (null smi) "unknown" (smi-uuid smi)) capability (if (null smi) nil (smi-vram smi)) bf16
+                (fp8-peak name (sm-arch capability) bf16) smi)))
+
+  ;; Same GPU with later telemetry.
+  (def live-gpu ((gpu Gpu) (smi (? Smi))) -> Gpu
+    (make-gpu (gpu-name gpu) (gpu-uuid gpu) (gpu-capability gpu) (gpu-vram gpu) (gpu-bf16 gpu) (gpu-fp8 gpu) smi))
+
+  ;; ---- JSON output ----
+
+  ;; Object of members that are JSON already.
+  (def- members ((fields Fields) (acc StrList)) -> str
+    (if (null fields)
+      (cat "{" (string-join (reverse acc) ",") "}")
+      (members (cdr fields) (cons (cat (j/encode (car (car fields))) ":" (cdr (car fields))) acc))))
+
+  ;; Number or null.
+  (def- maybe-number ((x (? f64))) -> str
+    (if (null x) "null" (j/encode x)))
+
+  ;; Telemetry of the GPU, or its identity alone when nvidia-smi gives none.
+  (def gpu-json ((gpu Gpu)) -> str
+    (let ((smi (gpu-smi gpu)))
+      (members
+        (append
+          (list (cons "gpu_name" (j/encode (gpu-name gpu))) (cons "gpu_uuid" (j/encode (gpu-uuid gpu)))
+                (cons "sm_arch" (j/encode (sm-arch (gpu-capability gpu)))) (cons "compute_cap" (j/encode (gpu-capability gpu)))
+                (cons "total_vram_gib" (maybe-number (gpu-vram gpu))) (cons "peak_bf16_tflops" (maybe-number (gpu-bf16 gpu)))
+                (cons "peak_fp8_tflops" (maybe-number (gpu-fp8 gpu))))
+          (if (null smi)
+            (list (cons "telemetry_status" "\"nvidia_smi_unavailable_or_unmapped\""))
+            (list (cons "driver" (j/encode (smi-driver smi))) (cons "power_limit_w" (j/encode (smi-limit smi)))
+                  (cons "power_draw_w" (j/encode (smi-draw smi))) (cons "temp_c" (j/encode (smi-temp smi)))
+                  (cons "sm_mhz" (j/encode (smi-sm smi))) (cons "mem_mhz" (j/encode (smi-mem smi))))))
+        nil)))
+
+  ;; ---- Children ----
+
+  ;; Arguments of one Alien run.
+  (def alien-argv ((p Plan) (program str) (w Workload)) -> StrList
+    (list program "--workload" (workload-name w) "--preset" (str (workload-preset w)) "--mode" (str (workload-mode w))
+          "--batch" (str (workload-batch w)) "--seq-len" (str (workload-seq w)) "--grad-accum" "1"
+          "--lora-r" (str (workload-lora w)) "--ckpt-mode" (str (workload-ckpt w)) "--graph" "1" "--deterministic" "0"
+          "--fp8" (if (plan-fp8 p) "1" "0") "--warmup" (str (plan-warmup p)) "--steps" (str (plan-steps p))))
+
+  ;; Arguments of one PyTorch run. started is the monotonic time from which the script measures its cold start.
+  (def pytorch-argv ((p Plan) (program str) (w Workload) (chunked bool) (steps i64) (peak f64) (started str)) -> StrList
+    (list program (plan-script p) "--workload" (workload-name w) "--compile-mode" (plan-mode p)
+          "--chunked" (if chunked "1" "0") "--pure-bf16" "0" "--fp8" (if (plan-fp8 p) "1" "0")
+          "--warmup" (str (plan-warmup p)) "--steps" (str steps) "--t0-monotonic" started "--peak-tflops" (j/encode peak)))
+
+  ;; Seconds with six decimals of a monotonic time in nanoseconds.
+  (def monotonic-text ((ns int)) -> str
+    (let ((frac (str (/ (mod ns 1000000000) 1000))))
+      (cat (str (/ ns 1000000000)) "." (sub "000000" 0 (fx- 6 (len frac))) frac)))
+
+  ;; Arms of a block in order: A is Alien and B is PyTorch. Every pair of blocks cancels a linear drift.
+  (def block-order ((block i64)) -> str
+    (if (fx= (fxmod block 2) 0) "ABBA" "BAAB"))
+
+  ;; True when a failed Alien run only missed the warmup check and may run once more.
+  (def warmup-retry-p ((out str) (err str)) -> bool
+    (or (holds-p out "warmup_unstable") (holds-p err "warmup_unstable")))
+
+  ;; ---- Results of children ----
+
+  ;; One checked run: measurements by name, other fields as JSON by name, exact counts, what is wrong with its FP8 recipe
+  ;; (if anything), the recipe without its layer count, and the complete object with the retry count.
+  (struct Run (nums (map str f64)) (texts StrMap) (committed int) (nonfinite int) (retries i64) (fault (? str)) (signature str) (json str))
+
+  ;; Erase the static type at the heterogeneous JSON boundary.
+  (def- (node a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; Member of a decoded object, or nil when it is absent. JSON null is not nil.
+  (def- (member-of v b) ((doc (map str v)) (key str)) -> b
+    (node (map-get-or doc key nil)))
+
+  ;; Last line that starts with "{", searching upwards from the line that ends at column end, or nil.
+  (def- last-object ((text str) (i i64) (end i64)) -> (? str)
+    (cond ((fx< i 0) nil)
+          ((and (fx> i 0) (not (fx= (byte text (fx- i 1)) 10))) (last-object text (fx- i 1) end))
+          ((and (fx< i end) (fx= (byte text i) 123)) (sub text i end))
+          (t (last-object text (fx- i 1) (fx- i 1)))))
+
+  ;; True when every element from column i has a finite binary64 value.
+  (def- (finite-array v) ((xs (vec v)) (i i64)) -> bool
+    (or (fx= i (len xs)) (and (finite-p (at xs i)) (finite-array xs (fx+ i 1)))))
+
+  ;; True when a decoded value has no integer beyond binary64. The decoder already rejects such floats and deep nesting.
+  (def- (finite-p v) ((x v)) -> bool
+    (cond ((mapp x) (map-fold (lambda ((ok bool) (_ str) (y v)) -> bool (and ok (finite-p y))) t (node x)))
+          ((vecp x) (finite-array (node x) 0))
+          ((and (numberp x) (not (fixnump x))) (let ((v (f64 x))) (and (f64< v (f64 "inf")) (f64> v (f64 "-inf")))))
+          (t t)))
+
+  ;; Decode the result line of a run and check that it is for the right workload.
+  (def- (result-object v) ((w Workload) (out str)) -> (res/Result (map str v) str)
+    (let ((line (last-object out (len out) (len out))))
+      (if (null line)
+        (res/Err "printed no JSON line")
+        (let ((r (j/decode (trim line))))
+          (cond ((not (eq (car r) 'ok)) (res/Err (cat "printed invalid JSON: " (node (cdr r)))))
+                ((not (finite-p (cdr r))) (res/Err "printed an integer outside the binary64 range"))
+                ((not (equal (member-of (node (cdr r)) "workload") (workload-name w))) (res/Err "printed no result for this workload"))
+                (t (res/Ok (node (cdr r)))))))))
+
+  ;; Add measurements to a map, or name the first that is missing or no number in range. Rates and step times divide
+  ;; other numbers, so they must be at least 0.001.
+  (def- (measures v) ((doc (map str v)) (keys StrList) (acc (map str f64))) -> (res/Result (map str f64) str)
+    (if (null keys)
+      (res/Ok acc)
+      (let* ((key (car keys)) (x (measure (member-of doc key) (if (member-p key (list "tok_per_s" "step_ms")) 0.001 0.0) (largest))))
+        (if (null x) (res/Err (cat "printed a missing or invalid " key)) (measures doc (cdr keys) (put acc key x))))))
+
+  ;; Exact count from 0 to 2^53, the default when absent, or nil.
+  (def- (count-of v) ((doc (map str v)) (key str) (default i64)) -> (? int)
+    (let ((x (if (has doc key) (member-of doc key) (node default))))
+      (if (and (numberp x) (>= x 0) (<= x 9007199254740992)) x nil)))
+
+  ;; Add optional string members as JSON, or name the first of another type.
+  (def- (texts v) ((doc (map str v)) (defaults (list (pair str str))) (acc StrMap)) -> (res/Result StrMap str)
+    (if (null defaults)
+      (res/Ok acc)
+      (let* ((key (car (car defaults))) (x (if (has doc key) (member-of doc key) (node (cdr (car defaults))))))
+        (if (stringp x) (texts doc (cdr defaults) (put acc key (j/encode x))) (res/Err (cat "printed an invalid " key))))))
+
+  ;; Combine the checked parts of a run.
+  (def- (run-of v) ((doc (map str v)) (steps i64) (retries i64) (nums (map str f64)) (strings StrMap) (fault (? str)) (signature str))
+    -> (res/Result Run str)
+    (let ((committed (count-of doc "committed_steps" steps)) (nonfinite (count-of doc "found_nonfinite" 0)))
+      (if (or (null committed) (null nonfinite))
+        (res/Err "printed an invalid committed_steps or found_nonfinite")
+        (res/Ok (make-run nums strings committed nonfinite retries fault signature (j/encode (put doc "warmup_retries" (node retries))))))))
+
+  ;; Check the output of an Alien run and derive its utilization, which it does not know.
+  (def parse-alien ((p Plan) (w Workload) (bf16 f64) (fp8 f64) (retries i64) (out str)) -> (res/Result Run str)
+    (match (result-object w out)
+      ((res/Err e) (res/Err e))
+      ((res/Ok doc)
+       (match (measures doc (list "tok_per_s" "step_ms" "cold_start_s" "host_submit_us" "slab_gib" "driver_delta_gib") (map))
+         ((res/Err e) (res/Err e))
+         ((res/Ok nums)
+          (let ((ms (map-get-or nums "step_ms" 1.0)))
+            (run-of doc (plan-steps p) retries
+              (put (put nums "mfu_bf16_equiv_pct" (mfu-pct w ms bf16)) "mfu_pct" (mfu-pct w ms (if (plan-fp8 p) fp8 bf16)))
+              (map) nil "")))))))
+
+  ;; What is wrong with the torchao metadata of an FP8 run, or nil. All four linears of each layer must be converted.
+  (def- (metadata-fault a b) ((w Workload) (version a) (recipe b)) -> (? str)
+    (let ((expected (fx* 4 (workload-layers w))))
+      (cond ((or (not (stringp version)) (equal (trim (node version)) "")) "has no torchao_version")
+            ((or (not (mapp recipe)) (not (equal (member-of (node recipe) "recipe") "tensorwise"))) "has no tensorwise fp8_recipe")
+            ((not (equal (member-of (node recipe) "converted_linears") expected))
+             (cat "does not have " (str expected) " converted_linears"))
+            (t nil))))
+
+  ;; Check the output of a PyTorch run. NVML memory only counts when nvidia-smi measured it.
+  (def parse-pytorch ((p Plan) (w Workload) (steps i64) (retries i64) (out str)) -> (res/Result Run str)
+    (match (result-object w out)
+      ((res/Err e) (res/Err e))
+      ((res/Ok doc)
+       (match (texts doc (list (cons "compile_scope" "unknown") (cons "mfu_peak_basis" "bf16_dense") (cons "nvml_source" "unknown")
+                               (cons "grpo_head_logit_dtype" "bf16")) (map))
+         ((res/Err e) (res/Err e))
+         ((res/Ok strings)
+          (let ((keys (list "tok_per_s" "step_ms" "mfu_pct" "mfu_bf16_equiv_pct" "cold_start_s" "host_submit_us" "alloc_gib" "reserved_gib"))
+                (version (member-of doc "torchao_version")) (recipe (member-of doc "fp8_recipe")))
+            (match (measures doc (if (nvml-p strings) (cons "nvml_peak_gib" keys) keys) (map))
+              ((res/Err e) (res/Err e))
+              ((res/Ok nums)
+               (cond
+                 ((not (or (null version) (j/json-null-p version) (stringp version))) (res/Err "printed an invalid torchao_version"))
+                 ((not (or (null recipe) (j/json-null-p recipe) (mapp recipe))) (res/Err "printed an invalid fp8_recipe"))
+                 (t (run-of doc steps retries nums
+                      (put (put strings "torchao_version" (j/encode version)) "fp8_recipe" (j/encode recipe))
+                      (if (plan-fp8 p) (metadata-fault w version recipe) nil)
+                      (if (mapp recipe)
+                        (cat (j/encode version) " " (j/encode (put (node recipe) "converted_linears" (node 0))))
+                        ""))))))))))))
+
+  ;; True when a run read its peak memory from nvidia-smi.
+  (def- nvml-p ((strings StrMap)) -> bool
+    (equal (map-get-or strings "nvml_source" "") "\"nvidia_smi\""))
+
+  ;; First FP8 run with bad metadata or with another recipe than the first run of the benchmark, or nil.
+  (def recipe-error ((p Plan) (expected str) (runs (list Run))) -> (? str)
+    (cond ((or (not (plan-fp8 p)) (null runs)) nil)
+          ((not (null (run-fault (car runs)))) (run-fault (car runs)))
+          ((not (equal (run-signature (car runs)) expected)) "has other torchao FP8 metadata than the first run")
+          (t (recipe-error p expected (cdr runs)))))
+
+  ;; ---- Statistics ----
+
+  ;; Insert into an ascending list of at most five numbers.
+  (def- insert ((x f64) (xs F64List)) -> F64List
+    (if (or (null xs) (not (f64> x (car xs)))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+  ;; Sort at most five numbers.
+  (def- sorted ((xs F64List) (acc F64List)) -> F64List
+    (if (null xs) acc (sorted (cdr xs) (insert (car xs) acc))))
+
+  ;; Medians of groups of five. group holds the n sorted numbers of the current one.
+  (def- group-medians ((xs F64List) (group F64List) (n i64) (acc F64List)) -> F64List
+    (cond ((fx= n 5) (group-medians xs nil 0 (cons (nth 2 group) acc)))
+          ((null xs) (if (fx= n 0) acc (cons (nth (fx/ n 2) group) acc)))
+          (t (group-medians (cdr xs) (insert (car xs) group) (fx+ n 1) acc))))
+
+  ;; Split numbers around a pivot and continue in the part that holds rank k.
+  (def- narrow ((xs F64List) (pivot f64) (k i64) (less F64List) (nless i64) (nequal i64) (more F64List)) -> f64
+    (cond ((null xs)
+           (cond ((fx< k nless) (select less k))
+                 ((fx< k (fx+ nless nequal)) pivot)
+                 (t (select more (fx- k (fx+ nless nequal))))))
+          ((f64< (car xs) pivot) (narrow (cdr xs) pivot k (cons (car xs) less) (fx+ nless 1) nequal more))
+          ((f64> (car xs) pivot) (narrow (cdr xs) pivot k less nless nequal (cons (car xs) more)))
+          (t (narrow (cdr xs) pivot k less nless (fx+ nequal 1) more))))
+
+  ;; Number of rank k, from 0, in ascending order. The median of medians is the pivot, so the worst case is linear.
+  (def select ((xs F64List) (k i64)) -> f64
+    (if (fx<= (length xs) 5)
+      (nth k (sorted xs nil))
+      (let ((medians (group-medians xs nil 0 nil)))
+        (narrow xs (select medians (fx/ (length medians) 2)) k nil 0 0 nil))))
+
+  ;; Median of a nonempty list, the mean of the middle two for an even count.
+  (def median ((xs F64List)) -> f64
+    (let* ((n (length xs)) (mid (fx/ n 2)))
+      (if (fx= (fxmod n 2) 1) (select xs mid) (f64/ (f64+ (select xs (fx- mid 1)) (select xs mid)) 2.0))))
+
+  ;; Quartile i, 1 to 3, of at least two numbers by the exclusive method of Python's statistics.quantiles.
+  (def quartile ((xs F64List) (i i64)) -> f64
+    (let* ((n (length xs)) (pos (fx* i (fx+ n 1))) (at4 (fx/ pos 4))
+           (j (cond ((fx< at4 1) 1) ((fx> at4 (fx- n 1)) (fx- n 1)) (t at4))) (delta (fx- pos (fx* j 4))))
+      (f64/ (f64+ (f64* (select xs (fx- j 1)) (f64 (fx- 4 delta))) (f64* (select xs j) (f64 delta))) 4.0)))
+
+  ;; Interquartile range, or the full range of fewer than four numbers.
+  (def- spread ((xs F64List)) -> f64
+    (let ((n (length xs)))
+      (if (fx< n 4) (f64- (select xs (fx- n 1)) (select xs 0)) (f64- (quartile xs 3) (quartile xs 1)))))
+
+  ;; Medians of resamples with replacement. left counts resamples and k the numbers in the current one.
+  (def- resampled ((xs f64-vec) (left i64) (k i64) (rng prop/PropRng) (sample F64List) (acc F64List)) -> F64List
+    (cond ((fx= left 0) acc)
+          ((fx= k (len xs)) (resampled xs (fx- left 1) 0 rng nil (cons (median sample) acc)))
+          (t (resampled xs left (fx+ k 1) (prop/rng-next rng) (cons (at xs (prop/rng-below rng (len xs))) sample) acc))))
+
+  ;; Bootstrap 95% confidence interval of the median: 2000 resamples from SplitMix64 with seed 42.
+  (def bootstrap-ci ((xs F64List)) -> (pair f64 f64)
+    (cond ((null xs) (cons 0.0 0.0))
+          ((null (cdr xs)) (cons (car xs) (car xs)))
+          (t (let ((medians (resampled (f64-vec-from-list xs) 2000 0 (prop/rng-from-seed 42) nil nil)))
+               (cons (round-to (select medians 50) 3) (round-to (select medians 1950) 3))))))
+
+  ;; Confidence interval as JSON.
+  (def- interval-json ((xs F64List)) -> str
+    (let ((ci (bootstrap-ci xs))) (cat "[" (j/encode (car ci)) "," (j/encode (cdr ci)) "]")))
+
+  ;; One measurement of all runs.
+  (def- column ((runs (list Run)) (key str) (acc F64List)) -> F64List
+    (if (null runs) (reverse acc) (column (cdr runs) key (cons (map-get-or (run-nums (car runs)) key 0.0) acc))))
+
+  ;; Rounded median of one measurement.
+  (def- middle ((runs (list Run)) (key str)) -> f64
+    (round-to (median (column runs key nil)) 3))
+
+  ;; Summary of one measurement as a JSON member. The interval of an arm resamples its runs.
+  (def- summary ((runs (list Run)) (key str) (name str)) -> (pair str str)
+    (let ((xs (column runs key nil)))
+      (cons name (members (list (cons "median" (j/encode (middle runs key))) (cons "iqr" (j/encode (round-to (spread xs) 3)))
+                                (cons "ci95" (interval-json xs)) (cons "n" (str (length xs)))) nil))))
+
+  ;; Ratio of the medians of the two runs per arm in every block, in order.
+  (def- block-speedups ((alien F64List) (torch F64List) (acc F64List)) -> F64List
+    (if (or (null alien) (null torch))
+      (reverse acc)
+      (block-speedups (cdr (cdr alien)) (cdr (cdr torch))
+        (cons (f64/ (median (list (nth 0 alien) (nth 1 alien))) (median (list (nth 0 torch) (nth 1 torch)))) acc))))
+
+  ;; ---- Report ----
+
+  ;; Totals of the step counts and retries of all runs as JSON members.
+  (def- totals ((runs (list Run)) (committed int) (nonfinite int) (retries i64)) -> Fields
+    (if (null runs)
+      (list (cons "committed_steps_total" (str committed)) (cons "found_nonfinite_total" (str nonfinite))
+            (cons "warmup_retries" (str retries)))
+      (let ((r (car runs)))
+        (totals (cdr runs) (+ committed (run-committed r)) (+ nonfinite (run-nonfinite r)) (fx+ retries (run-retries r))))))
+
+  ;; Summaries that both arms have.
+  (def- common ((runs (list Run)) (basis str)) -> Fields
+    (list (summary runs "tok_per_s" "tok_per_s") (summary runs "step_ms" "step_ms") (summary runs "mfu_pct" "mfu_pct")
+          (summary runs "mfu_bf16_equiv_pct" "mfu_bf16_equiv_pct") (cons "mfu_peak_basis" basis)))
+
+  ;; Source of the peak memory of all runs, or "mixed".
+  (def- memory-source ((runs (list Run)) (first str)) -> str
+    (cond ((null runs) first)
+          ((equal (map-get-or (run-texts (car runs)) "nvml_source" "") first) (memory-source (cdr runs) first))
+          (t "\"mixed\"")))
+
+  ;; Results of the Alien arm.
+  (def- alien-json ((p Plan) (runs (list Run))) -> str
+    (members
+      (append (common runs (if (plan-fp8 p) "\"fp8_dense\"" "\"bf16_dense\""))
+        (append (list (summary runs "cold_start_s" "cold_start_s") (summary runs "host_submit_us" "host_submit_us")
+                      (cons "slab_gib" (j/encode (middle runs "slab_gib")))
+                      (cons "driver_delta_gib" (j/encode (middle runs "driver_delta_gib"))))
+                (totals runs 0 0 0)))
+      nil))
+
+  ;; Results of the PyTorch arm. The compile scope and recipe are those of its first run.
+  (def- pytorch-json ((clean Run) (runs (list Run))) -> str
+    (let* ((first (run-texts (car runs))) (text (lambda ((key str)) -> (pair str str) (cons key (map-get-or first key "null"))))
+           (source (memory-source runs (map-get-or first "nvml_source" "null"))))
+      (members
+        (append (common runs (map-get-or first "mfu_peak_basis" "null"))
+          (append (list (text "compile_scope") (text "torchao_version") (text "fp8_recipe") (text "grpo_head_logit_dtype")
+                        (cons "cold_start_clean_s" (j/encode (map-get-or (run-nums clean) "cold_start_s" 0.0)))
+                        (summary runs "cold_start_s" "cold_start_warm_s") (summary runs "host_submit_us" "host_submit_us")
+                        (cons "alloc_gib" (j/encode (middle runs "alloc_gib"))) (cons "reserved_gib" (j/encode (middle runs "reserved_gib")))
+                        (cons "nvml_peak_gib" (if (equal source "\"nvidia_smi\"") (j/encode (middle runs "nvml_peak_gib")) "null"))
+                        (cons "nvml_source" source))
+                  (totals runs 0 0 0)))
+        nil)))
+
+  ;; Precision differences between the arms.
+  (def- precision-note ((p Plan) (w Workload)) -> str
+    (let ((grpo (fx= (workload-mode w) 2)))
+      (cond
+        ((plan-fp8 p)
+         (cat "Hopper FP8 E4M3/E5M2 dynamic tensorwise on Transformer layer linears (W_qkv, W_o, W_gu, W_down); "
+              "BF16/FP32 embeddings, norms, FA3, SwiGLU, LoRA, LMHead & FP32 master weights/AdamW"
+              (if grpo "; W4 Alien computes direct FP32 GRPO head logits vs PyTorch BF16 widened to FP32" "")
+              (if (fx= (workload-mode w) 0)
+                ""
+                (cat "; Alien " (if grpo "GRPO" "LoRA") " FP8 retains W_base BF16 plus FP8 static tail (+" (if grpo "13.44" "13.22")
+                     " GiB total FP8 slab: 13.00 GiB W_fp8/W_fp8_t + scales + FP8 work scratch for zero per-step weight cast)"))))
+        (grpo "W4 Alien computes direct FP32 GRPO head logits; PyTorch autocast computes BF16 head logits then widens to FP32")
+        (t "BF16 forward/activations, FP32 master weights & AdamW moments"))))
+
+  ;; Order and telemetry of a block as JSON.
+  (def block-json ((block i64) (gpu Gpu)) -> str
+    (members (list (cons "block" (str block)) (cons "order" (j/encode (block-order block))) (cons "gpu" (gpu-json gpu))) nil))
+
+  ;; Object for a companion run that failed.
+  (def error-json ((msg str)) -> str
+    (members (list (cons "error" (j/encode msg))) nil))
+
+  ;; Results of a workload as JSON and as a line for people.
+  (struct Report (entry str) (line str))
+
+  ;; Summarize a workload. standard and blocks are JSON already. The speedup interval resamples whole blocks.
+  (def report ((p Plan) (w Workload) (clean Run) (alien (list Run)) (torch (list Run)) (standard str) (blocks StrList)) -> Report
+    (let* ((ratios (block-speedups (column alien "tok_per_s" nil) (column torch "tok_per_s" nil) nil))
+           (a (middle alien "tok_per_s")) (b (middle torch "tok_per_s"))
+           (paired (round-to (median ratios) 4)) (pooled (round-to (f64/ a b) 4)))
+      (make-report
+        (members
+          (list (cons "alien" (alien-json p alien)) (cons "pytorch_chunked_compiled" (pytorch-json clean torch))
+                (cons "precision_note" (j/encode (precision-note p w))) (cons "pytorch_standard_ce_compiled" standard)
+                (cons "speedup_vs_pt_chunked" (j/encode paired)) (cons "speedup_pooled_median" (j/encode pooled))
+                (cons "speedup_block_ci95" (interval-json ratios)) (cons "blocks" (cat "[" (string-join blocks ",") "]")))
+          nil)
+        (cat "  " (workload-name w) ": Alien=" (fixed a 1) " tok/s vs PT-chunked=" (fixed b 1) " tok/s (block-paired "
+             (fixed paired 3) "x, pooled " (fixed pooled 3) "x), VRAM Alien drv=" (fixed (middle alien "driver_delta_gib") 2)
+             " GiB (slab=" (fixed (middle alien "slab_gib") 2) ") vs PT-res=" (fixed (middle torch "reserved_gib") 2) " GiB\n"))))
+
+  ;; Lines of the workloads object.
+  (def- workload-lines ((ws (list Workload)) (entries StrList) (acc StrList)) -> str
+    (if (or (null ws) (null entries))
+      (string-join (reverse acc) ",\n")
+      (workload-lines (cdr ws) (cdr entries) (cons (cat "    " (j/encode (workload-name (car ws))) ": " (car entries)) acc))))
+
+  ;; Complete results with one line per workload, in the layout of the other benchmark results.
+  (def results-json ((p Plan) (gpu Gpu) (entries StrList)) -> str
+    (cat "{\n  \"benchmark\": \"alien-train-gpu\",\n  \"hardware\": " (gpu-json gpu) ",\n  \"protocol\": "
+         (members
+           (list (cons "blocks" (str (plan-blocks p))) (cons "warmup_steps" (str (plan-warmup p)))
+                 (cons "timed_steps" (str (plan-steps p))) (cons "pt_compile_mode" (j/encode (plan-mode p)))
+                 (cons "fp8" (if (plan-fp8 p) "true" "false"))
+                 (cons "mfu_peak_basis" (if (plan-fp8 p) "\"fp8_dense\"" "\"bf16_dense\""))
+                 (cons "mfu_peak_tflops" (maybe-number (if (plan-fp8 p) (gpu-fp8 gpu) (gpu-bf16 gpu)))))
+           nil)
+         ",\n  \"workloads\": {\n" (workload-lines (plan-workloads p) entries nil) "\n  }\n}\n"))
+
+  ;; ---- File size limit and /proc parsers ----
+
+  ;; Index of the first non-space byte from column i, or (len text).
+  (def- skip-spaces ((text str) (i i64)) -> i64
+    (if (and (fx< i (len text)) (fx= (byte text i) 32)) (skip-spaces text (fx+ i 1)) i))
+
+  ;; True for ASCII space or horizontal tab.
+  (def- hspace-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Skip spaces and tabs from lo up to hi.
+  (def- skip-hspace ((text str) (lo i64) (hi i64)) -> i64
+    (if (and (fx< lo hi) (hspace-p (byte text lo))) (skip-hspace text (fx+ lo 1) hi) lo))
+
+  ;; Index of the first space or tab in [lo, hi), or hi.
+  (def- find-hspace ((text str) (lo i64) (hi i64)) -> i64
+    (if (and (fx< lo hi) (not (hspace-p (byte text lo)))) (find-hspace text (fx+ lo 1) hi) lo))
+
+  ;; Index of the first non-blank byte in [lo, hi), or hi.
+  (def- skip-blanks ((text str) (lo i64) (hi i64)) -> i64
+    (if (and (fx< lo hi) (blank-p (byte text lo))) (skip-blanks text (fx+ lo 1) hi) lo))
+
+  ;; Strip leading '0' digits from a non-empty all-digit string, preserving "0".
+  (def- strip-leading-zeros ((text str) (i i64)) -> str
+    (if (and (fx< (fx+ i 1) (len text)) (fx= (byte text i) 48))
+      (strip-leading-zeros text (fx+ i 1))
+      (sub text i (len text))))
+
+  ;; True when equal-length normalized unsigned decimal strings satisfy a <= b.
+  (def- udec-eq-le ((a str) (b str) (i i64)) -> bool
+    (if (fx>= i (len a))
+      t
+      (let ((ba (byte a i)) (bb (byte b i)))
+        (cond ((fx< ba bb) t)
+              ((fx> ba bb) nil)
+              (t (udec-eq-le a b (fx+ i 1)))))))
+
+  ;; True when normalized unsigned decimal strings satisfy a <= b.
+  (def- udec-le ((a str) (b str)) -> bool
+    (cond ((fx< (len a) (len b)) t)
+          ((fx> (len a) (len b)) nil)
+          (t (udec-eq-le a b 0))))
+
+  ;; Validate a finite unsigned 64-bit Linux rlim_t decimal token (1..20 digits, <= 2^64 - 2),
+  ;; returning its normalized decimal string or nil. Rejects >= 2^64 - 1 (RLIM_INFINITY).
+  (def- parse-rlim-u64 ((text str)) -> (? str)
+    (if (and (fx> (len text) 0) (fx<= (len text) 20) (digits-p text 0))
+      (let ((norm (strip-leading-zeros text 0)))
+        (if (udec-le norm "18446744073709551614") norm nil))
+      nil))
+
+  ;; Parse 1 to 20 decimal digits into a nonnegative integer <= INT64_MAX, or nil.
+  (def- decimal-loop ((text str) (i i64) (acc int)) -> (? int)
+    (if (fx>= i (len text))
+      (if (<= acc 9223372036854775807) acc nil)
+      (let ((b (byte text i)))
+        (if (and (fx>= b 48) (fx<= b 57)) (decimal-loop text (fx+ i 1) (+ (* acc 10) (fx- b 48))) nil))))
+
+  ;; Parse a nonnegative decimal integer of 1 to 20 digits <= INT64_MAX, or nil.
+  (def- parse-decimal-i64 ((text str)) -> (? int)
+    (if (and (fx> (len text) 0) (fx<= (len text) 20)) (decimal-loop text 0 0) nil))
+
+  ;; Validate an entire column-0 "Max file size" row in limits[i..nl):
+  ;;   "Max file size" + hspace+ + soft + hspace+ + hard + hspace+ + "bytes" + hspace*
+  ;; where soft and hard are each "unlimited" or a finite unsigned 64-bit Linux rlim_t decimal integer <= 2^64 - 2
+  ;; (18446744073709551614, rejecting >= 2^64 - 1), rejecting impossible pairs (soft == unlimited with finite hard,
+  ;; or finite soft > hard), wrong units, extra tokens, or CR before LF.
+  (def- parse-fsize-row ((limits str) (i i64) (nl i64)) -> (? str)
+    (let ((p (fx+ i 13)))
+      (if (or (fx>= p nl) (not (hspace-p (byte limits p))))
+        nil
+        (let* ((s0 (skip-hspace limits p nl)) (s1 (find-hspace limits s0 nl)))
+          (if (or (fx<= s1 s0) (fx>= s1 nl))
+            nil
+            (let* ((h0 (skip-hspace limits s1 nl)) (h1 (find-hspace limits h0 nl)))
+              (if (or (fx<= h1 h0) (fx>= h1 nl))
+                nil
+                (let* ((u0 (skip-hspace limits h1 nl)) (u1 (find-hspace limits u0 nl)))
+                  (if (or (fx<= u1 u0) (not (equal (sub limits u0 u1) "bytes"))
+                          (not (fx= (skip-hspace limits u1 nl) nl)))
+                    nil
+                    (let ((soft (sub limits s0 s1)) (hard (sub limits h0 h1)))
+                      (if (equal soft "unlimited")
+                        (if (equal hard "unlimited") soft nil)
+                        (let ((sn (parse-rlim-u64 soft)))
+                          (cond
+                            ((null sn) nil)
+                            ((equal hard "unlimited") sn)
+                            (t (let ((hn (parse-rlim-u64 hard)))
+                                 (if (and (not (null hn)) (udec-le sn hn)) sn nil))))))))))))))))
+
+  ;; Scan /proc/self/limits line-by-line for a unique, complete "\n"-terminated column-0 "Max file size" row.
+  ;; Fails closed on truncated lines (including trailing lines), indented or duplicate "Max file size" rows, or malformed rows.
+  (def- scan-fsize-limit ((limits str) (i i64) (found (? str))) -> (? str)
+    (if (fx>= i (len limits))
+      found
+      (let ((nl (string-find limits "\n" i)))
+        (if (fx< nl 0)
+          nil
+          (let ((j (skip-blanks limits i nl)))
+            (if (and (fx>= (fx- nl j) 13) (string-eq-at limits j "Max file size"))
+              (if (or (not (fx= j i)) (not (null found)))
+                nil
+                (let ((tok (parse-fsize-row limits i nl)))
+                  (if (null tok) nil (scan-fsize-limit limits (fx+ nl 1) tok))))
+              (scan-fsize-limit limits (fx+ nl 1) found)))))))
+
+  ;; True when RLIMIT_FSIZE, as listed in /proc/self/limits, admits a file of size bytes. With a finite soft limit
+  ;; above 2^63 - 1, Linux casts rlim_cur to negative loff_t and ends a process at its first write to a file, so such
+  ;; a soft limit admits nothing; a finite hard limit up to 2^64 - 2 is valid as long as soft <= hard.
+  (def limit-admits ((limits str) (size int)) -> bool
+    (let ((tok (scan-fsize-limit limits 0 nil)))
+      (cond ((or (null tok) (< size 0)) nil)
+            ((equal tok "unlimited") t)
+            (t (let ((limit (parse-decimal-i64 tok))) (and (not (null limit)) (>= limit size)))))))
+
+  ;; True when RLIMIT_FSIZE, as listed in /proc/self/limits, is literally unlimited.
+  (def limit-unlimited-p ((limits str)) -> bool
+    (equal (scan-fsize-limit limits 0 nil) "unlimited"))
+
+  ;; Value after a column-0 key followed by a literal tab ("pos:\t" or "flags:\t") on a complete "\n"-terminated line
+  ;; of /proc/self/fdinfo/<fd>, or nil. Rejects truncated lines, spaces instead of tab, empty values, and duplicate keys.
+  (def- fdinfo-value ((info str) (key str) (i i64) (found (? str))) -> (? str)
+    (if (fx>= i (len info))
+      found
+      (let ((nl (string-find info "\n" i)))
+        (if (fx< nl 0)
+          nil
+          (let ((klen (len key)))
+            (if (and (fx>= (fx- nl i) klen) (string-eq-at info i key))
+              (if (or (not (null found)) (fx<= (fx- nl i) (fx+ klen 1)) (not (fx= (byte info (fx+ i klen)) 9)))
+                nil
+                (fdinfo-value info key (fx+ nl 1) (sub info (fx+ (fx+ i klen) 1) nl)))
+              (fdinfo-value info key (fx+ nl 1) found)))))))
+
+  ;; Parse 1 to 22 octal digits into a nonnegative integer, or nil.
+  (def- octal-loop ((text str) (i i64) (acc int)) -> (? int)
+    (if (fx>= i (len text))
+      acc
+      (let ((b (byte text i)))
+        (if (and (fx>= b 48) (fx<= b 55)) (octal-loop text (fx+ i 1) (+ (* acc 8) (fx- b 48))) nil))))
+
+  ;; Parse the octal flags field of /proc/self/fdinfo/<fd>, or nil.
+  (def- parse-octal ((text (? str))) -> (? int)
+    (if (and (not (null text)) (fx> (len text) 0) (fx<= (len text) 22)) (octal-loop text 0 0) nil))
+
+  ;; True when writing byte-len bytes to a regular file descriptor with the given /proc/self/limits, /proc/self/fdinfo/<fd>,
+  ;; and st_size is admitted by RLIMIT_FSIZE. Uses st_size when O_APPEND (octal 02000 = 1024) is set, else pos:.
+  ;; Fails closed on missing or malformed limits, pos:, or flags:.
+  (def fd-limit-admits ((limits str) (fdinfo str) (file-size int) (byte-len i64)) -> bool
+    (let* ((pos-s (fdinfo-value fdinfo "pos:" 0 nil))
+           (pos (if (null pos-s) nil (parse-decimal-i64 pos-s)))
+           (flags (parse-octal (fdinfo-value fdinfo "flags:" 0 nil))))
+      (if (or (null pos) (null flags) (< file-size 0) (fx< byte-len 0))
+        nil
+        (let ((start (if (= (mod (/ flags 1024) 2) 1) file-size pos)))
+          (limit-admits limits (+ start byte-len))))))
+
+  ;; Parse a positive 32-bit decimal integer (such as a PID), or nil.
+  (def parse-pos-int ((text str)) -> (? i64)
+    (let ((n (integer-in text 1 2147483647)))
+      (if (and (not (null n)) (fixnump n)) n nil)))
+
+  ;; Parse a nonnegative 64-bit decimal integer (such as /proc/<pid>/stat starttime), or nil.
+  (def parse-nonneg-int ((text str)) -> (? int)
+    (integer-in text 0 9223372036854775807))
+
+  ;; Index of the last ") " in text scanning backwards from i, or -1.
+  (def- last-rparen-space ((text str) (i i64)) -> i64
+    (cond ((fx< i 0) -1)
+          ((and (fx= (byte text i) 41) (fx< (fx+ i 1) (len text)) (fx= (byte text (fx+ i 1)) 32)) i)
+          (t (last-rparen-space text (fx- i 1)))))
+
+  ;; Split space-separated tokens from column i into a list in order.
+  (def- split-spaces ((text str) (i i64) (acc StrList)) -> StrList
+    (let ((j (skip-spaces text i)))
+      (if (fx>= j (len text))
+        (reverse acc)
+        (let ((sp (string-find text " " j)))
+          (if (fx< sp 0)
+            (reverse (cons (trim-range text j (len text)) acc))
+            (split-spaces text (fx+ sp 1) (cons (sub text j sp) acc)))))))
+
+  ;; Parse /proc/<pid>/stat into #(state pgrp session starttime) after the last ") ", or nil if malformed.
+  (def proc-stat-fields ((stat-text str)) -> (? (tuple str int int int))
+    (let ((rp (last-rparen-space stat-text (fx- (len stat-text) 1))))
+      (if (fx< rp 0)
+        nil
+        (let ((fs (split-spaces stat-text (fx+ rp 2) nil)))
+          (if (fx< (length fs) 20)
+            nil
+            (let ((state (nth 0 fs)) (pgrp (integer-in (nth 2 fs) 0 2147483647))
+                  (sid (integer-in (nth 3 fs) 0 2147483647)) (start (integer-in (nth 19 fs) 0 9223372036854775807)))
+              (if (or (null pgrp) (null sid) (null start)) nil (vec state pgrp sid start)))))))))
