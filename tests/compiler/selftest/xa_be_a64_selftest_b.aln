@@ -1976,6 +1976,17 @@
                      (not (equal rn 29)) (not (equal rn 28)))))
       (xa-be-a64-st-nonfp-mem-cnt (cdr ir) store-p (if hit (fx+ n 1) n)))))
 
+;; Collect AArch64 DMB/DSB fence ops in order from an IR list for MMIO/C11 fence checks.
+(def- xa-be-a64-st-fence-ops (ir acc)
+  (cond
+    ((null ir) (reverse acc))
+    ((and (pairp (car ir))
+          (let ((op (car (car ir))))
+            (or (eq op 'dmb-ish) (eq op 'dmb-ishld) (eq op 'dmb-osh) (eq op 'dmb-oshld)
+                (eq op 'dsb-sy) (eq op 'dsb-ish) (eq op 'dsb-ishst))))
+     (xa-be-a64-st-fence-ops (cdr ir) (cons (car (car ir)) acc)))
+    (t (xa-be-a64-st-fence-ops (cdr ir) acc))))
+
 ;; Verify AArch64 lowering, non-pairing volatile guard, and barrier encodings for MMIO ops and hardware I/O fences.
 (def xa-be-a64-mmio-selftest ()
   (let* ((pr (xa-air-parse-str (xa-be-x64-mmio-selftest-src)))
@@ -2006,9 +2017,10 @@
              (fx= (xa-be-a64-st-nonfp-mem-cnt rw64 nil 0) 2)
              (not (xa-be-a64-ir-has-op-p pair64 'ldp-off))
              (fx= (xa-be-a64-st-nonfp-mem-cnt pair64 nil 0) 2)
-             (xa-be-a64-ir-has-op-p leg 'dmb-ish)
+             (equal (xa-be-a64-st-fence-ops leg nil) (list 'dmb-ish 'dmb-ishld 'dmb-ish))
+             (equal (xa-be-a64-st-fence-ops (nth 3 ai) nil) (list 'dmb-ish 'dmb-ishld 'dmb-ish))
              (not (xa-be-a64-ir-has-op-p leg 'dmb-osh)) (not (xa-be-a64-ir-has-op-p leg 'dmb-oshld))
-             (not (xa-be-a64-ir-has-op-p leg 'dmb-ishld)) (not (xa-be-a64-ir-has-op-p leg 'dsb-sy))
+             (not (xa-be-a64-ir-has-op-p leg 'dsb-sy))
              (xa-be-a64-rcs-known-op-p 'dmb-oshld) (xa-be-a64-rcs-known-op-p 'dmb-osh)
              (null (xa-be-a64-chk-one-inst '(dmb-oshld) 0 nil))
              (null (xa-be-a64-chk-one-inst '(dmb-osh) 0 nil))
