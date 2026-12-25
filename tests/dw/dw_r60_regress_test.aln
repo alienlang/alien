@@ -606,7 +606,7 @@
               (_c (fd-close fd)))
          0)))))
 
-;; Spawn an external OS process holding exclusive .commit.flock for hold-ms (self-re-exec first, flock(1) fallback under qemu).
+;; Hold exclusive .commit.flock in a child process (self-re-exec for hold-ms, else 0.4s via flock(1) or macOS lockf(1) -k).
 ;; Returns (cons proc-handle locked-ok); any handle >= 0 must be reaped with proc-wait.
 (def- spawn-external-flock-blocker ((lock-path str) (hold-ms i64)) -> (pair i64 bool) (!fs-ro !exec)
   (let* ((exe (sys-readlink "/proc/self/exe"))
@@ -617,11 +617,13 @@
          (argv
            (if (not (null self-argv))
              self-argv
-             (let ((flock-bin (sh/which "flock")))
-               (if (stringp flock-bin)
-                 (list flock-bin "-x" lock-path "/bin/sh" "-c"
-                       "printf 'LOCKED\\n'; sleep 0.4 || sleep 1")
-                 nil)))))
+             (let* ((flock-bin (sh/which "flock"))
+                    (lockf-bin (if (stringp flock-bin) nil (sh/which "lockf")))
+                    (hold "printf 'LOCKED\\n'; sleep 0.4 || sleep 1"))
+               (cond
+                 ((stringp flock-bin) (list flock-bin "-x" "--" lock-path "/bin/sh" "-c" hold))
+                 ((stringp lockf-bin) (list lockf-bin "-k" "--" lock-path "/bin/sh" "-c" hold))
+                 (t nil))))))
     (if (null argv)
       (cons -1 nil)
       (let* ((h (proc-spawn argv))
