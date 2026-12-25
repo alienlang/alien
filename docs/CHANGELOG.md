@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added [AlienTouch](touch.md) tests for Android role lengths, UIKit role IDs and mixed Clang Wasm witnesses.
 - The [KV-cache decode benchmark](../bench/ml/xform/README.md) now has a pure Alien driver instead of a shell script.
   It checks all settings before any GPU work, finds its own checkout and replaces each log atomically.
 - `alien-run` now exits 1 instead of dying from `SIGXFSZ` when the output of a script would exceed `RLIMIT_FSIZE`. It

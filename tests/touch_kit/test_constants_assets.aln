@@ -198,47 +198,94 @@
     (fx+ (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))
          (check-icons-loop ios-tab all 0))))
 
-;; Inspect the Android SDK parser itself, not the role names in its style comments.
-(def- android-role-parser ((forms (list any))) -> (list any)
+;; Inspect only the named Typed Alien-S definition, never role names in host comments.
+(def- chrome-leaf ((forms (list any)) (name sym)) -> (list any)
   (cond
     ((null forms) nil)
-    ((and (pairp (car forms)) (eq (car (car forms)) 'def)
-          (eq (cadr (car forms)) 'am_sdk_s_chrome_role_id)) (car forms))
-    (t (android-role-parser (cdr forms)))))
+    ((and (pairp (car forms)) (eq (car (car forms)) 'def) (eq (cadr (car forms)) name)) (car forms))
+    (t (chrome-leaf (cdr forms) name))))
 
-;; The SDK rejects a mismatch at any byte of the shared prefix before matching suffixes.
-(def- android-prefix? ((parser (list any)) (i i64) (guards (list any))) -> bool
+;; Android rejects any mismatch; UIKit requires all seven bytes to match.
+(def- chrome-prefix ((ios bool) (i i64) (guards (list any))) -> (list any)
   (if (fx< i 0)
-    (not (null (member (list 'if (cons 'or guards) '(return 0)) parser)))
-    (let ((guard (list '!= (list 'ptr-load-u8 'utf8 i) (byte "chrome:" i))))
-      (android-prefix? parser (fx- i 1) (cons guard guards)))))
+    (list 'if (if ios (list 'not (cons 'and guards)) (cons 'or guards)) '(return 0))
+    (let* ((load (if ios (list 'at 'r i) (list 'ptr-load-u8 'utf8 i)))
+           (guard (list (if ios '= '!=) load (byte "chrome:" i))))
+      (chrome-prefix ios (fx- i 1) (cons guard guards)))))
 
 ;; The SDK compares the suffix after "chrome:" as two zero-padded little-endian words.
-(def- android-role-arm? ((parser (list any)) (role str) (id i64)) -> bool
-  (let* ((padded (s/pad-right role 23 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0))))
-         (call (list 'call-leaf 'am_sdk_s_match_suffix 'utf8 'slen (len role)
-                     (bytes-u64-at padded 7) (bytes-u64-at padded 15))))
+(def- android-role-arm? ((parser (list any)) (role str) (id i64) (lo int) (hi int)) -> bool
+  (let ((call (list 'call-leaf 'am_sdk_s_match_suffix 'utf8 'slen (len role) lo hi)))
     (and (s/starts-with role "chrome:")
          (not (null (member (list 'if (list '= call 1) (list 'return id)) parser))))))
 
-;; Verify all 11 roles against the iOS host, Android SDK dispatch IDs and Kit validator.
-(def- check-chrome-loop ((ios-hdr str) (parser (list any)) (roles (list str)) (id i64) (fails i64)) -> i64 !io
+;; UIKit packs traits above the low byte consumed by CHROME_ID and am_uikit_s_chrome_style.
+(def- ios-role-id ((arms (list any)) (test (list any))) -> i64
+  (cond
+    ((null arms) 0)
+    ((and (fx= (len (car arms)) 3) (eq (car (car arms)) 'if) (equal (cadr (car arms)) test))
+     (let ((ret (nth 2 (car arms))))
+       (if (and (pairp ret) (fx= (len ret) 2) (eq (car ret) 'return) (integerp (cadr ret)))
+         (fxand (cadr ret) 255) 0)))
+    (t (ios-role-id (cdr arms) test))))
+
+;; Check the ordered selectors of a UIKit style cond, including its default arm.
+(def- style-keys? ((arms (list any)) (keys (list any))) -> bool
+  (if (null keys) (null arms)
+    (and (pairp arms) (equal (car (car arms)) (car keys)) (style-keys? (cdr arms) (cdr keys)))))
+
+;; Tabbar, fab, light card and heart burst share the final shadow branch (heart burst is its default).
+(def- ios-style-dispatch? ((style (list any))) -> bool
+  (and (fx= (len style) 7)
+       (equal (nth 5 style) '(if (or (ptr-null? out) (< id 1) (> id 11) (< dark 0) (> dark 1)) (return -1)))
+       (let* ((dispatch (car (reverse (nth 6 style))))
+              (shadow (car (reverse dispatch)))
+              (ret (car (reverse shadow))))
+         (and (eq (car dispatch) 'cond)
+              (style-keys? (cdr dispatch) '((= id 1) (= id 2) (= id 4) (= id 5) (= id 6) (= id 7) (= id 8)
+                                            (and (= id 10) (= dark 1)) t))
+              (eq (car ret) 'return) (eq (car (cadr ret)) 'cond)
+              (style-keys? (cdr (cadr ret)) '((= id 3) (= id 9) (= id 10) t))))))
+
+;; Derive both parsers' suffix words from the Kit token. UIKit omits w1 for suffixes up to eight bytes.
+(def- check-chrome-loop ((ios (list any)) (parser (list any)) (roles (list (pair str i64)))
+                         (id i64) (fails i64)) -> i64 !io
   (if (null roles) fails
-    (let* ((r (car roles))
+    (let* ((r (car (car roles))) (ios-id (cdr (car roles)))
+           (padded (s/pad-right r 23 (bytes-byte 0)))
+           (lo (bytes-u64-at padded 7)) (hi (bytes-u64-at padded 15))
+           (test (list 'and (list '= 'sl (fx- (len r) 7)) (list '= 'w0 lo)))
+           (got (ios-role-id ios (if (fx<= (len r) 15) test (append test (list (list '= 'w1 hi))))))
            (f1 (chk (th/chrome-role-valid? r) (cat "chrome-role-valid? false for " r)))
-           (f2 (chk (s/contains ios-hdr r) (cat "iOS host missing chrome role " r)))
-           (f3 (chk (android-role-arm? parser r id) (cat "am_sdk_leaf_s.aln expected " r " -> " (str id)))))
-      (check-chrome-loop ios-hdr parser (cdr roles) (fx+ id 1) (fx+ fails (fx+ f1 (fx+ f2 f3)))))))
+           (f2 (chk (fx= got ios-id) (cat "am_uikit_s_chrome_bits " r ": got=" (str got) " want=" (str ios-id))))
+           (f3 (chk (android-role-arm? parser r id lo hi) (cat "am_sdk_leaf_s.aln expected " r " -> " (str id)))))
+      (check-chrome-loop ios parser (cdr roles) (fx+ id 1) (fx+ fails (fx+ f1 (fx+ f2 f3)))))))
 
 ;; Cross-check the exact 11 verified chrome:* tokens and verify rejection of invented roles.
 (def- test-chrome-roles () -> i64 (!io !fs-ro)
-  (let* ((ios-hdr (cat (read-file "ext/touch/ios/AMUIKitHostChrome.h")
-                       (read-file "ext/touch/ios/AMUIKitHost.m")))
-         (parser (android-role-parser (parse-lisp (read-file "ext/touch/android/sdk/am_sdk_leaf_s.aln"))))
-         ;; Android SDK role IDs 1..11 (card follows fab).
-         (roles (list (th/CHROME-ROOT) (th/CHROME-NAV) (th/CHROME-TABBAR) (th/CHROME-TAB-ACTIVE)
-                      (th/CHROME-CHIP) (th/CHROME-CHIP-ACTIVE) (th/CHROME-ACTION-BTN) (th/CHROME-FAB)
-                      (th/CHROME-CARD) (th/CHROME-GLASS-PILL) (th/CHROME-HEART-BURST)))
+  (let* ((uikit (parse-lisp (read-file "ext/touch/ios/am_uikit_leaf_s.aln")))
+         (bits (chrome-leaf uikit 'am_uikit_s_chrome_bits))
+         (body (if (fx= (len bits) 6) (nth 5 bits) nil))
+         (suffix (if (fx= (len body) 6) (nth 5 body) nil))
+         (sdk (parse-lisp (read-file "ext/touch/android/sdk/am_sdk_leaf_s.aln")))
+         (parser (chrome-leaf sdk 'am_sdk_s_chrome_role_id))
+         ;; In Android ID order, paired with UIKit IDs (glass_pill is 4 on iOS, 10 on Android).
+         (roles (list (cons (th/CHROME-ROOT) 1) (cons (th/CHROME-NAV) 2) (cons (th/CHROME-TABBAR) 3)
+                      (cons (th/CHROME-TAB-ACTIVE) 5) (cons (th/CHROME-CHIP) 6) (cons (th/CHROME-CHIP-ACTIVE) 7)
+                      (cons (th/CHROME-ACTION-BTN) 8) (cons (th/CHROME-FAB) 9) (cons (th/CHROME-CARD) 10)
+                      (cons (th/CHROME-GLASS-PILL) 4) (cons (th/CHROME-HEART-BURST) 11)))
+         (bounds (chk (and (fx> (len parser) 5)
+                           (equal (nth 5 parser) '(if (or (ptr-null? utf8) (< slen 10) (> slen 18)) (return 0))))
+                      "Android chrome role length guard: 10..18 bytes including chrome:heart_burst"))
+         (prefix (chk (and (fx> (len parser) 6) (equal (nth 6 parser) (chrome-prefix nil 6 nil)))
+                      "Android chrome: prefix"))
+         (entry (chk (and (fx= (len suffix) 14) (eq (car body) 'let)
+                          (equal (nth 2 body) '(if (or (slice-null? r) (< n 8) (> n 23)) (return 0)))
+                          (equal (nth 3 body) (chrome-prefix t 6 nil))
+                          (eq (car suffix) 'let) (equal (cadr suffix) '((sl i64 (- n 7))))
+                          (equal (nth 13 suffix) '(return 0))) "UIKit chrome: guard and 11 suffix arms"))
+         (style (chk (ios-style-dispatch? (chrome-leaf uikit 'am_uikit_s_chrome_style))
+                     "UIKit chrome style dispatch IDs"))
          (f0 (chk (fx= (len roles) 11) "exact 11 chrome roles"))
          (f1 (chk (not (th/chrome-role-valid? "chrome:avatar")) "reject chrome:avatar"))
          (f2 (chk (not (th/chrome-role-valid? "chrome:badge")) "reject chrome:badge"))
@@ -248,7 +295,8 @@
          (f5 (chk (equal (ui/vnode-get-str (th/kit-badge 1 (th/theme-light) "NEW" nil) (p/AM-PROP-A11Y-ROLE)) "")
                   "kit-badge has zero chrome:* role")))
     (fx+ (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))
-         (check-chrome-loop ios-hdr parser roles 1 (chk (android-prefix? parser 6 nil) "Android chrome: prefix")))))
+         (check-chrome-loop (if (fx= entry 0) (cddr suffix) nil) parser roles 1
+                            (fx+ (fx+ bounds prefix) (fx+ entry style))))))
 
 ;; Verify monotonicity and idempotence of slider-snap-q4 across [lo-10, hi+10].
 (def- check-slider-mono ((lo i64) (hi i64) (step i64) (v i64) (prev i64) (fails i64)) -> i64 !io
