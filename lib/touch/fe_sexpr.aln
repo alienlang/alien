@@ -78,6 +78,11 @@
           ((or (fx= b 9) (fx= b 13)) (skip-ws s (fx+ pos 1) n))
           (t pos)))))
 
+  ;; Zero-alloc pure-ASCII unescaped string end scanner: returns closing `"` offset >= 0, or -1 on escape/non-ASCII/EOF.
+  (def- scan-str-ascii-end ((s str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n) -1
+      (let ((b (byte s pos))) (cond ((fx= b 34) pos) ((or (fx= b 92) (fx>= b 128)) -1) (t (scan-str-ascii-end s (fx+ pos 1) n))))))
+
   ;; Fast-path scan for unescaped string literals: tracks ASCII bitmask `hi` to skip c/utf8-valid? on pure-ASCII strings.
   (def- scan-str-fast ((s str) (start i64) (pos i64) (n i64) (hi i64)) -> FeStep
     (if (fx>= pos n)
@@ -328,15 +333,17 @@
   (def- intern-kw ((s str) (p0 i64) (end i64) (al i64) (b i64) (nb i64)) -> str
     (if (fx< al 0) (intern-kw s p0 end 0 b nb)
       (case al
-        (2 (cond ((and (fx= b 115) (fx= nb 116)) "st")
-                 ((and (fx= b 105) (fx= nb 102)) "if")
-                 (t (sub s p0 end))))
+        (2 (cond ((and (fx= b 115) (fx= nb 116)) "st") ((and (fx= b 105) (fx= nb 102)) "if") (t (sub s p0 end))))
         (3 (cond ((and (fx= b 108) (fx= (bytes-u16-at s (fx+ p0 1)) 29797)) "let")
-                 ((and (fx= b 118) (fx= (bytes-u16-at s (fx+ p0 1)) 25445)) "vec")
-                 (t (sub s p0 end))))
+                 ((and (fx= b 118) (fx= (bytes-u16-at s (fx+ p0 1)) 25445)) "vec") (t (sub s p0 end))))
         (4 (if (and (fx= b 108) (string-eq-at s p0 "let*")) "let*" (sub s p0 end)))
         (6 (if (and (fx= b 118) (string-eq-at s p0 "v-text")) "v-text" (sub s p0 end)))
-        (8 (if (and (fx= b 105) (string-eq-at s p0 "int->str")) "int->str" (sub s p0 end)))
+        (7 (if (and (fx= b 115) (string-eq-at s p0 "str-cat")) "str-cat" (sub s p0 end)))
+        (8 (cond ((and (fx= b 105) (string-eq-at s p0 "int->str")) "int->str")
+                 ((and (fx= b 118) (string-eq-at s p0 "v-vstack")) "v-vstack")
+                 ((and (fx= b 118) (string-eq-at s p0 "v-hstack")) "v-hstack") (t (sub s p0 end))))
+        (10 (if (and (fx= b 109) (string-eq-at s p0 "make-style")) "make-style" (sub s p0 end)))
+        (13 (if (and (fx= b 100) (string-eq-at s p0 "default-style")) "default-style" (sub s p0 end)))
         (else (sub s p0 end)))))
 
   ;; Self-tail-recursive 6-GPR SExpr parser (zero TLS spills! mvd = mode(0..1) | depth<<2(2..15) | is-vec<<16 | no-pipe-thr<<17):
@@ -394,9 +401,12 @@
                                (let* ((pk (scan-atom-end-pk s p0 n 0)) (end (fxand pk 288230376151711743)))
                                  (parse-loop s end mvd (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc) val stk))))))))
                    ((fx= b 34)
-                    (match (scan-str-fast s p1 p1 n 0)
-                      ((StepErr code msg) (StepErr code msg))
-                      ((StepOk po) (parse-loop s (parseout-next po) mvd (cons (parseout-expr po) cur-acc) val stk))))
+                    (let ((se (scan-str-ascii-end s p1 n)))
+                      (if (fx>= se 0)
+                        (parse-loop s (fx+ se 1) mvd (cons (SStr (sub s p1 se)) cur-acc) val stk)
+                        (match (scan-str-fast s p1 p1 n 0)
+                          ((StepErr code msg) (StepErr code msg))
+                          ((StepOk po) (parse-loop s (parseout-next po) mvd (cons (parseout-expr po) cur-acc) val stk))))))
                    ((and (fx= b 45) (fx< (fx+ p1 1) n) (let ((d (byte s p1)) (b2 (byte s (fx+ p1 1)))) (and (fx>= d 48) (fx<= d 57) (or (fx= b2 32) (fx= b2 41)))))
                     (parse-loop s (fx+ p1 1) mvd (cons (SInt (fx- 48 (byte s p1))) cur-acc) val stk))
                    ((and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41))) (or (fx= b 43) (fx= b 45) (fx= b 42) (fx= b 62) (fx= b 60) (fx= b 61) (fx= b 47)))
@@ -443,9 +453,12 @@
                        (if (or (fx>= p1 n) (fx= (byte s p1) 41)) (StepErr (p/AM-ERR-INVALID) "dangling quote prefix")
                          (parse-loop s p1 (fxor npt (fxshl (fx+ depth 1) 2)) nil val (cons (PFPref tag depth) stk))))))
                   ((fx= b 34)
-                   (match (scan-str-fast s (fx+ p0 1) (fx+ p0 1) n 0)
-                     ((StepErr code msg) (StepErr code msg))
-                     ((StepOk po) (parse-loop s (parseout-next po) (fxor (fxor 2 npt) (fxshl depth 2)) nil (parseout-expr po) stk))))
+                   (let ((se (scan-str-ascii-end s (fx+ p0 1) n)))
+                     (if (fx>= se 0)
+                       (parse-loop s (fx+ se 1) (fxor (fxor 2 npt) (fxshl depth 2)) nil (SStr (sub s (fx+ p0 1) se)) stk)
+                       (match (scan-str-fast s (fx+ p0 1) (fx+ p0 1) n 0)
+                         ((StepErr code msg) (StepErr code msg))
+                         ((StepOk po) (parse-loop s (parseout-next po) (fxor (fxor 2 npt) (fxshl depth 2)) nil (parseout-expr po) stk))))))
                   ((fx= b 124)
                    (if (not (fx= npt 0)) (StepErr (p/AM-ERR-INVALID) "pipe in fast body")
                      (match (scan-pipe-sym s (fx+ p0 1) n nil)
