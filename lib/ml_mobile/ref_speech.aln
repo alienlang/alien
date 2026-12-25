@@ -263,16 +263,11 @@
   ;; True when every element of f64-vec v[i..n) is finite as binary32.
   (def- all-finite-f64v ((v f64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((finite32-p (f64-vec-ref v i)) (all-finite-f64v v (fx+ i 1) n)) (t nil)))
-  ;; Real part of binary32 twiddle multiply (xr + i*xi) * W_400^k (zero pair alloc, compact Wasm32).
-  (def- tw-re ((xr f64) (xi f64) (k i64) (twr f64-vec) (twi f64-vec)) -> f64
-    (if (fx= k 0) xr (f32-round (f64- (f32-round (f64* xr (f64-vec-ref twr k))) (f32-round (f64* xi (f64-vec-ref twi k)))))))
-  ;; Imag part of binary32 twiddle multiply (xr + i*xi) * W_400^k (zero pair alloc, compact Wasm32).
-  (def- tw-im ((xr f64) (xi f64) (k i64) (twr f64-vec) (twi f64-vec)) -> f64
-    (if (fx= k 0) xi (f32-round (f64+ (f32-round (f64* xr (f64-vec-ref twi k))) (f32-round (f64* xi (f64-vec-ref twr k)))))))
-  ;; Stage-1 real-input radix-5 Stockham butterfly (m=1, q=80, k=0, imag=0.0; skips all twiddles & imag math, 0 ULP exact).
-  (def- stockham-r5-s1 ((src &f64-vec) (dst !f64-vec) (c1 f64) (s1 f64) (c2 f64) (s2 f64) (s i64)) -> !f64-vec
+  ;; Stage-1 real-input radix-5 Stockham butterfly (m=1, q=80, k=0, imag=0.0; only 5 params -> 0 TLS spills, 0 ULP exact).
+  (def- stockham-r5-s1 ((src &f64-vec) (dst !f64-vec) (twr f64-vec) (twi f64-vec) (s i64)) -> !f64-vec
     (if (fx>= s 80) dst
-      (let* ((a0r (f64-vec-ref src s)) (a1r (f64-vec-ref src (fx+ s 80)))
+      (let* ((c1 (f64-vec-ref twr 80)) (s1 (f64-vec-ref twi 80)) (c2 (f64-vec-ref twr 160)) (s2 (f64-vec-ref twi 160))
+             (a0r (f64-vec-ref src s)) (a1r (f64-vec-ref src (fx+ s 80)))
              (a2r (f64-vec-ref src (fx+ s 160))) (a3r (f64-vec-ref src (fx+ s 240))) (a4r (f64-vec-ref src (fx+ s 320)))
              (t1r (f32-round (f64+ a1r a4r))) (t2r (f32-round (f64+ a2r a3r)))
              (d1r (f32-round (f64- a1r a4r))) (d2r (f32-round (f64- a2r a3r)))
@@ -288,26 +283,32 @@
                                                                   (fx+ o2 400) (f32-round (f64+ 0.0 n2r)))
                                                       (fx+ o3 400) (f32-round (f64- 0.0 n2r)))
                                          (fx+ o4 400) (f32-round (f64- 0.0 n1r)))))
-        (stockham-r5-s1 src d2 c1 s1 c2 s2 (fx+ s 1)))))
-  ;; One radix-5 Stockham DIT stage reading flat f64-vec src[0..400|400..800) into affine !f64-vec dst (hoisted c1/s1/c2/s2).
-  (def- stockham-r5-loop ((src &f64-vec) (dst !f64-vec) (twr f64-vec) (twi f64-vec)
-                          (c1 f64) (s1 f64) (c2 f64) (s2 f64) (m i64) (q i64) (s i64) (j i64)) -> !f64-vec
+        (stockham-r5-s1 src d2 twr twi (fx+ s 1)))))
+  ;; Stage-2 radix-5 Stockham DIT (m=5, q=16; only 6 params -> 0 TLS spills, 1 twiddle load/pair, 0 ULP exact).
+  (def- stockham-r5-s2 ((src &f64-vec) (dst !f64-vec) (twr f64-vec) (twi f64-vec) (s i64) (j i64)) -> !f64-vec
     (cond
-      ((fx>= s q) dst)
-      ((fx>= j m) (stockham-r5-loop src dst twr twi c1 s1 c2 s2 m q (fx+ s 1) 0))
+      ((fx>= s 16) dst)
+      ((fx>= j 5) (stockham-r5-s2 src dst twr twi (fx+ s 1) 0))
       (t
-       (let* ((i0 (fx+ (fx* s m) j)) (mq (fx* q m))
-              (i1 (fx+ i0 mq)) (i2 (fx+ i1 mq)) (i3 (fx+ i2 mq)) (i4 (fx+ i3 mq))
+       (let* ((c1 (f64-vec-ref twr 80)) (s1 (f64-vec-ref twi 80)) (c2 (f64-vec-ref twr 160)) (s2 (f64-vec-ref twi 160))
+              (i0 (fx+ (fx* s 5) j)) (i1 (fx+ i0 80)) (i2 (fx+ i0 160)) (i3 (fx+ i0 240)) (i4 (fx+ i0 320))
               (a0r (f64-vec-ref src i0)) (a0i (f64-vec-ref src (fx+ i0 400)))
-              (k1 (fx* q j)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1)) (k4 (fxshl k2 1))
               (x1r (f64-vec-ref src i1)) (x1i (f64-vec-ref src (fx+ i1 400)))
               (x2r (f64-vec-ref src i2)) (x2i (f64-vec-ref src (fx+ i2 400)))
               (x3r (f64-vec-ref src i3)) (x3i (f64-vec-ref src (fx+ i3 400)))
               (x4r (f64-vec-ref src i4)) (x4i (f64-vec-ref src (fx+ i4 400)))
-              (a1r (tw-re x1r x1i k1 twr twi)) (a1i (tw-im x1r x1i k1 twr twi))
-              (a2r (tw-re x2r x2i k2 twr twi)) (a2i (tw-im x2r x2i k2 twr twi))
-              (a3r (tw-re x3r x3i k3 twr twi)) (a3i (tw-im x3r x3i k3 twr twi))
-              (a4r (tw-re x4r x4i k4 twr twi)) (a4i (tw-im x4r x4i k4 twr twi))
+              (k1 (fxshl j 4)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1)) (k4 (fxshl k2 1))
+              (w1r (f64-vec-ref twr k1)) (w1i (f64-vec-ref twi k1)) (w2r (f64-vec-ref twr k2)) (w2i (f64-vec-ref twi k2))
+              (w3r (f64-vec-ref twr k3)) (w3i (f64-vec-ref twi k3)) (w4r (f64-vec-ref twr k4)) (w4i (f64-vec-ref twi k4))
+              (z0 (fx= j 0))
+              (a1r (if z0 x1r (f32-round (f64- (f32-round (f64* x1r w1r)) (f32-round (f64* x1i w1i))))))
+              (a1i (if z0 x1i (f32-round (f64+ (f32-round (f64* x1r w1i)) (f32-round (f64* x1i w1r))))))
+              (a2r (if z0 x2r (f32-round (f64- (f32-round (f64* x2r w2r)) (f32-round (f64* x2i w2i))))))
+              (a2i (if z0 x2i (f32-round (f64+ (f32-round (f64* x2r w2i)) (f32-round (f64* x2i w2r))))))
+              (a3r (if z0 x3r (f32-round (f64- (f32-round (f64* x3r w3r)) (f32-round (f64* x3i w3i))))))
+              (a3i (if z0 x3i (f32-round (f64+ (f32-round (f64* x3r w3i)) (f32-round (f64* x3i w3r))))))
+              (a4r (if z0 x4r (f32-round (f64- (f32-round (f64* x4r w4r)) (f32-round (f64* x4i w4i))))))
+              (a4i (if z0 x4i (f32-round (f64+ (f32-round (f64* x4r w4i)) (f32-round (f64* x4i w4r))))))
               (t1r (f32-round (f64+ a1r a4r))) (t1i (f32-round (f64+ a1i a4i)))
               (t2r (f32-round (f64+ a2r a3r))) (t2i (f32-round (f64+ a2i a3i)))
               (d1r (f32-round (f64- a1r a4r))) (d1i (f32-round (f64- a1i a4i)))
@@ -322,7 +323,7 @@
               (n1i (f32-round (f64+ (f32-round (f64* s1 d1i)) (f32-round (f64* s2 d2i)))))
               (n2r (f32-round (f64- (f32-round (f64* s2 d1r)) (f32-round (f64* s1 d2r)))))
               (n2i (f32-round (f64- (f32-round (f64* s2 d1i)) (f32-round (f64* s1 d2i)))))
-              (ob (fx+ (fx* s (fx* 5 m)) j)) (o1 (fx+ ob m)) (o2 (fx+ o1 m)) (o3 (fx+ o2 m)) (o4 (fx+ o3 m))
+              (ob (fx+ (fx* s 25) j)) (o1 (fx+ ob 5)) (o2 (fx+ ob 10)) (o3 (fx+ ob 15)) (o4 (fx+ ob 20))
               ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst ob y0r)
                                                                                 o1 (f32-round (f64- m1r n1i)))
                                                                    o2 (f32-round (f64- m2r n2i)))
@@ -332,29 +333,34 @@
                                                                    (fx+ o2 400) (f32-round (f64+ m2i n2r)))
                                                        (fx+ o3 400) (f32-round (f64- m2i n2r)))
                                           (fx+ o4 400) (f32-round (f64- m1i n1r)))))
-         (stockham-r5-loop src d2 twr twi c1 s1 c2 s2 m q s (fx+ j 1))))))
-  ;; One radix-4 Stockham DIT stage reading flat f64-vec src[0..400|400..800) into affine !f64-vec dst (zero alloc!).
-  (def- stockham-r4-loop ((src &f64-vec) (dst !f64-vec) (twr f64-vec) (twi f64-vec)
-                          (m i64) (q i64) (s i64) (j i64)) -> !f64-vec
+         (stockham-r5-s2 src d2 twr twi s (fx+ j 1))))))
+  ;; Stage-3 radix-4 Stockham DIT (m=25, q=4; only 6 params -> 0 TLS spills, 1 twiddle load/pair, 0 ULP exact).
+  (def- stockham-r4-s3 ((src &f64-vec) (dst !f64-vec) (twr f64-vec) (twi f64-vec) (s i64) (j i64)) -> !f64-vec
     (cond
-      ((fx>= s q) dst)
-      ((fx>= j m) (stockham-r4-loop src dst twr twi m q (fx+ s 1) 0))
+      ((fx>= s 4) dst)
+      ((fx>= j 25) (stockham-r4-s3 src dst twr twi (fx+ s 1) 0))
       (t
-       (let* ((i0 (fx+ (fx* s m) j)) (mq (fx* q m))
-              (i1 (fx+ i0 mq)) (i2 (fx+ i1 mq)) (i3 (fx+ i2 mq))
+       (let* ((i0 (fx+ (fx* s 25) j)) (i1 (fx+ i0 100)) (i2 (fx+ i0 200)) (i3 (fx+ i0 300))
               (a0r (f64-vec-ref src i0)) (a0i (f64-vec-ref src (fx+ i0 400)))
-              (k1 (fx* q j)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1))
               (x1r (f64-vec-ref src i1)) (x1i (f64-vec-ref src (fx+ i1 400)))
               (x2r (f64-vec-ref src i2)) (x2i (f64-vec-ref src (fx+ i2 400)))
               (x3r (f64-vec-ref src i3)) (x3i (f64-vec-ref src (fx+ i3 400)))
-              (a1r (tw-re x1r x1i k1 twr twi)) (a1i (tw-im x1r x1i k1 twr twi))
-              (a2r (tw-re x2r x2i k2 twr twi)) (a2i (tw-im x2r x2i k2 twr twi))
-              (a3r (tw-re x3r x3i k3 twr twi)) (a3i (tw-im x3r x3i k3 twr twi))
+              (k1 (fxshl j 2)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1))
+              (w1r (f64-vec-ref twr k1)) (w1i (f64-vec-ref twi k1))
+              (w2r (f64-vec-ref twr k2)) (w2i (f64-vec-ref twi k2))
+              (w3r (f64-vec-ref twr k3)) (w3i (f64-vec-ref twi k3))
+              (z0 (fx= j 0))
+              (a1r (if z0 x1r (f32-round (f64- (f32-round (f64* x1r w1r)) (f32-round (f64* x1i w1i))))))
+              (a1i (if z0 x1i (f32-round (f64+ (f32-round (f64* x1r w1i)) (f32-round (f64* x1i w1r))))))
+              (a2r (if z0 x2r (f32-round (f64- (f32-round (f64* x2r w2r)) (f32-round (f64* x2i w2i))))))
+              (a2i (if z0 x2i (f32-round (f64+ (f32-round (f64* x2r w2i)) (f32-round (f64* x2i w2r))))))
+              (a3r (if z0 x3r (f32-round (f64- (f32-round (f64* x3r w3r)) (f32-round (f64* x3i w3i))))))
+              (a3i (if z0 x3i (f32-round (f64+ (f32-round (f64* x3r w3i)) (f32-round (f64* x3i w3r))))))
               (t0r (f32-round (f64+ a0r a2r))) (t0i (f32-round (f64+ a0i a2i)))
               (t1r (f32-round (f64- a0r a2r))) (t1i (f32-round (f64- a0i a2i)))
               (t2r (f32-round (f64+ a1r a3r))) (t2i (f32-round (f64+ a1i a3i)))
               (t3r (f32-round (f64- a1r a3r))) (t3i (f32-round (f64- a1i a3i)))
-              (ob (fx+ (fx* s (fxshl m 2)) j)) (o1 (fx+ ob m)) (o2 (fx+ o1 m)) (o3 (fx+ o2 m))
+              (ob (fx+ (fx* s 100) j)) (o1 (fx+ ob 25)) (o2 (fx+ ob 50)) (o3 (fx+ ob 75))
               ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst ob (f32-round (f64+ t0r t2r)))
                                                                    o1 (f32-round (f64+ t1r t3i)))
                                                       o2 (f32-round (f64- t0r t2r))) o3 (f32-round (f64- t1r t3i))))
@@ -362,7 +368,35 @@
                                                                    (fx+ o1 400) (f32-round (f64- t1i t3r)))
                                                       (fx+ o2 400) (f32-round (f64- t0i t2i)))
                                           (fx+ o3 400) (f32-round (f64+ t1i t3r)))))
-         (stockham-r4-loop src d2 twr twi m q s (fx+ j 1))))))
+         (stockham-r4-s3 src d2 twr twi s (fx+ j 1))))))
+  ;; Stage-4 radix-4 Stockham DIT (m=100, q=1; only 5 params -> 0 TLS spills, writes only live bins 0..200, 0 ULP exact).
+  (def- stockham-r4-s4 ((src &f64-vec) (dst !f64-vec) (twr f64-vec) (twi f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j 100) dst
+      (let* ((a0r (f64-vec-ref src j)) (a0i (f64-vec-ref src (fx+ j 400)))
+             (x1r (f64-vec-ref src (fx+ j 100))) (x1i (f64-vec-ref src (fx+ j 500)))
+             (x2r (f64-vec-ref src (fx+ j 200))) (x2i (f64-vec-ref src (fx+ j 600)))
+             (x3r (f64-vec-ref src (fx+ j 300))) (x3i (f64-vec-ref src (fx+ j 700)))
+             (k2 (fxshl j 1)) (k3 (fx+ k2 j))
+             (w1r (f64-vec-ref twr j)) (w1i (f64-vec-ref twi j))
+             (w2r (f64-vec-ref twr k2)) (w2i (f64-vec-ref twi k2))
+             (w3r (f64-vec-ref twr k3)) (w3i (f64-vec-ref twi k3))
+             (z0 (fx= j 0))
+             (a1r (if z0 x1r (f32-round (f64- (f32-round (f64* x1r w1r)) (f32-round (f64* x1i w1i))))))
+             (a1i (if z0 x1i (f32-round (f64+ (f32-round (f64* x1r w1i)) (f32-round (f64* x1i w1r))))))
+             (a2r (if z0 x2r (f32-round (f64- (f32-round (f64* x2r w2r)) (f32-round (f64* x2i w2i))))))
+             (a2i (if z0 x2i (f32-round (f64+ (f32-round (f64* x2r w2i)) (f32-round (f64* x2i w2r))))))
+             (a3r (if z0 x3r (f32-round (f64- (f32-round (f64* x3r w3r)) (f32-round (f64* x3i w3i))))))
+             (a3i (if z0 x3i (f32-round (f64+ (f32-round (f64* x3r w3i)) (f32-round (f64* x3i w3r))))))
+             (t0r (f32-round (f64+ a0r a2r))) (t0i (f32-round (f64+ a0i a2i)))
+             (t1r (f32-round (f64- a0r a2r))) (t1i (f32-round (f64- a0i a2i)))
+             (t2r (f32-round (f64+ a1r a3r))) (t2i (f32-round (f64+ a1i a3i)))
+             (t3r (f32-round (f64- a1r a3r))) (t3i (f32-round (f64- a1i a3i)))
+             ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst j (f32-round (f64+ t0r t2r)))
+                                                                  (fx+ j 100) (f32-round (f64+ t1r t3i)))
+                                                     (fx+ j 400) (f32-round (f64+ t0i t2i)))
+                                         (fx+ j 500) (f32-round (f64- t1i t3r))))
+             ((d2 !f64-vec) (if z0 (f64-vec-set (f64-vec-set d1 200 (f32-round (f64- t0r t2r))) 600 (f32-round (f64- t0i t2i))) d1)))
+        (stockham-r4-s4 src d2 twr twi (fx+ j 1)))))
   ;; Builds windowed 400-sample frame into flat !f64-vec buf[0..400); buf[800]=1.0 on non-finite.
   (def- window-frame400 ((pcm f64-vec) (hann f64-vec) (base i64) (i i64) (buf !f64-vec)) -> !f64-vec
     (if (fx>= i 400)
@@ -393,12 +427,10 @@
              (bad (f64> (f64-vec-ref a0 800) 0.0)))
         (if bad
           (cons (rn/err-nonfinite) nil)
-          (let* ((c1 (f64-vec-ref twr 80)) (s1 (f64-vec-ref twi 80))
-                 (c2 (f64-vec-ref twr 160)) (s2 (f64-vec-ref twi 160))
-                 ((b1 !f64-vec) (stockham-r5-s1 a0 bb c1 s1 c2 s2 0))
-                 ((a2 !f64-vec) (stockham-r5-loop b1 a0 twr twi c1 s1 c2 s2 5 16 0 0))
-                 ((b3 !f64-vec) (stockham-r4-loop a2 b1 twr twi 25 4 0 0))
-                 ((a4 !f64-vec) (stockham-r4-loop b3 a2 twr twi 100 1 0 0))
+          (let* (((b1 !f64-vec) (stockham-r5-s1 a0 bb twr twi 0))
+                 ((a2 !f64-vec) (stockham-r5-s2 b1 a0 twr twi 0 0))
+                 ((b3 !f64-vec) (stockham-r4-s3 a2 b1 twr twi 0 0))
+                 ((a4 !f64-vec) (stockham-r4-s4 b3 a2 twr twi 0))
                  (pw (power201-loop a4 200 nil)))
             (if (not (car pw))
               (cons (rn/err-nonfinite) nil)
@@ -595,16 +627,17 @@
   ;; Copies ot[0..hd) into ov[0..hd) (8-wide AVX2).
   (def- copy-f32v ((src &f32-vec) (d i64) (hd i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= d hd) dst (copy-f32v src (fx+ d 1) hd (f32-vec-set dst d (f32-vec-ref src d)))))
-  ;; Computes scores sc[0..tlen) into reusable !f32-vec sc, storing mt at sc[64] (NaN on non-finite).
+  ;; Computes scores into sc[9..9+tlen) reusing sc[0..8) as 8-wide AVX2 dot8 scratch, storing mt at sc[8] (0 per-key alloc!).
   (def- full-scores-f32v ((qv f32-vec) (qo i64) (kv f32-vec) (kbase i64) (kstr i64) (hd i64)
                           (scale f64) (j i64) (tlen i64) (mt f64) (sc !f32-vec)) -> !f32-vec
-    (if (fx>= j tlen) (f32-vec-set sc 64 mt)
-      (let ((sj (rn/r32-mul (rn/dot8-f32v kv (fx+ kbase (fx* j kstr)) qv qo hd) scale)))
-        (if (not (finite32-p sj)) (f32-vec-set sc 64 (qnan32))
+    (if (fx>= j tlen) (f32-vec-set sc 8 mt)
+      (let* (((s1 !f32-vec) (rn/dot8-f32v-into! kv (fx+ kbase (fx* j kstr)) qv qo hd sc))
+             (sj (rn/r32-mul (rn/reduce8-v s1) scale)))
+        (if (not (finite32-p sj)) (f32-vec-set s1 8 (qnan32))
           (full-scores-f32v qv qo kv kbase kstr hd scale (fx+ j 1) tlen
-                            (if (fx= j 0) sj (rn/fmax32 mt sj)) (f32-vec-set sc j sj))))))
-  ;; Accumulates 8-partial tile weights into ot[hd..hd+8) and 4-key AVX2 V-weighted output into ot[0..hd), storing lt at ot[hd+8].
-  (def- full-accum-f32v ((sc &f32-vec) (vv f32-vec) (vbase i64) (kstr i64) (hd i64) (j i64) (tlen i64) (mt f64)
+                            (if (fx= j 0) sj (rn/fmax32 mt sj)) (f32-vec-set s1 (fx+ 9 j) sj))))))
+  ;; Accumulates 8-partial tile weights from sc[soff..soff+tlen) into ot[hd..hd+8) and 4-key AVX2 V-weighted output into ot[0..hd).
+  (def- full-accum-f32v ((sc &f32-vec) (soff i64) (vv f32-vec) (vbase i64) (kstr i64) (hd i64) (j i64) (tlen i64) (mt f64)
                          (ot !f32-vec)) -> !f32-vec
     (cond
       ((fx>= j tlen)
@@ -614,24 +647,25 @@
                                          (rn/r32-add (f32-vec-ref ot (fx+ hd 6)) (f32-vec-ref ot (fx+ hd 7)))))))
          (f32-vec-set ot (fx+ hd 8) lt)))
       ((fx<= (fx+ j 4) tlen)
-       (let* ((e0 (expdiff32 (f32-vec-ref sc j) mt)) (e1 (expdiff32 (f32-vec-ref sc (fx+ j 1)) mt))
-              (e2 (expdiff32 (f32-vec-ref sc (fx+ j 2)) mt)) (e3 (expdiff32 (f32-vec-ref sc (fx+ j 3)) mt))
+       (let* ((sj (fx+ soff j))
+              (e0 (expdiff32 (f32-vec-ref sc sj) mt)) (e1 (expdiff32 (f32-vec-ref sc (fx+ sj 1)) mt))
+              (e2 (expdiff32 (f32-vec-ref sc (fx+ sj 2)) mt)) (e3 (expdiff32 (f32-vec-ref sc (fx+ sj 3)) mt))
               (l0 (fx+ hd (fxand j 7))) (l1 (fx+ l0 1)) (l2 (fx+ l0 2)) (l3 (fx+ l0 3))
               (v0 (fx+ vbase (fx* j kstr))) (v1 (fx+ v0 kstr)) (v2 (fx+ v1 kstr)) (v3 (fx+ v2 kstr))
               (p0 (f64+ (f32-vec-ref ot l0) e0)) (p1 (f64+ (f32-vec-ref ot l1) e1))
               (p2 (f64+ (f32-vec-ref ot l2) e2)) (p3 (f64+ (f32-vec-ref ot l3) e3))
               ((o1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set ot l0 p0) l1 p1) l2 p2) l3 p3)))
-         (full-accum-f32v sc vv vbase kstr hd (fx+ j 4) tlen mt (accum-v4-f32v vv v0 v1 v2 v3 e0 e1 e2 e3 0 hd o1))))
+         (full-accum-f32v sc soff vv vbase kstr hd (fx+ j 4) tlen mt (accum-v4-f32v vv v0 v1 v2 v3 e0 e1 e2 e3 0 hd o1))))
       (t
-       (let* ((ej (expdiff32 (f32-vec-ref sc j) mt)) (ln (fx+ hd (fxand j 7)))
+       (let* ((ej (expdiff32 (f32-vec-ref sc (fx+ soff j)) mt)) (ln (fx+ hd (fxand j 7)))
               ((o1 !f32-vec) (f32-vec-set ot ln (f64+ (f32-vec-ref ot ln) ej))))
-         (full-accum-f32v sc vv vbase kstr hd (fx+ j 1) tlen mt (accum-v-f32v vv (fx+ vbase (fx* j kstr)) ej 0 hd o1))))))
+         (full-accum-f32v sc soff vv vbase kstr hd (fx+ j 1) tlen mt (accum-v-f32v vv (fx+ vbase (fx* j kstr)) ej 0 hd o1))))))
   ;; Divides final flat f32-vec ov[0..hd) by lv descending into a list; returns nil if any quotient is non-finite.
   (def- div-o-f32v ((ov &f32-vec) (lv f64) (d i64) (hd i64) (acc (list f64))) -> (? (list f64))
     (if (fx< d 0) acc
       (let ((q (rn/r32-div (f32-vec-ref ov d) lv)))
         (if (finite32-p q) (div-o-f32v ov lv (fx- d 1) hd (cons q acc)) nil))))
-  ;; Tile loop over t0 = 0, 64, ... < t-src reusing sc[65], ot[hd+9], ov[hd] (0 per-tile heap allocations!).
+  ;; Tile loop over t0 = 0, 64, ... < t-src reusing sc[73], ot[hd+9], ov[hd] (0 per-tile and 0 per-key heap allocations!).
   (def- full-tiles-f32v ((qv f32-vec) (qo i64) (kv f32-vec) (vv f32-vec) (koff i64) (kstr i64) (hd i64)
                          (scale f64) (t0 i64) (t-src i64) (mv f64) (lv f64)
                          (sc !f32-vec) (ot !f32-vec) (ov !f32-vec)) -> (pair bool (list f64))
@@ -639,9 +673,9 @@
       (let ((ol (div-o-f32v ov lv (fx- hd 1) hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
       (let* ((rem (fx- t-src t0)) (tlen (if (fx< rem 64) rem 64)) (kb (fx+ koff (fx* t0 kstr)))
              ((sc1 !f32-vec) (full-scores-f32v qv qo kv kb kstr hd scale 0 tlen 0.0 sc))
-             (mt (f32-vec-ref sc1 64)))
+             (mt (f32-vec-ref sc1 8)))
         (if (not (finite32-p mt)) (cons nil nil)
-          (let* (((ot1 !f32-vec) (full-accum-f32v sc1 vv kb kstr hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
+          (let* (((ot1 !f32-vec) (full-accum-f32v sc1 9 vv kb kstr hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
                  (lt (f32-vec-ref ot1 (fx+ hd 8))))
             (if (fx= t0 0)
               (let (((ov1 !f32-vec) (copy-f32v ot1 0 hd ov)))
@@ -657,7 +691,7 @@
     (if (fx>= qh heads) (cons t (reverse acc))
       (let* ((kh (fx/ qh qpk))
              (hr (full-tiles-f32v qv (fx+ qbase (fx* qh hd)) kv vv (fx* kh hd) kstr hd scale 0 t-src 0.0 0.0
-                                  (f32-vec-make 65 0.0) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0))))
+                                  (f32-vec-make 73 0.0) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0))))
         (if (not (car hr)) (cons nil nil)
           (full-heads-f32v qv qbase kv vv kstr (fx+ qh 1) heads qpk hd scale t-src (rev-onto-f (cdr hr) acc))))))
   ;; Convert 2D list of f64 into pvec of pvec of f64.
@@ -881,7 +915,7 @@
                                               hd nb scale 0 tlen 0.0 sc))
              (mt (f32-vec-ref sc1 64)))
         (if (not (finite32-p mt)) (cons nil nil)
-          (let* (((ot1 !f32-vec) (full-accum-f32v sc1 vv (fx+ koff (fx* t0 hd)) hd hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
+          (let* (((ot1 !f32-vec) (full-accum-f32v sc1 0 vv (fx+ koff (fx* t0 hd)) hd hd 0 tlen mt (zero-f32v ot 0 (fx+ hd 8))))
                  (lt (f32-vec-ref ot1 (fx+ hd 8))))
             (if (fx= t0 0)
               (let (((ov1 !f32-vec) (copy-f32v ot1 0 hd ov)))
@@ -898,7 +932,7 @@
       (let* ((kh (fx/ qh qpk)) (qo (fx+ rbase (fx* qh hd))) (koff (fx* kh hstr)))
         (if (not (null kv))
           (let ((hr (full-tiles-f32v qv qo kv vv koff hd hd scale 0 t-src 0.0 0.0
-                                     (f32-vec-make 65 0.0) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0))))
+                                     (f32-vec-make 73 0.0) (f32-vec-make (fx+ hd 9) 0.0) (f32-vec-make hd 0.0))))
             (if (not (car hr)) (cons (rn/err-nonfinite) nil)
               (cross-attn-heads qv rbase kv kq ks vv (fx+ qh 1) heads qpk hd hstr shstr scale t-src (rev-onto-f (cdr hr) acc))))
           (let* ((nb (fxshr hd 5))

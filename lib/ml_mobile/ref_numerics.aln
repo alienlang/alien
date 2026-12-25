@@ -12,7 +12,7 @@
           all-finite-p sum8-f32
           quant-a8-32 quant-a8-256 dot-q8-0-a8-32 dot-q4-0-a8-32
           dot-q4-k-a8-256 dot-q6-k-a8-256 dot-f32
-          dot8-f32v dot-q8-u8v list->f32v-at mat->f32v mat-pack-checked!)
+          dot8-f32v dot8-f32v-into! reduce8-v dot-q8-u8v list->f32v-at mat->f32v mat-pack-checked!)
   ;; Success status, shared with ext/ml_mobile/ampk_numerics.h (AMPK_OK).
   (def err-ok () -> i64 0)
   ;; Status of an input length that is not a multiple of the block size (AMPK_ERR_ARG).
@@ -210,14 +210,23 @@
       (let ((sw (fx- (fxxor (u8-vec-ref w (fx+ wb j)) 128) 128))
             (sa (fx- (fxxor (u8-vec-ref a (fx+ ab j)) 128) 128)))
         (sdot32-u8v w wb a ab (fx+ j 1) (fx+ acc (fx* sw sa))))))
-  ;; Flat u8-vec Q8_0 x A8_32 dot product across nb blocks (16-wide AVX2 v.sdot, exact parity accumulation).
+  ;; 2x-unrolled flat u8-vec Q8_0 x A8_32 dot product across nb blocks (16-wide AVX2 v.sdot, branch-free parity, 0 ULP).
   (def- dot-q8-u8v-go ((wq &u8-vec) (wbo i64) (ws &f32-vec) (wso i64) (aq &u8-vec) (abo i64) (as &f32-vec) (aso i64)
                        (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64
-    (if (fx>= b nb) (r32-add acc0 acc1)
-      (let* ((isum (sdot32-u8v wq (fx+ wbo (fxshl b 5)) aq (fx+ abo (fxshl b 5)) 0 0))
-             (p (r32-mul (r32 (f64 isum)) (r32-mul (f32-vec-ref ws (fx+ wso b)) (f32-vec-ref as (fx+ aso b)))))
-             (even (fx= (fxand b 1) 0)))
-        (dot-q8-u8v-go wq wbo ws wso aq abo as aso (fx+ b 1) nb (if even (r32-add acc0 p) acc0) (if even acc1 (r32-add acc1 p))))))
+    (cond
+      ((fx<= (fx+ b 2) nb)
+       (let* ((bo (fxshl b 5)) (b1 (fx+ b 1))
+              (i0 (sdot32-u8v wq (fx+ wbo bo) aq (fx+ abo bo) 0 0))
+              (i1 (sdot32-u8v wq (fx+ wbo (fx+ bo 32)) aq (fx+ abo (fx+ bo 32)) 0 0))
+              (p0 (r32-mul (r32 (f64 i0)) (r32-mul (f32-vec-ref ws (fx+ wso b)) (f32-vec-ref as (fx+ aso b)))))
+              (p1 (r32-mul (r32 (f64 i1)) (r32-mul (f32-vec-ref ws (fx+ wso b1)) (f32-vec-ref as (fx+ aso b1))))))
+         (dot-q8-u8v-go wq wbo ws wso aq abo as aso (fx+ b 2) nb (r32-add acc0 p0) (r32-add acc1 p1))))
+      ((fx< b nb)
+       (let* ((bo (fxshl b 5))
+              (i0 (sdot32-u8v wq (fx+ wbo bo) aq (fx+ abo bo) 0 0))
+              (p0 (r32-mul (r32 (f64 i0)) (r32-mul (f32-vec-ref ws (fx+ wso b)) (f32-vec-ref as (fx+ aso b))))))
+         (r32-add (r32-add acc0 p0) acc1)))
+      (t (r32-add acc0 acc1))))
   ;; Exported flat u8-vec Q8_0 x A8_32 dot product (16-wide v.sdot, 0 ULP diff vs dot-q8-0-a8-32).
   (def dot-q8-u8v ((wq &u8-vec) (wbo i64) (ws &f32-vec) (wso i64) (aq &u8-vec) (abo i64) (as &f32-vec) (aso i64) (nb i64)) -> f64
     (dot-q8-u8v-go wq wbo ws wso aq abo as aso 0 nb 0.0 0.0))
@@ -346,8 +355,8 @@
   ;; Combine eight interleaved binary32 partial sums in exact pairwise tree order.
   (def- reduce8 ((p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64)) -> f64
     (r32-add (r32-add (r32-add p0 p1) (r32-add p2 p3)) (r32-add (r32-add p4 p5) (r32-add p6 p7))))
-  ;; Reduces an 8-slot !f32-vec accumulator in exact balanced tree order (keeps reduce8 call-count minimal).
-  (def- reduce8-v ((acc &f32-vec)) -> f64
+  ;; Reduces an 8-slot f32-vec accumulator in exact balanced tree order (exported for zero-alloc dot8-f32v-into! callers).
+  (def reduce8-v ((acc &f32-vec)) -> f64
     (r32-add (r32-add (r32-add (f32-vec-ref acc 0) (f32-vec-ref acc 1))
                       (r32-add (f32-vec-ref acc 2) (f32-vec-ref acc 3)))
              (r32-add (r32-add (f32-vec-ref acc 4) (f32-vec-ref acc 5))
@@ -398,6 +407,14 @@
                                                 (madd32 p7 (car x7) (car y7)))))))))))))))))))
   ;; Eight-partial dot product of two binary32 vectors (Section 5.5).
   (def dot-f32 ((xs (list f64)) (ys (list f64))) -> f64 (dot-f32-loop xs ys 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+  ;; 8-lane binary32 dot initializer for first 4x8=32 elements directly into acc[0..8) (8-wide AVX2, 0 zero-init, 0 ULP).
+  (def- dot8-acc32-init ((a &f32-vec) (b &f32-vec) (ia i64) (ib i64) (k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k 8) acc
+      (let* ((a0 (f32-round (f64+ 0.0 (f32-round (f64* (f32-vec-ref a (fx+ ia k)) (f32-vec-ref b (fx+ ib k)))))))
+             (a1 (f32-round (f64+ a0 (f32-round (f64* (f32-vec-ref a (fx+ (fx+ ia 8) k)) (f32-vec-ref b (fx+ (fx+ ib 8) k)))))))
+             (a2 (f32-round (f64+ a1 (f32-round (f64* (f32-vec-ref a (fx+ (fx+ ia 16) k)) (f32-vec-ref b (fx+ (fx+ ib 16) k)))))))
+             (a3 (f32-round (f64+ a2 (f32-round (f64* (f32-vec-ref a (fx+ (fx+ ia 24) k)) (f32-vec-ref b (fx+ (fx+ ib 24) k))))))))
+        (dot8-acc32-init a b ia ib (fx+ k 1) (f32-vec-set acc k a3)))))
   ;; 8-lane binary32 dot step for 4x8=32 elements into acc[0..8) (8-wide AVX2, 0 TLS boxing, 0 ULP diff).
   (def- dot8-acc32 ((a &f32-vec) (b &f32-vec) (ia i64) (ib i64) (k i64) (acc !f32-vec)) -> !f32-vec
     (if (fx>= k 8) acc
@@ -411,13 +428,21 @@
     (if (fx>= k lim) acc
       (dot8-acc-k a b ia ib (fx+ k 1) lim
         (f32-vec-set acc k (f64+ (f32-vec-ref acc k) (f32-round (f64* (f32-vec-ref a (fx+ ia k)) (f32-vec-ref b (fx+ ib k)))))))))
-  ;; Main loop for exact 8-partial binary32 dot over flat f32-vec slices (6 args max -> 0 TLS boxing).
+  ;; Zeroes acc[0..8) via 8-wide AVX2 before sub-32 dot accumulation.
+  (def- dot8-zero8 ((k i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= k 8) acc (dot8-zero8 (fx+ k 1) (f32-vec-set acc k 0.0))))
+  ;; Main loop for exact 8-partial binary32 dot over flat f32-vec slices (6 args max -> 0 TLS boxing, 8-wide AVX2).
   (def- dot8-f32v-loop ((a &f32-vec) (b &f32-vec) (ia i64) (ib i64) (rem i64) (acc !f32-vec)) -> !f32-vec
     (cond
       ((fx>= rem 32) (dot8-f32v-loop a b (fx+ ia 32) (fx+ ib 32) (fx- rem 32) (dot8-acc32 a b ia ib 0 acc)))
       ((fx>= rem 8) (dot8-f32v-loop a b (fx+ ia 8) (fx+ ib 8) (fx- rem 8) (dot8-acc-k a b ia ib 0 8 acc)))
       ((fx> rem 0) (dot8-acc-k a b ia ib 0 rem acc))
       (t acc)))
+  ;; Zero-alloc 8-partial binary32 dot accumulating into caller-supplied !f32-vec acc[0..8) (0 heap alloc, 8-wide AVX2).
+  (def dot8-f32v-into! ((a &f32-vec) (ao i64) (b &f32-vec) (bo i64) (n i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= n 32)
+      (dot8-f32v-loop a b (fx+ ao 32) (fx+ bo 32) (fx- n 32) (dot8-acc32-init a b ao bo 0 acc))
+      (dot8-f32v-loop a b ao bo n (dot8-zero8 0 acc))))
   ;; Exact 8-partial binary32 dot product over flat f32-vec slices a[ao..ao+n) and b[bo..bo+n).
   (def dot8-f32v ((a &f32-vec) (ao i64) (b &f32-vec) (bo i64) (n i64)) -> f64
     (reduce8-v (dot8-f32v-loop a b ao bo n (f32-vec-make 8 0.0))))

@@ -722,12 +722,12 @@
                       (pick-best-split qmat lfoff g h lg lh gh1 gn1 n d nb n-leaves l2 min-h col-sub
                         rng1 (fx+ col 1) best-f best-b bs0 blm0)))))))))))
 
-  ;; Updates leaf IDs in place over 1-byte u8-vec qmat (zero per-level allocation).
+  ;; Updates leaf IDs in place over 1-byte u8-vec qmat (length-checked -> 0 rt_b_i64_vec_ref, 0 PWF fallback!).
   (def- advance-leaf-ids ((qmat u8-vec) (lid !i64-vec) (col-off i64) (cut i64)
                           (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) lid
-      (let* ((lf (i64-vec-ref lid i))
-             (bit (if (fx> (u8-vec-ref qmat (fx+ col-off i)) cut) 1 0)))
+    (if (or (fx>= i n) (fx>= i (i64-vec-len lid))) lid
+      (let* ((bit (if (fx> (u8-vec-ref qmat (fx+ col-off i)) cut) 1 0))
+             (lf (i64-vec-ref lid i)))
         (advance-leaf-ids qmat (i64-vec-set lid i (fx+ (fxshl lf 1) bit)) col-off cut (fx+ i 1) n))))
 
   ;; Computes exact Newton leaf step -lr * lg * g-scale * g-pre / den without spurious intermediate overflow or underflow.
@@ -1884,34 +1884,38 @@
                   (f64-vec-set pthr g (f64-vec-ref cuts (fx+ (fx* f n-cuts) (i64-vec-ref (leaftree-bin tr) i))))
                   pval))))))))
 
-  ;; 4-row lockstep branchless LeafTree evaluator over tile [i..r1) using self-looping leaves (0 per-row calls, 14 params, 0 ULP).
-  (def- lw-pred-tree-4 ((x f64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec) (d i64) (rt i64)
-                        (out !f64-vec) (i i64) (base i64) (r1 i64) (n0 i64) (n1 i64) (n2 i64) (n3 i64)) -> !f64-vec
-    (let ((p0 (i64-vec-ref pnodes n0)) (p1 (i64-vec-ref pnodes n1)) (p2 (i64-vec-ref pnodes n2)) (p3 (i64-vec-ref pnodes n3)))
-      (if (fx< (fxand (fxand p0 p1) (fxand p2 p3)) 0)
-        (let* (((o1 !f64-vec) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref pval n0))))
-               ((o2 !f64-vec) (f64-vec-set o1 (fx+ i 1) (f64+ (f64-vec-ref o1 (fx+ i 1)) (f64-vec-ref pval n1))))
-               ((o3 !f64-vec) (f64-vec-set o2 (fx+ i 2) (f64+ (f64-vec-ref o2 (fx+ i 2)) (f64-vec-ref pval n2))))
-               ((o4 !f64-vec) (f64-vec-set o3 (fx+ i 3) (f64+ (f64-vec-ref o3 (fx+ i 3)) (f64-vec-ref pval n3))))
-               (ni (fx+ i 4)) (nb (fx+ base (fxshl d 2))))
-          (if (fx<= (fx+ ni 4) r1)
-            (lw-pred-tree-4 x pnodes pthr pval d rt o4 ni nb r1 rt rt rt rt)
-            (lw-pred-tree-1 x pnodes pthr pval d rt o4 ni nb r1)))
-        (let* ((b1 (fx+ base d)) (b2 (fx+ b1 d)) (b3 (fx+ b2 d)))
-          (lw-pred-tree-4 x pnodes pthr pval d rt out i base r1
+  ;; 6-row lockstep branchless LeafTree evaluator over tile [i..r1) (optimal ILP vs lockstep balance on Zen 4, 0 ULP).
+  (def- lw-pred-tree-6 ((x f64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec) (d i64) (rt i64)
+                        (out !f64-vec) (i i64) (base i64) (r1 i64)
+                        (n0 i64) (n1 i64) (n2 i64) (n3 i64) (n4 i64) (n5 i64)) -> !f64-vec
+    (let ((p0 (i64-vec-ref pnodes n0)) (p1 (i64-vec-ref pnodes n1)) (p2 (i64-vec-ref pnodes n2))
+          (p3 (i64-vec-ref pnodes n3)) (p4 (i64-vec-ref pnodes n4)) (p5 (i64-vec-ref pnodes n5)))
+      (if (fx< (fxand (fxand (fxand p0 p1) (fxand p2 p3)) (fxand p4 p5)) 0)
+        (let* ((v0 (f64+ (f64-vec-ref out i) (f64-vec-ref pval n0))) (v1 (f64+ (f64-vec-ref out (fx+ i 1)) (f64-vec-ref pval n1)))
+               (v2 (f64+ (f64-vec-ref out (fx+ i 2)) (f64-vec-ref pval n2))) (v3 (f64+ (f64-vec-ref out (fx+ i 3)) (f64-vec-ref pval n3)))
+               (v4 (f64+ (f64-vec-ref out (fx+ i 4)) (f64-vec-ref pval n4))) (v5 (f64+ (f64-vec-ref out (fx+ i 5)) (f64-vec-ref pval n5)))
+               ((o6 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out i v0) (fx+ i 1) v1) (fx+ i 2) v2) (fx+ i 3) v3) (fx+ i 4) v4) (fx+ i 5) v5))
+               (ni (fx+ i 6)) (nb (fx+ base (fx* d 6))))
+          (if (fx<= (fx+ ni 6) r1)
+            (lw-pred-tree-6 x pnodes pthr pval d rt o6 ni nb r1 rt rt rt rt rt rt)
+            (lw-pred-tree-1 x pnodes pthr pval d rt o6 ni nb r1)))
+        (let* ((b1 (fx+ base d)) (b2 (fx+ b1 d)) (b3 (fx+ b2 d)) (b4 (fx+ b3 d)) (b5 (fx+ b4 d)))
+          (lw-pred-tree-6 x pnodes pthr pval d rt out i base r1
             (if (f64> (f64-vec-ref x (fx+ base (fxand p0 1048575))) (f64-vec-ref pthr n0)) (fxand (fxshr p0 40) 1048575) (fxand (fxshr p0 20) 1048575))
             (if (f64> (f64-vec-ref x (fx+ b1 (fxand p1 1048575))) (f64-vec-ref pthr n1)) (fxand (fxshr p1 40) 1048575) (fxand (fxshr p1 20) 1048575))
             (if (f64> (f64-vec-ref x (fx+ b2 (fxand p2 1048575))) (f64-vec-ref pthr n2)) (fxand (fxshr p2 40) 1048575) (fxand (fxshr p2 20) 1048575))
-            (if (f64> (f64-vec-ref x (fx+ b3 (fxand p3 1048575))) (f64-vec-ref pthr n3)) (fxand (fxshr p3 40) 1048575) (fxand (fxshr p3 20) 1048575)))))))
+            (if (f64> (f64-vec-ref x (fx+ b3 (fxand p3 1048575))) (f64-vec-ref pthr n3)) (fxand (fxshr p3 40) 1048575) (fxand (fxshr p3 20) 1048575))
+            (if (f64> (f64-vec-ref x (fx+ b4 (fxand p4 1048575))) (f64-vec-ref pthr n4)) (fxand (fxshr p4 40) 1048575) (fxand (fxshr p4 20) 1048575))
+            (if (f64> (f64-vec-ref x (fx+ b5 (fxand p5 1048575))) (f64-vec-ref pthr n5)) (fxand (fxshr p5 40) 1048575) (fxand (fxshr p5 20) 1048575)))))))
 
-  ;; Single-row branchless LeafTree tail router for < 4 remaining rows in a tile.
+  ;; Single-row branchless LeafTree tail router for < 6 remaining rows in a tile.
   (def- lw-route1-pk ((x f64-vec) (pnodes i64-vec) (pthr f64-vec) (base i64) (nd i64)) -> i64
     (let ((pk (i64-vec-ref pnodes nd)))
       (if (fx< pk 0) nd
         (lw-route1-pk x pnodes pthr base
           (if (f64> (f64-vec-ref x (fx+ base (fxand pk 1048575))) (f64-vec-ref pthr nd)) (fxand (fxshr pk 40) 1048575) (fxand (fxshr pk 20) 1048575))))))
 
-  ;; Finishes < 4 tail rows [i..r1) for one packed LeafTree.
+  ;; Finishes < 6 tail rows [i..r1) for one packed LeafTree.
   (def- lw-pred-tree-1 ((x f64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec)
                         (d i64) (rt i64) (out !f64-vec) (i i64) (base i64) (r1 i64)) -> !f64-vec
     (if (fx>= i r1) out
@@ -1923,16 +1927,16 @@
                             (d i64) (out !f64-vec) (t-idx i64) (nt i64) (r0 i64) (r1 i64)) -> !f64-vec
     (if (fx>= t-idx nt) out
       (let* ((rt (i64-vec-ref roots t-idx)) (b0 (fx* r0 d))
-             ((o1 !f64-vec) (if (fx<= (fx+ r0 4) r1)
-                              (lw-pred-tree-4 x pnodes pthr pval d rt out r0 b0 r1 rt rt rt rt)
+             ((o1 !f64-vec) (if (fx<= (fx+ r0 6) r1)
+                              (lw-pred-tree-6 x pnodes pthr pval d rt out r0 b0 r1 rt rt rt rt rt rt)
                               (lw-pred-tree-1 x pnodes pthr pval d rt out r0 b0 r1))))
         (lw-pred-tile-trees x roots pnodes pthr pval d o1 (fx+ t-idx 1) nt r0 r1))))
 
-  ;; Row-tiled (br=256) L1d/L2-resident prediction across all packed LeafTrees (streams x once instead of nt times).
+  ;; Row-tiled (br=252 = 42*6, 0 scalar tail on full tiles) L1d/L2-resident prediction across all packed LeafTrees.
   (def- lw-pred-pk-tiles ((x f64-vec) (roots i64-vec) (pnodes i64-vec) (pthr f64-vec) (pval f64-vec)
                           (d i64) (out !f64-vec) (r0 i64) (n i64) (nt i64)) -> f64-vec
     (if (fx>= r0 n) out
-      (let ((r1 (let ((nr (fx+ r0 256))) (if (fx< nr n) nr n))))
+      (let ((r1 (let ((nr (fx+ r0 252))) (if (fx< nr n) nr n))))
         (lw-pred-pk-tiles x roots pnodes pthr pval d
           (lw-pred-tile-trees x roots pnodes pthr pval d out 0 nt r0 r1) r1 n nt))))
 
