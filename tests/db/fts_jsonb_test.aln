@@ -1826,6 +1826,130 @@
        (check "r3-m5-gin-symmetric-gallop" ok-gin-sym)
        (check "r4-r5-chunk-r32-ord-2req-gin5" ok-r4))))
 
+;; Build a forged AJNB object node from explicit (key . i64-val) list without sorting or deduplicating keys.
+(def- mk-forged-obj-push-tbl ((sb !strbuf) (kvs (list (pair str i64))) (koff i64) (voff i64)) -> !strbuf
+  (if (null kvs)
+    sb
+    (let* ((k (car (car kvs)))
+           ((sb1 !strbuf) (strbuf-push-u32! sb koff))
+           ((sb2 !strbuf) (strbuf-push-u32! sb1 voff)))
+      (mk-forged-obj-push-tbl sb2 (cdr kvs) (fx+ koff (fx+ 4 (len k))) (fx+ voff 9)))))
+
+;; Push keys of kvs into sb as (u32 len + raw bytes).
+(def- mk-forged-obj-push-keys ((sb !strbuf) (kvs (list (pair str i64)))) -> !strbuf
+  (if (null kvs)
+    sb
+    (let* ((k (car (car kvs)))
+           ((sb1 !strbuf) (strbuf-push-u32! sb (len k)))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 k)))
+      (mk-forged-obj-push-keys sb2 (cdr kvs)))))
+
+;; Push i64 AJNB value nodes of kvs into sb.
+(def- mk-forged-obj-push-vals ((sb !strbuf) (kvs (list (pair str i64)))) -> !strbuf
+  (if (null kvs)
+    sb
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 3))
+           ((sb2 !strbuf) (strbuf-push-u64! sb1 (cdr (car kvs)))))
+      (mk-forged-obj-push-vals sb2 (cdr kvs)))))
+
+;; Sum key byte lengths (4 + len) across kvs.
+(def- mk-forged-obj-kbytes ((kvs (list (pair str i64))) (acc i64)) -> i64
+  (if (null kvs) acc (mk-forged-obj-kbytes (cdr kvs) (fx+ acc (fx+ 4 (len (car (car kvs))))))))
+
+;; Wrap an explicit (possibly unsorted or duplicate-key) object entry list in an AJNB v1 header.
+(def- mk-forged-obj-from-kvs ((kvs (list (pair str i64)))) -> jb/Jsonb
+  (let* ((cnt (len kvs))
+         (hdr (fx+ 9 (fxshl cnt 3)))
+         (kb (mk-forged-obj-kbytes kvs 0))
+         (tlen (fx+ hdr (fx+ kb (fx* cnt 9))))
+         ((sb0 !strbuf) (strbuf-new (fx+ 8 tlen)))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 "AJNB"))
+         ((sb2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! sb1 1) 0) 0))
+         ((sb3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-byte! sb2 7) tlen) cnt))
+         ((sb4 !strbuf) (mk-forged-obj-push-tbl sb3 kvs hdr (fx+ hdr kb)))
+         ((sb5 !strbuf) (mk-forged-obj-push-keys sb4 kvs))
+         ((sb6 !strbuf) (mk-forged-obj-push-vals sb5 kvs)))
+    (jb/make-jsonb (strbuf-to-str sb6))))
+
+;; Build JSON object {"k00":0,...,"k(n-1)":n-1} with optional replacement for target key index.
+(def- mk-seq-obj-json ((i i64) (n i64) (rep-i i64) (rep-v str) (extra-k str) (extra-v str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (let* (((sb1 !strbuf) (if (fx= (len extra-k) 0)
+                            sb
+                            (strbuf-push-str!
+                              (strbuf-push-str!
+                                (if (fx= n 0) sb (strbuf-push-byte! sb 44))
+                                (cat "\"" extra-k "\":"))
+                              extra-v))))
+      (strbuf-to-str (strbuf-push-byte! sb1 125)))
+    (let* (((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (if (fx< i 10) (cat "\"k0" (str i) "\":") (cat "\"k" (str i) "\":"))))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 (if (fx= i rep-i) rep-v (str i)))))
+      (mk-seq-obj-json (fx+ i 1) n rep-i rep-v extra-k extra-v sb3))))
+
+;; Check that jsonb-set matches the canonical AJNB bytes of expected-json exactly.
+(def- jset-exact? ((j jb/Jsonb) (path (list str)) (nv jb/Jsonb) (expected-json str)) -> bool
+  (match (jb/jsonb-set j path nv)
+    ((res/Err _) nil)
+    ((res/Ok j2) (equal (jb/jsonb-raw j2) (jb/jsonb-raw (must-jsonb expected-json))))))
+
+;; Verify jsonb-set in-place sorted upsert and forged-input fallback preserve exact AJNB bytes.
+(def- test-jsonb-set-upsert-edge-cases () -> i64 !io
+  (let* ((empty (must-jsonb "{}"))
+         (single (must-jsonb "{\"b\":2}"))
+         (small (must-jsonb "{\"b\":2,\"d\":4,\"f\":6,\"h\":8,\"j\":10}"))
+         (wide (must-jsonb (mk-seq-obj-json 0 24 -1 "" "" "" (strbuf-push-byte! (strbuf-new 256) 123))))
+         (w-first (mk-seq-obj-json 0 24 0 "99" "" "" (strbuf-push-byte! (strbuf-new 256) 123)))
+         (w-mid (mk-seq-obj-json 0 24 12 "99" "" "" (strbuf-push-byte! (strbuf-new 256) 123)))
+         (w-last (mk-seq-obj-json 0 24 23 "99" "" "" (strbuf-push-byte! (strbuf-new 256) 123)))
+         (w-ins-a (mk-seq-obj-json 0 24 -1 "" "a00" "99" (strbuf-push-byte! (strbuf-new 256) 123)))
+         (w-ins-m (mk-seq-obj-json 0 24 -1 "" "k12x" "99" (strbuf-push-byte! (strbuf-new 256) 123)))
+         (w-ins-z (mk-seq-obj-json 0 24 -1 "" "z99" "99" (strbuf-push-byte! (strbuf-new 256) 123)))
+         (v99 (must-jsonb "99"))
+         (inner-j (mk-seq-obj-json 0 20 10 "1" "" "" (strbuf-push-byte! (strbuf-new 256) 123)))
+         (deep-j (must-jsonb (mk-seq-obj-json 0 20 10 inner-j "" "" (strbuf-push-byte! (strbuf-new 512) 123))))
+         (deep-set-exp (mk-seq-obj-json 0 20 10
+                         (mk-seq-obj-json 0 20 10 "99" "" "" (strbuf-push-byte! (strbuf-new 256) 123))
+                         "" "" (strbuf-push-byte! (strbuf-new 512) 123)))
+         (deep-del-inner (mk-seq-obj-json 0 10 -1 "" "" "" (strbuf-push-byte! (strbuf-new 128) 123)))
+         (deep-del-exp (mk-seq-obj-json 0 20 10
+                         (cat (sub deep-del-inner 0 (fx- (len deep-del-inner) 1))
+                              (mk-seq-obj-json 11 20 -1 "" "" "" (strbuf-new 128)))
+                         "" "" (strbuf-push-byte! (strbuf-new 512) 123)))
+         (deep-del-got (jb/jsonb-delete-path deep-j (list "k10" "k10")))
+         (forged-unsorted (mk-forged-obj-from-kvs (list (cons "z" 1) (cons "a" 2))))
+         (forged-dup (mk-forged-obj-from-kvs (list (cons "a" 1) (cons "b" 2) (cons "a" 3))))
+         (forged-adj-dup (mk-forged-obj-from-kvs (list (cons "a" 1) (cons "a" 3) (cons "b" 2)))))
+    (+ (+ (check "jset-upsert-empty-and-single"
+                 (and (jset-exact? empty (list "a") v99 "{\"a\":99}")
+                      (jset-exact? single (list "b") v99 "{\"b\":99}")
+                      (jset-exact? single (list "a") v99 "{\"a\":99,\"b\":2}")
+                      (jset-exact? single (list "c") v99 "{\"b\":2,\"c\":99}")))
+          (check "jset-upsert-small-positions"
+                 (and (jset-exact? small (list "b") v99 "{\"b\":99,\"d\":4,\"f\":6,\"h\":8,\"j\":10}")
+                      (jset-exact? small (list "f") v99 "{\"b\":2,\"d\":4,\"f\":99,\"h\":8,\"j\":10}")
+                      (jset-exact? small (list "j") v99 "{\"b\":2,\"d\":4,\"f\":6,\"h\":8,\"j\":99}")
+                      (jset-exact? small (list "a") v99 "{\"a\":99,\"b\":2,\"d\":4,\"f\":6,\"h\":8,\"j\":10}")
+                      (jset-exact? small (list "e") v99 "{\"b\":2,\"d\":4,\"e\":99,\"f\":6,\"h\":8,\"j\":10}")
+                      (jset-exact? small (list "z") v99 "{\"b\":2,\"d\":4,\"f\":6,\"h\":8,\"j\":10,\"z\":99}"))))
+       (+ (+ (check "jset-upsert-wide-positions"
+                    (and (jset-exact? wide (list "k00") v99 w-first)
+                         (jset-exact? wide (list "k12") v99 w-mid)
+                         (jset-exact? wide (list "k23") v99 w-last)
+                         (jset-exact? wide (list "a00") v99 w-ins-a)
+                         (jset-exact? wide (list "k12x") v99 w-ins-m)
+                         (jset-exact? wide (list "z99") v99 w-ins-z)))
+             (check "jset-upsert-nested-set-and-del"
+                    (and (jset-exact? deep-j (list "k10" "k10") v99 deep-set-exp)
+                         (equal (jb/jsonb-raw deep-del-got) (jb/jsonb-raw (must-jsonb deep-del-exp)))
+                         (equal (jb/jsonb-get-path-text deep-j (list "k10" "k10")) "1"))))
+          (check "jset-upsert-forged-unsorted-and-dup-fallback"
+                 (and (jset-exact? forged-unsorted (list "c") v99 "{\"a\":2,\"c\":99,\"z\":1}")
+                      (jset-exact? forged-dup (list "c") v99 "{\"a\":3,\"b\":2,\"c\":99}")
+                      (jset-exact? forged-dup (list "a") v99 "{\"a\":99,\"b\":2}")
+                      (jset-exact? forged-adj-dup (list "c") v99 "{\"a\":3,\"b\":2,\"c\":99}")
+                      (jset-exact? forged-adj-dup (list "a") v99 "{\"a\":99,\"b\":2}")))))))
+
 ;; Run all FTS + JSONB suites and report the failure count.
 (def main () -> i64 !io
   (let* ((f1 (test-fts-bm25))
@@ -1854,7 +1978,8 @@
          (f24 (test-gin-multipred-oracle))
          (f25 (test-r2-adversarial-regressions))
          (f26 (test-r3-adversarial-regressions))
-         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ (+ f17 f18) (+ (+ f19 f20) (+ (+ f21 f22) (+ (+ f23 f24) (+ f25 f26))))))))))))))
+         (f27 (test-jsonb-set-upsert-edge-cases))
+         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ (+ f17 f18) (+ (+ f19 f20) (+ (+ f21 f22) (+ (+ f23 f24) (+ (+ f25 f26) f27))))))))))))))
     (progn
       (if (fx= tot 0)
         (print "PASS: all FTS BM25 + Hybrid RRF + JSONB + GIN tests passed!\n")

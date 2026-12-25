@@ -414,6 +414,58 @@
                 (and (not (null blk)) appended queued (equal put "put-ok") (fx> (len idx0) 0)))
          (check (cat "superseded create (lost CAS reply) reports an unknown outcome, got " r) (equal r (superseded-msg))))))
 
+;; Count non-overlapping occurrences of needle inside hay starting at pos.
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0) acc (count-occ hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Verify catalog-index-put via real Raft appends on first/middle/last lines, missing trailing newline, and duplicates.
+(def- test-catalog-index-put-edges ((rc dw.lakehouse/DwRaftCatalog)) -> i64 (!io !actors)
+  (let* ((cl (dw.lakehouse/dwraftcatalog-cluster rc))
+         (hv0 (index-head (raw-index rc) "sales"))
+         ;; Middle line match with no trailing newline.
+         (_p1 (acr_raft/raft-kv-put cl "dw/catalog/index" (cat "alpha=0:a\nsales=" hv0 "\nzeta=0:z") 3000))
+         (a1 (result/ok-p (dw.lakehouse/dw-raft-commit-append! rc "sales" -1 (pvec-empty) (dw.format/CODEC-LZ4))))
+         (i1 (raw-index rc))
+         (hv1 (index-head i1 "sales"))
+         (ok1 (and a1 (fx> (len hv1) 0) (not (equal hv1 hv0))
+                   (equal i1 (cat "alpha=0:a\nsales=" hv1 "\nzeta=0:z\n"))))
+         ;; First line match with trailing newline.
+         (_p2 (acr_raft/raft-kv-put cl "dw/catalog/index" (cat "sales=" hv1 "\nmid=0:m\n") 3000))
+         (a2 (result/ok-p (dw.lakehouse/dw-raft-commit-append! rc "sales" -1 (pvec-empty) (dw.format/CODEC-LZ4))))
+         (i2 (raw-index rc))
+         (hv2 (index-head i2 "sales"))
+         (ok2 (and a2 (not (equal hv2 hv1)) (equal i2 (cat "sales=" hv2 "\nmid=0:m\n"))))
+         ;; Last line match with no trailing newline.
+         (_p3 (acr_raft/raft-kv-put cl "dw/catalog/index" (cat "mid=0:m\nsales=" hv2) 3000))
+         (a3 (result/ok-p (dw.lakehouse/dw-raft-commit-append! rc "sales" -1 (pvec-empty) (dw.format/CODEC-LZ4))))
+         (i3 (raw-index rc))
+         (hv3 (index-head i3 "sales"))
+         (ok3 (and a3 (not (equal hv3 hv2)) (equal i3 (cat "mid=0:m\nsales=" hv3 "\n"))))
+         ;; Duplicate matching lines with no trailing newline: both lines must update to the new head value.
+         (_p4 (acr_raft/raft-kv-put cl "dw/catalog/index" (cat "sales=" hv3 "\nmid=0:m\nsales=" hv3) 3000))
+         (a4 (result/ok-p (dw.lakehouse/dw-raft-commit-append! rc "sales" -1 (pvec-empty) (dw.format/CODEC-LZ4))))
+         (i4 (raw-index rc))
+         (hv4 (index-head i4 "sales"))
+         (ok4 (and a4 (not (equal hv4 hv3))
+                   (fx= (count-occ i4 (cat "sales=" hv4 "\n") 0 0) 2)
+                   (equal i4 (cat "sales=" hv4 "\nmid=0:m\nsales=" hv4 "\n"))))
+         ;; 3 matching lines with intervening blank, malformed (no '='), prefix-colliding key, and unterminated nonmatching suffix.
+         (_p5 (acr_raft/raft-kv-put cl "dw/catalog/index"
+                (cat "salesx=0:x\nsales=" hv4 "\n\nbroken_no_eq\nsales=" hv4 "\nmid=0:m\nsales=" hv4 "\ntail=0:t") 3000))
+         (a5 (result/ok-p (dw.lakehouse/dw-raft-commit-append! rc "sales" -1 (pvec-empty) (dw.format/CODEC-LZ4))))
+         (i5 (raw-index rc))
+         (hv5 (index-head i5 "sales"))
+         (ok5 (and a5 (not (equal hv5 hv4))
+                   (fx= (count-occ i5 (cat "sales=" hv5 "\n") 0 0) 3)
+                   (equal i5 (cat "salesx=0:x\nsales=" hv5 "\n\nbroken_no_eq\nsales=" hv5 "\nmid=0:m\nsales=" hv5 "\ntail=0:t\n")))))
+    (print "[t_r107] catalog-index-put edges -> mid=" ok1 " first=" ok2 " last=" ok3 " dup=" ok4 " dup3=" ok5)
+    (fx+ (check "catalog-index-put middle line without trailing newline" ok1)
+         (fx+ (check "catalog-index-put first line with trailing newline" ok2)
+              (fx+ (check "catalog-index-put last line without trailing newline" ok3)
+                   (fx+ (check "catalog-index-put duplicate lines without trailing newline" ok4)
+                        (check "catalog-index-put 3x dup + prefix/blank/malformed + unterminated suffix" ok5)))))))
+
 ;; Run the catalog cases on one 3-node cluster over the mock S3 store; returns the failure count.
 (def- test-catalog () -> i64 (!io !actors)
   (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
@@ -429,8 +481,9 @@
          (f2 (test-creates-and-empty-appends rc s3 sc st))
          (f3 (test-superseded-create-a rc s3 sc))
          (f4 (test-superseded-create-b rc s3 sc))
+         (f5 (test-catalog-index-put-edges rc))
          (_s (dw.lakehouse/dw-raft-catalog-stop rc)))
-    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
 
 ;; Run the S3 framing cases, then the catalog cases; any failure aborts after every case has reported.
 (def xa-cli-main () -> i64 (!io !actors)
