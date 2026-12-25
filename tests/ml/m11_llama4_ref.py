@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent references for tests/ml/m11_llama4_maverick_test.aln (Llama-4 iRoPE attention + sigmoid top-1 MoE).
+"""Independent references for m11_llama4_maverick_test.aln (Llama-4 iRoPE attention + sigmoid top-1 MoE).
 
 Subcommands (numpy; the `hf*` subcommands and the HF halves of `ops-check` also need torch + transformers >= 4.51 and
 skip with "L4_HF SKIP" without them; safetensors are read and written by hand):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyTorch 2.17 reference for tests/ml/m11_dcn_prod_test.aln (fused DCNv2 / DIN / multi-task kernels).
+"""PyTorch 2.17 reference for m11_dcn_prod_test.aln (fused DCNv2 / DIN / multi-task kernels).
 
 Usage: $PYTHON3 tests/ml/m11_dcn_prod_ref.py <manifest.json> <out.json>
 
