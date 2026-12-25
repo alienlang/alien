@@ -22,8 +22,7 @@
 (def- xa-air-rt-w1s-rt-b-sys-exec-pipes-form ()
   (list 'let* '((p1 i64 (ptr->i64 (alloca 8))) (p2 i64 (ptr->i64 (alloca 8))) (p3 i64 (ptr->i64 (alloca 8)))
                 (r1 i64 (sys pipe2 p1 524288)))
-    '(if (< r1 0)
-       (progn (call-void "rt_w1s_io_err") (ret (nil))))
+    '(if (< r1 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
     '(let ((r2 i64 (sys pipe2 p2 524288)))
       (if (< r2 0)
         (progn (sys-void close (sext i64 (load i32 (i64->ptr p1) 0)))
@@ -63,8 +62,7 @@
       (progn (sys-void close in_rd) (sys-void close in_wr) (sys-void close out_rd) (sys-void close out_wr)
         (sys-void close err_rd) (sys-void close err_wr) (call-void "rt_w1s_io_err") (ret (nil))))
     '(if (== pid 0)
-      (let
-        ((cmd0 i64 (load i64 (i64->ptr av_buf) 0))
+      (let ((cmd0 i64 (load i64 (i64->ptr av_buf) 0))
              (envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
              (pbuf i64 (ptr->i64 (alloca 512))))
         (call-void "rt_w1s_sig_dfl_child")
@@ -83,8 +81,7 @@
                 (call-void "rt_w1s_exec_try_pfx" (data "rt_d_w1s_bin") cmd0 pbuf av_buf envp)
                 (call-void "rt_w1s_exec_try_pfx" (data "rt_d_w1s_usrlocbin") cmd0 pbuf av_buf envp))))
           (call-void "rt_write_cstr" 2 (data "rt_d_w1s_sexec_pre")) (call-void "rt_write_all" 2 cmd0 clen)
-          (if (!= has_slash 0)
-             (call-void "rt_write_cstr" 2 (data "rt_d_w1s_sexec_post2"))
+          (if (!= has_slash 0) (call-void "rt_write_cstr" 2 (data "rt_d_w1s_sexec_post2"))
              (call-void "rt_write_cstr" 2 (data "rt_d_w1s_sexec_post")))
           (call-void "rt_write_cstr" 2 (data "rt_d_nl")) (sys-void exit_group 127))))
     '(sys-void close in_rd)
@@ -134,8 +131,7 @@
       (let ((val_u i64 (and v (- (shl 1 (shl cnt 3)) 1))))
         (if (>= (- dst_end p) 8) (progn (store i64 (i64->ptr p) 0 val_u) (set! p (+ p cnt)))
           (let ((k i64 0))
-             (while (< k cnt)
-               (store i8 (i64->ptr p) 0 (trunc i8 val_u))
+             (while (< k cnt) (store i8 (i64->ptr p) 0 (trunc i8 val_u))
                (set! val_u (shr val_u 8)) (set! p (+ p 1)) (set! k (+ k 1)))))))))
 
 ;; Shared fd-read loop into an allocated string `out` (`rt_b_read_file` and `rt_b_mmap_file`).
@@ -161,8 +157,7 @@
                (store i8 (i64->ptr (+ nb $__2)) 0 (load i8 (i64->ptr peek) 0))
                (set! $__4 nb) (set! $__3 (if (and (== $__3 2048) (!= (tc-load sandbox) 2)) 65536 (shl $__3 1)))
                (set! $__2 (+ $__2 1))))))
-       (let* ((rem i64 (- $__3 $__2))
-              (want i64 (if (u< rem 4096) rem 4096))
+       (let* ((rem i64 (- $__3 $__2)) (want i64 (if (u< rem 4096) rem 4096))
               (rrc i64 (sys read $__6 (+ $__4 $__2) want)))
          (if (!= rrc -4)
            (if (<= rrc 0) (progn (sys-void close $__6) (set! $__0 0))
@@ -177,35 +172,29 @@
      (store i16 (i64->ptr pfd) 12 (trunc i16 (if (!= err_open 0) 1 0))) (store i16 (i64->ptr pfd) 14 (trunc i16 0))
      (store i32 (i64->ptr pfd) 16 (trunc i32 (if (!= in_open 0) in_wr -1)))
      (store i16 (i64->ptr pfd) 20 (trunc i16 (if (!= in_open 0) 4 0))) (store i16 (i64->ptr pfd) 22 (trunc i16 0))
-     (let ((prc i64 (sys ppoll pfd 3 0 0 8)))
-       (if (== prc -4) (continue))
+     (let ((prc i64 (sys ppoll pfd 3 0 0 8))) (if (== prc -4) (continue))
        (if (< prc 0) (break))
        (if (and (!= in_open 0) (!= (and (zext i64 (load i16 (i64->ptr pfd) 22)) 65535) 0))
          (let ((rem_in i64 (- sin_len sin_off)))
-           (if (<= rem_in 0)
-             (progn (sys-void close in_wr) (set! in_open 0))
+           (if (<= rem_in 0) (progn (sys-void close in_wr) (set! in_open 0))
              (let ((wrc i64 (sys write in_wr (+ (- (val->i64 stdin_str) 2) 16 sin_off) rem_in)))
                (if (and (!= wrc -4) (!= wrc -11))
-                 (if (<= wrc 0)
-                   (progn (sys-void close in_wr) (set! in_open 0))
-                   (progn
-                     (set! sin_off (+ sin_off wrc))
+                 (if (<= wrc 0) (progn (sys-void close in_wr) (set! in_open 0))
+                   (progn (set! sin_off (+ sin_off wrc))
                      (if (u>= sin_off sin_len) (progn (sys-void close in_wr) (set! in_open 0))))))))))
        $__0
        $__1)) '($__0 $__1) (xa-air-rt-w1s-exec-read-arm 'out_open 6 'out_rd 'out_buf 'out_used 'out_cap 'err_cap) (xa-air-rt-w1s-exec-read-arm 'err_open 14 'err_rd 'err_buf 'err_used 'err_cap 'out_cap)))
 
 ;; `rt_b_sys_exec` result form: decodes the wait4 status into (status, sig, code), enforces output-size/sandbox caps, publishes mmapped out/err buffers to the tc GC slots, and tail-cons-returns `(code out_s err_s)`.
 (def- xa-air-rt-w1s-rt-b-sys-exec-result-form ()
-  '(let*
-    ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535))
+  '(let* ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535))
           (sig i64 (and status 127))
           (code i64 (if (== sig 0) (and (shr status 8) 255) (- 0 sig))))
     (if (or (u> out_used 536870880) (u> err_used 536870880))
       (progn (if (> out_cap 2048) (sys-void munmap out_buf out_cap))
         (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (call-void "rt_prim_oob") (ret (nil))))
     (if (== (tc-load sandbox) 2)
-      (let*
-        ((tc i64 (tc-load base))
+      (let* ((tc i64 (tc-load base))
           (live_m i64 (+ (if (and (> out_used 0) (> out_cap 2048)) out_cap 0)
                          (if (and (> err_used 0) (> err_cap 2048)) err_cap 0)))
           (need i64 (+ out_used err_used 256 live_m))
@@ -230,8 +219,7 @@
            (if (> err_cap 2048)
              (progn (store i64 (i64->ptr (+ tc 65504)) 0 0) (store i64 (i64->ptr (+ tc 65512)) 0 0)
                     (sys-void munmap err_buf err_cap)))
-           (let* ((l1 val (call "rt_b_cons" err_s (nil)))
-                  (l2 val (call "rt_b_cons" out_s l1)))
+           (let* ((l1 val (call "rt_b_cons" err_s (nil))) (l2 val (call "rt_b_cons" out_s l1)))
              (tailcall "rt_b_cons" (fix-word (shl code 3)) l2)))))))
 
 ;; Rebuilds the oversized `rt_b_sys_exec` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
@@ -286,15 +274,12 @@
     (parse-s "rt_w1s_write_all_chk" (($x7 fd buf n)) (i64) (attrs noguard)
       "(routine\"rt_w1s_write_all_chk\"(($x7 fd buf n))i64(let((off i64 0))(while(< off n)(let((rc i64(sys
   write fd(+ buf off)(- n off))))(if(== rc -4)(continue))($x14(<= rc 0)-1)($x23 off rc)))(ret 0)))")
-    (routine "rt_w1s_out_oflags" ((sb i64))
-      i64
-      ($x14 (== sb 2) 526913)
+    (routine "rt_w1s_out_oflags" ((sb i64)) i64 ($x14 (== sb 2) 526913)
       (impl (linux-kernel (ret 524353)) (portable (ret 524865))))))
 
 ;; Part 2 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 4 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-02 ()
-  '(
-    (parse-s "rt_w1s_trunc_tail" (($x7 fd n wrc)) (i64) (attrs noguard)
+  '((parse-s "rt_w1s_trunc_tail" (($x7 fd n wrc)) (i64) (attrs noguard)
       "(routine\"rt_w1s_trunc_tail\"(($x7 fd n wrc))i64(impl(linux-kernel($x12 wrc($x9(zrc -4)(while(== zrc
   -4)(set! zrc(sys ftruncate fd 0)))(ret wrc)))(let((rc i64 -4))(while(== rc -4)(set! rc(sys ftruncate fd n)
   ))($x14(== rc 0)0))(let*((st ptr(alloca 48))(src i64(call\"rt_w1s_stat_fd\"fd st)))($x14(and(>= src 0)(!=(
@@ -327,13 +312,15 @@
   (rem(- cap off)chunk(if(> rem 262144)262144 rem)rc(sys read fd(+ m off)chunk))(if(== rc -4)(continue))($x11(
   < rc 0)(set! err 1)(break))(if(== rc 0)(break))($x23 off rc)))($x11(!= err 0)($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)($x45(+ tc 65520)0 0)(sys-void munmap m cap)(sys-void close fd)(if(== err 2)(call-void\"rt_fatal_str\"(data\"rt_d_w1s_rf_toolarge\"))(if(== err 3)(call-void\"rt_sandbox_mem_err\")(call-void\"rt_w1s_io_err\")))(ret(nil)))($x45(+ tc 65520)0 0)(sys-void close fd)(let((s val(call\"rt_w1s_str_from_buf\"m off)))($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)(sys-void munmap m cap)(ret s))))))")))
 
-;; Builds the shared Apple PAL stat copy block for `rt_w1s_stat_fd` and `rt_w1s_stat_path`.
-(def- xa-air-rt-w1s-apple-stat-arm (call-expr)
-  (xa-air-rt-tmpl-s1 '(apple
+;; Builds the `(impl ...)` arm for `os` (`apple` or `windows`) that unpacks the 48-byte PAL
+;; stat struct written by `call-expr` into the 40-byte out buffer of the two `rt_w1s_stat_*`
+;; routines.
+(def- xa-air-rt-w1s-pal-stat-arm (os call-expr)
+  (xa-air-rt-tmpl-s2 '($__1
                   (let* ((ps ptr (alloca 48)) (rc i64 $__0)) (if (!= rc 0) (ret rc))
                     (store i64 out 0 (zext i64 (load i32 ps 0))) (store i64 out 8 (load i64 ps 8))
                     (store i64 out 16 (load i64 ps 16)) (store i64 out 24 (load i64 ps 32))
-                    (store i64 out 32 (load i64 ps 40)) (ret 0))) '$__0 call-expr))
+                    (store i64 out 32 (load i64 ps 40)) (ret 0))) '($__0 $__1) call-expr os))
 
 ;; Builds `rt_b_write_file` / `rt_b_append_file` from `(list rname oflags-binds)`.
 (def- xa-air-rt-w1s-write-file-routine (spec)
@@ -341,8 +328,7 @@
                   (if (!= (and (val->i64 path) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
                   (if (!= (and (val->i64 content) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
                   (call-void "rt_w1s_str_check_no_nul" path)
-                  (let* ((sb i64 (tc-load sandbox))
-            ($@ $__1)
+                  (let* ((sb i64 (tc-load sandbox)) ($@ $__1)
             (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 420)))
        (if (< fd 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
        (if (== sb 2)
@@ -350,11 +336,9 @@
                 (mode i64 (if (< src 0) 0 (load i64 st 0))))
            (if (or (< src 0) (!= (and mode 61440) 32768))
              (progn (sys-void close fd) (call-void "rt_w1s_io_err") (ret (nil))))))
-       (let* ((co i64 (- (val->i64 content) 2))
-              (slen i64 (load i64 (i64->ptr co) 8))
+       (let* ((co i64 (- (val->i64 content) 2)) (slen i64 (load i64 (i64->ptr co) 8))
               (wrc i64 (call "rt_w1s_write_all_chk" fd (+ co 16) slen)))
-         (sys-void close fd)
-         (if (< wrc 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
+         (sys-void close fd) (if (< wrc 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
          (ret (true))))) '($__0 $__1) (car spec) (cadr spec)))
 
 ;; Builds `rt_b_sys_stat` (nofollow=0) and `rt_b_sys_lstat` (nofollow=1) from `(list rname nofollow)`.
@@ -363,8 +347,7 @@
      (if (== (tc-load sandbox) 2)
        (if (!= (and (tc-load caps-mask) 2) 2) (call-void "rt_sb_cap_err")))
      (call-void "rt_w1s_str_check_no_nul" path)
-     (let* ((st ptr (alloca 48))
-            (cpath i64 (+ (- (val->i64 path) 2) 16))
+     (let* ((st ptr (alloca 48)) (cpath i64 (+ (- (val->i64 path) 2) 16))
             (rc i64 (call "rt_w1s_stat_path" cpath $__1 st)))
        (if (< rc 0)
          (if (or (== rc -2) (== rc -20) (== rc -36)) (ret (nil))
@@ -405,26 +388,30 @@
       (attrs noguard)
       (let* ((buf ptr (alloca 256)) (rc i64 (sys newfstatat dirfd cpath (ptr->i64 buf) fstat_flags)))
         (if (!= rc 0) (ret rc))
-        (let*
-          ((st_dev i64 (load i64 buf 0))
+        (let* ((st_dev i64 (load i64 buf 0))
                 (maj i64 (or (and (shr st_dev 8) 4095) (and (shr st_dev 32) 4294963200)))
                 (min i64 (or (and st_dev 255) (and (shr st_dev 12) 4294967040)))
-                (mode i64 (if (== (arch-id) 0)
-                            (and (zext i64 (load i32 buf 24)) 4294967295)
+                (mode i64 (if (== (arch-id) 0) (and (zext i64 (load i32 buf 24)) 4294967295)
                             (and (zext i64 (load i32 buf 16)) 4294967295))))
           (store i64 out 0 mode) (store i64 out 8 (load i64 buf 48)) (store i64 out 16 (load i64 buf 88))
           (store i64 out 24 (load i64 buf 8)) (store i64 out 32 (or (shl maj 32) min)) (ret 0))))
-    (xa-air-rt-tmpl-s1 '(routine "rt_w1s_stat_fd" ((fd i64) (out ptr)) -> (i64) (attrs noguard)
-                  (impl $__0
+    (xa-air-rt-tmpl-s2 '(routine "rt_w1s_stat_fd" ((fd i64) (out ptr)) -> (i64) (attrs noguard)
+                  (impl $__0 $__1
          (portable
            (let ((emp_c i64 (+ (- (val->i64 (data "rt_d_empty")) 2) 16)))
-             (tailcall "rt_w1s_stat_at" fd emp_c 4096 4096 out))))) '$__0 (xa-air-rt-w1s-apple-stat-arm '(call "rt_pal_fstat" fd (ptr->i64 ps))))
-    (xa-air-rt-tmpl-s1 '(routine "rt_w1s_stat_path" ((cpath i64) (nofollow i64) (out ptr)) -> (i64) (attrs noguard)
-                  (impl $__0
+             (tailcall "rt_w1s_stat_at" fd emp_c 4096 4096 out))))) '($__0 $__1)
+      (xa-air-rt-w1s-pal-stat-arm 'apple '(call "rt_pal_fstat" fd (ptr->i64 ps)))
+      (xa-air-rt-w1s-pal-stat-arm 'windows '(call "rt_pal_fstat" fd (ptr->i64 ps))))
+    (xa-air-rt-tmpl-s2 '(routine "rt_w1s_stat_path" ((cpath i64) (nofollow i64) (out ptr))
+                  -> (i64) (attrs noguard)
+                  (impl $__0 $__1
          (portable
            (let ((stx_fl i64 (if (!= nofollow 0) 2304 2048))
                  (fstat_fl i64 (if (!= nofollow 0) 256 0)))
-             (tailcall "rt_w1s_stat_at" -100 cpath stx_fl fstat_fl out))))) '$__0 (xa-air-rt-w1s-apple-stat-arm '(call "rt_pal_stat" cpath nofollow (ptr->i64 ps))))))
+             (tailcall "rt_w1s_stat_at" -100 cpath stx_fl fstat_fl out))))) '($__0 $__1)
+      (xa-air-rt-w1s-pal-stat-arm 'apple '(call "rt_pal_stat" cpath nofollow (ptr->i64 ps)))
+      (xa-air-rt-w1s-pal-stat-arm 'windows
+        '(call "rt_pal_stat" cpath nofollow (ptr->i64 ps))))))
 
 ;; Part 4 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-04 ()
@@ -433,12 +420,10 @@
                   (let ((sb i64 (tc-load sandbox)))
                     (if (== sb 2) (if (!= (and (tc-load caps-mask) 2) 2) (call-void "rt_sb_cap_err")))
                     (call-void "rt_w1s_str_check_no_nul" path)
-                    (let*
-                      ((oflags i64 (+ 524288 (if (== sb 2) 2048 0)))
+                    (let* ((oflags i64 (+ 524288 (if (== sb 2) 2048 0)))
                 (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 0)))
                       (if (< fd 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
-                      (let*
-                        ((st ptr (alloca 48)) (src i64 (call "rt_w1s_stat_fd" fd st))
+                      (let* ((st ptr (alloca 48)) (src i64 (call "rt_w1s_stat_fd" fd st))
                   (mode i64 (if (< src 0) 0 (load i64 st 0)))
                   (fsize i64 (if (< src 0) 0 (load i64 st 8))))
                         (if (or (< src 0) (== (and mode 61440) 16384))
@@ -448,8 +433,7 @@
                  (if (== sb 2) (progn (sys-void close fd) (call-void "rt_w1s_io_err") (ret (nil))))
                  (tailcall "rt_w1s_read_stream" fd)))
                         (if (== fsize 0)
-               (progn
-                 (if (== sb 2) (progn (sys-void close fd) (ret (data "rt_d_empty"))))
+               (progn (if (== sb 2) (progn (sys-void close fd) (ret (data "rt_d_empty"))))
                  (tailcall "rt_w1s_read_stream" fd)))
                         (if (u> fsize 268435456) (progn (sys-void close fd) (call-void "rt_w1s_io_err") (ret (nil))))
                         (if (== sb 2)
@@ -461,8 +445,7 @@
                         (let ((tc i64 (tc-load base))) (store i64 (i64->ptr (+ tc 65520)) 0 (+ fd 1))
                           (let ((out val (call "rt_w1s_str_alloc_large" fsize 1)) (off i64 0)) $__0
                             (if (!= off fsize)
-                   (let ((oo i64 (- (val->i64 out) 2)))
-                     (store i64 (i64->ptr oo) 8 off)
+                   (let ((oo i64 (- (val->i64 out) 2))) (store i64 (i64->ptr oo) 8 off)
                      (store i8 (i64->ptr (+ oo 16)) off (trunc i8 0))))
                             (store i64 (i64->ptr (+ tc 65520)) 0 0) (sys-void close fd) (ret out))))))) '$__0 (xa-air-rt-w1s-read-into-str))
     (xa-air-rt-w1s-write-file-routine
@@ -482,8 +465,7 @@
                   (call-void "rt_w1s_str_check_no_nul" path)
                   (let ((fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) 526336 0)))
                     (if (< fd 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
-                    (let*
-                      ((st ptr (alloca 48)) (src i64 (call "rt_w1s_stat_fd" fd st))
+                    (let* ((st ptr (alloca 48)) (src i64 (call "rt_w1s_stat_fd" fd st))
                 (mode i64 (if (< src 0) 0 (load i64 st 0)))
                 (fsize i64 (if (< src 0) 0 (load i64 st 8))))
                       (if (< src 0) (progn (sys-void close fd) (call-void "rt_w1s_io_err") (ret (nil))))
@@ -493,8 +475,7 @@
                       (if (== fsize 0) (tailcall "rt_w1s_read_stream" fd))
                       (let ((tc i64 (tc-load base))) (store i64 (i64->ptr (+ tc 65520)) 0 (+ fd 1))
                         (let ((out val (call "rt_w1s_str_alloc_large" fsize 1)) (off i64 0)) $__0
-                          (let ((oo i64 (- (val->i64 out) 2)))
-                 (store i64 (i64->ptr oo) 8 off)
+                          (let ((oo i64 (- (val->i64 out) 2))) (store i64 (i64->ptr oo) 8 off)
                  (store i8 (i64->ptr (+ oo 16)) off (trunc i8 0)))
                           (store i64 (i64->ptr (+ tc 65520)) 0 0) (sys-void close fd) (ret out)))))) '$__0 (xa-air-rt-w1s-read-into-str))
     '(routine "rt_w1s_rl_lookahead" ((fd i64)) -> (i64)
@@ -535,8 +516,7 @@
                          (if (<= nbuf 0) (progn ($@ $__2) (call-void "rt_w1s_io_err") (ret (nil))))
                          (memcpy (i64->ptr nbuf) (i64->ptr buf) n)
                          (store i64 (i64->ptr (+ tc 88)) 0 nbuf) (store i64 (i64->ptr (+ tc 312)) 0 ncap)
-                         (sys-void munmap buf cap)
-                         (set! buf nbuf) (set! cap ncap)))))
+                         (sys-void munmap buf cap) (set! buf nbuf) (set! cap ncap)))))
                           (let ((rc i64 (sys read fd (+ buf n) 1))) (if (== rc -4) (continue))
                             (if (== rc 0) (break)) (if (< rc 0) (progn (set! got 0) (break))) (set! got 1)
                             (if (== (zext i64 (load i8 (i64->ptr buf) n)) 10) (break)) (set! n (+ n 1))))
@@ -553,8 +533,7 @@
                      (progn ($@ $__2) (call-void "rt_sandbox_mem_err") (ret (nil))))))
                         (let ((s val (call "rt_w1s_str_from_buf" buf n))) ($@ $__2) (ret s)))))) '($__0 $__1 $__2) (xa-air-rt-w1s-sb-mem-chk 65536 '(progn (call-void "rt_sandbox_mem_err") (ret (nil)))) (xa-air-rt-w1s-sb-mem-chk '(+ cap ncap)
                           (xa-air-rt-tmpl-s1 '(progn ($@ $__0) (call-void "rt_sandbox_mem_err") (ret (nil))) '$__0 unmap-bc)) unmap-bc)
-      '(routine "rt_b_read_line" () -> (val)
-         (call-void "rt_w1s_chk_cap" 1)
+      '(routine "rt_b_read_line" () -> (val) (call-void "rt_w1s_chk_cap" 1)
          (tailcall "rt_w1s_fd_read_line" 0 0)))))
 
 ;; Part 7 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 2 routines.
@@ -564,8 +543,7 @@
                   (attrs noguard)
                   (let ((plen i64 (load i64 (i64->ptr pobj) 8)) (rlen i64 (load i64 (i64->ptr robj) 8)))
                     (if (or (< plen 0) (< rlen 0) (!= (and rlen 1) 0) (u> plen 67108864) (u> rlen 67108864)) (ret -1))
-                    (let
-                      ((p i64 p_in) (pi i64 0) (ri i64 0)
+                    (let ((p i64 p_in) (pi i64 0) (ri i64 0)
                (next_rel i64 (if (< 0 rlen) (load i64 (i64->ptr robj) 16) -1))
                (pp ptr (i64->ptr (+ pobj 16))) (rp ptr (i64->ptr (+ robj 16))))
                       (while (< pi plen)
@@ -609,10 +587,8 @@
       (xa-air-rt-tmpl-s2 '(routine "rt_b_write_elf_raw" ((path val) (chunks val)) -> (val)
                   (call-void "rt_w1s_chk_cap" 4) (call-void "rt_w1s_str_check_no_nul" path)
                   (if (!= (and (val->i64 chunks) 7) 1) (progn (call-void "rt_err_pair") (ret (nil))))
-                  (let*
-                    ((co i64 (- (val->i64 chunks) 1))
-                (hdr_w i64 (load i64 (i64->ptr co) 8))
-                (tail val (load val (i64->ptr co) 16)))
+                  (let* ((co i64 (- (val->i64 chunks) 1))
+                (hdr_w i64 (load i64 (i64->ptr co) 8)) (tail val (load val (i64->ptr co) 16)))
                     (if (!= (and hdr_w 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
                     (let ((tsz i64 (sar hdr_w 3)))
                       (if (or (< tsz 0) (u> tsz 268435456)) (progn (call-void "rt_prim_oob") (ret (nil))))
@@ -622,8 +598,7 @@
                           (store i64 (i64->ptr (+ tc 88)) 0 buf) (store i64 (i64->ptr (+ tc 312)) 0 msz)
                           (if (!= (call "rt_w1s_unpack_chunks" buf tail (+ buf tsz)) 0)
                    (progn ($@ $__1) (call-void "rt_w1s_io_err") (ret (nil))))
-                          (let*
-                            ((sb i64 (tc-load sandbox))
+                          (let* ((sb i64 (tc-load sandbox))
                         (oflags i64 (call "rt_w1s_out_oflags" sb))
                         (fd i64 (sys openat -100 (+ (- (val->i64 path) 2) 16) oflags 493)))
                             (if (< fd 0) (progn ($@ $__1) (call-void "rt_w1s_io_err") (ret (nil))))
@@ -646,20 +621,16 @@
     '(routine "rt_b_sys_eaccess_x" ((path val)) -> (val)
        (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
        (let ((cpath i64 (+ (- (val->i64 path) 2) 16)))
-         (impl
-           (android (ret (nil)))
-           (portable
-             (if (== (sys faccessat2 -100 cpath 1 512) 0) (ret (true)) (ret (nil)))))))
+         (impl (android (ret (nil)))
+           (portable (if (== (sys faccessat2 -100 cpath 1 512) 0) (ret (true)) (ret (nil)))))))
     '(routine "rt_b_sys_eaccess_x_status" ((path val)) -> (val)
        (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
        (let ((cpath i64 (+ (- (val->i64 path) 2) 16)))
-         (impl
-           (android (ret (fix-word -8)))
+         (impl (android (ret (fix-word -8)))
            (portable
              (let ((rc i64 (sys faccessat2 -100 cpath 1 512)))
                (if (== rc 0) (ret (fix-word 8))
-                 (if (or (== rc -38) (== rc -1)) (ret (fix-word -8))
-                   (ret (fix-word 0)))))))))
+                 (if (or (== rc -38) (== rc -1)) (ret (fix-word -8)) (ret (fix-word 0)))))))))
     '(routine "rt_b_sys_readlink" ((path val)) -> (val)
        (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
        (let* ((buf ptr (alloca 4096)) (buf_i i64 (ptr->i64 buf))
@@ -668,14 +639,17 @@
          (ret (call "rt_w1s_str_from_buf" buf_i rc))))
     '(routine "rt_b_sys_getcwd" () -> (val) (call-void "rt_w1s_chk_cap" 2)
       (let* ((buf ptr (alloca 4096)) (buf_i i64 (ptr->i64 buf)) (rc i64 (sys getcwd buf_i 4096)))
-         (if (or (< rc 2) (!= (zext i64 (load i8 buf 0)) 47)) (progn (call-void "rt_w1s_io_err") (ret (nil))))
+         ;; Linux reports a detached directory as "(unreachable)..."; Windows paths start with
+         ;; a drive.
+         (impl (windows (if (< rc 2) (progn (call-void "rt_w1s_io_err") (ret (nil)))))
+           (portable (if (or (< rc 2) (!= (zext i64 (load i8 buf 0)) 47))
+               (progn (call-void "rt_w1s_io_err") (ret (nil))))))
          (ret (call "rt_w1s_str_from_buf" buf_i (- rc 1)))))
     '(routine "rt_b_write_stdout" ((s val)) -> (val) (call-void "rt_w1s_chk_cap" 1)
       (let ((ws i64 (val->i64 s))) (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
         (let* ((so i64 (- ws 2)) (slen i64 (load i64 (i64->ptr so) 8))
                 (wrc i64 (call "rt_w1s_write_all_chk" 1 (+ so 16) slen)))
-           (if (< wrc 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
-           (ret (true)))))))
+           (if (< wrc 0) (progn (call-void "rt_w1s_io_err") (ret (nil)))) (ret (true)))))))
 
 ;; Part 10 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-10 ()
@@ -713,8 +687,7 @@
                     )
                   ) '($__0 $__1 $__2) (xa-air-rt-w1s-sb-mem-chk 'sz '(progn (call-void "rt_sandbox_mem_err") (ret (nil)))) unmap-bs (xa-air-rt-w1s-sb-mem-chk '(+ sz totb) (xa-air-rt-tmpl-s1 '(progn ($@ $__0) (call-void "rt_sandbox_mem_err") (ret (nil))) '$__0 unmap-bs)))
       '(routine "rt_b_sys_fd_write_bytes" ((fdv val) (buf val) (offv val) (lenv val)) -> (val)
-        (let*
-          ((fd i64 (call "rt_val_to_raw_i64" fdv))
+        (let* ((fd i64 (call "rt_val_to_raw_i64" fdv))
                 (off i64 (call "rt_val_to_raw_i64" offv))
                 (n i64 (call "rt_val_to_raw_i64" lenv)))
           (call-void "rt_w1s_chk_cap" (if (u<= fd 2) 1 5))
@@ -741,16 +714,14 @@
 
 ;; Part 11 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 7 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-11 ()
-  '(
-    (parse-s "rt_b_sys_rename" ((src val) (dst val)) (val) nil
+  '((parse-s "rt_b_sys_rename" ((src val) (dst val)) (val) nil
       "(routine\"rt_b_sys_rename\"((src val)(dst val))->(val)(call-void\"rt_w1s_chk_cap\"4)(call-void
   \"rt_w1s_str_check_no_nul\"src)(call-void\"rt_w1s_str_check_no_nul\"dst)($x9(rc(sys renameat -100(+(-(
   val->i64 src)2)16)-100(+(-(val->i64 dst)2)16)))(ret(if(== rc 0)(true)(nil)))))")
     (routine "rt_w1s_rename_flags" ((src val) (dst val) (flags i64)) -> (val)
       (call-void "rt_w1s_chk_cap" 4) (call-void "rt_w1s_str_check_no_nul" src)
       (call-void "rt_w1s_str_check_no_nul" dst)
-      (impl
-        (wasm32 (ret (fix-word (shl -38 3))))
+      (impl (wasm32 (ret (fix-word (shl -38 3))))
         (portable
           (let ((csrc i64 (+ (- (val->i64 src) 2) 16)) (cdst i64 (+ (- (val->i64 dst) 2) 16)) (rc i64 -4))
             (while (== rc -4) (set! rc (sys renameat2 -100 csrc -100 cdst flags)))
@@ -759,9 +730,7 @@
       (tailcall "rt_w1s_rename_flags" src dst 1))
     (routine "rt_b_sys_rename_exchange" ((src val) (dst val)) -> (val)
       (tailcall "rt_w1s_rename_flags" src dst 2))
-    (routine "rt_b_sys_unlink" ((path val))
-      ->
-      (val)
+    (routine "rt_b_sys_unlink" ((path val)) -> (val)
       (call-void "rt_w1s_chk_cap" 4) (call-void "rt_w1s_str_check_no_nul" path)
       ($x9 (rc (sys unlinkat -100 (+ (- (val->i64 path) 2) 16) 0)) (ret (if (== rc 0) (true) (nil)))))
     (parse-s "rt_b_sys_readdir" ((path val)) (val) nil
@@ -782,25 +751,20 @@
           (let ((q i64 (load i64 (i64->ptr (+ base i)) 0)))
             (if (!= (and (and (- q 72340172838076673) (xor q -1)) -9187201950435737472) 0) (ret 1)))
           (set! i (+ i 8)))
-        (while (< i slen)
-          (if (== (zext i64 (load i8 (i64->ptr (+ base i)) 0)) 0) (ret 1))
+        (while (< i slen) (if (== (zext i64 (load i8 (i64->ptr (+ base i)) 0)) 0) (ret 1))
           (set! i (+ i 1)))
         (ret 0)))
     (routine "rt_w1s_readdir_cur_fd" ((cur_fd i64)) -> (val)
-      (impl
-        (apple (tailcall "rt_pal_dir_list_fd_result" cur_fd))
+      (impl (apple (tailcall "rt_pal_dir_list_fd_result" cur_fd))
         (portable
           (let ((tc i64 (tc-load base)) (buf_i i64 (ptr->i64 (alloca 4096))) (acc val (nil)) (err i64 0))
             (store i64 (i64->ptr (+ tc 65520)) 0 (+ cur_fd 1))
             (while (== 1 1)
               (let ((nread i64 (sys getdents64 cur_fd buf_i 4096)))
-                (if (== nread -4) (continue))
-                (if (< nread 0) (progn (set! err nread) (break)))
-                (if (== nread 0) (break))
-                (if (> nread 4096) (progn (set! err -5) (break)))
+                (if (== nread -4) (continue)) (if (< nread 0) (progn (set! err nread) (break)))
+                (if (== nread 0) (break)) (if (> nread 4096) (progn (set! err -5) (break)))
                 (let ((pos i64 0))
-                  (while (< pos nread)
-                    (if (< (- nread pos) 20) (progn (set! err -5) (break)))
+                  (while (< pos nread) (if (< (- nread pos) 20) (progn (set! err -5) (break)))
                     (let* ((ent i64 (+ buf_i pos))
                            (b0 i64 (zext i64 (load i8 (i64->ptr ent) 16)))
                            (b1 i64 (zext i64 (load i8 (i64->ptr ent) 17)))
@@ -823,21 +787,15 @@
                               (set! acc (call "rt_b_cons" s acc))))))
                       (set! pos (+ pos reclen))))
                   (if (!= err 0) (break)))))
-            (store i64 (i64->ptr (+ tc 65520)) 0 0)
-            (sys-void close cur_fd)
-            (if (!= err 0) (ret (fix-word (shl err 3))))
-            (ret acc)))))
-    (routine "rt_b_sys_readdir_result" ((path val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 2)
+            (store i64 (i64->ptr (+ tc 65520)) 0 0) (sys-void close cur_fd)
+            (if (!= err 0) (ret (fix-word (shl err 3)))) (ret acc)))))
+    (routine "rt_b_sys_readdir_result" ((path val)) -> (val) (call-void "rt_w1s_chk_cap" 2)
       (if (!= (and (val->i64 path) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
       (if (!= (call "rt_w1s_str_has_nul" path) 0) (ret (fix-word (shl -22 3))))
-      (impl
-        (wasm32 (ret (fix-word (shl -38 3))))
-        (windows (ret (fix-word (shl -38 3))))
+      (impl (wasm32 (ret (fix-word (shl -38 3)))) (windows (ret (fix-word (shl -38 3))))
         (portable
           (let ((oflags i64 (if (== (arch-id) 0) 589824 540672))
-                (cpath i64 (+ (- (val->i64 path) 2) 16))
-                (cur_fd i64 -4))
+                (cpath i64 (+ (- (val->i64 path) 2) 16)) (cur_fd i64 -4))
             (while (== cur_fd -4) (set! cur_fd (sys openat -100 cpath oflags 0)))
             (if (< cur_fd 0) (ret (fix-word (shl cur_fd 3))))
             (store i64 (i64->ptr (+ (tc-load base) 65520)) 0 (+ cur_fd 1))
@@ -928,8 +886,7 @@
 
 ;; Part 1 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 8 routines.
 (def- xa-air-rt-w1s-unix-routines-part-01 ()
-  '(
-    (routine "rt_w1s_ux_sb_chk" () -> () (attrs noguard) (tailcall "rt_w1s_chk_cap" 8))
+  '((routine "rt_w1s_ux_sb_chk" () -> () (attrs noguard) (tailcall "rt_w1s_chk_cap" 8))
     (parse-s "rt_w1s_sb_fits" ((need i64)) (i64) (attrs noguard)
       "(routine\"rt_w1s_sb_fits\"((need i64))i64($x14(!=(tc-load sandbox)2)1)($x8(tc(tc-load base)used_sb(-(
   hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))(ret(if(or(u> used_sb mlft)(u> need(- mlft used_sb)))0 1))))")
@@ -1028,8 +985,7 @@
          (call-void "rt_w1s_ux_sb_chk")
          (let ((hw i64 (val->i64 h)))
            (if (!= (and hw 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
-           (let ((fd i64 (call "rt_w1s_ux_fd_get" (sar hw 3) 0)))
-             (if (< fd 0) (ret (nil)))
+           (let ((fd i64 (call "rt_w1s_ux_fd_get" (sar hw 3) 0))) (if (< fd 0) (ret (nil)))
              (let ((tc i64 (tc-load base)) (deadline i64 -1))
                (store i64 (i64->ptr (+ tc 65520)) 0 (+ fd 1))
                (if (>= tmo_ms 0)
@@ -1049,8 +1005,7 @@
                      (if (u>= n cap) (progn (set! failed 1) (break)))
                      (let* ((rem_cap i64 (- cap n)) (want i64 (if (> rem_cap 4096) 4096 rem_cap))
                             (rc i64 (sys recvfrom fd peek_buf want pflags 0 0)))
-                       (if (== rc -4) (continue))
-                       $__0
+                       (if (== rc -4) (continue)) $__0
                        (if (< rc 0) (progn (set! failed 1) (break)))
                        ;; EOF before LF: the unbounded reader returns the partial final line, but the bounded
                        ;; (framed) reader rejects an unterminated frame, so a truncated peer message never parses.
@@ -1067,8 +1022,7 @@
                                  (progn (store i64 (i64->ptr (+ tc 65520)) 0 0) (sys-void close fd)
                                         (call-void "rt_sandbox_mem_err") (ret (nil))))
                                (let ((mb i64 (call "rt_w1s_mmap_anon" cap 0)))
-                                 (if (<= mb 0) (progn (set! failed 1) (break)))
-                                 (set! buf mb)
+                                 (if (<= mb 0) (progn (set! failed 1) (break))) (set! buf mb)
                                  ;; TC+88/TC+312 hand the scratch buffer to the unwinder so a trap in rt_alloc never leaks it.
                                  (store i64 (i64->ptr (+ tc 88)) 0 buf) (store i64 (i64->ptr (+ tc 312)) 0 cap)
                                  (let ((ci i64 0))
@@ -1083,15 +1037,12 @@
                                      (if (and (>= deadline 0) (<= (- deadline (call "rt_w1s_now_ns")) 0))
                                        (progn (set! c_err 1) (break)))
                                      (continue)))
-                                 $__1
-                                 (if (<= crc 0) (progn (set! c_err 1) (break)))
+                                 $__1 (if (<= crc 0) (progn (set! c_err 1) (break)))
                                  (set! off (+ off crc)))))
-                           (if (!= c_err 0) (progn (set! failed 1) (break)))
-                           (set! got 1)
+                           (if (!= c_err 0) (progn (set! failed 1) (break))) (set! got 1)
                            (if (!= found_nl 0) (progn (set! n (+ n j)) (break)))
                            (set! n (+ n consume))))))
-                   (store i64 (i64->ptr (+ tc 65520)) 0 0)
-                   (sys-void close fd)
+                   (store i64 (i64->ptr (+ tc 65520)) 0 0) (sys-void close fd)
                    (if (or (!= failed 0) (== got 0))
                      (progn (if (!= buf 0) (progn ($@ $__2))) (ret (nil))))
                    (let ((src i64 (if (!= buf 0) buf sbuf)))
@@ -1146,10 +1097,7 @@
 
 ;; Part 5 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 2 routines.
 (def- xa-air-rt-w1s-unix-routines-part-05 ()
-  '(
-    (routine "rt_w1s_shm_peer_dead" ((fd1 i64))
-      i64
-      (if (<= fd1 0) (ret 0))
+  '((routine "rt_w1s_shm_peer_dead" ((fd1 i64)) i64 (if (<= fd1 0) (ret 0))
       (impl (apple (ret 0))
         (portable ($x9 (rc (sys flock (- fd1 1) 5)) ($x11 (== rc 0) (sys-void flock (- fd1 1) 8) (ret 1)) (ret 0)))))
     (parse-s "rt_w1s_shm_release" (($x7 idx poison)) () (attrs noguard)
@@ -1161,8 +1109,7 @@
 
 ;; Part 6 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 1 routines.
 (def- xa-air-rt-w1s-unix-routines-part-06 ()
-  '(
-    (parse-s "rt_b_shm_ring_attach" ((path val)) (val) nil
+  '((parse-s "rt_b_shm_ring_attach" ((path val)) (val) nil
       "(routine\"rt_b_shm_ring_attach\"((path val))->(val)(call-void\"rt_w1s_shm_sb_chk\")(let((w i64(
   val->i64 path)))(if(!=(and w 7)2)(progn(call-void\"rt_err_not_str\")(ret(nil))))(let((slen i64($x6(- w 2)8
   )))($x14(< slen 1)(nil))(call-void\"rt_w1s_str_check_no_nul\"path)(impl(apple(ret(nil)))(portable($x9(
@@ -1190,8 +1137,7 @@
 
 ;; Part 7 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 4 routines.
 (def- xa-air-rt-w1s-unix-routines-part-07 ()
-  '(
-    (parse-s "rt_w1s_shm_classify" ((bp ptr) ($x7 want rs)) (i64) (attrs noguard)
+  '((parse-s "rt_w1s_shm_classify" ((bp ptr) ($x7 want rs)) (i64) (attrs noguard)
       "(routine\"rt_w1s_shm_classify\"((bp ptr)($x7 want rs))i64($x14(==(and rs 2147483647)want)1)($x12(and
   rs 2147483648)(ret 2))($x12(and(zext i64(load-acq i32 bp 12))1)(if(==(and(zext i64(load-acq i32 bp 44))
   2147483647)want)(ret 1)(ret 2)))(ret 0))")
@@ -1237,8 +1183,7 @@
 
 ;; Part 8 of the xa-air-rt-w1s-unix-routines Alien-S routine bundle: 3 routines.
 (def- xa-air-rt-w1s-unix-routines-part-08 ()
-  '(
-    (parse-s "rt_w1s_shm_call_finish" (($x7 hi idx st)) (val) (attrs noguard)
+  '((parse-s "rt_w1s_shm_call_finish" (($x7 hi idx st)) (val) (attrs noguard)
       "(routine\"rt_w1s_shm_call_finish\"(($x7 hi idx st))val($x11(!= st 1)(call-void\"rt_w1s_shm_release\"
   idx 1)(ret(nil)))($x8(ent(+(sym-addr\"rt_shm_tab\")(shl idx 6))base($x6 ent 8)want($x6 ent 56)respw($x6
   ent 40)rlen(zext i64(load-acq i32(i64->ptr base)48)))($x11(u> rlen(shr respw 32))(call-void
