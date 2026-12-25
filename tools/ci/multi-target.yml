@@ -1648,7 +1648,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential zstd iproute2
+          sudo apt-get install -y -qq build-essential zstd iproute2 clang lld
+          echo 'MLM_REQUIRE_NATIVE=1' >> "$GITHUB_ENV"
           # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor by default,
           # blocking `unshare -Urn` in `verify-aliennet` (`run_aliennet_flow_exec_test`).
           if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then

@@ -37,7 +37,7 @@ Once wired into `check_pre_push.aln` via `--provenance-ratchet`, all newly added
   - Used for abstract protocol theorems, mathematical reference specs imported by extracted proofs, or machine-model comparison benchmarks.
   - Must never contain `-- BEGIN EXTRACTED` blocks or mechanical extraction generator headers (negated prose explaining a model is not extracted is allowed).
 - **Strict exemption rules (zero basename wildcards)**:
-  - Generated files (`94` files): either in the explicit static prelude/contract manifest (`AlienPrelude.lean`, `AlienSModel.lean`, `alien_extracted.lean`, `contracts_demo.lean`, `AdspCertificates.lean`, `MlMobile*Contracts.lean`) OR carrying a verified mechanical generator header in lines 1..10 (never hybrid files with inline `-- BEGIN EXTRACTED`) AND wired in live extraction runners.
+  - Generated files (see the live snapshot below): either in the explicit static prelude/contract manifest (`AlienPrelude.lean`, `AlienSModel.lean`, `alien_extracted.lean`, `contracts_demo.lean`, `AdspCertificates.lean`, `MlMobilePlanContracts.lean`) OR carrying a verified mechanical generator header in lines 1..10 (never hybrid files with inline `-- BEGIN EXTRACTED`) AND wired in live extraction runners.
   - Negative fixtures (`14` files): strictly enumerated by exact repo-relative path in the 14-file negative-fixture manifest inside [`bench/verify/rv_provenance.aln`](../../../bench/verify/rv_provenance.aln) (new files named `*Neg.lean` or `*_neg_*.lean` cannot bypass provenance checks).
   - Invalid, duplicate, or misplaced (`> line 30`) `-- @alien-proof:` headers fail closed even on exempt files.
 
