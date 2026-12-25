@@ -224,4 +224,12 @@
       "(if (and (< (- (+ i 1) pos) 255) (>= sw-len 0) (not (= c-state 1))) -2 -5)")
     ("S106_banner_trailing_cr_empty_comment_allows_m2" "ssh_banner_truncated_returns_m2"
       "(if (and (< (- (+ i 1) pos) 255) (> sw-len 0) (not (= c-state 1))) -2 -5)"
-      "(if (and (< (- (+ i 1) pos) 255) (> sw-len 0) t) -2 -5)"))))
+      "(if (and (< (- (+ i 1) pos) 255) (> sw-len 0) t) -2 -5)")
+    ("S107_strict_kex_allows_ignore" "ssh_terrapin_strict_kex_rejects_disallowed"
+      "((and (bit-set? flags 1) (not (strict-kex-msg-allowed? mt)))"
+      "((and (bit-set? flags 1) (not (= mt 2)) (not (strict-kex-msg-allowed? mt)))")
+    ("S108_oversize_off_by_one" "ssh_packet_framing_rejects_oversize"
+      "((> pkt-len max-pkt) (meta-fail meta -3))" "((> pkt-len (+ max-pkt 1)) (meta-fail meta -3))")
+    ("S109_alignment_check_dropped" "ssh_packet_framing_rejects_bad_len_or_align"
+      "((or (< pkt-len 12) (not (pkt-aligned? pkt-len block-size (bit-set? flags 16))))\n            (meta-fail meta -6))"
+      "((< pkt-len 12)\n            (meta-fail meta -6))"))))

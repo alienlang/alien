@@ -207,4 +207,11 @@
       "(def- t61-diacritic? ((b i64)) -> bool (and (>= b 193) (<= b 207)))"
       "(def- t61-diacritic? ((b i64)) -> bool (and (>= b 250) (<= b 207)))")
     ("X102_prim_rel_oid_skip_check" "x509_san_nul_cve_2009_2408_and_ip_universal"
-      "(def- der-oid-tag? ((tag i64)) -> bool (or (= tag 6) (= tag 13)))" "(def- der-oid-tag? ((tag i64)) -> bool (= tag 6))"))))
+      "(def- der-oid-tag? ((tag i64)) -> bool (or (= tag 6) (= tag 13)))" "(def- der-oid-tag? ((tag i64)) -> bool (= tag 6))")
+    ("X103_empty_input_keeps_stale_meta" "x509_validate_into_reused_overwrite_universal"
+      "((= n 0) (meta-fail meta -2))" "((= n 0) meta)")
+    ("X104_key_usage_size_6" "x509_61bit_range_safety_universal"
+      "((= (mod ku-bits 256) 0) 4)\n      (t 5)))" "((= (mod ku-bits 256) 0) 4)\n      (t 6)))")
+    ("X105_cert_cap_rejects_small_cert" "x509_cap_monotonicity_universal"
+      "((> (- cert-end pos) max-cert) (meta-fail meta -3))"
+      "((< (- cert-end pos) (- max-cert 100)) (meta-fail meta -3))"))))

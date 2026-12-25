@@ -800,7 +800,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,310 public / 24,276 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,310 public / 24,278 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1908,12 +1908,12 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/tls13_checked/`](../bench/verify/tls13_checked/) (`Tls13CheckedExtracted`, `Tls13CheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 70
-  - **Total Theorems:** 142
+  - **Total Theorems:** 144
   - **Make Target / Notes:** `make verify-tls13-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 71 production roots from
     [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) reusing `codec_emit/check-lit-span` via
     [`check-lean-extraction.aln --suite tls13-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (52 public / 124 total in `Tls13CheckedProof.lean` plus 13 `*_spec` and 5 `*_aval_bridge` theorems in
+    4.36.0 proofs (52 public / 126 total in `Tls13CheckedProof.lean` plus 13 `*_spec` and 5 `*_aval_bridge` theorems in
     `Tls13CheckedExtracted.lean`) covering record/handshake/hostname/HRR-random predicate exactness
     (`tls13_record_type_valid_exact`, `tls13_hs_type_valid_exact`, `tls13_hostname_byte_exact`,
     `tls13_hrr_random_iff`), reusable 2,187-word `!i64-vec` scratch with dual 65,580-bit extension + group
@@ -4326,7 +4326,7 @@ the approved recovery process.
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **433**
   - **Public Theorems:** **17,310**
-  - **Total Theorems:** **24,276**
+  - **Total Theorems:** **24,278**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

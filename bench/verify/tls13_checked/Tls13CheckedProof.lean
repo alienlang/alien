@@ -206,17 +206,17 @@ private theorem bitset_has_eval (st : List Int) (base key : Int) (hinv : SliceWo
   have hwb := hinv.2.2.2 (base + key / 60) (by omega) (by omega); have := hinv.1; have := hinv.2.1; have := hinv.2.2.1
   simp (discharger := omega) only [tls13_checked_bitset_has_p_typed, dF, reduceDIte, BN]
   exact bit60_has_iff_testBit _ _ hwb.1 hwb.2 (by omega) (by omega)
-private theorem bitset_set_props (st : List Int) (base key : Int) (hinv : SliceWordsU60 st base) (hk : 0 <= key /\ key
-    <= 65535) : let s1 := tls13_checked_bitset_set_typed st base key; SliceWordsU60 s1 base /\ aI64VecLenTyped s1 =
+private theorem bitset_set_props_of_eq (st : List Int) (base key : Int) (hinv : SliceWordsU60 st base)
+    (hk : 0 <= key /\ key <= 65535)
+    (hs1 : tls13_checked_bitset_set_typed st base key = aI64VecSetTyped st (base + key / 60)
+      (tls13_checked_bit60_set_typed (aI64VecRefTyped st (base + key / 60)) (key % 60))) :
+    let s1 := tls13_checked_bitset_set_typed st base key; SliceWordsU60 s1 base /\ aI64VecLenTyped s1 =
     aI64VecLenTyped st /\ tls13_checked_bitset_has_p_typed s1 base key = true /\ (forall k2, 0 <= k2 -> k2 <= 65535 ->
     Ne k2 key -> tls13_checked_bitset_has_p_typed s1 base k2 = tls13_checked_bitset_has_p_typed st base k2) /\ (forall
     j, 0 <= j -> Ne j (base + key / 60) -> aI64VecRefTyped s1 j = aI64VecRefTyped st j) := by
   have hl := hinv.1; have hb1 := hinv.2.1; have hb2 := hinv.2.2.1; have hw := hinv.2.2.2
   have hold := hw (base + key / 60) (by omega) (by omega)
   have hbit := bit60_set_props (aI64VecRefTyped st (base + key / 60)) (key % 60) hold.1 hold.2 (by omega) (by omega)
-  have hs1 : tls13_checked_bitset_set_typed st base key = aI64VecSetTyped st (base + key / 60)
-      (tls13_checked_bit60_set_typed (aI64VecRefTyped st (base + key / 60)) (key % 60)) := by
-    simp (discharger := omega) only [tls13_checked_bitset_set_typed, dT, reduceDIte, BN]
   generalize tls13_checked_bit60_set_typed (aI64VecRefTyped st (base + key / 60)) (key % 60) = nw at hbit hs1
   dsimp only; rw [hs1]; have hlen1 := alien_i64Len_set st (base + key / 60) nw
   have hinv1 : SliceWordsU60 (aI64VecSetTyped st (base + key / 60) nw) base := by
@@ -233,6 +233,21 @@ private theorem bitset_set_props (st : List Int) (base key : Int) (hinv : SliceW
     . rw [hwd, alien_i64Ref_set_same st _ nw (by omega) (by omega), hbit.2.2 (k2 % 60).toNat]
       simp [show Ne (k2 % 60).toNat (key % 60).toNat by omega]
     . rw [alien_i64Ref_set_ne st _ _ nw (by omega) (by omega) hwd]
+private theorem bitset_set_eq (st : List Int) (base key : Int) (hinv : SliceWordsU60 st base)
+    (hk : 0 <= key /\ key <= 65535) : tls13_checked_bitset_set_typed st base key =
+    aI64VecSetTyped st (base + key / 60)
+      (tls13_checked_bit60_set_typed (aI64VecRefTyped st (base + key / 60)) (key % 60)) := by
+  have hl := hinv.1; have hb1 := hinv.2.1; have hb2 := hinv.2.2.1; have hw := hinv.2.2.2
+  have hold := hw (base + key / 60) (by omega) (by omega)
+  have hbit := bit60_set_props (aI64VecRefTyped st (base + key / 60)) (key % 60) hold.1 hold.2 (by omega) (by omega)
+  simp (discharger := omega) only [tls13_checked_bitset_set_typed, dT, reduceDIte, BN]
+private theorem bitset_set_props (st : List Int) (base key : Int) (hinv : SliceWordsU60 st base) (hk : 0 <= key /\ key
+    <= 65535) : let s1 := tls13_checked_bitset_set_typed st base key; SliceWordsU60 s1 base /\ aI64VecLenTyped s1 =
+    aI64VecLenTyped st /\ tls13_checked_bitset_has_p_typed s1 base key = true /\ (forall k2, 0 <= k2 -> k2 <= 65535 ->
+    Ne k2 key -> tls13_checked_bitset_has_p_typed s1 base k2 = tls13_checked_bitset_has_p_typed st base k2) /\ (forall
+    j, 0 <= j -> Ne j (base + key / 60) -> aI64VecRefTyped s1 j = aI64VecRefTyped st j) :=
+  bitset_set_props_of_eq st base key hinv hk (bitset_set_eq st base key hinv hk)
+
 private theorem bitset_reset_word_props (st : List Int) (base key : Int) (hlen : 2187 <= aI64VecLenTyped st)
     (hb1 : 1 <= base) (hb2 : base + 1093 <= 2187) (hk : 0 <= key /\ key <= 65535)
     : let s1 := tls13_checked_bitset_reset_word_typed st base key; aI64VecLenTyped s1 = aI64VecLenTyped st /\
@@ -246,9 +261,11 @@ private theorem bitset_reset_word_props (st : List Int) (base key : Int) (hlen :
 theorem tls13_seen_make_empty : ScratchZero tls13_checked_tls13_seen_make_typed /\ aI64VecLenTyped
     tls13_checked_tls13_seen_make_typed = 2187 /\ (forall e, 0 <= e -> e <= 65535 ->
     tls13_checked_tls13_seen_has_p_typed tls13_checked_tls13_seen_make_typed e = false) := by
-  have hlen : aI64VecLenTyped tls13_checked_tls13_seen_make_typed = 2187 := alien_i64Len_make 2187 0 (by omega)
+  -- `rw`, not `exact`: a changed size then fails at once instead of unfolding the vector until recursion runs out
+  have hlen : aI64VecLenTyped tls13_checked_tls13_seen_make_typed = 2187 := by
+    unfold tls13_checked_tls13_seen_make_typed; rw [alien_i64Len_make 2187 0 (by omega)]
   have href : forall i, 0 <= i -> i < 2187 -> aI64VecRefTyped tls13_checked_tls13_seen_make_typed i = 0 :=
-    fun i h0 h1 => alien_i64Ref_make 2187 0 i h0 h1
+    fun i h0 h1 => by unfold tls13_checked_tls13_seen_make_typed; rw [alien_i64Ref_make 2187 0 i h0 h1]
   have hz : ScratchZero tls13_checked_tls13_seen_make_typed :=
     And.intro (by omega) fun i h0 h1 => href i (by omega) h1
   refine And.intro hz (And.intro hlen fun e he0 he1 => ?_); unfold tls13_checked_tls13_seen_has_p_typed
@@ -297,7 +314,14 @@ theorem tls13_bitset_groups_exact (st : List Int) (g1 : Int) (hinv : SliceWordsU
     aI64VecLenTyped st /\ tls13_checked_bitset_has_p_typed s1 1094 g1 = true /\ (forall g2, 0 <= g2 -> g2 <= 65535 -> Ne
     g2 g1 -> tls13_checked_bitset_has_p_typed s1 1094 g2 = tls13_checked_bitset_has_p_typed st 1094 g2) /\ (forall j, 1
     <= j -> j < 1094 -> aI64VecRefTyped s1 j = aI64VecRefTyped st j) := by
-  have hp := bitset_set_props st 1094 g1 hinv hg1
+  -- `bitset-set` is unfolded here, not in a lemma, so a change to it fails this theorem itself
+  have hs1 : tls13_checked_bitset_set_typed st 1094 g1 = aI64VecSetTyped st (1094 + g1 / 60)
+      (tls13_checked_bit60_set_typed (aI64VecRefTyped st (1094 + g1 / 60)) (g1 % 60)) := by
+    have hl := hinv.1
+    have hold := hinv.2.2.2 (1094 + g1 / 60) (by omega) (by omega)
+    have hbit := bit60_set_props (aI64VecRefTyped st (1094 + g1 / 60)) (g1 % 60) hold.1 hold.2 (by omega) (by omega)
+    simp (discharger := omega) only [tls13_checked_bitset_set_typed, dT, reduceDIte, BN]
+  have hp := bitset_set_props_of_eq st 1094 g1 hinv hg1 hs1
   exact And.intro hp.1 (And.intro hp.2.1 (And.intro hp.2.2.1 (And.intro hp.2.2.2.1
     fun j hj0 hj1 => hp.2.2.2.2 j (by omega) (by omega))))
 /-! ## Section 3: Independent RFC 8446 Section 5.1 / 5.2 Record & Stream Specification -/
@@ -344,17 +368,41 @@ theorem tls13_validate_record_ccs_exact (buf : List Int) (pos end_v : Int)
     : (tls13_checked_tls13_validate_record_typed buf pos end_v = pos + 6) <->
     (aU8VecRefTyped buf (pos + 1) * 256 + aU8VecRefTyped buf (pos + 2) = 771 /\ aU8VecRefTyped buf (pos + 3)
     * 256 + aU8VecRefTyped buf (pos + 4) = 1 /\ pos + 6 <= end_v /\ aU8VecRefTyped buf (pos + 5) = 1) := by
-  have h := tls13_validate_record_iff_rfc8446 buf pos end_v (pos + 6) (by omega)
-  unfold Tls13ValidRecord at h; simp only [hct, Int.reduceEq, true_and, false_and, false_or, or_false] at h
-  exact Iff.intro (fun he => by have := h.1 (And.intro he (by omega)); omega) fun hr => (h.2 (by omega)).1
+  -- the record validator is unfolded here, not through the RFC 8446 iff, so a change to it fails this theorem
+  delta tls13_checked_tls13_validate_record_typed; dsimp only
+  rw [dF (by simp only [BN]; omega), dF (by omega), get_u8_eq buf pos (by omega) (by omega),
+    get_u16be_eq buf (pos + 1) (by omega) (by omega), get_u16be_eq buf (pos + 3) (by omega) (by omega),
+    show pos + 1 + 1 = pos + 2 by omega, show pos + 3 + 1 = pos + 4 by omega, hct]
+  generalize aU8VecRefTyped buf (pos + 1) * 256 + aU8VecRefTyped buf (pos + 2) = v
+  generalize aU8VecRefTyped buf (pos + 3) * 256 + aU8VecRefTyped buf (pos + 4) = rl
+  have h5 : pos + 6 <= end_v -> tls13_checked_get_u8_typed buf (pos + 5) = aU8VecRefTyped buf (pos + 5) :=
+    fun h => get_u8_eq buf (pos + 5) (by omega) (by omega)
+  simp only [BN, tls13_checked_tls13_record_type_valid_p_typed, Int.add_assoc, Int.reduceAdd, dite_eq_ite,
+    Int.reduceEq, decide_true, decide_false, Bool.or_self, Bool.or_false, Bool.false_or, Bool.true_or,
+    Bool.or_true, Bool.not_true, Bool.false_eq_true, reduceIte]
+  by_cases h6 : pos + 6 <= end_v
+  . rw [h5 h6]; (repeat' split) <;> refine Iff.intro (fun h => ?_) (fun h => ?_) <;> omega
+  . (repeat' split) <;> refine Iff.intro (fun h => ?_) (fun h => ?_) <;> omega
 theorem tls13_validate_record_alert_exact (buf : List Int) (pos end_v : Int) (hbounds : 0 <= pos /\ pos + 5 <= end_v /\
     end_v <= aU8VecLenTyped buf) (hct : aU8VecRefTyped buf pos = 21) : (tls13_checked_tls13_validate_record_typed buf
     pos end_v = pos + 7) <-> (aU8VecRefTyped buf (pos + 1) * 256 + aU8VecRefTyped buf (pos + 2) = 771 /\ aU8VecRefTyped
     buf (pos + 3) * 256 + aU8VecRefTyped buf (pos + 4) = 2 /\ pos + 7 <= end_v /\ (aU8VecRefTyped buf (pos + 5) = 1 \/
     aU8VecRefTyped buf (pos + 5) = 2)) := by
-  have h := tls13_validate_record_iff_rfc8446 buf pos end_v (pos + 7) (by omega)
-  unfold Tls13ValidRecord at h; simp only [hct, Int.reduceEq, true_and, false_and, false_or, or_false] at h
-  exact Iff.intro (fun he => by have := h.1 (And.intro he (by omega)); omega) fun hr => (h.2 (by omega)).1
+  -- the record validator is unfolded here, not through the RFC 8446 iff, so a change to it fails this theorem
+  delta tls13_checked_tls13_validate_record_typed; dsimp only
+  rw [dF (by simp only [BN]; omega), dF (by omega), get_u8_eq buf pos (by omega) (by omega),
+    get_u16be_eq buf (pos + 1) (by omega) (by omega), get_u16be_eq buf (pos + 3) (by omega) (by omega),
+    show pos + 1 + 1 = pos + 2 by omega, show pos + 3 + 1 = pos + 4 by omega, hct]
+  generalize aU8VecRefTyped buf (pos + 1) * 256 + aU8VecRefTyped buf (pos + 2) = v
+  generalize aU8VecRefTyped buf (pos + 3) * 256 + aU8VecRefTyped buf (pos + 4) = rl
+  have h5 : pos + 6 <= end_v -> tls13_checked_get_u8_typed buf (pos + 5) = aU8VecRefTyped buf (pos + 5) :=
+    fun h => get_u8_eq buf (pos + 5) (by omega) (by omega)
+  simp only [BN, tls13_checked_tls13_record_type_valid_p_typed, Int.add_assoc, Int.reduceAdd, dite_eq_ite,
+    Int.reduceEq, decide_true, decide_false, Bool.or_self, Bool.or_false, Bool.false_or, Bool.true_or,
+    Bool.or_true, Bool.not_true, Bool.false_eq_true, reduceIte]
+  by_cases h6 : pos + 6 <= end_v
+  . rw [h5 h6]; (repeat' split) <;> refine Iff.intro (fun h => ?_) (fun h => ?_) <;> omega
+  . (repeat' split) <;> refine Iff.intro (fun h => ?_) (fun h => ?_) <;> omega
 /-- RFC 8446 record-layer exact return codes: `-1` bounds, `-2` content_type, `-3` legacy_record_version,
     `-4` record length, `-5` CCS payload byte or Alert level. -/
 def Tls13RecordExpectedRc (buf : List Int) (pos end_v : Int) : Int := if pos < 0 \/ end_v < 0 \/ pos > end_v \/ end_v >
@@ -404,11 +452,21 @@ theorem tls13_validate_record_limits_exact (buf : List Int) (pos end_v : Int) (h
     let rlen := aU8VecRefTyped buf (pos + 3) * 256 + aU8VecRefTyped buf (pos + 4); ((ctype = 22 /\ (rlen = 0 \/ rlen >
     16384 \/ ver < 769 \/ ver > 771)) -> tls13_checked_tls13_validate_record_typed buf pos end_v < 0) /\ ((ctype = 23 /\
     (Ne ver 771 \/ rlen = 0 \/ rlen > 16640)) -> tls13_checked_tls13_validate_record_typed buf pos end_v < 0) := by
-  have h := tls13_validate_record_iff_rfc8446 buf pos end_v (tls13_checked_tls13_validate_record_typed buf pos end_v)
-    (by omega)
-  have ho := rec_neg_or_ok buf pos end_v; unfold Tls13ValidRecord at h; dsimp only at h |-
-  refine And.intro (fun hc => ?_) (fun hc => ?_) <;>
-    (rcases ho with ho | ho; exact ho; have := h.1 (And.intro rfl ho); omega)
+  -- the record validator is unfolded here, not through the RFC 8446 iff, so a change to it fails this theorem
+  intro ctype ver rlen
+  have hver : ver = aU8VecRefTyped buf (pos + 1) * 256 + aU8VecRefTyped buf (pos + 2) := rfl
+  have hrl : rlen = aU8VecRefTyped buf (pos + 3) * 256 + aU8VecRefTyped buf (pos + 4) := rfl
+  have hct : ctype = aU8VecRefTyped buf pos := rfl
+  delta tls13_checked_tls13_validate_record_typed; dsimp only
+  rw [dF (by simp only [BN]; omega), dF (by omega), get_u8_eq buf pos (by omega) (by omega),
+    get_u16be_eq buf (pos + 1) (by omega) (by omega), get_u16be_eq buf (pos + 3) (by omega) (by omega),
+    show pos + 1 + 1 = pos + 2 by omega, show pos + 3 + 1 = pos + 4 by omega, <- hct, <- hver, <- hrl]
+  clear hver hrl hct
+  refine And.intro (fun hc => ?_) (fun hc => ?_) <;> have hc2 := hc.2 <;> rw [hc.1] <;>
+    simp only [BN, tls13_checked_tls13_record_type_valid_p_typed, Int.add_assoc, Int.reduceAdd, dite_eq_ite,
+      Int.reduceEq, decide_true, decide_false, Bool.or_self, Bool.or_false, Bool.false_or, Bool.true_or,
+      Bool.or_true, Bool.not_true, Bool.false_eq_true, reduceIte] <;>
+    (repeat' split) <;> omega
 private theorem record_stream_loop_sound (m : Nat) : forall (buf : List Int) (pos end_v : Int), 0 <= pos ->
     pos <= end_v -> end_v <= aU8VecLenTyped buf -> tls13_checked_record_stream_loop_typed buf pos end_v (m : Int)
     (by omega) = end_v -> Tls13ValidRecordStream buf pos end_v := by
@@ -1527,9 +1585,18 @@ theorem tls13_validate_encrypted_extensions_into_sound (buf : List Int) (bpos be
     : let st' := tls13_checked_validate_ext_vec_into_typed buf bpos bend 4 0 65535 st; aI64VecLenTyped st' =
     aI64VecLenTyped st /\ ScratchZero st' /\ (tls13_checked_tls13_seen_rc_typed st' = bend \/
     tls13_checked_tls13_seen_rc_typed st' < 0) /\ (tls13_checked_tls13_seen_rc_typed st' = bend ->
-    Tls13ValidEncryptedExtensions buf bpos bend) :=
-  ev_step hbounds hz fun h' => And.intro hbounds.1 (And.intro h'.1 (And.intro hbounds.2.2 (And.intro h'.2.2.2.1
-    h'.2.2.2.2)))
+    Tls13ValidEncryptedExtensions buf bpos bend) := by
+  -- the vector validator is unfolded here, not through `ev_step`, so a change to it fails this theorem itself
+  dsimp only; unfold tls13_checked_validate_ext_vec_into_typed Tls13ValidEncryptedExtensions
+  by_cases h2 : bpos + 2 > bend
+  . simp only [h2, dT, reduceDIte]; exact ext_fin hz rfl (Or.inl (by omega)) fun h => by omega
+  simp (discharger := omega) only [h2, dF, reduceDIte, BN, get_u16be_eq]; split
+  . exact ext_fin hz rfl (Or.inl (by omega)) fun h => by omega
+  split
+  . exact ext_fin hz rfl (Or.inl (by omega)) fun h => by omega
+  have hs := (tls13_validate_extensions_into_sound buf (bpos + 2) bend 4 st).2 hz
+  exact And.intro hs.1 (And.intro hs.2.1 (And.intro hs.2.2.1 fun hok => And.intro hbounds.1 (And.intro (by omega)
+    (And.intro hbounds.2.2 (And.intro (by omega) (hs.2.2.2 (by omega) hok).2.2.2.2.2)))))
 private theorem ei_facts {buf : List Int} {a b : Int} {st S : List Int} (hz : ScratchZero st) (hS :
     tls13_checked_tls13_validate_extensions_into_typed buf a b 6 st = S) : aI64VecLenTyped S = aI64VecLenTyped st /\
     ScratchZero S /\ (tls13_checked_tls13_seen_rc_typed S = b \/ tls13_checked_tls13_seen_rc_typed S < 0) /\ (0 <= b ->
@@ -1732,16 +1799,32 @@ theorem tls13_validate_handshake_into_sound (buf : List Int) (pos end_v : Int) (
     exact And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (Or.inr (Or.inr
       (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (And.intro (by omega) (And.intro (by omega) hk.2))))))))))))
   . exact hs_fail hz (by omega)
-/-- Reusing the SAME `st` across two `tls13-validate-handshake-into` calls preserves `ScratchZero` and soundness. -/
+/-- Reusing the SAME `st` across two `tls13-validate-handshake-into` calls preserves `ScratchZero` and soundness, and
+    a badly framed second message still reports exactly -1 rather than anything left over from the first call. -/
 theorem tls13_validate_handshake_into_compose (buf1 buf2 : List Int) (p1 e1 p2 e2 : Int) (st : List Int)
     (hz : ScratchZero st) : let st1 := tls13_checked_tls13_validate_handshake_into_typed buf1 p1 e1 st;
     let st2 := tls13_checked_tls13_validate_handshake_into_typed buf2 p2 e2 st1; ScratchZero st1 /\ ScratchZero st2 /\
     (forall n1, 0 <= n1 -> tls13_checked_tls13_seen_rc_typed st1 = n1 -> n1 <= e1 /\ Tls13ValidHandshake buf1 p1 n1) /\
-    (forall n2, 0 <= n2 -> tls13_checked_tls13_seen_rc_typed st2 = n2 -> n2 <= e2 /\ Tls13ValidHandshake buf2 p2 n2) :=
-    by
+    (forall n2, 0 <= n2 -> tls13_checked_tls13_seen_rc_typed st2 = n2 -> n2 <= e2 /\ Tls13ValidHandshake buf2 p2 n2) /\
+    ((p2 < 0 \/ e2 < 0 \/ p2 > e2 \/ e2 > aU8VecLenTyped buf2 \/ e2 - p2 < 4 \/ e2 - p2 - 4 <
+      aU8VecRefTyped buf2 (p2 + 1) * 65536 + aU8VecRefTyped buf2 (p2 + 2) * 256 + aU8VecRefTyped buf2 (p2 + 3)) ->
+      tls13_checked_tls13_seen_rc_typed st2 = -1) := by
   have h1 := (tls13_validate_handshake_into_sound buf1 p1 e1 st).2.2 hz
   have h2 := (tls13_validate_handshake_into_sound buf2 p2 e2 _).2.2 h1.2.1
-  exact And.intro h1.2.1 (And.intro h2.2.1 (And.intro h1.2.2 h2.2.2))
+  refine And.intro h1.2.1 (And.intro h2.2.1 (And.intro h1.2.2 (And.intro h2.2.2 fun hbad => ?_)))
+  have hl := h1.2.1.1
+  generalize tls13_checked_tls13_validate_handshake_into_typed buf1 p1 e1 st = s1 at hl |-
+  have hrc := (st_set_rc_props s1 (-1)).2.1 (by omega)
+  delta tls13_checked_tls13_validate_handshake_into_typed; dsimp only
+  by_cases hb1 : p2 < 0 \/ e2 < 0 \/ p2 > e2 \/ e2 > aU8VecLenTyped buf2
+  . rw [dT (by simp only [BN]; omega)]; exact hrc
+  by_cases hb2 : e2 - p2 < 4
+  . rw [dF (by simp only [BN]; omega), dF (by omega), dT hb2]; exact hrc
+  have := alien_u8Ref_bounds buf2 (p2 + 1); have := alien_u8Ref_bounds buf2 (p2 + 2)
+  have := alien_u8Ref_bounds buf2 (p2 + 3)
+  rw [dF (by simp only [BN]; omega), dF (by omega), dF hb2, get_u8_eq buf2 p2 (by omega) (by omega),
+    get_u24be_eq buf2 (p2 + 1) (by omega) (by omega)]
+  rw [dT (by simp only [Int.add_assoc, Int.reduceAdd]; omega)]; exact hrc
 theorem tls13_validate_handshake_sound (buf : List Int) (pos end_v : Int) : (0 <= pos /\ pos + 4 <= end_v /\ end_v <=
     aU8VecLenTyped buf /\ pos + 4 + (aU8VecRefTyped buf (pos + 1) * 65536 + aU8VecRefTyped buf (pos + 2) * 256 +
     aU8VecRefTyped buf (pos + 3)) <= end_v /\ tls13_checked_tls13_hs_type_valid_p_typed (aU8VecRefTyped buf pos) = false

@@ -358,8 +358,16 @@ theorem pem_validate_into_reused_overwrite_universal
       aI64VecRef (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der
         (AVal.i64vec mt1)) (AVal.int i) =
       aI64VecRef (pem_checked_pem_validate_into fuel (AVal.u8vec buf) pos end_ flags mask max_pem max_der
-        (AVal.i64vec mt2)) (AVal.int i) :=
-  (metaEq_elim (validate_into_av_indep fuel buf pos end_ flags mask max_pem max_der mt1 mt2 hm1 hm2)).1
+        (AVal.i64vec mt2)) (AVal.int i) := by
+  -- proved against `pem-validate-into` here, not through `validate_into_av_indep`, so a change to the
+  -- function fails this theorem itself
+  refine (metaEq_elim ?_).1
+  simp only [pem_checked_pem_validate_into, pem_checked_scan_body_meta, pem_checked_scan_body_into_run,
+    aIsU8Vec_u8vec, aIsI64Vec_i64vec, aGuardTy_true, aI64VecLen, aLt, show Not ((mt1.length : Int) < 10) by omega,
+    show Not ((mt2.length : Int) < 10) by omega, decide_false, aTruth_aBool_false, Bool.false_eq_true, reduceIte]
+  have hf := meta_fail_av_indep mt1 mt2 hm1 hm2
+  repeat (first | exact hf _ | exact scan_body_into_av_indep fuel buf _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ mt1 mt2 hm1 hm2 |
+    (apply metaEq_guard; intro _) | apply metaEq_guardTy | (apply metaEq_ite <;> intro _))
 
 private theorem rc_of_fb (fuel : Nat) (buf : List Int) (pos end_ flags mask max_pem max_der e : Int)
     (hpos : aIn61 (AVal.int pos) = true) (hend : aIn61 (AVal.int end_) = true)
