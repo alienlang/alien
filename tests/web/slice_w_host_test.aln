@@ -684,6 +684,49 @@
                       (fx= (at (at co 3) 0) 15) (fx= (at (at co 3) 1) 2)) "coalescer FIFO exact order") 1))
       0)))
 
+;; One finger's tap on node 3 at (50, 60) as shim acts. between is run after the finger lifted,
+;; then comes the browser's own click.
+(def- late-click-acts ((pid i64) (between str)) -> str
+  (let ((ev (lambda ((t str) (more str)) -> str
+              (cat "{\"k\":\"disp\",\"id\":3,\"t\":\"" t
+                   "\",\"ev\":{\"isTrusted\":true,\"clientX\":50,\"clientY\":60" more "}}")))
+        (touch (cat ",\"pointerType\":\"touch\",\"isPrimary\":true,\"pointerId\":" (str pid))))
+    (cat (ev "pointerdown" touch) "," (ev "pointerup" touch) between "," (ev "click" ",\"detail\":1"))))
+
+;; Run Section 5A part 2 (the browser's click after a tap is ignored however long the page was busy)
+;; and return pass count.
+;; adv moves the clock at once and then runs the timers that are due, which is what a stalled page does.
+(def- run-late-click-tests ((node-bin str)) -> i64 !exec
+  (let* ((act (lambda ((acts str)) -> str (cat "{\"op\":\"h_act\",\"acts\":[" acts "]}")))
+         (click (cat "{\"k\":\"disp\",\"id\":3,\"t\":\"click\","
+                     "\"ev\":{\"isTrusted\":true,\"detail\":1,\"clientX\":50,\"clientY\":60}}"))
+         (free (s/repeat ",{\"k\":\"adv\",\"ms\":50}" 14))
+         (free12 (s/repeat ",{\"k\":\"adv\",\"ms\":50}" 12))
+         (r (w/run-shim node-bin
+              (list
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/tap-tree 1 nil)) "}")
+                "{\"op\":\"h_snap\"}"
+                (act (late-click-acts 51 ",{\"k\":\"adv\",\"ms\":2000}")) "{\"op\":\"h_snap\"}"
+                (act (late-click-acts 52 ",{\"k\":\"adv\",\"ms\":660}")) "{\"op\":\"h_snap\"}"
+                (act (cat (late-click-acts 53 ",{\"k\":\"adv\",\"ms\":900}") ","
+                          (late-click-acts 54 ",{\"k\":\"adv\",\"ms\":900}"))) "{\"op\":\"h_snap\"}"
+                (act (cat (late-click-acts 55 "") "," click)) "{\"op\":\"h_snap\"}"
+                (act (late-click-acts 56 free)) "{\"op\":\"h_snap\"}"
+                (act (late-click-acts 57 (cat free12 ",{\"k\":\"adv\",\"ms\":2000}"))) "{\"op\":\"h_snap\"}"
+                (act (late-click-acts 58 (cat free12 "," (late-click-acts 59 ",{\"k\":\"adv\",\"ms\":50}"))))
+                "{\"op\":\"h_snap\"}")))
+         (taps (lambda ((i i64)) -> i64
+                 (count-rec-kind (flat-recs (j/jget-vec (at r i) "batches" (vec)) 0 (vec)) 2 0 0))))
+    (progn
+      (w/chk-eq-i (fx- (taps 3) (taps 1)) 1 "a click after a stall of 2 s is not a second tap")
+      (w/chk-eq-i (fx- (taps 5) (taps 3)) 1 "a click after a stall of 660 ms is not a second tap")
+      (w/chk-eq-i (fx- (taps 7) (taps 5)) 2 "two taps with a stall each are two taps")
+      (w/chk-eq-i (fx- (taps 9) (taps 7)) 2 "only one click belongs to a tap")
+      (w/chk-eq-i (fx- (taps 11) (taps 9)) 2 "the window ends when the page was free for 700 ms")
+      (w/chk-eq-i (fx- (taps 13) (taps 11)) 1 "a stall in the last interval of the window keeps it open")
+      (w/chk-eq-i (fx- (taps 15) (taps 13)) 2 "a second tap takes over the window and owns one more click")
+      1)))
+
 ;; Run Section 5A (TAP/DOUBLE_TAP deferral + full touch-pointerup/cancel/LONG/native-button-child) and return pass count.
 (def- run-gesture-tap-tests ((node-bin str)) -> i64 !exec
   (let* ((tt (w/tap-tree 1 nil))
@@ -1614,6 +1657,7 @@
              (n3b (run-host-tx-b node-bin))
              (n4 (run-phase3-tests node-bin))
              (n5a (run-gesture-tap-tests node-bin))
+             (n5a2 (run-late-click-tests node-bin))
              (n5b (run-gesture-pinch-pan-permit-tests node-bin))
              (n5c (run-text-revision-tests node-bin))
              (n5d (run-text-lock-tests node-bin))
@@ -1629,7 +1673,7 @@
              (n9 (ds/run-sw-tests node-bin))
              (n10 (run-reconciler-and-wave-tests node-bin))
              (st11 (w/run-static-gates node-bin root))
-             (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5b n5c n5d n5e n5f n6 n7a (car n7b)
+             (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5a2 n5b n5c n5d n5e n5f n6 n7a (car n7b)
                                   n7c n7d n7e n8 n9 n10 (car st11)) 0))
              (skip (cdr n7b)))
         (print-all (cdr st11))
