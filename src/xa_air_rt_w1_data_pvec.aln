@@ -210,7 +210,7 @@
                (sr i64 0) (p i64 0))
           (impl (wasm32 (progn))
             (portable
-              (if (or (u>= base 12582912) (and (u>= base 1048576) (== (tc-load non-main) 2)))
+              (if (and (u>= base 1048576) (or (u>= base 12582912) (== (tc-load non-main) 2)))
                 (progn (set! sr (call "rt_w1s_worker_slab_alloc" base __SUB__ n))
                   (set! p (and sr -2))))))
           (if (== p 0) (set! p (call "rt_w1d_vec_alloc" base __SUB__ n)))
@@ -263,7 +263,7 @@
       (let* ((iv i64 (call "rt_w1d_val_to_i64" init)) (base i64 (+ 16 (shl n 3))) (sr i64 0) (p i64 0))
         (impl (wasm32 (progn))
           (portable
-            (if (or (u>= base 12582912) (and (u>= base 1048576) (== (tc-load non-main) 2)))
+            (if (and (u>= base 1048576) (or (u>= base 12582912) (== (tc-load non-main) 2)))
               (progn (set! sr (call "rt_w1s_worker_slab_alloc" base 136 n))
                 (set! p (and sr -2))))))
         (if (== p 0) (set! p (call "rt_w1d_vec_alloc" base 136 n)))
@@ -276,7 +276,7 @@
             (if (or (!= (and wi 7) 0) (== (tc-load sandbox) 2))
               (tailcall "rt_w1d_i64_vec_make_slow" n init))
             (let* ((totb i64 (+ 16 (shl n 3))) (cur i64 (hp-get)) (lim i64 (hl-get)) (nxt i64 (+ cur totb)))
-              (impl (wasm32 (progn)) (portable (if (or (u>= totb 12582912) (and (u>= totb 1048576) (== (tc-load non-main) 2))) (tailcall "rt_w1d_i64_vec_make_slow" n init))))
+              (impl (wasm32 (progn)) (portable (if (and (u>= totb 1048576) (or (u>= totb 12582912) (== (tc-load non-main) 2))) (tailcall "rt_w1d_i64_vec_make_slow" n init))))
               (if (or (u< nxt cur) (u> nxt lim)) (tailcall "rt_w1d_i64_vec_make_slow" n init)) (hp-set nxt)
               (let ((pp ptr (i64->ptr cur)) (iv i64 (sar wi 3)) (dp ptr (i64->ptr (+ cur 16))))
                 (store i64 pp 0 (or (shl totb 8) 136)) (store i64 pp 8 n)
@@ -634,7 +634,7 @@
             (let*
               ((totb i64 (and (+ (+ 16 (shl n 2)) 7) -8)) (cur i64 (hp-get)) (lim i64 (hl-get))
                 (nxt i64 (+ cur totb)))
-              (impl (wasm32 (progn)) (portable (if (or (u>= totb 12582912) (and (u>= totb 1048576) (== (tc-load non-main) 2))) (tailcall "rt_w1d_f32_vec_make_slow" n (i64->val wi)))))
+              (impl (wasm32 (progn)) (portable (if (and (u>= totb 1048576) (or (u>= totb 12582912) (== (tc-load non-main) 2))) (tailcall "rt_w1d_f32_vec_make_slow" n (i64->val wi)))))
               (if (or (u< nxt cur) (u> nxt lim)) (tailcall "rt_w1d_f32_vec_make_slow" n (i64->val wi)))
               (hp-set nxt)
               (let
@@ -660,7 +660,7 @@
           (portable
             (let* ((ep i64 (call "rt_w1d_arena_epoch_get"))
                    (totb i64 (+ base (select (!= ep 0) 8 0))) (sr i64 0))
-              (if (or (u>= totb 12582912) (and (u>= totb 1048576) (== (tc-load non-main) 2)))
+              (if (and (u>= totb 1048576) (or (u>= totb 12582912) (== (tc-load non-main) 2)))
                 (progn (set! sr (call "rt_w1s_worker_slab_alloc" totb 56 n))
                   (set! p (and sr -2))))
               (if (== p 0)
@@ -697,7 +697,7 @@
                 (set! bits (f64->bits (i64->f64 (sar wi 3))))
                 (tailcall "rt_w1d_f64_vec_make_slow" n init)))
             (let* ((totb i64 (+ 16 (shl n 3))))
-              (impl (wasm32 (progn)) (portable (if (or (u>= totb 12582912) (and (u>= totb 1048576) (== (tc-load non-main) 2))) (tailcall "rt_w1d_f64_vec_make_slow" n init))))
+              (impl (wasm32 (progn)) (portable (if (and (u>= totb 1048576) (or (u>= totb 12582912) (== (tc-load non-main) 2))) (tailcall "rt_w1d_f64_vec_make_slow" n init))))
               (let* ((a64 b1 (and (>= n 512) (== (call "rt_w1s_max_heap_cap") 0))) (cur0 i64 (hp-get)) (rem i64 (if (and a64 (== (and cur0 7) 0)) (and (+ cur0 16) 63) 0))
                      (pad i64 (if (== rem 0) 0 (if (== rem 56) 72 (- 64 rem)))) (cur i64 (+ cur0 pad)) (nxt i64 (+ cur totb)))
                 (if (or (u< cur cur0) (u< nxt cur) (u> nxt (hl-get)))
@@ -987,7 +987,7 @@
               (let*
                 ((totb i64 (and (+ (+ 16 (shl n 2)) 7) -8)) (cur i64 (hp-get)) (lim i64 (hl-get))
                   (nxt i64 (+ cur totb)))
-                (impl (wasm32 (progn)) (portable (if (or (u>= totb 12582912) (and (u>= totb 1048576) (== (tc-load non-main) 2))) (tailcall "rt_w1d_i32_vec_make_slow" n (i64->val wi)))))
+                (impl (wasm32 (progn)) (portable (if (and (u>= totb 1048576) (or (u>= totb 12582912) (== (tc-load non-main) 2))) (tailcall "rt_w1d_i32_vec_make_slow" n (i64->val wi)))))
                 (if (or (u< nxt cur) (u> nxt lim)) (tailcall "rt_w1d_i32_vec_make_slow" n (i64->val wi)))
                 (hp-set nxt)
                 (let*
@@ -1116,7 +1116,7 @@
       (p i64 0) (fresh i64 0))
       (impl (wasm32 (progn))
         (portable
-          (if (or (u>= totb 12582912) (and (u>= totb 1048576) (== (tc-load non-main) 2)))
+          (if (and (u>= totb 1048576) (or (u>= totb 12582912) (== (tc-load non-main) 2)))
             (let ((sr i64 (call \"rt_w1s_worker_slab_alloc\" totb 248 n)))
               (set! p (and sr -2)) (set! fresh (and sr 1))
               (if (and (!= p 0) (== fresh 0)) (set! uninit (== 0 1)))))))
@@ -1161,11 +1161,11 @@
                 (if (u> bv 255) (tailcall "rt_w1d_err_u8_rng_val"))
                 (let* ((totb i64 (and (+ (+ 16 n) 7) -8)) (cur0 i64 (hp-get)) (lim i64 (hl-get))
                        (am i64 (if (>= n 512) 64 32)))
-                  (impl (wasm32 (if (>= n 131072) (set! am 4096))) (portable (progn)))
+                  (impl (wasm32 (if (>= n 131072) (set! am 4096)))
+                    (portable (if (and (u>= totb 1048576) (or (u>= totb 12582912) (== (tc-load non-main) 2))) (tailcall "rt_w1d_u8_vec_make_slow" n (i64->val wi)))))
                   (let* ((rem i64 (if (and (>= n 256) (== (and cur0 7) 0)) (and (+ cur0 16) (- am 1)) 0))
                          (pad i64 (if (== rem 0) 0 (if (== rem (- am 8)) (+ am 8) (- am rem))))
                          (cur i64 (+ cur0 pad)) (nxt i64 (+ cur totb)))
-                    (impl (wasm32 (progn)) (portable (if (or (u>= totb 12582912) (and (u>= totb 1048576) (== (tc-load non-main) 2))) (tailcall "rt_w1d_u8_vec_make_slow" n (i64->val wi)))))
                     (if (or (u< cur cur0) (u< nxt cur) (u> nxt lim)) (tailcall "rt_w1d_u8_vec_make_slow" n (i64->val wi)))
                     (hp-set nxt)
                     (if (!= pad 0) (let ((fp ptr (i64->ptr cur0))) (store i64 fp 0 (or (shl pad 8) 248)) (store i64 fp 8 0)))
