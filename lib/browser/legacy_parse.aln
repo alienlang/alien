@@ -8,7 +8,7 @@
           legacydoc-title legacydoc-root legacydoc-styles legacydoc-scripts
           legacydoc-blocked-sinks legacydoc-external-urls legacydoc-raw-doc
           legacy-parse-html legacy-parse-html-forgiving legacy-decode-entities
-          normalize-legacy-dom-ids legacydoc-with-normalized-ids legacy-try-card-2)
+          normalize-legacy-dom-ids legacydoc-with-normalized-ids legacy-try-card-2 legacy-scan-cards-2)
   (import result :as res)
   (import common_util :as _cu)
   (import html5 :as h5)
@@ -382,42 +382,34 @@
     (parent-nodes (list LegacyNode)))
   ;; Invariant fast-path parser context `(tuple max-d max-n empty-m no-amp?)` (zero extra top-level struct defs).
   (type FpCtx (tuple i64 i64 (map str str) bool))
-  ;; Zero-call 4-byte SWAR scan for exact first `<` (0x3C) in s[p..p+12) before falling back to 4 KiB SIMD chunk.
-  (def- fp-u32-has-lt ((w i64)) -> bool
-    (let ((x (fxxor w 1010580540)))
-      (not (fx= (fxand (fxand (fx- x 16843009) (fxxor x 4294967295)) 2155905152) 0))))
-  (def- fp-lt-in-4 ((s str) (p i64)) -> i64
-    (cond ((fx= (byte s p) 60) p)
-          ((fx= (byte s (fx+ p 1)) 60) (fx+ p 1))
-          ((fx= (byte s (fx+ p 2)) 60) (fx+ p 2))
-          (t (fx+ p 3))))
+  ;; Zero-call 8-byte unboxed-u64 SWAR scan for first `<` (0x3C) in s[p..p+8); returns exact offset or -1.
+  (def- fp-u64-lt-pos ((s str) (p i64)) -> i64
+    (let* ((ones 72340172838076673) (x (u64-xor (bytes-u64-at s p) 4340410370284600380))
+           (m (u64-and (u64-and (u64- x ones) (u64-not x)) (u64-shl ones 7))))
+      (if (u64= m 0) -1 (fx+ p (fxshr (i64-ctz m) 3)))))
   ;; Zero-struct self-tail loop for 4-byte-class `<div class="XXXX"><h3>...</h3><p>...</p></div>` sibling runs.
-  ;; Passes `empty-m` and `last-cm` as direct typed params (zero per-iter HAMT header checks!), uses 4-byte SWAR `<` scan
-  ;; for short titles, and reuses `prev-t2` when `<p>` text repeats.
+  ;; Uses 7B u56 + 8B u64 word matches and 8B u64 SWAR+ctz `<` scan, reusing `prev-t2` when `<p>` text repeats.
   (def- fp-sibs-4 ((s str) (i i64) (cnt i64) (nodes (list LegacyNode)) (prev-t2 str)
                    (empty-m (map str str)) (last-cm (map str str)) (n-cls4 i64) (max-n i64))
       -> (values i64 i64 (list LegacyNode))
     (let ((n (fxshr n-cls4 32)) (cls4 (fxand n-cls4 4294967295)))
       (if (or (fx>= (fx+ i 28) n) (fx> (fx+ cnt 5) max-n)
-              (not (fx= (bytes-u32-at s i) 1986618428))
-              (not (fx= (bytes-u32-at s (fx+ i 4)) 1634493216))
-              (not (fx= (bytes-u32-at s (fx+ i 8)) 574452595))
+              (not (fx= (bytes-u56-at s i) 30508288561472572))
+              (not (fx= (bytes-u56-at s (fx+ i 5)) 9637715274460259))
               (not (fx= (bytes-u32-at s (fx+ i 12)) cls4))
-              (not (fx= (bytes-u16-at s (fx+ i 16)) 15906))
-              (not (fx= (bytes-u32-at s (fx+ i 18)) 1043556412))
+              (not (fx= (fxand (bytes-u56-at s (fx+ i 16)) 281474976710655) 68390513032738))
               (fx= (byte s (fx+ i 22)) 60))
         (values i cnt nodes)
         (let* ((t1s (fx+ i 22))
-               (t1e (cond
-                      ((fx> (fx+ t1s 12) n)
-                       (let ((e10 (fx+ t1s 4096))) (bytes-find-byte-in s t1s (if (fx< e10 n) e10 n) 60)))
-                      ((fp-u32-has-lt (bytes-u32-at s t1s)) (fp-lt-in-4 s t1s))
-                      ((fp-u32-has-lt (bytes-u32-at s (fx+ t1s 4))) (fp-lt-in-4 s (fx+ t1s 4)))
-                      ((fp-u32-has-lt (bytes-u32-at s (fx+ t1s 8))) (fp-lt-in-4 s (fx+ t1s 8)))
-                      (t (let ((e10 (fx+ t1s 4096))) (bytes-find-byte-in s (fx+ t1s 12) (if (fx< e10 n) e10 n) 60))))))
+               (t1e (if (fx<= (fx+ t1s 16) n)
+                      (let ((p0 (fp-u64-lt-pos s t1s)))
+                        (if (fx>= p0 0) p0
+                          (let ((p1 (fp-u64-lt-pos s (fx+ t1s 8))))
+                            (if (fx>= p1 0) p1
+                              (let ((e10 (fx+ t1s 4096))) (bytes-find-byte-in s (fx+ t1s 16) (if (fx< e10 n) e10 n) 60))))))
+                      (let ((e10 (fx+ t1s 4096))) (bytes-find-byte-in s t1s (if (fx< e10 n) e10 n) 60)))))
           (if (and (fx> t1e t1s) (fx<= (fx+ t1e 12) n)
-                   (fx= (bytes-u32-at s t1e) 862465852) (fx= (byte s (fx+ t1e 4)) 62)
-                   (fx= (bytes-u16-at s (fx+ t1e 5)) 28732) (fx= (byte s (fx+ t1e 7)) 62)
+                   (u64= (bytes-u64-at s t1e) (u64-or 862465852 (u64-shl 1047542846 32)))
                    (not (fx= (byte s (fx+ t1e 8)) 60)))
             (let* ((t2s (fx+ t1e 8)) (p2l (len prev-t2))
                    (hit2? (and (fx> p2l 0) (fx< (fx+ t2s p2l) n) (fx= (byte s (fx+ t2s p2l)) 60)
@@ -425,8 +417,7 @@
                    (t2e (if hit2? (fx+ t2s p2l)
                           (let ((e20 (fx+ t2s 4096))) (bytes-find-byte-in s t2s (if (fx< e20 n) e20 n) 60)))))
               (if (and (fx> t2e t2s) (fx<= (fx+ t2e 10) n)
-                       (fx= (bytes-u32-at s t2e) 1047539516)
-                       (fx= (bytes-u32-at s (fx+ t2e 4)) 1768173372)
+                       (u64= (bytes-u64-at s t2e) (u64-or 1047539516 (u64-shl 1768173372 32)))
                        (fx= (bytes-u16-at s (fx+ t2e 8)) 15990))
                 (let* ((s2 (if hit2? prev-t2 (sub s t2s t2e)))
                        (tn1 (make-legacynode "#text" empty-m (sub s t1s t1e) nil (fx+ cnt 3)))
@@ -757,7 +748,41 @@
   ;; Assign unique positive pre-order dom-id >= 1 to every node in a LegacyNode tree (O(1) call stack).
   (def normalize-legacy-dom-ids ((root LegacyNode)) -> LegacyNode
     (assign-uniq-loop (list (make-uniq-frame root 1)) 2))
-  ;; Local zero-cross-module-check extractor for repeated 2-child single-#text cards `(a-tg, a-map) -> [(e0t|e1t -> #text), (e0t|e1t -> #text)]`.
+  ;; Self-tail batch loop scanning consecutive homogeneous 2-child cards sharing `(a-tg, a-map, wt0, wt1, emp, tx1)`.
+  ;; Zero cross-module calls and zero per-card HAMT len checks; returns `(values rem-after rev-tx0s)`.
+  (def- scan-cards-2-go ((rem (list LegacyNode)) (acc (list str)) (a-tg str) (a-map (map str str))
+                          (wt0 str) (wt1 str) (emp (map str str)) (tx1 str)) -> (values (list LegacyNode) (list str))
+    (if (null rem) (values nil acc)
+      (let ((nd (car rem)))
+        (if (and (eq (legacynode-attrs nd) a-map) (eq (legacynode-tag nd) a-tg))
+          (let ((cs (legacynode-children nd)))
+            (if (and (not (null cs)) (let ((r1 (cdr cs))) (and (not (null r1)) (null (cdr r1)))))
+              (let ((c0 (car cs)) (c1 (car (cdr cs))))
+                (if (and (eq (legacynode-tag c0) wt0) (eq (legacynode-tag c1) wt1)
+                         (eq (legacynode-attrs c0) emp) (eq (legacynode-attrs c1) emp))
+                  (let ((cs0 (legacynode-children c0)) (cs1 (legacynode-children c1)))
+                    (if (and (not (null cs0)) (null (cdr cs0)) (not (null cs1)) (null (cdr cs1)))
+                      (let ((g0 (car cs0)) (g1 (car cs1)))
+                        (if (and (eq (legacynode-tag g0) "#text") (eq (legacynode-tag g1) "#text")
+                                 (eq (legacynode-text g1) tx1))
+                          (scan-cards-2-go (cdr rem) (cons (legacynode-text g0) acc) a-tg a-map wt0 wt1 emp tx1)
+                          (values rem acc)))
+                      (values rem acc)))
+                  (values rem acc)))
+              (values rem acc)))
+          (values rem acc)))))
+  ;; Batch local-struct extractor for homogeneous 2-child single-#text card runs (1 cross-module call per run!).
+  (def legacy-scan-cards-2 ((rem (list LegacyNode)) (a-tg str) (a-map (map str str)) (e0t str) (e1t str))
+      -> (values (list LegacyNode) (list str) str i64)
+    (if (null rem) (values nil nil "" 0)
+      (let ((nd (car rem)))
+        (bind (tx0 tx1 ord) (legacy-try-card-2 nd a-tg a-map e0t e1t)
+          (if (fx= ord 0) (values rem nil "" 0)
+            (let* ((cs (legacynode-children nd)) (c0 (car cs)) (emp (legacynode-attrs c0))
+                   (wt0 (if (or (fx= ord 1) (fx= ord 4)) e1t e0t))
+                   (wt1 (if (or (fx= ord 1) (fx= ord 3)) e0t e1t)))
+              (bind (rem1 rtx) (scan-cards-2-go (cdr rem) (list tx0) a-tg a-map wt0 wt1 emp tx1)
+                (values rem1 rtx tx1 ord))))))))
   ;; Returns `(values txt0 txt1 order)` where order is 0=miss, 1=(e1,e0), 2=(e0,e1), 3=(e0,e0), 4=(e1,e1).
   (def legacy-try-card-2 ((nd LegacyNode) (a-tg str) (a-map (map str str)) (e0t str) (e1t str)) -> (values str str i64)
     (if (and (eq (legacynode-attrs nd) a-map) (eq (legacynode-tag nd) a-tg))

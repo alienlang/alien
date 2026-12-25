@@ -213,7 +213,8 @@
               ((null raw-cs) (box-has-above? rst stk vy1))
               ((and (null (cdr raw-cs)) (null (lay/layoutbox-children (car raw-cs))))
                (let* ((c0 (car raw-cs)) (cy (lay/rectq4-y (lay/layoutbox-rect c0)))
-                      (cbw (ast/computedstyle-border-w-q4 (lay/layoutbox-style c0))))
+                      (cst (lay/layoutbox-style c0))
+                      (cbw (if (eq cst st) bw (ast/computedstyle-border-w-q4 cst))))
                  (if (and (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1)
                           (not (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL)))
                           (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))
@@ -269,16 +270,26 @@
                      (hs1 (if (or (fx<= (lay/rectq4-w clipped) 0) (fx<= (lay/rectq4-h clipped) 0)) hits (cons (make-hitentry clipped nid hk tid) hits))))
                 (validate-dl-loop rst depth clip-stk c1 max-cmds owned-bitmaps max-action-id hs1))))
            (_ (validate-dl-loop rst depth clip-stk c1 max-cmds owned-bitmaps max-action-id hits)))))))
-  ;; Validate a submitted DisplayList and produce a committed ValidatedFrame.
+  ;; Zero-TLS 3-param fast scanner skipping consecutive plain paint cmds before first clip/bitmap/hit.
+  (def- validate-simple-dl ((cmds (list DisplayCmd)) (cnt i64) (max-cmds i64)) -> (values (list DisplayCmd) i64)
+    (if (or (null cmds) (fx>= cnt max-cmds)) (values cmds cnt)
+      (match (car cmds)
+        ((DFillRect _ _) (validate-simple-dl (cdr cmds) (fx+ cnt 1) max-cmds))
+        ((DFillRoundedRect _ _ _) (validate-simple-dl (cdr cmds) (fx+ cnt 1) max-cmds))
+        ((DStrokeRect _ _ _) (validate-simple-dl (cdr cmds) (fx+ cnt 1) max-cmds))
+        ((DDrawText _ _ _ _ _) (validate-simple-dl (cdr cmds) (fx+ cnt 1) max-cmds))
+        (_ (values cmds cnt)))))
+  ;; Validate a submitted DisplayList and produce a committed ValidatedFrame (inline max-display-cmds clamp).
   (def compositor-validate-display-list ((owner-dom str) (owner-gen i64) (nav-token i64)
                                          (viewport lay/RectQ4) (cmds (list DisplayCmd))
                                          (owned-bitmaps (map i64 bool)) (max-action-id i64)
                                          (limits lim/BrowserLimits)) -> (res/Result ValidatedFrame str)
-    (let ((l (lim/browser-clamp-limits limits)))
-      (match (validate-dl-loop cmds 1 (list viewport) 0 (lim/browserlimits-max-display-cmds l)
-                               owned-bitmaps max-action-id nil) ((res/Err e) (res/Err e)) ((res/Ok hits-rev)
-         ;; hits-rev is already in REVERSE paint order (topmost z first)!
-         (res/Ok (make-validatedframe owner-dom owner-gen nav-token viewport cmds hits-rev))))))
+    (let* ((mc0 (lim/browserlimits-max-display-cmds limits)) (max-cmds (cond ((fx< mc0 16) 16) ((fx> mc0 250000) 250000) (t mc0))))
+      (bind (rem cnt) (validate-simple-dl cmds 0 max-cmds)
+        (if (null rem) (res/Ok (make-validatedframe owner-dom owner-gen nav-token viewport cmds nil))
+          (match (validate-dl-loop rem 1 (list viewport) cnt max-cmds owned-bitmaps max-action-id nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok hits-rev) (res/Ok (make-validatedframe owner-dom owner-gen nav-token viewport cmds hits-rev))))))))
   ;; Hit-test a committed ValidatedFrame in reverse paint order (topmost z wins).
   (def- hit-loop ((hs (list HitEntry)) (x i64) (y i64)) -> (? HitEntry) (if (null hs) nil
       (let* ((h (car hs)) (rc (hitentry-rect h)) (rx (lay/rectq4-x rc)) (ry (lay/rectq4-y rc)))
@@ -508,15 +519,17 @@
   ;; Cached pre-rasterized sc=2 text run: 10 doubled RGBA scanlines (`rb * 10` bytes) for 1-call `u8-vec-blit-2d`.
   ;; `pfx?` marks a shared-prefix entry (returns immediately on prefix match without scanning for exact duplicates).
   (struct RunEnt (txt str) (fg i64) (bg i64) (rb i64) (pix u8-vec) (pfx? bool))
-  ;; Find an exact or prefix cached text run matching `txt` and colors (returns immediately on exact or marked prefix hit).
+  ;; Find an exact or prefix cached text run matching `txt` and colors (pointer-eq & first-byte fast filter before fg/bg checks!).
   (def- run-find-go ((rs (list RunEnt)) (txt str) (tl i64) (b0 i64) (fg i64) (bg i64)) -> (? RunEnt)
     (if (null rs) nil
-      (let* ((e (car rs)) (et (runent-txt e)) (el (len et)))
+      (let* ((e (car rs)) (et (runent-txt e)))
         (cond
-          ((or (not (fx= (runent-fg e) fg)) (not (fx= (runent-bg e) bg)))
-           (run-find-go (cdr rs) txt tl b0 fg bg))
-          ((or (eq et txt) (and (fx= el tl) (fx= (byte et 0) b0) (equal et txt))) e)
-          ((and (runent-pfx? e) (fx< el tl) (fx= (byte et 0) b0) (string-eq-at txt 0 et)) e)
+          ((eq et txt) (if (and (fx= (runent-fg e) fg) (fx= (runent-bg e) bg)) e (run-find-go (cdr rs) txt tl b0 fg bg)))
+          ((not (fx= (byte et 0) b0)) (run-find-go (cdr rs) txt tl b0 fg bg))
+          ((or (not (fx= (runent-fg e) fg)) (not (fx= (runent-bg e) bg))) (run-find-go (cdr rs) txt tl b0 fg bg))
+          ((let ((el (len et)))
+             (or (and (fx= el tl) (equal et txt))
+                 (and (runent-pfx? e) (fx< el tl) (string-eq-at txt 0 et)))) e)
           (t (run-find-go (cdr rs) txt tl b0 fg bg))))))
   ;; Look up an exact or prefix cached text run matching `txt` and colors, or nil.
   (def- run-find ((rs (list RunEnt)) (txt str) (fg i64) (bg i64)) -> (? RunEnt)

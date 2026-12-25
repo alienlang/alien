@@ -3,7 +3,6 @@
   (export qr-mask-bit qr-masked qr-best-mask qr-best-mask-v qr-place-masked qr-place-masked-v
           qr-place-unmasked-v qr-read-wire qr-read-wire-v QrMask qrmask-number qrmask-modules)
   (import qr.qr_layout :as q)
-
   ;; Precomputes all 96 exact period-(6,12) interleaved 24-bit column-pair masks (288B .rodata) via macro.
   ;; Entry idx = (rev ? 48 : 0) + m*6 + r0; step t in 0..11 puts m(r0,y) at bit 23-2*t and m(r1,y) at bit 22-2*t.
   (defmacro qr-pair-mask-tab96 ()
@@ -31,16 +30,13 @@
                          (cons (bytes-byte (fxand (fxshr w 8) 255))
                            (cons (bytes-byte (fxand w 255)) acc)))))))))
       (go go 0 nil)))
-
   ;; Reads one 24-bit interleaved period-12 column-pair mask word at slot idx from qr-pair-mask-tab96.
   (def- pair-mask24-at ((idx i64)) -> i64
     (let ((tab (qr-pair-mask-tab96)) (p (fx* idx 3)))
       (fxor (bytes-u16-at tab p) (fxshl (byte tab (fx+ p 2)) 16))))
-
   ;; Exact period-(6,12) single-module mask lookup for m in 0..7 and x, y >= 0 (zero branches, shared table).
   (def- tab-mask-bit ((m i64) (x i64) (y i64)) -> i64
     (fxand (fxshr (pair-mask24-at (fx+ (fx* m 6) (fxmod x 6))) (fx- 23 (fxshl (fxmod y 12) 1))) 1))
-
   ;; Returns one when a writable module is toggled by the selected mask (period-(6,12) exact for all x, y >= 0).
   (def qr-mask-bit ((m i64) (x i64) (y i64)) -> i64
     (cond
@@ -56,13 +52,11 @@
          (else (fx= (fxand (fx+ x (fx+ y (fxmod (fx* x y) 3))) 1) 0)))
        1)
       (t 0)))
-
   ;; Draws both format copies onto the current candidate before scoring it (o param 0 for PWF).
   (def- format ((o !u8-vec) (n i64) (w i64) (i i64)) -> !u8-vec
     (if (fx= i 15) o
       (let ((b (q/qr-bit w i)))
         (format (u8-vec-set (u8-vec-set o (q/qr-format-index n 0 i) b) (q/qr-format-index n 1 i) b) n w (fx+ i 1)))))
-
   ;; Builds a 0/1 writable bitmap from route (XORs on duplicate slots to match sequential apply-mask on hostile routes).
   (def- build-writable! ((wr !u8-vec) (route i32-vec) (i i64) (end i64) (sz i64)) -> !u8-vec
     (if (fx>= i end) wr
@@ -70,7 +64,6 @@
         (if (or (fx< p 0) (fx>= p sz))
           (build-writable! wr route (fx+ i 1) end sz)
           (build-writable! (u8-vec-set wr p (fxxor (u8-vec-ref wr p) 1)) route (fx+ i 1) end sz)))))
-
   ;; Precomputes all 96 6-bit horizontal period-6 row masks (8 masks x 12 y%12 rows = 96B .rodata) via macro;
   ;; expanded to 6 x 0/1 bytes in 2 instructions via SWAR multiplier (b * 34630287489) & 0x010101010101!
   (defmacro qr-row-p6-bits96 ()
@@ -90,18 +83,15 @@
                  (if (= idx 96) (bytes-concat (reverse acc))
                    (self self (+ idx 1) (cons (bytes-byte (row6 row6 (fx/ idx 12) (fxmod idx 12) 0 0)) acc))))))
       (go go 0 nil)))
-
   ;; One 8-byte u64 SWAR mask step (inlined on x86-64 -O2, shared on Wasm32 --wasm-compact!).
   (def- mask8! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (w8 i64)) -> !u8-vec
     (u8-vec-set-u64 o p (u64-xor (u8-vec-u64-at base p) (u64-and (u8-vec-u64-at wr p) w8))))
-
   ;; Hoisted 24-byte (3x u64, period-6 aligned -> zero per-chunk shifts!) inner row loop taking precomputed w8a/w8b/w8c.
   (def- mask-row24! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (lim24 i64) (w8a i64) (w8b i64) (w8c i64)) -> !u8-vec
     (if (fx> p lim24) o
       (let* (((o1 !u8-vec) (mask8! o base wr p w8a))
              ((o2 !u8-vec) (mask8! o1 base wr (fx+ p 8) w8b)))
         (mask-row24! (mask8! o2 base wr (fx+ p 16) w8c) base wr (fx+ p 24) lim24 w8a w8b w8c))))
-
   ;; 6-param zero-TLS matrix masker: expands 6-bit row pattern via SWAR multiply, hoists w8a/w8b/w8c once per row into mask-row24!.
   ;; rmeta packs: (row-end << 30) | (total << 15) | (m << 12) | (n << 4) | (y12 + 1).
   (def- mask-mat-v! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (rmeta i64) (p6 i64)) -> !u8-vec
@@ -114,7 +104,7 @@
                 (p6c (fxor (fxshr p6b 16) (fxshl lo2b 32)))
                 (w8c (fxor p6c (fxshl (fxand p6c 65535) 48)))
                 (lim24 (fx- row-end 24))
-                (cnt24 (fx/ (fx- row-end p) 24))
+                (cnt24 (fxshr (fx* (fx- row-end p) 2731) 16))
                 ((o1 !u8-vec) (mask-row24! o base wr p lim24 w8a w8b w8c)))
            (mask-mat-v! o1 base wr (fx+ p (fx* cnt24 24)) rmeta p6)))
         ((fx<= (fx+ p 8) row-end)
@@ -131,7 +121,6 @@
                 (b6 (byte (qr-row-p6-bits96) (fx+ (fx* m 12) ny)))
                 (np6 (fxand (fx* b6 34630287489) 1103823438081)))
            (mask-mat-v! o base wr p nrm np6))))))
-
   ;; Produces a complete candidate matrix from an unmasked row-major byte string (empty on invalid geometry).
   (def qr-masked ((base str) (n i64) (level i64) (mask i64) (route i32-vec)) -> u8-vec
     (let ((sz (len base)))
@@ -143,11 +132,9 @@
                (rm0 (fxor (fxshl sz 15) (fxor (fxshl mask 12) (fxshl n 4))))
                ((o1 !u8-vec) (mask-mat-v! (u8-vec-make sz 0) bv wr 0 rm0 0)))
           (format o1 n (q/qr-format-word level mask) 0)))))
-
   ;; Keeps up to six preceding runs in nine-bit lanes (including the virtual light border).
   (def- push-run ((h i64) (run i64)) -> i64
     (fxxor (fxshl (fxand h 35184372088831) 9) run))
-
   ;; Counts each orientation of the 1:1:3:1:1 pattern with 4u light beside it (single-multiply 5-lane exact check!).
   (def- finder-penalty ((h i64) (right i64)) -> i64
     (let ((u (fxand h 511)))
@@ -156,7 +143,6 @@
           (fx+ (if (and (fx>= left u4) (fx>= right u)) 40 0)
                (if (and (fx>= right u4) (fx>= left u)) 40 0)))
         0)))
-
   ;; Zero-TLS 5-param cold exact single-row scorer (st = (sc << 17) | (n << 9) | (color << 8) | run).
   (def- score-row-exact ((m &u8-vec) (p i64) (row-end i64) (h i64) (st i64)) -> i64
     (let ((run (fxand st 255)) (color (fxand (fxshr st 8) 1)) (n (fxand (fxshr st 9) 255)) (sc (fxshr st 17)))
@@ -169,12 +155,10 @@
             (let ((nsc (fx+ (fx+ sc (if (fx>= run 5) (fx- run 2) 0)) (if (fx= color 0) (finder-penalty h run) 0))))
               (score-row-exact m (fx+ p 1) row-end (push-run h (if (fx= h 0) (fx+ run n) run))
                 (fxor (fxshl nsc 17) (fxor (fxshl n 9) (fxor (fxshl b 8) 1))))))))))
-
   ;; Reads cnt (1..16) trailing row bits at end of matrix where eq16 cannot over-read past total.
   (def- tail-bits ((m &u8-vec) (p i64) (i i64) (cnt i64) (acc i64)) -> i64
     (if (fx>= i cnt) acc
       (tail-bits m p (fx+ i 1) cnt (if (fx= (u8-vec-ref m (fx+ p i)) 1) (fxor acc (fxshl 1 i)) acc))))
-
   ;; Single shared SIMD eq16 loader for up to 16 row pixels (0-padded past row-end; keeps Wasm32 compact!).
   (def- load16 ((m &u8-vec) (p i64) (row-end i64) (total i64)) -> i64
     (let ((c (fx- row-end p)))
@@ -183,61 +167,77 @@
              (let ((v (u8-vec-eq16-mask m p 1)))
                (if (fx>= c 16) v (fxand v (fx- (fxshl 1 c) 1)))))
             (t (tail-bits m p 0 (if (fx< c 16) c 16) 0)))))
-
-  ;; Zero-TLS 4-param 32-bit bit-parallel SWAR N1 + N3 (u=1) scorer across all n rows with tight u>=2 fallback.
-  ;; Inlines eq16 tail on all non-final rows (zero load16 calls!) and tightens u=2/u=3/u>=4 trigger (zero false negatives, ~100x fewer fallbacks!).
+  ;; Zero-cost u64->i64 narrowing for masked values <= 2^60-1 (-O2 eliminates fixnump statically).
+  (defmacro u64-fx (x mask) `(let ((uv# (u64-and ,x ,mask))) (if (fixnump uv#) uv# 0)))
+  ;; Zero-TLS 4-param 48-bit unboxed-u64 bit-parallel SWAR N1 + N3 (u=1) scorer (3x eq16 -> 64b window, 50% fewer iters!).
+  ;; Skips trailing zero-flush pass whenever cnt0 <= 36 (all k+11 trailing virtual-zero bits fit inside bits 16..63).
   ;; rse = (rs << 30) | (row-end << 15) | total; pss = (score << 31) | (row-sc << 16) | prev16.
   (def- score-rows-go ((m &u8-vec) (p i64) (rse i64) (pss i64)) -> i64
     (let ((rs (fxshr rse 30)) (row-end (fxand (fxshr rse 15) 32767)) (total (fxand rse 32767)))
-      (if (fx> p (fx+ row-end 4))
+      (if (fx> p (fx+ row-end 11))
         (let ((ns (fx+ (fxshr pss 31) (fxand (fxshr pss 16) 32767))))
           (if (fx>= row-end total) ns
             (let ((nre (fx+ row-end (fx- row-end rs))))
               (score-rows-go m row-end (fxor (fxshl row-end 30) (fxor (fxshl nre 15) total)) (fxshl ns 31)))))
         (let* ((cnt0 (fx- row-end p))
-               (full? (fx>= cnt0 32))
-               (cnt (cond (full? 32) ((fx<= cnt0 0) 0) (t cnt0)))
-               (new32 (cond
-                        (full? (fxor (u8-vec-eq16-mask m p 1) (fxshl (u8-vec-eq16-mask m (fx+ p 16) 1) 16)))
-                        ((fx= cnt 0) 0)
-                        ((fx<= (fx+ p 32) total)
-                         (let ((lo (u8-vec-eq16-mask m p 1)))
-                           (fxand (if (fx<= cnt 16) lo (fxor lo (fxshl (u8-vec-eq16-mask m (fx+ p 16) 1) 16)))
-                                  (fx- (fxshl 1 cnt) 1))))
-                        (t (fxor (load16 m p row-end total) (fxshl (load16 m (fx+ p 16) row-end total) 16)))))
-               (w (fxor (fxand pss 65535) (fxshl new32 16)))
+               (full? (fx>= cnt0 48))
+               (cnt (cond (full? 48) ((fx<= cnt0 0) 0) (t cnt0)))
+               (new48 (cond
+                        (full?
+                         (u64-or (u8-vec-eq16-mask m p 1)
+                           (u64-or (u64-shl (u8-vec-eq16-mask m (fx+ p 16) 1) 16)
+                                   (u64-shl (u8-vec-eq16-mask m (fx+ p 32) 1) 32))))
+                        ((fx= cnt 0) (u64-and 0 0))
+                        ((fx<= (fx+ p 48) total)
+                         (let* ((b0 (u8-vec-eq16-mask m p 1))
+                                (b1 (if (fx<= cnt 16) b0
+                                      (u64-or b0 (u64-shl (u8-vec-eq16-mask m (fx+ p 16) 1) 16))))
+                                (b2 (if (fx<= cnt 32) b1
+                                      (u64-or b1 (u64-shl (u8-vec-eq16-mask m (fx+ p 32) 1) 32)))))
+                           (u64-and b2 (u64- (u64-shl 1 cnt) 1))))
+                        (t
+                         (u64-or (load16 m p row-end total)
+                           (u64-or (u64-shl (load16 m (fx+ p 16) row-end total) 16)
+                                   (u64-shl (load16 m (fx+ p 32) row-end total) 32))))))
+               (w (u64-or (fxand pss 65535) (u64-shl new48 16)))
                (n1 (if (fx= cnt 0) 0
-                     (let* ((e0 (fxand (fxxor (fxxor w (fxshl w 1)) -1) 281474976710655))
-                            (e (if (fx= p rs) (fxand e0 -131072) e0))
-                            (e2 (fxand e (fxshl e 1))) (r5 (fxand e2 (fxshl e2 2)))
-                            (r5r (if full? (fxand r5 281474976645120)
-                                   (fxand r5 (fxshl (fx- (fxshl 1 cnt) 1) 16)))))
-                       (if (fx= r5r 0) 0
-                         (fx+ (i64-popcnt r5r) (fxshl (i64-popcnt (fxand r5r (fxxor (fxshl r5 1) -1))) 1))))))
-               (nb (fxand (fxxor w -1) 281474976710655))
-               (z2 (fxand nb (fxshr nb 1))) (z3 (fxand z2 (fxshr nb 2)))
-               (d2 (fxand w (fxshr w 1))) (d3 (fxand d2 (fxshr w 2)))
-               (p010 (fxand (fxand nb (fxshr w 1)) (fxshr nb 2)))
-               (core (fxand (fxand (fxand p010 (fxshr d3 3)) (fxshr p010 6)) 68719476720))
-               (z3r9 (fxshr z3 9))
-               (n3 (if (fx= core 0) 0
-                     (fx* 40 (fx+ (i64-popcnt (fxand core (fxshl z3 3))) (i64-popcnt (fxand core z3r9))))))
-               (d6 (fxand d3 (fxshr d3 3)))
-               (d6s (fxand (fxand d6 (fxxor (fxshl d6 1) -1)) 68719476720)))
-          (if (and (not (fx= d6s 0))
-                   (not (fx= (fxor (fxand (fxand (fxand (fxand (fxand (fxand d6s (fxshr nb 6)) (fxshl z2 2)) (fxshl d2 4))
-                                                        (fxshr z2 6)) (fxshr d2 8)) (fxshr nb 10))
-                                   (fxor (fxand (fxand (fxand (fxand (fxand d6s (fxshr d3 6)) (fxshr nb 9))
-                                                             (fxshl z3 3)) (fxshl w 4)) z3r9)
-                                         (fxand (fxand d6s (fxshr d6 6)) (fxshl (fxand z2 (fxshr z2 2)) 4)))) 0)))
+                     (let* ((e0 (u64-not (u64-xor w (u64-shl w 1))))
+                            (e (if (fx= p rs) (u64-and e0 (u64-shl (u64-not 0) 17)) e0))
+                            (e2 (u64-and e (u64-shl e 1))) (r5 (u64-and e2 (u64-shl e2 2)))
+                            (r5r (if full? (u64-and r5 (u64-shl (u64-not 0) 16))
+                                   (u64-and r5 (u64-shl (u64- (u64-shl 1 cnt) 1) 16)))))
+                       (if (u64= r5r 0) 0
+                         (fx+ (i64-popcnt r5r) (fxshl (i64-popcnt (u64-and r5r (u64-not (u64-shl r5 1)))) 1))))))
+               (nb (u64-not w))
+               (d2 (u64-and w (u64-shr w 1))) (d3 (u64-and d2 (u64-shr w 2)))
+               (p010 (u64-and (u64-and nb (u64-shr w 1)) (u64-shr nb 2)))
+               (cmask (u64-shl 281474976710655 4))
+               (core (u64-and (u64-and (u64-and p010 (u64-shr d3 3)) (u64-shr p010 6)) cmask))
+               (n3 (if (u64= core 0) 0
+                     (let* ((z2 (u64-and nb (u64-shr nb 1))) (z3 (u64-and z2 (u64-shr nb 2))))
+                       (fx* 40 (fx+ (i64-popcnt (u64-and core (u64-shl z3 3))) (i64-popcnt (u64-and core (u64-shr z3 9))))))))
+               (d6 (u64-and d3 (u64-shr d3 3)))
+               (d6s (u64-and (u64-and d6 (u64-not (u64-shl d6 1))) cmask)))
+          (if (and (not (u64= d6s 0))
+                   (let* ((z2 (u64-and nb (u64-shr nb 1))) (z3 (u64-and z2 (u64-shr nb 2)))
+                          (z4 (u64-and z2 (u64-shr z2 2))) (d4 (u64-and d2 (u64-shr d2 2)))
+                          (u2 (u64-and (u64-and (u64-and (u64-and (u64-and (u64-and d6s (u64-shr z2 6)) (u64-shl z2 2)) (u64-shl d2 4))
+                                                         (u64-shr d2 8)) (u64-shr z2 10)) (u64-or (u64-shl z2 6) 48)))
+                          (u3 (u64-and (u64-and (u64-and (u64-and (u64-and d6s (u64-shr d3 6)) (u64-shl z3 3)) (u64-shr z3 9))
+                                                (u64-or (u64-shl d3 6) 48)) (u64-or (u64-shr d3 12) (u64-shl 7 49))))
+                          (u4b (u64-and (u64-and d6s (u64-shr d6 6)) (u64-shl z4 4)))
+                          (u4 (if (u64= u4b 0) u4b
+                                (u64-and u4b (u64-or (u64-or (u64-and (u64-shl d4 8) (u64-shr z4 12))
+                                                             (u64-and (u64-and (u64-shr d3 12) (u64-shl z4 5)) (u64-shl nb 1)))
+                                                     (u64-or 240 (u64-shl 7 49)))))))
+                     (not (u64= (u64-or u2 (u64-or u3 u4)) 0))))
             (let* ((n (fx- row-end rs))
                    (ns (fx+ (fxshr pss 31) (score-row-exact m rs row-end 0 (fxshl n 9)))))
               (if (fx>= row-end total) ns
                 (score-rows-go m row-end (fxor (fxshl row-end 30) (fxor (fxshl (fx+ row-end n) 15) total)) (fxshl ns 31))))
             (let ((nrs (fx+ (fxand (fxshr pss 16) 32767) (fx+ n1 n3))))
-              (score-rows-go m (fx+ p 32) rse
-                (fxor (fxand pss -2147483648) (fxor (fxshl nrs 16) (fxshr new32 16))))))))))
-
+              (score-rows-go m (fx+ p 48) rse
+                (fxor (fxand pss -2147483648) (fxor (fxshl nrs 16) (u64-fx (u64-shr new48 32) 65535))))))))))
   ;; Zero-TLS 6-param 8x8 unboxed-u64 SWAR block transpose (64B/iter = 4x fewer iters & 2x fewer loads/stores than 4x4!).
   ;; rem = (nb << 20) | (ry << 10) | rx; steps sp by +8 and dp by +8*n inside each 8-row strip (zero inner imul!).
   (def- transpose-8x8! ((mt !u8-vec) (m &u8-vec) (n i64) (sp i64) (dp i64) (rem i64)) -> !u8-vec
@@ -278,14 +278,12 @@
                ((o7 !u8-vec) (u8-vec-set-u64 o6 d6 (u64-or (u64-shr b2 32) (u64-shl (u64-shr b6 32) 32)))))
           (transpose-8x8! (u8-vec-set-u64 o7 d7 (u64-or (u64-shr b3 32) (u64-shl (u64-shr b7 32) 32)))
             m n (fx+ sp 8) (fx+ d7 n) (fx- rem 8))))))
-
   ;; General scalar border transpose for columns [nb..n) and rows [nb..n).
   (def- transpose-edge! ((mt !u8-vec) (m &u8-vec) (n i64) (nb i64) (y i64) (x i64)) -> !u8-vec
     (cond
       ((fx>= y n) mt)
       ((fx>= x n) (transpose-edge! mt m n nb (fx+ y 1) (if (fx< (fx+ y 1) nb) nb 0)))
       (t (transpose-edge! (u8-vec-set mt (fx+ (fx* x n) y) (u8-vec-ref m (fx+ (fx* y n) x))) m n nb y (fx+ x 1)))))
-
   ;; Blocked 8x8 u64 SWAR transpose of n x n matrix m into reusable mt.
   (def- transpose-mat! ((mt !u8-vec) (m &u8-vec) (n i64)) -> !u8-vec
     (let* ((nb (fxand n -8))
@@ -293,42 +291,58 @@
                            (transpose-8x8! mt m n 0 0 (fxor (fxshl nb 20) (fxor (fxshl nb 10) nb)))
                            mt)))
       (transpose-edge! t1 m n nb 0 nb)))
-
-  ;; One 8-byte unboxed-u64 N2+N4 cell step (zero u56 shifts, zero pr carry state, zero values tuple!).
+  ;; 32-byte (4x u64) register-shifted SWAR N2+N4 cell scorer: 8 u64 + 2 u8 loads (vs 16 unaligned u64 loads), 2 byte-sum muls, zero popcnt!
+  ;; Returns `(blocks << 24) | dark` (multiplied by 3 once at end of matrix!).
+  (def- cells32 ((m &u8-vec) (p i64) (n i64)) -> i64
+    (let* ((ones 72340172838076673) (pu (fx- p n))
+           (c0 (u8-vec-u64-at m p)) (c1 (u8-vec-u64-at m (fx+ p 8)))
+           (c2 (u8-vec-u64-at m (fx+ p 16))) (c3 (u8-vec-u64-at m (fx+ p 24)))
+           (u0 (u8-vec-u64-at m pu)) (u1 (u8-vec-u64-at m (fx+ pu 8)))
+           (u2 (u8-vec-u64-at m (fx+ pu 16))) (u3 (u8-vec-u64-at m (fx+ pu 24)))
+           (cl0 (u64-or (u64-shl c0 8) (u8-vec-ref m (fx- p 1))))
+           (ul0 (u64-or (u64-shl u0 8) (u8-vec-ref m (fx- pu 1))))
+           (cl1 (u64-or (u64-shl c1 8) (u64-shr c0 56))) (ul1 (u64-or (u64-shl u1 8) (u64-shr u0 56)))
+           (cl2 (u64-or (u64-shl c2 8) (u64-shr c1 56))) (ul2 (u64-or (u64-shl u2 8) (u64-shr u1 56)))
+           (cl3 (u64-or (u64-shl c3 8) (u64-shr c2 56))) (ul3 (u64-or (u64-shl u3 8) (u64-shr u2 56)))
+           (e0 (u64-xor (u64-or (u64-or (u64-xor c0 cl0) (u64-xor c0 u0)) (u64-xor c0 ul0)) ones))
+           (e1 (u64-xor (u64-or (u64-or (u64-xor c1 cl1) (u64-xor c1 u1)) (u64-xor c1 ul1)) ones))
+           (e2 (u64-xor (u64-or (u64-or (u64-xor c2 cl2) (u64-xor c2 u2)) (u64-xor c2 ul2)) ones))
+           (e3 (u64-xor (u64-or (u64-or (u64-xor c3 cl3) (u64-xor c3 u3)) (u64-xor c3 ul3)) ones))
+           (ds (u64-fx (u64-shr (u64* (u64+ (u64+ c0 c1) (u64+ c2 c3)) ones) 56) 255))
+           (bs (u64-fx (u64-shr (u64* (u64+ (u64+ e0 e1) (u64+ e2 e3)) ones) 56) 255)))
+      (fxor ds (fxshl bs 24))))
+  ;; One 8-byte register-shifted unboxed-u64 N2+N4 cell step returning `(blocks << 24) | dark` (zero imul 50331648!).
   (def- cells8 ((m &u8-vec) (p i64) (n i64)) -> i64
-    (let* ((cur (u8-vec-u64-at m p))
-           (cl (u8-vec-u64-at m (fx- p 1)))
-           (up (u8-vec-u64-at m (fx- p n)))
-           (ul (u8-vec-u64-at m (fx- (fx- p n) 1)))
-           (diff (u64-or (u64-or (u64-xor cur cl) (u64-xor cur up)) (u64-xor cur ul))))
-      (fx+ (i64-popcnt cur) (fx* (i64-popcnt (u64-xor diff 72340172838076673)) 50331648))))
-
-  ;; Zero-TLS 5-param 16B (2x u64) + 8B u64 SWAR N2+N4 scorer (`nt = (total << 8) | n`; zero pr state!).
+    (let* ((ones 72340172838076673) (pu (fx- p n))
+           (cur (u8-vec-u64-at m p)) (up (u8-vec-u64-at m pu))
+           (cl (u64-or (u64-shl cur 8) (u8-vec-ref m (fx- p 1))))
+           (ul (u64-or (u64-shl up 8) (u8-vec-ref m (fx- pu 1))))
+           (eq (u64-xor (u64-or (u64-or (u64-xor cur cl) (u64-xor cur up)) (u64-xor cur ul)) ones)))
+      (fxor (u64-fx (u64-shr (u64* cur ones) 56) 255) (fxshl (u64-fx (u64-shr (u64* eq ones) 56) 255) 24))))
+  ;; Zero-TLS 5-param 32B + 8B u64 SWAR N2+N4 scorer (`nt = (total << 8) | n`; multiplies N2 blocks by 3 once at exit!).
   (def- score-cells-go ((m &u8-vec) (p i64) (row-end i64) (nt i64) (ds i64)) -> i64
     (let ((n (fxand nt 255)))
       (cond
         ((fx< p n)
          (if (fx<= (fx+ p 8) n)
-           (score-cells-go m (fx+ p 8) row-end nt (fx+ ds (i64-popcnt (u8-vec-u64-at m p))))
+           (score-cells-go m (fx+ p 8) row-end nt (fx+ ds (u64-fx (u64-shr (u64* (u8-vec-u64-at m p) 72340172838076673) 56) 255)))
            (score-cells-go m (fx+ p 1) row-end nt (fx+ ds (u8-vec-ref m p)))))
-        ((fx<= (fx+ p 16) row-end)
-         (score-cells-go m (fx+ p 16) row-end nt (fx+ ds (fx+ (cells8 m p n) (cells8 m (fx+ p 8) n)))))
+        ((fx<= (fx+ p 32) row-end)
+         (score-cells-go m (fx+ p 32) row-end nt (fx+ ds (cells32 m p n))))
         ((fx<= (fx+ p 8) row-end)
          (score-cells-go m (fx+ p 8) row-end nt (fx+ ds (cells8 m p n))))
         ((fx< p row-end)
          (let* ((b (u8-vec-ref m p)) (u (u8-vec-ref m (fx- p n)))
                 (d (fxor (fxor (fxxor b (u8-vec-ref m (fx- p 1))) (fxxor b u)) (fxxor b (u8-vec-ref m (fx- (fx- p n) 1))))))
-           (score-cells-go m (fx+ p 1) row-end nt (fx+ (fx+ ds b) (if (fx= d 0) 50331648 0)))))
+           (score-cells-go m (fx+ p 1) row-end nt (fx+ (fx+ ds b) (if (fx= d 0) 16777216 0)))))
         ((fx>= row-end (fxshr nt 8))
-         (let* ((total (fxshr nt 8)) (dark (fxand ds 16777215)) (score (fxshr ds 24))
+         (let* ((total (fxshr nt 8)) (dark (fxand ds 16777215)) (n2 (fx* (fxshr ds 24) 3))
                 (delta (fx- (fx* dark 20) (fx* total 10))) (abs (if (fx< delta 0) (fx- 0 delta) delta)))
-           (fx+ score (fx* 10 (fx/ (if (fx= abs 0) 0 (fx- abs 1)) total)))))
+           (fx+ n2 (fx* 10 (fx/ (if (fx= abs 0) 0 (fx- abs 1)) total)))))
         (t
          (score-cells-go m (fx+ row-end 1) (fx+ row-end n) nt (fx+ ds (u8-vec-ref m row-end)))))))
-
   ;; Pairs the selected mask index with the complete module matrix.
   (struct QrMask (number i64) (modules u8-vec))
-
   ;; Tries all 8 masks reusing wr/mt/cand/bm (zero per-mask allocs; 24B SWAR mask + 8x8 u64 transpose + 4-arg SWAR N1/N3 + 16B N2/N4).
   (def- choose ((base &u8-vec) (n i64) (e i64) (wr &u8-vec) (i i64) (best i64) (bi i64)
                 (mt !u8-vec) (cand !u8-vec) (bm !u8-vec)) -> QrMask
@@ -341,20 +355,17 @@
              (rse0 (fxor (fxshl n 15) total))
              (ls0 (score-rows-go c1 0 rse0 0))
              (ls (score-rows-go mt1 0 rse0 (fxshl ls0 31)))
-             (score (score-cells-go c1 0 n (fxor (fxshl total 8) n) (fxshl ls 24))))
+             (score (fx+ ls (score-cells-go c1 0 n (fxor (fxshl total 8) n) 0))))
         (if (fx< score best)
           (choose base n e wr (fx+ i 1) score i mt1 bm c1)
           (choose base n e wr (fx+ i 1) best bi mt1 c1 bm)))))
-
   ;; Looks up doubled 48-bit interleaved column-pair mask so (mm >> ysh) & 255 yields 4 rows of 2-column mask bits!
   (def- col-mask48 ((m i64) (rx i64) (up bool)) -> i64
     (let ((w (pair-mask24-at (fx+ (fx+ (if up 48 0) (fx* m 6)) (fxmod rx 6)))))
       (fxor (fxshl w 24) w)))
-
   ;; Reads bit i of wire string w, or 0 for trailing remainder bits beyond wbits.
   (def- wire-bit ((w str) (i i64) (wbits i64)) -> i64
     (if (fx< i wbits) (fxand (fxshr (byte w (fxshr i 3)) (fx- 7 (fxand i 7))) 1) 0))
-
   ;; Classifies alignment-column overlap for x: 0=none, 1=ix0(col 6), 2=interior, 3=last(col n-7).
   (def- align-col-kind ((v i64) (n i64) (a i64) (c1 i64) (step i64) (x i64)) -> i64
     (cond
@@ -366,12 +377,10 @@
            (if (fx< (fxmod dx step) 5)
              (if (fx= (fx+ 1 (fx/ dx step)) (fx- a 1)) 3 2) 0))))
       (t 0)))
-
   ;; Computes division-free ysh in 18..40 for row y in 0..176 and direction up (magic y/12 = (y*2731)>>15).
   (def- ysh-at ((y i64) (up bool)) -> i64
     (let ((r (fxshl (fx- y (fx* (fxshr (fx* y 2731) 15) 12)) 1)))
       (if up (fx+ 18 r) (fx- 40 r))))
-
   ;; Packs version alignment geometry (v, n, a, c1, step) into one 42-bit i64 (single v=1 check).
   (def- pack-geom ((v i64) (n i64)) -> i64
     (let ((vn (fxor (fxshl v 36) (fxshl n 24))))
@@ -380,11 +389,9 @@
                (step (if (fx= v 32) 26 (fx* 2 (fx/ (fx+ (fx* v 4) (fx+ (fx* a 2) 1)) (fx- (fx* a 2) 2)))))
                (c1 (fx- (fx- n 7) (fx* (fx- a 2) step))))
           (fxor vn (fxor (fxshl a 20) (fxor (fxshl c1 10) step)))))))
-
   ;; Returns inclusive row count from y to [lo, hi] edge in direction up (compact shared helper).
   (def- span-rem ((y i64) (lo i64) (hi i64) (up bool)) -> i64
     (if up (fx+ (fx- y lo) 1) (fx+ (fx- hi y) 1)))
-
   ;; Returns exact next column-pair step from row y in direction up: (kind<<10)|cnt.
   (def- col-step-info ((geom i64) (rx i64) (k1 i64) (k0 i64) (y i64) (up bool)) -> i64
     (let* ((v (fxshr geom 36)) (n (fxand (fxshr geom 24) 255)) (a (fxand (fxshr geom 20) 15))
@@ -415,7 +422,6 @@
                     ((and (fx> k0 0) (fx> k1 0)) (fxor 1024 (span-rem rem 0 4 up)))
                     ((fx> k0 0) (fxor 3072 (span-rem rem 0 4 up)))
                     (t (fxor 2048 (span-rem rem 0 4 up))))))))))))
-
   ;; Advances column state (also used for init with rx=n+1): returns (nrx<<39)|(m<<36)|(k1<<34)|(k0<<32)|(0<<24)|((ny+1)<<15)|i.
   (def- next-col-meta ((geom i64) (rx i64) (m i64) (up bool) (i i64) (aux i64)) -> i64
     (let ((nrx (if (fx= rx 8) 5 (fx- rx 2))))
@@ -426,12 +432,10 @@
                (nk0 (align-col-kind v n a c1 step nrx)) (nk1 (align-col-kind v n a c1 step (fx- nrx 1))))
           (fxor (fxshl nrx 39) (fxor (fxshl m 36)
             (fxor (fxshl nk1 34) (fxor (fxshl nk0 32) (fxor (fxshl aux 24) (fxor (fxshl ny1 15) i))))))))))
-
   ;; Updates (aux 8-bit << 24, ny+1 9-bit << 15, ni 15-bit) keeping (rx, m, k1, k0) intact.
   (def- upd-meta ((meta i64) (aux i64) (ny i64) (ni i64)) -> i64
     (fxor (fxand meta 140733193388032)
       (fxor (fxshl (fxand aux 255) 24) (fxor (fxshl (fxand (fx+ ny 1) 511) 15) ni))))
-
   ;; Expands 4 masked rows (8 bits mb, MSB-first) via hoisted 64-bit magic LUT into 4 u16 pair writes (inlined -O2, shared Wasm32!).
   (def- qr-store4! ((out !u8-vec) (q0 i64) (pstep i64) (mb i64)) -> !u8-vec
     (let* ((ql 72340168526331904)
@@ -440,7 +444,6 @@
            ((qo2 !u8-vec) (u8-vec-set-u16 qo1 qs1 (fxand (fxshr ql (fxand mb 48)) 65535)))
            ((qo3 !u8-vec) (u8-vec-set-u16 qo2 qs2 (fxand (fxshr ql (fxand (fxshl mb 2) 48)) 65535))))
       (u8-vec-set-u16 qo3 qs3 (fxand (fxshr ql (fxand (fxshl mb 4) 48)) 65535))))
-
   ;; Zero-spill 6-GPR 12-row (3-byte, exact period 12 -> zero m24 rotation!) + 4-row masked placement loop; st = (bi<<11)|(cnt<<4)|sh.
   (def- place-4-rot! ((out !u8-vec) (w str) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
     (let ((cnt (fxand (fxshr st 4) 127)))
@@ -459,7 +462,6 @@
                 ((o1 !u8-vec) (qr-store4! out q0 pstep mb)))
            (place-4-rot! o1 w (fx+ q0 (fxshl pstep 2)) pstep
              (fxor (fxshl (fxand m24 65535) 8) (fxshr m24 16)) (fx+ st 2032)))))))
-
   ;; Zero-spill 6-GPR tail loop draining cnt rows (1..5) of kind in {0, 2, 3} without re-entering place-walk!.
   ;; st = (kind<<38)|(cnt<<30)|(wbits<<15)|i; m24 holds period-12 column-pair mask with current row pair in bits 23..22.
   (def- place-tail! ((out !u8-vec) (w str) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
@@ -474,7 +476,6 @@
                (nm24 (fxor (fxshl (fxand m24 4194303) 2) pair)))
           (place-tail! o2 w (fx+ q0 pstep) pstep nm24
             (fxor (fxand (fx- st 1073741824) -32768) i2))))))
-
   ;; Zero-spill 6-GPR analytic column-pair serpentine placement; wb = (unmasked<<31)|(up<<30)|(bits<<15)|wbits.
   ;; meta = (rx<<39)|(m<<36)|(k1<<34)|(k0<<32)|(0<<24)|((y+1)<<15)|i.
   (def- place-walk! ((out !u8-vec) (w str) (geom i64) (mm i64) (wb i64) (meta i64)) -> !u8-vec
@@ -521,7 +522,6 @@
                     (place-walk! o1 w geom mm wb
                       (upd-meta meta 0 (fx+ y (fx* dy use)) (fx+ i (if (fx= kind 0) (fxshl use 1) use)))))
                   (u8-vec-set out (fx+ q0 1) (fxxor (wire-bit w i wbits) (fxshr m24 23))))))))))))
-
   ;; Places all codeword + remainder bits unmasked directly onto an untagged base matrix (zero template/route/copy!).
   (def qr-place-unmasked-v ((out !u8-vec) (w str) (v i64) (n i64) (bits i64)) -> u8-vec
     (if (or (fx< v 1) (fx> v 40) (not (fx= n (fx+ (fx* v 4) 17))) (not (fx= (len out) (fx* n n)))
@@ -531,7 +531,6 @@
              (geom (pack-geom v n)))
         (place-walk! out w geom 0 (fxor 3221225472 (fxor (fxshl bits 15) wbits))
           (next-col-meta geom (fx+ n 1) 0 t 0 0)))))
-
   ;; Places and masks all codeword + remainder bits directly onto an untagged base matrix (zero tpl reads).
   (def qr-place-masked-v ((out !u8-vec) (w str) (v i64) (n i64) (level i64) (mask i64) (bits i64)) -> u8-vec
     (if (or (fx< v 1) (fx> v 40) (not (fx= n (fx+ (fx* v 4) 17))) (not (fx= (len out) (fx* n n)))
@@ -543,7 +542,6 @@
                              (fxor 1073741824 (fxor (fxshl bits 15) wbits))
                              (next-col-meta geom (fx+ n 1) mask t 0 0))))
         (format o1 n (q/qr-format-word level mask) 0))))
-
   ;; Compact 1-module template-driven serpentine placement for direct qr-place-masked callers.
   (def- place-serp-tpl ((out !u8-vec) (tpl &u8-vec) (w str) (n i64) (m i64) (rx i64) (sub i64)
                          (y i64) (dy i64) (i i64) (bits i64) (wbits i64)) -> !u8-vec
@@ -558,7 +556,6 @@
                 ((o1 !u8-vec) (if w0 (u8-vec-set out p (fxxor (wire-bit w i wbits) (tab-mask-bit m x y))) out)))
            (place-serp-tpl o1 tpl w n m rx (fxxor sub 1) (if (fx= sub 0) y (fx+ y dy)) dy
              (if w0 (fx+ i 1) i) bits wbits)))))
-
   ;; Shades fixed modules, places and masks all codeword + remainder bits in one serpentine pass, and stamps format.
   (def qr-place-masked ((out !u8-vec) (tpl u8-vec) (w str) (n i64) (level i64) (mask i64) (bits i64)) -> u8-vec
     (if (or (fx< n 21) (fx> n 177) (not (fx= (fxand (fx- n 17) 3) 0))
@@ -568,7 +565,6 @@
       (let* ((wb0 (fxshl (len w) 3)) (wbits (if (fx< wb0 bits) wb0 bits))
              ((o1 !u8-vec) (place-serp-tpl out tpl w n mask (fx- n 1) 0 (fx- n 1) -1 0 bits wbits)))
         (format o1 n (q/qr-format-word level mask) 0))))
-
   ;; Reads one module at unrotated coordinates (x, y) under rotation rot in 0..3 with zero divisions.
   (def- mod-xy ((m &u8-vec) (n i64) (rot i64) (x i64) (y i64) (p i64)) -> i64
     (u8-vec-ref m
@@ -577,14 +573,12 @@
         ((1) (fx+ (fx* x n) (fx- (fx- n 1) y)))
         ((2) (fx- (fx- (fx* n n) 1) p))
         (else (fx+ (fx* (fx- (fx- n 1) x) n) y)))))
-
   ;; Packs 4 consecutive 2-column rows of binary modules into one 8-bit MSB-first byte (inlined -O2, shared Wasm32!).
   (def- qr-pack4 ((m &u8-vec) (q0 i64) (pstep i64)) -> i64
     (let* ((qp1 (fx+ q0 pstep)) (qp2 (fx+ qp1 pstep)) (qp3 (fx+ qp2 pstep))
            (qev (fxor (fxor (fxshl (u8-vec-u16-at m q0) 6) (fxshl (u8-vec-u16-at m qp1) 4))
                       (fxor (fxshl (u8-vec-u16-at m qp2) 2) (u8-vec-u16-at m qp3)))))
       (fxand (fxor qev (fxshr qev 7)) 255)))
-
   ;; Zero-spill 6-GPR 12-row (3-byte, exact period 12 -> zero m24 rotation, u16+u8 stores!) + 4-row serpentine read loop;
   ;; st = (oi<<17)|(cnt<<11)|(bo<<8)|acc. Saves low bo bits into out[len-1] once on loop exit.
   (def- read-4-rot! ((out !u8-vec) (m &u8-vec) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
@@ -610,7 +604,6 @@
            (read-4-rot! (u8-vec-set out oi outb) m (fx+ q0 (fxshl pstep 2)) pstep
              (fxor (fxshl (fxand m24 65535) 8) (fxshr m24 16))
              (fxor (fxand (fx+ st 129024) -256) by)))))))
-
   ;; Zero-spill 6-GPR tail loop draining cnt rows (1..5) of kind in {0, 2, 3} without re-entering read-walk!.
   ;; st = (kind<<31)|(cnt<<23)|(acc<<15)|i; saves final acc into out[len-1] on exit.
   (def- read-tail! ((out !u8-vec) (m &u8-vec) (q0 i64) (pstep i64) (m24 i64) (st i64)) -> !u8-vec
@@ -630,7 +623,6 @@
                (nm24 (fxor (fxshl (fxand m24 4194303) 2) pair)))
           (read-tail! o2 m (fx+ q0 pstep) pstep nm24
             (fxor (fxand (fx- st 8388608) -8388608) (fxor (fxshl a2r 15) i2)))))))
-
   ;; Zero-spill 6-GPR analytic column-pair serpentine extraction returning !u8-vec for PWF (end_up = (up<<15)|end).
   ;; meta = (rx<<39)|(ma<<36)|(k1<<34)|(k0<<32)|(acc<<24)|((y+1)<<15)|i.
   (def- read-walk! ((out !u8-vec) (m &u8-vec) (geom i64) (mm i64) (end-up i64) (meta i64)) -> !u8-vec
@@ -678,7 +670,6 @@
                     (read-walk! o1 m geom mm end-up
                       (upd-meta meta acc1 (fx+ y (fx* dy use)) (fx+ i (if (fx= kind 0) (fxshl use 1) use)))))
                   (u8-vec-set out (fxshr i 3) (fxxor (fxshl acc 1) (fxxor (u8-vec-ref m (fx+ q0 1)) (fxshr m24 23)))))))))))))
-
   ;; Compact 1-module-per-step template-driven serpentine extraction (rot in 0..3; cold path for qr-read-wire).
   (def- read-serp-rot ((out !u8-vec) (tpl &u8-vec) (m &u8-vec) (n i64) (ma i64) (rot i64)
                        (rx i64) (sub i64) (y i64) (dy i64) (i i64) (end i64) (acc i64)) -> str
@@ -696,7 +687,6 @@
               ((o1 !u8-vec) (if done (u8-vec-set out (fxshr i 3) a1) out))
               (i1 (if w0 (fx+ i 1) i)) (a1r (if done 0 a1)))
          (read-serp-rot o1 tpl m n ma rot rx (fxxor sub 1) (if (fx= sub 0) y (fx+ y dy)) dy i1 end a1r)))))
-
   ;; Extracts len bytes in zigzag order directly from matrix m using analytic geometry (zero template on rot=0).
   (def qr-read-wire-v ((v i64) (m u8-vec) (n i64) (ma i64) (rot i64) (nbytes i64)) -> str
     (cond
@@ -710,7 +700,6 @@
          (bytes-from-tvec o1 0 nbytes)))
       (t
        (read-serp-rot (u8-vec-make nbytes 0) (q/qr-template v n) m n ma rot (fx- n 1) 0 (fx- n 1) -1 0 (fxshl nbytes 3) 0))))
-
   ;; Extracts len bytes in zigzag order directly from matrix m using caller-supplied template tpl.
   (def qr-read-wire ((tpl u8-vec) (m u8-vec) (n i64) (ma i64) (rot i64) (nbytes i64)) -> str
     (if (or (fx< n 21) (fx> n 177) (not (fx= (fxand (fx- n 17) 3) 0))
@@ -719,7 +708,6 @@
       ""
       (let ((nm1 (fx- n 1)) (end (fxshl nbytes 3)))
         (read-serp-rot (u8-vec-make nbytes 0) tpl m n ma rot nm1 0 nm1 -1 0 end 0))))
-
   ;; 8-byte u64 SWAR conversion of reserved template (0=writable, 2/3=fixed) into 0/1 writable bitmap (zero route!).
   (def- tpl-to-wr! ((wr !u8-vec) (tpl &u8-vec) (i i64) (end i64)) -> !u8-vec
     (cond
@@ -728,7 +716,6 @@
          tpl (fx+ i 8) end))
       ((fx>= i end) wr)
       (t (tpl-to-wr! (u8-vec-set wr i (if (fx= (fxand (u8-vec-ref tpl i) 2) 0) 1 0)) tpl (fx+ i 1) end))))
-
   ;; Chooses the minimum standard mask penalty over all 8 complete symbols directly from u8-vec base + template (zero route/copy!).
   (def qr-best-mask-v ((base u8-vec) (tpl u8-vec) (n i64) (e i64)) -> QrMask
     (let ((sz (len base)))
@@ -736,7 +723,6 @@
         (make-qrmask 0 (u8-vec-make 0 0))
         (let ((wr (tpl-to-wr! (u8-vec-make sz 0) tpl 0 sz)))
           (choose base n e wr 0 2147483647 0 (u8-vec-make sz 0) (u8-vec-make sz 0) (u8-vec-make sz 0))))))
-
   ;; Chooses the minimum standard mask penalty over all eight complete symbols (empty on invalid geometry).
   (def qr-best-mask ((base str) (n i64) (e i64) (route i32-vec)) -> QrMask
     (let ((sz (len base)))
