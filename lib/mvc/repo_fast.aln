@@ -192,13 +192,6 @@
   ;; True iff table tid exists in snap and has zero secondary indexes (eligible for bulk unindexed staging).
   (def unindexed-table-p ((snap st/DbSnap) (tid i64)) -> bool (st/db-unindexed-table-p snap tid))
 
-  ;; True iff every DbVal in vs[i..n) is finite (rejects NaN/Inf DbReal on bulk write).
-  (def- vals-finite-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (match (at vs i)
-        ((dbt/DbReal f) (if (and (= f f) (< f 1e309) (> f -1e309)) (vals-finite-p vs (fx+ i 1) n) nil))
-        (_ (vals-finite-p vs (fx+ i 1) n)))))
-
   ;; Zero-op-allocation bulk staging loop for DurableMemory when every Reader is already behind (emits only 1 sentinel TxnPut).
   (def- bulk-stage-noops-loop ((tid i64) (ncols i64) (pk-idx i64) (batch (list dbt/DbRow)) (cur i64) (mono bool)
                                (rows (map i64 dbt/DbRow)) (pk-ord bt/OrdTree) (pkeys-rev (list bt/OrdKey))
@@ -209,23 +202,27 @@
       ((fx>= cur (dbt/DB-I61-MAX))
        (res/Err (dbt/DbErrRange (cat "sequence exhausted for table-id=" (str tid)))))
       (t
-       (let* ((pk (fx+ cur 1)) (r0 (car batch)) (vs (dbt/dbrow-vals r0)))
+       (let* ((pk (fx+ cur 1))
+              (r0 (car batch))
+              (vs (dbt/dbrow-vals r0)))
          (cond
            ((not (fx= (len vs) ncols))
             (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs))))))
-           ((not (vals-finite-p vs 0 ncols))
-            (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
            ((and (not mono) (has rows pk))
             (res/Err (dbt/DbErrConflict (cat "auto-pk collision: " (str pk)))))
            (t
             (let* ((r1 (dbt/make-dbrow pk (put vs pk-idx (dbt/DbInt pk))))
+                   (bad (dbt/dbrow-err r1))
                    (rows1 (put rows pk r1))
                    (sent1 (if (null sentinel) (st/TxnPut tid pk r1) sentinel)))
-              (if mono
-                (bulk-stage-noops-loop tid ncols pk-idx (cdr batch) pk mono rows1 pk-ord
-                  (cons (bt/make-ordkey (dbt/DbInt pk) pk) pkeys-rev) (fx+ cnt 1) sent1)
-                (bulk-stage-noops-loop tid ncols pk-idx (cdr batch) pk mono rows1
-                  (bt/ord-insert-i64 pk-ord pk pk) pkeys-rev (fx+ cnt 1) sent1)))))))))
+              (cond
+                (bad (res/Err bad))
+                (mono
+                 (bulk-stage-noops-loop tid ncols pk-idx (cdr batch) pk mono rows1 pk-ord
+                   (cons (bt/make-ordkey (dbt/DbInt pk) pk) pkeys-rev) (fx+ cnt 1) sent1))
+                (t
+                 (bulk-stage-noops-loop tid ncols pk-idx (cdr batch) pk mono rows1
+                   (bt/ord-insert-i64 pk-ord pk pk) pkeys-rev (fx+ cnt 1) sent1))))))))))
 
   ;; Bulk-stage auto-PK inserts into unindexed table tid on tx in ONE TableData/DbSnap update.
   ;; When emit-ops is t, delegates to db.store for complete replay ops; when emit-ops is nil (DurableMemory with all

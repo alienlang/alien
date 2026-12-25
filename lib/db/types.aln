@@ -17,11 +17,11 @@
     tableschema-version tableschema-pk-col tableschema-cols tableschema-indexes tableschema-sync-mode
     DbRow make-dbrow dbrow-p dbrow-pk dbrow-vals
     DB-U60-MAX DB-I61-MAX DB-I61-MIN DB-MAX-ROW-BYTES DB-MAX-STR-BYTES
-    db-u60-valid-p db-i61-valid-p db-f64-finite-p db-i64-add db-i64-sub db-i64-mul
-    utf8-valid-p has-nul-byte-p
+    db-u32-valid-p db-u60-valid-p db-i61-valid-p db-f64-finite-p
+    db-i64-add db-i64-sub db-i64-mul utf8-valid-p has-nul-byte-p
     enc-u16 enc-u32 enc-u60 enc-i61 enc-str enc-bytes
     dec-u16 dec-u32 dec-u60 dec-i61 dec-str dec-bytes
-    enc-dbval dec-dbval enc-dbrow dec-dbrow
+    enc-dbval dec-dbval enc-dbrow dec-dbrow str-err schema-err dbvals-size dbrow-err
     u8-put-u16 u8-put-u32 u8-put-i61 dbrow-encoded-size u8-write-dbvals u8-write-dbrow
     crc32c-make-table crc32c-raw-loop crc32c-update crc32c-with-table crc32c
     crc32c-u8-update crc32c-u8-with-table
@@ -314,6 +314,10 @@
       t
       (let ((b0 (at s i)))
         (cond
+          ((and (fx< b0 128) (fx<= (fx+ i 8) n) ; skip 8 ASCII bytes: OR, then mask high bits
+                (fx= 0 (fxand 2155905152
+                              (fxor (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4))))))
+           (utf8-loop s (fx+ i 8) n))
           ((fx< b0 128) (utf8-loop s (fx+ i 1) n))
           ((and (fx>= b0 194) (fx<= b0 223))
            (if (and (fx< (fx+ i 1) n) (fx= (fxand (at s (fx+ i 1)) 192) 128))
@@ -348,6 +352,43 @@
   ;; True when byte string s is strictly valid RFC 3629 UTF-8.
   (def utf8-valid-p ((s str)) -> bool
     (utf8-loop s 0 (len s)))
+
+  ;; nil when s is storable as a str, else the error of every str encoder and write boundary.
+  (def str-err ((s str)) -> (? DbErr)
+    (cond
+      ((fx> (len s) (DB-MAX-STR-BYTES)) (DbErrRange "string exceeds max bytes"))
+      ((has-nul-byte-p s) (DbErrConstraint "embedded NUL byte rejected in str"))
+      ((utf8-valid-p s) nil)
+      (t (DbErrConstraint "invalid UTF-8 in str"))))
+
+  ;; The first str-err among the names, types and check ASTs of cs, or nil.
+  (def- cols-err ((cs (list ColDef))) -> (? DbErr)
+    (if (null cs)
+      nil
+      (or (str-err (coldef-name (car cs))) (str-err (str (coldef-type (car cs))))
+          (str-err (coldef-check-ast (car cs))) (cols-err (cdr cs)))))
+
+  ;; The first str-err among the index names and columns of ixs, or nil.
+  (def- idxs-err ((ixs (list IndexDef))) -> (? DbErr)
+    (if (null ixs)
+      nil
+      (or (str-err (indexdef-name (car ixs))) (str-err (indexdef-col (car ixs)))
+          (idxs-err (cdr ixs)))))
+
+  ;; True when n lies inside [0, 2^32 - 1] (unsigned 32-bit WAL table/schema metadata).
+  (def db-u32-valid-p ((n i64)) -> bool (and (fx>= n 0) (fx<= n 4294967295)))
+
+  ;; nil when the WAL and checkpoint codecs can encode sc, else their range or str-err error.
+  (def schema-err ((sc TableSchema)) -> (? DbErr)
+    (let ((cs (tableschema-cols sc)) (ixs (tableschema-indexes sc)))
+      (cond
+        ((not (db-u32-valid-p (tableschema-id sc))) (DbErrRange "table id outside u32 range"))
+        ((not (db-u32-valid-p (tableschema-version sc)))
+         (DbErrRange "schema_version outside u32 range"))
+        ((fx> (len cs) 65535) (DbErrRange "schema column count exceeds u16 range"))
+        ((fx> (len ixs) 65535) (DbErrRange "schema index count exceeds u16 range"))
+        (t (or (str-err (tableschema-name sc)) (str-err (tableschema-pk-col sc))
+               (str-err (str (tableschema-sync-mode sc))) (cols-err cs) (idxs-err ixs))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Little-Endian Binary Codecs (61-Bit Fixnum Safe, Fail-Closed)
@@ -416,12 +457,8 @@
 
   ;; Encode a UTF-8 string with u32 length prefix, rejecting NUL bytes and oversized payloads.
   (def enc-str ((s str)) -> (res/Result str DbErr)
-    (let ((n (len s)))
-      (cond
-        ((fx> n (DB-MAX-STR-BYTES)) (db-err-range "string exceeds max bytes"))
-        ((has-nul-byte-p s) (db-err-constraint "embedded NUL byte rejected in str"))
-        ((not (utf8-valid-p s)) (db-err-constraint "invalid UTF-8 in str"))
-        (t (res/Ok (cat (bytes-u32 n) s))))))
+    (let ((e (str-err s)))
+      (if e (db-err e "") (res/Ok (cat (bytes-u32 (len s)) s)))))
 
   ;; Encode a raw byte string with u32 length prefix, enforcing max payload bound.
   (def enc-bytes ((bs str)) -> (res/Result str DbErr)
@@ -568,12 +605,11 @@
            (let ((txt (f64->str r)))
              (enc-vals-sb (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (bytes-byte 3)) (len txt)) txt) vs (fx+ i 1) n max-b))))
         ((DbText s)
-         (let ((sl (len s)))
-           (cond
-             ((fx> sl (DB-MAX-STR-BYTES)) (db-err-range "string exceeds max bytes"))
-             ((has-nul-byte-p s) (db-err-constraint "embedded NUL byte rejected in str"))
-             ((not (utf8-valid-p s)) (db-err-constraint "invalid UTF-8 in str"))
-             (t (enc-vals-sb (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! sb (bytes-byte 4)) sl) s) vs (fx+ i 1) n max-b)))))
+         (let ((e (str-err s)) ((s4 !strbuf) (strbuf-push-str! sb (bytes-byte 4))))
+           (if e
+             (db-err e "")
+             (enc-vals-sb (strbuf-push-str! (strbuf-push-u32! s4 (len s)) s)
+                          vs (fx+ i 1) n max-b))))
         ((DbBytes bs)
          (let ((bl (len bs)))
            (if (fx> bl (DB-MAX-STR-BYTES))
@@ -585,12 +621,9 @@
     (let ((vs (dbrow-vals row))
           (pk (dbrow-pk row)))
       (cond
-        ((or (fx< schema-ver 0) (fx> schema-ver 4294967295))
-         (db-err-range "schema_version outside u32 range"))
-        ((fx> (len vs) 65535)
-         (db-err-range "row column count exceeds u16 range"))
-        ((not (db-i61-valid-p pk))
-         (db-err-range "i61 out of range"))
+        ((not (db-u32-valid-p schema-ver)) (db-err-range "schema_version outside u32 range"))
+        ((fx> (len vs) 65535) (db-err-range "row column count exceeds u16 range"))
+        ((not (db-i61-valid-p pk)) (db-err-range "i61 out of range"))
         (t
          (let* ((ncols (len vs))
                 ((sb !strbuf) (strbuf-push-u16! (sb-push-i61! (strbuf-push-u32! (strbuf-new (fx+ 14 (fx* ncols 10))) schema-ver) pk) ncols)))
@@ -706,55 +739,51 @@
            (hi (if (fx< n 0) (fxor hi0 4026531840) hi0)))
       (u8-vec-set-u32 (u8-vec-set-u32 v off (fxand n 4294967295)) (fx+ off 4) hi)))
 
-  ;; Validate one DbVal and return its exact canonical binary encoded byte length.
-  (def- dbval-encoded-size ((v DbVal)) -> (res/Result i64 DbErr)
-    (match v
-      (DbNull (res/Ok 1))
-      ((DbBool _) (res/Ok 2))
-      ((DbInt n)
-       (if (and (fx>= n (DB-I61-MIN)) (fx<= n (DB-I61-MAX)))
-         (res/Ok 9)
-         (db-err-range "i61 out of range")))
-      ((DbReal r)
-       (if (not (db-f64-finite-p r))
-         (db-err-constraint "non-finite float (NaN/Inf) rejected in strict DbReal encoding")
-         (res/Ok (fx+ 5 (len (f64->str r))))))
-      ((DbText s)
-       (let ((n (len s)))
-         (cond
-           ((fx> n (DB-MAX-STR-BYTES)) (db-err-range "string exceeds max bytes"))
-           ((has-nul-byte-p s) (db-err-constraint "embedded NUL byte rejected in str"))
-           ((not (utf8-valid-p s)) (db-err-constraint "invalid UTF-8 in str"))
-           (t (res/Ok (fx+ 5 n))))))
-      ((DbBytes bs)
-       (let ((n (len bs)))
-         (if (fx> n (DB-MAX-STR-BYTES))
-           (db-err-range "bytes exceeds max bytes")
-           (res/Ok (fx+ 5 n)))))))
+  ;; Add the encoded bytes of vs[i..n) to acc: -1 on an unencodable value, stopping once past
+  ;; DB-MAX-ROW-BYTES. rsz is charged for a DbReal's text; rsz < 0 charges its exact length.
+  (def dbvals-size ((vs (vec DbVal)) (i i64) (n i64) (acc i64) (rsz i64)) -> i64
+    (if (or (fx>= i n) (fx> acc (DB-MAX-ROW-BYTES)))
+      acc
+      (let ((sz (match (at vs i)
+                  (DbNull 1)
+                  ((DbBool _) 2)
+                  ((DbInt _) 9)
+                  ((DbReal r)
+                   (cond ((not (db-f64-finite-p r)) -1)
+                         ((fx< rsz 0) (fx+ 5 (len (f64->str r))))
+                         (t (fx+ 5 rsz))))
+                  ((DbText s) (if (str-err s) -1 (fx+ 5 (len s))))
+                  ((DbBytes bs) (if (fx> (len bs) (DB-MAX-STR-BYTES)) -1 (fx+ 5 (len bs)))))))
+        (if (fx< sz 0) -1 (dbvals-size vs (fx+ i 1) n (fx+ acc sz) rsz)))))
 
-  ;; Sum validated encoded byte lengths of all DbVal slots in row vector vs.
-  (def- dbvals-encoded-size-loop ((vs (vec DbVal)) (i i64) (n i64) (acc i64)) -> (res/Result i64 DbErr)
-    (cond
-      ((fx> acc (DB-MAX-ROW-BYTES))
-       (db-err-range "encoded row exceeds DB-MAX-ROW-BYTES"))
-      ((fx>= i n) (res/Ok acc))
-      (t
-       (match (dbval-encoded-size (at vs i))
-         ((res/Err e) (db-err e ""))
-         ((res/Ok sz) (dbvals-encoded-size-loop vs (fx+ i 1) n (fx+ acc sz)))))))
+  ;; The encoder's error for the first bad value of vs, which dbvals-size has rejected.
+  (def- first-val-err ((vs (vec DbVal)) (i i64)) -> (res/Result i64 DbErr)
+    (match (enc-dbval (at vs i))
+      ((res/Err e) (db-err e ""))
+      ((res/Ok _) (first-val-err vs (fx+ i 1)))))
 
   ;; Validate row and return its exact canonical binary encoded byte length without allocating strings.
   (def dbrow-encoded-size ((schema-ver i64) (row DbRow)) -> (res/Result i64 DbErr)
-    (let ((vs (dbrow-vals row))
-          (pk (dbrow-pk row)))
+    (let ((vs (dbrow-vals row)))
       (cond
-        ((or (fx< schema-ver 0) (fx> schema-ver 4294967295))
-         (db-err-range "schema_version outside u32 range"))
-        ((fx> (len vs) 65535)
-         (db-err-range "row column count exceeds u16 range"))
-        ((not (db-i61-valid-p pk))
-         (db-err-range "i61 out of range"))
-        (t (dbvals-encoded-size-loop vs 0 (len vs) 14)))))
+        ((not (db-u32-valid-p schema-ver)) (db-err-range "schema_version outside u32 range"))
+        ((fx> (len vs) 65535) (db-err-range "row column count exceeds u16 range"))
+        ((not (db-i61-valid-p (dbrow-pk row))) (db-err-range "i61 out of range"))
+        (t
+         (let ((n (dbvals-size vs 0 (len vs) 14 -1)))
+           (cond
+             ((fx< n 0) (first-val-err vs 0))
+             ((fx> n (DB-MAX-ROW-BYTES)) (db-err-range "encoded row exceeds DB-MAX-ROW-BYTES"))
+             (t (res/Ok n))))))))
+
+  ;; nil when enc-dbrow can encode row, else its error; store writes call it before mutating.
+  ;; Allocation-free: DbReal is charged 32 (f64->str is at most 24), then re-measured if over.
+  (def dbrow-err ((row DbRow)) -> (? DbErr)
+    (let* ((vs (dbrow-vals row)) (ncols (len vs))
+           (n (dbvals-size vs 0 ncols 14 32)))
+      (if (and (fx>= n 0) (fx<= n (DB-MAX-ROW-BYTES)) (fx<= ncols 65535))
+        nil
+        (match (dbrow-encoded-size 0 row) ((res/Err e) e) ((res/Ok _) nil)))))
 
   ;; Write a tagged length-prefixed byte/text payload into !u8-vec v at byte offset off (non-acyclic: 1 copy).
   (def- u8-write-tagged-str ((v !u8-vec) (off i64) (tag i64) (s str)) -> !u8-vec

@@ -174,31 +174,23 @@
       (res/Ok (cons (reverse acc) off))
       (try-ok ((pr (dec-idxdef s off))) (dec-idxs-loop s (cdr pr) (fx- rem 1) (cons (car pr) acc)))))
 
-  ;; True when n lies inside [0, 2^32 - 1] (unsigned 32-bit WAL table/schema metadata).
-  (def- w-u32-valid-p ((n i64)) -> bool (and (fx>= n 0) (fx<= n 4294967295)))
-
   ;; Encode a TableSchema into canonical binary bytes with uniform u32 schema_version (shared with Tier 2.5 ADLT).
   (def enc-schema ((sc dbt/TableSchema)) -> (res/Result str dbt/DbErr)
-    (let ((tid (dbt/tableschema-id sc)) (sver (dbt/tableschema-version sc)) (ncols (len (dbt/tableschema-cols sc)))
-          (nidxs (len (dbt/tableschema-indexes sc))))
-      (cond
-        ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
-        ((not (w-u32-valid-p sver)) (dbt/db-err-range "schema_version outside u32 range"))
-        ((fx> ncols 65535) (dbt/db-err-range "schema column count exceeds u16 range"))
-        ((fx> nidxs 65535) (dbt/db-err-range "schema index count exceeds u16 range"))
-        (t
-         (try-ok ((hdrs (w-enc-strs (list (dbt/tableschema-name sc) (dbt/tableschema-pk-col sc)
-                                  (str (dbt/tableschema-sync-mode sc))) nil))
-                  (col-chunks (enc-cols-loop (dbt/tableschema-cols sc) nil))
-                  (idx-chunks (enc-idxs-loop (dbt/tableschema-indexes sc) nil)))
-           (res/Ok (bytes-concat
-                            (list (dbt/enc-u32 tid)
-                                  (dbt/enc-u32 sver)
-                                  (bytes-concat hdrs)
-                                  (dbt/enc-u16 ncols)
-                                  (bytes-concat col-chunks)
-                                  (dbt/enc-u16 nidxs)
-                                  (bytes-concat idx-chunks)))))))))
+    (let ((bad (dbt/schema-err sc)))
+      (if bad
+        (dbt/db-err bad "")
+        (try-ok ((hdrs (w-enc-strs (list (dbt/tableschema-name sc) (dbt/tableschema-pk-col sc)
+                                         (str (dbt/tableschema-sync-mode sc))) nil))
+                 (col-chunks (enc-cols-loop (dbt/tableschema-cols sc) nil))
+                 (idx-chunks (enc-idxs-loop (dbt/tableschema-indexes sc) nil)))
+          (res/Ok (bytes-concat
+                    (list (dbt/enc-u32 (dbt/tableschema-id sc))
+                          (dbt/enc-u32 (dbt/tableschema-version sc))
+                          (bytes-concat hdrs)
+                          (dbt/enc-u16 (len (dbt/tableschema-cols sc)))
+                          (bytes-concat col-chunks)
+                          (dbt/enc-u16 (len (dbt/tableschema-indexes sc)))
+                          (bytes-concat idx-chunks))))))))
 
   ;; Decode a TableSchema at byte offset off returning (TableSchema . next-off).
   (def dec-schema ((s str) (off i64)) -> (res/Result (pair dbt/TableSchema i64) dbt/DbErr)
@@ -255,7 +247,7 @@
   ;; Encode shared 16-byte u32(tid) + u32(8) + i61(pk) prefix for WAL PUT and DEL payloads in one FBIP u8-vec.
   (def- w-enc-tid-pk ((tid i64) (pk i64)) -> (res/Result str dbt/DbErr)
     (cond
-      ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
+      ((not (dbt/db-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
       ((not (dbt/db-i61-valid-p pk)) (dbt/db-err-range "i61 out of range"))
       (t (res/Ok (bytes-from-tvec (u8-vec-set-u64 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 16 0) 0 tid) 4 8) 8 pk)
                                   0 16)))))
@@ -266,7 +258,7 @@
     (match op
       ((st/TxnPut tid pk row)
        (cond
-         ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
+         ((not (dbt/db-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
          ((not (fx= (dbt/dbrow-pk row) pk)) (dbt/db-err-constraint "PUT row pk mismatch"))
          ((not (dbt/db-i61-valid-p pk)) (dbt/db-err-range "i61 out of range"))
          (t
@@ -323,30 +315,6 @@
   ;; In-place FBIP string copy helper so callers chaining user calls stay zero-copy.
   (def- w-u8-copy-str ((v !u8-vec) (off i64) (s str)) -> !u8-vec (u8-vec-copy-str v off s))
 
-  ;; Fast private byte-size accumulator for validated DbVal vector (returns -1 to delegate error diagnostics).
-  (def- w-vals-size-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx> acc 4194304) -1)
-      ((fx>= i n) acc)
-      (t
-       (match (at vs i)
-         ((dbt/DbInt x)
-          (if (and (fx>= x -1152921504606846976) (fx<= x 1152921504606846975))
-            (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 9))
-            -1))
-         (dbt/DbNull (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 1)))
-         ((dbt/DbBool _) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc 2)))
-         ((dbt/DbText s)
-          (let ((sl (len s)))
-            (if (and (fx<= sl (dbt/DB-MAX-STR-BYTES)) (not (dbt/has-nul-byte-p s)) (dbt/utf8-valid-p s))
-              (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 sl)))
-              -1)))
-         ((dbt/DbBytes bs)
-          (let ((bl (len bs)))
-            (if (fx<= bl (dbt/DB-MAX-STR-BYTES)) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 bl))) -1)))
-         ((dbt/DbReal r)
-          (if (dbt/db-f64-finite-p r) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 (len (f64->str r))))) -1))))))
-
   ;; Look up live table schema version for tid in snap, defaulting to 1.
   (def- table-sver ((snap st/DbSnap) (tid i64)) -> i64
     (let ((td (get (st/dbsnap-tables snap) tid)))
@@ -359,11 +327,12 @@
       (match op
         ((st/TxnPut tid pk row)
          (cond
-           ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
+           ((not (dbt/db-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
            ((not (fx= (dbt/dbrow-pk row) pk)) (dbt/db-err-constraint "PUT row pk mismatch"))
            ((not (and (fx>= pk (dbt/DB-I61-MIN)) (fx<= pk (dbt/DB-I61-MAX)))) (dbt/db-err-range "i61 out of range"))
            (t
-            (let* ((sver (table-sver snap tid)) (total (if (w-u32-valid-p sver) (wal-put-frame-size pk row) -1)))
+            (let* ((sver (table-sver snap tid))
+                   (total (if (dbt/db-u32-valid-p sver) (wal-put-frame-size pk row) -1)))
               (if (fx> total 0)
                 (res/Ok total)
                 (try-ok ((rlen2 (dbt/dbrow-encoded-size sver row)))
@@ -373,7 +342,7 @@
                        (res/Ok (fx+ 36 plen))))))))))
         ((st/TxnDel tid pk)
          (cond
-           ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
+           ((not (dbt/db-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
            ((not (and (fx>= pk (dbt/DB-I61-MIN)) (fx<= pk (dbt/DB-I61-MAX)))) (dbt/db-err-range "i61 out of range"))
            (t (res/Ok 53))))
         ((st/TxnSchemaReg _) (res/Ok -1)))))
@@ -476,8 +445,8 @@
     (let* ((vs (dbt/dbrow-vals row)) (ncols (len vs)))
       (if (and (fx= (dbt/dbrow-pk row) pk) (fx>= pk -1152921504606846976) (fx<= pk 1152921504606846975)
                (fx<= ncols 65535))
-        (let ((rlen (w-vals-size-loop vs 0 ncols 14)))
-          (if (or (fx< rlen 0) (fx> (fx+ 21 rlen) (WAL-MAX-FRAME-BYTES))) -1 (fx+ 57 rlen)))
+        (let ((rlen (dbt/dbvals-size vs 0 ncols 14 -1)))
+          (if (or (fx< rlen 0) (fx> rlen (dbt/DB-MAX-ROW-BYTES))) -1 (fx+ 57 rlen)))
         -1)))
 
   ;; Append the canonical row bytes of one validated DbVal (tag byte, then value) to the affine builder, byte-identical

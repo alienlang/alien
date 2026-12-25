@@ -1181,6 +1181,12 @@
 (def- lanec-rich-dbrows ((xs (list P6JsonRich)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
   (if (null xs) (reverse acc) (lanec-rich-dbrows (cdr xs) (cons (p6jsonrich->dbrow (car xs)) acc))))
 
+;; The strings of ss a store accepts in DbText (no NUL byte, valid UTF-8).
+(def- lanec-storable-strings ((ss (list str))) -> (list str)
+  (cond ((null ss) nil)
+        ((dbt/str-err (car ss)) (lanec-storable-strings (cdr ss)))
+        (t (cons (car ss) (lanec-storable-strings (cdr ss))))))
+
 ;; Verify per-row ->json, packed->-json!, packed->-json-at!, and json/quote-str oracle parity + zero secret leak.
 (def- lanec-check-rich-rows ((xs (list P6JsonRich))) -> bool
   (if (null xs) t
@@ -1259,6 +1265,9 @@
 (def- test-lanec-packed-json-parity () -> bool (!io !actors !try !fs-ro !fs)
   (let* ((recs (lanec-mk-rich-recs (lanec-json-test-strings) 1 nil))
          (rows (lanec-rich-dbrows recs nil))
+         ;; The encoders above take any bytes; only storable strings round-trip through a repo.
+         (srecs (lanec-mk-rich-recs (lanec-storable-strings (lanec-json-test-strings)) 1 nil))
+         (srows (lanec-rich-dbrows srecs nil))
          (want-all (p6jsonrichs->json recs))
          (ch-all (lanec-pack-chunk rows))
          (ch-a (lanec-pack-chunk (list (car rows))))
@@ -1285,7 +1294,8 @@
                         (list (p6fastpost-table-meta) (p6jsonrich-table-meta)
                               (p6jsontrailint-table-meta) (p6jsonhiddenonly-table-meta)) 2 nil)
                  ((res/Ok r) r) (_ (error "repo"))))
-         (_w1 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsonrich-table-id) rows nil))
+         (put-s (lanec-mk-put-ops (p6jsonrich-table-id) srows nil))
+         (_w1 (match (mdl/repo-write-batch-sync repo nil put-s)
                 ((res/Ok _) t) ((res/Err e) (error (cat "w1: " (core/repo-err-msg e))))))
          (_w2 (match (mdl/repo-write-batch-sync repo nil (lanec-mk-put-ops (p6jsontrailint-table-id) t-rows nil))
                 ((res/Ok _) t) ((res/Err e) (error (cat "w2: " (core/repo-err-msg e))))))
@@ -1315,7 +1325,11 @@
              (match h-pk ((res/Ok s) (and (equal s "[{},{}]") (not (has-sub s "SEC_A")) (not (has-sub s "111")))) (_ nil))))
       (chk "lanec-e2e-rich-paginate-json-parity"
         (and (match e2e-rich-j
-               ((res/Ok js) (match e2e-rich-r ((res/Ok xs) (and (fx= (len xs) (len recs)) (equal js (p6jsonrichs->json xs)))) (_ nil)))
+               ((res/Ok js)
+                (match e2e-rich-r
+                  ((res/Ok xs)
+                   (and (fx= (len xs) (len srecs)) (equal js (p6jsonrichs->json xs))))
+                  (_ nil)))
                (_ nil))
              (match e2e-rich-empty ((res/Ok s) (equal s "[]")) (_ nil))))
       (chk "lanec-e2e-trail-paginate-json-parity"

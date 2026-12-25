@@ -1,0 +1,536 @@
+;;; tests/db/value_bounds_test.aln -- Unencodable values never enter a store
+;;; Run with: build/alien --lib-dir lib --file tests/db/value_bounds_test.aln --run main
+;;; The str, bytes, real, row-size and schema limits of the WAL and checkpoint codecs are
+;;; checked at every write entry point BEFORE mutation: the write returns Err, committed state
+;;; is unchanged, later valid writes commit, and checkpoint, WAL replay and reopen succeed.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import db.embed_wasm_accounts :as acct)
+(import mvc.repo_fast :as rf)
+(import sh :as sh)
+(import str :as s)
+
+(def- UUID () -> str "0123456789abcdef")
+
+;; 0 when ok-p, else print the label and return 1.
+(def- chk ((label str) (ok-p bool)) -> i64 !io
+  (if ok-p 0 (progn (print (cat "[FAIL] value_bounds: " label)) 1)))
+
+;; A str of n bytes, all equal to b.
+(def- fill ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+;; A str of the given byte values.
+(def- fill-list ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (fill-list (cdr bs)))))
+
+;; A str of n ASCII bytes.
+(def- big ((n i64)) -> str (fill n 97))
+
+(def- NUL () -> str (bytes-byte 0))
+
+;; True when r is an Err whose message contains part.
+(def- (rejects-p a) ((r (res/Result a dbt/DbErr)) (part str)) -> bool
+  (match r
+    ((res/Err e) (s/contains (dbt/db-err-msg e) part))
+    ((res/Ok _) nil)))
+
+;; True when e is (? DbErr) carrying part.
+(def- err-has-p ((e (? dbt/DbErr)) (part str)) -> bool
+  (if e (s/contains (dbt/db-err-msg e) part) nil))
+
+(def- col ((name str) (ty sym)) -> dbt/ColDef (dbt/make-coldef name ty t ""))
+
+;; Table 1 has a hash and an ordered index, table 2 has none.
+(def- indexed-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "docs" 1 "id" (list (col "id" 'i64) (col "body" 'text))
+    (list (dbt/make-indexdef "by_body" "body" nil)
+          (dbt/make-indexdef "ord_body" "body" t))
+    'raft))
+
+(def- plain-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "notes" 1 "id" (list (col "id" 'i64) (col "body" 'text)) nil 'raft))
+
+(def- row ((pk i64) (v dbt/DbVal)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) v)))
+
+(def- text-row ((pk i64) (s str)) -> dbt/DbRow (row pk (dbt/DbText s)))
+
+;; Unwrap a setup step that must succeed.
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "setup: " (dbt/db-err-msg e))))))
+
+;; Both tables, each holding rows 1 and 2.
+(def- base-snap () -> st/DbSnap
+  (let* ((s0 (must (st/db-create-table (st/db-empty-snap (UUID)) (indexed-schema))))
+         (s1 (must (st/db-create-table s0 (plain-schema))))
+         (s2 (must (st/db-snap-put s1 1 (text-row 1 "one"))))
+         (s3 (must (st/db-snap-put s2 1 (text-row 2 "two"))))
+         (s4 (must (st/db-snap-put s3 2 (text-row 1 "one")))))
+    (must (st/db-snap-put s4 2 (text-row 2 "two")))))
+
+(def- base-engine () -> st/DbEngine
+  (st/make-dbengine (base-snap) nil 0 (map) 1 nil 0))
+
+;; The DbText stored under pk in table tid, or "<none>".
+(def- body-of ((snap st/DbSnap) (tid i64) (pk i64)) -> str
+  (match (st/db-snap-get snap tid pk)
+    ((res/Ok r) (match (at (dbt/dbrow-vals r) 1) ((dbt/DbText s) s) (_ "<other>")))
+    ((res/Err _) "<none>")))
+
+;; True when snap still holds exactly the base rows.
+(def- untouched-p ((snap st/DbSnap)) -> bool
+  (and (fx= (st/db-snap-count snap 1) 2) (fx= (st/db-snap-count snap 2) 2)
+       (equal (body-of snap 1 1) "one") (equal (body-of snap 1 2) "two")
+       (equal (body-of snap 2 1) "one") (equal (body-of snap 2 2) "two")))
+
+;; Checkpoint snap and decode it again, or nil when either step fails.
+(def- ckpt-roundtrip ((snap st/DbSnap)) -> (? st/DbSnap)
+  (match (wal/ckpt-encode snap 1)
+    ((res/Err _) nil)
+    ((res/Ok bs)
+     (let ((m (wal/make-manifest (UUID) 1 (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap))))
+       (match (wal/ckpt-decode bs m) ((res/Ok back) back) ((res/Err _) nil))))))
+
+;; Stage one put inside a transaction, returning the put's error.
+(def- txn-put-rejects-p ((tid i64) (bad dbt/DbRow) (part str)) -> bool
+  (rejects-p (st/db-txn-put (st/db-txn-begin (base-snap) 0 0) tid bad) part))
+
+;; Every store entry point rejects bad (a row with pk 2) and the error names part.
+(def- every-path ((label str) (bad dbt/DbRow) (part str)) -> i64 !io
+  (let* ((snap (base-snap))
+         (fresh (must (st/db-create-table (st/db-empty-snap (UUID)) (plain-schema))))
+         (tx (st/db-txn-begin snap 0 0))
+         (ins (dbt/make-dbrow 7 (dbt/dbrow-vals bad)))
+         (good (text-row 1 "new"))
+         (at-p (lambda ((what str)) -> str (cat label " " what))))
+    (+
+      (chk (at-p "db-snap-put overwrite") (rejects-p (st/db-snap-put snap 1 bad) part))
+      (chk (at-p "db-snap-put insert") (rejects-p (st/db-snap-put snap 2 ins) part))
+      (chk (at-p "db-snap-put-direct") (rejects-p (st/db-snap-put-direct snap 1 bad 0) part))
+      (chk (at-p "db-txn-put") (txn-put-rejects-p 1 bad part))
+      (chk (at-p "db-apply-txn-ops")
+           (rejects-p (st/db-apply-txn-ops tx (list (st/TxnPut 1 2 bad))) part))
+      (chk (at-p "overwrite-batch unindexed")
+           (rejects-p (st/db-txn-overwrite-batch tx 2 (list good bad)) part))
+      (chk (at-p "overwrite-batch indexed")
+           (rejects-p (st/db-txn-overwrite-batch tx 1 (list good bad)) part))
+      (chk (at-p "bulk-put empty table")
+           (rejects-p (st/db-snap-bulk-put-rows fresh 2 (vec good bad)) part))
+      (chk (at-p "bulk-put non-empty table")
+           (rejects-p (st/db-snap-bulk-put-rows snap 2 (vec ins)) part))
+      (chk (at-p "load-sorted-checkpoint-rows")
+           (rejects-p (st/db-load-sorted-checkpoint-rows fresh 2 (vec good bad)) part))
+      (chk (at-p "stage-unindexed-auto-puts")
+           (rejects-p (st/db-txn-stage-unindexed-auto-puts tx 2 10 (list good bad)) part))
+      (chk (at-p "db-exec-txn leaves state")
+           (rejects-p (st/db-exec-txn (base-engine)
+                        (lambda ((tx0 st/DbTxn))
+                          (match (st/db-txn-put tx0 1 (text-row 3 "three"))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok tx1)
+                             (match (st/db-txn-put tx1 1 bad)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+                      part))
+      (chk (at-p "source snapshot unchanged and checkpointable")
+           (and (untouched-p snap) (untouched-p (st/dbtxn-staging-snap tx))
+                (if (ckpt-roundtrip snap) t nil))))))
+
+(def- bad-text-cases () -> i64 !io
+  (let ((nul-msg "embedded NUL byte"))
+    (+
+      (every-path "NUL at start" (text-row 2 (cat (NUL) "abc")) nul-msg)
+      (every-path "NUL in middle" (text-row 2 (cat "ab" (NUL) "cd")) nul-msg)
+      (every-path "NUL at end" (text-row 2 (cat "abc" (NUL))) nul-msg)
+      (every-path "lone NUL" (text-row 2 (NUL)) nul-msg)
+      (every-path "invalid UTF-8" (text-row 2 (fill 3 255)) "invalid UTF-8")
+      (every-path "str over max" (text-row 2 (big (fx+ (dbt/DB-MAX-STR-BYTES) 1)))
+                  "string exceeds max bytes"))))
+
+(def- bad-value-cases () -> i64 !io
+  (+
+    (every-path "bytes over max" (row 2 (dbt/DbBytes (big (fx+ (dbt/DB-MAX-STR-BYTES) 1))))
+                "bytes exceeds max bytes")
+    (every-path "row over max" (text-row 2 (big (dbt/DB-MAX-STR-BYTES)))
+                "encoded row exceeds DB-MAX-ROW-BYTES")
+    (every-path "non-finite real" (row 2 (dbt/DbReal (f64* 1e308 10.0))) "non-finite float")))
+
+;; A failed put inside a transaction body that carries on leaves only the valid writes, and
+;; those survive a WAL replay and a checkpoint.
+(def- skip-bad-in-txn () -> i64 !io
+  (let* ((bad (text-row 4 (cat "x" (NUL))))
+         (body (lambda ((tx0 st/DbTxn))
+                 (match (st/db-txn-put tx0 1 (text-row 3 "three"))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (let ((tx2 (match (st/db-txn-put tx1 1 bad)
+                                 ((res/Ok x) x)
+                                 ((res/Err _) tx1))))
+                      (match (st/db-txn-put tx2 2 (text-row 5 "five"))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx3) (res/Ok (cons tx3 t)))))))))
+         (out (must (st/db-exec-txn (base-engine) body)))
+         (snap (st/dbengine-snap (at out 0)))
+         (ops (at out 2))
+         (base (base-snap))
+         (frames (must (wal/wal-encode-txn base 1 1 ops)))
+         (hdr (must (wal/wal-header-encode (UUID) 1)))
+         (rec (must (wal/wal-replay base 1 (cat hdr frames))))
+         (replayed (wal/walrecovery-snap rec))
+         (back (ckpt-roundtrip snap)))
+    (+
+      (chk "multi-op txn keeps exactly the two valid ops" (fx= (len ops) 2))
+      (chk "multi-op txn state"
+           (and (equal (body-of snap 1 3) "three") (equal (body-of snap 2 5) "five")
+                (equal (body-of snap 1 4) "<none>")))
+      (chk "multi-op txn WAL replay" (and (equal (body-of replayed 1 3) "three")
+                                          (equal (body-of replayed 2 5) "five")))
+      (chk "multi-op txn checkpoint" (if back (equal (body-of back 1 3) "three") nil)))))
+
+;; SI staging rejects the put and the lease still commits the valid write.
+(def- si-path () -> i64 !io
+  (let* ((pr (st/db-begin-si (base-engine) 0 1000))
+         (tx (cdr pr))
+         (rej (rejects-p (st/db-txn-put tx 1 (text-row 2 (NUL))) "embedded NUL byte"))
+         (tx1 (must (st/db-txn-put tx 1 (text-row 9 "nine"))))
+         (done (must (st/db-commit-si (car pr) tx1 1)))
+         (snap (st/dbengine-snap (car done))))
+    (+
+      (chk "SI put rejects NUL" rej)
+      (chk "SI commit keeps state and checkpoints"
+           (and (equal (body-of snap 1 2) "two") (equal (body-of snap 1 9) "nine")
+                (if (ckpt-roundtrip snap) t nil))))))
+
+;; The exact str boundary of the predicate and encoder.
+(def- str-boundary () -> i64 !io
+  (let ((max-s (big (dbt/DB-MAX-STR-BYTES)))
+        (over (big (fx+ (dbt/DB-MAX-STR-BYTES) 1))))
+    (+
+      (chk "str-err accepts max" (null (dbt/str-err max-s)))
+      (chk "str-err accepts empty" (null (dbt/str-err "")))
+      (chk "str-err rejects max+1" (err-has-p (dbt/str-err over) "range: string exceeds"))
+      (chk "str-err NUL is a constraint"
+           (err-has-p (dbt/str-err (NUL)) "constraint: embedded NUL"))
+      (chk "str-err UTF-8 is a constraint"
+           (err-has-p (dbt/str-err (fill 1 128)) "constraint: invalid UTF-8"))
+      (chk "enc-str accepts max" (match (dbt/enc-str max-s)
+                                   ((res/Ok bs) (fx= (len bs) (fx+ 4 (len max-s))))
+                                   ((res/Err _) nil)))
+      (chk "enc-str rejects max+1"
+           (rejects-p (dbt/enc-str over) "string exceeds max bytes")))))
+
+;; How many offsets 0..24 give the wrong str-err verdict with mid spliced into ASCII there:
+;; valid sequences must be accepted and invalid ones rejected in every lane of the ASCII skip.
+(def- utf8-bad ((mid str) (ok bool) (i i64)) -> i64
+  (if (fx> i 24)
+    0
+    (let ((e (dbt/str-err (cat (big i) mid (big (fx- 24 i))))))
+      (fx+ (if (eq (if e nil t) ok) 0 1) (utf8-bad mid ok (fx+ i 1))))))
+
+(def- utf8-cases () -> i64 !io
+  (let ((two (fill-list (list 195 169)))
+        (three (fill-list (list 226 130 172)))
+        (four (fill-list (list 240 159 152 128)))
+        (surrogate (cat (big 64) (fill-list (list 237 160 128)))))
+    (+
+      (chk "plain ASCII at every offset" (fx= (utf8-bad "" t 0) 0))
+      (chk "2-byte UTF-8 at every offset" (fx= (utf8-bad two t 0) 0))
+      (chk "3-byte UTF-8 at every offset" (fx= (utf8-bad three t 0) 0))
+      (chk "4-byte UTF-8 at every offset" (fx= (utf8-bad four t 0) 0))
+      (chk "lone continuation at every offset" (fx= (utf8-bad (fill 1 128) nil 0) 0))
+      (chk "byte 255 at every offset" (fx= (utf8-bad (fill 1 255) nil 0) 0))
+      (chk "truncated lead at every offset" (fx= (utf8-bad (fill 1 195) nil 0) 0))
+      (chk "surrogate after a long ASCII run"
+           (err-has-p (dbt/str-err surrogate) "invalid UTF-8")))))
+
+;; True when row is accepted by predicate, sizer, encoder and store, and it checkpoints.
+(def- fits-p ((r dbt/DbRow)) -> bool
+  (let ((fresh (must (st/db-create-table (st/db-empty-snap (UUID))
+                       (dbt/make-tableschema 3 "wide" 1 "id"
+                         (list (col "id" 'i64) (col "a" 'f64) (col "b" 'text)) nil 'raft)))))
+    (and (null (dbt/dbrow-err r))
+         (match (dbt/dbrow-encoded-size 1 r)
+           ((res/Ok n) (match (dbt/enc-dbrow 1 r)
+                         ((res/Ok bs) (and (fx= n (len bs)) (fx<= n (dbt/DB-MAX-ROW-BYTES))
+                                           (fx= (wal/wal-put-frame-size 1 r) (fx+ 57 n))))
+                         ((res/Err _) nil)))
+           ((res/Err _) nil))
+         (match (st/db-snap-put fresh 3 r)
+           ((res/Ok s)
+            (match (ckpt-roundtrip s)
+              (nil nil)
+              (back (match (st/db-snap-get back 3 1)
+                      ((res/Ok got) (fx= (len (dbt/dbrow-vals got)) 3))
+                      ((res/Err _) nil)))))
+           ((res/Err _) nil)))))
+
+;; True when row is one byte too large for predicate, sizer, encoder, WAL fast path and store.
+(def- too-big-p ((r dbt/DbRow)) -> bool
+  (let ((part "encoded row exceeds"))
+    (and (err-has-p (dbt/dbrow-err r) part)
+         (rejects-p (dbt/dbrow-encoded-size 1 r) part)
+         (rejects-p (dbt/enc-dbrow 1 r) part)
+         (fx= (wal/wal-put-frame-size 1 r) -1))))
+
+;; Row (pk, real, text of n bytes).
+(def- real-row ((x f64) (n i64)) -> dbt/DbRow
+  (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbReal x) (dbt/DbText (big n)))))
+
+;; Exact row boundaries: 14 header + 9 pk + 5 + text, plus 5 + its text for a real. A short
+;; real makes the allocation-free bound overestimate; a 24-byte one checks it is large enough.
+(def- row-boundary () -> i64 !io
+  (let* ((max-row (dbt/DB-MAX-ROW-BYTES))
+         (n2 (fx- max-row 28))
+         (short-n (fx- max-row 36))
+         (long-x -2.2250738585072014e-308)
+         (long-n (fx- max-row 57))
+         (two (lambda ((n i64)) -> dbt/DbRow (text-row 1 (big n)))))
+    (+
+      (chk "text row at exactly max row bytes is accepted by store and WAL"
+           (match (st/db-snap-put (base-snap) 2 (two n2))
+             ((res/Ok s) (and (if (ckpt-roundtrip s) t nil) (fx= (len (body-of s 2 1)) n2)
+                              (fx= (wal/wal-put-frame-size 1 (two n2)) (fx+ 57 max-row))))
+             ((res/Err _) nil)))
+      (chk "text row one byte over is rejected" (too-big-p (two (fx+ n2 1))))
+      (chk "real row at boundary (bound overestimates)" (fits-p (real-row 1.5 short-n)))
+      (chk "real row one byte over" (too-big-p (real-row 1.5 (fx+ short-n 1))))
+      (chk "24-byte real is 24 bytes" (fx= (len (f64->str long-x)) 24))
+      (chk "24-byte real row at boundary" (fits-p (real-row long-x long-n)))
+      (chk "24-byte real row one byte over" (too-big-p (real-row long-x (fx+ long-n 1)))))))
+
+;; n columns of DbNull.
+(def- nulls ((n i64)) -> (vec dbt/DbVal) (vec-make n (dbt/DbNull)))
+
+;; dbvals-size and dbrow-err on each value kind and the column count.
+(def- predicate-cases () -> i64 !io
+  (let ((size-of (lambda ((v dbt/DbVal)) -> i64 (dbt/dbvals-size (vec v) 0 1 0 -1))))
+    (+
+      (chk "size null" (fx= (size-of (dbt/DbNull)) 1))
+      (chk "size bool" (fx= (size-of (dbt/DbBool t)) 2))
+      (chk "size int" (and (fx= (size-of (dbt/DbInt (dbt/DB-I61-MAX))) 9)
+                           (fx= (size-of (dbt/DbInt (dbt/DB-I61-MIN))) 9)))
+      (chk "size real" (and (fx= (size-of (dbt/DbReal 1.5)) 8)
+                            (fx= (dbt/dbvals-size (vec (dbt/DbReal 1.5)) 0 1 0 32) 37)))
+      (chk "size text" (and (fx= (size-of (dbt/DbText "ab")) 7)
+                            (fx= (size-of (dbt/DbText (NUL))) -1)))
+      (chk "size bytes" (and (fx= (size-of (dbt/DbBytes (NUL))) 6)
+                             (fx= (size-of (dbt/DbBytes (big (dbt/DB-MAX-STR-BYTES))))
+                                  (fx+ 5 (dbt/DB-MAX-STR-BYTES)))
+                             (fx= (size-of (dbt/DbBytes (big (fx+ (dbt/DB-MAX-STR-BYTES) 1))))
+                                  -1)))
+      (chk "dbrow-err 65535 cols" (null (dbt/dbrow-err (dbt/make-dbrow 1 (nulls 65535)))))
+      (chk "dbrow-err 65536 cols"
+           (err-has-p (dbt/dbrow-err (dbt/make-dbrow 1 (nulls 65536))) "column count"))
+      (chk "dbrow-encoded-size reports the first bad value"
+           (rejects-p (dbt/dbrow-encoded-size 1 (row 1 (dbt/DbText (NUL)))) "embedded NUL")))))
+
+;; A two-column, two-index schema whose second column and second index take the given values.
+(def- schema-with ((tid i64) (name str) (ver i64) (pk str) (c str) (ty sym) (ck str)
+                   (ix str) (ixc str)) -> dbt/TableSchema
+  (dbt/make-tableschema tid name ver pk (list (col "id" 'i64) (dbt/make-coldef c ty t ck))
+    (list (dbt/make-indexdef "ok" "id" nil) (dbt/make-indexdef ix ixc nil)) 'raft))
+
+;; True when enc-dbrow at version ver is Ok and part is "", or is an Err containing part.
+(def- enc-is-p ((ver i64) (r dbt/DbRow) (part str)) -> bool
+  (match (dbt/enc-dbrow ver r)
+    ((res/Ok _) (equal part ""))
+    ((res/Err e) (and (not (equal part "")) (s/contains (dbt/db-err-msg e) part)))))
+
+;; The encoder's and WAL fast path's own checks, header ranges and size precedence.
+(def- encoder-cases () -> i64 !io
+  (let* ((one (row 1 (dbt/DbNull)))
+         (wide (dbt/make-dbrow 1 (nulls 65536)))
+         (bad (text-row 1 (NUL)))
+         (fill-n (fx- (dbt/DB-MAX-ROW-BYTES) 28))
+         (full (lambda ((last dbt/DbVal)) -> dbt/DbRow
+                 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText (big fill-n)) last)))))
+    (+
+      (chk "enc-dbrow version bounds"
+           (and (enc-is-p 0 one "") (enc-is-p 4294967295 one "")
+                (enc-is-p -1 one "schema_version") (enc-is-p 4294967296 one "schema_version")))
+      (chk "dbrow-encoded-size version bounds"
+           (and (rejects-p (dbt/dbrow-encoded-size -1 one) "schema_version")
+                (rejects-p (dbt/dbrow-encoded-size 4294967296 one) "schema_version")))
+      (chk "enc-dbrow column count" (enc-is-p 1 wide "column count"))
+      (chk "dbrow-encoded-size column count"
+           (rejects-p (dbt/dbrow-encoded-size 1 wide) "column count"))
+      (chk "enc-dbrow rejects NUL" (enc-is-p 1 bad "embedded NUL"))
+      (chk "WAL fast path rejects NUL" (fx= (wal/wal-put-frame-size 1 bad) -1))
+      (chk "one byte past a full prefix is rejected" (too-big-p (full (dbt/DbNull))))
+      (chk "size error wins over a later bad value"
+           (let* ((vs (vec (dbt/DbInt 1) (dbt/DbText (big fill-n)) (dbt/DbNull)
+                           (dbt/DbText (NUL))))
+                  (over (dbt/make-dbrow 1 vs)))
+             (rejects-p (dbt/dbrow-encoded-size 1 over) "encoded row exceeds"))))))
+
+;; n copies of x.
+(def- (copies a) ((x a) (n i64) (acc (list a))) -> (list a)
+  (if (fx<= n 0) acc (copies x (fx- n 1) (cons x acc))))
+
+;; db-create-table, its txn form and enc-schema agree, and the snapshot stays checkpointable.
+(def- schema-case ((label str) (sc dbt/TableSchema) (part str)) -> i64 !io
+  (let ((snap (base-snap)))
+    (+
+      (chk (cat label " create-table") (rejects-p (st/db-create-table snap sc) part))
+      (chk (cat label " txn-create-table")
+           (rejects-p (st/db-txn-create-table (st/db-txn-begin snap 0 0) sc) part))
+      (chk (cat label " enc-schema") (rejects-p (wal/enc-schema sc) part))
+      (chk (cat label " snapshot checkpoints") (if (ckpt-roundtrip snap) t nil)))))
+
+(def- schema-cases () -> i64 !io
+  (let* ((z (cat "a" (NUL)))
+         (nul "embedded NUL byte")
+         (u32+ 4294967296)
+         (cols (lambda ((n i64)) -> (list dbt/ColDef) (copies (col "c" 'i64) n nil)))
+         (idxs (copies (dbt/make-indexdef "i" "c" nil) 65536 nil))
+         (wide (lambda ((cs (list dbt/ColDef)) (ixs (list dbt/IndexDef))) -> dbt/TableSchema
+                 (dbt/make-tableschema 9 "w" 1 "c" cs ixs 'raft))))
+    (+
+      (schema-case "table name" (schema-with 9 z 1 "id" "c" 'i64 "" "i" "c") nul)
+      (schema-case "pk column" (schema-with 9 "s" 1 z "c" 'i64 "" "i" "c") nul)
+      (schema-case "column name" (schema-with 9 "s" 1 "id" z 'i64 "" "i" "c") nul)
+      (schema-case "column type" (schema-with 9 "s" 1 "id" "c" (sym z) "" "i" "c") nul)
+      (schema-case "column check" (schema-with 9 "s" 1 "id" "c" 'i64 z "i" "c") nul)
+      (schema-case "index name" (schema-with 9 "s" 1 "id" "c" 'i64 "" z "c") nul)
+      (schema-case "index column" (schema-with 9 "s" 1 "id" "c" 'i64 "" "i" z) nul)
+      (schema-case "sync mode"
+                   (dbt/make-tableschema 9 "s" 1 "id" (list (col "id" 'i64)) nil (sym z))
+                   nul)
+      (schema-case "table id low" (schema-with -1 "s" 1 "id" "c" 'i64 "" "i" "c") "table id")
+      (schema-case "table id high" (schema-with u32+ "s" 1 "id" "c" 'i64 "" "i" "c")
+                   "table id")
+      (schema-case "version" (schema-with 9 "s" u32+ "id" "c" 'i64 "" "i" "c")
+                   "schema_version")
+      (schema-case "column count" (wide (cols 65536) nil) "column count")
+      (schema-case "index count" (wide (cols 1) idxs) "index count")
+      (chk "u32 limits are accepted"
+           (match (st/db-create-table (base-snap)
+                    (schema-with 4294967295 "s" 4294967295 "id" "c" 'i64 "" "i" "c"))
+             ((res/Ok s) (if (ckpt-roundtrip s) t nil))
+             ((res/Err _) nil)))
+      (chk "u32 zero is accepted"
+           (null (dbt/schema-err (schema-with 0 "s" 0 "id" "c" 'i64 "" "i" "c"))))
+      (chk "65535 columns are accepted" (null (dbt/schema-err (wide (cols 65535) nil))))
+      (chk "65535 indexes are accepted"
+           (null (dbt/schema-err (wide (cols 1) (cdr idxs))))))))
+
+;; Durable handles: a rejected write leaves the handle usable; checkpoint and reopen recover.
+(def- waldb-path ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((db0 (must (wal/wal-db-create dir (UUID) (wal/WalSyncUnbuffered) 0)))
+         (db1 (must (wal/wal-db-create-table db0 (plain-schema))))
+         (bad (text-row 1 (cat "a" (NUL))))
+         (bad-put (match (wal/wal-db-put-row db1 2 bad nil) ((res/Err _) t) ((res/Ok _) nil)))
+         (bad-sc (schema-with 9 (NUL) 1 "id" "c" 'i64 "" "i" "c"))
+         (bad-tbl (match (wal/wal-db-create-table db1 bad-sc)
+                    ((res/Err _) t)
+                    ((res/Ok _) nil)))
+         (db2 (must (wal/wal-db-put-row db1 2 (text-row 2 "kept") nil)))
+         (db3 (must (wal/wal-db-checkpoint db2)))
+         (db4 (must (wal/wal-db-put-row db3 2 (text-row 3 "tail") nil)))
+         (_ (must (wal/wal-db-close db4)))
+         (re (must (wal/wal-db-open dir (wal/WalSyncUnbuffered) 0)))
+         (snap (wal/waldb-snap re))
+         (_c (must (wal/wal-db-close re))))
+    (+
+      (chk "waldb rejects NUL row and schema" (and bad-put bad-tbl))
+      (chk "waldb checkpoint and reopen" (and (fx= (st/db-snap-count snap 2) 2)
+                                              (equal (body-of snap 2 2) "kept")
+                                              (equal (body-of snap 2 3) "tail"))))))
+
+;; One transaction body putting s under pk in the plain table.
+(def- put-body ((pk i64) (s str))
+    -> (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))
+  (lambda ((tx st/DbTxn))
+    (match (st/db-txn-put tx 2 (text-row pk s))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+
+(def- diskdb-path ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((d0 (must (stor/disk-db-create dir (UUID) (stor/DurableWalBuffered) 0 0)))
+         (d1 (car (must (stor/disk-db-exec-txn d0
+                          (lambda ((tx st/DbTxn))
+                            (match (st/db-txn-create-table tx (plain-schema))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok tx1) (res/Ok (cons tx1 t)))))))))
+         (rej (rejects-p (stor/disk-db-exec-txn d1 (put-body 1 (NUL))) "embedded NUL byte"))
+         (fast-rej (match (stor/disk-db-put-row-fast d1 2 (text-row 1 (NUL)))
+                     ((stor/DiskTxnErr _ _) t)
+                     (_ nil)))
+         (batch-rej (match (stor/disk-db-exec-batch-checked d1
+                             (list (put-body 4 "four") (put-body 5 (NUL))))
+                      ((stor/DiskTxnErr _ e)
+                       (s/contains (dbt/db-err-msg e) "embedded NUL byte"))
+                      (_ nil)))
+         (d2 (car (must (stor/disk-db-exec-txn d1 (put-body 2 "kept")))))
+         (d3 (must (stor/disk-db-checkpoint d2)))
+         (_ (stor/disk-db-close d3))
+         (re (must (stor/disk-db-open dir 0 0)))
+         (snap (stor/diskdb-snap re))
+         (_c (stor/disk-db-close re)))
+    (+
+      (chk "diskdb txn, fast put and batch reject NUL" (and rej fast-rej batch-rej))
+      (chk "diskdb checkpoint and reopen"
+           (and (fx= (st/db-snap-count snap 2) 1) (equal (body-of snap 2 2) "kept"))))))
+
+;; The sentinel-only MVC bulk stage (no per-row TxnPut) validates the stamped row too.
+(def- mvc-noops-path () -> i64 !io
+  (let* ((tx (st/db-txn-begin (base-snap) 0 0))
+         (stage (lambda ((r dbt/DbRow))
+                  (rf/stage-unindexed-auto-puts-opts tx 2 10 (list r) nil))))
+    (+
+      (chk "mvc noops stage rejects NUL"
+           (rejects-p (stage (text-row 0 (NUL))) "embedded NUL byte"))
+      (chk "mvc noops stage rejects NaN/Inf"
+           (rejects-p (stage (row 0 (dbt/DbReal (f64* 1e308 10.0)))) "non-finite float"))
+      (chk "mvc noops stage accepts text"
+           (match (stage (text-row 0 "ok"))
+             ((res/Ok pr) (equal (body-of (st/dbtxn-staging-snap (car pr)) 2 11) "ok"))
+             ((res/Err _) nil))))))
+
+;; The wasm accounts fast paths accept only four-int rows, so they cannot store unchecked text.
+(def- accounts-path () -> i64 !io
+  (let* ((txt (lambda ((pk i64)) -> dbt/DbRow
+                (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt 3) (dbt/DbText (NUL))
+                                        (dbt/DbInt 0)))))
+         (short (dbt/make-dbrow 5 (vec (dbt/DbInt 5) (dbt/DbInt 1))))
+         (long (dbt/make-dbrow 6 (vec (dbt/DbInt 6) (dbt/DbInt 1) (dbt/DbInt 1) (dbt/DbInt 1)
+                                      (dbt/DbInt 1))))
+         (good (acct/account-row 1 10 3))
+         (snap (acct/insert-integer-row (acct/open-accounts) good)))
+    (+
+      (chk "accounts insert rejects text" (null (acct/try-insert-integer-row snap (txt 2))))
+      (chk "accounts insert rejects short row" (null (acct/try-insert-integer-row snap short)))
+      (chk "accounts insert rejects long row" (null (acct/try-insert-integer-row snap long)))
+      (chk "accounts insert accepts ints"
+           (if (acct/try-insert-integer-row snap (acct/account-row 2 20 3)) t nil))
+      (chk "accounts update rejects text" (null (acct/try-update-balance-row snap (txt 1))))
+      (chk "accounts update accepts ints"
+           (if (acct/try-update-balance-row snap (acct/account-row 1 11 3)) t nil))
+      (chk "accounts ordered load rejects text"
+           (null (acct/load-integer-rows (vec good (txt 2)))))
+      (chk "accounts unordered load rejects text"
+           (null (acct/load-integer-rows (vec (acct/account-row 3 1 1) (txt 2))))))))
+
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (+
+                 (bad-text-cases)
+                 (bad-value-cases)
+                 (skip-bad-in-txn)
+                 (si-path)
+                 (str-boundary)
+                 (utf8-cases)
+                 (row-boundary)
+                 (predicate-cases)
+                 (encoder-cases)
+                 (schema-cases)
+                 (sh/with-temp-dir "alndb-bounds-wal"
+                   (lambda ((dir str)) -> i64 (waldb-path dir)))
+                 (sh/with-temp-dir "alndb-bounds-disk"
+                   (lambda ((dir str)) -> i64 (diskdb-path dir)))
+                 (mvc-noops-path)
+                 (accounts-path))))
+    (if (fx= fails 0) (print "value_bounds: all checks passed") (print "value_bounds: FAILED"))
+    fails))

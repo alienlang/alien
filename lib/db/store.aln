@@ -143,9 +143,11 @@
 
   ;; Closed-world non-acyclic worker registering a new table schema in snap (1 copy across all callers).
   (def- db-create-table-impl ((snap DbSnap) (schema dbt/TableSchema)) -> (res/Result DbSnap dbt/DbErr)
-    (let ((tid (dbt/tableschema-id schema)) (tname (dbt/tableschema-name schema)))
+    (let ((tid (dbt/tableschema-id schema)) (tname (dbt/tableschema-name schema))
+          (bad (dbt/schema-err schema)))
       (cond
         ((fx< (len tname) 0) (db-create-table-impl snap schema))
+        (bad (dbt/db-err bad ""))
         ((has (dbsnap-tables snap) tid) (dbt/db-err-conflict (cat "duplicate table id: " (number-to-string tid))))
         ((has (dbsnap-name-to-id snap) tname) (dbt/db-err-conflict (cat "duplicate table name: " tname)))
         (t
@@ -277,28 +279,20 @@
                      (idx2 (hidx-put idx1 (dbt/dbval-key-str nv) pk)))
                 (reindex-diff-loop (cdr icols) old-row new-row (put hmap iname idx2) omap t))))))))
 
-  ;; Validate every column value against strict finite-float invariants without Result allocation.
-  (def- validate-row-vals-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (match (at vs i)
-        ((dbt/DbReal r) (if (dbt/db-f64-finite-p r) (validate-row-vals-p vs (fx+ i 1) n) nil))
-        (_ (validate-row-vals-p vs (fx+ i 1) n)))))
-
-  ;; Shared core of db-snap-put and db-snap-put-direct: validate row arity and finite floats, then (when chk-u60) the
-  ;; u60 range of ntx/nlsn, refuse an insert (never an overwrite) that would push the total row count past a positive
-  ;; max-r, and build the snapshot stamped ntx/nlsn in one allocation while skipping unchanged secondary indexes. The
-  ;; check order matches the generic commit path (db-txn-put validation, then publish-commit u60 and memory checks).
+  ;; Shared core of db-snap-put and db-snap-put-direct: check arity and values, then (chk-u60)
+  ;; ntx/nlsn u60 range and the max-r insert limit, and build the ntx/nlsn snapshot in one
+  ;; allocation, skipping unchanged indexes. Check order: as db-txn-put then publish-commit.
   (def- snap-put-core ((snap DbSnap) (tid i64) (row dbt/DbRow) (ntx i64) (nlsn i64) (max-r i64) (chk-u60 bool))
       -> (res/Result DbSnap dbt/DbErr)
     (let* ((tables (dbsnap-tables snap)) (td (get tables tid)))
       (if (null td)
         (err-no-tbl tid)
         (let* ((vs (dbt/dbrow-vals row)) (ncols (tabledata-ncols td)) (rows (tabledata-rows td))
-               (pk (dbt/dbrow-pk row)) (old-row (get rows pk)) (had-old (not (null old-row))))
+               (pk (dbt/dbrow-pk row)) (old-row (get rows pk)) (had-old (not (null old-row)))
+               (bad (dbt/dbrow-err row)))
           (cond
             ((not (fx= (len vs) ncols)) (err-arity ncols (len vs)))
-            ((not (validate-row-vals-p vs 0 ncols)) (dbt/db-err-constraint "non-finite float rejected on row write"))
+            (bad (dbt/db-err bad ""))
             ((and chk-u60 (not (and (fx>= ntx 0) (fx<= ntx 1152921504606846975) (fx>= nlsn 0) (fx<= nlsn 1152921504606846975))))
              (dbt/db-err-range "tx_id or lsn u60 exhausted"))
             ((and (fx> max-r 0) (not had-old) (fx>= (total-rows-map tables) max-r))
@@ -336,7 +330,7 @@
              (td2 (make-tabledata schema (put (tabledata-rows td) pk row) h1 o1 pk-ord1 csegs1 (tabledata-ncols td) icols)))
         (make-dbsnap (dbsnap-db-uuid snap) ntx nlsn (put tables tid td2) (dbsnap-name-to-id snap)))))
 
-  ;; Insert or replace row by PK in snap, validating row arity & finite floats and skipping unchanged secondary indexes.
+  ;; Insert or replace row by PK in snap, validating arity and values; skips unchanged indexes.
   (def db-snap-put ((snap DbSnap) (tid i64) (row dbt/DbRow)) -> (res/Result DbSnap dbt/DbErr)
     (snap-put-core snap tid row (dbsnap-tx-id snap) (dbsnap-lsn snap) 0 nil))
 
@@ -477,16 +471,16 @@
               (bt/ord-from-permuted-rows rows perm col-pos n))
             (build-ord-interleaved-range (iv-sort vals pks n) 0 n))))))
 
-  ;; Populate !map rows and parallel pks vector in one affine FBIP pass while validating arity, floats, and unique PKs.
+  ;; Fill !map rows and pks in one affine FBIP pass, validating arity, values and unique PKs.
   (def- bulk-fill-rows-loop ((rows (vec dbt/DbRow)) (ncols i64) (i i64) (n i64)
                              (rmap (!map i64 dbt/DbRow)) (pks !i64-vec) (prev-pk i64) (asc bool)) -> (res/Result (tuple (map i64 dbt/DbRow) i64-vec bool) dbt/DbErr)
     (if (fx>= i n)
       (res/Ok (vec rmap pks asc))
       (let* ((row (at rows i)) (vs (dbt/dbrow-vals row)) (pk (dbt/dbrow-pk row))
-             (still-asc (and asc (or (fx= i 0) (fx> pk prev-pk)))))
+             (still-asc (and asc (or (fx= i 0) (fx> pk prev-pk)))) (bad (dbt/dbrow-err row)))
         (cond
           ((not (fx= (len vs) ncols)) (err-arity ncols (len vs)))
-          ((not (validate-row-vals-p vs 0 ncols)) (dbt/db-err-constraint "non-finite float rejected on row write"))
+          (bad (dbt/db-err bad ""))
           ((and (not still-asc) (has rmap pk)) (err-dup-pk pk))
           (t (bulk-fill-rows-loop rows ncols (fx+ i 1) n (put rmap pk row) (i64-vec-set pks i pk) pk still-asc))))))
 
@@ -871,10 +865,11 @@
     -> (res/Result DbTxn dbt/DbErr)
     (if (null batch)
       (res/Ok (finish-overwrites tx td tid rows ops keys))
-      (let* ((row (car batch)) (pk (dbt/dbrow-pk row)) (vs (dbt/dbrow-vals row)) (ncols (tabledata-ncols td)))
+      (let* ((row (car batch)) (pk (dbt/dbrow-pk row)) (vs (dbt/dbrow-vals row))
+             (ncols (tabledata-ncols td)) (bad (dbt/dbrow-err row)))
         (cond
           ((not (fx= (len vs) ncols)) (err-arity ncols (len vs)))
-          ((not (validate-row-vals-p vs 0 ncols)) (dbt/db-err-constraint "non-finite float rejected on row write"))
+          (bad (dbt/db-err bad ""))
           (t
            (let ((next (put rows pk row)))
              (if (fx= (len next) (len rows))
@@ -1295,14 +1290,16 @@
        (let* ((pk (fx+ cur-seq 1)) (row0 (car batch)) (vs0 (dbt/dbrow-vals row0)))
          (cond
            ((not (fx= (len vs0) ncols)) (err-arity ncols (len vs0)))
-           ((not (validate-row-vals-p vs0 0 ncols)) (dbt/db-err-constraint "non-finite float rejected on row write"))
            ((and (not mono) (has rows pk))
             (dbt/db-err-conflict (cat "auto-pk collision: row already exists pk=" (number-to-string pk))))
            (t
             (let* ((pk-val (dbt/DbInt pk)) (r1 (dbt/make-dbrow pk (put vs0 pk-idx pk-val)))
-                   (ok (bt/make-ordkey pk-val pk)))
-              (bulk-unindexed-puts-loop tid ncols pk-idx (cdr batch) pk mono
-                (put rows pk r1) pk-ord (cons (TxnPut tid pk r1) ops) (cons ok keys-rev) (fx+ cnt 1)))))))))
+                   (bad (dbt/dbrow-err r1)) (ok (bt/make-ordkey pk-val pk)))
+              (if bad
+                (dbt/db-err bad "")
+                (bulk-unindexed-puts-loop tid ncols pk-idx (cdr batch) pk mono
+                  (put rows pk r1) pk-ord (cons (TxnPut tid pk r1) ops) (cons ok keys-rev)
+                  (fx+ cnt 1))))))))))
 
   ;; Bulk-stage auto-PK inserts into unindexed table tid, returning (next-tx next-seq allocated-pks) with complete replay ops.
   (def db-txn-stage-unindexed-auto-puts ((tx DbTxn) (tid i64) (cur-seq i64) (batch (list dbt/DbRow)))

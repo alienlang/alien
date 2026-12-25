@@ -611,6 +611,13 @@
     ((fx= (u8-vec-ref u i) (at s i)) (u8-eq-str-loop u s (fx+ i 1) n))
     (t nil)))
 
+;; s with sc installed unchecked as table 1 (db-create-table refuses it) to reach WAL checks.
+(def- force-table ((s st/DbSnap) (sc dbt/TableSchema)) -> st/DbSnap
+  (let ((td (st/make-tabledata sc (map) (map) (map) (bt/ord-empty) (map)
+              (len (dbt/tableschema-cols sc)) nil)))
+    (st/make-dbsnap (st/dbsnap-db-uuid s) (st/dbsnap-tx-id s) (st/dbsnap-lsn s)
+      (put (st/dbsnap-tables s) 1 td) (st/dbsnap-name-to-id s))))
+
 ;; Check single-op WAL bounds (u32 table_id/schema_version), encode-time PUT pk mismatch rejection, and SchemaReg writes.
 (def- test-wal-single-op-bounds ((tbl i64-vec) (sc dbt/TableSchema) (s0 st/DbSnap) (s1 st/DbSnap) (r1 dbt/DbRow) (r2 dbt/DbRow)) -> bool (!io !try)
   (let* ((mm-op (st/TxnPut 1 10 r2))
@@ -624,8 +631,8 @@
          (bad-sc-neg (dbt/make-tableschema 1 "t" -1 "id" (dbt/tableschema-cols sc) nil 'full))
          (bad-sc-big (dbt/make-tableschema 1 "t" 4294967296 "id" (dbt/tableschema-cols sc) nil 'full))
          (bad-sc-tid (dbt/make-tableschema 4294967296 "t" 1 "id" (dbt/tableschema-cols sc) nil 'full))
-         (s-neg (res/result-unwrap-or (st/db-create-table s0 bad-sc-neg) s0))
-         (s-big (res/result-unwrap-or (st/db-create-table s0 bad-sc-big) s0))
+         (s-neg (force-table s0 bad-sc-neg))
+         (s-big (force-table s0 bad-sc-big))
          (sver-rej (and (match (wal/wal-single-op-size s-neg (st/TxnPut 1 10 r1)) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
                         (match (wal/wal-encode-txn-with-table tbl s-neg 1 1 (list (st/TxnPut 1 10 r1))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))
                         (match (wal/wal-encode-txn-u8 tbl s-big 1 1 (list (st/TxnPut 1 10 r1))) ((res/Err (dbt/DbErrRange _)) t) (_ nil))

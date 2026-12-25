@@ -113,12 +113,18 @@
       ((res/Ok next) next)
       ((res/Err _) (error "invalid accounts row"))))
 
+  ;; True for exactly four DbInt values, the one shape the accounts fast paths store unchecked.
+  (def- int-row-p ((vs (vec dbt/DbVal)) (i i64)) -> bool
+    (if (fx< i (len vs))
+      (match (at vs i) ((dbt/DbInt _) (int-row-p vs (fx+ i 1))) (_ nil))
+      (fx= i 4)))
+
   ;; Update both accounts indexes for a new integer row; return nil if an upsert is needed.
   (def try-insert-integer-row ((snap st/DbSnap) (row dbt/DbRow)) -> (? st/DbSnap)
     (let* ((td (get (st/dbsnap-tables snap) 1))
            (rows (st/tabledata-rows td))
            (pk (dbt/dbrow-pk row)))
-      (if (has rows pk) nil
+      (if (or (has rows pk) (not (int-row-p (dbt/dbrow-vals row) 0))) nil
         (match (at (dbt/dbrow-vals row) 1)
           ((dbt/DbInt code)
            (let* ((schema (st/tabledata-schema td))
@@ -141,7 +147,8 @@
            (rows (st/tabledata-rows td))
            (pk (dbt/dbrow-pk row))
            (old (get rows pk)))
-      (if (and old (equal (at (dbt/dbrow-vals old) 1) (at (dbt/dbrow-vals row) 1)))
+      (if (and old (int-row-p (dbt/dbrow-vals row) 0)
+               (equal (at (dbt/dbrow-vals old) 1) (at (dbt/dbrow-vals row) 1)))
         (let* ((schema (st/tabledata-schema td))
                (table (st/make-tabledata schema (put rows pk row)
                         (st/tabledata-hash-idxs td) (st/tabledata-ord-idxs td)
@@ -186,7 +193,7 @@
     (if (fx= i n)
       (finish-unsorted snap rmap pks codes)
       (let* ((row (if buf (decode-row buf i tiers) (at rows i))) (pk (dbt/dbrow-pk row)))
-        (if (or (not (fixnump pk)) (has rmap pk)) nil
+        (if (or (not (fixnump pk)) (has rmap pk) (not (int-row-p (dbt/dbrow-vals row) 0))) nil
           (match (at (dbt/dbrow-vals row) 1)
             ((dbt/DbInt code)
              (if (not (fixnump code)) nil
@@ -245,7 +252,8 @@
       (finish-ordered snap input rmap
         (scatter input (prefix bins 0 end 0) (i64-vec-make n 0) 0 n) n)
       (let* ((row (at input i)) (pk (dbt/dbrow-pk row)))
-        (if (or (not (fixnump pk)) (and (fx> i 0) (fx<= pk prev))) nil
+        (if (or (not (fixnump pk)) (and (fx> i 0) (fx<= pk prev))
+                (not (int-row-p (dbt/dbrow-vals row) 0))) nil
           (match (at (dbt/dbrow-vals row) 1)
             ((dbt/DbInt code)
              (if (or (not (fixnump code)) (fx< code 0) (fx>= code 8192)) nil
