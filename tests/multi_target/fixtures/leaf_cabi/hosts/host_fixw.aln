@@ -1,0 +1,14 @@
+;;; Live Wave 4A-2 regression for low-three-bit masking in the emitted l.fix.word bodies.
+(extern-c pos7 "lf_fast_fw_pos7" ((x i64)) -> i64)
+(extern-c neg1 "lf_fast_fw_neg1" ((x i64)) -> i64)
+(extern-c aligned16 "lf_fast_fw_al16" ((x i64)) -> i64)
+(extern-c var7 "lf_fast_fw_var7" ((x i64)) -> i64)
+
+;; Distinct exit codes identify the positive, negative, aligned and variable input cases.
+(def main () -> i64 (!io !ffi)
+  (cond
+    ((not (= (pos7 0) 0)) 10)
+    ((not (= (neg1 0) 1)) 11)
+    ((not (= (aligned16 0) 1)) 12)
+    ((not (= (var7 0) 0)) 13)
+    (t (print "FIXW_OK") 0)))

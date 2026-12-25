@@ -1,0 +1,32 @@
+;;; Test #12: drive the external SysV assembly canary on both paths of odd_cs.
+(import cabi_host_util :as u)
+
+(extern-c odd-cs "odd_cs" ((a i32) (b i32) (c i32) (d i32)) -> i64)
+(extern-c probe4 "cs_probe4" ((fn c-ptr) (a i64) (b i64) (c i64) (d i64)) -> i64)
+
+;; A result outside this interval forces the slow bailout.
+(def- fits61 (x)
+  (and (>= x -1152921504606846976) (< x 1152921504606846976)))
+
+;; Pinned independent C-oracle golden vectors `(a b c d want)` for odd_cs.
+;; Expected outputs are fixed constants rather than re-derived via pc_odd.aln's fxshl shift schedule.
+(def- odd-case (g)
+  (cond
+    ((equal g "cs_odd_ok") (list 1 2 3 4 4429185024))
+    ((equal g "cs_odd_ovf") (list -1038148470 1051550459 -853684456 -1353011855 -1577477301346500608))
+    (t nil)))
+
+;; Call the hand-written assembly directly from main so GDB can recover its register canaries.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (g (if (fx> (len av) 1) (nth 1 av) ""))
+         (sy (u/cabi-elf-syms (nth 0 av)))
+         (tc (odd-case g)))
+    (u/cabi-chk-eq (u/cabi-init) 0 "init")
+    (u/cabi-chk (not (null tc)) "unknown scenario")
+    (let* ((a (nth 0 tc)) (b (nth 1 tc)) (c (nth 2 tc)) (d (nth 3 tc)) (want (nth 4 tc)))
+      (u/cabi-chk (if (equal g "cs_odd_ovf") (not (fits61 want)) (fits61 want)) "bad scenario range")
+      (u/cabi-chk-eq (probe4 (u/cabi-sym sy "odd_cs") a b c d) want "probed odd_cs")
+      (u/cabi-chk-eq (ffi-read-i32 (u/cabi-sym sy "cs_bad") 0) 0 "SysV registers preserved")
+      (u/cabi-chk-eq (odd-cs a b c d) want "direct odd_cs")
+      (print "SC_OK")
+      0)))
