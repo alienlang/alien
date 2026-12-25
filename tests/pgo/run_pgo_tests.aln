@@ -905,7 +905,7 @@
 ;; T4 (Part 2): AIR-H `+10%` debit budget (seq < 64 & par >= 64) and 1% size-guard stock replay oracles (`R2-N1`/`R2-05`/`R2-N7`).
 (def- pt-run-t4-airh-oracles ((d str) (st any)) -> any (!io !fs !exec !try)
   (let* ((_w1 (write-file (cat d "/airh_seq.aln") (pt-make-airh-fixture 14 200)))
-         (_w2 (write-file (cat d "/airh_par.aln") (pt-make-airh-fixture 64 42)))
+         (_w2 (write-file (cat d "/airh_par.aln") (pt-make-airh-fixture 256 9)))
          (_wp (write-file (cat d "/airh_bud.alnpgo")
                 "alnpgo 1 unit=cycles\nf drv_hi 20\nf hot_hi 20\nf drv_lo 18\nf hot_lo 18\nc drv_hi hot_hi 20\nc drv_lo hot_lo 18\n"))
          (s0 (pt-run-eq st "T4.airh-10pct-debit-budget-seq-lt64"
@@ -1498,13 +1498,13 @@
         (cons (cat "(def pad_" (str i) sig "(if (fx<= x 0) y (fx+ " body-s " (pad_" (str i) " (fx- x 1) (fx+ y 1)))))\n") acc)))))
 
 ;; Build `>= 64`-fn M1 fixture where `drv_hi` exhausts `+10%` room and fallback `drv_lo` (`sfn == orig`) holds foldable AIR-H ops.
-(def- pt-make-m1-fixture ((typed bool) (hot-lo-ops i64)) -> str
+(def- pt-make-m1-fixture ((typed bool) (hot-lo-ops i64) (n-pad i64)) -> str
   (let* ((hi-b (pt-make-irred-let 280))
          (lo-b (pt-make-irred-let hot-lo-ops))
          (pad-b (pt-make-irred-let 42))
          (sig (if typed " ((x i64) (y i64)) -> i64 " " (x y) "))
-         (pads (pt-make-m1-pads 0 64 nil pad-b nil))
-         (sum-pads (pt-make-sum-calls 64 "pad_" "k m")))
+         (pads (pt-make-m1-pads 0 n-pad nil pad-b nil))
+         (sum-pads (pt-make-sum-calls n-pad "pad_" "k m")))
     (cat "(def hot_hi" sig "(if (fx> x 0) " hi-b " (fx+ x y)))\n"
          "(def hot_lo" sig "(if (fx> x 0) " lo-b " (fx- x y)))\n"
          "(def drv_hi" sig "(if (fx<= x 0) y (fx+ (hot_hi x y) (drv_hi (fx- x 1) (fx+ y 1)))))\n"
@@ -1552,6 +1552,11 @@
             (bytes-u64 (fx+ base 128)) (bytes-u64 (fx+ base 136))
             tail))))
 
+;; Predict M4b's target attribute from target-neutral --emit-air-l. Keep the actual dump untouched for exact comparison.
+(def- pt-m1-expect-sysv ((src str) (dst str) (count i64)) -> str
+  (cat "awk '/^  \\(func /{f++} /^    \\(attrs /{if (/ tgt-x64-sysv / || !sub(/ loop-opt\\)$/, \" tgt-x64-sysv loop-opt)\")) exit 1; a++} "
+       "{print} END{if (f != " (str count) " || a != f) exit 1}' " src " > " dst " && "))
+
 ;; Round-3 AIR-H regression oracles: Sol H1 (cold-only caller debit accounting) and Neon/Opus/Sol M1 (seq vs par16 exact parity).
 (def- pt-run-r3-airh-oracles ((d str) (st any)) -> any (!io !fs !exec !try)
   (let* ((_whs (write-file (cat d "/r3_h1_sm.aln") (pt-make-h1-fixture 0)))
@@ -1580,9 +1585,9 @@
                     "grep -q 'call.*c_cold' " d "/r3_hm_m4b.airl && ! grep -q 'call.*c_neut' " d "/r3_hm_m4b.airl && grep -q 'call.*hot_big' " d "/r3_hm_m4b.airl && "
                     "./build/alien -O2 --file " d "/r3_h1_md.aln --bin " d "/r3_hm_st.elf && chmod +x " d "/r3_hm_m4b.elf && "
                     "[ \"$(" d "/r3_hm_st.elf)\" = \"$(" d "/r3_hm_m4b.elf)\" ]") 0))
-         (_wm1t (write-file (cat d "/r3_m1_t.aln") (pt-make-m1-fixture t 280)))
-         (_wm1u (write-file (cat d "/r3_m1_u.aln") (pt-make-m1-fixture nil 280)))
-         (_wm1a (write-file (cat d "/r3_m1_af.aln") (pt-make-m1-fixture nil 360)))
+         (_wm1t (write-file (cat d "/r3_m1_t.aln") (pt-make-m1-fixture t 280 64)))
+         (_wm1u (write-file (cat d "/r3_m1_u.aln") (pt-make-m1-fixture nil 280 64)))
+         (_wm1a (write-file (cat d "/r3_m1_af.aln") (pt-make-m1-fixture nil 360 64)))
          (_wm1p (write-file (cat d "/r3_m1.alnpgo")
                   "alnpgo 1 unit=cycles\nf drv_hi 20\nf hot_hi 20\nf drv_lo 18\nf hot_lo 18\nc drv_hi hot_hi 20\nc drv_lo hot_lo 18\n"))
          (_wm1ap (write-file (cat d "/r3_m1_af.alnpgo")
@@ -1598,7 +1603,8 @@
                     "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1t_par.airh | grep -q '(h\\.fx\\.add bp_3 ' && "
                     "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1t_seq.airl > " d "/r3_s_lo && "
                     "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1t_par.airl > " d "/r3_p_lo && "
-                    "cmp -s " d "/r3_s_lo " d "/r3_p_lo && "
+                    (pt-m1-expect-sysv (cat d "/r3_s_lo") (cat d "/r3_s_lo.x64") 1)
+                    "cmp -s " d "/r3_s_lo.x64 " d "/r3_p_lo && "
                     "./build/alien-ir-verify --image " d "/r3_m1t_par.elf --air-file " d "/r3_m1t_par.d >/dev/null && "
                     "./build/alien -O2 --file " d "/r3_m1_t.aln --bin " d "/r3_m1t_st.elf && chmod +x " d "/r3_m1t_par.elf && "
                     "[ \"$(" d "/r3_m1t_st.elf)\" = \"$(" d "/r3_m1t_par.elf)\" ]") 0)))
@@ -1609,7 +1615,8 @@
            "awk '/^\\(air-module /{m++} m==1{print} m==2{exit}' " d "/r3_m1u_par.d > " d "/r3_m1u_par.airh && "
            "awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2{print}' " d "/r3_m1u_par.d > " d "/r3_m1u_par.airl && "
            "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1u_par.airh | grep -q '(h\\.fx\\.add y v2)' && "
-           "sed '$s/)$//' " d "/r3_m1u_seq.airl | awk '/^  \\(func /{fn=$2} fn{print fn \"\\t\" NR \"\\t\" $0}' | sort -k1,1 -k2,2n | cut -f3- > " d "/r3_u_seq.s && "
+           (pt-m1-expect-sysv (cat d "/r3_m1u_seq.airl") (cat d "/r3_m1u_seq.x64") 69)
+           "sed '$s/)$//' " d "/r3_m1u_seq.x64 | awk '/^  \\(func /{fn=$2} fn{print fn \"\\t\" NR \"\\t\" $0}' | sort -k1,1 -k2,2n | cut -f3- > " d "/r3_u_seq.s && "
            "sed '$s/)$//' " d "/r3_m1u_par.airl | awk '/^  \\(func /{fn=$2} fn{print fn \"\\t\" NR \"\\t\" $0}' | sort -k1,1 -k2,2n | cut -f3- > " d "/r3_u_par.s && "
            "cmp -s " d "/r3_u_seq.s " d "/r3_u_par.s && "
            "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/r3_m1_af.aln"
@@ -1617,6 +1624,21 @@
            "awk '/^\\(air-module /{m++} m==1{print} m==2{exit}' " d "/r3_m1af.d | awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' | grep -q '(h\\.fx\\.add y v2)' && "
            "./build/alien -O2 --file " d "/r3_m1_af.aln --bin " d "/r3_m1af_st.elf && chmod +x " d "/r3_m1af.elf && "
            "[ \"$(" d "/r3_m1af_st.elf)\" = \"$(" d "/r3_m1af.elf)\" ]") 0)))
+
+;; Require exact seq vs M4b AIR-L parity on 513 functions, past the 256-function parallel candidate screening threshold.
+(def- pt-run-r3-m1-par512 ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((_w (write-file (cat d "/r3_m512.aln") (pt-make-m1-fixture nil 280 508)))
+         (by-fn "awk '/^  \\(func /{fn=$2} fn{print fn \"\\t\" NR \"\\t\" $0}' | sort -k1,1 -k2,2n | cut -f3- > "))
+    (pt-run-eq st "R3.m1-seq-vs-par-cands-all513fns-exact-airl"
+      (cat "./build/alien --emit-air-l -O2 --pgo-profile " d "/r3_m1.alnpgo --file " d "/r3_m512.aln --out " d "/r3_m512_seq.airl && "
+           "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/r3_m512.aln"
+           " --args '(\"" d "/r3_m512.elf\" \"" d "/r3_m512.d\" t)' -- --pgo-profile=" d "/r3_m1.alnpgo >/dev/null && "
+           "awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2{print}' " d "/r3_m512.d > " d "/r3_m512_par.airl && "
+           "! grep -q 'call.*hot_hi' " d "/r3_m512_par.airl && "
+           (pt-m1-expect-sysv (cat d "/r3_m512_seq.airl") (cat d "/r3_m512_seq.x64") 513)
+           "sed '$s/)$//' " d "/r3_m512_seq.x64 | " by-fn d "/r3_m512_seq.s && "
+           "sed '$s/)$//' " d "/r3_m512_par.airl | " by-fn d "/r3_m512_par.s && "
+           "cmp -s " d "/r3_m512_seq.s " d "/r3_m512_par.s") 0)))
 
 ;; Round-3 Wasm32 compact gzip (M4), AArch64 MIR top-fn pin (M3), converter M5/M6, CLI M7, and line-3 error L2 oracles.
 (def- pt-run-r3-wasm-a64-cli ((d str) (st any)) -> any (!io !fs !exec !try)
@@ -1967,7 +1989,7 @@
          (s10b (pt-run-t6-conv-strict d s10))
          (s10c (pt-run-t6-bin-symtab d s10b))
          (s11 (pt-run-t6-cli d s10c))
-         (s12 (pt-run-r3-airh-oracles d s11))
+         (s12 (pt-run-r3-m1-par512 d (pt-run-r3-airh-oracles d s11)))
          (s13 (pt-run-r3-wasm-a64-cli d s12))
          (s14 (pt-run-r4-regressions d s13))
          (s15 (pt-run-r5-regressions d s14))

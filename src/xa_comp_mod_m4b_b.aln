@@ -1189,18 +1189,20 @@
 ;; Merge worker candidate-name lists in `rv[i..n)` into one `!map` reusing parent `fmap` pointers.
 (def- xa-air-m4b-inl-collect-cands (rv (i i64) (n i64) fmap (acc !map)) -> !map
   (if (fx>= i n) acc (xa-air-m4b-inl-collect-cands rv (fx+ i 1) n fmap (xa-air-m4b-inl-bind-cands (at rv i) fmap acc))))
+;; Stock and PGO share candidate screening: workers return names, not edits. Rebind to the parent's AIR-H functions.
+(def- xa-air-m4b-inl-build-cands (funcs data-kinds rets-map (n i64) (threshold i64))
+  (if (fx< n threshold)
+    (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))
+    (let* ((k 8) (q (fx/ n k)) (r (fx- n (fx* q k)))
+           (rv (pmap-vec xa-air-m4b-inl-cands-worker (xa-air-m4b-inl-cands-tasks funcs 0 k q r data-kinds rets-map nil))))
+      (xa-air-m4b-inl-collect-cands rv 0 (vec-len rv) (xa-air-l-build-fn-map funcs (map)) (map)))))
 ;; Parallel bit-identical twin of `xa-air-opt-h-inline-local-fns` with optional exact callsite capture (`on-p`).
 (def- xa-air-m4b-inline-local-par-on (funcs data-kinds on-p)
   (let ((n (xa-list-len funcs)))
     (if (fx< n 64)
       (xa-air-opt-h-inline-local-fns-on funcs data-kinds on-p)
       (let* ((rets-map (xa-air-m4b-inl-rets-map funcs (map)))
-             (cand-map (if (fx< n 1024)
-                         (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))
-                         (let* ((k 8) (q (fx/ n k)) (r (fx- n (fx* q k)))
-                                (rv (pmap-vec xa-air-m4b-inl-cands-worker
-                                      (xa-air-m4b-inl-cands-tasks funcs 0 k q r data-kinds rets-map nil))))
-                           (xa-air-m4b-inl-collect-cands rv 0 (vec-len rv) (xa-air-l-build-fn-map funcs (map)) (map))))))
+             (cand-map (xa-air-m4b-inl-build-cands funcs data-kinds rets-map n 1024)))
         (xa-air-m4b-inl-pass-loop-on funcs data-kinds rets-map cand-map (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2) on-p nil)))))
 ;; Worker rewriting one bucket of `(idx . fn)` pairs with `xa-air-m4b-inline-air-one-res-on`, returning only changed entries.
 (def- xa-air-m4b-air-inl-chunk-loop-on (items cands thin cres on-p edits)
