@@ -639,7 +639,7 @@
     (let* ((cli-drv (read-file "tools/xa_cli.aln"))
            (mi (string-find cli-drv "(def xa-cli-main" 0))
            (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
-      (write-file u-src (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
+      (write-file u-src (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "lib/devtools_mods/diag_json.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
@@ -934,7 +934,7 @@
            "(def main () -> i64 0)\n"))
     (let* ((cli-drv (read-file "tools/xa_cli.aln")) (mi (string-find cli-drv "(def xa-cli-main" 0))
            (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
-      (write-file u13 (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
+      (write-file u13 (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "lib/devtools_mods/diag_json.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                            (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
                            (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
                            (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
@@ -1193,7 +1193,7 @@
            (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
       (on-assert (fx= (nth 0 rc) 0) (cat "Layer-1 probe compile failed: " (nth 2 rc)))
       (on-assert (fx= (nth 0 rr) 0) (cat "Layer-1 probe run failed: " (nth 1 rr) " " (nth 2 rr)))
-      (write-file v-src (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
+      (write-file v-src (cat (read-file "lib/devtools/mod_path.aln") "\n" (read-file "lib/devtools_mods/diag_json.aln") "\n" (read-file "tools/common/xa_make_scan.aln") "\n" (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
                              (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"

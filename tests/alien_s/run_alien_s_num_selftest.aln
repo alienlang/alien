@@ -80,6 +80,7 @@
 ;; Return the alien CLI modules in Makefile CLI_MODULES order for isolated compilation.
 (def cli-modules ()
   (list "lib/devtools/mod_path.aln"
+        "lib/devtools_mods/diag_json.aln"
         "tools/common/xa_make_scan.aln"
         "tools/alien_cli/xa_cli_core.aln"
         "tools/alien_cli/xa_cli_freestanding.aln"

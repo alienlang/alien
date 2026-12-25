@@ -1,0 +1,543 @@
+;;; lib/devtools_mods/image_qa.aln -- Pure RGB8/RGBA8 image inspection, bounded crop, contact-sheet stitching,
+;;; blank-frame variance check, and exact / 4x4 anti-aliasing-tolerant perceptual diff.
+;;;
+;;; Strictly pure (`--caps none --strict-types`), no dynamic effects, and strictly bounded to a
+;;; 256 MiB (268,435,456-byte) decoded pixel buffer ceiling on every input and output.
+;;; Only 8-bit RGB (`'rgb`) and RGBA (`'rgba`) colorspaces are accepted (non-RGB colorspaces
+;;; such as `CMYK8` are rejected). Exact per-pixel diffing (`default-diff-opts`) is the default;
+;;; `aa-diff-opts` compares 4x4 block channel averages for subpixel anti-aliasing tolerance.
+
+(module image_qa
+  (import image :as img)
+  (import result :as res)
+  (import sjson :as js)
+  (export max-decoded-bytes
+          check-cap validate-image
+          make-rgb8 make-rgba8 make-solid
+          ImageStats make-imagestats imagestats-p
+          imagestats-width imagestats-height imagestats-channels imagestats-total-bytes
+          imagestats-min-luma imagestats-max-luma imagestats-mean-luma imagestats-luma-variance
+          imagestats-min-alpha imagestats-max-alpha imagestats-is-blank
+          inspect blank-frame-p
+          crop
+          contact-sheet
+          DiffBBox make-diffbbox diffbbox-p
+          diffbbox-has-diff diffbbox-min-x diffbbox-min-y diffbbox-max-x diffbbox-max-y
+          DiffOpts make-diffopts diffopts-p
+          diffopts-aa-tolerant diffopts-channel-threshold diffopts-include-alpha
+          DiffReport make-diffreport diffreport-p
+          diffreport-width diffreport-height diffreport-aa-tolerant
+          diffreport-max-channel-delta diffreport-mean-abs-delta
+          diffreport-changed-pixels diffreport-total-pixels diffreport-changed-pct
+          diffreport-diff-bbox
+          default-diff-opts aa-diff-opts diff
+          stats-to-json diff-report-to-json)
+
+  ;; Decoded buffer inspection summary including BT.601 luma statistics and blank-frame classification.
+  (struct ImageStats
+    (width i64)
+    (height i64)
+    (channels i64)
+    (total-bytes i64)
+    (min-luma i64)
+    (max-luma i64)
+    (mean-luma f64)
+    (luma-variance f64)
+    (min-alpha i64)
+    (max-alpha i64)
+    (is-blank bool))
+
+  ;; Inclusive bounding box of changed pixels (or changed 4x4 blocks in AA-tolerant mode).
+  (struct DiffBBox
+    (has-diff bool)
+    (min-x i64)
+    (min-y i64)
+    (max-x i64)
+    (max-y i64))
+
+  ;; Configuration controlling exact vs 4x4 anti-aliasing-tolerant perceptual image diffing.
+  (struct DiffOpts
+    (aa-tolerant bool)
+    (channel-threshold i64)
+    (include-alpha bool))
+
+  ;; Structured diff summary reporting channel deltas, changed pixel percentage, and changed bbox.
+  (struct DiffReport
+    (width i64)
+    (height i64)
+    (aa-tolerant bool)
+    (max-channel-delta i64)
+    (mean-abs-delta f64)
+    (changed-pixels i64)
+    (total-pixels i64)
+    (changed-pct f64)
+    (diff-bbox DiffBBox))
+
+  ;; Internal accumulator for exact and 4x4 AA-tolerant diff scans.
+  (struct DiffAcc
+    (max-delta i64)
+    (sum-delta i64)
+    (changed i64)
+    (has-diff bool)
+    (min-x i64)
+    (min-y i64)
+    (max-x i64)
+    (max-y i64))
+
+  ;; Internal tile-grid summary gathered before allocating a contact sheet.
+  (struct GridMeta
+    (count i64)
+    (max-w i64)
+    (max-h i64)
+    (has-alpha bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounds, validation, and constructors (strict 256 MiB ceiling)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hard decoded pixel byte ceiling enforced across all inputs and outputs (256 MiB).
+  (def max-decoded-bytes () -> i64
+    268435456)
+
+  ;; Clamp an integer channel value into [0, 255].
+  (def- clamp-u8 ((v i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+  ;; Absolute difference between two fixnum values.
+  (def- abs-diff ((a i64) (b i64)) -> i64
+    (if (fx>= a b) (fx- a b) (fx- b a)))
+
+  ;; Minimum of two fixnums.
+  (def- min-i ((a i64) (b i64)) -> i64
+    (if (fx<= a b) a b))
+
+  ;; Maximum of two fixnums.
+  (def- max-i ((a i64) (b i64)) -> i64
+    (if (fx>= a b) a b))
+
+  ;; Overflow-safe validation of RGB8/RGBA8 dimensions against the 256 MiB decoded buffer cap.
+  (def check-cap ((w i64) (h i64) (ch i64)) -> (res/Result i64 str)
+    (let ((cap (max-decoded-bytes)))
+      (cond
+        ((or (fx<= w 0) (fx<= h 0))
+         (res/Err "image_qa: dimensions must be positive"))
+        ((not (or (fx= ch 3) (fx= ch 4)))
+         (res/Err "image_qa: channels must be 3 (RGB8) or 4 (RGBA8)"))
+        ((fx> w (fx/ cap ch))
+         (res/Err "image_qa: decoded size exceeds 256 MiB cap"))
+        (t
+         (let ((row-b (fx* w ch)))
+           (if (fx> h (fx/ cap row-b))
+             (res/Err "image_qa: decoded size exceeds 256 MiB cap")
+             (res/Ok (fx* h row-b))))))))
+
+  ;; Validate that im is a contiguous 8-bit RGB8 ('rgb) or RGBA8 ('rgba) image within the 256 MiB decoded cap.
+  ;; Rejects non-RGB colorspaces (including CMYK8), non-8-bit depths, and chunked images.
+  (def validate-image ((im img/Image)) -> (res/Result i64 str)
+    (let ((ch (img/image-channels im))
+          (cs (img/image-colorspace im)))
+      (cond
+        ((not (fx= (img/image-depth im) 8))
+         (res/Err "image_qa: only 8-bit depth is supported"))
+        ((img/image-chunked-p im)
+         (res/Err "image_qa: chunked images exceeding 256 MiB are not supported"))
+        ((not (or (and (fx= ch 3) (eq cs 'rgb))
+                  (and (fx= ch 4) (eq cs 'rgba))))
+         (res/Err "image_qa: only RGB8 and RGBA8 colorspaces are supported"))
+        (t
+         (match (check-cap (img/image-width im) (img/image-height im) ch)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tot)
+            (if (not (fx= (u8-vec-len (img/image-bytes im)) tot))
+              (res/Err "image_qa: byte buffer length does not match dimensions")
+              (res/Ok tot))))))))
+
+  ;; Construct a validated RGB8 image within the 256 MiB decoded buffer cap.
+  (def make-rgb8 ((w i64) (h i64) (bytes u8-vec)) -> (res/Result img/Image str)
+    (match (check-cap w h 3)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (img/image-make w h 3 8 bytes))))
+
+  ;; Construct a validated RGBA8 image within the 256 MiB decoded buffer cap.
+  (def make-rgba8 ((w i64) (h i64) (bytes u8-vec)) -> (res/Result img/Image str)
+    (match (check-cap w h 4)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (img/image-make w h 4 8 bytes))))
+
+  ;; Fill an affine u8-vec buffer with repeated RGB8 or RGBA8 pixel bytes in O(N).
+  (def- fill-solid-loop ((buf !u8-vec) (off i64) (tot i64) (ch i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+    (if (fx>= off tot)
+      buf
+      (let* (((b1 !u8-vec) (u8-vec-set buf off r))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) g))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) b)))
+        (if (fx= ch 4)
+          (fill-solid-loop (u8-vec-set b3 (fx+ off 3) a) (fx+ off 4) tot ch r g b a)
+          (fill-solid-loop b3 (fx+ off 3) tot ch r g b a)))))
+
+  ;; Construct a solid-color RGB8 (ch=3) or RGBA8 (ch=4) image after enforcing the 256 MiB cap.
+  (def make-solid ((w i64) (h i64) (ch i64) (r i64) (g i64) (b i64) (a i64)) -> (res/Result img/Image str)
+    (match (check-cap w h ch)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tot)
+       (let ((buf (fill-solid-loop (u8-vec-make tot 0) 0 tot ch
+                                   (clamp-u8 r) (clamp-u8 g) (clamp-u8 b) (clamp-u8 a))))
+         (img/image-make w h ch 8 buf)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Inspection & blank-frame variance check
+  ;; ---------------------------------------------------------------------------
+
+  ;; Integer BT.601 luma in 0..255 from RGB8 samples.
+  (def- rgb-luma ((r i64) (g i64) (b i64)) -> i64
+    (fxshr (fx+ (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx* 29 b)) 128) 8))
+
+  ;; True when finite f64 a <= b (returns nil on NaN).
+  (def- f64-le-p ((a f64) (b f64)) -> bool
+    (or (f64< a b) (f64= a b)))
+
+  ;; Tail-recursive single-pass pixel statistics scan across RGB8/RGBA8 pixel bytes.
+  (def- inspect-loop ((buf u8-vec) (off i64) (tot i64) (ch i64)
+                      (min-l i64) (max-l i64) (sum-l i64) (sum-sq i64)
+                      (min-a i64) (max-a i64) (w i64) (h i64)) -> ImageStats
+    (if (fx>= off tot)
+      (let* ((npix (fx* w h))
+             (nf (f64 npix))
+             (mean (f64/ (f64 sum-l) nf))
+             (raw-var (f64- (f64/ (f64 sum-sq) nf) (f64* mean mean)))
+             (var (if (f64< raw-var 0.0) 0.0 raw-var)))
+        (make-imagestats w h ch tot min-l max-l mean var min-a max-a (f64-le-p var 1.0)))
+      (let* ((r (u8-vec-ref buf off))
+             (g (u8-vec-ref buf (fx+ off 1)))
+             (b (u8-vec-ref buf (fx+ off 2)))
+             (l (rgb-luma r g b))
+             (a (if (fx= ch 4) (u8-vec-ref buf (fx+ off 3)) 255)))
+        (inspect-loop buf (fx+ off ch) tot ch
+                      (min-i min-l l) (max-i max-l l)
+                      (fx+ sum-l l) (fx+ sum-sq (fx* l l))
+                      (min-i min-a a) (max-i max-a a) w h))))
+
+  ;; Inspect an RGB8 or RGBA8 image, returning luma range, mean, variance, alpha range, and blank flag.
+  (def inspect ((im img/Image)) -> (res/Result ImageStats str)
+    (match (validate-image im)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tot)
+       (res/Ok (inspect-loop (img/image-bytes im) 0 tot (img/image-channels im)
+                             255 0 0 0 255 0 (img/image-width im) (img/image-height im))))))
+
+  ;; Return Ok true when the image luma variance is at or below max-variance (blank / flat frame).
+  (def blank-frame-p ((im img/Image) (max-variance f64)) -> (res/Result bool str)
+    (if (not (f64-le-p 0.0 max-variance))
+      (res/Err "image_qa: max-variance must be non-negative")
+      (match (inspect im)
+        ((res/Err e) (res/Err e))
+        ((res/Ok st) (res/Ok (f64-le-p (imagestats-luma-variance st) max-variance))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded crop
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copy h scanline rows from src into affine dst for a bounded crop rectangle.
+  (def- crop-rows-loop ((dst !u8-vec) (src u8-vec) (srow i64) (drow i64) (xoff i64)
+                        (y0 i64) (row i64) (h i64)) -> u8-vec
+    (if (fx>= row h)
+      dst
+      (let ((soff (fx+ (fx* (fx+ y0 row) srow) xoff))
+            (doff (fx* row drow)))
+        (crop-rows-loop (u8-vec-copy dst doff src soff drow) src srow drow xoff y0 (fx+ row 1) h))))
+
+  ;; Extract a strictly bounds-checked rectangular crop from an RGB8 or RGBA8 image.
+  (def crop ((im img/Image) (x i64) (y i64) (w i64) (h i64)) -> (res/Result img/Image str)
+    (match (validate-image im)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let ((iw (img/image-width im))
+             (ih (img/image-height im))
+             (ch (img/image-channels im)))
+         (cond
+           ((or (fx< x 0) (fx< y 0) (fx<= w 0) (fx<= h 0))
+            (res/Err "image_qa: crop coordinates must be non-negative with positive size"))
+           ((or (fx> w (fx- iw x)) (fx> h (fx- ih y)))
+            (res/Err "image_qa: crop rectangle exceeds image bounds"))
+           (t
+            (match (check-cap w h ch)
+              ((res/Err e) (res/Err e))
+              ((res/Ok tot)
+               (let* ((srow (fx* iw ch))
+                      (drow (fx* w ch))
+                      (xoff (fx* x ch))
+                      (out (crop-rows-loop (u8-vec-make tot 0) (img/image-bytes im) srow drow xoff y 0 h)))
+                 (img/image-make w h ch 8 out))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Grid contact-sheet stitching
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate every tile and compute uniform cell dimensions and whether any tile has alpha.
+  (def- scan-tiles-loop ((tiles (list img/Image)) (cnt i64) (mw i64) (mh i64) (ha bool)) -> (res/Result GridMeta str)
+    (if (null tiles)
+      (if (fx= cnt 0)
+        (res/Err "image_qa: contact-sheet requires at least one tile")
+        (res/Ok (make-gridmeta cnt mw mh ha)))
+      (let ((im (car tiles)))
+        (match (validate-image im)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (scan-tiles-loop (cdr tiles) (fx+ cnt 1)
+                            (max-i mw (img/image-width im))
+                            (max-i mh (img/image-height im))
+                            (or ha (fx= (img/image-channels im) 4))))))))
+
+  ;; Copy one RGB8 source row into an RGBA8 destination row with opaque alpha=255.
+  (def- blit-rgb-to-rgba-row ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (px i64)) -> !u8-vec
+    (if (fx<= px 0)
+      dst
+      (let* (((d1 !u8-vec) (u8-vec-set dst doff (u8-vec-ref src soff)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (u8-vec-ref src (fx+ soff 1))))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (u8-vec-ref src (fx+ soff 2))))
+             ((d4 !u8-vec) (u8-vec-set d3 (fx+ doff 3) 255)))
+        (blit-rgb-to-rgba-row d4 (fx+ doff 4) src (fx+ soff 3) (fx- px 1)))))
+
+  ;; Blit all rows of one tile into affine canvas dst at pixel origin (ox, oy).
+  (def- blit-tile-rows ((dst !u8-vec) (drow i64) (dch i64) (src u8-vec) (sw i64) (sh i64) (sch i64)
+                        (ox i64) (oy i64) (row i64)) -> !u8-vec
+    (if (fx>= row sh)
+      dst
+      (let* ((srow (fx* sw sch))
+             (soff (fx* row srow))
+             (doff (fx+ (fx* (fx+ oy row) drow) (fx* ox dch)))
+             ((dnext !u8-vec)
+              (if (fx= sch dch)
+                (u8-vec-copy dst doff src soff srow)
+                (blit-rgb-to-rgba-row dst doff src soff sw))))
+        (blit-tile-rows dnext drow dch src sw sh sch ox oy (fx+ row 1)))))
+
+  ;; Blit all tiles in row-major order into their grid cells on affine canvas dst.
+  (def- blit-tiles-loop ((dst !u8-vec) (drow i64) (dch i64) (tiles (list img/Image))
+                         (idx i64) (cols i64) (cell-w i64) (cell-h i64) (pad i64)) -> u8-vec
+    (if (null tiles)
+      dst
+      (let* ((im (car tiles))
+             (r (fx/ idx cols))
+             (c (fx- idx (fx* r cols)))
+             (ox (fx* c (fx+ cell-w pad)))
+             (oy (fx* r (fx+ cell-h pad)))
+             ((dnext !u8-vec) (blit-tile-rows dst drow dch (img/image-bytes im)
+                                              (img/image-width im) (img/image-height im)
+                                              (img/image-channels im) ox oy 0)))
+        (blit-tiles-loop dnext drow dch (cdr tiles) (fx+ idx 1) cols cell-w cell-h pad))))
+
+  ;; Compute overflow-safe grid extent: n * cell + (n - 1) * pad, or -1 if exceeding max-dim.
+  (def- grid-extent ((n i64) (cell i64) (pad i64) (max-dim i64)) -> i64
+    (if (or (fx<= n 0) (fx<= cell 0) (fx> cell (fx/ max-dim n)))
+      -1
+      (let ((base (fx* n cell))
+            (gutters (fx* (fx- n 1) pad)))
+        (if (fx> gutters (fx- max-dim base)) -1 (fx+ base gutters)))))
+
+  ;; Stitch tiles into a uniform row-major grid contact sheet with gutter pad and RGB background color.
+  (def contact-sheet ((tiles (list img/Image)) (cols i64) (pad i64) (bg-r i64) (bg-g i64) (bg-b i64)) -> (res/Result img/Image str)
+    (cond
+      ((fx<= cols 0) (res/Err "image_qa: cols must be positive"))
+      ((or (fx< pad 0) (fx> pad 1024)) (res/Err "image_qa: pad must be in 0..1024"))
+      (t
+       (match (scan-tiles-loop tiles 0 0 0 nil)
+         ((res/Err e) (res/Err e))
+         ((res/Ok gm)
+          (let* ((cnt (gridmeta-count gm))
+                 (cell-w (gridmeta-max-w gm))
+                 (cell-h (gridmeta-max-h gm))
+                 (ch (if (gridmeta-has-alpha gm) 4 3))
+                 (rows (fx/ (fx+ cnt (fx- cols 1)) cols))
+                 (cap-dim (fx/ (max-decoded-bytes) ch))
+                 (out-w (grid-extent cols cell-w pad cap-dim))
+                 (out-h (grid-extent rows cell-h pad cap-dim)))
+            (if (or (fx<= out-w 0) (fx<= out-h 0))
+              (res/Err "image_qa: contact-sheet exceeds 256 MiB cap")
+              (match (check-cap out-w out-h ch)
+                ((res/Err e) (res/Err e))
+                ((res/Ok tot)
+                 (let* (((bg !u8-vec) (fill-solid-loop (u8-vec-make tot 0) 0 tot ch
+                                                       (clamp-u8 bg-r) (clamp-u8 bg-g) (clamp-u8 bg-b) 255))
+                        (out (blit-tiles-loop bg (fx* out-w ch) ch tiles 0 cols cell-w cell-h pad)))
+                   (img/image-make out-w out-h ch 8 out)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact and 4x4 anti-aliasing-tolerant perceptual diff
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default exact per-pixel RGB diff options (aa-tolerant=nil, channel-threshold=0, include-alpha=nil).
+  (def default-diff-opts () -> DiffOpts
+    (make-diffopts nil 0 nil))
+
+  ;; Convenience constructor for 4x4 block-average AA-tolerant RGB diff with channel threshold.
+  ;; Compares rounded 4x4 block channel means for subpixel AA tolerance; use default-diff-opts for exact pixel checks.
+  (def aa-diff-opts ((threshold i64)) -> DiffOpts
+    (make-diffopts t threshold nil))
+
+  ;; Update DiffAcc when a changed pixel or rectangular block [x0..x1] x [y0..y1] is detected.
+  (def- acc-record-change ((acc DiffAcc) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                           (pmax i64) (dsum i64) (cnt i64) (is-changed bool)) -> DiffAcc
+    (let ((nm (max-i (diffacc-max-delta acc) pmax))
+          (ns (fx+ (diffacc-sum-delta acc) dsum)))
+      (cond
+        ((not is-changed)
+         (make-diffacc nm ns (diffacc-changed acc) (diffacc-has-diff acc)
+                       (diffacc-min-x acc) (diffacc-min-y acc) (diffacc-max-x acc) (diffacc-max-y acc)))
+        ((not (diffacc-has-diff acc))
+         (make-diffacc nm ns (fx+ (diffacc-changed acc) cnt) t x0 y0 x1 y1))
+        (t
+         (make-diffacc nm ns (fx+ (diffacc-changed acc) cnt) t
+                       (min-i (diffacc-min-x acc) x0) (min-i (diffacc-min-y acc) y0)
+                       (max-i (diffacc-max-x acc) x1) (max-i (diffacc-max-y acc) y1))))))
+
+  ;; Exact pixel-by-pixel diff scan across all (x, y) in [0..w) x [0..h).
+  (def- exact-diff-loop ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64)
+                         (inc-a bool) (thresh i64) (x i64) (y i64) (acc DiffAcc)) -> DiffAcc
+    (cond
+      ((fx>= y h) acc)
+      ((fx>= x w) (exact-diff-loop ba bb w h ca cb inc-a thresh 0 (fx+ y 1) acc))
+      (t
+       (let* ((idx (fx+ (fx* y w) x))
+              (oa (fx* idx ca))
+              (ob (fx* idx cb))
+              (dr (abs-diff (u8-vec-ref ba oa) (u8-vec-ref bb ob)))
+              (dg (abs-diff (u8-vec-ref ba (fx+ oa 1)) (u8-vec-ref bb (fx+ ob 1))))
+              (db (abs-diff (u8-vec-ref ba (fx+ oa 2)) (u8-vec-ref bb (fx+ ob 2))))
+              (da (if inc-a
+                    (abs-diff (if (fx= ca 4) (u8-vec-ref ba (fx+ oa 3)) 255)
+                              (if (fx= cb 4) (u8-vec-ref bb (fx+ ob 3)) 255))
+                    0))
+              (pm (max-i (max-i dr dg) (max-i db da)))
+              (ds (fx+ (fx+ dr dg) (fx+ db da)))
+              (acc2 (acc-record-change acc x y x y pm ds 1 (fx> pm thresh))))
+         (exact-diff-loop ba bb w h ca cb inc-a thresh (fx+ x 1) y acc2)))))
+
+  ;; Sum channel c values inside block [x0..x1) x [y0..y1) for one image buffer (alpha defaults to 255 for RGB8).
+  (def- block-chan-sum ((buf u8-vec) (w i64) (ch i64) (c i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64)
+                        (x i64) (y i64) (acc i64)) -> i64
+    (cond
+      ((fx>= y y1) acc)
+      ((fx>= x x1) (block-chan-sum buf w ch c x0 x1 y0 y1 x0 (fx+ y 1) acc))
+      (t
+       (let ((v (if (and (fx= c 3) (fx= ch 3))
+                  255
+                  (u8-vec-ref buf (fx+ (fx* (fx+ (fx* y w) x) ch) c)))))
+         (block-chan-sum buf w ch c x0 x1 y0 y1 (fx+ x 1) y (fx+ acc v))))))
+
+  ;; Rounded integer mean delta between two 4x4 block sums over cnt pixels.
+  (def- block-mean-delta ((sa i64) (sb i64) (cnt i64)) -> i64
+    (let ((ma (fx/ (fx+ (fxshl sa 1) cnt) (fxshl cnt 1)))
+          (mb (fx/ (fx+ (fxshl sb 1) cnt) (fxshl cnt 1))))
+      (abs-diff ma mb)))
+
+  ;; 4x4 anti-aliasing-tolerant block diff loop across all 4x4 tiles covering [0..w) x [0..h).
+  (def- aa-diff-loop ((ba u8-vec) (bb u8-vec) (w i64) (h i64) (ca i64) (cb i64)
+                      (inc-a bool) (thresh i64) (x0 i64) (y0 i64) (acc DiffAcc)) -> DiffAcc
+    (cond
+      ((fx>= y0 h) acc)
+      ((fx>= x0 w) (aa-diff-loop ba bb w h ca cb inc-a thresh 0 (fx+ y0 4) acc))
+      (t
+       (let* ((x1 (min-i (fx+ x0 4) w))
+              (y1 (min-i (fx+ y0 4) h))
+              (cnt (fx* (fx- x1 x0) (fx- y1 y0)))
+              (dr (block-mean-delta (block-chan-sum ba w ca 0 x0 x1 y0 y1 x0 y0 0)
+                                    (block-chan-sum bb w cb 0 x0 x1 y0 y1 x0 y0 0) cnt))
+              (dg (block-mean-delta (block-chan-sum ba w ca 1 x0 x1 y0 y1 x0 y0 0)
+                                    (block-chan-sum bb w cb 1 x0 x1 y0 y1 x0 y0 0) cnt))
+              (db (block-mean-delta (block-chan-sum ba w ca 2 x0 x1 y0 y1 x0 y0 0)
+                                    (block-chan-sum bb w cb 2 x0 x1 y0 y1 x0 y0 0) cnt))
+              (da (if inc-a
+                    (block-mean-delta (block-chan-sum ba w ca 3 x0 x1 y0 y1 x0 y0 0)
+                                      (block-chan-sum bb w cb 3 x0 x1 y0 y1 x0 y0 0) cnt)
+                    0))
+              (bm (max-i (max-i dr dg) (max-i db da)))
+              (dsum (fx* cnt (fx+ (fx+ dr dg) (fx+ db da))))
+              (acc2 (acc-record-change acc x0 y0 (fx- x1 1) (fx- y1 1) bm dsum cnt (fx> bm thresh))))
+         (aa-diff-loop ba bb w h ca cb inc-a thresh (fx+ x0 4) y0 acc2)))))
+
+  ;; Convert a completed DiffAcc into a public DiffReport.
+  (def- finish-diff-report ((w i64) (h i64) (aa bool) (cmp-ch i64) (acc DiffAcc)) -> DiffReport
+    (let* ((tot (fx* w h))
+           (chg (diffacc-changed acc))
+           (mean (f64/ (f64 (diffacc-sum-delta acc)) (f64 (fx* tot cmp-ch))))
+           (pct (f64/ (f64* (f64 chg) 100.0) (f64 tot)))
+           (bbox (if (diffacc-has-diff acc)
+                   (make-diffbbox t (diffacc-min-x acc) (diffacc-min-y acc) (diffacc-max-x acc) (diffacc-max-y acc))
+                   (make-diffbbox nil 0 0 0 0))))
+      (make-diffreport w h aa (diffacc-max-delta acc) mean chg tot pct bbox)))
+
+  ;; Compare two same-sized RGB8/RGBA8 images using exact or 4x4 AA-tolerant perceptual diffing.
+  (def diff ((a img/Image) (b img/Image) (opts DiffOpts)) -> (res/Result DiffReport str)
+    (match (validate-image a)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (validate-image b)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (let ((w (img/image-width a))
+                (h (img/image-height a))
+                (thresh (diffopts-channel-threshold opts))
+                (aa (diffopts-aa-tolerant opts))
+                (inc-a (diffopts-include-alpha opts)))
+            (cond
+              ((or (not (fx= w (img/image-width b))) (not (fx= h (img/image-height b))))
+               (res/Err "image_qa: diff requires images with identical dimensions"))
+              ((or (fx< thresh 0) (fx> thresh 255))
+               (res/Err "image_qa: channel-threshold must be in 0..255"))
+              (t
+               (let* ((init (make-diffacc 0 0 0 nil 0 0 0 0))
+                      (cmp-ch (if inc-a 4 3))
+                      (acc (if aa
+                             (aa-diff-loop (img/image-bytes a) (img/image-bytes b) w h
+                                           (img/image-channels a) (img/image-channels b)
+                                           inc-a thresh 0 0 init)
+                             (exact-diff-loop (img/image-bytes a) (img/image-bytes b) w h
+                                              (img/image-channels a) (img/image-channels b)
+                                              inc-a thresh 0 0 init))))
+                 (res/Ok (finish-diff-report w h aa cmp-ch acc)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 8259 JSON serialization helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode an ImageStats record as a compact JSON object.
+  (def stats-to-json ((st ImageStats)) -> str
+    (bytes-concat
+      (list "{\"width\":" (str (imagestats-width st))
+            ",\"height\":" (str (imagestats-height st))
+            ",\"channels\":" (str (imagestats-channels st))
+            ",\"total_bytes\":" (str (imagestats-total-bytes st))
+            ",\"min_luma\":" (str (imagestats-min-luma st))
+            ",\"max_luma\":" (str (imagestats-max-luma st))
+            ",\"mean_luma\":" (js/encode (imagestats-mean-luma st))
+            ",\"luma_variance\":" (js/encode (imagestats-luma-variance st))
+            ",\"min_alpha\":" (str (imagestats-min-alpha st))
+            ",\"max_alpha\":" (str (imagestats-max-alpha st))
+            ",\"is_blank\":" (if (imagestats-is-blank st) "true" "false")
+            "}")))
+
+  ;; Encode a DiffBBox as a JSON object or JSON null when no differences were found.
+  (def- bbox-to-json ((b DiffBBox)) -> str
+    (if (not (diffbbox-has-diff b))
+      "null"
+      (bytes-concat
+        (list "{\"min_x\":" (str (diffbbox-min-x b))
+              ",\"min_y\":" (str (diffbbox-min-y b))
+              ",\"max_x\":" (str (diffbbox-max-x b))
+              ",\"max_y\":" (str (diffbbox-max-y b))
+              "}"))))
+
+  ;; Encode a DiffReport record as a compact RFC 8259 JSON object.
+  (def diff-report-to-json ((r DiffReport)) -> str
+    (bytes-concat
+      (list "{\"width\":" (str (diffreport-width r))
+            ",\"height\":" (str (diffreport-height r))
+            ",\"aa_tolerant\":" (if (diffreport-aa-tolerant r) "true" "false")
+            ",\"max_channel_delta\":" (str (diffreport-max-channel-delta r))
+            ",\"mean_abs_delta\":" (js/encode (diffreport-mean-abs-delta r))
+            ",\"changed_pixels\":" (str (diffreport-changed-pixels r))
+            ",\"total_pixels\":" (str (diffreport-total-pixels r))
+            ",\"changed_pct\":" (js/encode (diffreport-changed-pct r))
+            ",\"diff_bbox\":" (bbox-to-json (diffreport-diff-bbox r))
+            "}"))))

@@ -1,0 +1,267 @@
+#!/usr/bin/env alien-run
+;;; tests/test_image_qa.aln -- Pure unit and property tests for lib/devtools_mods/image_qa.aln.
+
+(import image :as img)
+(import image_qa :as qa)
+(import result :as res)
+(import sjson :as js)
+
+;; Fail loudly when boolean condition cond-val is false.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (" name ")"))))
+
+;; Fail loudly when two values are not structurally equal.
+(def- (assert-eq a b) ((name str) (want a) (got b)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "ASSERTION FAILED (" name "): want=" (format-sexp want) " got=" (format-sexp got)))))
+
+;; Assert two f64 numbers agree within epsilon eps.
+(def- assert-f64-near ((name str) (want f64) (got f64) (eps f64)) -> bool
+  (let ((d (f64- want got)))
+    (if (and (f64< d eps) (f64< (f64- 0.0 d) eps))
+      t
+      (error (cat "ASSERTION FAILED (" name "): want=" (js/encode want) " got=" (js/encode got))))))
+
+;; Unwrap res/Ok Image or abort with label.
+(def- ok-img ((label str) (r (res/Result img/Image str))) -> img/Image
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "ASSERTION FAILED (" label "): expected Ok Image, got Err: " e)))))
+
+;; Unwrap res/Ok ImageStats or abort with label.
+(def- ok-stats ((label str) (r (res/Result qa/ImageStats str))) -> qa/ImageStats
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "ASSERTION FAILED (" label "): expected Ok ImageStats, got Err: " e)))))
+
+;; Unwrap res/Ok DiffReport or abort with label.
+(def- ok-diff ((label str) (r (res/Result qa/DiffReport str))) -> qa/DiffReport
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "ASSERTION FAILED (" label "): expected Ok DiffReport, got Err: " e)))))
+
+;; Assert a Result is Err whose message contains needle.
+(def- (expect-err a) ((label str) (r (res/Result a str)) (needle str)) -> bool
+  (match r
+    ((res/Ok _) (error (cat "ASSERTION FAILED (" label "): expected Err, got Ok")))
+    ((res/Err e)
+     (assert-true (cat label ": err contains '" needle "', got '" e "'")
+                  (fx>= (string-find e needle 0) 0)))))
+
+;; Write one RGB8 or RGBA8 pixel at (x, y) into an affine buffer of width w and channels ch.
+(def- set-px ((buf !u8-vec) (w i64) (ch i64) (x i64) (y i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+  (let* ((off (fx* (fx+ (fx* y w) x) ch))
+         ((b1 !u8-vec) (u8-vec-set buf off r))
+         ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) g))
+         ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) b)))
+    (if (fx= ch 4) (u8-vec-set b3 (fx+ off 3) a) b3)))
+
+;; Fill a rectangular region [x0..x1) x [y0..y1) with constant pixel (r, g, b, a).
+(def- fill-rect-loop ((buf !u8-vec) (w i64) (ch i64) (x0 i64) (x1 i64) (y0 i64) (y1 i64)
+                      (x i64) (y i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+  (cond
+    ((fx>= y y1) buf)
+    ((fx>= x x1) (fill-rect-loop buf w ch x0 x1 y0 y1 x0 (fx+ y 1) r g b a))
+    (t (fill-rect-loop (set-px buf w ch x y r g b a) w ch x0 x1 y0 y1 (fx+ x 1) y r g b a))))
+
+;; Build an 8x8 RGB8 gradient-like test image with distinct colors in each quadrant.
+(def- make-quadrant-rgb8 () -> img/Image
+  (let* (((b0 !u8-vec) (u8-vec-make (fx* 8 (fx* 8 3)) 0))
+         ((b1 !u8-vec) (fill-rect-loop b0 8 3 0 4 0 4 0 0 200 10 20 255))
+         ((b2 !u8-vec) (fill-rect-loop b1 8 3 4 8 0 4 4 0 10 210 30 255))
+         ((b3 !u8-vec) (fill-rect-loop b2 8 3 0 4 4 8 0 4 20 30 220 255))
+         ((b4 !u8-vec) (fill-rect-loop b3 8 3 4 8 4 8 4 4 240 240 240 255)))
+    (ok-img "quadrant rgb8" (qa/make-rgb8 8 8 b4))))
+
+;; Build a 4x4 RGBA8 image with varying alpha values across top and bottom halves.
+(def- make-half-alpha-rgba8 () -> img/Image
+  (let* (((b0 !u8-vec) (u8-vec-make (fx* 4 (fx* 4 4)) 0))
+         ((b1 !u8-vec) (fill-rect-loop b0 4 4 0 4 0 2 0 0 10 20 30 64))
+         ((b2 !u8-vec) (fill-rect-loop b1 4 4 0 4 2 4 0 2 220 230 240 192)))
+    (ok-img "half-alpha rgba8" (qa/make-rgba8 4 4 b2))))
+
+;; Test RGB8/RGBA8 inspection, blank-frame variance check, and JSON stats output.
+(def- test-inspect-and-blank () -> bool
+  (let* ((solid (ok-img "solid" (qa/make-solid 8 8 3 100 100 100 255)))
+         (st-s (ok-stats "inspect solid" (qa/inspect solid)))
+         (_1 (assert-eq "solid w" 8 (qa/imagestats-width st-s)))
+         (_2 (assert-eq "solid h" 8 (qa/imagestats-height st-s)))
+         (_3 (assert-eq "solid ch" 3 (qa/imagestats-channels st-s)))
+         (_4 (assert-eq "solid min-luma" 100 (qa/imagestats-min-luma st-s)))
+         (_5 (assert-eq "solid max-luma" 100 (qa/imagestats-max-luma st-s)))
+         (_6 (assert-f64-near "solid variance" 0.0 (qa/imagestats-luma-variance st-s) 0.0001))
+         (_7 (assert-eq "solid is-blank" t (qa/imagestats-is-blank st-s)))
+         (_8 (assert-eq "solid blank-frame-p" (res/Ok t) (qa/blank-frame-p solid 0.5)))
+         ;; High-contrast RGBA8 frame is NOT blank and reports exact alpha bounds.
+         (ha (make-half-alpha-rgba8))
+         (st-h (ok-stats "inspect rgba" (qa/inspect ha)))
+         (_9 (assert-eq "rgba min-alpha" 64 (qa/imagestats-min-alpha st-h)))
+         (_10 (assert-eq "rgba max-alpha" 192 (qa/imagestats-max-alpha st-h)))
+         (_11 (assert-eq "rgba not blank" nil (qa/imagestats-is-blank st-h)))
+         (_12 (assert-eq "rgba blank-frame-p false" (res/Ok nil) (qa/blank-frame-p ha 10.0)))
+         (_13 (expect-err "negative max-variance" (qa/blank-frame-p ha -1.0) "non-negative"))
+         ;; Verify stats-to-json produces valid RFC 8259 JSON.
+         (js-s (js/decode (qa/stats-to-json st-h)))
+         (_14 (assert-true "stats-to-json valid" (eq (car js-s) 'ok)))
+         (_15 (assert-eq "stats json channels" 4 (js/jget-int (cdr js-s) "channels" -1)))
+         (_16 (assert-eq "stats json is_blank" nil (js/jget-bool (cdr js-s) "is_blank" t))))
+    t))
+
+;; Test bounded crop on RGB8 and RGBA8 plus strict out-of-bounds refusals.
+(def- test-crop () -> bool
+  (let* ((q (make-quadrant-rgb8))
+         ;; Top-right quadrant [4..8) x [0..4) is (10, 210, 30).
+         (c1 (ok-img "crop rgb8" (qa/crop q 4 0 4 4)))
+         (_1 (assert-eq "crop rgb8 w" 4 (img/image-width c1)))
+         (_2 (assert-eq "crop rgb8 h" 4 (img/image-height c1)))
+         (_3 (assert-eq "crop rgb8 r" 10 (img/image-sample-at c1 2 2 0)))
+         (_4 (assert-eq "crop rgb8 g" 210 (img/image-sample-at c1 2 2 1)))
+         (_5 (assert-eq "crop rgb8 b" 30 (img/image-sample-at c1 2 2 2)))
+         ;; Bottom half of RGBA8 image has alpha=192.
+         (ha (make-half-alpha-rgba8))
+         (c2 (ok-img "crop rgba8" (qa/crop ha 1 2 2 2)))
+         (_6 (assert-eq "crop rgba8 r" 220 (img/image-sample-at c2 0 0 0)))
+         (_7 (assert-eq "crop rgba8 a" 192 (img/image-sample-at c2 0 0 3)))
+         ;; Out-of-bounds and invalid dimensions rejected.
+         (_8 (expect-err "crop negative x" (qa/crop q -1 0 2 2) "non-negative"))
+         (_9 (expect-err "crop zero w" (qa/crop q 0 0 0 2) "positive"))
+         (_10 (expect-err "crop exceeds width" (qa/crop q 6 0 4 4) "exceeds"))
+         (_11 (expect-err "crop exceeds height" (qa/crop q 0 7 4 2) "exceeds")))
+    t))
+
+;; Test grid contact-sheet stitching for uniform RGB8 tiles and mixed RGB8/RGBA8 tiles.
+(def- test-contact-sheet () -> bool
+  (let* ((t1 (ok-img "t1" (qa/make-solid 4 4 3 255 0 0 255)))
+         (t2 (ok-img "t2" (qa/make-solid 4 4 3 0 255 0 255)))
+         (t3 (ok-img "t3" (qa/make-solid 4 4 3 0 0 255 255)))
+         (t4 (ok-img "t4" (qa/make-solid 4 4 3 255 255 0 255)))
+         ;; 2x2 grid of 4x4 with pad=2 -> width=10, height=10, RGB8.
+         (cs (ok-img "sheet rgb8" (qa/contact-sheet (list t1 t2 t3 t4) 2 2 30 40 50)))
+         (_1 (assert-eq "sheet w" 10 (img/image-width cs)))
+         (_2 (assert-eq "sheet h" 10 (img/image-height cs)))
+         (_3 (assert-eq "sheet ch" 3 (img/image-channels cs)))
+         ;; Cell (0,0) red, gutter x=4 bg=(30,40,50), cell (1,0) green at x=6, cell (1,1) yellow at (6,6).
+         (_4 (assert-eq "sheet c00 r" 255 (img/image-sample-at cs 1 1 0)))
+         (_5 (assert-eq "sheet gutter g" 40 (img/image-sample-at cs 4 1 1)))
+         (_6 (assert-eq "sheet c10 g" 255 (img/image-sample-at cs 6 1 1)))
+         (_7 (assert-eq "sheet c11 r" 255 (img/image-sample-at cs 7 7 0)))
+         (_8 (assert-eq "sheet c11 g" 255 (img/image-sample-at cs 7 7 1)))
+         ;; Mixed RGB8 + RGBA8 promotes output to RGBA8 with RGB8 alpha=255.
+         (ta (ok-img "ta" (qa/make-solid 4 4 4 10 20 30 128)))
+         (cs2 (ok-img "sheet mixed" (qa/contact-sheet (list t1 ta) 2 0 0 0 0)))
+         (_9 (assert-eq "mixed ch" 4 (img/image-channels cs2)))
+         (_10 (assert-eq "mixed rgb tile alpha=255" 255 (img/image-sample-at cs2 0 0 3)))
+         (_11 (assert-eq "mixed rgba tile alpha=128" 128 (img/image-sample-at cs2 4 0 3)))
+         ;; Invalid inputs rejected.
+         (_12 (expect-err "sheet empty" (qa/contact-sheet nil 2 0 0 0 0) "at least one"))
+         (_13 (expect-err "sheet bad cols" (qa/contact-sheet (list t1) 0 0 0 0 0) "cols")))
+    t))
+
+;; Test exact diff and 4x4 AA-tolerant perceptual diff (ignoring intra-block AA shift while catching real edits).
+(def- test-exact-and-aa-diff () -> bool
+  (let* ((base (ok-img "base" (qa/make-solid 8 8 3 100 100 100 255)))
+         ;; Identical images: 0 delta, 0 changed, no bbox.
+         (d0 (ok-diff "identical" (qa/diff base base (qa/default-diff-opts))))
+         (_1 (assert-eq "ident max" 0 (qa/diffreport-max-channel-delta d0)))
+         (_2 (assert-eq "ident chg" 0 (qa/diffreport-changed-pixels d0)))
+         (_3 (assert-eq "ident bbox" nil (qa/diffbbox-has-diff (qa/diffreport-diff-bbox d0))))
+         ;; Build two 8x8 images whose top-left 4x4 block has an energy-preserving subpixel AA edge shift:
+         ;; A has col 1 = 0, col 2 = 255; B has col 1 = 64, col 2 = 191 (same 4x4 sum!).
+         ((ab0 !u8-vec) (u8-vec-make (fx* 8 (fx* 8 3)) 0))
+         ((ab1 !u8-vec) (fill-rect-loop ab0 8 3 0 8 0 8 0 0 100 100 100 255))
+         ((ab2 !u8-vec) (fill-rect-loop ab1 8 3 1 2 0 4 1 0 0 0 0 255))
+         ((ab3 !u8-vec) (fill-rect-loop ab2 8 3 2 3 0 4 2 0 255 255 255 255))
+         (im-a (ok-img "aa-a" (qa/make-rgb8 8 8 ab3)))
+         ((bb0 !u8-vec) (u8-vec-make (fx* 8 (fx* 8 3)) 0))
+         ((bb1 !u8-vec) (fill-rect-loop bb0 8 3 0 8 0 8 0 0 100 100 100 255))
+         ((bb2 !u8-vec) (fill-rect-loop bb1 8 3 1 2 0 4 1 0 64 64 64 255))
+         ((bb3 !u8-vec) (fill-rect-loop bb2 8 3 2 3 0 4 2 0 191 191 191 255))
+         (im-b (ok-img "aa-b" (qa/make-rgb8 8 8 bb3)))
+         ;; Exact diff flags the 8 shifted edge pixels with max_channel_delta=64 and bbox (1,0)-(2,3).
+         (dex (ok-diff "exact aa" (qa/diff im-a im-b (qa/default-diff-opts))))
+         (_4 (assert-eq "exact max" 64 (qa/diffreport-max-channel-delta dex)))
+         (_5 (assert-eq "exact changed" 8 (qa/diffreport-changed-pixels dex)))
+         (_6 (assert-f64-near "exact pct" 12.5 (qa/diffreport-changed-pct dex) 0.001))
+         (bex (qa/diffreport-diff-bbox dex))
+         (_7 (assert-eq "exact bbox has-diff" t (qa/diffbbox-has-diff bex)))
+         (_8 (assert-eq "exact bbox min-x" 1 (qa/diffbbox-min-x bex)))
+         (_9 (assert-eq "exact bbox max-x" 2 (qa/diffbbox-max-x bex)))
+         (_10 (assert-eq "exact bbox max-y" 3 (qa/diffbbox-max-y bex)))
+         ;; 4x4 AA-tolerant diff sees identical 4x4 block means -> 0 delta, 0 changed!
+         (daa (ok-diff "aa tolerant" (qa/diff im-a im-b (qa/aa-diff-opts 4))))
+         (_11 (assert-eq "aa max" 0 (qa/diffreport-max-channel-delta daa)))
+         (_12 (assert-eq "aa changed" 0 (qa/diffreport-changed-pixels daa)))
+         (_13 (assert-eq "aa no bbox" nil (qa/diffbbox-has-diff (qa/diffreport-diff-bbox daa))))
+         ;; Real visual regression in bottom-right 4x4 block [4..8) x [4..8): R channel +120.
+         ((cb0 !u8-vec) (u8-vec-make (fx* 8 (fx* 8 3)) 0))
+         ((cb1 !u8-vec) (fill-rect-loop cb0 8 3 0 8 0 8 0 0 100 100 100 255))
+         ((cb2 !u8-vec) (fill-rect-loop cb1 8 3 4 8 4 8 4 4 220 100 100 255))
+         (im-reg (ok-img "reg" (qa/make-rgb8 8 8 cb2)))
+         (dreg (ok-diff "aa regression" (qa/diff base im-reg (qa/aa-diff-opts 4))))
+         (_14 (assert-eq "reg max" 120 (qa/diffreport-max-channel-delta dreg)))
+         (_15 (assert-eq "reg changed" 16 (qa/diffreport-changed-pixels dreg)))
+         (_16 (assert-f64-near "reg pct" 25.0 (qa/diffreport-changed-pct dreg) 0.001))
+         (breg (qa/diffreport-diff-bbox dreg))
+         (_17 (assert-eq "reg bbox min-x" 4 (qa/diffbbox-min-x breg)))
+         (_18 (assert-eq "reg bbox min-y" 4 (qa/diffbbox-min-y breg)))
+         (_19 (assert-eq "reg bbox max-x" 7 (qa/diffbbox-max-x breg)))
+         (_20 (assert-eq "reg bbox max-y" 7 (qa/diffbbox-max-y breg)))
+         ;; Verify JSON serialization schema (max_channel_delta, mean_abs_delta, changed_pct, diff_bbox).
+         (dj (js/decode (qa/diff-report-to-json dreg)))
+         (_21 (assert-true "diff json valid" (eq (car dj) 'ok)))
+         (_22 (assert-eq "diff json max_channel_delta" 120 (js/jget-int (cdr dj) "max_channel_delta" -1)))
+         (_23 (assert-eq "diff json aa_tolerant" t (js/jget-bool (cdr dj) "aa_tolerant" nil)))
+         ;; Alpha-sensitive diff on RGBA8.
+         (ra1 (ok-img "ra1" (qa/make-solid 4 4 4 50 60 70 255)))
+         (ra2 (ok-img "ra2" (qa/make-solid 4 4 4 50 60 70 100)))
+         (da-off (ok-diff "alpha ignored" (qa/diff ra1 ra2 (qa/make-diffopts nil 0 nil))))
+         (da-on (ok-diff "alpha included" (qa/diff ra1 ra2 (qa/make-diffopts nil 0 t))))
+         (_24 (assert-eq "alpha ignored max=0" 0 (qa/diffreport-max-channel-delta da-off)))
+         (_25 (assert-eq "alpha included max=155" 155 (qa/diffreport-max-channel-delta da-on)))
+         ;; Dimension mismatch error.
+         (_26 (expect-err "diff dim mismatch" (qa/diff base ra1 (qa/default-diff-opts)) "identical dimensions")))
+    t))
+
+;; Test strict 256 MiB decoded buffer cap refusals (without allocating oversize buffers).
+(def- test-oversize-cap () -> bool
+  (let* ((_1 (expect-err "cap 9000x9000 RGBA8 (>256 MiB)" (qa/check-cap 9000 9000 4) "256 MiB"))
+         (_2 (expect-err "cap 10000x10000 RGB8 (>256 MiB)" (qa/check-cap 10000 10000 3) "256 MiB"))
+         (_3 (expect-err "make-solid oversize" (qa/make-solid 16384 16384 4 0 0 0 255) "256 MiB"))
+         (_4 (expect-err "cap invalid channels" (qa/check-cap 8 8 1) "RGB8"))
+         (_5 (expect-err "cap zero dim" (qa/check-cap 0 8 3) "positive"))
+         ;; Exact 256 MiB boundary succeeds in check-cap (8192 * 8192 * 4 = 268435456).
+         (_6 (assert-eq "exact 256 MiB allowed" (res/Ok 268435456) (qa/check-cap 8192 8192 4)))
+         (_7 (expect-err "256 MiB + 4B rejected" (qa/check-cap 8192 8193 4) "256 MiB")))
+    t))
+
+;; Test rejection of non-RGB/RGBA colorspaces (such as CMYK8) across every entry point.
+(def- test-cmyk8-rejected () -> bool
+  (let* ((cmyk (ok-img "make cmyk8" (img/image-make-cs 4 4 4 8 'cmyk (u8-vec-make 64 128))))
+         (rgba (ok-img "make rgba8" (qa/make-solid 4 4 4 10 20 30 255)))
+         (_1 (expect-err "validate rejects CMYK8" (qa/validate-image cmyk) "colorspaces"))
+         (_2 (expect-err "inspect rejects CMYK8" (qa/inspect cmyk) "colorspaces"))
+         (_3 (expect-err "blank-frame-p rejects CMYK8" (qa/blank-frame-p cmyk 1.0) "colorspaces"))
+         (_4 (expect-err "crop rejects CMYK8" (qa/crop cmyk 0 0 2 2) "colorspaces"))
+         (_5 (expect-err "contact-sheet rejects CMYK8" (qa/contact-sheet (list cmyk) 1 0 0 0 0) "colorspaces"))
+         (_6 (expect-err "diff lhs rejects CMYK8" (qa/diff cmyk rgba (qa/default-diff-opts)) "colorspaces"))
+         (_7 (expect-err "diff rhs rejects CMYK8" (qa/diff rgba cmyk (qa/default-diff-opts)) "colorspaces")))
+    t))
+
+;; Pure test runner entrypoint (--caps none --strict-types).
+(def run-all-pure () -> bool
+  (test-inspect-and-blank)
+  (test-crop)
+  (test-contact-sheet)
+  (test-exact-and-aa-diff)
+  (test-oversize-cap)
+  (test-cmyk8-rejected)
+  t)
+
+;; Script entry point for `alien-run` and `alien --run xa-cli-main`.
+(def xa-cli-main () -> i64 !io
+  (run-all-pure)
+  (print "test_image_qa: ALL_TESTS_PASSED")
+  0)
