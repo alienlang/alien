@@ -600,6 +600,146 @@
               (collect-rv-flat-expr (get defs "rv-crypto-modules") defs live (put (map) "rv-crypto-modules" t) (map))
               (map)))))))
 
+  ;; ---- Which gate output belongs to which module ----
+  ;; A claim is (own module . path) for a row that regenerates path from module, with own nil when it only names them, or
+  ;; 'unread for a part that is not plain data. Nothing is owned in a gate with such a part.
+
+  ;; Form k of a list, or nil when it is shorter.
+  (def- form-at ((x any) (k i64))
+    (cond ((not (pairp x)) nil) ((fx= k 0) (car x)) (t (form-at (cdr x) (fx- k 1)))))
+
+  ;; Top-level names of a gate source, each with its form, or with 'twice when it is defined again. The result is 'unread when
+  ;; a form can bring in names that are not listed.
+  (def- gate-names ((forms any) (m (map str any))) -> any
+    (if (not (pairp forms))
+      m
+      (let* ((f (car forms)) (hd (if (pairp f) (car f) nil)) (n (form-at f 1)) (nm (str (if (pairp n) (car n) n))))
+        (cond
+          ((or (not (pairp f)) (and (eq hd 'import) (or (eq n 'macros) (eq (form-at f 2) ':as)))) (gate-names (cdr forms) m))
+          ((member hd '(def def- defmacro struct)) (gate-names (cdr forms) (put m nm (if (has m nm) 'twice f))))
+          (t 'unread)))))
+
+  ;; The row type of check-lean-extraction.aln and its constructors, exactly as they must be defined.
+  (def- entry-forms () -> (list any)
+    '((struct CheckEntry (id str) (kind sym) (cmd-spec (list str)) (extracted (list str))
+                         (watched (list str)) (proofs (list str)) (regen str)
+                         (suite-mode str) (suite-flags str))
+      (def- rv-entry ((id str) (mod str) (ext-file str) (watched (list str)) (proofs (list str)) (regen str)) -> CheckEntry
+        (make-checkentry id 'rv-mod (list mod) (list ext-file) watched proofs regen "" ""))
+      (def- direct-entry ((id str) (src str) (mod str) (ext-file str) (imp-pre bool)
+                          (extra-watched (list str)) (proofs (list str)) (regen str) &rest (flags (list str))) -> CheckEntry
+        (make-checkentry id 'direct-lean
+          (append (list src mod ext-file (if imp-pre "1" "0")) flags)
+          (list ext-file) (cons src extra-watched) proofs regen "" ""))
+      (def- suite-entry ((id str) (mode str) (flags str) (extracted (list str))
+                         (watched (list str)) (proofs (list str))) -> CheckEntry
+        (make-checkentry id 'script (list (runner-rel) "--suite" id) extracted watched proofs
+          (cat "./" (runner-rel) " --suite " id " --update") mode flags))
+      (def- script-entry ((id str) (script str) (args (list str)) (extracted (list str)) (watched (list str))
+                          (proofs (list str)) (regen str)) -> CheckEntry
+        (make-checkentry id 'script (cons script args) extracted (cons script watched) proofs regen "" ""))
+      (def- direct-prefix-entry ((id str) (src str) (marker str) (ext-file str)
+                                 (proofs (list str)) (regen str)) -> CheckEntry
+        (make-checkentry id 'direct-lean-prefix
+          (list src marker ext-file) (list ext-file) (list src) proofs regen "" ""))))
+
+  ;; True iff every form in fs is the only definition of its name.
+  (def- defined-as-p ((fs (list any)) (names (map str any))) -> bool
+    (or (null fs) (let ((n (str (form-at (car fs) 1)))) (and (has names n) (equal (get names n) (car fs)) (defined-as-p (cdr fs) names)))))
+
+  ;; True iff no name in ns is defined.
+  (def- undefined-p ((ns (list str)) (names (map str any))) -> bool
+    (or (null ns) (and (not (has names (car ns))) (undefined-p (cdr ns) names))))
+
+  ;; Names that the walk takes for the builtins and for the constructor of a row.
+  (def- walk-names () -> (list str) (list "vec" "list" "append" "cons" "make-checkentry"))
+
+  ;; True iff no form of the module source raw defines or exports a name of the walk. Both gates may import `macros` without
+  ;; an alias, and such a name would then replace the builtin.
+  (def- quiet-module-p ((raw (? str))) -> bool
+    (let* ((pr (if (null raw) (vec 'none nil) (try-parse-lisp raw))) (f (if (eq (at pr 0) 'ok) (car (at pr 1)) nil)))
+      (and (pairp f) (eq (car f) 'module) (null (cdr (at pr 1))) (quiet-forms-p (cddr f)))))
+
+  ;; True iff no form in fs defines or exports a name of the walk.
+  (def- quiet-forms-p ((fs any)) -> bool
+    (or (null fs)
+        (let* ((f (car fs)) (n (form-at f 1)))
+          (and (if (eq (form-at f 0) 'export) (quiet-names-p (cdr f)) (quiet-names-p (list (if (pairp n) (car n) n)))) (quiet-forms-p (cdr fs))))))
+
+  ;; True iff no symbol in ns is a name of the walk.
+  (def- quiet-names-p ((ns any)) -> bool
+    (or (null ns) (and (null (member (str (car ns)) (walk-names))) (quiet-names-p (cdr ns)))))
+
+  ;; True iff every constructor that the walk trusts means what it expects.
+  (def- plain-gate-p ((names (map str any)) (ce bool)) -> bool
+    (and (undefined-p (walk-names) names)
+         (if ce
+           (defined-as-p (entry-forms) names)
+           (undefined-p (list "rv-entry" "direct-entry" "suite-entry" "script-entry" "direct-prefix-entry") names))))
+
+  ;; Claim of the row that names module mod and path p.
+  (def- row-claim ((mod any) (p any) (own bool)) -> any
+    (if (and (stringp mod) (stringp p) (not (equal mod "")) (not (equal p ""))) (cons own (cons mod p)) 'unread))
+
+  ;; Claim of a `(vec "Mod" 'kind "path" ...)` row of run_verify.aln. Only the generated kinds own their path.
+  (def- vec-claim ((node any)) -> any
+    (let ((kf (form-at node 2)))
+      (if (and (pairp kf) (eq (car kf) 'quote) (pairp (cdr kf)) (symbolp (cadr kf)) (null (cddr kf)))
+        (row-claim (form-at node 1) (form-at node 3) (not (null (member (cadr kf) '(extracted extracted-typed alien-s-extracted prelude alien-s-prelude)))))
+        'unread)))
+
+  ;; One claim per string in x, a string or a plain list of them, that a row names without owning it.
+  (def- mention-claims ((x any) (acc (list any))) -> (list any)
+    (cond
+      ((null x) acc)
+      ((stringp x) (cons (cons nil (cons x x)) acc))
+      ((and (pairp x) (eq (car x) 'list)) (mentions-of (cdr x) acc))
+      (t (cons 'unread acc))))
+
+  ;; Claims of every form in xs.
+  (def- mentions-of ((xs any) (acc (list any))) -> (list any)
+    (if (pairp xs) (mentions-of (cdr xs) (mention-claims (car xs) acc)) acc))
+
+  ;; Every claim below node, following lists and calls of constant functions as the gate itself does. ce tells which gate.
+  (def- claims-below ((node any) (names (map str any)) (ce bool) (acc (list any))) -> (list any)
+    (let ((hd (if (pairp node) (car node) nil)))
+      (cond
+        ((null node) acc)
+        ((member hd '(list append cons)) (claims-in-all (cdr node) names ce acc))
+        ((and (not ce) (eq hd 'vec)) (cons (vec-claim node) acc))
+        ((and ce (eq hd 'rv-entry)) (cons (row-claim (form-at node 2) (form-at node 3) t) acc))
+        ((and ce (eq hd 'direct-entry)) (cons (row-claim (form-at node 3) (form-at node 4) t) acc))
+        ((and ce (member hd '(suite-entry direct-prefix-entry))) (mention-claims (form-at node 4) acc))
+        ((and ce (member hd '(script-entry make-checkentry))) (mention-claims (form-at node 3) (mention-claims (form-at node 4) acc)))
+        ((and (symbolp hd) (null (cdr node)) (constant-body (str hd) names))
+         (claims-below (car (constant-body (str hd) names)) (del names (str hd)) ce acc))
+        (t (cons 'unread acc)))))
+
+  ;; Claims of every form in xs.
+  (def- claims-in-all ((xs any) (names (map str any)) (ce bool) (acc (list any))) -> (list any)
+    (if (pairp xs) (claims-in-all (cdr xs) names ce (claims-below (car xs) names ce acc)) acc))
+
+  ;; Result expression, in a list, of the 0-arg function n, or nil when n is anything else.
+  (def- constant-body ((n str) (names (map str any))) -> (list any)
+    (let ((f (if (has names n) (get names n) nil)))
+      (if (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (symbolp (form-at f 1)) (pairp (cddr f)) (null (form-at f 2)) (pairp (cdr (cddr f)))) (list (last-form f)) nil)))
+
+  ;; Claims of the gate source raw, starting at its function root.
+  (def- gate-claims ((raw (? str)) (root sym) (ce bool)) -> (list any)
+    (let* ((pr (if (null raw) (vec 'none nil) (try-parse-lisp raw))) (names (if (eq (at pr 0) 'ok) (gate-names (at pr 1) (map)) 'unread)))
+      (if (or (eq names 'unread) (not (plain-gate-p names ce))) (list 'unread) (claims-below (list root) names ce nil))))
+
+  ;; True iff exactly one row names mod or p, and it owns both. A gate looks a module up by name and takes the first row, so
+  ;; any other one, even with the same names, could redirect the check or change its source.
+  (def- sole-claim-p ((cs (list any)) (mod str) (p str) (seen bool)) -> bool
+    (if (null cs)
+      seen
+      (let* ((c (car cs)) (m (and (pairp c) (equal (cadr c) mod))) (q (and (pairp c) (equal (cddr c) p))))
+        (cond
+          ((not (pairp c)) nil)
+          ((not (or m q)) (sole-claim-p (cdr cs) mod p seen))
+          (t (and (car c) m q (not seen) (sole-claim-p (cdr cs) mod p t)))))))
+
   ;; Merge all keys of hash set src into dst.
   (def- merge-bool-sets ((ks (list str)) (dst (map str bool))) -> (map str bool)
     (if (null ks) dst (merge-bool-sets (cdr ks) (put dst (car ks) t))))
@@ -2075,7 +2215,39 @@
         ((any-new-pins-p tr pins) 0)
         (t (range-fail (cat "relabeling " p " from " b-role " to " h-role " adds no new pins or diff-harness evidence"))))))
 
-  ;; Debt is frozen: identical, with equal or lower limits, or pruned to a strict subset of its theorems.
+  ;; True iff raw carries the generator banner and has no inline extracted block.
+  (def- generated-text-p ((raw str)) -> bool
+    (let ((sc (scan-lean-file (norm-lf raw)))) (and (at sc 7) (null (at sc 4)))))
+
+  ;; True iff the gate source f, read from its function root, regenerates p from the module it is named after and from no
+  ;; other, at the base and at the head. So no change can register or redirect the file that it edits.
+  (def- gate-owns-p ((tr (vec any)) (f str) (root sym) (ce bool) (p str)) -> bool (!fs-ro !exec)
+    (and (sole-claim-p (gate-claims (tree-text tr f t) root ce) (lean-stem p) p nil)
+         (sole-claim-p (gate-claims (tree-text tr f nil) root ce) (lean-stem p) p nil)))
+
+  ;; Text of file f at the trusted base or in the candidate snapshot, or nil when it is missing.
+  (def- tree-text ((tr (vec any)) (f str) (at-base bool)) -> (? str) (!fs-ro !exec)
+    (let ((h (sh/path-join (at tr 1) f)))
+      (cond (at-base (blob-at (at tr 0) (at tr 2) f)) ((sh/file-p h) (read-file h)) (t nil))))
+
+  ;; True iff `(import macros)` in a gate finds only lib/macros.aln, which leaves the names of the walk alone. The directory of
+  ;; the gate is searched first.
+  (def- plain-macros-p ((tr (vec any)) (at-base bool)) -> bool (!fs-ro !exec)
+    (and (null (tree-text tr "bench/verify/macros.aln" at-base)) (quiet-module-p (tree-text tr "lib/macros.aln" at-base))))
+
+  ;; True iff p is a `debt:spec-input` file that both gates regenerate, and new-raw is a refresh of old-raw with no new,
+  ;; moved or raised limit.
+  (def- generated-refresh-p ((tr (vec any)) (p str) (b-ent any) (h-ent any) (old-raw str) (new-raw str)) -> bool (!fs-ro !exec)
+    (and (equal (car b-ent) "debt:spec-input") (equal (car h-ent) "debt:spec-input")
+         (generated-text-p old-raw) (generated-text-p new-raw)
+         (pv/sites-monotonic-p b-ent h-ent)
+         (pv/obligations-preserved-p old-raw new-raw nil) (pv/refresh-safe-p old-raw new-raw (lean-stem p))
+         (plain-macros-p tr t) (plain-macros-p tr nil)
+         (gate-owns-p tr "bench/verify/check-lean-extraction.aln" 'full-manifest t p)
+         (gate-owns-p tr "bench/verify/run_verify.aln" 'rv-crypto-modules nil p)))
+
+  ;; Debt is frozen: identical, with equal or lower limits, pruned to a strict subset of its theorems, or a generated
+  ;; spec input refreshed by its extractor.
   (def- check-debt-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
     (let ((h-role (car h-ent)))
       (cond
@@ -2084,9 +2256,13 @@
         ((pv/retained-p (cdr b-ent) (cdr h-ent)) 0)
         (t
          (let ((old-raw (blob-at (at tr 0) (at tr 2) p)))
-           (if (and old-raw (pv/sites-monotonic-p b-ent h-ent) (pv/debt-prune-p old-raw new-raw))
-             (progn (print (cat "  [OK] pruned Debt: " p " (" h-role ")")) 0)
-             (range-fail (cat "Debt obligation surface modified: " p))))))))
+           (cond
+             ((null old-raw) (range-fail (cat "cannot read base blob for " p)))
+             ((and (pv/sites-monotonic-p b-ent h-ent) (pv/debt-prune-p old-raw new-raw))
+              (progn (print (cat "  [OK] pruned Debt: " p " (" h-role ")")) 0))
+             ((generated-refresh-p tr p b-ent h-ent old-raw new-raw)
+              (progn (print (cat "  [OK] refreshed generated Debt: " p " (" h-role ")")) 0))
+             (t (range-fail (cat "Debt obligation surface modified: " p)))))))))
 
   ;; Provenance check of a Tier-A file against the tier its role claims.
   (def- check-tier ((tr (vec any)) (p str) (role str) (what str)) -> i64 (!io !fs-ro !exec)
@@ -3328,6 +3504,73 @@
   (def- assert-bool ((label str) (got bool) (want bool)) -> i64 !io
     (assert-st label (if got (cons 'ok "yes") (cons 'err "no")) want))
 
+  ;; A gate owns a file only when one live row names both the file and its module, and nothing else names either.
+  (def- gate-claim-controls ((root str)) -> i64 (!io !fs-ro)
+    (let* ((ce-raw (read-file (sh/path-join root "bench/verify/check-lean-extraction.aln"))) (rv-raw (read-file (sh/path-join root "bench/verify/run_verify.aln")))
+           (ce (gate-claims ce-raw 'full-manifest t)) (rv (gate-claims rv-raw 'rv-crypto-modules nil))
+           (both (lambda ((p str)) -> bool (and (sole-claim-p ce (lean-stem p) p nil) (sole-claim-p rv (lean-stem p) p nil))))
+           (os "bench/verify/os/typed_extract/OsSpecTyped") (ml "bench/verify/ml_mobile/MlMobile") (osx (cat os "Extracted.lean"))
+           (st (lambda ((label str) (got bool) (want bool)) -> i64 (assert-bool (cat "gate claims: " label) got want)))
+           (ce-after (lambda ((label str) (from str) (to str)) -> i64
+                       (assert-bool (cat "gate claims: check-lean-extraction.aln with " label)
+                         (sole-claim-p (gate-claims (s/replace-all ce-raw from to) 'full-manifest t) "OsSpecTypedExtracted" osx nil) nil)))
+           (row "(rv-entry \"os-spec-typed\"") (fm "(def- full-manifest ()"))
+      (fx+ (st "both gates own every generated spec input" (and (both osx) (both (cat ml "PlanContracts.lean")) (both (cat ml "VisionContracts.lean"))) t)
+      (fx+ (st "neither owns a proof listed beside its extraction" (or (sole-claim-p ce "OsSpecTypedProofs" (cat os "Proofs.lean") nil) (sole-claim-p rv "OsSpecTypedProofs" (cat os "Proofs.lean") nil)) nil)
+      (fx+ (ce-after "the same row twice" row (cat "(rv-entry \"x\" \"OsSpecTypedExtracted\" \"" osx "\" nil nil \"\") " row))
+      (fx+ (ce-after "a raw entry that names the module" row (cat "(make-checkentry \"x\" 'rv-mod (list \"OsSpecTypedExtracted\") (list \"y\") nil nil \"\" \"\" \"\") " row))
+      (fx+ (ce-after "a raw entry that computes its module" row (cat "(make-checkentry \"x\" 'rv-mod (list (cat \"Os\" \"Spec\")) (list \"y\") nil nil \"\" \"\" \"\") " row))
+      (fx+ (ce-after "a script that outputs the file" row (cat "(script-entry \"x\" \"x.aln\" nil (list \"" osx "\") nil nil \"\") " row))
+      (fx+ (ce-after "a suite that outputs the file" row (cat "(suite-entry \"x\" \"\" \"\" (list \"" osx "\") nil nil) " row))
+      (fx+ (ce-after "a vec row" row (cat "(vec \"X\" 'extracted \"x\" nil nil) " row))
+      (fx+ (ce-after "another rv-entry" fm (cat "(def- rv-entry (a b c d e f) nil)\n" fm))
+      (fx+ (ce-after "a changed rv-entry" "'rv-mod (list mod)" "'rv-mod (list id)")
+      (fx+ (ce-after "a changed script-entry" "'script (cons script args) extracted" "'rv-mod (cons script args) extracted")
+      (fx+ (ce-after "a changed suite-entry" "'script (list (runner-rel) \"--suite\" id)" "'rv-mod (list \"OsSpecTypedExtracted\" \"--suite\" id)")
+      (fx+ (ce-after "a changed direct-prefix-entry" "'direct-lean-prefix\n    (list src marker ext-file) (list ext-file)" "'direct-lean-prefix\n    (list src marker ext-file) (list src)")
+      (fx+ (ce-after "a changed row type" "(cmd-spec (list str)) (extracted (list str))\n" "(extracted (list str)) (cmd-spec (list str))\n")
+      (fx+ (st "lib/macros.aln leaves the builtins alone" (quiet-module-p (read-file (sh/path-join root "lib/macros.aln"))) t)
+      (fx+ (st "a macro module that exports list" (quiet-module-p "(module macros (export when list) (defmacro when (x) x))") nil)
+      (fx+ (st "a macro module that defines vec" (quiet-module-p "(module macros (defmacro when (x) x) (defmacro vec (&rest x) nil))") nil)
+      (fx+ (st "a macro file that is no module" (quiet-module-p "(defmacro when (x) x)") nil)
+      (fx+ (ce-after "a changed direct-entry" "(list src mod ext-file" "(list src src ext-file")
+      (fx+ (ce-after "its own make-checkentry" fm (cat "(defmacro make-checkentry (&rest x) nil)\n" fm))
+      (fx+ (ce-after "its own append" fm (cat "(def (append a) ((x (list a)) (y (list a))) -> (list a) y)\n" fm))
+           (gate-row-controls))))))))))))))))))))))))
+
+  ;; Rows and names of a small run_verify.aln. Every case but the first adds one thing that takes module A away.
+  (def- gate-row-controls () -> i64 !io
+    (let* ((gate (cat "(import sh :as sh)\nTOP\n(def- g () -> (list any) (append (h) (cons (vec \"B\" 'proof \"x/B.lean\" nil nil) nil)))\n(def- h () (list (vec \"A\" 'extracted \"x/A.lean\" (list \"x/w.lean\") \"x/P.lean\") EXTRA))\n"
+                      "(def- dead () (list (vec \"D\" 'extracted \"x/D.lean\" nil nil)))\n;; (vec \"A\" 'extracted \"x/C.lean\" nil nil)\n(def- late () (list (vec \"A\" 'prelude \"x/L.lean\" nil nil)))\n"))
+           (owns (lambda ((top str) (extra str) (m str)) -> bool (sole-claim-p (gate-claims (s/replace-all (s/replace-all gate "EXTRA" extra) "TOP" top) 'g nil) m (cat "x/" m ".lean") nil)))
+           (row (lambda ((label str) (extra str)) -> i64 (assert-bool (cat "gate claims: " label) (owns "" extra "A") nil)))
+           (top (lambda ((label str) (x str)) -> i64 (assert-bool (cat "gate claims: " label) (owns x "nil" "A") nil))))
+      (fx+ (assert-bool "gate claims: one live row" (owns "" "nil" "A") t)
+      (fx+ (assert-bool "gate claims: a row that is not generated" (owns "" "nil" "B") nil)
+      (fx+ (assert-bool "gate claims: a row that nothing calls" (owns "" "nil" "D") nil)
+      (fx+ (assert-bool "gate claims: other rows and names change nothing" (owns "(import macros)\n(def u (x) x)\n(def u (y) y)" "(vec \"Z\" 'proof \"x/Z.lean\" nil nil)" "A") t)
+      (fx+ (row "the same row twice" "(vec \"A\" 'extracted \"x/A.lean\" nil nil)")
+      (fx+ (row "same module, second path" "(vec \"A\" 'prelude \"x/Z.lean\" nil nil)")
+      (fx+ (row "same path, second module" "(vec \"Z\" 'extracted \"x/A.lean\" nil nil)")
+      (fx+ (row "same module in a proof row" "(vec \"A\" 'proof \"x/Z.lean\" nil nil)")
+      (fx+ (row "same path in a proof row" "(vec \"Z\" 'proof \"x/A.lean\" nil nil)")
+      (fx+ (row "second path behind a new function" "(late)")
+      (fx+ (row "a form that cannot be read" "(if t (vec \"Z\" 'extracted \"x/Z.lean\" nil nil) nil)")
+      (fx+ (row "a computed module name" "(vec (cat \"\" \"A\") 'extracted \"x/Z.lean\" nil nil)")
+      (fx+ (row "an empty path" "(vec \"Z\" 'extracted \"\" nil nil)")
+      (fx+ (row "a computed kind" "(vec \"Z\" (if t 'extracted 'proof) \"x/Z.lean\" nil nil)")
+      (fx+ (row "a kind behind progn" "(vec \"Z\" (progn extracted 'proof) \"x/Z.lean\" nil nil)")
+      (fx+ (row "a quoted list as kind" "(vec \"Z\" '(extracted) \"x/Z.lean\" nil nil)")
+      (fx+ (row "an entry of the other gate" "(rv-entry \"z\" \"Z\" \"x/Z.lean\" nil nil \"\")")
+      (fx+ (row "a function named like an entry" "(suite-entry)")
+      (fx+ (top "a function named suite-entry" "(def suite-entry () (late))")
+      (fx+ (top "its own vec" "(def vec (a b c d e) (late))")
+      (fx+ (top "its own list macro" "(defmacro list (&rest x) nil)")
+      (fx+ (top "its own cons" "(def- cons (a b) nil)")
+      (fx+ (top "a row function defined twice" "(def- h () (late))")
+      (fx+ (top "an unqualified import" "(import other)")
+           (top "a selective import" "(import other :only (vec))")))))))))))))))))))))))))))
+
   ;; Judge yml after replacing every a with b; a no-op replacement is itself a failure.
   (def- ci-case ((label str) (yml str) (a str) (b str) (want bool)) -> i64 !io
     (let ((y2 (s/replace-all yml a b)))
@@ -3839,7 +4082,7 @@
   ;; Enforcement wiring, CI step, base selection, harness liveness and real-theorem controls.
   (def- wave-a-controls ((root str) (tmp str)) -> i64 (!io !fs !exec)
     (fx+ (fx+ (harness-controls-all root) (gate-wiring-controls root))
-         (fx+ (ci-step-controls root) (fx+ (pre-push-base-controls root) (fx+ (coupling-controls tmp) (witness-controls root))))))
+         (fx+ (ci-step-controls root) (fx+ (pre-push-base-controls root) (fx+ (gate-claim-controls root) (fx+ (coupling-controls tmp) (witness-controls root)))))))
 
   ;; Run positive and negative provenance-check unit tests in an isolated temp directory.
   (def run-provenance-selftest ((root str)) -> i64 (!io !fs !exec)
@@ -3987,5 +4230,5 @@
                (fails (fx+ f25 (wave-a-controls root tmp)))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 648/648 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 694/694 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))

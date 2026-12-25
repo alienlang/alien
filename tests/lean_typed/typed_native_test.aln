@@ -53,18 +53,69 @@
           (extract-def-order (cdr lines) (cons nm acc)))
         (extract-def-order (cdr lines) acc)))))
 
+;; Run `build/alien-lean` with args and require a failure that says want and prints no output.
+(def- cli-fails (repo args want) (!io !fs !exec)
+  (let ((r (run-lean-cli repo args)))
+    (check (and (not (fx= (at r 0) 0)) (equal (at r 1) "") (s/contains (at r 2) want)) (cat (string-join args " ") " must fail with: " want))))
+
+;; `--typed` needs `--import-prelude` and excludes every other output mode.
+(def- typed-flag-checks (repo tiny) (!io !fs !exec)
+  (let ((f (list "--file" tiny "--typed" "--import-prelude")))
+    (and (cli-fails repo (list "--file" tiny "--typed") "--typed requires --import-prelude")
+         (cli-fails repo (append f (list "--alien-s")) "--typed cannot be combined with --alien-s")
+         (cli-fails repo (list "--typed" "--import-prelude" "--emit-prelude") "--typed cannot be combined with --emit-prelude")
+         (cli-fails repo (append f (list "--aval-partial-vecs")) "--typed cannot be combined with --aval-partial-vecs")
+         (cli-fails repo (append f (list "--check")) "--typed cannot be combined with --check")
+         (cli-fails repo (append f (list "--verify-lean")) "--typed cannot be combined with --verify-lean"))))
+
+;; `--untyped` names the default mode: same output, and the same exclusions as `--typed` where it would have no effect.
+(def- untyped-flag-checks (repo tiny) (!io !fs !exec)
+  (let* ((f (list "--file" tiny "--import-prelude")) (dflt (run-lean-cli repo f)) (unt (run-lean-cli repo (append f (list "--untyped"))))
+         (both "--typed and --untyped are mutually exclusive"))
+    (and (check (and (fx= (at unt 0) 0) (fx> (len (at unt 1)) 0) (equal (at unt 1) (at dflt 1))) "--untyped must match the default output")
+         (cli-fails repo (append f (list "--typed" "--untyped")) both)
+         (cli-fails repo (append f (list "--untyped" "--typed")) both)
+         (cli-fails repo (list "--file" tiny "--untyped") "--untyped requires --import-prelude")
+         (cli-fails repo (append f (list "--untyped" "--alien-s")) "--untyped cannot be combined with --alien-s")
+         (cli-fails repo (list "--untyped" "--emit-prelude") "--untyped cannot be combined with --emit-prelude")
+         (cli-fails repo (list "--untyped" "--self-test") "--self-test cannot be combined with extraction options"))))
+
+;; Audit the extracted modules and prove facts about them with the live Lean kernel, then remove tdir.
+(def- live-checks (repo tdir lean-bin pos-lean mix-lean dec-lean) (!io !fs !exec)
+  (let* ((ok t)
+         (r-l1 (run-rv repo (list "--verify-acr-file" pos-lean)))
+         (ok (and ok (check (fx= (at r-l1 0) 0) (cat "PosTyped.lean failed --verify-acr-file: " (at r-l1 1) (at r-l1 2)))))
+         (r-lmix (run-rv repo (list "--verify-acr-file" mix-lean)))
+         (ok (and ok (check (fx= (at r-lmix 0) 0) (cat "MixLawTyped.lean failed --verify-acr-file: " (at r-lmix 1) (at r-lmix 2)))))
+         ;; Live semantic proof check: parallel-let, 0-arg call, user `decide`, negative indices
+         (sem-lean (sh/path-join tdir "SemCheck.lean"))
+         (_ws (write-file sem-lean
+                (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport PosTyped\nimport UserDecide\n"
+                     "theorem t_par : PosTyped.AlienNative.par_shadow 42 = 42 := rfl\n"
+                     "theorem t_zero : PosTyped.AlienNative.use_zero = 8 := rfl\n"
+                     "theorem t_dec : UserDecide.AlienNative.cmp_u64 1 2 = true := rfl\n"
+                     "theorem t_neg_b : PosTyped.AlienNative.neg_byte #[10, 20, 30] = 30 := rfl\n"
+                     "theorem t_neg_u16 : PosTyped.AlienNative.neg_u16 #[10, 20, 30] = 0 := rfl\n"
+                     "theorem t_opt_t3 : PosTyped.AlienNative.opt_t3_some = PosTyped.AlienNative.opt_p3_some := rfl\n"
+                     "theorem t_opt_if : PosTyped.AlienNative.opt_t3_if true = PosTyped.AlienNative.opt_p3_if true := rfl\n")))
+         (r-s0 (sh/exec-cmd (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienPrelude.olean") (sh/path-join repo "bench/verify/AlienPrelude.lean")) ""))
+         (r-s1 (if (fx= (at r-s0 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienTypedPrelude.olean") (sh/path-join repo "bench/verify/AlienTypedPrelude.lean")) "") r-s0))
+         (r-s2 (if (fx= (at r-s1 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir "-o" (sh/path-join tdir "PosTyped.olean") pos-lean) "") r-s1))
+         (r-s2b (if (fx= (at r-s2 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-DwarningAsError=true" "-R" tdir "-o" (sh/path-join tdir "UserDecide.olean") dec-lean) "") r-s2))
+         (r-s3 (if (fx= (at r-s2b 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir sem-lean) "") r-s2b))
+         (ok (and ok (check (fx= (at r-s3 0) 0) (cat "SemCheck.lean failed: " (at r-s3 1) (at r-s3 2)))))
+         (_rm (sh/rm-rf tdir)))
+    (if ok
+      (progn (print "[PASS] typed_native_test (CLI, Kahn order, collisions+laws, fwd/imported aliases, _root_.decide, 0-arg, parallel-let, signed idx, live Lean 4.36.0)") 0)
+      1)))
+
 ;; CLI entry point exercising `--typed` CLI conflicts, Kahn topo-sort, collisions, refinements, bridges, and live Lean 4.36.0 proofs.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((repo (sh/cwd)) (tdir (sh/mktemp-dir "lean_typed_w2b")) (lean-bin (sh/find-lean)) (ok t)
          ;; 1. CLI conflict matrix
          (tiny (sh/path-join tdir "tiny.aln"))
          (_w0 (write-file tiny "(def id1 ((x int)) -> int x)\n"))
-         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed")) 0) 0)) "--typed without --import-prelude must fail")))
-         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--alien-s")) 0) 0)) "--typed + --alien-s must fail")))
-         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--typed" "--import-prelude" "--emit-prelude")) 0) 0)) "--typed + --emit-prelude must fail")))
-         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--aval-partial-vecs")) 0) 0)) "--typed + --aval-partial-vecs must fail")))
-         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--check")) 0) 0)) "--typed + --check must fail")))
-         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--verify-lean")) 0) 0)) "--typed + --verify-lean must fail")))
+         (ok (and ok (typed-flag-checks repo tiny) (untyped-flag-checks repo tiny)))
          ;; 2. Exact byte-order Kahn topo-sort golden
          (ord-aln (sh/path-join tdir "ord.aln"))
          (_w1 (write-file ord-aln "(def use_dep ((x int)) -> int (+ (dep x) 1))\n(def dep ((x int)) -> int (+ x 2))\n(def independent ((x int)) -> int (+ x 3))\n"))
@@ -197,29 +248,4 @@
       ((not ok) (progn (sh/rm-rf tdir) 1))
       ((null lean-bin)
        (progn (sh/rm-rf tdir) (print "[SKIP] typed_native_test: lean not found (AST & CLI checks passed; Lean kernel checks skipped)") 0))
-      (t
-       (let* ((r-l1 (run-rv repo (list "--verify-acr-file" pos-lean)))
-              (ok (and ok (check (fx= (at r-l1 0) 0) (cat "PosTyped.lean failed --verify-acr-file: " (at r-l1 1) (at r-l1 2)))))
-              (r-lmix (run-rv repo (list "--verify-acr-file" mix-lean)))
-              (ok (and ok (check (fx= (at r-lmix 0) 0) (cat "MixLawTyped.lean failed --verify-acr-file: " (at r-lmix 1) (at r-lmix 2)))))
-              ;; Live semantic proof check: parallel-let, 0-arg call, user `decide`, negative indices
-              (sem-lean (sh/path-join tdir "SemCheck.lean"))
-              (_ws (write-file sem-lean
-                     (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport PosTyped\nimport UserDecide\n"
-                          "theorem t_par : PosTyped.AlienNative.par_shadow 42 = 42 := rfl\n"
-                          "theorem t_zero : PosTyped.AlienNative.use_zero = 8 := rfl\n"
-                          "theorem t_dec : UserDecide.AlienNative.cmp_u64 1 2 = true := rfl\n"
-                          "theorem t_neg_b : PosTyped.AlienNative.neg_byte #[10, 20, 30] = 30 := rfl\n"
-                          "theorem t_neg_u16 : PosTyped.AlienNative.neg_u16 #[10, 20, 30] = 0 := rfl\n"
-                          "theorem t_opt_t3 : PosTyped.AlienNative.opt_t3_some = PosTyped.AlienNative.opt_p3_some := rfl\n"
-                          "theorem t_opt_if : PosTyped.AlienNative.opt_t3_if true = PosTyped.AlienNative.opt_p3_if true := rfl\n")))
-              (r-s0 (sh/exec-cmd (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienPrelude.olean") (sh/path-join repo "bench/verify/AlienPrelude.lean")) ""))
-              (r-s1 (if (fx= (at r-s0 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienTypedPrelude.olean") (sh/path-join repo "bench/verify/AlienTypedPrelude.lean")) "") r-s0))
-              (r-s2 (if (fx= (at r-s1 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir "-o" (sh/path-join tdir "PosTyped.olean") pos-lean) "") r-s1))
-              (r-s2b (if (fx= (at r-s2 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-DwarningAsError=true" "-R" tdir "-o" (sh/path-join tdir "UserDecide.olean") dec-lean) "") r-s2))
-              (r-s3 (if (fx= (at r-s2b 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir sem-lean) "") r-s2b))
-              (ok (and ok (check (fx= (at r-s3 0) 0) (cat "SemCheck.lean failed: " (at r-s3 1) (at r-s3 2)))))
-              (_rm (sh/rm-rf tdir)))
-         (if ok
-           (progn (print "[PASS] typed_native_test (CLI, Kahn order, collisions+laws, fwd/imported aliases, _root_.decide, 0-arg, parallel-let, signed idx, live Lean 4.36.0)") 0)
-           1))))))
+      (t (live-checks repo tdir lean-bin pos-lean mix-lean dec-lean)))))

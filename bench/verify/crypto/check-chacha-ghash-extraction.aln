@@ -71,7 +71,7 @@
                          (list tool "--typed" "--file" expanded "--roots" (roots) "--module" (module-name)
                                "--import-prelude" "--out" output)
                          (list tool "--file" expanded "--roots" (roots) "--module" (module-name)
-                               "--import-prelude" "--out" output)))
+                               "--import-prelude" "--untyped" "--out" output)))
                  (r2 (sh/exec-cmd args "")))
             (if (fx= (at r2 0) 0)
               (compare-lean (sh/read-file-or output "") rewrite)

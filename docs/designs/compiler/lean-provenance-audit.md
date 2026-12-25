@@ -16,8 +16,10 @@ This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, t
   - Single-file fail-closed check: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-check <file.lean>`
   - Full repo human + JSON audit: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`
   - Git-diff ratchet with raw-blob `GIT_DIR/info/attributes` + `git read-tree` / `checkout-index` `--head` snapshot, global wiring invalidation (including deleted extraction scripts), and complete `O(P + F)` reverse dependency index: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet origin/main [--head HEAD]`
-  - Run the 648 provenance checks:
+  - Run the 694 provenance checks:
     `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-selftest`
+  - Refresh generated debt: a generated `debt:spec-input` file may change only below its last theorem or axiom audit, inside its own namespace, and only while `check-lean-extraction.aln` and `run_verify.aln` each regenerate it from exactly one row, at the base and at the head.
+  - Prune debt: a change may only remove whole theorems, definitions and queries, so everything kept stays in order with its exact text, except that a plain proof may be repaired without unproved words, options, literals or new declarations.
   - Dedicated Make gate: `make verify-provenance` (runs `check-lean-pins --all --require-lean`, `--provenance-audit`, and [`tests/tooling/lean_provenance_test.aln`](../../../tests/tooling/lean_provenance_test.aln))
 
 ## 3-Tier Proof Provenance Specification

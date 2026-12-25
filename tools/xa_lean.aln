@@ -69,6 +69,7 @@
     (print "  --emit-prelude                   Emit standalone shared prelude module")
     (print "  --import-prelude                 Import shared prelude instead of inlining it")
     (print "  --typed                          Emit additive native M.AlienNative defs & AVal bridges (requires --import-prelude)")
+    (print "  --untyped                        Explicitly select AVal-only extraction, the current default (requires --import-prelude)")
     (print "  --aval-partial-vecs              Allow unguarded typed-vector ops in law-free AVal extraction")
     (print "  --alien-s                        Extract Typed Alien-S (freestanding / runtime leaves)")
     (print "  --source <path[:defs]>           Repeatable Typed Alien-S source file or quoted-def spec")
@@ -147,6 +148,7 @@
         ((equal a "--emit-prelude") (xal-parse-args-loop rest (put opts "emit-prelude" t)))
         ((equal a "--import-prelude") (xal-parse-args-loop rest (put opts "import-prelude" t)))
         ((equal a "--typed") (xal-parse-args-loop rest (put opts "typed" t)))
+        ((equal a "--untyped") (xal-parse-args-loop rest (put opts "untyped" t)))
         ((equal a "--aval-partial-vecs") (xal-parse-args-loop rest (put opts "aval-partial-vecs" t)))
         ((equal a "--alien-s") (xal-parse-args-loop rest (put opts "alien-s" t)))
         ((equal a "--source") (xal-take-list a rest opts "sources"))
@@ -434,14 +436,17 @@
 (def- xal-check-self-test-conflicts ((opts (map str any))) -> (? str)
   (if (or (get-or opts "file" nil) (get-or opts "out" nil) (get-or opts "module-set" nil)
           (get-or opts "roots" nil) (get-or opts "emit-prelude" nil) (get-or opts "import-prelude" nil)
-          (get-or opts "typed" nil) (get-or opts "aval-partial-vecs" nil)
+          (get-or opts "typed" nil) (get-or opts "untyped" nil) (get-or opts "aval-partial-vecs" nil)
           (get-or opts "alien-s" nil) (get-or opts "stats" nil) (xal-check-no-alien-s-flags opts))
     "--self-test cannot be combined with extraction options (only --lean and --jobs are allowed)"
     nil))
 
-;; Validate `--typed` flag requirements and conflict matrix.
+;; Validate `--typed` / `--untyped` flag requirements and conflict matrix.
 (def- xal-check-typed-flags ((opts (map str any))) -> (? str)
   (cond
+    ((and (get-or opts "typed" nil) (get-or opts "untyped" nil)) "--typed and --untyped are mutually exclusive")
+    ((and (get-or opts "untyped" nil) (get-or opts "emit-prelude" nil)) "--untyped cannot be combined with --emit-prelude")
+    ((and (get-or opts "untyped" nil) (not (get-or opts "import-prelude" nil))) "--untyped requires --import-prelude")
     ((not (get-or opts "typed" nil)) nil)
     ((get-or opts "alien-s" nil) "--typed cannot be combined with --alien-s")
     ((get-or opts "emit-prelude" nil) "--typed cannot be combined with --emit-prelude")
@@ -651,9 +656,10 @@
                (let ((serr (xal-check-self-test-conflicts opts)))
                  (if (not (null serr)) (xal-err serr) (xal-run-self-test opts))))
               ((get opts "alien-s")
-               (if (get-or opts "typed" nil)
-                 (xal-err "--typed cannot be combined with --alien-s")
-                 (xal-run-alien-s opts)))
+               (cond
+                 ((get-or opts "typed" nil) (xal-err "--typed cannot be combined with --alien-s"))
+                 ((get-or opts "untyped" nil) (xal-err "--untyped cannot be combined with --alien-s"))
+                 (t (xal-run-alien-s opts))))
               (t
                (let ((bad (or (xal-check-typed-flags opts) (xal-check-no-alien-s-flags opts))))
                  (cond
