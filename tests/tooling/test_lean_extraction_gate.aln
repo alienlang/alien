@@ -268,8 +268,22 @@
          (_sd (git-in wt (list "add" "docs/cli-and-tooling.md")))
          (r-d (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (f5 (chk (fx= (at r-d 0) 0)
-               "check_pre_push --staged passes with zero extraction overhead on unrelated docs edit" f4)))
-    f5))
+               "check_pre_push --staged passes with zero extraction overhead on unrelated docs edit" f4))
+         ;; docs/agent-roles/ is an allowed docs/ subfolder, but the match is exact: lookalike siblings still fail closed
+         (_r5 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (_mr (sh/mkdir-p (sh/path-join wt "docs/agent-roles")))
+         (_wr (write-file (sh/path-join wt "docs/agent-roles/probe-role.md") "# Probe Role\n"))
+         (_sr (git-in wt (list "add" "docs/agent-roles/probe-role.md")))
+         (r-r (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
+         (_mx (sh/mkdir-p (sh/path-join wt "docs/agent-roles-x")))
+         (_wx (write-file (sh/path-join wt "docs/agent-roles-x/probe-role.md") "# Probe Role\n"))
+         (_sx (git-in wt (list "add" "docs/agent-roles-x/probe-role.md")))
+         (r-x (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
+         (f6 (chk (and (fx= (at r-r 0) 0) (s/contains (at r-r 1) "1 staged file(s), 0 violations"))
+               "check_pre_push --staged accepts docs/agent-roles/ playbooks" f5))
+         (f7 (chk (rejected-with-p r-x "unrecognized docs/ subfolder (use docs/designs/<domain>/ for design specs, docs/reports/ for reports, or docs/<kebab>.md for canonical guides): docs/agent-roles-x/probe-role.md")
+               "check_pre_push --staged rejects lookalike docs/agent-roles-x/ subfolder" f6)))
+    f7))
 
 ;; Round-3 hardening tests: os_unified_extract tamper, unguarded check-foo-extraction.aln, fast lib/toml.aln
 ;; skip (< 1.5s), and --verify-affected-lean axiom rejection before lean execution.
