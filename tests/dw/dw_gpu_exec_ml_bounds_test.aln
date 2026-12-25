@@ -1,0 +1,55 @@
+;;; Pure-CPU regression tests for dw.gpu_exec and dw.gpu_ml_bridge bounds and checked-launch guards.
+;;; Covers:
+;;;   1. dw-gpu-chk-launch: rejects launch errors and nonzero checked GPU access faults.
+;;;   2. dw-gpu-chk-topn-cnt: rejects wrapped negative i32 atomic counters and clamps > max-out.
+;;;   3. dw-gpu-ml-chk-pack-args: enforces column dtypes (i32, i32, f64, f64), nrows, and i32 bounds.
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_ml_bridge :as gml)
+
+;; Prints a test failure message and returns exit code 1.
+(def- fail! ((msg str)) -> i64 !io
+  (print (cat "FAIL: " msg "\n"))
+  1)
+
+;; Returns 0 when ok, else prints msg and returns 1.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (fail! msg)))
+
+;; Tests dw-gpu-chk-launch on ok/0, ok/fault, and err responses.
+(def- test-chk-launch () -> i64 !io
+  (fx+ (check (match (ge/dw-gpu-chk-launch (cons 'ok 0) "k") ((res/Ok v) (fx= v 0)) (_ nil)) "ok 0 accepted")
+    (fx+ (check (match (ge/dw-gpu-chk-launch (cons 'ok 1) "k") ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)) "fault 1 rejected")
+      (fx+ (check (match (ge/dw-gpu-chk-launch (cons 'ok -1) "k") ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)) "fault -1 rejected")
+           (check (match (ge/dw-gpu-chk-launch (cons 'err "boom") "k") ((res/Err (s/DwErrIo _)) t) (_ nil)) "err rejected")))))
+
+;; Tests dw-gpu-chk-topn-cnt clamping and negative wraparound rejection.
+(def- test-chk-topn-cnt () -> i64 !io
+  (fx+ (check (match (ge/dw-gpu-chk-topn-cnt 0 16) ((res/Ok v) (fx= v 0)) (_ nil)) "topn 0 ok")
+    (fx+ (check (match (ge/dw-gpu-chk-topn-cnt 16 16) ((res/Ok v) (fx= v 16)) (_ nil)) "topn exact ok")
+      (fx+ (check (match (ge/dw-gpu-chk-topn-cnt 25 16) ((res/Ok v) (fx= v 16)) (_ nil)) "topn clamped ok")
+        (fx+ (check (match (ge/dw-gpu-chk-topn-cnt -1 16) ((res/Err (s/DwErrOverflow _)) t) (_ nil)) "topn -1 overflow")
+             (check (match (ge/dw-gpu-chk-topn-cnt -2147483648 16) ((res/Err (s/DwErrOverflow _)) t) (_ nil)) "topn i32min overflow"))))))
+
+;; Tests dw-gpu-ml-chk-pack-meta dtype, nrows, and i32 scalar validation.
+(def- test-ml-pack-args () -> i64 !io
+  (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 50 10) ((res/Ok v) (fx= v 10)) (_ nil)) "pack valid ok")
+    (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'f64 'i32 'f64 'f64 10 10 10 10 10 0 100 50 10) ((res/Err (s/DwErrTypeError _)) t) (_ nil)) "pack bad sd dtype")
+      (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'f64 'f64 'f64 10 10 10 10 10 0 100 50 10) ((res/Err (s/DwErrTypeError _)) t) (_ nil)) "pack bad qty dtype")
+        (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'i32 'f64 10 10 10 10 10 0 100 50 10) ((res/Err (s/DwErrTypeError _)) t) (_ nil)) "pack bad ep dtype")
+          (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'i32 10 10 10 10 10 0 100 50 10) ((res/Err (s/DwErrTypeError _)) t) (_ nil)) "pack bad disc dtype")
+            (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 9 10 10 10 10 0 100 50 10) ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)) "pack short sd")
+              (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 2147483648 100 50 10) ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)) "pack d-lo overflow")
+                (fx+ (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 -2147483649 50 10) ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)) "pack d-hi overflow")
+                     (check (match (gml/dw-gpu-ml-chk-pack-meta 'i32 'i32 'f64 'f64 10 10 10 10 10 0 100 2147483648 10) ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)) "pack q-hi overflow"))))))))))
+
+;; Runs all pure-CPU dw.gpu_exec and dw.gpu_ml_bridge bounds and checked-launch checks.
+(def main () -> i64 !io
+  (let ((fails (fx+ (test-chk-launch)
+                 (fx+ (test-chk-topn-cnt)
+                      (test-ml-pack-args)))))
+    (if (fx= fails 0)
+      (progn (print "DW_GPU_EXEC_ML_BOUNDS_OK ALL_TESTS_PASSED\n") 0)
+      (progn (print (cat "DW_GPU_EXEC_ML_BOUNDS_FAILED " (str fails) "\n")) 1))))

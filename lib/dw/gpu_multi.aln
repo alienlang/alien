@@ -482,12 +482,17 @@
         ((res/Err e) (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf acc (if (null err) e err)))
         ((res/Ok t3)
          (let ((tot (ge/dwgputopnout-total t3)))
-           (if (and strict-ovf (fx> tot max-out))
-             (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf acc
-               (if (null err) (s/DwErrOverflow "dw-mgpu-radix-topn: strictly-greater candidate overflow") err))
-             (let ((kept (if (fx> tot max-out) max-out tot)))
-               (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf
-                 (add-cands-lp (ge/dwgputopnout-vals t3) (ge/dwgputopnout-idxs t3) 0 kept acc) err))))))))
+           (cond
+             ((fx< tot 0)
+              (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf acc
+                (if (null err) (s/DwErrOverflow "dw-mgpu-radix-topn: i32 atomic counter overflow") err)))
+             ((and strict-ovf (fx> tot max-out))
+              (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf acc
+                (if (null err) (s/DwErrOverflow "dw-mgpu-radix-topn: strictly-greater candidate overflow") err)))
+             (t
+              (let ((kept (if (fx> tot max-out) max-out tot)))
+                (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf
+                  (add-cands-lp (ge/dwgputopnout-vals t3) (ge/dwgputopnout-idxs t3) 0 kept acc) err)))))))))
 
   ;; Execute exact 4-pass Multi-GPU Radix Histogram + Real-Index Top-K over `fk` across 1B+ rows.
   ;; Collects ALL strictly-greater rows (v > thresh) plus real tie rows (v == thresh) up to min(k, eligible);
