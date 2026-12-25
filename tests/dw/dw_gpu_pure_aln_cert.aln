@@ -881,16 +881,26 @@
     (print "MANIFEST_PROD PASS R5_TPCH_Jagged_DLPack: Q6 + R5d pre-val + R5e patch_live=1 delta_allocs=0 delta_hits=8\n")
     t))
 
+(def- f32-pos-int-bits ((v i64)) -> i64
+  (if (fx= v 0) 0
+    (let* ((e (cond ((fx>= v 1024) 10) ((fx>= v 512) 9) ((fx>= v 256) 8) ((fx>= v 128) 7) ((fx>= v 64) 6)
+                    ((fx>= v 32) 5) ((fx>= v 16) 4) ((fx>= v 8) 3) ((fx>= v 4) 2) ((fx>= v 2) 1) (t 0)))
+           (m (fxshl (fx- v (fxshl 1 e)) (fx- 23 e))))
+      (fxor (fxshl (fx+ 127 e) 23) m))))
+
 ;; Helper: builds N=1024 x D=128 f32 rows (node i has dim0 = float(i), rest 0.0) and deg=16 ring graph u -> (u-1..u-16) mod N.
 (def- build-v3-x1024 ((i i64) (n i64) (z127 str) (acc (list str))) -> str
   (if (fx>= i n) (apply cat (reverse acc))
-    (let ((b (if (fx= i 0) 0
-               ;; Exact IEEE-754 f32 bit encoding for integer i in [1, 1023]:
-               (let* ((e (cond ((fx>= i 512) 9) ((fx>= i 256) 8) ((fx>= i 128) 7) ((fx>= i 64) 6)
-                               ((fx>= i 32) 5) ((fx>= i 16) 4) ((fx>= i 8) 3) ((fx>= i 4) 2) ((fx>= i 2) 1) (t 0)))
-                      (m (fxshl (fx- i (fxshl 1 e)) (fx- 23 e))))
-                 (fxor (fxshl (fx+ 127 e) 23) m)))))
-      (build-v3-x1024 (fx+ i 1) n z127 (cons (cat (pack-u32-le b) z127) acc)))))
+    (build-v3-x1024 (fx+ i 1) n z127 (cons (cat (pack-u32-le (f32-pos-int-bits i)) z127) acc))))
+
+(def- build-v3-x1024-z ((i i64) (n i64) (ztail str) (acc (list str))) -> str
+  (if (fx>= i n) (apply cat (reverse acc))
+    (let ((b (if (or (fx= i 875) (fx= i 972)) 0 (f32-pos-int-bits (fx+ i 1)))))
+      (build-v3-x1024-z (fx+ i 1) n ztail (cons (cat (pack-u32-le b) ztail) acc)))))
+
+(def- build-seq-u32 ((i i64) (end i64) (acc (list str))) -> str
+  (if (fx>= i end) (apply cat (reverse acc))
+    (build-seq-u32 (fx+ i 1) end (cons (pack-u32-le i) acc))))
 
 (def- build-v3-g1024-row ((u i64) (j i64) (n i64) (acc (list str))) -> str
   (if (fx>= j 16) (apply cat (reverse acc))
@@ -899,6 +909,83 @@
 (def- build-v3-g1024 ((u i64) (n i64) (acc (list str))) -> str
   (if (fx>= u n) (apply cat (reverse acc))
     (build-v3-g1024 (fx+ u 1) n (cons (build-v3-g1024-row u 0 n nil) acc))))
+
+;; Helper: allocate fresh poisoned output buffers, launch 2D V3a search, sync, download (dist . id), and free outputs (zero stale-output masking).
+(def- cert-v3-probe! ((sess rtf/RtFfiSession) (kv3 i64) (s i64) (out-n i64) (hq i64) (hx i64) (hg i64) (hs i64) (n i64) (d i64) (deg i64) (itk i64) (k i64) (stp i64) (ns i64) (ep i64) (tag str)) -> (list str) (!io !ffi)
+  (let* ((hod (ok! (rtf/rtf-fill sess "f32" out-n 999.0) (cat tag "_od")))
+         (hoi (ok! (rtf/rtf-fill sess "u32" out-n 999999) (cat tag "_oi"))))
+    (ok! (gexec/dw-gpu-launch2d! sess kv3 1 s 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hx)) (cat "r:u32:" (str hg)) (cat "r:u32:" (str hs)) (cat "w:f32:" (str hod)) (cat "w:u32:" (str hoi)) "s:u32:1" (cat "s:u32:" (str n)) (cat "s:u32:" (str d)) (cat "s:u32:" (str deg)) (cat "s:u32:" (str itk)) (cat "s:u32:" (str k)) (cat "s:u32:" (str stp)) (cat "s:u32:" (str ns)) (cat "s:u32:" (str ep)))) tag)
+    (ok! (rtf/rtf-sync sess) (cat tag "_sy"))
+    (let ((bd (ok! (rtf/rtf-download-bytes sess hod) (cat tag "_dd")))
+          (bi (ok! (rtf/rtf-download-bytes sess hoi) (cat tag "_di"))))
+      (free-all! sess (list hod hoi))
+      (list bd bi))))
+
+;; Build 1024 x D=128 rows for Sol's 1D 2nd-descent 33-seed cap32 witness: coord0 = 20.0 default, 10.0@200, 4.0@497, 2.0@529, 0.0@900.
+(def- build-v3-d2-x ((i i64) (n i64) (z127 str) (acc (list str))) -> str
+  (if (fx>= i n) (apply cat (reverse acc))
+    (let ((c0 (cond ((fx= i 900) (pack-u32-le 0)) ((fx= i 529) (pack-be32-hex "40000000"))
+                    ((fx= i 497) (pack-be32-hex "40800000")) ((fx= i 200) (pack-be32-hex "41200000"))
+                    (t (pack-be32-hex "41A00000")))))
+      (build-v3-d2-x (fx+ i 1) n z127 (cons (cat c0 z127) acc)))))
+
+;; Build 1024 x deg=1 graph for 1D 2nd-descent witness: g[497] = 900, all other entries 0xffffffff.
+(def- build-v3-d2-g ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (apply cat (reverse acc))
+    (build-v3-d2-g (fx+ i 1) n (cons (pack-u32-le (if (fx= i 497) 900 4294967295)) acc))))
+
+;; Wave 5C adversarial live GPU cert (fresh poisoned output buffers per launch): H1 bit-exact ranking (aligned D=128 + scalar D=127),
+;; sw=2 p1 expansion, M1 aug (32/33/63/64) + 1D 2nd-descent 32-seed cap witness, M2 split shifts (aligned/scalar/S=65 + split-aug).
+(def- cert-vec-v3-w5c ((sess rtf/RtFfiSession) (kv3 i64)) -> bool (!io !ffi)
+  (let* ((z14 (rep-bytes (pack-u32-le 0) 14 nil)) (z15 (rep-bytes (pack-u32-le 0) 15 nil))
+         (z31 (rep-bytes (pack-u32-le 0) 31 nil)) (z126 (rep-bytes (pack-u32-le 0) 126 nil))
+         (z127 (rep-bytes (pack-u32-le 0) 127 nil))
+         (p4096 (pack-be32-hex "45800000")) (p1 (pack-be32-hex "3F800000"))
+         (r0-pfx (cat p4096 z15 p1 z31 p1 z31 p1 z31 p1))
+         (hq (ok! (rtf/rtf-fill sess "f32" 128 0.0) "w5cq"))
+         (hg0 (ok! (rtf/rtf-fill sess "u32" 1 0) "w5cg0"))
+         (hs01 (ok! (rtf/rtf-upload-bytes sess "u32" 2 (map-u32 (list 0 1))) "w5cs01"))
+         (hx128 (ok! (rtf/rtf-upload-bytes sess "f32" 256 (cat r0-pfx z15 p4096 z127)) "w5cx128"))
+         (hx127 (ok! (rtf/rtf-upload-bytes sess "f32" 254 (cat r0-pfx z14 p4096 z126)) "w5cx127")))
+    ;; (A) H1 bit-exact ranking witness: aligned D=128 and scalar D=127 into independent fresh poisoned buffers
+    (let ((r1a (cert-v3-probe! sess kv3 1 2 hq hx128 hg0 hs01 2 128 0 2 2 0 2 1 "w5c_h1a"))
+          (r1s (cert-v3-probe! sess kv3 1 2 hq hx127 hg0 hs01 2 127 0 2 2 0 2 1 "w5c_h1s")))
+      (chk-u32-list (cadr r1a) 0 (list 1 0) "V3a_H1_aligned_ids")
+      (chk-u32-list (car r1a) 0 (list 1266679808 1266679810) "V3a_H1_aligned_bits")
+      (chk-u32-list (cadr r1s) 0 (list 1 0) "V3a_H1_scalar_ids")
+      (chk-u32-list (car r1s) 0 (list 1266679808 1266679810) "V3a_H1_scalar_bits"))
+    ;; (B) sw=2 dual-parent p1 expansion witness: p0=0 is a dead end [0,0], only p1=1 reaches unique nearest node 2 [2,3] in 1 step
+    (let* ((hx4 (ok! (rtf/rtf-upload-bytes sess "f32" 512 (cat p1 z127 (pack-be32-hex "40000000") z127 (pack-u32-le 0) z127 (pack-be32-hex "40400000") z127)) "w5cx4"))
+           (hg4 (ok! (rtf/rtf-upload-bytes sess "u32" 8 (map-u32 (list 0 0 2 3 2 2 3 3))) "w5cg4"))
+           (rp1 (cert-v3-probe! sess kv3 1 2 hq hx4 hg4 hs01 4 128 2 4 1 1 2 1 "w5c_p1")))
+      (chk-u32-list (cadr rp1) 0 (list 2) "V3a_sw2_p1_expands_to_node2")
+      (free-all! sess (list hx4 hg4)))
+    ;; (C) M1 (n_seeds=32/33/63/64 + 1D 2nd-descent cap32 witness) + M2 (aligned/scalar S=3, S=65 no-wrap, split-1 +100003)
+    (let* ((hx1kz (ok! (rtf/rtf-upload-bytes sess "f32" 131072 (build-v3-x1024-z 0 1024 z127 nil)) "w5cx1k"))
+           (hx1k7 (ok! (rtf/rtf-upload-bytes sess "f32" 130048 (build-v3-x1024-z 0 1024 z126 nil)) "w5cx1k7"))
+           (hxd2 (ok! (rtf/rtf-upload-bytes sess "f32" 131072 (build-v3-d2-x 0 1024 z127 nil)) "w5cxd2"))
+           (hgd2 (ok! (rtf/rtf-upload-bytes sess "u32" 1024 (build-v3-d2-g 0 1024 nil)) "w5cgd2"))
+           (hs64 (ok! (rtf/rtf-upload-bytes sess "u32" 64 (build-seq-u32 200 264 nil)) "w5cs64"))
+           (hs743 (ok! (rtf/rtf-upload-bytes sess "u32" 1 (map-u32 (list 743))) "w5cs743"))
+           (hs0 (ok! (rtf/rtf-upload-bytes sess "u32" 1 (map-u32 (list 0))) "w5cs0")))
+      (chk-u32-list (cadr (cert-v3-probe! sess kv3 1 2 hq hx1kz hg0 hs64 1024 128 0 64 1 0 32 1 "w5c_m32")) 0 (list 875) "V3a_M1_aug_n32")
+      (chk-u32-list (cadr (cert-v3-probe! sess kv3 1 2 hq hx1kz hg0 hs64 1024 128 0 64 1 0 33 1 "w5c_m33")) 0 (list 875) "V3a_M1_aug_n33")
+      (chk-u32-list (cadr (cert-v3-probe! sess kv3 1 2 hq hx1kz hg0 hs64 1024 128 0 64 1 0 63 1 "w5c_m63")) 0 (list 875) "V3a_M1_aug_n63")
+      (chk-u32-list (cadr (cert-v3-probe! sess kv3 1 2 hq hx1kz hg0 hs64 1024 128 0 64 1 0 64 1 "w5c_m64")) 0 (list 200) "V3a_M1_noaug_n64")
+      ;; 1D 2nd-descent 33-seed cap32 witness: base returns (900, 0.0); uncapped 64-seed 2nd descent would return (529, 4.0)
+      (let ((rd2 (cert-v3-probe! sess kv3 1 2 hq hxd2 hgd2 hs64 1024 128 1 1 1 1 33 0 "w5c_d2c32")))
+        (chk-u32-list (cadr rd2) 0 (list 900) "V3a_M1_d2_cap32_id900")
+        (chk-u32-list (car rd2) 0 (list 0) "V3a_M1_d2_cap32_dist0"))
+      ;; M2: pre-merge per-split IDs [743,16,313] on aligned D=128 and scalar D=127, S=65 split 63/64 -> 1022/295, and split-1 +100003 -> 972
+      (chk-u32-list (cadr (cert-v3-probe! sess kv3 3 3 hq hx1kz hg0 hs743 1024 128 0 1 1 0 1 1 "w5c_m2a")) 0 (list 743 16 313) "V3a_M2_split_aligned_ids")
+      (chk-u32-list (cadr (cert-v3-probe! sess kv3 3 3 hq hx1k7 hg0 hs743 1024 127 0 1 1 0 1 1 "w5c_m2s")) 0 (list 743 16 313) "V3a_M2_split_scalar_ids")
+      (let ((b65 (cadr (cert-v3-probe! sess kv3 65 65 hq hx1kz hg0 hs743 1024 128 0 1 1 0 1 1 "w5c_m2_65"))))
+        (chk-u32-list b65 0 (list 743) "V3a_M2_S65_split0")
+        (chk-u32-list b65 63 (list 1022 295) "V3a_M2_S65_split63_64"))
+      (chk-u32-list (cadr (cert-v3-probe! sess kv3 2 2 hq hx1kz hg0 hs0 1024 128 0 64 1 0 1 1 "w5c_saug")) 1 (list 972) "V3a_split1_aug100003_node972")
+      (free-all! sess (list hx1kz hx1k7 hxd2 hgd2 hs64 hs743 hs0)))
+    (free-all! sess (list hq hg0 hs01 hx128 hx127))
+    t))
 
 (def- cert-vec-v3 ((sess rtf/RtFfiSession) (arch sym)) -> bool (!io !ffi)
   (let* ((kv3 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v3a_cagra_search" 256 0 (rvec/dw-ptx-v3a-cagra-search arch)) "kv3"))
@@ -912,7 +999,7 @@
          (hsd (ok! (rtf/rtf-upload-bytes sess "u32" 1 (map-u32 (list 3))) "v3s"))
          (hod (ok! (rtf/rtf-fill sess "f32" 16 999.0) "v3od"))
          (hoi (ok! (rtf/rtf-fill sess "u32" 16 999999) "v3oi")))
-    ;; Persistent CTA multi-query + partial seed slice + D=128 32-team exact bfly ordering
+    ;; Persistent CTA multi-query + partial seed slice + D=128 64-team exact bfly ordering
     (ok! (gexec/dw-gpu-launch! sess kv3 2 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hx)) (cat "r:u32:" (str hg)) (cat "r:u32:" (str hsd)) (cat "w:f32:" (str hod)) (cat "w:u32:" (str hoi)) "s:u32:8" "s:u32:4" "s:u32:4" "s:u32:2" "s:u32:4" "s:u32:2" "s:u32:4" "s:u32:1" "s:u32:0")) "v3_0")
     (ok! (rtf/rtf-sync sess) "v3s0")
     (chk-u32-list (ok! (rtf/rtf-download-bytes sess hoi) "v3dl0") 0 (list 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1) "V3a_multiq_visits_node0")
@@ -935,8 +1022,8 @@
            (hoi128 (ok! (rtf/rtf-fill sess "u32" 4 999999) "v3oi128")))
       (ok! (gexec/dw-gpu-launch! sess kv3 2 256 (list (cat "r:f32:" (str hq128)) (cat "r:f32:" (str hx128)) (cat "r:u32:" (str hg)) (cat "r:u32:" (str hsd)) (cat "w:f32:" (str hod128)) (cat "w:u32:" (str hoi128)) "s:u32:2" "s:u32:4" "s:u32:128" "s:u32:2" "s:u32:4" "s:u32:2" "s:u32:4" "s:u32:1" "s:u32:0")) "v3_128")
       (ok! (rtf/rtf-sync sess) "v3s128")
-      (chk-u32-list (ok! (rtf/rtf-download-bytes sess hoi128) "v3dl128i") 0 (list 1 0 2 3) "V3a_D128_team32_fast_ids")
-      (chk-u32-list (ok! (rtf/rtf-download-bytes sess hod128) "v3dl128d") 0 (list 1266679808 1266679809 0) "V3a_D128_team32_fast_dists")
+      (chk-u32-list (ok! (rtf/rtf-download-bytes sess hoi128) "v3dl128i") 0 (list 1 0 2 3) "V3a_D128_team64_fast_ids")
+      (chk-u32-list (ok! (rtf/rtf-download-bytes sess hod128) "v3dl128d") 0 (list 1266679808 1266679809 0) "V3a_D128_team64_fast_dists")
       (free-all! sess (list hq128 hx128 hod128 hoi128)))
     ;; V3a N=1024 D=128 2-descent certification: (1) K=12 preserves all 12 ranks, (2) 0xffffffff seed stays sentinel, (3) 2-descent traversal + merge under 4-tool compute-sanitizer!
     (let* ((z127 (rep-bytes (pack-u32-le 0) 127 nil))
@@ -971,7 +1058,44 @@
       (ok! (gexec/dw-gpu-launch! sess kv3 1 256 (list (cat "r:f32:" (str hq1k)) (cat "r:f32:" (str hx1k)) (cat "r:u32:" (str hg1k)) (cat "r:u32:" (str hstrav)) (cat "w:f32:" (str hod12)) (cat "w:u32:" (str hoitrav)) "s:u32:1" "s:u32:1024" "s:u32:128" "s:u32:16" "s:u32:64" "s:u32:10" "s:u32:40" "s:u32:4" "s:u32:0")) "v3_trv")
       (ok! (rtf/rtf-sync sess) "v3strv")
       (chk-u32-list (ok! (rtf/rtf-download-bytes sess hoitrav) "v3dltrv") 0 (list 0 1 2 3 4 5 6 7 8 9) "V3a_2desc_N1024_traverse_top10")
+      ;; (5) Wave 5C: single-descent s_init_epoch=1 skips Descent 2 (only [394..397, 743..746], no [16..19])
+      (ok! (gexec/dw-gpu-launch! sess kv3 1 256 (list (cat "r:f32:" (str hq1k)) (cat "r:f32:" (str hx1k)) (cat "r:u32:" (str hg1k)) (cat "r:u32:" (str hs743)) (cat "w:f32:" (str hod12)) (cat "w:u32:" (str hoi12)) "s:u32:1" "s:u32:1024" "s:u32:128" "s:u32:16" "s:u32:64" "s:u32:8" "s:u32:0" "s:u32:4" "s:u32:1")) "v3_1d")
+      (ok! (rtf/rtf-sync sess) "v3s1d")
+      (chk-u32-list (ok! (rtf/rtf-download-bytes sess hoi12) "v3dl1d") 0 (list 394 395 396 397 743 744 745 746) "V3a_1desc_epoch1_skips_descent2")
+      ;; (6) Wave 5C: 2D (Q=1, S=3) parallel split-descent + dw_ptx_v2_merge_topk + short-output guard
+      (let* ((kvm (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v2_merge_topk" 256 0 (rvec/dw-ptx-v2-merge-topk arch)) "kvm3"))
+             (hpd3 (ok! (rtf/rtf-fill sess "f32" 30 999.0) "v3pd3")) (hpi3 (ok! (rtf/rtf-fill sess "u32" 30 999999) "v3pi3"))
+             (hod3 (ok! (rtf/rtf-fill sess "f32" 10 999.0) "v3od3")) (hoi3 (ok! (rtf/rtf-fill sess "u32" 10 999999) "v3oi3"))
+             (hsh (ok! (rtf/rtf-fill sess "u32" 10 777777) "v3sh")))
+        (ok! (gexec/dw-gpu-launch2d! sess kv3 1 3 256 (list (cat "r:f32:" (str hq1k)) (cat "r:f32:" (str hx1k)) (cat "r:u32:" (str hg1k)) (cat "r:u32:" (str hs743)) (cat "w:f32:" (str hpd3)) (cat "w:u32:" (str hpi3)) "s:u32:1" "s:u32:1024" "s:u32:128" "s:u32:16" "s:u32:64" "s:u32:10" "s:u32:1" "s:u32:4" "s:u32:0")) "v3_s3")
+        (ok! (gexec/dw-gpu-launch! sess kvm 1 256 (list (cat "r:f32:" (str hpd3)) (cat "r:u32:" (str hpi3)) (cat "w:f32:" (str hod3)) (cat "w:u32:" (str hoi3)) "s:u32:1" "s:u32:3" "s:u32:10" "s:u32:0")) "v3_m3")
+        (ok! (rtf/rtf-sync sess) "v3ss3")
+        (chk-u32-list (ok! (rtf/rtf-download-bytes sess hoi3) "v3dls3") 0 (list 0 1 2 3 4 5 6 7 8 9) "V3a_2D_S3_split_merge_top10")
+        ;; Invalid seed stays sentinel across all S=3 splits
+        (ok! (gexec/dw-gpu-launch2d! sess kv3 1 3 256 (list (cat "r:f32:" (str hq1k)) (cat "r:f32:" (str hx1k)) (cat "r:u32:" (str hg1k)) (cat "r:u32:" (str hsbad)) (cat "w:f32:" (str hpd3)) (cat "w:u32:" (str hpi3)) "s:u32:1" "s:u32:1024" "s:u32:128" "s:u32:16" "s:u32:64" "s:u32:10" "s:u32:0" "s:u32:1" "s:u32:0")) "v3_s3b")
+        (ok! (gexec/dw-gpu-launch! sess kvm 1 256 (list (cat "r:f32:" (str hpd3)) (cat "r:u32:" (str hpi3)) (cat "w:f32:" (str hod3)) (cat "w:u32:" (str hoi3)) "s:u32:1" "s:u32:3" "s:u32:10" "s:u32:0")) "v3_m3b")
+        (ok! (rtf/rtf-sync sess) "v3ss3b")
+        (chk-u32-list (ok! (rtf/rtf-download-bytes sess hoi3) "v3dls3b") 0 (list 4294967295 4294967295 4294967295 4294967295) "V3a_2D_S3_invalid_seed_stays_sentinel")
+        ;; Short output buffer guards (10 < Q*S*K=30): test short-dist-only, short-id-only, and both-short independently
+        (let ((hshd (ok! (rtf/rtf-fill sess "f32" 10 999.0) "v3shd"))
+              (hpd3g (ok! (rtf/rtf-fill sess "f32" 30 999.0) "v3pd3g"))
+              (hpi3g (ok! (rtf/rtf-fill sess "u32" 30 777777) "v3pi3g")))
+          (ok! (gexec/dw-gpu-launch2d! sess kv3 1 3 256 (list (cat "r:f32:" (str hq1k)) (cat "r:f32:" (str hx1k)) (cat "r:u32:" (str hg1k)) (cat "r:u32:" (str hs743)) (cat "w:f32:" (str hshd)) (cat "w:u32:" (str hpi3g)) "s:u32:1" "s:u32:1024" "s:u32:128" "s:u32:16" "s:u32:64" "s:u32:10" "s:u32:1" "s:u32:4" "s:u32:0")) "v3_shdo")
+          (ok! (rtf/rtf-sync sess) "v3sshdo")
+          (chk-all-u32 (ok! (rtf/rtf-download-bytes sess hshd) "v3dlshdo") 0 10 1148829696 "V3a_short_dist_only_dist_untouched")
+          (chk-all-u32 (ok! (rtf/rtf-download-bytes sess hpi3g) "v3dlshdoi") 0 30 777777 "V3a_short_dist_only_id_untouched")
+          (ok! (gexec/dw-gpu-launch2d! sess kv3 1 3 256 (list (cat "r:f32:" (str hq1k)) (cat "r:f32:" (str hx1k)) (cat "r:u32:" (str hg1k)) (cat "r:u32:" (str hs743)) (cat "w:f32:" (str hpd3g)) (cat "w:u32:" (str hsh)) "s:u32:1" "s:u32:1024" "s:u32:128" "s:u32:16" "s:u32:64" "s:u32:10" "s:u32:1" "s:u32:4" "s:u32:0")) "v3_shio")
+          (ok! (rtf/rtf-sync sess) "v3sshio")
+          (chk-all-u32 (ok! (rtf/rtf-download-bytes sess hpd3g) "v3dlshiod") 0 30 1148829696 "V3a_short_id_only_dist_untouched")
+          (chk-all-u32 (ok! (rtf/rtf-download-bytes sess hsh) "v3dlshio") 0 10 777777 "V3a_short_id_only_id_untouched")
+          (ok! (gexec/dw-gpu-launch2d! sess kv3 1 3 256 (list (cat "r:f32:" (str hq1k)) (cat "r:f32:" (str hx1k)) (cat "r:u32:" (str hg1k)) (cat "r:u32:" (str hs743)) (cat "w:f32:" (str hshd)) (cat "w:u32:" (str hsh)) "s:u32:1" "s:u32:1024" "s:u32:128" "s:u32:16" "s:u32:64" "s:u32:10" "s:u32:1" "s:u32:4" "s:u32:0")) "v3_sh")
+          (ok! (rtf/rtf-sync sess) "v3ssh")
+          (chk-all-u32 (ok! (rtf/rtf-download-bytes sess hshd) "v3dlshd") 0 10 1148829696 "V3a_2D_S3_short_dist_all_untouched")
+          (chk-all-u32 (ok! (rtf/rtf-download-bytes sess hsh) "v3dlsh") 0 10 777777 "V3a_2D_S3_short_id_all_untouched")
+          (free-all! sess (list hshd hpd3g hpi3g)))
+        (free-all! sess (list hpd3 hpi3 hod3 hoi3 hsh)))
       (free-all! sess (list hx1k hg1k hq1k hs12 hsbad hstrav hs743 hod12 hoi12 hoitrav)))
+    (cert-vec-v3-w5c sess kv3)
     (free-all! sess (list hq hx hg hsd hod hoi))
     t))
 

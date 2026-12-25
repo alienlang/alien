@@ -1227,6 +1227,7 @@ def run_cell_interleaved(
         "samples_per_block": 2 * per_half,
         "speedup_geomean": round(gm, 4),
         "bca_ci95": [round(ci_lo, 4), round(ci_hi, 4)],
+        "block_ratios": [float(x) for x in block_ratios],
     }
     if extra:
         row.update(extra)
@@ -1321,6 +1322,7 @@ def run_cell_interleaved(
         if a_pq is not None and r_pq is not None:
             d_lo, d_hi = paired_recall_diff_ci95(a_pq, r_pq)
             row["paired_recall_diff_ci95"] = [round(d_lo, 6), round(d_hi, 6)]
+            row["per_query_recall10"] = [[round(float(a), 4), round(float(r), 4)] for a, r in zip(a_pq, r_pq)]
         row["index_sha256"] = runner.get("index_sha256")
         recall_ok = (
             a_rec10 is not None
@@ -1330,12 +1332,8 @@ def run_cell_interleaved(
         )
         row["recall_ok"] = recall_ok
         if cid == "V3a_GraphANN_CAGRA_HNSW_1Mx128_Q64":
-            if recall_ok:
-                row["preflight_status"] = "MATCHED_RECALL_COMPARISON"
-                row["verdict"] = "MATCHED_RECALL_COMPARISON"
-            else:
-                row["preflight_status"] = "ACTIVE_WIP_RECALL_GAP"
-                row["verdict"] = "ACTIVE_WIP_RECALL_GAP"
+            row["preflight_status"] = "MATCHED_RECALL_COMPARISON" if recall_ok else "ACTIVE_WIP_RECALL_GAP"
+            row["verdict"] = "WIN" if (recall_ok and a_rec10 >= r_rec10 and ci_lo > 1.0) else ("ACTIVE_WIP" if recall_ok else "ACTIVE_WIP_RECALL_GAP")
             return row
         if not recall_ok:
             row["verdict"] = "RECALL_FAIL"
@@ -1472,7 +1470,7 @@ def main() -> int:
         "results": results,
     }
     with open(args.out_json, "w") as f:
-        json.dump(payload, f, indent=2)
+        f.write(__import__("re").sub(r'("(?:block_ratios|per_query_recall10)": )(\[[\s0-9.,eE+\[\]-]+\])', lambda m: m.group(1) + __import__("re").sub(r"\s+", "", m.group(2)), json.dumps(payload, indent=2)))
     print(json.dumps(payload["summary"], indent=2))
     return 0
 
