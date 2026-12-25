@@ -6,8 +6,8 @@
 ;;;      of .github/workflows/multi-target.yml, or explicitly listed in tools/ci/ci_test_allowlist.sexp with
 ;;;      an audited hardware/subset tag (`requires-gpu`, `requires-kvm`, `requires-device`, or
 ;;;      `subset-covered-by:<ci-invoked-target>`).
-;;;   3. Every `tests/<domain>/` directory containing `*.aln` files is exercised by at least one Makefile
-;;;      `test-*` target (or a runner `.aln` script / `build/alien-test` / `build/alien-ir-verify` referenced
+;;;   3. Every `tests/<domain>/` directory containing `*.aln` or `*.als` files is exercised by at least one Makefile
+;;;      `test-*` target (or a runner `.aln`/`.als` script / `build/alien-test` / `build/alien-ir-verify` referenced
 ;;;      by a `test-*` target).
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln [--self-test | --staged | --rev REV]
@@ -48,7 +48,7 @@
      (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat rev ":" path)) "")))
        (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil ""))))))
 
-;; List all `tests/**/*.aln` paths in working tree (`fs`), staged index (`staged`), or git tree (`rev`).
+;; List all `tests/` paths (for `.aln`/`.als` domain coverage) in working tree (`fs`), staged index (`staged`), or git tree (`rev`).
 (def- list-test-files ((mode str) (rev str)) -> (pair bool (list str)) (!fs-ro !exec !try)
   (cond
     ((equal mode "fs")
@@ -67,7 +67,7 @@
          (cons t (split-nul-loop (at r 1) 0 (len (at r 1)) 0 nil))
          (cons nil nil))))))
 
-;; Load all referenced runner `.aln` scripts into a path -> text map (missing scripts are omitted, failing closed if needed).
+;; Load all referenced runner `.aln`/`.als` scripts into a path -> text map (missing scripts are omitted, failing closed if needed).
 (def- load-runner-texts ((mode str) (rev str) (paths (list str)) (m (map str str))) -> (map str str) (!fs-ro !exec !try)
   (if (null paths)
     m
@@ -92,7 +92,7 @@
        (let* ((mk-text (cdr r-mk))
               (mk-r (cov/parse-makefile-test-targets mk-text))
               (all-rec (cov/join-makefile-recipes (at mk-r 0) (at mk-r 2)))
-              (refs0 (cov/extract-aln-script-refs all-rec))
+              (refs0 (cov/extract-recipe-script-refs all-rec))
               (refs (if (s/contains all-rec "build/alien-test") (cons "tools/xa_run_tests.aln" refs0) refs0))
               (rtexts (load-runner-texts mode rev refs (map)))
               (res (cov/check-ci-coverage mk-text (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts)))

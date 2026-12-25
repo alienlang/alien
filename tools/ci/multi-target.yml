@@ -206,8 +206,8 @@ jobs:
           if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
             git fetch --no-tags origin "$BEFORE_SHA"
           fi
-          # Fail closed if any .aln file entered docs-fast (docs-fast cache omits build/alien-fmt).
-          aln_changed=$(git diff --no-renames --name-only "$BEFORE_SHA" "$HEAD_SHA" -- '*.aln')
+          # Fail closed if any .aln or .als file entered docs-fast (docs-fast cache omits build/alien-fmt).
+          aln_changed=$(git diff --no-renames --name-only "$BEFORE_SHA" "$HEAD_SHA" -- '*.aln' '*.als')
           test -z "$aln_changed"
           TRUSTED_DIR=$(mktemp -d)
           trap 'rm -rf -- "$TRUSTED_DIR"' EXIT
@@ -1029,7 +1029,7 @@ jobs:
               ;;
             7)
               echo "::group::make test-touch"
-              if ! make test-touch; then FAILED+=("test-touch"); fi
+              if ! ALIEN_TOUCH_SLOW_HOST=1 make test-touch; then FAILED+=("test-touch"); fi
               echo "::endgroup::"
               echo "::group::make test-touch-native-codegen"
               if ! make test-touch-native-codegen; then FAILED+=("test-touch-native-codegen"); fi

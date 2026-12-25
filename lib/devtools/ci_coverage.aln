@@ -60,6 +60,7 @@
   ;; Positive and negative checks of the hook-side policy. Returns t when every check holds.
   (def run-self-test () -> bool
     (and (any-trigger-p (list "docs/a.md" "tests/db/a.aln"))
+         (any-trigger-p (list "docs/a.md" "tests/db/a.als"))
          (any-trigger-p (list "tools/ci/multi-target.yml"))
          (any-trigger-p (list "Makefile"))
          (any-trigger-p (list ".github/workflows/multi-target.yml"))
