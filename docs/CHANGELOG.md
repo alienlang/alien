@@ -14,6 +14,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Split AlienDB Mobile test drivers, Web SDK probes and mutant fixtures into modules without changing coverage.
 
+- The [AlienDiffusion checkpoint verifier](designs/ml/alien-diffusion-design.md) is now pure Alien and needs no Python.
+  It refuses symbolic links inside checkpoints and malformed manifests, and replaces its output file atomically.
+
 - Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
 
 - Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.

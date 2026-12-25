@@ -1,0 +1,254 @@
+;;; tests/ml/diffusion/verify_manifest_core_checks.aln -- Pure checks of verify_manifest_core.aln (compiles with --caps
+;;; none), and the sample checkpoints of verify_manifest_test.aln. The two frozen digests come from the Python program
+;;; that the Alien one replaced.
+
+(module verify_manifest_core_checks
+  (import verify_manifest_core :as core)
+  (import crypto :as crypto)
+  (import result :as res)
+  (export checks fill sample-files sample-manifest big-int replace-first)
+
+  (type StrList (list str))
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "verify_manifest_core: " label))))
+
+  ;; Raise unless two texts are equal, and show both.
+  (def- same ((got str) (want str) (label str)) -> bool
+    (require (equal got want) (cat label ": got " got ", expected " want)))
+
+  ;; ---- Sample checkpoints ----
+
+  ;; First n bytes of a text that is repeated without end.
+  (def fill ((text str) (n i64)) -> str
+    (if (fx>= (len text) n) (sub text 0 n) (fill (cat text text) n)))
+
+  ;; File sizes around the block sizes of SHA-256 and of the reader, used in turn.
+  (def- sizes () -> (list i64)
+    (list 0 1 55 56 63 64 65 4096 1048575 1048576 1048577 1048639 1048640 2097153))
+
+  ;; Path and content of each required file of a checkpoint; i counts the files of both.
+  (def- files-of ((rels StrList) (i i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null rels)
+      (reverse acc)
+      (files-of (cdr rels) (fx+ i 1) (cons (cons (car rels) (fill (cat (car rels) "\n") (nth (fxmod i 14) (sizes)))) acc))))
+
+  ;; Path and content of each required file of FLUX or, with nil, of DiT.
+  (def sample-files ((flux bool)) -> (list (pair str str))
+    (if flux
+      (files-of (core/spec-required (core/flux)) 0 nil)
+      (files-of (core/spec-required (core/dit)) (len (core/spec-required (core/flux))) nil)))
+
+  ;; Lowercase hex digest of a text.
+  (def- digest ((text str)) -> str
+    (crypto/hex-encode (sha256 text)))
+
+  ;; Entry of a text.
+  (def- entry ((text str)) -> core/Entry
+    (core/make-entry (len text) (digest text)))
+
+  ;; Entries of sample files.
+  (def- entries ((files (list (pair str str))) (acc core/Entries)) -> core/Entries
+    (if (null files) acc (entries (cdr files) (put acc (car (car files)) (entry (cdr (car files)))))))
+
+  ;; Manifest of the sample checkpoints.
+  (def sample-manifest () -> str
+    (core/report (entries (sample-files t) (map)) (entries (sample-files nil) (map))))
+
+  ;; ---- Arguments ----
+
+  ;; Outcome of a command line as text.
+  (def- outcome ((args StrList)) -> str
+    (match (core/parse-args args)
+      ((core/Help) "help")
+      ((core/Bad msg) msg)
+      ((core/Run a)
+       (string-join (list (core/args-flux a) (core/args-dit a) (core/args-out a) (core/args-expected a)
+                          (if (core/args-generate a) "generate" "verify")) "|"))))
+
+  ;; Check pairs of a command line and its outcome.
+  (def- check-args ((cases (list (pair StrList str)))) -> bool
+    (if (null cases)
+      t
+      (let ((c (car cases)))
+        (and (same (outcome (car c)) (cdr c) (cat "arguments " (string-join (car c) " "))) (check-args (cdr cases))))))
+
+  ;; Complete, incomplete, unknown, repeated and shortened options.
+  (def- args-checks () -> bool
+    (check-args
+      (list (cons (list "--flux-dir" "f" "--dit-dir" "d") "f|d|||verify")
+            (cons (list "--dit-dir=d" "--generate-manifest" "--out-json" "o" "--flux-dir=-f") "-f|d|o||generate")
+            (cons (list "--flux-dir" "" "--dit-dir" "-" "--expected-manifest=a=b") "|-||a=b|verify")
+            (cons (list "--fl" "f" "--d=d" "--e" "m" "--g") "f|d||m|generate")
+            (cons (list "--help") "help")
+            (cons (list "--flux-dir" "f" "-h") "help")
+            (cons nil "the following arguments are required: --flux-dir, --dit-dir")
+            (cons (list "--dit-dir" "d" "x") "the following arguments are required: --flux-dir")
+            (cons (list "--flux-dir" "f" "--dit-dir" "d" "x" "--bogus=1") "unrecognized arguments: x --bogus=1")
+            (cons (list "--flux-dir" "f" "--dit-dir" "d" "--" "--help") "unrecognized arguments: -- --help")
+            (cons (list "--flux-dirs" "f" "--help") "unrecognized arguments: --flux-dirs f")
+            (cons (list "--help" "--bogus") "unrecognized arguments: --bogus")
+            (cons (list "--=x" "--help") "unrecognized arguments: --=x")
+            (cons (list "--help=x") "argument -h/--help: ignored explicit argument 'x'")
+            (cons (list "--generate-manifest=") "argument --generate-manifest: ignored explicit argument ''")
+            (cons (list "--flux-dir" "--dit-dir" "d") "argument --flux-dir: expected one argument")
+            (cons (list "--out-json" "--flux-dir" "f") "argument --out-json: expected one argument")
+            (cons (list "--help" "--expected-manifest") "argument --expected-manifest: expected one argument")
+            (cons (list "--dit-dir" "-1") "argument --dit-dir: expected one argument")
+            (cons (list "--flux-dir" "f" "--dit-dir" "d" "--out-json=-1") "f|d|-1||verify")
+            (cons (list "--flux-dir" "f" "--dit-dir" "d" "--out-json" "-1") "argument --out-json: expected one argument")
+            (cons (list "--flux-dir" "f" "--dit-dir" "d" "--out-json" "--generate-manifest") "argument --out-json: expected one argument")
+            (cons (list "--flux-dir" "f" "--dit-dir" "d" "--out-json=--generate-manifest") "f|d|--generate-manifest||verify")
+            (cons (list "--dit-dir" "d" "--dit-dir=e") "argument --dit-dir: given more than once")
+            (cons (list "--dit-dir=" "--dit-dir" "e") "argument --dit-dir: given more than once")
+            (cons (list "--generate-manifest" "--generate-manifest") "argument --generate-manifest: given more than once")
+            (cons (list "--generate-manifest" "--g") "argument --generate-manifest: given more than once")
+            (cons (list "--g" "--flux-dir" "f" "--generate-manifest=1") "argument --generate-manifest: given more than once")
+            (cons (list "-h" "--help") "argument -h/--help: given more than once")
+            (cons (list "--help" "--bogus" "-h") "argument -h/--help: given more than once"))))
+
+  ;; Error of a mode without its manifest, or "".
+  (def- mode-error ((args StrList)) -> str
+    (match (core/parse-args (append (list "--flux-dir" "f" "--dit-dir" "d") args))
+      ((core/Run a) (or (core/args-error a) ""))
+      ((core/Help) "help")
+      ((core/Bad msg) msg)))
+
+  ;; Each mode needs its own manifest option, and an empty path counts as none.
+  (def- mode-checks () -> bool
+    (let ((pin (cat "ERROR: --expected-manifest is required to authenticate digests "
+                    "(pass --generate-manifest to record a new manifest)"))
+          (out "ERROR: --generate-manifest requires --out-json"))
+      (and (same (mode-error nil) pin "no manifest")
+           (same (mode-error (list "--expected-manifest=" "--out-json" "o")) pin "empty manifest")
+           (same (mode-error (list "--generate-manifest" "--expected-manifest" "m")) out "no output")
+           (same (mode-error (list "--generate-manifest" "--out-json" "")) out "empty output")
+           (same (mode-error (list "--generate-manifest" "--out-json" "o")) "" "generate")
+           (same (mode-error (list "--expected-manifest" "m")) "" "verify"))))
+
+  ;; ---- Manifests ----
+
+  ;; The integer 10^350, which is infinity as a binary64 number.
+  (def big-int () -> str
+    (cat "1" (fill "0" 350)))
+
+  ;; Error of a manifest, or "ok" and the numbers of its entries.
+  (def- manifest-outcome ((text str)) -> str
+    (match (core/parse-manifest text)
+      ((res/Err e) e)
+      ((res/Ok p) (cat "ok " (str (map-len (core/pins-flux p))) " " (str (map-len (core/pins-dit p)))))))
+
+  ;; text with its first occurrence of old replaced.
+  (def replace-first ((text str) (old str) (new str)) -> str
+    (let ((i (string-find text old 0)))
+      (if (fx< i 0) (error (cat "no " old " in the sample")) (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+  ;; Manifest with one FLUX entry of a given JSON text.
+  (def- with-entry ((v str)) -> str
+    (cat "{\"flux\":{\"files\":{\"a\":" v "}},\"dit\":{\"files\":{\"b\":null}}}"))
+
+  ;; An entry from the JSON texts of its two values.
+  (def- entry-json ((size str) (sha str)) -> str
+    (cat "{\"bytes\":" size ",\"sha256\":" sha "}"))
+
+  ;; Check that all manifests give an error that begins with a text.
+  (def- rejected ((texts StrList) (prefix str)) -> bool
+    (or (null texts)
+        (let ((got (manifest-outcome (car texts))))
+          (and (require (string-eq-at got 0 (cat "ERROR: expected manifest " prefix)) (cat "manifest " (car texts) ": " got))
+               (rejected (cdr texts) prefix)))))
+
+  ;; Manifests in place of FLUX, then of DiT, for each JSON text of a list.
+  (def- models ((vs StrList) (acc StrList)) -> StrList
+    (if (null vs)
+      acc
+      (let ((good "{\"files\":{\"a\":null}}"))
+        (models (cdr vs)
+          (cons (cat "{\"flux\":" (car vs) ",\"dit\":" good "}") (cons (cat "{\"flux\":" good ",\"dit\":" (car vs) "}") acc))))))
+
+  ;; Texts of a list, each wrapped as the value of an unrelated nested member.
+  (def- extras ((vs StrList) (acc StrList)) -> StrList
+    (if (null vs)
+      acc
+      (extras (cdr vs) (cons (cat "{\"z\":[{\"q\":" (car vs) "}]," (sub (with-entry "null") 1 (len (with-entry "null")))) acc))))
+
+  ;; Manifests of each entry text of a list.
+  (def- with-entries ((vs StrList) (acc StrList)) -> StrList
+    (if (null vs) acc (with-entries (cdr vs) (cons (with-entry (car vs)) acc))))
+
+  ;; n entries of a "files" object.
+  (def- many ((n i64) (acc StrList)) -> str
+    (if (fx= n 0)
+      (string-join acc ",")
+      (many (fx- n 1) (cons (cat "\"f" (str n) "\":" (entry-json (str n) (cat "\"" (fill "0a" 64) "\""))) acc))))
+
+  ;; The names "f1" to "fn".
+  (def- names ((n i64) (acc StrList)) -> StrList
+    (if (fx= n 0) acc (names (fx- n 1) (cons (cat "f" (str n)) acc))))
+
+  ;; Members with the same value for all keys.
+  (def- members ((keys StrList) (v str) (acc StrList)) -> StrList
+    (if (null keys) (reverse acc) (members (cdr keys) v (cons (cat "\"" (car keys) "\":" v) acc))))
+
+  ;; Several malformed entries give the error of the first one in byte order, wherever it is in the text. It is neither the
+  ;; valid entry nor the null one before it.
+  (def- order-checks ((sha str)) -> bool
+    (let* ((first (lambda ((bad StrList) (key str)) -> bool
+                    (let ((text (string-join (append (list (cat "\"!\":" (entry-json "1" sha)) "\" \":null") (members bad "1" nil)) ",")))
+                      (rejected (list (cat "{\"flux\":{\"files\":{" text "}},\"dit\":{\"files\":{\"b\":1}}}")
+                                      (cat "{\"dit\":{\"files\":{\"b\":1}},\"flux\":{\"files\":{" text "}}}"))
+                        (cat "entry \"" key "\" of 'flux'")))))
+           (keys (list "b" "a\\u00e9" "abc" "ab" "a~" "abd" "b0"))
+           (numbers (names 3000 nil)))
+      (and (first keys "ab") (first (reverse keys) "ab") (first (list "b" "a\\u00e9" "a~") "a~") (first (list "z" "") "")
+           (first numbers "f1") (first (reverse numbers) "f1"))))
+
+  ;; Accepted manifests, and each kind of malformed one.
+  (def- manifest-checks () -> bool
+    (let* ((sha (fill "0123456789abcdef" 64)) (q (cat "\"" sha "\"")) (big (big-int)))
+      (and
+        (order-checks q)
+        (same (manifest-outcome (sample-manifest)) "ok 16 7" "sample")
+        (same (manifest-outcome (with-entry (entry-json "0" q))) "ok 1 0" "null entry")
+        (same (manifest-outcome (car (extras (list (cat "[-5,1.5e300,true,\"x\",1" (fill "0" 300) "]")) nil))) "ok 0 0" "unrelated values")
+        (same (manifest-outcome (cat "{\"flux\":{\"files\":{" (many 20000 nil) "}},\"dit\":{\"files\":{\"b\":null}}}")) "ok 20000 0" "many")
+        (rejected (list "" "{" "nul" "{}{}" "\"\\ud800\"" "{\"flux\":1,\"flux\":1,\"dit\":1}" (cat (sample-manifest) "x")) "is not valid JSON")
+        (rejected (extras (list "NaN" "Infinity" "-Infinity" "1e999" "{\"a\":1,\"a\":1}") nil) "is not valid JSON")
+        (rejected (list "[]" "null" "1" "\"flux dit\"" "{}" "{\"flux\":{}}" "{\"dit\":{}}") "must contain both")
+        (rejected (extras (list big (cat "-" big)) nil) "has an integer outside")
+        (rejected (list (with-entry (entry-json big q))) "has an integer outside")
+        (rejected (models (list "{}" "[]" "null" "1" "\"x\"" "{\"files\":{}}" "{\"files\":[1]}" "{\"files\":null}") nil) "'files' maps")
+        (rejected (with-entries (list "{}" "[]" "5" "\"s\"" "false" "{\"bytes\":1}" (cat "{\"sha256\":" q "}")) nil) "entry \"a\" of 'flux'")
+        (rejected (with-entries (list (entry-json "\"1\"" q) (entry-json "-1" q) (entry-json "1.0" q) (entry-json "true" q)
+                                      (entry-json "9999999999999999999999" q) (entry-json "1" "1") (entry-json "1" "\"\"")
+                                      (entry-json "1" (cat "\"" (sub sha 1 64) "\"")) (entry-json "1" (cat "\"" sha "0\""))
+                                      (entry-json "1" (cat "\"" (sub sha 1 64) "A\"")) (entry-json "1" (cat "\"" (sub sha 1 64) "g\""))) nil)
+                  "entry \"a\" of 'flux'"))))
+
+  ;; ---- Results ----
+
+  ;; Comparison of one file, with the messages of the Python program.
+  (def- entry-checks () -> bool
+    (let* ((a (entry "a")) (b (entry "b")) (pins (put (map) "x" a)))
+      (and (require (null (core/check-entry "x" a pins)) "equal entry")
+           (same (or (core/check-entry "y" a pins) "") "ValueError: Expected manifest missing pin for y" "missing pin")
+           (same (or (core/check-entry "x" b pins) "")
+                 (cat "ValueError: Checkpoint digest mismatch for x: got (1B, " (digest "b") "), expected (1B, " (digest "a") ")") "digest")
+           (same (or (core/check-entry "x" (core/make-entry 2 (digest "a")) pins) "")
+                 (cat "ValueError: Checkpoint digest mismatch for x: got (2B, " (digest "a") "), expected (1B, " (digest "a") ")") "size"))))
+
+  ;; All pinned paths, one per line.
+  (def- all-paths () -> str
+    (string-join (append (core/spec-shadows (core/flux)) (core/spec-shadows (core/dit))
+                         (core/spec-required (core/flux)) (core/spec-required (core/dit))) "\n"))
+
+  ;; Run all checks. Raises at the first failure.
+  (def checks () -> bool
+    (and (args-checks) (mode-checks) (manifest-checks) (entry-checks)
+         (same (digest (all-paths)) "b55646ccf59b13e52035a8a0be5acdbd547938fd981d79636bbcfaf9dd60294d" "pinned paths")
+         (same (digest (sample-manifest)) "451c99055ade1746d841c542bb86106fca15e6b5d303aaa95e7f80e79d2f4650" "report")
+         (same (core/join-path "" "a/b") "a/b" "empty directory")
+         (same (core/join-path "/" "a") "/a" "root")
+         (same (core/join-path "x//" "a") "x//a" "slash")
+         (same (core/join-path "x" "a") "x/a" "join"))))

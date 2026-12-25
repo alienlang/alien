@@ -1,0 +1,275 @@
+;;; bench/ml/diffusion/verify_manifest_core.aln -- Pure core of verify_manifest.aln (compiles with --caps none):
+;;;   - command-line arguments, with the messages of the Python argparse program that this port replaces
+;;;   - the two pinned checkpoints: revision, license, required files and files that must not exist
+;;;   - strict parsing of an expected manifest, comparison of one file with it, and the report
+
+(module verify_manifest_core
+  (import result :as res)
+  (import sjson :as j)
+  (export Spec spec-shadows spec-required flux dit
+          Entry make-entry Entries
+          Args args-flux args-dit args-out args-expected args-generate
+          Cli Help Bad Run parse-args usage-text help-text args-error
+          Pins make-pins pins-flux pins-dit parse-manifest
+          join-path check-entry report summary)
+
+  (type StrList (list str))
+
+  ;; ---- Pinned checkpoints ----
+
+  ;; One checkpoint. A shadow file is one that a loader could pick up instead of the pinned files, so it must not exist.
+  (struct Spec (repo str) (commit str) (license str) (shadows StrList) (required StrList))
+
+  ;; FLUX.1 lite. The model card recommends 22 to 30 steps; latency benchmarks also run 8 steps.
+  (def flux () -> Spec
+    (make-spec "Freepik/flux.1-lite-8B-alpha" "812d376439b6e37b0e6f6dd401b2a98b1effacdb" "FLUX.1-dev Non-Commercial License"
+      (list "transformer/diffusion_pytorch_model.safetensors"
+            "text_encoder_2/model.safetensors"
+            "vae/diffusion_pytorch_model.safetensors.index.json"
+            "text_encoder/model.safetensors.index.json")
+      (list "transformer/config.json"
+            "transformer/diffusion_pytorch_model.safetensors.index.json"
+            "transformer/diffusion_pytorch_model-00001-of-00002.safetensors"
+            "transformer/diffusion_pytorch_model-00002-of-00002.safetensors"
+            "vae/config.json"
+            "vae/diffusion_pytorch_model.safetensors"
+            "scheduler/scheduler_config.json"
+            "text_encoder/config.json"
+            "text_encoder/model.safetensors"
+            "text_encoder_2/config.json"
+            "text_encoder_2/model.safetensors.index.json"
+            "text_encoder_2/model-00001-of-00002.safetensors"
+            "text_encoder_2/model-00002-of-00002.safetensors"
+            "tokenizer/vocab.json"
+            "tokenizer/merges.txt"
+            "tokenizer_2/tokenizer.json")))
+
+  ;; DiT-XL/2 at 256x256, with the published .bin files and their converted safetensors.
+  (def dit () -> Spec
+    (make-spec "facebook/DiT-XL-2-256" "eab87f77abd5aef071a632f08807fbaab0b704d0" "CC-BY-NC-4.0"
+      (list "transformer/diffusion_pytorch_model.safetensors.index.json"
+            "vae/diffusion_pytorch_model.safetensors.index.json")
+      (list "transformer/config.json"
+            "transformer/diffusion_pytorch_model.bin"
+            "transformer/diffusion_pytorch_model.safetensors"
+            "vae/config.json"
+            "vae/diffusion_pytorch_model.bin"
+            "vae/diffusion_pytorch_model.safetensors"
+            "scheduler/scheduler_config.json")))
+
+  ;; ---- Arguments ----
+
+  ;; Values of a complete command line. An empty path counts as absent, except for the two directories.
+  (struct Args (flux str) (dit str) (out str) (expected str) (generate bool))
+
+  ;; What a command line asks for: help, an error with exit status 2, or a run.
+  (data Cli (Help) (Bad (msg str)) (Run (args Args)))
+
+  ;; Full name of an option, which may be shortened as with argparse, or "". All names differ in their first letter.
+  (def- option-name ((given str) (names StrList)) -> str
+    (cond ((equal given "-h") "--help")
+          ((or (null names) (fx< (len given) 3)) "")
+          ((string-eq-at (car names) 0 given) (car names))
+          (t (option-name given (cdr names)))))
+
+  ;; True for text that cannot be the separate value of an option: all that starts with "-", except "-" itself. So a
+  ;; forgotten value never hides the next option, as in "--out-json --generate-manifest", and not even "-1" is accepted.
+  ;; "--option=VALUE" accepts every value.
+  (def- dashed-p ((arg str)) -> bool
+    (and (fx> (len arg) 1) (fx= (byte arg 0) 45)))
+
+  ;; Collect option values by full name, and arguments that belong to no option. No option may be repeated.
+  (def- scan-args ((args StrList) (vals (map str str)) (extra StrList)) -> Cli
+    (if (null args)
+      (finish-args vals (reverse extra))
+      (let* ((arg (car args))
+             (rest (cdr args))
+             (eq (string-find arg "=" 0))
+             (inline (fx>= eq 0))
+             (value (if inline (sub arg (fx+ eq 1) (len arg)) ""))
+             (name (option-name (if inline (sub arg 0 eq) arg)
+                     (list "--flux-dir" "--dit-dir" "--out-json" "--expected-manifest" "--generate-manifest" "--help")))
+             (switch (or (equal name "--help") (equal name "--generate-manifest")))
+             (bad (lambda ((why str)) -> Cli (Bad (cat "argument " (if (equal name "--help") "-h/--help" name) ": " why)))))
+        (cond
+          ((equal arg "--") (finish-args vals (append (reverse extra) args)))
+          ((equal name "") (scan-args rest vals (cons arg extra)))
+          ((has vals name) (bad "given more than once"))
+          ((and switch inline) (bad (cat "ignored explicit argument '" value "'")))
+          ((or switch inline) (scan-args rest (put vals name value) extra))
+          ((or (null rest) (dashed-p (car rest))) (bad "expected one argument"))
+          (t (scan-args (cdr rest) (put vals name (car rest)) extra))))))
+
+  ;; Check what was collected. Help needs no other option, but does not hide an unknown one.
+  (def- finish-args ((vals (map str str)) (extra StrList)) -> Cli
+    (let ((missing (append (if (has vals "--flux-dir") nil (list "--flux-dir")) (if (has vals "--dit-dir") nil (list "--dit-dir")))))
+      (cond
+        ((and (not (has vals "--help")) (not (null missing)))
+         (Bad (cat "the following arguments are required: " (string-join missing ", "))))
+        ((not (null extra)) (Bad (cat "unrecognized arguments: " (string-join extra " "))))
+        ((has vals "--help") (Help))
+        (t (Run (make-args (get-or vals "--flux-dir" "") (get-or vals "--dit-dir" "") (get-or vals "--out-json" "")
+                           (get-or vals "--expected-manifest" "") (has vals "--generate-manifest")))))))
+
+  ;; Parse the arguments behind the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; Error of a well-formed command line that names no manifest to write or to compare with, or nil.
+  (def args-error ((a Args)) -> (? str)
+    (cond ((args-generate a) (if (equal (args-out a) "") "ERROR: --generate-manifest requires --out-json" nil))
+          ((equal (args-expected a) "")
+           "ERROR: --expected-manifest is required to authenticate digests (pass --generate-manifest to record a new manifest)")
+          (t nil)))
+
+  ;; Usage lines, without a final newline.
+  (def usage-text () -> str
+    (cat "usage: verify_manifest.aln [-h] --flux-dir FLUX_DIR --dit-dir DIT_DIR\n"
+         "                           [--out-json OUT_JSON]\n"
+         "                           [--expected-manifest EXPECTED_MANIFEST]\n"
+         "                           [--generate-manifest]"))
+
+  ;; Help text, without a final newline.
+  (def help-text () -> str
+    (cat (usage-text) "\n\nVerify or generate pinned AlienDiffusion checkpoint manifests\n\n"
+         "options:\n"
+         "  -h, --help            show this help message and exit\n"
+         "  --flux-dir FLUX_DIR\n"
+         "  --dit-dir DIT_DIR\n"
+         "  --out-json OUT_JSON   Output path for generated/verified manifest JSON\n"
+         "  --expected-manifest EXPECTED_MANIFEST\n"
+         "                        Pinned manifest JSON to authenticate all file SHA-256\n"
+         "                        digests against (REQUIRED unless --generate-manifest)\n"
+         "  --generate-manifest   Explicitly generate an unauthenticated digest manifest\n"
+         "                        instead of verifying against a pinned manifest\n\n"
+         "A value that starts with \"-\" must be passed as --option=VALUE.\n\n"
+         "--out-json atomically publishes a new file of mode 0644 (less the umask) with\n"
+         "renameat2. This replaces even a read-only file in a writable directory. All\n"
+         "directories of the path must be readable (0755 or 0700, not 0311 or 0711), and\n"
+         "none may be a symbolic link."))
+
+  ;; ---- Expected manifest ----
+
+  ;; Size in bytes and lowercase hex SHA-256 digest of one file.
+  (struct Entry (size i64) (sha str))
+
+  ;; Entries by path below the checkpoint directory.
+  (type Entries (map str Entry))
+
+  ;; Expected entries of both checkpoints.
+  (struct Pins (flux Entries) (dit Entries))
+
+  ;; Erase the static type of a JSON value, so that a tag test comes before any use, as in lib/sjson.aln.
+  (def- (node a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; True when the elements of a JSON array from i on are finite.
+  (def- (finite-from v) ((xs (vec v)) (i i64)) -> bool
+    (or (fx>= i (len xs)) (and (finite-p (at xs i)) (finite-from xs (fx+ i 1)))))
+
+  ;; True when all members of a JSON object are finite.
+  (def- (finite-members v) ((obj (map str v))) -> bool
+    (map-fold (lambda ((ok bool) (_k str) (x v)) -> bool (and ok (finite-p x))) t obj))
+
+  ;; False for a value that holds an integer beyond binary64, which other JSON readers turn into infinity. The decoder
+  ;; rejects such floats, and limits the nesting to 128.
+  (def- (finite-p a) ((x a)) -> bool
+    (cond ((mapp x) (finite-members (node x)))
+          ((vecp x) (finite-from (node x) 0))
+          ((and (numberp x) (not (fixnump x))) (let ((f (f64 x))) (f64= (f64- f f) 0.0)))
+          (t t)))
+
+  ;; True when the bytes of s from i on are lowercase hex digits.
+  (def- hex-from ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((b (byte s i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (hex-from s (fx+ i 1))))))
+
+  ;; True when a comes before b in the order of their bytes; both are equal before i.
+  (def- before-p ((a str) (b str) (i i64)) -> bool
+    (cond ((fx>= i (len b)) nil)
+          ((fx>= i (len a)) t)
+          ((fx= (byte a i) (byte b i)) (before-p a b (fx+ i 1)))
+          (t (fx< (byte a i) (byte b i)))))
+
+  ;; Entry in a JSON object, or nil unless it has an exact size and a complete digest.
+  (def- (parse-entry a) ((v a)) -> (? Entry)
+    (let (((size int) (j/jget-int v "bytes" -1)) ((sha str) (j/jget-str v "sha256" "")))
+      (if (and (fixnump size) (>= size 0) (fx= (len sha) 64) (hex-from sha 0)) (make-entry (node size) sha) nil)))
+
+  ;; Entries that were read from a "files" object, and its first key in byte order that has a malformed entry, or nil.
+  (struct Scan (bad (? str)) (entries Entries))
+
+  ;; Read all members of a "files" object in one pass without sorting them, as a manifest may have very many. A null entry
+  ;; counts as absent, as in the Python program.
+  (def- (scan-files v) ((files (map str v))) -> Scan
+    (map-fold (lambda ((acc Scan) (key str) (v v)) -> Scan
+                (let ((e (parse-entry v)) (bad (scan-bad acc)))
+                  (cond ((j/json-null-p v) acc)
+                        ((not (null e)) (make-scan bad (put (scan-entries acc) key e)))
+                        ((or (null bad) (before-p key bad 0)) (make-scan key (scan-entries acc)))
+                        (t acc))))
+      (make-scan nil (map)) files))
+
+  ;; The "files" object of a checkpoint in a decoded manifest, empty when it is missing or has another type.
+  (def- (files-of a v) ((root a) (model str)) -> (map str v)
+    (j/jget-map (j/jget-map root model (map)) "files" (map)))
+
+  ;; Entries of one checkpoint in a decoded manifest.
+  (def- (model-pins a) ((root a) (model str)) -> (res/Result Entries str)
+    (let* ((scan (scan-files (files-of root model))) (bad (scan-bad scan)))
+      (if (null bad)
+        (res/Ok (scan-entries scan))
+        (res/Err (cat "ERROR: expected manifest entry " (j/encode bad) " of '" model
+                      "' needs an integer \"bytes\" >= 0 and a \"sha256\" of 64 lowercase hex digits")))))
+
+  ;; Entries of both checkpoints from manifest text. The decoder rejects duplicate keys, NaN and trailing text.
+  (def parse-manifest ((text str)) -> (res/Result Pins str)
+    (let* ((r (j/decode text)) (root (cdr r)))
+      (cond
+        ((not (eq (car r) 'ok)) (res/Err (cat "ERROR: expected manifest is not valid JSON: " (node root))))
+        ((not (and (mapp root) (has root "flux") (has root "dit")))
+         (res/Err "ERROR: expected manifest must contain both 'flux' and 'dit' entries"))
+        ((not (finite-p root)) (res/Err "ERROR: expected manifest has an integer outside the binary64 range"))
+        ((or (fx= (map-len (files-of root "flux")) 0) (fx= (map-len (files-of root "dit")) 0))
+         (res/Err "ERROR: expected manifest 'files' maps must be non-empty"))
+        (t (match (model-pins root "flux")
+             ((res/Err e) (res/Err e))
+             ((res/Ok f) (match (model-pins root "dit") ((res/Err e) (res/Err e)) ((res/Ok d) (res/Ok (make-pins f d))))))))))
+
+  ;; ---- Results ----
+
+  ;; Path of a file below a directory, like os.path.join for a relative second part.
+  (def join-path ((dir str) (rel str)) -> str
+    (if (or (equal dir "") (fx= (byte dir (fx- (len dir) 1)) 47)) (cat dir rel) (cat dir "/" rel)))
+
+  ;; Difference between a file and its expected entry as an error message, or nil.
+  (def check-entry ((rel str) (got Entry) (pins Entries)) -> (? str)
+    (let ((want (get-or pins rel nil)))
+      (cond ((null want) (cat "ValueError: Expected manifest missing pin for " rel))
+            ((and (fx= (entry-size got) (entry-size want)) (equal (entry-sha got) (entry-sha want))) nil)
+            (t (cat "ValueError: Checkpoint digest mismatch for " rel ": got (" (str (entry-size got)) "B, " (entry-sha got)
+                    "), expected (" (str (entry-size want)) "B, " (entry-sha want) ")")))))
+
+  ;; JSON objects of the files of a checkpoint.
+  (def- (files-json v) ((rels StrList) (es Entries) (acc (map str v))) -> (map str v)
+    (if (null rels)
+      acc
+      (let ((e (get es (car rels))))
+        (files-json (cdr rels) es (put acc (car rels) (node (put (put (map) "bytes" (node (entry-size e))) "sha256" (entry-sha e))))))))
+
+  ;; JSON object of one checkpoint.
+  (def- (spec-json v) ((s Spec) (es Entries)) -> (map str v)
+    (put (put (put (put (map) "repo_id" (node (spec-repo s))) "commit_sha" (node (spec-commit s))) "license" (node (spec-license s)))
+         "files" (node (files-json (spec-required s) es (map)))))
+
+  ;; Manifest text with sorted keys, two blanks per level and no final newline, like json.dump(indent=2, sort_keys=True).
+  (def report ((f Entries) (d Entries)) -> str
+    (j/encode-pretty (put (put (map) "flux" (spec-json (flux) f)) "dit" (spec-json (dit) d))))
+
+  ;; Last line of a successful run, without its newline.
+  (def summary ((a Args)) -> str
+    (let ((nf (str (len (spec-required (flux))))) (nd (str (len (spec-required (dit))))))
+      (if (args-generate a)
+        (cat "[GENERATED] Recorded " nf " FLUX and " nd " DiT digests -> " (args-out a) " (unauthenticated)")
+        (cat "[OK] Authenticated " nf " FLUX files and " nd " DiT files against " (args-expected a))))))

@@ -6,8 +6,16 @@ Status: Approved (unanimous 3-LLM adversarial design review: Gemini 4 Neon, Clau
 
 ## 1. Overview, Mission, and Boundaries
 
-AlienDiffusion (`ext/ml/diffusion/`, stripped single binary `alien-diffusion-stripped`) is a standalone Diffusion Transformer (DiT & MMDiT) inference engine combining compiled Pure Alien (`.aln`) control plane with direct CUDA/PTX kernels (`sm_80` certified, `sm_90a` 0-spill build-verified). External weights are acquired separately by users (`bench/ml/diffusion/verify_manifest.py`); zero edits to `src/` or `lib/`.
+AlienDiffusion (`ext/ml/diffusion/`, stripped single binary `alien-diffusion-stripped`) is a standalone Diffusion Transformer (DiT & MMDiT) inference engine combining compiled Pure Alien (`.aln`) control plane with direct CUDA/PTX kernels (`sm_80` certified, `sm_90a` 0-spill build-verified). External weights are acquired separately by users (`bench/ml/diffusion/verify_manifest.aln`); zero edits to `src/` or `lib/`.
 
+- **Checkpoint verification:** compares the size and SHA-256 digest of every pinned file with a manifest, and rejects files that could shadow them.
+  - Run `build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion bench/ml/diffusion/verify_manifest.aln --flux-dir DIR --dit-dir DIR --expected-manifest FILE`. Use `--generate-manifest --out-json FILE` instead to record a new manifest.
+  - Checkpoint directories must hold regular files. Symbolic links inside them are refused, so download with `hf download --local-dir DIR` instead of passing a snapshot from the Hugging Face cache.
+  - A file that could shadow a pinned one must be absent. Any other result of its lookup, such as a permission or I/O error, fails the run.
+  - A value that starts with `-` must be passed as `--option=VALUE`, for example `--out-json=-1`. So a forgotten value, as in `--out-json --generate-manifest`, always exits with status 2. No option may be repeated.
+  - `--out-json` atomically publishes a new file of mode `0644` (less the umask) with `renameat2`. This replaces even a read-only file in a writable directory.
+  - All directories of the `--out-json` path must be readable (`0755` or `0700`, not `0311` or `0711`), because `fd-openat` has no `O_PATH`, and none may be a symbolic link.
+  - No file is written when `RLIMIT_FSIZE` is too small for it or, except on macOS, when `/proc/self/limits` cannot be read.
 - **Two supported v1 model families (compiled-in trusted descriptors):**
   - **Family A (`AD_ARCH_FLUX`, `FLUX_1_V1` ):** Primary `Freepik/flux.1-lite-8B-alpha` (`812d3764...`, `8` double + `38` single layers, `24` heads x `128`, `D=3072`, `axes_dims_rope=[16,56,56]`, `guidance_embeds=true`, `use_dynamic_shifting=true`; also config-driven `FLUX.1-schnell` `guidance_embeds=false` ); 16-ch AutoencoderKL VAE (`[128,256,512,512]`, `scaling=0.3611`, `shift=0.1159` ); `CLIPTextModel` (12L, `D=768`,
     `max_len=77` ) + `T5EncoderModel` (24L, `D=4096`, `max_len=512`, `softmax_scale=1.0` ). Resident BF16 footprint `~24.5 GiB`.
@@ -87,7 +95,7 @@ Pure Init-only `DiffusionProofs.lean` (`0 sorry`, `0` custom axioms, `0 #eval`, 
 
 ## 9. Implementation Wave Plan
 
-- **Wave 1:** `DiffusionProofs.lean` + `DiffusionEvalDriver.lean`, `verify_manifest.py`, `alien_diffusion_cuda.h`, `ad_safetensors.cuh`, `ad_validate_slab_plan`, `diff_slab.aln`, `diff_scheduler.aln`, `test-host` (ASan/UBSan/LSan).
+- **Wave 1:** `DiffusionProofs.lean` + `DiffusionEvalDriver.lean`, `verify_manifest.aln`, `alien_diffusion_cuda.h`, `ad_safetensors.cuh`, `ad_validate_slab_plan`, `diff_slab.aln`, `diff_scheduler.aln`, `test-host` (ASan/UBSan/LSan).
 - **Wave 2:** CUDA kernels (`ad_{kernels,flash_attn,vae_kernels,text_kernels}.cuh`, `alien_diffusion_cuda.cu`), VAE Conv2d spike, `ptx-check` (0 spills), 4-tool `sanitizer-check`, CUPTI zero-alloc replay gate.
 - **Wave 3:** Pure-Alien CLI (`alien_diffusion.aln`, `diff_tokenizer.aln`, `diff_image.aln`), `alien-diffusion-stripped`, 100% tokenizer + 5-stage Gate A parity.
 - **Wave 4:** Gate B interleaved ABBA chase across `W1..W5` to 100% `#1`, unanimous 3-LLM code audit (`0C/0H/0M`), `docs/ml-diffusion.md` & `Makefile` wiring.
