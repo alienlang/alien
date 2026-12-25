@@ -115,7 +115,7 @@
 ;; All harnesses that link the PLAN caller need its hidden Typed Alien-S geometry object.
 (def- mlm-validator-srcs ((wd str)) -> (list str)
   (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-        (sh/path-join wd "mlm_ampk_view_s.o")))
+        (sh/path-join wd "mlm_ampk_view_s.o") (sh/path-join wd "mlm_ampk_plan_s.o")))
 
 ;; The ml_mobile text, speech and vision runtime units shared by rt_runtime_alien, rt_speech_e2e and rt_vision_e2e
 ;; (Section 10.2).
@@ -181,7 +181,8 @@
   (vec label
        (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                      "--src" src "--quoted-def" qdef "--visibility" "hidden" "--out" (sh/path-join wd out-name))
-               (if (or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-xxh64-e11-src")) (list "--optimize-size") nil))
+               (if (or (equal qdef "xa-mlm-view-src") (equal qdef "xa-mlm-ops-src")
+                       (equal qdef "xa-mlm-xxh64-e11-src")) (list "--optimize-size") nil))
        nil nil 300))
 
 ;; Share verified FP/SIMD objects between sanitizer tiers, including the full math ABI for unit tests.
@@ -914,7 +915,9 @@
                                (mlm-rt-specs wd (mlm-rt-rows)
                                (append (list (mlm-fs-leaf-spec wd "ml_mobile xxh64_native.o build"
                                                "lib/ml_mobile_xxh64_native.aln" "xa-mlm-xxh64-e11-src"
-                                               "mlm_xxh64_native.o"))
+                                               "mlm_xxh64_native.o")
+                                             (mlm-fs-leaf-spec wd "ml_mobile ampk_plan_s.o build"
+                                               "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" "mlm_ampk_plan_s.o"))
                                        (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)

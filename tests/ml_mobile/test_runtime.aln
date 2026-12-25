@@ -1618,7 +1618,7 @@
                                   sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
                      0))
              (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
-             (fxh (xh/runtime dir (input-of "nolibc")))
+             (fxh (xh/runtime dir (input-of "nolibc") (input-of "mem") (input-of "io")))
              (base-fails
                (fx+ (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev))))
                     (count-failed-runs

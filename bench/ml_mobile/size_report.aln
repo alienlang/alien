@@ -149,7 +149,9 @@
            (defines (append (if (and metal (s/contains src "metal_meta")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil)
                             (if (and speech (s/contains src "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil)
                             (if (and vision (s/contains src "ampk_run.c")) (list "-DAMPK_VISION_STRONG=1") nil)))
-           (cmd (cons cl (append (base-flags) flags fenv defines (list src "-o" obj))))
+           ;; Match MLM_COLD_FLAGS, including the non-throwing adapters in the shipping archive.
+           (cold (if (equal opt "-Oz") (list "-fno-asynchronous-unwind-tables") nil))
+           (cmd (cons cl (append (base-flags) flags cold fenv defines (list src "-o" obj))))
            (r (sh/exec-cmd cmd "")))
       (if (fx= (at r 0) 0)
         (compile-native-units cl platform prefix sdk (cdr us) metal speech vision dir (fx+ idx 1) (cons obj acc))
@@ -236,7 +238,7 @@
   (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                     "--src" src "--quoted-def" qdef "--target" tgt "--format" fmt "--visibility" "hidden"
                     "--platform" plat "--minos" minos "--out" out)))
-    (sh/exec-cmd (if (equal src "ext/ml_mobile/ampk_view_s.aln") (append args (list "--optimize-size")) args) "")))
+    (sh/exec-cmd (if (s/starts-with src "ext/ml_mobile/ampk_") (append args (list "--optimize-size")) args) "")))
 
 ;; Build one Wave E10 freestanding FP/SIMD Typed Alien-S leaf object via build/alien -Os (no --lib-dir on wasm32-none).
 (def- build-e10-leaf-obj ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
@@ -302,7 +304,8 @@
               ("lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "metal_meta_native")
               ("lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "metal_e3_native")
               ("lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "host_e3_native"))
-      (list (list "ext/ml_mobile/ampk_view_s.aln" (if hosted "xa-mlm-view-src" "xa-mlm-view-core-src") "ampk_view_s")))
+      (list (list "ext/ml_mobile/ampk_view_s.aln" (if hosted "xa-mlm-view-src" "xa-mlm-view-core-src") "ampk_view_s")
+            (list "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" "ampk_plan_s")))
     (vec 0 "" "") nil))
 
 ;; Reserve the incremental AArch64 object bytes (including symbol overhead) for ampk_view_tail.
@@ -362,7 +365,7 @@
 
 ;; Every runtime profile includes the PLAN geometry and six-region layout leaves.
 (def- wasm-leaves ((dir str)) -> (list str)
-  (list (cat dir "/ampk_view_s.o") (cat dir "/layout.o")))
+  (list (cat dir "/ampk_view_s.o") (cat dir "/ampk_plan_s.o") (cat dir "/layout.o")))
 
 ;; Report per-component stripped wasm32 SIMD128 .wasm sizes; returns failure count.
 (def- report-wasm-comps ((cl str) (wld str) (cs (list (pair str (list (pair str str)))))
@@ -426,10 +429,11 @@
                                  (cat out (cat ": got " (cat (str ic) (cat " imports, want " (str want-imps))))))) -1)))
       (progn (print-err (cat "[FAIL] size_report wasm32 link " (cat out (cat ": " (at l 2))))) -1))))
 
-;; Build either the shipping Wasm view or the tokenizer-only component object.
+;; Build a shipping Wasm validator or the tokenizer-only component object.
 (def- build-wasm-view ((root str) (obj str)) -> (vec any) (!fs-ro !exec)
   (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                     "--verify-ir" "--file" "ext/ml_mobile/ampk_view_s.aln"
+                     "--verify-ir" "--file" (if (equal root "xa-mlm-ops-src") "ext/ml_mobile/ampk_plan_s.aln"
+                                              "ext/ml_mobile/ampk_view_s.aln")
                      "--quoted-def" root "--out-obj" obj) ""))
 
 ;; Section 7.11 real WebAssembly browser (SIMD128 & Relaxed-SIMD + loader) and WASI footprint gates across text
@@ -448,12 +452,14 @@
                                        (cons "speech-ops-whisper" (wasm-speech-units))
                                        (cons "vision-ops" (wasm-vision-units)))))
               (view (build-wasm-view "xa-mlm-view-src" (cat dir "/ampk_view_s.o")))
+              (ops (build-wasm-view "xa-mlm-ops-src" (cat dir "/ampk_plan_s.o")))
               (piece (build-wasm-view "xa-mlm-piece-src" (cat dir "/piece.wasm.o")))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                          "--verify-ir" "--file" "lib/ml_mobile/open_native.aln"
                                          "--quoted-def" "xa-mlm-wasm-src" "--out-obj" (cat dir "/layout.o")) ""))
               (wt (build-wt dir "w32" "wasm32-none" ""))
               (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 PLAN geometry: " (at view 2))))
+                        ((not (fx= (at ops 0) 0)) (error (cat "Wasm32 PLAN operations: " (at ops 2))))
                         ((not (fx= (at piece 0) 0)) (error (cat "Wasm32 tokenizer piece: " (at piece 2))))
                         ((not (fx= (at layout 0) 0)) (error (cat "Wasm32 slab layout: " (at layout 2))))
                         (e10-ok (report-wasm-comps cl wld all-comps wt e10 dir 300))
@@ -579,7 +585,8 @@
               (wt (build-wt dir "a64" "aarch64-none" ""))
               (op-objs (append (cdr fsb) (runtime-int wt)))
               (sp-objs (append (cdr fsb) wt))
-              (core-leaves (list (nth 0 op-objs) (nth 2 op-objs) (nth 3 op-objs) (nth 5 op-objs)))
+              (core-leaves (list (nth 0 op-objs) (nth 2 op-objs) (nth 3 op-objs) (nth 5 op-objs)
+                                 (nth 6 op-objs)))
               (e10 (cdr e10b))
               (all-comps (append (a64-components)
                                  (list (cons "full-attn" (a64-attn-units))
@@ -600,7 +607,8 @@
               (hosted-res (fx+ tail-bytes (if (fx> hosted-cal 22000) hosted-cal 22000)))
               (op-so-sz (if op-ok (link-a64-so lld sp-objs (cat dir "/a64_fs_native.so")) -1))
               (_ (if (fx> op-so-sz 0)
-                   (print (cat "[INFO] component linux-aarch64 fs-native (open+metal+host+view+tok+xxh64+whisper): "
+                   (print (cat "[INFO] component linux-aarch64 fs-native "
+                               "(open+metal+host+validators+tok+xxh64+whisper): "
                                (cat (str op-so-sz) " bytes (stripped .so)")))
                    (print-err (cat "[FAIL] size_report a64 fs-native build: " (at (car e10b) 2)))))
               (f-op (if (fx> op-so-sz 0) 0 1))
