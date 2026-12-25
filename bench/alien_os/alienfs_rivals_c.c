@@ -15,6 +15,10 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Replacement puts run before the timed ones: enough that the WAL has checkpointed and is being reused, and that the AlienFS
+ * side, which runs the same number, has touched its whole nursery. */
+#define PUT_WARMUPS 4016
+
 static uint64_t now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -151,12 +155,12 @@ static void run_sqlite_mem_bench(int samples, double *out_p50, double *out_p99, 
   exec_sql(db, "CREATE TABLE puts (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, data BLOB NOT NULL);");
   exec_sql(db, "INSERT INTO puts SELECT id, tag, data FROM objs WHERE id <= 100;");
 
-  /* 2. Inline 1 KiB put (INSERT OR REPLACE; 16 warm-ups so every timed put replaces an existing row). */
+  /* 2. Inline 1 KiB put (INSERT OR REPLACE; PUT_WARMUPS warm-ups, so every timed put replaces an existing row). */
   sqlite3_stmt *put = NULL;
   if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO puts(id, tag, data) VALUES(?1, 'put', ?2);", -1, &put, NULL) != SQLITE_OK)
     die_sql(db, "prep put");
   sink = 0;
-  for (int w = 0; w < 16; w++) {
+  for (int w = 0; w < PUT_WARMUPS; w++) {
     blob1k[1] = (uint8_t)w;
     sqlite3_bind_int64(put, 1, 2000 + (w & 7));
     sqlite3_bind_blob(put, 2, blob1k, (int)sizeof(blob1k), SQLITE_STATIC);
@@ -288,9 +292,9 @@ static void run_sqlite_wal_bench(int samples, double *put_p50, double *put_p99,
   double *arr = (double *)malloc((size_t)samples * sizeof(double));
   if (!arr) die_msg(3, "out of memory (wal)");
 
-  /* WAL synchronous=NORMAL 1 KiB replacement put, 16 warm-ups as above (no per-commit fsync; page-cache/tmpfs syscall overhead). */
+  /* WAL synchronous=NORMAL 1 KiB replacement put, PUT_WARMUPS warm-ups as above (no per-commit fsync; page-cache/tmpfs syscall overhead). */
   uint64_t sink = 0;
-  for (int w = 0; w < 16; w++) {
+  for (int w = 0; w < PUT_WARMUPS; w++) {
     blob1k[2] = (uint8_t)w;
     sqlite3_bind_int64(ins, 1, 500 + (w & 7));
     sqlite3_bind_blob(ins, 2, blob1k, (int)sizeof(blob1k), SQLITE_STATIC);

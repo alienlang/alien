@@ -389,19 +389,19 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **Zero-syscall decision kernels & Typed Alien-S subsystem leaves:**
   - HW-HAL leaves (**4/4 `#1`** vs fair C11 `-O3`, **13/13** Section 10 targets met): TimePage seqlock (**1.41 ns**, **1.21x** vs inlined C11 `1.70 ns`), NVMe 4K QD1 (**38.58 ns**, **1.22x**), ACPI walk (**0.30 us**, **1.30x**), and 64 KiB FDT scan (**11.81 us**, **1.08x**), plus bare-metal freestanding `T0` ELF64 (`x86-64-none` **8,015 B** / `aarch64-none` **9,772 B** `.text`, `504`/`512 B` data, `136`/`256 B` stack).
   - AlienFS ([`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):
-    - Typed Alien-S S2 leaves lead GCC `-O3` on median in all five repeats of all five leaves. No p99 lead is established: the verdicts changed between full runs on a loaded host. The leaves have **40** Lean 4.36.0 proofs in [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean).
-      - `cow_snapshot_pin`: **3.80 vs 4.30 ns** (**1.13x** faster).
-      - `aoslog_frame_verify`: **81.07 vs 89.30 ns** (**1.10x** faster).
-      - `hot_log_append`: **7.55 vs 8.32 ns** (**1.10x** faster).
-      - `os_acc_fs_allowed`: **9.11 vs 9.75 ns** (**1.07x** faster).
-      - `hot_log_read_4k`: **682.67 vs 688.83 ns** (under `1%` faster).
+    - Typed Alien-S S2 leaves lead GCC `-O3` on median in all five repeats of all five leaves. On p99, `aoslog_frame_verify` trailed C in this capture (Active WIP) and the other four were inconclusive; the verdicts change between full runs on a loaded host. The leaves have **40** Lean 4.36.0 proofs in [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean).
+      - `cow_snapshot_pin`: **4.58 vs 5.03 ns** (**1.10x** faster).
+      - `aoslog_frame_verify`: **86.61 vs 97.03 ns** (**1.12x** faster).
+      - `hot_log_append`: **8.80 vs 10.20 ns** (**1.16x** faster).
+      - `os_acc_fs_allowed`: **9.98 vs 10.88 ns** (**1.09x** faster).
+      - `hot_log_read_4k`: **711.22 vs 715.97 ns** (under `1%` faster).
     - Hosted Wasm32 gzip sizes meet **3/3** targets.
     - AlienFS leads SQLite3 on four of six median ratios over 15 paired runs. AlienFS hashes written data on sparse RAM with a no-op flush; SQLite3 does not hash, and its WAL uses tmpfs without per-commit `fsync`.
       - Hot 4 KiB read vs `:memory:`: **11.58x** faster.
-      - `ReadView` pin vs the WAL read mark, which also reads one row: **14.68x** faster.
-      - Tag query vs `:memory:`: **1.72x** faster.
-      - 100-object snapshot vs the WAL read mark: **1.08x** (`0.72x` to `1.57x` across pairs), not a consistent lead.
-      - 1 KiB replacement put vs WAL: `0.84x` (Active WIP).
+      - `ReadView` pin vs the WAL read mark, which also reads one row: **13.53x** faster.
+      - Tag query vs `:memory:`: **1.76x** faster.
+      - 100-object snapshot vs the WAL read mark: **1.08x** (`0.77x` to `1.50x` across pairs), not a consistent lead.
+      - 1 KiB replacement put vs WAL: `0.80x` (Active WIP).
       - 1 KiB replacement put vs unhashed `:memory:`: `0.16x` (Active WIP).
   - AlienKey (**4/4 checksum-parity matched #1** plus **5/5 paired OpenSSL comparisons faster**):
     checksum-parity matched rows **7.09x** all-18-root decision kernel (`0.270 ns/root`), **3.22x** GCM-SIV
@@ -1193,7 +1193,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
   - **AlienFS ([`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
     - **Resolved:** the hosted Wasm32 `T0` gzip delta is `12,075 B`, within its `12,288 B` target. `T1` and
       `T1-Enc` also pass.
-    - **Active WIP (optimization in progress):** the 1 KiB replacement put trails SQLite3 WAL at `0.84x` its speed.
+    - **Active WIP (optimization in progress):** the 1 KiB replacement put trails SQLite3 WAL at `0.80x` its speed.
     - **Active WIP (optimization in progress):** the same put trails unhashed SQLite3 `:memory:` at `0.16x` its speed.
     - **Active WIP (optimization in progress):** hosted native `.text` misses its target on `T0`, `T1` and `T1-Enc`.
   - **Resolved (AlienOS Desktop Native x86-64 & Wasm32 full-frame compose optimization,

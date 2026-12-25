@@ -888,16 +888,14 @@
                     (ents1 (put (spacestate-entries sp) obj-id om1))
                     (flrs1 (put (spacestate-policy-floors sp) obj-id pf1))
                     (use-inl (and has-pl (or (not was-log) (fx< sz1 cs)) (fx<= sz1 4096) (fx= (len nodes) 1)))
-                    (cop (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0))
-                    (blobs1 (if has-pl (os-fs-store-put-nodes nodes (fsstore-blobs st-b)) (fsstore-blobs st-b)))
-                    (nblobs (if has-pl (os-fs-store-put-nodes nodes (map)) (map)))
-                    (brecs (if (or (not has-pl) use-inl) nil (os-fs-blob-nodes-recs nodes space-id nil)))
                     (out (if (and use-inl (not has-hot))
                            (put-commit-inline-fast st st-b sp space-id obj-id om1 cid1 ents1 flrs1 (spacestate-labels sp) pl-str sz1
                                                    (spacestate-next-obj-id sp) used1 (os-fs-obj-meta-wire-len old) om1)
                            (publish-single-op st st-b space-id sp ents1 flrs1 (spacestate-labels sp) (spacestate-fences sp)
-                                              (spacestate-sync-peers sp) (spacestate-next-obj-id sp) used1 obj-id om1
-                                              (os-fs-obj-meta-wire-len old) cop nil brecs blobs1 nblobs om1))))
+                                              (spacestate-sync-peers sp) (spacestate-next-obj-id sp) used1 obj-id om1 (os-fs-obj-meta-wire-len old)
+                                              (make-commitop 1 om1 (if use-inl 1 0) (if use-inl pl-str "") 0) nil
+                                              (if (or (not has-pl) use-inl) nil (os-fs-blob-nodes-recs nodes space-id nil))
+                                              (os-fs-store-put-nodes nodes (fsstore-blobs st-b)) (os-fs-store-put-nodes nodes (map)) om1))))
                (if has-hot (scrub-hot-obj out space-id obj-id) out))))))))
   ;; Private worker for object metadata/payload update (phase-split to minimize live GC roots per frame).
   (def- update-impl ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
@@ -905,8 +903,8 @@
                      (new-tags (list str)) (new-attrs (map str str)) (new-payload (? str))) -> FsOutcome
     (if (os-fs-store-quarantined-p st)
       (os-fs-err-clean st "ERR_STATE: store quarantined")
-      (let* ((cap (get-or (fsstore-cap-table st) cap-slot nil)) (dom (get-or (fsstore-domains st) caller-dom nil))
-             (sp (get-or (fsstore-spaces st) space-id nil)) (old (if (null sp) nil (get-or (spacestate-entries sp) obj-id nil))))
+      (let* ((cap (get (fsstore-cap-table st) cap-slot)) (dom (get (fsstore-domains st) caller-dom))
+             (sp (get (fsstore-spaces st) space-id)) (old (if (null sp) nil (get (spacestate-entries sp) obj-id))))
         (if (or (null cap) (null dom) (null sp) (null old))
           (os-fs-err-clean st "ERR_RIGHTS: denied")
           (let* ((was-log (os-fs-is-log-attrs-p (objectmeta-attrs old)))
@@ -928,7 +926,7 @@
               ((or (spacestate-encrypted sp) (not (eq was-log now-log)) (and was-log (not (null new-payload))))
                (os-fs-err-clean st "ERR_KIND: invalid"))
               (t
-               (let* ((hk (os-fs-hot-key space-id obj-id))
+               (let* ((hk (if was-log (os-fs-hot-key space-id obj-id) ""))
                       (hs0 (if was-log (get-or (fsstore-hot-segments st) hk nil) nil)))
                  (bind (has-pl pl-str err) (update-resolve-pl st old (spacestate-chunk-size sp) hs0 now-ms tightened new-payload)
                    (if (fx> (len err) 0) (os-fs-err-clean st err)

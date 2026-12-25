@@ -476,6 +476,116 @@
                     (sim/os-fs-sim-blank-p (del (del m1 3) 4) 65536 16380 16396))))
     (fx+ (if (and p-sb p-sb2 p-lin p-wrp p-sn p-cm) 0 1) (if (and p-ff p-sp p-xb) 0 1))))
 
+;; Publish sb-seq `q`..`n` twice, with the returned scan cache and without any; true iff media, status and cache presence agree at every
+;; step. Eighty steps cross two rollovers of both mirrors, so this also covers the publishes that start from a just-rolled cache.
+(def- aosb-cache-parity ((be FsBackend) (m any) (mu any) (sb Superblock) (ac (? (vec any))) (q i64) (n i64)) -> bool
+  (if (fx> q n) t
+    (let* ((s1 (os-fs-sb-with sb (superblock-flags sb) q 0 0 16384 16384))
+           (c (os-fs-publish-aosb-cached be m s1 ac)) (u (os-fs-publish-aosb-cached be mu s1 nil)))
+      (and (fx= (at c 1) 0) (fx= (at u 1) 0) (not (null (at c 3)))
+           (equal (simmedia-pages (at c 0)) (simmedia-pages (at u 0)))
+           (fx= (simmedia-erase-count (at c 0)) (simmedia-erase-count (at u 0)))
+           (aosb-cache-parity be (at c 0) (at u 0) s1 (at c 3) (fx+ q 1) n)))))
+
+;; Append sb-seq `q`..`n` through the cache and return (media . cache).
+(def- aosb-advance ((be FsBackend) (m any) (sb Superblock) (ac (? (vec any))) (q i64) (n i64)) -> (pair any (? (vec any)))
+  (if (fx> q n) (cons m ac)
+    (let ((c (os-fs-publish-aosb-cached be m (os-fs-sb-with sb (superblock-flags sb) q 0 0 16384 16384) ac)))
+      (aosb-advance be (at c 0) sb (at c 3) (fx+ q 1) n))))
+
+;; Inject each fault in `ops` after 0..8 operations into the publish of sb-seq `q`; true iff the cached and the uncached publish leave the
+;; same media, status and error, and a failed publish never returns a cache.
+(def- aosb-fault-parity ((be FsBackend) (m any) (sb Superblock) (ac (? (vec any))) (q i64) (ops (list str)) (k i64)) -> bool
+  (cond ((null ops) t)
+        ((fx> k 8) (aosb-fault-parity be m sb ac q (cdr ops) 0))
+        (t (let* ((mf (os-fs-sim-set-fault m (car ops) k)) (s1 (os-fs-sb-with sb (superblock-flags sb) q 0 0 16384 16384))
+                  (c (os-fs-publish-aosb-cached be mf s1 ac)) (u (os-fs-publish-aosb-cached be mf s1 nil)))
+             (and (fx= (at c 1) (at u 1)) (equal (at c 2) (at u 2)) (or (fx= (at c 1) 0) (null (at c 3)))
+                  (equal (simmedia-pages (at c 0)) (simmedia-pages (at u 0)))
+                  (aosb-fault-parity be m sb ac q ops (fx+ k 1)))))))
+
+;; Copy of `be` with its own block-range blank check and read.
+(def- aosb-odd-backend ((be FsBackend) (bl (fn (any i64 i64) (res/Result bool str))) (rd (fn (any i64 i64) (res/Result str str)))) -> FsBackend
+  (make-fsbackend "odd" 4096 16 131072 nil t rd (fsbackend-write-slice be) (fsbackend-erase-block be) bl (fsbackend-range-maybe-torn be)
+    (fsbackend-range-pending-erase be) (fsbackend-open-ro be) (fsbackend-promote-rw be) (fsbackend-read-key-block be) (fsbackend-write-key-block be) (fsbackend-flush be)))
+
+;; Backend that no longer certifies the last slot of the mirrors in bit mask `w` as blank, though it still reads as 0xFF.
+(def- aosb-uncertified-backend ((be FsBackend) (w i64)) -> FsBackend
+  (aosb-odd-backend be
+    (lambda ((m any) (off i64) (n i64)) -> (res/Result bool str)
+      (if (and (fx< off 8192) (not (fx= (fxand w (fxshl 1 (fxshr off 12))) 0)) (fx> (fx+ (fxand off 4095) n) 3920)) (res/Ok nil)
+        ((fsbackend-is-range-blank be) m off n)))
+    (fsbackend-read-slice be)))
+
+;; True iff the rollover to sb-seq 36 on cache `ac` matches an uncached one when mirrors lose their blank certificate, with and without
+;; faults, and iff it succeeds when the mirrors of mask `w` hold a torn slot. If mirror 1, the one to keep, lost its certificate, the cached
+;; rollover must refuse and leave the media alone.
+(def- aosb-suffix-parity ((be FsBackend) (m any) (sb Superblock) (ac (? (vec any))) (w i64)) -> bool
+  (if (fx> w 3) t
+    (let* ((bw (aosb-uncertified-backend be w)) (s36 (os-fs-sb-with sb (superblock-flags sb) 36 0 0 16384 16384)) (c (os-fs-publish-aosb-cached bw m s36 ac))
+           (t0 (if (fx= (fxand w 1) 0) m (os-fs-sim-corrupt-slice m 600 "XXXXXXXX"))) (mt (if (fx= (fxand w 2) 0) t0 (os-fs-sim-corrupt-slice t0 4696 "XXXXXXXX")))
+           (rt (os-fs-publish-aosb-cached be mt s36 nil)))
+      (and (if (fx>= w 2) (and (fx= (at c 1) 1) (equal (simmedia-pages (at c 0)) (simmedia-pages m))) t) (fx= (at rt 1) 0) (eq (null (at c 3)) (fx> w 0))
+           (or (fx= w 2) (aosb-fault-parity bw m sb ac 36 (list "write-not-issued" "write-partial" "erase-not-issued" "erase-interrupted" "flush-not-issued" "flush-fail") 0))
+           (aosb-suffix-parity be m sb ac (fx+ w 1))))))
+
+;; True iff the first append after the rollover to sb-seq 36 matches an uncached one under faults when a mirror then loses its certificate.
+(def- aosb-first-append-parity ((be FsBackend) (m any) (sb Superblock) (ac (? (vec any))) (w i64)) -> bool
+  (or (fx> w 3)
+      (let ((r (os-fs-publish-aosb-cached be m (os-fs-sb-with sb (superblock-flags sb) 36 0 0 16384 16384) ac)))
+        (and (not (null (at r 3)))
+             (aosb-fault-parity (aosb-uncertified-backend be w) (at r 0) sb (at r 3) 37 (list "write-not-issued" "write-partial" "flush-not-issued" "flush-fail") 0)
+             (aosb-first-append-parity be m sb ac (fx+ w 1))))))
+
+;; Backend on which slot 34 of the mirrors in bit mask `w` fails its blank check (`rd` nil) or answers its own read with `rd`, while
+;; whole-block reads still return the original bytes.
+(def- aosb-bad-slot-backend ((be FsBackend) (w i64) (rd (? (res/Result str str)))) -> FsBackend
+  (let ((bad (lambda ((off i64) (n i64)) -> bool
+               (and (fx= n 112) (fx< off 8192) (fx= (fxand off 4095) 3808) (not (fx= (fxand w (fxshl 1 (fxshr off 12))) 0))))))
+    (aosb-odd-backend be
+      (lambda ((m any) (off i64) (n i64)) -> (res/Result bool str) (if (and (null rd) (bad off n)) (res/Err "ERR_IO: blank") ((fsbackend-is-range-blank be) m off n)))
+      (lambda ((m any) (off i64) (n i64)) -> (res/Result str str) (if (and (not (null rd)) (bad off n)) rd ((fsbackend-read-slice be) m off n))))))
+
+;; True iff the rollover to sb-seq 36 on cache `ac` matches an uncached one under faults when the newest slot of either mirror no longer
+;; blank-checks, fails its read, or holds a stale or a conflicting superblock that is valid on its own.
+(def- aosb-newest-slot-parity ((be FsBackend) (m any) (sb Superblock) (ac (? (vec any))) (w i64)) -> bool
+  (or (fx> w 3)
+      (let* ((fl (list "write-not-issued" "write-partial" "erase-not-issued" "erase-interrupted" "flush-not-issued" "flush-fail"))
+             (enc (lambda ((f i64) (q i64)) -> (res/Result str str) (res/Ok (os-fs-encode-superblock-padded (os-fs-sb-with sb f q 0 0 16384 16384) 112))))
+             (ok (lambda ((rd (? (res/Result str str)))) -> bool (aosb-fault-parity (aosb-bad-slot-backend be w rd) m sb ac 36 fl 0))))
+        (and (ok nil) (ok (res/Err "ERR_ECC: slot")) (ok (enc (superblock-flags sb) 34)) (ok (enc (fxxor (superblock-flags sb) 1) 35))
+             (aosb-newest-slot-parity be m sb ac (fx+ w 1))))))
+
+;; True iff the rollover to sb-seq 36 on cache `ac` matches an uncached one under faults when mirror 1's last slot alone reports a torn
+;; write (`k` 0), an unfinished erase (1) or an error on the latter query (2), though it still blank-checks.
+(def- aosb-last-slot-parity ((be FsBackend) (m any) (sb Superblock) (ac (? (vec any))) (k i64)) -> bool
+  (or (fx> k 2)
+      (let* ((hit (lambda ((off i64) (n i64)) -> bool (and (fx= n 112) (fx= off 8016))))
+             (b (make-fsbackend "odd" 4096 16 131072 nil t (fsbackend-read-slice be) (fsbackend-write-slice be) (fsbackend-erase-block be) (fsbackend-is-range-blank be)
+                  (lambda ((m1 any) (off i64) (n i64)) -> (res/Result bool str) (if (and (fx= k 0) (hit off n)) (res/Ok t) ((fsbackend-range-maybe-torn be) m1 off n)))
+                  (lambda ((m1 any) (off i64) (n i64)) -> (res/Result bool str)
+                    (if (and (fx> k 0) (hit off n)) (if (fx= k 1) (res/Ok t) (res/Err "ERR_IO: erase")) ((fsbackend-range-pending-erase be) m1 off n)))
+                  (fsbackend-open-ro be) (fsbackend-promote-rw be) (fsbackend-read-key-block be) (fsbackend-write-key-block be) (fsbackend-flush be))))
+        (and (aosb-fault-parity b m sb ac 36 (list "write-not-issued" "write-partial" "erase-not-issued" "erase-interrupted" "flush-not-issued" "flush-fail") 0)
+             (aosb-last-slot-parity be m sb ac (fx+ k 1))))))
+
+;; True iff a rollover returns no cache when whole-block reads are cut to the superblock prefix.
+(def- aosb-short-read-ok-p ((be FsBackend) (m any) (sb Superblock) (ac (? (vec any)))) -> bool
+  (let* ((s36 (os-fs-sb-with sb (superblock-flags sb) 36 0 0 16384 16384))
+         (bs (aosb-odd-backend be (fsbackend-is-range-blank be)
+               (lambda ((m1 any) (off i64) (n i64)) -> (res/Result str str)
+                 (let ((r ((fsbackend-read-slice be) m1 off n)))
+                   (if (and (fx= n 4096) (res/ok-p r) (fx= (byte (res/ok-val r) 200) 255)) (res/Ok (sub (res/ok-val r) 0 100)) r)))))
+         (r (os-fs-publish-aosb-cached bs m s36 ac)))
+    (and (fx= (at r 1) 0) (null (at r 3)))))
+
+;; True iff a rollover returns no cache when a mirror has only two slots, so the next publish still rescans to pick the mirror to erase.
+(def- aosb-two-slot-ok-p () -> bool
+  (let* ((be (os-fs-make-ram-backend 4096 2048 131072)) (st (res/ok-val (os-fs-format be (os-fs-make-sim-media 131072) 1 (mk-uuid16) "aosb-two-boot001"))) (sb (fsstore-sb st))
+         (nx (lambda ((q i64)) -> Superblock (os-fs-sb-with sb (superblock-flags sb) q 0 0 (superblock-log-start sb) (superblock-log-start sb))))
+         (r2 (os-fs-publish-aosb-cached be (fsstore-media st) (nx 2) nil)) (r3 (os-fs-publish-aosb-cached be (at r2 0) (nx 3) (at r2 3))))
+    (and (fx= (at r2 1) 0) (null (at r2 3)) (fx= (at r3 1) 0) (null (at r3 3)))))
+
 ;; Regression group B: AOSB cache geometry/pu=0/usable/slot5-100B & sb-seq<=1 error parity (cached vs uncached).
 (def- check-aosb-cache-security () -> i64
   (let* ((u16 (mk-uuid16)) (be (os-fs-make-ram-backend 4096 16 131072)) (m0 (os-fs-make-sim-media 131072))
@@ -511,8 +621,14 @@
                       (fx> (len (mv-let (_ bs) (os-fs-plan-single-rec-bytes -100 0 1 1 "ab" 16384 16384 131072 16 1024) bs)) 0)
                       (fx> (len (mv-let (_ bs) (os-fs-plan-snap-create-bytes -100 1 1 1 (sha256 "r") "sn" 16384 16384 131072 16 1024) bs)) 0)))
          (ok-seq (and (fx= (at c0 1) 1) (equal (at c0 2) (at u0 2)) (s/starts-with (at c0 2) "ERR_INVAL")
-                      (fx= (at c1 1) 1) (equal (at c1 2) (at u1 2)) (s/starts-with (at c1 2) "ERR_STATE"))))
-    (if (and ok-raw ok-pu0 ok-mis ok-seq ok-neg) 0 1)))
+                      (fx= (at c1 1) 1) (equal (at c1 2) (at u1 2)) (s/starts-with (at c1 2) "ERR_STATE")))
+         ;; sb-seq 35 fills slot 34 of 36, so 36 is the first publish that rolls both mirrors over.
+         (pre (aosb-advance be m1 sb2 ac1 3 35)) (fl (list "write-not-issued" "write-partial" "erase-not-issued" "erase-interrupted" "flush-not-issued" "flush-fail"))
+         (ok-roll (and (aosb-cache-parity be m1 m1 sb2 ac1 3 82) (fx= (simmedia-erase-count (car pre)) (simmedia-erase-count m1))
+                       (fx= (simmedia-erase-count (car (aosb-advance be (car pre) sb2 (cdr pre) 36 36))) (fx+ (simmedia-erase-count m1) 2))
+                       (aosb-fault-parity be (car pre) sb2 (cdr pre) 35 fl 0) (aosb-fault-parity be (car pre) sb2 (cdr pre) 36 fl 0)
+                       (aosb-suffix-parity be (car pre) sb2 (cdr pre) 0) (aosb-newest-slot-parity be (car pre) sb2 (cdr pre) 1) (aosb-last-slot-parity be (car pre) sb2 (cdr pre) 0) (aosb-first-append-parity be (car pre) sb2 (cdr pre) 0) (aosb-two-slot-ok-p) (aosb-short-read-ok-p be (car pre) sb2 (cdr pre)))))
+    (if (and ok-raw ok-pu0 ok-mis ok-seq ok-neg ok-roll) 0 1)))
 
 ;; Regression group C: empty-string flush error fails closed + guard bump parity + delta create with >=1 snap & >=2 Spaces.
 (def- check-flush-and-delta-budgets () -> i64

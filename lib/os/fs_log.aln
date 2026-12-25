@@ -65,10 +65,6 @@
       ((null rs) nil)
       ((and (fx< off (cdr (car rs))) (fx< (car (car rs)) end)) t)
       (t (any-range-overlap off end (cdr rs)))))
-  ;; Fast 4-byte-at-a-time all-0xFF range check (4x faster on large SimMedia & AOSB scans).
-  (def- all-ff-loop ((s str) (i i64) (end i64)) -> bool
-    (cond ((fx<= (fx+ i 4) end) (if (fx= (bytes-u32-at s i) 4294967295) (all-ff-loop s (fx+ i 4) end) nil))
-          ((fx>= i end) t) ((not (fx= (at s i) 255)) nil) (t (all-ff-loop s (fx+ i 1) end))))
   ;; Return true iff any key in ks falls in half-open interval [u0, u1).
   (def- any-key-in-range ((ks (list i64)) (u0 i64) (u1 i64)) -> bool
     (cond ((null ks) nil) ((and (fx>= (car ks) u0) (fx< (car ks) u1)) t) (t (any-key-in-range (cdr ks) u0 u1))))
@@ -401,7 +397,7 @@
           (values (pack-scan-fl has-inv (any-gt-p torn-idxs v-idx) conflict (not (null torn-idxs))) max-seq v-idx hi-nb raw sb)))
       (let ((soff (fx* i stride)))
         (cond
-          ((and (fx= (at blk soff) 255) (all-ff-loop blk soff (fx+ soff stride)))
+          ((and (fx= (at blk soff) 255) (os-fs-all-ff-range-p blk soff (fx+ soff stride)))
            (scan-sb-blk-mem be st boff blk stride (fx+ i 1) n (if (fx< bstart 0) i bstart) has-inv max-seq v-idx hi-nb torn-idxs best-off conflict))
           ((and (fx>= bstart 0) (not (range-blank-p be st (fx+ boff (fx* bstart stride)) (fx* (fx- i bstart) stride))))
            (values -1 0 -1 -1 "" nil))
@@ -511,23 +507,39 @@
               (if (fx> (len e0) 0) (sim-pair-err m0 e0)
                 (bind (m1 _ e1) (write-verify-sb-slot be m0 y 0 raw)
                   (if (fx> (len e1) 0) (sim-pair-err m1 e1) (cons m1 (res/Ok t)))))))))))
-  ;; Phase 2 of 4-step AOSB rollover: erase x, write x:0, then update or rollover y.
-  (def- rollover-steps-2to4 ((be FsBackend) (st1 any) (x i64) (y i64) (spb i64) (raw-new str)) -> (values any i64 str)
+  ;; True iff slots i.. of mirror blk are still certified blank; reading as 0xFF is not enough.
+  (def- aosb-tail-blank-p ((be FsBackend) (st any) (blk i64) (i i64) (spb i64)) -> bool
+    (let ((sd (os-fs-slot-stride (fsbackend-prog-unit be))))
+      (range-blank-p be st (fx+ (fx* blk (fsbackend-erase-block-size be)) (fx* i sd)) (fx* (fx- spb i) sd))))
+  ;; Whole block blk when it holds superblock raw in slot 0 and is certified blank after that slot, else "".
+  (def- aosb-fresh-page ((be FsBackend) (st any) (blk i64) (eb i64) (spb i64) (raw str)) -> str
+    (let ((r (if (aosb-tail-blank-p be st blk 1 spb) ((fsbackend-read-slice be) st (fx* blk eb) eb) (lerr ""))))
+      (if (and (res/ok-p r) (fx= (len (res/ok-val r)) eb) (string-eq-at (res/ok-val r) 0 raw)) (res/ok-val r) "")))
+  ;; Scan cache for mirrors that a rollover has just erased and given sb-new in slot 0; nil unless both blocks are otherwise blank.
+  ;; With two slots per mirror the next publish is a rollover too, and must rescan to choose which mirror to erase.
+  (def- aosb-fresh-cache ((be FsBackend) (st any) (sb-new Superblock) (raw str) (spb i64)) -> (? (vec any))
+    (let ((eb (fsbackend-erase-block-size be)))
+      (if (or (fsbackend-nor-mode be) (fx> eb 4096) (fx<= spb 2) (range-bad-p be st 0 (fxshl eb 1))) nil
+        (let ((p0 (aosb-fresh-page be st 0 eb spb raw)) (p1 (aosb-fresh-page be st 1 eb spb raw))
+              (b0 (vec nil (superblock-sb-seq sb-new) 0 0 nil raw sb-new nil nil)))
+          (if (or (fx= (len p0) 0) (fx= (len p1) 0)) nil (vec p0 p1 b0 b0 eb (fsbackend-prog-unit be) (fsbackend-usable-bytes be)))))))
+  ;; Phase 2 of 4-step AOSB rollover: erase x, write x:0, then update or rollover y, whose last non-blank slot is hy (a full y needs no scan).
+  (def- rollover-steps-2to4 ((be FsBackend) (st1 any) (x i64) (y i64) (spb i64) (sb-new Superblock) (hy i64)) -> (values any i64 str (? (vec any)))
     (bind (m2 e2) (erase-and-flush be st1 x)
-      (if (fx> (len e2) 0) (values m2 1 e2)
-        (bind (m3 iss3 e3) (write-verify-sb-slot be m2 x 0 raw-new)
-          (if (fx> (len e3) 0) (values m3 (if iss3 2 1) e3)
-            (bind (fy2 _s _v nby2 _r _b) (scan-sb-block-loop be m3 y 0 spb nil 0 -1 -1 nil "" nil nil)
-              (let ((rem-y (fx- spb (fx+ nby2 1))))
-                (if (or (fx<= rem-y 1) (not (fx= (fxand fy2 8) 0)))
+      (if (fx> (len e2) 0) (values m2 1 e2 nil)
+        (let ((raw-new (os-fs-encode-superblock sb-new)))
+          (bind (m3 iss3 e3) (write-verify-sb-slot be m2 x 0 raw-new)
+            (if (fx> (len e3) 0) (values m3 (if iss3 2 1) e3 nil)
+              (bind (fy2 _s _v nby2 _r _b) (if (fx<= (fx- spb hy) 2) (values 0 0 0 hy "" nil) (scan-sb-block-loop be m3 y 0 spb nil 0 -1 -1 nil "" nil nil))
+                (if (or (fx<= (fx- spb nby2) 2) (not (fx= (fxand fy2 8) 0)))
                   (bind (my ey) (erase-and-flush be m3 y)
-                    (if (fx> (len ey) 0) (values my 2 ey)
+                    (if (fx> (len ey) 0) (values my 2 ey nil)
                       (bind (m4 _ e4) (write-verify-sb-slot be my y 0 raw-new)
-                        (values m4 (if (fx> (len e4) 0) 2 0) e4))))
+                        (if (fx> (len e4) 0) (values m4 2 e4 nil) (values m4 0 "" (aosb-fresh-cache be m4 sb-new raw-new spb))))))
                   (bind (m4 _ e4) (write-verify-sb-slot be m3 y (fx+ nby2 1) raw-new)
-                    (values m4 (if (fx> (len e4) 0) 2 0) e4))))))))))
-  ;; 4-step dual-mirror AOSB rollover returning (values media' status err).
-  (def- rollover-publish-aosb ((be FsBackend) (st any) (x i64) (y i64) (sb-new Superblock)) -> (values any i64 str)
+                    (values m4 (if (fx> (len e4) 0) 2 0) e4 nil))))))))))
+  ;; 4-step dual-mirror AOSB rollover returning (values media' status err next-cache).
+  (def- rollover-publish-aosb ((be FsBackend) (st any) (x i64) (y i64) (sb-new Superblock)) -> (values any i64 str (? (vec any)))
     (if (fx< (len (fsbackend-name be)) 0)
       (rollover-publish-aosb be st x y sb-new)
       (let ((spb (os-fs-slots-per-block (fsbackend-erase-block-size be) (fsbackend-prog-unit be)))
@@ -545,15 +557,15 @@
                                 (and need-sync (fx>= (fx+ nby 1) spb))) "ERR_IO: failed")
                            (t ""))))
               (cond
-                ((fx> (len perr) 0) (values st 1 perr))
+                ((fx> (len perr) 0) (values st 1 perr nil))
                 (need-sync
                  (bind (m1 _ e1) (write-verify-sb-slot be st y (fx+ nby 1) raw-n)
-                   (if (fx> (len e1) 0) (values m1 1 e1) (rollover-steps-2to4 be m1 x y spb (os-fs-encode-superblock sb-new)))))
+                   (if (fx> (len e1) 0) (values m1 1 e1 nil) (rollover-steps-2to4 be m1 x y spb sb-new (fx+ nby 1)))))
                 (t
                  (bind (k raw _) (classify-sb-slot be st y vy)
                    (if (and (fx= k 2) (equal raw raw-n))
-                     (rollover-steps-2to4 be st x y spb (os-fs-encode-superblock sb-new))
-                     (values st 1 "ERR_IO: failed")))))))))))
+                     (rollover-steps-2to4 be st x y spb sb-new nby)
+                     (values st 1 "ERR_IO: failed" nil)))))))))))
   ;; Phase-1 preflight check for AOSB publish transition against scanned mirrors b0/b1; returns "" on ok or error msg.
   (def- aosb-check-transition ((sb-new Superblock) (exp-prev i64)
                                 (f0 i64) (s0 i64) (h0 i64) (raw0 str) (sb0 (? Superblock))
@@ -619,8 +631,7 @@
                   (aosb-write-pair be st sb-new eb pu us nor i0 i1 f0 f1)
                   (let ((use01 (or (and (fx<= rem0 1) (or (and (fx= s1 exp-prev) (fx= (fxand f1 2) 0)) (fx>= rem1 1)))
                                    (not (or (and (fx= s0 exp-prev) (fx= (fxand f0 2) 0)) (fx>= rem0 1))))))
-                    (bind (mr stc er) (rollover-publish-aosb be st (if use01 0 1) (if use01 1 0) sb-new)
-                      (values mr stc er nil)))))))))))
+                    (rollover-publish-aosb be st (if use01 0 1) (if use01 1 0) sb-new))))))))))
   ;; Private worker for dual-mirror AOSB publication with optional Block 0/1 pointer-eq cache (non-acyclic).
   (def- publish-aosb-cached-impl ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (values any i64 str (? (vec any)))
     (if (fx< (string-length (superblock-store-uuid sb-new)) 0) (publish-aosb-cached-impl be st sb-new ac)
@@ -665,11 +676,12 @@
                            (and (fx= (fxand (superblock-flags prev-sb) 4) 4) (not (fx= (fxand fl 4) 4))))
                        (values st 1 "ERR_INVAL: invalid" nil))
                       ((and (fx>= (fx- spb i0) 2) (fx>= (fx- spb i1) 2))
-                       (aosb-write-pair be st sb-new eb pu us nor i0 i1 f0 f1))
-                      (t
-                       (let ((use01 (or (fx<= (fx- spb i0) 1) (not (fx>= (fx- spb i0) 1)))))
-                         (bind (mr stc er) (rollover-publish-aosb be st (if use01 0 1) (if use01 1 0) sb-new)
-                           (values mr stc er nil))))))
+                       ;; First append after a rollover or a format: check that no slot went bad since the cache was filled.
+                       (if (or (fx> (fx+ i0 i1) 2) (and (aosb-tail-blank-p be st 0 1 spb) (aosb-tail-blank-p be st 1 1 spb)))
+                         (aosb-write-pair be st sb-new eb pu us nor i0 i1 f0 f1)
+                         (publish-aosb-uncached be st sb-new eb pu us nor spb exp-prev)))
+                      ;; A rollover erases a mirror, so it always rescans both: the cache cannot show that the surviving one is still sound.
+                      (t (let ((x (if (fx<= (fx- spb i0) 1) 0 1))) (rollover-publish-aosb be st x (fx- 1 x) sb-new)))))
                   (publish-aosb-uncached be st sb-new eb pu us nor spb exp-prev)))))))))
   ;; Publish dual-mirror AOSB with optional Block 0/1 pointer-eq scan cache returning (values media status err next-cache).
   (def os-fs-publish-aosb-fast ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any))))
@@ -746,7 +758,7 @@
     (let ((v (sim/os-fs-sim-walk-commit-inlines pl off end cnt rec-off locs lcnt)))
       (cons (at v 1) (at v 2))))
 
-  (def os-fs-index-placed-frames ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64)
+  (def- index-placed-frames-impl ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64)
                                   (max-pad i64) (locs (map str (vec i64)))) -> (map str (vec i64))
     (if (null frs) locs
       (let* ((fr (car frs)) (rlen (len fr))
@@ -768,7 +780,8 @@
                       (t locs)))
              (nxt0 (fx+ off rlen))
              (nxt (if (fx= nxt0 log-end) log-start nxt0)))
-        (os-fs-index-placed-frames (cdr frs) nxt log-start log-end max-pad locs1))))
+        (index-placed-frames-impl (cdr frs) nxt log-start log-end max-pad locs1))))
+  (def os-fs-index-placed-frames ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (max-pad i64) (locs (map str (vec i64)))) -> (map str (vec i64)) (index-placed-frames-impl frs cur-off log-start log-end max-pad locs))
   (def- log-merkle-height ((n-leaves i64) (h i64)) -> i64
     (if (fx<= n-leaves 1) h (log-merkle-height (fx/ (fx+ n-leaves 63) 64) (fx+ h 1))))
   ;; Check canonical Merkle children returning (values live memo err) with zero Result/pair allocations.
@@ -876,8 +889,8 @@
         (if (null om)
           (values ents flrs blobs vleaf used cbytes "ERR_CORRUPT: invalid")
           (let* ((oid (objectmeta-obj-id om))
-                 (old-e (get ents oid))
-                 (old-f (get flrs oid))
+                 (old-e (get-or ents oid nil))
+                 (old-f (get-or flrs oid nil))
                  (perr (cond
                          ((and (not (null old-e)) (fx= (objectmeta-sealed old-e) 1)) "ERR_CORRUPT: invalid")
                          ((and (not (null old-f))
@@ -937,7 +950,7 @@
           (bind (e1 f1 b1 vl1 u1 c1 err) (apply-commit-put op ents flrs snps fcs cs prev-noid be media blobs locs vleaf cbytes tier used)
             (if (fx> (string-length err) 0) (values e1 f1 b1 vl1 u1 c1 err)
               (apply-commit-ops (cdr ops) e1 f1 snps fcs cs prev-noid be media b1 locs vl1 c1 tier u1)))
-          (let* ((oid (commitop-del-obj-id op)) (old-e (get ents oid)))
+          (let* ((oid (commitop-del-obj-id op)) (old-e (get-or ents oid nil)))
             (if (and (not (null old-e)) (fx= (objectmeta-sealed old-e) 1))
               (values ents flrs blobs vleaf used cbytes "ERR_CORRUPT: invalid")
               (let* ((old-sz (if (null old-e) 0 (objectmeta-size old-e)))
@@ -1110,7 +1123,7 @@
                              (tier i64) (rcache (map i64 (pair (pair (map i64 ObjectMeta) i64) (pair (? EntriesTrie) (? SnapCache)))))
                              (st (vec any))) -> (values (vec any) (list i64) str)
     (let* ((es0 (spacestate-entries sp))
-           (rsc0 (let ((r (get rcache sid))) (if (and (not (null r)) (eq (car (car r)) es0)) r nil)))
+           (rsc0 (let ((r (get-or rcache sid nil))) (if (and (not (null r)) (eq (car (car r)) es0)) r nil)))
            (rcch (os-fs-apply-commit-caches (commitpayload-ops cp) es0 ents1
                    (if (null rsc0) nil (car (cdr rsc0))) (if (null rsc0) -1 (cdr (car rsc0))) (spacestate-labels sp))))
       (if (res/err-p rcch) (values st nil (res/err-err rcch))
@@ -1144,7 +1157,7 @@
   ;; Apply a decoded plaintext 2:COMMIT record in O(|ops| * S), returning (values st' oids err).
   (def- apply-plain-commit ((sid i64) (pl str) (rec-off i64) (be FsBackend) (media any) (spaces (map i64 SpaceState))
                             (tier i64) (st (vec any))) -> (values (vec any) (list i64) str)
-    (let ((sp (get spaces sid)))
+    (let ((sp (get-or spaces sid nil)))
       (if (null sp) (values st nil "ERR_CORRUPT: invalid")
         (let ((rc (os-fs-decode-commit-payload pl)))
           (if (res/err-p rc) (values st nil (res/err-err rc))
@@ -1309,7 +1322,7 @@
                  (cid (objectmeta-cid om))
                  (vs (if (and (fx> sz 0) (fx<= sz cs) (fx>= cs 64) (fx<= cs 65536) (not (os-fs-is-log-attrs-p (objectmeta-attrs om)))
                               (has bls cid))
-                       (get vleaf cid) nil)))
+                       (get-or vleaf cid nil) nil)))
             (if (and (not (null vs)) (fx= vs sz))
               (check-entries-cids sid cs (cdr ids) ents fcs get-node vleaf bls skip-fenced (put live cid t) memo)
               (bind (l1 m1 e1) (check-blob-tree-canonical om cs get-node live memo)
@@ -1499,15 +1512,15 @@
          (bind (st1 doids ea) (apply-plain-rec rec rec-off be media tier enc-mode st)
            (if (fx> (string-length ea) 0) (values st ea)
              (let* ((sps1 (at st1 7)) (hc1 (at st1 17)) (dsid (logrecord-space-id rec))
-                    (sp1 (if (fx> dsid 0) (get sps1 dsid) nil)) (rsc (if (fx> dsid 0) (get hc1 dsid) nil))
+                    (sp1 (if (fx> dsid 0) (get-or sps1 dsid nil) nil)) (rsc (if (fx> dsid 0) (get-or hc1 dsid nil) nil))
                     (fast-b (and (fx= (map-len sps1) 1) (null (at st 6)) (not (null sp1)) (not (null rsc))
                                  (eq (car (car rsc)) (spacestate-entries sp1)) (not (spacestate-encrypted sp1))
                                  (fx= (map-len (spacestate-snapshots sp1)) 0) (fx= (map-len (spacestate-fences sp1)) 0)
                                  (fx= (map-len (spacestate-sync-peers sp1)) 0) (not (null doids)) (null (cdr doids))
-                                 (let ((psp (get (at st 7) dsid))) (and (not (null psp)) (fx= (spacestate-min-cls sp1) (spacestate-min-cls psp)))))))
+                                 (let ((psp (get-or (at st 7) dsid nil))) (and (not (null psp)) (fx= (spacestate-min-cls sp1) (spacestate-min-cls psp)))))))
                (if fast-b
                  (let* ((be1 (os-fs-space-1-budget-err sp1 (cdr (car rsc)) 0 tier))
-                        (oid (car doids)) (om (get (spacestate-entries sp1) oid)) (pf (get (spacestate-policy-floors sp1) oid)))
+                        (oid (car doids)) (om (get-or (spacestate-entries sp1) oid nil)) (pf (get-or (spacestate-policy-floors sp1) oid nil)))
                    (if (or (fx> (string-length be1) 0)
                            (and (not (null om))
                                 (or (null pf) (fx< (objectmeta-conf-cls om) (spacestate-min-cls sp1))
@@ -1578,7 +1591,7 @@
         (t
          (let* ((sids (map-keys sps))
                 (skip-b (and (fx= (map-len sps) 1) (null ws) (fx> last-seq cseq)
-                             (let* ((sid0 (car sids)) (sp0 (get sps sid0)) (r0 (get rcache sid0)))
+                             (let* ((sid0 (car sids)) (sp0 (get-or sps sid0 nil)) (r0 (get-or rcache sid0 nil)))
                                (and (not (null r0)) (eq (car (car r0)) (spacestate-entries sp0))))))
                 (rb (if skip-b (res/Ok t) (os-fs-check-snap-budgets sps ws tier))))
            (if (res/err-p rb) (lerr (cat "ERR_CORRUPT: " (res/err-err rb)))
@@ -1786,7 +1799,7 @@
 
   (def os-fs-entries-to-put-ops ((ids (list i64)) (ents (map i64 ObjectMeta)) (acc (list CommitOp))) -> (list CommitOp)
     (if (null ids) (reverse acc)
-      (os-fs-entries-to-put-ops (cdr ids) ents (cons (make-commitop 1 (get ents (car ids)) 0 "" 0) acc))))
+      (os-fs-entries-to-put-ops (cdr ids) ents (cons (make-commitop 1 (get-or ents (car ids) nil) 0 "" 0) acc))))
 
   (def os-fs-is-log-attrs-p ((attrs (map str str))) -> bool
     (equal (get attrs "alienfs.kind") "log"))
@@ -1850,7 +1863,7 @@
 
   ;; Overlay live PolicyFloor and policy-epoch onto ObjectMeta, delegating to same-module os-fs-overlay-meta.
   (def os-fs-overlay-read-meta ((om ObjectMeta) (sp SpaceState)) -> ObjectMeta
-    (let* ((oid (objectmeta-obj-id om)) (lom (get (spacestate-entries sp) oid)))
+    (let* ((oid (objectmeta-obj-id om)) (lom (get-or (spacestate-entries sp) oid nil)))
       (os-fs-overlay-meta om oid (spacestate-policy-floors sp) (if (null lom) 0 (objectmeta-policy-epoch lom)))))
 
   ;; Collect all object root CIDs referenced by live entries map `ents` (delegates to os.fs_sim).
@@ -1935,7 +1948,7 @@
               (t (lerr "ERR_CORRUPT: invalid"))))))))
   ;; Reconstruct and verify full payload bytes for `cid` from an in-memory blob map.
   (def os-fs-read-blob-bytes ((cid str) (blobs (map str str))) -> (res/Result str str)
-    (os-fs-read-blob-bytes-with cid (lambda ((a str)) -> (res/Result str str) (let ((v (get blobs a))) (if (null v) (lerr "ERR_CORRUPT: invalid") (res/Ok v))))))
+    (os-fs-read-blob-bytes-with cid (lambda ((a str)) -> (res/Result str str) (let ((v (get-or blobs a nil))) (if (null v) (lerr "ERR_CORRUPT: invalid") (res/Ok v))))))
   ;; Insert a list of `(cid . (kind . bytes))` Merkle nodes into blob map `m`.
   (def os-fs-store-put-nodes ((nodes (list (pair str (pair i64 str)))) (m (map str str))) -> (map str str)
     (if (null nodes) m (os-fs-store-put-nodes (cdr nodes) (put m (car (car nodes)) (cdr (cdr (car nodes)))))))

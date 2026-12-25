@@ -287,8 +287,8 @@
         (op7-loop fs slot pls (fx+ i 1) n
                   (fx+ acc (superblock-sb-seq (fsstore-sb (fsoutcome-store o)))))))))
 
-;; Time `n` threaded 1 KiB replacements of objects 101..108 in a populated store, one sample each. The ring is large enough that none of them compacts,
-;; as SQLite3 does not checkpoint during its INSERT OR REPLACE over 8 rotating keys in alienfs_rivals_c.c.
+;; Time `n` threaded 1 KiB replacements of objects 101..108 in a populated store, one sample each. The ring is large enough that none
+;; of them compacts.
 (def- replace-put-samples ((st FsStore) (slot i64) (pls (vec str)) (i i64) (n i64) (acc (list f64))) -> (pair FsStore (list f64)) !io
   (if (fx>= i n) (cons st acc)
     (let* ((pl (at pls (fxmod i (len pls))))
@@ -299,12 +299,13 @@
         (replace-put-samples (fsoutcome-store o) slot pls (fx+ i 1) n (cons (f64 dt) acc))
         (error (cat "replace-put failed at " (str i) ": " (fsoutcome-err o)))))))
 
-;; Measure the replacement put on 100 other 1 KiB objects plus the 8 replaced ones: 16 warm-ups, then 100 samples.
+;; Measure the replacement put on 100 other 1 KiB objects plus the 8 replaced ones: 4,016 warm-ups (as SQLite3 runs), then 100 samples.
+;; Fewer warm-ups leave nursery pages untouched, and page faults then double the p50 or not depending on earlier allocations.
 (def- measure-replace-put () -> (map str any) !io
   (let* ((pr (init-ram-store-tier "nat-bench-rp" 2 17039360 262144 262144 262144)) (slot (cdr pr))
          (pls (make-payloads-1k 0 128 (vec)))
-         (w (replace-put-samples (populate-1k-objs (car pr) slot 0 108) slot pls 0 16 nil))
-         (xs (cdr (replace-put-samples (car w) slot pls 16 116 nil))))
+         (w (replace-put-samples (populate-1k-objs (car pr) slot 0 108) slot pls 0 4016 nil))
+         (xs (cdr (replace-put-samples (car w) slot pls 4016 4116 nil))))
     (map "p50_ns" (list-pct xs 50) "p99_ns" (list-pct xs 99) "p99_kind" "per_op"
          "samples" (len xs) "batch" 1 "space_objects" 108)))
 
@@ -354,10 +355,29 @@
         (sample-loop name fn batch (fx- k 1) chk
                      (cons (f64/ (f64 dt) (f64 batch)) acc) (fx+ sink rv))))))
 
-;; Measure one benchmark operation and return its JSON-ready stats map with Section 6.2 target fields.
+;; Latency budget in ns of operation `k`, or 0: column 0 is native p50, 1 native p99, 2 Wasm32 p50, 3 Wasm32 p99. The op1 to op9
+;; budgets come from design Section 6.2; the last two are this suite's own. The worker stamps these and `--check` reads them from
+;; here, never from the results file.
+(def- op-budget ((k str) (i i64)) -> i64
+  (at (cond ((equal k "op1_scalar_allowed") (vec 50 150 2000 8000))
+            ((equal k "op2_wrapper_chain8") (vec 250 600 8000 25000))
+            ((equal k "op3_hot_blob_read_4k") (vec 1000 3000 15000 45000))
+            ((equal k "op4_log_append_128b") (vec 500 1500 5000 15000))
+            ((equal k "op5_log_read_range_4k") (vec 1000 3000 10000 30000))
+            ((equal k "op6_cold_blob_read_4k") (vec 15000 35000 80000 200000))
+            ((equal k "op7_inline_put_1k") (vec 20000 50000 120000 300000))
+            ((equal k "op8_snapshot_10obj") (vec 5000 15000 30000 80000))
+            ((equal k "op8_snapshot_100obj") (vec 5000 15000 30000 80000))
+            ((equal k "op9_replay_100x1k") (vec 5000000 12000000 25000000 60000000))
+            ((equal k "query_tag_100obj") (vec 50000 150000 0 0))
+            ((equal k "volatile_read_snap_100obj") (vec 1000 3000 0 0))
+            (t (vec 0 0 0 0)))
+      i))
+
+;; Measure one benchmark operation and return its JSON-ready stats map, with the Section 6.2 target fields when `name` has a budget.
 (def- measure-op ((name str) (fn (fn (i64) i64)) (batch i64) (warm i64) (samples i64)
-                  (tgt-p50 i64) (tgt-p99 i64) (chk (fn (i64 i64) bool))) -> (map str any) !io
-  (let* ((s0 (warmup-loop name fn batch warm chk 0))
+                  (chk (fn (i64 i64) bool))) -> (map str any) !io
+  (let* ((tgt-p50 (op-budget name 0)) (tgt-p99 (op-budget name 1)) (s0 (warmup-loop name fn batch warm chk 0))
          (pr (sample-loop name fn batch samples chk nil s0))
          (p50 (stats/round2 (list-pct (car pr) 50)))
          (p99 (stats/round2 (list-pct (car pr) 99)))
@@ -407,7 +427,7 @@
                       (lambda ((n i64)) -> i64
                         (let ((o (os-fs-log-flush st-dirty slot 3 2500 1 log-oid)))
                           (if (os-fs-outcome-ok-p o) (fsoutcome-val o) -1)))
-                      1 5 100 0 0 (lambda ((v i64) (n i64)) -> bool (fx> v 0))))
+                      1 5 100 (lambda ((v i64) (n i64)) -> bool (fx> v 0))))
          (o-fl (os-fs-log-flush st-dirty slot 3 2600 1 log-oid))
          (st-clean (if (os-fs-outcome-ok-p o-fl) (fsoutcome-store o-fl) (error (fsoutcome-err o-fl))))
          (pb-post (simmedia-prog-bytes (fsstore-media st-clean)))
@@ -529,21 +549,21 @@
          (lc-a (fsstore-blob-locs st-a1))
          (bid-a (fsstore-boot-id st-a1))
          (empty-bl (map))
-         (m1 (measure-op "op1" (lambda ((n i64)) -> i64 (op1-loop 0 n 0)) 20000 5 100 50 150 eq1))
-         (m2 (measure-op "op2" (lambda ((n i64)) -> i64 (op2-loop tbl8 leaf-cap dom3 dom-gens acc-obj 0 n 0)) 2000 5 100 250 600 eq1))
-         (m3 (measure-op "op3" (lambda ((n i64)) -> i64 (op3-loop be-a m-a bl-a lc-a cid-4k cap-a dom-a ao-4k bid-a 0 n 0)) 2000 5 100 1000 3000 pos))
-         (m4 (measure-op "op4" (lambda ((n i64)) -> i64 (op4-loop st-log-warm st-log-warm slot-a oid-log e128 0 n 0)) 200 5 100 500 1500 pos))
-         (m5 (put (measure-op "op5" (lambda ((n i64)) -> i64 (op5-loop st-log-4k slot-a oid-log 0 n 0)) 200 5 100 1000 3000 pos)
+         (m1 (measure-op "op1_scalar_allowed" (lambda ((n i64)) -> i64 (op1-loop 0 n 0)) 20000 5 100 eq1))
+         (m2 (measure-op "op2_wrapper_chain8" (lambda ((n i64)) -> i64 (op2-loop tbl8 leaf-cap dom3 dom-gens acc-obj 0 n 0)) 2000 5 100 eq1))
+         (m3 (measure-op "op3_hot_blob_read_4k" (lambda ((n i64)) -> i64 (op3-loop be-a m-a bl-a lc-a cid-4k cap-a dom-a ao-4k bid-a 0 n 0)) 2000 5 100 pos))
+         (m4 (measure-op "op4_log_append_128b" (lambda ((n i64)) -> i64 (op4-loop st-log-warm st-log-warm slot-a oid-log e128 0 n 0)) 200 5 100 pos))
+         (m5 (put (measure-op "op5_log_read_range_4k" (lambda ((n i64)) -> i64 (op5-loop st-log-4k slot-a oid-log 0 n 0)) 200 5 100 pos)
                   "read_bytes" 4096))
-         (m6 (measure-op "op6" (lambda ((n i64)) -> i64 (op6-loop be-a m-a empty-bl lc-a cid-4k cap-a dom-a ao-4k bid-a 0 n 0)) 1 5 100 15000 35000 pos))
-         (m7 (measure-op "op7" (lambda ((n i64)) -> i64 (op7-loop st-put slot-put pls-1k 0 n 0)) 1 5 100 20000 50000 pos))
-         (m8-10 (put (measure-op "op8_10" (lambda ((n i64)) -> i64 (op8-loop st-snap-10 slot-snap-10 0 n 0)) 1 5 100 5000 15000 pos)
+         (m6 (measure-op "op6_cold_blob_read_4k" (lambda ((n i64)) -> i64 (op6-loop be-a m-a empty-bl lc-a cid-4k cap-a dom-a ao-4k bid-a 0 n 0)) 1 5 100 pos))
+         (m7 (measure-op "op7_inline_put_1k" (lambda ((n i64)) -> i64 (op7-loop st-put slot-put pls-1k 0 n 0)) 1 5 100 pos))
+         (m8-10 (put (measure-op "op8_snapshot_10obj" (lambda ((n i64)) -> i64 (op8-loop st-snap-10 slot-snap-10 0 n 0)) 1 5 100 pos)
                      "space_objects" 10))
-         (m8-100 (put (measure-op "op8_100" (lambda ((n i64)) -> i64 (op8-loop st-snap-100 slot-snap-100 0 n 0)) 1 5 100 5000 15000 pos)
+         (m8-100 (put (measure-op "op8_snapshot_100obj" (lambda ((n i64)) -> i64 (op8-loop st-snap-100 slot-snap-100 0 n 0)) 1 5 100 pos)
                       "space_objects" 100))
-         (m9 (measure-op "op9" (lambda ((n i64)) -> i64 (op9-loop (fsstore-backend st-rep) (fsstore-media st-rep) (fsstore-boot-id st-rep) (fsstore-domains st-rep) 0 n 0)) 1 3 100 5000000 12000000 eq100))
-         (mq (measure-op "query_tag_100obj" (lambda ((n i64)) -> i64 (query-tag-loop st-q idx-q slot-q 0 n 0)) 200 5 100 50000 150000 eq20))
-         (mvrs (put (measure-op "volatile_read_snap_100obj" (lambda ((n i64)) -> i64 (read-snap-loop st-snap-100 slot-snap-100 0 n 0)) 2000 5 100 1000 3000 eq32)
+         (m9 (measure-op "op9_replay_100x1k" (lambda ((n i64)) -> i64 (op9-loop (fsstore-backend st-rep) (fsstore-media st-rep) (fsstore-boot-id st-rep) (fsstore-domains st-rep) 0 n 0)) 1 3 100 eq100))
+         (mq (measure-op "query_tag_100obj" (lambda ((n i64)) -> i64 (query-tag-loop st-q idx-q slot-q 0 n 0)) 200 5 100 eq20))
+         (mvrs (put (measure-op "volatile_read_snap_100obj" (lambda ((n i64)) -> i64 (read-snap-loop st-snap-100 slot-snap-100 0 n 0)) 2000 5 100 eq32)
                     "space_objects" 100))
          (mrp (measure-replace-put))
          (wear (bench-nor-wear))
@@ -687,12 +707,12 @@
               (equal (get-or m "p99_kind" "") (if (fx= bat 1) "per_op" "batch_mean"))
               (or (not sink) (pos-int-p (get-or m "sink" 0)))))))
 
-;; Validate one operation entry in `ops`: a complete record, microsecond fields that follow
-;; from the nanosecond ones, and met flags that follow from the targets.
+;; Validate one operation entry in `ops`: a complete record whose targets are this file's budgets, with microsecond fields and
+;; met flags that follow from the nanoseconds.
 (def- check-op-entry ((suite str) (k str) (ops (map str any))) -> bool !io
-  (let ((m (get-or ops k nil)))
+  (let ((m (get-or ops k nil)) (i (if (equal suite "wasm32_node") 2 0)))
     (if (and (record-ok-p m 0 t)
-             (stat-derived-p m "p50") (stat-derived-p m "p99")
+             (stat-derived-p m "p50" (op-budget k i)) (stat-derived-p m "p99" (op-budget k (fx+ i 1)))
              (or (not (s/starts-with k "op8")) (equal (get-or m "space_objects" 0) (if (equal k "op8_snapshot_10obj") 10 100)))
              (or (not (equal k "op5_log_read_range_4k")) (equal (get-or m "read_bytes" 0) 4096)))
       t (progn (print-err (cat "[FAIL] " suite "." k " invalid")) nil))))
@@ -701,10 +721,10 @@
 (def- near-p ((a f64) (b f64)) -> bool
   (and (f64< (f64- a b) 0.0051) (f64< (f64- b a) 0.0051)))
 
-;; True iff percentile `q` of record `m` has a positive target, and its met flag and microsecond value both follow from its nanoseconds.
-(def- stat-derived-p ((m (map str any)) (q str)) -> bool
-  (let ((ns (num-f64 (get m (cat q "_ns")))) (tgt (get-or m (cat "target_" q "_ns") 0)) (met (get-or m (cat "target_" q "_met") nil)))
-    (and (pos-int-p tgt) (json/json-bool-p met) (eq (json/json-true-p met) (f64< ns (num-f64 tgt)))
+;; True iff percentile `q` of record `m` carries budget `tgt`, and its met flag and microsecond value both follow from its nanoseconds.
+(def- stat-derived-p ((m (map str any)) (q str) (tgt i64)) -> bool
+  (let ((ns (num-f64 (get m (cat q "_ns")))) (met (get-or m (cat "target_" q "_met") nil)))
+    (and (fx> tgt 0) (equal (get-or m (cat "target_" q "_ns") 0) tgt) (json/json-bool-p met) (eq (json/json-true-p met) (f64< ns (f64 tgt)))
          (near-p (num-f64 (get-or m (cat q "_us") -1)) (f64/ ns 1000.0)))))
 
 ;; Validate all required operation keys inside one suite's `ops` map.
@@ -714,21 +734,70 @@
     ((check-op-entry suite (car ks) ops) (check-all-ops suite ops (cdr ks)))
     (t nil)))
 
-;; Annotate every measured footprint tier with its Section 6.2 targets.
-(def- annotate-fp ((fp (map str any))) -> (map str any)
-  (annotate-fp-tier (annotate-fp-tier (annotate-fp-tier fp "t0" 12288 16384) "t1" 131072 98304) "t1_enc" 393216 393216))
+;; Section 6.2 footprint budgets in bytes: tier, Wasm32 gzip delta, native `os.*` text delta.
+(def- fp-budgets () -> (list (vec any))
+  (list (vec "t0" 12288 16384) (vec "t1" 131072 98304) (vec "t1_enc" 393216 393216)))
 
-;; True iff each `<k>_delta` of tier `tm` equals its `<k>_bytes` minus the baseline's.
+;; Annotate the measured footprint tiers listed in `bs` with their budgets.
+(def- annotate-fp ((fp (map str any)) (bs (list (vec any)))) -> (map str any)
+  (if (null bs) fp
+    (let ((b (car bs))) (annotate-fp (annotate-fp-tier fp (at b 0) (at b 1) (at b 2)) (cdr bs)))))
+
+;; Return `ok`, printing field `f` of record `m` as a miss of budget `lim` under `tag` when it is false.
+(def- judge ((ok bool) (tag str) (name str) (m any) (f str) (lim i64)) -> bool !io
+  (or ok (progn (print-err (cat tag " over budget: " name "." f " is " (str (get m f)) ", limit " (str lim))) nil)))
+
+;; True iff latency field `f` of record `m` is below `lim`; prints a miss.
+(def- under-p ((tag str) (name str) (m any) (f str) (lim i64)) -> bool !io
+  (judge (f64< (num-f64 (get m f)) (f64 lim)) tag name m f lim))
+
+;; True iff byte count `v` was measured and is at most `lim`. The met flags and `--check` both use this.
+(def- fits-p ((v i64) (lim i64)) -> bool (and (fx>= v 0) (fx<= v lim)))
+
+;; Check p50 and p99 of every operation `ks` of `ops` against budget columns `i` and `i`+1; prints each miss.
+(def- ops-under-p ((tag str) (suite str) (ops (map str any)) (ks (list str)) (i i64) (ok bool)) -> bool !io
+  (if (null ks) ok
+    (let* ((k (car ks)) (m (get ops k)) (nm (cat suite "." k)) (a (under-p tag nm m "p50_ns" (op-budget k i))))
+      (ops-under-p tag suite ops (cdr ks) i (and (under-p tag nm m "p99_ns" (op-budget k (fx+ i 1))) a ok)))))
+
+;; Check byte field `f` of every tier in `bs` against budget column `i`, which it may equal; prints each miss.
+(def- fps-under-p ((tag str) (fp (map str any)) (bs (list (vec any))) (f str) (i i64) (ok bool)) -> bool !io
+  (if (null bs) ok
+    (let* ((b (car bs)) (m (get fp (at b 0))))
+      (fps-under-p tag fp (cdr bs) f i (and (judge (fits-p (get m f) (at b i)) tag (at b 0) m f (at b i)) ok)))))
+
+;; Judge every latency and Wasm32 size of validated results `r` from the numbers alone.
+(def- budgets-ok-p ((tag str) (r (map str any))) -> bool !io
+  (let ((nat (get r "native_x86_64_o2")))
+    (->> t
+      (ops-under-p tag "native" (get nat "ops") (required-op-keys) 0)
+      (ops-under-p tag
+        "native"
+        nat
+        (list "query_tag_100obj" "volatile_read_snap_100obj")
+        0)
+      (ops-under-p tag
+        "wasm32"
+        (get (get r "wasm32_node") "ops")
+        (required-op-keys)
+        2)
+      (fps-under-p tag (get r "footprint") (fp-budgets) "wasm_gz_delta" 1))))
+
+;; Print the native text tiers over budget. These are open misses: see the footprint notes in bench/alien_os/README.md.
+(def- text-ok-p ((r (map str any))) -> bool !io
+  (fps-under-p "[OPEN]" (get r "footprint") (fp-budgets) "text_os_delta" 2 t))
+
+;; True iff each `<k>_bytes` of tier `tm` is at least the baseline's and `<k>_delta` is the difference.
 (def- deltas-ok-p ((tm (map str any)) (base (map str any)) (ks (list str))) -> bool
   (or (null ks)
       (let* ((bk (cat (car ks) "_bytes")) (x (get-or tm bk nil)) (y (get-or base bk nil)))
-        (and (fixnump x) (fixnump y) (fx> x 0) (equal (get-or tm (cat (car ks) "_delta") nil) (fx- x y)) (deltas-ok-p tm base (cdr ks))))))
+        (and (fixnump x) (fixnump y) (fx> x 0) (fx>= y 0) (fx>= x y) (equal (get-or tm (cat (car ks) "_delta") nil) (fx- x y)) (deltas-ok-p tm base (cdr ks))))))
 
 ;; Validate one footprint tier (`t0`, `t1`, `t1_enc`): deltas follow from the byte counts, and targets and met flags from both.
 (def- check-fp-tier ((fp (map str any)) (k str)) -> bool !io
   (let ((tm (get-or fp k nil)) (base (get-or fp "baseline" nil)))
     (or (and (mapp tm) (mapp base) (deltas-ok-p tm base (list "elf" "text_all" "text_os" "text_user" "wasm" "wasm_gz"))
-             (equal (json/stringify (get (annotate-fp fp) k)) (json/stringify tm)))
+             (equal (json/stringify (get (annotate-fp fp (fp-budgets)) k)) (json/stringify tm)))
         (progn (print-err (cat "[FAIL] footprint." k " invalid")) nil))))
 
 ;; True iff `v` is a vector of one positive number per repeat.
@@ -880,9 +949,12 @@
 ;; Verify JSON schema/targets/invariants plus well-formed XML, responsive dimensions, and byte-exact SVGs.
 (def- run-check ((strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((raw (read-file "bench/alien_os/alienfs_results.json"))
-         (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json")))
+         (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json"))
+         (valid (check-results-schema res-m strict)))
+    (if valid (text-ok-p res-m) nil)
     (cond
-      ((not (check-results-schema res-m strict)) 1)
+      ((not valid) 1)
+      ((not (budgets-ok-p "[FAIL]" res-m)) 1)
       ((not (and (svg-current-p "bench/alien_os/alienfs_bench_light.svg" (render-svg nil res-m))
                  (svg-current-p "bench/alien_os/alienfs_bench_dark.svg" (render-svg t res-m))))
        1)
@@ -921,8 +993,8 @@
     (let* ((tm (get fp k))
            (gzd (get-or tm "wasm_gz_delta" -1))
            (txtd (get-or tm "text_os_delta" -1))
-           (gz-ok (and (fx>= gzd 0) (fx<= gzd tgt-gz)))
-           (txt-ok (and (fx>= txtd 0) (fx<= txtd tgt-txt)))
+           (gz-ok (fits-p gzd tgt-gz))
+           (txt-ok (fits-p txtd tgt-txt))
            (tm1 (put (put (put (put (put tm "target_gz_bytes" tgt-gz)
                                     "target_gz_met" (jbool gz-ok))
                                "target_text_bytes" tgt-txt)
@@ -1823,11 +1895,9 @@
     (put (put (put (put (put m "c_source" "bench/alien_os/alienfs_rivals_c.c") "c_flags" "-O3 -std=c11 -lsqlite3")
                    "speedup_vs_sqlite3" (map)) "different_semantics_comparisons" (map))
          "method_note"
-         (cat "AlienFS: sparse RAM backend, no-op flush, SHA-256, CRC-32C, dual-mirror AOSB. SQLite3: no hashing; WAL synchronous=NORMAL, no per-commit fsync. "
-              "After both builds, each pair runs both on one taskset CPU, alternating who starts; ratios are SQLite3 / AlienFS p50 per pair and each record is from its median-p50 pair. "
-              "replace_put_1k replaces 8 rotating ids beside 100 objects; neither side compacts or checkpoints while timed. "
-              "first_create_1k is op7, a first create in an empty Space, vs that SQLite3 replacement. "
-              "volatile_read_snap only pins a view; the SQLite3 read mark also reads one row. SQLite3 replay does no hashing."))))
+         (cat "AlienFS hashes (SHA-256, CRC-32C) onto sparse RAM with a no-op flush; SQLite3 does not hash and its WAL has no per-commit fsync. "
+              "Ratios are SQLite3 / AlienFS p50 per pair on one CPU. replace_put_1k follows 4,016 warm-up puts per side; SQLite3 may checkpoint in it. "
+              "first_create_1k is a create in an empty Space. volatile_read_snap only pins a view. Method: bench/alien_os/README.md."))))
 
 ;; Run the live gate plus the interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
 (def- run-s2-vs-c11 () -> (map str any) (!io !fs !fs-ro !exec !try)
@@ -1843,8 +1913,8 @@
              "c_compiler" "gcc" "c_flags" "-O3 -std=c11 -fno-ipa-cp -fno-ipa-sra (noipa leaves)"
              "target" "x86-64" "percentile_formula" "idx=(n-1)*num/den"
              "cpu_pinned" (jbool t)
-             "method" (cat "fresh process per sample: warm-up batch, then timed batch; " (str (s2-repeat-count)) " x " (str (s2-round-count)) " x " (str (s2-round-samples))
-                           " repeats x rounds x samples per side; percentiles are of batch means, headline values are medians over repeats; S2 and C11 alternate; a round shares one taskset CPU; no sample dropped; verdicts need every repeat to agree")
+             "method" (cat (str (s2-repeat-count)) " x " (str (s2-round-count)) " x " (str (s2-round-samples))
+                           " repeats x rounds x fresh processes per side; headline values are medians over repeats. Method: bench/alien_os/README.md.")
              "mir_strict_unpriv" (map "pass" (jbool t) "x86_64_fns" (get gate "mir_x64")
                                       "aarch64_fns" (get gate "mir_a64") "unchecked_ops" (get gate "unchecked"))
              "parity" (map "probes" (get gate "probes") "negative_probes" (get gate "neg_probes")
@@ -1908,7 +1978,7 @@
          (nat-wraps (parse-all (pair-side (get ext "pairs") t) "native worker JSON"))
          (nats (sections nat-wraps "native_x86_64_o2"))
          (wasm-m (parse-json-or-die (get ext "wasm_json") "wasm32 node JSON"))
-         (fp1 (annotate-fp fp0))
+         (fp1 (annotate-fp fp0 (fp-budgets)))
          (fp-m (put fp1 "t3_wasm" (get ext "t3_wasm")))
          (nat-m (merge-native nats))
          (n-ops0 (get nat-m "ops"))
@@ -1926,6 +1996,8 @@
          (n-ops n-ops0)
          (w-ops (get wasm-m "ops")))
     (if (not (check-results-schema res-m strict)) (error "refusing to write invalid benchmark results") t)
+    (budgets-ok-p "[OPEN]" res-m)
+    (text-ok-p res-m)
     (write-file "bench/alien_os/alienfs_results.json" (cat (json/stringify res-m) "\n"))
     (write-file "bench/alien_os/alienfs_bench_light.svg" (render-svg nil res-m))
     (write-file "bench/alien_os/alienfs_bench_dark.svg" (render-svg t res-m))

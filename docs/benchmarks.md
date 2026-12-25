@@ -2171,35 +2171,35 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       the median of five repeats of 1,000 fresh processes per side. The leaves pass `60` parity probes and
       `--strict-unpriv` MIR checks on x86-64 and AArch64, with **40** Lean 4.36.0 proofs in
       [`AlienFsS2Proofs.lean`](../bench/verify/alien_s/AlienFsS2Proofs.lean).
-      - `cow_snapshot_pin`: **3.80 vs 4.30 ns** (**1.13x** faster).
-      - `aoslog_frame_verify`: **81.07 vs 89.30 ns** (**1.10x** faster).
-      - `hot_log_append`: **7.55 vs 8.32 ns** (**1.10x** faster).
-      - `os_acc_fs_allowed`: **9.11 vs 9.75 ns** (**1.07x** faster).
-      - `hot_log_read_4k`: **682.67 vs 688.83 ns** (under `1%` faster).
-      - p99 was lower in every repeat on `cow_snapshot_pin` and `hot_log_append`, and inconclusive on the other
-        three. These verdicts changed between full runs on a loaded host, so no p99 lead is established.
+      - `cow_snapshot_pin`: **4.58 vs 5.03 ns** (**1.10x** faster).
+      - `aoslog_frame_verify`: **86.61 vs 97.03 ns** (**1.12x** faster).
+      - `hot_log_append`: **8.80 vs 10.20 ns** (**1.16x** faster).
+      - `os_acc_fs_allowed`: **9.98 vs 10.88 ns** (**1.09x** faster).
+      - `hot_log_read_4k`: **711.22 vs 715.97 ns** (under `1%` faster).
+      - p99 trailed C in every repeat on `aoslog_frame_verify` (Active WIP) and was inconclusive on the other four. These
+        verdicts change between full runs on a loaded host.
     - Latency: **10/10 native** and **10/10 Wasm32** operations meet their p50 and p99 targets. Medians, native
       then Wasm32:
-      - `op1` scalar access check: **8.04 ns** / **8.62 ns**.
-      - `op2` wrapper and depth-8 chain: **154.82 ns** / **225.66 ns**.
-      - `op3` hot 4 KiB read: **44.04 ns** / **125.15 ns**.
-      - `op4` 128 B log append: **230.85 ns** / **1.33 us**.
-      - `op5` 4 KiB log read: **228.05 ns** / **1.22 us**.
-      - `op6` cold 4 KiB read: **3.14 us** / **53.27 us**.
-      - `op7` first 1 KiB create in an empty Space: **2.66 us** / **29.85 us**.
-      - `op8` snapshot of 10 objects: **1.15 us** / **8.09 us**.
-      - `op8` snapshot of 100 objects: **1.12 us** / **7.75 us**.
-      - `op9` replay of 100 x 1 KiB: **0.67 ms** / **7.75 ms**.
+      - `op1` scalar access check: **7.89 ns** / **8.45 ns**.
+      - `op2` wrapper and depth-8 chain: **153.34 ns** / **258.82 ns**.
+      - `op3` hot 4 KiB read: **44.42 ns** / **123.43 ns**.
+      - `op4` 128 B log append: **233.25 ns** / **1.40 us**.
+      - `op5` 4 KiB log read: **213.93 ns** / **1.27 us**.
+      - `op6` cold 4 KiB read: **3.17 us** / **54.31 us**.
+      - `op7` first 1 KiB create in an empty Space: **2.62 us** / **30.33 us**.
+      - `op8` snapshot of 10 objects: **1.13 us** / **8.19 us**.
+      - `op8` snapshot of 100 objects: **1.12 us** / **7.67 us**.
+      - `op9` replay of 100 x 1 KiB: **0.68 ms** / **7.58 ms**.
     - Hosted Wasm32 gzip deltas (`-O1 --wasm-compact`) meet **3/3** targets:
       - `T0`: **11.8 KiB** (`12,075 B`, target `12,288 B`).
-      - `T1`: **120.4 KiB** (`123,262 B`, target `131,072 B`).
-      - `T1-Enc`: **147.5 KiB** (`151,008 B`, target `393,216 B`).
-      - `T3-Wasm` [`fs_wasm.aln`](../examples/alien_os/fs_wasm.aln), no target: **212.4 KiB** (`217,509 B` gzip,
-        `542,965 B` raw, `0` imports).
+      - `T1`: **120.9 KiB** (`123,822 B`, target `131,072 B`).
+      - `T1-Enc`: **148.4 KiB** (`151,938 B`, target `393,216 B`).
+      - `T3-Wasm` [`fs_wasm.aln`](../examples/alien_os/fs_wasm.aln), no target: **212.8 KiB** (`217,912 B` gzip,
+        `543,361 B` raw, `0` imports).
     - Hosted native `os.*` `.text` deltas miss all three targets (`Active WIP (optimization in progress)`):
       - `T0`: `22,144 B` vs a `16,384 B` target.
-      - `T1`: `784,040 B` vs a `98,304 B` target.
-      - `T1-Enc`: `1,020,012 B` vs a `393,216 B` target.
+      - `T1`: `772,638 B` vs a `98,304 B` target.
+      - `T1-Enc`: `1,005,879 B` vs a `393,216 B` target.
       - The separate `make test-alienfs-footprint` audit measures 4-root `T0` leaf ELFs at `256 B`
         (`x86_64-none`) and `244 B` (`aarch64-none`) of `.text`. Full freestanding profiles and Cortex-M33
         remain `"skipped"` in `alienfs_results.json`.
@@ -2207,15 +2207,15 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       median ratios over 15 paired runs. Ranges are the lowest and highest pair. AlienFS hashes written data
       on sparse RAM with a no-op flush. SQLite3 does not hash; its WAL uses tmpfs with `synchronous=NORMAL` and no
       per-commit `fsync`.
-      - Hot 4 KiB read vs `:memory:`: **11.58x** faster (`7.74x` to `21.31x`).
-      - `ReadView` pin vs the WAL read mark, which also reads one row: **14.68x** faster (`11.02x` to `21.26x`).
-      - `query_tag_100obj` vs `:memory:`: **1.72x** faster (`1.58x` to `3.27x`).
-      - 100-object snapshot vs the WAL read mark: **1.08x** (`0.72x` to `1.57x`), not a consistent lead.
-      - 1 KiB replacement put vs WAL: `0.84x` (`0.47x` to `1.12x`), `Active WIP (optimization in progress)`.
-      - 1 KiB replacement put vs `:memory:`: `0.16x` (`0.15x` to `0.29x`), `Active WIP (optimization in progress)`.
+      - Hot 4 KiB read vs `:memory:`: **11.58x** faster (`7.79x` to `19.72x`).
+      - `ReadView` pin vs the WAL read mark, which also reads one row: **13.53x** faster (`11.94x` to `17.91x`).
+      - `query_tag_100obj` vs `:memory:`: **1.76x** faster (`1.21x` to `3.28x`).
+      - 100-object snapshot vs the WAL read mark: **1.08x** (`0.77x` to `1.50x`), not a consistent lead.
+      - 1 KiB replacement put vs WAL: `0.80x` (`0.59x` to `1.05x`), `Active WIP (optimization in progress)`.
+      - 1 KiB replacement put vs `:memory:`: `0.16x` (`0.13x` to `0.27x`), `Active WIP (optimization in progress)`.
     - Two operations do different work from their SQLite3 counterpart, so they are not ranked:
-      - 100-object snapshot vs a 100-row table copy: `32.49x` faster.
-      - Replay with SHA-256 vs an unhashed WAL reopen: `0.24x` the speed.
+      - 100-object snapshot vs a 100-row table copy: `32.48x` faster.
+      - Replay with SHA-256 vs an unhashed WAL reopen: `0.23x` the speed.
   - **AlienKey Credential Vault & Blind Agent Auth ([`alienvault_results.json`](../bench/alien_os/alienvault_results.json), [Design Spec](designs/os/alien-os-vault-design.md), [chart](../bench/alien_os/charts/alienvault_bench_light.svg)):**
     - Native x86-64 pure-Alien true interleaved ABBA vs C11 `-O3` + OpenSSL `3.5.9` (**4/4 checksum-parity
       matched workloads #1** plus **5/5 paired OpenSSL crypto/ceremony comparisons faster**):

@@ -142,9 +142,6 @@
           ((fx< (len msg) -1) (out-indet st msg)) (t (make-fsoutcome 3 st nil msg))))
   (def os-fs-outcome-ok-p ((o FsOutcome)) -> bool (fx= (fsoutcome-kind o) 0))
   (def os-fs-err-clean ((st FsStore) (msg str)) -> FsOutcome (err-clean-impl st msg))
-  ;; Update mutable Superblock sequence, flags, and ring pointers on flat Superblock.
-  (def- sb-with ((sb Superblock) (fl i64) (sq i64) (dsq i64) (csq i64) (rh i64) (rt i64)) -> Superblock
-    (os-fs-sb-with sb fl sq dsq csq rh rt))
   ;; Consolidated FsStore updater (non-acyclic: keeps 1 copy at -O2).
   (def- store-with-core-g ((st FsStore) (sb Superblock) (m any) (spaces (map i64 SpaceState)) (blobs (map str str)) (locs (map str (vec i64))) (ct (map i64 acc/CapRecord)) (doms (map i64 acc/DomainState)) (hm (map str HotSegment)) (nsid i64) (nslot i64) (nseq i64) (nsnap i64) (clk i64) (ndt bool) (ecnt (pair (map str bool) i64)) (wc (map i64 (vec any))) (g GuardState)) -> FsStore
     (if (fx< (len spaces) 0) (store-with-core-g st sb m spaces blobs locs ct doms hm nsid nslot nseq nsnap clk ndt ecnt wc g)
@@ -464,7 +461,7 @@
            (let* ((st1 (enter-quarantine (res/ok-val r-st0) nil))
                   (sb (fsstore-sb st1))
                   (new-fl (if (fx= (fxand (superblock-flags sb) 4) 4) (superblock-flags sb) (fx+ (superblock-flags sb) 4)))
-                  (sb-q (sb-with sb new-fl (fx+ (superblock-sb-seq sb) 1) (superblock-durable-seq sb)
+                  (sb-q (os-fs-sb-with sb new-fl (fx+ (superblock-sb-seq sb) 1) (superblock-durable-seq sb)
                                  (superblock-ckpt-seq sb) (superblock-ring-head sb) (superblock-ring-tail sb)))
                   (pr (os-fs-publish-aosb (fsstore-backend st1) (fsstore-media st1) sb-q))
                   (st-m (store-with-media st1 (car pr)))
@@ -487,8 +484,9 @@
              (g1 (make-guardstate (guardstate-store-coord g) (guardstate-delivery-shared g) (guardstate-delivery-excl g)
                                   (guardstate-space-barrier g) (guardstate-prov-lock g) (guardstate-quarantine-calls g)
                                   (fx+ (guardstate-acq-count g) n-guards) (fx+ (guardstate-rel-count g) n-guards))))
-        (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st) (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st) caps doms (fsstore-streams st) (fsstore-hot-segments st) (fsstore-pending-cids st) (fsstore-pinned-views st) (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-stream-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st) (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st)
-                      (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st) (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) g1 (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))))
+        (store-with-core-g st (fsstore-sb st) (fsstore-media st) (fsstore-spaces st) (fsstore-blobs st) (fsstore-blob-locs st) caps doms (fsstore-hot-segments st)
+          (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-nor-dirty-tail st)
+          (fsstore-extent-cids st) (fsstore-wire-cache st) g1))))
   ;; Write linear slice in <=4-block chunks with NOR blankness certification; returns (values media' issued err).
   (def- write-linear-chunked ((be FsBackend) (media any) (off i64) (data str) (i i64) (n i64) (issued bool)) -> (values any bool str)
     (if (fx>= i n) (values media issued "")
@@ -765,7 +763,7 @@
         (if (fx> (len ef) 0)
           (let ((sm (store-with-media st1 mf)))
             (if (not issf) (err-clean-pair sm ef) (cons (out-indet (enter-quarantine sm (fsbackend-nor-mode be)) ef) nil)))
-          (let* ((sb2 (sb-with sb1 (superblock-flags sb1) (fx+ (superblock-sb-seq sb1) 1) new-last-seq
+          (let* ((sb2 (os-fs-sb-with sb1 (superblock-flags sb1) (fx+ (superblock-sb-seq sb1) 1) new-last-seq
                                (superblock-ckpt-seq sb1) (superblock-ring-head sb1) new-rt))
                  (ac0 (get-or (fsstore-wire-cache st1) -1 nil)))
             (bind (m2 stc e2 ac1) (os-fs-publish-aosb-fast be mf sb2 ac0)
@@ -808,7 +806,7 @@
              (new-last-seq (fx- (car en-m) 1)) (new-rt (car pm)) (tot-w (fx+ (len (cdr pb)) (len (cdr pm))))
              (pre-ok (and fast-skip (not (null pre))))
              (avail2 (if pre-ok 0 (fx- (superblock-ring-cap sb1) (ring-used-bytes sb1))))
-             (sb-post (if pre-ok sb1 (sb-with sb1 (superblock-flags sb1) (superblock-sb-seq sb1) new-last-seq (superblock-ckpt-seq sb1) (superblock-ring-head sb1) new-rt)))
+             (sb-post (if pre-ok sb1 (os-fs-sb-with sb1 (superblock-flags sb1) (superblock-sb-seq sb1) new-last-seq (superblock-ckpt-seq sb1) (superblock-ring-head sb1) new-rt)))
              (occ-post1 (if pre-ok 0 (os-fs-active-occ-blks sb-post eb1))) (tot1 (if pre-ok 0 (fx/ (superblock-ring-cap sb1) eb1)))
              (ecnt1 (cons (cdr pa1) (fx+ (cdr (fsstore-extent-cids st1)) (car pa1)))))
         (bind (pc1 epc) (if fast-skip (values 0 "") (prosp-compact-blks st1 sps1 bls1 nsid1 new-rt (not allow-sec-reserve)))
@@ -981,12 +979,12 @@
                          ecnt1 wc2 (bump-guard-1 (fsstore-guards st)))))
   ;; Fast single-record durable publish (non-acyclic: keeps 1 copy at -O2); returns kind=-1 to fall back.
   ;; Internal rt sentinel: -2 = split 2:COMMIT prefix + inline payload in new-blobs[inl-cid] of length inl-len.
-  (def os-fs-publish-single-fast ((st FsStore) (wce (vec any)) (d-oid i64) (rt i64) (sid i64) (pl str)
+  (def- publish-single-fast-impl ((st FsStore) (wce (vec any)) (d-oid i64) (rt i64) (sid i64) (pl str)
                                   (new-spaces (map i64 SpaceState)) (sp-prev SpaceState) (sp-new SpaceState)
                                   (new-blobs (map str str)) (new-nsnap i64) (val any)
                                   (inl-cid str) (inl-off-rel i64) (inl-len i64)) -> FsOutcome
     (if (fx< (string-length pl) 0)
-      (os-fs-publish-single-fast st wce d-oid rt sid pl new-spaces sp-prev sp-new new-blobs new-nsnap val inl-cid inl-off-rel inl-len)
+      (publish-single-fast-impl st wce d-oid rt sid pl new-spaces sp-prev sp-new new-blobs new-nsnap val inl-cid inl-off-rel inl-len)
       (let ((inl-b (if (fx= rt -2) (get new-blobs inl-cid) "")))
         (if (and (fx= rt -2) (or (null inl-b) (not (fx= inl-len (string-length inl-b)))))
           (os-fs-err-clean st "ERR_ARG: invalid")
@@ -1000,17 +998,14 @@
               (t (let* ((sb (fsstore-sb st)) (be (fsstore-backend st)) (tier (fsstore-tier st)) (seq0 (fsstore-next-seq st))
                         (ls (superblock-log-start sb)) (rc (superblock-ring-cap sb)) (le (fx+ ls rc))
                         (eb (superblock-erase-block-size sb)) (pu (superblock-prog-unit sb)) (mpl (superblock-max-rec-payload sb)) (rt0 (superblock-ring-tail sb))
-                        (esec (if (and (fx= eb 4096) (fx<= pu 16)) 8192 (os-fs-emergency-sec-reserve eb pu)))
-                        (avail (fx- rc (ring-used-bytes sb))) (tot-b (if (fx= eb 4096) (fxshr rc 12) (fx/ rc eb)))
+                        (esec (os-fs-emergency-sec-reserve eb pu))
+                        (avail (fx- rc (ring-used-bytes sb))) (tot-b (fx/ rc eb))
                         (has-inl (fx> (string-length inl-cid) 0)) (ec-pair (fsstore-extent-cids st)) (ec0 (car ec-pair))
                         (new-cid (and has-inl (not (has ec0 inl-cid)))) (n-add0 (if new-cid 1 0)) (n-cids1 (fx+ (cdr ec-pair) n-add0))
                         (max-bl (if (fx= tier 1) 512 1048576)))
                    (bind (new-rt pm-bytes) (cond ((fx= rt 6) (os-fs-plan-snap-create-bytes seq0 sid (spacestate-snap-op-seq sp-new) (spacestate-space-gen sp-new) (spacestate-root-cid sp-new) pl rt0 ls le pu mpl)) ((fx= rt -2) (os-fs-plan-commit-inline-om seq0 sid sp-new pl inl-b rt0 ls le pu mpl)) (t (os-fs-plan-single-rec-bytes rt 0 seq0 sid pl rt0 ls le pu mpl)))
                      (let* ((rh (superblock-ring-head sb))
-                            (occ-post0 (if (fx= eb 4096)
-                                         (let ((b-h (fxshr rh 12)) (b-t (fxshr (fx+ new-rt 4095) 12)))
-                                           (cond ((fx< rh new-rt) (fx- b-t b-h)) ((fx< b-t b-h) (fx+ (fx- (fxshr le 12) b-h) (fx- b-t (fxshr ls 12)))) (t (fxshr rc 12))))
-                                         (os-fs-active-occ-blks-raw (fx+ (superblock-durable-seq sb) 1) ls rc rh new-rt eb)))
+                            (occ-post0 (os-fs-active-occ-blks-raw (fx+ (superblock-durable-seq sb) 1) ls rc rh new-rt eb))
                             (ub-blks (if (fx= (map-len new-spaces) 1)
                                        (prosp-ub-from-sums sb tier (fx+ (spacestate-used-bytes sp-new) (spacestate-snap-bytes sp-new)) (spacestate-max-ckpt-bytes sp-new) n-cids1 esec)
                                        (prosp-ub-blks st new-spaces n-cids1 t))))
@@ -1020,7 +1015,7 @@
                            (if (fx> (string-length ef) 0)
                              (let ((sm (snap-fail-store st mf)))
                                (if (not issf) (os-fs-err-clean sm ef) (out-indet (enter-quarantine sm (fsbackend-nor-mode be)) ef)))
-                             (let ((sb2 (sb-with sb (superblock-flags sb) (fx+ (superblock-sb-seq sb) 1) seq0 (superblock-ckpt-seq sb) rh new-rt))
+                             (let ((sb2 (os-fs-sb-with sb (superblock-flags sb) (fx+ (superblock-sb-seq sb) 1) seq0 (superblock-ckpt-seq sb) rh new-rt))
                                    (wc0 (fsstore-wire-cache st)))
                                (bind (m2 stc e2 ac1) (os-fs-publish-aosb-fast be mf sb2 (get wc0 -1))
                                  (if (not (fx= stc 0))
@@ -1035,6 +1030,7 @@
                                                           (rec-off (if (or (fx< rem 0) (and (fx> rem 0) (fx< rem 32))) ls rt0)))
                                                      (put locs0 inl-cid (vec (fx+ rec-off inl-off-rel) inl-len 0))))))
                                      (make-fsoutcome 0 (store-after-single st sb2 m2 new-spaces new-blobs locs1 ecnt1 wc2 new-nsnap) val ""))))))))))))))))))
+  (def os-fs-publish-single-fast ((st FsStore) (wce (vec any)) (d-oid i64) (rt i64) (sid i64) (pl str) (new-spaces (map i64 SpaceState)) (sp-prev SpaceState) (sp-new SpaceState) (new-blobs (map str str)) (new-nsnap i64) (val any) (inl-cid str) (inl-off-rel i64) (inl-len i64)) -> FsOutcome (publish-single-fast-impl st wce d-oid rt sid pl new-spaces sp-prev sp-new new-blobs new-nsnap val inl-cid inl-off-rel inl-len))
   (def os-fs-publish-atomic ((st FsStore) (blob-recs (list LogRecord)) (meta-recs (list LogRecord))
                              (new-spaces (map i64 SpaceState)) (new-blobs (map str str)) (new-nsid i64) (new-nsnap i64) (val any) (allow-sec-reserve bool)
                              (rebuild-fn (? (fn (FsStore) (res/Result (vec any) str))))) -> FsOutcome
@@ -1640,7 +1636,7 @@
   (def- compact-publish-finish ((st-gc FsStore) (be FsBackend) (sb Superblock) (m-w any) (sps1 (map i64 SpaceState))
                                 (keep-set (map str bool)) (kc (list str)) (locs-c (map str (vec i64)))
                                 (ckpt-seq i64) (last-seq i64) (new-rh i64) (new-rt i64) (ls i64) (le i64) (eb i64)) -> FsOutcome
-    (let* ((sb2 (sb-with sb (superblock-flags sb) (fx+ (superblock-sb-seq sb) 1) last-seq ckpt-seq new-rh new-rt))
+    (let* ((sb2 (os-fs-sb-with sb (superblock-flags sb) (fx+ (superblock-sb-seq sb) 1) last-seq ckpt-seq new-rh new-rt))
            (pa (os-fs-publish-aosb be m-w sb2)) (m2 (car pa)) (pst (car (cdr pa))))
       (if (not (fx= pst 0))
         (let ((sm (store-with-media st-gc m2)))
@@ -1909,16 +1905,6 @@
         (fsstore-domains st) (fsstore-hot-segments st) (fsstore-next-space-id st) (fsstore-next-slot-id st)
         (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-nor-dirty-tail st)
         (fsstore-extent-cids st) (fsstore-wire-cache st) (bump-guard-1 (fsstore-guards st)))))
-  ;; Construct updated FsStore after a clean 6:SNAP_OP fast publish via store-with-core-g.
-  (def- store-after-snap ((st FsStore) (sb2 Superblock) (m2 any) (sps1 (map i64 SpaceState))
-                          (wc2 (map i64 (vec any))) (sn-id i64)) -> FsStore
-    (let* ((tier (fsstore-tier st)) (bls0 (fsstore-blobs st))
-           (bls1 (if (or (not (fx= tier 1)) (fx<= (map-len bls0) 1)) bls0 (os-fs-trim-blobs-t1 bls0 1)))
-           (ns0 (fsstore-next-snap-id st)) (nsnap1 (if (fx>= sn-id ns0) (fx+ sn-id 1) ns0)))
-      (store-with-core-g st sb2 m2 sps1 bls1 (fsstore-blob-locs st) (fsstore-cap-table st) (fsstore-domains st)
-                         (fsstore-hot-segments st) (fsstore-next-space-id st) (fsstore-next-slot-id st)
-                         (fx+ (fsstore-next-seq st) 1) nsnap1 (fsstore-lru-clock st) (fsstore-nor-dirty-tail st)
-                         (fsstore-extent-cids st) wc2 (bump-guard-1 (fsstore-guards st)))))
   ;; Leaf preflight for os-fs-publish-snap-fast (returns "" on ok, "@" to fall back, or error string; 0 I/O calls -> tiny frame).
   (def- pub-snap-fast-check ((st FsStore) (sp SpaceState) (sp1 SpaceState) (wce (vec any)) (sps1 (map i64 SpaceState)) (snap-name str)) -> str
     (let* ((sb (fsstore-sb st)) (tier (fsstore-tier st)) (seq0 (fsstore-next-seq st)) (sb-seq (superblock-sb-seq sb))
@@ -1961,8 +1947,8 @@
                 (sid (spacestate-space-id sp1)) (soq1 (spacestate-snap-op-seq sp1)) (ls (superblock-log-start sb))
                 (rc (superblock-ring-cap sb)) (le (fx+ ls rc)) (eb (superblock-erase-block-size sb))
                 (pu (superblock-prog-unit sb)) (mpl (superblock-max-rec-payload sb)) (rt0 (superblock-ring-tail sb))
-                (esec (if (and (fx= eb 4096) (fx<= pu 16)) 8192 (os-fs-emergency-sec-reserve eb pu)))
-                (avail (fx- rc (ring-used-bytes sb))) (tot-b (if (fx= eb 4096) (fxshr rc 12) (fx/ rc eb)))
+                (esec (os-fs-emergency-sec-reserve eb pu))
+                (avail (fx- rc (ring-used-bytes sb))) (tot-b (fx/ rc eb))
                 (n-cids1 (cdr (fsstore-extent-cids st))) (max-bl (if (fx= tier 1) 512 1048576)))
            (bind (new-rt pm-bytes) (os-fs-plan-snap-create-bytes seq0 sid soq1 (spacestate-space-gen sp1) (spacestate-root-cid sp1) snap-name rt0 ls le pu mpl)
              (let* ((rh (superblock-ring-head sb))
@@ -1973,7 +1959,7 @@
                     (ub-blks (prosp-ub-from-sums sb tier (fx+ (spacestate-used-bytes sp1) (spacestate-snap-bytes sp1)) (spacestate-max-ckpt-bytes sp1) n-cids1 esec)))
                (if (or (fx> n-cids1 max-bl) (fx> (fx+ (string-length pm-bytes) esec) avail) (fx> (fx+ occ-post0 ub-blks) tot-b))
                  (make-fsoutcome -1 st nil "")
-                 (let ((sb2 (sb-with sb (superblock-flags sb) (fx+ (superblock-sb-seq sb) 1) seq0 (superblock-ckpt-seq sb) (superblock-ring-head sb) new-rt))
+                 (let ((sb2 (os-fs-sb-with sb (superblock-flags sb) (fx+ (superblock-sb-seq sb) 1) seq0 (superblock-ckpt-seq sb) (superblock-ring-head sb) new-rt))
                        (wc0 (fsstore-wire-cache st)))
                    (bind (mf issf ef) (write-ring-and-flush be (fsstore-media st) rt0 ls le pm-bytes nil)
                      (if (fx> (string-length ef) 0)
@@ -1982,6 +1968,7 @@
                          (if (not (fx= stc 0))
                            (let ((sm2 (snap-fail-store st m2))) (out-indet (enter-quarantine (if (fx= stc 2) (store-with-pending-mirror sm2 t) sm2) (fsbackend-nor-mode be)) e2))
                            (let* ((wc1 (put wc0 sid wce)) (wc2 (if (null ac1) (del wc1 -1) (put wc1 -1 ac1))))
-                             (make-fsoutcome 0 (store-after-snap st sb2 m2 sps1 wc2 soq1) soq1 ""))))))))))))
+                             (make-fsoutcome 0 (store-after-single st sb2 m2 sps1 (fsstore-blobs st) (fsstore-blob-locs st) (fsstore-extent-cids st) wc2
+                                                                    (let ((ns0 (fsstore-next-snap-id st))) (if (fx>= soq1 ns0) (fx+ soq1 1) ns0))) soq1 ""))))))))))))
         ((equal epre "@") (make-fsoutcome -1 st nil ""))
         (t (os-fs-err-clean st epre))))))

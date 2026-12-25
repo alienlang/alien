@@ -208,12 +208,10 @@
   (def- aad-tbl-raw ((store-uuid str) (tg-bytes str) (tke-bytes str) (prefix-bytes str)) -> str (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new 68) "AOSKTBL1") store-uuid) tg-bytes) tke-bytes) (sha256 prefix-bytes))))
   ;; === 3. DEK Wrapping & Authenticated AOSK Table Signing / Verification ===
   ;; Wrap a 32-byte raw DEK under KEK_space using AOSWRAP1 AAD -> 48-byte wrapped_dek.
-  (def os-fs-crypto-wrap-dek ((kek-store cs/GcmSiv256Key) (store-uuid str) (space-id i64) (slot-gen i64) (wrap-key-epoch i64) (dek-bytes str)) -> (res/Result str str)
-    (cond ((not (fx= (len dek-bytes) 32)) (res/Err "ERR_ARG: DEK must be 32 bytes"))
-      ((or (fx< slot-gen 1) (fx> slot-gen (os-fs-crypto-u32-max)) (fx< wrap-key-epoch 1) (fx> wrap-key-epoch (os-fs-crypto-u32-max)))
-       (res/Err "ERR_LIMIT: slot_gen or wrap_key_epoch out of u32 range")) (t (let ((rk (os-fs-crypto-derive-space-kek kek-store space-id)))
-           (if (res/err-p rk) (res/Err (res/err-err rk)) (cs/aes256-gcm-siv-seal (res/ok-val rk) (os-fs-crypto-wrap-nonce wrap-key-epoch slot-gen)
-               (os-fs-crypto-aad-wrap store-uuid space-id slot-gen wrap-key-epoch) dek-bytes))))))
+  (def- wrap-dek-impl ((kek-store cs/GcmSiv256Key) (store-uuid str) (space-id i64) (slot-gen i64) (wrap-key-epoch i64) (dek-bytes str)) -> (res/Result str str)
+    (cond ((not (fx= (len dek-bytes) 32)) (res/Err "ERR_ARG: DEK must be 32 bytes")) ((or (fx< slot-gen 1) (fx> slot-gen (os-fs-crypto-u32-max)) (fx< wrap-key-epoch 1) (fx> wrap-key-epoch (os-fs-crypto-u32-max))) (res/Err "ERR_LIMIT: slot_gen or wrap_key_epoch out of u32 range")) (t (let ((rk (os-fs-crypto-derive-space-kek kek-store space-id)))
+           (if (res/err-p rk) (res/Err (res/err-err rk)) (cs/aes256-gcm-siv-seal (res/ok-val rk) (os-fs-crypto-wrap-nonce wrap-key-epoch slot-gen) (os-fs-crypto-aad-wrap store-uuid space-id slot-gen wrap-key-epoch) dek-bytes))))))
+  (def os-fs-crypto-wrap-dek ((kek-store cs/GcmSiv256Key) (store-uuid str) (space-id i64) (slot-gen i64) (wrap-key-epoch i64) (dek-bytes str)) -> (res/Result str str) (wrap-dek-impl kek-store store-uuid space-id slot-gen wrap-key-epoch dek-bytes))
   ;; Unwrap a 48-byte wrapped_dek from KeySlot under KEK_space -> opaque GcmSiv256Key.
   (def os-fs-crypto-unwrap-dek ((kek-store cs/GcmSiv256Key) (store-uuid str) (ks KeySlot)) -> (res/Result cs/GcmSiv256Key str)
     (let ((wdek (keyslot-wrapped-dek ks))) (if (not (fx= (len wdek) 48)) (res/Err "ERR_CORRUPT: wrapped_dek must be 48 bytes")
@@ -312,11 +310,12 @@
   ;; Verify that no CommitOp carries plaintext inline_bytes (forbidden in encrypted Spaces).
   (def- ops-no-inline-p ((ops (list CommitOp))) -> bool (cond ((null ops) t) ((not (fx= (commitop-has-inline (car ops)) 0)) nil) (t (ops-no-inline-p (cdr ops)))))
   ;; Seal an encrypted 2:COMMIT payload (flags bit0=1) under AOSCMT1 AAD.
-  (def os-fs-crypto-seal-commit ((dek cs/GcmSiv256Key) (store-uuid str) (space-id i64) (enc-key-epoch i64) (enc-counter i64) (cp CommitPayload) (tier i64)) -> (res/Result str str)
+  (def- seal-commit-impl ((dek cs/GcmSiv256Key) (store-uuid str) (space-id i64) (enc-key-epoch i64) (enc-counter i64) (cp CommitPayload) (tier i64)) -> (res/Result str str)
     (if (or (not (ops-no-inline-p (commitpayload-ops cp))) (not (fx= (commitpayload-sync-enabled cp) 0)) (not (null (commitpayload-sync-deltas cp))))
       (aerr "ERR_ARG: encrypted 2:COMMIT forbids inline_bytes and sync")
       (let* ((sgen (commitpayload-space-gen cp)) (rs (seal-aead-checked dek enc-key-epoch enc-counter (os-fs-crypto-aad-commit store-uuid space-id sgen enc-key-epoch enc-counter) (os-fs-encode-commit-payload cp) 36 tier "2:COMMIT")))
         (if (res/err-p rs) rs (res/Ok (cat (u64-le-bytes sgen) (res/ok-val rs)))))))
+  (def os-fs-crypto-seal-commit ((dek cs/GcmSiv256Key) (store-uuid str) (space-id i64) (enc-key-epoch i64) (enc-counter i64) (cp CommitPayload) (tier i64)) -> (res/Result str str) (seal-commit-impl dek store-uuid space-id enc-key-epoch enc-counter cp tier))
   ;; Private worker for opening an encrypted 2:COMMIT payload under AOSCMT1.
   (def- open-commit-impl ((dek cs/GcmSiv256Key) (su str) (sid i64) (pl str) (tier i64)) -> (res/Result CommitPayload str)
     (let ((rc (check-enc-cap tier (len pl) "2:COMMIT")))
@@ -770,11 +769,12 @@
   ;; Seal an up-to-date AOSCKP1 slice for sid and attach it to locked-slices[sid].
   (def os-fs-crypto-attach-sealed-slice ((st FsStore) (cc CryptoContext) (sid i64)) -> (res/Result (pair FsStore CryptoContext) str) (attach-sealed-slice-impl st cc sid))
   ;; Seal up-to-date AOSCKP1 slices for all unlocked encrypted Spaces into locked-slices.
-  (def os-fs-crypto-seal-all-enc-slices ((sids (list i64)) (spaces (map i64 SpaceState)) (deks (map i64 cs/GcmSiv256Key)) (su str) (ep i64) (ctr i64) (tier i64) (acc (map i64 str))) -> (res/Result (pair (map i64 str) i64) str)
+  (def- seal-all-enc-slices-impl ((sids (list i64)) (spaces (map i64 SpaceState)) (deks (map i64 cs/GcmSiv256Key)) (su str) (ep i64) (ctr i64) (tier i64) (acc (map i64 str))) -> (res/Result (pair (map i64 str) i64) str)
     (if (null sids) (res/Ok (cons acc ctr))
       (let* ((sid (car sids)) (sp (get spaces sid)))
-        (if (or (not (spacestate-encrypted sp)) (not (has deks sid))) (os-fs-crypto-seal-all-enc-slices (cdr sids) spaces deks su ep ctr tier acc)
-          (let ((rs (os-fs-crypto-seal-ckpt-slice (get deks sid) su sp ep ctr tier))) (if (res/err-p rs) (res/Err (res/err-err rs)) (os-fs-crypto-seal-all-enc-slices (cdr sids) spaces deks su ep (fx+ ctr 1) tier (put acc sid (res/ok-val rs)))))))))
+        (if (or (not (spacestate-encrypted sp)) (not (has deks sid))) (seal-all-enc-slices-impl (cdr sids) spaces deks su ep ctr tier acc)
+          (let ((rs (os-fs-crypto-seal-ckpt-slice (get deks sid) su sp ep ctr tier))) (if (res/err-p rs) (res/Err (res/err-err rs)) (seal-all-enc-slices-impl (cdr sids) spaces deks su ep (fx+ ctr 1) tier (put acc sid (res/ok-val rs)))))))))
+  (def os-fs-crypto-seal-all-enc-slices ((sids (list i64)) (spaces (map i64 SpaceState)) (deks (map i64 cs/GcmSiv256Key)) (su str) (ep i64) (ctr i64) (tier i64) (acc (map i64 str))) -> (res/Result (pair (map i64 str) i64) str) (seal-all-enc-slices-impl sids spaces deks su ep ctr tier acc))
   ;; Sum max_ckpt_bytes across all active Spaces.
   (def os-fs-crypto-sum-max-ckpt-bytes ((sids (list i64)) (spaces (map i64 SpaceState)) (acc i64)) -> i64 (if (null sids) acc (os-fs-crypto-sum-max-ckpt-bytes (cdr sids) spaces (fx+ acc (spacestate-max-ckpt-bytes (get spaces (car sids)))))))
   ;; Sum object sizes across an entries map.
@@ -782,13 +782,15 @@
   ;; True if any object in snapshots has sealed == 1.
   (def os-fs-crypto-snaps-have-sealed-p ((sids (list i64)) (snaps (map i64 SnapshotRecord))) -> bool (if (null sids) nil (let ((ents (snapshotrecord-entries (get snaps (car sids))))) (if (os-fs-space-has-sealed-p (map-keys ents) ents) t (os-fs-crypto-snaps-have-sealed-p (cdr sids) snaps)))))
   ;; Find a KeySlot with matching slot-state for space-id, or nil.
-  (def os-fs-crypto-find-slot-by-state ((slots (list KeySlot)) (sid i64) (state i64)) -> (? KeySlot) (cond ((null slots) nil) ((and (fx= (keyslot-space-id (car slots)) sid) (fx= (keyslot-slot-state (car slots)) state)) (car slots)) (t (os-fs-crypto-find-slot-by-state (cdr slots) sid state))))
+  (def- find-slot-by-state-impl ((slots (list KeySlot)) (sid i64) (state i64)) -> (? KeySlot) (cond ((null slots) nil) ((and (fx= (keyslot-space-id (car slots)) sid) (fx= (keyslot-slot-state (car slots)) state)) (car slots)) (t (find-slot-by-state-impl (cdr slots) sid state))))
+  (def os-fs-crypto-find-slot-by-state ((slots (list KeySlot)) (sid i64) (state i64)) -> (? KeySlot) (find-slot-by-state-impl slots sid state))
   ;; True if space-id is WIPED or in retired_ids in KeySlotTable.
   (def os-fs-crypto-space-wiped-or-retired-p ((kt KeySlotTable) (sid i64)) -> bool (or (not (null (os-fs-crypto-find-slot-by-state (keyslottable-slots kt) sid (AOSK-SLOT-WIPED)))) (os-fs-crypto-i64-in-list-p sid (keyslottable-retired-ids kt))))
   ;; Count ACTIVE + WIPED slots in a KeySlot list.
   (def os-fs-crypto-count-active-wiped ((slots (list KeySlot)) (acc i64)) -> i64 (if (null slots) acc (let ((st (keyslot-slot-state (car slots)))) (os-fs-crypto-count-active-wiped (cdr slots) (if (or (fx= st (AOSK-SLOT-ACTIVE)) (fx= st (AOSK-SLOT-WIPED))) (fx+ acc 1) acc)))))
   ;; Replace or remove KeySlots matching (space-id, slot-gen).
-  (def os-fs-crypto-replace-slot-by-gen ((slots (list KeySlot)) (sid i64) (sgen i64) (rep (? KeySlot)) (acc (list KeySlot))) -> (list KeySlot) (if (null slots) (reverse acc) (let ((ks (car slots))) (if (and (fx= (keyslot-space-id ks) sid) (fx= (keyslot-slot-gen ks) sgen)) (os-fs-crypto-replace-slot-by-gen (cdr slots) sid sgen rep (if (null rep) acc (cons rep acc))) (os-fs-crypto-replace-slot-by-gen (cdr slots) sid sgen rep (cons ks acc))))))
+  (def- replace-slot-by-gen-impl ((slots (list KeySlot)) (sid i64) (sgen i64) (rep (? KeySlot)) (acc (list KeySlot))) -> (list KeySlot) (if (null slots) (reverse acc) (let ((ks (car slots))) (if (and (fx= (keyslot-space-id ks) sid) (fx= (keyslot-slot-gen ks) sgen)) (replace-slot-by-gen-impl (cdr slots) sid sgen rep (if (null rep) acc (cons rep acc))) (replace-slot-by-gen-impl (cdr slots) sid sgen rep (cons ks acc))))))
+  (def os-fs-crypto-replace-slot-by-gen ((slots (list KeySlot)) (sid i64) (sgen i64) (rep (? KeySlot)) (acc (list KeySlot))) -> (list KeySlot) (replace-slot-by-gen-impl slots sid sgen rep acc))
   ;; === 8. Encrypted Blob Merkle Tree & Re-Encryption Helpers ===
   ;; Take up to n strings from xs, returning (cons taken rest).
   (def- take-cids ((xs (list str)) (n i64) (acc (list str))) -> (pair (list str) (list str))
@@ -816,7 +818,7 @@
           (let* ((cid (car (res/ok-val rs))) (bpl (cdr (res/ok-val rs))) (env (sub bpl 37 (len bpl))) (brec (make-logrecord 1 1 0 sid bpl)))
             (encrypt-chunks-loop dek su sid ep (fx+ ctr 1) csz pt end n tier (cons cid cids) (cons brec recs) (cons (cons cid (cons 0 env)) nodes)))))))
   ;; Encrypt payload into 1+ AOSENC1 leaves + cleartext 64-ary Merkle internal nodes.
-  (def os-fs-crypto-encrypt-blob-tree ((dek cs/GcmSiv256Key) (su str) (sid i64) (ep i64) (ctr i64) (chunk-size i64) (pt str) (tier i64)) -> (res/Result (pair (pair str i64) (pair (list LogRecord) (list (pair str (pair i64 str))))) str)
+  (def- encrypt-blob-tree-impl ((dek cs/GcmSiv256Key) (su str) (sid i64) (ep i64) (ctr i64) (chunk-size i64) (pt str) (tier i64)) -> (res/Result (pair (pair str i64) (pair (list LogRecord) (list (pair str (pair i64 str))))) str)
     (let ((n (len pt)))
       (if (fx<= n chunk-size)
         (let ((rs (os-fs-crypto-seal-blob dek su sid ep ctr pt tier)))
@@ -824,13 +826,14 @@
             (let* ((cid (car (res/ok-val rs))) (bpl (cdr (res/ok-val rs))) (env (sub bpl 37 (len bpl))) (brec (make-logrecord 1 1 0 sid bpl)))
               (res/Ok (cons (cons cid (fx+ ctr 1)) (cons (list brec) (list (cons cid (cons 0 env)))))))))
         (encrypt-chunks-loop dek su sid ep ctr chunk-size pt 0 n tier nil nil nil))))
+  (def os-fs-crypto-encrypt-blob-tree ((dek cs/GcmSiv256Key) (su str) (sid i64) (ep i64) (ctr i64) (chunk-size i64) (pt str) (tier i64)) -> (res/Result (pair (pair str i64) (pair (list LogRecord) (list (pair str (pair i64 str))))) str) (encrypt-blob-tree-impl dek su sid ep ctr chunk-size pt tier))
   ;; Decrypt k child subtrees of a cleartext Merkle internal node into a strbuf.
   (def- decrypt-merkle-children ((raw str) (off i64) (rem i64) (st FsStore) (dek cs/GcmSiv256Key) (su str) (sid i64) (tier i64) (sb !strbuf)) -> (res/Result str str)
     (if (fx<= rem 0) (res/Ok (strbuf-to-str sb))
       (let ((rc (os-fs-crypto-decrypt-blob-tree (sub raw off (fx+ off 32)) st dek su sid tier)))
         (if (res/err-p rc) rc (decrypt-merkle-children raw (fx+ off 32) (fx- rem 1) st dek su sid tier (strbuf-push-str! sb (res/ok-val rc)))))))
   ;; Traverse cleartext Merkle internal nodes and decrypt every ciphertext leaf under AOSENC1.
-  (def os-fs-crypto-decrypt-blob-tree ((cid str) (st FsStore) (dek cs/GcmSiv256Key) (su str) (sid i64) (tier i64)) -> (res/Result str str)
+  (def- decrypt-blob-tree-impl ((cid str) (st FsStore) (dek cs/GcmSiv256Key) (su str) (sid i64) (tier i64)) -> (res/Result str str)
     (let ((rb (funcall (os-fs-store-node-getter st) cid)))
       (if (res/err-p rb) (res/Err (res/err-err rb))
         (let ((raw (res/ok-val rb)))
@@ -840,6 +843,7 @@
                 (if (not (fx= (len raw) (fx+ 4 (fx* k 32)))) (res/Err "ERR_CORRUPT: malformed merkle node")
                   (decrypt-merkle-children raw 4 k st dek su sid tier (strbuf-new 256)))))
             (os-fs-crypto-open-blob dek su sid raw tier))))))
+  (def os-fs-crypto-decrypt-blob-tree ((cid str) (st FsStore) (dek cs/GcmSiv256Key) (su str) (sid i64) (tier i64)) -> (res/Result str str) (decrypt-blob-tree-impl cid st dek su sid tier))
   ;; Collect all leaf CIDs under k children of a cleartext Merkle internal node.
   (def- collect-merkle-children ((raw str) (off i64) (rem i64) (gn (fn (str) (res/Result str str))) (acc (map str bool))) -> (res/Result (map str bool) str)
     (if (fx<= rem 0) (res/Ok acc)
@@ -906,7 +910,7 @@
             (reencrypt-merkle-children raw (fx+ off 32) (fx- rem 1) gn sid old-dek new-dek src-su dst-su ep (at v 1) tier (strbuf-push-str! sb (at v 0)) (at v 2) (at v 3)))))))
   ;; Re-encrypt one Merkle node (leaf or internal) with node-level cid-map deduplication (exact 1:1 with footprint).
   (def- reencrypt-merkle-node ((cid str) (gn (fn (str) (res/Result str str))) (sid i64) (old-dek cs/GcmSiv256Key) (new-dek cs/GcmSiv256Key) (src-su str) (dst-su str) (ep i64) (ctr i64) (tier i64) (nodes (list (pair str (pair i64 str)))) (cmap (map str str))) -> (res/Result (vec any) str)
-    (if (has cmap cid) (res/Ok (vec (get cmap cid) ctr nodes cmap))
+    (if (has cmap cid) (res/Ok (vec (get-or cmap cid nil) ctr nodes cmap))
       (let ((rb (gn cid)))
         (if (res/err-p rb) (res/Err (res/err-err rb))
           (let ((raw (res/ok-val rb)))
@@ -947,7 +951,8 @@
           (let* ((v (res/ok-val r)) (sr1 (make-snapshotrecord snid (snapshotrecord-name sr) (snapshotrecord-space-gen sr) (snapshotrecord-root-cid sr) (at v 0))))
             (os-fs-crypto-reencrypt-space-snaps (cdr snids) snaps sp st old-dek new-dek src-su dst-su ep (at v 3) tier (put out-sn snid sr1) (at v 1) (at v 2) (at v 4)))))))
   ;; Build initial SpaceState from a decrypted 5:SPACE_CREATE payload.
-  (def os-fs-crypto-space-from-create-payload ((sid i64) (sc SpaceCreatePayload) (slot-gen i64)) -> SpaceState (make-spacestate sid (spacecreatepayload-name sc) (spacecreatepayload-owner-dom sc) (spacecreatepayload-min-cls sc) (spacecreatepayload-chunk-size sc) 0 0 1 1 slot-gen nil (fx= (spacecreatepayload-encrypted sc) 1) (fx= (spacecreatepayload-sync-enabled sc) 1) (fx= (spacecreatepayload-sync-ceiling sc) 1) (fx= (spacecreatepayload-sync-enabled sc) 1) (spacecreatepayload-root-op-mask sc) (spacecreatepayload-root-type-mask sc) (spacecreatepayload-root-sink-mask sc) (spacecreatepayload-root-meta-mask sc) (spacecreatepayload-root-max-cls sc) (fx= (spacecreatepayload-root-remint-allowed sc) 1) (os-fs-zero-cid) (os-fs-genesis-root-cid sid) (spacecreatepayload-max-bytes sc) 0 (spacecreatepayload-max-snap-bytes sc) 0 (spacecreatepayload-max-objs sc) (spacecreatepayload-max-snapshots sc) (spacecreatepayload-max-ckpt-bytes sc) (map) (map) (map) (map) (map) (map)))
+  (def- space-from-create-payload-impl ((sid i64) (sc SpaceCreatePayload) (slot-gen i64)) -> SpaceState (make-spacestate sid (spacecreatepayload-name sc) (spacecreatepayload-owner-dom sc) (spacecreatepayload-min-cls sc) (spacecreatepayload-chunk-size sc) 0 0 1 1 slot-gen nil (fx= (spacecreatepayload-encrypted sc) 1) (fx= (spacecreatepayload-sync-enabled sc) 1) (fx= (spacecreatepayload-sync-ceiling sc) 1) (fx= (spacecreatepayload-sync-enabled sc) 1) (spacecreatepayload-root-op-mask sc) (spacecreatepayload-root-type-mask sc) (spacecreatepayload-root-sink-mask sc) (spacecreatepayload-root-meta-mask sc) (spacecreatepayload-root-max-cls sc) (fx= (spacecreatepayload-root-remint-allowed sc) 1) (os-fs-zero-cid) (os-fs-genesis-root-cid sid) (spacecreatepayload-max-bytes sc) 0 (spacecreatepayload-max-snap-bytes sc) 0 (spacecreatepayload-max-objs sc) (spacecreatepayload-max-snapshots sc) (spacecreatepayload-max-ckpt-bytes sc) (map) (map) (map) (map) (map) (map)))
+  (def os-fs-crypto-space-from-create-payload ((sid i64) (sc SpaceCreatePayload) (slot-gen i64)) -> SpaceState (space-from-create-payload-impl sid sc slot-gen))
   ;; Validate 5:SPACE_CREATE field & tier bounds (both encrypted and plaintext) before admitting in replay.
   (def os-fs-crypto-validate-dec-space-create ((sc SpaceCreatePayload) (tier i64)) -> (res/Result bool str)
     (let ((csz (spacecreatepayload-chunk-size sc)) (mc (spacecreatepayload-min-cls sc)) (enc (spacecreatepayload-encrypted sc)) (se (spacecreatepayload-sync-enabled sc)) (scel (spacecreatepayload-sync-ceiling sc)))
@@ -1071,14 +1076,14 @@
       (let ((sid (car sids)))
         (cond ((os-fs-crypto-space-wiped-or-retired-p kt sid) (os-fs-crypto-unlock-ckpt-slices (cdr sids) spaces slices kt cands su tier (del out-sp sid) sel-slots))
               ((not (has cands sid)) (aerr "ERR_CORRUPT: orphan encrypted 4:CKPT slice has no AOSK slot"))
-              (t (let ((ro (try-open-ckpt-candidates (get cands sid) su (get spaces sid) (get slices sid) tier)))
+              (t (let ((ro (try-open-ckpt-candidates (get-or cands sid nil) su (get spaces sid) (get slices sid) tier)))
                    (if (res/err-p ro) (aerr (res/err-err ro))
                      (let* ((chosen (car (res/ok-val ro))) (sp-u (cdr (res/ok-val ro))) (skg (spacestate-space-key-gen sp-u)))
                        (if (or (fx<= skg 0) (not (fx= skg (keyslot-slot-gen (car chosen))))) (aerr "ERR_CORRUPT: sealed CKPT space_key_gen is 0 or mismatches authenticating KeySlot")
                          (os-fs-crypto-unlock-ckpt-slices (cdr sids) spaces slices kt cands su tier (put out-sp sid sp-u) (put sel-slots sid chosen)))))))))))
   ;; Select the active KeySlot/DEK pair for a Space during suffix replay (ACTIVE preferred on Cut 1).
   (def os-fs-crypto-get-space-slot-pair ((sid i64) (sel (map i64 (pair KeySlot cs/GcmSiv256Key))) (cands (map i64 (list (pair KeySlot cs/GcmSiv256Key))))) -> (res/Result (pair KeySlot cs/GcmSiv256Key) str)
-    (cond ((has sel sid) (res/Ok (get sel sid))) ((and (has cands sid) (not (null (get cands sid)))) (res/Ok (car (get cands sid)))) (t (aerr "ERR_CORRUPT: orphan encrypted suffix record has no AOSK slot"))))
+    (cond ((has sel sid) (res/Ok (get sel sid))) ((and (has cands sid) (not (null (get-or cands sid nil)))) (res/Ok (car (get-or cands sid nil)))) (t (aerr "ERR_CORRUPT: orphan encrypted suffix record has no AOSK slot"))))
   ;; Validate min_valid_space_gen floor and revoked_flag on ACTIVE, STAGED_REKEY, and unlocked STAGED_CREATE.
   (def os-fs-crypto-verify-unlocked-floors ((slots (list KeySlot)) (spaces (map i64 SpaceState)) (sel (map i64 (pair KeySlot cs/GcmSiv256Key)))) -> (res/Result bool str)
     (if (null slots) (res/Ok t)
@@ -1128,10 +1133,8 @@
   (def- encode-recs-seq ((recs (list LogRecord)) (seq i64) (acc (list str))) -> (pair i64 (list str)) (if (null recs) (cons seq (reverse acc)) (let ((r (car recs))) (encode-recs-seq (cdr recs) (fx+ seq 1) (cons (os-fs-encode-record (make-logrecord (logrecord-rec-type r) (logrecord-flags r) seq (logrecord-space-id r) (logrecord-payload r))) acc)))))
   ;; Compute exact planned ring bytes required to append brecs + mrecs onto store st.
   (def os-fs-crypto-plan-recs-bytes ((st FsStore) (brecs (list LogRecord)) (mrecs (list LogRecord))) -> i64
-    (let* ((sb (fsstore-sb st)) (ls (superblock-log-start sb)) (le (fx+ ls (superblock-ring-cap sb))) (pu (superblock-prog-unit sb)) (mpl (superblock-max-rec-payload sb))
-           (eb (encode-recs-seq brecs (fsstore-next-seq st) nil)) (em (encode-recs-seq mrecs (car eb) nil))
-           (pb (if (null brecs) (cons (superblock-ring-tail sb) "") (os-fs-plan-records-bytes (cdr eb) (superblock-ring-tail sb) ls le pu mpl)))
-           (pm (if (null mrecs) (cons (car pb) "") (os-fs-plan-records-bytes (cdr em) (car pb) ls le pu mpl)))) (fx+ (len (cdr pb)) (len (cdr pm)))))
+    (let* ((sb (fsstore-sb st)) (ls (superblock-log-start sb)) (le (fx+ ls (superblock-ring-cap sb))) (pu (superblock-prog-unit sb)) (mpl (superblock-max-rec-payload sb)) (eb (encode-recs-seq brecs (fsstore-next-seq st) nil)) (em (encode-recs-seq mrecs (car eb) nil))
+           (pb (if (null brecs) (cons (superblock-ring-tail sb) "") (os-fs-plan-records-bytes (cdr eb) (superblock-ring-tail sb) ls le pu mpl))) (pm (if (null mrecs) (cons (car pb) "") (os-fs-plan-records-bytes (cdr em) (car pb) ls le pu mpl)))) (fx+ (len (cdr pb)) (len (cdr pm)))))
   ;; Collect all distinct Merkle node + leaf CIDs and raw byte lengths under cid.
   (def- collect-all-node-sizes ((cid str) (gn (fn (str) (res/Result str str))) (acc (map str i64))) -> (res/Result (map str i64) str)
     (if (has acc cid) (res/Ok acc)
@@ -1183,12 +1186,9 @@
                          (fx>= (policyfloor-origin-foreign nf) (policyfloor-origin-foreign of)) (fx>= (policyfloor-ever-sealed nf) (policyfloor-ever-sealed of)) (fx>= (policyfloor-max-policy-epoch nf) (fx+ (policyfloor-max-policy-epoch of) 1)))))) t old-flrs))
   ;; Frame and append one log entry (u32_le(len) || entry) onto cur-pt with canonical chunk boundary padding.
   (def os-fs-crypto-frame-log-append ((cur-pt str) (entry str) (cs i64)) -> (res/Result str str)
-    (let ((elen (len entry)))
-      (cond ((fx= elen 0) (res/Err "ERR_ARG: log entry cannot be empty")) ((fx> elen (fx- cs 4)) (res/Err "ERR_LIMIT: log entry exceeds chunk_size - 4"))
-        ((not (os-fs-crypto-check-log-payload-framing cur-pt 0 (len cur-pt) cs)) (res/Err "ERR_CORRUPT: existing encrypted log framing is invalid"))
-        (t (let* ((framed (strbuf-to-str (strbuf-push-str! (push-u32-le (strbuf-new (fx+ 4 elen)) elen) entry))) (rem (fxmod (len cur-pt) cs))
-                  (pad (if (and (fx> rem 0) (fx> (fx+ rem (len framed)) cs)) (os-fs-crypto-zero-bytes (fx- cs rem)) "")) (nxt (cat cur-pt (cat pad framed))))
-             (if (not (os-fs-crypto-check-log-payload-framing nxt 0 (len nxt) cs)) (res/Err "ERR_CORRUPT: framed log payload failed canonical check") (res/Ok nxt)))))))
+    (let ((elen (len entry))) (cond ((fx= elen 0) (res/Err "ERR_ARG: log entry cannot be empty")) ((fx> elen (fx- cs 4)) (res/Err "ERR_LIMIT: log entry exceeds chunk_size - 4"))
+        ((not (os-fs-crypto-check-log-payload-framing cur-pt 0 (len cur-pt) cs)) (res/Err "ERR_CORRUPT: existing encrypted log framing is invalid")) (t (let* ((framed (strbuf-to-str (strbuf-push-str! (push-u32-le (strbuf-new (fx+ 4 elen)) elen) entry))) (rem (fxmod (len cur-pt) cs))
+                  (pad (if (and (fx> rem 0) (fx> (fx+ rem (len framed)) cs)) (os-fs-crypto-zero-bytes (fx- cs rem)) "")) (nxt (cat cur-pt (cat pad framed)))) (if (not (os-fs-crypto-check-log-payload-framing nxt 0 (len nxt) cs)) (res/Err "ERR_CORRUPT: framed log payload failed canonical check") (res/Ok nxt)))))))
   ;; Compute child leaf-span 64^(h-1) for a 64-ary Merkle tree with n leaves.
   (def- merkle-child-span ((n i64) (sp i64)) -> i64 (if (fx<= (fx* sp 64) (fx- n 1)) (merkle-child-span n (fx* sp 64)) sp))
   ;; Walk only children overlapping [start-c..end-c] using exact subtree leaf counts (handles promoted subtrees).
@@ -1221,7 +1221,7 @@
                     (r (decrypt-range-node cid 0 n-leaves (fx/ off cs) (fx/ (fx- end-off 1) cs) off end-off cs st dek su sid tier nil)))
                (if (res/err-p r) (res/Err (res/err-err r)) (res/Ok (join-strs-sb (reverse (res/ok-val r)) (strbuf-new (fx- end-off off)))))))))
   ;; Index plaintext 2:COMMIT inline payloads into locs (exact media offset, len, kind=0) and lcnt.
-  (def os-fs-crypto-index-commit-inlines ((pl str) (off i64) (end i64) (cnt i64) (rec-off i64) (locs (map str (vec i64))) (lcnt i64)) -> (pair (map str (vec i64)) i64)
+  (def- index-commit-inlines-impl ((pl str) (off i64) (end i64) (cnt i64) (rec-off i64) (locs (map str (vec i64))) (lcnt i64)) -> (pair (map str (vec i64)) i64)
     (if (or (fx<= cnt 0) (fx>= off end)) (cons locs lcnt)
       (let ((tag (at pl off)))
         (cond ((fx= tag 1)
@@ -1230,13 +1230,14 @@
                (let* ((om (car (res/ok-val rm))) (o1 (cdr (res/ok-val rm))))
                  (if (fx>= o1 end) (cons locs lcnt)
                    (let ((hi (at pl o1)))
-                     (cond ((fx= hi 0) (os-fs-crypto-index-commit-inlines pl (fx+ o1 1) end (fx- cnt 1) rec-off locs lcnt))
+                     (cond ((fx= hi 0) (index-commit-inlines-impl pl (fx+ o1 1) end (fx- cnt 1) rec-off locs lcnt))
                            ((or (not (fx= hi 1)) (fx> (fx+ o1 3) end)) (cons locs lcnt))
                            (t (let* ((ilen (rd-u16-le pl (fx+ o1 1))) (i0 (fx+ o1 3)) (cid (objectmeta-cid om)))
                                 (if (fx> (fx+ i0 ilen) end) (cons locs lcnt)
-                                  (os-fs-crypto-index-commit-inlines pl (fx+ i0 ilen) end (fx- cnt 1) rec-off (put locs cid (vec (fx+ rec-off (fx+ 28 i0)) ilen 0)) (if (has locs cid) lcnt (fx+ lcnt 1)))))))))))))
-          ((and (fx= tag 2) (fx<= (fx+ off 9) end)) (os-fs-crypto-index-commit-inlines pl (fx+ off 9) end (fx- cnt 1) rec-off locs lcnt))
+                                  (index-commit-inlines-impl pl (fx+ i0 ilen) end (fx- cnt 1) rec-off (put locs cid (vec (fx+ rec-off (fx+ 28 i0)) ilen 0)) (if (has locs cid) lcnt (fx+ lcnt 1)))))))))))))
+          ((and (fx= tag 2) (fx<= (fx+ off 9) end)) (index-commit-inlines-impl pl (fx+ off 9) end (fx- cnt 1) rec-off locs lcnt))
           (t (cons locs lcnt))))))
+  (def os-fs-crypto-index-commit-inlines ((pl str) (off i64) (end i64) (cnt i64) (rec-off i64) (locs (map str (vec i64))) (lcnt i64)) -> (pair (map str (vec i64)) i64) (index-commit-inlines-impl pl off end cnt rec-off locs lcnt))
   ;; True if every i64 in ids is strictly less than lim.
   (def os-fs-crypto-ids-below-p ((ids (list i64)) (lim i64)) -> bool (cond ((null ids) t) ((fx>= (car ids) lim) nil) (t (os-fs-crypto-ids-below-p (cdr ids) lim))))
   ;; True if any live object ID in oids is blocked by an ERASE_OBJ fence in fcs.
@@ -1307,7 +1308,7 @@
                                  (res/Err "ERR_CORRUPT: non-canonical plaintext Merkle interior shape")))))))))))))))
   ;; Validate one plaintext ObjectMeta's root CID and canonical Merkle tree transitively.
   (def- check-one-plain-om ((om ObjectMeta) (cs i64) (gn (fn (str) (res/Result str str))) (seen (map str bool))) -> (res/Result (map str bool) str)
-    (let ((sz (objectmeta-size om)) (is-log (and (has (objectmeta-attrs om) "alienfs.kind") (equal (get (objectmeta-attrs om) "alienfs.kind") "log"))))
+    (let ((sz (objectmeta-size om)) (is-log (and (has (objectmeta-attrs om) "alienfs.kind") (equal (get-or (objectmeta-attrs om) "alienfs.kind" nil) "log"))))
       (cond ((or (fx< sz 0) (fx< cs 64) (fx> cs 65536) (fx> sz (fx* 16777216 cs))) (res/Err "ERR_CORRUPT: plaintext object size/chunk out of bounds"))
             ((fx= sz 0) (if (equal (objectmeta-cid om) (os-fs-leaf-cid "")) (res/Ok seen) (res/Err "ERR_CORRUPT: invalid empty-object CID")))
             (t (check-plain-node (objectmeta-cid om) (plain-merkle-h (fx/ (fx+ sz (fx- cs 1)) cs) 0) sz cs is-log gn seen)))))
@@ -1319,17 +1320,18 @@
           (let ((r (check-one-plain-om (get ents oid) cs gn seen)))
             (if (res/err-p r) r (check-plain-ents-m (cdr oids) ents fcs cs skip-fenced gn (res/ok-val r))))))))
   ;; Validate root CID & canonical Merkle tree of every PUT op in a plaintext 2:COMMIT during replay.
-  (def os-fs-crypto-check-plain-ops ((ops (list CommitOp)) (cs i64) (be FsBackend) (m any) (blobs (map str str)) (locs (map str (vec i64))) (seen (map str bool))) -> (res/Result bool str)
+  (def- check-plain-ops-impl ((ops (list CommitOp)) (cs i64) (be FsBackend) (m any) (blobs (map str str)) (locs (map str (vec i64))) (seen (map str bool))) -> (res/Result bool str)
     (if (null ops) (res/Ok t)
       (let ((op (car ops)))
-        (if (not (fx= (commitop-op-tag op) 1)) (os-fs-crypto-check-plain-ops (cdr ops) cs be m blobs locs seen)
+        (if (not (fx= (commitop-op-tag op) 1)) (check-plain-ops-impl (cdr ops) cs be m blobs locs seen)
           (let ((om (commitop-meta op)))
             (if (null om) (res/Err "ERR_CORRUPT: PUT op missing ObjectMeta")
               (let* ((gn (lambda ((c str)) -> (res/Result str str)
                            (if (and (fx= (commitop-has-inline op) 1) (equal c (objectmeta-cid om)))
                              (res/Ok (commitop-inline-bytes op)) (os-fs-resolve-blob be m blobs locs c))))
                      (r (check-one-plain-om om cs gn seen)))
-                (if (res/err-p r) (res/Err (res/err-err r)) (os-fs-crypto-check-plain-ops (cdr ops) cs be m blobs locs (res/ok-val r))))))))))
+                (if (res/err-p r) (res/Err (res/err-err r)) (check-plain-ops-impl (cdr ops) cs be m blobs locs (res/ok-val r))))))))))
+  (def os-fs-crypto-check-plain-ops ((ops (list CommitOp)) (cs i64) (be FsBackend) (m any) (blobs (map str str)) (locs (map str (vec i64))) (seen (map str bool))) -> (res/Result bool str) (check-plain-ops-impl ops cs be m blobs locs seen))
   ;; Walk plaintext Spaces in sids validating live entries and non-fenced snapshots transitively.
   (def- check-plain-sps-loop ((sids (list i64)) (sps (map i64 SpaceState)) (gn (fn (str) (res/Result str str))) (seen (map str bool))) -> (res/Result (map str bool) str)
     (if (null sids) (res/Ok seen)
@@ -1689,8 +1691,9 @@
   ;; Clone SpaceState replacing only the name field.
   (def- ck-sp-with-name ((n i64) (sp SpaceState) (nm str)) -> SpaceState (if (fx< n 0) (ck-sp-with-name 0 sp nm) (make-spacestate (spacestate-space-id sp) nm (spacestate-owner-dom sp) (spacestate-min-cls sp) (spacestate-chunk-size sp) (spacestate-space-gen sp) (spacestate-snap-op-seq sp) (spacestate-next-obj-id sp) (spacestate-obj-epoch sp) (spacestate-space-key-gen sp) (spacestate-op-revoked sp) (spacestate-encrypted sp) (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp) (spacestate-ever-synced sp) (spacestate-root-op-mask sp) (spacestate-root-type-mask sp) (spacestate-root-sink-mask sp) (spacestate-root-meta-mask sp) (spacestate-root-max-cls sp) (spacestate-root-remint-allowed sp) (spacestate-prev-root-cid sp) (spacestate-root-cid sp) (spacestate-max-bytes sp) (spacestate-used-bytes sp) (spacestate-max-snap-bytes sp) (spacestate-snap-bytes sp) (spacestate-max-objs sp) (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp) (spacestate-entries sp) (spacestate-policy-floors sp) (spacestate-labels sp) (spacestate-snapshots sp) (spacestate-fences sp) (spacestate-sync-peers sp))))
   ;; Construct a fresh CkptStreamDec (mode=0 Pass 1 auth-only, mode=1 Pass 2 full).
-  (def os-fs-crypto-ckpt-dec-new ((mode i64) (kt KeySlotTable) (cands (map i64 (list (pair KeySlot cs/GcmSiv256Key)))) (su str) (tier i64)) -> CkptStreamDec
+  (def- ckpt-dec-new-impl ((mode i64) (kt KeySlotTable) (cands (map i64 (list (pair KeySlot cs/GcmSiv256Key)))) (su str) (tier i64)) -> CkptStreamDec
     (make-ckptstreamdec mode 0 "" kt cands su tier 0 nil 0 0 0 (map) (map) (map) (ck-empty-sp) 0 0 0 "" (ck-empty-pa) (ck-empty-nm)))
+  (def os-fs-crypto-ckpt-dec-new ((mode i64) (kt KeySlotTable) (cands (map i64 (list (pair KeySlot cs/GcmSiv256Key)))) (su str) (tier i64)) -> CkptStreamDec (ckpt-dec-new-impl mode kt cands su tier))
   ;; Update carry buffer on CkptStreamDec.
   (def- ck-with-carry ((n i64) (d CkptStreamDec) (c str)) -> CkptStreamDec (if (fx< n 0) (ck-with-carry 0 d c) (make-ckptstreamdec (ckptstreamdec-mode d) (ckptstreamdec-phase d) c (ckptstreamdec-kt d) (ckptstreamdec-cands d) (ckptstreamdec-su d) (ckptstreamdec-tier d) (ckptstreamdec-nsid d) (ckptstreamdec-ws d) (ckptstreamdec-rem-sp d) (ckptstreamdec-prev-sid d) (ckptstreamdec-max-sid d) (ckptstreamdec-sps d) (ckptstreamdec-sel d) (ckptstreamdec-lsl d) (ckptstreamdec-cur-hdr d) (ckptstreamdec-sp-rem d) (ckptstreamdec-rem-i d) (ckptstreamdec-prev-id d) (ckptstreamdec-prev-k d) (ckptstreamdec-pa d) (ckptstreamdec-nm d))))
   ;; Update inner streaming cursor and name-streaming fields of CkptStreamDec.
@@ -1844,11 +1847,11 @@
                  ((os-fs-crypto-space-wiped-or-retired-p (ckptstreamdec-kt d) sid) (ck-step-ok t (ck-finish-sp 0 d (ckptstreamdec-sps d) (ckptstreamdec-sel d) lsl1) (fx+ pos blen) 0))
                  ((not (has (ckptstreamdec-cands d) sid)) (aerr "ERR_CORRUPT: orphan encrypted 4:CKPT slice has no AOSK slot"))
                  ((not m1)
-                  (let ((ra (try-auth-ckpt-cands-z (get (ckptstreamdec-cands d) sid) (ckptstreamdec-su d) hdr (ckptstreamdec-nm d) b pos blen tier))
+                  (let ((ra (try-auth-ckpt-cands-z (get-or (ckptstreamdec-cands d) sid nil) (ckptstreamdec-su d) hdr (ckptstreamdec-nm d) b pos blen tier))
                         (ab (fx+ blen (fx+ (if (fx> blen 28) (fx- blen 28) 0) 256))))
                     (if (res/err-p ra) (aerr (res/err-err ra))
                       (ck-step-ok t (ck-finish-sp 0 d (ckptstreamdec-sps d) (put (ckptstreamdec-sel d) sid (res/ok-val ra)) lsl1) (fx+ pos blen) ab))))
-                 (t (let ((ro (try-open-ckpt-candidates (get (ckptstreamdec-cands d) sid) (ckptstreamdec-su d) hdr sl tier)))
+                 (t (let ((ro (try-open-ckpt-candidates (get-or (ckptstreamdec-cands d) sid nil) (ckptstreamdec-su d) hdr sl tier)))
                       (if (res/err-p ro) (aerr (res/err-err ro))
                         (let* ((ch (car (res/ok-val ro))) (spu (cdr (res/ok-val ro))) (skg (spacestate-space-key-gen spu))
                                (ab (fx+ blen (fx+ (if (fx> blen 28) (fx- blen 28) 0) 256))))
