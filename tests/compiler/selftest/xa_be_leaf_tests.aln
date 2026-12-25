@@ -1880,3 +1880,128 @@
          (_d (xa-o2r2-assert (xa-w4o2-st-lv-avx2-bmi2) "w4o2-lv-avx2-bmi2"))
          (_e (xa-o2r2-assert (xa-w4o2-st-sse2-bcast16) "w4o2-sse2-bcast16")))
     "5"))
+
+;; True when the AIR verifier accepts the function `f`.
+(def- xa-w4q-valid-p (f) (car (xa-air-verify-mod (xa-air-mk-mod "w4q" nil (list f) nil))))
+
+;; Sink in the function `src`, which must be valid too. Return the names of the blocks which then hold a shift or a conversion, 'same, or 'invalid.
+(def- xa-w4q-run (src)
+  (let* ((pr (xa-air-parse-str (cat "(air-module w4q " src ")")))
+         (f (if (xa-air-err-p pr) (error (str (cdr pr))) (car (xa-air-mod-funcs (cdr pr))))) (g (xa-air-hgh-sink-lh-shl-fn f)))
+    (cond ((or (null (xa-w4q-valid-p f)) (null (xa-w4q-valid-p g))) 'invalid)
+          ((eq f g) 'same)
+          (t (xa-w4q-holders (xa-air-fn-blocks g) 0 nil)))))
+
+;; Sink in a loop `h -> b -> l -> h` with exits `x` from `h` and `y` from `b`, where `b` computes `sh` with `def` and ends in
+;; `term`, `l` runs `lat`, and `rest` holds `y` and any other blocks.
+(def- xa-w4q-sink (at def term lat rest)
+  (xa-w4q-run (cat "(func f ((n i64) (s i64)) -> (i64) (attrs (effects read write alloc move hp trap div) " at ")
+    (block e ((n i64) (s i64)) (jump (h n s)))
+    (block h ((i i64) (a i64)) (= (c b1) (l.le i (i 0))) (br c x b))
+    (block b () (= " def ") (= (c2 b1) (l.eq a (i 7))) " term ")
+    (block l () " lat " (= (i2 i64) (l.sub i (i 1))) (= (a2 i64) (l.add a i)) (jump (h i2 a2)))
+    (block x () (ret a)) " rest ")")))
+
+;; Return the names of the blocks `bs[b..]` with a shift or a fixnum conversion.
+(def- xa-w4q-holders (bs b acc)
+  (if (fx>= b (vec-len bs)) (reverse acc)
+    (let ((iv (xa-air-blk-insts (vec-ref bs b))))
+      (xa-w4q-holders bs (fx+ b 1)
+        (if (fx> (fx+ (xa-air-opt-loop-st-nop-insts iv 0 (vec-len iv) "l.shl" 0) (xa-air-opt-loop-st-nop-insts iv 0 (vec-len iv) "l.fix.word" 0)) 0)
+          (cons (xa-air-blk-name (vec-ref bs b)) acc) acc)))))
+
+;; Sink `(l.shl a k)` at the attributes `at` with the default exit `y`.
+(def- xa-w4q-shl (at k) (xa-w4q-sink at (cat "(sh i64) (l.shl a " k ")") "(br c2 y l)" "" "(block y () (= (r i64) (l.add sh (i 1))) (ret r))"))
+
+;; Sink a shift by 5 with the terminator, latch code and exit blocks which a case needs.
+(def- xa-w4q-cfg (term lat rest) (xa-w4q-sink "loop-opt" "(sh i64) (l.shl a (i 5))" term lat rest))
+
+;; Concatenate `(f 1)` to `(f n)`, to build cases at the limits of the pass.
+(def- xa-w4q-rep (f n acc) (if (fx= n 0) acc (xa-w4q-rep f (fx- n 1) (cat (funcall f n) acc))))
+
+;; Join the names `ns` which `xa-w4q-run` returns, or 'same.
+(def- xa-w4q-join (ns acc) (if (pairp ns) (xa-w4q-join (cdr ns) (cat acc (car ns))) acc))
+
+;; A shift leaves its loop once per exit, at strict -O2 alone, on Wasm32 too. The amount must be a constant from 0 to 63.
+(def- xa-w4q-st-exit ()
+  (and (equal (xa-w4q-shl "loop-opt" "(i 5)") '("y")) (equal (xa-w4q-shl "loop-opt tgt-wasm" "(i 3)") '("y")) (equal (xa-w4q-shl "loop-opt" "(i 0)") '("y"))
+       (equal (xa-w4q-shl "loop-opt" "(i 63)") '("y")) (equal (xa-w4q-shl "loop-opt" "(i 64)") 'same) (equal (xa-w4q-shl "loop-opt" "(i -1)") 'same)
+       (equal (xa-w4q-shl "loop-opt" "s") 'same) (equal (xa-w4q-shl "" "(i 5)") 'same) (equal (xa-w4q-shl "loop-opt opt-size" "(i 5)") 'same)
+       (equal (xa-w4q-shl "loop-opt tgt-wasm wasm-compact" "(i 5)") 'same) (equal (xa-w4q-shl "loop-opt tgt-wasm wasm-compact-mod" "(i 5)") 'same)
+       (equal (xa-w4q-cfg "(br c2 y m)" "" "(block m () (= (c3 b1) (l.eq a (i 9))) (br c3 z l)) (block y () (ret sh)) (block z () (= (r i64) (l.add sh i)) (ret r))") '("y" "z"))
+       (equal (xa-w4q-cfg "(br c2 w l)" "" "(block w () (jump (y sh))) (block y ((p i64)) (ret p))") '("w"))
+       (equal (xa-w4q-cfg "(br c2 w l)" "" "(block w () (switch s ((i 1) (y sh)) (default (z)))) (block y ((p i64)) (ret p)) (block z () (ret s))") '("w"))))
+
+;; A shift stays for a use in the loop: an operand, or an argument of a branch, jump or switch arm, which its predecessor evaluates.
+(def- xa-w4q-st-inside ()
+  (and (equal (xa-w4q-cfg "(br c2 y l)" "(= (u i64) (l.xor sh i))" "(block y () (ret sh))") 'same)
+       (equal (xa-w4q-cfg "(br c2 (y sh) l)" "" "(block y ((p i64)) (ret p))") 'same)
+       (equal (xa-w4q-cfg "(br c2 y m)" "" "(block m () (= (c3 b1) (l.eq a (i 9))) (br c3 (z sh) l)) (block y () (ret sh)) (block z ((p i64)) (ret p))") 'same)
+       (equal (xa-w4q-cfg "(br c2 y m)" "" "(block m () (jump (g sh))) (block g ((p i64)) (jump l)) (block y () (ret sh))") 'same)
+       (equal (xa-w4q-cfg "(br c2 y m)" "" "(block m () (switch i ((i 1) (z sh)) (default (l)))) (block y () (ret sh)) (block z ((p i64)) (ret p))") 'same)))
+
+;; A shift never enters another loop: a tagged or untagged header, its body, or a cycle with two entries and so no header.
+(def- xa-w4q-st-deeper ()
+  (let ((lp (lambda (at) (cat "(block y () (jump (d (i 9)))) (block d ((k i64)) " at " (= (k2 i64) (l.sub k sh)) (= (c3 b1) (l.le k2 (i 0))) (br c3 z (d k2))) (block z () (ret s))"))))
+    (and (equal (xa-w4q-cfg "(br c2 y l)" "" (funcall lp "(attrs loop-header)")) 'same) (equal (xa-w4q-cfg "(br c2 y l)" "" (funcall lp "")) 'same)
+         (equal (xa-w4q-cfg "(br c2 y l)" "" "(block y () (jump (d (i 9)))) (block d ((k i64)) (= (c3 b1) (l.le k (i 0))) (br c3 z g))
+                  (block g () (= (k2 i64) (l.sub k sh)) (jump (d k2))) (block z () (ret s))") 'same)
+         (equal (xa-w4q-cfg "(br c2 y l)" "" "(block y () (= (c3 b1) (l.le s (i 0))) (br c3 p q)) (block p () (= (u i64) (l.xor sh s)) (= (c4 b1) (l.le u (i 0))) (br c4 z q))
+                  (block q () (= (c5 b1) (l.le s (i 4))) (br c5 z p)) (block z () (ret s))") 'same))))
+
+;; Nothing moves in a function with handlers or `h.case`, nor a value which a fact names or a leading `h.refine` reads.
+(def- xa-w4q-st-barriers ()
+  (and (equal (xa-w4q-cfg "(br c2 y l)" "" "(block y () (h.catch.enter (blk k)) (h.catch.exit) (ret sh)) (block k ((v val)) (attrs handler) (ret s))") 'same)
+       (equal (xa-w4q-cfg "(br c2 y l)" "" "(block y () (= (w val) (l.fix.word s)) (= (v val) (h.case w (((i 1) (z))) (default (z)))) (ret sh)) (block z () (ret s))") 'same)
+       (equal (xa-w4q-cfg "(br c2 y l)" "" "(block y () (= (r i64) (l.add sh (i 1)) (facts (len-of sh))) (ret r))") 'same)
+       (equal (xa-w4q-cfg "(br c2 y l)" "" "(block y () (= (r i64) (h.refine sh (fact fix))) (ret r))") 'same)
+       (equal (xa-w4q-cfg "(br c2 y l)" "" "(block y () (= (w i64) (h.refine s (fact fix))) (= (r i64) (l.add sh w)) (ret r))") '("y"))))
+
+;; Sink a shift out of 31 nested loops with 8 inner and `p` outer pad blocks. The traversal budget is exact at `p` = 20.
+(def- xa-w4q-nest (p)
+  (let ((jmp (lambda (a b) (cat "(block " a " () (jump " b ")) "))) (h (lambda (k) (cat "h" (str k))))
+        (lat (lambda (k) (cat "(block t" (str k) " () (= (c" (str k) " b1) (l.le s (i " (str k) "))) (br c" (str k) " h" (str k) " t" (str (fx- k 1)) ")) "))))
+    (xa-w4q-run (cat "(func f ((n i64) (s i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block e ((n i64) (s i64)) (jump h1)) "
+      (xa-w4q-rep (lambda (k) (funcall jmp (funcall h k) (if (fx< k 31) (funcall h (fx+ k 1)) "q1"))) 31 "")
+      (xa-w4q-rep (lambda (k) (funcall jmp (cat "q" (str k)) (if (fx< k 8) (cat "q" (str (fx+ k 1))) "t31"))) 8 "")
+      (xa-w4q-rep (lambda (k) (if (fx> k 1) (funcall lat k) "")) 31 "")
+      "(block t1 () (= (sh i64) (l.shl n (i 5))) (= (c1 b1) (l.le s (i 1))) (br c1 h1 y)) (block y () (= (r i64) (l.add sh (i 1))) (jump o1)) "
+      (xa-w4q-rep (lambda (k) (funcall jmp (cat "o" (str k)) (cat "o" (str (fx+ k 1))))) p "")
+      "(block o" (str (fx+ p 1)) " () (ret r)))"))))
+
+;; At most 16 using blocks and 12 moved shifts per function. A loop traversal may spend its whole budget, but no more,
+;; also in the last header; it gives up when the budget runs out with headers left.
+(def- xa-w4q-st-limits ()
+  (let ((blks (lambda (n) (xa-w4q-cfg "(br c2 y l)" "" (cat "(block y () (jump u1)) " (xa-w4q-rep (lambda (k)
+                 (cat "(block u" (str k) " () (= (r" (str k) " i64) (l.add sh (i " (str k) "))) (jump u" (str (fx+ k 1)) ")) ")) n "")
+                 "(block u" (str (fx+ n 1)) " () (ret s))"))))
+        (shls (lambda (n) (xa-w4q-sink "loop-opt" (cat "(s0 i64) (l.add a i)" (xa-w4q-rep (lambda (k) (cat ") (= (s" (str k) " i64) (l.shl a (i " (str k) "))")) n "")) "(br c2 y l)" ""
+                (cat "(block y () " (xa-w4q-rep (lambda (k) (cat "(= (r" (str k) " i64) (l.add s" (str k) " i)) ")) n "") "(ret s))")))))
+    (and (equal (xa-w4q-join (funcall blks 16) "") (xa-w4q-rep (lambda (k) (cat "u" (str k))) 16 "")) (equal (funcall blks 17) 'same)
+         (equal (funcall shls 12) '("y")) (equal (funcall shls 13) '("b" "y"))
+         (equal (xa-w4q-nest 20) '("y")) (equal (xa-w4q-nest 19) 'same) (equal (xa-w4q-nest 0) 'same))))
+
+;; The older native rule moves a tag from a `loop-header` block into a branch of its loop, but not on Wasm32, nor other shifts.
+;; A header with no tag or only `lv-bce-fh` keeps it for a use in its loop. Exits may get a conversion, except on Wasm32.
+(def- xa-w4q-st-tags ()
+  (let ((go (lambda (hat at def use m x) (xa-w4q-run (cat "(func f ((n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt " at ")
+          (block e ((n i64)) (jump (h n)))
+          (block h ((i i64)) " hat " (= " def ") (= (c b1) (l.le i (i 9))) (br c m l))
+          (block m () (= (q i64) " use ") (jump (g " m "))) (block l () (jump (g i)))
+          (block g ((p i64)) (= (i2 i64) (l.sub p (i 1))) (= (d b1) (l.le i2 (i 0))) (br d x (h i2))) (block x () (ret " x ")))"))))
+        (ex (lambda (at) (xa-w4q-sink at "(sh val) (l.fix.word a)" "(br c2 y l)" "" "(block y () (= (r i64) (l.val.bits sh)) (ret r))")))
+        (lh "(attrs loop-header)") (s3 "(sh i64) (l.shl i (i 3))") (add "(l.add sh (i 1))") (cv "(sh val) (l.fix.word i)") (vb "(l.val.bits sh)"))
+    (and (equal (funcall go lh "" s3 add "q" "n") '("m")) (equal (funcall go lh "" cv vb "q" "n") '("m"))
+         (equal (funcall go lh "" "(sh i64) (l.shl i (i 4))" add "q" "n") 'same) (equal (funcall go lh "tgt-wasm" s3 add "q" "n") 'same)
+         (equal (funcall go lh "tgt-wasm" cv vb "q" "n") 'same) (equal (funcall go lh "" s3 "(l.add i (i 1))" "sh" "sh") '("m" "x"))
+         (equal (funcall go "" "" s3 "(l.add i (i 1))" "sh" "sh") 'same) (equal (funcall go "" "" s3 add "q" "n") 'same)
+         (equal (funcall go "" "" cv vb "q" "n") 'same) (equal (funcall go "(attrs lv-bce-fh)" "" s3 add "q" "n") 'same)
+         (equal (funcall go "(attrs lv-bce-fh)" "" cv vb "q" "n") 'same) (equal (funcall ex "loop-opt") '("y")) (equal (funcall ex "loop-opt tgt-wasm") 'same))))
+
+;; Return the names of the failed checks of the sinking of shifts out of loops, for `xa-air-opt-selftest`.
+(def xa-w4q-sink-fails ()
+  (xa-air-opt-licm-st-fails
+    (list (xa-air-opt-licm-st-check (xa-w4q-st-exit) "w4q-shift-sinks-to-exits") (xa-air-opt-licm-st-check (xa-w4q-st-inside) "w4q-shift-stays-for-loop-uses")
+          (xa-air-opt-licm-st-check (xa-w4q-st-deeper) "w4q-shift-enters-no-loop") (xa-air-opt-licm-st-check (xa-w4q-st-barriers) "w4q-shift-handlers-and-facts")
+          (xa-air-opt-licm-st-check (xa-w4q-st-tags) "w4q-native-tag-rule")
+          (xa-air-opt-licm-st-check (xa-w4q-st-limits) "w4q-use-block-and-round-limits")) nil))

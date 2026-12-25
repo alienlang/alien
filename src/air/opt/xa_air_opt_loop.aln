@@ -2315,15 +2315,15 @@
       (and (xa-air-opt-loop-dom-insts-p insts 0 n (car rpo) fx)
            (xa-air-opt-loop-dom-ops-p (if (null term) nil (xa-air-term-args term)) (car rpo) n fx)
            (xa-air-opt-loop-ssa-ok-p (cdr rpo) fx)))))
+;; SSA check of a rewritten function for a caller which kept the CFG and so still has its RPO and Euler dominators.
+(def xa-air-opt-loop-fn-dom-ok-p (fn rpo dom)
+  (xa-air-opt-loop-ssa-ok-p rpo (vec (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn) nil rpo dom nil nil)))
 ;; True when a rewritten function keeps SSA dominance on its reachable blocks (O(1) Euler dominance checks).
 (def xa-air-opt-loop-fn-ok-p (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
-    (if (fx= nb 0)
-      t
-      (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-v blocks blkidx))
-             (dom (xa-air-v-dom-euler (nth 2 pri) nb))
-             (fx (vec blocks blkidx (xa-air-fn-valtbl fn) (nth 0 pri) (nth 1 pri) dom nil nil)))
-        (xa-air-opt-loop-ssa-ok-p (nth 1 pri) fx)))))
+    (or (fx= nb 0)
+        (let ((pri (xa-air-opt-blks-pri-v blocks (xa-air-fn-blkidx fn))))
+          (xa-air-opt-loop-fn-dom-ok-p fn (nth 1 pri) (xa-air-v-dom-euler (nth 2 pri) nb))))))
 ;; Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil.
 (def- xa-air-opt-loop-apply (kind fn fx lp iv)
   (cond
