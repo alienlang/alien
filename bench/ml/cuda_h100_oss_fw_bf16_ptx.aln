@@ -150,29 +150,60 @@
                                          (cg/c-ld 'u16 'global-nc (p64add (cg/c-var 'u64 "Res") (cg/c-var 'u64 off))))
                       (cg/c-f32-to-bf16 (cg/c-var 'f32 acc)))))
            (mk-loop (lambda ((vec-p bool))
-                      (list
-                        (cg/c-let "g" 's64 (cg/c-cast 's64 'u32 (cg/c-var 'u32 "lane")))
-                        (cg/c-while (cg/c-cmp 'lt 's64 (cg/c-var 's64 "g") (cg/c-var 's64 "K8"))
-                          (append
-                            (list
-                              (cg/c-let "wo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (cg/c-var 's64 "g")) (u32l 4)))
-                              (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa") (p64add (cg/c-var 'u64 "wb0") (cg/c-var 'u64 "wo")))
-                              (cg/c-if (cg/c-var 'bool "has1")
-                                       (list (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb") (p64add (cg/c-var 'u64 "wb1") (cg/c-var 'u64 "wo"))))
-                                       nil))
-                            (if vec-p
-                              (list (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo"))))
-                              (ld-x8-scalar-loop (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo")) 0 nil))
-                            (bf16-dot8-fp32-stmts "rwa" "fa0")
-                            (list
-                              (cg/c-if (cg/c-var 'bool "has1") (bf16-dot8-fp32-stmts "rwb" "fa1") nil)
-                              (cg/c-set "g" 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 32))))))))))
+                      (let ((dot-x2 (lambda ((w-arr str) (x-arr str) (acc str))
+                                      (let ((mk (lambda ((j i64))
+                                                  (list
+                                                    (cg/c-set acc 'f32 (cg/c-fma 'f32 (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 x-arr j))
+                                                                                 (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 w-arr j)) (cg/c-var 'f32 acc)))
+                                                    (cg/c-set acc 'f32 (cg/c-fma 'f32 (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 x-arr j))
+                                                                                 (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 w-arr j)) (cg/c-var 'f32 acc)))))))
+                                        (append (mk 0) (mk 1) (mk 2) (mk 3))))))
+                        (list
+                          (cg/c-let "g" 's64 (cg/c-cast 's64 'u32 (cg/c-var 'u32 "lane")))
+                          (if vec-p
+                            (cg/c-while (cg/c-cmp 'lt 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 32)) (cg/c-var 's64 "K8"))
+                              (append
+                                (list
+                                  (cg/c-let "wo0" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (cg/c-var 's64 "g")) (u32l 4)))
+                                  (cg/c-let "wo1" 'u64 (p64add (cg/c-var 'u64 "wo0") (u64l 512)))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa") (p64add (cg/c-var 'u64 "wb0") (cg/c-var 'u64 "wo0")))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa2") (p64add (cg/c-var 'u64 "wb0") (cg/c-var 'u64 "wo1")))
+                                  (cg/c-if (cg/c-var 'bool "has1")
+                                           (list (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb") (p64add (cg/c-var 'u64 "wb1") (cg/c-var 'u64 "wo0")))
+                                                 (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb2") (p64add (cg/c-var 'u64 "wb1") (cg/c-var 'u64 "wo1"))))
+                                           nil)
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo0")))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv2") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo1"))))
+                                (dot-x2 "rwa" "xv" "fa0")
+                                (dot-x2 "rwa2" "xv2" "fa0")
+                                (list
+                                  (cg/c-if (cg/c-var 'bool "has1")
+                                           (append (dot-x2 "rwb" "xv" "fa1") (dot-x2 "rwb2" "xv2" "fa1"))
+                                           nil)
+                                  (cg/c-set "g" 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 64))))))
+                            (cg/c-seq nil))
+                          (cg/c-while (cg/c-cmp 'lt 's64 (cg/c-var 's64 "g") (cg/c-var 's64 "K8"))
+                            (append
+                              (list
+                                (cg/c-let "wo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (cg/c-var 's64 "g")) (u32l 4)))
+                                (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa") (p64add (cg/c-var 'u64 "wb0") (cg/c-var 'u64 "wo")))
+                                (cg/c-if (cg/c-var 'bool "has1")
+                                         (list (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb") (p64add (cg/c-var 'u64 "wb1") (cg/c-var 'u64 "wo"))))
+                                         nil))
+                              (if vec-p
+                                (list (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo"))))
+                                (ld-x8-scalar-loop (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo")) 0 nil))
+                              (bf16-dot8-fp32-stmts "rwa" "fa0")
+                              (list
+                                (cg/c-if (cg/c-var 'bool "has1") (bf16-dot8-fp32-stmts "rwb" "fa1") nil)
+                                (cg/c-set "g" 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 32)))))))))))
       (cg/with-minnctapersm
         (cg/make-cabikernel kname (bf16-params res-p nil) nil '(64 1 1) nil
           (append
             (bf16-guards 64 res-p nil 1)
             (list
               (cg/c-reg-array "rwa" 'u32 4) (cg/c-reg-array "rwb" 'u32 4) (cg/c-reg-array "xv" 'u32 4)
+              (cg/c-reg-array "rwa2" 'u32 4) (cg/c-reg-array "rwb2" 'u32 4) (cg/c-reg-array "xv2" 'u32 4)
               (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
               (cg/c-let "warp" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "tid") (u32l 5)))
               (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (u32l 31)))
@@ -206,29 +237,65 @@
     (let* ((ps (append (gm/slot-params "X") (gm/slot-params "W") (gm/slot-params "Out")
                        (list (cg/cparam-scalar "FFN" 's32) (cg/cparam-scalar "K" 's32))))
            (mk-loop (lambda ((vec-p bool))
-                      (list
-                        (cg/c-let "g" 's64 (cg/c-cast 's64 'u32 (cg/c-var 'u32 "lane")))
-                        (cg/c-while (cg/c-cmp 'lt 's64 (cg/c-var 's64 "g") (cg/c-var 's64 "K8"))
-                          (append
-                            (list
-                              (cg/c-let "wo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (cg/c-var 's64 "g")) (u32l 4)))
-                              (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa") (p64add (cg/c-var 'u64 "wg0") (cg/c-var 'u64 "wo")))
-                              (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb") (p64add (cg/c-var 'u64 "wu0") (cg/c-var 'u64 "wo")))
-                              (cg/c-if (cg/c-var 'bool "has1")
-                                       (list
-                                         (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwc") (p64add (cg/c-var 'u64 "wg1") (cg/c-var 'u64 "wo")))
-                                         (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwd") (p64add (cg/c-var 'u64 "wu1") (cg/c-var 'u64 "wo"))))
-                                       nil))
-                            (if vec-p
-                              (list (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo"))))
-                              (ld-x8-scalar-loop (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo")) 0 nil))
-                            (bf16-dot8-fp32-stmts "rwa" "fg0")
-                            (bf16-dot8-fp32-stmts "rwb" "fu0")
-                            (list
-                              (cg/c-if (cg/c-var 'bool "has1")
-                                       (append (bf16-dot8-fp32-stmts "rwc" "fg1") (bf16-dot8-fp32-stmts "rwd" "fu1"))
-                                       nil)
-                              (cg/c-set "g" 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 32)))))))))
+                      (let ((dot-x2 (lambda ((w-arr str) (x-arr str) (acc str))
+                                      (let ((mk (lambda ((j i64))
+                                                  (list
+                                                    (cg/c-set acc 'f32 (cg/c-fma 'f32 (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 x-arr j))
+                                                                                 (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 w-arr j)) (cg/c-var 'f32 acc)))
+                                                    (cg/c-set acc 'f32 (cg/c-fma 'f32 (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 x-arr j))
+                                                                                 (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 w-arr j)) (cg/c-var 'f32 acc)))))))
+                                        (append (mk 0) (mk 1) (mk 2) (mk 3))))))
+                        (list
+                          (cg/c-let "g" 's64 (cg/c-cast 's64 'u32 (cg/c-var 'u32 "lane")))
+                          (if vec-p
+                            (cg/c-while (cg/c-cmp 'lt 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 32)) (cg/c-var 's64 "K8"))
+                              (append
+                                (list
+                                  (cg/c-let "wo0" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (cg/c-var 's64 "g")) (u32l 4)))
+                                  (cg/c-let "wo1" 'u64 (p64add (cg/c-var 'u64 "wo0") (u64l 512)))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa") (p64add (cg/c-var 'u64 "wg0") (cg/c-var 'u64 "wo0")))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb") (p64add (cg/c-var 'u64 "wu0") (cg/c-var 'u64 "wo0")))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa2") (p64add (cg/c-var 'u64 "wg0") (cg/c-var 'u64 "wo1")))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb2") (p64add (cg/c-var 'u64 "wu0") (cg/c-var 'u64 "wo1")))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo0")))
+                                  (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv2") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo1")))
+                                  (cg/c-if (cg/c-var 'bool "has1")
+                                           (list
+                                             (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwc") (p64add (cg/c-var 'u64 "wg1") (cg/c-var 'u64 "wo0")))
+                                             (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwd") (p64add (cg/c-var 'u64 "wu1") (cg/c-var 'u64 "wo0")))
+                                             (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwc2") (p64add (cg/c-var 'u64 "wg1") (cg/c-var 'u64 "wo1")))
+                                             (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwd2") (p64add (cg/c-var 'u64 "wu1") (cg/c-var 'u64 "wo1"))))
+                                           nil))
+                                (dot-x2 "rwa" "xv" "fg0") (dot-x2 "rwb" "xv" "fu0")
+                                (dot-x2 "rwa2" "xv2" "fg0") (dot-x2 "rwb2" "xv2" "fu0")
+                                (list
+                                  (cg/c-if (cg/c-var 'bool "has1")
+                                           (append (dot-x2 "rwc" "xv" "fg1") (dot-x2 "rwd" "xv" "fu1")
+                                                   (dot-x2 "rwc2" "xv2" "fg1") (dot-x2 "rwd2" "xv2" "fu1"))
+                                           nil)
+                                  (cg/c-set "g" 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 64))))))
+                            (cg/c-seq nil))
+                          (cg/c-while (cg/c-cmp 'lt 's64 (cg/c-var 's64 "g") (cg/c-var 's64 "K8"))
+                            (append
+                              (list
+                                (cg/c-let "wo" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 's64 (cg/c-var 's64 "g")) (u32l 4)))
+                                (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwa") (p64add (cg/c-var 'u64 "wg0") (cg/c-var 'u64 "wo")))
+                                (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwb") (p64add (cg/c-var 'u64 "wu0") (cg/c-var 'u64 "wo")))
+                                (cg/c-if (cg/c-var 'bool "has1")
+                                         (list
+                                           (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwc") (p64add (cg/c-var 'u64 "wg1") (cg/c-var 'u64 "wo")))
+                                           (cg/c-ldv 'global-nc 'u32 4 (v4-slots "rwd") (p64add (cg/c-var 'u64 "wu1") (cg/c-var 'u64 "wo"))))
+                                         nil))
+                              (if vec-p
+                                (list (cg/c-ldv 'global-nc 'u32 4 (v4-slots "xv") (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo"))))
+                                (ld-x8-scalar-loop (p64add (cg/c-var 'u64 "X") (cg/c-var 'u64 "wo")) 0 nil))
+                              (bf16-dot8-fp32-stmts "rwa" "fg0")
+                              (bf16-dot8-fp32-stmts "rwb" "fu0")
+                              (list
+                                (cg/c-if (cg/c-var 'bool "has1")
+                                         (append (bf16-dot8-fp32-stmts "rwc" "fg1") (bf16-dot8-fp32-stmts "rwd" "fu1"))
+                                         nil)
+                                (cg/c-set "g" 's64 (cg/c-binop 's64 'add (cg/c-var 's64 "g") (s64l 32))))))))))
            (sw-expr (lambda ((g str) (u str))
                       (let ((gv (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 (cg/c-var 'f32 g))))
                             (uv (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 (cg/c-var 'f32 u)))))
@@ -258,6 +325,8 @@
             (list
               (cg/c-reg-array "rwa" 'u32 4) (cg/c-reg-array "rwb" 'u32 4)
               (cg/c-reg-array "rwc" 'u32 4) (cg/c-reg-array "rwd" 'u32 4) (cg/c-reg-array "xv" 'u32 4)
+              (cg/c-reg-array "rwa2" 'u32 4) (cg/c-reg-array "rwb2" 'u32 4)
+              (cg/c-reg-array "rwc2" 'u32 4) (cg/c-reg-array "rwd2" 'u32 4) (cg/c-reg-array "xv2" 'u32 4)
               (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
               (cg/c-let "warp" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "tid") (u32l 5)))
               (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (u32l 31)))
