@@ -969,43 +969,37 @@
 
   ;; Hyperbolic tangent and reciprocal square root
 
-  ;; tanh(ax) for ax in [0.25, 19.5): (1 - E) / (1 + E) with E = e^(-2 ax) as a double-double, single reciprocal division plus single-FMA residual refinement for <= 0.56 ULP.
-  (def- tanh-mid ((ax f64)) -> f64
-    (exp-scaled (f64* -2.0 ax) none e0 tmp
-      (let* ((e1 (f64* e0 tmp))
-             (eh (f64+ e0 e1))
-             (el (f64+ (f64- e0 eh) e1))
-             (nh (f64- 1.0 eh))
-             (nl (f64- (f64- (f64- 1.0 nh) eh) el))
-             (dh (f64+ 1.0 eh))
-             (dl (f64+ (f64+ (f64- 1.0 dh) eh) el))
-             (inv (f64/ 1.0 dh))
-             (q (f64* nh inv))
-             (rem (f64- (f64+ (f64-fma (f64- 0.0 q) dh nh) nl) (f64* q dl))))
-        (f64+ q (f64* rem inv)))))
+  ;; Branch-free inline tanh(ax) for ax in [0.25, 19.5) via double-double exp and existing mul-err residual (0 ULP).
+  (defmacro tanh-mid-m (ax)
+    `(exp-scaled (f64* -2.0 ,ax) none e0# tmp#
+       (let* ((e1# (f64* e0# tmp#)) (eh# (f64+ e0# e1#)) (el# (f64+ (f64- e0# eh#) e1#))
+              (nh# (f64- 1.0 eh#)) (nl# (f64- (f64- (f64- 1.0 nh#) eh#) el#))
+              (dh# (f64+ 1.0 eh#)) (dl# (f64+ (f64+ (f64- 1.0 dh#) eh#) el#))
+              (inv# (f64/ 1.0 dh#)) (q# (f64* nh# inv#))
+              (qd# (f64* q# dh#)) (qe# (mul-err q# dh# qd#))
+              (rem# (f64- (f64+ (f64- (f64- nh# qd#) qe#) nl#) (f64* q# dl#))))
+         (f64+ q# (f64* rem# inv#)))))
 
-  ;; tanh(x): x below 2^-27, a degree-17 odd minimax below 0.25, exp-based to 19.5 and +-1 beyond; magnitude and sign travel through u64 bitcasts with zero sign branch, zero sqrt and zero division.
+  ;; tanh(ax) for ax in [0.25, 19.5) via inline double-double tanh-mid-m (<= 0.56 ULP, bit-exact).
+  (def- tanh-mid ((ax f64)) -> f64 (tanh-mid-m ax))
+
+  ;; tanh(x): x below 2^-27, degree-17 odd minimax below 0.25, exp-based to 19.5 and +-1 beyond; branch-free sign bitcast.
   (def- tanh-k ((x f64)) -> f64
     (let ((z (f64* x x)))
       (cond
         ((f64< z 0.0625)
-         (if (f64< z 5.551115123125783e-17)
-           x
-           (let ((p (horner-f64 p z 0.000533711451826255 -0.0014502304538539766 0.003591834748550418
-                      -0.008863226992930217 0.021869488400959734 -0.053968253967201535 0.13333333333333022
-                      -0.3333333333333333)))
-             (f64+ x (f64* (f64* x z) p)))))
+         (if (f64< z 5.551115123125783e-17) x
+           (f64+ x (f64* (f64* x z)
+                         (horner-f64 p z 0.000533711451826255 -0.0014502304538539766 0.003591834748550418
+                           -0.008863226992930217 0.021869488400959734 -0.053968253967201535 0.13333333333333022 -0.3333333333333333)))))
         ((f64< z 380.25)
-         (let* ((bx (f64->bits x))
-                (ax (bits->f64 (u64-and bx 9223372036854775807)))
-                (sgn (u64-and bx 9223372036854775808)))
-           (bits->f64 (u64-or (f64->bits (tanh-mid ax)) sgn))))
+         (let ((bx (f64->bits x)))
+           (bits->f64 (u64-or (f64->bits (tanh-mid (bits->f64 (u64-and bx 9223372036854775807)))) (u64-and bx 9223372036854775808)))))
         ((f64= x x) (if (f64< x 0.0) -1.0 1.0))
         (t (f64+ x x)))))
 
   ;; Computes hyperbolic tangent tanh(x) to <= 0.56 ULP in f64 with exact signed-zero handling.
-  (def tanh ((x f64)) -> f64
-    (let ((y (tanh-k x))) y))
+  (def tanh ((x f64)) -> f64 (let ((y (tanh-k x))) y))
 
   ;; 1/sqrt(x) (two IEEE roundings, <= 1.5 ULP) with IEEE-754 special cases.
   (def- rsqrt-k ((x f64)) -> f64
@@ -1015,59 +1009,39 @@
       ((f64= x x) (f64/ 0.0 0.0))
       (t (f64+ x x))))
 
-  ;; Computes reciprocal square root 1/sqrt(x) (correctly rounded sqrt, then one division: <= 1.5 ULP) with IEEE-754 special cases.
-  (def rsqrt ((x f64)) -> f64
-    (let ((y (rsqrt-k x))) y))
+  ;; Computes reciprocal square root 1/sqrt(x) (<= 1.5 ULP) with IEEE-754 special cases.
+  (def rsqrt ((x f64)) -> f64 (let ((y (rsqrt-k x))) y))
 
   ;; Logistic sigmoid with a double-double denominator (sigmoid, silu, gelu-tanh)
 
   ;; Branch-free 1 / (1 + e^-(vh + vl)) for |vh| < 40 via Knuth two-sum and single-FMA refinement (<= 0.51 ULP).
   (defmacro sig-mid-body (vh vl)
     `(exp-scaled (f64- 0.0 ,vh) ,(if (eq vl 'none) 'none `(f64- 0.0 ,vl)) e0# tmp#
-       (let* ((e1# (f64* e0# tmp#))
-              (eh# (f64+ e0# e1#))
-              (el# (f64+ (f64- e0# eh#) e1#))
-              (dh# (f64+ 1.0 eh#))
-              (q# (f64/ 1.0 dh#))
-              (dl# (f64+ (add-err 1.0 eh# dh#) el#))
+       (let* ((e1# (f64* e0# tmp#)) (eh# (f64+ e0# e1#)) (el# (f64+ (f64- e0# eh#) e1#))
+              (dh# (f64+ 1.0 eh#)) (q# (f64/ 1.0 dh#)) (dl# (f64+ (add-err 1.0 eh# dh#) el#))
               (rem# (f64- (f64-fma (f64- 0.0 q#) dh# 1.0) (f64* q# dl#))))
          (f64+ q# (f64* q# rem#)))))
 
-  ;; sigmoid(vh + vl) for non-NaN vh (|vl| below ulp(vh)): 1.0 from 45, branch-free 1/(1+e^-v) on (-45, 45), e^v below -45 (1/(1+e^-v) = e^v to 2^-64 there) and +0.0 at or below -746.
+  ;; sigmoid(vh + vl) for non-NaN vh (|vl| below ulp(vh)): 1.0 from 45, branch-free 1/(1+e^-v) on (-45, 45), e^v below -45, +0.0 <= -746.
   (def- sigmoid-dd ((vh f64) (vl f64)) -> f64
-    (cond
-      ((f64< (f64* vh vh) 2025.0) (sig-mid-body vh vl))
-      ((not (f64< vh 45.0)) 1.0)
-      ((not (f64> vh -746.0)) 0.0)
-      (t (exp-core vh vl))))
+    (cond ((f64< (f64* vh vh) 2025.0) (sig-mid-body vh vl)) ((not (f64< vh 45.0)) 1.0) ((not (f64> vh -746.0)) 0.0) (t (exp-core vh vl))))
 
   ;; sigmoid(x) with single-test fast path for |x| < 45 and NaN propagation.
   (def- sigmoid-k ((x f64)) -> f64
-    (cond
-      ((f64< (f64* x x) 2025.0) (sig-mid-body x none))
-      ((not (f64< x 45.0)) (if (f64= x x) 1.0 (f64+ x x)))
-      ((not (f64> x -746.0)) 0.0)
-      (t (exp-core x 0.0))))
+    (cond ((f64< (f64* x x) 2025.0) (sig-mid-body x none)) ((not (f64< x 45.0)) (if (f64= x x) 1.0 (f64+ x x))) ((not (f64> x -746.0)) 0.0) (t (exp-core x 0.0))))
 
   ;; Computes logistic sigmoid 1 / (1 + exp(-x)) to <= 0.51 ULP with overflow-free branches.
-  (def sigmoid ((x f64)) -> f64
-    (let ((y (sigmoid-k x))) y))
+  (def sigmoid ((x f64)) -> f64 (let ((y (sigmoid-k x))) y))
 
-  ;; m e^(vh + vl) for 0 < m < 1024 and vh in [-760, -40], where the result may be subnormal: m / 1024 joins the table scale (top + 10 compensates), so exp-finish rounds the product once instead of rounding e^v first.
+  ;; m e^(vh + vl) for 0 < m < 1024 and vh in [-760, -40], rounding the product once (subnormals included).
   (def- mul-exp ((m f64) (vh f64) (vl f64)) -> f64
     (exp-parts vh vl sc tmp top (exp-finish (f64* sc (f64* m 0.0009765625)) tmp (fx+ top 10))))
 
   ;; silu(x) = x sigmoid(x), +inf at +inf and +0.0 at -inf; below -700, x e^x is rounded once (subnormals included).
   (def- silu-k ((x f64)) -> f64
     (cond
-      ((not (f64= (f64- x x) 0.0))
-       (cond
-         ((f64> x 0.0) x)
-         ((f64= x x) 0.0)
-         (t (f64+ x x))))
-      ((f64= x 0.0) x)
-      ((f64> x -700.0) (f64* x (sigmoid-k x)))
-      ((f64< x -760.0) (f64* x 0.0))
+      ((not (f64= (f64- x x) 0.0)) (cond ((f64> x 0.0) x) ((f64= x x) 0.0) (t (f64+ x x))))
+      ((f64= x 0.0) x) ((f64> x -700.0) (f64* x (sigmoid-k x))) ((f64< x -760.0) (f64* x 0.0))
       (t (f64* -1.0 (mul-exp (f64* -1.0 x) x 0.0)))))
 
   ;; Divides dst[base..base+d) by binary32 row sum in place (16-wide AVX-512 / 8-wide AVX2 vdivps).
@@ -1155,9 +1129,11 @@
   (def-un-cold log-f32v-cold log-f32v-loop f32-vec f32-vec-ref f32-vec-set log-k)
   (def-un-cold log-f64v-cold log-f64v-loop f64-vec f64-vec-ref f64-vec-set log-k)
   (def-un-cold tanh-f32v-cold tanh-f32v-loop f32-vec f32-vec-ref f32-vec-set tanh-k)
+  (def-un-cold tanh-f64v-cold tanh-f64v-loop f64-vec f64-vec-ref f64-vec-set tanh-k)
   (def-un-cold sig-f32v-cold sigmoid-f32v-loop f32-vec f32-vec-ref f32-vec-set sigmoid-k)
   (def-un-cold sig-f64v-cold sigmoid-f64v-loop f64-vec f64-vec-ref f64-vec-set sigmoid-k)
   (def-un-cold gelu-f32v-cold gelu-f32v-loop f32-vec f32-vec-ref f32-vec-set gelu-exact-k)
+  (def-un-cold gelu-f64v-cold gelu-f64v-loop f64-vec f64-vec-ref f64-vec-set gelu-exact-k)
 
   ;; Generates 2x-unrolled call-free PWF-clean sig/silu f32-vec loop with exact power-of-2 [2^-7, 512) single guard (0 ULP).
   (defmacro def-sig-f32v-loop (nm cold mul-x)
@@ -1234,14 +1210,20 @@
          (t dst))))
   (def-log-v-loop log-f32v-loop log-f32v-cold f32-vec f32-vec-ref f32-vec-set)
   (def-log-v-loop log-f64v-loop log-f64v-cold f64-vec f64-vec-ref f64-vec-set)
+  ;; 4x-unrolled call-free PWF-clean inline binary32 tanh loop (single 4-lane guard, 2+2 stores -> 0 XMM spills, 0 ULP).
   (def- tanh-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
-      ((fx<= (fx+ i 2) n)
+      ((fx<= (fx+ i 4) n)
        (let* ((x0 (f32-vec-ref src i)) (x1 (f32-vec-ref src (fx+ i 1)))
-              (h0 (u64-and (u64-shr (f64->bits x0) 32) 2147483647))
-              (h1 (u64-and (u64-shr (f64->bits x1) 32) 2147483647)))
-         (if (u64< (u64-or (u64- h0 1064304640) (u64- h1 1064304640)) 16777216)
-           (tanh-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i (tanh-f32-fast x0)) (fx+ i 1) (tanh-f32-fast x1)))
+              (x2 (f32-vec-ref src (fx+ i 2))) (x3 (f32-vec-ref src (fx+ i 3)))
+              (h0 (u64-and (u64-shr (f64->bits x0) 32) 2147483647)) (h1 (u64-and (u64-shr (f64->bits x1) 32) 2147483647))
+              (h2 (u64-and (u64-shr (f64->bits x2) 32) 2147483647)) (h3 (u64-and (u64-shr (f64->bits x3) 32) 2147483647)))
+         (if (u64< (u64-or (u64-or (u64- h0 1064304640) (u64- h1 1064304640))
+                           (u64-or (u64- h2 1064304640) (u64- h3 1064304640))) 16777216)
+           (let* ((y0 (tanh-f32-fast x0)) (y1 (tanh-f32-fast x1))
+                  ((d1 !f32-vec) (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))
+                  (y2 (tanh-f32-fast x2)) (y3 (tanh-f32-fast x3)))
+             (tanh-f32v-loop src (fx+ i 4) n (f32-vec-set (f32-vec-set d1 (fx+ i 2) y2) (fx+ i 3) y3)))
            (tanh-f32v-cold src i n dst))))
       ((fx< i n) (tanh-f32v-cold src i n dst)) (t dst)))
   (def-sig-f32v-loop sigmoid-f32v-loop sig-f32v-cold nil)
@@ -1255,27 +1237,47 @@
            (gelu-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i (gelu-f32-fast x0)) (fx+ i 1) (gelu-f32-fast x1)))
            (gelu-f32v-cold src i n dst))))
       ((fx< i n) (gelu-f32v-cold src i n dst)) (t dst)))
-  ;; Generates call-free PWF-clean inline Cody-Waite trig loop over |x| in [2^-26, 2^20) (0 ULP, 0 small-angle misses).
+  ;; Generates 2x-unrolled call-free PWF-clean inline Cody-Waite trig loop (0 XMM spills via store-after-lane0, 0 ULP).
   (defmacro def-trig-v-loop (nm cold vt ref set)
     `(progn
        (def- ,cold ((src ,vt) (shift i64) (i i64) (n i64) (dst ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))) -> ,vt
          (,nm src shift (fx+ i 1) n (,set dst i (trig-k (,ref src i) shift))))
        (def- ,nm ((src ,vt) (shift i64) (i i64) (n i64) (dst ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))) -> ,vt
-         (if (fx>= i n) dst
-           (let* ((x (,ref src i)) (h (u64-and (u64-shr (f64->bits x) 32) 2147483647)))
-             (if (u64< (u64- h 1045430272) 48234496)
-               (let* ((tab (trig-tab)) (ks (f64+ (f64* 0.6366197723675814 x) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0))
-                      (t0 (f64- x (f64* (trig-c tab 15) kd))) (w (f64* (trig-c tab 16) kd)) (y (f64- t0 w)) (tt (f64* (trig-c tab 17) kd)))
-                 (if (f64> (f64* (f64- y tt) (f64+ tt y)) 0.0)
-                   (,nm src shift (fx+ i 1) n (,set dst i (quad-kern-m tab (u64-and (u64+ (f64->bits ks) shift) 3) y (f64- (f64- t0 y) w))))
-                   (,cold src shift i n dst)))
-               (,cold src shift i n dst)))))))
+         (cond
+           ((fx<= (fx+ i 2) n)
+            (let* ((x0 (,ref src i)) (x1 (,ref src (fx+ i 1)))
+                   (h0 (u64-and (u64-shr (f64->bits x0) 32) 2147483647))
+                   (h1 (u64-and (u64-shr (f64->bits x1) 32) 2147483647)))
+              (if (and (u64< (u64- h0 1045430272) 48234496) (u64< (u64- h1 1045430272) 48234496))
+                (let* ((tab (trig-tab))
+                       (ks0 (f64+ (f64* 0.6366197723675814 x0) 6755399441055744.0)) (kd0 (f64- ks0 6755399441055744.0))
+                       (t00 (f64- x0 (f64* (trig-c tab 15) kd0))) (w0 (f64* (trig-c tab 16) kd0)) (y0 (f64- t00 w0)) (tt0 (f64* (trig-c tab 17) kd0))
+                       (ks1 (f64+ (f64* 0.6366197723675814 x1) 6755399441055744.0)) (kd1 (f64- ks1 6755399441055744.0))
+                       (t01 (f64- x1 (f64* (trig-c tab 15) kd1))) (w1 (f64* (trig-c tab 16) kd1)) (y1 (f64- t01 w1)) (tt1 (f64* (trig-c tab 17) kd1)))
+                  (if (and (f64> (f64* (f64- y0 tt0) (f64+ tt0 y0)) 0.0) (f64> (f64* (f64- y1 tt1) (f64+ tt1 y1)) 0.0))
+                    (let* (((d1 ,(if (eq vt 'f32-vec) '!f32-vec '!f64-vec))
+                            (,set dst i (quad-kern-m tab (u64-and (u64+ (f64->bits ks0) shift) 3) y0 (f64- (f64- t00 y0) w0)))))
+                      (,nm src shift (fx+ i 2) n (,set d1 (fx+ i 1) (quad-kern-m tab (u64-and (u64+ (f64->bits ks1) shift) 3) y1 (f64- (f64- t01 y1) w1)))))
+                    (,cold src shift i n dst)))
+                (,cold src shift i n dst))))
+           ((fx< i n) (,cold src shift i n dst))
+           (t dst)))))
   (def-trig-v-loop trig-f32v-loop trig-f32v-cold f32-vec f32-vec-ref f32-vec-set)
   (def-trig-v-loop trig-f64v-loop trig-f64v-cold f64-vec f64-vec-ref f64-vec-set)
 
-  ;; Call-free PWF-clean transcendental loops over flat f64-vec src[i..n) into dst (cold tail-exit, 0 ULP).
+  ;; 2x-unrolled call-free PWF-clean inline tanh loop over flat f64-vec src[i..n) (store-after-lane0 -> 0 XMM spills, 0 ULP).
   (def- tanh-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (tanh-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (tanh-k (f64-vec-ref src i))))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((x0 (f64-vec-ref src i)) (x1 (f64-vec-ref src (fx+ i 1)))
+              (b0 (f64->bits x0)) (h0 (u64-and (u64-shr b0 32) 2147483647))
+              (b1 (f64->bits x1)) (h1 (u64-and (u64-shr b1 32) 2147483647)))
+         (if (and (u64< (u64- h0 1070596096) 6520832) (u64< (u64- h1 1070596096) 6520832))
+           (let* (((d1 !f64-vec) (f64-vec-set dst i (bits->f64 (u64-or (f64->bits (tanh-mid-m (bits->f64 (u64-and b0 9223372036854775807)))) (u64-and b0 9223372036854775808))))))
+             (tanh-f64v-loop src (fx+ i 2) n
+               (f64-vec-set d1 (fx+ i 1) (bits->f64 (u64-or (f64->bits (tanh-mid-m (bits->f64 (u64-and b1 9223372036854775807)))) (u64-and b1 9223372036854775808))))))
+           (tanh-f64v-cold src i n dst))))
+      ((fx< i n) (tanh-f64v-cold src i n dst)) (t dst)))
 
   (def- sigmoid-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
     (cond
@@ -1288,62 +1290,58 @@
       ((fx< i n) (sig-f64v-cold src i n dst))
       (t dst)))
 
-  ;; Evaluates exact GELU over flat f64-vec src[i..n) into dst (0 alloc, 0 ULP).
+  ;; Call-free inline exact f64 GELU over finite x in (-5.65, 5.65) (macro -> 0 call overhead, 0 PWF probe, 0 ULP).
+  (defmacro gelu-f64-fast (xv)
+    `(let ((x# ,xv))
+       (if (f64< x# -0.7071067811865476)
+         (let* ((nx# (f64* -1.0 x#)) (th# (f64* nx# 0.7071067811865476))
+                (tl# (f64+ (mul-err nx# 0.7071067811865476 th#) (f64* nx# -4.833646656726457e-17)))
+                (s# (f64* th# th#)) (se# (f64+ (sqr-err th# s#) (f64* (f64* 2.0 th#) tl#))))
+           (f64* (f64* 0.5 x#) (f64* (erfcx-mid-expr th#) (exp-fast (f64- 0.0 s#) (f64- 0.0 se#)))))
+         (let ((v# (f64* x# 0.7071067811865476)))
+           (f64* (f64* 0.5 x#)
+             (f64+ 1.0
+               (cond
+                 ((f64< v# 0.84375) (erf-small v#))
+                 ((f64< v# 1.25) (erf-one-expr v#))
+                 (t (let* ((s# (f64* v# v#)) (se# (sqr-err v# s#)))
+                      (f64- 1.0 (f64* (erfcx-mid-expr v#) (exp-fast (f64- 0.0 s#) (f64- 0.0 se#)))))))))))))
+
+  ;; Call-free PWF-clean exact GELU loop over flat f64-vec src[i..n) into dst (0 alloc, 0 PWF fallback, 0 ULP).
   (def- gelu-f64v-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (gelu-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (gelu-exact-k (f64-vec-ref src i))))))
+    (if (fx>= i n) dst
+      (let* ((x0 (f64-vec-ref src i)) (h0 (u64-and (u64-shr (f64->bits x0) 32) 2147483647)))
+        (if (u64< (u64- h0 1) 1075224733)
+          (gelu-f64v-loop src (fx+ i 1) n (f64-vec-set dst i (gelu-f64-fast x0)))
+          (gelu-f64v-cold src i n dst)))))
 
   ;; Evaluates flat f32-vec transcendental op (0=exp 1=log 2=tanh 3=sigmoid 4=gelu 5=sin 6=cos) into dst.
   (def unary-f32v-into ((op-id i64) (src f32-vec) (n i64) (dst !f32-vec)) -> f32-vec
-    (cond
-      ((fx= op-id 0) (exp-f32v-loop src 0 n dst))
-      ((fx= op-id 1) (log-f32v-loop src 0 n dst))
-      ((fx= op-id 2) (tanh-f32v-loop src 0 n dst))
-      ((fx= op-id 3) (sigmoid-f32v-loop src 0 n dst))
-      ((fx= op-id 4) (gelu-f32v-loop src 0 n dst))
-      ((fx= op-id 5) (trig-f32v-loop src 0 0 n dst))
-      (t (trig-f32v-loop src 1 0 n dst))))
+    (cond ((fx= op-id 0) (exp-f32v-loop src 0 n dst)) ((fx= op-id 1) (log-f32v-loop src 0 n dst)) ((fx= op-id 2) (tanh-f32v-loop src 0 n dst))
+          ((fx= op-id 3) (sigmoid-f32v-loop src 0 n dst)) ((fx= op-id 4) (gelu-f32v-loop src 0 n dst))
+          ((fx= op-id 5) (trig-f32v-loop src 0 0 n dst)) (t (trig-f32v-loop src 1 0 n dst))))
 
   ;; Evaluates flat f64-vec transcendental op (0=exp 1=log 2=tanh 3=sigmoid 4=gelu 5=sin 6=cos) into dst.
   (def unary-f64v-into ((op-id i64) (src f64-vec) (n i64) (dst !f64-vec)) -> f64-vec
-    (cond
-      ((fx= op-id 0) (exp-f64v-loop src 0 n dst))
-      ((fx= op-id 1) (log-f64v-loop src 0 n dst))
-      ((fx= op-id 2) (tanh-f64v-loop src 0 n dst))
-      ((fx= op-id 3) (sigmoid-f64v-loop src 0 n dst))
-      ((fx= op-id 4) (gelu-f64v-loop src 0 n dst))
-      ((fx= op-id 5) (trig-f64v-loop src 0 0 n dst))
-      (t (trig-f64v-loop src 1 0 n dst))))
+    (cond ((fx= op-id 0) (exp-f64v-loop src 0 n dst)) ((fx= op-id 1) (log-f64v-loop src 0 n dst)) ((fx= op-id 2) (tanh-f64v-loop src 0 n dst))
+          ((fx= op-id 3) (sigmoid-f64v-loop src 0 n dst)) ((fx= op-id 4) (gelu-f64v-loop src 0 n dst))
+          ((fx= op-id 5) (trig-f64v-loop src 0 0 n dst)) (t (trig-f64v-loop src 1 0 n dst))))
 
   ;; Computes SiLU (Swish-1) activation x * sigmoid(x) to <= 1.5 ULP, handling +/-inf without NaN.
-  (def silu ((x f64)) -> f64
-    (let ((y (silu-k x))) y))
+  (def silu ((x f64)) -> f64 (let ((y (silu-k x))) y))
 
   ;; x sigmoid(v) for -21.6 < x < 21 with v = 2 sqrt(2/pi) (x + 0.044715 x^3) in double-double using u64 mul-err.
   (def- gelu-tanh-dd ((x0 f64)) -> f64
-    (let* ((x (f64- x0 0.0))
-           (a (f64* x x))
-           (ae (sqr-err x a))
-           (c (f64* a x))
-           (ce (f64+ (mul-err a x c) (f64* ae x)))
-           (e (f64* 0.044715 c))
-           (ee (f64+ (mul-err 0.044715 c e) (f64+ (f64* 0.044715 ce) (f64* 2.1960211427085595e-18 c))))
-           (g (f64+ x e))
-           (ge (f64+ (add-err x e g) ee))
-           (v (f64* 1.5957691216057308 g))
-           (ve (f64+ (mul-err 1.5957691216057308 g v)
-                     (f64+ (f64* 1.5957691216057308 ge) (f64* -9.96930880911092e-17 g)))))
-      (if (f64< v -700.0)
-        (f64* -1.0 (mul-exp (f64* -1.0 x) v ve))
-        (f64* x (sigmoid-dd v ve)))))
+    (let* ((x (f64- x0 0.0)) (a (f64* x x)) (ae (sqr-err x a)) (c (f64* a x)) (ce (f64+ (mul-err a x c) (f64* ae x)))
+           (e (f64* 0.044715 c)) (ee (f64+ (mul-err 0.044715 c e) (f64+ (f64* 0.044715 ce) (f64* 2.1960211427085595e-18 c))))
+           (g (f64+ x e)) (ge (f64+ (add-err x e g) ee)) (v (f64* 1.5957691216057308 g))
+           (ve (f64+ (mul-err 1.5957691216057308 g v) (f64+ (f64* 1.5957691216057308 ge) (f64* -9.96930880911092e-17 g)))))
+      (if (f64< v -700.0) (f64* -1.0 (mul-exp (f64* -1.0 x) v ve)) (f64* x (sigmoid-dd v ve)))))
 
   ;; gelu-tanh(x) = 0.5 x (1 + tanh(inner)) = x sigmoid(2 inner); x from 21, -0.0 at or below -21.6.
   (def- gelu-tanh-k ((x f64)) -> f64
-    (cond
-      ((not (f64= (f64- x x) 0.0)) (cond ((f64> x 0.0) x) ((f64= x x) 0.0) (t (f64+ x x))))
-      ((f64= x 0.0) x)
-      ((and (f64< x 21.0) (f64> x -21.6)) (gelu-tanh-dd x))
-      ((f64> x 0.0) x)
-      (t (f64* x 0.0))))
+    (cond ((not (f64= (f64- x x) 0.0)) (cond ((f64> x 0.0) x) ((f64= x x) 0.0) (t (f64+ x x))))
+          ((f64= x 0.0) x) ((and (f64< x 21.0) (f64> x -21.6)) (gelu-tanh-dd x)) ((f64> x 0.0) x) (t (f64* x 0.0))))
 
   ;; Computes Hendrycks-Gimpel tanh GELU 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) to <= 1.5 ULP.
   (def gelu-tanh ((x f64)) -> f64 (let ((y (gelu-tanh-k x))) y))
@@ -1373,37 +1371,26 @@
             (horner-f64 q u 485.288231353844 2518.2492763974533 3245.8512459788417 1583.9824526723826
               336.19694550702707 30.963096549563666 1.0))))
 
-  ;; erfcx(t) for t >= 4: (1 + g(1/t^2)) / (sqrt(pi) t).
-  (def- erfcx-tail ((v f64)) -> f64
-    (f64* (f64/ 0.5641895835477563 v) (f64+ 1.0 (erfcx-g v))))
+  ;; Computes erfcx(t) for t >= 4: (1 + g(1/t^2)) / (sqrt(pi) t).
+  (def- erfcx-tail ((v f64)) -> f64 (f64* (f64/ 0.5641895835477563 v) (f64+ 1.0 (erfcx-g v))))
 
   ;; erfc(th + tl) for th in [0.5, 27.3]: e^-(t^2) with exact FMA square tail, times erfcx(th).
   (def- erfc-big ((th f64) (tl f64)) -> f64
-    (let* ((s (f64* th th))
-           (se (f64+ (sqr-err th s) (f64* (f64* 2.0 th) tl)))
+    (let* ((s (f64* th th)) (se (f64+ (sqr-err th s) (f64* (f64* 2.0 th) tl)))
            (f (if (f64< th 4.0) (erfcx-mid-expr th) (erfcx-tail th))))
-      (if (f64< s 670.0)
-        (f64* f (exp-fast (f64- 0.0 s) (f64- 0.0 se)))
-        (f64* f (exp-core (f64- 0.0 s) (f64- 0.0 se))))))
+      (if (f64< s 670.0) (f64* f (exp-fast (f64- 0.0 s) (f64- 0.0 se))) (f64* f (exp-core (f64- 0.0 s) (f64- 0.0 se))))))
 
   ;; erf(x) for |x| < 0.84375: branch-free on sign of x, degree-5/5 rational R(x^2).
   (def- erf-small ((x f64)) -> f64
     (let ((z (f64* x x)))
-      (cond
-        ((f64< z 0.25)
-         (if (f64< z 1.0e-200)
-           (f64* 0.125 (f64+ (f64* 8.0 x) (f64* 1.0270333367641007 x)))
-           (f64+ x (f64+ (f64* x 0.1283791670955126)
-                         (f64* (f64* x z)
-                               (f64/ (horner-f64 p z -2.234485172685911e-05 -0.0005608399221730922 -0.010024325368095912
-                                       -0.059358653258465364 -0.37612638903183754)
-                                     (horner-f64 q z 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249
-                                       0.09256762282216084 0.45781571032879936 1.0)))))))
-        (t
-         (f64+ x (f64* x (f64/ (horner-f64 p z -1.9813558815159258e-05 -0.00047508220291825906 -0.008682872465224733
-                                  -0.047474898940544796 -0.31735238945658584 0.1283791670955126)
-                               (horner-f64 q z 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249
-                                  0.09256762282216084 0.45781571032879936 1.0))))))))
+      (if (f64< z 0.25)
+        (if (f64< z 1.0e-200) (f64* 0.125 (f64+ (f64* 8.0 x) (f64* 1.0270333367641007 x)))
+          (f64+ x (f64+ (f64* x 0.1283791670955126)
+                        (f64* (f64* x z)
+                              (f64/ (horner-f64 p z -2.234485172685911e-05 -0.0005608399221730922 -0.010024325368095912 -0.059358653258465364 -0.37612638903183754)
+                                    (horner-f64 q z 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249 0.09256762282216084 0.45781571032879936 1.0))))))
+        (f64+ x (f64* x (f64/ (horner-f64 p z -1.9813558815159258e-05 -0.00047508220291825906 -0.008682872465224733 -0.047474898940544796 -0.31735238945658584 0.1283791670955126)
+                              (horner-f64 q z 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249 0.09256762282216084 0.45781571032879936 1.0)))))))
 
   ;; Inline erf(ax) for ax in [0.84375, 1.25): erf(1) + R(ax - 1) with a degree-6/6 rational R (absolute error 2^-59).
   (defmacro erf-one-expr (ax)
@@ -1414,43 +1401,28 @@
                    (horner-f64 q s# 0.011984493112863797 0.013637070815394284 0.12617116076820467 0.07182860713627413
                      0.5403977923185325 0.10642090738994439 1.0)))))
 
-  ;; erf(x): NaN propagates, rational kernels below 1.25, 1 - erfc to 6 and +-1 from 6; magnitude and sign travel through u64 bitcasts with zero sign branch, zero sqrt and zero division; [0.84375, 4) runs inline.
+  ;; erf(x): NaN propagates, rational kernels below 1.25, 1 - erfc to 6 and +-1 from 6; branch-free sign bitcast.
   (def- erf-k ((x f64)) -> f64
     (let ((z (f64* x x)))
       (cond
         ((f64< z 0.7119140625) (erf-small x))
         ((f64< z 1.5625)
-         (let* ((bx (f64->bits x))
-                (ax (bits->f64 (u64-and bx 9223372036854775807)))
-                (sgn (u64-and bx 9223372036854775808)))
-           (bits->f64 (u64-or (f64->bits (erf-one-expr ax)) sgn))))
+         (let ((bx (f64->bits x))) (bits->f64 (u64-or (f64->bits (erf-one-expr (bits->f64 (u64-and bx 9223372036854775807)))) (u64-and bx 9223372036854775808)))))
         ((f64< z 16.0)
-         (let* ((bx (f64->bits x))
-                (ax (bits->f64 (u64-and bx 9223372036854775807)))
-                (sgn (u64-and bx 9223372036854775808))
-                (se (sqr-err ax z))
-                (res (f64- 1.0 (f64* (erfcx-mid-expr ax) (exp-fast (f64- 0.0 z) (f64- 0.0 se))))))
-           (bits->f64 (u64-or (f64->bits res) sgn))))
+         (let* ((bx (f64->bits x)) (ax (bits->f64 (u64-and bx 9223372036854775807)))
+                (res (f64- 1.0 (f64* (erfcx-mid-expr ax) (exp-fast (f64- 0.0 z) (f64- 0.0 (sqr-err ax z)))))))
+           (bits->f64 (u64-or (f64->bits res) (u64-and bx 9223372036854775808)))))
         ((f64< z 36.0)
-         (let* ((bx (f64->bits x))
-                (ax (bits->f64 (u64-and bx 9223372036854775807)))
-                (sgn (u64-and bx 9223372036854775808)))
-           (bits->f64 (u64-or (f64->bits (f64- 1.0 (erfc-big ax 0.0))) sgn))))
+         (let ((bx (f64->bits x))) (bits->f64 (u64-or (f64->bits (f64- 1.0 (erfc-big (bits->f64 (u64-and bx 9223372036854775807)) 0.0))) (u64-and bx 9223372036854775808)))))
         ((f64= x x) (if (f64< x 0.0) -1.0 1.0))
         (t (f64+ x x)))))
 
   ;; erf(v) for v > -0.84375, gelu-exact's half line.
   (def- erf-up ((v f64)) -> f64
-    (cond
-      ((f64< v 0.84375) (erf-small v))
-      ((f64< v 1.25) (erf-one-expr v))
-      ((f64< v 6.0) (f64- 1.0 (erfc-big v 0.0)))
-      ((f64= v v) 1.0)
-      (t (f64+ v v))))
+    (cond ((f64< v 0.84375) (erf-small v)) ((f64< v 1.25) (erf-one-expr v)) ((f64< v 6.0) (f64- 1.0 (erfc-big v 0.0))) ((f64= v v) 1.0) (t (f64+ v v))))
 
   ;; Computes Gauss error function erf(x) to <= 0.90 ULP in f64 across the full range.
-  (def erf ((x f64)) -> f64
-    (let ((y (erf-k x))) y))
+  (def erf ((x f64)) -> f64 (let ((y (erf-k x))) y))
 
   ;; Neural network activation functions (sigmoid, silu, gelu-exact, gelu-tanh)
 

@@ -148,7 +148,7 @@
         (t (amax-to-scale amax)))))
 
   ;; Canonical Family-5 SIMD max/min reductions for exact branchless max(|x|) == max(max(x), -min(x)).
-  (def- row-max-simd ((v f64-vec) (i i64) (end i64) (mx f64)) -> f64
+  (def- row-max-simd ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64
     (if (fx>= i end) mx
       (let ((x (f64-vec-ref v i))) (row-max-simd v (fx+ i 1) end (if (f64> x mx) x mx)))))
 
@@ -642,7 +642,7 @@
       ((fx< p k) (ptq-sw1-tail a wt ab0 co0 rem p k j0 tc n ld out))
       (t out)))
 
-  ;; Fused dual-band KC=12 panel sweep: packs each 12-row wt slab ONCE and sweeps both hbuf->hl[0..] and lbuf->hl[boff..] while L1d-hot!
+  ;; Fused dual-band KC=12 sweep over ALL N-panels [j0..n): packs wt ONCE across both hbuf & lbuf and reuses bp0/bp1/bp2 (0 per-panel alloc!).
   (def- ptq-panel-k12-2 ((hb &f64-vec) (lb &f64-vec) (wt f64-vec) (rem i64) (j0 i64) (tc i64) (p i64) (k i64) (n i64) (ld i64)
                          (boff i64) (bp0 !f64-vec) (bp1 !f64-vec) (bp2 !f64-vec) (hl !f64-vec)) -> !f64-vec
     (cond
@@ -659,9 +659,11 @@
               ((h2 !f64-vec) (ptq-sw4-f64 lb p0 h1 p rem k (fx+ boff j0) n tc)))
          (ptq-panel-k12-2 hb lb wt rem j0 tc (fx+ p 4) k n ld boff p0 bp1 bp2 h2)))
       ((fx< p k)
-       (let (((h1 !f64-vec) (ptq-sw1-tail hb wt 0 j0 rem p k j0 tc n ld hl)))
-         (ptq-sw1-tail lb wt 0 (fx+ boff j0) rem p k j0 tc n ld h1)))
-      (t hl)))
+       (let* (((h1 !f64-vec) (ptq-sw1-tail hb wt 0 j0 rem p k j0 tc n ld hl))
+              ((h2 !f64-vec) (ptq-sw1-tail lb wt 0 (fx+ boff j0) rem p k j0 tc n ld h1)) (nj (fx+ j0 256)))
+         (if (fx< nj n) (ptq-panel-k12-2 hb lb wt rem nj (let ((rn (fx- n nj))) (if (fx> rn 256) 256 rn)) 0 k n ld boff bp0 bp1 bp2 h2) h2)))
+      (t (let ((nj (fx+ j0 256)))
+           (if (fx< nj n) (ptq-panel-k12-2 hb lb wt rem nj (let ((rn (fx- n nj))) (if (fx> rn 256) 256 rn)) 0 k n ld boff bp0 bp1 bp2 hl) hl)))))
 
   ;; Zero-alloc L1d K-tiled 1-row f64 GEMM sweep directly into out for tiny shapes (< 2 rows or < 8 cols).
   (def- ptq-r1-rows ((a &f64-vec) (wt f64-vec) (ab i64) (co i64) (rem i64) (k0 i64) (k1 i64) (k i64) (n i64) (ld i64)
@@ -1384,13 +1386,13 @@
                   ((lb0 !f64-vec) (if (fx< (f64-vec-len lbuf) bk) (f64-vec-make bk 0.0) lbuf))
                   ((hb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k t t hbuf))
                   ((lb1 !f64-vec) (w8a16-fill-block a m1 r0 r0 r1 bm k nil t lb0)))
-             (if (and (fx>= k 8) (fx>= n 8) (fx<= n 256) (fx>= cnt 2)
+             (if (and (fx>= k 8) (fx>= n 8) (fx>= cnt 2)
                       (w8a16-all-act-p m1 0 0 cnt) (w8a16-all-act-p m1 bm 0 cnt))
-               (let* ((bn2 (fxshl bn 1))
+               (let* ((boff (fx+ bn 8)) (bn2 (fx+ boff bn)) (tc0 (if (fx> n 256) 256 n))
                       ((hl0 !f64-vec) (if (fx< (f64-vec-len hraw) bn2) (f64-vec-make bn2 0.0)
-                                        (ptq-zero-f64v (ptq-zero-f64v hraw 0 cn) bn (fx+ bn cn))))
-                      ((hl1 !f64-vec) (ptq-panel-k12-2 hb1 lb1 wt cnt 0 n 0 k n ld bn (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) hl0))
-                      ((out1 !f64-vec) (w8a16-fin-block2 a qd wt ws bias ws-safe m1 bm hl1 hl1 bn r0 r0 r1 n ld k out)))
+                                        (ptq-zero-f64v (ptq-zero-f64v hraw 0 cn) boff (fx+ boff cn))))
+                      ((hl1 !f64-vec) (ptq-panel-k12-2 hb1 lb1 wt cnt 0 tc0 0 k n ld boff (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) (f64-vec-make 1056 0.0) hl0))
+                      ((out1 !f64-vec) (w8a16-fin-block2 a qd wt ws bias ws-safe m1 bm hl1 hl1 boff r0 r0 r1 n ld k out)))
                  (matmul-w8a16-tr-rows a qd wt ws bias ws-safe r1 m bm n ld k m1 hb1 lb1 hl1 lraw out1))
                (let* (((hr0 !f64-vec) (if (fx< (f64-vec-len hraw) bn) (f64-vec-make bn 0.0) (ptq-zero-f64v hraw 0 cn)))
                       ((lr0 !f64-vec) (if (fx< (f64-vec-len lraw) bn) (f64-vec-make bn 0.0) (ptq-zero-f64v lraw 0 cn)))
@@ -1473,19 +1475,22 @@
 
   ;; Calibration quality metrics (SQNR, cosine similarity, MAE, max abs, RMSE)
 
-  ;; Canonical Family-5 SIMD max/min reductions over (ref[i] - approx[i]) for 8-wide AVX-512 max|ref-approx|.
-  (def- diff-max-simd ((r f64-vec) (a f64-vec) (i i64) (n i64) (mx f64)) -> f64
-    (if (fx>= i n) mx
-      (let ((d (f64- (f64-vec-ref r i) (f64-vec-ref a i)))) (diff-max-simd r a (fx+ i 1) n (if (f64> d mx) d mx)))))
+  ;; 8-wide AVX-512 / 4-wide AVX2 abs-diff into L1D chunk buffer buf[0..tc) (replaces 2 scalar diff passes, 0-ULP exact).
+  (def- diff-abs-simd ((r f64-vec) (a f64-vec) (off i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) buf
+      (let* ((k (fx+ off j)) (d (f64- (f64-vec-ref r k) (f64-vec-ref a k))) (nd (f64- 0.0 d)))
+        (diff-abs-simd r a off (fx+ j 1) tc (f64-vec-set buf j (if (f64> d nd) d nd))))))
 
-  ;; Canonical Family-5 SIMD min reduction over (ref[i] - approx[i]) for 8-wide AVX-512 max|ref-approx|.
-  (def- diff-min-simd ((r f64-vec) (a f64-vec) (i i64) (n i64) (mn f64)) -> f64
-    (if (fx>= i n) mn
-      (let ((d (f64- (f64-vec-ref r i) (f64-vec-ref a i)))) (diff-min-simd r a (fx+ i 1) n (if (f64< d mn) d mn)))))
+  ;; L1D-chunked 8-wide AVX-512 max|r - a| storing result at buf[767] so eval-metrics-chunks reuses buf (0 extra alloc!).
+  (def- diff-max-chunks ((r f64-vec) (a f64-vec) (i i64) (n i64) (mx f64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set buf 767 mx)
+      (let* ((rem (fx- n i)) (tc (if (fx> rem 760) 760 rem))
+             ((b1 !f64-vec) (diff-abs-simd r a i 0 tc buf))
+             (nmx (row-max-simd b1 0 tc mx)))
+        (diff-max-chunks r a (fx+ i tc) n nmx b1))))
 
   ;; Clamps a cosine similarity scalar into [-1.0, 1.0].
-  (def- clamp-cos ((c f64)) -> f64
-    (cond ((f64> c 1.0) 1.0) ((f64< c -1.0) -1.0) (t c)))
+  (def- clamp-cos ((c f64)) -> f64 (cond ((f64> c 1.0) 1.0) ((f64< c -1.0) -1.0) (t c)))
 
   ;; Finalizes QuantMetrics from accumulated normalized sums.
   (def- finish-metrics ((n i64) (max-ref f64) (max-app f64) (max-err f64)
@@ -1541,19 +1546,12 @@
              ((s1 !f64-vec) (metrics-acc-chunk b2 0 tc (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4) st)))
         (eval-metrics-chunks ref approx (fx+ i tc) n mr ma me b2 s1))))
 
-  ;; Entry for positive-maxima metrics using L1D-chunked 8-wide AVX-512 vdivpd (0-ULP exact).
-  (def- eval-metrics-fast ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
-                           (sp f64) (ap f64) (dt f64) (ep f64) (ea f64)) -> QuantMetrics
-    (let (((st !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 5 0.0) 0 sp) 1 ap) 2 dt) 3 ep) 4 ea)))
-      (eval-metrics-chunks ref approx i n mr ma me (f64-vec-make 768 0.0) st)))
-
   ;; Accumulates independently normalized signal, approx, and error norms when any maximum is zero.
   (def- eval-metrics-loop ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
                            (sp f64) (ap f64) (dt f64) (ep f64) (ea f64)) -> QuantMetrics
     (if (fx>= i n) (finish-metrics n mr ma me sp ap dt ep ea)
       (let* ((rv (f64-vec-ref ref i)) (av (f64-vec-ref approx i))
-             (rs (if (f64= mr 0.0) 0.0 (f64/ rv mr)))
-             (as (if (f64= ma 0.0) 0.0 (f64/ av ma)))
+             (rs (if (f64= mr 0.0) 0.0 (f64/ rv mr))) (as (if (f64= ma 0.0) 0.0 (f64/ av ma)))
              (es (if (f64= me 0.0) 0.0 (f64/ (num/f64-abs (f64- rv av)) me))))
         (eval-metrics-loop ref approx (fx+ i 1) n mr ma me
           (f64+ sp (f64* rs rs)) (f64+ ap (f64* as as)) (f64+ dt (f64* rs as)) (f64+ ep (f64* es es)) (f64+ ea es)))))
@@ -1567,41 +1565,34 @@
          (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
         (t
          (let* ((mr (row-amax ref 0 0 nr 0.0)) (ma (row-amax approx 0 0 nr 0.0))
-                (dhi (diff-max-simd ref approx 0 nr 0.0)) (dlo (f64- 0.0 (diff-min-simd ref approx 0 nr 0.0)))
-                (me (if (f64> dhi dlo) dhi dlo)))
+                ((mbuf !f64-vec) (diff-max-chunks ref approx 0 nr 0.0 (f64-vec-make 768 0.0)))
+                (me (f64-vec-ref mbuf 767)))
            (cond
              ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
              ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
              ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0))
-              (cons 'ok (eval-metrics-fast ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))
+              (cons 'ok (eval-metrics-chunks ref approx 0 nr mr ma me mbuf (f64-vec-make 5 0.0))))
              (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
 
   ;; Signed int8 <-> two's-complement u8-vec packing for FFI interop
 
   ;; Packs signed int8 elements qv[i..n) into two's-complement bytes in out.
   (def- pack-i8-loop ((qv i64-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (pack-i8-loop qv (fx+ i 1) n (u8-vec-set out i (fxand (i64-vec-ref qv i) 255)))))
+    (if (fx>= i n) out (pack-i8-loop qv (fx+ i 1) n (u8-vec-set out i (fxand (i64-vec-ref qv i) 255)))))
 
   ;; Packs a signed int8 i64-vec (values in [-128, 127]) into a two's-complement u8-vec.
   (def pack-i8-to-u8-vec ((qv i64-vec)) -> (pair sym any)
     (let ((n (i64-vec-len qv)))
       (if (not (all-i64-in-range-p qv 0 n -128 127))
         (cons 'err "pack-i8-to-u8-vec: element out of signed int8 range [-128, 127]")
-        (let (((out !u8-vec) (u8-vec-make n 0)))
-          (cons 'ok (pack-i8-loop qv 0 n out))))))
+        (cons 'ok (pack-i8-loop qv 0 n (u8-vec-make n 0))))))
 
   ;; Unpacks two's-complement bytes uv[i..n) into signed int8 values in [-128, 127].
   (def- unpack-u8-loop ((uv u8-vec) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= i n)
-      out
-      (let* ((b (u8-vec-ref uv i))
-             (s (if (fx>= b 128) (fx- b 256) b)))
-        (unpack-u8-loop uv (fx+ i 1) n (i64-vec-set out i s)))))
+    (if (fx>= i n) out
+      (let ((b (u8-vec-ref uv i)))
+        (unpack-u8-loop uv (fx+ i 1) n (i64-vec-set out i (if (fx>= b 128) (fx- b 256) b))))))
 
   ;; Unpacks a two's-complement u8-vec back into a signed int8 i64-vec in [-128, 127].
   (def unpack-u8-vec-to-i8 ((uv u8-vec)) -> i64-vec
-    (let* ((n (u8-vec-len uv))
-           ((out !i64-vec) (i64-vec-make n 0)))
-      (unpack-u8-loop uv 0 n out))))
+    (let ((n (u8-vec-len uv))) (unpack-u8-loop uv 0 n (i64-vec-make n 0)))))
