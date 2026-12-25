@@ -57,7 +57,7 @@
        "  const names = functionNames(section);\n"
        "  const expected = +status === 74 ? 'crypto_field25519/x25519-base-raw' : (+status === 75 ? 'rt_b_sha256' : 'webauth/jwt-verify-hs256-opts');\n"
        "  assert(names.includes(expected), `missing ${expected}`);\n"
-       "  const banned = ['crypto_mlkem', 'crypto_mldsa',\n"
+       "  const banned = ['crypto_mlkem', 'crypto_mldsa', 'crypto_slhdsa', 'argon2', 'bech32',\n"
        "                  'crypto_hpke/', 'x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'];\n"
        "  if (+status === 76) banned.push('ed25519', 'sha512', 'crypto_scalar25519', 'crypto_field25519', 'crypto_p256', 'rt_w1d_ecc');\n"
        "  for (const prefix of banned)\n"
@@ -131,8 +131,8 @@
 
 ;; Validate the transcript and report process-inclusive SHA-256 throughput separately.
 (def- run ((label str) (prefix (list str)) (driver str) (bench str)) -> i64 (!io !exec)
-  (run-case label prefix driver 72)
-  (print (cat "[PASS] " label ": matched 13 SHA-256 digests and 23 transcript pins"))
+  (let ((t-ms (run-case label prefix driver 72)))
+    (print (cat "[PASS] " label ": matched 13 SHA-256 digests and 26 transcript pins in " (str t-ms) " ms")))
   (let* ((elapsed (run-case (cat label ": SHA-256 throughput") prefix bench 73))
          (ms (if (< elapsed 1) 1 elapsed)))
     (print (cat "[TIME] " label ": 64.125 MiB in " (str ms) " ms (" (str (/ 64125 ms)) " MiB/s, including startup)")))
@@ -153,6 +153,13 @@
   (!io !fs !fs-ro !exec)
   (let* ((full (compile target driver (sh/path-join dir (cat target ".wasm"))))
          (perf (compile target bench (sh/path-join dir (cat target "-bench.wasm"))))
+         (full-sz (sh/file-size full))
+         (full-limit 1572864)
+         (_ (cond
+              ((null full-sz) (error (cat "cannot stat Wasm output: " full)))
+              ((> full-sz full-limit)
+               (error (cat target " full_crypto_driver: " (str full-sz) " B exceeds " (str full-limit) " B")))
+              (t (print (cat "[PASS] " target " full_crypto_driver: " (str full-sz) " B (budget " (str full-limit) " B)")))))
          (field (minimal dir target "field25519"
                   (cat "(import crypto_field25519 :as f)\n(export xa-cli-main)\n"
                        "(def xa-cli-main () -> i64 (let ((p (f/x25519-base-raw \"0123456789abcdef0123456789abcdef\")))"

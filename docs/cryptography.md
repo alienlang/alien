@@ -361,8 +361,9 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
   [`tests/crypto/zc_runtime_test.aln`](../tests/crypto/zc_runtime_test.aln) (`nm` dead-stripping proof of
   zero `rt_zc_*` / `rt_aead_*` symbols in x86-64 and AArch64 hello-world ELFs), AArch64 SIMD parity
   ([`a64_simd_crypto_test.aln`](../tests/crypto/a64_simd_crypto_test.aln)), Wasm32 parity
-  ([`wasm32_crypto_test.aln`](../tests/crypto/wasm32_crypto_test.aln), 23 transcript pins + HS256
-  tree-shaking budget), Wycheproof/ACVP-style suites, and `dudect` timing harnesses.
+  ([`wasm32_crypto_test.aln`](../tests/crypto/wasm32_crypto_test.aln), 26 transcript pins incl.
+  SLH-DSA-SHA2-128s, Argon2id/Argon2i with PHC, Bech32/Bech32m, and X.509 CRL + minimal probe and
+  full-driver tree-shaking budgets), Wycheproof/ACVP-style suites, and `dudect` timing harnesses.
 
 ---
 
@@ -682,7 +683,8 @@ build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_t
   `quic_1rtt_zc_test.aln` (zero-allocation RFC 9001 A.2/A.3/A.5, `--gc-stats` 0-byte allocation proof,
   AArch64, `/proc/self/mem` zeroing, and OpenSSL parity), `tls_sansio_openssl_test.aln` (7/7 live OpenSSL
   `libssl` interop), `hw_aead_v2_driver.aln`, `a64_simd_crypto_test.aln`, `pqc_x509_ssh_test.aln`,
-  `wasm32_crypto_test.aln` (23 transcript pins + HS256 tree-shaking budget),
+  `wasm32_crypto_test.aln` (26 transcript pins incl. SLH-DSA-SHA2-128s, Argon2id/Argon2i with PHC,
+  Bech32/Bech32m, and X.509 CRL + minimal probe and full-driver tree-shaking budgets),
   [`user_ct_ergonomics_test.aln`](../tests/crypto/constant_time/user_ct_ergonomics_test.aln), and
   `crypto_safe_static_test.aln`.
 - **4. `dudect` Positive Control:** Runs [`tests/crypto/constant_time/ct_dudect_harness.aln`](../tests/crypto/constant_time/ct_dudect_harness.aln) and gates on non-CT control detection.
