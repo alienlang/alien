@@ -202,36 +202,47 @@
                  ((null cs) (box-ink-work rst stk vy0 vy1 acc1))
                  ((null rst) (box-ink-work cs stk vy0 vy1 acc1))
                  (t (box-ink-work cs (cons rst stk) vy0 vy1 acc1)))))))))
-  ;; Fast zero-alloc check whether any unclipped box in `cur`/`stk` has top edge `ry - bw < vy1` (defers clip-flag check on offscreen 1-child leaves).
+  ;; Fast zero-alloc check whether any unclipped box in `cur`/`stk` has top edge `ry - bw < vy1` (ptr-eq skip on shared leaf rect/style!).
   (def- box-has-above? ((cur (list lay/LayoutBox)) (stk (list (list lay/LayoutBox))) (vy1 i64)) -> bool
     (if (null cur) (if (null stk) nil (box-has-above? (car stk) (cdr stk) vy1))
-      (let* ((bx (car cur)) (rst (cdr cur)) (st (lay/layoutbox-style bx))
-             (ry (lay/rectq4-y (lay/layoutbox-rect bx))) (bw (ast/computedstyle-border-w-q4 st)))
+      (let* ((bx (car cur)) (rst (cdr cur)) (r (lay/layoutbox-rect bx)) (st (lay/layoutbox-style bx))
+             (ry (lay/rectq4-y r)) (bw (ast/computedstyle-border-w-q4 st)))
         (if (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1) t
           (let ((raw-cs (lay/layoutbox-children bx)))
             (cond
               ((null raw-cs) (box-has-above? rst stk vy1))
               ((and (null (cdr raw-cs)) (null (lay/layoutbox-children (car raw-cs))))
-               (let* ((c0 (car raw-cs)) (cy (lay/rectq4-y (lay/layoutbox-rect c0)))
-                      (cst (lay/layoutbox-style c0))
-                      (cbw (if (eq cst st) bw (ast/computedstyle-border-w-q4 cst))))
-                 (if (and (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1)
-                          (not (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL)))
-                          (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))
-                   t (box-has-above? rst stk vy1))))
+               (let* ((c0 (car raw-cs)) (cr (lay/layoutbox-rect c0)) (cst (lay/layoutbox-style c0)))
+                 (if (and (eq cr r) (eq cst st))
+                   (box-has-above? rst stk vy1)
+                   (let ((cy (lay/rectq4-y cr)) (cbw (if (eq cst st) bw (ast/computedstyle-border-w-q4 cst))))
+                     (if (and (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1)
+                              (not (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL)))
+                              (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))
+                       t (box-has-above? rst stk vy1))))))
               ((or (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL))
                    (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
                (box-has-above? rst stk vy1))
               ((null rst) (box-has-above? raw-cs stk vy1))
               (t (box-has-above? raw-cs (cons rst stk) vy1))))))))
-  ;; True iff LayoutBox `cb` or any unclipped descendant intersects vertical viewport `[vy0, vy1)` (O(1) zero-alloc on hit/leaf).
+  ;; True iff LayoutBox `cb` or any unclipped descendant intersects vertical viewport `[vy0, vy1)` (inlined fast visible/below check!).
   (def- box-visible? ((cb lay/LayoutBox) (vy0 i64) (vy1 i64)) -> bool
-    (let ((m0 (box-self-ink cb vy0 vy1 0)))
-      (if (fx= m0 3) t
-        (let* ((st (lay/layoutbox-style cb)) (k (lay/layoutbox-kind cb))
-               (cs (if (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-                     nil (lay/layoutbox-children cb))))
-          (cond ((null cs) nil) ((fx= m0 2) (box-has-above? cs nil vy1)) (t (fx= (box-ink-work cs nil vy0 vy1 m0) 3)))))))
+    (let* ((r (lay/layoutbox-rect cb)) (st (lay/layoutbox-style cb)) (bw (ast/computedstyle-border-w-q4 st))
+           (ry (lay/rectq4-y r)) (rh (lay/rectq4-h r))
+           (top-ok (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1))
+           (bot-fast (and (fx> ry vy0) (fx< vy0 536870911) (fx>= rh 0) (fx>= bw 0))))
+      (cond
+        ((and top-ok bot-fast) t)
+        ((and (not top-ok) bot-fast)
+         (let ((k (lay/layoutbox-kind cb)))
+           (if (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
+             nil (let ((cs (lay/layoutbox-children cb))) (if (null cs) nil (box-has-above? cs nil vy1))))))
+        (t (let ((m0 (box-self-ink cb vy0 vy1 0)))
+             (if (fx= m0 3) t
+               (let* ((k (lay/layoutbox-kind cb))
+                      (cs (if (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
+                            nil (lay/layoutbox-children cb))))
+                 (cond ((null cs) nil) ((fx= m0 2) (box-has-above? cs nil vy1)) (t (fx= (box-ink-work cs nil vy0 vy1 m0) 3))))))))))
   ;; Collect visible children in reverse order, skipping subtrees whose exact unclipped ink bounds miss `[vy0, vy1)`.
   (def- collect-visible-rev ((cs (list lay/LayoutBox)) (vy0 i64) (vy1 i64) (rev (list lay/LayoutBox))) -> (list lay/LayoutBox)
     (if (null cs) rev (let ((cb (car cs))) (collect-visible-rev (cdr cs) vy0 vy1

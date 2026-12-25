@@ -706,17 +706,18 @@
                (m/walk-edge-safe-rows! delta stride sy0 bx0 bx1 (f64 bx0) (f64 bx1)
                                        ax0 ay0 bx0p by0p ay by dir y0 y1))))))))
 
-  ;; Accumulates all edges intersecting strip [fsy0, fsy1) via branchless minsd/maxsd strip cull & direct base (+4).
-  (def- accum-edges-strip! ((delta !f64-vec) (edata f64-vec) (base i64) (end i64) (stride i64)
-                            (syp i64) (bxp i64) (fsy0 f64) (fsy1 f64)) -> !f64-vec
+  ;; Zero-TLS 6-GPR strip edge accumulator (`ssy = (stride<<32)|(sy1<<16)|sy0`; keeps accum-one-edge! inlined, zero TLS spills!).
+  (def- accum-edges-strip! ((delta !f64-vec) (edata f64-vec) (base i64) (end i64)
+                            (ssy i64) (bxp i64) (fsy0 f64) (fsy1 f64)) -> !f64-vec
     (if (fx>= base end) delta
       (let* ((y0 (f64-vec-ref edata (fx+ base 1))) (y1 (f64-vec-ref edata (fx+ base 3)))
              (ay (if (f64< y0 y1) y0 y1)) (by (if (f64> y0 y1) y0 y1))
              ((delta !f64-vec)
               (if (and (f64> by fsy0) (f64< ay fsy1) (f64> by ay))
-                (accum-one-edge! delta stride syp bxp edata base (f64> y1 y0) ay by fsy0 fsy1)
+                (let ((sy0 (fxand ssy 65535)) (sy1 (fxand (fxshr ssy 16) 65535)))
+                  (accum-one-edge! delta (fxshr ssy 32) (fxor sy0 (fxshl sy1 28)) bxp edata base (f64> y1 y0) ay by fsy0 fsy1))
                 delta)))
-        (accum-edges-strip! delta edata (fx+ base 4) end stride syp bxp fsy0 fsy1))))
+        (accum-edges-strip! delta edata (fx+ base 4) end ssy bxp fsy0 fsy1))))
 
   ;; Zeros v[i .. n) in place so one delta buffer is reused across all strips (#505 BCE + AVX-512 zmm).
   (def- zero-f64! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -733,30 +734,28 @@
       ((not (f64= (f64-vec-ref delta di) z)) di)
       (t (find-nz-1 delta (fx+ di 1) end z))))
 
-  ;; AVX2/NEON/SIMD128 bitmask of non-zero lanes i in [0, cnt) (cnt <= 56) in delta[base+i] (exact +-0.0 and NaN).
-  (def- find-nz-mask ((delta &f64-vec) (base i64) (i i64) (cnt i64) (z f64) (acc i64)) -> i64
+  ;; AVX2/NEON/SIMD128 bitmask of zero lanes i in [0, cnt) (cnt <= 56) in delta[base+i] (eliminates per-iter vcmpeqpd+vpxor!).
+  (def- find-eq-mask ((delta &f64-vec) (base i64) (i i64) (cnt i64) (z f64) (acc i64)) -> i64
     (if (fx>= i cnt) acc
-      (find-nz-mask delta base (fx+ i 1) cnt z
-        (if (not (f64= (f64-vec-ref delta (fx+ base i)) z)) (fxor acc (fxshl 1 i)) acc))))
+      (find-eq-mask delta base (fx+ i 1) cnt z
+        (if (f64= (f64-vec-ref delta (fx+ base i)) z) (fxor acc (fxshl 1 i)) acc))))
 
-  ;; Vectorized 56-cell chunk scanner returning exact first non-zero index via O(1) i64-ctz (zero spills).
+  ;; Vectorized 56-cell chunk scanner returning exact first non-zero index via single mask invert + O(1) i64-ctz.
   (def- find-nz-simd ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
-    (if (fx>= di end)
-      end
-      (let* ((rem (fx- end di))
-             (cnt (if (fx< rem 56) rem 56))
-             (m (find-nz-mask delta di 0 cnt z 0)))
-        (if (fx= m 0)
-          (find-nz-simd delta (fx+ di cnt) end z)
-          (fx+ di (i64-ctz m))))))
+    (if (fx>= di end) end
+      (let* ((rem (fx- end di)) (cnt (if (fx< rem 56) rem 56))
+             (m (fxxor (fx- (fxshl 1 cnt) 1) (find-eq-mask delta di 0 cnt z 0))))
+        (if (fx= m 0) (find-nz-simd delta (fx+ di cnt) end z) (fx+ di (i64-ctz m))))))
 
-  ;; Dispatches delta[di .. end) non-zero scan to AVX2 bitmask (>= 16 cells) or compact scalar tail.
+  ;; Dispatches delta[di .. end) non-zero scan to AVX2 bitmask (>= 18 cells) after 2-cell inline check.
   (def- find-nz-delta ((delta &f64-vec) (di i64) (end i64) (z f64)) -> i64
     (cond
       ((fx>= di end) end)
       ((not (f64= (f64-vec-ref delta di) z)) di)
-      ((fx>= (fx- end di) 17) (find-nz-simd delta (fx+ di 1) end z))
-      (t (find-nz-1 delta (fx+ di 1) end z))))
+      ((fx>= (fx+ di 1) end) end)
+      ((not (f64= (f64-vec-ref delta (fx+ di 1)) z)) (fx+ di 1))
+      ((fx>= (fx- end di) 18) (find-nz-simd delta (fx+ di 2) end z))
+      (t (find-nz-1 delta (fx+ di 2) end z))))
 
   ;; Non-inlined active local column interval packed as rlo | (rhi << 28) in [0, bw] from delta[row-off - 2 .. row-off - 1];
   ;; self-recursive once-guard prevents 7x inlining across solid/linear/radial sweeps (-1.6 KiB Wasm32, called once/row).
@@ -1869,6 +1868,21 @@
           (split-wide-ops (cdr ops) w h (split-wide-op-x op cx0 cx1 cy0 cy1 acc))
           (split-wide-ops (cdr ops) w h (cons op acc))))))
 
+  ;; PWF-hoisted cfg writer (cfg at param 0 -> single ownership probe instead of 6x rt_x64_wr_slow in fill-ops-loop!).
+  (def- set-cfg! ((cfg !i64-vec) (bx0 i64) (bw i64) (stride i64) (w i64) (sy0 i64) (rh i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set cfg 0 bx0) 1 bw) 2 stride) 3 w) 4 sy0) 5 rh))
+
+  ;; Fallback strip accumulator for extreme coordinates >= 65536.
+  (def- accum-edges-wide! ((delta !f64-vec) (edata f64-vec) (base i64) (end i64) (stride i64)
+                           (syp i64) (bxp i64) (fsy0 f64) (fsy1 f64)) -> !f64-vec
+    (if (fx>= base end) delta
+      (let* ((y0 (f64-vec-ref edata (fx+ base 1))) (y1 (f64-vec-ref edata (fx+ base 3)))
+             (ay (if (f64< y0 y1) y0 y1)) (by (if (f64> y0 y1) y0 y1))
+             ((delta !f64-vec)
+              (if (and (f64> by fsy0) (f64< ay fsy1) (f64> by ay))
+                (accum-one-edge! delta stride syp bxp edata base (f64> y1 y0) ay by fsy0 fsy1) delta)))
+        (accum-edges-wide! delta edata (fx+ base 4) end stride syp bxp fsy0 fsy1))))
+
   ;; Prepares and accumulates edges for strip [sy0, sy1) into delta, growing or zeroing delta as needed.
   (def- prep-strip-delta! ((delta !f64-vec) (need-zero bool) (edata f64-vec) (ecnt i64)
                            (bx0 i64) (bx1 i64) (stride i64) (sy0 i64) (sy1 i64)) -> !f64-vec
@@ -1876,8 +1890,11 @@
            (fresh (fx< (f64-vec-len delta) need))
            ((delta !f64-vec) (if fresh (f64-vec-make need 0.0) delta))
            ((delta !f64-vec) (if (and need-zero (not fresh)) (zero-f64! delta 0 need) delta)))
-      (accum-edges-strip! delta edata 5 (fx+ 5 (fxshl ecnt 2)) stride (fxor sy0 (fxshl sy1 28))
-                          (fxor bx0 (fxshl bx1 28)) (f64 sy0) (f64 sy1))))
+      (if (and (fx>= sy0 0) (fx< sy1 65536) (fx< stride 134217728))
+        (accum-edges-strip! delta edata 5 (fx+ 5 (fxshl ecnt 2)) (fxor (fxshl stride 32) (fxor (fxshl sy1 16) sy0))
+                            (fxor bx0 (fxshl bx1 28)) (f64 sy0) (f64 sy1))
+        (accum-edges-wide! delta edata 5 (fx+ 5 (fxshl ecnt 2)) stride (fxor sy0 (fxshl sy1 28))
+                           (fxor bx0 (fxshl bx1 28)) (f64 sy0) (f64 sy1)))))
 
   ;; Strictly self-tail-recursive strip+op engine: O(1) stack on Wasm32 --wasm-no-tail-call with reused delta, cfg & iota.
   (def- fill-ops-loop! ((ops (list FillOp)) (work OpWork) (sy0 i64) (need-zero bool)
@@ -1897,8 +1914,7 @@
                 (sy1 (if (fx< (fx+ sy0 sh) by1) (fx+ sy0 sh) by1))
                 (rh (fx- sy1 sy0))
                 ((delta !f64-vec) (prep-strip-delta! delta need-zero edata ecnt bx0 bx1 stride sy0 sy1))
-                ((c1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set cfg 0 bx0) 1 bw) 2 stride) 3 w))
-                ((c2 !i64-vec) (i64-vec-set (i64-vec-set c1 4 sy0) 5 rh))
+                ((c2 !i64-vec) (set-cfg! cfg bx0 bw stride w sy0 rh))
                 ((px !i32-vec) (sweep-strip-solid! px c2 delta stride w bx0 bw sy0 rh eo ecnt
                                                    sa cpack opw fsa dst-opq)))
            (fill-ops-loop! ops work sy1 t px delta c2 iota w h dst-opq))))

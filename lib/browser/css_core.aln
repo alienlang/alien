@@ -256,13 +256,23 @@
   (def css-strip-comments-ws ((s str)) -> str (css-strip-comments s))
   ;; Find first index of byte ch in [i, n), using native bytes-find-byte when n reaches end of s.
   (def- find-b ((s str) (i i64) (n i64) (ch i64)) -> i64 (cond ((fx>= i n) -1) ((fx<= (len s) n) (bytes-find-byte s i ch)) (t (_cu/find-char s i n ch))))
-  ;; Local 4-byte SWAR uppercase ASCII [A..Z] scan (zero cross-module `cu-b` calls).
+  ;; Local 32-byte + 8-byte unboxed-u64 SWAR uppercase ASCII [A..Z] scan (4x fewer iters, zero cross-module calls).
   (def- has-upper-go? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx<= (fx+ i 4) n)
-           (let* ((w (bytes-u32-at s i)) (wh (fxor w 2155905152)) (lo (fx- wh 1094795585)) (hi (fx- wh 1532713819)))
-             (if (not (fx= (fxand (fxand (fxxor w -1) (fxand lo (fxxor hi -1))) 2155905152) 0)) t (has-upper-go? s (fx+ i 4) n))))
-          ((fx>= i n) nil)
-          (t (let ((b (byte s i))) (if (and (fx>= b 65) (fx<= b 90)) t (has-upper-go? s (fx+ i 1) n))))))
+    (let* ((ones 72340172838076673) (hi80 (u64-shl ones 7)) (c65 (u64* ones 65)) (c91 (u64* ones 91)))
+      (cond ((fx<= (fx+ i 32) n)
+             (let* ((w0 (bytes-u64-at s i)) (w1 (bytes-u64-at s (fx+ i 8)))
+                    (w2 (bytes-u64-at s (fx+ i 16))) (w3 (bytes-u64-at s (fx+ i 24)))
+                    (h0 (u64-or w0 hi80)) (h1 (u64-or w1 hi80)) (h2 (u64-or w2 hi80)) (h3 (u64-or w3 hi80))
+                    (m0 (u64-and (u64-not w0) (u64-and (u64- h0 c65) (u64-not (u64- h0 c91)))))
+                    (m1 (u64-and (u64-not w1) (u64-and (u64- h1 c65) (u64-not (u64- h1 c91)))))
+                    (m2 (u64-and (u64-not w2) (u64-and (u64- h2 c65) (u64-not (u64- h2 c91)))))
+                    (m3 (u64-and (u64-not w3) (u64-and (u64- h3 c65) (u64-not (u64- h3 c91))))))
+               (if (not (u64= (u64-and (u64-or (u64-or m0 m1) (u64-or m2 m3)) hi80) 0)) t (has-upper-go? s (fx+ i 32) n))))
+            ((fx<= (fx+ i 8) n)
+             (let* ((w (bytes-u64-at s i)) (wh (u64-or w hi80)))
+               (if (not (u64= (u64-and (u64-and (u64-not w) (u64-and (u64- wh c65) (u64-not (u64- wh c91)))) hi80) 0)) t (has-upper-go? s (fx+ i 8) n))))
+            ((fx>= i n) nil)
+            (t (let ((b (byte s i))) (if (and (fx>= b 65) (fx<= b 90)) t (has-upper-go? s (fx+ i 1) n)))))))
   ;; Lowercase ASCII `s` (zero-alloc fast path when already lowercase).
   (def css-fast-lo ((s str)) -> str (if (has-upper-go? s 0 (len s)) (bytes-ascii-downcase s) s))
   ;; Saturating specificity addition on packed `a * 10^12 + b * 10^6 + c` triples (each component clamped to `[0, 999999]`).
@@ -378,7 +388,6 @@
   ;; Static 128B printable-ASCII LUT for `decl-seg-fast`: '0'(48)=plain, '1'=;, '2'=!/<, '4'="/', '8'=(/[/\{, '@'=)/]/\} (KB-LUT-BCE!).
   (def- decl-lut () -> str "00000000000000000000000000000000024000048@000000000000000001200000000000000000000000000000080@0000000000000000000000000000080@00")
   ;; Fast top-level `;` segment scanner for escape-free, `url(`-free strings: 4-byte 128B-LUT unrolled scan returns `(values seg-e clean?)`.
-  ;; `clean?=t` guarantees zero `!`, `"`, `'`, `(`, `)`, `<`, `[`, `]`, `{`, `}` bytes inside `[i, seg-e)`.
   (def- decl-seg-fast ((s str) (i i64) (end i64) (depth i64) (clean? bool)) -> (values i64 bool)
     (let ((lut (decl-lut)))
       (cond
@@ -474,35 +483,40 @@
   ;; Append `(prop, val, imp)` to `decls`, pre-folding context-free `z-index` math through bounded memo `zm`, returning `(decls1 . zm1)`.
   (def css-add-decl-m ((prop str) (val str) (imp bool) (decls (list CssDecl)) (zm (map str i64))) -> (pair (list CssDecl) (map str i64))
     (bind (ds1 z1) (add-decl-go val prop decls imp zm) (cons ds1 z1)))
-  ;; Fast cold declaration splitter without URL extraction, threading bounded `z-index` memo `zm` (`rem < 0`: unlimited `;` segments; `rem >= 0`: cap at `rem` raw `;` segments; `no-ub?` enables fast escape/url-free scan).
-  (def- parse-decls-fast-go ((end i64) (s str) (i i64) (rem i64) (no-ub? bool) (zm (map str i64)) (decls (list CssDecl))) -> (values (list CssDecl) (map str i64))
+  ;; Fast cold declaration splitter (`fl`: bit 0 = `no-ub?`, bit 1 = `all-lo?`; skips per-decl `has-upper-go?` when stylesheet is all-lowercase!).
+  (def- parse-decls-fast-go ((end i64) (s str) (i i64) (rem i64) (fl i64) (zm (map str i64)) (decls (list CssDecl))) -> (values (list CssDecl) (map str i64))
     (if (or (fx>= i end) (fx= rem 0))
       (values (lim/lim-rv decls) zm)
-      (bind (seg-e clean?)
-        (if no-ub? (decl-seg-fast s i end 0 t) (values (decl-seg-end s i end 59 0 nil) nil))
-        (let* ((a (css-trim-l s i seg-e))
-               (b (css-trim-r s seg-e a))
-               (col
-                 (cond
-                   ((or (fx>= a b) (fx= (byte s a) 64)) -1)
-                   (no-ub? (find-b s a b 58))
-                   (t (find-decl-colon s a b)))))
-          (bind (ds1 z1)
-            (if (fx<= col a) (values decls zm)
-              (let* ((pe (if no-ub? (css-trim-r s col a) (prop-end s a col)))
-                     (raw-p (sub s a pe))
-                     (prop (if no-ub?
-                             (if (and (fx>= (fx- pe a) 2) (fx= (byte s a) 45) (fx= (byte s (fx+ a 1)) 45))
-                               raw-p (css-fast-lo raw-p))
-                             (norm-prop-name s a pe)))
-                     (va (css-trim-l s (fx+ col 1) b))
-                     (ie (if clean? -1 (strip-imp-end va s b))) (imp (fx>= ie 0)) (ve (if imp ie b)))
-                (if (or (fx= (len prop) 0) (and (not clean?) (not (w17/v17-delims-ok? s va ve t)))) (values decls zm)
-                  (add-decl-go (if (fx>= va ve) "" (sub s va ve)) prop decls imp zm))))
-            (parse-decls-fast-go end s (if (fx< seg-e end) (fx+ seg-e 1) end) (if (fx> rem 0) (fx- rem 1) rem) no-ub? z1 ds1))))))
-  ;; Entry wrapper while computing `no-ub?` once when not already known.
+      (let ((no-ub? (not (fx= (fxand fl 1) 0))) (all-lo? (not (fx= (fxand fl 2) 0))))
+        (bind (seg-e clean?)
+          (if no-ub? (decl-seg-fast s i end 0 t) (values (decl-seg-end s i end 59 0 nil) nil))
+          (let* ((a (css-trim-l s i seg-e)) (b (css-trim-r s seg-e a))
+                 (col (cond ((or (fx>= a b) (fx= (byte s a) 64)) -1)
+                            (no-ub? (find-b s a b 58))
+                            (t (find-decl-colon s a b)))))
+            (bind (ds1 z1)
+              (if (fx<= col a) (values decls zm)
+                (let* ((pe (if no-ub? (css-trim-r s col a) (prop-end s a col))) (raw-p (sub s a pe))
+                       (prop (cond ((and no-ub? all-lo?) raw-p)
+                                   (no-ub? (if (and (fx>= (fx- pe a) 2) (fx= (byte s a) 45) (fx= (byte s (fx+ a 1)) 45))
+                                             raw-p (css-fast-lo raw-p)))
+                                   (t (norm-prop-name s a pe))))
+                       (va (css-trim-l s (fx+ col 1) b))
+                       (ie (if clean? -1 (strip-imp-end va s b))) (imp (fx>= ie 0)) (ve (if imp ie b)))
+                  (cond
+                    ((or (fx= (len prop) 0) (and (not clean?) (not (w17/v17-delims-ok? s va ve t)))) (values decls zm))
+                    ((and no-ub? clean? (fx<= (fx- ve va) 64))
+                     (let* ((v (if (fx>= va ve) "" (sub s va ve))) (vn (fx- ve va))
+                            (kw (if (and (fx>= vn 5) (fx<= vn 12)
+                                         (let ((b0 (fxor (byte v 0) 32))) (or (fx= b0 105) (fx= b0 117) (fx= b0 114))))
+                                  (c4/c4-tab-k "|initial=1|inherit=2|unset=3|revert-layer=4|revert=5|" (if all-lo? v (css-fast-lo v)) 0) 0))
+                            (fl1 (cond ((fx= kw 4) 32) ((fx= kw 5) 64) ((fx> kw 0) (fxshl kw 2)) (t 0))))
+                       (values (cons (make-cssdecldata prop v fl1) decls) zm)))
+                    (t (add-decl-go (if (fx>= va ve) "" (sub s va ve)) prop decls imp zm)))))
+              (parse-decls-fast-go end s (if (fx< seg-e end) (fx+ seg-e 1) end) (if (fx> rem 0) (fx- rem 1) rem) fl z1 ds1)))))))
+  ;; Entry wrapper computing `no-ub?` and `all-lo?` once when not already hoisted by stylesheet parser.
   (def- parse-decls-fast ((end i64) (s str) (i i64) (rem i64) (zm (map str i64)) (decls (list CssDecl))) -> (values (list CssDecl) (map str i64))
-    (parse-decls-fast-go end s i rem (no-url-bsl? s) zm decls))
+    (parse-decls-fast-go end s i rem (fxor (if (no-url-bsl? s) 1 0) (if (has-upper-go? s i end) 0 2)) zm decls))
   ;; Fast cold declaration parser threading caller's bounded `z-index` memo `zm` (comments stripped when `/` present, no URL list extraction).
   (def css-parse-decls-fast-m ((raw str) (zm (map str i64))) -> (pair (list CssDecl) (map str i64))
     (let ((clean (if (fx>= (bytes-find-byte raw 0 47) 0) (css-strip-comments raw) raw)))
@@ -748,15 +762,16 @@
         (cond ((fx= (len sl) 0) (all-pseudo-sels? seen? (lim/lim-tl sels)))
               ((fx< (bytes-find-byte sl 0 58) 0) nil)
               ((fx= (sel-scan (len sl) sl 0 0 0 t) 1) (all-pseudo-sels? t (lim/lim-tl sels))) (t nil)))))
-  ;; Rules of one (possibly nested) ruleset body `s[a, b)` under selectors `sels`, threading bounded `z-index` memo in `acc` (`md = (mx<<5)|(no-ub<<4)|depth`).
+  ;; Rules of one (possibly nested) ruleset body `s[a, b)` under selectors `sels`, threading bounded `z-index` memo in `acc` (`md = (mx<<6)|(all-lo<<5)|(no-ub<<4)|depth`).
   (def- nest-rule ((s str) (a i64) (b i64) (sels (list str)) (efl i64) (md i64) (acc SheetAcc)) -> SheetAcc
-    (let* ((mx (fxshr md 5))
+    (let* ((mx (fxshr md 6))
            (po? (all-pseudo-sels? nil sels))
            (srem (if po? (mi-g " __ps" (sheetacc-zm acc) -1) -1))
            (nested (and (fx< (fxand md 15) 8) (fx>= (find-b s a b 123) 0)))
            (ds-s (if nested (nest-decl-text (strbuf-new (fx- b a)) s a b) s))
-           (ds-a (if nested 0 a)) (ds-b (if nested (len ds-s) b)))
-      (bind (ds zm1) (parse-decls-fast-go ds-b ds-s ds-a srem (and (not (fx= (fxand md 16) 0)) (not nested)) (if po? (mi-p (map) 262144 " __zb") (sheetacc-zm acc)) nil)
+           (ds-a (if nested 0 a)) (ds-b (if nested (len ds-s) b))
+           (dfl (fxor (if (and (not (fx= (fxand md 16) 0)) (not nested)) 1 0) (if (not (fx= (fxand md 32) 0)) 2 0))))
+      (bind (ds zm1) (parse-decls-fast-go ds-b ds-s ds-a srem dfl (if po? (mi-p (map) 262144 " __zb") (sheetacc-zm acc)) nil)
         (bind (rs1 ord1) (if (and nested (null ds)) (values (sheetacc-rules acc) (sheetacc-ord acc))
                            (add-sel-rules sels ds (sheetacc-ord acc) (mi-g " __cl" (sheetacc-zm acc) 0) mx (sheetacc-rules acc)))
           (let ((acc1 (make-sheetacc rs1 (add-urls (fx= (fxand efl 1) 1) ds-s ds-a ds-b (sheetacc-urls acc)) ord1 (if po? (sheetacc-zm acc) zm1))))
@@ -765,7 +780,7 @@
   (def- nest-blocks ((s str) (i i64) (end i64) (sels (list str)) (efl i64) (md i64) (acc SheetAcc)) -> SheetAcc
     (let ((p (find-unquoted s i end 59 123 0 0 nil)))
       (cond
-        ((or (fx< p 0) (fx> (sheetacc-ord acc) (fxshr md 5))) acc)
+        ((or (fx< p 0) (fx> (sheetacc-ord acc) (fxshr md 6))) acc)
         ((fx= (byte s p) 59) (nest-blocks s (fx+ p 1) end sels efl md acc))
         (t
          (let* ((rb0 (find-matching-brace (fx= (fxand efl 1) 1) s (fx+ p 1) end)) (rb (if (fx< rb0 0) end rb0))
@@ -808,10 +823,10 @@
   (def- close-eof-go-nd ((b i64) (dp i64)) -> i64 (cond ((fx= b 40) (_cu/imin 16 (fx+ dp 1))) ((and (fx= b 41) (fx> dp 0)) (fx- dp 1)) (t dp)))
   ;; Repair unclosed strings/parentheses at EOF of an unclosed ruleset body `s[a..b)`.
   (def- close-eof-body ((s str) (a i64) (b i64)) -> str (close-eof-go (strbuf-new (fx+ (fx- b a) 4)) s a b 0 0))
-  ;; Main stylesheet parser loop with work/rule caps, @media/@import/@layer handling, and bounded `z-index` memo in `acc` (`efl = (vw<<2)|(dark<<1)|forg`, `md = (max-rules<<5)|(no-ub<<4)|depth`).
+  ;; Main stylesheet parser loop with work/rule caps, @media/@import/@layer handling, and bounded `z-index` memo in `acc` (`efl = (vw<<2)|(dark<<1)|forg`, `md = (max-rules<<6)|(all-lo<<5)|(no-ub<<4)|depth`).
   (def- parse-sheet-loop ((lpref str) (s str) (i0 i64) (n i64) (efl i64) (md i64) (acc SheetAcc)) -> (res/Result SheetAcc str)
     (let* ((i (css-trim-l s i0 n)) (forg (fx= (fxand efl 1) 1)) (depth (fxand md 15))
-           (no-ub? (not (fx= (fxand md 16) 0))) (mx (fxshr md 5)) (ord (sheetacc-ord acc))
+           (no-ub? (not (fx= (fxand md 16) 0))) (mx (fxshr md 6)) (ord (sheetacc-ord acc))
            (sl (if (fx>= i n) 0 (sgml-len s i n))))
       (cond
         ((fx>= i n) (res/Ok (finish-raw acc)))
@@ -867,15 +882,15 @@
       (if (fx> (len raw) mx-b)
         (res/Err "ERR_LIMIT: stylesheet exceeds max_doc_bytes")
         (let* ((clean (css-strip-comments raw))
-               (md0 (fxor (fxshl mx-s 5) (if (no-url-bsl? clean) 16 0))))
+               (md0 (fxor (fxshl mx-s 6) (fxor (if (no-url-bsl? clean) 16 0) (if (has-upper-go? clean 0 (len clean)) 0 32)))))
           (match (parse-sheet-loop "" clean 0 (len clean) (fxor (fxshl vw-px 2) (if dark 2 0)) md0 (make-sheetacc nil nil 0 (map)))
             ((res/Err e) (res/Err e))
             ((res/Ok a) (res/Ok (make-csssheet (sheetacc-rules a) (extract-urls-slices (sheetacc-urls a) nil) (css-index-rules (sheetacc-rules a))))))))))
   ;; Parse a list of isolated stylesheets forgivingly (each sheet resets open delimiters while sharing `@layer` order, `max_doc_bytes`, `max_styles`, and `zm`; O(N) single final reversal).
   (def- parse-sheets-go ((xs (list str)) (md i64) (mx-b i64) (acc SheetAcc) (efl i64)) -> SheetAcc
-    (if (or (null xs) (fx<= mx-b 0) (fx> (sheetacc-ord acc) (fxshr md 5))) (finish-raw acc)
+    (if (or (null xs) (fx<= mx-b 0) (fx> (sheetacc-ord acc) (fxshr md 6))) (finish-raw acc)
       (let* ((r0 (lim/lim-hd xs)) (rn (len r0)) (r (if (fx> rn mx-b) (sub r0 0 mx-b) r0)) (clean (css-strip-comments r))
-             (md1 (if (no-url-bsl? clean) (fxor md 16) md))
+             (md1 (fxor md (fxor (if (no-url-bsl? clean) 16 0) (if (has-upper-go? clean 0 (len clean)) 0 32))))
              (acc0 (make-sheetacc nil nil (sheetacc-ord acc) (mi-p (sheetacc-zm acc) 0 " __cl"))) (e0 (fx- mx-b (len r))) (e1 (lim/lim-tl xs)))
         (match (parse-sheet-loop "" clean 0 (len clean) efl md1 acc0)
           ((res/Ok a) (parse-sheets-go e1 md e0 (make-sheetacc (lim/lim-rev-cat (sheetacc-rules a) (sheetacc-rules acc))
@@ -887,7 +902,7 @@
   (def css-parse-stylesheets-forgiving-m ((sheets (list str)) (vw-px i64) (dark bool) (limits lim/BrowserLimits) (zm (map str i64))) -> (pair CssSheet (map str i64))
     (let* ((mx-b (_cu/clampi (lim/browserlimits-max-doc-bytes limits) 1024 16777216))
            (mx-s (_cu/clampi (lim/browserlimits-max-styles limits) 1 4096))
-           (a (parse-sheets-go sheets (fxshl (fx* mx-s 12) 5) mx-b (make-sheetacc nil nil 0 zm) (fxor (fxshl vw-px 2) (if dark 3 1)))))
+           (a (parse-sheets-go sheets (fxshl (fx* mx-s 12) 6) mx-b (make-sheetacc nil nil 0 zm) (fxor (fxshl vw-px 2) (if dark 3 1)))))
       (cons (make-csssheet (sheetacc-rules a) (sheetacc-urls a) (map)) (sheetacc-zm a))))
   ;; Forgiving real-world stylesheet parse threading caller's bounded `z-index` memo `zm`, returning `(sheet . zm1)`.
   (def css-parse-stylesheet-forgiving-m ((raw0 str) (vw-px i64) (dark bool) (limits lim/BrowserLimits) (zm (map str i64))) -> (pair CssSheet (map str i64))
