@@ -7,7 +7,8 @@
 ;;; secret at its default, projection never reading a secret index, fixed error texts, names-only summaries, the
 ;;; 403 / 404 / 405 / 428 / 400 / 412 / no-op planning order (If-Match: *, lists, weak and mismatched tags, a stale tag
 ;;; on a no-op), the pre / pins split, step-up assertions first in ops, row-ver = observed + 1 refused at DB-I61-MAX,
-;;; the exact RepoErr table, keyset reads and bounded pages, the audit row codec, and noninterference on row pairs.
+;;; the exact RepoErr table, the 422 batch changeset against the cs-add-error fold (0 to 2,048 errors) and as literal
+;;; JSON, keyset reads and bounded pages, the audit row codec, and noninterference on row pairs.
 ;;; Run with:
 ;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_admin_pure_test.aln --run main
 ;;;   build/alien --caps none --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_admin_pure_test.aln --run main
@@ -340,6 +341,54 @@
          (fx= (ac/admin-repo-err-status (core/RepoErrValidation "v")) 500)
          (equal (ac/admin-status-text 412) "precondition failed"))))
 
+;; n (field . text) pairs in order: adjacent and interleaved repeats, empty fields and texts, exact duplicates, bytes
+;; that JSON escapes, and texts that carry their position.
+(def- batch-pairs ((n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc
+    (batch-pairs (fx- n 1)
+      (cons (cons (at (vec "q\"\\\n\t" "title" "title" "" "body") (fxmod n 5))
+              (case (fxmod n 7) (0 "") (5 "same") (6 "same") (else (cat "\"e\"\\\n" (str n)))))
+        acc))))
+
+;; Reference: one cs-add-error per pair.
+(def- fold-errs ((es (list (pair str str))) (cs (core/Changeset i64))) -> (core/Changeset i64)
+  (if (null es) cs (fold-errs (cdr es) (chg/cs-add-error cs (car (car es)) "admin" (cdr (car es))))))
+
+;; True iff errs are exactly the pairs of es in order, each with code "admin".
+(def- same-errs-p ((errs (list core/FieldErr)) (es (list (pair str str)))) -> bool
+  (if (or (null errs) (null es)) (and (null errs) (null es))
+    (let ((e (car errs)))
+      (and (equal (core/fielderr-field e) (car (car es))) (equal (core/fielderr-code e) "admin") (equal (core/fielderr-msg e) (cdr (car es)))
+           (same-errs-p (cdr errs) (cdr es))))))
+
+;; Texts of field f in batch order.
+(def- texts-of ((es (list (pair str str))) (f str) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc) (texts-of (cdr es) f (if (equal (car (car es)) f) (cons (cdr (car es)) acc) acc))))
+
+;; True iff cs groups the texts of every field of fs in batch order.
+(def- grouped-p ((cs (core/Changeset i64)) (es (list (pair str str))) (fs (list str))) -> bool
+  (or (null fs) (and (equal (chg/cs-errors-for cs (car fs)) (texts-of es (car fs) nil)) (grouped-p cs es (cdr fs)))))
+
+;; The console's 422 changeset (admin-errs->changeset) is the cs-add-error fold for every batch size: the valid flag,
+;; the error order, the grouping of repeated fields, the whole value and the JSON bytes.
+(def- test-error-batches ((ns (list i64))) -> bool
+  (if (null ns) t
+    (let* ((n (car ns)) (l (cat " of " (str n) " errors")) (es (batch-pairs n nil)) (cs (ac/admin-errs->changeset es))
+           (want (fold-errs es (chg/cs-new 'admin 'update 0 0))))
+      (chk (cat "valid flag" l) (and (eq (core/changeset-valid cs) (fx= n 0)) (eq (chg/cs-valid-p cs) (fx= n 0))))
+      (chk (cat "order" l) (and (fx= (len (chg/cs-errors cs)) n) (same-errs-p (chg/cs-errors cs) es)))
+      (chk (cat "repeated fields" l) (grouped-p cs es (list "title" "body" "" "q\"\\\n\t")))
+      (chk (cat "changeset equals the fold" l) (equal cs want))
+      (chk (cat "JSON equals the fold" l) (equal (chg/cs-errors->json cs) (chg/cs-errors->json want)))
+      (test-error-batches (cdr ns)))))
+
+;; Literal 422 document: sorted fields, texts in batch order, an empty field, a duplicate and escaped bytes.
+(def- test-error-json () -> bool
+  (chk "422 JSON bytes"
+    (equal (chg/cs-errors->json (ac/admin-errs->changeset
+             (list (cons "title" "b") (cons "" "") (cons "body" "x") (cons "title" "a\"\n") (cons "title" "b"))))
+           "{\"errors\":{\"\":[\"\"],\"body\":[\"x\"],\"title\":[\"b\",\"a\\\"\\n\",\"b\"]}}")))
+
 ;; ---------------------------------------------------------------------------
 ;; 4. Keyset reads, bounded pages and the audit codec
 ;; ---------------------------------------------------------------------------
@@ -426,6 +475,8 @@
   (test-order)
   (test-batch)
   (test-errors)
+  (test-error-batches (list 0 1 2 64 256 512 1024 2048))
+  (test-error-json)
   (test-pages)
   (test-noninterference 0)
   42)

@@ -9,7 +9,8 @@
 ;;; entries, multi-page non-unique search, the projected cell bound, a refused step-up 403 before any pk parse or
 ;;; Writer read, no validator on read-only shows, the boot check (including a live-only unique index on a tenant
 ;;; :edit column), a mutation bound to a GET route (405, never acting without the CSRF check), a 422 whose field failed
-;;; two validators (one JSON member per field), and the finite mvc-boot-local and mvc-serve-unified-wrapped hosts.
+;;; two validators (one JSON member per field), JSON 422 bytes for 0 to 2,048 errors equal to the cs-add-error fold,
+;;; and the finite mvc-boot-local and mvc-serve-unified-wrapped hosts.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_admin_acr_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_admin_acr_test.aln --run main
@@ -26,6 +27,7 @@
 (import web.proxy :as proxy)
 (import web.unified :as unified)
 (import mvc.core :as core)
+(import mvc.changeset :as chg)
 (import mvc.schema :as sc)
 (import mvc.migrate :as mig)
 (import mvc.model :as mdl)
@@ -178,6 +180,18 @@
     (mvc/make-mvcresp (mvc/mvcresp-web (ctrl/redirect-to "/"))
       (mvc/make-sessiondata (mvc/sessiondata-sid s) uid ep (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil) (mvc/FlashNone))))
 
+;; n errors over the :edit columns of Doc in order: fields alternate and codes repeat with period 3.
+(def- batch-errs ((n i64) (acc (list core/FieldErr))) -> (list core/FieldErr)
+  (if (fx<= n 0) acc
+    (batch-errs (fx- n 1)
+      (cons (core/make-fielderr (if (fx= (fxmod n 2) 0) "body" "title") (at (vec "required" "length" "format") (fxmod n 3)) "never shown") acc))))
+
+;; Console update whose typed edit reports X-Test-Errors validation errors.
+(def batch-update ((d AppDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors)
+  (let ((n (or (core/parse-i64-strict (or (wt/req-header-get (mvc/mvcctx-req ctx) "x-test-errors") "")) 0)))
+    (adm/admin-update (appdeps-svc d) (AppAdmin-registry) "/admin" ctx (app-scope ctx) (ac/StepUpNone)
+      (lambda ((_tid i64) (_row dbt/DbRow) (_raw core/RawParams) (_cols (list str))) -> ac/AdminEdit (ac/AdminEditErrors (batch-errs n nil))))))
+
 ;; Routes: home, login and the console under /admin (POST reaches update for JSON clients). The GET .../delete route
 ;; deliberately misbinds destroy to a safe method, which the console must refuse with 405.
 (routes/defroutes app-routes ((d AppDeps))
@@ -185,6 +199,7 @@
   (:get "/" home)
   (:post "/login" login)
   (:put "/admin-none/:table/:id<i64>" (NoStepAdmin update))
+  (:put "/admin-batch/:table/:id<i64>" batch-update)
   (:scope "/admin"
     (:get "/" (AppAdmin index) :as admin-home)
     (:get "/_audit" (AppAdmin audit))
@@ -557,6 +572,21 @@
                                                             (equal (ac/adminauditentry-summary e) "price"))))
     (chk "plan b untouched" (equal (plan-code (plan-of repo pb)) "GB"))))
 
+;; Reference 422 document: one cs-add-error per error, with its fixed text.
+(def- fold-json ((es (list core/FieldErr)) (cs (core/Changeset i64))) -> str
+  (if (null es) (chg/cs-errors->json cs)
+    (let ((f (core/fielderr-field (car es))))
+      (fold-json (cdr es) (chg/cs-add-error cs f "admin" (ac/admin-error-text f (core/fielderr-code (car es))))))))
+
+;; The console's JSON 422 for a batch of n errors is byte-identical to the cs-add-error fold.
+(def- test-error-batches ((h app/MvcAppHandle) (op http/MvcHttpClient) (pk i64) (ns (list i64))) -> bool (!io !actors !try !fs-ro !fs)
+  (if (null ns) t
+    (let* ((l (cat "422 of " (str (car ns)) " errors"))
+           (r (put-form h op (cat "/admin-batch/doc/" (str pk)) (im 40 pk 1) nil (cons (cons "X-Test-Errors" (str (car ns))) (jh)))))
+      (st-is l r 422)
+      (chk (cat l " equals the fold") (equal (bod r) (fold-json (batch-errs (car ns) nil) (chg/cs-new 'admin 'update 0 0))))
+      (test-error-batches h op pk (cdr ns)))))
+
 ;; A refused step-up is 403 before the pk parse and any Writer read of the target (never 404 or 503).
 (def- test-stepup-first ((h app/MvcAppHandle) (repo mdl/MvcRepo)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((op (login-as h 10)) (_gone (wr repo (list (mdl/OpDelRow (marker-table-id) 10))))
@@ -774,6 +804,7 @@
     (test-preconds h repo)
     (test-edits h repo)
     (test-global h repo)
+    (test-error-batches h (login-as h 10) (put-doc repo 1 "batch" (sentinel)) (list 0 1 2 64 256 512 1024 2048))
     (test-caller-keyed h repo)
     (test-stepup-first h repo)
     (test-no-step-sid-pin h repo)
