@@ -17,9 +17,8 @@
 ;;;      EVERY added line of BOTH the net diff AND every introduced commit (`--text`, immune to .gitattributes
 ;;;      binary overrides & Git C-quoted filenames), plus strict fail-closed checks on staged & committed
 ;;;      Author/Committer emails (never echoing raw email values into logs).
-;;;   4. Zero prose em/en dashes (U+2014/U+2013) in changed *.md/*.aln and zero Markdown/HTML tables in changed *.md,
-;;;      with exact-line 2-column `README-ICON-TABLE` layout validation (rejecting lookalike/unclosed/duplicate
-;;;      markers, <th>/<thead>/colspan/rowspan, >2 <td> cells per row, and out-of-block <table>) in BOTH modes
+;;;   4. No em/en dashes in *.md/*.aln/*.als; added .als lines are ASCII and at most 95 cols.
+;;;      Markdown tables are forbidden outside the exact-line, 2-column README icon block.
 ;;;   5. Batched `--literal-pathspecs` mode+SHA lookup (`ls-files --stage -z`/`ls-tree -z`) + SHA-keyed verified
 ;;;      `git cat-file --batch` (immune to newlines in filenames!) reused across fail-closed symlink checks (incl.
 ;;;      `bench/perf_guard/budgets.json`!), LOC caps, README layout checks, and batched `alien-fmt --check --`
@@ -53,14 +52,12 @@
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
-;; ===========================================================================
 ;; Pure byte, suffix, and path classifiers (strictly tail-recursive, O(N))
-;; ===========================================================================
-;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
-(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
-        (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-;; Returns an ASCII-lowercased copy of s in O(N).
-(def- ascii-lower ((s str)) -> str (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+(def- ascii-lower ((s str)) -> str (nas/ascii-lower s))
+(def- alien-src-ext-p ((p str)) -> bool (or (s/ends-with p ".aln") (s/ends-with p ".als")))
+;; Check the bytes of an ASCII source line from left to right.
+(def- ascii-line-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx< (byte s i) 128) (ascii-line-p s (fx+ i 1)))))
 ;; True when string p ends with any suffix in sfxs.
 (def- ends-with-any-p ((p str) (sfxs (list str))) -> bool (cond ((null sfxs) nil) ((s/ends-with p (car sfxs)) t) (t (ends-with-any-p p (cdr sfxs)))))
 ;; True when string p starts with any prefix in pfxs.
@@ -185,7 +182,7 @@
 (def- release-path-p ((p str)) -> bool
   (or (equal p "install.sh") (equal p "install.ps1") (s/starts-with p "packaging/")))
 ;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
-(def- text-source-p ((p str)) -> bool (or (release-path-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean"))))
+(def- text-source-p ((p str)) -> bool (or (release-path-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".als" ".md" ".lean"))))
 ;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
 (def- rival-compiled-lang-p ((lo str)) -> bool (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
           ".java" ".swift" ".kt" ".erl" ".lua" ".rb")))
@@ -262,9 +259,7 @@
 ;; True when path p is a code/proof/tooling/config path whose commits require a Reviewed-By: trailer. Generated bench result/summary/chart/README refreshes (regular 100644 files outside bench/perf_guard/ & bench/verify/) are exempt from Reviewed-By: while still subject to all hygiene, IP, blob, symlink, and budget-diff checks.
 (def- code-path-p ((p str)) -> bool (or (three-llm-path-p p) (starts-with-any-p p (list "lib/" "tools/" "tests/" "examples/"))
       (and (s/starts-with (ascii-lower p) "bench/") (not (bench-data-doc-p p)))))
-;; ===========================================================================
 ;; Dash, exact-line 2-column README-ICON-TABLE validator, & O(N) OSS leak
-;; ===========================================================================
 ;; True when byte sequence s contains UTF-8 em-dash (E2 80 94) or en-dash (E2 80 93) starting at index i.
 (def- has-unicode-dash-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx> (fx+ i 3) n) nil)
     ((and (fx= (at s i) 226) (fx= (at s (fx+ i 1)) 128) (or (fx= (at s (fx+ i 2)) 148) (fx= (at s (fx+ i 2)) 147))) t)
@@ -536,7 +531,7 @@
 (def- file-loc-cap ((p str) (layout sym)) -> i64 (cond
     ((equal p "packaging/npm/cli/bin/alien.js") 64)
     ((or (equal p "install.sh") (equal p "install.ps1")) 200)
-    ((or (not (s/ends-with p ".aln")) (generated-aln-p p layout)) 0)
+    ((or (not (alien-src-ext-p p)) (generated-aln-p p layout)) 0)
     ((s/starts-with p "src/") 3000) ((s/starts-with p "tools/") 3000) ((s/starts-with p "lib/") 2000) (t 0)))
 ;; True when string s consists of >=1 ASCII digits.
 (def- digits-nonempty-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) (fx> n 0))
@@ -816,13 +811,16 @@
   (if (null ls) errs (let ((ln (car ls))) (cond ((s/starts-with ln "diff --git ") (scan-unified-diff (cdr ls) "" nil nil nil nil ip-only pats errs))
         ((and (not in-hunk) (s/starts-with ln "+++ ")) (let* ((p (parse-plus-header-path ln)) (lo (if ip-only "" (ascii-lower p))))
            (scan-unified-diff (cdr ls) p (and (not ip-only) (s/ends-with lo ".md"))
-             (and (not ip-only) (s/ends-with lo ".aln")) (and (not ip-only) (equal p "README.md")) nil ip-only pats errs)))
+             (and (not ip-only) (alien-src-ext-p lo))
+             (and (not ip-only) (equal p "README.md")) nil ip-only pats errs)))
         ((s/starts-with ln "@@ ") (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme t ip-only pats errs))
         ((and in-hunk (fx> (len ln) 0) (fx= (at ln 0) 43)) (let* ((body (sub ln 1 (len ln))) (ip (ip-hit-reason cur-path body pats))
                 (e1 (if (fx> (len ip) 0) (cons (cat "STRICT_IP_HITS violation (" ip ") in " cur-path) errs) errs))
                 (e2 (if (and (or is-md is-aln) (has-unicode-dash-p body)) (cons (cat "disallowed em/en-dash (U+2014/U+2013) in " cur-path) e1) e1))
-                (e3 (if (and is-md (md-table-line-p body is-readme)) (cons (cat "disallowed Markdown/HTML table in " cur-path) e2) e2)))
-           (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme t ip-only pats e3)))
+                (e3 (if (and is-md (md-table-line-p body is-readme)) (cons (cat "disallowed Markdown/HTML table in " cur-path) e2) e2))
+                (e4 (if (and is-aln (s/ends-with cur-path ".als") (or (fx> (len body) 95) (not (ascii-line-p body 0))))
+                      (cons (cat "Alien-S added line must be ASCII and at most 95 columns: " cur-path) e3) e3)))
+           (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme t ip-only pats e4)))
         (t (scan-unified-diff (cdr ls) cur-path is-md is-aln is-readme in-hunk ip-only pats errs))))))
 ;; Parses NUL-delimited `git diff --no-renames -z --name-status` pairs (status NUL path NUL). Returns #(live-paths added-paths deleted-paths all-touched-paths).
 (def- parse-name-status-z ((recs (list str)) (live (list str)) (added (list str)) (del (list str)) (all (list str))) -> (vec any)
@@ -831,10 +829,9 @@
          ((fx= (len path) 0) (parse-name-status-z rest live added del all))
          ((s/starts-with st "D") (parse-name-status-z rest live added (cons path del) (cons path all)))
          (t (parse-name-status-z rest (cons path live) (if (s/starts-with st "A") (cons path added) added) del (cons path all))))))))
-;; Filters paths to non-generated .aln files eligible for alien-fmt --check under active template layout.
+;; Non-generated .aln/.als paths eligible for alien-fmt --check.
 (def- filter-fmt-aln ((paths (list str)) (layout sym) (acc (list str))) -> (list str) (if (null paths) (reverse acc) (let ((p (car paths))) (filter-fmt-aln (cdr paths) layout
-        (if (and (s/ends-with p ".aln") (not (generated-aln-p p layout))) (cons p acc) acc)))))
-;; True when byte b is a valid UTF-8 continuation byte (0x80..0xBF).
+        (if (and (alien-src-ext-p p) (not (generated-aln-p p layout))) (cons p acc) acc)))))
 (def- utf8-cont-p ((b i64)) -> bool (and (fx>= b 128) (fx<= b 191)))
 ;; Strict O(N) RFC 3629 UTF-8 + printable-text validator: rejects NUL bytes, non-printing ASCII control chars (other than \t, \n, \r), DEL (0x7F), lone continuations, overlongs, UTF-16 surrogates, >U+10FFFF, & truncated UTF-8.
 (def- valid-utf8-text-loop ((s str) (i i64) (n i64)) -> bool (if (fx>= i n) t (let ((b0 (at s i))) (cond ((fx< b0 128)
@@ -846,14 +843,13 @@
         ((and (fx>= b0 240) (fx<= b0 244)) (if (fx>= (fx+ i 3) n) nil (let ((b1 (at s (fx+ i 1))) (b2 (at s (fx+ i 2))) (b3 (at s (fx+ i 3))))
              (if (and (utf8-cont-p b2) (utf8-cont-p b3) (cond ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
                         ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143))) (t (utf8-cont-p b1)))) (valid-utf8-text-loop s (fx+ i 4) n) nil)))) (t nil)))))
-;; True when blob s is strictly valid printable UTF-8 text (zero NULs, zero control/DEL bytes, zero invalid UTF-8).
 (def- valid-utf8-text-p ((s str)) -> bool (valid-utf8-text-loop s 0 (len s)))
 ;; True when any path in paths ends with ".md" (case-insensitive) or is an exempt bench data/doc artifact (so JSON-only refreshes like bench/browser/results.json still trigger trusted `sync-doc-links --check`!).
 (def- any-doc-sync-trigger-p ((paths (list str))) -> bool (cond ((null paths) nil)
     ((or (s/ends-with (ascii-lower (car paths)) ".md") (bench-data-doc-p (car paths))) t) (t (any-doc-sync-trigger-p (cdr paths)))))
 ;; True when path p can affect any Lean extraction-drift check or manifest audit.
 (def- lean-extract-trigger-p ((p str)) -> bool (let ((lo (ascii-lower p)))
-    (or (s/ends-with lo ".lean") (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
+    (or (s/ends-with lo ".lean") (and (s/contains lo "check") (ends-with-any-p lo (list "extraction.aln" "extraction.als")))
         (starts-with-any-p p (list "lib/" "bench/verify/" "bench/u64/" "bench/alien_os/" "tools/lean/" "tools/t9c/"
                                    "examples/alien_browser/" "examples/wasm_embedded/" "examples/alien_os/" "examples/alienpic/mvc/" "tests/web/"))
         (equal-any-p p (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
@@ -944,7 +940,7 @@
     (let* ((p (car paths)) (mode (if (has modes p) (get modes p) ""))
            (is-reg (reg-mode-p mode))
            (need (and is-reg (has shas p)
-                      (or (fx> (file-loc-cap p layout) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p layout)))
+                      (or (fx> (file-loc-cap p layout) 0) (and (alien-src-ext-p p) (not (generated-aln-p p layout)))
                           (bench-data-doc-p p) (release-path-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
       (collect-needed-blob-pairs (cdr paths) modes shas layout (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
@@ -954,7 +950,7 @@
 ;; True when path p must be a regular Git file (never a symlink `120000`): ANY path under ext/, examples/, tests/, lib/, tools/, src/, bench/verify/, bench/perf_guard/, plus .aln/.lean/.md/frozen non-.aln/bench data!
 (def- symlink-forbidden-p ((p str)) -> bool (let ((lo (ascii-lower p)))
     (or (release-path-p lo) (starts-with-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
-        (s/ends-with lo ".aln") (s/ends-with lo ".lean") (s/ends-with lo ".md")
+        (alien-src-ext-p lo) (s/ends-with lo ".lean") (s/ends-with lo ".md")
         (frozen-convertible-non-aln-p p) (bench-data-doc-p p))))
 ;; Checks committed/staged live paths using preloaded `modes` and `blobs` maps (fails closed on missing mode!): binary blobs, symlinks on tracked source/doc/perf_guard paths (incl. budgets.json!), LOC caps, & README layout.
 (def- kebab-stem-ok-loop ((s str) (i i64) (n i64) (prev-dash bool)) -> bool
@@ -1044,10 +1040,8 @@
            (fmt-bin (resolve-fmt-bin repo-cwd)) (td (sh/mktemp-dir "prepush-fmt-"))
            (st (stage-aln-blobs-loop head-sha td aln-files blobs nil errs)) (e1 (at st 0)) (rels (at st 1))
            (out (fmt-batches td fmt-bin rels "")) (_rm (sh/rm-rf td)))
-      (if (equal out "") e1 (cons (cat "alien-fmt --check failed on committed/staged .aln blobs (run alien-fmt -i):\n" out) e1)))))
-;; ===========================================================================
+      (if (equal out "") e1 (cons (cat "alien-fmt --check failed on committed/staged .aln/.als blobs (run alien-fmt -i):\n" out) e1)))))
 ;; Hook-disabled, env-isolated, trusted-ref-pinned detached validators
-;; ===========================================================================
 ;; Builds `env -u <var> ...` from all non-empty variable names in vars.
 (def- build-env-unset-args ((vars (list str)) (acc (list str))) -> (list str) (if (null vars)
     (cons "env" (reverse acc)) (let ((v (s/trim (car vars)))) (build-env-unset-args (cdr vars) (if (fx> (len v) 0) (cons v (cons "-u" acc)) acc)))))
@@ -1310,12 +1304,12 @@
                                (del-set (map str bool)) (wl-set (map str bool)) (ren-map (map str str))
                                (pc-map (map str any)) (ma-waived (map str bool)) (ma-pfields (map str bool)) (has-3llm bool)
                                (bud-raised bool) (errs (list str))) -> (vec any)
-  (let* ((pr (at pt 4))
-         (cr (at ct 4))
-         (ps (js/jget-str pr "schema" ""))
+  (let* ((pr (at pt 4)) (cr (at ct 4)) (ps (js/jget-str pr "schema" ""))
          (cs (js/jget-str cr "schema" ""))
          (e0 (if (and (equal ps "alien-perf-guard/v3") (not (equal cs "alien-perf-guard/v3")))
-               (cons (cat "commit " sha ": budgets.json schema downgraded from " ps " to " cs) errs) errs))
+               (cons (cat "commit " sha ": budgets.json schema downgraded from " ps " to " cs)
+                     errs)
+               errs))
          (ptol (js/jget-map pr "tolerance_bp" (make-map)))
          (ctol (js/jget-map cr "tolerance_bp" (make-map)))
          (cats (pgv/category-names))
@@ -1323,9 +1317,7 @@
          (pflr (js/jget-map pr "ratchet_floor_bp" (make-map)))
          (cflr (js/jget-map cr "ratchet_floor_bp" (make-map)))
          (fl-r (check-floor-struct-loop sha cats pflr cflr pbr-map used-pbr bud-raised e1))
-         (u1 (at fl-r 0))
-         (br1 (at fl-r 1))
-         (e2 (at fl-r 2))
+         (u1 (at fl-r 0)) (br1 (at fl-r 1)) (e2 (at fl-r 2))
          (pwl (js/jget-map pr "workloads" (make-map)))
          (cwl (js/jget-map cr "workloads" (make-map))))
     (->> (check-wl-struct-loop sha (map-keys pwl) pwl cwl del-set wl-set e2)
@@ -1959,7 +1951,7 @@
   (let ((td (sh/mktemp-dir "prepush-trusted-")))
     (if (not (stringp td)) (vec 1 "" "cannot create a temporary directory (check TMPDIR)")
       (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (tf (cat td "/trusted.tar"))
-             (ra (clean-git-cmd (ci-cov-archive-env) (append (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.aln") paths)))
+             (ra (clean-git-cmd (ci-cov-archive-env) (append (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.al[ns]") paths)))
              (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") ra))
              (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (append (list run-abs "--lib-dir" (cat td "/lib") (cat td "/" script)) args))
                    (vec 1 "" (cat "cannot archive " script " from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
@@ -1978,17 +1970,21 @@
   (let* ((r (run-pre-push-helper trusted-sha "check-dir-density.aln" (append args (list "--trusted" trusted-sha)))) (out (s/trim (cat (at r 1) (at r 2)))))
     (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-dir-density "))) (progn (if (s/contains out "] dir-density: ") (print out) nil) errs)
       (cons (cat "check-dir-density failed:\n" out) errs))))
-;; Removes every path of `gone` (a set) from `paths`, keeping their order.
 (def- drop-paths ((paths (list str)) (gone (map str bool)) (acc (list str))) -> (list str)
   (if (null paths) (reverse acc) (drop-paths (cdr paths) gone (if (has gone (car paths)) acc (cons (car paths) acc)))))
 (def- path-set ((paths (list str)) (acc (map str bool))) -> (map str bool) (if (null paths) acc (path-set (cdr paths) (put acc (car paths) t))))
-;; Drops the added .aln files that are byte-identical moves (one per deleted file) from the format-check list. Any helper failure drops nothing.
-;; The helper reads two path sets from one file of NUL-terminated records, because a push can move more paths than a command line holds: `g` + each deleted file that was a generated shard on the comparison commit, so the format check never covered it, and `c` + each file that the check covers now.
-(def- path-recs ((tag str) (paths (list str)) (sb !strbuf)) -> !strbuf (if (null paths) sb (path-recs tag (cdr paths) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb tag) (car paths)) 0))))
+;; Excuse byte-identical .aln moves only; older trusted helpers do not match .als.
+(def- path-recs ((tag str) (paths (list str)) (sb !strbuf)) -> !strbuf
+  (cond ((null paths) sb)
+        ((s/ends-with (car paths) ".als") (path-recs tag (cdr paths) sb))
+        (t (path-recs tag (cdr paths)
+             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb tag) (car paths)) 0)))))
 (def- generated-only ((paths (list str)) (layout sym) (acc (list str))) -> (list str) (if (null paths) acc (generated-only (cdr paths) layout (if (generated-aln-p (car paths) layout) (cons (car paths) acc) acc))))
 (def- drop-pure-moves ((trusted-sha str) (args (list str)) (files (list str)) (dels (list str)) (base-layout sym)) -> (list str) (!io !fs-ro !fs !exec !try)
   (if (or (null files) (null (filter-fmt-aln dels 'none nil))) files
-    (let* ((td (or (sh/mktemp-dir "prepush-moves-") "")) (pf (cat td "/paths")) (recs (strbuf-to-str (path-recs "c" files (path-recs "g" (generated-only dels base-layout nil) (strbuf-new 4096)))))
+    (let* ((td (or (sh/mktemp-dir "prepush-moves-") "")) (pf (cat td "/paths"))
+           (recs (strbuf-to-str (path-recs "c" files
+                    (path-recs "g" (generated-only dels base-layout nil) (strbuf-new 4096)))))
            (r (if (and (fx> (len td) 0) (sh/write-atomic pf recs nil)) (run-pre-push-helper trusted-sha "pure-moves.aln" (append args (list "--paths" pf))) (vec 1 "" "cannot write the path list")))
            (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
       (cond ((and (fx= (at r 0) 0) (s/ends-with (at r 1) "[PASS] pure-moves\n")) (drop-paths files (path-set (split-nul (at r 1)) (make-map)) nil))
@@ -2028,7 +2024,8 @@
   (let* ((f1 (st-chk (cicov/run-self-test) "ci_coverage hook-side trigger/deletion/output policy passes" fails))
          (cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (head (resolve-commit-sha "HEAD"))
          (z "0000000000000000000000000000000000000000") (mt "4b825dc642cb6eb9a060e54bf8d69288fbee4904") (mk (list "Makefile"))
-         (rl (sh/exec-cmd (append (list "env" "GIT_LITERAL_PATHSPECS=1") (append (ci-cov-archive-env) (list "git" "ls-files" "--" ":(glob)lib/*.aln"))) ""))
+         (rl (sh/exec-cmd (append (list "env" "GIT_LITERAL_PATHSPECS=1") (append
+               (ci-cov-archive-env) (list "git" "ls-files" "--" ":(glob)lib/*.al[ns]"))) ""))
          (rs (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (list run-abs "--lib-dir" "lib" "tools/ci/check_ci_coverage.aln" "--self-test")))
          (f2 (st-chk (and (fx= (at rs 0) 0) (s/contains (at rs 1) "[PASS] ci_coverage self-test: 46/46 ")) "fail-closed ci_coverage self-test suite passes (46/46 positive & negative mutants)" f1)))
     (st-chk (and (ci-cov-ran-p (run-trusted-ci-coverage head head)) (ci-cov-ran-p (run-trusted-ci-coverage head "")) (pairp (run-trusted-ci-coverage head mt)) (pairp (run-trusted-ci-coverage z head))
@@ -2301,6 +2298,7 @@
                  (not (code-path-p "bench/ml_mobile/w7_kernel_measurements.json"))
                  (not (code-path-p "bench/sysid/README.md")) (not (code-path-p "bench/charts/x.svg"))
                  (code-path-p "bench/SPEC.md") (code-path-p "bench/alien_os/metal_boot_gif_meta.json")
+                 (code-path-p "bench/alien_os/results/metal_boot_gif_meta.json")
                  (code-path-p "bench/foo/results_config.json") (code-path-p "bench/x/oracle_summary.json")
                  (code-path-p "bench/x/fixtures/results.json") (code-path-p "bench/x/spec/results.json")
                  (code-path-p "bench/json_web/goldens.json") (code-path-p "bench/xlang/results_goldens.json")
@@ -2748,7 +2746,7 @@
            (_w0 (sh/write-atomic (cat td "/notes.txt") "v1\n" nil))
            (_ms (sh/exec-cmd (list "/bin/sh" "-c"
                                    (cat "mkdir -p \"$2/lib/devtools\" \"$2/tools/scripts\" \"$2/bench/verify\" \"$2/tests/browser\" && "
-                                        "cp \"$1/lib/\"*.aln \"$2/lib/\" && cp \"$1/lib/devtools/mod_path.aln\" \"$2/lib/devtools/\" && "
+                                        "cp \"$1/lib/\"*.al[ns] \"$2/lib/\" && cp \"$1/lib/devtools/mod_path.aln\" \"$2/lib/devtools/\" && "
                                         "printf '(def xa-cli-main () -> i64 0)\\n' > \"$2/bench/verify/check-lean-extraction.aln\" && "
                                         "for b in alien-compiler alien alien-run alien-fmt alien-lean; do if [ -x \"$1/build/$b\" ]; then ln -sf \"$1/build/$b\" \"$3/$b\"; else printf '#!/bin/sh\\nexit 0\\n' > \"$3/$b\" && chmod +x \"$3/$b\"; fi; done && "
                                         "for f in tools/scripts/stub tools/os_lean_extract tools/os_unified_extract tools/os_whole_audit "
@@ -2769,7 +2767,7 @@
            ;; 3. Materialize post-bootstrap trusted base c2 with bench/verify/*.aln, Makefile, synced CI ymls, & proof_value.lock
            (_cp (sh/exec-cmd (list "/bin/sh" "-c"
                                    (cat "mkdir -p \"$2/.github/workflows\" \"$2/tools/ci\" && "
-                                        "cp \"$1/bench/verify/\"*.aln \"$2/bench/verify/\" && "
+                                        "d=bench/verify; cp \"$1/$d/\"*.al[ns] \"$2/$d/\" && "
                                         "printf '(def xa-cli-main () -> i64 0)\\n' > \"$2/bench/verify/check-lean-extraction.aln\" && "
                                         "cp \"$1/.github/workflows/multi-target.yml\" \"$2/.github/workflows/multi-target.yml\" && "
                                         "cp \"$1/tools/ci/multi-target.yml\" \"$2/tools/ci/multi-target.yml\"")

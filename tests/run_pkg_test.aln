@@ -1179,6 +1179,13 @@
         (list "--verify-ir" "--lib-dir" "tools/scripts")
         "PERF_GUARD_MULTICORE_TESTS_PASSED"
         (all-modes))
+      (run-modes repo-dir
+        alien
+        "als_phase1_gates --strict-types --verify-ir"
+        "tests/tooling/als_phase1_gates_test.aln"
+        (list "--strict-types" "--verify-ir")
+        "ALS_PHASE1_GATES_TESTS_PASSED"
+        (all-modes))
       (run-multicore-runner repo-dir))))
 
 ;; Builds the regex suite file (reported as label, passing on marker) for AArch64 at -O2 and runs it under

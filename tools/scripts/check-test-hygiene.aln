@@ -23,40 +23,58 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; Filter directory entries by suffix and return them in sorted order.
-(def- pick-matching ((xs (list str)) (suffix str) (acc (list str))) -> (list str)
+;; True when path or filename p ends with .aln or Typed Alien-S .als.
+(def- alien-src-ext-p ((p str)) -> bool
+  (or (s/ends-with p ".aln") (s/ends-with p ".als")))
+
+;; True when path or filename p ends with _test.aln or _test.als.
+(def- alien-test-suffix-p ((p str)) -> bool
+  (or (s/ends-with p "_test.aln") (s/ends-with p "_test.als")))
+
+;; Strip trailing .aln or .als extension (4 bytes) when present.
+(def- strip-alien-ext ((p str)) -> str
+  (if (alien-src-ext-p p) (sub p 0 (fx- (len p) 4)) p))
+
+;; True when string x ends with any suffix in sfxs.
+(def- ends-with-any-p ((x str) (sfxs (list str))) -> bool
+  (cond
+    ((null sfxs) nil)
+    ((s/ends-with x (car sfxs)) t)
+    (t (ends-with-any-p x (cdr sfxs)))))
+
+;; Filter directory entries matching any suffix in sfxs and return them sorted.
+(def- pick-matching-any ((xs (list str)) (sfxs (list str)) (acc (list str))) -> (list str)
   (if (null xs)
     (s/sort-strings acc)
     (let ((x (car xs)))
-      (pick-matching (cdr xs) suffix (if (s/ends-with x suffix) (cons x acc) acc)))))
+      (pick-matching-any (cdr xs) sfxs (if (ends-with-any-p x sfxs) (cons x acc) acc)))))
 
-;; Drop the leading "/" that walk-entry puts before each path when the walk starts with an empty relative path.
+;; Drop the leading "/" that walk-entry puts before each path on empty rel walk.
 (def- drop-slashes ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (drop-slashes (cdr xs) (cons (sub (car xs) 1 (len (car xs))) acc))))
+  (if (null xs) (reverse acc)
+    (drop-slashes (cdr xs) (cons (sub (car xs) 1 (len (car xs))) acc))))
 
-;; Collect sorted files at any depth below dir matching suffix (e.g. "_test.aln"), as paths relative to dir such as
-;; "simd/avx2_v4f64_test.aln"; fails closed on a missing dir, an unreadable subfolder or a symlink.
-(def- dir-matching ((dir str) (suffix str)) -> (list str) (!fs-ro !try)
-  (let ((w (if (sh/dir-p dir) (walk-entry dir "" nil (cons nil nil)) (error (cat "check-test-hygiene: missing required dir: " dir)))))
+;; Collect sorted files at any depth below dir matching any suffix in sfxs, relative to dir;
+;; fails closed on a missing dir, an unreadable subfolder or a symlink.
+(def- dir-matching-any ((dir str) (sfxs (list str))) -> (list str) (!fs-ro !try)
+  (let ((w (if (sh/dir-p dir)
+             (walk-entry dir "" nil (cons nil nil))
+             (error (cat "check-test-hygiene: missing required dir: " dir)))))
     (if (null (cdr w))
-      (drop-slashes (pick-matching (car w) suffix nil) nil)
+      (drop-slashes (pick-matching-any (car w) sfxs nil) nil)
       (error (cat "check-test-hygiene: cannot walk " dir ": " (string-join (cdr w) "; "))))))
 
-;; Filter directory entries matching either prefix+suffix or alt-suffix (deduplicated, sorted).
-(def- pick-either ((xs (list str)) (prefix str) (suffix str) (alt-suffix str) (acc (list str))) -> (list str)
+;; Filter directory entries matching test_*.{aln,als} or *_test.{aln,als} (sorted).
+(def- pick-alien-tests ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs)
     (s/sort-strings acc)
     (let ((x (car xs)))
-      (pick-either (cdr xs) prefix suffix alt-suffix
-        (if (or (and (s/starts-with x prefix) (s/ends-with x suffix))
-                (s/ends-with x alt-suffix))
-          (cons x acc)
-          acc)))))
+      (pick-alien-tests (cdr xs) (if (touch-test-p x) (cons x acc) acc)))))
 
-;; Collect sorted filenames in dir matching either prefix+suffix or alt-suffix.
-(def- dir-either ((dir str) (prefix str) (suffix str) (alt-suffix str)) -> (list str) !fs-ro
+;; Collect sorted test_*.{aln,als} and *_test.{aln,als} filenames directly in dir.
+(def- dir-alien-tests ((dir str)) -> (list str) !fs-ro
   (if (sh/dir-p dir)
-    (pick-either (sys-readdir dir) prefix suffix alt-suffix nil)
+    (pick-alien-tests (sys-readdir dir) nil)
     (error (cat "check-test-hygiene: missing required dir: " dir))))
 
 ;; True iff byte c is an ASCII identifier/filename-stem byte [A-Za-z0-9_].
@@ -112,13 +130,15 @@
   (let ((abs (sh/path-join root rel)))
     (if (sh/dir-p abs) (s/sort-strings (walk-lean-entries abs rel (sys-readdir abs) nil)) nil)))
 
-;; Check that every filename (or its quoted stem without ".aln") appears in haystack; return count of missing files.
+;; Existing .aln shorthand remains valid. An .als file needs its explicit extension.
 (def- check-wired-list ((label str) (files (list str)) (haystack str) (fails i64)) -> i64 !io
   (if (null files)
     fails
     (let* ((f (car files))
-           (stem (if (s/ends-with f ".aln") (sub f 0 (fx- (len f) 4)) f))
-           (ok (or (tok-contains haystack f) (s/contains haystack (cat "\"" stem "\"")))))
+           (ok (if (s/ends-with f ".als")
+                 (names-test-p haystack label f)
+                 (or (tok-contains haystack f)
+                     (s/contains haystack (cat "\"" (strip-alien-ext f) "\""))))))
       (if ok
         (check-wired-list label (cdr files) haystack fails)
         (progn
@@ -152,7 +172,7 @@
 ;; Report each test directly in tests tree rel whose name also exists in one of its subfolders: a flat copy that an
 ;; older branch brought back beside the moved test.
 (def- check-flat-copies ((root str) (rel str) (fails i64)) -> i64 (!io !fs-ro !try)
-  (let ((files (dir-matching (sh/path-join root rel) "_test.aln")))
+  (let ((files (dir-matching-any (sh/path-join root rel) (list "_test.aln" "_test.als"))))
     (flat-copies-loop rel files (nested-names files (make-map)) fails)))
 
 ;; Map the basename of every path in a subfolder to that path.
@@ -242,22 +262,36 @@
       (print-err (cat "[FAIL] " label ": " (car ds)))
       (report-sorted label (cdr ds) (fx+ n 1)))))
 
-;; True when the runner or Makefile text names test f of tests tree rel exactly: quoted, as its path under rel with or
-;; without .aln or as its full path, or as a word of a make recipe. A longer name that contains it does not count.
+;; True when the runner or Makefile text names test f of tests tree rel exactly: quoted, as
+;; its source path, its legacy .aln stem, or as a make word.
 (def- names-test-p ((haystack str) (rel str) (f str)) -> bool
   (let ((word (cat " " rel "/" f)))
-    (or (s/contains haystack (cat "\"" f "\"")) (s/contains haystack (cat "\"" (sub f 0 (fx- (len f) 4)) "\""))
+    (or (s/contains haystack (cat "\"" f "\""))
+        (and (s/ends-with f ".aln")
+             (s/contains haystack (cat "\"" (strip-alien-ext f) "\"")))
         (names-path-p haystack (cat rel "/" f))
-        (s/contains haystack (cat word " ")) (s/contains haystack (cat word ";")) (s/contains haystack (cat word "\n")))))
+        (s/contains haystack (cat word " "))
+        (s/contains haystack (cat word ";"))
+        (s/contains haystack (cat word "\n")))))
 
-;; In-memory check of names-test-p: every accepted spelling, then longer names, bare tails and messages that must not count.
+;; In-memory check of names-test-p across both .aln and .als spellings and negative decoys.
 (def- names-self-check () -> i64 !io
-  (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln"))))
-    (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")") (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
-             (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\"")) (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
-             (not (ok "run tests/w/x/a_test.aln.bak; echo \"[SKIP] tests/w/x/a_test.aln: no node\"")))
+  (let ((ok (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.aln")))
+        (oks (lambda ((hay str)) -> bool (names-test-p hay "tests/w" "x/a_test.als"))))
+    (if (and (ok "(\"x/a_test.aln\")") (ok "(job \"x/a_test\")")
+             (ok "'tests/w/x/a_test.aln'") (ok "run tests/w/x/a_test.aln; fi")
+             (not (ok "\"x/a_test.aln.bak\" \"x/a_test_old\""))
+             (not (ok "\"a_test.aln\" \"y/x/a_test.aln\""))
+             (not (ok (cat "run tests/w/x/a_test.aln.bak; "
+                           "echo \"[SKIP] tests/w/x/a_test.aln: no\"")))
+             (oks "(\"x/a_test.als\")") (not (oks "(job \"x/a_test\")"))
+             (oks "'tests/w/x/a_test.als'") (oks "run tests/w/x/a_test.als; fi")
+             (not (oks "\"x/a_test.als.bak\" \"x/a_test.aln\""))
+             (not (oks "\"a_test.als\" \"y/x/a_test.als\"")))
       0
-      (progn (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed") 1))))
+      (progn
+        (print-err "[FAIL] check-test-hygiene: internal test-name matching self-check failed")
+        1))))
 
 ;; Print one failure per file that the text does not name; returns fails plus their count.
 (def- unnamed-tests ((files (list str)) (rel str) (haystack str) (fails i64)) -> i64 !io
@@ -269,16 +303,30 @@
        (print-err (cat "[FAIL] " rel ": unwired file '" (car files) "'"))
        (unnamed-tests (cdr files) rel haystack (fx+ fails 1))))))
 
-;; Check that the text names every *_test.aln file of tests tree rel and its folders. Anything test_tree cannot vouch for
-;; fails too, repeated file names included, so a stray copy cannot pass as the wired test whose name it shares.
-(def- check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
-  (let ((w (tt/tree (sh/path-join root rel) "_test.aln")))
-    (unnamed-tests (pick-matching (car w) "_test.aln" nil) rel haystack (fx+ fails (report-diags rel (cdr w))))))
+;; Flag repeated basenames among files ending in suffix across folders.
+(def- dup-suffix-errors ((files (list str)) (suffix str) (seen (map str str))
+                         (acc (list str))) -> (list str)
+  (if (null files)
+    (reverse acc)
+    (let* ((f (car files))
+           (name (sh/basename f))
+           (hit (s/ends-with f suffix)))
+      (dup-suffix-errors (cdr files) suffix (if hit (put seen name f) seen)
+        (if (and hit (has seen name))
+          (cons (cat f ": same file name as " (get seen name)) acc)
+          acc)))))
 
-;; True when basename-bearing path p names a Touch test file (test_*.aln or *_test.aln).
+;; Check that the text names every *_test.{aln,als} file of tests tree rel and its folders.
+(def- check-wired-tree ((root str) (rel str) (haystack str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((w (tt/tree (sh/path-join root rel) "_test.aln"))
+         (diags (append (cdr w) (dup-suffix-errors (car w) "_test.als" (make-map) nil))))
+    (unnamed-tests (pick-matching-any (car w) (list "_test.aln" "_test.als") nil)
+      rel haystack (fx+ fails (report-diags rel diags)))))
+
+;; True when basename-bearing path p names a test file (test_*.{aln,als} or *_test.{aln,als}).
 (def- touch-test-p ((p str)) -> bool
   (let ((b (sh/basename p)))
-    (or (and (s/starts-with b "test_") (s/ends-with b ".aln")) (s/ends-with b "_test.aln"))))
+    (or (and (s/starts-with b "test_") (alien-src-ext-p b)) (alien-test-suffix-p b))))
 
 ;; True when relative path k is canonical: non-empty segments separated by single "/", none "." or "..".
 (def- canonical-rel-p ((k str)) -> bool
@@ -292,18 +340,19 @@
        (fx< (string-find k "/./" 0) 0)
        (fx< (string-find k "/../" 0) 0)))
 
-;; Register the Touch paths named by execution arguments ls (each "tests/touch/<rel>") into the set, queueing new
-;; canonical ones and reporting every non-canonical spelling (the bare "tests/touch/" prefix that runners join with a
-;; stem is not a path). Returns #(set queue errs).
-(def- touch-reg-add ((ls (list str)) (set (map str bool)) (q (list str)) (errs (list str))) -> any
+;; Register exact Touch paths and queue each new canonical path. Returns #(set queue errs).
+(def- touch-reg-add ((ls (list str)) (set (map str bool)) (q (list str))
+                     (errs (list str))) -> any
   (if (null ls)
     (vec set q errs)
     (let* ((l (car ls))
-           (k (if (and (s/starts-with l "tests/touch/") (not (equal l "tests/touch/"))) (sub l 12 (len l)) nil)))
+           (k (if (and (s/starts-with l "tests/touch/") (not (equal l "tests/touch/")))
+                (sub l 12 (len l)) nil)))
       (cond
         ((null k) (touch-reg-add (cdr ls) set q errs))
         ((not (canonical-rel-p k))
-         (touch-reg-add (cdr ls) set q (cons (cat "registered path is not canonical: \"" l "\"") errs)))
+         (touch-reg-add (cdr ls) set q
+           (cons (cat "registered path is not canonical: \"" l "\"") errs)))
         ((has set k) (touch-reg-add (cdr ls) set q errs))
         (t (touch-reg-add (cdr ls) (put set k t) (cons k q) errs))))))
 
@@ -441,10 +490,15 @@
                             (push-args args "" 1 env rest))
                           mod defs acc next errs))
              ((equal-any-str h (list "alien-regress" "alien-regress-checked"))
-              (let ((stem (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (car (cdr (cdr args))) nil)))
+              (let ((stem (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                            (car (cdr (cdr args))) nil)))
                 (reach-body (push-args args h 1 env call) mod defs
-                  (if (stringp stem) (cons (cat "tests/touch/" stem ".aln") acc) acc) next
-                  (if (stringp stem) errs (cons (cat h " call whose stem argument is not a string literal") errs)))))
+                  ;; These two runner functions append .aln, not a source extension lookup.
+                  (if (stringp stem) (cons (cat "tests/touch/" stem ".aln") acc) acc)
+                  next
+                  (if (stringp stem)
+                    errs
+                    (cons (cat h " call whose stem argument is not a string literal") errs)))))
              (t (reach-body (push-args args h 1 env call) mod defs acc next errs)))))))))
 
 ;; The definition a symbol n names inside module prefix mod: nothing when a lexical binder shadows it, else the
@@ -491,10 +545,12 @@
            (kind (if (has inv k) (get inv k) "absent"))
            (base (sh/basename k)))
       (cond
-        ((and (equal kind "f") (s/ends-with k ".aln"))
+        ((and (equal kind "f") (alien-src-ext-p k))
          (let* ((rd (try-read (sh/path-join root (cat "tests/touch/" k))))
-                (ex (if (car rd) (exec-strs (cdr rd) "") (vec nil 0 (cat "unreadable (" (cdr rd) ")") nil)))
-                (r (touch-reg-add (at ex 0) set (cdr q) (append (script-errs k (at ex 3)) errs))))
+                (ex (if (car rd) (exec-strs (cdr rd) "")
+                      (vec nil 0 (cat "unreadable (" (cdr rd) ")") nil)))
+                (r (touch-reg-add (at ex 0) set (cdr q)
+                     (append (script-errs k (at ex 3)) errs))))
            (touch-reg-drain root inv (at r 0) (at r 1)
              (if (null (at ex 2)) (at r 2) (cons (cat "registered script tests/touch/" k " " (at ex 2)) (at r 2))))))
         ((equal kind "f") (touch-reg-drain root inv set (cdr q) errs))
@@ -754,8 +810,7 @@
                            (cons (cat "lib/ml_mobile/" (mlm-dots-to-slashes (sub (car names) 10 (len (car names)))) ".aln") acc)))
     (t (mlm-lib-import-paths (cdr names) acc))))
 
-;; The walked file that an import of `name` loads in a compile whose entry file is in folder `dir`, or nil for a module
-;; outside these trees. As in the compiler, the entry's own folder comes first, then lib/, whichever module imports it.
+;; Follow the compiler's current .aln-only module lookup, not entry-file extensions.
 (def- mlm-import-path ((texts (map str str)) (name str) (dir str)) -> (? str)
   (let* ((rel (cat (mlm-dots-to-slashes name) ".aln")) (p (sh/path-join dir rel)))
     (cond ((has texts p) p)
@@ -784,12 +839,13 @@
   (let ((dir (sh/dirname script)))
     (mlm-imports-walk texts (mlm-resolve-imports texts (mlm-parsed-import-names (get texts script)) dir nil) dir (make-map) nil)))
 
-;; The .aln files among the paths `ps`, each compiled as an entry file, and every walked module they import.
+;; The .aln/.als files among `ps`, each compiled as an entry file, and their walked imports.
 (def- mlm-entry-imports ((texts (map str str)) (ps (list str))) -> (list str)
   (cond
     ((null ps) nil)
-    ((s/ends-with (car ps) ".aln")
-     (append (mlm-imports-walk texts (list (car ps)) (sh/dirname (car ps)) (make-map) nil) (mlm-entry-imports texts (cdr ps))))
+    ((alien-src-ext-p (car ps))
+     (append (mlm-imports-walk texts (list (car ps)) (sh/dirname (car ps)) (make-map) nil)
+             (mlm-entry-imports texts (cdr ps))))
     (t (mlm-entry-imports texts (cdr ps)))))
 
 ;; C text with // and /* */ comments removed (string and character literals kept), so a commented-out include
@@ -983,9 +1039,12 @@
   (let ((sc (mlm-lookup id scripts)))
     (cond
       ((not (null sc)) (and (has suites sc) (has (cdr (get suites sc)) path)))
+      ;; The in-process runner globs .aln. An .als file must use an explicit suite input.
       ((equal id "pure") (and (s/starts-with path "lib/ml_mobile/") (s/ends-with path ".aln")))
       ((equal id "fmt") (s/ends-with path ".aln"))
-      ((equal id "size") (or (s/ends-with path ".aln") (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")))
+      ((equal id "size")
+       (or (s/ends-with path ".aln") (s/ends-with path ".c")
+           (s/ends-with path ".h") (s/ends-with path ".m")))
       ((equal id "manifest") (or (equal path "tests/ml_mobile/manifest.txt") (equal path "tests/ml_mobile/run_ml_mobile_tests.aln")))
       (t nil))))
 
@@ -1099,7 +1158,8 @@
                       (equal (mlm-headers texts (list "tests/ml_mobile/y.c") nil) (list "tests/ml_mobile/harness/n.h"))
                       (equal (mlm-search-flags (list "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni" "-Itests/ml_mobile/harness"))
                              (list "-Itests/ml_mobile/harness")))))
-    (if (and root-ok dir-ok q-ok bar-q-ok mid-ok mid-imp-ok span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
+    (if (and root-ok dir-ok q-ok bar-q-ok mid-ok mid-imp-ok
+             span-ok imp-ok bar-imp-ok sib-imp-ok inc-ok)
       0
       (mlm-fail "internal ml_mobile scanner self-check failed"))))
 
@@ -2095,26 +2155,25 @@
 (def- mc-registered ((xs (list str)) (set (map str bool))) -> (map str bool)
   (cond
     ((null xs) set)
-    ((and (s/starts-with (car xs) "tests/multicore/") (s/ends-with (car xs) ".aln"))
+    ((and (s/starts-with (car xs) "tests/multicore/") (alien-src-ext-p (car xs)))
      (mc-registered (cdr xs) (put set (car xs) t)))
     (t (mc-registered (cdr xs) set))))
 
-;; True when every byte of s from i on is a lower-case letter, a digit or an underscore. The runner builds file
-;; names from suite names, so "/" and ".." must never get in.
+;; True when every byte of s from i on is a lower-case letter, a digit or an underscore.
 (def- mc-name-p ((s str) (i i64)) -> bool
   (if (fx>= i (len s)) (fx> i 0)
     (let ((b (byte s i)))
       (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
            (mc-name-p s (fx+ i 1))))))
 
-;; The path of one manifest entry, or nil unless it is exactly (list "name" "tests/multicore/<file>.aln") with a
-;; [a-z0-9_]+ name.
+;; Path of one manifest entry, or nil unless (list "name" "tests/multicore/*.{aln,als}").
 (def- mc-entry-path ((e any)) -> (? str)
   (if (and (pairp e) (symbolp (car e)) (equal (str (car e)) "list") (fx= (len e) 3)
            (stringp (nth 1 e)) (stringp (nth 2 e)))
     (let ((p (nth 2 e)))
-      (if (and (mc-name-p (nth 1 e) 0) (s/starts-with p "tests/multicore/") (s/ends-with p ".aln")
-               (canonical-rel-p p)) p nil))
+      (if (and (mc-name-p (nth 1 e) 0) (s/starts-with p "tests/multicore/")
+               (alien-src-ext-p p) (canonical-rel-p p))
+        p nil))
     nil))
 
 ;; Collect the manifest paths of the entries es as (set . diagnostics): each entry has the strict two-string
@@ -2275,17 +2334,25 @@
              (mt-r (cat (read-aln-code (sh/path-join root "tests/multi_target/toolchain/compiler_concat_test.aln"))
                         (cat (read-aln-code (sh/path-join root "tests/multi_target/platforms/phase2b_apple_test.aln"))
                              (read-aln-code (sh/path-join root "tests/multi_target/runtime/embedded_perf_lib_test.aln")))))
-             (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" 0)))
-             (f1 (check-wired-paths "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt f0))
+             (tsfxs (list "_test.aln" "_test.als"))
+             (f0 (check-flat-copies root "tests/compiler"
+                   (check-flat-copies root "tests/multi_target" 0)))
+             (f1 (check-wired-paths "tests/compiler"
+                   (dir-matching-any (sh/path-join root "tests/compiler") tsfxs) xrt f0))
              (f2 (check-wired-tree root "tests/web" web-r (fx+ f1 (names-self-check))))
-             (f3 (check-wired-list "tests/browser" (dir-either (sh/path-join root "tests/browser") "test_" ".aln" "_test.aln") br-r f2))
+             (f3 (check-wired-list "tests/browser"
+                   (dir-alien-tests (sh/path-join root "tests/browser")) br-r f2))
              (f4 (check-touch-tree root f3))
-             (f5 (check-wired-list "tests/mvc" (dir-either (sh/path-join root "tests/mvc") "test_" ".aln" "_test.aln") mvc-r f4))
-             (f5s (check-wired-list "tests/surface" (dir-either (sh/path-join root "tests/surface") "test_" ".aln" "_test.aln") surf-r f5))
+             (f5 (check-wired-list "tests/mvc"
+                   (dir-alien-tests (sh/path-join root "tests/mvc")) mvc-r f4))
+             (f5s (check-wired-list "tests/surface"
+                    (dir-alien-tests (sh/path-join root "tests/surface")) surf-r f5))
              (f5a (check-wired-tree root "tests/audio_rt" art-r f5s))
-             (f5b (check-wired-list "tests/media" (dir-either (sh/path-join root "tests/media") "test_" ".aln" "_test.aln") media-r f5a))
+             (f5b (check-wired-list "tests/media"
+                    (dir-alien-tests (sh/path-join root "tests/media")) media-r f5a))
              (f5m (fx+ f5b (check-mlm-manifest root)))
-             (f6 (check-mt-list root (dir-matching (sh/path-join root "tests/multi_target") "_test.aln") mt-r f5m))
+             (f6 (check-mt-list root
+                   (dir-matching-any (sh/path-join root "tests/multi_target") tsfxs) mt-r f5m))
              (f6a (check-acr-fixtures root f6))
              (f7 (check-all-lean-wiring root mk-code f6a))
              (f8 (fx+ f7 (fx+ (check-verify-prereqs (s/split-lines mk))

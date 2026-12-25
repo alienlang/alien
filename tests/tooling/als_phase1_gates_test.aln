@@ -1,0 +1,515 @@
+;;; tests/tooling/als_phase1_gates_test.aln -- End-to-end Phase 1 .als dual-accept
+;;; regression suite for tools/scripts/check_pre_push.aln and
+;;; tools/scripts/check-test-hygiene.aln using real temp Git and workspace repos.
+;;; Usage:
+;;;   ./build/alien -O1 --strict-types --verify-ir --lib-dir lib \
+;;;     --file tests/tooling/als_phase1_gates_test.aln --run main
+;;;   ./build/alien -O2 --strict-types --verify-ir --lib-dir lib \
+;;;     --file tests/tooling/als_phase1_gates_test.aln --run main
+;;;   ./build/alien -O2 --gc-size 65536 --strict-types --verify-ir --lib-dir lib \
+;;;     --file tests/tooling/als_phase1_gates_test.aln --run main
+
+(import sh :as sh)
+
+;; Record one assertion outcome and return updated failure count.
+(def- chk ((ok bool) (msg str) (fails i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fails)
+    (progn (print-err (cat "  [FAIL] " msg)) (fx+ fails 1))))
+
+;; True when needle appears anywhere inside hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Build a 1-byte string containing raw byte b0.
+(def- b1 ((b0 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b0)))
+
+;; Decode fixture bytes without embedding non-ASCII bytes in this source file.
+(def- fixture-bytes ((s str)) -> str !exec
+  (at (sys-exec (list "printf" "%b" s) "") 1))
+
+;; Repeat string s n times into a fresh string buffer.
+(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+(def- rep-str ((s str) (n i64)) -> str
+  (rep-loop s n (strbuf-new (fx* (len s) n))))
+
+;; Strip trailing CR/LF/space bytes from s.
+(def- trim-end ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0)
+             (let ((c (at s (fx- n 1))))
+               (or (fx= c 10) (fx= c 13) (fx= c 32))))
+      (trim-end (sub s 0 (fx- n 1)))
+      s)))
+
+;; Isolated Git environment hiding caller config and parent repository vars.
+(def- git-env ((root str)) -> (list (pair str (? str)))
+  (let ((bin (sh/path-join root "build")))
+    (list (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil)
+          (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_OBJECT_DIRECTORY" nil)
+          (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
+          (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+          (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_NO_REPLACE_OBJECTS" nil)
+          (cons "GIT_GRAFT_FILE" nil)
+          (cons "ALIEN_TRUSTED_BIN_DIR" bin)
+          (cons "ALIEN_TRUSTED_RUN" (sh/path-join bin "alien-run"))
+          (cons "ALIEN_TRUSTED_FMT" (sh/path-join bin "alien-fmt")))))
+
+;; Run git inside td under isolated env, raising on non-zero exit.
+(def- git-ok ((root str) (td str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir td (git-env root)
+             (append (list "git" "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+                           "-c" "user.name=Test Dev" "-c" "user.email=dev@open.example")
+                     args)
+             "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "git failed: " (at r 2))))))
+
+;; Write txt to repo-relative path rel under td, creating parent dirs.
+(def- wr ((td str) (rel str) (txt str)) -> bool !fs
+  (let ((p (sh/path-join td rel)))
+    (if (sh/mkdir-p (sh/dirname p))
+      (progn (write-file p txt) t)
+      (error (cat "cannot mkdir for " rel)))))
+
+;; Run a shell snippet inside td, raising on failure.
+(def- sh-ok ((td str) (cmd str)) -> str !exec
+  (let ((r (sh/exec-in-dir td nil (list "/bin/sh" "-c" cmd) "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "sh failed: " (at r 2))))))
+
+;; Assert exit code and output substring of a command result.
+(def- check-out ((rc i64) (out str) (want-rc i64) (needle str) (msg str)
+                 (fails i64)) -> i64 !io
+  (let* ((rc-ok (fx= rc want-rc))
+         (ok (and rc-ok (or (equal needle "") (has-sub out needle)))))
+    (chk ok (if ok msg (cat msg " [rc=" (str rc) " out=" (trim-end out) "]")) fails)))
+
+;; Run check_pre_push.aln inside td and assert exit code and needle.
+(def- expect-pp ((root str) (td str) (args (list str)) (want-rc i64) (needle str) (msg str)
+                 (fails i64)) -> i64 (!io !exec)
+  (let ((r (sh/exec-in-dir td (git-env root)
+             (append (list (sh/path-join root "build/alien-run")
+                           "--lib-dir" (sh/path-join root "lib")
+                           (sh/path-join root "tools/scripts/check_pre_push.aln"))
+                     args)
+             "")))
+    (check-out (at r 0) (cat (at r 1) (at r 2)) want-rc needle msg fails)))
+
+;; Run check-test-hygiene.aln inside td and assert exit code and needle.
+(def- expect-hyg ((root str) (td str) (want-rc i64) (needle str) (msg str)
+                  (fails i64)) -> i64 (!io !exec)
+  (let ((r (sh/exec-in-dir td nil
+             (list (sh/path-join root "build/alien-run")
+                   "--lib-dir" (sh/path-join root "lib")
+                   "--lib-dir" (sh/path-join root "tools/scripts")
+                   "--lib-dir" (sh/path-join root "tests/acr")
+                   (sh/path-join root "tools/scripts/check-test-hygiene.aln"))
+             "")))
+    (check-out (at r 0) (cat (at r 1) (at r 2)) want-rc needle msg fails)))
+
+;; Reset td back to commit sha and remove untracked files.
+(def- reset-to ((root str) (td str) (sha str)) -> str !exec
+  (progn (git-ok root td (list "reset" "--hard" "-q" sha))
+         (git-ok root td (list "clean" "-fdq"))))
+
+;; Stage all changes in td and commit with msg; return new HEAD SHA.
+(def- commit-all ((root str) (td str) (msg str)) -> str !exec
+  (progn (git-ok root td (list "add" "-A"))
+         (git-ok root td (list "commit" "-q" "-m" msg))
+         (trim-end (git-ok root td (list "rev-parse" "HEAD")))))
+
+;; Seed a real temp Git repo for check_pre_push .als tests and return base SHA c0.
+(def- seed-pp-repo ((root str) (td str)) -> str (!fs !exec)
+  (let* ((_i (git-ok root td (list "init" "-q" "-b" "main")))
+         (_cp (sh-ok td (cat "mkdir -p lib/devtools tools/scripts/pre_push bench/verify && "
+                             "cp '" root "'/lib/*.al[ns] lib/ && "
+                             "cp '" root "/lib/devtools/ci_coverage.aln' lib/devtools/ && "
+                             "cp -R '" root "/tools/scripts/pre_push' tools/scripts/ && "
+                             "cp '" root "/tools/scripts/check_pre_push.aln' "
+                             "tools/scripts/ && "
+                             "cp '" root "/tools/scripts/perf_guard_tradeoff.aln' "
+                             "tools/scripts/ && "
+                             "cp '" root "/tools/scripts/perf_guard_verdict.aln' "
+                             "tools/scripts/")))
+         (_s1 (wr td "lib/als_probe_mod.als"
+                (cat "(module als_probe_mod (export probe-ok)\n"
+                     "  (def probe-ok () -> bool t))\n")))
+         (_s2 (wr td "bench/verify/check-lean-extraction.aln"
+                (cat "(import sh :as sh)\n"
+                     "(def- arg-after ((xs (list str)) (k str)) -> str\n"
+                     "  (cond ((or (null xs) (null (cdr xs))) \"\")\n"
+                     "        ((equal (car xs) k) (cadr xs))\n"
+                     "        (t (arg-after (cdr xs) k))))\n"
+                     "(def xa-cli-main () -> i64 (!io !fs-ro !try)\n"
+                     "  (let* ((a (sys-argv))\n"
+                     "         (ff (arg-after a \"--files-file\"))\n"
+                     "         (txt (if (equal ff \"\") \"\" (sh/read-file-or ff \"\")))\n"
+                     "         (p \"check_foo_extraction.als\")\n"
+                     "         (hit (fx>= (string-find txt p 0) 0)))\n"
+                     "    (cond ((member \"--has-triggers\" a) (if hit 0 3))\n"
+                     "          (hit (progn (print \"EXTRACTION_SENTINEL\") 1))\n"
+                     "          (t 0))))\n")))
+         (_s3 (wr td "notes.txt" "base\n"))
+         (_s4 (wr td "old/move_me.als" "(def  mv1   ( )\n -> i64\n   1 )\n"))
+         (_s4n (wr td "old/cross.aln" "(def  cross   ( )\n -> i64\n   1 )\n"))
+         (_s5 (wr td "tools/os_lean_extract.aln" "; stub\n"))
+         (_s6 (wr td "tools/os_unified_extract.aln" "; stub\n"))
+         (_s7 (wr td "tools/os_whole_audit.aln" "; stub\n"))
+         (_s8 (wr td "tests/browser/check_browser_extraction.aln" "; stub\n")))
+    (commit-all root td "init")))
+
+;; Check clean .als admission, non-alien-run shebang rejection, and LOC caps.
+(def- pp-test-clean-and-caps ((root str) (td str) (c0 str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((st (list "--staged" "--trusted-ref" c0))
+         (ok-src "(def-leaf add1 ((x i64)) -> i64 (+ x 1))\n")
+         (_w1 (list (wr td "src/k.als" ok-src) (wr td "lib/als_test/k.als" ok-src)
+                    (wr td "tools/k.als" ok-src) (wr td "ext/ml/k.als" ok-src)
+                    (wr td "tests/k.als" ok-src) (wr td "docs/rendered/ok.als" ok-src)
+                    (wr td "tools/run_s.als" (cat "#!/usr/bin/env alien-run\n" ok-src))))
+         (_x1 (sh-ok td "chmod +x tools/run_s.als"))
+         (_a1 (git-ok root td (list "add" "-A")))
+         (f1 (expect-pp root td st 0 "0 violations"
+               "clean .als files across src/lib/tools/ext/tests/docs-rendered pass" fails))
+         (c1 (commit-all root td "clean als"))
+         (f2 (expect-pp root td (list "--base" c0 "--head" c1 "--trusted-ref" c0
+                                      "--skip-review-trailer")
+               0 "0 violations" "committed clean .als files pass pre-push gate" f1))
+         (_r1 (reset-to root td c0))
+         (_ws (wr td "src/bad_sh.als" "#!/usr/bin/env python3\nprint(1)\n"))
+         (_as (git-ok root td (list "add" "src/bad_sh.als")))
+         (f3 (expect-pp root td st 1 "Pure-Alien freeze"
+               ".als with python3 shebang still rejected by shebang watch" f2))
+         (_r2 (reset-to root td c0))
+         (_wl1 (wr td "src/over.als" (rep-str ";; x\n" 3001)))
+         (_al1 (git-ok root td (list "add" "src/over.als")))
+         (f4 (expect-pp root td st 1
+               "file LOC cap exceeded: src/over.als has 3001 lines > 3000"
+               "src/*.als > 3000 LOC rejected" f3))
+         (_r3 (reset-to root td c0))
+         (_wl2 (wr td "src/exact.als" (rep-str ";; x\n" 3000)))
+         (_al2 (git-ok root td (list "add" "src/exact.als")))
+         (f5 (expect-pp root td st 0 "0 violations" "src/*.als == 3000 LOC passes" f4))
+         (_r4 (reset-to root td c0))
+         (_wl3 (wr td "lib/als_test/over.als" (rep-str ";; x\n" 2001)))
+         (_al3 (git-ok root td (list "add" "lib/als_test/over.als")))
+         (f6 (expect-pp root td st 1
+               "file LOC cap exceeded: lib/als_test/over.als has 2001 lines > 2000"
+               "lib/*.als > 2000 LOC rejected" f5))
+         (_r5 (reset-to root td c0))
+         (_wl4 (wr td "tools/over.als" (rep-str ";; x\n" 3001)))
+         (_al4 (git-ok root td (list "add" "tools/over.als")))
+         (f7 (expect-pp root td st 1
+               "file LOC cap exceeded: tools/over.als has 3001 lines > 3000"
+               "tools/*.als > 3000 LOC rejected" f6))
+         (_r6 (reset-to root td c0))
+         (_wl5 (wr td "lib/als_test/exact.als" (rep-str ";; x\n" 2000)))
+         (_wl6 (wr td "src/decoy.alsx" (rep-str ";; x\n" 3005)))
+         (_al5 (git-ok root td (list "add" "lib/als_test/exact.als" "src/decoy.alsx")))
+         (f8 (expect-pp root td st 0 "0 violations"
+               "lib/*.als == 2000 LOC and non-Alien .alsx decoy pass" f7)))
+    (progn (reset-to root td c0) f8)))
+
+;; Check alien-fmt, pure-moves, binary-diff, em/en-dash, symlink, extraction, and Sweep #45.
+(def- pp-test-gates ((root str) (td str) (c0 str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((st (list "--staged" "--trusted-ref" c0))
+         (bad-fmt (cat "(def-leaf add1 ((x i64))\n  -> i64\n"
+                       "    (let ((a 1))\n      (let ((b 2))\n"
+                       "        (+ x (+ a b)))))\n"))
+         (_wf (wr td "tests/bad_fmt.als" bad-fmt))
+         (_af (git-ok root td (list "add" "tests/bad_fmt.als")))
+         (f1 (expect-pp root td st 1 "alien-fmt --check failed"
+               "unformatted .als rejected by alien-fmt --check (staged)" fails))
+         (cf (commit-all root td "bad fmt als"))
+         (f2 (expect-pp root td (list "--base" c0 "--head" cf "--trusted-ref" c0
+                                      "--skip-review-trailer")
+               1 "alien-fmt --check failed"
+               "unformatted .als rejected by alien-fmt --check (committed)" f1))
+         (_r1 (reset-to root td c0))
+         (_mv (sh-ok td "mkdir -p moved && git mv old/move_me.als moved/move_me.als"))
+         (f4 (expect-pp root td st 1 "alien-fmt --check failed"
+               "moving unformatted .als does not bypass the trusted .aln-only waiver" f2))
+         (_r2 (reset-to root td c0))
+         (_mv2 (git-ok root td (list "mv" "old/cross.aln" "old/cross.als")))
+         (f4c (expect-pp root td st 1 "alien-fmt --check failed"
+                "an .aln-to-.als move does not inherit the old format waiver" f4))
+         (_r2c (reset-to root td c0))
+         (_wb (wr td "docs/bin.als" (cat ";; " (b1 0) "\n")))
+         (_ab (git-ok root td (list "add" "docs/bin.als")))
+         (f5 (expect-pp root td st 1 "binary-classified diff forbidden"
+               "binary-classified .als rejected (staged)" f4c))
+         (cb (commit-all root td "bin als"))
+         (f6 (expect-pp root td (list "--base" c0 "--head" cb "--trusted-ref" c0
+                                      "--skip-review-trailer")
+               1 "binary-classified diff in outgoing commit"
+               "binary-classified .als rejected (committed)" f5))
+         (_r3 (reset-to root td c0))
+         (_wem (wr td "tests/em.als" (cat ";; " (fixture-bytes "\\0342\\0200\\0224") "\n")))
+         (_aem (git-ok root td (list "add" "tests/em.als")))
+         (f7 (expect-pp root td st 1 "disallowed em/en-dash"
+               "em-dash U+2014 in .als rejected" f6))
+         (_r4 (reset-to root td c0))
+         (_wen (wr td "tests/EN.ALS" (cat ";; " (fixture-bytes "\\0342\\0200\\0223") "\n")))
+         (_aen (git-ok root td (list "add" "tests/EN.ALS")))
+         (f8 (expect-pp root td st 1 "disallowed em/en-dash"
+               "en-dash U+2013 in uppercase .ALS rejected" f7))
+         (_style (list (wr td "tests/width.als" (cat ";; " (rep-str "x" 93) "\n"))
+                       (wr td "tests/nonascii.als"
+                         (cat ";; " (fixture-bytes "\\0303\\0251") "\n"))))
+         (_ast (git-ok root td (list "add" "tests/width.als" "tests/nonascii.als")))
+         (f8w (expect-pp root td st 1 "at most 95 columns: tests/width.als"
+                "96-column Typed Alien-S line is rejected" f8))
+         (f8a (expect-pp root td st 1 "at most 95 columns: tests/nonascii.als"
+                "non-ASCII Typed Alien-S line is rejected" f8w))
+         (_r5 (reset-to root td c0))
+         (_ls (sh-ok td "ln -s notes.txt root_link.als && git add root_link.als"))
+         (f9 (expect-pp root td st 1
+               "symlink forbidden on tracked source/doc/budget path: root_link.als"
+               "root-level .als symlink rejected" f8a))
+         (_r6 (reset-to root td c0))
+         (_lx (wr td "docs/check_foo_extraction.als" "(def ok () -> i64 0)\n"))
+         (_ax (git-ok root td (list "add" "docs/check_foo_extraction.als")))
+         (f10 (expect-pp root td st 1 "EXTRACTION_SENTINEL"
+                "*check*extraction.als triggers trusted Lean extraction gate" f9))
+         (_r7 (reset-to root td c0))
+         (_ln (wr td "docs/normal_note.als" "(def ok () -> i64 0)\n"))
+         (_an (git-ok root td (list "add" "docs/normal_note.als")))
+         (f11 (expect-pp root td st 0 "0 violations"
+                "ordinary docs/*.als does not trigger Lean extraction gate" f10))
+         (_r8 (reset-to root td c0))
+         ;; Sweep #45: moved bench/alien_os/results/metal_boot_gif_meta.json needs review.
+         (_wm (wr td "bench/alien_os/results/metal_boot_gif_meta.json" "{\"frames\":1}\n"))
+         (cm (commit-all root td "update metal boot gif meta"))
+         (f12 (expect-pp root td (list "--base" c0 "--head" cm "--trusted-ref" c0)
+                1 "missing git Reviewed-By: trailer"
+                "Sweep #45: bench/alien_os/results/metal_boot_gif_meta.json gated" f11)))
+    (progn (reset-to root td c0) f12)))
+
+;; Check trusted archive includes lib/*.als via :(glob)lib/*.al[ns].
+(def- pp-test-trusted-lib-als ((root str) (td str) (c0 str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((_r0 (reset-to root td c0))
+         (_h (wr td "tools/scripts/pre_push/check-dir-density.aln"
+               (cat "(import sh :as sh)\n"
+                    "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
+                    "  (let* ((p (sh/getenv-or \"ALIEN_SCRIPT_PATH\" \"\"))\n"
+                    "         (d (sh/dirname (sh/dirname (sh/dirname (sh/dirname p))))))\n"
+                    "    (if (sh/file-p (cat d \"/lib/als_probe_mod.als\"))\n"
+                    "      (progn (print \"[PASS] check-dir-density ok\") 0) 1)))\n")))
+         (c1 (commit-all root td "trusted helper checks archived lib file"))
+         (_w (wr td "notes.txt" "v2\n"))
+         (_a (git-ok root td (list "add" "notes.txt")))
+         (f1 (expect-pp root td (list "--staged" "--trusted-ref" c1) 0 "0 violations"
+               "run-trusted-script archives lib/*.als via :(glob)lib/*.al[ns]" fails)))
+    (progn (reset-to root td c0) f1)))
+
+;; Seed a temp workspace for check-test-hygiene.aln mirroring real repo runners and test trees.
+(def- seed-hyg-repo ((root str) (td str)) -> bool !exec
+  (let ((cmd (cat "set -eu; r='" root "'; d='" td "'; "
+                  "for f in Makefile .github/workflows/multi-target.yml "
+                  "tools/ci/multi-target.yml .github/workflows/windows-acr.yml "
+                  "tools/xa_run_tests.aln bench/verify/run_verify.aln "
+                  "tests/web/run_web_tests.aln tests/browser/run_browser_tests.aln "
+                  "tests/mvc/run_mvc_tests.aln tests/surface/run_surface_tests.aln "
+                  "tests/audio_rt/run_audio_rt_tests.aln tests/media/run_media_tests.aln "
+                  "tests/crypto/run_verify_crypto.aln tests/run_os_formal_test.aln "
+                  "tests/os/run_os_capstone_verify_test.aln "
+                  "tests/os/net/run_os_net_freestanding_test.aln "
+                  "tests/os/net/run_os_net_wl_access_test.aln "
+                  "tests/os/net/run_os_net_wl_v4_access_test.aln "
+                  "tests/os/net/run_os_net_wl_v4_composition_test.aln "
+                  "tests/os/boot/run_os_boot_sm_test.aln "
+                  "tests/os/boot/run_os_boot_m5_sm_test.aln "
+                  "tests/run_os_extract_lean_test.aln "
+                  "tests/os/run_os_unified_extract_test.aln "
+                  "tests/multi_target/toolchain/compiler_concat_test.aln "
+                  "tests/multi_target/platforms/phase2b_apple_test.aln "
+                  "tests/multi_target/runtime/embedded_perf_lib_test.aln; do "
+                  "mkdir -p \"$d/$(dirname \"$f\")\"; cp \"$r/$f\" \"$d/$f\"; done; "
+                  "for dir in tests/touch tests/ml_mobile lib/ml_mobile "
+                  "tests/acr tests/multicore; do "
+                  "mkdir -p \"$d/$(dirname \"$dir\")\"; cp -R \"$r/$dir\" \"$d/$dir\"; done; "
+                  "mkdir -p \"$d/tests/compiler\" \"$d/bench/verify/db\"")))
+    (progn (sh-ok td cmd) t)))
+
+;; Replace first occurrence of old with rep in file rel under td.
+(def- patch-file ((td str) (rel str) (old str) (rep str)) -> str (!fs !fs-ro)
+  (let* ((p (sh/path-join td rel))
+         (orig (read-file p))
+         (i (string-find orig old 0)))
+    (if (fx< i 0)
+      (error (cat "anchor not found in " rel ": " old))
+      (progn (write-file p (cat (sub orig 0 i) rep (sub orig (fx+ i (len old)) (len orig))))
+             orig))))
+
+;; Append txt to file rel under td and return original bytes.
+(def- append-file ((td str) (rel str) (txt str)) -> str (!fs !fs-ro)
+  (let* ((p (sh/path-join td rel)) (orig (read-file p)))
+    (progn (write-file p (cat orig txt)) orig)))
+
+;; Check .als enforcement across 8 test directories (compiler..media).
+(def- hyg-test-dirs ((root str) (td str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f0 (expect-hyg root td 0 "[PASS] check-test-hygiene:"
+               "clean seeded hygiene workspace passes baseline" fails))
+         (_w1 (list (wr td "tests/compiler/sub/s_comp_test.als" "(def main () 0)\n")
+                    (wr td "tests/compiler/s_comp_test.als" "(def main () 0)\n")
+                    (wr td "tests/multi_target/sub/s_mt_test.als" "(def main () 0)\n")
+                    (wr td "tests/multi_target/s_mt_test.als" "(def main () 0)\n")
+                    (wr td "tests/web/sub/s_web_test.als" "(def main () 0)\n")
+                    (wr td "tests/web/sub2/s_web_test.als" "(def main () 0)\n")
+                    (wr td "tests/audio_rt/sub/s_art_test.als" "(def main () 0)\n")
+                    (wr td "tests/browser/test_br_s.als" "(def main () 0)\n")
+                    (wr td "tests/mvc/mvc_s_test.als" "(def main () 0)\n")
+                    (wr td "tests/surface/test_sf_s.als" "(def main () 0)\n")
+                    (wr td "tests/media/med_s_test.als" "(def main () 0)\n")
+                    (wr td "tests/browser/test_decoy.alsx" "(def main () 0)\n")))
+         (r-bad (sh/exec-in-dir td nil
+                  (list (sh/path-join root "build/alien-run")
+                        "--lib-dir" (sh/path-join root "lib")
+                        "--lib-dir" (sh/path-join root "tools/scripts")
+                        "--lib-dir" (sh/path-join root "tests/acr")
+                        (sh/path-join root "tools/scripts/check-test-hygiene.aln"))
+                  ""))
+         (e-bad (at r-bad 2))
+         (f1 (chk (and (not (fx= (at r-bad 0) 0))
+                       (has-sub e-bad "tests/compiler: unwired file 'sub/s_comp_test.als'")
+                       (has-sub e-bad "'s_comp_test.als' is a flat copy of ")
+                       (has-sub e-bad "non-executable & unwired 'sub/s_mt_test.als'")
+                       (has-sub e-bad "'s_mt_test.als' is a flat copy of ")
+                       (has-sub e-bad "tests/web: unwired file 'sub/s_web_test.als'")
+                       (has-sub e-bad "sub2/s_web_test.als: same file name as ")
+                       (has-sub e-bad "tests/audio_rt: unwired file 'sub/s_art_test.als'")
+                       (has-sub e-bad "tests/browser: unwired file 'test_br_s.als'")
+                       (has-sub e-bad "tests/mvc: unwired file 'mvc_s_test.als'")
+                       (has-sub e-bad "tests/surface: unwired file 'test_sf_s.als'")
+                       (has-sub e-bad "tests/media: unwired file 'med_s_test.als'")
+                       (not (has-sub e-bad "test_decoy.alsx")))
+                  "hygiene rejects unwired/flat/dup .als across 8 suites & skips .alsx" f0))
+         (_rm (list (sh/rm-rf (sh/path-join td "tests/compiler/s_comp_test.als"))
+                    (sh/rm-rf (sh/path-join td "tests/multi_target/s_mt_test.als"))
+                    (sh/rm-rf (sh/path-join td "tests/web/sub2/s_web_test.als"))
+                    (sh/rm-rf (sh/path-join td "tests/web/sub2"))))
+         ;; Naming .aln in web runner must NOT falsely wire .als.
+         (ow0 (append-file td "tests/web/run_web_tests.aln"
+                "\n(def _w0 () \"sub/s_web_test.aln\")\n"))
+         (ob0 (append-file td "tests/browser/run_browser_tests.aln"
+                "\n(def _b0 () \"test_br_s.als.bak\")\n"))
+         (f2 (expect-hyg root td 1 "tests/web: unwired file 'sub/s_web_test.als'"
+               "naming sub/s_web_test.aln does NOT wire sub/s_web_test.als" f1))
+         (f2b (expect-hyg root td 1 "tests/browser: unwired file 'test_br_s.als'"
+                "a longer filename does not register an .als test" f2))
+         (_rw0 (write-file (sh/path-join td "tests/web/run_web_tests.aln") ow0))
+         (_rb0 (write-file (sh/path-join td "tests/browser/run_browser_tests.aln") ob0))
+         (_wire (list (append-file td "tools/xa_run_tests.aln"
+                        "\n(def _wc () \"tests/compiler/sub/s_comp_test.als\")\n")
+                      (append-file td "tests/multi_target/toolchain/compiler_concat_test.aln"
+                        "\n(def _wm () \"tests/multi_target/sub/s_mt_test.als\")\n")
+                      (append-file td "tests/web/run_web_tests.aln"
+                        "\n(def _ww () \"sub/s_web_test.als\")\n")
+                      (append-file td "tests/audio_rt/run_audio_rt_tests.aln"
+                        "\n(def _wa () \"sub/s_art_test.als\")\n")
+                      (append-file td "tests/browser/run_browser_tests.aln"
+                        "\n(def _wb () \"test_br_s.als\")\n")
+                      (append-file td "tests/mvc/run_mvc_tests.aln"
+                        "\n(def _wv () \"mvc_s_test.als\")\n")
+                      (append-file td "tests/surface/run_surface_tests.aln"
+                        "\n(def _ws () \"test_sf_s.als\")\n")
+                      (append-file td "tests/media/run_media_tests.aln"
+                        "\n(def _wd () \"med_s_test.als\")\n")))
+         (f3 (expect-hyg root td 0 "[PASS] check-test-hygiene:"
+               "properly wired .als tests pass across all 8 suites" f2b)))
+    f3))
+
+;; Touch accepts explicit paths, but its stem runners still append .aln.
+(def- hyg-test-touch ((root str) (td str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((runner "tests/touch/run_touch_tests.aln")
+         (p "tests/touch/unit/test_als_s.als")
+         (child "tests/touch/unit/sub_als_test.als")
+         (anchor (cat "(alien-regress dir \"R48 identity regressions\""
+                      " \"unit/test_r48_identity_regress\")"))
+         (_t1 (wr td p (cat "(def main () (list \"" child "\"))\n")))
+         (_t2 (wr td child "(def main () 0)\n"))
+         (f1 (expect-hyg root td 1 "tests/touch: unwired file 'unit/test_als_s.als'"
+               "touch rejects unwired .als test" fails))
+         (ot (patch-file td runner anchor
+               (cat "(progn " anchor " (alien-regress dir \"ALS\" \"unit/test_als_s\"))")))
+         (f2 (expect-hyg root td 1 "unit/test_als_s.aln is not a regular file"
+               "touch does not pretend an .aln stem resolves to .als" f1))
+         (_r0 (wr td runner ot))
+         (_r1 (patch-file td runner anchor
+                (cat "(progn " anchor " (run \"ALS\" (list \"build/alien-run\" \"" p "\")))")))
+         (f3 (expect-hyg root td 0 "[PASS] check-test-hygiene:"
+               "touch follows explicit .als scripts transitively" f2))
+         (_tb (wr td p "(def broken (\n"))
+         (f4 (expect-hyg root td 1 "does not parse"
+               "touch rejects malformed explicitly registered .als" f3)))
+    (progn (wr td runner ot) (sh/rm-rf (sh/path-join td p))
+           (sh/rm-rf (sh/path-join td child)) f4)))
+
+;; An explicit ML suite entry can use .als and import existing .aln modules.
+(def- hyg-test-ml ((root str) (td str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((manifest "tests/ml_mobile/manifest.txt")
+         (runner "tests/ml_mobile/test_format.aln")
+         (sib "tests/ml_mobile/als_sib.aln")
+         (entry "tests/ml_mobile/als_entry.als")
+         (anchor "\"tests/ml_mobile/harness/rt_format_harness.aln\"")
+         (_m1 (wr td entry "(import als_sib)\n(def main () 0)\n"))
+         (_m2 (wr td sib "(module als_sib (export g) (def g () 0))\n"))
+         (f1 (expect-hyg root td 1 (cat "file missing from the manifest: " entry)
+               "ml_mobile rejects unlisted .als files" fails))
+         (orig (append-file td manifest (cat sib " format\n" entry " format\n")))
+         (orun (patch-file td runner anchor (cat anchor " \"" entry "\"")))
+         (f2 (expect-hyg root td 0 "[PASS] check-test-hygiene:"
+               "ml_mobile follows an explicit .als entry's .aln import" f1))
+         (_m3 (wr td manifest (cat orig sib " pure\n" entry " format\n")))
+         (f3 (expect-hyg root td 1 sib "ml_mobile rejects an unmapped imported module" f2)))
+    (progn (wr td manifest orig) (wr td runner orun)
+           (sh/rm-rf (sh/path-join td entry)) (sh/rm-rf (sh/path-join td sib)) f3)))
+
+;; Multicore manifests take exact filenames, not implicit suffixes.
+(def- hyg-test-multicore ((root str) (td str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((runner "tests/multicore/run_multicore_tests.aln")
+         (p "tests/multicore/mc_als_test.als")
+         (anchor "(list \"pool\" \"tests/multicore/mc_pool_parity_test.aln\")")
+         (_w (wr td p "(def main () 0)\n"))
+         (f1 (expect-hyg root td 1 (cat "unwired test '" p "'")
+               "multicore rejects unwired .als test" fails))
+         (orig (patch-file td runner anchor (cat anchor " (list \"mc_als\" \"" p "\")")))
+         (f2 (expect-hyg root td 0 "[PASS] check-test-hygiene:"
+               "multicore accepts wired .als in (suites)" f1))
+         (_r (wr td runner orig))
+         (_d (patch-file td runner anchor (cat anchor " (list \"mc_bad\" \"" p "x\")"))))
+    (expect-hyg root td 1 "is not exactly (list name path)"
+      "multicore rejects a .alsx decoy in (suites)" f2)))
+
+;; Run both check_pre_push and check-test-hygiene .als test suites in private temp dirs.
+(def- run-all () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((root (sh/abs-path ".")))
+    (if (or (not (sh/exec-p (sh/path-join root "build/alien-run")))
+            (not (sh/exec-p (sh/path-join root "build/alien-fmt"))))
+      (chk nil "build/alien-run and build/alien-fmt required; run from repo root" 0)
+      (let* ((f1 (sh/with-temp-dir "als-phase1-pp"
+                   (lambda ((td str)) -> i64
+                     (let ((c0 (seed-pp-repo root td)))
+                       (->> 0
+                         (pp-test-clean-and-caps root td c0)
+                         (pp-test-gates root td c0)
+                         (pp-test-trusted-lib-als root td c0))))))
+             (f2 (sh/with-temp-dir "als-phase1-hyg"
+                   (lambda ((td str)) -> i64
+                     (progn (seed-hyg-repo root td)
+                            (->> f1
+                              (hyg-test-dirs root td)
+                              (hyg-test-touch root td)
+                              (hyg-test-ml root td)
+                              (hyg-test-multicore root td)))))))
+        f2))))
+
+;; Entry point for --run main and tests/run_pkg_test.aln.
+(def main () -> str (!io !fs-ro !fs !exec !try)
+  (let ((fails (run-all)))
+    (if (fx= fails 0)
+      (progn (print "ALS_PHASE1_GATES_TESTS_PASSED") "ALS_PHASE1_GATES_TESTS_PASSED")
+      (error (cat "als_phase1_gates_test failed: " (str fails))))))
