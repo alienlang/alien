@@ -469,7 +469,13 @@
                                               c-path obj-arm "-pthread" "-lm" "-o" bin-arm) "")))
                       (if (not (fx= (at la 0) 0))
                         (progn (print (cat "  [FAIL] link embed_lite_c aarch64-linux C11 harness: " (at la 2))) (fx+ f1 1))
-                        (let ((ra (sys-exec (list qemu bin-arm) "")))
+                        (let* ((sr (sys-exec (list "sh" "-c"
+                                                   "for d in \"$(\"$1\" -print-sysroot 2>/dev/null || true)\" /usr/aarch64-linux-gnu; do if [ -n \"$d\" ] && [ -e \"$d/lib/ld-linux-aarch64.so.1\" ]; then printf '%s' \"$d\"; break; fi; done"
+                                                   "_" arm-cc)
+                                             ""))
+                               (ldp (at sr 1))
+                               (qargv (if (not (equal ldp "")) (list qemu "-L" ldp bin-arm) (list qemu bin-arm)))
+                               (ra (sys-exec qargv "")))
                           (if (and (fx= (at ra 0) 0) (contains-p (at ra 1) "EMBED_LITE_C_OK"))
                             (progn (print "  [PASS] embed_lite_c aarch64-linux QEMU C11 harness") f1)
                             (progn (print (cat "  [FAIL] run embed_lite_c aarch64-linux QEMU C11 harness: " (at ra 2))) (fx+ f1 1)))))))))

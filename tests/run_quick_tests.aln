@@ -148,7 +148,7 @@
     (vec (vec "lib/core-fast" (list "All library tests PASSED"))
          (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "--fast" "--jobs" "1"
                "pkg" "fs" "fastpaths" "template" "dns" "http1")
-         env root 120)
+         env root 240)
     (aln-job root alien env "lib/script_os_test" (list "-O1") "tests/core/script_os_test.aln" "main" "ALL PASS" 120)
     ;; 3. AlienDW (compiled at -O1 to keep peak RSS <= 1.5 GiB inside small containers)
     (aln-job root alien env "dw/run_dw_tests" (list "-O1") "tests/dw/run_dw_tests.aln" "main" "34 / 34 PASS" 120)

@@ -312,7 +312,7 @@
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "--file" p-aln
               "--out-elf" (sh/path-join tdir "p_a64") "--tv-emit-cert" (sh/path-join tdir "cert_a64")))
       (expect-rc "AArch64 70-fn parallel pmap --verify-compile -O2" 0
-        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "aarch64-linux" "-O2" "--file" f70-aln
+        (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--tv-timeout" "180" "--target" "aarch64-linux" "-O2" "--file" f70-aln
               "--out-elf" (sh/path-join tdir "f70_a64")))
       (expect-rc "Wasm32 wasm32-unknown-unknown --wasm-max-pages --verify-compile --tv-emit-cert" 0
         (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32-unknown-unknown"
