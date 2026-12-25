@@ -28,7 +28,7 @@
       (if (not (and (fx> (len b) 9) (string-eq-at b 0 "__acr_rt_")))
         nil
         (let* ((suf (sub b 9 (len b)))
-               (tbl "|link:a1|unlink:a1|spawn_link:a1|pid_alive:a1|try_send:a2|trap_exit:a1|exit_signal:a2|demonitor:a1|make_ref:a0|monotonic_ns:i1|tcp_listen:i1|tcp_listen_reuseport:i1|tcp_accept:i2|tcp_connect:i3|tcp_read:i3|tcp_write:i3|tcp_sendfile:s3|tcp_close:i1|tcp_peer_addr:i1|signal_arm:i0|signal_wait:i1|tcp_owner_cas:i4|tcp6_listen:i1|tcp6_listen_reuseport:i1|tcp6_connect:i3|udp_bind:i2|udp_send_to:i5|udp_recv_from:i3|udp_recv_batch:i4|udp_send_batch:i5|udp_set_gro:i2|udp_send_gso:i6|udp_recv_gro:i3|udp_close:i1|recv_i64_vec:a1|recv_f64_vec:a1|mbox_guard_selftest:a0|mon_count:a1|lid_seed:a1|test_mon_fail:a1|")
+               (tbl "|link:a1|unlink:a1|spawn_link:a1|pid_alive:a1|try_send:a2|trap_exit:a1|exit_signal:a2|demonitor:a1|make_ref:a0|monotonic_ns:i1|dns_local_only:i0|dns_udp_bind:i2|dns_udp_close:i1|tcp_listen:i1|tcp_listen_reuseport:i1|tcp_accept:i2|tcp_connect:i3|tcp_read:i3|tcp_write:i3|tcp_sendfile:s3|tcp_close:i1|tcp_peer_addr:i1|signal_arm:i0|signal_wait:i1|tcp_owner_cas:i4|tcp6_listen:i1|tcp6_listen_reuseport:i1|tcp6_connect:i3|udp_bind:i2|udp_send_to:i5|udp_recv_from:i3|udp_recv_batch:i4|udp_send_batch:i5|udp_set_gro:i2|udp_send_gso:i6|udp_recv_gro:i3|udp_close:i1|recv_i64_vec:a1|recv_f64_vec:a1|mbox_guard_selftest:a0|mon_count:a1|lid_seed:a1|test_mon_fail:a1|")
                (key (cat "|" (cat suf ":")))
                (p (if (or (fx>= (string-find suf "|" 0) 0) (fx>= (string-find suf ":" 0) 0)) -1 (string-find tbl key 0))))
           (if (fx< p 0)
@@ -1161,26 +1161,32 @@
 (def- xa-acr-cfg-inline-dec-p (ins dec-b)
   (and (pairp ins) (fx= (car ins) 48) (pairp (cdr ins)) (stringp (nth 1 ins)) (equal (nth 1 ins) dec-b)))
 
+;; Resume jump of a slow-poll stub body, or nil. Under a returning escape ABI the stub may first test the pending tag:
+;; its cold edge is an ordinary successor of the stub block, so only the exact test is skipped here.
+(def- xa-acr-cfg-stub-resume (xs returning)
+  (if (not (and (pairp xs) (pairp (cdr xs)) (equal (car xs) '(9 "rt_acr_poll_slow")))) nil
+    (let* ((r (cdr xs))
+           (j (if (and returning (equal (car r) '(390 15 123008 0)) (pairp (cdr r)) (pairp (cddr r))
+                       (eq (car (cadr r)) 5) (equal (cadr (cadr r)) "ne"))
+                (nth 2 r) (car r))))
+      (if (and (pairp j) (or (eq (car j) 7) (eq (car j) 8)) (xa-acr-cfg-local-lbl-p (cadr j))) (cadr j) nil))))
+
 ;; Pre-scan normalized x86-64 IR for exact cold poll stubs: (0 .L...) (9 "rt_acr_poll_slow") (7|8 resume-lbl).
 ;; Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
-(def- xa-acr-cfg-scan-cold-stubs (xs addr-refs cm)
+(def- xa-acr-cfg-scan-cold-stubs (xs addr-refs cm returning)
   (if (null xs)
     cm
     (let* ((ins (car xs)) (rest (cdr xs)))
       (if (and (pairp ins) (fx= (car ins) 0) (pairp (cdr ins)))
         (let ((lbl (nth 1 ins)))
           (cond
-            ((xa-sb-has-p lbl cm) (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm)))
+            ((xa-sb-has-p lbl cm) (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm) returning))
             ((and (stringp lbl) (xa-acr-p-starts-with-p lbl ".L") (not (xa-sb-has-p lbl addr-refs))
-                  (pairp rest) (pairp (cdr rest))
-                  (equal (car rest) (list 9 "rt_acr_poll_slow"))
-                  (pairp (car (cdr rest)))
-                  (or (equal (car (car (cdr rest))) 7) (equal (car (car (cdr rest))) 8))
-                  (pairp (cdr (car (cdr rest))))
-                  (xa-acr-cfg-local-lbl-p (nth 1 (car (cdr rest)))))
-             (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl (cons 'ok (nth 1 (car (cdr rest)))) cm)))
-            (t (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm)))))
-        (xa-acr-cfg-scan-cold-stubs rest addr-refs cm)))))
+                  (xa-acr-cfg-stub-resume rest returning))
+             (xa-acr-cfg-scan-cold-stubs rest addr-refs
+               (xa-sb-put lbl (cons 'ok (xa-acr-cfg-stub-resume rest returning)) cm) returning))
+            (t (xa-acr-cfg-scan-cold-stubs rest addr-refs (xa-sb-put lbl 'bad cm) returning))))
+        (xa-acr-cfg-scan-cold-stubs rest addr-refs cm returning)))))
 
 ;; Match a verified x86-64 inline poll fast path: exact dec + (5|6 "le" cold) + (0 resume) with matching cold stub.
 ;; Returns resume-lbl on exact match, or nil.
@@ -1496,7 +1502,7 @@
              (apfx (cat pfx "xjta_"))
              (dpfx (cat pfx "xjtd_"))
              (addr-refs (xa-acr-cfg-addr-refs insts (map)))
-             (cold-map (xa-acr-cfg-scan-cold-stubs insts addr-refs (map)))
+             (cold-map (xa-acr-cfg-scan-cold-stubs insts addr-refs (map) returning))
              (dec-b (if r15-p (xa-acr-inline-dec-bytes-r15) (xa-acr-inline-dec-bytes-gs)))
              (sr (xa-acr-cfg-split insts 0 0 nil nil (map) nil cold-map dec-b tpfx returning))
              (raw-blks (car sr))

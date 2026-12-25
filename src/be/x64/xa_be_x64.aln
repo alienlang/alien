@@ -2066,6 +2066,7 @@
       mi)))
 ;; True for verified noreturn runtime error routines (`rt_err_*` except returning `rt_err_i64_msg`, plus fatal/OOB traps);
 ;; used by both cold-block layout and post-RA deadness/peephole passes, so returning helpers must never match.
+;; Windows ACR escapes return through these routines: its backend calls them as `rt_ret:<name>`, which must not match.
 (def xa-be-x64-noreturn-rt-p (nm)
   (and (stringp nm) (not (equal nm "rt_err_i64_msg"))
        (or (and (fx> (len nm) 7) (string-eq-at nm 0 "rt_err_")) (equal nm "rt_prim_oob") (equal nm "rt_prim_oob_val")

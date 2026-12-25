@@ -1402,7 +1402,7 @@
          (st3 (xa-be-x64-lower-blks-loop (car layout) air-l-fn ctx st2))
          (dbg-m (xa-dws-x64-map st3))
          (cold-ir (reverse (nth 1 st3)))
-         (ir-raw (xa-rev-prepend (nth 0 st3) cold-ir))
+         (ir-raw (xa-be-x64-esc-norm fn-lbl-map (xa-rev-prepend (nth 0 st3) cold-ir) fn-lbl fr))
          (cold-first (if (null cold-ir) nil (car cold-ir)))
          (cold-set0 (xa-be-x64-cold-lbl-set (car layout) blks bjoin-m blk-lbl-map nil))
          (gcd-cold-m (if (and (pairp cold-first) (fx= (car cold-first) 0))

@@ -58,6 +58,7 @@
           "t13_tcp_epoll_reactor"
           "t13_lifecycle"
           "t14_kill_during_io"
+          "t_w5_acr_dns_kill_close"
           "t15_acr_par_future"
           "t_pmap_adopted_capture"
           "t16_acr_http"

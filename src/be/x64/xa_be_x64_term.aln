@@ -1330,7 +1330,10 @@
                (xa-be-x64-emit (list 7 "rt_tail_guard"))))))
         ((equal opstr "tailcall.clo") (xa-be-x64-emit-tailcall-clo args (xa-air-term-attrs term) air-fn ctx st))
         ((equal opstr "tailcall.rt") (xa-be-x64-lower-term-tailcall-rt args term valtbl loc-map vmap fr data-map st))
-        ((equal opstr "h.catch-ret") (xa-be-x64-lower-term-catch-ret args loc-map vmap fr data-map st))
+        ((equal opstr "h.catch-ret")
+         (if (xa-be-x64-esc-p fn-lbl-map)
+           (xa-be-x64-lower-term-catch-ret-esc args loc-map vmap fr data-map st)
+           (xa-be-x64-lower-term-catch-ret args loc-map vmap fr data-map st)))
         ((equal opstr "trap") (xa-be-x64-lower-term-trap bid args air-fn loc-map vmap fr data-map st))
         ((equal opstr "unreachable")
          (if (and (pairp (car st)) (equal (car (car st)) '(9 "rt_b_error_str")))
@@ -1374,6 +1377,20 @@
 
 ;; Emit a list of x86-64 IR instructions sequentially into codegen state `st`.
 (def xa-be-x64-emit-seq (xs st) (if (null xs) st (xa-be-x64-emit-seq (cdr xs) (xa-be-x64-emit (car xs) st))))
+
+;; Windows ACR `h.catch-ret`: publish 0, 1 or N values and the count through `rt_win_raise_ret`, which returns with
+;; the escape pending. Never restore an older rsp here: the final lowering returns through this frame's epilogue.
+(def- xa-be-x64-lower-term-catch-ret-esc (args loc-map vmap fr data-map st)
+  (let* ((m (xa-list-len args))
+         (st1 (if (fx= m 0) (xa-be-x64-emit '(4 7 7) st) (xa-be-x64-store-mv-extra args 0 t loc-map vmap fr data-map st)))
+         (mv-pairs (xa-be-x64-mv-reg-pairs-typed args '("rdi" "rdx" "rcx" "r8") t loc-map vmap nil nil))
+         (movs (if (null (car mv-pairs)) nil (xa-air-ra-resolve-parcopy (car mv-pairs) "r11"))))
+    (->>
+      (if (and (pairp movs) (eq (car movs) 'err))
+        (error (cat "catch-ret parcopy err: " (nth 1 movs)))
+        (xa-be-x64-emit-parcopy-movs movs fr st1))
+      (xa-be-x64-load-imm-typed-args (cdr mv-pairs) loc-map vmap fr data-map)
+      (xa-be-x64-emit-seq (list (list 4 6 (if (fx= m 0) 1 m)) '(9 "rt_win_raise_ret") '(75))))))
 
 ;; Lower an `h.catch-ret` terminator unwinding active arenas and returning 0/1/N values to the handler.
 (def- xa-be-x64-lower-term-catch-ret (args loc-map vmap fr data-map st)

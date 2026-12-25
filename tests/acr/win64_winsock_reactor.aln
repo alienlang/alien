@@ -1,0 +1,477 @@
+;;; tests/acr/win64_winsock_reactor.aln -- Wave 5 loopback TCP and UDP checks for the Windows ACR port.
+;;; Usage: win64_winsock_reactor.exe -- loopback | half-close <port>
+;;;   loopback    every check below, with both ends inside this process
+;;;   half-close  connect to a raw peer that shuts down its sending side, reads nothing for a while and then
+;;;               counts what arrives. acr_net has no shutdown call, so the runner supplies that peer
+;;; IPv6 loopback is required: a host without it fails here instead of passing with less coverage.
+
+(import acr_net)
+(import acr_supervisor :as sup)
+(import acr_pure_helpers :only (repeat-to))
+
+;; Abort with a label that names the failed check.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "win64_winsock_reactor FAIL: " label))))
+
+;; Whole milliseconds since t0, rounded down.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Next message, naming a timeout or an abnormal child exit instead of returning either.
+(def- next ((label str) (ms i64)) -> any !actors
+  (let ((r (recv-timeout ms)))
+    (check (cat label " timed out") (pairp r))
+    (cdr r)))
+
+;; Require the next message to be exactly want.
+(def- expect ((label str) (want any)) -> bool !actors
+  (let ((m (next label 30000)))
+    (check (cat label ": " (format-sexp m)) (equal m want))))
+
+;; Open a listener or datagram socket and require a usable handle and port.
+(def- opened ((label str) (r (? (pair i64 i64)))) -> (pair i64 i64)
+  (if (and (pairp r) (fx>= (car r) 0) (fx> (cdr r) 0)) r
+    (error (cat "win64_winsock_reactor FAIL: " label))))
+
+;; Require a connected handle.
+(def- live ((label str) (fd (? i64))) -> i64
+  (if (and (numberp fd) (fx>= fd 0)) fd
+    (error (cat "win64_winsock_reactor FAIL: " label))))
+
+;; Read exactly n bytes, failing on timeout or early end of stream.
+(def- read-exact ((fd i64) (n i64) (acc (list str))) -> str !io
+  (if (fx<= n 0) (bytes-concat (reverse acc))
+    (let ((s (acr_net/acr-tcp-read fd (if (fx> n 65536) 65536 n) 20000)))
+      (check "stream read" (and (stringp s) (fx> (len s) 0)))
+      (read-exact fd (fx- n (len s)) (cons s acc)))))
+
+;; Write all of s or fail.
+(def- write-all ((fd i64) (s str)) -> bool !io
+  (check "stream write" (equal (acr_net/acr-tcp-write fd s 20000) (len s))))
+
+;;; More than 64 sockets -----------------------------------------------------------------------------------
+
+;; Echo until end of stream.
+(def- echo ((fd i64)) -> i64 !io
+  (let ((s (acr_net/acr-tcp-read fd 4096 30000)))
+    (check "echo read" (stringp s))
+    (if (fx= (len s) 0) (progn (acr_net/acr-tcp-close fd) 0)
+      (progn (write-all fd s)
+        (echo fd)))))
+
+;; Accept n connections, one actor each.
+(def- accept-loop ((lfd i64) (n i64)) (!io !actors)
+  (if (fx<= n 0) nil
+    (progn (spawn echo (list (live "accept" (acr_net/acr-tcp-accept lfd 30000))))
+      (accept-loop lfd (fx- n 1)))))
+
+;; Connect, report, and hold the socket until every other client is connected too.
+(def- client ((parent pid) (host str) (port i64) (id i64)) (!io !actors)
+  (let ((fd (live "connect" (if (fx= (string-find host ":" 0) -1) (acr_net/acr-tcp-connect host port 20000)
+                                (acr_net/acr-tcp6-connect host port 20000)))))
+    (send parent 'connected)
+    (check "start signal" (eq (next "start" 60000) 'go))
+    (let ((s (cat "client-" (str id) "-" host)))
+      (write-all fd s)
+      (check "echo contents" (equal (read-exact fd (len s) nil) s))
+      (write-all fd (repeat-to s 5000))
+      (check "long echo contents" (equal (read-exact fd 5000 nil) (repeat-to s 5000))))
+    (check "client close" (acr_net/acr-tcp-close fd))
+    (send parent 'echoed)))
+
+;; Start n clients and return their pids.
+(def- spawn-clients ((me pid) (host str) (port i64) (i i64) (n i64) (acc (list pid))) -> (list pid) (!io !actors)
+  (if (fx>= i n) acc
+    (spawn-clients me host port (fx+ i 1) n (cons (spawn client (list me host port i)) acc))))
+
+;; Send one message to every pid.
+(def- tell ((ps (list pid)) (m any)) -> bool !actors
+  (or (null ps) (progn (send (car ps) m) (tell (cdr ps) m))))
+
+;; Await the same message n times.
+(def- expect-n ((label str) (want any) (n i64)) -> bool !actors
+  (or (fx<= n 0) (progn (expect label want) (expect-n label want (fx- n 1)))))
+
+;; n clients at once hold 2n connected sockets, all registered with one reactor.
+(def- many-check ((me pid) (lp (pair i64 i64)) (host str) (n i64)) -> bool (!io !actors)
+  (spawn accept-loop (list (car lp) n))
+  (let ((ps (spawn-clients me host (cdr lp) 0 n nil)))
+    (expect-n "every client connected" 'connected n)
+    (tell ps 'go)
+    (expect-n "every client echoed" 'echoed n)))
+
+;;; Addresses and binds ------------------------------------------------------------------------------------
+
+;; Listen on [::]. A negative port selects the wildcard address and must be explicit, so borrow a free one from
+;; a loopback listener. Another process can take it in between: try again with a new one.
+(def- listen-any6 ((tries i64)) -> (pair i64 i64) !io
+  (let* ((probe (opened "port probe" (acr_net/acr-tcp-listen 0))) (_c (acr_net/acr-tcp-close (car probe)))
+         (lp (acr_net/acr-tcp6-listen (fx- 0 (cdr probe)))))
+    (cond
+      ((pairp lp) (cons (car lp) (cdr probe)))
+      ((fx<= tries 0) (error "win64_winsock_reactor FAIL: IPv6 wildcard listen"))
+      (t (listen-any6 (fx- tries 1))))))
+
+;; One listener on :: must take IPv6 and IPv4 clients. The IPv4 one appears as a mapped address.
+(def- dual-check () -> bool !io
+  (let* ((lp (listen-any6 20)) (lfd (car lp)) (port (cdr lp))
+         (c4 (live "IPv4 connect to ::" (acr_net/acr-tcp-connect "127.0.0.1" port 10000)))
+         (a4 (live "IPv4 accept on ::" (acr_net/acr-tcp-accept lfd 10000)))
+         (c6 (live "IPv6 connect to ::" (acr_net/acr-tcp6-connect "::1" port 10000)))
+         (a6 (live "IPv6 accept on ::" (acr_net/acr-tcp-accept lfd 10000)))
+         (p4 (acr_net/acr-tcp-peer-addr a4)) (p6 (acr_net/acr-tcp-peer-addr a6)))
+    (check (cat "mapped peer " (format-sexp p4)) (and (stringp p4) (fx= (string-find p4 "[::ffff:127.0.0.1]:" 0) 0)))
+    (check (cat "IPv6 peer " (format-sexp p6)) (and (stringp p6) (fx= (string-find p6 "[::1]:" 0) 0)))
+    (write-all c4 "four")
+    (write-all c6 "sixth")
+    (check "bytes stay on their own stream" (and (equal (read-exact a4 4 nil) "four") (equal (read-exact a6 5 nil) "sixth")))
+    (check "dual close" (and (acr_net/acr-tcp-close c4) (acr_net/acr-tcp-close c6) (acr_net/acr-tcp-close a4)
+                             (acr_net/acr-tcp-close a6) (acr_net/acr-tcp-close lfd)))))
+
+;; Exclusive binds: a live port cannot be taken again, through either wildcard or a specific address.
+(def- exclusive-check () -> bool !io
+  (let* ((lp (opened "listen" (acr_net/acr-tcp-listen 0))) (u (opened "UDP bind" (acr_net/acr-udp-bind "127.0.0.1" 0)))
+         (six (opened "UDP bind ::" (acr_net/acr-udp-bind "::" 0))))
+    (check "second TCP listener" (null (acr_net/acr-tcp-listen (cdr lp))))
+    (check "TCP wildcard over a specific listener" (null (acr_net/acr-tcp-listen (fx- 0 (cdr lp)))))
+    (check "second UDP bind" (null (acr_net/acr-udp-bind "127.0.0.1" (cdr u))))
+    (check "UDP wildcard over a specific bind" (null (acr_net/acr-udp-bind "0.0.0.0" (cdr u))))
+    (check "second UDP bind on ::" (null (acr_net/acr-udp-bind "::" (cdr six))))
+    (check "exclusive closes" (and (acr_net/acr-tcp-close (car lp)) (acr_net/acr-udp-close (car u))
+                                   (acr_net/acr-udp-close (car six))))
+    (check "second close reports failure" (not (acr_net/acr-udp-close (car u))))
+    (let ((again (opened "rebind after close" (acr_net/acr-udp-bind "127.0.0.1" (cdr u)))))
+      (acr_net/acr-udp-close (car again)))))
+
+;; Windows can hold a listener's port while an accepted connection lives. Accept either answer then, but
+;; require success soon after that connection has ended.
+(def- relisten ((port i64) (t0 i64)) -> (pair i64 i64) (!io !actors)
+  (let ((lp (acr_net/acr-tcp-listen port)))
+    (if (pairp lp) lp
+      (progn (check "listener port stayed busy after its last connection ended" (fx< (ms-since t0) 10000))
+        (recv-timeout 50)
+        (relisten port t0)))))
+
+;; The client ends first, so that any TIME_WAIT state belongs to its ephemeral port.
+(def- restart-check () -> bool (!io !actors)
+  (let* ((lp (opened "listen" (acr_net/acr-tcp-listen 0))) (port (cdr lp))
+         (c (live "connect" (acr_net/acr-tcp-connect "127.0.0.1" port 10000)))
+         (a (live "accept" (acr_net/acr-tcp-accept (car lp) 10000)))
+         (_l (check "listener close" (acr_net/acr-tcp-close (car lp)))) (early (acr_net/acr-tcp-listen port)))
+    (if (pairp early) (check "early listener close" (acr_net/acr-tcp-close (car early))) t)
+    (write-all c "still open")
+    (check "connection survives its listener" (equal (read-exact a 10 nil) "still open"))
+    (check "client close" (acr_net/acr-tcp-close c))
+    (check "end of stream" (equal (acr_net/acr-tcp-read a 10 10000) ""))
+    (check "accepted close" (acr_net/acr-tcp-close a))
+    (check "restarted listener close" (acr_net/acr-tcp-close (car (relisten port (sys-time-ns)))))))
+
+;; Without a listener connect must fail, not hang until its timeout or return a dead handle.
+(def- refused-check () -> bool !io
+  (let* ((lp (opened "listen" (acr_net/acr-tcp-listen 0))) (_c (acr_net/acr-tcp-close (car lp))) (t0 (sys-time-ns)))
+    (check "refused connect" (null (acr_net/acr-tcp-connect "127.0.0.1" (cdr lp) 15000)))
+    (check "refusal before the timeout" (fx< (ms-since t0) 12000))))
+
+;;; Streams ------------------------------------------------------------------------------------------------
+
+;; Connect one pair through a temporary listener.
+(def- stream-pair () -> (pair i64 i64) !io
+  (let* ((lp (opened "listen" (acr_net/acr-tcp-listen 0)))
+         (c (live "connect" (acr_net/acr-tcp-connect "127.0.0.1" (cdr lp) 10000)))
+         (a (live "accept" (acr_net/acr-tcp-accept (car lp) 10000))))
+    (acr_net/acr-tcp-close (car lp))
+    (cons c a)))
+
+;; Buffered bytes precede the end of the stream, which then stays readable. A local close is not an end.
+(def- fin-check () -> bool !io
+  (let* ((p (stream-pair)) (c (car p)) (a (cdr p)) (t0 (sys-time-ns)) (none (acr_net/acr-tcp-read a 10 60)) (ms (ms-since t0)))
+    (check (cat "idle read, " (str ms) " ms") (and (null none) (fx>= ms 59) (fx< ms 2000)))
+    (check "zero-timeout read" (null (acr_net/acr-tcp-read a 10 0)))
+    (write-all c "last words")
+    (check "client close" (acr_net/acr-tcp-close c))
+    (check "bytes before FIN" (equal (read-exact a 10 nil) "last words"))
+    (check "FIN" (equal (acr_net/acr-tcp-read a 10 10000) ""))
+    (check "FIN is repeatable" (equal (acr_net/acr-tcp-read a 10 10000) ""))
+    (check "accepted close" (acr_net/acr-tcp-close a))
+    (check "read after local close" (null (acr_net/acr-tcp-read a 10 100)))))
+
+;; One 64 KiB block with a period that does not divide it, so that a lost or repeated part shows.
+(def- block () -> str
+  (repeat-to "backpressure-0123456789-abcdefghijklm" 65536))
+
+;; Write the same block up to n times. Winsock can accept a single write of any size at once, but only while
+;; its send buffer has room, so many small writes are needed to meet a full one. Returns the complete ones.
+(def- flood ((fd i64) (b str) (i i64) (n i64) (tmo i64)) -> i64 !io
+  (if (and (fx< i n) (equal (acr_net/acr-tcp-write fd b tmo) (len b))) (flood fd b (fx+ i 1) n tmo) i))
+
+;; Report how many blocks one long run of writes delivered.
+(def- flood-actor ((parent pid) (fd i64) (n i64)) (!io !actors)
+  (send parent (list 'wrote (flood fd (block) 0 n 30000))))
+
+;; Read n blocks and compare each.
+(def- read-blocks ((fd i64) (b str) (n i64)) -> bool !io
+  (or (fx<= n 0)
+      (progn (check (cat "block contents, " (str n) " left") (equal (read-exact fd (len b) nil) b))
+        (read-blocks fd b (fx- n 1)))))
+
+;; Write with a 150 ms deadline until one write fails, and return how long that one took. Time only the
+;; failing write: buffers may drain into the peer afterward and let a later one succeed.
+(def- fill-ms ((fd i64) (b str) (n i64)) -> i64 !io
+  (let* ((t0 (sys-time-ns)) (w (acr_net/acr-tcp-write fd b 150)) (ms (ms-since t0)))
+    (cond
+      ((null w) ms)
+      ((fx<= n 0) (error "win64_winsock_reactor FAIL: unread stream never filled up"))
+      (t (fill-ms fd b (fx- n 1))))))
+
+;; 64 MiB exceeds every loopback buffer. The writer must park without stopping others and finish once its peer
+;; reads. Without a reader, a write with a short deadline must then end in nil at that deadline.
+(def- backpressure-check ((me pid)) -> bool (!io !actors)
+  (let* ((p (stream-pair)) (_w (spawn flood-actor (list me (car p) 1024))))
+    (check "writes wait for their reader" (null (recv-timeout 300)))
+    (read-blocks (cdr p) (block) 1024)
+    (expect "blocks written" (list 'wrote 1024))
+    (let ((ms (fill-ms (car p) (block) 4096)))
+      (check (cat "write deadline, " (str ms) " ms") (and (fx>= ms 149) (fx< ms 5000))))
+    (check "zero-timeout writes end in nil" (fx< (flood (car p) (block) 0 4096 0) 4096))
+    (check "backpressure closes" (and (acr_net/acr-tcp-close (car p)) (acr_net/acr-tcp-close (cdr p))))))
+
+;;; Datagrams ----------------------------------------------------------------------------------------------
+
+;; Send one datagram and require its full length.
+(def- shoot ((fd i64) (host str) (port i64) (s str)) -> bool !io
+  (check "datagram send" (equal (acr_net/acr-udp-send-to fd host port s 10000) (len s))))
+
+;; Receive with a byte limit and require exact data and sender.
+(def- catch-one ((label str) (fd i64) (bound i64) (data str) (host str) (port i64)) -> bool !io
+  (let ((r (acr_net/acr-udp-recv-from fd bound 10000)))
+    (check (cat label ": " (if (pairp r) (cat (str (len (nth 0 r))) " bytes from " (nth 1 r)) "nothing"))
+      (equal r (list data host port)))))
+
+;; Empty and truncated packets are whole packets: neither may look like a timeout or leak into the next.
+(def- packet-check ((bind-to str) (dest str) (from str) (cbind str)) -> bool !io
+  (let* ((s (opened (cat "bind " bind-to) (acr_net/acr-udp-bind bind-to 0))) (c (opened (cat "bind " cbind) (acr_net/acr-udp-bind cbind 0)))
+         (sfd (car s)) (sp (cdr s)) (cfd (car c)) (cp (cdr c)) (big (repeat-to "datagram-" 60000)))
+    (shoot cfd dest sp "")
+    (shoot cfd dest sp "after-empty")
+    (catch-one "empty packet" sfd 100 "" from cp)
+    (catch-one "packet after empty" sfd 100 "after-empty" from cp)
+    (shoot cfd dest sp "truncated")
+    (shoot cfd dest sp "bound-zero")
+    (shoot cfd dest sp "")
+    (shoot cfd dest sp "whole")
+    (catch-one "truncated packet" sfd 5 "trunc" from cp)
+    (catch-one "zero bound" sfd 0 "" from cp)
+    (catch-one "empty packet, zero bound" sfd 0 "" from cp)
+    (catch-one "packet after zero bound" sfd 100 "whole" from cp)
+    (shoot cfd dest sp big)
+    (catch-one "large packet" sfd 65535 big from cp)
+    (check "zero-timeout receive" (null (acr_net/acr-udp-recv-from sfd 10 0)))
+    (check "packet closes" (and (acr_net/acr-udp-close sfd) (acr_net/acr-udp-close cfd)))))
+
+;; A reply to a port that just closed provokes ICMP. The next receive must still see the next packet.
+(def- departed-check () -> bool !io
+  (let* ((s (opened "bind" (acr_net/acr-udp-bind "127.0.0.1" 0))) (dead (opened "bind" (acr_net/acr-udp-bind "127.0.0.1" 0)))
+         (c (opened "bind" (acr_net/acr-udp-bind "127.0.0.1" 0))))
+    (acr_net/acr-udp-close (car dead))
+    (shoot (car s) "127.0.0.1" (cdr dead) "nobody")
+    (shoot (car s) "127.0.0.1" (cdr dead) "nobody")
+    (check "receive after ICMP" (null (acr_net/acr-udp-recv-from (car s) 10 100)))
+    (shoot (car c) "127.0.0.1" (cdr s) "alive")
+    (catch-one "packet after ICMP" (car s) 10 "alive" "127.0.0.1" (cdr c))
+    (check "departed closes" (and (acr_net/acr-udp-close (car s)) (acr_net/acr-udp-close (car c))))))
+
+;; Close must release the port before it returns, even just after a wait on that socket timed out.
+(def- rebind-loop ((host str) (port i64) (i i64) (n i64)) -> bool !io
+  (or (fx>= i n)
+      (let* ((p (opened (cat "rebind " (str i) " on " host) (acr_net/acr-udp-bind host port))) (t0 (sys-time-ns))
+             (r (acr_net/acr-udp-recv-from (car p) 10 5)) (ns (fx- (sys-time-ns) t0)))
+        (check "timed receive" (and (null r) (fx>= ns 5000000)))
+        (check "close before rebind" (acr_net/acr-udp-close (car p)))
+        (rebind-loop host (cdr p) (fx+ i 1) n))))
+
+;;; Kills during waits -------------------------------------------------------------------------------------
+
+;; Run one blocking call and forward its result.
+(def- (waiter !e) ((parent pid) (f (fn () any !e))) (!actors !e)
+  (send parent 'waiting)
+  (send parent (list 'got (f))))
+
+;; Block in the same call but report nothing after it. A cancelled call may return before its actor reaches
+;; the poll that ends it, and that is not a result.
+(def- (victim !e) ((parent pid) (f (fn () any !e))) (!actors !e)
+  (send parent 'waiting)
+  (f)
+  (recv)
+  nil)
+
+;; Kill the first of two waiters on one direction, then let feed satisfy a wait. The survivor must get the
+;; whole result: a credit held by the dead waiter would leave it parked.
+(def- (kill-first a b !e) ((me pid) (label str) (f (fn () a !e)) (feed (fn () b !e)) (ok (fn (a) bool))) -> a (!io !actors !e)
+  (let* ((v (spawn (lambda () (victim me f)) nil)) (_v (expect label 'waiting)) (_p (recv-timeout 30)) (_m (monitor v))
+         (_s (spawn (lambda () (waiter me f)) nil)) (_w (expect label 'waiting)) (_q (recv-timeout 30)) (t0 (sys-time-ns)))
+    (sup/exit-actor v 'kill)
+    (expect (cat label " notice") (list 'down v 'error))
+    (check (cat label " forced exit, " (str (ms-since t0)) " ms") (fx<= (ms-since t0) 1000))
+    (check (cat label " survivor still waits") (null (recv-timeout 20)))
+    (feed)
+    (let ((m (next (cat label " survivor") 15000)))
+      (check (cat label " survivor result") (and (eq (nth 0 m) 'got) (ok (nth 1 m))))
+      (nth 1 m))))
+
+;; Kill a writer that is blocked on a full stream. The other direction and later sockets must keep working.
+(def- kill-writer-check ((me pid)) -> bool (!io !actors)
+  (let* ((p (stream-pair)) (w (spawn (lambda () (victim me (lambda () (flood (car p) (block) 0 65536 30000)))) nil))
+         (_m (monitor w)) (_w (expect "writer" 'waiting)))
+    ;; Long enough to fill the buffers, far less than the 4 GiB that the writer would need to finish.
+    (recv-timeout 300)
+    (sup/exit-actor w 'kill)
+    (expect "blocked writer notice" (list 'down w 'error))
+    (write-all (cdr p) "other way")
+    (check "reverse direction after a killed writer" (equal (read-exact (car p) 9 nil) "other way"))
+    (check "killed writer closes" (and (acr_net/acr-tcp-close (car p)) (acr_net/acr-tcp-close (cdr p))))))
+
+;; Acceptors, readers and datagram receivers on both address families.
+(def- kill-check ((me pid)) -> bool (!io !actors)
+  (let* ((lp (opened "listen" (acr_net/acr-tcp-listen 0))) (lfd (car lp)) (p (stream-pair))
+         (a (kill-first me "acceptor" (lambda () (acr_net/acr-tcp-accept lfd 10000))
+              (lambda () (acr_net/acr-tcp-connect "127.0.0.1" (cdr lp) 10000)) (lambda (x) (numberp x))))
+         (_r (kill-first me "reader" (lambda () (acr_net/acr-tcp-read (cdr p) 100 10000))
+               (lambda () (acr_net/acr-tcp-write (car p) "for the survivor" 10000)) (lambda (x) (equal x "for the survivor"))))
+         (u (opened "bind" (acr_net/acr-udp-bind "127.0.0.1" 0))) (u6 (opened "bind" (acr_net/acr-udp-bind "::1" 0))))
+    (kill-first me "UDP receiver" (lambda () (acr_net/acr-udp-recv-from (car u) 100 10000))
+      (lambda () (shoot (car u) "127.0.0.1" (cdr u) "self")) (lambda (x) (equal x (list "self" "127.0.0.1" (cdr u)))))
+    (kill-first me "UDP6 receiver" (lambda () (acr_net/acr-udp-recv-from (car u6) 100 10000))
+      (lambda () (shoot (car u6) "::1" (cdr u6) "self6")) (lambda (x) (equal x (list "self6" "::1" (cdr u6)))))
+    (check "kill closes" (and (acr_net/acr-tcp-close a) (acr_net/acr-tcp-close lfd) (acr_net/acr-tcp-close (car p))
+                              (acr_net/acr-tcp-close (cdr p)) (acr_net/acr-udp-close (car u)) (acr_net/acr-udp-close (car u6))))
+    (kill-writer-check me)))
+
+;; A close from another actor must end a wait, not strand it.
+(def- close-check ((me pid)) -> bool (!io !actors)
+  (let* ((u (opened "bind" (acr_net/acr-udp-bind "127.0.0.1" 0)))
+         (_w (spawn (lambda () (waiter me (lambda () (acr_net/acr-udp-recv-from (car u) 10 20000)))) nil)))
+    (expect "wait before close" 'waiting)
+    (recv-timeout 30)
+    (let ((t0 (sys-time-ns)))
+      (check "close under a waiter" (acr_net/acr-udp-close (car u)))
+      (expect "closed wait" (list 'got nil))
+      (check "closed wait ends promptly" (fx< (ms-since t0) 2000)))))
+
+;; TCP close must reject UDP handles and UDP close must reject TCP handles without damaging either socket.
+(def- cross-kind-close-check () -> bool (!io !actors)
+  (let* ((l (opened "listen" (acr_net/acr-tcp-listen 0)))
+         (u (opened "udp bind" (acr_net/acr-udp-bind "127.0.0.1" 0))))
+    (check "udp close rejects tcp" (not (acr_net/acr-udp-close (car l))))
+    (check "tcp close rejects udp" (not (acr_net/acr-tcp-close (car u))))
+    (check "udp still sends" (fx= (live "udp send" (acr_net/acr-udp-send-to (car u) "127.0.0.1" (cdr u) "ok" 5000)) 2))
+    (let ((d (acr_net/acr-udp-recv-from (car u) 16 5000)))
+      (check "udp still recvs" (and (pairp d) (equal (car d) "ok"))))
+    (let ((c (live "tcp still connects" (acr_net/acr-tcp-connect "127.0.0.1" (cdr l) 5000)))
+          (a (live "tcp still accepts" (acr_net/acr-tcp-accept (car l) 5000))))
+      (and (acr_net/acr-tcp-close c) (acr_net/acr-tcp-close a)
+           (acr_net/acr-tcp-close (car l)) (acr_net/acr-udp-close (car u))))))
+
+;;; Names --------------------------------------------------------------------------------------------------
+
+;; Kill DNS queries while they wait on a private socket. More kills than handle slots would expose a leak.
+;; Half the iterations enable trap-exit to verify trapping actors also release private DNS sockets cleanly.
+(def- dns-kill-loop ((me pid) (port i64) (i i64) (n i64)) -> bool (!io !actors)
+  (or (fx>= i n)
+      (let* ((trap-p (fx= (fxand i 1) 1))
+             (q (spawn (lambda ()
+                         (if trap-p (sup/trap-exit t) nil)
+                         (victim me (lambda () (acr_net/acr-dns-query-server "a.test" "127.0.0.1" port 1 20000))))
+                       nil))
+             (_m (monitor q)) (_w (expect "query" 'waiting)))
+        (recv-timeout (fxand i 3))
+        (sup/exit-actor q 'kill)
+        (expect "query notice" (list 'down q 'error))
+        (dns-kill-loop me port (fx+ i 1) n))))
+
+;; Verify trap-exit actors (normal exit and killed during a DNS query) never collide with DNS socket ownership.
+;; Child `a` waits for a release message after signaling readiness so the monitor is installed before exit.
+(def- trap-dns-check ((me pid) (port i64)) -> bool (!io !actors)
+  (let* ((a (spawn (lambda () (sup/trap-exit t) (send me 'trap-ok) (recv) nil) nil))
+         (_wa (expect "trap actor" 'trap-ok))
+         (_ma (monitor a))
+         (_go (send a 'go))
+         (_da (expect "trap actor normal exit" (list 'down a 'normal)))
+         (q (spawn (lambda ()
+                     (sup/trap-exit t)
+                     (victim me (lambda () (acr_net/acr-dns-query-server "a.test" "127.0.0.1" port 1 20000))))
+                   nil))
+         (_mq (monitor q)) (_wq (expect "trap dns query" 'waiting)))
+    (recv-timeout 20)
+    (sup/exit-actor q 'kill)
+    (expect "trap dns kill notice" (list 'down q 'error))
+    t))
+
+;; Only literals and localhost resolve on Windows. Other names return nil without touching any file or server.
+(def- name-check ((me pid)) -> bool (!io !fs-ro !actors !try)
+  (let ((t0 (sys-time-ns)) (sink (opened "bind" (acr_net/acr-udp-bind "127.0.0.1" 0))))
+    (check "IPv4 literal" (equal (acr_net/acr-dns-resolve "127.0.0.1" 2000) '("127.0.0.1")))
+    (check "IPv6 literal" (equal (acr_net/acr-dns-resolve "::1" 2000) '("::1")))
+    (check "localhost" (pairp (acr_net/acr-dns-resolve "localhost" 2000)))
+    (check "other names" (null (acr_net/acr-dns-resolve "name.invalid" 2000)))
+    (check "names resolve without waiting" (fx< (ms-since t0) 1000))
+    (trap-dns-check me (cdr sink))
+    (dns-kill-loop me (cdr sink) 0 200)
+    (check "sink close" (acr_net/acr-udp-close (car sink)))))
+
+;;; Entry --------------------------------------------------------------------------------------------------
+
+;; Keep the CPU busy so that every check also depends on preemption and prompt reactor wakes.
+(def- ticker ((n i64)) !actors
+  (let ((r (recv-timeout 0)))
+    (if (pairp r) (send (cdr r) (list 'ticks n))
+      (ticker (fx+ n 1)))))
+
+;; All loopback checks on one main actor.
+(def- run-loopback () -> i64 (!io !fs-ro !actors !try)
+  (let* ((me (self)) (tick (spawn ticker (list 0)))
+         (l4 (opened "listen" (acr_net/acr-tcp-listen 0))) (l6 (opened "IPv6 listen" (acr_net/acr-tcp6-listen 0))))
+    (many-check me l4 "127.0.0.1" 100)
+    (many-check me l6 "::1" 40)
+    (check "listener closes" (and (acr_net/acr-tcp-close (car l4)) (acr_net/acr-tcp-close (car l6))))
+    (dual-check)
+    (exclusive-check)
+    (restart-check)
+    (refused-check)
+    (fin-check)
+    (backpressure-check me)
+    (packet-check "127.0.0.1" "127.0.0.1" "127.0.0.1" "127.0.0.1")
+    (packet-check "::1" "::1" "::1" "::1")
+    (packet-check "::" "127.0.0.1" "::ffff:7f00:1" "127.0.0.1")
+    (packet-check "127.0.0.1" "::ffff:127.0.0.1" "127.0.0.1" "::")
+    (departed-check)
+    (rebind-loop "127.0.0.1" 0 0 60)
+    (rebind-loop "::1" 0 0 60)
+    (kill-check me)
+    (close-check me)
+    (check "cross-kind close" (cross-kind-close-check))
+    (name-check me)
+    (send tick me)
+    (let ((m (next "ticker" 10000)))
+      (check "ticker progress" (and (eq (nth 0 m) 'ticks) (fx> (nth 1 m) 1000))))
+    (check "mailbox empty at the end" (null (recv-timeout 0)))
+    (print "PASS win64_winsock_reactor: mode=loopback clients=140 packets=4 rebinds=120 kills=5 queries=200")
+    0))
+
+;; The peer's FIN ends only its own sending side. Reads report it at once and every later write must arrive.
+(def- run-half-close ((port i64)) -> i64 (!io !actors)
+  (let ((fd (live "connect to the raw peer" (acr_net/acr-tcp-connect "127.0.0.1" port 15000))))
+    (check "peer FIN" (equal (acr_net/acr-tcp-read fd 10 15000) ""))
+    (check "peer FIN again" (equal (acr_net/acr-tcp-read fd 10 15000) ""))
+    (write-all fd "after-fin:")
+    (check "blocks written after FIN" (fx= (flood fd (block) 0 256 30000) 256))
+    (check "half-close close" (acr_net/acr-tcp-close fd))
+    (print "PASS win64_winsock_reactor: mode=half-close sent=16777226")
+    0))
+
+;; Select the mode. Unknown modes and missing arguments fail instead of passing an empty run.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
+    (cond
+      ((and (fx= n 1) (equal mode "loopback")) (run-loopback))
+      ((and (fx= n 2) (equal mode "half-close")) (run-half-close (int (nth 1 av))))
+      (t (error "win64_winsock_reactor: expected -- loopback, or half-close <port>")))))

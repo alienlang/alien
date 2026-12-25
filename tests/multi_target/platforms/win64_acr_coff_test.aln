@@ -1,5 +1,6 @@
 ;;; Linked only into compiler_concat_test. These deliberately incomplete actor bodies test
-;;; object construction and reachability, not execution. Never expose the fixture to a CLI.
+;;; object construction and reachability. Escape paths also run on Linux, against import shims
+;;; and a software shadow stack. Never expose the fixture to a CLI.
 
 ;; Require the intended verifier failure, not just any error from the fixture.
 (def- xa-win64-acr-cfg-check (ir expected) !try
@@ -544,8 +545,544 @@
       (wac-reject forms man (cadr (car cases)))
       (wac-t08 man (cdr cases)))))
 
-;; Standalone structural coverage only. Native scheduling, races and actual unwinding require Windows.
-(def xa-win64-acr-coff-test () (!jit !io !fs-ro !try)
+;;; ----------------------------------------------------------------------------
+;;; Linux execution of the emitted Windows COFF image
+;;; ----------------------------------------------------------------------------
+;;; The image under test is the verified unit list of the real builder, plus Win64-ABI import shims over raw system
+;;; calls. Every call and ret also maintains a software shadow stack, which stops the process with status 98 on any
+;;; return address CET would reject. The unmodified COFF writer encodes it and a small static linker loads it.
+
+(def- wah-syscall () (cat (bytes-byte 15) (bytes-byte 5)))
+
+;; Report an import the test programs are not expected to reach.
+(def- wah-stubs (names defs acc)
+  (cond ((null names) acc)
+        ((has defs (car names)) (wah-stubs (cdr names) defs acc))
+        (t (wah-stubs (cdr names) defs (xa-asm acc (label (car names)) (mov-ri 7 99) (mov-ri 0 231) (ascii (wah-syscall)))))))
+
+;; Win64 import shims. Arguments arrive in rcx, rdx, r8 and r9; rdi and rsi are nonvolatile.
+(def- wah-shims (acc)
+  (xa-asm acc
+    (label "wah_start") (mov-ri 7 0) (mov-ri 6 16777216) (mov-ri 2 3) (mov-ri 10 34) (mov-ri 8 -1) (mov-ri 9 0) (mov-ri 0 9)
+    (ascii (wah-syscall)) (mov-ripr "wah_sp" 0) (mov-ri 1 1) (lea-rm 2 4 8) (and-ri 4 -16) (call "main") (mov-rr 7 0)
+    (label ".Lwah_exit") (mov-ri 0 231) (ascii (wah-syscall))
+    (label "wah_bad") (mov-ri 7 98) (jmp ".Lwah_exit")
+    (label "ExitProcess") (mov-rr 7 1) (jmp ".Lwah_exit")
+    (label "RaiseFailFastException") (mov-ri 7 97) (jmp ".Lwah_exit")
+    (label "VirtualAlloc") (mov-rr 0 1) (test-rr 1 1) (jcc "ne" ".Lwah_va") (push 7) (push 6) (push 2) (mov-rr 6 2) (add-ri 6 131072)
+    (mov-ri 7 0) (mov-ri 2 3) (mov-ri 10 34) (mov-ri 8 -1) (mov-ri 9 0) (mov-ri 0 9) (ascii (wah-syscall)) (add-ri 0 131071)
+    (and-ri 0 -65536) (pop 2) (mov-mr 0 -8 2) (pop 6) (pop 7) (label ".Lwah_va") (ret)
+    ;; Unmap a released reservation, so a pointer the collector failed to update faults instead of reading old bytes.
+    (label "VirtualFree") (cmp-ri 8 32768) (jcc "ne" ".Lwah_vf") (push 7) (push 6) (mov-rr 7 1) (mov-rm 6 1 -8) (mov-ri 0 11)
+    (ascii (wah-syscall)) (pop 6) (pop 7) (label ".Lwah_vf") (mov-ri 0 1) (ret)
+    (label "GetEnvironmentVariableA") (mov-ri 0 0) (ret)
+    (label "GetCommandLineW") (lea-rip 0 "wah_cmdw") (ret)
+    (label "WideCharToMultiByte") (mov-ri 0 1) (ret)
+    (label "GetLastError") (mov-ri 0 0) (ret)
+    (label "GetStdHandle") (mov-ri 0 -10) (sub-rr 0 1) (and-ri 0 3) (ret)
+    (label "GetCurrentThreadStackLimits") (lea-rm 0 4 -1048576) (mov-mr 1 0 0) (lea-rm 0 4 4096) (mov-mr 2 0 0) (ret)
+    (label "QueryPerformanceFrequency") (mov-mi64 1 0 1000000000) (mov-ri 0 1) (ret)
+    (label "QueryPerformanceCounter") (push 7) (push 6) (push 1) (sub-ri 4 16) (mov-ri 7 1) (mov-rr 6 4) (mov-ri 0 228) (ascii (wah-syscall))
+    (mov-rm 0 4 0) (imul-rri 0 0 1000000000) (mov-rm 2 4 8) (add-rr 0 2) (add-ri 4 16) (pop 1) (mov-mr 1 0 0)
+    (pop 6) (pop 7) (mov-ri 0 1) (ret)
+    (label "WriteFile")
+    (mov-rrip 10 "wah_wf_cap") (test-rr 10 10) (jcc "le" ".Lwah_wf_go") (cmp-rr 8 10) (jcc "be" ".Lwah_wf_go") (mov-rr 8 10)
+    (label ".Lwah_wf_go") (mov-rrip 10 "wah_wf_calls") (add-ri 10 1) (mov-ripr "wah_wf_calls" 10)
+    (push 7) (push 6) (push 9) (mov-rr 7 1) (mov-rr 6 2) (mov-rr 2 8) (mov-ri 0 1) (ascii (wah-syscall))
+    (pop 9) (mov-mr32 9 0 0) (pop 6) (pop 7) (mov-ri 0 1) (ret)))
+
+;; Shadow-stack twin of each call and ret. No flag or register is live across the pushes that a program could observe.
+(def- wah-cet (xs n acc)
+  (if (null xs) (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (eq op 9) (eq op 59))
+         (let ((l (cat ".Lwah_" (str n))))
+           (wah-cet (cdr xs) (+ n 1)
+             (cons (list 0 l) (cons ins (xa-asm acc (mov-ripr "wah_t0" 11) (mov-ripr "wah_t1" 10) (mov-rrip 11 "wah_sp")
+               (lea-rip 10 l) (mov-mr 11 0 10) (lea-rm 11 11 8) (mov-ripr "wah_sp" 11) (mov-rrip 10 "wah_t1") (mov-rrip 11 "wah_t0")))))))
+        ((eq op 21)
+         (wah-cet (cdr xs) n
+           (xa-asm acc (mov-ripr "wah_t0" 11) (mov-ripr "wah_t1" 10) (mov-rrip 11 "wah_sp") (mov-rm 10 11 -8) (lea-rm 11 11 -8)
+             (mov-ripr "wah_sp" 11) (ascii (bytes-byte 156)) (cmp-rm 10 4 8) (jcc "ne" "wah_bad") (ascii (bytes-byte 157))
+             (mov-rrip 10 "wah_t1") (mov-rrip 11 "wah_t0") (ret))))
+        (t (wah-cet (cdr xs) n (cons ins acc)))))))
+
+;; Encode the instrumented image with the production COFF writer.
+(def- wah-object (units data td)
+  (let* ((imports (xa-acr-coff-imports)) (code0 (xa-obj-flatten-irs-rev (xa-acr-coff-unit-irs units nil) nil))
+         (sh (wah-shims nil)) (defs (xa-obj-x64-collect-defs (reverse sh) (map)))
+         (code (wah-cet (xa-append-fast (xa-norm-insts code0) (xa-norm-insts (reverse (wah-stubs (map-keys imports) defs sh)))) 0 nil))
+         (sp (xa-rt-bss-split
+               (xa-append-fast data '((0 "wah_sp") (46 0) (0 "wah_t0") (46 0) (0 "wah_t1") (46 0)
+                                      (0 "wah_wf_cap") (46 0) (0 "wah_wf_calls") (46 0) (0 "wah_cmdw") (46 0))) 0 49)))
+    (xa-obj-coff-emit (xa-obj-mark-ro-ok
+      (xa-emit-x64-obj-bundle-opts code (car sp) (cadr sp) '("wah_start") nil
+        (list (cons 'lib-p nil) (cons 'lib-pfx "") (cons 'rt-bss-labels (cddr sp)) (cons 'tc-r15 t) (cons 'win64 t) (cons 'target td)))))))
+
+;; Assign each section a page-aligned load address, in header order: ((number address offset size) ...).
+(def- wah-layout (s i pos acc)
+  (if (= i (xa-fs-rd-u16-le s 2)) (reverse acc)
+    (let* ((p (+ 20 (* i 40))) (size (xa-fs-rd-u32-le s (+ p 16))))
+      (wah-layout s (+ i 1) (fxand (+ pos size 4095) -4096) (cons (list (+ i 1) pos (xa-fs-rd-u32-le s (+ p 20)) size p) acc)))))
+
+(def- wah-syms (s base n i secs m)
+  (if (>= i n) m
+    (let* ((p (+ base (* i 18))) (sec (assoc (xa-fs-rd-u16-le s (+ p 12)) secs)))
+      (wah-syms s base n (+ i 1 (byte s (+ p 17))) secs (if sec (put m i (+ (cadr sec) (xa-fs-rd-u32-le s (+ p 8)))) m)))))
+
+;; Apply REL32, REL32_1..5 and ADDR64. The unwind tables need no address on Linux.
+(def- wah-patch (b addr offs rels syms pos acc)
+  (if (null offs) (cons (sub b pos (len b)) acc)
+    (let* ((o (car offs)) (r (get rels o)) (ty (cdr r)) (target (get syms (car r))))
+      (wac-check (numberp target) "undefined symbol in the executable image")
+      (if (= ty 1)
+        (wah-patch b addr (cdr offs) rels syms (+ o 8) (cons (bytes-u64 (+ target (xa-fs-rd-u64-le b o))) (cons (sub b pos o) acc)))
+        (let ((v (- (+ target (xa-fs-rd-u32-le b o)) (+ addr o ty))))
+          (wac-check (and (>= ty 4) (<= ty 9)) "unexpected relocation type")
+          (wah-patch b addr (cdr offs) rels syms (+ o 4) (cons (bytes-u32 (fxand v 4294967295)) (cons (sub b pos o) acc))))))))
+
+(def- wah-image (s secs all syms pos acc)
+  (if (null secs) (bytes-concat (reverse acc))
+    (let* ((x (car secs)) (addr (cadr x)) (h (nth 4 x)) (raw (nth 2 x)) (gap (xa-obj-elf-zeros-str (- addr pos))))
+      (if (= raw 0) (wah-image s (cdr secs) all syms pos acc)
+        (let* ((b (sub s raw (+ raw (nth 3 x)))) (name (xa-fs-rd-cstr (sub s h (+ h 8)) 0))
+               (rels (if (or (equal name ".text") (equal name ".data"))
+                       (wac-relocs s (xa-fs-rd-u32-le s (+ h 24)) (xa-fs-rd-u16-le s (+ h 32)) (map)) (map))))
+          (wah-image s (cdr secs) all syms (+ addr (len b))
+            (xa-append-fast (wah-patch b addr (xa-obj-elf-sort-ints (map-keys rels)) rels syms 0 nil) (cons gap acc))))))))
+
+;; One read-write-execute segment is enough for a test process. The base keeps code addresses clear of frame headers.
+(def- wah-link (s)
+  (let* ((base 1099511627776) (secs (wah-layout s 0 (+ base 4096) nil)) (n (xa-fs-rd-u32-le s 12)) (st (xa-fs-rd-u32-le s 8))
+         (syms (wah-syms s st n 0 secs (map))) (last (car (reverse secs))) (body (wah-image s secs secs syms (+ base 4096) nil))
+         (entry (at (get (at (wac-symbols s st n 0 0 (map) (map) (map)) 0) "wah_start") 2))
+         (hdr (bytes-concat (list (bytes-u32 1179403647) (bytes-u32 65794) (bytes-u64 0) (bytes-u32 4063234) (bytes-u32 1)
+                (bytes-u64 (get syms entry)) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0) (bytes-u32 3670080) (bytes-u32 1) (bytes-u32 0)
+                (bytes-u32 1) (bytes-u32 7) (bytes-u64 0) (bytes-u64 base) (bytes-u64 base) (bytes-u64 (+ 4096 (len body)))
+                (bytes-u64 (- (+ (cadr last) (nth 3 last) 1048576) base)) (bytes-u64 4096)))))
+    (cat hdr (xa-obj-elf-zeros-str (- 4096 (len hdr))) body)))
+
+;; Link and run code units in a private directory. Returns (status stdout stderr).
+(def- wah-exec (units data td) (!io !fs !exec)
+  (let* ((dir (car (xa-obj-split-lines (cadr (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/wah.XXXXXX") ""))))) (exe (cat dir "/image")))
+    (write-file exe (wah-link (wah-object units data td)))
+    (sys-exec (list "/usr/bin/chmod" "700" exe) "")
+    (let ((res (sys-exec (list exe) ""))) (sys-exec (list "/usr/bin/rm" "-rf" dir) "") res)))
+
+;; Compile and run one program at the given optimization level.
+(def- wah-run (forms man o2) (!jit !io !fs !exec !try)
+  (let* ((td (xa-tgt-lookup "win64")) (r (car (xa-acr-win64-units forms td o2 65536 "off" nil man (xa-acr-win-fiber-ir)))))
+    (wah-exec (car r) (cadr r) td)))
+
+;;; ----------------------------------------------------------------------------
+;;; Ordinary-return escapes: lowering, verifier and behavior
+;;; ----------------------------------------------------------------------------
+
+;; Every predicate that classifies a runtime call as terminal by name.
+(def- wae-noreturn (s)
+  (list (if (xa-be-x64-noreturn-rt-p s) 1 0) (if (xa-be-x64-tc-ovf-noreturn-p s) 1 0) (if (xa-be-x64-gcd-noreturn-lbl-p s) 1 0)))
+
+;; Bit 0 is set when callee-saved rbx is live on entry to instruction `i`.
+(def- wae-live (xs i)
+  (let* ((v (xa-air-list-to-vec xs)) (n (len v)))
+    (fxand 1 (i64-vec-ref (xa-be-x64-crf-lv-sweep v (- n 1) n (xa-be-x64-crf-lbl-idx v 0 n (map))
+                            (xa-be-x64-crf-fill-rw v 0 n 3 -16 (i64-vec-make n 0)) (i64-vec-make n 0) 0 nil) i))))
+
+;; A handler reads rbx after a trap in its own catch region. The stock terminal ABI lets rbx die at the call; the
+;; returning spelling and its edge to the handler keep it. Without the mode flag codegen must not change at all.
+(def- wae-liveness ()
+  (let* ((raw '((0 "f") (4 3 56) (15 0 9) (3 11 24 0) (9 "rt_err_type") (75) (0 9) (1 0 3) (21)))
+         (fr (vec nil nil nil))
+         (esc (xa-be-x64-esc-norm (put (map) 'xa-win-esc t) raw "f" fr)))
+    (wac-check (and (equal (wae-noreturn "rt_err_type") '(1 1 1)) (equal (wae-noreturn "rt_ret:rt_err_type") '(0 0 0))
+                    (equal (wae-noreturn "rt_ret:rt_gc_oom") '(0 0 0))) "returning trap classification")
+    (wac-check (and (eq raw (xa-be-x64-esc-norm (map) raw "f" fr)) (eq raw (xa-be-x64-esc-norm nil raw "f" fr))) "stock codegen changed")
+    (wac-check (and (equal (nth 4 esc) '(9 "rt_ret:rt_err_type")) (equal (nth 5 esc) '(7 ".Lescd_f"))
+                    (equal (nth 10 esc) '(5 "e" 9))) "explicit trap successor")
+    (wac-check (and (= (wae-live raw 4) 0) (= (wae-live esc 4) 1)) "value lost across a returning trap")))
+
+;; Minimal closed image: a producer, the consumer and one user routine. A slow poll may itself deliver an escape.
+(def- wae-units (ir slow)
+  (list (vec "rt" 'flat (xa-append-fast '((0 "rt_win_raise") (71 123008 7) (21) (0 "rt_err_user") (7 "rt_win_raise") (0 "rt_win_take") (150 123008 0) (21)
+                          (0 "rt_acr_poll_slow")) slow))
+        (vec "f" 'user (xa-acr-inline-poll-x64 ir "f" t))))
+
+(def- wae-verdict (ir prefix) !try
+  (let ((r (xa-try (lambda () (xa-acr-win-esc-verify (wae-units ir '((21))) (map))))))
+    (if prefix (wac-fails prefix r) (wac-check (eq (at r 0) 'ok) (cat "verifier rejected valid code: " (str (at r 1)))))))
+
+;; Handwritten images for each rejected shape. Each differs from an accepted one in a single respect.
+(def- wae-verifier () !try
+  (let* ((pro '((0 "xfn_f") (18 5) (1 5 4))) (epi '((1 4 5) (19 5) (21))) (test '((390 15 123008 0) (5 "ne" ".Lc")))
+         (body (lambda (mid cold) (xa-append-fast pro (xa-append-fast mid (xa-append-fast epi (cons '(0 ".Lc") (xa-append-fast cold epi)))))))
+         (call (cons '(9 "rt_err_user") test)) (use '((1 7 0))))
+    (wae-verdict (body (xa-append-fast call use) nil) nil)
+    (wae-verdict (body (cons '(9 "rt_err_user") use) nil) "acr-esc: missing pending check before (1 7 0)")
+    (wae-verdict (body (cons '(9 "rt_err_user") (cons '(9 "rt_win_raise") test)) nil) "acr-esc: missing pending check before (9 \"rt_win_raise\")")
+    (wae-verdict (body call '((1 7 0))) "acr-esc: missing pending check before (1 7 0)")
+    (wae-verdict (body call '((12 4 8) (19 1))) nil)
+    (wae-verdict (xa-append-fast pro (xa-append-fast call '((19 5) (21) (0 ".Lc") (21)))) "acr-esc: return with an unbalanced frame")
+    (wae-verdict (body (cons '(4 3 5) call) nil) "acr-esc: return with an unbalanced frame")
+    (wae-verdict (body call '((7 "rt_win_raise"))) "acr-esc: cross-frame jump to rt_win_raise")
+    (wae-verdict (body call '((2 4 5 -8))) "acr-esc: rsp restored from memory")
+    (wae-verdict (body call '((9 "rt_win_catch"))) "acr-esc: handler entry without an owner check")
+    (wae-verdict (body '((15 11 "xjtbl_1") (60 11)) nil) "acr-esc: unknown jump table")
+    (wae-verdict (body '((9 "rt_sb_longjmp")) nil) "acr-esc: saved-context escape")
+    (wae-verdict (body '((5 "e" "rt_unwind_return")) nil) "acr-esc: saved-context escape")
+    (wae-verdict (body '((15 0 "rt_try_catch")) nil) "acr-esc: saved-context escape")
+    ;; H5: non-equality branches must not clear pending state; arbitrary routines cannot discharge the tag.
+    (wae-verdict (body '((9 "rt_err_user") (390 15 123008 0) (5 "a" ".Lc")) use) "acr-esc: missing pending check before (1 7 0)")
+    (wae-verdict (body '((9 "rt_err_user") (390 15 123008 0) (5 "g" ".Lc")) use) "acr-esc: missing pending check before (1 7 0)")
+    (wae-verdict (body '((9 "rt_err_user") (390 15 123008 0) (5 "b" ".Lc")) use) "acr-esc: missing pending check before (1 7 0)")
+    (wae-verdict (body (xa-append-fast '((9 "rt_err_user") (390 15 123008 0) (5 "e" ".Lc")) use) nil) "acr-esc: missing pending check before (1 7 0)")
+    (wae-verdict (body '((9 "rt_err_user") (150 123008 0) (1 7 0)) nil) "acr-esc: unauthorized tag clear")
+    (wae-verdict (body call '((9 "rt_win_take"))) "acr-esc: unauthorized tag clear")
+    ;; H6: return-address overwrite, non-escaping unbalanced frame, and malformed dormant flat entry must all fail.
+    (wae-verdict (body '((3 5 8 0)) nil) "acr-esc: return address overwrite")
+    (wae-verdict '((0 "xfn_plain") (18 5) (1 5 4) (21)) "acr-esc: return with an unbalanced frame")
+    (wac-fails "acr-esc: return with an unbalanced frame"
+      (xa-try (lambda ()
+        (xa-acr-win-esc-verify
+          (list (vec "rt" 'flat '((0 "rt_win_raise") (71 123008 7) (21) (0 "rt_dormant_bad") (18 5) (21)))) (map)))))
+    ;; Round 3/4 H1/H2/H3/R4-H1/R4-M1:
+    ;; - register-vs-stack key collision (`xfn_bad`)
+    ;; - isolated volatile save (`r8`) across `rt_win_catch` with NO intervening ordinary call (`xfn_bad_catch`)
+    ;; - direct intra-unit jump, local-alias jump, and fallthrough into consumer (`rt_win_take`)
+    (wae-verdict '((0 "xfn_bad") (1 8 3) (4 3 0) (2 3 4 1008) (21)) "acr-esc: return with an unbalanced frame")
+    (wae-verdict '((0 "xfn_bad_catch") (18 5) (1 5 4) (18 3) (1 8 3) (4 3 0)
+                   (390 15 123008 2) (5 "ne" ".Lo") (70 11 123016) (2 10 11 8) (22 10 5) (5 "ne" ".Lo")
+                   (9 "rt_win_catch") (390 15 123008 0) (5 "e" ".Lh")
+                   (19 3) (1 4 5) (19 5) (21)
+                   (0 ".Lo") (1 3 8) (1 4 5) (19 5) (21)
+                   (0 ".Lh") (1 3 8) (1 4 5) (19 5) (21))
+      "acr-esc: return with an unbalanced frame")
+    (wac-fails "acr-esc: unauthorized jump to consumer rt_win_take"
+      (xa-try (lambda ()
+        (xa-acr-win-esc-verify
+          (list (vec "rt" 'flat
+                  '((0 "rt_win_raise") (71 123008 7) (21) (0 "rt_err_user") (7 "rt_win_raise")
+                    (0 "rt_win_take") (150 123008 0) (21)
+                    (0 "rt_ordinary") (12 4 8) (9 "rt_err_user") (11 4 8) (390 15 123008 0) (5 "ne" "rt_win_take") (21))))
+          (map)))))
+    (wac-fails "acr-esc: unauthorized jump to consumer .Ltake_body"
+      (xa-try (lambda ()
+        (xa-acr-win-esc-verify
+          (list (vec "rt" 'flat
+                  '((0 "rt_win_raise") (71 123008 7) (21) (0 "rt_err_user") (7 "rt_win_raise")
+                    (0 "rt_win_take") (0 ".Ltake_body") (150 123008 0) (21)
+                    (0 "rt_ordinary") (12 4 8) (9 "rt_err_user") (11 4 8) (390 15 123008 0) (5 "ne" ".Ltake_body") (21))))
+          (map)))))
+    (wac-fails "acr-esc: unauthorized fallthrough to consumer rt_win_take"
+      (xa-try (lambda ()
+        (xa-acr-win-esc-verify
+          (list (vec "rt" 'flat
+                  '((0 "rt_win_raise") (71 123008 7) (21) (0 "rt_err_user") (7 "rt_win_raise")
+                    (0 "rt_ordinary") (12 4 8) (9 "rt_err_user") (11 4 8) (390 15 123008 0) (5 "ne" ".Lfall") (21)
+                    (0 ".Lfall")
+                    (0 "rt_win_take") (150 123008 0) (21))))
+          (map)))))
+    (wac-fails "acr-esc: unauthorized address of consumer rt_win_take"
+      (xa-try (lambda ()
+        (xa-acr-win-esc-verify
+          (list (vec "rt" 'flat
+                  '((0 "rt_win_raise") (71 123008 7) (21)
+                    (0 "rt_ordinary") (15 0 "rt_win_take") (60 0)
+                    (0 "rt_win_take") (150 123008 0) (21))))
+          (map)))))
+    ;; The catch consumes the error and retries. Only a poll makes that cycle preemptible.
+    (let* ((tpro '((0 "rt_b_xa_try") (18 5) (1 5 4)))
+           (loop (lambda (poll) (xa-append-fast tpro (cons '(0 ".Ltop") (xa-append-fast poll (xa-append-fast call
+                   (xa-append-fast epi '((0 ".Lc") (9 "rt_win_take") (7 ".Ltop"))))))))))
+      (wae-verdict (loop nil) "acr-cfg: poll-free cycle detected in f")
+      (wae-verdict (loop '((9 "rt_acr_poll"))) nil))
+    (wae-lowered)))
+
+;; Lower a loop whose slow poll escapes. Its stub gains a tag test, which only the returning CFG check accepts.
+(def- wae-lowered () !try
+  (let* ((raw '((0 "xfn_f") (18 5) (1 5 4) (0 ".Ltop") (9 "rt_acr_poll") (10 0 7) (5 "ne" ".Ltop") (1 4 5) (19 5) (21)))
+         (us (xa-acr-win-esc-lower (wae-units raw '((18 5) (1 5 4) (9 "rt_err_user") (75))) (map) (map))) (ir (at (cadr us) 2)))
+    (wac-check (has (xa-acr-win-esc-verify us (map)) "xfn_f") "escaping poll loop")
+    (wac-fails "acr-cfg: poll-free cycle detected in f"
+      (xa-try (lambda () (xa-acr-verify-post-ra-cfg-norm-pfx-returning "f" ir (map) t "" nil))))
+    (wac-fails "acr-esc: missing pending check"
+      (xa-try (lambda () (xa-acr-win-esc-verify (list (car us) (vec-set (cadr us) 2 (wae-drop-test ir nil))) (map)))))))
+
+;; Remove the first tag test of a real compiled unit.
+(def- wae-drop-test (xs acc)
+  (cond ((null xs) (error "Windows ACR COFF: no pending check to remove"))
+        ((equal (car xs) '(390 15 123008 0)) (xa-rev-prepend acc (cddr xs)))
+        (t (wae-drop-test (cdr xs) (cons (car xs) acc)))))
+
+(def- wae-mutate (us acc)
+  (cond
+    ((null us) (error "Windows ACR COFF: no user unit"))
+    ((eq (at (car us) 1) 'user)
+     (xa-rev-prepend acc (cons (vec-set (car us) 2 (wae-drop-test (at (car us) 2) nil)) (cdr us))))
+    (t (wae-mutate (cdr us) (cons (car us) acc)))))
+
+;; Runtime fixture for observable effects. `link` appends a digit to a log and `self` reads it. `(unlink 1)` arms a forced
+;; exit at the next poll. `make-ref` leaves a nursery string pending across a minor collection, or an old one across a
+;; major collection after `(unlink 2)`; both empty the nursery, which fixes the resumed heap cursor. `(unlink string)` is nil while the string is still in the nursery.
+(def- wah-hooks ()
+  '((routine "rt_acr_link" ((x val)) -> (val) (attrs noguard)
+      (let ((p ptr (i64->ptr (+ (tc-load base) 123200)))) (store i64 p 0 (+ (* (load i64 p 0) 10) (sar (val->i64 x) 3))) (ret x)))
+    (routine "rt_acr_self" () -> (val) (attrs noguard)
+      (ret (i64->val (shl (load i64 (i64->ptr (+ (tc-load base) 123200)) 0) 3))))
+    (routine "rt_acr_unlink" ((x val)) -> (val) (attrs noguard)
+      (if (== (and (val->i64 x) 7) 2)
+        (if (and (u>= (val->i64 x) (tc-load nursery-start)) (u< (val->i64 x) (tc-load nursery-end))) (ret (nil)) (ret x)))
+      (store i64 (i64->ptr (+ (tc-load base) 123200)) 8 (sar (val->i64 x) 3)) (ret x))
+    (routine "rt_acr_make_ref" () -> (val) (attrs noguard)
+      (let ((s val (call "rt_str_append2" (call "rt_b_number_to_string" (i64->val 9876544)) (call "rt_b_number_to_string" (i64->val 1234560))))
+            (major i64 (load i64 (i64->ptr (+ (tc-load base) 123200)) 8)))
+        (if (== major 2) (progn (store i64 (i64->ptr (+ (tc-load base) 123200)) 8 0) (call-void "rt_gc_entry") (tc-store is-major 1)))
+        (let ((p ptr (i64->ptr (+ (tc-load base) 123008)))) (store i64 p 16 1) (store val p 24 s)
+          (store i64 p 88 (tc-load nursery-start)) (store i64 p 96 (hl-get)) (store i64 p 0 1)))
+      (call-void "rt_gc_entry") (ret (nil)))))
+
+;; Optional escape hooks: when [tc+123200]+8 is 4 (forced/bracket mode) cleanup brackets log 8 and 9;
+;; when it is 5 cleanup_begin returns 0 so user cleanup must be skipped while cleanup_end still pairs.
+(def- wah-exits ()
+  '((routine "rt_acr_win_cleanup_begin" () -> (i64) (attrs noguard)
+      (let ((m i64 (load i64 (i64->ptr (+ (tc-load base) 123200)) 8)))
+        (if (or (== m 4) (== m 5)) (call-void "rt_acr_link" (i64->val 64)))
+        (ret (if (== m 5) 0 1))))
+    (routine "rt_acr_win_cleanup_end" () -> () (attrs noguard)
+      (let ((m i64 (load i64 (i64->ptr (+ (tc-load base) 123200)) 8)))
+        (if (or (== m 4) (== m 5)) (call-void "rt_acr_link" (i64->val 72))) (ret)))
+    (routine "rt_acr_win_fail_exit" ((status i64) (tag i64) (msg val)) -> () (attrs noguard)
+      (let ((a val (call "rt_b_number_to_string" (i64->val (shl (+ (* 10 tag) status) 3)))))
+        (call-void "rt_write_cstr" 2 a) (call-void "rt_fatal_nl" a))
+      (let ((b val (call "rt_b_number_to_string" (call "rt_acr_self")))) (call-void "rt_write_cstr" 2 b) (call-void "rt_fatal_nl" b))
+      (ret))
+    (routine "rt_acr_win_shutdown_exit" ((status i64)) -> () (attrs noguard)
+      (let ((a val (call "rt_b_number_to_string" (i64->val (shl status 3))))) (call-void "rt_write_cstr" 2 a) (call-void "rt_fatal_nl" a)) (ret))))
+
+(def- wah-manifest (exits)
+  (let* ((poll '(routine "rt_acr_poll_slow" () -> () (attrs noguard)
+                  (let ((p ptr (i64->ptr (+ (tc-load base) 123200))))
+                    (if (== (load i64 p 8) 1) (progn (store i64 p 8 4) (call-void "rt_win_raise" 3 (i64->val 72)))) (ret))))
+         (m (wac-routine (xa-win64-acr-test-manifest nil) 3 poll "rt_acr_poll_slow::"))
+         (rs (if exits (xa-append-fast (wah-hooks) (wah-exits)) (wah-hooks)))
+         (sigs (cat "rt_acr_link:v:v rt_acr_self::v rt_acr_unlink:v:v rt_acr_make_ref::v"
+                 (if exits " rt_acr_win_cleanup_begin::i rt_acr_win_cleanup_end:: rt_acr_win_fail_exit:iiv: rt_acr_win_shutdown_exit:i:" ""))))
+    (wac-set (wac-set m 1 (xa-append-fast (nth 1 m) rs) nil) 2 (xa-append-fast (nth 2 m) (xa-acr-parse-sigs sigs)) nil)))
+
+;; Source stubs of the logging hooks, shared by the programs that use them.
+(def- wah-prelude ()
+  "(def __acr_rt_link (x) !actors (error \"link\")) (def __acr_rt_unlink (x) !actors (error \"unlink\"))
+   (def __acr_rt_make_ref () !actors (error \"ref\")) (def link (x) !actors (__acr_rt_link x)) (def unlink (x) !actors (__acr_rt_unlink x)) ")
+
+;; Nested xa-try and catch, a value live across a returning trap and an escape, several values, collection in between.
+(def- wah-prog-nested ()
+  "(def deep (n k) !dyn (if (< n 1) (k 0) (+ 1 (deep (- n 1) k))))
+   (def mk (n acc) (if (< n 1) acc (mk (- n 1) (cons n acc))))
+   (def sum (xs s) (if (null xs) s (sum (cdr xs) (+ s (car xs)))))
+   (def churn (n) (if (< n 1) nil (progn (mk 500 nil) (churn (- n 1)))))
+   (def thrower (x) (if (< x 0) (return-val (list 'ret x)) (if (= x 7) (error (cat \"seven\" (str x))) (* x 2))))
+   (def nested () !try (xa-try (lambda () (list (xa-try (lambda () (thrower 7))) (xa-try (lambda () (car 5))) (thrower 4)))))
+   (def caught (x y) (let ((live (cons x y))) (list (catch-return (list (thrower x) (thrower y))) live)))
+   (def live (k) !try
+     (let* ((xs (mk 300 nil)) (r (xa-try (lambda () (catch-return (progn (churn 40) (if (= k 0) (car k) (return-val k))))))))
+       (list r (catch-return (progn (churn 40) (+ 1 (thrower -9)))) (sum xs 0))))
+   (def many (x) !dyn (bind (a b c d e) (catch-return (if (< x 0) (deep 5 (lambda (z) (return-val (values 1 (list x z) (cat \"s\" (str x)) 4 'five)))) nil)
+                                          (values x 2 3 4 5)) (list a b c d e)))
+   (def two (x) (catch-return (list (catch-return (list (thrower x) 1)) (thrower (- x 1)) 2)))
+   (def rec (n) (if (< n 0) 0 (+ 1 (rec (+ n 1)))))
+   (def arena (x) (with-arena (sum (mk 100 nil) (if (< x 0) (return-val (cat \"ar\" (str x))) x))))
+   (def main () (!try !dyn) (error (str (list (nested) (caught 1 2) (caught -1 2) (live 0) (live 5) (many 1) (many -4) (two 3) (two 0) (two -1)
+     (at (xa-try (lambda () (rec 0))) 1) (arena 1) (catch-return (arena -2)) (xa-try (lambda () (return-val 4)))))))")
+
+(def- wah-want-nested ()
+  "LispError: (#(ok (#(err \"seven7\") #(err \"Expected pair\\n\") 8)) ((2 4) (1 . 2)) ((ret -1) (-1 . 2)) (#(err \"Expected pair\\n\") (ret -9) 45150) (#(ok 5) (ret -9) 45150) (1 2 3 4 5) (1 (-4 0) \"s-4\" 4 five) ((6 1) 4 2) (ret -1) (ret -2) \"Stack overflow\\n\" 5051 \"ar-2\" #(err \"return-val outside catch-return\\n\"))\n")
+
+;; Defers run once, in LIFO order, on return, normal exit and error. A trapping cleanup supersedes the escape and the
+;; remaining cleanups still run. The log fixes the exact order.
+(def- wah-prog-defer ()
+  (cat (wah-prelude)
+    "(def body (x) !actors (defer (link 1)) (defer (link 2))
+       (cond ((< x 0) (return-val (values 'r x (link 3)))) ((= x 0) (error \"zero\")) (t (values (link 4) 'ok nil))))
+     (def cat3 (x) !actors (bind (a b c) (catch-return (body x)) (list a b c)))
+     (def trap2 () !actors (defer (link 5)) (defer (progn (link 6) (error \"second\"))) (defer (link 7)) (error \"first\"))
+     (def trap3 () !actors (catch-return (unwind-protect (return-val 9) (progn (link 8) (car 3)))))
+     (def nest () !actors (catch-return (+ 1 (catch-return (unwind-protect (return-val 20) (link 9))))))
+     (def main () (!try !actors) (let* ((a (cat3 -5)) (b (cat3 1)) (c (xa-try (lambda () (cat3 0)))) (d (xa-try trap2)) (e (xa-try trap3)) (f (nest)))
+       (error (str (list a b c d e f (self))))))"))
+
+(def- wah-want-defer ()
+  "LispError: ((r -5 3) (4 ok nil) #(err \"zero\") #(err \"second\") #(err \"Expected pair\\n\") 21 3214212176589)\n")
+
+;; A poll delivers a forced exit under a catch, an xa-try and four defers, one of which traps. Nothing may consume it.
+(def- wah-prog-forced ()
+  (cat (wah-prelude)
+    "(def spin (n) (if (= n 0) 0 (spin (- n 1))))
+     (def inner () !actors (defer (link 1)) (defer (progn (link 2) (error \"cleanup\"))) (defer (link 3)) (unlink 1) (spin 10))
+     (def main () (!try !actors) (list (xa-try (lambda () (catch-return (progn (defer (link 4)) (inner))))) (link 5)))"))
+
+;; The pending message must survive a minor and a major collection. Later allocation would overwrite a stale copy.
+(def- wah-prog-gc ()
+  (cat (wah-prelude)
+    "(def mk (n acc) (if (< n 1) acc (mk (- n 1) (cons n acc))))
+     (def one () (!try !actors) (let* ((r (xa-try (lambda () (__acr_rt_make_ref)))) (moved (unlink (at r 1))) (junk (mk 6000 nil))) (if (or (null junk) (null moved)) nil (equal r (vec 'err \"1234568154320\")))))
+     (def main () (!try !actors) (let* ((warm (mk 20000 nil)) (a (one)) (b (progn (unlink 2) (one))) (c (one))) (cond ((null warm) 0) ((null a) 1) ((null b) 2) ((null c) 3) (t 42))))"))
+
+;; Compare status and stderr at both optimization levels.
+(def- wah-expect (src exits status want why) (!jit !io !fs !exec !try)
+  (let* ((f (parse-lisp src)) (m (wah-manifest exits)) (a (wah-run f m nil)) (b (wah-run f m t)) (w (list status "" want)))
+    (wac-check (equal a w) (cat why ": " (format-sexp a)))
+    (wac-check (equal b w) (cat why " (optimized): " (format-sexp b)))))
+
+;; The harness itself must stop a frame that skips its caller's return address.
+(def- wah-shadow () (!io !fs !exec)
+  (let ((us (list (vec "main" 'flat '((0 "main") (12 4 8) (9 "wah_leaf") (11 4 8) (21) (0 "wah_leaf") (11 4 16) (21))))))
+    (wac-check (equal (wah-exec us nil (xa-tgt-lookup "win64")) '(98 "" "")) "shadow stack missed an unbalanced return")))
+
+;; An escape that reaches a native fiber entry has no Alien caller. It must end the process instead of returning.
+(def- wae-native () (!jit !io !try)
+  (let* ((m (wac-routine (xa-win64-acr-test-manifest nil) 1
+              '(routine "rt_acr_actor_entry" () -> () (attrs noguard) (call-void "rt_win_raise" 1 (nil)) (ret)) "rt_acr_actor_entry::"))
+         (r (car (xa-acr-win64-units '((def main () 0)) (xa-tgt-lookup "win64") nil 65536 "off" nil m (xa-acr-win-fiber-ir))))
+         (xs (at (nth 2 (car r)) 2)))
+    (wac-check (and (member '(5 "ne" ".Lacrb_asm") xs) (equal (nth 1 (member '(0 ".Lacrb_asm") xs)) '(4 1 125))
+                    (equal (nth 2 (member '(0 ".Lacrb_asm") xs)) '(9 "ExitProcess"))) "escape across a native callback")))
+
+;; Remove a routine by name from a manifest routine list.
+(def- wah-drop-rt (rs nm acc)
+  (cond ((null rs) (reverse acc))
+        ((and (pairp (car rs)) (equal (cadr (car rs)) nm)) (wah-drop-rt (cdr rs) nm acc))
+        (t (wah-drop-rt (cdr rs) nm (cons (car rs) acc)))))
+
+;; Deterministically exercise compiled Win64 COFF stdout/stderr synthetic-slot serialization under forced
+;; 5-byte short WriteFile retries: proves r2 stays parked off the slow lane across all 3 short writes of r1,
+;; is promoted only by rt_acr_win_dio_unpin(r1), stderr (+256) stays independent, and 6 WriteFile calls occur.
+(def- wah-dio-std-serial () (!jit !io !fs !exec !try)
+  (let* ((probe
+           '(routine "rt_acr_win_dio_serial_probe" () -> (i64) (attrs noguard)
+              (let* ((s i64 (sym-addr "acr_win_dio")) (slow i64 (+ s 64))
+                     (act i64 (ptr->i64 (alloca 256))) (job i64 (ptr->i64 (alloca 128)))
+                     (r1 i64 (ptr->i64 (alloca 160))) (r2 i64 (ptr->i64 (alloca 160)))
+                     (r3 i64 (ptr->i64 (alloca 160)))
+                     (b1 i64 (sym-addr "wah_d_line1"))
+                     (b2 i64 (sym-addr "wah_d_line2")))
+                (memset (i64->ptr act) 0 256) (memset (i64->ptr r1) 0 160)
+                (memset (i64->ptr r2) 0 160) (memset (i64->ptr r3) 0 160)
+                (store i64 (i64->ptr slow) 40 1)
+                ;; Configure r1 (stdout), r2 (stdout), r3 (stderr) as op 29 with ordinary (negative) deadline.
+                (store i64 (i64->ptr r1) 16 29) (store i64 (i64->ptr r1) 32 b1) (store i64 (i64->ptr r1) 40 14)
+                (store i64 (i64->ptr r1) 48 1) (store i64 (i64->ptr r1) 96 act) (store i64 (i64->ptr r1) 104 job)
+                (store i64 (i64->ptr r1) 112 slow) (store i64 (i64->ptr r1) 144 -1)
+                (store i64 (i64->ptr r2) 16 29) (store i64 (i64->ptr r2) 32 b2) (store i64 (i64->ptr r2) 40 14)
+                (store i64 (i64->ptr r2) 48 1) (store i64 (i64->ptr r2) 96 act) (store i64 (i64->ptr r2) 104 job)
+                (store i64 (i64->ptr r2) 112 slow) (store i64 (i64->ptr r2) 144 -1)
+                (store i64 (i64->ptr r3) 16 29) (store i64 (i64->ptr r3) 32 b1) (store i64 (i64->ptr r3) 40 14)
+                (store i64 (i64->ptr r3) 48 2) (store i64 (i64->ptr r3) 96 act) (store i64 (i64->ptr r3) 104 job)
+                (store i64 (i64->ptr r3) 112 slow) (store i64 (i64->ptr r3) 144 -1)
+                (if (!= (call "rt_acr_win_dio_admit" r1) 0) (ret 11))
+                (if (!= (call "rt_acr_win_dio_admit" r2) 0) (ret 12))
+                (if (!= (call "rt_acr_win_dio_admit" r3) 0) (ret 13))
+                (if (or (!= (load i64 (i64->ptr r1) 136) (+ s 192)) (!= (load i64 (i64->ptr r2) 136) (+ s 192))
+                        (!= (load i64 (i64->ptr r3) 136) (+ s 256))) (ret 14))
+                (call-void "rt_acr_win_dio_chain" r1)
+                (call-void "rt_acr_win_dio_chain" r2)
+                (call-void "rt_acr_win_dio_chain" r3)
+                ;; r1 and r3 are runnable on slow; r2 MUST be parked on stdout slot (+192+32), NOT on slow!
+                (if (or (!= (load i64 (i64->ptr (+ s 192)) 24) r1)
+                        (!= (load i64 (i64->ptr (+ s 192)) 32) r2)
+                        (!= (load i64 (i64->ptr r1) 0) r3)
+                        (!= (load i64 (i64->ptr r3) 0) 0)) (ret 15))
+                (call-void "rt_acr_win_dio_dequeue" r1)
+                (call-void "rt_acr_win_dio_dequeue" r3)
+                (store i64 (i64->ptr (sym-addr "wah_wf_cap")) 0 5)
+                (store i64 (i64->ptr (sym-addr "wah_wf_calls")) 0 0)
+                ;; Write r1 under 5-byte short WriteFile cap: 3 calls (5 + 5 + 4), r2 still parked!
+                (if (!= (call "rt_acr_win_dio_write" 1 b1 14) 0) (ret 16))
+                (if (or (!= (load i64 (i64->ptr (sym-addr "wah_wf_calls")) 0) 3)
+                        (!= (load i64 (i64->ptr (+ s 192)) 32) r2)
+                        (!= (load i64 (i64->ptr slow) 0) 0)) (ret 17))
+                ;; Unpin r1 promotes r2 onto slow; write r2 under 5-byte cap: 3 more calls (total 6).
+                (if (!= (call "rt_acr_win_dio_unpin" r1) slow) (ret 18))
+                (if (or (!= (load i64 (i64->ptr (+ s 192)) 24) r2)
+                        (!= (load i64 (i64->ptr slow) 0) r2)) (ret 19))
+                (call-void "rt_acr_win_dio_dequeue" r2)
+                (if (!= (call "rt_acr_win_dio_write" 1 b2 14) 0) (ret 20))
+                (if (!= (load i64 (i64->ptr (sym-addr "wah_wf_calls")) 0) 6) (ret 21))
+                (call "rt_acr_win_dio_unpin" r2) (call "rt_acr_win_dio_unpin" r3)
+                (store i64 (i64->ptr (sym-addr "wah_wf_cap")) 0 0)
+                ;; R5-M1: verify an outstanding async slot reservation counts toward the 64-worker slow ceiling
+                ;; so delayed async success at saturation promotes workers to 64 (never 65).
+                (let* ((rec i64 (ptr->i64 (alloca 64)))
+                       (aslot i64 (+ s 320))
+                       (thr i64 (sym-addr "acr_win_dirty_thr")))
+                  (store i64 (i64->ptr rec) 0 0)
+                  (store i64 (i64->ptr rec) 24 0)
+                  (store i64 (i64->ptr slow) 56 64)
+                  (store i64 (i64->ptr slow) 24 64)
+                  (store i64 (i64->ptr slow) 40 63)
+                  (store i64 (i64->ptr slow) 48 0)
+                  (store i64 (i64->ptr aslot) 0 rec)
+                  (call-void "rt_acr_win_dio_grow" slow 1)
+                  (if (or (!= (load i64 (i64->ptr slow) 40) 63) (!= (load i64 (i64->ptr slow) 48) 0)
+                          (!= (load i64 (i64->ptr aslot) 0) rec))
+                    (ret 22))
+                  (store-rel i64 (i64->ptr rec) 24 1)
+                  (call-void "rt_spin_lock" s)
+                  (let ((dead i64 (call "rt_acr_win_dio_reconcile_locked" slow 1)))
+                    (call-void "rt_spin_unlock" s)
+                    (if (or (!= dead 0) (!= (load i64 (i64->ptr slow) 40) 64)
+                            (!= (load i64 (i64->ptr aslot) 0) 0)
+                            (!= (load i64 (i64->ptr thr) 0) rec))
+                      (ret 23)))
+                  (store i64 (i64->ptr thr) 0 0)
+                  (store i64 (i64->ptr slow) 40 0)
+                  (store i64 (i64->ptr slow) 24 0))
+                (ret 0))))
+         (m0 (xa-acr-win-full-manifest))
+         (m1 (wac-set m0 1 (xa-append-fast (wah-drop-rt (nth 1 m0) "rt_acr_make_ref" nil)
+               (list probe '(routine "rt_acr_make_ref" () -> (val) (attrs noguard)
+                              (ret (i64->val (shl (call "rt_acr_win_dio_serial_probe") 3)))))) nil))
+         (m2 (wac-set m1 2 (xa-append-fast (nth 2 m1) (xa-acr-parse-sigs "rt_acr_win_dio_serial_probe::i")) nil))
+         (m3 (wac-set m2 6 (xa-append-fast (nth 6 m2)
+               (reverse (xa-asm nil (align8) (label "wah_d_line1") (ascii "LINE1_PAYLOAD\n")
+                          (align8) (label "wah_d_line2") (ascii "LINE2_PAYLOAD\n")))) nil))
+         (m4 (wac-set m3 7 (xa-append-fast (nth 7 m3) '("wah_d_line1" "wah_d_line2")) nil))
+         (td (xa-tgt-lookup "win64"))
+         (r (car (xa-acr-win64-units '((def __acr_rt_make_ref () !actors 0) (def main () !actors (__acr_rt_make_ref)))
+                   td nil 65536 "off" nil m4 (xa-acr-win-fiber-ir))))
+         (got (wah-exec (car r) (cadr r) td)))
+    (wac-check (equal got '(0 "LINE1_PAYLOAD\nLINE2_PAYLOAD\n" ""))
+      (cat "stdout short-write serialization probe failed: " (format-sexp got)))))
+
+;; Execute the image, not a model of it: status 98 would mean a return address left the shadow stack.
+(def- wah-behavior () (!jit !io !fs !exec !try)
+  (wah-shadow)
+  (wah-dio-std-serial)
+  (wah-expect (wah-prog-nested) nil 1 (wah-want-nested) "nested escapes")
+  (wah-expect (wah-prog-defer) nil 1 (wah-want-defer) "cleanup order")
+  (wah-expect (wah-prog-defer) t 1 (cat "11\n3214212176589\n" (wah-want-defer)) "failure hook")
+  (wah-expect (wah-prog-forced) t 1 "31\n839829819849\nLispError: error\n" "terminal forced exit")
+  (wah-expect (cat (wah-prelude) "(def main () (!try !actors) (unlink 5) (unwind-protect (progn (defer (link 1)) (link 2)) (link 3)) (error (str (self))))")
+    t 1 "11\n28989\nLispError: 28989\n" "cleanup_begin skip")
+  (wah-expect (wah-prog-forced) nil 1 "LispError: error\n" "forced exit without hooks")
+  (wah-expect (wah-prog-gc) t 42 "42\n" "pending value rooting")
+  (wah-expect "(def main () (+ 1 (return-val 5)))" nil 1 "LispError: return-val outside catch-return\n" "stray return")
+  (wah-expect "(cdr 3) (def main () 7)" nil 1 "LispError: Expected pair\n" "initializer failure")
+  (wah-expect "(def main () 7)" nil 7 "" "normal status"))
+
+;; No saved-context escape symbol may reach the object, and removing one tag test from the real image must be noticed.
+(def- wae-object (o2) (!jit !io !try)
+  (let* ((f (parse-lisp (cat (wah-prog-defer) "(def __keep (x) (catch-return x))"))) (m (wah-manifest t)) (syms (at (wac-read (wac-build f m o2)) 1))
+         (r (car (xa-acr-win64-units f (xa-tgt-lookup "win64") o2 65536 "off" nil m (xa-acr-win-fiber-ir)))))
+    (wac-check (not (or (has syms "rt_sb_longjmp") (has syms "rt_unwind_return") (has syms "rt_try_catch") (has syms "rt_sb_catch")
+                        (has syms "rt_m4b_ur_arena_r15"))) "saved-context escape in the object")
+    (wac-check (and (has syms "rt_win_raise") (has syms "rt_win_raise_ret") (has syms "rt_win_catch") (has syms "rt_b_unwind_protect")
+                    (has syms "rt_acr_win_cleanup_begin") (has syms "rt_acr_win_fail_exit")) "escape runtime or linked hook missing")
+    (wac-fails "acr-esc: missing pending check"
+      (xa-try (lambda () (xa-acr-win-esc-verify (wae-mutate (car r) nil) (nth 2 r)))))))
+
+;; Structural coverage of the object, then execution of the escape paths on Linux. Native scheduling, races and actual
+;; unwinding still require Windows.
+(def xa-win64-acr-coff-test () (!jit !io !fs !exec !try)
   (let ((man (xa-win64-acr-test-manifest nil)) (forms '((def main () 0))) (bad "acr-coff: unsupported Windows user target: "))
     (xa-win64-acr-cfg-cases)
     (wac-object man nil)
@@ -570,5 +1107,11 @@
     (wac-reject '((def main () !ffi (secret-slot-from-ffi 0 0))) man (cat bad "rt_b_secret_slot_from_ffi"))
     (wac-reject '((def main () (crc32c-str 0 "123456789" 0 9))) man "acr-coff: unavailable Windows leaf")
     (wac-reject '((def main () (sha256 "abc"))) man "acr-coff: unavailable Windows leaf")
+    (wae-liveness)
+    (wae-verifier)
+    (wae-object nil)
+    (wae-object t)
+    (wae-native)
+    (wah-behavior)
     (print "WIN64_ACR_COFF_OK")
     0))

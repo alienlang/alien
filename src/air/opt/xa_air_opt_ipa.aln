@@ -2258,6 +2258,7 @@
            (r (xa-be-x64-fwd-imm-ovf-loop ir safe-slot-min defs (map) (map) nil nil nil)))
       (if (cdr r) (car r) ir))))
 ;; True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `tc[512..]`.
+;; The `rt_ret:<name>` spelling (Windows ACR ordinary-return escapes) is a returning call and must not match.
 (def- xa-be-x64-tc-ovf-noreturn-p (lbl)
   (and (stringp lbl) (not (equal lbl "rt_err_i64_msg"))
        (or (and (fx> (len lbl) 7) (equal (sub lbl 0 7) "rt_err_"))
