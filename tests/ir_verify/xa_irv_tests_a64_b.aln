@@ -2685,6 +2685,218 @@
         (xav-a64-exclusive-track-err (cdr ops))
         (cat "AArch64 exclusive-load register/SP tracking failed: " (str op))))))
 
+;; Positive AArch64 static-address fixture: exact derived-`x28` read of TC slot `[x28 + 512]` via
+;; `(mov-rr 12 28); (add-i12 12 12 1); (sub-i 12 12 3584); (ldr-x 1 12 0)` records exact slot 512 (not wildcard
+;; `tc-rd` bit 32), so a wrapper overwriting `[x28 + 512]` with nil clears the callee's store-sink (rejected on parent).
+(def- xav-a64-pos-tc-off-cases () -> list
+  (let ((s64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    (list
+      (list "a64-pos-sa-tc-derived-exact-slot-no-wildcard" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (list "xfn_tco_leaf"
+              '((lbl "xfn_tco_leaf") (mov-rr 12 28) (add-i12 12 12 1) (sub-i 12 12 3584) (ldr-x 1 12 0)
+                (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))
+            (list "xfn_tco_wrap"
+              '((lbl "xfn_tco_wrap") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (movz 1 7 0) (str-x 1 28 512) (bl "xfn_tco_leaf")
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+            (list "xfn_tco_drv"
+              '((lbl "xfn_tco_drv") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (movz 0 7 0) (bl "xfn_tco_wrap")
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))))))
+
+;; Negative AArch64 static-address fixtures sealing exact derived-`x28` offset tracking (`sp-off[600+r]`): writable TC
+;; slots (`[x28+512]`, chained `[x28+520]`, high `[x28+4096]`), dynamic `add-r`, and disagreeing CFG merges fail closed.
+(def- xav-a64-neg-tc-off-cases () -> list
+  (let* ((s64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (mk-drv (lambda ((tgt str) (slot i64)) -> list
+                   (list "xfn_tcn_drv"
+                     (list '(lbl "xfn_tcn_drv") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                       '(adr-lbl-add 2 "xstr_0" 2) (list 'str-x 2 28 slot) '(movz 0 7 0) (list 'bl tgt)
+                       '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))))
+    (list
+      (list "a64-neg-sa-tc-derived-extra512" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_512" 512)
+            (list "xfn_tcn_512"
+              '((lbl "xfn_tcn_512") (add-i12 16 28 0) (ldr-x 1 16 512) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_512 (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-chain520" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_520" 520)
+            (list "xfn_tcn_520"
+              '((lbl "xfn_tcn_520") (add-i12 16 28 0) (add-i 16 16 512) (ldr-x 1 16 8) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_520 (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-hi4096" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_4096" 512)
+            (list "xfn_tcn_4096"
+              '((lbl "xfn_tcn_4096") (add-i12 16 28 1) (ldr-x 1 16 0) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_4096 (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-nonconst" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_dyn" 512)
+            (list "xfn_tcn_dyn"
+              '((lbl "xfn_tcn_dyn") (add-i12 16 28 15) (add-r 16 16 0) (ldr-x 1 16 4048) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_dyn (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-merge-mismatch" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_mrg" 512)
+            (list "xfn_tcn_mrg"
+              '((lbl "xfn_tcn_mrg") (cbz 0 ".Lm0") (add-i12 16 28 15) (b ".Lm1")
+                (lbl ".Lm0") (add-i12 16 28 0) (lbl ".Lm1") (ldr-x 1 16 512) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_mrg (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-subi" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_subi" 512)
+            (list "xfn_tcn_subi"
+              '((lbl "xfn_tcn_subi") (add-i 16 28 520) (sub-i 16 16 8) (ldr-x 1 16 0) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_subi (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-subi12" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_subi12" 4096)
+            (list "xfn_tcn_subi12"
+              '((lbl "xfn_tcn_subi12") (add-i12 16 28 3) (sub-i12 16 16 2) (ldr-x 1 16 0) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_subi12 (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-movrr" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_movrr" 512)
+            (list "xfn_tcn_movrr"
+              '((lbl "xfn_tcn_movrr") (add-i 16 28 512) (mov-rr 17 16) (ldr-x 1 17 0) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_movrr (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-two-regs" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_2reg" 512)
+            (list "xfn_tcn_2reg"
+              '((lbl "xfn_tcn_2reg") (add-i 12 28 512) (add-i12 11 28 15) (ldr-x 1 12 0) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_2reg (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-stale-x0" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_sx0" 512)
+            (list "xfn_tcn_sx0"
+              '((lbl "xfn_tcn_sx0") (add-i12 0 28 15) (ldr-x 0 28 512) (ldur-x 1 0 6) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_sx0 (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-stale-x19" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv "xfn_tcn_sx19" 512)
+            (list "xfn_tcn_sx19"
+              '((lbl "xfn_tcn_sx19") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stp-off 19 20 29 -2)
+                (add-i12 19 28 15) (ldr-x 19 28 512) (ldur-x 1 19 6) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0)
+                (ldp-off 19 20 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_tcn_sx19 (stores through parameter)"))))
+
+;; Negative AArch64 static-address fixtures proving wide (`ldr-q`, `ldp-d-off`), sub-word (`ldr-w` + `orr-r-lsl`),
+;; and unaligned (`ldur-x` at `+2`) derived-`x28` loads preserve exact `(car tc)` provenance under `--strict-unpriv`.
+(def- xav-a64-neg-tc-off-wide-cases () -> list
+  (let* ((s64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (mk-drv-x0 (lambda ((tgt str)) -> list
+                      (list "xfn_tcn_drv"
+                        (list '(lbl "xfn_tcn_drv") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                          '(adr-lbl-add 0 "xstr_0" 2) (list 'bl tgt)
+                          '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))))
+    (list
+      (list "a64-neg-sa-tc-derived-ldrq" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv-x0 "xfn_tcn_ldrq")
+            (list "xfn_tcn_ldrq"
+              '((lbl "xfn_tcn_ldrq") (str-x 0 28 512) (add-i 16 28 512) (ldr-q 0 16 0) (fmov-xd 1 0)
+                (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_tcn_ldrq (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-ldpd" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv-x0 "xfn_tcn_ldpd")
+            (list "xfn_tcn_ldpd"
+              '((lbl "xfn_tcn_ldpd") (str-x 0 28 512) (add-i 16 28 512) (ldp-d-off 0 1 16 0) (fmov-xd 1 0)
+                (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_tcn_ldpd (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-ldrw-orr" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv-x0 "xfn_tcn_ldrw")
+            (list "xfn_tcn_ldrw"
+              '((lbl "xfn_tcn_ldrw") (str-x 0 28 512) (add-i 16 28 512) (ldr-w 1 16 0) (ldr-w 2 16 4)
+                (orr-r-lsl 1 1 2 32) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_tcn_ldrw (stores through parameter)")
+      (list "a64-neg-sa-tc-derived-unaligned-ldur" t
+        (xav-a64-v2-sa-multi-dump s64
+          (list
+            (funcall mk-drv-x0 "xfn_tcn_unalg")
+            (list "xfn_tcn_unalg"
+              '((lbl "xfn_tcn_unalg") (str-x 0 28 512) (add-i 16 28 512) (ldur-x 1 16 2)
+                (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_tcn_unalg (stores through parameter)"))))
+
+;; Negative AArch64 static-address mutant-killing fixtures pinning overlapping-slot TC probe bounds (`lo-7..lo+w`),
+;; `(cdr tc)` accumulator, `in-bit` propagation, `sp-off` stack-key deletion, and catch-handler unwind edge propagation.
+(def- xav-a64-neg-tc-off-mut-cases () -> list
+  (let* ((s64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (mk-fn (lambda ((nm str) (body list)) -> list
+                  (list nm
+                    (append (list (list 'lbl nm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32))
+                      (append body '((movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))))
+         (mk-x0 (lambda ((nm str) (tgt str) (body list)) -> list
+                  (list nm t
+                    (xav-a64-v2-sa-multi-dump s64
+                      (list
+                        (list "xfn_tcn_drv"
+                          (list '(lbl "xfn_tcn_drv") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                            '(adr-lbl-add 0 "xstr_0" 2) (list 'bl tgt)
+                            '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                        (funcall mk-fn tgt body)))
+                    (cat "forbidden static code/data label address passed in x0 to " tgt " (stores through parameter)"))))
+         (mk-tc (lambda ((nm str) (tgt str) (slot i64) (body list)) -> list
+                  (list nm t
+                    (xav-a64-v2-sa-multi-dump s64
+                      (list
+                        (list "xfn_tcn_drv"
+                          (list '(lbl "xfn_tcn_drv") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                            '(adr-lbl-add 2 "xstr_0" 2) (list 'str-x 2 28 slot) '(movz 0 7 0) (list 'bl tgt)
+                            '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                        (funcall mk-fn tgt body)))
+                    (cat "forbidden static code/data label address passed in tc to " tgt " (stores through parameter)")))))
+    (list
+      (funcall mk-x0 "a64-neg-sa-tc-derived-ldrq-hi520" "xfn_tcn_m1"
+        '((movz 3 7 0) (str-x 3 28 512) (str-x 0 28 520) (add-i 12 28 512)
+          (ldr-q 0 12 0) (stur-q 0 29 -32) (ldur-x 1 29 -24)))
+      (funcall mk-x0 "a64-neg-sa-tc-derived-ldpq-hi528" "xfn_tcn_m2"
+        '((str-x 0 28 528) (add-i 12 28 512) (ldp-q-off 0 1 12 0) (fmov-xd 1 1)))
+      (funcall mk-x0 "a64-neg-sa-tc-derived-ldur-off7" "xfn_tcn_m3"
+        '((str-x 0 28 512) (add-i 12 28 512) (ldur-x 1 12 7)))
+      (funcall mk-x0 "a64-neg-sa-tc-derived-ldrw-cdr-tc" "xfn_tcn_m4"
+        '((movz 3 7 0) (str-x 3 28 640) (add-i 13 28 512) (str-x 0 13 0) (add-i 12 28 512) (ldr-w 1 12 0)))
+      (funcall mk-tc "a64-neg-sa-tc-derived-ldrq-inbit" "xfn_tcn_m5" 512
+        '((movz 3 7 0) (str-x 3 28 640) (add-i 12 28 512) (ldr-q 0 12 0) (fmov-xd 1 0)))
+      (funcall mk-tc "a64-neg-sa-tc-derived-ldur-off4-s520" "xfn_tcn_m6" 520
+        '((add-i 12 28 512) (ldur-x 1 12 4)))
+      (funcall mk-tc "a64-neg-sa-tc-derived-clr-spoff" "xfn_tcn_m7" 512
+        '((movz 3 7 0) (stur-x 3 29 -16) (sub-i 12 29 16) (add-i 12 28 512) (ldr-x 1 12 0)))
+      (list "a64-neg-sa-tc-catch-unwind-edge" nil
+        (xav-a64-v2-sa-mv-dump
+          (list
+            (list "xfn_tcn_drv"
+              '((lbl "xfn_tcn_drv") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (adr-lbl-add 3 "xstr_0" 2) (movz 0 7 0) (bl "xfn_tcn_m8")
+                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+            (list "xfn_tcn_m8"
+              (nth 4 (car (nth 4 (xav-a64-w6-catch-fn "xfn_tcn_m8"
+                                   '((stur-x 3 29 -144) (bl "rt_b_car"))
+                                   '((ldur-x 1 29 -144) (movz 5 7 0) (str-x 5 1 0)))))))))
+        "forbidden static code/data label address passed in x3 to xfn_tcn_m8 (stores through parameter)"))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -2715,7 +2927,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-neg-h5-sh-cases) (append (xav-a64-csp-neg-lsel-ovf-cases) (append (xav-a64-neg-tag0-pro-cases) (append (xav-a64-neg-vfmov-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (append (xav-a64-neg-r1074-cases) (append (xav-a64-neg-gfp-guard-cases) (append (xav-a64-neg-h5-sh-cases) (append (xav-a64-csp-neg-lsel-ovf-cases) (append (xav-a64-neg-tc-off-cases) (append (xav-a64-neg-tc-off-wide-cases) (append (xav-a64-neg-tc-off-mut-cases) (append (xav-a64-neg-tag0-pro-cases) (append (xav-a64-neg-vfmov-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2726,7 +2938,7 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-pos-h5-sh-cases) (append (xav-a64-csp-pos-lsel-ovf-cases) (append (xav-a64-pos-tag0-pro-cases) (append (xav-a64-pos-vfmov-cases) (xav-a64-csp-pos-cases))))))))))))))))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (append (xav-a64-pos-r1074-cases) (append (xav-a64-pos-gfp-guard-cases) (append (xav-a64-pos-h5-sh-cases) (append (xav-a64-csp-pos-lsel-ovf-cases) (append (xav-a64-pos-tc-off-cases) (append (xav-a64-pos-tag0-pro-cases) (append (xav-a64-pos-vfmov-cases) (xav-a64-csp-pos-cases)))))))))))))))))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)

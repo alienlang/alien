@@ -2542,9 +2542,35 @@
        (if (and (fx>= k 0) (fx< k 35184372088832) (fx= (fxand rm (xav-bit d)) 0))
          (put (put (put (if (null so1a) (map) so1a) 391 (fxshl k 3)) 392 rm) 393 d) so1a))) (t so1a)))
 
-;; Drop 1-entry `mov-rr` copy alias `so[394]`, clear `r` from `unt5` `so[397]`, and drop `400+r` constant.
+;; Record exact non-negative `x28` (TC) constant offset `sp-off[600 + d]` across `mov-rr`/`add-i`/`sub-i`/`add-i12`/`sub-i12`.
+(def xav-a64-sa-step-tc-alu ((op sym) (ins list) (d i64) (sr i64) sp-off)
+  (let* ((bo (if (fx= sr 28) 0 (get sp-off (fx+ 600 sr))))
+         (imm (if (eq op 'mov-rr) 0 (xav-i3 ins)))
+         (s0 (if (null sp-off) nil (xav-a64-spoff-del sp-off d))))
+    (if (not (and (fixnump imm) (fx>= imm 0) (fx< imm 4096)))
+      s0
+      (let* ((dl (cond
+                   ((eq op 'mov-rr) 0)
+                   ((eq op 'add-i) imm)
+                   ((eq op 'sub-i) (fx- 0 imm))
+                   ((eq op 'add-i12) (fx* 4096 imm))
+                   (t (fx* -4096 imm))))
+             (no (fx+ bo dl)))
+        (if (and (fx>= no 0) (fx<= no 1048576)) (put (if (null s0) (map) s0) (fx+ 600 d) no) s0)))))
+
+;; Drop derived-`x28` TC offset keys (`600..629`) from `sp-off` on catch-handler unwind edges.
+(def xav-a64-spoff-del-tc (so)
+  (if (null so)
+    nil
+    (let ((m (map-fold (lambda ((acc map) (k i64) _v) -> map
+                         (if (and (fx>= k 600) (fx< k 630)) (del acc k) acc))
+               so so)))
+      (if (fx= (map-len m) 0) nil m))))
+
+;; Drop 1-entry `mov-rr` copy alias `so[394]`, clear `r` from `unt5` `so[397]`, and drop `400+r` constant and `600+r` TC offset.
 (def xav-a64-sa-alias-del (so (r i64))
-  (let* ((s0 (if (and (fx>= r 2) (fx< r 8) (has so (fx+ 400 r))) (del so (fx+ 400 r)) so))
+  (let* ((s0a (if (and (fx>= r 0) (fx< r 30) (has so (fx+ 600 r))) (del so (fx+ 600 r)) so))
+         (s0 (if (and (fx>= r 2) (fx< r 8) (has s0a (fx+ 400 r))) (del s0a (fx+ 400 r)) s0a))
          (s1 (if (and (has s0 394) (let ((av (get s0 394))) (or (fx= r (fxshr av 5)) (fx= r (fxand av 31))))) (del s0 394) s0)))
     (if (and (fx>= r 0) (fx< r 29) (has s1 397))
       (let ((u (fxand (get s1 397) (fxxor (xav-bit r) 536870911))))
