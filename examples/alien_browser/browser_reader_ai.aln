@@ -1,0 +1,230 @@
+;;; Reader AI logic: Wasm memory-section parsing and the offline extractive summarizer (linear HTML-to-text,
+;;; sentence splitting and term-frequency ranking).
+(module browser_reader_ai
+  (export summary-json sh-wasm-mem-go sh-html-tag-end? sh-html5-ws? sh-skip-ws sh-trim)
+  (import json :as json)
+  (import binfmt_wire :as wire)
+  (import browser.limits :as lim)
+  (import browser_shell_text :only (sh-digit? clampi sh-find-byte sh-find-ci-lim sh-lower sh-starts-ci? sh-utf8-cut))
+
+  ;; Decode an unsigned 32-bit LEB128 integer bounded by lim; returns (value . next-pos) or (-1 . -1).
+  (def- sh-uleb32-go ((s str) (pos i64) (lim i64) (i i64) (acc i64) (shift i64)) -> (pair i64 i64)
+    (cond
+      ((or (fx>= i 5) (fx>= pos lim)) (cons -1 -1))
+      (t
+       (let ((b (lim/lim-b-at s pos)))
+         (cond
+           ((and (fx= i 4) (not (fx= (fxand b 240) 0))) (cons -1 -1))
+           (t
+            (let ((nv (fxor acc (fxshl (fxand b 127) shift))))
+              (if (fx= (fxand b 128) 0)
+                (cons nv (fx+ pos 1))
+                (sh-uleb32-go s (fx+ pos 1) lim (fx+ i 1) nv (fx+ shift 7))))))))))
+
+  ;; Walk Wasm v1 sections validating exactly one bounded/unbounded 32-bit memory section (id=5); returns init_pages or -1.
+  (def sh-wasm-mem-go ((s str) (pos i64) (n i64) (init-pg i64)) -> i64
+    (cond
+      ((fx= pos n) init-pg)
+      ((fx> pos n) -1)
+      (t
+       (let* ((id (lim/lim-b-at s pos))
+              (sr (sh-uleb32-go s (fx+ pos 1) n 0 0 0))
+              (sz (car sr))
+              (p0 (cdr sr)))
+         (if (or (fx< sz 0) (fx> (fx+ p0 sz) n))
+           -1
+           (let ((end (fx+ p0 sz)))
+             (cond
+               ((not (fx= id 5)) (sh-wasm-mem-go s end n init-pg))
+               ((fx>= init-pg 0) -1)
+               (t
+                (let* ((cr (sh-uleb32-go s p0 end 0 0 0))
+                       (cnt (car cr))
+                       (p1 (cdr cr)))
+                  (if (or (not (fx= cnt 1)) (fx>= p1 end))
+                    -1
+                    (let ((fl (lim/lim-b-at s p1)))
+                      (if (not (fx= (fxand fl (fxxor -1 1)) 0))
+                        -1
+                        (let* ((ir (sh-uleb32-go s (fx+ p1 1) end 0 0 0))
+                               (ipg (car ir))
+                               (p2 (cdr ir)))
+                          (cond
+                            ((or (fx< ipg 0) (fx> ipg 65536)) -1)
+                            ((fx= (fxand fl 1) 0)
+                             (if (fx= p2 end) (sh-wasm-mem-go s end n ipg) -1))
+                            (t
+                             (let* ((mr (sh-uleb32-go s p2 end 0 0 0))
+                                    (mpg (car mr))
+                                    (p3 (cdr mr)))
+                               (if (or (fx< mpg ipg) (fx> mpg 65536) (not (fx= p3 end))) -1
+                                 (sh-wasm-mem-go s end n ipg))))))))))))))))))
+
+  ;; Skip leading ASCII whitespace bytes (<= 32) from index i up to n.
+  (def sh-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx<= (lim/lim-b-at s i) 32))
+      (sh-skip-ws s (fx+ i 1) n)
+      i))
+
+  ;; Walk back trailing ASCII whitespace bytes (<= 32) down to start index lo.
+  (def- sh-rskip-ws ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (fx<= (lim/lim-b-at s (fx- hi 1)) 32))
+      (sh-rskip-ws s lo (fx- hi 1))
+      hi))
+
+  ;; Trim leading and trailing ASCII whitespace from s.
+  (def sh-trim ((s str)) -> str
+    (let* ((n (len s)) (a (sh-skip-ws s 0 n)) (b (sh-rskip-ws s a n)))
+      (if (and (fx= a 0) (fx= b n)) s (sub s a b))))
+
+
+  ;; Return true iff byte b is HTML5 ASCII whitespace (TAB, LF, FF, CR, SPACE).
+  (def sh-html5-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; Return true iff byte b ends an HTML5 tag name (HTML5 whitespace, '/', or '>').
+  (def sh-html-tag-end? ((b i64)) -> bool
+    (or (sh-html5-ws? b) (fx= b 47) (fx= b 62)))
+
+  ;; Return true if idx is at EOF or an HTML5 tag-name boundary byte (TAB/LF/FF/CR/SPACE, '/', or '>').
+  (def- sh-tag-bound? ((s str) (idx i64) (n i64)) -> bool
+    (or (fx>= idx n) (sh-html-tag-end? (byte s idx))))
+
+  ;; Find closing HTML end tag matching lowercase "</tag" followed by optional whitespace/slash and '>'; returns index after '>' or n.
+  (def- sh-find-end-tag ((s str) (tag str) (i i64) (n i64)) -> i64
+    (let ((hit (sh-find-ci-lim s tag i n)))
+      (if (fx< hit 0) n
+        (let ((after (fx+ hit (len tag))))
+          (if (not (sh-tag-bound? s after n))
+            (sh-find-end-tag s tag after n)
+            (let ((gt (sh-find-byte s 62 after n)))
+              (if (fx< gt 0) n (fx+ gt 1))))))))
+
+  ;; Linear O(n) HTML text extractor skipping <script>, <style>, and <...> tags while collapsing whitespace.
+  (def- sh-strip-html-go ((s str) (i i64) (n i64) (prev-ws bool) (out-n i64) (sb !strbuf)) -> str
+    (cond
+      ((or (fx>= i n) (fx>= out-n 65536)) (sh-trim (strbuf-to-str sb)))
+      (t
+       (let ((b (lim/lim-b-at s i)))
+         (cond
+           ((fx= b 60)
+            (cond
+              ((and (sh-starts-ci? s "script" (fx+ i 1)) (sh-tag-bound? s (fx+ i 7) n))
+               (let ((nxt (sh-find-end-tag s "</script" (fx+ i 7) n)))
+                 (sh-strip-html-go s nxt n
+                   t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
+              ((and (sh-starts-ci? s "style" (fx+ i 1)) (sh-tag-bound? s (fx+ i 6) n))
+               (let ((nxt (sh-find-end-tag s "</style" (fx+ i 6) n)))
+                 (sh-strip-html-go s nxt n
+                   t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
+              (t
+               (let ((gt (sh-find-byte s 62 (fx+ i 1) n)))
+                 (sh-strip-html-go s (if (fx< gt 0) n (fx+ gt 1)) n
+                   t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))))
+           ((fx<= b 32)
+            (if prev-ws
+              (sh-strip-html-go s (fx+ i 1) n t out-n sb)
+              (sh-strip-html-go s (fx+ i 1) n t (fx+ out-n 1) (strbuf-push-byte! sb 32))))
+           (t (sh-strip-html-go s (fx+ i 1) n nil (fx+ out-n 1) (strbuf-push-byte! sb b))))))))
+
+  ;; Linear O(n) sentence splitter collecting up to 512 sentences (., !, ? followed by EOF or space).
+  (def- sh-split-sents-go ((s str) (i i64) (start i64) (n i64) (cnt i64) (acc (list str))) -> (vec str)
+    (cond
+      ((or (fx>= i n) (fx>= cnt 512))
+       (let ((tail (if (and (fx< start n) (fx< cnt 512)) (sh-trim (sub s start n)) "")))
+         (apply vec (reverse (if (fx>= (len tail) 16) (cons tail acc) acc)))))
+      (t
+       (let ((b (lim/lim-b-at s i)))
+         (if (and (or (fx= b 46) (fx= b 33) (fx= b 63))
+                  (or (fx= (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 32)))
+           (let ((seg (sh-trim (sub s start (fx+ i 1)))))
+             (if (fx>= (len seg) 20)
+               (sh-split-sents-go s (fx+ i 1) (fx+ i 1) n (fx+ cnt 1) (cons seg acc))
+               (sh-split-sents-go s (fx+ i 1) (fx+ i 1) n cnt acc)))
+           (sh-split-sents-go s (fx+ i 1) start n cnt acc))))))
+
+  ;; The longest stopword is five bytes. Probe a fixed delimiter table only for
+  ;; eligible tokens; input words contain ASCII letters and digits, never ';'.
+  (def- stopword? ((w str)) -> bool
+    (and (fx<= (len w) 5)
+         (lim/tbl-has? ";the;and;for;that;with;this;from;are;was;were;have;has;had;not;but;you;your;can;will;all;into;over;more;than;also;its;they;their;them;been;being;about;which;when;what;where;there;" w)))
+
+  ;; Tokenize and count in one pass. Saving words in reverse order is fine for a sum.
+  ;; Treat end of input as a separator so the final word uses the same admission path.
+  (def- sentence-tf ((s str) (start i64) (i i64) (words (list str)) (tf (map str i64))) -> (pair (list str) (map str i64))
+    (if (fx> i (len s)) (cons words tf)
+      (let ((b (if (fx= i (len s)) 0 (byte s i))) (next (fx+ i 1)))
+        (if (or (sh-digit? b) (and (fx>= b 97) (fx<= b 122)))
+          (sentence-tf s start next words tf)
+          (let ((w (if (fx>= (fx- i start) 3) (sub s start i) "")))
+            (if (or (fx= (len w) 0) (stopword? w)) (sentence-tf s next next words tf)
+              (sentence-tf s next next (cons w words) (put tf w (fx+ 1 (get-or tf w 0))))))))))
+
+  ;; Keep sentence order for the lead-position bonus and deterministic tie breaks.
+  (def- sh-build-tf-go ((sents (vec str)) (i i64) (wacc (list (list str))) (tf (map str i64)))
+      -> (pair (list (list str)) (map str i64))
+    (if (fx>= i (len sents)) (cons (reverse wacc) tf)
+      (let ((r (sentence-tf (sh-lower (at sents i)) 0 0 nil tf)))
+        (sh-build-tf-go sents (fx+ i 1) (cons (car r) wacc) (cdr r)))))
+
+  ;; Sum frequencies and count words in a single list traversal.
+  (def- sh-sum-tf ((ws (list str)) (tf (map str i64)) (acc i64) (count i64)) -> (pair i64 i64)
+    (if (null ws) (cons acc count)
+      (sh-sum-tf (cdr ws) tf (fx+ acc (get-or tf (car ws) 0)) (fx+ count 1))))
+
+  ;; Scored sentence entry holding original index and extractive score.
+  (struct ShScored (idx i64) (score f64))
+
+  ;; Score all sentences using lead-position bonus plus TF normalized by sqrt(word_count).
+  (def- sh-score-sents-go ((swords (list (list str))) (i i64) (tf (map str i64)) (acc (list ShScored))) -> (list ShScored)
+    (if (null swords) (reverse acc)
+      (let* ((counts (sh-sum-tf (car swords) tf 0 0)) (wn (cdr counts))
+             (lead (cond ((fx= i 0) 1.5) ((fx<= i 2) 0.6) (t 0.0)))
+             (raw (f64+ lead (f64 (car counts))))
+             (sc (if (fx> wn 0) (f64/ raw (f64sqrt (f64 wn))) 0.0)))
+        (sh-score-sents-go (cdr swords) (fx+ i 1) tf (cons (make-shscored i sc) acc)))))
+
+  ;; Return true iff a ranks strictly ahead of b (higher score, or equal score with lower index).
+  (def- sh-scored-before? ((a ShScored) (b ShScored) (by-idx bool)) -> bool
+    (if by-idx
+      (fx<= (shscored-idx a) (shscored-idx b))
+      (or (f64> (shscored-score a) (shscored-score b))
+          (and (f64= (shscored-score a) (shscored-score b))
+               (fx<= (shscored-idx a) (shscored-idx b))))))
+
+  ;; Sort by score or restore document order using the canonical stable merge sort.
+  (def- sh-sort-scored ((xs (list ShScored)) (by-idx bool)) -> (list ShScored)
+    (wire/sort-list xs (lambda ((a ShScored) (b ShScored)) (sh-scored-before? a b by-idx))))
+
+  ;; Take the first k ranked sentences before restoring their document order.
+  (def- sh-take-scored ((xs (list ShScored)) (k i64) (acc (list ShScored))) -> (list ShScored)
+    (if (or (fx<= k 0) (null xs)) acc
+      (sh-take-scored (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Serialize selected sentence bullets as a JSON string array with UTF-8-safe 220-byte truncation.
+  (def- sh-bullets-json-go ((xs (list ShScored)) (sents (vec str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((s (at sents (shscored-idx (car xs))))
+             (txt (if (fx> (len s) 220) (cat (sub s 0 (sh-utf8-cut s 217)) "...") s))
+             ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44))))
+        (sh-bullets-json-go (cdr xs) sents nil (strbuf-push-str! sb1 (json/quote-str txt))))))
+
+  ;; Summarize HTML as up to `max-bullets` leading or high-frequency sentences, returned as JSON.
+  (def summary-json ((raw str) (title str) (max-bullets i64)) -> str
+    (let* ((clean (sh-strip-html-go raw 0 (len raw) t 0 (strbuf-new 256))))
+           (if (fx= (len clean) 0)
+             (cat (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)) ",\"bullets\":[],\"sentences\":0}")
+             (let* ((sents (sh-split-sents-go clean 0 0 (len clean) 0 nil))
+                    (ns (len sents)))
+               (if (fx= ns 0)
+                 (let ((b0 (if (fx> (len clean) 220) (sub clean 0 (sh-utf8-cut clean 220)) clean)))
+                   (cat (cat (cat (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)) ",\"bullets\":[") (json/quote-str b0)) "],\"sentences\":1}"))
+                 (let* ((btf (sh-build-tf-go sents 0 nil (map)))
+                        (scored (sh-score-sents-go (car btf) 0 (cdr btf) nil))
+                        (k (clampi max-bullets 1 ns))
+                        (ranked (sh-sort-scored scored nil))
+                        (top-ordered (sh-sort-scored (sh-take-scored ranked k nil) t))
+                        (bjson (sh-bullets-json-go top-ordered sents t (strbuf-push-byte! (strbuf-new 256) 91))))
+                   (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"mode\":\"extractive-offline\",\"title\":" (json/quote-str title)) ",\"sentences\":") (str ns)) ",\"bullets\":") bjson) "}")))))))
+)

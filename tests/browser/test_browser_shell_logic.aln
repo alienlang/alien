@@ -1,0 +1,140 @@
+;;; Native and Wasm32 tests for the cold browser shell logic (`browser_shell_ui.aln`): view trees, keyboard routing,
+;;; geometry, form decisions, the omnibox corpus and Wasm admission. Page checksums and viewport sizes were recorded
+;;; from the JavaScript this module replaced.
+(import browser_shell_ui :as ui)
+(import json :as json)
+
+;; Run one shell operation on fixture JSON.
+(def- run ((op str) (in str)) -> str
+  (let ((r (json/parse in))) (if (car r) (ui/dispatch op (cdr r)) (error (cat "bad fixture: " in)))))
+;; Structural equality of two valid JSON texts.
+(def- same? ((a str) (b str)) -> bool
+  (let ((x (json/parse a)) (y (json/parse b))) (and (car x) (car y) (equal (cdr x) (cdr y)))))
+
+;; Index of the first `(op, input, expected)` row whose reply differs structurally, or -1.
+(def- first-bad ((rows (vec (vec str))) (i i64)) -> i64
+  (if (fx>= i (len rows)) -1
+    (let ((r (at rows i))) (if (same? (run (at r 0) (at r 1)) (at r 2)) (first-bad rows (fx+ i 1)) i))))
+
+;; HTML of a page reply.
+(def- page ((op str) (in str)) -> str (let ((v (cdr (json/parse (run op in))))) (if (stringp v) v "")))
+;; CRC-32C of a page.
+(def- page-crc ((op str) (in str)) -> i64 (let ((s (page op in))) (bytes-crc32c s 0 (len s))))
+;; Built-in pages match the original JavaScript (module sizes updated) in both themes, and the error page escapes every field.
+(def- pages? () -> bool
+  (let ((e "\"url\":\"https://e.test/<q>'\",\"heading\":\"H & <1>\",\"detail\":\"D\",\"code\":\"E_1\"}"))
+    (and (fx= (page-crc "home" "{}") 838115292) (fx= (page-crc "home" "{\"dark\":true}") 2536714523)
+         (fx= (page-crc "jsDemo" "{\"script\":\"x()\"}") 2653810749) (fx= (page-crc "jsDemo" "{\"dark\":true,\"script\":\"x()\"}") 467818195)
+         (fx= (page-crc "coldError" (cat "{" e)) 3489807002) (fx= (page-crc "coldError" (cat "{\"dark\":true," e)) 3872509614)
+         (fx< (string-find (page "coldError" "{\"url\":\"javascript:alert(1)\",\"heading\":\"x\"}") "Try again" 0) 0)
+         (fx< (string-find (page "home" "{}") "<script" 0) 0))))
+
+;; Keyboard bindings, including the ones that must not fire.
+(def- keys () -> (vec (vec str))
+  (vec (vec "hotkey" "{\"key\":\"c\",\"mod\":true,\"selection\":true}" "\"copy\"") (vec "hotkey" "{\"key\":\"c\",\"mod\":true,\"selection\":true,\"editing\":true}" "null")
+       (vec "hotkey" "{\"key\":\"c\",\"mod\":true}" "null") (vec "hotkey" "{\"key\":\"L\",\"mod\":true,\"alt\":true}" "\"address\"")
+       (vec "hotkey" "{\"key\":\"f\",\"mod\":true}" "\"find\"") (vec "hotkey" "{\"key\":\"f\",\"alt\":true}" "null")
+       (vec "hotkey" "{\"key\":\"t\",\"alt\":true}" "\"newTab\"") (vec "hotkey" "{\"key\":\"T\",\"mod\":true}" "\"newTab\"")
+       (vec "hotkey" "{\"key\":\"w\",\"alt\":true,\"tabs\":2}" "\"closeTab\"") (vec "hotkey" "{\"key\":\"w\",\"mod\":true,\"tabs\":1}" "null")
+       (vec "hotkey" "{\"key\":\"+\",\"mod\":true}" "\"zoomIn\"") (vec "hotkey" "{\"key\":\"-\",\"mod\":true}" "\"zoomOut\"")
+       (vec "hotkey" "{\"key\":\"0\",\"mod\":true,\"alt\":true}" "null") (vec "hotkey" "{\"key\":\"0\",\"mod\":true}" "\"zoomReset\"")
+       (vec "hotkey" "{\"key\":\"ArrowLeft\",\"alt\":true}" "\"back\"") (vec "hotkey" "{\"key\":\"ArrowRight\",\"alt\":true}" "\"forward\"") (vec "hotkey" "{\"key\":\"ArrowLeft\"}" "null")
+       (vec "pageKey" "{\"key\":\"ArrowDown\",\"scrollY\":10}" "[50,true]") (vec "pageKey" "{\"key\":\"PageUp\",\"scrollY\":900,\"cssH\":615}" "[347,true]")
+       (vec "pageKey" "{\"key\":\" \",\"cssH\":100}" "[90,true]") (vec "pageKey" "{\"key\":\" \",\"cssH\":100,\"shift\":true}" "[-90,true]")
+       (vec "pageKey" "{\"key\":\"Home\",\"scrollY\":9}" "[0,false]") (vec "pageKey" "{\"key\":\"End\",\"contentH\":77}" "[77,false]") (vec "pageKey" "{\"key\":\"a\"}" "null")))
+
+;; Recorded viewport sizes, pointer mapping at the edges, field placement and overlay clipping.
+(def- geometry () -> (vec (vec str))
+  (vec (vec "viewport" "{\"w\":1000,\"h\":615,\"zoom\":1,\"dpr\":1}" "{\"rawW\":1000,\"rawH\":615,\"cssW\":1000,\"cssH\":615,\"dprQ4\":16,\"phys\":{\"w\":1000,\"h\":615}}")
+       (vec "viewport" "{\"w\":1000,\"h\":615,\"zoom\":1.1,\"dpr\":1.5}" "{\"rawW\":1000,\"rawH\":615,\"cssW\":909,\"cssH\":559,\"dprQ4\":26,\"phys\":{\"w\":1478,\"h\":909}}")
+       (vec "viewport" "{\"w\":0,\"h\":0,\"zoom\":1,\"dpr\":2}" "{\"rawW\":1,\"rawH\":1,\"cssW\":1,\"cssH\":1,\"dprQ4\":32,\"phys\":{\"w\":2,\"h\":2}}")
+       (vec "viewport" "{\"w\":4096,\"h\":3000,\"zoom\":0.75,\"dpr\":3}" "{\"rawW\":4096,\"rawH\":3000,\"cssW\":4096,\"cssH\":4000,\"dprQ4\":36,\"phys\":{\"w\":2048,\"h\":1600}}")
+       (vec "devPoint" "{\"x\":600,\"y\":300,\"rect\":{\"left\":100,\"top\":20,\"width\":400,\"height\":200},\"bw\":800,\"bh\":400}" "{\"ix\":799,\"iy\":399,\"x\":500,\"y\":280,\"inside\":false}")
+       (vec "devPoint" "{\"x\":150,\"y\":120,\"rect\":{\"left\":100,\"top\":20,\"width\":400,\"height\":200},\"bw\":800,\"bh\":400,\"zoom\":2}" "{\"ix\":100,\"iy\":200,\"x\":25,\"y\":50,\"inside\":true}")
+       (vec "devPoint" "{\"x\":150,\"y\":120,\"rect\":{\"left\":100,\"top\":20,\"width\":400,\"height\":200},\"bw\":800,\"bh\":400,\"clips\":[{\"left\":100,\"right\":150,\"top\":0,\"bottom\":500}]}" "{\"ix\":100,\"iy\":200,\"x\":50,\"y\":100,\"inside\":false}")
+       (vec "devPoint" "{\"x\":1,\"y\":1}" "{\"ix\":0,\"iy\":0,\"x\":1,\"y\":1,\"inside\":false}")
+       (vec "fieldBox" "{\"info\":{\"x\":900,\"y\":700,\"w\":50,\"h\":20},\"kind\":\"textarea\",\"zoom\":1,\"cssW\":1000,\"cssH\":600,\"scrollY\":650}"
+            "[[\"field-pill\",\"%left\",\"856px\"],[\"field-pill\",\"%top\",\"50px\"],[\"field-pill\",\"%width\",\"140px\"],[\"field-area\",\"%height\",\"72px\"],[\"field-area\",\"%fontSize\",\"16px\"]]")
+       (vec "overlay" "{\"sel\":[{\"x\":1,\"y\":110,\"w\":10,\"h\":10}],\"matches\":[{\"x\":0,\"y\":0,\"w\":5,\"h\":5},{\"x\":2,\"y\":3,\"w\":0,\"h\":4,\"fixed\":true,\"active\":true}],\"scrollY\":100,\"cssW\":100,\"cssH\":50,\"w\":200,\"h\":100}"
+            "[[2,20,20,20,0],[4,6,2,8,2]]")
+       ;; Hostile scales and coordinates saturate. Each of these once trapped the module.
+       (vec "viewport" "{\"w\":100,\"h\":100,\"zoom\":0,\"dpr\":1}" "{\"rawW\":100,\"rawH\":100,\"cssW\":100,\"cssH\":100,\"dprQ4\":16,\"phys\":{\"w\":100,\"h\":100}}")
+       (vec "viewport" "{\"w\":100,\"h\":100,\"zoom\":1e-300,\"dpr\":1e300}" "{\"rawW\":100,\"rawH\":100,\"cssW\":4096,\"cssH\":4096,\"dprQ4\":16,\"phys\":{\"w\":2048,\"h\":1600}}")
+       (vec "overlay" "{\"matches\":[{\"x\":0,\"y\":0,\"w\":1,\"h\":1}],\"cssW\":0,\"cssH\":0,\"w\":1,\"h\":1}" "[[0,0,2,2,1]]")
+       ;; Boxes touching or past an edge on either axis are culled. One pixel of overlap is kept.
+       (vec "overlay" "{\"sel\":[{\"x\":-9,\"y\":1,\"w\":9,\"h\":9},{\"x\":100,\"y\":1,\"w\":9,\"h\":9},{\"x\":1,\"y\":-9,\"w\":9,\"h\":9},{\"x\":1,\"y\":50,\"w\":9,\"h\":9},{\"x\":-8,\"y\":-8,\"w\":9,\"h\":9},{\"x\":99,\"y\":49,\"w\":9,\"h\":9}],\"cssW\":100,\"cssH\":50,\"w\":100,\"h\":50}"
+            "[[-8,-8,9,9,0],[99,49,9,9,0]]")
+       (vec "devPoint" "{\"x\":1e15,\"y\":-1e300,\"rect\":{\"left\":0,\"top\":0,\"width\":10,\"height\":10},\"bw\":10,\"bh\":10}" "{\"ix\":9,\"iy\":0,\"x\":1000000000000,\"y\":-1000000000000,\"inside\":false}")
+       (vec "devPoint" "{\"x\":5,\"y\":0,\"rect\":{\"left\":0,\"top\":0,\"width\":1e-300,\"height\":1e-300},\"bw\":10,\"bh\":10}" "{\"ix\":9,\"iy\":0,\"x\":5,\"y\":0,\"inside\":false}")
+       (vec "fieldBox" "{\"info\":{\"x\":1e300,\"y\":-1e300,\"w\":1e300,\"h\":1e300},\"kind\":\"text\",\"zoom\":1,\"cssW\":1000,\"cssH\":600}"
+            "[[\"field-pill\",\"%left\",\"4px\"],[\"field-pill\",\"%top\",\"4px\"],[\"field-pill\",\"%width\",\"992px\"],[\"field-input\",\"%height\",\"1000000000000px\"],[\"field-input\",\"%fontSize\",\"16px\"]]")))
+
+;; Form decisions and the find counter, which wraps in both directions.
+(def- decisions () -> (vec (vec str))
+  (vec (vec "control" "{\"kind\":\"email\",\"info\":{\"ctl\":\"a\"}}" "{\"act\":\"open\",\"value\":\"\"}") (vec "control" "{\"kind\":\"email\",\"info\":{}}" "{\"act\":null,\"value\":\"\"}")
+       (vec "control" "{\"kind\":\"submit\",\"info\":{\"ctl\":\"a\"}}" "{\"act\":\"submit\",\"value\":\"\"}") (vec "control" "{\"kind\":\"link\",\"info\":{\"ctl\":\"a\"}}" "{\"act\":null,\"value\":\"\"}")
+       (vec "control" "{\"kind\":\"checkbox\",\"info\":{\"ctl\":\"a\",\"value\":\"ON\"}}" "{\"act\":\"set\",\"value\":\"\"}") (vec "control" "{\"kind\":\"checkbox\",\"info\":{\"ctl\":\"a\"}}" "{\"act\":\"set\",\"value\":\"1\"}")
+       (vec "control" "{\"kind\":\"summary\",\"action\":\"details_toggle\",\"info\":{\"ctl\":\"a\",\"value\":\"open\"}}" "{\"act\":\"set\",\"value\":\"closed\"}")
+       (vec "control" "{\"kind\":\"select\",\"changed\":true,\"info\":{\"ctl\":\"a\",\"action\":\"select_cycle\",\"value\":\"b\"}}" "{\"act\":\"note\",\"value\":\"b\"}")
+       (vec "findHud" "{\"idx\":0,\"delta\":-1,\"n\":5,\"q\":\"x\",\"more\":true}" "{\"idx\":4,\"ops\":[[\"find-count\",\"textContent\",\"5 / 5+\"],[\"findbar\",\".nomatch\",false]]}")
+       (vec "findHud" "{\"idx\":4,\"delta\":1,\"n\":5,\"q\":\"x\"}" "{\"idx\":0,\"ops\":[[\"find-count\",\"textContent\",\"1 / 5\"],[\"findbar\",\".nomatch\",false]]}")
+       (vec "findHud" "{\"n\":0,\"q\":\"x\"}" "{\"idx\":0,\"ops\":[[\"find-count\",\"textContent\",\"0 / 0\"],[\"findbar\",\".nomatch\",true]]}")
+       (vec "findHud" "{\"n\":0,\"q\":\"x\",\"aml\":3}" "{\"idx\":0,\"ops\":[[\"find-count\",\"textContent\",\"3 found\"],[\"findbar\",\".nomatch\",false]]}")
+       (vec "builtin" "{\"url\":\"about:pdf\"}" "\"lazy\"") (vec "builtin" "{\"url\":\"aml://newtab/\"}" "\"home\"") (vec "builtin" "{\"url\":\"aml://x/y\"}" "\"not-found\"") (vec "builtin" "{\"url\":\"https://aml://\"}" "null")
+       (vec "errDoc" "{\"kind\":\"media\",\"url\":\"about:pdf\"}" "{\"heading\":\"PDF unavailable\",\"detail\":\"Could not load alien_browser_media.wasm.\",\"code\":\"ERR_MEDIA_LOAD\",\"via\":\"error\",\"title\":\"PDF Error\"}")
+       (vec "nope" "{}" "null")))
+
+;; Expected node for a malformed tab row.
+(def- inert-tab ((title str)) -> str
+  (cat "[\"div\",\"tab\",null,[\"role\",\"tab\",\"aria-selected\",\"false\",\"data-id\",\"-1\",\"title\",\"" title
+       "\"],[[\"span\",\"tab-title\",\"\"],[\"button\",\"tab-close\",\"\\u00d7\",[\"type\",\"button\",\"title\",\"Close tab\",\"aria-label\",\"Close tab\"]]]]"))
+
+;; Views carry page text as data. Displayed text drops bidi controls. Library titles fall back to the URL, whose exact form stays in data-url.
+(def- views () -> (vec (vec str))
+  (vec (vec "tabs" "{\"tabs\":[[7,\"https://a\\u202eb\",\"<b>\\u200e\\u061c\\u2069\"]],\"active\":7,\"max\":2}"
+            "[[\"tabs\",\"kids\",[[\"div\",\"tab active\",null,[\"role\",\"tab\",\"aria-selected\",\"true\",\"data-id\",\"7\",\"title\",\"https://ab\"],[[\"span\",\"tab-title\",\"<b>\"],[\"button\",\"tab-close\",\"\\u00d7\",[\"type\",\"button\",\"title\",\"Close tab\",\"aria-label\",\"Close tab\"]]]]]],[\"btn-newtab\",\"disabled\",false]]")
+       ;; Empty, short and non-array rows once trapped the module.
+       (vec "tabs" "{\"tabs\":[[],[7,\"u\"]],\"active\":7,\"max\":9}" (cat "[[\"tabs\",\"kids\",[" (inert-tab "") "," (inert-tab "u") "]],[\"btn-newtab\",\"disabled\",false]]"))
+       (vec "tabs" "{\"tabs\":[null,\"x\"],\"active\":7,\"max\":2}" (cat "[[\"tabs\",\"kids\",[" (inert-tab "") "," (inert-tab "") "]],[\"btn-newtab\",\"disabled\",true]]"))
+       (vec "library" "{\"bookmarks\":[],\"history\":[[\"u1\",\"\"],[\"u\\u202e2\",\"T\\u2067\"]],\"walValid\":true,\"walBytes\":9}"
+            "[[\"lib-wal-pill\",\"textContent\",\"ADML v1 WAL (9 B)\"],[\"lib-wal-pill\",\"className\",\"pill ok\"],[\"lib-bookmarks\",\"kids\",[[\"div\",\"lib-empty\",\"No bookmarks yet. Click the star icon to save a page.\"]]],[\"lib-history\",\"kids\",[[\"div\",\"lib-item\",null,[\"role\",\"listitem\"],[[\"button\",\"lib-link\",null,[\"type\",\"button\",\"title\",\"u2\",\"data-url\",\"u\\u202e2\"],[[\"span\",\"lib-title\",\"T\"],[\"span\",\"lib-url\",\"u2\"]]]]],[\"div\",\"lib-item\",null,[\"role\",\"listitem\"],[[\"button\",\"lib-link\",null,[\"type\",\"button\",\"title\",\"u1\",\"data-url\",\"u1\"],[[\"span\",\"lib-title\",\"u1\"],[\"span\",\"lib-url\",\"u1\"]]]]]]]]")
+       (vec "omni" "{\"hits\":[],\"idx\":-1}" "[[\"omni-drop\",\"kids\",[]],[\"url-input\",\"@aria-activedescendant\",null],[\"omni-drop\",\"hidden\",true],[\"url-input\",\"@aria-expanded\",\"false\"]]")
+       (vec "omniCorpus" "{\"bookmarks\":[[\"b\",\"\"]],\"history\":[],\"tabs\":[[\"t\",\"\"]]}" "{\"bookmarks\":[[\"b\",\"b\"]],\"history\":[],\"tabs\":[[\"t\",\"\"]]}")))
+
+;; Append `n` copies of `s`, separated by `sep`, in one buffer.
+(def- rep-go ((s str) (sep str) (n i64) (sb !strbuf)) -> str
+  (cond ((fx<= n 0) (strbuf-to-str sb)) ((fx= n 1) (strbuf-to-str (strbuf-push-str! sb s)))
+        (t (rep-go s sep (fx- n 1) (strbuf-push-str! (strbuf-push-str! sb s) sep)))))
+;; `n` copies of `s` separated by `sep`.
+(def- rep ((s str) (sep str) (n i64)) -> str (rep-go s sep n (strbuf-new (fx* n (fx+ (len s) (len sep))))))
+;; Number of index documents and the id of the last one.
+(def- docs ((text str)) -> (pair i64 i64)
+  (let ((v (cdr (json/parse text)))) (if (and (vecp v) (fx> (len v) 0)) (cons (len v) (json/get-int (at v (fx- (len v) 1)) "id" -1)) (cons 0 0))))
+;; Index documents stop at 1,024 rows or one MiB of JSON, whichever comes first, and stay valid JSON.
+(def- corpus? () -> bool
+  (let* ((many (docs (run "omniCorpus" (cat "{\"docs\":true,\"bookmarks\":[" (rep "[\"u\",\"t\"]" "," 1100) "]}"))))
+         (wide (cat "[\"" (rep "\\u0001" "" 512) "\",\"" (rep "\\u0001" "" 256) "\"]"))
+         (big (run "omniCorpus" (cat "{\"docs\":true,\"history\":[" (rep wide "," 1000) "]}"))) (bd (docs big)))
+    (and (fx= (car many) 1024) (fx= (cdr many) 1024) (fx<= (len big) 1048576) (fx> (len big) 1040000) (fx> (car bd) 200) (fx= (car bd) (cdr bd)))))
+
+;; Build a byte string from integers.
+(def- raw ((xs (list i64)) (sb !strbuf)) -> str (if (null xs) (strbuf-to-str sb) (raw (cdr xs) (strbuf-push-byte! sb (car xs)))))
+;; Admission of a Wasm header followed by `xs`.
+(def- admit? ((xs (list i64)) (no-eh bool)) -> bool
+  (ui/wasm-ceiling-ok? (raw (append (list 0 97 115 109 1 0 0 0) xs) (strbuf-new 64)) 1024 no-eh))
+;; One bounded memory passes. Unbounded, oversized, imported, repeated, overlong and truncated ones fail.
+(def- ceilings? () -> bool
+  (and (admit? (list 5 4 1 1 1 16) t) (admit? (list 5 5 1 1 1 128 8) t) (not (admit? (list 5 5 1 1 1 129 8) t))
+       (not (admit? (list 5 3 1 0 1) t)) (not (admit? (list 5 4 1 5 1 16) t)) (not (admit? (list 5 4 1 1 2 1) t)) (not (admit? nil t))
+       (not (admit? (list 2 8 1 1 101 1 109 2 0 1 5 4 1 1 1 1) t)) (admit? (list 2 7 1 1 97 1 98 0 0 5 4 1 1 1 1) t)
+       (admit? (list 2 8 1 1 97 1 98 4 0 0 5 4 1 1 1 1) nil) (not (admit? (list 2 8 1 1 97 1 98 4 0 0 5 4 1 1 1 1) t))
+       (not (admit? (list 13 1 0 5 4 1 1 1 1) t)) (admit? (list 13 1 0 5 4 1 1 1 1) nil)
+       (not (admit? (list 5 4 1 1 1 1 5 4 1 1 1 1) t)) (not (admit? (list 5 9 1 1 1 129 128 128 128 128 0) t)) (not (admit? (list 5 9 1 1) t)) (not (admit? (list 5 0) t)) (not (admit? (list 5 1 128) t))
+       (not (admit? (list 2 7 1 1 97 1 98 1 112) t)) (not (admit? (list 2 1 128) t))
+       (not (ui/wasm-ceiling-ok? "" 1024 t))))
+
+;; Return 0, or a code naming the failing group: 100 * group + row.
+(def main () -> i64
+  (let ((k (first-bad (keys) 0)) (g (first-bad (geometry) 0)) (d (first-bad (decisions) 0)) (v (first-bad (views) 0)))
+    (cond ((fx>= k 0) (fx+ 100 k)) ((fx>= g 0) (fx+ 130 g)) ((fx>= d 0) (fx+ 150 d)) ((fx>= v 0) (fx+ 180 v))
+          ((not (pages?)) 1) ((not (corpus?)) 2) ((not (ceilings?)) 3) (t 0))))

@@ -1,6 +1,8 @@
 // examples/alien_browser/web/browser_v18_guards.mjs
 // Pure V17/V18 security, atomic presentation, input-dispatch, BiDi-stripping, and Wasm ceiling guards.
 
+import { sh, viaShell } from "./browser_wasm_host.mjs?v=18.3";
+
 export const stripChromeBidi = (s) => (typeof s === "string" ? s.replace(/\p{Bidi_Control}/gu, "") : "");
 
 export const validFrameId = (fid) => Number.isSafeInteger(fid) && fid > 0 && fid <= 2147483647;
@@ -9,50 +11,10 @@ export const watchLoad = (state, doc, gen = doc.loadGen) => () => state.doc === 
 export const canDispatchPageInput = (st) => Boolean(st?.hasFrame && st.frameInteractive === true && validFrameId(st.presentedFrameId) &&
   !st.blitInFlight && !st.resizeInFlight && !st.nav && !st.navPending && !st.modalOpen);
 
-// Validate Wasm binary memory ceiling: \0asm v1, 0 imported memories, 1 bounded 32-bit memory (<= maxPages), optional no-EH.
+// Accept a Wasm v1 binary only with 0 imported memories and one 32-bit memory bounded by maxPages (optionally no-EH).
 export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = true) {
-  if (!buf || buf.byteLength < 8) return false;
-  const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-  if (b[0] !== 0 || b[1] !== 97 || b[2] !== 115 || b[3] !== 109 || b[4] !== 1 || (b[5] | b[6] | b[7])) return false;
-  let p = 8, memMax = -1, seenImp = false;
-  const u = (lim) => {
-    for (let r = 0, m = 1, i = 0; i < 5; i++, m *= 128) {
-      if (p >= lim) return -1;
-      const c = b[p++];
-      if (i === 4 && (c & 0xf0)) return -1;
-      r += (c & 127) * m;
-      if (!(c & 128)) return r;
-    }
-    return -1;
-  };
-  while (p < b.length) {
-    const id = b[p++], sz = u(b.length), end = p + sz;
-    if (sz < 0 || end > b.length) return false;
-    if (id === 13 && requireNoEh) return false;
-    if (id === 2) {
-      if (seenImp) return false;
-      seenImp = true;
-      const cnt = u(end);
-      if (cnt < 0) return false;
-      for (let i = 0; i < cnt; i++) {
-        for (let k = 0; k < 2; k++) { const l = u(end); if (l < 0 || p + l > end) return false; p += l; }
-        if (p >= end) return false;
-        const kind = b[p++];
-        if (kind === 0) { if (u(end) < 0) return false; }
-        else if (kind === 1) { if (p >= end) return false; p++; const fl = u(end); if ((fl !== 0 && fl !== 1) || u(end) < 0 || ((fl & 1) && u(end) < 0)) return false; }
-        else if (kind === 3) { if (p + 2 > end) return false; p += 2; }
-        else if (kind === 4 && !requireNoEh) { if (p >= end) return false; p++; if (u(end) < 0) return false; }
-        else return false;
-      }
-      if (p !== end) return false;
-    } else if (id === 5) {
-      if (memMax !== -1 || u(end) !== 1 || u(end) !== 1) return false;
-      const memMin = u(end); memMax = u(end);
-      if (memMin < 0 || memMin > memMax || p !== end) return false;
-    }
-    p = end;
-  }
-  return memMax > 0 && memMax <= maxPages;
+  const fn = "browser_shell_wasm_ceiling", w = viaShell(null, fn);
+  try { return Boolean(buf) && w.callStrRc(fn, [buf instanceof Uint8Array ? buf : new Uint8Array(buf)], [maxPages, requireNoEh]) === 1; } catch { return false; }
 }
 
 export function atomicHostCommitFrame(wasmInst, fid, blitFn) {
@@ -69,14 +31,10 @@ export function atomicHostCommitFrame(wasmInst, fid, blitFn) {
   } catch { return abort(); }
 }
 
-export function localDevPointFromRect(clientX, clientY, rect, backingW, backingH, zoom = 1) {
-  const rawW = Number(rect?.width), rawH = Number(rect?.height), rw = rawW > 0 ? rawW : 1, rh = rawH > 0 ? rawH : 1;
-  const bw = Math.max(1, backingW | 0), bh = Math.max(1, backingH | 0), z = Number(zoom) > 0 ? Number(zoom) : 1;
-  const rx = clientX - (Number(rect?.left) || 0), ry = clientY - (Number(rect?.top) || 0);
-  return {
-    ix: Math.max(0, Math.min(bw - 1, Math.floor((rx * bw) / rw))), iy: Math.max(0, Math.min(bh - 1, Math.floor((ry * bh) / rh))),
-    x: Math.floor(rx / z), y: Math.floor(ry / z), inside: rawW > 0 && rawH > 0 && rx >= 0 && rx < rw && ry >= 0 && ry < rh,
-  };
+// Map a client point to backing-store (ix, iy) and page (x, y) pixels; inside also requires every clip rect. JSON would turn NaN into 0.
+export function localDevPointFromRect(x, y, rect, bw, bh, zoom = 1, clips = []) {
+  const finite = [x, y, rect?.left, rect?.top, rect?.width, rect?.height].every(Number.isFinite);
+  return (finite && sh("devPoint", { x, y, rect, bw, bh, zoom, clips })) || { inside: false, ix: 0, iy: 0, x: 0, y: 0 };
 }
 
 export function v17SameOriginHttpsBarrier(docUrl, actionUrl, tupleMatch = true) {

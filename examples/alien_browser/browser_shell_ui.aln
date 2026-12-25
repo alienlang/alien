@@ -1,0 +1,539 @@
+;;; Pure chrome logic for the cold AlienBrowser shell: built-in pages, tab, library and omnibox views,
+;;; keyboard routing, viewport and pointer geometry, form-control decisions and find-in-page state.
+;;; Views are `[target, key, value]` JSON updates whose nodes are `[tag, class, text, attrs, children]`.
+;;; The host builds them with createElement and textContent, so page text never reaches an HTML parser.
+(module browser_shell_ui
+  (export dispatch wasm-ceiling-ok?)
+  (import json :as json)
+  (import browser.limits :as lim)
+  (import browser_demo_logic :as demo)
+  (import browser_shell_text :as c)
+
+  ;; Typed JSON for requests and replies.
+  (data J (JNull) (JFlag (on bool)) (JNum (n i64)) (JFlo (x f64)) (JStr (s str)) (JArr (xs (vec J))) (JObj (m (map str J))))
+
+  ;; Convert parsed array elements from index `i`.
+  (def- (of-vec a) ((v (vec a)) (i i64) (out (!vec J))) -> (vec J)
+    (if (fx>= i (len v)) out (of-vec v (fx+ i 1) (put out i (of-raw (at v i))))))
+  ;; Convert parsed object fields named by `ks`. JSON object keys are always strings.
+  (def- (of-map k a) ((m (map k a)) (ks (list k)) (out (map str J))) -> (map str J)
+    (if (null ks) out
+      (let ((key (car ks))) (of-map m (cdr ks) (if (stringp key) (put out key (of-raw (get m key))) out)))))
+  ;; Convert a value from `json/parse`, which already bounds nesting.
+  (def- (of-raw a) ((v a)) -> J
+    (cond
+      ((stringp v) (JStr v)) ((fixnump v) (JNum v)) ((f64p v) (JFlo v))
+      ((vecp v) (JArr (of-vec v 0 (vec-make (len v) (JNull))))) ((mapp v) (JObj (of-map v (map-keys v) (map))))
+      ((json/json-true-p v) (JFlag t)) ((json/json-false-p v) (JFlag nil)) (t (JNull))))
+
+  ;; Emit array elements from index `i`.
+  (def- emit-vec ((v (vec J)) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i (len v)) sb (emit-vec v (fx+ i 1) (emit (at v i) (if (fx> i 0) (strbuf-push-byte! sb 44) sb)))))
+  ;; Emit object fields for `ks`.
+  (def- emit-map ((m (map str J)) (ks (list str)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null ks) sb
+      (emit-map m (cdr ks) nil
+        (emit (get m (car ks)) (strbuf-push-byte! (json/strbuf-push-json-str! (if first sb (strbuf-push-byte! sb 44)) (car ks)) 58)))))
+  ;; Write one value. Replies hold no fractions and nest at most eight levels.
+  (def- emit ((v J) (sb !strbuf)) -> !strbuf
+    (match v
+      ((JStr s) (json/strbuf-push-json-str! sb s))
+      ((JNum n) (strbuf-push-str! sb (str n)))
+      ((JArr xs) (strbuf-push-byte! (emit-vec xs 0 (strbuf-push-byte! sb 91)) 93))
+      ((JObj m) (strbuf-push-byte! (emit-map m (map-keys m) t (strbuf-push-byte! sb 123)) 125))
+      ((JFlag b) (strbuf-push-str! sb (if b "true" "false")))
+      (_ (strbuf-push-str! sb "null"))))
+
+  ;; Field `k` of request `m`, or null.
+  (def- fld ((m J) (k str)) -> J (match m ((JObj o) (get-or o k (JNull))) (_ (JNull))))
+  ;; String field, or "".
+  (def- fs ((m J) (k str)) -> str (match (fld m k) ((JStr s) s) (_ "")))
+  ;; Integer field, or `d`.
+  (def- fid ((m J) (k str) (d i64)) -> i64
+    (match (fld m k) ((JNum n) n) ((JFlo x) (if (and (f64> x -1000000000000.0) (f64< x 1000000000000.0)) (f64->int x) d)) (_ d)))
+  ;; Integer field, or 0.
+  (def- fi ((m J) (k str)) -> i64 (fid m k 0))
+  ;; Numeric field, or `d`.
+  (def- ff ((m J) (k str) (d f64)) -> f64 (match (fld m k) ((JNum n) (f64 n)) ((JFlo x) x) (_ d)))
+  ;; Boolean field, or false.
+  (def- fb ((m J) (k str)) -> bool (match (fld m k) ((JFlag b) b) (_ nil)))
+  ;; Elements of an array value, or none.
+  (def- items ((v J)) -> (vec J) (match v ((JArr xs) xs) (_ (vec))))
+  ;; Array field, or an empty vector.
+  (def- fv ((m J) (k str)) -> (vec J) (items (fld m k)))
+  ;; String at index `i` of an array value, or "".
+  (def- sat ((v (vec J)) (i i64)) -> str (if (fx< i (len v)) (match (at v i) ((JStr s) s) (_ "")) ""))
+
+  ;; String equality on known strings.
+  (def- eqs ((a str) (b str)) -> bool (lim/lim-se? a b))
+  ;; First non-empty string.
+  (def- or-str ((a str) (b str)) -> str (if (fx= (len a) 0) b a))
+  ;; ARIA attribute text for a boolean.
+  (def- tf ((v bool)) -> str (if v "true" "false"))
+  ;; Largest integer not above `x`, saturating at a trillion either way. NaN counts as 0.
+  (def- flr ((x f64)) -> i64
+    (cond ((not (f64= x x)) 0) ((f64< x -1000000000000.0) -1000000000000) ((f64> x 1000000000000.0) 1000000000000) (t (f64->int (f64-floor x)))))
+  ;; Positive field usable as a divisor, or 1.
+  (def- fpos ((m J) (k str)) -> f64 (let ((x (ff m k 1.0))) (if (f64> x 0.0) x 1.0)))
+  ;; ECMAScript Math.round.
+  (def- rnd ((x f64)) -> i64 (flr (f64+ x 0.5)))
+  ;; CSS pixel length.
+  (def- px ((v i64)) -> str (cat (str v) "px"))
+  ;; Larger integer.
+  (def- mx ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Smaller integer.
+  (def- mn ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Multiplication sign used on close buttons.
+  (def- times () -> str (cat (bytes-byte 195) (bytes-byte 151)))
+
+  ;; JSON text of a reply.
+  (def- to-json ((v J)) -> str (strbuf-to-str (emit v (strbuf-new 512))))
+  ;; Array of strings.
+  (def- jstrs ((xs (list str)) (acc (list J))) -> J (if (null xs) (JArr (apply vec (reverse acc))) (jstrs (cdr xs) (cons (JStr (car xs)) acc))))
+  ;; Element with attributes and children but no text of its own.
+  (def- node ((tag str) (cls str) (attrs (list str)) (kids (vec J))) -> J (JArr (vec (JStr tag) (JStr cls) (JNull) (jstrs attrs nil) (JArr kids))))
+  ;; Text element, with any attributes.
+  (def- leaf ((tag str) (cls str) (text str) (attrs (list str))) -> J
+    (let ((a (JStr tag)) (b (JStr cls)) (c (JStr text))) (JArr (if (null attrs) (vec a b c) (vec a b c (jstrs attrs nil))))))
+  ;; One `[target, key, value]` update.
+  (def- upd ((id str) (k str) (v J)) -> J (JArr (vec (JStr id) (JStr k) v)))
+
+  ;; Map `f` over `xs[i..]` into `out`.
+  (def- vmap-go ((xs (vec J)) (f (fn (J i64) J)) (i i64) (out (!vec J))) -> (vec J)
+    (if (fx>= i (len xs)) out (vmap-go xs f (fx+ i 1) (put out i (funcall f (at xs i) i)))))
+  ;; Indexed vector map.
+  (def- vmap ((xs (vec J)) (f (fn (J i64) J))) -> (vec J) (vmap-go xs f 0 (vec-make (len xs) (JNull))))
+
+  ;; Append `f` applied to each row of `xs` to `sb`.
+  (def- each-str ((xs (vec (vec str))) (f (fn ((vec str)) str)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len xs)) (strbuf-to-str sb) (each-str xs f (fx+ i 1) (strbuf-push-str! sb (funcall f (at xs i))))))
+
+  ;; Drop the 12 Unicode Bidi_Control characters so page text cannot reorder browser chrome.
+  (def- strip-bidi-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i)) (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)) (b2 (if (fx< (fx+ i 2) n) (byte s (fx+ i 2)) 0)))
+        (cond
+          ((and (fx= b 216) (fx= b1 156)) (strip-bidi-go s (fx+ i 2) n sb))
+          ((and (fx= b 226) (or (and (fx= b1 128) (or (fx= b2 142) (fx= b2 143) (and (fx>= b2 170) (fx<= b2 174))))
+                                (and (fx= b1 129) (fx>= b2 166) (fx<= b2 169))))
+           (strip-bidi-go s (fx+ i 3) n sb))
+          (t (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+  ;; Chrome-safe display text.
+  (def- safe ((s str)) -> str (strip-bidi-go s 0 (len s) (strbuf-new (len s))))
+
+  ;; --- Built-in pages ---
+
+  ;; Theme palette, indexed by the letter after `~` in page templates.
+  (def- theme ((d bool)) -> (vec str)
+    (vec (if d "#071117" "#f4fbfa")
+         (if d "#e8faf6" "#0c2026")
+         (if d "#86b4ae" "#3f6368")
+         (if d "#0d1e27" "#ffffff")
+         (if d "#102632" "#edf7f5")
+         (if d "#193644" "#c5dfd9")
+         (if d "#2dd4bf" "#0f766e")
+         "#0f766e"
+         "#5eead4"
+         (if d "linear-gradient(135deg,#0a2a35,#0e4d50,#0c3547)" "linear-gradient(135deg,#0f766e,#0e7490,#115e59)")
+         (if d "#14b8a6" "#0d9488")
+         (if d "#99f6e4" "#ccfbf1")
+         (if d "#050d12" "#ffffff")
+         (if d "#f0fdfa" "#0c2026")
+         (if d "#2dd4bf" "#0f766e")
+         (if d "#34d399" "#047857")
+         (if d "#22d3ee" "#0e7490")
+         (if d "#fbbf24" "#9a3412")))
+
+  ;; Expand `~a`..`~r` palette references. Only trusted template text passes through here.
+  (def- paint-go ((s str) (v (vec str)) (i i64) (n i64) (sb !strbuf)) -> str
+    (let ((p (bytes-find-byte-in s i n 126)))
+      (if (or (fx< p 0) (fx>= (fx+ p 1) n)) (strbuf-to-str (strbuf-push-str! sb (sub s i n)))
+        (paint-go s v (fx+ p 2) n (strbuf-push-str! (strbuf-push-str! sb (sub s i p)) (at v (fx- (byte s (fx+ p 1)) 97)))))))
+  ;; Expand a template for the light or dark palette.
+  (def- paint ((s str) (dark bool)) -> str (paint-go s (theme dark) 0 (len s) (strbuf-new (fx+ (len s) 512))))
+
+  ;; Wrap a body in the shared cold-page document. `title` must already be escaped.
+  (def- cold-page ((title str) (css str) (body str) (dark bool)) -> str
+    (cat "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" title "</title><style>"
+         (paint "body{margin:0;background:~a;color:~b;font-family:sans-serif;font-size:16px;line-height:1.5;}code{font-family:monospace;font-size:13px;color:~g;}" dark)
+         (paint css dark) "</style></head><body><main>" body "</main></body></html>"))
+
+  ;; Start-page demos: URL, title, note and palette letter.
+  (def- demos () -> (vec (vec str))
+    (vec (vec "aml://html-js-demo" "Interactive JS-DOM" "Lazy JS engine, Promise, RegExp, live DOM updates" "~o")
+         (vec "aml://aml-demo" "Native AML Reactive" "Pure S-expression UI with zero ambient authority" "~p")
+         (vec "about:audio" "Zero-Trust Audio" "Pure-Alien WAV PCM decoding inside Wasm32" "~q")
+         (vec "about:pdf" "Zero-Cap PDF Viewer" "Lazy media codec parsing untrusted PDFs safely" "~r")))
+  ;; Start-page sites. The first five are also omnibox suggestions.
+  (def- sites () -> (vec (vec str))
+    (vec (vec "https://example.com/" "example.com" "Classic minimal web standard" "")
+         (vec "http://info.cern.ch/hypertext/WWW/TheProject.html" "info.cern.ch" "The first website (1991)" "")
+         (vec "https://en.wikipedia.org/wiki/WebAssembly" "Wikipedia: WebAssembly" "Direct REST HTML5 article" "")
+         (vec "https://news.ycombinator.com/" "Hacker News" "Fast classic table layout" "")
+         (vec "https://text.npr.org/" "text.npr.org" "Clean text-first news edition" "")
+         (vec "https://httpbin.org/html" "httpbin.org/html" "Direct CORS HTML5 page" "")))
+  ;; One start-page link card.
+  (def- tile ((v (vec str))) -> str
+    (let ((k (at v 3)))
+      (cat "<a class=\"tile" (if (eqs k "") "" (cat " demo\" style=\"border-left:3px solid " k)) "\" href=\"" (at v 0)
+           "\"><b>" (at v 1) "</b><span>" (at v 2) "</span></a>")))
+  ;; One start-page statistic.
+  (def- stat ((v (vec str))) -> str
+    (cat "<div class=\"stat\" style=\"border-left:3px solid " (at v 2) "\"><b>" (at v 0) "</b><span>" (at v 1) "</span></div>"))
+  ;; One pipeline stage.
+  (def- cell ((v (vec str))) -> str (cat "<div class=\"cell\" style=\"background:" (at v 1) "\">" (at v 0) "</div>"))
+  ;; Concatenate rendered cards.
+  (def- cards ((xs (vec (vec str))) (f (fn ((vec str)) str))) -> str (each-str xs f 0 (strbuf-new 1024)))
+
+  ;; Start-page stylesheet.
+  (def- home-css () -> str
+    (cat
+      "main{max-width:780px;margin:0 auto;padding:28px 24px 56px;}.hero{background:~j;border:1px solid ~k;border-radius:14px;padding:24px 24px 22px;margin-bottom:18px;}"
+      ".kicker{display:inline-block;font-family:monospace;font-size:12px;font-weight:bold;color:#ccfbf1;background:#072630;border:1px solid #2dd4bf;border-radius:999px;"
+      "padding:3px 10px;margin-bottom:10px;}.hero h1{font-size:34px;line-height:1.15;margin:0 0 8px;font-weight:bold;color:#fff;}.hero p.lead{color:~l;font-size:16px;"
+      "margin:0 0 18px;}.search{margin:0;}.search input,.search select{padding:10px 12px;border:1px solid #2dd4bf;border-radius:10px;background:~m;color:~n;font-size:15px;"
+      "margin-right:8px;}.search input{width:320px;}.search select{width:150px;}.search button{background:~h;color:#fff;border:1px solid ~i;border-radius:10px;padding:10px 20px;"
+      "font-size:15px;font-weight:bold;}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:0 0 24px;}.stat{padding:12px 14px;"
+      "background:~d;border:1px solid ~f;border-radius:10px;}.stat b{display:block;font-family:monospace;font-size:18px;color:~b;margin-bottom:2px;}.stat span{display:block;"
+      "font-size:12px;color:~c;}h2{font-size:15px;text-transform:uppercase;letter-spacing:0.8px;color:~c;margin:24px 0 10px;font-family:monospace;}.grid2{display:grid;"
+      "grid-template-columns:repeat(2,1fr);gap:12px;}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;}.grid4{display:grid;"
+      "grid-template-columns:repeat(4,1fr);gap:10px;}.tile{display:block;padding:14px 16px;background:~d;border:1px solid ~f;border-radius:10px;color:~b;text-decoration:none;}"
+      ".tile b{display:block;color:~g;font-size:15px;margin-bottom:3px;}.tile span{display:block;color:~c;font-size:13px;}.cell{padding:13px 10px;border-radius:10px;color:#fff;"
+      "text-align:center;font-weight:bold;font-family:monospace;font-size:14px;}details{padding:14px 16px;background:~d;border:1px solid ~f;border-radius:10px;margin:18px 0 0;}"
+      "summary{font-weight:bold;color:~g;cursor:pointer;font-size:15px;}.lab-stage{position:relative;padding:14px 16px;background:~e;border:1px solid ~f;border-radius:10px;"
+      "margin:12px 0 0;}.lab-badge{position:absolute;top:10px;right:12px;z-index:5;background:#0f766e;color:#fff;padding:3px 10px;border-radius:999px;font-size:12px;"
+      "font-weight:bold;font-family:monospace;}textarea{width:100%;padding:8px 10px;border:1px solid ~f;border-radius:8px;background:~a;color:~b;font-family:monospace;"
+      "font-size:13px;margin-top:6px;}footer{color:~c;font-size:13px;margin-top:28px;text-align:center;}"))
+  ;; Script-free start page.
+  (def- home-html ((dark bool)) -> str
+    (cold-page "AlienBrowser" (home-css)
+      (paint
+        (cat
+          "<div class=\"hero\"><div class=\"kicker\">(( )) ALIEN BROWSER</div><h1>Native speed, verified by math.</h1><p class=\"lead\">Memory-safe HTML5, CSS5, BiDi &amp;"
+          " ES6 engine compiled to sub-400 KiB zero-import WebAssembly.</p><form class=\"search\" action=\"https://lite.duckduckgo.com/lite/\">"
+          "<input name=\"q\" id=\"home-q\" placeholder=\"Search the web or enter any URL\"><select name=\"kl\" id=\"home-preset\"><option value=\"\">Web Search</option><option value=\"us-en\">"
+          "DuckDuckGo US</option><option value=\"wt-wt\">Global</option></select><button type=\"submit\">Search</button></form></div><div class=\"stats\">"
+          (cards (vec (vec "388 KiB" "Cold Wasm32" "~o") (vec "0 Imports" "Zero-Cap Sandbox" "~p") (vec "850 Proofs" "Lean 4 Verified" "~q") (vec "21x Faster" "Cold Launch" "~r")) stat)
+          "</div><h2>Interactive Demos</h2><div class=\"grid2\">"
+          (cards (demos) tile)
+          "</div><h2>Explore the Web</h2><div class=\"grid\">"
+          (cards (sites) tile)
+          "</div><h2>Rendering Pipeline</h2><div class=\"grid4\">"
+          (cards (vec (vec "Parse" "#0f766e") (vec "Style" "#0e7490") (vec "Layout" "#1d4ed8") (vec "Paint" "#6d28d9")) cell)
+          "</div><details><summary>Engine Architecture &amp; Live Controls</summary><p>Capability-isolated microkernel tabs with <code>850</code> public (<code>871</code>"
+          " total) Lean 4.36.0 proofs, <code>1,729</code> security checks, <code>25.0M</code> fuzz trials, <code>180</code>"
+          " corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 4-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code>"
+          " and <code>alien_browser_shell.wasm</code>, with a dedicated 64 MiB <code>alien_browser_imgdec.wasm</code> decode sandbox).</p><div class=\"lab-stage\"><div class=\"lab-badge\">Verified</div><p><b>Pure CSS Controls</b>"
+          " (no scripts loaded)</p><p>Cold Diet: <progress value=\"98\" max=\"100\"></progress> &nbsp; Shield: <meter value=\"99\" min=\"0\" max=\"100\" low=\"30\" high=\"70\" optimum=\"98\">"
+          "</meter></p><textarea id=\"v13-notes\" name=\"notes\">AlienBrowser V18 script-free start page (388 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea></div>"
+          "</details><footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>")
+        dark)
+      dark))
+
+  ;; Interactive demo page around the host-supplied `script`, which runs in the lazy JS module.
+  (def- js-demo-html ((dark bool) (script str)) -> str
+    (cold-page "Interactive JS-DOM Demo"
+      (cat
+        "body{padding:36px 24px;}main{max-width:700px;margin:0 auto;}h1{font-size:32px;margin:0 0 10px;}p{color:~c;}.row{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0;}"
+        "button{background:~h;color:#fff;border:1px solid ~i;border-radius:10px;padding:10px 16px;font-size:15px;font-weight:bold;}#out{padding:16px;border:1px solid ~f;"
+        "border-left:3px solid ~g;border-radius:10px;background:~d;font-family:monospace;font-size:14px;color:~b;}.ready{background:#d1fae5!important;"
+        "border-left:4px solid #059669!important;}.chips{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0;}.chip{display:block;padding:6px;text-align:center;"
+        "border-radius:999px;border:1px solid ~f;background:~d;font-family:monospace;font-size:11px;color:~g;}.active{background:#0f766e;color:#fff;border-color:#2dd4bf;}"
+        "a{color:~g;}")
+      (cat
+        "<h1>Interactive JS-DOM Demo</h1><p>Triggers lazy <code>alien_browser_js.wasm</code> (0 imports) on demand for <code>classList</code>, <code>dataset</code>, <code>"
+        "querySelectorAll</code>, <code>JSON</code>, <code>setTimeout</code>, and CSP-gated <code>fetch()</code>.</p><div class=\"row\"><button id=\"a\">"
+        "Toggle classList + dataset</button><button id=\"b\">Count .chip elements</button><button id=\"c\">Reset</button></div><div id=\"out\" data-clicks=\"0\">"
+        "Booting lazy JS-DOM engine...</div><div class=\"chips\"><div class=\"chip\">classList</div><div class=\"chip\">dataset</div><div class=\"chip\">setTimeout</div><div class=\"chip\">"
+        "fetch()</div></div><p><a href=\"aml://home\">Back to Home</a></p><script>" script "</script>")
+      dark))
+
+  ;; Error page used until the media module is loaded. Every argument is untrusted.
+  (def- cold-error-html ((m J)) -> str
+    (let* ((url (fs m "url")) (h (c/sh-esc-html (fs m "heading"))) (code (fs m "code")) (u (c/sh-esc-html url))
+           (retry (or (c/sh-starts-ci? url "https://" 0) (c/sh-starts-ci? url "http://" 0) (c/sh-starts-ci? url "aml://" 0))))
+      (cold-page h
+        "body{padding:40px 24px;}main{max-width:640px;margin:0 auto;}h1{font-size:28px;margin:0 0 10px;}p{color:~c;}.btn{display:inline-block;padding:8px 14px;background:~h;color:#fff;text-decoration:none;border-radius:8px;margin-right:8px;}"
+        (cat "<h1>" h "</h1><p>" (c/sh-esc-html (fs m "detail")) "</p>"
+             (if (equal url "") "" (cat "<p><code>" u "</code></p>"))
+             (if (equal code "") "" (cat "<p><code>" (c/sh-esc-html code) "</code></p>"))
+             "<p>" (if retry (cat "<a class=\"btn\" href=\"" u "\">Try again</a> ") "")
+             "<a href=\"aml://home\">Open the start page</a></p>")
+        (fb m "dark"))))
+
+  ;; Page class of a built-in URL, or null for network addresses.
+  (def- builtin-class ((url str)) -> J
+    (let ((k (demo/builtin-kind url)))
+      (cond ((eqs k "") (JNull)) ((lim/tbl-has? ";pdf;audio;aml;" k) (JStr "lazy")) (t (JStr k)))))
+
+  ;; Shape one error document description.
+  (def- err ((heading str) (detail str) (code str) (via str) (title str)) -> (map str J)
+    (map "heading" (JStr heading) "detail" (JStr detail) "code" (JStr code) "via" (JStr via) "title" (JStr title)))
+  ;; Text for each navigation failure. `code` carries the upstream error when there is one.
+  (def- err-doc ((m J)) -> (map str J)
+    (let ((k (fs m "kind")) (url (fs m "url")) (code (fs m "code")) (load "Could not load alien_browser_media.wasm."))
+      (cond
+        ((eqs k "blocked")
+         (put (err "Blocked by AlienBrowser" "This address was rejected by the URL security policy (scheme allowlist, SSRF and homograph guards)."
+                   (or-str code "ERR_URL") "blocked" "Blocked") "base" (JStr "aml://blocked")))
+        ((eqs k "network")
+         (err "This site can't be reached" "The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline."
+              code "error" "Can't reach this page"))
+        ((eqs k "not-found") (err "Page not found" "There is no built-in page at this address." "ERR_AML_NOT_FOUND" "error" ""))
+        ((eqs url "about:pdf") (err "PDF unavailable" load "ERR_MEDIA_LOAD" "error" "PDF Error"))
+        ((eqs url "about:audio") (err "Audio unavailable" load "ERR_MEDIA_LOAD" "error" "Pure-Alien WAV Audio Player"))
+        (t (err "Built-in page unavailable" load "ERR_MEDIA_LOAD" "error" "Built-in page unavailable")))))
+
+  ;; --- Geometry ---
+
+  ;; Fit CSS and physical canvas dimensions to the zoomed viewport, capped at 2560x1600 device pixels.
+  (def- viewport ((m J)) -> J
+    (let* ((z (fpos m "zoom")) (rw (c/clampi (fi m "w") 1 4096)) (rh (c/clampi (fi m "h") 1 4096))
+           (w (c/clampi (flr (f64/ (f64 rw) z)) 1 4096)) (h (c/clampi (flr (f64/ (f64 rh) z)) 1 4096))
+           (d (f64* (ff m "dpr" 1.0) z)) (q4 (rnd (f64* 16.0 (cond ((f64< d 0.75) 0.75) ((f64> d 3.0) 3.0) (t d)))))
+           (dq (mx 8 (mn (mn q4 64) (mn (lim/lim-fxd 40960 w) (lim/lim-fxd 25600 h))))))
+      (JObj (map "rawW" (JNum rw) "rawH" (JNum rh) "cssW" (JNum w) "cssH" (JNum h) "dprQ4" (JNum q4)
+                 "phys" (JObj (map "w" (JNum (c/clampi (fxshr (fx+ (fx* w dq) 15) 4) 1 2560)) "h" (JNum (c/clampi (fxshr (fx+ (fx* h dq) 15) 4) 1 1600))))))))
+
+  ;; True when `(x, y)` lies in every clip rectangle.
+  (def- in-clips? ((v (vec J)) (x f64) (y f64) (i i64)) -> bool
+    (or (fx>= i (len v))
+        (let ((r (at v i)))
+          (and (not (f64< x (ff r "left" 0.0))) (f64< x (ff r "right" 0.0)) (not (f64< y (ff r "top" 0.0))) (f64< y (ff r "bottom" 0.0))
+               (in-clips? v x y (fx+ i 1))))))
+  ;; Convert client coordinates to backing-store and page coordinates.
+  (def- dev-point ((m J)) -> J
+    (let* ((r (fld m "rect")) (rw (ff r "width" 0.0)) (rh (ff r "height" 0.0))
+           (x (ff m "x" 0.0)) (y (ff m "y" 0.0)) (rx (f64- x (ff r "left" 0.0))) (ry (f64- y (ff r "top" 0.0)))
+           (bw (mx 1 (fi m "bw"))) (bh (mx 1 (fi m "bh"))) (z (fpos m "zoom"))
+           (dw (if (f64> rw 0.0) rw 1.0)) (dh (if (f64> rh 0.0) rh 1.0)))
+      (JObj (map "ix" (JNum (c/clampi (flr (f64/ (f64* rx (f64 bw)) dw)) 0 (fx- bw 1))) "iy" (JNum (c/clampi (flr (f64/ (f64* ry (f64 bh)) dh)) 0 (fx- bh 1)))
+           "x" (JNum (flr (f64/ rx z))) "y" (JNum (flr (f64/ ry z)))
+           "inside" (JFlag (and (f64> rw 0.0) (f64> rh 0.0) (not (f64< rx 0.0)) (f64< rx rw) (not (f64< ry 0.0)) (f64< ry rh)
+                             (in-clips? (fv m "clips") x y 0)))))))
+
+  ;; Append visible device-pixel boxes `[x, y, w, h, kind]` for document rectangles, newest first.
+  (def- overlay-go ((v (vec J)) (i i64) (m J) (kind i64) (acc (list J))) -> (list J)
+    (if (fx>= i (len v)) acc
+      (let* ((r (at v i)) (vw (fpos m "cssW")) (vh (fpos m "cssH")) (x (ff r "x" 0.0)) (w (ff r "w" 0.0)) (h (ff r "h" 0.0)) (sy (if (fb r "fixed") 0.0 (ff m "scrollY" 0.0))) (top (f64- (ff r "y" 0.0) sy))
+             (kx (f64/ (ff m "w" 1.0) vw)) (ky (f64/ (ff m "h" 1.0) vh)))
+        (overlay-go v (fx+ i 1) m kind
+          (if (not (and (f64> (f64+ top h) 0.0) (f64< top vh) (f64> (f64+ x w) 0.0) (f64< x vw))) acc
+            (cons (JArr (vec (JNum (rnd (f64* x kx))) (JNum (rnd (f64* top ky))) (JNum (mx 2 (rnd (f64* w kx))))
+                             (JNum (mx 2 (rnd (f64* h ky)))) (JNum (if (fb r "active") 2 kind)))) acc))))))
+  ;; Selection (kind 0) under find matches (1) with the active match marked (2), in paint order.
+  (def- overlay ((m J)) -> J
+    (JArr (apply vec (reverse (overlay-go (fv m "matches") 0 m 1 (overlay-go (fv m "sel") 0 m 0 nil))))))
+
+  ;; Position the native input over its painted control.
+  (def- field-box ((m J)) -> J
+    (let* ((z (ff m "zoom" 1.0)) (i (fld m "info")) (area (eqs (fs m "kind") "textarea")) (el (if area "field-area" "field-input"))
+           (vw (rnd (f64* (ff m "cssW" 0.0) z))) (vh (rnd (f64* (ff m "cssH" 0.0) z)))
+           (w (c/clampi (rnd (f64* (ff i "w" 0.0) z)) (rnd (f64* 140.0 z)) (mx 140 (fx- vw 8))))
+           (h (mx (rnd (f64* (if area 72.0 36.0) z)) (rnd (f64* (ff i "h" 0.0) z)))))
+      (JArr (vec
+        (upd "field-pill" "%left" (JStr (px (c/clampi (rnd (f64* (ff i "x" 0.0) z)) 4 (mx 4 (fx- (fx- vw w) 4))))))
+        (upd "field-pill" "%top" (JStr (px (c/clampi (rnd (f64* (f64- (ff i "y" 0.0) (ff m "scrollY" 0.0)) z)) 4 (mx 4 (fx- (fx- vh h) 4))))))
+        (upd "field-pill" "%width" (JStr (px w))) (upd el "%height" (JStr (px h))) (upd el "%fontSize" (JStr (px (mx 12 (rnd (f64* 16.0 z))))))))))
+
+  ;; --- Input routing ---
+
+  ;; Name the browser command bound to a keydown, or "".
+  (def- hotkey ((m J)) -> str
+    (let* ((key (fs m "key")) (k (c/sh-lower key)) (alt (fb m "alt")) (mod (fb m "mod")) (plain (and mod (not alt))) (many (fx> (fi m "tabs") 1)))
+      (cond
+        ((and plain (eqs k "c") (not (fb m "editing")) (fb m "selection")) "copy")
+        ((and mod (eqs k "l")) "address")
+        ((and plain (eqs k "f")) "find")
+        ((and (or plain alt) (eqs k "t")) "newTab")
+        ((and (or plain alt) (eqs k "w") many) "closeTab")
+        ((and plain (or (eqs key "=") (eqs key "+"))) "zoomIn")
+        ((and plain (eqs key "-")) "zoomOut")
+        ((and plain (eqs key "0")) "zoomReset")
+        ((and alt (eqs key "ArrowLeft")) "back")
+        ((and alt (eqs key "ArrowRight")) "forward")
+        (t ""))))
+
+  ;; Scroll target for a page key as `[y, prevent-default]`, or null.
+  (def- page-key ((m J)) -> J
+    (let* ((k (fs m "key")) (y (f64 (fi m "scrollY"))) (page (f64* (f64 (fi m "cssH")) 0.9)) (up (f64- 0.0 page))
+           (res (lambda ((v i64) (stop bool)) (JArr (vec (JNum v) (JFlag stop))))) (go (lambda ((d f64)) (funcall res (rnd (f64+ y d)) t))))
+      (cond
+        ((eqs k "ArrowDown") (funcall go 40.0)) ((eqs k "ArrowUp") (funcall go -40.0))
+        ((eqs k "PageDown") (funcall go page)) ((eqs k "PageUp") (funcall go up))
+        ((eqs k " ") (funcall go (if (fb m "shift") up page)))
+        ((eqs k "Home") (funcall res 0 nil)) ((eqs k "End") (funcall res (fi m "contentH") nil))
+        (t (JNull)))))
+
+  ;; True for HTML control kinds edited through the native input overlay.
+  (def- text-ctl? ((k str)) -> bool (lim/tbl-has? ";input;text;search;url;email;textarea;password;" k))
+  ;; Decide what a click on a control does: open, submit, note (record only), set (record and send) or null.
+  (def- control-act ((m J)) -> J
+    (let* ((i (fld m "info")) (kind (fs m "kind")) (act (or-str (fs i "action") (fs m "action"))) (v (fs i "value"))
+           (details (eqs act "details_toggle")) (toggle (or details (eqs act "select_cycle"))) (box (eqs kind "checkbox"))
+           (res (lambda ((d str) (val str)) (JObj (map "act" (if (eqs d "") (JNull) (JStr d)) "value" (JStr val))))))
+      (cond
+        ((eqs (fs i "ctl") "") (funcall res "" ""))
+        ((text-ctl? kind) (funcall res "open" ""))
+        ((eqs kind "submit") (funcall res "submit" ""))
+        ((not (or toggle box)) (funcall res "" ""))
+        ((and toggle (fb m "changed")) (funcall res "note" v))
+        (details (funcall res "set" (if (eqs v "open") "closed" "open")))
+        (box (funcall res "set" (if (lim/tbl-has? ";1;on;true;" (c/sh-lower v)) "" "1")))
+        (t (funcall res "set" v)))))
+
+  ;; Step the active match and format the find-bar counter.
+  (def- find-hud ((m J)) -> J
+    (let* ((n (fi m "n")) (aml (fid m "aml" -1)) (j (if (fx> n 0) (fxmod (fx+ (fi m "idx") (fi m "delta")) n) 0)) (i (if (fx< j 0) (fx+ j n) j)))
+      (JObj (map "idx" (JNum i) "ops"
+        (JArr (vec (upd "find-count" "textContent"
+                     (JStr (if (fx>= aml 0) (cat (str aml) " found") (cat (str (if (fx> n 0) (fx+ i 1) 0)) " / " (str n) (if (fb m "more") "+" "")))))
+                   (upd "findbar" ".nomatch" (JFlag (and (not (eqs (fs m "q") "")) (fx= n 0) (fx<= aml 0))))))))))
+
+  ;; --- Chrome views ---
+
+  ;; One tab from `[id, url, label]`. A malformed row draws an inert tab that matches no id.
+  (def- tab-node ((v (vec J)) (active i64)) -> J
+    (let* ((id (if (fx>= (len v) 3) (match (at v 0) ((JNum n) n) (_ -1)) -1)) (on (fx= id active)))
+      (node "div" (if on "tab active" "tab") (list "role" "tab" "aria-selected" (tf on) "data-id" (str id) "title" (safe (sat v 1)))
+        (vec (leaf "span" "tab-title" (safe (sat v 2)) nil)
+             (leaf "button" "tab-close" (times) (list "type" "button" "title" "Close tab" "aria-label" "Close tab"))))))
+  ;; Tab strip.
+  (def- tabs-view ((m J)) -> J
+    (let ((ts (fv m "tabs")) (a (fi m "active")))
+      (JArr (vec (upd "tabs" "kids" (JArr (vmap ts (lambda ((v J) (_i i64)) (tab-node (items v) a)))))
+                 (upd "btn-newtab" "disabled" (JFlag (fx>= (len ts) (fi m "max"))))))))
+
+  ;; One saved `[url, title]` page. `data-url` keeps the exact address behind the displayed one. Bookmarks also get a delete button.
+  (def- lib-row ((p (vec J)) (del bool)) -> J
+    (let* ((u (sat p 0))
+           (link (node "button" "lib-link" (list "type" "button" "title" (safe u) "data-url" u)
+                   (vec (leaf "span" "lib-title" (safe (or-str (sat p 1) u)) nil) (leaf "span" "lib-url" (safe u) nil)))))
+      (node "div" "lib-item" (list "role" "listitem")
+        (if del (vec link (leaf "button" "lib-del" (times) (list "type" "button" "title" "Remove bookmark" "aria-label" "Remove bookmark"))) (vec link)))))
+  ;; Newest-first saved pages, or a placeholder.
+  (def- lib-list ((xs (vec J)) (del bool) (empty str)) -> J
+    (let ((n (len xs)))
+      (JArr (if (fx= n 0) (vec (leaf "div" "lib-empty" empty nil))
+              (vmap xs (lambda ((_v J) (i i64)) (lib-row (items (at xs (fx- (fx- n 1) i))) del)))))))
+  ;; Bookmark and history drawer.
+  (def- library-view ((m J)) -> J
+    (let ((ok (fb m "walValid")))
+      (JArr (vec (upd "lib-wal-pill" "textContent" (JStr (if ok (cat "ADML v1 WAL (" (str (fi m "walBytes")) " B)") "ADML WAL reset")))
+                 (upd "lib-wal-pill" "className" (JStr (if ok "pill ok" "pill err")))
+                 (upd "lib-bookmarks" "kids" (lib-list (fv m "bookmarks") t "No bookmarks yet. Click the star icon to save a page."))
+                 (upd "lib-history" "kids" (lib-list (fv m "history") nil "No browsing history yet."))))))
+
+  ;; One omnibox suggestion.
+  (def- omni-item ((h J) (i i64) (idx i64)) -> J
+    (let* ((k (fs h "kind")) (u (fs h "url")) (on (fx= i idx))
+           (badge (cond ((eqs k "bookmark") (leaf "span" "omni-badge bm" "BM" nil)) ((eqs k "tab") (leaf "span" "omni-badge tab" "TAB" nil))
+                        (t (leaf "span" "omni-badge hist" "HIST" nil)))))
+      (node "button" (if on "omni-item active" "omni-item") (list "type" "button" "id" (cat "omni-opt-" (str i)) "role" "option" "aria-selected" (tf on))
+        (vec badge (node "span" "omni-text" nil
+                     (vec (leaf "span" "omni-title" (safe (or-str (fs h "title") u)) nil) (leaf "span" "omni-url" (safe u) nil)))))))
+  ;; Suggestion list and combobox ARIA state.
+  (def- omni-view ((m J)) -> J
+    (let* ((hs (fv m "hits")) (n (len hs)) (idx (fid m "idx" -1)))
+      (JArr (vec (upd "omni-drop" "kids" (JArr (vmap hs (lambda ((h J) (i i64)) (omni-item h i idx)))))
+                 (upd "url-input" "@aria-activedescendant" (if (and (fx>= idx 0) (fx< idx n)) (JStr (cat "omni-opt-" (str idx))) (JNull)))
+                 (upd "omni-drop" "hidden" (JFlag (fx= n 0))) (upd "url-input" "@aria-expanded" (JStr (tf (fx> n 0))))))))
+
+  ;; Cap a `[url, title]` pair for the search index. The title falls back to the URL when asked.
+  (def- omni-pair ((p J) (fallback bool)) -> J
+    (let* ((v (items p)) (u (sat v 0)) (title (sat v 1)))
+      (JArr (vec (JStr (c/sh-utf8-cap u 512)) (JStr (c/sh-utf8-cap (if fallback (or-str title u) title) 256))))))
+  ;; Append `[url, title]` rows as index documents until 1,024 rows or one MiB of JSON.
+  (def- omni-docs ((xs (vec J)) (i i64) (kind str) (visits i64) (st (pair i64 (pair i64 (list str))))) -> (pair i64 (pair i64 (list str)))
+    (let ((id (car st)) (left (car (cdr st))))
+      (if (or (fx>= i (len xs)) (fx< left 0) (fx>= id 1024)) st
+        (let ((p (items (omni-pair (at xs i) t))))
+          (if (eqs (sat p 0) "") (omni-docs xs (fx+ i 1) kind visits st)
+            (let* ((row (cat (if (fx> id 0) "," "") "{\"id\":" (str (fx+ id 1)) ",\"kind\":\"" kind "\",\"url\":" (json/quote-str (sat p 0))
+                             ",\"title\":" (json/quote-str (sat p 1)) ",\"visits\":" (str visits) "}"))
+                   (rest (fx- left (len row))))
+              (if (fx< rest 0) (cons id (cons -1 (cdr (cdr st))))
+                (omni-docs xs (fx+ i 1) kind visits (cons (fx+ id 1) (cons rest (cons row (cdr (cdr st)))))))))))))
+  ;; Built-in suggestions as `[url, title]` pairs: the start page, its demos and its first five sites.
+  (def- builtins () -> (vec J)
+    (let ((d (demos)) (s (sites)) (row (lambda ((v (vec str))) (JArr (vec (JStr (at v 0)) (JStr (at v 1)))))))
+      (vec (funcall row (vec "aml://home" "AlienBrowser Home Start Page")) (funcall row (at d 0)) (funcall row (at d 1)) (funcall row (at d 2)) (funcall row (at d 3))
+           (funcall row (at s 0)) (funcall row (at s 1)) (funcall row (at s 2)) (funcall row (at s 3)) (funcall row (at s 4)))))
+  ;; Join `xs` with nothing between them.
+  (def- join ((xs (list str)) (sb !strbuf)) -> str (if (null xs) (strbuf-to-str sb) (join (cdr xs) (strbuf-push-str! sb (car xs)))))
+  ;; Search corpus: index documents for the full module, capped pairs for the lazy one.
+  (def- omni-corpus ((m J)) -> str
+    (let ((bms (fv m "bookmarks")) (his (fv m "history")) (tabs (fv m "tabs")))
+      (if (fb m "docs")
+        (let* ((a (omni-docs bms 0 "bookmark" 10 (cons 0 (cons 1048574 nil))))
+               (b (omni-docs his 0 "history" 3 a)) (d (omni-docs tabs 0 "tab" 5 b)) (e (omni-docs (builtins) 0 "bookmark" 2 d)))
+          (cat "[" (join (reverse (cdr (cdr e))) (strbuf-new 4096)) "]"))
+        (let ((pairs (lambda ((xs (vec J)) (fallback bool)) (JArr (vmap xs (lambda ((p J) (_i i64)) (omni-pair p fallback)))))))
+          (to-json (JObj (map "bookmarks" (funcall pairs bms t) "history" (funcall pairs his t) "tabs" (funcall pairs tabs nil))))))))
+
+  ;; --- Wasm admission ---
+
+  ;; Decode one LEB128 u32 as `(value . next)`, or `(-1 . -1)`.
+  (def- uleb ((s str) (p i64) (lim i64) (i i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx< p 0) (fx>= i 5) (fx>= p lim)) (cons -1 -1)
+      (let ((b (byte s p)))
+        (cond ((and (fx= i 4) (not (fx= (fxand b 240) 0))) (cons -1 -1))
+              ((fx< b 128) (cons (fxor acc (fxshl b (fx* i 7))) (fx+ p 1)))
+              (t (uleb s (fx+ p 1) lim (fx+ i 1) (fxor acc (fxshl (fxand b 127) (fx* i 7)))))))))
+  ;; Skip one length-prefixed name, or return -1.
+  (def- skip-name ((s str) (p i64) (end i64)) -> i64
+    (let ((r (uleb s p end 0 0))) (if (or (fx< p 0) (fx< (car r) 0) (fx> (fx+ (cdr r) (car r)) end)) -1 (fx+ (cdr r) (car r)))))
+  ;; Skip one import descriptor. Imported memories and unknown kinds return -1.
+  (def- skip-desc ((s str) (p i64) (end i64) (no-eh bool)) -> i64
+    (if (or (fx< p 0) (fx>= p end)) -1
+      (let ((kind (byte s p)) (q (fx+ p 1)))
+        (cond
+          ((fx= kind 0) (cdr (uleb s q end 0 0)))
+          ((and (fx= kind 1) (fx< q end))
+           (let* ((fl (uleb s (fx+ q 1) end 0 0)) (lo (uleb s (cdr fl) end 0 0)))
+             (cond ((or (fx< (car fl) 0) (fx> (car fl) 1) (fx< (car lo) 0)) -1) ((fx= (car fl) 0) (cdr lo)) (t (cdr (uleb s (cdr lo) end 0 0))))))
+          ((and (fx= kind 3) (fx<= (fx+ q 2) end)) (fx+ q 2))
+          ((and (fx= kind 4) (not no-eh) (fx< q end)) (cdr (uleb s (fx+ q 1) end 0 0)))
+          (t -1)))))
+  ;; Walk `n` imports, returning the end offset or -1.
+  (def- skip-imports ((s str) (p i64) (end i64) (n i64) (no-eh bool)) -> i64
+    (if (or (fx<= n 0) (fx< p 0)) p
+      (skip-imports s (skip-desc s (skip-name s (skip-name s p end) end) end no-eh) end (fx- n 1) no-eh)))
+  ;; Read a memory section holding one bounded 32-bit memory, returning its maximum or -1.
+  (def- mem-max ((s str) (p i64) (end i64)) -> i64
+    (let* ((n (uleb s p end 0 0)) (fl (uleb s (cdr n) end 0 0)))
+      (if (not (and (fx= (car n) 1) (fx= (car fl) 1))) -1
+        (let* ((lo (uleb s (cdr fl) end 0 0)) (hi (if (fx< (car lo) 0) lo (uleb s (cdr lo) end 0 0))))
+          (if (and (fx>= (car lo) 0) (fx<= (car lo) (car hi)) (fx= (cdr hi) end)) (car hi) -1)))))
+  ;; Walk every section. `mem` is -1 until the single memory section is seen.
+  (def- ceiling-go ((s str) (p i64) (n i64) (mem i64) (imp bool) (no-eh bool)) -> i64
+    (if (fx= p n) mem
+      (let* ((id (byte s p)) (sz (uleb s (fx+ p 1) n 0 0)) (q (cdr sz)) (end (fx+ q (car sz))))
+        (cond
+          ((or (fx< (car sz) 0) (fx> end n) (and (fx= id 13) no-eh)) -1)
+          ((fx= id 2)
+           (let ((cnt (uleb s q end 0 0)))
+             (if (or imp (fx< (car cnt) 0) (not (fx= (skip-imports s (cdr cnt) end (car cnt) no-eh) end))) -1 (ceiling-go s end n mem t no-eh))))
+          ((fx= id 5) (let ((hi (mem-max s q end))) (if (or (fx>= mem 0) (fx< hi 0)) -1 (ceiling-go s end n hi imp no-eh))))
+          (t (ceiling-go s end n mem imp no-eh))))))
+  ;; Accept a Wasm v1 binary only when its one memory is bounded by `max-pages`.
+  (def wasm-ceiling-ok? ((s str) (max-pages i64) (no-eh bool)) -> bool
+    (and (fx>= (len s) 8) (fx= (bytes-u32-at s 0) 1836278016) (fx= (bytes-u32-at s 4) 1)
+         (let ((m (ceiling-go s 8 (len s) -1 nil no-eh))) (and (fx> m 0) (fx<= m max-pages)))))
+
+  ;; Answer one parsed host request as JSON text. Unknown operations return JSON null.
+  (def (dispatch a) ((op str) (req a)) -> str
+    (let ((m (of-raw req)))
+      (cond
+        ((eqs op "omniCorpus") (omni-corpus m))
+        ((eqs op "plan") (c/plan-json (fs m "url")))
+        (t (to-json
+             (cond
+               ((eqs op "viewport") (viewport m)) ((eqs op "devPoint") (dev-point m)) ((eqs op "fieldBox") (field-box m))
+               ((eqs op "tabs") (tabs-view m)) ((eqs op "pageKey") (page-key m)) ((eqs op "control") (control-act m))
+               ((eqs op "hotkey") (let ((k (hotkey m))) (if (eqs k "") (JNull) (JStr k))))
+               ((eqs op "findHud") (find-hud m)) ((eqs op "overlay") (overlay m)) ((eqs op "omni") (omni-view m)) ((eqs op "library") (library-view m))
+               ((eqs op "builtin") (builtin-class (fs m "url"))) ((eqs op "errDoc") (JObj (err-doc m)))
+               ((eqs op "home") (JStr (home-html (fb m "dark")))) ((eqs op "jsDemo") (JStr (js-demo-html (fb m "dark") (fs m "script")))) ((eqs op "coldError") (JStr (cold-error-html m)))
+               (t (JNull))))))))
+)

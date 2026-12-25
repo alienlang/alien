@@ -6,20 +6,21 @@
 
   ;; Each compact [url,title] contributes seven punctuation bytes plus a comma after the first.
   ;; Stop at the first overflow: the previous shell removed suffixes, never individual entries.
-  (def- fit-pairs ((xs any) (i i64) (left i64)) -> (pair i64 i64)
+  (def- (fit-pairs a) ((xs a) (i i64) (left i64)) -> (pair i64 i64)
     (cond
       ((or (not (vecp xs)) (fx>= i (len xs))) (cons i left))
       (t
        (let ((p (at xs i)))
-         (if (not (and (vecp p) (fx= (len p) 2) (stringp (at p 0)) (stringp (at p 1)))) (cons i -1)
-           (let* ((u (at p 0)) (title (at p 1))
-                  (l1 (json/json-escaped-slice-rem u 0 (len u) (fx- left (if (fx= i 0) 7 8))))
-                  (l2 (json/json-escaped-slice-rem title 0 (len title) l1)))
-             (if (fx< l2 0) (cons i -1) (fit-pairs xs (fx+ i 1) l2))))))))
+         (if (not (and (vecp p) (fx= (len p) 2))) (cons i -1)
+           (let ((u (at p 0)) (title (at p 1)))
+             (if (not (and (stringp u) (stringp title))) (cons i -1)
+               (let* ((l1 (json/json-escaped-slice-rem u 0 (len u) (fx- left (if (fx= i 0) 7 8))))
+                      (l2 (json/json-escaped-slice-rem title 0 (len title) l1)))
+                 (if (fx< l2 0) (cons i -1) (fit-pairs xs (fx+ i 1) l2))))))))))
 
   ;; Reserve tabs, then bookmarks, then history. A partial higher-priority list leaves no
   ;; lower-priority entries. The search engine still assigns IDs in bookmark/history/tab order.
-  (def corpus-counts ((bms any) (his any) (tabs any)) -> (vec i64)
+  (def (corpus-counts a b c) ((bms a) (his b) (tabs c)) -> (vec i64)
     (let* ((available (fx- 1048576 (len "{\"bookmarks\":[],\"history\":[],\"tabs\":[]}")))
            (t0 (fit-pairs tabs 0 available)) (b (fit-pairs bms 0 (cdr t0))) (h (fit-pairs his 0 (cdr b))))
       (vec (car b) (car h) (car t0))))

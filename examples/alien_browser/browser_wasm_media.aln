@@ -35,40 +35,10 @@
 (import browser.storage_sync :as bsync)
 (import browser.web_audio_rt :as audrt)
 (import browser_demo_logic :as demo)
-
-;; Maximum input byte budget accepted by media FFI entrypoints (16 MiB).
-(def- max-media-bytes () -> i64 16777216)
-
-;; Reject invalid host ranges before reading any input. Empty strings may use a null pointer.
-(def- bad-input? ((ptr any) (n i64) (max-n i64)) -> bool
-  (or (fx< n 0) (fx> n max-n) (and (fx> n 0) (ffi-ptr-null? ptr))))
-
-;; Only used after the entire set of input buffers passes admission.
-(def- read-opt ((ptr any) (n i64)) -> str !ffi (if (fx= n 0) "" (ffi-read-str ptr n)))
-
-;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
-(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((n (len s)))
-    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
-      (fx- -1 n)
-      (progn (ffi-write-bytes out-buf out-cap s) n))))
-
-;; Write `{"ok":false,"error":<quoted>}` into caller linear-memory buffer.
-(def- err-out ((e str) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
-
-;; Escape HTML special characters in s (`esc-sq=t` also escapes single quote as `&#39;`).
-(def- esc-html-go ((s str) (i i64) (n i64) (esc-sq bool) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((fx= b 38) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&amp;")))
-        ((fx= b 60) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&lt;")))
-        ((fx= b 62) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&gt;")))
-        ((fx= b 34) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&quot;")))
-        ((and esc-sq (fx= b 39)) (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-str! sb "&#39;")))
-        (t (esc-html-go s (fx+ i 1) n esc-sq (strbuf-push-byte! sb b)))))))
+(import browser_reader_ai :as rsum)
+(import browser_reader_ai :only (sh-wasm-mem-go sh-html-tag-end? sh-html5-ws? sh-skip-ws sh-trim))
+(import browser_shell_text :only (clampi esc-html-go max-media-bytes sh-build-error-page sh-digit? sh-esc-html sh-find-byte sh-find-ci sh-find-ci-lim sh-lower sh-starts-ci? sh-utf8-cap sh-utf8-cut sh-word-byte?))
+(import browser_shell_core :only (bad-input? entry-pair err-out json-bool-or json-int-or json-str-or read-library read-opt write-out))
 
 ;; Escape HTML special characters (without single-quote escaping) for PDF HTML rendering.
 (def- pdf-esc-html ((s str)) -> str
@@ -299,6 +269,7 @@
   (let ((_ (and (not (ffi-ptr-null? in-ptr)) (not (ffi-ptr-null? out-ptr)) (fx>= in-len 0) (fx>= max-dim 0) (fx>= out-cap 0))))
     -1))
 
+;; Refuse data-URI pixels here: the 64 MiB image sandbox decodes them.
 (def browser-media-decode-data-uri-rgba ((uri-ptr any) (uri-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((_ (and (not (ffi-ptr-null? uri-ptr)) (not (ffi-ptr-null? out-ptr)) (fx>= uri-len 0) (fx>= out-cap 0))))
     -1))
@@ -428,16 +399,10 @@
 (export-c "browser_media_decode_data_uri_rgba" browser-media-decode-data-uri-rgba
   ((uri-ptr c-ptr) (uri-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
 
-;; ---------------------------------------------------------------------------
-;; V15 Lazy Tools, Safe Reader Mode, BM25 Omnibox & AML Studio HiDPI exports
-;; ---------------------------------------------------------------------------
-
-(def- clampi ((v i64) (lo i64) (hi i64)) -> i64
-  (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
-
 ;; Lazy Media instance font state (initialized by shell via `browser_media_load_font` for 1:1 AML Studio parity).
 (struct BmState (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)))
 
+;; Media instance state, created on first use.
 (def- bm-state () -> BmState !ffi
   (let ((st (ffi-state-get)))
     (if (null st) (make-bmstate nil nil) st)))
@@ -607,26 +572,7 @@
          (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"title\":\"" (wmc/web-json-escape rt)) "\",\"word_count\":") (str wc)) ",\"est_read_sec\":") (str sec)) ",\"est_read_min\":") (str mins)) ",\"hud_text\":") (json/quote-str hud)) ",\"heading_count\":") (str (rdr/readersummary-heading-count rs))) ",\"para_count\":") (str (rdr/readersummary-para-count rs))) ",\"aml\":\"") (wmc/web-json-escape aml)) "\",\"html\":\"") (wmc/web-json-escape html)) "\"}")
                     out-buf out-cap))))))
 
-;; Extract boolean field from parsed JSON map ('json-true/t -> t, 'json-false/'json-null/nil -> nil).
-(def- json-bool-or ((m any) (k str) (def-v bool)) -> bool
-  (if (and (mapp m) (has m k))
-    (let ((v (get m k)))
-      (cond ((or (json/json-true-p v) (eq v t)) t)
-            ((or (json/json-false-p v) (json/json-null-p v) (null v)) nil)
-            (t def-v)))
-    def-v))
-
-(def- json-int-or ((m any) (k str) (def-v i64)) -> i64
-  (if (not (mapp m)) def-v
-    (let ((v (get-or m k nil)))
-      (cond
-        ((fixnump v) v)
-        ((and (f64p v) (f64= v v) (f64> v -1000000000000.0) (f64< v 1000000000000.0)) (int v))
-        (t def-v)))))
-(def- json-str-or ((m any) (k str) (def-v str)) -> str
-  (if (not (mapp m)) def-v
-    (let ((v (get-or m k nil))) (if (stringp v) v def-v))))
-
+;; Read index documents, skipping malformed rows and clamping ids and visit counts.
 (def- parse-omnibox-docs ((arr any) (i i64) (n i64) (acc (list omni/OmniboxDoc))) -> (list omni/OmniboxDoc)
   (if (or (fx>= i n) (fx>= i (omni/OMNIBOX-MAX-DOCS))) (reverse acc)
     (let ((it (at arr i)))
@@ -671,12 +617,13 @@
     (if (or (null vst) (fx<= (len (vm/vmstate-fields vst)) 0)) 0
       (match (at (vm/vmstate-fields vst) 0) ((vm/VI64 v) v) (_ 0)))))
 
+;; Replay the page state counter and scroll offset onto a fresh session.
 (def- restore-session ((s sess/BrowserSession) (state-n i64) (scroll-px i64)) -> sess/BrowserSession
   (let* ((s1 (if (fx= state-n 0) s (match (sess/session-set-input-i64 s 0 state-n) ((res/Ok x) x) ((res/Err _) s))))
          (dy (clampi scroll-px 0 4194304)))
     (if (fx= dy 0) s1 (match (sess/session-scroll s1 dy) ((res/Ok x) x) ((res/Err _) s1)))))
 
-;; Exact same DPR cap as `browser_wasm_web.aln` and `browser_demo.mjs` (`clamp(16..48)`, then `min(d0, 40960/vw, 25600/vh)` floor `8`).
+;; Exact same DPR cap as `browser_wasm_web.aln` and `browser_shell_ui.aln` (`clamp(16..48)`, then `min(d0, 40960/vw, 25600/vh)` floor `8`).
 (def- eff-dpr-q4 ((vw i64) (vh i64) (dpr-q4 i64)) -> i64
   (let* ((d0 (clampi dpr-q4 16 48))
          (dw (lim/lim-fxd 40960 (if (fx> vw 1) vw 1)))
@@ -685,19 +632,23 @@
          (d2 (if (fx< d1 dh) d1 dh)))
     (if (fx> d2 8) d2 8)))
 
+;; Device-pixel canvas size for a CSS viewport at Q4 scale.
 (def- phys-dims ((vw i64) (vh i64) (dq i64)) -> (pair i64 i64)
   (cons (vs/sec-wasm-viewport-dim-clamp (clampi vw 1 4096) dq 1 2560)
         (vs/sec-wasm-viewport-dim-clamp (clampi vh 1 4096) dq 1 1600)))
 
+;; Theme background color for AML pages.
 (def- aml-bg ((dark i64)) -> i64
   (ga/themepalette-bg (if (fx= dark 0) (ga/theme-light) (ga/theme-dark))))
 
+;; Load AML source into a themed session, or nil when it is rejected.
 (def- aml-hidpi-session ((src str) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont))
                          (state-n i64) (scroll-phys i64)) -> (? sess/BrowserSession)
   (let ((s0 (sess/session-set-font (sess/session-new pw ph bg (sv/audit-default-policy)) font)))
     (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
       ((res/Err _) nil) ((res/Ok s1) (restore-session s1 state-n scroll-phys)))))
 
+;; Tint each repainted tile named by the low 30 bits of `mask`.
 (def- overlay-dirty-tiles! ((buf !u8-vec) (w i64) (h i64) (mask i64) (tx i64) (ty i64)
                             (nx i64) (ny i64) (idx i64)) -> !u8-vec
   (cond
@@ -816,80 +767,6 @@
 
 (export-c "browser_sync_admc_demo_json" browser-sync-admc-demo-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
-
-;;; ============================================================================
-;;; Pure-Alien Shell Logic (Wave 1A Burn-Down):
-;;; Demo PDF/WAV synthesis, lazy built-in pages, AOSOPFS1 CRC-32C framing,
-;;; Wasm memory & AMPK header validation, Reader AI extractive summarizer,
-;;; Jina Markdown compiler, and hardened anet-5 CSP connect-src enforcement.
-;;; All loops are direct tail self-recursive (O(1) stack under --wasm-no-tail-call).
-;;; ============================================================================
-
-;; Escape s for HTML text or quoted attribute contexts in linear O(n) time.
-(def- sh-esc-html ((s str)) -> str
-  (esc-html-go s 0 (len s) t (strbuf-new (fx+ (len s) 16))))
-
-;; Lowercase one ASCII byte (A-Z -> a-z); leaves all other bytes unchanged.
-(def- sh-ascii-lo ((b i64)) -> i64
-  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
-;; O(1) fixed-offset ASCII case-insensitive prefix match against lowercase needle.
-(def- sh-starts-ci-go ((s str) (nd str) (pos i64) (j i64) (m i64)) -> bool
-  (cond
-    ((fx>= j m) t)
-    ((fx= (sh-ascii-lo (lim/lim-b-at s (fx+ pos j))) (lim/lim-b-at nd j))
-     (sh-starts-ci-go s nd pos (fx+ j 1) m))
-    (t nil)))
-
-;; Return true iff s[pos..] starts with lowercase ASCII needle nd.
-(def- sh-starts-ci? ((s str) (nd str) (pos i64)) -> bool
-  (let ((m (len nd)))
-    (if (or (fx< pos 0) (fx> (fx+ pos m) (len s))) nil
-      (sh-starts-ci-go s nd pos 0 m))))
-
-;; Linear O(n) ASCII case-insensitive search for lowercase needle nd starting at idx.
-(def- sh-find-ci-go ((s str) (nd str) (i i64) (lim i64) (first i64)) -> i64
-  (cond
-    ((fx> i lim) -1)
-    ((and (fx= (sh-ascii-lo (lim/lim-b-at s i)) first) (sh-starts-ci? s nd i)) i)
-    (t (sh-find-ci-go s nd (fx+ i 1) lim first))))
-
-;; Return first index >= from where lowercase ASCII needle nd occurs in s, or -1.
-(def- sh-find-ci ((s str) (nd str) (from i64)) -> i64
-  (sh-find-ci-lim s nd from (len s)))
-
-;; Return first index in [from..end) where lowercase ASCII needle nd occurs in s, or -1.
-(def- sh-find-ci-lim ((s str) (nd str) (from i64) (end i64)) -> i64
-  (let* ((m (len nd))
-         (n (if (fx< end (len s)) end (len s))))
-    (cond
-      ((fx= m 0)
-       (cond
-         ((fx< from 0) 0)
-         ((fx> from n) n)
-         (t from)))
-      ((or (fx< from 0) (fx> (fx+ from m) n)) -1)
-      (t (sh-find-ci-go s nd from (fx- n m) (lim/lim-b-at nd 0))))))
-
-;; Skip leading ASCII whitespace bytes (<= 32) from index i up to n.
-(def- sh-skip-ws ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (fx<= (lim/lim-b-at s i) 32))
-    (sh-skip-ws s (fx+ i 1) n)
-    i))
-
-;; Walk back trailing ASCII whitespace bytes (<= 32) down to start index lo.
-(def- sh-rskip-ws ((s str) (lo i64) (hi i64)) -> i64
-  (if (and (fx> hi lo) (fx<= (lim/lim-b-at s (fx- hi 1)) 32))
-    (sh-rskip-ws s lo (fx- hi 1))
-    hi))
-
-;; Trim leading and trailing ASCII whitespace from s.
-(def- sh-trim ((s str)) -> str
-  (let* ((n (len s)) (a (sh-skip-ws s 0 n)) (b (sh-rskip-ws s a n)))
-    (if (and (fx= a 0) (fx= b n)) s (sub s a b))))
-
-;; ASCII case folding only: do not change non-ASCII URL or title bytes.
-(def- sh-lower ((s str)) -> str (bytes-ascii-downcase s))
 
 ;; Zero-pad a non-negative integer to 10 decimal digits for PDF xref table entries.
 (def- sh-pad10-go ((s str) (need i64) (sb !strbuf)) -> str
@@ -1069,59 +946,6 @@
 
 ;; --- Pre-instantiation Wasm v1 Memory header & AMPK prefix validators ---
 
-;; Decode an unsigned 32-bit LEB128 integer bounded by lim; returns (value . next-pos) or (-1 . -1).
-(def- sh-uleb32-go ((s str) (pos i64) (lim i64) (i i64) (acc i64) (shift i64)) -> (pair i64 i64)
-  (cond
-    ((or (fx>= i 5) (fx>= pos lim)) (cons -1 -1))
-    (t
-     (let ((b (lim/lim-b-at s pos)))
-       (cond
-         ((and (fx= i 4) (not (fx= (fxand b 240) 0))) (cons -1 -1))
-         (t
-          (let ((nv (fxor acc (fxshl (fxand b 127) shift))))
-            (if (fx= (fxand b 128) 0)
-              (cons nv (fx+ pos 1))
-              (sh-uleb32-go s (fx+ pos 1) lim (fx+ i 1) nv (fx+ shift 7))))))))))
-
-;; Walk Wasm v1 sections validating exactly one bounded/unbounded 32-bit memory section (id=5); returns init_pages or -1.
-(def- sh-wasm-mem-go ((s str) (pos i64) (n i64) (init-pg i64)) -> i64
-  (cond
-    ((fx= pos n) init-pg)
-    ((fx> pos n) -1)
-    (t
-     (let* ((id (lim/lim-b-at s pos))
-            (sr (sh-uleb32-go s (fx+ pos 1) n 0 0 0))
-            (sz (car sr))
-            (p0 (cdr sr)))
-       (if (or (fx< sz 0) (fx> (fx+ p0 sz) n))
-         -1
-         (let ((end (fx+ p0 sz)))
-           (cond
-             ((not (fx= id 5)) (sh-wasm-mem-go s end n init-pg))
-             ((fx>= init-pg 0) -1)
-             (t
-              (let* ((cr (sh-uleb32-go s p0 end 0 0 0))
-                     (cnt (car cr))
-                     (p1 (cdr cr)))
-                (if (or (not (fx= cnt 1)) (fx>= p1 end))
-                  -1
-                  (let ((fl (lim/lim-b-at s p1)))
-                    (if (not (fx= (fxand fl (fxxor -1 1)) 0))
-                      -1
-                      (let* ((ir (sh-uleb32-go s (fx+ p1 1) end 0 0 0))
-                             (ipg (car ir))
-                             (p2 (cdr ir)))
-                        (cond
-                          ((or (fx< ipg 0) (fx> ipg 65536)) -1)
-                          ((fx= (fxand fl 1) 0)
-                           (if (fx= p2 end) (sh-wasm-mem-go s end n ipg) -1))
-                          (t
-                           (let* ((mr (sh-uleb32-go s p2 end 0 0 0))
-                                  (mpg (car mr))
-                                  (p3 (cdr mr)))
-                             (if (or (fx< mpg ipg) (fx> mpg 65536) (not (fx= p3 end))) -1
-                               (sh-wasm-mem-go s end n ipg))))))))))))))))))
-
 ;; Validate Wasm v1 binary Memory section and return initial memory bytes (init_pages * 65536) or -1 on format error.
 (def browser-media-wasm-init-mem-bytes ((in-ptr any) (in-len i64)) -> i64 !ffi
   (cond
@@ -1149,19 +973,9 @@
              (write-out (cat (cat (cat (cat "{\"ok\":true,\"version\":" (str (bytes-u32-at s 4))) ",\"bytes\":") (str in-len)) "}")
                         out-buf out-cap))))))))
 
-;; --- Reader AI O(n) HTML stripper & extractive TF+lead-position summarizer ---
-
-;; Return true iff byte b is HTML5 ASCII whitespace (TAB, LF, FF, CR, SPACE).
-(def- sh-html5-ws? ((b i64)) -> bool
-  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
-
 ;; Return true iff byte b is an ASCII letter A-Z or a-z.
 (def- sh-ascii-alpha? ((b i64)) -> bool
   (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
-
-;; Return true iff byte b ends an HTML5 tag name (HTML5 whitespace, '/', or '>').
-(def- sh-html-tag-end? ((b i64)) -> bool
-  (or (sh-html5-ws? b) (fx= b 47) (fx= b 62)))
 
 ;; Skip HTML5 ASCII whitespace bytes from i up to n.
 (def- sh-skip-html5-ws ((s str) (i i64) (n i64)) -> i64
@@ -1171,174 +985,12 @@
 (def- sh-rskip-html5-ws ((s str) (lo i64) (hi i64)) -> i64
   (if (and (fx> hi lo) (sh-html5-ws? (byte s (fx- hi 1)))) (sh-rskip-html5-ws s lo (fx- hi 1)) hi))
 
-;; Return true if idx is at EOF or an HTML5 tag-name boundary byte (TAB/LF/FF/CR/SPACE, '/', or '>').
-(def- sh-tag-bound? ((s str) (idx i64) (n i64)) -> bool
-  (or (fx>= idx n) (sh-html-tag-end? (byte s idx))))
-
-;; Find next occurrence of byte ch in s[i..n), or -1 if absent.
-(def- sh-find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
-  (bytes-find-byte-in s i n ch))
-
-;; Find closing HTML end tag matching lowercase "</tag" followed by optional whitespace/slash and '>'; returns index after '>' or n.
-(def- sh-find-end-tag ((s str) (tag str) (i i64) (n i64)) -> i64
-  (let ((hit (sh-find-ci-lim s tag i n)))
-    (if (fx< hit 0) n
-      (let ((after (fx+ hit (len tag))))
-        (if (not (sh-tag-bound? s after n))
-          (sh-find-end-tag s tag after n)
-          (let ((gt (sh-find-byte s 62 after n)))
-            (if (fx< gt 0) n (fx+ gt 1))))))))
-
-;; Linear O(n) HTML text extractor skipping <script>, <style>, and <...> tags while collapsing whitespace.
-(def- sh-strip-html-go ((s str) (i i64) (n i64) (prev-ws bool) (out-n i64) (sb !strbuf)) -> str
-  (cond
-    ((or (fx>= i n) (fx>= out-n 65536)) (sh-trim (strbuf-to-str sb)))
-    (t
-     (let ((b (lim/lim-b-at s i)))
-       (cond
-         ((fx= b 60)
-          (cond
-            ((and (sh-starts-ci? s "script" (fx+ i 1)) (sh-tag-bound? s (fx+ i 7) n))
-             (let ((nxt (sh-find-end-tag s "</script" (fx+ i 7) n)))
-               (sh-strip-html-go s nxt n
-                 t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
-            ((and (sh-starts-ci? s "style" (fx+ i 1)) (sh-tag-bound? s (fx+ i 6) n))
-             (let ((nxt (sh-find-end-tag s "</style" (fx+ i 6) n)))
-               (sh-strip-html-go s nxt n
-                 t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
-            (t
-             (let ((gt (sh-find-byte s 62 (fx+ i 1) n)))
-               (sh-strip-html-go s (if (fx< gt 0) n (fx+ gt 1)) n
-                 t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))))
-         ((fx<= b 32)
-          (if prev-ws
-            (sh-strip-html-go s (fx+ i 1) n t out-n sb)
-            (sh-strip-html-go s (fx+ i 1) n t (fx+ out-n 1) (strbuf-push-byte! sb 32))))
-         (t (sh-strip-html-go s (fx+ i 1) n nil (fx+ out-n 1) (strbuf-push-byte! sb b))))))))
-
-;; Linear O(n) sentence splitter collecting up to 512 sentences (., !, ? followed by EOF or space).
-(def- sh-split-sents-go ((s str) (i i64) (start i64) (n i64) (cnt i64) (acc (list str))) -> (vec str)
-  (cond
-    ((or (fx>= i n) (fx>= cnt 512))
-     (let ((tail (if (and (fx< start n) (fx< cnt 512)) (sh-trim (sub s start n)) "")))
-       (apply vec (reverse (if (fx>= (len tail) 16) (cons tail acc) acc)))))
-    (t
-     (let ((b (lim/lim-b-at s i)))
-       (if (and (or (fx= b 46) (fx= b 33) (fx= b 63))
-                (or (fx= (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 32)))
-         (let ((seg (sh-trim (sub s start (fx+ i 1)))))
-           (if (fx>= (len seg) 20)
-             (sh-split-sents-go s (fx+ i 1) (fx+ i 1) n (fx+ cnt 1) (cons seg acc))
-             (sh-split-sents-go s (fx+ i 1) (fx+ i 1) n cnt acc)))
-         (sh-split-sents-go s (fx+ i 1) start n cnt acc))))))
-
-;; The longest stopword is five bytes. Probe a fixed delimiter table only for
-;; eligible tokens; input words contain ASCII letters and digits, never ';'.
-(def- stopword? ((w str)) -> bool
-  (and (fx<= (len w) 5)
-       (lim/tbl-has? ";the;and;for;that;with;this;from;are;was;were;have;has;had;not;but;you;your;can;will;all;into;over;more;than;also;its;they;their;them;been;being;about;which;when;what;where;there;" w)))
-
-;; Tokenize and count in one pass. Saving words in reverse order is fine for a sum.
-;; Treat end of input as a separator so the final word uses the same admission path.
-(def- sentence-tf ((s str) (start i64) (i i64) (words (list str)) (tf (map str i64))) -> (pair (list str) (map str i64))
-  (if (fx> i (len s)) (cons words tf)
-    (let ((b (if (fx= i (len s)) 0 (byte s i))) (next (fx+ i 1)))
-      (if (or (sh-digit? b) (and (fx>= b 97) (fx<= b 122)))
-        (sentence-tf s start next words tf)
-        (let ((w (if (fx>= (fx- i start) 3) (sub s start i) "")))
-          (if (or (fx= (len w) 0) (stopword? w)) (sentence-tf s next next words tf)
-            (sentence-tf s next next (cons w words) (put tf w (fx+ 1 (get-or tf w 0))))))))))
-
-;; Keep sentence order for the lead-position bonus and deterministic tie breaks.
-(def- sh-build-tf-go ((sents (vec str)) (i i64) (wacc (list (list str))) (tf (map str i64)))
-    -> (pair (list (list str)) (map str i64))
-  (if (fx>= i (len sents)) (cons (reverse wacc) tf)
-    (let ((r (sentence-tf (sh-lower (at sents i)) 0 0 nil tf)))
-      (sh-build-tf-go sents (fx+ i 1) (cons (car r) wacc) (cdr r)))))
-
-;; Sum frequencies and count words in a single list traversal.
-(def- sh-sum-tf ((ws (list str)) (tf (map str i64)) (acc i64) (count i64)) -> (pair i64 i64)
-  (if (null ws) (cons acc count)
-    (sh-sum-tf (cdr ws) tf (fx+ acc (get-or tf (car ws) 0)) (fx+ count 1))))
-
-;; Scored sentence entry holding original index and extractive score.
-(struct ShScored (idx i64) (score f64))
-
-;; Score all sentences using lead-position bonus plus TF normalized by sqrt(word_count).
-(def- sh-score-sents-go ((swords (list (list str))) (i i64) (tf (map str i64)) (acc (list ShScored))) -> (list ShScored)
-  (if (null swords) (reverse acc)
-    (let* ((counts (sh-sum-tf (car swords) tf 0 0)) (wn (cdr counts))
-           (lead (cond ((fx= i 0) 1.5) ((fx<= i 2) 0.6) (t 0.0)))
-           (raw (f64+ lead (f64 (car counts))))
-           (sc (if (fx> wn 0) (f64/ raw (f64sqrt (f64 wn))) 0.0)))
-      (sh-score-sents-go (cdr swords) (fx+ i 1) tf (cons (make-shscored i sc) acc)))))
-
-;; Return true iff a ranks strictly ahead of b (higher score, or equal score with lower index).
-(def- sh-scored-before? ((a ShScored) (b ShScored) (by-idx bool)) -> bool
-  (if by-idx
-    (fx<= (shscored-idx a) (shscored-idx b))
-    (or (f64> (shscored-score a) (shscored-score b))
-        (and (f64= (shscored-score a) (shscored-score b))
-             (fx<= (shscored-idx a) (shscored-idx b))))))
-
-;; Sort by score or restore document order using the canonical stable merge sort.
-(def- sh-sort-scored ((xs (list ShScored)) (by-idx bool)) -> (list ShScored)
-  (wire/sort-list xs (lambda ((a ShScored) (b ShScored)) (sh-scored-before? a b by-idx))))
-
-;; Take the first k ranked sentences before restoring their document order.
-(def- sh-take-scored ((xs (list ShScored)) (k i64) (acc (list ShScored))) -> (list ShScored)
-  (if (or (fx<= k 0) (null xs)) acc
-    (sh-take-scored (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
-;; Back up byte index k past UTF-8 continuation bytes (10xxxxxx) so sub never splits a codepoint.
-(def- sh-utf8-cut ((s str) (k i64)) -> i64
-  (if (and (fx> k 0) (fx< k (len s)) (fx= (fxand (lim/lim-b-at s k) 192) 128))
-    (sh-utf8-cut s (fx- k 1))
-    k))
-
-;; Serialize selected sentence bullets as a JSON string array with UTF-8-safe 220-byte truncation.
-(def- sh-bullets-json-go ((xs (list ShScored)) (sents (vec str)) (first bool) (sb !strbuf)) -> str
-  (if (null xs)
-    (strbuf-to-str (strbuf-push-byte! sb 93))
-    (let* ((s (at sents (shscored-idx (car xs))))
-           (txt (if (fx> (len s) 220) (cat (sub s 0 (sh-utf8-cut s 217)) "...") s))
-           ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44))))
-      (sh-bullets-json-go (cdr xs) sents nil (strbuf-push-str! sb1 (json/quote-str txt))))))
-
 ;; Strip HTML, split sentences, and compute bounded offline extractive summary JSON in Pure Alien.
 (def browser-media-summarize-reader-json ((raw-ptr any) (raw-len i64) (title-ptr any) (title-len i64)
                                           (max-bullets i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (bad-input? raw-ptr raw-len (max-media-bytes)) (bad-input? title-ptr title-len 4096) (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let* ((cap-len (if (fx> raw-len 131072) 131072 raw-len))
-              (raw (read-opt raw-ptr cap-len)) (title (read-opt title-ptr title-len))
-              (clean (sh-strip-html-go raw 0 (len raw) t 0 (strbuf-new 256))))
-         (if (fx= (len clean) 0)
-           (write-out (cat (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)) ",\"bullets\":[],\"sentences\":0}") out-buf out-cap)
-           (let* ((sents (sh-split-sents-go clean 0 0 (len clean) 0 nil))
-                  (ns (len sents)))
-             (if (fx= ns 0)
-               (let ((b0 (if (fx> (len clean) 220) (sub clean 0 (sh-utf8-cut clean 220)) clean)))
-                 (write-out (cat (cat (cat (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)) ",\"bullets\":[") (json/quote-str b0)) "],\"sentences\":1}") out-buf out-cap))
-               (let* ((btf (sh-build-tf-go sents 0 nil (map)))
-                      (scored (sh-score-sents-go (car btf) 0 (cdr btf) nil))
-                      (k (clampi max-bullets 1 ns))
-                      (ranked (sh-sort-scored scored nil))
-                      (top-ordered (sh-sort-scored (sh-take-scored ranked k nil) t))
-                      (bjson (sh-bullets-json-go top-ordered sents t (strbuf-push-byte! (strbuf-new 256) 91))))
-                 (write-out (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"mode\":\"extractive-offline\",\"title\":" (json/quote-str title)) ",\"sentences\":") (str ns)) ",\"bullets\":") bjson) "}") out-buf out-cap))))))))))
-
-;; --- Jina Reader error-envelope detector & Markdown-to-HTML compiler ---
-
-;; Return true iff byte b is an ASCII digit ('0'..'9').
-(def- sh-digit? ((b i64)) -> bool
-  (and (fx>= b 48) (fx<= b 57)))
-
-;; Return true iff byte b is an ASCII word byte ([A-Za-z0-9_]).
-(def- sh-word-byte? ((b i64)) -> bool
-  (or (sh-digit? b) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+  (if (or (bad-input? raw-ptr raw-len (max-media-bytes)) (bad-input? title-ptr title-len 4096) (fx< out-cap 0)) -1
+    (with-arena
+      (write-out (rsum/summary-json (read-opt raw-ptr (if (fx> raw-len 131072) 131072 raw-len)) (read-opt title-ptr title-len) max-bullets) out-buf out-cap))))
 
 ;; Return true iff lowercase trimmed Title value matches exact "error" or "error NNN\b..." HTTP failure title.
 (def- sh-jina-title-err? ((rest str)) -> bool
@@ -2220,385 +1872,7 @@
 (export-c "browser_media_combine_csp" browser-media-combine-csp
   ((hdr-ptr c-ptr) (hdr-len i64) (html-ptr c-ptr) (html-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
-;;; ============================================================================
-;;; Pure-Alien Shell Logic (Wave 2A Burn-Down):
-;;; Error page renderer, URL fetch/proxy planner (Wikipedia REST + CORS relays),
-;;; O(n) bookmark/history sanitization, dedup & quota engine, BM25 omnibox corpus
-;;; builder & searcher, DevTools telemetry/frame-stats formatter, and planar f32le
-;;; WAV/FLAC PCM decoder. Every loop is direct tail-recursive (O(1) Wasm stack).
-;;; ============================================================================
-
-;; Return prefix of UTF-8 string s with byte length <= max-b on a valid codepoint boundary.
-(def- sh-utf8-cap ((s str) (max-b i64)) -> str
-  (cond
-    ((fx<= max-b 0) "")
-    ((fx<= (len s) max-b) s)
-    (t (sub s 0 (sh-utf8-cut s max-b)))))
-
-;; Return uppercase ASCII hex digit byte for nibble n in 0..15.
-(def- sh-hex-up ((n i64)) -> i64
-  (if (fx< n 10) (fx+ 48 n) (fx+ 55 n)))
-
-;; Return true iff byte b is unescaped by encodeURIComponent (RFC 3986 unreserved + !'()*~).
-(def- sh-uri-unreserved? ((b i64)) -> bool
-  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
-      (fx= b 45) (fx= b 95) (fx= b 46) (fx= b 33) (fx= b 126)
-      (fx= b 42) (fx= b 39) (fx= b 40) (fx= b 41)))
-
-;; Percent-encode s matching JS encodeURIComponent in strict O(n) time.
-(def- sh-uri-encode-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (lim/lim-b-at s i)))
-      (if (sh-uri-unreserved? b)
-        (sh-uri-encode-go s (fx+ i 1) n (strbuf-push-byte! sb b))
-        (let* (((sb1 !strbuf) (strbuf-push-byte! sb 37))
-               ((sb2 !strbuf) (strbuf-push-byte! sb1 (sh-hex-up (fxand (fxshr b 4) 15)))))
-          (sh-uri-encode-go s (fx+ i 1) n (strbuf-push-byte! sb2 (sh-hex-up (fxand b 15)))))))))
-
-;; Percent-encode s matching encodeURIComponent.
-(def- sh-uri-encode ((s str)) -> str
-  (sh-uri-encode-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
-
-;; Decode ASCII hex digit byte to 0..15, or -1 if invalid.
-(def- sh-hex-val ((b i64)) -> i64
-  (cond
-    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-    (t -1)))
-
-;; Validate UTF-8 byte stream s[i..n) with zero overlongs, surrogates, or truncated sequences.
-(def- sh-valid-utf8? ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n) t
-    (let ((b0 (lim/lim-b-at s i)))
-      (cond
-        ((fx< b0 128) (sh-valid-utf8? s (fx+ i 1) n))
-        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
-         (if (fx= (fxand (lim/lim-b-at s (fx+ i 1)) 192) 128) (sh-valid-utf8? s (fx+ i 2) n) nil))
-        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
-         (let ((b1 (lim/lim-b-at s (fx+ i 1))) (b2 (lim/lim-b-at s (fx+ i 2))))
-           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
-                    (not (and (fx= b0 224) (fx< b1 160)))
-                    (not (and (fx= b0 237) (fx>= b1 160))))
-             (sh-valid-utf8? s (fx+ i 3) n) nil)))
-        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
-         (let ((b1 (lim/lim-b-at s (fx+ i 1))) (b2 (lim/lim-b-at s (fx+ i 2))) (b3 (lim/lim-b-at s (fx+ i 3))))
-           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
-                    (not (and (fx= b0 240) (fx< b1 144)))
-                    (not (and (fx= b0 244) (fx>= b1 144))))
-             (sh-valid-utf8? s (fx+ i 4) n) nil)))
-        (t nil)))))
-
-;; Percent-decode s[i..n) into sb; returns (res/Err "") on malformed %XX sequence.
-(def- sh-pct-dec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
-  (if (fx>= i n)
-    (let ((out (strbuf-to-str sb)))
-      (if (sh-valid-utf8? out 0 (len out)) (res/Ok out) (res/Err "")))
-    (let ((b (lim/lim-b-at s i)))
-      (if (fx= b 37)
-        (if (fx>= (fx+ i 2) n) (res/Err "")
-          (let ((h1 (sh-hex-val (lim/lim-b-at s (fx+ i 1)))) (h2 (sh-hex-val (lim/lim-b-at s (fx+ i 2)))))
-            (if (or (fx< h1 0) (fx< h2 0)) (res/Err "")
-              (sh-pct-dec-go s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl h1 4) h2))))))
-        (sh-pct-dec-go s (fx+ i 1) n (strbuf-push-byte! sb b))))))
-
-;; --- 1. Pure-Alien Error Page Renderer ---
-
-;; Return true iff url begins with a safe retryable scheme (http:, https:, or aml:).
-(def- sh-retryable-url? ((u str)) -> bool
-  (or (sh-starts-ci? u "https:" 0) (sh-starts-ci? u "http:" 0) (sh-starts-ci? u "aml:" 0)))
-
-;; Build themed, escaped HTML5 error page string with safe retry gating.
-(def- sh-build-error-page ((url str) (heading str) (detail str) (code str) (dk bool)) -> str
-  (let* ((bg (if dk "#071117" "#f4fbfa")) (fg (if dk "#e8faf6" "#0c2026"))
-         (muted (if dk "#86b4ae" "#3f6368")) (card (if dk "#0d1e27" "#ffffff"))
-         (card-alt (if dk "#102632" "#edf7f5")) (bdr (if dk "#193644" "#c5dfd9"))
-         (acc (if dk "#2dd4bf" "#0f766e")) (btn "#0f766e")
-         (eu (sh-esc-html url)) (eh (sh-esc-html heading)) (ed (sh-esc-html detail))
-         (code-p (if (fx> (len code) 0) (cat (cat "<p><code>" (sh-esc-html code)) "</code></p>\n") ""))
-         (retry (if (sh-retryable-url? url) (cat (cat "<a class=\"btn\" href=\"" eu) "\">Try again</a>\n") "")))
-    (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "<!doctype html><html><head><title>" eh) "</title><style>\nbody { margin: 0; padding: 72px 28px; background: ") bg) "; color: ") fg) "; font-family: sans-serif; font-size: 16px; line-height: 1.55; }\nmain { max-width: 600px; margin: 0 auto; }\n.card { padding: 20px; background: ") card) "; border: 1px solid ") bdr) "; border-left: 3px solid ") acc) "; border-radius: 12px; }\nh1 { font-size: 28px; margin: 0 0 12px; }\np { color: ") muted) "; }\ncode { font-family: monospace; font-size: 14px; color: ") acc) "; background: ") card-alt) "; border: 1px solid ") bdr) "; padding: 2px 6px; border-radius: 5px; }\na { color: ") acc) "; }\na.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ") btn) "; color: #ffffff; padding: 10px 18px; border-radius: 10px; text-decoration: none; font-weight: bold; }\n</style></head><body><main><div class=\"card\">\n<h1>") eh) "</h1>\n<p><b>") eu) "</b></p>\n<p>") ed) "</p>\n") code-p) retry) "<p>Tip: paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer to render instantly.</p>\n<p><a href=\"aml://home\">Open the start page</a></p>\n</div></main></body></html>")))
-
-;; Render themed, escaped HTML5 error page with safe retry gating in Pure Alien.
-(def browser-media-error-page ((url-ptr any) (url-len i64) (head-ptr any) (head-len i64)
-                               (det-ptr any) (det-len i64) (code-ptr any) (code-len i64)
-                               (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (bad-input? url-ptr url-len 8192) (bad-input? head-ptr head-len 1024)
-         (bad-input? det-ptr det-len 4096) (bad-input? code-ptr code-len 1024)
-         (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let ((url (read-opt url-ptr url-len))
-             (heading (if (fx= head-len 0) "Error" (ffi-read-str head-ptr head-len)))
-             (detail (read-opt det-ptr det-len)) (code (read-opt code-ptr code-len)))
-         (write-out (sh-build-error-page url heading detail code (not (fx= dark 0))) out-buf out-cap))))))
-
-;; --- 2. Pure-Alien URL Fetch & Proxy Planner (Wikipedia REST + CORS Relays) ---
-
-;; Return true iff s[i..n) is non-empty and consists only of ASCII [a-z0-9-].
-(def- sh-wiki-lang-ok? ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx<= n 0) nil)
-    ((fx>= i n) t)
-    (t (let ((b (lim/lim-b-at s i)))
-         (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
-           (sh-wiki-lang-ok? s (fx+ i 1) n) nil)))))
-
-;; Return true iff decoded Wikipedia title begins with a non-article namespace prefix.
-(def- sh-wiki-excluded-ns? ((dec str)) -> bool
-  (or (sh-starts-ci? dec "special:" 0) (sh-starts-ci? dec "file:" 0)
-      (sh-starts-ci? dec "category:" 0) (sh-starts-ci? dec "talk:" 0)
-      (sh-starts-ci? dec "user:" 0) (sh-starts-ci? dec "help:" 0)
-      (sh-starts-ci? dec "template:" 0) (sh-starts-ci? dec "portal:" 0)))
-
-;; Compute Wikipedia REST HTML endpoint if host/path match *.wikipedia.org/wiki/<article>, else "".
-(def- sh-wikipedia-rest-url ((host str) (path str)) -> str
-  (let* ((hl (sh-lower host)) (hn (len hl))
-         (suf ".wikipedia.org") (sn (len suf)))
-    (if (or (fx<= hn sn) (not (lim/lim-se? (sub hl (fx- hn sn) hn) suf))
-            (fx<= (len path) 6) (not (lim/lim-se? (sub path 0 6) "/wiki/")))
-      ""
-      (let* ((pref (sub hl 0 (fx- hn sn)))
-             (pn (len pref))
-             (lang (if (and (fx> pn 2) (lim/lim-se? (sub pref (fx- pn 2) pn) ".m")) (sub pref 0 (fx- pn 2)) pref))
-             (title (sub path 6 (len path))))
-        (if (not (sh-wiki-lang-ok? lang 0 (len lang))) ""
-          (match (sh-pct-dec-go title 0 (len title) (strbuf-new (len title)))
-            ((res/Err _) "")
-            ((res/Ok dec)
-             (if (sh-wiki-excluded-ns? dec) ""
-               (cat (cat (cat "https://" lang) ".wikipedia.org/api/rest_v1/page/html/") title)))))))))
-
-;; Return index of last occurrence of byte b in s[0..i), or -1 if absent.
-(def- sh-rfind-byte ((s str) (b i64) (i i64)) -> i64
-  (cond
-    ((fx<= i 0) -1)
-    ((fx= (lim/lim-b-at s (fx- i 1)) b) (fx- i 1))
-    (t (sh-rfind-byte s b (fx- i 1)))))
-
-;; Normalize WHATWG special-scheme path separators ('\\' -> '/') over s[i..end) in strict O(n) time.
-(def- sh-norm-slashes-go ((s str) (i i64) (end i64) (sb !strbuf)) -> str
-  (if (fx>= i end)
-    (strbuf-to-str sb)
-    (let ((b (lim/lim-b-at s i)))
-      (sh-norm-slashes-go s (fx+ i 1) end (strbuf-push-byte! sb (if (fx= b 92) 47 b))))))
-
-;; Strip optional userinfo@ from HTTP authority, returning host[:port].
-(def- sh-auth-hostport ((auth str)) -> str
-  (let ((at-i (sh-rfind-byte auth 64 (len auth))))
-    (if (fx>= at-i 0) (sub auth (fx+ at-i 1) (len auth)) auth)))
-
-;; Parse decimal TCP port in s[i..end) (0..65535); returns -1 on non-digit or overflow.
-(def- sh-parse-port ((s str) (i i64) (end i64) (acc i64)) -> i64
-  (if (fx>= i end)
-    acc
-    (let ((b (byte s i)))
-      (if (or (fx< b 48) (fx> b 57))
-        -1
-        (let ((nacc (fx+ (fx* acc 10) (fx- b 48))))
-          (if (fx> nacc 65535) -1 (sh-parse-port s (fx+ i 1) end nacc)))))))
-
-;; Split HTTP host[:port] into (host . port), rejecting non-numeric or >65535 ports (-2 = absent/empty, -1 = invalid).
-(def- sh-auth-host-port ((hp str)) -> (pair str i64)
-  (let* ((hn (len hp)) (col (sh-find-byte hp 58 0 hn)))
-    (cond
-      ((fx< col 0) (cons hp -2))
-      ((fx= (fx+ col 1) hn) (cons (sub hp 0 col) -2))
-      (t (let ((p (sh-parse-port hp (fx+ col 1) hn 0)))
-           (if (fx< p 0) (cons "" -1) (cons (sub hp 0 col) p)))))))
-
-;; Extract (scheme . (host . (path . (port . tail)))) from an http/https URL.
-;; Treats both '/' and '\\' as authority terminators, validates optional port (0..65535), and normalizes path '\\' -> '/'.
-(def- sh-split-http-url ((u str)) -> (pair str (pair str (pair str (pair i64 str))))
-  (let* ((is-https (sh-starts-ci? u "https://" 0))
-         (is-http (sh-starts-ci? u "http://" 0))
-         (off (cond (is-https 8) (is-http 7) (t -1))))
-    (if (fx< off 0)
-      (cons "" (cons "" (cons "" (cons -1 ""))))
-      (let* ((n (len u))
-             (sl (sh-find-byte u 47 off n))
-             (bsl (sh-find-byte u 92 off n))
-             (q (sh-find-byte u 63 off n))
-             (h (sh-find-byte u 35 off n))
-             (p0 (if (and (fx>= sl 0) (fx< sl n)) sl n))
-             (p-start (if (and (fx>= bsl 0) (fx< bsl p0)) bsl p0))
-             (p-end0 (if (and (fx>= q 0) (fx< q n)) q n))
-             (p-end (if (and (fx>= h 0) (fx< h p-end0)) h p-end0))
-             (auth-end (if (fx< p-start p-end) p-start p-end))
-             (hp (sh-auth-host-port (sh-auth-hostport (sub u off auth-end))))
-             (host (car hp))
-             (port (cdr hp))
-             (path (cond
-                     ((fx>= p-start p-end) "/")
-                     ((and (fx>= bsl 0) (fx< bsl p-end))
-                      (sh-norm-slashes-go u p-start p-end (strbuf-new (fx- p-end p-start))))
-                     (t (sub u p-start p-end))))
-             (tail (if (fx< p-end n) (sub u p-end n) "")))
-        (cons (if is-https "https" "http") (cons host (cons path (cons port tail))))))))
-
-;; Plan direct & proxy fetch attempts for an http(s) URL (Wikipedia REST, direct, allorigins, Jina, info.cern.ch).
-(def browser-media-plan-fetch-json ((url-ptr any) (url-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx<= url-len 0) (fx> url-len 8192) (ffi-ptr-null? url-ptr) (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let* ((raw (ffi-read-str url-ptr url-len))
-              (sp (sh-split-http-url raw))
-              (scheme (car sp)) (sp1 (cdr sp)) (host (car sp1))
-              (sp2 (cdr sp1)) (path (car sp2)) (port (car (cdr sp2))) (tail (cdr (cdr sp2))))
-         (if (fx= (len scheme) 0)
-           (write-out "{\"ok\":false}" out-buf out-cap)
-           (let* ((wiki (sh-wikipedia-rest-url host path))
-                  (enc (sh-uri-encode raw))
-                  (raw-proxy (cat "https://api.allorigins.win/raw?url=" enc))
-                  (jina-url (cat "https://r.jina.ai/" raw))
-                  (w-item (if (fx> (len wiki) 0)
-                            (cat (cat "{\"via\":\"wikipedia-rest\",\"kind\":\"raw\",\"url\":" (json/quote-str wiki)) ",\"ms\":7000,\"cors\":true},")
-                            ""))
-                  (d-item (cat (cat "{\"via\":\"direct\",\"kind\":\"raw\",\"url\":" (json/quote-str raw)) ",\"ms\":7000,\"cors\":true}"))
-                  (p1 (cat (cat (cat (cat "{\"via\":\"proxy:allorigins\",\"kind\":\"raw\",\"url\":" (json/quote-str raw-proxy)) ",\"pageUrl\":") (json/quote-str raw)) ",\"ms\":5500}"))
-                  (p2 (cat (cat (cat (cat "{\"via\":\"proxy:jina-reader\",\"kind\":\"jina\",\"url\":" (json/quote-str jina-url)) ",\"pageUrl\":") (json/quote-str raw)) ",\"ms\":10000}"))
-                  (cern (if (and (lim/lim-se? scheme "https") (lim/lim-se? (sh-lower host) "info.cern.ch"))
-                          (let* ((chp (if (or (fx< port 0) (fx= port 443))
-                                        "info.cern.ch"
-                                        (cat "info.cern.ch:" (str port))))
-                                 (hu (cat (cat (cat "http://" chp) path) tail)))
-                            (cat (cat (cat (cat (cat (cat ",{\"via\":\"proxy:jina-reader\",\"kind\":\"jina\",\"url\":" (json/quote-str (cat "https://r.jina.ai/" hu))) ",\"pageUrl\":") (json/quote-str hu)) ",\"downgradedUrl\":") (json/quote-str hu)) ",\"ms\":10000}"))
-                          "")))
-             (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"rawProxyUrl\":" (json/quote-str raw-proxy)) ",\"direct\":[") w-item) d-item) "],\"proxies\":[") p1) ",") p2) cern) "]}")
-                        out-buf out-cap))))))))
-
-;; --- 3. Pure-Alien O(n) Bookmark & History Sanitization, Dedup & Quota Engine ---
-
-;; All library, history and omnibox inputs share the same [url, title] shape.
-;; Preserve long URLs until the caller decides whether to reject or truncate.
-(def- entry-pair ((item any) (title-cap i64)) -> (? (pair str str))
-  (if (not (and (vecp item) (fx= (len item) 2))) nil
-    (let ((url (at item 0)) (title (at item 1)))
-      (if (and (stringp url) (fx> (len url) 0))
-        (cons url (sh-utf8-cap (if (and (stringp title) (fx> (len title) 0)) title url) title-cap)) nil))))
-
-;; Append only persistable entries to a newest-first accumulator.
-(def- sh-collect-pairs-go ((arr any) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
-  (if (fx>= i n) acc
-    (let ((p (entry-pair (at arr i) 4000)))
-      (sh-collect-pairs-go arr (fx+ i 1) n (if (and p (fx<= (len (car p)) 4000)) (cons p acc) acc)))))
-
-;; Walk newest-first list rev keeping first occurrence per URL in O(n) via HAMT map up to cap entries.
-(def- sh-dedup-newest-go ((rev (list (pair str str))) (seen (map str bool)) (cnt i64) (cap i64)
-                          (kept (list (pair str str)))) -> (list (pair str str))
-  (if (or (null rev) (fx>= cnt cap))
-    kept
-    (let* ((p (car rev)) (u (car p)))
-      (if (has seen u)
-        (sh-dedup-newest-go (cdr rev) seen cnt cap kept)
-        (sh-dedup-newest-go (cdr rev) (put seen u t) (fx+ cnt 1) cap (cons p kept))))))
-
-;; Merge incoming (older) and existing (newer) JSON pair arrays with O(n) recency dedup capped at cap.
-(def- sh-merge-pair-vecs ((inc any) (ex any) (cap i64)) -> (list (pair str str))
-  (let* ((a1 (if (vecp inc) (sh-collect-pairs-go inc 0 (len inc) nil) nil))
-         (a2 (if (vecp ex) (sh-collect-pairs-go ex 0 (len ex) a1) a1)))
-    (sh-dedup-newest-go a2 (map) 0 cap nil)))
-
-;; Remove entry with matching URL from pair list, preserving order.
-(def- sh-remove-pair-go ((ps (list (pair str str))) (u str) (acc (list (pair str str)))) -> (list (pair str str))
-  (cond
-    ((null ps) (reverse acc))
-    ((lim/lim-se? (car (car ps)) u) (sh-remove-pair-go (cdr ps) u acc))
-    (t (sh-remove-pair-go (cdr ps) u (cons (car ps) acc)))))
-
-;; Return true iff pair list contains URL u.
-(def- sh-has-pair-url? ((ps (list (pair str str))) (u str)) -> bool
-  (cond
-    ((null ps) nil)
-    ((lim/lim-se? (car (car ps)) u) t)
-    (t (sh-has-pair-url? (cdr ps) u))))
-
-;; Serialize list of (url . title) pairs as compact JSON array into sb in O(n) time.
-(def- sh-pairs-json-go ((ps (list (pair str str))) (first bool) (sb !strbuf)) -> str
-  (if (null ps)
-    (strbuf-to-str (strbuf-push-byte! sb 93))
-    (let* ((p (car ps))
-           ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 (sh-card-json (car p) (cdr p)))))
-      (sh-pairs-json-go (cdr ps) nil sb2))))
-
-;; Serialize list of (url . title) pairs as JSON array string.
-(def- sh-pairs-json ((ps (list (pair str str)))) -> str
-  (sh-pairs-json-go ps t (strbuf-push-byte! (strbuf-new 256) 91)))
-
-;; Drop first k elements from pair list in O(k) time.
-(def- sh-drop-pairs ((ps (list (pair str str))) (k i64)) -> (list (pair str str))
-  (if (or (fx<= k 0) (null ps)) ps (sh-drop-pairs (cdr ps) (fx- k 1))))
-
-;; Count elements in pair list in O(n) time.
-(def- sh-count-pairs ((ps (list (pair str str))) (n i64)) -> i64
-  (if (null ps) n (sh-count-pairs (cdr ps) (fx+ n 1))))
-
-;; Halve oldest history entries until {"bookmarks":...,"history":...} fits within max-bytes (O(n) linear quota trim).
-(def- sh-fit-lib-quota ((bm-j str) (hist (list (pair str str))) (max-b i64))
-    -> (res/Result (pair str str) str)
-  (let* ((hj (sh-pairs-json hist))
-         (blob (cat "{\"bookmarks\":" bm-j ",\"history\":" hj "}")))
-    (cond
-      ((or (fx<= max-b 0) (fx<= (len blob) max-b)) (res/Ok (cons hj blob)))
-      ((null hist) (res/Err "ERR_QUOTA: 256 KiB ceiling exceeded"))
-      (t (let* ((hn (sh-count-pairs hist 0))
-                (drop-n (lim/lim-fxd (fx+ hn 1) 2)))
-           (sh-fit-lib-quota bm-j (sh-drop-pairs hist drop-n) max-b))))))
-
-;; Apply bookmark delta (remove or toggle) to deduplicated bookmark list.
-(def- sh-apply-bm-delta ((bms (list (pair str str))) (delta any) (cap i64)) -> (pair str (list (pair str str)))
-  (if (not (mapp delta))
-    (cons "saved" bms)
-    (let ((rem (get-or delta "remove" nil))
-          (tog (entry-pair (get-or delta "toggle" nil) 4000)))
-      (cond
-        ((and (stringp rem) (fx> (len rem) 0))
-         (cons "removed" (sh-remove-pair-go bms rem nil)))
-        ((null tog) (cons "saved" bms))
-        ((fx> (len (car tog)) 4000) (cons "too_long" bms))
-        ((sh-has-pair-url? bms (car tog)) (cons "removed" (sh-remove-pair-go bms (car tog) nil)))
-        ((fx>= (sh-count-pairs bms 0) cap) (cons "full" bms))
-        (t (cons "added" (reverse (cons tog (reverse bms)))))))))
-
-;; Absent state is an empty object. Invalid JSON and non-object roots fail closed.
-(def- read-library ((ptr any) (n i64)) -> any !ffi
-  (if (fx= n 0) (map)
-    (let ((r (json/parse (ffi-read-str ptr n)))) (if (and (car r) (mapp (cdr r))) (cdr r) nil))))
-
-;; Sanitize, merge, deduplicate, apply delta, cap (<= 256), and quota-trim bookmarks & history in Pure Alien.
-(def browser-media-library-apply-json ((st-ptr any) (st-len i64) (inc-ptr any) (inc-len i64)
-                                       (del-ptr any) (del-len i64) (max-entries i64) (max-blob i64)
-                                       (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (bad-input? st-ptr st-len 2097152) (bad-input? inc-ptr inc-len 2097152) (bad-input? del-ptr del-len 65536)
-         (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let* ((cap (clampi max-entries 1 256))
-              (st (read-library st-ptr st-len)) (inc (read-library inc-ptr inc-len)) (del (read-library del-ptr del-len)))
-         (if (or (null st) (null inc) (null del))
-           (write-out "{\"ok\":false,\"error\":\"ERR_BAD_JSON\"}" out-buf out-cap)
-           (let* ((bms0 (sh-merge-pair-vecs (get-or inc "bookmarks" nil) (get-or st "bookmarks" nil) cap))
-                  (hist0 (sh-merge-pair-vecs (get-or inc "history" nil) (get-or st "history" nil) cap))
-                  (bm-res (sh-apply-bm-delta bms0 del cap))
-                  (action (car bm-res))
-                  (bms1 (cdr bm-res))
-                  (ha (entry-pair (get-or del "histAdd" nil) 4000))
-                  (hist1 (if (and ha (fx<= (len (car ha)) 4000))
-                           (sh-dedup-newest-go (cons ha (reverse hist0)) (map) 0 cap nil) hist0))
-                  (bm-j (sh-pairs-json bms1)))
-             (match (sh-fit-lib-quota bm-j hist1 max-blob)
-               ((res/Err e) (err-out e out-buf out-cap))
-               ((res/Ok qr)
-                (let ((hj (car qr)) (blob (cdr qr)))
-                  (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"action\":" (json/quote-str action)) ",\"bookmarks\":") bm-j) ",\"history\":") hj) ",\"blob_json\":") (json/quote-str blob)) ",\"blob_bytes\":") (str (len blob))) "}")
-                             out-buf out-cap)))))))))))
-
-;; --- 4. Pure-Alien BM25 Omnibox Corpus Builder & Query Engine ---
+;; --- Pure-Alien BM25 Omnibox Corpus Builder & Query Engine ---
 
 ;; The next one-based id is also the global 1024-document budget. Invalid
 ;; entries consume neither an id nor a place in the ranking.
@@ -2645,142 +1919,7 @@
               (all (add-docs builtins 0 (len builtins) "bookmark" 2 (car r3) (cdr r3))))
          (write-out (omnibox-hits (reverse (cdr all)) q 8) out-buf out-cap))))))
 
-;; --- 5. Pure-Alien DevTools Frame Stats, Shield Banner & Report Formatter ---
-
-;; Format a non-negative or signed f64 rounded to 2 decimal places (e.g. "12.34").
-(def- sh-fmt-f64-2 ((x f64)) -> str
-  (let* ((neg (f64< x 0.0))
-         (ax (if neg (f64- 0.0 x) x)))
-    (if (or (not (f64= x x)) (f64> ax 1000000000000.0)) "0.00"
-      (let* ((c (f64->int (f64+ (f64* ax 100.0) 0.5)))
-             (wh (lim/lim-fxd c 100)) (fr (fx- c (fx* wh 100)))
-             (fstr (if (fx< fr 10) (cat "0" (str fr)) (str fr))))
-        (cat (cat (cat (if neg "-" "") (str wh)) ".") fstr)))))
-
-;; Read JSON number field as f64 with fallback.
-(def- sh-json-f64-or ((m any) (k str) (def-v f64)) -> f64
-  (let ((v (if (mapp m) (get-or m k nil) nil)))
-    (cond
-      ((f64p v) (if (f64= v v) v def-v))
-      ((fixnump v) (f64 v))
-      (t def-v))))
-
-;; Extract up to 120 numeric frame durations from JSON array into list of f64.
-(def- sh-collect-frames ((arr any) (i i64) (n i64) (acc (list f64))) -> (list f64)
-  (if (or (fx>= i n) (fx>= i 120))
-    (reverse acc)
-    (let ((v (at arr i)))
-      (cond
-        ((and (f64p v) (f64= v v)) (sh-collect-frames arr (fx+ i 1) n (cons v acc)))
-        ((fixnump v) (sh-collect-frames arr (fx+ i 1) n (cons (f64 v) acc)))
-        (t (sh-collect-frames arr (fx+ i 1) n acc))))))
-
-;; Sum f64 list and count elements in one tail-recursive pass.
-(def- sh-sum-f64 ((xs (list f64)) (s f64) (cnt i64)) -> (pair f64 i64)
-  (if (null xs) (cons s cnt) (sh-sum-f64 (cdr xs) (f64+ s (car xs)) (fx+ cnt 1))))
-
-;; Return k-th element of sorted f64 list (0-indexed), or 0.0 if out of range.
-(def- sh-nth-f64 ((xs (list f64)) (k i64)) -> f64
-  (cond ((null xs) 0.0) ((fx<= k 0) (car xs)) (t (sh-nth-f64 (cdr xs) (fx- k 1)))))
-
-;; Build JSON string for frame timing statistics (count, last_ms, avg_ms, p50_ms, max_ms).
-(def- sh-frames-stats-json ((frames-arr any) (last-ms f64)) -> str
-  (let ((xs (if (vecp frames-arr) (sh-collect-frames frames-arr 0 (len frames-arr) nil) nil)))
-    (if (null xs)
-      "{\"count\":0}"
-      (let* ((sc (sh-sum-f64 xs 0.0 0))
-             (cnt (cdr sc)) (avg (f64/ (car sc) (f64 cnt)))
-             (sorted (wire/sort-list xs (lambda ((a f64) (b f64)) (not (f64> a b)))))
-             (p50 (sh-nth-f64 sorted (lim/lim-fxd cnt 2)))
-             (mx (sh-nth-f64 sorted (fx- cnt 1))))
-        (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"count\":" (str cnt)) ",\"last_ms\":") (sh-fmt-f64-2 last-ms)) ",\"avg_ms\":") (sh-fmt-f64-2 avg)) ",\"p50_ms\":") (sh-fmt-f64-2 p50)) ",\"max_ms\":") (sh-fmt-f64-2 mx)) "}")))))
-
-;; Build JSON array of AlienOS Shield banner telemetry chips.
-(def- sh-shield-chips-json ((os any) (img-on bool) (js-on bool) (med-on bool)) -> str
-  (let* ((ver (json-str-or os "version" "18.0"))
-         (v2 (json-bool-or os "anet_v2_manifest" t))
-         (conf (json-bool-or os "aosd1_confined" t))
-         (l4 (json-int-or os "lean4_theorems" 850))
-         (sec (json-int-or os "security_assertions" 1729))
-         (opfs (json-bool-or os "alienfs_opfs" t))
-         (rai (json-bool-or os "reader_ai_lazy" t))
-         (wt (json-str-or os "wasm_tier" ""))
-         (tier-chip (if (or (lim/lim-se? wt "4-tier-lazy") (lim/lim-se? wt "3-tier-lazy"))
-                      (cat (cat (cat (cat (cat (cat "308.3 KiB Wasm32 (ImgDec:" (if img-on "64M" "idle")) " JS:") (if js-on "on" "idle")) " Media:") (if med-on "on" "idle")) ")")
-                      "Full Wasm32")))
-    (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "[" (json/quote-str (cat "AlienBrowser v" ver))) ",") (json/quote-str (if v2 "ANET-v2 (60 obj) + AOSN1 #3" "ANET-5 + AOSN1 #3"))) ",") (json/quote-str (if conf "AOSD1 Tab SUB Confined" "AOSD1 Unconfined"))) ",") (json/quote-str (cat (str l4) " Lean 4 Proofs"))) ",") (json/quote-str (cat (str sec) " Security Assertions"))) ",") (json/quote-str (if opfs "AlienFS OPFS A/B CRC32C" "ADML-v1 WAL"))) ",") (json/quote-str (if rai "Reader AI (Opt-In Lazy)" "Reader Mode"))) ",") (json/quote-str tier-chip)) "]")))
-
-;; Join console strings or AML findings, retaining an empty line for malformed entries.
-(def- console-lines ((v any) (i i64) (findings bool) (sb !strbuf)) -> str
-  (if (fx>= i (len v)) (strbuf-to-str sb)
-    (let* ((it (at v i))
-           (ln (cond ((not findings) (if (stringp it) it ""))
-                     ((mapp it) (cat (json-str-or it "code" "?") ": " (json-str-or it "detail" ""))) (t "")))
-           ((b !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 10) sb)))
-      (console-lines v (fx+ i 1) findings (strbuf-push-str! b ln)))))
-
-;; Both shell modes use the same DevTools JSON envelope.
-(def- report-json ((chips str) (cards str) (tier str) (ok bool) (con str) (stats str)) -> str
-  (cat "{\"ok\":true,\"chips\":" chips ",\"cards\":" cards ",\"tier_text\":" (json/quote-str tier)
-       ",\"tier_ok\":" (if ok "true" "false") ",\"console_text\":" (json/quote-str con) ",\"frames_host\":" stats "}"))
-
-;; Format a two-string JSON array shared by library entries and inspector cards.
-(def- sh-card-json ((k str) (v str)) -> str
-  (cat (cat (cat (cat "[" (json/quote-str k)) ",") (json/quote-str v)) "]"))
-
-;; Compute DevTools Shield chips, cards, tier status, console text, and frame stats in Pure Alien.
-(def browser-media-devtools-report-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx<= in-len 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr) (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let ((pr (json/parse (ffi-read-str in-ptr in-len))))
-         (if (or (not (car pr)) (not (mapp (cdr pr))))
-           (write-out "{\"ok\":false}" out-buf out-cap)
-           (let* ((obj (cdr pr))
-                  (kind (json-str-or obj "kind" "html"))
-                  (os (get-or obj "os" nil))
-                  (img-on (json-bool-or obj "imgdec_on" nil))
-                  (js-on (json-bool-or obj "js_on" nil))
-                  (med-on (json-bool-or obj "media_on" nil))
-                  (last-ms (sh-json-f64-or obj "last_frame_ms" 0.0))
-                  (chips (sh-shield-chips-json os img-on js-on med-on))
-                  (fstats (sh-frames-stats-json (get-or obj "frames" nil) last-ms))
-                  (last-str (cat (sh-fmt-f64-2 last-ms) " ms")))
-             (if (or (lim/lim-se? kind "html") (lim/lim-se? kind "pdf"))
-               (let* ((meta (get-or obj "meta" nil))
-                      (dt (if (mapp meta) (get-or meta "devtools" nil) nil))
-                      (sec (if (mapp dt) (get-or dt "security" nil) nil))
-                      (boxes (if (and (mapp meta) (has meta "boxes")) (str (json-int-or meta "boxes" 0)) "-"))
-                      (hits (if (and (mapp dt) (has dt "hit_targets")) (str (json-int-or dt "hit_targets" 0)) "-"))
-                      (sr (json-int-or meta "scripts_ran" 0)) (ss (json-int-or meta "scripts_skipped" 0))
-                      (ic (json-int-or meta "imgCount" 0)) (cc (json-int-or meta "controlCount" 0))
-                      (ch (json-int-or meta "content_h" 0))
-                      (logs (if (mapp meta) (get-or meta "console_logs" nil) nil))
-                      (con (if (and (vecp logs) (fx> (len logs) 0))
-                             (console-lines logs 0 nil (strbuf-new 128))
-                             "(no console output)"))
-                      (tier (if (lim/lim-se? kind "pdf") "Zero-Cap PDF"
-                              (cat "Tier " (if (and (mapp sec) (has sec "tier")) (str (json-int-or sec "tier" 0)) "-"))))
-                      (cards (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "[" (sh-card-json "boxes" boxes)) ",") (sh-card-json "hit targets" hits)) ",") (sh-card-json "scripts ran / skipped" (cat (cat (str sr) " / ") (str ss)))) ",") (sh-card-json "images / controls" (cat (cat (str ic) " / ") (str cc)))) ",") (sh-card-json "content height" (cat (str ch) "px"))) ",") (sh-card-json "last frame" last-str)) "]")))
-                 (write-out (report-json chips cards tier t con fstats) out-buf out-cap))
-               (let* ((rep (get-or obj "aml_rep" nil))
-                      (rok (json-bool-or rep "ok" nil))
-                      (rt (if (and (mapp rep) (has rep "risk_tier")) (str (json-int-or rep "risk_tier" 0)) "-"))
-                      (fds (if (mapp rep) (get-or rep "findings" nil) nil))
-                      (fn-cnt (if (vecp fds) (len fds) 0))
-                      (st-n (json-int-or obj "state_n" 0))
-                      (src-b (json-int-or obj "src_bytes" 0))
-                      (aml-b (json-int-or rep "aml_bytes" src-b))
-                      (amlb (if (and (mapp rep) (has rep "amlb_bytes")) (str (json-int-or rep "amlb_bytes" 0)) "-"))
-                      (con (if (fx> fn-cnt 0)
-                             (console-lines fds 0 t (strbuf-new 128))
-                             (json-str-or rep "error" "(no findings)")))
-                      (tier (if rok (cat "Tier " rt) "Blocked"))
-                      (cards (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "[" (sh-card-json "risk tier" rt)) ",") (sh-card-json "findings" (str fn-cnt))) ",") (sh-card-json "state n" (str st-n))) ",") (sh-card-json "AML bytes" (str aml-b))) ",") (sh-card-json "AMLB bytes" amlb)) ",") (sh-card-json "last frame" last-str)) "]")))
-                 (write-out (report-json chips cards tier rok con fstats) out-buf out-cap))))))))))
-
-;; --- 6. Pure-Alien Planar f32le WAV/FLAC PCM Decoder ---
+;; --- Pure-Alien Planar f32le WAV/FLAC PCM Decoder ---
 
 ;; Convert interleaved s16le PCM channel c (0..ch-1) into clamped [-1.0, 1.0] IEEE-754 f32le samples in sb.
 (def- sh-pcm-chan-f32-go ((pcm str) (c i64) (ch i64) (i i64) (frames i64) (sb !strbuf)) -> !strbuf
@@ -2810,372 +1949,6 @@
           (let* ((ch (car cp)) (pcm (cdr cp)) (n (len pcm)) (nfr (lim/lim-fxd n (fx* 2 ch))))
             (if (fx<= nfr 0) -1
               (write-out (sh-pcm-planar-f32-go pcm 0 ch nfr (strbuf-new (fx* n 2))) out-buf out-cap)))))))))
-
-;;; ============================================================================
-;;; Pure-Alien Shell Logic (Wave 3A Burn-Down):
-;;; URL normalization & security lock classifier, form-value parse_gen rekeyer,
-;;; and O(n) partial-HTML script stripper / text-plain wrapper / SVG sniffer.
-;;; ============================================================================
-
-;; Skip leading '/' characters from index i up to n.
-(def- sh-skip-slashes ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (fx= (lim/lim-b-at s i) 47)) (sh-skip-slashes s (fx+ i 1) n) i))
-
-;; True when b is an ASCII whitespace byte (space, tab, LF, VT, FF, CR).
-(def- sh-ws-byte? ((b i64)) -> bool
-  (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
-
-;; True when s contains '.' (46) or ':' (58) from i to n.
-(def- sh-has-dot-colon-go ((s str) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) nil)
-        ((or (fx= (lim/lim-b-at s i) 46) (fx= (lim/lim-b-at s i) 58)) t)
-        (t (sh-has-dot-colon-go s (fx+ i 1) n))))
-
-;; Return UTF-8 byte length of an ECMAScript whitespace character at s[i..n), or 0.
-(def- sh-es-ws-len ((s str) (i i64) (n i64)) -> i64
-  (if (fx>= i n) 0
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) 1)
-        ((and (fx= b 194) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 160)) 2)
-        ((fx<= (fx+ i 3) n)
-         (let ((b1 (lim/lim-b-at s (fx+ i 1))) (b2 (lim/lim-b-at s (fx+ i 2))))
-           (if (or (and (fx= b 225) (fx= b1 154) (fx= b2 128))
-                   (and (fx= b 226) (fx= b1 128)
-                        (or (and (fx>= b2 128) (fx<= b2 138)) (fx= b2 168) (fx= b2 169) (fx= b2 175)))
-                   (and (fx= b 226) (fx= b1 129) (fx= b2 159))
-                   (and (fx= b 227) (fx= b1 128) (fx= b2 128))
-                   (and (fx= b 239) (fx= b1 187) (fx= b2 191)))
-             3 0)))
-        (t 0)))))
-
-;; Skip leading ECMAScript whitespace from i up to n in O(n).
-(def- sh-es-trim-l ((s str) (i i64) (n i64)) -> i64
-  (let ((w (sh-es-ws-len s i n)))
-    (if (fx> w 0) (sh-es-trim-l s (fx+ i w) n) i)))
-
-;; Find byte offset right after the last non-ECMAScript-whitespace character in s[i..n) in O(n).
-(def- sh-es-trim-r-end ((s str) (i i64) (n i64) (last i64)) -> i64
-  (if (fx>= i n) last
-    (let ((w (sh-es-ws-len s i n)))
-      (if (fx> w 0)
-        (sh-es-trim-r-end s (fx+ i w) n last)
-        (sh-es-trim-r-end s (fx+ i 1) n (fx+ i 1))))))
-
-;; Trim leading and trailing ECMAScript whitespace (matching JS String.prototype.trim).
-(def- sh-es-trim ((s str)) -> str
-  (let* ((n (len s)) (lo (sh-es-trim-l s 0 n)) (hi (sh-es-trim-r-end s lo n lo)))
-    (sub s lo hi)))
-
-;; True when s[i..n) contains any ECMAScript whitespace character (matching JS /\s/).
-(def- sh-has-es-ws-go ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) nil)
-    ((fx> (sh-es-ws-len s i n) 0) t)
-    (t (sh-has-es-ws-go s (fx+ i 1) n))))
-
-;; Advance past consecutive ASCII digits starting at i; returns first non-digit index.
-(def- sh-scan-digits ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (sh-digit? (lim/lim-b-at s i))) (sh-scan-digits s (fx+ i 1) n) i))
-
-;; True when s matches host:port(/|$) where host has no ES whitespace, '/', or ':'.
-(def- sh-host-port-go ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n) nil
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((or (fx> (sh-es-ws-len s i n) 0) (fx= b 47)) nil)
-        ((fx= b 58)
-         (let ((d-end (sh-scan-digits s (fx+ i 1) n)))
-           (and (fx> i 0) (fx> d-end (fx+ i 1))
-                (or (fx= d-end n) (fx= (lim/lim-b-at s d-end) 47)))))
-        (t (sh-host-port-go s (fx+ i 1) n))))))
-
-;; True when s starts with RFC 3986 scheme `^[A-Za-z][A-Za-z0-9+.-]*:`.
-(def- sh-has-scheme-go ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n) nil
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((fx= b 58) (fx> i 0))
-        ((or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-             (and (fx> i 0) (or (sh-digit? b) (fx= b 43) (fx= b 45) (fx= b 46))))
-         (sh-has-scheme-go s (fx+ i 1) n))
-        (t nil)))))
-
-;; Normalize trimmed omnibox input into a canonical URL or DuckDuckGo Lite search URL.
-(def- sh-normalize-url-trimmed ((s str)) -> str
-  (let ((n (len s)))
-    (cond
-      ((fx= n 0) "")
-      ((sh-starts-ci? s "aml:" 0)
-       (cat "aml://" (sh-lower (sub s (sh-skip-slashes s 4 n) n))))
-      ((and (not (sh-host-port-go s 0 n)) (sh-has-scheme-go s 0 n)) s)
-      ((or (sh-has-es-ws-go s 0 n) (and (not (sh-has-dot-colon-go s 0 n)) (not (lim/lim-se? s "localhost"))))
-       (cat "https://lite.duckduckgo.com/lite/?q=" (sh-uri-encode s)))
-      (t (cat "https://" (sub s (sh-skip-slashes s 0 n) n))))))
-
-;; Strip leading "http://" or "https://" prefix for compact tab display titles.
-(def- sh-strip-http-prefix ((u str)) -> str
-  (cond
-    ((and (fx>= (len u) 8) (lim/lim-se? (sub u 0 8) "https://")) (sub u 8 (len u)))
-    ((and (fx>= (len u) 7) (lim/lim-se? (sub u 0 7) "http://")) (sub u 7 (len u)))
-    (t u)))
-
-;; Classify chrome lock state and tooltip for (url, via) matching setUrlBar policy.
-(def- sh-lock-state-title ((url str) (via str)) -> (pair str str)
-  (let* ((proxied (and (fx>= (len via) 6) (lim/lim-se? (sub via 0 6) "proxy:")))
-         (vhttps (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "https:")
-                      (or (lim/lim-se? via "direct") (lim/lim-se? via "wikipedia-rest"))))
-         (pend (or (lim/lim-se? via "") (lim/lim-se? via "loading") (lim/lim-se? via "error") (lim/lim-se? via "blocked")))
-         (is-loc (or (and (fx>= (len url) 4) (lim/lim-se? (sub url 0 4) "aml:"))
-                     (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "about:"))
-                     (lim/lim-se? via "local-pdf")))
-         (st (cond (is-loc "local") (proxied "proxied") (vhttps "secure") (pend "local") (t "insecure")))
-         (tip (cond
-                ((lim/lim-se? st "proxied") "Loaded via public CORS proxy (third-party relay, not end-to-end verified)")
-                ((lim/lim-se? st "secure") "Secure connection")
-                ((lim/lim-se? st "insecure") "Not secure")
-                ((lim/lim-se? via "loading") "Loading...")
-                ((lim/lim-se? via "error") "Page could not be loaded")
-                ((lim/lim-se? via "blocked") "Blocked by URL policy")
-                ((lim/lim-se? via "local-pdf") "Local Zero-Cap PDF")
-                (t "Built-in page"))))
-    (cons st tip)))
-
-;; Classify URL normalization, chrome lock badge, tab title, and built-in history status in Pure Alien.
-(def browser-media-url-bar-json ((url-ptr any) (url-len i64) (via-ptr any) (via-len i64)
-                                 (tit-ptr any) (tit-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (bad-input? url-ptr url-len 65536) (bad-input? via-ptr via-len 256)
-         (bad-input? tit-ptr tit-len 4096) (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let* ((url (read-opt url-ptr url-len)) (ts (sh-es-trim url)))
-         (if (and (sh-starts-ci? ts "aml:" 0) (fx< (bytes-find-non-ascii ts 4) (len ts)))
-           -1
-           (let* ((via (read-opt via-ptr via-len)) (tit (read-opt tit-ptr tit-len))
-                  (norm (sh-normalize-url-trimmed ts))
-                  (lt (sh-lock-state-title url via))
-                  (tt0 (if (fx> (len tit) 0) tit (sh-strip-http-prefix url)))
-                  (tt (if (fx> (len tt0) 0) tt0 "New Tab"))
-                  (bh (or (lim/lim-se? url "") (lim/lim-se? url "about:home") (lim/lim-se? url "aml://home")
-                          (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "aml://"))
-                          (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "about:")))))
-             (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"normalized\":" (json/quote-str norm)) ",\"lock_state\":") (json/quote-str (car lt))) ",\"lock_title\":") (json/quote-str (cdr lt))) ",\"tab_title\":") (json/quote-str tt)) ",\"is_builtin_history\":") (if bh "true" "false")) "}")
-                        out-buf out-cap))))))))
-
-;; Match strict form control key `(n:|__details:n:)<digits>:<digits>` and rekey to parse-gen, or "".
-(def- sh-rekey-ctl-key ((k str) (gen-s str)) -> str
-  (let* ((n (len k))
-         (pre-len (cond
-                    ((and (fx>= n 2) (lim/lim-se? (sub k 0 2) "n:")) 2)
-                    ((and (fx>= n 12) (lim/lim-se? (sub k 0 12) "__details:n:")) 12)
-                    (t 0))))
-    (if (fx= pre-len 0) ""
-      (let ((d1 (sh-scan-digits k pre-len n)))
-        (if (or (fx= d1 pre-len) (fx>= d1 n) (not (fx= (lim/lim-b-at k d1) 58))) ""
-          (let ((d2 (sh-scan-digits k (fx+ d1 1) n)))
-            (if (or (fx= d2 (fx+ d1 1)) (not (fx= d2 n))) ""
-              (cat (cat (cat (sub k 0 pre-len) gen-s) ":") (sub k (fx+ d1 1) n)))))))))
-
-;; Skip RFC 8259 JSON whitespace bytes (space, tab, LF, CR) in O(n).
-(def- sh-json-skip-ws ((s str) (i i64) (n i64)) -> i64
-  (if (fx>= i n) i
-    (let ((b (lim/lim-b-at s i)))
-      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-        (sh-json-skip-ws s (fx+ i 1) n) i))))
-
-;; Scan a JSON string literal starting at i (after opening '"'), returning index after closing '"' or -1.
-(def- sh-json-scan-str-go ((s str) (i i64) (n i64)) -> i64
-  (if (fx>= i n) -1
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((fx= b 34) (fx+ i 1))
-        ((fx= b 92) (if (fx< (fx+ i 1) n) (sh-json-scan-str-go s (fx+ i 2) n) -1))
-        (t (sh-json-scan-str-go s (fx+ i 1) n))))))
-
-;; Scan balanced nested JSON array/object starting after opening '[' or '{' at depth >= 1; returns end index or -1.
-(def- sh-json-scan-nest ((s str) (i i64) (n i64) (depth i64)) -> i64
-  (cond
-    ((fx= depth 0) i)
-    ((fx>= i n) -1)
-    (t
-     (let ((b (lim/lim-b-at s i)))
-       (cond
-         ((fx= b 34)
-          (let ((ne (sh-json-scan-str-go s (fx+ i 1) n)))
-            (if (fx< ne 0) -1 (sh-json-scan-nest s ne n depth))))
-         ((or (fx= b 123) (fx= b 91)) (sh-json-scan-nest s (fx+ i 1) n (fx+ depth 1)))
-         ((or (fx= b 125) (fx= b 93)) (sh-json-scan-nest s (fx+ i 1) n (fx- depth 1)))
-         (t (sh-json-scan-nest s (fx+ i 1) n depth)))))))
-
-;; Scan scalar JSON token (number, true, false, null) up to delimiter in O(len).
-(def- sh-json-scan-atom ((s str) (i i64) (n i64)) -> i64
-  (if (fx>= i n) i
-    (let ((b (lim/lim-b-at s i)))
-      (if (or (fx= b 44) (fx= b 125) (fx= b 93) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-        i (sh-json-scan-atom s (fx+ i 1) n)))))
-
-;; Scan one JSON value starting at i, returning end index or -1.
-(def- sh-json-scan-val ((s str) (i i64) (n i64)) -> i64
-  (if (fx>= i n) -1
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((fx= b 34) (sh-json-scan-str-go s (fx+ i 1) n))
-        ((or (fx= b 123) (fx= b 91)) (sh-json-scan-nest s (fx+ i 1) n 1))
-        (t (let ((e (sh-json-scan-atom s i n))) (if (fx> e i) e -1)))))))
-
-;; Scan a JSON object in a single O(n) pass preserving JS insertion order and last-wins collision semantics.
-(def- sh-rekey-scan-obj ((s str) (i i64) (n i64) (gen-s str) (first bool)
-                         (vals (map str str)) (order (list str))) -> (pair bool (pair (map str str) (list str)))
-  (let ((p (sh-json-skip-ws s i n)))
-    (cond
-      ((fx>= p n) (cons nil (cons vals order)))
-      ((fx= (lim/lim-b-at s p) 125) (cons (fx= (sh-json-skip-ws s (fx+ p 1) n) n) (cons vals order)))
-      (t
-       (let ((kp
-               (cond
-                 (first p)
-                 ((fx= (lim/lim-b-at s p) 44) (sh-json-skip-ws s (fx+ p 1) n))
-                 (t n))))
-         (if (or (fx>= kp n) (not (fx= (lim/lim-b-at s kp) 34)))
-           (cons nil (cons vals order))
-           (let ((ke (sh-json-scan-str-go s (fx+ kp 1) n)))
-             (if (fx< ke 0)
-               (cons nil (cons vals order))
-               (let ((kpr (json/parse-range s kp ke)))
-                 (if (or (not (car kpr)) (not (stringp (cdr kpr))))
-                   (cons nil (cons vals order))
-                   (let ((cp (sh-json-skip-ws s ke n)))
-                     (if (or (fx>= cp n) (not (fx= (lim/lim-b-at s cp) 58)))
-                       (cons nil (cons vals order))
-                       (let* ((vp (sh-json-skip-ws s (fx+ cp 1) n))
-                              (ve (sh-json-scan-val s vp n)))
-                         (if (or (fx< ve 0) (not (car (json/parse-range s vp ve))))
-                           (cons nil (cons vals order))
-                           (let ((nk (sh-rekey-ctl-key (cdr kpr) gen-s)))
-                             (if (fx= (len nk) 0)
-                               (sh-rekey-scan-obj s ve n gen-s nil vals order)
-                               (sh-rekey-scan-obj s ve n gen-s nil
-                                                  (put vals nk (sub s vp ve))
-                                                  (if (has vals nk) order (cons nk order)))))))))))))))))))
-
-;; Emit deduplicated rekeyed form values in exact original insertion order in O(n).
-(def- sh-rekey-emit-order ((ks (list str)) (vals (map str str)) (first bool) (sb !strbuf)) -> str
-  (if (null ks)
-    (strbuf-to-str (strbuf-push-byte! sb 125))
-    (let* ((k (car ks))
-           ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 (json/quote-str k)))
-           ((sb3 !strbuf) (strbuf-push-byte! sb2 58))
-           ((sb4 !strbuf) (strbuf-push-str! sb3 (map-get-or vals k "null"))))
-      (sh-rekey-emit-order (cdr ks) vals nil sb4))))
-
-;; Re-key saved non-password HTML form values (`n:` / `__details:n:`) in strict O(n), failing closed (-1) on invalid JSON.
-(def browser-media-form-rekey-json ((vals-ptr any) (vals-len i64) (parse-gen i64)
-                                    (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (bad-input? vals-ptr vals-len 524288) (fx< out-cap 0)) -1)
-    ((or (fx< parse-gen 0) (fx= vals-len 0)) (write-out "{}" out-buf out-cap))
-    (t
-     (with-arena
-       (let* ((s (ffi-read-str vals-ptr vals-len))
-              (p0 (sh-json-skip-ws s 0 vals-len)))
-         (if (or (fx>= p0 vals-len) (not (fx= (lim/lim-b-at s p0) 123)))
-           -1
-           (let ((res (sh-rekey-scan-obj s (fx+ p0 1) vals-len (str parse-gen) t (map) nil)))
-             (if (not (car res))
-               -1
-               (let* ((pair (cdr res))
-                      (out (sh-rekey-emit-order (reverse (cdr pair)) (car pair) t
-                                                (strbuf-push-byte! (strbuf-new 64) 123))))
-                 (write-out out out-buf out-cap))))))))))
-
-;; Skip ASCII HTML whitespace bytes from i up to n in O(n).
-(def- sh-skip-html-ws ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (sh-ws-byte? (lim/lim-b-at s i))) (sh-skip-html-ws s (fx+ i 1) n) i))
-
-;; Find end of `</script[ \t\n\v\f\r]*>` at or after start in strict O(n), or n if unclosed.
-(def- sh-find-script-close ((s str) (pos i64) (n i64)) -> i64
-  (let ((c (sh-find-ci s "</script" pos)))
-    (if (fx< c 0) n
-      (let ((ws (sh-skip-html-ws s (fx+ c 8) n)))
-        (if (and (fx< ws n) (fx= (lim/lim-b-at s ws) 62))
-          (fx+ ws 1)
-          (sh-find-script-close s (fx+ c 8) n))))))
-
-;; Strip `<script\b[^>]*>...</script>` (and unclosed trailing `<script...>`) blocks in strict O(n).
-(def- sh-strip-scripts-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((p (sh-find-ci s "<script" i)))
-      (if (fx< p 0)
-        (strbuf-to-str (strbuf-push-str! sb (sub s i n)))
-        (let* ((after (fx+ p 7))
-               (wb (or (fx>= after n) (not (sh-word-byte? (lim/lim-b-at s after))))))
-          (if (not wb)
-            (sh-strip-scripts-go s after n (strbuf-push-str! sb (sub s i after)))
-            (let ((gt (bytes-find-byte-in s after n 62)))
-              (if (fx< gt 0)
-                (strbuf-to-str (strbuf-push-str! sb (sub s i n)))
-                (let ((nxt (sh-find-script-close s (fx+ gt 1) n)))
-                  (sh-strip-scripts-go s nxt n (strbuf-push-str! sb (sub s i p))))))))))))
-
-;; Return byte offset covering up to `units` UTF-16 code units from s[i..n) (matching JS .slice(0, units)).
-(def- sh-utf16-byte-lim ((s str) (i i64) (n i64) (units i64)) -> i64
-  (if (or (fx>= i n) (fx<= units 0)) i
-    (let ((b (lim/lim-b-at s i)))
-      (cond
-        ((fx< b 128) (sh-utf16-byte-lim s (fx+ i 1) n (fx- units 1)))
-        ((fx>= b 240) (sh-utf16-byte-lim s (if (fx<= (fx+ i 4) n) (fx+ i 4) n) n (fx- units 2)))
-        ((fx>= b 224) (sh-utf16-byte-lim s (if (fx<= (fx+ i 3) n) (fx+ i 3) n) n (fx- units 1)))
-        ((fx>= b 192) (sh-utf16-byte-lim s (if (fx<= (fx+ i 2) n) (fx+ i 2) n) n (fx- units 1)))
-        (t (sh-utf16-byte-lim s (fx+ i 1) n (fx- units 1)))))))
-
-;; Skip all consecutive leading UTF-8 BOMs (EF BB BF) from i up to n.
-(def- sh-skip-boms ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx<= (fx+ i 3) n) (fx= (lim/lim-b-at s i) 239) (fx= (lim/lim-b-at s (fx+ i 1)) 187) (fx= (lim/lim-b-at s (fx+ i 2)) 191))
-    (sh-skip-boms s (fx+ i 3) n) i))
-
-;; Skip leading whitespace and `<!-- ... -->` comments from i up to n in O(n).
-(def- sh-skip-xml-prolog ((s str) (i i64) (n i64)) -> i64
-  (let ((j (sh-skip-html-ws s i n)))
-    (if (and (fx<= (fx+ j 4) n) (lim/lim-se? (sub s j (fx+ j 4)) "<!--"))
-      (let ((ce (string-find s "-->" (fx+ j 4))))
-        (if (or (fx< ce 0) (fx>= (fx+ ce 3) n)) n (sh-skip-xml-prolog s (fx+ ce 3) n)))
-      j)))
-
-;; Detect SVG content from MIME type or leading UTF-8 BOM/comment-stripped XML/SVG magic.
-(def- sh-is-svg? ((raw str) (typ str)) -> bool
-  (if (fx>= (sh-find-ci typ "svg" 0) 0) t
-    (let* ((n (if (fx> (len raw) 4096) 4096 (len raw)))
-           (st0 (sh-skip-boms raw 0 n))
-           (st (sh-skip-xml-prolog raw st0 n)))
-      (or (and (fx<= (fx+ st 5) n) (sh-starts-ci? raw "<?xml" st)
-               (or (fx= (fx+ st 5) n) (not (sh-word-byte? (lim/lim-b-at raw (fx+ st 5))))))
-          (and (fx<= (fx+ st 4) n) (sh-starts-ci? raw "<svg" st)
-               (or (fx= (fx+ st 4) n) (not (sh-word-byte? (lim/lim-b-at raw (fx+ st 4))))))))))
-
-;; Prepare streamed HTML/plain-text or sniff SVG bytes in Pure Alien (mode: 0=strip-scripts, 1=wrap-plain, 2=svg-sniff).
-(def browser-media-stream-prep ((raw-ptr any) (raw-len i64) (typ-ptr any) (typ-len i64)
-                                (mode i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (bad-input? raw-ptr raw-len (max-media-bytes)) (bad-input? typ-ptr typ-len 512) (fx< out-cap 0)) -1)
-    (t
-     (with-arena
-       (let ((raw (read-opt raw-ptr raw-len)) (typ (read-opt typ-ptr typ-len)))
-         (cond
-           ((fx= mode 0) (write-out (sh-strip-scripts-go raw 0 raw-len (strbuf-new raw-len)) out-buf out-cap))
-           ((fx= mode 1)
-            (let ((head-lim (sh-utf16-byte-lim raw 0 raw-len 2048)))
-              (if (and (sh-starts-ci? typ "text/plain" 0)
-                       (fx< (sh-find-ci-lim raw "<html" 0 head-lim) 0)
-                       (fx< (sh-find-ci-lim raw "<body" 0 head-lim) 0)
-                       (fx< (sh-find-ci-lim raw "<p" 0 head-lim) 0)
-                       (fx< (sh-find-ci-lim raw "<div" 0 head-lim) 0))
-                (write-out (cat (cat "<!doctype html><html><body><pre>" (sh-esc-html raw)) "</pre></body></html>") out-buf out-cap)
-                (write-out raw out-buf out-cap))))
-           ((fx= mode 2) (write-out (if (sh-is-svg? raw typ) "1" "0") out-buf out-cap))
-           (t -1)))))))
 
 ;; Apply deterministic AOSOPFS1 test fault mutation (mode: 1=truncate, 2=flip-crc, 3=flip-payload, 0=none).
 (def browser-media-opfs-fault-frame ((frame-ptr any) (frame-len i64) (mode i64)
@@ -3209,32 +1982,12 @@
                           (json/quote-str ep) "}")))
                   (t "{\"ok\":false}"))))
          (write-out out out-buf out-cap))))))
-
-(export-c "browser_media_error_page" browser-media-error-page
-  ((url-ptr c-ptr) (url-len i64) (head-ptr c-ptr) (head-len i64)
-   (det-ptr c-ptr) (det-len i64) (code-ptr c-ptr) (code-len i64)
-   (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-(export-c "browser_media_plan_fetch_json" browser-media-plan-fetch-json
-  ((url-ptr c-ptr) (url-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-(export-c "browser_media_library_apply_json" browser-media-library-apply-json
-  ((st-ptr c-ptr) (st-len i64) (inc-ptr c-ptr) (inc-len i64)
-   (del-ptr c-ptr) (del-len i64) (max-entries i64) (max-blob i64)
-   (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_omnibox_host_json" browser-media-omnibox-host-json
   ((st-ptr c-ptr) (st-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_omnibox_query_json" browser-media-omnibox-query-json
   ((st-ptr c-ptr) (st-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-(export-c "browser_media_devtools_report_json" browser-media-devtools-report-json
-  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_decode_audio_f32_planar" browser-media-decode-audio-f32-planar
   ((raw-ptr c-ptr) (raw-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-(export-c "browser_media_url_bar_json" browser-media-url-bar-json
-  ((url-ptr c-ptr) (url-len i64) (via-ptr c-ptr) (via-len i64)
-   (tit-ptr c-ptr) (tit-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-(export-c "browser_media_form_rekey_json" browser-media-form-rekey-json
-  ((vals-ptr c-ptr) (vals-len i64) (parse-gen i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-(export-c "browser_media_stream_prep" browser-media-stream-prep
-  ((raw-ptr c-ptr) (raw-len i64) (typ-ptr c-ptr) (typ-len i64) (mode i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_jina_compile" browser-media-jina-compile
   ((raw-ptr c-ptr) (raw-len i64) (url-ptr c-ptr) (url-len i64) (dark i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 (export-c "browser_media_filter_csp_urls_json" browser-media-filter-csp-urls-json

@@ -1,0 +1,25 @@
+;;; Cold shell-logic Wasm32 module, loaded beside `alien_browser_web.wasm` before the first navigation.
+;;; Exports `browser_shell_*` below plus the shared `browser_media_*` entrypoints of browser_shell_core.
+;;; Zero Wasm imports, no page state: every call is a pure function of its input.
+;;; Build: build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call \
+;;;          --lib-dir lib --file examples/alien_browser/browser_wasm_shell.aln --out-obj alien_browser_shell.wasm
+
+(import json :as json)
+(import browser_shell_core :only (bad-input? read-opt write-out))
+(import browser_shell_ui :as ui)
+
+;; Run operation `op` on a JSON object and write its JSON reply, or -1 for malformed requests.
+(def- browser-shell-call-json ((op-ptr any) (op-len i64) (in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (bad-input? op-ptr op-len 32) (bad-input? in-ptr in-len 4194304) (fx< out-cap 0)) -1
+    (with-arena
+      (let ((req (json/parse (read-opt in-ptr in-len))))
+        (if (not (and (car req) (mapp (cdr req)))) -1
+          (write-out (ui/dispatch (read-opt op-ptr op-len) (cdr req)) out-buf out-cap))))))
+
+;; Return 1 when a Wasm binary declares one memory of at most `max-pages` pages, else 0.
+(def- browser-shell-wasm-ceiling ((ptr any) (n i64) (max-pages i64) (no-eh i64)) -> i64 !ffi
+  (if (bad-input? ptr n 16777216) 0 (with-arena (if (ui/wasm-ceiling-ok? (read-opt ptr n) max-pages (not (fx= no-eh 0))) 1 0))))
+
+(export-c "browser_shell_call_json" browser-shell-call-json
+  ((op-ptr c-ptr) (op-len i64) (in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_shell_wasm_ceiling" browser-shell-wasm-ceiling ((ptr c-ptr) (n i64) (max-pages i64) (no-eh i64)) -> i64)

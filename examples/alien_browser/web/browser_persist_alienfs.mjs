@@ -1,7 +1,7 @@
 // examples/alien_browser/web/browser_persist_alienfs.mjs -- Lazy AlienFS AOSOPFS1 A/B Persistence Bridge
 // Castagnoli CRC-32C, AOSOPFS1 framing, A/B selection, and fault mutation run in alien_browser_media.wasm.
 
-import { requireMedia } from "./browser_wasm_host.mjs?v=18.2";
+import { requireMedia } from "./browser_wasm_host.mjs?v=18.3";
 export const ACC_MAX_ID = 4503599627370495, OPFS_HDR_LEN = 28, OPFS_CRC_LEN = 4, OPFS_OVERHEAD = 32, MAX_ORIGIN_BYTES = 262144;
 const NAME_RE = /^[A-Za-z0-9._-]+$/, EMPTY_U8 = new Uint8Array(0);
 const FAULT_MODES = { truncate: 1n, "flip-crc": 2n, "flip-payload": 3n };
