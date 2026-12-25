@@ -42,10 +42,11 @@
         out
         (let* ((cw (fxshr (fx+ w 1) 1)) (ha (not (fx= (fxshr wh 30) 0)))
                (o (fx* (fxshr y 1) uv-st))
+               (cw2 (fxshl cw 1))
                ((s1 !u8-vec) (u8-vec-copy (u8-vec-copy scr 0 u-pl o cw) cw u-pl o cw))
-               ((u1 !u8-vec) (u8-vec-interleave uvp 0 s1 0 cw 2 cw))
-               ((s2 !u8-vec) (u8-vec-copy (u8-vec-copy s1 0 v-pl o cw) cw v-pl o cw))
-               ((u2 !u8-vec) (u8-vec-interleave u1 w s2 0 cw 2 cw))
+               ((s2 !u8-vec) (u8-vec-copy (u8-vec-copy s1 cw2 v-pl o cw) (fx+ cw2 cw) v-pl o cw))
+               ((u1 !u8-vec) (u8-vec-interleave uvp 0 s2 0 cw 2 cw))
+               ((u2 !u8-vec) (u8-vec-interleave u1 w s2 cw2 cw 2 cw))
                ((o1 !u8-vec) (emit-r5-row! out 9 y-pl u2 alpha w y-st y ha))
                (y1 (fx+ y 1))
                ((o2 !u8-vec) (if (fx< y1 h) (emit-r5-row! o1 9 y-pl u2 alpha w y-st y1 ha) o1)))
@@ -67,7 +68,7 @@
           (if fancy
             (vp8-fancy-r5-rows! y-pl u-pl v-pl alpha wh y-st uv-st 0 (u8-vec-make (fxshl cw 2) 0) o0)
             (vp8-nearest-r5-rows! y-pl u-pl v-pl alpha wh y-st uv-st 0
-                                  (u8-vec-make (fxshl cw 1) 0) (u8-vec-make (fx+ (fxshl w 1) 2) 0) o0))))))
+                                  (u8-vec-make (fxshl cw 2) 0) (u8-vec-make (fx+ (fxshl w 1) 2) 0) o0))))))
 
   ;; Converts YUV420 planes to packed RGBA8 using libwebp 1.6.0 fancy upsampling (0-diff vs portable C).
   ;; Pass an empty u8-vec for alpha when opaque (A = 255), or a w*h u8-vec to merge ALPH.

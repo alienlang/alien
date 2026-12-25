@@ -2,6 +2,7 @@
 ;;; unit, conformance, state-transition mutant, and 12-kernel 4-backend ADSP IR audit test suite
 ;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3 and 8). Returns 0 on pass, else 1-based failing group.
 (import result :as res)
+(import crypto :as cr)
 (import ml.math_pure :as mp)
 (import audio_rt.opus_toc :as toc)
 (import audio_rt.opus_rc :as rc)
@@ -800,6 +801,95 @@
        ;; Negative operand truncating division matches C `silk_DIV32_varQ(-1000, 3, 10) = -341334`.
        (fx= (sx/silk-div32-varq-exact -1000 3 10) -341334)))
 
+;; Check signaling NaN payloads `p..15` all map to 0 in `silk-round-err-i`.
+(def- check-snan-err-i ((p i64)) -> bool
+  (if (fx> p 15) t
+    (and (fx= (senc/silk-round-err-i (bits->f64 (u64+ 9218868437227405312 p))) 0)
+         (fx= (senc/silk-round-err-i (bits->f64 (u64+ (u64-or (u64-shl 1 63) 9218868437227405312) p))) 0)
+         (check-snan-err-i (fx+ p 1)))))
+
+;; Verify `senc/silk-round-err-i` exact rounding, signed saturation, +/-Inf, and quiet/signaling NaN handling.
+(def- check-silk-round-err-i-edges () -> bool
+  (let ((pinf (bits->f64 9218868437227405312))
+        (ninf (bits->f64 (u64-or (u64-shl 1 63) 9218868437227405312)))
+        (qnan (bits->f64 9221120237041090560))
+        (nz (bits->f64 (u64-shl 1 63))))
+    (and (fx= (senc/silk-round-err-i 0.0) 0)
+         (fx= (senc/silk-round-err-i nz) 0)
+         (fx= (senc/silk-round-err-i 0.4999999999999999) 0)
+         (fx= (senc/silk-round-err-i -0.4999999999999999) 0)
+         (fx= (senc/silk-round-err-i 0.49999999999999994) 1)
+         (fx= (senc/silk-round-err-i -0.49999999999999994) -1)
+         (fx= (senc/silk-round-err-i 0.5) 1)
+         (fx= (senc/silk-round-err-i -0.5) -1)
+         (fx= (senc/silk-round-err-i 1.0) 1)
+         (fx= (senc/silk-round-err-i -1.0) -1)
+         (fx= (senc/silk-round-err-i 1.5) 2)
+         (fx= (senc/silk-round-err-i -1.5) -2)
+         (fx= (senc/silk-round-err-i -100.0) -100)
+         (fx= (senc/silk-round-err-i 2147483646.5) 2147483647)
+         (fx= (senc/silk-round-err-i 2147483647.0) 2147483647)
+         (fx= (senc/silk-round-err-i 2147483647.5) 2147483647)
+         (fx= (senc/silk-round-err-i -2147483647.5) -2147483648)
+         (fx= (senc/silk-round-err-i -2147483648.0) -2147483648)
+         (fx= (senc/silk-round-err-i pinf) 2147483647)
+         (fx= (senc/silk-round-err-i ninf) -2147483648)
+         (fx= (senc/silk-round-err-i qnan) 0)
+         (check-snan-err-i 1))))
+
+;; Fill 960-sample 440 Hz sine wave at `amp` for pinned SILK digest checks.
+(def- fill-sine-440 ((v !f64-vec) (i i64) (n i64) (amp f64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-sine-440 (f64-vec-set v i (f64* amp (mp/sin (f64* (f64 i) 0.05759586531581287)))) (fx+ i 1) n amp)))
+
+;; Check 3 consecutive `silk-encode-frame` outputs match pinned SHA-256 `want`.
+(def- check-silk-digest ((fs i64) (pcm f64-vec) (br i64) (want str)) -> bool
+  (bind (b1 st1) (senc/silk-encode-frame (senc/silk-enc-new 1 fs) pcm 20 br)
+    (bind (b2 st2) (senc/silk-encode-frame st1 pcm 20 br)
+      (bind (b3 _st3) (senc/silk-encode-frame st2 pcm 20 br)
+        (equal (cr/sha256-hex (cat b1 (cat b2 b3))) want)))))
+
+;; Check 2 consecutive `opus-encode-packet` outputs for `ch` channels match pinned SHA-256 `want`.
+(def- check-opus-digest ((ch i64) (mode toc/OpusMode) (bw toc/OpusBw) (br i64) (pcm f64-vec) (want str)) -> bool
+  (match (opus/opus-encoder-new ch mode bw br)
+    ((res/Err _) nil)
+    ((res/Ok e0)
+     (match (opus/opus-encode-packet e0 pcm 960)
+       ((res/Err _) nil)
+       ((res/Ok p1)
+        (match (opus/opus-encode-packet (opus/opusencodedpacket-encoder p1) pcm 960)
+          ((res/Err _) nil)
+          ((res/Ok p2)
+           (equal (cr/sha256-hex (cat (opus/opusencodedpacket-bytes p1) (opus/opusencodedpacket-bytes p2))) want))))))))
+
+;; Verify pinned bit-exact SILK & Opus WB/NB/Hybrid packet SHA-256 digests match reference encoder.
+(def- check-silk-packet-hashes () -> bool
+  (let ((p0 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.0))
+        (p01 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.01))
+        (pm01 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 -0.01))
+        (p25 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.25))
+        (p50 (fill-const-f64 (f64-vec-make 960 0.0) 0 960 0.5))
+        (psin (fill-sine-440 (f64-vec-make 960 0.0) 0 960 0.45))
+        (gp1 (gen-pcm 960 1 0 (f64-vec-make 960 0.0)))
+        (gp2 (gen-pcm 960 2 0 (f64-vec-make 1920 0.0))))
+    (and (check-silk-digest 16 p0 32 "9bf1cf568339ba9ddc4251ed852aed1ce1ee8e720c03ffadc37dacfafbbc5a37")
+         (check-silk-digest 16 p01 32 "f6081255d30623e5f3084ec9c11f34db91ce89ca23ddafdef26eb85736958a4f")
+         (check-silk-digest 16 pm01 32 "cb474dbaa58ec4948818808eadb2b61859539fb140a03ff138bee3c3d4f39691")
+         (check-silk-digest 16 p25 32 "abe99e765ac04d02c20084686b62e9c840b73ac11042c07ab006b1e2e4384d9e")
+         (check-silk-digest 16 p50 32 "7699d6aec32e7d4143b0a3e89cbe7a8902217f5e8e2a19b6a94638af45407185")
+         (check-silk-digest 16 psin 32 "d3dbb65d0d84060fcea69964fb0bd54cc4a756750b39f79122e553f3aa55d28f")
+         (check-silk-digest 8 psin 16 "58fdef5b6ff50a9491107422fe71cb223f279592cce4da5463f3f04d7e70c5e6")
+         (check-opus-digest 1 (toc/ModeSilk) (toc/BwWb) 24000 psin
+                            "5e063168dc5d5c0068e475d7f01f74d3a68c02a804a586277e7dbb319ce19cf7")
+         (check-opus-digest 1 (toc/ModeSilk) (toc/BwNb) 16000 psin
+                            "55a6819307a9d96ef7a3a6e7f7b23361aebba290996edfcb3619e2437976daeb")
+         (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 psin
+                            "bb05b01e035848c4cd98df2db6415192c9efab8910a65df71eaeeed91822cc89")
+         (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 gp1
+                            "b1869595be0d3c5fb57dd690a0629973f5b7477ef781aa974604d5b41288a238")
+         (check-opus-digest 2 (toc/ModeHybrid) (toc/BwFb) 64000 gp2
+                            "e00a75730473288640eb0257e54faf2074b226d09386ae8ab83309a5193399e1"))))
+
 ;; Verify range-coder ICDF/tell-frac/patch bounds and CELT/SILK decoder entrypoint validation fail closed.
 (def- check-rc-and-decoder-bounds () -> bool
   (let* ((ff (mk-bytes 4 255))
@@ -915,6 +1005,8 @@
          (check-silk-rt-case 1 (toc/BwWb) 16000 480 6 t)
          (check-silk-rt-case 2 (toc/BwWb) 6000 960 6 nil)
          (check-silk-exact-edges)
+         (check-silk-round-err-i-edges)
+         (check-silk-packet-hashes)
          multi-ogg-ok
          ;; Regression: opus_ogg mux rejects decreasing EOS granule and 61-bit wrap, head validates ranges, crc bounds-safe.
          (let* ((tb (ogg/ogg-crc32-table))

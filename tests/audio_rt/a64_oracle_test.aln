@@ -852,11 +852,54 @@
                   (ir/XInt i32 1065353216)))
          (regs (list (ir/make-region "ktab" (ir/EF64) 1 16 (ir/KConst) "")
                      (ir/make-region "dl0" (ir/EF32) 8 16 (ir/KState) "n1")
-                     (ir/make-region "dl1" (ir/EF32) 8 16 (ir/KState) "n1")))
+                     (ir/make-region "dl1" (ir/EF32) 8 16 (ir/KState) "n1")
+                     (ir/make-region "gx" (ir/EF32) 256 16 (ir/KState) "n1")
+                     (ir/make-region "gy" (ir/EF32) 256 16 (ir/KState) "n1")
+                     (ir/make-region "gz" (ir/EF32) 256 16 (ir/KState) "n1")))
+         (ix16 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 16 (ir/IVar "dk")) (ir/IConst c))))
+         (ix8 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 8 (ir/IVar "xj")) (ir/IConst c))))
+         (z4 (ir/XSplat v4 (ir/XF32 0)))
          (b0 (list (ir/SOut 0 safe0)))
          (b1 (list
                (ir/SLet "__safe_in_0" f32 safe0)
                (ir/SLet "__bfin_u" f32 (funcall kf 1.0))
+               (ir/SFor "fi" 256
+                 (list (ir/SStore f32 "gx" (ir/IVar "fi")
+                                  (ir/XFBin (ir/FAdd) f32 safe0 (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "fi"))) (funcall kf 0.00390625))))
+                       (ir/SStore f32 "gy" (ir/IVar "fi")
+                                  (ir/XFBin (ir/FAdd) f32 safe1 (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "fi"))) (funcall kf 0.001953125))))
+                       (ir/SStore f32 "gz" (ir/IVar "fi")
+                                  (ir/XFBin (ir/FSub) f32 (funcall kf 0.5) (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "fi"))) (funcall kf 0.0009765625))))))
+               (ir/SLet "g_d0" v4 z4) (ir/SLet "g_d1" v4 z4) (ir/SLet "g_d2" v4 z4) (ir/SLet "g_d3" v4 z4)
+               (ir/SLet "g_a0" v4 z4) (ir/SLet "g_a1" v4 z4) (ir/SLet "g_b0" v4 z4) (ir/SLet "g_b1" v4 z4)
+               ;; Exercise `try-emit-dot4x4-for` (16-iter stride-16 NEON dot, cross & self) and `try-emit-xcorr4-pair-for` (16-iter paired stride-8 NEON xcorr).
+               (ir/SFor "dk" 16
+                 (list (ir/SSet "g_d0" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XLoad v4 "gy" (funcall ix16 0)) (ir/XVar "g_d0")))
+                       (ir/SSet "g_d1" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XLoad v4 "gy" (funcall ix16 4)) (ir/XVar "g_d1")))
+                       (ir/SSet "g_d2" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XLoad v4 "gy" (funcall ix16 8)) (ir/XVar "g_d2")))
+                       (ir/SSet "g_d3" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XLoad v4 "gy" (funcall ix16 12)) (ir/XVar "g_d3")))))
+               (ir/SFor "dk" 16
+                 (list (ir/SSet "g_d0" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XVar "g_d0")))
+                       (ir/SSet "g_d1" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XVar "g_d1")))
+                       (ir/SSet "g_d2" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XVar "g_d2")))
+                       (ir/SSet "g_d3" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XVar "g_d3")))))
+               (ir/SFor "xj" 16
+                 (list (ir/SLet "x0" v4 (ir/XLoad v4 "gx" (funcall ix8 0)))
+                       (ir/SLet "x1" v4 (ir/XLoad v4 "gx" (funcall ix8 4)))
+                       (ir/SSet "g_a0" (ir/XFma v4 (ir/XVar "x0") (ir/XLoad v4 "gy" (funcall ix8 0)) (ir/XVar "g_a0")))
+                       (ir/SSet "g_a1" (ir/XFma v4 (ir/XVar "x0") (ir/XLoad v4 "gz" (funcall ix8 0)) (ir/XVar "g_a1")))
+                       (ir/SSet "g_b0" (ir/XFma v4 (ir/XVar "x1") (ir/XLoad v4 "gy" (funcall ix8 4)) (ir/XVar "g_b0")))
+                       (ir/SSet "g_b1" (ir/XFma v4 (ir/XVar "x1") (ir/XLoad v4 "gz" (funcall ix8 4)) (ir/XVar "g_b1")))))
+               (ir/SLet "g_sum" v4
+                 (ir/XFBin (ir/FAdd) v4
+                   (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "g_d0") (ir/XVar "g_d1"))
+                             (ir/XFBin (ir/FAdd) v4 (ir/XVar "g_d2") (ir/XVar "g_d3")))
+                   (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "g_a0") (ir/XVar "g_a1"))
+                             (ir/XFBin (ir/FAdd) v4 (ir/XVar "g_b0") (ir/XVar "g_b1")))))
+               (ir/SLet "g_s" f32
+                 (ir/XFBin (ir/FAdd) f32
+                   (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XVar "g_sum")) (ir/XExtract v4 1 (ir/XVar "g_sum")))
+                   (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 2 (ir/XVar "g_sum")) (ir/XExtract v4 3 (ir/XVar "g_sum")))))
                (ir/SLet "u" i32 fin-u)
                (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 0))
                  (list (ir/SSet "u" (ir/XInt i32 2143289344)))
@@ -876,7 +919,7 @@
                (ir/SDelayWrite "dl1" (ir/XFBin (ir/FAdd) f32 (ir/XVar "se") (funcall kf 0.5)))
                (ir/SLet "vx" v4 vpmx)
                (ir/SLet "vn" v4 vpmn)
-               (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 safe0 safe1))
+               (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 safe0 safe1) (ir/XVar "g_s")))
                (ir/SOut 1 (ir/XFBin (ir/FAdd) f32
                             (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "u")) (ir/XF32 0))
                             (ir/XFBin (ir/FAdd) f32
@@ -899,7 +942,7 @@
                (ir/SOut 13 (ir/XExtract v4 3 (ir/XVar "vn")))
                (ir/SOut 14 y-nn)
                (ir/SOut 15 dn-nn)))
-         (k (ir/make-kernel "adsp_r1_sound" 16 1 16 (list 48000) 4 8 4 t 65536 regs
+         (k (ir/make-kernel "adsp_r1_sound" 16 1 16 (list 48000) 4 8 4 t 131072 regs
               (list (ir/make-step "n0" (ir/SKFrame) 1 1 b0) (ir/make-step "n1" (ir/SKFrame) 2 16 b1))))
          (ds (list (sc/make-delayspec "dl0" "n1") (sc/make-delayspec "dl1" "n1"))))
     (sc/program-build k 0 nil nil nil ds (list (list (sc/WireIn 0)) (list (sc/WireIn 0) (sc/WireOut 0 0)))

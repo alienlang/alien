@@ -15,6 +15,9 @@
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.emit_a64_expr :as eaex)
 (import audio_rt.emit_a64_vec :as vec)
+(import audio_rt.emit_a64_gemv :as gemv)
+(import audio_rt.a64_buf :as buf)
+(import audio_rt.a64_regalloc :as ra)
 (import audio_rt.a64_audit :as au)
 (import audio_rt.manifest :as man)
 (import audio_rt_test_helpers :only (first-fail u32-at))
@@ -367,8 +370,61 @@
                                                    (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
                              (p-ds (sc/program-build k-ds 0 nil nil nil nil (list (list (sc/WireIn 0)))
                                                      (list (sc/WireOut 0 0)) nil nil nil)))
-                        (match (ea/emit-a64-elf p-ds) ((res/Ok eb) (null (au/audit-a64-elf p-ds eb))) (_ nil)))))
-    (and m1-ok m2-ok l1-ok l2-ok m3-ok m4-ok deep-sif-ok)))
+                        (match (ea/emit-a64-elf p-ds) ((res/Ok eb) (null (au/audit-a64-elf p-ds eb))) (_ nil))))
+         ;; W2-5 NEON loop matchers: `try-emit-dot4x4-for` and `try-emit-xcorr4-pair-for` must match directly and pass audit.
+         (gemv-w25-ok (t-w25-gemv-matchers)))
+    (and m1-ok m2-ok l1-ok l2-ok m3-ok m4-ok deep-sif-ok gemv-w25-ok)))
+
+;; Verify W2-5 `try-emit-dot4x4-for` (cross-dot & self-dot) and `try-emit-xcorr4-pair-for` match directly and pass audit.
+(def- t-w25-gemv-matchers () -> bool
+  (let* ((v4 (ir/TF32x4)) (z4 (ir/XSplat v4 (ir/XF32 0)))
+         (rgx (ir/make-region "gx" (ir/EF32) 32 16 (ir/KState) "n0"))
+         (rgy (ir/make-region "gy" (ir/EF32) 32 16 (ir/KState) "n0"))
+         (rgz (ir/make-region "gz" (ir/EF32) 32 16 (ir/KState) "n0"))
+         (ix16 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 16 (ir/IVar "k")) (ir/IConst c))))
+         (ix8 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 8 (ir/IVar "j")) (ir/IConst c))))
+         (dot4x4-body
+           (list (ir/SSet "d0" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XLoad v4 "gy" (funcall ix16 0)) (ir/XVar "d0")))
+                 (ir/SSet "d1" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XLoad v4 "gy" (funcall ix16 4)) (ir/XVar "d1")))
+                 (ir/SSet "d2" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XLoad v4 "gy" (funcall ix16 8)) (ir/XVar "d2")))
+                 (ir/SSet "d3" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XLoad v4 "gy" (funcall ix16 12)) (ir/XVar "d3")))))
+         (dot4x4-self-body
+           (list (ir/SSet "d0" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XVar "d0")))
+                 (ir/SSet "d1" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XVar "d1")))
+                 (ir/SSet "d2" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XVar "d2")))
+                 (ir/SSet "d3" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XVar "d3")))))
+         (xc8-body
+           (list (ir/SLet "x0" v4 (ir/XLoad v4 "gx" (funcall ix8 0)))
+                 (ir/SLet "x1" v4 (ir/XLoad v4 "gx" (funcall ix8 4)))
+                 (ir/SSet "a0" (ir/XFma v4 (ir/XVar "x0") (ir/XLoad v4 "gy" (funcall ix8 0)) (ir/XVar "a0")))
+                 (ir/SSet "a1" (ir/XFma v4 (ir/XVar "x0") (ir/XLoad v4 "gz" (funcall ix8 0)) (ir/XVar "a1")))
+                 (ir/SSet "b0" (ir/XFma v4 (ir/XVar "x1") (ir/XLoad v4 "gy" (funcall ix8 4)) (ir/XVar "b0")))
+                 (ir/SSet "b1" (ir/XFma v4 (ir/XVar "x1") (ir/XLoad v4 "gz" (funcall ix8 4)) (ir/XVar "b1")))))
+         (g-body (list (ir/SLet "d0" v4 z4) (ir/SLet "d1" v4 z4) (ir/SLet "d2" v4 z4) (ir/SLet "d3" v4 z4)
+                       (ir/SLet "a0" v4 z4) (ir/SLet "a1" v4 z4) (ir/SLet "b0" v4 z4) (ir/SLet "b1" v4 z4)
+                       (ir/SFor "k" 2 dot4x4-body)
+                       (ir/SFor "k" 2 dot4x4-self-body)
+                       (ir/SFor "j" 2 xc8-body)
+                       (ir/SLet "s" v4 (ir/XFBin (ir/FAdd) v4
+                                         (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "d0") (ir/XVar "d1"))
+                                                   (ir/XFBin (ir/FAdd) v4 (ir/XVar "d2") (ir/XVar "d3")))
+                                         (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0") (ir/XVar "a1"))
+                                                   (ir/XFBin (ir/FAdd) v4 (ir/XVar "b0") (ir/XVar "b1")))))
+                       (ir/SOut 0 (ir/XExtract v4 0 (ir/XVar "s")))))
+         (kg (ir/make-kernel "adsp_gemv_w25" 16 0 1 (list 48000) 4 8 4 t 16384
+                             (list rgx rgy rgz) (list (ir/make-step "n0" (ir/SKFrame) 0 1 g-body))))
+         (pg (sc/program-build kg 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+         (env (map-put (map-put (map-put (map-put
+                (map-put (map-put (map-put (map-put (map)
+                  "d0" (ra/make-locslot t 16 v4)) "d1" (ra/make-locslot t 17 v4))
+                  "d2" (ra/make-locslot t 18 v4)) "d3" (ra/make-locslot t 19 v4))
+                  "a0" (ra/make-locslot t 20 v4)) "a1" (ra/make-locslot t 21 v4))
+                  "b0" (ra/make-locslot t 22 v4)) "b1" (ra/make-locslot t 23 v4)))
+         (noop-ix (lambda ((b buf/A64Buf) (_ix ir/IExpr) (_r i64)) -> buf/A64Buf b)))
+    (and (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t "k" 2 dot4x4-body noop-ix)))
+         (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t "k" 2 dot4x4-self-body noop-ix)))
+         (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t "j" 2 xc8-body noop-ix)))
+         (check-prog-emit pg))))
 
 ;; Wrap statement list `ss` in `n` nested `SIf` frames (tests O(1)-stack `emit-stmts-loop` continuation stack).
 (def- wrap-sif-n ((n i64) (ss (list ir/Stmt))) -> (list ir/Stmt)

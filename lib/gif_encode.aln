@@ -84,16 +84,27 @@
           (bind ((l1 i64) (r1 i64)) (delta-row-same ci pi off 0 w l r)
             (delta-same ci pi w h (fx+ y 1) l1 (if (fx< y t0) y t0) r1 (fx+ y 1)))))))
 
-  ;; General delta bounding box with hoisted palette and index vectors for differing local palettes.
-  (def- delta-diff ((cp i64-vec) (ci u8-vec) (pp i64-vec) (pi u8-vec) (w i64) (h i64) (p i64) (x i64) (y i64)
-                    (l i64) (t0 i64) (r i64) (b i64)) -> Box
+  ;; Scans one row [off..off+w) for differing palettes with 8 register params (zero stack spills / LICM cap).
+  (def- delta-row-diff ((cp i64-vec) (ci u8-vec) (pp i64-vec) (pi u8-vec) (p i64) (end i64) (l i64) (r i64))
+                       -> (values i64 i64)
     (cond
-      ((fx= y h) (if (fx= b 0) (make-box 0 0 1 1) (make-box l t0 r b)))
-      ((fx= x w) (delta-diff cp ci pp pi w h p 0 (fx+ y 1) l t0 r b))
+      ((fx>= p end) (values l r))
       ((fx= (i64-vec-ref cp (u8-vec-ref ci p)) (i64-vec-ref pp (u8-vec-ref pi p)))
-       (delta-diff cp ci pp pi w h (fx+ p 1) (fx+ x 1) y l t0 r b))
-      (t (delta-diff cp ci pp pi w h (fx+ p 1) (fx+ x 1) y (if (fx< x l) x l) (if (fx< y t0) y t0)
-                     (if (fx>= x r) (fx+ x 1) r) (fx+ y 1)))))
+       (delta-row-diff cp ci pp pi (fx+ p 1) end l r))
+      (t (delta-row-diff cp ci pp pi (fx+ p 1) end (if (fx< p l) p l) (fx+ p 1)))))
+
+  ;; General delta bounding box with hoisted palette and index vectors for differing local palettes.
+  (def- delta-diff ((cp i64-vec) (ci u8-vec) (pp i64-vec) (pi u8-vec) (w i64) (h i64) (y i64)
+                    (l i64) (t0 i64) (r i64) (b i64)) -> Box
+    (if (fx= y h)
+      (if (fx= b 0) (make-box 0 0 1 1) (make-box l t0 r b))
+      (let ((off (fx* y w)))
+        (bind ((rl i64) (rr i64)) (delta-row-diff cp ci pp pi off (fx+ off w) (fx+ off w) -1)
+          (if (fx< rr 0)
+            (delta-diff cp ci pp pi w h (fx+ y 1) l t0 r b)
+            (let ((xl (fx- rl off)) (xr (fx- rr off)))
+              (delta-diff cp ci pp pi w h (fx+ y 1)
+                          (if (fx< xl l) xl l) (if (fx< y t0) y t0) (if (fx> xr r) xr r) (fx+ y 1))))))))
 
   ;; Computes the minimal delta bounding box. An unchanged frame still emits a 1x1 image for its delay.
   (def- delta ((cur q/Quant) (prev q/Quant) (w i64) (h i64)) -> Box
@@ -101,7 +112,7 @@
           (pp (q/quant-palette prev)) (pi (q/quant-indices prev)))
       (if (same-pal? cp pp 0)
         (delta-same ci pi w h 0 w h 0 0)
-        (delta-diff cp ci pp pi w h 0 0 0 w h 0 0))))
+        (delta-diff cp ci pp pi w h 0 w h 0 0))))
 
   ;; Extracts row-major indices for the checked delta rectangle via bulk row copies.
   (def- crop ((src u8-vec) (w i64) (box Box) (y i64) (i i64) (out !u8-vec)) -> u8-vec

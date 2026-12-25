@@ -156,43 +156,38 @@
               (mk-ref-spec 2 w c0 (pick4 mcode 33050 29032 34610 30402) 0 (pick4 mcode -4527440 -3707904 -4727120 -3883264)))))
 
   ;; All-stride-1 R4 SIMD loop for libyuv BT.601 (mcode==4) and Q14 ref modes 0..3 (expands chroma row once per pair).
+  ;; Uses pre-initialized offs-r / offs-gb vectors so slot 0 updates happen before macc calls (zero PWF kills).
   (def- convert-r4! ((dst !u8-vec) (doff i64) (dstride i64)
                      (ybuf u8-vec) (ybase i64) (ystride i64)
                      (ubuf u8-vec) (ubase i64) (ustride i64)
                      (vbuf u8-vec) (vbase i64) (vstride i64)
-                     (mcode i64) (ylut u8-vec) (work !u8-vec) (offs !i64-vec)
+                     (mcode i64) (ylut u8-vec) (work !u8-vec) (offs-r !i64-vec) (offs-gb !i64-vec)
                      (su i64-vec) (sr i64-vec) (sg i64-vec) (sb i64-vec)
                      (w i64) (y0 i64) (last-cy i64) (y i64) (y1 i64)) -> !u8-vec
     (let ((cy (fxshr y 1)) (uoff (fxshl w 2)) (voff (fx* 5 w)))
       (cond
         ((fx>= y y1) dst)
         ((not (fx= cy last-cy))
-         (let* (((o0 !i64-vec) (i64-vec-set offs 0 (mg/plane-row-offset ubase ustride cy)))
-                ((wk0 !u8-vec) (u8-vec-macc-u8 work uoff ubuf ubuf ubuf ubuf o0 su))
-                ((o1 !i64-vec) (i64-vec-set o0 0 (mg/plane-row-offset vbase vstride cy)))
-                ((wk1 !u8-vec) (u8-vec-macc-u8 wk0 voff vbuf vbuf vbuf vbuf o1 su)))
+         (let* (((or0 !i64-vec) (i64-vec-set offs-r 0 (mg/plane-row-offset ubase ustride cy)))
+                ((og0 !i64-vec) (i64-vec-set offs-gb 0 (mg/plane-row-offset vbase vstride cy)))
+                ((wk0 !u8-vec) (u8-vec-macc-u8 work uoff ubuf ubuf ubuf ubuf or0 su))
+                ((wk1 !u8-vec) (u8-vec-macc-u8 wk0 voff vbuf vbuf vbuf vbuf og0 su)))
            (convert-r4! dst doff dstride ybuf ybase ystride ubuf ubase ustride
-                        vbuf vbase vstride mcode ylut wk1 o1 su sr sg sb w y0 cy y y1)))
+                        vbuf vbase vstride mcode ylut wk1 or0 og0 su sr sg sb w y0 cy y y1)))
         (t
          (let* ((yr (mg/plane-row-offset ybase ystride y))
                 (dr (mg/plane-row-offset doff dstride (fx- y y0)))
                 (liby (fx= mcode 4))
                 (yfoff (fx* 6 w))
+                ((or0 !i64-vec) (i64-vec-set offs-r 0 yr))
+                ((og0 !i64-vec) (i64-vec-set offs-gb 0 yr))
                 ((w1 !u8-vec) (if liby (u8-vec-lut256 work yfoff ybuf yr ylut w) work))
-                ((o0 !i64-vec)
-                 (if liby
-                   (i64-vec-set (i64-vec-set (i64-vec-set offs 0 yr) 1 yfoff) 2 voff)
-                   (i64-vec-set (i64-vec-set offs 0 yr) 1 voff)))
-                ((w2 !u8-vec) (u8-vec-macc-u8 w1 0 ybuf w1 w1 w1 o0 sr))
-                ((o1 !i64-vec)
-                 (if liby
-                   (i64-vec-set (i64-vec-set o0 2 uoff) 3 voff)
-                   (i64-vec-set (i64-vec-set o0 1 uoff) 2 voff)))
-                ((w3 !u8-vec) (u8-vec-macc-u8 w2 w ybuf w2 w2 w2 o1 sg))
-                ((w4 !u8-vec) (u8-vec-macc-u8 w3 (fxshl w 1) ybuf w3 w3 w3 o1 sb))
+                ((w2 !u8-vec) (u8-vec-macc-u8 w1 0 ybuf w1 w1 w1 or0 sr))
+                ((w3 !u8-vec) (u8-vec-macc-u8 w2 w ybuf w2 w2 w2 og0 sg))
+                ((w4 !u8-vec) (u8-vec-macc-u8 w3 (fxshl w 1) ybuf w3 w3 w3 og0 sb))
                 ((d1 !u8-vec) (u8-vec-interleave dst dr w4 0 w 4 w)))
            (convert-r4! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
-                        vbuf vbase vstride mcode ylut w4 o1 su sr sg sb w y0 cy (fx+ y 1) y1))))))
+                        vbuf vbase vstride mcode ylut w4 or0 og0 su sr sg sb w y0 cy (fx+ y 1) y1))))))
 
   ;; Scalar fallback row loop for exotic yuv420-888 chroma pixel-stride > 2 (libyuv BT.601 and Q14 reference).
   (def- row-scalar! ((dst !u8-vec) (doff i64) (ybuf u8-vec) (yoff i64)
@@ -244,7 +239,17 @@
              (wlen (fx* (if (fx= mcode 4) 7 6) w))
              ((work0 !u8-vec) (u8-vec-make wlen 0))
              ((work !u8-vec) (u8-vec-fill work0 (fx* 3 w) w 255))
-             ((offs !i64-vec) (i64-vec-make 4 0))
+             (uoff (fxshl w 2))
+             (voff (fx* 5 w))
+             (yfoff (fx* 6 w))
+             ((offs-r !i64-vec)
+              (if (fx= mcode 4)
+                (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 yfoff) 2 voff)
+                (i64-vec-set (i64-vec-make 4 0) 1 voff)))
+             ((offs-gb !i64-vec)
+              (if (fx= mcode 4)
+                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 yfoff) 2 uoff) 3 voff)
+                (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 uoff) 2 voff)))
              (lut (if (and (fx= mcode 4) (fx< (u8-vec-len ylut) 256)) (yuv-build-libyuv-lut) ylut)))
         (bind ((sr i64-vec) (sg i64-vec) (sb i64-vec))
               (if (fx= mcode 4)
@@ -253,7 +258,7 @@
                         (make-macc-spec 3 w 74 1 128 0 -17544 6))
                 (make-ref-specs mcode w))
           (convert-r4! dst doff dstride ybuf ybase ystride ubuf ubase ustride
-                       vbuf vbase vstride mcode lut work offs su sr sg sb w y0 -1 y0 y1)))))
+                       vbuf vbase vstride mcode lut work offs-r offs-gb su sr sg sb w y0 -1 y0 y1)))))
 
   ;; Zero-scratch direct R4 NV12/NV21 libyuv BT.601 row loop (u8-vec-png-unfilter-row 10 13, subm 4=NV12 / 6=NV21).
   (def- convert-nv-libyuv-hw! ((dst !u8-vec) (doff i64) (dstride i64)
