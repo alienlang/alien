@@ -3,7 +3,7 @@
 
 (module opt_law_obligations
   (import str :as s)
-  (export emit-law-obligations)
+  (export emit-law-obligations law-observables)
 
   ;; ---- Operator & guard lookup tables ----
 
@@ -356,6 +356,21 @@
                 (if (eq bidi t)
                   (cons (lean-obligation name vmap var-vals lhs rhs bwd-reqs t) acc1)
                   acc1))))))))
+
+  ;; Evaluate the very same predicates used as hypotheses, preserving the order of the guard list.
+  (def- decisions (reqs env)
+    (if (null reqs) nil
+      (let* ((req (car reqs)) (pred (lookup-guard (str (cdr req)))))
+        (cons (cat "decide (" pred " " (get env (str (car req))) ")") (decisions (cdr reqs) env)))))
+
+  ;; Render the directed obligation as a function of EvalRes inputs for the live comparison.
+  (def law-observables (rule backward)
+    (let* ((venv (build-var-env-loop (nth 2 rule) 0 (map) nil (str (car rule)))) (env (car venv))
+           (vars (collect-var-vals (cdr venv) env nil))
+           (guards (decisions (nth (if backward 8 7) rule) env)))
+      (cat "(" (string-join vars " ") " : EvalRes) := row " (format-sexp (str (car rule)))
+           " [" (string-join guards ", ") "] " (lean-pattern (nth (if backward 4 3) rule) env)
+           " " (lean-pattern (nth (if backward 3 4) rule) env) "\n")))
 
   ;; Process every rule definition line in order, accumulating emitted Lean 4 obligations.
   (def- emit-all-lines (lines acc)

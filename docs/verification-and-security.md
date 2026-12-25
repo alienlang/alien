@@ -615,8 +615,77 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     shadow-stack certificate, and `O(R + S)` relocation binding
     ([details](cli-and-tooling.md#freestanding-wasm32-verification)).
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) optimization certificates emitted by `alien-opt --emit-lean-proof`.
-- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L263) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2425)** instruction for instruction.
+- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L263) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2425)** instruction for instruction. This source comparison runs on every host. The [comparison below](#bounded-core-model-comparisons) also covers the installed filter.
 - **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..446` (excluding reserved and COFF-only pseudo-opcodes), and binds 1/2/3-`PT_LOAD` freestanding x86-64 and AArch64 `--out-elf` images byte-for-byte against verified MIR via `alien-ir-verify --verify-elf-mir`.
+
+### Bounded Core Model Comparisons
+
+Four handwritten model files describe the optimizer laws, the sandbox filter, the IR range checks and macro hygiene.
+[`core_diff.aln`](../bench/verify/core_diff.aln) runs each model and the production code on the same inputs. **These are
+comparisons on fixed inputs, not proofs about production code, and they add nothing to the theorem totals.**
+
+- **Optimizer:** all 53 built-in laws in 61 directions, on boundary integers, non-integers, a list and trapping operands.
+  - Compares every guard decision that production made on its own match, whether the rewrite fired, and the values
+    before and after it.
+  - 828 cases agree with Lean. Another 18 give non-integers or a list to the six `fxmul` shift laws. Lean has no model of
+    the type fence that stops them, so those expected results come from the harness and are reported separately.
+  - Operands are variables, not literals, and always pure.
+- **Sandbox:** the x86-64 filter that the worker's own statements install in a disposable child.
+  - Compares all 35 instructions, three filter decisions and two real reads: one allowed, one killed.
+  - Only constant limits and process flags may come before the installation. Any other statement there is an error.
+  - The bytes come from the worker's buffer after installation, not from the kernel. They are built from current source,
+    after all runtime groups are merged, not from the precomputed runtime templates that ship. The run also checks that the
+    merged runtime has the pinned text and signature of each routine.
+- **IR checks:** three opcodes at four displacement boundaries each, plus four multi-instruction streams, three mixed (one
+  illegal instruction among legal ones). The streams use different registers from the single instructions.
+  - Compares the checks that the production formatter writes with operands decoded from machine code. The encoder must
+    refuse an illegal instruction, so there the expected operands come from the input.
+- **Macro hygiene:** four programs through the fast expander and the fallback walker. Compares generated names, the binder
+  of each reference and the executed result. The matching Lean terms are written by hand.
+
+Sixteen planted source faults must each be caught, and a timeout counts as invalid, never as a caught fault. Faults are
+planted by exact text. If the clean comparisons and the pins pass, a comment or edit inside such a site makes the run `INVALID` and
+names the fault: update its text in
+`opt-faults` or `host-faults`.
+
+[`core_diff_pins.sexp`](../bench/verify/core_diff_pins.sexp) pins the definitions that decide these results, chosen from a
+trace of the production functions that the probes run. Comments on lines of their own do not affect
+a pin. Other changes to the layout of a Lean model may.
+
+- **Check before pushing:** `./bench/verify/run_verify.aln --core-diff-pins` takes a few seconds and needs no Lean or build
+  products. It prints the file, definition and new digest of every change. After review, copy the digest.
+- **Changing an optimizer law**, its directions or its guards needs a new digest in `reviewed-laws` in
+  [`core_diff_pins.aln`](../bench/verify/core_diff_pins.aln). `--core-diff` reports it, the pins-only command does not.
+- **Adding or dropping a pin** also needs a new entry in `inventory` in
+  [`core_diff_pins.aln`](../bench/verify/core_diff_pins.aln). An empty, truncated or narrowed pin file is an error.
+- **What the pins are for:** they tell a reviewer that code which these comparisons rely on was edited, moved, split or
+  replaced. They are read from source text, so they are not a defense against code written to evade them. The comparisons
+  are separate from them. They run current source. On native Linux x86-64 the sandbox, IR and macro
+  parts use a compiler built for this purpose. The optimizer part, and all parts on other hosts, use
+  `build/alien-compiler`, which the Make targets build first.
+- **One definition each:** the Makefile says which files make up the optimizer and the compiler. Each program must define
+  every pinned name exactly once, in the pinned file, because the compiler takes the last definition of a name. The same
+  holds for the pinned runtime routines, of which it also takes the last, and for each file of this harness. Both programs
+  may use only the top-level forms that they use today: `def`, `def-`, `defmacro`, `type`, two macros of the optimizer and
+  structs in the macOS driver. Anything else might hide a definition and is an error. A pinned model has one namespace.
+- **Not pinned:** pinned production code and this harness may name another definition of the same program only if that
+  is pinned too or listed in `unpinned` in the same file. The check fails otherwise. A fault in a listed helper is caught only if it
+  changes a result on the inputs above. The list holds:
+  - Optimizer: list and map helpers and their types, the test for list-typed variables, e-graph saturation and rebuild,
+    constant folding, cost extraction, the table of pure builtins and the code that walks nested expressions for shadowing
+    and mutation. The law list itself is covered by `reviewed-laws`.
+  - IR checks: instruction sizes, the register-number check, text joins, memory-operand tails and the encoders of other
+    opcodes.
+  - Macros: the evaluator for macro bodies, batching, splicing, modules, newtypes, traits and reserved-name checks.
+  - The back end that builds the test programs.
+- **Outside that rule:** what listed helpers call in turn, the other arms of both opcode tables, the builtins that a macro
+  may call, definitions that a macro generates, Lean lemmas that the kernel checks again, and this harness's process and
+  file helpers.
+
+- **Needs:** Lean 4.36.0 and the assembled sources. The filter check needs native Linux x86-64 and a usable `seccomp(2)`.
+  The ten faults in a rebuilt compiler need native Linux x86-64. The IR checks do not run on macOS.
+- **Skips:** a part that the host cannot run prints `[SKIP] core-diff: ...` and the headline becomes `PASS-WITH-SKIPS`.
+  A skip is a failure under `--core-diff` and when `CI`, `ALIEN_NO_SKIP` or `ALIEN_STRICT_TESTS` is set.
 
 ### Complete Lean 4 Verification Inventory
 

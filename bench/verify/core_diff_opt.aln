@@ -1,0 +1,105 @@
+;;; Appended to a disposable optimizer assembly. Probe one indexed root match before cost extraction.
+
+;; The trap fixture is pure but not total: the inner fx+ gets an out-of-range integer.
+(def- diff-env (args env iv shadow)
+  (if (null args)
+    (values env iv shadow)
+    (let* ((arg (car args)) (v (car arg)) (tag (nth 1 arg)) (bad (eq tag 'trap)))
+      (diff-env (cdr args) (put env v (if bad (list 'fx+ v 1) v))
+        (put iv v (if bad 'int tag)) (put shadow v t)))))
+
+;; Decide each requirement of the match on its own with the production checker and the concrete expression it saw.
+(def- diff-decisions (reqs cenv raw-pv shadow iv tctx)
+  (if (null reqs) nil
+    (let ((r (car reqs)))
+      (cons (list (xao-nd-expr (pvec-ref raw-pv (get cenv (car r)))) (cdr r)
+                  (xao-check-cenv-reqs-ctx (list r) cenv raw-pv shadow iv tctx))
+            (diff-decisions (cdr reqs) cenv raw-pv shadow iv tctx)))))
+
+;; Stands in for the guard call inside `diff-apply-traced`, a renamed copy of the production function. It stops the
+;; copy and reports the arguments that production passed: the verdict on all requirements, then each one.
+(def diff-trace-reqs (reqs cenv raw-pv shadow iv tctx)
+  (error (cat "DIFF-GUARDS " (format-sexp (cons (xao-check-cenv-reqs-ctx reqs cenv raw-pv shadow iv tctx)
+                                            (diff-decisions reqs cenv raw-pv shadow iv tctx))))))
+
+;; Name the fixture variable that a concrete expression stands for. Swapped patterns bind x to the value of y.
+(def- diff-name (e env vars)
+  (cond
+    ((null vars) (error (cat "Guard checked an unknown operand: " (format-sexp e))))
+    ((equal (get env (car vars)) e) (car vars))
+    (t (diff-name e env (cdr vars)))))
+
+;; Rewrite each decision from its concrete expression to its fixture variable.
+(def- diff-named (rows env)
+  (if (null rows) nil
+    (cons (cons (diff-name (car (car rows)) env (map-keys env)) (cdr (car rows))) (diff-named (cdr rows) env))))
+
+;; Read the guard decisions out of a traced run of this match. A run that never reaches the guard call says so.
+(def- diff-guards (m eg sh iv root env) !try
+  (let* ((r (xa-try (lambda () (diff-apply-traced m 250 eg (map) sh iv (cons root 'untyped) nil)))) (msg (at r 1)))
+    (cond
+      ((eq (at r 0) 'ok) 'not-evaluated)
+      ((and (stringp msg) (string-eq-at msg 0 "DIFF-GUARDS "))
+       (let ((seen (car (parse-lisp (sub msg 12 (len msg)))))) (cons (car seen) (diff-named (cdr seen) env))))
+      (t (error msg)))))
+
+;; Do not fabricate a match from the input pattern. Look it up in the full production index.
+(def- diff-match (ms root name dir)
+  (cond
+    ((null ms) (error (cat "Missing indexed root match: " (str name) " " (str dir))))
+    ((and (fx= root (at (car ms) 0)) (eq name (at (car ms) 4)) (eq dir (at (car ms) 5))) (car ms))
+    (t (diff-match (cdr ms) root name dir))))
+
+;; Check final cost selection with the full index too. In one round swaps and reassociations tie,
+;; distribution grows and factoring shrinks. Keep the original four-round fxadd-zero-r control.
+(def- diff-extract (idx name dir iv sh from candidate fired steps)
+  (let* ((original (eq name 'fxadd-zero-r))
+         (neutral (member name '(add-comm mul-comm add-assoc fxadd-comm fxmul-comm fxadd-assoc)))
+         (expands (and (eq dir 'fwd) (member name '(mul-distrib fxmul-distrib))))
+         (take (and fired (not neutral) (not expands))))
+    (bind (e proof valid changed)
+      (xao-egraph-optimize-single-k-ctx from idx (if original 4 1) 250 (map) (if original (map) sh)
+        iv (if original nil 'untyped) nil)
+      (if (and valid (eq changed take) (equal proof (if take steps nil)) (equal e (if take candidate from))) 'ok
+        (list 'extraction e 'expected (if take candidate from) 'proof proof 'valid valid)))))
+
+;; A union must explain the exact requested substitution and replay. Commutativity has only a forward
+;; index entry: its reverse uses swapped operands. Check backward replay independently in that case too.
+;; Report the guard decisions apart from firing, since a separate type fence can also stop a rewrite. The last field is
+;; `ok`, or says how the independent replay, the proof edge or cost selection disagreed.
+(def- diff-step (idx name dir args) !try
+  (bind (env iv sh) (diff-env args (map) (map) (map))
+    (let* ((laws (at idx 4)) (law (get laws name)) (rev (eq dir 'bwd))
+           (lhs (xao-law-lhs law)) (rhs (xao-law-rhs law))
+           (from (cdr (xao-subst-sexp (if rev rhs lhs) env)))
+           (to (cdr (xao-subst-sexp (if rev lhs rhs) env)))
+           (indexed (if (and rev (xao-comm-swap-p lhs rhs)) 'fwd dir))
+           (ok (xao-verify-root-step-k-ctx from to name dir laws (map) sh iv 'untyped nil)))
+      (bind (root eg) (xao-add-expr from (xao-eg-empty) (map) sh)
+        (let ((m (diff-match (xao-collect-matches-indexed idx eg sh) root name indexed)))
+          (bind (fired out) (xao-apply-one-match-ctx m 250 eg (map) sh iv (cons root 'untyped) nil)
+            (let* ((edges (xao-eg-pedges out))
+                   (steps (if edges (xao-explain root (at (car edges) 1) out) nil))
+                   (candidate (if steps (nth 1 (car steps)) from)))
+              (list (diff-guards m eg sh iv root env) (if fired (if steps (nth 2 (car steps)) 'unexplained) 'none)
+                from candidate
+                (cond
+                  ((not (eq ok fired)) (list 'replay ok 'fired fired))
+                  ((not (and (fx= (length edges) (if fired 1 0))
+                             (equal steps (if fired (list (list from to name indexed)) nil)))) (list 'edges steps))
+                  (t (diff-extract idx name dir iv sh from candidate fired steps)))))))))))
+
+;; Return the freshly compiled registry as well as the decisions, to catch stale alien-opt binaries.
+(def- diff-defs (laws)
+  (if (null laws) nil (cons (xao-law-definition (car laws)) (diff-defs (cdr laws)))))
+
+;; Keep the batch in input order without growing the stack per fixture.
+(def- diff-select (idx rows acc) !try
+  (if (null rows) (reverse acc)
+    (let ((r (car rows)))
+      (diff-select idx (cdr rows) (cons (diff-step idx (car r) (nth 1 r) (nth 2 r)) acc)))))
+
+;; Build one index for the whole batch, as in the production optimizer.
+(def diff-batch (rows) !try
+  (let ((laws (xao-builtin-laws)))
+    (list (diff-defs laws) (diff-select (xao-build-law-index laws) rows nil))))

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/run_verify.aln -- Pure Alien Workload 5 Formal Verifiability & Security Proof Harness
 ;;; Runs the Workload 5 verification benchmark without a Python dependency.
-;;; Supports --summary-selftest, --audit-lean-file, --scan-lean-file, --verify-acr-file, --provenance-check, --provenance-audit, --provenance-ratchet, --provenance-selftest, --lean-selftest-log, --ir-verify-log, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
+;;; Supports --summary-selftest, --audit-lean-file, --scan-lean-file, --verify-acr-file, --provenance-check, --provenance-audit, --provenance-ratchet, --provenance-selftest, --lean-selftest-log, --ir-verify-log, --core-diff, --core-diff-pins, VERIFY_JOBS, VERIFY_STEP_TIMEOUT, UPDATE_BENCH_DOCS.
 
 (import macros)
 (import sh :as sh)
@@ -9,6 +9,7 @@
 (import sjson :as j)
 (import cli :as cli)
 (import opt_law_obligations :as olo)
+(import core_diff :as cdiff)
 (import rv_pins :as rvp)
 (import rv_w7_vectors :as rvw7)
 (import rv_w8_vectors :as rvw8)
@@ -6237,6 +6238,60 @@
                                    (string-join (rv-diff-bpf-lists rt-bpf lean-bpf 0 nil) "\n"))))
                   (t (cons 'ok (cons (length lean-bpf) (length rt-bpf))))))))))))))
 
+;; Compare the core models with running production code (core_diff.aln). `models` is nil or a directory of models that
+;; this run already compiled. Returns ('ok . skip-lines) or ('err . msg). The portable filter gate above runs on every host.
+(def- rv-core-diff-stage (root (lean-bin str) models (jobs i64) (timeout i64) strict sec-inv-stripped)
+  (!io !fs !exec !actors !try)
+  (let* ((cmap (rv-extract-lean-nat-consts (s/split-lines sec-inv-stripped) (map)))
+         (body (rv-extract-lean-bpf-body sec-inv-stripped))
+         (bpf (if (null body) (cons 'err "missing alienSeccompBpf")
+                (rv-parse-lean-bpf-entries (s/split-char body ",") cmap nil))))
+    (if (not (eq (car bpf) 'ok))
+      (cons 'err (cat "Core differential failed: " (cdr bpf)))
+      (let ((r (xa-try (lambda () (cdiff/run root lean-bin (cdr bpf) (cdiff/host-name) timeout jobs models strict)))))
+        (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (cat "Core differential failed: " (str (at r 1)))))))))
+
+;; Run the core comparisons on the models that the proof waves compiled, then finish. A failure stops the run before any
+;; result is recorded, and skip lines join the list that turns the headline into PASS-WITH-SKIPS.
+(def- rv-with-core-diff (root (lean-bin str) models (jobs i64) (timeout i64) strip-map
+                          (finish (fn () any (!io !fs !exec !try)))) (!io !fs !exec !actors !try)
+  (let ((d (progn
+             (print "")
+             (print "--- Core model comparisons with running production code ---")
+             (rv-core-diff-stage root lean-bin models jobs timeout (cdiff/no-skip-p)
+               (get strip-map "security_invariants")))))
+    (if (not (eq (car d) 'ok))
+      d
+      (let ((r (funcall finish)))
+        (if (eq (car r) 'ok) (cons 'ok (append (cdr d) (cdr r))) r)))))
+
+;; Run only the core comparisons. Nothing may be skipped here, and the portable filter gate runs first.
+(def- rv-core-diff ((lean-opt (? str))) (!io !fs !exec !actors !try)
+  (let ((root (rv-find-root-up (sys-getcwd) 0)) (lean (if (null lean-opt) (sh/find-lean) lean-opt)))
+    (cond
+      ((or (null root) (null lean)) (print-err "Core differential requires the repository and pinned Lean") 1)
+      ((not (sh/file-p (sh/path-join root "bench/verify/alien_security_invariants.lean")))
+       (print-err "Core differential is missing bench/verify/alien_security_invariants.lean") 1)
+      (t
+      (let* ((env (sh/getenv-many (list "VERIFY_JOBS" "VERIFY_STEP_TIMEOUT")))
+             (f (sh/path-join root "bench/verify/alien_security_invariants.lean"))
+             (sec (rv-strip-lean-comments-and-strings (read-file f)))
+             (gate (rv-check-seccomp-bpf-parity root sec))
+             (r (if (eq (car gate) 'ok)
+                  (rv-core-diff-stage root lean nil (rv-detect-verify-jobs env (sh/nproc)) (rv-detect-step-timeout env)
+                    t sec)
+                  gate)))
+        (if (eq (car r) 'ok) 0 (progn (print-err (cdr r)) 1)))))))
+
+;; Compare only the pinned definitions with their reviewed digests. This needs no Lean and no build products.
+(def- rv-core-diff-pins () (!io !fs-ro !exec !try)
+  (let* ((root (rv-find-root-up (sys-getcwd) 0))
+         (r (xa-try (lambda () (if (null root) (error "run it inside the repository") (cdiff/changed-pins root))))))
+    (cond
+      ((not (eq (at r 0) 'ok)) (print-err (cat "Core differential pins failed: " (str (at r 1)))) 1)
+      ((at r 1) 1)
+      (t 0))))
+
 ;; Find `(def <fn-name><ws>` starting at or after pos, requiring whitespace after fn-name so prefix names never shadow.
 (def rv-find-def-header (code pos n needle nl)
   (let ((hit (string-find code needle pos)))
@@ -9827,8 +9882,12 @@
          (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
          ;; Dispatch the longest independent kernel checks first, reading ONLY private snapshots.
          (heavy-first (list
-                        (vec "suite:macro_proofs" (list lean-bin "-j" hj (get snap-map "macro_proofs")) nil nil step-timeout)
-                        (vec "suite:security_invariants" (list lean-bin "-j" hj (get snap-map "security_invariants")) nil nil step-timeout)))
+                        (vec "suite:macro_proofs"
+                             (list lean-bin "-j" hj "-R" snap-dir "-o" (sh/path-join tmp-dir "alien_macro_proofs.olean") (get snap-map "macro_proofs"))
+                             nil nil step-timeout)
+                        (vec "suite:security_invariants"
+                             (list lean-bin "-j" hj "-R" snap-dir "-o" (sh/path-join tmp-dir "alien_security_invariants.olean") (get snap-map "security_invariants"))
+                             nil nil step-timeout)))
          (w1-core (list
                     (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (get snap-map "actor_sandbox_proofs")) nil nil step-timeout)
                     (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" snap-dir "-o" compiler-proofs-olean (get snap-map "compiler_proofs")) nil nil step-timeout)
@@ -9981,12 +10040,13 @@
                          ((not (eq (car ir2-v) 'ok)) ir2-v)
                          ((not (eq (car oc-v) 'ok)) oc-v)
                          (t
-                          (rv-finish-after-waves root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
+                          (rv-with-core-diff root lean-bin tmp-dir verify-jobs step-timeout strip-map
+                  (lambda () (rv-finish-after-waves root verify-dir tmp-dir alien-run lean-ver st-out ir-verify-log
                             env-map extract-ms ext-stats live-defs suites raw-map strip-map
                             lean-bpf-len rt-bpf-len live-macro-ms
                             extracted-lean extracted-olean opt-rules-olean compiler-proofs-olean
                             ir-o1-lean ir-o2-lean oc-lean (cdr ir1-v) (cdr ir2-v) (cdr oc-v)
-                            rmap rmap)))))))))))))))
+                            rmap rmap)))))))))))))))))
 
 ;; Complete post-wave checks, write timings.json, invoke audit_verif.aln, and run optional docs update.
 (def rv-finish-after-waves
@@ -15397,6 +15457,8 @@
     (list "emit-crypto-extraction" 'multi-str nil nil "Write one fresh registered extraction to stdout without updating the checkout")
     (list "describe-crypto-extractions" 'flag nil nil "Print mod|sources|roots for every registered bench/verify/crypto extracted module")
     (list "lean" 'str nil nil "Lean 4 binary for --verify-acr-file and the full run (default: the first lean sh/find-lean locates)")
+    (list "core-diff" 'flag nil nil "Run only the bounded core model comparisons (native Linux x86-64; accepts --lean)")
+    (list "core-diff-pins" 'flag nil nil "Check only the pinned definitions of --core-diff, in seconds and without Lean")
     (list "lean-selftest-log" 'str nil nil "Reuse a verified alien-lean --self-test log file")
     (list "ir-verify-log" 'str nil nil "Reuse a verified alien-ir-verify --self-test log file")))
 
@@ -15577,6 +15639,13 @@
                        (rv-run-partial-cli verify-dir tmp-dir compiler alien-lean alien-opt alien-ir-verify
                          verify-jobs step-timeout lean-st-log ir-ver-log pre-skips)))))))))))))
 
+;; True when the arguments are --core-diff and one --lean option, in any order and either spelling.
+(def- rv-core-diff-lean-p ((args (list str)) (opts (map str any))) -> bool
+  (let* ((lean (get opts "lean")) (rest (if (equal (car args) "--core-diff") (cdr args)
+                                          (reverse (cdr (reverse args))))))
+    (and (not (null lean)) (not (null (member "--core-diff" args)))
+         (or (equal rest (list "--lean" lean)) (equal rest (list (cat "--lean=" lean)))))))
+
 ;; Main CLI entrypoint for run_verify.aln: parses flags, validates mutual exclusion, and dispatches modes.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv-all (sys-argv))
@@ -15613,6 +15682,12 @@
               (err (rv-validate-cli-opts args opts)))
          (cond
            ((not (null err)) (progn (print-err err) 2))
+           ((get opts "core-diff")
+            (if (or (equal args '("--core-diff")) (rv-core-diff-lean-p args opts)) (rv-core-diff (get opts "lean"))
+              (progn (print-err "--core-diff accepts only --lean") 2)))
+           ((get opts "core-diff-pins")
+            (if (equal args '("--core-diff-pins")) (rv-core-diff-pins)
+              (progn (print-err "--core-diff-pins accepts no other option") 2)))
            ((rv-single-mode-p opts)
             (rv-dispatch-single-mode self-exe opts (get opts "audit-lean-file")
               (get opts "scan-lean-file") (get opts "verify-acr-file") (get opts "lean")))
