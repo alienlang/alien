@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyTorch 2.8 A100 baseline + JSON merger for 9-Module Full-Stack RecSys v2 E2E."""
+"""PyTorch 2.8 A100 baseline and merger for full-stack RecSys v2."""
 import argparse, sys
 from pathlib import Path
 import torch

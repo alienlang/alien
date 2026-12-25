@@ -3,11 +3,11 @@
 verbs W4T_PACK_V2 / W4T_GEMV_V2, or W4T_PACK / W4T_GEMV with --layout l3; client
 lib/ml/cuda_quant_w4_turbo.aln) against an FP64 PyTorch reference.
 
-Single command (generates inputs, compiles bench/ml/w4t_parity.aln once, runs it under the GPU lock,
+Single command (generates inputs, compiles w4t_parity.aln once, runs it under the GPU lock,
 compares every output):
 
   export LD_LIBRARY_PATH=/tmp/cuda_libs
-  /tmp/torch_python bench/ml/w4t_parity_pt.py --rt build/alien-ml-rt --data /tmp/w4t_parity
+  /tmp/torch_python w4t_parity_pt.py --rt build/alien-ml-rt --data /tmp/w4t_parity
 
 Inputs: random unsigned INT4 codes [N, K] packed low nibble first into ceil(K/8) u32 words per row (the
 unused high nibbles of a row's last word hold random garbage, which the kernel must ignore), FP32 scales
@@ -24,8 +24,8 @@ FP32 tensor-core accumulation (as in the original fast path, and in the f16/bf16
 outputs far below the case's output scale (heavy cancellation), where the ULP of f16 is tiny; compare runs
 of two daemons with --json / --baseline (fails if any case's max_abs exceeds the baseline's).
 
-  /tmp/torch_python bench/ml/w4t_parity_pt.py --rt <original daemon> --json /tmp/base.json
-  /tmp/torch_python bench/ml/w4t_parity_pt.py --rt build/alien-ml-rt --baseline /tmp/base.json
+  /tmp/torch_python w4t_parity_pt.py --rt <original daemon> --json /tmp/base.json
+  /tmp/torch_python w4t_parity_pt.py --rt build/alien-ml-rt --baseline /tmp/base.json
 """
 import os
 import sys
@@ -45,7 +45,7 @@ torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
+REPO = HERE[:HERE.rindex("/bench/")]
 NPDT = {"f32": np.float32, "f16": np.float16}
 MANT = {"f32": 23, "f16": 10, "bf16": 7}
 EMIN = {"f32": -126, "f16": -14, "bf16": -126}

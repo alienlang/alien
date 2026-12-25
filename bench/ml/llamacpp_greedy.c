@@ -1,4 +1,4 @@
-/* bench/ml/llamacpp_greedy.c -- llama.cpp greedy-decoding reference for bench/ml/llm/bench_qdecode_llamacpp.aln.
+/* llamacpp_greedy.c -- llama.cpp greedy-decoding reference for bench/ml/llm/bench_qdecode_llamacpp.aln.
  *
  * Loads a GGUF with llama.cpp, tokenizes a prompt (BOS added per the model's metadata), greedily decodes
  * n tokens (argmax over the full vocabulary, lowest id among equal maxima), and prints machine-readable

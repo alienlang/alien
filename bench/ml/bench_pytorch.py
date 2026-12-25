@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""bench/ml/bench_pytorch.py -- Reproducible PyTorch benchmark mirror of bench_ml.aln.
+"""bench_pytorch.py -- Reproducible PyTorch benchmark mirror of bench_ml.aln.
 
-Mirrors the exact 5 workloads from bench/ml/bench_ml.aln on CPU or CUDA:
+Mirrors the exact 5 workloads from bench_ml.aln on CPU or CUDA:
   1. gemm_f32_256             (256x256 single matmul + 8x256x256 batched bmm)
   2. minigpt_step_small       (2-layer MiniGPT V=256, T=32, D=64, H=4, B=2 fwd+bwd+AdamW)
   3. fused_rmsnorm_gelu_block (13-op RMSNorm+GELU block: eager vs torch.compile)
@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+sys.path[:0] = map(str, Path(__file__).resolve().parents[:2])
 from _bench_common import write_compact_json
 
 
@@ -639,7 +639,7 @@ def bench_gpt2_kv_decode(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Reproducible PyTorch benchmark mirror of bench/ml/bench_ml.aln"
+        description="Reproducible PyTorch benchmark mirror of bench_ml.aln"
     )
     parser.add_argument(
         "--backend",

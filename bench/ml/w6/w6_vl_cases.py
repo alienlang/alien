@@ -3,7 +3,7 @@
 
   render --model-dir DIR --out-dir DIR [--max-new N]
       Renders the five Wave 5 visual test images (OCR passkey card 448x448, labeled bar chart 512x448, shapes and
-      counting 448x448, Python code screenshot 640x384, 3x3 data table 768x512; bench/ml/bench_qwen3_vl_pt.py) plus a
+      counting 448x448, Python code screenshot 640x384, 3x3 data table 768x512; bench_qwen3_vl_pt.py) plus a
       sixth multi-step diagram-reasoning image (768x512 zig-zag flowchart with a disconnected distractor box), writes
       each as <name>.png and raw <name>.rgb (H x W x 3 u8, row-major) and writes cases.json:
       {"cases": [{"id", "rgb", "png", "width", "height", "question", "prompt_ids", "max_new", "expect"}...],
@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw
 from transformers import AutoTokenizer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from bench_qwen3_vl_pt import _load_font, generate_test_images  # noqa: E402  (the Wave 5 renderer)
+from bench_qwen3_vl_pt import _load_font, generate_test_images  # noqa: E402  (renderer)
 
 EXPECT = {
     "ocr_passkey": [["ORION-8472"], ["NORDIC-9"]],

@@ -1,4 +1,4 @@
-// bench/alien_os/bpk_bench_wasm.mjs -- V8 and JavaScriptCore side of bench/alien_os/bpk_bench_wasm.aln.
+// bpk_bench_wasm.mjs -- V8 and JavaScriptCore side of bpk_bench_wasm.aln.
 //   node|bun bpk_bench_wasm.mjs <module.wasm> <job.json> <output file>
 // Runs the job's operations in order and writes only raw 64-bit words: sizes, results and elapsed milliseconds.
 // The engine version goes to stdout. Workloads, checks, statistics and the report are in Alien.
