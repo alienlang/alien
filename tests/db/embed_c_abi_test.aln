@@ -10,13 +10,15 @@
 ;;;        so a long run probed other keys than the C baseline, whose bit-exact checksums are the module's contract.
 ;;;        434,337,700 PK lookups over 3 rows must match the closed-form checksum.
 ;;; The module's export-c forms only compile into a --lib object, so the Alien harness
-;;; tests/db/fixtures/embed_c_abi_harness.aln (built with --out-obj) drives that object through extern-c, with the
-;;; thin tests/db/fixtures/embed_c_abi_bridge.c (compiled against the generated header) forwarding the alien_*
-;;; lifecycle calls and running the pthread fan-out: both regressions, the 61-bit i64 parameter boundary,
+;;; tests/db/fixtures/embed_c_abi_harness.aln (built with --out-obj) drives that object through extern-c and
+;;; dlopen/dlsym, paired with the Pure-Alien pthread worker tests/db/fixtures/embed_c_abi_worker.aln (built with
+;;; --lib --lib-prefix ech_) for the 8-thread fan-out: both regressions, the 61-bit i64 parameter boundary,
 ;;; alndb_validate_transfer edges, alndb_wal_crc32c against an independent CRC32C, the SQLite3-verified W1/W2/W3
-;;; checksums and 8 concurrent threads. When a compiler links -fsanitize=address,undefined ($ALIEN_CLANG_BIN, then
-;;; clang, then cc), the harness runs again without the 434M-lookup case. ASan and UBSan instrument the C ABI
-;;; bridge including result-buffer loads, and LSan checks the linked process.
+;;; checksums and 8 concurrent threads. The emitted C header alndb.h and POSIX pthread/dlfcn layout assumptions
+;;; are also syntax-checked under strict C11 (-std=c11 -Wall -Wextra -Werror -pedantic). When a compiler links
+;;; -fsanitize=address,undefined ($ALIEN_CLANG_BIN, then clang, then cc), the harness runs again without the
+;;; 434M-lookup case under ASan/LSan + redzone/canary checks, plus a --neg-oob-check negative self-check proving
+;;; an OOB write past byte 1408 is caught.
 ;;; Run from the repository root: ./tests/db/embed_c_abi_test.aln
 
 (import sh :as sh)
@@ -47,16 +49,55 @@
 (def- harness-ok-p ((r any)) -> bool
   (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "EMBED_C_ABI_HARNESS_OK" 0) 0)))
 
-;; Compiles the C bridge with cc and extra flags, links it with the Alien harness object and obj, then runs the
-;; binary with args under timeout(1).
+;; Syntax-checks the emitted C header alndb.h under strict C11, pins every public prototype signature, and pins
+;; the host pthread/dlfcn ABI assumptions relied on by embed_c_abi_harness.aln.
+(def- check-header ((cc str) (tmp str)) -> any !exec
+  (let ((probe (cat "#include <dlfcn.h>\n#include <pthread.h>\n#include \"alndb.h\"\n"
+                    "_Static_assert(sizeof(pthread_mutex_t) <= 128 && sizeof(pthread_cond_t) <= 112"
+                    " && sizeof(pthread_t) == 8, \"pthread sizes\");\n"
+                    "_Static_assert(RTLD_LAZY == 1, \"RTLD_LAZY\");\n"
+                    "uint32_t (*p_abi)(void) = alien_abi_version;\n"
+                    "int32_t (*p_init)(void) = alien_lib_init;\n"
+                    "int32_t (*p_det)(void) = alien_lib_thread_detach;\n"
+                    "int32_t (*p_shut)(void) = alien_lib_shutdown;\n"
+                    "const char *(*p_err)(void) = alien_last_error;\n"
+                    "int64_t (*p_pk)(int64_t, int64_t) = alndb_bench_pk_500k;\n"
+                    "int64_t (*p_idx)(int64_t, int64_t) = alndb_bench_idx_50k;\n"
+                    "int64_t (*p_g)(int64_t, int64_t) = alndb_bench_graph_200k;\n"
+                    "int64_t (*p_agg)(int64_t, int64_t, int64_t) = alndb_bench_agg_ge;\n"
+                    "int64_t (*p_sum)(int64_t, int64_t) = alndb_query_sum_ge;\n"
+                    "int64_t (*p_crc)(int64_t) = alndb_wal_crc32c;\n"
+                    "int64_t (*p_xf)(int64_t, int64_t, int64_t) = alndb_validate_transfer;\n")))
+    (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-pedantic" "-D_DEFAULT_SOURCE"
+                       "-I" tmp "-x" "c" "-")
+                 probe)))
+
+;; True on Linux hosts where linking -rdynamic exports executable symbols to dlopen(NULL).
+(def- linux-host-p () -> bool !exec
+  (fx>= (string-find (at (sh/exec-cmd (list "uname" "-s") "") 1) "Linux" 0) 0))
+
+;; Links the Alien harness, Pure-Alien pthread worker, and embed_c --lib object with cc and extra flags.
+(def- link-harness ((cc str) (flags (list str)) (tmp str) (obj str) (bin str)) -> any !exec
+  (let ((rdyn (if (linux-host-p) (list "-rdynamic") nil)))
+    (sh/exec-cmd (append (cons cc (append rdyn flags))
+                         (list (cat tmp "/harness_aln.o") (cat tmp "/worker_aln.o") obj
+                               "-pthread" "-lm" "-ldl" "-o" bin))
+                 "")))
+
+;; Links and runs the harness binary with args under timeout(1).
 (def- run-harness ((cc str) (flags (list str)) (tmp str) (obj str) (bin str) (args (list str))) -> any !exec
-  (let ((rc (sh/exec-cmd (append (cons cc (append (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-pedantic") flags))
-                                 (list "-I" tmp "tests/db/fixtures/embed_c_abi_bridge.c" (cat tmp "/harness_aln.o") obj
-                                       "-pthread" "-lm" "-o" bin))
-                         "")))
+  (let ((rc (link-harness cc flags tmp obj bin)))
     (if (fx= (at rc 0) 0)
       (sh/exec-cmd (append (list "timeout" "600" bin) args) "")
-      (vec 1 "" (cat "compile failed: " (at rc 2))))))
+      (vec 1 "" (cat "link failed: " (at rc 2))))))
+
+;; True when --neg-oob-check exited non-zero and reported canary + bounds (plus ASan poison when under ASan).
+(def- neg-oob-ok-p ((r any) (expect-asan bool)) -> bool
+  (let ((err (at r 2)))
+    (and (not (fx= (at r 0) 0))
+         (fx>= (string-find err "NEG_OOB_CANARY_CAUGHT" 0) 0)
+         (fx>= (string-find err "NEG_OOB_BOUNDS_CAUGHT" 0) 0)
+         (or (not expect-asan) (fx>= (string-find err "NEG_OOB_ASAN_POISON_DETECTED" 0) 0)))))
 
 ;; Prints the harness stderr when a run failed, so a FAIL names its checks.
 (def- show-failure ((r any)) -> bool !io
@@ -83,38 +124,61 @@
       ((san-cc-p c2 tmp) c2)
       (t ""))))
 
-;; ASan + UBSan + LSan pass (quick mode) with the first sanitizer-capable compiler, else [SKIP].
+;; ASan/LSan + redzone/canary pass (quick mode + --neg-oob-check) with the first sanitizer-capable compiler, else [SKIP].
 (def- sanitizer-pass ((st (list i64)) (tmp str) (obj str)) -> (list i64) (!io !fs-ro !exec)
   (let ((scc (find-san-cc tmp)))
     (if (fx= (len scc) 0)
-      (ec-skip st "C ABI bridge under ASan + UBSan + LSan" "compiler linking -fsanitize=address,undefined ($ALIEN_CLANG_BIN, clang, cc)")
-      (let* ((r (run-harness scc (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
-                             tmp obj (cat tmp "/harness_asan") (list "quick")))
-             (_f (show-failure r)))
-        (ec-check st "C ABI bridge under ASan + UBSan + LSan" (harness-ok-p r))))))
+      (ec-skip st "C ABI harness under ASan/LSan + redzone/canary check"
+               "compiler linking -fsanitize=address,undefined ($ALIEN_CLANG_BIN, clang, cc)")
+      (let* ((bin (cat tmp "/harness_asan"))
+             (r (run-harness scc (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
+                             tmp obj bin (list "quick")))
+             (_f (show-failure r))
+             (rneg (if (harness-ok-p r) (sh/exec-cmd (list "timeout" "60" bin "--neg-oob-check") "") (vec 0 "" "")))
+             (neg-ok (neg-oob-ok-p rneg t))
+             (_fn (if (and (harness-ok-p r) (not neg-ok)) (print (at rneg 2)) nil)))
+        (ec-check st "C ABI harness under ASan/LSan + redzone/canary check (incl. --neg-oob-check)"
+                  (and (harness-ok-p r) neg-ok))))))
 
-;; Builds the Alien harness as a --out-obj object, or returns the failed build result.
+;; Builds the Alien harness as a --out-obj object with --verify-ir, or returns the failed build result.
 (def- build-harness-obj ((tmp str)) -> any (!fs-ro !exec)
   (let* ((hobj (cat tmp "/harness_aln.o"))
-         (r (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--file" "tests/db/fixtures/embed_c_abi_harness.aln"
-                               "--out-obj" hobj) "")))
+         (r (sh/exec-cmd (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--lib-dir" "lib" "--file"
+                               "tests/db/fixtures/embed_c_abi_harness.aln" "--out-obj" hobj) "")))
     (if (and (fx= (at r 0) 0) (sh/file-p hobj)) r (vec 1 "" (cat "harness build failed: " (at r 1) (at r 2))))))
 
-;; Builds the --lib object and header plus the Alien harness object, then runs the harness natively and under
-;; sanitizers.
+;; Builds the Pure-Alien pthread worker as a --lib --lib-prefix ech_ object with --verify-ir.
+(def- build-worker-obj ((tmp str)) -> any (!fs-ro !exec)
+  (let* ((wobj (cat tmp "/worker_aln.o"))
+         (r (sh/exec-cmd (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--lib" "--lib-prefix" "ech_"
+                               "--lib-dir" "lib" "--file" "tests/db/fixtures/embed_c_abi_worker.aln"
+                               "--out-obj" wobj) "")))
+    (if (and (fx= (at r 0) 0) (sh/file-p wobj)) r (vec 1 "" (cat "worker build failed: " (at r 1) (at r 2))))))
+
+;; Builds the --lib object and header plus the Alien harness and worker objects, syntax-checks alndb.h, then runs
+;; the harness natively (including --neg-oob-check) and under ASan/LSan + redzone/canary checks.
 (def- c-abi-checks ((st (list i64)) (tmp str) (cc str)) -> (list i64) (!io !fs-ro !exec)
   (let* ((obj (cat tmp "/embed_c.o"))
          (hdr (cat tmp "/alndb.h"))
+         (bin (cat tmp "/harness"))
          (r1 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--lib-dir" "lib" "--file" "lib/db/embed_c.aln"
                                 "--out-obj" obj "--emit-header" hdr) ""))
          (rh (build-harness-obj tmp))
-         (built (and (fx= (at r1 0) 0) (sh/file-p obj) (sh/file-p hdr) (fx= (at rh 0) 0)))
-         (s1 (ec-check st "build lib/db/embed_c.aln as a --lib object with its C header, and the Alien harness object"
+         (rw (build-worker-obj tmp))
+         (rc-hdr (if (sh/file-p hdr) (check-header cc tmp) (vec 1 "" "header missing")))
+         (built (and (fx= (at r1 0) 0) (sh/file-p obj) (sh/file-p hdr) (fx= (at rh 0) 0) (fx= (at rw 0) 0)
+                     (fx= (at rc-hdr 0) 0)))
+         (s1 (ec-check st "build lib/db/embed_c.aln as a --lib object with its C header, and the Alien harness + worker objects"
                built))
-         (r2 (if built (run-harness cc nil tmp obj (cat tmp "/harness") nil) (vec 1 "" (cat (at r1 2) (at rh 2)))))
+         (r2 (if built (run-harness cc nil tmp obj bin nil)
+                 (vec 1 "" (cat (at r1 2) (at rh 2) (at rw 2) (at rc-hdr 2)))))
          (_f (show-failure r2))
-         (s2 (ec-check s1 "R61-1 size bounds, R61-2 exact probe keys, i64 boundary, transfers, CRC32C, golden checksums, 8 threads"
-               (harness-ok-p r2))))
+         (rneg (if (and built (harness-ok-p r2)) (sh/exec-cmd (list "timeout" "60" bin "--neg-oob-check") "")
+                   (vec 0 "" "")))
+         (neg-ok (neg-oob-ok-p rneg nil))
+         (_fn (if (and built (harness-ok-p r2) (not neg-ok)) (print (at rneg 2)) nil))
+         (s2 (ec-check s1 "R61-1 size bounds, R61-2 exact probe keys, i64 boundary, transfers, CRC32C, golden checksums, 8 threads, --neg-oob-check"
+               (and (harness-ok-p r2) neg-ok))))
     (if built (sanitizer-pass s2 tmp obj) s2)))
 
 ;; Entry point: runs the C-ABI checks (a [SKIP] without a C compiler); exits 1 on any failure.

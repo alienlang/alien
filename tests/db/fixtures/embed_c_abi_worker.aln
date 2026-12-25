@@ -1,0 +1,51 @@
+;;; tests/db/fixtures/embed_c_abi_worker.aln -- Pure-Alien pthread worker for tests/db/fixtures/embed_c_abi_harness.aln
+;;;
+;;; Built as a `--lib --lib-prefix ech_` object so its exported C-ABI entry `ech_worker` can run on foreign OS
+;;; pthreads without colliding with `embed_c.o`'s runtime or `alien_*` lifecycle symbols. Each worker receives a
+;;; 40-byte argument block `{ int64_t *out; int64_t out_bytes; fn_last_err; fn_detach; fn_asan_is_poisoned; }`,
+;;; calls every `alndb_*` export 3 times storing 7 bounds/ASan-checked result slots per round (including
+;;; `alien_last_error() != NULL`), then calls `alien_lib_thread_detach()` and stores its status in slot 21.
+
+(extern-c c-abort "abort" () -> void)
+(extern-c c-pk "alndb_bench_pk_500k" ((n-rows i64) (n-lookups i64)) -> i64)
+(extern-c c-idx "alndb_bench_idx_50k" ((n-rows i64) (n-queries i64)) -> i64)
+(extern-c c-graph "alndb_bench_graph_200k" ((n-nodes i64) (n-edges i64)) -> i64)
+(extern-c c-agg "alndb_bench_agg_ge" ((n-rows i64) (threshold i64) (n-iters i64)) -> i64)
+(extern-c c-crc "alndb_wal_crc32c" ((len i64)) -> i64)
+(extern-c c-xfer "alndb_validate_transfer" ((src i64) (dst i64) (amount i64)) -> i64)
+
+;; Bounds- and ASan-redzone-checked 8-byte store into out[0..limit); aborts immediately on any OOB or poisoned write.
+(def- checked-write-i64 ((out int) (limit i64) (off i64) (val int) (fn-asan int)) -> i64 !ffi
+  (if (or (fx< off 0) (fx> (fx+ off 8) limit)
+          (and (not (ffi-ptr-null? fn-asan))
+               (not (ffi-ptr-null? (call-c-fn (c-fn (c-ptr u64) -> c-ptr) fn-asan (ffi-ptr-add out off) 8)))))
+    (progn (c-abort) -1)
+    (progn (ffi-write-i64 out off val) 0)))
+
+;; Runs rounds k..2, writing 7 checked i64 slots per round into out starting at byte offset k * 56.
+(def- run-rounds ((out int) (limit i64) (fn-last-err int) (fn-asan int) (k i64)) -> i64 !ffi
+  (if (fx>= k 3)
+    0
+    (let ((base (fx* k 56)))
+      (checked-write-i64 out limit base (c-pk 5000 20000) fn-asan)
+      (checked-write-i64 out limit (fx+ base 8) (c-idx 5000 5000) fn-asan)
+      (checked-write-i64 out limit (fx+ base 16) (c-graph 1000 4000) fn-asan)
+      (checked-write-i64 out limit (fx+ base 24) (c-agg 5000 50000 3) fn-asan)
+      (checked-write-i64 out limit (fx+ base 32) (c-crc 4096) fn-asan)
+      (checked-write-i64 out limit (fx+ base 40) (c-xfer 1000 500 300) fn-asan)
+      (checked-write-i64 out limit (fx+ base 48)
+                         (if (ffi-ptr-null? (call-c-fn (c-fn () -> c-ptr) fn-last-err)) 0 1) fn-asan)
+      (run-rounds out limit fn-last-err fn-asan (fx+ k 1)))))
+
+;; C-ABI pthread entry: runs 3 rounds of all exports on this foreign thread, then detaches embed_c's runtime.
+(def ech-worker ((arg int)) -> int !ffi
+  (let ((out (ffi-read-ptr arg 0))
+        (limit (ffi-read-i64 arg 8))
+        (fn-last-err (ffi-read-ptr arg 16))
+        (fn-detach (ffi-read-ptr arg 24))
+        (fn-asan (ffi-read-ptr arg 32)))
+    (run-rounds out limit fn-last-err fn-asan 0)
+    (checked-write-i64 out limit 168 (call-c-fn (c-fn () -> i32) fn-detach) fn-asan)
+    0))
+
+(export-c "ech_worker" ech-worker ((arg c-ptr)) -> c-ptr)

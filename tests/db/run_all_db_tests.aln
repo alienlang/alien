@@ -41,7 +41,7 @@
        (or (equal filt "") (s/contains (sh/basename name) filt))))
 
 ;; The modules of tests/db/fixtures that suites load. Any other runnable .aln file there would be a suite nothing runs.
-(def- db-fixtures () -> (list str) (list "fixtures/chaos_disk.aln" "fixtures/embed_c_abi_harness.aln"))
+(def- db-fixtures () -> (list str) (list "fixtures/chaos_disk.aln" "fixtures/embed_c_abi_harness.aln" "fixtures/embed_c_abi_worker.aln"))
 
 ;; Filter and sort the runnable AlienDB test paths under tests/db/.
 (def- collect-db-files ((names (list str)) (filt str) (acc (list str))) -> (list str)

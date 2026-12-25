@@ -1,7 +1,8 @@
 ;;; tests/db/fixtures/embed_c_abi_harness.aln -- C-ABI contract checks for lib/db/embed_c.aln
 ;;;
-;;; Built by tests/db/embed_c_abi_test.aln with --out-obj and linked against the --lib object and the thin bridge
-;;; tests/db/fixtures/embed_c_abi_bridge.c (lifecycle forwarders plus the pthread fan-out):
+;;; Built by tests/db/embed_c_abi_test.aln with --out-obj and linked against the --lib object and the Pure-Alien
+;;; pthread worker tests/db/fixtures/embed_c_abi_worker.aln (--lib --lib-prefix ech_), resolving the unprefixed
+;;; `alien_*` lifecycle symbols and `ech_worker` via dlopen(NULL)/dlsym:
 ;;;   - size validation (R61-1): row / node counts above 33,554,432 return 0 at once with no error (unchecked, the
 ;;;     PK, index and AlienGraph builders grew the heap for about 20 s and failed out of memory, and every later
 ;;;     allocating call on that thread then failed too), non-positive sizes return 0, and the smallest valid
@@ -16,13 +17,14 @@
 ;;;   - 8 threads calling every export concurrently, each detaching before it exits.
 ;;; Prints EMBED_C_ABI_HARNESS_OK and exits 0 when every check passes; FAIL lines go to stderr and the exit code is 1.
 
-(extern-c c-abi-version "ech_abi_version" () -> u32)
-(extern-c c-lib-init "ech_lib_init" () -> i32)
-(extern-c c-thread-detach "ech_thread_detach" () -> i32)
-(extern-c c-lib-shutdown "ech_lib_shutdown" () -> i32)
-(extern-c c-last-error "ech_last_error" () -> c-ptr)
-(extern-c c-run-threads "ech_run_threads" ((n i32) (out c-ptr)) -> i32)
-(extern-c c-result-at "ech_result_at" ((out c-ptr) (index u64)) -> i64)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-pthread-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+(extern-c c-abort "abort" () -> void)
+(extern-c ech-lib-init "ech_alien_lib_init" () -> i32)
+(extern-c ech-lib-shutdown "ech_alien_lib_shutdown" () -> i32)
 (extern-c c-strnlen "strnlen" ((text c-ptr) (limit u64)) -> u64)
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -34,17 +36,50 @@
 (extern-c c-sum-ge "alndb_query_sum_ge" ((n-rows i64) (threshold i64)) -> i64)
 (extern-c c-agg "alndb_bench_agg_ge" ((n-rows i64) (threshold i64) (n-iters i64)) -> i64)
 
-;; Thread fan-out shape shared with ech_run_threads: 8 workers, 3 rounds of 7 result slots, then a detach status.
+;; Resolved C-ABI symbols from embed_c.o, embed_c_abi_worker.o, and optional ASan runtime hooks (populated in main).
+(struct Syms (hdl int) (abi int) (init int) (detach int) (shut int) (last-err int) (worker int)
+             (asan-poison int) (asan-unpoison int) (asan-check int))
+
+;; Resolves the unprefixed alien_* lifecycle functions, ech_worker, and optional ASan hooks via dlopen(NULL, RTLD_LAZY).
+(def- load-syms () -> Syms !ffi
+  (let ((h (c-dlopen 0 1)))
+    (if (ffi-ptr-null? h)
+      (make-syms 0 0 0 0 0 0 0 0 0 0)
+      (make-syms h (c-dlsym h "alien_abi_version") (c-dlsym h "alien_lib_init")
+                 (c-dlsym h "alien_lib_thread_detach") (c-dlsym h "alien_lib_shutdown")
+                 (c-dlsym h "alien_last_error") (c-dlsym h "ech_worker")
+                 (c-dlsym h "__asan_poison_memory_region") (c-dlsym h "__asan_unpoison_memory_region")
+                 (c-dlsym h "__asan_region_is_poisoned")))))
+
+;; True when every required symbol resolved to a non-NULL function pointer.
+(def- syms-ok-p ((s Syms)) -> bool !ffi
+  (not (or (ffi-ptr-null? (syms-hdl s)) (ffi-ptr-null? (syms-abi s)) (ffi-ptr-null? (syms-init s))
+           (ffi-ptr-null? (syms-detach s)) (ffi-ptr-null? (syms-shut s)) (ffi-ptr-null? (syms-last-err s))
+           (ffi-ptr-null? (syms-worker s)))))
+
+;; Lifecycle wrappers through call-c-fn.
+(def- c-abi-version ((s Syms)) -> i64 !ffi (call-c-fn (c-fn () -> u32) (syms-abi s)))
+(def- c-lib-init ((s Syms)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (syms-init s)))
+(def- c-thread-detach ((s Syms)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (syms-detach s)))
+(def- c-lib-shutdown ((s Syms)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (syms-shut s)))
+(def- c-last-error ((s Syms)) -> int !ffi (call-c-fn (c-fn () -> c-ptr) (syms-last-err s)))
+
+;; Thread fan-out shape shared with embed_c_abi_worker.aln (ech_worker) and run-threads: 8 workers, 3 rounds of 7
+;; result slots, then a detach status (1408 payload bytes + 64-byte trailing redzone/canary).
 (def- n-threads () -> i64 8)
 
-;; Rounds each worker runs (ECH_ITERS).
+;; Rounds each worker runs in embed_c_abi_worker.aln.
 (def- thread-iters () -> i64 3)
 
-;; Result slots per round (ECH_FIELDS): pk, idx, graph, agg, crc, transfer, error-present flag.
+;; Result slots per round: pk, idx, graph, agg, crc, transfer, error-present flag.
 (def- thread-fields () -> i64 7)
 
-;; Slots per worker (ECH_STRIDE): every round's results, then the detach status.
+;; i64 slots per worker: every round's results, then the detach status (22 slots = 176 bytes).
 (def- thread-stride () -> i64 (fx+ (fx* (thread-iters) (thread-fields)) 1))
+
+;; Total valid payload bytes across all 8 workers (8 * 22 * 8 = 1408) and trailing redzone/canary size (64 B).
+(def- thread-buf-bytes () -> i64 (fx* (fx* (n-threads) (thread-stride)) 8))
+(def- redzone-bytes () -> i64 64)
 
 ;; EMBED-MAX-ROWS (33,554,432), the largest row / node count the exports accept.
 (def- embed-max-rows () -> i64 33554432)
@@ -75,8 +110,8 @@
     (t (c-crc a))))
 
 ;; The calling thread's alien_last_error() text, or nil when it is NULL.
-(def- last-error () -> (? str) !ffi
-  (let ((p (c-last-error)))
+(def- last-error ((s Syms)) -> (? str) !ffi
+  (let ((p (c-last-error s)))
     (if (ffi-ptr-null? p) nil
       (let ((n (c-strnlen p 65536)))
         (if (fx= n 65536) "bad alien_last_error: unterminated" (ffi-read-cstr p (fx+ n 1)))))))
@@ -86,8 +121,8 @@
   (if (null e) "(null)" e))
 
 ;; 0 when got == want and the call left no error, else 1 with a FAIL line on stderr.
-(def- expect-ok ((got int) (want int) (what str)) -> i64 (!io !ffi)
-  (let ((e (last-error)))
+(def- expect-ok ((s Syms) (got int) (want int) (what str)) -> i64 (!io !ffi)
+  (let ((e (last-error s)))
     (if (and (= got want) (null e))
       0
       (progn
@@ -95,8 +130,8 @@
         1))))
 
 ;; 0 when the call returned 0 with an error message containing needle, else 1 with a FAIL line on stderr.
-(def- expect-err ((got int) (needle str) (what str)) -> i64 (!io !ffi)
-  (let ((e (last-error)))
+(def- expect-err ((s Syms) (got int) (needle str) (what str)) -> i64 (!io !ffi)
+  (let ((e (last-error s)))
     (if (and (= got 0) (not (null e)) (fx>= (string-find e needle 0) 0))
       0
       (progn
@@ -104,15 +139,15 @@
         1))))
 
 ;; Runs the cases strictly in order (each reads the error its own call left) and returns the failure count.
-(def- run-cases ((cs (list Case)) (fails i64)) -> i64 (!io !ffi)
+(def- run-cases ((s Syms) (cs (list Case)) (fails i64)) -> i64 (!io !ffi)
   (if (null cs)
     fails
     (let* ((k (car cs))
            (got (call-export (case-op k) (case-a k) (case-b k) (case-c k)))
            (f (if (eq (case-kind k) 'ok)
-                (expect-ok got (case-want k) (case-what k))
-                (expect-err got (case-needle k) (case-what k)))))
-      (run-cases (cdr cs) (fx+ fails f)))))
+                (expect-ok s got (case-want k) (case-what k))
+                (expect-err s got (case-needle k) (case-what k)))))
+      (run-cases s (cdr cs) (fx+ fails f)))))
 
 ;; Oversized and non-positive sizes are rejected before any table is built; the smallest valid requests compute
 ;; (balance(0) = 13; one AlienGraph node holds 20 edges, G1 13 + G3 20).
@@ -207,64 +242,204 @@
 (def- thread-want ((refs (list int)) (f i64)) -> int
   (cond ((fx< f 5) (nth f refs)) ((fx= f 5) 1) (t 0)))
 
-;; Read each result through the instrumented C bridge before comparing it in Alien.
-(def- slot-mismatches ((buf int) (off int) (refs (list int)) (s i64) (left i64) (bad i64)) -> i64 !ffi
+;; Distinct non-zero odd canary byte for redzone offset i.
+(def- canary-byte ((i i64)) -> i64
+  (fxor (fxand (fx+ (fx* i 37) 165) 255) 1))
+
+;; Fills buf[off+i .. off+n) with the non-zero redzone canary pattern.
+(def- fill-canary ((buf int) (off i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-u8 buf (fx+ off i) (canary-byte i)) (fill-canary buf off (fx+ i 1) n))))
+
+;; True when every byte in buf[off+i .. off+n) still matches its redzone canary.
+(def- canary-ok-p ((buf int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 buf (fx+ off i)) (canary-byte i))
+     (canary-ok-p buf off (fx+ i 1) n))
+    (t nil)))
+
+;; Optional ASan manual redzone poisoning/unpoisoning and poison query helpers (no-op / false outside ASan).
+(def- asan-poison ((s Syms) (p int) (n i64)) -> i64 !ffi
+  (if (ffi-ptr-null? (syms-asan-poison s)) 0
+    (progn (call-c-fn (c-fn (c-ptr u64) -> void) (syms-asan-poison s) p n) 0)))
+
+(def- asan-unpoison ((s Syms) (p int) (n i64)) -> i64 !ffi
+  (if (ffi-ptr-null? (syms-asan-unpoison s)) 0
+    (progn (call-c-fn (c-fn (c-ptr u64) -> void) (syms-asan-unpoison s) p n) 0)))
+
+(def- asan-poisoned-p ((s Syms) (p int) (n i64)) -> bool !ffi
+  (and (not (ffi-ptr-null? (syms-asan-check s)))
+       (not (ffi-ptr-null? (call-c-fn (c-fn (c-ptr u64) -> c-ptr) (syms-asan-check s) p n)))))
+
+;; Bounds- and ASan-checked i64 read at slot index within buf[0..1408); aborts immediately on OOB or poison.
+(def- c-result-at ((s Syms) (buf int) (index i64)) -> int (!io !ffi)
+  (let ((off (fx* index 8)))
+    (if (or (fx< off 0) (fx> (fx+ off 8) (thread-buf-bytes)) (asan-poisoned-p s (ffi-ptr-add buf off) 8))
+      (progn (print-err (cat "FAIL OOB read at byte offset " (str off))) (c-abort) 0)
+      (ffi-read-i64 buf off))))
+
+;; Bounds- and ASan-checked i64 write at byte offset off within buf[0..limit); returns < 0 with diagnostic on OOB.
+(def- checked-write-i64 ((s Syms) (buf int) (limit i64) (off i64) (val int)) -> i64 (!io !ffi)
+  (cond
+    ((or (fx< off 0) (fx> (fx+ off 8) limit))
+     (progn (print-err (cat "NEG_OOB_BOUNDS_CAUGHT: byte offset " (str off) " >= " (str limit))) -1))
+    ((asan-poisoned-p s (ffi-ptr-add buf off) 8)
+     (progn (print-err (cat "NEG_OOB_ASAN_CAUGHT: poisoned byte offset " (str off))) -2))
+    (t (progn (ffi-write-i64 buf off val) 0))))
+
+;; Spawns workers i..n-1 with 40-byte WorkerArg blocks { out, out_bytes, fn_last_err, fn_detach, fn_asan_check }.
+(def- spawn-workers ((s Syms) (th int) (args int) (buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    i
+    (let* ((arg (ffi-ptr-add args (fx* i 40)))
+           (slice-bytes (fx* (thread-stride) 8))
+           (slot (ffi-ptr-add buf (fx* i slice-bytes))))
+      (ffi-write-ptr arg 0 slot)
+      (ffi-write-i64 arg 8 slice-bytes)
+      (ffi-write-ptr arg 16 (syms-last-err s))
+      (ffi-write-ptr arg 24 (syms-detach s))
+      (ffi-write-ptr arg 32 (syms-asan-check s))
+      (if (fx= (c-pthread-create (ffi-ptr-add th (fx* i 8)) 0 (syms-worker s) arg) 0)
+        (spawn-workers s th args buf (fx+ i 1) n)
+        i))))
+
+;; Joins started workers i..started-1; aborts on join failure so the shared result buffer is never freed under a live thread.
+(def- join-workers ((th int) (i i64) (started i64)) -> i64 !ffi
+  (if (fx>= i started)
+    0
+    (progn
+      (if (not (fx= (c-pthread-join (ffi-read-u64 th (fx* i 8)) 0) 0)) (c-abort) nil)
+      (join-workers th (fx+ i 1) started))))
+
+;; Initializes the worker runtime, runs n OS pthreads via pthread_create/pthread_join, shuts down the worker runtime.
+(def- run-threads ((s Syms) (n i64) (buf int)) -> i64 !ffi
+  (if (or (fx< n 1) (fx> n 16) (ffi-ptr-null? buf) (not (fx= (ech-lib-init) 0)))
+    -1
+    (let ((th (c-calloc n 8))
+          (args (c-calloc n 40)))
+      (if (or (ffi-ptr-null? th) (ffi-ptr-null? args))
+        (progn
+          (if (not (ffi-ptr-null? th)) (c-free th) nil)
+          (if (not (ffi-ptr-null? args)) (c-free args) nil)
+          (ech-lib-shutdown)
+          -1)
+        (let* ((started (spawn-workers s th args buf 0 n))
+               (_j (join-workers th 0 started))
+               (shut (ech-lib-shutdown)))
+          (c-free args)
+          (c-free th)
+          (if (fx= shut 0) started -1))))))
+
+;; Read each result from the worker buffer with bounds/ASan checks before comparing it in Alien.
+(def- slot-mismatches ((s Syms) (buf int) (off i64) (refs (list int)) (idx i64) (left i64) (bad i64)) -> i64 (!io !ffi)
   (if (fx= left 0)
     bad
-    (let ((got (c-result-at buf (+ off s))))
-      (slot-mismatches buf off refs (fx+ s 1) (fx- left 1)
-                       (if (= got (thread-want refs (fxmod s (thread-fields)))) bad (fx+ bad 1))))))
+    (let ((got (c-result-at s buf (fx+ off idx))))
+      (slot-mismatches s buf off refs (fx+ idx 1) (fx- left 1)
+                       (if (= got (thread-want refs (fxmod idx (thread-fields)))) bad (fx+ bad 1))))))
 
 ;; Mismatches across workers t, ..., started - 1: every result slot, plus a nonzero detach status.
-(def- worker-mismatches ((buf int) (refs (list int)) (t0 i64) (started i64) (bad i64)) -> i64 !ffi
+(def- worker-mismatches ((s Syms) (buf int) (refs (list int)) (t0 i64) (started i64) (bad i64)) -> i64 (!io !ffi)
   (if (fx>= t0 started)
     bad
     (let* ((off (fx* t0 (thread-stride)))
            (n (fx* (thread-iters) (thread-fields)))
-           (b1 (slot-mismatches buf off refs 0 n bad))
-           (det (c-result-at buf (+ off n))))
-      (worker-mismatches buf refs (fx+ t0 1) started (if (= det 0) b1 (fx+ b1 1))))))
+           (b1 (slot-mismatches s buf off refs 0 n bad))
+           (det (c-result-at s buf (fx+ off n))))
+      (worker-mismatches s buf refs (fx+ t0 1) started (if (= det 0) b1 (fx+ b1 1))))))
 
-;; Runs 8 concurrent workers through the bridge; every result must equal the single-threaded one (the same
-;; arguments ech_worker uses), each worker must see no error and detach cleanly.
-(def- check-threads () -> i64 (!io !ffi)
+;; Runs 8 concurrent workers through pthread_create/ech_worker over a 1408-byte payload + 64-byte ASan-poisoned
+;; canary redzone; every result must equal the single-threaded one, each worker must detach cleanly, and the
+;; trailing redzone canary must remain untouched.
+(def- check-threads ((s Syms)) -> i64 (!io !ffi)
   (let* ((refs (list (c-pk 5000 20000) (c-idx 5000 5000) (c-graph 1000 4000) (c-agg 5000 50000 3) (c-crc 4096)))
-         (buf (c-calloc (fx* (n-threads) (thread-stride)) 8))
-         (started (if (ffi-ptr-null? buf) 0 (c-run-threads (n-threads) buf)))
-         (total (if (ffi-ptr-null? buf) 0 (worker-mismatches buf refs 0 started 0)))
-         (_free (if (ffi-ptr-null? buf) nil (c-free buf))))
-    (if (and (fx= started (n-threads)) (fx= total 0))
-      0
-      (progn (print-err (cat "FAIL threads: started=" (str started) " mismatches=" (str total))) 1))))
+         (pay (thread-buf-bytes))
+         (rz (redzone-bytes))
+         (buf (c-calloc 1 (fx+ pay rz))))
+    (if (ffi-ptr-null? buf)
+      (progn (print-err "FAIL threads: calloc failed") 1)
+      (let* ((_c (fill-canary buf pay 0 rz))
+             (_p (asan-poison s (ffi-ptr-add buf pay) rz))
+             (asan-ok (or (ffi-ptr-null? (syms-asan-check s))
+                          (and (not (asan-poisoned-p s buf pay))
+                               (asan-poisoned-p s (ffi-ptr-add buf pay) rz))))
+             (started (run-threads s (n-threads) buf))
+             (total (worker-mismatches s buf refs 0 started 0))
+             (_u (asan-unpoison s (ffi-ptr-add buf pay) rz))
+             (canary-ok (canary-ok-p buf pay 0 rz))
+             (_f (c-free buf)))
+        (if (and (fx= started (n-threads)) (fx= total 0) asan-ok canary-ok)
+          0
+          (progn
+            (print-err (cat "FAIL threads: started=" (str started) " mismatches=" (str total)
+                            " asan=" (if asan-ok "ok" "bad") " canary=" (if canary-ok "ok" "corrupt")))
+            1))))))
+
+;; Negative self-check (--neg-oob-check): proves that an OOB write past byte 1408 is caught by ASan redzone
+;; poisoning (under ASan), by the trailing canary check, and by the strict < 1408 bounds guard (exits 2).
+(def- neg-oob-check ((s Syms)) -> i64 (!io !ffi)
+  (let* ((pay (thread-buf-bytes))
+         (rz (redzone-bytes))
+         (buf (c-calloc 1 (fx+ pay rz))))
+    (if (ffi-ptr-null? buf)
+      (progn (print-err "FAIL neg-oob: calloc failed") 0)
+      (let* ((_c0 (fill-canary buf pay 0 rz))
+             (_p0 (asan-poison s (ffi-ptr-add buf pay) rz))
+             (has-asan (not (ffi-ptr-null? (syms-asan-check s))))
+             (asan-hit (if has-asan (asan-poisoned-p s (ffi-ptr-add buf pay) 8) t))
+             (_ma (if (and has-asan asan-hit) (print-err "NEG_OOB_ASAN_POISON_DETECTED") nil))
+             (_u0 (asan-unpoison s (ffi-ptr-add buf pay) rz))
+             (_corrupt (ffi-write-u8 buf pay 0))
+             (canary-caught (not (canary-ok-p buf pay 0 rz)))
+             (_mc (if canary-caught (print-err "NEG_OOB_CANARY_CAUGHT") nil))
+             (_c1 (fill-canary buf pay 0 rz))
+             (_p1 (asan-poison s (ffi-ptr-add buf pay) rz))
+             (wrc (checked-write-i64 s buf pay pay 42))
+             (_u1 (asan-unpoison s (ffi-ptr-add buf pay) rz))
+             (_f (c-free buf)))
+        (if (and asan-hit canary-caught (fx< wrc 0))
+          2
+          (progn (print-err "FAIL neg-oob: expected OOB write past byte 1408 to be rejected") 0))))))
 
 ;; Every check after a successful init, in the original order; the 434M-lookup case is skipped when quick.
-(def- run-checks ((quick bool)) -> i64 (!io !ffi)
-  (let* ((f0 (if quick 0 (run-cases (probe-cases) 0)))
-         (f1 (run-cases (size-cases) f0))
-         (f2 (run-cases (i61-cases) f1))
-         (f3 (run-cases (crc-cases) f2))
-         (f4 (run-cases (golden-cases) f3))
-         (f5 (fx+ f4 (check-threads)))
-         (det (c-thread-detach))
-         (shut (c-lib-shutdown)))
+(def- run-checks ((s Syms) (quick bool)) -> i64 (!io !ffi)
+  (let* ((f0 (if quick 0 (run-cases s (probe-cases) 0)))
+         (f1 (run-cases s (size-cases) f0))
+         (f2 (run-cases s (i61-cases) f1))
+         (f3 (run-cases s (crc-cases) f2))
+         (f4 (run-cases s (golden-cases) f3))
+         (f5 (fx+ f4 (check-threads s)))
+         (det (c-thread-detach s))
+         (shut (c-lib-shutdown s)))
     (if (and (fx= det 0) (fx= shut 0))
       f5
       (progn (print-err (cat "FAIL detach=" (str det) " shutdown=" (str shut))) (fx+ f5 1)))))
 
-;; True when argv[1] is "quick".
-(def- quick-p ((argv (list str))) -> bool
-  (and (fx> (len argv) 1) (equal (nth 1 argv) "quick")))
+;; True when argv[1] equals flag.
+(def- arg1-eq-p ((argv (list str)) (flag str)) -> bool
+  (and (fx> (len argv) 1) (equal (nth 1 argv) flag)))
 
-;; Entry point: ABI version and init gates, then every check; exit status 1 on any failure.
+;; Entry point: symbol resolution, optional --neg-oob-check, ABI version/init gates, then every check.
 (def main () -> i64 (!io !ffi)
-  (let ((abi (c-abi-version)))
-    (cond
-      ((not (= abi 1))
-       (progn (print-err (cat "FAIL alien_abi_version=" (str abi))) 1))
-      ((not (fx= (c-lib-init) 0))
-       (progn (print-err (cat "FAIL alien_lib_init: " (err-text (last-error)))) 1))
-      (t
-       (let ((fails (run-checks (quick-p (sys-argv)))))
-         (if (fx> fails 0)
-           (progn (print-err (cat "embed_c ABI harness: " (str fails) " failure(s)")) 1)
-           (progn (print "EMBED_C_ABI_HARNESS_OK") 0)))))))
+  (let ((s (load-syms)))
+    (if (not (syms-ok-p s))
+      (progn
+        (if (not (ffi-ptr-null? (syms-hdl s))) (c-dlclose (syms-hdl s)) nil)
+        (print-err "FAIL dlsym: could not resolve embed_c lifecycle or ech_worker symbols")
+        1)
+      (let* ((argv (sys-argv))
+             (rc (cond
+                   ((arg1-eq-p argv "--neg-oob-check") (neg-oob-check s))
+                   ((not (= (c-abi-version s) 1))
+                    (progn (print-err (cat "FAIL alien_abi_version=" (str (c-abi-version s)))) 1))
+                   ((not (fx= (c-lib-init s) 0))
+                    (progn (print-err (cat "FAIL alien_lib_init: " (err-text (last-error s)))) 1))
+                   (t
+                    (let ((fails (run-checks s (arg1-eq-p argv "quick"))))
+                      (if (fx> fails 0)
+                        (progn (print-err (cat "embed_c ABI harness: " (str fails) " failure(s)")) 1)
+                        (progn (print "EMBED_C_ABI_HARNESS_OK") 0)))))))
+        (c-dlclose (syms-hdl s))
+        rc))))
