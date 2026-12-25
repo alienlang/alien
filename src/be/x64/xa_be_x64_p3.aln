@@ -2,6 +2,7 @@
 ;;;   1. Frameless true-leaf prologue elision (call-free, non-ISR, 0-alloca, 0-spill, inline/tail-jump trap only)
 ;;;   2. CFG-aware worst-case x86-64 stack frame byte accounting for whole-entry bounded-recursion certificates
 ;;;   3. Multi-word `raw-mv` `call.rt` lowering hook (zero TC gs:[224] access)
+;;;   4. Strict `-O2` MIR peephole dropping a redundant tag-clearing `and` after a constant `shl`/`shlx`
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-x64-p3- namespace).
 ;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
 
@@ -160,3 +161,53 @@
     (if (xa-air-int-call-raw-mv-p ins)
       (xa-be-x64-emit-recv-raw-mv-pub rdsts loc-map vmap fr st1)
       (xa-be-x64-mv-post-clear dsts rdsts (xa-be-x64-emit-recv-results rdsts loc-map vmap fr st1)))))
+
+;; True iff tag-clearing negative `mask` clears only bits below `sh` (`3..63`, a MIR fixnum witness): `and` after `shl/shlx` is a no-op.
+(def xa-be-x64-pp-shl-mask-noop-p ((sh i64) mask) -> bool
+  (and (numberp mask) (not (f64p mask)) (< mask 0) (= (mod mask 8) 0) (fx>= sh 3) (fx<= sh 63)
+       (or (fx>= sh 63)
+           (let ((inv (- -1 mask)))
+             (if (fx<= sh 59) (and (xa-air-s3-fixnum-p inv) (fx< inv (fxshl 1 sh))) (< inv (xa-air-opt-kb-pow2 sh)))))))
+
+;; Drop register key `r` from constant map `cm` if present.
+(def- xa-be-x64-pp-sa-del (cm r) (if (has cm r) (del cm r) cm))
+
+;; Update register constant map `cm` across non-branching x64 MIR `ins` (cleared on labels/calls/unknown writes).
+(def- xa-be-x64-pp-sa-step-cm (ins cm)
+  (let ((op (car ins)))
+    (case op
+      ((0 9 59) nil)
+      (4 (let ((r (nth 1 ins)) (k (nth 2 ins))) (if (and (numberp k) (not (f64p k))) (put cm r k) (xa-be-x64-pp-sa-del cm r))))
+      ((27 163) (let ((d (nth 1 ins))) (if (fx= d (nth 2 ins)) (put cm d 0) (xa-be-x64-pp-sa-del cm d))))
+      (1 (let* ((d (nth 1 ins)) (s (nth 2 ins))) (if (has cm s) (put cm d (get cm s)) (xa-be-x64-pp-sa-del cm d))))
+      ((5 6 7 8 10 13 22 28 3 39 41 43 45 142 144 188 211 263 388) cm)
+      ((2 11 12 14 15 16 23 24 25 26 29 30 31 32 33 34 35 36 37 38 40 42 44 56 70 120 135 141 143 148 187 189 245 246 247 261 271 272 384 385 386 392)
+       (xa-be-x64-pp-sa-del cm (nth 1 ins)))
+      (76 (xa-be-x64-pp-sa-del cm (nth 2 ins)))
+      (else (map)))))
+
+;; True iff `xs` has any `shr-ri`: a later peephole could leave a bare `shl; shr` pair, which changes MIR value kinds.
+(def- xa-be-x64-pp-has-shr-p (xs) -> bool
+  (cond ((null xs) nil) ((fx= (car (car xs)) 35) t) (t (xa-be-x64-pp-has-shr-p (cdr xs)))))
+
+;; Strictly `-O2` x64 MIR peephole: drop redundant `(31 d mask)` (`and d, mask`) right after `(34 d k)` (`shl`) or
+;; rewrite `(384 d d c) (31 d mask)` (`shlx` with known constant `c`) to `(34 d k)` (R1 fixnum witness) when flags are dead.
+(def xa-be-x64-pp-shl-and-rw (xs) (if (xa-be-x64-pp-has-shr-p xs) xs (xa-be-x64-pp-sa-loop xs xs (map) nil nil)))
+
+;; Tail-recursive worker for `xa-be-x64-pp-shl-and-rw`; returns `orig` untouched when no site matches.
+(def- xa-be-x64-pp-sa-loop (orig xs cm acc chg)
+  (if (null xs) (if chg (reverse acc) orig)
+    (let* ((i0 (car xs)) (r1 (cdr xs)) (op (car i0))
+           (sh (cond
+                 ((and (fx= op 34) (numberp (nth 2 i0)) (not (f64p (nth 2 i0)))) (xa-air-opt-kb-shcount (nth 2 i0)))
+                 ((and (fx= op 384) (fx= (nth 1 i0) (nth 2 i0)) (not (null cm)) (has cm (nth 3 i0)))
+                  (xa-air-opt-kb-shcount (get cm (nth 3 i0))))
+                 (t 0)))
+           (d (if (fx> sh 0) (nth 1 i0) -1))
+           (drop (and (fx> sh 0) (pairp r1) (fx= (car (car r1)) 31) (fx= (nth 1 (car r1)) d)
+                      (xa-be-x64-pp-shl-mask-noop-p sh (nth 2 (car r1)))
+                      (xa-be-x64-peep-flags-dead-next-p (cdr r1) nil 16)))
+           (cm1 (xa-be-x64-pp-sa-step-cm i0 (if (null cm) (map) cm))))
+      (if drop
+        (xa-be-x64-pp-sa-loop orig (cdr r1) cm1 (cons (if (fx= op 384) (list 34 d sh) i0) acc) t)
+        (xa-be-x64-pp-sa-loop orig r1 cm1 (cons i0 acc) chg)))))

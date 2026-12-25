@@ -1457,9 +1457,122 @@
          (eq (at r-ddb-wrap 0) 'ok) (equal (at r-ddb-wrap 1) ir-ddb-wrap)
          (eq (at r-ddb-257 0) 'ok) (equal (at r-ddb-257 1) ir-ddb-257))))
 
+;; True when x64 MIR instruction list `ir` contains `(31 <reg> -8)` (`and $-8`).
+(def- xa-be-x64-ir-has-and8-p (ir) -> bool
+  (cond ((null ir) nil)
+        ((and (pairp (car ir)) (equal (car (car ir)) 31) (pairp (cdr (car ir))) (pairp (cddr (car ir)))
+              (equal (nth 2 (car ir)) -8)) t)
+        (t (xa-be-x64-ir-has-and8-p (cdr ir)))))
+
+;; Build Astra H2 AIR module with `l.val.bits` reading dst-1 `q` or dst-0 `a` of `(facts fix)` call.
+(def- xa-be-x64-w4pa-h2-src ((v str)) -> str
+  (cat "(air-module m (func pairfn () -> (val val) (attrs (effects write alloc move hp)) "
+       "(block e () (= (f0 val) (h.const (i 4))) (= (p ptr) (l.alloc (i 24) (i 6152))) "
+       "(l.store (type val) p (i 8) f0) (l.store (type val) p (i 16) f0) (= (h val) (l.tag p (i 1))) (ret f0 h))) "
+       "(func f ((k i64)) -> (val val) (attrs loop-opt (effects write alloc move hp trap)) "
+       "(block e ((k i64)) (= ((a val) (q val)) (call (sym pairfn)) (facts fix)) "
+       "(= (b i64) (l.val.bits " v ")) (= (c i64) (l.add b (i 8))) "
+       "(= (w val) (l.fix.word c)) (= ((a2 val) (_q2 val)) (call (sym pairfn))) "
+       "(= (g b1) (l.lt k (i 0))) (br g (t0) (f0))) "
+       "(block t0 () (ret w a2)) (block f0 () (ret a2 w))))"))
+
+;; Verify Astra H2: `xa-be-x64-op-shl3-p` MUST NOT trust dst-1 `(facts fix)` through `(l.add b (i 8))`,
+;; emitting `and $-8` on `l.fix.word` for dst-1 `q` while eliding it on the dst-0 `a` positive control.
+(def- xa-be-x64-w4pa-h2-selftest () -> bool
+  (let* ((r1 (xa-air-parse-str (xa-be-x64-w4pa-h2-src "q")))
+         (r0 (xa-air-parse-str (xa-be-x64-w4pa-h2-src "a"))))
+    (if (or (xa-air-err-p r1) (xa-air-err-p r0)) nil
+      (let* ((pf1 (car (xa-air-mod-funcs (cdr r1)))) (fd1 (xa-air-opt-o2-guard-fold-fn (nth 1 (xa-air-mod-funcs (cdr r1)))))
+             (pf0 (car (xa-air-mod-funcs (cdr r0)))) (fd0 (xa-air-opt-o2-guard-fold-fn (nth 1 (xa-air-mod-funcs (cdr r0)))))
+             (t1 (xa-air-print-fn fd1)) (t0 (xa-air-print-fn fd0))
+             (m1 (xa-air-mk-mod "h2d1" nil (list pf1 fd1) nil))
+             (m0 (xa-air-mk-mod "h2d0" nil (list pf0 fd0) nil))
+             (c1 (xa-be-x64-compile-mod-opts m1 (map) (xa-cmod-new) nil nil))
+             (c0 (xa-be-x64-compile-mod-opts m0 (map) (xa-cmod-new) nil nil))
+             (ir1 (if (xa-air-err-p c1) nil (nth 1 (nth 0 (cdr c1)))))
+             (ir0 (if (xa-air-err-p c0) nil (nth 1 (nth 0 (cdr c0))))))
+        (and (fx>= (string-find t1 "(l.add b (i 8))" 0) 0) (fx>= (string-find t0 "(l.add b (i 8))" 0) 0)
+             (not (xa-air-err-p c1)) (not (xa-air-err-p c0))
+             (car (xa-be-x64-check-ir ir1 nil 0)) (car (xa-be-x64-check-ir ir0 nil 0))
+             (xa-be-x64-ir-has-and8-p ir1) (not (xa-be-x64-ir-has-and8-p ir0)))))))
+
+;; Verify Wave-4P-A x64 MIR `shl`/`shlx` + `and` peephole with legal imm32 masks, 59/60/63 helpers, and H2 lowering.
+(def- xa-be-x64-w4pa-selftest ()
+  (let* ((h59 (and (xa-be-x64-pp-shl-mask-noop-p 59 -576460752303423488)
+                   (not (xa-be-x64-pp-shl-mask-noop-p 59 -576460752303423489))))
+         (h60 (and (xa-be-x64-pp-shl-mask-noop-p 60 -1152921504606846976)
+                   (not (xa-be-x64-pp-shl-mask-noop-p 60 -1152921504606846977))))
+         (h63 (and (xa-be-x64-pp-shl-mask-noop-p 63 -9223372036854775808)
+                   (not (xa-be-x64-pp-shl-mask-noop-p 62 -9223372036854775808))))
+         (p1 (xa-be-x64-pp-shl-and-rw '((34 0 3) (31 0 -8) (21))))
+         (p2 (xa-be-x64-pp-shl-and-rw '((4 1 3) (384 0 0 1) (31 0 -8) (21))))
+         (p31 (xa-be-x64-pp-shl-and-rw '((34 0 31) (31 0 -2147483648) (21))))
+         (p32 (xa-be-x64-pp-shl-and-rw '((34 0 32) (31 0 -2147483648) (21))))
+         (n30 '((34 0 30) (31 0 -2147483648) (21)))
+         (n1 '((4 1 2) (384 0 0 1) (31 0 -8) (21)))
+         (n2 '((34 0 3) (31 0 -16) (21)))
+         (n3 '((34 0 3) (31 0 -8) (5 "e" ".L1") (21)))
+         (n4 '((4 1 3) (384 0 2 1) (31 0 -8) (21)))
+         ;; R6: `shl 1|2` is no fixnum witness, so its `and -2|-4` must stay as the MIR raw barrier.
+         (n5 '((34 0 1) (31 0 -2) (21)))
+         (n6 '((4 1 2) (384 0 0 1) (31 0 -4) (21)))
+         ;; R7 + R8: any `shr-ri` in the function keeps every `and`, also past an `and`, a move, a label or a `movsxd`.
+         (n7 '((34 0 3) (31 0 -8) (35 0 3) (21)))
+         (n8 '((34 0 3) (31 0 -8) (31 0 -1) (35 0 3) (21)))
+         (n9 '((4 1 3) (384 0 0 1) (31 0 -8) (1 2 0) (0 7) (35 2 3) (21)))
+         (n10 '((34 0 3) (31 0 -8) (145 32 2 2) (35 0 3) (21)))
+         (n11 '((35 2 1) (34 0 3) (31 0 -8) (21)))
+         ;; R8: masks that keep a tag bit (`-1`, `-2`, `-4`) are MIR raw barriers even after `shl 3`.
+         (n12 '((34 0 3) (31 0 -2) (21)))
+         (n13 '((34 0 3) (31 0 -4) (21)))
+         (n14 '((4 1 3) (384 0 0 1) (31 0 -2) (21)))
+         (n15 '((34 0 3) (31 0 -1) (21)))
+         (n-pop '((4 4 3) (19 2) (384 0 0 4) (31 0 -8) (21))))
+    (if (and h59 h60 h63
+             (equal p1 '((34 0 3) (21)))
+             (equal p2 '((4 1 3) (34 0 3) (21)))
+             (equal p31 '((34 0 31) (21)))
+             (equal p32 '((34 0 32) (21)))
+             (eq (xa-be-x64-pp-shl-and-rw n30) n30)
+             (eq (xa-be-x64-pp-shl-and-rw n1) n1)
+             (eq (xa-be-x64-pp-shl-and-rw n2) n2)
+             (eq (xa-be-x64-pp-shl-and-rw n3) n3)
+             (eq (xa-be-x64-pp-shl-and-rw n4) n4)
+             (eq (xa-be-x64-pp-shl-and-rw n5) n5)
+             (eq (xa-be-x64-pp-shl-and-rw n6) n6)
+             (eq (xa-be-x64-pp-shl-and-rw n7) n7)
+             (eq (xa-be-x64-pp-shl-and-rw n8) n8)
+             (eq (xa-be-x64-pp-shl-and-rw n9) n9)
+             (eq (xa-be-x64-pp-shl-and-rw n10) n10)
+             (eq (xa-be-x64-pp-shl-and-rw n11) n11)
+             (eq (xa-be-x64-pp-shl-and-rw n12) n12)
+             (eq (xa-be-x64-pp-shl-and-rw n13) n13)
+             (eq (xa-be-x64-pp-shl-and-rw n14) n14)
+             (eq (xa-be-x64-pp-shl-and-rw n15) n15)
+             (eq (xa-be-x64-pp-shl-and-rw n-pop) n-pop)
+             (xa-be-x64-w4pa-h2-selftest))
+      t
+      (error "x64 selftest: w4pa shl-and peephole / h2 failed"))))
+
+;; Build the function label map used by `xa-be-x64-selftest`.
+(def- xa-be-x64-st-fn-lbl-map ()
+  (let* ((m (map))
+         (m (put m "helper" (list "xfn_helper" "xclo_helper" 7)))
+         (m (put m "arith_ops" (list "xfn_arith_ops" "xclo_arith_ops" 4)))
+         (m (put m "fp10_mix" (list "xfn_fp10_mix" "xclo_fp10_mix" 11)))
+         (m (put m "simd_mem" (list "xfn_simd_mem" "xclo_simd_mem" 2)))
+         (m (put m "arena_catch_mv" (list "xfn_arena_catch_mv" "xclo_arena_catch_mv" 2)))
+         (m (put m "tc_catch" (list "xfn_tc_catch" "xclo_tc_catch" 3)))
+         (m (put m "tail_fp_target" (list "xfn_tail_fp_target" "xclo_tail_fp_target" 2)))
+         (m (put m "tail_fp_swap" (list "xfn_tail_fp_swap" "xclo_tail_fp_swap" 2)))
+         (m (put m "tail_leaf" (list "xfn_tail_leaf" "xclo_tail_leaf" 2)))
+         (m (put m "self_gc" (list "xfn_self_gc" "xclo_self_gc" 1))))
+    (put m "m3_features" (list "xfn_m3_features" "xclo_m3_features" 4))))
+
 ;; Main x86-64 backend selftest suite.
 (def xa-be-x64-selftest () (!try)
-  (let* ((_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
+  (let* ((_w4pa-check (xa-be-x64-w4pa-selftest))
+         (_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
          (_lsr-sw2-check (xa-be-x64-lsr-sw2-selftest))
          (_sw-live-check (xa-be-x64-sw-live-selftest))
          (_bs-scrub-check (xa-be-x64-backedge-scrub-selftest))
@@ -1545,19 +1658,7 @@
          (pr (xa-air-parse-str air-src))
          (parsed-ok (car pr))
          (mod-ir (if parsed-ok (cdr pr) nil))
-         (fn-lbl-map (let* ((m (map))
-                            (m (put m "helper" (list "xfn_helper" "xclo_helper" 7)))
-                            (m (put m "arith_ops" (list "xfn_arith_ops" "xclo_arith_ops" 4)))
-                            (m (put m "fp10_mix" (list "xfn_fp10_mix" "xclo_fp10_mix" 11)))
-                            (m (put m "simd_mem" (list "xfn_simd_mem" "xclo_simd_mem" 2)))
-                            (m (put m "arena_catch_mv" (list "xfn_arena_catch_mv" "xclo_arena_catch_mv" 2)))
-                            (m (put m "tc_catch" (list "xfn_tc_catch" "xclo_tc_catch" 3)))
-                            (m (put m "tail_fp_target" (list "xfn_tail_fp_target" "xclo_tail_fp_target" 2)))
-                            (m (put m "tail_fp_swap" (list "xfn_tail_fp_swap" "xclo_tail_fp_swap" 2)))
-                            (m (put m "tail_leaf" (list "xfn_tail_leaf" "xclo_tail_leaf" 2)))
-                            (m (put m "self_gc" (list "xfn_self_gc" "xclo_self_gc" 1)))
-                            (m (put m "m3_features" (list "xfn_m3_features" "xclo_m3_features" 4))))
-                       m))
+         (fn-lbl-map (xa-be-x64-st-fn-lbl-map))
          (cmod0 (xa-cmod-new))
          (res-full (if parsed-ok (xa-be-x64-compile-mod mod-ir fn-lbl-map cmod0 nil) (xa-air-err "parse failed")))
          (res-fast (if parsed-ok (xa-be-x64-compile-mod mod-ir fn-lbl-map cmod0 t) (xa-air-err "parse failed")))
@@ -2446,6 +2547,44 @@
          (dm (xa-air-build-data-map-loop (xa-air-mod-data m) (map)))
          (sl (xa-air-print-mod m))
          (smir (xa-dump-air-mir-fns-loop funcs (map) dm (xa-cmod-new) nil nil (cons "(\n" nil))))
+    (xa-dump-air-a64-write out-path
+      (list (xa-cat3 "(" (xa-be-x64-mir-dump-root) " \"air\"\nnil\n") sl "\n" smir ")\n"))
+    0))
+
+;; Map Wave-4P-A `-O2` passes across function list `fs` in `xa-air-opt-o2-final-polish-fn` order: `r2-urange-fold`,
+;; `o2-guard-fold`, then `bitop-fold`.
+(def- xa-be-x64-w4pa-opt-fns (fs acc)
+  (if (null fs) (reverse acc)
+    (let* ((f1 (xa-air-opt-o2-guard-fold-fn (xa-air-opt-r2-urange-fold-fn (car fs))))
+           (f2 (xa-air-opt-bitop-fold-fn f1)))
+      (xa-be-x64-w4pa-opt-fns (cdr fs) (cons f2 acc)))))
+
+;; Mark every function of `fs` named `rmv_*` `raw-mv`, an internal attribute that the AIR-L parser rejects.
+(def- xa-be-x64-w4pa-mark-rmv (fs acc)
+  (if (null fs) (reverse acc)
+    (let ((f (car fs)))
+      (xa-be-x64-w4pa-mark-rmv (cdr fs)
+        (cons (if (fx= (string-find (str (xa-air-fn-name f)) "rmv_" 0) 0)
+                (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f) (xa-air-fn-caps f) (xa-air-fn-blocks f)
+                  (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (cons "raw-mv" (xa-air-fn-attrs f)))
+                f)
+          acc)))))
+
+;; Optimize an AIR-L module with Wave-4P-A passes, verify AIR-L, and dump strict `-O2` MIR for `alien-ir-verify --air-file`.
+(def xa-be-x64-w4pa-opt-mir-dump-cli () (!io !fs-rw)
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (in-path (nth 0 args))
+         (out-path (nth 1 args))
+         (pr (xa-air-parse-str (read-file in-path)))
+         (m0 (if (car pr) (cdr pr) (error (cat "x64 AIR-L parse failed: " (str (cdr pr))))))
+         (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+              (xa-be-x64-w4pa-opt-fns (xa-be-x64-w4pa-mark-rmv (xa-air-mod-funcs m0) nil) nil) (xa-air-mod-attrs m0)))
+         (vr (xa-air-verify-mod-opts m t))
+         (_ (if (car vr) t (error (xa-air-drv-join-errs (nth 1 vr) ""))))
+         (funcs (xa-air-mod-funcs m))
+         (dm (xa-air-build-data-map-loop (xa-air-mod-data m) (map)))
+         (sl (xa-air-print-mod m))
+         (smir (xa-dump-air-mir-fns-loop funcs (map) dm (xa-cmod-set-o2 (xa-cmod-new) t) nil nil (cons "(\n" nil))))
     (xa-dump-air-a64-write out-path
       (list (xa-cat3 "(" (xa-be-x64-mir-dump-root) " \"air\"\nnil\n") sl "\n" smir ")\n"))
     0))

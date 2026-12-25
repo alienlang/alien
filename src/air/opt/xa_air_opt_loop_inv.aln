@@ -1285,6 +1285,7 @@
                       xa-air-opt-hoist-inv-sel-fn
                       xa-air-opt-sar3-sel-fn
                       xa-air-opt-r2-urange-fold-fn
+                      xa-air-opt-o2-guard-fold-fn
                       xa-air-opt-split-packed-phi-fn)))))
         (xa-air-opt-rshift-chain-fn (xa-air-opt-bitop-fold-fn fb))))))
 ;; Map `xa-air-opt-o2-final-polish-fn` across module functions `fns` (zero-alloc no-op on non-`-O2` functions).

@@ -2667,9 +2667,11 @@
                 (numberp (xa-air-v-op-arg1 (nth 1 a))) (>= (xa-air-v-op-arg1 (nth 1 a)) 3) (< (xa-air-v-op-arg1 (nth 1 a)) 64)))
           ((equal opn "l.val.bits")
            (and (pairp a) (eq (xa-air-v-op-tag (car a)) 'var)
-                (let ((pe (xa-air-v-val-entry (xa-air-v-op-arg1 (car a)) (xa-air-fn-valtbl air-fn))))
+                (let* ((vn (xa-air-v-op-arg1 (car a)))
+                       (vt (xa-air-fn-valtbl air-fn))
+                       (pe (xa-air-v-val-entry vn vt)))
                   (and (not (null pe))
-                       (or (xa-air-v-has-fact-p (nth 2 pe) "fix")
+                       (or (xa-air-v-has-fact-p (xa-air-opt-val-owned-facts vn (xa-air-fn-blocks air-fn) vt) "fix")
                            (equal (str (nth 5 pe)) "l.fix.word"))))))
           (t nil))))))
 ;; True when operand `op` is a multiple of 8 via a `tag0` base or one level of `l.add`/`l.sub` over `tag0` bases.
