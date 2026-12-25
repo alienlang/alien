@@ -126,4 +126,27 @@
     ("J68_compact_ignores_json_pay_flag" "jwt_compact_scratch_sizing_exact"
       "(let ((need-dec (if (flag-set? flags 4)\n                             (if (> pay-dlen hdr-dlen) pay-dlen hdr-dlen)\n                             hdr-dlen)))"
       "(let ((need-dec (if (> pay-dlen hdr-dlen) pay-dlen hdr-dlen)))")
-    ("J69_compact_cap_16m_off_by_one" "jwt_compact_scratch_sizing_exact" "(if (> need-dec 16777216)" "(if (>= need-dec 16777216)"))))
+    ("J69_compact_cap_16m_off_by_one" "jwt_compact_scratch_sizing_exact" "(if (> need-dec 16777216)" "(if (>= need-dec 16777216)")
+    ("J70_scratch_new_dirty" "jwt_scratch_new_clean"
+      "(u8-vec-make (+ 1 max-decoded) 0)" "(u8-vec-make (+ 1 max-decoded) 1)")
+    ("J71_decode_tail3_shift" "b64url_encode_decode_inverse"
+      "(put-u8 d0 (+ dp 1) (+ (* (mod v1 16) 16) (/ v2 4)))" "(put-u8 d0 (+ dp 1) (+ (* (mod v1 16) 16) (/ v2 8)))")
+    ("J72_alg_13_bit_allows_14" "jwt_alg_allowed_out_of_range_false"
+      "(13 (= (mod (/ mask 4096) 2) 1))\n      (else nil)" "(14 (= (mod (/ mask 4096) 2) 1))\n      (else nil)")
+    ("J73_zero_mask_skips_alg_check" "jwt_validate_json_object_none_mask_indep"
+      "(json-val-loop buf (+ p0 1) end 0 1 0 max-depth check-alg reject-crit"
+      "(json-val-loop buf (+ p0 1) end 0 1 0 max-depth (and check-alg (not (= allowed-alg-mask 0))) reject-crit")
+    ("J74_none_value_as_unknown" "jwt_alg_none_escaped_impossible"
+      "(cond ((= st 15) 15) ((and (>= st 1) (<= st 13)) st) (t 14))"
+      "(cond ((= st 15) 14) ((and (>= st 1) (<= st 13)) st) (t 14))")
+    ("J75_empty_hdr_dirties_scratch" "jwt_validate_into_preserves_clean_scratch"
+      "((= hdr-len 0) (scratch-set-rc scratch -8))" "((= hdr-len 0) (scratch-set-rc (put-u8 scratch 1 1) -8))")
+    ("J76_into_token_cap_off_by_one" "jwt_validate_into_sound"
+      "((> n max-token) (scratch-set-rc scratch -11))" "((> n (+ max-token 1)) (scratch-set-rc scratch -11))")
+    ("J77_compact_scratch_short" "jwt_compact_alg_none_impossible"
+      "max-hdr max-pay max-depth (jwt-scratch-new need-dec))))"
+      "max-hdr max-pay max-depth (jwt-scratch-new (- need-dec 1)))))")
+    ("J78_split_status_one" "jwt_rfc7515_appendix_a1_exact" "(t (JwtSplitRes d1 d2 0))" "(t (JwtSplitRes d1 d2 1))")
+    ("J79_large_hdr_cap_rejects" "jwt_compact_cap_monotone"
+      "((or (> hdr-dlen max-hdr) (> pay-dlen max-pay))\n                                  (scratch-set-rc scratch -11))"
+      "((or (> hdr-dlen max-hdr) (> pay-dlen max-pay) (> max-hdr 1000000))\n                                  (scratch-set-rc scratch -11))"))))

@@ -61,4 +61,27 @@
       "(if (or (= kind 4) (= kind 5))" "(if (or (= kind 4) (= kind 5) (= kind 7))")
     ("C30_cbor_neg_zero_flag_32769" "cbor_validate_signed_zero_e2e" "((= lo 32768) 2)" "((= lo 32769) 2)")
     ("C31_cbor_sz_hash_no_norm" "cbor_sz_hash_signed_zero_invariant"
-      "(nlo (if (and (= mt 7) (= ai 25) (= lo 32768)) 0 lo))" "(nlo lo)"))))
+      "(nlo (if (and (= mt 7) (= ai 25) (= lo 32768)) 0 lo))" "(nlo lo)")
+    ("M32_cbor_utf8_bad_range_true" "cbor_utf8_valid_iff"
+      "(> end (u8-vec-len buf)))\n      nil\n      (cbor-utf8-loop"
+      "(> end (u8-vec-len buf)))\n      t\n      (cbor-utf8-loop")
+    ("M33_cbor_bytes_lt_bad_range_true" "cbor_bytes_lt_iff"
+      "(< e2 s2) (> e2 n))\n        nil" "(< e2 s2) (> e2 n))\n        t")
+    ("M34_cbor_bytes_lt_accepts_equal" "cbor_bytes_lt_rejects_duplicate" "((>= s1 e1) (< s2 e2))" "((>= s1 e1) t)")
+    ("M35_cbor_head_into_next" "cbor_decode_head_into_equiv"
+      "((<= ai 23) (put-head5 stk mt ai 0 ai (+ pos 1)))" "((<= ai 23) (put-head5 stk mt ai 0 ai (+ pos 2)))")
+    ("M36_cbor_sz_dup_error_lost" "cbor_complete_item_rejects_signed_zero_conflict"
+      "(if (< chk 0)\n                     (put-res2 stk chk sp)"
+      "(if (< chk -8)\n                     (put-res2 stk chk sp)")
+    ("M37_cbor_mt7_reserved_code" "cbor_validate_mt7_sound"
+      "(cbor-float-canon? ai hi lo)) next-pos -5))\n      (t -3)))"
+      "(cbor-float-canon? ai hi lo)) next-pos -5))\n      (t -4)))")
+    ("M38_cbor_with_stack_wrong_slot" "cbor_validate_sound" "(get-i64 stk1 0))))" "(get-i64 stk1 1))))")
+    ("M39_cbor_head_simple_code" "cbor_decode_head_det_mt7" "(CborHeadRes mt ai 0 0 -6)" "(CborHeadRes mt ai 0 0 -5)")
+    ("M40_cbor_stack_len_bad_depth" "cbor_wrapper_bounds_sound"
+      "(+ 6 (* max-depth 6))\n      -1))" "(+ 6 (* max-depth 6))\n      -2))")
+    ("M41_cbor_sz_flag_default" "cbor_head_sz_flag_exact"
+      "((= lo 32768) 2)\n        (t 0))" "((= lo 32768) 2)\n        (t 3))")
+    ("M42_cbor_sz_loop_no_zero_norm" "cbor_items_sz_eq_sound"
+      "(> (cbor-head-sz-flag 7 25 (read-be16 buf (+ p1 1))) 0)\n                      (> (cbor-head-sz-flag 7 25 (read-be16 buf (+ p2 1))) 0))"
+      "nil)"))))

@@ -1219,7 +1219,26 @@ theorem cbor_bytes_lt_rejects_duplicate (buf : List Int) (s e : Int) :
     cbor_checked_cbor_bytes_lt_p_typed buf s e s e = false := by
   cases hv : cbor_checked_cbor_bytes_lt_p_typed buf s e s e
   . rfl
-  . exfalso; exact lex_bytes_lt_irrefl_aux ((cbor_bytes_lt_iff buf s e s e).1 hv).2.2.2.2.2.2 rfl rfl
+  . -- Run the shipped comparison here, not only through the iff, so a changed body is rejected by this theorem.
+    exfalso
+    unfold cbor_checked_cbor_bytes_lt_p_typed at hv; dsimp only at hv
+    split at hv
+    . cases hv
+    . have hirr : forall (k : Nat) (i rem : Int) (h : rem >= 0), (e - i).toNat = k ->
+          cbor_checked_bytes_lt_loop_typed buf i e i e rem h = false := by
+        intro k
+        induction k with
+        | zero =>
+          intro i rem h hk; rw [cbor_checked_bytes_lt_loop_typed]
+          simp only [show i >= e by omega, reduceDIte, decide_eq_false_iff_not]; omega
+        | succ k ih =>
+          intro i rem h hk; rw [cbor_checked_bytes_lt_loop_typed]
+          simp only [show Not (i >= e) by omega, reduceDIte]
+          split
+          . rfl
+          . simp only [Int.lt_irrefl, gt_iff_lt, reduceDIte]
+            exact ih (i + 1) (rem - 1) (by omega) (by omega)
+      rw [hirr _ s _ _ rfl] at hv; cases hv
 
 /-! ## Section 4: Head Size, Canonical Encode/Decode Round-Trip & Soundness -/
 
@@ -2118,39 +2137,6 @@ private theorem validate_into_len (buf stk : List Int) (off n maxd maxit : Int) 
   . intro _; rw [cbor_put_i64_len]; exact hll
   . intro _; exact hll
 
-private theorem validate_eq_loop_res (buf : List Int) (off n maxd maxit : Int) (det exact : Bool)
-    (hoff : 0 <= off) (hn : 1 <= n) (hfit : off + n <= aU8VecLenTyped buf)
-    (hd1 : 1 <= maxd) (hd2 : maxd <= 128) (hit : 1 <= maxit) :
-    let stk0 := cbor_checked_put_i64_typed (aI64VecMakeTyped (6 + maxd * 6) 0) 5 (n * 8 + 256)
-    let s := cbor_checked_cbor_val_loop_typed buf off (off + n) 0 stk0 maxd maxit det n (by omega)
-    let r := aI64VecRefTyped s 0
-    cbor_checked_cbor_validate_typed buf off n maxd maxit det exact =
-      (if r >= 0 /\ exact = true /\ Ne r (off + n) then -1 else r) := by
-  unfold cbor_checked_cbor_validate_typed cbor_checked_cbor_validate_with_stack_typed
-  have hmd : ((decide (maxd >= 1)) && (decide (maxd <= 128))) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  have hslen : cbor_checked_cbor_stack_len_typed maxd = 6 + maxd * 6 := by
-    unfold cbor_checked_cbor_stack_len_typed; rw [dite_eq_left_of_eq_true (eq_true hmd)]
-  have hsl : ((decide (6 + maxd * 6 >= 12)) && (decide (6 + maxd * 6 <= 774))) = true := by
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  rw [dite_eq_left_of_eq_true (eq_true hmd)]
-  dsimp only; rw [hslen, dite_eq_left_of_eq_true (eq_true hsl)]
-  let stk0 := aI64VecMakeTyped (6 + maxd * 6) 0
-  have hstk0 : aI64VecLenTyped stk0 = 6 + maxd * 6 := alien_i64Len_make (6 + maxd * 6) 0 (by omega)
-  have hws : (if _h : aI64VecLenTyped stk0 < 1 then true
-              else if _h : maxd < 1 then true
-              else if _h : maxd > 128 then true
-              else decide (aI64VecLenTyped stk0 < 6 + maxd * 6)) = false := by
-    rw [hstk0]
-    simp only [show Not (6 + maxd * 6 < 1) by omega, show Not (maxd < 1) by omega,
-               show Not (maxd > 128) by omega, reduceDIte, dite_true, dite_false, decide_eq_false_iff_not]; omega
-  rw [dite_eq_right_of_eq_false (eq_false (by rw [hws]; exact Bool.false_ne_true))]
-  have hvlen : aI64VecLenTyped (cbor_checked_cbor_validate_into_typed buf off n maxd maxit det exact stk0) =
-      6 + maxd * 6 := by rw [validate_into_len, hstk0]
-  rw [get_i64_ib (cbor_checked_cbor_validate_into_typed buf off n maxd maxit det exact stk0) 0 (by omega)
-    (by rw [hvlen]; omega)]
-  exact cbor_validate_into_exact buf stk0 off n maxd maxit det exact hoff hn hfit hd1 hd2 hit (by omega)
-
 private theorem val_step_neg_head (buf stk0 : List Int) (off n maxd maxit mt ai c : Int)
     (hoff : 0 <= off) (hn : 1 <= n) (hfit : off + n <= aU8VecLenTyped buf)
     (hit : 1 <= maxit) (hstk : 5 <= aI64VecLenTyped stk0)
@@ -2405,7 +2391,37 @@ theorem cbor_validate_sound (buf : List Int) (off n maxd maxit : Int) (exact : B
     (mt = 3 /\ ai <= 23 /\ 1 + ai <= n /\ Not (Rfc3629Valid buf (off + 1) (off + 1 + ai)) -> res = -7) /\
     ((mt = 2 \/ mt = 3 \/ mt = 4) /\ ai <= 23 /\ n < 1 + ai -> res = -1) /\
     ((mt = 0 \/ mt = 1) /\ ai <= 23 /\ exact = true /\ 2 <= n -> res = -1) := by
-  have hveq := validate_eq_loop_res buf off n maxd maxit true exact hoff hn hfit hd1 hd2 hit
+  -- Unfold the shipped public wrappers here, not in a lemma, so a changed wrapper is rejected by this theorem.
+  have hveq : cbor_checked_cbor_validate_typed buf off n maxd maxit true exact =
+      (let stk0 := cbor_checked_put_i64_typed (aI64VecMakeTyped (6 + maxd * 6) 0) 5 (n * 8 + 256)
+       let r := aI64VecRefTyped
+         (cbor_checked_cbor_val_loop_typed buf off (off + n) 0 stk0 maxd maxit true n (by omega)) 0
+       if r >= 0 /\ exact = true /\ Ne r (off + n) then -1 else r) := by
+    dsimp only
+    unfold cbor_checked_cbor_validate_typed cbor_checked_cbor_validate_with_stack_typed
+    have hmd : ((decide (maxd >= 1)) && (decide (maxd <= 128))) = true := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+    have hslen : cbor_checked_cbor_stack_len_typed maxd = 6 + maxd * 6 := by
+      unfold cbor_checked_cbor_stack_len_typed; rw [dite_eq_left_of_eq_true (eq_true hmd)]
+    have hsl : ((decide (6 + maxd * 6 >= 12)) && (decide (6 + maxd * 6 <= 774))) = true := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+    rw [dite_eq_left_of_eq_true (eq_true hmd)]
+    dsimp only; rw [hslen, dite_eq_left_of_eq_true (eq_true hsl)]
+    let stk0 := aI64VecMakeTyped (6 + maxd * 6) 0
+    have hstk0 : aI64VecLenTyped stk0 = 6 + maxd * 6 := alien_i64Len_make (6 + maxd * 6) 0 (by omega)
+    have hws : (if _h : aI64VecLenTyped stk0 < 1 then true
+                else if _h : maxd < 1 then true
+                else if _h : maxd > 128 then true
+                else decide (aI64VecLenTyped stk0 < 6 + maxd * 6)) = false := by
+      rw [hstk0]
+      simp only [show Not (6 + maxd * 6 < 1) by omega, show Not (maxd < 1) by omega,
+                 show Not (maxd > 128) by omega, reduceDIte, dite_true, dite_false, decide_eq_false_iff_not]; omega
+    rw [dite_eq_right_of_eq_false (eq_false (by rw [hws]; exact Bool.false_ne_true))]
+    have hvlen : aI64VecLenTyped (cbor_checked_cbor_validate_into_typed buf off n maxd maxit true exact stk0) =
+        6 + maxd * 6 := by rw [validate_into_len, hstk0]
+    rw [get_i64_ib (cbor_checked_cbor_validate_into_typed buf off n maxd maxit true exact stk0) 0 (by omega)
+      (by rw [hvlen]; omega)]
+    exact cbor_validate_into_exact buf stk0 off n maxd maxit true exact hoff hn hfit hd1 hd2 hit (by omega)
   have hcore := cbor_validate_into_sound_core buf
                   (cbor_checked_put_i64_typed (aI64VecMakeTyped (6 + maxd * 6) 0) 5 (n * 8 + 256))
                   off n maxd maxit exact hoff hn hfit hd1 hd2 hit
