@@ -147,13 +147,13 @@ disabled)0)($x9(sec(if(>= ns 1000000000)1 0))($x3(i64->ptr ts)0 sec 8(- ns(* sec
 (def- xa-acr-reactor-core-repoll-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_reactor_epoll_repoll\"(($x7 w epfd ev_buf self_act))i64($x8(stc($x6 w 48)bud($x6(+ stc
-128088)0))(if(<= bud 0)($x9(pc(+($x6(+ stc 128096)0)1))($x45(+ stc 128096)0 pc)($x12(and pc 15)(ret 0))(
+130456)0))(if(<= bud 0)($x9(pc(+($x6(+ stc 130464)0)1))($x45(+ stc 130464)0 pc)($x12(and pc 15)(ret 0))(
 set! bud 1)))(let((r i64 0))(while(< r bud)(impl(acr-lib($x14(!=(load-acq i64(i64->ptr(sym-addr
 \"acr_lib_stopping\"))0)0)0)))(let((s i64 0))(while(< s 24)($x14(or(!=(load-acq i64(i64->ptr w)8)0)(!=(
 load-acq i64(i64->ptr w)80)0)(!=(load-acq i64(i64->ptr(+ stc 130304))0)0)(!=(load-acq i64(i64->ptr
 self_act)216)0)(==(load-acq i64(i64->ptr self_act)192)2))0)(spin-hint)(spin-hint)(spin-hint)(spin-hint)(
-$x23 s 4)))($x9(n(call\"rt_acr_sys_epoll_pwait\"epfd ev_buf 64 0 0 8))($x11(> n 0)($x45(+ stc 128088)0(if(
-< bud 3)(+ bud 1)3))(ret n))($x14(< n 0)n))($x23 r 1)))($x45(+ stc 128088)0 0)(ret 0)))(routine
+$x23 s 4)))($x9(n(call\"rt_acr_sys_epoll_pwait\"epfd ev_buf 64 0 0 8))($x11(> n 0)($x45(+ stc 130456)0(if(
+< bud 3)(+ bud 1)3))(ret n))($x14(< n 0)n))($x23 r 1)))($x45(+ stc 130456)0 0)(ret 0)))(routine
 \"rt_acr_reactor_arm_rel_idle\"(($x7 w sh stc is_own take_first))i64(let((now2 i64(call\"rt_acr_now_ns\"))
 )(if(and(!= is_own 0)(> now2 0)(> now2($x6(+ stc 126464)0)))($x45(+ stc 126464)0 now2))(call-void
 \"rt_spin_lock\"sh)(let-mv((_nx i64)(wake i64))(call\"rt_acr_reactor_expire_locked\"sh(if(< now2 0)
@@ -170,7 +170,7 @@ $x9(held 0)(while(== held 0)(let-mv((_old i64)(ok b1))(cas i64(i64->ptr sh)88 0 
 blocking(ret)(spin-hint))))))($x8(first_act 0 ndl(load-acq i64(i64->ptr sh)40)is_own(if(== sid($x6 w 72))1
 0)stc($x6 w 48)def_rel($x12(and(load-acq i64(i64->ptr sh)80)2)1 0)need_clk(if(or(!= ndl 0)(and(!= blocking
 0)(or(> timer_dl 0)(!= def_rel 0)))(and(!= def_rel 0)(== is_own 0)))1 0)now 0 arm_now 0 ns 0 do_wait 1)(if
-(and(== need_clk 0)(!= def_rel 0)(!= is_own 0))($x9(pc_d(+($x6(+ stc 128104)0)1))($x45(+ stc 128104)0 pc_d
+(and(== need_clk 0)(!= def_rel 0)(!= is_own 0))($x9(pc_d(+($x6(+ stc 130472)0)1))($x45(+ stc 130472)0 pc_d
 )($x15(or(==(and pc_d 3)0)(<=($x6(+ stc 127512)0)1))need_clk 1)))($x12 need_clk(set! now(call
 \"rt_acr_now_ns\")))($x12 is_own(progn(if(and(> now 0)(> now($x6(+ stc 126464)0)))($x45(+ stc 126464)0 now
 ))($x13 def_rel($x45(+ stc 127512)0 0)($x12 need_clk($x9(t0($x6(+ stc 127512)0))(if(<= t0 1)(if(> now 0)(
@@ -192,14 +192,14 @@ early 0)(< ndl2 early)))($x15(== now 0)now(call\"rt_acr_now_ns\"))(set! ns(call
 )(>(- ndl now)1000000))(!=(load-acq i64(i64->ptr ring)232)0)(==(load-acq i64(i64->ptr ring)216)0)(==($x6
 ring 176)1)(==(load-acq i64(i64->ptr ring)392)0))($x9(sa($x6(+(tc-load base)122888)0))($x15(and(!= sa 0)(
 !=(call\"rt_acr_uring_repoll\"w ring sa)0))wake(call\"rt_acr_uring_inline_poll\"sh ring 0 own))))($x12
-wake(progn(if(and(!= blocking 0)(!= own 0)(==($x6(+ stc 128088)0)0))($x45(+ stc 128088)0 2))(set!
+wake(progn(if(and(!= blocking 0)(!= own 0)(==($x6(+ stc 130456)0)0))($x45(+ stc 130456)0 2))(set!
 first_act(call\"rt_acr_wake_batch_on_worker\"w wake take_first)))($x15(and(!= blocking 0)(!= def_rel 0))
 first_act(call\"rt_acr_reactor_arm_rel_idle\"w sh stc is_own take_first)))(set! do_wait 0))))(if(and(==
 first_act 0)(!= do_wait 0))($x8(epfd_w($x6 sh 8)ev_buf(ptr->i64(alloca 1024))ts(ptr->i64(alloca 16))n($x13
 blocking(call\"rt_acr_sys_epoll_pwait\"epfd_w ev_buf 64 0 0 8)(call\"rt_acr_reactor_epoll_wait\"epfd_w
 ev_buf ns ts)))(if(and(== n 0)(== blocking 0)(!= take_first 0)(!= is_own 0)(or(== ndl 0)(>(- ndl now)
 1000000)))($x9(sa($x6(+(tc-load base)122888)0))($x15(!= sa 0)n(call\"rt_acr_reactor_epoll_repoll\"w epfd_w
-ev_buf sa))))(if(> n 0)(progn(if(and(!= blocking 0)(!= is_own 0)(>= n 2))($x45(+ stc 128088)0 1))(if(!=(
+ev_buf sa))))(if(> n 0)(progn(if(and(!= blocking 0)(!= is_own 0)(>= n 2))($x45(+ stc 130456)0 1))(if(!=(
 xchg i64(i64->ptr sh)0 1)0)(call-void\"rt_spin_lock\"sh))(let-mv((wake i64)(info i64))(call
 \"rt_acr_reactor_dispatch_locked\"sh ev_buf n 0)($x48 sh 0 0)(if(and(!=(and info 1)0)(== sid($x6 w 72)))(
 call-void\"rt_acr_reactor_evfd_drain\"sh))($x12 wake(set! first_act(call\"rt_acr_wake_batch_on_worker\"w
@@ -226,7 +226,7 @@ shs(load-acq i64(i64->ptr(sym-addr\"acr_reactor_wshards\"))0)nsh(load-acq i64(i6
 \"acr_reactor_nwshards\"))0)warr(load-acq i64(i64->ptr(sym-addr\"acr_workers_ptr\"))0)nw(load-acq i64(
 i64->ptr(sym-addr\"acr_nworkers\"))0))(if(or(== shs 0)(<= nsh 1)(== warr 0)(<= nw 1))(ret))($x9(wid($x6 w
 72)lim(if(< nsh nw)nsh nw)now_p 0 sid 0)(while(< sid lim)(if(!= sid wid)($x9(sh(+ shs(shl sid 7))own(+
-warr(* sid 192)))($x9(omode(load-acq i64(i64->ptr own)176)fw(and(load-acq i64(i64->ptr sh)80)1)stalled 0)(
+warr(shl sid 8)))($x9(omode(load-acq i64(i64->ptr own)176)fw(and(load-acq i64(i64->ptr sh)80)1)stalled 0)(
 $x11(or(== omode 0)(!= fw 0))($x11(and(!= omode 2)(!=(call\"rt_acr_reactor_peer_stalled\"w sid own)0))(
 set! stalled 1)($x11(>(load-acq i64(i64->ptr sh)32)0)(call-void\"rt_acr_reactor_poll_shard_ex\"w sid 0 0
 take_first out_act)(if(and(!= out_act 0)(!=($x6 out_act 0)0))(ret))))($x12 out_dl(if(or(!= stalled 0)(!=
@@ -645,7 +645,7 @@ persist))(xadd i64(i64->ptr(sym-addr\"acr_reactor_k2n\"))0 -1)(ret r)))(routine
 72)1)owner))1 0))($x12 dl(let*((hint ptr(i64->ptr(+ sb($x13 owner 32 40))))(old i64(load i64 hint 0)))(
 $x11(or(== old 0)(< dl old))(set! earlier 1)(if(or(== owner 0)(!= local 0))(store-rel i64 hint 0 dl)(xchg
 i64 hint 0 dl)))))($x13 owner(set! kick($x13 on_ring earlier 0))($x13 local(let((warr i64(load-acq i64(
-i64->ptr(sym-addr\"acr_workers_ptr\"))0)))($x12 warr(progn(set! target(+ warr(*(- owner 1)192)))($x48 sb
+i64->ptr(sym-addr\"acr_workers_ptr\"))0)))($x12 warr(progn(set! target(+ warr(shl(- owner 1)8)))($x48 sb
 80(or($x6 sb 80)1))(set! wake_peer 1)($x9(sleep_mode(load-acq i64(i64->ptr target)176))(if(== sleep_mode 1
 )(set! mode(call\"rt_acr_claim_worker_wake_ex\"target))($x15(== sleep_mode 2)kick(or earlier(if(== on_ring
 3)1 0)))))))))))(call-void\"rt_spin_unlock\"sb)(if(!= mode 0)(call-void\"rt_acr_signal_worker\"target mode

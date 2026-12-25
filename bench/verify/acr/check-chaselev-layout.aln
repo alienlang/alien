@@ -1,0 +1,737 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/acr/check-chaselev-layout.aln -- Compare the scheduler TC layout proved in ChaseLevDequeSafety.lean
+;;; with the live ACR runtime source. Pins every Lean offset, capacity/mask, region end and magazine count against
+;;; src/acr, matches every Chase-Lev/inbox/nursery/repoll/Win64 access site by exact role without displacement-range
+;;; pre-filtering (O(N) parse-context string-aware paren table rejecting scalar, compound, and reader-prefixed displacements),
+;;; and verifies 39 planted faults (mutated before normalization, with explicit site-diagnostic assertions).
+;;; Usage: build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln (from the repository root)
+
+(import str :as s)
+
+;; Primary Lean offset anchors: constant name, runtime file, and normalized production form split around the offset.
+(def- anchors () -> (list (vec str))
+  (list (vec "offClTop" "xa_acr_compile.aln" "(cas i64 (i64->ptr (+ cl_ts " ")) 0 cl_tt (+ cl_tt 1))")
+        (vec "offClStolen" "xa_acr_compile.aln" "(xchg i64 (i64->ptr (+ $t " ")) 0 0)")
+        (vec "offClSplit" "xa_acr_compile.aln" "(store-rel i64 (i64->ptr (+ cl_ts " ")) 0 cl_sp)")
+        (vec "offClBuf" "xa_acr_compile.aln" "(storex i64 (i64->ptr (+ cl_ps " ")) (and cl_pb 255) 8 0 $a)")
+        (vec "offNurMag" "xa_acr_links.aln" "rt_acr_mag_slot\\\" (+ " " (shl b 4))")
+        (vec "offInboxHead" "xa_acr_links.aln" "(xchg i64 (i64->ptr (+ v_stc " ")) 0 0)")
+        (vec "offInboxLd" "xa_acr_links.aln" "(xchg i64 (i64->ptr (+ tc " ")) 0 0)")
+        (vec "offClBot" "xa_acr_compile.aln" "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs " ")) 0))")
+        (vec "offClCtop" "xa_acr_compile.aln" "(store i64 (i64->ptr (+ cl_ps " ")) 0 cl_pt)")
+        (vec "offClSkipEp" "xa_acr_compile.aln" "(store i64 (i64->ptr (+ stc " ")) 0 1)")
+        (vec "offWinLedger" "xa_acr_runtime_core.aln" "(let ((own i64 (+ tc " ")) (off i64 112))")))
+
+;; Extract the RHS string of `def <name> : Nat := <rhs>` in Lean text, or "".
+(def- lean-def-rhs ((lean str) (name str)) -> str
+  (let* ((pfx (cat "\ndef " name " : Nat := "))
+         (i (string-find lean pfx 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((b (fx+ i (len pfx)))
+             (e (string-find lean "\n" b)))
+        (s/trim (sub lean b (if (fx< e 0) (len lean) e)))))))
+
+;; Value of `def <name> : Nat := <n>` in Lean text, or -1.
+(def- lean-nat ((lean str) (name str)) -> i64
+  (let ((v (s/parse-uint (lean-def-rhs lean name))))
+    (if (null v) -1 v)))
+
+;; Parse `def offNurMagEnd : Nat := offNurMag + <n> * 16` and return <n>, or -1 if malformed.
+(def- lean-nur-slots ((lean str)) -> i64
+  (let* ((rhs (lean-def-rhs lean "offNurMagEnd"))
+         (pfx "offNurMag + ")
+         (sfx " * 16"))
+    (if (and (s/starts-with rhs pfx) (s/ends-with rhs sfx))
+      (let ((v (s/parse-uint (sub rhs (len pfx) (fx- (len rhs) (len sfx))))))
+        (if (null v) -1 v))
+      -1)))
+
+;; True for an ASCII decimal digit byte.
+(def- digit-byte-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+;; True for a byte that continues an identifier or number.
+(def- word-byte-p ((c i64)) -> bool
+  (or (digit-byte-p c) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 45)))
+
+;; End of the word that starts at i.
+(def- word-end ((ln str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (word-byte-p (byte ln i))) (word-end ln (fx+ i 1) n) i))
+
+;; True for a Lisp reader prefix byte (comma, at-sign, quote, backtick) that can precede a displacement expression.
+(def- reader-pfx-p ((c i64)) -> bool
+  (or (fx= c 44) (fx= c 64) (fx= c 39) (fx= c 96)))
+
+;; Skip forward over leading reader prefix bytes starting at i.
+(def- skip-reader-pfx ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (reader-pfx-p (byte s i))) (skip-reader-pfx s (fx+ i 1) n) i))
+
+;; Skip backward over leading reader prefix bytes ending at i.
+(def- skip-reader-pfx-back ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (reader-pfx-p (byte s (fx- i 1)))) (skip-reader-pfx-back s (fx- i 1)) i))
+
+;; Find the closing unescaped '"' of a top-level Alien string starting at index i (right after opening '"').
+(def- find-str-end ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (find-str-end s (fx+ i 2) n))
+    ((fx= (byte s i) 34) i)
+    (t (find-str-end s (fx+ i 1) n))))
+
+;; True when s[i..n) starts with exact literal prefix pfx in O(|pfx|) without allocating.
+(def- match-at-loop ((s str) (i i64) (n i64) (pfx str) (k i64) (pn i64)) -> bool
+  (cond
+    ((fx>= k pn) t)
+    ((or (fx>= i n) (not (fx= (byte s i) (byte pfx k)))) nil)
+    (t (match-at-loop s (fx+ i 1) n pfx (fx+ k 1) pn))))
+
+;; True when s[i..n) starts with exact literal prefix pfx followed by a non-word delimiter (space, '"', '(', etc.).
+(def- form-head-at-p ((s str) (i i64) (n i64) (pfx str) (pn i64)) -> bool
+  (and (match-at-loop s i n pfx 0 pn)
+       (let ((j (fx+ i pn)))
+         (or (fx>= j n) (not (word-byte-p (byte s j)))))))
+
+;; True when s[i..n) opens an embedded-IR parse form `(xa-std-parse-lisp` or `(xa-air-rt-tmpl-p` with any Lisp delimiter.
+(def- ir-parse-form-at-p ((s str) (i i64) (n i64)) -> bool
+  (or (form-head-at-p s i n "(xa-std-parse-lisp" 18)
+      (form-head-at-p s i n "(xa-air-rt-tmpl-p" 17)))
+
+;; Single O(N) parse-context string-aware pass building pmatch[open] = close + 1 and rmatch[close] = open.
+;; Mode: 0 = normal Alien code (ir-depth > 0 iff inside an IR parse form),
+;;       2 = inside an embedded IR string, 3 = inside a `\"...\"` inner string of embedded IR.
+(def- fill-paren-maps ((s str) (i i64) (n i64) (mode i64) (ir-depth i64) (stk (list i64)) (pm !i64-vec)
+                        (rm !i64-vec)) -> (pair i64-vec i64-vec)
+  (if (fx>= i n)
+    (cons pm rm)
+    (let ((c (byte s i)))
+      (cond
+        ((fx= mode 3)
+         (cond
+           ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 34))
+            (fill-paren-maps s (fx+ i 2) n 2 ir-depth stk pm rm))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (fill-paren-maps s (fx+ i 2) n 3 ir-depth stk pm rm))
+           ((fx= c 34) (fill-paren-maps s (fx+ i 1) n 0 ir-depth stk pm rm))
+           (t (fill-paren-maps s (fx+ i 1) n 3 ir-depth stk pm rm))))
+        ((and (fx= mode 2) (fx= c 92) (fx< (fx+ i 1) n))
+         (if (fx= (byte s (fx+ i 1)) 34)
+           (fill-paren-maps s (fx+ i 2) n 3 ir-depth stk pm rm)
+           (fill-paren-maps s (fx+ i 2) n 2 ir-depth stk pm rm)))
+        ((and (fx= mode 2) (fx= c 34))
+         (fill-paren-maps s (fx+ i 1) n 0 ir-depth stk pm rm))
+        ((and (fx= mode 0) (fx= c 34))
+         (if (fx> ir-depth 0)
+           (fill-paren-maps s (fx+ i 1) n 2 ir-depth stk pm rm)
+           (let ((en (find-str-end s (fx+ i 1) n)))
+             (fill-paren-maps s (if (fx< en n) (fx+ en 1) n) n 0 0 stk pm rm))))
+        ((fx= c 40)
+         (let ((nd (cond
+                     ((not (fx= mode 0)) ir-depth)
+                     ((fx> ir-depth 0) (fx+ ir-depth 1))
+                     ((ir-parse-form-at-p s i n) 1)
+                     (t 0))))
+           (fill-paren-maps s (fx+ i 1) n mode nd (cons i stk) pm rm)))
+        ((fx= c 41)
+         (let ((nd (if (and (fx= mode 0) (fx> ir-depth 0)) (fx- ir-depth 1) ir-depth)))
+           (if (null stk)
+             (fill-paren-maps s (fx+ i 1) n mode nd stk pm rm)
+             (let ((op (car stk)))
+               (fill-paren-maps s (fx+ i 1) n mode nd (cdr stk)
+                 (i64-vec-set pm op (fx+ i 1)) (i64-vec-set rm i op))))))
+        (t (fill-paren-maps s (fx+ i 1) n mode ir-depth stk pm rm))))))
+
+;; Allocate and populate (pmatch . rmatch) tables for normalized code in O(N) time.
+(def- build-paren-maps ((s str)) -> (pair i64-vec i64-vec)
+  (let* ((n (len s))
+         ((pm !i64-vec) (i64-vec-make n -1))
+         ((rm !i64-vec) (i64-vec-make n -1)))
+    (fill-paren-maps s 0 n 0 0 nil pm rm)))
+
+;; Walk backwards across contiguous word bytes or a balanced S-expression (with optional reader prefix) ending at i.
+(def- skip-expr-back ((s str) (i i64) (rm i64-vec) (plo i64)) -> i64
+  (cond
+    ((fx<= i 0) 0)
+    ((fx= (byte s (fx- i 1)) 41)
+     (let* ((abs-cl (fx+ plo (fx- i 1)))
+            (abs-op (if (and (fx>= abs-cl 0) (fx< abs-cl (i64-vec-len rm))) (i64-vec-ref rm abs-cl) -1))
+            (rel-op (if (and (fx>= abs-op plo) (fx< abs-op abs-cl)) (fx- abs-op plo) 0)))
+       (skip-reader-pfx-back s rel-op)))
+    ((word-byte-p (byte s (fx- i 1)))
+     (skip-reader-pfx-back s (skip-word-back s (fx- i 1))))
+    (t i)))
+
+;; Walk backwards across contiguous word bytes ending at i.
+(def- skip-word-back ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (word-byte-p (byte s (fx- i 1)))) (skip-word-back s (fx- i 1)) i))
+
+;; True when pre ends with `<pfx><expr><mid>` for any scalar token, compound S-expression, or reader-prefixed `<expr>`.
+(def- ends-after-num ((pre str) (pfx str) (mid str) (rm i64-vec) (plo i64)) -> bool
+  (if (not (s/ends-with pre mid))
+    nil
+    (let* ((en (fx- (len pre) (len mid)))
+           (bg (skip-expr-back pre en rm plo)))
+      (and (fx< bg en) (s/ends-with (sub pre 0 bg) pfx)))))
+
+;; Strip `;` comment lines and trailing ` ;;` comments, accumulating code lines in reverse.
+(def- strip-comments-rev ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let* ((ln (car lines))
+           (c (string-find ln " ;;" 0))
+           (code (cond ((s/starts-with (s/trim ln) ";") "") ((fx< c 0) ln) (t (sub ln 0 c)))))
+      (strip-comments-rev (cdr lines) (if (fx= (len code) 0) acc (cons code acc))))))
+
+;; Normalize Alien/Alien-S source text: strip comments and canonicalize parenthesis spacing (keeping reader prefixes attached).
+(def- normalize-code ((txt str)) -> str
+  (let* ((raw (s/join-nonempty (reverse (strip-comments-rev (s/split-lines txt) nil)) " "))
+         (sp (s/replace-all (s/replace-all raw "(" " ( ") ")" " ) "))
+         (one (s/join-nonempty (s/split-ws sp) " "))
+         (tight (s/replace-all (s/replace-all one "( " "(") " )" ")"))
+         (r1 (s/replace-all (s/replace-all tight ", (" ",(") "@ (" "@("))
+         (r2 (s/replace-all (s/replace-all r1 "' (" "'(") "` (" "`(")))
+    r2))
+
+;; Read the .aln files of src/acr into a name -> normalized-code map.
+(def- read-sources ((names (list str)) (m (map str str))) -> (map str str) !fs-ro
+  (cond
+    ((null names) m)
+    ((not (s/ends-with (car names) ".aln")) (read-sources (cdr names) m))
+    (t (read-sources (cdr names) (put m (car names) (normalize-code (read-file (cat "src/acr/" (car names)))))))))
+
+;; True when string s ends with any suffix in ps.
+(def- ends-any ((s str) (ps (list str))) -> bool
+  (cond ((null ps) nil) ((s/ends-with s (car ps)) t) (t (ends-any s (cdr ps)))))
+
+;; True when string s starts with any prefix in ps.
+(def- starts-any ((s str) (ps (list str))) -> bool
+  (cond ((null ps) nil) ((s/starts-with s (car ps)) t) (t (starts-any s (cdr ps)))))
+
+;; True when pre sits directly on a dedicated Chase-Lev/inbox base pointer.
+(def- cl-dedicated-base-p ((pre str)) -> bool
+  (ends-any pre (list "(+ cl_ls " "(+ cl_ds " "(+ cl_es " "(+ cl_ps " "(+ cl_bs "
+                      "(+ cl_ts " "(+ $s " "(+ v_stc " "(+ w_stc " "(+ ,stc_sym ")))
+
+;; True when site context (pre, suf) is an exact CL_TOP access (independent of displacement value).
+(def- site-cl-top-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
+  (or (ends-any pre (list "(cas i64 (i64->ptr (+ cl_bs " "(cas i64 (i64->ptr (+ cl_ts " "(cas i64 (i64->ptr (+ $s "
+                          "(cl_dt i64 (load-acq i64 (i64->ptr (+ cl_ds "
+                          "(cl_et i64 (load-acq i64 (i64->ptr (+ cl_es "
+                          "(set! cl_pt (load-acq i64 (i64->ptr (+ cl_ps "
+                          "(cl_t i64 (load-acq i64 (i64->ptr (+ cl_bs "
+                          "(cl_tt i64 (load-acq i64 (i64->ptr (+ cl_ts "
+                          "(cl_t i64 (load-acq i64 (i64->ptr (+ $t "
+                          "(cl_st i64 (load-acq i64 (i64->ptr (+ $s "
+                          "(set! cl_t (load-acq i64 (i64->ptr (+ tc "
+                          "(<= cl_sp (load-acq i64 (i64->ptr (+ cl_ts "))
+      (and (s/ends-with pre "(< (load-acq i64 (i64->ptr (+ stc ")
+           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ stc "))
+      (ends-after-num pre "(load-acq i64 (i64->ptr (+ cl_ls " ")) 0) (load-acq i64 (i64->ptr (+ cl_ls " rm plo)
+      (ends-after-num pre "(load-acq i64 (i64->ptr (+ v_stc " ")) 0) (load-acq i64 (i64->ptr (+ v_stc " rm plo)
+      (ends-after-num pre "(<= (load-acq i64 (i64->ptr (+ stc " ")) 0) (load-acq i64 (i64->ptr (+ stc " rm plo)
+      (ends-after-num pre "(<= (load-acq i64 (i64->ptr (+ stc_io " ")) 0) (load-acq i64 (i64->ptr (+ stc_io " rm plo)
+      (ends-after-num pre "(> (load i64 (i64->ptr (+ tc " ")) 0) (load-acq i64 (i64->ptr (+ tc " rm plo)
+      (ends-after-num pre "(> (@l (+ tc " ") 0) (@la (+ tc " rm plo)))
+
+;; True when site context (pre, suf) is an exact CL_SPLIT access (independent of displacement value).
+(def- site-cl-split-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
+  (or (ends-any pre (list "(store-rel i64 (i64->ptr (+ cl_ps " "(store-rel i64 (i64->ptr (+ cl_bs "
+                          "(store-rel i64 (i64->ptr (+ cl_ts " "(store-rel i64 (i64->ptr (+ $t "
+                          "(cl_sp i64 (load i64 (i64->ptr (+ cl_ps "
+                          "(cl_s0 i64 (load i64 (i64->ptr (+ cl_bs "
+                          "(cl_sp i64 (load i64 (i64->ptr (+ cl_ts "
+                          "(cl_ss i64 (load-acq i64 (i64->ptr (+ $s "
+                          "(> cl_eb (load i64 (i64->ptr (+ cl_es "
+                          "(> cl_pb (@l (+ tc "))
+      (and (s/ends-with pre "(store-rel i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0 nb)"))
+      (and (s/ends-with pre "(@sr (+ tc ") (s/starts-with suf ") 0 cl_pb)"))
+      (ends-after-num pre "(< (load-acq i64 (i64->ptr (+ stc " ")) 0) (load-acq i64 (i64->ptr (+ stc " rm plo)
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_bs ") (s/starts-with suf ")) 0 cl_ns) (fence)"))
+      (and (s/ends-with pre "(- (load-acq i64 (i64->ptr (+ cl_ls ")
+           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ cl_ls "))
+      (and (s/ends-with pre "(- (load-acq i64 (i64->ptr (+ v_stc ")
+           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ v_stc "))))
+
+;; True when site context (pre, suf) is an exact CL_BOT access (independent of displacement value).
+(def- site-cl-bot-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
+  (or (ends-any pre (list "(cl_db i64 (load i64 (i64->ptr (+ cl_ds "
+                          "(cl_eb i64 (load i64 (i64->ptr (+ cl_es "
+                          "(cl_pb i64 (load i64 (i64->ptr (+ cl_ps "
+                          "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs "
+                          "(cl_tb i64 (load i64 (i64->ptr (+ cl_ts "
+                          "(cl_b i64 (load i64 (i64->ptr (+ $t "
+                          "(cl_b i64 (load i64 (i64->ptr (+ tc "
+                          "(cl_pb i64 (@l (+ tc "))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ps ") (s/starts-with suf ")) 0 cl_nb)"))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_bs ") (starts-any suf (list ")) 0 cl_b)" ")) 0 cl_p)")))
+      (and (ends-after-num pre "(store-rel i64 (i64->ptr (+ cl_bs " ")) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs " rm plo)
+           (s/starts-with suf ")) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs "))
+      (and (ends-after-num pre "(store-rel i64 (i64->ptr (+ cl_bs " ")) 0 cl_t) (store i64 (i64->ptr (+ cl_bs " rm plo)
+           (s/starts-with suf ")) 0 cl_t)"))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ $t ") (starts-any suf (list ")) 0 cl_nb)" ")) 0 cl_nb2)")))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0 nb)"))
+      (and (ends-any pre (list "(<= (load i64 (i64->ptr (+ stc " "(> (load i64 (i64->ptr (+ stc "))
+           (s/starts-with suf ")) 0) (load i64 (i64->ptr (+ stc "))
+      (and (s/ends-with pre "(<= (load i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0) (load i64 (i64->ptr (+ tc "))
+      (and (s/ends-with pre "(<= (load-acq i64 (i64->ptr (+ stc ") (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ stc "))
+      (and (s/ends-with pre "(<= (load-acq i64 (i64->ptr (+ stc_io ")
+           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ stc_io "))
+      (and (s/ends-with pre "(> (load i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ tc "))
+      (and (s/ends-with pre "(> ($x6 (+ stc ") (s/starts-with suf ") 0) ($x6 (+ stc "))
+      (and (s/ends-with pre "(> (@l (+ tc ") (starts-any suf (list ") 0) (@l (+ tc " ") 0) (@la (+ tc ")))))
+
+;; True when site context (pre, suf) is an exact CL_CTOP access (independent of displacement value).
+(def- site-cl-ctop-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
+  (or (ends-any pre (list "(cl_dc i64 (load i64 (i64->ptr (+ cl_ds "
+                          "(cl_ec i64 (load i64 (i64->ptr (+ cl_es "
+                          "(cl_pt i64 (load i64 (i64->ptr (+ cl_ps "
+                          "(cl_t i64 (load i64 (i64->ptr (+ tc "
+                          "(> cl_s0 (load i64 (i64->ptr (+ cl_bs "
+                          "(- cl_s0 (load i64 (i64->ptr (+ cl_bs "
+                          "(> cl_tb (load i64 (i64->ptr (+ cl_ts "))
+      (ends-after-num pre "(<= (load i64 (i64->ptr (+ stc " ")) 0) (load i64 (i64->ptr (+ stc " rm plo)
+      (ends-after-num pre "(> (load i64 (i64->ptr (+ stc " ")) 0) (load i64 (i64->ptr (+ stc " rm plo)
+      (ends-after-num pre "(<= (load i64 (i64->ptr (+ tc " ")) 0) (load i64 (i64->ptr (+ tc " rm plo)
+      (ends-after-num pre "(> ($x6 (+ stc " ") 0) ($x6 (+ stc " rm plo)
+      (ends-after-num pre "(> (@l (+ tc " ") 0) (@l (+ tc " rm plo)
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ds ") (s/starts-with suf ")) 0 cl_dt)"))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_es ") (s/starts-with suf ")) 0 cl_et)"))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ps ") (s/starts-with suf ")) 0 cl_pt)"))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_bs ") (s/starts-with suf ")) 0 cl_t)")
+           (not (ends-after-num pre "(store-rel i64 (i64->ptr (+ cl_bs " ")) 0 cl_t) (store i64 (i64->ptr (+ cl_bs " rm plo)))
+      (and (ends-after-num pre "(store i64 (i64->ptr (+ cl_bs " ")) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs " rm plo)
+           (s/starts-with suf ")) 0 (+ cl_t 1))"))
+      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ts ") (starts-any suf (list ")) 0 cl_tt)" ")) 0 (+ cl_tt 1))")))
+      (and (ends-any pre (list "(store i64 (i64->ptr (+ $t " "(store i64 (i64->ptr (+ tc "))
+           (s/starts-with suf ")) 0 cl_t)"))))
+
+;; Classify a reactor repoll budget/counter site, or "".
+(def- site-repoll-key ((file str) (pre str) (suf str)) -> str
+  (cond
+    ((not (or (equal file "xa_acr_reactor_core.aln") (equal file "xa_acr_reactor_uring.aln")))
+     "")
+    ((or (and (s/ends-with pre "bud ($x6 (+ stc ") (s/starts-with suf ") 0)"))
+         (and (s/ends-with pre "($x45 (+ stc ") (starts-any suf (list ") 0 (if (< bud 3)" ") 0 0) (ret 0)")))
+         (and (s/ends-with pre "(!= own 0) (== ($x6 (+ stc ") (s/starts-with suf ") 0) 0))"))
+         (and (s/ends-with pre ") 0) 0)) ($x45 (+ stc ") (s/starts-with suf ") 0 2)"))
+         (and (s/ends-with pre "(>= n 2)) ($x45 (+ stc ") (s/starts-with suf ") 0 1)"))) "offPollBud")
+    ((or (and (s/ends-with pre "(pc (+ ($x6 (+ stc ") (s/starts-with suf ") 0) 1))"))
+         (and (s/ends-with pre "($x45 (+ stc ") (s/starts-with suf ") 0 pc)"))) "offPollCnt")
+    ((or (and (s/ends-with pre "(pc_d (+ ($x6 (+ stc ") (s/starts-with suf ") 0) 1))"))
+         (and (s/ends-with pre "($x45 (+ stc ") (s/starts-with suf ") 0 pc_d)"))) "offPollDef")
+    (t "")))
+
+;; Classify a non-CL-index site (buffer, nursery, Win64 ledger, stolen, inbox, skip_ep, repoll), or "".
+(def- site-other-key ((file str) (pre str) (suf str) (mask-s str)) -> str
+  (cond
+    ((and (or (s/contains pre "(storex i64 (i64->ptr (+ ") (s/contains pre "(loadx i64 (i64->ptr (+ "))
+          (s/starts-with suf ")) (and ")
+          (s/contains suf (cat " " mask-s ") 8 0"))) "offClBuf")
+    ((or (and (equal file "xa_acr_links.aln") (s/ends-with pre "(+ ")
+              (starts-any suf (list " (shl b 4))" " (shl bm 4))")))
+         (and (equal file "xa_acr_compile.aln")
+              (s/ends-with pre "(while (< b 4) ($x8 (mslot (+ tc (+ ")
+              (s/starts-with suf " (shl b 4)))"))) "offNurMag")
+    ((and (equal file "xa_acr_runtime_core.aln")
+          (or (ends-any pre (list "(own i64 (+ tc " "(own i64 (+ (tc-load base) " "(own i64 (+ dst " "(@l (+ dst "))
+              (and (s/ends-with pre "(if (== (@l (+ tc ") (s/starts-with suf ") 0) tc) (call-void \"rt_acr_win_gc_run\")"))))
+     "offWinLedger")
+    ((ends-any pre (list "(xadd i64 (i64->ptr (+ $s " "(xadd i64 (i64->ptr (+ v_stc " "(xadd i64 (i64->ptr (+ w_stc "
+                         "(xchg i64 (i64->ptr (+ $t " "(cl_so i64 (if (!= (load-acq i64 (i64->ptr (+ $t "))
+     "offClStolen")
+    ((and (equal file "xa_acr_links.aln")
+          (or (and (s/ends-with pre "(xadd i64 (i64->ptr (+ ,stc_sym ") (s/starts-with suf ")) 0 ,ld_sym)"))
+              (and (s/ends-with pre "(if (!= (load-acq i64 (i64->ptr (+ tc ")
+                   (s/starts-with suf ")) 0) 0) (let ((ld i64 (xchg"))
+              (and (s/ends-with pre "(let ((ld i64 (xchg i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0 0)))"))))
+     "offInboxLd")
+    ((or (ends-any pre (list "(hp i64 (+ ,stc_sym " "(hp i64 (+ tc "
+                             "(xchg i64 (i64->ptr (+ v_stc " "(local_inb i64 (@la (+ tc "))
+         (and (ends-any pre (list "(== (load-acq i64 (i64->ptr (+ cl_bs " "(== (load-acq i64 (i64->ptr (+ cl_ts "
+                                  "(== (load-acq i64 (i64->ptr (+ $t " "(== (load-acq i64 (i64->ptr (+ stc "
+                                  "(== (load-acq i64 (i64->ptr (+ stc_io " "(!= (load-acq i64 (i64->ptr (+ tc "
+                                  "(!= (load-acq i64 (i64->ptr (+ stc_q " "(!= (load-acq i64 (i64->ptr (+ stc "
+                                  "(!= (load-acq i64 (i64->ptr (+ v_stc " "(== (@la (+ tc " "(!= (@la (+ tc "))
+              (starts-any suf (list ")) 0) 0)" ") 0) 0)")))) "offInboxHead")
+    ((or (and (s/ends-with pre "(store i64 (i64->ptr (+ stc ") (s/starts-with suf ")) 0 1)"))
+         (s/ends-with pre "(skip_ep i64 (@l (+ tc ")
+         (and (s/ends-with pre "(if (!= skip_ep 0) (@s (+ tc ") (s/starts-with suf ") 0 0)"))) "offClSkipEp")
+    (t (site-repoll-key file pre suf))))
+
+;; Classify any access site by symbol/role alone (without consulting the literal displacement v), returning key or "".
+(def- site-expected-key ((file str) (pre str) (suf str) (mask-s str) (rm i64-vec) (plo i64)) -> str
+  (cond
+    ((site-cl-top-p pre suf rm plo) "offClTop")
+    ((site-cl-split-p pre suf rm plo) "offClSplit")
+    ((site-cl-bot-p pre suf rm plo) "offClBot")
+    ((site-cl-ctop-p pre suf rm plo) "offClCtop")
+    (t (site-other-key file pre suf mask-s))))
+
+;; True when token [i..e) sits inside an address/offset expression `(+ ... <expr>)` or `(+ <expr> (shl ...)`.
+(def- offset-site-cand-p ((code str) (i i64) (e i64) (n i64)) -> bool
+  (and (fx> i 0)
+       (fx= (byte code (fx- i 1)) 32)
+       (fx> e i)
+       (fx< e n)
+       (or (fx= (byte code e) 41)
+           (and (fx<= (fx+ e 6) n) (equal (sub code e (fx+ e 6)) " (shl ")))))
+
+;; True when every byte in code[i..e) is an ASCII decimal digit.
+(def- all-digits-p ((code str) (i i64) (e i64)) -> bool
+  (cond ((fx>= i e) t) ((digit-byte-p (byte code i)) (all-digits-p code (fx+ i 1) e)) (t nil)))
+
+;; Format a bounded O(1) diagnostic excerpt for code[i..e) (never called on passing candidates).
+(def- bounded-tok ((code str) (i i64) (e i64)) -> str
+  (if (fx<= (fx- e i) 48) (sub code i e) (cat (sub code i (fx+ i 45)) "...")))
+
+;; Format a bounded O(1) surrounding snippet around code[i..e) (never called on passing candidates).
+(def- bounded-snip ((code str) (i i64) (e i64) (n i64)) -> str
+  (let* ((lo (if (fx> i 28) (fx- i 28) 0))
+         (hi0 (if (fx< (fx+ e 24) n) (fx+ e 24) n))
+         (hi (if (fx> (fx- hi0 lo) 96) (fx+ lo 96) hi0)))
+    (sub code lo hi)))
+
+;; Check one candidate displacement slice code[i..e) (scalar, compound, or reader-prefixed) against role rules in O(1).
+(def- check-site-cand ((file str) (code str) (i i64) (e i64) (n i64) (is-num bool) (v i64) (in-win bool)
+                       (mask-s str) (cfg (map str i64)) (rm i64-vec) (used (map i64 bool))
+                       (errs (list str))) -> (pair (map i64 bool) (list str))
+  (let* ((plo (if (fx> i 128) (fx- i 128) 0))
+         (shi (if (fx< (fx+ e 96) n) (fx+ e 96) n))
+         (pre (sub code plo i))
+         (suf (sub code e shi))
+         (role (site-expected-key file pre suf mask-s rm plo))
+         (exp (if (fx> (len role) 0) (get-or cfg role -1) -1))
+         (used2 (if in-win (put used v t) used))
+         (errs2
+           (cond
+             ((and (fx> (len role) 0) is-num (fx= v exp)) errs)
+             ((fx> (len role) 0)
+              (cons (cat "site offset mismatch for " role " (expected " (str exp) ", got " (bounded-tok code i e)
+                         ") in src/acr/" file ": `" (bounded-snip code i e n) "`") errs))
+             (in-win
+              (cons (cat "role mismatch for " (bounded-tok code i e) " in src/acr/" file ": `"
+                         (bounded-snip code i e n) "`") errs))
+             ((or (cl-dedicated-base-p pre)
+                  (and (s/ends-with pre "(+ $t ") (not (and is-num (fx= v 127576)))))
+              (cons (cat "unclassified Chase-Lev base offset " (bounded-tok code i e) " in src/acr/" file ": `"
+                         (bounded-snip code i e n) "`") errs))
+             (t errs))))
+    (cons used2 errs2)))
+
+;; End of a non-scalar displacement expression (compound `(...)` or reader-prefixed `,x` / `,(...)`) at i in O(1).
+(def- compound-expr-end ((code str) (i i64) (n i64) (pm i64-vec)) -> i64
+  (let ((j (skip-reader-pfx code i n)))
+    (cond
+      ((fx>= j n) -1)
+      ((fx= (byte code j) 40) (i64-vec-ref pm j))
+      ((and (fx> j i) (word-byte-p (byte code j))) (word-end code j n))
+      (t -1))))
+
+;; Single O(N) scan of normalized code for scalar, compound, and reader-prefixed displacements plus [lo..hi] integers.
+(def- scan-code ((file str) (code str) (i i64) (n i64) (lo i64) (hi i64) (mask-s str) (cfg (map str i64))
+                 (pm i64-vec) (rm i64-vec) (used (map i64 bool))
+                 (errs (list str))) -> (pair (map i64 bool) (list str))
+  (if (fx>= i n)
+    (cons used errs)
+    (let ((c (byte code i)))
+      (cond
+        ((or (fx= c 40) (reader-pfx-p c))
+         (let ((e (if (and (fx> i 0) (fx= (byte code (fx- i 1)) 32)) (compound-expr-end code i n pm) -1)))
+           (if (offset-site-cand-p code i e n)
+             (let ((res (check-site-cand file code i e n nil -2 nil mask-s cfg rm used errs)))
+               (scan-code file code (fx+ i 1) n lo hi mask-s cfg pm rm (car res) (cdr res)))
+             (scan-code file code (fx+ i 1) n lo hi mask-s cfg pm rm used errs))))
+        ((not (word-byte-p c)) (scan-code file code (fx+ i 1) n lo hi mask-s cfg pm rm used errs))
+        (t
+         (let* ((e (word-end code i n))
+                (is-num (and (fx< i e) (all-digits-p code i e)))
+                (v
+                  (cond
+                    ((not is-num) -2)
+                    ((fx<= (fx- e i) 15) (s/parse-uint (sub code i e)))
+                    (t -2)))
+                (in-win (and is-num (fx>= v lo) (fx<= v hi))))
+           (if (not (or in-win (offset-site-cand-p code i e n)))
+             (scan-code file code e n lo hi mask-s cfg pm rm used errs)
+             (let ((res (check-site-cand file code i e n is-num v in-win mask-s cfg rm used errs)))
+               (scan-code file code e n lo hi mask-s cfg pm rm (car res) (cdr res))))))))))
+
+;; Scan all source files in names.
+(def- scan-all ((names (list str)) (src (map str str)) (lo i64) (hi i64) (mask-s str) (cfg (map str i64))
+                (used (map i64 bool)) (errs (list str))) -> (pair (map i64 bool) (list str))
+  (if (null names)
+    (cons used errs)
+    (let* ((f (car names))
+           (code (get-or src f ""))
+           (pmrm (build-paren-maps code))
+           (res (scan-code f code 0 (len code) lo hi mask-s cfg (car pmrm) (cdr pmrm) used errs)))
+      (scan-all (cdr names) src lo hi mask-s cfg (car res) (cdr res)))))
+
+;; Build a map of all Lean layout constants used by layout and role checks.
+(def- parse-lean-cfg ((lean str)) -> (map str i64)
+  (let ((sk (lean-nat lean "offClSkipEp")))
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      "clCap" (lean-nat lean "clCap"))
+      "clMask" (lean-nat lean "clMask"))
+      "schedTcSize" (lean-nat lean "schedTcSize"))
+      "oldMagEnd" (lean-nat lean "oldMagEnd"))
+      "offClTop" (lean-nat lean "offClTop"))
+      "offClStolen" (lean-nat lean "offClStolen"))
+      "offClSplit" (lean-nat lean "offClSplit"))
+      "offClBuf" (lean-nat lean "offClBuf"))
+      "offNurMag" (lean-nat lean "offNurMag"))
+      "nurSlots" (lean-nur-slots lean))
+      "offInboxHead" (lean-nat lean "offInboxHead"))
+      "offInboxLd" (lean-nat lean "offInboxLd"))
+      "offClBot" (lean-nat lean "offClBot"))
+      "offClCtop" (lean-nat lean "offClCtop"))
+      "offClSkipEp" sk)
+      "offPollBud" (fx+ sk 8))
+      "offPollCnt" (fx+ sk 16))
+      "offPollDef" (fx+ sk 24))
+      "offPollEnd" (lean-nat lean "offPollEnd"))
+      "offWinLedger" (lean-nat lean "offWinLedger"))))
+
+;; Check primary anchor forms against normalized source.
+(def- anchor-errors ((as (list (vec str))) (cfg (map str i64)) (src (map str str)) (errs (list str))) -> (list str)
+  (if (null as)
+    errs
+    (let* ((a (car as))
+           (form (cat (at a 2) (str (get-or cfg (at a 0) -1)) (at a 3))))
+      (anchor-errors (cdr as) cfg src
+        (if (fx>= (string-find (get-or src (at a 1) "") form 0) 0)
+          errs
+          (cons (cat (at a 0) ": no `" form "` in src/acr/" (at a 1)) errs))))))
+
+;; Check that substring sub appears in src/acr/file; prepend msg to errs if missing.
+(def- req-form ((src (map str str)) (file str) (sub-s str) (msg str) (errs (list str))) -> (list str)
+  (if (fx>= (string-find (get-or src file "") sub-s 0) 0) errs (cons (cat msg ": no `" sub-s "` in src/acr/" file) errs)))
+
+;; Pin capacity, mask, region ends, magazine slot count, oldMagEnd, and schedTcSize against src/acr.
+(def- region-errors ((lean str) (cfg (map str i64)) (src (map str str)) (errs (list str))) -> (list str)
+  (let* ((cap (get-or cfg "clCap" -1))
+         (mask (get-or cfg "clMask" -1))
+         (tcsz (get-or cfg "schedTcSize" -1))
+         (old-end (get-or cfg "oldMagEnd" -1))
+         (top (get-or cfg "offClTop" -1))
+         (nur (get-or cfg "offNurMag" -1))
+         (nslots (get-or cfg "nurSlots" -1))
+         (buf-end-rhs (lean-def-rhs lean "offClBufEnd"))
+         (e1 (if (equal buf-end-rhs "offClBuf + clCap * 8") errs
+               (cons (cat "offClBufEnd mismatch: `" buf-end-rhs "`") errs)))
+         (e2 (if (and (fx> old-end 0) (fx= old-end top) (fx>= old-end (fx+ 127792 (fx* 6 16)))) e1
+               (cons (cat "oldMagEnd mismatch: " (str old-end) " vs offClTop " (str top)) e1)))
+         (e3 (if (fx> nslots 0) e2 (cons "offNurMagEnd must be `offNurMag + <n> * 16`" e2)))
+         (e4 (req-form src "xa_acr_compile.aln" (cat "(< (- cl_pb cl_pt) " (str cap) ")") "clCap"
+               (req-form src "xa_acr_compile.aln" (cat "(>= (- cl_pb cl_pt) " (str cap) ")") "clCap"
+                 (req-form src "xa_acr_compile.aln" (cat "(- " (str cap) " (- cl_b cl_t))") "clCap" e3))))
+         (e5 (req-form src "xa_acr_compile.aln" (cat "(and cl_pb " (str mask) ")") "clMask"
+               (req-form src "xa_acr_compile.aln" (cat "(and cl_b " (str mask) ")") "clMask"
+                 (req-form src "xa_acr_compile.aln" (cat "(and cl_tt " (str mask) ")") "clMask"
+                   (req-form src "xa_acr_compile.aln" (cat "(and cl_st " (str mask) ")") "clMask" e4)))))
+         (e6 (req-form src "xa_acr_compile.aln"
+               (cat "(while (< b " (str nslots) ") ($x8 (mslot (+ tc (+ " (str nur) " (shl b 4)))") "offNurMagEnd"
+               (req-form src "xa_acr_links.aln" (cat "(while (< b " (str nslots) ") ($x9 (bt ") "offNurMagEnd"
+                 (req-form src "xa_acr_links.aln" (cat "(while (< bm " (str nslots) ") ($x15 ") "offNurMagEnd"
+                   (req-form src "xa_acr_links.aln" (cat "(== sz 262144) " (str (fx- nslots 1)) ") (ret -1)") "offNurMagEnd" e5)))))
+         (e7 (req-form src "xa_acr_runtime_core.aln" (cat "(call \"rt_pal_mmap_anon_raw\" " (str tcsz) ")") "schedTcSize"
+               (req-form src "xa_acr_runtime_sched.aln" (cat "(sys mmap 0 " (str tcsz) " 3 34 -1 0)") "schedTcSize"
+                 (req-form src "xa_acr_compile.aln" "(while (< b 6) ($x8 (mslot (+ tc (+ 127792 (shl b 4)))" "oldMagEnd" e6)))))
+    e7))
+
+;; Offsets that Lean declares in anchors.
+(def- declared-offsets ((as (list (vec str))) (cfg (map str i64)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null as) m (declared-offsets (cdr as) cfg (put m (get-or cfg (at (car as) 0) -1) t))))
+
+;; Add each 8-byte slot from i up to end.
+(def- add-slots ((i i64) (end i64) (m (map i64 bool))) -> (map i64 bool)
+  (if (fx>= i end) m (add-slots (fx+ i 8) end (put m i t))))
+
+;; Report the offsets in ks that are not in m.
+(def- missing ((ks (list i64)) (m (map i64 bool)) (what str) (errs (list str))) -> (list str)
+  (if (null ks) errs (missing (cdr ks) m what (if (has m (car ks)) errs (cons (cat what (str (car ks))) errs)))))
+
+;; All differences between the Lean layout and the runtime source, including unfiltered role checks and region ends.
+(def- layout-errors ((lean str) (src (map str str))) -> (list str)
+  (let* ((cfg (parse-lean-cfg lean))
+         (lo (get-or cfg "offClTop" -1))
+         (hi (get-or cfg "offWinLedger" -1))
+         (mask-s (str (get-or cfg "clMask" -1)))
+         (want (add-slots (fx+ (get-or cfg "offClSkipEp" -1) 8) (get-or cfg "offPollEnd" -1)
+                 (declared-offsets (anchors) cfg (map))))
+         (scanned (scan-all (map-keys src) src lo hi mask-s cfg (map) nil))
+         (used (car scanned))
+         (role-errs (cdr scanned)))
+    (missing (map-keys used) want "runtime offset not in the Lean layout: "
+      (missing (map-keys want) used "Lean offset not used by the runtime: "
+        (region-errors lean cfg src (anchor-errors (anchors) cfg src role-errs))))))
+
+;; Check one planted fault mutation; return 1 if it went unnoticed, else 0.
+(def- fault-missed ((lean str) (src (map str str))) -> i64
+  (if (null (layout-errors lean src)) 1 0))
+
+;; Count missed planted faults for moving each anchored Lean offset by +8 bytes.
+(def- missed-offset-faults ((as (list (vec str))) (lean str) (src (map str str)) (n i64)) -> i64
+  (if (null as)
+    n
+    (let* ((name (at (car as) 0))
+           (v (lean-nat lean name))
+           (d (cat "def " name " : Nat := "))
+           (bad (s/replace-all lean (cat d (str v)) (cat d (str (fx+ v 8))))))
+      (missed-offset-faults (cdr as) lean src (fx+ n (fault-missed bad src))))))
+
+;; Sum missed faults across a list of (lean, src) mutation pairs.
+(def- count-missed-pairs ((ps (list (pair str (map str str)))) (n i64)) -> i64
+  (if (null ps) n (count-missed-pairs (cdr ps) (fx+ n (fault-missed (car (car ps)) (cdr (car ps)))))))
+
+;; Planted Lean-side region-bound and capacity/mask mutations (7 faults).
+(def- lean-extra-faults ((lean str) (src (map str str))) -> (list (pair str (map str str)))
+  (list
+    (cons (s/replace-all lean "def offNurMagEnd : Nat := offNurMag + 4 * 16"
+                              "def offNurMagEnd : Nat := offNurMag + 8 * 16") src)
+    (cons (s/replace-all lean "def offClBufEnd : Nat := offClBuf + clCap * 8"
+                              "def offClBufEnd : Nat := offClBuf + clCap * 16") src)
+    (cons (s/replace-all lean "def clCap : Nat := 256" "def clCap : Nat := 512") src)
+    (cons (s/replace-all lean "def clMask : Nat := 255" "def clMask : Nat := 511") src)
+    (cons (s/replace-all lean "def offPollEnd : Nat := 130480" "def offPollEnd : Nat := 130488") src)
+    (cons (s/replace-all lean "def oldMagEnd : Nat := 127936" "def oldMagEnd : Nat := 127944") src)
+    (cons (s/replace-all lean "def schedTcSize : Nat := 131072" "def schedTcSize : Nat := 65536") src)))
+
+;; Mutate normalized source text and re-run normalize-code so planted faults exercise the exact on-disk normalization pipeline.
+(def- norm-mut ((src (map str str)) (file str) (old-s str) (new-s str)) -> (map str str)
+  (put src file (normalize-code (s/replace-all (get-or src file "") old-s new-s))))
+
+;; Planted source-side field-role swaps, out-of-window, compound, reader-prefixed, and quoted-paren mutations (18 faults).
+(def- src-extra-faults ((lean str) (src (map str str))) -> (list (pair str (map str str)))
+  (list
+    ;; GPT R2 M1 regression: cl_b0 load swapped from CL_BOT (130432) to CL_CTOP (130440).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 130432)) 0))"
+                 "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 130440)) 0))"))
+    ;; Non-anchor CL_BOT->CL_CTOP swap (cl_db).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(cl_db i64 (load i64 (i64->ptr (+ cl_ds 130432)) 0))"
+                 "(cl_db i64 (load i64 (i64->ptr (+ cl_ds 130440)) 0))"))
+    ;; Swap CL_SPLIT and CL_TOP in xa-acr-cl-len-set-form.
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(- (load-acq i64 (i64->ptr (+ cl_ls 128000)) 0) (load-acq i64 (i64->ptr (+ cl_ls 127936)) 0))"
+                 "(- (load-acq i64 (i64->ptr (+ cl_ls 127936)) 0) (load-acq i64 (i64->ptr (+ cl_ls 128000)) 0))"))
+    ;; Swap CL_BOT and CL_CTOP in park-wait-io empty check.
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
+                 "(<= (load i64 (i64->ptr (+ stc 130440)) 0) (load i64 (i64->ptr (+ stc 130432)) 0))"))
+    ;; Stale CL_BOT offset (128064) injected in a source file.
+    (cons lean (put src "stale.aln" (normalize-code "(load i64 (i64->ptr (+ tc 128064)) 0)")))
+    ;; GPT R3 M1 regression: cl_eb mutated below [offClTop..offWinLedger] (130432 -> 123032).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es 130432)) 0))"
+                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es 123032)) 0))"))
+    ;; GPT R3 M1 regression: cl_tb mutated above [offClTop..offWinLedger] (130432 -> 130824).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(cl_tb i64 (load i64 (i64->ptr (+ cl_ts 130432)) 0))"
+                 "(cl_tb i64 (load i64 (i64->ptr (+ cl_ts 130824)) 0))"))
+    ;; Out-of-window short displacement on inbox head (130304 -> 64).
+    (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
+                 "(local_inb i64 (@la (+ tc 130304) 0))"
+                 "(local_inb i64 (@la (+ tc 64) 0))"))
+    ;; Out-of-window displacement on CL_SPLIT store (128000 -> 131000).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb)"
+                 "(store-rel i64 (i64->ptr (+ cl_ps 131000)) 0 cl_nb)"))
+    ;; Both offsets of a pair comparison moved below [offClTop..offWinLedger] simultaneously.
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
+                 "(<= (load i64 (i64->ptr (+ stc 123032)) 0) (load i64 (i64->ptr (+ stc 123040)) 0))"))
+    ;; Out-of-window displacement on reactor repoll budget (130456 -> 123056).
+    (cons lean (norm-mut src "xa_acr_reactor_core.aln"
+                 "bud ($x6 (+ stc 130456) 0)"
+                 "bud ($x6 (+ stc 123056) 0)"))
+    ;; Negative / non-numeric displacement on cl_eb (130432 -> -130432).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es 130432)) 0))"
+                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es -130432)) 0))"))
+    ;; GPT R4 M1 regression: compound S-expression displacement on cl_ec (130440 -> (+ 32 32)).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(cl_ec i64 (load i64 (i64->ptr (+ cl_es 130440)) 0))"
+                 "(cl_ec i64 (load i64 (i64->ptr (+ cl_es (+ 32 32))) 0))"))
+    ;; Compound S-expression displacement on a paired comparison (130432 -> (+ 64 64)).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
+                 "(<= (load i64 (i64->ptr (+ stc (+ 64 64))) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"))
+    ;; GPT R5/R6 M1 regression (re-normalized): quasiquote-spliced compound displacement (+ stc ,(+ 64 64)).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc ,(+ 64 64))) 0))"))
+    ;; GPT R6 M1 regression (re-normalized): unquote-splicing displacement (+ stc ,@(+ 64 64)).
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc ,@(+ 64 64))) 0))"))
+    ;; GPT R6 M3 regression (re-normalized): compound displacement containing a quoted ')' literal (call "f)").
+    (cons lean (norm-mut src "xa_acr_compile.aln"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
+                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc (call \"f)\"))) 0))"))
+    ;; Opus R5 L1 regression (re-normalized): compound displacement with escaped quotes & paren inside embedded IR string.
+    (cons lean (norm-mut src "xa_acr_links.aln"
+                 "(xchg i64 (i64->ptr (+ v_stc 130304)) 0 0)"
+                 "(xchg i64 (i64->ptr (+ v_stc (call \\\"f)\\\"))) 0 0)"))))
+
+;; True when any error string in errs contains substring needle.
+(def- errs-contain-p ((errs (list str)) (needle str)) -> bool
+  (cond ((null errs) nil) ((s/contains (car errs) needle) t) (t (errs-contain-p (cdr errs) needle))))
+
+;; Check one planted fault mutation requiring a specific site diagnostic substring; return 1 if missed, else 0.
+(def- site-fault-missed ((lean str) (src (map str str)) (needle str)) -> i64
+  (if (errs-contain-p (layout-errors lean src) needle) 0 1))
+
+;; Sum missed site-diagnostic faults across a list of ((lean . src) . expected-substring) cases.
+(def- count-missed-site ((ps (list (pair (pair str (map str str)) str))) (n i64)) -> i64
+  (if (null ps)
+    n
+    (let ((it (car ps)))
+      (count-missed-site (cdr ps) (fx+ n (site-fault-missed (car (car it)) (cdr (car it)) (cdr it)))))))
+
+;; Non-anchor site-diagnostic regressions asserting exact role mismatch diagnostics (3 faults).
+(def- site-diag-faults ((lean str) (src (map str str))) -> (list (pair (pair str (map str str)) str))
+  (list
+    ;; GPT R7 M1 regression (non-anchor): ordinary Alien string containing both ')' and '\"' inside spliced expr.
+    (cons (cons lean (norm-mut src "xa_acr_compile.aln"
+                       "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
+                       "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc ,(if (equal \"f)\\\"g\" \"f)\\\"g\") 64 128))) 0))"))
+          "site offset mismatch for offClCtop")
+    ;; Non-anchor embedded-IR regression: compound displacement containing escaped quotes & ')' inside parse-lisp IR.
+    (cons (cons lean (norm-mut src "xa_acr_reactor_core.aln"
+                       "bud ($x6 (+ stc 130456) 0)"
+                       "bud ($x6 (+ stc (call \\\"f)\\\")) 0)"))
+          "site offset mismatch for offPollBud")
+    ;; GPT R8 M1 regression: compact `(xa-std-parse-lisp"..."` with no space before opening '"' + wrong offPollBud.
+    (cons (cons lean (norm-mut (norm-mut src "xa_acr_reactor_uring.aln" "(xa-std-parse-lisp \"" "(xa-std-parse-lisp\"")
+                       "xa_acr_reactor_uring.aln"
+                       "bud ($x6 (+ stc 130456) 0)"
+                       "bud ($x6 (+ stc (+ 32 32)) 0)"))
+          "site offset mismatch for offPollBud")))
+
+;; Print errors, one per line.
+(def- print-errors ((errs (list str))) -> i64 !io
+  (if (null errs) 1 (progn (print-err (cat "[FAIL] chaselev-layout: " (car errs))) (print-errors (cdr errs)))))
+
+;; Compare the layouts, verify every access site without range pre-filtering, and check all 39 planted faults.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((lean (read-file "bench/verify/acr/ChaseLevDequeSafety.lean"))
+         (src (read-sources (sys-readdir "src/acr") (map)))
+         (errs (layout-errors lean src))
+         (l-faults (lean-extra-faults lean src))
+         (s-faults (src-extra-faults lean src))
+         (d-faults (site-diag-faults lean src))
+         (n-faults (fx+ (len (anchors)) (fx+ (len l-faults) (fx+ (len s-faults) (len d-faults)))))
+         (missed (if (null errs)
+                   (fx+ (missed-offset-faults (anchors) lean src 0)
+                        (fx+ (count-missed-pairs l-faults 0)
+                             (fx+ (count-missed-pairs s-faults 0) (count-missed-site d-faults 0))))
+                   0)))
+    (cond
+      ((not (equal errs nil)) (print-errors errs))
+      ((not (fx= missed 0)) (print-errors (list (cat (str missed) " planted layout fault(s) not caught"))))
+      (t (progn
+           (print (cat "[PASS] chaselev-layout: " (str (len (anchors)))
+                       " Lean offsets + 7 region bounds match src/acr with unfiltered site-role checks, "
+                       (str n-faults) "/" (str n-faults) " planted faults caught"))
+           0)))))

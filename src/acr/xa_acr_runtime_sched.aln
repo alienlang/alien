@@ -124,7 +124,7 @@ i64 tp2 120 0)(ret(call\"rt_acr_ctx_init_frame\"top(sym-addr\"rt_acr_actor_entry
 ;; Build the worker-locked wake and handoff retry loop.
 (def- xa-acr-rt-sched-delivery-wake-loop ()
   `(while (== 1 1)
-    (set! w (+ warr (* widx 192)))
+    (set! w (+ warr (shl widx 8)))
     (@spin w)
     (let ((widx2 i64 (@l act 8)))
       (if (== widx2 widx)
@@ -180,7 +180,7 @@ i64 tp2 120 0)(ret(call\"rt_acr_ctx_init_frame\"top(sym-addr\"rt_acr_actor_entry
                                  (r i64 (and aid nmask)) (oidx i64 (if (== (and nwk nmask) 0)
                                              (if (== r cidx) (and (+ r 1) nmask) r)
                                              (urem (+ (+ cidx 1) (urem aid nmask)) nwk)))
-                                 (ow i64 (+ warr (* oidx 192))))
+                                 (ow i64 (+ warr (shl oidx 8))))
                             (@sr act 8 oidx) (@s w 56 (- (@l w 56) 1))
                             (@unspin w)
                             (set! w ow)
@@ -359,7 +359,7 @@ i64 tp2 120 0)(ret(call\"rt_acr_ctx_init_frame\"top(sym-addr\"rt_acr_actor_entry
                    (== (@la act 16) 4)
                    (or (== cur_w 0) (!= widx (@l cur_w 72)) (!= cur_act 0))
                    (== (@gla "acr_sim_seed") 0))
-            (if (!= (call "rt_acr_deliver_remote_lf" act mlk (+ warr (* widx 192)) cur_w cur_act can_direct payload
+            (if (!= (call "rt_acr_deliver_remote_lf" act mlk (+ warr (shl widx 8)) cur_w cur_act can_direct payload
                       (if (and (!= cur_w 0) (== widx (@l cur_w 72))) 1 0)) 0) (ret 1)))
           ,(xa-acr-rt-sched-delivery-wake-loop)
           (@unspin mlk)
@@ -516,7 +516,7 @@ w act 1)))"))
                                (set! unlocked 1)))))))))))))
        (if (== unlocked 0) (@unspin w))
        (if (and (== act 0) (== sim 0) (!= (@la (+ tc 130304) 0) 0)) (set! act (call "rt_acr_inbox_drain" w tc)))
-       (if (and (!= pushed_timer 0) (or (!= (@la w 8) 0) (> (@l (+ tc 128064) 0) (@l (+ tc 128072) 0))))
+       (if (and (!= pushed_timer 0) (or (!= (@la w 8) 0) (> (@l (+ tc 130432) 0) (@l (+ tc 130440) 0))))
          (set! wake_peer_t 1))
        (if (!= wake_peer_t 0) (call-void "rt_acr_wake_sleeping_peer" w)))))
 
@@ -527,7 +527,7 @@ w act 1)))"))
           (th0 i64 (@la w 24))
           (has_arm i64 (if (!= (@l (+ tc 126472) 0) 0) 1 0))
           (has_th i64 (if (and (!= th0 0) (!= (@la th0 0) 0)) 1 0))
-          (cl_has i64 (if (> (@l (+ tc 128064) 0) (@l (+ tc 128072) 0)) 1 0))
+          (cl_has i64 (if (> (@l (+ tc 130432) 0) (@l (+ tc 130440) 0)) 1 0))
           (rn_has i64 (if (!= (@la w 80) 0) 1 0))
           (ovf_has i64 (if (!= (@la w 8) 0) 1 0))
           ;; Avoid loading tc+130304 (MPSC inbox) while local queues are non-empty except at tk&15==8 (staggered off
@@ -622,7 +622,7 @@ w act 1)))"))
         ,(xa-acr-cl-flush-load-locked-form 'w 'tc)
         (let* ((local_head i64 (@l w 8))
                (local_next i64 (@l w 80))
-               (local_cl i64 (if (> (@l (+ tc 128064) 0) (@la (+ tc 127936) 0)) 1 0))
+               (local_cl i64 (if (> (@l (+ tc 130432) 0) (@la (+ tc 127936) 0)) 1 0))
                (local_inb i64 (@la (+ tc 130304) 0))
                (thx i64 (@l w 24))
                (local_tm i64 (if (or (!= (@l (+ tc 126472) 0) 0)
@@ -734,12 +734,12 @@ w act 1)))"))
       (if (== yk 1)
         (let ((wake_p i64 0))
           ;; YIELD_PREEMPT: expose any private Split Chase-Lev items to thieves, re-enqueue at FIFO tail.
-          (let ((cl_pb i64 (@l (+ tc 128064) 0)))
+          (let ((cl_pb i64 (@l (+ tc 130432) 0)))
             (if (> cl_pb (@l (+ tc 128000) 0)) (@sr (+ tc 128000) 0 cl_pb)))
           (call-void "rt_spin_lock" w) (@s act 16 0)
           (call-void "rt_acr_runq_push_locked" w act)
           (if (or (!= (@l w 8) (@l w 16))
-                  (> (@l (+ tc 128064) 0) (@l (+ tc 128072) 0))
+                  (> (@l (+ tc 130432) 0) (@l (+ tc 130440) 0))
                   (!= (@la (+ tc 130304) 0) 0))
             (set! wake_p 1))
           (if (!= wake_p 0)
@@ -900,7 +900,7 @@ w act 1)))"))
 "(routine\"rt_acr_wake_from_io\"((act i64))->()(attrs noguard)(let((mlk i64(+ act 64)))(call-void
 \"rt_spin_lock\"mlk)(@sr act 216 1)($x9(widx(@la act 8))(if(< widx 0)(progn(call-void\"rt_spin_unlock\"mlk
 )(sys-void futex(+ act 216)129 1 0 0 0)(ret))($x9(warr(@gla\"acr_workers_ptr\")w 0 need_wake 0 wake_peer 0
-)(while(== 1 1)(set! w(+ warr(* widx 192)))(call-void\"rt_spin_lock\"w)($x9(widx2(@la act 8))(if(== widx2
+)(while(== 1 1)(set! w(+ warr(shl widx 8)))(call-void\"rt_spin_lock\"w)($x9(widx2(@la act 8))(if(== widx2
 widx)(progn($x11(==(@l act 16)5)(@s act 16 0)(@s act 128 0)(call-void\"rt_acr_runq_push_locked\"w act)(
 $x10 wake_peer 1 need_wake(call\"rt_acr_claim_worker_wake_ex\"w))($x15(and(!= need_wake 0)(==(@l w 8)(@l w
 16)))wake_peer 0))(call-void\"rt_spin_unlock\"w)(break))(progn(call-void\"rt_spin_unlock\"w)(set! widx
@@ -927,7 +927,7 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
 
 ;; Build allocation and platform-specific worker launch, including lib teardown tracking.
 (def- xa-acr-rt-sched-startup-workers ()
-  '(let* ((wbytes i64 (and (+ (* nw 192) 4095) -4096)) (warr i64 (sys mmap 0 wbytes 3 34 -1 0)))
+  '(let* ((wbytes i64 (and (+ (shl nw 8) 4095) -4096)) (warr i64 (sys mmap 0 wbytes 3 34 -1 0)))
     (if (or (<= warr 0) (u> warr -4096))
       (progn
         (call-void "rt_spin_unlock" slk) (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
@@ -938,7 +938,7 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
           (apple
             ;; Apple: libSystem pthread owns the 8 MiB worker stack (rt_pal_thread_spawn_tc sets the tc guard);
             ;; the slab emergency TC gets its own 128 KiB mapping (workers live for the process lifetime).
-            (let ((w i64 (+ warr (* i 192)))
+            (let ((w i64 (+ warr (shl i 8)))
                   (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)) (tid_out i64 (ptr->i64 (alloca 8))))
               (if (== tc 0)
                 (progn
@@ -962,7 +962,7 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
           (android
             ;; Android: Bionic pthread owns the 8 MiB worker stack (rt_pal_thread_spawn_tc sets the tc guard);
             ;; the slab emergency TC gets its own 128 KiB mapping (workers live for the process lifetime).
-            (let ((w i64 (+ warr (* i 192)))
+            (let ((w i64 (+ warr (shl i 8)))
                   (tc i64 (call "rt_w2p_alloc_thread_tc" 0 3 0 0 0 0 0)) (tid_out i64 (ptr->i64 (alloca 8))))
               (if (== tc 0)
                 (progn
@@ -982,7 +982,7 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
                   (if (!= slab_en 0) (sys-void munmap (@l tc 124104) 131072)) (sys-void munmap tc 131072)
                   (call-void "rt_spin_unlock" slk) (call-void "rt_fatal_str" (data "acr_d_msg_sched_err"))
                   (ret))))) (portable
-            (let* ((w i64 (+ warr (* i 192)))
+            (let* ((w i64 (+ warr (shl i 8)))
                    ;; Append a dedicated emergency TC after the OS stack, without reducing stack headroom.
                    (map_sz i64 (if (== slab_en 0) 2097152 2228224)) (stk i64 (sys mmap 0 map_sz 3 34 -1 0)))
               (if (or (<= stk 0) (u> stk -4096))
@@ -1011,7 +1011,7 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
     ;; Wait on w.ready handshake for all N workers before publishing acr_inited.
     (let ((j i64 0))
       (while (< j nw)
-        (let ((w i64 (+ warr (* j 192)))) (while (== (@la w 64) 0) (sys-void futex (+ w 64) 128 0 0 0 0)))
+        (let ((w i64 (+ warr (shl j 8)))) (while (== (@la w 64) 0) (sys-void futex (+ w 64) 128 0 0 0 0)))
         (set! j (+ j 1))))
     (@gsr "acr_inited" 1) (call-void "rt_spin_unlock" slk)))
 
@@ -1318,21 +1318,21 @@ act 168)k))($x12 last(call-void\"rt_acr_mlane_free_chain\"first last))(ret p)))(
 p 0 prev)($x10 prev p p nx)))(ret prev)))(routine\"rt_acr_mlane_rings_op\"((mode i64))i64($x8(nw(@gla
 \"acr_nworkers\")warr(@gla\"acr_workers_ptr\")k 0 tot 0)($x14(or(<= nw 0)(== warr 0))0)(while(< k nw)($x9(
 r(call\"rt_acr_mlane_ring_at\"warr k))($x12 r(if(>= mode 2)($x8(t(and(@la r 0)9223372036854775807)hd(@l r
-64))($x11(> t hd)(if(== mode 2)($x23 tot(- t hd))(set! tot(or tot(shl 1(and k 63)))))))(let((fbit i64(shl
+128))($x11(> t hd)(if(== mode 2)($x23 tot(- t hd))(set! tot(or tot(shl 1(and k 63)))))))(let((fbit i64(shl
 1 63)))(while(== 1 1)(let((old i64(@la r 0)))(if(!= mode 0)(if(< old 0)(break))(if(>= old 0)(break)))(
 let-mv((_seen i64)(ok b1))(cas i64(i64->ptr r)0 old(if(!= mode 0)(or old fbit)(and old
 9223372036854775807)))(if ok(break)))))))))($x23 k 1))(ret tot)))(routine\"rt_acr_mlane_ring_cp\"((pg i64)
 (off i64)(r i64)(hd i64)(n i64))->()(attrs noguard)(let((i i64 0))(while(< i n)(storex i64(i64->ptr pg)(+
-off i)8 40(loadx i64(i64->ptr r)(and(+ hd i)1023)8 128))($x23 i 1))))(routine
+off i)8 40(loadx i64(i64->ptr r)(and(+ hd i)1023)8 256))($x23 i 1))))(routine
 \"rt_acr_mlane_drain_rings_locked\"((act i64))i64($x8(nw(@gla\"acr_nworkers\")warr(@gla\"acr_workers_ptr\"
 )k 0)($x14(or(<= nw 0)(== warr 0))0)(while(< k nw)($x9(r(call\"rt_acr_mlane_ring_at\"warr k))($x12 r($x8(
-t(and(@la r 0)9223372036854775807)hd(@l r 64))(if(> t hd)($x9(added 0 oom 0)(while(< hd t)($x8(tl(@l act
+t(and(@la r 0)9223372036854775807)hd(@l r 128))(if(> t hd)($x9(added 0 oom 0)(while(< hd t)($x8(tl(@l act
 80)wi(if(and(!= tl 0)(!=(and(@l tl 16)(shl 1 59))0))(@l tl 32)256)av(- t hd))(if(< wi 256)($x8(room(- 256
 wi)tk(if(< av room)av room))(call-void\"rt_acr_mlane_ring_cp\"tl wi r hd tk)(@s tl 32(+ wi tk))($x23 hd
 tk)($x23 added tk))($x9(msg(call\"rt_acr_msg_alloc\"))($x13 msg(progn(set! oom 1)(break)))($x9(tk(if(< av
 256)av 256))(call-void\"rt_acr_mlane_ring_cp\"msg 0 r hd tk)(@s msg 0 0)(@s msg 16(shl 1 59))(@s msg 24 0
 )(@s msg 32 tk)(if(== tl 0)(@s act 72 msg)(@s tl 0 msg))(@s act 80 msg)($x23 hd tk)($x23 added tk))))))(
-$x11(> added 0)(@sr r 64 hd)(@s act 168(+(@l act 168)added)))($x14(!= oom 0)-2))))))($x23 k 1))(ret 0)))(routine\"rt_acr_mlane_drain_head\"((act i64)(flg i64))->()(attrs noguard)($x9(c(xchg i64(i64->ptr(
+$x11(> added 0)(@sr r 128 hd)(@s act 168(+(@l act 168)added)))($x14(!= oom 0)-2))))))($x23 k 1))(ret 0)))(routine\"rt_acr_mlane_drain_head\"((act i64)(flg i64))->()(attrs noguard)($x9(c(xchg i64(i64->ptr(
 sym-addr\"acr_mlane_head\"))0 flg))($x12(shr c 48)($x9(r2(call\"rt_acr_mlane_append_chain\"act(call
 \"rt_acr_mlane_reverse\"c)))(@sr(sym-addr\"acr_mlane_ovf\")0 r2)))))(routine
 \"rt_acr_mlane_spill_locked\"((act i64))i64($x8(ovp(sym-addr\"acr_mlane_ovf\")mlen0(@l act 168)r(call
@@ -1355,11 +1355,11 @@ rrv 4294967295)es(shr rrv 32)k0(if(and(>= rr0 0)(< rr0 nw))rr0 0)cap_w(if(<= nw 
 )(if(and(> nw 0)(!= warr 0))(while(< pass 2)(if(!= bm 0)(let((step i64 0))(while(and(< step nw)(< tot 256)
 )($x8(k1(+ k0 step)k(if(>= k1 nw)(- k1 nw)k1))(if(and(==(and k 7)0)(<=(+ k 8)nw)(==(and(shr bm(and k
 63))255)0))($x23 step 8)(progn(if(!=(and bm(shl 1(and k 63)))0)($x9(r(call\"rt_acr_mlane_ring_at\"warr k)
-)($x12 r($x8(t(and(@la r 0)9223372036854775807)hd(@l r 64)av(- t hd))(if(> av 0)($x8(room(- 256 tot)per(
+)($x12 r($x8(t(and(@la r 0)9223372036854775807)hd(@l r 128)av(- t hd))(if(> av 0)($x8(room(- 256 tot)per(
 if(> av cap_w)cap_w av)take(if(< per room)per room))(if(and(== tot 0)(== take 1))(progn(set! w1(loadx i64
-(i64->ptr r)(and hd 1023)8 128))(@sr r 64(+ hd 1))(set! tot 1))(progn(if(== pg 0)(progn(set! pg(call
+(i64->ptr r)(and hd 1023)8 256))(@sr r 128(+ hd 1))(set! tot 1))(progn(if(== pg 0)(progn(set! pg(call
 \"rt_acr_msg_alloc\"))(if(== pg 0)(progn(set! oom 1)(break)))(if(== tot 1)(@s pg 40 w1))))(call-void
-\"rt_acr_mlane_ring_cp\"pg tot r hd take)(@sr r 64(+ hd take))($x23 tot take)))))))))($x23 step 1)))))))(if(> tot 0)(
+\"rt_acr_mlane_ring_cp\"pg tot r hd take)(@sr r 128(+ hd take))($x23 tot take)))))))))($x23 step 1)))))))(if(> tot 0)(
 progn(@gs\"acr_mlane_rr\"(if(>=(+ k0 1)nw)0(+ k0 1)))(break)))(if(or(!= oom 0)(!= pass 0)(== bm 0))(break
 ))(if(< es 64)(progn(@gs\"acr_mlane_rr\"(or k0(shl(+ es 1)32)))(break)))(@gs\"acr_mlane_rr\"k0)(xchg i64(
 i64->ptr(sym-addr\"acr_mlane_bmap\"))0 0)(let((rbm i64(call\"rt_acr_mlane_rings_op\"3)))(if(== rbm 0)(break
@@ -1494,8 +1494,8 @@ call-void\"rt_acr_wake_stat\"1))($x12 rr(call-void\"rt_acr_wake_stat\"2))))))"))
 (def- xa-acr-rt-sched-worker-poll ()
   '(impl (acr-no-reactor (progn)) (portable
     (@s pdl_i 0 0)
-    (let ((skip_ep i64 (@l (+ tc 128080) 0)))
-      (if (!= skip_ep 0) (@s (+ tc 128080) 0 0))
+    (let ((skip_ep i64 (@l (+ tc 130448) 0)))
+      (if (!= skip_ep 0) (@s (+ tc 130448) 0 0))
       (if (and (== act 0) (== sim 0) (== skip_ep 0))
         (progn
           (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
@@ -1522,7 +1522,7 @@ warr 0)(ret))(fence)($x8(base_id(@l skip_w 72)nwords(+(shr(- nw 1)6)1)bits_base(
 widx nwords)(- widx nwords)widx)m0(@la(+ bits_base(shl widx2 6))0)m(if(== widx2 start_w)(and m0(xor(shl 1(
 and base_id 63))-1))m0)rot(if(== widx2 start_w)rot0 0)rm($x13 rot m($x20(shr m rot)m(- 64 rot))))(while(!=
 rm 0)($x8(b(and(+(ctz rm)rot)63)pid(+(shl widx2 6)b))(set! rm(and rm(- rm 1)))(if(< pid nw)($x8(peer(+
-warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-void
+warr(shl pid 8))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-void
 \"rt_acr_signal_worker\"peer wk)(ret)))))))($x23 wi 1))))))"))
 
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
@@ -1558,7 +1558,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
         ,@(xa-acr-rt-sched-wake-stats))
       nil (xa-air-rt-w1n-stmpl) nil)))
 
-;;; Private Win64 manifest only. Keep the 192-byte worker stride. Without direct handoff or
+;;; Private Win64 manifest only. Keep the 256-byte worker stride. Without direct handoff or
 ;;; stack pools, +120 is the start/stop gate (0 pending, 1 run, -1 stop), +128 the parent HANDLE.
 
 ;; Bit zero closes admission permanently. Each outstanding publisher owns two units until its
@@ -1597,7 +1597,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
       (let ((i i64 nw))
         (while (> i 0)
           (set! i (- i 1))
-          (let ((w i64 (+ base (* i 192))))
+          (let ((w i64 (+ base (shl i 8))))
             (if (!= (@l w 128) 0)
               (progn
                 (@sr w 120 -1) (xadd i64 (i64->ptr w) 32 1)
@@ -1605,7 +1605,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
         (set! i nw)
         (while (> i 0)
           (set! i (- i 1))
-          (let* ((w i64 (+ base (* i 192))) (h i64 (@l w 128)))
+          (let* ((w i64 (+ base (shl i 8))) (h i64 (@l w 128)))
             (if (!= h 0)
               (progn
                 (if (!= (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 h 4294967295))) 0)
@@ -1618,14 +1618,14 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
         (set! i nw)
         (while (> i 0)
           (set! i (- i 1))
-          (let* ((w i64 (+ base (* i 192))) (th i64 (@l w 24)) (tc i64 (@l w 48)))
+          (let* ((w i64 (+ base (shl i 8))) (th i64 (@l w 24)) (tc i64 (@l w 48)))
             (if (!= th 0)
               (progn
                 (if (!= (@l th 0) 0) (progn (call "rt_acr_win_wait_fatal") (ret)))
                 (if (!= (call "rt_pal_munmap_raw" th (+ 16 (shl (@l th 8) 4))) 0)
                   (progn (call "rt_acr_win_wait_fatal") (ret)))))
             (if (!= tc 0) (call-void "rt_acr_win_free_tc" tc))))
-        (if (!= (call "rt_pal_munmap_raw" base (* nw 192)) 0) (call "rt_acr_win_wait_fatal"))))
+        (if (!= (call "rt_pal_munmap_raw" base (shl nw 8)) 0) (call "rt_acr_win_wait_fatal"))))
     (routine "rt_acr_win_stop_workers" () -> () (attrs noguard)
       ;; Coordinator only, after admission, actors and all native producers have drained.
       (let ((lk i64 (sym-addr "acr_sched_lock")))
@@ -1646,10 +1646,10 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
       (if (or (< nw 1) (> nw 256) (and (!= seed 0) (!= nw 1)) (!= (@gla "acr_workers_ptr") 0)) (ret 0))
       (if (!= (call "rt_acr_win_clock_init") 0) (ret 0))
       (if (== (call "rt_acr_win_ensure_coordinator") 0) (ret 0))
-      (let ((base i64 (call "rt_pal_mmap_anon_raw" (* nw 192))) (i i64 0))
+      (let ((base i64 (call "rt_pal_mmap_anon_raw" (shl nw 8))) (i i64 0))
         (if (<= base 0) (ret 0))
         (while (< i nw)
-          (let ((w i64 (+ base (* i 192))) (tc i64 (call "rt_acr_win_alloc_tc")))
+          (let ((w i64 (+ base (shl i 8))) (tc i64 (call "rt_acr_win_alloc_tc")))
             (if (== tc 0) (break))
             (@s w 48 tc) (@s w 64 0) (@s w 72 i) (@s w 184 seed)
             (@s (+ tc 122880) 0 1125899906842624) (@s (+ tc 122896) 0 w)
@@ -1659,7 +1659,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
         (if (!= i nw) (progn (call-void "rt_acr_win_join_array" base nw) (ret 0)))
         (set! i 0)
         (while (< i nw)
-          (let ((w i64 (+ base (* i 192))))
+          (let ((w i64 (+ base (shl i 8))))
             (while (== (@la w 64) 0) (call "rt_acr_win_wait_until" (+ w 64) 0 -1 8))
             (if (!= (@la w 64) 1) (progn (call-void "rt_acr_win_join_array" base nw) (ret 0))))
           (set! i (+ i 1)))
@@ -1667,7 +1667,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
         (@gsr "acr_nworkers" nw) (@gsr "acr_workers_ptr" base)
         (set! i 0)
         (while (< i nw)
-          (let ((w i64 (+ base (* i 192)))) (@sr w 120 1) (call "rt_pal_futex_wake" (+ w 120) 2))
+          (let ((w i64 (+ base (shl i 8)))) (@sr w 120 1) (call "rt_pal_futex_wake" (+ w 120) 2))
           (set! i (+ i 1)))
         (@gsr "acr_inited" 1) (ret 1)))))
 
@@ -1975,7 +1975,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
         (if (and (== (@la act 16) 5) (!= (call "rt_acr_win_io_done_locked" act) 0))
           (progn
             ;; Only a ready actor can be stolen. A committed I/O wait has stable ownership under mlk.
-            (set! w (+ (@gla "acr_workers_ptr") (* (@la act 8) 192)))
+            (set! w (+ (@gla "acr_workers_ptr") (shl (@la act 8) 8)))
             (@spin w) (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0)
             (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)
             (set! wake (call "rt_acr_claim_worker_wake_ex" w)) (@unspin w)))
@@ -2090,7 +2090,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
             (@sr act 192 2) (set! tag (call "rt_acr_win_cancel_active_locked" act))
             (if (== (@la act 16) 4)
               (progn
-                (set! w (+ workers (* (@la act 8) 192))) (@spin w)
+                (set! w (+ workers (shl (@la act 8) 8))) (@spin w)
                 (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0)
                 (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)
                 (set! wake (call "rt_acr_claim_worker_wake_ex" w)) (@unspin w)))))

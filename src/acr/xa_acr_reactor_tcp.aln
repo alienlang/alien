@@ -35,7 +35,7 @@ $x14(<= left 0)(nil))(set! rem_ms(sdiv(+ left 999999)1000000))))(tailcall\"rt_ac
 fdst 0)(u< fd 1048576))($x40 fdst 4(shl fd 6))0)e0(if(== epp 0)0(zext i64(load-acq i32(i64->ptr epp)0)))
 wtok 0)($x13 checked_dtok($x9(dtok($x6 tslot 16))(set! checked_dtok 1)($x12 dtok(progn($x45 tslot 16 0)(
 $x15(and(!= epp 0)(!= tmo_ms 0)(== e0(- dtok 1)))wtok dtok)))))($x13 wtok($x8(rb_pages(load-acq i64(
-i64->ptr(sym-addr\"acr_tcp_rbufs\"))0)buf($x12 rb_pages(+ rb_pages(shl(+ wid_p(shl wid_p 1))16))(call
+i64->ptr(sym-addr\"acr_tcp_rbufs\"))0)buf($x12 rb_pages(+ rb_pages(shl wid_p 16))(call
 \"rt_acr_tcp_rbuf\"))rc -4)($x11(== buf 0)($x48 ps 0 0)(ret(nil)))(while(== rc -4)(set! rc(sys recvfrom fd
 buf max_b 64 0 0)))($x11(!= rc -11)(if(and(> rc 0)(< rc max_b)(!= epp 0)(< e0 2147483648))($x45 tslot 16(+
 e0 1)))($x15(and(== rc 0)(!=(and(load-acq i64(i64->ptr tslot)8)2097152)0))rc -1)($x48 ps 0 0)($x14(<= rc 0
@@ -185,10 +185,10 @@ deadline d)))($x14(<= wr 0)(nil)))))))))))"))
   (xa-std-parse-lisp
 "(routine\"rt_acr_tcp_rbuf\"()i64($x8(slot(sym-addr\"acr_tcp_rbufs\")pages(load-acq i64(i64->ptr slot)0)
 cw($x6(+(tc-load base)122896)0)warr(load-acq i64(i64->ptr(sym-addr\"acr_workers_ptr\"))0))($x14(or(== cw 0
-)(u< cw warr)(u>=(- cw warr)49152))0)($x13 pages($x9(m(sys mmap 0 50200576 3 16418 -1 0))($x14(or(<= m 0)(
-u> m -4096))0)(impl(linux-kernel(call\"rt_acr_madvise\"m 50200576 15))(portable(progn)))(let-mv((seen i64)
-(ok b1))(cas i64(i64->ptr slot)0 0 m)(if ok(set! pages m)(progn(sys-void munmap m 50200576)(set! pages
-seen))))))(ret(+ pages(shl(shr(- cw warr)6)16)))))(routine\"rt_acr_tcp_read_stk\"((fd_val val)(
+)(u< cw warr)(u>=(- cw warr)65536))0)($x13 pages($x9(m(sys mmap 0 16777216 3 16418 -1 0))($x14(or(<= m 0)(
+u> m -4096))0)(impl(linux-kernel(call\"rt_acr_madvise\"m 16777216 15))(portable(progn)))(let-mv((seen i64)
+(ok b1))(cas i64(i64->ptr slot)0 0 m)(if ok(set! pages m)(progn(sys-void munmap m 16777216)(set! pages
+seen))))))(ret(+ pages(shl(shr(- cw warr)8)16)))))(routine\"rt_acr_tcp_read_stk\"((fd_val val)(
 max_bytes_val val)(timeout_ms_val val))->(val)(let((sbuf i64(ptr->i64(alloca 4096))))(ret(call
 \"rt_acr_tcp_read_core\"fd_val max_bytes_val timeout_ms_val sbuf))))(routine\"rt_acr_tcp_read_core\"((
 fd_val val)(max_bytes_val val)(timeout_ms_val val)(sbuf i64))->(val)(call-void\"rt_w1s_chk_cap\"8)($x9(fw(

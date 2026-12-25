@@ -1,9 +1,10 @@
 ;;; tests/acr/scheduler/t71_acr_fanout_glane_stress.aln -- Hostile stress test for 50k fanout barrier, green fan-in lane
 ;;; (glane) FIFO ordering across mixed immediate/heap sends, concurrent kill/reap storms, recv-match on armed
-;;; glane, varied-heap direct park evac eq preservation, and exact ALIEN_ACR_MAX_LIVE credit reclamation.
+;;; glane, varied-heap direct park evac eq preservation, exact ALIEN_ACR_MAX_LIVE credit reclamation, and exact
+;;; native-main spawn placement next to a CPU hog with work stealing off (`-- no-steal` runs that phase alone).
 
 (import acr_supervisor :as sup)
-(import acr_test_helpers :only (env-get-direct))
+(import acr_test_helpers :only (env-get-direct spin-until))
 
 ;; Fail loudly with label when condition ok is false.
 (def- assert-true ((ok any) (label str)) -> bool !io
@@ -446,6 +447,49 @@
   (expect-max-live (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=4") "max-live-1024-w4" 1024 "1024-w4")
   4096)
 
+;; Phase 7 CPU hog: report 'hog-on, hold its worker for ms without yielding, report 'hog-off, then stay live.
+(def- p7-hog ((parent pid) (ms i64)) -> bool (!actors !io)
+  (send parent 'hog-on)
+  (spin-until (fx+ (sys-time-ns) (fx* ms 1000000)))
+  (send parent 'hog-off)
+  (let ((_c (recv))) t))
+
+;; Count the 'sl-rdy reports that arrive before 'hog-off, or return -1 on any other message or a timeout.
+(def- p7-ready-before-hog-off ((n i64)) -> i64 (!actors)
+  (let* ((r (recv-timeout 60000))
+         (m (if (pairp r) (cdr r) nil)))
+    (cond
+      ((eq m 'sl-rdy) (p7-ready-before-hog-off (fx+ n 1)))
+      ((eq m 'hog-off) n)
+      (t -1))))
+
+;; Phase 7 child (two workers, stealing off, one-slice budget): native main spawns 1 hog and 63 sleepers that all stay
+;; live, so choosing the less loaded worker each time puts exactly 32 actors on each. The 32 sleepers off the hog's
+;; worker report before the hog yields and the other 31 cannot. A hidden or batched load breaks the split.
+(def- run-no-steal-child () -> i64 (!actors !io)
+  (let* ((me (self))
+         (_h (spawn p7-hog (list me 2000)))
+         (_on (assert-true (p5-wait-tag 1 'hog-on) "p7 hog start"))
+         (_s1 (spawn p5-sleeper (list me)))
+         (_r1 (assert-true (p5-wait-tag 1 'sl-rdy) "p7 first sleeper"))
+         ;; Let the free worker go idle and publish its load, the case in which a load hidden on the hog's worker
+         ;; would attract every later spawn.
+         (_idle (assert-true (null (recv-timeout 50)) "p7 unexpected message"))
+         (_rest (p5-spawn-sleepers me 62 nil))
+         (early (fx+ 1 (p7-ready-before-hog-off 0))))
+    (assert-true (fx= early 32) (cat "p7 sleepers off the hog's worker got=" (str early) " exp=32"))
+    (assert-true (p5-wait-tag 31 'sl-rdy) "p7 sleepers behind the hog")
+    (print "PASS t71_no_steal")
+    0))
+
+;; Run Phase 7 in a child process with its own scheduler settings.
+(def- run-phase7 () -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-sub (list "ALIEN_ACR_WORKERS=2" "ALIEN_ACR_WORK_STEAL=0" "ALIEN_ACR_BUDGET=100000000") "no-steal-child"))
+         (rc (car r))
+         (out (car (cdr r))))
+    (assert-true (and (fx= rc 0) (string-eq-at out 0 "PASS t71_no_steal"))
+                 (cat "p7 no-steal rc=" (str rc) " out=" out " err=" (car (cdr (cdr r)))))))
+
 ;; Return the first user argument after "--" if present, or "".
 (def- cli-mode () -> str !io
   (let ((a (cdr (sys-argv))))
@@ -454,13 +498,15 @@
       ((and (equal (car a) "--") (not (null (cdr a)))) (car (cdr a)))
       (t (car a)))))
 
-;; Entry point executing sub-modes or all six fanout/glane/kill/recovery/max-live/recv-match phases.
+;; Entry point executing sub-modes or all seven fanout/glane/kill/recovery/max-live/recv-match/no-steal phases.
 (def run-t71 () -> i64 (!actors !io !fs-ro !exec)
   (let ((mode (cli-mode)))
     (cond
       ((equal mode "max-live-1024") (run-max-live-child 1024 nil))
       ((equal mode "max-live-4096") (run-max-live-child 4096 t))
       ((equal mode "max-live-1024-w4") (run-max-live-credit-par))
+      ((equal mode "no-steal-child") (run-no-steal-child))
+      ((equal mode "no-steal") (progn (run-phase7) (print "PASS t71_acr_fanout_glane_stress: no-steal placement") 0))
       (t
        (let* ((n-fan (env-i64 "T71_FANOUT_N" 50000))
               (p2-senders 64)
@@ -488,14 +534,16 @@
                       (pp-exp (fx/ (fx* p4-rounds (fx+ p4-rounds 1)) 2))
                       (_p4 (assert-true (fx= pp-sum pp-exp) (cat "phase4 pingpong got=" (str pp-sum))))
                       (p5-max (run-phase5))
-                      (p6-ok (run-phase6)))
+                      (p6-ok (run-phase6))
+                      (_p7 (run-phase7)))
                  (print (cat "PASS t71_acr_fanout_glane_stress: fanout=" (str n-fan)
                              " sum=" (str got-sum)
                              " fifo_msgs=" (str (fx* p2-senders p2-msgs))
                              " kill_rounds=" (str k-ok)
                              " pp=" (str p4-rounds)
                              " max_live=" (str p5-max)
-                             " heap_eq=" (str p6-ok)))
+                             " heap_eq=" (str p6-ok)
+                             " no_steal=ok"))
                  0)))))))))
 
 (run-t71)

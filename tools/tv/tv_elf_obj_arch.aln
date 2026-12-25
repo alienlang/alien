@@ -884,6 +884,7 @@
       ((equal op "stlxr-x") (a64-dp2 3355507712 a2 a3 a1))
       ((equal op "dmb-ish") 3573758911)
       ((equal op "yield") 3573751871)
+      ((equal op "isb") 3573759967)
       ((equal op "clrex") 3573759839)
       ((equal op "br") (a64-dp2 3592355840 0 a1 0))
       ((equal op "blr") (a64-dp2 3594452992 0 a1 0))
@@ -922,7 +923,7 @@
   (def- a64-operands-valid-p ((op str) (a1 any) (a2 any) (a3 any) (a4 any)) -> bool
     (cond
       ((or (equal op "lbl") (equal op "align16-pad") (equal op "ret") (equal op "nop")
-           (equal op "dmb-ish") (equal op "yield") (equal op "clrex") (equal op "b") (equal op "bl")) t)
+           (equal op "dmb-ish") (equal op "yield") (equal op "isb") (equal op "clrex") (equal op "b") (equal op "bl")) t)
       ((or (equal op "bcond") (equal op "bcond-far")) (fx>= (a64-cc-num a1) 0))
       ((or (equal op "cbz") (equal op "cbnz") (equal op "cbz-far") (equal op "cbnz-far")) (a64-r-ok a1))
       ((or (equal op "tbz") (equal op "tbnz") (equal op "tbz-far") (equal op "tbnz-far"))
@@ -1199,7 +1200,7 @@
              (equal op "cbz") (equal op "cbnz") (equal op "tbz") (equal op "tbnz") (equal op "ret")
              (equal op "str-x") (equal op "stur-x") (equal op "str-w") (equal op "str-b") (equal op "str-h")
              (equal op "stp-off") (equal op "stp-d-off") (equal op "ldp-d-off") (equal op "adr-str-x")
-             (equal op "nop") (equal op "dmb-ish") (equal op "yield") (equal op "clrex") (equal op "brk")
+             (equal op "nop") (equal op "dmb-ish") (equal op "yield") (equal op "isb") (equal op "clrex") (equal op "brk")
              (equal op "fmov-dx") (equal op "cnt-8b") (equal op "addv-8b")) nil)
         ((equal op "bl") '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 30))
         ((equal op "ldp-off")

@@ -2598,7 +2598,7 @@
          (st0 (if (fx= vn (at st 7)) st
                 (xav-a64-gc-mk (at st 0) (at st 1) (at st 2) (at st 3) rr nfx am vn (at st 8) cs (at st 10) (at st 11) (at st 12) (at st 13) pf om))))
     (cond
-      ((or (eq op 'lbl) (eq op 'nop) (eq op 'align32) (eq op 'dmb-ish) (eq op 'dmb-ishst) (eq op 'yield))
+      ((or (eq op 'lbl) (eq op 'nop) (eq op 'align32) (eq op 'dmb-ish) (eq op 'dmb-ishst) (eq op 'isb) (eq op 'yield))
        (values t st0 ""))
       ((or (eq op 'bl) (eq op 'blr))
        (xav-a64-gc-step-call ins st0 meta-ngc sn ln lf fn-name idx))

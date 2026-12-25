@@ -2752,6 +2752,7 @@ bench-moe:
 	@$(MAKE) -C ext/ml/moe bench-moe
 
 verify-acr: build/alien-compiler build/alien build/alien-run
+	@build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	for req in A64PreemptSafe AcrProtocols AdaptiveNurseryEpollH3Safety ChaseLevDequeSafety CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety LifecycleWave2Safety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety TreeShakePoolSafety UringPbufSafety UringSendZcSafety; do \

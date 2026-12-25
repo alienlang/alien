@@ -476,26 +476,26 @@
          (set! ,out-sym (if (> cl_ld 0) cl_ld 0))))))
 
 ;; Build an Alien-S statement storing worker w's exact owner-side Split Chase-Lev depth (bottom - top) into out-sym.
-;; Owner-only: reads CL_BOT (+128064) and refreshes CL_CTOP (+128072) only when non-empty.
+;; Owner-only: reads CL_BOT (+130432) and refreshes CL_CTOP (+130440) only when non-empty.
 (def xa-acr-cl-owner-depth-form (w-sym out-sym)
   `(let* ((cl_ds i64 (load i64 (i64->ptr ,w-sym) 48))
-          (cl_db i64 (load i64 (i64->ptr (+ cl_ds 128064)) 0))
-          (cl_dc i64 (load i64 (i64->ptr (+ cl_ds 128072)) 0)))
+          (cl_db i64 (load i64 (i64->ptr (+ cl_ds 130432)) 0))
+          (cl_dc i64 (load i64 (i64->ptr (+ cl_ds 130440)) 0)))
      (if (<= cl_db cl_dc)
        (set! ,out-sym 0)
        (let ((cl_dt i64 (load-acq i64 (i64->ptr (+ cl_ds 127936)) 0)))
-         (store i64 (i64->ptr (+ cl_ds 128072)) 0 cl_dt)
+         (store i64 (i64->ptr (+ cl_ds 130440)) 0 cl_dt)
          (set! ,out-sym (if (> cl_db cl_dt) (- cl_db cl_dt) 0))))))
 
 ;; Build an Alien-S form setting empty-sym to 1 iff owner worker w's Split Chase-Lev deque is empty.
-;; Uses owner-private CL_BOT (+128064) and CL_CTOP (+128072) for a zero-atomic fast check.
+;; Uses owner-private CL_BOT (+130432) and CL_CTOP (+130440) for a zero-atomic fast check.
 (def xa-acr-cl-owner-empty-form (w-sym empty-sym)
   (xa-air-rt-tmpl-p
-    "(let* ((cl_es i64 (load i64 (i64->ptr $w) 48)) (cl_eb i64 (load i64 (i64->ptr (+ cl_es 128064)) 0)) (cl_ec i64 (load i64 (i64->ptr (+ cl_es 128072)) 0))) (if (<= cl_eb cl_ec) (set! $e 1) (if (> cl_eb (load i64 (i64->ptr (+ cl_es 128000)) 0)) (set! $e 0) (let ((cl_et i64 (load-acq i64 (i64->ptr (+ cl_es 127936)) 0))) (store i64 (i64->ptr (+ cl_es 128072)) 0 cl_et) (set! $e (if (<= cl_eb cl_et) 1 0))))))"
+    "(let* ((cl_es i64 (load i64 (i64->ptr $w) 48)) (cl_eb i64 (load i64 (i64->ptr (+ cl_es 130432)) 0)) (cl_ec i64 (load i64 (i64->ptr (+ cl_es 130440)) 0))) (if (<= cl_eb cl_ec) (set! $e 1) (if (> cl_eb (load i64 (i64->ptr (+ cl_es 128000)) 0)) (set! $e 0) (let ((cl_et i64 (load-acq i64 (i64->ptr (+ cl_es 127936)) 0))) (store i64 (i64->ptr (+ cl_es 130440)) 0 cl_et) (set! $e (if (<= cl_eb cl_et) 1 0))))))"
     "$w $e" (list w-sym empty-sym)))
 
 ;; Build an Alien-S owner push into worker w's 256-slot Split Chase-Lev deque (sched TC +127936 CL_TOP, +128000
-;; CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128128 CL_BUF[256]). When pub-all-p is set or any peer worker is
+;; CL_SPLIT, +130432 CL_BOT, +130440 CL_CTOP, +128128 CL_BUF[256]). When pub-all-p is set or any peer worker is
 ;; idle (acr_idle_sleepers/acr_idle_nappers != 0), publishes CL_SPLIT = CL_BOT immediately via store-rel; otherwise
 ;; keeps up to 8 items private for zero-fence pops. Spills to locked FIFO rt_acr_runq_push_locked when full (256).
 (def- xa-acr-cl-push-ex-form (w-sym act-sym held-lock-p pub-all-p)
@@ -509,7 +509,7 @@
                  "(progn (if (!= (xchg i64 (i64->ptr $w) 0 1) 0) (call-void \"rt_spin_lock\" $w)) (call-void \"rt_acr_runq_push_locked\" $w $a) (store-rel i64 (i64->ptr $w) 0 0))")
                "$w $a" (list w-sym act-sym))))
     (xa-air-rt-tmpl-p
-      "(let* ((cl_ps i64 (load i64 (i64->ptr $w) 48)) (cl_pb i64 (load i64 (i64->ptr (+ cl_ps 128064)) 0)) (cl_pt i64 (load i64 (i64->ptr (+ cl_ps 128072)) 0))) (if (>= (- cl_pb cl_pt) 256) (progn (set! cl_pt (load-acq i64 (i64->ptr (+ cl_ps 127936)) 0)) (store i64 (i64->ptr (+ cl_ps 128072)) 0 cl_pt))) (if (< (- cl_pb cl_pt) 256) (let ((cl_nb i64 (+ cl_pb 1)) (cl_sp i64 (load i64 (i64->ptr (+ cl_ps 128000)) 0))) (storex i64 (i64->ptr (+ cl_ps 128128)) (and cl_pb 255) 8 0 $a) (store i64 (i64->ptr (+ cl_ps 128064)) 0 cl_nb) $p) $o))"
+      "(let* ((cl_ps i64 (load i64 (i64->ptr $w) 48)) (cl_pb i64 (load i64 (i64->ptr (+ cl_ps 130432)) 0)) (cl_pt i64 (load i64 (i64->ptr (+ cl_ps 130440)) 0))) (if (>= (- cl_pb cl_pt) 256) (progn (set! cl_pt (load-acq i64 (i64->ptr (+ cl_ps 127936)) 0)) (store i64 (i64->ptr (+ cl_ps 130440)) 0 cl_pt))) (if (< (- cl_pb cl_pt) 256) (let ((cl_nb i64 (+ cl_pb 1)) (cl_sp i64 (load i64 (i64->ptr (+ cl_ps 128000)) 0))) (storex i64 (i64->ptr (+ cl_ps 128128)) (and cl_pb 255) 8 0 $a) (store i64 (i64->ptr (+ cl_ps 130432)) 0 cl_nb) $p) $o))"
       "$w $a $p $o" (list w-sym act-sym pub ovf))))
 
 ;; Build an Alien-S owner push into worker w's Split Chase-Lev deque (publishes immediately when any peer is idle).
@@ -526,14 +526,14 @@
 ;; any peer is idle (leaving the rest public for thieves), or up to 8 items when all workers are busy.
 (def xa-acr-cl-pop-bottom-form (w-sym out-sym)
   (xa-air-rt-tmpl-p
-    "(let* ((cl_bs i64 (load i64 (i64->ptr $w) 48)) (cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 128064)) 0)) (cl_s0 i64 (load i64 (i64->ptr (+ cl_bs 128000)) 0))) (if (> cl_b0 cl_s0) (let ((cl_b i64 (- cl_b0 1))) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_b) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_b 255) 8 0)) (if (and (> cl_b cl_s0) (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_b))) (if (> cl_s0 (load i64 (i64->ptr (+ cl_bs 128072)) 0)) (let* ((cl_av i64 (- cl_s0 (load i64 (i64->ptr (+ cl_bs 128072)) 0))) (cl_idle i64 (if (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0)) 1 0)) (cl_tk0 i64 (shr (+ cl_av 1) 1)) (cl_tk i64 (if (!= cl_idle 0) 1 (if (< cl_tk0 1) 1 (if (> cl_tk0 8) 8 cl_tk0)))) (cl_ns i64 (- cl_s0 cl_tk))) (store i64 (i64->ptr (+ cl_bs 128000)) 0 cl_ns) (fence) (let ((cl_t i64 (load-acq i64 (i64->ptr (+ cl_bs 127936)) 0))) (store i64 (i64->ptr (+ cl_bs 128072)) 0 cl_t) (if (< cl_t cl_ns) (let ((cl_p i64 (- cl_s0 1))) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (< cl_t (- cl_s0 1)) (let ((cl_p i64 (- cl_s0 1))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (== cl_t (- cl_s0 1)) (let ((cl_a i64 (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_t 255) 8 0))) (let-mv ((_cl_o i64) (cl_ok b1)) (cas i64 (i64->ptr (+ cl_bs 127936)) 0 cl_t (+ cl_t 1)) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 128064)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 128072)) 0 (+ cl_t 1)) (if cl_ok (progn (if (and (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_bs 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_a))))) (progn (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_t) (store i64 (i64->ptr (+ cl_bs 128064)) 0 cl_t))))))))))"
+    "(let* ((cl_bs i64 (load i64 (i64->ptr $w) 48)) (cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 130432)) 0)) (cl_s0 i64 (load i64 (i64->ptr (+ cl_bs 128000)) 0))) (if (> cl_b0 cl_s0) (let ((cl_b i64 (- cl_b0 1))) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_b) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_b 255) 8 0)) (if (and (> cl_b cl_s0) (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_b))) (if (> cl_s0 (load i64 (i64->ptr (+ cl_bs 130440)) 0)) (let* ((cl_av i64 (- cl_s0 (load i64 (i64->ptr (+ cl_bs 130440)) 0))) (cl_idle i64 (if (or (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_nappers\")) 0) 0)) 1 0)) (cl_tk0 i64 (shr (+ cl_av 1) 1)) (cl_tk i64 (if (!= cl_idle 0) 1 (if (< cl_tk0 1) 1 (if (> cl_tk0 8) 8 cl_tk0)))) (cl_ns i64 (- cl_s0 cl_tk))) (store i64 (i64->ptr (+ cl_bs 128000)) 0 cl_ns) (fence) (let ((cl_t i64 (load-acq i64 (i64->ptr (+ cl_bs 127936)) 0))) (store i64 (i64->ptr (+ cl_bs 130440)) 0 cl_t) (if (< cl_t cl_ns) (let ((cl_p i64 (- cl_s0 1))) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (< cl_t (- cl_s0 1)) (let ((cl_p i64 (- cl_s0 1))) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_p) (set! $o (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_p 255) 8 0))) (if (== cl_t (- cl_s0 1)) (let ((cl_a i64 (loadx i64 (i64->ptr (+ cl_bs 128128)) (and cl_t 255) 8 0))) (let-mv ((_cl_o i64) (cl_ok b1)) (cas i64 (i64->ptr (+ cl_bs 127936)) 0 cl_t (+ cl_t 1)) (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130432)) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs 130440)) 0 (+ cl_t 1)) (if cl_ok (progn (if (and (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_bs 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_a))))) (progn (store-rel i64 (i64->ptr (+ cl_bs 128000)) 0 cl_t) (store i64 (i64->ptr (+ cl_bs 130432)) 0 cl_t))))))))))"
     "$w $o" (list w-sym out-sym)))
 
 ;; Build an Alien-S Split Chase-Lev owner FIFO pop from CL_TOP into out-sym (0 if empty).
 ;; Publishes any private items when public is empty so FIFO fairness never stalls behind private slots.
 (def xa-acr-cl-pop-top-form (w-sym out-sym)
   (xa-air-rt-tmpl-p
-    "(let* ((cl_ts i64 (load i64 (i64->ptr $w) 48)) (cl_tb i64 (load i64 (i64->ptr (+ cl_ts 128064)) 0))) (if (> cl_tb (load i64 (i64->ptr (+ cl_ts 128072)) 0)) (let ((cl_sp i64 (load i64 (i64->ptr (+ cl_ts 128000)) 0))) (if (and (< cl_sp cl_tb) (<= cl_sp (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp))) (while (== 1 1) (let ((cl_tt i64 (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (if (>= cl_tt cl_sp) (progn (store i64 (i64->ptr (+ cl_ts 128072)) 0 cl_tt) (if (< cl_sp cl_tb) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp) (continue))) (break))) (let ((cl_ta i64 (loadx i64 (i64->ptr (+ cl_ts 128128)) (and cl_tt 255) 8 0))) (let-mv ((_cl_to i64) (cl_tok b1)) (cas i64 (i64->ptr (+ cl_ts 127936)) 0 cl_tt (+ cl_tt 1)) (if cl_tok (progn (store i64 (i64->ptr (+ cl_ts 128072)) 0 (+ cl_tt 1)) (if (and (== (+ cl_tt 1) cl_tb) (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_ts 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_ta) (break))))))))))"
+    "(let* ((cl_ts i64 (load i64 (i64->ptr $w) 48)) (cl_tb i64 (load i64 (i64->ptr (+ cl_ts 130432)) 0))) (if (> cl_tb (load i64 (i64->ptr (+ cl_ts 130440)) 0)) (let ((cl_sp i64 (load i64 (i64->ptr (+ cl_ts 128000)) 0))) (if (and (< cl_sp cl_tb) (<= cl_sp (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp))) (while (== 1 1) (let ((cl_tt i64 (load-acq i64 (i64->ptr (+ cl_ts 127936)) 0))) (if (>= cl_tt cl_sp) (progn (store i64 (i64->ptr (+ cl_ts 130440)) 0 cl_tt) (if (< cl_sp cl_tb) (progn (set! cl_sp cl_tb) (store-rel i64 (i64->ptr (+ cl_ts 128000)) 0 cl_sp) (continue))) (break))) (let ((cl_ta i64 (loadx i64 (i64->ptr (+ cl_ts 128128)) (and cl_tt 255) 8 0))) (let-mv ((_cl_to i64) (cl_tok b1)) (cas i64 (i64->ptr (+ cl_ts 127936)) 0 cl_tt (+ cl_tt 1)) (if cl_tok (progn (store i64 (i64->ptr (+ cl_ts 130440)) 0 (+ cl_tt 1)) (if (and (== (+ cl_tt 1) cl_tb) (== (load-acq i64 (i64->ptr $w) 152) 0) (== (load-acq i64 (i64->ptr (+ cl_ts 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (set! $o cl_ta) (break))))))))))"
     "$w $o" (list w-sym out-sym)))
 
 ;; Build an Alien-S form flushing worker w's batched load delta (tc+127576) and Chase-Lev stolen-out count
@@ -549,7 +549,7 @@
 ;; room (~5 ns locked, zero actor cache misses inside w.lock) or unlinks a bounded 16-actor prefix otherwise.
 (def xa-acr-cl-drain-ovf-unlock-form (w-sym tc-sym act-sym)
   (xa-air-rt-tmpl-p
-    "(let ((cl_hd i64 (load i64 (i64->ptr $w) 8)) (cl_ovf i64 (load i64 (i64->ptr $w) 152)) (cl_b i64 (load i64 (i64->ptr (+ $t 128064)) 0)) (cl_t i64 (load-acq i64 (i64->ptr (+ $t 127936)) 0)) (cl_batch i64 0)) (store i64 (i64->ptr (+ $t 128072)) 0 cl_t) (if (!= cl_hd 0) (if (or (> streak 0) (!= (load i64 (i64->ptr cl_hd) 128) 0)) (let ((cl_nx0 i64 (load i64 (i64->ptr cl_hd) 56))) (store i64 (i64->ptr cl_hd) 56 0) (store i64 (i64->ptr $w) 8 cl_nx0) (if (== cl_nx0 0) (store i64 (i64->ptr $w) 16 0)) (call-void \"rt_acr_runq_dec_locked\" $w 1) (store-rel i64 (i64->ptr $w) 0 0) (set! $a cl_hd) (store i64 (i64->ptr cl_hd) 16 1)) (let ((cl_room i64 (- 256 (- cl_b cl_t)))) (if (and (> cl_ovf 0) (<= cl_ovf cl_room)) (progn (set! cl_batch cl_hd) (store i64 (i64->ptr $w) 8 0) (store i64 (i64->ptr $w) 16 0) (store i64 (i64->ptr $w) 152 0) (if (and (== cl_ovf 1) (<= cl_b cl_t) (== (load-acq i64 (i64->ptr (+ $t 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (store-rel i64 (i64->ptr $w) 0 0)) (let ((cl_lim i64 (if (> cl_room 16) 16 cl_room)) (cl_cur i64 (load i64 (i64->ptr cl_hd) 56)) (cl_dr i64 0)) (store i64 (i64->ptr cl_hd) 56 0) (set! $a cl_hd) (while (and (!= cl_cur 0) (< cl_dr cl_lim)) (let ((cl_nx i64 (load i64 (i64->ptr cl_cur) 56))) (store i64 (i64->ptr cl_cur) 56 0) (storex i64 (i64->ptr (+ $t 128128)) (and (+ cl_b cl_dr) 255) 8 0 cl_cur) (set! cl_dr (+ cl_dr 1)) (set! cl_cur cl_nx))) (store i64 (i64->ptr $w) 8 cl_cur) (if (== cl_cur 0) (store i64 (i64->ptr $w) 16 0)) (let ((cl_rem i64 (- cl_ovf (+ cl_dr 1)))) (store i64 (i64->ptr $w) 152 (if (> cl_rem 0) cl_rem 0))) (store-rel i64 (i64->ptr $w) 0 0) (store i64 (i64->ptr cl_hd) 16 1) (if (> cl_dr 0) (let ((cl_nb i64 (+ cl_b cl_dr))) (store i64 (i64->ptr (+ $t 128064)) 0 cl_nb) (store-rel i64 (i64->ptr (+ $t 128000)) 0 cl_nb) (fence) (if (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (call-void \"rt_acr_wake_sleeping_peer\" $w)))))))) (store-rel i64 (i64->ptr $w) 0 0)) (if (!= cl_batch 0) (let ((cl_cur2 i64 (load i64 (i64->ptr cl_batch) 56)) (cl_dr2 i64 0)) (store i64 (i64->ptr cl_batch) 56 0) (set! $a cl_batch) (store i64 (i64->ptr cl_batch) 16 1) (while (!= cl_cur2 0) (let ((cl_nx2 i64 (load i64 (i64->ptr cl_cur2) 56))) (store i64 (i64->ptr cl_cur2) 56 0) (storex i64 (i64->ptr (+ $t 128128)) (and (+ cl_b cl_dr2) 255) 8 0 cl_cur2) (set! cl_dr2 (+ cl_dr2 1)) (set! cl_cur2 cl_nx2))) (if (> cl_dr2 0) (let ((cl_nb2 i64 (+ cl_b cl_dr2))) (store i64 (i64->ptr (+ $t 128064)) 0 cl_nb2) (store-rel i64 (i64->ptr (+ $t 128000)) 0 cl_nb2) (fence) (if (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (call-void \"rt_acr_wake_sleeping_peer\" $w)))))))"
+    "(let ((cl_hd i64 (load i64 (i64->ptr $w) 8)) (cl_ovf i64 (load i64 (i64->ptr $w) 152)) (cl_b i64 (load i64 (i64->ptr (+ $t 130432)) 0)) (cl_t i64 (load-acq i64 (i64->ptr (+ $t 127936)) 0)) (cl_batch i64 0)) (store i64 (i64->ptr (+ $t 130440)) 0 cl_t) (if (!= cl_hd 0) (if (or (> streak 0) (!= (load i64 (i64->ptr cl_hd) 128) 0)) (let ((cl_nx0 i64 (load i64 (i64->ptr cl_hd) 56))) (store i64 (i64->ptr cl_hd) 56 0) (store i64 (i64->ptr $w) 8 cl_nx0) (if (== cl_nx0 0) (store i64 (i64->ptr $w) 16 0)) (call-void \"rt_acr_runq_dec_locked\" $w 1) (store-rel i64 (i64->ptr $w) 0 0) (set! $a cl_hd) (store i64 (i64->ptr cl_hd) 16 1)) (let ((cl_room i64 (- 256 (- cl_b cl_t)))) (if (and (> cl_ovf 0) (<= cl_ovf cl_room)) (progn (set! cl_batch cl_hd) (store i64 (i64->ptr $w) 8 0) (store i64 (i64->ptr $w) 16 0) (store i64 (i64->ptr $w) 152 0) (if (and (== cl_ovf 1) (<= cl_b cl_t) (== (load-acq i64 (i64->ptr (+ $t 130304)) 0) 0)) (xadd i64 (i64->ptr $w) 160 1)) (store-rel i64 (i64->ptr $w) 0 0)) (let ((cl_lim i64 (if (> cl_room 16) 16 cl_room)) (cl_cur i64 (load i64 (i64->ptr cl_hd) 56)) (cl_dr i64 0)) (store i64 (i64->ptr cl_hd) 56 0) (set! $a cl_hd) (while (and (!= cl_cur 0) (< cl_dr cl_lim)) (let ((cl_nx i64 (load i64 (i64->ptr cl_cur) 56))) (store i64 (i64->ptr cl_cur) 56 0) (storex i64 (i64->ptr (+ $t 128128)) (and (+ cl_b cl_dr) 255) 8 0 cl_cur) (set! cl_dr (+ cl_dr 1)) (set! cl_cur cl_nx))) (store i64 (i64->ptr $w) 8 cl_cur) (if (== cl_cur 0) (store i64 (i64->ptr $w) 16 0)) (let ((cl_rem i64 (- cl_ovf (+ cl_dr 1)))) (store i64 (i64->ptr $w) 152 (if (> cl_rem 0) cl_rem 0))) (store-rel i64 (i64->ptr $w) 0 0) (store i64 (i64->ptr cl_hd) 16 1) (if (> cl_dr 0) (let ((cl_nb i64 (+ cl_b cl_dr))) (store i64 (i64->ptr (+ $t 130432)) 0 cl_nb) (store-rel i64 (i64->ptr (+ $t 128000)) 0 cl_nb) (fence) (if (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (call-void \"rt_acr_wake_sleeping_peer\" $w)))))))) (store-rel i64 (i64->ptr $w) 0 0)) (if (!= cl_batch 0) (let ((cl_cur2 i64 (load i64 (i64->ptr cl_batch) 56)) (cl_dr2 i64 0)) (store i64 (i64->ptr cl_batch) 56 0) (set! $a cl_batch) (store i64 (i64->ptr cl_batch) 16 1) (while (!= cl_cur2 0) (let ((cl_nx2 i64 (load i64 (i64->ptr cl_cur2) 56))) (store i64 (i64->ptr cl_cur2) 56 0) (storex i64 (i64->ptr (+ $t 128128)) (and (+ cl_b cl_dr2) 255) 8 0 cl_cur2) (set! cl_dr2 (+ cl_dr2 1)) (set! cl_cur2 cl_nx2))) (if (> cl_dr2 0) (let ((cl_nb2 i64 (+ cl_b cl_dr2))) (store i64 (i64->ptr (+ $t 130432)) 0 cl_nb2) (store-rel i64 (i64->ptr (+ $t 128000)) 0 cl_nb2) (fence) (if (!= (load-acq i64 (i64->ptr (sym-addr \"acr_idle_sleepers\")) 0) 0) (call-void \"rt_acr_wake_sleeping_peer\" $w)))))))"
     "$w $t $a" (list w-sym tc-sym act-sym)))
 
 ;; Build an Alien-S lock-free Split Chase-Lev steal loop from victim's public [CL_TOP .. CL_SPLIT) into thief w
@@ -598,7 +598,7 @@
                     (== (load-acq i64 (i64->ptr w) 80) 0)
                     (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)
                     (== (load-acq i64 (i64->ptr act) 192) 0)
-                    (<= (load i64 (i64->ptr (+ stc 128064)) 0) (load i64 (i64->ptr (+ stc 128072)) 0))
+                    (<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))
                     (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
              (progn
                (store i64 (i64->ptr oa_p) 0 0) (call-void "rt_acr_reactor_poll_shard" w 0 0 1 oa_p)
@@ -625,7 +625,7 @@
                    (progn
                      (if (!= (load-acq i64 (i64->ptr act) 216) 0) (continue))
                      (if (== (load-acq i64 (i64->ptr w) 8) 0)
-                       (store i64 (i64->ptr (+ stc 128080)) 0 1)))))))))
+                       (store i64 (i64->ptr (+ stc 130448)) 0 1)))))))))
          ;; 2. Direct handoff from w+8 (single atomic w.lock for pop + ST_WAITING_IO commit, held across ctx_switch).
          (if (and (== handed 0) (!= (load-acq i64 (i64->ptr w) 8) 0))
            (progn
@@ -641,7 +641,7 @@
                            (ql_d i64 (- (load i64 (i64->ptr w) 152) 1)))
                        (store i64 (i64->ptr next) 56 0) (store i64 (i64->ptr w) 8 nxt) (store i64 (i64->ptr w) 152 ql_d)
                        (if (== ql_d 0)
-                         (if (and (<= (load-acq i64 (i64->ptr (+ stc 128064)) 0)
+                         (if (and (<= (load-acq i64 (i64->ptr (+ stc 130432)) 0)
                                       (load-acq i64 (i64->ptr (+ stc 127936)) 0))
                                   (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0))
                            (xadd i64 (i64->ptr w) 160 1)))
@@ -651,7 +651,7 @@
                  (call-void "rt_spin_unlock" w)))))
          ;; 3. Split Chase-Lev fallback only when deque is non-empty (zero cost in pure-IO workloads).
          (if (and (== handed 0)
-                  (> (load i64 (i64->ptr (+ stc 128064)) 0) (load i64 (i64->ptr (+ stc 128072)) 0)))
+                  (> (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0)))
            (let ((next i64 0))
              ,(xa-acr-cl-pop-top-form 'w 'next)
              (if (!= next 0)
@@ -975,7 +975,7 @@ apple(call-void\"rt_pal_futex_wake\"addr 2147483647))(portable(sys-void futex ad
 sym-addr\"acr_reactor_wshards\"))0)nsh(load-acq i64(i64->ptr(sym-addr\"acr_reactor_nwshards\"))0)sbase(
 load-acq i64(i64->ptr(sym-addr\"acr_reactor_shard_base\"))0)ns(load-acq i64(i64->ptr(sym-addr
 \"acr_reactor_nshards\"))0)one(ptr->i64(alloca 32))i 0)($x45 one 0 1)(if(!= warr 0)(while(< i nw)(
-call-void\"rt_acr_lib_bump_wake\"(+(+ warr(* i 192))32))($x23 i 1)))(set! i 0)($x12 shs(while(< i nsh)($x9
+call-void\"rt_acr_lib_bump_wake\"(+(+ warr(shl i 8))32))($x23 i 1)))(set! i 0)($x12 shs(while(< i nsh)($x9
 (ev($x6(+ shs(shl i 7))16))(if(>= ev 0)(sys-void write ev one 8)))($x23 i 1)))(set! i 0)($x12 sbase(while(
 < i ns)($x9(sb(+ sbase(shl i 7)))(impl(apple(let((kp ptr(i64->ptr one)))(store i64 kp 0 1)(store i16 kp 8(
 trunc i16 -10))(store i16 kp 10(trunc i16 0))(store i32 kp 12(trunc i32 16777216))($x3 kp 16 0 24 0)(
@@ -1010,7 +1010,7 @@ noguard no-tc)($x9(sbase($x6(sym-addr\"acr_reactor_shard_base\")0)shs($x6(sym-ad
 (call-void\"rt_acr_lib_free_shards\"sbase($x6(sym-addr\"acr_reactor_nshards\")0))($x12 sbase(call-void
 \"rt_pal_munmap_raw\"sbase 4096))(call-void\"rt_acr_lib_free_shards\"shs nsh)(if(!= shs 0)(call-void
 \"rt_pal_munmap_raw\"shs(and(+(shl nsh 7)4095)-4096)))($x12 fst(call-void\"rt_pal_munmap_raw\"fst 67108864
-))($x12 rbufs(call-void\"rt_pal_munmap_raw\"rbufs 50200576))($x12 pins(call-void\"rt_pal_munmap_raw\"pins
+))($x12 rbufs(call-void\"rt_pal_munmap_raw\"rbufs 16777216))($x12 pins(call-void\"rt_pal_munmap_raw\"pins
 16384))($x9(ub(sym-addr\"acr_udp_batch_cache\")us 0)(while(< us 4)($x9(up(xchg i64(i64->ptr(+ ub(shl us 3)
 ))0 0))($x12 up(call-void\"rt_pal_munmap_raw\"up 69632)))($x23 us 1)))($x12 tbl($x8(hi0(load-acq i64(
 i64->ptr(sym-addr\"acr_tcp_fd_hi\"))0)hi(if(u> hi0 1048576)1048576 hi0))(while(< i hi)($x8(slot(+ tbl(shl
@@ -1040,9 +1040,9 @@ mslot)0 0 8 0)(while(!= hd 0)(let((nx i64($x6 hd 0)))(call-void\"rt_pal_munmap_r
 $x23 b 1))(ret)))(routine\"rt_acr_lib_free_sched\"()->()(attrs noguard no-tc)($x9(warr($x6(sym-addr
 \"acr_workers_ptr\")0)nw($x6(sym-addr\"acr_nworkers\")0)tbl($x6(sym-addr\"acr_tbl_ptr\")0)cold($x6(
 sym-addr\"acr_slab_cold_pages\")0)pg($x6(sym-addr\"acr_lib_map_tab\")0)slab($x6(sym-addr
-\"acr_slab_enabled\")0)i 0)($x12 warr(progn(while(< i nw)($x9(h($x6(+ warr(* i 192))24))(if(!= h 0)(
+\"acr_slab_enabled\")0)i 0)($x12 warr(progn(while(< i nw)($x9(h($x6(+ warr(shl i 8))24))(if(!= h 0)(
 call-void\"rt_pal_munmap_raw\"h(shl(+($x6 h 8)1)4))))($x23 i 1))(call-void\"rt_pal_munmap_raw\"warr(and(+(
-* nw 192)4095)-4096))))(if(!= tbl 0)(call-void\"rt_pal_munmap_raw\"tbl 2113536))(while(!= cold 0)($x9(nx(
+shl nw 8)4095)-4096))))(if(!= tbl 0)(call-void\"rt_pal_munmap_raw\"tbl 2113536))(while(!= cold 0)($x9(nx(
 $x6 cold 0))(call-void\"rt_pal_munmap_raw\"cold 4096)(set! cold nx)))(set! cold($x6(sym-addr
 \"acr_slab_cold_spare\")0))(while(!= cold 0)($x9(nx($x6 cold 0))(call-void\"rt_pal_munmap_raw\"cold 4096)(
 set! cold nx)))(while(!= pg 0)($x9(nx($x6 pg 0)c($x6

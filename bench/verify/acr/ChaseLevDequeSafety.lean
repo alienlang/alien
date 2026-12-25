@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: bench/verify/acr/check-chaselev-layout.aln
 /- Split Chase-Lev lock-free work-stealing deque formal safety verification (Proof #18):
    atomic-step sequentially consistent (SC) transition model of the bounded 256-slot
    power-of-2 ring buffer in `sched_tc`, 3-index split ownership (`CL_TOP <= CL_SPLIT <= CL_BOT`)
@@ -22,11 +24,13 @@
      `rt_acr_park_wait_io`.
 
    What is proved:
-   1. `SchedTcLayout`: exact 64-byte aligned offsets for `CL_TOP`, `CL_STOLEN`, `CL_SPLIT`,
-      `CL_BOT`, `CL_CTOP`, `CL_SKIP_EP`, and `CL_BUF[0..255]` inside `sched_tc` (131,072 B),
-      strictly above old-gen magazines (`127936`) with zero overlap (`layout_in_bounds`,
-      `layout_cacheline_aligned`, `layout_distinct_cachelines`, `buf_slot_in_bounds`,
-      `buf_slot_distinct`).
+   1. `SchedTcLayout`: exact offsets inside `sched_tc` (131,072 B), in ascending order: `CL_TOP` and
+      `CL_STOLEN` (64-byte aligned, above the old-gen magazines), then on 128-byte lines `CL_SPLIT`,
+      `CL_BUF[0..255]`, the nursery magazines, the MPSC inbox, the owner-private line (`CL_BOT`,
+      `CL_CTOP`, `CL_SKIP_EP` and the reactor poll counters) and the Win64 allocation ledger. No two
+      regions overlap or share a 128-byte line (`layout_in_bounds`, `layout_cacheline_aligned`,
+      `layout_distinct_cachelines`, `buf_slot_in_bounds`, `buf_slot_distinct`). The harness
+      `check-chaselev-layout.aln` compares these offsets with the live runtime source.
    2. `SplitChaseLev`: atomic-step SC state machine (`CAP = 256`) with stalled thief
       snapshots `(tSnap, sSnap)` (modeling arbitrary scheduler delay between reading
       `CL_TOP`/`CL_SPLIT` and executing `cas(CL_TOP, t, t+1)`), unique monotonic actor tokens
@@ -79,30 +83,46 @@ def oldMagEnd : Nat := 127936
 def offClTop : Nat := 127936
 def offClStolen : Nat := 127944
 def offClSplit : Nat := 128000
-def offClBot : Nat := 128064
-def offClCtop : Nat := 128072
-def offClSkipEp : Nat := 128080
 def offClBuf : Nat := 128128
 def offClBufEnd : Nat := offClBuf + clCap * 8
+def offNurMag : Nat := 130176
+def offNurMagEnd : Nat := offNurMag + 4 * 16
+def offInboxHead : Nat := 130304
+def offInboxLd : Nat := 130312
+def offClBot : Nat := 130432
+def offClCtop : Nat := 130440
+def offClSkipEp : Nat := 130448
+def offPollEnd : Nat := 130480
+def offWinLedger : Nat := 130816
 
 theorem clCap_pos : 0 < clCap := by decide
 
 theorem clMask_eq : clMask = clCap - 1 := by decide
 
+/-- `CL_TOP` is 64-byte aligned. Every region after it starts a 128-byte line. -/
 theorem layout_cacheline_aligned :
-    offClTop % 64 = 0 ∧ offClSplit % 64 = 0 ∧ offClBot % 64 = 0 ∧ offClBuf % 64 = 0 := by
+    offClTop % 64 = 0 /\ offClSplit % 128 = 0 /\ offClBuf % 128 = 0 /\ offNurMag % 128 = 0 /\
+    offInboxHead % 128 = 0 /\ offClBot % 128 = 0 /\ offWinLedger % 128 = 0 := by
   decide
 
+/-- The last byte of each region is on an earlier 128-byte line than the first byte of the next. -/
 theorem layout_distinct_cachelines :
-    offClTop / 64 < offClSplit / 64 ∧
-    offClSplit / 64 < offClBot / 64 ∧
-    offClBot / 64 < offClBuf / 64 := by
+    offClTop / 128 < offClSplit / 128 /\
+    (offClStolen + 7) / 128 < offClSplit / 128 /\
+    (offClSplit + 7) / 128 < offClBuf / 128 /\
+    (offClBufEnd - 1) / 128 < offNurMag / 128 /\
+    (offNurMagEnd - 1) / 128 < offInboxHead / 128 /\
+    (offInboxLd + 7) / 128 < offClBot / 128 /\
+    (offPollEnd - 1) / 128 < offWinLedger / 128 := by
   decide
 
+/-- The regions are disjoint, in ascending order and inside `sched_tc`. -/
 theorem layout_in_bounds :
-    oldMagEnd ≤ offClTop ∧ offClStolen + 8 ≤ offClSplit ∧
-    offClSplit + 8 ≤ offClBot ∧ offClSkipEp + 8 ≤ offClBuf ∧
-    offClBufEnd ≤ schedTcSize := by
+    oldMagEnd <= offClTop /\ offClTop + 8 <= offClStolen /\ offClStolen + 8 <= offClSplit /\
+    offClSplit + 8 <= offClBuf /\ offClBufEnd <= offNurMag /\ offNurMagEnd <= offInboxHead /\
+    offInboxHead + 8 <= offInboxLd /\ offInboxLd + 8 <= offClBot /\ offClBot + 8 <= offClCtop /\
+    offClCtop + 8 <= offClSkipEp /\ offClSkipEp + 8 <= offPollEnd /\ offPollEnd <= offWinLedger /\
+    offClBufEnd <= schedTcSize /\ offWinLedger < schedTcSize := by
   decide
 
 theorem buf_slot_in_bounds (idx : Nat) :

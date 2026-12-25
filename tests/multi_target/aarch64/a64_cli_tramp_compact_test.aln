@@ -209,11 +209,11 @@
 ;;   2: Darwin AArch64 spin-backoff `cmp xN, #0x400; b.lt; bl` (`0` in base, `2` patched),
 ;;   3: Linux AArch64 spin-backoff `cmp xN, #0x400; b.lt; mov x8, #0x7c; svc #0` (`0` in base, `2` patched),
 ;;   4: `cmp xN, #0x800` (2048 worker pre-spin),
-;;   5: `yield` (`0xd503203f`).
+;;   5: `isb` (`0xd5033fdf`).
 (def- scan-a64-text-words ((b str) (off i64) (end i64) (nsvc i64) (ncc i64) (nc4bl i64) (nc4sv i64)
-                           (nc800 i64) (nyld i64)) -> (list i64)
+                           (nc800 i64) (nisb i64)) -> (list i64)
   (if (fx>= off end)
-    (list nsvc ncc nc4bl nc4sv nc800 nyld)
+    (list nsvc ncc nc4bl nc4sv nc800 nisb)
     (let* ((w0 (u32-le b off))
            (has3 (fx<= (fx+ off 16) end))
            (w1 (if has3 (u32-le b (fx+ off 4)) 0))
@@ -227,14 +227,14 @@
            (is-c4-bl (and is-c400-lt (fx= (fxand w2 4227858432) 2483027968)))
            (is-c4-sv (and is-c400-lt (fx= w2 3531607944) (fx= w3 3556769793)))
            (is-c800 (fx= op-cmpi 4045406239))
-           (is-yld (fx= w0 3573751871)))
+           (is-isb (fx= w0 3573759967)))
       (scan-a64-text-words b (fx+ off 4) end
         (if is-svc (fx+ nsvc 1) nsvc)
         (if is-c2d-seq (fx+ ncc 1) ncc)
         (if is-c4-bl (fx+ nc4bl 1) nc4bl)
         (if is-c4-sv (fx+ nc4sv 1) nc4sv)
         (if is-c800 (fx+ nc800 1) nc800)
-        (if is-yld (fx+ nyld 1) nyld)))))
+        (if is-isb (fx+ nisb 1) nisb)))))
 
 ;; Scan the Darwin `_main` body `[off, off + 960)` for:
 ;;   0: `sxtw x19, w0` (`0x93407c13`) in prologue (`< 64` B, before `rt_init_main_tc`),
@@ -314,7 +314,7 @@
 
 ;; Verify Darwin standalone `(cli-args)` (single-initializer CAS cache in `rt_user_cli_list`), Darwin `_main`
 ;; (`sxtw`, native `x29`, `SIGXFSZ` ignore, `ALIEN_GC_STATS` with `+0 B` `__const`), `hello_darwin_a64` Gate 1/2
-;; budgets, `rt_spin_lock` freestanding Apple isolation, and AArch64 ACR spin/yield/oversubscription lowering.
+;; budgets, `rt_spin_lock` freestanding Apple isolation, and AArch64 ACR spin/isb/oversubscription lowering.
 (def- check-darwin-cli-gcstats-and-acr ((alien str) (comp str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((dcli-src (cat dir "/darwin_cli_args.aln"))
          (dcli-o (cat dir "/darwin_cli_args.o"))
@@ -402,13 +402,13 @@
       (chk "Darwin standalone (cli-args) --verify-ir & --acr emit exact `--` scan sequence (cmp #0x2d;b.ne;ldurb;cmp #0x2d) and 0 svc"
         (and (fx= (nth 0 cs) 0) (fx>= (nth 1 cs) 1)
              (fx= (nth 0 acs) 0) (fx>= (nth 1 acs) 1)))
-      (chk "rt_acr_ensure_sched publishes raw rt_pal_online_cpus (0 when <=0, fallback 4 for ncpu only) to acr_allowed_cpus on Apple; Darwin ACR emits 2x cmp #0x400;b.lt;bl + #0x800 + yield + _sched_yield + _sysconf + 0 svc"
+      (chk "rt_acr_ensure_sched publishes raw rt_pal_online_cpus (0 when <=0, fallback 4 for ncpu only) to acr_allowed_cpus on Apple; Darwin ACR emits 2x cmp #0x400;b.lt;bl + #0x800 + isb + _sched_yield + _sysconf + 0 svc"
         (and (s/contains fn-sched "(apple (let ((np i64 (call \"rt_pal_online_cpus\"))) (set! ncpu (if (> np 0) np 4)) (set! ncpu_al np)))")
              (s/contains fn-sched "(ncpu_eff i64 (if (<= ncpu_al 0) 0 ")
              (s/contains fn-sched "(store-rel i64 (i64->ptr (sym-addr \"acr_allowed_cpus\")) 0 ncpu_eff)")
              (fx= (nth 0 as) 0) (fx= (nth 2 as) 2) (fx>= (nth 4 as) 1) (fx>= (nth 5 as) 4)
              (s/contains ab "_sched_yield") (s/contains ab "_sysconf")))
-      (chk "Linux AArch64 ACR bench_mc_acr emits exact spin-backoff (2x cmp #0x400;b.lt;mov x8,#124;svc #0 + #0x800 + yield)"
+      (chk "Linux AArch64 ACR bench_mc_acr emits exact spin-backoff (2x cmp #0x400;b.lt;mov x8,#124;svc #0 + #0x800 + isb)"
         (and (fx= (nth 3 ls) 2) (fx>= (nth 4 ls) 1) (fx>= (nth 5 ls) 4)))
       (chk "aarch64-apple-none freestanding rt_spin_lock emits l.spin-hint with 0 sched_yield and 0 l.sys"
         (and (s/contains fn-fspin "\"l.spin-hint\"")
