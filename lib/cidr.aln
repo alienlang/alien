@@ -61,20 +61,6 @@
   (defmacro v6-lut-str! ()
     "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBAB0123456789@BBBBBB:;<=>?BBBBBBBBBBBBBBBBBBBBBBBBBB:;<=>?BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
 
-  ;; Decode ASCII hex digit (0..15) or -1 via 256-byte lookup table.
-  (def- digit ((ch i64)) -> i64
-    (let ((d (byte (v6-lut-str!) ch))) (if (fx< d 64) (fx- d 48) -1)))
-
-  ;; Delegate non-hot hex lookups to shared LUT helper to keep Wasm32 compact.
-  (defmacro hex-val! (ch) `(digit ,ch))
-
-  ;; Accumulate an already length-bounded digit span without allocating a substring.
-  (def- digits ((s str) (i i64) (end i64) (base i64) (n i64)) -> i64
-    (if (fx= i end) n
-      (let ((d (hex-val! (byte s i))))
-        (if (or (fx< d 0) (fx>= d base)) -1
-          (digits s (fx+ i 1) end base (fx+ (fx* n base) d))))))
-
   ;; Decode one bounded decimal component. Only a single zero is valid.
   (def- decimal ((s str) (lo i64) (hi i64) (max i64)) -> i64
     (let ((n (fx- hi lo)))
@@ -113,22 +99,20 @@
                                (fxor (fxshl v2 4) 4)
                                -1))))))))))))))
 
-  ;; Fast 1..3-digit final IPv4 octet (0..255) decoder for s[lo..hi) (single branch per digit via (fxand d 255) > 9).
+  ;; Fast 1..3-digit final IPv4 octet (0..255) decoder for s[lo..hi) using one 32-bit tail load (caller guarantees hi >= 4).
   (def- v4-last-oct ((s str) (lo i64) (hi i64)) -> i64
     (let ((n (fx- hi lo)))
       (if (or (fx< n 1) (fx> n 3)) -1
-        (let ((d0 (fx- (byte s lo) 48)))
-          (cond
-            ((fx> (fxand d0 255) 9) -1)
-            ((fx= n 1) d0)
-            ((fx= d0 0) -1)
-            (t (let ((d1 (fx- (byte s (fx+ lo 1)) 48)))
-                 (if (fx> (fxand d1 255) 9) -1
-                   (let ((v1 (fx+ (fx* d0 10) d1)))
-                     (if (fx= n 2) v1
-                       (let ((d2 (fx- (byte s (fx+ lo 2)) 48)))
-                         (if (fx> (fxand d2 255) 9) -1
-                           (let ((v2 (fx+ (fx* v1 10) d2))) (if (fx<= v2 255) v2 -1))))))))))))))
+        (let ((lw (bytes-u32-at s (fx- hi 4))))
+          (case n
+            (1 (let ((d0 (fx- (fxshr lw 24) 48))) (if (fx> (fxand d0 255) 9) -1 d0)))
+            (2 (let ((d0 (fx- (fxand (fxshr lw 16) 255) 48)) (d1 (fx- (fxshr lw 24) 48)))
+                 (if (or (fx> (fxand (fx- d0 1) 255) 8) (fx> (fxand d1 255) 9)) -1 (fx+ (fx* d0 10) d1))))
+            (else (let ((d0 (fx- (fxand (fxshr lw 8) 255) 48))
+                        (d1 (fx- (fxand (fxshr lw 16) 255) 48))
+                        (d2 (fx- (fxshr lw 24) 48)))
+                    (if (or (fx> (fxand (fx- d0 1) 255) 8) (fx> (fxand d1 255) 9) (fx> (fxand d2 255) 9)) -1
+                      (let ((v2 (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2))) (if (fx<= v2 255) v2 -1))))))))))
 
   ;; Pack four decimal octets non-recursively from pre-loaded first u32 word w0 (hi - lo in 7..15).
   (def- v4-word-w0 ((s str) (lo i64) (hi i64) (w0 i64)) -> i64
@@ -293,7 +277,7 @@
                             ((fx>= n1 8) (values -1 0 0 0))
                             (t (v6-scan-loop s j1 end ntop2 nph npl)))))))))))))))
 
-  ;; Decode exact 1..4 hex digits at s[i..end) (rem = end - i in 1..4), returning 0..65535 or -1 if non-hex.
+  ;; Decode exact 1..4 hex digits at s[i..i+rem) (rem in 1..4), returning 0..65535 or -1 if non-hex.
   (def- v6-hex-exact ((s str) (i i64) (rem i64) (lut str)) -> i64
     (case rem
       (2 (let* ((w (bytes-u16-at s i)) (d0 (byte lut (fxand w 255))) (d1 (byte lut (fxshr w 8))))
@@ -307,6 +291,11 @@
                 (d2 (byte lut (byte s (fx+ i 2)))))
            (if (fx< (fxor (fxor d0 d1) d2) 64) (fx- (fx+ (fxshl d0 8) (fx+ (fxshl d1 4) d2)) 13104) -1)))))
 
+  ;; Shared cold fallback for v6-gap4 when the post-:: tail has >= 3 hextets or non-4-digit leading hextet.
+  (def- v6-gap-scan ((s str) (j2 i64) (end i64) (n1 i64) (pw0 i64) (pw1 i64)) -> (values i64 i64 i64 i64)
+    (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64)) (v6-scan-loop s j2 end (fxor 16 (fx- 7 n1)) 0 0)
+      (if (fx< q0 0) (values -1 0 0 0) (values (fxor pw0 q0) (fxor pw1 q1) q2 q3))))
+
   ;; Fast post-:: finisher when pre-:: has n1 (1..4) hextets already packed in final network-order (pw0, pw1).
   ;; Direct zero-pk-packing fast paths for empty (`::`), 1-hextet (`::1`, `::xx`, `::abcd`), and 2-hextet (`::abcd:xx`) tails!
   (def- v6-gap4 ((s str) (j2 i64) (end i64) (n1 i64) (pw0 i64) (pw1 i64)) -> (values i64 i64 i64 i64)
@@ -314,61 +303,63 @@
       (cond
         ((fx= rem 0) (values pw0 pw1 0 0))
         ((fx<= rem 4)
-         (let* ((lut (v6-lut-str!)) (v (v6-hex-exact s j2 rem lut)))
-           (if (fx>= v 0) (values pw0 pw1 0 v)
-             (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64)) (v6-scan-loop s j2 end (fxor 16 (fx- 7 n1)) 0 0)
-               (if (fx< q0 0) (values -1 0 0 0) (values (fxor pw0 q0) (fxor pw1 q1) q2 q3))))))
+         (let ((v (v6-hex-exact s j2 rem (v6-lut-str!))))
+           (if (fx>= v 0) (values pw0 pw1 0 v) (v6-gap-scan s j2 end n1 pw0 pw1))))
         ((fx<= rem 9)
          (let* ((lut (v6-lut-str!))
                 (w (bytes-u32-at s j2))
                 (d0 (byte lut (fxand w 255))) (d1 (byte lut (fxand (fxshr w 8) 255)))
                 (d2 (byte lut (fxand (fxshr w 16) 255))) (d3 (byte lut (fxshr w 24)))
                 (m01 (fxor d0 d1)) (m012 (fxor m01 d2)))
-           (cond
-             ((and (fx< (fxor m012 d3) 64) (fx= (byte s (fx+ j2 4)) 58) (fx<= (fx- end (fx+ j2 5)) 4) (fx> (fx- end (fx+ j2 5)) 0))
-              (let ((v2 (v6-hex-exact s (fx+ j2 5) (fx- end (fx+ j2 5)) lut)))
-                (if (fx>= v2 0)
-                  (let ((v1 (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712)))
-                    (values pw0 pw1 0 (fxor (fxshl v1 16) v2)))
-                  (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64)) (v6-scan-loop s j2 end (fxor 16 (fx- 7 n1)) 0 0)
-                    (if (fx< q0 0) (values -1 0 0 0) (values (fxor pw0 q0) (fxor pw1 q1) q2 q3))))))
-             (t
-              (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64)) (v6-scan-loop s j2 end (fxor 16 (fx- 7 n1)) 0 0)
-                (if (fx< q0 0) (values -1 0 0 0) (values (fxor pw0 q0) (fxor pw1 q1) q2 q3)))))))
-        (t
-         (bind ((q0 i64) (q1 i64) (q2 i64) (q3 i64)) (v6-scan-loop s j2 end (fxor 16 (fx- 7 n1)) 0 0)
-           (if (fx< q0 0) (values -1 0 0 0) (values (fxor pw0 q0) (fxor pw1 q1) q2 q3)))))))
+           (if (and (fx> rem 5) (fx< (fxor m012 d3) 64) (fx= (byte s (fx+ j2 4)) 58))
+             (let ((v2 (v6-hex-exact s (fx+ j2 5) (fx- rem 5) lut)))
+               (if (fx>= v2 0)
+                 (let ((v1 (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712)))
+                   (values pw0 pw1 0 (fxor (fxshl v1 16) v2)))
+                 (v6-gap-scan s j2 end n1 pw0 pw1)))
+             (v6-gap-scan s j2 end n1 pw0 pw1))))
+        (t (v6-gap-scan s j2 end n1 pw0 pw1)))))
 
-  ;; Fast 6-register pre-:: scanner for first 1..4 hextets directly into final network-order (w0, w1);
-  ;; zero pk pack/unpack, zero dead '.' check (embedded IPv4 requires n==6), hands off directly to v6-gap4 or v6-scan-loop.
+  ;; Cold <4-byte remaining tail step for v6-pre4 (kept out of hot 4B loop so end<<18 never spills on hot path).
+  (def- v6-pre4-short ((s str) (i i64) (end i64) (n i64) (w0 i64) (w1 i64)) -> (values i64 i64 i64 i64)
+    (let ((pk (v6-read-tail s i end (v6-lut-str!))))
+      (if (or (fx< pk 0) (not (fx= (fxand (fxshr pk 16) 3) 1)))
+        (values -1 0 0 0)
+        (let ((val (fxand pk 65535)) (j1 (fx+ (fxshr pk 18) 1)))
+          (if (fx>= j1 end) (values -1 0 0 0)
+            (let* ((n1 (fx+ n 1))
+                   (nw0 (cond ((fx= n 0) (fxshl val 16)) ((fx= n 1) (fxor w0 val)) (t w0)))
+                   (nw1 (cond ((fx= n 2) (fxshl val 16)) ((fx= n 3) (fxor w1 val)) (t w1))))
+              (cond
+                ((fx= (byte s j1) 58) (v6-gap4 s (fx+ j1 1) end n1 nw0 nw1))
+                ((fx< n1 4) (v6-pre4 s j1 end n1 nw0 nw1))
+                (t (v6-scan-loop s j1 end 4 (fxshr nw0 16) (fxor (fxshl (fxand nw0 65535) 32) nw1))))))))))
+
+  ;; Fast 6-register pre-:: scanner for first 1..4 hextets directly into final network-order (w0, w1) with tree-OR (m01|m23).
   (def- v6-pre4 ((s str) (i i64) (end i64) (n i64) (w0 i64) (w1 i64)) -> (values i64 i64 i64 i64)
-    (let ((lut (v6-lut-str!)))
-      (bind ((val i64) (j1 i64))
-        (if (fx>= (fx- end i) 4)
-          (let* ((w (bytes-u32-at s i))
-                 (d0 (byte lut (fxand w 255))) (d1 (byte lut (fxand (fxshr w 8) 255)))
-                 (d2 (byte lut (fxand (fxshr w 16) 255))) (d3 (byte lut (fxshr w 24)))
-                 (m01 (fxor d0 d1)) (m012 (fxor m01 d2)))
-            (cond
-              ((and (fx< (fxor m012 d3) 64) (fx< (fx+ i 4) end) (fx= (byte s (fx+ i 4)) 58))
-               (values (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712) (fx+ i 5)))
-              ((and (fx= d2 64) (fx< m01 64)) (values (fx- (fx+ (fxshl d0 4) d1) 816) (fx+ i 3)))
-              ((and (fx= d3 64) (fx< m012 64)) (values (fx- (fx+ (fxshl d0 8) (fx+ (fxshl d1 4) d2)) 13104) (fx+ i 4)))
-              ((and (fx= d1 64) (fx< d0 64)) (values (fx- d0 48) (fx+ i 2)))
-              (t (values -1 0))))
-          (let ((pk (v6-read-tail s i end lut)))
-            (if (and (fx>= pk 0) (fx= (fxand (fxshr pk 16) 3) 1))
-              (values (fxand pk 65535) (fx+ (fxshr pk 18) 1))
-              (values -1 0))))
-        (if (or (fx< val 0) (fx>= j1 end))
-          (values -1 0 0 0)
-          (let* ((n1 (fx+ n 1))
-                 (nw0 (cond ((fx= n 0) (fxshl val 16)) ((fx= n 1) (fxor w0 val)) (t w0)))
-                 (nw1 (cond ((fx= n 2) (fxshl val 16)) ((fx= n 3) (fxor w1 val)) (t w1))))
-            (cond
-              ((fx= (byte s j1) 58) (v6-gap4 s (fx+ j1 1) end n1 nw0 nw1))
-              ((fx< n1 4) (v6-pre4 s j1 end n1 nw0 nw1))
-              (t (v6-scan-loop s j1 end 4 (fxshr nw0 16) (fxor (fxshl (fxand nw0 65535) 32) nw1)))))))))
+    (if (fx< (fx- end i) 4) (v6-pre4-short s i end n w0 w1)
+      (let* ((lut (v6-lut-str!))
+             (w (bytes-u32-at s i))
+             (d0 (byte lut (fxand w 255))) (d1 (byte lut (fxand (fxshr w 8) 255)))
+             (d2 (byte lut (fxand (fxshr w 16) 255))) (d3 (byte lut (fxshr w 24)))
+             (m01 (fxor d0 d1)) (m23 (fxor d2 d3)))
+        (bind ((val i64) (j1 i64))
+          (cond
+            ((and (fx< (fxor m01 m23) 64) (fx< (fx+ i 4) end) (fx= (byte s (fx+ i 4)) 58))
+             (values (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712) (fx+ i 5)))
+            ((and (fx= d2 64) (fx< m01 64)) (values (fx- (fx+ (fxshl d0 4) d1) 816) (fx+ i 3)))
+            ((and (fx= d3 64) (fx< (fxor m01 d2) 64)) (values (fx- (fx+ (fxshl d0 8) (fx+ (fxshl d1 4) d2)) 13104) (fx+ i 4)))
+            ((and (fx= d1 64) (fx< d0 64)) (values (fx- d0 48) (fx+ i 2)))
+            (t (values -1 0)))
+          (if (or (fx< val 0) (fx>= j1 end))
+            (values -1 0 0 0)
+            (let* ((n1 (fx+ n 1))
+                   (nw0 (cond ((fx= n 0) (fxshl val 16)) ((fx= n 1) (fxor w0 val)) (t w0)))
+                   (nw1 (cond ((fx= n 2) (fxshl val 16)) ((fx= n 3) (fxor w1 val)) (t w1))))
+              (cond
+                ((fx= (byte s j1) 58) (v6-gap4 s (fx+ j1 1) end n1 nw0 nw1))
+                ((fx< n1 4) (v6-pre4 s j1 end n1 nw0 nw1))
+                (t (v6-scan-loop s j1 end 4 (fxshr nw0 16) (fxor (fxshl (fxand nw0 65535) 32) nw1))))))))))
 
   ;; Parse IPv6 span s[lo..hi) (2 <= hi-lo <= 45) in registers with zero heap allocs; returns w0=-1 on error.
   (def- v6-parse-regs ((s str) (lo i64) (hi i64)) -> (values i64 i64 i64 i64)
@@ -469,13 +460,13 @@
 
   ;; Parse CIDR s[lo..hi) directly into reusable 10-slot !i64-vec buf (zero heap allocations):
   ;;   buf[0]=width (32/128, or -1 on error), buf[1..4]=raw w0..w3, buf[5]=prefix, buf[6..9]=masked nw0..nw3.
-  ;; Keeps all parsing in registers so buf is written once at the end in a single fused PTW/PWF store chain.
+  ;; Keeps all parsing in registers so buf is written once at the end in a single fused i64-vec-set chain.
   (def cidr-parse-span-into! ((buf !i64-vec) (s str) (lo i64) (hi i64)) -> !i64-vec
-    (let ((blen (len buf)))
+    (let ((blen (i64-vec-len buf)))
       (cond
-        ((fx< blen 10) (if (fx> blen 0) (put buf 0 -1) buf))
-        ((or (fx< lo 0) (fx> lo hi) (fx> hi (len s))) (put buf 0 -1))
-        ((let ((n (fx- hi lo))) (or (fx< n 4) (fx> n 49))) (put buf 0 -1))
+        ((fx< blen 10) (if (fx> blen 0) (i64-vec-set buf 0 -1) buf))
+        ((or (fx< lo 0) (fx> lo hi) (fx> hi (len s))) (i64-vec-set buf 0 -1))
+        ((let ((n (fx- hi lo))) (or (fx< n 4) (fx> n 49))) (i64-vec-set buf 0 -1))
         (t (let* ((n (fx- hi lo))
                   (tail (bytes-u32-at s (fx- hi 4)))
                   (b1 (fxand (fxshr tail 8) 255))
@@ -490,56 +481,60 @@
                  ((fx= b2 47)
                   (let ((d (fx- b3 48)))
                     (if (fx<= (fxand d 255) 9) (values (fx- hi 2) d) (values -1 -1))))
-                 ((and (fx>= n 6) (fx= (fxand tail 255) 47))
+                 ((and (fx>= n 6) (fx= (fxand tail 65535) 12591))
                   (let ((d1 (fx- b2 48)) (d2 (fx- b3 48)))
-                    (if (and (fx= b1 49) (fx<= (fxand d1 255) 2) (fx<= (fxand d2 255) 9))
+                    (if (and (fx<= (fxand d1 255) 2) (fx<= (fxand d2 255) 9))
                       (let ((v (fx+ 100 (fx+ (fx* d1 10) d2))))
                         (if (fx<= v 128) (values (fx- hi 4) v) (values -1 -1)))
                       (values -1 -1))))
                  (t (values -1 -1)))
-               (if (fx< p 0) (put buf 0 -1)
+               (if (fx< p 0) (i64-vec-set buf 0 -1)
                  (let ((an (fx- slash lo)))
-                   (if (or (fx< an 2) (fx> an 45))
-                     (put buf 0 -1)
-                     (let* ((fw (if (fx>= an 4) (bytes-u32-at s lo) 0))
-                            (c4-col (and (fx> an 4) (fx= (byte s (fx+ lo 4)) 58)))
-                            (is-v6
+                 (if (or (fx< an 2) (fx> an 45))
+                   (i64-vec-set buf 0 -1)
+                   (let* ((fw (if (fx>= an 4) (bytes-u32-at s lo) 0))
+                          (c4-col (and (fx> an 4) (fx= (byte s (fx+ lo 4)) 58)))
+                          (is-v6
+                            (cond
+                              (c4-col t)
+                              ((fx>= an 4)
+                               (let ((ec--x (fxxor fw 976894522)))
+                                 (not (fx= (fxand (fxand (fx- ec--x 16843009) (fxxor ec--x 2155905152)) 2155905152) 0))))
+                              (t (or (fx= (byte s lo) 58)
+                                     (fx= (byte s (fx+ lo 1)) 58)
+                                     (and (fx> an 2) (fx= (byte s (fx+ lo 2)) 58)))))))
+                     (cond
+                       (is-v6
+                        (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64))
+                          (if (and c4-col (fx> an 5))
+                            (let* ((lut (v6-lut-str!))
+                                   (d0 (byte lut (fxand fw 255))) (d1 (byte lut (fxand (fxshr fw 8) 255)))
+                                   (d2 (byte lut (fxand (fxshr fw 16) 255))) (d3 (byte lut (fxshr fw 24))))
+                              (if (fx< (fxor (fxor d0 d1) (fxor d2 d3)) 64)
+                                (let ((h0 (fxshl (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712) 16)))
+                                  (if (fx= (byte s (fx+ lo 5)) 58)
+                                    (v6-gap4 s (fx+ lo 6) slash 1 h0 0)
+                                    (v6-pre4 s (fx+ lo 5) slash 1 h0 0)))
+                                (v6-parse-regs s lo slash)))
+                            (v6-parse-regs s lo slash))
+                          (if (fx< w0 0) (i64-vec-set buf 0 -1)
+                            (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
                               (cond
-                                (c4-col t)
-                                ((fx>= an 4)
-                                 (let ((ec--x (fxxor fw 976894522)))
-                                   (not (fx= (fxand (fxand (fx- ec--x 16843009) (fxxor ec--x 2155905152)) 2155905152) 0))))
-                                (t (or (fx= (byte s lo) 58)
-                                       (fx= (byte s (fx+ lo 1)) 58)
-                                       (and (fx> an 2) (fx= (byte s (fx+ lo 2)) 58)))))))
-                       (cond
-                         (is-v6
-                          (bind ((w0 i64) (w1 i64) (w2 i64) (w3 i64))
-                            (if (and c4-col (fx> an 5))
-                              (let* ((lut (v6-lut-str!))
-                                     (d0 (byte lut (fxand fw 255))) (d1 (byte lut (fxand (fxshr fw 8) 255)))
-                                     (d2 (byte lut (fxand (fxshr fw 16) 255))) (d3 (byte lut (fxshr fw 24))))
-                                (if (fx< (fxor (fxor d0 d1) (fxor d2 d3)) 64)
-                                  (let ((h0 (fxshl (fx- (fx+ (fxshl d0 12) (fx+ (fxshl d1 8) (fx+ (fxshl d2 4) d3))) 209712) 16)))
-                                    (if (fx= (byte s (fx+ lo 5)) 58)
-                                      (v6-gap4 s (fx+ lo 6) slash 1 h0 0)
-                                      (v6-pre4 s (fx+ lo 5) slash 1 h0 0)))
-                                  (v6-parse-regs s lo slash)))
-                              (v6-parse-regs s lo slash))
-                            (if (fx< w0 0) (put buf 0 -1)
-                              (bind ((nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64))
-                                (cond
-                                  ((fx<= p 32) (values (if (fx= p 0) 0 (mask32! w0 p)) 0 0 0))
-                                  ((fx<= p 64) (values w0 (mask32! w1 (fx- p 32)) 0 0))
-                                  ((fx<= p 96) (values w0 w1 (mask32! w2 (fx- p 64)) 0))
-                                  (t (values w0 w1 w2 (if (fx< p 128) (mask32! w3 (fx- p 96)) w3))))
-                                (put (put (put (put (put (put (put (put (put (put buf 9 nw3) 8 nw2) 7 nw1) 6 nw0) 5 p) 4 w3) 3 w2) 2 w1) 1 w0) 0 128)))))
-                         ((and (fx<= p 32) (fx>= an 7) (fx<= an 15))
-                          (let ((word (v4-word-w0 s lo slash fw)))
-                            (if (fx< word 0) (put buf 0 -1)
-                              (let ((nw0 (if (fx= p 0) 0 (mask32! word p))))
-                                (put (put (put (put (put (put (put (put (put (put buf 9 0) 8 0) 7 0) 6 nw0) 5 p) 4 0) 3 0) 2 0) 1 word) 0 32)))))
-                         (t (put buf 0 -1)))))))))))))
+                                ((fx<= p 32) (values (if (fx= p 0) 0 (mask32! w0 p)) 0 0 0))
+                                ((fx<= p 64) (values w0 (mask32! w1 (fx- p 32)) 0 0))
+                                ((fx<= p 96) (values w0 w1 (mask32! w2 (fx- p 64)) 0))
+                                (t (values w0 w1 w2 (if (fx< p 128) (mask32! w3 (fx- p 96)) w3))))
+                              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                                  buf 9 nw3) 8 nw2) 7 nw1) 6 nw0) 5 p) 4 w3) 3 w2) 2 w1) 1 w0) 0 128)))))
+                       ((and (fx<= p 32) (fx>= an 7) (fx<= an 15))
+                        (let ((word (v4-word-w0 s lo slash fw)))
+                          (if (fx< word 0) (i64-vec-set buf 0 -1)
+                            (let ((nw0 (if (fx= p 0) 0 (mask32! word p))))
+                              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                                  buf 9 0) 8 0) 7 0) 6 nw0) 5 p) 4 0) 3 0) 2 0) 1 word) 0 32)))))
+                       (t (i64-vec-set buf 0 -1)))))))))))))
 
   ;; Zero-alloc CIDR overlap check between raw masked network (width, nw0..nw3, p) and a Cidr probe b.
   (def cidr-overlaps-raw? ((width i64) (nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64) (p i64) (b Cidr)) -> bool
@@ -1201,11 +1196,11 @@
         (let ((lo (i32-vec-ref tab (fx+ off 2))))
           (cond
             ((fx< lo 0)
-             (let ((e (i32-vec-ref disp (fx+ (fx- -1 lo) (fxand (fxshr w0 (fx- sh 8)) 255)))))
-               (if (fx>= e 0) (fx- e 1) (flat-v4-dir tab disp (fx- -1 e) w0))))
+             (let ((e (i32-vec-ref disp (fx+ (fxxor lo -1) (fxand (fxshr w0 (fx- sh 8)) 255)))))
+               (if (fx>= e 0) (fx- e 1) (flat-v4-dir tab disp (fxxor e -1) w0))))
             ((fx= sh 0) (fx- (i32-vec-ref tab (fx+ off 5)) 1))
             (t
-             (let ((nxt (if (fx= (fxand (fxshr w0 (fx- sh 1)) 1) 1) (i32-vec-ref tab (fx+ off 3)) lo)))
+             (let ((nxt (if (fx= (fxand (fxshr w0 (fx- sh 1)) 1) 0) lo (i32-vec-ref tab (fx+ off 3)))))
                (if (fx= nxt 2147483647) (fx- (i32-vec-ref tab (fx+ off 5)) 1) (flat-v4-dir tab disp nxt w0)))))))))
 
   ;; Indirect-route IPv4 multi-bit Patricia LPM loop for payloads outside [-1..2147483646].
@@ -1217,18 +1212,17 @@
         (let ((lo (i32-vec-ref tab (fx+ off 2))))
           (cond
             ((fx< lo 0)
-             (let ((e (i32-vec-ref disp (fx+ (fx- -1 lo) (fxand (fxshr w0 (fx- sh 8)) 255)))))
-               (if (fx>= e 0) (i64-vec-ref routes e) (flat-v4-loop tab disp routes (fx- -1 e) w0))))
+             (let ((e (i32-vec-ref disp (fx+ (fxxor lo -1) (fxand (fxshr w0 (fx- sh 8)) 255)))))
+               (if (fx>= e 0) (i64-vec-ref routes e) (flat-v4-loop tab disp routes (fxxor e -1) w0))))
             ((fx= sh 0) (i64-vec-ref routes (i32-vec-ref tab (fx+ off 5))))
             (t
-             (let ((nxt (if (fx= (fxand (fxshr w0 (fx- sh 1)) 1) 1) (i32-vec-ref tab (fx+ off 3)) lo)))
+             (let ((nxt (if (fx= (fxand (fxshr w0 (fx- sh 1)) 1) 0) lo (i32-vec-ref tab (fx+ off 3)))))
                (if (fx= nxt 2147483647) (i64-vec-ref routes (i32-vec-ref tab (fx+ off 5)))
                  (flat-v4-loop tab disp routes nxt w0)))))))))
 
-  ;; Direct-route 6-register IPv6 multi-bit Patricia LPM loop (stored as v+1; zero stack args, zero routes vector, zero rt_b_i64_vec_ref!).
-  (def- flat-v6-dir ((f LpmFlat) (off i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
-    (let* ((tab (lpmflat-v6 f))
-           (p (i32-vec-ref tab (fx+ off 4)))
+  ;; Direct-route zero-BCE IPv6 multi-bit Patricia LPM loop (tab & disp loop-invariant -> zero per-field BCEs & zero ow0 shift!).
+  (def- flat-v6-dir ((tab i32-vec) (disp i32-vec) (off i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
+    (let* ((p (i32-vec-ref tab (fx+ off 4)))
            (t0 (i32-vec-ref tab off))
            (ok (cond
                  ((fx<= p 32)
@@ -1250,13 +1244,13 @@
           (cond
             ((fx< lo 0)
              (let* ((wd (cond ((fx< p 32) w0) ((fx< p 64) w1) ((fx< p 96) w2) (t w3)))
-                    (e (i32-vec-ref (lpmflat-d6 f) (fx+ (fx- -1 lo) (fxand (fxshr wd (fx- 24 (fxand p 31))) 255)))))
-               (if (fx>= e 0) (fx- e 1) (flat-v6-dir f (fx- -1 e) w0 w1 w2 w3))))
+                    (e (i32-vec-ref disp (fx+ (fxxor lo -1) (fxand (fxshr wd (fx- 24 (fxand p 31))) 255)))))
+               (if (fx>= e 0) (fx- e 1) (flat-v6-dir tab disp (fxxor e -1) w0 w1 w2 w3))))
             ((fx= p 128) (fx- (i32-vec-ref tab (fx+ off 8)) 1))
             (t (let* ((wd (cond ((fx< p 32) w0) ((fx< p 64) w1) ((fx< p 96) w2) (t w3)))
-                      (nxt (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 1) (i32-vec-ref tab (fx+ off 6)) lo)))
+                      (nxt (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 0) lo (i32-vec-ref tab (fx+ off 6)))))
                  (if (fx= nxt 2147483647) (fx- (i32-vec-ref tab (fx+ off 8)) 1)
-                   (flat-v6-dir f nxt w0 w1 w2 w3)))))))))
+                   (flat-v6-dir tab disp nxt w0 w1 w2 w3)))))))))
 
   ;; Indirect-route 6-register IPv6 multi-bit Patricia LPM loop for payloads outside [-1..2147483646].
   (def- flat-v6-loop ((f LpmFlat) (off i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
@@ -1282,11 +1276,11 @@
           (cond
             ((fx< lo 0)
              (let* ((wd (cond ((fx< p 32) w0) ((fx< p 64) w1) ((fx< p 96) w2) (t w3)))
-                    (e (i32-vec-ref (lpmflat-d6 f) (fx+ (fx- -1 lo) (fxand (fxshr wd (fx- 24 (fxand p 31))) 255)))))
-               (if (fx>= e 0) (i64-vec-ref (lpmflat-r6 f) e) (flat-v6-loop f (fx- -1 e) w0 w1 w2 w3))))
+                    (e (i32-vec-ref (lpmflat-d6 f) (fx+ (fxxor lo -1) (fxand (fxshr wd (fx- 24 (fxand p 31))) 255)))))
+               (if (fx>= e 0) (i64-vec-ref (lpmflat-r6 f) e) (flat-v6-loop f (fxxor e -1) w0 w1 w2 w3))))
             ((fx= p 128) (i64-vec-ref (lpmflat-r6 f) (i32-vec-ref tab (fx+ off 8))))
             (t (let* ((wd (cond ((fx< p 32) w0) ((fx< p 64) w1) ((fx< p 96) w2) (t w3)))
-                      (nxt (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 1) (i32-vec-ref tab (fx+ off 6)) lo)))
+                      (nxt (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 0) lo (i32-vec-ref tab (fx+ off 6)))))
                  (if (fx= nxt 2147483647) (i64-vec-ref (lpmflat-r6 f) (i32-vec-ref tab (fx+ off 8)))
                    (flat-v6-loop f nxt w0 w1 w2 w3)))))))))
 
@@ -1302,7 +1296,7 @@
     (let ((u0 (fxand w0 4294967295)) (u1 (fxand w1 4294967295))
           (u2 (fxand w2 4294967295)) (u3 (fxand w3 4294967295)))
       (if (fx= (i64-vec-len (lpmflat-r6 f)) 0)
-        (flat-v6-dir f 0 u0 u1 u2 u3)
+        (flat-v6-dir (lpmflat-v6 f) (lpmflat-d6 f) 0 u0 u1 u2 u3)
         (flat-v6-loop f 0 u0 u1 u2 u3))))
 
   ;; Longest-prefix match with at most one visit per bit; None on a miss, Some even for nil (zero alloc on hits).
