@@ -737,17 +737,21 @@
         (col-dict-str (at (colchunk-scols ch) c) hm mv 0 n 0 mul (map) nil (i32-vec-make n 0)))))
 
   ;; Dictionary-encodes small right-table i64 column + filter mask into dense i32 codes (-1 if filtered, id<<sh).
-  (def- col-dict-i64 ((iv i64-vec) (hm bool) (mv u8-vec) (i i64) (n i64) (nd i64) (sh i64) (imap (map i64 i64))
-                      (keys (list i64)) (codes !i32-vec)) -> (values i64 i64-vec i32-vec)
+  ;; Uses a 256-slot L1 direct LUT for [0..255] (zero HAMT hashing on small integer keys like tier 1..5!), imap fallback otherwise.
+  (def- col-dict-i64 ((iv i64-vec) (hm bool) (mv u8-vec) (i i64) (n i64) (nd i64) (sh i64) (lut !i32-vec)
+                      (imap (map i64 i64)) (keys (list i64)) (codes !i32-vec)) -> (values i64 i64-vec i32-vec)
     (cond
       ((fx>= i n) (values nd (i64-vec-from-list (reverse keys)) codes))
-      ((and hm (fx= (u8-vec-ref mv i) 0)) (col-dict-i64 iv hm mv (fx+ i 1) n nd sh imap keys (i32-vec-set codes i -1)))
-      (t (let* ((x (i64-vec-ref iv i)) (id (get-or imap x -1)))
+      ((and hm (fx= (u8-vec-ref mv i) 0)) (col-dict-i64 iv hm mv (fx+ i 1) n nd sh lut imap keys (i32-vec-set codes i -1)))
+      (t (let* ((x (fx+ (i64-vec-ref iv i) 0)) (small (and (fx>= x 0) (fx< x 256)))
+                (id (if small (i32-vec-ref lut x) (get-or imap x -1))))
            (cond
-             ((fx>= id 0) (col-dict-i64 iv hm mv (fx+ i 1) n nd sh imap keys (i32-vec-set codes i id)))
+             ((fx>= id 0) (col-dict-i64 iv hm mv (fx+ i 1) n nd sh lut imap keys (i32-vec-set codes i id)))
              ((fx>= nd 32) (values -1 (i64-vec-make 0 0) codes))
              (t (let ((v (fxshl nd sh)))
-                  (col-dict-i64 iv hm mv (fx+ i 1) n (fx+ nd 1) sh (put imap x v) (cons x keys) (i32-vec-set codes i v)))))))))
+                  (if small
+                    (col-dict-i64 iv hm mv (fx+ i 1) n (fx+ nd 1) sh (i32-vec-set lut x v) imap (cons x keys) (i32-vec-set codes i v))
+                    (col-dict-i64 iv hm mv (fx+ i 1) n (fx+ nd 1) sh lut (put imap x v) (cons x keys) (i32-vec-set codes i v))))))))))
 
   ;; Extracts single-column dict-eq predicate info from ColPred: (values ok col tgt-str w0-4b neg).
   (def- cp-str-eq-info ((cp ColPred)) -> (values bool i64 str i64 bool)
@@ -764,7 +768,11 @@
   ;; Loop-invariant right-join state bundled out of col-q3-ch-u (drops 17 params -> 12 params, zero stack spills!).
   (struct Q3Ctx (gc1 i32-vec) (n1 i64) (gc2 i32-vec) (n2 i64) (pv f64-vec) (kf f64))
 
-  ;; Unpacked 13-param 100%-BCE inner PTW leaf for Q3 2-join GROUP BY (bn = base<<10|n drops 14->13 params -> hoisted BCE!).
+  ;; Cold non-inlined first-hit rep initializer for Q3 (<=0.2% of rows; lowers GP pressure -> 0 LICM fallbacks!).
+  (def- col-q3-first ((acc !f64-vec) (b i64) (gi i64) (k1 i64) (k2 i64)) -> !f64-vec
+    (if (fx< b 0) (col-q3-first acc 0 gi k1 k2) (f64-vec-set (f64-vec-set (f64-vec-set acc (fx+ b 4) (f64 gi)) (fx+ b 5) (f64 k1)) (fx+ b 6) (f64 k2))))
+
+  ;; Unpacked 13-param 100%-__pwf inner PTW leaf for Q3 2-join GROUP BY (outlines cold cnt0==0 init!).
   (def- col-q3-lp ((dc u8-vec) (cmask i64) (l1v i64-vec) (l2v i64-vec) (qv i64-vec) (dv f64-vec)
                    (gc1 i32-vec) (gc2 i32-vec) (pv f64-vec) (kf f64) (bn i64) (i i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= i (fxand bn 1023)) acc
@@ -793,9 +801,7 @@
                                      ((a2 !f64-vec) (f64-vec-set a1 (fx+ b 1) (f64+ (f64-vec-ref a1 (fx+ b 1)) fq)))
                                      ((a3 !f64-vec) (f64-vec-set a2 (fx+ b 2) (f64+ (f64-vec-ref a2 (fx+ b 2)) net)))
                                      ((a4 !f64-vec) (f64-vec-set a3 (fx+ b 3) (f64+ (f64-vec-ref a3 (fx+ b 3)) gross)))
-                                     ((a5 !f64-vec) (if (f64= cnt0 0.0)
-                                                      (f64-vec-set (f64-vec-set (f64-vec-set a4 (fx+ b 4) (f64 (fx+ (fxshr bn 10) i))) (fx+ b 5) (f64 k1)) (fx+ b 6) (f64 k2))
-                                                      a4)))
+                                     ((a5 !f64-vec) (if (f64= cnt0 0.0) (col-q3-first a4 b (fx+ (fxshr bn 10) i) k1 k2) a4)))
                                 (col-q3-lp dc cmask l1v l2v qv dv gc1 gc2 pv kf bn (fx+ i 1) a5))))))))))))))))
 
   ;; Entry wrapper unpacking Q3Ctx once per 512-row chunk into zero-neg-branch col-q3-lp.
@@ -874,23 +880,27 @@
   (def- cb-all-same-dict? ((chs (pvec ColChunk)) (ci i64) (nch i64) (sl i64) (dt0 (vec str))) -> bool
     (cond ((fx>= ci nch) t) ((eq (at (colchunk-dicts (pvec-ref chs ci)) sl) dt0) (cb-all-same-dict? chs (fx+ ci 1) nch sl dt0)) (t nil)))
 
-  ;; 8-param 100%-PWF/BCE unmasked Q4 dict leaf using exact f64 acc (0 imul $8; jo on cnt/sum; exact up to 2^53!).
-  (def- col-q4-ch-d0 ((l1v i64-vec) (dc u8-vec) (qv i64-vec) (gc1 i32-vec) (n1 i64) (bn i64) (i i64) (acc !f64-vec)) -> !f64-vec
+  ;; Cold non-inlined first-hit rep initializer for Q4 (<=0.1% of rows; lowers GP pressure -> 0 LICM fallbacks!).
+  (def- col-q4-first ((acc !f64-vec) (b i64) (gi i64) (k1 i64)) -> !f64-vec
+    (if (fx< b 0) (col-q4-first acc 0 gi k1) (f64-vec-set (f64-vec-set acc (fx+ b 2) (f64 gi)) (fx+ b 3) (f64 k1))))
+
+  ;; 7-param 100%-PWF unmasked Q4 dict leaf using exact f64 acc (i32-vec-len gc1 kills gc1 BCE & drops n1!).
+  (def- col-q4-ch-d0 ((l1v i64-vec) (dc u8-vec) (qv i64-vec) (gc1 i32-vec) (bn i64) (i i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= i (fxand bn 1023)) acc
       (let ((k1 (fx- (i64-vec-ref l1v i) 1)))
-        (if (or (fx< k1 0) (fx>= k1 n1))
-          (col-q4-ch-d0 l1v dc qv gc1 n1 bn (fx+ i 1) acc)
+        (if (or (fx< k1 0) (fx>= k1 (i32-vec-len gc1)))
+          (col-q4-ch-d0 l1v dc qv gc1 bn (fx+ i 1) acc)
           (let ((c1s (i32-vec-ref gc1 k1)))
             (if (fx< c1s 0)
-              (col-q4-ch-d0 l1v dc qv gc1 n1 bn (fx+ i 1) acc)
+              (col-q4-ch-d0 l1v dc qv gc1 bn (fx+ i 1) acc)
               (let ((q (i64-vec-ref qv i)))
                 (if (not (fx= (fxshr (fx+ q 1073741824) 31) 0))
                   (f64-vec-set acc (fx- (f64-vec-len acc) 1) 1.0)
                   (let* ((b (fxshl (fx+ c1s (u8-vec-ref dc i)) 2))
                          (cnt0 (f64-vec-ref acc b)) (sum0 (f64-vec-ref acc (fx+ b 1)))
                          ((a1 !f64-vec) (f64-vec-set (f64-vec-set acc b (f64+ cnt0 1.0)) (fx+ b 1) (f64+ sum0 (f64 q))))
-                         ((a2 !f64-vec) (if (f64= cnt0 0.0) (f64-vec-set (f64-vec-set a1 (fx+ b 2) (f64 (fx+ (fxshr bn 10) i))) (fx+ b 3) (f64 k1)) a1)))
-                    (col-q4-ch-d0 l1v dc qv gc1 n1 bn (fx+ i 1) a2))))))))))
+                         ((a2 !f64-vec) (if (f64= cnt0 0.0) (col-q4-first a1 b (fx+ (fxshr bn 10) i) k1) a1)))
+                    (col-q4-ch-d0 l1v dc qv gc1 bn (fx+ i 1) a2))))))))))
 
   ;; 10-param 100%-PWF masked Q4 dict leaf (for WHERE or tombstoned tables).
   (def- col-q4-ch-dm ((msk u8-vec) (l1v i64-vec) (dc u8-vec) (qv i64-vec) (gc1 i32-vec) (n1 i64) (base i64) (i i64) (n i64) (acc !f64-vec)) -> !f64-vec
@@ -920,7 +930,7 @@
     (if (fx>= ci nch) acc
       (let* ((ch (pvec-ref chs ci)) (n (colchunk-nlen ch)) (ic (colchunk-icols ch)) (dc (at (colchunk-dcols ch) sl)))
         (if (and (not hp) (null dels))
-          (let (((a1 !f64-vec) (col-q4-ch-d0 (at ic lk1) dc (at ic ql) gc1 n1 (fxor (fxshl (fxshl ci 9) 10) n) 0 acc)))
+          (let (((a1 !f64-vec) (col-q4-ch-d0 (at ic lk1) dc (at ic ql) gc1 (fxor (fxshl (fxshl ci 9) 10) n) 0 acc)))
             (if (not (f64= (f64-vec-ref a1 (fx- (f64-vec-len a1) 1)) 0.0)) a1
               (col-q4-chs-d chs (fx+ ci 1) nch hp cp dels lk1 sl ql gc1 n1 a1)))
           (let* ((m1 (col-eval-mask-ch-d hp cp ch dels ci n (u8-vec-make 512 (if (or hp (not (null dels))) 0 1))))
@@ -1190,7 +1200,7 @@
                             (bind (c1t c1l c1k) (col-resolve-vc sp (colspecres-c1vc sr))
                               (if (and (fx= c1t 0) (fx= c1k 1))
                                 (let* ((ch1 (colspine-ch1 sp)) (n1 (colchunk-nlen ch1)))
-                                  (bind (d1 k1v gc1) (col-dict-i64 (at (colchunk-icols ch1) g0l) (colspine-has-m1 sp) (colspine-m1 sp) 0 n1 0 3 (map) nil (i32-vec-make n1 0))
+                                  (bind (d1 k1v gc1) (col-dict-i64 (at (colchunk-icols ch1) g0l) (colspine-has-m1 sp) (colspine-m1 sp) 0 n1 0 3 (i32-vec-make 256 -1) (map) nil (i32-vec-make n1 0))
                                     (if (or (fx<= d1 0) (fx> d1 32)) (values nil nil)
                                       (let* ((ng (fxshl d1 3)) (hp (colspine-has-p0 sp))
                                              (sd0 (at (colchunk-dicts (pvec-ref chs 0)) g1l)) (nd0 (vec-len sd0))
@@ -1395,7 +1405,7 @@
            (let ((k2 (fx- (i64-vec-ref l2v i) 1)))
              (if (or (fx< k2 0) (fx>= k2 n2))
                (ctf-q2-lp-d dc cmask l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n)
-               (let ((raw (f64* (f64* (f64-vec-ref pv k2) (f64 (i64-vec-ref qv i))) (f64- kf (f64-vec-ref dv i)))))
+               (let ((raw (f64* (f64* (f64-vec-ref pv k2) (f64 (fx+ (i64-vec-ref qv i) 0))) (f64- kf (f64-vec-ref dv i)))))
                  (cond
                    ((not (f64= (f64- raw raw) 0.0)) -2)
                    ((f64< raw thr) (ctf-q2-lp-d dc cmask l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n))
@@ -1415,7 +1425,7 @@
            (let ((k2 (fx- (i64-vec-ref l2v i) 1)) (n2 (fxand (fxshr hmn 24) 16777215)))
              (if (or (fx< k2 0) (fx>= k2 n2) (and (fx= (fxshr hmn 49) 1) (fx= (u8-vec-ref m2 k2) 0)))
                (ctf-q2-lp dc flg l1v l2v qv dv m1 m2 pv kf thr hmn (fx+ i 1) n)
-               (let ((raw (f64* (f64* (f64-vec-ref pv k2) (f64 (i64-vec-ref qv i))) (f64- kf (f64-vec-ref dv i)))))
+               (let ((raw (f64* (f64* (f64-vec-ref pv k2) (f64 (fx+ (i64-vec-ref qv i) 0))) (f64- kf (f64-vec-ref dv i)))))
                  (cond
                    ((not (f64= (f64- raw raw) 0.0)) -2)
                    ((and (fx= (fxshr flg 12) 1) (if (fx= (fxand (fxshr flg 11) 1) 1) (f64< raw thr) (f64> raw thr)))
