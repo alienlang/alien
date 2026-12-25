@@ -67,10 +67,10 @@
         (dot-even-lp w a (fx+ wb 68) (fx+ ab 72) (fx- rem 2) (f32-round (f64+ acc0 t0)) (f32-round (f64+ acc1 t1))))
       (f64->f32-bits (f64+ acc0 acc1))))
 
-  ;; Peel block 0 for odd rows. Keep the initial addition for signed zero and put block 1's lane first.
+  ;; Peel block 0 for odd rows; start j at (1 - (nb & 1)) = 0 to call block-isum-loop without duplicating SIMD.
   (def- dot-bits ((w u8-vec) (wb i64) (a u8-vec) (nb i64)) -> i64
     (if (and (fx> nb 0) (fx= (fxand nb 1) 1))
-      (let* ((isum (block-isum-loop w (fx+ wb 2) a 4 0 0))
+      (let* ((isum (block-isum-loop w (fx+ wb 2) a 4 (fx- 1 (fxand nb 1)) 0))
              (dw (q8-0-f16-widen (u8-vec-u16-at w wb))) (da (q8-0-f16-widen (u8-vec-u16-at a 0)))
              (t0 (f32-round (f64* (f64 isum) (f64* dw da)))))
         (dot-even-lp w a (fx+ wb 34) 36 (fx- nb 1) 0.0 (f32-round (f64+ 0.0 t0))))
