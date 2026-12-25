@@ -231,13 +231,6 @@
   ;; Safe maximum input length for deflate encoders (64 MiB - 24 KiB) so worst-case framing fits in 64 MiB.
   (def- max-deflate-input-bytes () -> i64 67084288)
 
-  ;; Returns t iff es contains strictly more than lim elements (bounds check without allocating).
-  (def- list-exceeds? ((es (list ArchiveEntry)) (lim i64)) -> bool
-    (cond
-      ((null es) nil)
-      ((fx<= lim 0) t)
-      (t (list-exceeds? (cdr es) (fx- lim 1)))))
-
   ;; Scans s[i .. lim] for the 4-byte ZIP EOCD signature PK\x05\x06 (0x06054b50), NUL-safe.
   (def- contains-eocd-sig-loop ((s str) (i i64) (lim i64)) -> bool
     (if (fx> i lim)
@@ -1477,37 +1470,33 @@
           (fx+ (fx+ (fx* days 86400) (fx* hr 3600)) (fx+ (fx* mn 60) sc))))))
 
   ;; Appends a 9-byte Info-ZIP Extended Timestamp (0x5455) extra field onto sb when has-ut is true.
-  ;; Note: pre-1970 negative timestamps round-trip cleanly here per Info-ZIP signed time_t.
   (def- zip-push-ut! ((sb !strbuf) (has-ut bool) (mtime i64)) -> !strbuf
-    (if has-ut
-      (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u16! sb 21589) 5) 1) mtime)
-      sb))
+    (if has-ut (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! sb 349269) 1) mtime) sb))
 
-  ;; Appends a PKZIP Local File Header (30 + nlen + elen bytes) directly onto sb without intermediate strings.
+  ;; Appends a PKZIP Local File Header (30 + nlen + elen bytes) directly onto sb with u64-packed fields.
   (def- zip-push-lfh! ((sb !strbuf) (flags i64) (method i64) (dos i64) (crc i64) (clen i64) (ulen i64)
                        (wire-name str) (has-ut bool) (mtime i64)) -> !strbuf
-    (let* ((nlen (len wire-name))
-           (elen (if has-ut 9 0))
-           ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb 67324752) 20) flags) method))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 dos) crc) clen) ulen))
-           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-u16! (strbuf-push-u16! s2 nlen) elen) wire-name)))
-      (zip-push-ut! s3 has-ut mtime)))
+    (let* ((elen (if has-ut 9 0))
+           ((s1 !strbuf) (strbuf-push-u64! sb (u64-or 67324752 (u64-shl (fxor 20 (fxshl flags 16)) 32))))
+           ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u16! s1 method) dos) (u64-or crc (u64-shl clen 32))))
+           ((s3 !strbuf) (strbuf-push-u64! s2 (u64-or ulen (u64-shl (fxor (len wire-name) (fxshl elen 16)) 32)))))
+      (zip-push-ut! (strbuf-push-str! s3 wire-name) has-ut mtime)))
 
-  ;; Appends a PKZIP Central Directory Header (46 + nlen + elen bytes) directly onto sb without intermediate strings.
+  ;; Appends a PKZIP Central Directory Header (46 + nlen + elen bytes) directly onto sb with u64-packed fields.
   (def- zip-push-cdh! ((sb !strbuf) (flags i64) (method i64) (dos i64) (crc i64) (clen i64) (ulen i64)
                        (ext-attr i64) (off i64) (wire-name str) (has-ut bool) (mtime i64)) -> !strbuf
-    (let* ((nlen (len wire-name))
-           (elen (if has-ut 9 0))
-           ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb 33639248) 788) 20) flags))
-           ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! s1 method) dos) crc) clen))
-           ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s2 ulen) nlen) elen) 0))
-           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 0) ext-attr) off)))
-      (zip-push-ut! (strbuf-push-str! s4 wire-name) has-ut mtime)))
+    (let* ((elen (if has-ut 9 0))
+           ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb (u64-or 33639248 (u64-shl 1311508 32)))
+                                           (u64-or (fxor flags (fxshl method 16)) (u64-shl dos 32))))
+           ((s2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s1 (u64-or crc (u64-shl clen 32)))
+                                           (u64-or ulen (u64-shl (fxor (len wire-name) (fxshl elen 16)) 32))))
+           ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u16! s2 0) 0) (u64-or ext-attr (u64-shl off 32)))))
+      (zip-push-ut! (strbuf-push-str! s3 wire-name) has-ut mtime)))
 
   ;; Appends a PKZIP End of Central Directory record (22 + len(comment) bytes) directly onto sb.
   (def- zip-push-eocd! ((sb !strbuf) (cnt i64) (cd-sz i64) (off i64) (comment str)) -> !strbuf
-    (let* (((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! sb 101010256) 0) cnt) cnt))
-           ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! s1 cd-sz) off) (len comment))))
+    (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u64! sb 101010256) (fxor cnt (fxshl cnt 16))))
+           ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u64! s1 (u64-or cd-sz (u64-shl off 32))) (len comment))))
       (if (fx= (len comment) 0) s2 (strbuf-push-str! s2 comment))))
 
   ;; Validates ZIP extra field TLV structure (tolerating 1-3 byte zipalign zero padding), rejecting OOB records, ZIP64 (0x0001),
@@ -1636,8 +1625,6 @@
          (res/Err "archive: zip comment exceeds 65535 bytes"))
         ((contains-eocd-sig? cmt)
          (res/Err "archive: zip comment contains EOCD signature"))
-        ((list-exceeds? entries 65534)
-         (res/Err "archive: zip entry count exceeds 65534"))
         (t
          (let ((eocd-sz (fx+ 22 (len cmt))))
            (bind-ok ((pre (zip-precheck entries m 0 eocd-sz eocd-sz eocd-sz nil)))
@@ -1771,27 +1758,30 @@
                        (and is-dos (fx= u-ftype 16384) (not dos-dir)))
                    (res/Err "archive: zip conflicting file and directory attributes"))
                   (t
-                   (bind-ok ((_ex-ok (if (fx= elen 0) (res/Ok t) (validate-zip-extra raw estart cstart raw-name)))
-                             (canon (validate-entry-path raw-name kind)))
-                     (cond
-                       ((and is-dir (not (fx= uncomp 0)))
-                        (res/Err "archive: directory entry must have empty payload"))
-                       ((and rej-dup (has seen canon))
-                        (res/Err (cat "archive: duplicate path: " canon)))
-                       (t
-                        (let* ((perm (fxand u-mode 4095))
-                               (mode
-                                 (cond
-                                   ((and is-unix (or (fx> u-ftype 0) (fx> perm 0))) perm)
-                                   (is-dir 493)
-                                   (t 420)))
-                               (mtime (if (fx= elen 0)
-                                        (dos-to-unix dtime ddate)
-                                        (zip-resolve-mtime raw estart cstart dtime ddate)))
-                               (rec (make-zipcdrec raw-name canon kind mode mtime flags method crc comp uncomp loc-off))
-                               ((seen2 (!map str bool)) (if rej-dup (put seen canon t) seen)))
-                          (parse-zip-cd raw nxt cd-end (fx- rem 1) max-eb max-tb rej-dup
-                                        seen2 (fx+ decl-tot uncomp) (cons rec acc))))))))))))))))
+                   (let ((fast-ut (and (fx= elen 9) (fx= (bytes-u32-at raw estart) 349269) (fx= (byte raw (fx+ estart 4)) 1))))
+                     (bind-ok ((_ex-ok (if (or (fx= elen 0) fast-ut) (res/Ok t) (validate-zip-extra raw estart cstart raw-name)))
+                               (canon (validate-entry-path raw-name kind)))
+                       (cond
+                         ((and is-dir (not (fx= uncomp 0)))
+                          (res/Err "archive: directory entry must have empty payload"))
+                         ((and rej-dup (has seen canon))
+                          (res/Err (cat "archive: duplicate path: " canon)))
+                         (t
+                          (let* ((perm (fxand u-mode 4095))
+                                 (mode
+                                   (cond
+                                     ((and is-unix (or (fx> u-ftype 0) (fx> perm 0))) perm)
+                                     (is-dir 493)
+                                     (t 420)))
+                                 (mtime (cond
+                                          (fast-ut (let ((u (bytes-u32-at raw (fx+ estart 5))))
+                                                     (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+                                          ((fx= elen 0) (dos-to-unix dtime ddate))
+                                          (t (zip-resolve-mtime raw estart cstart dtime ddate))))
+                                 (rec (make-zipcdrec raw-name canon kind mode mtime flags method crc comp uncomp loc-off))
+                                 ((seen2 (!map str bool)) (if rej-dup (put seen canon t) seen)))
+                            (parse-zip-cd raw nxt cd-end (fx- rem 1) max-eb max-tb rej-dup
+                                          seen2 (fx+ decl-tot uncomp) (cons rec acc)))))))))))))))))
 
   ;; Matches a 16-byte (with 0x08074b50 signature) or 12-byte Data Descriptor at data-end against CD fields.
   (def- match-data-descriptor ((raw str) (data-end i64) (cd-off i64) (crc i64) (comp i64) (uncomp i64)) -> i64
@@ -1854,7 +1844,9 @@
                       (not (string-eq-at raw nstart (zipcdrec-raw-name cd))))
                   (res/Err "archive: zip local/central header filename mismatch"))
                  (t
-                  (bind-ok ((_ex-ok (if (fx= lh-elen 0) (res/Ok t) (validate-zip-extra raw estart dstart (zipcdrec-raw-name cd)))))
+                  (bind-ok ((_ex-ok (if (or (fx= lh-elen 0)
+                                            (and (fx= lh-elen 9) (fx= (bytes-u32-at raw estart) 349269)))
+                                      (res/Ok t) (validate-zip-extra raw estart dstart (zipcdrec-raw-name cd)))))
                     (cond
                       (has-dd
                        (let ((dd-sz (match-data-descriptor raw dend cd-off

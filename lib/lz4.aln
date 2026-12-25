@@ -68,17 +68,13 @@
                ((nb !u8-vec) (u8-vec-make (fx+ (if (fx> nc2 cap) cap nc2) 384) 0)))
           (if (fx= o 0) nb (u8-vec-copy nb 0 dst 0 o))))))
 
-  ;; Compact zero-alloc token-header sampler walking up to 32 KiB compressed or 128 KiB output to predict decompressed size.
-  (def- est-lz4-walk ((s str) (p i64) (lim i64) (end i64) (out i64)) -> (values i64 i64)
-    (if (or (fx>= p lim) (fx>= out 131072))
+  ;; Compact zero-alloc token-header sampler walking up to 32 KiB compressed or ocap output to predict decompressed size.
+  (def- est-lz4-walk ((s str) (p i64) (lim i64) (end i64) (out i64) (ocap i64)) -> (values i64 i64)
+    (if (or (fx>= p lim) (fx>= out ocap))
       (values p out)
-      (let* ((tok (byte s p))
-             (hi (fxshr tok 4))
-             (lo (fxand tok 15))
-             (q (fx+ p 1))
+      (let* ((tok (byte s p)) (hi (fxshr tok 4)) (lo (fxand tok 15)) (q (fx+ p 1))
              (lits (cond ((fx< hi 15) hi) ((fx< q end) (fx+ 15 (byte s q))) (t -1)))
-             (q1 (if (fx< hi 15) q (fx+ q 1)))
-             (r (fx+ q1 lits)))
+             (r (fx+ (if (fx< hi 15) q (fx+ q 1)) lits)))
         (cond
           ((or (fx< lits 0) (and (fx= hi 15) (fx= lits 270)) (fx> r end)) (values p out))
           ((fx>= (fx+ r 2) end) (values end (fx+ out lits)))
@@ -88,21 +84,35 @@
                   (np (if (fx< lo 15) m0 (fx+ m0 1))))
              (if (or (fx< ml 0) (and (fx= lo 15) (fx= ml 270)) (fx> np end))
                (values p out)
-               (est-lz4-walk s np lim end (fx+ out (fx+ lits (fx+ 4 ml)))))))))))
+               (est-lz4-walk s np lim end (fx+ out (fx+ lits (fx+ 4 ml))) ocap))))))))
 
-  ;; Estimates initial logical output buffer size from sampled <= 32 KiB / 128 KiB ratio to eliminate reallocs and over-zeroing.
-  (def- est-lz4-init ((s str) (start i64) (end i64) (tot-in i64) (cap i64)) -> i64
-    (let ((sn (fx- end start)))
+  ;; O(1)-capped (<= 16 blocks) LZ4 block-header scan returning (nblks << 32) | last-sz, or 0 on uncompressed/tiny-inner/invalid/large frame.
+  (def- scan-blk-hdrs ((s str) (p i64) (chk i64) (max i64) (sn i64) (cnt i64) (last-sz i64)) -> i64
+    (if (or (fx> cnt 16) (fx> (fx+ p 4) (len s))) 0
+      (let ((w (bytes-u32-at s p)))
+        (cond ((fx= w 0) (fxor (fxshl cnt 32) last-sz))
+              ((or (fx>= w 2147483648) (fx> w max) (fx< (fx* last-sz 4) sn)) 0)
+              (t (let ((nx (fx+ (fx+ p 4) (fx+ w chk))))
+                   (if (fx> nx (len s)) 0 (scan-blk-hdrs s nx chk max sn (fx+ cnt 1) w))))))))
+
+  ;; Estimates initial logical output buffer size from multi-block header scan or <= 32 KiB / 128 KiB ratio to eliminate reallocs/over-zeroing.
+  (def- est-lz4-init ((s str) (p i64) (start i64) (end i64) (chk i64) (max i64) (multi bool) (cap i64)) -> i64
+    (let* ((sn (fx- end start)) (bs (if (and multi (fx> sn 256)) (scan-blk-hdrs s p chk max sn 0 sn) 0))
+           (nb (fxshr bs 32)) (lsz (fxand bs 4294967295))
+           (tot-in (if multi (b/min-size (fx- (len s) start) (fx* sn 4)) sn)))
       (if (fx<= tot-in 4096)
         (b/min-size cap (fx+ 64 (fx* tot-in 3)))
-        (bind ((p1 i64) (o1 i64)) (est-lz4-walk s start (b/min-size end (fx+ start 32768)) end 0)
+        (bind ((p1 i64) (o1 i64)) (est-lz4-walk s start (b/min-size end (fx+ start 32768)) end 0 (if (fx>= nb 2) 32768 131072))
           (let ((c1 (fx- p1 start)))
             (cond
+              ((and (fx>= nb 2) (fx> c1 64) (fx>= (fx* o1 sn) (fx* c1 (fx- max (fxshr max 2)))))
+               (b/min-size cap (b/min-size 12582400
+                                           (fx+ (fx+ (fx* (fx- nb 1) max) (b/min-size max (fx/ (fx* lsz max) sn))) 65536))))
               ((and (fx>= p1 end) (fx= tot-in sn)) (b/min-size cap (fx+ o1 64)))
               ((fx<= c1 64) (b/min-size cap (b/min-size 16777216 (fx+ 64 (fx* tot-in 3)))))
               (t (let* ((est (fx/ (fx* (b/min-size o1 16777216) (b/min-size tot-in 67108864)) c1))
                         (pad0 (if (or (fx>= o1 (fx* c1 3)) (fx<= (fxshl o1 1) (fx* c1 3)))
-                                (fx+ est (fx+ (fxshr est 4) 16384))
+                                (fx+ est (fx+ (fxshr est 5) (fx+ (fxshr est 6) 16384)))
                                 (fx+ est (fx+ (fxshr est 2) (fx+ (fxshr est 3) 16384)))))
                         (pad (if (and (fx<= est 12582400) (fx> pad0 12582400)) 12582400 pad0)))
                    (b/min-size cap (b/min-size 16777216 (if (fx< pad tot-in) tot-in pad)))))))))))
@@ -274,8 +284,7 @@
                          0))
                       ((and (fx= o 0) (fx> n 64))
                        (let ((multi (and (fx<= (fx+ next 4) (len s)) (not (fx= (bytes-u32-at s next) 0)))))
-                         (u8-vec-make (fx+ 384 (est-lz4-init s q r (if multi (b/min-size (fx- (len s) q) (fx* n 4)) n)
-                                                             (if multi (header-cap hd) bcap))) 0)))
+                         (u8-vec-make (fx+ 384 (est-lz4-init s p q r (if check 4 0) max multi (if multi (header-cap hd) bcap))) 0)))
                       (t dst)))
                   (state (if reserve (make-header flags max (header-declared hd) (header-cap hd) (header-message hd) nil) hd))
                   (fl (if (fx> (fxand flags 32) 0) o 0))
@@ -296,7 +305,7 @@
                                (if (fx= (fx+ q count) sn) (res/Ok (sub s q sn)) nil)))))
                   nil)))
       (if (not (null fast)) fast
-        (let* ((init (est-lz4-init s 0 sn sn cap))
+        (let* ((init (est-lz4-init s 0 0 sn 0 0 nil cap))
                ((res-buf !u8-vec) (decode-u8-block s 0 0 sn 0 0 cap cap -1 (u8-vec-make (fx+ init 384) 0)))
                (status (u8-vec-u32-at res-buf (fx- (u8-vec-len res-buf) 4))))
           (if (fx>= status 2147483648)
@@ -338,7 +347,8 @@
                            ((dm1 !u8-vec) (u8-vec-copy dm0 (fx+ pos 8) dm0 (fx+ src 8) 8))
                            ((dmatch !u8-vec) (if (fx<= low 12) dm1 (u8-vec-copy dm1 (fx+ pos 16) dm1 (fx+ src 16) 4))))
                       (decode-u8-fast s (fx+ p (fx+ lits 4)) end88 dmatch (fx+ o (fx+ lits (fx+ low 4))) buf-lim floor))))))
-            (let* ((r (fx+ p (fx+ hi 1))) (pos (fx+ o hi)) (dist (bytes-u16-at s r)) (src (fx- pos dist)))
+            (let* ((r (fx+ p (fx+ hi 1))) (pos (fx+ o hi)) (w32 (bytes-u32-at s r))
+                   (dist (fxand w32 65535)) (src (fx- pos dist)))
               (if (or (fx= dist 0) (fx< src floor) (fx> src buf-lim) (fx> pos buf-lim))
                 (exit-fast dst p o 0)
                 (let* (((dl0 !u8-vec) (u8-vec-set-u64 dst o (bytes-u64-at s q0)))
@@ -354,12 +364,11 @@
                                      ((dm1 !u8-vec) (u8-vec-copy dm0 (fx+ pos 8) dm0 (fx+ src 8) 8)))
                                 (if (fx<= low 12) dm1 (u8-vec-copy dm1 (fx+ pos 16) dm1 (fx+ src 16) 4))))
                              (t (copy-lz4-tiny dlit pos src dist)))))
-                      (decode-u8-fast s (fx+ p (fx+ hi 3)) end88 dmatch (fx+ o (fx+ hi (fx+ low 4))) buf-lim floor))
-                    (let* ((m (fx+ p (fx+ hi 3))) (extra (byte s m)) (mlen (fx+ 19 extra)) (on (fx+ o (fx+ hi mlen))))
+                      (decode-u8-fast s (fx+ p (fx+ hi 3)) end88 dmatch (fx+ pos (fx+ low 4)) buf-lim floor))
+                    (let* ((mlen (fx+ 19 (fxand (fxshr w32 16) 255))) (on (fx+ pos mlen)))
                       (if (or (fx> mlen 256) (fx> on buf-lim)
-                              (fx< dist 16)
-                              (and (fx< dist 32) (fx> mlen 32))
-                              (and (fx< dist 64) (fx> mlen 64)))
+                              (and (fx< dist 64)
+                                   (or (fx< dist 16) (fx> mlen 64) (and (fx< dist 32) (fx> mlen 32)))))
                         (exit-fast dlit p o 0)
                         (let (((dmatch !u8-vec)
                                (cond

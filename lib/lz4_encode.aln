@@ -258,20 +258,23 @@
         (scan-fast! s ip anchor 64 flim olim op buf)
         (exit-enc! buf ip anchor op 0))))
 
+  ;; Projects full-stream output capacity from current ratio to avoid doubling cascades without masking > 64 MiB errors.
+  (def- proj-need ((s str) (ip i64) (op i64) (need i64)) -> i64
+    (let* ((out1 (fx- op 16448))
+           (p0 (if (fx>= ip 4096) (fx+ (fx+ (fx/ (fx* (fxshr out1 4) (fxshr (len s) 4)) (fxshr ip 8)) (fxshr (len s) 5)) 65536) (fx+ out1 65536)))
+           (p1 (b/min-size 67108864 p0)))
+      (if (fx> p1 need) p1 need)))
+
   ;; Non-recursive cold-match emitter (lits > 46, buffer growth, or tail): stores (mend, tot) in
   ;; buf[16384..16392) or returns empty !u8-vec on 64 MiB limit so scan-outer stays strictly self-tail-recursive (O(1) Wasm32 stack).
   (def- emit-cold-step! ((s str) (ip i64) (ref i64) (d i64) (anchor i64) (mlim i64) (slim i64)
                          (op i64) (buf !u8-vec)) -> !u8-vec
-    (let* ((start (back s ip ref anchor))
-           (mend (match-end s (fx+ ref 4) (fx+ ip 4) mlim))
-           (lits (fx- start anchor))
-           (extra (fx- (fx- mend start) 4))
-           (lex (ext-size lits))
-           (mex (ext-size extra))
-           (tot (fx+ op (fx+ 3 (fx+ lex (fx+ lits mex)))))
-           ((b0 !u8-vec) (ensure-buf! buf op (fx- tot 16448))))
-      (if (fx= (u8-vec-len b0) 0)
-        b0
+    (let* ((start (back s ip ref anchor)) (mend (match-end s (fx+ ref 4) (fx+ ip 4) mlim))
+           (lits (fx- start anchor)) (extra (fx- (fx- mend start) 4))
+           (lex (ext-size lits)) (mex (ext-size extra))
+           (tot (fx+ op (fx+ 3 (fx+ lex (fx+ lits mex))))) (need (fx- tot 16448))
+           ((b0 !u8-vec) (if (fx<= need (fx- (u8-vec-len buf) 16576)) buf (ensure-buf! buf op (proj-need s ip op need)))))
+      (if (fx= (u8-vec-len b0) 0) b0
         (let* ((tok (fxor (fxshl (b/min-size lits 15) 4) (b/min-size extra 15)))
                ((b1 !u8-vec) (u8-vec-set b0 op tok))
                ((b2 !u8-vec) (if (fx< lits 15) b1 (write-ext! b1 (fx+ op 1) (fx- lits 15))))
@@ -280,12 +283,8 @@
                (p-off (fx+ p-lit lits))
                ((b4 !u8-vec) (u8-vec-set-u16 b3 p-off d))
                ((b5 !u8-vec) (if (fx< extra 15) b4 (write-ext! b4 (fx+ p-off 2) (fx- extra 15))))
-               ((b6 !u8-vec)
-                (if (fx> mend slim) b5
-                  (let ((hp (fx- mend 2)))
-                    (u8-vec-set-u16 b5 (hash5-off16 (bytes-u64-at s hp)) hp))))
-               ((b7 !u8-vec) (u8-vec-set-u32 b6 16384 mend)))
-          (u8-vec-set-u32 b7 16388 tot)))))
+               ((b6 !u8-vec) (if (fx> mend slim) b5 (let ((hp (fx- mend 2))) (u8-vec-set-u16 b5 (hash5-off16 (bytes-u64-at s hp)) hp)))))
+          (u8-vec-set-u32 (u8-vec-set-u32 b6 16384 mend) 16388 tot)))))
 
   ;; Outer strictly self-tail-recursive encoder driver (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- scan-outer ((s str) (ip i64) (anchor i64) (mlim i64) (slim i64) (flim i64) (op i64)
@@ -310,12 +309,7 @@
                   (scan-outer s mend mend mlim slim flim tot b2)))))
            ((fx> (fx- op1 16448) 67108864) (res/Err (b/limit-message 67108864)))
            ((fx> op1 olim)
-            (let* ((out1 (fx- op1 16448))
-                   (proj (if (fx>= ip1 4096)
-                           (fx+ (fx+ (fx/ (fx* (fxshr out1 4) (fxshr (len s) 4)) (fxshr ip1 8)) (fxshr (len s) 5)) 65536)
-                           (fx+ out1 65536)))
-                   (want (b/min-size 67108864 (if (fx> proj (fx+ out1 65536)) proj (fx+ out1 65536))))
-                   ((b2 !u8-vec) (ensure-buf! b1 op1 want)))
+            (let (((b2 !u8-vec) (ensure-buf! b1 op1 (proj-need s ip1 op1 (b/min-size 67108864 (fx+ (fx- op1 16448) 65536))))))
               (if (fx= (u8-vec-len b2) 0) (res/Err (b/limit-message 67108864))
                 (scan-outer s ip1 anc1 mlim slim flim op1 b2))))
            (t (scan-outer s ip1 anc1 mlim slim flim op1 b1)))))
