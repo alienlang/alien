@@ -1,0 +1,526 @@
+;;; bench/verify/lean_text.aln -- Pure text checks of the Lean proof gate (lean_gate)
+;;; Usage:
+;;;   (import lean_text :as lt)
+;;; check-source strips comments and literals from one Lean file, refuses forbidden words and foreign imports, and
+;;; lists the theorems it declares. env-program is the Lean program that prints every constant of the compiled modules,
+;;; and check-env compares its output with those theorems. Every reader fails closed: text that Lean could read
+;;; another way is an error, never a guess. Compiles with --caps none --strict-types.
+
+(module lean_text
+  (import result)
+  (import macros :as m)
+  (export Theorem make-Theorem theorem-private theorem-module theorem-name
+          EnvAudit envaudit-constants envaudit-theorems
+          split-on lines-of strip-code check-source count-visibility undeclared misplaced theorem-homes
+          lean-version env-program check-env check-axioms-report)
+
+  ;; One declared theorem: visibility, module and fully qualified user-facing name.
+  (struct Theorem (private bool) (module str) (name str))
+
+  ;; Totals of an accepted environment listing.
+  (struct EnvAudit (constants i64) (theorems i64))
+
+  ;; ---- Bytes and lines ----
+
+  ;; True iff c is a Lean whitespace byte.
+  (def- ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13)))
+
+  ;; True iff c is an ASCII letter, digit, underscore or quote, the bytes that continue an ASCII identifier.
+  (def- word-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 39)))
+
+  ;; Byte at i, or 0 past the end.
+  (def- byte-or ((s str) (i i64)) -> i64 (if (fx< i (len s)) (byte s i) 0))
+
+  ;; Bytes in the UTF-8 character that starts with c.
+  (def- cp-len ((c i64)) -> i64 (cond ((fx< c 192) 1) ((fx< c 224) 2) ((fx< c 240) 3) (t 4)))
+
+  ;; Newlines of s before index e, counted from i.
+  (def- newlines ((s str) (i i64) (e i64) (k i64)) -> i64
+    (let ((h (bytes-find-byte s i 10)))
+      (if (or (fx< h 0) (fx>= h e)) k (newlines s (fx+ h 1) e (fx+ k 1)))))
+
+  ;; Pieces of s from i between occurrences of byte sep, prepended to acc in reverse.
+  (def- split-loop ((s str) (sep i64) (i i64) (acc (list str))) -> (list str)
+    (let ((h (bytes-find-byte s i sep)))
+      (if (fx< h 0) (reverse (cons (sub s i (len s)) acc)) (split-loop s sep (fx+ h 1) (cons (sub s i h) acc)))))
+
+  ;; Split s at every byte sep.
+  (def split-on ((s str) (sep i64)) -> (list str) (split-loop s sep 0 nil))
+
+  ;; Remove one trailing CR from each line and drop empty lines, keeping order.
+  (def- clean-lines ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let* ((x (car xs))
+             (n (len x))
+             (y (if (and (fx> n 0) (fx= (byte x (fx- n 1)) 13)) (sub x 0 (fx- n 1)) x)))
+        (clean-lines (cdr xs) (if (equal y "") acc (cons y acc))))))
+
+  ;; Non-empty lines of tool output, with LF or CRLF endings.
+  (def lines-of ((s str)) -> (list str) (clean-lines (split-on s 10) nil))
+
+  ;; ---- Comment and literal stripping ----
+
+  ;; Error naming the line of index i.
+  (def- (at-line a) ((s str) (i i64) (msg str)) -> (Result a str)
+    (Err (cat "line " (str (fx+ 1 (newlines s 0 i 0))) ": " msg)))
+
+  ;; Index of the quote that closes a string body starting at i, -1 when it is not closed, or -2 when a brace comes first.
+  (def- string-end ((s str) (i i64)) -> i64
+    (let ((c (byte-or s i)))
+      (cond
+        ((fx>= i (len s)) -1)
+        ((or (fx= c 123) (and (fx= c 92) (fx= (byte-or s (fx+ i 1)) 123))) -2)
+        ((fx= c 92) (string-end s (fx+ i 2)))
+        ((fx= c 34) i)
+        (t (string-end s (fx+ i 1))))))
+
+  ;; End of the character literal opened by the quote at i, or -1 when that quote opens none.
+  (def- char-end ((s str) (i i64)) -> i64
+    (let* ((c (byte-or s (fx+ i 1)))
+           (e (byte-or s (fx+ i 2)))
+           (q (fx+ i (if (fx= c 92) (cond ((fx= e 120) 5) ((fx= e 117) 7) (t 3)) (fx+ 1 (cp-len c))))))
+      (if (and (not (fx= c 39)) (not (fx= c 0)) (fx= (byte-or s q) 39)) (fx+ q 1) -1)))
+
+  ;; End of the nested block comment whose body starts at i with depth d, or -1.
+  (def- comment-end ((s str) (i i64) (d i64)) -> i64
+    (cond
+      ((fx= d 0) i)
+      ((fx>= (fx+ i 1) (len s)) -1)
+      ((string-eq-at s i "/-") (comment-end s (fx+ i 2) (fx+ d 1)))
+      ((string-eq-at s i "-/") (comment-end s (fx+ i 2) (fx- d 1)))
+      (t (comment-end s (fx+ i 1) d))))
+
+  ;; A text of k newlines, built by doubling, so the work is linear in k.
+  (def- newline-run ((k i64)) -> str
+    (if (fx= k 0) "" (let ((h (newline-run (fx/ k 2)))) (cat h h (if (fx= (fxand k 1) 1) "\n" "")))))
+
+  ;; Newlines of s from i to e, which keep the line numbers of that range once it is blanked. No byte past e is read, so
+  ;; blanking a whole file stays linear.
+  (def- newlines-in ((s str) (i i64) (e i64) (k i64)) -> str
+    (if (fx>= i e) (newline-run k) (newlines-in s (fx+ i 1) e (if (fx= (byte s i) 10) (fx+ k 1) k))))
+
+  ;; True iff c is an ASCII digit.
+  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Reader state after the character c in state prev: 'gap, 'open bracket or comma, 'word (an identifier, which a quote
+  ;; continues), 'num (a numeral, which a quote ends), 'wide (non-ASCII) or 'other.
+  (def- next-kind ((c i64) (prev sym)) -> sym
+    (cond
+      ((ws-p c) 'gap)
+      ((fx>= c 128) 'wide)
+      ((digit-p c) (if (eq prev 'word) 'word 'num))
+      ((and (word-byte-p c) (not (fx= c 39))) (if (eq prev 'num) 'num 'word))
+      ((or (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44)) 'open)
+      (t 'other)))
+
+  ;; Step over the string literal at i. An interpolation hole or raw string could end elsewhere, so both are refused.
+  (def- skip-string ((s str) (i i64) (acc (list str)) (from i64)) -> (Result str str)
+    (let* ((q (string-end s (fx+ i 1)))
+           (before (if (fx> i 0) (byte s (fx- i 1)) 0)))
+      (cond
+        ((fx= q -1) (at-line s i "unclosed string"))
+        ((or (fx= before 114) (fx= before 35)) (at-line s i "raw strings are not supported"))
+        ((fx< q 0) (at-line s i "a brace in a string could be an interpolation"))
+        (t (strip-loop s (fx+ q 1) (fx+ q 1) 'other
+                       (cons (newlines-in s i q 0) (cons "\"\" " (cons (sub s from i) acc))))))))
+
+  ;; Index of the newline that ends the line of i, or the length.
+  (def- line-end ((s str) (i i64)) -> i64
+    (let ((h (bytes-find-byte s i 10))) (if (fx< h 0) (len s) h)))
+
+  ;; Step over the comment at i: to the end of its line, or past its closing marker. Lean never reads the character after
+  ;; an opening `/-` as part of a marker, so `/-/- -/` is one closed comment. In `/--` and `/-!` that character is the
+  ;; third one of the opener.
+  (def- skip-comment ((s str) (i i64) (prev sym) (acc (list str)) (from i64)) -> (Result str str)
+    (let ((e (if (fx= (byte s i) 47) (comment-end s (fx+ i 3) 1) (line-end s i))))
+      (cond
+        ((not (eq prev 'gap)) (at-line s i "a comment must follow a space"))
+        ((fx< e 0) (at-line s i "unclosed comment"))
+        (t (strip-loop s e e 'gap (cons (newlines-in s i e 0) (cons " " (cons (sub s from i) acc))))))))
+
+  ;; Copy code and blank comments and literals. from starts the pending slice and prev is the kind before i.
+  (def- strip-loop ((s str) (i i64) (from i64) (prev sym) (acc (list str))) -> (Result str str)
+    (if (fx>= i (len s))
+      (Ok (bytes-concat (reverse (cons (sub s from (len s)) acc))))
+      (let* ((c (byte s i)) (c1 (byte-or s (fx+ i 1))) (e (if (fx= c 39) (char-end s i) -1)))
+        (cond
+          ((and (or (fx= c 45) (fx= c 47)) (fx= c1 45)) (skip-comment s i prev acc from))
+          ((fx= c 34) (skip-string s i acc from))
+          ((and (fx= c 194) (or (fx= c1 171) (fx= c1 187))) (at-line s i "quoted names are not supported"))
+          ((and (fx= c 39) (or (eq prev 'word) (fx< e 0))) (strip-loop s (fx+ i 1) from prev acc))
+          ((and (fx= c 39) (not (or (eq prev 'gap) (eq prev 'open)))) (at-line s i "ambiguous quote"))
+          ((fx= c 39) (strip-loop s e e 'other (cons " 0 " (cons (sub s from i) acc))))
+          (t (strip-loop s (fx+ i (cp-len c)) from (next-kind c prev) acc))))))
+
+  ;; Lean source with comments and literals blanked and line numbers kept, or the first text that cannot be read safely.
+  (def strip-code ((s str)) -> (Result str str) (strip-loop s 0 0 'gap nil))
+
+  ;; ---- Words ----
+
+  ;; Insert every string into a set.
+  (def- set-of ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (set-of (cdr xs) (put acc (car xs) t))))
+
+  ;; Words that skip or weaken a proof, turn off the kernel or the warnings, run code while compiling, or change how later
+  ;; text reads. `example` is here because it leaves no constant to audit, `native` stands for `decide +native` and
+  ;; `decide (native := true)`, and `verso` for the doc.verso options, which elaborate Lean code inside doc comments. The last
+  ;; two lines name attributes, and commands that expand to one, that make Lean run or trust a declaration while it
+  ;; elaborates, compiles or prints later text.
+  (def- forbidden-words () -> (map str bool)
+    (set-of
+      '("sorry" "sorryAx" "admit" "native_decide" "axiom" "opaque" "unsafe" "extern" "implemented_by" "ofReduceBool"
+        "ofReduceNat" "trustCompiler" "skipKernelTC" "prelude" "macro" "macro_rules" "syntax" "declare_syntax_cat" "elab"
+        "elab_rules" "by_elab" "initialize" "builtin_initialize" "notation" "infix" "infixl" "infixr" "prefix" "postfix" "run_cmd" "run_elab" "run_meta" "run_tac"
+        "binder_predicate" "declare_simp_like_tactic" "builtin_init" "example" "stop" "native" "warningAsError" "linter"
+        "proofAsSorry" "byAsSorry" "terminalTacticsAsSorry" "ParserDescr" "TrailingParserDescr" "verso"
+        "tactic" "csimp" "delab" "app_delab" "app_unexpander" "simproc" "dsimproc"
+        "grind_propagator" "builtin_grind_propagator" "register_try" "set_library_suggestions" "docs_to_verso")
+      (map)))
+
+  ;; True iff w ends in suffix.
+  (def- ends-with-p ((w str) (suffix str)) -> bool
+    (let ((k (fx- (len w) (len suffix)))) (and (fx>= k 0) (string-eq-at w k suffix))))
+
+  ;; True iff w ends in `_parser`, `_elab` or `_macro`, or holds `simproc`. Every syntax category has a parser attribute, like
+  ;; `@[term_parser]`, which adds grammar without the word `syntax`, and `leading_parser` and `trailing_parser` end so
+  ;; too. Attributes like `@[command_elab]` and `@[builtin_macro]` run a declaration to read later text, and
+  ;; Lean has some fifteen commands like `cbv_simproc` and `simproc_decl` that make `simp` run one.
+  (def- hook-word-p ((w str)) -> bool
+    (or (ends-with-p w "_parser") (ends-with-p w "_elab") (ends-with-p w "_macro") (fx>= (string-find w "simproc" 0) 0)))
+
+  ;; First index at or after i holding a byte that starts a word, or the length. A quote only continues one.
+  (def- word-start ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 39) (not (word-byte-p (byte s i))))) (word-start s (fx+ i 1)) i))
+
+  ;; End of the word at i.
+  (def- word-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (word-byte-p (byte s i))) (word-end s (fx+ i 1)) i))
+
+  ;; True iff every byte of w from i is a decimal digit, a hexadecimal letter when hex, or an underscore.
+  (def- digits-p ((w str) (i i64) (hex bool)) -> bool
+    (or (fx>= i (len w))
+        (let ((c (byte w i)))
+          (and (or (digit-p c) (fx= c 95) (and hex (or (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70)))))
+               (digits-p w (fx+ i 1) hex)))))
+
+  ;; True iff w starts like a numeral but is not a plain decimal or hexadecimal one. Lean ends a numeral at the first
+  ;; character that cannot continue it, so `1notation` holds the word `notation`.
+  (def- glued-number-p ((w str)) -> bool
+    (and (digit-p (byte-or w 0)) (not (digits-p w 0 nil)) (not (and (string-eq-at w 0 "0x") (digits-p w 2 t)))))
+
+  ;; Last byte before i that is not whitespace, or 0.
+  (def- byte-before ((s str) (i i64)) -> i64
+    (cond ((fx= i 0) 0) ((ws-p (byte s (fx- i 1))) (byte-before s (fx- i 1))) (t (byte s (fx- i 1)))))
+
+  ;; True iff the word `init` at b stands where an attribute does. `@[init]` runs code in every module that imports it,
+  ;; while a variable may be called init, though not right after a bracket or comma. last is the word before it.
+  (def- init-attribute-p ((code str) (b i64) (last str)) -> bool
+    (let ((c (byte-before code b))) (or (fx= c 91) (fx= c 44) (equal last "local") (equal last "scoped"))))
+
+  ;; Refuse the first forbidden word from i, and every `#command` except #print. Non-ASCII letters separate words, so
+  ;; they cannot hide one. last is the word before i.
+  (def- check-words ((code str) (i i64) (last str) (bad (map str bool))) -> (Result bool str)
+    (let* ((b (word-start code i)) (e (word-end code b)) (w (sub code b e)))
+      (cond
+        ((fx>= b (len code)) (Ok t))
+        ((or (has bad w) (hook-word-p w)) (at-line code b (cat "forbidden word " w)))
+        ((glued-number-p w) (at-line code b (cat "ambiguous number " w)))
+        ((and (equal w "init") (init-attribute-p code b last)) (at-line code b "forbidden attribute init"))
+        ((and (fx> b 0) (fx= (byte code (fx- b 1)) 35) (not (equal w "print")))
+         (at-line code b (cat "forbidden command #" w)))
+        (t (check-words code e w bad)))))
+
+  ;; True iff c belongs to a dotted name: a word byte, a dot, `!`, `?` or part of a non-ASCII letter.
+  (def- name-byte-p ((c i64)) -> bool (or (word-byte-p c) (fx= c 46) (fx= c 33) (fx= c 63) (fx>= c 128)))
+
+  ;; End of the dotted name at i.
+  (def- name-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (name-byte-p (byte s i))) (name-end s (fx+ i 1)) i))
+
+  ;; First index at or after i that holds no whitespace, or the length.
+  (def- space-end ((s str) (i i64)) -> i64 (if (and (fx< i (len s)) (ws-p (byte s i))) (space-end s (fx+ i 1)) i))
+
+  ;; True iff w is one of the attributes a proof may use. They only guide `simp` and unfolding, so the kernel still checks
+  ;; whatever they lead to. Every other attribute is refused, since many of them make Lean run a declaration.
+  (def- safe-attribute-p ((w str)) -> bool (or (equal w "simp") (equal w "reducible")))
+
+  ;; Start of the attribute name of the list entry at i, after `-`, `local` or `scoped`.
+  (def- entry-name ((code str) (i i64)) -> i64
+    (let* ((b (space-end code i)) (e (name-end code b)) (w (sub code b e)))
+      (cond
+        ((fx= (byte-or code b) 45) (space-end code (fx+ b 1)))
+        ((or (equal w "local") (equal w "scoped")) (space-end code e))
+        (t b))))
+
+  ;; Check the attribute list whose next entry starts at i, then the rest of the code. An entry is a safe attribute without
+  ;; arguments, so a bracket inside the list is refused and the first `]` ends it.
+  (def- check-entries ((code str) (i i64)) -> (Result bool str)
+    (let* ((b (entry-name code i)) (e (name-end code b)) (w (sub code b e)) (n (space-end code e)) (c (byte-or code n)))
+      (cond
+        ((fx>= b (len code)) (at-line code i "unclosed attribute list"))
+        ((not (safe-attribute-p w)) (at-line code b (cat "forbidden attribute " w)))
+        ((fx>= n (len code)) (at-line code b "unclosed attribute list"))
+        ((fx= c 44) (check-entries code (fx+ n 1)))
+        ((fx= c 93) (check-attributes code (fx+ n 1)))
+        (t (at-line code b (cat "attribute " w " has arguments"))))))
+
+  ;; Refuse every attribute that is not safe in the lists that follow `@[` or the word `attribute` from i. A list never
+  ;; follows anything else, and `attribute` is a reserved word that nothing but a list may follow.
+  (def- check-attributes ((code str) (i i64)) -> (Result bool str)
+    (let ((b (if (fx= (byte-or code i) 39) i (word-end code i))))
+      (cond
+        ((fx>= i (len code)) (Ok t))
+        ((string-eq-at code i "@[") (check-entries code (fx+ i 2)))
+        ((fx= b i) (check-attributes code (fx+ i 1)))
+        ((not (equal (sub code i b) "attribute")) (check-attributes code b))
+        (t (let ((n (space-end code b)))
+             (if (fx= (byte-or code n) 91) (check-entries code (fx+ n 1)) (at-line code i "attribute without a list")))))))
+
+  ;; Dotted names of stripped code in order. Every other character only separates them.
+  (def- names ((s str) (i i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i (len s)) (reverse acc))
+      ((name-byte-p (byte s i)) (let ((e (name-end s i))) (names s e (cons (sub s i e) acc))))
+      (t (names s (fx+ i 1) acc))))
+
+  ;; ---- Declarations ----
+
+  ;; Join a namespace path and a declared name. `_root_.x` ignores the path, and `x.{u}` leaves a trailing dot.
+  (def- qualify ((path str) (raw str)) -> str
+    (let* ((n (len raw))
+           (nm (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 46)) (sub raw 0 (fx- n 1)) raw)))
+      (cond
+        ((string-eq-at nm 0 "_root_.") (sub nm 7 (len nm)))
+        ((equal path "") nm)
+        (t (cat path "." nm)))))
+
+  ;; True for modifiers that may stand between `private` and `theorem`.
+  (def- modifier-p ((w str)) -> bool
+    (or (equal w "nonrec") (equal w "noncomputable") (equal w "protected") (equal w "meta")))
+
+  ;; Collect the theorems of module md from its names. scopes holds one namespace path per open namespace, section or
+  ;; mutual block, and priv is true right after `private`.
+  (def- theorems-loop ((ws (list str)) (md str) (scopes (list str)) (priv bool) (acc (list Theorem)))
+      -> (Result (list Theorem) str)
+    (let ((path (if (null scopes) "" (car scopes))))
+      (if (null ws)
+        (if (null scopes) (Ok (reverse acc)) (Err "a namespace, section or mutual block is not closed"))
+        (let* ((w (car ws)) (rest (cdr ws)) (arg (if (null rest) "" (car rest))))
+          (cond
+            ((or (equal w "section") (equal w "mutual")) (theorems-loop rest md (cons path scopes) nil acc))
+            ((equal w "end") (if (null scopes) (Err "end without a namespace, section or mutual block")
+                               (theorems-loop rest md (cdr scopes) nil acc)))
+            ((equal w "namespace") (theorems-loop (if (null rest) nil (cdr rest)) md (cons (qualify path arg) scopes) nil acc))
+            ((or (equal w "theorem") (equal w "lemma"))
+             (if (equal arg "")
+               (Err "a theorem has no name")
+               (theorems-loop (cdr rest) md scopes nil (cons (make-Theorem priv md (qualify path arg)) acc))))
+            (t (theorems-loop rest md scopes (or (equal w "private") (and priv (modifier-p w))) acc)))))))
+
+  ;; Refuse an import of anything but an earlier module of the suite.
+  (def- check-imports ((ws (list str)) (allowed (list str))) -> (Result bool str)
+    (cond
+      ((null ws) (Ok t))
+      ((not (equal (car ws) "import")) (check-imports (cdr ws) allowed))
+      ((and (pairp (cdr ws)) (not (null (member (cadr ws) allowed)))) (check-imports (cdr ws) allowed))
+      (t (Err (cat "import of " (if (null (cdr ws)) "nothing" (cadr ws)) " is not an earlier module of this suite")))))
+
+  ;; Theorems declared by the source of module md, which may import only the modules in earlier.
+  (def check-source ((md str) (src str) (earlier (list str))) -> (Result (list Theorem) str)
+    (m/let-result ((code (strip-code src))
+                   (_w (check-words code 0 "" (forbidden-words)))
+                   (_a (check-attributes code 0))
+                   (ws (Ok (names code 0 nil)))
+                   (_i (check-imports ws earlier)))
+      (theorems-loop ws md nil nil nil)))
+
+  ;; Number of theorems whose private flag equals want.
+  (def count-visibility ((xs (list Theorem)) (want bool) (k i64)) -> i64
+    (cond
+      ((null xs) k)
+      ((equal (theorem-private (car xs)) want) (count-visibility (cdr xs) want (fx+ k 1)))
+      (t (count-visibility (cdr xs) want k))))
+
+  ;; First name that is not a public theorem of xs, or nil.
+  (def undeclared ((names (list str)) (xs (list Theorem))) -> (? str)
+    (cond ((null names) nil) ((public-p (car names) xs) (undeclared (cdr names) xs)) (t (car names))))
+
+  ;; True iff xs declares the public theorem nm.
+  (def- public-p ((nm str) (xs (list Theorem))) -> bool
+    (and (pairp xs) (or (and (not (theorem-private (car xs))) (equal nm (theorem-name (car xs)))) (public-p nm (cdr xs)))))
+
+  ;; True iff the name nm is directly in the namespace space, where "" is the root.
+  (def- directly-in-p ((nm str) (space str)) -> bool
+    (let ((k (if (equal space "") 0 (fx+ (len space) 1))))
+      (and (or (fx= k 0) (string-eq-at nm 0 (cat space "."))) (fx< (string-find nm "." k) 0))))
+
+  ;; First theorem of a module paired in spaces with a namespace that is not directly in that namespace, or nil.
+  (def misplaced ((xs (list Theorem)) (spaces (list (pair str str)))) -> (? str)
+    (if (null xs)
+      nil
+      (let ((home (assoc (theorem-module (car xs)) spaces)) (nm (theorem-name (car xs))))
+        (if (or (null home) (directly-in-p nm (cdr home))) (misplaced (cdr xs) spaces) nm))))
+
+  ;; ---- Lean output ----
+
+  ;; Version field of `lean --version` output.
+  (def lean-version ((out str)) -> (Result str str)
+    (let ((e (string-find out "," 0)))
+      (if (and (string-eq-at out 0 "Lean (version ") (fx> e 14))
+        (Ok (sub out 14 e))
+        (Err (cat "unrecognized lean --version output: " (format-sexp out))))))
+
+  ;; Quote module names as Lean name literals.
+  (def- name-literals ((mods (list str)) (acc (list str))) -> (list str)
+    (if (null mods) (reverse acc) (name-literals (cdr mods) (cons (cat "`" (car mods)) acc))))
+
+  ;; Lean program that loads the compiled modules as data and prints each of their constants as
+  ;; const<TAB>kind<TAB>origin<TAB>name<TAB>axioms, after a module line and before an end line with the total. The
+  ;; modules are not imported by the program itself, so nothing they declare can change what it means. reach walks every
+  ;; type and body once, down to Init, so an axiom is listed at the first constant that reaches it. A constant that is
+  ;; missing from the environment is listed as an axiom too. Unsafe constants have a kind of their own, except the tag
+  ;; reader T.ctorIdx._impl that Lean itself adds, without a source position, to a safe inductive type T.
+  (def env-program ((mods (list str))) -> str
+    (cat "import Lean\n"
+         "open Lean\n"
+         "partial def reach (env : Environment) (n : Name) : StateM (Prod NameSet (Array Name)) Unit := do\n"
+         "  if (<- get).1.contains n then return\n"
+         "  modify fun (seen, axs) => (seen.insert n, axs)\n"
+         "  let some info := env.find? n | modify fun (seen, axs) => (seen, axs.push n)\n"
+         "  if info matches .axiomInfo _ then modify fun (seen, axs) => (seen, axs.push n)\n"
+         "  info.type.getUsedConstants.forM (reach env)\n"
+         "  if let some body := info.value? (allowOpaque := true) then body.getUsedConstants.forM (reach env)\n"
+         "  if let .inductInfo v := info then v.ctors.forM (reach env)\n"
+         "#eval show IO Unit from do\n"
+         "  let mods : Array Name := #[" (string-join (name-literals mods nil) ", ") "]\n"
+         "  let env <- importModules (mods.map fun m => { module := m }) {}\n"
+         "  let mut seen : NameSet := {}\n"
+         "  let mut count : Nat := 0\n"
+         "  for m in mods do\n"
+         "    let some idx := env.getModuleIdx? m | throw <| IO.userError s!\"module {m} was not loaded\"\n"
+         "    IO.println s!\"module\\t{m}\"\n"
+         "    for n in env.header.moduleData[idx.toNat]!.constNames do\n"
+         "      let some info := env.find? n | throw <| IO.userError s!\"constant {n} is missing\"\n"
+         "      let written := (declRangeExt.find? (level := .server) env n).isSome && !env.isProjectionFn n\n"
+         "      let tag := match n with\n"
+         "        | .str (.str t \"ctorIdx\") \"_impl\" => !written && (env.find? t).any fun i => i.isInductive && !i.isUnsafe\n"
+         "        | _ => false\n"
+         "      let kind := if info.isUnsafe && !tag then \"unsafe\" else match info with\n"
+         "        | .axiomInfo _ => \"axiom\" | .opaqueInfo _ => \"opaque\" | .thmInfo _ => \"theorem\" | _ => \"other\"\n"
+         "      let (seen', axs) := ((reach env n).run (seen, #[])).run.2\n"
+         "      seen := seen'\n"
+         "      let origin := if !written then \"derived\" else if isPrivateName n then \"private\" else \"public\"\n"
+         "      let names := String.intercalate \",\" (axs.toList.map toString)\n"
+         "      IO.println s!\"const\\t{kind}\\t{origin}\\t{privateToUserName n}\\t{names}\"\n"
+         "      count := count + 1\n"
+         "  IO.println s!\"end\\t{count}\"\n"))
+
+  ;; The three axioms of Lean's standard logic.
+  (def- standard-axiom-p ((a str)) -> bool
+    (or (equal a "propext") (equal a "Classical.choice") (equal a "Quot.sound")))
+
+  ;; First axiom that is not standard, or nil.
+  (def- foreign-axiom ((axs (list str))) -> (? str)
+    (cond ((null axs) nil) ((standard-axiom-p (car axs)) (foreign-axiom (cdr axs))) (t (car axs))))
+
+  ;; Axioms of a separated list, where the empty text means none. sep is a comma or a comma and a space.
+  (def- axiom-list ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
+    (let ((h (string-find s sep i)))
+      (cond
+        ((equal s "") nil)
+        ((fx< h 0) (cons (sub s i (len s)) acc))
+        (t (axiom-list s sep (fx+ h (len sep)) (cons (sub s i h) acc))))))
+
+  ;; Key of a theorem. Private names are unique only within their module, public ones across the suite: Lean accepts two
+  ;; modules that declare the same public theorem and keeps one of them.
+  (def- theorem-key ((private bool) (md str) (nm str)) -> str (if private (cat "private " nm " of " md) (cat "public " nm)))
+
+  ;; Module of every declared theorem by key, refusing duplicates.
+  (def theorem-homes ((xs (list Theorem)) (acc (map str str))) -> (Result (map str str) str)
+    (if (null xs)
+      (Ok acc)
+      (let* ((x (car xs)) (md (theorem-module x)) (k (theorem-key (theorem-private x) md (theorem-name x))))
+        (if (has acc k)
+          (Err (cat "duplicate theorem: " k " in " (get acc k) " and " md))
+          (theorem-homes (cdr xs) (put acc k md))))))
+
+  ;; First declared theorem that the environment did not show, or nil.
+  (def- missing-theorem ((xs (list Theorem)) (left (map str str))) -> (? str)
+    (if (null xs)
+      nil
+      (let* ((x (car xs)) (md (theorem-module x)) (k (theorem-key (theorem-private x) md (theorem-name x))))
+        (if (has left k) (cat k " in " md) (missing-theorem (cdr xs) left)))))
+
+  ;; Check one constant line of module md and return the declared theorems not seen yet.
+  (def- check-const ((fs (list str)) (md str) (left (map str str))) -> (Result (map str str) str)
+    (let* ((kind (nth 1 fs)) (origin (nth 2 fs)) (nm (nth 3 fs))
+           (bad (foreign-axiom (axiom-list (nth 4 fs) "," 0 nil)))
+           (key (theorem-key (equal origin "private") md nm)))
+      (cond
+        ((not (null (member kind '("axiom" "opaque" "unsafe")))) (Err (cat kind " declaration " nm " in " md)))
+        ((not (null bad)) (Err (cat nm " in " md " reaches axiom " bad)))
+        ((null (member kind '("theorem" "other"))) (Err (cat "unknown kind of " nm " in " md)))
+        ((null (member origin '("derived" "public" "private"))) (Err (cat "unknown origin of " nm " in " md)))
+        ((or (equal kind "other") (equal origin "derived")) (Ok left))
+        ((and (has left key) (equal (get left key) md)) (Ok (del left key)))
+        (t (Err (cat "theorem is not declared in the source: " key " in " md))))))
+
+  ;; Read the listing in module order. left holds the declared theorems not seen yet, n and k count constants and theorems.
+  (def- env-loop ((ls (list str)) (mods (list str)) (md str) (left (map str str)) (n i64) (k i64) (declared (list Theorem)))
+      -> (Result EnvAudit str)
+    (if (null ls)
+      (Err "environment listing has no end line")
+      (let* ((fs (split-on (car ls) 9)) (tag (car fs)) (w (len fs)))
+        (cond
+          ((and (equal tag "module") (fx= w 2) (pairp mods) (equal (cadr fs) (car mods)))
+           (env-loop (cdr ls) (cdr mods) (car mods) left n k declared))
+          ((and (equal tag "const") (fx= w 5) (not (equal md "")))
+           (m/let-result ((next (check-const fs md left)))
+             (env-loop (cdr ls) mods md next (fx+ n 1) (if (equal (cadr fs) "theorem") (fx+ k 1) k) declared)))
+          ((and (equal tag "end") (fx= w 2) (null mods) (null (cdr ls)) (equal (cadr fs) (str n)))
+           (let ((gone (missing-theorem declared left)))
+             (if (null gone)
+               (Ok (make-EnvAudit n k))
+               (Err (cat "theorem is not in the compiled environment: " gone)))))
+          (t (Err (cat "unexpected environment line: " (format-sexp (car ls)))))))))
+
+  ;; Check the output of env-program for mods: every constant uses standard axioms only, no axiom, opaque or unsafe
+  ;; declaration exists, and the theorems written in the source are exactly the declared ones.
+  (def check-env ((out str) (mods (list str)) (declared (list Theorem))) -> (Result EnvAudit str)
+    (m/let-result ((homes (theorem-homes declared (map))))
+      (env-loop (lines-of out) mods "" homes 0 0 declared)))
+
+  ;; Name and axioms of one `#print axioms` line, or nil for any other line.
+  (def- axioms-line ((s str)) -> (? (pair str (list str)))
+    (let* ((none "' does not depend on any axioms")
+           (some "' depends on axioms: [")
+           (n (len s))
+           (p (string-find s none 1))
+           (q (string-find s some 1)))
+      (cond
+        ((not (string-eq-at s 0 "'")) nil)
+        ((and (fx> p 1) (fx= (fx+ p (len none)) n)) (cons (sub s 1 p) nil))
+        ((and (fx> q 1) (fx= (byte s (fx- n 1)) 93))
+         (cons (sub s 1 q) (axiom-list (sub s (fx+ q (len some)) (fx- n 1)) ", " 0 nil)))
+        (t nil))))
+
+  ;; Consume report lines against the names still expected.
+  (def- report-loop ((ls (list str)) (left (map str bool)) (wanted (list str))) -> (Result bool str)
+    (if (null ls)
+      (let ((gone (first-in wanted left))) (if (null gone) (Ok t) (Err (cat "axiom report misses " gone))))
+      (let* ((r (axioms-line (car ls))) (bad (if (null r) nil (foreign-axiom (cdr r)))))
+        (cond
+          ((null r) (Err (cat "unexpected axiom report line: " (format-sexp (car ls)))))
+          ((not (null bad)) (Err (cat (car r) " depends on axiom " bad)))
+          ((has left (car r)) (report-loop (cdr ls) (del left (car r)) wanted))
+          (t (Err (cat "axiom report names " (car r) " unexpectedly")))))))
+
+  ;; First element of xs that is in the set, or nil.
+  (def- first-in ((xs (list str)) (s (map str bool))) -> (? str)
+    (cond ((null xs) nil) ((has s (car xs)) (car xs)) (t (first-in (cdr xs) s))))
+
+  ;; Check `#print axioms` output: one line for each wanted theorem, nothing else, and standard axioms only.
+  (def check-axioms-report ((out str) (wanted (list str))) -> (Result bool str)
+    (report-loop (lines-of out) (set-of wanted (map)) wanted)))

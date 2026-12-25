@@ -1,0 +1,17 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/train/verify_lean.aln -- Lean 4 gate for the AlienTrain-GPU arena, LoRA and GRPO proofs
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/train/verify_lean.aln [--lean FILE] [--root DIR]
+;;; LEAN_BIN also names the Lean binary. See bench/verify/lean_gate.aln for the checks and exit statuses.
+
+(import lean_gate :as lg)
+
+;; Namespace of each module. The planner checks stay at the root, where their names are pinned.
+(def- spaces () -> (list (pair str str))
+  '(("TrainArenaProofs" . "AlienTrain.Arena") ("TrainLoraGrpoProofs" . "AlienTrain.LoraGrpo") ("diff_planner_check" . "")))
+
+;; Run the gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (lg/run-gate
+    (lg/make-Suite "AlienTrain-GPU" "bench/verify/train"
+                   '("TrainArenaProofs" "TrainLoraGrpoProofs" "diff_planner_check") "" 77 0 nil (spaces))
+    (cdr (sys-argv))))

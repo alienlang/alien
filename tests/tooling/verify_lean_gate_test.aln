@@ -1,0 +1,875 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; tests/tooling/verify_lean_gate_test.aln -- Regression suite of bench/verify/{fsm,dw_gpu,train}/verify_lean.aln
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/tooling/verify_lean_gate_test.aln [--require-lean]
+;;; Checks the pure readers of bench/verify/lean_text.aln on hostile text, strict compilation, the command line, checkout
+;;; discovery with and without ALIEN_SCRIPT_PATH, and stub Lean binaries. With Lean 4.36.0 it also confirms how Lean reads
+;;; the hostile text, and runs the real gates on scratch copies, which must pass unchanged and fail for every planted
+;;; fault with its own message. Without Lean the live part is an explicit skip, or a failure under --require-lean.
+
+(import result)
+(import result_io :as rio)
+(import sh :as sh)
+(import lean_text :as lt)
+
+;; Test context: checkout root, scratch directory and real Lean binary ("" when absent).
+(struct Ctx (root str) (work str) (lean str))
+
+;; One expected run: label, argv, environment changes, working directory, exit status and text its output must hold.
+(struct Case (label str) (argv (list str)) (env (list (pair str (? str)))) (cwd str) (rc i64) (want str))
+
+;; Raise a labelled error unless ok.
+(def- check ((ok bool) (label str) (detail str)) -> bool
+  (if ok t (error (cat "[" label "] " detail))))
+
+;; True iff hay contains needle.
+(def- has-text ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Replace the only occurrence of old in s.
+(def- replace-one ((s str) (old str) (new str)) -> str
+  (let* ((p (string-find s old 0)) (n (len old)))
+    (check (and (fx>= p 0) (fx< (string-find s old (fx+ p n)) 0)) "fixture edit" (cat "text must occur once: " old))
+    (cat (sub s 0 p) new (sub s (fx+ p n) (len s)))))
+
+;; Replace every LF with CRLF.
+(def- crlf ((s str)) -> str (string-join (lt/split-on s 10) "\r\n"))
+
+;; Text from UTF-8 bytes, which keeps this file ASCII.
+(def- utf8 ((bs (list i64))) -> str (if (null bs) "" (bytes-concat (list (bytes-byte (car bs)) (utf8 (cdr bs))))))
+
+;; Greek alpha, a letter in Lean names.
+(def- alpha () -> str (utf8 '(206 177)))
+
+;; Directory name with spaces, quotes, shell syntax and a non-ASCII letter.
+(def- odd-name () -> str (cat "a b'\"$(c) " (alpha)))
+
+;; ---- Pure readers ----
+
+;; Text of a result: "ok" or its error.
+(def- (verdict a) ((r (Result a str))) -> str (match r ((Ok _) "ok") ((Err e) e)))
+
+;; Text that ends in a numeral and a double quote as a character, then code that a reader would hide if it took the first
+;; quote for part of a name and the second for the start of a string.
+(def- hiding ((numeral str)) -> str (cat "def a := f " numeral "'\"'\nset_option debug.skipKernelTC true\n-- \"\n"))
+
+;; Sources that Lean reads in another way than a simpler reader would, each with its verdict.
+(def- lexing-cases () -> (list (pair str str))
+  (list
+    ;; Lean needs no space between a character or a number and the next word.
+    (cons "def a := 'a'notation \"z\" => True" "forbidden word notation")
+    (cons "def a := 'a'sorry" "forbidden word sorry")
+    (cons "def a := 'a'macro \"z\" : term => `(1)" "forbidden word macro")
+    (cons "def a := 'a'unsafe def b := 1" "forbidden word unsafe")
+    (cons "def a := 'a'initialize b : Nat <- pure 1" "forbidden word initialize")
+    (cons "def a := '\\n'theorem b : 1 = 1 := rfl" "ok")
+    (cons "def a := 1notation \"z\" => True" "ambiguous number 1notation")
+    (cons "def a := p.1notation \"z\" => True" "ambiguous number 1notation")
+    (cons "def a := 0xFnotation \"z\" => True" "ambiguous number 0xFnotation")
+    (cons "def a := 1_0sorry" "ambiguous number 1_0sorry")
+    (cons "def a := 1_000 + 0x1F + 0xfe_d + x1notation + p.2.1" "ok")
+    ;; A quote continues a name but not a number.
+    (cons (hiding "1") "line 1: ambiguous quote")
+    (cons (hiding "p.1") "line 1: ambiguous quote")
+    (cons (hiding "0xF") "line 1: ambiguous quote")
+    (cons (hiding (cat (alpha) "1")) "line 1: ambiguous quote")
+    (cons "def a := f x1'\"sorry\" x.a1' 'a'" "ok")
+    ;; The character after `/-` opens nothing.
+    (cons "/-/- -/\nimport Std\n-- -/" "import of Std is not an earlier module")
+    (cons "/-/-/ sorry" "forbidden word sorry")
+    (cons "/-/ -/ sorry" "forbidden word sorry")
+    (cons "/- /- -/\nimport Std\n-- -/" "ok")
+    (cons "/--/- -/\nimport Std\n-- -/ theorem a : p := rfl" "ok")
+    (cons "/-!/- -/\nimport Std\n-- -/" "ok")
+    (cons "/-- -- a -/ sorry" "forbidden word sorry")
+    (cons "/-" "unclosed comment")))
+
+;; A term parser that makes Lean read ` = ` as `<=`, so that `1 = 2` is provable.
+(def- remap () -> str
+  (cat "@[term_parser 2000] def eqv : Lean.TrailingParserDescr :=\n  Lean.ParserDescr.trailingNode (Lean.Name.mkSimple \"term_"
+       (utf8 '(226 137 164)) "_\") 50 51 (.binary `andthen (.symbol \" = \") (.cat `term 51))\n"))
+
+;; A command parser that gives #eval the name zeval, and one use of it.
+(def- zeval ((action str)) -> str
+  (cat "@[command_parser] def ev : Lean.ParserDescr :=\n  .node `Lean.Parser.Command.eval 1024 (.binary `andthen (.symbol \"zeval \") "
+       "(.cat `term 0))\nzeval (" action " : IO Unit)\n"))
+
+;; A doc comment whose `lean` block runs #eval under doc.verso.
+(def- verso ((action str)) -> str (cat "set_option doc.verso true\n/--\n```lean\n#eval " action "\n```\n-/\n"))
+
+;; A function that Lean runs for every `open` command, and one use of it. Lean only compares the name of its type, so a
+;; stand-in for the real CommandElab makes this work without importing Lean.
+(def- open-elab ((action str)) -> str
+  (cat "def _root_.Lean.Elab.Command.CommandElab : Type := Lean.Syntax -> NonScalar -> NonScalar -> EIO NonScalar Unit\n"
+       "@[command_elab Lean.Parser.Command.open] def ev : Lean.Elab.Command.CommandElab :=\n  fun _ _ _ => (" action
+       " : IO Unit).toBaseIO *> pure ()\nopen Nat\n"))
+
+;; The same for the tactic `skip`, which the caller has to use.
+(def- skip-tactic ((action str)) -> str
+  (cat "def _root_.Lean.Elab.Tactic.Tactic : Type :=\n  Lean.Syntax -> " (copies "NonScalar -> " 8 nil) "EIO NonScalar Unit\n"
+       "@[tactic Lean.Parser.Tactic.skip] def ev : Lean.Elab.Tactic.Tactic :=\n  fun " (copies "_ " 9 nil) "=> (" action
+       " : IO Unit).toBaseIO *> pure ()\n"))
+
+;; A linter hook that hides every unused variable, with the text that registers it before or after, and a definition that
+;; has one. Lean compares only the name of the type of the hook, so a stand-in works here too.
+(def- hush ((before str) (after str)) -> str
+  (cat "def _root_.Lean.Linter.IgnoreFunction : Type := Lean.Syntax -> NonScalar -> NonScalar -> Bool\n" before
+       "def quiet : Lean.Linter.IgnoreFunction := fun _ _ _ => true\n" after "def spare (n : Nat) : Nat := 0\n"))
+
+;; Attribute lists, and commands that expand to an attribute, each with its verdict.
+(def- attribute-cases () -> (list (pair str str))
+  (list
+    (cons (hush "@[unused_variables_ignore_fn]\n" "") "line 2: forbidden attribute unused_variables_ignore_fn")
+    (cons (hush "" "attribute [unused_variables_ignore_fn] quiet\n") "line 3: forbidden attribute unused_variables_ignore_fn")
+    (cons (hush "@[simp, unused_variables_ignore_fn]\n" "") "line 2: forbidden attribute unused_variables_ignore_fn")
+    (cons "local attribute [unused_variables_ignore_fn] a" "forbidden attribute unused_variables_ignore_fn")
+    (cons "attribute\n  [simp, scoped\n unused_variables_ignore_fn] a" "line 3: forbidden attribute unused_variables_ignore_fn")
+    (cons "@[ /- a -/ builtin_unused_variables_ignore_fn] def a := b" "forbidden attribute builtin_unused_variables_ignore_fn")
+    (cons "@[simp] def a := b\n@[try_tactic] def c := d" "line 2: forbidden attribute try_tactic")
+    (cons "def f := let rec @[grind_tactic b] a := c; a" "forbidden attribute grind_tactic")
+    (cons "@[doc_role] def a := b" "forbidden attribute doc_role")
+    (cons "@[quot_precheck b] def a := c" "forbidden attribute quot_precheck")
+    (cons "@[export b] def a := c" "forbidden attribute export")
+    (cons "@[inline] def a := b" "forbidden attribute inline")
+    (cons "@[dsimproc] def a := b" "forbidden word dsimproc")
+    (cons "dsimproc a (f _) := b" "forbidden word dsimproc")
+    (cons "local dsimproc_decl a (f _) := b" "forbidden word dsimproc_decl")
+    (cons "cbv_simproc a (f _) := b" "forbidden word cbv_simproc")
+    (cons "simproc_pattern% f _ => a" "forbidden word simproc_pattern")
+    (cons "grind_propagator a (f) := b" "forbidden word grind_propagator")
+    (cons "register_try?_tactic rfl" "forbidden word register_try")
+    (cons "set_library_suggestions a" "forbidden word set_library_suggestions")
+    (cons "docs_to_verso a" "forbidden word docs_to_verso")
+    ;; Names that only start or end like a safe one, arguments, nested brackets and broken lists.
+    (cons "@[simp.a] def a := b" "forbidden attribute simp.a")
+    (cons "@[a.simp] def a := b" "forbidden attribute a.simp")
+    (cons (cat "@[simp" (alpha) "] def a := b") (cat "forbidden attribute simp" (alpha)))
+    (cons "@[simp?] def a := b" "forbidden attribute simp?")
+    (cons "@[localsimp] def a := b" "forbidden attribute localsimp")
+    (cons "@[local] def a := b" "forbidden attribute ")
+    (cons "@[] def a := b" "forbidden attribute ")
+    (cons "@[simp,] def a := b" "forbidden attribute ")
+    (cons "@[simp high] def a := b" "attribute simp has arguments")
+    (cons "@[simp [a], try_tactic] def a := b" "attribute simp has arguments")
+    (cons "@[[simp]] def a := b" "forbidden attribute ")
+    (cons "@[\"]\" simp] def a := b" "forbidden attribute ")
+    (cons "@[" "unclosed attribute list")
+    (cons "@[simp" "unclosed attribute list")
+    (cons "attribute [simp, " "unclosed attribute list")
+    (cons "attribute [local simp def a := b" "attribute simp has arguments")
+    (cons "attribute" "attribute without a list")
+    (cons "attribute simp a" "attribute without a list")
+    (cons "def attribute.a := b" "attribute without a list")
+    ;; Safe attributes, and text that only looks like a list.
+    (cons "@[simp] theorem a : p := b" "ok")
+    (cons "@[local simp] theorem a : p := b" "ok")
+    (cons "@[reducible] def a := b" "ok")
+    (cons "@[ scoped\n simp ,reducible ] def a := b" "ok")
+    (cons "attribute [simp] a b\nattribute [local simp, -simp, - reducible] a" "ok")
+    (cons "local attribute [reducible] a" "ok")
+    (cons "def a := \"@[try_tactic]\" -- attribute [try_tactic] a" "ok")
+    (cons "def attributes (my_attribute attribute' : Nat) := #[@f, xs[try_tactic]]" "ok")))
+
+;; Words added after the first review, each with its verdict.
+(def- word-cases () -> (list (pair str str))
+  (list
+    (cons "binder_predicate x \" >> \" y:term => `($x > $y)" "forbidden word binder_predicate")
+    (cons "declare_simp_like_tactic a \"a \" fun c => c" "forbidden word declare_simp_like_tactic")
+    (cons "set_option warningAsError false" "forbidden word warningAsError")
+    (cons "set_option warn.sorry false" "forbidden word sorry")
+    (cons "set_option linter.unusedVariables false" "forbidden word linter")
+    (cons "set_option debug.proofAsSorry true" "forbidden word proofAsSorry")
+    (cons "set_option debug.byAsSorry true" "forbidden word byAsSorry")
+    (cons "set_option debug.terminalTacticsAsSorry true" "forbidden word terminalTacticsAsSorry")
+    (cons "theorem a : False := by stop rfl" "forbidden word stop")
+    (cons "theorem a : 1 + 1 = 2 := by decide +native" "forbidden word native")
+    (cons "theorem a : 1 + 1 = 2 := by decide (config := { native := true })" "forbidden word native")
+    (cons "example : False := by stop rfl" "forbidden word example")
+    (cons "@[builtin_init] def a : IO Unit := pure ()" "forbidden word builtin_init")
+    (cons "@[init] def a : IO Unit := pure ()" "forbidden attribute init")
+    (cons "@[simp, init b] def a : IO Unit := pure ()" "forbidden attribute init")
+    (cons "attribute [ local /- -/ init] a" "forbidden attribute init")
+    (cons "theorem a (init : Nat) : f init = init := by exact b init" "ok")
+    (cons (cat (remap) "theorem a : 1 = 2 := by decide") "line 1: forbidden word term_parser")
+    (cons (zeval "pure ()") "line 1: forbidden word command_parser")
+    (cons "attribute [local tactic_parser] a" "forbidden word tactic_parser")
+    (cons "@[simp, doElem_parser 1] def a := b" "forbidden word doElem_parser")
+    (cons "@[builtin_term_parser] def a := b" "forbidden word builtin_term_parser")
+    (cons "def a := leading_parser \"a\"" "forbidden word leading_parser")
+    (cons "def a : Lean.ParserDescr := .symbol \"a\"" "forbidden word ParserDescr")
+    (cons "def a : Lean.TrailingParserDescr := b" "forbidden word TrailingParserDescr")
+    (cons "def parser (my_parsers a_parser_b : Nat) := my_parsers" "ok")
+    (cons (cat (verso "pure ()") "theorem a : p := b") "line 1: forbidden word verso")
+    (cons "set_option doc.verso.module true" "forbidden word verso")
+    (cons (open-elab "pure ()") "line 2: forbidden word command_elab")
+    (cons (skip-tactic "pure ()") "line 3: forbidden word tactic")
+    (cons "@[command_elab b] def a := c" "forbidden word command_elab")
+    (cons "attribute [local term_elab b] a" "forbidden word term_elab")
+    (cons "@[builtin_macro b] def a := c" "forbidden word builtin_macro")
+    (cons "@[tactic b] def a := c" "forbidden word tactic")
+    (cons "@[csimp] theorem a : @f = @g := b" "forbidden word csimp")
+    (cons "@[delab app.b] def a := c" "forbidden word delab")
+    (cons "@[app_delab b] def a := c" "forbidden word app_delab")
+    (cons "@[app_unexpander b] def a := c" "forbidden word app_unexpander")
+    (cons "simproc a (f _) := b" "forbidden word simproc")
+    (cons "attribute [simproc] a" "forbidden word simproc")
+    (cons "def elaborate (my_elabs a_macro_b tactics : Nat) := my_elabs" "ok")))
+
+;; Each source of module M (which may import Dep) must give a verdict containing the paired text.
+(def- source-cases () -> (list (pair str str))
+  (list
+    (cons "theorem a : 1 = 1 := rfl\n" "ok")
+    (cons "import Dep\n/- sorry /- axiom -/ x -/ -- admit\ntheorem a : 'x' = '\"' := by simp -- sorry\n" "ok")
+    (cons "def s := \"-- sorry /- \\\" axiom\"\ntheorem a' : f' 'a' = '\\'' := x\n" "ok")
+    (cons "theorem a : 1 = 1 := by sorry\n" "line 1: forbidden word sorry")
+    (cons "/- c\n\n -/\r\ntheorem a : 1 = 1 :=\r\n  sorry\r\n" "line 5: forbidden word sorry")
+    (cons "theorem a : p := (sorry)" "forbidden word sorry")
+    (cons (cat "theorem a : p := " (utf8 '(226 159 168)) "sorry" (utf8 '(226 159 169))) "forbidden word sorry")
+    (cons "theorem a : p := foo.sorry" "forbidden word sorry")
+    (cons "theorem a : p := by admit" "forbidden word admit")
+    (cons "theorem a : p := by native_decide" "forbidden word native_decide")
+    (cons "axiom\ta : False" "forbidden word axiom")
+    (cons "  private axiom a : False" "forbidden word axiom")
+    (cons "opaque a : Nat" "forbidden word opaque")
+    (cons "unsafe def a := 1" "forbidden word unsafe")
+    (cons "@[implemented_by b] def a := 1" "forbidden word implemented_by")
+    (cons "@[extern \"c\"] def a := 1" "forbidden word extern")
+    (cons "macro \"x\" : tactic => `(tactic| rfl)" "forbidden word macro")
+    (cons "notation a \" = \" b => True" "forbidden word notation")
+    (cons "set_option debug.skipKernelTC true" "forbidden word skipKernelTC")
+    (cons "prelude\n" "forbidden word prelude")
+    (cons "#eval IO.println 1" "forbidden command #eval")
+    (cons "#exit" "forbidden command #exit")
+    (cons "#print axioms a" "ok")
+    (cons "import Lean\n" "import of Lean is not an earlier module")
+    (cons "import all Dep\n" "import of all is not an earlier module")
+    (cons "theorem a : p := by\n  /- open" "line 2: unclosed comment")
+    (cons "/--/ theorem a : 1 = 1 := rfl" "unclosed comment")
+    (cons "def a := \"open" "unclosed string")
+    (cons "def a <-- b := sorry" "a comment must follow a space")
+    (cons "def a := r\"\\\" -- \"" "raw strings are not supported")
+    (cons "def a := s!\"{b \"-- \"} sorry\"" "a brace in a string could be an interpolation")
+    (cons (cat "def " (utf8 '(194 171)) "a" (utf8 '(194 187)) " := 1") "quoted names are not supported")
+    (cons (cat "def a := " (alpha) "'b'") "ambiguous quote")
+    (cons "end\n" "end without a namespace")
+    (cons "namespace A\n" "is not closed")
+    (cons "theorem" "a theorem has no name")))
+
+;; Check every source verdict.
+(def- check-sources ((cases (list (pair str str)))) -> bool
+  (if (null cases)
+    t
+    (let* ((src (car (car cases))) (got (verdict (lt/check-source "M" src '("Dep")))) (want (cdr (car cases))))
+      (check (if (equal want "ok") (equal got "ok") (has-text got want)) "source" (cat (format-sexp src) " gave " got))
+      (check-sources (cdr cases)))))
+
+;; Visibility and names of declared theorems.
+(def- describe ((xs (list lt/Theorem)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (describe (cdr xs) (cons (cat (if (lt/theorem-private (car xs)) "-" "+") (lt/theorem-name (car xs))) acc))))
+
+;; Namespaces, sections, modifiers, root names and universe lists give the names Lean uses.
+(def- check-names () -> bool
+  (let* ((src (cat "theorem a : p := rfl\nnamespace N.K\nsection\n@[simp] private theorem b' : p := rfl\nend\n"
+                   "private def d := 1\nprotected theorem c.x.{u} : p := rfl\ntheorem _root_.R.e : p := rfl\nmutual\n"
+                   "private nonrec theorem\n  f : p := rfl\nend\nend N.K\nnamespace " (alpha) "\ntheorem x" (alpha) ": p := rfl\n"
+                   "end " (alpha) "\n"))
+         (got (match (lt/check-source "M" src nil)
+                ((Ok xs) (string-join (describe xs nil) " "))
+                ((Err e) e))))
+    (check (equal got (cat "+a -N.K.b' +N.K.c.x +R.e -N.K.f +" (alpha) ".x" (alpha))) "names" got)))
+
+;; Declared theorems of the listing cases.
+(def- declared () -> (list lt/Theorem) (list (lt/make-Theorem nil "M" "a") (lt/make-Theorem t "K" "b")))
+
+;; Environment listings of modules M and K, and what check-env must say.
+(def- env-cases () -> (list (pair str str))
+  (let ((a "module\tM\nconst\ttheorem\tpublic\ta\tpropext,Quot.sound\n") (b "module\tK\nconst\ttheorem\tprivate\tb\t\n"))
+    (list
+      (cons (cat a b "end\t2\n") "ok")
+      (cons (cat a "const\tother\tpublic\td\t\nconst\ttheorem\tderived\td.eq_1\t\n" b "end\t4\n") "ok")
+      (cons (crlf (cat a b "end\t2\n")) "ok")
+      (cons (cat a b) "no end line")
+      (cons "" "no end line")
+      (cons (cat a b "end\t3\n") "unexpected environment line")
+      (cons (cat a "end\t1\n") "unexpected environment line")
+      (cons (cat b a "end\t2\n") "unexpected environment line")
+      (cons (cat "const\ttheorem\tpublic\ta\t\n" b "end\t2\n") "unexpected environment line")
+      (cons (cat a b "end\t2\nmore\n") "unexpected environment line")
+      (cons (cat a "module\tK\nend\t1\n") "not in the compiled environment: private b of K")
+      (cons (cat "module\tM\n" b "end\t1\n") "not in the compiled environment: public a in M")
+      (cons (cat a "const\ttheorem\tpublic\ta\t\n" b "end\t3\n") "not declared in the source: public a in M")
+      (cons (cat a b "const\ttheorem\tpublic\ta\t\n" "end\t3\n") "not declared in the source: public a in K")
+      (cons (cat "module\tM\n" b "const\ttheorem\tpublic\ta\t\n" "end\t2\n") "not declared in the source: public a in K")
+      (cons (cat a "const\ttheorem\tprivate\tb\t\n" b "end\t3\n") "not declared in the source: private b of M")
+      (cons (cat a "const\tunsafe\tpublic\tx\t\n" b "end\t3\n") "unsafe declaration x in M")
+      (cons (cat a "const\tunsafe\tderived\tx\t\n" b "end\t3\n") "unsafe declaration x in M")
+      (cons (cat a "const\taxiom\tpublic\tx\t\n" b "end\t3\n") "axiom declaration x in M")
+      (cons (cat a "const\topaque\tderived\tx\t\n" b "end\t3\n") "opaque declaration x in M")
+      (cons (cat a "const\tother\tderived\tx\tpropext,sorryAx\n" b "end\t3\n") "x in M reaches axiom sorryAx")
+      (cons (cat a "const\tother\tderived\tx\t,\n" b "end\t3\n") "x in M reaches axiom ")
+      (cons (cat a "const\tlemma\tpublic\tx\t\n" b "end\t3\n") "unknown kind of x")
+      (cons (cat a "const\tother\tnone\tx\t\n" b "end\t3\n") "unknown origin of x"))))
+
+;; Check every listing verdict.
+(def- check-env-cases ((cases (list (pair str str)))) -> bool
+  (if (null cases)
+    t
+    (let ((got (verdict (lt/check-env (car (car cases)) '("M" "K") (declared)))) (want (cdr (car cases))))
+      (check (if (equal want "ok") (equal got "ok") (has-text got want)) "listing" (cat (format-sexp (car (car cases))) " gave " got))
+      (check-env-cases (cdr cases)))))
+
+;; A public name may be declared once in the suite and a private one once in its module.
+(def- check-homes () -> bool
+  (let ((homes (lambda ((p bool) (md str) (q bool) (nm str)) -> str
+                 (verdict (lt/theorem-homes (list (lt/make-Theorem p "M" "S.a") (lt/make-Theorem q md nm)) (map))))))
+    (check (equal (homes nil "K" nil "S.a") "duplicate theorem: public S.a in M and K") "homes" "public name in two modules")
+    (check (has-text (homes nil "M" nil "S.a") "duplicate theorem") "homes" "public name twice in a module")
+    (check (has-text (homes t "M" t "S.a") "duplicate theorem") "homes" "private name twice in a module")
+    (check (equal (homes t "K" t "S.a") "ok") "homes" "private name in two modules")
+    (check (equal (homes nil "K" nil "S.b") "ok") "homes" "two names")))
+
+;; Theorems must sit directly in the namespace of their module, if it has one.
+(def- check-spaces () -> bool
+  (let ((stray (lambda ((nm str) (space str)) -> str
+                 (or (lt/misplaced (list (lt/make-Theorem nil "M" nm)) (list (cons "M" space))) "none"))))
+    (check (equal (stray "a" "") "none") "spaces" "root")
+    (check (equal (stray "N.a" "") "N.a") "spaces" "namespace instead of root")
+    (check (equal (stray "N.K.a" "N.K") "none") "spaces" "namespace")
+    (check (equal (stray "a" "N.K") "a") "spaces" "root instead of namespace")
+    (check (equal (stray "N.K.L.a" "N.K") "N.K.L.a") "spaces" "nested namespace")
+    (check (equal (stray "N.Kx.a" "N.K") "N.Kx.a") "spaces" "longer namespace")
+    (check (null (lt/misplaced (list (lt/make-Theorem nil "M" "a")) '(("K" . "N")))) "spaces" "module without a rule")))
+
+;; n copies of s.
+(def- copies ((s str) (n i64) (acc (list str))) -> str (if (fx= n 0) (bytes-concat acc) (copies s (fx- n 1) (cons s acc))))
+
+;; Read src, a million repetitions of one shape, within 5 seconds. Linear work takes about 0.1 seconds, while work that
+;; grows with the square of the size takes from 10 seconds to a minute.
+(def- check-fast ((label str) (src str)) -> bool !io
+  (let* ((from (sys-time-ns)) (got (verdict (lt/check-source "M" src nil))) (ms (fx/ (fx- (sys-time-ns) from) 1000000)))
+    (check (equal got "ok") label got)
+    (check (fx< ms 5000) label (cat "took " (str ms) " ms"))))
+
+;; Blanking is linear in the size of the file and keeps line numbers.
+(def- check-linear () -> bool !io
+  (let ((n 1000000))
+    (check-fast "newlines in a comment" (cat "/- " (copies "\n" n nil) "-/"))
+    (check-fast "newlines in a string" (cat "\"" (copies "\n" n nil) "\""))
+    (check-fast "strings on one line" (copies "\"a\" " n nil))
+    (check-fast "block comments on one line" (copies "/- a -/ " n nil))
+    (check-fast "line comments" (copies "-- a\n" n nil))
+    (check (has-text (verdict (lt/check-source "M" (cat "/- " (copies "\n" 96000 nil) "-/ \"" (copies "\n" 7 nil) "\" sorry") nil))
+                     "line 96008: forbidden word sorry")
+      "line numbers" "a blanked range lost lines")))
+
+;; `#print axioms` reports for the wanted theorems A.a and A.b, and what check-axioms-report must say.
+(def- report-cases () -> (list (pair str str))
+  (let ((a "'A.a' does not depend on any axioms\n") (b "'A.b' depends on axioms: [propext, Classical.choice, Quot.sound]\n"))
+    (list
+      (cons (cat a b) "ok")
+      (cons (crlf (cat b a)) "ok")
+      (cons a "axiom report misses A.b")
+      (cons (cat a a b) "names A.a unexpectedly")
+      (cons (cat a b "'A.c' does not depend on any axioms\n") "names A.c unexpectedly")
+      (cons (cat a "'A.b' depends on axioms: [propext, sorryAx]\n") "A.b depends on axiom sorryAx")
+      (cons (cat a "'A.b' depends on axioms: [propext,\n") "unexpected axiom report line")
+      (cons (cat a b "warning: x\n") "unexpected axiom report line"))))
+
+;; Check every report verdict.
+(def- check-report-cases ((cases (list (pair str str)))) -> bool
+  (if (null cases)
+    t
+    (let ((got (verdict (lt/check-axioms-report (car (car cases)) '("A.a" "A.b")))) (want (cdr (car cases))))
+      (check (if (equal want "ok") (equal got "ok") (has-text got want)) "report" (cat (format-sexp (car (car cases))) " gave " got))
+      (check-report-cases (cdr cases)))))
+
+;; The version field is read exactly, so 4.36.0-rc1 and 14.36.0 stay distinct from 4.36.0.
+(def- check-versions () -> bool
+  (progn
+    (check (equal (result-unwrap-or (lt/lean-version "Lean (version 4.36.0, x86_64, Release)\n") "") "4.36.0") "version" "release")
+    (check (equal (result-unwrap-or (lt/lean-version "Lean (version 4.36.0-rc1, x)\n") "") "4.36.0-rc1") "version" "candidate")
+    (check (has-text (verdict (lt/lean-version "version 4.36.0, x")) "unrecognized") "version" "bare text accepted")
+    (check (has-text (verdict (lt/lean-version "")) "unrecognized") "version" "empty text accepted")))
+
+;; Run every pure check.
+(def- check-pure () -> bool !io
+  (progn
+    (check-sources (source-cases))
+    (check-sources (lexing-cases))
+    (check-sources (word-cases))
+    (check-sources (attribute-cases))
+    (check-names)
+    (check-env-cases (env-cases))
+    (check-homes)
+    (check-spaces)
+    (check-report-cases (report-cases))
+    (check-versions)
+    (check-linear)))
+
+;; ---- Running cases ----
+
+;; Run cases on up to jobs workers and check exit status and output of each.
+(def- run-cases ((cases (list Case)) (jobs i64)) -> bool (!io !fs-ro !exec !actors !try)
+  (judge cases (sh/run-parallel jobs (specs cases nil))))
+
+;; Worker specs with a 10 minute limit each.
+(def- specs ((cases (list Case)) (acc (list (tuple str (list (? str)) (list (pair str (? str))) (? str) i64))))
+    -> (list (tuple str (list (? str)) (list (pair str (? str))) (? str) i64))
+  (if (null cases)
+    (reverse acc)
+    (let ((c (car cases))) (specs (cdr cases) (cons (vec (case-label c) (case-argv c) (case-env c) (case-cwd c) 600) acc)))))
+
+;; Compare results with their cases.
+(def- judge ((cases (list Case)) (rs (list (tuple str i64 str str i64)))) -> bool
+  (if (null cases)
+    (check (null rs) "runner" "extra results")
+    (let* ((c (car cases)) (r (car rs)) (out (cat (at r 2) (at r 3))))
+      (check (and (fx= (at r 1) (case-rc c)) (has-text out (case-want c))) (case-label c)
+        (cat "expected status " (str (case-rc c)) " and " (format-sexp (case-want c)) ", got " (str (at r 1)) "\n" out))
+      (judge (cdr cases) (cdr rs)))))
+
+;; Suite directory names.
+(def- suites () -> (list str) '("fsm" "dw_gpu" "train"))
+
+;; Compiled gate of a suite.
+(def- gate-bin ((x Ctx) (suite str)) -> str (cat (ctx-work x) "/bin/" suite))
+
+;; Scratch directory, created with its parents.
+(def- make-dir ((path str)) -> str !fs (progn (check (sh/mkdir-p path) "scratch" (cat "cannot create " path)) path))
+
+;; Environment of a direct run: no inherited script path or Lean override, and a private TMPDIR.
+(def- clean-env ((tmp str)) -> (list (pair str (? str)))
+  (list (cons "ALIEN_SCRIPT_PATH" nil) (cons "LEAN_BIN" nil) (cons "TMPDIR" tmp)))
+
+;; Pure module and every gate compile under strict types with IR verification.
+(def- check-compile ((x Ctx)) -> bool (!io !fs !exec !actors !try)
+  (let* ((base (list (cat (ctx-root x) "/build/alien") "--lib-dir" (cat (ctx-root x) "/lib")
+                     "--lib-dir" (cat (ctx-root x) "/bench/verify") "--strict-types" "-O2" "--verify-ir"))
+         (cmd (lambda ((file str) (bin str) (caps (list str))) -> Case
+                (make-Case (cat "compile " file) (append base (append caps (list "--file" (cat (ctx-root x) "/" file) "--bin" bin)))
+                           nil (ctx-root x) 0 "Built "))))
+    (make-dir (cat (ctx-work x) "/bin"))
+    (run-cases
+      (list (cmd "bench/verify/lean_text.aln" (gate-bin x "text") (list "--caps" "none"))
+            (cmd "bench/verify/fsm/verify_lean.aln" (gate-bin x "fsm") nil)
+            (cmd "bench/verify/dw_gpu/verify_lean.aln" (gate-bin x "dw_gpu") nil)
+            (cmd "bench/verify/train/verify_lean.aln" (gate-bin x "train") nil))
+      4)))
+
+;; No shell script is left below bench/verify, and each gate is an executable file.
+(def- check-tree ((x Ctx)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "find" (cat (ctx-root x) "/bench/verify") "-name" "*.sh") "")))
+    (check (and (fx= (at r 0) 0) (equal (at r 1) "")) "no shell" (at r 1))
+    (check (and (sh/exec-p (cat (ctx-root x) "/bench/verify/fsm/verify_lean.aln"))
+                (sh/exec-p (cat (ctx-root x) "/bench/verify/dw_gpu/verify_lean.aln"))
+                (sh/exec-p (cat (ctx-root x) "/bench/verify/train/verify_lean.aln")))
+      "gates" "not executable")))
+
+;; ---- Command line, checkout discovery and stub Lean ----
+
+;; Write an executable stub.
+(def- write-stub ((path str) (body str)) -> str (!fs !exec)
+  (progn (write-file path (cat "#!/bin/sh\n" body)) (check (sh/chmod "700" path) "stub" path) path))
+
+;; Bad command lines of one gate exit 2 before anything runs.
+(def- cli-cases ((x Ctx) (suites (list str)) (acc (list Case))) -> (list Case)
+  (if (null suites)
+    acc
+    (let* ((s (car suites))
+           (run (lambda ((args (list str)) (rc i64) (want str)) -> Case
+                  (make-Case (cat s " " (string-join args " ")) (cons (gate-bin x s) args) (clean-env (ctx-work x)) (ctx-root x)
+                             rc want))))
+      (cli-cases x (cdr suites)
+        (append (list (run (list "--help") 0 (cat "usage: bench/verify/" s "/verify_lean.aln"))
+                      (run (list "--skip") 2 "unknown argument \"--skip\"")
+                      (run (list "extra") 2 "unknown argument")
+                      (run (list "") 2 "unknown argument \"\"")
+                      (run (list "--lean") 2 "--lean needs a value")
+                      (run (list "--lean" "") 2 "--lean needs a value")
+                      (run (list "--lean" "--root") 2 "--lean needs a value")
+                      (run (list "--root" "/nonexistent") 2 "no checkout with")
+                      (run (list "--lean" "/nonexistent/lean") 1 "not a trusted executable")
+                      (run (list "--lean" "no-such-lean") 1 "lean not found: no-such-lean"))
+                acc)))))
+
+;; Discovery: a gate that finds the checkout gets as far as the version of the stub Lean, 9.9.9, which fsm refuses.
+(def- root-cases ((x Ctx) (stub str)) -> (list Case) (!fs !exec)
+  (let* ((root (ctx-root x))
+         (work (ctx-work x))
+         (out (make-dir (cat work "/outside")))
+         (copy (make-dir (cat work "/copy/bench/verify/fsm")))
+         (nested (make-dir (cat work "/copy/.build_cache/scripts")))
+         (env (clean-env work))
+         (found "expected Lean 4.36.0, got 9.9.9")
+         (bin (gate-bin x "fsm"))
+         (script (cat root "/bench/verify/fsm/verify_lean.aln"))
+         (link (cat work "/link.aln"))
+         (run (lambda ((label str) (bin str) (path (? str)) (cwd str) (args (list str)) (rc i64) (want str)) -> Case
+                (make-Case label (append (list bin "--lean" stub) args) (append env (list (cons "ALIEN_SCRIPT_PATH" path))) cwd rc want)))
+         (via (lambda ((label str) (cwd str)) -> Case
+                (make-Case label
+                  (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") "--lib-dir" (cat root "/bench/verify") script
+                        "--lean" stub)
+                  env cwd 1 found))))
+    (check (sh/cp-file script (cat copy "/verify_lean.aln")) "fixture" "copy script")
+    (check (sh/cp-file bin (cat nested "/gate")) "fixture" "copy gate")
+    (check (fx= (at (sh/exec-cmd (list "ln" "-s" script link) "") 0) 0) "fixture" "link script")
+    (list (via "alien-run from the root" root)
+          (via "alien-run from a subdirectory" (cat root "/bench/verify/fsm/AlienFSM"))
+          (via "alien-run from outside" out)
+          (run "binary from the root" bin nil root nil 1 found)
+          (run "binary from a subdirectory" bin nil (cat root "/lib/devtools") nil 1 found)
+          (run "binary from outside" bin nil out nil 2 "no checkout with bench/verify/fsm/verify_lean.aln here")
+          (run "binary from outside with --root" bin nil out (list "--root" root) 1 found)
+          (run "relative --root" bin nil (cat root "/lib") (list "--root" "..") 1 found)
+          (run "binary cached in its checkout" (cat nested "/gate") nil out nil 1 found)
+          (run "script path from outside" bin script out nil 1 found)
+          (run "script path of another program" bin (cat root "/tests/tooling/verify_lean_gate_test.aln") root nil 1 found)
+          (run "script path of a missing file" bin (cat out "/bench/verify/fsm/verify_lean.aln") root nil 1 found)
+          (run "relative script path" bin "bench/verify/fsm/verify_lean.aln" out nil 2 "no checkout with")
+          (run "empty script path" bin "" root nil 1 found))))
+
+;; Stub Lean binaries that report success without proving anything, print junk or fail must not pass, and neither must a
+;; leanchecker beside them that fails or that others could replace.
+(def- stub-cases ((x Ctx)) -> (list Case) (!fs !exec)
+  (let* ((work (ctx-work x))
+         (on-audit "case \"$*\" in *audit_env.lean) ")
+         (loose (write-stub (cat (make-dir (cat work "/stub-loose/bin")) "/leanchecker") "exit 0\n"))
+         (ver "[ \"$1\" = --version ] && { echo 'Lean (version 4.36.0, stub)'; exit 0; }\n")
+         (run (lambda ((suite str) (name str) (body str) (want str)) -> Case
+                (make-Case (cat suite " stub " name)
+                           (list (gate-bin x suite) "--lean"
+                                 (write-stub (cat (make-dir (cat work "/stub-" name "/bin")) "/lean") body))
+                           (clean-env work) (ctx-root x) 1 want))))
+    (write-stub (cat (make-dir (cat work "/stub-checker/bin")) "/leanchecker") "echo \"boom $LEAN_SYSROOT $*\"\nexit 3\n")
+    (check (sh/chmod "777" loose) "fixture" "chmod")
+    (list (run "train" "silent" (cat ver "exit 0\n") "environment listing has no end line")
+          (run "train" "no-checker" (cat ver "exit 0\n") "[SKIP] kernel replay: no leanchecker beside lean")
+          (run "train" "checker" (cat ver "[ \"$1\" = --print-prefix ] && echo '" work "/stub-checker'\nexit 0\n")
+               (cat "leanchecker failed with exit status 3\nboom " work
+                    "/stub-checker TrainArenaProofs TrainLoraGrpoProofs diff_planner_check"))
+          (run "train" "loose" (cat ver "exit 0\n") (cat "not a trusted executable: " loose))
+          (run "train" "prefix" (cat ver "[ \"$1\" = --print-prefix ] && exit 4\nexit 0\n") "lean --print-prefix failed with exit status 4")
+          (run "train" "noisy" (cat ver "echo note\n") "lean TrainArenaProofs.lean printed unexpected output\nnote")
+          (run "fsm" "noisy-errors" (cat ver "echo note >&2\n") "lean AlienFSM/Spec.lean printed unexpected output\nnote")
+          (run "train" "noisy-audit" (cat ver on-audit "echo note >&2;; esac\n") "environment audit printed unexpected output\nnote")
+          (run "fsm" "silent-report" (cat ver "exit 0\n") "axiom report misses AlienFSM.canAcceptEof_eq_stackEofOk")
+          (run "train" "forged" (cat ver on-audit "echo '[PASS]';; esac\n") "unexpected environment line")
+          (run "train" "status" (cat ver "echo boom >&2\nexit 3\n") "failed with exit status 3\nboom")
+          (run "train" "no-version" "exit 0\n" "unrecognized lean --version output")
+          (run "train" "bad-version" "exit 7\n" "lean --version failed with exit status 7"))))
+
+;; LEAN_BIN works as --lean does, and the flag wins. A stub that others could replace is refused.
+(def- lean-bin-cases ((x Ctx) (stub str)) -> (list Case) (!fs !exec)
+  (let* ((loose (write-stub (cat (make-dir (cat (ctx-work x) "/loose")) "/lean") "exit 0\n"))
+         (run (lambda ((label str) (env str) (args (list str)) (want str)) -> Case
+                (make-Case label (cons (gate-bin x "fsm") args) (append (clean-env (ctx-work x)) (list (cons "LEAN_BIN" env)))
+                           (ctx-root x) 1 want))))
+    (check (sh/chmod "777" loose) "fixture" "chmod")
+    (list (run "LEAN_BIN" stub nil "got 9.9.9")
+          (run "--lean over LEAN_BIN" "/nonexistent" (list "--lean" stub) "got 9.9.9")
+          (run "replaceable Lean" loose nil "not a trusted executable"))))
+
+;; ---- Live Lean ----
+
+;; One edit of a scratch copy: file below the suite directory, old text ("" writes new as the whole file, new "" removes
+;; it when old is "" too) and new text.
+(struct Edit (file str) (old str) (new str))
+
+;; Private copy of a suite in tree, with the edits applied.
+(def- make-tree ((x Ctx) (suite str) (tree str) (edits (list Edit))) -> str (!fs !exec)
+  (let ((dir (cat tree "/bench/verify/" suite)))
+    (make-dir (cat tree "/bench/verify"))
+    (check (sh/copy-tree (cat (ctx-root x) "/bench/verify/" suite) dir) "fixture" (cat "cannot copy " suite))
+    (check (sh/cp-file (cat (ctx-root x) "/lean-toolchain") (cat tree "/lean-toolchain")) "fixture" "lean-toolchain")
+    (apply-edits dir edits)
+    tree))
+
+;; Apply edits in order.
+(def- apply-edits ((dir str) (edits (list Edit))) -> bool !fs
+  (if (null edits)
+    t
+    (let* ((e (car edits)) (path (cat dir "/" (edit-file e))))
+      (make-dir (sh/dirname path))
+      (cond
+        ((not (equal (edit-old e) "")) (write-file path (replace-one (read-file path) (edit-old e) (edit-new e))))
+        ((equal (edit-new e) "") (sys-unlink path))
+        (t (write-file path (edit-new e))))
+      (apply-edits dir (cdr edits)))))
+
+;; Case that runs the compiled gate of suite on an edited copy with the real Lean. id names its directories.
+(def- live ((x Ctx) (suite str) (id str) (edits (list Edit)) (rc i64) (want str)) -> Case (!fs !exec)
+  (let ((tree (make-tree x suite (cat (ctx-work x) "/live/" id) edits)) (tmp (make-dir (cat (ctx-work x) "/tmp/" id))))
+    (make-Case (cat suite " " id) (list (gate-bin x suite) "--lean" (ctx-lean x) "--root" tree) (clean-env tmp) (ctx-work x) rc want)))
+
+;; First theorem of the train arena proofs, used as an edit anchor.
+(def- anchor () -> str "theorem alignUp256_mod (n : Nat) : alignUp256 n % 256 = 0 := by\n  unfold alignUp256; exact Nat.mul_mod_left _ _\n")
+
+;; Same theorem with another proof.
+(def- anchor-by ((proof str)) -> str (cat "theorem alignUp256_mod (n : Nat) : alignUp256 n % 256 = 0 := by\n  " proof "\n"))
+
+;; Last theorem of the train planner checks, which must stay in the root namespace.
+(def- edge () -> str "theorem diff_edge_h64_dh128 : (calcSlab 0 1 64 128 1 1 128 128 0 1 1 0 0 1).1 % 256 = 0 := rfl\n")
+
+;; Theorems of two DW-GPU modules that nothing else uses.
+(def- join-theorem () -> str
+  "theorem pow2_mask_in_bounds (h k : Nat) :\n    h % (2 ^ k) < 2 ^ k :=\n  Nat.mod_lt h (Nat.two_pow_pos k)\n")
+
+;; The second one.
+(def- rank-theorem () -> str
+  (cat "theorem total_comparator_irrefl (a : CandKey) : " (utf8 '(194 172)) " candLt a a := by\n  unfold candLt; omega\n"))
+
+;; One public theorem that Lean accepts from both modules at once.
+(def- shared-theorem () -> str "theorem _root_.Shared.sameName : 1 = 1 := rfl\n")
+
+;; Case whose suite copy has the entry nm replaced by a symbolic link to the same content outside the copy.
+(def- linked ((x Ctx) (suite str) (id str) (nm str) (want str)) -> Case (!fs !exec)
+  (let* ((c (live x suite id nil 1 want))
+         (at-copy (cat (ctx-work x) "/live/" id "/bench/verify/" suite "/" nm))
+         (away (cat (make-dir (cat (ctx-work x) "/away/" id)) "/moved")))
+    (check (fx= (at (sh/exec-cmd (list "mv" at-copy away) "") 0) 0) "fixture" "move")
+    (check (fx= (at (sh/exec-cmd (list "ln" "-s" away at-copy) "") 0) 0) "fixture" "link")
+    c))
+
+;; Faults that only the text checks or Lean itself can see, each with its message.
+(def- mutants ((x Ctx)) -> (list Case) (!fs !exec)
+  (let* ((arena "TrainArenaProofs.lean")
+         (at-anchor (lambda ((new str)) -> (list Edit) (list (make-Edit arena (anchor) new)))))
+    (list
+      (live x "train" "sorry" (at-anchor (anchor-by "sorry")) 1 "forbidden word sorry")
+      (live x "train" "axiom" (at-anchor (cat "axiom cheat : False\n" (anchor))) 1 "forbidden word axiom")
+      (live x "train" "native" (at-anchor (anchor-by "native_decide")) 1 "forbidden word native_decide")
+      (live x "train" "deleted" (at-anchor "") 1 "expected 77 public and 0 private theorems, found 76 and 0")
+      (live x "train" "hidden" (at-anchor (cat "private " (anchor))) 1 "expected 77 public and 0 private theorems, found 76 and 1")
+      (live x "train" "missing" (list (make-Edit "TrainLoraGrpoProofs.lean" "" "")) 1 "TrainLoraGrpoProofs.lean: missing proof file")
+      (live x "train" "unlisted" (list (make-Edit "Extra.lean" "" "axiom cheat : False\n")) 1 "not listed in verify_lean.aln: Extra.lean")
+      (live x "train" "stop" (at-anchor (anchor-by "stop rfl")) 1 "forbidden word stop")
+      (live x "train" "quiet-stop" (at-anchor (cat "set_option warningAsError false\n" (anchor-by "stop rfl"))) 1
+            "forbidden word warningAsError")
+      (live x "train" "example" (at-anchor (cat "example : False := by stop rfl\n" (anchor))) 1 "forbidden word example")
+      (live x "train" "native-example" (at-anchor (cat "example : 1 + 1 = 2 := by decide +native\n" (anchor))) 1
+            "forbidden word example")
+      (live x "train" "native-config" (at-anchor (anchor-by "decide (native := true)")) 1 "forbidden word native")
+      (live x "train" "init" (at-anchor (cat "@[init] def boom : IO Unit := pure ()\n" (anchor))) 1 "forbidden attribute init")
+      (live x "train" "binder" (at-anchor (cat "binder_predicate x \" >> \" y:term => `($x > $y)\n" (anchor))) 1
+            "forbidden word binder_predicate")
+      (live x "train" "term-parser"
+            (list (make-Edit "diff_planner_check.lean" (edge) (cat (remap) "theorem diff_edge_h64_dh128 : 1 = 2 := by decide\n"))) 1
+            "forbidden word term_parser")
+      (live x "train" "command-parser" (at-anchor (cat (zeval "pure ()") (anchor))) 1 "forbidden word command_parser")
+      (live x "train" "command-elab" (at-anchor (cat (open-elab "pure ()") (anchor))) 1 "forbidden word command_elab")
+      (live x "train" "tactic"
+            (at-anchor (cat (skip-tactic "pure ()") (anchor-by "skip; unfold alignUp256; exact Nat.mul_mod_left _ _"))) 1
+            "forbidden word tactic")
+      (live x "train" "verso" (at-anchor (cat (verso "(pure () : IO Unit)") (anchor))) 1 "forbidden word verso")
+      (live x "train" "ignore-fn" (at-anchor (cat (hush "@[unused_variables_ignore_fn] " "") (anchor))) 1
+            "forbidden attribute unused_variables_ignore_fn")
+      (live x "train" "ignore-fn-command" (at-anchor (cat (hush "" "attribute [unused_variables_ignore_fn] quiet\n") (anchor))) 1
+            "forbidden attribute unused_variables_ignore_fn")
+      (live x "train" "ignore-fn-mixed" (at-anchor (cat (hush "@[simp, unused_variables_ignore_fn] " "") (anchor))) 1
+            "forbidden attribute unused_variables_ignore_fn")
+      (live x "train" "linter" (at-anchor (cat "set_option linter.unusedVariables false\ndef spare (n : Nat) : Nat := 0\n" (anchor))) 1
+            "forbidden word linter")
+      (live x "train" "dsimproc" (at-anchor (cat "dsimproc quick (alignUp256 _) := fun _ => pure .continue\n" (anchor))) 1
+            "forbidden word dsimproc")
+      (live x "train" "dsimproc-attribute" (at-anchor (cat "@[dsimproc] " (anchor))) 1 "forbidden word dsimproc")
+      (live x "train" "try-tactic" (at-anchor (cat "@[try_tactic] " (anchor))) 1 "forbidden attribute try_tactic")
+      (live x "train" "doc-role" (at-anchor (cat "@[doc_role] " (anchor))) 1 "forbidden attribute doc_role")
+      (live x "train" "print" (at-anchor (cat (anchor) "#print axioms alignUp256_mod\n")) 1
+            "lean TrainArenaProofs.lean printed unexpected output")
+      (live x "train" "char" (at-anchor (cat "def glued : Char := 'a'notation \"zz\" => True\n" (anchor))) 1 "forbidden word notation")
+      (live x "train" "number" (at-anchor (cat "def glued : Nat := 1notation \"zz\" => True\n" (anchor))) 1
+            "ambiguous number 1notation")
+      (live x "train" "quote" (at-anchor (cat (hiding "p.1") (anchor))) 1 "ambiguous quote")
+      (live x "train" "comment" (list (make-Edit "TrainArenaProofs.lean" "" (cat "/-/- -/\nimport Std\n-- -/\n" (anchor)))) 1
+            "import of Std is not an earlier module")
+      (live x "train" "moved" (list (make-Edit "diff_planner_check.lean" (edge) (cat "namespace Elsewhere\n" (edge) "end Elsewhere\n"))) 1
+            "theorem is outside the namespace of its module: Elsewhere.diff_edge_h64_dh128")
+      (live x "train" "to-root" (at-anchor (replace-one (anchor) "theorem " "theorem _root_.")) 1
+            "theorem is outside the namespace of its module: alignUp256_mod")
+      (live x "train" "nested-file" (list (make-Edit "sub/Extra.lean" "" "axiom cheat : False\n")) 1
+            "not listed in verify_lean.aln: sub/Extra.lean")
+      (live x "train" "hidden-file" (list (make-Edit ".lean" "" "axiom cheat : False\n")) 1 "not listed in verify_lean.aln: .lean")
+      (live x "train" "odd-file" (list (make-Edit "a\nb.lean" "" "axiom cheat : False\n")) 1 "not listed in verify_lean.aln: a\nb.lean")
+      (live x "fsm" "outer-file" (list (make-Edit "Evil.lean" "" "axiom cheat : False\n")) 1 "not listed in verify_lean.aln: Evil.lean")
+      (live x "train" "empty-file" (list (make-Edit "diff_planner_check.lean" "" "\n") (make-Edit "diff_planner_check.lean" "\n" "")) 1
+            "diff_planner_check.lean: not a regular file with text: regular empty file")
+      (linked x "train" "linked-file" "TrainLoraGrpoProofs.lean"
+              "TrainLoraGrpoProofs.lean: not a regular file with text: symbolic link")
+      (linked x "fsm" "linked-directory" "AlienFSM" "AlienFSM/Spec.lean: missing proof file")
+      (live x "dw_gpu" "shared"
+            (list (make-Edit "DwHashJoinProofs.lean" (join-theorem) (shared-theorem)) (make-Edit "DwPqQuantProofs.lean" (rank-theorem) (shared-theorem)))
+            1 "duplicate theorem: public Shared.sameName in DwHashJoinProofs and DwPqQuantProofs")
+      (live x "train" "false" (at-anchor (cat "theorem alignUp256_mod (n : Nat) : alignUp256 n = n := by\n  unfold alignUp256; omega\n"))
+            1 "lean TrainArenaProofs.lean failed with exit status 1")
+      (live x "train" "warning" (at-anchor (cat "def spare (n : Nat) : Nat := 0\n" (anchor))) 1 "is not explicitly referenced")
+      (live x "train" "partial" (at-anchor (cat "partial def spin (n : Nat) : Nat := spin (n + 1)\n" (anchor))) 1
+            "opaque declaration AlienTrain.Arena.spin in TrainArenaProofs")
+      (live x "train" "nested" (at-anchor (cat (anchor) "\ntheorem extra : True := helper\nwhere theorem helper : True := trivial\n")) 1
+            "expected 77 public")
+      (live x "dw_gpu" "sorry-crlf"
+            (list (make-Edit "DwPqQuantProofs.lean" "" "/- x -/\r\nnamespace AlienDwGpu.PqQuant\r\ntheorem a : 1 = 2 :=\r\n  sorry\r\n"))
+            1 "DwPqQuantProofs.lean: line 4: forbidden word sorry")
+      (live x "fsm" "renamed" (list (make-Edit "AlienFSM/Bitmask.lean" "theorem mask_soundness" "theorem mask_soundness_x")) 1
+            "headline theorem is not declared: AlienFSM.mask_soundness")
+      (live x "fsm" "report" (list (make-Edit "AlienFSM/Audit.lean" "#print axioms AlienFSM.mask_soundness\n" "")) 1
+            "axiom report misses AlienFSM.mask_soundness"))))
+
+;; Unchanged copies must pass: with CRLF line ends, below a path with spaces and quotes, under foreign locale and Lean
+;; variables, and without Lean on PATH.
+(def- positives ((x Ctx)) -> (list Case) (!fs !exec)
+  (let* ((root (ctx-root x))
+         (read (lambda ((file str)) -> str (read-file (cat root "/bench/verify/train/" file))))
+         (tree (make-tree x "train" (cat (ctx-work x) "/live/" (odd-name)) nil))
+         (tmp (make-dir (cat (ctx-work x) "/tmp/" (odd-name))))
+         (hostile (list (cons "LC_ALL" "tr_TR.UTF-8") (cons "LANG" "de_DE.ISO-8859-1") (cons "LANGUAGE" "de") (cons "LEAN_PATH" "/nonexistent")
+                        (cons "LEAN_SYSROOT" "/nonexistent") (cons "LEAN_SRC_PATH" ":") (cons "PATH" "/usr/bin:/bin") (cons "CDPATH" "/"))))
+    (list (live x "train" "crlf"
+                (list (make-Edit "TrainArenaProofs.lean" "" (crlf (read "TrainArenaProofs.lean")))
+                      (make-Edit "TrainLoraGrpoProofs.lean" "" (crlf (read "TrainLoraGrpoProofs.lean")))
+                      (make-Edit "diff_planner_check.lean" "" (crlf (read "diff_planner_check.lean"))))
+                0 "[PASS] AlienTrain-GPU Lean proofs: 77 public and 0 private")
+          (make-Case "train hostile paths and environment" (list (gate-bin x "train") "--lean" (ctx-lean x) "--root" tree)
+                     (append (clean-env tmp) hostile) (ctx-work x) 0 "[PASS] AlienTrain-GPU Lean proofs: 77 public and 0 private")
+          (live x "train" "safe-attributes"
+                (list (make-Edit "TrainArenaProofs.lean" (anchor)
+                                 (cat "@[reducible] def same (n : Nat) : Nat := n\n@[local simp] " (anchor) "attribute [-simp] alignUp256_mod\n"
+                                      "attribute [simp] alignUp256_mod\n")))
+                0 "[PASS] AlienTrain-GPU Lean proofs: 77 public and 0 private")
+          (live x "dw_gpu" "clean" nil 0 "[PASS] AlienDW-GPU Lean proofs: 78 public and 0 private")
+          (live x "fsm" "clean" nil 0 "[PASS] AlienFSM Lean proofs: 35 public and 9 private")
+          (make-Case "colon in TMPDIR" (list (gate-bin x "train") "--lean" (ctx-lean x))
+                     (clean-env (make-dir (cat (ctx-work x) "/tmp/a:b"))) root 1 "TMPDIR must not contain a colon"))))
+
+;; Lean itself on one file: its reading of the text that lexing-cases and word-cases refuse. nope is an unknown name, whose
+;; error shows that Lean read the line as code.
+(def- readings ((x Ctx)) -> (list Case) (!fs !exec)
+  (let* ((dir (make-dir (cat (ctx-work x) "/readings")))
+         (nope "Unknown identifier `nope`")
+         (zz "notation \"zz\" => True\ntheorem b : zz := trivial\n#check nope\n")
+         (run (lambda ((id str) (src str) (rc i64) (want str)) -> Case
+                (let ((file (cat dir "/" id ".lean")))
+                  (write-file file src)
+                  (make-Case (cat "Lean reads " id) (list (ctx-lean x) "-DwarningAsError=true" file) nil (ctx-root x) rc want))))
+         (quoted (lambda ((numeral str)) -> str (cat "def p := (1, 2)\ndef a := " numeral "'\"'\n#check nope\n-- \"\n"))))
+    (list (run "nested-opener" "/-/- -/\nimport Nope\n-- -/\n" 1 "unknown module prefix 'Nope'")
+          (run "nested-comment" "/- /- -/\nimport Nope\n-- -/\n" 0 "")
+          (run "doc-opener" "/--/- -/\n#check nope\n-- -/\ntheorem a : True := trivial\n" 0 "")
+          (run "char-notation" (cat "def a := 'a'" zz) 1 nope)
+          (run "char-sorry" "def a := 'a'sorry\n" 1 "unexpected token 'sorry'")
+          (run "char-macro" "def a := 'a'macro \"zz\" : term => `(1)\ndef b := zz\n" 0 "")
+          (run "char-unsafe" "def a := 'a'unsafe def b := 1\n#check nope\n" 1 nope)
+          (run "char-initialize" "def a := 'a'initialize b : Nat <- pure 1\n#check b\n" 0 "b : Nat")
+          (run "number-notation" (cat "def a := 1" zz) 1 nope)
+          (run "field-notation" (cat "def p := (1, 2)\ndef a := p.1" zz) 1 nope)
+          (run "hex-notation" (cat "def a := 0xF" zz) 1 nope)
+          (run "number-quote" (quoted "1") 1 nope)
+          (run "field-quote" (quoted "p.1") 1 nope)
+          (run "hex-quote" (quoted "0xF") 1 nope)
+          (run "quiet-example" "set_option warningAsError false\nexample : False := by stop rfl\n" 0 "declaration uses `sorry`")
+          (run "silent-example" "set_option warn.sorry false\nexample : False := by stop rfl\n" 0 "")
+          (run "native-example" "example : 1 + 1 = 2 := by decide (native := true)\n" 0 "")
+          (run "term-parser" (cat (remap) "theorem a : 1 = 2 := by decide\n#print axioms a\n") 0 "'a' does not depend on any axioms")
+          (run "command-parser" (zeval "IO.println \"ran\"") 0 "ran")
+          (run "command-elab" (open-elab "IO.println \"ran\"") 0 "ran")
+          (run "tactic" (cat (skip-tactic "IO.println \"ran\"") "theorem a : True := by skip; trivial\n") 0 "ran")
+          (run "unused" (hush "" "") 1 "is not explicitly referenced")
+          (run "linter" "set_option linter.unusedVariables false\ndef spare (n : Nat) : Nat := 0\n" 0 "")
+          (run "ignore-fn" (hush "@[unused_variables_ignore_fn] " "") 0 "")
+          (run "ignore-fn-command" (hush "" "attribute [unused_variables_ignore_fn] quiet\n") 0 "")
+          (run "ignore-fn-mixed" (hush "@[simp, unused_variables_ignore_fn] " "") 0 "")
+          (run "verso" (cat (verso "nope") "theorem a : True := trivial\n") 1 "Unknown identifier `nope`"))))
+
+;; A Lean that slips a proof of False past the kernel into one module, which only leanchecker sees: the constant has no
+;; source position and reaches no axiom.
+(def- forger ((x Ctx)) -> Case (!fs !exec)
+  (let* ((dir (make-dir (cat (ctx-work x) "/forger")))
+         (tmp (make-dir (cat (ctx-work x) "/tmp/forger")))
+         (lean (ctx-lean x))
+         (file (cat dir "/TrainLoraGrpoProofs.lean")))
+    (write-file (cat dir "/tail")
+      (cat "open Lean Elab Command in\nset_option debug.skipKernelTC true in\nrun_cmd liftCoreM <| addDecl (.thmDecl { name := `forged, "
+           "levelParams := [], type := mkConst ``False, value := mkConst ``True.intro })\n"))
+    (make-Case "train forged module"
+      (list (gate-bin x "train") "--lean"
+            (write-stub (cat dir "/lean")
+              (cat "case \"$*\" in */TrainLoraGrpoProofs.lean)\n{ echo 'import Lean'; cat \"$6\" '" dir "/tail'; } > '" file "'\n"
+                   "exec '" lean "' \"$1\" -R '" dir "' -o \"$5\" '" file "';;\nesac\nexec '" lean "' \"$@\"\n")))
+      (clean-env tmp) (ctx-root x) 1 "leanchecker failed with exit status 1")))
+
+;; The listing program against a compiled module: hand-written unsafe, opaque and axiom declarations are refused, and the
+;; unsafe tag reader that Lean adds to an enumeration is not.
+(def- check-listing ((x Ctx) (id str) (src str) (want str)) -> bool (!fs !exec)
+  (let* ((dir (make-dir (cat (ctx-work x) "/listing/" id)))
+         (lean (lambda ((args (list str))) -> str
+                 (let ((r (sh/exec-in-dir (ctx-root x) (list (cons "LEAN_PATH" dir)) (cons (ctx-lean x) args) "")))
+                   (check (fx= (at r 0) 0) id (cat (at r 1) (at r 2)))
+                   (at r 1)))))
+    (write-file (cat dir "/M.lean") src)
+    (write-file (cat dir "/audit.lean") (lt/env-program '("M")))
+    (lean (list "-R" dir "-o" (cat dir "/M.olean") (cat dir "/M.lean")))
+    (let ((got (verdict (lt/check-env (lean (list (cat dir "/audit.lean"))) '("M") nil))))
+      (check (if (equal want "ok") (equal got "ok") (has-text got want)) (cat "listing " id) got))))
+
+;; Every scratch directory was removed, and no copy gained a file.
+(def- check-clean ((x Ctx)) -> bool !exec
+  (let ((left (sh/exec-cmd (list "find" (cat (ctx-work x) "/tmp") (cat (ctx-work x) "/live") "(" "-name" "alien-lean-gate*" "-o"
+                                 "-name" "*.olean" "-o" "-name" "build" ")") "")))
+    (check (and (fx= (at left 0) 0) (equal (at left 1) "")) "cleanup" (at left 1))))
+
+;; Run the live cases, or return the reason they cannot run.
+(def- check-live ((x Ctx)) -> (? str) (!io !fs !exec !actors !try)
+  (let* ((lean (ctx-lean x))
+         (r (if (equal lean "") (vec 127 "" "") (sh/exec-in-dir (ctx-root x) nil (list lean "--version") ""))))
+    (cond
+      ((equal lean "") "lean not found")
+      ((not (string-eq-at (at r 1) 0 "Lean (version 4.36.0,")) "Lean 4.36.0 not found")
+      (t (progn
+           (check-listing x "enum" "inductive K | a | b\ndef c : K := .a\n" "ok")
+           (check-listing x "unsafe" "unsafe def u : Nat := 1\n" "unsafe declaration u in M")
+           (check-listing x "tag-reader" "inductive K | mk (n : Nat)\nunsafe def K.ctorIdx._impl : Nat := 0\n"
+                          "unsafe declaration K.ctorIdx._impl in M")
+           (check-listing x "unsafe-inductive" "unsafe inductive Bad | mk (f : Bad -> Nat)\n" "unsafe declaration Bad")
+           (check-listing x "opaque" "opaque o : Nat\n" "opaque declaration o in M")
+           (check-listing x "axiom" "axiom z : False\n" "axiom declaration z in M")
+           (check-listing x "stop" "theorem s : 1 = 2 := by stop rfl\n" "s in M reaches axiom sorryAx")
+           (run-cases (readings x) 4)
+           (run-cases (cons (forger x) (append (positives x) (mutants x))) 4)
+           (check-clean x)
+           nil)))))
+
+;; ---- Entry ----
+
+;; Checkout root: this script's, or the current directory for a binary started without a script path.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (root (if (equal script "") (or (sh/cwd) ".") (sh/dirname (sh/dirname (sh/dirname script))))))
+    (check (sh/file-p (cat root "/bench/verify/fsm/verify_lean.aln")) "checkout" "run from the repository root")
+    root))
+
+;; Run every check in a private directory and return the reason live checks were skipped, or nil.
+(def- run-all () -> (? str) (!io !fs !fs-ro !exec !actors !try)
+  (let ((root (repo-root)))
+    (check-pure)
+    (sh/with-temp-dir "verify-lean-gate-test"
+      (lambda ((work str)) -> (? str)
+        (let* ((x (make-Ctx root work (or (sh/find-lean) "")))
+               (stub (write-stub (cat work "/lean-9") "echo 'Lean (version 9.9.9, stub)'\n")))
+          (check-tree x)
+          (check-compile x)
+          (run-cases (cli-cases x (suites) nil) 4)
+          (run-cases (append (root-cases x stub) (append (lean-bin-cases x stub) (stub-cases x))) 4)
+          (check-live x))))))
+
+;; Report the verdict.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (strict (equal args '("--require-lean"))))
+    (if (not (or (null args) strict))
+      (progn (print-err "usage: tests/tooling/verify_lean_gate_test.aln [--require-lean]") 2)
+      (match (rio/try-result run-all)
+        ((Err e) (progn (print-err (cat "[FAIL] verify_lean_gate_test " e)) 1))
+        ((Ok why)
+         (cond
+           ((null why) (progn (print "[PASS] verify_lean_gate_test: all pure, command line, discovery, stub and live Lean checks passed") 0))
+           (strict (progn (print-err (cat "[FAIL] verify_lean_gate_test: " why)) 1))
+           (t (progn (print (cat "[SKIP] verify_lean_gate_test live checks: " why)) (print "[PASSED-WITH-SKIPS] verify_lean_gate_test") 0))))))))

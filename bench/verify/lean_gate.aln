@@ -1,0 +1,329 @@
+;;; bench/verify/lean_gate.aln -- Fail-closed Lean 4 gate for one directory of Init-only proof modules
+;;; Usage:
+;;;   (import lean_gate :as lg)
+;;;   (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (lg/run-gate suite (cdr (sys-argv))))
+;;; bench/verify/{fsm,dw_gpu,train}/verify_lean.aln each describe a Suite and call run-gate, which:
+;;;   - requires exactly the listed .lean files, as regular files, anywhere below the directory, and refuses forbidden
+;;;     words, foreign imports and text that Lean could read another way (lean_text);
+;;;   - compiles a private copy of the text it checked, in order, with -DwarningAsError=true, and refuses any output
+;;;     other than the report below;
+;;;   - replays the compiled modules through the kernel with leanchecker, when it is installed beside lean;
+;;;   - lists every constant of the compiled modules from outside them. Each may use only propext, Classical.choice and
+;;;     Quot.sound, and the written theorems must be exactly those in the source, in the pinned numbers;
+;;;   - requires the headline theorems of the suite, if any, in the source and in the `#print axioms` report of the last
+;;;     module.
+;;; Exit status: 0 when every check passes, 1 when one fails, 2 for a bad command line or no checkout. The checkout tree
+;;; is never written. A signal ends the process at once and leaves alien-lean-gate.* in TMPDIR.
+
+(module lean_gate
+  (import result)
+  (import result_io :as rio)
+  (import macros :as m)
+  (import sh :as sh)
+  (import lean_text :as lt)
+  (export Suite make-Suite run-gate)
+
+  ;; One proof directory: display title, directory below the checkout, module names in build order, required Lean version
+  ;; ("" accepts any), pinned numbers of public and private theorems, the theorems the last module must report, and
+  ;; modules paired with the namespace that must directly hold their theorems, where "" is the root.
+  (struct Suite (title str) (dir str) (modules (list str)) (version str) (public i64) (private i64) (headline (list str))
+                (spaces (list (pair str str))))
+
+  ;; Parsed command line; empty strings mark absent options.
+  (struct Opts (lean str) (root str) (help bool))
+
+  ;; Tools and places of one run: suite, absolute proof directory, lean and timeout binaries, and the scratch directory.
+  (struct Run (suite Suite) (dir str) (lean str) (timeout str) (work str))
+
+  ;; Process result.
+  (struct Ran (rc i64) (out str) (err str))
+
+  ;; ---- Command line and checkout ----
+
+  ;; Parse --lean FILE, --root DIR and --help, refusing everything else.
+  (def- parse-opts ((args (list str)) (o Opts)) -> (Result Opts str)
+    (if (null args)
+      (Ok o)
+      (let ((a (car args)))
+        (cond
+          ((or (equal a "--help") (equal a "-h")) (parse-opts (cdr args) (opts-with-help o t)))
+          ((not (or (equal a "--lean") (equal a "--root"))) (Err (cat "unknown argument " (format-sexp a))))
+          ((or (null (cdr args)) (equal (cadr args) "") (string-eq-at (cadr args) 0 "--")) (Err (cat a " needs a value")))
+          ((equal a "--lean") (parse-opts (cddr args) (opts-with-lean o (cadr args))))
+          (t (parse-opts (cddr args) (opts-with-root o (cadr args))))))))
+
+  ;; Path of the suite's own script below a checkout, which marks a directory as a checkout.
+  (def- script-of ((s Suite)) -> str (cat (suite-dir s) "/verify_lean.aln"))
+
+  ;; Nearest directory at or above the absolute path p that holds the marker file, or nil.
+  (def- ancestor-with ((p str) (marker str)) -> (? str) !fs-ro
+    (cond
+      ((sh/file-p (sh/path-join p marker)) p)
+      ((or (equal p "/") (not (string-eq-at p 0 "/"))) nil)
+      (t (ancestor-with (sh/dirname p) marker))))
+
+  ;; Checkout named by a script path that ends in the marker, or nil. A path inherited from another script is ignored.
+  (def- root-of-script ((path str) (marker str)) -> (? str) !fs-ro
+    (let* ((tail (cat "/" marker)) (k (fx- (len path) (len tail))))
+      (if (and (fx> k 0) (string-eq-at path k tail) (string-eq-at path 0 "/") (sh/file-p path)) (sub path 0 k) nil)))
+
+  ;; Canonical checkout root: --root, else the checkout of the running script, of this executable, or of the current
+  ;; directory.
+  (def- find-root ((s Suite) (named str)) -> (Result str str) (!fs-ro !exec)
+    (let* ((marker (script-of s))
+           (hit
+             (cond
+               ((equal named "")
+                (or (root-of-script (sh/getenv-or "ALIEN_SCRIPT_PATH" "") marker)
+                    (ancestor-with (or (sys-readlink "/proc/self/exe") "") marker)
+                    (ancestor-with (or (sh/cwd) "") marker)))
+               ((sh/file-p (sh/path-join named marker)) named)
+               (t nil)))
+           ((root (? str)) (if (null hit) nil (sh/realpath-existing hit))))
+      (if (null root)
+        (Err (cat "no checkout with " marker (if (equal named "") " here (use --root DIR)" (cat " at " named))))
+        (Ok root))))
+
+  ;; Lean binary: --lean, LEAN_BIN, or the usual install directories and PATH. A bare name is looked up on PATH, and a
+  ;; path must not be replaceable by other users.
+  (def- find-lean ((named str)) -> (Result str str) (!fs-ro !exec)
+    (let* ((want (if (equal named "") (sh/getenv-or "LEAN_BIN" "") named))
+           ((hit (? str))
+            (cond
+              ((equal want "") (sh/find-lean))
+              ((fx< (bytes-find-byte want 0 47) 0) (sh/which want))
+              (t (sh/abs-path want)))))
+      (cond
+        ((null hit) (Err (if (equal want "") "lean not found (install Lean 4 or use --lean FILE)" (cat "lean not found: " want))))
+        ((sh/safe-exe-p hit) (Ok hit))
+        (t (Err (cat "not a trusted executable: " hit))))))
+
+  ;; ---- Running Lean ----
+
+  ;; Scratch subdirectories for the checked sources and the compiled modules.
+  (def- src-dir ((r Run)) -> str (sh/path-join (run-work r) "src"))
+
+  ;; Directory of the .olean files, the only LEAN_PATH entry.
+  (def- olean-dir ((r Run)) -> str (sh/path-join (run-work r) "olean"))
+
+  ;; Relative path of a module file with the given extension.
+  (def- module-path ((md str) (ext str)) -> str (cat (string-join (lt/split-on md 46) "/") ext))
+
+  ;; Run a command in the proof directory, where elan picks the checkout's toolchain, in the C locale, with a 15 minute
+  ;; limit and further environment changes. No shell runs in between, since one would print its own warning about an
+  ;; inherited locale that is not installed.
+  (def- exec-tool ((r Run) (env (list (pair str (? str)))) (argv (list str))) -> Ran !exec
+    (let ((x (sh/exec-env
+               (append (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil) (cons "LEAN_PATH" (olean-dir r))) env)
+               (append (list "/usr/bin/env" "-C" (run-dir r) (run-timeout r) "-k" "5" "--" "900") argv) "")))
+      (make-Ran (at x 0) (at x 1) (at x 2))))
+
+  ;; Run Lean.
+  (def- exec-lean ((r Run) (args (list str))) -> Ran !exec (exec-tool r nil (cons (run-lean r) args)))
+
+  ;; Absolute path of a system tool.
+  (def- system-tool ((nm str)) -> (Result str str) (!fs-ro !exec)
+    (let ((hit (sh/sys-which nm))) (if (null hit) (Err (cat nm " not found")) (Ok hit))))
+
+  ;; Remove every occurrence of old from s, so that messages name files as the suite does.
+  (def- without ((s str) (old str) (i i64) (acc (list str))) -> str
+    (let ((h (string-find s old i)))
+      (if (fx< h 0)
+        (bytes-concat (reverse (cons (sub s i (len s)) acc)))
+        (without s old (fx+ h (len old)) (cons (sub s i h) acc)))))
+
+  ;; Everything a run printed.
+  (def- shown ((r Run) (x Ran)) -> str (without (cat (ran-out x) (ran-err x)) (cat (src-dir r) "/") 0 nil))
+
+  ;; Output of a run that must succeed, else an error with everything it printed.
+  (def- need-ok ((r Run) (what str) (x Ran)) -> (Result str str)
+    (if (fx= (ran-rc x) 0)
+      (Ok (ran-out x))
+      (Err (cat what " failed with exit status " (str (ran-rc x)) (if (fx= (ran-rc x) 124) " (time limit)" "") "\n"
+                (shown r x)))))
+
+  ;; Output of a run that must succeed with nothing on standard error, and nothing at all unless report.
+  (def- need-quiet ((r Run) (what str) (x Ran) (report bool)) -> (Result str str)
+    (m/let-result ((out (need-ok r what x)))
+      (if (and (equal (ran-err x) "") (or report (equal out "")))
+        (Ok out)
+        (Err (cat what " printed unexpected output\n" (shown r x))))))
+
+  ;; Report the Lean version and compare it with the pinned one.
+  (def- check-version ((r Run)) -> (Result bool str) (!io !exec)
+    (let ((want (suite-version (run-suite r))))
+      (m/let-result ((out (need-ok r "lean --version" (exec-lean r (list "--version"))))
+                     (got (lt/lean-version out)))
+        (print (string-join (lt/lines-of out) "\n"))
+        (if (or (equal want "") (equal got want)) (Ok t) (Err (cat "expected Lean " want ", got " got))))))
+
+  ;; ---- Sources ----
+
+  ;; Checked text of the suite: module names with their sources, in order, and the theorems they declare.
+  (struct Checked (sources (list (pair str str))) (theorems (list lt/Theorem)))
+
+  ;; First string of xs that is not in ys, or nil.
+  (def- first-outside ((xs (list str)) (ys (list str))) -> (? str)
+    (cond ((null xs) nil) ((null (member (car xs) ys)) (car xs)) (t (first-outside (cdr xs) ys))))
+
+  ;; File of each module below the proof directory, in order.
+  (def- module-files ((mods (list str))) -> (list str)
+    (if (null mods) nil (cons (module-path (car mods) ".lean") (module-files (cdr mods)))))
+
+  ;; Paths of `find . -print0`, without their leading `./`.
+  (def- found-paths ((xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) "") (found-paths (cdr xs) acc))
+      (t (found-paths (cdr xs) (cons (sub (car xs) 2 (len (car xs))) acc)))))
+
+  ;; First of files whose `stat -c %F` line is not that of a non-empty regular file, or nil.
+  (def- irregular ((files (list str)) (kinds (list str))) -> (? str)
+    (cond
+      ((null files) nil)
+      ((or (null kinds) (not (equal (car kinds) "regular file")))
+       (cat (car files) ": not a regular file with text: " (if (null kinds) "no type" (car kinds))))
+      (t (irregular (cdr files) (cdr kinds)))))
+
+  ;; Require exactly the module files below the proof directory, hidden names and subdirectories included, and each a
+  ;; regular file. Neither find nor stat follows a symbolic link here.
+  (def- check-files ((r Run)) -> (Result bool str) (!fs-ro !exec)
+    (let ((files (module-files (suite-modules (run-suite r)))))
+      (m/let-result ((find (system-tool "find"))
+                     (stat (system-tool "stat"))
+                     (out (need-ok r "find" (exec-tool r nil (list find "." "-name" "*.lean" "-print0"))))
+                     (found (Ok (found-paths (lt/split-on out 0) nil))))
+        (let ((extra (first-outside found files)) (lost (first-outside files found)))
+          (cond
+            ((not (null extra)) (Err (cat "proof file is not listed in verify_lean.aln: " extra)))
+            ((not (null lost)) (Err (cat lost ": missing proof file")))
+            (t (m/let-result ((kinds (need-ok r "stat" (exec-tool r nil (append (list stat "-c" "%F" "--") files)))))
+                 (let ((bad (irregular files (lt/lines-of kinds)))) (if (null bad) (Ok t) (Err bad))))))))))
+
+  ;; Read and check every module once. Later steps use these bytes, not the files.
+  (def- read-modules ((r Run) (mods (list str)) (done (list str)) (c Checked)) -> (Result Checked str) (!fs-ro !try)
+    (if (null mods)
+      (Ok (make-Checked (reverse (checked-sources c)) (checked-theorems c)))
+      (let* ((md (car mods))
+             (rel (module-path md ".lean"))
+             (path (sh/path-join (run-dir r) rel))
+             (text (if (sh/file-p path) (rio/try-read-file path) (Err "missing proof file"))))
+        (match (result-and-then text (lambda ((src str)) -> (Result (list lt/Theorem) str) (lt/check-source md src done)))
+          ((Err e) (Err (cat rel ": " e)))
+          ((Ok ths)
+           (read-modules r (cdr mods) (cons md done)
+             (make-Checked (cons (cons md (result-unwrap-or text "")) (checked-sources c))
+                           (append (checked-theorems c) ths))))))))
+
+  ;; Check the files, every source, the names of the theorems and their pinned counts.
+  (def- check-sources ((r Run)) -> (Result Checked str) (!fs-ro !exec !try)
+    (let ((s (run-suite r)))
+      (m/let-result ((_f (check-files r))
+                     (c (read-modules r (suite-modules s) nil (make-Checked nil nil)))
+                     (_u (lt/theorem-homes (checked-theorems c) (map))))
+        (let ((lost (lt/undeclared (suite-headline s) (checked-theorems c)))
+              (stray (lt/misplaced (checked-theorems c) (suite-spaces s)))
+              (pub (lt/count-visibility (checked-theorems c) nil 0)) (priv (lt/count-visibility (checked-theorems c) t 0)))
+          (cond
+            ((not (and (fx= pub (suite-public s)) (fx= priv (suite-private s))))
+             (Err (cat "expected " (str (suite-public s)) " public and " (str (suite-private s)) " private theorems, found "
+                       (str pub) " and " (str priv))))
+            ((not (null lost)) (Err (cat "headline theorem is not declared: " lost)))
+            ((not (null stray)) (Err (cat "theorem is outside the namespace of its module: " stray)))
+            (t (Ok c)))))))
+
+  ;; ---- Compiled modules ----
+
+  ;; Compile the checked sources in order and return the output of the last one, the only one that may print, and only when
+  ;; the suite has headline theorems.
+  (def- compile-all ((r Run) (srcs (list (pair str str))) (last str)) -> (Result str str) (!io !fs !exec)
+    (if (null srcs)
+      (Ok last)
+      (let* ((md (car (car srcs)))
+             (rel (module-path md ".lean"))
+             (src (sh/path-join (src-dir r) rel))
+             (obj (sh/path-join (olean-dir r) (module-path md ".olean"))))
+        (if (not (and (sh/mkdir-p (sh/dirname src)) (sh/mkdir-p (sh/dirname obj))))
+          (Err (cat "cannot create scratch directories in " (run-work r)))
+          (progn
+            (write-file src (cdr (car srcs)))
+            (m/let-result ((out (need-quiet r (cat "lean " rel)
+                                  (exec-lean r (list "-DwarningAsError=true" "-R" (src-dir r) "-o" obj src))
+                                  (and (null (cdr srcs)) (not (null (suite-headline (run-suite r))))))))
+              (print (cat "[OK] " rel))
+              (compile-all r (cdr srcs) out)))))))
+
+  ;; Replay the compiled modules through the kernel with the leanchecker beside the running Lean, if there is one. Lean
+  ;; names its own prefix, because the binary that was started may be elan's.
+  (def- replay ((r Run)) -> (Result bool str) (!io !fs-ro !exec)
+    (m/let-result ((out (need-ok r "lean --print-prefix" (exec-lean r (list "--print-prefix")))))
+      (let* ((ls (lt/lines-of out))
+             (dir (if (null ls) (sh/dirname (run-lean r)) (sh/path-join (car ls) "bin")))
+             (bin (sh/path-join dir "leanchecker"))
+             (mods (suite-modules (run-suite r)))
+             (env (if (null ls) nil (list (cons "LEAN_SYSROOT" (car ls))))))
+        (cond
+          ((not (sh/file-p bin)) (progn (print "[SKIP] kernel replay: no leanchecker beside lean") (Ok t)))
+          ((not (sh/safe-exe-p bin)) (Err (cat "not a trusted executable: " bin)))
+          (t (m/let-result ((_c (need-ok r "leanchecker" (exec-tool r env (cons bin mods)))))
+               (print (cat "[OK] leanchecker replayed " (str (len mods)) " modules"))
+               (Ok t)))))))
+
+  ;; List the compiled constants and compare them with the declared theorems.
+  (def- audit-env ((r Run) (c Checked)) -> (Result lt/EnvAudit str) (!fs !exec)
+    (let ((prog (sh/path-join (run-work r) "audit_env.lean")) (mods (suite-modules (run-suite r))))
+      (write-file prog (lt/env-program mods))
+      (m/let-result ((out (need-quiet r "environment audit" (exec-lean r (list "-DwarningAsError=true" prog)) t)))
+        (lt/check-env out mods (checked-theorems c)))))
+
+  ;; Print the last module's `#print axioms` report and check it against the headline theorems, if any.
+  (def- check-headline ((s Suite) (report str)) -> (Result bool str) !io
+    (if (null (suite-headline s))
+      (Ok t)
+      (progn (print (string-join (lt/lines-of report) "\n")) (lt/check-axioms-report report (suite-headline s)))))
+
+  ;; Run every check in the scratch directory and print the verdict.
+  (def- check-suite ((r Run)) -> (Result bool str) (!io !fs !fs-ro !exec !try)
+    (let ((s (run-suite r)))
+      (m/let-result ((_v (check-version r))
+                     (c (check-sources r))
+                     (report (compile-all r (checked-sources c) ""))
+                     (_h (check-headline s report))
+                     (_k (replay r))
+                     (a (audit-env r c)))
+        (print (cat "[PASS] " (suite-title s) " Lean proofs: " (str (suite-public s)) " public and " (str (suite-private s))
+                    " private theorems match the compiled environment, " (str (lt/envaudit-constants a))
+                    " constants use only propext, Classical.choice and Quot.sound, 0 sorry, 0 native_decide"))
+        (Ok t))))
+
+  ;; Find the tools, then run the checks in a private scratch directory.
+  (def- start ((s Suite) (o Opts) (root str)) -> (Result bool str) (!io !fs !fs-ro !exec !try)
+    (m/let-result ((lean (find-lean (opts-lean o)))
+                   (limit (system-tool "timeout")))
+      (sh/with-temp-dir "alien-lean-gate"
+        (lambda ((work str)) -> (Result bool str)
+          (if (fx>= (bytes-find-byte work 0 58) 0)
+            (Err (cat "TMPDIR must not contain a colon, which separates LEAN_PATH entries: " work))
+            (check-suite (make-Run s (sh/path-join root (suite-dir s)) lean limit work)))))))
+
+  ;; Print an error with its label and return the exit status.
+  (def- fail ((label str) (msg str) (status i64)) -> i64 !io (progn (print-err (cat label " " msg)) status))
+
+  ;; Run the gate of suite s with command-line arguments args and return the exit status.
+  (def run-gate ((s Suite) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((usage (cat "usage: " (script-of s) " [--lean FILE] [--root DIR]")))
+      (match (parse-opts args (make-Opts "" "" nil))
+        ((Err e) (fail "[ERROR]" (cat e "\n" usage) 2))
+        ((Ok o)
+         (if (opts-help o)
+           (progn (print usage) 0)
+           (match (result-and-then (rio/try-result (lambda () -> (Result str str) (find-root s (opts-root o))))
+                                   (lambda ((r (Result str str))) -> (Result str str) r))
+             ((Err e) (fail "[ERROR]" e 2))
+             ((Ok root)
+              (progn
+                (print (cat "Checking " (suite-title s) " Lean proofs in " (suite-dir s)))
+                (match (rio/try-result (lambda () -> (Result bool str) (start s o root)))
+                  ((Err e) (fail "[FAIL]" (cat (suite-title s) ": " e) 1))
+                  ((Ok (Err e)) (fail "[FAIL]" (cat (suite-title s) ": " e) 1))
+                  ((Ok _) 0)))))))))))

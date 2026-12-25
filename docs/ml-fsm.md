@@ -29,7 +29,7 @@ Core components:
 
 ## 2. Formal Verification (Lean 4.36.0)
 
-All 15 core theorems in `bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpeculative,Audit}.lean` are checked by [`bench/verify/fsm/verify_lean.sh`](../bench/verify/fsm/verify_lean.sh) under Lean 4.36.0 with `0 sorry`, `0` custom axioms, and `0 native_decide` (relying strictly on standard Lean core axioms `{propext, Quot.sound, Classical.choice}`):
+All 15 core theorems in `bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpeculative,Audit}.lean` are checked by [`bench/verify/fsm/verify_lean.aln`](../bench/verify/fsm/verify_lean.aln) under Lean 4.36.0 with `0 sorry`, `0` custom axioms, and `0 native_decide` (relying strictly on standard Lean core axioms `{propext, Quot.sound, Classical.choice}`):
 - `canAcceptEof_eq_stackEofOk`: equivalence of `O(1)` `stack_eof_ok[sp]` to recursive EOF closure.
 - `stepByte_fuel_sufficient`: exact `maxDepth + pMax + 1` per-byte dispatch fuel sufficiency for validated grammars.
 - `utf8_dfa_sound_complete` and `utf8_split_token_composition`: soundness, completeness, and cross-token composition of the 8-state RFC 3629 UTF-8 byte DFA.
@@ -79,6 +79,6 @@ CPU measurements on AMD EPYC-Genoa (pinned core, warm steady state, zero hot-pat
 - Run smoke tests, adversarial ABI tests, and the three-layer differential fuzzer (`153,980` executed assertions + `40,000` C-ABI stress repetitions):
   - `make -C ext/ml/fsm test test-adversarial fuzz`
 - Verify all 15 Lean 4.36.0 machine-checked proofs:
-  - `./bench/verify/fsm/verify_lean.sh`
+  - `build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/fsm/verify_lean.aln`
 - Build and run the live NVIDIA GPU kernel benchmark (requires CUDA toolkit and GPU):
   - `make -C ext/ml/fsm cuda && ./ext/ml/fsm/build/bench_gpu_a100`
