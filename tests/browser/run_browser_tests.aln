@@ -645,7 +645,14 @@
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10a_aml.aln --bin "
        tmp "/tw10a && " (run-bin-zero (cat tmp "/tw10a") "--call main") " || exit 1; done && "
        "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d && " (run-bin-zero (cat tmp "/tw10d") "--call main") " && "
-       "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O1 --check-contracts --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d_c && " (run-bin-zero (cat tmp "/tw10d_c") "--call main")))
+       "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O1 --check-contracts --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d_c && " (run-bin-zero (cat tmp "/tw10d_c") "--call main") " && "
+       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10j_color_sec.aln --bin "
+       tmp "/tw10j && " (run-bin-zero (cat tmp "/tw10j") "--call main") " || exit 1; done"))
+
+;; Run the golden differential suites (AML; CSS color, math, media, filters and URLs) as compact Wasm32 on a 60 KiB Node stack.
+(def- w10-wasm-cmd ((tmp str)) -> str
+  (cat "for t in w10a_aml w10j_color_sec; do ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --file tests/browser/test_browser_$t.aln --out-obj " tmp "/$t.wasm"
+       " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/$t.wasm || exit 1; done"))
 
 ;; Run all 23 V18 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
 (def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
@@ -715,8 +722,7 @@
          (r5 (if (has-bin? "node")
                (run-cmd "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V16 Diet Wave 6 3-tier split: Sub-512 KiB gz9 Lean Web < 1.40 MB + Lazy JS <= 1.70 MB + Lazy Media <= 4.20 MB + Slim <= 1.05 MB + Core <= 490 KB, 0 imports) in Node.js"
                  (cat (gate6-wasm-full-cmd tmp) " && " (gate6-wasm-split-cmd tmp) " && " (gate6-wasm-js-cmd tmp)
-                      " && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --file tests/browser/test_browser_w10a_aml.aln --out-obj " tmp "/tw10a.wasm"
-                      " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(\"" tmp "/tw10a.wasm\")),{}).exports;process.exit(Number(e.main()))'"
+                      " && " (w10-wasm-cmd tmp)
                       " && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj " tmp "/ab_imgdec.wasm"
                       " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_IMGDEC_WASM=" tmp "/ab_imgdec.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm ./build/alien-run --lib-dir lib tests/browser/test_browser_demo_race.aln"))
                (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") (cons 0 1))))
