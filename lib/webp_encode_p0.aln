@@ -305,7 +305,27 @@
           (fxor (fxshl (fx+ steps 1) 10) slot)
           (pal-probe dict (fxand (fx+ slot 1) 1023) v32 (fx+ steps 1) lim)))))
 
+  ;; 4-GP-param Loop-BCE run-length scanner matching 2 pixels/iter via u8-vec-u64-at for palette runs (u == lu).
+  (def- pal-run-len ((raw u8-vec) (i i64) (lim i64) (lu i64)) -> i64
+    (let ((lu64 (u64-or lu (u64-shl lu 32))))
+      (cond
+        ((and (fx<= (fx+ i 2) lim) (u64= (u8-vec-u64-at raw (fxshl i 2)) lu64))
+         (pal-run-len raw (fx+ i 2) lim lu))
+        ((and (fx< i lim) (fx= (u8-vec-u32-at raw (fxshl i 2)) lu))
+         (fx+ i 1))
+        (t i))))
+
+  ;; 4-GP-param Loop-BCE 8-byte SWAR filler writing byte lidx into indices[i..end) (8x fewer stores on palette runs).
+  (def- pal-fill-idx! ((indices !u8-vec) (i i64) (end i64) (lidx i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (pal-fill-idx! (u8-vec-set-u64 indices i (u64* lidx 72340172838076673)) (fx+ i 8) end lidx))
+      ((fx< i end)
+       (pal-fill-idx! (u8-vec-set indices i lidx) (fx+ i 1) end lidx))
+      (t indices)))
+
   ;; Fast palette scan packing lpc=(count<<19)|(lp<<8)|lidx and mp-left=(max-p-probes) via shared pal-probe.
+  ;; Delegates u == lu runs to 4-GP-param Loop-BCE pal-run-len (64-bit) + pal-fill-idx! (8B SWAR) for 8x run throughput.
   (def- pal-scan-go! ((raw u8-vec) (exact bool) (i i64) (end i64) (lu i64) (lpc i64)
                       (mp-left i64) (dict !i64-vec) (colors !i32-vec) (indices !u8-vec) (rem i64)) -> PalRes
     (let ((count (fxshr lpc 19)))
@@ -318,6 +338,13 @@
            (if (fx= u lu)
              (let ((lp (fxand (fxshr lpc 8) 2047)))
                (cond
+                 ((and (fx= lp 1) (fx>= rem 1) (fx>= mp-left 1))
+                  (let* ((bud (if (fx< rem mp-left) rem mp-left))
+                         (lim (if (fx< (fx+ i bud) end) (fx+ i bud) end))
+                         (i2 (pal-run-len raw (fx+ i 1) lim lu))
+                         (nrun (fx- i2 i)))
+                    (pal-scan-go! raw exact i2 end lu lpc (fx- mp-left nrun)
+                                  dict colors (pal-fill-idx! indices i i2 (fxand lpc 255)) (fx- rem nrun))))
                  ((and (fx>= rem lp) (fx>= mp-left lp))
                   (pal-scan-go! raw exact (fx+ i 1) end lu lpc (fx- mp-left lp)
                                 dict colors (u8-vec-set indices i (fxand lpc 255)) (fx- rem lp)))
@@ -989,7 +1016,7 @@
         (if (and (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
                  (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
           (let* ((pos (fx+ i diff))
-                 ((h1 !i32-vec) (i32-vec-set ht hv (fxor (fxshl tag 25) (fx+ i 1))))
+                 ((h1 !i32-vec) (i32-vec-set ht hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
                  ((h2 !i32-vec) (emit-op-px h1 px0 pos))
                  ((h3 !i32-vec) (emit-op-px h2 px1 (fx+ pos 1))))
             (lz-p0-op-skip! (emit-op-px h3 px2 (fx+ pos 2)) src n2 (fx+ i 3) diff))
@@ -1000,7 +1027,7 @@
     (if (fx< (i32-vec-len ht) 0) (lz-op-fail ht code) (let ((f ht)) (make-lzopres f f code))))
 
   ;; L1D-hot 7-parameter self-recursive Preset-0 opaque LZ77 + histogram over merged ht ([0..5440) hh | [5442..) tok).
-  ;; Delegates miss >= 16 streaks to 5-GP-param Loop-BCE leaf lz-p0-op-skip! (zero per-pixel length rechecks; O(1) Wasm stack).
+  ;; Delegates miss >= 16 streaks to 5-GP-param Loop-BCE leaf lz-p0-op-skip! (masked 31-bit htval eliminates i32 range checks).
   (def- lz-p0-op-loop! ((ht !i32-vec) (cfg LzCfg) (src i32-vec) (n2 i64) (i i64)
                         (ntok i64) (miss i64)) -> LzOpRes
     (if (fx>= i n2)
@@ -1011,7 +1038,7 @@
              (hv (fxand (fxshr (fx* (fxxor px0 (fxxor (fxshl px1 7) (fxshl px2 14))) 2654435) 18) 4095))
              (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
              (e1 (i32-vec-ref ht hv))
-             (htval (fxor (fxshl tag 25) (fx+ i 1)))
+             (htval (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647))
              (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0)))
              (hit (if (and (not rle?) (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
                     0
@@ -1054,7 +1081,7 @@
                  (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
                  (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
           (let* ((pos (fx+ i diff))
-                 ((h1 !i32-vec) (i32-vec-set (hist-a-px (i32-vec-set ht hv (fxor (fxshl tag 25) (fx+ i 1))) px0) pos px0))
+                 ((h1 !i32-vec) (i32-vec-set (hist-a-px (i32-vec-set ht hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)) px0) pos px0))
                  ((h2 !i32-vec) (i32-vec-set (hist-a-px h1 px1) (fx+ pos 1) px1)))
             (lz-p0-alpha-skip! h2 src lim (fx+ i 2) diff))
           (i32-vec-set ht 9536 i)))))
@@ -1076,7 +1103,7 @@
           (t (lz-p0-alpha-tail! src (fx+ i 1) n (fx+ ntok 1) (i32-vec-set h4 ntok px)))))))
 
   ;; L1D-hot 7-parameter self-recursive Preset-0 alpha LZ77 + histogram over merged ht ([0..9536) hh | [9538..) tok).
-  ;; Delegates miss >= 24 streaks to 5-GP-param Loop-BCE leaf lz-p0-alpha-skip! (zero per-pixel length rechecks; O(1) stack).
+  ;; Delegates miss >= 24 streaks to 5-GP-param Loop-BCE leaf lz-p0-alpha-skip! (masked 31-bit htval kills i32 range checks).
   (def- lz-p0-alpha-loop! ((ht !i32-vec) (cfg LzCfg) (src i32-vec) (n2 i64) (i i64)
                            (ntok i64) (miss i64)) -> LzOpRes
     (let ((tend (fx+ n2 9540)))
@@ -1089,7 +1116,7 @@
                (hv (lz-hash3 q0 (fxxor px1 (fxshr px1 25)) px2 8191))
                (tag (fxand (fxxor q0 (fxshr px1 7)) 63))
                (e1 (i32-vec-ref ht hv))
-               (htval (fxor (fxshl tag 25) (fx+ i 1)))
+               (htval (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647))
                (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0)))
                (hit (if (and (not rle?) (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
                       0
@@ -1220,14 +1247,14 @@
         ((fx<= rem 0) (make-lzres tok-a tok-b -1 rem))
         ((fx>= i n) (make-lzres tok-a tok-b ntok rem))
         ((fx>= (fx+ i 1) n)
-         (make-lzres (i32-vec-set tok-a ntok (i32-vec-ref src i)) (i32-vec-set tok-b ntok 0) (fx+ ntok 1) (fx- rem 1)))
+         (make-lzres (i32-vec-set tok-a ntok (i32-vec-ref src i)) tok-b (fx+ ntok 1) (fx- rem 1)))
         (t
          (let* ((px0 (i32-vec-ref src i))
                 (px1 (i32-vec-ref src (fx+ i 1)))
                 (hv (lz-hash px0 px1 (lzcfg-hmask cfg)))
                 (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
                 (e1 (i32-vec-ref head hv))
-                ((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
+                ((h1 !i32-vec) (i32-vec-set head hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
                 (w (lzcfg-w cfg))
                 (rle? (and (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0) (fx= px0 px1)))
                 (up? (and (not rle?) (fx>= i w)
@@ -1253,9 +1280,9 @@
                      (lz-p0-pal! cfg (fx+ i bl) (fx+ ntok 1) h1
                                  (i32-vec-set tok-a ntok dcode) (i32-vec-set tok-b ntok bl) (fx- rem bl))
                      (lz-p0-pal! cfg (fx+ i 1) (fx+ ntok 1) h1
-                                 (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem bl))))))
+                                 (i32-vec-set tok-a ntok px0) tok-b (fx- rem bl))))))
              (lz-p0-pal! cfg (fx+ i 1) (fx+ ntok 1) h1
-                         (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 2))))))))
+                         (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2))))))))
 
   ;; Runs Preset-0 direct-mapped LZ77 (chain = 1, n <= 33,554,431): palette or Branch-B (cb == 0 / cb > 0).
   (def run-lz77-p0 ((src i32-vec) (w i64) (n i64) (cb i64) (is-pal bool)
