@@ -1832,27 +1832,190 @@
     (map)
     (xa-umac-fw-al-map (xa-umac-priv-pairs (xa-avl-keys-stk (list privmap) nil) privmap nil) (map))))
 
+;; Push the elements of vector `v` from index `i` onto the output-check stack `stk` at depth `d`.
+(def xa-umac-push-vec-d (v i d stk)
+  (if (fx>= i (vec-len v)) stk (xa-umac-push-vec-d v (fx+ i 1) d (cons (cons (vec-ref v i) d) stk))))
+
+;;; Batched sandbox calls. The direct evaluator logs each macro call it cannot run as `#(name args id kind val)`: kind 0
+;;; holds a result, 1 a result of a call seen in another result, 2 waits for a result, 3 waits for one made with its
+;;; new id. One sandbox program per batch then runs every waiting call, and the next walk replays the results.
+
+;; Sandbox side of a batch: `__xam_sb_run` makes each call `(name args id scan)` of `cs` and `__xam_sb_scan` those its
+;; result shows outside quoted data, so nested and recursive macros need no further batch. Results are `(id val)` or
+;; `(id val name args)` for a nested call, last first; `n` counts the nested calls, which shift the ids after them.
+(def- xa-umac-fw-sb-fns ()
+  '((def __xam_sb_run (cs n acc)
+      (if (null cs)
+        acc
+        (let* ((c (car cs)) (m (+ (nth 2 c) n)) (v (__xam_call (nth 0 c) (nth 1 c) m)))
+          (__xam_sb_scan (if (nth 3 c) (list v) nil) nil m (cdr cs) n (cons (list m v) acc)))))
+    (def __xam_sb_scan (xs stk m cs n acc)
+      (cond
+        ((null (pairp xs)) (if (null stk) (__xam_sb_run cs n acc) (__xam_sb_scan (car stk) (cdr stk) m cs n acc)))
+        ((null (pairp (car xs))) (__xam_sb_scan (cdr xs) stk m cs n acc))
+        (t
+         (let* ((e (car xs)) (h (if (symbolp (car e)) (string-downcase (str (car e))) "")))
+           (cond
+             ((or (equal h "quote") (equal h "quasiquote") (equal h "__xa_vec_lit")) (__xam_sb_scan (cdr xs) stk m cs n acc))
+             ((and (__xam_is h) (fx>= (__xam_len e 0) 1) (fx< n 4096))
+              (let ((v (__xam_call h (cdr e) (+ m 1))))
+                (__xam_sb_scan (cons v (cdr xs)) stk (+ m 1) cs (fx+ n 1) (cons (list (+ m 1) v h (cdr e)) acc))))
+             (t (__xam_sb_scan e (cons (cdr xs) stk) m cs n acc)))))))))
+
+;; `(names . calls)` of the waiting calls of `log` (newest first): the set of their macros and the sandbox requests in
+;; call order.
+(def- xa-umac-fw-sb-pend (log names acc)
+  (if (null log)
+    (cons names acc)
+    (let ((e (car log)))
+      (if (fx< (at e 3) 2)
+        (xa-umac-fw-sb-pend (cdr log) names acc)
+        (xa-umac-fw-sb-pend (cdr log) (xa-avl-put (at e 0) t names) (cons (list (at e 0) (at e 1) (at e 2) (fx= (at e 3) 2)) acc))))))
+
+;; Macros of `ready` to compile for a batch, in source order: those named in `called` and, in the first batch of a wave
+;; (`first`), all that the direct evaluator map `mac-map` omits, so that uncalled ones get the full compiler check too.
+(def- xa-umac-fw-sb-pick (ready mac-map called first acc)
+  (if (null ready)
+    (reverse acc)
+    (let ((mn (string-downcase (str (nth 1 (car ready))))))
+      (xa-umac-fw-sb-pick (cdr ready) mac-map called first
+        (if (or (and first (not (has mac-map mn))) (xa-sb-has-p mn called)) (cons (car ready) acc) acc)))))
+
+;; Names of the macros `ms` whose compiled functions `fns` read their call id (the seed of their gensyms).
+(def- xa-umac-fw-sb-midset (ms fns acc)
+  (if (null ms)
+    acc
+    (xa-umac-fw-sb-midset (cdr ms) (cdr fns)
+      (if (xa-umac-fw-sym-in-p (list (nth 3 (car fns))) "__xam_mid") (xa-avl-put (string-downcase (str (nth 1 (car ms)))) t acc) acc))))
+
+;; Turn `log` (newest first) into the replay queue in call order with the batch results `vals` (last first) filled in.
+;; The id becomes nil when the macro is not in `mids`: such a result holds for any id.
+(def- xa-umac-fw-sb-fill (log vals mids acc)
+  (cond
+    ((null log) acc)
+    ((fx< (at (car log) 3) 2) (xa-umac-fw-sb-fill (cdr log) vals mids (cons (car log) acc)))
+    (t
+     (let* ((v (car vals)) (nest (cdr (cdr v))) (hn (if (null nest) (at (car log) 0) (car nest))) (id (if (xa-sb-has-p hn mids) (car v) nil)))
+       (if (null nest)
+         (xa-umac-fw-sb-fill (cdr log) (cdr vals) mids (cons (vec hn (at (car log) 1) id 0 (nth 1 v)) acc))
+         (xa-umac-fw-sb-fill log (cdr vals) mids (cons (vec hn (nth 1 nest) id 1 (nth 1 v)) acc)))))))
+
+;; Compile the macros `ms` with just the helpers they reach into one sandbox program and run the requests `calls` of `log`
+;; there within `min(avail, blim)` steps. Returns `(queue . steps)` with the replay queue of `xa-umac-fw-sb-fill`, or
+;; `nil` when anything fails, for the whole-wave path to report.
+(def- xa-umac-fw-sb-batch (ms helpers log calls avail blim) !jit
+  (let* ((hm (xa-umac-index-helpers-in helpers nil nil t))
+         (hs (nth 2 (xa-umac-split-ready ms nil (car hm) (cdr hm) nil nil (cons nil nil) nil)))
+         (cr (xa-fev-compile-ready-loop ms 0 nil nil nil))
+         (gen (xa-append-fast (xa-umac-build-disp-fns (nth 2 cr) (nth 1 cr) nil (nth 3 cr)) (xa-append-fast (xa-umac-fw-sb-fns) (xa-fev-sb-stubs))))
+         (bundle (xa-append-fast hs (xa-append-fast (nth 0 cr) gen)))
+         (r (xa-umac-run-batch bundle "__xam_sb_run" (list calls 0 nil) avail blim)))
+    (if (equal (at r 0) 'ok)
+      (cons (xa-umac-fw-sb-fill log (at r 1) (xa-umac-fw-sb-midset ms (nth 0 cr) nil) nil) (xa-umac-res-used r))
+      nil)))
+
+;; Check whether heap pair `(a, b)` matches the partial `eq` bijection `seen`: `'hit` (both match), `'bad` (one matches),
+;; or `nil` (neither seen).
+(def- xa-umac-fw-sb-seen-chk (seen a b)
+  (if (null seen)
+    nil
+    (let* ((p (car seen)) (ea (eq (car p) a)) (eb (eq (cdr p) b)))
+      (cond
+        ((and ea eb) 'hit)
+        ((or ea eb) 'bad)
+        (t (xa-umac-fw-sb-seen-chk (cdr seen) a b))))))
+
+;; Push paired elements `(vec-ref a i) . (vec-ref b i)` for `i < n` onto worklist `stk`.
+(def- xa-umac-fw-sb-vec-push (a b (i i64) (n i64) stk)
+  (if (fx>= i n) stk (xa-umac-fw-sb-vec-push a b (fx+ i 1) n (cons (cons (vec-ref a i) (vec-ref b i)) stk))))
+
+;; True when `x` is an immediate value whose equality is always identical to `eq` (nil, t, symbols, and 61-bit fixnums).
+(def- xa-umac-fw-sb-imm-p (x)
+  (or (null x) (eq x t) (symbolp x) (and (numberp x) (not (f64p x)) (xa-fixnum-fits x))))
+
+;; Tail-recursive bit-exact and `eq`-sharing-preserving AST equality worklist (`f64p` distinguishes `-0.0`/`+0.0` via
+;; reciprocal sign and never equates NaNs; bounded heap-node bijection `seen` capped at 256 nodes).
+(def- xa-umac-fw-sb-arg-eq-l (stk seen (sn i64))
+  (if (null stk)
+    t
+    (let* ((it (car stk)) (a (car it)) (b (cdr it)) (rem (cdr stk)))
+      (cond
+        ((xa-umac-fw-sb-imm-p a)
+         (if (eq a b) (xa-umac-fw-sb-arg-eq-l rem seen sn) nil))
+        ((xa-umac-fw-sb-imm-p b) nil)
+        (t
+         (let ((st (xa-umac-fw-sb-seen-chk seen a b)))
+           (cond
+             ((eq st 'hit) (xa-umac-fw-sb-arg-eq-l rem seen sn))
+             ((or (eq st 'bad) (fx>= sn 256)) nil)
+             (t
+              (let ((s2 (cons (cons a b) seen)) (n2 (fx+ sn 1)))
+                (cond
+                  ((and (f64p a) (f64p b))
+                   (if (and (f64= a b) (or (not (f64= a 0.0)) (f64= (f64/ 1.0 a) (f64/ 1.0 b))))
+                     (xa-umac-fw-sb-arg-eq-l rem s2 n2)
+                     nil))
+                  ((and (numberp a) (numberp b))
+                   (if (and (not (f64p a)) (not (f64p b)) (= a b)) (xa-umac-fw-sb-arg-eq-l rem s2 n2) nil))
+                  ((and (stringp a) (stringp b))
+                   (if (equal a b) (xa-umac-fw-sb-arg-eq-l rem s2 n2) nil))
+                  ((and (pairp a) (pairp b))
+                   (xa-umac-fw-sb-arg-eq-l (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem)) s2 n2))
+                  ((and (vecp a) (vecp b))
+                   (if (and (fx= (vec-len a) (vec-len b)) (fx<= (vec-len a) 256))
+                     (xa-umac-fw-sb-arg-eq-l (xa-umac-fw-sb-vec-push a b 0 (vec-len a) rem) s2 n2)
+                     nil))
+                  (t nil)))))))))))
+
+;; Bit-exact and pointer-sharing-exact AST equality for replay matching (`O(1)` on identical pointers).
+(def- xa-umac-fw-sb-arg-eq-p (a b)
+  (if (eq a b) t (xa-umac-fw-sb-arg-eq-l (list (cons a b)) nil 0)))
+
+;; Find call `(hn . args)` at the head of the replay queue `todo`, dropping results of nested calls that no expansion
+;; made; returns `(found . queue)`.
+(def- xa-umac-fw-sb-next (hn args todo)
+  (cond
+    ((null todo) (cons nil nil))
+    ((and (equal (at (car todo) 0) hn) (xa-umac-fw-sb-arg-eq-p (at (car todo) 1) args)) (cons t todo))
+    ((fx= (at (car todo) 3) 1) (xa-umac-fw-sb-next hn args (cdr todo)))
+    (t (cons nil todo))))
+
+;; Check the result `ev` = `(t val rem-fuel rem-mem)` of macro call `(hn . args)` made with id `cid` (hygiene, privacy,
+;; module resolution); returns `(cons val st2)` with the call log `log` and replay queue `todo` in `st2`, or `nil`.
+(def- xa-umac-fw-accept (hn args lex ctx st ev cmem cid log todo)
+  (let* ((ex (nth 1 ev))
+         (rem-fuel (nth 2 ev))
+         (rem-wmem (fx- (at st 4) (fx- cmem (nth 3 ev))))
+         (bud0 (if (fx< rem-fuel 65536) rem-fuel 65536))
+         (cr (xa-umac-fchk-out-l (list (cons ex 0)) args cid 0 hn ctx (at st 2) bud0)))
+    (if (null cr)
+      nil
+      (let ((mr (xa-umac-fmr-out ex hn lex ctx)) (f2 (fx- rem-fuel (fx- bud0 (cdr cr)))))
+        (if (or (null mr) (fx<= f2 0) (fx<= rem-wmem 0))
+          nil
+          (cons (cdr mr) (vec (+ (at st 0) 1) (fx+ (at st 1) 1) (car cr) f2 rem-wmem log todo)))))))
+
 ;; Expand one macro call `(hn . args)` via the direct host evaluator under strict input node/depth caps, per-call and
-;; cumulative allocation byte caps, and bounded hygiene + module resolution; advances `st` (`#(mid tot gm fuel mem)`).
+;; cumulative allocation byte caps, and bounded hygiene + module resolution; advances `st`
+;; (`#(mid tot gm fuel mem log todo)`). A call the evaluator cannot run replays its batch result from `todo`. Without one
+;; it is logged and stands for nil. When only the id differs, it is logged again and the old result stands in, so that
+;; later calls get their final ids.
 (def- xa-umac-fw-invoke (hn args lex ctx st)
-  (let ((mid (at st 0)) (tot (at st 1)) (gm (at st 2)) (fuel (at st 3)) (wmem (at st 4)))
-    (if (or (fx>= tot 200000) (fx<= wmem 0) (not (xa-umac-fw-arg-ok-p (list (cons args 0)) 16384 256)))
+  (let ((mid (at st 0)) (fuel (at st 3)) (wmem (at st 4)) (log (at st 5)) (todo (at st 6)))
+    (if (or (fx>= (at st 1) 200000) (fx<= wmem 0) (not (xa-umac-fw-arg-ok-p (list (cons args 0)) 16384 256)))
       nil
       (let* ((cmem (if (fx< wmem 16777216) wmem 16777216))
              (ev (xa-fev-call-macro hn args mid (at ctx 0) fuel cmem)))
-        (if (null ev)
-          nil
-          (let* ((ex (nth 1 ev))
-                 (rem-fuel (nth 2 ev))
-                 (rem-wmem (fx- wmem (fx- cmem (nth 3 ev))))
-                 (bud0 (if (fx< rem-fuel 65536) rem-fuel 65536))
-                 (cr (xa-umac-fchk-out-l (list (cons ex 0)) args mid 0 hn ctx gm bud0)))
-            (if (null cr)
-              nil
-              (let ((mr (xa-umac-fmr-out ex hn lex ctx)) (f2 (fx- rem-fuel (fx- bud0 (cdr cr)))))
-                (if (or (null mr) (fx<= f2 0) (fx<= rem-wmem 0))
+        (if (not (null ev))
+          (xa-umac-fw-accept hn args lex ctx st ev cmem mid log todo)
+          (let* ((nx (xa-umac-fw-sb-next hn args todo)) (q (cdr nx)))
+            (if (null (car nx))
+              (cons nil (vec (+ mid 1) (fx+ (at st 1) 1) (at st 2) fuel wmem (cons (vec hn args mid 2 nil) log) q))
+              (let* ((e (car q)) (id (at e 2)) (same (or (null id) (equal id mid))))
+                (if (and (null same) (pairp (cdr q)) (fx= (at (car (cdr q)) 3) 1))
                   nil
-                  (cons (cdr mr) (vec (+ mid 1) (fx+ tot 1) (car cr) f2 rem-wmem)))))))))))
+                  (xa-umac-fw-accept hn args lex ctx st (list t (at e 4) fuel cmem) cmem (if same mid id)
+                    (cons (if same e (vec hn args mid 3 nil)) log) (cdr q)))))))))))
 
 ;; CPS expression-level macro walker helpers mirroring `__xam_qq_ev`, `__xam_ev_let`, `__xam_ev_cond`, `__xam_ev_case`,
 ;; `__xam_ev_match`, and `__xam_ev_tstep`; returns `(cons val st)` or `nil` on fallback.
@@ -2206,35 +2369,52 @@
          (let ((r (xa-umac-fw-ev f (xa-umac-fw-ctx own) 0 ctx st nil)))
            (if (null r) nil (xa-umac-fw-tl rem (cons (car r) acc) own ctx (cdr r) tk))))))))
 
-;; Expand every `(idx . form)` item of `work` directly in host code; returns `(list amap mid tot gm rem-fuel)` or `nil`.
+;; Expand every `(idx . form)` item of `work` directly in host code; returns `(list amap mid tot gm rem-fuel log)`
+;; or `nil`.
 (def- xa-umac-fw-work-loop (work amap ctx st)
   (if (null work)
-    (list amap (at st 0) (at st 1) (at st 2) (at st 3))
+    (list amap (at st 0) (at st 1) (at st 2) (at st 3) (at st 5))
     (let* ((p (car work)) (r (xa-umac-fw-tl (list (cdr p)) nil nil ctx st nil)))
       (if (null r)
         nil
         (xa-umac-fw-work-loop (cdr work) (xa-avl-put (str (car p)) (car r) amap) ctx (cdr r))))))
 
+;; Walk one wave with the direct evaluator. A wave with macros or calls it cannot run compiles them in one sandbox batch
+;; and walks again over the results; a second batch covers the calls only that walk shows. Returns
+;; `(list amap nid ntot gm rem-left batches)`, or `nil` for the whole-wave sandbox. Steps and call
+;; allowance count against `left` as in `xa-umac-exec-batches`.
+(def- xa-umac-fw-rounds (ready helpers work ctx mid gm left (round i64) todo) !jit
+  (let* ((wcap (if (< left 20000000) left 20000000))
+         (res (if (<= left 0) nil (xa-umac-fw-work-loop work nil ctx (vec mid 0 gm wcap 33554432 nil todo)))))
+    (if (null res)
+      nil
+      (let* ((log (nth 5 res))
+             (pd (xa-umac-fw-sb-pend log nil nil))
+             (ms (xa-umac-fw-sb-pick ready (cdr (at ctx 0)) (car pd) (fx= round 0) nil))
+             (allow (if (null ms) 0 (xa-umac-allow (list work) (at ctx 1))))
+             (avail (let ((a (if (fx= round 0) (+ left allow) left))) (if (< a (xa-umac-fuel-cap)) a (xa-umac-fuel-cap))))
+             (b (if (or (null ms) (fx>= round 2)) nil (xa-umac-fw-sb-batch ms helpers log (cdr pd) avail (+ (xa-umac-batch-fuel) allow))))
+             (left2 (- (if (null b) left (- avail (cdr b))) (- wcap (nth 4 res)))))
+        (cond
+          ((and (null b) (not (null ms))) nil)
+          ((null (cdr pd))
+           (list (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res) (if (> left2 0) left2 0) (if (null b) round (fx+ round 1))))
+          (t (xa-umac-fw-rounds ready helpers work ctx mid gm left2 (fx+ round 1) (car b))))))))
+
 ;; Attempt direct pure host macro expansion for one wave under global fuel budget `left`; returns
-;; `(list amap nid ntot gm rem-left)` on success, or `nil` to fall back seamlessly to the sandbox JIT.
-(def- xa-umac-fast-exec-wave (ready helpers work forms start-id privmap mmod-al ral rset rmeta defids-map prev-gm left) !try
+;; `(list amap nid ntot gm rem-left batches)` on success, or `nil` to fall back seamlessly to the sandbox JIT.
+(def xa-umac-fast-exec-wave (ready helpers work forms start-id privmap mmod-al ral rset rmeta defids-map prev-gm left) (!jit !try)
   (if (<= left 0)
     nil
-    (let ((fenv (xa-fev-build-env ready helpers forms)))
-      (if (null fenv)
+    (let ((fenv (xa-fev-build-env-part ready helpers forms)))
+      (if (or (null fenv) (not (xa-fev-sb-tchk-ok-p ready helpers)))
         nil
-        (let* ((wcap (if (< left 20000000) left 20000000))
-               (ctx (vec fenv rset (xa-umac-fw-priv-map privmap) (xa-umac-fw-al-map mmod-al (map))
-                      defids-map (xa-umac-fw-rmap ral (map)) rmeta))
-               (gm0 (if (not (null prev-gm))
-                      prev-gm
-                      (xa-obj-x64-str-set (xa-umac-mg-uniq-loop (list forms) nil nil) (xa-umac-fw-mgc work nil (map)))))
-               (st0 (vec start-id 0 gm0 wcap 33554432))
-               (res (xa-umac-fw-work-loop work nil ctx st0)))
-          (if (null res)
-            nil
-            (let* ((used (- wcap (nth 4 res))) (rem-left (if (> left used) (- left used) 0)))
-              (list (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res) rem-left))))))))
+        (let ((ctx (vec fenv rset (xa-umac-fw-priv-map privmap) (xa-umac-fw-al-map mmod-al (map))
+                     defids-map (xa-umac-fw-rmap ral (map)) rmeta))
+              (gm0 (if (not (null prev-gm))
+                     prev-gm
+                     (xa-obj-x64-str-set (xa-umac-mg-uniq-loop (list forms) nil nil) (xa-umac-fw-mgc work nil (map))))))
+          (xa-umac-fw-rounds ready helpers work ctx start-id gm0 left 0 nil))))))
 
 ;; Materialize the sandbox bundle `(helpers + compiled macros + walker)` lazily only when the direct host fast path
 ;; cannot handle a wave (e.g., complex helpers, shadowed builtins, errors, or fuel/depth fallbacks).
@@ -2247,7 +2427,7 @@
 ;; Plan one macro-expansion wave lazily (deferring `xa-umac-walker-src` parsing and full bundle assembly unless sandbox
 ;; fallback runs); returns `(t . (ready helpers skel work rset privmap hasauth authcounts pre-mset mmod-al ral defids-map forms2 rmeta))`
 ;; or `(nil . err-msg)`.
-(def- xa-umac-plan-pass-lazy (forms allow-pre ifm)
+(def xa-umac-plan-pass-lazy (forms allow-pre ifm)
   (let* ((_tmc (if allow-pre t (xa-tr-chk-macro-collide forms ifm)))
          (col (xa-umac-collect-macros forms nil nil))
          (all-mset (car col))

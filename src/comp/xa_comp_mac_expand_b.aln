@@ -1027,7 +1027,8 @@
 (def xa-fev-sym-names (xs acc)
   (if (null xs) (reverse acc) (xa-fev-sym-names (cdr xs) (cons (string-downcase (str (car xs))) acc))))
 
-;; Index eligible ready `defmacro` definitions into `mac-map`, rejecting empty names, vector literals, >1,024 params, and >4,096 ready macros per wave.
+;; Index eligible ready `defmacro` definitions into `mac-map`, omitting each macro the direct evaluator cannot run (empty
+;; name, vector literal, >1,024 params, unsupported builtin such as `strbuf-*`); `nil` past 4,096 ready macros per wave.
 (def- xa-fev-index-macros (ready harity mac-map (nmac i64))
   (cond
     ((fx> nmac 4096) nil)
@@ -1050,14 +1051,14 @@
                   nil
                   (xa-fev-prep-ev b1 lex0 harity nil))))
        (if (or (null bp) (not (xa-fev-fn-bnds-ok-p (list (cons (cdr bp) np)) (fx- 3840 (fx* np 2)) nil)))
-         nil
+         (xa-fev-index-macros (cdr ready) harity mac-map (fx+ nmac 1))
          (xa-fev-index-macros (cdr ready) harity
            (put mac-map mname
              (list (xa-mac-strs-to-syms fixed nil) (if (null rname) nil (sym rname)) nfix (cdr bp)))
            (fx+ nmac 1)))))))
 
 ;; Compile ready `defmacro` forms into sandbox `__xam_m<idx>` defs plus `__xam_is`/`__xam_call` clause lists.
-(def- xa-fev-compile-ready-loop (ready (idx i64) fns-acc disp-acc is-acc)
+(def xa-fev-compile-ready-loop (ready (idx i64) fns-acc disp-acc is-acc)
   (if (null ready)
     (list (reverse fns-acc) (reverse disp-acc) (reverse is-acc) idx)
     (let* ((mf (car ready))
@@ -1068,16 +1069,19 @@
            (icl (list 'equal 'h mname)))
       (xa-fev-compile-ready-loop (cdr ready) (fx+ idx 1) (cons fdef fns-acc) (cons dcl disp-acc) (cons icl is-acc)))))
 
+;; Walker helpers a compiled macro body may call: gensym naming, proper-list length, splice check, and rest-argument drop.
+(def xa-fev-sb-stubs ()
+  '((def __xam_mg (mid pfx) (sym (cat "__mg_" (str mid) "_" pfx)))
+    (def __xam_len (xs acc) (if (null xs) acc (if (pairp xs) (__xam_len (cdr xs) (fx+ acc 1)) -1)))
+    (def __xam_spl (x) (if (fx< (__xam_len x 0) 0) (error (cat "unquote-splicing: expected proper list, got " (format-sexp x))) x))
+    (def __xam_drop (n xs) (if (or (fx<= n 0) (null xs)) xs (__xam_drop (fx- n 1) (cdr xs))))))
+
 ;; Validate `helpers` and compiled `ready` macros through the sandbox frontend and type checker (skipping walker/JIT),
 ;; using a conservative `-> bool` `xa-std-proper-list-p` sentinel so typechecking runs without forcing generic mode.
 (def- xa-fev-sb-tchk-core (ready helpers)
   (let* ((cr (xa-fev-compile-ready-loop ready 0 nil nil nil))
-         (stubs '((def __xam_mg (mid pfx) (sym (cat "__mg_" (str mid) "_" pfx)))
-                  (def __xam_len (xs acc) (if (null xs) acc (if (pairp xs) (__xam_len (cdr xs) (fx+ acc 1)) -1)))
-                  (def __xam_spl (x) (if (fx< (__xam_len x 0) 0) (error (cat "unquote-splicing: expected proper list, got " (format-sexp x))) x))
-                  (def __xam_drop (n xs) (if (or (fx<= n 0) (null xs)) xs (__xam_drop (fx- n 1) (cdr xs))))))
          (disp-fns (xa-umac-build-disp-fns (nth 2 cr) (nth 1 cr) nil (nth 3 cr)))
-         (forms0 (xa-append-fast helpers (xa-append-fast (nth 0 cr) (xa-append-fast disp-fns stubs))))
+         (forms0 (xa-append-fast helpers (xa-append-fast (nth 0 cr) (xa-append-fast disp-fns (xa-fev-sb-stubs)))))
          (forms (xa-norm-vec-lits forms0))
          (_chk (xa-check-no-internal-ops forms))
          (_pchk (xa-check-pure-syntax forms))
@@ -1102,12 +1106,12 @@
     t))
 
 ;; Return `t` iff the sandbox frontend & type checker accepts `ready` and `helpers`, else `nil` to fall back.
-(def- xa-fev-sb-tchk-ok-p (ready helpers) !try
+(def xa-fev-sb-tchk-ok-p (ready helpers) !try
   (equal (at (xa-try (lambda () (xa-fev-sb-tchk-core ready helpers))) 0) 'ok))
 
-;; Build `(fn-map . mac-map)` after pre-pass, shadowing, and frame-size checks without sandbox typechecking (pure; for
-;; runtime-metering unit tests).
-(def xa-fev-build-env-raw (ready helpers forms)
+;; Build `(fn-map . mac-map)` after pre-pass, shadowing, and frame-size checks without sandbox typechecking; `mac-map`
+;; omits the macros only the sandbox can run (see `xa-umac-fw-rounds`).
+(def xa-fev-build-env-part (ready helpers forms)
   (if (not (null (xa-prep-shadow-names forms nil)))
     nil
     (let ((hset (xa-fev-collect-hnames helpers (map))))
@@ -1118,6 +1122,11 @@
             nil
             (let ((mac-map (xa-fev-index-macros ready hset (map) 0)))
               (if (null mac-map) nil (cons fn-map mac-map)))))))))
+
+;; Strict `xa-fev-build-env-part`: `nil` unless the direct evaluator runs every ready macro (pure; for unit tests).
+(def xa-fev-build-env-raw (ready helpers forms)
+  (let ((env (xa-fev-build-env-part ready helpers forms)))
+    (if (or (null env) (fx< (map-len (cdr env)) (xa-list-len ready))) nil env)))
 
 ;; Build `(fn-map . mac-map)` for direct host macro evaluation when pre-pass, shadowing, frame bounds, and sandbox
 ;; frontend typechecking all pass; returns `nil` to fall back seamlessly to sandbox JIT.

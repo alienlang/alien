@@ -3651,3 +3651,46 @@
     ((null ms) t)
     ((null (xa-fev-build-env (list (car ms)) nil (list (car ms)))) (xa-fev-st-all-rej-p (cdr ms)))
     (t nil)))
+
+;; `n` calls `(lut k)` as one nested `fx+` expression `acc`.
+(def- xa-umac-st-calls (n acc)
+  (if (fx<= n 0) acc (xa-umac-st-calls (fx- n 1) (list 'fx+ (list 'lut n) acc))))
+
+;; Sandbox batches the first macro wave of `forms` takes in `xa-umac-fast-exec-wave`: 0 when the direct evaluator runs
+;; every macro, -1 when the wave goes to the whole-wave sandbox.
+(def- xa-umac-st-batches (forms) (!jit !try)
+  (let* ((pi (cdr (xa-umac-plan-pass-lazy forms nil nil)))
+         (r (xa-umac-fast-exec-wave (nth 0 pi) (nth 1 pi) (nth 3 pi) (nth 12 pi) 1 (nth 5 pi) (nth 9 pi) (nth 10 pi) (nth 4 pi)
+              (nth 13 pi) (nth 11 pi) nil (xa-umac-total-fuel))))
+    (if (null r) -1 (nth 5 r))))
+
+;; Batches per routing case: direct macros; 1, 40 and 0 calls of a macro only the sandbox runs; a broken uncalled one;
+;; recursion; nested calls; gensym ids shifted by a direct macro; `get-or`; calls hidden behind one and behind two
+;; direct expansions (past the two-batch cap); a form the direct walk does not know; a macro error.
+;; Last, 26 calls of 1.96 million steps each, which only the per-call step allowance admits.
+;; Expect `(0 1 1 1 -1 1 1 2 1 2 -1 -1 -1 1)`.
+(def xa-umac-batch-selftest () (!jit !try)
+  (let* ((lut '(defmacro lut (i) (at #(7 11 13 17) (fxand i 3))))
+         (dbl '(defmacro dbl (x) `(let ((d# ,x)) (fx+ d# d#))))
+         (alt '((defmacro s (n) (if (fx<= n (strbuf-len (strbuf-new 1))) 0 `(w ,(fx- n 1)))) (defmacro w (n) `(s ,n))))
+         (use (lambda (ms e) (append ms (list (list 'def 'main nil e))))))
+    (list
+      (xa-umac-st-batches (funcall use (list dbl) '(dbl (dbl 3))))
+      (xa-umac-st-batches (funcall use (list lut dbl) '(dbl (lut 1))))
+      (xa-umac-st-batches (funcall use (list lut dbl) (xa-umac-st-calls 40 0)))
+      (xa-umac-st-batches (funcall use (list lut dbl) '(dbl 1)))
+      (xa-umac-st-batches (funcall use (list '(defmacro bad (x) (at #(1 2) nosuch)) dbl) '(dbl 1)))
+      (xa-umac-st-batches (funcall use '((defmacro cd (n) (if (fx<= n (strbuf-len (strbuf-new 1))) 0 `(fx+ 1 (cd ,(fx- n 1)))))) '(cd 40)))
+      (xa-umac-st-batches (funcall use (list lut '(defmacro inc (x) `(fx+ ,x ,(strbuf-len (strbuf-new 1)))) dbl) '(dbl (inc (inc (lut 2))))))
+      (xa-umac-st-batches (funcall use (list '(defmacro g (n) `(let ((q# (dbl ,n))) (fx+ q# ,(strbuf-len (strbuf-new 1))))) dbl) '(fx+ (g 1) (g 2))))
+      (xa-umac-st-batches (funcall use '((defmacro dflt (k) (get-or (map) k 7))) '(fx+ (dflt 1) (dflt 2))))
+      (xa-umac-st-batches (funcall use alt '(s 1)))
+      (xa-umac-st-batches (funcall use alt '(s 2)))
+      (xa-umac-st-batches (funcall use (list lut) '(if-some (x (some 1)) (lut x) 0)))
+      (xa-umac-st-batches (funcall use '((defmacro bad (x) (if (fx= (strbuf-len (strbuf-new 1)) 0) (error "no") x))) '(bad 1)))
+      (xa-umac-st-batches
+        (funcall use
+          '((defmacro lut (k)
+              (let ((go (lambda (self i) (if (fx<= i 0) (strbuf-len (strbuf-new 1)) (self self (fx- i 1))))))
+                (go go 1960000))))
+          (xa-umac-st-calls 26 0))))))

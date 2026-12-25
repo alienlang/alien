@@ -64,6 +64,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Fixed [AlienTouch](touch.md) web taps firing twice when a busy page delayed the browser's click. The
   guard now ends after 13 timer intervals of 50 ms (650 ms), not counting any that took over 150 ms.
+
+- Sped up compilation of programs whose macros use `strbuf` or vector literals, such as those importing
+  [Zstandard](../lib/zstd_fse.aln), [Snappy](../lib/compress/snappy.aln) or [AlienTouch](touch.md). One such macro no
+  longer sends every other macro of the program through the sandbox compiler. All calls the direct evaluator cannot run
+  share one small sandbox program. The columnar benchmark compiles with 22% fewer instructions and
+  `(import touch.ui)` with 64% fewer, into the same binaries.
+
 - Fixed races in the [multicore runtime](concurrency-guide.md):
   - Actors: a detached `--lib` thread or failed `spawn` answers every monitor. Monitor nodes become
     the `down` messages, so delivery allocates nothing.

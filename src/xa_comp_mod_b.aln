@@ -1148,7 +1148,7 @@
                     0)))))
 
 ;; Check whether lowercase symbol `target` appears anywhere in bounded AST worklist `stk`.
-(def- xa-umac-fw-sym-in-p (stk target)
+(def xa-umac-fw-sym-in-p (stk target)
   (if (null stk)
     nil
     (let ((x (car stk)) (rem (cdr stk)))
@@ -1210,7 +1210,7 @@
           (if (and (symbolp (car x)) (let ((sh (string-downcase (str (car x))))) (or (equal sh "__xa_vec_lit") (xa-umac-fw-ok-bi-p sh))))
             (xa-umac-fchk-out-l (cons (cons (cdr x) (fx+ d 1)) rem) args mid am hn ctx gm b1)
             (xa-umac-fchk-out-l (cons (cons (car x) (fx+ d 1)) (cons (cons (cdr x) d) rem)) args mid am hn ctx gm b1)))
-         ((vecp x) nil)
+         ((vecp x) (if (or (xa-fev-clo-p x) (fx> (vec-len x) b1)) nil (xa-umac-fchk-out-l (xa-umac-push-vec-d x 0 (fx+ d 1) rem) args mid am hn ctx gm b1)))
          ((or (null x) (numberp x) (f64p x) (stringp x)) (xa-umac-fchk-out-l rem args mid am hn ctx gm b1))
          (t nil))))))
 

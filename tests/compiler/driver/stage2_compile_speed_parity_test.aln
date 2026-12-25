@@ -24,11 +24,14 @@
 ;;;        kept-to-dead mention (`dment`) re-walking without taking the all-dirty fallback.
 ;;;      - `--no-typecheck` accepts genuinely dropped dead type errors while still rejecting dead arity errors.
 ;;;      - Symbols ending in trailing spaces/colons report unbound variable rather than index out of bounds.
+;;;   3. Macros the direct host evaluator cannot run (`strbuf-*`, vector literals) run in one sandbox batch per wave: same
+;;;      binary as the whole-wave sandbox, a fraction of its allocation, no added cost per call, `(import touch.ui)`
+;;;      included, and the same rejection of broken macros whether or not anything calls them.
 
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-(import compiler_test_util :only (has-sub))
+(import compiler_test_util :only (has-sub parse-alloc))
 (import compiler_test_check :only (chk))
 
 ;; First line of compiler output (the diagnostic message without internal compiler backtrace frames).
@@ -980,8 +983,13 @@
          (o3 (s/trim (at r3 1)))
          (f3 (chk (and (fx= (at r3 0) 0) (equal o3 "nil"))
                "xa-asm-expand-selftest (xa-asm step expansion: const runs, prepend, helpers, error parity)"
-               (cat o3 " " (at r3 2)) f2)))
-    f3))
+               (cat o3 " " (at r3 2)) f2))
+         (r4 (sh/exec-cmd (list st "--call" "xa-umac-batch-selftest") ""))
+         (o4 (s/trim (at r4 1)))
+         (f4 (chk (and (fx= (at r4 0) 0) (equal o4 "(0 1 1 1 -1 1 1 2 1 2 -1 -1 -1 1)"))
+               "xa-umac-batch-selftest (sandbox batches per macro wave: one compile for any number of calls, two-batch cap)"
+               (cat o4 " " (at r4 2)) f3)))
+    f4))
 
 ;; Corpus exercising -O1 post-simp-cfg pre-GVN br-select (>24 blocks), -O2 r12 fixnum select,
 ;; lazy r1w guards (>6 GPR params + spill pressure + multi-hop dispatch), kb tag-test mask bounds
@@ -1033,8 +1041,349 @@
         (cat "-O1 == -O2 prefilter parity (" s1 ")")
         (cat "o1=" s1 " o2=" s2) f2))))
 
+;; `n` calls `(lut-byte i)` of a sandbox-only macro as one nested `fx+` expression.
+(def- lut-byte-sum ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (lut-byte-sum (fx- n 1) (cat "(fx+ (lut-byte " (str n) ") " acc ")"))))
+
+;; Sandbox-only macros (`strbuf` loop with a helper, vector literal, vector result, gensym output, rest arguments)
+;; mixed with a direct-host macro `twice`, followed by the extra forms `tail`.
+(def- sandbox-macro-src ((tail str)) -> str
+  (cat
+    "(def- weight ((i i64)) -> i64 (fx+ (fx* i 3) 1))\n"
+    "(def- idle-helper ((i i64)) -> i64 (fx- i 1))\n"
+    "(defmacro lut (n k)\n"
+    "  (let ((go (lambda (self i sb)\n"
+    "              (if (fx>= i n) (strbuf-to-str sb)\n"
+    "                (self self (fx+ i 1) (strbuf-push-u32! sb (fx* k (weight i))))))))\n"
+    "    (go go 0 (strbuf-new (fx* n 4)))))\n"
+    "(defmacro lut-byte (i) (let ((v #(7 11 13 17))) (at v (fxand i 3))))\n"
+    "(defmacro add-lut (x &rest ks)\n"
+    "  (let ((c (len (strbuf-to-str (strbuf-push-str! (strbuf-new 8) (cat \"ab\" (str (len ks))))))))\n"
+    "    `(let ((t# ,x)) (fx+ t# (fx+ ,c ,(car ks))))))\n"
+    "(defmacro pair-lit (a) (if (fx= (strbuf-len (strbuf-new 1)) 0) (vec a (fx* a a)) nil))\n"
+    "(defmacro twice (x) `(let ((d# ,x)) (fx+ d# d#)))\n"
+    "(def- tab () -> str (lut 64 5))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((t 4))\n"
+    "    (print (list (len (tab)) (bytes-u32-at (tab) 252) (twice (add-lut t (lut-byte 2) 9)) (twice (twice t)) (at (pair-lit 6) 1)))\n"
+    "    0))\n"
+    tail))
+
+;; Compile `text` at `opt` to `<tmp>/<name>`; returns `#(rc output compiler-alloc-bytes)`.
+(def- build-stats ((alien str) (tmp str) (name str) (text str) (opt str)) -> (vec any) (!io !fs !exec)
+  (let ((src (sh/path-join tmp (cat name ".aln"))))
+    (write-file src text)
+    (let* ((r (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" alien "--no-macro-cache" "--lib-dir" "lib" opt "--file" src "--bin" (sh/path-join tmp name)) ""))
+           (out (cat (at r 1) (at r 2))))
+      (vec (at r 0) out (parse-alloc out)))))
+
+;; Dropped private function whose macro call inside `if-some`, a form the direct walker does not know, sends the wave to
+;; the whole-wave sandbox without changing the binary.
+(def- whole-wave-tail () -> str "(def- dropped ((v (? i64))) -> i64 (if-some (x v) (twice x) 0))\n")
+
+;; Verify batched sandbox calls against the whole-wave sandbox, plus output, error text and `get-or`.
+(def- run-sandbox-macro-checks ((alien str) (tmp str) (opt str) (fail0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((a (build-stats alien tmp "sbm_one" (sandbox-macro-src "") opt))
+         (b (build-stats alien tmp "sbm_all" (sandbox-macro-src (whole-wave-tail)) opt))
+         (f1 (chk (and (fx= (at a 0) 0) (fx= (at b 0) 0)) (cat opt " build sandbox-only macro corpus") (cat (at a 1) (at b 1)) fail0))
+         (f2 (chk (sh/files-equal-p (sh/path-join tmp "sbm_one") (sh/path-join tmp "sbm_all"))
+               (cat opt " batched sandbox calls == whole-wave sandbox (byte-identical)") "binaries differ" f1))
+         (f3 (chk (and (fx> (at a 2) 0) (fx< (fx* (at a 2) 2) (at b 2)))
+               (cat opt " batched sandbox calls allocate less than half of the whole-wave sandbox")
+               (cat "one=" (str (at a 2)) " all=" (str (at b 2))) f2))
+         (o (if (fx= (at a 0) 0) (sh/exec-cmd (list (sh/path-join tmp "sbm_one")) "") (vec 1 "" "")))
+         (f4 (chk (equal (s/trim (at o 1)) "(256 950 40 16 36)") (cat opt " sandbox-only macro output") (cat (at o 1) (at o 2)) f3))
+         (e (build-stats alien tmp "sbm_err"
+              "(defmacro bad (n) (if (fx> (strbuf-len (strbuf-new n)) 0) 1 (error \"lut size rejected\")))\n(def xa-cli-main () -> i64 (bad 4))\n" opt))
+         (f5 (chk (and (not (fx= (at e 0) 0)) (has-sub (at e 1) "lut size rejected")) (cat opt " sandbox-only macro error text") (at e 1) f4))
+         (g (build-stats alien tmp "sbm_hook"
+              (sandbox-macro-src "(defmacro dflt (k) (get-or (map) k 7))\n(def- hook () -> i64 (dflt 1))\n") opt)))
+    (chk (and (fx= (at g 0) 0) (sh/files-equal-p (sh/path-join tmp "sbm_one") (sh/path-join tmp "sbm_hook")))
+      (cat opt " wave with a `get-or` macro (byte-identical)") (at g 1) f5)))
+
+;; Program printing `calls` calls of the macro `lut-byte` that `defs` defines, followed by the extra forms `tail`.
+(def- lut-calls-src ((defs str) (calls i64) (tail str)) -> str
+  (cat defs "(def xa-cli-main () -> i64 !io\n  (let ((_ (print " (lut-byte-sum calls "0") "))) 0))\n" tail))
+
+;; Space-separated decimal table `(i * 7919 + 13) mod 65521` for `i` below `n`, last first.
+(def- table-text ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (table-text (fx- n 1) (cons (str (fxmod (fx+ (fx* n 7919) 13) 65521)) (cons " " acc)))))
+
+;; Chain of `n` helpers `h<k>`, each calling the one before it.
+(def- helper-chain ((k i64) (n i64) (acc (list str))) -> str
+  (if (fx>= k n)
+    (bytes-concat (reverse acc))
+    (helper-chain (fx+ k 1) n
+      (cons (cat "(def- h" (str k) " ((i i64)) -> i64 (fx+ (fx* i " (str (fx+ k 3)) ") "
+              (if (fx= k 0) "1" (cat "(h" (str (fx- k 1)) " (fx- i 1))")) "))\n")
+        acc))))
+
+;; Check that `calls` calls of the macro in `defs` cost at most a quarter more compiler allocation than one call.
+(def- chk-call-cost ((alien str) (tmp str) (name str) (defs str) (calls i64) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((a (build-stats alien tmp (cat name "_1") (lut-calls-src defs 1 "") "-O2"))
+         (b (build-stats alien tmp (cat name "_n") (lut-calls-src defs calls "") "-O2")))
+    (chk (and (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> (at a 2) 0) (fx< (fx* (at b 2) 4) (fx* (at a 2) 5)))
+      (cat name ": " (str calls) " calls compile the macro once") (cat "one=" (str (at a 2)) " all=" (str (at b 2)) (at a 1) (at b 1)) fail)))
+
+;; Repeated calls of large macros, and `(import touch.ui)`, compile each wave's sandbox-only macros once.
+(def- run-sandbox-cost-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((f1 (chk-call-cost alien tmp "sbc_small" "(defmacro lut-byte (i) (at #(7 11 13 17) (fxand i 3)))\n" 40 fail0))
+         (f2 (chk-call-cost alien tmp "sbc_table"
+               (cat "(defmacro lut-byte (i) (at #(" (table-text 16384 nil) ") (fxand i 16383)))\n") 31 f1))
+         (f3 (chk-call-cost alien tmp "sbc_helpers"
+               (cat (helper-chain 0 500 nil) "(defmacro lut-byte (n) (len (strbuf-to-str (strbuf-push-u32! (strbuf-new 8) (h499 n)))))\n") 32 f2))
+         (ui "(import touch.ui)\n(defmacro twice (x) `(fx+ ,x ,x))\n(def xa-cli-main () -> i64 0)\n")
+         (a (build-stats alien tmp "sbc_ui" ui "-O2"))
+         (b (build-stats alien tmp "sbc_ui_all" (cat ui (whole-wave-tail)) "-O2"))
+         (f4 (chk (and (fx= (at a 0) 0) (fx= (at b 0) 0) (sh/files-equal-p (sh/path-join tmp "sbc_ui") (sh/path-join tmp "sbc_ui_all")))
+               "(import touch.ui) batched == whole-wave sandbox (byte-identical)" (cat (at a 1) (at b 1)) f3)))
+    (chk (and (fx> (at a 2) 0) (fx< (fx* (at a 2) 2) (at b 2)))
+      "(import touch.ui) allocates less than half of the whole-wave sandbox" (cat "batched=" (str (at a 2)) " all=" (str (at b 2))) f4)))
+
+;; Broken macros nothing calls, as `(name definition expected-message)`; `strbuf` and vector literals put some of them
+;; past the direct evaluator for a second reason.
+(def- broken-macros () -> (list (list str))
+  '(("unbound" "(defmacro bad (x) (list x no-such-var))" "Unbound variable: no-such-var")
+    ("unbound-sb" "(defmacro bad (x) (list x (fx+ (strbuf-len (strbuf-new 1)) no-such-var)))" "Unbound variable: no-such-var")
+    ("unknown-fn" "(defmacro bad (x) (no-such-fn x))" "Unbound variable: no-such-fn")
+    ("unknown-fn-vec" "(defmacro bad (x) (no-such-fn #(1 2 3) x))" "Unbound variable: no-such-fn")
+    ("dead-branch" "(defmacro bad (x) (if nil (no-such-fn x) x))" "Unbound variable: no-such-fn")
+    ("template" "(defmacro bad (x) `(fx+ ,x ,no-such-var))" "Unbound variable: no-such-var")
+    ("builtin-arity" "(defmacro bad (x) (car x x))" "Arity mismatch: car expects 1 argument, got 2")
+    ("strbuf-arity" "(defmacro bad (x) (strbuf-len (strbuf-new 1) x))" "Arity mismatch: strbuf-len expects 1 argument, got 2")
+    ("helper-arity" "(def- aid ((a i64)) -> i64 (fx+ a 1)) (defmacro bad (x) (aid 1 x))" "Arity mismatch: aid expects 1 argument, got 2")))
+
+;; Compile `file` under `flags`; it must fail with `want`.
+(def- chk-rejected ((alien str) (tmp str) (file str) (flags (list str)) (want str) (msg str) (fail i64)) -> i64 (!io !exec)
+  (chk-err (append (list "env" (cat "ALIEN_MACRO_CACHE=" (sh/path-join tmp "mcache")) alien "--lib-dir" tmp "--file" file) flags) want "" msg fail))
+
+;; Every broken macro is rejected next to a working sandbox-only macro and when a library module exports it: `-O1`, `-O2`
+;; and `--check-only`, with the macro cache off, cold and warm.
+(def- run-broken-macro-checks ((alien str) (tmp str) (cases (list (list str))) (fail i64)) -> i64 (!io !fs !exec)
+  (if (null cases)
+    fail
+    (let* ((c (car cases))
+           (name (nth 0 c))
+           (body (nth 1 c))
+           (want (nth 2 c))
+           (ok "(defmacro pick (i) (at #(4 5 6) i))")
+           (src (sh/path-join tmp (cat "brk-" name ".aln")))
+           (usr (sh/path-join tmp (cat "brk-" name "-user.aln")))
+           (bin (list "--bin" (sh/path-join tmp "brk.bin")))
+           (_w1 (write-file src (cat ok "\n" body "\n(def xa-cli-main () -> i64 (pick 1))\n")))
+           (_w2 (write-file (sh/path-join tmp (cat "brk-lib-" name ".aln")) (cat "(module brk-lib-" name " (export pick bad) " ok " " body ")\n")))
+           (_w3 (write-file usr (cat "(import brk-lib-" name " :as l)\n(def xa-cli-main () -> i64 (l/pick 1))\n")))
+           (want-lib (if (has-sub want "aid") "expects 1 argument, got 2" want))
+           (o2 (cons "-O2" bin)))
+      (->> fail
+        (chk-rejected alien
+          tmp
+          src
+          (append (list "-O1" "--no-macro-cache") bin)
+          want
+          (cat "uncalled broken macro -O1: " name))
+        (chk-rejected alien
+          tmp
+          src
+          (cons "--no-macro-cache" o2)
+          want
+          (cat "uncalled broken macro -O2: " name))
+        (chk-rejected alien
+          tmp
+          src
+          (list "--check-only" "--no-macro-cache")
+          want
+          (cat "uncalled broken macro --check-only: " name))
+        (chk-rejected alien
+          tmp
+          src
+          o2
+          want
+          (cat "uncalled broken macro, cold macro cache: " name))
+        (chk-rejected alien
+          tmp
+          src
+          o2
+          want
+          (cat "uncalled broken macro, warm macro cache: " name))
+        (chk-rejected alien
+          tmp
+          usr
+          (cons "--no-macro-cache" o2)
+          want-lib
+          (cat "exported broken macro -O2: " name))
+        (chk-rejected alien
+          tmp
+          usr
+          (list "--check-only")
+          want-lib
+          (cat "exported broken macro --check-only: " name))
+        (chk-rejected alien
+          tmp
+          usr
+          o2
+          want-lib
+          (cat "exported broken macro, macro cache: " name))
+        (run-broken-macro-checks alien tmp (cdr cases))))))
+
+;; Compile `src` both batched and with `(whole-wave-tail)`, verify byte-identical binaries and exact stdout `want`.
+(def- chk-replay-out ((alien str) (tmp str) (name str) (src str) (want str) (msg str) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((a (build-stats alien tmp (cat name "_bat") src "-O2"))
+         (b (build-stats alien tmp (cat name "_all") (cat src (whole-wave-tail)) "-O2"))
+         (f1 (chk (and (fx= (at a 0) 0) (fx= (at b 0) 0)) (cat msg " build") (cat (at a 1) (at b 1)) fail))
+         (f2 (chk (sh/files-equal-p (sh/path-join tmp (cat name "_bat")) (sh/path-join tmp (cat name "_all")))
+               (cat msg " batched == whole-wave (byte-identical)") "binaries differ" f1))
+         (o (if (fx= (at a 0) 0) (sh/exec-cmd (list (sh/path-join tmp (cat name "_bat"))) "") (vec 1 "" ""))))
+    (chk (and (fx= (at o 0) 0) (equal (s/trim (at o 1)) want))
+      (cat msg " output == " want) (cat "got=" (s/trim (at o 1)) " err=" (at o 2)) f2)))
+
+;; Verify replay matching soundness: signed-zero (`-0.0` vs `0.0`), `eq` list-sharing (Batch-2 parent rerun and
+;; shadowed tag-1), and integer argument value mismatch (`1` -> `2`, pinning `xa-umac-fw-sb-arg-eq-p`).
+(def- run-replay-soundness-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((err-shift
+           (cat
+             "(defmacro dbl (x) `(let ((d# ,x)) (fx+ d# d#)))\n"
+             "(defmacro shift () (let ((_ (strbuf-new 1))) '(dbl 1)))\n"
+             "(defmacro probe (x) (let ((_ (strbuf-new 1))) (if (= (f64->bits x) 0) (error \"positive zero reached\") 1)))\n"
+             "(defmacro make-call () (let* ((_ (strbuf-new 1)) (s (str `q#))) (if (equal s \"__mg_2_q\") '(probe -0.0) '(probe 0.0))))\n"
+             "(def xa-cli-main () -> i64 !io (let ((_ (shift))) (print (make-call)) 0))\n"))
+         (err-shadow
+           (cat
+             "(defmacro probe (x) (let ((_ (strbuf-new 1))) (if (= (f64->bits x) 0) (error \"positive zero reached\") 1)))\n"
+             "(defmacro emit-pos () '(probe 0.0))\n"
+             "(defmacro wrap () (let ((_ (strbuf-new 1))) '(progn (lambda (a probe) (probe -0.0)) (emit-pos))))\n"
+             "(def xa-cli-main () -> i64 !io (print (wrap)) 0)\n"))
+         (scale-src
+           (cat
+             "(defmacro twice (x) `(let ((d# ,x)) (fx+ d# d#)))\n"
+             "(defmacro scale (x) (let ((_ (strbuf-new 1))) (f64->str (f64/ 1.0 x))))\n"
+             "(defmacro tag-z (x) (let ((_ (strbuf-new 1))) (if (= (f64->bits x) 0) 222 111)))\n"
+             "(defmacro emit-pos () '(list (scale 0.0) (scale -0.0)))\n"
+             "(defmacro emit-tag () '(list (tag-z 0.0) (tag-z -0.0)))\n"
+             "(defmacro s1 () (let ((_ (strbuf-new 1))) '(progn (lambda (a scale) (scale -0.0)) (emit-pos))))\n"
+             "(defmacro s2 () (let ((_ (strbuf-new 1))) '(progn (lambda (a tag-z) (tag-z -0.0)) (emit-tag))))\n"
+             "(def xa-cli-main () -> i64 !io (print (s1)) (print (s2)) 0)\n"))
+         (share-b2
+           (cat
+             "(defmacro twice (x) `(let ((d# ,x)) (fx+ d# d#)))\n"
+             "(defmacro pre () (let ((_ (strbuf-new 1))) '(twice 1)))\n"
+             "(defmacro child (a b) (let ((_ (strbuf-new 1))) (if (eq a b) 11 22)))\n"
+             "(defmacro make-pair ()\n"
+             "  (let* ((_ (strbuf-new 1)) (s (str `q#)) (p (list 1 2)))\n"
+             "    (if (equal s \"__mg_2_q\") (list 'child p p) (list 'child (list 1 2) (list 1 2)))))\n"
+             "(def xa-cli-main () -> i64 !io (let ((_ (pre))) (print (make-pair)) 0))\n"))
+         (share-sh
+           (cat
+             "(defmacro twice (x) `(let ((d# ,x)) (fx+ d# d#)))\n"
+             "(defmacro child (a b) (let ((_ (strbuf-new 1))) (if (eq a b) 11 22)))\n"
+             "(defmacro emit-unshared () (list 'child (list 'quote (list 1 2)) (list 'quote (list 1 2))))\n"
+             "(defmacro wrap ()\n"
+             "  (let ((_ (strbuf-new 1)) (p (list 'quote (list 1 2))))\n"
+             "    (list 'progn (list 'lambda '(a child) (list 'child p p)) '(emit-unshared))))\n"
+             "(def xa-cli-main () -> i64 !io (print (wrap)) 0)\n"))
+         (int-mis
+           (cat
+             "(defmacro twice (x) `(let ((d# ,x)) (fx+ d# d#)))\n"
+             "(defmacro pick-int (n) (let ((_ (strbuf-new 1))) (fx* n 10)))\n"
+             "(defmacro emit-two () '(pick-int 2))\n"
+             "(defmacro wrap-int () (let ((_ (strbuf-new 1))) '(progn (lambda (a pick-int) (pick-int 1)) (emit-two))))\n"
+             "(def xa-cli-main () -> i64 !io (print (wrap-int)) 0)\n"))
+         (e1 (build-stats alien tmp "rpl_err_shift" err-shift "-O2"))
+         (f1 (chk (and (not (fx= (at e1 0) 0)) (has-sub (at e1 1) "Macro expansion error: positive zero reached"))
+               "signed-zero replay rejects positive zero (Batch-2 gensym shift)" (at e1 1) fail0))
+         (e2 (build-stats alien tmp "rpl_err_shadow" err-shadow "-O2")))
+    (->>
+      (chk (and (not (fx= (at e2 0) 0)) (has-sub (at e2 1) "Macro expansion error: positive zero reached"))
+        "signed-zero replay rejects positive zero (shadowed tag-1)" (at e2 1) f1)
+      (chk-replay-out alien
+        tmp
+        "rpl_scale"
+        scale-src
+        "(\"inf\" \"-inf\")\n(222 111)"
+        "signed-zero scale/tag-z replay parity")
+      (chk-replay-out alien
+        tmp
+        "rpl_share_b2"
+        share-b2
+        "22"
+        "list-sharing eq Batch-2 parent-rerun parity")
+      (chk-replay-out alien
+        tmp
+        "rpl_share_sh"
+        share-sh
+        "22"
+        "list-sharing eq shadowed tag-1 parity")
+      (chk-replay-out alien
+        tmp
+        "rpl_int_mis"
+        int-mis
+        "20"
+        "integer arg value-mismatch replay parity (1 -> 2)"))))
+
+;; Build `file` with `ALIEN_MACRO_CACHE=cdir` and `ALIEN_GC_STATS=1`; returns `#(rc output compiler-alloc-bytes)`.
+(def- build-cached-stats ((alien str) (tmp str) (cdir str) (file str) (bin str)) -> (vec any) (!io !exec)
+  (let* ((r (sh/exec-cmd
+              (list "env" "ALIEN_GC_STATS=1" (cat "ALIEN_MACRO_CACHE=" cdir) alien "--lib-dir" tmp "-O2" "--file" file "--bin" bin) ""))
+         (out (cat (at r 1) (at r 2))))
+    (vec (at r 0) out (parse-alloc out))))
+
+;; Count cache payload files (`prog_*.aln`) inside `ents`.
+(def- count-prog-cache ((ents (list str)) (n i64)) -> i64
+  (if (null ents)
+    n
+    (let ((e (car ents)))
+      (count-prog-cache (cdr ents)
+        (if (and (fx> (len e) 9) (string-eq-at e 0 "prog_") (string-eq-at e (fx- (len e) 4) ".aln")) (fx+ n 1) n)))))
+
+;; True warm macro cache test: populate cache with two valid builds (verifying a real cache hit on the 2nd compile via
+;; `prog_*.aln` reuse and <50% compiler allocation vs `--no-macro-cache`), then edit an uncalled macro to be broken
+;; without clearing the cache and verify rejection for both program and module.
+(def- run-warm-cache-broken-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((cdir (sh/path-join tmp "mcache_warm"))
+         (ok "(defmacro pick (i) (at #(4 5 6) i))")
+         (good-bad "(defmacro bad (x) x)")
+         (brk-bad "(defmacro bad (x) (list x no-such-var))")
+         (src (sh/path-join tmp "warm_prog.aln"))
+         (b0 (sh/path-join tmp "warm_prog_0"))
+         (b1 (sh/path-join tmp "warm_prog_1"))
+         (b2 (sh/path-join tmp "warm_prog_2"))
+         (_w1 (write-file src (cat ok "\n" good-bad "\n(def xa-cli-main () -> i64 (pick 1))\n")))
+         (r0 (build-stats alien tmp "warm_prog_0" (cat ok "\n" good-bad "\n(def xa-cli-main () -> i64 (pick 1))\n") "-O2"))
+         (r1 (build-cached-stats alien tmp cdir src b1))
+         (n1 (if (sh/dir-p cdir) (count-prog-cache (sys-readdir cdir) 0) 0))
+         (r2 (build-cached-stats alien tmp cdir src b2))
+         (n2 (if (sh/dir-p cdir) (count-prog-cache (sys-readdir cdir) 0) 0))
+         (f1 (chk (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (sh/files-equal-p b0 b1) (sh/files-equal-p b1 b2))
+               "warm macro cache: valid program builds identically cold and warm" (cat (at r1 1) (at r2 1)) fail0))
+         (f2 (chk (and (fx= n1 1) (fx= n2 1) (fx> (at r0 2) 0) (fx> (at r2 2) 0) (fx< (fx* (at r2 2) 2) (at r0 2)))
+               "warm macro cache: 2nd compile hits cached expansion (reuses prog_*.aln, <50% alloc vs uncached)"
+               (cat "n1=" (str n1) " n2=" (str n2) " uncached=" (str (at r0 2)) " warm=" (str (at r2 2))) f1))
+         (_w2 (write-file src (cat ok "\n" brk-bad "\n(def xa-cli-main () -> i64 (pick 1))\n")))
+         (r3 (build-cached-stats alien tmp cdir src b2))
+         (f3 (chk (and (not (fx= (at r3 0) 0)) (has-sub (at r3 1) "Unbound variable: no-such-var"))
+               "warm macro cache: editing uncalled macro to broken is rejected without clearing cache" (at r3 1) f2))
+         (mlib (sh/path-join tmp "warm-mod-lib.aln"))
+         (musr (sh/path-join tmp "warm-mod-user.aln"))
+         (mb1 (sh/path-join tmp "warm_mod_1"))
+         (mb2 (sh/path-join tmp "warm_mod_2"))
+         (_w3 (write-file mlib (cat "(module warm-mod-lib (export pick bad) " ok " " good-bad ")\n")))
+         (_w4 (write-file musr "(import warm-mod-lib :as l)\n(def xa-cli-main () -> i64 (l/pick 1))\n"))
+         (m1 (build-cached-stats alien tmp cdir musr mb1))
+         (mn1 (if (sh/dir-p cdir) (count-prog-cache (sys-readdir cdir) 0) 0))
+         (m2 (build-cached-stats alien tmp cdir musr mb2))
+         (mn2 (if (sh/dir-p cdir) (count-prog-cache (sys-readdir cdir) 0) 0))
+         (f4 (chk (and (fx= (at m1 0) 0) (fx= (at m2 0) 0) (sh/files-equal-p mb1 mb2) (fx= mn1 2) (fx= mn2 2) (fx< (fx* (at m2 2) 2) (at r0 2)))
+               "warm macro cache: valid module builds twice with cache hit"
+               (cat "mn1=" (str mn1) " mn2=" (str mn2) " uncached=" (str (at r0 2)) " warm=" (str (at m2 2))) f3))
+         (_w5 (write-file mlib (cat "(module warm-mod-lib (export pick bad) " ok " " brk-bad ")\n")))
+         (m3 (build-cached-stats alien tmp cdir musr mb2)))
+    (chk (and (not (fx= (at m3 0) 0)) (has-sub (at m3 1) "Unbound variable: no-such-var"))
+      "warm macro cache: editing exported uncalled macro to broken is rejected without clearing cache" (at m3 1) f4)))
+
 ;; Run all parity and soundness checks.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (sys-argv))
          (tmp (if (and (pairp args) (pairp (cdr args))) (cadr args) (sh/mktemp-dir "stage2_spd")))
          (own-tmp (not (and (pairp args) (pairp (cdr args)))))
@@ -1048,6 +1397,12 @@
          (f7 (run-fastcall-soundness-checks alien tmp f6))
          (f8 (run-probe-and-partial-checks alien tmp f7))
          (f9 (run-selftest-guard-checks f8))
-         (f10 (run-prefilter-parity-checks alien tmp f9)))
+         (f10 (run-prefilter-parity-checks alien tmp f9))
+         (f11 (run-sandbox-macro-checks alien tmp "-O1" f10))
+         (f12 (run-sandbox-macro-checks alien tmp "-O2" f11))
+         (f13 (run-sandbox-cost-checks alien tmp f12))
+         (f14 (run-broken-macro-checks alien tmp (broken-macros) f13))
+         (f15 (run-replay-soundness-checks alien tmp f14))
+         (f16 (run-warm-cache-broken-checks alien tmp f15)))
     (if own-tmp (sh/rm-rf tmp) nil)
-    (if (fx= f10 0) 0 1)))
+    (if (fx= f16 0) 0 1)))
