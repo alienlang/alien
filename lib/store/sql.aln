@@ -1516,18 +1516,17 @@
                 (c (cond ((or (null-p x) (null-p y)) d) (desc (fx- 0 d)) (t d))))
            (if (fx= c 0) (sql-row-cmp a b (cdr keys)) c))))))
 
-  ;; Attempts zero-materialization fused RowStore -> 0..2 IntUniqIndex INNER JOIN -> Project -> !vec Top-K.
+  ;; Attempts zero-materialization fused RowStore/ColBank Top-K (both non-agg and single-key GROUP BY + ORDER BY LIMIT!).
   (def- sql-try-fused-topk ((c (CorePlan SqlValue)) (sort (list SortKey)) (sort-need i64) (env Ctx)) -> (values bool (list (vec SqlValue)))
-    (match c
-      ((CorePlan src _w where agg _gb _sp _hv outs _no dist vals)
-        (if (or agg dist (pairp vals) (fx< sort-need 1) (fx> sort-need 512) (agg-has-sub outs))
-          (values nil nil)
-          (bind (ok src1 wh1) (eval-core-consts where src env)
-            (cond
-              ((not ok) (values t nil))
-              ((pairp wh1) (values nil nil))
-              (t (let ((ov (apply vec outs)) (ffn (lambda ((m str)) -> bool (progn (fail m) nil)))
-                       (pfn (lambda ((r (vec SqlValue))) -> (vec SqlValue) (project-row outs r env))))
+    (match c ((CorePlan src _w where agg gb sp hv outs _no dist vals)
+              (if (or dist (pairp vals) (fx< sort-need 1) (fx> sort-need 512) (agg-has-sub outs)) (values nil nil)
+                (bind (ok src1 wh1) (eval-core-consts where src env)
+                  (cond ((not ok) (values t nil)) ((pairp wh1) (values nil nil))
+                        (agg (if (or (pairp hv) (null gb) (pairp (cdr gb))) (values nil nil)
+                               (col-try-agg-topk src1 (ctx-schema env) gb sp (apply vec outs) sort sort-need (env-maxrows env)
+                                 sql-ext-const sql-int sql-real sql-text (SqlNull) (lambda ((r (vec SqlValue))) -> (vec SqlValue) (project-row outs r env)))))
+                        (t (let ((ov (apply vec outs)) (ffn (lambda ((m str)) -> bool (progn (fail m) nil)))
+                                 (pfn (lambda ((r (vec SqlValue))) -> (vec SqlValue) (project-row outs r env))))
                    (bind (cok0 crows0) (col-try-topk-fast src1 (ctx-schema env) ov sort sort-need (env-maxrows env) sql-ext-const ffn sql-int sql-real sql-text (SqlNull) pfn)
                      (if cok0 (values t crows0)
                        (bind (cok crows) (col-try-topk src1 (ctx-schema env) ov sort sort-need (env-maxrows env) sql-ext-const ffn sql-int sql-real sql-text (SqlNull) pfn)
