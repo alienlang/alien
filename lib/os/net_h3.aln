@@ -770,7 +770,7 @@
          -1
          (case kl
            (15 (cond
-                 ((and (equal name "x-forwarded-for") (equal val "")) 96)
+                 ((equal name "x-forwarded-for") (if (equal val "") 96 -98))
                  ((equal name "x-frame-options")
                   (cond ((equal val "deny") 97) ((equal val "sameorigin") 98) (t -1)))
                  (t -1)))
@@ -815,10 +815,13 @@
                     ((not (h3-field-val-range-p v 0 vl)) (res/Err "ERR_ARG"))
                     ((or (fx> ndec cap) (fx> vl cap) (fx> (fx+ cur (fx+ vl 6)) cap)) (res/Err "ERR_SIZE"))
                     (t
-                     (let* (((s1 !strbuf) (if (fx< ni 15)
-                                            (strbuf-push-byte! sb (fxor 80 ni))
-                                            (strbuf-push-u16! sb (fxor 95 (fxshl (fx- ni 15) 8)))))
-                            ((s2 !strbuf) (if (fx< vl 127) (strbuf-push-byte! s1 vl) (push-pref-int s1 0 127 vl))))
+                     (let* (((s2 !strbuf)
+                             (if (and (fx< ni 15) (fx< vl 127))
+                               (strbuf-push-u16! sb (fxor (fxor 80 ni) (fxshl vl 8)))
+                               (let (((s1 !strbuf) (if (fx< ni 15)
+                                                     (strbuf-push-byte! sb (fxor 80 ni))
+                                                     (strbuf-push-u16! sb (fxor 95 (fxshl (fx- ni 15) 8))))))
+                                 (if (fx< vl 127) (strbuf-push-byte! s1 vl) (push-pref-int s1 0 127 vl))))))
                        (qpack-encode-loop (cdr hs) (fx+ cnt 1) ndec (strbuf-push-str! s2 v)))))))
                ((not (h3-header-valid-p k v)) (res/Err "ERR_ARG"))
                ((or (fx> ndec cap) (fx> kl cap) (fx> vl cap) (fx> (fx+ cur (fx+ kl (fx+ vl 12))) cap))
