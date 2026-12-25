@@ -1,7 +1,8 @@
 ;;; Execution checks and support for lean_mutant.jobs.
 
 (module lean_mutant.jobs_mods.execution
-  (export stale-job regen-job lean-job olean-job start-proof finish-proof slice-path case-dir proof-dir file-job refute-job audit-job run-jobs result-of audited target-thms first-failure)
+  (export stale-job regen-job lean-job olean-job start-proof finish-proof slice-path case-dir read-regen clean-proof proof-dir file-job refute-job audit-job run-jobs result-of audited target-thms first-failure)
+  (import lean_replay :as lr)
   (import sh :as sh)
   (import lean_mutant.model :only (Case Case-id Case-thm Suite-ext-mod Suite-proof-mod Suite-extract-flag Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-lean JobResult Results join-path lean-dir ext-rel out-of control-case brief dirty?))
 
@@ -20,7 +21,7 @@
 
   ;; Warnings-as-errors Lean run with extraction directory `ext-dir` first on the module path.
   (def lean-job ((ctx Ctx) (id str) (ext-dir str) (secs i64) (args (list str))) -> any
-    (vec id (append (list (Ctx-lean ctx) "-DwarningAsError=true") args)
+    (vec id (append (list (Ctx-lean ctx) "-M" "12000" "-DwarningAsError=true") args)
          (list (cons "LEAN_PATH" (cat ext-dir ":" (Ctx-tmp ctx) "/base"))) nil secs))
 
   ;; Compile regenerated extraction regen into ext-dir.
@@ -29,12 +30,14 @@
       (lean-job ctx id ext-dir 300 (list "--threads=1" "-R" (sh/path-join regen (lean-dir su)) "-o"
         (cat ext-dir "/" (Suite-ext-mod su) ".olean") (sh/path-join regen (ext-rel su))))))
 
+  ;; Copy of the committed proof file that the shared audit checks.
+  (def clean-proof ((ctx Ctx)) -> str (cat (Ctx-tmp ctx) "/clean/" (Suite-proof-mod (Ctx-suite ctx)) ".lean"))
+
   ;; Start checking the whole proof file in the background, compiling it into the clean directory and logging to a file.
   (def start-proof ((ctx Ctx)) -> i64 !exec
-    (let* ((su (Ctx-suite ctx)) (clean (cat (Ctx-tmp ctx) "/clean")) (dir (sh/path-join (Ctx-root ctx) (lean-dir su))))
-      (proc-spawn (list "/bin/sh" "-c" "log=$1; shift; exec timeout 480 env \"$@\" >\"$log\" 2>&1" "_" (cat clean "/proof.log")
-        (cat "LEAN_PATH=" clean ":" (Ctx-tmp ctx) "/base") (Ctx-lean ctx) "-DwarningAsError=true" "-R" dir
-        "-o" (cat clean "/" (Suite-proof-mod su) ".olean") (cat dir "/" (Suite-proof-mod su) ".lean")))))
+    (proc-spawn (append (list "/bin/sh" "-c" "log=$1; shift; exec timeout 480 env \"$@\" >\"$log\" 2>&1" "_" (cat (Ctx-tmp ctx) "/clean/proof.log")
+                              (cat "LEAN_PATH=" (Ctx-tmp ctx) "/clean:" (Ctx-tmp ctx) "/base"))
+                        (lr/replay-file (Ctx-lean ctx) nil (clean-proof ctx)))))
 
   ;; Wait for the background proof and record it as job "clean proof".
   (def finish-proof ((ctx Ctx) (h i64) (acc Results)) -> Results (!fs-ro !exec !try)
@@ -46,6 +49,10 @@
 
   ;; Locates the disposable directory for one mutant case.
   (def case-dir ((ctx Ctx) (c Case)) -> str (join-path (list (Ctx-tmp ctx) "case" (Case-id c))))
+
+  ;; Regenerated extraction of c, or "".
+  (def read-regen ((ctx Ctx) (c Case)) -> str (!fs-ro !try)
+    (sh/read-file-or (join-path (list (case-dir ctx c) "regen" (ext-rel (Ctx-suite ctx)))) ""))
 
   ;; Directory of generated control proof `id`.
   (def proof-dir ((ctx Ctx) (id str)) -> str (join-path (list (case-dir ctx (control-case (Ctx-suite ctx))) "proof" id)))

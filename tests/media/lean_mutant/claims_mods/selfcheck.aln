@@ -3,11 +3,11 @@
 (module lean_mutant.claims_mods.selfcheck
   (export blank-twins self-check)
   (import str :as s)
-  (import lean_mutant.model :only (Case Case-thm Case-needle Case-repl Case-witness Suite-ext-mod Suite-proof-mod Suite-cases Ctx Ctx-suite Ctx-sources Ctx-spans Evidence make-Evidence Evidence-proof JobResult each keep-if script-error effect-error suite-error))
+  (import lean_mutant.model :only (Case Case-thm Case-needle Case-repl Case-witness Suite-ext-mod Suite-proof-mod Suite-cases Suite-fuel Ctx Ctx-suite Ctx-sources Ctx-ext Ctx-spans Evidence make-Evidence Evidence-proof JobResult each keep-if script-error effect-error suite-error fueled?))
   (import lean_mutant.claims_mods.contract :only (fake-report))
   (import lean_mutant.claims_mods.refute :only (refute-name))
   (import lean_mutant.claims_mods.classify :only (classify))
-  (import lean_mutant.claims_mods.self_check :only (res diag-at foreign-thm with-stage with-cases respell twin-of extract-check-ok?))
+  (import lean_mutant.claims_mods.self_check :only (res diag-at foreign-thm with-stage with-cases respell twin-of extract-check-ok? rejection-ok?))
 
   ;; Evidence for a genuine kill of c, with a synthetic diagnostic at the first line of its target theorem.
   (def- good-evidence ((ctx Ctx) (c Case)) -> Evidence
@@ -25,6 +25,7 @@
             (cons 'stale (res 1 "Other.lean is stale or hand-edited")) (cons 'regen (res 1 "")) (cons 'olean (res 1 ""))
             (cons 'proof (res 0 "")) (cons 'proof (res 124 (at (Evidence-proof (good-evidence ctx c)) 2)))
             (funcall bad "error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached")
+            (funcall bad "error: (kernel) excessive memory consumption detected")
             (funcall bad "error(lean.unknownIdentifier): Unknown identifier `x`") (funcall bad "error: unexpected token 'by'; expected term")
             (cons 'proof (res 1 (cat (diag-at ctx (foreign-thm ctx c (map-keys (Ctx-spans ctx))) "error: unsolved goals") q)))
             (cons 'proof (res 1 (diag-at ctx thm "error: unsolved goals")))
@@ -64,6 +65,8 @@
               ((not (funcall refused (cons (twin-of ctx c) cs) "duplicate effective mutation"))
                "two spellings of one mutation were accepted")
               ((not (equal (effect-error (cons c (blank-twins c)) srcs (make-map)) "")) "blank twins do not have distinct sources")
+              ((not (equal (fueled? (Ctx-ext ctx)) (pairp (Suite-fuel su)))) "recursion with fuel needs a fuel control, and only that")
+              ((not (rejection-ok?)) "a timeout, a limit or an error elsewhere counts as a rejected refutation")
               ((not (extract-check-ok?)) "two cases with one extraction were accepted")
               ((pairp (keep-if (lambda ((w str)) (equal (script-error w) "")) (hostile-scripts c) nil)) "a hostile proof script was accepted")
               (t "")))))

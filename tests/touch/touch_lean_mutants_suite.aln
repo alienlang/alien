@@ -46,15 +46,121 @@
     (mut "m11_arm64_cc_invert_noop" "aot_arm64_enc" "cc_invert" "t22_cc_invert_involutive"
       "(def cc-invert ((cc i64)) -> i64 (fxxor cc 1))" "(def cc-invert ((cc i64)) -> i64 cc)" "0")))
 
+;; Probe the boundary between adjacent profiles, rather than only the validity of a profile number.
+(def- profiles () -> (list lm/Case) !fs-ro
+  (let ((p "proto_ids") (v "am_profile_view_count") (i "am_profile_prop_i32_p") (s "am_profile_prop_str_p"))
+    (list
+      (mut "m12_view_count" p v "t2_profile_view_count_and_admitted" "((= profile 2) 13)" "((= profile 2) 14)" "2 13")
+      ;; The frozen script takes the counts from t2, so the failure surfaces there. The kill is the refutation of t3 itself.
+      (lm/make-Case "m13_view_order" "lib/touch/proto_ids.aln" "t3_profile_view_monotone"
+        "touch_proto_ids_am_profile_view_count_typed" "((= profile 2) 13)" "((= profile 2) 11)"
+        (list "t2_profile_view_count_and_admitted") "refute_by h 11 ..")
+      (mut "m14_overlap" p i "t4_profile_prop_i32_str_disjoint"
+        "(<= prop-id 32)))" "(<= prop-id 100)))" "2 100")
+      (mut "m15_integer_order" p i "t5_profile_prop_i32_monotone"
+        "((= profile 1) (and (>= prop-id 1) (<= prop-id 22)))"
+        "((= profile 1) (and (>= prop-id 2) (<= prop-id 22)))" "1")
+      (mut "m16_string_order" p s "t6_profile_prop_str_monotone"
+        "((= profile 2) (and (>= prop-id 100) (<= prop-id 109)))"
+        "((= profile 2) (and (>= prop-id 101) (<= prop-id 109)))" "100")
+      (mut "m17_default" p "am_prop_i32_default" "t7_prop_i32_default_always_valid"
+        "((= prop-id 3) 224)" "((= prop-id 3) 15)" "3")
+      (mut "m18_unknown" p "am_prop_i32_valid_p" "t8_prop_i32_out_of_range_rejected"
+        "((= prop-id 3) (and (>= val 16)" "((= prop-id 0) (and (>= val 16)" "0 16"))))
+
+;; Event admission and binding are separate claims. Losing a view guard is observable even for a valid event.
+(def- events () -> (list lm/Case) !fs-ro
+  (let ((p "proto_ids") (a "am_profile_event_admitted_p") (b "am_profile_event_bindable_p"))
+    (list
+      (mut "m19_lifecycle" p a "t10_lifecycle_ui_v1_only_never_bindable"
+        "(<= ev-kind 19)" "(<= ev-kind 18)" "2 0")
+      (mut "m20_view_gate" p b "t11_event_bindable_implies_view_and_event_admitted"
+        "(not (am-profile-view-admitted-p profile view-kind))" "(= profile -1)" "0 12 2")
+      (mut "m21_native" p b "t12_native_event_only_on_native_view"
+        "(and (= ev-kind 18) (= view-kind 12))" "(and (= ev-kind 18) (= view-kind 11))" "2 11")
+      (mut "m22_admission" p a "t13_event_admitted_monotone"
+        "(or legacy (and (>= ev-kind 11) (<= ev-kind 14)))" "(and (>= ev-kind 11) (<= ev-kind 14))" "2")
+      (mut "m23_binding" p b "t14_event_bindable_monotone"
+        "((= profile 1) (or base w3))" "((= profile 1) w3)" "0 2")
+      (mut "m24_clamp" p "am_clamp_i64" "t16_clamp_i64_bounds_and_idempotent"
+        "((< x lo) lo)" "((< x lo) x)" "0 1 2")
+      (lm/make-Case "m25_mobile" "lib/touch/proto_ids.aln" "t31_legacy_prop_helpers_and_i_mob_range"
+        "touch_proto_ids_am_i_mob_in_range_typed" "(<= x 288230376151711743)" "(< x 288230376151711743)" nil
+        "exact absurd (h 1 288230376151711743).2.2.2.2.2.1 (by decide)"))))
+
+;; Existential bounds require showing that every possible witness equals the actual out-of-range result.
+(def- outside ((name str) (args str) (premises str) (call str) (value str)) -> str
+  (cat "cases h " args " " premises " with\n  | intro n hn =>\n"
+       "    have e : touch_proto_ids_am_lazy_" name " " call " = AVal.int " value " := by decide +kernel\n"
+       "    have eq := hn.1.symm.trans e\n    injection eq with v\n    have bounds := hn.2\n    omega"))
+
+;; Exercise both clipped row counts and the surface origin on content shorter than one physical surface.
+(def- surfaces () -> (list lm/Case) !fs-ro
+  (let* ((f "lib/touch/proto_ids.aln") (d "(by decide) ") (two (cat d d)) (four (cat two two)))
+    (list
+      (mut "m26_surface" "proto_ids" "am_lazy_phys_surface_q4" "t17_lazy_phys_surface_double_window_span"
+        "(* 2 (am-lazy-max-window-span-q4 display-scale-q4))"
+        "(* 3 (am-lazy-max-window-span-q4 display-scale-q4))" "16")
+      (lm/make-Case "m27_rows" f "t18_lazy_max_rows_bounded" "touch_proto_ids_am_lazy_max_rows"
+        "((> by-span 256) 256)" "((> by-span 256) 257)" nil
+        (outside "max_rows" "16 16" four "(.int 16) (.int 16)" "257"))
+      (lm/make-Case "m28_visible" f "t19_lazy_worst_vis_rows_bounded" "touch_proto_ids_am_lazy_worst_vis_rows"
+        "(if (> w total) total w)" "(if (> w total) w w)" nil
+        (outside "worst_vis_rows" "1 1 16" (cat four two) "(.int 1) (.int 1) (.int 16)" "2"))
+      (lm/make-Case "m29_base" f "t20_lazy_logical_base_bounded" "touch_proto_ids_am_lazy_logical_base_q4"
+        "(if (<= content-h-q4 s-phys)\n        0" "(if (<= content-h-q4 s-phys)\n        1" nil
+        (outside "logical_base_q4" "0 0 0 16" (cat four four) "(.int 0) (.int 0) (.int 0) (.int 16)" "1"))
+      (mut "m30_viewport" "proto_ids" "am_lazy_is_viewport_covered" "t21_lazy_viewport_covered_rejects_oob"
+        "(or (< y 0) (> y max-scroll))" "(or (< y -1) (> y max-scroll))" "(-1) 0 0 0 0 0 0"))))
+
+;; Check the emitted fields directly, including the fixed destination register of the compare alias.
+(def- fields () -> (list lm/Case) !fs-ro
+  (list
+    (mut "m31_cmp" "aot_arm64_enc" "ins_cmp_imm" "t24_ins_cmp_cmn_imm_rd_xzr_and_distinct"
+      "(fxor 4043309087 " "(fxor 4043309086 " "0 0")
+    (mut "m32_load" "aot_arm64_enc" "ins_ldr_x" "t27_ins_ldr_str_x_u32_and_disjoint"
+      "(fxor 4181721088 " "(fxor 4177526784 " "0 0 0 0 0 0")
+    (mut "m33_nop" "aot_arm64_enc" "ins_nop" "t28_ins_ret_nop_cset_csel_u32_and_fields"
+      "(def ins-nop () -> i64 3573751839)" "(def ins-nop () -> i64 3573751838)" "0 0 0 0")
+    (lm/make-Case "m34_mov" "lib/touch/aot_arm64_enc.aln" "t32_ins_mov_u32_injective_and_distinct"
+      "touch_aot_arm64_enc_ins_mov_typed" "(fxor 2852127712 (fxor (fxshl rm 16) rd))"
+      "(fxor 2852127712 (fxor (fxshl rm 15) rd))" (list "mov_exact") "refute_by h 0 1 0 0 0 0 ..")))
+
+;; `n` copies of `txt`.
+(def- repeated ((txt str) (n i64) (acc str)) -> str (if (fx= n 0) acc (repeated txt (fx- n 1) (cat acc txt))))
+
+;; A bridge says that the checked and the typed emission of one function agree, so an ordinary edit moves both sides.
+;; A sum that leaves the fixnum range separates them: the checked emission stops with an error, the typed one returns it.
+;; Each case gives the largest fixnum to the variable at issue, proves the `premises` range premises and picks a conjunct.
+(def- overflow ((id str) (file str) (root str) (thm str) (needle str) (repl str) (args str) (premises i64) (pick str)) -> lm/Case
+  (lm/make-Case id (cat "lib/touch/" file ".aln") thm (cat "touch_" file "_" root "_typed") needle repl nil
+    (cat "exact absurd (" pick " (h " args (repeated " (by fx)" premises "") ")) (by decide +kernel)")))
+(def- bridges () -> (list lm/Case)
+  (list
+    (overflow "m35_ids" "proto_ids" "am_profile_view_count" "t33_aval_proto_ids_bridge" "((= profile 2) 13)\n      (t 0)"
+      "((= profile 2) 13)\n      (t (+ profile 1))" "1152921504606846975 0 0 0 0 0 0 0 0 0" 10 "And.left <| And.right")
+    (overflow "m36_enc" "aot_arm64_enc" "cc_invert" "t34_aval_arm64_enc_bridge" "(fxxor cc 1)" "(+ cc 1)"
+      "0 0 0 0 0 0 0 0 0 1152921504606846975" 10 "And.left")
+    (overflow "m37_layout" "layout_v2" "lv2_len" "t35_aval_layout_v2_bridge" "0) v (p/am-clamp-i64 v 0 (p/AM-Q4-COORD-MAX)))"
+      "0) v (+ v (p/AM-Q4-COORD-MAX)))" "0 1152921504606846975 0 0 0 0 0 0 0 0 0 0" 14 "And.left <| And.right")))
+
 ;; Reviewed coverage: every production module and the definitions probed in it.
 (def- inventory () -> (list lm/Slot)
   (list
     (lm/make-Slot "lib/touch/proto_ids.aln"
       (list "touch_proto_ids_am_profile_valid_p_typed" "touch_proto_ids_am_profile_event_admitted_p_typed"
-            "touch_proto_ids_am_profile_cap_mask_typed"))
+            "touch_proto_ids_am_profile_cap_mask_typed" "touch_proto_ids_am_profile_view_count_typed"
+            "touch_proto_ids_am_profile_prop_i32_p_typed" "touch_proto_ids_am_profile_prop_str_p_typed"
+            "touch_proto_ids_am_prop_i32_default_typed" "touch_proto_ids_am_prop_i32_valid_p_typed"
+            "touch_proto_ids_am_profile_event_bindable_p_typed" "touch_proto_ids_am_clamp_i64_typed"
+            "touch_proto_ids_am_i_mob_in_range_typed" "touch_proto_ids_am_lazy_phys_surface_q4_typed"
+            "touch_proto_ids_am_lazy_max_rows" "touch_proto_ids_am_lazy_worst_vis_rows"
+            "touch_proto_ids_am_lazy_logical_base_q4" "touch_proto_ids_am_lazy_is_viewport_covered_typed"))
     (lm/make-Slot "lib/touch/aot_arm64_enc.aln"
       (list "touch_aot_arm64_enc_ins_add_imm_typed" "touch_aot_arm64_enc_ins_movz_typed" "touch_aot_arm64_enc_ins_bcond_typed"
-            "touch_aot_arm64_enc_cc_invert_typed"))
+            "touch_aot_arm64_enc_cc_invert_typed" "touch_aot_arm64_enc_ins_cmp_imm_typed"
+            "touch_aot_arm64_enc_ins_ldr_x_typed" "touch_aot_arm64_enc_ins_nop_typed"
+            "touch_aot_arm64_enc_ins_mov_typed"))
     (lm/make-Slot "lib/touch/layout_v2.aln"
       (list "touch_layout_v2_layout_mirror_rtl_x_typed" "touch_layout_v2_varlist_clamp_height_typed" "touch_layout_v2_lv2_len_typed"))))
 
@@ -91,6 +197,8 @@
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (lm/run-suite
-    (lm/make-Suite "TOUCH" "touch" "TouchExtracted" "TouchExtractedProof" "TouchExtractedContract.txt" "--touch-extract" "" 3 11
-                   (inventory) (append (cases-a) (cases-b)) (refactor))
+    (lm/make-Suite "TOUCH" "touch" "TouchExtracted" "TouchExtractedProof" "TouchExtractedContract.txt"
+      "--touch-extract" "" 3 37 (inventory)
+      (append (cases-a) (append (cases-b) (append (profiles) (append (events) (append (surfaces) (append (fields) (bridges)))))))
+      (refactor) nil)
     (cdr (sys-argv))))

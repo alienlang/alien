@@ -1,11 +1,20 @@
 ;;; Verdicts definitions for claims.aln.
 
 (module lean_mutant.claims_mods.verdicts
-  (export sorry-tainted?)
+  (export sorry-tainted? rejected?)
+  (import lean_replay :as lr)
+  (import str :as s)
   (import verify_mutants :as vm)
+  (import lean_mutant.model :only (JobResult out-of))
 
   ;; True iff thm's axiom report in out lists sorryAx.
   (def sorry-tainted? ((out str) (qthm str)) -> bool
     (bind ((ok bool) (tbl (map str (list str)))) (vm/parse-axioms-output out)
       (and ok (pairp (member "sorryAx" (get-or tbl qthm nil))))))
+
+  ;; Whether Lean rejected the theorem of generated file `path`, which starts after `ctx-text`. A timeout, a limit, a
+  ;; missing module, or an error before the theorem says nothing about it, although Lean exits with status 1 for most.
+  (def rejected? ((r JobResult) (path str) (ctx-text str) (lines i64)) -> bool
+    (and (fx= (at r 1) 1) (not (lr/over-memory? (out-of r)))
+         (vm/diag-hits-target-error? (out-of r) path (len (s/split-lines ctx-text)) (fx+ (len (s/split-lines ctx-text)) lines))))
 )

@@ -2,11 +2,13 @@
 
 (module game_lean_mutants_suite_mods.inventory
   (export inventory)
+  (import game_lean_mutants_cases :as gc)
   (import lean_mutant_harness :as lm)
 
   ;; Reviewed coverage in extraction order: every guard module and the definitions probed in it.
   (def inventory () -> (list lm/Slot)
-    (let ((slot (lambda ((file str) (roots (list str))) -> lm/Slot (lm/make-Slot (cat "lib/game/" file ".aln") roots))))
+    (let ((slot (lambda ((file str) (roots (list str))) -> lm/Slot
+                  (lm/make-Slot (cat "lib/game/" file ".aln") (gc/roots file roots)))))
       (list
         (funcall slot "core_step" (list "game_core_step_ag_max_dt_us_typed" "game_core_step_ag_clamp_dt_typed"))
         (funcall slot "agin_frame" (list "game_agin_frame_agin_expected_bytes_typed"))

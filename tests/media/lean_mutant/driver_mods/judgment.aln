@@ -1,13 +1,15 @@
 (module lean_mutant.driver_mods.judgment
-  (export distinct-error control-error summarize)
+  (export distinct-error control-error fuel-error summarize)
+  (import lean_replay :as lr)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
   (import lean_mutant.model :only (Case Case-id Case-thm Case-def-name Suite-tag Suite-slots Suite-cases
                               Ctx Ctx-suite Ctx-ext Ctx-proof Ctx-sigs Evidence make-Evidence JobResult Results join-path
-                              ext-rel out-of control-case brief slot-keys extract-error))
-  (import lean_mutant.claims :only (forgeries classify blank-twins))
-  (import lean_mutant.jobs :only (slice-path case-dir result-of audited))
+                              ext-rel out-of control-case brief slot-keys extract-error fueled?))
+  (import lean_mutant.claims :only (forgeries classify blank-twins claim-context refute-body))
+  (import lean_mutant.claims_mods.verdicts :only (rejected?))
+  (import lean_mutant.jobs :only (slice-path case-dir read-regen result-of audited))
 
   ;; True iff line declares the generated definition name, also behind one attribute list.
   (def- def-line? ((ln str) (name str)) -> bool
@@ -19,10 +21,6 @@
           ((null acc) (def-block (cdr lines) name (if (def-line? (car lines) name) (list (car lines)) nil)))
           ((or (null lines) (equal (car lines) "")) (string-join (reverse acc) "\n"))
           (t (def-block (cdr lines) name (cons (car lines) acc)))))
-
-  ;; Regenerated extraction of c, or "".
-  (def- read-regen ((ctx Ctx) (c Case)) -> str (!fs-ro !try)
-    (sh/read-file-or (join-path (list (case-dir ctx c) "regen" (ext-rel (Ctx-suite ctx)))) ""))
 
   ;; (id . extraction) of every case that re-extracted. A failed re-extraction leaves the clean file behind and is INVALID.
   (def- read-extracts ((ctx Ctx) (rs Results) (cs (list Case)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
@@ -49,7 +47,8 @@
            (pick (lambda ((k str)) -> JobResult (result-of rs (cat k ":" id)))))
       (make-Evidence (funcall pick "stale") (funcall pick "regen") (funcall pick "olean") (funcall pick "proof") (audited rs ref-id)
         (def-block (s/split-lines (Ctx-ext ctx)) (Case-def-name c) nil) (def-block (s/split-lines new) (Case-def-name c) nil)
-        (vm/diff-extracted-sigs-for-proof (Ctx-sigs ctx) (vm/extract-lean-def-sigs new) (list (string-join (Ctx-proof ctx) "\n"))))))
+        (append (if (and (fueled? new) (not (fueled? (Ctx-ext ctx)))) (list "the first recursion with fuel") nil)
+          (vm/diff-extracted-sigs-for-proof (Ctx-sigs ctx) (vm/extract-lean-def-sigs new) (list (string-join (Ctx-proof ctx) "\n")))))))
 
   ;; Classify and print every case, returning (values killed survived invalid).
   (def- tally-mutants ((ctx Ctx) (rs Results) (cs (list Case)) (k i64) (sv i64) (inv i64)) -> (values i64 i64 i64) (!io !fs-ro !try)
@@ -69,7 +68,7 @@
         (bind ((v str) (why str)) (classify ctx c (slice-path ctx (Case-thm c)) (evidence-of ctx rs c id))
           (cond ((not (fx= (at made 1) 0)) (cat id " did not compile, so it tests nothing: " (brief made)))
                 ((not (and (equal v "INVALID") (s/starts-with why "Not TargetClaim is unproved: exit 1:")
-                           (s/contains (out-of (audited rs id)) (at (car fs) 2)))) (cat id " was not rejected by the audit: " v ": " why))
+                           (not (lr/over-memory? (out-of (audited rs id)))) (s/contains (out-of (audited rs id)) (at (car fs) 2)))) (cat id " was not rejected by the audit: " v ": " why))
                 (t (forgery-error ctx rs c (cdr fs))))))))
 
   ;; The refactor must break the frozen script and still be INVALID, both with a real mutant's refutation script (whose
@@ -91,6 +90,17 @@
                   ((not (and (fx= (at p 1) 0) (vm/check-refute-axioms-ok? (out-of p) (list "LeanMutant.preserved"))))
                    (cat "refactor control does not preserve the claim: " (brief p)))
                   (t "")))))))
+
+  ;; The fuel control is a kill over the extraction as it is and must be none over the sealed one, for its script alone.
+  (def fuel-error ((ctx Ctx) (rs Results) (cs (list Case))) -> str (!fs-ro !try)
+    (if (null cs) ""
+      (let* ((c (car cs)) (id (Case-id c)) (slice (slice-path ctx (Case-thm c))) (r (result-of rs (cat "refute:" id))))
+        (bind ((v str) (why str)) (classify ctx c slice (evidence-of ctx rs c (cat "exhausted:" id)))
+          (cond ((not (equal v "KILLED")) (cat "fuel control: " id " shows nothing, its script fails anyway: " why))
+                ((not (fx= (at (result-of rs (cat "sealed:" id)) 1) 0)) (cat "fuel control: " (brief (result-of rs (cat "sealed:" id)))))
+                ((not (rejected? r (cat (case-dir ctx c) "/Refute.lean") (claim-context ctx (Case-thm c)) (fx+ 2 (len (s/split-lines (refute-body c))))))
+                 (cat "fuel control: an answer of exhausted fuel refutes the claim of " id ": " (brief r)))
+                (t (fuel-error ctx rs (cdr cs))))))))
 
   ;; Documented definitions in the committed extraction, the honest denominator for probed definitions.
   (def- count-docs ((lines (list str)) (n i64)) -> i64

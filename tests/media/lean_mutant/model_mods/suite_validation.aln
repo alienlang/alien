@@ -5,7 +5,7 @@
   (import verify_mutants :as vm)
   (import lean_mutant.model_mods.records :only (Case Case-file Case-needle Case-repl Case-id Control-preserve
           Slot Slot-defs Suite Suite-cases Suite-slots Suite-control Suite-modules Suite-mutants))
-  (import lean_mutant.model_mods.support :only (each control-case first-text all-cases keep-if))
+  (import lean_mutant.model_mods.support :only (each first-text all-cases keep-if))
   (import lean_mutant.model_mods.inventory :only (slot-keys case-key first-dup case-ids slot-files
           missing-from))
   (import lean_mutant.model_mods.proof_scripts :only (script-error scripts-error))
@@ -37,7 +37,7 @@
   ;; Reject an empty suite, duplicate identifiers or mutations, refused scripts, and any difference from the reviewed inventory.
   (def suite-error ((su Suite) (srcs (list (pair str str)))) -> str
     (let* ((cs (Suite-cases su)) (keys (slot-keys (Suite-slots su))) (probed (each case-key cs))
-           (dup-id (first-dup (cons (Case-id (control-case su)) (case-ids cs)) (make-map)))
+           (dup-id (first-dup (case-ids (all-cases su)) (make-map)))
            (ctl-bad (script-error (Control-preserve (Suite-control su))))
            (bad (first-text (list (scripts-error (all-cases su)) (effect-error (all-cases su) srcs (make-map)))))
            (dup-slot (first-dup (append (slot-files su) keys) (make-map)))

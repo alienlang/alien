@@ -2,7 +2,8 @@
 
 (module lean_mutant.claims_mods.sources
   (export tactics-source audit-source claims-source slice-source)
-  (import lean_mutant.model :only (Ctx Suite-proof-mod Ctx-suite Ctx-proof Ctx-spans))
+  (import str :as s)
+  (import lean_mutant.model :only (Ctx Suite-proof-mod Ctx-suite Ctx-proof Ctx-spans Ctx-contract each))
   (import lean_mutant.claims_mods.contract :only (lean-header))
   (import lean_mutant.claims_mods.slices :only (fill-vec closure dropped-lines slice-lines))
   (import lean_mutant.claims_mods.entry :only (claim-decl claim-context))
@@ -47,12 +48,35 @@
          "  IO.println (if axioms.isEmpty then s!\"'{target}' does not depend on any axioms\"\n"
          "    else s!\"'{target}' depends on axioms: {axioms}\")\n"))
 
+  ;; Names of the contract definitions given by recursion. Lean does not identify two copies of a recursive definition.
+  (def- recursive-defs ((entries (list str)) (acc (list str))) -> (list str)
+    (cond ((null entries) (reverse acc))
+          ((and (s/starts-with (car entries) "def ") (s/contains (car entries) "\n  | "))
+           (recursive-defs (cdr entries) (cons (cadr (s/split-ws (car entries))) acc)))
+          (t (recursive-defs (cdr entries) acc))))
+
+  ;; The frozen copy of each recursive definition equals the one in the proof module, by induction on its last argument.
+  (def- same-defs ((names (list str)) (mod str)) -> str
+    (if (null names) ""
+      (let ((d (car names)))
+        (cat "theorem same_" d " : @" d " = @" mod "." d " := by\n  repeat (apply funext; intro _)\n  rename_i n\n"
+             "  induction n with\n  | zero => rfl\n  | succ k ih => simp only [" d ", " mod "." d ", ih]\n\n"
+             (same-defs (cdr names) mod)))))
+
   ;; The clean proof module must establish every targeted claim exactly as the harness writes it.
-  (def claims-source ((ctx Ctx) (thms (list str)) (acc str)) -> str
-    (if (null thms) (cat (lean-header ctx (Suite-proof-mod (Ctx-suite ctx))) acc "end LeanMutant\n")
-      (claims-source ctx (cdr thms)
-        (cat acc "namespace For_" (car thms) "\n" (claim-decl ctx (car thms)) "theorem bound : TargetClaim := @"
-             (Suite-proof-mod (Ctx-suite ctx)) "." (car thms) "\nend For_" (car thms) "\n\n"))))
+  (def claims-source ((ctx Ctx) (thms (list str))) -> str
+    (let* ((mod (Suite-proof-mod (Ctx-suite ctx))) (names (recursive-defs (Ctx-contract ctx) nil))
+           (same (string-join (each (lambda ((d str)) (cat "same_" d)) names) ", ")))
+      (cat (lean-header ctx mod) (same-defs names mod)
+           (string-join (each (lambda ((thm str)) (bound-claim ctx mod same thm)) thms) "") "end LeanMutant\n")))
+
+  ;; The claim for theorem thm, proved by the theorem itself.
+  (def- bound-claim ((ctx Ctx) (mod str) (same str) (thm str)) -> str
+    (let ((proof (cat "@" mod "." thm)))
+      (cat "namespace For_" thm "\n" (claim-decl ctx thm) "theorem bound : TargetClaim := "
+           (if (equal same "") proof
+             (cat "by\n  first\n    | exact " proof "\n    | (delta TargetClaim; simp only [" same "]; exact " proof ")"))
+           "\nend For_" thm "\n\n")))
 
   ;; Proof file reduced to its definitions, the target theorem and the lemmas that theorem uses, at unchanged lines.
   (def slice-source ((ctx Ctx) (thm str)) -> str

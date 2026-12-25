@@ -1,0 +1,228 @@
+;;; One distinct production fault and admitted counterexample for each additional game guard claim.
+(module game_lean_mutants_cases
+  (import lean_mutant_harness :as lm)
+  (import str :as s)
+  (export cases roots)
+
+  ;; A row records the claim suffix, extracted root, unique source edit and arguments for its frozen contract.
+  (type Row (list str))
+  (type Family (tuple str str (list Row)))
+
+  ;; Timers, continuation slots, frame lengths and fuel accounting.
+  (def- frames () -> (list Family)
+    (list
+      (vec "core_step" "gp1_" (list
+        (list "step_count_bounded" "ag_step_count" "(fx> raw max-sub) max-sub raw" "(fx> raw max-sub) raw max-sub"
+          "0 20000 5000 2")
+        (list "next_accum_bounded" "ag_next_accum" "(fx- fixed-dt 1) rem" "fixed-dt rem" "0 20000 5000 2")
+        (list "alpha_q16_bounds" "ag_alpha_q16" "(fx> q 65535) 65535 q" "(fx> q 65535) 65535 (fx+ q 32)" "4999 5000")
+        (list "step_return_mode_switch_rejected" "ag_step_return_code"
+          "(or (fx= single-tick 0) (not (fx= dt-us 0)))" "(not (fx= dt-us 0))" "1 0 0")
+        (list "u32_wrap_checkpoint" "ag_checkpoint_due_p" "(fx>= (ag-u32-delta" "(fx> (ag-u32-delta" "")
+        (list "valid_dt_rejects_negative" "ag_valid_dt_p" "(fx>= dt-us 0)" "(fx>= dt-us -1)" "")
+        (list "valid_fixed_dt_range" "ag_valid_fixed_dt_p" "(fx>= fixed-dt 4167)" "(fx>= fixed-dt 4166)" "")
+        (list "latch_edges_idempotent" "ag_latch_edges" "(fxor pending incoming)" "(fxxor pending incoming)" "")))
+      (vec "agin_frame" "gp2_agin_" (list
+        (list "continuation_drops_ended_and_cancelled" "agin_continuation_phase"
+          "phase-flags) 1 -1" "phase-flags) 1 0" "2")
+        (list "continuation_rewrites_active_to_moved" "agin_continuation_phase"
+          "phase-flags) 1 -1" "phase-flags) 0 -1" "0")
+        (list "rejects_out_of_range_touches" "agin_expected_bytes" "(fx<= touch-count 4))" "(fx<= touch-count 5))" "")))
+      (vec "agdl_frame" "gp2_agdl_" (list
+        (list "text_record_bounds" "agdl_text_record_bytes" "(fx+ 24 (agdl-align4" "(fx+ 23 (agdl-align4" "0")
+        (list "can_append_preserves_cap" "agdl_can_append_p" "(fx< cur-cmds 4096)" "(fx<= cur-cmds 4096)" "40 4096 8")
+        (list "rejects_invalid_opcodes" "agdl_op_fixed_bytes" "(t -2)))" "(t 0)))" "")))
+      (vec "agmp_guard" "gp3_" (list
+        (list "fuel_step_strict_descent" "agmp_fuel_step" "(t (fx- fuel w))" "(t fuel)" "2 1")
+        (list "fuel_zero_immediate_trap" "agmp_fuel_step" "(fx< fuel 0)" "(fx<= fuel 0)" "")
+        (list "depth_enter_fail_closed" "agmp_depth_enter" "(fx>= depth 32)" "(fx> depth 32)" "32")
+        (list "total_ops_ceiling" "agmp_total_ops_bound" "(fx+ fuel-spent 14)" "(fx+ fuel-spent 15)" "250000")
+        (list "canon_rejects_neg_zero_and_nonfinite" "agmp_f64_canon_lo" "lo32\n      0))" "lo32\n      1))" "")
+        (list "canon_idempotent" "agmp_f64_canon_hi" "hi32\n      0))" "hi32\n      hi32))" "2147483648 0")))
+      (vec "agst_frame" "gp4_agst_" (list
+        (list "oversize_returns_limit" "agst_expected_bytes" "(fx- 262144 (fx+ off 4))" "(fx- 262144 off)" "")
+        (list "saucer_breaker_sizes" "agst_expected_bytes" "(fx+ (fx+ off body-len) 4)" "(fx+ off body-len)" "")
+        (list "kepler_dash_sizes" "agst_body_offset" "((fx= has-agov 0) 68)" "((fx= has-agov 0) 64)" "")
+        (list "titan_defense_sizes" "agst_expected_bytes" "(fx+ (fx+ off body-len) 4)" "(fx+ (fx+ off body-len) 8)" "")
+        (list "rejects_unaligned_body" "agst_expected_bytes"
+          "(not (fx= (fxand body-len 3) 0))" "(not (fx= (fxand body-len 2) 0))" "")))))
+
+  ;; Rollback and geometry laws include relational claims, so satisfy the premise on the edited implementation.
+  (def- play () -> (list Family)
+    (list
+      (vec "rollback" "gp5_rb_" (list
+        (list "slot_negative_safe" "rb_slot" "(fx< tick 0) 0" "(fx< tick 0) 1" "(-1)")
+        (list "slot_window_bijective" "rb_slot" "(fxand tick 15)" "(fxand tick 7)" "0 8")
+        (list "clamp_target_bounded" "rb_clamp_rollback_target" "(fx- cur-tick 16)" "(fx- cur-tick 17)" "20 0 0")
+        (list "next_confirmed_monotonic" "rb_next_confirmed" "(fx> capped confirmed-tick)" "(fx< capped confirmed-tick)"
+          "10 5 4")
+        (list "no_mispredict_zero_resim" "rb_resim_steps"
+          "(fx= mispredicted 0)\n      0" "(fx= mispredicted 0)\n      1" "3 2 1")
+        (list "resim_steps_bounded" "rb_resim_steps" "(fx- cur-tick tgt) 0" "(fx+ cur-tick tgt) 0" "100 99 99")
+        (list "mispredict_reflexive_false" "rb_mispredict_p"
+          "(not (fx= pred-px conf-px))" "(fx= pred-px conf-px)" "1 1")
+        (list "ghost_next_idx_bounded" "rb_ghost_next_idx" "(fx+ idx 1) total-frames" "(fx+ idx 2) total-frames" "0 1")
+        (list "valid_window_rejects_excess_horizon" "rb_valid_window_p"
+          "(fx<= (fx- cur-tick confirmed-tick) 16)" "(fx<= (fx- cur-tick confirmed-tick) 17)" "")))
+      (vec "math3d_guard" "gp6_m3g_" (list
+        (list "frustum_positive" "m3g_near_mm" "m3g-near-mm () -> i64 500" "m3g-near-mm () -> i64 0" "")
+        (list "z_visible_rejects_behind_camera" "m3g_z_visible_p" "(fx<= z-mm 120000)" "(fx<= z-mm 120001)" "")
+        (list "clamp_focal_bounds" "m3g_clamp_focal_mm" "(fx< f-mm 120000) 120000" "(fx< f-mm 120000) 119999" "0")
+        (list "clamp_focal_idempotent" "m3g_clamp_focal_mm" "(fx> f-mm 420000) 420000" "(fx> f-mm 419999) 419999"
+          "420000")
+        (list "clamp_screen_px_bounds" "m3g_clamp_screen_px" "(hi (fx* dim 3))" "(hi (fx* dim 4))" "4 1")
+        (list "depth_ordered_implies_visible" "m3g_depth_ordered_p" "(fx>= z-near-mm 500)" "(fx>= z-near-mm 499)"
+          "500 499")
+        (list "can_emit_tri_preserves_cap" "m3g_can_emit_tri_p"
+          "(fx< tri-count 1024)" "(fx<= tri-count 1024)" "1024 40")
+        (list "fog_q8_bounds" "m3g_fog_q8" "(fx>= z-mm 120000) 255" "(fx>= z-mm 120000) 256" "120000")
+        (list "clamp_shade_q8_bounds" "m3g_clamp_shade_q8" "(fx< s 32) 32" "(fx< s 32) 31" "0")))
+      (vec "net_frame_guard" "gp7_nf_" (list
+        (list "limits_positive" "nf_max_bundle" "nf-max-bundle () -> i64 32" "nf-max-bundle () -> i64 31" "")
+        (list "bundle_len_ok_bounds" "nf_bundle_len_ok_p" "(fx<= n 32)" "(fx<= n 33)" "33")
+        (list "tick_in_horizon_rejects_future_dos" "nf_tick_in_horizon_p" "(fx- pkt-tick cur-tick) 16"
+          "(fx- pkt-tick cur-tick) 17" "17 0")
+        (list "clamp_latency_and_loss_bounds" "nf_clamp_loss_pct" "(fx> p 50) 50" "(fx> p 50) 51" "0 51")))
+      (vec "audio_guard" "gp8_au_" (list
+        (list "constants_exact" "au_max_voices" "au-max-voices () -> i64 64" "au-max-voices () -> i64 63" "")
+        (list "clamp_gain_bounds" "au_clamp_gain_milli" "(fx> g 1000) 1000" "(fx> g 1000) 1001" "1001")
+        (list "wasm_out_rejects_overflow" "au_wasm_out_valid_p" "(fx- mem-bytes 512)" "(fx- mem-bytes 508)" "4 512")
+        (list "clamp_bpm_bounds" "au_clamp_bpm" "(fx< bpm 60) 60" "(fx< bpm 60) 59" "0")))
+      (vec "cam3d_guard" "gp9_" (list
+        (list "cam3d_constants_positive" "g9_ring_near_mm" "g9-ring-near-mm () -> i64 850"
+          "g9-ring-near-mm () -> i64 851" "")
+        (list "clamp_boost_permille_bounds" "g9_clamp_boost_permille" "(fx> b 1000) 1000" "(fx> b 1000) 1001" "1001")
+        (list "clamp_combo_bounds" "g9_clamp_combo" "(fx< c 1) 1" "(fx< c 1) 0" "0")
+        (list "ring_visible_positive_depth" "g9_ring_visible_p" "(fx>= z-mm 850)" "(fx>= z-mm 849)" "849")
+        (list "clamp_ring_rad_mm_bounds" "g9_clamp_ring_rad_mm" "(fx< r 750) 750" "(fx< r 750) 749" "0")
+        (list "clamp_canyon_slices_bounds" "g9_clamp_canyon_slices" "(fx> k 16) 16" "(fx> k 16) 17" "17")
+        (list "particle_budget_bounded" "g9_particle_budget_ok_p" "(fx<= n 64)" "(fx<= n 65)" "65")))))
+
+  ;; Exercise both the lower and upper sides of the rendering and pacing budgets.
+  (def- budgets () -> (list Family)
+    (list
+      (vec "lockstep_guard" "gp10_" (list
+        (list "lockstep_constants_exact" "g10_ring_cap" "g10-ring-cap () -> i64 16" "g10-ring-cap () -> i64 15" "")
+        (list "ring_slot_bounded" "g10_ring_slot" "(if (fx< tick 0) 0 tick) 16" "(if (fx< tick 0) 0 tick) 17" "16")
+        (list "replay_len_valid_caps_wire_bytes" "g10_replay_len_valid_p" "(fx<= n 300)" "(fx<= n 301)" "301 3018")
+        (list "norm_seed_nonzero" "g10_norm_seed" "(fx= s 0) 2049" "(fx= s 0) 0" "0")
+        (list "rollback_window_valid_bounds" "g10_rollback_window_valid_p" "(fx- current confirmed) 16"
+          "(fx- current confirmed) 17" "0 17")
+        (list "pacer_window_clamp_bounds" "g10_pacer_window_clamp" "(fx< w 16) 16" "(fx< w 16) 15" "0")))
+      (vec "agmp_v2_guard" "gp11_" (list
+        (list "agmp2_constants_exact" "g11_max_ast_nodes" "g11-max-ast-nodes () -> i64 512"
+          "g11-max-ast-nodes () -> i64 513" "")
+        (list "cond_depth_ok_bounds" "g11_cond_depth_ok_p" "(fx<= d 28)" "(fx<= d 29)" "29")
+        (list "branch_fuel_strict_descent" "g11_branch_fuel_ok_p" "(fx< cost fuel)" "(fx<= cost fuel)" "1 1")
+        (list "lerp_node_cost_bounded" "g11_lerp_node_cost" "(fx+ 11 (fx+ na" "(fx+ 10 (fx+ na" "1 1 1")
+        (list "pulse_node_cost_bounded" "g11_pulse_node_cost" "(fx+ 13 (fx+ nf" "(fx+ 12 (fx+ nf" "1 1 1")
+        (list "clamp_node_budget_bounds" "g11_clamp_node_budget" "(fx> n 512) 512" "(fx> n 512) 513" "513")
+        (list "reactive_gen_next_positive" "g11_reactive_gen_next" "(fx>= gen 1000000000)) 1"
+          "(fx>= gen 1000000000)) 0" "1000000000")))
+      (vec "depth3d_guard" "gp12_" (list
+        (list "depth3d_constants_exact" "g12_max_bolts" "g12-max-bolts () -> i64 28" "g12-max-bolts () -> i64 29" "")
+        (list "depth_ordered_strict" "g12_depth_ordered_p" "(fx< z-near z-far)" "(fx<= z-near z-far)" "1 1")
+        (list "light_radius_ok_strict" "g12_light_radius_ok_p"
+          "(fx< (fx* r-px 2) vw)" "(fx<= (fx* r-px 2) vw)" "120 240")
+        (list "clamp_shield_hp_bounds" "g12_clamp_shield_hp" "(fx> hp 64) 64" "(fx> hp 64) 65" "65")
+        (list "boss_max_hp_bounds" "g12_boss_max_hp" "(fx* tc 16)" "(fx* tc 17)" "100")
+        (list "clamp_bolt_count_and_pwa_bounds" "g12_clamp_bolt_count" "(fx> n 28) 28" "(fx> n 28) 29" "29")))
+      (vec "metal_depth_guard" "gp13_" (list
+        (list "metal_vert_cap_bounds" "g13_metal_vert_cap" "(fx* tris 3)" "(fx* tris 4)" "16384")
+        (list "audio_pcm_frames_bounds" "g13_audio_pcm_frames" "(fx< frames 64) 64" "(fx< frames 64) 63" "0")
+        (list "audio_sr_clamp_bounds" "g13_audio_sr_clamp" "(fx> sr 96000) 96000" "(fx> sr 96000) 96001" "96001")
+        (list "sfx_freq_hz_audible_bounds" "g13_sfx_freq_hz" "(fx* sfx-id 95)" "(fx* sfx-id 96)" "32")
+        (list "game_slot_mod_bounds" "g13_game_slot_mod" "(fxmod seed 3)" "(fxmod seed 4)" "3")
+        (list "gles3_dl_bounds_iff" "g13_gles3_dl_bounds" "(fx>= n 40)" "(fx> n 40)" "40")
+        (list "gamepad_mask_bounds" "g13_gamepad_mask_valid" "(fx<= mask 31)" "(fx<= mask 32)" "32")))
+      (vec "remote_agmp_guard" "gp14_" (list
+        (list "remote_game_id_valid_iff" "g14_remote_game_id_valid" "(fx<= idx 6)" "(fx<= idx 7)" "7")
+        (list "remote_seq_monotonic_rejects_replay" "g14_remote_seq_monotonic"
+          "(fx> next prev)" "(fx>= next prev)" "1 1")
+        (list "remote_payload_cap_iff" "g14_remote_payload_cap" "(fx<= n 4096)" "(fx<= n 4097)" "4097")
+        (list "remote_session_match_iff" "g14_remote_session_match" "(fx> local-sid 0)" "(fx>= local-sid 0)" "0 0")
+        (list "pwa_icon_size_valid_bounds" "g14_pwa_icon_size_valid" "(fx= px 180)" "(fx= px 179)" "179")
+        (list "bloom_reduced_pct_bounds" "g14_bloom_reduced_pct" "(fx= reduced 1) 45" "(fx= reduced 1) 44" "1")))))
+
+  ;; Exact endpoints for the replay, mobile interface and code-generation guards.
+  (def- platform () -> (list Family)
+    (list
+      (vec "studio_replay_guard" "gp15_" (list
+        (list "scrub_idx_clamp_bounds" "g15_scrub_idx_clamp" "(fx>= idx n) (fx- n 1)" "(fx>= idx n) n" "1 1")
+        (list "replay_log_cap_ok_iff" "g15_replay_log_cap_ok" "(fx<= n 300)" "(fx< n 300)" "300")
+        (list "tel_slot_valid_iff" "g15_tel_slot_valid" "(fx<= slot 7)" "(fx<= slot 8)" "8")
+        (list "snap_stride_ok_iff" "g15_snap_stride_ok" "(fx>= s 5)" "(fx>= s 4)" "4")
+        (list "gif_size_ok_iff" "g15_gif_size_ok" "(fx<= bytes 1572864)" "(fx< bytes 1572864)" "1572864")
+        (list "alpha_q16_valid_iff" "g15_alpha_q16_valid" "(fx<= a 65535)" "(fx<= a 65536)" "65536")
+        (list "studio_epoch_inc_positive" "g15_studio_epoch_inc" "(fx+ e 1)" "(fx+ e 0)" "0")))
+      (vec "wasm_iv32_guard" "gp16_" (list
+        (list "iv32_byte_offset_safe_no_i32_overflow" "g16_iv32_byte_offset_safe" "(fx* idx 8)" "(fx* idx 16)"
+          "268435455")
+        (list "stride_pow2_ok_bounds" "g16_stride_pow2_ok" "(fx= s 8)" "(fx= s 9)" "9")
+        (list "moff_inline_ok_iff" "g16_moff_inline_ok" "(fx<= k 4096)" "(fx< k 4096)" "4096")
+        (list "tlim8_guard_page_bounds" "g16_tlim8_guard_page" "(fx- addr 4096)" "(fx- addr 4097)" "4096")
+        (list "diff_cases_valid_iff" "g16_diff_cases_valid" "(fx>= n 1000)" "(fx> n 1000)" "1000")
+        (list "diff_ulp_zero_iff" "g16_diff_ulp_zero" "(fx= mismatches 0)" "(fx<= mismatches 0)" "(-1)")))
+      (vec "wasm_frame_elision_guard" "gp17_" (list
+        (list "bfs_grid_valid_bounds" "g17_bfs_grid_valid_p" "(fx<= (fx* w h) 4096)" "(fx<= (fx* w h) 4097)"
+          "17 241 4097")
+        (list "bfs_idx_in_range" "g17_bfs_idx_ok_p" "(fx< y h)" "(fx<= y h)" "1 1 0 1")
+        (list "bfs_step_cardinal_unit" "g17_bfs_step_cardinal_p" "(fx= (fx+ ax ay) 1)" "(fx<= (fx+ ax ay) 1)" "0 0")
+        (list "wasm_size_ok_iff" "g17_wasm_size_ok_p" "(fx>= gz-bytes 1024)" "(fx> gz-bytes 1024)" "1024")))
+      (vec "android_jni_guard" "gp18_" (list
+        (list "jni_agdl_retry_ok_iff" "g18_jni_agdl_retry_ok_p" "(fx>= need 40)" "(fx> need 40)" "40")
+        (list "jni_pcm_len_ok_iff" "g18_jni_pcm_len_ok_p" "(fx>= n 64) (fx<= n 16384)" "(fx> n 64) (fx<= n 16384)" "64")
+        (list "jni_sfx_clamp_bounds" "g18_jni_sfx_clamp" "(fx> sfx-id 32) 32" "(fx> sfx-id 32) 33" "33")
+        (list "jni_sr_clamp_bounds" "g18_jni_sr_clamp" "(fx> sr 96000) 96000" "(fx> sr 96000) 96001" "96001")))
+      (vec "wasm_f64x2_guard" "gp19_" (list
+        (list "u32_no_wrap_bounds" "g19_u32_no_wrap_p" "(fx<= iv 2147483632)" "(fx<= iv 2147483633)" "2147483633 1")
+        (list "tlim_safe_no_underflow" "g19_tlim_safe_p" "(fx+ tiv 16) end-b) (fx<= end-b 2147483632)"
+          "(fx+ tiv 8) end-b) (fx<= end-b 2147483632)" "0 8")
+        (list "lane_pair_in_bounds_both_lanes" "g19_lane_pair_in_bounds_p" "(fx<= end-b (fx* vlen 8))"
+          "(fx<= end-b (fx* vlen 16))" "0 16 1")
+        (list "tail_at_most_one_elem" "g19_tail_at_most_one_p" "(fx< end-b (fx+ tiv 16))" "(fx<= end-b (fx+ tiv 16))"
+          "0 16")))
+      (vec "ptw_ipa_guard" "gp20_" (list
+        (list "ptw_two_param_ok_iff" "g20_ptw_two_param_ok_p" "(not (fx= w1 0))" "(fx= w1 0)" "0 5 0 1 5 0 0 0")
+        (list "ptw_ext_tailcall_clears_retk" "g20_ptw_ext_tailcall_retk" "(fx= in-cands 1) callee-rk 0"
+          "(fx= in-cands 1) callee-rk 1" "0 1")
+        (list "lpres_len_sound" "g20_lpres_len_ok_p" "(fx= ret-len arg-len)" "(fx>= ret-len arg-len)" "1 1 2")
+        (list "widen_hi_thresh_sound" "g20_widen_hi_thresh" "(fx<= hi 1048576)" "(fx< hi 1048576)" "1048576")))))
+
+  ;; A shared catalog keeps each definition in the slot review even when several claims use it.
+  (def- families () -> (list Family) (append (frames) (append (play) (append (budgets) (platform)))))
+
+  ;; Resolve a unique generated function for each reviewed module and root.
+  (def- root ((file str) (r Row)) -> str (cat "game_" file "_" (nth 1 r) "_typed"))
+
+  ;; Distinct obligations can share a root but the harness requires different production edits.
+  (def- add-roots ((file str) (rs (list Row)) (acc (list str))) -> (list str)
+    (if (null rs) acc
+      (let ((name (root file (car rs))))
+        (add-roots file (cdr rs) (if (member name acc) acc (cons name acc))))))
+
+  ;; The pre-existing inventory must still account for exactly these 21 source modules.
+  (def- find-file ((file str) (fs (list Family)) (acc (list str))) -> (list str)
+    (cond ((null fs) acc) ((equal (at (car fs) 0) file) (add-roots file (at (car fs) 2) acc))
+          (else (find-file file (cdr fs) acc))))
+
+  ;; Retain all previously probed definitions as well as the newly targeted ones.
+  (def roots ((file str) (initial (list str))) -> (list str) (find-file file (families) initial))
+
+  ;; Ground claims need no premises. All other cases use the shared tactic to check the inputs and the result.
+  (def- group ((file str) (prefix str) (rs (list Row)) (acc (list lm/Case))) -> (list lm/Case)
+    (if (null rs) acc
+      (let* ((r (car rs)) (name (cat prefix (car r))) (args (nth 4 r))
+             (body (if (equal args "") "exact absurd h (by unfold TargetClaim; decide)"
+                     (cat "refute_by h " args " ..")))
+             (c (lm/make-Case (s/replace-all name "_" "") (cat "lib/game/" file ".aln") name (root file r)
+                  (nth 2 r) (nth 3 r) nil body)))
+        (group file prefix (cdr rs) (cons c acc)))))
+
+  ;; Preserve source order for reproducible diagnostics.
+  (def- collect ((fs (list Family)) (acc (list lm/Case))) -> (list lm/Case)
+    (if (null fs) (reverse acc)
+      (let ((f (car fs))) (collect (cdr fs) (group (at f 0) (at f 1) (at f 2) acc)))))
+
+  ;; The original suite pins the total number of cases, including the 22 historical edits.
+  (def cases () -> (list lm/Case) (collect (families) nil)))

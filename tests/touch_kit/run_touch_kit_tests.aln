@@ -40,7 +40,7 @@
 ;; Seconds a suite may run: the Lean mutant gate checks proofs, zero-bloat may build all baseline tools on one core, and the iOS suite
 ;; builds and runs the Kit once for each planted fault.
 (def- suite-timeout ((path str)) -> i64
-  (cond ((s/ends-with path "_lean_mutants_test.aln") 600) ((s/ends-with path "/test_zero_bloat.aln") 900) ((s/ends-with path "/test_touch_kit_ios.aln") 900) (t 300)))
+  (cond ((s/ends-with path "_lean_mutants_test.aln") 1800) ((s/ends-with path "/test_zero_bloat.aln") 900) ((s/ends-with path "/test_touch_kit_ios.aln") 900) (t 300)))
 
 ;; Represent preflight failure as a job so diagnostics and tallies stay in manifest order.
 (def- failed-job ((path str) (why str)) -> tk-job

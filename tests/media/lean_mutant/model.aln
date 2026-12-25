@@ -4,11 +4,11 @@
   (export Case make-Case Case-id Case-file Case-thm Case-def-name Case-needle Case-repl Case-helpers
           Case-witness Control make-Control Control-edit Control-preserve Slot make-Slot Suite make-Suite
           Suite-tag Suite-dir Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag Suite-prefix
-          Suite-modules Suite-mutants Suite-slots Suite-cases Suite-control Ctx make-Ctx Ctx-suite Ctx-root
+          Suite-modules Suite-mutants Suite-slots Suite-cases Suite-control Suite-fuel Ctx make-Ctx Ctx-suite Ctx-root
           Ctx-tmp Ctx-lean Ctx-jobs Ctx-sources Ctx-ext Ctx-proof Ctx-spans Ctx-contract Ctx-sigs Evidence
           make-Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof Evidence-refute
           Evidence-old-def Evidence-new-def Evidence-drift JobResult Results each keep-if join-path lean-dir
-          ext-rel proof-rel out-of control-case all-cases first-text brief dirty? slot-keys slot-files
+          ext-rel proof-rel out-of control-case all-cases case-ids fueled? first-text brief dirty? slot-keys slot-files
           mentions script-error source-of effect-error extract-error suite-error)
   (import verify_mutants :as vm)
   (import lean_mutant.model_mods.records :as records)
@@ -37,7 +37,7 @@
   (def Control-edit ((c Control)) -> Case (records/Control-edit c)) ;; Behavior-preserving edit.
   (def Control-preserve ((c Control)) -> str (records/Control-preserve c)) ;; Proof of preservation.
   (def make-Slot ((file str) (defs (list str))) -> Slot (records/make-Slot file defs))
-  (def make-Suite ((tag str) (dir str) (ext-mod str) (proof-mod str) (contract str) (extract-flag str) (prefix str) (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control)) -> Suite (records/make-Suite tag dir ext-mod proof-mod contract extract-flag prefix modules mutants slots cases control))
+  (def make-Suite ((tag str) (dir str) (ext-mod str) (proof-mod str) (contract str) (extract-flag str) (prefix str) (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control) (fuel (list Case))) -> Suite (records/make-Suite tag dir ext-mod proof-mod contract extract-flag prefix modules mutants slots cases control fuel))
   (def Suite-tag ((s Suite)) -> str (records/Suite-tag s)) ;; Suite label.
   (def Suite-dir ((s Suite)) -> str (records/Suite-dir s)) ;; Verification directory.
   (def Suite-ext-mod ((s Suite)) -> str (records/Suite-ext-mod s)) ;; Frozen extraction module.
@@ -50,6 +50,7 @@
   (def Suite-slots ((s Suite)) -> (list Slot) (records/Suite-slots s)) ;; Reviewed definition coverage.
   (def Suite-cases ((s Suite)) -> (list Case) (records/Suite-cases s)) ;; Mutants in execution order.
   (def Suite-control ((s Suite)) -> Control (records/Suite-control s)) ;; Negative control.
+  (def Suite-fuel ((s Suite)) -> (list Case) (records/Suite-fuel s)) ;; Edit whose code never returns.
   (def make-Ctx ((suite Suite) (root str) (tmp str) (lean str) (jobs i64) (sources (list (pair str str))) (ext str) (proof (list str)) (spans (map str vm/ThmSpan)) (contract (list str)) (sigs (map str str))) -> Ctx (records/make-Ctx suite root tmp lean jobs sources ext proof spans contract sigs))
   (def Ctx-suite ((c Ctx)) -> Suite (records/Ctx-suite c)) ;; Suite under test.
   (def Ctx-root ((c Ctx)) -> str (records/Ctx-root c)) ;; Repository root.
@@ -79,7 +80,9 @@
   (def proof-rel ((su Suite)) -> str (support/proof-rel su)) ;; Return the repository-relative path to the frozen proofs.
   (def out-of ((r JobResult)) -> str (support/out-of r)) ;; Combine a job's stdout and stderr.
   (def control-case ((su Suite)) -> Case (support/control-case su)) ;; Return the behavior-preserving edit.
-  (def all-cases ((su Suite)) -> (list Case) (support/all-cases su)) ;; List the mutants followed by the control.
+  (def all-cases ((su Suite)) -> (list Case) (support/all-cases su)) ;; List the mutants, the control and the edit that never returns.
+  (def case-ids ((cs (list Case))) -> (list str) (inventory/case-ids cs)) ;; List the identifiers in order.
+  (def fueled? ((ext str)) -> bool (support/fueled? ext)) ;; Tell whether an extraction has recursion with fuel.
   (def first-text ((xs (list str))) -> str (support/first-text xs)) ;; Return the first nonempty diagnostic, or an empty string.
   (def brief ((r JobResult)) -> str (support/brief r)) ;; Summarize a child process failure.
   (def dirty? ((out str)) -> bool (support/dirty? out)) ;; Detect Lean warnings or a sorry marker.

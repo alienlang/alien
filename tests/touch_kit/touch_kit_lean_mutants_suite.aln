@@ -57,6 +57,73 @@
              "    (by fx) (by fx) (by fx) (by fx) (by fx) (by fx) (by fx)).2.2.2.1\n"
              "  exact absurd hc (by decide)")))))
 
+;; Specialize the header/feed contract at an admitted state, not at an arbitrary record constructor.
+(def- scroll-input ((pos str) (delta str)) -> str
+  (cat "h 100 40 " pos " 1000 0 0 " delta " (by unfold validCollapseFields inFix61; decide) (by fx)"))
+
+;; Evaluate the step to a record in which both deltas are one, then compare its fields with the claimed exclusive ones.
+(def- two-consumers () -> str
+  (cat "have x := " (scroll-input "30 0" "1") "\n"
+       "  iterate 7 (apply x.elim; intro _ x)\n"
+       "  have e : touch_kit_kernel_collapse_step (mkCollapseAVal 100 40 30 0 1000 0 0) (.int 1) =\n"
+       "      touch_kit_kernel_make_collapsestep (mkCollapseAVal 100 40 31 0 1000 0 0)\n"
+       "        (.int 1) (.int 1) (.int 1) (.int 0) (.int 0) := by decide +kernel\n"
+       "  rw [x.1] at e\n  have z := x.2.1\n"
+       "  simp only [touch_kit_kernel_make_collapsestep, aGuardTy, aGuard] at e\n"
+       "  repeat (split at e)\n"
+       "  all_goals first | contradiction | (rcases z with hz | hz <;> rw [hz] at e <;> simp at e)"))
+
+;; Different directions and consumers use different branches of the shared step function.
+(def- scroll-laws () -> (list lm/Case)
+  (let ((step (lambda ((id str) (name str) (old str) (new str) (script str))
+                (lm/make-Case id "lib/touch_kit/kernel.aln" (cat "tk_scroll_" name) "touch_kit_kernel_collapse_step"
+                  old new (list "cs_master") script))))
+    (list
+      (funcall step "m11_both" "1_single_consumer_exclusive"
+        "(CONSUME-HEADER) h-step 0 (fx- delta-q4 h-step)" "(CONSUME-HEADER) h-step h-step (fx- delta-q4 h-step)"
+        (two-consumers))
+      (funcall step "m12_deferred" "2_exact_conservation"
+        "(CONSUME-FEED) 0 f-step (fx- delta-q4 f-step) 0" "(CONSUME-FEED) 0 f-step 0 0"
+        (cat "exact absurd (" (scroll-input "30 0" "1") ").2 (by decide +kernel)"))
+      (funcall step "m13_header" "4_downward_header_first"
+        "(if (fx> rem-h 0)" "(if (fx> rem-h 30)"
+        (cat "exact absurd (" (scroll-input "30 0" "1") " (by decide) (by decide)).1 (by decide +kernel)"))
+      (funcall step "m14_feed" "5_downward_feed_after_collapsed"
+        "(if (fx> rem-f 0)" "(if (fx> rem-f 1)"
+        (cat "exact absurd ((" (scroll-input "60 999" "1") " (by decide) rfl).1 (by decide)).1 (by decide +kernel)"))
+      (funcall step "m15_midfeed" "6_upward_never_resurfaces_mid_feed"
+        "((fx> fscr 0)\n            (let* ((neg-f" "((fx> fscr 1)\n            (let* ((neg-f"
+        (cat "exact absurd (" (scroll-input "60 1" "(-1)") " (by decide) (by decide)).1 (by decide +kernel)"))
+      (funcall step "m16_top" "7_upward_top_resurfaces_header"
+        "((fx> hoff 0)\n            (let* ((neg-h" "((fx> hoff 1)\n            (let* ((neg-h"
+        (cat "exact absurd ((" (scroll-input "1 0" "(-1)") " (by decide) rfl).1 (by decide)).1 (by decide +kernel)"))
+      (lm/make-Case "m17_expand" "lib/touch_kit/kernel.aln" "tk_scroll_8_sign_monotone_and_expand"
+        "touch_kit_kernel_collapse_expand_explicit" "(cs-with st 0 (collapsestate-feed-scroll-q4 st))"
+        "(cs-with st 0 0)" (list "collapse_expand_explicit_eq")
+        (cat "exact absurd (" (scroll-input "1 3" "1") ").2.2.2 (by decide +kernel)")))))
+
+;; A smaller capability mask must not grant a denied request. A midpoint tie must choose the higher tick.
+(def- derived-laws () -> (list lm/Case)
+  (let ((k "lib/touch_kit/kernel.aln") (cap "touch_kit_kernel_kit_cap_allowed_p_typed"))
+    (list
+      (lm/make-Case "m18_pop" k "tk_nav_4_pop_event_converges" "touch_kit_kernel_present_pop_depth_typed"
+        "(if (fx<= d h) d h)" "(if (fx<= d h) h d)" (list "present_pop_depth_aval")
+        "exact absurd (h 3 2 (by fx) (by fx)).1 (by decide)")
+      (lm/make-Case "m19_root" k "tk_nav_5_pop_to_root_depth_zero" "touch_kit_kernel_present_pop_to_root_depth_typed"
+        "(if (fx>= depth 0) 0 0)" "(if (fx>= depth 0) depth 0)" nil "exact absurd (h 1 (by fx)).1 (by decide)")
+      (lm/make-Case "m20_subset" k "tk_cap_2_exact_subset" cap
+        "(fxand am-mask req-am)" "(fxor am-mask req-am)" (list "kit_cap_aval")
+        "exact absurd (h 0 1 1 1 (by decide) (by decide) (by decide) (by decide)).1 (by decide)")
+      (lm/make-Case "m21_attenuate" k "tk_cap_3_attenuation_monotone" cap
+        "(fxand am-mask req-am)" "am-mask" (list "kit_cap_aval") "refute_by h 3 1 1 1 1 1 ..")
+      (lm/make-Case "m22_tie" k "tk_ctrl_2_slider_nearest_tick_optimal" "touch_kit_kernel_slider_snap_q4_typed"
+        "(fx>= (fx* rem 2) step)" "(fx> (fx* rem 2) step)" (list "slider_snap_clean" "slider_snap_aval")
+        (cat "exact absurd ((h 1 1 0 2 2 (by decide) (by decide) (by decide) (by decide) (by decide)).2.1 "
+             "2 (Or.inl rfl)) (by decide +kernel)"))
+      (lm/make-Case "m23_alpha" k "tk_ctrl_3_wcag_contrast_exact_formula" "touch_kit_kernel_wcag_contrast_q8"
+        "(not (fx= (rgba-a c2) 255)))\n      0" "(not (fx= (rgba-a c2) 255)))\n      1" (list "contrast_zero")
+        "exact absurd (h 0 0 0 0 (by fx) (by fx) (by fx) (by fx)).2.2.1 (by decide +kernel)"))))
+
 ;; Reviewed coverage: both production modules and the definitions probed in them.
 (def- inventory () -> (list lm/Slot)
   (list
@@ -66,7 +133,10 @@
     (lm/make-Slot "lib/touch_kit/kernel.aln"
       (list "touch_kit_kernel_deep_link_parse_pos_id" "touch_kit_kernel_present_id_valid_p_typed"
             "touch_kit_kernel_kit_cap_allowed_p_typed" "touch_kit_kernel_grid_row_count_typed"
-            "touch_kit_kernel_page_consume_terminal_typed" "touch_kit_kernel_collapse_expand_explicit"))))
+            "touch_kit_kernel_page_consume_terminal_typed" "touch_kit_kernel_collapse_expand_explicit"
+            "touch_kit_kernel_collapse_step" "touch_kit_kernel_present_pop_depth_typed"
+            "touch_kit_kernel_present_pop_to_root_depth_typed" "touch_kit_kernel_slider_snap_q4_typed"
+            "touch_kit_kernel_wcag_contrast_q8"))))
 
 ;; Adding zero to the screen id changes the extraction but not the claim; m06's counterexample must not refute it.
 (def- refactor () -> lm/Control
@@ -86,9 +156,24 @@
          "    show aIsFix 4294967295 = true from rfl, Bool.and_self, reduceIte, aGuard, aTruth_aBool]\n"
          "  by_cases h : n >= 1 <;> simp [h]")))
 
+;; Parsing the same byte again never returns for a zero. The answer of the extraction after 19 rounds is no answer of the code.
+(def- endless () -> lm/Case
+  (lm/make-Case "endless_parse" "lib/touch_kit/kernel.aln" "tk_nav_6_deep_link_pos_id_no_overflow" "touch_kit_kernel_dl_parse_loop"
+    "(dl-parse-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))" "(dl-parse-loop s i n (fx+ (fx* acc 10) d))" (list "dl_parse_loop_safe")
+    (cat "cases (h [48] 19 (by fx) (by decide)).2.1 0 0 (by decide) (by decide) (by decide) (by decide) (by decide) with\n"
+         "  | intro r hr =>\n"
+         "    have e : (match touch_kit_kernel_dl_parse_loop 19 (AVal.str [48]) (AVal.int 0) (AVal.int 1) (AVal.int 0) with\n"
+         "      | AVal.int _ => true\n"
+         "      | _ => false) = false := by\n"
+         "      decide +kernel\n"
+         "    have g : touch_kit_kernel_dl_parse_loop 19 (AVal.str [48]) (AVal.int 0) (AVal.int 1) (AVal.int 0) = AVal.int r := hr.1\n"
+         "    rw [g] at e\n"
+         "    cases e")))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (lm/run-suite
     (lm/make-Suite "TOUCH_KIT" "touch_kit" "TouchKitExtracted" "TouchKitExtractedProof" "TouchKitExtractedContract.txt"
-                   "--touch-kit-extract" "[AValModel]" 2 10 (inventory) (append (cases-nav) (cases-ctrl)) (refactor))
+                   "--touch-kit-extract" "[AValModel]" 2 23 (inventory)
+                   (append (cases-nav) (append (cases-ctrl) (append (scroll-laws) (derived-laws)))) (refactor) (list (endless)))
     (cdr (sys-argv))))

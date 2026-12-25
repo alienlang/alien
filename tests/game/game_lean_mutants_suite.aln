@@ -4,6 +4,7 @@
 ;;; Mutant cases and coverage inventory live by topic under tests/game/game_lean_mutants_suite_mods/.
 
 (import lean_mutant_harness :as lm)
+(import game_lean_mutants_cases :as gc)
 (import game_lean_mutants_suite_mods.builder :only (mut))
 (import game_lean_mutants_suite_mods.cases_a :only (cases-a))
 (import game_lean_mutants_suite_mods.cases_b :only (cases-b))
@@ -21,6 +22,6 @@
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (lm/run-suite
-    (lm/make-Suite "GAME" "game" "GameExtracted" "GameProofs" "GameContract.txt" "--game-extract" "" 21 22
-                   (inventory) (append (cases-a) (cases-b)) (refactor))
+    (lm/make-Suite "GAME" "game" "GameExtracted" "GameProofs" "GameContract.txt" "--game-extract" "" 21 141
+                   (inventory) (append (cases-a) (append (cases-b) (gc/cases))) (refactor) nil)
     (cdr (sys-argv))))

@@ -6,6 +6,7 @@
 
 (import devtools.mod_path :as mp)
 (import lean_mutant_harness :as lm)
+(import lean_mutant.media_cases :as mc)
 
 ;; One mutant of lib/<file>.aln whose generated definition is <file>_<root>_typed.
 (def- mut ((id str) (file str) (root str) (thm str) (needle str) (repl str) (helpers (list str)) (args str)) -> lm/Case !fs-ro
@@ -68,22 +69,26 @@
       "(if (or (fx< raw-w 0) (fx> raw-w 16383)\n            (fx< raw-h 0) (fx> raw-h 16383))"
       "(if (or (fx< raw-w 0) (fx> raw-w 16384)\n            (fx< raw-h 0) (fx> raw-h 16383))" nil "16384 0 32768 32768 8388608 33554432")))
 
+;; Definitions named here, then those that the per-claim cases of the same module probe.
+(def- slot ((file str) (listed (list str))) -> lm/Slot !fs-ro
+  (lm/make-Slot (mp/locate "." (cat "lib/" file ".aln")) (mc/roots file listed)))
+
 ;; Reviewed coverage in extraction order: every production module and the definitions probed in it.
-(def- inventory () -> (list lm/Slot)
+(def- inventory () -> (list lm/Slot) !fs-ro
   (list
-    (lm/make-Slot "lib/image_mods/png_geom.aln" (list "png_geom_valid_ct_bd_p_typed"))
-    (lm/make-Slot "lib/media_mods/media_geom.aln" (list "media_geom_max_dim_cap_typed" "media_geom_check_dims_code_typed"))
-    (lm/make-Slot "lib/image_mods/jpeg_enc_geom.aln" (list "jpeg_enc_geom_jpeg_enc_qscale"))
-    (lm/make-Slot "lib/media_mods/media_exif_geom.aln" (list "media_exif_geom_exif_tiff_slice_ok_typed"))
-    (lm/make-Slot "lib/webp_mods/webp_vp8_enc_geom.aln" (list "webp_vp8_enc_geom_vp8_enc_dims_ok_typed"))
-    (lm/make-Slot "lib/webp_mods/webp_anim_enc_geom.aln" (list "webp_anim_enc_geom_anim_duration_ok_p_typed"))
-    (lm/make-Slot "lib/media_mods/media_meta_geom.aln" (list "media_meta_geom_meta_icc_seq_ok_p_typed"))
-    (lm/make-Slot "lib/media_mods/media_tile_geom.aln" (list "media_tile_geom_roi_valid_p_typed"))
-    (lm/make-Slot "lib/image_mods/jpeg_thumb_geom.aln" (list "jpeg_thumb_geom_jpeg_scale_ok_p_typed"))
-    (lm/make-Slot "lib/image_mods/gif_geom.aln" (list "gif_geom_gif_palette_size_typed"))
-    (lm/make-Slot "lib/image_mods/bmp_geom.aln" (list "bmp_geom_bmp_dib_size_ok_p_typed"))
-    (lm/make-Slot "lib/webp_mods/webp_riff_geom.aln" (list "webp_riff_geom_riff_chunk_next_typed"))
-    (lm/make-Slot "lib/webp_mods/webp_lossless_geom.aln" (list "webp_lossless_geom_vp8l_dims_ok_p_typed"))))
+    (slot "png_geom" (list "png_geom_valid_ct_bd_p_typed"))
+    (slot "media_geom" (list "media_geom_max_dim_cap_typed" "media_geom_check_dims_code_typed"))
+    (slot "jpeg_enc_geom" (list "jpeg_enc_geom_jpeg_enc_qscale"))
+    (slot "media_exif_geom" (list "media_exif_geom_exif_tiff_slice_ok_typed"))
+    (slot "webp_vp8_enc_geom" (list "webp_vp8_enc_geom_vp8_enc_dims_ok_typed"))
+    (slot "webp_anim_enc_geom" (list "webp_anim_enc_geom_anim_duration_ok_p_typed"))
+    (slot "media_meta_geom" (list "media_meta_geom_meta_icc_seq_ok_p_typed"))
+    (slot "media_tile_geom" (list "media_tile_geom_roi_valid_p_typed"))
+    (slot "jpeg_thumb_geom" (list "jpeg_thumb_geom_jpeg_scale_ok_p_typed"))
+    (slot "gif_geom" (list "gif_geom_gif_palette_size_typed"))
+    (slot "bmp_geom" (list "bmp_geom_bmp_dib_size_ok_p_typed"))
+    (slot "webp_riff_geom" (list "webp_riff_geom_riff_chunk_next_typed"))
+    (slot "webp_lossless_geom" (list "webp_lossless_geom_vp8l_dims_ok_p_typed"))))
 
 ;; Adding zero to a duration changes the extraction but not the claim; m07's counterexample must not refute it.
 (def- refactor () -> lm/Control !fs-ro
@@ -99,8 +104,9 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (if (equal args (list "--help"))
-      (progn (print "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify tests/media/media_lean_mutants_test.aln [--require-lean] [--jobs N] [--lean FILE]") 0)
+      (progn (print (cat "Usage: build/alien-run --lib-dir lib --lib-dir bench/verify "
+                         "tests/media/media_lean_mutants_test.aln [--require-lean] [--jobs N] [--lean FILE]")) 0)
       (lm/run-suite
-        (lm/make-Suite "MEDIA" "media" "MediaExtracted" "MediaProofs" "MediaContract.txt" "--media-extract" "" 13 14
-                       (inventory) (append (cases-a) (cases-b)) (refactor))
+        (lm/make-Suite "MEDIA" "media" "MediaExtracted" "MediaProofs" "MediaContract.txt" "--media-extract" "" 13 129
+                       (inventory) (append (cases-a) (append (cases-b) (mc/cases))) (refactor) nil)
         args))))

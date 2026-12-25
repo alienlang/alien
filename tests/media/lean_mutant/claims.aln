@@ -41,7 +41,7 @@
   (def audit-source ((ctx Ctx) (thm str) (name str) (goal str) (dir str)) -> str (sources/audit-source ctx thm name goal dir))
 
   ;; Clean proof module source; see claims_mods/sources.
-  (def claims-source ((ctx Ctx) (thms (list str)) (acc str)) -> str (sources/claims-source ctx thms acc))
+  (def claims-source ((ctx Ctx) (thms (list str))) -> str (sources/claims-source ctx thms))
 
   ;; Reduced proof slice source; see claims_mods/sources.
   (def slice-source ((ctx Ctx) (thm str)) -> str (sources/slice-source ctx thm))

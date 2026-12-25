@@ -1,14 +1,16 @@
 ;;; Baseline checks and support for lean_mutant.jobs.
 
 (module lean_mutant.jobs_mods.baseline
-  (export compile-base clean-extraction contract-thms full-proof-error slice-error clean-refute-error replay-error)
+  (export compile-base clean-extraction contract-thms put-clean-proof full-proof-error slice-error clean-refute-error replay-error)
+  (import lean_replay :as lr)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
-  (import lean_mutant.model :only (Case Case-id Suite-proof-mod Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-jobs Ctx-sources Ctx-ext Ctx-proof Ctx-contract Results each keep-if ext-rel proof-rel out-of brief slot-files))
-  (import lean_mutant.claims :only (entry-name))
+  (import lean_mutant.model :only (Case Case-id Case-thm Suite-proof-mod Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-jobs Ctx-sources Ctx-ext Ctx-proof Ctx-contract Results each keep-if ext-rel proof-rel out-of brief slot-files))
+  (import lean_mutant.claims :only (entry-name claim-context refute-body))
+  (import lean_mutant.claims_mods.verdicts :only (rejected?))
   (import lean_mutant.jobs_mods.snapshots :only (read-rel read-contract read-sources stage))
-  (import lean_mutant.jobs_mods.execution :only (stale-job regen-job lean-job olean-job run-jobs result-of first-failure))
+  (import lean_mutant.jobs_mods.execution :only (stale-job regen-job lean-job olean-job run-jobs result-of first-failure case-dir clean-proof))
   (import lean_mutant.jobs_mods.batches :only (clean-slices))
 
   ;; ---- Clean baseline ----
@@ -37,6 +39,13 @@
     (each (lambda ((e str)) (cat (Suite-proof-mod (Ctx-suite ctx)) "." (entry-name e)))
       (keep-if (lambda ((e str)) (not (equal (entry-name e) ""))) (Ctx-contract ctx) nil)))
 
+  ;; Write the committed proof file for the shared audit: its text may switch nothing off, the kernel checks each of its
+  ;; declarations again, none of its theorems may rest on anything but the standard axioms, and Lean reports those of every
+  ;; contract theorem. "" or a diagnostic.
+  (def put-clean-proof ((ctx Ctx)) -> str (!fs !fs-ro !try)
+    (let ((why (lr/write-proof (clean-proof ctx) (read-rel (Ctx-root ctx) (proof-rel (Ctx-suite ctx))) (contract-thms ctx))))
+      (if (equal why "") "" (cat "clean proof: " why))))
+
   ;; Require a complete proof run in which every contract theorem reports only standard axioms.
   (def full-proof-error ((ctx Ctx) (rs Results) (id str)) -> str
     (let ((why (first-failure rs (list id))))
@@ -53,11 +62,13 @@
                (cat id ": missing or nonstandard axiom report"))
               (t (slice-error ctx rs (cdr thms)))))))
 
-  ;; First refutation that Lean did not reject with exit 1 on the clean extraction.
-  (def clean-refute-error ((rs Results) (cs (list Case))) -> str
+  ;; First refutation that Lean did not reject on the clean extraction.
+  (def clean-refute-error ((ctx Ctx) (rs Results) (cs (list Case))) -> str
     (if (null cs) ""
-      (let ((r (result-of rs (cat "clean-refute:" (Case-id (car cs))))))
-        (if (fx= (at r 1) 1) (clean-refute-error rs (cdr cs)) (cat "refutation of the clean claim: " (Case-id (car cs)) " " (brief r))))))
+      (let* ((c (car cs)) (r (result-of rs (cat "clean-refute:" (Case-id c)))))
+        (if (rejected? r (cat (case-dir ctx c) "/Refute.lean") (claim-context ctx (Case-thm c)) (fx+ 2 (len (s/split-lines (refute-body c)))))
+          (clean-refute-error ctx rs (cdr cs))
+          (cat "refutation of the clean claim: " (Case-id c) " " (brief r))))))
 
   ;; After every mutant: the repository files are unchanged, and a fresh snapshot of them passes the checker, re-extracts
   ;; byte-identically, compiles, and still proves every target theorem.

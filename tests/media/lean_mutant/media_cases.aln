@@ -1,0 +1,299 @@
+;;; One production edit and one admitted counterexample for each media geometry claim outside the first thirteen.
+;;; Lean checks every premise at the counterexample, over definitions regenerated from the edited source.
+(module lean_mutant.media_cases
+  (import devtools.mod_path :as mp)
+  (import lean_mutant_harness :as lm)
+  (import str :as s)
+  (export cases roots)
+
+  ;; Claim suffix, generated definition, source text, replacement and arguments. A sixth field replaces the standard
+  ;; script when a claim has an existential or unbounded part and only one conjunct can be evaluated.
+  (type Row (list str))
+  (type Family (tuple str str (list Row)))
+
+  ;; Script for claims whose evaluation is too deep for the elaborator: the kernel evaluates the conclusion after `n`
+  ;; decided premises.
+  (def- kernel-refuted ((args str) (n i64)) -> str
+    (cat "exact absurd (h " args (string-join (premises n nil) "") ") (by decide +kernel)"))
+  (def- premises ((n i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc (premises (fx- n 1) (cons " (by decide)" acc))))
+
+  ;; PNG scan sizes, Adam7 scatter, Paeth prediction, and the encoder tables of JPEG.
+  (def- images () -> (list Family)
+    (list
+      (vec "png_geom" "p1_" (list
+        (list "plain" "row_span_typed" "(fx+ 1 (raw-row-bytes" "(fx+ 0 (raw-row-bytes" "1 1 0 8")
+        (list "adam7" "acc_step_typed" "(t (fx+ acc term))" "(t term)" "" (kernel-refuted "8 8 0 8" 9))
+        (list "invalid_pair" "png_expected_bytes_typed" "(and (valid-ct-bd? ct bd)\n          (fx>= w 1)"
+          "(and (fx>= w 1)" "1 1 1 8 0")
+        (list "dims_out_of_range" "png_expected_bytes_typed" "(fx>= h 1)" "(fx>= h 0)" "1 0 0 8 0")
+        (list "interlace_other" "png_expected_bytes_typed" "(adam7-bytes w h ct bd))\n        (t -1)"
+          "(adam7-bytes w h ct bd))\n        (t 0)" "1 1 0 8 2")
+        (list "regression_edges" "raw_row_bytes_typed" "(fx* (fx* w (raw-channels ct)) bd) 7)"
+          "(fx* (fx* w (raw-channels ct)) bd) 15)" "")))
+      (vec "png_geom" "p2_adam7_" (list
+        (list "coords_in_bounds" "a7_dst_x_typed" "(fx* px (a7-dx p))" "(fx* px 8)" "2 2 6 1 0")
+        (list "pixel_unique_pass" "a7_dst_y_typed" "(fx* py (a7-dy p))" "(fx* py 8)" ""
+          (cat "exact absurd (h 1 4 0 3 (by decide) (by decide) (by decide) (by decide) (by decide) (by de"
+             "cide) (by decide) (by decide)).1 (by decide)"))
+        (list "scatter_bounds" "a7_scatter_offset_typed" "(fx* (a7-dst-y p py) w)" "(a7-dst-y p py)" "2 2 1 6 0 0")
+        (list "row_step_eq" "a7_pixel_step_typed" "(fx* (a7-dx p) out-bpp)" "out-bpp" "9 1 1 0 1 0")
+        (list "scatter_injective" "a7_y0_typed" "((fx= p 6) 1) (t 0)" "((fx= p 6) 0) (t 0)" "1 1 1 0 0 0 6 0 0")))
+      (vec "png_geom" "p3_paeth_" (list
+        (list "eq_spec" "paeth_typed" "(fx+ r1 (fxand (fx- hi r1) mlo))" "r1" "1 0 0")
+        (list "in_u8" "paeth_typed" "(fx+ r1 (fxand (fx- hi r1) mlo))" "(fx- r1 (fxand (fx- hi r1) mlo))" "1 0 0")
+        (list "row0_sub" "paeth_typed" "(fx- (fx- t3 lo) 1) 60)" "(fx- (fx- t3 lo) 1) 0)" "1")
+        (list "col0_up" "paeth_typed" "(hi (fx- a dm))" "(hi a)" "1")))
+      (vec "jpeg_enc_geom" "p14_" (list
+        (list "jpeg_enc_huff_kraft_ok_sound" "jpeg_enc_huff_kraft_ok_typed" "(fx< k 65536)" "(fx<= k 65536)"
+          "2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")))))
+
+  ;; Shared admission, sampling, colour and JPEG frame geometry.
+  (def- raster () -> (list Family)
+    (list
+      (vec "media_geom" "p4_check_" (list
+        (list "dims_code_ok_iff" "check_dims_code_typed" "(fx> ch 4)" "(fx> ch 5)" "1 1 5 8 9 9 99 99")
+        (list "dims_bytes_spec" "check_dims_bytes_typed" "(if (fx< rc 0) -1 rc)" "rc" "1 1 0 8 1 1 1 1")
+        (list "frame_dims_ok_iff" "check_frame_dims_typed" "(if (fx> px cpx) -6 px)" "px" "2 2 9 9 1")))
+      (vec "media_geom" "p6_" (list
+        (list "plane_row_in_bounds" "plane_in_bounds_p_typed" "(fx- buf-len offset)" "buf-len" "4 2 1 4 4 4 0")
+        (list "plane_row_span_eq" "plane_row_span_typed" "(fx* (fx- width 1) pixel-stride)"
+          "(fx* width pixel-stride)" "1 1 1")
+        (list "spans_disjoint_sound" "spans_disjoint_p_typed" "(fx<= e1 s2)" "(fx<= e1 (fx+ s2 1))" "0 1 0 1 0")))
+      (vec "media_geom" "p7_yuv_ref_" (list
+        (list "in_u8" "clamp_u8_typed" "((fx> x 255) 255)" "((fx> x 256) 255)" "255 128 129 1")
+        (list "r_within_one" "yuv_ref_r_typed" "(fx* 26149 " "(fx* 22970 " "128 200 0")
+        (list "g_within_one" "yuv_ref_g_typed" "(fx* -6419 " "(fx* -5638 " "128 255 128 0")
+        (list "b_within_one" "yuv_ref_b_typed" "(fx* 33050 " "(fx* 29032 " "128 180 0")))
+      (vec "media_geom" "p8_" (list
+        (list "lut_pos_idx_frac_bounds" "lut_idx_typed" "(min2 (fxshr p 8) (fx- n 2))" "(fxshr p 8)" "255 2")
+        (list "lut_tet_weights_sum" "lut_tet_w0_typed" "(fx- 256 (max2 fr" "(fx- 255 (max2 fr" "0 0 0")
+        (list "lut_identity_exact" "lut_frac_typed" "(fxshl idx 8)" "(fxshl idx 7)" "" (kernel-refuted "200 3" 4))
+        (list "lut_tet_axis_weights" "lut_tet_w1_typed" "(fx- hi mid)" "(fx- hi lo)" "256 128 0")
+        (list "lut_identity_3d_exact" "lut_tet_w2_typed" "(fx- mid lo)" "(fx- mid mid)" ""
+          (kernel-refuted "200 100 0 2" 8))
+        (list "lut_affine_within_one" "lut_tet_interp_typed" "32768) 16)" "32768) 17)" ""
+          (cat "exact absurd (h 1 0 0 0 1 200 0 0 2 0 65280 65280 65280 (by decide) (by decide) (by decide"
+             ") (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by "
+             "decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide"
+             ")) (by decide +kernel)"))
+        (list "premul_u8_exact" "premul_u8_typed" "(fx+ (fx* c a) 127)" "(fx* c a)" "1 128")))
+      (vec "media_geom" "p5_" (list
+        (list "bilinear_taps_and_weights" "bilinear_w0_typed" "(fx- 16384 (bilinear-w1" "(fx- 16383 (bilinear-w1"
+          "0 1 1")
+        (list "bilinear_accum_bounds" "bilinear_h_q8_typed" " 32) 6)" " 32) 5)" "16384 0 255 0 0 0")
+        (list "area_taps_and_overlap_bounds" "area_tap_start_typed" "(fx/ (fx* d n-src) n-dst)"
+          "(fx/ (fx* (fx+ d 1) n-src) n-dst)" "1 0 4 4")
+        (list "area_overlap_sum" "area_overlap_typed" "(if (fx> hi lo) (fx- hi lo) 0)" "(fx- hi lo)" "0 3 2")
+        (list "area_accum_bounds" "area_h_q8_typed" "(fx* sum-ov-v 256)" "(fx* sum-ov-v 512)" "255 0 1")
+        (list "area_tap_count_bound" "area_tap_end_typed" "(fx- (fx* (fx+ d 1) n-src) 1)" "(fx* (fx+ d 2) n-src)"
+          "0 4 4")))
+      (vec "media_geom" "p" (list
+        (list "9_vp8_mb_dims_bounds" "vp8_mb_dims_typed" "(fx+ h 15)" "(fx+ h 14)" "1 1")
+        (list "10_vp8_next_part_end_bounds" "vp8_next_part_end_typed" "(fx- payload-len cur)" "payload-len" "1 1 1")
+        (list "11_anmf_rect_in_canvas_bounds" "anmf_rect_in_canvas_p_typed" "(fx<= x (fx- cw fw))" "(fx<= x cw)"
+          "1 0 1 1 1 1 0 0")
+        (list "12_jpeg_mcu_bounds_ok_sound" "jpeg_mcu_bounds_ok_typed" "(fx<= tot-bytes max-bytes)"
+          "(fx<= init-used max-bytes)" "1 1 1 1 1 0 0 0 0 0 0 1 false")
+        (list "12_jpeg_mcu_tight_1x1_reject" "jpeg_comp_words_typed" "(if prog 5 4)) 4)" "(if prog 5 4)) 0)" "")
+        (list "13_jpeg_scan_spec_ok_iff" "jpeg_scan_spec_ok_typed" "(fx= ah (fx+ al 1))" "(fx>= ah al)"
+          "true 1 1 1 2 2 1")
+        (list "13_jpeg_ac_step_ok_bounds" "jpeg_ac_step_ok_typed" "(fx<= (fx+ k 16) (fx+ se 1))" "(fx<= k se)"
+          "1 0 1 false")))))
+
+  ;; Metadata, tiles, thumbnails and the WebP writers.
+  (def- containers () -> (list Family)
+    (list
+      (vec "media_exif_geom" "p15_" (list
+        (list "exif_ifd_hdr_safe" "exif_ifd_hdr_ok_typed" "(fx- eff-len 2)" "eff-len" "8 0 8 8")
+        (list "exif_ifd_entries_safe" "exif_ifd_entries_ok_typed" "(fx+ ifd0-off 6)" "ifd0-off" "22 0 22 8 1 0")
+        (list "d4_dst_dims_preserve_pixels" "d4_dst_w_typed" "(fx<= o 8)) h w)" "(fx<= o 7)) h w)" "1 2 8")
+        (list "d4_map_in_bounds" "d4_map_x_typed" "(fx- (fx- w 1) dx)" "(fx- w dx)" "1 1 2 0 0")
+        (list "d4_bijection" "d4_inv_typed" "((fx= o 8) 6)" "((fx= o 8) 8)" ""
+          (cat "exact absurd (h 1 1 6 (by decide) (by decide) (by decide) (by decide) (by decide) (by deci"
+             "de)).2.2.1 (by decide)"))))
+      (vec "webp_vp8_enc_geom" "p16_vp8_enc_" (list
+        (list "qindex_range" "vp8_enc_quality_to_qindex" "(fx- 100 cq) 64)" "(fx- 100 cq) 63)" ""
+          "exact absurd (h 0 (by decide) (by decide)).2.2.1 (by decide)")
+        (list "bool_step_range" "vp8_enc_bool_split_typed" "(fx+ 1 (fxshr" "(fx+ 0 (fxshr" "128 0 0")
+        (list "final_caps_safe" "vp8_enc_final_caps_ok_typed" "(fx<= (fx+ 20 padded) max-out)"
+          "(fx<= padded max-out)" "1 1 0 1014 1024")))
+      (vec "webp_anim_enc_geom" "p17_anim_" (list
+        (list "dims_u14" "anim_dims_ok_p" "(fx<= cw (fx/ mpx ch))" "(fx<= cw mpx)" "2 2 2 2 2")
+        (list "rect_in_bounds" "anim_rect_ok_p_typed" "(fx<= w (fx- cw x))" "(fx<= w cw)" "4 1 2 0 4 1")
+        (list "budget_monotone" "anim_cum_dur_ok_p_typed" "(fx<= dur (fx- 2147483647 cum-dur))"
+          "(fx<= dur 2147483647)" "0 1 0 1 1 0 0 1 2147483647 1")
+        (list "riff_chunk_even" "anim_riff_chunk_size_typed" "(fx+ payload-len (fxand payload-len 1))" "payload-len"
+          "1")))
+      (vec "media_meta_geom" "p18_" (list
+        (list "icc_total_bounded" "meta_icc_total_ok_p_typed" "(fx- max-icc total)" "max-icc" "1 1 1")
+        (list "meta_chunk_len_bounded" "meta_chunk_len_ok_p_typed" "(fx<= max-bytes 16777216)"
+          "(fx<= max-bytes 16777217)" "0 16777217")
+        (list "jpeg_seg_u16" "meta_jpeg_seg_len_ok_p_typed" "(fx- 65533 hlen)" "(fx- 65534 hlen)" "65534 0")))
+      (vec "media_tile_geom" "p19_" (list
+        (list "roi_admit_bounds" "roi_admit_p" "(fx/ mbytes bpp)" "mbytes" "1 1 4 1 1")
+        (list "roi_pixel_offset_in_bounds" "roi_pixel_offset_ok_p_typed" "(fx< x rw)" "(fx<= x rw)" "1 1 1 1 0")
+        (list "strip_height_progress" "strip_height_for_typed" "(if (fx< sh (fx- ih y)) sh (fx- ih y))" "sh" "1 0 2")
+        (list "tile_work_mem_caps" "tile_png_work_mem_ok_p_typed" " 64)) 262144)" " 64)) 0)" "1 1 1 1 68")))
+      (vec "media_tile_geom" "p21_" (list
+        (list "vp8_mb_end_covers_luma_and_chroma_halo" "tile_vp8_mb_end_typed" "(fx+ y1 22)" "(fx+ y1 15)"
+          "32 0 16 15")
+        (list "vp8_work_ok_exact" "tile_vp8_work_ok_p" "(fx* mb-end 388) 408)" "(fx* mb-end 388) 0)" "1 1 65924")
+        (list "vp8l_work_ok_exact" "tile_vp8l_work_ok_p" "(if may-unbundle 8 4)" "4" "1 1 655376 true")))
+      (vec "jpeg_thumb_geom" "p20_" (list
+        (list "scaled_dim_bounds" "jpeg_scaled_dim" "(fx+ dim (fx- scale 1))" "dim" "1 2")
+        (list "thumb_fit_bounds" "jpeg_thumb_fit_w_typed" "(if (fx< w0 1) 1 w0)" "w0" "1 2 1 1")
+        (list "choose_scale_covers_target" "jpeg_choose_scale"
+          "(and (fx>= (jpeg-scaled-dim dw 8) tw) (fx>= (jpeg-scaled-dim dh 8) th))"
+          "(fx>= (jpeg-scaled-dim dw 8) tw)" ""
+          (cat "cases h 1 16 0 1 16 false (by decide) (by decide) (by decide) (by decide) (by decide) (by "
+             "decide) (by decide) (by decide) (by decide) (by decide) with\n"
+             "  | intro s hs =>\n"
+             "    have e : jpeg_thumb_geom_jpeg_choose_scale (AVal.int 1) (AVal.int 16) (AVal.int 0) AVa"
+             "l.nil\n"
+             "        (AVal.int 1) (AVal.int 16) = AVal.int 8 := by decide\n"
+             "    have v : AVal.int 8 = AVal.int s := e.symm.trans hs.1\n"
+             "    injection v with v\n"
+             "    subst v\n"
+             "    exact absurd hs.2.2.2 (by decide)"))
+        (list "choose_scale_nonpos_fallback" "jpeg_choose_scale" "(fx<= max-w 0) (fx<= max-h 0)" "(fx<= max-w 0)"
+          "16 16 0 1 0 false")))
+      (vec "jpeg_thumb_geom" "p21_" (list
+        (list "prog_work_ok_exact" "tile_prog_work_ok_p_typed" "(fx- mwb base)" "mwb" "1 1 1 1 397984")))))
+
+  ;; GIF, BMP and WebP readers.
+  (def- decoders () -> (list Family)
+    (list
+      (vec "gif_geom" "p22_gif_" (list
+        (list "screen_dims_ok_sound" "gif_screen_dims_ok_p_typed" "(fx<= (fx* sw sh) cpx)" "(fx<= sw cpx)"
+          "2 2 2 2 2 100")
+        (list "rect_in_screen_sound" "gif_rect_in_screen_p_typed" "(fx<= (fx+ left fw) sw)" "(fx<= left sw)"
+          "1 1 1 0 1 1")
+        (list "pixel_offset_in_bounds" "gif_pixel_offset_typed" "(fx+ left x)) 2)" "(fx+ left x)) 3)"
+          "2 1 0 0 2 1 1 0")
+        (list "tile_clear_in_bounds" "gif_pixel_offset_typed" "(fx+ top y) sw" "(fx+ (fx+ top y) 1) sw"
+          "1 1 0 0 1 1 0")
+        (list "lzw_params_bounds" "gif_lzw_eoi_typed" "(fx+ (fxshl 1 min-bits) 1)" "(fxshl 1 min-bits)" "2")
+        (list "lzw_width_bounds" "gif_lzw_next_width_typed" "(fx< width 12)" "(fx<= width 12)" "12 4096")
+        (list "interlace_row_in_bounds" "gif_interlace_pass_rows_typed" "(fx+ (fx- fh 4) 7)" "(fx+ fh 7)" "9 1 1")
+        (list "interlace_partition_exact" "gif_interlace_pass_rows_typed" "(fxshr fh 1)" "(fxshr (fx+ fh 1) 1)" ""
+          (cat "exact absurd (h 3 0 (by decide) (by decide) (by decide) (by decide)).1 (by decide)"))
+        (list "disposal_range" "gif_disposal_from_flags_typed" "(fxshr flags 2) 7)" "(fxshr flags 2) 15)" "32")))
+      (vec "bmp_geom" "p23_bmp_" (list
+        (list "abs_height_safe" "bmp_abs_height_typed" "(fx< raw-h -2147483647)" "(fx< raw-h -2147483648)" "0")
+        (list "source_row_bijection" "bmp_source_row_typed" "(fx- (fx- h 1) y)" "(fx- h y)" "1 0 false")
+        (list "row_stride_exact" "bmp_row_stride_typed" "(fx* bits w) 31)" "(fx* bits w) 30)" "1 1")
+        (list "pixel_span_in_bounds" "bmp_pixel_span_ok_p" "(fx/ (fx- stop off) h)" "(fx- stop off)" "0 4 4 1 2 1")
+        (list "ctz32_bounds" "bmp_ctz32_typed" "(if (fx= (fxand x3 1) 0) (fx+ n3 1) n3)" "n3" "2")
+        (list "mask_max_bounds" "bmp_mask_max_typed" "(if (fx= (fxand v (fx+ v 1)) 0) v 0)" "v" "5 16")
+        (list "masks_ok_disjoint" "bmp_masks_ok_p_typed" "(fx= (fxand r g) 0)" "t" ""
+          (cat "exact absurd (h 1 1 2 0 16 (by decide) (by decide) (by decide) (by decide) (by decide) (by"
+             " decide) (by decide) (by decide) (by decide) (by decide) (by decide +kernel)) (by decide +"
+             "kernel)"))
+        (list "palette_colors_bounds" "bmp_palette_colors_typed" "((fx> used cap) 0)" "((fx> used 1024) 0)" "8 300")
+        (list "scale_channel_in_u8" "bmp_scale_channel_typed" "(fx* v 255)" "(fx* v 256)" "2 3 0")
+        (list "rle_run_in_bounds" "bmp_rle_run_ok_p_typed" "(fx<= n (fx- w x))" "(fx<= n w)" "1 0 1 1 1 0")
+        (list "rle_delta_in_bounds" "bmp_rle_delta_ok_p_typed" "(fx< (fx+ y dy) h)" "(fx<= (fx+ y dy) h)"
+          "0 0 0 1 1 1")))
+      (vec "webp_riff_geom" "p24_" (list
+        (list "riff_chunk_step_ok_iff" "riff_chunk_step_ok_p_typed" "(fx<= (riff-chunk-next pos payload) riff-end)"
+          "(fx<= (fx+ pos payload) riff-end)" "0 0 0")
+        (list "riff_chunk_step_monotone_and_span" "riff_chunk_next_typed" "(fx+ pos 8)" "(fx+ pos 4)" "0 0 4")
+        (list "riff_chunk_step_rejects_overflow_payload" "riff_chunk_step_ok_p_typed"
+          "(fx>= payload 0)\n         (fx<= payload 2147483647)"
+          "(fx>= payload 0)\n         (fx<= payload 4294967295)" "0 2147483648 4294967295")
+        (list "vp8x_canvas_ok_iff" "vp8x_canvas_ok_p_typed" "(fx<= px max-px)" "(fx<= cw max-px)" "1 1 2 2 2 100")
+        (list "vp8x_canvas_ok_sound_bounds" "vp8x_canvas_ok_p_typed" "(fx<= (fx* px 4) max-bytes)"
+          "(fx<= px max-bytes)" "0 0 1 1 1 1")
+        (list "vp8x_canvas_rejects_rfc_product_overflow" "vp8x_canvas_ok_p_typed" "(fx<= px 4294967295)"
+          "(fx<= px 4294967296)" "")
+        (list "anmf_chunk_ok_iff" "anmf_chunk_ok_p_typed" "(fx>= payload 16)" "(fx>= payload 15)" "15 0 1")
+        (list "anmf_chunk_budget_bounded" "anmf_chunk_ok_p_typed" "(fx< anmf-cnt max-frames)"
+          "(fx<= anmf-cnt max-frames)" "16 1 1")
+        (list "regression_edges" "anmf_chunk_ok_p_typed" "(fx< max-frames 0)" "(fx< max-frames -1)" "")))
+      (vec "webp_lossless_geom" "p25_vp8l_" (list
+        (list "dims_ok_sound_bounds" "vp8l_dims_ok_p_typed" "(fx> raw-h 16383)" "(fx> raw-h 16384)"
+          "0 16384 16385 16385 16385 65540")
+        (list "subsample_size_bounds" "vp8l_subsample_size_typed" "(fxshr (fx- dim 1) bits)" "(fxshr dim bits)" "1 0")
+        (list "subsample_size_monotone" "vp8l_subsample_size_typed" "(fxshr (fx- dim 1) bits)"
+          "(fxshr (fx- 16384 dim) bits)" "1 2 0")
+        (list "subsample_size_invalid_zero" "vp8l_subsample_size_typed" "(fx> bits 15)" "(fx> bits 16)" "1 16")
+        (list "tile_index_in_bounds" "vp8l_tile_index_typed" "(fxshr x bits)" "x" "2 1 1 1 0")
+        (list "color_cache_bits_ok_iff" "vp8l_color_cache_bits_ok_p_typed" "(fx<= bits 11)" "(fx<= bits 12)" "12")
+        (list "color_cache_size_bounds" "vp8l_color_cache_size_typed" "(fxshl 1 bits) 0)" "(fxshl 2 bits) 0)" "1")
+        (list "color_cache_hash_in_bounds" "vp8l_color_cache_hash_typed" "(fx- 32 bits)" "(fx- 31 bits)" "5 1")
+        (list "color_cache_hash_exact_mod32" "vp8l_color_cache_hash_typed" "(fxshr argb 16)" "(fxshr argb 15)"
+          "32768 11")
+        (list "palette_size_ok_iff" "vp8l_palette_size_ok_p_typed" "(fx<= raw-n 255)" "(fx<= raw-n 256)" "256")
+        (list "palette_xbits_spec" "vp8l_palette_xbits_typed" "((fx<= n 4) 2)" "((fx<= n 5) 2)" "5")
+        (list "palette_packed_width_bounds" "vp8l_palette_xbits_typed" "((fx<= n 16) 1) (t 0)"
+          "((fx<= n 16) 1) (t 1)" "4 17")
+        (list "huff_len_ok_iff_and_edges" "vp8l_huff_len_ok_p_typed" "(fx<= code-len 15)" "(fx<= code-len 16)" "16")))))
+
+  ;; All families in report order.
+  (def- families () -> (list Family) (append (images) (append (raster) (append (containers) (decoders)))))
+
+  ;; Generated definition a row must change.
+  (def- root ((file str) (r Row)) -> str (cat file "_" (nth 1 r)))
+
+  ;; Add the definitions of one family that the reviewed inventory does not list yet.
+  (def- add-roots ((file str) (rs (list Row)) (acc (list str))) -> (list str)
+    (if (null rs) acc
+      (let ((name (root file (car rs)))) (add-roots file (cdr rs) (if (member name acc) acc (cons name acc))))))
+  (def- find-file ((file str) (fs (list Family)) (acc (list str))) -> (list str)
+    (cond ((null fs) acc)
+          ((equal (at (car fs) 0) file) (find-file file (cdr fs) (add-roots file (at (car fs) 2) acc)))
+          (else (find-file file (cdr fs) acc))))
+
+  ;; Definitions probed in one module: the ones listed by the suite, then those of its rows.
+  (def roots ((file str) (listed (list str))) -> (list str) (find-file file (families) listed))
+
+  ;; Private lemmas in which the frozen script of a claim may fail first. The kill is still the refutation of the claim.
+  (def- helpers ((thm str)) -> (list str)
+    (cond ((equal thm "p1_plain") (list "row_span_eq"))
+          ((equal thm "p1_adam7") (list "acc_step_eq"))
+          ((equal thm "p2_adam7_coords_in_bounds") (list "a7_dst_x_eq"))
+          ((equal thm "p2_adam7_pixel_unique_pass") (list "a7_dst_y_eq"))
+          ((equal thm "p2_adam7_scatter_injective") (list "a7_y0_vals"))
+          ((member thm (list "p3_paeth_eq_spec" "p3_paeth_in_u8" "p3_paeth_row0_sub" "p3_paeth_col0_up")) (list "paeth_to_branches"))
+          ((equal thm "p4_check_dims_code_ok_iff") (list "dims_code_raw"))
+          ((equal thm "p7_yuv_ref_in_u8") (list "clamp_u8_eq"))
+          ((equal thm "p7_yuv_ref_r_within_one") (list "yuv_r_eval"))
+          ((equal thm "p7_yuv_ref_g_within_one") (list "yuv_g_eval"))
+          ((equal thm "p7_yuv_ref_b_within_one") (list "yuv_b_eval"))
+          ((equal thm "p8_lut_identity_exact") (list "p8_lut_pos_idx_frac_bounds"))
+          ((equal thm "p8_lut_identity_3d_exact") (list "p8_lut_tet_weights_sum"))
+          ((member thm (list "p5_area_taps_and_overlap_bounds" "p5_area_tap_count_bound")) (list "area_taps_eval"))
+          ((equal thm "p5_area_overlap_sum") (list "area_overlap_formula"))
+          ((equal thm "p16_vp8_enc_qindex_range") (list "qindex_eval"))
+          ((equal thm "p22_gif_tile_clear_in_bounds") (list "p22_gif_pixel_offset_in_bounds"))
+          ((member thm (list "p22_gif_interlace_row_in_bounds" "p22_gif_interlace_partition_exact")) (list "gif_interlace_pass_rows_eq"))
+          ((equal thm "p24_riff_chunk_step_monotone_and_span") (list "p24_riff_chunk_next_exact"))
+          ((equal thm "p24_riff_chunk_step_rejects_overflow_payload") (list "p24_riff_chunk_step_ok_iff"))
+          ((equal thm "p24_vp8x_canvas_ok_sound_bounds") (list "p24_vp8x_canvas_ok_iff"))
+          ((equal thm "p24_anmf_chunk_budget_bounded") (list "p24_anmf_chunk_ok_iff"))
+          ((equal thm "p25_vp8l_dims_ok_sound_bounds") (list "p25_vp8l_dims_ok_iff"))
+          ((equal thm "p25_vp8l_subsample_size_monotone") (list "p25_vp8l_subsample_size_bounds"))
+          ((equal thm "p25_vp8l_palette_packed_width_bounds") (list "p25_vp8l_palette_xbits_spec"))
+          (t nil)))
+
+  ;; A claim without parameters is evaluated as a whole. Other claims are instantiated with every premise checked.
+  (def- group ((file str) (prefix str) (rs (list Row)) (acc (list lm/Case))) -> (list lm/Case) !fs-ro
+    (if (null rs) acc
+      (let* ((r (car rs)) (thm (cat prefix (car r))) (args (nth 4 r))
+             (script (cond ((fx> (length r) 5) (nth 5 r))
+                           ((equal args "") "exact absurd h (by unfold TargetClaim; decide)")
+                           (t (cat "refute_by h " args " ..")))))
+        (group file prefix (cdr rs)
+          (cons (lm/make-Case (id-of thm) (mp/locate "." (cat "lib/" file ".aln")) thm (root file r) (nth 2 r) (nth 3 r) (helpers thm)
+                              script)
+                acc)))))
+
+  ;; The harness names a refutation after the text before the first underscore.
+  (def- id-of ((thm str)) -> str (string-join (s/split-str thm "_") ""))
+
+  (def- collect ((fs (list Family)) (acc (list lm/Case))) -> (list lm/Case) !fs-ro
+    (if (null fs) (reverse acc) (collect (cdr fs) (group (at (car fs) 0) (at (car fs) 1) (at (car fs) 2) acc))))
+
+  ;; One case per claim, in family order.
+  (def cases () -> (list lm/Case) !fs-ro (collect (families) nil)))

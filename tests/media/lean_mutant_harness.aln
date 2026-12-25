@@ -38,10 +38,11 @@
   ;; The frozen files and reviewed case set of one package, as lean_mutant.model records it.
   (type Suite m/Suite)
 
-  ;; Builds a Suite from its frozen Lean files, extraction flag, counts, slots, cases, and control.
+  ;; Builds a Suite from its frozen Lean files, extraction flag, counts, slots, cases, control, and fuel controls: edits after which the
+  ;; shipped code never returns, so that only the answer of exhausted fuel refutes the claim. They must not count.
   (def make-Suite ((tag str) (dir str) (ext-mod str) (proof-mod str) (contract str) (extract-flag str) (prefix str)
-                   (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control)) -> Suite
-    (m/make-Suite tag dir ext-mod proof-mod contract extract-flag prefix modules mutants slots cases control))
+                   (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control) (fuel (list Case))) -> Suite
+    (m/make-Suite tag dir ext-mod proof-mod contract extract-flag prefix modules mutants slots cases control fuel))
 
   ;; Run a suite with --require-lean, --lean FILE and --jobs N (default at most 4). Without Lean 4.36.0 or build/alien-lean
   ;; it prints [SKIP] and exits 0, or fails under --require-lean or ALIEN_REQUIRE_LEAN=1. An unusable --lean FILE always

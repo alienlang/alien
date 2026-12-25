@@ -4,8 +4,8 @@
   (export Case make-Case Case-id Case-file Case-thm Case-def-name Case-needle Case-repl Case-helpers
           Case-witness Control make-Control Control-edit Control-preserve Slot make-Slot Slot-file Slot-defs
           Suite make-Suite Suite-tag Suite-dir Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag
-          Suite-prefix Suite-modules Suite-mutants Suite-slots Suite-cases Suite-control Ctx make-Ctx
-          Ctx-suite Ctx-root Ctx-tmp Ctx-lean Ctx-jobs Ctx-sources Ctx-ext Ctx-proof Ctx-spans Ctx-contract
+          Suite-prefix Suite-modules Suite-mutants Suite-slots Suite-cases Suite-control Suite-fuel
+          Ctx make-Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-lean Ctx-jobs Ctx-sources Ctx-ext Ctx-proof Ctx-spans Ctx-contract
           Ctx-sigs Evidence make-Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof
           Evidence-refute Evidence-old-def Evidence-new-def Evidence-drift JobResult Results)
   (import verify_mutants :as vm)
@@ -17,9 +17,11 @@
   (struct Control (edit Case) (preserve str))
   ;; Reviewed coverage: one extracted production module and the generated definitions its mutants must change.
   (struct Slot (file str) (defs (list str)))
-  ;; Frozen Lean files, extraction flag, claim binder prefix and reviewed case set of one package.
+  ;; Frozen Lean files, extraction flag, claim binder prefix and reviewed case set of one package. `fuel` holds one edit
+  ;; after which the shipped code never returns, if the package has recursion with fuel: its script refutes the claim only
+  ;; through the answer of exhausted fuel, so it must not count.
   (struct Suite (tag str) (dir str) (ext-mod str) (proof-mod str) (contract str) (extract-flag str) (prefix str)
-                (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control))
+                (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control) (fuel (list Case)))
   ;; Resolved tools and frozen inputs shared by every stage.
   (struct Ctx (suite Suite) (root str) (tmp str) (lean str) (jobs i64) (sources (list (pair str str))) (ext str)
               (proof (list str)) (spans (map str vm/ThmSpan)) (contract (list str)) (sigs (map str str)))

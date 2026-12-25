@@ -1,7 +1,7 @@
 ;;; Snapshots, parallel jobs, the clean baseline, and mutant preparation and batches for the Lean mutant harness.
 
 (module lean_mutant.jobs
-  (export read-rel read-contract read-sources put-file start-proof finish-proof slice-path case-dir file-job run-jobs result-of audited target-thms first-failure compile-base clean-extraction contract-thms full-proof-error slice-error clean-refute-error replay-error put-controls prepare prepare-twins write-slices checker-batch compile-batch verdict-batch audit-batch)
+  (export read-rel read-contract read-sources put-file start-proof finish-proof slice-path case-dir read-regen file-job refute-job run-jobs result-of audited target-thms first-failure compile-base clean-extraction contract-thms put-clean-proof full-proof-error slice-error clean-refute-error replay-error put-controls prepare prepare-twins write-slices jobs-for write-sealed checker-batch compile-batch verdict-batch audit-batch)
   (import lean_mutant.model :only (Suite Case Ctx JobResult Results))
   (import lean_mutant.jobs_mods.snapshots :as m1)
   (import lean_mutant.jobs_mods.execution :as m2)
@@ -33,8 +33,14 @@
   ;; Forwards case-dir to the execution module.
   (def case-dir ((ctx Ctx) (c Case)) -> str (m2/case-dir ctx c))
 
+  ;; Forwards read-regen to the execution module.
+  (def read-regen ((ctx Ctx) (c Case)) -> str (!fs-ro !try) (m2/read-regen ctx c))
+
   ;; Forwards file-job to the execution module.
   (def file-job ((ctx Ctx) (id str) (ext-dir str) (path str)) -> any (m2/file-job ctx id ext-dir path))
+
+  ;; Forwards refute-job to the execution module.
+  (def refute-job ((ctx Ctx) (id str) (ext-dir str) (dir str)) -> any (m2/refute-job ctx id ext-dir dir))
 
   ;; Forwards run-jobs to the execution module.
   (def run-jobs ((n i64) (jobs (list any)) (acc Results)) -> Results (!io !fs-ro !exec !actors !try) (m2/run-jobs n jobs acc))
@@ -60,6 +66,9 @@
   ;; Forwards contract-thms to the baseline module.
   (def contract-thms ((ctx Ctx)) -> (list str) (m3/contract-thms ctx))
 
+  ;; Forwards put-clean-proof to the baseline module.
+  (def put-clean-proof ((ctx Ctx)) -> str (!fs !fs-ro !try) (m3/put-clean-proof ctx))
+
   ;; Forwards full-proof-error to the baseline module.
   (def full-proof-error ((ctx Ctx) (rs Results) (id str)) -> str (m3/full-proof-error ctx rs id))
 
@@ -67,7 +76,7 @@
   (def slice-error ((ctx Ctx) (rs Results) (thms (list str))) -> str (m3/slice-error ctx rs thms))
 
   ;; Forwards clean-refute-error to the baseline module.
-  (def clean-refute-error ((rs Results) (cs (list Case))) -> str (m3/clean-refute-error rs cs))
+  (def clean-refute-error ((ctx Ctx) (rs Results) (cs (list Case))) -> str (m3/clean-refute-error ctx rs cs))
 
   ;; Forwards replay-error to the baseline module.
   (def replay-error ((ctx Ctx) (thms (list str))) -> str (!io !fs !fs-ro !exec !actors !try) (m3/replay-error ctx thms))
@@ -83,6 +92,12 @@
 
   ;; Forwards write-slices to the preparation module.
   (def write-slices ((ctx Ctx) (thms (list str))) -> bool (!fs !try) (m4/write-slices ctx thms))
+
+  ;; Forwards jobs-for to the batches module.
+  (def jobs-for ((cs (list Case)) (kind str) (mk (fn (str Case) any))) -> (list any) (m5/jobs-for cs kind mk))
+
+  ;; Forwards write-sealed to the batches module.
+  (def write-sealed ((ctx Ctx) (cs (list Case))) -> i64 (!fs !fs-ro !try) (m5/write-sealed ctx cs))
 
   ;; Forwards checker-batch to the batches module.
   (def checker-batch ((ctx Ctx) (cs (list Case))) -> (list any) (m5/checker-batch ctx cs))

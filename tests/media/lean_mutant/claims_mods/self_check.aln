@@ -1,10 +1,11 @@
 ;;; Self check definitions for claims.aln.
 
 (module lean_mutant.claims_mods.self_check
-  (export res diag-at foreign-thm with-stage with-cases respell twin-of extract-check-ok?)
+  (export res diag-at foreign-thm with-stage with-cases respell twin-of extract-check-ok? rejection-ok?)
   (import str :as s)
   (import verify_mutants :as vm)
-  (import lean_mutant.model :only (Case make-Case Case-file Case-thm Case-def-name Case-needle Case-repl Case-helpers Case-witness Suite make-Suite Suite-tag Suite-dir Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag Suite-prefix Suite-modules Suite-mutants Suite-slots Suite-control Ctx Ctx-sources Ctx-spans Evidence make-Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof Evidence-refute Evidence-old-def Evidence-new-def Evidence-drift JobResult source-of extract-error))
+  (import lean_mutant.model :only (Case make-Case Case-file Case-thm Case-def-name Case-needle Case-repl Case-helpers Case-witness Suite make-Suite Suite-tag Suite-dir Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag Suite-prefix Suite-modules Suite-mutants Suite-slots Suite-control Suite-fuel Ctx Ctx-sources Ctx-spans Evidence make-Evidence Evidence-stale Evidence-regen Evidence-olean Evidence-proof Evidence-refute Evidence-old-def Evidence-new-def Evidence-drift JobResult source-of extract-error))
+  (import lean_mutant.claims_mods.verdicts :only (rejected?))
 
   (def res ((rc i64) (out str)) -> JobResult (vec "" rc out "" 0))
 
@@ -27,7 +28,7 @@
   ;; Suite with other cases, for checking that malformed inventories are rejected.
   (def with-cases ((su Suite) (cs (list Case))) -> Suite
     (make-Suite (Suite-tag su) (Suite-dir su) (Suite-ext-mod su) (Suite-proof-mod su) (Suite-contract su) (Suite-extract-flag su)
-      (Suite-prefix su) (Suite-modules su) (Suite-mutants su) (Suite-slots su) cs (Suite-control su)))
+      (Suite-prefix su) (Suite-modules su) (Suite-mutants su) (Suite-slots su) cs (Suite-control su) (Suite-fuel su)))
 
   ;; c under another id, needle and replacement.
   (def respell ((c Case) (id str) (needle str) (repl str)) -> Case
@@ -44,4 +45,13 @@
     (let ((run (lambda ((b str)) -> str (extract-error (list (cons "a" "1") (cons "b" b)) "X.lean" (put (make-map) "0" "clean")))))
       (and (equal (funcall run "2") "") (equal (funcall run "1") "duplicate extracted mutation: a and b extract the same X.lean")
            (equal (funcall run "0") "duplicate extracted mutation: clean and b extract the same X.lean"))))
+
+  ;; Results for a theorem on lines 3 to 6 of a file: one that must count as a rejection, and others that must not.
+  (def rejection-ok? () -> bool
+    (let ((run (lambda ((rc i64) (msg str)) -> bool (rejected? (res rc (cat "/s/Refute.lean:" msg "\n")) "/s/Refute.lean" "import A\n\n" 3))))
+      (and (funcall run 1 "5:4: error: Type mismatch") (funcall run 1 "5:4: error: (kernel) application type mismatch\n  id (Eq.refl true)")
+           (not (or (funcall run 124 "5:4: error: Type mismatch") (funcall run 0 "5:4: error: Type mismatch")
+                    (funcall run 1 "1:0: error: unknown module prefix 'A'") (funcall run 1 "5:4: error: (kernel) excessive memory consumption detected")
+                    (funcall run 1 "5:4: error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached")
+                    (funcall run 1 "5:4: error: unexpected token 'end'; expected term"))))))
 )

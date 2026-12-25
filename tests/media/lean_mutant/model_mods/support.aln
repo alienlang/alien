@@ -1,11 +1,11 @@
 ;;; tests/media/lean_mutant/model_mods/support.aln -- Ordered list helpers, proof paths and command diagnostics.
 
 (module lean_mutant.model_mods.support
-  (export each keep-if join-path lean-dir ext-rel proof-rel out-of control-case all-cases first-text brief
+  (export each keep-if join-path lean-dir ext-rel proof-rel out-of control-case all-cases fueled? first-text brief
           dirty?)
   (import str :as s)
   (import lean_mutant.model_mods.records :only (JobResult Case Suite Suite-dir Suite-ext-mod Suite-proof-mod
-          Suite-control Suite-cases Control-edit))
+          Suite-control Suite-cases Suite-fuel Control-edit))
 
   ;; ---- Pure helpers ----
 
@@ -24,7 +24,10 @@
   (def proof-rel ((su Suite)) -> str (cat (lean-dir su) "/" (Suite-proof-mod su) ".lean"))
   (def out-of ((r JobResult)) -> str (cat (at r 2) "\n" (at r 3)))
   (def control-case ((su Suite)) -> Case (Control-edit (Suite-control su)))
-  (def all-cases ((su Suite)) -> (list Case) (append (Suite-cases su) (list (control-case su))))
+  (def all-cases ((su Suite)) -> (list Case) (append (Suite-cases su) (cons (control-case su) (Suite-fuel su))))
+
+  ;; True iff extraction text has recursion with fuel.
+  (def fueled? ((ext str)) -> bool (s/contains ext "\n  match fuel with\n"))
 
   ;; First nonempty diagnostic, or "".
   (def first-text ((xs (list str))) -> str
