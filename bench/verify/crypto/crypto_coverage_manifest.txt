@@ -1,16 +1,16 @@
 # Reviewed Crypto Coverage Denominator Manifest
-# Reconciles 100% of registered bench/verify/crypto extracted roots (189 across 12 modules)
-# and 100% of production (export ...) symbols across all 21 source files behind those 12 modules.
+# Reconciles 100% of registered bench/verify/crypto extracted roots (193 across 14 modules)
+# and 100% of production (export ...) symbols across all 22 source files behind those 14 modules.
 # Formats:
 #   root-group|<Mod>|<class>|<ref>|<reason>|<root1>[,<root2>...]
 #     Note: for `probed` roots, `<ref>` may list comma-separated probe IDs (`base` or `base__tag`)
-#     when one extracted root is exercised by multiple claim-specific live mutants (27 probed roots
-#     yield 30 direct-root probes + 2 sliced-helper probes = 32 total live mutants).
+#     when one extracted root is exercised by multiple claim-specific live mutants (31 probed roots
+#     yield 42 direct-root probes + 2 sliced-helper probes = 44 total live mutants).
 #   helper|<Mod>|<file>|<helper>|<class>|<ref>|<reason>
 #   export-group|<file>|<class>|<ref>|<reason>|<sym1>[,<sym2>...]
 # Classes: probed | extracted-root-pending | out-of-scope-non-extracted
 
-# --- Registered Extracted Roots (189 total: 27 probed, 162 extracted-root-pending) ---
+# --- Registered Extracted Roots (193 total: 31 probed, 162 extracted-root-pending) ---
 root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-add
 root-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask
 root-group|Scalar25519Extracted|probed|cond-add-l|wave-a-live-semantic-mutant|cond-add-l
@@ -70,12 +70,16 @@ root-group|SlhDsaExtracted|probed|pack4-nib|slhdsa-live-semantic-mutant|pack4-ni
 root-group|SlhDsaExtracted|probed|pack-chain4-sched|slhdsa-live-semantic-mutant|pack-chain4-sched
 root-group|SlhDsaExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-root-pending-follow-on-mutant|adrs-wots-pk,adrs-tree,adrs-fors-tree,adrs-fors-roots,adrs-wots-prf,adrs-fors-prf
 root-group|SlhDsaExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-root-pending-follow-on-mutant|slhdsa-max-hash-msg-bytes,slhdsa-max-mprime-bytes
+root-group|Asn1DerExtracted|probed|between?|wave-b-live-semantic-mutant|between?
+root-group|Asn1DerExtracted|probed|integer-ok?,integer-ok?__empty,integer-ok?__iff,integer-ok?__negext,integer-ok?__signext|wave-b-live-semantic-mutant|integer-ok?
+root-group|Asn1DerExtracted|probed|bit-string-ok?,bit-string-ok?__padbits,bit-string-ok?__empty|wave-b-live-semantic-mutant|bit-string-ok?
+root-group|QuicKeyUpdateExtracted|probed|sku-can-initiate-phase-ok,sku-can-initiate-phase-ok__ack,sku-can-initiate-phase-ok__floor|wave-b-live-semantic-mutant|sku-can-initiate-phase-ok
 
 # --- Sliced Helper Probes (2 probes targeting private/exported sliced helpers) ---
 helper|P256Extracted|lib/crypto_p256.aln|borrow52|probed|borrow52|wave-a-sliced-borrow-helper-under-p256-extracted
 helper|TlsQuicKeyScheduleExtracted|lib/acr_quic_wire.aln|ranges-has|probed|ranges-has|wave-a-sliced-interval-helper-under-tls-quic-extracted
 
-# --- Production (export ...) Inventory Across All 21 Source Files ---
+# --- Production (export ...) Inventory Across All 22 Source Files ---
 export-group|lib/acr_quic_crypto.aln|extracted-root-pending|TlsQuicKeyScheduleExtracted:tests/crypto/run_verify_crypto.aln|wave-a-exported-root-pending-follow-on-mutant|quic-key-len,quic-aead-conf-limit,quic-aead-integ-limit,quic-suite-for-key
 export-group|lib/acr_quic_crypto.aln|extracted-root-pending|TlsQuicKeyScheduleExtracted:tests/crypto/run_verify_crypto.aln|wave-a-exported-root-pending-follow-on-mutant|quic-secret-len-ok
 export-group|lib/acr_quic_crypto.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-key-schedule-runtime-io-outside-pure-guard-slice|cipher-aes-128-gcm,cipher-aes-256-gcm,cipher-chacha20-poly1305,group-x25519
@@ -413,3 +417,7 @@ export-group|lib/crypto_slhdsa_internal.aln|extracted-root-pending|SlhDsaExtract
 export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slh-extract-sk-parts,slh-extract-pk-parts,slhdsa-prf-msg,slhdsa-fors-sign,slhdsa-xmss-sign-layer
 export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slhdsa-xmss-node,slh-keygen-internal,slh-sign-internal,slh-verify-internal,slh-sign-core-expanded
 export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slh-verify-core-expanded,slh-hash-sign-internal-allow-weak,slh-hash-verify-internal-allow-weak
+export-group|lib/asn1.aln|out-of-scope-non-extracted|tests/asn1_test.aln|asn1-der-tree-pem-x509-api-outside-pure-validator-slice|asn1-opts,asn1opts-p,asn1opts-max-bytes,asn1opts-max-depth,asn1opts-max-nodes,asn1opts-with-max-bytes,asn1opts-with-max-depth,asn1opts-with-max-nodes,asn1opts-with-set-order
+export-group|lib/asn1.aln|out-of-scope-non-extracted|tests/asn1_test.aln|asn1-der-tree-pem-x509-api-outside-pure-validator-slice|asn1-node-p,asn1-class,asn1-tag,asn1-content,asn1-children,asn1-primitive,asn1-constructed,der-decode,der-decode-opts,der-encode,der-encode-opts,der-integer,der-integer-value,der-oid,der-oid-value
+export-group|lib/asn1.aln|out-of-scope-non-extracted|tests/asn1_test.aln|asn1-der-tree-pem-x509-api-outside-pure-validator-slice|oid-encode,oid-decode,pem-decode,pem-decode-all,pem-encode,pem-label,pem-bytes,x509-parse,x509-parse-pem,spki-parse,spki-alg-oid,spki-key-bytes
+export-group|lib/asn1.aln|out-of-scope-non-extracted|tests/stdlib/net/x509_regress_test.aln|asn1-x509-inspectors-outside-pure-validator-slice|x509-version,x509-serial-hex,x509-sig-alg-oid,x509-issuer,x509-subject,x509-not-before,x509-not-after,x509-spki-alg-oid,x509-spki-key-bytes,x509-basic-constraints,basic-constraints-ca?,basic-constraints-path-len,x509-key-usage,x509-ext-key-usage,x509-san-dns,x509-san-ips,x509-san-uris

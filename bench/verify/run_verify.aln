@@ -3685,6 +3685,16 @@
                            (list "slhdsa-max-msg-bytes" "slhdsa-max-hash-msg-bytes"))
                      (list "lib/crypto_slhdsa_internal.aln" "crypto_slhdsa_internal"
                            (list "slhdsa-max-mprime-bytes" "pack4" "pack4-nib" "pack-chain4-sched")))))
+    (vec "Asn1DerExtracted" 'extracted-typed "bench/verify/crypto/Asn1DerExtracted.lean"
+         "lib/asn1.aln" "between?,integer-ok?,bit-string-ok?"
+         (cons 'parsed
+               (list (list "lib/asn1.aln" "asn1"
+                           (list "between?" "integer-ok?" "bit-string-ok?")))))
+    (vec "QuicKeyUpdateExtracted" 'extracted-typed "bench/verify/crypto/QuicKeyUpdateExtracted.lean"
+         "lib/acr_quic_tx.aln" "sku-can-initiate-phase-ok"
+         (cons 'parsed
+               (list (list "lib/acr_quic_tx.aln" "acr_quic_tx"
+                           (list "sku-can-initiate-phase-ok")))))
     (rv-db-extraction)
     (rv-db-typed-extraction)
     (rv-db-mobile-extraction)

@@ -273,7 +273,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - **TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM (`11/11` wins):** **1.05x-2.32x** faster (`2,876 MB/s` QUIC 1-RTT 1200B `1.12x`, `8,288 MB/s` QUIC 1-RTT 16KiB `1.11x`, `7,315 MB/s` Noise AESGCM `1.05x`, `2,086 ops/s` PQ mTLS `1.81x`; steady-state setup outside timing on both arms, handshake rows pair Alien's production SansIO client against a minimal bench responder vs OpenSSL full `libssl`).
   - **Protocol suite ([`bench/crypto_proto`](../bench/crypto_proto/), `6/6` wins):** **1.10x-10.70x** faster than C across 4 distinct quiet cores.
   - Faster than Go 1.27.3 on **14/15** Go-supported workloads (**1.18x-5.01x**) and at SHA-NI hardware-floor parity on SHA-256 (**1,449** vs `1,448 MB/s`, `1.00x`).
-  - Verified against 89,245+ OpenSSL / reference-oracle differential checks, **33** Lean 4.36.0 proof files (**1,798** public theorems, including **1,402** in `bench/verify/crypto/`, with `0 sorry` (zero skipped proof steps inside Lean)), and **7/7** live OpenSSL 3.5.9 `libssl` interop cases; built-in cryptography is not externally audited or FIPS 140-3 validated.
+  - Verified against 89,245+ OpenSSL / reference-oracle differential checks, **35** Lean 4.36.0 proof files (**1,652** public theorems, including **1,256** in `bench/verify/crypto/`, with `0 sorry` (zero skipped proof steps inside Lean)), and **7/7** live OpenSSL 3.5.9 `libssl` interop cases; built-in cryptography is not externally audited or FIPS 140-3 validated.
 
 ---
 

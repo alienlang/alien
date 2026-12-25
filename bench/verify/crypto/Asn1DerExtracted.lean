@@ -1,0 +1,53 @@
+-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)
+import AlienPrelude
+import AlienTypedPrelude
+
+namespace Asn1DerExtracted
+
+set_option linter.unusedVariables false
+set_option linter.unusedSectionVars false
+set_option linter.unusedSimpArgs false
+
+open AlienPrelude
+variable [AValModel]
+
+/-- Alien type: (n : Int) -> (lo : Int) -> (hi : Int) -> Bool -/
+def between_p (__xal_var_n : AVal) (__xal_var_lo : AVal) (__xal_var_hi : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (aGuard (aIn61 __xal_var_lo) (aGuard (aIn61 __xal_var_hi) (if aTruth (aFxGe __xal_var_n __xal_var_lo) then (aFxLe __xal_var_n __xal_var_hi) else AVal.nil))))
+
+@[simp] def between_p_typed (__xal_var_n : Int) (__xal_var_lo : Int) (__xal_var_hi : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_n) >= (aFxWrap __xal_var_lo))) && (decide ((aFxWrap __xal_var_n) <= (aFxWrap __xal_var_hi))))
+
+/-- Alien type: (s : List UInt8) -> (i : Int) -> (end_v : Int) -> Bool -/
+def integer_ok_p (__xal_var_s : AVal) (__xal_var_i : AVal) (__xal_var_end : AVal) : AVal :=
+  (aGuardTy (aIsStr __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_end) (if aTruth (aFxLt __xal_var_i __xal_var_end) then (let __xal_or := (aFxEq (aFxAdd __xal_var_i (AVal.int 1)) __xal_var_end); if aTruth __xal_or then __xal_or else ((fun __xal_var_a __xal_var_b => (aNot (let __xal_or := (if aTruth (aFxEq __xal_var_a (AVal.int 0)) then (aFxLt __xal_var_b (AVal.int 128)) else AVal.nil); if aTruth __xal_or then __xal_or else (if aTruth (aFxEq __xal_var_a (AVal.int 255)) then (aFxGe __xal_var_b (AVal.int 128)) else AVal.nil)))) (aCharCodeAt __xal_var_s __xal_var_i) (aCharCodeAt __xal_var_s (aFxAdd __xal_var_i (AVal.int 1))))) else AVal.nil))))
+
+/-- Alien type: (s : List UInt8) -> (i : Int) -> (end_v : Int) -> Bool -/
+def bit_string_ok_p (__xal_var_s : AVal) (__xal_var_i : AVal) (__xal_var_end : AVal) : AVal :=
+  (aGuardTy (aIsStr __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_end) (if aTruth (aFxLt __xal_var_i __xal_var_end) then (let __xal_var_n := (aCharCodeAt __xal_var_s __xal_var_i); (if aTruth (aFxLe __xal_var_n (AVal.int 7)) then (let __xal_or := (aFxEq __xal_var_n (AVal.int 0)); if aTruth __xal_or then __xal_or else (if aTruth (aFxLt (aFxAdd __xal_var_i (AVal.int 1)) __xal_var_end) then (aFxEq (AVal.int 0) (aFxAnd (aCharCodeAt __xal_var_s (aFxSub __xal_var_end (AVal.int 1))) (aFxSub (aFxShl (AVal.int 1) __xal_var_n) (AVal.int 1)))) else AVal.nil)) else AVal.nil)) else AVal.nil))))
+
+namespace AlienNative
+
+def between_p (__xal_var_n : _root_.Int64) (__xal_var_lo : _root_.Int64) (__xal_var_hi : _root_.Int64) : _root_.Bool :=
+  (((_root_.AlienTypedPrelude.aFx61Ge (__xal_var_n) (__xal_var_lo))) && ((_root_.AlienTypedPrelude.aFx61Le (__xal_var_n) (__xal_var_hi))))
+
+theorem between_p_aval_bridge (__xal_var_n : _root_.Int64) (__xal_var_lo : _root_.Int64) (__xal_var_hi : _root_.Int64) (_hfx0 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_n) (_hfx1 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_lo) (_hfx2 : _root_.AlienTypedPrelude.alienInFix61I64 __xal_var_hi) :
+    _root_.Asn1DerExtracted.between_p (_root_.AlienTypedPrelude.aOfI64 __xal_var_n) (_root_.AlienTypedPrelude.aOfI64 __xal_var_lo) (_root_.AlienTypedPrelude.aOfI64 __xal_var_hi) = _root_.AlienTypedPrelude.aOfBool (between_p __xal_var_n __xal_var_lo __xal_var_hi) := by
+  all_goals simp only [_root_.Asn1DerExtracted.between_p, between_p, _hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aIn61_aOfI64, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aOfBool_or_let, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aOfI64_ofInt_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aNot_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aFxAdd_aOfI64, _root_.AlienTypedPrelude.aFxSub_aOfI64, _root_.AlienTypedPrelude.aFxMul_aOfI64, _root_.AlienTypedPrelude.aFxAnd_aOfI64, _root_.AlienTypedPrelude.aFxOr_aOfI64, _root_.AlienTypedPrelude.aFxXor_aOfI64, _root_.AlienTypedPrelude.aFxShl_aOfI64, _root_.AlienTypedPrelude.aFxShr_aOfI64, _root_.AlienTypedPrelude.aFxShlLit_aOfI64, _root_.AlienTypedPrelude.aFxShrLit_aOfI64, _root_.AlienTypedPrelude.aFxEq_aOfI64, _root_.AlienTypedPrelude.aFxLt_aOfI64, _root_.AlienTypedPrelude.aFxLe_aOfI64, _root_.AlienTypedPrelude.aFxGt_aOfI64, _root_.AlienTypedPrelude.aFxGe_aOfI64, _root_.AlienTypedPrelude.aFx61Shl, _root_.AlienTypedPrelude.aFx61Shr, _root_.AlienTypedPrelude.aFx61ShlLit, _root_.AlienTypedPrelude.aFx61ShrLit, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aGuard, _root_.AlienPrelude.aNot, _root_.ite_true, _root_.ite_false]
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+  all_goals repeat (first | rfl | omega | (split <;> simp_all [_hfx0, _hfx1, _hfx2, _root_.AlienTypedPrelude.aRet61_aOfI64, _root_.AlienTypedPrelude.aRet61_ite, _root_.AlienTypedPrelude.aTruth_aOfBool, _root_.AlienTypedPrelude.aBool_and_aval, _root_.AlienTypedPrelude.aBool_or_aval, _root_.AlienTypedPrelude.aOfBool_and_ite, _root_.AlienTypedPrelude.aOfBool_or_ite, _root_.AlienTypedPrelude.aFx61OfInt_inFix61, _root_.AlienTypedPrelude.aFx61Add_inFix61, _root_.AlienTypedPrelude.aFx61Sub_inFix61, _root_.AlienTypedPrelude.aFx61Mul_inFix61, _root_.AlienTypedPrelude.aFx61And_inFix61, _root_.AlienTypedPrelude.aFx61Or_inFix61, _root_.AlienTypedPrelude.aFx61Xor_inFix61, _root_.AlienTypedPrelude.aFx61Shl_inFix61, _root_.AlienTypedPrelude.aFx61Shr_inFix61, _root_.AlienTypedPrelude.aFx61ShlLit_inFix61, _root_.AlienTypedPrelude.aFx61ShrLit_inFix61, _root_.AlienPrelude.aTruth_aBool]))
+
+def integer_ok_p (__xal_var_s : (_root_.Array _root_.UInt8)) (__xal_var_i : _root_.Int64) (__xal_var_end : _root_.Int64) : _root_.Bool :=
+  (((_root_.AlienTypedPrelude.aFx61Lt (__xal_var_i) (__xal_var_end))) && ((((_root_.AlienTypedPrelude.aFx61Eq ((_root_.AlienTypedPrelude.aFx61Add (__xal_var_i) ((_root_.Int64.ofInt ((1 : _root_.Int)))))) (__xal_var_end))) || (((fun __xal_var_a __xal_var_b => (!(((((_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_a).toNat)))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) && ((_root_.AlienTypedPrelude.aFx61Lt ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_b).toNat)))) ((_root_.Int64.ofInt ((128 : _root_.Int)))))))) || ((((_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_a).toNat)))) ((_root_.Int64.ofInt ((255 : _root_.Int)))))) && ((_root_.AlienTypedPrelude.aFx61Ge ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_b).toNat)))) ((_root_.Int64.ofInt ((128 : _root_.Int))))))))))) ((_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) ((__xal_var_i).toInt))) ((_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) (((_root_.AlienTypedPrelude.aFx61Add (__xal_var_i) ((_root_.Int64.ofInt ((1 : _root_.Int)))))).toInt))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: integer_ok_p outside total auto-bridge fragment]
+
+def bit_string_ok_p (__xal_var_s : (_root_.Array _root_.UInt8)) (__xal_var_i : _root_.Int64) (__xal_var_end : _root_.Int64) : _root_.Bool :=
+  (((_root_.AlienTypedPrelude.aFx61Lt (__xal_var_i) (__xal_var_end))) && (let __xal_var_n := (_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) ((__xal_var_i).toInt)); (((_root_.AlienTypedPrelude.aFx61Le ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_n).toNat)))) ((_root_.Int64.ofInt ((7 : _root_.Int)))))) && ((((_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_n).toNat)))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) || ((((_root_.AlienTypedPrelude.aFx61Lt ((_root_.AlienTypedPrelude.aFx61Add (__xal_var_i) ((_root_.Int64.ofInt ((1 : _root_.Int)))))) (__xal_var_end))) && ((_root_.AlienTypedPrelude.aFx61Eq ((_root_.Int64.ofInt ((0 : _root_.Int)))) ((_root_.AlienTypedPrelude.aFx61And ((_root_.Int64.ofInt ((_root_.Int.ofNat ((_root_.AlienTypedPrelude.aStrByteAtI (__xal_var_s) (((_root_.AlienTypedPrelude.aFx61Sub (__xal_var_end) ((_root_.Int64.ofInt ((1 : _root_.Int)))))).toInt))).toNat)))) ((_root_.AlienTypedPrelude.aFx61Sub ((_root_.AlienTypedPrelude.aFx61Shl ((_root_.Int64.ofInt ((1 : _root_.Int)))) ((_root_.Int64.ofInt ((_root_.Int.ofNat (__xal_var_n).toNat)))))) ((_root_.Int64.ofInt ((1 : _root_.Int)))))))))))))))))
+
+-- [unbridged: manual conditional AVal bridge required; reason: bit_string_ok_p outside total auto-bridge fragment]
+
+end AlienNative
+
+end Asn1DerExtracted

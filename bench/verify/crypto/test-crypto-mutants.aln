@@ -45,9 +45,8 @@
 (def- (mapcar a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
   (if (null xs) nil (cons (funcall f (car xs)) (mapcar f (cdr xs)))))
 
-;; One admitted input per decision. Each clause is frozen across clean, mutant and replay, including both
-;; bounds on a TLS record, both QUIC replay paths, and the carry out of a full low nonce word.
-(def- probes () -> (list Probe)
+;; Symmetric-cipher and Curve25519 field live semantic probes.
+(def- probes-symmetric () -> (list Probe)
   (list
     (make-Probe "rcon-next" "AesCtExtracted" "crypto_aes_ct" "(fxand 27 (fx- 0 (fxshr a 7)))"
       "(fxand 26 (fx- 0 (fxshr a 7)))" "rcon_next_xt" "" "crypto_aes_ct_rcon_next_typed 128 = 27"
@@ -67,7 +66,11 @@
            "crypto_field25519_fp_add (f 0) (f 1) = f 1")
       (cat "exact (fp_add_extracted (Field25519Proofs.Field51.mk 0 0 0 0 0) (Field25519Proofs.Field51.mk 0 0 0 0 1) "
            "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) "
-           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1"))
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1"))))
+
+;; Lattice PQC (ML-DSA and ML-KEM) live semantic probes.
+(def- probes-pqc () -> (list Probe)
+  (list
     (make-Probe "reject-combine" "MlDsaNttExtracted" "crypto_mldsa_ntt" "(fx- omega w)" "(fx- omega (fx+ w 1))"
       "reject_combine_typed_accept_iff" "reject_combine_typed_spec" "reject_combine_typed 0 0 0 80 80 = 0"
       (cat "exact (reject_combine_typed_accept_iff 0 0 0 80 80 (Or.inl rfl) (Or.inl rfl) (Or.inl rfl) "
@@ -118,7 +121,11 @@
     (make-Probe "compress-d" "MlKemNttExtracted" "crypto_mlkem_ntt"
       "\n    (fxand (fxshr (fx* (fx+ (fxshl x d) 1664)" "\n    (fxand (fxshr (fx* (fx+ (fxshl x d) 1665)"
       "compress_d_eq" "" "crypto_mlkem_ntt_compress_d_typed 832 1 = 0"
-      "exact (compress_d_eq 832 1 (by decide)).trans (by decide)")
+      "exact (compress_d_eq 832 1 (by decide)).trans (by decide)")))
+
+;; Noise, ECC/MAC, and TLS/QUIC protocol live semantic probes.
+(def- probes-tls-quic () -> (list Probe)
+  (list
     (make-Probe "inc-nonce-pair" "NoiseExtracted" "noise" "(cons (fx+ hi 1) 0)" "(cons hi 0)"
       "aval_inc_nonce_pair_exact_succ" "" "inc_nonce_pair (.int 0) (.int 4294967295) = AVal.pair (.int 1) (.int 0)"
       (cat "have h := aval_inc_nonce_pair_exact_succ 0 4294967295 (And.intro (by omega) (by omega)) "
@@ -155,13 +162,38 @@
       "quic_replay_window_iff" "range_scan" "pn_window_dup 2 (.pair (.pair (.int 7) (.int 5)) .nil) (.int 0) (.int 7) = aTrue"
       (cat "exact (quic_replay_window_iff [(7, 5)] 0 7 2 (by decide) (by decide) (by decide) "
            "(by simp; decide)).mpr (Or.inr (Exists.intro (7, 5) (by simp)))"))
+    (make-Probe "sku-can-initiate-phase-ok" "QuicKeyUpdateExtracted" "acr_quic_tx"
+      "(fx= tx-phase rx-phase)" "(fx= tx-phase tx-phase)"
+      "quic_sku_phase_flip_blocks_reinit" "quic_sku_can_initiate_phase_ok_iff"
+      "sku_can_initiate_phase_ok_typed 1 0 0 0 = false"
+      (cat "exact quic_sku_phase_flip_blocks_reinit 0 0 0 (Or.inl rfl) "
+           "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide))"))
+    (make-Probe "sku-can-initiate-phase-ok__ack" "QuicKeyUpdateExtracted" "acr_quic_tx"
+      "(fx>= largest-acked first-tx-pn)" "(fx>= first-tx-pn first-tx-pn)"
+      "quic_sku_no_advance_before_ack" "quic_sku_can_initiate_phase_ok_iff"
+      "sku_can_initiate_phase_ok_typed 0 0 5 4 = false"
+      (cat "exact quic_sku_no_advance_before_ack 0 0 5 4 "
+           "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide)) "
+           "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide)) (Or.inl (by decide))"))
+    (make-Probe "sku-can-initiate-phase-ok__floor" "QuicKeyUpdateExtracted" "acr_quic_tx"
+      "(fx>= first-tx-pn 0)" "(fx>= first-tx-pn -1)"
+      "quic_sku_can_initiate_aval_iff" ""
+      "Not (sku_can_initiate_phase_ok (.int 0) (.int 0) (.int (-1)) (.int (-1)) = aTrue)"
+      (cat "intro h; have hiff := (quic_sku_can_initiate_aval_iff 0 0 (-1) (-1) "
+           "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide)) "
+           "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide))).mp h; "
+           "exact (by decide : Not (0 <= (-1 : Int))) hiff.2.1"))
     (make-Probe "sansio-record-len-ok-p" "TlsSansIoExtracted" "acr_tls_sansio_core"
       "(fx<= rlen 16645) (fx= (fx+ 5 wlen) rlen) (fx<= wlen (MAX-CIPHERTEXT))"
       "(fx<= rlen 16646) (fx= (fx+ 5 wlen) rlen) (fx<= wlen (fx+ 1 (MAX-CIPHERTEXT)))"
       "record_len_ok_iff_exact_bounds" "" "sansio_record_len_ok_p_typed 16646 16641 = false"
       (cat "have h := (record_len_ok_iff_exact_bounds 16646 16641 (by omega) (by omega)).mp; "
            "cases hv : sansio_record_len_ok_p_typed 16646 16641 with | false => rfl "
-           "| true => exfalso; have hle := (h hv).2.1; omega"))
+           "| true => exfalso; have hle := (h hv).2.1; omega"))))
+
+;; FIPS 205 SLH-DSA live semantic probes.
+(def- probes-slhdsa () -> (list Probe)
+  (list
     (make-Probe "adrs-wots-hash" "SlhDsaExtracted" "crypto_slhdsa_hash"
       "(def ADRS-WOTS-HASH () -> i64 0)" "(def ADRS-WOTS-HASH () -> i64 1)"
       "adrs_tags_exact_and_distinct" ""
@@ -232,6 +264,75 @@
       "pack_chain4_sched_exact_injective_bridge" ""
       "pack_chain4_sched (.int 0) (.int 1) (.int 0) (.int 0) = AVal.int 268435456"
       "exact (pack_chain4_sched_exact_injective_bridge 0 1 0 0 0 1 0 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).1.trans (by decide)")))
+
+;; General ASN.1/DER primitive validator live semantic probes (binding every public semantic theorem).
+(def- probes-asn1 () -> (list Probe)
+  (list
+    (make-Probe "between?" "Asn1DerExtracted" "asn1"
+      "(and (fx>= n lo) (fx<= n hi))" "(and (fx>= n lo) (fx< n hi))"
+      "asn1_between_p_iff" "" "between_p_typed 7 0 7 = true"
+      (cat "exact (asn1_between_p_iff 7 0 7 "
+           "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide)) "
+           "(And.intro (by decide) (by decide))).mpr (And.intro (by decide) (by decide))"))
+    (make-Probe "integer-ok?" "Asn1DerExtracted" "asn1"
+      "(and (fx= a 0) (fx< b 128))" "(and (fx= a 0) (fx< b 0))"
+      "asn1_integer_ok_p_rejects_redundant_zero" "integer_ok_p_eval"
+      "integer_ok_p (AVal.str [0, 1]) (.int 0) (.int 2) = AVal.nil"
+      "exact asn1_integer_ok_p_rejects_redundant_zero [0, 1] 0 2 (by decide) (by decide) (by decide) (by decide) rfl (by decide)")
+    (make-Probe "integer-ok?__empty" "Asn1DerExtracted" "asn1"
+      "(and (fx< i end)\n         (or (fx= (fx+ i 1) end)"
+      "(and (fx<= i end)\n         (or (fx= (fx+ i 1) end)"
+      "asn1_integer_ok_p_rejects_empty" "integer_ok_p_eval"
+      "integer_ok_p (AVal.str [1, 1]) (.int 0) (.int 0) = AVal.nil"
+      "exact asn1_integer_ok_p_rejects_empty [1, 1] 0 (by decide) (by decide) (by decide)")
+    (make-Probe "integer-ok?__iff" "Asn1DerExtracted" "asn1"
+      "(or (fx= (fx+ i 1) end)" "(or (fx= (fx+ i 2) end)"
+      "asn1_integer_ok_p_iff" "integer_ok_p_eval"
+      "integer_ok_p (AVal.str [0, 0]) (.int 0) (.int 1) = aTrue"
+      "exact (asn1_integer_ok_p_iff [0, 0] 0 1 (by decide) (by decide) (by decide) (by decide)).mpr (And.intro (by decide) (Or.inl rfl))")
+    (make-Probe "integer-ok?__negext" "Asn1DerExtracted" "asn1"
+      "(and (fx= a 255) (fx>= b 128))" "(and (fx= a 254) (fx>= b 128))"
+      "asn1_integer_ok_p_rejects_redundant_sign_ext" "integer_ok_p_eval"
+      "integer_ok_p (AVal.str [255, 128]) (.int 0) (.int 2) = AVal.nil"
+      "exact asn1_integer_ok_p_rejects_redundant_sign_ext [255, 128] 0 2 (by decide) (by decide) (by decide) (by decide) rfl (by decide)")
+    (make-Probe "integer-ok?__signext" "Asn1DerExtracted" "asn1"
+      "(and (fx= a 255) (fx>= b 128))" "(and (fx= a 255) (fx>= b 256))"
+      "asn1_integer_ok_p_canonical_unique" "integer_ok_p_eval"
+      "Not (integer_ok_p (AVal.str [255, 128]) (.int 0) (.int 2) = aTrue /\\ integer_ok_p (AVal.str [128]) (.int 0) (.int 1) = aTrue)"
+      (cat "intro h; have heq := asn1_integer_ok_p_canonical_unique [255, 128] [128] 0 2 0 1 "
+           "(by decide) (by decide) (by decide) (by decide) (by decide) (by decide) h.1 h.2 (by decide); "
+           "exact (by decide : Not (sliceBytes [255, 128] 0 2 = sliceBytes [128] 0 1)) heq"))
+    (make-Probe "bit-string-ok?" "Asn1DerExtracted" "asn1"
+      "(and (fx<= n 7)" "(and (fx<= n 8)"
+      "asn1_bit_string_ok_p_iff" "bit_string_ok_p_eval"
+      "Not (bit_string_ok_p (AVal.str [8, 0]) (.int 0) (.int 2) = aTrue)"
+      (cat "intro h; cases (asn1_bit_string_ok_p_iff [8, 0] 0 2 "
+           "(by decide) (by decide) (by decide) (by decide)).mp h with "
+           "| intro _ hr => exact (by decide : Not (8 <= 7)) hr.2.1"))
+    (make-Probe "bit-string-ok?__padbits" "Asn1DerExtracted" "asn1"
+      "(fx- (fxshl 1 n) 1)" "(fx- (fxshl 1 n) 2)"
+      "asn1_bit_string_ok_p_iff" "bit_string_ok_p_eval"
+      "Not (bit_string_ok_p (AVal.str [1, 1]) (.int 0) (.int 2) = aTrue)"
+      (cat "intro h; cases (asn1_bit_string_ok_p_iff [1, 1] 0 2 "
+           "(by decide) (by decide) (by decide) (by decide)).mp h with "
+           "| intro _ hr => cases hr.2.2 with "
+           "| inl h0 => exact (by decide : Not (([1, 1] : List UInt8)[0]!.toNat = 0)) h0 "
+           "| inr hp => cases hp.2 with | intro _ hz => exact (by decide : Not ((1 &&& ((1 <<< 1) - 1)) = 0)) hz"))
+    (make-Probe "bit-string-ok?__empty" "Asn1DerExtracted" "asn1"
+      "(and (fx< i end)\n         (let ((n (byte s i)))" "(and (fx<= i end)\n         (let ((n (byte s i)))"
+      "asn1_bit_string_ok_p_iff" "bit_string_ok_p_eval"
+      "Not (bit_string_ok_p (AVal.str [0]) (.int 0) (.int 0) = aTrue)"
+      (cat "intro h; cases (asn1_bit_string_ok_p_iff [0] 0 0 "
+           "(by decide) (by decide) (by decide) (by decide)).mp h with "
+           "| intro _ hr => exact (by decide : Not ((0 : Int) < 0)) hr.1"))))
+
+;; One admitted input per decision. Each clause is frozen across clean, mutant and replay, including both
+;; bounds on a TLS record, both QUIC replay paths, and the carry out of a full low nonce word.
+(def- probes () -> (list Probe)
+  (append (probes-symmetric)
+    (append (probes-pqc)
+      (append (probes-tls-quic)
+        (append (probes-slhdsa) (probes-asn1))))))
 
 ;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
 (def- control () -> Probe
@@ -949,10 +1050,63 @@
 (def- modules ((ps (list Probe))) -> (values (list str) (map str bool))
   (modules-go ps (map) nil))
 
+;; True when byte b is an ASCII Lean identifier stem character ([A-Za-z0-9_]).
+(def- lean-stem-byte? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+;; True when every byte of s from index i on is an ASCII [A-Za-z0-9_] character.
+(def- valid-lean-stem-loop? ((s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (lean-stem-byte? (byte s i)) (valid-lean-stem-loop? s (fx+ i 1)))))
+
+;; True when s is a non-empty ASCII [A-Za-z0-9_]+ Lean filename stem.
+(def- valid-lean-stem? ((s str)) -> bool
+  (and (fx> (len s) 0) (valid-lean-stem-loop? s 0)))
+
+;; Map an Alien probe ID (`-` and `?` allowed) to a raw Lean filename stem.
+(def- raw-lean-id ((id str)) -> str
+  (s/replace-all (s/replace-all id "-" "_") "?" "_p"))
+
+;; Map an Alien probe ID to a validated ASCII [A-Za-z0-9_]+ Lean filename stem, failing closed on bad characters.
+(def- safe-lean-id ((id str)) -> str !try
+  (let* ((stem (raw-lean-id id))
+         (_ (require-ok (valid-lean-stem? stem) (cat "invalid Lean stem for probe id '" id "' -> '" stem "'"))))
+    stem))
+
+;; Validate every probe ID maps injectively to a valid ASCII [A-Za-z0-9_]+ Lean identifier stem (no collisions).
+(def- validate-probe-stems ((ids (list str)) (seen (map str str))) -> (values bool str)
+  (if (null ids)
+    (values t "")
+    (let* ((id (car ids)) (stem (raw-lean-id id)))
+      (cond
+        ((not (valid-lean-stem? stem))
+         (values nil (cat "invalid Lean stem for probe id '" id "' -> '" stem "'")))
+        ((has seen stem)
+         (values nil (cat "colliding Lean stem '" stem "' for probe ids '" (get seen stem) "' and '" id "'")))
+        (t (validate-probe-stems (cdr ids) (put seen stem id)))))))
+
+;; Regression control: verify safe-lean-id validates all live probe IDs injectively and rejects colliding pairs
+;; (e.g. `integer-ok?` vs `integer_ok_p`) as well as unsupported punctuation (`bad/id`, `bad.id`, empty).
+(def- safe-lean-id-control ((ps (list Probe))) -> bool !try
+  (bind ((ok0 bool) (err0 str)) (validate-probe-stems (mapcar probe-id ps) (map))
+    (let ((_ (require-ok ok0 (cat "live probe stem validation: " err0))))
+      (bind ((ok1 bool) (err1 str)) (validate-probe-stems (list "integer-ok?" "integer_ok_p") (map))
+        (let ((_ (require-ok (and (not ok1) (s/contains err1 "colliding Lean stem"))
+                   (cat "safe-lean-id collision control failed: " err1))))
+          (bind ((ok2 bool) (err2 str)) (validate-probe-stems (list "bad/id") (map))
+            (let ((_ (require-ok (and (not ok2) (s/contains err2 "invalid Lean stem"))
+                       (cat "safe-lean-id slash control failed: " err2))))
+              (bind ((ok3 bool) (err3 str)) (validate-probe-stems (list "bad.id") (map))
+                (let ((_ (require-ok (and (not ok3) (s/contains err3 "invalid Lean stem"))
+                           (cat "safe-lean-id dot control failed: " err3))))
+                  (bind ((ok4 bool) (err4 str)) (validate-probe-stems (list "") (map))
+                    (require-ok (and (not ok4) (s/contains err4 "invalid Lean stem"))
+                      (cat "safe-lean-id empty control failed: " err4))))))))))))
+
 ;; A fresh snapshot must include exactly the reviewed set of output modules.
 (def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str)) (probe-count i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
-         (_ (require-ok (and (fx= (len mods) 12) (fx= probe-count 32)) "incomplete probe inventory"))
+         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 44)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
          (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
          (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
@@ -960,10 +1114,12 @@
 
 ;; Check identical frozen clauses before mutation and after restoring the clean sources.
 (def- observations ((dir str) (base str) (lean LeanRun) (ps (list Probe)) (mut bool)) -> bool (!io !fs !exec !actors !try)
-  (check-jobs lean (mapcar (lambda ((p Probe))
-                        (let* ((id (probe-id p)) (wd (if mut (cat dir "/" id) base)) (name (cat "Witness_" (s/replace-all id "-" "_")))
-                               (_ (write-file (cat wd "/" name ".lean") (witness p (and mut (not (equal id "identity")))))))
-                          (job lean base wd id name nil))) ps) t))
+  (bind ((sok bool) (serr str)) (validate-probe-stems (mapcar probe-id ps) (map))
+    (let ((_ (require-ok sok serr)))
+      (check-jobs lean (mapcar (lambda ((p Probe))
+                            (let* ((id (probe-id p)) (wd (if mut (cat dir "/" id) base)) (name (cat "Witness_" (safe-lean-id id)))
+                                   (_ (write-file (cat wd "/" name ".lean") (witness p (and mut (not (equal id "identity")))))))
+                              (job lean base wd id name nil))) ps) t))))
 
 ;; The snapshot's crypto proof directory, which holds every clean `.olean`.
 (def- crypto-base ((dir str)) -> str (cat dir "/bench/verify/crypto"))
@@ -976,7 +1132,7 @@
   (if (null ps)
     (reverse acc)
     (let* ((p (car ps))
-           (name (cat "Bind_" (s/replace-all (probe-id p) "-" "_")))
+           (name (cat "Bind_" (safe-lean-id (probe-id p))))
            (olean (cat dir "/" (if (equal fault "") (probe-id p) fault) "/" (probe-mod p) ".olean"))
            (src (if (equal (probe-bind p) "") (private-binding-lean p) (binding-lean olean decls p)))
            (_ (write-file (cat wd "/" name ".lean") src)))
@@ -985,7 +1141,9 @@
 
 ;; Run all target-theorem-to-witness binding proofs on the clean compiled `*ExtractedProof.olean` files.
 (def- check-bindings ((dir str) (lean LeanRun) (ps (list Probe))) -> bool (!io !fs !exec !actors !try)
-  (check-jobs lean (collect-binding-jobs dir (crypto-base dir) lean "" "" ps nil) t))
+  (bind ((sok bool) (serr str)) (validate-probe-stems (mapcar probe-id ps) (map))
+    (let ((_ (require-ok sok serr)))
+      (check-jobs lean (collect-binding-jobs dir (crypto-base dir) lean "" "" ps nil) t))))
 
 ;; Classify one mutant proof outcome: require error in claim span, or error in bridge span + verified dependency in claim proof body.
 (def- classify-kill ((p Probe) (r Outcome) (base str)) -> (values bool str) (!fs-ro !try)
@@ -1401,6 +1559,8 @@
              (_ (print "[CONTROL] VERIFY_JOBS clamps to 1..4 without overflow"))
              (_ (cli-control))
              (_ (print "[CONTROL] malformed command lines rejected"))
+             (_ (safe-lean-id-control ps))
+             (_ (print "[CONTROL] safe-lean-id validates all probe stems injectively and rejects collisions/punctuation"))
              (_ (parent-gate-marker-control repo (len pr) (len mods)))
              (_ (print "[CONTROL] parent gate run_verify_crypto.aln marker matches probe count"))
              (_ (snapshot dir mod-set)))
