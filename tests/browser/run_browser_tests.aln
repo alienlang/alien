@@ -678,7 +678,8 @@
        tmp "/tw10o && " (run-bin-zero (cat tmp "/tw10o") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/css/test_browser_w10k_web.aln --bin "
        tmp "/tw10w && " (run-bin-zero (cat tmp "/tw10w") "--call main") " || exit 1; done && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --file tests/browser/test_browser_w10k_full.aln --bin "
-       tmp "/tw10k && " (run-bin-zero (cat tmp "/tw10k") "--call main") " || exit 1; done"))
+       tmp "/tw10k && " (run-bin-zero (cat tmp "/tw10k") "--call main") " || exit 1; done && "
+       "out=$(./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'W10P_AML_CSS_OK'"))
 
 ;; Run the golden differential suites (AML; CSS layout, lists and counters; HTML5; CSS color, math, media, filters and URLs; HTML5/timer diet; CSS parser, cascade and pages; OS DRAIN_SLOT; Wave 10O wire, layout, canvas and audio pins) as compact Wasm32 on a 60 KiB Node stack.
 (def- w10-wasm-cmd ((tmp str)) -> str

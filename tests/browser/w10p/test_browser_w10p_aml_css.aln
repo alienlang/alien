@@ -1,0 +1,500 @@
+#!/usr/bin/env alien-run
+;;; tests/browser/w10p/test_browser_w10p_aml_css.aln -- Wave 10P regression suite for:
+;;;   1. `browser_render_aml_hidpi_rgba` & `browser_aml_hidpi_click_json` in compiled `alien_browser_media.wasm`:
+;;;      - `dirty-mask=0`: 100% bit-for-bit Media/Full RGBA parity with `alien_browser.wasm` on `aml://aml-demo`
+;;;        and `aml://dashboard` across 1x/1.5x/2x/0.75x DPRs up to `4,096,000 px` (`1280x800@2x`,
+;;;        `2560x1600@1x`, `1512x982@2x`), plus reactive click state transition.
+;;;      - `dirty-mask=1` at `1280x800@2x` (`4,096,000 px`) in `alien_browser_media.wasm`: whole-frame
+;;;        verification against `dirty-mask=0` (all `4,096,000` opaque pixels, exact `65,536` changed strictly
+;;;        inside tile `(0,0)`, `0` changed outside). Pre-existing `examples/alien_browser/browser_wasm.aln:811`
+;;;        and `examples/alien_browser/browser_wasm_web.aln:176` (owned by the separate OS lane, untouched here)
+;;;        still use the default `3,686,400 px` dirty-mask limit.
+;;;   2. Full-profile `alien_browser.wasm` paint fallback (`finishFrame` gates `atomicHostCommitFrame` on `af.ok && atomic`
+;;;      while live `alien_browser_shell.wasm` `chrome/adoptFrame` handles both `atomic: true` and `atomic: false`)
+;;;   3. `minify_web_assets.aln` covering all 6 shipped `.mjs`/`.css` web assets with `node --check`,
+;;;      exact dynamic ESM export parity, string/comment/`url(...)`-safe single-pass O(N) zero-sentinel
+;;;      `minify-css-safe` negative and W3C CSS Syntax Level 3 Section 9 comment token-boundary regressions
+;;;      (`:is(div/**/p,span)`, `:root{--w:10/**/%}`, `--/**/>`, `calc/**/(5px)`, `@/**/media`, `#/**/abc`,
+;;;      `.e\31/**/ a` -> `.e\31  a`, `a\31 url(...)` zero-`\x0c`, raw `\x0c` & `\\\x0c` zero-`\x0c`,
+;;;      `--a\31 b: ;`, `--mark: ( );` + `@container style(--mark:())` / `style(--mark: ( ))` / `style(--lt: )`,
+;;;      `a :hover`, `calc(100% + 4px)`, 32 KiB O(N) linear timing gate), and CSS Custom Properties Level 1
+;;;      token-stream whitespace and space-toggle preservation
+;;;   4. CSS theme-token, verbatim plain `padding:` declaration & selector-specificity parity and byte ratchet
+;;; Usage: ./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; All 5 shipped ES modules in `examples/alien_browser/web/`.
+(def- web-mjs () -> (list str)
+  (list "browser_demo.mjs" "browser_wasm_host.mjs" "browser_v18_guards.mjs"
+        "browser_persist_alienfs.mjs" "browser_reader_ai.mjs"))
+
+;; All 6 assets emitted by `minify_web_assets.aln`.
+(def- web-min-assets () -> (list str)
+  (cons "browser_demo.css" (web-mjs)))
+
+;; All non-`.aln` files in `examples/alien_browser/web/` counted by the byte-budget ratchet.
+(def- web-non-aln () -> (list str)
+  (cons "index.html" (web-min-assets)))
+
+;; Assert a boolean condition with a clear diagnostic message; increments pass counter.
+(def- chk ((ok bool) (msg str) (p i64)) -> i64
+  (if ok (fx+ p 1) (error (cat "[FAIL] test_browser_w10p_aml_css: " msg))))
+
+;; Sum byte sizes of files in `dir`.
+(def- sum-bytes ((dir str) (names (list str)) (acc i64)) -> i64 !fs-ro
+  (if (null names)
+    acc
+    (sum-bytes dir (cdr names) (+ acc (len (read-file (sh/path-join dir (car names))))))))
+
+;; Check that `node --check` succeeds on `path`.
+(def- node-syntax-ok? ((path str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "node" "--check" path) "") 0) 0))
+
+;; Check every minified asset exists, is strictly smaller than its source, and (for `.mjs`) passes `node --check`.
+(def- check-min-assets ((names (list str)) (min-dir str) (p i64)) -> i64 (!fs-ro !exec)
+  (if (null names)
+    p
+    (let* ((name (car names))
+           (orig-path (cat "examples/alien_browser/web/" name))
+           (min-path (sh/path-join min-dir name))
+           (p (chk (sh/file-p min-path) (cat "missing minified asset: " name) p))
+           (orig-len (len (read-file orig-path)))
+           (min-len (len (read-file min-path)))
+           (p (chk (and (fx> min-len 0) (fx< min-len orig-len))
+                   (cat "minified asset not smaller: " name " (" (str orig-len) " -> " (str min-len) ")") p))
+           (p (if (s/ends-with name ".mjs")
+                (chk (and (node-syntax-ok? orig-path) (node-syntax-ok? min-path))
+                     (cat "node --check failed for " name) p)
+                p)))
+      (check-min-assets (cdr names) min-dir p))))
+
+;; Verify static CSS selectors, fallbacks, space-toggle preservation, byte-budget ratchets, and full-profile fallback.
+(def- static-checks ((min-dir str) (p i64)) -> i64 !fs-ro
+  (let* ((css (read-file "examples/alien_browser/web/browser_demo.css"))
+         (min-css (read-file (sh/path-join min-dir "browser_demo.css")))
+         (demo-js (read-file "examples/alien_browser/web/browser_demo.mjs"))
+         (non-aln-b (sum-bytes "examples/alien_browser/web" (web-non-aln) 0))
+         (p (chk (<= (len css) 19650) (cat "browser_demo.css grew above 19650 B: " (str (len css))) p))
+         (p (chk (<= non-aln-b 153000) (cat "web non-.aln bundle grew above 153000 B: " (str non-aln-b)) p))
+         (p (chk (and (s/contains css "--lt: initial; --dk: ;") (s/contains css "--lt: ; --dk: initial;"))
+                 "browser_demo.css missing --lt/--dk space toggles" p))
+         (p (chk (s/contains css "--find-hit: var(--lt, #fbbf24) var(--dk, #f59e0b);")
+                 "browser_demo.css missing --find-hit token" p))
+         (p (chk (and (s/contains css "padding: 0 var(--gap); padding-left: max(var(--gap), env(safe-area-inset-left));")
+                      (s/contains css "padding: 6px 12px; padding-bottom: max(6px, env(safe-area-inset-bottom));"))
+                 "browser_demo.css missing plain padding fallbacks" p))
+         (p (chk (and (s/contains css ":root:not([data-theme=\"light\"]) #btn-theme .ico-sun")
+                      (s/contains css ":root[data-theme=\"dark\"] #btn-theme .ico-sun")
+                      (s/contains css ":root[data-theme=\"light\"] #btn-theme .ico-sun"))
+                 "browser_demo.css missing original theme-icon selector specificity" p))
+         (p (chk (and (not (s/contains min-css "--lt:;")) (not (s/contains min-css "--dk:;"))
+                      (not (s/contains min-css "--lt:}")) (not (s/contains min-css "--dk:}")))
+                 "minified browser_demo.css broke CSS custom-property space toggle" p))
+         (p (chk (and (s/contains min-css "--dk: ;") (s/contains min-css "--lt: ;"))
+                 "minified browser_demo.css lost --lt/--dk space-toggle whitespace" p))
+         (p (chk (fx< (len min-css) 17500)
+                 (cat "minified browser_demo.css grew above 17500 B: " (str (len min-css))) p))
+         (p (chk (s/contains min-css "calc(100% + 4px)")
+                 "minified browser_demo.css broke calc(100% + 4px) operator spacing" p))
+         (p (chk (fx< (bytes-find-byte min-css 0 12) 0)
+                 "minified browser_demo.css contains raw 0x0c byte" p))
+         (p (chk (and (s/contains css "#btn-theme .ico-sun") (s/contains css "#btn-theme .ico-moon")
+                      (s/contains css "@media (max-width: 720px)") (s/contains css "@media (max-width: 560px)"))
+                 "browser_demo.css missing required theme/responsive selectors" p))
+         (p (chk (<= (len demo-js) 88534) (cat "browser_demo.mjs grew above 88534 B: " (str (len demo-js))) p))
+         (p (chk (s/contains demo-js "if (af.ok && atomic) committed = G.atomicHostCommitFrame(W, af.fid, paint);")
+                 "browser_demo.mjs finishFrame must gate atomicHostCommitFrame on af.ok && atomic for full-profile fallback" p)))
+    p))
+
+;; Repeat string `s` `2^k` times by doubling.
+(def- repeat-pow2 ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (repeat-pow2 (cat s s) (fx- k 1))))
+
+;; Build a 1-byte string containing byte `b` (keeps ASCII test source free of raw control bytes).
+(def- byte-str ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Verify `minify-css-safe` preserves `--<ident>: ;` / `--<ident>: }`, W3C CSS Syntax Level 3 Section 9
+;; comment token boundaries (`/**/`), zero-`\x0c` output, escapes, `a :hover`, `calc(100% + 4px)`,
+;; strings, `url(...)`, and strictly O(N) linear scaling on a 32 KiB whitespace run.
+(def- check-minify-css-safe ((tmp str) (p i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ff (byte-str 12))
+         (in-path (sh/path-join tmp "css_neg_in.css"))
+         (out-path (sh/path-join tmp "css_neg_out.css"))
+         (src (cat "/* --cmt: ; --cmt2: } */\n"
+                   ":root { --lt: ; --dk: }\n"
+                   ":root { --a\\31 b: ; }\n"
+                   ":is(div/**/p,span) { color: red; }\n"
+                   ":root{--w:10/**/%}\n"
+                   ":root { --fn:calc/**/(5px); --x:a/**/b; --y:1px/**/2px; --z:10/**/.5; --pl:+/**/.5; --mn:-/**/.5; }\n"
+                   ":root { --cdc:--/**/>; --cdc2:-- >; --cdc3:-->; --at:@/**/media; --hs:#/**/abc; }\n"
+                   ":root { --or:|/**/|; --tl:~/**/=; --vb:|/**/=; --cr:^/**/=; --dl:$/**/=; --st:*/**/=; }\n"
+                   ":root { --cdo:</**/!--; --cdo2:<!/**/-- ; --sl://**/*; --hx:\\31/**/b; }\n"
+                   ".e\\31/**/ a { color: red; }\n"
+                   "a\\31 url(--/**/>){color:red;}\n"
+                   "a\\31 url(-- >){color:red;}\n"
+                   "a\\31 url(\\31 a){color:red;}\n"
+                   "a :hover { top: calc(100% + 4px); left: calc(100% - 4px); }\n"
+                   "body" ff "{" ff "color:" ff "red;" ff "}div" ff "p{color:red;}.ff\\" ff "x{color:red;}\n"
+                   "div/**/.foo { content: \"10/**/% --/**/> calc/**/(5px)\"; background: url(a/**/b.png); }\n"
+                   "div/**/>p { color: blue; }\n"
+                   ".a { content: \":; :}\"; content: \"\\\"--q: ;\\\"\"; content: '--sq:; --sq2:}'; "
+                   "background: url(\"a:;b:}.png\"), url(data:;base64,AAAA), URL(--u:;--u2:}); }\n"
+                   ".b { color: ; --ok: red; }\n"
+                   ".frame { --mark: ( ); } @container style(--mark:()) { .child { color: red; } }\n"
+                   "@container style(--mark: ( )) { .child2 { color: green; } }\n"
+                   "@container style(--lt: ) { .child3 { color: blue; } }\n"
+                   ":root { --comma: 1 , 2; --gt: a > b; --col: a: b; --blk: { }; --arr: [ ; ]; }\n"))
+         (_ (write-file in-path src))
+         (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                               "examples/alien_browser/web/minify_web_assets.aln" "--"
+                               "--css" in-path out-path) ""))
+         (p (chk (fx= (at r 0) 0) (cat "minify_web_assets --css failed: " (at r 1) (at r 2)) p))
+         (out (read-file out-path))
+         (p (chk (fx< (bytes-find-byte out 0 12) 0)
+                 (cat "minify-css-safe leaked raw 0x0c byte: " out) p))
+         (p (chk (and (s/contains out "--lt: ;") (s/contains out "--dk: }") (s/contains out "--a\\31 b: ;"))
+                 (cat "minify-css-safe lost custom-property space toggle: " out) p))
+         (p (chk (and (s/contains out ":is(div/**/p,span){color:red;}")
+                      (not (s/contains out ":is(div p,span)")))
+                 (cat "minify-css-safe mutated :is(div/**/p,span) into descendant combinator: " out) p))
+         (p (chk (and (s/contains out ":root{--w:10/**/%}") (not (s/contains out "--w:10%")))
+                 (cat "minify-css-safe fused number+% in :root{--w:10/**/%}: " out) p))
+         (p (chk (and (s/contains out "--fn:calc/**/(5px)") (not (s/contains out "--fn:calc(5px)")))
+                 (cat "minify-css-safe fused comment boundary in calc/**/(5px): " out) p))
+         (p (chk (and (s/contains out "--x:a/**/b") (s/contains out "--y:1px/**/2px")
+                      (s/contains out "--z:10/**/.5") (s/contains out "--pl:+/**/.5")
+                      (s/contains out "--mn:-/**/.5"))
+                 (cat "minify-css-safe fused ident/num/dot token boundary across comment: " out) p))
+         (p (chk (and (s/contains out "--cdc:--/**/>;") (s/contains out "--cdc2:-- >;")
+                      (s/contains out "--cdc3:-->;") (not (s/contains out "--cdc:-->")))
+                 (cat "minify-css-safe broke --/**/> / -- > / --> boundary: " out) p))
+         (p (chk (and (s/contains out "--at:@/**/media;") (s/contains out "--hs:#/**/abc;"))
+                 (cat "minify-css-safe fused @/# token boundary across comment: " out) p))
+         (p (chk (and (s/contains out "--or:|/**/|;") (s/contains out "--tl:~/**/=;")
+                      (s/contains out "--vb:|/**/=;") (s/contains out "--cr:^/**/=;")
+                      (s/contains out "--dl:$/**/=;") (s/contains out "--st:*/**/=;"))
+                 (cat "minify-css-safe fused match-op token boundary across comment: " out) p))
+         (p (chk (and (s/contains out "--cdo:</**/!--;") (s/contains out "--cdo2:<!/**/--;")
+                      (s/contains out "--sl://**/*;") (s/contains out "--hx:\\31/**/b;"))
+                 (cat "minify-css-safe fused CDO, comment-start, or hex-escape boundary: " out) p))
+         (p (chk (and (s/contains out ".e\\31  a{color:red;}") (not (s/contains out ".e\\31 a{")))
+                 (cat "minify-css-safe collapsed hex-escape + descendant space in .e\\31/**/ a: " out) p))
+         (p (chk (and (s/contains out "a\\31 url(--/**/>){color:red;}")
+                      (s/contains out "a\\31 url(-- >){color:red;}")
+                      (s/contains out "a\\31 url(\\31 a){color:red;}"))
+                 (cat "minify-css-safe corrupted a\\31 url(...) escapes: " out) p))
+         (p (chk (and (s/contains out "a :hover{top:calc(100% + 4px);left:calc(100% - 4px);}")
+                      (not (s/contains out "a:hover{")))
+                 (cat "minify-css-safe broke a :hover or calc() +/- spacing: " out) p))
+         (p (chk (and (s/contains out "body{color:red;}div p{color:red;}"))
+                 (cat "minify-css-safe mis-handled raw 0x0c whitespace: " out) p))
+         (p (chk (and (s/contains out "div.foo{") (not (s/contains out "div .foo{"))
+                      (s/contains out "div>p{color:blue;}"))
+                 (cat "minify-css-safe broke compound or child selector across comment: " out) p))
+         (p (chk (and (s/contains out "content:\"10/**/% --/**/> calc/**/(5px)\"")
+                      (s/contains out "url(a/**/b.png)"))
+                 (cat "minify-css-safe stripped comment inside string or url(...): " out) p))
+         (p (chk (and (s/contains out "content:\":; :}\"")
+                      (s/contains out "content:\"\\\"--q: ;\\\"\"")
+                      (s/contains out "content:'--sq:; --sq2:}'")
+                      (s/contains out "url(\"a:;b:}.png\")")
+                      (s/contains out "url(data:;base64,AAAA)")
+                      (s/contains out "URL(--u:;--u2:})"))
+                 (cat "minify-css-safe mutated quoted string or url(...): " out) p))
+         (p (chk (and (s/contains out "color:;") (not (s/contains out "color: ;")))
+                 (cat "minify-css-safe mutated non-custom property: " out) p))
+         (p (chk (and (s/contains out ".frame{--mark:( );}@container style(--mark:()){.child{color:red;}}")
+                      (not (s/contains out ".frame{--mark:();}")))
+                 (cat "minify-css-safe stripped custom-property whitespace in --mark: ( ): " out) p))
+         (p (chk (and (s/contains out "@container style(--mark:( )){.child2{color:green;}}")
+                      (s/contains out "@container style(--lt: ){.child3{color:blue;}}"))
+                 (cat "minify-css-safe broke @container style() custom-property whitespace: " out) p))
+         (p (chk (and (s/contains out "--comma:1 , 2;") (s/contains out "--gt:a > b;")
+                      (s/contains out "--col:a: b;") (s/contains out "--blk:{ };")
+                      (s/contains out "--arr:[ ; ];"))
+                 (cat "minify-css-safe dropped internal token-stream whitespace in custom property: " out) p))
+         (ws-in (sh/path-join tmp "css_ws32k_in.css"))
+         (ws-out (sh/path-join tmp "css_ws32k_out.css"))
+         (_ (write-file ws-in (cat "a{" (repeat-pow2 " " 15) "color:red;}")))
+         (t0 (sys-time-ns))
+         (wr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                "examples/alien_browser/web/minify_web_assets.aln" "--"
+                                "--css" ws-in ws-out) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (p (chk (and (fx= (at wr 0) 0) (equal (read-file ws-out) "a{color:red;}") (fx< ms 200))
+                 (cat "minify-css-safe 32 KiB whitespace O(N) check failed: rc=" (str (at wr 0))
+                      " ms=" (str ms) " out=" (read-file ws-out)) p)))
+    p))
+
+;; Build Node ESM script part 1: compiled `alien_browser_media.wasm` vs `alien_browser.wasm` AML HiDPI RGBA parity,
+;; whole-frame `dirty-mask=1` verification at `1280x800@2x` (`4,096,000 px`), and reactive click state transition.
+(def- node-verify-wasm-script () -> str
+  (cat
+    "import assert from 'node:assert/strict';\n"
+    "import fs from 'node:fs';\n"
+    "import path from 'node:path';\n"
+    "const [wasmPath, fullWasmPath, shellWasmPath, minDir] = process.argv.slice(2);\n"
+    "const webDir = path.resolve('examples/alien_browser/web');\n"
+    "const { AlienWasm, bootShellWasm, sh } = await import(path.resolve(webDir, 'browser_wasm_host.mjs'));\n"
+    "const G = await import(path.resolve(webDir, 'browser_v18_guards.mjs'));\n"
+    "\n"
+    "// 1. Verify compiled alien_browser_media.wasm vs alien_browser.wasm: 0 imports, real AML HiDPI RGBA pixels & parity.\n"
+    "const wb = fs.readFileSync(wasmPath);\n"
+    "const mod = new WebAssembly.Module(wb);\n"
+    "assert.equal(WebAssembly.Module.imports(mod).length, 0, 'media wasm must have 0 imports');\n"
+    "const inst = await WebAssembly.instantiate(mod, {});\n"
+    "const W = new AlienWasm(inst.exports);\n"
+    "const fmod = new WebAssembly.Module(fs.readFileSync(fullWasmPath));\n"
+    "assert.equal(WebAssembly.Module.imports(fmod).length, 0, 'full wasm must have 0 imports');\n"
+    "const WF = new AlienWasm((await WebAssembly.instantiate(fmod, {})).exports);\n"
+    "const font = fs.readFileSync(path.join(webDir, 'fonts/sans.ttf'));\n"
+    "assert.equal(W.withStrings([font], ([p, n]) => Number(W.e.browser_media_load_font(0n, p.v, n))), 0);\n"
+    "assert.equal(WF.withStrings([font], ([p, n]) => Number(WF.e.browser_load_font(0n, p.v, n))), 0);\n"
+    "for (const url of ['aml://aml-demo', 'aml://dashboard']) {\n"
+    "  const doc = W.callStrJson('browser_media_builtin_resolve_json', [url], [0]);\n"
+    "  assert.equal(doc?.ok, true, url + ' resolve failed');\n"
+    "  assert.equal(doc.kind, 'aml', url + ' kind must be aml');\n"
+    "  const src = new TextEncoder().encode(doc.src);\n"
+    "  const cases = [\n"
+    "    [800, 600, 16, 0], [800, 600, 16, 1], [641, 400, 24, 0], [800, 600, 12, 0],\n"
+    "    [1280, 720, 32, 0], [1280, 800, 32, 0], [2560, 1600, 16, 0], [1512, 982, 32, 1]\n"
+    "  ];\n"
+    "  for (const [vw, vh, dprQ4, dark] of cases) {\n"
+    "    const dq = Math.max(8, Math.min(Math.min(dprQ4, 64), Math.floor(40960 / vw), Math.floor(25600 / vh)));\n"
+    "    const pw = Math.max(1, Math.min(2560, (vw * dq + 15) >> 4));\n"
+    "    const ph = Math.max(1, Math.min(1600, (vh * dq + 15) >> 4));\n"
+    "    const need = pw * ph * 4;\n"
+    "    const r = W.withStrings([src], (s) => W.call('browser_render_aml_hidpi_rgba', [...s, 0, 0, vw, vh, dprQ4, dark, 0], W.frame, need, true));\n"
+    "    assert.equal(r.n, need, url + ' ' + vw + 'x' + vh + '@q' + dprQ4 + ' returned ' + r.n + ', want ' + need);\n"
+    "    const rf = WF.withStrings([src], (s) => WF.call('browser_render_aml_hidpi_rgba', [...s, 0, 0, vw, vh, dprQ4, dark, 0], WF.frame, need, true));\n"
+    "    assert.equal(rf.n, need, 'full ' + url + ' ' + vw + 'x' + vh + '@q' + dprQ4 + ' returned ' + rf.n + ', want ' + need);\n"
+    "    const px = new Uint8Array(W.e.memory.buffer, W.frame.ptr, need);\n"
+    "    const pxf = new Uint8Array(WF.e.memory.buffer, WF.frame.ptr, need);\n"
+    "    const cols = new Set();\n"
+    "    let opaque = 0, firstDiff = -1;\n"
+    "    for (let i = 0; i < need; i += 4) {\n"
+    "      if (px[i + 3] === 255) opaque++;\n"
+    "      if (cols.size < 32) cols.add((px[i] << 16) | (px[i + 1] << 8) | px[i + 2]);\n"
+    "      if (firstDiff < 0 && (px[i] !== pxf[i] || px[i+1] !== pxf[i+1] || px[i+2] !== pxf[i+2] || px[i+3] !== pxf[i+3])) firstDiff = i;\n"
+    "    }\n"
+    "    assert.equal(opaque, pw * ph, url + ' alpha channel must be opaque');\n"
+    "    assert.ok(cols.size >= 16, url + ' must paint diverse RGBA pixels, got ' + cols.size);\n"
+    "    assert.equal(firstDiff, -1, url + ' ' + vw + 'x' + vh + '@q' + dprQ4 + ' RGBA diverged from alien_browser.wasm at byte ' + firstDiff);\n"
+    "  }\n"
+    "}\n"
+    "const demo = W.callStrJson('browser_media_builtin_resolve_json', ['aml://aml-demo'], [0]);\n"
+    "const demoSrc = new TextEncoder().encode(demo.src);\n"
+    "const need4m = 2560 * 1600 * 4;\n"
+    "const rClean = W.withStrings([demoSrc], (s) => W.call('browser_render_aml_hidpi_rgba', [...s, 0, 0, 1280, 800, 32, 0, 0], W.frame, need4m, true));\n"
+    "assert.equal(rClean.n, need4m, 'dirty-mask=0 at 1280x800@2x must succeed');\n"
+    "const pxClean = new Uint8Array(W.e.memory.buffer, W.frame.ptr, need4m).slice();\n"
+    "const rDirty = W.withStrings([demoSrc], (s) => W.call('browser_render_aml_hidpi_rgba', [...s, 0, 0, 1280, 800, 32, 0, 1], W.frame, need4m, true));\n"
+    "assert.equal(rDirty.n, need4m, 'dirty-mask=1 at 1280x800@2x must succeed');\n"
+    "const pxDirty = new Uint8Array(W.e.memory.buffer, W.frame.ptr, need4m);\n"
+    "let dirtyOpaque = 0, inTileDiff = 0, outTileDiff = 0;\n"
+    "for (let y = 0; y < 1600; y++) {\n"
+    "  const rowOff = y * 2560 * 4;\n"
+    "  const inY = y < 256;\n"
+    "  for (let x = 0; x < 2560; x++) {\n"
+    "    const i = rowOff + x * 4;\n"
+    "    if (pxDirty[i + 3] === 255) dirtyOpaque++;\n"
+    "    if (pxDirty[i] !== pxClean[i] || pxDirty[i + 1] !== pxClean[i + 1] || pxDirty[i + 2] !== pxClean[i + 2] || pxDirty[i + 3] !== pxClean[i + 3]) {\n"
+    "      if (inY && x < 256) inTileDiff++; else outTileDiff++;\n"
+    "    }\n"
+    "  }\n"
+    "}\n"
+    "assert.equal(dirtyOpaque, 4096000, 'dirty-mask=1 at 1280x800@2x opaque pixel count mismatch: ' + dirtyOpaque);\n"
+    "assert.equal(inTileDiff, 65536, 'dirty-mask=1 tile (0,0) changed pixel count mismatch: ' + inTileDiff);\n"
+    "assert.equal(outTileDiff, 0, 'dirty-mask=1 changed pixels outside tile (0,0): ' + outTileDiff);\n"
+    "console.log('DIRTY_MASK1_4M_OK opaque=' + dirtyOpaque + ' in_tile=' + inTileDiff + ' out_tile=' + outTileDiff);\n"
+    "const need0 = 800 * 600 * 4;\n"
+    "assert.equal(W.withStrings([demoSrc], (s) => W.call('browser_render_aml_hidpi_rgba', [...s, 0, 0, 800, 600, 16, 0, 0], W.frame, need0, true)).n, need0);\n"
+    "const frame0 = new Uint8Array(W.e.memory.buffer, W.frame.ptr, need0).slice();\n"
+    "let clicked = null;\n"
+    "for (let y = 20; y < 580 && !clicked; y += 16) {\n"
+    "  for (let x = 20; x < 780 && !clicked; x += 24) {\n"
+    "    const cr = W.callStrJson('browser_aml_hidpi_click_json', [demoSrc], [0, 0, 800, 600, 16, x, y]);\n"
+    "    if (cr?.ok && cr.state_n === 1) clicked = cr;\n"
+    "  }\n"
+    "}\n"
+    "assert.ok(clicked, 'browser_aml_hidpi_click_json must hit a reactive button on aml://aml-demo');\n"
+    "assert.equal(W.withStrings([demoSrc], (s) => W.call('browser_render_aml_hidpi_rgba', [...s, 1, 0, 800, 600, 16, 0, 0], W.frame, need0, true)).n, need0);\n"
+    "const frame1 = new Uint8Array(W.e.memory.buffer, W.frame.ptr, need0);\n"
+    "let diffPx = 0;\n"
+    "for (let i = 0; i < need0; i += 4) if (frame0[i] !== frame1[i] || frame0[i+1] !== frame1[i+1] || frame0[i+2] !== frame1[i+2]) diffPx++;\n"
+    "assert.ok(diffPx > 0, 'state_n=1 render must update pixels on aml://aml-demo');\n"))
+
+;; Build Node ESM script part 2: dynamic ESM export parity across all 5 modules and CSS light/dark theme tokens.
+(def- node-verify-web-script () -> str
+  (cat
+    "\n"
+    "// 2. Verify dynamic ESM export parity across all 5 shipped and minified modules.\n"
+    "for (const m of ['browser_demo.mjs', 'browser_wasm_host.mjs', 'browser_v18_guards.mjs', 'browser_persist_alienfs.mjs', 'browser_reader_ai.mjs']) {\n"
+    "  const a = await import(path.join(webDir, m));\n"
+    "  const b = await import(path.resolve(minDir, m));\n"
+    "  const ka = Object.keys(a).sort(), kb = Object.keys(b).sort();\n"
+    "  assert.deepEqual(kb, ka, 'ESM export keys mismatch in ' + m);\n"
+    "  for (const k of ka) assert.equal(typeof b[k], typeof a[k], 'ESM export type mismatch in ' + m + '.' + k);\n"
+    "}\n"
+    "\n"
+    "// 3. Verify CSS light/dark theme tokens (including --find-hit) in both tracked and minified browser_demo.css.\n"
+    "function parseRules(src) {\n"
+    "  const clean = src.replace(/\\/\\*[\\s\\S]*?\\*\\//g, ''), rules = [];\n"
+    "  (function walk(s, ctx = '') {\n"
+    "    let i = 0;\n"
+    "    while (i < s.length) {\n"
+    "      while (i < s.length && /\\s/.test(s[i])) i++;\n"
+    "      const br = s.indexOf('{', i); if (br < 0) break;\n"
+    "      const hdr = s.slice(i, br).trim().replace(/\\s+/g, ' ');\n"
+    "      let d = 1, j = br + 1;\n"
+    "      while (j < s.length && d > 0) { if (s[j] === '{') d++; else if (s[j] === '}') d--; j++; }\n"
+    "      const body = s.slice(br + 1, j - 1);\n"
+    "      if (hdr.startsWith('@media')) walk(body, hdr.replace(/:\\s*/g, ': '));\n"
+    "      else if (!hdr.startsWith('@keyframes')) {\n"
+    "        const decls = {};\n"
+    "        for (const p of body.split(';')) {\n"
+    "          if (!p.trim()) continue;\n"
+    "          const c = p.indexOf(':'); if (c < 0) continue;\n"
+    "          const k = p.slice(0, c).trim(), v = p.slice(c + 1);\n"
+    "          if (k.startsWith('--')) { assert.ok(v.length > 0, 'invalid empty custom property ' + k); decls[k] = v.trim() === '' ? ' ' : v.trim().replace(/\\s+/g, ' '); }\n"
+    "          else decls[k] = v.trim().replace(/\\s+/g, ' ');\n"
+    "        }\n"
+    "        for (const sel of hdr.split(',').map((x) => x.trim()).filter(Boolean)) rules.push({ ctx, sel, decls });\n"
+    "      }\n"
+    "      i = j;\n"
+    "    }\n"
+    "  })(clean);\n"
+    "  return rules;\n"
+    "}\n"
+    "function resolveTheme(rules, mode) {\n"
+    "  const vars = {};\n"
+    "  for (const r of rules) {\n"
+    "    if (r.ctx === '' && r.sel === ':root') Object.assign(vars, r.decls);\n"
+    "    if (mode === 'media-dark' && r.ctx.includes('prefers-color-scheme: dark') && (r.sel === ':root' || r.sel === ':root:not([data-theme=\"light\"])')) Object.assign(vars, r.decls);\n"
+    "    if (mode === 'dark' && r.sel === ':root[data-theme=\"dark\"]') Object.assign(vars, r.decls);\n"
+    "    if (mode === 'light' && r.sel === ':root[data-theme=\"light\"]') Object.assign(vars, r.decls);\n"
+    "  }\n"
+    "  const evalVal = (v) => v.replace(/var\\(\\s*(--lt|--dk)\\s*,\\s*([^()]+(?:\\([^)]*\\)[^()]*)*)\\)/g, (_, n, fb) => (vars[n] === 'initial' ? fb.trim() : '')).replace(/\\s+/g, ' ').replace(/,\\s*/g, ', ').trim().toLowerCase();\n"
+    "  const out = {};\n"
+    "  for (const [k, v] of Object.entries(vars)) if (k !== '--lt' && k !== '--dk') out[k] = evalVal(v);\n"
+    "  return out;\n"
+    "}\n"
+    "const expectedLight = { '--bg': '#f4fbfa', '--tab': '#e2f1ef', '--chrome': '#f8fdfc', '--omni': '#ffffff', '--border': '#c5dfd9', '--fg': '#0c2026', '--accent': '#0f766e', '--ok': '#047857', '--err': '#be123c', '--find-hit': '#fbbf24' };\n"
+    "const expectedDark = { '--bg': '#071117', '--tab': '#050c11', '--chrome': '#0a1720', '--omni': '#0d1e28', '--border': '#193644', '--fg': '#e8faf6', '--accent': '#2dd4bf', '--ok': '#34d399', '--err': '#fb7185', '--find-hit': '#f59e0b' };\n"
+    "const rTracked = parseRules(fs.readFileSync(path.join(webDir, 'browser_demo.css'), 'utf8'));\n"
+    "const rMin = parseRules(fs.readFileSync(path.resolve(minDir, 'browser_demo.css'), 'utf8'));\n"
+    "for (const [mode, exp] of [['light', expectedLight], ['dark', expectedDark], ['media-dark', expectedDark]]) {\n"
+    "  const a = resolveTheme(rTracked, mode), b = resolveTheme(rMin, mode);\n"
+    "  assert.deepEqual(b, a, 'minified CSS theme vars differ in mode ' + mode);\n"
+    "  for (const [k, v] of Object.entries(exp)) assert.equal(a[k], v, mode + ' ' + k + ' mismatch');\n"
+    "}\n"
+    "// 4. Verify live alien_browser_shell.wasm chrome/adoptFrame + finishFrame for lean-web & full-profile fallback.\n"
+    "assert.equal(await bootShellWasm(fs.readFileSync(shellWasmPath), true), true, 'bootShellWasm failed');\n"
+    "assert.equal(typeof WF.e.browser_web_prepare_commit_frame, 'undefined', 'full profile must lack prepare_commit_frame');\n"
+    "assert.equal(G.atomicHostCommitFrame(WF, 1, () => {}), false, 'atomicHostCommitFrame must reject full profile');\n"
+    "function runFinishFrame(hostW, wm, prevFid, forceNullAf = false) {\n"
+    "  const atomic = typeof hostW.e.browser_web_prepare_commit_frame === 'function';\n"
+    "  const meta = wm ? { ok: !!wm.ok, frame_id: wm.frame_id, frame_complete: wm.frame_complete, content_rev: wm.content_rev } : null;\n"
+    "  const af = forceNullAf ? null : sh('chrome', { op: 'adoptFrame', meta, atomic, prev: prevFid | 0 });\n"
+    "  let blits = 0, committed = true, presentedFrameId = prevFid, frameInteractive = false, presentedContentRev = 0;\n"
+    "  const paint = () => { blits++; };\n"
+    "  if (af?.updateRev) presentedContentRev = af.contentRev;\n"
+    "  if (!af) { presentedFrameId = 0; frameInteractive = false; committed = false; }\n"
+    "  else {\n"
+    "    presentedFrameId = af.fid; frameInteractive = af.ok;\n"
+    "    if (af.ok && atomic) committed = G.atomicHostCommitFrame(hostW, af.fid, paint);\n"
+    "    else paint();\n"
+    "  }\n"
+    "  if (!committed) { presentedFrameId = 0; frameInteractive = false; }\n"
+    "  return { af, blits, committed, visible: committed, presentedFrameId, frameInteractive, presentedContentRev };\n"
+    "}\n"
+    "// 4a. Full-profile (atomic=false): real WF (alien_browser.wasm) blits directly, canvas visible, interactive.\n"
+    "const fp1 = runFinishFrame(WF, { ok: true, content_rev: 3 }, 0);\n"
+    "assert.deepEqual(fp1.af, { ok: true, fid: 1, updateRev: true, contentRev: 3 });\n"
+    "assert.equal(fp1.blits, 1); assert.equal(fp1.committed, true); assert.equal(fp1.visible, true);\n"
+    "assert.equal(fp1.presentedFrameId, 1); assert.equal(fp1.frameInteractive, true); assert.equal(fp1.presentedContentRev, 3);\n"
+    "const fp2 = runFinishFrame(WF, { ok: true, content_rev: 4 }, fp1.presentedFrameId);\n"
+    "assert.equal(fp2.blits, 1); assert.equal(fp2.committed, true); assert.equal(fp2.presentedFrameId, 2); assert.equal(fp2.frameInteractive, true);\n"
+    "const fpInc = runFinishFrame(WF, { ok: true, frame_complete: false, content_rev: 5 }, fp2.presentedFrameId);\n"
+    "assert.equal(fpInc.blits, 1); assert.equal(fpInc.committed, true); assert.equal(fpInc.presentedFrameId, 0); assert.equal(fpInc.frameInteractive, false); assert.equal(fpInc.presentedContentRev, 5);\n"
+    "const fpNull = runFinishFrame(WF, { ok: true, content_rev: 5 }, fp2.presentedFrameId, true);\n"
+    "assert.equal(fpNull.blits, 0); assert.equal(fpNull.committed, false); assert.equal(fpNull.visible, false); assert.equal(fpNull.presentedFrameId, 0); assert.equal(fpNull.frameInteractive, false);\n"
+    "// 4b. Lean-web (atomic=true): complete frame uses atomicHostCommitFrame; prepare-failure hides canvas.\n"
+    "let prepCalls = 0, finCalls = 0, abortCalls = 0;\n"
+    "const leanOk = { e: { browser_web_prepare_commit_frame: () => { prepCalls++; return 1n; }, browser_web_finalize_commit_frame: () => { finCalls++; return 1n; }, browser_web_abort_frame: () => { abortCalls++; return 1n; } } };\n"
+    "const lw1 = runFinishFrame(leanOk, { ok: true, frame_id: 7, frame_complete: true, content_rev: 9 }, 6);\n"
+    "assert.equal(lw1.blits, 1); assert.equal(lw1.committed, true); assert.equal(lw1.visible, true); assert.equal(lw1.presentedFrameId, 7); assert.equal(lw1.frameInteractive, true); assert.equal(prepCalls, 1); assert.equal(finCalls, 1); assert.equal(abortCalls, 0);\n"
+    "const lwInc = runFinishFrame(leanOk, { ok: true, frame_id: 8, frame_complete: false, content_rev: 9 }, 7);\n"
+    "assert.equal(lwInc.blits, 1); assert.equal(lwInc.committed, true); assert.equal(lwInc.presentedFrameId, 0); assert.equal(lwInc.frameInteractive, false); assert.equal(prepCalls, 1);\n"
+    "const leanFail = { e: { browser_web_prepare_commit_frame: () => 0n, browser_web_finalize_commit_frame: () => 1n, browser_web_abort_frame: () => { abortCalls++; return 1n; } } };\n"
+    "const lwFail = runFinishFrame(leanFail, { ok: true, frame_id: 9, frame_complete: true, content_rev: 10 }, 7);\n"
+    "assert.equal(lwFail.blits, 0); assert.equal(lwFail.committed, false); assert.equal(lwFail.visible, false); assert.equal(lwFail.presentedFrameId, 0); assert.equal(lwFail.frameInteractive, false); assert.equal(abortCalls, 1);\n"
+    "console.log('NODE_W10P_OK');\n"))
+
+;; Combine both parts of the Node verification script.
+(def- node-verify-script () -> str
+  (cat (node-verify-wasm-script) (node-verify-web-script)))
+
+;; Run all Wave 10P checks inside `tmp`.
+(def- run-w10p ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((env-wasm (sh/getenv "ALIEN_MEDIA_WASM"))
+         (wasm-path (if (and env-wasm (not (equal env-wasm "")) (sh/file-p env-wasm))
+                      env-wasm
+                      (sh/path-join tmp "alien_browser_media.wasm")))
+         (env-full (sh/getenv "ALIEN_FULL_WASM"))
+         (full-path (if (and env-full (not (equal env-full "")) (sh/file-p env-full))
+                      env-full
+                      (sh/path-join tmp "alien_browser.wasm")))
+         (env-shell (sh/getenv "ALIEN_SHELL_WASM"))
+         (shell-path (if (and env-shell (not (equal env-shell "")) (sh/file-p env-shell))
+                       env-shell
+                       (sh/path-join tmp "alien_browser_shell.wasm")))
+         (min-dir (sh/path-join tmp "min"))
+         (script-path (sh/path-join tmp "verify_w10p.mjs"))
+         (p 0)
+         (p (if (equal wasm-path (sh/path-join tmp "alien_browser_media.wasm"))
+              (let ((cr (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "-O1"
+                                           "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call"
+                                           "--lib-dir" "lib"
+                                           "--file" "examples/alien_browser/browser_wasm_media.aln"
+                                           "--out-obj" wasm-path) "")))
+                (chk (fx= (at cr 0) 0) (cat "compile browser_wasm_media.aln failed: " (at cr 1) (at cr 2)) p))
+              p))
+         (p (if (equal full-path (sh/path-join tmp "alien_browser.wasm"))
+              (let ((cr (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "-O1"
+                                           "--wasm-strip" "--wasm-compact" "--gc-size" "4194304"
+                                           "--wasm-no-eh" "--wasm-no-tail-call"
+                                           "--lib-dir" "lib"
+                                           "--file" "examples/alien_browser/browser_wasm.aln"
+                                           "--out-obj" full-path) "")))
+                (chk (fx= (at cr 0) 0) (cat "compile browser_wasm.aln failed: " (at cr 1) (at cr 2)) p))
+              p))
+         (p (if (equal shell-path (sh/path-join tmp "alien_browser_shell.wasm"))
+              (let ((cr (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "-O1"
+                                           "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call"
+                                           "--lib-dir" "lib"
+                                           "--file" "examples/alien_browser/browser_wasm_shell.aln"
+                                           "--out-obj" shell-path) "")))
+                (chk (fx= (at cr 0) 0) (cat "compile browser_wasm_shell.aln failed: " (at cr 1) (at cr 2)) p))
+              p))
+         (mr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                "examples/alien_browser/web/minify_web_assets.aln" "--" min-dir) ""))
+         (p (chk (fx= (at mr 0) 0) (cat "minify_web_assets.aln failed: " (at mr 1) (at mr 2)) p))
+         (p (check-min-assets (web-min-assets) min-dir p))
+         (p (static-checks min-dir p))
+         (p (check-minify-css-safe tmp p))
+         (_ (write-file script-path (node-verify-script)))
+         (nr (sh/exec-cmd (list "node" script-path wasm-path full-path shell-path min-dir) ""))
+         (p (chk (and (fx= (at nr 0) 0)
+                      (s/contains (at nr 1) "DIRTY_MASK1_4M_OK opaque=4096000 in_tile=65536 out_tile=0")
+                      (s/contains (at nr 1) "NODE_W10P_OK"))
+                 (cat "node W10P checks failed:\n" (at nr 1) (at nr 2)) p)))
+    (print (cat "W10P_AML_CSS_OK (" (str p) " checks)\n"))
+    0))
+
+;; Compile `browser_wasm_media.aln` if `ALIEN_MEDIA_WASM` is unset, minify assets, and run all checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "ab-w10p-" (lambda ((tmp str)) -> i64 (run-w10p tmp))))

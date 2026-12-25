@@ -265,26 +265,18 @@
 
 ;; Untrusted image & data:image/* decoding is strictly sandboxed inside dedicated 64 MiB `alien_browser_imgdec.wasm`
 ;; (Diet Wave 9: removes ~450 KiB duplicate PNG/JPEG/GIF/WebP/SVG decoders from `alien_browser_media.wasm`).
-(def browser-media-decode-image-rgba ((in-ptr any) (in-len i64) (max-dim i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let ((_ (and (not (ffi-ptr-null? in-ptr)) (not (ffi-ptr-null? out-ptr)) (fx>= in-len 0) (fx>= max-dim 0) (fx>= out-cap 0))))
-    -1))
+(def browser-media-decode-image-rgba ((in-ptr any) (in-len i64) (max-dim i64) (out-ptr any) (out-cap i64)) -> i64 !ffi -1)
 
 ;; Refuse data-URI pixels here: the 64 MiB image sandbox decodes them.
-(def browser-media-decode-data-uri-rgba ((uri-ptr any) (uri-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let ((_ (and (not (ffi-ptr-null? uri-ptr)) (not (ffi-ptr-null? out-ptr)) (fx>= uri-len 0) (fx>= out-cap 0))))
-    -1))
+(def browser-media-decode-data-uri-rgba ((uri-ptr any) (uri-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi -1)
 
 ;; Extract inline `data:image/*` and serialized `<svg>` items from raw HTML (shared with 64 MiB imgdec sandbox).
 (def browser-media-inline-media-json ((html-ptr any) (html-len i64) (max-items i64)
                                       (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< html-len 0) (fx> html-len 2097152) (fx< out-cap 0)
-         (and (fx> html-len 0) (ffi-ptr-null? html-ptr))) -1)
+    ((or (bad-input? html-ptr html-len 2097152) (fx< out-cap 0)) -1)
     ((fx= html-len 0) (write-out "[]" out-ptr out-cap))
-    (t
-     (with-arena
-       (let ((cap (cond ((fx< max-items 1) 1) ((fx> max-items 64) 64) (t max-items))))
-         (write-out (wmc/web-h5-inline-media-json (ffi-read-str html-ptr html-len) cap) out-ptr out-cap))))))
+    (t (with-arena (write-out (wmc/web-h5-inline-media-json (ffi-read-str html-ptr html-len) (clampi max-items 1 64)) out-ptr out-cap)))))
 
 (export-c "browser_media_inline_media_json" browser-media-inline-media-json
   ((html-ptr c-ptr) (html-len i64) (max-items i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
@@ -295,12 +287,10 @@
     -1
     (with-arena
       (match (osb/browser-os-boot-v2 1 "wasm-playground")
-        ((res/Err e)
-         (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
+        ((res/Err e) (err-out e out-buf out-cap))
         ((res/Ok bs0)
          (match (osb/os-browser-recycle-slot bs0 "tab-0")
-           ((res/Err e)
-            (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
+           ((res/Err e) (err-out e out-buf out-cap))
            ((res/Ok bs1)
             (write-out (cat (cat "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":" (str (osb/browserosstate-next-nav-id bs1))) ",\"lean4_theorems\":850,\"lean4_theorems_total\":871,\"security_assertions\":1729,\"wasm_tier\":\"4-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lazy-media\",\"aosn1_backend\":3,\"aosd1_confined\":true,\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
@@ -447,7 +437,7 @@
               (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "playground.alien.dev" 443 nil))
               (apol (sv/audit-default-policy)))
          (match (ap/aml-parse src)
-           ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
+           ((res/Err e) (err-out e out-buf out-cap))
            ((res/Ok doc)
             (let* ((rep (sv/aml-sec-audit doc orig apol))
                    (ok-s (if (sv/secreport-ok rep) "true" "false"))
@@ -468,7 +458,7 @@
        (let* ((src (ffi-read-str in-ptr in-len)) (q (ffi-read-str q-ptr q-len))
               (lims (lim/browser-default-limits)))
          (match (ap/aml-parse-opts src lims)
-           ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
+           ((res/Err e) (err-out e out-buf out-cap))
            ((res/Ok doc)
             (let* ((env (lay/make-layoutenv (* 640 16) (* 360 16) t 0 nil nil lims))
                    (lb (lay/layout-aml-doc doc env))
@@ -623,19 +613,22 @@
          (dy (clampi scroll-px 0 4194304)))
     (if (fx= dy 0) s1 (match (sess/session-scroll s1 dy) ((res/Ok x) x) ((res/Err _) s1)))))
 
-;; Exact same DPR cap as `browser_wasm_web.aln` and `browser_shell_ui.aln` (`clamp(16..48)`, then `min(d0, 40960/vw, 25600/vh)` floor `8`).
+;; Exact same DPR cap as `browser_wasm_web.aln` and `browser_shell_ui.aln` (`clamp(8..64)`, then `min(d0, 40960/vw, 25600/vh)` floor `8`).
 (def- eff-dpr-q4 ((vw i64) (vh i64) (dpr-q4 i64)) -> i64
-  (let* ((d0 (clampi dpr-q4 16 48))
-         (dw (lim/lim-fxd 40960 (if (fx> vw 1) vw 1)))
-         (dh (lim/lim-fxd 25600 (if (fx> vh 1) vh 1)))
+  (let* ((d0 (clampi dpr-q4 8 64))
+         (dw (lim/lim-fxd 40960 (clampi vw 1 5120)))
+         (dh (lim/lim-fxd 25600 (clampi vh 1 3200)))
          (d1 (if (fx< d0 dw) d0 dw))
          (d2 (if (fx< d1 dh) d1 dh)))
     (if (fx> d2 8) d2 8)))
 
-;; Device-pixel canvas size for a CSS viewport at Q4 scale.
+;; Device-pixel size for one CSS viewport axis at Q4 scale (matches `v17-viewport-desc` and `browser_shell_ui.aln`).
+(def- phys-axis ((d i64) (hi i64) (dq i64) (max-px i64)) -> i64
+  (clampi (fxshr (fx+ (fx* (clampi d 1 hi) dq) 15) 4) 1 max-px))
+
+;; Device-pixel canvas size for a CSS viewport at Q4 scale (matches `v17-viewport-desc` and `browser_shell_ui.aln`).
 (def- phys-dims ((vw i64) (vh i64) (dq i64)) -> (pair i64 i64)
-  (cons (vs/sec-wasm-viewport-dim-clamp (clampi vw 1 4096) dq 1 2560)
-        (vs/sec-wasm-viewport-dim-clamp (clampi vh 1 4096) dq 1 1600)))
+  (cons (phys-axis vw 5120 dq 2560) (phys-axis vh 3200 dq 1600)))
 
 ;; Theme background color for AML pages.
 (def- aml-bg ((dark i64)) -> i64
@@ -650,12 +643,12 @@
 
 ;; Tint each repainted tile named by the low 30 bits of `mask`.
 (def- overlay-dirty-tiles! ((buf !u8-vec) (w i64) (h i64) (mask i64) (tx i64) (ty i64)
-                            (nx i64) (ny i64) (idx i64)) -> !u8-vec
+                            (nx i64) (ny i64) (idx i64) (plim lim/BrowserLimits)) -> !u8-vec
   (cond
     ((fx>= ty ny) buf)
-    ((fx>= tx nx) (overlay-dirty-tiles! buf w h mask 0 (fx+ ty 1) nx ny idx))
+    ((fx>= tx nx) (overlay-dirty-tiles! buf w h mask 0 (fx+ ty 1) nx ny idx plim))
     ((or (fx>= idx 30) (fx= (fxand (fxshr mask idx) 1) 0))
-     (overlay-dirty-tiles! buf w h mask (fx+ tx 1) ty nx ny (fx+ idx 1)))
+     (overlay-dirty-tiles! buf w h mask (fx+ tx 1) ty nx ny (fx+ idx 1) plim))
     (t
      (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
             (x1 (let ((v (fx+ x0 256))) (if (fx< v w) v w)))
@@ -664,8 +657,8 @@
             (vp (lay/make-rectq4 0 0 (fxshl w 4) (fxshl h 4)))
             (cmds (list (pt/DFillRect rc 1072693312) (pt/DStrokeRect rc 48 1072693503)))
             (fr (pt/make-validatedframe "ov" 1 1 vp cmds nil))
-            ((b1 !u8-vec) (pt/compositor-paint-overlay-buf! buf fr w h nil (map) (lim/browser-default-limits))))
-       (overlay-dirty-tiles! b1 w h mask (fx+ tx 1) ty nx ny (fx+ idx 1))))))
+            ((b1 !u8-vec) (pt/compositor-paint-overlay-buf! buf fr w h nil (map) plim)))
+       (overlay-dirty-tiles! b1 w h mask (fx+ tx 1) ty nx ny (fx+ idx 1) plim)))))
 
 ;; Render an interactive `.aml` page at native HiDPI physical resolution in lazy Media module.
 (def browser-render-aml-hidpi-rgba ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
@@ -673,23 +666,32 @@
   (cond
     ((or (fx< src-len 0) (fx< out-cap 0) (fx> src-len 2097152) (ffi-ptr-null? src-ptr) (fx< vw 1) (fx< vh 1)) -1)
     (t
-     (let* ((dq (eff-dpr-q4 vw vh dpr-q4)) (wh (phys-dims vw vh dq))
-            (pw (car wh)) (ph (cdr wh)) (need (fx* (fx* pw ph) 4)) (st (bm-state)))
-       (if (or (ffi-ptr-null? out-buf) (fx< out-cap need)) (fx- -1 need)
-         (with-arena
-           (let* ((bg (aml-bg dark)) (font (bmstate-f0 st))
-                  (s (aml-hidpi-session (ffi-read-str src-ptr src-len) pw ph bg font state-n
-                       (lim/lim-fxd (fx* (clampi scroll-y 0 1048576) dq) 16))))
-             (if (null s) -1
-               (let ((fr (sess/browsersession-frame s)))
-                 (if (null fr) -1
-                   (let* (((b0 !u8-vec) (r/buf-make pw ph))
-                          ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 fr pw ph bg font (bmstate-a0 st)
-                                          (sess/browsersession-bitmaps s) (lim/browser-default-limits)))
-                          ((b2 !u8-vec) (if (fx> dirty-mask 0)
-                                          (overlay-dirty-tiles! b1 pw ph dirty-mask 0 0
-                                            (fxshr (fx+ pw 255) 8) (fxshr (fx+ ph 255) 8) 0) b1)))
-                     (ffi-write-bytes out-buf out-cap b2) need)))))))))))
+     (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
+            (wh (phys-dims vw vh dq))
+            (pw (car wh))
+            (ph (cdr wh))
+            (need (fx* (fx* pw ph) 4))
+            (st (bm-state)))
+       (cond
+         ((not (lim/budget-pixel-ok? pw ph 4096000)) -1)
+         ((or (ffi-ptr-null? out-buf) (fx< out-cap need)) (fx- -1 need))
+         (t
+          (with-arena
+            (let* ((bg (aml-bg dark)) (font (bmstate-f0 st))
+                   (s (aml-hidpi-session (ffi-read-str src-ptr src-len) pw ph bg font state-n
+                        (lim/lim-fxd (fx* (clampi scroll-y 0 1048576) dq) 16))))
+              (if (null s) -1
+                (let ((fr (sess/browsersession-frame s)))
+                  (if (null fr) -1
+                    (let* ((plim (lim/lim-iv-s! (i64-vec-make 33 0) 10 4096000))
+                           ((b0 !u8-vec) (r/buf-make pw ph)))
+                      (if (not (fx= (u8-vec-len b0) need)) -1
+                        (let* (((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 fr pw ph bg font (bmstate-a0 st)
+                                               (sess/browsersession-bitmaps s) plim))
+                               ((b2 !u8-vec) (if (fx> dirty-mask 0)
+                                               (overlay-dirty-tiles! b1 pw ph dirty-mask 0 0
+                                                 (fxshr (fx+ pw 255) 8) (fxshr (fx+ ph 255) 8) 0 plim) b1)))
+                          (if (fx= (ffi-write-bytes out-buf out-cap b2) need) need -1)))))))))))))))
 
 ;; Dispatch a click (CSS px) on the HiDPI AML layout in lazy Media module.
 (def browser-aml-hidpi-click-json ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
@@ -701,10 +703,10 @@
        (let* ((dq (eff-dpr-q4 vw vh dpr-q4)) (wh (phys-dims vw vh dq))
               (s0 (aml-hidpi-session (ffi-read-str src-ptr src-len) (car wh) (cdr wh) 0 (bmstate-f0 (bm-state)) state-n
                     (lim/lim-fxd (fx* (clampi scroll-y 0 1048576) dq) 16))))
-         (if (null s0) (write-out "{\"ok\":false,\"error\":\"AML load failed\"}" out-buf out-cap)
+         (if (null s0) (err-out "AML load failed" out-buf out-cap)
            (match (sess/session-click s0 (lim/lim-fxd (fx* (clampi x-px -65536 65536) dq) 16)
                                          (lim/lim-fxd (fx* (clampi y-px -65536 65536) dq) 16))
-             ((res/Err e) (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
+             ((res/Err e) (err-out e out-buf out-cap))
              ((res/Ok s1) (write-out (cat (cat (cat (cat "{\"ok\":true,\"state_n\":" (str (session-state-i64 s1))) ",\"nav_url\":") (json/quote-str (sess/browsersession-last-nav-url s1))) "}")
                                      out-buf out-cap)))))))))
 
@@ -965,11 +967,11 @@
     (with-arena
       (cond
         ((or (fx< in-len 16) (fx> in-len 1152) (ffi-ptr-null? in-ptr))
-         (write-out "{\"ok\":false,\"error\":\"ERR_FORMAT: .ampk prefix must be 16..1152 B\"}" out-buf out-cap))
+         (err-out "ERR_FORMAT: .ampk prefix must be 16..1152 B" out-buf out-cap))
         (t
          (let ((s (ffi-read-str in-ptr in-len)))
            (if (not (lim/lim-se? (sub s 0 4) "AMPK"))
-             (write-out "{\"ok\":false,\"error\":\"ERR_FORMAT: invalid AMPK magic\"}" out-buf out-cap)
+             (err-out "ERR_FORMAT: invalid AMPK magic" out-buf out-cap)
              (write-out (cat (cat (cat (cat "{\"ok\":true,\"version\":" (str (bytes-u32-at s 4))) ",\"bytes\":") (str in-len)) "}")
                         out-buf out-cap))))))))
 
@@ -1192,12 +1194,10 @@
              (sh-inline-md-go s (fx+ ce 2) n base nsq npa nbq ce
                (strbuf-push-str! sb (cat (cat "<b>" (sh-esc-html (sub s (fx+ i 2) ce))) "</b>")))
              (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq ce (strbuf-push-byte! sb b)))))
-        ((fx= b 38) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&amp;")))
-        ((fx= b 60) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&lt;")))
-        ((fx= b 62) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&gt;")))
-        ((fx= b 34) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&quot;")))
-        ((fx= b 39) (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-str! sb "&#39;")))
-        (t (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst (strbuf-push-byte! sb b)))))))
+        (t
+         (let ((esc (cond ((fx= b 38) "&amp;") ((fx= b 60) "&lt;") ((fx= b 62) "&gt;") ((fx= b 34) "&quot;") ((fx= b 39) "&#39;") (t ""))))
+           (sh-inline-md-go s (fx+ i 1) n base nsq npa nbq nst
+             (if (fx= (len esc) 0) (strbuf-push-byte! sb b) (strbuf-push-str! sb esc)))))))))
 
 ;; Render safe inline Markdown for one line into escaped HTML in O(n) time.
 (def- sh-inline-md ((s str) (base str)) -> str
@@ -1247,14 +1247,20 @@
           (if (fx> (len v) 0) v fallback))
         (sh-jina-title-go s (if (fx< nl 0) n (fx+ nl 1)) n fallback)))))
 
+;; Close an open Markdown unordered list if `in-list` is set.
+(def- sh-close-ul! ((in-list bool) (sb !strbuf)) -> !strbuf
+  (if in-list (strbuf-push-str! sb "</ul>\n") sb))
+
+;; Wrap accumulated code-fence text in an escaped `<pre><code>` block.
+(def- sh-code-blk ((code-sb !strbuf)) -> str
+  (cat (cat "<pre><code>" (sh-esc-html (strbuf-to-str code-sb))) "</code></pre>\n"))
+
 ;; Compile Markdown lines[idx..n) into bounded (<= 400 blocks) HTML fragments plus has-h1 flag.
 (def- sh-md-lines-go ((lines (vec str)) (idx i64) (n i64) (url str) (in-list bool) (in-code bool)
                       (code-n i64) (code-sb !strbuf) (parts-n i64) (has-h1 bool) (sb !strbuf)) -> (pair str bool)
   (if (or (fx>= idx n) (fx>= parts-n 400))
-    (let* (((sb1 !strbuf) (if (and in-code (fx> code-n 0))
-                            (strbuf-push-str! sb (cat (cat "<pre><code>" (sh-esc-html (strbuf-to-str code-sb))) "</code></pre>\n"))
-                            sb))
-           ((sb2 !strbuf) (if in-list (strbuf-push-str! sb1 "</ul>\n") sb1)))
+    (let* (((sb1 !strbuf) (if (and in-code (fx> code-n 0)) (strbuf-push-str! sb (sh-code-blk code-sb)) sb))
+           ((sb2 !strbuf) (sh-close-ul! in-list sb1)))
       (cons (strbuf-to-str sb2) has-h1))
     (let* ((ln (at lines idx))
            (t0 (sh-trim ln))
@@ -1262,63 +1268,48 @@
       (cond
         ((sh-starts-ci? t0 "```" 0)
          (if in-code
-           (let ((blk (cat (cat "<pre><code>" (sh-esc-html (strbuf-to-str code-sb))) "</code></pre>\n")))
-             (sh-md-lines-go lines (fx+ idx 1) n url in-list nil 0 (strbuf-new 64)
-               (fx+ parts-n 1) has-h1 (strbuf-push-str! sb blk)))
-           (let (((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
-             (sh-md-lines-go lines (fx+ idx 1) n url nil t 0 (strbuf-new 256) parts-n has-h1 sb1))))
+           (sh-md-lines-go lines (fx+ idx 1) n url in-list nil 0 (strbuf-new 64)
+             (fx+ parts-n 1) has-h1 (strbuf-push-str! sb (sh-code-blk code-sb)))
+           (sh-md-lines-go lines (fx+ idx 1) n url nil t 0 (strbuf-new 256) parts-n has-h1 (sh-close-ul! in-list sb))))
         (in-code
          (let (((csb1 !strbuf) (if (fx< code-n 400)
                                  (strbuf-push-str! (if (fx> code-n 0) (strbuf-push-byte! code-sb 10) code-sb) ln)
                                  code-sb)))
            (sh-md-lines-go lines (fx+ idx 1) n url in-list t (fx+ code-n 1) csb1 parts-n has-h1 sb)))
         ((fx= tn 0)
-         (let (((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
-           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb parts-n has-h1 sb1)))
+         (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb parts-n has-h1 (sh-close-ul! in-list sb)))
         ((sh-hr-line? t0 0 tn)
-         (let (((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
-           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
-             (strbuf-push-str! sb1 "<hr>\n"))))
+         (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+           (strbuf-push-str! (sh-close-ul! in-list sb) "<hr>\n")))
         ((fx> (sh-atx-level t0 0 tn) 0)
          (let* ((lvl (sh-atx-level t0 0 tn))
                 (tag (str lvl))
-                (txt (sh-trim (sub t0 (fx+ lvl 1) tn)))
-                (inl (sh-inline-md txt url))
-                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
+                (inl (sh-inline-md (sh-trim (sub t0 (fx+ lvl 1) tn)) url)))
            (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1)
-             (or has-h1 (fx= lvl 1)) (strbuf-push-str! sb1 (cat (cat (cat (cat (cat (cat "<h" tag) ">") inl) "</h") tag) ">\n")))))
+             (or has-h1 (fx= lvl 1))
+             (strbuf-push-str! (sh-close-ul! in-list sb) (cat (cat (cat (cat (cat (cat "<h" tag) ">") inl) "</h") tag) ">\n")))))
         ((and (fx< (fx+ idx 1) n)
               (let ((nxt (sh-trim (at lines (fx+ idx 1)))))
                 (sh-all-ch? nxt 61 0 (len nxt))))
-         (let* ((inl (sh-inline-md t0 url))
-                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
-           (sh-md-lines-go lines (fx+ idx 2) n url nil nil 0 code-sb (fx+ parts-n 1) t
-             (strbuf-push-str! sb1 (cat (cat "<h1>" inl) "</h1>\n")))))
+         (sh-md-lines-go lines (fx+ idx 2) n url nil nil 0 code-sb (fx+ parts-n 1) t
+           (strbuf-push-str! (sh-close-ul! in-list sb) (cat (cat "<h1>" (sh-inline-md t0 url)) "</h1>\n"))))
         ((and (fx< (fx+ idx 1) n) (fx< tn 120)
               (let ((nxt (sh-trim (at lines (fx+ idx 1)))))
                 (sh-all-ch? nxt 45 0 (len nxt))))
-         (let* ((inl (sh-inline-md t0 url))
-                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
-           (sh-md-lines-go lines (fx+ idx 2) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
-             (strbuf-push-str! sb1 (cat (cat "<h2>" inl) "</h2>\n")))))
+         (sh-md-lines-go lines (fx+ idx 2) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+           (strbuf-push-str! (sh-close-ul! in-list sb) (cat (cat "<h2>" (sh-inline-md t0 url)) "</h2>\n"))))
         ((and (fx>= tn 2) (fx= (lim/lim-b-at t0 1) 32)
               (let ((b0 (lim/lim-b-at t0 0))) (or (fx= b0 45) (fx= b0 42) (fx= b0 43))))
-         (let* ((txt (sh-trim (sub t0 2 tn)))
-                (inl (sh-inline-md txt url))
+         (let* ((inl (sh-inline-md (sh-trim (sub t0 2 tn)) url))
                 ((sb1 !strbuf) (if in-list sb (strbuf-push-str! sb "<ul>\n"))))
            (sh-md-lines-go lines (fx+ idx 1) n url t nil 0 code-sb (fx+ parts-n 1) has-h1
              (strbuf-push-str! sb1 (cat (cat "<li>" inl) "</li>\n")))))
         ((and (fx>= tn 2) (fx= (lim/lim-b-at t0 0) 62) (fx= (lim/lim-b-at t0 1) 32))
-         (let* ((txt (sub t0 2 tn))
-                (inl (sh-inline-md txt url))
-                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
-           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
-             (strbuf-push-str! sb1 (cat (cat "<blockquote>" inl) "</blockquote>\n")))))
+         (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+           (strbuf-push-str! (sh-close-ul! in-list sb) (cat (cat "<blockquote>" (sh-inline-md (sub t0 2 tn) url)) "</blockquote>\n"))))
         (t
-         (let* ((inl (sh-inline-md t0 url))
-                ((sb1 !strbuf) (if in-list (strbuf-push-str! sb "</ul>\n") sb)))
-           (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
-             (strbuf-push-str! sb1 (cat (cat "<p>" inl) "</p>\n")))))))))
+         (sh-md-lines-go lines (fx+ idx 1) n url nil nil 0 code-sb (fx+ parts-n 1) has-h1
+           (strbuf-push-str! (sh-close-ul! in-list sb) (cat (cat "<p>" (sh-inline-md t0 url)) "</p>\n"))))))))
 
 ;; Convert Jina Reader Markdown string into a themed, escaped HTML5 page.
 (def- sh-jina-to-html ((raw str) (url str) (dk bool)) -> str
