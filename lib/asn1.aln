@@ -612,16 +612,28 @@
                 (let* ((u0 (fx- q0 808464432)) (u1 (fx- q1 808464432)) (u2 (fx- q2 808464432))
                        (a (d2-lo u0)) (mo (d2-hi u0)) (dy (d2-lo u1)) (hr (d2-hi u1)) (mi (d2-lo u2)) (sc (d2-hi u2))
                        (y (if utc (fx+ (if (fx>= a 50) 1900 2000) a) (fx+ (fx* (d2-lo (fx- qc 808464432)) 100) a)))
-                       (dm (cond ((or (fx< mo 1) (fx> mo 12)) 0) ((fx= mo 2) (if (and (fx= (fxand y 3) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))) 29 28)) ((not (fx= (fxand (fxshr 5546 mo) 1) 0)) 31) (t 30))))
+                       (dm (cond ((or (fx< mo 1) (fx> mo 12)) 0) ((fx= mo 2) (if (and (fx= (fxand y 3) 0) (or utc (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))) 29 28)) ((not (fx= (fxand (fxshr 5546 mo) 1) 0)) 31) (t 30))))
                   (and (fx> y 0) (fx>= dy 1) (fx<= dy dm) (fx<= hr 23) (fx<= mi 59) (fx<= sc 59)))))))
-  ;; Inline ASCII check for DER UTF8String/IA5String of length lb <= 32 via u64/u32/u16 SWAR (0 non-tail calls).
+  ;; Fast 13-byte UTCTime validator ("YYMMDDHHMMSSZ") avoiding GeneralizedTime century/fxmod branches on X.509 v3 certs.
+  (def- vdf-utc-ok? ((s str) (body i64)) -> bool
+    (and (fx= (byte s (fx+ body 12)) 90)
+         (let ((q0 (bytes-u32-at s body)) (q1 (bytes-u32-at s (fx+ body 4))) (q2 (bytes-u32-at s (fx+ body 8))))
+           (and (fx= (fxand (fxor (d4-bad q0) (fxor (d4-bad q1) (d4-bad q2))) 2155905152) 0)
+                (let* ((u0 (fx- q0 808464432)) (u1 (fx- q1 808464432)) (u2 (fx- q2 808464432))
+                       (a (d2-lo u0)) (mo (d2-hi u0)) (dy (d2-lo u1)) (hr (d2-hi u1)) (mi (d2-lo u2)) (sc (d2-hi u2))
+                       (dm (cond ((or (fx< mo 1) (fx> mo 12)) 0) ((fx= mo 2) (if (fx= (fxand a 3) 0) 29 28)) ((not (fx= (fxand (fxshr 5546 mo) 1) 0)) 31) (t 30))))
+                  (and (fx>= dy 1) (fx<= dy dm) (fx<= hr 23) (fx<= mi 59) (fx<= sc 59)))))))
+  ;; Inline ASCII check for DER UTF8String/IA5String of length lb <= 32 via u64/u32/u16 SWAR (common 8..32B first).
   (defmacro vdf-ascii-ok? (s body q lb)
-    `(cond ((fx= ,lb 0) t) ((fx= ,lb 1) (fx< (byte ,s ,body) 128))
-           ((fx<= ,lb 4) (fx= (fxand (fxor (bytes-u16-at ,s ,body) (bytes-u16-at ,s (fx- ,q 2))) 32896) 0))
-           ((fx<= ,lb 8) (fx= (fxand (fxor (bytes-u32-at ,s ,body) (bytes-u32-at ,s (fx- ,q 4))) 2155905152) 0))
-           ((fx<= ,lb 16) (u64= (u64-and (u64-or (bytes-u64-at ,s ,body) (bytes-u64-at ,s (fx- ,q 8))) 9259542123273814144) 0))
-           ((fx<= ,lb 32) (u64= (u64-and (u64-or (u64-or (bytes-u64-at ,s ,body) (bytes-u64-at ,s (fx+ ,body 8))) (u64-or (bytes-u64-at ,s (fx- ,q 16)) (bytes-u64-at ,s (fx- ,q 8)))) 9259542123273814144) 0))
-           (t nil)))
+    `(if (fx>= ,lb 8)
+       (if (fx<= ,lb 16)
+         (u64= (u64-and (u64-or (bytes-u64-at ,s ,body) (bytes-u64-at ,s (fx- ,q 8))) 9259542123273814144) 0)
+         (and (fx<= ,lb 32)
+              (u64= (u64-and (u64-or (u64-or (bytes-u64-at ,s ,body) (bytes-u64-at ,s (fx+ ,body 8))) (u64-or (bytes-u64-at ,s (fx- ,q 16)) (bytes-u64-at ,s (fx- ,q 8)))) 9259542123273814144) 0)))
+       (cond ((fx>= ,lb 4) (fx= (fxand (fxor (bytes-u32-at ,s ,body) (bytes-u32-at ,s (fx- ,q 4))) 2155905152) 0))
+             ((fx>= ,lb 2) (fx= (fxand (fxor (bytes-u16-at ,s ,body) (bytes-u16-at ,s (fx- ,q 2))) 32896) 0))
+             ((fx= ,lb 1) (fx< (byte ,s ,body) 128))
+             (t t))))
   ;; Inline validator for fused 1-child RDN SET{SEQ{3B-OID, 2B-PrintableString|ASCII-UTF8String}} (0 calls in view-dec-fast).
   (defmacro vdf-rdn-ok? (s body q lb)
     `(and (fx= (bytes-u32-at ,s ,body) (fxor 50724912 (fxshl (fx- ,lb 2) 8)))
@@ -652,13 +664,17 @@
                           (vdf-ext-run s q end (fx- rem 4)))
                          (t -1)))
                  -1)))))
-  ;; Leaf scanner for X.509 Validity SEQ{UTCTime|GenTime, UTCTime|GenTime} (non-inlined to keep vdf-x509-ok? compact in L1i).
+  ;; Leaf scanner for X.509 Validity SEQ{UTCTime|GenTime, UTCTime|GenTime} (fast 30B dual-UTCTime path + general fallback).
   (def- vdf-val-ok? ((s str) (p i64) (q i64)) -> bool
-    (if (fx< p 0) (vdf-val-ok? s 0 q)
-      (let* ((h0 (bytes-u16-at s p)) (t0 (fxand h0 255)) (l0 (fxshr h0 8)) (u0 (fx= t0 23)) (p1 (fx+ (fx+ p 2) l0)))
-        (and (or (and u0 (fx= l0 13)) (and (fx= t0 24) (fx= l0 15))) (fx< (fx+ p1 2) q) (vdf-time-ok? s (fx+ p 2) p1 u0)
-             (let* ((h1 (bytes-u16-at s p1)) (t1 (fxand h1 255)) (l1 (fxshr h1 8)) (u1 (fx= t1 23)))
-               (and (or (and u1 (fx= l1 13)) (and (fx= t1 24) (fx= l1 15))) (fx= (fx+ (fx+ p1 2) l1) q) (vdf-time-ok? s (fx+ p1 2) q u1)))))))
+    (cond
+      ((fx< p 0) (vdf-val-ok? s 0 q))
+      ((and (fx= (fx- q p) 30) (fx= (bytes-u16-at s p) 3351) (fx= (bytes-u16-at s (fx+ p 15)) 3351))
+       (and (vdf-utc-ok? s (fx+ p 2)) (vdf-utc-ok? s (fx+ p 17))))
+      (t
+       (let* ((h0 (bytes-u16-at s p)) (t0 (fxand h0 255)) (l0 (fxshr h0 8)) (u0 (fx= t0 23)) (p1 (fx+ (fx+ p 2) l0)))
+         (and (or (and u0 (fx= l0 13)) (and (fx= t0 24) (fx= l0 15))) (fx< (fx+ p1 2) q) (vdf-time-ok? s (fx+ p 2) p1 u0)
+              (let* ((h1 (bytes-u16-at s p1)) (t1 (fxand h1 255)) (l1 (fxshr h1 8)) (u1 (fx= t1 23)))
+                (and (or (and u1 (fx= l1 13)) (and (fx= t1 24) (fx= l1 15))) (fx= (fx+ (fx+ p1 2) l1) q) (vdf-time-ok? s (fx+ p1 2) q u1))))))))
   ;; Advance view-dec-reg to next sibling or pop up to 3 completed 16-bit frame ends in one register (zero heap stack).
   (defmacro vdr-next (s q end ends rd1)
     `(cond ((fx= ,ends 0) (if (fx= ,q ,end) 1 0)) ((fx< ,q ,end) (view-dec-reg ,s ,q ,end ,ends ,rd1))
@@ -1399,81 +1415,79 @@
   (def- skip-lines ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 10) (fx= b 13))))
       (skip-lines s (after-line s i n) n) i))
-  ;; Fast 64-col LF PEM body copier (2x65 unrolled; defers validation to strict b64/base64-decode).
-  (def- pem-body-fast ((s str) (i i64) (end-pos i64) (acc !strbuf)) -> !strbuf
-    (cond
-      ((fx<= (fx+ i 130) end-pos)
-       (if (and (fx= (byte s (fx+ i 64)) 10) (fx= (byte s (fx+ i 129)) 10)
-                (not (fx= (byte s i) 45)) (not (fx= (byte s (fx+ i 65)) 45)))
-         (pem-body-fast s (fx+ i 130) end-pos
-           (strbuf-push-slice! (strbuf-push-slice! acc s i (fx+ i 64)) s (fx+ i 65) (fx+ i 129)))
-         (strbuf-push-byte! (strbuf-clear! acc) 10)))
-      ((fx<= (fx+ i 65) end-pos)
-       (if (and (fx= (byte s (fx+ i 64)) 10) (not (fx= (byte s i) 45)))
-         (pem-body-fast s (fx+ i 65) end-pos (strbuf-push-slice! acc s i (fx+ i 64)))
-         (strbuf-push-byte! (strbuf-clear! acc) 10)))
-      ((fx= i end-pos) acc)
-      ((and (fx< (fx+ i 1) end-pos) (fx= (byte s (fx- end-pos 1)) 10) (not (fx= (byte s i) 45)))
-       (strbuf-push-slice! acc s i (fx- end-pos 1)))
-      (t (strbuf-push-byte! (strbuf-clear! acc) 10))))
-  ;; Accumulate folded Base64 in one buffer for CRLF, short-line, or malformed PEM inputs.
-  (def- pem-body ((s str) (i i64) (n i64) (nl i64) (cr i64) (label str) (ending str) (acc !strbuf)) -> (values (? Pem) i64)
+  ;; Find the earliest LF or CR at or after i in s[i..n) in strict O(end - i) time via non-overlapping doubling windows.
+  (def- find-eol ((s str) (i i64) (n i64) (win i64)) -> i64
+    (if (fx>= i n) n
+      (let* ((lim (if (fx< (fx- n i) win) n (fx+ i win))) (p (line-end s i lim)))
+        (if (or (fx< p lim) (fx= lim n)) p (find-eol s lim n (fxshl win 1))))))
+  ;; Accumulate folded Base64 in one buffer for CRLF, short-line, or malformed PEM inputs (strict O(N) per block).
+  (def- pem-body ((s str) (i i64) (n i64) (label str) (ending str) (acc !strbuf)) -> (values (? Pem) i64)
     (if (fx= i n) (values nil i)
-      (let* ((cr1 (if (fx< cr i) (find-byte-or s i n 13) cr))
-             (nl1 (if (fx< nl i) (find-byte-or s i n 10) nl))
-             (end (if (fx< cr1 nl1) cr1 nl1))
-             (next (after-line s end n)))
+      (let* ((end (find-eol s i n 64)) (next (after-line s end n)))
         (cond
           ((and (fx= (fx- end i) (len ending)) (string-eq-at s i ending))
            (match (b64/base64-decode (strbuf-to-str acc))
              ((r/Ok bytes) (values (vec 'pem-block label bytes) next))
              ((r/Err _) (values nil i))))
           ((or (fx= i end) (fx= (byte s i) 45)) (values nil i))
-          (else (pem-body s next n nl1 cr1 label ending (strbuf-push-slice! acc s i end)))))))
-  ;; Dispatch a matched BEGIN header to pem-body-fast via SIMD '-' scan; any non-Base64/CRLF/short-line byte triggers pem-body fallback.
+          (else (pem-body s next n label ending (strbuf-push-slice! acc s i end)))))))
+  ;; True when s[i..i+25) equals "-----END CERTIFICATE-----" followed by EOF, LF, or CR.
+  (def- pem-cert-end? ((s str) (i i64) (n i64)) -> bool
+    (let ((ep2 (fx+ i 25)))
+      (and (fx<= ep2 n) (u64= (bytes-u64-at s i) 4921947503096311085)
+           (u64= (bytes-u64-at s (fx+ i 8)) 5279988239644836640)
+           (u64= (bytes-u64-at s (fx+ i 16)) 3255307778118664515) (fx= (byte s (fx+ i 24)) 45)
+           (or (fx= ep2 n) (fx= (byte s ep2) 10) (fx= (byte s ep2) 13)))))
+  ;; Decode a matched BEGIN header directly via zero-copy PEM Base64 streaming; non-canonical inputs fall back to pem-body.
   (def- pem-start-body ((s str) (start i64) (n i64) (label str) (ending str)) -> (values (? Pem) i64)
-    (let ((ep (bytes-find-byte-in s start n 45)) (el (len ending)))
-      (if (or (fx< ep 0) (fx> (fx+ ep el) n) (not (string-eq-at s ep ending)))
-        (pem-body s start n -1 -1 label ending (strbuf-new 64))
-        (let ((ep2 (fx+ ep el)))
-          (if (or (fx= ep2 n) (fx= (byte s ep2) 10) (fx= (byte s ep2) 13))
-            (let* (((sb !strbuf) (pem-body-fast s start ep (strbuf-new (fx- ep start))))
-                   (b64s (strbuf-to-str sb)))
-              (if (and (fx= (len b64s) 1) (fx= (byte b64s 0) 10))
-                (pem-body s start n -1 -1 label ending (strbuf-new (fx- ep start)))
-                (match (b64/base64-decode b64s)
-                  ((r/Ok bytes) (values (vec 'pem-block label bytes) (after-line s ep2 n)))
-                  ((r/Err _) (pem-body s start n -1 -1 label ending (strbuf-new (fx- ep start)))))))
-            (pem-body s start n -1 -1 label ending (strbuf-new (fx- ep start))))))))
+    (let ((bytes (b64/base64-decode-pem-into! s start (strbuf-new 768))))
+      (if (null bytes)
+        (pem-body s start n label ending (strbuf-new 64))
+        (let* ((m (len bytes)) (full (fx/ m 48)) (rem (fx- m (fx* full 48)))
+               (ep (fx+ start (fx+ (fx* full 65) (if (fx= rem 0) 0 (fx+ (fxshl (fx/ (fx+ rem 2) 3) 2) 1))))))
+          (if (and (eq label "CERTIFICATE") (pem-cert-end? s ep n))
+            (values (vec 'pem-block label bytes) (after-line s (fx+ ep 25) n))
+            (let ((ep2 (fx+ ep (len ending))))
+              (if (and (fx<= ep2 n) (string-eq-at s ep ending) (or (fx= ep2 n) (fx= (byte s ep2) 10) (fx= (byte s ep2) 13)))
+                (values (vec 'pem-block label bytes) (after-line s ep2 n))
+                (pem-body s start n label ending (strbuf-new 64)))))))))
+  ;; True when s[i..i+28) equals "-----BEGIN CERTIFICATE-----\n".
+  (def- pem-cert-hdr? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 28) n) (u64= (bytes-u64-at s i) 5135583711884815661)
+         (u64= (bytes-u64-at s (fx+ i 8)) 5283938720244846153)
+         (u64= (bytes-u64-at s (fx+ i 16)) 3255334333833234758) (fx= (bytes-u32-at s (fx+ i 24)) 170732845)))
   ;; Require the BEGIN line at the current offset and carry its exact END line forward (fast path for CERTIFICATE).
   (def- pem-one ((s str) (i i64) (n i64)) -> (values (? Pem) i64)
     (cond
-      ((and (fx<= (fx+ i 28) n)
-            (u64= (bytes-u64-at s i) 5135583711884815661)
-            (u64= (bytes-u64-at s (fx+ i 8)) 5283938720244846153)
-            (u64= (bytes-u64-at s (fx+ i 16)) 3255334333833234758)
-            (fx= (bytes-u32-at s (fx+ i 24)) 170732845))
-       (pem-start-body s (fx+ i 28) n "CERTIFICATE" "-----END CERTIFICATE-----"))
+      ((pem-cert-hdr? s i n) (pem-start-body s (fx+ i 28) n "CERTIFICATE" "-----END CERTIFICATE-----"))
       ((not (string-eq-at s i "-----BEGIN ")) (values nil i))
       (t
-       (let* ((lo (fx+ i 11))
-              (lim (if (fx< (fx+ lo 134) n) (fx+ lo 134) n))
-              (end (line-end s lo lim))
-              (hi (fx- end 5)))
+       (let* ((lo (fx+ i 11)) (lim (if (fx< (fx+ lo 134) n) (fx+ lo 134) n))
+              (end (line-end s lo lim)) (hi (fx- end 5)))
          (if (and (between? (fx- hi lo) 1 128) (string-eq-at s hi "-----"))
            (let ((label (sub s lo hi)))
-             (if (label-ok? label)
-               (pem-start-body s (after-line s end n) n label (cat "-----END " label "-----"))
-               (values nil i)))
+             (if (label-ok? label) (pem-start-body s (after-line s end n) n label (cat "-----END " label "-----")) (values nil i)))
            (values nil i))))))
-  ;; Advance through a bundle on a single input buffer; no suffix is copied.
+  ;; Advance through a bundle on a single input buffer; fuses canonical CERTIFICATE blocks to avoid CPS bind closures.
   (def- pem-bundle ((s str) (p i64) (n i64) (left i64) (acc (list Pem))) -> (r/Option (list Pem))
-    (let ((i (skip-lines s p n)))
-      (cond
-        ((fx= i n) (if (null acc) (r/None) (r/Some (reverse acc))))
-        ((fx= left 0) (r/None))
-        (else (bind (v (q i64)) (pem-one s i n)
+    (if (and (fx> left 0) (pem-cert-hdr? s p n))
+      (let* ((body (fx+ p 28)) (bytes (b64/base64-decode-pem-into! s body (strbuf-new 768))))
+        (if (null bytes)
+          (bind (v (q i64)) (pem-body s body n "CERTIFICATE" "-----END CERTIFICATE-----" (strbuf-new 64))
+            (if (null v) (r/None) (pem-bundle s q n (fx- left 1) (cons v acc))))
+          (let* ((m (len bytes)) (full (fx/ m 48)) (rem (fx- m (fx* full 48)))
+                 (ep (fx+ body (fx+ (fx* full 65) (if (fx= rem 0) 0 (fx+ (fxshl (fx/ (fx+ rem 2) 3) 2) 1))))))
+            (if (pem-cert-end? s ep n)
+              (let* ((e2 (fx+ ep 25)) (q (if (and (fx< e2 n) (fx= (byte s e2) 10)) (fx+ e2 1) (after-line s e2 n))))
+                (pem-bundle s q n (fx- left 1) (cons (vec 'pem-block "CERTIFICATE" bytes) acc)))
+              (bind (v (q i64)) (pem-body s body n "CERTIFICATE" "-----END CERTIFICATE-----" (strbuf-new 64))
                 (if (null v) (r/None) (pem-bundle s q n (fx- left 1) (cons v acc))))))))
+      (let ((i (skip-lines s p n)))
+        (cond
+          ((fx= i n) (if (null acc) (r/None) (r/Some (reverse acc))))
+          ((fx= left 0) (r/None))
+          (else (bind (v (q i64)) (pem-one s i n)
+                  (if (null v) (r/None) (pem-bundle s q n (fx- left 1) (cons v acc)))))))))
   ;; Return all matched blocks in order; reject junk even after otherwise valid blocks.
   (def (pem-decode-all a) ((s a)) -> (r/Option (list Pem))
     (if (and (stringp s) (fx<= (len s) 16777216)) (pem-bundle (str s) 0 (len s) 200000 nil) (r/None)))
@@ -1492,17 +1506,7 @@
   ;; Expose decoded octets, including an empty canonical payload.
   (def (pem-bytes a) ((v a)) -> (r/Option str)
     (if (pem-block? v) (r/Some (slot v 2)) (r/None)))
-  ;; Append folded 64-col Base64 into an affine !strbuf (2x64 unrolled).
-  (def- pem-wrap ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (cond
-      ((fx<= (fx+ i 128) n)
-       (pem-wrap s (fx+ i 128) n
-         (strbuf-push-byte! (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-slice! sb s i (fx+ i 64)) 10) s (fx+ i 64) (fx+ i 128)) 10)))
-      ((fx<= (fx+ i 64) n)
-       (pem-wrap s (fx+ i 64) n (strbuf-push-byte! (strbuf-push-slice! sb s i (fx+ i 64)) 10)))
-      ((fx< i n) (strbuf-push-byte! (strbuf-push-slice! sb s i n) 10))
-      (t sb)))
-  ;; Canonically encode a strict PEM label and binary payload with 64-column Base64.
+  ;; Canonically encode a strict PEM label and binary payload with 64-column Base64 directly into one !strbuf.
   (def (pem-encode a c) ((label a) (raw c)) -> (r/Option str)
     (let ((cert? (eq label "CERTIFICATE")))
       (if (and (or cert? (and (stringp label) (label-ok? label))) (stringp raw) (fx<= (len raw) 16777216))
@@ -1514,7 +1518,7 @@
             (let* (((sb !strbuf) (strbuf-new total))
                    ((head !strbuf) (if cert? (strbuf-push-str! sb "-----BEGIN CERTIFICATE-----\n")
                                      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "-----BEGIN ") ls) "-----\n")))
-                   ((body !strbuf) (pem-wrap (b64/base64-encode rs) 0 chars head))
+                   ((body !strbuf) (b64/base64-encode-pem-into! rs head))
                    ((fin !strbuf) (if cert? (strbuf-push-str! body "-----END CERTIFICATE-----\n")
                                     (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! body "-----END ") ls) "-----\n"))))
               (r/Some (strbuf-to-str fin)))))
