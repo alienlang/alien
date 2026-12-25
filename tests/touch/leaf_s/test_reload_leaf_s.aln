@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Exercise the live C-ABI delta applicator over bounded AMBC/AMDP v1 inputs: parity, limit boundaries,
-;;; exact-exit source mutants and a fail-closed 8-target object ABI audit at -O2 and -Os.
+;;; exact-exit source mutants and a fail-closed 8-target object ABI audit at -O2 and -Os. The AMDP cursor and writer
+;;; and the AMSD migration walkers are also compared with an embedded C11 oracle on random and corrupted inputs.
 (import sh :as sh)
 (import str :as s)
 (import leaf_obj_audit :as oa)
@@ -88,26 +89,573 @@
          (edits b p bad-patch (strbuf-new 4096)) (truncations b p 0 (strbuf-new 32768))
          (if diff (flips b p 0 (strbuf-new 32768)) ""))))
 
-;; Generate static ABI comparisons between the C mirror and generated layout.
-(def- field-checks ((fields (list str)) (parts (list str))) -> str
+;; Generate static ABI comparisons between the C mirror `ty` (fields under `pre`) and the generated layout `gen`.
+(def- field-checks ((ty str) (pre str) (gen str) (fields (list str)) (parts (list str))) -> str
   (if (null fields) (string-join (reverse parts) "")
     (let* ((f (car fields))
-           (check (cat "_Static_assert(offsetof(AmReloadLayout, " f ") == amreloadbase_OFF_" f
+           (check (cat "_Static_assert(offsetof(" ty ", " pre f ") == " gen "_OFF_" f
                        ", \"layout offset: " f "\");\n"
-                       "_Static_assert(_Generic(((AmReloadLayout *)0)->" f
+                       "_Static_assert(_Generic(((" ty " *)0)->" pre f
                        ", uint32_t: 1, default: 0), \"layout field type: " f "\");\n")))
-      (field-checks (cdr fields) (cons check parts)))))
+      (field-checks ty pre gen (cdr fields) (cons check parts)))))
 
 ;; Record fields in declaration order; every one is a u32.
 (def- layout-fields () -> (list str)
   (list "const_count" "str_count" "fn_count" "span_words" "str_pool_bytes" "str_entries_off" "str_bytes_off"
         "fn_table_off" "code_off" "desc_len" "desc_off"))
 
+;; Plan words after the base layout: the patch cursor and totals, all u32.
+(def- plan-fields () -> (list str)
+  (list "new_consts" "new_strs" "growth" "pos" "str_idx" "fixed_size" "words"))
+
 ;; Report size, alignment and field drift at compile time; function declarations must also agree.
 (def- layout-checks () -> str
   (cat "_Static_assert(sizeof(amreloadbase) == sizeof(AmReloadLayout), \"struct size\");\n"
        "_Static_assert(_Alignof(amreloadbase) == _Alignof(AmReloadLayout), \"struct alignment\");\n"
-       (field-checks (layout-fields) nil)))
+       (field-checks "AmReloadLayout" "" "amreloadbase" (layout-fields) nil)))
+
+;; The same checks for the plan, and the plan with a one-entry patch table that am_reload_s_emit reads.
+(def- plan-checks () -> str
+  (cat "_Static_assert(sizeof(amreloadplan) == sizeof(AmReloadPlan), \"plan size\");\n"
+       "_Static_assert(_Alignof(amreloadplan) == _Alignof(AmReloadPlan), \"plan alignment\");\n"
+       (field-checks "AmReloadPlan" "base." "amreloadplan" (layout-fields) nil)
+       (field-checks "AmReloadPlan" "" "amreloadplan" (plan-fields) nil)
+       "typedef struct { AmReloadPlan p; uint32_t off[1]; } AmdpTail;\n"))
+
+;; Oracle driver includes, plus the static plan layout checks.
+(def- oracle-head () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include <signal.h>\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n"
+       "#include <sys/types.h>\n"
+       "#include <sys/wait.h>\n"
+       "#include <unistd.h>\n"
+       "#include \"am_runtime.h\"\n"
+       "#include \"am_core_reload_leaf_s.h\"\n"
+       (plan-checks)))
+
+;; Failure reporting: the exit status names the leaf family that disagreed, and 90 means a bounds trap.
+(def- oracle-util () -> str
+  (cat "static uint64_t seed = 88172645463325252ULL;\n"
+       "static uint32_t rnd(uint32_t n) {\n"
+       "  seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;\n"
+       "  return (uint32_t)((seed >> 20) % n);\n"
+       "}\n"
+       "static void trapped(int sig) { (void)sig; _exit(90); }\n"
+       "static void fail(int kind, long at, long long got, long long want) {\n"
+       "  printf(\"kind %d case %ld: got %lld, want %lld\\n\", kind, at, got, want);\n"
+       "  fflush(stdout);\n"
+       "  _exit(kind);\n"
+       "}\n"
+       "static void same(int kind, long at, long long got, long long want) { if (got != want) fail(kind, at, got, "
+       "want); }\n"
+       "/* An exactly sized copy, so ASan and Valgrind see any read past the end. */\n"
+       "static uint8_t *dup_n(const uint8_t *s, size_t n) {\n"
+       "  uint8_t *p = malloc(n ? n : 1);\n"
+       "  if (p == NULL) exit(91);\n"
+       "  if (n) memcpy(p, s, n);\n"
+       "  return p;\n"
+       "}\n"))
+
+;; Reference applicator in C11, kept independent of am_reload_s_next and am_reload_s_emit.
+(def- oracle-amdp-ref () -> str
+  (cat "/* Reference AMDP v1 applicator: the C code that am_reload_s_next and am_reload_s_emit replaced. */\n"
+       "typedef struct { uint32_t nc, ns, pool, words, off[AM_BC_MAX_FNS]; } RefPlan;\n"
+       "static int ref_body(const uint8_t *b, const AmReloadLayout *l, const uint8_t *p, size_t n, RefPlan *pl) {\n"
+       "  pl->nc = am_rd_u32(p + 72);\n"
+       "  pl->ns = am_rd_u32(p + 76);\n"
+       "  pl->pool = l->str_pool_bytes;\n"
+       "  uint32_t nf = am_rd_u16(p + 80);\n"
+       "  if (nf > l->fn_count || pl->nc > 65536U - l->const_count || pl->ns > 65536U - l->str_count) return "
+       "AM_ERR_INVALID;\n"
+       "  size_t pos = 84U + (size_t)pl->nc * 12U;\n"
+       "  if (pos > n) return AM_ERR_INVALID;\n"
+       "  for (uint32_t i = 0; i < pl->ns; ++i) {\n"
+       "    if (n - pos < 4U) return AM_ERR_INVALID;\n"
+       "    uint32_t sl = am_rd_u32(p + pos);\n"
+       "    if (sl > 65535U || n - pos - 4U < sl) return AM_ERR_INVALID;\n"
+       "    if (!am_utf8_valid(p + pos + 4U, sl)) return AM_ERR_UTF8;\n"
+       "    pl->pool += sl;\n"
+       "    if (pl->pool - l->str_pool_bytes > 2097152U) return AM_ERR_INVALID;\n"
+       "    pos += 4U + (size_t)sl;\n"
+       "  }\n"
+       "  if (pl->pool > 2097152U) return AM_ERR_INVALID;\n"
+       "  memset(pl->off, 0, sizeof(pl->off));\n"
+       "  int64_t w = am_reload_s_patch_words(p, (int64_t)n, (int64_t)pos, b + l->fn_table_off, l->fn_count * 12U, "
+       "nf,\n"
+       "                                      l->span_words, pl->off);\n"
+       "  if (w < 0) return (int)w;\n"
+       "  pl->words = (uint32_t)w;\n"
+       "  return AM_OK;\n"
+       "}\n"
+       "static uint32_t ref_put(uint8_t *out, uint32_t op, const uint8_t *s, size_t n) {\n"
+       "  if (n) memcpy(out + op, s, n);\n"
+       "  return op + (uint32_t)n;\n"
+       "}\n"
+       "static uint32_t ref_u32(uint8_t *out, uint32_t op, uint32_t v) { am_wr_u32(out + op, v); return op + 4U; }\n"
+       "/* `fix` stores the target digest in the patch instead of checking it, which turns any patch body into a "
+       "valid one. */\n"
+       "static int ref_apply(const uint8_t *b, size_t bn, uint8_t *p, size_t pn, uint8_t *out, size_t cap, size_t "
+       "*on, int fix) {\n"
+       "  static RefPlan pl;\n"
+       "  AmReloadLayout l;\n"
+       "  uint8_t dg[32];\n"
+       "  *on = 0;\n"
+       "  if (pn < 84U || pn > AM_BC_MAX_BYTES || am_rd_u32(p) != AM_AMDP_MAGIC || am_rd_u32(p + 4) != 1U ||\n"
+       "      am_rd_u16(p + 82) != 0U) return AM_ERR_INVALID;\n"
+       "  if (bn > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;\n"
+       "  int rc = (int)am_reload_s_base(b, (int64_t)bn, (uint32_t *)(void *)&l);\n"
+       "  if (rc != AM_OK) return rc;\n"
+       "  am_sha256(b, bn - 32U, dg);\n"
+       "  if (memcmp(dg, b + bn - 32U, 32U) != 0 || memcmp(dg, p + 8, 32U) != 0) return AM_ERR_VERIFY;\n"
+       "  if ((rc = ref_body(b, &l, p, pn, &pl)) != AM_OK) return rc;\n"
+       "  uint32_t nc = l.const_count + pl.nc, ns = l.str_count + pl.ns, pad = (pl.pool + 3U) & ~3U;\n"
+       "  uint64_t need = 48ULL + nc * 12ULL + 4U + ns * 8ULL + pad + l.fn_count * 12ULL + pl.words * 4ULL + 4U + "
+       "l.desc_len + 32U;\n"
+       "  if (need > AM_BC_MAX_BYTES) return AM_ERR_INVALID;\n"
+       "  if (need > cap) return AM_ERR_OOM;\n"
+       "  if ((rc = (int)am_reload_s_consts(p + 84, pl.nc * 12U, ns)) != AM_OK) return rc;\n"
+       "  uint32_t op = ref_put(out, 0U, b, 48U + l.const_count * 12U);\n"
+       "  (void)ref_u32(out, 8U, (uint32_t)need);\n"
+       "  (void)ref_u32(out, ref_u32(out, 24U, nc), ns);\n"
+       "  (void)ref_u32(out, 44U, pl.words);\n"
+       "  op = ref_u32(out, ref_put(out, op, p + 84, pl.nc * 12U), pl.pool);\n"
+       "  uint32_t pool0 = op + ns * 8U, cur = l.str_pool_bytes, pc = 0;\n"
+       "  size_t sp = 84U + pl.nc * 12U;\n"
+       "  op = ref_put(out, op, b + l.str_entries_off, l.str_count * 8U);\n"
+       "  for (uint32_t i = 0; i < pl.ns; ++i) {\n"
+       "    uint32_t sl = am_rd_u32(p + sp);\n"
+       "    op = ref_u32(out, ref_u32(out, op, cur), sl);\n"
+       "    cur = ref_put(out, pool0 + cur, p + sp + 4U, sl) - pool0;\n"
+       "    sp += 4U + (size_t)sl;\n"
+       "  }\n"
+       "  (void)ref_put(out, pool0, b + l.str_bytes_off, l.str_pool_bytes);\n"
+       "  memset(out + pool0 + pl.pool, 0, pad - pl.pool);\n"
+       "  op = pool0 + pad;\n"
+       "  uint32_t code = op + l.fn_count * 12U;\n"
+       "  for (uint32_t i = 0; i < l.fn_count; ++i) {\n"
+       "    const uint8_t *fe = b + l.fn_table_off + i * 12U, *pe = pl.off[i] ? p + pl.off[i] : NULL;\n"
+       "    uint32_t wc = pe ? am_rd_u32(pe + 8) : am_rd_u32(fe + 4) - am_rd_u32(fe);\n"
+       "    op = ref_u32(out, ref_u32(out, ref_u32(out, op, pc), pc + wc), am_rd_u32(pe ? pe + 2 : fe + 8));\n"
+       "    code = ref_put(out, code, pe ? pe + 12 : b + l.code_off + am_rd_u32(fe) * 4U, wc * 4U);\n"
+       "    pc += wc;\n"
+       "  }\n"
+       "  op = ref_put(out, ref_u32(out, code, l.desc_len), b + l.desc_off, l.desc_len);\n"
+       "  if (op + 32U != need) exit(92);\n"
+       "  am_sha256(out, op, out + op);\n"
+       "  if (fix) memcpy(p + 40, out + op, 32U);\n"
+       "  if (memcmp(out + op, p + 40, 32U) != 0) return AM_ERR_VERIFY;\n"
+       "  *on = need;\n"
+       "  return AM_OK;\n"
+       "}\n"))
+
+;; Signed random AMBC bases and AMDP patches.
+(def- oracle-amdp-gen () -> str
+  (cat "#define BUF (AM_BC_MAX_BYTES + 4096U)\n"
+       "static uint8_t *bb, *pb, *o1, *o2;\n"
+       "/* Base AMBC: `ns` strings of `sl` bytes, `nf` functions over `nw` code words and `dl` descriptor bytes. */\n"
+       "static size_t mk_base(uint32_t nc, uint32_t ns, uint32_t sl, uint32_t nf, uint32_t nw, uint32_t dl) {\n"
+       "  uint32_t pool = ns * sl, op = 48U;\n"
+       "  memset(bb, 0, 48U);\n"
+       "  am_wr_u32(bb, AM_MAGIC_AMBC); am_wr_u32(bb + 4, 1U); am_wr_u32(bb + 12, rnd(9)); am_wr_u32(bb + 16, "
+       "rnd(99999));\n"
+       "  am_wr_u32(bb + 24, nc); am_wr_u32(bb + 28, ns); am_wr_u32(bb + 32, nf | rnd(4) << 16); am_wr_u32(bb + 44, "
+       "nw);\n"
+       "  for (uint32_t i = 0; i < nc * 12U; ++i) bb[op++] = (uint8_t)rnd(256);\n"
+       "  op = ref_u32(bb, op, pool);\n"
+       "  for (uint32_t i = 0; i < ns; ++i) op = ref_u32(bb, ref_u32(bb, op, i * sl), sl);\n"
+       "  for (uint32_t i = 0; i < ((pool + 3U) & ~3U); ++i) bb[op++] = i < pool ? (uint8_t)('a' + i % 26U) : 0U;\n"
+       "  for (uint32_t i = 0; i < nf; ++i) {\n"
+       "    uint32_t s = nf > 4U ? i : rnd(nw), e = nf <= 4U ? s + 1U + rnd(nw - s) : i + 1U < nf ? i + 1U : nw;\n"
+       "    op = ref_u32(bb, ref_u32(bb, ref_u32(bb, op, s), e), rnd(3) | 7U << 16);\n"
+       "  }\n"
+       "  for (uint32_t i = 0; i < nw; ++i) op = ref_u32(bb, op, i * 2654435761U);\n"
+       "  op = ref_u32(bb, op, dl);\n"
+       "  for (uint32_t i = 0; i < dl; ++i) bb[op++] = (uint8_t)rnd(256);\n"
+       "  am_wr_u32(bb + 8, op + 32U);\n"
+       "  am_sha256(bb, op, bb + op);\n"
+       "  return op + 32U;\n"
+       "}\n"
+       "/* AMDP patch: `ns` strings of `sl` bytes (the last one `last`), and `wc` new words for each function in "
+       "`mask`. */\n"
+       "static size_t mk_patch(size_t bn, uint32_t nc, uint32_t ns, uint32_t sl, uint32_t last, uint32_t mask, "
+       "uint32_t wc) {\n"
+       "  uint32_t op = 84U, nf = 0;\n"
+       "  memset(pb, 0, 84U);\n"
+       "  am_wr_u32(pb, AM_AMDP_MAGIC); am_wr_u32(pb + 4, 1U); memcpy(pb + 8, bb + bn - 32U, 32U);\n"
+       "  for (uint32_t i = 0; i < nc; ++i) op = ref_u32(pb, ref_u32(pb, ref_u32(pb, op, 1U), rnd(999)), 0U);\n"
+       "  for (uint32_t i = 0; i < ns; ++i) {\n"
+       "    uint32_t n = i + 1U == ns ? last : sl;\n"
+       "    op = ref_u32(pb, op, n);\n"
+       "    for (uint32_t j = 0; j < n; ++j) pb[op++] = (uint8_t)('A' + (i + j) % 26U);\n"
+       "    if (n > 1U && rnd(3) == 0U) { pb[op - 2] = 0xC3U; pb[op - 1] = 0xA9U; }\n"
+       "  }\n"
+       "  for (uint32_t i = 0; mask >> i; ++i) {\n"
+       "    if (!(mask >> i & 1U)) continue;\n"
+       "    op = ref_u32(pb, ref_u32(pb, ref_u32(pb, op, i | rnd(3) << 16), 5U), wc);\n"
+       "    for (uint32_t j = 0; j < wc; ++j) op = ref_u32(pb, op, 7000U + j);\n"
+       "    ++nf;\n"
+       "  }\n"
+       "  am_wr_u32(pb + 72, nc); am_wr_u32(pb + 76, ns); am_wr_u32(pb + 80, nf);\n"
+       "  return op;\n"
+       "}\n"))
+
+;; Differential fuzz over resigned, corrupted and truncated patches, then the size limits at the cap and one past.
+(def- oracle-amdp-run () -> str
+  (cat "/* Run both applicators on exact copies; the status, length and the whole output buffer must agree. */\n"
+       "static int amdp_same(int kind, long at, size_t bn, size_t pn, size_t cap, size_t span) {\n"
+       "  uint8_t *b = dup_n(bb, bn), *p = dup_n(pb, pn);\n"
+       "  size_t n1 = 7, n2 = 7;\n"
+       "  memset(o1, 0xA5, span);\n"
+       "  memset(o2, 0xA5, span);\n"
+       "  int want = ref_apply(b, bn, p, pn, o1, cap, &n1, 0), got = am_bc_apply_delta(b, bn, p, pn, o2, cap, &n2);\n"
+       "  same(kind, at, got, want);\n"
+       "  same(kind, at, (long long)n2, (long long)n1);\n"
+       "  if (memcmp(o1, o2, span) != 0) fail(kind, at, -100, 0);\n"
+       "  free(b);\n"
+       "  free(p);\n"
+       "  return want;\n"
+       "}\n"
+       "static void amdp_fuzz(long rounds) {\n"
+       "  long ok = 0, hist[64] = {0};\n"
+       "  for (long it = 0; it < rounds; ++it) {\n"
+       "    uint32_t nf = 1U + rnd(4), ns = rnd(4);\n"
+       "    size_t bn = mk_base(rnd(4), rnd(4), rnd(10), nf, 1U + rnd(9), rnd(14)), n = 0, need, cap = 4096U;\n"
+       "    size_t pn = mk_patch(bn, rnd(4), ns, rnd(12), rnd(12), rnd(1U << nf), 1U + rnd(6));\n"
+       "    (void)ref_apply(bb, bn, pb, pn, o1, 4096U, &need, 1);\n"
+       "    for (uint32_t m = rnd(3); m > 0U; --m) {\n"
+       "      static const uint32_t edge[8] = {0U, 1U, 65535U, 65536U, 65537U, 0x7FFFFFFFU, 0x80000000U, "
+       "0xFFFFFFFFU};\n"
+       "      uint32_t at = 72U + rnd((uint32_t)pn - 72U);\n"
+       "      if (rnd(3) == 0U) pb[rnd((uint32_t)pn)] ^= (uint8_t)(1U << rnd(8));\n"
+       "      else if (rnd(2) && at + 4U <= pn) am_wr_u32(pb + at, edge[rnd(8)]);\n"
+       "      else pb[at] = (uint8_t)rnd(256);\n"
+       "    }\n"
+       "    if (rnd(6) == 0U) pn = rnd((uint32_t)pn + 1U);\n"
+       "    if (rnd(9) == 0U) pb[pn++] = 0U;\n"
+       "    if (rnd(9) == 0U) bb[rnd((uint32_t)bn)] ^= 1U;\n"
+       "    if (rnd(2) == 0U) (void)ref_apply(bb, bn, pb, pn, o1, 4096U, &n, 1);\n"
+       "    if (rnd(5) == 0U) cap = need + rnd(3) - (need ? 1U : 0U);\n"
+       "    int rc = amdp_same(1, it, bn, pn, cap, 4096U);\n"
+       "    ok += rc == AM_OK;\n"
+       "    hist[-rc & 63]++;\n"
+       "  }\n"
+       "  if (rounds >= 5000 && (ok < rounds / 4 || !hist[1] || !hist[7] || !hist[22] || !hist[24])) fail(1, -1, "
+       "ok, rounds / 4);\n"
+       "}\n"
+       "/* Each count, pool and size limit at the cap and one past it. */\n"
+       "static void amdp_limits(void) {\n"
+       "  static const struct { uint32_t nc, ns, sl, nw, pc, ps, psl, last; int rc; } c[] = {\n"
+       "    {2U, 0U, 0U, 2U, 65534U, 0U, 0U, 0U, AM_OK}, {2U, 0U, 0U, 2U, 65535U, 0U, 0U, 0U, AM_ERR_INVALID},\n"
+       "    {0U, 3U, 1U, 2U, 0U, 65533U, 0U, 0U, AM_OK}, {0U, 3U, 1U, 2U, 0U, 65534U, 0U, 0U, AM_ERR_INVALID},\n"
+       "    {0U, 0U, 0U, 2U, 0U, 1U, 0U, 65535U, AM_OK}, {0U, 0U, 0U, 2U, 0U, 1U, 0U, 65536U, AM_ERR_INVALID},\n"
+       "    {0U, 0U, 0U, 2U, 0U, 33U, 65535U, 32U, AM_OK}, {0U, 0U, 0U, 2U, 0U, 33U, 65535U, 33U, AM_ERR_INVALID},\n"
+       "    {0U, 1U, 1U, 2U, 0U, 33U, 65535U, 31U, AM_OK}, {0U, 1U, 1U, 2U, 0U, 33U, 65535U, 32U, AM_ERR_INVALID},\n"
+       "    {0U, 0U, 0U, 400000U, 0U, 33U, 65535U, 32U, AM_OK}, {60000U, 0U, 0U, 400000U, 0U, 33U, 65535U, 32U, "
+       "AM_ERR_INVALID}};\n"
+       "  for (uint32_t i = 0; i < sizeof(c) / sizeof(c[0]); ++i) {\n"
+       "    size_t bn = mk_base(c[i].nc, c[i].ns, c[i].sl, 5U, c[i].nw < 5U ? 5U : c[i].nw, 3U), n;\n"
+       "    size_t pn = mk_patch(bn, c[i].pc, c[i].ps, c[i].psl, c[i].last, 1U, 2U);\n"
+       "    (void)ref_apply(bb, bn, pb, pn, o1, BUF, &n, 1);\n"
+       "    same(2, (long)i, amdp_same(2, (long)i, bn, pn, BUF, BUF), c[i].rc);\n"
+       "  }\n"
+       "}\n"))
+
+;; Resumable-cursor states, short spans and forked bounds traps for a plan that disagrees with its buffers.
+(def- oracle-amdp-guards () -> str
+  (cat "/* An oversized pool must win over the malformed string after it, and a lying plan must trap or fail, never "
+       "overrun. */\n"
+       "static void amdp_guards(void) {\n"
+       "  AmReloadPlan pl;\n"
+       "  uint32_t *w = (uint32_t *)(void *)&pl;\n"
+       "  size_t bn = mk_base(1U, 1U, 5U, 1U, 3U, 6U), n;\n"
+       "  size_t pn = mk_patch(bn, 1U, 2U, 3U, 4U, 0U, 0U);\n"
+       "  memset(&pl, 0, sizeof(pl));\n"
+       "  same(3, 0, am_reload_s_next(pb, 83, w), -1);\n"
+       "  same(3, 1, am_reload_s_next(pb, 84, w), 0);\n"
+       "  same(3, 2, pl.pos, 84);\n"
+       "  same(3, 3, am_reload_s_base(bb, (int64_t)bn, w), 0);\n"
+       "  same(3, 4, am_reload_s_next(pb, (int64_t)pn, w), 100);\n"
+       "  same(3, 5, (long long)pl.pos << 32 | pl.str_idx, 103LL << 32 | 1);\n"
+       "  same(3, 6, am_reload_s_next(pb, (int64_t)pn, w), 107);\n"
+       "  same(3, 7, am_reload_s_next(pb, (int64_t)pn, w), 0);\n"
+       "  same(3, 8, pl.growth, 7);\n"
+       "  pl.words = pl.base.span_words;\n"
+       "  (void)ref_apply(bb, bn, pb, pn, o1, BUF, &n, 1);\n"
+       "  same(3, 9, (long long)pl.fixed_size + pl.words * 4U, (long long)n);\n"
+       "  AmdpTail t = {pl, {0U}};\n"
+       "  w = (uint32_t *)(void *)&t;\n"
+       "  int64_t body = (int64_t)n - 32;\n"
+       "  same(3, 10, am_reload_s_emit(o2, body, bb, (int64_t)bn, pb, (int64_t)pn, w), body);\n"
+       "  same(3, 11, memcmp(o1, o2, (size_t)body), 0);\n"
+       "  same(3, 12, am_reload_s_emit(o2, 47, bb, (int64_t)bn, pb, (int64_t)pn, w), -1);\n"
+       "  same(3, 13, am_reload_s_emit(o2, body, bb, 47, pb, (int64_t)pn, w), -1);\n"
+       "  same(3, 14, am_reload_s_emit(o2, body, bb, (int64_t)bn, pb, 83, w), -1);\n"
+       "  for (int k = 0; k < 4; ++k) {\n"
+       "    int st = 0;\n"
+       "    fflush(stdout);\n"
+       "    pid_t pid = fork();\n"
+       "    if (pid == 0) {\n"
+       "      if (k == 1) t.p.base.desc_len += 40U;\n"
+       "      if (k == 2) t.p.new_consts = 65536U;\n"
+       "      if (k == 3) t.p.base.code_off = 0xFFFFFFFCU;\n"
+       "      (void)am_reload_s_emit(o2, body - (k == 0), bb, (int64_t)bn, pb, (int64_t)pn, w);\n"
+       "      _exit(0);\n"
+       "    }\n"
+       "    if (pid < 0 || waitpid(pid, &st, 0) != pid) exit(93);\n"
+       "    same(3, 20 + k, WIFEXITED(st) ? WEXITSTATUS(st) : -1, 90);\n"
+       "  }\n"
+       "  w = (uint32_t *)(void *)&pl;\n"
+       "  for (uint32_t k = 0; k < 2U; ++k) {\n"
+       "    pl.growth = AM_BC_MAX_STR_POOL + k;\n"
+       "    pl.str_idx = 1U;\n"
+       "    pl.pos = 103U;\n"
+       "    same(3, 30 + (long)k, am_reload_s_next(pb, (int64_t)pn, w), k == 0U ? 107 : -1);\n"
+       "  }\n"
+       "  pl.growth = pl.str_idx = 0U;\n"
+       "  pl.pos = 84U;\n"
+       "  pb[80] = 2U; /* one function in the base */\n"
+       "  same(3, 32, am_reload_s_next(pb, (int64_t)pn, w), -1);\n"
+       "}\n"))
+
+;; Reference AMSD walkers, constructor choice and default heights in C11.
+(def- oracle-mig-ref () -> str
+  (cat "/* Reference AMSD walkers: the C code that the am_reload_s_skip/name/ctor/heights leaves replaced. */\n"
+       "typedef struct { const uint8_t *d; uint32_t n; const uint8_t *hs; uint32_t types; } Ref;\n"
+       "#define INF 0xFFFFU\n"
+       "static bool r_name(const Ref *m, uint32_t pos, uint32_t *out) {\n"
+       "  if (pos > m->n || m->n - pos < 2U) return false;\n"
+       "  uint32_t nl = am_rd_u16(m->d + pos);\n"
+       "  if (nl > m->n - pos - 2U) return false;\n"
+       "  *out = pos + 2U + nl;\n"
+       "  return true;\n"
+       "}\n"
+       "static bool r_texpr(const Ref *m, uint32_t pos, uint32_t *out) {\n"
+       "  for (uint32_t hops = 1;; ++hops) {\n"
+       "    if (pos >= m->n || hops > 80U) return false;\n"
+       "    uint8_t t = m->d[pos++];\n"
+       "    if (t == 4U || t == 5U) continue;\n"
+       "    if (t == 8U && m->n - pos < 2U) return false;\n"
+       "    *out = pos + (t == 8U ? 2U : 0U);\n"
+       "    return t <= 3U || t == 8U;\n"
+       "  }\n"
+       "}\n"
+       "static bool r_name_eq(const Ref *m, uint32_t pos, const uint8_t *s, uint32_t n) {\n"
+       "  uint32_t end;\n"
+       "  return r_name(m, pos, &end) && end - pos - 2U == n && (n == 0U || memcmp(m->d + pos + 2U, s, n) == 0);\n"
+       "}\n"
+       "static uint32_t r_min_h(const Ref *m, uint32_t pos) {\n"
+       "  if (pos >= m->n || m->d[pos] > 5U) {\n"
+       "    if (pos >= m->n || m->d[pos] != 8U || m->n - pos < 3U) return INF;\n"
+       "    uint32_t id = am_rd_u16(m->d + pos + 1U);\n"
+       "    return id >= m->types || m->hs[id] == 127U ? INF : m->hs[id];\n"
+       "  }\n"
+       "  return 0U;\n"
+       "}\n"
+       "static bool r_fields(const Ref *m, uint32_t *pos, uint32_t fc, bool named, uint32_t *h) {\n"
+       "  uint32_t hi = 0;\n"
+       "  bool ok = true;\n"
+       "  for (uint32_t j = 0; j < fc; ++j) {\n"
+       "    if (named && !r_name(m, *pos, pos)) return false;\n"
+       "    uint32_t f = r_min_h(m, *pos);\n"
+       "    if (f == INF) ok = false;\n"
+       "    else if (f > hi) hi = f;\n"
+       "    if (!r_texpr(m, *pos, pos)) return false;\n"
+       "  }\n"
+       "  *h = ok && hi < 64U ? hi + 1U : INF;\n"
+       "  return true;\n"
+       "}\n"
+       "/* The packed constructor key, or 0 for no match and -1 for malformed bytes; `nl` < 0 asks for the default.\n"
+       " * A named match ends at its header, with height 0 and no field read. */\n"
+       "static int64_t r_ctor(const Ref *m, int64_t at, const uint8_t *nm, int64_t nl) {\n"
+       "  if (at < 0 || at >= (int64_t)m->n || (m->d[at] != 6U && m->d[at] != 7U)) return -1;\n"
+       "  bool st = m->d[at] == 6U;\n"
+       "  uint32_t pos = (uint32_t)at + 1U, cc = 1U, best_h = INF, best_fc = 0xFFFFFFFFU;\n"
+       "  int64_t best = 0;\n"
+       "  if (!st) {\n"
+       "    if (!r_name(m, pos, &pos) || m->n - pos < 2U) return -1;\n"
+       "    cc = am_rd_u16(m->d + pos);\n"
+       "    pos += 2U;\n"
+       "  }\n"
+       "  for (uint32_t c = 0; c < cc; ++c) {\n"
+       "    uint32_t noff = pos, h = INF;\n"
+       "    if (!r_name(m, pos, &pos) || m->n - pos < 2U) return -1;\n"
+       "    uint32_t fc = am_rd_u16(m->d + pos), foff = pos += 2U;\n"
+       "    int64_t key = (int64_t)fc << 33 | (int64_t)c << 17 | foff;\n"
+       "    if (nl >= 0 && r_name_eq(m, noff, nm, (uint32_t)nl)) return key;\n"
+       "    if (!r_fields(m, &pos, fc, st, &h)) return -1;\n"
+       "    if (nl < 0 && (c == 0U || (h != INF && (h < best_h || (h == best_h && fc < best_fc))))) {\n"
+       "      best = key | (int64_t)(h == INF ? 127U : h) << 49; best_h = h; best_fc = h == INF ? 0xFFFFFFFFU : fc;\n"
+       "    }\n"
+       "  }\n"
+       "  return best;\n"
+       "}\n"
+       "static int r_heights(Ref *m, const uint32_t *types, uint8_t *hs) {\n"
+       "  uint32_t rounds = m->types < 64U ? m->types : 64U;\n"
+       "  m->hs = hs;\n"
+       "  for (uint32_t r = 0; r < rounds; ++r) {\n"
+       "    for (uint32_t i = 0; i < m->types; ++i) {\n"
+       "      int64_t k = r_ctor(m, types[i], NULL, -1);\n"
+       "      if (k < 0) return -1;\n"
+       "      if (k > 0 && (k >> 49) < hs[i]) hs[i] = (uint8_t)(k >> 49);\n"
+       "    }\n"
+       "  }\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Random and corrupted schemas; every walker is compared at every offset, out-of-range ones included.
+(def- oracle-mig-gen () -> str
+  (cat "static uint8_t D[4096];\n"
+       "static uint32_t dn, tc, types[128];\n"
+       "static const char *const names[8] = {\"\", \"a\", \"b\", \"ab\", \"Nil\", \"Cons\", \"long_field_name\", "
+       "\"long_field_namf\"};\n"
+       "static void put8(uint32_t v) { D[dn++] = (uint8_t)v; }\n"
+       "static void put16(uint32_t v) { put8(v & 255U); put8(v >> 8); }\n"
+       "static void put_name(uint32_t i) { put16((uint32_t)strlen(names[i])); for (const char *s = names[i]; *s; "
+       "++s) put8((uint8_t)*s); }\n"
+       "static void put_texpr(void) {\n"
+       "  for (uint32_t n = rnd(4) ? 0U : 1U + rnd(3); n > 0U; --n) put8(4U + rnd(2));\n"
+       "  if (rnd(5) < 2U) put8(rnd(4));\n"
+       "  else { put8(8U); put16(rnd(12) ? rnd(tc) : tc + rnd(3)); }\n"
+       "}\n"
+       "/* A random schema with cycles and shared types, sometimes corrupted at a few bytes or cut short. */\n"
+       "static void mk_schema(void) {\n"
+       "  dn = 0;\n"
+       "  tc = 1U + rnd(6);\n"
+       "  for (uint32_t i = 0; i < tc; ++i) {\n"
+       "    types[i] = dn;\n"
+       "    uint32_t st = rnd(2), cc = st ? 1U : rnd(5);\n"
+       "    put8(st ? 6U : 7U);\n"
+       "    if (!st) { put_name(rnd(8)); put16(cc); }\n"
+       "    while (cc-- > 0U) {\n"
+       "      uint32_t fc = rnd(4);\n"
+       "      put_name(rnd(8));\n"
+       "      put16(fc);\n"
+       "      while (fc-- > 0U) { if (st) put_name(rnd(8)); put_texpr(); }\n"
+       "    }\n"
+       "  }\n"
+       "  if (rnd(4) == 0U) for (uint32_t k = 1U + rnd(3); k > 0U; --k) D[rnd(dn)] = (uint8_t)(rnd(2) ? rnd(10) : "
+       "rnd(256));\n"
+       "  if (rnd(6) == 0U) dn = rnd(dn + 1U);\n"
+       "  if (rnd(9) == 0U) types[rnd(tc)] = rnd(dn + 3U);\n"
+       "}\n"
+       "/* Compare every walker at every offset, before the start and past the end included. */\n"
+       "static void mig_same(long at) {\n"
+       "  uint8_t *d = dup_n(D, dn), h1[128], *h2;\n"
+       "  memset(h1, 127, sizeof(h1));\n"
+       "  h2 = dup_n(h1, tc);\n"
+       "  Ref m = {d, dn, h1, tc};\n"
+       "  int want = r_heights(&m, types, h1);\n"
+       "  same(9, at, am_reload_s_heights(d, dn, types, h2, tc, NULL, -1), want);\n"
+       "  if (want == 0) for (uint32_t i = 0; i < tc; ++i) same(9, at, h2[i], h1[i]);\n"
+       "  if (rnd(3) == 0U) for (uint32_t i = 0; i < tc; ++i) h1[i] = h2[i] = (uint8_t)(rnd(3) ? rnd(66) : 127U);\n"
+       "  memcpy(h2, h1, tc);\n"
+       "  for (int64_t p = -2; p <= (int64_t)dn + 2; ++p) {\n"
+       "    uint32_t e = 0, u = (uint32_t)p;\n"
+       "    same(5, at, am_reload_s_skip_name(d, dn, p), p >= 0 && r_name(&m, u, &e) ? (int64_t)e : -1);\n"
+       "    same(6, at, am_reload_s_skip_texpr(d, dn, p), p >= 0 && r_texpr(&m, u, &e) ? (int64_t)e : -1);\n"
+       "    same(8, at, am_reload_s_ctor(d, dn, p, NULL, -1, h2, tc), r_ctor(&m, p, NULL, -1));\n"
+       "    for (uint32_t i = 0; i < 8U; ++i) {\n"
+       "      const uint8_t *nm = (const uint8_t *)names[i];\n"
+       "      int64_t nl = (int64_t)strlen(names[i]);\n"
+       "      same(7, at, am_reload_s_name_eq(d, dn, p, nm, nl), p >= 0 && r_name_eq(&m, u, nm, (uint32_t)nl));\n"
+       "      same(8, at, am_reload_s_ctor(d, dn, p, nm, nl, h2, tc), r_ctor(&m, p, nm, nl));\n"
+       "    }\n"
+       "  }\n"
+       "  free(d);\n"
+       "  free(h2);\n"
+       "}\n"))
+
+;; Fixed answers: 70-type chain, cycle, bad tag, constructor ties, texpr nesting cap and FNV-1a vectors.
+(def- oracle-mig-cases () -> str
+  (cat "/* T0 { f: T1 } ... T(n-1) { f: last }: heights count down to 1 and stay infinite past the 64-level cap. */\n"
+       "static void mk_chain(uint32_t n, uint32_t last) {\n"
+       "  dn = 0;\n"
+       "  tc = n;\n"
+       "  for (uint32_t i = 0; i < n; ++i) {\n"
+       "    types[i] = dn;\n"
+       "    put8(6U); put_name(1U); put16(1U); put_name(1U);\n"
+       "    if (i + 1U < n) { put8(8U); put16(i + 1U); }\n"
+       "    else if (last == 8U) { put8(8U); put16(0U); }\n"
+       "    else put8(last);\n"
+       "  }\n"
+       "}\n"
+       "static void mig_cases(void) {\n"
+       "  uint8_t hs[128];\n"
+       "  mk_chain(70U, 2U);\n"
+       "  memset(hs, 127, sizeof(hs));\n"
+       "  same(9, -1, am_reload_s_heights(D, dn, types, hs, 70, NULL, -1), 0);\n"
+       "  for (uint32_t i = 0; i < 70U; ++i) same(9, -2 - (long)i, hs[i], 70U - i <= 64U ? 70U - i : 127U);\n"
+       "  mig_same(-100);\n"
+       "  mk_chain(3U, 8U); /* A cycle has no finite default, so every height stays infinite. */\n"
+       "  memset(hs, 127, sizeof(hs));\n"
+       "  same(9, -101, am_reload_s_heights(D, dn, types, hs, 3, NULL, -1), 0);\n"
+       "  same(9, -102, hs[0] & hs[1] & hs[2], 127);\n"
+       "  mig_same(-103);\n"
+       "  mk_chain(1U, 9U);\n"
+       "  same(9, -104, am_reload_s_heights(D, dn, types, hs, 1, NULL, -1), -1);\n"
+       "  same(9, -105, am_reload_s_heights(D, 0, types, hs, 0, NULL, -1), 0);\n"
+       "  /* Nil | Cons(i64, T0) | Leaf() : equal heights and field counts keep the first constructor. */\n"
+       "  static const uint8_t adt[] = {7, 1, 0, 'L', 3, 0, 1, 0, 'C', 2, 0, 2, 8, 0, 0, 1, 0, 'N', 0, 0, 1, 0, "
+       "'E', 0, 0};\n"
+       "  hs[0] = 1U;\n"
+       "  same(8, -1, am_reload_s_ctor(adt, sizeof(adt), 0, NULL, -1, hs, 1), 1LL << 49 | 1LL << 17 | 20);\n"
+       "  same(8, -2, am_reload_s_ctor(adt, sizeof(adt), 0, (const uint8_t *)\"C\", 1, hs, 1), 2LL << 33 | 11);\n"
+       "  same(8, -3, am_reload_s_ctor(adt, sizeof(adt), 0, (const uint8_t *)\"E\", 1, hs, 1), 2LL << 17 | 25);\n"
+       "  same(8, -4, am_reload_s_ctor(adt, sizeof(adt), 0, (const uint8_t *)\"Z\", 1, hs, 1), 0);\n"
+       "  /* A named match reads no field: bad or cut-off fields still give its key, while the default, and a match\n"
+       "   * behind them, must fail. Reading them first would cost O(fields) on every wrong-arity node. */\n"
+       "  static const uint8_t wide[] = {7, 1, 0, 'L', 2, 0, 1, 0, 'W', 255, 255, 9, 9, 1, 0, 'N', 0, 0};\n"
+       "  static const uint8_t rec[] = {6, 1, 0, 'S', 255, 255, 1, 0, 'f', 9};\n"
+       "  for (uint32_t n = 11; n <= sizeof(wide); ++n)\n"
+       "    same(8, -5, am_reload_s_ctor(wide, n, 0, wide + 8, 1, hs, 1), 65535LL << 33 | 11);\n"
+       "  same(8, -6, am_reload_s_ctor(wide, sizeof(wide), 0, NULL, -1, hs, 1), -1);\n"
+       "  same(8, -7, am_reload_s_ctor(wide, sizeof(wide), 0, wide + 15, 1, hs, 1), -1);\n"
+       "  for (uint32_t n = 6; n <= sizeof(rec); ++n)\n"
+       "    same(8, -8, am_reload_s_ctor(rec, n, 0, rec + 3, 1, hs, 1), 65535LL << 33 | 6);\n"
+       "  same(8, -9, am_reload_s_ctor(rec, sizeof(rec), 0, NULL, -1, hs, 1), -1);\n"
+       "  memset(D, 4, 90U);\n"
+       "  D[79] = D[80] = 0U;\n"
+       "  same(6, -1, am_reload_s_skip_texpr(D, 90, 0), 80);\n"
+       "  D[79] = 5U;\n"
+       "  same(6, -2, am_reload_s_skip_texpr(D, 90, 0), -1);\n"
+       "  same(6, -3, am_reload_s_skip_texpr(D, 90, 1), 81);\n"
+       "  same(4, -1, am_reload_s_hash(NULL, 0), 2166136261LL);\n"
+       "  same(4, -2, am_reload_s_hash((const uint8_t *)\"foobar\", 6), 0xBF9CF968LL);\n"
+       "}\n"))
+
+;; Driver entry: rounds and seed come from argv.
+(def- oracle-main () -> str
+  (cat "int main(int argc, char **argv) {\n"
+       "  long rounds = argc > 1 ? atol(argv[1]) : 1000;\n"
+       "  if (argc > 2) seed ^= strtoull(argv[2], NULL, 10) * 0x9E3779B97F4A7C15ULL;\n"
+       "  signal(SIGILL, trapped);\n"
+       "  signal(SIGTRAP, trapped);\n"
+       "  bb = malloc(BUF); pb = malloc(BUF); o1 = malloc(BUF); o2 = malloc(BUF);\n"
+       "  if (!bb || !pb || !o1 || !o2) return 91;\n"
+       "  mig_cases();\n"
+       "  amdp_guards();\n"
+       "  amdp_limits();\n"
+       "  for (long it = 0; it < rounds; ++it) {\n"
+       "    uint8_t s[40];\n"
+       "    uint32_t n = rnd(41), h = 2166136261U;\n"
+       "    for (uint32_t i = 0; i < n; ++i) { s[i] = (uint8_t)rnd(256); h = (h ^ s[i]) * 16777619U; }\n"
+       "    same(4, it, am_reload_s_hash(s, n), h);\n"
+       "    mk_schema();\n"
+       "    mig_same(it);\n"
+       "  }\n"
+       "  amdp_fuzz(rounds * 4);\n"
+       "  free(bb); free(pb); free(o1); free(o2);\n"
+       "  printf(\"ok %ld\\n\", rounds);\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; The whole oracle translation unit.
+(def- oracle-source () -> str
+  (cat (oracle-head) (oracle-util) (oracle-amdp-ref) (oracle-amdp-gen) (oracle-amdp-run) (oracle-amdp-guards)
+       (oracle-mig-ref) (oracle-mig-gen) (oracle-mig-cases) (oracle-main)))
 
 ;; C-ABI caller: keep input buffers exactly sized, check statuses, and record the output including sentinels.
 (def- caller () -> str
@@ -309,6 +857,57 @@
         (vec "(< n 80)" "(< n 47)" 45)
         (vec "(> (+ pool_size_off 4) end)" "(> (+ pool_size_off 4) 4194304)" 46)))
 
+;; One-site mutants of the plan cursor and AMBC writer, each with the oracle family that must reject it.
+(def- plan-mutations () -> (list (tuple str str i64))
+  (list
+    (vec "(!= (load-u64 p 0) 5641620801)" "(= (load-u64 p 0) 0)" 1)
+    (vec "(> (load-u16 p 80) fns)" "(> (load-u16 p 80) (+ fns 1))" 3)
+    (vec "(> (+ nc consts) 65536)" "(> (+ nc consts) 65537)" 2)
+    (vec "(> (+ nc consts) 65536)" "(>= (+ nc consts) 65536)" 2)
+    (vec "(> (+ ns strs) 65536)" "(> (+ ns strs) 65537)" 2)
+    (vec "(> (+ ns strs) 65536)" "(>= (+ ns strs) 65536)" 2)
+    (vec "(> grow 2097152)" "(> grow 2097153)" 3)
+    (vec "(> pool 2097152)" "(> pool 2097153)" 2)
+    (vec "(> pool 2097152)" "(>= pool 2097152)" 2)
+    (vec "(> sl 65535)" "(> sl 65536)" 2)
+    (vec "(> sl 65535)" "(>= sl 65535)" 2)
+    (vec "(> end (len p))" "(>= end (len p))" 3)
+    (vec "(bit-and (+ pool 3) -4)" "(bit-and (+ pool 4) -4)" 3)
+    (vec "(bit-or (+ bc nc) (shl ns 32))" "(bit-or (+ bc nc) (shl bs 32))" 3)
+    (vec "(bit-or (- c pool) (shl n 32))" "(bit-or c (shl n 32))" 3)
+    (vec "(put-u32! out c 0)" "(put-u32! out c 1)" 2)
+    (vec "(bit-or pc (shl (+ pc n) 32))" "(bit-or pc (shl n 32))" 2)
+    (vec "(load-u32 p (+ pm 2))" "(load-u32 p (+ pm 0))" 2)
+    (vec "(put-u32! out 44" "(put-u32! out 40" 3)
+    (vec "(put-u32! out c dl)" "(put-u32! out c 0)" 3)))
+
+;; One-site mutants of the State-migration walkers.
+(def- walker-mutations () -> (list (tuple str str i64))
+  (list
+    (vec "16777619" "16777621" 4)
+    (vec "2166136261" "2166136260" 4)
+    (vec "(> next (len d))" "(>= next (len d))" 5)
+    (vec "(> pos (- (len d) 2))" "(>= pos (- (len d) 2))" 5)
+    (vec "(< (- p pos) 80)" "(< (- p pos) 81)" 6)
+    (vec "(< (- p pos) 80)" "(< (- p pos) 79)" 6)
+    (vec "(<= tag 3)" "(<= tag 2)" 6)
+    (vec "(> tag 5)" "(> tag 6)" 6)
+    (vec "(> p (- (len d) 2)) -1" "(>= p (- (len d) 2)) -1" 9)
+    (vec "(!= (- (- p pos) 2) n)" "(< (- (- p pos) 2) n)" 7)
+    (vec "(!= (at d p) (at nm n))" "(> (at d p) (at nm n))" 8)
+    (vec "(u> k 1)" "(> k 1)" 8)
+    (vec "(if (< h 64) (+ h 1) 127)" "(if (< h 65) (+ h 1) 127)" 8)
+    (vec "(if (< h 64) (+ h 1) 127)" "(if (< h 63) (+ h 1) 127)" 9)
+    (vec "(if (> r h) (set! h r))" "(set! h r)" 8)
+    (vec "(>= (len nm) 0)" "(> (len nm) 0)" 8)
+    (vec "(if (< (len nm) 0) best 0)" "best" 8)
+    (vec "(< key best)" "(> key best)" 8)
+    (vec "(or (= c 0) (and (< h 127) (< key best)))" "(and (< h 127) (< key best))" 9)
+    (vec "(bit-or (shl c 17) p)" "(bit-or (shl i 17) p)" 8)
+    (vec "(round i64 64)" "(round i64 1)" 9)
+    (vec "(< h (at hs i))" "(> h (at hs i))" 9)
+    (vec "(set! changed 1)" "(set! changed 0)" 9)))
+
 ;; Stop on any tool failure; in particular, a crashed test is not a semantic kill.
 (def- checked ((args (list str))) -> str (!io !exec)
   (let ((r (sh/exec-cmd args "")))
@@ -340,6 +939,16 @@
     (need-written (list bin))
     out))
 
+;; Compile the C side of both mutant probes once, so each mutant only rebuilds its leaf and relinks.
+(def- mutant-objs ((dir str) (cc str) (srcs (list str))) -> bool (!io !exec !fs-ro)
+  (if (null srcs) t
+    (let ((obj (cat dir "/" (s/replace-all (sh/basename (car srcs)) ".c" ".o"))))
+      (oa/need-absent (list obj))
+      (checked (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-ffunction-sections"
+                     "-fdata-sections" "-Iext/touch/core" (cat "-I" dir) "-c" (car srcs) "-o" obj))
+      (need-written (list obj))
+      (mutant-objs dir cc (cdr srcs)))))
+
 ;; Recompile and run each independent one-site mutant in the foreground, at paths unique to index `k`.
 ;; Only the boundary rows (45 on) may be killed by a trap; every other mutant needs a wrong status.
 (def- mutate-loop ((dir str) (cc str) (target str) (source str) (cases (list (tuple str str i64))) (k i64))
@@ -354,12 +963,33 @@
       (checked (list "build/alien" "--alien-s" "--hidden" "--target" target "-Os" "--verify-ir"
                      "--file" path "--out-obj" obj))
       (need-written (list obj))
-      (link-probe cc nil (cat dir "/caller.c") "ext/touch/core/am_reload.c" (list obj) bin)
+      (link-probe cc nil (cat dir "/caller.o") (cat dir "/am_reload.o")
+                  (list obj (cat dir "/am_core_reload_leaf_s.o")) bin)
       (let ((r (sh/exec-cmd (list bin (cat dir "/mutant-cases") "direct") "")))
         (if (and (= (at r 0) want) (s/starts-with (at r 2) (cat "case " (str want) ": got "))
                  (if (>= want 45) (s/contains (at r 2) "got trap") (not (s/contains (at r 2) "got trap"))))
           (mutate-loop dir cc target source (cdr cases) (+ k 1))
           (error (cat "AMDP mutant " old " expected exit " (str want) ", got " (str (at r 0)) "\n" (at r 2))))))))
+
+;; Run each core-leaf mutant against the oracle; only a reported mismatch in the named family counts as a kill.
+(def- oracle-mutate-loop ((dir str) (cc str) (target str) (source str) (cases (list (tuple str str i64))) (k i64))
+  -> i64 (!io !exec !fs !fs-ro)
+  (if (null cases) k
+    (let* ((m (car cases)) (old (at m 0)) (want (at m 2)) (stem (cat dir "/walker-" (str k)))
+           (path (cat stem ".aln")) (obj (cat stem ".o")) (bin (cat stem ".bin")))
+      (if (not (= (len (s/split-str source old)) 2)) (error (cat "reload mutant site ambiguous: " old)) nil)
+      (oa/need-absent (list path obj bin))
+      (write-file path (s/replace-all source old (at m 1)))
+      (checked (list "build/alien" "--alien-s" "--hidden" "--target" target "-Os" "--verify-ir"
+                     "--file" path "--out-obj" obj))
+      (need-written (list obj))
+      (link-probe cc nil (cat dir "/oracle.o") (cat dir "/am_reload.o")
+                  (list (cat dir "/am_reload_leaf_s.o") obj) bin)
+      (let ((r (sh/exec-cmd (list bin "300") "")))
+        (if (and (= (at r 0) want) (s/starts-with (at r 1) (cat "kind " (str want) " case ")))
+          (oracle-mutate-loop dir cc target source (cdr cases) (+ k 1))
+          (error (cat "reload mutant " old " -> " (at m 1) " expected exit " (str want) ", got " (str (at r 0)) "\n"
+                      (at r 1) (at r 2))))))))
 
 ;; Verify the unmodified probe first, then require semantic (not crash) exits for all mutants.
 (def- mutation-test ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
@@ -368,21 +998,38 @@
     (print (cat "[PASS] AMDP " (str n) " exact-exit source mutants"))
     0))
 
+;; The same for the core reload leaf, whose oracle.c and unmodified delta leaf already sit in `dir`.
+(def- oracle-mutation-test ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((source (read-file "lib/touch/am_core_reload_leaf_s.aln"))
+         (n (oracle-mutate-loop dir cc target source (append (plan-mutations) (walker-mutations)) 0)))
+    (print (cat "[PASS] reload cursor, writer and migration walkers: " (str n) " oracle-killed source mutants"))
+    0))
+
+;; Path of the core reload leaf (`core`) or the AMDP delta leaf, without its extension.
+(def- leaf-path ((core bool)) -> str
+  (if core "lib/touch/am_core_reload_leaf_s" "ext/touch/core/am_reload_leaf_s"))
+
 ;; Generate the ABI header in scratch; compiling the hosted probe verifies the C declarations.
-(def- build-leaf ((target str) (opt str) (dir str)) -> str (!io !exec !fs-ro)
-  (let* ((obj (cat dir "/am_reload_leaf_s.o")) (hdr (cat dir "/am_reload_leaf_s.h")))
+(def- build-leaf ((core bool) (target str) (opt str) (dir str)) -> str (!io !exec !fs-ro)
+  (let* ((stem (cat dir "/" (sh/basename (leaf-path core)))) (obj (cat stem ".o")) (hdr (cat stem ".h")))
     (oa/need-absent (list obj hdr))
     (checked (list "build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
-                   "--file" "ext/touch/core/am_reload_leaf_s.aln" "--emit-struct-defs" "--emit-header" hdr
+                   "--file" (cat (leaf-path core) ".aln") "--emit-struct-defs" "--emit-header" hdr
                    "--out-obj" obj))
     (need-written (list obj hdr))
     obj))
 
+;; Prefix and exact exports of one leaf.
+(def- leaf-set ((core bool)) -> (tuple str (list str))
+  (if core
+    (vec "am_" (list "am_core_s_reload_auth_op" "am_reload_s_next" "am_reload_s_emit" "am_reload_s_hash"
+                     "am_reload_s_skip_name" "am_reload_s_skip_texpr" "am_reload_s_name_eq" "am_reload_s_ctor"
+                     "am_reload_s_heights"))
+    (vec "am_reload_s_" (list "am_reload_s_base" "am_reload_s_patch_words" "am_reload_s_consts"))))
+
 ;; Job for the shared 8-target object audit at one optimization level.
-(def- abi-job ((opt str)) -> (tuple str str (tuple str (list str)) (list str))
-  (vec "ext/touch/core/am_reload_leaf_s.aln" "am_reload_leaf_s"
-       (vec "am_reload_s_" (list "am_reload_s_base" "am_reload_s_patch_words" "am_reload_s_consts"))
-       (list opt "--emit-struct-defs")))
+(def- abi-job ((core bool) (opt str)) -> (tuple str str (tuple str (list str)) (list str))
+  (vec (cat (leaf-path core) ".aln") (sh/basename (leaf-path core)) (leaf-set core) (list opt "--emit-struct-defs")))
 
 ;; Clang triple for one audit target.
 (def- clang-triple ((tgt str)) -> str
@@ -407,26 +1054,43 @@
 (def- count-lines ((ls (list str)) (want str) (n i64)) -> i64
   (if (null ls) n (count-lines (cdr ls) want (if (equal (s/trim (car ls)) want) (+ n 1) n))))
 
-;; llvm-readobj must exit 0 and list exactly three exports, each hidden (private extern on Mach-O).
-(def- readobj-exports ((readobj str) (obj str) (fmt i64)) -> i64 (!io !exec)
+;; llvm-readobj must exit 0 and list exactly `n` exports, each hidden (private extern on Mach-O).
+(def- readobj-exports ((readobj str) (obj str) (fmt i64) (n i64)) -> i64 (!io !exec)
   (let* ((ls (s/split-lines (checked (list readobj "--symbols" obj))))
          (want (cond ((= fmt 0) (vec "Binding: Global (0x1)" "STV_HIDDEN (0x2)"))
                      ((= fmt 1) (vec "Extern" "PrivateExtern"))
-                     (t (vec "Type: FUNCTION (0x0)" "VISIBILITY_HIDDEN (0x4)")))))
-    (if (and (= (count-lines ls (at want 0) 0) 3) (= (count-lines ls (at want 1) 0) 3)) 0
+                     (t (vec "VISIBILITY_HIDDEN (0x4)" "VISIBILITY_HIDDEN (0x4)")))))
+    (if (and (= (count-lines ls (at want 0) 0) n) (= (count-lines ls (at want 1) 0) n)) 0
       (error (cat "AMDP leaf export set drift: " obj)))))
 
-;; The three prototypes every generated header must declare, verbatim and in order.
-(def- leaf-protos () -> (list str)
+;; The prototypes every generated core-leaf header must declare, verbatim and in order.
+(def- core-protos () -> (list str)
+  (list (cat "int64_t am_core_s_reload_auth_op(uint8_t *auth, uint8_t *buf, int64_t buf_len, const uint8_t *extra, "
+             "int64_t *meta, int64_t mode);")
+        "int64_t am_reload_s_next(const uint8_t *p_base, int64_t p_len, uint32_t *pl);"
+        (cat "int64_t am_reload_s_emit(uint8_t *out_base, int64_t out_len, const uint8_t *base_base, int64_t base_len, "
+             "const uint8_t *p_base, int64_t p_len, const uint32_t *pl);")
+        "int64_t am_reload_s_hash(const uint8_t *s_base, int64_t s_len);"
+        "int64_t am_reload_s_skip_name(const uint8_t *d_base, int64_t d_len, int64_t pos);"
+        "int64_t am_reload_s_skip_texpr(const uint8_t *d_base, int64_t d_len, int64_t pos);"
+        (cat "int64_t am_reload_s_name_eq(const uint8_t *d_base, int64_t d_len, int64_t pos, const uint8_t *nm_base, "
+             "int64_t nm_len);")
+        (cat "int64_t am_reload_s_ctor(const uint8_t *d_base, int64_t d_len, int64_t pos, const uint8_t *nm_base, "
+             "int64_t nm_len, const uint8_t *hs_base, int64_t hs_len);")
+        (cat "int64_t am_reload_s_heights(const uint8_t *d_base, int64_t d_len, const uint32_t *types, "
+             "uint8_t *hs_base, int64_t hs_len, const uint8_t *nm_base, int64_t nm_len);")))
+
+;; The three prototypes every generated delta-leaf header must declare, verbatim and in order.
+(def- delta-protos () -> (list str)
   (list "int64_t am_reload_s_base(const uint8_t *blob_base, int64_t blob_len, uint32_t *layout);"
         (cat "int64_t am_reload_s_patch_words(const uint8_t *patch_base, int64_t patch_len, int64_t pos, "
              "const uint8_t *fns_base, int64_t fns_len, int64_t count, int64_t base_words, uint32_t *offsets);")
         "int64_t am_reload_s_consts(const uint8_t *entries_base, int64_t entries_len, int64_t out_strs);"))
 
-;; The twelve generated layout constants: the size, then one 4-byte-stride offset per field.
-(def- layout-defines ((fields (list str)) (off i64) (acc str)) -> str
-  (if (null fields) acc
-    (layout-defines (cdr fields) (+ off 4) (cat acc "#define amreloadbase_OFF_" (car fields) " " (str off) "\n"))))
+;; Generated layout constants: the size, then one 4-byte-stride offset per field.
+(def- layout-defines ((gen str) (fields (list str)) (off i64) (acc str)) -> str
+  (if (null fields) (cat "#define " gen "_SIZEOF " (str off) "\n" acc)
+    (layout-defines gen (cdr fields) (+ off 4) (cat acc "#define " gen "_OFF_" (car fields) " " (str off) "\n"))))
 
 ;; Header lines minus the per-target include guard, which is the only part allowed to differ.
 (def- header-body ((ls (list str)) (acc (list str))) -> str
@@ -434,53 +1098,54 @@
         ((s/contains (car ls) "_H_H") (header-body (cdr ls) acc))
         (t (header-body (cdr ls) (cons (car ls) acc)))))
 
-;; Require the exact constant block, no thirteenth constant, and a body identical to the reference header.
-(def- need-same-header ((hdr str) (ref str)) -> bool !fs-ro
-  (let ((body (header-body (s/split-lines (read-file hdr)) nil))
-        (defines (layout-defines (layout-fields) 0 "#define amreloadbase_SIZEOF 44\n")))
-    (if (and (equal body ref) (s/contains body defines)
-             (= (len (s/split-str body "#define amreloadbase_")) 13))
+;; Require the exact constant block, no further constant, and a body identical to the reference header.
+(def- need-same-header ((core bool) (hdr str) (ref str)) -> bool !fs-ro
+  (let* ((body (header-body (s/split-lines (read-file hdr)) nil)) (gen (if core "amreloadplan" "amreloadbase"))
+         (fields (if core (append (layout-fields) (plan-fields)) (layout-fields))))
+    (if (and (equal body ref) (s/contains body (layout-defines gen fields 0 ""))
+             (= (len (s/split-str body (cat "#define " gen "_"))) (+ (len fields) 2)))
       t
       (error (cat "AMDP generated header layout or prototype drift: " hdr)))))
 
 ;; Per target: exact exports, header identity, then the header against am_runtime.h under strict C99 and C11.
-(def- audit-headers ((dir str) (cc str) (readobj str) (specs (list (tuple str (list str) i64 i64))) (abi str)
-                     (ref str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
+(def- audit-headers ((core bool) (dir str) (cc str) (readobj str) (specs (list (tuple str (list str) i64 i64)))
+                     (abi str) (ref str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
   (if (null specs) done
     (let* ((sp (car specs))
-           (stem (cat dir "/am_reload_leaf_s_" (at sp 0)))
+           (stem (cat dir "/" (sh/basename (leaf-path core)) "_" (at sp 0)))
            (tu (cat stem ".c"))
            (cmd (list cc (cat "--target=" (clang-triple (at sp 0))) "-ffreestanding" "-fsyntax-only"
                       "-Wall" "-Wextra" "-Wpedantic" "-Werror" tu)))
-      (readobj-exports readobj (cat stem ".o") (at sp 2))
-      (need-same-header (cat stem ".h") ref)
+      (readobj-exports readobj (cat stem ".o") (at sp 2) (len (at (leaf-set core) 1)))
+      (need-same-header core (cat stem ".h") ref)
       (write-file tu (cat "#include <stdint.h>\n#include \"" stem ".h\"\n" abi))
       (checked (append cmd (list "-std=c99")))
       (checked (append cmd (list "-std=c11")))
-      (audit-headers dir cc readobj (cdr specs) abi ref (+ done 1)))))
+      (audit-headers core dir cc readobj (cdr specs) abi ref (+ done 1)))))
 
 ;; One optimization level: 0 UND and exact hidden leaves, headers, reserved registers and Wasm32 shadow stack.
-(def- audit-opt ((dir str) (cc str) (readobj str) (opt str) (ref str)) -> i64 (!io !exec !fs !fs-ro)
-  (let ((specs (oa/target-specs)))
-    (if (> (oa/run-targets "build/alien" (abi-job opt) dir specs 0) 0)
+(def- audit-opt ((core bool) (dir str) (cc str) (readobj str) (opt str) (ref str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((specs (oa/target-specs)) (job (abi-job core opt)))
+    (if (> (oa/run-targets "build/alien" job dir specs 0) 0)
       (error (cat "AMDP leaf object audit failed at " opt)) nil)
-    (let ((drift (oa/header-drift (abi-job opt) dir specs (leaf-protos))))
+    (let ((drift (oa/header-drift job dir specs (if core (core-protos) (delta-protos)))))
       (if (not (null drift)) (error (cat "AMDP --emit-header prototype drift at " opt " on " (at drift 0))) nil))
-    (let ((n (audit-headers dir cc readobj specs (runtime-abi) ref 0)))
-      (if (not (= (oa/check-a64-regs dir "am_reload_leaf_s") 0))
+    (let ((n (audit-headers core dir cc readobj specs (runtime-abi) ref 0)))
+      (if (not (= (oa/check-a64-regs dir (at job 1)) 0))
         (error (cat "AMDP leaf AArch64 reserved-register audit failed or llvm-objdump missing at " opt)))
       (checked (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
-                     "--verify-wasm-fs" (cat dir "/am_reload_leaf_s_wasm32-none.o")))
+                     "--verify-wasm-fs" (cat dir "/" (at job 1) "_wasm32-none.o")))
       n)))
 
 ;; Fail-closed 16/16 gate: all 8 shipped targets at both -O2 and -Os, each level in its own directory.
-(def- abi-gate ((dir str) (cc str) (ref str)) -> i64 (!io !exec !fs !fs-ro)
+(def- abi-gate ((core bool) (dir str) (cc str) (ref str)) -> i64 (!io !exec !fs !fs-ro)
   (if-some (readobj (oa/find-tool "llvm-readobj"))
-    (let ((n (+ (audit-opt (opt-dir dir "-O2") cc readobj "-O2" ref)
-                (audit-opt (opt-dir dir "-Os") cc readobj "-Os" ref))))
+    (let ((n (+ (audit-opt core (opt-dir dir "-O2") cc readobj "-O2" ref)
+                (audit-opt core (opt-dir dir "-Os") cc readobj "-Os" ref))))
       (if (not (= n 16)) (error (cat "AMDP ABI audit covered " (str n) "/16 objects")) nil)
-      (print "[PASS] AMDP 16/16 8-target ABI audit (-O2, -Os): 3 hidden exports, 3 identical prototypes,"
-             "12 layout constants, 0 UND, 0 x18/x28, C99/C11, Wasm32 0 B shadow stack")
+      (print "[PASS]" (sh/basename (leaf-path core)) "16/16 8-target ABI audit (-O2, -Os):"
+             (cat (str (len (at (leaf-set core) 1))) " hidden exports with identical prototypes, "
+                  (if core "19" "12") " layout constants, 0 UND, 0 x18/x28, C99/C11, Wasm32 0 B shadow stack"))
       0)
     (error "AMDP ABI audit requires llvm-readobj")))
 
@@ -488,6 +1153,19 @@
 (def- bare-caller () -> str
   (cat "#include \"am_runtime.h\"\n"
        "extern const uint8_t cases[], cases_end[];\n"
+       "/* List(Nil | Cons(i64, List)): the default is Nil at height 1, and Cons sits one level above it. */\n"
+       "static int walkers(void) {\n"
+       "  static const uint8_t d[] = {7, 1, 0, 'L', 2, 0, 1, 0, 'N', 0, 0, 1, 0, 'C', 2, 0, 2, 8, 0, 0};\n"
+       "  static const uint32_t types[1] = {0U};\n"
+       "  uint8_t h[1] = {127U};\n"
+       "  if (am_reload_s_heights(d, sizeof(d), types, h, 1, NULL, -1) != 0 || h[0] != 1U) return 201;\n"
+       "  if (am_reload_s_ctor(d, sizeof(d), 0, NULL, -1, h, 1) != (1LL << 49 | 11)) return 202;\n"
+       "  if (am_reload_s_ctor(d, sizeof(d) - 1, 0, d + 13, 1, h, 1) != (2LL << 33 | 1LL << 17 | 16)) return 203;\n"
+       "  if (am_reload_s_ctor(d, sizeof(d) - 1, 0, NULL, -1, h, 1) != -1) return 204;\n"
+       "  if (am_reload_s_name_eq(d, sizeof(d), 11, d + 13, 1) != 1) return 205;\n"
+       "  if (am_reload_s_hash(d + 13, 1) != 0xC60BF9F2LL) return 206;\n"
+       "  return am_reload_s_skip_texpr(d, sizeof(d), 17) == 20 ? 0 : 207;\n"
+       "}\n"
        "static int run(void) {\n"
        "  const uint8_t *p = cases;\n"
        "  static uint8_t out[256];\n"
@@ -504,7 +1182,7 @@
        "    for (size_t j = cap; j < sizeof(out); ++j) if (out[j] != 0xa5) return 254;\n"
        "    p += nb + np;\n"
        "  }\n"
-       "  return 0;\n"
+       "  return walkers();\n"
        "}\n"
        "void _start(void) {\n"
        "  register long x0 __asm__(\"x0\") = run();\n"
@@ -515,9 +1193,10 @@
 
 ;; Run the same fixed results against the statically linked AArch64 ELF without a sysroot.
 (def- qemu-test ((dir str) (cc str)) -> i64 (!io !exec !fs !fs-ro)
-  (let ((qemu (sh/find-qemu-aarch64)) (lld (sh/which "ld.lld")))
+  (let ((qemu (sh/find-qemu-aarch64)) (lld (oa/find-tool "ld.lld")))
     (if (and qemu lld)
-      (let* ((obj (build-leaf "aarch64-linux" "-Os" dir)) (bin (cat dir "/a64"))
+      (let* ((obj (build-leaf nil "aarch64-linux" "-Os" dir)) (core (build-leaf t "aarch64-linux" "-Os" dir))
+             (bin (cat dir "/a64"))
              (src (cat dir "/bare.c")) (asm-file (cat dir "/cases.S")) (data (cat dir "/fixed")))
         (write-file data (corpus nil))
         (write-file src (bare-caller))
@@ -527,10 +1206,10 @@
         (checked (list cc "--target=aarch64-linux-gnu" (cat "--ld-path=" lld) "-nostdlib" "-static" "-ffreestanding"
                        "-fno-builtin" "-std=c11" "-O2" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-Wl,--gc-sections"
                        "-ffunction-sections" "-fdata-sections" "-Iext/touch/core" src asm-file
-                       "ext/touch/core/am_reload.c" obj "-o" bin))
+                       "ext/touch/core/am_reload.c" obj core "-o" bin))
         (need-written (list bin))
         (checked (list qemu bin))
-        (print "[PASS] AMDP AArch64 QEMU: fixed corpus and output bounds")
+        (print "[PASS] AMDP AArch64 QEMU: fixed corpus, output bounds and migration walkers")
         0)
       (progn (print "[SKIP] AMDP AArch64 QEMU: qemu-aarch64 or ld.lld not found") 0))))
 
@@ -539,50 +1218,88 @@
   (checked (append (if vg (list vg "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99") nil)
                    (list bin rows "direct"))))
 
+;; Compile the oracle with `cc` and run it for `rounds` under an optional checker.
+(def- oracle-run ((cc str) (flags (list str)) (od str) (tag str) (rounds str) (seed str) (vg (list str)))
+  -> i64 (!io !exec !fs-ro)
+  (let ((bin (cat od "/oracle-" tag)))
+    (link-probe cc flags (cat od "/oracle.c") "ext/touch/core/am_reload.c"
+                (list (cat od "/am_reload_leaf_s.o") (cat od "/am_core_reload_leaf_s.o")) bin)
+    (if (not (equal (checked (append vg (list bin rounds seed))) (cat "ok " rounds "\n")))
+      (error (cat "reload oracle printed no verdict: " tag)) nil)
+    0))
+
+;; Differential legs over the leaves already built in `od` (-Os) and `od2` (-O2).
+(def- oracle-legs ((od str) (od2 str) (cc str) (san-cc str)) -> i64 (!io !exec !fs !fs-ro)
+  (write-file (cat od "/oracle.c") (oracle-source))
+  (write-file (cat od2 "/oracle.c") (oracle-source))
+  (oracle-run cc nil od "os" "8000" "1" nil)
+  (oracle-run cc nil od2 "o2" "8000" "2" nil)
+  (print "[PASS] reload oracle: AMDP cursor and writer, AMSD walkers and default heights match C11 at -Os and -O2")
+  (oracle-run san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") od "san" "2000" "3" nil)
+  (print "[PASS] reload oracle ASan+UBSan (instrumented C boundary)")
+  (if-some (gcc (oa/find-tool "gcc"))
+    (progn (oracle-run gcc nil od "gcc" "2000" "4" nil)
+           (print "[PASS] reload oracle GCC -Wall -Wextra -Wpedantic -Werror"))
+    (print "[SKIP] reload oracle GCC: gcc not found"))
+  (if-some (vg (oa/find-tool "valgrind"))
+    (progn (oracle-run cc nil od "vg" "150" "5"
+                       (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
+                             "--error-exitcode=99"))
+           (print "[PASS] reload oracle Valgrind: zero errors and leaks"))
+    (print "[SKIP] reload oracle Valgrind: valgrind not found"))
+  0)
+
 ;; Check hosted, instrumented C and Valgrind paths sequentially on one isolated corpus.
-(def- hosted ((dir str) (cc str) (target str) (parent str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((od (opt-dir dir "-Os")) (src (cat od "/caller.c")) (obj (build-leaf target "-Os" od))
+(def- hosted ((dir str) (cc str) (san-cc str) (target str) (parent str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((od (opt-dir dir "-Os")) (src (cat od "/caller.c")) (obj (build-leaf nil target "-Os" od))
+         (leaves (list obj (build-leaf t target "-Os" od)))
          (data (cat od "/cases")) (bin (cat od "/probe")) (rows (cat od "/mutant-cases"))
          (reload "ext/touch/core/am_reload.c") (compare (not (equal parent "")))
          (_ (write-file src (caller))) (_ (write-file data (corpus compare)))
          (_ (write-file rows (cat (mutant-inputs) (limit-rows) (value-rows) (boundary-rows))))
-         (_ (link-probe cc nil src reload (list obj) bin))
+         (_ (link-probe cc nil src reload leaves bin))
          (got (checked (list bin data))))
     (direct-rows bin rows nil)
     (if compare
       (let ((ref (cat od "/parent")))
-        (link-probe cc (list "-DPROBE_PARENT") src parent nil ref)
+        (link-probe cc (list "-DPROBE_PARENT") src parent leaves ref)
         (if (equal got (checked (list ref data))) (print "[PASS] AMDP parent differential and byte-flip fuzz")
           (error "AMDP parent status/output mismatch")))
       (print "[SKIP] AMDP parent differential: no ALIEN_TOUCH_RELOAD_BASE source supplied"))
     (let ((san (cat od "/san")))
-      (link-probe cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") src reload (list obj) san)
+      (link-probe san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") src reload leaves san)
       (checked (list san data))
       (direct-rows san rows nil)
       (print "[PASS] AMDP ASan+UBSan (instrumented C boundary): corpus and 47 boundary rows"))
-    (if-some (vg (sh/sys-which "valgrind"))
+    (if-some (vg (oa/find-tool "valgrind"))
       (progn (checked (list vg "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99" bin data))
              (direct-rows bin rows vg)
              (print "[PASS] AMDP Valgrind: zero errors and leaks"))
       (print "[SKIP] AMDP Valgrind: valgrind not found"))
-    (let* ((od2 (opt-dir dir "-O2")) (src2 (cat od2 "/caller.c")) (o2 (build-leaf target "-O2" od2))
-           (o2-bin (cat od2 "/probe")))
+    (let* ((od2 (opt-dir dir "-O2")) (src2 (cat od2 "/caller.c")) (o2 (build-leaf nil target "-O2" od2))
+           (o2-bin (cat od2 "/probe")) (o2-leaves (list o2 (build-leaf t target "-O2" od2))))
       (write-file src2 (caller))
-      (link-probe cc nil src2 reload (list o2) o2-bin)
+      (link-probe cc nil src2 reload o2-leaves o2-bin)
       (if (not (equal got (checked (list o2-bin data)))) (error "AMDP -Os/-O2 output mismatch") nil)
       (direct-rows o2-bin rows nil))
     (print "[PASS] AMDP -Os/-O2 statuses, truncations, output bounds, limit boundaries and generated host header")
+    (oracle-legs od (opt-dir dir "-O2") cc san-cc)
     (qemu-test (subdir dir "qemu") cc)
-    (abi-gate (subdir dir "abi") cc (header-body (s/split-lines (read-file (cat od "/am_reload_leaf_s.h"))) nil))
-    (mutation-test od cc target)))
+    (abi-gate nil (subdir dir "abi") cc (header-body (s/split-lines (read-file (cat od "/am_reload_leaf_s.h"))) nil))
+    (abi-gate t (subdir dir "abi-core") cc
+              (header-body (s/split-lines (read-file (cat od "/am_core_reload_leaf_s.h"))) nil))
+    (mutant-objs od cc (list src (cat od "/oracle.c") reload))
+    (mutation-test od cc target)
+    (oracle-mutation-test od cc target)))
 
 ;; Run on Linux with the host's Typed Alien-S ABI.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((os (s/trim (checked (list "uname" "-s"))))
          (arch (s/trim (checked (list "uname" "-m"))))
-         (cc (sh/sys-which "clang"))
+         (cc (oa/find-tool "clang"))
+         (san-cc (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
          (target (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
          (parent (sh/getenv-or "ALIEN_TOUCH_RELOAD_BASE" "")))
     (if (and (equal os "Linux") (or (equal arch "x86_64") (equal arch "aarch64")) cc)
-      (sh/with-temp-dir "amdp-leaf" (lambda ((dir str)) (hosted dir cc target parent)))
+      (sh/with-temp-dir "amdp-leaf" (lambda ((dir str)) (hosted dir cc (if (equal san-cc "") cc san-cc) target parent)))
       (progn (print "[SKIP] AMDP ELF host checks: Linux x86-64/AArch64 with clang required") 0))))

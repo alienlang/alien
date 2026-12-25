@@ -8,9 +8,9 @@
   (export
     desc-v2-s desc-v3-s desc-theme2 desc-theme3 desc-theme1 desc-theme2r desc-theme-ty
     desc-wrap-vec-theme2 desc-wrap-vec-theme3 desc-adt-st-a desc-adt-st-b
-    desc-rec-v1 desc-rec-v2 desc-mut-adt-v2 desc-mut-adt-wide-v2 desc-adt-struct-v2
+    desc-unused-i59 desc-list-i59 desc-rec-v1 desc-rec-v2 desc-mut-adt-v2 desc-mut-adt-wide-v2 desc-adt-struct-v2
     build-v2-schema build-v3-migrating build-v1-trap-view
-    build-theme-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod build-ret-ambc
+    build-theme-mod build-scalar-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod build-ret-ambc
     snap-take snap-assert-unchanged snap-free check-struct-i59-str
     amdp-hdr-init! amdp-append-fn)
 
@@ -178,6 +178,21 @@
         (bc/bc-ld! f 1 (fc/struct-tag 1 0))
         (emit-theme-fields f vals has-fg-str fg-str 0 fc-cnt)
         (bc/bc-emit! f (bc/enc-abc 32 0 1 fc-cnt)) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Schemas without named types next to one with an unused empty struct, so a root i59 can survive a schema change.
+  (def desc-unused-i59 () -> (list i64) (list 1 0 6 1 0 85 0 0 2))
+  (def desc-list-i59 () -> (list i64) (list 0 0 4 2))
+
+  ;; Build a module whose init() returns the i59 `v`, or nil without one.
+  (def build-scalar-mod ((desc (list i64)) (v (? i64))) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b desc)
+      (let ((f (bc/bc-fn b 0 4 0)))
+        (if-some (n v) (bc/bc-ld! f 0 n) (bc/bc-nil! f 0))
+        (bc/bc-ret! f 0))
       (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
       (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
       (let ((out (bc/bc-build b))) (bc/bc-free b) out)))

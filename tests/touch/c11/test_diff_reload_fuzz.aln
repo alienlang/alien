@@ -772,6 +772,43 @@
     (fc/xfree (car tmod)) (fc/xfree (car bmod))
     0))
 
+;; AUTO_MIGRATE live reload of app from its i59 5 to module m with the frame arena capped at cap bytes (0 = whole
+;; frame). Checks the return code and all four report words, then that a failed reload left the State alone.
+(def- s6-frame-step ((app int) (m (pair int i64)) (cap i64) (want-rc i64) (want (vec i64)) (msg str)) -> i64 (!io !ffi)
+  (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 16)) (full (fc/c-app-get app 36)))
+    (fc/check-eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) 5 (cat msg " state before"))
+    (if (fx= cap 0) 0 (progn (fc/c-app-set app 4 cap) 0))
+    (let ((rc (dr/drive-measures app (c-reload-live app (car m) (cdr m) 0 0 3 pe me rep) pe me)))
+      (fc/c-app-set app 4 full)
+      (fc/check-eq! rc want-rc (cat msg " rc"))
+      (fc/check-eq! (fc/rd-u32 rep 0) (at want 0) (cat msg " mode"))
+      (fc/check-eq! (fc/rd-u32 rep 4) (at want 1) (cat msg " preserved"))
+      (fc/check-eq! (fc/rd-u32 rep 8) (at want 2) (cat msg " defaulted"))
+      (fc/check-eq! (fc/rd-u32 rep 12) (at want 3) (cat msg " full reset"))
+      (if (fx= rc 2) (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) (cat msg " commit"))
+        (fc/check-eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) 5 (cat msg " state kept"))))
+    (fc/xfree rep) (fc/xfree me) (fc/xfree pe)
+    0))
+
+;; A schema without named types needs no default heights, so migrating to it allocates nothing. The frame is empty when
+;; a turn begins and an i59 State decodes to one 24-byte object (8 B header, tag and count, one field), so a 24-byte
+;; frame must migrate and 16 bytes must fall back to init(). The view then runs out of frame either way (-7), after
+;; the report is final. One more 8-byte allocation would turn the 24-byte rows into a reset.
+(def- test-suite-6-exact-frame () -> i64 (!io !ffi)
+  (let* ((old (dm/build-scalar-mod (dm/desc-unused-i59) 5)) (same (dm/build-scalar-mod (dr/desc-v1-i59) 9))
+         (other (dm/build-scalar-mod (dm/desc-list-i59) nil)) (app (fc/c-am-create 0)))
+    (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car old) (cdr old)) 0)) "s6 frame base")
+    (dr/mount-viewport app)
+    (s6-frame-step app same 16 -7 (vec 3 0 0 1) "s6 frame 16")
+    (s6-frame-step app same 24 -7 (vec 1 1 0 0) "s6 frame 24 preserved")
+    (s6-frame-step app other 24 -7 (vec 1 0 1 0) "s6 frame 24 defaulted")
+    (s6-frame-step app same 0 2 (vec 1 1 0 0) "s6 frame full")
+    (fc/check-eq! (fc/val-to-i59 (fc/c-app-u64 app 0)) 5 "s6 frame migrated state")
+    (fc/c-am-destroy app)
+    (fc/xfree (car other)) (fc/xfree (car same)) (fc/xfree (car old))
+    (print "[PASS] Suite 6: AUTO_MIGRATE to a schema without named types in an exact 24-byte frame")
+    0))
+
 ;; Suite 6: hot_reload_live + AUTO_MIGRATE.
 (def- test-suite-6 () -> i64 (!io !ffi)
   (let* ((app (fc/c-am-create 0))
@@ -789,6 +826,7 @@
     (s6-struct-step app (dm/desc-theme-ty) 2 (vec 999 888 0) t "initfg" 5 3 99 0 1 (vec 999 0 0) 4)
     (fc/c-am-destroy app) (fc/xfree (car base))
     (test-suite-6-part-b)
+    (test-suite-6-exact-frame)
     (print "[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS/OOM-fallback/UI_V1-insets)")
     0))
 

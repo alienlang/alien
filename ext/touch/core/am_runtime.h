@@ -927,11 +927,33 @@ typedef struct {
     uint32_t desc_len;
     uint32_t desc_off;
 } AmReloadLayout;
+typedef struct { /* AMDP cursor and totals, driven by am_reload_s_next */
+    AmReloadLayout base;
+    uint32_t new_consts;
+    uint32_t new_strs;
+    uint32_t growth;
+    uint32_t pos;
+    uint32_t str_idx;
+    uint32_t fixed_size;
+    uint32_t words;
+} AmReloadPlan;
 AM_CORE_LEAF_HIDDEN int64_t am_reload_s_base(const uint8_t *blob, int64_t len, uint32_t *layout);
 AM_CORE_LEAF_HIDDEN int64_t am_reload_s_patch_words(const uint8_t *patch, int64_t len, int64_t pos,
                                                  const uint8_t *fns, int64_t fns_len, int64_t count,
                                                  int64_t base_words, uint32_t *offsets);
 AM_CORE_LEAF_HIDDEN int64_t am_reload_s_consts(const uint8_t *entries, int64_t len, int64_t out_strs);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_next(const uint8_t *p, int64_t len, uint32_t *plan);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_emit(uint8_t *out, int64_t out_len, const uint8_t *base, int64_t base_len,
+                                             const uint8_t *p, int64_t len, const uint32_t *plan);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_hash(const uint8_t *s, int64_t len);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_skip_name(const uint8_t *d, int64_t len, int64_t pos);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_skip_texpr(const uint8_t *d, int64_t len, int64_t pos);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_name_eq(const uint8_t *d, int64_t len, int64_t pos,
+                                                const uint8_t *nm, int64_t nm_len);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_ctor(const uint8_t *d, int64_t len, int64_t pos, const uint8_t *nm,
+                                             int64_t nm_len, const uint8_t *hs, int64_t types);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_heights(const uint8_t *d, int64_t len, const uint32_t *types_off,
+                                                uint8_t *hs, int64_t types, const uint8_t *nm, int64_t nm_len);
 #endif
 
 #ifndef __wasm__

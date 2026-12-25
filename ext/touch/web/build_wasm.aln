@@ -383,15 +383,15 @@
                "6dd302a5d35b1fa465cd7e68f5a9eefd6e89cc026a45a9145efc73fdc89b201f"
                "508cfc10858a729fefb7c4dd5bc51a72769702cf0c5f73afee572fc4ab61ef38")
          "mig_synth_default"
-         (list "88201117c5cb537524d5678022663cf164b20792cc2d6776202b906a52d7b2a4"
-               "21aac13387e9c180ac4c622e7a02f68a3fc83c9dbb407694e437562f55e64297"
-               "c12794bdb9fca09f39df3649852bafd79c924d980d31a517bbfde33df1e0a8df"
-               "e4163e15c96445db05835ef2c9f3d94a8a6ebd490d2bbc2735836e5a708e3545")
+         (list "6cd4164706fba48c20ddd9800221a5a3b83ac0d282c40c5a2ce8f740b3add381"
+               "194b74549912430a90a3f48b0d550740b9e956f85f92c792a845f947098edeb2"
+               "6cd4164706fba48c20ddd9800221a5a3b83ac0d282c40c5a2ce8f740b3add381"
+               "6cd4164706fba48c20ddd9800221a5a3b83ac0d282c40c5a2ce8f740b3add381")
          "mig_val"
-         (list "18370ba959ddb2696bf3c616b6d012e0509367168f20ad9f1e4cac662a5208f3"
-               "701dc43bf1cba791e1bc4a3949c556a1f54536526b9b997041b1144e371f529d"
-               "f47d957ad6d17ccda87a292383bbb139075743414c3a428f78d95efdd02d7f26"
-               "03c51cc61c36442af1c38ac3bd40051eb569176cc9f9626d34ba1511910e903d"))
+         (list "91a10528bf3d74f435d0a11021372985ee42bbb46cbc27ce4f8b07f4c2199790"
+               "9a00b03d4d40fad12719444a406ad941fe189db613731183448e5fc33d02cf0c"
+               "b186e6e0ceb9d60c95c79f68efd8df353ad70088a437867809ad31aa1c252c34"
+               "b312394a5c2c6e6dbf2ed225fa5a0085cf58db6410c5910f8a518069105a4d8b"))
     (map "conf_val"
          (list "878eee42829c765fe919db151ac86a5087fb87027b79469dfbef28bac6277d28"
                "5f784cae7e937ec979cb544d8d35e1a6baa57cd8e15a11c5508e3250bf3db4cc"
@@ -494,7 +494,7 @@
         (tuple "am_reconcile.c" "96d0e74ee775075c5114467a252bc2d2f170d9509239d09eea131dae17aa1fd1")
         (tuple "am_vm.c" "14f19cbc0a12f56431dbf029e5ffc092a24d0c4f17a18dcd603aa44f59781572")
         (tuple "am_codec.c" "c9f12d5f9199082b3835c3c239c34497629a631f2ab5714e76bef04cdb506992")
-        (tuple "am_reload.c" "54345c1ca672f543ede63373148aa1258fcbc2644c348521b2b94b82056d05f0")))
+        (tuple "am_reload.c" "951a3deb99c625da2ba64ed6219459360b438d7cec2494b6a78145eb9b05eb7b")))
 
 ;; Reject unreviewed source drift before relying on any finite recursion bound.
 (def- check-bound-sources ((core str) (pins (list (tuple str str)))) -> bool !fs-ro
@@ -701,12 +701,11 @@
           (core-leaf alien core tmp "am_codec_leaf_s")
           (core-leaf alien (cat repo "/lib/touch") tmp "am_core_leaf_s"))))
 
-;; Dev-only patch validation must not enter the release or AOT-core links.
-(def- reload-leaf ((alien str) (core str) (tmp str)) -> (list str) !exec
-  (let ((obj (cat tmp "/am_reload_leaf_s.o")))
-    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
-                   "--file" (cat core "/am_reload_leaf_s.aln") "--out-obj" obj))
-    (list obj)))
+;; Dev-only AMDP and State-migration kernels must not enter the release or AOT-core links.
+(def- reload-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
+  (let ((repo (sh/dirname (sh/dirname (sh/dirname core)))))
+    (list (core-leaf alien core tmp "am_reload_leaf_s")
+          (core-leaf alien (cat repo "/lib/touch") tmp "am_core_reload_leaf_s"))))
 
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (alien str))
@@ -730,7 +729,7 @@
     (let ((objects (append (compile-files aux-src aux-flags tmp nil)
                            (vm-leaves alien core tmp) (core-leaves alien core tmp)
                            (compile-files core-src core-flags tmp nil)
-                           (if dev (reload-leaf alien core tmp) nil))))
+                           (if dev (reload-leaves alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
                             "--lto-O3" "-o" wasm) objects)))

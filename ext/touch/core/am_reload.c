@@ -92,34 +92,9 @@ int am_reload_verify_request(AmReloadAuth *auth, const uint8_t *req, size_t req_
 /* Transactional reload + State migration                                    */
 /* ========================================================================= */
 
-static bool schema_desc_eq(uint64_t hash_a, const uint8_t *desc_a, uint32_t len_a,
-                           const AmCodeSlot *b) {
-    return hash_a == b->schema_hash && len_a == b->desc_len &&
-           am_memcmp(desc_a, b->desc, len_a) == 0;
-}
-
 static bool slot_has_migrate(const AmCodeSlot *ns) {
     return (ns->is_aot && ns->aot->fn_migrate != NULL) ||
            (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT);
-}
-
-/* Roll back staged turn state and restore active code slot on any migration/replay/pipeline error. */
-static void reload_abort_cleanup(AmApp *app, AmCodeSlot *ns, AmCodeSlot *old) {
-    am_turn_rollback(app);
-    am_arena_reset(&ns->str_arena);
-    app->ctx.trap = 0;
-    am_ctx_setup(app, &app->ctx, old);
-}
-
-static int reload_finish_pipeline(AmApp *app, AmCodeSlot *ns, AmVal st,
-                                  AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    int rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
-    if (rc < 0) {
-        am_arena_reset(&ns->str_arena);
-        app->ctx.trap = 0;
-        am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
-    }
-    return rc;
 }
 
 /* Lossless 16-char lowercase hex of the old schema_hash (most significant first). */
@@ -134,62 +109,52 @@ static AmVal schema_hex(AmExecCtx *ctx, uint64_t h, int *err) {
     return am_rt_mk_str(ctx, s, 16, err);
 }
 
-static int reload_parse_opt_vp(AmApp *app, const uint8_t *opt_vp, size_t opt_vp_len,
-                               bool allow_wave3_insets, AmEvHdr *vh, bool *out_insets_pair) {
+/* Decode the optional viewport batch of a reload. Returns 1 for a [VIEWPORT, INSETS] pair with one seq and timestamp,
+ * which WAVE3_V1 always needs and UI_V1 needs when it carries INSETS, AM_OK for viewports only, or an error. */
+static int reload_parse_opt_vp(AmApp *app, const uint8_t *vp, size_t len, bool insets, AmEvHdr *vh) {
+    bool ui = app->profile == AM_PROFILE_UI_V1, wave3 = app->profile == AM_PROFILE_WAVE3_V1, pair = insets && wave3;
     am_memset(vh, 0, sizeof(*vh));
-    *out_insets_pair = false;
-    if (opt_vp != NULL && opt_vp_len != 0U) {
-        int rc = am_amev_decode_profile((uint32_t)app->profile, opt_vp, opt_vp_len, vh,
-                                        app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
-        if (rc != AM_OK) return rc;
-        if (vh->flags != 0U && vh->flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
-        bool need_pair = (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1);
-        if (!need_pair) {
-            for (uint32_t i = 0; i < vh->event_count; ++i) {
-                if (app->ev_recs[i].kind == AM_EV_INSETS) need_pair = true;
-                else if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
-            }
-            if (need_pair && (!allow_wave3_insets || app->profile != AM_PROFILE_UI_V1)) {
-                return AM_ERR_INVALID;
-            }
-        }
-        /* WAVE3_V1 (and UI_V1 with INSETS) requires an exact [VIEWPORT, INSETS] pair with matching seq+ts. */
-        if (need_pair) {
-            if (vh->event_count != 2U ||
-                app->ev_recs[0].kind != AM_EV_VIEWPORT ||
-                app->ev_recs[1].kind != AM_EV_INSETS ||
-                app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
-                app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
-                return AM_ERR_INVALID;
-            }
-            *out_insets_pair = true;
-        }
-    } else if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1 && !app->has_tree) {
-        return AM_ERR_INVALID;
+    if (vp == NULL || len == 0U) return pair && !app->has_tree ? AM_ERR_INVALID : AM_OK;
+    const AmEvRec *r = app->ev_recs;
+    int rc = am_amev_decode_profile((uint32_t)app->profile, vp, len, vh, app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
+    if (rc != AM_OK) return rc;
+    if (vh->flags != 0U && vh->flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
+    for (uint32_t i = 0; i < vh->event_count; ++i) {
+        if (r[i].kind == AM_EV_INSETS) pair = true;
+        else if (r[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
     }
-    return AM_OK;
+    if (!pair) return AM_OK;
+    return insets && (ui || wave3) && vh->event_count == 2U && r[0].kind == AM_EV_VIEWPORT &&
+           r[1].kind == AM_EV_INSETS && r[0].aux_seq == r[1].aux_seq &&
+           r[0].timestamp_ms == r[1].timestamp_ms ? 1 : AM_ERR_INVALID;
 }
 
-static int reload_live_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
-                                const uint8_t *opt_viewport_amev, size_t opt_vp_len,
-                                uint32_t flags, bool allow_wave3_insets,
-                                bool reset_on_mismatch,
-                                AmPatchEnvelope *out_patch,
-                                AmMeasureEnvelope *out_measure,
-                                AmLiveReloadReport *out_report);
+/* Private flag bits: accept an INSETS record, and reset (not fail) on a schema change without a migrate function. */
+#define RELOAD_INSETS         0x40000000U
+#define RELOAD_RESET_MISMATCH 0x80000000U
+
+_Static_assert(((AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE | AM_RELOAD_FLAG_FORCE_RESET) &
+                (RELOAD_INSETS | RELOAD_RESET_MISMATCH)) == 0U && AM_RELOAD_MODE_SAME_SCHEMA == 0U &&
+               AM_RELOAD_MODE_AUTO_MIGRATED == 1U, "reload flag or mode drift");
+
+/* One reload: live (tape == NULL, State encoded from the running app) or a replay of `tape` from its checkpoint. */
+static int reload_dispatch(AmApp *app, const uint8_t *ambc, size_t len, const uint8_t *vp, size_t vp_len,
+                           uint32_t flags, const AmDevTape *tape, AmPatchEnvelope *out_patch,
+                           AmMeasureEnvelope *out_measure, AmLiveReloadReport *live, AmTapeReplayReport *replay);
 
 int am_app_hot_reload(AmApp *app, const uint8_t *ambc, size_t len,
                       const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                       AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    return reload_live_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, 0U,
-                                true, false, out_patch, out_measure, NULL);
+    return reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, RELOAD_INSETS, NULL,
+                           out_patch, out_measure, NULL, NULL);
 }
 
 int am_app_hot_reload_diff(AmApp *app, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                            AmPatchEnvelope *out_patch, AmMeasureEnvelope *out_measure) {
-    return reload_live_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, AM_RELOAD_FLAG_DIFF,
-                                true, true, out_patch, out_measure, NULL);
+    return reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len,
+                           RELOAD_INSETS | RELOAD_RESET_MISMATCH | AM_RELOAD_FLAG_DIFF, NULL,
+                           out_patch, out_measure, NULL, NULL);
 }
 
 #ifndef __wasm__
@@ -206,13 +171,11 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
     uint8_t nonce_c[16];
     int rc = am_reload_verify_request(auth, req, req_len, &ambc, &n, &seq, nonce_c);
     if (rc != AM_OK) return rc;
-    rc = reload_live_dispatch(app, ambc, n, opt_viewport_amev, opt_vp_len, 0U,
-                              false, false, out_patch, out_measure, NULL);
+    rc = reload_dispatch(app, ambc, n, opt_viewport_amev, opt_vp_len, 0U, NULL, out_patch, out_measure, NULL, NULL);
     if (out_host_mac != NULL) am_reload_host_mac(auth->key, auth->nonce_h, nonce_c, seq, (int32_t)rc, out_host_mac);
     return rc;
 }
 #endif
-
 
 /* ========================================================================= */
 /* Wave 10 Track B: AMDP v1 delta-patch applicator                           */
@@ -225,142 +188,68 @@ _Static_assert(AM_MAGIC_AMBC == 0x43424D41U && AM_PROTO_VERSION == 1U && AM_AMBC
                AM_BC_CONST_WIRE_SIZE == 12U && AM_BC_STR_ENT_WIRE_SIZE == 8U && AM_BC_FN_ENT_WIRE_SIZE == 12U &&
                AM_CONST_I59 == 1 && AM_CONST_STR == 2 && AM_CONST_IMM == 3 && AM_BC_IMM_NIL == 0 &&
                AM_BC_IMM_TRUE == 2 && AM_I_MOB_MIN == -(INT64_C(1) << 58) && AM_I_MOB_MAX == (INT64_C(1) << 58) - 1 &&
-               AM_ERR_INVALID == -1 && AM_ERR_VERIFY == -22, "AMDP leaf protocol drift");
+               AM_AMDP_MAGIC == 0x50444D41U && AM_AMDP_VERSION == 1U && AM_AMDP_HDR_SIZE == 84U &&
+               AM_STR_MAX_BYTES == 65535U && AM_ERR_INVALID == -1 && AM_ERR_VERIFY == -22, "AMDP leaf protocol drift");
 
-/* am_reload_s_base writes this record as native u32 words at the offsets of its AmReloadBase layout. */
-#define AMR_U32_AT(f, off) (offsetof(AmReloadLayout, f) == (off) && \
-                            _Generic(((AmReloadLayout *)0)->f, uint32_t: 1, default: 0))
-_Static_assert(sizeof(AmReloadLayout) == 44U && _Alignof(AmReloadLayout) == 4U &&
-               AMR_U32_AT(const_count, 0U) && AMR_U32_AT(str_count, 4U) && AMR_U32_AT(fn_count, 8U) &&
-               AMR_U32_AT(span_words, 12U) && AMR_U32_AT(str_pool_bytes, 16U) && AMR_U32_AT(str_entries_off, 20U) &&
-               AMR_U32_AT(str_bytes_off, 24U) && AMR_U32_AT(fn_table_off, 28U) && AMR_U32_AT(code_off, 32U) &&
-               AMR_U32_AT(desc_len, 36U) && AMR_U32_AT(desc_off, 40U), "AmReloadLayout ABI drift");
-#undef AMR_U32_AT
-
+/* The leaves read and write these records as native u32 words at the offsets of their AmReloadBase / AmReloadPlan
+ * layouts. am_reload_s_emit reads the patch table right after the plan words. */
 typedef struct {
-    uint32_t new_const_count, new_str_count, out_pool_bytes, out_code_words;
+    AmReloadPlan p;
     uint32_t patch_off[AM_BC_MAX_FNS];
 } AmdpPlan;
-
-static int amdp_validate_body(const uint8_t *base_ambc, const AmReloadLayout *base,
-                              const uint8_t *amdp, size_t amdp_len, AmdpPlan *pl) {
-    pl->new_const_count = am_rd_u32(amdp + 72);
-    pl->new_str_count = am_rd_u32(amdp + 76);
-    uint32_t pool = base->str_pool_bytes;
-    uint16_t patched_fn_count = am_rd_u16(amdp + 80);
-    if (patched_fn_count > base->fn_count || pl->new_const_count > AM_BC_MAX_CONSTS - base->const_count ||
-        pl->new_str_count > AM_BC_MAX_STRS - base->str_count) return AM_ERR_INVALID;
-    size_t pos = AM_AMDP_HDR_SIZE + (size_t)pl->new_const_count * AM_BC_CONST_WIRE_SIZE;
-    if (pos > amdp_len) return AM_ERR_INVALID;
-    for (uint32_t i = 0; i < pl->new_str_count; ++i) {
-        if (amdp_len - pos < 4U) return AM_ERR_INVALID;
-        uint32_t sl = am_rd_u32(amdp + pos);
-        if (sl > AM_STR_MAX_BYTES || amdp_len - pos - 4U < sl) return AM_ERR_INVALID;
-        if (!am_utf8_valid(amdp + pos + 4U, sl)) return AM_ERR_UTF8;
-        pool += sl;
-        if (pool - base->str_pool_bytes > AM_BC_MAX_STR_POOL) return AM_ERR_INVALID;
-        pos += 4U + (size_t)sl;
-    }
-    if (pool > AM_BC_MAX_STR_POOL) return AM_ERR_INVALID;
-    am_memset(pl->patch_off, 0, base->fn_count * sizeof(uint32_t));
-    int64_t words = am_reload_s_patch_words(amdp, (int64_t)amdp_len, (int64_t)pos,
-                                            base_ambc + base->fn_table_off, base->fn_count * 12U,
-                                            patched_fn_count, base->span_words, pl->patch_off);
-    if (words < 0) return (int)words;
-    pl->out_code_words = (uint32_t)words;
-    pl->out_pool_bytes = pool;
-    return AM_OK;
-}
+#define AMR_U32_AT(T, f, off) (offsetof(T, f) == (off) && _Generic(((T *)0)->f, uint32_t: 1, default: 0))
+_Static_assert(sizeof(AmReloadLayout) == 44U && _Alignof(AmReloadLayout) == 4U &&
+               AMR_U32_AT(AmReloadLayout, const_count, 0U) && AMR_U32_AT(AmReloadLayout, str_count, 4U) &&
+               AMR_U32_AT(AmReloadLayout, fn_count, 8U) && AMR_U32_AT(AmReloadLayout, span_words, 12U) &&
+               AMR_U32_AT(AmReloadLayout, str_pool_bytes, 16U) && AMR_U32_AT(AmReloadLayout, str_entries_off, 20U) &&
+               AMR_U32_AT(AmReloadLayout, str_bytes_off, 24U) && AMR_U32_AT(AmReloadLayout, fn_table_off, 28U) &&
+               AMR_U32_AT(AmReloadLayout, code_off, 32U) && AMR_U32_AT(AmReloadLayout, desc_len, 36U) &&
+               AMR_U32_AT(AmReloadLayout, desc_off, 40U), "AmReloadLayout ABI drift");
+_Static_assert(sizeof(AmReloadPlan) == 72U && _Alignof(AmReloadPlan) == 4U && offsetof(AmReloadPlan, base) == 0U &&
+               _Generic(((AmReloadPlan *)0)->base, AmReloadLayout: 1, default: 0) &&
+               AMR_U32_AT(AmReloadPlan, new_consts, 44U) && AMR_U32_AT(AmReloadPlan, new_strs, 48U) &&
+               AMR_U32_AT(AmReloadPlan, growth, 52U) && AMR_U32_AT(AmReloadPlan, pos, 56U) &&
+               AMR_U32_AT(AmReloadPlan, str_idx, 60U) && AMR_U32_AT(AmReloadPlan, fixed_size, 64U) &&
+               AMR_U32_AT(AmReloadPlan, words, 68U) && AMR_U32_AT(AmdpPlan, patch_off[0], 72U),
+               "AmReloadPlan ABI drift");
+#undef AMR_U32_AT
 
 int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
                       const uint8_t *amdp, size_t amdp_len,
                       uint8_t *out_ambc, size_t out_cap, size_t *out_len) {
     if (out_len != NULL) *out_len = 0U;
-    if (base_ambc == NULL || amdp == NULL || out_ambc == NULL ||
-        amdp_len < AM_AMDP_HDR_SIZE || amdp_len > AM_BC_MAX_BYTES ||
-        am_rd_u32(amdp) != AM_AMDP_MAGIC || am_rd_u16(amdp + 4) != AM_AMDP_VERSION ||
-        am_rd_u16(amdp + 6) != 0U || am_rd_u16(amdp + 82) != 0U) return AM_ERR_INVALID;
-
-    AmReloadLayout base;
+    if (base_ambc == NULL || amdp == NULL || out_ambc == NULL || amdp_len > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
+    AmdpPlan pl;
+    uint32_t *w = (uint32_t *)(void *)&pl;
+    am_memset(&pl, 0, sizeof(pl));
+    if (am_reload_s_next(amdp, (int64_t)amdp_len, w) != 0) return AM_ERR_INVALID;
     if (base_len > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;
-    int rc = (int)am_reload_s_base(base_ambc, (int64_t)base_len, (uint32_t *)(void *)&base);
-    if (rc != AM_OK) return rc;
+    int64_t n = am_reload_s_base(base_ambc, (int64_t)base_len, w);
+    if (n != 0) return (int)n;
     uint8_t digest[AM_BC_SHA256_BYTES];
     am_sha256(base_ambc, base_len - AM_BC_SHA256_BYTES, digest);
-    if (!am_ct_memeq(digest, base_ambc + base_len - AM_BC_SHA256_BYTES, AM_BC_SHA256_BYTES) ||
-        !am_ct_memeq(digest, amdp + 8, AM_BC_SHA256_BYTES)) return AM_ERR_VERIFY;
+    /* Content digests are public, so an early-exit compare leaks nothing. */
+    if (am_memcmp(digest, base_ambc + base_len - AM_BC_SHA256_BYTES, AM_BC_SHA256_BYTES) != 0 ||
+        am_memcmp(digest, amdp + 8, AM_BC_SHA256_BYTES) != 0) return AM_ERR_VERIFY;
 
-    AmdpPlan pl;
-    if ((rc = amdp_validate_body(base_ambc, &base, amdp, amdp_len, &pl)) != AM_OK) return rc;
-
-    uint32_t out_consts = base.const_count + pl.new_const_count;
-    uint32_t out_strs = base.str_count + pl.new_str_count;
-    uint32_t out_pool = pl.out_pool_bytes;
-    uint32_t out_pool_pad = (out_pool + 3U) & ~3U;
-    uint64_t need = (uint64_t)AM_AMBC_HDR_SIZE + (uint64_t)out_consts * AM_BC_CONST_WIRE_SIZE + 4U +
-                    (uint64_t)out_strs * AM_BC_STR_ENT_WIRE_SIZE + out_pool_pad +
-                    (uint64_t)base.fn_count * AM_BC_FN_ENT_WIRE_SIZE +
-                    (uint64_t)pl.out_code_words * 4U + 4U + base.desc_len + AM_BC_SHA256_BYTES;
+    while ((n = am_reload_s_next(amdp, (int64_t)amdp_len, w)) > 0) {
+        if (!am_utf8_valid(amdp + n, pl.p.pos - (uint32_t)n)) return AM_ERR_UTF8;
+    }
+    if (n == 0) n = am_reload_s_patch_words(amdp, (int64_t)amdp_len, pl.p.pos, base_ambc + pl.p.base.fn_table_off,
+                                            pl.p.base.fn_count * 12U, am_rd_u16(amdp + 80), pl.p.base.span_words,
+                                            pl.patch_off);
+    if (n < 0) return (int)n;
+    pl.p.words = (uint32_t)n;
+    size_t need = pl.p.fixed_size + (size_t)n * 4U, body = need - AM_BC_SHA256_BYTES;
     if (need > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
     if (need > out_cap) return AM_ERR_OOM;
-    rc = (int)am_reload_s_consts(amdp + AM_AMDP_HDR_SIZE, pl.new_const_count * 12U, out_strs);
-    if (rc != AM_OK) return rc;
-
-    uint32_t base_prefix = AM_AMBC_HDR_SIZE + base.const_count * 12U;
-    /* The constant prefix can be hundreds of KiB; use the hosted bulk copy. */
-#if __STDC_HOSTED__ && !defined(AM_NO_HOST_ALLOC) && (defined(__GNUC__) || defined(__clang__))
-    __builtin_memcpy(out_ambc, base_ambc, base_prefix);
-#else
-    am_memcpy(out_ambc, base_ambc, base_prefix);
-#endif
-    am_wr_u32(out_ambc + 8, (uint32_t)need);
-    am_wr_u32(out_ambc + 24, out_consts);
-    am_wr_u32(out_ambc + 28, out_strs);
-    am_wr_u32(out_ambc + 44, pl.out_code_words);
-
-    am_memcpy(out_ambc + base_prefix, amdp + AM_AMDP_HDR_SIZE, pl.new_const_count * 12U);
-    uint32_t op = AM_AMBC_HDR_SIZE + out_consts * 12U;
-    am_wr_u32(out_ambc + op, out_pool);
-    op += 4U;
-    uint32_t pool_start = op + out_strs * 8U;
-    am_memcpy(out_ambc + op, base_ambc + base.str_entries_off, base.str_count * 8U);
-    op += base.str_count * 8U;
-    uint32_t cur_off = base.str_pool_bytes;
-    size_t sp = AM_AMDP_HDR_SIZE + pl.new_const_count * 12U;
-    for (uint32_t i = 0; i < pl.new_str_count; ++i) {
-        uint32_t sl = am_rd_u32(amdp + sp);
-        am_wr_u32(out_ambc + op, cur_off); am_wr_u32(out_ambc + op + 4U, sl);
-        am_memcpy(out_ambc + pool_start + cur_off, amdp + sp + 4U, sl);
-        op += 8U; cur_off += sl; sp += 4U + (size_t)sl;
-    }
-    am_memcpy(out_ambc + pool_start, base_ambc + base.str_bytes_off, base.str_pool_bytes);
-    am_memset(out_ambc + pool_start + out_pool, 0, out_pool_pad - out_pool);
-    op = pool_start + out_pool_pad;
-
-    uint32_t code_op = op + base.fn_count * 12U, pc = 0;
-    for (uint32_t i = 0; i < base.fn_count; ++i) {
-        uint32_t pm = pl.patch_off[i];
-        const uint8_t *fe = base_ambc + base.fn_table_off + (size_t)i * 12U;
-        uint32_t wc = pm != 0U ? am_rd_u32(amdp + pm + 8U) : (am_rd_u32(fe + 4U) - am_rd_u32(fe));
-        uint32_t arity_locals = am_rd_u32(pm != 0U ? amdp + pm + 2U : fe + 8U);
-        const uint8_t *src = pm != 0U ? (amdp + pm + 12U) : (base_ambc + base.code_off + (size_t)am_rd_u32(fe) * 4U);
-        am_wr_u32(out_ambc + op, pc); am_wr_u32(out_ambc + op + 4U, pc + wc);
-        am_wr_u32(out_ambc + op + 8U, arity_locals);
-        am_memcpy(out_ambc + code_op, src, (size_t)wc * 4U);
-        op += 12U; code_op += wc * 4U; pc += wc;
-    }
-    op = code_op;
-    am_wr_u32(out_ambc + op, base.desc_len);
-    op += 4U;
-    am_memcpy(out_ambc + op, base_ambc + base.desc_off, base.desc_len);
-    op += base.desc_len;
-
-    am_sha256(out_ambc, (size_t)op, digest);
-    am_memcpy(out_ambc + op, digest, AM_BC_SHA256_BYTES);
-    op += AM_BC_SHA256_BYTES;
-    if ((uint64_t)op != need) return AM_ERR_INVALID;
-    if (!am_ct_memeq(digest, amdp + 40, AM_BC_SHA256_BYTES)) return AM_ERR_VERIFY;
-    if (out_len != NULL) *out_len = (size_t)op;
+    n = am_reload_s_consts(amdp + AM_AMDP_HDR_SIZE, pl.p.new_consts * 12U, pl.p.base.str_count + pl.p.new_strs);
+    if (n != 0) return (int)n;
+    if (am_reload_s_emit(out_ambc, (int64_t)body, base_ambc, (int64_t)base_len, amdp, (int64_t)amdp_len, w) !=
+        (int64_t)body) return AM_ERR_INVALID;
+    am_sha256(out_ambc, body, out_ambc + body);
+    if (am_memcmp(out_ambc + body, amdp + 40, AM_BC_SHA256_BYTES) != 0) return AM_ERR_VERIFY;
+    if (out_len != NULL) *out_len = need;
     return AM_OK;
 }
 
@@ -368,7 +257,8 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
 /* Structural field-name State migration                                     */
 /* ========================================================================= */
 
-/* AMSD descriptor kinds (duplicated from am_codec.c for zero coupling). */
+/* AMSD descriptor kinds (duplicated from am_codec.c for zero coupling). mig_val relies on kinds 0..7 numbering the
+ * AMST constructors, and the am_core_reload_leaf_s.aln walkers on every value pinned below. */
 #define AMR_SD_NIL    0U
 #define AMR_SD_BOOL   1U
 #define AMR_SD_I59    2U
@@ -378,6 +268,11 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
 #define AMR_SD_STRUCT 6U
 #define AMR_SD_ADT    7U
 #define AMR_SD_REF    8U
+_Static_assert(AMR_SD_NIL == AM_AMST_CTOR_NIL && AMR_SD_BOOL == AM_AMST_CTOR_BOOL && AMR_SD_I59 == AM_AMST_CTOR_I59 &&
+               AMR_SD_UTF8 == AM_AMST_CTOR_UTF8 && AMR_SD_LIST == AM_AMST_CTOR_LIST &&
+               AMR_SD_VEC == AM_AMST_CTOR_VEC && AMR_SD_STRUCT == AM_AMST_CTOR_STRUCT &&
+               AMR_SD_ADT == AM_AMST_CTOR_ADT && AM_AMST_MAX_DEPTH == 64U && AM_SCHEMA_MAX_BYTES < (1U << 17),
+               "AMSD leaf protocol drift");
 
 typedef struct {
     AmExecCtx     *ctx;
@@ -387,47 +282,18 @@ typedef struct {
     uint32_t       type_count;
     uint32_t       preserved;
     uint32_t       defaulted;
-    uint16_t      *min_h;
+    uint8_t       *min_h;      /* default tree heights from am_reload_s_heights */
 } Mig;
+_Static_assert(_Generic(((Mig *)0)->d, const uint8_t *: 1, default: 0) &&
+               _Generic(((Mig *)0)->types, uint32_t *: 1, default: 0) &&
+               _Generic(((Mig *)0)->min_h, uint8_t *: 1, default: 0), "Mig leaf argument drift");
 
-#define MIG_H_INF 0xFFFFU
-
-static bool mig_skip_name(const Mig *m, uint32_t pos, uint32_t *out) {
-    if (pos > m->d_len || m->d_len - pos < 2U) return false;
-    uint16_t nl = am_rd_u16(m->d + pos);
-    pos += 2U;
-    if (nl > m->d_len - pos) return false;
-    *out = pos + nl;
-    return true;
-}
-
-static bool mig_skip_texpr(const Mig *m, uint32_t pos, uint32_t *out) {
-    uint32_t hops = 0;
-    for (;;) {
-        if (pos >= m->d_len || ++hops > AM_AMST_MAX_DEPTH + 16U) return false;
-        uint8_t t = m->d[pos++];
-        if (t == AMR_SD_LIST || t == AMR_SD_VEC) continue;
-        if (t == AMR_SD_REF) {
-            if (m->d_len - pos < 2U) return false;
-            pos += 2U;
-            *out = pos;
-            return true;
-        }
-        if (t <= AMR_SD_UTF8) {
-            *out = pos;
-            return true;
-        }
-        return false;
-    }
-}
-
-static bool mig_name_eq(const Mig *m, uint32_t name_off,
-                        const uint8_t *s, uint32_t slen) {
-    if (name_off > m->d_len || m->d_len - name_off < 2U) return false;
-    uint16_t nl = am_rd_u16(m->d + name_off);
-    if (nl != slen || nl > m->d_len - (name_off + 2U)) return false;
-    return am_memcmp(m->d + name_off + 2U, s, slen) == 0;
-}
+/* Descriptor and height spans, and the key fields of am_reload_s_ctor (only default keys carry a height). */
+#define MIG_D(m) (m)->d, (int64_t)(m)->d_len
+#define MIG_H(m) (m)->min_h, (int64_t)(m)->type_count
+#define MIG_KEY_FC(k) ((uint32_t)((k) >> 33) & 0xFFFFU)
+#define MIG_KEY_CTOR(k) ((uint16_t)((k) >> 17))
+#define MIG_KEY_OFF(k) ((k) & 0x1FFFF)
 
 static AmVal *mig_amst_fields(const AmExecCtx *ctx, AmVal v, uint16_t ctor,
                               uint32_t *out_fc) {
@@ -445,15 +311,6 @@ typedef struct {
     uint32_t        *ht;   /* 0 = empty, else pair index + 1 */
     uint32_t         mask;
 } MigFieldIdx;
-
-static uint32_t mig_hash_bytes(const uint8_t *s, uint32_t len) {
-    uint32_t h = 2166136261U;
-    for (uint32_t i = 0; i < len; ++i) {
-        h ^= s[i];
-        h *= 16777619U;
-    }
-    return h;
-}
 
 static bool mig_pair_kv(const AmExecCtx *ctx, AmVal pair,
                         const uint8_t **kb, uint32_t *kl, AmVal *val) {
@@ -484,7 +341,7 @@ static int mig_field_idx_init(Mig *m, const AmVal *f, uint32_t fc, uint32_t new_
     for (uint32_t i = 0; i < pn; ++i) {
         const uint8_t *nb; uint32_t nl;
         if (!mig_pair_kv(m->ctx, pairs[i], &nb, &nl, NULL)) continue;
-        uint32_t slot = mig_hash_bytes(nb, nl) & mask;
+        uint32_t slot = (uint32_t)am_reload_s_hash(nb, nl) & mask;
         for (;;) {
             uint32_t ent = ht[slot];
             if (ent == 0U) { ht[slot] = i + 1U; break; }
@@ -511,102 +368,13 @@ static bool mig_field_idx_find(const MigFieldIdx *idx, const uint8_t *fname, uin
         }
         return false;
     }
-    uint32_t slot = mig_hash_bytes(fname, fnl) & idx->mask;
+    uint32_t slot = (uint32_t)am_reload_s_hash(fname, fnl) & idx->mask;
     while (idx->ht[slot] != 0U) {
         if (mig_pair_kv(idx->ctx, idx->pairs[idx->ht[slot] - 1U], &nb, &nl, &v) &&
             nl == fnl && am_memcmp(nb, fname, fnl) == 0) { *out = v; return true; }
         slot = (slot + 1U) & idx->mask;
     }
     return false;
-}
-
-/* Minimum finite default tree height for the type expression at `pos`, or
- * MIG_H_INF when no finite default exists (scalars, lists, and vecs synthesize
- * directly with height 0 without recursing into element types). */
-static uint16_t mig_texpr_min_h(const Mig *m, uint32_t pos) {
-    if (pos >= m->d_len) return MIG_H_INF;
-    uint8_t t = m->d[pos];
-    if (t == AMR_SD_REF) {
-        if (m->d_len - pos < 3U) return MIG_H_INF;
-        uint16_t idx = am_rd_u16(m->d + pos + 1U);
-        if (idx >= m->type_count || m->min_h == NULL) return MIG_H_INF;
-        return m->min_h[idx];
-    }
-    if (t <= AMR_SD_VEC) return 0U;
-    return MIG_H_INF;
-}
-
-static bool mig_fields_min_h(const Mig *m, uint32_t *io_pos, uint16_t fc,
-                             bool named, uint16_t *out_h) {
-    uint16_t max_f = 0U;
-    bool ok = true;
-    for (uint32_t j = 0; j < fc; ++j) {
-        if (named && !mig_skip_name(m, *io_pos, io_pos)) return false;
-        uint16_t fh = mig_texpr_min_h(m, *io_pos);
-        if (fh == MIG_H_INF) ok = false;
-        else if (fh > max_f) max_f = fh;
-        if (!mig_skip_texpr(m, *io_pos, io_pos)) return false;
-    }
-    *out_h = (ok && (uint32_t)max_f < AM_AMST_MAX_DEPTH) ? (uint16_t)(max_f + 1U) : MIG_H_INF;
-    return true;
-}
-
-static int mig_compute_min_heights(Mig *m) {
-    if (m->type_count == 0U) return AM_OK;
-    m->min_h = (uint16_t *)am_arena_alloc_raw(m->ctx->arena, 2U * (size_t)m->type_count);
-    if (m->min_h == NULL) return AM_ERR_OOM;
-    for (uint32_t i = 0; i < m->type_count; ++i) m->min_h[i] = MIG_H_INF;
-    uint32_t max_rounds = m->type_count < AM_AMST_MAX_DEPTH ? m->type_count : AM_AMST_MAX_DEPTH;
-    for (uint32_t round = 0; round < max_rounds; ++round) {
-        bool changed = false;
-        for (uint32_t tid = 0; tid < m->type_count; ++tid) {
-            uint32_t pos = m->types[tid];
-            if (pos >= m->d_len) return AM_ERR_INVALID;
-            uint8_t k = m->d[pos++];
-            if (!mig_skip_name(m, pos, &pos) || m->d_len - pos < 2U) return AM_ERR_INVALID;
-            uint16_t cnt = am_rd_u16(m->d + pos), best = MIG_H_INF;
-            pos += 2U;
-            if (k == AMR_SD_STRUCT) {
-                if (!mig_fields_min_h(m, &pos, cnt, true, &best)) return AM_ERR_INVALID;
-            } else if (k == AMR_SD_ADT) {
-                for (uint32_t c = 0; c < cnt; ++c) {
-                    if (!mig_skip_name(m, pos, &pos) || m->d_len - pos < 2U) return AM_ERR_INVALID;
-                    uint16_t fc = am_rd_u16(m->d + pos), ch = MIG_H_INF;
-                    pos += 2U;
-                    if (!mig_fields_min_h(m, &pos, fc, false, &ch)) return AM_ERR_INVALID;
-                    if (ch < best) best = ch;
-                }
-            } else {
-                return AM_ERR_INVALID;
-            }
-            if (best < m->min_h[tid]) { m->min_h[tid] = best; changed = true; }
-        }
-        if (!changed) break;
-    }
-    return AM_OK;
-}
-
-static bool mig_pick_adt_default_ctor(const Mig *m, uint32_t toff,
-                                      uint32_t *out_ctor, uint32_t *out_fc, uint32_t *out_foff) {
-    uint32_t pos = 0;
-    if (!mig_skip_name(m, toff + 1U, &pos) || m->d_len - pos < 2U) return false;
-    uint16_t cc = am_rd_u16(m->d + pos), best_h = MIG_H_INF;
-    pos += 2U;
-    if (cc == 0U) return false;
-    uint32_t best_c = 0U, best_fc = 0U, best_foff = 0U, best_tie_fc = 0xFFFFFFFFU;
-    for (uint32_t c = 0; c < cc; ++c) {
-        if (!mig_skip_name(m, pos, &pos) || m->d_len - pos < 2U) return false;
-        uint16_t fc = am_rd_u16(m->d + pos), ch = MIG_H_INF;
-        pos += 2U;
-        uint32_t foff = pos;
-        if (!mig_fields_min_h(m, &pos, fc, false, &ch)) return false;
-        if (c == 0U || (ch != MIG_H_INF && (ch < best_h || (ch == best_h && (uint32_t)fc < best_tie_fc)))) {
-            best_c = c; best_fc = fc; best_foff = foff; best_h = ch;
-            best_tie_fc = (ch == MIG_H_INF) ? 0xFFFFFFFFU : (uint32_t)fc;
-        }
-    }
-    *out_ctor = best_c; *out_fc = best_fc; *out_foff = best_foff;
-    return true;
 }
 
 static AmVal *mig_alloc_vals(Mig *m, uint32_t n, int *rc) {
@@ -616,9 +384,6 @@ static AmVal *mig_alloc_vals(Mig *m, uint32_t n, int *rc) {
     if (a == NULL) *rc = AM_ERR_OOM;
     return a;
 }
-
-static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
-                   uint32_t depth, AmVal *out);
 
 static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) {
     if (depth > AM_AMST_MAX_DEPTH) return AM_ERR_STATE_TOO_LARGE;
@@ -637,189 +402,117 @@ static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) 
         case AMR_SD_REF: {
             if (m->d_len - tpos < 3U) return AM_ERR_INVALID;
             uint16_t idx = am_rd_u16(m->d + tpos + 1U);
-            if (idx >= m->type_count || m->types[idx] >= m->d_len) return AM_ERR_INVALID;
-            uint32_t toff = m->types[idx], ctor_idx = 0, fc = 0, pos = 0;
-            bool is_st = (m->d[toff] == AMR_SD_STRUCT);
-            if (is_st) {
-                if (!mig_skip_name(m, toff + 1U, &pos) || m->d_len - pos < 2U) return AM_ERR_INVALID;
-                fc = am_rd_u16(m->d + pos); pos += 2U;
-            } else if (!mig_pick_adt_default_ctor(m, toff, &ctor_idx, &fc, &pos)) {
-                return AM_ERR_INVALID;
-            }
+            if (idx >= m->type_count) return AM_ERR_INVALID;
+            int64_t key = am_reload_s_ctor(MIG_D(m), m->types[idx], NULL, -1, MIG_H(m)), pos = MIG_KEY_OFF(key);
+            if (key <= 0) return AM_ERR_INVALID;
+            bool is_st = (m->d[m->types[idx]] == AMR_SD_STRUCT);
+            uint32_t fc = MIG_KEY_FC(key);
             AmVal *flds = mig_alloc_vals(m, fc, &err);
             if (err != AM_OK) return err;
             for (uint32_t i = 0; i < fc; ++i) {
-                if (is_st && !mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
-                int rc = mig_synth_default(m, pos, depth + 1U, &flds[i]);
+                if (is_st) pos = am_reload_s_skip_name(MIG_D(m), pos);
+                int rc = mig_synth_default(m, (uint32_t)pos, depth + 1U, &flds[i]);
                 if (rc != AM_OK) return rc;
-                if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
+                pos = am_reload_s_skip_texpr(MIG_D(m), pos);
             }
-            *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), (uint16_t)ctor_idx), flds, fc, &err);
+            *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), MIG_KEY_CTOR(key)), flds, fc, &err);
             return err;
         }
         default: return AM_ERR_INVALID;
     }
 }
 
-#if defined(__wasm__) && (defined(__clang__) || defined(__GNUC__))
-#define AM_MIG_WASM_INLINE __attribute__((always_inline)) static inline
-#else
-#define AM_MIG_WASM_INLINE static
-#endif
-
-AM_MIG_WASM_INLINE int mig_val_struct(Mig *m, uint16_t idx, uint32_t toff, AmVal old_amst,
-                          AmVal def_val, uint32_t depth, AmVal *out) {
-    uint32_t fc = 0, pos = 0;
-    const uint8_t *nm; uint32_t nml;
-    AmVal *f = mig_amst_fields(m->ctx, old_amst, AM_AMST_CTOR_STRUCT, &fc);
-    if (f == NULL || fc < 2U || !am_val_get_str(m->ctx, f[0], &nm, &nml) ||
-        !mig_name_eq(m, toff + 1U, nm, nml)) {
-        m->defaulted++; *out = def_val; return AM_OK;
-    }
-    if (!mig_skip_name(m, toff + 1U, &pos) || m->d_len - pos < 2U) return AM_ERR_INVALID;
-    uint16_t new_fc = am_rd_u16(m->d + pos); pos += 2U;
-    uint32_t want_tag = am_struct_tag((uint16_t)(idx + 1U), 0U);
-    AmStructObj *dso = (AmStructObj *)am_val_obj(m->ctx, def_val, AM_TAG_STRUCT);
-    AmVal *def_f = (dso != NULL && dso->type_tag == want_tag && dso->field_count == new_fc)
-                       ? am_struct_fields(dso) : NULL;
-    int err = 0;
-    AmVal *flds = mig_alloc_vals(m, new_fc, &err);
-    if (err != AM_OK) return err;
-    MigFieldIdx fidx;
-    if ((err = mig_field_idx_init(m, f, fc, new_fc, &fidx)) != AM_OK) return err;
-    for (uint32_t i = 0; i < new_fc; ++i) {
-        if (m->d_len - pos < 2U) return AM_ERR_INVALID;
-        uint16_t fnl = am_rd_u16(m->d + pos);
-        const uint8_t *fnb = m->d + pos + 2U;
-        if (!mig_skip_name(m, pos, &pos)) return AM_ERR_INVALID;
-        AmVal def_fv = AM_NIL, old_fv;
-        if (def_f != NULL) def_fv = def_f[i];
-        else if ((err = mig_synth_default(m, pos, depth + 1U, &def_fv)) != AM_OK) return err;
-        if (mig_field_idx_find(&fidx, fnb, fnl, &old_fv)) {
-            if ((err = mig_val(m, pos, old_fv, def_fv, depth + 1U, &flds[i])) != AM_OK) return err;
-        } else {
-            m->defaulted++; flds[i] = def_fv;
-        }
-        if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
-    }
-    *out = am_rt_mk_struct(m->ctx, want_tag, flds, new_fc, &err);
-    return err;
-}
-
-AM_MIG_WASM_INLINE int mig_val_adt(Mig *m, uint16_t idx, uint32_t toff, AmVal old_amst,
-                       AmVal def_val, uint32_t depth, AmVal *out) {
-    uint32_t fc = 0, pos = 0, nml, cnml, vals_cn;
-    const uint8_t *nm, *cnm;
-    AmVal *vals_elems, *f = mig_amst_fields(m->ctx, old_amst, AM_AMST_CTOR_ADT, &fc);
-    if (f == NULL || fc < 3U || !am_val_get_str(m->ctx, f[0], &nm, &nml) ||
-        !mig_name_eq(m, toff + 1U, nm, nml) || !am_val_get_str(m->ctx, f[1], &cnm, &cnml) ||
-        !am_val_get_vec(m->ctx, f[2], &vals_elems, &vals_cn)) {
-        m->defaulted++; *out = def_val; return AM_OK;
-    }
-    if (!mig_skip_name(m, toff + 1U, &pos) || m->d_len - pos < 2U) return AM_ERR_INVALID;
-    uint16_t cc = am_rd_u16(m->d + pos); pos += 2U;
-    uint32_t found = 0xFFFFFFFFU, new_fc = 0, fpos = 0;
-    for (uint32_t c = 0; c < cc; ++c) {
-        uint32_t noff = pos;
-        if (!mig_skip_name(m, pos, &pos) || m->d_len - pos < 2U) return AM_ERR_INVALID;
-        uint16_t cfc = am_rd_u16(m->d + pos); pos += 2U;
-        if (mig_name_eq(m, noff, cnm, cnml)) { found = c; new_fc = cfc; fpos = pos; break; }
-        for (uint32_t x = 0; x < cfc; ++x) if (!mig_skip_texpr(m, pos, &pos)) return AM_ERR_INVALID;
-    }
-    if (found == 0xFFFFFFFFU || new_fc != vals_cn) { m->defaulted++; *out = def_val; return AM_OK; }
-    uint32_t want_tag = am_struct_tag((uint16_t)(idx + 1U), (uint16_t)found);
-    AmStructObj *dso = (AmStructObj *)am_val_obj(m->ctx, def_val, AM_TAG_STRUCT);
-    AmVal *def_f = (dso != NULL && dso->type_tag == want_tag && dso->field_count == new_fc)
-                       ? am_struct_fields(dso) : NULL;
-    int err = 0;
-    AmVal *flds = mig_alloc_vals(m, new_fc, &err);
-    if (err != AM_OK) return err;
-    for (uint32_t i = 0; i < new_fc; ++i) {
-        AmVal sub_def;
-        if (def_f != NULL) sub_def = def_f[i];
-        else if ((err = mig_synth_default(m, fpos, depth + 1U, &sub_def)) != AM_OK) return err;
-        if ((err = mig_val(m, fpos, vals_elems[i], sub_def, depth + 1U, &flds[i])) != AM_OK) return err;
-        if (!mig_skip_texpr(m, fpos, &fpos)) return AM_ERR_INVALID;
-    }
-    *out = am_rt_mk_struct(m->ctx, want_tag, flds, new_fc, &err);
-    return err;
-}
-
+/* Migrate one value against the type expression at tpos: a matching AMST node keeps its data and rebuilds its
+ * children, anything else becomes def_val. Children take their default from def_val when it has the same shape. */
 static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
                    uint32_t depth, AmVal *out) {
     if (depth > AM_AMST_MAX_DEPTH) return AM_ERR_STATE_TOO_LARGE;
     if (tpos >= m->d_len) return AM_ERR_INVALID;
-    uint8_t t = m->d[tpos];
-    int err = 0;
-    uint32_t fc;
-    AmVal *f;
-    switch (t) {
-        case AMR_SD_NIL:
-            if (mig_amst_fields(m->ctx, old_amst, AM_AMST_CTOR_NIL, &fc) != NULL) m->preserved++;
-            else m->defaulted++;
-            *out = AM_NIL;
-            return AM_OK;
-        case AMR_SD_BOOL:
-        case AMR_SD_I59:
-        case AMR_SD_UTF8: {
-            uint16_t ctor = (t == AMR_SD_BOOL) ? AM_AMST_CTOR_BOOL :
-                            (t == AMR_SD_I59 ? AM_AMST_CTOR_I59 : AM_AMST_CTOR_UTF8);
-            f = mig_amst_fields(m->ctx, old_amst, ctor, &fc);
-            int64_t x; const uint8_t *sb; uint32_t sl;
-            bool ok = f != NULL && fc >= 1U &&
-                      ((t == AMR_SD_BOOL) ? am_val_is_bool(f[0]) :
-                       (t == AMR_SD_I59) ? am_val_get_i64(f[0], &x) :
-                       am_val_get_str(m->ctx, f[0], &sb, &sl));
-            if (ok) { m->preserved++; *out = f[0]; }
-            else { m->defaulted++; *out = def_val; }
-            return AM_OK;
-        }
-        case AMR_SD_LIST:
-        case AMR_SD_VEC: {
-            f = mig_amst_fields(m->ctx, old_amst, t == AMR_SD_LIST ? AM_AMST_CTOR_LIST : AM_AMST_CTOR_VEC, &fc);
-            AmVal *elems, *def_elems; uint32_t cn, def_cn;
-            if (f == NULL || fc < 1U || !am_val_get_vec(m->ctx, f[0], &elems, &cn)) {
-                m->defaulted++; *out = def_val; return AM_OK;
-            }
-            AmVal def_tmpl = AM_NIL;
-            bool have_tmpl = false;
-            if (t == AMR_SD_VEC && am_val_get_vec(m->ctx, def_val, &def_elems, &def_cn) && def_cn > 0U) {
-                def_tmpl = def_elems[0]; have_tmpl = true;
-            } else if (t == AMR_SD_LIST) {
-                AmPairObj *dp = (AmPairObj *)am_val_obj(m->ctx, def_val, AM_TAG_PAIR);
-                if (dp != NULL) { def_tmpl = dp->car; have_tmpl = true; }
-            }
-            AmVal *tmp = mig_alloc_vals(m, cn, &err);
-            if (err != AM_OK) return err;
-            for (uint32_t i = 0; i < cn; ++i) {
-                AmVal sub_def = def_tmpl;
-                if (!have_tmpl && (err = mig_synth_default(m, tpos + 1U, depth + 1U, &sub_def)) != AM_OK) return err;
-                if ((err = mig_val(m, tpos + 1U, elems[i], sub_def, depth + 1U, &tmp[i])) != AM_OK) return err;
-            }
-            if (t == AMR_SD_VEC) { *out = am_rt_mk_vec(m->ctx, tmp, cn, &err); return err; }
-            AmVal acc = AM_NIL;
-            for (uint32_t i = cn; i > 0; --i) {
-                acc = am_rt_mk_pair(m->ctx, tmp[i - 1U], acc, &err);
-                if (err != 0) return err;
-            }
-            *out = acc;
-            return AM_OK;
-        }
-        case AMR_SD_REF: {
-            if (m->d_len - tpos < 3U) return AM_ERR_INVALID;
-            uint16_t idx = am_rd_u16(m->d + tpos + 1U);
-            if (idx >= m->type_count || m->types[idx] >= m->d_len) return AM_ERR_INVALID;
-            uint32_t toff = m->types[idx];
-            return (m->d[toff] == AMR_SD_STRUCT)
-                ? mig_val_struct(m, idx, toff, old_amst, def_val, depth, out)
-                : mig_val_adt(m, idx, toff, old_amst, def_val, depth, out);
-        }
-        default: return AM_ERR_INVALID;
+    uint32_t t = m->d[tpos], toff = tpos, idx = 0;
+    if (t == AMR_SD_REF) {
+        if (m->d_len - tpos < 3U) return AM_ERR_INVALID;
+        idx = am_rd_u16(m->d + tpos + 1U);
+        if (idx >= m->type_count || m->types[idx] >= m->d_len) return AM_ERR_INVALID;
+        toff = m->types[idx];
+        t = m->d[toff];
+    } else if (t > AMR_SD_VEC) {
+        return AM_ERR_INVALID;
     }
+    uint32_t fc = 0, nml, n = 0, dn = 0;
+    const uint8_t *nm;
+    int64_t x, key = 0, pos = tpos + 1U;
+    AmVal *elems = NULL, *defs = NULL, *f = mig_amst_fields(m->ctx, old_amst, (uint16_t)t, &fc);
+    if (t == AMR_SD_NIL) def_val = AM_NIL;
+    bool ok = f != NULL && fc >= (t < AMR_SD_STRUCT ? (t != AMR_SD_NIL) : t - 4U);
+    if (ok && t >= AMR_SD_STRUCT) {
+        /* An ADT node also names its constructor; a struct is found by its own name. */
+        ok = am_val_get_str(m->ctx, f[0], &nm, &nml) && am_reload_s_name_eq(MIG_D(m), toff + 1U, nm, nml) != 0 &&
+             (t == AMR_SD_STRUCT ||
+              (am_val_get_str(m->ctx, f[1], &nm, &nml) && am_val_get_vec(m->ctx, f[2], &elems, &fc)));
+        if (ok) {
+            key = am_reload_s_ctor(MIG_D(m), toff, nm, nml, MIG_H(m));
+            if (key < 0) return AM_ERR_INVALID;
+            pos = MIG_KEY_OFF(key);
+            n = MIG_KEY_FC(key);
+            ok = key != 0 && (t == AMR_SD_STRUCT || n == fc);
+        }
+    } else if (ok) {
+        ok = t == AMR_SD_NIL || (t == AMR_SD_BOOL ? am_val_is_bool(f[0]) : t == AMR_SD_I59 ? am_val_get_i64(f[0], &x) :
+             t == AMR_SD_UTF8 ? am_val_get_str(m->ctx, f[0], &nm, &nml) : am_val_get_vec(m->ctx, f[0], &elems, &n));
+        if (ok && t < AMR_SD_LIST) { m->preserved++; *out = t == AMR_SD_NIL ? AM_NIL : f[0]; return AM_OK; }
+    }
+    if (!ok) { m->defaulted++; *out = def_val; return AM_OK; }
+
+    uint32_t tag = am_struct_tag((uint16_t)(idx + 1U), MIG_KEY_CTOR(key));
+    if (t == AMR_SD_VEC) {
+        if (!am_val_get_vec(m->ctx, def_val, &defs, &dn) || dn == 0U) defs = NULL;
+    } else if (t == AMR_SD_LIST) {
+        AmPairObj *dp = (AmPairObj *)am_val_obj(m->ctx, def_val, AM_TAG_PAIR);
+        if (dp != NULL) defs = &dp->car;
+    } else {
+        AmStructObj *dso = (AmStructObj *)am_val_obj(m->ctx, def_val, AM_TAG_STRUCT);
+        if (dso != NULL && dso->type_tag == tag && dso->field_count == n) defs = am_struct_fields(dso);
+    }
+    int err = 0;
+    AmVal *vals = mig_alloc_vals(m, n, &err);
+    MigFieldIdx fidx;
+    if (err == AM_OK && t == AMR_SD_STRUCT) err = mig_field_idx_init(m, f, fc, n, &fidx);
+    for (uint32_t i = 0; i < n && err == AM_OK; ++i) {
+        AmVal old_v = AM_NIL, def_v = AM_NIL;
+        bool found = true;
+        if (t == AMR_SD_STRUCT) {
+            int64_t end = am_reload_s_skip_name(MIG_D(m), pos);
+            if (end < 0) return AM_ERR_INVALID;
+            found = mig_field_idx_find(&fidx, m->d + pos + 2, (uint32_t)(end - pos - 2), &old_v);
+            pos = end;
+        } else {
+            old_v = elems[i];
+        }
+        if (defs != NULL) def_v = defs[t < AMR_SD_STRUCT ? 0U : i];
+        else err = mig_synth_default(m, (uint32_t)pos, depth + 1U, &def_v);
+        if (err != AM_OK) break;
+        if (found) {
+            err = mig_val(m, (uint32_t)pos, old_v, def_v, depth + 1U, &vals[i]);
+        } else {
+            m->defaulted++;
+            vals[i] = def_v;
+        }
+        if (t >= AMR_SD_STRUCT) pos = am_reload_s_skip_texpr(MIG_D(m), pos);
+    }
+    if (err != AM_OK) return err;
+    if (t >= AMR_SD_STRUCT) {
+        *out = am_rt_mk_struct(m->ctx, tag, vals, n, &err);
+    } else if (t == AMR_SD_VEC) {
+        *out = am_rt_mk_vec(m->ctx, vals, n, &err);
+    } else {
+        *out = AM_NIL;
+        while (n > 0U && err == 0) *out = am_rt_mk_pair(m->ctx, vals[--n], *out, &err);
+    }
+    return err;
 }
 
 static int structural_migrate(AmApp *app, AmCodeSlot *ns, AmVal old_amst, AmVal def_val,
-                              uint32_t *out_preserved, uint32_t *out_defaulted, AmVal *out_state) {
+                              AmLiveReloadReport *rep, AmVal *out_state) {
     Mig m;
     am_memset(&m, 0, sizeof(m));
     m.ctx = &app->ctx;
@@ -827,170 +520,194 @@ static int structural_migrate(AmApp *app, AmCodeSlot *ns, AmVal old_amst, AmVal 
     m.d_len = ns->desc_len;
     int root = am_sd_index(m.ctx, m.d, m.d_len, &m.types, &m.type_count);
     if (root < 0) return root;
-    int hrc = mig_compute_min_heights(&m);
-    if (hrc != AM_OK) return hrc;
+    if (m.type_count != 0U) {
+        m.min_h = (uint8_t *)am_arena_alloc_raw(m.ctx->arena, m.type_count);
+        if (m.min_h == NULL) return AM_ERR_OOM;
+        am_memset(m.min_h, 127, m.type_count);
+        if (am_reload_s_heights(MIG_D(&m), m.types, MIG_H(&m), NULL, -1) != 0) return AM_ERR_INVALID;
+    }
     int rc = mig_val(&m, (uint32_t)root, old_amst, def_val, 1U, out_state);
     if (rc != AM_OK) return rc;
-    if (out_preserved != NULL) *out_preserved = m.preserved;
-    if (out_defaulted != NULL) *out_defaulted = m.defaulted;
+    rep->fields_preserved = m.preserved;
+    rep->fields_defaulted = m.defaulted;
     return AM_OK;
 }
 
-/* Shared state-migration kernel used by reload_live_inner and tape_replay_inner. */
-static int reload_migrate_state(AmApp *app, AmCodeSlot *ns,
-                                const uint8_t *amst_buf, uint32_t amst_len,
-                                uint64_t old_schema_hash,
-                                bool force_reset, bool same_schema, bool has_migrate,
-                                bool auto_mig, bool reset_on_decode_fail,
-                                AmVal *out_st, uint32_t *out_mode,
-                                uint32_t *out_preserved, uint32_t *out_defaulted) {
-    uint32_t mode = AM_RELOAD_MODE_RESET, preserved = 0, defaulted = 0;
-    AmVal st = AM_NIL;
-    int rc;
-    am_ctx_setup(app, &app->ctx, ns);
-    if (force_reset) {
-        rc = am_engine_init(app, ns, &st);
-    } else if (same_schema) {
-        rc = am_amst_decode_direct(&app->ctx, amst_buf, amst_len, ns->desc, ns->desc_len, &st);
-        mode = AM_RELOAD_MODE_SAME_SCHEMA;
-    } else if (has_migrate) {
-        AmVal amst = AM_NIL, hex = AM_NIL;
-        int err = 0;
-        rc = am_amst_decode_amstval(&app->ctx, amst_buf, amst_len, &amst);
-        if (rc == AM_OK) { hex = schema_hex(&app->ctx, old_schema_hash, &err); rc = err; }
-        if (rc == AM_OK) rc = am_engine_migrate(app, ns, amst, hex, &st);
-        mode = AM_RELOAD_MODE_EXPLICIT_MIGRATE;
-    } else if (auto_mig) {
-        AmVal amst = AM_NIL, def_st = AM_NIL;
-        rc = am_amst_decode_amstval(&app->ctx, amst_buf, amst_len, &amst);
-        if (rc == AM_OK || reset_on_decode_fail) mode = AM_RELOAD_MODE_AUTO_MIGRATED;
-        if (rc == AM_OK) rc = am_engine_init(app, ns, &def_st);
-        if (rc == AM_OK) rc = structural_migrate(app, ns, amst, def_st, &preserved, &defaulted, &st);
-    } else {
-        rc = AM_ERR_SCHEMA_MISMATCH;
-    }
-    if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
-    if (rc != AM_OK && mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
-        am_arena_reset(&app->frame);
-        app->ctx.fuel = AM_MAX_FUEL_INSTR;
-        app->ctx.work = AM_MAX_WORK_UNITS;
-        app->ctx.depth = 0;
-        app->ctx.trap = 0;
-        rc = am_engine_init(app, ns, &st);
-        if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
-        mode = AM_RELOAD_MODE_RESET;
-        preserved = 0;
-        defaulted = 0;
-    }
-    *out_st = st;
-    *out_mode = mode;
-    *out_preserved = preserved;
-    *out_defaulted = defaulted;
+/* ========================================================================= */
+/* Unified live / legacy / diff hot reload and gesture-tape replay            */
+/* ========================================================================= */
+
+static int tape_run_one(AmApp *app, AmCodeSlot *slot, const AmEvRec *r, AmVal *state) {
+    AmExecCtx *ctx = &app->ctx;
+    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
+    AmVal ev = AM_NIL, res = AM_NIL;
+    int rc = am_ev_to_val(ctx, r, &ev);
+    if (rc != AM_OK) return rc;
+    rc = am_engine_update(app, slot, *state, ev, &res);
+    if (rc != AM_OK) return rc;
+    AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, res, AM_TAG_PAIR);
+    if (pr == NULL) return AM_ERR_INVALID;
+    /* Effects are intentionally dropped during replay. */
+    rc = am_state_conforms(ctx, pr->car, slot->desc, slot->desc_len);
+    if (rc == AM_OK) *state = pr->car;
     return rc;
 }
 
-/* ========================================================================= */
-/* Unified live/legacy/diff hot-reload entrypoint                            */
-/* ========================================================================= */
+/* Carry the old State (AMST bytes of schema `old_hash`) over to the staged slot, or reset it. */
+static int reload_migrate_state(AmApp *app, AmCodeSlot *ns, uint32_t flags, bool live, const uint8_t *amst,
+                                uint32_t amst_len, uint64_t old_hash, bool same_schema, bool force_reset,
+                                AmLiveReloadReport *rep, AmVal *st) {
+    AmExecCtx *ctx = &app->ctx;
+    AmVal tree = AM_NIL, aux = AM_NIL;
+    int rc, err = 0;
+    rep->mode = AM_RELOAD_MODE_RESET;
+    rep->was_full_reset = 1U;
+    am_ctx_setup(app, ctx, ns);
+    if (force_reset) {
+        rc = am_engine_init(app, ns, st);
+    } else if (same_schema) {
+        rc = am_amst_decode_direct(ctx, amst, amst_len, ns->desc, ns->desc_len, st);
+        rep->mode = AM_RELOAD_MODE_SAME_SCHEMA;
+    } else if (slot_has_migrate(ns)) {
+        rc = am_amst_decode_amstval(ctx, amst, amst_len, &tree);
+        if (rc == AM_OK) { aux = schema_hex(ctx, old_hash, &err); rc = err; }
+        if (rc == AM_OK) rc = am_engine_migrate(app, ns, tree, aux, st);
+        rep->mode = AM_RELOAD_MODE_EXPLICIT_MIGRATE;
+    } else if ((flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U) {
+        rc = am_amst_decode_amstval(ctx, amst, amst_len, &tree);
+        if (rc == AM_OK || live) rep->mode = AM_RELOAD_MODE_AUTO_MIGRATED;
+        if (rc == AM_OK) rc = am_engine_init(app, ns, &aux);
+        if (rc == AM_OK) rc = structural_migrate(app, ns, tree, aux, rep, st);
+    } else {
+        return AM_ERR_SCHEMA_MISMATCH;
+    }
+    if (rc == AM_OK) rc = am_state_conforms(ctx, *st, ns->desc, ns->desc_len);
+    if (rc != AM_OK && rep->mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
+        am_arena_reset(&app->frame);
+        ctx->fuel = AM_MAX_FUEL_INSTR;
+        ctx->work = AM_MAX_WORK_UNITS;
+        ctx->depth = 0;
+        ctx->trap = 0;
+        rc = am_engine_init(app, ns, st);
+        if (rc == AM_OK) rc = am_state_conforms(ctx, *st, ns->desc, ns->desc_len);
+        rep->mode = AM_RELOAD_MODE_RESET;
+        rep->fields_preserved = rep->fields_defaulted = 0U;
+    }
+    return rc;
+}
 
-static int reload_stage_slot(AmApp *app, const uint8_t *ambc, size_t len,
-                             AmCodeSlot **out_old, AmCodeSlot **out_ns) {
-    uint32_t ns_idx = 1U - app->code_active;
-    AmCodeSlot *old = &app->code[app->code_active], *ns = &app->code[ns_idx];
+/* Run every recorded turn through the new update(), each with a fresh per-turn fuel and work budget. */
+static int tape_replay_turns(AmApp *app, AmCodeSlot *ns, const AmDevTape *tape, AmTapeReplayReport *rep, AmVal *st) {
+    int rc = AM_OK;
+    for (uint32_t i = 0; rc == AM_OK && i < tape->turn_count; ++i) {
+        AmEvHdr h;
+        app->ctx.fuel = AM_MAX_FUEL_INSTR;
+        app->ctx.work = AM_MAX_WORK_UNITS;
+        rc = am_amev_decode_profile((uint32_t)app->profile, tape->ev_buf + tape->ev_off[i],
+                                    tape->ev_len[i], &h, app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
+        for (uint32_t j = 0; rc == AM_OK && j < h.event_count; ++j) {
+            const AmEvRec *r = &app->ev_recs[j];
+            if (r->kind != AM_EV_VIEWPORT && r->kind != AM_EV_INSETS) rc = tape_run_one(app, ns, r, st);
+        }
+        if (rc == AM_OK) rep->turns_replayed = i + 1U;
+        else rep->failed_turn_idx = (int32_t)i;
+    }
+    return rc;
+}
+
+static bool tape_ok(const AmDevTape *tape) {
+    if (tape->ckpt_len == 0U || tape->ckpt_len > sizeof(tape->ckpt_amst) ||
+        tape->ckpt_desc_len == 0U || tape->ckpt_desc_len > sizeof(tape->ckpt_desc) ||
+        tape->turn_count > AM_DEV_TAPE_MAX_TURNS || tape->ev_used > sizeof(tape->ev_buf)) return false;
+    for (uint32_t i = 0; i < tape->turn_count; ++i) {
+        if (tape->ev_off[i] > sizeof(tape->ev_buf) ||
+            tape->ev_len[i] > sizeof(tape->ev_buf) - tape->ev_off[i]) return false;
+    }
+    return true;
+}
+
+static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len, const uint8_t *vp, size_t vp_len,
+                        uint32_t flags, const AmDevTape *tape, AmPatchEnvelope *out_patch,
+                        AmMeasureEnvelope *out_measure, AmLiveReloadReport *live, AmTapeReplayReport *rep) {
+    int rc = am_app_guard_turn(app);
+    if (rc != AM_OK) return rc;
+    AmCodeSlot *old = &app->code[app->code_active], *ns = &app->code[1U - app->code_active];
+    if (!old->loaded || ambc == NULL || out_patch == NULL || out_measure == NULL ||
+        (vp == NULL && vp_len != 0U) || (tape != NULL && !tape_ok(tape))) return AM_ERR_INVALID;
+    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT ||
+        app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
+    AmEvHdr vh;
+    int pair = reload_parse_opt_vp(app, vp, vp_len, (flags & RELOAD_INSETS) != 0U, &vh);
+    if (pair < 0) return pair;
+
     ns->loaded = false;
-    int rc = am_vm_load_slot(app, ns, ambc, len);
-    if (rc != AM_OK) {
+    if ((rc = am_vm_load_slot(app, ns, ambc, len)) != AM_OK) {
         ns->loaded = false;
         am_arena_reset(&ns->str_arena);
         return rc;
     }
     am_turn_begin(app, AM_TK_RELOAD);
     AmTurn *t = &app->turn;
-    t->staged_code_slot = ns_idx;
+    t->staged_code_slot = 1U - app->code_active;
     t->staged_code_epoch = app->committed_code_epoch + 1U;
     t->is_reload = true;
     t->pending_async_count = 0;
     t->staged_next_effect_id = 1;
-    *out_old = old;
-    *out_ns = ns;
-    return AM_OK;
-}
-
-static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
-                             const uint8_t *opt_vp, size_t opt_vp_len,
-                             uint32_t flags, bool allow_wave3_insets,
-                             bool reset_on_mismatch,
-                             AmPatchEnvelope *out_patch,
-                             AmMeasureEnvelope *out_measure,
-                             AmLiveReloadReport *out_report) {
-    int rc = am_app_guard_turn(app);
-    if (rc != AM_OK) return rc;
-    if (!app->code[app->code_active].loaded || ambc == NULL || out_patch == NULL ||
-        out_measure == NULL || (opt_vp == NULL && opt_vp_len != 0U)) return AM_ERR_INVALID;
-    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT ||
-        app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
-    AmEvHdr vh;
-    bool reload_insets_pair = false;
-    if ((rc = reload_parse_opt_vp(app, opt_vp, opt_vp_len, allow_wave3_insets, &vh, &reload_insets_pair)) != AM_OK)
-        return rc;
-    AmCodeSlot *old = NULL, *ns = NULL;
-    if ((rc = reload_stage_slot(app, ambc, len, &old, &ns)) != AM_OK) return rc;
-    if (reload_insets_pair) {
+    if (pair != 0) {
         rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
     } else {
         for (uint32_t i = 0; i < vh.event_count && rc == AM_OK; ++i)
             rc = am_viewport_admit(app, &app->ev_recs[i]);
     }
 
-    bool same_schema = schema_desc_eq(old->schema_hash, old->desc, old->desc_len, ns);
-    bool has_migrate = slot_has_migrate(ns);
+    const uint8_t *amst = app->reload_buf, *desc = old->desc;
+    uint32_t amst_len = 0, desc_len = old->desc_len;
+    uint64_t hash = old->schema_hash;
+    if (tape != NULL) {
+        amst = tape->ckpt_amst; amst_len = tape->ckpt_len;
+        desc = tape->ckpt_desc; desc_len = tape->ckpt_desc_len;
+        hash = tape->ckpt_schema_hash;
+    }
+    bool same_schema = hash == ns->schema_hash && desc_len == ns->desc_len && am_memcmp(desc, ns->desc, desc_len) == 0;
     bool force_reset = (flags & AM_RELOAD_FLAG_FORCE_RESET) != 0U ||
-                       (reset_on_mismatch && !same_schema && !has_migrate);
-    uint32_t amst_len = 0;
-    if (rc == AM_OK && !force_reset) {
+                       ((flags & RELOAD_RESET_MISMATCH) != 0U && !same_schema && !slot_has_migrate(ns));
+    if (rc == AM_OK && tape == NULL && !force_reset) {
         am_ctx_setup(app, &app->ctx, old);
         rc = am_amst_encode(&app->ctx, app->committed_state, old->desc, old->desc_len,
                             app->reload_buf, app->cfg.reload_amst_bytes, &amst_len);
     }
-
     AmVal st = AM_NIL;
-    uint32_t mode = AM_RELOAD_MODE_RESET, preserved = 0, defaulted = 0;
+    if (rc == AM_OK) rc = reload_migrate_state(app, ns, flags, tape == NULL, amst, amst_len, hash,
+                                               same_schema, force_reset, &rep->reload, &st);
+    if (rc == AM_OK && tape != NULL) rc = tape_replay_turns(app, ns, tape, rep, &st);
     if (rc == AM_OK) {
-        rc = reload_migrate_state(app, ns, app->reload_buf, amst_len, old->schema_hash,
-                                  force_reset, same_schema, has_migrate,
-                                  (flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U, true,
-                                  &st, &mode, &preserved, &defaulted);
+        t->want_full_reset = (flags & AM_RELOAD_FLAG_DIFF) == 0U || !app->has_tree || app->force_full_reset ||
+                             vp_len != 0U || rep->reload.mode > AM_RELOAD_MODE_AUTO_MIGRATED;
+        rep->reload.was_full_reset = t->want_full_reset ? 1U : 0U;
+        if (live != NULL) *live = rep->reload;
+        rc = am_turn_view_and_pipeline(app, st, true, out_patch, out_measure);
+    } else {
+        am_turn_rollback(app);
     }
-    if (rc != AM_OK) { reload_abort_cleanup(app, ns, old); return rc; }
-
-    bool can_diff = (flags & AM_RELOAD_FLAG_DIFF) != 0U && app->has_tree &&
-                    !app->force_full_reset && opt_vp_len == 0U &&
-                    (mode == AM_RELOAD_MODE_SAME_SCHEMA || mode == AM_RELOAD_MODE_AUTO_MIGRATED);
-    app->turn.want_full_reset = !can_diff;
-    if (out_report != NULL) {
-        out_report->mode = mode;
-        out_report->fields_preserved = preserved;
-        out_report->fields_defaulted = defaulted;
-        out_report->was_full_reset = app->turn.want_full_reset ? 1U : 0U;
+    if (rc < 0) { /* the active slot runs on */
+        am_arena_reset(&ns->str_arena);
+        app->ctx.trap = 0;
+        am_ctx_setup(app, &app->ctx, old);
     }
-    return reload_finish_pipeline(app, ns, st, out_patch, out_measure);
+    return rc;
 }
 
-static int reload_live_dispatch(AmApp *app, const uint8_t *ambc, size_t len,
-                                const uint8_t *opt_viewport_amev, size_t opt_vp_len,
-                                uint32_t flags, bool allow_wave3_insets,
-                                bool reset_on_mismatch,
-                                AmPatchEnvelope *out_patch,
-                                AmMeasureEnvelope *out_measure,
-                                AmLiveReloadReport *out_report) {
+static int reload_dispatch(AmApp *app, const uint8_t *ambc, size_t len, const uint8_t *vp, size_t vp_len,
+                           uint32_t flags, const AmDevTape *tape, AmPatchEnvelope *out_patch,
+                           AmMeasureEnvelope *out_measure, AmLiveReloadReport *live, AmTapeReplayReport *replay) {
     int rc = am_app_enter(app);
     if (rc != AM_OK) return rc;
+    AmTapeReplayReport rep = {0U, -1, {0U, 0U, 0U, 0U}};
     if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
     if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
-    if (out_report != NULL) am_memset(out_report, 0, sizeof(*out_report));
-    rc = reload_live_inner(app, ambc, len, opt_viewport_amev, opt_vp_len, flags,
-                           allow_wave3_insets, reset_on_mismatch,
-                           out_patch, out_measure, out_report);
+    if (live != NULL) *live = rep.reload;
+    rc = reload_inner(app, ambc, len, vp, vp_len, flags, tape, out_patch, out_measure, live, &rep);
+    if (replay != NULL) *replay = rep;
     am_app_leave(app);
     return rc;
 }
@@ -1001,8 +718,9 @@ int am_app_hot_reload_live(AmApp *app, const uint8_t *ambc, size_t len,
                            AmPatchEnvelope *out_patch,
                            AmMeasureEnvelope *out_measure,
                            AmLiveReloadReport *out_report) {
-    return reload_live_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len, flags,
-                                true, false, out_patch, out_measure, out_report);
+    return reload_dispatch(app, ambc, len, opt_viewport_amev, opt_vp_len,
+                           RELOAD_INSETS | (flags & ~RELOAD_RESET_MISMATCH), NULL,
+                           out_patch, out_measure, out_report, NULL);
 }
 
 /* ========================================================================= */
@@ -1057,100 +775,6 @@ int am_dev_tape_record(AmDevTape *tape, const uint8_t *amev, size_t len) {
     return AM_OK;
 }
 
-static int tape_run_one(AmApp *app, AmCodeSlot *slot, const AmEvRec *r, AmVal *state) {
-    AmExecCtx *ctx = &app->ctx;
-    if (!am_profile_event_admitted((uint32_t)app->profile, (uint32_t)r->kind)) return AM_ERR_INVALID;
-    AmVal ev = AM_NIL, res = AM_NIL;
-    int rc = am_ev_to_val(ctx, r, &ev);
-    if (rc != AM_OK) return rc;
-    rc = am_engine_update(app, slot, *state, ev, &res);
-    if (rc != AM_OK) return rc;
-    AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, res, AM_TAG_PAIR);
-    if (pr == NULL) return AM_ERR_INVALID;
-    /* Effects are intentionally dropped during replay. */
-    rc = am_state_conforms(ctx, pr->car, slot->desc, slot->desc_len);
-    if (rc == AM_OK) *state = pr->car;
-    return rc;
-}
-
-static void tape_fill_report(AmTapeReplayReport *out, uint32_t replayed, int32_t failed,
-                             uint32_t mode, uint32_t preserved, uint32_t defaulted, uint32_t full) {
-    if (out == NULL) return;
-    out->turns_replayed = replayed;
-    out->failed_turn_idx = failed;
-    out->reload.mode = mode;
-    out->reload.fields_preserved = preserved;
-    out->reload.fields_defaulted = defaulted;
-    out->reload.was_full_reset = full;
-}
-
-static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
-                             const uint8_t *ambc, size_t len, uint32_t flags,
-                             AmPatchEnvelope *out_patch,
-                             AmMeasureEnvelope *out_measure,
-                             AmTapeReplayReport *out_report) {
-    int rc = am_app_guard_turn(app);
-    if (rc != AM_OK) return rc;
-    if (!app->code[app->code_active].loaded || ambc == NULL || out_patch == NULL || out_measure == NULL ||
-        tape->ckpt_len == 0U || tape->ckpt_len > sizeof(tape->ckpt_amst) ||
-        tape->ckpt_desc_len == 0U || tape->ckpt_desc_len > sizeof(tape->ckpt_desc) ||
-        tape->turn_count > AM_DEV_TAPE_MAX_TURNS || tape->ev_used > sizeof(tape->ev_buf)) {
-        return AM_ERR_INVALID;
-    }
-    for (uint32_t i = 0; i < tape->turn_count; ++i) {
-        if (tape->ev_off[i] > sizeof(tape->ev_buf) ||
-            tape->ev_len[i] > sizeof(tape->ev_buf) - tape->ev_off[i]) return AM_ERR_INVALID;
-    }
-    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT ||
-        app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
-
-    AmCodeSlot *old = NULL, *ns = NULL;
-    if ((rc = reload_stage_slot(app, ambc, len, &old, &ns)) != AM_OK) return rc;
-
-    AmVal st = AM_NIL;
-    uint32_t mode = AM_RELOAD_MODE_RESET, preserved = 0, defaulted = 0;
-    rc = reload_migrate_state(app, ns, tape->ckpt_amst, tape->ckpt_len, tape->ckpt_schema_hash,
-                              (flags & AM_RELOAD_FLAG_FORCE_RESET) != 0U,
-                              schema_desc_eq(tape->ckpt_schema_hash, tape->ckpt_desc, tape->ckpt_desc_len, ns),
-                              slot_has_migrate(ns), (flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U, false,
-                              &st, &mode, &preserved, &defaulted);
-    if (rc != AM_OK) {
-        reload_abort_cleanup(app, ns, old);
-        tape_fill_report(out_report, 0, -1, mode, preserved, defaulted, 1U);
-        return rc;
-    }
-
-    int32_t failed = -1;
-    uint32_t replayed = 0;
-    for (uint32_t i = 0; i < tape->turn_count; ++i) {
-        AmEvHdr h;
-        app->ctx.fuel = AM_MAX_FUEL_INSTR;
-        app->ctx.work = AM_MAX_WORK_UNITS;
-        rc = am_amev_decode_profile((uint32_t)app->profile, tape->ev_buf + tape->ev_off[i],
-                                    tape->ev_len[i], &h, app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
-        if (rc != AM_OK) { failed = (int32_t)i; break; }
-        for (uint32_t j = 0; j < h.event_count; ++j) {
-            const AmEvRec *r = &app->ev_recs[j];
-            if (r->kind == AM_EV_VIEWPORT || r->kind == AM_EV_INSETS) continue;
-            rc = tape_run_one(app, ns, r, &st);
-            if (rc != AM_OK) { failed = (int32_t)i; break; }
-        }
-        if (rc != AM_OK) break;
-        replayed += 1U;
-    }
-    if (rc != AM_OK) {
-        reload_abort_cleanup(app, ns, old);
-        tape_fill_report(out_report, replayed, failed, mode, preserved, defaulted, 1U);
-        return rc;
-    }
-
-    bool can_diff = (flags & AM_RELOAD_FLAG_DIFF) != 0U && app->has_tree && !app->force_full_reset &&
-                    (mode == AM_RELOAD_MODE_SAME_SCHEMA || mode == AM_RELOAD_MODE_AUTO_MIGRATED);
-    app->turn.want_full_reset = !can_diff;
-    tape_fill_report(out_report, replayed, -1, mode, preserved, defaulted, app->turn.want_full_reset ? 1U : 0U);
-    return reload_finish_pipeline(app, ns, st, out_patch, out_measure);
-}
-
 int am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
                               const uint8_t *ambc, size_t len,
                               uint32_t flags,
@@ -1158,17 +782,8 @@ int am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
                               AmMeasureEnvelope *out_measure,
                               AmTapeReplayReport *out_report) {
     if (app == NULL || tape == NULL || !tape->has_ckpt) return AM_ERR_INVALID;
-    int rc = am_app_enter(app);
-    if (rc != AM_OK) return rc;
-    if (out_patch != NULL) am_memset(out_patch, 0, sizeof(*out_patch));
-    if (out_measure != NULL) am_memset(out_measure, 0, sizeof(*out_measure));
-    if (out_report != NULL) {
-        am_memset(out_report, 0, sizeof(*out_report));
-        out_report->failed_turn_idx = -1;
-    }
-    rc = tape_replay_inner(app, tape, ambc, len, flags, out_patch, out_measure, out_report);
-    am_app_leave(app);
-    return rc;
+    return reload_dispatch(app, ambc, len, NULL, 0U, flags & ~(RELOAD_INSETS | RELOAD_RESET_MISMATCH), tape,
+                           out_patch, out_measure, NULL, out_report);
 }
 #else  /* ALIEN_TOUCH_RELEASE */
 
