@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
 Arithmetic properties of the live P-256 extraction. The `_typed` definitions use
 Alien's signed 61-bit fixnum operators, not unbounded arithmetic. The exactness

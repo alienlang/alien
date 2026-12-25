@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   MlKemProofs: Hand-modelled proofs for Alien's pure FIPS 203 ML-KEM-768/1024 implementation
   (`lib/crypto_mlkem_ntt.aln` and `lib/crypto_mlkem.aln`), per `docs/CRYPTOGRAPHY.md`.

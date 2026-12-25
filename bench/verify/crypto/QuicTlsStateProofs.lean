@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   QuicTlsStateProofs: state-machine safety of the RFC 9001 Section 6 QUIC 1-RTT Key Update and Section 6.6 AEAD
   limits (lib/acr_quic_tx.aln `ku-unprotect-1rtt`, `ku-rotate-tx`, `ku-can-initiate`, `ku-inc-tx-pkts`, and

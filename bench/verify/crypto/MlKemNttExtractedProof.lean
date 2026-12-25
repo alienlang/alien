@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   MlKemNttExtractedProof: [Extracted Source Bridge] for the scalar reductions and the division-free
   `Compress_d` / `Decompress_d` of `lib/crypto_mlkem_ntt.aln` (FIPS 203 ML-KEM, `q = 3329`).

@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 import Init
 
 /-! Reference-model formal proofs for FIPS 205 SLH-DSA (`lib/crypto_slhdsa*.aln`),

@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   Scalar25519ExtractedProof: [Extracted Source Bridge] for the constant-time Ed25519 scalar arithmetic modulo
   `L = 2^252 + 27742317777372353535851937790883648493` of `lib/crypto_scalar25519.aln`.

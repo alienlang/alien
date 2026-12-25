@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 import Init
 
 /-! Hand-modeled arithmetic and signing decisions for FIPS 204, not extracted

@@ -37,7 +37,7 @@ This document is the self-contained scoping package for an **independent third-p
 Runtime evidence below comes from a baseline `VERIFY_CRYPTO_STRICT=1 make verify-crypto` run on x86-64 with Lean 4.36.0, OpenSSL 3.5.9 and `qemu-aarch64`. The current proof inventory is in [Section 4](#4-lean-4-proof-inventory-extraction-vs-reference-model).
 
 - **Lean 4.36.0 proof gate:**
-  - **Measured value:** `AlienPrelude.lean` (107) + `AlienTypedPrelude.lean` (287) + **31** crypto files (**33** files / **1,803** public theorems total, including **1,409** crypto public / **1,755** total: 544 extraction proofs + 795 reference-model proofs + 70 generated `AlienNative` typed-to-`AVal` bridge theorems across 9 `--typed` extracted modules, incl. `NoiseExtractedProof.lean` with 28 Noise rev 34 proofs, `TlsSansIoExtractedProof.lean` with 32 TLS/QUIC sans-I/O proofs, `SlhDsaProofs.lean` with 20 FIPS 205 proofs, `P256ExtractedProof.lean` with 53 incl. SafeGCD `divsteps_26_invariants`, and `TlsQuicKeyScheduleExtractedProof.lean` with 33); 0 `sorry` / `axiom` / `opaque` / `native_decide` / `macro`, `-DwarningAsError=true`, all public theorems axiom-audited
+  - **Measured value:** `AlienPrelude.lean` (107) + `AlienTypedPrelude.lean` (287) + **31** crypto files (**33** files / **1,803** public theorems total, including **1,409** crypto public / **1,755** total: 544 extraction proofs + 795 reference-model proofs + 70 generated `AlienNative` typed-to-`AVal` bridge theorems across 8 of the 9 `--typed` extracted modules, incl. `NoiseExtractedProof.lean` with 28 Noise rev 34 proofs, `TlsSansIoExtractedProof.lean` with 32 TLS/QUIC sans-I/O proofs, `SlhDsaProofs.lean` with 20 FIPS 205 proofs, `P256ExtractedProof.lean` with 53 incl. SafeGCD `divsteps_26_invariants`, and `TlsQuicKeyScheduleExtractedProof.lean` with 33); 0 `sorry` / `axiom` / `opaque` / `native_decide` / `macro`, `-DwarningAsError=true`, all public theorems axiom-audited
   - **Source:** [Section 4](#4-lean-4-proof-inventory-extraction-vs-reference-model), [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln)
 - **Extraction drift checks:**
   - **Measured value:** `AlienPrelude` + all **11** bridges re-extracted on every gate run; **8/8** live drift checks; **7/7** negative checks (hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH, TLS/QUIC key-schedule, TLS/QUIC sans-I/O, and Noise rev 34 bridges must be rejected)
@@ -289,19 +289,19 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** `alien-lean --typed` output for `lib/crypto_field25519.aln`
 - **[`Field25519ExtractedProof.lean`](../../../bench/verify/crypto/Field25519ExtractedProof.lean):**
-  - **Lines:** 488
+  - **Lines:** 489
   - **Public theorems:** 72
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** Field limb arithmetic over the extracted definitions
 - **[`Scalar25519Extracted.lean`](../../../bench/verify/crypto/Scalar25519Extracted.lean):**
   - **Lines:** 42
-  - **Public theorems:** 0 (imports `AlienPrelude`, `AlienTypedPrelude`)
+  - **Public theorems:** 0 (empty `AlienNative` namespace; imports `AlienPrelude`, `AlienTypedPrelude`)
   - **Kind:** Typed extraction bridge
   - **What it covers:** `cond-add-l`, `sub-l-borrow`, `muladd-inner` from `crypto_scalar25519.aln`
 - **[`Scalar25519ExtractedProof.lean`](../../../bench/verify/crypto/Scalar25519ExtractedProof.lean):**
-  - **Lines:** 454
+  - **Lines:** 455
   - **Public theorems:** 23
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** CT `s < L` borrow chain, canonical `[0, L)` output, overflow-free diagonals
 - **[`MlKemNttExtracted.lean`](../../../bench/verify/crypto/MlKemNttExtracted.lean):**
   - **Lines:** 240
@@ -309,9 +309,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** `mlkem-q` / Montgomery / Barrett / `fqmul` / `compress-d` / `decompress-d`
 - **[`MlKemNttExtractedProof.lean`](../../../bench/verify/crypto/MlKemNttExtractedProof.lean):**
-  - **Lines:** 730
+  - **Lines:** 731
   - **Public theorems:** 57
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** The `mlkem-q` accessor pinned to 3329 in the Barrett proof, exact reduction with ranges, FIPS 203 compression, and full seven-layer forward/inverse coefficient round trip with Montgomery normalization
 - **[`MlDsaNttExtracted.lean`](../../../bench/verify/crypto/MlDsaNttExtracted.lean):**
   - **Lines:** 394
@@ -319,9 +319,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** Scalar FIPS 204 source slice
 - **[`MlDsaNttExtractedProof.lean`](../../../bench/verify/crypto/MlDsaNttExtractedProof.lean):**
-  - **Lines:** 1,987
+  - **Lines:** 1,988
   - **Public theorems:** 87
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** Full eight-layer forward/inverse coefficient round trip with Montgomery normalization, Power2Round, both Decompose parameter sets, bounded hint round trips, norm and reject masks
 - **[`P256Extracted.lean`](../../../bench/verify/crypto/P256Extracted.lean):**
   - **Lines:** 627
@@ -329,9 +329,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** Macro-expanded field and scalar limbs, including multiplication and squaring
 - **[`P256ExtractedProof.lean`](../../../bench/verify/crypto/P256ExtractedProof.lean):**
-  - **Lines:** 1,943
+  - **Lines:** 1,944
   - **Public theorems:** 53
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** Field addition, subtraction, negation, canonicalization, overflow-free Montgomery multiplication and squaring on loose operands below `4p`, SafeGCD `divsteps_26_invariants`, scalar addition and reduction, and masks
 - **[`AesCtExtracted.lean`](../../../bench/verify/crypto/AesCtExtracted.lean):**
   - **Lines:** 220
@@ -339,9 +339,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** Bitsliced AES core of `crypto_aes_ct.aln`
 - **[`AesCtExtractedProof.lean`](../../../bench/verify/crypto/AesCtExtractedProof.lean):**
-  - **Lines:** 642
+  - **Lines:** 643
   - **Public theorems:** 67
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** 113-gate S-box equals FIPS 197 S-box, MixColumns, ShiftRows, `rcon-next`
 - **[`Poly1305Extracted.lean`](../../../bench/verify/crypto/Poly1305Extracted.lean):**
   - **Lines:** 33
@@ -349,9 +349,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Extraction bridge
   - **What it covers:** Poly1305 clamp, multiply-reduce and freeze limbs of `crypto.aln`
 - **[`Poly1305ExtractedProof.lean`](../../../bench/verify/crypto/Poly1305ExtractedProof.lean):**
-  - **Lines:** 300
+  - **Lines:** 301
   - **Public theorems:** 37
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** RFC 8439 clamp, no 61-bit overflow, congruence mod `2^130 - 5`, canonical freeze
 - **[`ChaChaGhashExtracted.lean`](../../../bench/verify/crypto/ChaChaGhashExtracted.lean):**
   - **Lines:** 84
@@ -359,9 +359,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Extraction bridge
   - **What it covers:** ChaCha20 quarter-round macro of `crypto.aln`, software GHASH carry-less multiply and GCM reduction of `crypto_hpke.aln`
 - **[`ChaChaGhashExtractedProof.lean`](../../../bench/verify/crypto/ChaChaGhashExtractedProof.lean):**
-  - **Lines:** 1,623
+  - **Lines:** 1,624
   - **Public theorems:** 55
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** Quarter round for every u32 input (fixnum bounds, both inverse laws, RFC 8439 2.3.2 block via the model schedule); exact Karatsuba GHASH multiplication and reduction mod `x^128 + x^7 + x^2 + x + 1` for every pair of 128-bit operands
 - **[`TlsQuicKeyScheduleExtracted.lean`](../../../bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean):**
   - **Lines:** 687
@@ -369,9 +369,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** Source slices from `lib/acr_tls*.aln` and `lib/acr_quic*.aln`
 - **[`TlsQuicKeyScheduleExtractedProof.lean`](../../../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean):**
-  - **Lines:** 1,021
+  - **Lines:** 1,022
   - **Public theorems:** 33
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** TLS suite widths, record sequence/limit guards, and key-schedule invariants; QUIC replay-floor and interval logic, reserved-bit guards, nonce boundary, and AEAD counter updates that preserve the remaining key-update state
 - **[`TlsSansIoExtracted.lean`](../../../bench/verify/crypto/TlsSansIoExtracted.lean):**
   - **Lines:** 801
@@ -379,9 +379,9 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** Pure sans-I/O TLS 1.3 (HRR/mTLS/record/suite/limit) and QUIC (`bswap32`, `MAX_HS_BUF`, spaces) slices from [`lib/acr_tls_sansio_core.aln`](../../../lib/acr_tls_sansio_core.aln) and [`lib/acr_quic_sansio_core.aln`](../../../lib/acr_quic_sansio_core.aln)
 - **[`TlsSansIoExtractedProof.lean`](../../../bench/verify/crypto/TlsSansIoExtractedProof.lean):**
-  - **Lines:** 445
+  - **Lines:** 446
   - **Public theorems:** 32
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** Cipher-suite/ctag bijection, RFC 8446 single-HRR stage guard and 8-stage distinctness (incl. `HRR_SENT` and `CR_DONE`), outer record-length bounds, PQ hybrid KEX group distinctness, `MAX_HS_BUF` equality, and QUIC RFC 9001 `bswap32` involution/injectivity and zero-hi XOR identity
 - **[`NoiseExtracted.lean`](../../../bench/verify/crypto/NoiseExtracted.lean):**
   - **Lines:** 216
@@ -389,59 +389,59 @@ The proof gate runs `./bench/verify/run_verify.aln --verify-acr-file <file>` on 
   - **Kind:** Typed extraction bridge
   - **What it covers:** Pure Noise Protocol Framework rev 34 slices from `lib/noise.aln`
 - **[`NoiseExtractedProof.lean`](../../../bench/verify/crypto/NoiseExtractedProof.lean):**
-  - **Lines:** 609
+  - **Lines:** 610
   - **Public theorems:** 28
-  - **Kind:** **Extraction**
+  - **Kind:** **Extraction** (`-- @alien-proof: extracted`)
   - **What it covers:** Section 3 message/tag budget (`65519 + 16 = 65535`), cipher/hash/SecretSlot mappings, 64-bit nonce validity and `2^64 - 1` exhaustion guard, `bswap32` involution and 64-bit AESGCM word-pair injectivity, raw `AVal` `inc_nonce_pair` exact arithmetic successor across the 32-bit carry boundary, and exact XX/IK/NK handshake wire overheads (`make-aesgcm-nonce` serialization and `advance-nonce` wrapper are covered by differential tests)
 - **[`Field25519Proofs.lean`](../../../bench/verify/crypto/Field25519Proofs.lean):**
-  - **Lines:** 1,576
+  - **Lines:** 1,577
   - **Public theorems:** 132
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** `GF(2^255 - 19)` arithmetic, inversion, ladder invariants
 - **[`Ed25519Proofs.lean`](../../../bench/verify/crypto/Ed25519Proofs.lean):**
-  - **Lines:** 1,029
+  - **Lines:** 1,031
   - **Public theorems:** 71
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** Edwards group laws, scalar reduction, canonical signature checks
 - **[`Poly1305Proofs.lean`](../../../bench/verify/crypto/Poly1305Proofs.lean):**
-  - **Lines:** 1,610
+  - **Lines:** 1,611
   - **Public theorems:** 75
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** 5x26-bit limb bounds, carry reduction, final subtraction
 - **[`ChaChaGhashAesProofs.lean`](../../../bench/verify/crypto/ChaChaGhashAesProofs.lean):**
-  - **Lines:** 2,335
+  - **Lines:** 2,336
   - **Public theorems:** 196
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** ChaCha20 quarter-round, counters, GHASH `GF(2^128)`, AES-GCM algebra
 - **[`MlKemProofs.lean`](../../../bench/verify/crypto/MlKemProofs.lean):**
-  - **Lines:** 3,496
+  - **Lines:** 3,025
   - **Public theorems:** 123
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** NTT / INTT, basemul, `Compress_d`, modulus check, FO rejection
 - **[`MlDsaProofs.lean`](../../../bench/verify/crypto/MlDsaProofs.lean):**
-  - **Lines:** 267
+  - **Lines:** 268
   - **Public theorems:** 17
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** ML-DSA reductions and rounding
 - **[`TlsAndAsn1Proofs.lean`](../../../bench/verify/crypto/TlsAndAsn1Proofs.lean):**
-  - **Lines:** 2,123
+  - **Lines:** 1,935
   - **Public theorems:** 70
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** TLS single-owner epochs, record limits, DER / PKCS#1 / PSS canonicality
 - **[`QuicTlsStateProofs.lean`](../../../bench/verify/crypto/QuicTlsStateProofs.lean):**
-  - **Lines:** 1,151
+  - **Lines:** 1,152
   - **Public theorems:** 91
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** QUIC RFC 9001 Section 6 Key Update (commit only after next-phase authentication, `rx_phase = updates mod 2` on reachable states, 6.2 initiation guard) and 6.6 AEAD limits; TLS 1.3 dual-hash widths, PSK suite binding, HelloRetryRequest transcript binding, `X25519MLKEM768` sizes, zero-share rejection, combiner injectivity
 - **[`SlhDsaProofs.lean`](../../../bench/verify/crypto/SlhDsaProofs.lean):**
-  - **Lines:** 657
+  - **Lines:** 658
   - **Public theorems:** 20
-  - **Kind:** Reference model
+  - **Kind:** Reference model (`-- @alien-proof: design-spec`)
   - **What it covers:** FIPS 205 SLH-DSA parameter invariants, WOTS+ chain bounds, FORS tree height/index bounds, and hypertree address encoding (`0 sorry`, `0 axiom`)
 - **Total (`AlienPrelude.lean` + `AlienTypedPrelude.lean` + 31 crypto files = 33 files, 1,803 public theorems):**
   - **Audit gate:** `AlienPrelude.lean` (107 theorems) + `AlienTypedPrelude.lean` (287 theorems) + all 31 files in [`bench/verify/crypto/`](../../../bench/verify/crypto/) (1,409 public / 1,755 total theorems) pass `run_verify.aln --verify-acr-file` (`0 sorry`, `0 axiom`, `0 opaque`, `0 native_decide`, `0 macro`, `-DwarningAsError=true`, 100% `#print axioms` audited)
 
-**Public declaration inventory:** 107 shared `AlienPrelude` theorems, 287 shared `AlienTypedPrelude` theorems, 70 generated `AlienNative` typed-to-`AVal` bridge theorems across the 9 migrated `--typed` crypto extracted modules, 544 across 11 extraction-proof files, and 795 across 9 reference-model files (1,803 total; 1,409 crypto public / 1,755 crypto total incl. 346 private helpers). Live semantic mutation (`make verify-crypto-mutants`) exercises 15 semantic-mutation controls across all 11 extracted outputs (13 direct roots + 2 sliced helpers, not exhaustive mutation of all 167 registered roots yet) and reconciles 100% of registered roots (`167`) and production `(export ...)` symbols (`1,435` across `18` source files) against [`crypto_coverage_manifest.txt`](../../../bench/verify/crypto/crypto_coverage_manifest.txt).
+**Public declaration inventory:** 107 shared `AlienPrelude` theorems, 287 shared `AlienTypedPrelude` theorems, 70 generated `AlienNative` typed-to-`AVal` bridge theorems across 8 of the 9 migrated `--typed` crypto extracted modules (`Scalar25519Extracted` emits an empty `AlienNative` namespace, and 86 emitted native definitions across the migrated modules currently require manual conditional bridges and are not relied on by existing proofs), 544 across 11 extraction-proof files, and 795 across 9 reference-model files (1,803 total; 1,409 crypto public / 1,755 crypto total incl. 346 private helpers). Live semantic mutation (`make verify-crypto-mutants`) exercises 15 semantic-mutation controls across all 11 extracted outputs (13 direct roots + 2 sliced helpers, not exhaustive mutation of all 167 registered roots yet) and reconciles 100% of registered roots (`167`) and production `(export ...)` symbols (`1,435` across `18` source files) against [`crypto_coverage_manifest.txt`](../../../bench/verify/crypto/crypto_coverage_manifest.txt).
 
 **NTT scaling and scope**: The shipped inverse transforms return `R * f mod q` after the forward transform, with `R = 2^32` for ML-DSA and `R = 2^16` for ML-KEM. One additional Montgomery reduction recovers `f mod q`. The proofs compose extracted scalar arithmetic over the portable coefficient schedules and bound the intermediate arithmetic. They do not extract the `i64-vec-ntt` builtin, vector mutation, offsets, or architecture-specific leaves.
 

@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   Poly1305Proofs: GF(2^130 - 5) arithmetic of `lib/crypto.aln` and `lib/acr_tls.aln`
   (`poly1305-run`, `poly1305-loop`, `poly1305-finish`), modelled line for line.

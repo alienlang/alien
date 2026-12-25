@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 import Poly1305Extracted
 import Poly1305Proofs
 

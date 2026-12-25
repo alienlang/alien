@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 import Init
 
 /-!

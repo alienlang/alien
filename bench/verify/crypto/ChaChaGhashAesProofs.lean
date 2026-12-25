@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   ChaChaGhashAesProofs: mathematical foundations of Alien's symmetric AEADs, ChaCha20 (lib/crypto.aln,
   RFC 8439), AES-128 and AES-128-GCM (lib/acr_tls.aln, FIPS 197 and NIST SP 800-38D). Init-only Lean 4
