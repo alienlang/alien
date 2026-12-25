@@ -820,7 +820,11 @@
         (let ((b (byte s j)))
           (cond
             ((fx= b 34)
-             (let ((q (count-run s j n 34 0)))
+             (let ((q (cond
+                        ((or (fx>= (fx+ j 1) n) (not (fx= (byte s (fx+ j 1)) 34))) 1)
+                        ((and (fx<= (fx+ j 3) n) (fx= (bytes-u16-at s (fx+ j 1)) 8738)
+                              (or (fx= (fx+ j 3) n) (not (fx= (byte s (fx+ j 3)) 34)))) 3)
+                        (t (count-run s (fx+ j 2) n 34 2)))))
                (cond
                  ((fx< q 3)
                   (scan-ml-basic-sb (strbuf-push-slice! sb s i (fx+ j q)) s (fx+ j q) n mode))
@@ -1335,11 +1339,15 @@
         (values t (sub s start q) (fx+ q 1))
         (parse-literal-str s i n))))
 
-  ;; Ultra-fast multiline literal string loop when clean-lf? holds (16B u64 SWAR, zero AVX vzeroupper).
+  ;; Ultra-fast multiline literal string loop when clean-lf? holds (16B u64 SWAR + inline 1/3-quote fast path, zero AVX vzeroupper).
   (def- scan-ml-lit-clean-loop ((s str) (start i64) (i i64) (n i64)) -> (values bool str i64)
     (let ((qp (find-1byte-u64 s i n 39)))
       (if (fx< qp 0) (values nil "toml: unterminated multiline literal string" 0)
-        (let ((q (count-run s qp n 39 0)))
+        (let ((q (cond
+                   ((or (fx>= (fx+ qp 1) n) (not (fx= (byte s (fx+ qp 1)) 39))) 1)
+                   ((and (fx<= (fx+ qp 3) n) (fx= (bytes-u16-at s (fx+ qp 1)) 10023)
+                         (or (fx= (fx+ qp 3) n) (not (fx= (byte s (fx+ qp 3)) 39)))) 3)
+                   (t (count-run s (fx+ qp 2) n 39 2)))))
           (cond
             ((fx< q 3) (scan-ml-lit-clean-loop s start (fx+ qp q) n))
             ((fx> q 5) (values nil "toml: too many consecutive quotes in multiline literal string" 0))
