@@ -807,50 +807,24 @@
              (n2 (f64* (shift-n2 data roff mu 0 dim 0.0) (f64* sc sc))))
         (build-shifted-mat! data mu sc (fx+ i 1) n dim o1 (f64-vec-set snorms i n2)))))
 
-  ;; Copies scaled rows data[i] * sc into flat f32-vec out[0..n*dim) and exact norms into snorms[0..n).
+  ;; @opt-hot Scale a query or matrix row with one SIMD-eligible map, retaining f64 for inexact f32 scales.
+  (def- fill-scaled! ((src f32-vec) (off i64) (scale f64) (j i64) (end i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= j end)
+      out
+      (fill-scaled! src off scale (fx+ j 1) end
+        (f32-vec-set out j (f64* scale (f32-vec-ref src (fx+ off j)))))))
+
+  ;; Compute the cosine normalization or L2 scale once per row, outside the contiguous lane loop.
   (def- build-scaled-mat! ((data f32-vec) (dnorms f64-vec) (sc f64) (unit? bool) (i i64) (n i64) (dim i64)
-                           (j i64) (out !f32-vec) (snorms !f64-vec)) -> (pair f32-vec f64-vec)
-    (cond
-      ((fx>= i n) (cons out snorms))
-      ((fx>= j dim)
-       (let ((n2 (if unit? (if (f64> (f64-vec-ref dnorms i) 0.0) 1.0 0.0)
-                   (f64* (f64-vec-ref dnorms i) (f64* sc sc)))))
-         (build-scaled-mat! data dnorms sc unit? (fx+ i 1) n dim 0 out (f64-vec-set snorms i n2))))
-      (t
-       (let* ((sq (f64-vec-ref dnorms i))
-              (w (if unit? (if (f64> sq 0.0) (f64/ 1.0 (f64sqrt sq)) 0.0) sc))
-              (idx (fx+ (fx* i dim) j)))
-         (build-scaled-mat! data dnorms sc unit? i n dim (fx+ j 1)
-           (f32-vec-set out idx (f64* w (f32-vec-ref data idx))) snorms)))))
-
-  ;; 4x-unrolled #505-BCE scaled query writer for lanes [j..dim4).
-  (def- fill-scaled-q4! ((queries f32-vec) (qoff i64) (scale f64) (j i64) (dim4 i64) (qbuf !f32-vec)) -> !f32-vec
-    (if (fx>= j dim4)
-      qbuf
-      (let* ((s0 (fx+ qoff j))
-             (v0 (f64* scale (f32-vec-ref queries s0)))
-             (v1 (f64* scale (f32-vec-ref queries (fx+ s0 1))))
-             (v2 (f64* scale (f32-vec-ref queries (fx+ s0 2))))
-             (v3 (f64* scale (f32-vec-ref queries (fx+ s0 3))))
-             ((q1 !f32-vec) (f32-vec-set qbuf j v0))
-             ((q2 !f32-vec) (f32-vec-set q1 (fx+ j 1) v1))
-             ((q3 !f32-vec) (f32-vec-set q2 (fx+ j 2) v2)))
-        (fill-scaled-q4! queries qoff scale (fx+ j 4) dim4 (f32-vec-set q3 (fx+ j 3) v3)))))
-
-  ;; Scalar tail for fill-scaled-q!.
-  (def- fill-scaled-q1! ((queries f32-vec) (qoff i64) (scale f64) (j i64) (dim i64) (qbuf !f32-vec)) -> !f32-vec
-    (if (fx>= j dim)
-      qbuf
-      (fill-scaled-q1! queries qoff scale (fx+ j 1) dim
-        (f32-vec-set qbuf j (f64* scale (f32-vec-ref queries (fx+ qoff j)))))))
-
-  ;; Fills reusable query vector qbuf[0..dim) with scale * queries[qoff..qoff+dim) in place.
-  (def- fill-scaled-q! ((queries f32-vec) (qoff i64) (scale f64) (j i64) (dim i64) (qbuf !f32-vec)) -> !f32-vec
-    (if (fx>= j dim)
-      qbuf
-      (let* ((dim4 (fx+ j (fxand (fx- dim j) -4)))
-             ((q1 !f32-vec) (fill-scaled-q4! queries qoff scale j dim4 qbuf)))
-        (fill-scaled-q1! queries qoff scale dim4 dim q1))))
+                           (out !f32-vec) (snorms !f64-vec)) -> (pair f32-vec f64-vec)
+    (if (fx>= i n)
+      (cons out snorms)
+      (let* ((sq (f64-vec-ref dnorms i))
+             (w (if unit? (if (f64> sq 0.0) (f64/ 1.0 (f64sqrt sq)) 0.0) sc))
+             (n2 (if unit? (if (f64> sq 0.0) 1.0 0.0) (f64* sq (f64* sc sc))))
+             (off (fx* i dim))
+             ((o1 !f32-vec) (fill-scaled! data 0 w off (fx+ off dim) out)))
+        (build-scaled-mat! data dnorms sc unit? (fx+ i 1) n dim o1 (f64-vec-set snorms i n2)))))
 
   ;; Fills reusable query vector qbuf[0..dim) with -2 * (queries[qoff+j] - mu[j]) * scale in place.
   (def- fill-shifted-q! ((queries f32-vec) (qoff i64) (mu f64-vec) (scale f64) (j i64) (dim i64)
@@ -1158,9 +1132,9 @@
              (qv (if (not ok) (f32-vec-make 0 0.0)
                    (let (((qb !f32-vec) (f32-vec-make d 0.0)))
                      (cond ((and (fx= mc 0) (fx> (f64-vec-len ctr) 0)) (fill-shifted-q! queries qoff ctr sc 0 d qb))
-                           ((fx= mc 0) (fill-scaled-q! queries qoff (f64* -2.0 sc) 0 d qb))
-                           ((fx= mc 1) (fill-scaled-q! queries qoff (f64/ -1.0 (f64sqrt qn2)) 0 d qb))
-                           (t (fill-scaled-q! queries qoff -1.0 0 d qb)))))))
+                           ((fx= mc 0) (fill-scaled! queries qoff (f64* -2.0 sc) 0 d qb))
+                           ((fx= mc 1) (fill-scaled! queries qoff (f64/ -1.0 (f64sqrt qn2)) 0 d qb))
+                           (t (fill-scaled! queries qoff -1.0 0 d qb)))))))
         (prep-qtile ctx queries lo (fx+ q 1) m qp-flat (vec-set qvs q qv)
           (f64-vec-set qeff q (if ok eff (if (and (fx= mc 1) (not (f64> qn2 0.0))) -1.0 -2.0)))
           (f64-vec-set qns q qn2)
@@ -1221,7 +1195,7 @@
         (let (((s2 !f64-vec) (add-norms-ids-off! s1 (projchunk-dnorms ch) sv lo 0 ns)))
           (f64-beam-merge s2 0 sv 1 ns boff eu)))))
 
-  ;; Strictly self-tail-recursive transposed-AXPY orthonormal-subspace scan over all ProjChunks (zero copy, O(1) stack).
+  ;; @opt-hot Scan transposed projection chunks in constant stack space, reusing the survivor buffer.
   (def- scan-proj-chunks! ((s !f64-vec) (acc !f32-vec) (surv !i32-vec) (ctx ExactCtx)
                            (qvs (vec f32-vec)) (qp-flat f64-vec) (qeff f64-vec) (qpad f64-vec)
                            (ci i64) (nc i64) (tboff i64) (b0 i64) (bstr i64)
@@ -1248,10 +1222,11 @@
            (let* ((swin (_cu/imin cnt 512))
                   (mn (min-f32 a2 0 swin 1.0e308))
                   (sth (f64+ mn (f64* 0.5 pad)))
-                  ((svf !i32-vec) (if (h/ann-finite? sth)
-                                    (filter-partial-1-f32! a2 (i32-vec-set surv 0 0) lo 0 swin sth)
-                                    (i32-vec-set surv 0 0)))
+                  ((empty !i32-vec) (i32-vec-set surv 0 0))
+                  ((svf !i32-vec) (if (h/ann-finite? sth) (filter-partial-1-f32! a2 empty lo 0 swin sth) empty))
                   (nsf (i32-vec-ref svf 0))
+                  ;; Reset before the dot batch borrows seed IDs in slots 1..rn, leaving slot 0 ready for the full filter.
+                  ((seeds !i32-vec) (if (fx= nsf 0) svf (i32-vec-set svf 0 0)))
                   (fast-ok (and (fx>= nsf kcand) (fx<= nsf (_cu/imax 48 (fxshl kcand 2)))))
                   ((sb1 !f64-vec)
                    (if fast-ok s
@@ -1260,7 +1235,7 @@
                             ((sb0 !f64-vec) (copy-f32-to-f64! a2 sr 0 swin)))
                        (f64-beam-merge sb0 0 ei lo swin tboff eu))))
                   (rn (if fast-ok nsf (f64->int (f64-vec-ref sb1 (fx+ tboff 3)))))
-                  ((sv0 !i32-vec) (if fast-ok svf (extract-beam-ids! sb1 tboff 0 rn svf)))
+                  ((sv0 !i32-vec) (if fast-ok seeds (extract-beam-ids! sb1 tboff 0 rn seeds)))
                   ((sb2 !f64-vec) (f32-vec-dot-batch qv (exactctx-scan-data ctx) d d sv0 1 rn sb1))
                   ((sb3 !f64-vec) (add-norms-ids-off! sb2 (projchunk-dnorms ch) sv0 lo 0 rn))
                   ((s0 !f64-vec) (f64-beam-merge sb3 0 sv0 1 rn boff eu))
@@ -1274,7 +1249,7 @@
                       ((s3 !f64-vec) (f64-beam-merge s2 0 ei lo cnt boff eu)))
                  (scan-proj-chunks! s3 a2 sv0 ctx qvs qp-flat qeff qpad ci nc tboff b0 bstr (fx+ q 1) m ei eu))
                (let* (((a3 !f32-vec) (mask-seed-ids! a2 sv0 lo 0 rn))
-                      ((sv1 !i32-vec) (filter-partial-1-f32! a3 (i32-vec-set sv0 0 0) lo 0 cnt thresh))
+                      ((sv1 !i32-vec) (filter-partial-1-f32! a3 sv0 lo 0 cnt thresh))
                       (ns (i32-vec-ref sv1 0)))
                  (if (fx<= ns 0)
                    (scan-proj-chunks! s0 a3 sv1 ctx qvs qp-flat qeff qpad ci nc tboff b0 bstr (fx+ q 1) m ei eu)
@@ -1743,7 +1718,7 @@
             (run-exact-f64 1 data queries n nq d ki nt))
            (t
             (let* ((dn (car (fill-norms-f64! data 0 n d 0.0 (f64-vec-make n 0.0))))
-                   (um (build-scaled-mat! data dn 1.0 t 0 n d 0
+                   (um (build-scaled-mat! data dn 1.0 t 0 n d
                          (f32-vec-make (fx* n d) 0.0) (f64-vec-make n 0.0)))
                    (sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
                    (ctx (make-exactctx 1 n d d b ki kcand 0 data dn empty-c (car um) (cdr um)
@@ -1797,7 +1772,7 @@
       (if (or (not (h/ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* (cdr dn) s2) 1.0e30)
               (not (h/ann-fits-mul? n d max-l)))
         (run-exact-f64 0 data queries n nq d ki nt)
-        (let* ((sm (build-scaled-mat! data (car dn) sc nil 0 n d 0
+        (let* ((sm (build-scaled-mat! data (car dn) sc nil 0 n d
                      (f32-vec-make (fx* n d) 0.0) (f64-vec-make zlanes 0.0)))
                (sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
                (ctx (make-exactctx 0 n d d b ki kcand 0 data (car dn) empty-c (car sm) (cdr sm)
