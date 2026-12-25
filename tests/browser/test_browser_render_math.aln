@@ -8,8 +8,10 @@
 (import browser.paint_fx :as fx)
 (import browser.paint_band :as pb)
 (import browser.web_v15 :as w15)
+(import browser.web_v13 :as w13)
 (import browser.web_v17 :as w17)
 (import browser.web_v18 :as w18)
+(import browser.sec_url :as su)
 (import browser.render_rich :as rr)
 (import browser.web_paint_v11 :as wp11)
 (import browser.web_style :as ws)
@@ -18,6 +20,7 @@
 (import browser.paint :as pt)
 (import browser.layout :as lay)
 (import browser.limits :as lim)
+(import html5 :as h5)
 (import raster_scan :as rs)
 (import result :as res)
 
@@ -694,6 +697,332 @@
   (let ((e (rm/pe-pack q16 dim ops pos)))
     (and (fx>= e 0) (fx= (rm/pe-q16 e) q16) (fx= (rm/pe-dim e) dim) (fx= (rm/pe-ops e) ops) (fx= (rm/pe-pos e) pos))))
 
+;; --- Section 5 differential tests (all 14 new kernels vs shipped web_v13, paint_fx, and sec_url) ---
+
+;; True when `ctr-pack`, `ctr-own`, `ctr-val`, and `ctr-set` roundtrip `(own, v) -> nv` without borrow.
+(def ctr-word-ok? ((own i64) (v i64) (nv i64)) -> bool
+  (let* ((w0 (rm/ctr-pack own v))
+         (w1 (rm/ctr-set w0 (rm/ctr-val w0) nv)))
+    (and (fx= (rm/ctr-own w0) own) (fx= (rm/ctr-val w0) v)
+         (fx= w1 (rm/ctr-pack own nv))
+         (fx= (rm/ctr-own w1) own) (fx= (rm/ctr-val w1) nv))))
+
+;; Count `ctr-pack`/`ctr-own`/`ctr-val`/`ctr-set` mismatches across `n` random `(own, v, nv)` triples.
+(def ctr-word-rand-diff ((n i64) (s i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2))
+           (own (fx- (fxand (fxshr s1 8) 134217727) 1))
+           (v (pick s2 2147483647)) (nv (pick s3 2147483647)))
+      (ctr-word-rand-diff (fx- n 1) s3 (if (ctr-word-ok? own v nv) bad (fx+ bad 1))))))
+
+;; Find the first element node id in `els` whose `id` attribute equals `want`, or `-1`.
+(def find-id-go ((hdoc h5/HtmlDoc) (els (list i64)) (want str)) -> i64
+  (if (null els) -1
+    (let* ((nid (car els))
+           (hit (match (h5/html-attr hdoc nid "id")
+                  ((res/Some v) (equal v want))
+                  ((res/None) nil))))
+      (if hit nid (find-id-go hdoc (cdr els) want)))))
+
+;; Look up the precomputed `::before` counter string of element `id` in `hdoc`.
+(def before-by-id ((hdoc h5/HtmlDoc) (m (map i64 str)) (id str)) -> str
+  (let ((nid (find-id-go hdoc (h5/html-elements hdoc) id)))
+    (if (fx< nid 0) "" (get-or m (fxshl nid 1) ""))))
+
+;; A sibling's reset replaces the scope of the same owner; `counters()` shows whether shipped code nested it instead.
+(def ctr-owner-parity-ok? () -> bool
+  (let* ((css ".a{counter-reset:c 1}.b{counter-reset:c 2}.b::before{content:counters(c,'.')}")
+         (w (rm/ctr-pack 10 1)) (want (if (fx= (rm/ctr-own w) 10) "2" "1.2")))
+    (match (h5/html-parse "<div><p class=a></p><p id=q class=b></p></div>")
+      ((res/Err _) nil)
+      ((res/Ok hdoc)
+       (equal want (before-by-id hdoc (w13/v13-precompute-counters (w13/v13-collect-pseudo-rules css "before")
+                                        (w13/v13-collect-pseudo-rules css "after") hdoc) "q"))))))
+
+;; Differential parity for `ctr-pack`, `ctr-own`, `ctr-val`, `ctr-set` against live `web_v13/v13-precompute-counters`.
+(def web-v13-ctr-parity-ok? () -> bool
+  (let* ((css (cat "#r{counter-reset:c -1}"
+                   "#s{counter-set:c 42}"
+                   "#n{counter-reset:c -2147483648}"
+                   "#m{counter-reset:c 2147483647}"
+                   "#o{counter-increment:c 5}"
+                   "#d{counter-increment:c -1}"
+                   "#p{counter-increment:c 1}"
+                   ".k::before{content:counter(c)}"))
+         (html (cat "<div id=r class=k>"
+                    "<span id=s class=k></span>"
+                    "<section><div id=n class=k><span id=d class=k></span></div>"
+                    "<div id=m class=k><span id=p class=k></span></div></section>"
+                    "<span id=o class=k></span></div>"))
+         ;; Mirror reference trace using `rm/ctr-pack`, `rm/ctr-own`, `rm/ctr-val`, and `rm/ctr-set`:
+         (w-r (rm/ctr-pack 10 -1))
+         (w-s (rm/ctr-set w-r (rm/ctr-val w-r) 42))
+         (w-n (rm/ctr-pack 20 -2147483648))
+         (w-m (rm/ctr-pack 30 2147483647))
+         (w-o (rm/ctr-set w-s (rm/ctr-val w-s) (fx+ (rm/ctr-val w-s) 5)))
+         (doc-ok
+           (match (h5/html-parse html)
+             ((res/Err _) nil)
+             ((res/Ok hdoc)
+              (let* ((br (w13/v13-collect-pseudo-rules css "before"))
+                     (ar (w13/v13-collect-pseudo-rules css "after"))
+                     (m (w13/v13-precompute-counters br ar hdoc)))
+                (and (equal (before-by-id hdoc m "r") (str (rm/ctr-val w-r)))
+                     (equal (before-by-id hdoc m "s") (str (rm/ctr-val w-s)))
+                     (equal (before-by-id hdoc m "n") (str (rm/ctr-val w-n)))
+                     (equal (before-by-id hdoc m "d") (str (rm/ctr-val w-n)))
+                     (equal (before-by-id hdoc m "m") (str (rm/ctr-val w-m)))
+                     (equal (before-by-id hdoc m "p") (str (rm/ctr-val w-m)))
+                     (equal (before-by-id hdoc m "o") (str (rm/ctr-val w-o)))))))))
+    (and doc-ok (ctr-owner-parity-ok?)
+         (ctr-word-ok? -1 -2147483648 2147483647)
+         (ctr-word-ok? 0 -1 0)
+         (ctr-word-ok? 0 2147483647 -2147483648)
+         (ctr-word-ok? 134217727 -1 2147483647)
+         (fx= (rm/ctr-own w-s) 10)
+         (fx= (rm/ctr-own w-o) 10)
+         (fx= (ctr-word-rand-diff 10000 31415 0) 0))))
+
+;; Count `aux-step`/`aux-cnt`/`aux-full?`/`vars-full?` mismatches across `n` random `(vars, aux, cnt)` states.
+(def rule-cap-rand-diff ((n i64) (s i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2))
+           (vars (fxmod (fxshr s1 8) 257)) (aux (fxmod (fxshr s2 8) 65)) (cnt (fxmod (fxshr s3 8) 65535))
+           (cc (fx+ (fx* vars 8388608) (fx+ (fx* aux 65536) cnt)))
+           (ok (and (fx= (rm/aux-cnt cc) cnt)
+                    (eq (rm/aux-full? cc) (fx= aux 64))
+                    (eq (rm/vars-full? cc) (fx= vars 256))
+                    (fx= (rm/aux-step 0 cc) cc)
+                    (fx= (rm/aux-step 1 cc) (fx+ cc 1))
+                    (fx= (rm/aux-step 2 cc) (fx+ cc 1))
+                    (fx= (rm/aux-cnt (rm/aux-step 1 cc)) (fx+ cnt 1))
+                    (fx= (rm/aux-cnt (rm/aux-step 65536 cc)) cnt)
+                    (fx= (rm/aux-cnt (rm/aux-step 8388608 cc)) cnt)
+                    (or (fx= aux 64) (eq (rm/aux-full? (rm/aux-step 65536 cc)) (fx= aux 63)))
+                    (or (fx= vars 256) (eq (rm/vars-full? (rm/aux-step 8388608 cc)) (fx= vars 255))))))
+      (rule-cap-rand-diff (fx- n 1) s3 (if ok bad (fx+ bad 1))))))
+
+;; Build `n` CSS rules with prefix `pfx` and body `body` into `sb`.
+(def mk-css-rules ((sb !strbuf) (i i64) (n i64) (pfx str) (body str)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb pfx))
+           ((s2 !strbuf) (strbuf-push-str! s1 (str i)))
+           ((s3 !strbuf) (strbuf-push-str! s2 body)))
+      (mk-css-rules s3 (fx+ i 1) n pfx body))))
+
+;; Mirror simulation of `web_v13/rules-collect-go` using `rm/aux-step`, `rm/aux-cnt`, `rm/aux-full?`, `rm/vars-full?`.
+(def sim-rule-caps ((p-rem i64) (a-rem i64) (v-rem i64) (cc i64) (p-got i64) (a-got i64) (v-got i64)) -> (vec i64)
+  (cond
+    ((fx> p-rem 0)
+     (let ((k (if (fx< (rm/aux-cnt cc) 64) (if (fx= (fxand p-rem 1) 0) 2 1) 0)))
+       (sim-rule-caps (fx- p-rem 1) a-rem v-rem (rm/aux-step k cc) (if (fx> k 0) (fx+ p-got 1) p-got) a-got v-got)))
+    ((fx> a-rem 0)
+     (let ((k (if (rm/aux-full? cc) 0 65536)))
+       (sim-rule-caps 0 (fx- a-rem 1) v-rem (rm/aux-step k cc) p-got (if (fx> k 0) (fx+ a-got 1) a-got) v-got)))
+    ((fx> v-rem 0)
+     (let ((k (if (rm/vars-full? cc) 0 8388608)))
+       (sim-rule-caps 0 0 (fx- v-rem 1) (rm/aux-step k cc) p-got a-got (if (fx> k 0) (fx+ v-got 1) v-got))))
+    (t (vec p-got a-got v-got cc))))
+
+;; Count collected `(pseudo, aux-non-var, aux-var-only)` rules returned by `w13/v13-collect-pseudo-rules`.
+(def count-v13-rules ((rs (list (pair str str))) (p i64) (a i64) (v i64)) -> (vec i64)
+  (if (null rs) (vec p a v)
+    (let* ((kv (car rs)) (k (car kv)) (val (cdr kv)))
+      (cond
+        ((and (fx> (len k) 0) (fx= (byte k 0) 2))
+         (if (or (fx>= (string-find val "counter-reset" 0) 0) (fx>= (string-find val "display" 0) 0))
+           (count-v13-rules (cdr rs) p (fx+ a 1) v)
+           (count-v13-rules (cdr rs) p a (fx+ v 1))))
+        (t (count-v13-rules (cdr rs) (fx+ p 1) a v))))))
+
+;; Differential parity for `aux-step`, `aux-cnt`, `aux-full?`, `vars-full?` against live `web_v13/v13-collect-pseudo-rules`.
+(def web-v13-rule-caps-parity-ok? () -> bool
+  (let* ((p-css (mk-css-rules (strbuf-new 2048) 0 70 ".p" "::before{content:'x'}"))
+         (a-css (mk-css-rules (strbuf-new 2048) 0 70 ".a" "{counter-reset:c}"))
+         (v-css (mk-css-rules (strbuf-new 4096) 0 265 ".v" "{--x:1}"))
+         (css (cat ".dv{display:var(--d)}" p-css a-css v-css))
+         (got (count-v13-rules (w13/v13-collect-pseudo-rules css "before") 0 0 0))
+         (exp (sim-rule-caps 70 71 265 0 0 0 0))
+         ;; Also test under-cap stylesheet (10 pseudo, 1 `.dv` + 12 counter aux, 20 var-only aux)
+         (css2 (cat ".dv{display:var(--d)}"
+                    (mk-css-rules (strbuf-new 512) 0 10 ".p" "::before{content:'x'}")
+                    (mk-css-rules (strbuf-new 512) 0 12 ".a" "{counter-reset:c}")
+                    (mk-css-rules (strbuf-new 512) 0 20 ".v" "{--x:1}")))
+         (got2 (count-v13-rules (w13/v13-collect-pseudo-rules css2 "before") 0 0 0))
+         (exp2 (sim-rule-caps 10 13 20 0 0 0 0)))
+    (and (fx= (at got 0) (at exp 0)) (fx= (at got 0) 64)
+         (fx= (at (count-v13-rules (w13/v13-collect-pseudo-rules
+                    (mk-css-rules (strbuf-new 2048) 0 70 ".p" "::before{content:'x' !important}") "before") 0 0 0) 0) 64)
+         (fx= (at got 1) (at exp 1)) (fx= (at got 1) 64)
+         (fx= (at got 2) (at exp 2)) (fx= (at got 2) 256)
+         (rm/aux-full? (at exp 3)) (rm/vars-full? (at exp 3))
+         (fx= (at got2 0) (at exp2 0)) (fx= (at got2 0) 10)
+         (fx= (at got2 1) (at exp2 1)) (fx= (at got2 1) 13)
+         (fx= (at got2 2) (at exp2 2)) (fx= (at got2 2) 20)
+         (not (rm/aux-full? (at exp2 3))) (not (rm/vars-full? (at exp2 3)))
+         (fx= (rule-cap-rand-diff 5000 27182 0) 0))))
+
+;; Check that every scanline `y in [0, h)` in `buf` has center pixel `(10, y)` painted iff `y` lies in `[y0+t0, y0+t1)`.
+(def cap-rows-ok? ((buf &u8-vec) (w i64) (y i64) (h i64) (y0 i64) (t0 i64) (t1 i64)) -> bool
+  (if (fx>= y h) t
+    (let* ((want (if (and (fx< t0 t1) (fx>= y (fx+ y0 t0)) (fx< y (fx+ y0 t1))) 17 0))
+           (got (u8-vec-ref buf (fxshl (fx+ (fx* y w) 10) 2))))
+      (if (fx= got want) (cap-rows-ok? buf w (fx+ y 1) h y0 t0 t1) nil))))
+
+;; Differential check of one `fill-rrect-caps-fast!` case against `rm/cap-off`.
+(def cap-case-ok? ((rad i64) (y0 i64) (cy0 i64) (cy1 i64) (lo i64)) -> bool
+  (let* ((w 20) (h 20) (rrv (fx/build-rrect-spans w rad (pk-rgba 17 34 51 255)))
+         (buf (fx/fill-rrect-caps-fast! (u8-vec-make (fx* (fx* w h) 4) 0) w cy0 cy1 rrv 0 y0 (fx+ y0 40) rad lo))
+         (c0 (rm/clamp-px cy0 0 h)) (c1 (rm/clamp-px cy1 c0 h))
+         (t0 (rm/cap-off c0 y0 lo rad)) (t1 (rm/cap-off c1 y0 0 rad)))
+    (cap-rows-ok? buf w 0 h y0 t0 t1)))
+
+;; Count `rm/cap-off` spec mismatches across `n` random `(y, y0, lo, rad)` quadruples.
+(def cap-off-rand-diff ((n i64) (s i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3))
+           (y (pick-wide s1 s2 1000000000000)) (y0 (pick-wide s3 s4 1000000000000))
+           (rad (fxand (fxshr s1 4) 255))
+           (lo (if (fx= rad 0) 0 (fxmod (fxshr s2 4) (fx+ rad 1))))
+           (got (rm/cap-off y y0 lo rad))
+           (exp (cond ((fx<= y y0) lo) ((fx< (fx- y y0) lo) lo) ((fx> (fx- y y0) rad) rad) (t (fx- y y0)))))
+      (cap-off-rand-diff (fx- n 1) s4 (if (fx= got exp) bad (fx+ bad 1))))))
+
+;; Differential parity for `cap-off` against live `paint_fx/fill-rrect-caps-fast!` and `fill-rrect-buf!`.
+(def paint-fx-cap-off-parity-ok? () -> bool
+  (let* ((wrap-buf (fx/fill-rrect-buf! (u8-vec-make 320 0) 20 4 (rs/clip-rect 0 0 20 4) (vec)
+                     0 -1152921504606846976 20 100 6 (pk-rgba 17 34 51 255))))
+    (and (cap-case-ok? 6 2 0 20 0)
+         (cap-case-ok? 6 2 4 20 0)
+         (cap-case-ok? 6 2 0 5 0)
+         (cap-case-ok? 6 2 4 7 0)
+         (cap-case-ok? 6 2 0 20 3)
+         (cap-case-ok? 6 2 3 7 4)
+         (cap-case-ok? 6 2 10 20 0)
+         (cap-case-ok? 6 10 0 10 0)
+         (cap-case-ok? 4 -2 0 20 0)
+         (cap-case-ok? 8 0 1 6 2)
+         ;; 61-bit wrap witnesses: distance `y - y0 >= 2^60` wraps negative and means `rad` (no top cap painted at y=0).
+         (fx= (rm/cap-off 1152921504606846975 -1 0 5) 5)
+         (fx= (rm/cap-off 0 -1152921504606846976 0 6) 6)
+         (fx= (rm/cap-off 4 -1152921504606846976 0 6) 6)
+         (fx= (u8-vec-ref wrap-buf 0) 17)
+         (fx= (u8-vec-ref wrap-buf 76) 17)
+         (fx= (cap-off-rand-diff 10000 54321 0) 0))))
+
+;; True when `rm/mul-div-u8`, `rm/mul-div-go`, and shipped `fx/lerp-u8` (`m=0`) agree on rising & falling ramps.
+(def mul-div-case-ok? ((dc i64) (num i64) (den i64)) -> bool
+  (let* ((u8 (rm/mul-div-u8 dc num den))
+         (go (rm/mul-div-go dc num den 7 0 0))
+         (ship-up (fx/lerp-u8 0 dc num den 0))
+         (ship-dn (fx/lerp-u8 dc 0 (fx- den num) den 0)))
+    (and (fx= u8 go) (fx= u8 ship-up) (fx= u8 ship-dn) (fx>= u8 0) (fx<= u8 dc))))
+
+;; Count `mul-div-u8`/`mul-div-go` vs `fx/lerp-u8` mismatches over `n` random triples across fast, signed-slow, and unsigned-61-bit domains.
+(def mul-div-rand-diff ((n i64) (s i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3))
+           (dc (fxand (fxshr s1 8) 255))
+           (mode (fxand (fxshr s1 16) 3))
+           ;; mode 0: fast path (den <= 2^52-1); mode 1: signed slow path (den in [2^52, 2^60-1]);
+           ;; mode 2/3: unsigned wrapped 61-bit path (den < 0, representing [2^60, 2^61-1])
+           (den (cond ((fx= mode 0) (fx+ 1 (fxand (fxshr s2 8) 1073741823)))
+                      ((fx= mode 1) (fx+ 4503599627370496 (fxand (fxshl (fxshr s2 8) 12) 1148417904979476479)))
+                      (t (fx+ -1152921504606846976 (fxand (fxshl (fxshr s2 8) 12) 1152921504606846975)))))
+           (u3 (fxand (fxshl (fxshr s3 8) 12) 1152921504606846975))
+           (num (cond ((fx= mode 0) (fxmod (fxshr s3 8) (fx+ den 1)))
+                      ((fx= mode 1) (let ((lo 4503599627370496)) (fx+ lo (fxmod u3 (fx+ (fx- den lo) 1)))))
+                      ((fx= mode 2) u3)
+                      (t (let ((d0 (fx- den -1152921504606846976)))
+                           (if (fx<= d0 0) -1152921504606846976 (fx+ -1152921504606846976 (fxmod u3 d0)))))))
+           (ok (mul-div-case-ok? dc num den)))
+      (mul-div-rand-diff (fx- n 1) s4 (if ok bad (fx+ bad 1))))))
+
+;; Differential parity for `mul-div-go` and `mul-div-u8` against live `paint_fx/lerp-u8` (`m=0`).
+(def paint-fx-mul-div-parity-ok? () -> bool
+  (and (mul-div-case-ok? 0 0 1)
+       (mul-div-case-ok? 255 0 1)
+       (mul-div-case-ok? 255 1 1)
+       (mul-div-case-ok? 255 4503599627370495 4503599627370495)
+       (mul-div-case-ok? 255 4503599627370496 4503599627370496)
+       (mul-div-case-ok? 255 4503599627370496 9007199254740992)
+       (mul-div-case-ok? 255 576460752303423488 576460752303423488)
+       (mul-div-case-ok? 255 576460752303423488 1152921504606846975)
+       (mul-div-case-ok? 255 1152921504606846975 1152921504606846975)
+       ;; Unsigned wrapped 61-bit extents (`den < 0`, e.g., `-1` = 2^61-1, `-2^60` = 2^60)
+       (mul-div-case-ok? 255 -1 -1)
+       (mul-div-case-ok? 255 -2 -1)
+       (mul-div-case-ok? 255 0 -1)
+       (mul-div-case-ok? 255 -1152921504606846976 -1)
+       (mul-div-case-ok? 255 -1152921504606846976 -1152921504606846976)
+       (mul-div-case-ok? 173 576460752303423488 -1152921504606846976)
+       (fx= (rm/mul-div-u8 255 -1 -1) 255)
+       (fx= (rm/mul-div-u8 255 -2 -1) 254)
+       (fx= (rm/mul-div-u8 255 0 -1) 0)
+       (fx= (rm/mul-div-u8 255 -1152921504606846976 -1) 127)
+       (fx= (rm/mul-div-go 255 1 1 -1 123 0) 123)
+       (fx= (mul-div-rand-diff 10000 98765 0) 0)))
+
+;; Format IPv4 octets `(a, b, c, d)` into canonical dotted decimal `"a.b.c.d"`.
+(def fmt-ipv4 ((a i64) (b i64) (c i64) (d i64)) -> str
+  (cat (str a) (cat "." (cat (str b) (cat "." (cat (str c) (cat "." (str d))))))))
+
+;; True when `rm/v4-push`, `rm/v4-done`, and `rm/ipv4-private?` match `su/sec-ip-blocked?` and `want` on `(a, b, c, d)`.
+(def ipv4-case-ok? ((a i64) (b i64) (c i64) (d i64) (want bool)) -> bool
+  (let* ((acc (rm/v4-push (rm/v4-push (rm/v4-push (rm/v4-push 1 a) b) c) d))
+         (v (rm/v4-done acc))
+         (exp-v (fx+ (fxshl a 24) (fx+ (fxshl b 16) (fx+ (fxshl c 8) d))))
+         (s (fmt-ipv4 a b c d)))
+    (and (fx= v exp-v) (eq (rm/ipv4-private? v) want) (eq (su/sec-ip-blocked? s) want))))
+
+;; Count `v4-push`/`v4-done`/`ipv4-private?` vs `su/sec-ip-blocked?` mismatches across `n` random IPv4 addresses.
+(def ipv4-rand-diff ((n i64) (s i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let* ((s1 (lcg s)) (s2 (lcg s1))
+           (a (fxand (fxshr s1 8) 255)) (b (fxand (fxshr s1 16) 255))
+           (c (fxand (fxshr s2 8) 255)) (d (fxand (fxshr s2 16) 255))
+           (v (rm/v4-done (rm/v4-push (rm/v4-push (rm/v4-push (rm/v4-push 1 a) b) c) d)))
+           (exp-v (fx+ (fxshl a 24) (fx+ (fxshl b 16) (fx+ (fxshl c 8) d))))
+           (ok (and (fx= v exp-v) (eq (rm/ipv4-private? v) (su/sec-ip-blocked? (fmt-ipv4 a b c d))))))
+      (ipv4-rand-diff (fx- n 1) s2 (if ok bad (fx+ bad 1))))))
+
+;; True when `su/sec-url-parse` succeeds under default policy for `u`.
+(def url-ok? ((u str)) -> bool
+  (match (su/sec-url-parse u (su/url-default-policy))
+    ((res/Ok _) t)
+    ((res/Err _) nil)))
+
+;; Differential parity for `ipv4-private?`, `v4-push`, and `v4-done` against live `sec_url/sec-ip-blocked?` and `sec-url-parse`.
+(def sec-url-ipv4-parity-ok? () -> bool
+  (let* ((p1 (rm/v4-push 1 8)) (p2 (rm/v4-push p1 8)) (p3 (rm/v4-push p2 8))
+         (p4 (rm/v4-push p3 8)) (p5 (rm/v4-push p4 8)))
+    (and
+      ;; All 15 blocked CIDR ranges at every inner and outer boundary
+      (ipv4-case-ok? 0 0 0 0 t) (ipv4-case-ok? 0 255 255 255 t) (ipv4-case-ok? 1 0 0 0 nil)
+      (ipv4-case-ok? 9 255 255 255 nil) (ipv4-case-ok? 10 0 0 0 t) (ipv4-case-ok? 10 255 255 255 t) (ipv4-case-ok? 11 0 0 0 nil)
+      (ipv4-case-ok? 100 63 255 255 nil) (ipv4-case-ok? 100 64 0 0 t) (ipv4-case-ok? 100 127 255 255 t) (ipv4-case-ok? 100 128 0 0 nil)
+      (ipv4-case-ok? 126 255 255 255 nil) (ipv4-case-ok? 127 0 0 0 t) (ipv4-case-ok? 127 255 255 255 t) (ipv4-case-ok? 128 0 0 0 nil)
+      (ipv4-case-ok? 168 63 129 15 nil) (ipv4-case-ok? 168 63 129 16 t) (ipv4-case-ok? 168 63 129 17 nil)
+      (ipv4-case-ok? 169 253 255 255 nil) (ipv4-case-ok? 169 254 0 0 t) (ipv4-case-ok? 169 254 169 254 t) (ipv4-case-ok? 169 254 255 255 t) (ipv4-case-ok? 169 255 0 0 nil)
+      (ipv4-case-ok? 172 15 255 255 nil) (ipv4-case-ok? 172 16 0 0 t) (ipv4-case-ok? 172 31 255 255 t) (ipv4-case-ok? 172 32 0 0 nil)
+      (ipv4-case-ok? 191 255 255 255 nil) (ipv4-case-ok? 192 0 0 0 t) (ipv4-case-ok? 192 0 0 255 t) (ipv4-case-ok? 192 0 1 0 nil)
+      (ipv4-case-ok? 192 0 2 0 t) (ipv4-case-ok? 192 0 2 255 t) (ipv4-case-ok? 192 0 3 0 nil)
+      (ipv4-case-ok? 192 88 98 255 nil) (ipv4-case-ok? 192 88 99 0 t) (ipv4-case-ok? 192 88 99 255 t) (ipv4-case-ok? 192 88 100 0 nil)
+      (ipv4-case-ok? 192 167 255 255 nil) (ipv4-case-ok? 192 168 0 0 t) (ipv4-case-ok? 192 168 255 255 t) (ipv4-case-ok? 192 169 0 0 nil)
+      (ipv4-case-ok? 198 17 255 255 nil) (ipv4-case-ok? 198 18 0 0 t) (ipv4-case-ok? 198 19 255 255 t) (ipv4-case-ok? 198 20 0 0 nil)
+      (ipv4-case-ok? 198 51 99 255 nil) (ipv4-case-ok? 198 51 100 0 t) (ipv4-case-ok? 198 51 100 255 t) (ipv4-case-ok? 198 51 101 0 nil)
+      (ipv4-case-ok? 203 0 112 255 nil) (ipv4-case-ok? 203 0 113 0 t) (ipv4-case-ok? 203 0 113 255 t) (ipv4-case-ok? 203 0 114 0 nil)
+      (ipv4-case-ok? 223 255 255 255 nil) (ipv4-case-ok? 224 0 0 0 t) (ipv4-case-ok? 255 255 255 255 t)
+      ;; Octet-count boundaries (1, 2, 3, and 5 octets refused; 4 octets accepted)
+      (fx= (rm/v4-done p1) -1) (fx= (rm/v4-done p2) -1) (fx= (rm/v4-done p3) -1)
+      (fx<= p3 4294967295) (fx> p4 4294967295)
+      (fx= (rm/v4-done p4) 134744072) (fx= (rm/v4-done p5) -1)
+      (su/sec-ip-blocked? "8") (su/sec-ip-blocked? "8.8") (su/sec-ip-blocked? "8.8.8")
+      (not (su/sec-ip-blocked? "8.8.8.8")) (su/sec-ip-blocked? "8.8.8.8.8")
+      (url-ok? "https://8.8.8.8/") (not (url-ok? "https://169.254.169.254/"))
+      (not (url-ok? "https://8.8.8/")) (not (url-ok? "https://8.8.8.8.8/"))
+      (fx= (ipv4-rand-diff 5000 13579 0) 0))))
+
 ;; Run every differential check and print the PASS line.
 (def main () -> i64 !io
   (let* ((p0 (check (and (pn17-ok? 1000000000 99999 t t 1023) (pn17-ok? 536870912 0 nil nil 1) (pn17-ok? 0 131071 t nil 1)) "pn17-pack-roundtrip" 0))
@@ -716,7 +1045,12 @@
          (p17 (check (paint-fx-px-floor-ok?) "paint-fx-px-floor-production-parity" p16))
          (p18 (check (web-v15f-clip-box-ok?) "web-v15f-clip-box-production-parity" p17))
          (p19 (check (whole-px-ok?) "web-v17-whole-px-shortcut-parity" p18))
-         (p20 (check (fx= (unitless-diff "" 6) 0) "web-v17-unitless-zero-shortcut" p19)))
-    (if (fx< p20 0)
+         (p20 (check (fx= (unitless-diff "" 6) 0) "web-v17-unitless-zero-shortcut" p19))
+         (p21 (check (web-v13-ctr-parity-ok?) "web-v13-ctr-words-production-parity" p20))
+         (p22 (check (web-v13-rule-caps-parity-ok?) "web-v13-rule-caps-production-parity" p21))
+         (p23 (check (paint-fx-cap-off-parity-ok?) "paint-fx-cap-off-production-parity" p22))
+         (p24 (check (paint-fx-mul-div-parity-ok?) "paint-fx-mul-div-production-parity" p23))
+         (p25 (check (sec-url-ipv4-parity-ok?) "sec-url-ipv4-v4-production-parity" p24)))
+    (if (fx< p25 0)
       (error "FAIL: test_browser_render_math failed")
-      (progn (print (cat "[PASS] test_browser_render_math: " (str p20) "/21 checks PASSED\nALL_TESTS_PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_render_math: " (str p25) "/26 checks PASSED\nALL_TESTS_PASSED\n")) 0))))

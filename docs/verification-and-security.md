@@ -273,29 +273,44 @@ that they are the inputs of the refutation.
 
 #### What the Browser Rendering Proofs Cover
 
-[`lib/browser/render_math.aln`](../lib/browser/render_math.aln) is a proof mirror: 42 small functions written so that
+[`lib/browser/render_math.aln`](../lib/browser/render_math.aln) is a proof mirror: 56 small functions written so that
 `alien-lean` can extract them. No build ships it. The theorems in `BrowserRenderMath.lean` are about the mirror. They say
 something about the browser only as far as these checks tie the two together:
 
-- **Whole-function mirrors (21):** The shipped definition must equal the mirror's, helper by helper. They are `q4c`,
+- **Whole-function mirrors (25):** The shipped definition must equal the mirror's, helper by helper. They are `q4c`,
   `q4-end`, `clamp-px`, `pos0`, `imin`, `imax`, `pct`, `adj-box`, `add-box`, `clamp-b`, `pk-pn`, `pk-pe`, `pe-pos`,
-  `pe-ops`, `pe-dim`, `pe-q16`, `pat-range-base`, `div255`, `v15-blend-channel`, `lerp-chan` and `lerp-ch`.
-- **Partial mirrors (21):** The mirror repeats one expression of a larger shipped function, or a loop in another form.
+  `pe-ops`, `pe-dim`, `pe-q16`, `pat-range-base`, `div255`, `v15-blend-channel`, `lerp-chan`, `lerp-ch`,
+  `rules-collect-go-arg`, `cap-off`, `mul-div-u8` and `ipv4-private?`.
+- **Partial mirrors (31):** The mirror repeats one expression of a larger shipped function, or a loop in another form.
   They cover the fields of a packed number, the digit steps of the number scanner, the width clamp on unpacked style
   fields, span clipping, pixel offsets, the store guard and end of the fill loop, the admission guard and row range of a
-  card band, clamped division by 255 and the gradient weight. The shipped function is pinned as text, and a person
-  compared it with the mirror.
-- **Producers and consumers:** Every library definition that those shipped functions reach is pinned by
+  card band, clamped division by 255, the gradient weight, counter scope words, rule caps, 61-bit gradient ramp long
+  division, and IPv4 octet packing and count checks. The shipped function is pinned as text, and a person compared it with
+  the mirror.
+- **Producers and consumers:** Every library definition reached from the transitive roots is pinned by
   [`render_closure.aln`](../bench/verify/browser/render_closure.aln), from the CSS number parser and the style lookup to the
-  row copies, with the types and structs behind them. A change, a new callee, or a name that nothing defines and that is
-  not a known builtin fails `make verify-browser-render` until someone compares it and updates the pin.
+  row copies, with the types and structs behind them. Two functions in `lib/browser/web_v13.aln` (`ctr-op` and `collect-one`)
+  are pinned as **shallow roots**: their own definitions plus their arithmetic helpers (`ka`, `kd`, `hd`, `tl`, `ctr-top`,
+  and `ctr-val`) are pinned by exact digest, while external string and CSS callees beneath those two shallow roots are not
+  pulled into the transitive closure. A change, a new callee in the transitive closure, or a name that nothing defines and
+  that is not a known builtin fails `make verify-browser-render` until someone compares it and updates the pin.
+- **Extraction mode and generated specs:** [`BrowserRenderMathExtracted.lean`](../bench/verify/browser/BrowserRenderMathExtracted.lean)
+  is extracted and checked under default `alien-lean` mode (enabling `--typed` is pre-existing inherited extractor debt on
+  `browser_render_math_band_lo_aval_bridge` in `tools/lean/`). It contains 2 auto-generated theorems:
+  `browser_render_math_fill_end_spec` (proving `fill-end`'s functional `@ensures` and termination measure) and
+  `browser_render_math_mul_div_go_spec` (solely `alien-lean`'s automatic V-06 termination-measure non-negativity obligation
+  `i + 1 >= 0` for `mul-div-go`'s `(decreases (+ i 1))` clause; `mul-div-go` intentionally has no `ensures`, and full
+  functional correctness of `mul-div-go` and `mul-div-u8` is proved in `BrowserRenderMath.lean` by `mul_div_u8_exact`,
+  `mul_div_u8_bounds`, and `mul_div_u8_mono`).
 - **Running both:** Each fault in the mutant suite runs the shipped function and the mirror on the same witness. Both must
   give the same right value before the edits and the same wrong value after them.
-  [`test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln) compares them on random, boundary and
-  complete small domains.
+  [`test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln) compares all 56 mirrors (Sections 1-5)
+  against shipped production entry points on random, boundary and complete small domains.
 
 Not covered:
 
+- External string and CSS callees beneath the two shallow roots (`ctr-op` and `collect-one` in `lib/browser/web_v13.aln`)
+  are not pinned in `render_closure.aln`.
 - No proof says that the shipped code and the mirror agree on every input.
 - The callers of the pinned functions are not checked, so nothing proves that they meet a theorem's assumptions. Some
   theorems cover inputs that no current caller sends, such as a gradient with a zero divisor.
@@ -785,7 +800,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,296 public / 24,251 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,310 public / 24,280 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -4293,22 +4308,25 @@ the approved recovery process.
 - **AlienBrowser Security and Rendering Proofs (`bench/verify/browser/`):**
   - **Directory / Files:** [`bench/verify/browser/`](../bench/verify/browser/) (`verify_sec_theorems`, `BrowserRenderMathExtracted`, `BrowserRenderMath`)
   - **Files:** 3
-  - **Public Theorems:** 810
-  - **Total Theorems:** 879
+  - **Public Theorems:** 824
+  - **Total Theorems:** 908
   - **Security:** `make verify-browser` checks the security models (760 public / 781 total). The 90 contracts extracted at verification time are not counted in this directory.
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; `0 sorry`, `0`
     custom axioms). The extraction and the theorems are about
     [`lib/browser/render_math.aln`](../lib/browser/render_math.aln), a proof mirror of browser code that never ships.
-    [What the browser rendering proofs cover](#what-the-browser-rendering-proofs-cover) lists the 21 whole-function
-    mirrors, the 21 partial ones, the checks in
+    [What the browser rendering proofs cover](#what-the-browser-rendering-proofs-cover) lists the 25 whole-function
+    mirrors, the 31 partial ones, the checks in
     [`check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln) and the gaps.
     Topics: CSS number packing and overflow, box sizing and exact width clamping, span clipping, fill bounds, text and
-    card-band admission, rounded division by 255, blending and exact gradient steps.
+    card-band admission, rounded division by 255, blending, exact gradient steps, counter words, rule caps, 61-bit
+    gradient ramps and IPv4 private-range screening (`BrowserRenderMath.lean`: 62 public / 125 total;
+    `BrowserRenderMathExtracted.lean`: 2 public / 2 total under default `alien-lean` mode -- `fill_end_spec` plus
+    `mul_div_go_spec` V-06 termination-measure non-negativity).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **433**
-  - **Public Theorems:** **17,296**
-  - **Total Theorems:** **24,251**
+  - **Public Theorems:** **17,310**
+  - **Total Theorems:** **24,280**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

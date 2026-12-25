@@ -1,11 +1,11 @@
 ;;; lib/browser/render_math.aln -- Zero-import scalar rendering math and bounds kernels for AlienBrowser.
 ;;;
 ;;; PROOF-ONLY MODULE: never import it from browser_wasm_web.aln (Wasm32 size delta stays 0 bytes).
-;;; Pure (--caps none --strict-types), ZERO imports, fx* scalar arithmetic only (except `fill-end`, which uses
-;;; generic `>=`/`+`/`-` for Lean well-founded termination extraction), so build/alien-lean extracts every function
+;;; Pure (--caps none --strict-types), ZERO imports, fx* scalar arithmetic only (except `fill-end` and `mul-div-go`,
+;;; whose loops use generic operators for Lean well-founded termination extraction), so build/alien-lean extracts every function
 ;;; into bench/verify/browser/BrowserRenderMathExtracted.lean for bench/verify/browser/BrowserRenderMath.lean.
-;;; Kernels mirror shipped production functions (42 exports: 21 direct 1-to-1 full-definition mirrors plus 21
-;;; compound/sub-expression mirrors across 10 lib/browser/*.aln modules and 2 transitive helper modules),
+;;; Kernels mirror shipped production functions (56 exports: 25 direct 1-to-1 full-definition mirrors plus 31
+;;; compound/sub-expression mirrors across 12 lib/browser/*.aln modules and 2 transitive helper modules),
 ;;; are mechanically AST-pinned by bench/verify/browser/check-browser-render-extraction.aln, and are
 ;;; differentially checked against exported production entry points in tests/browser/test_browser_render_math.aln.
 
@@ -21,7 +21,10 @@
     q4c q4-end px-floor clamp-px clip-lo clip-hi px-off u64-lane? fill-end
     pat-range-base band-lo band-hi band-guard?
     ;; 4. Color, gradient and alpha-blend arithmetic
-    div255-raw div255-exact blend-chan lerp-chan grad-frac lerp-q16)
+    div255-raw div255-exact blend-chan lerp-chan grad-frac lerp-q16
+    ;; 5. Counter words, rule caps, gradient ramps and security scalars
+    ctr-pack ctr-own ctr-val ctr-set aux-step aux-cnt aux-full? vars-full?
+    cap-off mul-div-go mul-div-u8 ipv4-private? v4-push v4-done)
 
   ;; --- 1. CSS number and math-expression bit packing ---
 
@@ -158,4 +161,55 @@
     (let ((span (fx- p1 p0)))
       (if (fx<= span 0) 65536 (clamp-px (fx/ (fxshl (fx- x p0) 16) span) 0 65536))))
   ;; Mirror: browser.web_v18/lerp-ch (Q16 channel interpolation).
-  (def lerp-q16 ((a i64) (b i64) (t-q16 i64)) -> i64 (clamp-px (fx+ a (fxshr (fx* (fx- b a) t-q16) 16)) 0 255)))
+  (def lerp-q16 ((a i64) (b i64) (t-q16 i64)) -> i64 (clamp-px (fx+ a (fxshr (fx* (fx- b a) t-q16) 16)) 0 255))
+
+  ;; --- 5. Counter words, rule caps, gradient ramps and security scalars ---
+
+  ;; Mirror: scope word `owner << 33 | value + 2^32` of a new counter scope in browser.web_v13/ctr-op.
+  (def ctr-pack ((own i64) (v i64)) -> i64 (fx+ v (fxor (fxshl own 33) 4294967296)))
+  ;; Mirror: owner field of a scope word in browser.web_v13/ctr-op.
+  (def ctr-own ((w i64)) -> i64 (fxshr w 33))
+  ;; Mirror: browser.web_v13/ctr-val on the scope word.
+  (def ctr-val ((w i64)) -> i64 (fx- (fxand w 8589934591) 4294967296))
+  ;; Mirror: in-place value update of a scope word in browser.web_v13/ctr-op (`cur` is its present value).
+  (def ctr-set ((w i64) (cur i64) (nv i64)) -> i64 (fx+ (fx- w cur) nv))
+  ;; Mirror: browser.web_v13/rules-collect-go-arg (next count word `vars << 23 | aux << 16 | cnt`).
+  (def aux-step ((k i64) (cc i64)) -> i64 (cond ((fx> k 2) (fx+ cc k)) ((fx> k 0) (fx+ cc 1)) (t cc)))
+  ;; Mirror: rule count field of the count word in browser.web_v13/collect-one.
+  (def aux-cnt ((cc i64)) -> i64 (fxand cc 65535))
+  ;; Mirror: cap test of the auxiliary rules in browser.web_v13/collect-one.
+  (def aux-full? ((cc i64)) -> bool (fx> (fxand cc 4194304) 0))
+  ;; Mirror: cap test of the rules that declare only custom properties in browser.web_v13/collect-one.
+  (def vars-full? ((cc i64)) -> bool (fx> (fxand cc 2147483648) 0))
+  ;; Mirror: browser.paint_fx/cap-off.
+  (def cap-off ((y i64) (y0 i64) (lo i64) (rad i64)) -> i64
+    (if (fx<= y y0) lo (let ((d (fx- y y0))) (if (fx< d 0) rad (clamp-px d lo rad)))))
+  ;; Mirror: browser.paint_fx/mul-div-go with its `u>=` macro written out. Like `fill-end` it counts with generic
+  ;; operators for Lean termination extraction; `i` stays in `-1..7`, where they equal the fixnum ones.
+  ;; Intentionally carries only `(requires (>= i -1))` and `(decreases (+ i 1))` (no `ensures`), so alien-lean's
+  ;; auto-generated `browser_render_math_mul_div_go_spec` proves solely the V-06 termination-measure non-negativity
+  ;; obligation (`i + 1 >= 0`); full functional correctness is proved in BrowserRenderMath.lean by `mul_div_go_exact`
+  ;; and `mul_div_u8_{exact,bounds,mono}`.
+  (def mul-div-go ((dc i64) (num i64) (den i64) (i i64) (q i64) (r i64)) -> i64
+    (requires (>= i -1))
+    (decreases (+ i 1))
+    (if (< i 0) q
+      (let* ((s (fx- den r)) (c1? (fx>= (fxxor r -1152921504606846976) (fxxor s -1152921504606846976)))
+             (r1 (if c1? (fx- r s) (fx+ r r))) (a (if (fx= (fxand (fxshr dc i) 1) 0) 0 num))
+             (u (fx- den a)) (c2? (fx>= (fxxor r1 -1152921504606846976) (fxxor u -1152921504606846976))))
+        (mul-div-go dc num den (- i 1) (fx+ (fx+ q q) (fx+ (if c1? 1 0) (if c2? 1 0))) (if c2? (fx- r1 u) (fx+ r1 a))))))
+  ;; Mirror: browser.paint_fx/mul-div-u8.
+  (def mul-div-u8 ((dc i64) (num i64) (den i64)) -> i64
+    (if (and (fx> den 0) (fx<= num 4503599627370495)) (fx/ (fx* dc num) den) (mul-div-go dc num den 7 0 0)))
+  ;; Mirror: browser.sec_url/ipv4-private?.
+  (def ipv4-private? ((v i64)) -> bool
+    (let ((a (fxshr v 24)) (p (fxshr v 16)) (c (fxshr v 8)))
+      (or (fx= a 0) (fx= a 10) (fx= a 127) (fx>= a 224)
+          (fx= (fxshr v 22) 401) (fx= (fxshr v 20) 2753) (fx= (fxshr v 17) 25353)
+          (fx= p 43518) (fx= p 49320) (fx= v 2822734096)
+          (fx= c 12582912) (fx= c 12582914) (fx= c 12605539)
+          (fx= c 12989284) (fx= c 13303921))))
+  ;; Mirror: octet step of browser.sec_url/parse-v4 (`acc` starts at 1, so bit 32 is set once four octets are in).
+  (def v4-push ((acc i64) (cur i64)) -> i64 (fx+ (fxshl acc 8) cur))
+  ;; Mirror: result of browser.sec_url/parse-v4 at the end of the text for accumulator `a`.
+  (def v4-done ((a i64)) -> i64 (cond ((fx= (fxshr a 32) 1) (fxand a 4294967295)) (t -1))))

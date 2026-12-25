@@ -5,6 +5,7 @@
   mirror which never ships: the theorems are about the mirror, not about the browser code it repeats.
   Section 1: CSS number bit packing. Section 2: box sizing and min/max clamping.
   Section 3: span clipping and framebuffer byte bounds. Section 4: color, gradient and alpha blending.
+  Section 5: counter words, rule caps, gradient ramps and IPv4 ranges.
   Init-only Lean 4.36.0 with no unproved step and no custom axiom; every public theorem is axiom-audited below.
 -/
 
@@ -1497,7 +1498,417 @@ theorem lerp_q16_between {a b f : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\
   . have := c2 (by omega)
     refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ rfl))) <;> omega
 
-/-! ## Section 5: Axiom audit -/
+/-! ## Section 5: Counter words, rule caps, gradient ramps and security scalars -/
+
+private theorem pow_facts {k : Nat} (hk : k < 60) :
+    ((2 ^ k : Nat) : Int) = (2 : Int) ^ k /\ (0 : Int) < 2 ^ k /\ (2 : Int) ^ k <= 576460752303423488 := by
+  have hc : ((2 ^ k : Nat) : Int) = (2 : Int) ^ k := by rw [Int.natCast_pow]; rfl
+  have hle : (2 : Nat) ^ k <= 2 ^ 59 := Nat.pow_le_pow_right (by omega) (by omega)
+  exact And.intro hc (And.intro (Int.pow_pos (by omega)) (by rw [<- hc]; exact Int.ofNat_le.mpr hle))
+
+private theorem and_low (a : Int) (k : Nat) (m : Int) (hm : m = (2 : Int) ^ k - 1) (hk : k < 60) :
+    aFxAndInt a m = a % (2 : Int) ^ k := by
+  obtain ⟨hc, hp, hb⟩ := pow_facts hk
+  have ht : (m).toNat = 2 ^ k - 1 := by rw [hm, <- hc]; omega
+  have h0 : 0 <= Int.emod a 2305843009213693952 := Int.emod_nonneg a (by omega)
+  have hr0 := Int.emod_nonneg a (b := (2 : Int) ^ k) (by omega)
+  have hr1 := Int.emod_lt_of_pos a hp
+  have hd : (2 : Int) ^ k ∣ 2305843009213693952 :=
+    Exists.intro ((2 : Int) ^ (61 - k)) (by rw [<- Int.pow_add, show k + (61 - k) = 61 by omega]; rfl)
+  simp only [aFxAndInt, aFxModVal, emod_self (show 0 <= m by omega) (by omega), ht, Nat.and_two_pow_sub_one_eq_mod]
+  have e : Int.ofNat ((Int.emod a 2305843009213693952).toNat % 2 ^ k) = a % (2 : Int) ^ k := by
+    show (((Int.emod a 2305843009213693952).toNat % 2 ^ k : Nat) : Int) = _
+    rw [Int.natCast_emod, Int.toNat_of_nonneg h0, hc]
+    exact Int.emod_emod_of_dvd a hd
+  rw [e]; exact wr (by unfold Fx; omega)
+
+private theorem and_bit {a : Int} (k : Nat) (m : Int) (hm : m = (2 : Int) ^ k) (hk : k < 60) (h0 : 0 <= a)
+    (h1 : a < 1152921504606846976) : aFxAndInt a m = a / (2 : Int) ^ k % 2 * (2 : Int) ^ k := by
+  obtain ⟨hc, hp, hb⟩ := pow_facts hk
+  have ht : m.toNat = 2 ^ k := by rw [hm, <- hc]; omega
+  have hbit : (a.toNat.testBit k).toNat = a.toNat / 2 ^ k % 2 := by
+    rw [Nat.testBit_eq_decide_div_mod_eq]
+    rcases Nat.mod_two_eq_zero_or_one (a.toNat / 2 ^ k) with h | h <;> simp [h]
+  have hand : a.toNat &&& 2 ^ k = a.toNat / 2 ^ k % 2 * 2 ^ k := by
+    rw [<- hbit]
+    apply Nat.eq_of_testBit_eq
+    intro i
+    by_cases hi : k = i
+    . subst hi; cases h : a.toNat.testBit k <;> simp [Nat.testBit_and, h]
+    . cases a.toNat.testBit k <;> simp [Nat.testBit_and, Nat.testBit_two_pow_of_ne hi]
+  simp only [aFxAndInt, aFxModVal, emod_self h0 h1, emod_self (show 0 <= m by omega) (by omega), ht, hand]
+  have e : Int.ofNat (a.toNat / 2 ^ k % 2 * 2 ^ k) = a / (2 : Int) ^ k % 2 * (2 : Int) ^ k := by
+    show ((a.toNat / 2 ^ k % 2 * 2 ^ k : Nat) : Int) = _
+    rw [Int.natCast_mul, Int.natCast_emod, Int.natCast_ediv, Int.toNat_of_nonneg h0, hc]; rfl
+  rw [e]
+  have hq := Int.emod_two_eq (a / (2 : Int) ^ k)
+  exact wr (by unfold Fx; rcases hq with h | h <;> rw [h] <;> omega)
+
+private theorem ctr_pack_eq {own v : Int} (ho : -134217728 <= own /\ own < 134217728) (hv : -2147483649 <= v /\ v <= 2147483648) :
+    browser_render_math_ctr_pack_typed own v = own * 8589934592 + 4294967296 + v := by
+  have hs : aFxShlInt own 33 = own * 8589934592 := shl_eq (a := own) 33 (by omega) (by unfold Fx; omega)
+  have hm : Int.emod (own * 8589934592) 2305843009213693952 = 8589934592 * (own % 268435456) := by
+    show own * 8589934592 % 2305843009213693952 = _
+    omega
+  have hn : (8589934592 * (own % 268435456)).toNat = 2 ^ 33 * (own % 268435456).toNat := by omega
+  have hor := (Nat.two_pow_add_eq_or_of_lt (show 4294967296 < 2 ^ 33 by omega) (own % 268435456).toNat).symm
+  have ht : (Int.emod 4294967296 2305843009213693952).toNat = 4294967296 := by decide
+  have hw : aFxOrInt (own * 8589934592) 4294967296 = own * 8589934592 + 4294967296 := by
+    simp only [aFxOrInt, aFxModVal, hm, hn, ht, hor]
+    rw [show Int.ofNat (2 ^ 33 * (own % 268435456).toNat + 4294967296) = 8589934592 * (own % 268435456) + 4294967296 by
+      rw [Int.ofNat_eq_natCast]; omega]
+    have e : Int.emod (8589934592 * (own % 268435456) + 4294967296) 2305843009213693952 =
+      (8589934592 * (own % 268435456) + 4294967296) % 2305843009213693952 := rfl
+    simp only [aFxWrap, aFxModVal, aFxHalf, e]
+    split <;> omega
+  simp only [browser_render_math_ctr_pack_typed, hs, hw]
+  rw [add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega), Int.add_comm]
+
+private theorem ctr_val_eq {own v : Int} (hv : -2147483649 <= v /\ v <= 2147483648) :
+    browser_render_math_ctr_val_typed (own * 8589934592 + 4294967296 + v) = v := by
+  have ha : aFxAndInt (own * 8589934592 + 4294967296 + v) 8589934591 = (own * 8589934592 + 4294967296 + v) % 8589934592 :=
+    and_low _ 33 8589934591 (by decide) (by omega)
+  simp only [browser_render_math_ctr_val_typed, ha]
+  rw [sub_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)]
+  omega
+
+/-- A counter scope word of `browser.web_v13/ctr-op` returns its owner and its value, for the root owner `-1` and for values one
+step outside the 32-bit range. No borrow from a negative value reaches the owner field. -/
+theorem ctr_pack_roundtrip {own v : Int} (ho : -1 <= own /\ own < 134217728) (hv : -2147483649 <= v /\ v <= 2147483648) :
+    browser_render_math_ctr_own_typed (browser_render_math_ctr_pack_typed own v) = own /\
+    browser_render_math_ctr_val_typed (browser_render_math_ctr_pack_typed own v) = v := by
+  rw [ctr_pack_eq (by omega) hv]
+  refine And.intro ?_ (ctr_val_eq hv)
+  have hs : aFxShrInt (own * 8589934592 + 4294967296 + v) 33 = (own * 8589934592 + 4294967296 + v) / 8589934592 :=
+    shr_eq 33 (by omega) (by unfold Fx; omega)
+  simp only [browser_render_math_ctr_own_typed, hs]
+  omega
+
+/-- The in-place update of `browser.web_v13/ctr-op` yields the word that packing the new value for the same owner would. -/
+theorem ctr_set_keeps_owner {own v nv : Int} (ho : -1 <= own /\ own < 134217728) (hv : -2147483649 <= v /\ v <= 2147483648)
+    (hn : -2147483649 <= nv /\ nv <= 2147483648) :
+    browser_render_math_ctr_set_typed (browser_render_math_ctr_pack_typed own v)
+      (browser_render_math_ctr_val_typed (browser_render_math_ctr_pack_typed own v)) nv =
+    browser_render_math_ctr_pack_typed own nv := by
+  rw [(ctr_pack_roundtrip ho hv).2, ctr_pack_eq (by omega) hv, ctr_pack_eq (by omega) hn]
+  simp only [browser_render_math_ctr_set_typed]
+  rw [sub_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega),
+    add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)]
+  omega
+
+/-- Count word of the rule walk: rules with custom properties only, other auxiliary rules, and pseudo rules. -/
+def ruleWord (vars aux cnt : Int) : Int := vars * 8388608 + aux * 65536 + cnt
+
+private theorem aux_step_eq {k cc : Int} (hk : 0 <= k /\ k <= 8388608) (hc : 0 <= cc /\ cc < 1152921504606846976 - 8388608) :
+    browser_render_math_aux_step_typed k cc = if 2 < k then cc + k else if 0 < k then cc + 1 else cc := by
+  have hl := lits
+  simp only [browser_render_math_aux_step_typed, wr (show Fx k by unfold Fx; omega), hl.1, hl.2.2.1, dite_eq_ite, gt_iff_lt,
+    add_eq (show Fx cc by unfold Fx; omega) (show Fx k by unfold Fx; omega) (by unfold Fx; omega),
+    add_eq (show Fx cc by unfold Fx; omega) (show Fx 1 by unfold Fx; omega) (by unfold Fx; omega)]
+
+/-- Every step of `browser.web_v13/rules-collect-go-arg` moves exactly one field of the count word, without a carry. -/
+theorem aux_step_fields {vars aux cnt : Int} (hv : 0 <= vars /\ vars <= 256) (ha : 0 <= aux /\ aux <= 64)
+    (hc : 0 <= cnt /\ cnt < 65535) :
+    browser_render_math_aux_step_typed 0 (ruleWord vars aux cnt) = ruleWord vars aux cnt /\
+    browser_render_math_aux_step_typed 1 (ruleWord vars aux cnt) = ruleWord vars aux (cnt + 1) /\
+    browser_render_math_aux_step_typed 2 (ruleWord vars aux cnt) = ruleWord vars aux (cnt + 1) /\
+    browser_render_math_aux_step_typed 65536 (ruleWord vars aux cnt) = ruleWord vars (aux + 1) cnt /\
+    browser_render_math_aux_step_typed 8388608 (ruleWord vars aux cnt) = ruleWord (vars + 1) aux cnt := by
+  have h : 0 <= ruleWord vars aux cnt /\ ruleWord vars aux cnt < 1152921504606846976 - 8388608 := by unfold ruleWord; omega
+  rw [aux_step_eq (by omega) h, aux_step_eq (by omega) h, aux_step_eq (by omega) h, aux_step_eq (by omega) h,
+    aux_step_eq (by omega) h]
+  unfold ruleWord
+  refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))) <;> simp <;> omega
+
+/-- The count field that `browser.web_v13/collect-one` reads is the pseudo rule count, whatever the other two fields hold. -/
+theorem aux_cnt_exact {vars aux cnt : Int} (hv : 0 <= vars /\ vars <= 256) (ha : 0 <= aux /\ aux <= 64)
+    (hc : 0 <= cnt /\ cnt <= 65535) : browser_render_math_aux_cnt_typed (ruleWord vars aux cnt) = cnt := by
+  have h : aFxAndInt (ruleWord vars aux cnt) 65535 = ruleWord vars aux cnt % 65536 := and_low _ 16 65535 (by decide) (by omega)
+  simp only [browser_render_math_aux_cnt_typed, h]
+  unfold ruleWord; omega
+
+/-- The two cap tests of `browser.web_v13/collect-one` are exact: each fires when its own field is full, and only then. -/
+theorem rule_caps_exact {vars aux cnt : Int} (hv : 0 <= vars /\ vars <= 256) (ha : 0 <= aux /\ aux <= 64)
+    (hc : 0 <= cnt /\ cnt <= 65535) :
+    (browser_render_math_aux_full_p_typed (ruleWord vars aux cnt) = true <-> aux = 64) /\
+    (browser_render_math_vars_full_p_typed (ruleWord vars aux cnt) = true <-> vars = 256) := by
+  have h : 0 <= ruleWord vars aux cnt /\ ruleWord vars aux cnt < 1152921504606846976 := by unfold ruleWord; omega
+  have h1 : aFxAndInt (ruleWord vars aux cnt) 4194304 = ruleWord vars aux cnt / 4194304 % 2 * 4194304 :=
+    and_bit 22 4194304 (by decide) (by omega) h.1 h.2
+  have h2 : aFxAndInt (ruleWord vars aux cnt) 2147483648 = ruleWord vars aux cnt / 2147483648 % 2 * 2147483648 :=
+    and_bit 31 2147483648 (by decide) (by omega) h.1 h.2
+  simp only [browser_render_math_aux_full_p_typed, browser_render_math_vars_full_p_typed, h1, h2, lits.1, decide_eq_true_eq]
+  rw [wr (by unfold Fx; omega), wr (by unfold Fx; omega)]
+  unfold ruleWord
+  constructor <;> constructor <;> intro _ <;> omega
+
+/-- `browser.web_v13/collect-one` takes an auxiliary step only while its cap test is off. That step then adds one rule to its own
+field and leaves the field at 64 or 256 at most. -/
+theorem rule_caps_hold {vars aux cnt : Int} (hv : 0 <= vars /\ vars <= 256) (ha : 0 <= aux /\ aux <= 64)
+    (hc : 0 <= cnt /\ cnt < 65535) :
+    (browser_render_math_aux_full_p_typed (ruleWord vars aux cnt) = false ->
+      browser_render_math_aux_step_typed 65536 (ruleWord vars aux cnt) = ruleWord vars (aux + 1) cnt /\ aux + 1 <= 64) /\
+    (browser_render_math_vars_full_p_typed (ruleWord vars aux cnt) = false ->
+      browser_render_math_aux_step_typed 8388608 (ruleWord vars aux cnt) = ruleWord (vars + 1) aux cnt /\ vars + 1 <= 256) := by
+  have e := rule_caps_exact hv ha (cnt := cnt) (by omega)
+  have s := aux_step_fields hv ha hc
+  constructor <;> intro h
+  . have : Not (aux = 64) := fun g => by rw [e.1.mpr g] at h; contradiction
+    exact And.intro s.2.2.2.1 (by omega)
+  . have : Not (vars = 256) := fun g => by rw [e.2.mpr g] at h; contradiction
+    exact And.intro s.2.2.2.2 (by omega)
+
+/-- `browser.paint_fx/cap-off` is the distance `y - y0` clamped to `[lo, rad]` for every pair of fixnum scanlines, including
+distances past `2^60 - 1`, where the subtraction wraps. -/
+theorem cap_off_exact {y y0 lo rad : Int} (hy : Fx y) (h0 : Fx y0) (hl : 0 <= lo) (hr : lo <= rad) (hf : Fx rad) :
+    browser_render_math_cap_off_typed y y0 lo rad = (if y - y0 < lo then lo else if rad < y - y0 then rad else y - y0) /\
+    lo <= browser_render_math_cap_off_typed y y0 lo rad /\ browser_render_math_cap_off_typed y y0 lo rad <= rad := by
+  have e : Int.emod (y - y0) 2305843009213693952 = (y - y0) % 2305843009213693952 := rfl
+  have h : browser_render_math_cap_off_typed y y0 lo rad = if y - y0 < lo then lo else if rad < y - y0 then rad else y - y0 := by
+    simp only [browser_render_math_cap_off_typed, wr hy, wr h0, wr (show Fx (aFxSubInt y y0) from wrap_fx _), lits.1, dite_eq_ite]
+    rw [clamp_px_eq (v := aFxSubInt y y0) (wrap_fx _) (by unfold Fx at *; omega) hf]
+    simp only [aFxSubInt, wr hy, wr h0]
+    simp only [aFxWrap, aFxModVal, aFxHalf, e]
+    unfold Fx at hy h0 hf
+    repeat' split
+    all_goals omega
+  rw [h]
+  refine And.intro rfl (And.intro ?_ ?_) <;> repeat' split
+  all_goals omega
+
+private theorem emod_word {x : Int} (h0 : 0 <= x) (h1 : x < 2305843009213693952) :
+    Int.emod (aFxWrap x) 2305843009213693952 = x := by
+  have e : forall n : Int, Int.emod n 2305843009213693952 = n % 2305843009213693952 := fun _ => rfl
+  simp only [aFxWrap, aFxModVal, aFxHalf, e]
+  split <;> omega
+
+private theorem word_ops (a b : Int) : aFxSubInt (aFxWrap a) (aFxWrap b) = aFxWrap (a - b) /\
+    aFxAddInt (aFxWrap a) (aFxWrap b) = aFxWrap (a + b) := by
+  have e : forall n : Int, Int.emod n 2305843009213693952 = n % 2305843009213693952 := fun _ => rfl
+  rw [aFxSubInt, aFxAddInt, wr (wrap_fx a), wr (wrap_fx b)]
+  simp only [aFxWrap, aFxModVal, aFxHalf, e]
+  constructor <;> (repeat' split) <;> omega
+
+private theorem xor_top {n : Nat} (h : n < 2 ^ 61) :
+    n ^^^ 2 ^ 60 = if n < 1152921504606846976 then n + 1152921504606846976 else n - 1152921504606846976 := by
+  have hm : (n ^^^ 2 ^ 60) % 2 ^ 60 = n % 2 ^ 60 := by rw [Nat.xor_mod_two_pow]; simp
+  have hd : (n ^^^ 2 ^ 60) / 2 ^ 60 = n / 2 ^ 60 ^^^ 1 := by
+    rw [<- Nat.shiftRight_eq_div_pow, Nat.shiftRight_xor_distrib, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
+  generalize n ^^^ 2 ^ 60 = x at *
+  split
+  . rw [show n / 2 ^ 60 = 0 by omega, show 0 ^^^ 1 = 1 by decide] at hd; omega
+  . rw [show n / 2 ^ 60 = 1 by omega, show 1 ^^^ 1 = 0 by decide] at hd; omega
+
+/-- Flipping the sign bit orders words by their unsigned value. -/
+private theorem flip_word {x : Int} (h0 : 0 <= x) (h1 : x < 2305843009213693952) :
+    aFxWrap (aFxXorInt (aFxWrap x) (-1152921504606846976)) = x - 1152921504606846976 := by
+  have ht : (Int.emod (-1152921504606846976) 2305843009213693952).toNat = 2 ^ 60 := by decide
+  have e : forall n : Int, Int.emod n 2305843009213693952 = n % 2305843009213693952 := fun _ => rfl
+  have hx := xor_top (n := x.toNat) (by omega)
+  simp only [aFxXorInt, aFxModVal, emod_word h0 h1, ht, hx]
+  rw [wr (wrap_fx _)]
+  simp only [aFxWrap, aFxModVal, aFxHalf, e, Int.ofNat_eq_natCast]
+  repeat' split
+  all_goals omega
+
+/-- One bit of the long division: the quotient and remainder of twice the old value plus the selected operand. -/
+private theorem mul_div_step {dc n d i q r : Int} (hd : 0 < d /\ d < 2305843009213693952) (hn : 0 <= n /\ n <= d)
+    (hr : 0 <= r /\ r < d) (hi : 0 <= i) (hq : 0 <= q /\ q + 2 <= 576460752303423488) :
+    exists q1 r1, browser_render_math_mul_div_go_typed dc (aFxWrap n) (aFxWrap d) i q (aFxWrap r) (by omega) =
+        browser_render_math_mul_div_go_typed dc (aFxWrap n) (aFxWrap d) (i - 1) q1 (aFxWrap r1) (by omega) /\
+      0 <= r1 /\ r1 < d /\ 2 * q <= q1 /\ q1 <= 2 * q + 2 /\
+      q1 * d + r1 = 2 * (q * d + r) + (if aFxWrap (aFxAndInt (aFxShrInt dc i) 1) = 0 then 0 else n) := by
+  rw [browser_render_math_mul_div_go_typed]
+  have ha : (if _h : aFxWrap (aFxAndInt (aFxShrInt dc i) 1) = aFxWrap 0 then 0 else aFxWrap n) =
+      aFxWrap (if aFxWrap (aFxAndInt (aFxShrInt dc i) 1) = 0 then 0 else n) := by
+    rw [lits.1]
+    generalize aFxWrap (aFxAndInt (aFxShrInt dc i) 1) = b
+    by_cases h : b = 0 <;> simp only [h, dite_true, dite_false, ite_true, ite_false, lits.1]
+  have hb : 0 <= (if aFxWrap (aFxAndInt (aFxShrInt dc i) 1) = 0 then 0 else n) /\
+      (if aFxWrap (aFxAndInt (aFxShrInt dc i) 1) = 0 then 0 else n) <= d := by split <;> omega
+  simp only [ha]
+  generalize (if aFxWrap (aFxAndInt (aFxShrInt dc i) 1) = 0 then 0 else n) = a at hb
+  rw [dite_eq_right (show Not (i < 0) by omega)]
+  have hqq : aFxAddInt q q = 2 * q := by rw [add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)]; omega
+  have sum : forall x y : Int, 0 <= x /\ x <= 1 -> 0 <= y /\ y <= 1 -> aFxAddInt (aFxAddInt q q) (aFxAddInt x y) = 2 * q + (x + y) := by
+    intro x y hx hy
+    rw [hqq, add_eq (a := x) (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega),
+      add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)]
+  have sub_word := fun a b => (word_ops a b).1
+  have add_word := fun a b => (word_ops a b).2
+  simp only [sub_word, flip_word hr.1 (by omega), flip_word (show 0 <= d - r by omega) (by omega)]
+  by_cases c1 : r - 1152921504606846976 >= d - r - 1152921504606846976
+  . simp only [c1, decide_true, dite_true, sub_word, flip_word (show 0 <= r - (d - r) by omega) (by omega),
+      flip_word (show 0 <= d - a by omega) (by omega)]
+    by_cases c2 : r - (d - r) - 1152921504606846976 >= d - a - 1152921504606846976
+    . simp only [c2, decide_true, dite_true, sub_word, sum 1 1 (by omega) (by omega)]
+      exact ⟨_, _, rfl, by omega, by omega, by omega, by omega, by simp only [Int.add_mul, Int.mul_assoc]; omega⟩
+    . simp only [c2, decide_false, Bool.false_eq_true, dite_false, add_word, sum 1 0 (by omega) (by omega)]
+      exact ⟨_, _, rfl, by omega, by omega, by omega, by omega, by simp only [Int.add_mul, Int.mul_assoc]; omega⟩
+  . simp only [c1, decide_false, Bool.false_eq_true, dite_false, add_word, sub_word, flip_word (show 0 <= r + r by omega) (by omega),
+      flip_word (show 0 <= d - a by omega) (by omega)]
+    by_cases c2 : r + r - 1152921504606846976 >= d - a - 1152921504606846976
+    . simp only [c2, decide_true, dite_true, sub_word, sum 0 1 (by omega) (by omega)]
+      exact ⟨_, _, rfl, by omega, by omega, by omega, by omega, by simp only [Int.add_mul, Int.mul_assoc]; omega⟩
+    . simp only [c2, decide_false, Bool.false_eq_true, dite_false, add_word, sum 0 0 (by omega) (by omega)]
+      exact ⟨_, _, rfl, by omega, by omega, by omega, by omega, by simp only [Int.add_mul, Int.mul_assoc]; omega⟩
+
+private theorem mul_div_go_exact {dc n d : Int} (hc : 0 <= dc /\ dc <= 255) (hd : 0 < d /\ d < 2305843009213693952)
+    (hn : 0 <= n /\ n <= d) : forall (k : Nat) (q r : Int), k <= 8 -> 0 <= r /\ r < d -> 0 <= q /\ q + 2 <= (2 : Int) ^ (30 - k) ->
+    exists s, 0 <= s /\ s < d /\ browser_render_math_mul_div_go_typed dc (aFxWrap n) (aFxWrap d) ((k : Int) - 1) q (aFxWrap r) (by omega) * d + s =
+      (2 : Int) ^ k * (q * d + r) + dc % (2 : Int) ^ k * n := by
+  intro k
+  induction k with
+  | zero =>
+    intro q r _ hr hq
+    rw [browser_render_math_mul_div_go_typed, dite_eq_left (by omega)]
+    refine Exists.intro r (And.intro hr.1 (And.intro hr.2 ?_))
+    simp [Int.emod_one]
+  | succ k ih =>
+    intro q r hk hr hq
+    have hp : (2 : Int) ^ (30 - k) = 2 * 2 ^ (30 - (k + 1)) := by
+      rw [show 30 - k = (30 - (k + 1)) + 1 by omega, Int.pow_succ]; omega
+    have hle := (pow_facts (show 30 - (k + 1) < 60 by omega)).2.2
+    obtain ⟨q1, r1, he, h0, h1, h2, h3, hv⟩ := mul_div_step (dc := dc) (i := (k : Int)) hd hn hr (by omega) (show 0 <= q /\ q + 2 <= 576460752303423488 by omega)
+    obtain ⟨s, s0, s1, hs⟩ := ih q1 r1 (by omega) (And.intro h0 h1) (by omega)
+    refine Exists.intro s (And.intro s0 (And.intro s1 ?_))
+    have hi : ((k + 1 : Nat) : Int) - 1 = (k : Int) := by omega
+    simp only [hi, he, hs, hv]
+    have hb : aFxWrap (aFxAndInt (aFxShrInt dc (k : Int)) 1) = dc / (2 : Int) ^ k % 2 := by
+      have hpk : (0 : Int) < 2 ^ k := Int.pow_pos (by omega)
+      have hq0 : 0 <= dc / (2 : Int) ^ k := Int.ediv_nonneg hc.1 (Int.le_of_lt hpk)
+      rw [shr_eq k (by omega) (by unfold Fx; omega), show aFxAndInt (dc / (2 : Int) ^ k) 1 = dc / (2 : Int) ^ k % 2 from
+        and_low _ 1 1 (by decide) (by omega), wr (by unfold Fx; omega)]
+    have hm : dc % (2 : Int) ^ (k + 1) = (2 : Int) ^ k * (dc / (2 : Int) ^ k % 2) + dc % (2 : Int) ^ k := by
+      have h : dc.toNat % 2 ^ (k + 1) = dc.toNat % 2 ^ k + 2 ^ k * (dc.toNat / 2 ^ k % 2) := Nat.mod_pow_succ
+      have h' := congrArg Int.ofNat h
+      simp only [Int.ofNat_eq_natCast, Int.natCast_emod, Int.natCast_add, Int.natCast_mul, Int.natCast_ediv, Int.natCast_pow,
+        Int.toNat_of_nonneg hc.1] at h'
+      rw [Int.add_comm]; exact h'
+    rw [hb, hm, Int.pow_succ]
+    generalize q * d + r = p
+    rcases Int.emod_two_eq (dc / (2 : Int) ^ k) with h | h <;> rw [h] <;>
+      simp [Int.mul_add, Int.add_mul, Int.mul_assoc, Int.add_assoc]
+
+private theorem div_unique {a d q s : Int} (hd : 0 < d) (h0 : 0 <= s) (h1 : s < d) (h : q * d + s = a) : q = a / d := by
+  rw [<- h, Int.add_comm, Int.add_mul_ediv_right _ _ (by omega), Int.ediv_eq_zero_of_lt h0 h1]; omega
+
+/-- `browser.paint_fx/mul-div-u8` is `floor(dc * n / d)` for every channel distance `dc` and all unsigned 61-bit `n <= d`,
+although an extent past `2^60 - 1` reaches it as a negative word. -/
+theorem mul_div_u8_exact {dc n d : Int} (hc : 0 <= dc /\ dc <= 255) (hd : 0 < d /\ d < 2305843009213693952) (hn : 0 <= n /\ n <= d) :
+    browser_render_math_mul_div_u8_typed dc (aFxWrap n) (aFxWrap d) = dc * n / d := by
+  have e : forall n : Int, Int.emod n 2305843009213693952 = n % 2305843009213693952 := fun _ => rfl
+  have l1 : aFxWrap 4503599627370495 = 4503599627370495 := by decide
+  simp only [browser_render_math_mul_div_u8_typed, wr (wrap_fx _), lits.1, l1]
+  split
+  . rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    have hdw : aFxWrap d = d /\ d < 1152921504606846976 := by
+      have h' := h.1
+      simp only [aFxWrap, aFxModVal, aFxHalf, e] at h' ⊢
+      split at h' <;> split <;> omega
+    have hnw : aFxWrap n = n := wr (by unfold Fx; omega)
+    have hn2 : n <= 4503599627370495 := by rw [<- hnw]; exact h.2
+    rw [hdw.1, hnw]
+    have hm : 0 <= dc * n /\ dc * n <= 255 * 4503599627370495 :=
+      And.intro (Int.mul_nonneg hc.1 hn.1) (Int.mul_le_mul hc.2 hn2 hn.1 (by omega))
+    rw [mul_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega), div_eq (by unfold Fx; omega) (by unfold Fx; omega) hd.1]
+  . obtain ⟨s, s0, s1, hs⟩ := mul_div_go_exact hc hd hn 8 0 0 (by omega) (by omega) (by decide)
+    rw [show aFxWrap 0 = 0 from lits.1] at hs
+    refine div_unique hd.1 s0 s1 ?_
+    have h8 : dc % (2 : Int) ^ 8 = dc := Int.emod_eq_of_lt hc.1 (by omega)
+    rw [h8] at hs
+    simpa using hs
+
+/-- The scaled channel distance never exceeds the full one, is zero at the start of the ramp and complete at its end. -/
+theorem mul_div_u8_bounds {dc n d : Int} (hc : 0 <= dc /\ dc <= 255) (hd : 0 < d /\ d < 2305843009213693952) (hn : 0 <= n /\ n <= d) :
+    0 <= browser_render_math_mul_div_u8_typed dc (aFxWrap n) (aFxWrap d) /\
+    browser_render_math_mul_div_u8_typed dc (aFxWrap n) (aFxWrap d) <= dc /\
+    (n = 0 -> browser_render_math_mul_div_u8_typed dc (aFxWrap n) (aFxWrap d) = 0) /\
+    (n = d -> browser_render_math_mul_div_u8_typed dc (aFxWrap n) (aFxWrap d) = dc) := by
+  rw [mul_div_u8_exact hc hd hn]
+  have full : dc * d / d = dc := Int.mul_ediv_cancel dc (by omega)
+  refine And.intro (Int.ediv_nonneg (Int.mul_nonneg hc.1 hn.1) (by omega)) (And.intro ?_ (And.intro ?_ ?_))
+  . have h := Int.ediv_le_ediv hd.1 (Int.mul_le_mul_of_nonneg_left hn.2 hc.1)
+    rwa [full] at h
+  . intro h; rw [h]; simp
+  . intro h; rw [h]; exact full
+
+/-- The scaled channel distance never falls while the step advances. -/
+theorem mul_div_u8_mono {dc n1 n2 d : Int} (hc : 0 <= dc /\ dc <= 255) (hd : 0 < d /\ d < 2305843009213693952)
+    (h0 : 0 <= n1) (h1 : n1 <= n2) (h2 : n2 <= d) :
+    browser_render_math_mul_div_u8_typed dc (aFxWrap n1) (aFxWrap d) <= browser_render_math_mul_div_u8_typed dc (aFxWrap n2) (aFxWrap d) := by
+  rw [mul_div_u8_exact hc hd (by omega), mul_div_u8_exact hc hd (by omega)]
+  exact Int.ediv_le_ediv hd.1 (Int.mul_le_mul_of_nonneg_left h1 hc.1)
+
+/-- IPv4 address `a.b.c.d` as a 32-bit number. -/
+def ip (a b c d : Int) : Int := a * 16777216 + b * 65536 + c * 256 + d
+
+/-- `browser.sec_url/ipv4-private?` holds exactly on the blocked ranges: 0/8, 10/8, 127/8, 224/3, 100.64/10, 172.16/12, 198.18/15,
+169.254/16, 192.168/16, 192.0.0/24, 192.0.2/24, 192.88.99/24, 198.51.100/24, 203.0.113/24 and the host 168.63.129.16. -/
+theorem ipv4_private_exact {v : Int} (h0 : 0 <= v) (h1 : v < 4294967296) :
+    browser_render_math_ipv4_private_p_typed v = true <->
+      v < ip 1 0 0 0 \/ (ip 10 0 0 0 <= v /\ v < ip 11 0 0 0) \/ (ip 127 0 0 0 <= v /\ v < ip 128 0 0 0) \/ ip 224 0 0 0 <= v \/
+      (ip 100 64 0 0 <= v /\ v < ip 100 128 0 0) \/ (ip 172 16 0 0 <= v /\ v < ip 172 32 0 0) \/
+      (ip 198 18 0 0 <= v /\ v < ip 198 20 0 0) \/ (ip 169 254 0 0 <= v /\ v < ip 169 255 0 0) \/
+      (ip 192 168 0 0 <= v /\ v < ip 192 169 0 0) \/ v = ip 168 63 129 16 \/ (ip 192 0 0 0 <= v /\ v < ip 192 0 1 0) \/
+      (ip 192 0 2 0 <= v /\ v < ip 192 0 3 0) \/ (ip 192 88 99 0 <= v /\ v < ip 192 88 100 0) \/
+      (ip 198 51 100 0 <= v /\ v < ip 198 51 101 0) \/ (ip 203 0 113 0 <= v /\ v < ip 203 0 114 0) := by
+  have hv : Fx v := by unfold Fx; omega
+  have s24 : aFxShrInt v 24 = v / 16777216 := shr_eq 24 (by omega) hv
+  have s16 : aFxShrInt v 16 = v / 65536 := shr_eq 16 (by omega) hv
+  have s8 : aFxShrInt v 8 = v / 256 := shr_eq 8 (by omega) hv
+  have s22 : aFxShrInt v 22 = v / 4194304 := shr_eq 22 (by omega) hv
+  have s20 : aFxShrInt v 20 = v / 1048576 := shr_eq 20 (by omega) hv
+  have s17 : aFxShrInt v 17 = v / 131072 := shr_eq 17 (by omega) hv
+  have small : forall x : Int, 0 <= x /\ x < 4294967296 -> aFxWrap x = x := fun x hx => wr (by unfold Fx; omega)
+  simp only [browser_render_math_ipv4_private_p_typed, s24, s16, s8, s22, s20, s17, Bool.or_eq_true, decide_eq_true_eq,
+    small v (by omega), small (v / 16777216) (by omega), small (v / 65536) (by omega), small (v / 256) (by omega),
+    small (v / 4194304) (by omega), small (v / 1048576) (by omega), small (v / 131072) (by omega), small 0 (by omega),
+    small 10 (by omega), small 127 (by omega), small 224 (by omega), small 401 (by omega), small 2753 (by omega),
+    small 25353 (by omega), small 43518 (by omega), small 49320 (by omega), small 2822734096 (by omega),
+    small 12582912 (by omega), small 12582914 (by omega), small 12605539 (by omega), small 12989284 (by omega),
+    small 13303921 (by omega), ip]
+  omega
+
+private theorem v4_push_eq {acc cur : Int} (ha : 0 <= acc /\ acc < 4294967296) (hc : 0 <= cur /\ cur <= 255) :
+    browser_render_math_v4_push_typed acc cur = acc * 256 + cur := by
+  have hs : aFxShlInt acc 8 = acc * 256 := shl_eq (a := acc) 8 (by omega) (by unfold Fx; omega)
+  simp only [browser_render_math_v4_push_typed, hs]
+  exact add_eq (by unfold Fx; omega) (by unfold Fx; omega) (by unfold Fx; omega)
+
+private theorem v4_done_eq {a : Int} (h0 : 0 <= a) (h1 : a < 1152921504606846976) :
+    browser_render_math_v4_done_typed a = if a / 4294967296 = 1 then a % 4294967296 else -1 := by
+  have hs : aFxShrInt a 32 = a / 4294967296 := shr_eq 32 (by omega) (by unfold Fx; omega)
+  have ha : aFxAndInt a 4294967295 = a % 4294967296 := and_low _ 32 4294967295 (by decide) (by omega)
+  simp only [browser_render_math_v4_done_typed, hs, ha, lits.2.1, wr (show Fx (a / 4294967296) by unfold Fx; omega), dite_eq_ite]
+
+/-- Four octets pushed by `browser.sec_url/parse-v4` onto its starting `1` give the address, highest octet first. -/
+theorem v4_octets_roundtrip {a b c d : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\ b <= 255) (hc : 0 <= c /\ c <= 255)
+    (hd : 0 <= d /\ d <= 255) :
+    browser_render_math_v4_done_typed (browser_render_math_v4_push_typed (browser_render_math_v4_push_typed
+      (browser_render_math_v4_push_typed (browser_render_math_v4_push_typed 1 a) b) c) d) = ip a b c d := by
+  rw [v4_push_eq (acc := 1) (by omega) ha, v4_push_eq (by omega) hb, v4_push_eq (by omega) hc, v4_push_eq (by omega) hd,
+    v4_done_eq (by omega) (by omega)]
+  unfold ip
+  split <;> omega
+
+/-- `browser.sec_url/parse-v4` refuses one, two and three octets, and refuses a fifth one through its test
+`a > 4294967295`, which stays off before the fourth octet. -/
+theorem v4_octet_count_exact {a b c d : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\ b <= 255) (hc : 0 <= c /\ c <= 255)
+    (hd : 0 <= d /\ d <= 255) :
+    browser_render_math_v4_done_typed (browser_render_math_v4_push_typed 1 a) = -1 /\
+    browser_render_math_v4_done_typed (browser_render_math_v4_push_typed (browser_render_math_v4_push_typed 1 a) b) = -1 /\
+    browser_render_math_v4_done_typed (browser_render_math_v4_push_typed (browser_render_math_v4_push_typed
+      (browser_render_math_v4_push_typed 1 a) b) c) = -1 /\
+    browser_render_math_v4_push_typed (browser_render_math_v4_push_typed (browser_render_math_v4_push_typed 1 a) b) c <= 4294967295 /\
+    4294967295 < browser_render_math_v4_push_typed (browser_render_math_v4_push_typed (browser_render_math_v4_push_typed
+      (browser_render_math_v4_push_typed 1 a) b) c) d := by
+  rw [v4_push_eq (acc := 1) (by omega) ha, v4_push_eq (by omega) hb, v4_push_eq (by omega) hc, v4_push_eq (by omega) hd,
+    v4_done_eq (by omega) (by omega), v4_done_eq (by omega) (by omega), v4_done_eq (by omega) (by omega)]
+  refine And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))) <;> first | omega | (split <;> omega)
+
+/-! ## Section 6: Axiom audit -/
 
 #print axioms pn17_pack_bounds
 #print axioms pn17_pack_roundtrip
@@ -1548,5 +1959,18 @@ theorem lerp_q16_between {a b f : Int} (ha : 0 <= a /\ a <= 255) (hb : 0 <= b /\
 #print axioms grad_frac_divisor_positive
 #print axioms lerp_q16_range
 #print axioms lerp_q16_between
+#print axioms ctr_pack_roundtrip
+#print axioms ctr_set_keeps_owner
+#print axioms aux_step_fields
+#print axioms aux_cnt_exact
+#print axioms rule_caps_exact
+#print axioms rule_caps_hold
+#print axioms cap_off_exact
+#print axioms mul_div_u8_exact
+#print axioms mul_div_u8_bounds
+#print axioms mul_div_u8_mono
+#print axioms ipv4_private_exact
+#print axioms v4_octets_roundtrip
+#print axioms v4_octet_count_exact
 
 end BrowserRenderMath
