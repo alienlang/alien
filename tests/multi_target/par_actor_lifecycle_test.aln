@@ -201,10 +201,13 @@
   (cat "(def- mk ((n i64) (acc (list i64))) -> (list i64)\n"
        "  (if (fx<= n 0) acc (mk (fx- n 1) (cons n acc))))\n"
        "(def- fill ((n i64) (keep bool)) -> i64 !actors\n"
-       "  (len (pmap (lambda ((i i64)) -> any\n"
-       "               (let ((l (mk (if (fx= i 0) n 1) nil))) (if keep l (len l)))) (list 0 1))))\n"
+       "  (progn (recv)\n"
+       "    (len (pmap (lambda ((i i64)) -> any\n"
+       "                 (let ((l (mk (if (fx= i 0) n 1) nil))) (if keep l (len l))))\n"
+       "               (list 0 1)))))\n"
        "(def- dies ((n i64) (keep bool)) -> bool !actors\n"
-       "  (progn (monitor (spawn fill (list n keep))) (eq (nth 2 (recv)) 'error)))\n"
+       "  (let ((p (spawn fill (list n keep))))\n"
+       "    (monitor p) (send p 0) (eq (nth 2 (recv)) 'error)))\n"
        "(def- cut ((lo i64) (hi i64)) -> i64 !actors\n"
        "  (let ((m (fxshr (fx+ lo hi) 1)))\n"
        "    (cond ((fx<= (fx- hi lo) 1) lo) ((dies m nil) (cut lo m)) (t (cut m hi)))))\n"
@@ -217,25 +220,26 @@
        "  (if (fx<= n 0) acc (queue (fx- n 1) (cons (future (nest 60 0)) acc))))\n"
        "(def- total ((fs (list any)) (acc i64)) -> i64 !actors\n"
        "  (if (null fs) acc (total (cdr fs) (fx+ acc (force (car fs))))))\n"
-       "(def- rounds ((n i64) (top i64) (acc i64)) -> i64 !actors\n"
-       "  (if (fx<= n 0) acc\n"
+       "(def- rounds ((n i64) (top i64) (dacc i64) (facc i64)) -> (list i64) !actors\n"
+       "  (if (fx<= n 0) (list dacc facc)\n"
        "    (let* ((fs (queue 100 nil)) (d (if (dies (fx- (fx+ top 1) (fxand n 3)) t) 1 0)))\n"
-       "      (rounds (fx- n 1) top (fx+ acc (fx+ d (total fs 0)))))))\n"
+       "      (rounds (fx- n 1) top (fx+ dacc d) (fx+ facc (total fs 0))))))\n"
        "(def main () -> i64 (!actors !io)\n"
-       "  (let ((c (cut 1000 200000)))\n"
-       "    (print (list (and (fx> c 1000) (fx< c 199999)) (rounds 40 c 0))) 0))\n"))
+       "  (let* ((c (cut 1000 200000)) (r (rounds 40 c 0 0)) (d (car r)) (f (nth 1 r))\n"
+       "         (ok (and (fx> c 1000) (fx< c 199999) (fx= d 40) (fx= f 480000000))))\n"
+       "    (print (if ok (list t f) (list nil c d f))) 0))\n"))
 
 ;; Repeat the pmap trap race in fresh processes with a 64 KiB nursery under a 1 MiB heap cap.
 (def- check-pmap-trap ((bin str) (left i64)) -> i64 (!io !fs-ro !exec)
   (cond
     ((fx< (sh/nproc) 3)
-     (print "[SKIP] par_actor_lifecycle pmap trap race: fewer than 3 CPUs available") 0)
+     (skip-or-fail "par_actor_lifecycle pmap trap race" "at least 3 CPUs"))
     ((fx= left 0)
      (print "PASS actor dying in pmap leaves nested par-lets alone (40 deaths, 10 processes)") 0)
     (t (let ((out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_MAX_HEAP=1048576"
                                 "timeout" "20" bin "--gc-size" "65536" "--call" "main")
                           "pmap trap race")))
-         (if (equal (first-line out) "(t 480000040)") (check-pmap-trap bin (fx- left 1))
+         (if (equal (first-line out) "(t 480000000)") (check-pmap-trap bin (fx- left 1))
            (error (cat "pmap trap race: " out)))))))
 
 ;;; (d) node-listen and connection slots.
