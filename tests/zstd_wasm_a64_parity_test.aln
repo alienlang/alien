@@ -584,7 +584,12 @@
               (qr1 (if (fx> (len qtgt) 0) (sh/exec-cmd (list objdump-bin "-d" (cat "--disassemble=" qtgt) obj) "") (vec 1 "" "")))
               (qb-asm (if (fx= (at qr1 0) 0) (at qr1 1) ""))
               (qb-add16 (count-sub qb-asm "add\tx16," 0 0))
-              (qb-hoist-ok (and (fx= (at qr0 0) 0) (fx= (at qr1 0) 0) (fx> (len qb-asm) 0) (fx<= qb-add16 14) (fx>= (string-find qb-asm "[x19," 0) 0)))
+              (qb-cs-base (or (fx>= (string-find qb-asm "[x19," 0) 0) (fx>= (string-find qb-asm "[x20," 0) 0)
+                              (fx>= (string-find qb-asm "[x21," 0) 0) (fx>= (string-find qb-asm "[x22," 0) 0)
+                              (fx>= (string-find qb-asm "[x23," 0) 0) (fx>= (string-find qb-asm "[x24," 0) 0)
+                              (fx>= (string-find qb-asm "[x25," 0) 0) (fx>= (string-find qb-asm "[x26," 0) 0)
+                              (fx>= (string-find qb-asm "[x27," 0) 0)))
+              (qb-hoist-ok (and (fx= (at qr0 0) 0) (fx= (at qr1 0) 0) (fx> (len qb-asm) 0) (fx<= qb-add16 14) qb-cs-base))
               (f2 (fx+ f1 (report qb-hoist-ok "AArch64 quad4-batch__pwf callee-saved base hoisting"
                                   (if qb-hoist-ok (cat "add_x16=" (str qb-add16))
                                     (cat "add_x16=" (str qb-add16) " rc0=" (str (at qr0 0)) " rc1=" (str (at qr1 0)) " err=" (st/trim (at qr0 2)) " " (st/trim (at qr1 2)))))))
@@ -677,6 +682,99 @@
          (f3 (fx+ f2 (report (check-a64-mov-m1-parser) "Wave 17B regression: AArch64 mov_-1 parser catches repeated GNU and LLVM materializations" ""))))
     (fx+ f3 (report (check-wasm-scanner-fc-sat) "Wave 17B regression: Pure-Alien Wasm scanner 0xfc trunc_sat 0-imm & fail-closed unnamed call" ""))))
 
+;; Pure-Alien source exercising Opus F1 (all 4 APIs on both wlg==6 frames) and Opus F2 (Frame A -> B + all 1..81 prefixes -> Frame B).
+(def- r3-audit-source () -> str
+  (cat
+    "(import zstd :as z)\n"
+    "(import zstd_wksp :as zw)\n"
+    "(import result :as res)\n"
+    "(def- hx-n ((c i64)) -> i64 (cond ((fx< c 58) (fx- c 48)) ((fx< c 91) (fx- c 55)) (t (fx- c 87))))\n"
+    "(def- hx-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (hx-lp s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (hx-n (byte s i)) 4) (hx-n (byte s (fx+ i 1))))))))\n"
+    "(def- hx ((s str)) -> str (hx-lp s 0 (len s) (strbuf-new (fxshr (len s) 1))))\n"
+    "(def- rep ((s str) (i i64) (n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb) (rep s (fx+ i 1) n (strbuf-push-str! sb s))))\n"
+    "(def- dc-eq? ((d &u8-vec) (want str)) -> bool\n"
+    "  (let ((n (z/dctx-decoded-len d)))\n"
+    "    (and (fx= n (len want)) (equal (if (fx<= n 0) \"\" (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 d 0 n) 0 n)) want))))\n"
+    "(zw/def-zctx-wksp-runner r3-run!\n"
+    "  ((cases (list (tuple str i64 bool str)))) -> bool ()\n"
+    "  (zctx ftab fscr htab htab2)\n"
+    "  ((at (car cases) 0) 0 (at (car cases) 1) (z/empty-dictionary) 67108864 8388608)\n"
+    "  (null cases) t\n"
+    "  (z1 ft1 fs1 ht1 ht2)\n"
+    "  (let* ((tc (car cases)) (ok? (at tc 2)) (want (at tc 3)) (n (z/zctx-decoded-len z1))\n"
+    "         (pass? (if ok? (and (fx= n (len want)) (equal (z/zctx-err z1) \"\") (dc-eq? z1 want))\n"
+    "                  (and (fx< n 0) (fx> (len (z/zctx-err z1)) 0)))))\n"
+    "    (if (not pass?) nil (r3-run! (cdr cases) z1 ft1 fs1 ht1 ht2))))\n"
+    "(def- mk-pfx ((fa str) (fb str) (eb str) (i i64) (n i64) (acc (list (tuple str i64 bool str))))\n"
+    "  -> (values bool (list (tuple str i64 bool str)))\n"
+    "  (if (fx>= i n) (values t (reverse acc))\n"
+    "    (let* ((ce (vec (sub fa 0 i) i nil \"\")) (co (vec fb (len fb) t eb))\n"
+    "           (ok (r3-run! (list ce co) (z/make-zctx 0) (zw/make-zctx-ftab) (zw/make-zctx-fscr) (zw/make-zctx-htab) (zw/make-zctx-htab))))\n"
+    "      (if (not ok) (values nil nil) (mk-pfx fa fb eb (fx+ i 1) n (cons co (cons ce acc)))))))\n"
+    "(def main () -> str\n"
+    "  (let* ((f1 (hx \"28b52ffd200355000032800104e11f15360a00\"))\n"
+    "         (f2 (hx \"28b52ffd20085d000082c00104e1073f30de0100\"))\n"
+    "         (fa (hx \"28b52ffd6007004502000a04a4000a013c270003c4e3570a5906000600060006012202002a8a011080c108220100958008c080182410480720e3af0c63c32eb0d82ec236753dc30859133bd5d02d99401771\"))\n"
+    "         (ea (hx \"0302000000000100000000000100000000000100000000000100000000000100000000000100000000000100000000000102010000000000010000000000010000000000010000000000010000000000010201000000000001010000010001000000000001000000000001000000000001020100000000000101000001000100000000000100000000000100000000000102010001020006000102000000020000000400000001000000000001000000000001000202000000000001000000000001000000000001000000000001000000000001020100000000000100000000000100000000000002000002030202000000000101000201000002000101000102010000040000\"))\n"
+    "         (fb (hx \"28b52ffd607c007d0100640268656c6c6f20776f726c642c207365636f6e6420696e646570656e64656e74206672616d652001009e4aaa7a02\"))\n"
+    "         (eb (rep \"hello world, second independent frame \" 0 10 (strbuf-new 380)))\n"
+    "         (ok1 (and (match (z/decompress f1) ((res/Ok s) (equal s \"ABA\")) (_ nil))\n"
+    "                   (match (z/decompress f2) ((res/Ok s) (equal s \"BBABBBBA\")) (_ nil))))\n"
+    "         ((d1 !u8-vec) (z/decompress-into-u8! (z/make-dctx 64) f1)) (ok2a (dc-eq? d1 \"ABA\"))\n"
+    "         ((d2 !u8-vec) (z/decompress-into-u8! d1 f2)) (ok2b (dc-eq? d2 \"BBABBBBA\"))\n"
+    "         (ok3 (and (match (z/decompress-stream-budget f1 65536 8388608 4194304 16 16) ((res/Ok s) (equal s \"ABA\")) (_ nil))\n"
+    "                   (match (z/decompress-stream-budget f2 65536 8388608 4194304 16 16) ((res/Ok s) (equal s \"BBABBBBA\")) (_ nil))))\n"
+    "         (ok4 (r3-run! (list (vec f1 (len f1) t \"ABA\") (vec f2 (len f2) t \"BBABBBBA\"))\n"
+    "                       (z/make-zctx 0) (zw/make-zctx-ftab) (zw/make-zctx-fscr) (zw/make-zctx-htab) (zw/make-zctx-htab))))\n"
+    "    (bind ((okp bool) (all-c (list (tuple str i64 bool str))))\n"
+    "          (mk-pfx fa fb eb 1 (len fa) (list (vec fb (len fb) t eb) (vec fa (len fa) t ea)))\n"
+    "      (if (and ok1 ok2a ok2b ok3 ok4 okp\n"
+    "               (r3-run! all-c (z/make-zctx 0) (zw/make-zctx-ftab) (zw/make-zctx-fscr) (zw/make-zctx-htab) (zw/make-zctx-htab)))\n"
+    "        \"R3_AUDIT_PARITY_OK\" \"FAIL_R3_AUDIT\"))))\n"
+    "(def xa-cli-main () -> i64 !io (let ((s (main))) (progn (print s) (if (equal s \"R3_AUDIT_PARITY_OK\") 0 1))))\n"))
+
+;; Cross-target Opus F1 (wlg==6 4-API) + Opus F2 (reused wksp Frame A->B & 1..81 prefixes->B) parity on x86-64 -O1/-O2, AArch64, and Wasm32.
+(def- check-r3-audit-parity ((root str) (work str) (node-bin (? str)) (wasi-js str) (qemu-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rdir (cat work "/r3_audit"))
+         (_ (sh/mkdir-p rdir))
+         (src (cat rdir "/r3_audit_worker.aln"))
+         (_ (write-file src (r3-audit-source)))
+         (alien (cat root "/build/alien"))
+         (ldir (cat root "/lib"))
+         (x64-o1 (cat rdir "/r3_x64_o1"))
+         (x64-o2 (cat rdir "/r3_x64_o2"))
+         (a64-o2 (cat rdir "/r3_a64_o2"))
+         (w32-o2 (cat rdir "/r3_w32_o2.wasm"))
+         (win (cat rdir "/empty.bin"))
+         (wout (cat rdir "/w32_out.txt"))
+         (_ (write-file win ""))
+         (c1 (sh/exec-cmd (list alien "--lib-dir" ldir "-O1" "--file" src "--bin" x64-o1) ""))
+         (c2 (sh/exec-cmd (list alien "--lib-dir" ldir "-O2" "--file" src "--bin" x64-o2) ""))
+         (ca (sh/exec-cmd (list alien "--lib-dir" ldir "-O2" "--target" "aarch64-linux" "--file" src "--bin" a64-o2) ""))
+         (cw (sh/exec-cmd (list alien "--lib-dir" ldir "-O2" "--target" "wasm32-wasi" "--file" src "--out-obj" w32-o2) ""))
+         (rx1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list x64-o1) "") (vec 1 "" (at c1 2))))
+         (rx2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list x64-o2) "") (vec 1 "" (at c2 2))))
+         (f0 (fx+ (report (and (fx= (at rx1 0) 0) (equal (st/trim (at rx1 1)) "R3_AUDIT_PARITY_OK"))
+                          "R3 audit parity (Opus F1 wlg=6 4-API + Opus F2 wksp reuse 1..81): x86-64 -O1" (st/trim (at rx1 1)))
+                  (report (and (fx= (at rx2 0) 0) (equal (st/trim (at rx2 1)) "R3_AUDIT_PARITY_OK"))
+                          "R3 audit parity (Opus F1 wlg=6 4-API + Opus F2 wksp reuse 1..81): x86-64 -O2" (st/trim (at rx2 1)))))
+         (f1 (cond
+               ((not (fx= (at ca 0) 0)) (fx+ f0 (report nil "R3 audit parity: aarch64 -O2" (at ca 2))))
+               ((null qemu-bin) (progn (print "[SKIP] R3 audit parity: aarch64 -O2 (qemu-aarch64 not found)") f0))
+               (t (let* ((ra (sh/exec-cmd (list qemu-bin a64-o2) "")) (ra-s (st/trim (at ra 1))))
+                    (fx+ f0 (report (and (fx= (at ra 0) 0) (equal ra-s "R3_AUDIT_PARITY_OK"))
+                                    "R3 audit parity (Opus F1 wlg=6 4-API + Opus F2 wksp reuse 1..81): aarch64 -O2" ra-s)))))))
+    (cond
+      ((not (fx= (at cw 0) 0)) (fx+ f1 (report nil "R3 audit parity: wasm32 -O2" (at cw 2))))
+      ((null node-bin) (progn (print "[SKIP] R3 audit parity: wasm32 -O2 (node not found)") f1))
+      (t (let* ((rw (sh/exec-cmd (list node-bin "--no-warnings" wasi-js w32-o2 win wout) ""))
+                (rw-s (if (fx= (at rw 0) 0) (st/trim (read-file wout)) (at rw 2))))
+           (fx+ f1 (report (and (fx= (at rw 0) 0) (equal rw-s "R3_AUDIT_PARITY_OK"))
+                           "R3 audit parity (Opus F1 wlg=6 4-API + Opus F2 wksp reuse 1..81): wasm32 -O2" rw-s)))))))
+
 ;; Run full parity suite inside `work`, returning failure count (caller always removes `work`).
 (def- run-suite ((root str) (work str) (zstd-bin str) (node-bin (? str)) (qemu-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((worker-aln (cat work "/zstd_worker.aln"))
@@ -743,8 +841,120 @@
                    (progn (print "[SKIP] qemu-aarch64 not found: skipping AArch64 execution") f1)
                    (verify-target-workloads "aarch64-qemu-O2" "a64" b-a64 "" qemu-bin "" work wls f1)))
              (f3 (verify-target-workloads "x86-64-O2" "x64" b-x64 "" "" "" work wls f2))
-             (f4 (fx+ f3 (check-a64-codegen root work worker-aln))))
-        (fx+ f4 (check-w17b-regressions root work node-bin wasi-js qemu-bin))))))
+             (f4 (fx+ f3 (check-a64-codegen root work worker-aln)))
+             (f5 (fx+ f4 (check-w17b-regressions root work node-bin wasi-js qemu-bin)))
+             (f6 (fx+ f5 (check-r3-audit-parity root work node-bin wasi-js qemu-bin))))
+        (fx+ f6 (check-stdlib-cache-xaoa root work))))))
+
+;; Imported `--lib-dir` module expanding `zw/zctx-wksp-step!` and `zw/wksp-try-fast-1blk!` inside `def`s (zero `stdlib-cache-bypass`!).
+(def- stdlib-cache-runner-mod-src () -> str
+  (cat "(module wksp_cache_mod\n"
+       "  (export step-lp-mod try-b1-mod)\n"
+       "  (import zstd :as z)\n"
+       "  (import zstd_wksp :as zw)\n"
+       "  (def step-lp-mod ((s str) (dc z/Dictionary) (dst !u8-vec) (ft (!i64-vec 1280)) (fs (!i32-vec 320)) (ht (!i32-vec 2048)) (ht2 (!i32-vec 2048))) -> !u8-vec\n"
+       "    (zw/zctx-wksp-step! (s dc dst ft fs ht ht2) (d1 ft1 fs1 ht1 ht21)\n"
+       "      (if (zw/wksp-active? fs1) (step-lp-mod s dc d1 ft1 fs1 ht1 ht21) d1)))\n"
+       "  (def try-b1-mod ((s str) (dst !u8-vec) (du u8-vec) (ft (!i64-vec 1280)) (fs (!i32-vec 320)) (ht (!i32-vec 2048)) (ht2 (!i32-vec 2048))) -> !u8-vec\n"
+       "    (zw/wksp-try-fast-1blk! (dst s 0 (len s) 67108864 8388608 du ft fs ht ht2) (d1 _ft1 _fs1 _ht1 _ht2) d1)))\n"))
+
+;; Pure XAOA-cached caller importing `wksp_cache_mod` (zero top-level macros, so 0 `stdlib-cache-bypass`!).
+(def- stdlib-cache-mod-caller-src () -> str
+  (cat "(import zstd :as z)\n(import zstd_wksp :as zw)\n(import wksp_cache_mod :as wcm)\n(import result :as r)\n"
+       "(def- hn ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))\n"
+       "(def- hl ((s str) (i i64) (o !strbuf)) -> str\n"
+       "  (if (fx= i (len s)) (strbuf-to-str o) (hl s (fx+ i 2) (strbuf-push-byte! o (fxor (fxshl (hn (byte s i)) 4) (hn (byte s (fx+ i 1))))))))\n"
+       "(def- hex ((s str)) -> str (hl s 0 (strbuf-new (fxshr (len s) 1))))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((fr (hex \"28b52ffd200529000048454c4c4f\"))\n"
+       "         (ok0 (match (z/decompress fr) ((r/Ok s) (equal s \"HELLO\")) ((r/Err _) nil)))\n"
+       "         (dc (z/empty-dictionary))\n"
+       "         ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (z/make-zctx-fscr) fr 0 (len fr) dc 1024 1024))\n"
+       "         ((d1 !u8-vec) (wcm/step-lp-mod fr dc (z/make-dctx 64) (z/make-zctx-ftab) fs0 (z/make-zctx-htab) (z/make-zctx-htab)))\n"
+       "         ((d2 !u8-vec) (wcm/try-b1-mod fr d1 (u8-vec-make 0 0) (z/make-zctx-ftab) (z/make-zctx-fscr) (z/make-zctx-htab) (z/make-zctx-htab))))\n"
+       "    (print (if (and ok0 (fx> (u8-vec-len d2) 0)) \"SCM_OK\" \"SCM_BAD\")) 0))\n"))
+
+;; Top-level caller importing XAOA-cached `wksp_cache_mod` and expanding `zw/def-zctx-wksp-runner` on `x86-64` and `aarch64-linux`.
+(def- stdlib-cache-runner-src () -> str
+  (cat "(import zstd :as z)\n(import zstd_wksp :as zw)\n(import wksp_cache_mod :as wcm)\n(import result :as r)\n"
+       "(def- hn ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))\n"
+       "(def- hl ((s str) (i i64) (o !strbuf)) -> str\n"
+       "  (if (fx= i (len s)) (strbuf-to-str o) (hl s (fx+ i 2) (strbuf-push-byte! o (fxor (fxshl (hn (byte s i)) 4) (hn (byte s (fx+ i 1))))))))\n"
+       "(def- hex ((s str)) -> str (hl s 0 (strbuf-new (fxshr (len s) 1))))\n"
+       "(zw/def-zctx-wksp-runner run-one ((fr str) (dc z/Dictionary) (done bool)) -> i64 nil\n"
+       "  (dst ftab fscr htab htab2) (fr 0 (len fr) dc 67108864 8388608) done (z/dctx-decoded-len dst)\n"
+       "  (d1 ft1 fs1 ht1 ht21) (run-one fr dc t d1 ft1 fs1 ht1 ht21))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((fr (hex \"28b52ffd200529000048454c4c4f\"))\n"
+       "         (ok0 (match (z/decompress fr) ((r/Ok s) (equal s \"HELLO\")) ((r/Err _) nil)))\n"
+       "         (dc (z/empty-dictionary))\n"
+       "         ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (z/make-zctx-fscr) fr 0 (len fr) dc 1024 1024))\n"
+       "         ((d1 !u8-vec) (wcm/step-lp-mod fr dc (z/make-dctx 64) (z/make-zctx-ftab) fs0 (z/make-zctx-htab) (z/make-zctx-htab)))\n"
+       "         ((d2 !u8-vec) (wcm/try-b1-mod fr d1 (u8-vec-make 0 0) (z/make-zctx-ftab) (z/make-zctx-fscr) (z/make-zctx-htab) (z/make-zctx-htab)))\n"
+       "         (ok2 (fx> (u8-vec-len d2) 0))\n"
+       "         (n1 (run-one fr dc nil d2 (z/make-zctx-ftab) (z/make-zctx-fscr) (z/make-zctx-htab) (z/make-zctx-htab))))\n"
+       "    (print (if (and ok0 ok2 (fx= n1 5)) \"SCR_OK\" \"SCR_BAD\")) 0))\n"))
+
+;; Parse `"stdlib H/T hits"` from `--stdlib-cache` compiler output (`(-1 . -1)` when absent).
+(def- sc-parse-uint ((s str) (i i64) (n i64) (acc i64) (any? bool)) -> (pair i64 i64)
+  (if (fx>= i n) (cons (if any? acc -1) i)
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (sc-parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t)
+        (cons (if any? acc -1) i)))))
+
+(def- sc-hits-pair ((out str)) -> (pair i64 i64)
+  (let ((ix (string-find out "stdlib " 0)))
+    (if (fx< ix 0) (cons -1 -1)
+      (let* ((n (len out)) (p1 (sc-parse-uint out (fx+ ix 7) n 0 nil)) (h (car p1)) (j (cdr p1)))
+        (if (or (fx< h 0) (fx>= j n) (not (fx= (byte out j) 47))) (cons -1 -1)
+          (let* ((p2 (sc-parse-uint out (fx+ j 1) n 0 nil)) (tot (car p2)) (k (cdr p2)))
+            (if (or (fx< tot 0) (not (fx= (string-find out " hits" k) k))) (cons -1 -1)
+              (cons h tot))))))))
+
+;; Verify `--stdlib-cache` `-O2` XAOA-compiles imported `wksp_cache_mod` cleanly (0 bypasses/errors, cold==warm parity on x86-64 & aarch64).
+(def- check-stdlib-cache-xaoa ((root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien (cat root "/build/alien")) (orig-lib (cat root "/lib"))
+         (tlib (cat work "/tlib")) (_tl (sh/mkdir-p tlib))
+         (_cp (sh/exec-cmd (list "sh" "-c" "cp -R \"$1\"/* \"$2\"/" "cp-lib" orig-lib tlib) ""))
+         (_wm (write-file (cat tlib "/wksp_cache_mod.aln") (stdlib-cache-runner-mod-src)))
+         (sc (cat work "/sc_0700")) (_ (sh/mkdir-p sc)) (_c (sh/exec-cmd (list "chmod" "0700" sc) ""))
+         (s1 (cat work "/sc_mod_caller.aln")) (s2 (cat work "/sc_runner.aln"))
+         (_w1 (write-file s1 (stdlib-cache-mod-caller-src))) (_w2 (write-file s2 (stdlib-cache-runner-src)))
+         (bx1c (cat work "/sc_mod_x64_cold")) (ba1c (cat work "/sc_mod_a64_cold"))
+         (bx1w (cat work "/sc_mod_x64_warm")) (ba1w (cat work "/sc_mod_a64_warm"))
+         (bx2 (cat work "/sc_run_x64")) (ba2 (cat work "/sc_run_a64"))
+         (c1 (sh/exec-cmd (list alien "-O2" "--stdlib-cache" sc "--lib-dir" tlib "--file" s1 "--bin" bx1c) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--stdlib-cache" sc "--lib-dir" tlib "--file" s1 "--bin" ba1c) ""))
+         (c3 (sh/exec-cmd (list alien "-O2" "--stdlib-cache" sc "--lib-dir" tlib "--file" s1 "--bin" bx1w) ""))
+         (c4 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--stdlib-cache" sc "--lib-dir" tlib "--file" s1 "--bin" ba1w) ""))
+         (c5 (sh/exec-cmd (list alien "-O2" "--stdlib-cache" sc "--lib-dir" tlib "--file" s2 "--bin" bx2) ""))
+         (c6 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--stdlib-cache" sc "--lib-dir" tlib "--file" s2 "--bin" ba2) ""))
+         (r1c (if (fx= (at c1 0) 0) (sh/exec-cmd (list bx1c "--call" "main") "") (vec 1 "" "")))
+         (r1w (if (fx= (at c3 0) 0) (sh/exec-cmd (list bx1w "--call" "main") "") (vec 1 "" "")))
+         (r2 (if (fx= (at c5 0) 0) (sh/exec-cmd (list bx2 "--call" "main") "") (vec 1 "" "")))
+         (eq-x (and (fx= (at c1 0) 0) (fx= (at c3 0) 0) (equal (read-file bx1c) (read-file bx1w))))
+         (eq-a (and (fx= (at c2 0) 0) (fx= (at c4 0) 0) (equal (read-file ba1c) (read-file ba1w))))
+         (h1 (sc-hits-pair (cat (at c1 1) (at c1 2)))) (h2 (sc-hits-pair (cat (at c2 1) (at c2 2))))
+         (h3 (sc-hits-pair (cat (at c3 1) (at c3 2)))) (h4 (sc-hits-pair (cat (at c4 1) (at c4 2))))
+         (hits-ok? (and (fx= (car h1) 0) (fx>= (cdr h1) 8)
+                        (fx= (car h2) 0) (fx>= (cdr h2) 8)
+                        (fx= (car h3) (cdr h1)) (fx= (cdr h3) (cdr h1))
+                        (fx= (car h4) (cdr h2)) (fx= (cdr h4) (cdr h2))))
+         (mod-out (cat (at c1 1) (at c1 2) (at c2 1) (at c2 2) (at c3 1) (at c3 2) (at c4 1) (at c4 2)))
+         (all-out (cat mod-out (at c5 1) (at c5 2) (at c6 1) (at c6 2)))
+         (clean? (and hits-ok?
+                      (fx< (string-find mod-out "stdlib-cache-bypass" 0) 0)
+                      (fx< (string-find all-out "canonical compile" 0) 0)
+                      (fx< (string-find all-out "XAOA compile failed" 0) 0)
+                      (fx< (string-find all-out "Uniqueness error" 0) 0)))
+         (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at c4 0) 0)
+                  (fx= (at c5 0) 0) (fx= (at c6 0) 0) clean? eq-x eq-a
+                  (fx= (at r1c 0) 0) (fx>= (string-find (at r1c 1) "SCM_OK" 0) 0)
+                  (fx= (at r1w 0) 0) (fx>= (string-find (at r1w 1) "SCM_OK" 0) 0)
+                  (fx= (at r2 0) 0) (fx>= (string-find (at r2 1) "SCR_OK" 0) 0))))
+    (report ok "Sol HIGH-1 + Opus LOW-2 + Astra LOW-1: 0700 --stdlib-cache -O2 wksp_cache_mod cold(0/N)->warm(N/N) reuse (x86-64 & aarch64)"
+      (if ok (cat "x64=" (str (car h3)) "/" (str (cdr h3)) " a64=" (str (car h4)) "/" (str (cdr h4)) " hits, cold==warm byte-exact, SCM_OK + SCR_OK") all-out))))
 
 ;; Main entry point running the cross-target Zstd differential, throughput, memory, and codegen parity suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
