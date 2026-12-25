@@ -1,15 +1,17 @@
 ;;; bench/media/gen_fixtures.aln -- writes the raw tiles the scored fixtures are built from (design Section 9.2).
-;;; Decodes the 49 AlienPic sample photos (examples/alienpic/assets/photos/photo_<i>.jpg, 640x480) to raw RGB8 tiles and the
+;;; Decodes the 49 AlienPic sample photos (examples/alienpic/assets/photos/<world>/photo_<i>.jpg, 640x480) to raw RGB8 tiles and the
 ;;; first composited frame of the AlienTouch capture (docs/assets/showcases/touch-iteration-ios.gif) to raw RGBA8, all from the
 ;;; checked-out repository; bench/media/c/media_arms.c prep then builds the mosaics and encodes the fixtures, and the
 ;;; runner records every fixture by SHA-256 in results.json.
-;;; Run: build/alien -O2 --lib-dir lib --file bench/media/gen_fixtures.aln --run main --args '("<repo>" "<out-dir>")'
+;;; Run: build/alien -O2 --lib-dir lib --lib-dir examples/alienpic --file bench/media/gen_fixtures.aln --run main \
+;;;        --args '("<repo>" "<out-dir>")'
 
 (import result :as res)
 (import image :as img)
 (import image_codec :as c)
 (import jpeg :as jpeg)
 (import gif :as gif)
+(import assets.photo_paths :as pp)
 
 ;; Unwraps a Result or aborts.
 (def- (ok a) ((r (res/Result a str))) -> a
@@ -17,7 +19,7 @@
 
 ;; Decodes photo_i.jpg to raw RGB8 as tile_i.rgb; returns its "WxHxC" shape.
 (def- dump-jpeg ((root str) (dir str) (i i64)) -> str !fs
-  (let* ((src (read-file (cat root "/examples/alienpic/assets/photos/photo_" (str i) ".jpg")))
+  (let* ((src (read-file (cat root "/examples/alienpic/assets/photos/" (pp/photo-path i))))
          (im (jpeg/jpegdecoded-image (ok (jpeg/jpeg-decode src)))))
     (if (not (and (fx= (img/image-width im) 640) (fx= (img/image-height im) 480) (fx= (img/image-channels im) 3)))
       (error (cat "photo_" (str i) ".jpg is not 640x480 RGB"))

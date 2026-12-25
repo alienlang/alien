@@ -642,16 +642,20 @@
 ;; pinned-commit path at its current repository path so gen_fixtures.aln reads one layout from src or a live checkout.
 (def- extract-sources ((t0 Tools) (src str)) -> i64 (!fs !exec !try)
   (progn
-    (sh/mkdir-p (sh/path-join src "docs/assets/showcases"))
-    (sh/mkdir-p (sh/path-join src "examples/alienpic/assets/photos"))
     (extract-each t0 src (cons (cons "docs/assets/touch-iteration-ios.gif" "docs/assets/showcases/touch-iteration-ios.gif")
-                               (photo-paths 0 nil)))))
+                               (photo-pairs (photo-files t0) nil)))))
 
-;; The 49 AlienPic photo paths as (path at the pinned commit . current repository path) pairs.
-(def- photo-paths ((i i64) (acc (list (pair str str)))) -> (list (pair str str))
-  (if (fx>= i 49) (reverse acc)
-    (photo-paths (fx+ i 1) (cons (cons (cat "examples/alienpic/assets/photo_" (str i) ".jpg")
-                                       (cat "examples/alienpic/assets/photos/photo_" (str i) ".jpg")) acc))))
+;; The first 49 AlienPic photo files under assets/photos/, printed by the shared map from photo number to file.
+(def- photo-files ((t0 Tools)) -> (list str) (!fs-ro !exec !try)
+  (let ((xs (s/split-lines (step (tools-root t0) (list (alien-run-of t0) "--lib-dir" "lib" "--lib-dir" "examples/alienpic"
+                                                         "examples/alienpic/assets/list_photo_paths.aln" "49")))))
+    (if (fx= (length xs) 49) xs (error "bench/media: list_photo_paths.aln did not list 49 photos"))))
+
+;; (path at the pinned commit . current repository path) pairs of photo files, which kept their base names when they moved.
+(def- photo-pairs ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs) (reverse acc)
+    (photo-pairs (cdr xs) (cons (cons (cat "examples/alienpic/assets/" (sh/basename (car xs)))
+                                      (cat "examples/alienpic/assets/photos/" (car xs))) acc))))
 
 ;; Writes each pinned-commit file (car) to its current repository path (cdr) under src.
 (def- extract-each ((t0 Tools) (src str) (files (list (pair str str)))) -> i64 (!fs !exec !try)
@@ -661,7 +665,10 @@
            (r (sh/exec-in-dir (tools-root t0) nil (list (tools-git t0) "show" (cat (fixture-commit) ":" old-p)) "")))
       (if (not (fx= (at r 0) 0))
         (error (cat "cannot read " old-p " at commit " (fixture-commit) " (needs a full clone)"))
-        (progn (write-file (sh/path-join src (cdr (car files))) (at r 1)) (extract-each t0 src (cdr files)))))))
+        (let ((dst (sh/path-join src (cdr (car files)))))
+          (sh/mkdir-p (sh/dirname dst))
+          (write-file dst (at r 1))
+          (extract-each t0 src (cdr files)))))))
 
 ;; Generates every fixture set and checks the scored ones against the manifest; returns (name sha bytes) rows.
 (def- make-fixtures ((t0 Tools) (scratch str) (c-arm str) (golden-gen str)) -> (list (list str)) (!io !fs !fs-ro !exec !try)
@@ -672,8 +679,8 @@
       (sh/mkdir-p fx)
       (sh/mkdir-p (sh/path-join scratch "acceptance"))
       (extract-sources t0 src)
-      (step (tools-root t0) (list (tools-alien t0) "-O2" "--lib-dir" "lib" "--file" "bench/media/gen_fixtures.aln" "--run" "main"
-                                  "--args" (str (list src fx))))
+      (step (tools-root t0) (list (tools-alien t0) "-O2" "--lib-dir" "lib" "--lib-dir" "examples/alienpic"
+                                  "--file" "bench/media/gen_fixtures.aln" "--run" "main" "--args" (str (list src fx))))
       (cstep (list c-arm "prep" fx))
       (cstep (list c-arm "prep-report" fx))
       (cstep (list golden-gen "acceptance" (sh/path-join scratch "acceptance")))

@@ -432,7 +432,7 @@
                     (mk-ap-job env dir "ap-os" "alienpic/mvc/alienos_app" 'marker "[PASS] alienpic/mvc/alienos_app"
                       (list "-O2" "--file" "examples/alienpic/mvc/alienos_app.aln" "--run" "main"))
                     (mk-ap-job env dir "ap-univ" "alienpic/mvc/test_universal_alienpic" 'ret42 "42"
-                      (list "-O2" "--file" "examples/alienpic/mvc/test_universal_alienpic.aln" "--run" "main"))
+                      (list "-O2" "--lib-dir" "examples/alienpic" "--file" "examples/alienpic/mvc/test_universal_alienpic.aln" "--run" "main"))
                     (mk-ap-job env dir "ap-priv" "alienpic/mvc/test_privacy_wh_ml" 'marker "ALL PRIVACY+WH+ML TESTS PASSED!"
                       (list "--acr" "-O2" "--file" "examples/alienpic/mvc/test_privacy_wh_ml.aln" "--run" "main"))))
          (cli-job (if fast nil (list (mk-cli-job env)))))

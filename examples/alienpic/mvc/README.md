@@ -28,7 +28,7 @@ Multi-platform **Universal AlienMVC + AlienDB** reference app organized **progre
 ./build/alien --strict-types --lib-dir lib --file examples/alienpic/mvc/touch_app.aln --run main
 ./build/alien --strict-types --lib-dir lib --file examples/alienpic/mvc/desktop_app.aln --run main
 ./build/alien --lib-dir lib --file examples/alienpic/mvc/alienos_app.aln --run main
-./build/alien --lib-dir lib --file examples/alienpic/mvc/test_universal_alienpic.aln --run main
+./build/alien --lib-dir lib --lib-dir examples/alienpic --file examples/alienpic/mvc/test_universal_alienpic.aln --run main
 
 # Levels 2-4: Verified Privacy + AlienDW AQL + Alien-ML + Lean Cert Freshness E2E
 ./build/alien --acr --lib-dir lib --file examples/alienpic/mvc/test_privacy_wh_ml.aln --run main

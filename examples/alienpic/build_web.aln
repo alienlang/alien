@@ -9,6 +9,7 @@
 (import str :as s)
 (import touch.aot_wasm32 :as aw)
 (import touch.web_bundle :as wb)
+(import assets.photo_paths :as pp)
 
 ;; Abort build with diagnostic message if an invariant or budget fails.
 (def- need ((ok bool) (msg str)) -> bool
@@ -28,13 +29,13 @@
 (def- sha-hex ((b str)) -> str
   (s/bytes-to-hex (sha256 b)))
 
-;; Copy a list of files from src-dir into dst-dir, returning (rel . bytes) pairs.
+;; Copy a list of files from src-dir flat into dst-dir, returning (rel . bytes) pairs. A name may carry a source folder.
 (def- copy-files ((src-dir str) (dst-dir str) (rel-prefix str)
                   (names (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !fs !try)
   (if (null names)
     (reverse acc)
-    (let* ((nm (car names))
-           (raw (read-file (cat src-dir "/" nm)))
+    (let* ((raw (read-file (cat src-dir "/" (car names))))
+           (nm (sh/basename (car names)))
            (dst (cat dst-dir "/" nm)))
       (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
       (copy-files src-dir dst-dir rel-prefix (cdr names)
@@ -105,6 +106,10 @@
 (def- numbered-names ((pfx str) (i i64) (acc (list str))) -> (list str)
   (if (< i 0) acc (numbered-names pfx (- i 1) (cons (cat pfx (str i) ".jpg") acc))))
 
+;; File names of paths, without their folders.
+(def- base-names ((paths (list str)) (acc (list str))) -> (list str)
+  (if (null paths) (reverse acc) (base-names (cdr paths) (cons (sh/basename (car paths)) acc))))
+
 ;; Consolidate all 7 ext/touch/web core ES modules via touch.web_bundle into one
 ;; collision-free, zero-waterfall slim alien_touch_web.mjs bundle (omitting unused legacy boot()).
 (def- bundle-core-js ((web-core str)) -> str (!fs-ro !try)
@@ -139,9 +144,11 @@
          (icons (list "icon-192.png" "icon-512.png"))
          (svg-icons (list "icon_feed.svg" "icon_worlds.svg" "icon_studio.svg"))
          (icons-src (cat app-dir "/assets/icons"))
-         (photo-names (numbered-names "photo_" 239 nil))
+         (photo-files (pp/photo-paths (pp/photo-count)))
          (avatar-names (numbered-names "avatar_" 11 nil))
-         (media (append photo-names avatar-names)))
+         (media (append (base-names photo-files nil) avatar-names)))
+    ;; The app loads photo_0 to photo_239. This list does not come from the map, so a wrong map cannot ship fewer photos.
+    (need (equal (base-names photo-files nil) (numbered-names "photo_" 239 nil)) "photo_paths.aln does not list photo_0.jpg to photo_239.jpg once each")
     (need
       (and (sh/mkdir-p stage) (sh/mkdir-p icons-tmp) (sh/mkdir-p media-tmp))
       "mkdir staging failed")
@@ -190,7 +197,7 @@
                             (cons "styles.css" css-raw)))
            (icon-entries (append (copy-files icons-tmp stage "assets/" icons nil)
                                  (copy-files icons-src stage "assets/" svg-icons nil)))
-           (media-entries (append (copy-files (cat app-dir "/assets/photos") media-tmp "media/" photo-names nil)
+           (media-entries (append (copy-files (cat app-dir "/assets/photos") media-tmp "media/" photo-files nil)
                                   (copy-files (cat app-dir "/assets/avatars") media-tmp "media/" avatar-names nil)))
            (all-v (append core-list icon-entries))
            (mgen (sub (sha-hex (hash-lines media-entries "")) 0 12))

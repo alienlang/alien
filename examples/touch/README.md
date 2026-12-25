@@ -102,7 +102,7 @@ build/alien-run --no-cache examples/touch/emit_bytecode.aln \
   examples/touch/alienpic.aln /tmp/alien-touch-artifacts/alienpic.ambc
 ```
 
-The full `AlienPic` editorial asset library (240 bespoke 640x480 alien photos across 6 worlds plus 12 dedicated creator profile avatars) is checked in under [`examples/alienpic/assets/`](../alienpic/assets/) ([`photos/photo_0..239.jpg`](../alienpic/assets/photos/) and [`avatars/avatar_0..11.jpg`](../alienpic/assets/avatars/); see [`examples/alienpic/README.md`](../alienpic/README.md)). For minimal synthetic smoke tests, you can also generate the 6 legacy deterministic alien-world PNGs:
+The full `AlienPic` editorial asset library (240 bespoke 640x480 alien photos across 6 worlds plus 12 dedicated creator profile avatars) is checked in under [`examples/alienpic/assets/`](../alienpic/assets/) ([`photos/<world>/photo_0..239.jpg`](../alienpic/assets/photos/) and [`avatars/avatar_0..11.jpg`](../alienpic/assets/avatars/); see [`examples/alienpic/README.md`](../alienpic/README.md)). For minimal synthetic smoke tests, you can also generate the 6 legacy deterministic alien-world PNGs:
 
 ```sh
 build/alien-run --lib-dir lib examples/touch/alienpic_gen_assets.aln \

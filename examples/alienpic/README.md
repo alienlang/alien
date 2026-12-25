@@ -39,7 +39,7 @@ cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/Loc
 
 ## 3. Native Android Host (Views + Compose Bridge)
 
-Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/touch/android/compose/AlienComposeBridge.kt`) can run the same app via Direct ARM64 AOT or `alienpic.ambc` (`./examples/alienpic/android/build_android_bundle.aln`) by bundling `examples/alienpic/assets/photos/photo_0..239.jpg` and `examples/alienpic/assets/avatars/avatar_0..11.jpg` into `res/drawable/`.
+Android hosts (`ext/touch/android/`: `AlienTouchHost`, `AlienViewReconciler`, `AlienNativeRegistries`, and the opt-in `ext/touch/android/compose/AlienComposeBridge.kt`) can run the same app via Direct ARM64 AOT or `alienpic.ambc` (`./examples/alienpic/android/build_android_bundle.aln`) by bundling `examples/alienpic/assets/photos/<world>/photo_0..239.jpg` (photo `i` is in the folder of world `i % 6`, see [`assets/photo_paths.aln`](assets/photo_paths.aln)) and `examples/alienpic/assets/avatars/avatar_0..11.jpg` into `res/drawable/`.
 
 ## 4. Zero-Server Full-Stack Web Playground (Web · DB · Warehouse · ML)
 
@@ -55,7 +55,7 @@ Launch the live GitHub Pages deployment at **[https://alienlang.github.io/alien/
 To see AlienPic sharing **one pure AlienMVC schema** ([`mvc/alienpic_schema.aln`](mvc/alienpic_schema.aln)) and **one checked AlienDB store** ([`mvc/alienpic_store.aln`](mvc/alienpic_store.aln)) across **Web SSR/REST/SyncBroker**, **AlienTouch (`AM_PROFILE_UI_V1`)**, **Native Desktop (`DiskDb` + `DisplayList` PNG)**, and **AlienOS (2-domain capability isolation + compositor IPC)**, see [`examples/alienpic/mvc/README.md`](mvc/README.md), the **[Alien App Builder Guide](../../docs/app-builder.md)**, and the **[AlienMVC User Guide](../../docs/mvc.md)**.
 
 ```sh
-./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
+./build/alien --lib-dir lib --lib-dir examples/alienpic --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
 ```
 
 ## 4. AlienPic Studio (Opt-In Companion Mobile Pillar Bridges)

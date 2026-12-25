@@ -1,0 +1,22 @@
+;;; examples/alienpic/assets/photo_paths.aln -- The one map from an AlienPic photo number to its file under photos/.
+;;; Photo i shows world i % 6 (post pid uses photo pid % 240 and world pid % 6 in ../alienpic.aln), so each of the six
+;;; world folders holds 40 photos. App asset ids, served URLs and bundled resource names stay the flat photo_<i>.jpg.
+;;; Import it with examples/alienpic on the module path. Imports cannot reach a parent directory, so scripts in sibling
+;;; directories run list_photo_paths.aln instead.
+
+(module assets.photo_paths
+  (export photo-count photo-path photo-paths)
+
+  ;; Number of bundled photos, numbered from 0.
+  (def photo-count () -> i64 240)
+
+  ;; Path of photo i relative to assets/photos/, for example europa/photo_0.jpg.
+  (def photo-path ((i i64)) -> str
+    (cat (at (vec "europa" "mars" "kepler" "pandora" "titan" "gliese") (fxmod i 6)) "/photo_" (str i) ".jpg"))
+
+  (def- photo-paths-loop ((i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (photo-paths-loop (fx- i 1) (cons (photo-path i) acc))))
+
+  ;; Paths of the first n photos, in photo order.
+  (def photo-paths ((n i64)) -> (list str)
+    (photo-paths-loop (fx- n 1) nil)))
