@@ -7,7 +7,6 @@
           cap-at cmp-slices cbor-span-utf8? cbor-tape-root-kind cbor-tape-skip cbor-tape-find-text-key
           cbor-tape-decode-raw cbor-tape-emit-top)
   (import json_scan :as scan)
-
   ;; Maps negative internal error codes to exact public "cbor: ..." error strings.
   (def err-msg ((code i64)) -> str
     (case code
@@ -50,26 +49,20 @@
       (-37 "cbor: expected a bounded proper list")
       (-38 "cbor: expected a (key . value) entry")
       (else "cbor: invalid array element")))
-
   ;; Result of a successful CBOR preorder tape decode (or nil on bail/error).
   (struct CborTapeRes (tv i64-vec) (tlen i64) (bytes i64) (nodes i64) (depth i64) (endp i64))
-
   ;; Saturating upper cap so summary byte and node counts stay bounded within fixnums.
   (def cap-at ((x i64) (lim i64)) -> i64 (if (fx> x lim) lim x))
-
   ;; Canonical head length in bytes (1, 2, 3, 5, or 9) for an unsigned 64-bit argument.
   (def head-size ((hi i64) (lo i64)) -> i64
     (cond ((fx> hi 0) 9) ((fx< lo 24) 1) ((fx< lo 256) 2) ((fx< lo 65536) 3) (t 5)))
-
   ;; Appends a 16-bit big-endian integer using one little-endian 16-bit strbuf push.
   (def put16 ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
-
   ;; Appends a 32-bit big-endian integer using one little-endian 32-bit strbuf push.
   (def put32 ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u32! sb (fxor (fxor (fxand (fxshr v 24) 255) (fxshl (fxand (fxshr v 16) 255) 8))
                                (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24)))))
-
   ;; Writes the shortest big-endian CBOR head for major type mt and 64-bit argument (hi, lo).
   (def wire-head ((mt i64) (hi i64) (lo i64) (sb !strbuf)) -> !strbuf
     (let ((ib (fxshl mt 5)))
@@ -79,7 +72,6 @@
         ((fx< lo 256) (strbuf-push-u16! sb (fxor (fxor ib 24) (fxshl lo 8))))
         ((fx< lo 65536) (put16 (strbuf-push-byte! sb (fxor ib 25)) lo))
         (t (put32 (strbuf-push-byte! sb (fxor ib 26)) lo)))))
-
   ;; Inner wordwise slice comparator over pre-validated s[a..a+n) and s[b..b+n).
   (def- cmp-slices-go ((s str) (a i64) (b i64) (n i64)) -> i64
     (cond
@@ -89,17 +81,14 @@
       ((fx<= n 0) 0)
       (t (let ((x (byte s a)) (y (byte s b)))
            (cond ((fx< x y) -1) ((fx> x y) 1) (t (cmp-slices-go s (fx+ a 1) (fx+ b 1) (fx- n 1))))))))
-
   ;; Compares n-byte slices s[a..a+n) and s[b..b+n) lexicographically via 32-bit big-endian loads (O(1) bounds guard).
   (def cmp-slices ((s str) (a i64) (b i64) (n i64)) -> i64
     (let ((slen (len s)))
       (if (or (fx<= n 0) (fx< a 0) (fx< b 0) (fx> a slen) (fx> b slen) (fx> n (fx- slen a)) (fx> n (fx- slen b)))
         0
         (cmp-slices-go s a b n))))
-
   ;; 8-byte high-bit mask 0x8080808080808080 folded at macro-expansion time as a compile-time constant.
   (defmacro u64-hi80 () (* 128 72340172838076673))
-
   ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 16B->8B u64 SWAR ASCII skips and zero-reload hit extraction.
   (def- cbor-utf8-loop ((s str) (i i64) (end i64)) -> bool
     (cond
@@ -133,7 +122,6 @@
                (let ((b (byte s i)))
                  (if (fx< b 128) (cbor-utf8-loop s (fx+ i 1) end)
                    (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (cbor-utf8-loop s (fx+ i k) end))))))))))
-
   ;; Validates UTF-8 on pre-bounds-checked s[p..p+n) with inline <=48B 8-byte u64 SWAR ASCII fast path.
   (def- cbor-utf8-fast ((s str) (p i64) (n i64)) -> bool
     (let ((end (fx+ p n)))
@@ -162,7 +150,6 @@
                  (cbor-utf8-loop s (fx+ p 16) end)))
              (cbor-utf8-loop s p end))))
         (t (cbor-utf8-loop s p end)))))
-
   ;; Validates UTF-8 on s[p..p+n) with 8-byte u64 SWAR ASCII fast path and O(1) bounds guard.
   (def cbor-span-utf8? ((s str) (p i64) (n i64)) -> bool
     (let ((slen (len s)))
@@ -170,11 +157,9 @@
         ((or (fx< n 0) (fx< p 0) (fx> p slen) (fx> n (fx- slen p))) nil)
         ((fx= n 0) t)
         (t (cbor-utf8-fast s p n)))))
-
   ;; Static 512-byte table mapping each byte 0..255 at index 2*b to its 2 lowercase ASCII hex chars.
   (def hex-tbl () -> str
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
-
   ;; Inner hex encoder over validated slice b[i..n) and >=512-byte table tbl.
   (def- hex-loop-go ((sb !strbuf) (b str) (i i64) (n i64) (tbl str)) -> !strbuf
     (cond
@@ -186,13 +171,11 @@
          (hex-loop-go (strbuf-push-u32! s1 (fxor h2 (fxshl h3 16))) b (fx+ i 4) n tbl)))
       ((fx< i n) (hex-loop-go (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl (byte b i) 1))) b (fx+ i 1) n tbl))
       (t sb)))
-
   ;; Appends lowercase hex for bytes [i, n) of b, writing 8 hex chars (4 input bytes) per step (O(1) bounds guard).
   (def hex-loop ((sb !strbuf) (b str) (i i64) (n i64) (tbl str)) -> !strbuf
     (if (or (fx< i 0) (fx< n i) (fx> n (len b)) (fx< (len tbl) 512))
       sb
       (hex-loop-go sb b i n tbl)))
-
   ;; Inner hex decoder over validated even-length slice h[i..n) and >=128-byte lookup table utbl.
   (def- unhex-loop-go ((sb !strbuf) (h str) (i i64) (n i64) (utbl str)) -> (? str)
     (cond
@@ -214,31 +197,26 @@
            (let ((a (fx- (byte utbl c0) 48)) (b (fx- (byte utbl c1) 48)))
              (if (fx>= (fxor a b) 16) nil (unhex-loop-go (strbuf-push-byte! sb (fxor (fxshl a 4) b)) h (fx+ i 2) n utbl))))))
       (t (strbuf-to-str sb))))
-
   ;; Decodes hex pairs from offset i of h into sb (O(1) bounds/even-length/table guard before SWAR loop).
   (def unhex-loop ((sb !strbuf) (h str) (i i64) (n i64) (utbl str)) -> (? str)
     (if (or (fx< i 0) (fx< n i) (fx> n (len h)) (not (fx= (fxand (fx- n i) 1) 0)) (fx< (len utbl) 128))
       nil
       (unhex-loop-go sb h i n utbl)))
-
   ;; Positive infinity.
   (def pos-inf () -> f64 (f64/ 1.0 0.0))
   ;; A quiet NaN.
   (def nan-val () -> f64 (f64- (pos-inf) (pos-inf)))
   ;; Exact binary64 value of binary16 bits h via the half-precision widen primitive.
   (def half-val ((h i64)) -> f64 (f16-bits->f32 h))
-
   ;; Exact binary64 value of binary32 bits b via inline hardware f32-bits->f64 (NaN payloads collapse to canonical +qNaN).
   (def single-val ((b i64)) -> f64
     (let ((v (f32-bits->f64 b)))
       (if (f64= v v) v (bits->f64 9221120237041090560))))
-
   ;; Loads an already-bounded binary64 in one operation; keeps NaN payloads separately for key equivalence.
   (def double-val ((s str) (i i64) (hi i64) (lo i64)) -> f64
     (if (and (fx= (fxand hi 2146435072) 2146435072) (fx> (fxor (fxand hi 1048575) lo) 0))
       (if (fx>= hi 2147483648) (f64* (nan-val) -1.0) (nan-val))
       (bytes-f64be-at s i)))
-
   ;; Reconstructs binary64 directly from (hi, lo) 32-bit limbs with zero-alloc fixnum scaling for common exponents.
   (def double-from-limbs ((hi i64) (lo i64)) -> f64
     (let ((e (fxand (fxshr hi 20) 2047)) (neg (fx>= hi 2147483648)))
@@ -249,7 +227,6 @@
                (if neg -2.6414726556783262e+269 2.6414726556783262e+269)))
         ((fx< e 256) (let ((x (bits->f64 (fxor (fxshl (fxand hi 2147483647) 32) lo)))) (if neg (f64* x -1.0) x)))
         (t (bits->f64 (+ (* hi 4294967296) lo))))))
-
   ;; True when the low k bits of m are zero.
   (def- low-zero? ((m i64) (k i64)) -> bool (fx= (fxand m (fx- (fxshl 1 k) 1)) 0))
   ;; Shortest exact IEEE form of sign sg, exponent e, and 53-bit significand m as (values ai hi lo).
@@ -267,12 +244,10 @@
        (let ((f (fx- m 4503599627370496)))
          (values 27 (fxor (fxshl sg 31) (fxor (fxshl (fx+ e 1023) 20) (fxshr f 32))) (fxand f 4294967295))))
       (t (let ((k (fxshr m (fx- -1022 e)))) (values 27 (fxor (fxshl sg 31) (fxshr k 32)) (fxand k 4294967295))))))
-
   ;; Reinterprets a dynamic value only after checking its runtime representation.
   (def- (narrow a b) ((v a)) -> b (let ((k 1)) (vec-ref (vec 0 v) k)))
   ;; Extracts a fixnum IEEE-754 bit pattern from a scaled float whose biased exponent is < 256.
   (def- f64-fix-bits ((x f64)) -> i64 (narrow (f64->bits x)))
-
   ;; Scales a positive float with biased exponent in [0..1024] into [0..255] and adds base to its exponent.
   (def- f64-parts-low ((ax f64) (base i64)) -> (values i64 i64)
     (let* ((sc (cond ((f64< ax 1.2882297539194267e-231) 1.0) ((f64< ax 7.458340731200207e-155) 1.727233711018889e-77)
@@ -282,7 +257,6 @@
                       ((f64< ax 4.3180842775472223e-78) 510) ((f64< ax 0.25) 765) (t 770)))
            (b (f64-fix-bits (f64* ax sc))))
       (values (fx+ (fx+ (fxshr b 52) off) base) (fxand b 4503599627370495))))
-
   ;; Scales any positive finite binary64 into biased exponent [0..255] so f64->bits stays a zero-alloc fixnum.
   (def- f64-parts ((ax f64)) -> (values i64 i64)
     (cond
@@ -290,7 +264,6 @@
        (let ((b (f64-fix-bits (f64* ax 1.8928834978668395e-270)))) (values (fx+ (fxshr b 52) 896) (fxand b 4503599627370495))))
       ((f64< ax 1.1754943508222875e-38) (f64-parts-low ax 0))
       (t (f64-parts-low (f64* ax 2.2250738585072014e-308) 1022))))
-
   ;; Shortest lossless encoding of x as (values ai hi lo) without BigInt or string allocation.
   (def float-canon ((x f64)) -> (values i64 i64 i64)
     (cond
@@ -301,13 +274,11 @@
              (bind ((e i64) (m i64)) (f64-parts ax)
                (if (fx= e 0) (values 27 (fxor (fxshl sg 31) (fxshr m 32)) (fxand m 4294967295))
                  (canon-bits sg (fx- e 1023) (fx+ m 4503599627370496)))))))))
-
   ;; Left-aligns a NaN significand to the binary64 mantissa width for Section 5.6.1 equivalence.
   (def nan-fraction ((x f64) (ai i64) (hi i64) (lo i64)) -> i64
     (if (f64= x x) 0
       (case ai (25 (fxshl (fxand lo 1023) 42)) (26 (fxshl (fxand lo 8388607) 29))
             (else (fxor (fxshl (fxand hi 1048575) 32) lo)))))
-
   ;; Checks shortest float width from incoming IEEE limbs, short-circuiting non-narrowable mantissas.
   (def preferred-float? ((ai i64) (hi i64) (lo i64)) -> bool
     (case ai
@@ -320,7 +291,6 @@
                     ((not (fx= (fxand lo 536870911) 0)) t)
                     (t (let ((m (fxor 4503599627370496 (fxor (fxshl (fxand hi 1048575) 32) lo))))
                          (bind ((a i64) (_h i64) (_l i64)) (canon-bits 0 (fx- e 1023) m) (fx= a 27)))))))))
-
   ;; O(1) root kind classification with immediate structural sanity checks (rejects forged root lies without full traversal).
   (def cbor-tape-root-kind ((src str) (tv i64-vec) (tlen i64) (cb i64) (ck i64) (td i64)) -> sym
     (if (or (fx<= tlen 0) (fx> tlen (i64-vec-len tv)) (fx<= cb 0) (fx> cb 67108865) (fx<= ck 0) (fx< td 0) (fx> td 512)) 'invalid
@@ -355,7 +325,6 @@
                   (if (and (fx>= hi 0) (fx<= hi 4294967295) (fx>= lo 0) (fx<= lo 4294967295) (preferred-float? 27 hi lo)) 'float 'invalid))
                 'invalid))
           (else 'invalid)))))
-
   ;; Skips rem complete items starting at tape index i (O(1) stack; guards counts against 61-bit fixnum wraparound).
   (def cbor-tape-skip ((tv i64-vec) (i i64) (tlen i64) (rem i64)) -> i64
     (cond
@@ -370,7 +339,6 @@
              (6 (cbor-tape-skip tv (fx+ i 1) tlen rem))
              (10 (if (fx>= i (fx- tlen 1)) -1 (cbor-tape-skip tv (fx+ i 2) tlen rem)))
              (else -1))))))
-
   ;; Searches a root map CTape directly for UTF-8 text key ks without allocating; returns value tape index, -1 absent, -2 bail.
   (def- find-text-key-loop ((src str) (slen i64) (tv i64-vec) (i i64) (tlen i64) (left i64) (ks str) (kn i64)) -> i64
     (cond
@@ -386,29 +354,24 @@
                  ((and (fx= n kn) (string-eq-at src off ks)) (fx+ i 1))
                  (t (let ((nxt (cbor-tape-skip tv (fx+ i 1) tlen 1)))
                       (if (fx< nxt 0) -2 (find-text-key-loop src slen tv nxt tlen (fx- left 1) ks kn)))))))))))
-
   ;; Entry point for direct zero-alloc top-level text-key lookup on a CTape map.
   (def cbor-tape-find-text-key ((src str) (tv i64-vec) (tlen i64) (ks str)) -> i64
     (if (or (fx<= tlen 0) (fx> tlen (i64-vec-len tv))) -2
       (let* ((w0 (i64-vec-ref tv 0)) (k0 (fxand w0 15)))
         (if (not (fx= k0 5)) -2
           (find-text-key-loop src (len src) tv 1 tlen (fxshr w0 4) ks (len ks))))))
-
   ;; Inline 16-bit big-endian strbuf append without cross-call overhead.
   (defmacro put16-in (sb v)
     `(let ((__p16 ,v)) (strbuf-push-u16! ,sb (fxor (fxand (fxshr __p16 8) 255) (fxshl (fxand __p16 255) 8)))))
-
   ;; Inline 32-bit big-endian strbuf append without cross-call overhead.
   (defmacro put32-in (sb v)
     `(let ((__p32 ,v))
        (strbuf-push-u32! ,sb (fxor (fxor (fxand (fxshr __p32 24) 255) (fxshl (fxand (fxshr __p32 16) 255) 8))
                                    (fxor (fxshl (fxand (fxshr __p32 8) 255) 16) (fxshl (fxand __p32 255) 24))))))
-
   ;; Inline canonical CBOR head byte length for unsigned 64-bit argument (hi, lo).
   (defmacro head-size-in (hi lo)
     `(let ((__hh ,hi) (__hl ,lo))
        (cond ((fx> __hh 0) 9) ((fx< __hl 24) 1) ((fx< __hl 256) 2) ((fx< __hl 65536) 3) (t 5))))
-
   ;; Packs a pre-validated CBOR map key s[off..off+n) for O(1) deterministic comparison (<=6B inline, >=7B tagged).
   (def- cbor-pack-key ((s str) (off i64) (n i64)) -> i64
     (case n
@@ -420,7 +383,6 @@
       (5 (fxor 1407374883553280 (fxor (fxshl (bytes-u32be-at s off) 8) (byte s (fx+ off 4)))))
       (6 (fxor 1688849860263936 (fxor (fxshl (bytes-u32be-at s off) 16) (bytes-u16be-at s (fx+ off 4)))))
       (else (fxor 36028797018963968 (fxor (fxshl n 27) off)))))
-
   ;; Compares previous packed key prev against current key (off, n, cur) in CBOR length-first deterministic order.
   (def- cbor-key-ord ((s str) (prev i64) (off i64) (n i64) (cur i64)) -> i64
     (cond
@@ -429,14 +391,11 @@
       ((fx< cur 36028797018963968) 1)
       (t (let ((pl (fxand (fxshr prev 27) 134217727)) (po (fxand prev 134217727)))
            (cond ((fx< pl n) -1) ((fx> pl n) 1) (t (cmp-slices-go s po off n)))))))
-
   ;; Copies src[i..n) into a fresh unique !i64-vec when growing the CBOR decode tape.
   (def- cbor-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst (cbor-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
-
   ;; Tail-called cold failure exit clearing sb so hot loops keep strbuf writability proofs intact.
   (def- cbor-emit-fail ((sb !strbuf)) -> !strbuf (strbuf-clear! sb))
-
   ;; Pops closed container/tag frames from i32 emit stack stk without mutating stk; returns (values top1 prev1 sdk1).
   (def- cbor-emit-pop-ro ((stk &i32-vec) (sdk i64)) -> (values i64 i64 i64)
     (let ((sp (fxand (fxshr sdk 28) 4095)))
@@ -449,7 +408,6 @@
             (2 (if (fx>= ptop 16) (values (fx- ptop 9) pprev sd1) (cbor-emit-pop-ro stk sd1)))
             (3 (cbor-emit-pop-ro stk sd1))
             (else (values 7 -1 sd1)))))))
-
   ;; Inline next-top transition for cbor-tape-emit: stays inside self-tail loop (returns -1 root done, -2 pop needed).
   (defmacro cbor-emit-next (sb1 stk src tv nit lr1 top prev sdk1)
     `(let ((__st (fxand ,top 7)))
@@ -458,7 +416,6 @@
            (fx- ,top (if (fx= __st 2) 9 8))
            (if (fx= ,top 7) -1 -2))
          ,prev ,sdk1)))
-
   ;; Pure next-top helper for cold CBOR emit steps (-1 root done, -2 pop needed).
   (def- cbor-next-top ((top i64)) -> i64
     (let ((st (fxand top 7)))
@@ -466,7 +423,6 @@
         ((and (fx<= st 2) (fx>= top 16)) (fx- top (if (fx= st 2) 9 8)))
         ((fx= top 7) -1)
         (t -2))))
-
   ;; Non-recursive cold emitter for multi-word/rare tape nodes returning !strbuf (cleared on failure),
   ;; keeping cbor-tape-emit 100% self-tail-recursive (O(1) stack under --wasm-no-tail-call).
   (def- cbor-emit-cold ((sb !strbuf) (src str) (tv i64-vec) (it i64) (lrem i64) (top i64) (prev i64) (w i64) (k i64)) -> !strbuf
@@ -505,7 +461,6 @@
                (cbor-emit-fail sb)
                (wire-head mt hi lo sb)))))
         (else (cbor-emit-fail sb)))))
-
   ;; Inline dispatch to non-recursive cbor-emit-cold followed by self-tail-call into cbor-tape-emit.
   (defmacro cbor-emit-call-cold (sb stk src tv it lrem top prev sdk1 w k)
     `(let* ((__l0 (strbuf-len ,sb))
@@ -517,13 +472,11 @@
                 (__nt (if __key? (fx+ ,top 1) (cbor-next-top ,top)))
                 (__pr1 (if __key? (cbor-pack-key ,src (fxshr ,w 32) (fxand (fxshr ,w 4) 268435455)) ,prev)))
            (cbor-tape-emit __sb1 ,stk ,src ,tv (fx+ ,it __adv) (fx- ,lrem (fx- __l1 __l0)) __nt __pr1 ,sdk1)))))
-
   ;; Inline byte-swap of a 32-bit unsigned value as a fixnum.
   (defmacro swap32-in (v)
     `(let ((__sw ,v))
        (fxor (fxor (fxand (fxshr __sw 24) 255) (fxand (fxshr __sw 8) 65280))
              (fxor (fxand (fxshl __sw 8) 16711680) (fxand (fxshl __sw 24) 4278190080)))))
-
   ;; Inline PWF-safe 7-byte u56 SWAR ASCII check for 7 <= n <= 35 (0 calls, preserves cbor-tape-loop__pwf!).
   (defmacro cbor-ascii-u56? (s a b n)
     `(cond
@@ -537,7 +490,6 @@
                           (if (fx> ,n 14) (bytes-u56-at ,s (fx+ ,a 7)) 0))
                     36170086419038336) 0))
        (t nil)))
-
   ;; One-way cold handoff from 9-param cbor-emit-fast into general cbor-tape-emit, unpacking mapst = acnt | mcnt<<5 | prev1<<10.
   (def- cbor-emit-handoff ((sb !strbuf) (src str) (tv i64-vec) (i i64) (tlen i64) (lrem i64)
                            (ck i64) (mapst i64) (rtd i64)) -> !strbuf
@@ -565,7 +517,6 @@
                     ((stk4 !i32-vec) (put (put (put stk3 sp2 mtop) (fx+ sp2 1) (fxand mprev 1073741823)) (fx+ sp2 2) (fxshr mprev 30))))
                (cbor-tape-emit sb stk4 src tv it lrem (fxshl acnt 3) -1
                                (fxor sdk-base (fxor (fxshl (fx+ sp2 3) 28) (fxshl (fx+ cd2 1) 40)))))))))))
-
   ;; Zero-phi <= 48B inline ASCII check for CBOR tstr spans (eliminates u64 phi merges on 17..48B strings).
   (defmacro cbor-ascii-le48? (s o2 e2 n2)
     `(cond
@@ -573,10 +524,13 @@
        ((fx<= ,n2 32)
         (u64= (u64-and (u64-or (u64-or (bytes-u64-at ,s ,o2) (bytes-u64-at ,s (fx+ ,o2 8)))
                                (u64-or (bytes-u64-at ,s (fx- ,e2 16)) (bytes-u64-at ,s (fx- ,e2 8)))) (u64-hi80)) 0))
+       ((fx<= ,n2 40)
+        (u64= (u64-and (u64-or (u64-or (u64-or (bytes-u64-at ,s ,o2) (bytes-u64-at ,s (fx+ ,o2 8)))
+                                       (bytes-u64-at ,s (fx+ ,o2 16)))
+                               (u64-or (bytes-u64-at ,s (fx- ,e2 16)) (bytes-u64-at ,s (fx- ,e2 8)))) (u64-hi80)) 0))
        (t (u64= (u64-and (u64-or (u64-or (u64-or (bytes-u64-at ,s ,o2) (bytes-u64-at ,s (fx+ ,o2 8)))
                                          (u64-or (bytes-u64-at ,s (fx+ ,o2 16)) (bytes-u64-at ,s (fx- ,e2 24))))
                                  (u64-or (bytes-u64-at ,s (fx- ,e2 16)) (bytes-u64-at ,s (fx- ,e2 8)))) (u64-hi80)) 0))))
-
   ;; Whole-map wire-run coalescing entry for tag(u16)+map(mv) in cbor-emit-fast (1 single L1d-hot strbuf-push-slice! per canonical map).
   (defmacro cbor-emit-tag-map-coalesce! (sb src tv i tlen lrem ck rtd v mv)
     `(let* ((__i2 (fx+ ,i 2)) (__m2 (fxshl ,mv 1)) (__slen (string-length ,src))
@@ -615,7 +569,6 @@
                     (fx- ,ck (fx+ 2 (fx- (fx- __ni __i2) __a3c))) __nms __rtd1))
                 (cbor-emit-fast __sb1 ,src ,tv __i2 ,tlen (fx- ,lrem 4) (fx- ,ck 2) (fxshl ,mv 5) __rtd1)))))
          (t (cbor-emit-fast (strbuf-push-u32! ,sb __u32) ,src ,tv __i2 ,tlen (fx- ,lrem 4) (fx- ,ck 2) (fxshl ,mv 5) __rtd1)))))
-
   ;; 100%-validating multi-map L1D-hot wire-run coalescer (chains up to 8 contiguous canonical tag(u16)+map(<=12) maps).
   ;; mcnt-a = mcnt(0..5) | arr3_ok(6); ch = mleft(0..4) | xmc(5..9) | a3cnt(10..15).
   ;; Returns (values ni nend nlrem (nma | (nprev1 << 8) | (xmc << 26) | (a3cnt << 31))).
@@ -642,28 +595,53 @@
                 (hi (let ((u (u64-shr bw 32))) (if (fixnump u) u 0))))
            (if (not (fx= (fxshr hi 24) 98))
              (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))
-             (let* ((w (i64-vec-ref tv i)) (w2 (i64-vec-ref tv (fx+ i 1))))
-               (if (or (not (fx= (fxand w 4294967295) 35)) (not (fx= (fxshr w 32) (fx+ end 1))))
+             (let ((w (i64-vec-ref tv i)))
+               (if (not (fx= w (fxor 35 (fxshl (fx+ end 1) 32))))
                  (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))
                  (let* ((cur (fxand (fxshr hi 8) 65535)) (p1 (fx+ cur 1)))
                    (if (or (and (not (fx= (fxand cur 32896) 0))
                                 (let ((b0 (fxshr cur 8))) (not (and (fx>= b0 194) (fx<= b0 223) (fx= (fxand cur 192) 128)))))
                            (fx<= p1 prev1))
                      (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))
-                     (let ((k2 (fxand w2 15)) (vb (fxand hi 255))
+                     (let ((w2 (i64-vec-ref tv (fx+ i 1))) (vb (fxand hi 255))
                            (lo (let ((u (u64-and bw 4294967295))) (if (fixnump u) u 0)))
                            (i2 (fx+ i 2)) (m1 (fx- mcnt-a 1)))
+                       (let ((k2 (fxand w2 15)))
                        (cond
                          ((fx= k2 0)
                           (let ((v (fxshr w2 4)))
                             (cond
                               ((fx= vb 26)
                                (if (and (fx>= v 65536) (fx< v 4294967296) (fx>= lrem 8) (fx= lo v))
-                                 (cbor-map-run-end src tv i2 (fx+ end 8) (fx- lrem 8) m1 p1 ch)
+                                 (if (and (fx> (fxand mcnt-a 63) 1) (fx>= lrem 12) (fx<= (fx+ end 12) slen))
+                                   (let* ((u4 (bytes-u32-at src (fx+ end 8))) (vb2 (fxshr u4 24)))
+                                     (if (and (fx= (fxand u4 8421631) 98)
+                                              (or (fx<= vb2 24) (and (fx>= vb2 244) (fx<= vb2 247)))
+                                              (fx= (i64-vec-ref tv i2) (fxor 35 (fxshl (fx+ end 9) 32))))
+                                       (let ((p2 (fx+ (fxor (fxand u4 65280) (fxand (fxshr u4 16) 255)) 1)))
+                                         (cond
+                                           ((and (fx< p1 p2) (not (fx= vb2 24))
+                                                 (fx= (i64-vec-ref tv (fx+ i 3)) (if (fx< vb2 24) (fxshl vb2 4) (fxor 7 (fxshl (fx- vb2 224) 4)))))
+                                            (cbor-map-run-end src tv (fx+ i 4) (fx+ end 12) (fx- lrem 12) (fx- m1 1) p2 ch))
+                                           ((and (fx< p1 p2) (fx= vb2 24) (fx>= lrem 13) (fx<= (fx+ end 13) slen)
+                                                 (let ((v2 (byte src (fx+ end 12)))) (and (fx>= v2 24) (fx= (i64-vec-ref tv (fx+ i 3)) (fxshl v2 4)))))
+                                            (cbor-map-run-end src tv (fx+ i 4) (fx+ end 13) (fx- lrem 13) (fx- m1 1) p2 ch))
+                                           (t (cbor-map-run-end src tv i2 (fx+ end 8) (fx- lrem 8) m1 p1 ch))))
+                                       (cbor-map-run-end src tv i2 (fx+ end 8) (fx- lrem 8) m1 p1 ch)))
+                                   (cbor-map-run-end src tv i2 (fx+ end 8) (fx- lrem 8) m1 p1 ch))
                                  (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
                               ((fx= vb 25)
                                (if (and (fx>= v 256) (fx< v 65536) (fx>= lrem 6) (fx= (fxshr lo 16) v))
-                                 (cbor-map-run-end src tv i2 (fx+ end 6) (fx- lrem 6) m1 p1 ch)
+                                 (if (and (fx> (fxand mcnt-a 63) 1) (fx>= lrem 10) (fx<= (fx+ end 10) slen) (fx= (fxand (fxshr lo 8) 255) 98))
+                                   (let* ((u2 (bytes-u16-at src (fx+ end 8))) (vb2 (fxshr u2 8))
+                                          (c2 (fxor (fxshl (fxand lo 255) 8) (fxand u2 255))) (p2 (fx+ c2 1)))
+                                     (if (and (fx= (fxand c2 32896) 0) (fx< p1 p2)
+                                              (or (fx< vb2 24) (and (fx>= vb2 244) (fx<= vb2 247)))
+                                              (fx= (i64-vec-ref tv i2) (fxor 35 (fxshl (fx+ end 7) 32)))
+                                              (fx= (i64-vec-ref tv (fx+ i 3)) (if (fx< vb2 24) (fxshl vb2 4) (fxor 7 (fxshl (fx- vb2 224) 4)))))
+                                       (cbor-map-run-end src tv (fx+ i 4) (fx+ end 10) (fx- lrem 10) (fx- m1 1) p2 ch)
+                                       (cbor-map-run-end src tv i2 (fx+ end 6) (fx- lrem 6) m1 p1 ch)))
+                                   (cbor-map-run-end src tv i2 (fx+ end 6) (fx- lrem 6) m1 p1 ch))
                                  (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
                               ((fx< vb 24)
                                (if (fx= vb v) (cbor-map-run-end src tv i2 (fx+ end 4) (fx- lrem 4) m1 p1 ch)
@@ -705,9 +683,8 @@
                                   (cbor-map-run-end src tv (fx+ i 6) (fx+ end tot) (fx- lrem tot) (fxand m1 63) p1 (fx+ ch 1024))
                                   (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
                               (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26)))))))
-                         (t (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26)))))))))))))))))
-
-  ;; Inline 2-write canonical array(3) (negint, f64, simple) emitter shared by mcnt==1 and general k2==4 arms of cbor-emit-fast.
+                         (t (values i end lrem (fxor mcnt-a (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))))))))))))))
+  ;; Inline 2-write canonical array(3) (negint, f64, simple) emitter for the mcnt==1 arm of cbor-emit-fast.
   (defmacro cbor-emit-arr3! (sb src tv i tlen lrem ck mapst rtd k4b ms-next fb)
     `(let ((__w3 (i64-vec-ref ,tv (fx+ ,i 2))) (__w4 (i64-vec-ref ,tv (fx+ ,i 3))) (__w6 (i64-vec-ref ,tv (fx+ ,i 5))))
        (if (and (fx= (fxand __w3 15) 1) (fx= (fxand __w4 15) 13) (fx= (fxand __w6 15) 7))
@@ -736,7 +713,6 @@
                  (t (cbor-emit-handoff ,sb ,src ,tv ,i ,tlen ,lrem ,ck ,mapst ,rtd))))
              (cbor-emit-handoff ,sb ,src ,tv ,i ,tlen ,lrem ,ck ,mapst ,rtd)))
          ,fb)))
-
   ;; 9-param fast CBOR emitter (mapst = acnt | mcnt<<5 | prev1<<10; rtd = rarr | dcap<<19 | tagged<<29).
   ;; Coalesces intra-map canonical 2B-key wire runs into 1 L1d-hot strbuf-push-slice! per map (works on both indef and definite CBOR).
   (def- cbor-emit-fast ((sb !strbuf) (src str) (tv i64-vec) (i i64) (tlen i64) (lrem i64)
@@ -820,12 +796,8 @@
                                           (cbor-emit-handoff sb src tv i tlen lrem ck mapst rtd))))
                                      ((and (fx= k2 4) (let ((c2 (fxshr w2 4))) (and (fx> c2 0) (fx< c2 24))))
                                       (let ((c2 (fxshr w2 4)))
-                                        (if (and (fx= c2 3) (fx< (fx+ i 5) tlen) (fx>= ck 5) (fx>= lrem 15))
-                                          (cbor-emit-arr3! sb src tv i tlen lrem ck mapst rtd (fxor k3b 2197815296) ms-next
-                                                           (cbor-emit-fast (strbuf-push-u32! sb (fxor k3b (fxshl (fxor 128 c2) 24)))
-                                                                           src tv i2 tlen (fx- lrem 4) ck2 (fxor ms-next c2) rtd))
-                                          (cbor-emit-fast (strbuf-push-u32! sb (fxor k3b (fxshl (fxor 128 c2) 24)))
-                                                          src tv i2 tlen (fx- lrem 4) ck2 (fxor ms-next c2) rtd))))
+                                        (cbor-emit-fast (strbuf-push-u32! sb (fxor k3b (fxshl (fxor 128 c2) 24)))
+                                                        src tv i2 tlen (fx- lrem 4) ck2 (fxor ms-next c2) rtd)))
                                      (t (cbor-emit-handoff sb src tv i tlen lrem ck mapst rtd)))))))))))))))))
         ((fx> acnt 0)
          (if (or (fx>= i tlen) (fx<= ck 0))
@@ -868,7 +840,6 @@
                      (cbor-emit-fast (strbuf-push-byte! sb (fxor 160 mv)) src tv (fx+ i 1) tlen (fx- lrem 1) (fx- ck 1) (fxshl mv 5)
                                      (fxand (fx- rtd 1) 536870911))))
                   (t (cbor-emit-handoff sb src tv i tlen lrem ck mapst rtd)))))))))))
-
   ;; Direct self-tail-recursive 9-param validating CBOR tape emitter (it = i | tlen<<28; top < 0 pops/finishes in-loop).
   (def- cbor-tape-emit ((sb !strbuf) (stk !i32-vec) (src str) (tv i64-vec) (it i64) (lrem i64) (top i64) (prev i64) (sdk i64)) -> !strbuf
     (let ((i (fxand it 268435455))
@@ -965,7 +936,6 @@
                                          stk src tv (fx+ it 2) (fx- lrem 9) top prev sdk1)
                          (cbor-emit-call-cold sb stk src tv it lrem top prev sdk1 w k)))))
                (else (cbor-emit-call-cold sb stk src tv it lrem top prev sdk1 w k)))))))))
-
   ;; Entry wrapper allocating the fixed i32 control stack only when general emitter is needed; fast-paths definite arrays when dcap >= 4.
   (def cbor-tape-emit-top ((src str) (tv i64-vec) (tlen i64) (l0 i64) (bend i64) (dcap i64) (ck i64) (sb !strbuf)) -> !strbuf
     (if (or (fx< dcap 0) (fx> dcap 512) (fx< tlen 0) (fx> tlen (i64-vec-len tv)) (fx< l0 0) (fx< bend l0) (fx> bend 67108864)
@@ -984,7 +954,6 @@
           (let (((stk !i32-vec) (i32-vec-make (fx+ (fx* (fx+ dcap 2) 3) 12) 0))
                 (sdk0 (fxor ck (fxor (fxshl 8 28) (fxshl dcap 50)))))
             (cbor-tape-emit sb stk src tv (fxshl tlen 28) lrem 7 -1 sdk0))))))
-
   ;; Pops closed decode frames from i32 stack stk without mutating stk; returns (values top1 prev1 sp-d1).
   (def- cbor-dec-pop-ro ((stk &i32-vec) (sp-d i64)) -> (values i64 i64 i64)
     (let ((sp (fxand sp-d 4095)))
@@ -999,19 +968,16 @@
             (4 (values (fx+ ptop 8) pprev sd1))
             (6 (values (fx+ ptop 7) pprev sd1))
             (else (values 7 -1 sd1)))))))
-
   ;; Tail-called cold completion allocating CborTapeRes outside the hot decode loop so cbor-tape-loop qualifies for __pwf.
   (def- cbor-tape-finish ((tv !i64-vec) (stk !i32-vec) (p1 i64) (ti1 i64) (sz1 i64) (krem1 i64) (sp-d i64)) -> (values (? CborTapeRes) i64)
     (let ((nodes (fx- (i32-vec-ref stk 0) krem1)) (maxd (fxand (fxshr sp-d 22) 1023)))
       (values (make-cbortaperes tv ti1 (cap-at sz1 67108865) nodes maxd p1) p1)))
-
   ;; Tail-called cold tape doubler allocating a larger !i64-vec outside cbor-tape-loop so the hot loop stays zero-alloc.
   (def- cbor-tape-grow ((tv !i64-vec) (stk !i32-vec) (s str) (n i64) (p i64) (ti i64) (sz i64) (krem i64) (top i64) (prev i64) (sp-d i64)) -> (values (? CborTapeRes) i64)
     (let ((cap (i64-vec-len tv)))
       (if (fx> cap 16777216) (values nil -38)
         (let* ((ncap (fxshl cap 1)) ((tv2 !i64-vec) (cbor-copy-i64 tv (i64-vec-make ncap 0) 0 ti)))
           (cbor-tape-loop tv2 stk s n p ti sz krem top prev sp-d)))))
-
   ;; Inline next-top transition for cbor-tape-loop: stays inside self-tail loop (returns -1 root done, -2 pop needed).
   (defmacro ct-next (tv1 stk1 s n p1 ti1 sz1 k1 top prev sp-d)
     `(let ((__st (fxand ,top 7)))
@@ -1022,7 +988,6 @@
            ((fx= ,top 7) -1)
            (t -2))
          ,prev ,sp-d)))
-
   ;; Non-recursive mt7 decoder (simple <20, simple>=24, f16, f32, invalid ai) returning (values np dsz w0) so cbor-tape-loop stays O(1) stack.
   (def- cbor-mt7-ro ((s str) (n i64) (p i64) (det bool) (ai i64)) -> (values i64 i64 i64)
     (cond
@@ -1044,7 +1009,6 @@
       ((fx= ai 31) (values -19 0 0))
       ((fx> ai 27) (values -17 0 0))
       (t (values -38 0 0))))
-
   ;; Inline value peek after a validated 2-byte CBOR map key; calls cbor-tape-loop directly on hit or falls through.
   (defmacro cbor-kv-fused (tv1 stk s n ke ti sz krem top cur sp-d)
     `(let* ((__b2 (byte ,s ,ke))
@@ -1089,7 +1053,6 @@
                  ((__stk1 !i32-vec) (put (put (put (put ,stk __sp (fx+ ,top 1)) (fx+ __sp 1) (fxand ,cur 1073741823)) (fx+ __sp 2) (fxshr ,cur 30)) (fx+ __sp 3) (fx+ ,ti 1))))
             (cbor-tape-loop (put ,tv1 (fx+ ,ti 1) 4) __stk1 ,s ,n (fx+ ,ke 1) (fx+ ,ti 2) (fx+ ,sz 3) (fx- ,krem 2) 4 -1 __sd1)))
          (t (cbor-tape-loop ,tv1 ,stk ,s ,n ,ke (fx+ ,ti 1) (fx+ ,sz 3) (fx- ,krem 1) (fx+ ,top 1) ,cur ,sp-d)))))
-
   ;; Flat O(1)-stack zero-alloc CBOR preorder tape decoder (top < 0 pops/finishes in-loop; 0 wr_slow on hot path).
   (def- cbor-tape-loop ((tv !i64-vec) (stk !i32-vec) (s str) (n i64) (p i64) (ti i64) (sz i64)
                         (krem i64) (top i64) (prev i64) (sp-d i64)) -> (values (? CborTapeRes) i64)
@@ -1220,11 +1183,9 @@
                                     (if (fx< hi 8388608)
                                       (cbor-tape-loop (put tv ti (fxor 6 (fxshl (fxor (fxshl hi 32) lo) 4))) stk1 s n q (fx+ ti 1) (fx+ sz hsz) k1 3 -1 sd1)
                                       (cbor-tape-loop (put (put tv ti (fxor 10 (fxshl hi 4))) (fx+ ti 1) lo) stk1 s n q (fx+ ti 2) (fx+ sz hsz) k1 3 -1 sd1)))))))))))))))))))
-
   ;; Stores scanner exit state (p, ti, status) into tv[cap-3..cap-1] (status 1=clean boundary, 0=handoff from tv[cap-6]).
   (def- ct-kv-done ((tv !i64-vec) (p i64) (ti i64) (st i64)) -> !i64-vec
     (let ((c (i64-vec-len tv))) (put (put (put tv (fx- c 3) p) (fx- c 2) ti) (fx- c 1) st)))
-
   ;; Inline zero-phi <= 48B ASCII UTF-8 check for cbor-kv-std-scan text values (zero calls on <= 48B pure ASCII).
   (defmacro cbor-kv-utf8-ok? (s st ln)
     `(cond
@@ -1235,7 +1196,6 @@
         (or (fx= (fxand (fxor (bytes-u32-at ,s ,st) (bytes-u32-at ,s (fx- (fx+ ,st ,ln) 4))) 2155905152) 0)
             (cbor-utf8-loop ,s ,st (fx+ ,st ,ln))))
        (t (cbor-utf8-fast ,s ,st ,ln))))
-
   ;; Inline map-boundary completion and next-map continuation inside PWF cbor-kv-std-scan (zero per-map calls or wr_slow).
   (defmacro cbor-kv-map-next! (tv s p ti rem)
     `(let* ((__n (string-length ,s)) (__cap (i64-vec-len ,tv))
@@ -1262,7 +1222,7 @@
                     (__ti0 (fx+ (fxshr (i64-vec-ref ,tv (fx- __cap 6)) 27) __ht))
                     ((__tv0 !i64-vec) (if (fx= __ind 1) (put ,tv __ti0 (fxor 5 (fxshl __done 4))) ,tv))
                     ((__tv1 !i64-vec) (put (put (put __tv0 (fx- __cap 9) __szm1) (fx- __cap 8) __rk1) (fx- __cap 7) __meta1)))
-               (if (or (fx= __rp2 1) (fx> (fx+ ,ti 48) __cap) (fx>= __pe __n) (fx<= __k2 2))
+               (if (or (fx= __rp2 1) (fx> (fx+ ,ti 160) __cap) (fx>= __pe __n) (fx<= __k2 2))
                  (ct-kv-done __tv1 __pe ,ti 1)
                  (let* ((__mdc (fxand (fxshr __szm1 48) 1023)) (__fl (fxshr __szm1 58))
                         (__b (byte ,s __pe))
@@ -1282,12 +1242,11 @@
                                        (fx- __cap 5) (fxor __mc2 (fxor (if __ind2 64 0) (fxor (if __ht2 128 0) (fxshl (fx+ __mp2 1) 8)))))
                                   (fx- __cap 4) __arm2)))
                        (cbor-kv-std-scan __tv3 ,s (fx+ __mp2 1) (fx+ __ti2 1) __mc2 -1)))))))))))
-
   ;; Tight 6-param 100%-self-tail-recursive PWF scanner for root-array streams of (optional tag + 2B-key CBOR maps).
   ;; Single cbor-kv-map-next! expansion (0 ok-bool), direct b2==89/120, unboxed ind, and u16/u32+4B lookahead cut decode insns & spills.
   (def- cbor-kv-std-scan ((tv !i64-vec) (s str) (p i64) (ti i64) (rem i64) (prev i64)) -> !i64-vec
-    (let* ((n (string-length s)) (cap (i64-vec-len tv))
-           (bw (if (and (fx> rem 0) (fx<= (fx+ p 8) n) (fx<= (fx+ ti 16) cap)) (u64-bswap (bytes-u64-at s p)) (u64-and 0 0)))
+    (let* ((n (string-length s))
+           (bw (if (and (fx> rem 0) (fx<= (fx+ p 8) n)) (u64-bswap (bytes-u64-at s p)) (u64-and 0 0)))
            (hi (let ((u (u64-shr bw 32))) (if (fixnump u) u 0))))
       (if (not (fx= (fxshr hi 24) 98))
         (cbor-kv-map-next! tv s p ti rem)
@@ -1353,7 +1312,7 @@
                                        s (fx+ st ln) (fx+ ti 2) (fx- rem 1) cur)
                      (ct-kv-done tv p ti 0))))
                 ((or (fx= b2 131) (fx= b2 159))
-                 (let ((aex (i64-vec-ref tv (fx- cap 4))) (ind (if (fx= b2 159) 1 0)))
+                 (let* ((cap (i64-vec-len tv)) (aex (i64-vec-ref tv (fx- cap 4))) (ind (if (fx= b2 159) 1 0)))
                    (if (or (fx< aex 0) (and (fx= ind 1) (fx= (fxand aex 1048576) 0)) (fx> (fx+ p 16) n))
                      (ct-kv-done tv p ti 0)
                      (let* ((b3 (fxshr lo 24))
@@ -1391,14 +1350,12 @@
                                          s (fx+ st ln) (fx+ ti 2) (fx- rem 1) cur)
                        (ct-kv-done tv p ti 0)))))
                 (t (ct-kv-done tv p ti 0)))))))))
-
   ;; Tail-called cold tape doubler for cbor-arr-map-scan (<=18 doublings max) so fast array scanner stays zero-alloc.
   (def- cbor-arr-map-grow ((tv !i64-vec) (s str) (pt i64) (szm i64) (rk i64) (meta i64)) -> (values (? CborTapeRes) i64)
     (let ((cap (i64-vec-len tv)))
       (if (fx> cap 16777216) (values nil -38)
         (let* ((ncap (fxshl cap 1)) ((tv2 !i64-vec) (cbor-copy-i64 tv (i64-vec-make ncap 0) 0 (fxshr pt 27))))
           (cbor-arr-map-scan tv2 s pt szm rk meta)))))
-
   ;; Zero-copy one-way map-boundary handoff from cbor-arr-map-scan into general cbor-tape-loop (reuses tv in place, 0 extra alloc).
   (def- cbor-arr-handoff ((tv !i64-vec) (s str) (pt i64) (szm i64) (rk i64) (meta i64)) -> (values (? CborTapeRes) i64)
     (let* ((rp1 (fxshr rk 18)) (fl (fxshr szm 58))
@@ -1410,7 +1367,6 @@
                   (fxor (fxshl mdc 32) (fxor (if (not (fx= (fxand fl 1) 0)) 4398046511104 0)
                                              (if (not (fx= (fxand fl 2) 0)) 8796093022208 0))))))))
       (cbor-tape-loop tv stk s (len s) (fxand pt 134217727) (fxshr pt 27) (fxand szm 134217727) (fxand rk 262143) top1 -1 sd1)))
-
   ;; Tight 6-param outer driver invoking fused PWF cbor-kv-std-scan once per grow/finish boundary (zero per-map calls).
   (def- cbor-arr-map-scan ((tv !i64-vec) (s str) (pt i64) (szm i64) (rk i64) (meta i64)) -> (values (? CborTapeRes) i64)
     (let ((n (len s)) (tcap (i64-vec-len tv))
@@ -1424,7 +1380,7 @@
         ((fx= rp1 1)
          (let ((sz (fxand szm 134217727)) (ic0 (fxand (fxshr szm 27) 262143)))
            (values (make-cbortaperes tv ti (cap-at sz 67108865) (fx+ 1 (fx- ic0 krem)) (fxand (fxshr szm 45) 7) p) p)))
-        ((fx> (fx+ ti 48) tcap) (cbor-arr-map-grow tv s pt szm rk meta))
+        ((fx> (fx+ ti 160) tcap) (cbor-arr-map-grow tv s pt szm rk meta))
         ((or (fx>= p n) (fx<= krem 2)) (cbor-arr-handoff tv s pt szm rk meta))
         (t
          (let* ((mdc (fxand (fxshr szm 48) 1023)) (fl (fxshr szm 58))
@@ -1451,7 +1407,6 @@
                (if (fx= st1 1)
                  (cbor-arr-map-scan tv1 s pt1 szm1 rk1 meta1)
                  (cbor-arr-handoff tv1 s pt0 szm1 rk1 meta1)))))))))
-
   ;; Cold entry check for arrays of (optional tag(u16) + >=5-pair/indef 2B-key CBOR maps); returns nil/-99 to fall back.
   (def- cbor-fast-entry ((s str) (n i64) (det bool) (indef bool) (mdc i64) (mic i64) (cap i64)) -> (values (? CborTapeRes) i64)
     (let* ((b0 (byte s 0)) (oind (and (fx= b0 159) (not det) indef))
@@ -1471,14 +1426,12 @@
                ((tv0 !i64-vec) (put (i64-vec-make cap 0) 0 (if oind 4 (fxor 4 (fxshl cnt 4))))))
           (cbor-arr-map-scan tv0 s (fxor q0 134217728) szm0 rk0 0))
         (values nil -99))))
-
   ;; Single general-path entry helper for cbor-tape-decode-raw so cbor-tape-loop has one non-handoff call site.
   (def- cbor-general-entry ((s str) (n i64) (det bool) (indef bool) (mdc i64) (mic i64) (cap i64)) -> (values (? CborTapeRes) i64)
     (let* (((tv !i64-vec) (i64-vec-make cap 0))
            ((stk !i32-vec) (put (i32-vec-make (fx+ (fx* (fx+ mdc 2) 4) 12) 0) 0 mic))
            (sd0 (fxor 8 (fxor (fxshl mdc 32) (fxor (if det 4398046511104 0) (if indef 8796093022208 0))))))
       (cbor-tape-loop tv stk s n 0 0 0 mic 7 -1 sd0)))
-
   ;; Entry point decoding a >= 256-byte container/tagged CBOR payload into a compact unboxed preorder tape; returns -38 to bail.
   (def cbor-tape-decode-raw ((s str) (n i64) (det bool) (indef bool) (mdc i64) (mic i64)) -> (values (? CborTapeRes) i64)
     (if (or (fx< n 0) (fx> n (len s)) (fx> n 67108864) (fx< mdc 0) (fx> mdc 512) (fx< mic 0) (fx> mic 67108864))
