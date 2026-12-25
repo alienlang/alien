@@ -7,7 +7,7 @@
     print-sexp-escape clamp-indent inc-indent print-spaces print-comments print-trail-comment print-trail-comments
     is-valid-al-float-p is-quote-node-p quote-node-inner
     sym-folded-eq-p join-strs
-    rope-cat2 rope-cat3 rope-cat4 rope-join rope-to-str rope-to-str-cap rope-short-single-line-p
+    rope-cat2 rope-cat3 rope-cat4 rope-join rope-join-rev-list rope-to-str rope-to-str-cap rope-short-single-line-p
     print-effects print-len-expr print-type-with print-type
     print-pattern print-datum print-case-key)
 
@@ -17,87 +17,61 @@
   ;; ---- Small list & string utilities ----
 
   ;; Maps a 4-bit nibble 0..15 to its lowercase ASCII hex byte code.
-  (def- hex-digit ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
+  (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
   ;; Clamps an indentation width into [0, 40] to bound output growth on deeply nested forms.
-  (def clamp-indent ((n i64)) -> i64
-    (cond
-      ((fx> n 40) 40)
-      ((fx< n 0) 0)
-      (t n)))
-
+  (def clamp-indent ((n i64)) -> i64 (cond ((fx> n 40) 40) ((fx< n 0) 0) (t n)))
   ;; Advances an indentation width by 2 spaces, clamped to [0, 40].
-  (def inc-indent ((indent i64)) -> i64
-    (clamp-indent (fx+ (clamp-indent indent) 2)))
+  (def inc-indent ((indent i64)) -> i64 (clamp-indent (fx+ (clamp-indent indent) 2)))
 
   ;; Returns a string of k ASCII spaces (clamped to [0, 40]) with fast paths for common small indents.
   (def print-spaces ((k i64)) -> str
     (let ((c (clamp-indent k)))
-      (case c
-        (0 "")
-        (2 "  ")
-        (4 "    ")
-        (6 "      ")
-        (8 "        ")
-        (else (sub "                                        " 0 c)))))
+      (case c (0 "") (2 "  ") (4 "    ") (6 "      ") (8 "        ")
+            (else (sub "                                        " 0 c)))))
 
   ;; Joins a list of strings with separator sep in O(output) via !strbuf.
   (def- join-loop ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb sep))))
-        (join-loop (cdr xs) sep nil (strbuf-push-str! sb1 (car xs))))))
+    (if (null xs) (strbuf-to-str sb)
+      (join-loop (cdr xs) sep nil (strbuf-push-str! (if first sb (strbuf-push-str! sb sep)) (car xs)))))
 
   ;; Joins a list of strings with separator sep.
   (def join-strs ((xs (list str)) (sep str)) -> str
-    (cond
-      ((null xs) "")
-      ((null (cdr xs)) (car xs))
-      (t (join-loop xs sep t (strbuf-new 64)))))
+    (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (join-loop xs sep t (strbuf-new 64)))))
 
   ;; ---- O(output) chunked rope helpers ----
 
   ;; Concatenates two rope fragments (str | nil | pair) in O(1) without copying.
-  (def rope-cat2 ((a any) (b any)) -> any
-    (cond
-      ((null a) b)
-      ((null b) a)
-      (t (cons a b))))
-
+  (def rope-cat2 ((a any) (b any)) -> any (cond ((null a) b) ((null b) a) (t (cons a b))))
   ;; Concatenates three rope fragments in O(1) without copying.
-  (def rope-cat3 ((a any) (b any) (c any)) -> any
-    (rope-cat2 a (rope-cat2 b c)))
-
+  (def rope-cat3 ((a any) (b any) (c any)) -> any (rope-cat2 a (rope-cat2 b c)))
   ;; Concatenates four rope fragments in O(1) without copying.
-  (def rope-cat4 ((a any) (b any) (c any) (d any)) -> any
-    (rope-cat2 (rope-cat2 a b) (rope-cat2 c d)))
+  (def rope-cat4 ((a any) (b any) (c any) (d any)) -> any (rope-cat2 (rope-cat2 a b) (rope-cat2 c d)))
 
   ;; Tail-recursively joins a reversed list of ropes with separator sep into a right-nested rope.
   (def- rope-join-rev ((rxs list) (sep str) (acc any)) -> any
-    (if (null rxs)
-      acc
-      (let ((hd (car rxs))
-            (tl (cdr rxs)))
-        (rope-join-rev tl sep (if (null acc) hd (cons hd (cons sep acc)))))))
+    (if (null rxs) acc
+      (rope-join-rev (cdr rxs) sep (if (null acc) (car rxs) (cons (car rxs) (cons sep acc))))))
+
+  ;; Joins an already-reversed list of ropes with separator sep in O(len rxs) with ZERO reverse allocs.
+  (def rope-join-rev-list ((rxs list) (sep str)) -> any
+    (cond ((null rxs) "") ((null (cdr rxs)) (car rxs)) (t (rope-join-rev rxs sep nil))))
 
   ;; Joins a list of ropes with separator sep in O(len xs) without string copying.
   (def rope-join ((xs list) (sep str)) -> any
-    (cond
-      ((null xs) "")
-      ((null (cdr xs)) (car xs))
-      (t (rope-join-rev (reverse xs) sep nil))))
+    (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (rope-join-rev (reverse xs) sep nil))))
 
-  ;; Inline short-string push into affine `!strbuf` (1B/2B/4B inline keeping `__pwf` alive, else `strbuf-push-str!`).
+  ;; Inline short-string push into affine `!strbuf` (0/1/2/3/4B inline keeping `__pwf` alive, else `strbuf-push-str!`).
   (defmacro rope-push-s! (sb s)
     `(let (((rsb# !strbuf) ,sb) (rs# ,s) (rn# (len ,s)))
        (cond
+         ((fx= rn# 0) rsb#)
          ((fx= rn# 1) (strbuf-push-byte! rsb# (byte rs# 0)))
          ((fx= rn# 2) (strbuf-push-u16! rsb# (bytes-u16-at rs# 0)))
+         ((fx= rn# 3) (strbuf-push-byte! (strbuf-push-u16! rsb# (bytes-u16-at rs# 0)) (byte rs# 2)))
          ((fx= rn# 4) (strbuf-push-u32! rsb# (bytes-u32-at rs# 0)))
          (t (strbuf-push-str! rsb# rs#)))))
 
-  ;; Zero-cons right-spine rope flattener into !strbuf (`sb` first -> `__pwf`, inline 1B/2B/4B pushes, fused `(str . str)` pair push).
+  ;; Zero-cons right-spine rope flattener into !strbuf (`sb` first -> `__pwf`, inline 0..4B pushes, fused `(str . str)` pair push).
   (def- rope-push-cur ((sb !strbuf) (cur any) (rem list)) -> !strbuf
     (cond
       ((stringp cur)
@@ -185,15 +159,24 @@
         (and (fx>= cc 97) (fx<= cc 122))
         (fx= cc 95)))
 
+  ;; Inline 256-byte LUT for ASCII identifier continuation bytes [A-Za-z0-9_] (1 load + 1 cmp).
+  (defmacro ident-cont-byte-p (cc)
+    `(fx= (byte "0000000000000000000000000000000000000000000000001111111111000000011111111111111111111111111000010111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ,cc) 49))
+
   ;; Tests whether cc is an ASCII identifier continuation byte [A-Za-z0-9_].
   (def- ident-cont-p ((cc i64)) -> bool
-    (or (ident-start-p cc) (and (fx>= cc 48) (fx<= cc 57))))
+    (ident-cont-byte-p cc))
 
-  ;; Checks that s[i..n) consists solely of identifier continuation bytes.
+  ;; Checks that s[i..n) consists solely of identifier continuation bytes (4x-unrolled LUT fast loop).
   (def- ident-rest-p ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 4) n)
+       (if (and (ident-cont-byte-p (byte s i)) (ident-cont-byte-p (byte s (fx+ i 1)))
+                (ident-cont-byte-p (byte s (fx+ i 2))) (ident-cont-byte-p (byte s (fx+ i 3))))
+         (ident-rest-p s (fx+ i 4) n)
+         nil))
       ((fx>= i n) t)
-      ((ident-cont-p (byte s i)) (ident-rest-p s (fx+ i 1) n))
+      ((ident-cont-byte-p (byte s i)) (ident-rest-p s (fx+ i 1) n))
       (t nil)))
 
   ;; Returns t iff s is a plain non-keyword .alh identifier matching [A-Za-z_][A-Za-z0-9_]*.

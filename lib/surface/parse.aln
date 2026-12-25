@@ -32,18 +32,6 @@
                       (list 'let (list b) rest)))))))
       (go go bindings)))
 
-  ;; Fills pre-allocated unique vector dst[i..] from list xs in strictly O(N).
-  (def- fill-vec-from-list ((xs (list any)) (dst (!vec any)) (i i64)) -> (vec any)
-    (if (null xs)
-      (let ((done dst)) done)
-      (fill-vec-from-list (cdr xs) (put dst i (car xs)) (fx+ i 1))))
-
-  ;; Converts a non-empty list into a flat vector in O(N).
-  (def- list->vec ((xs (list any))) -> (vec any)
-    (if (null xs)
-      (vec)
-      (fill-vec-from-list (cdr xs) (vec-make (length xs) (car xs)) 1)))
-
   ;; Tail-recursively prepends reversed list rxs onto ys in O(len rxs) and O(1) stack.
   (def- rev-append ((rxs (list any)) (ys (list any))) -> (list any)
     (if (null rxs) ys (rev-append (cdr rxs) (cons (car rxs) ys))))
@@ -54,10 +42,6 @@
       ((null xs) ys)
       ((null ys) xs)
       (t (rev-append (reverse xs) ys))))
-
-  ;; Consumes an optional trailing ';' after a top-level form.
-  (def- skip-opt-semi ((ps any)) -> any
-    (if (eq (pt/ps-kind ps) 'semi) (pt/ps-next ps) ps))
 
   ;; Parses a dotted module path ident(.ident)* returning #(path l0 c0 l1 c1 ps1).
   (def- parse-mod-path ((ps any)) -> any
