@@ -127,9 +127,7 @@
     (format-version i64)
     (early-stop-bad-epochs i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff x is a finite non-negative f64.
   (def- finite-nonneg-p ((x f64)) -> bool
@@ -188,9 +186,7 @@
           (validate-str-map-loop m (cdr ks))
           (cons 'err "trainer_core: sha256_map must map string filenames to string digests")))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Learning Rate Scheduler Suite
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds a constant learning-rate schedule configuration.
   (def lr-cfg-constant ((lr f64)) -> LrScheduleCfg
@@ -312,8 +308,7 @@
                          (lrschedulecfg-final-div-factor cfg)))
         (t (error (cat "lr-schedule-at: unknown schedule kind: " (str kind)))))))
 
-  ;; Checks every LrScheduleCfg field lr-schedule-at would reject, returning (ok . t) or (err . reason).
-  ;; Lets trainer-cfg-validate fail closed before any device state exists instead of raising mid-run.
+  ;; Checks every LrScheduleCfg field lr-schedule-at would reject, returning (ok . t) or (err . reason). Lets trainer-cfg-validate fail closed before any device state exists instead of raising mid-run.
   (def lr-cfg-validate ((cfg LrScheduleCfg)) -> (pair sym any)
     (let ((kind (lrschedulecfg-kind cfg))
           (warm (lrschedulecfg-warmup-steps cfg))
@@ -348,9 +343,7 @@
            (t (cons 'ok t))))
         (t (cons 'err (cat "lr-cfg: unknown schedule kind: " (str kind)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Gradient Accumulation State Machine
-  ;; ---------------------------------------------------------------------------
 
   ;; Widens low-precision half gradients to f32 for drift-free accumulation.
   (def- widen-accum-leaf ((g ten/Tensor)) -> ten/Tensor
@@ -413,9 +406,7 @@
   (def grad-accum-reset ((state GradAccumState)) -> GradAccumState
     (make-gradaccumstate (gradaccumstate-accum-steps state) 0 nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Training Config Validation, Telemetry Metrics, and Early Stopping
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates a TrainerCfg (including its LR schedule and early-stop patience), returning (ok . t) or (err . reason).
   (def trainer-cfg-validate ((cfg TrainerCfg)) -> (pair sym any)
@@ -502,9 +493,7 @@
         (let ((bad1 (fx+ bad 1)))
           (cons (make-earlystopstate pat md best bad1 has-b) (and (fx> pat 0) (fx>= bad1 pat)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Checkpoint Manifest Serialization and Sharding Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats a zero-padded sharded safetensors filename such as "weights_0000.safetensors".
   (def ckpt-shard-filename ((prefix str) (idx i64)) -> str
@@ -609,9 +598,7 @@
            (filled (shard-assign-loop ks params (map) 0 k)))
       (buckets-to-shard-list filled (fx- k 1) nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Deterministic Seeded Permutation (Philox-4x32-10 Fisher-Yates)
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes an identity index vector [0, 1, ..., n-1] in place.
   (def- fill-iota-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec

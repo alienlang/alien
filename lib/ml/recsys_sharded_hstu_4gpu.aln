@@ -137,9 +137,7 @@
     (fused-optim (? sops/ShardedFusedOptim))
     (jagged (? ShardedHstuJagged)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure & deterministic data helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps an (ok . val) result or raises a contextual fatal error.
   (def- must ((r (pair sym any)) (ctx str)) -> any !io
@@ -282,9 +280,7 @@
            ((buf !u8-vec) (u8-vec-make (fx* n 8) 0)))
       (must (rt/rt-upload-bytes sess "i64" n (pack-i64-loop iv buf 0 n)) ctx)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Linear layer & HSTU block GPU ops (FP32 compute, CUDA-Graph-capturable)
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates one FP32 Linear layer for batch rows.
   (def- alloc-lin! ((sess rt/RtSession) (batch i64) (in-d i64) (out-d i64)
@@ -442,9 +438,7 @@
       (make-hstublock wq wk wv wo wrepr cu-h lse-h attn-out-h d-attn-out-h
                       dq-h dk-h dv-h last-tok-h d-last-tok-h d-out-seq-h zero-seq-h)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Compute segment emitters (CUDA-Graph-capturable)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits TBE forward into all-f (W=1) or tbe-local-out (W>1).
   (def- emit-tbe-fwd! ((sess rt/RtSession) (world-size i64) (tables-h i64) (row-offs-h i64)
@@ -691,9 +685,7 @@
           (must (cg/cg-run! sess (shardedhstujagged-gid-bwd-post jg) nil 1) (cat ctx " post"))
           t))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Initialization, CUDA Graph Capture, Execution & Readout
-  ;; ---------------------------------------------------------------------------
 
   ;; Warms up PTX/cuBLAS/HSTU kernels, captures CUDA Graphs with rollback, and returns ShardedHstu.
   (def- hstu-build-graphs! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)

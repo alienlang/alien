@@ -42,9 +42,7 @@
           omni-vit-plan-new! omni-vit-run-rgb! omni-vit-plan-free!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; Qwen3-Omni Thinker architecture: audio tower (a-*), vision tower (v-*), MoE decoder (t-*), token ids.
   (struct OmniConfig
@@ -186,9 +184,7 @@
     (fx+ (fx* (fx/ t0 chunk) (half-len (half-len (half-len chunk))))
          (half-len (half-len (half-len (fxmod t0 chunk))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small helpers (shared with ml.qwen3_omni_serve)
-  ;; ---------------------------------------------------------------------------
 
   ;; Joins command tokens with spaces.
   (def omni-j ((xs (list any))) -> str
@@ -237,9 +233,7 @@
   (def- conv-out-in ((c OmniConfig)) -> i64
     (fx* (omniconfig-a-ds c) (half-len (half-len (half-len (omniconfig-a-mels c))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Synthetic encoder parameter specs (HF Qwen3-Omni names)
-  ;; ---------------------------------------------------------------------------
 
   ;; Prepend a weight and its output-channel bias without copying the remaining checkpoint.
   (def- spec-pair ((name str) (shape (list i64)) (mean f64) (sd f64) (bias-sd f64) (tail (list any))) -> (list any)
@@ -302,9 +296,7 @@
            (conv2 (spec-pair (aname "conv2d2") (list ds ds 3 3) 0.0 0.03 0.02 conv3)))
       (spec-pair (aname "conv2d1") (list ds 1 3 3) 0.0 0.2 0.02 conv2)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Encoder weights
-  ;; ---------------------------------------------------------------------------
 
   ;; One pre-LN audio encoder layer (BF16).
   (struct OmniALayer
@@ -445,9 +437,7 @@
   (def omni-enc-free! ((sess rt/RtSession) (e OmniEnc)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (omnienc-handles e)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Audio tower plan (one CUDA Graph per sample count)
-  ;; ---------------------------------------------------------------------------
 
   ;; Preallocated audio-tower workspace for one wav length n (samples at 16 kHz).
   (struct OmniAudioPlan
@@ -603,9 +593,7 @@
     (if (fx> (omniaudioplan-gid p) 0) (omni-ok! "audio graph free" (cg/cg-free! sess (omniaudioplan-gid p))) nil)
     (l3/l3-free-all! sess (omniaudioplan-handles p)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Vision tower plan (27-layer ViT + DeepStack, one CUDA Graph per resolution)
-  ;; ---------------------------------------------------------------------------
 
   ;; Preallocated ViT workspace for one image resolution.
   (struct OmniVitPlan

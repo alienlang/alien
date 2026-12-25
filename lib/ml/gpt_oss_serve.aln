@@ -46,9 +46,7 @@
           gptoss-slide-cap gptoss-make-synthetic-ckpt!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   (struct GptOssConfig
     (n-layers i64)
@@ -159,9 +157,7 @@
   (def- kv-width ((c GptOssConfig)) -> i64 (fx* (gptossconfig-n-kv c) (gptossconfig-head-dim c)))
   (def- qkv-width ((c GptOssConfig)) -> i64 (fx+ (q-width c) (fx* 2 (kv-width c))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level RPC helpers & MXFP4 kernel wrappers
-  ;; ---------------------------------------------------------------------------
 
   (def- next-id () -> i64 !io
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
@@ -299,9 +295,7 @@
         (let ((r (ok! "download i32" (rt/rt-download-i32 sess h))))
           (_cu/i32-list r 0 n nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model Loading (Zero-Requantization Native MXFP4 + Fused QKV BF16)
-  ;; ---------------------------------------------------------------------------
 
   (struct GptOssLayer
     (idx i64)
@@ -438,9 +432,7 @@
   (def gptoss-model-free! ((sess rt/RtSession) (md GptOssModel)) -> bool (!io !net !try)
     (mx-free-all! sess (gptossmodel-handles md)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Serving Engine (Ring-Buffer Sliding KV + Full KV + CUDA Graph Decode)
-  ;; ---------------------------------------------------------------------------
 
   (struct GptOssEngine
     (model GptOssModel)
@@ -686,9 +678,7 @@
     (if (fx> (gptossengine-gid e) 0) (cg/cg-free! sess (gptossengine-gid e)) nil)
     (mx-free-all! sess (gptossengine-handles e)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prefill, Decode & Generation
-  ;; ---------------------------------------------------------------------------
 
   (def- slice-list ((xs (list i64)) (start i64) (cnt i64)) -> (list i64)
     (_cu/list-take-i64-loop (_cu/drop-n xs start) cnt nil))
@@ -722,9 +712,7 @@
         (prefill-chunk! sess e prompts pos0 tlen)
         (prefill-loop! sess e prompts (fx+ pos0 tlen) stop-pos chunk-t tlen))))
 
-  ;; Prefills B equal-length prompts, computes logits & argmax first token for each sequence,
-  ;; and sets positions = S-1, seq_lens = S ready for immediate CUDA Graph decode.
-  ;; Returns (ok . first-token-list).
+  ;; Prefills B equal-length prompts, computes logits & argmax first token for each sequence, and sets positions = S-1, seq_lens = S ready for immediate CUDA Graph decode. Returns (ok . first-token-list).
   (def gptoss-prefill! ((sess rt/RtSession) (e GptOssEngine) (prompts (list (list i64))))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((r (xa-try (lambda ()
@@ -811,9 +799,7 @@
                            (gen-loop! sess e (fx- max-new 1) stops (list t0))))))))
       (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Synthetic MXFP4 GptOss Checkpoint Builder (for fast CI / unit tests)
-  ;; ---------------------------------------------------------------------------
 
   (def- gen-bf16! ((sess rt/RtSession) (wid i64) (name str) (shape (list i64)) (seed i64) (idx i64) (std f64))
     -> i64 (!io !net !try)

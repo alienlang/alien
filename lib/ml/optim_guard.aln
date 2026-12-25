@@ -44,9 +44,7 @@
           optim-guard-fused-plan-cmd optim-guard-fused-plan-compile! optim-guard-fused-schedule
           optim-guard-fused-run!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure plan-line builders
-  ;; ---------------------------------------------------------------------------
 
   ;; AdamW literal hyperparameters (decoupled weight decay).
   (struct AdamCfg (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64))
@@ -109,8 +107,7 @@
 
   ;; Walk to the end, so an improper tail fails before line formatting.
   (def- proper ((xs (list any))) -> bool (if (null xs) t (proper (cdr xs))))
-  ;; Plan sections cons onto one reversed accumulator, reversed once at the end.
-  ;; One check line per AdamW grad, reversed onto acc.
+  ;; Plan sections cons onto one reversed accumulator, reversed once at the end. One check line per AdamW grad, reversed onto acc.
   ;; @opt-hot
   (def- adam-checks ((ps (list AdamParam)) (flag str) (acc (list str))) -> (list str)
     (if (null ps) acc (adam-checks (cdr ps) flag (cons (check-line (adamparam-grad (car ps)) flag) acc))))
@@ -145,9 +142,7 @@
            (vr (fx- (length lines) 1)))
       (make-guardstep lines (cons vr extra-outs) vr)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure dynamic loss scaler
-  ;; ---------------------------------------------------------------------------
 
   ;; Loss scale, growth factor, backoff factor, growth interval and consecutive applied steps.
   (struct Scaler (scale f64) (growth f64) (backoff f64) (interval i64) (tracker i64))
@@ -175,9 +170,7 @@
     (cond ((equal w "0") 'applied) ((equal w "1") 'skipped) ((equal w "pending") 'pending)
           ((equal w "none") 'none) (t 'expired)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Thin session helpers (transport-injected)
-  ;; ---------------------------------------------------------------------------
   ;; Every helper takes the session's RPC function rpc (for example (lambda ((c str)) (rt/rt-rpc sess c))) and
   ;; is effect polymorphic, so this module imports no runtime and stays buildable under --caps none.
 
@@ -248,12 +241,9 @@
         (let ((hs (parse-handles (s/split-ws (cdr r)) nil)))
           (if (null hs) (cons 'err (cat "og-plan-run!: bad reply " (cdr r))) (cons 'ok hs))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; GuardLoop: guarded steps with delayed verdicts and scaler backoff
-  ;; ---------------------------------------------------------------------------
 
-  ;; Loop state: plan, flag and inverse-scale handles (inv 0 = none), scaler, unresolved poll tickets (oldest
-  ;; first), applied / skipped verdict counts and the last run's outputs (donated by the next run).
+  ;; Loop state: plan, flag and inverse-scale handles (inv 0 = none), scaler, unresolved poll tickets (oldest first), applied / skipped verdict counts and the last run's outputs (donated by the next run).
   (struct GuardLoop (plan i64) (flag i64) (inv i64) (scaler Scaler) (pending (list i64)) (applied i64) (skipped i64)
     (outs (list i64)) (async bool))
 
@@ -275,8 +265,7 @@
       (loop-with lp sc1 rest (fx+ (guardloop-applied lp) (if skipped 0 1)) (fx+ (guardloop-skipped lp) (if skipped 1 0))
                  (guardloop-outs lp))))
 
-  ;; Resolves pending tickets oldest first; blocks on at most the oldest nwait tickets and stops at the first
-  ;; still-pending one after that.
+  ;; Resolves pending tickets oldest first; blocks on at most the oldest nwait tickets and stops at the first still-pending one after that.
   (def- (loop-resolve! !e) ((rpc (fn (str) (pair sym any) !e)) (lp GuardLoop) (nwait i64)) -> GuardLoop !e
     (let ((pend (guardloop-pending lp)))
       (if (null pend)
@@ -288,8 +277,7 @@
             ((eq state 'expired) (error "og-loop: verdict ticket expired (more than 15 unresolved steps)"))
             (t (loop-resolve! rpc (loop-verdict! rpc lp state (cdr pend)) (fx- nwait 1))))))))
 
-  ;; One guarded step: runs the plan (donating the previous outputs), queues the verdict poll and resolves
-  ;; every verdict that is already ready; with 12 verdicts in flight it blocks on the oldest one only.
+  ;; One guarded step: runs the plan (donating the previous outputs), queues the verdict poll and resolves every verdict that is already ready; with 12 verdicts in flight it blocks on the oldest one only.
   (def (og-loop-step! !e) ((rpc (fn (str) (pair sym any) !e)) (lp GuardLoop) (ins (list i64))) -> GuardLoop !e
     (let* ((rr (og-plan-run! rpc (guardloop-plan lp) ins (guardloop-outs lp) (guardloop-async lp)))
            (outs (if (eq (car rr) 'ok) (cdr rr) (error (cat "og-loop-step!: " (str (cdr rr))))))
@@ -312,8 +300,7 @@
   (def- (free-handles! !e) ((rpc (fn (str) (pair sym any) !e)) (hs (list i64))) -> bool !e
     (if (null hs) t (let ((_f (funcall rpc (cat "FREE " (str (car hs)))))) (free-handles! rpc (cdr hs)))))
 
-  ;; Runs n-steps of a guarded optimizer plan in-process via repeat-fn with zero per-step host joins or
-  ;; verdict waits, enabling CG_PATCH and REUSE_OUTS when reuse-outs is provided.
+  ;; Runs n-steps of a guarded optimizer plan in-process via repeat-fn with zero per-step host joins or verdict waits, enabling CG_PATCH and REUSE_OUTS when reuse-outs is provided.
   (def (optim-guard-run-inproc! !e)
     ((repeat-fn (fn (i64 i64 (list i64) i64 bool (list i64) i64 i64) (pair sym any) !e))
      (plan-id i64) (n-steps i64) (ins-table (list i64)) (n-in i64) (per-step bool)
@@ -322,9 +309,7 @@
     (let ((flags (if (null reuse-outs) 2 6)))
       (funcall repeat-fn plan-id n-steps ins-table n-in per-step reuse-outs max-outs flags)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused guarded step (lib/ml/cuda_optim_guard_fused.aln): 2 launches, zero-CG_PATCH plan variants
-  ;; ---------------------------------------------------------------------------
 
   ;; Pairs AdamW tensors with their element counts as fused dense specs (pdt / gdt dtypes).
   (def- fused-dense ((ap (list AdamParam)) (ns (list i64)) (pdt sym) (gdt sym) (acc (list ogf/OgfDense))) -> (list ogf/OgfDense)
@@ -364,14 +349,12 @@
   (def optim-guard-fused-kernels ((sp ogf/OgfSpec)) -> (list ogf/OgfKernel)
     (ogf/ogf-spec-kernels sp))
 
-  ;; Fused guarded step lines (pre, the GRAD_GUARD_STEP_ADVANCE tick, check and update launches) as a GuardStep whose
-  ;; out-regs / verdict-reg name the final launch's u32[1] status register (the verdict is the flag).
+  ;; Fused guarded step lines (pre, the GRAD_GUARD_STEP_ADVANCE tick, check and update launches) as a GuardStep whose out-regs / verdict-reg name the final launch's u32[1] status register (the verdict is the flag).
   (def optim-guard-fused-step-lines ((sp ogf/OgfSpec) (pre (list str)) (kids (map str i64))) -> GuardStep
     (let ((pl (ogf/ogf-plan-lines sp pre kids)))
       (make-guardstep (ogf/ogfplan-lines pl) (list (ogf/ogfplan-status-reg pl)) (ogf/ogfplan-status-reg pl))))
 
-  ;; PLAN_CREATE_INLINE command of a step with n-in plan inputs; with-out exposes the status register as
-  ;; the single output (GuardLoop / og-plan-run! need one), else the plan has zero outputs (no output copy).
+  ;; PLAN_CREATE_INLINE command of a step with n-in plan inputs; with-out exposes the status register as the single output (GuardLoop / og-plan-run! need one), else the plan has zero outputs (no output copy).
   (def optim-guard-fused-plan-cmd ((gs GuardStep) (n-in i64) (with-out bool)) -> str
     (let ((ls (guardstep-lines gs)))
       (cat "PLAN_CREATE_INLINE INPUTS " (str n-in) ";OUTPUTS " (if with-out (cat "1 " (str (guardstep-verdict-reg gs))) "0")

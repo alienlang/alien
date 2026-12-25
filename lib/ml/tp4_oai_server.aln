@@ -22,9 +22,7 @@
           tp4-stop-feed tp4-dispatch-emits tp4-sse-loop
           tp4-oai-run-main!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns minimum of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -92,9 +90,7 @@
               (w (fx/ sc 10000)) (fr (fxmod sc 10000)))
          (cat (str w) "." (s/pad-left (str fr) 4 "0"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; OpenAI /v1/completions & /v1/chat/completions Validation & SSE Formatting
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds an OpenAI JSON error HTTP response.
   (def- oai-err ((status i64) (etype str) (code str) (msg str)) -> (map sym any)
@@ -108,8 +104,7 @@
           (vec->int-list v (fx+ i 1) n (cons x acc))
           nil))))
 
-  ;; Returns the error message for invalid shared OpenAI fields (model, max_tokens, temperature, top_p,
-  ;; top_k when present, stream, ignore_eos), or nil when all are valid.
+  ;; Returns the error message for invalid shared OpenAI fields (model, max_tokens, temperature, top_p, top_k when present, stream, ignore_eos), or nil when all are valid.
   (def- common-params-err ((model any) (mt any) (max-ctx i64) (temp f64) (topp f64) (topk-v any)
                            (stream-v any) (igeos-v any)) -> any
     (cond
@@ -161,8 +156,7 @@
   (def- mct-present-p ((obj any)) -> bool
     (and (has obj "max_completion_tokens") (not (j/json-null-p (get obj "max_completion_tokens")))))
 
-  ;; Requested completion budget: max_completion_tokens when present (OpenAI preference), else max_tokens (default
-  ;; min(128, max-ctx - 1)).
+  ;; Requested completion budget: max_completion_tokens when present (OpenAI preference), else max_tokens (default min(128, max-ctx - 1)).
   (def- pick-max-tokens ((obj any) (max-ctx i64)) -> any
     (if (mct-present-p obj)
       (get obj "max_completion_tokens")
@@ -260,8 +254,7 @@
   (def- valid-chat-role-p ((r str)) -> bool
     (or (equal r "system") (equal r "user") (equal r "assistant") (equal r "tool")))
 
-  ;; Joined text of OpenAI content parts [i, n) ("type":"text" parts only, joined with newlines like vLLM):
-  ;; (ok . text) or (err . msg) for a non-object part, a non-text part type, or a non-string "text".
+  ;; Joined text of OpenAI content parts [i, n) ("type":"text" parts only, joined with newlines like vLLM): (ok . text) or (err . msg) for a non-object part, a non-text part type, or a non-string "text".
   (def- parts-text ((v any) (i i64) (n i64) (acc (list str))) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok (string-join (reverse acc) "\n"))
@@ -273,8 +266,7 @@
           ((not (stringp (map-get-or pt "text" nil))) (cons 'err "message.content text part needs a string 'text'"))
           (t (parts-text v (fx+ i 1) n (cons (get pt "text") acc)))))))
 
-  ;; Normalizes message.content (a string, or a 1..256-part OpenAI content-part array) to its text: (ok . text)
-  ;; or (err . msg).
+  ;; Normalizes message.content (a string, or a 1..256-part OpenAI content-part array) to its text: (ok . text) or (err . msg).
   (def- content-text ((c any)) -> (pair sym any)
     (cond ((stringp c) (cons 'ok c))
           ((and (vecp c) (fx>= (len c) 1) (fx<= (len c) 256)) (parts-text c 0 (len c) nil))
@@ -326,9 +318,7 @@
                                    'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v)
                                    'stop (stop-list obj))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure Continuous-Batching Scheduler with Refcounted Radix KV Prefix Cache
-  ;; ---------------------------------------------------------------------------
 
   ;; Canonical mixed-step bucket ladder used by the adaptive decode-headroom ITL controller.
   (def- mix-buckets () -> (list i64)
@@ -379,8 +369,7 @@
   (def- mix-budget-cap ((sc any)) -> i64
     (imin (get sc 'budget) (get sc 'mix-budget)))
 
-  ;; Active ITL target in ms: explicit itl-target-ms when > 0, else dec-ema-ms * itl-ratio once pure
-  ;; decode steps have calibrated hardware speed, else 0.0.
+  ;; Active ITL target in ms: explicit itl-target-ms when > 0, else dec-ema-ms * itl-ratio once pure decode steps have calibrated hardware speed, else 0.0.
   (def- active-itl-target ((sc any)) -> f64
     (let ((tgt (map-get-or sc 'itl-target-ms 0.0))
           (rat (map-get-or sc 'itl-ratio 0.0))
@@ -442,8 +431,7 @@
        (error "tp4-sched-set-itl-guard: init-mb, wave-thresh >= 0, max-wave-steps in [0, 64], min-conc in [1, 256] required"))
       (t t)))
 
-  ;; Configures adaptive decode-headroom ITL guard (EMA step-time controller + idle-wake backlog wave).
-  ;; Setting both itl-target-ms == 0.0 and itl-ratio == 0.0 disables adaptive control and restores fixed mix-budget.
+  ;; Configures adaptive decode-headroom ITL guard (EMA step-time controller + idle-wake backlog wave). Setting both itl-target-ms == 0.0 and itl-ratio == 0.0 disables adaptive control and restores fixed mix-budget.
   (def tp4-sched-set-itl-guard ((sc any) (itl-target-ms f64) (itl-ratio f64) (init-mb i64)
                                 (wave-thresh i64) (max-wave-steps i64) (min-conc i64)) -> any
     (progn
@@ -636,8 +624,7 @@
           t
           (any-pf-p seqs (cdr rids))))))
 
-  ;; Shared burst-drain settlement: re-arms wave on idle, or clears in-burst immediately once no
-  ;; waiting or prefilling sequences remain (used by both tp4-sched-abort and tp4-sched-apply-outs).
+  ;; Shared burst-drain settlement: re-arms wave on idle, or clears in-burst immediately once no waiting or prefilling sequences remain (used by both tp4-sched-abort and tp4-sched-apply-outs).
   (def- settle-burst-state ((sc any)) -> any
     (cond
       ((tp4-sched-idle-p sc)
@@ -663,8 +650,7 @@
     (if (null nids) (reverse acc)
       (node-blocks c (cdr nids) (cons (get (get (get c 'nodes) (car nids)) 'block) acc))))
 
-  ;; Inserts pending full 16-token blocks of prompt[start_b..end_b) into radix cache:
-  ;; returns (cache pend-nodes used-blocks dup-acquired-nodes) so duplicates never double-free or UAF.
+  ;; Inserts pending full 16-token blocks of prompt[start_b..end_b) into radix cache: returns (cache pend-nodes used-blocks dup-acquired-nodes) so duplicates never double-free or UAF.
   (def- insert-pend-blocks ((c any) (toks any) (b i64) (end-b i64) (parent i64) (bs (list i64))
                             (owner i64) (nacc (list i64)) (bacc (list i64)) (dacc (list i64))) -> (list any)
     (if (or (fx>= b end-b) (null bs))
@@ -679,8 +665,7 @@
             (insert-pend-blocks c3 toks (fx+ b 1) end-b nid (cdr bs) owner nacc (cons eb bacc) (cons nid dacc)))
           (insert-pend-blocks c1 toks (fx+ b 1) end-b nid (cdr bs) owner (cons nid nacc) (cons (car bs) bacc) dacc)))))
 
-  ;; Tries to admit one waiting sequence rid with radix prefix matching and in-flight dedup.
-  ;; Returns (admitted-p . sc1).
+  ;; Tries to admit one waiting sequence rid with radix prefix matching and in-flight dedup. Returns (admitted-p . sc1).
   (def- try-admit-one ((sc any) (rid i64)) -> (pair bool any)
     (let* ((rows (get sc 'rows)) (sq (get (get sc 'seqs) rid)))
       (if (null rows)
@@ -721,8 +706,7 @@
                                  'hit-toks (fx+ (get sc 'hit-toks) hit-toks))))
                   (cons t sc1)))))))))
 
-  ;; Admits waiting sequences in FIFO order when free rows and blocks permit (skipping 'wait prefix dedup); a
-  ;; (requeued) sequence whose prompt needs more blocks than the whole KV pool finishes with "length".
+  ;; Admits waiting sequences in FIFO order when free rows and blocks permit (skipping 'wait prefix dedup); a (requeued) sequence whose prompt needs more blocks than the whole KV pool finishes with "length".
   (def- admit-waiting ((sc any) (ws (list i64)) (keep (list i64)) (added (list i64))) -> any
     (if (null ws)
       (let ((s (put sc 'waiting (reverse keep))))
@@ -735,8 +719,7 @@
               (admit-waiting (cdr r) (cdr ws) keep (cons rid added))
               (admit-waiting (cdr r) (cdr ws) (cons rid keep) added)))))))
 
-  ;; Retires rid with finish reason "length" (KV pool exhausted by a single sequence), releasing every block and
-  ;; queueing the emission (rid -1 t "length" plen hit gen) onto 'forced for the engine to deliver.
+  ;; Retires rid with finish reason "length" (KV pool exhausted by a single sequence), releasing every block and queueing the emission (rid -1 t "length" plen hit gen) onto 'forced for the engine to deliver.
   (def- force-finish ((sc any) (rid i64)) -> any
     (let* ((sq (get (get sc 'seqs) rid)) (sr (release-seq sc sq))
            (em (list rid -1 t "length" (get sq 'plen0) (imax 0 (get sq 'hit0)) (get sq 'gen))))
@@ -1021,8 +1004,7 @@
                            'prefill-toks (fx+ (get sc 'prefill-toks) (fx- nc1 nc0)))))
             (apply-prefill-adv sc1 (cdr pinfo)))))))
 
-  ;; Applies sampled output tokens to logit-rids: returns (sc1 . emissions) where each emission is
-  ;; (rid tok finished-p reason plen hit gen); fails closed when lrids and outs lengths differ.
+  ;; Applies sampled output tokens to logit-rids: returns (sc1 . emissions) where each emission is (rid tok finished-p reason plen hit gen); fails closed when lrids and outs lengths differ.
   (def tp4-sched-apply-outs ((sc any) (lrids (list i64)) (outs (list i64)) (pinfo (list any)))
     -> (pair any (list any))
     (if (not (fx= (length lrids) (length outs)))
@@ -1079,9 +1061,7 @@
                     (null (get sc 'running)) (null (get sc 'waiting)))))
       (list ok nf nn nb)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Native ACR HTTP/1.1 + SSE Engine Actor & Route Handlers
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats Prometheus metrics text for GET /metrics.
   (def- fmt-metrics ((st any)) -> str
@@ -1154,8 +1134,7 @@
   (def- box-chunk ((box (list any)) (cpid pid) (rid i64) (txt str)) -> (list any)
     (if (fx> (len txt) 0) (cons (cons cpid (list 'chunk rid txt)) box) box))
 
-  ;; Applies one emission to a client with stop strings: held-back scan, early "stop" finish (aborting the
-  ;; sequence so its KV blocks return to the pool) or normal finish; returns (st1 . box1).
+  ;; Applies one emission to a client with stop strings: held-back scan, early "stop" finish (aborting the sequence so its KV blocks return to the pool) or normal finish; returns (st1 . box1).
   (def- client-stop-emit ((st any) (cl any) (em (list any)) (s0 str) (pend1 any) (box (list any))) -> (pair any (list any))
     (let* ((rid (nth 0 em)) (fin (nth 2 em)) (cpid (get cl 'pid))
            (txt (if fin (cat s0 (l3t/l3tok-utf8-flush pend1)) s0))

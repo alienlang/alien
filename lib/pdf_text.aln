@@ -22,12 +22,9 @@
   (import pdf_enc :as pe)
   (import pdf_afm :as pa) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Content-stream tokenizer
-  ;; ---------------------------------------------------------------------------
 
-  ;; Skips inline image data after "ID": one whitespace byte, then up to an "EI" preceded by whitespace and
-  ;; followed by whitespace, a delimiter or the end. Returns the offset after "EI" (n when it never ends).
+  ;; Skips inline image data after "ID": one whitespace byte, then up to an "EI" preceded by whitespace and followed by whitespace, a delimiter or the end. Returns the offset after "EI" (n when it never ends).
   (def- skip-inline ((s str) (p i64) (n i64)) -> i64
     (let ((q (string-find s "EI" (if (and (fx< p n) (po/ws? (byte s p))) (fx+ p 1) p))))
       (cond ((fx< q 0) n)
@@ -43,8 +40,7 @@
         ((po/PErr _) -1)
         (_ (if (fx> k 4096) -1 (skip-bi s q n lim (fx+ k 1)))))))
 
-  ;; Reads operands up to the next operator. Returns the operands (in order), the operator ("" at the end of input,
-  ;; "!" on a syntax error) and the next offset.
+  ;; Reads operands up to the next operator. Returns the operands (in order), the operator ("" at the end of input, "!" on a syntax error) and the next offset.
   (def next-op ((s str) (p i64) (n i64) (lim po/Limits) (acc (list po/Obj)) (k i64)) -> (values (list po/Obj) str i64)
     (let ((q (po/skip-ws s p n)))
       (if (fx>= q n) (values (reverse acc) "" n)
@@ -57,8 +53,7 @@
             ((po/PErr _) (values (reverse acc) "!" n))
             (_ (if (fx> k 65536) (values (reverse acc) "!" n) (next-op s q2 n lim (cons o acc) (fx+ k 1)))))))))
 
-  ;; Classifies a content-stream operator token s[i, j) into an integer opcode (1..20) or 0 for ignored graphics ops,
-  ;; avoiding string slicing and operator-name allocations on every non-text operator.
+  ;; Classifies a content-stream operator token s[i, j) into an integer opcode (1..20) or 0 for ignored graphics ops, avoiding string slicing and operator-name allocations on every non-text operator.
   (def- op-code ((s str) (i i64) (j i64)) -> i64
     (let ((ln (fx- j i)))
       (cond
@@ -73,8 +68,7 @@
            (else 0)))
         (t 0))))
 
-  ;; Fast content-stream interpreter loop: skips ignored graphics operators (opcode 0) without slicing their names or
-  ;; reversing their operand lists, and dispatches text/graphics-state opcodes directly to step (zero multi-value _rmv).
+  ;; Fast content-stream interpreter loop: skips ignored graphics operators (opcode 0) without slicing their names or reversing their operand lists, and dispatches text/graphics-state opcodes directly to step (zero multi-value _rmv).
   (def- run-scan ((s str) (p i64) (n i64) (lim po/Limits) (max-ops i64) (st TS) (env Env)
                   (acc (list po/Obj)) (opk i64) (k i64)) -> TS
     (let ((q (po/skip-ws s p n)))
@@ -103,9 +97,7 @@
                 ((po/PErr _) st)
                 (_ (if (fx> opk 65536) st (run-scan s q2 n lim max-ops st env (cons o acc) (fx+ opk 1) k))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; ToUnicode CMaps
-  ;; ---------------------------------------------------------------------------
 
   ;; Bytes of a CMap hex token as an integer source code (at most 4 bytes).
   (def- code-of ((v str)) -> i64 (code-loop v 0 0))
@@ -114,8 +106,7 @@
   (def- code-loop ((v str) (i i64) (acc i64)) -> i64
     (if (or (fx>= i (len v)) (fx>= i 4)) acc (code-loop v (fx+ i 1) (fx+ (fxshl acc 8) (byte v i)))))
 
-  ;; Decodes UTF-16BE bytes to UTF-8 (pairs combined, lone surrogates kept like surrogatepass; an odd final byte
-  ;; is dropped).
+  ;; Decodes UTF-16BE bytes to UTF-8 (pairs combined, lone surrogates kept like surrogatepass; an odd final byte is dropped).
   (def- utf16-to-utf8 ((v str) (i i64) (sb !strbuf)) -> str
     (if (fx> (fx+ i 2) (len v)) (strbuf-to-str sb)
       (let ((u (bytes-u16be-at v i)))
@@ -163,8 +154,7 @@
   (def- cm-put ((m (map i64 str)) (code i64) (v str)) -> (map i64 str)
     (if (fx>= (len m) 100000) m (put m code v)))
 
-  ;; bfrange with a starting destination: consecutive codes map to consecutive UTF-16 values under cumulative entry budget rem.
-  ;; A destination longer than 4 bytes keeps its leading bytes and counts up in its last 4.
+  ;; bfrange with a starting destination: consecutive codes map to consecutive UTF-16 values under cumulative entry budget rem. A destination longer than 4 bytes keeps its leading bytes and counts up in its last 4.
   (def- range-seq ((m (map i64 str)) (a i64) (b i64) (prefix str) (c i64) (width i64) (rem i64))
       -> (values (map i64 str) i64)
     (if (or (fx> a b) (fx<= rem 0) (fx>= (len m) 100000)) (values m rem)
@@ -236,9 +226,7 @@
   ;; Parses the bfchar and bfrange sections of a ToUnicode CMap into code -> UTF-8 text (capped at 100k processed entries).
   (def parse-cmap ((s str)) -> (map i64 str) (cmap-loop s 0 (len s) 0 nil (map) 0 100000))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fonts
-  ;; ---------------------------------------------------------------------------
 
   ;; A font as text extraction sees it (pypdf's model): two-byte codes or not, per-code text and unboxed f64-vec widths
   ;; for simple fonts (-1 width = default), CMap text and CID widths for two-byte fonts, default width, space code,
@@ -273,8 +261,7 @@
   ;; n default (-1) widths in an unboxed f64-vec.
   (def- fill-w ((k i64)) -> f64-vec (f64-vec-make k -1.0))
 
-  ;; Per-code encoding strings: from a 1024-digit table, then /Differences overrides (unknown glyph names keep
-  ;; "/name"), then codes present in the ToUnicode map become chr(code) (pypdf's identity fix-up).
+  ;; Per-code encoding strings: from a 1024-digit table, then /Differences overrides (unknown glyph names keep "/name"), then codes present in the ToUnicode map become chr(code) (pypdf's identity fix-up).
   (def- enc-strings ((tbl str) (diffs (map i64 str)) (cm (map i64 str))) -> (vec str)
     (apply vec (es-loop tbl diffs cm 255 nil)))
 
@@ -284,8 +271,7 @@
       (es-loop tbl diffs cm (fx- c 1)
                (cons (cond ((has cm c) (pe/utf8-of-cp c)) ((has diffs c) (get-or diffs c "")) (t (pe/utf8-of-cp (pe/enc-cp tbl c)))) acc))))
 
-  ;; Maps each character of an encoding string through the CMap (keys are character code points), as pypdf's
-  ;; character_map lookup does.
+  ;; Maps each character of an encoding string through the CMap (keys are character code points), as pypdf's character_map lookup does.
   (def- through-cmap ((e str) (cm (map i64 str)) (i i64) (sb !strbuf)) -> str
     (if (fx>= i (len e)) (strbuf-to-str sb)
       (bind ((cp i64) (j i64)) (pe/utf8-next e i)
@@ -316,8 +302,7 @@
                                     m)))
         (_ (diff-loop d xs (fx+ i 1) (fx+ code 1) m)))))
 
-  ;; Simple-font encoding: the base table name and differences. A missing /Encoding uses the font's built-in table
-  ;; for Symbol and ZapfDingbats, else StandardEncoding.
+  ;; Simple-font encoding: the base table name and differences. A missing /Encoding uses the font's built-in table for Symbol and ZapfDingbats, else StandardEncoding.
   (def- simple-encoding ((d rd/Doc) (f po/Obj)) -> (values str (map i64 str))
     (let ((e (rd/dict-res d f "Encoding")) (base (po/dict-name f "BaseFont" "")))
       (match e
@@ -326,8 +311,7 @@
                         (values (if (fx= (len (pe/enc-table b)) 1024) b "StandardEncoding") (differences d (po/dict-get-or-null e "Differences")))))
         (_ (values (if (or (se? base "Symbol") (se? base "ZapfDingbats")) base "StandardEncoding") (map))))))
 
-  ;; The ToUnicode map of a font (empty when absent or undecodable) and the work its stream's decode cost (charged
-  ;; even when the decode failed).
+  ;; The ToUnicode map of a font (empty when absent or undecodable) and the work its stream's decode cost (charged even when the decode failed).
   (def- tounicode ((d rd/Doc) (f po/Obj)) -> (values (map i64 str) i64)
     (match (rd/dict-res d f "ToUnicode")
       ((po/PStream kv raw) (bind ((res (r/Result str str)) (w i64)) (rd/stream-data-cost d (po/PStream kv raw))
@@ -382,15 +366,13 @@
   (def- any-width? ((ws f64-vec) (i i64)) -> bool
     (and (fx< i (f64-vec-len ws)) (or (f64> (f64-vec-ref ws i) -0.5) (any-width? ws (fx+ i 1)))))
 
-  ;; Python int() truncation of a width, kept as f64; magnitudes of 1e15 and beyond (and non-finite values) pass
-  ;; through unchanged so no width can make a conversion fail.
+  ;; Python int() truncation of a width, kept as f64; magnitudes of 1e15 and beyond (and non-finite values) pass through unchanged so no width can make a conversion fail.
   (def- trunc-w ((x f64)) -> f64 (if (and (f64< x 1.0e15) (f64> x -1.0e15)) (f64 (f64->int x)) x))
 
   ;; Floor of the mean of k positive widths summing to sum (k > 0), as pypdf computes it.
   (def- mean-w ((sum f64) (k i64)) -> f64 (if (and (f64< sum 1.0e15) (f64> sum -1.0e15)) (f64 (fx/ (f64->int sum) k)) (f64/ sum (f64 k))))
 
-  ;; pypdf's _add_default_width for simple fonts: 500 without widths, the space width (fixed pitch) or twice it,
-  ;; else the floor of the mean positive width.
+  ;; pypdf's _add_default_width for simple fonts: 500 without widths, the space width (fixed pitch) or twice it, else the floor of the mean positive width.
   (def- default-width ((ws f64-vec) (sc i64) (fixed bool) (has-missing bool) (missing f64)) -> f64
     (cond
       ((and has-missing (not (f64= missing 0.0))) missing)
@@ -480,8 +462,7 @@
     (if (null ks) (values k sum)
       (let ((w (get-or m (car ks) 0.0))) (if (f64> w 0.0) (cid-pos (cdr ks) m (fx+ k 1) (f64+ sum w)) (cid-pos (cdr ks) m k sum)))))
 
-  ;; Loads a composite (Type0) font with its ToUnicode map cm: two-byte codes, CMap text, CID widths from the first
-  ;; descendant.
+  ;; Loads a composite (Type0) font with its ToUnicode map cm: two-byte codes, CMap text, CID widths from the first descendant.
   (def- load-composite ((d rd/Doc) (f po/Obj) (cm (map i64 str))) -> Font
     (let* ((desc (rd/arr-res d (rd/dict-res d f "DescendantFonts") 0)) (cw (cid-widths d (po/dict-get-or-null desc "W")))
            (sc (let ((c (cm-space (map-keys cm) cm))) (if (fx>= c 0) c 32))))
@@ -534,8 +515,7 @@
   ;; Decodes string bytes through a font into UTF-8 text.
   (def decode-bytes ((f Font) (s str)) -> str (decode-limited f s 1152921504606846975))
 
-  ;; Decodes string bytes, stopping once the output passes lim bytes (the result is then longer than lim).
-  ;; Printable ASCII bytes on an identity-ASCII simple font return s directly with zero allocation.
+  ;; Decodes string bytes, stopping once the output passes lim bytes (the result is then longer than lim). Printable ASCII bytes on an identity-ASCII simple font return s directly with zero allocation.
   (def- decode-limited ((f Font) (s str) (lim i64)) -> str
     (cond
       ((font-two-byte f) (strbuf-to-str (dec2 f s 0 (strbuf-new (fx+ (len s) 8)) lim)))
@@ -546,8 +526,7 @@
   (def- dec1 ((tb (vec str)) (s str) (i i64) (sb !strbuf) (lim i64)) -> !strbuf
     (if (or (fx>= i (len s)) (fx> (strbuf-len sb) lim)) sb (dec1 tb s (fx+ i 1) (strbuf-push-str! sb (at tb (byte s i))) lim)))
 
-  ;; Two-byte decode loop: UTF-16 code units (surrogate pairs combined), mapped through the CMap; an odd final byte
-  ;; is U+FFFD.
+  ;; Two-byte decode loop: UTF-16 code units (surrogate pairs combined), mapped through the CMap; an odd final byte is U+FFFD.
   (def- dec2 ((f Font) (s str) (i i64) (sb !strbuf) (lim i64)) -> !strbuf
     (cond
       ((or (fx>= i (len s)) (fx> (strbuf-len sb) lim)) sb)
@@ -578,9 +557,7 @@
           (tw2 f s (fx+ i 4) (f64+ acc (font-default-w f)))
           (tw2 f s (fx+ i 2) (f64+ acc (if (fx= u (font-space-code f)) (font-space-width f) (get-or (font-cidw f) u (font-default-w f)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Matrices
-  ;; ---------------------------------------------------------------------------
 
   ;; A 2D affine matrix [a b c d e f] with cached identity flag for zero-multiply CTM fast path.
   (struct Mat (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (id bool))
@@ -622,9 +599,7 @@
   (def- num-op ((ops (list po/Obj)) (k i64) (default f64)) -> f64
     (let ((o (nth k ops))) (if (and (not (null o)) (number? o)) (po/obj-num o default) default)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Extraction state (split into narrow structs so per-operator updates stay tiny)
-  ;; ---------------------------------------------------------------------------
 
   ;; Graphics state saved by q: CTM, font style (including half-space width spw) and the stack depth with it.
   (struct Saved (cm Mat) (font Font) (fsize f64) (spw f64) (tl f64) (hscale f64) (csp f64) (wsp f64) (depth i64))
@@ -635,8 +610,7 @@
   ;; Pending move snapshot (Td, Tm, T*), only updated when a move is pending.
   (struct TPend (pend bool) (psw f64) (pfsize f64) (pspace f64) (psh f64))
 
-  ;; State that only deep q, Q, Do and font loads change, plus the form invocation count (eliminating multi-value
-  ;; returns on step/run-loop/op-do).
+  ;; State that only deep q, Q, Do and font loads change, plus the form invocation count (eliminating multi-value returns on step/run-loop/op-do).
   (struct Aux (qlost i64) (dec i64) (heads (map i64 po/Obj)) (fcache (map i64 Font)) (forms i64))
 
   ;; Narrow hot interpreter state (16 fields instead of 32, updated in single copies).
@@ -699,8 +673,7 @@
                (make-tstyle (initial-font) 12.0 500.0 0.0 1.0 0.0 0.0 -1.0)
                (no-pend) nil (make-aux 0 dec (map) fcache forms))))
 
-  ;; Most graphics states one content stream keeps saved: deeper q operators are only counted (and their Q restores
-  ;; nothing), so a stream of q operators cannot hold one record per byte. pypdf has no cap; Acrobat stops at 28.
+  ;; Most graphics states one content stream keeps saved: deeper q operators are only counted (and their Q restores nothing), so a stream of q operators cannot hold one record per byte. pypdf has no cap; Acrobat stops at 28.
   (def- q-cap () -> i64 4096)
 
   ;; True once the output passed its budget.
@@ -730,8 +703,7 @@
   ;; Last code point of output + text.
   (def- last-all ((st TS)) -> i64 (if (text-empty? st) (ts-olast st) (ts-tlast st)))
 
-  ;; Adds x after the newest chunk of a newest-first chunk list, merging the two while they fit in 64 bytes, so the
-  ;; list holds about one cell per 64 bytes of text instead of one per show operator.
+  ;; Adds x after the newest chunk of a newest-first chunk list, merging the two while they fit in 64 bytes, so the list holds about one cell per 64 bytes of text instead of one per show operator.
   (def- chunk-after ((xs (list str)) (x str)) -> (list str)
     (if (and (not (null xs)) (fx<= (fx+ (len (car xs)) (len x)) 64)) (cons (cat (car xs) x) (cdr xs)) (cons x xs)))
 
@@ -783,8 +755,7 @@
       (and (fx< p (len s))
            (bind ((cp i64) (j i64)) (pe/utf8-next s p) (or (rtl? cp) (has-rtl? s j))))))
 
-  ;; pypdf's get_display_str over decoded text: neutral characters follow the current direction, a direction change
-  ;; completes the current run into the output.
+  ;; pypdf's get_display_str over decoded text: neutral characters follow the current direction, a direction change completes the current run into the output.
   (def- display ((st TS) (s str) (i i64)) -> TS
     (if (fx>= i (len s)) st
       (bind ((cp i64) (j i64)) (pe/utf8-next s i)
@@ -798,12 +769,10 @@
   (def- add-text ((st TS) (s str)) -> TS
     (if (and (not (ts-rtl st)) (not (has-rtl? s 0))) (text-append st s) (display st s 0)))
 
-  ;; pypdf's crlf_space_check after a show operator, with the current font values; sw is the string width of the
-  ;; previous run.
+  ;; pypdf's crlf_space_check after a show operator, with the current font values; sw is the string width of the previous run.
   (def- crlf ((st TS) (sw f64)) -> TS (crlf-fs st sw (ts-fsize st) (fs-space st) (ts-sh st)))
 
-  ;; The space width the line and word-gap checks use: the current one, or the smaller of it and the space width of
-  ;; the font a Tf replaced since the last shown text.
+  ;; The space width the line and word-gap checks use: the current one, or the smaller of it and the space width of the font a Tf replaced since the last shown text.
   (def- fs-space ((st TS)) -> f64
     (let ((sp (f64* (ts-fsize st) (ts-spw st)))) (if (f64< (ts-pfs st) 0.0) sp (f64min sp (ts-pfs st)))))
 
@@ -854,9 +823,7 @@
   ;; Maximum (the first argument on ties and NaN, like Python's max).
   (def- f64max ((a f64) (b f64)) -> f64 (if (f64> b a) b a))
 
-  ;; ---------------------------------------------------------------------------
   ;; Operators
-  ;; ---------------------------------------------------------------------------
 
   ;; Tf: flushes the run, selects the font (or the unknown font) and the size in one TStyle + TS copy.
   (def- op-tf ((st TS) (ops (list po/Obj)) (fonts (map str Font))) -> TS
@@ -869,8 +836,7 @@
       (ts-with-sty st1 (make-tstyle f sz (f64/ (font-space-width f) 2.0) (tstyle-tl sty) (tstyle-hscale sty)
                                     (tstyle-csp sty) (tstyle-wsp sty) old-pfs))))
 
-  ;; Tj with a byte string (decoded through the font) or a name operand: a pending move is compared first, then the
-  ;; text is shown and compared with the current font values.
+  ;; Tj with a byte string (decoded through the font) or a name operand: a pending move is compared first, then the text is shown and compared with the current font values.
   (def- op-tj ((st TS) (o (? po/Obj))) -> TS
     (let ((st0 (take-pending st)))
       (match (if (null o) (po/PNull) o)
@@ -878,8 +844,7 @@
         ((po/PName v) (crlf (str-tj (ts-with-pfs st0 -1.0) (cat "/" v)) 0.0))
         (_ (crlf st0 0.0)))))
 
-  ;; Shows a byte string: its decoded text within the output budget, and its advance (glyph widths plus character
-  ;; spacing per code and word spacing per single-byte code 32, all scaled horizontally).
+  ;; Shows a byte string: its decoded text within the output budget, and its advance (glyph widths plus character spacing per code and word spacing per single-byte code 32, all scaled horizontally).
   (def- show-bytes ((st TS) (v str)) -> TS
     (let* ((f (ts-font st)) (rem (fx- (ts-cap st) (ts-used st))) (txt (decode-limited f v rem)))
       (if (fx> (len txt) rem) (ts-with-used st (fx+ (ts-cap st) 1))
@@ -898,8 +863,7 @@
   (def- count-byte ((s str) (b i64) (i i64) (acc i64)) -> i64
     (let ((k (bytes-find-byte-in s i (len s) b))) (if (fx< k 0) acc (count-byte s b (fx+ k 1) (fx+ acc 1)))))
 
-  ;; Tj with a Python-str operand (pypdf's inserted " " and name operands): text appended as is; no character code
-  ;; is shown, so no spacing applies.
+  ;; Tj with a Python-str operand (pypdf's inserted " " and name operands): text appended as is; no character code is shown, so no spacing applies.
   (def- str-tj ((st TS) (s str)) -> TS
     (let* ((f (ts-font st)) (w (str-width f s 0 0.0)) (fsize (ts-fsize st)) (st1 (text-append st s)))
       (make-ts (ts-cm st1) (ts-tm st1) (ts-cmp st1) (ts-tmp st1) (f64+ (ts-sw st1) (f64* (f64* w fsize) (ts-hscale st1)))
@@ -957,8 +921,7 @@
     (let* ((sw (take-sw st)) (m (mat-of ops)))
       (move-tm st (if (null m) (ident) m) sw)))
 
-  ;; TJ: strings are shown one by one; a kerning number of at least 0.95 half-space widths inserts a space when the
-  ;; run does not already end with one.
+  ;; TJ: strings are shown one by one; a kerning number of at least 0.95 half-space widths inserts a space when the run does not already end with one.
   (def- op-tjarr ((st TS) (xs (vec po/Obj)) (i i64)) -> TS
     (if (or (fx>= i (len xs)) (over? st)) st
       (let ((o (at xs i)))
@@ -1001,8 +964,7 @@
                     (ts-hi st) (ts-rtl st) (ts-front st) (ts-back st) (ts-tlast st) (ts-olast st) (ts-out st)
                     (ts-used st) (ts-cap st) sty2 (ts-pm st) (cdr (ts-stack st)) (ts-aux st))))))
 
-  ;; Do: flushes the run, starts a new line, then appends the text of a form XObject (cycle-guarded, at most 8
-  ;; nested and 1000 invocations per page).
+  ;; Do: flushes the run, starts a new line, then appends the text of a form XObject (cycle-guarded, at most 8 nested and 1000 invocations per page).
   (def- op-do ((st TS) (ops (list po/Obj)) (env Env)) -> TS
     (let* ((st1 (flush st ""))
            (st2 (if (or (fx= (ts-olast st1) -1) (fx= (ts-olast st1) 10)) st1 (out-append st1 "\n")))
@@ -1048,8 +1010,7 @@
   ;; Interpreter environment: document, resources, fonts, XObject resources by name, form depth and seen forms.
   (struct Env (doc rd/Doc) (res po/Obj) (fonts (map str Font)) (xobjs (map str po/Obj)) (depth i64) (seen (list i64)))
 
-  ;; An environment for one content stream: the XObject resources are read once into a name map (the first entry of
-  ;; a name wins, as a dictionary lookup does).
+  ;; An environment for one content stream: the XObject resources are read once into a name map (the first entry of a name wins, as a dictionary lookup does).
   (def- new-env ((d rd/Doc) (res po/Obj) (fonts (map str Font)) (depth i64) (seen (list i64))) -> Env
     (make-env d res fonts (xobj-map (match (rd/dict-res d res "XObject") ((po/PDict kv) kv) ((po/PStream kv _) kv) (_ nil)) (map)) depth seen))
 
@@ -1083,8 +1044,7 @@
       ((19) (if (null ops) st (op-do st ops env)))
       (else st)))
 
-  ;; Runs a content stream with fresh extraction state, an output budget of cap bytes, dec decoded bytes left in the
-  ;; pass, shared font cache and running form count.
+  ;; Runs a content stream with fresh extraction state, an output budget of cap bytes, dec decoded bytes left in the pass, shared font cache and running form count.
   (def- run-content ((s str) (env Env) (cap i64) (dec i64) (fc (map i64 Font)) (forms0 i64))
       -> (values str i64 bool i64 (map i64 Font))
     (let* ((lim (rd/doc-limits (env-doc env)))
@@ -1109,8 +1069,7 @@
                    (if (or over (fx< dec2 0)) (values "" dec2 fc3 "pdf: decoded content exceeds limit") (values txt dec2 fc3 "")))))))
           (_ (values "" left fc ""))))))
 
-  ;; Text of a content stream under a resource dictionary; Err when the text would pass the decoded-content cap or
-  ;; the content plus the form XObjects and ToUnicode streams it decodes pass the total limit.
+  ;; Text of a content stream under a resource dictionary; Err when the text would pass the decoded-content cap or the content plus the form XObjects and ToUnicode streams it decodes pass the total limit.
   (def text-of-content ((d rd/Doc) (res po/Obj) (content str)) -> (r/Result str str)
     (bind ((txt str) (_dec i64) (_fc (map i64 Font)) (err str)) (content-text d res content (len content) (po/limits-max-total (rd/doc-limits d)) (map))
       (if (fx> (len err) 0) (r/Err err) (r/Ok txt))))
@@ -1121,8 +1080,7 @@
       ((r/Ok ts) (r/Ok (list-head-or ts "")))
       ((r/Err e) (r/Err e))))
 
-  ;; The text of every page in order (the first failing page fails the call); fonts shared between pages are loaded
-  ;; once, and the whole pass decodes at most the total limit (page contents, form XObjects, ToUnicode streams).
+  ;; The text of every page in order (the first failing page fails the call); fonts shared between pages are loaded once, and the whole pass decodes at most the total limit (page contents, form XObjects, ToUnicode streams).
   (def pages-text ((d rd/Doc) (ps (vec rd/Page))) -> (r/Result (list str) str)
     (pt-loop d ps 0 (map) (po/limits-max-total (rd/doc-limits d)) nil))
 

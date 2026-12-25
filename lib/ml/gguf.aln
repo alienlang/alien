@@ -21,8 +21,7 @@
           gguf-tensor-bytes gguf-encode
           gguf-llama-config gguf-load-llama!)
 
-  ;; One tensor directory entry: dims innermost first (GGUF ne[0] is the contiguous row length), the
-  ;; ggml type id, the absolute byte offset of its data in the file, and its byte size.
+  ;; One tensor directory entry: dims innermost first (GGUF ne[0] is the contiguous row length), the ggml type id, the absolute byte offset of its data in the file, and its byte size.
   (struct GgufTensor (name str) (dims (list i64)) (type i64) (offset i64) (nbytes i64))
 
   ;; A parsed GGUF file: path, byte size, version, metadata map, tensors by name, and names in file order.
@@ -32,12 +31,9 @@
   ;; A metadata array: element value type, count, and (for at most 4096 non-string elements) the values.
   (struct GgufArray (elem-type i64) (count i64) (items (list any)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounds-checked little-endian readers over the file bytes (raise on truncation)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Raises a truncation error unless n bytes at p lie inside buf (compared by subtraction, so no huge n can
-  ;; wrap the 61-bit fixnum sum past the check).
+  ;; Raises a truncation error unless n bytes at p lie inside buf (compared by subtraction, so no huge n can wrap the 61-bit fixnum sum past the check).
   (def- need ((buf str) (p i64) (n i64)) -> bool
     (if (and (fx>= p 0) (fx>= n 0) (fx<= p (len buf)) (fx<= n (fx- (len buf) p))) t
       (error "gguf: truncated or malformed file")))
@@ -127,9 +123,7 @@
         (if (has kv (car kr)) (error (cat "gguf: duplicate metadata key " (car kr)))
           (rd-kvs buf (cdr vr) (fx- n 1) (put kv (car kr) (car vr)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor directory
-  ;; ---------------------------------------------------------------------------
 
   ;; (elements per block . bytes per block) of a ggml tensor type, or nil when unknown.
   (def gguf-type-bytes ((ty i64)) -> (? (pair i64 i64))
@@ -237,8 +231,7 @@
                  (put m nm (make-gguftensor nm (gguftensor-dims ti) (gguftensor-type ti) abs nb))
                  (cons nm order) end (and ordered? (fx>= abs prev-end)))))))))
 
-  ;; Parses the GGUF header held in buf, a prefix of the size-byte file at path (the whole file or at
-  ;; least its metadata and tensor directory). Raises on malformed or truncated input.
+  ;; Parses the GGUF header held in buf, a prefix of the size-byte file at path (the whole file or at least its metadata and tensor directory). Raises on malformed or truncated input.
   (def gguf-parse ((path str) (buf str) (size i64)) -> GgufFile
     (let* ((_s (if (and (fx>= size 0) (fx>= size (len buf))) t (error "gguf: truncated or malformed file")))
            (_m (if (and (fx>= (len buf) 24) (fx= (rd-u32 buf 0) 1179993927)) t (error "gguf: bad magic")))
@@ -276,13 +269,10 @@
                (_f (rt/rt-free sess h)))
           d))))
 
-  ;; Largest header prefix gguf-open-rt reads (64 MiB, the Alien string limit): real headers, Llama 3's
-  ;; tokenizer included, take a few MiB, and the cap bounds what a corrupt file declaring a huge string or
-  ;; array can cost the client.
+  ;; Largest header prefix gguf-open-rt reads (64 MiB, the Alien string limit): real headers, Llama 3's tokenizer included, take a few MiB, and the cap bounds what a corrupt file declaring a huge string or array can cost the client.
   (def- max-header-bytes () -> i64 67108864)
 
-  ;; Parses path's header from a daemon-read prefix of n bytes, quadrupling n (up to the file size and the
-  ;; header cap) while the header runs past it.
+  ;; Parses path's header from a daemon-read prefix of n bytes, quadrupling n (up to the file size and the header cap) while the header runs past it.
   (def- open-rt-loop ((sess rt/RtSession) (path str) (size i64) (n i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((rb (read-prefix! sess path n)))
       (if (eq (car rb) 'err) rb
@@ -331,9 +321,7 @@
   (def gguf-kv-str ((g GgufFile) (key str) (dflt str)) -> str
     (let ((v (map-get-or (gguffile-kv g) key nil))) (if (stringp v) v dflt)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Encoder (metadata values: i64 -> UINT32 or INT64 by range, f64 -> FLOAT32, str -> STRING)
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends a length-prefixed GGUF string directly into affine !strbuf sb.
   (def- enc-str! ((sb !strbuf) (x str)) -> !strbuf
@@ -443,9 +431,7 @@
            (hdr-chunks (if (fx= (len hpad) 0) (list infos meta head) (list hpad infos meta head))))
       (bytes-concat (enc-data-chunks tensors align hdr-chunks))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Llama configuration and loading
-  ;; ---------------------------------------------------------------------------
 
   ;; Collects the end-of-sequence ids (eos, then eot when distinct).
   (def- eos-ids ((g GgufFile)) -> (list i64)

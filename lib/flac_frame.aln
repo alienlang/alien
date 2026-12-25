@@ -24,8 +24,7 @@
   (import result :as res)
   (import flac_crc :as fc)
 
-  ;; One frame: header offset and length, end offset (one past its CRC-16), block size, channel assignment code
-  ;; (0..7 independent, 8 left-side, 9 side-right, 10 mid-side), bits per sample and first sample number.
+  ;; One frame: header offset and length, end offset (one past its CRC-16), block size, channel assignment code (0..7 independent, 8 left-side, 9 side-right, 10 mid-side), bits per sample and first sample number.
   (struct FrameRec (offset i64) (hlen i64) (end i64) (bs i64) (assign i64) (bps i64) (sample i64))
 
   ;; Decoder outcome: the filled lane vector or an error.
@@ -34,9 +33,7 @@
   ;; Run context: input, channel count, first sample number and 12-bit 2-sample Rice LUTs for k = 0..5.
   (struct Dctx (src str) (channels i64) (first i64) (luts (vec i32-vec)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Frame headers
-  ;; ---------------------------------------------------------------------------
 
   ;; Block size of code c (0 reserved, 6/7 uncommon -> -6/-7).
   (def- block-of ((c i64)) -> i64
@@ -69,13 +66,11 @@
           (let ((v (utf8-cont s (fx+ p 1) k lead)))
             (if (or (fx< v 0) (fx< v (coded-min k))) -1 (fx+ (fx* v 8) (fx+ k 1))))))))
 
-  ;; Smallest value a k-continuation-byte coded number may carry: shorter forms are overlong, which RFC 9639
-  ;; section 9.1.5 forbids by following RFC 3629.
+  ;; Smallest value a k-continuation-byte coded number may carry: shorter forms are overlong, which RFC 9639 section 9.1.5 forbids by following RFC 3629.
   (def- coded-min ((k i64)) -> i64
     (case k ((0) 0) ((1) 128) ((2) 2048) ((3) 65536) ((4) 2097152) ((5) 67108864) (else 2147483648)))
 
-  ;; Parses the frame header at p for a stream of rate, channels and bits; strat is the blocking strategy bit
-  ;; (-1 when not yet known). The FrameRec has end -1 and sample holding the raw coded number.
+  ;; Parses the frame header at p for a stream of rate, channels and bits; strat is the blocking strategy bit (-1 when not yet known). The FrameRec has end -1 and sample holding the raw coded number.
   (def parse-header ((s str) (p i64) (rate i64) (channels i64) (bits i64) (strat i64) (tb8 i64-vec))
       -> (res/Result FrameRec str)
     (if (or (fx< p 0) (fx> p (len s)) (fx< (fx- (len s) p) 6)) (res/Err "flac: truncated frame header")
@@ -117,9 +112,7 @@
             ((not (fx= rt rate)) (res/Err "flac: frame sample rate differs from STREAMINFO"))
             (t (res/Ok (make-framerec p (fx+ (fx- crcp p) 1) -1 bs chc bp (fxshr num 3)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Frame scanner
-  ;; ---------------------------------------------------------------------------
 
   ;; Scan parameters shared by every step (tb16 is a 16 KiB slicing-by-16 i32-vec table).
   (struct Scan (src str) (end i64) (rate i64) (channels i64) (bits i64) (min-block i64) (max-block i64) (tb8 i64-vec)
@@ -153,8 +146,7 @@
         (t (res/Ok (make-framerec (framerec-offset h) (framerec-hlen h) e bs (framerec-assign h) (framerec-bps h)
                                   (framerec-sample h)))))))
 
-  ;; Offset just past the CRC-16 of the open frame h (end -1) where its subframes end, or -2 when they do not decode.
-  ;; Only a frame boundary there is real once the sync scan passes the decoder limits.
+  ;; Offset just past the CRC-16 of the open frame h (end -1) where its subframes end, or -2 when they do not decode. Only a frame boundary there is real once the sync scan passes the decoder limits.
   (def- bit-end ((sc Scan) (h FrameRec)) -> i64
     (match (decode-open (scan-src sc) h (scan-channels sc) (lz-table))
       ((DOk v) (i64-vec-ref v (fx- (len v) 1)))
@@ -174,8 +166,7 @@
   (def- oldest ((fs (list FrameRec))) -> FrameRec
     (if (null (cdr fs)) (car fs) (oldest (cdr fs))))
 
-  ;; Advances directly to the next two-byte sync candidate (0xFF followed by b1 = 0xF8|strat) in s[pos .. end - 1),
-  ;; skipping ~99.6% of random 0xFF payload bytes so CRC-16 runs in full contiguous frame-length bursts.
+  ;; Advances directly to the next two-byte sync candidate (0xFF followed by b1 = 0xF8|strat) in s[pos .. end - 1), skipping ~99.6% of random 0xFF payload bytes so CRC-16 runs in full contiguous frame-length bursts.
   (def- find-sync ((s str) (pos i64) (end i64) (b1 i64)) -> i64
     (if (fx>= pos (fx- end 1)) -1
       (let ((c (bytes-find-byte s pos 255)))
@@ -228,8 +219,7 @@
       -> (res/Result (list FrameRec) str)
     (scan-frames-bounded s off end rate channels bits min-block max-block 1152921504606846975 ""))
 
-  ;; scan-frames that fails with msg as soon as a real frame boundary would cover more than bound samples per channel,
-  ;; so the frame records of a hostile stream stay proportional to the decoder limits rather than to the input length.
+  ;; scan-frames that fails with msg as soon as a real frame boundary would cover more than bound samples per channel, so the frame records of a hostile stream stay proportional to the decoder limits rather than to the input length.
   (def scan-frames-bounded ((s str) (off i64) (end i64) (rate i64) (channels i64) (bits i64) (min-block i64)
                             (max-block i64) (bound i64) (msg str)) -> (res/Result (list FrameRec) str)
     (let ((sc (make-scan s end rate channels bits min-block max-block (fc/crc8-table) (fc/crc16-table16))))
@@ -248,9 +238,7 @@
                                (fc/crc16-update16 (scan-tb16 sc) 0 s off (fx+ off (framerec-hlen h)))
                                strat (framerec-bs h) nil bound msg -1)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bit reader
-  ;; ---------------------------------------------------------------------------
 
   ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
   (defmacro u64-fx (x mask)
@@ -297,9 +285,7 @@
   (def- lz-of ((v i64) (b i64)) -> i64
     (if (or (fx< b 0) (fx= (fxand (fxshr v b) 1) 1)) (fx- 11 b) (lz-of v (fx- b 1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Structural frame walk
-  ;; ---------------------------------------------------------------------------
 
   ;; Walk context: input, the frame, its channel count, the leading-zero table and the last bit the walk may reach.
   (struct Walk (src str) (fr FrameRec) (nch i64) (lz u8-vec) (lim i64))
@@ -366,9 +352,7 @@
       (let ((u (unary wk b)))
         (if (fx< u 0) -2 (walk-rice wk k (fx- left 1) (fx+ u k))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Contiguous L1 leaf passes over a single-channel scratch buffer (stride 1)
-  ;; ---------------------------------------------------------------------------
 
   ;; Stores v into every contiguous lane buf[i .. stop).
   (def- fill-buf ((buf !i64-vec) (i i64) (stop i64) (v i64)) -> !i64-vec
@@ -442,8 +426,7 @@
                   (list 'u64 (list 'i64-vec-ref 'ch (list 'fx- 'i (fx+ k 1)))))
             (lpc-tail-prods (fx+ k 1) n))))
 
-  ;; Generates lpc<n>: 6-param zero-TLS-spill unboxed u64 order-n LPC restore on contiguous ch[i .. stop)
-  ;; keeping s1 in a register (zero STLF stall) and adding cf[0]*s1 last so the tail sum finishes in parallel.
+  ;; Generates lpc<n>: 6-param zero-TLS-spill unboxed u64 order-n LPC restore on contiguous ch[i .. stop) keeping s1 in a register (zero STLF stall) and adding cf[0]*s1 last so the tail sum finishes in parallel.
   (defmacro def-lpc (n)
     (let* ((name (sym (cat "lpc" (str n))))
            (c0s1 '(u64* (u64 (i64-vec-ref cf 0)) s1))
@@ -460,8 +443,7 @@
   (def-lpc 8)
   (def-lpc 12)
 
-  ;; SWAR pair product forms for even orders (n=8, 12: pairs start at c2.. using ch[i-3], ch[i-5], ...) or odd orders
-  ;; (n=7: pairs start at c1.. using ch[i-2], ch[i-4], ch[i-6] -> ONLY 4 imuls total, zero s2, zero sext32!).
+  ;; SWAR pair product forms for even orders (n=8, 12: pairs start at c2.. using ch[i-3], ch[i-5], ...) or odd orders (n=7: pairs start at c1.. using ch[i-2], ch[i-4], ch[i-6] -> ONLY 4 imuls total, zero s2, zero sext32!).
   (def- lpc-swar-pairs ((p i64) (np i64) (odd-p bool)) -> (list any)
     (if (fx> p np) nil
       (let ((k1 (if odd-p (fx* 2 p) (fx+ (fx* 2 p) 1)))
@@ -503,8 +485,7 @@
              (pk (u64+ (u64 (i64-vec-ref ch p)) (u64-shl (u64 (i64-vec-ref ch (fx- p 1))) 32))))
         (pack-swar-warmup-at (i64-vec-set ch p (u64->i64 pk)) base (fx- k 1)))))
 
-  ;; Packs two order <= 8 zero-padded LPC coef blocks at cbuf[off0..off0+8) and cbuf[off1..off1+8) plus (32+sh0, 32+sh1)
-  ;; into one 10-lane dual full-SWAR vector (4 imuls/ch instead of 5, single sarx shift, 7-param lpcsw8-dual!).
+  ;; Packs two order <= 8 zero-padded LPC coef blocks at cbuf[off0..off0+8) and cbuf[off1..off1+8) plus (32+sh0, 32+sh1) into one 10-lane dual full-SWAR vector (4 imuls/ch instead of 5, single sarx shift, 7-param lpcsw8-dual!).
   (def- pack-dual-swar-from ((cbuf &i64-vec) (off0 i64) (off1 i64) (sh0 i64) (sh1 i64)) -> i64-vec
     (let* (((cp !i64-vec) (i64-vec-make 10 0))
            (p00 (u64->i64 (u64+ (u64 (i64-vec-ref cbuf (fx+ off0 1))) (u64-shl (u64 (i64-vec-ref cbuf off0)) 32))))
@@ -537,8 +518,7 @@
                  ((b2 !i64-vec) (if (u64= (u64-shr (u64+ v 65536) 17) 0) b1 (i64-vec-set b1 ovf-slot 1))))
             (lpc-pfx-at b2 coff base (fx+ i 1) o sh ovf-slot))))))
 
-  ;; 7-param 4-imul/ch dual-channel full-SWAR order<=8 LPC restore for bs <= 4608 (single exit -> #505 BCE eliminates
-  ;; all bounds checks on cbuf and cp[0..9]). Exact for 17-bit signed samples in [-65536, 65535] and sum|c0..c7| < 32768.
+  ;; 7-param 4-imul/ch dual-channel full-SWAR order<=8 LPC restore for bs <= 4608 (single exit -> #505 BCE eliminates all bounds checks on cbuf and cp[0..9]). Exact for 17-bit signed samples in [-65536, 65535] and sum|c0..c7| < 32768.
   (def- lpcsw8-dual ((cbuf !i64-vec) (cp i64-vec) (i i64) (stop i64)
                      (pka int) (pkb int) (ovf int)) -> !i64-vec
     (if (fx>= i stop)
@@ -617,8 +597,7 @@
         ((fx= o 5) (lpc5 ch cf o bs sh s1))
         (t (lpc-any ch cf o bs o sh)))))
 
-  ;; Restores a FIXED or LPC subframe in place on contiguous buf[order .. bs), using SWAR 2x-tap LPC for orders
-  ;; 7/8/12 when sb <= 17 and sum(|paired cf[2..]|) < 16384 (guarantees |L|, |H| < 2^31 for |v| < 2^17).
+  ;; Restores a FIXED or LPC subframe in place on contiguous buf[order .. bs), using SWAR 2x-tap LPC for orders 7/8/12 when sb <= 17 and sum(|paired cf[2..]|) < 16384 (guarantees |L|, |H| < 2^31 for |v| < 2^17).
   (def- restore-buf ((buf !i64-vec) (kind i64) (o i64) (bs i64) (cf i64-vec) (sh i64) (sb i64)) -> !i64-vec
     (cond
       ((fx<= o 0) buf)
@@ -633,9 +612,7 @@
       ((fx= o 4) (fix4 buf 4 bs))
       (t buf)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused L1-to-interleaved stereo decorrelation, wasted-bits & range check
-  ;; ---------------------------------------------------------------------------
 
   ;; Unboxed u64 range-check term: nonzero unless signed v fits in bps-bit two's complement (bias = 1 << (bps - 1)).
   (defmacro oob-u64 (v bias ubps) `(u64-shr (u64+ ,v ,bias) ,ubps))
@@ -873,9 +850,7 @@
         (scatter-ch (i64-vec-set out p (u64->i64 (u64-shl v (u64 w)))) c0 (fx+ j 1) bs (fx+ p st) st w sb
                     (u64-or acc (oob-u64 v bias usb))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bit-cursor subframe & Rice decoder (O(1) stack on Wasm32 --wasm-no-tail-call)
-  ;; ---------------------------------------------------------------------------
 
   ;; End offset bounding the current frame's reads: its end, or the input length for an open frame (end -1).
   (def- fend ((s str) (fr FrameRec)) -> i64
@@ -902,8 +877,7 @@
       (i64-vec-set buf stop bit)
       (read-sbits-buf s (i64-vec-set buf i (rd-sbits s bit sb)) (fx+ i 1) stop sb (fx+ bit sb))))
 
-  ;; Slow fallback decoding one Rice code starting at bit with parameter k, bounded by the 32-bit residual limit
-  ;; and fend8. Returns (values signed-residual next-bit err-code).
+  ;; Slow fallback decoding one Rice code starting at bit with parameter k, bounded by the 32-bit residual limit and fend8. Returns (values signed-residual next-bit err-code).
   (def- rice-one-slow ((s str) (bit i64) (k i64) (fend8 i64) (q i64)) -> (values i64 i64 i64)
     (let ((qmax (fxshr 4294967295 k)))
       (if (fx> q qmax)
@@ -926,15 +900,14 @@
            ((b1 !i64-vec) (i64-vec-set buf slot bit)))
       (i64-vec-set b1 (fx+ slot 1) i)))
 
-  ;; Decodes one sample from left-aligned u64 window w at raw u64 Rice parameter uk, given raw u64 q = clz(w) and
-  ;; raw u64 c = q + 1 + uk <= 57. Zero fixnum tag shifts on the critical path.
+  ;; Decodes one sample from left-aligned u64 window w at raw u64 Rice parameter uk, given raw u64 q = clz(w) and raw u64 c = q + 1 + uk <= 57. Zero fixnum tag shifts on the critical path.
   (defmacro rice-unfold-u64 (w q c uk)
     `(let* ((t0# (u64-shr ,w (u64- 64 ,c)))
             (u# (u64+ (u64-shl (u64- ,q 1) ,uk) t0#)))
        (u64->i64 (u64-xor (u64-shr u# 1) (u64- 0 (u64-and u# 1))))))
 
-  ;; @opt-hot Hot 4x-unrolled single-backedge 6-param Rice loop for k >= 6 (1 bytes-u64-at per 4 samples, 100% unboxed u64,
   ;; BMI2 shlx/shrx, #505 BCE + PWF hoisting on buf, compact Wasm32 footprint since rice-lut4 covers k = 0..5).
+  ;; @opt-hot Hot 4x-unrolled single-backedge 6-param Rice loop for k >= 6 (1 bytes-u64-at per 4 samples, 100% unboxed u64,
   (def- rice-fast4 ((s str) (buf !i64-vec) (i i64) (stop4 i64) (bit i64) (k i64)) -> !i64-vec
     (if (fx> i stop4)
       (rice-exit buf bit i)
@@ -993,8 +966,7 @@
   (defmacro u64-top12 (w)
     `(let ((idx# (u64-shr ,w 52))) (if (fixnump idx#) idx# 0)))
 
-  ;; Hot 6-param 0-BCE 2x2 grouped 4-lookup (up to 8 samples per 64-bit load) 12-bit Rice LUT loop for k = 0..5.
-  ;; Masked 16383 indexing eliminates all 8 per-sample i64-vec-set bounds checks when len(buf) >= 16384 and stop <= 16375.
+  ;; Hot 6-param 0-BCE 2x2 grouped 4-lookup (up to 8 samples per 64-bit load) 12-bit Rice LUT loop for k = 0..5. Masked 16383 indexing eliminates all 8 per-sample i64-vec-set bounds checks when len(buf) >= 16384 and stop <= 16375.
   (def- rice-lut4 ((buf !i64-vec) (s str) (tbl i32-vec) (i i64) (stop9 i64) (bit i64)) -> !i64-vec
     (if (or (fx> i stop9) (fx< (i32-vec-len tbl) 4096) (fx< (i64-vec-len buf) 16384))
       (rice-exit buf bit i)
@@ -1028,8 +1000,8 @@
                          (i4 (fx+ i3 (fxand (fxshr e3 8) 3))))
                     (rice-lut4 b7 s tbl i4 stop9 (fx+ bit2 (fxand (fx+ e2 e3) 31))))))))))))
 
-  ;; @opt-hot Decodes one Rice partition buf[i .. stop) with parameter k, using 12-bit 2-sample LUT for k <= 5, rice-fast4 for
   ;; k <= 26, and rice-one-slow for partition tails and misses. Writes next_bit to buf[bs] and err_code to buf[bs + 1].
+  ;; @opt-hot Decodes one Rice partition buf[i .. stop) with parameter k, using 12-bit 2-sample LUT for k <= 5, rice-fast4 for
   (def- rice-part ((s str) (buf !i64-vec) (i i64) (stop i64) (k i64) (bit i64) (fend8 i64) (bs i64) (luts (vec i32-vec))) -> !i64-vec
     (cond
       ((fx>= i stop) (i64-vec-set (i64-vec-set buf bs bit) (fx+ bs 1) 0))
@@ -1072,8 +1044,7 @@
       (i64-vec-set buf bs bit)
       (esc-part s (i64-vec-set buf i (rd-sbits s bit w)) (fx+ i 1) stop w (fx+ bit w) bs)))
 
-  ;; Decodes partitions p .. np-1 of a residual subframe into buf[base + order .. base + bs); stores next_bit at
-  ;; buf[base + bs] and error code (0 on success) at buf[base + bs + 1].
+  ;; Decodes partitions p .. np-1 of a residual subframe into buf[base + order .. base + bs); stores next_bit at buf[base + bs] and error code (0 on success) at buf[base + bs + 1].
   (def- res-parts-at ((s str) (buf !i64-vec) (base i64) (p i64) (np i64) (psize i64) (order i64) (pb i64)
                       (bit i64) (fend8 i64) (bs i64) (luts (vec i32-vec))) -> !i64-vec
     (let ((slot (fx+ base bs)))
@@ -1097,8 +1068,7 @@
                  (if (not (fx= er 0)) bf
                    (res-parts-at s bf base (fx+ p 1) np psize order pb b2 fend8 bs luts)))))))))
 
-  ;; Decodes partitions p .. np-1 of a residual subframe into buf[order .. bs); stores next_bit at buf[bs] and
-  ;; error code (0 on success) at buf[bs + 1].
+  ;; Decodes partitions p .. np-1 of a residual subframe into buf[order .. bs); stores next_bit at buf[bs] and error code (0 on success) at buf[bs + 1].
   (def- res-parts ((s str) (buf !i64-vec) (p i64) (np i64) (psize i64) (order i64) (pb i64)
                    (bit i64) (fend8 i64) (bs i64) (luts (vec i32-vec))) -> !i64-vec
     (res-parts-at s buf 0 p np psize order pb bit fend8 bs luts))
@@ -1107,8 +1077,8 @@
   (def- sub-err ((buf !i64-vec) (bs i64) (code i64)) -> !i64-vec
     (i64-vec-set buf (fx+ bs 1) (fx- code)))
 
-  ;; @opt-hot Decodes one FIXED or LPC subframe after its header into contiguous buf[0 .. bs): warm-up, LPC header/coefs,
   ;; residual partitions, and predictor restore; writes next_bit to buf[bs] and wasted (or -err) to buf[bs + 1].
+  ;; @opt-hot Decodes one FIXED or LPC subframe after its header into contiguous buf[0 .. bs): warm-up, LPC header/coefs,
   (def- decode-pred-sub ((s str) (buf !i64-vec) (bs i64) (sb i64) (w i64) (kind i64) (order i64)
                          (bit i64) (fend8 i64) (luts (vec i32-vec))) -> !i64-vec
     (let* (((b0 !i64-vec) (if (fx> order 0) (read-sbits-buf s buf 0 order sb bit) (i64-vec-set buf order bit)))
@@ -1141,8 +1111,7 @@
                       (w1 (i64-vec-ref b2 (fx+ bs 1))))
                  (if (fx< w1 0) b2 (i64-vec-set b2 bs bit2)))))))))
 
-  ;; Decodes one channel subframe of fr at bit into contiguous buf[0 .. bs), writing next_bit to buf[bs] and
-  ;; deferred wasted bits (0 for CONSTANT, else w) or -err_code to buf[bs + 1].
+  ;; Decodes one channel subframe of fr at bit into contiguous buf[0 .. bs), writing next_bit to buf[bs] and deferred wasted bits (0 for CONSTANT, else w) or -err_code to buf[bs + 1].
   (def- decode-subframe ((s str) (fr FrameRec) (ch i64) (bit i64) (fend8 i64) (buf !i64-vec) (luts (vec i32-vec))) -> !i64-vec
     (let ((bs (framerec-bs fr)) (h (rd-bits s bit 8)))
       (if (fx>= h 128)
@@ -1185,8 +1154,7 @@
         ((and (not open) (not (fx= aligned (fx- end-off 2)))) 15)
         (t 0))))
 
-  ;; Dispatches stereo decorrelation, wasted-bits shifts, range checks and interleaving from L1 buffers c0, c1 into out.
-  ;; Bit 6 (64) on w0/w1 indicates a SWAR-packed channel (v + (prev << 32)) guaranteed |v| < 2^17.
+  ;; Dispatches stereo decorrelation, wasted-bits shifts, range checks and interleaving from L1 buffers c0, c1 into out. Bit 6 (64) on w0/w1 indicates a SWAR-packed channel (v + (prev << 32)) guaranteed |v| < 2^17.
   (def- finish-stereo ((out !i64-vec) (c0 &i64-vec) (c1 &i64-vec) (fr FrameRec) (l0 i64)
                        (w0 i64) (w1 i64) (bit i64)) -> !i64-vec
     (let* ((bs (framerec-bs fr)) (bps (framerec-bps fr)) (a (framerec-assign fr))
@@ -1212,8 +1180,8 @@
              ((fx= a 10) (merge-ms o0 c0 c1 0 bs (u64 0) meta))
              (t (merge-ind2 o0 c0 c1 0 bs (u64 0) meta))))))))
 
-  ;; @opt-hot Decodes all frames of a multichannel (3..8 ch) run in one self-tail-recursive loop (O(1) stack on Wasm32
   ;; --wasm-no-tail-call, O(F) time, reusing ONE scratch buf across all frames and channels).
+  ;; @opt-hot Decodes all frames of a multichannel (3..8 ch) run in one self-tail-recursive loop (O(1) stack on Wasm32
   (def- run-frames-multi ((dc Dctx) (recs (list FrameRec)) (ch i64) (bit i64) (fend8 i64)
                          (out !i64-vec) (out-len i64) (buf !i64-vec)) -> Dres
     (if (null recs)
@@ -1298,8 +1266,7 @@
                                                     (fx+ bit2 6) fend8 bs luts)))
                   (i64-vec-set (i64-vec-set c2 (fx+ slot 2) order) (fx+ slot 3) sh)))))))))
 
-  ;; Restores two dual-eligible order<=8 full-SWAR LPC channels in parallel inside cbuf (ch0 at 0, ch1 at cap).
-  ;; Writes -12 to cbuf[bs+1] on overflow, else 0.
+  ;; Restores two dual-eligible order<=8 full-SWAR LPC channels in parallel inside cbuf (ch0 at 0, ch1 at cap). Writes -12 to cbuf[bs+1] on overflow, else 0.
   (def- restore-dual-lpc ((cbuf !i64-vec) (bs i64) (cap i64)) -> !i64-vec
     (let* ((o0 (i64-vec-ref cbuf (fx+ bs 2))) (sh0 (i64-vec-ref cbuf (fx+ bs 3)))
            (s1 (fx+ cap bs)) (o1 (i64-vec-ref cbuf (fx+ s1 2))) (sh1 (i64-vec-ref cbuf (fx+ s1 3)))
@@ -1314,8 +1281,7 @@
            (pkb (u64 (i64-vec-ref c4 (fx+ cap 7)))))
       (lpcsw8-dual c4 cp 8 bs pka pkb ovf0)))
 
-  ;; Decodes stereo frames (with optional L2-hot MD5 folding when do-md5 is true), using dual-channel SWAR-LPC whenever
-  ;; both channels qualify and falling back seamlessly to per-channel decode otherwise.
+  ;; Decodes stereo frames (with optional L2-hot MD5 folding when do-md5 is true), using dual-channel SWAR-LPC whenever both channels qualify and falling back seamlessly to per-channel decode otherwise.
   (def- run-frames-stereo ((dc Dctx) (recs (list FrameRec)) (out !i64-vec) (out-len i64)
                            (cbuf !i64-vec) (ch1 !i64-vec) (cap i64) (do-md5 bool) (nb i64)
                            (m fc/Md5) (done i64)) -> (pair Dres (pair fc/Md5 i64))
@@ -1490,8 +1456,7 @@
     (let ((base (if dual (fx+ (fxshl cap 1) 2) cap)))
       (if (and has-luts (fx<= cap 16375) (fx< base 16384)) 16384 base)))
 
-  ;; Decodes frames recs of s into out while folding L2-hot stereo frames (nb = 2) into MD5 immediately;
-  ;; returns (cons Dres (cons md5-ctx lanes-absorbed)) so the caller finishes any unabsorbed tail lanes.
+  ;; Decodes frames recs of s into out while folding L2-hot stereo frames (nb = 2) into MD5 immediately; returns (cons Dres (cons md5-ctx lanes-absorbed)) so the caller finishes any unabsorbed tail lanes.
   (def decode-run-md5 ((s str) (recs (list FrameRec)) (channels i64) (first i64) (out !i64-vec) (nb i64))
       -> (pair Dres (pair fc/Md5 i64))
     (let ((n (len out)))

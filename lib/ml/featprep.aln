@@ -21,8 +21,7 @@
     (source str)
     (params f64-vec))
 
-  ;; Kinds ids, bytes, cross, vocab and list. Vocab tables are borrowed daemon
-  ;; handles; buckets is the OOV count for vocab, unused for list.
+  ;; Kinds ids, bytes, cross, vocab and list. Vocab tables are borrowed daemon handles; buckets is the OOV count for vocab, unused for list.
   (struct SparseFeature
     (kind sym)
     (sources (list str))
@@ -247,8 +246,7 @@
         (hash-bucket-ref (xxhash64 wire seed) buckets))
       (error "hashed cross: expected two or three IDs")))
 
-  ;; Mirrors daemon fill, clip, nonnegative log1p and normalization in f32.
-  ;; The compensated log expression keeps small positive inputs from rounding to zero.
+  ;; Mirrors daemon fill, clip, nonnegative log1p and normalization in f32. The compensated log expression keeps small positive inputs from rounding to zero.
   (def dense-transform-ref ((input f64) (d f64-vec)) -> f64
     (let* ((x (if (num/f64-finite-p input) input (at d 0)))
            (lo (if (f64< x (at d 1)) (at d 1) x))
@@ -265,13 +263,10 @@
           (let ((b (if (f64= (at d 4) 2.0) (f64- (at d 6) (at d 5)) (at d 6))))
             (f64/ (f64- y (at d 5)) (num/f64-max-nan b (at d 7))))))))
 
-  ;; Dense fitting returns either fitted parameters or a validation diagnostic. Gradual callers
-  ;; may take it as (pair sym any); strict code cannot destructure the union, so it uses
-  ;; fit-dense-params-value instead.
+  ;; Dense fitting returns either fitted parameters or a validation diagnostic. Gradual callers may take it as (pair sym any); strict code cannot destructure the union, so it uses fit-dense-params-value instead.
   (type FitDenseResult (or (pair sym str) (pair sym f64-vec)))
 
-  ;; Installs population z-score or min/max from DENSE_STATS, returning the fitted vector or the
-  ;; diagnostic string, which --strict-types callers narrow with stringp.
+  ;; Installs population z-score or min/max from DENSE_STATS, returning the fitted vector or the diagnostic string, which --strict-types callers narrow with stringp.
   (def fit-dense-params-value ((params f64-vec) (stats f64-vec)) -> (or f64-vec str)
     (if (not (and (dense-params-valid-p params) (fx= (len stats) 5)
                   (num/f64-finite-p (at stats 0)) (f64> (at stats 0) 0.0)))
@@ -284,8 +279,7 @@
                     (t (put (put params 5 (at stats 3)) 6 (at stats 4))))))
         (if (dense-params-valid-p out) out "dense fit: invalid moments"))))
 
-  ;; Tags fit-dense-params-value as (ok . params) or (err . diagnostic). Fit on the
-  ;; pre-normalization domain (after fill/clip/log when those are enabled).
+  ;; Tags fit-dense-params-value as (ok . params) or (err . diagnostic). Fit on the pre-normalization domain (after fill/clip/log when those are enabled).
   (def fit-dense-params ((params f64-vec) (stats f64-vec)) -> FitDenseResult
     (let ((v (fit-dense-params-value params stats)))
       (if (stringp v) (cons 'err v) (cons 'ok v))))
@@ -304,8 +298,7 @@
            (vocab-loop (cdr ids) rest threshold out n))
           (t (vocab-loop (cdr ids) rest threshold (put out id n) (fx+ n 1)))))))
 
-  ;; Fits a small vocab with aligned counts, or unit frequency if counts is nil. A negative count
-  ;; or min-count fails closed, as in the daemon's VOCAB_BUILD.
+  ;; Fits a small vocab with aligned counts, or unit frequency if counts is nil. A negative count or min-count fails closed, as in the daemon's VOCAB_BUILD.
   (def vocab-build-ref ((ids (list i64)) (counts (list i64)) (min-count i64)) -> (pair i64 (map i64 i64))
     (cond
       ((fx< min-count 0) (error "vocab build: non-negative min-count required"))
@@ -313,8 +306,7 @@
        (vocab-loop ids counts min-count (map) 0))
       (t (error "vocab build: counts length must match IDs"))))
 
-  ;; Maps an ID to the fitted vocab or a reproducible OOV bucket following it. A non-positive OOV
-  ;; count or an invalid seed fails even for an in-vocab ID, as in the daemon's VOCAB_REMAP.
+  ;; Maps an ID to the fitted vocab or a reproducible OOV bucket following it. A non-positive OOV count or an invalid seed fails even for an in-vocab ID, as in the daemon's VOCAB_REMAP.
   (def vocab-remap-ref ((vocab (pair i64 (map i64 i64))) (id i64) (num-oov i64) (seed U64)) -> i64
     (cond
       ((fx<= num-oov 0) (error "vocab remap: positive OOV bucket count required"))

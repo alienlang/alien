@@ -20,9 +20,7 @@
           moe-f32-down-ptx-for moe-f32-down-ptx
           moe-f32-all-kernels-for)
 
-  ;; ---------------------------------------------------------------------------
   ;; Launch geometry
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of moe-f32-gateup-swiglu.
   (def moe-f32-gateup-swiglu-name () -> str "moe_f32_gateup_swiglu")
@@ -54,9 +52,7 @@
   (def moe-f32-down-grid ((ee i64) (cap i64) (dd i64)) -> (list i64)
     (list (mr/ceil-div dd 128) (mr/ceil-div cap 64) ee))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level PTX helpers for 64x128x8 strict FP32 register-tiled GEMM
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats %f<i>.
   (def- ff ((i i64)) -> str (mr/rg "f" i))
@@ -93,8 +89,7 @@
                           "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"))))
       (mr/guard-dims 128 nil nil needs extra)))
 
-  ;; Count-skipping prologue + expert base pointers + fast-path eligibility check (K%4==0, N_out%4==0, 16B).
-  ;; Sets: %r0=tid, %r1=e, %r2=m0, %r3=n0, %r4=m_eff, %r5=m_rem, %r6=N_w, %r7=ty(0..7), %r8=tx(0..15).
+  ;; Count-skipping prologue + expert base pointers + fast-path eligibility check (K%4==0, N_out%4==0, 16B). Sets: %r0=tid, %r1=e, %r2=m0, %r3=n0, %r4=m_eff, %r5=m_rem, %r6=N_w, %r7=ty(0..7), %r8=tx(0..15).
   (def- f32-prologue ((mode sym)) -> (list str)
     (let ((bn (if (eq mode 'swiglu) 64 128))
           (nw-line (if (eq mode 'swiglu) "shl.b32 %r6, %r82, 1" "mov.u32 %r6, %r82")))
@@ -182,8 +177,7 @@
                                          (bc (ff (fx+ 72 c))))
                                     (list (mr/ins (cat "fma.rn.f32 " dst ", " ar ", " bc ", " dst))))))))))
 
-  ;; Emits all 8 k-substeps (k=0..7) with zero-extra-reg LDS.128 / FMA overlap:
-  ;; reloads a_lo after r=0..3 finishes and b_lo after (r=4..7, c=0..3) finishes!
+  ;; Emits all 8 k-substeps (k=0..7) with zero-extra-reg LDS.128 / FMA overlap: reloads a_lo after r=0..3 finishes and b_lo after (r=4..7, c=0..3) finishes!
   (def- emit-ksubs-8 ((a-base str) (b-base str)) -> (list str)
     (mr/cat-lines
       (list

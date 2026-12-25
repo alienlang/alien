@@ -40,8 +40,7 @@
     (let ((addr (fx+ (wl/wasmmemlayout-slab-base wml) off)))
       (if shared (we/sb-i32-at-ld! (we/sb-i32-c! sb 0) addr) (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 addr))))
 
-  ;; Emit a header word store (`off` in {128, 256, 260}, value already on stack) using atomic store when `shared`.
-  ;; Consumes `val` on stack by placing address 0 underneath via scratch local `tmp`.
+  ;; Emit a header word store (`off` in {128, 256, 260}, value already on stack) using atomic store when `shared`. Consumes `val` on stack by placing address 0 underneath via scratch local `tmp`.
   (def emit-hdr-st! ((sb !strbuf) (wml wl/WasmMemLayout) (off i64) (shared bool) (tmp i64)) -> !strbuf
     (let* ((addr (fx+ (wl/wasmmemlayout-slab-base wml) off))
            ((sb1 !strbuf) (we/sb-lget! (we/sb-i32-c! (we/sb-lset! sb tmp) 0) tmp)))
@@ -111,8 +110,7 @@
     (if (fx<= n 0) sb
       (emit-reset-unroll! (emit-reset-st! (we/sb-i32-c! sb 0) el v addr) el v (fx+ addr eb) eb (fx- n 1))))
 
-  ;; Emit compact run-length-encoded writes of `vs` into `rn` using loop local `li` (skipping exact-zero runs
-  ;; when `zero-skip` is true, e.g. immediately after full-slab `emit-zero-range!`).
+  ;; Emit compact run-length-encoded writes of `vs` into `rn` using loop local `li` (skipping exact-zero runs when `zero-skip` is true, e.g. immediately after full-slab `emit-zero-range!`).
   (def emit-reset-writes-rle! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rn str) (el ir/Elem)
                                (vs (list ev/Val)) (i i64) (li i64) (zero-skip bool)) -> !strbuf
     (if (null vs) sb
@@ -157,8 +155,7 @@
                       (emit-reset-writes-rle! sb p wml rn (ir/region-elem r) (sc/resetinit-values ri) 0 li nil))))
             (emit-bank-state-resets! s1 p wml (cdr ns) li))))))
 
-  ;; Inline O(1) table-driven `apply_param(l-id, l-val)`: reads 32-byte metadata from `param_meta[id]`,
-  ;; replaces NaN with default, clamps to `[lo, hi]`, writes f32/f64 to slab, and leaves status (`0` or `-2`).
+  ;; Inline O(1) table-driven `apply_param(l-id, l-val)`: reads 32-byte metadata from `param_meta[id]`, replaces NaN with default, clamps to `[lo, hi]`, writes f32/f64 to slab, and leaves status (`0` or `-2`).
   (def emit-apply-param! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout)
                           (l-id i64) (l-val i64) (l-tmpd i64) (l-tmpi i64)) -> !strbuf
     (let ((np (len (sc/program-params p)))
@@ -499,8 +496,7 @@
                ((r3 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! r2 0)))))
           (we/sb-end! r3)))))
 
-  ;; Inline unit classifier over event array at `(base-addr, stride)` starting at slot `l-base` with `l-avail`
-  ;; records available. Sets `l-ok` (1 or 0), `l-sz`, and `l-when`.
+  ;; Inline unit classifier over event array at `(base-addr, stride)` starting at slot `l-base` with `l-avail` records available. Sets `l-ok` (1 or 0), `l-sz`, and `l-when`.
   (def emit-classify-unit! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (base-addr i64) (stride i64)
                             (l-base i64) (l-avail i64) (l-ok i64) (l-sz i64) (l-when i64)
                             (ls (list i64))) -> !strbuf
@@ -566,9 +562,7 @@
            ((c3 !strbuf) (we/sb-lset! (we/sb-i32-c! (we/sb-lset! (we/sb-lget! c2 l-gr) l-sz) 1) l-ok)))
       (we/sb-end! (we/sb-end! (we/sb-end! c3)))))
 
-  ;; Inline ring drain into `_adsp_ev_stage`, storing count of staged records in `l-staged`.
-  ;; Uses 9 i32 locals in `dls` (`prod cur rem budget last_fr avail k ok sz wh delta`) + `cls-ls` (12) + 2 i64
-  ;; (`l-malf`, `l-late`).
+  ;; Inline ring drain into `_adsp_ev_stage`, storing count of staged records in `l-staged`. Uses 9 i32 locals in `dls` (`prod cur rem budget last_fr avail k ok sz wh delta`) + `cls-ls` (12) + 2 i64 (`l-malf`, `l-late`).
   (def emit-drain! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (shared bool)
                     (l-pos i64) (l-frames i64) (l-staged i64)
                     (dls (list i64)) (cls-ls (list i64)) (l-malf i64) (l-late i64)) -> !strbuf

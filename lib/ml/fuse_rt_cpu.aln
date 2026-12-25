@@ -10,9 +10,7 @@
   (import ml.fuse_rt_util)
   (export build-cpu-fuse-info)
 
-  ;; ---------------------------------------------------------------------------
   ;; Use counts and node predicates
-  ;; ---------------------------------------------------------------------------
 
   ;; Increments use counts and appends consumer index for each input of a node.
   (def- cpu-count-inputs-loop ((in-idxs (list i64)) (cidx i64) (uc any) (cm any)) -> (pair any any)
@@ -114,8 +112,7 @@
         ((and (fx= i1 self-idx) (not (fx= i0 self-idx))) i0)
         (t -1))))
 
-  ;; Checks whether tip (use-cnt == 2, non-output) feeds exactly relu(tip) and le(tip, 0.0)
-  ;; with relu before le so relu_bwd / training graphs can fuse GEMM_EPI relu and redirect tip -> relu.
+  ;; Checks whether tip (use-cnt == 2, non-output) feeds exactly relu(tip) and le(tip, 0.0) with relu before le so relu_bwd / training graphs can fuse GEMM_EPI relu and redirect tip -> relu.
   (def- cpu-match-train-relu ((tip-idx i64) (cs (list i64)) (node-map any) (claimed any)) -> i64
     (if (and (pairp cs) (pairp (cdr cs)) (null (cddr cs)))
       (let* ((n0 (get node-map (car cs)))
@@ -136,20 +133,16 @@
           -1))
       -1))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pass 1: GEMM_EPI / transposed GEMM matching
-  ;; ---------------------------------------------------------------------------
 
-  ;; Returns t iff transpose input t-nd of a matmul is a single-use, non-output, unclaimed 2D transpose
-  ;; that can be folded into the GEMM transpose flag.
+  ;; Returns t iff transpose input t-nd of a matmul is a single-use, non-output, unclaimed 2D transpose that can be folded into the GEMM transpose flag.
   (def- cpu-foldable-transpose-p ((t-nd gr/MlNode) (node-map any) (uc any) (out-set any) (claimed any)) -> bool
     (and (cpu-is-2d-transpose-p t-nd node-map)
          (not (has out-set (gr/mlnode-idx t-nd)))
          (fx= (map-get-or uc (gr/mlnode-idx t-nd) 0) 1)
          (not (has claimed (gr/mlnode-idx t-nd)))))
 
-  ;; Matches relu_bwd where(le(z, 0.0), 0.0, g) consuming single-use matmul g; returns
-  ;; (list where-idx z-idx cond-idx true-idx zero-idx) or nil.
+  ;; Matches relu_bwd where(le(z, 0.0), 0.0, g) consuming single-use matmul g; returns (list where-idx z-idx cond-idx true-idx zero-idx) or nil.
   (def- cpu-match-relu-bwd ((gidx i64) (gsh (list i64)) (g-uc i64) (g-cs any) (node-map any) (claimed any)) -> any
     (if (and (fx= g-uc 1) (pairp g-cs))
       (let ((wnd (get node-map (car g-cs))))
@@ -182,8 +175,7 @@
           nil))
       nil))
 
-  ;; Claims a matched relu_bwd where node as one GEMM_EPI relu_bwd spec, skipping the matmul and the
-  ;; single-use le / zero-expand feeders; returns (list fuse-map skip-set claimed).
+  ;; Claims a matched relu_bwd where node as one GEMM_EPI relu_bwd spec, skipping the matmul and the single-use le / zero-expand feeders; returns (list fuse-map skip-set claimed).
   (def- cpu-fuse-relu-bwd ((bwd-hit (list i64)) (gidx i64) (gemm (list i64)) (base-skips (list i64))
                            (node-map any) (uc any) (out-set any) (fmap any) (skips any) (claimed any)) -> (list any)
     (let* ((widx (car bwd-hit))
@@ -212,8 +204,7 @@
             (cpu-mark-set-loop extra-skips skips)
             (cpu-mark-set-loop (cons widx extra-skips) claimed))))
 
-  ;; Returns the single-use same-shape f32 add consumer of node idx (with use count uc-n and consumers cs),
-  ;; or nil.
+  ;; Returns the single-use same-shape f32 add consumer of node idx (with use count uc-n and consumers cs), or nil.
   (def- cpu-add-consumer ((uc-n i64) (cs any) (gsh (list i64)) (node-map any) (claimed any)) -> any
     (if (and (fx= uc-n 1) (pairp cs))
       (let ((c (get node-map (car cs))))
@@ -237,8 +228,7 @@
             (list (gr/mlnode-idx c2) bsrc o2 (cons c1idx s1))
             (list c1idx bsrc -1 s1))))))
 
-  ;; Follows matmul gidx through an optional bias-expand add (then an optional residual add) or a plain
-  ;; residual add; returns (list tip-idx bias-src-idx res-idx skips) with -1 for an absent operand.
+  ;; Follows matmul gidx through an optional bias-expand add (then an optional residual add) or a plain residual add; returns (list tip-idx bias-src-idx res-idx skips) with -1 for an absent operand.
   (def- cpu-match-bias-res ((gidx i64) (gsh (list i64)) (m i64) (n i64) (base-skips (list i64))
                             (node-map any) (uc any) (cm any) (out-set any) (skips any) (claimed any)) -> (list any)
     (let ((c1 (cpu-add-consumer (map-get-or uc gidx 0) (map-get-or cm gidx nil) gsh node-map claimed)))
@@ -255,8 +245,7 @@
                                       node-map uc cm skips claimed))
                 (list (gr/mlnode-idx c1) -1 o1 (cons gidx base-skips)))))))))
 
-  ;; Absorbs a single-use activation after tip1 (or the training relu + le pair); returns
-  ;; (list root-idx act-str skips alias-idx).
+  ;; Absorbs a single-use activation after tip1 (or the training relu + le pair); returns (list root-idx act-str skips alias-idx).
   (def- cpu-match-act ((tip1 i64) (skips1 (list i64)) (node-map any) (uc any) (cm any) (out-set any)
                        (claimed any)) -> (list any)
     (let ((t1-uc (map-get-or uc tip1 0))
@@ -277,8 +266,7 @@
              (list tip1 "none" skips1 -1))))
         (t (list tip1 "none" skips1 -1)))))
 
-  ;; Fuses the forward chain matmul -> (+ bias) -> (+ res) -> (act) into GEMM_EPI, or a transposed-only
-  ;; matmul into GEMM; an unfused plain matmul is left alone. Returns (list fuse-map skip-set claimed).
+  ;; Fuses the forward chain matmul -> (+ bias) -> (+ res) -> (act) into GEMM_EPI, or a transposed-only matmul into GEMM; an unfused plain matmul is left alone. Returns (list fuse-map skip-set claimed).
   (def- cpu-fuse-forward ((gidx i64) (gsh (list i64)) (gemm (list i64)) (base-skips (list i64))
                           (node-map any) (uc any) (cm any) (out-set any) (fmap any) (skips any) (claimed any))
     -> (list any)
@@ -307,8 +295,7 @@
                  (cpu-mark-set-loop all-skips skips)
                  (cpu-mark-set-loop (cons root-idx all-skips) claimed)))))))
 
-  ;; Attempts to match a 2D f32 matmul node into GEMM_EPI (forward or relu_bwd) or transposed GEMM,
-  ;; folding single-use 2D transposes of either operand. Returns updated (list fuse-map skip-set claimed).
+  ;; Attempts to match a 2D f32 matmul node into GEMM_EPI (forward or relu_bwd) or transposed GEMM, folding single-use 2D transposes of either operand. Returns updated (list fuse-map skip-set claimed).
   (def- cpu-try-fuse-matmul ((g-nd gr/MlNode) (node-map any) (uc any) (cm any) (out-set any)
                              (fmap any) (skips any) (claimed any)) -> (list any)
     (let* ((gidx (gr/mlnode-idx g-nd))
@@ -347,12 +334,9 @@
             (cpu-fuse-matmuls-loop (cdr nodes) node-map uc cm out-set (car r) (cadr r) (car (cddr r))))
           (cpu-fuse-matmuls-loop (cdr nodes) node-map uc cm out-set fmap skips claimed)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pass 2: EW_CHAIN matching
-  ;; ---------------------------------------------------------------------------
 
-  ;; Classifies a single f32 node as an EW_CHAIN step:
-  ;; returns (list in-idx step-token opt-skip-const-idx) or nil if not chainable.
+  ;; Classifies a single f32 node as an EW_CHAIN step: returns (list in-idx step-token opt-skip-const-idx) or nil if not chainable.
   (def- cpu-ew-chain-step-info ((nd gr/MlNode) (node-map any) (uc any) (out-set any) (skips any) (claimed any)) -> any
     (let ((idx (gr/mlnode-idx nd))
           (op (gr/mlnode-op nd)))

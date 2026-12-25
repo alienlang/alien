@@ -153,8 +153,7 @@
   ;; Default portable sm_80 PTX 7.4 module builder.
   (def mmoe-ple-ptx-module ((entries (list (list str)))) -> str (pk/mmoe-packed-ptx-module-for "sm_80" entries))
 
-  ;; Emits 256-thread block sum reduction of %f0 into %f5 on thread 0 (uses ple_smem[0..31]).
-  ;; Expects %r3 = %tid.x; clobbers %r11..%r13, %p4..%p6, %f44.
+  ;; Emits 256-thread block sum reduction of %f0 into %f5 on thread 0 (uses ple_smem[0..31]). Expects %r3 = %tid.x; clobbers %r11..%r13, %p4..%p6, %f44.
   (def- block-sum256 ((lbl str)) -> (list str)
     (cat-lines
       (list
@@ -191,8 +190,7 @@
   (def mmoe-gate-combine-grid ((dt sym) (bb i64) (dd i64)) -> (list i64)
     (let ((_d (check-dt! "mmoe-gate-combine-grid" dt))) (list bb (combine-rows dt dd) 1)))
 
-  ;; Emits softmax stage inside mmoe-gate-combine: warps 0..7 compute FP32 softmax for all tasks t,
-  ;; canonicalizing NaN -> -Inf and all--Inf -> uniform 1/E_k, storing to ple_smem and probs_out.
+  ;; Emits softmax stage inside mmoe-gate-combine: warps 0..7 compute FP32 softmax for all tasks t, canonicalizing NaN -> -Inf and all--Inf -> uniform 1/E_k, storing to ple_smem and probs_out.
   (def- gc-softmax-stage ((dt sym)) -> (list str)
     (cat-lines
       (list
@@ -207,8 +205,7 @@
         (addr "%rd33" "%rd4" "%r8" 4)
         (u/il "st.global.f32 [%rd33], %f9|Lgc_tnext:|add.u32 %r6, %r6, 8|bra Lgc_tlp|Lgc_tdone:|bar.sync 0"))))
 
-  ;; Emits 128-bit vectorized inner combine loop for one task %r12 and base %r15 = d0.
-  ;; %r1 = b, %r80 = B, %r81 = D, %r82 = T, %r83 = E_s, %r84 = E_t, %r85 = E_k, %r86 = E_total.
+  ;; Emits 128-bit vectorized inner combine loop for one task %r12 and base %r15 = d0. %r1 = b, %r80 = B, %r81 = D, %r82 = T, %r83 = E_s, %r84 = E_t, %r85 = E_k, %r86 = E_total.
   (def- gc-vec-task-body ((dt sym)) -> (list str)
     (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
       (cat-lines
@@ -249,14 +246,11 @@
         (st-elem dt "%rd3" "%r23" "%f10")
         (u/il (cat "add.u32 %r12, %r12, 1|bra " lbl "_t|" lbl "_td:")))))
 
-  ;; Emits the PTX entry lines for mmoe-gate-combine.
-  ;; Params: gate_logits [B,T,E_k], expert_out [B,E_total,D], y_out [T,B,D], probs_out [B,T,E_k] f32,
-  ;;         B, D, T, E_s, E_t.
+  ;; Emits the PTX entry lines for mmoe-gate-combine. Params: gate_logits [B,T,E_k], expert_out [B,E_total,D], y_out [T,B,D], probs_out [B,T,E_k] f32, B, D, T, E_s, E_t.
   (def- gate-combine-entry ((dt sym)) -> (list str)
     (let* ((vw (dt-vec-w dt)) (vmask (fx- vw 1)) (amask (fx- (dt-esz dt) 1))
            (ps (u/ps "s:gate_logits|s:expert_out|s:y_out|s:probs_out|u32:B|u32:D|u32:T|u32:E_s|u32:E_t"))
-           ;; %rd1=gate_logits, %rd2=expert_out, %rd3=y_out, %rd4=probs_out
-           ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; derived: %r85=E_k, %r86=E_total
+           ;; %rd1=gate_logits, %rd2=expert_out, %rd3=y_out, %rd4=probs_out %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; derived: %r85=E_k, %r86=E_total
            (needs (u/nds "%rd20:%r80,%r82,%r85|%rd21:%r80,%r86,%r81|%rd22:%r82,%r80,%r81|%rd23:%r80,%r82,%r85"))
            (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|mov.u32 %r91, %nctaid.x;setp.ne.u32 %p29, %r91, %r80"))
                           (list (gridy-exact-chk "%r81" vw) (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask) (ptr-align-chk "%rd3" amask) (ptr-align-chk "%rd4" 3)))))
@@ -293,17 +287,14 @@
   (def mmoe-mt-loss-bwd-grid ((tt i64) (bb i64)) -> (list i64)
     (list (ceil-div (fx* tt bb) 256) 1 1))
 
-  ;; Emits per-element loss into %f3 and dlogit into %f4 from %f1=logit, %f2=target, %f7=w*inv_B.
-  ;; BCE handles finite logits up to +-1e4 without overflow; +-Inf logits produce NaN in max(x,0)-x*y.
+  ;; Emits per-element loss into %f3 and dlogit into %f4 from %f1=logit, %f2=target, %f7=w*inv_B. BCE handles finite logits up to +-1e4 without overflow; +-Inf logits produce NaN in max(x,0)-x*y.
   (def- mt-loss-elem-body ((lk sym)) -> (list str)
     (if (eq lk 'bce)
       (u/il (cat "abs.f32 %f8, %f1|neg.f32 %f8, %f8|mul.rn.f32 %f8, %f8, 0f3FB8AA3B|ex2.approx.f32 %f8, %f8|add.rn.f32 %f9, %f8, 0f3F800000|lg2.approx.f32 %f9, %f9|mul.rn.f32 %f9, %f9, 0f3F317218|max.f32 %f10, %f1, 0f00000000|mul.rn.f32 %f11, %f1, %f2|sub.rn.f32 %f10, %f10, %f11|add.rn.f32 %f3, %f10, %f9|mul.rn.f32 %f3, %f3, %f7|add.rn.f32 %f12, %f8, 0f3F800000|"
                  "rcp.rn.f32 %f12, %f12|mul.rn.f32 %f13, %f8, %f12|setp.ge.f32 %p2, %f1, 0f00000000|selp.f32 %f12, %f12, %f13, %p2|sub.rn.f32 %f4, %f12, %f2|mul.rn.f32 %f4, %f4, %f7"))
       (u/il "sub.rn.f32 %f8, %f1, %f2|mul.rn.f32 %f3, %f8, %f8|mul.rn.f32 %f3, %f3, %f7|mul.rn.f32 %f4, %f8, 0f40000000|mul.rn.f32 %f4, %f4, %f7")))
 
-  ;; Emits the PTX entry lines for mmoe-mt-loss-bwd.
-  ;; Params: logits [T,B] dt, targets [T,B] f32, task_w [T] f32, dlogit [T,B] dt,
-  ;;         partials [nctaid.x] f32, T, B.
+  ;; Emits the PTX entry lines for mmoe-mt-loss-bwd. Params: logits [T,B] dt, targets [T,B] f32, task_w [T] f32, dlogit [T,B] dt, partials [nctaid.x] f32, T, B.
   (def- mt-loss-bwd-entry ((lk sym) (dt sym)) -> (list str)
     (let* ((amask (fx- (dt-esz dt) 1))
            (ps (u/ps "s:logits|s:targets|s:task_w|s:dlogit|s:partials|u32:T|u32:B"))
@@ -346,8 +337,7 @@
   ;; Grid dims (1 1 1) for mmoe-mt-loss-final.
   (def mmoe-mt-loss-final-grid () -> (list i64) '(1 1 1))
 
-  ;; Emits the PTX entry lines for mmoe-mt-loss-final.
-  ;; Params: partials [N] f32, loss_out [1] f32, N.
+  ;; Emits the PTX entry lines for mmoe-mt-loss-final. Params: partials [N] f32, loss_out [1] f32, N.
   (def- mt-loss-final-entry () -> (list str)
     (let* ((ps (list '(s . "partials") '(s . "loss_out") '(u32 . "N")))
            ;; %rd1=partials, %rd2=loss_out; %r80=N
@@ -382,8 +372,7 @@
     (let ((_d (check-dt! "mmoe-gate-combine-bwd-exp-grid" dt)))
       (list (fx* bb etot) (combine-rows dt dd) 1)))
 
-  ;; Emits 128-bit vectorized accumulation of d_ExpertOut for shared (%p1=true) or task-specific expert.
-  ;; %r4=b, %r5=e_g, %r15=d0, %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t, %r85=E_k, %r86=E_total.
+  ;; Emits 128-bit vectorized accumulation of d_ExpertOut for shared (%p1=true) or task-specific expert. %r4=b, %r5=e_g, %r15=d0, %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t, %r85=E_k, %r86=E_total.
   (def- bwd-exp-vec-body ((dt sym)) -> (list str)
     (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
       (cat-lines
@@ -445,13 +434,11 @@
         (u/il (cat "mul.rn.f32 %f10, %f20, %f21|" lbl "_st:|mad.lo.u32 %r22, %r1, %r81, %r24"))
         (st-elem dt "%rd3" "%r22" "%f10"))))
 
-  ;; Emits the PTX entry lines for mmoe-gate-combine-bwd-exp.
-  ;; Params: dY [T,B,D], probs [B,T,E_k] f32, d_expert_out [B,E_total,D], B, D, T, E_s, E_t.
+  ;; Emits the PTX entry lines for mmoe-gate-combine-bwd-exp. Params: dY [T,B,D], probs [B,T,E_k] f32, d_expert_out [B,E_total,D], B, D, T, E_s, E_t.
   (def- bwd-exp-entry ((dt sym)) -> (list str)
     (let* ((vw (dt-vec-w dt)) (vmask (fx- vw 1)) (amask (fx- (dt-esz dt) 1))
            (ps (u/ps "s:dy|s:probs|s:d_expert_out|u32:B|u32:D|u32:T|u32:E_s|u32:E_t"))
-           ;; %rd1=dy, %rd2=probs, %rd3=d_expert_out
-           ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
+           ;; %rd1=dy, %rd2=probs, %rd3=d_expert_out %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
            (needs (u/nds "%rd20:%r82,%r80,%r81|%rd21:%r80,%r82,%r85|%rd22:%r80,%r86,%r81"))
            (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|mul.wide.u32 %rd30, %r80, %r86;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30"))
                           (list (gridy-exact-chk "%r81" vw) (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" 3) (ptr-align-chk "%rd3" amask)))))
@@ -485,14 +472,11 @@
   (def mmoe-gate-combine-bwd-gate-grid ((bb i64) (tt i64)) -> (list i64)
     (list (fx* bb tt) 1 1))
 
-  ;; Emits the PTX entry lines for mmoe-gate-combine-bwd-gate.
-  ;; Params: dY [T,B,D], expert_out [B,E_total,D], probs [B,T,E_k] f32, d_gate_logits [B,T,E_k],
-  ;;         B, D, T, E_s, E_t.
+  ;; Emits the PTX entry lines for mmoe-gate-combine-bwd-gate. Params: dY [T,B,D], expert_out [B,E_total,D], probs [B,T,E_k] f32, d_gate_logits [B,T,E_k], B, D, T, E_s, E_t.
   (def- bwd-gate-entry ((dt sym)) -> (list str)
     (let* ((amask (fx- (dt-esz dt) 1))
            (ps (u/ps "s:dy|s:expert_out|s:probs|s:d_gate_logits|u32:B|u32:D|u32:T|u32:E_s|u32:E_t"))
-           ;; %rd1=dy, %rd2=expert_out, %rd3=probs, %rd4=d_gate_logits
-           ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
+           ;; %rd1=dy, %rd2=expert_out, %rd3=probs, %rd4=d_gate_logits %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
            (needs (u/nds "%rd20:%r82,%r80,%r81|%rd21:%r80,%r86,%r81|%rd22:%r80,%r82,%r85|%rd23:%r80,%r82,%r85"))
            (extra (append (u/xchk (cat "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 16|setp.eq.u32 %p29, %r83, 0|cvt.u64.u32 %rd30, %r83;cvt.u64.u32 %rd31, %r84;add.u64 %rd30, %rd30, %rd31;setp.gt.u64 %p29, %rd30, 32|"
                                        "mul.wide.u32 %rd30, %r80, %r82;mov.u32 %r91, %nctaid.x;cvt.u64.u32 %rd31, %r91;setp.ne.u64 %p29, %rd31, %rd30|mov.u32 %r91, %nctaid.y;setp.ne.u32 %p29, %r91, 1"))
@@ -546,8 +530,7 @@
            (gx (if (fx= (fxmod n vw) 0) (ceil-div n (fx* 256 vw)) (ceil-div n 256))))
       (list gx 1 1)))
 
-  ;; Emits 1-element op (op in 'relu-fwd, 'relu-bwd, 'add) from (a, b) into dst.
-  ;; ReLU forward uses max.NaN.f32 so NaN inputs propagate as NaN (matching rt_relu_f32).
+  ;; Emits 1-element op (op in 'relu-fwd, 'relu-bwd, 'add) from (a, b) into dst. ReLU forward uses max.NaN.f32 so NaN inputs propagate as NaN (matching rt_relu_f32).
   (def- elem-op ((op sym) (dst str) (a str) (b str)) -> (list str)
     (cond
       ((eq op 'relu-fwd) (list (ins (cat "max.NaN.f32 " dst ", " a ", 0f00000000"))))
@@ -572,8 +555,7 @@
                                         (pack2 dt dr "%f4" "%f5"))))))
           (list (ins "st.global.v4.b32 [%rd33], {%r28, %r29, %r30, %r31}"))))))
 
-  ;; Emits the PTX entry lines for 1D elementwise op ('relu-fwd, 'relu-bwd, 'add).
-  ;; Params: a [N], b [N], out [N], N.
+  ;; Emits the PTX entry lines for 1D elementwise op ('relu-fwd, 'relu-bwd, 'add). Params: a [N], b [N], out [N], N.
   (def- bin-elem-entry ((op sym) (name str) (dt sym)) -> (list str)
     (let* ((esz (dt-esz dt)) (vw (dt-vec-w dt)) (vmask (fx- vw 1)) (amask (fx- esz 1))
            (vtile (fx* 256 vw))
@@ -618,8 +600,7 @@
   (def mmoe-relu-bwd-ptx-for ((arch str) (dt sym)) -> str
     (let ((_d (check-dt! "mmoe-relu-bwd-ptx-for" dt)))
       (mmoe-ple-ptx-module-for arch (list (bin-elem-entry 'relu-bwd (mmoe-relu-bwd-name dt) dt)))))
-  ;; Portable sm_80 PTX module for mmoe-relu-bwd.
-  ;; ReLU forward propagates NaN via max.NaN.f32; backward uses setp.gt (NaN pre-activations mask to 0 grad while forward/loss still carry NaN).
+  ;; Portable sm_80 PTX module for mmoe-relu-bwd. ReLU forward propagates NaN via max.NaN.f32; backward uses setp.gt (NaN pre-activations mask to 0 grad while forward/loss still carry NaN).
   (def mmoe-relu-bwd-ptx ((dt sym)) -> str (mmoe-relu-bwd-ptx-for "sm_80" dt))
   ;; Full PTX module for mmoe-relu-fwd targeting arch ("sm_80" or "sm_90").
   (def mmoe-relu-fwd-ptx-for ((arch str) (dt sym)) -> str
@@ -1021,8 +1002,7 @@
                           (mmoe-ple-train-kernels c) mmoe-ple-train-plan-build
                           load-fn create-fn c refs n-in)))
 
-  ;; Emits packed expert + gate projections without ReLU epilogue (max.NaN.f32 ReLU is fused inside
-  ;; mmoe-gate-combine-packed and mmoe-gate-combine-bwd-gate-packed for IEEE NaN propagation).
+  ;; Emits packed expert + gate projections without ReLU epilogue (max.NaN.f32 ReLU is fused inside mmoe-gate-combine-packed and mmoe-gate-combine-bwd-gate-packed for IEEE NaN propagation).
   (def- emit-packed-projs ((c MmoePleCfg) (kids (map str i64)) (rx str) (rwe str) (rwg str) (p0 u/Pe)) -> (list any)
     (let* ((bb (mmoeplecfg-b c)) (id (mmoeplecfg-in-dim c)) (dd (mmoeplecfg-d-dim c))
            (tt (mmoeplecfg-n-task c)) (ek (mmoe-ple-e-k c)) (etot (mmoe-ple-e-total c))
@@ -1031,8 +1011,7 @@
            (p2 (lt-gemm p1 "none" rx rwg bb nn id nil t)))
       (list p2 r-epre (last-reg p2))))
 
-  ;; Packed high-batch forward emitter: single expert pack + gate + 8-warp/CTA gate-combine +
-  ;; either fused TC tower0+ReLU+tower1 (inference when eligible) or BMM tower-0 + ReLU+GEMV tower-1.
+  ;; Packed high-batch forward emitter: single expert pack + gate + 8-warp/CTA gate-combine + either fused TC tower0+ReLU+tower1 (inference when eligible) or BMM tower-0 + ReLU+GEMV tower-1.
   (def- emit-packed-fwd ((c MmoePleCfg) (kids (map str i64)) (refs (map str str)) (p0 u/Pe) (need-t0p bool))
     -> (pair u/Pe (map str i64))
     (let* ((dt (mmoeplecfg-dt c)) (dts (str dt))

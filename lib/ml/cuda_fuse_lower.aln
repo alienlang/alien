@@ -32,8 +32,7 @@
           FzPlan fzplan-p fzplan-name fzplan-out-dt fzplan-numel fzplan-block fzplan-leaves fzplan-stored fzplan-vq
           fz-plan-launch-args fz-plan-nthreads fz-build-kernel fz-kernel-ast)
   (import internal_util :as _iu)
-  ;; Environment switches (read once per ml-run! from /proc/self/environ, zero fork)
-  ;; Reads the raw NUL-separated process environment block, or "" when /proc is unavailable (switches default).
+  ;; Environment switches (read once per ml-run! from /proc/self/environ, zero fork) Reads the raw NUL-separated process environment block, or "" when /proc is unavailable (switches default).
   (def fz-env-read () -> str (!fs-ro !try)
     (let ((r (xa-try (lambda () (read-file "/proc/self/environ")))))
       (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) "")))
@@ -61,8 +60,7 @@
     (let ((v (fz-env-lookup env name)))
       (not (and (not (null v))
                 (or (equal v "0") (equal v "off") (equal v "false") (equal v "no"))))))
-  ;; Batch op histogram (launch accounting for BEFORE/AFTER measurements)
-  ;; Returns the verb (first space-separated token) of a batch op line.
+  ;; Batch op histogram (launch accounting for BEFORE/AFTER measurements) Returns the verb (first space-separated token) of a batch op line.
   (def- op-verb ((line str)) -> str
     (let ((sp (s/index-of line " ")))
       (if (fx< sp 0) line (sub line 0 sp))))
@@ -126,8 +124,7 @@
     (if (or (null path) (fx= (len path) 0))
       nil
       (append-file path (cat label " " (fz-batch-histogram ops kcache) "\n"))))
-  ;; Tensor node accessors and op classification
-  ;; Returns the op symbol of an ('op op inputs attrs) node, or nil for leaves.
+  ;; Tensor node accessors and op classification Returns the op symbol of an ('op op inputs attrs) node, or nil for leaves.
   (def- node-op ((tn ten/Tensor)) -> any
     (let ((node (ten/tensor-node tn)))
       (if (and (pairp node) (eq (car node) 'op)) (car (cdr node)) nil)))
@@ -156,8 +153,7 @@
     (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
         (eq op 'pow) (eq op 'max) (eq op 'min)
         (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
-  ;; Returns t iff op is one of exec_rt's is-view-op-node-p ops (realized pure tensors with these nodes are
-  ;; lowered through their inputs; every other realized pure tensor is uploaded as a leaf).
+  ;; Returns t iff op is one of exec_rt's is-view-op-node-p ops (realized pure tensors with these nodes are lowered through their inputs; every other realized pure tensor is uploaded as a leaf).
   (def- exec-view-op-p ((op any)) -> bool
     (or (eq op 'transpose) (eq op 'permute) (eq op 'slice) (eq op 'expand) (eq op 'reshape)))
   ;; Returns t iff lower-node! uploads tn as a pure leaf (pure-buf storage and not an exec_rt view node).
@@ -206,8 +202,7 @@
                            (and (half-dt-p src-dt) (or (eq dt 'f32) (half-dt-p dt)))
                            (and (eq src-dt 'f32) (half-dt-p dt)))))))
           (t nil)))))
-  ;; Use counts over the lazy DAG (mirrors lower-node!'s traversal order)
-  ;; Returns t iff lower-node! treats tn as a leaf (pure non-view buffers and non-op nodes).
+  ;; Use counts over the lazy DAG (mirrors lower-node!'s traversal order) Returns t iff lower-node! treats tn as a leaf (pure non-view buffers and non-op nodes).
   (def- traversal-leaf-p ((tn ten/Tensor)) -> bool
     (or (uploaded-leaf-p tn) (null (node-op tn))))
   ;; Returns the primal of a ('tag-leaf primal ...) node, or nil.
@@ -236,8 +231,7 @@
            (let ((r (count-edges (list primal) cnt rest))) (use-count-walk (cdr r) (car r))))
           ((traversal-leaf-p tn) (use-count-walk rest cnt))
           (t (let ((r (count-edges (node-inputs tn) cnt rest))) (use-count-walk (cdr r) (car r))))))))
-  ;; Returns the fusion context (counts . output-counts): consumer edges per tensor id (each graph-output
-  ;; occurrence counts as one use). Preserve the initial persistent map as the output-only counts.
+  ;; Returns the fusion context (counts . output-counts): consumer edges per tensor id (each graph-output occurrence counts as one use). Preserve the initial persistent map as the output-only counts.
   (def fz-use-counts ((outputs (list ten/Tensor))) -> any
     (let ((r (count-edges outputs (map) nil)))
       (cons (use-count-walk (cdr r) (car r)) (car r))))
@@ -304,8 +298,7 @@
              ((and (eq op 'mul) (not (null ca)) (const-is-p ca 1.0 1) same-b) b)
              ((and (eq op 'div) (not (null cb)) (const-is-p cb 1.0 1) same-a) a)
              (t nil)))))))
-  ;; View-chain resolution (composes transpose/permute/slice/expand/reshape/contiguous)
-  ;; Returns (list base shape strides offset) for a non-view base read contiguously.
+  ;; View-chain resolution (composes transpose/permute/slice/expand/reshape/contiguous) Returns (list base shape strides offset) for a non-view base read contiguously.
   (def- base-desc ((tn ten/Tensor)) -> any
     (let ((shp (ten/tensor-shape tn)))
       (list tn shp (sh/shape-contiguous-strides shp) 0)))
@@ -421,8 +414,7 @@
   (def- max-params () -> i64 48)
   ;; Maximum number of buffer pointers (leaves + outputs) per fused kernel; keeps ptxas at 0 spills on sm_80/sm_90.
   (def- max-buffers () -> i64 16)
-  ;; Maximum number of fused kernels loaded per daemon session (RT_MAX_KERNELS = 4096; leaves >= 2048 slots
-  ;; for op-by-op and wired kernels so large multi-hundred-layer models never exhaust fusion).
+  ;; Maximum number of fused kernels loaded per daemon session (RT_MAX_KERNELS = 4096; leaves >= 2048 slots for op-by-op and wired kernels so large multi-hundred-layer models never exhaust fusion).
   (def- max-fused-kernels () -> i64 2048)
   ;; Returns t iff a new fused kernel may still be loaded given the session's name -> kid kernel cache.
   (def fz-kernel-budget-ok-p ((kcache any)) -> bool
@@ -437,8 +429,7 @@
     (and (equal (ten/tensor-shape tn) root-shape)
          (elementwise-p tn)
          (not (has memo (ten/tensor-id tn)))))
-  ;; Returns t iff x is a cheap unary node whose inputs are all materialized (non-candidate) leaves, so
-  ;; recomputing it inside every consuming group is cheaper than a separate launch plus a buffer round trip.
+  ;; Returns t iff x is a cheap unary node whose inputs are all materialized (non-candidate) leaves, so recomputing it inside every consuming group is cheaper than a separate launch plus a buffer round trip.
   (def- cheap-dup-p ((x ten/Tensor) (root-shape (list i64)) (memo any)) -> bool
     (let ((op (node-op x)))
       (and (or (eq op 'cast) (eq op 'neg) (eq op 'abs) (eq op 'relu))
@@ -466,8 +457,7 @@
             (if (null kind)
               (qualify-inputs (cdr ins) root-shape ctx memo internal1 queued work)
               (qualify-inputs (cdr ins) root-shape ctx memo internal1 (put queued cid t) (cons (cons c kind) work))))))))
-  ;; Worklist growth from the root: a node is popped only after all its non-output consumers joined, so pop
-  ;; order is consumers-first and the returned (tensor . kind) list is producers-first (root last).
+  ;; Worklist growth from the root: a node is popped only after all its non-output consumers joined, so pop order is consumers-first and the returned (tensor . kind) list is producers-first (root last).
   ;; @opt-hot
   (def- grow-members ((work (list any)) (root-shape (list i64)) (ctx any) (memo any)
                       (internal any) (queued any) (acc (list any)) (n i64) (budget i64)) -> (list any)
@@ -506,8 +496,7 @@
   ;; Returns t iff a constant of dtype dt can be passed as a scalar kernel parameter.
   (def- const-dt-ok-p ((dt sym)) -> bool
     (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64) (half-dt-p dt)))
-  ;; Leaves stay a short key list (16 buffers, often list keys); constants use a map.
-  ;; Reversed payloads derive parameter order and hashes only from first encounters.
+  ;; Leaves stay a short key list (16 buffers, often list keys); constants use a map. Reversed payloads derive parameter order and hashes only from first encounters.
   (struct FzAcc
     (ok bool)
     (plain bool)
@@ -523,8 +512,7 @@
       ((null xs) -1)
       ((equal (car xs) key) i)
       (t (assoc-pos (cdr xs) key (fx- i 1)))))
-  ;; Returns (fill-tensor . (dtype value)) when tn is a lazy fill (possibly behind views), else nil; stops at
-  ;; any step bound in memo (plan-input placeholders are runtime values, never baked as kernel literals).
+  ;; Returns (fill-tensor . (dtype value)) when tn is a lazy fill (possibly behind views), else nil; stops at any step bound in memo (plan-input placeholders are runtime values, never baked as kernel literals).
   (def- const-node-of ((tn ten/Tensor) (memo any)) -> any
     (let ((op (node-op tn)))
       (cond
@@ -769,8 +757,7 @@
     (cond
       ((elementwise-p root) (plan-with-budget root (ten/tensor-shape root) ctx memo (max-members)))
       (t (plan-half-view root memo))))
-  ;; Grows and plans the group under a member budget, halving the budget while the kernel exceeds
-  ;; its parameter/buffer limits (so oversized regions split into several fused kernels).
+  ;; Grows and plans the group under a member budget, halving the budget while the kernel exceeds its parameter/buffer limits (so oversized regions split into several fused kernels).
   (def- plan-with-budget ((root ten/Tensor) (root-shape (list i64)) (ctx any) (memo any) (budget i64)) -> (? FzPlan)
     (let* ((items (grow-members (list (cons root 'root)) root-shape ctx memo (map)
                                 (put (map) (ten/tensor-id root) t) nil 0 budget))
@@ -784,8 +771,7 @@
              (plan-with-budget root root-shape ctx memo (fx/ budget 2)))
             ((eq p 'too-big) nil)
             (t p))))))
-  ;; With at most one producer, growth already gives the only possible postorder. Otherwise
-  ;; DFS fixes up early 'dup nodes and preserves operand order across branches.
+  ;; With at most one producer, growth already gives the only possible postorder. Otherwise DFS fixes up early 'dup nodes and preserves operand order across branches.
   (def- topo-items ((root ten/Tensor) (items (list any))) -> (list any)
     (if (null (cddr items)) items
       (reverse (cdr (topo-visit root (cons (items-kind-map items (map)) nil))))))
@@ -884,8 +870,7 @@
   ;; Mixes stored-output member indices into the signature hash.
   (def- hash-stored ((h any) (sms (list any))) -> any
     (if (null sms) h (hash-stored (num/hash120-mix-int h (car (car sms))) (cdr sms))))
-  ;; Launch arguments
-  ;; Concatenates a list of lists in order.
+  ;; Launch arguments Concatenates a list of lists in order.
   (def- concat-lists ((xss (list any)) (acc (list any))) -> (list any)
     (if (null xss) (reverse acc) (concat-lists (cdr xss) (rev-onto (car xss) acc))))
   ;; Pushes the elements of xs onto acc in order (acc is kept reversed).
@@ -915,8 +900,7 @@
            (const-toks (map-list (lambda (c) (cat "s:" (str (bf/bf16-wide-dt (car c))) ":" (fmt-const-val (car c) (car (cdr c)))))
                                  (fzplan-consts p))))
       (append leaf-toks (cons out-tok (append stored-toks (cons n-tok (append dim-toks (append val-toks const-toks))))))))
-  ;; Alien-S-GPU kernel AST generation
-  ;; Builds a symbol from string parts.
+  ;; Alien-S-GPU kernel AST generation Builds a symbol from string parts.
   (def- ksym ((parts (list str))) -> sym
     (sym (string-join parts "")))
   ;; Builds the indexed kernel variable symbol <pfx><n> (v0, a1, out2, ...).
@@ -1027,8 +1011,7 @@
                                  (list (kvar "a" j) 'f32 (half-load-expr (car dts) lj idx-e))
                                  (list (kvar "a" j) (car dts) (list 'at lj idx-e)))
                                acc)))))
-  ;; Loads element e of a bf16/f16 buffer viewed as packed u32 words and widens it exactly to f32. Every device
-  ;; buffer is a separate allocation rounded up to >= 256 bytes, so the word holding an odd-length tail is in bounds.
+  ;; Loads element e of a bf16/f16 buffer viewed as packed u32 words and widens it exactly to f32. Every device buffer is a separate allocation rounded up to >= 256 bytes, so the word holding an odd-length tail is in bounds.
   (def- half-load-expr ((dt sym) (lj sym) (e any)) -> any
     (let ((bits (list 'shr (list 'at lj (list 'shr e 1))
                       (list 'cast 'u32 (list 'shl (list 'bit-and e 1) 4)))))
@@ -1071,8 +1054,7 @@
                           (cons 'let* (cons binds
                                             (cons (list 'put! 'out 'idx last-v)
                                                   (stored-put-loop (fzplan-stored p) 1 nil))))))))))
-  ;; Active thread count for plan p: whole quad-kernel blocks, ceil(numel / 2) for paired-u32 16-bit output
-  ;; kernels, else numel.
+  ;; Active thread count for plan p: whole quad-kernel blocks, ceil(numel / 2) for paired-u32 16-bit output kernels, else numel.
   (def fz-plan-nthreads ((p FzPlan)) -> i64
     (let ((n (fzplan-numel p)))
       (cond

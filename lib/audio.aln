@@ -30,8 +30,7 @@
   (import flac_crc :as fc)
   (import flac_lpc :as m)
 
-  ;; Header facts common to WAV and FLAC: format symbol ('wav or 'flac), rate, channels, bits, frames per channel,
-  ;; float flag, duration in milliseconds, FLAC MD5 hex ("" for WAV) and Vorbis comments.
+  ;; Header facts common to WAV and FLAC: format symbol ('wav or 'flac), rate, channels, bits, frames per channel, float flag, duration in milliseconds, FLAC MD5 hex ("" for WAV) and Vorbis comments.
   (struct AudioInfo (format sym) (rate i64) (channels i64) (bits i64) (frames i64) (float bool) (duration-ms i64)
                     (md5 str) (comments (list str)))
 
@@ -80,8 +79,7 @@
     (if (fx= v 0) acc
       (let ((d (fxand v 15))) (hex-digits (fxshr v 4) (cat (bytes-byte (if (fx< d 10) (fx+ d 48) (fx+ d 87))) acc)))))
 
-  ;; Converts a WAVE file to FLAC with explicit encoder options; a non-default channel mask is kept in a
-  ;; WAVEFORMATEXTENSIBLE_CHANNEL_MASK comment. Float WAV must be converted with to-int first.
+  ;; Converts a WAVE file to FLAC with explicit encoder options; a non-default channel mask is kept in a WAVEFORMATEXTENSIBLE_CHANNEL_MASK comment. Float WAV must be converted with to-int first.
   (def wav-to-flac-opts ((s str) (o fe/FlacEncOpts)) -> (res/Result str str)
     (match (wav/wav-decode s)
       ((res/Err e) (res/Err e))
@@ -104,9 +102,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok p) (wav/wav-encode p))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Meters
-  ;; ---------------------------------------------------------------------------
 
   ;; Full-scale magnitude of a sample format.
   (def- full-scale ((p pcm/Pcm)) -> f64
@@ -126,8 +122,7 @@
       (let ((x (i64-vec-ref v i)))
         (scan-peak-i64-1 v (fx+ i 1) n (if (fx< x mn) x mn) (if (fx> x mx) x mx)))))
 
-  ;; Peak float magnitude over v[i, n) stepping by st tracking (mn, mx) without a per-sample sign branch;
-  ;; NaN fails (f64> x mn) and falls into the rare update path which returns NaN immediately.
+  ;; Peak float magnitude over v[i, n) stepping by st tracking (mn, mx) without a per-sample sign branch; NaN fails (f64> x mn) and falls into the rare update path which returns NaN immediately.
   (def- scan-peak-f64 ((v f64-vec) (i i64) (n i64) (st i64) (mn f64) (mx f64)) -> f64
     (if (fx>= i n)
       (let ((a (f64- 0.0 mn))) (if (f64> a mx) a mx))
@@ -208,8 +203,7 @@
          (let ((k (f64->int scale)))
            (and (f64= (f64 k) scale) (fx= (fxand k (fx- k 1)) 0)))))
 
-  ;; Sum of (|x| / scale)^2 over lanes [i, n) stepping by st; scaling by the peak keeps huge finite floats from
-  ;; overflowing the squares, using reciprocal multiply only when scale is an exact power of two.
+  ;; Sum of (|x| / scale)^2 over lanes [i, n) stepping by st; scaling by the peak keeps huge finite floats from overflowing the squares, using reciprocal multiply only when scale is an exact power of two.
   (def- scan-sq ((p pcm/Pcm) (i i64) (n i64) (st i64) (scale f64)) -> f64
     (cond
       ((pcm/pcm-float p)
@@ -225,8 +219,7 @@
       ((fx= st 1) (scan-sq-i64-1 (pcm/pcm-samples p) i n scale 0.0))
       (t (scan-sq-i64 (pcm/pcm-samples p) i n st scale 0.0))))
 
-  ;; RMS magnitude of lanes [i, n) stepping by st over count samples, as peak * sqrt(sum((a / peak)^2) / count):
-  ;; NaN and +inf propagate, digital silence gives 0.
+  ;; RMS magnitude of lanes [i, n) stepping by st over count samples, as peak * sqrt(sum((a / peak)^2) / count): NaN and +inf propagate, digital silence gives 0.
   (def- rms-of ((p pcm/Pcm) (i i64) (n i64) (st i64) (count i64)) -> f64
     (let ((pk (scan-peak p i n st)))
       (cond ((not (f64= pk pk)) pk)
@@ -264,9 +257,7 @@
           ((or (fx< ch 0) (fx>= ch (pcm/pcm-channels p)) (fx= (pcm/pcm-frames p) 0)) (f64 "-inf"))
           (t (dbfs (rms-of p ch (pcm/pcm-count p) (pcm/pcm-channels p) (pcm/pcm-frames p)) (full-scale p)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Channel operations
-  ;; ---------------------------------------------------------------------------
 
   ;; Fresh float PCM shell of the same rate.
   (def- float-pcm ((p pcm/Pcm) (ch i64) (frames i64) (v f64-vec)) -> pcm/Pcm
@@ -427,9 +418,7 @@
   (def- all-valid ((qs (list pcm/Pcm))) -> bool
     (cond ((null qs) t) ((pcm/pcm-valid-p (car qs)) (all-valid (cdr qs))) (t nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Sample format conversion
-  ;; ---------------------------------------------------------------------------
 
   ;; Integer lanes scaled to [-1, 1) floats (#505 writable-BCE).
   (def- int-to-f ((v i64-vec) (out !f64-vec) (i i64) (n i64) (scale f64)) -> !f64-vec
@@ -447,8 +436,7 @@
                                                (f64/ 1.0 (f64 (fxshl 1 (fx- (pcm/pcm-bits p) 1)))))
                                      (pcm/pcm-mask p)))))))
 
-  ;; Inline unboxed half-away-from-zero rounding and clipping to [lo, hi] (NaN -> 0), bit-identical to m/f64-round-int;
-  ;; tests the common in-range band (flo < x < fhi) first so NaN and out-of-range share one cold path.
+  ;; Inline unboxed half-away-from-zero rounding and clipping to [lo, hi] (NaN -> 0), bit-identical to m/f64-round-int; tests the common in-range band (flo < x < fhi) first so NaN and out-of-range share one cold path.
   (defmacro quant-in (x lo hi flo fhi)
     `(let ((qx# ,x))
        (if (and (f64> qx# ,flo) (f64< qx# ,fhi))
@@ -490,8 +478,7 @@
              (z (cond ((fx> x hi-in) hi) ((fx< x lo-in) lo) (t (fxshl x k)))))
         (shift-left v (i64-vec-set out i z) (fx+ i 1) n k lo hi lo-in hi-in))))
 
-  ;; Narrows integer lanes by right shift rk > 0 rounded half away from zero and clipped to [lo, hi] for all
-  ;; signed 61-bit fixnums: pre-clamping x > hi-in prevents x + h overflow and guarantees y <= hi (#505 writable-BCE).
+  ;; Narrows integer lanes by right shift rk > 0 rounded half away from zero and clipped to [lo, hi] for all signed 61-bit fixnums: pre-clamping x > hi-in prevents x + h overflow and guarantees y <= hi (#505 writable-BCE).
   (def- shift-right ((v i64-vec) (out !i64-vec) (i i64) (n i64) (rk i64) (h i64) (lo i64) (hi-in i64)) -> !i64-vec
     (if (fx>= i n) out
       (let* ((x (i64-vec-ref v i))
@@ -516,9 +503,7 @@
                                                 (shift-right src out 0 n rk h lo (fx- (fx- (fxshl (fx+ hi 1) rk) h) 1)))))
                                      (pcm/empty-f64) (pcm/pcm-mask p)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Resampling
-  ;; ---------------------------------------------------------------------------
 
   ;; Output frames for a rate change: ceil(frames * out / in) (frames <= 2^25 and rates < 2^32, so no overflow).
   (def- out-frames ((frames i64) (rin i64) (rout i64)) -> i64
@@ -542,8 +527,7 @@
     `(let ((px# ,x))
        (if (not (f64< px# (f64 ,cap))) ,cap (f64->int px#))))
 
-  ;; Inline linearly-interpolated sinc kernel weight at pre-scaled non-negative index x = |cut512 * (t0 - k)|:
-  ;; cut512 = cut * 512.0 is exact (power of 2) and fklen = f64(klen - 1) is hoisted into an XMM register.
+  ;; Inline linearly-interpolated sinc kernel weight at pre-scaled non-negative index x = |cut512 * (t0 - k)|: cut512 = cut * 512.0 is exact (power of 2) and fklen = f64(klen - 1) is hoisted into an XMM register.
   (defmacro kern-w-pos (kern fklen x)
     `(let ((kx# ,x))
        (if (not (f64< kx# ,fklen))
@@ -646,8 +630,7 @@
              (v (if (fx< k0 stop1) (f64* cut (sinc-tap-i1 src kern k0 stop1 t0 cut512 fklen 0.0)) 0.0)))
         (sinc-i-1 src kern (i64-vec-set out f (quant-in v lo hi flo fhi)) (fx+ f 1) n lastf span lo hi step cut cut512 fklen flo fhi))))
 
-  ;; Windowed-sinc inner tap loop for stereo integer PCM (second half k >= i0 + 1 where k - t0 > 0, zero fabs branch;
-  ;; 6 GPRs + 6 raw XMMs = 100% register calling convention, #505 BCE on src, direct quantized write at base case).
+  ;; Windowed-sinc inner tap loop for stereo integer PCM (second half k >= i0 + 1 where k - t0 > 0, zero fabs branch; 6 GPRs + 6 raw XMMs = 100% register calling convention, #505 BCE on src, direct quantized write at base case).
   (def- sinc-tap-i2-hi! ((src i64-vec) (kern f64-vec) (k i64) (stop1 i64) (out !i64-vec) (ob-b i64)
                          (t0 f64) (cut512 f64) (cut f64) (fklen f64) (acc0 f64) (acc1 f64)) -> !i64-vec
     (if (fx>= k stop1)
@@ -665,8 +648,7 @@
                          (f64+ acc0 (f64* (f64 (i64-vec-ref src idx)) w))
                          (f64+ acc1 (f64* (f64 (i64-vec-ref src (fx+ idx 1))) w))))))
 
-  ;; Windowed-sinc inner tap loop for stereo integer PCM (first half k <= i0 where t0 - k >= 0, zero fabs branch;
-  ;; tail-calls sinc-tap-i2-hi! at mid1 = min(i0 + 1, stop1)).
+  ;; Windowed-sinc inner tap loop for stereo integer PCM (first half k <= i0 where t0 - k >= 0, zero fabs branch; tail-calls sinc-tap-i2-hi! at mid1 = min(i0 + 1, stop1)).
   (def- sinc-tap-i2-lo! ((src i64-vec) (kern f64-vec) (k i64) (mid1 i64) (stop1 i64) (out !i64-vec) (ob-b i64)
                          (t0 f64) (cut512 f64) (cut f64) (fklen f64) (acc0 f64) (acc1 f64)) -> !i64-vec
     (if (fx>= k mid1)

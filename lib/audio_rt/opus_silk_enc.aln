@@ -29,8 +29,7 @@
     (frame-cnt i64)
     (last-gain-scale f64))
 
-  ;; Mono/stereo SILK encoder state (with 259-sample 48 kHz lookahead FIFO for standalone SILK
-  ;; matching `libopus` `OPUS_GET_LOOKAHEAD = 312` = 259 + 16 (33-tap FIR) + 37 (SILK resampler)).
+  ;; Mono/stereo SILK encoder state (with 259-sample 48 kHz lookahead FIFO for standalone SILK matching `libopus` `OPUS_GET_LOOKAHEAD = 312` = 259 + 16 (33-tap FIR) + 37 (SILK resampler)).
   (struct SilkEncState
     (channels i64)
     (ch0 SilkChanEnc)
@@ -125,9 +124,7 @@
     (if (fx>= i n) dst (copy-i64-slice (i64-vec-set dst (fx+ d-off i) (i64-vec-ref src (fx+ s-off i)))
                                        d-off src s-off (fx+ i 1) n)))
 
-  ;; ===========================================================================
   ;; 48 kHz -> 8/12/16 kHz Anti-Aliased Downsampler
-  ;; ===========================================================================
 
   ;; Build normalized 33-tap Blackman-windowed sinc lowpass FIR for decimation by `ratio` (`3`, `4`, or `6`).
   (def- build-ds-fir-raw ((ratio i64) (k i64) (dst !f64-vec) (wsum f64)) -> (values f64-vec f64)
@@ -192,9 +189,7 @@
            (nhist (copy-f64-ds (f64-vec-make 32 0.0) 0 buf n48 0 32)))
       (values out nhist)))
 
-  ;; ===========================================================================
   ;; LPC Analysis (Autocorrelation + Levinson-Durbin) & A2NLSF + NLSF VQ
-  ;; ===========================================================================
 
   ;; Lookup or compute Tukey taper weight at offset `j < taper` (single fallback copy keeps Wasm32 compact).
   (def- tukey-weight ((tw f64-vec) (j i64) (taper i64) (inv-t f64)) -> f64
@@ -253,8 +248,7 @@
              (rv (if (fx= k 0) (f64+ (f64* rk 1.0001) 1.0) rk)))
         (compute-autocorr-loop x n ord (fx+ k 1) (f64-vec-set dst k rv)))))
 
-  ;; Compute autocorrelation vector `r[0..ord]` of `x[0..n)` (Tukey-windowed on non-DC 20 ms WB/MB frames,
-  ;; rectangular on short 10 ms / NB / DC-dominated frames to preserve pitch & DC prediction accuracy).
+  ;; Compute autocorrelation vector `r[0..ord]` of `x[0..n)` (Tukey-windowed on non-DC 20 ms WB/MB frames, rectangular on short 10 ms / NB / DC-dominated frames to preserve pitch & DC prediction accuracy).
   (def- compute-autocorr ((x i64-vec) (tw f64-vec) (n i64) (ord i64) (dst !f64-vec)) -> f64-vec
     (if (fx< n 240)
       (compute-autocorr-loop x n ord 0 dst)
@@ -411,9 +405,7 @@
         (quant-nlsf-res nlsf cb1 w1 pred (fx* v ord) step-q16 (fx- ord 1) 0
                         (i64-vec-set (i64-vec-make (fx+ ord 1) 0) 0 v)))))
 
-  ;; ===========================================================================
   ;; Closed-Loop Subframe Excitation Quantization & Pulse/Indices Entropy Encoding
-  ;; ===========================================================================
 
   ;; Open-loop LPC prediction dot product on `in[p - 1 - j] * a[j] / 4096.0` (unrolled integer dot when `p >= ord`).
   (def- lpc-pred-in-slow ((in i64-vec) (a i64-vec) (p i64) (j i64) (ord i64) (acc i64)) -> f64
@@ -721,8 +713,7 @@
            ((q3 !i64-vec) (i64-vec-set q2 (fx+ bo 3) (fxshl (i64-vec-ref vq (fx+ vo 3)) 7))))
       (i64-vec-set q3 (fx+ bo 4) (fxshl (i64-vec-ref vq (fx+ vo 4)) 7))))
 
-  ;; Pick best LTP VQ entries across all 3 codebooks simultaneously using one Gram pass per subframe,
-  ;; returning `(values per idxs q14 best-e)`.
+  ;; Pick best LTP VQ entries across all 3 codebooks simultaneously using one Gram pass per subframe, returning `(values per idxs q14 best-e)`.
   (def- pick-all-ltp-3 ((res i64-vec) (ltp-m i64) (slen i64) (pitch-l i64-vec)
                         (vq0 i64-vec) (vq1 i64-vec) (vq2 i64-vec) (k i64) (nb i64)
                         (e0 f64) (e1 f64) (e2 f64)
@@ -789,8 +780,7 @@
       (pick-contour-loop tbl comb ltp-m slen e0v lo-lag lag-idx fs nb c n-cont
                          (f64-vec-make (fx+ (fx* nb 28) 1) -2.0) best-c best-s)))
 
-  ;; Estimate pitch lag, contour, periodicity (`0..2`), and LTP parameters, returning
-  ;; `(values sig lag-idx contour per ltp-idxs ltp-q14 pitch-l)`.
+  ;; Estimate pitch lag, contour, periodicity (`0..2`), and LTP parameters, returning `(values sig lag-idx contour per ltp-idxs ltp-q14 pitch-l)`.
   (def- analyze-pitch ((tbl st/SilkTables) (out-buf i64-vec) (in i64-vec) (a-q12 i64-vec) (fs i64)
                        (ord i64) (nb i64) (slen i64) (flen i64))
     -> (values i64 i64 i64 i64 i64-vec i64-vec i64-vec)
@@ -826,8 +816,7 @@
                   (values 1 0 0 0 (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0) z-pl))))
             (values 1 0 0 0 (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0) z-pl))))))
 
-  ;; Closed-loop noise-shaped LPC+LTP quantization for one subframe (`buf` param #0, packed scalar invariants cutting
-  ;; 21 -> 13 params, hoisted `len(a)>=ord` & `len(a-sh)>=ord` proofs, and 4-way balanced unboxed `u64` 37-tap MACs).
+  ;; Closed-loop noise-shaped LPC+LTP quantization for one subframe (`buf` param #0, packed scalar invariants cutting 21 -> 13 params, hoisted `len(a)>=ord` & `len(a-sh)>=ord` proofs, and 4-way balanced unboxed `u64` 37-tap MACs).
   (def- nsq-subfr-loop ((buf !i64-vec) (in i64-vec) (a i64-vec) (a-sh i64-vec) (b-q14 i64-vec)
                         (gain-q10 i64) (inv-g f64) (i i64) (s-idx i64) (seed i64)
                         (oss i64) (offs i64) (blo i64)) -> !i64-vec
@@ -1481,8 +1470,7 @@
             (encode-chan-fit tbl c in a0 a1 nlsf-i nlsf-q nlsf-ic sig lag-idx cont per ltp-i ltp-q14 pitch-l
                              nb slen flen cond-p enc budget-bits))))))
 
-  ;; Quantize one stereo MS predictor `target` (Q13) against `silk-stereo-pred-q13`,
-  ;; returning `(values quant-q13 ix0 ix1 ix2)`.
+  ;; Quantize one stereo MS predictor `target` (Q13) against `silk-stereo-pred-q13`, returning `(values quant-q13 ix0 ix1 ix2)`.
   (def- quant-one-pred-sub ((target i64) (lo i64) (step i64) (i i64) (j i64)
                              (best-q i64) (best-e i64) (best-i i64) (best-j i64))
     -> (values i64 i64 i64 i64)
@@ -1546,8 +1534,7 @@
         (sub-stereo-pred-loop (fx+ n 1) flen ilen mid side c1 dp1 t1
                               (i64-vec-set dst n sr) (f64+ es (f64* srf srf))))))
 
-  ;; Encode one 10 ms or 20 ms SILK frame onto an existing `EcEnc` (usable for SILK-only or Hybrid mode).
-  ;; Fails closed without mutating state or encoder on invalid `dur-half-ms` or short `pcm`.
+  ;; Encode one 10 ms or 20 ms SILK frame onto an existing `EcEnc` (usable for SILK-only or Hybrid mode). Fails closed without mutating state or encoder on invalid `dur-half-ms` or short `pcm`.
   (def silk-encode-with-ec ((st SilkEncState) (pcm f64-vec) (dur-half-ms i64) (silk-budget-bits i64)
                             (enc rc/EcEnc)) -> (values SilkEncState rc/EcEnc)
     (let ((ch (silkencstate-channels st)))

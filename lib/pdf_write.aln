@@ -30,9 +30,7 @@
   (import pdf_afm :as pa)
   (import pdf_filter :as pf)
 
-  ;; ---------------------------------------------------------------------------
   ;; Model
-  ;; ---------------------------------------------------------------------------
 
   ;; A finished page: size, encoded content stream, whether it is Flate-compressed, and its annotations.
   (struct PageOut (w f64) (h f64) (content str) (flate bool) (annots (list Annot)))
@@ -40,8 +38,7 @@
   ;; A link annotation: rectangle, URI ("" for an internal link) and destination page index and top.
   (struct Annot (x1 f64) (y1 f64) (x2 f64) (y2 f64) (uri str) (page i64) (top f64))
 
-  ;; An image XObject: resource name, size, color space, bits per component, filter ("" or a name), encoded data,
-  ;; optional encoded soft mask (DeviceGray, same filter) and an optional /Decode array (inverted CMYK JPEG).
+  ;; An image XObject: resource name, size, color space, bits per component, filter ("" or a name), encoded data, optional encoded soft mask (DeviceGray, same filter) and an optional /Decode array (inverted CMYK JPEG).
   (struct Img (name str) (w i64) (h i64) (cs str) (bpc i64) (filter str) (data str) (smask str) (decode str))
 
   ;; An outline item: title, nesting level, page index and destination top.
@@ -178,8 +175,7 @@
                    (writer-marks w) (writer-font w) (writer-size w) (writer-widths w) (writer-total w) (writer-err w) (writer-ml w)
                    (writer-mr w) (writer-mt w) (writer-mb w) (writer-y w) (writer-leading w) (writer-npages w) (writer-nimages w))))
 
-  ;; Sets an Info entry (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) from UTF-8 text;
-  ;; an entry that would not fit the output limit records the limit error.
+  ;; Sets an Info entry (Title, Author, Subject, Keywords, Creator, Producer, CreationDate, ModDate) from UTF-8 text; an entry that would not fit the output limit records the limit error.
   (def set-info ((key str) (val str) (w Writer)) -> Writer
     (if (not (ok? w)) w
       (let* ((old (info-find (writer-info w) key)) (freed (if (null old) 0 (info-size key old)))
@@ -217,12 +213,9 @@
   (def- sb-6-op ((sb !strbuf) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (op str)) -> !strbuf
     (strbuf-push-str! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp sb a) b) c) d) e) f) op))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pages
-  ;; ---------------------------------------------------------------------------
 
-  ;; Finishes the open page (content joined, Flate-compressed when enabled); the content counts at its encoded size
-  ;; plus 200 bytes of page framing, and a compressed copy that grew past the output limit records the limit error.
+  ;; Finishes the open page (content joined, Flate-compressed when enabled); the content counts at its encoded size plus 200 bytes of page framing, and a compressed copy that grew past the output limit records the limit error.
   (def end-page ((w Writer)) -> Writer
     (if (not (writer-open w)) w
       (let* ((raw (bytes-concat (reverse (writer-ops w))))
@@ -249,12 +242,9 @@
                         (writer-err w1) (writer-ml w1) (writer-mr w1) (writer-mt w1) (writer-mb w1)
                         (f64- ph (writer-mt w1)) (writer-leading w1) (writer-npages w1) (writer-nimages w1))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fonts and text
-  ;; ---------------------------------------------------------------------------
 
-  ;; Selects a standard-14 font by name and a size in points (unknown names and sizes that are not positive and
-  ;; finite record an error).
+  ;; Selects a standard-14 font by name and a size in points (unknown names and sizes that are not positive and finite record an error).
   (def set-font ((name str) (size f64) (w Writer)) -> Writer
     (let ((i (pa/font-index name)))
       (cond ((fx< i 0) (fail (cat "pdf: not a standard font: " (if (fx> (len name) 40) (sub name 0 40) name)) w))
@@ -269,8 +259,7 @@
   ;; The 256 code widths (1/1000 em) of a standard font index.
   (def font-width-table ((i i64) (w Writer)) -> i64-vec (at (writer-widths w) (if (and (fx>= i 0) (fx< i 14)) i 4)))
 
-  ;; Converts UTF-8 text to the byte encoding of a font: WinAnsi for the 12 Latin fonts, Latin-1 code points as raw
-  ;; codes for Symbol and ZapfDingbats.
+  ;; Converts UTF-8 text to the byte encoding of a font: WinAnsi for the 12 Latin fonts, Latin-1 code points as raw codes for Symbol and ZapfDingbats.
   (def winansi ((font i64) (s str)) -> str
     (cond ((fx< font 12) (pe/utf8-to-winansi s))
           ((fx= (bytes-find-non-ascii s 0) (len s)) s)
@@ -292,12 +281,10 @@
   (def- use-font ((i i64) (w Writer)) -> Writer
     (if (not (null (member i (writer-fonts w)))) w (writer-with-fonts w (cons i (writer-fonts w)))))
 
-  ;; The writer with a page open (a default one is added when none is), for builders that check sizes before they
-  ;; build; a failed writer is returned as it is.
+  ;; The writer with a page open (a default one is added when none is), for builders that check sizes before they build; a failed writer is returned as it is.
   (def- opened ((w Writer)) -> Writer (if (or (writer-open w) (not (ok? w))) w (add-page (writer-pw w) (writer-ph w) w)))
 
-  ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most
-  ;; strings at once, and only those between them are measured exactly with po/literal-len.
+  ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most strings at once, and only those between them are measured exactly with po/literal-len.
   (def- lit-fits? ((n i64) (s str) (w Writer)) -> bool
     (let ((room (fx- (fx- (out-cap w) (writer-total w)) n)))
       (cond ((fx> (fx+ (len s) 2) room) nil) ((fx<= (fx+ (fx* 4 (len s)) 2) room) t) (t (fx<= (po/literal-len s) room)))))
@@ -340,9 +327,7 @@
   ;; Shows UTF-8 text at (x, y) (baseline origin) with the current font and size.
   (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (if (not (ok? w)) w (text-raw x y (winansi (writer-font w) s) w)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Graphics state and paths
-  ;; ---------------------------------------------------------------------------
 
   ;; Clamps a color component to 0..1 (NaN becomes 0).
   (def- unit ((v f64)) -> f64 (cond ((not (f64= v v)) 0.0) ((f64< v 0.0) 0.0) ((f64> v 1.0) 1.0) (t v)))
@@ -372,8 +357,7 @@
   ;; Line width in points (clamped to non-negative finite values per ISO 32000-1 Table 57).
   (def set-line-width ((lw f64) (w Writer)) -> Writer (emit-1f (if (f64> lw 0.0) lw 0.0) "w\n" w))
 
-  ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines. A pattern too long for the output cap
-  ;; records the limit error before its text is joined.
+  ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines. A pattern too long for the output cap records the limit error before its text is joined.
   (def set-dash ((pat (list f64)) (phase f64) (w0 Writer)) -> Writer
     (let* ((w (opened w0)) (room (fx- (out-cap w) (writer-total w))))
       (cond ((not (ok? w)) w)
@@ -406,8 +390,7 @@
           (s0 (if (f64= sa 0.0) 0.0 sa)))
       (cat (bytes-u64 (f64->bits f0)) (bytes-u64 (f64->bits s0)))))
 
-  ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA; a new state counts
-  ;; its resource entry in the running output size. Deduplicates states in O(1) via writer-gs-map.
+  ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA; a new state counts its resource entry in the running output size. Deduplicates states in O(1) via writer-gs-map.
   (def set-opacity ((fa f64) (sa f64) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
       (if (not (ok? w)) w
@@ -560,9 +543,7 @@
     (if (not (ok? w)) w
       (emit (strbuf-to-str (strbuf-push-str! (sb-6-op (sb-xy-op (strbuf-new 80) x0 y0 "m\n") x1 y1 x2 y2 x3 y3 "c\n") "S\n")) w)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Images
-  ;; ---------------------------------------------------------------------------
 
   ;; Adds an image record (name Im<k>) and returns the writer; the image is drawn with draw-image.
   (def- add-img ((img Img) (w Writer)) -> Writer
@@ -578,8 +559,7 @@
   ;; Encodes image samples with Flate when compression is on.
   (def- enc-samples ((data str) (w Writer)) -> str (if (writer-compress w) (pf/flate-encode data (writer-level w)) data))
 
-  ;; Adds a raw 8-bit RGB image (3 bytes per pixel, rows top to bottom) with an optional 8-bit alpha plane ("" for
-  ;; none) as a soft mask. Returns the image's resource name and the writer.
+  ;; Adds a raw 8-bit RGB image (3 bytes per pixel, rows top to bottom) with an optional 8-bit alpha plane ("" for none) as a soft mask. Returns the image's resource name and the writer.
   (def image-rgb ((iw i64) (ih i64) (rgb str) (alpha str) (w Writer)) -> (values str Writer)
     (raw-image iw ih rgb alpha 3 "DeviceRGB" w))
 
@@ -599,8 +579,7 @@
                                          (if (fx> (len alpha) 0) (enc-samples alpha w) "") "")
                                w))))))
 
-  ;; JPEG frame facts read from a SOF marker: width, height, components, precision, progressive flag and whether
-  ;; an Adobe APP14 marker is present; width -1 when no frame header is found.
+  ;; JPEG frame facts read from a SOF marker: width, height, components, precision, progressive flag and whether an Adobe APP14 marker is present; width -1 when no frame header is found.
   (struct Jpeg (w i64) (h i64) (comps i64) (bits i64) (progressive bool) (adobe bool))
 
   ;; True for start-of-frame markers (C0..CF except C4 DHT, C8 JPG and CC DAC).
@@ -659,22 +638,18 @@
                                                 8 "DCTDecode" data "" (if (and (fx= (jpeg-comps j) 4) (jpeg-adobe j)) "[1 0 1 0 1 0 1 0]" ""))
                                       w))))))
 
-  ;; Draws an image by resource name scaled to (dw, dh) with its lower-left corner at (x, y); a name no image was
-  ;; added under records an error.
+  ;; Draws an image by resource name scaled to (dw, dh) with its lower-left corner at (x, y); a name no image was added under records an error.
   (def draw-image ((name str) (x f64) (y f64) (dw f64) (dh f64) (w Writer)) -> Writer
     (if (not (image-known? name (writer-nimages w))) (fail "pdf: unknown image name" w)
       (emit (cat "q " (po/fmt-real dw) " 0 0 " (po/fmt-real dh) " " (po/fmt-real x) " " (po/fmt-real y) " cm " (po/escape-name name) " Do Q\n") w)))
 
-  ;; True when an image of that resource name was added: images are named Im1 .. Im<k> in order, so the name must be
-  ;; "Im" and a canonical decimal in 1..k (no list walk per draw).
+  ;; True when an image of that resource name was added: images are named Im1 .. Im<k> in order, so the name must be "Im" and a canonical decimal in 1..k (no list walk per draw).
   (def- image-known? ((name str) (k i64)) -> bool
     (let ((n (len name)))
       (and (fx> n 2) (fx< n 21) (string-eq-at name 0 "Im") (not (fx= (byte name 2) 48))
            (let ((v (_cu/digits-loop name 2 n 0))) (and (fx>= v 1) (fx<= v k))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Links and bookmarks
-  ;; ---------------------------------------------------------------------------
 
   ;; Adds a clickable URI link over the rectangle (x, y, width, height) on the open page.
   (def link-uri ((x f64) (y f64) (lw f64) (lh f64) (uri str) (w Writer)) -> Writer
@@ -699,9 +674,7 @@
                      (reserve (fx+ (text-lit-len-cap title room) 200) w1))))
           (if (ok? w2) (writer-with-marks w2 (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w2) 1) top) (writer-marks w2))) w2)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Assembly
-  ;; ---------------------------------------------------------------------------
 
   ;; One numbered indirect object.
   (def- obj ((num i64) (body str)) -> str (cat (str num) " 0 obj\n" body "\nendobj\n"))
@@ -710,8 +683,7 @@
   (def- stream-body ((entries str) (data str)) -> str
     (cat "<< " entries "/Length " (str (len data)) " >>\nstream\n" data "\nendstream"))
 
-  ;; Object numbers: 1 catalog, 2 page tree, 3 resources, 4 info, then fonts, images (+ masks), outline items,
-  ;; then per page: page, content, annotations.
+  ;; Object numbers: 1 catalog, 2 page tree, 3 resources, 4 info, then fonts, images (+ masks), outline items, then per page: page, content, annotations.
   (struct Layout (fonts (list i64)) (font0 i64) (imgs (vec Img)) (img0 (vec i64)) (marks (vec Mark)) (mark0 i64) (pages (vec PageOut))
                  (page0 (vec i64)))
 
@@ -800,8 +772,7 @@
   (def- pop-to ((st (list (pair i64 i64))) (lv i64)) -> (list (pair i64 i64))
     (if (and (not (null st)) (fx>= (car (car st)) lv)) (pop-to (cdr st) lv) st))
 
-  ;; Outline links of items in pre-order, computed in two linear passes over the parent vector: first and last child
-  ;; (slot n stands for the outline root), previous and next sibling (-1 when none) and the descendant count.
+  ;; Outline links of items in pre-order, computed in two linear passes over the parent vector: first and last child (slot n stands for the outline root), previous and next sibling (-1 when none) and the descendant count.
   (struct OTree (first i64-vec) (last i64-vec) (prev i64-vec) (next i64-vec) (desc i64-vec))
 
   ;; Links item j and the items after it under their parents (a parent's children appear in order after it).
@@ -905,8 +876,7 @@
   ;; Sum of string lengths.
   (def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
 
-  ;; Builds the document bytes: finishes the open page (an empty writer gets one blank page), lays out objects,
-  ;; checks the exact size against the output limit before concatenating, and appends the xref and trailer.
+  ;; Builds the document bytes: finishes the open page (an empty writer gets one blank page), lays out objects, checks the exact size against the output limit before concatenating, and appends the xref and trailer.
   (def render ((w0 Writer)) -> (r/Result str str)
     (let ((w (end-page (if (and (null (writer-pages w0)) (not (writer-open w0))) (add-page (writer-pw w0) (writer-ph w0) w0) w0))))
       (if (not (ok? w)) (r/Err (writer-err w))

@@ -265,9 +265,7 @@
   (def ag-rng-range ((s i64) (lo f64) (hi f64)) -> f64
     (ag-norm0 (f64+ lo (f64* (ag-rng-f64 s) (f64- hi lo)))))
 
-  ;; ===========================================================================
   ;; Canonical 1,544-byte ag_param_contract ("AGPC" v1 + 64 x (min, max, default))
-  ;; ===========================================================================
 
   (def- push-contract-slots ((mins f64-vec) (maxs f64-vec) (defs f64-vec)
                              (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -326,9 +324,7 @@
       (f64-vec-make 64 0.0)
       (fill-contract-defaults c 0 (f64-vec-make 64 0.0))))
 
-  ;; ===========================================================================
   ;; AGIN v1 Binary Input Parser & Canonical Continuation Projection
-  ;; ===========================================================================
 
   (struct AgTouch (id i64) (phase i64) (coalesced bool) (x f64) (y f64))
 
@@ -427,9 +423,7 @@
                   (aginput-dpr-q16 in)
                   (project-touches (aginput-touches in) nil)))
 
-  ;; ===========================================================================
   ;; AGOV v1 Override & Snapshot-Params Parser / Encoder
-  ;; ===========================================================================
 
   (struct AgSpawn (kind i64) (flags i64) (x f64) (y f64) (vx f64) (vy f64) (aux f64))
   (struct AgFx (kind i64) (rgba i64) (x f64) (y f64) (size f64))
@@ -549,9 +543,7 @@
            ((sb2 !strbuf) (push-f64-vec params 0 (f64-vec-len params) sb1)))
       (strbuf-to-str sb2)))
 
-  ;; ===========================================================================
   ;; AGST v1 Snapshot Envelope (68 B header + optional 528 B AGOV + body + 4 B CRC32)
-  ;; ===========================================================================
 
   (struct AgSnapshotHeader
     (flags i64)
@@ -666,8 +658,7 @@
           (f64-vec-make 0 0.0)
           (read-f64-loop b off (fx+ i 1) n lo hi (f64-vec-set v i x))))))
 
-  ;; Checked f64-vec reader: requires 0 <= off <= len, 0 <= n <= cap <= 65536, n*8 <= len-off,
-  ;; ordered non-NaN bounds lo <= hi, and canonical f64 values; returns an empty vector on any failure.
+  ;; Checked f64-vec reader: requires 0 <= off <= len, 0 <= n <= cap <= 65536, n*8 <= len-off, ordered non-NaN bounds lo <= hi, and canonical f64 values; returns an empty vector on any failure.
   (def ag-read-f64-vec-chk ((b str) (off i64) (n i64) (cap i64) (lo f64) (hi f64)) -> f64-vec
     (let ((blen (len b)))
       (if (or (fx< off 0) (fx< n 0) (fx< cap n) (fx> cap 65536) (fx> off blen) (fx> n (fxshr (fx- blen off) 3))

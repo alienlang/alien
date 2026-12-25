@@ -35,9 +35,7 @@
           cp-read-loss! cp-grad-norm! cp-dump-params-raw!
           cp-peak-bytes cp-engine-info)
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-Level Helpers & Dimensions
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps an (ok . v) RPC result or raises with context.
   (def- must ((r (pair sym any)) (ctx str)) -> any !io
@@ -121,12 +119,9 @@
            "n-layer" n-layer "v" v "n-emb" n-emb "o-lm" o-lm "n-head" n-head
            "smax" (pt/ptmodel-smax md) "L" (pt/ptmodel-layers md))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3D Orthogonal Process-Group Mesh (CP x TP x DP via DIST_SPLIT)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Initializes world group (pg 0) and orthogonal TP, CP, DP sub-groups via DIST_SPLIT.
-  ;; Rank mapping: r = dpr * (cp * tp) + cpr * tp + tpr.
+  ;; Initializes world group (pg 0) and orthogonal TP, CP, DP sub-groups via DIST_SPLIT. Rank mapping: r = dpr * (cp * tp) + cpr * tp + tpr.
   (def cp-init-mesh! ((sess rt/RtSession) (rank i64) (world i64) (cp i64) (tp i64) (dp i64)
                       (port i64) (tag str)) -> any (!io !fs !net !try)
     (if (or (fx< world 1) (fx< rank 0) (fx>= rank world)
@@ -167,9 +162,7 @@
   (def- destroy-pgs! ((sess rt/RtSession) (pgs (list i64))) -> any (!io !net !try)
     (if (null pgs) nil (progn (must (rt/rt-dist-destroy sess (car pgs)) "cp destroy split pg") (destroy-pgs! sess (cdr pgs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bit-Exact Zig-Zag Local Token Generator (Matches llm_pretrain_4gpu)
-  ;; ---------------------------------------------------------------------------
 
   ;; 30-bit avalanche mix matching ml.llm_pretrain_4gpu bit-for-bit.
   (def- mix30 ((h i64)) -> i64
@@ -212,9 +205,7 @@
            (off0 (fx* cpr c)) (off1 (fx* (fx- (fx- (fx* 2 cp) 1) cpr) c)))
       (zz-mbs-go (pt/ptopts-seed opts) step b0 bm 0 nm c off0 off1 (pt/ptmodel-vocab md) nil nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine & Buffer Records
-  ;; ---------------------------------------------------------------------------
 
   ;; Live Context-Parallel (CP x TP x DP) training engine on one rank.
   (struct CpEngine
@@ -294,8 +285,7 @@
   (def- alloc-xs! ((sess rt/RtSession) (n-cnt i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
     (if (fx<= n-cnt 0) (reverse acc) (alloc-xs! sess (fx- n-cnt 1) numel (cons (alloc! sess "f32" numel "cp x") acc))))
 
-  ;; Allocates shared single-layer recompute scratch with lifetime-disjoint aliasing
-  ;; (mo/hf->ao, h2->h1, inv2->inv1, dqkv->qkv, dom->om, da->a2, f32tmp->dx).
+  ;; Allocates shared single-layer recompute scratch with lifetime-disjoint aliasing (mo/hf->ao, h2->h1, inv2->inv1, dqkv->qkv, dom->om, da->a2, f32tmp->dx).
   (def- alloc-scratch! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (adt str)
                         (m-loc i64) (bm i64) (c i64) (nm i64)) -> any (!io !net !try)
     (let* ((d (get dm "d")) (dh (get dm "dh")) (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl"))
@@ -332,9 +322,7 @@
            "ids-mb" (zeros! sess "i64" m-loc "cp ids-mb")
            "tgt-mb" (zeros! sess "i64" m-loc "cp tgt-mb"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zig-Zag Context-Parallel Transformer Compute Emitters
-  ;; ---------------------------------------------------------------------------
 
   ;; Linear forward Y = X @ W^T.
   (def- lin-fwd! ((e CpEngine) (x any) (w any) (y any) (m i64) (n i64) (k i64)) -> any (!io !net !try)
@@ -397,8 +385,7 @@
          "lses0" (alloc-slots! sess "f32" nlay q-rows "cp save lse0" nil)
          "lses1" (alloc-slots! sess "f32" nlay q-rows "cp save lse1" nil)))
 
-  ;; Allocates one layer's compact retained activation map (q/k/v + x1; optional a1 when keep-a1 is t).
-  ;; Pointwise/transpose intermediates (h1, inv1, h2, inv2, om, a2) reuse shared scratch in backward.
+  ;; Allocates one layer's compact retained activation map (q/k/v + x1; optional a1 when keep-a1 is t). Pointwise/transpose intermediates (h1, inv1, h2, inv2, om, a2) reuse shared scratch in backward.
   (def- alloc-layer-act! ((sess rt/RtSession) (dm any) (adt str) (m-loc i64) (nq-c i64) (nkv-c i64)
                           (keep-a1 bool)) -> any (!io !net !try)
     (let* ((d (get dm "d"))
@@ -584,8 +571,7 @@
       (if bf (must (xf/xf-cast! sess (ng-tok e (dv e "L") 0) (at gh 0) d) "cp cast ngf") nil)
       (maybe-ov-ar! e hb)))
 
-  ;; Layer l backward (recomputes only cheap pointwise/transpose intermediates when compactly
-  ;; retaining, plus W1 GEMM for layers >= k-a1; runs full selective-checkpoint fwd when not retaining).
+  ;; Layer l backward (recomputes only cheap pointwise/transpose intermediates when compactly retaining, plus W1 GEMM for layers >= k-a1; runs full selective-checkpoint fwd when not retaining).
   (def- emit-layer-bwd! ((e CpEngine) (l i64)) -> any (!io !net !try)
     (let* ((sess (es e)) (b (buf-layer e l)) (w (cpbuf-w b)) (gr (cpbuf-g b)) (x-in (nth l (eg e "xs")))
            (act (layer-act e l)) (a1-h (layer-a1-slot e act))
@@ -678,9 +664,7 @@
       (if bf (must (xf/xf-cast! sess de ge (dv e "n-emb")) "cp cast dE") nil)
       (maybe-ov-ar! e eb)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Global CP + DP + TP Gradient Reduction & Fused AdamW
-  ;; ---------------------------------------------------------------------------
 
   ;; Async AllReduce of slot h on pg after compute stream work.
   (def- comm-ar! ((e CpEngine) (pg i64) (h i64) (op str)) -> any (!io !net !try)
@@ -755,9 +739,7 @@
       (must (co/optim-adamw! sess lst st (pt/ptopts-lr o) (pt/ptopts-beta1 o) (pt/ptopts-beta2 o)
                              (pt/ptopts-eps o) (pt/ptopts-wd o) fl) "cp adamw")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine Lifecycle & Public API
-  ;; ---------------------------------------------------------------------------
 
   ;; Optimizer tuple for one buffer.
   (def- buf-tuple ((b CpBuf) (bf bool)) -> (list i64)
@@ -824,14 +806,12 @@
             (vec (vec-ref rv 1) e-free)
             (error (str (join-rb-err e-free (str (vec-ref rv 1))))))))))
 
-  ;; Synchronizes session comm and compute streams fail-closed (checking bounded comm streams first
-  ;; so busy shared or per-PG NCCL streams return retryable ERR_DIST_TIMEOUT without poisoning).
+  ;; Synchronizes session comm and compute streams fail-closed (checking bounded comm streams first so busy shared or per-PG NCCL streams return retryable ERR_DIST_TIMEOUT without poisoning).
   (def- cp-quiesce! ((sess rt/RtSession) (tag str)) -> any (!io !net !try)
     (must (cst/nccl-comm-sync! sess) (cat tag " comm sync"))
     (must (rt/rt-sync sess) (cat tag " sync")))
 
-  ;; Allocates logits/nll and optional compact retained activations (with k-a1 layers keeping a1)
-  ;; inside a dedicated tail epoch tracked in immutable rollback map rb.
+  ;; Allocates logits/nll and optional compact retained activations (with k-a1 layers keeping a1) inside a dedicated tail epoch tracked in immutable rollback map rb.
   (def- alloc-tail-epoch! ((sess rt/RtSession) (base any) (dm any) (adt str) (ce-chunk i64)
                            (retain bool) (k-a1 i64) (m-loc i64) (nq-c i64) (nkv-c i64) (rb any)) -> any (!io !net !try)
     (let ((rp (xa-try (lambda () (must (rt/rt-epoch-push sess) "cp tail epoch push")))))

@@ -29,8 +29,7 @@
        (ir/e-load-global (nth 1 form) (nth 2 form) index))
       (t (cons (direct-binary-loads (car form) index) (direct-binary-loads (cdr form) index)))))
 
-  ;; Verify the final alias contract before loading the specialized kernel. The
-  ;; binary variant is emitted only when both input shapes match the output.
+  ;; Verify the final alias contract before loading the specialized kernel. The binary variant is emitted only when both input shapes match the output.
   (def alias-ready-kernel ((family sym) (entry str) (kernel ir/GirKernel)) -> (pair sym any)
     (cond
       ((eq family 'unary)
@@ -43,8 +42,7 @@
          (gv/verify-kernel (ir/girkernel-with-aliases direct (list (cons "a" "out") (cons "b" "out"))))))
       (t (cons 'ok kernel))))
 
-  ;; A reference stores the token prefix through "r:" and the register index.
-  ;; Plain tokens keep their original text and carry nil as the index.
+  ;; A reference stores the token prefix through "r:" and the register index. Plain tokens keep their original text and carry nil as the index.
   (type Token (pair str (? i64)))
   (type Tokens (list Token))
   (type Layout (pair str i64))
@@ -85,8 +83,7 @@
             uses
             (i64-vec-set uses reg i))))))
 
-  ;; Reshape and contiguous aliases reference their base register directly. A
-  ;; materialized view or a folded transpose uses the actual storage refs here.
+  ;; Reshape and contiguous aliases reference their base register directly. A materialized view or a folded transpose uses the actual storage refs here.
   (def- last-uses ((reverse-ops (list Tokens)) (i i64) (n i64) (uses !i64-vec)) -> i64-vec
     (if (null reverse-ops) uses
       (last-uses (cdr reverse-ops) (fx- i 1) n (note-uses (car reverse-ops) i n uses))))
@@ -100,8 +97,7 @@
     (let ((reg (cdr arg)))
       (if (or (null reg) (fx< reg 0) (fx>= reg n)) nil (vec-ref layouts reg))))
 
-  ;; Compute the logical size for built-in allocations. An empty dtype means
-  ;; the layout's count is known but its input's dtype came from an h: handle.
+  ;; Compute the logical size for built-in allocations. An empty dtype means the layout's count is known but its input's dtype came from an h: handle.
   (def- result-layout ((tokens Tokens) (n i64) (layouts (&vec (? Layout)))) -> (? Layout)
     (let ((verb (car (car tokens))))
       (cond
@@ -139,8 +135,7 @@
   (def- classify-kernels ((kernels (map str i64))) -> (pair (map i64 i64) (map i64 i64))
     (classify-kernels-loop (map-keys kernels) kernels (map) (map)))
 
-  ;; The direct-index entry requires actual lowered extents for both operands.
-  ;; A tensor backed by an opaque h: or by a cast of it retains scalar broadcast.
+  ;; The direct-index entry requires actual lowered extents for both operands. A tensor backed by an opaque h: or by a cast of it retains scalar broadcast.
   (def- full-binary-inputs ((writer Tokens) (count i64) (n i64) (layouts (&vec (? Layout)))) -> bool
     (let ((a (ref-layout (nth 10 writer) n layouts))
           (b (ref-layout (nth 11 writer) n layouts)))
@@ -157,8 +152,7 @@
                    (equal (car arg) (cat "r:" (car layout) ":r:")))
             reg nil)))))
 
-  ;; The immediately following writer must be an alias-enabled pointwise kernel
-  ;; targeting this allocation. Both binary input alias pairs are registered.
+  ;; The immediately following writer must be an alias-enabled pointwise kernel targeting this allocation. Both binary input alias pairs are registered.
   (def- inplace-input ((writer Tokens) (i i64) (layout Layout) (n i64) (kinds (map i64 i64))
                        (uses i64-vec) (layouts (&vec (? Layout)))) -> (? i64)
     (if (and writer (equal (car (car writer)) "KERNEL_LAUNCH"))
@@ -279,8 +273,7 @@
         (remap-outputs (cdr outputs) n regs
           (cons (if (and (fx>= r 0) (fx< r n)) (i64-vec-ref regs r) -1) acc)))))
 
-  ;; Returns (output registers . operations) with static slot reuse in O(N). Release and
-  ;; transaction failure cleanup use the existing daemon batch ownership rules.
+  ;; Returns (output registers . operations) with static slot reuse in O(N). Release and transaction failure cleanup use the existing daemon batch ownership rules.
   (def rewrite-batch ((lines (list str)) (outputs (list i64)) (kernels (map str i64))) -> (pair (list i64) (list str))
     (let* ((n (len lines))
            (ops (decode-batch lines nil))
@@ -301,8 +294,7 @@
           ((equal dt "") 0)
           (t (ir/ty-bytes (sym dt)))))
 
-  ;; Sum the known-size allocations before subtracting bytes freed at this op in O(N) using flat vectors.
-  ;; Daemon-internal workspaces and caller-owned handles are outside this count.
+  ;; Sum the known-size allocations before subtracting bytes freed at this op in O(N) using flat vectors. Daemon-internal workspaces and caller-owned handles are outside this count.
   (def- estimate-peak ((ops (list Tokens)) (i i64) (n i64) (uses i64-vec)
                        (layouts (!vec (? Layout))) (releases !i64-vec)
                        (live i64) (peak i64)) -> i64
@@ -318,8 +310,7 @@
         (estimate-peak (cdr ops) (fx+ i 1) n uses layouts1 released
                        (- allocated freed-i) (if (fx> allocated peak) allocated peak)))))
 
-  ;; Estimate peak logical bytes of statically sized batch registers in O(N). The same
-  ;; function accepts the original or rewritten schedule for comparison.
+  ;; Estimate peak logical bytes of statically sized batch registers in O(N). The same function accepts the original or rewritten schedule for comparison.
   (def estimate-batch-peak ((lines (list str)) (outputs (list i64))) -> i64
     (let* ((n (len lines))
            (ops (decode-batch lines nil))

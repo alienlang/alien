@@ -87,8 +87,7 @@
   ;; Scalar parameter declaration of a graph (stored as f32).
   (struct GParam (id i64) (name str) (lo f64) (hi f64) (def f64) (stab-limit f64))
 
-  ;; Biquad coefficient-bank declaration of a graph (`5 * sections` logical coefficients, plus optional
-  ;; dual-instance crossfade length `fade-len` in `0 .. 4096` and warm-up history `warm-hist` in `{0} U 2^(0..8)`).
+  ;; Biquad coefficient-bank declaration of a graph (`5 * sections` logical coefficients, plus optional dual-instance crossfade length `fade-len` in `0 .. 4096` and warm-up history `warm-hist` in `{0} U 2^(0..8)`).
   (struct GBank (id i64) (name str) (sections i64) (partial-p bool) (mag-bound f64) (margin f64)
     (defaults (list f64)) (fade-len i64) (warm-hist i64))
 
@@ -155,8 +154,7 @@
     (and (fx>= bid 0) (fx< bid (len (graph-banks g)))
          (fx= (gbank-sections (nth bid (graph-banks g))) sections)))
 
-  ;; True when parameter `pid` has f32-rounded endpoints and default strictly inside `(-stab-limit, stab-limit)`
-  ;; with `0 < stab-limit <= 1.0` (section 5.5 recursive pole/feedback stability condition).
+  ;; True when parameter `pid` has f32-rounded endpoints and default strictly inside `(-stab-limit, stab-limit)` with `0 < stab-limit <= 1.0` (section 5.5 recursive pole/feedback stability condition).
   (def- stable-unit-param-p ((g Graph) (pid i64)) -> bool
     (if (not (param-ok-p g pid)) nil
       (let* ((pr (nth pid (graph-params g)))
@@ -531,8 +529,7 @@
           (kahn-seed-and-run ns-v deps-v adj cyc-set (fx+ k 1) n indeg (i32-vec-set h hsz k) (fx+ hsz 1))
           (kahn-seed-and-run ns-v deps-v adj cyc-set (fx+ k 1) n (i32-vec-set indeg k deg) h hsz)))))
 
-  ;; Node ids of delay nodes that actually lie on a directed feedback cycle and must split into read/write steps
-  ;; (`nil` for acyclic DAGs; unrelated acyclic delay nodes in a cyclic graph stay unsplit with normal latency!).
+  ;; Node ids of delay nodes that actually lie on a directed feedback cycle and must split into read/write steps (`nil` for acyclic DAGs; unrelated acyclic delay nodes in a cyclic graph stay unsplit with normal latency!).
   (def graph-cyclic-delays ((g Graph)) -> (list i64)
     (let ((ns (graph-nodes g)))
       (if (null ns) nil
@@ -540,8 +537,7 @@
                (ns-v (nodes-to-vec ns (vec-make n (car ns)) 0)))
           (cyclic-delay-ids-v ns-v (build-deps-v ns-v 0 n (vec-make n nil)) n)))))
 
-  ;; Topological ordering of graph node ids: pure DAG order when acyclic, else delayed-feedback order placing
-  ;; only cycle-participating delay reads before consumers (`nil` if any zero-delay algebraic cycle exists).
+  ;; Topological ordering of graph node ids: pure DAG order when acyclic, else delayed-feedback order placing only cycle-participating delay reads before consumers (`nil` if any zero-delay algebraic cycle exists).
   (def topo-order ((g Graph)) -> (list i64)
     (let ((ns (graph-nodes g)))
       (if (null ns) nil
@@ -597,8 +593,7 @@
   (def- ports-same-lat ((lm (map i64 i64)) (ps (list GPort)) (want i64)) -> bool
     (or (null ps) (and (fx= (port-lat lm (car ps)) want) (ports-same-lat lm (cdr ps) want))))
 
-  ;; Compute per-node path latencies in topological order `order` and reject any non-cyclic multi-input node
-  ;; whose input ports have unequal path latencies (cyclic delay reads start at lookahead latency 0).
+  ;; Compute per-node path latencies in topological order `order` and reject any non-cyclic multi-input node whose input ports have unequal path latencies (cyclic delay reads start at lookahead latency 0).
   (def- check-node-lats ((ns (list GNode)) (order (list i64)) (cycs (list i64)) (lm (map i64 i64)) (errs (list str)))
       -> (pair (map i64 i64) (list str))
     (if (null order)

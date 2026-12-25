@@ -78,8 +78,7 @@
 
   ;; ---- Canonical System V AMD64 Prologues & Epilogues ----
 
-  ;; Emit standard frame prologue saving `rbp, rbx, r12..r15` in `[rsp+0..39]` (zero FP/VEX ops).
-  ;; `frame-bytes` must be a multiple of 16 (`>= 48`, `<= 4080`). Preserves all argument registers.
+  ;; Emit standard frame prologue saving `rbp, rbx, r12..r15` in `[rsp+0..39]` (zero FP/VEX ops). `frame-bytes` must be a multiple of 16 (`>= 48`, `<= 4080`). Preserves all argument registers.
   (def emit-nonfp-prologue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
     (let* ((b1 (enc/x-mov-rr (enc/x-push b (enc/RBP)) 1 (enc/RBP) (enc/RSP)))
            (b2 (enc/x-alu-ri b1 5 1 (enc/RSP) frame-bytes))
@@ -99,8 +98,7 @@
            (b6 (enc/x-alu-ri b5 0 1 (enc/RSP) frame-bytes)))
       (enc/x-ret (enc/x-pop b6 (enc/RBP)))))
 
-  ;; Emit FP-entry prologue: callee-saves + dominating canonical MXCSR setup (`0x1F80`) at `[rsp + 40]`.
-  ;; Emit canonical MXCSR isolation sequence at `[rsp + mxoff]` (`0x1F80`, clobbers only `eax`).
+  ;; Emit FP-entry prologue: callee-saves + dominating canonical MXCSR setup (`0x1F80`) at `[rsp + 40]`. Emit canonical MXCSR isolation sequence at `[rsp + mxoff]` (`0x1F80`, clobbers only `eax`).
   (def- emit-mxcsr-iso ((b enc/X64Buf) (mxoff i64)) -> enc/X64Buf
     (let* ((lo-p (enc/buf-new-lbl b)) (l-ok (car lo-p)) (b1 (cdr lo-p))
            (b2 (enc/x-vstmxcsr-m b1 (enc/RSP) mxoff))
@@ -120,8 +118,7 @@
 
   ;; ---- Frozen Microsoft Windows x64 Prologues & Epilogues (Phase 3 Design section 4.1) ----
 
-  ;; Emit Win64 non-FP prologue (`push rbp; sub rsp, frame; mov [rsp+0..48], {rbx,rdi,rsi,r12..r15}`).
-  ;; Strictly linear (`39 B` for `frame <= 127`, `42 B` for `128..4080`), zero branches, `FrameRegister = 0`.
+  ;; Emit Win64 non-FP prologue (`push rbp; sub rsp, frame; mov [rsp+0..48], {rbx,rdi,rsi,r12..r15}`). Strictly linear (`39 B` for `frame <= 127`, `42 B` for `128..4080`), zero branches, `FrameRegister = 0`.
   (def emit-win64-nonfp-prologue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
     (let* ((b1 (enc/x-push b (enc/RBP)))
            (b2 (enc/x-alu-ri b1 5 1 (enc/RSP) frame-bytes))
@@ -155,8 +152,7 @@
     (if (fx>= k 10) b
       (emit-win64-rest-xmms (enc/x-vmov-rm b 18 (fx+ 6 k) (enc/RSP) (fx+ 64 (fx* k 16))) (fx+ k 1))))
 
-  ;; Emit Win64 FP-entry prologue (`120 B` unwindable prologue saving GPRs + `xmm6..15`) followed by
-  ;; post-prologue canonical MXCSR isolation at `[rsp + 56]`. Preserves `rcx, rdx, r8, r9, xmm0..xmm5`.
+  ;; Emit Win64 FP-entry prologue (`120 B` unwindable prologue saving GPRs + `xmm6..15`) followed by post-prologue canonical MXCSR isolation at `[rsp + 56]`. Preserves `rcx, rdx, r8, r9, xmm0..xmm5`.
   (def emit-win64-fp-prologue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
     (emit-mxcsr-iso (emit-win64-save-xmms (emit-win64-nonfp-prologue b frame-bytes) 0) (WIN64-MXCSR-OFF)))
 
@@ -184,8 +180,7 @@
 
   ;; ---- Shared Inline Primitives (slab check, stat bump, param apply, zero/copy, bank validation) ----
 
-  ;; Emit slab NULL, alignment, magic (`0x50534441`), init (`1`), 64-bit `layout_hash`, and `slab_bytes` checks
-  ;; on `r-slab`; jumps to `l-err` on failure. Clobbers `rax`, `r10`.
+  ;; Emit slab NULL, alignment, magic (`0x50534441`), init (`1`), 64-bit `layout_hash`, and `slab_bytes` checks on `r-slab`; jumps to `l-err` on failure. Clobbers `rax`, `r10`.
   (def emit-check-slab ((b enc/X64Buf) (p sc/Program) (r-slab i64) (l-err i64)) -> enc/X64Buf
     (let* ((lay (sc/program-layout p))
            (al (lay/layout-slab-align lay))
@@ -257,8 +252,7 @@
                                          (fx* (len (sc/resetinit-values ri)) (ir/elem-bytes (ir/region-elem r)))))))
             (emit-bank-state-resets b2 p r-slab (cdr rns)))))))
 
-  ;; Emit O(1) parameter clamp & store using `Lparam_meta`: `r-id` (u32), `xmm[r-val]` (f64), `r-slab`.
-  ;; Zero-extends `r-id` before 64-bit indexing; branches to `l-bad` if `id >= np`. Clobbers `rax, rcx, rdx, xmm1..xmm4`.
+  ;; Emit O(1) parameter clamp & store using `Lparam_meta`: `r-id` (u32), `xmm[r-val]` (f64), `r-slab`. Zero-extends `r-id` before 64-bit indexing; branches to `l-bad` if `id >= np`. Clobbers `rax, rcx, rdx, xmm1..xmm4`.
   (def emit-apply-param-inline ((b enc/X64Buf) (p sc/Program) (r-slab i64) (r-id i64) (r-val i64) (l-bad i64))
       -> enc/X64Buf
     (let ((np (len (sc/program-params p))))
@@ -287,8 +281,7 @@
                (b18 (enc/x-vmov-sibr b17 8 r-slab (enc/RAX) 1 0 3)))
           (enc/buf-def-lbl b18 l-dn)))))
 
-  ;; Emit bank stability validation over staged slab `f32` coefficients for bank `bk` (`r-slab`).
-  ;; Branches to `l-fail` if magnitude bound or biquad Schur-Cohn margin fails. Clobbers `rax, rcx, rdx, r10, r11, xmm0..xmm5`.
+  ;; Emit bank stability validation over staged slab `f32` coefficients for bank `bk` (`r-slab`). Branches to `l-fail` if magnitude bound or biquad Schur-Cohn margin fails. Clobbers `rax, rcx, rdx, r10, r11, xmm0..xmm5`.
   (def emit-validate-bank-stage ((b enc/X64Buf) (p sc/Program) (bk sc/BankSpec) (r-slab i64) (l-fail i64)) -> enc/X64Buf
     (let* ((id (str (sc/bankspec-id bk)))
            (sz (sc/bankspec-size bk))
@@ -750,8 +743,7 @@
              (b5 (enc/x-mov-ri32 b4 0 (enc/RCX) (if (sc/bankspec-partial-p bk) 1 0))))
         (emit-bank-meta (enc/buf-def-lbl (enc/x-jmp b5 l-got) l-next) (cdr bs) l-got l-bad))))
 
-  ;; Emit `EV_BANK` (`kind == 3`) whole-bank and partial-bank member validation.
-  ;; Expects `r8d=kind`, `r9d=bid`, `r10d=when`, `r11d=group`, `arr` in `[rsp+tmp+48]`, `off` in `[rsp+tmp+56]`.
+  ;; Emit `EV_BANK` (`kind == 3`) whole-bank and partial-bank member validation. Expects `r8d=kind`, `r9d=bid`, `r10d=when`, `r11d=group`, `arr` in `[rsp+tmp+48]`, `off` in `[rsp+tmp+56]`.
   (def- emit-classify-bank-group ((b enc/X64Buf) (p sc/Program) (stride i64) (cslot i64)
                                   (l-ok i64) (l-bad i64)) -> enc/X64Buf
     (if (fx= (len (sc/program-banks p)) 0)

@@ -5,9 +5,7 @@
   (export exif-tiff-slice-ok exif-ifd-hdr-ok exif-ifd-entries-ok
           d4-dst-w d4-dst-h d4-map-x d4-map-y d4-inv)
 
-  ;; ---------------------------------------------------------------------------
   ;; EXIF TIFF IFD0 slice and two-stage offset/entry bounds predicates
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff [off, off+len) lies within [0, buf-len] and has at least 8 bytes for the TIFF header.
   (def exif-tiff-slice-ok ((buf-len i64) (off i64) (len i64)) -> bool
@@ -35,9 +33,7 @@
          (fx<= count 256)
          (fx<= (fx+ (fx+ ifd0-off 6) (fx* 12 count)) eff-len)))
 
-  ;; ---------------------------------------------------------------------------
   ;; D4 dihedral group geometry for EXIF orientations 1..8
-  ;; ---------------------------------------------------------------------------
 
   ;; Output width after applying EXIF orientation o in 1..8 to a w x h image.
   (def d4-dst-w ((w i64) (h i64) (o i64)) -> i64

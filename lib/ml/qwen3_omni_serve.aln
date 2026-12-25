@@ -38,9 +38,7 @@
           omni-generate! omni-generate-tap! omni-teacher-force! omni-bench-decode!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Join command tokens.
   (def- j ((xs (list any))) -> str (oe/omni-j xs))
@@ -88,9 +86,7 @@
   (def- w4-bytes ((n i64) (k i64)) -> i64
     (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 4 (fx* n (fx/ k 128)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Synthetic checkpoint (HF Qwen3-Omni names) for unit & parity tests
-  ;; ---------------------------------------------------------------------------
 
   ;; Prepend each expert triplet without copying any earlier layers or experts.
   ;; @opt-hot
@@ -137,9 +133,7 @@
             (cons 'ok (at r 1))
             (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model (BF16 encoders + W4A16 48-layer 128-expert MoE Thinker)
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-layer device handles of the MoE decoder (qkv-s = o-s = 0: BF16 attention weights in qkv-p / o-p).
   (struct OmniLayer
@@ -248,8 +242,7 @@
       (make-omnimodel c enc emb fnorm lmh layers hs (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)
                       (fx+ (car bs) (fx+ (oe/omnienc-audio-bytes enc) (oe/omnienc-vit-bytes enc))) (cdr bs) bf-attn)))
 
-  ;; Loads a Qwen3-Omni checkpoint (single file or .index.json): (ok . OmniModel). attn-mode 'bf16 keeps the
-  ;; q/k/v/o projections in BF16 (accuracy mode); 'w4 quantizes them like the experts (smallest footprint).
+  ;; Loads a Qwen3-Omni checkpoint (single file or .index.json): (ok . OmniModel). attn-mode 'bf16 keeps the q/k/v/o projections in BF16 (accuracy mode); 'w4 quantizes them like the experts (smallest footprint).
   (def omni-load! ((sess rt/RtSession) (c oe/OmniConfig) (path str) (attn-mode sym)) -> (pair sym any) (!io !net !try)
     (let ((o (if (s/ends-with path ".index.json") (st/st-open-index! sess path) (st/st-open! sess path))))
       (if (eq (car o) 'err)
@@ -279,9 +272,7 @@
   (def omni-model-free! ((sess rt/RtSession) (m OmniModel)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (omnimodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tokenizer: Qwen2 BPE encode (ml.qwen3_tts_serve) + byte-level decode
-  ;; ---------------------------------------------------------------------------
 
   ;; BPE encoder plus id -> byte-level symbol table and symbol -> byte map.
   (struct OmniTok (enc any) (inv (map i64 str)) (u2b (map str i64)))
@@ -339,9 +330,7 @@
                                         (list (oe/omniconfig-audio-end c))) nil)
             (omni-encode tok question) (list 151645) (omni-encode tok "\n") (list 151644) (omni-encode tok "assistant\n")))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3D MRoPE index for joint audio + image + text sequences (HF get_rope_index, no video)
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends image grid positions (row-major lh x lw) at base b to reversed t/h/w lists.
   (def- grid-pos ((r i64) (cc i64) (lh i64) (lw i64) (b i64) (acc (list any))) -> (list any)
@@ -374,9 +363,7 @@
   (def omni-rope-index ((c oe/OmniConfig) (ids (list i64)) (lh i64) (lw i64)) -> (list any)
     (if (null ids) (list nil nil nil 0) (rope-walk c ids (length ids) 0 0 lh lw nil nil nil nil nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine (static decode batch, paged BF16 KV, MRoPE deltas, CUDA Graph)
-  ;; ---------------------------------------------------------------------------
 
   ;; Decode-time engine state; buffer addresses stay fixed for CUDA Graph replays.
   (struct OmniEngine
@@ -417,8 +404,7 @@
       (w4-gemm! sess e x wp wsc out m n k)
       (progn (l3/l3-call! sess (j (list "LT_GEMM" "none" x wp out m n k 0 1 0 0))) t)))
 
-  ;; Decode batches at or above this size read each active expert once (tensor-core grouped OMNI_MOE_* path);
-  ;; smaller batches use the per-(token, expert) direct W4 GEMV kernels.
+  ;; Decode batches at or above this size read each active expert once (tensor-core grouped OMNI_MOE_* path); smaller batches use the per-(token, expert) direct W4 GEMV kernels.
   (def omni-grouped-min-batch () -> i64 8)
 
   ;; Emits one decode layer (fused QK-Norm + RoPE + KV write, PagedAttention, 128-expert top-8 W4 MoE).
@@ -583,9 +569,7 @@
         (progn (l3/l3-call! sess (j (list "XFORM_ZERO" (omniengine-err e) 1)))
                (error (cat "qwen3_omni: decode step fault (err=" (str v) ")"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Joint audio + image + text prefill
-  ;; ---------------------------------------------------------------------------
 
   ;; Multimodal inputs of one prompt: audio embeddings, visual embeddings + DeepStack, merged grid.
   (struct OmniMM (audio i64) (n-audio i64) (vis i64) (ds (list i64)) (lh i64) (lw i64))
@@ -631,8 +615,7 @@
         (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn sl d eps))))
       t))
 
-  ;; Emits all prefill layers with DeepStack injection on layers 0..len(ds)-1; tap = (layer . slot) copies the
-  ;; residual stream after decoder layer `layer` (HF hidden_states[layer + 1]) into slot when slot > 0.
+  ;; Emits all prefill layers with DeepStack injection on layers 0..len(ds)-1; tap = (layer . slot) copies the residual stream after decoder layer `layer` (HF hidden_states[layer + 1]) into slot when slot > 0.
   (def- prefill-layers! ((sess rt/RtSession) (e OmniEngine) (ls (list OmniLayer)) (kcs (list i64)) (vcs (list i64))
                          (bufs (list i64)) (mb (list i64)) (ds (list i64)) (img-idx i64) (n-img i64) (sl i64)
                          (tap (pair i64 i64)))
@@ -711,9 +694,7 @@
                                                                 (if (fx> (cdr tap) 0) (list (cdr tap)) nil))))))
         (list ftok (nth 3 ri) (if keep-logits logits 0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Generation, teacher forcing and decode benchmarking
-  ;; ---------------------------------------------------------------------------
 
   ;; Flattens per-sequence block lists into a row-major [B, mbps] table.
   (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
@@ -739,9 +720,7 @@
     (let ((r (xa-try (lambda () (gen-body sess e prompt mm max-new (cons -1 0))))))
       (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
 
-  ;; Greedy generation that also returns the prefill hidden states after decoder layer `layer` (HF
-  ;; hidden_states[layer + 1], the Talker's multimodal input): (ok . (ids ttft-ns decode-ns tap-slot)); the caller
-  ;; frees tap-slot ([S, D] bf16).
+  ;; Greedy generation that also returns the prefill hidden states after decoder layer `layer` (HF hidden_states[layer + 1], the Talker's multimodal input): (ok . (ids ttft-ns decode-ns tap-slot)); the caller frees tap-slot ([S, D] bf16).
   (def omni-generate-tap! ((sess rt/RtSession) (e OmniEngine) (prompt (list i64)) (mm OmniMM) (max-new i64) (layer i64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (if (or (fx< layer 0) (fx>= layer (oe/omniconfig-t-layers (omnimodel-cfg (omniengine-model e)))) (null prompt))
@@ -772,8 +751,7 @@
         (check-err! sess e)
         (if (or (fx= tk 151645) (fx= tk 151643)) (reverse (cons tk acc)) (gen-steps sess e (fx- rem 1) (cons tk acc))))))
 
-  ;; Teacher-forced logits: prefill + decode over targets[0..n-2]; saves "p0".."p<n-1>" f32 to out-path
-  ;; (p0 is [V]; p1.. hold all B decode rows [B * V], slot 0 first).
+  ;; Teacher-forced logits: prefill + decode over targets[0..n-2]; saves "p0".."p<n-1>" f32 to out-path (p0 is [V]; p1.. hold all B decode rows [B * V], slot 0 first).
   (def omni-teacher-force! ((sess rt/RtSession) (e OmniEngine) (prompt (list i64)) (mm OmniMM) (targets (list i64))
                             (out-path str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((b (st/st-save-begin! sess out-path)))

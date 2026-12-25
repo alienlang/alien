@@ -40,9 +40,7 @@
                  (h90/reg-list acc-pfx 0 8) ", " (h90/reg-list a-pfx a-base 4) ", "
                  desc-b ", " (str scale-d) ", 1, 1, " (str trans-b))))
 
-  ;; ===========================================================================
   ;; Kernel 1: k_vlm_sm90_fa3_d128_3s (3-stage 98,368 B causal LLM FA3)
-  ;; ===========================================================================
   (def- emit-d128-3s-prod () -> (list str)
     (pu/cat-lines
       (list (pu/il (cat "setmaxnreg.dec.sync.aligned.u32 40"
@@ -335,9 +333,7 @@
             (emit-softmax-common nil)
             (emit-d128-3s-pv-epilogue))))
 
-  ;; ===========================================================================
   ;; Shared 2-Box Dh=80 (SWIZZLE_128B 64-col + SWIZZLE_32B 16-col) Q-load, QK, PV, Epilogue
-  ;; ===========================================================================
   (def- emit-d80-qload ((lbl-pfx str)) -> (list str)
     (pu/cat-lines
       (list (pu/il (cat "ld.param.u64 %rd_ptr, [Q]|mul.lo.u32 %r_t0, %r_head, 80|add.u32 %r_t0, %r_t0, %r_gcol"
@@ -411,9 +407,7 @@
                         "|@%p_hi2 mul.f32 %ft0, %fo1_6, %finv1|@%p_hi2 mul.f32 %ft1, %fo1_7, %finv1|@%p_hi2 cvt.rn.bf16x2.f32 %r_pk, %ft1, %ft0|@%p_hi2 st.global.u32 [%rd_p1+144], %r_pk"
                         "|bra " lbl-ex)))))
 
-  ;; ===========================================================================
   ;; Kernel 2: k_vlm_sm90_fa3_d80_full (3-stage 61,504 B 2-box full-image ViT/SigLIP FA3)
-  ;; ===========================================================================
   (def- emit-fa3-d80-full () -> (list str)
     (pu/cat-lines
       (list (entry-hdr-req "k_vlm_sm90_fa3_d80_full"
@@ -509,9 +503,7 @@
                         "|add.u32 %r_t0, %r_sm, 61480|mbarrier.inval.shared::cta.b64 [%r_t0]"
                         "|L_D80F_EX:|ret|}")))))
 
-  ;; ===========================================================================
   ;; Kernel 3: k_vlm_sm90_fa3_d80_win (1-WG 128-thread, 20,544 B, >=2 CTAs/SM, 1 KV tile <=64)
-  ;; ===========================================================================
   (def- emit-fa3-d80-win () -> (list str)
     (pu/cat-lines
       (list (entry-hdr-req "k_vlm_sm90_fa3_d80_win"
@@ -580,9 +572,7 @@
                         "|mbarrier.inval.shared::cta.b64 [%r_fb]"
                         "|L_D80W_EX:|ret|}")))))
 
-  ;; ===========================================================================
   ;; Kernel 4: k_vlm_sm90_decode_swiglu_fp8 (3-tier alignment-safe W8A16 Gate+Up SwiGLU)
-  ;; ===========================================================================
   (def- emit-fp8-dual-fma ((xp str) (wg0 str) (wg1 str) (wu0 str) (wu1 str) (ag str) (au str)) -> (list str)
     (pu/cat-lines
       (list (pu/il (cat "mov.b32 {%hwg0,%hwg1}, " wg0 "|mov.b32 {%hwg2,%hwg3}, " wg1

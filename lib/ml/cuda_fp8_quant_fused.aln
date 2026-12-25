@@ -66,8 +66,7 @@
 
   ;; Configs, Validation, Geometry, and Naming
 
-  ;; FP8 quantization/dequantization config: src-dt ('bf16/'f16/'f32), fp8-dt ('e4m3/'e5m2),
-  ;; matrix shape [m, k] (pass m=1, k=N for 1D tensors), and amax floor eps > 0 (default 1e-12).
+  ;; FP8 quantization/dequantization config: src-dt ('bf16/'f16/'f32), fp8-dt ('e4m3/'e5m2), matrix shape [m, k] (pass m=1, k=N for 1D tensors), and amax floor eps > 0 (default 1e-12).
   (struct Fp8QuantCfg (src-dt sym) (fp8-dt sym) (m i64) (k i64) (eps f64))
 
   ;; One PTX kernel spec: entry symbol, PTX source text, and threads per CTA.
@@ -229,8 +228,7 @@
     (list (cat "  setp.ltu.f32 %p1, " freg ", 0f0da24260; or.pred %p0, %p0, %p1;")
           (cat "  setp.geu.f32 %p1, " freg ", 0f7f800000; or.pred %p0, %p0, %p1;")))
 
-  ;; Unpack 1 packed bf16x2/f16x2 .b32 register into 2 f32 registers (flo, fhi).
-  ;; Uses scratch %r50/%r51 and %h0/%h1.
+  ;; Unpack 1 packed bf16x2/f16x2 .b32 register into 2 f32 registers (flo, fhi). Uses scratch %r50/%r51 and %h0/%h1.
   (def- unpack-half2 ((dt sym) (flo str) (fhi str) (src str)) -> (list str)
     (if (eq dt 'bf16)
       (list (cat "  shl.b32 %r50, " src ", 16; mov.b32 " flo ", %r50;")
@@ -246,8 +244,7 @@
              (cat "  cvt.u32.u16 %r50, %h0; shl.b32 %r50, %r50, 16; mov.b32 " dst ", %r50;")))
       (t (list (cat "  ld.global.nc.b16 %h0, [" addr "];\n  cvt.f32.f16 " dst ", %h0;")))))
 
-  ;; Convert 1 f32 register `fsrc` -> u32 low byte `dst` (0..255) on sm_80 (IEEE-754 RNE satfinite).
-  ;; Uses scratch %r50..%r54, %f38, %p14..%p16.
+  ;; Convert 1 f32 register `fsrc` -> u32 low byte `dst` (0..255) on sm_80 (IEEE-754 RNE satfinite). Uses scratch %r50..%r54, %f38, %p14..%p16.
   (def- sw-f32-to-fp8 ((fmt sym) (dst str) (fsrc str)) -> (list str)
     (let* ((is4 (eq fmt 'e4m3))
            (max-bits (if is4 "0x43e00000" "0x47600000"))
@@ -461,8 +458,7 @@
   ;; Default sm_80 PTX for per-tensor FP8 quantization.
   (def fp8-quant-tensor-ptx ((sdt sym) (fdt sym)) -> str (fp8-quant-tensor-ptx-for "sm_80" sdt fdt))
 
-  ;; Kernel 4: Fused Single-CTA-Per-Row Dynamic Rowwise FP8 Quantization
-  ;;   1 CTA = 1 row m in [0, M); computes row amax -> inv_scale[m] + q_out[m, 0..K)
+  ;; Kernel 4: Fused Single-CTA-Per-Row Dynamic Rowwise FP8 Quantization 1 CTA = 1 row m in [0, M); computes row amax -> inv_scale[m] + q_out[m, 0..K)
 
   (def- quant-rowwise-entry ((arch str) (sdt sym) (fdt sym)) -> (list str)
     (let* ((vw (if (eq sdt 'f32) 4 8)) (vsh (if (eq sdt 'f32) 2 3))

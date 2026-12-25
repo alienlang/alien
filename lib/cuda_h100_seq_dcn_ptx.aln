@@ -26,9 +26,7 @@
           h100-dcn-bwd-prep-nodx0-name h100-dcn-bwd-prep-nodx0-ptx
           h100-dcn-wgmma-kernels h100-dcn-wgmma-plan-compile-params-only!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared PTX helpers
-  ;; ---------------------------------------------------------------------------
 
   (def- rev-push ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) acc (rev-push (cdr xs) (cons (car xs) acc))))
@@ -82,15 +80,12 @@
     (if (fx<= cnt 0) (cat "{" (string-join (reverse acc) ",") "}")
       (acc-list pfx (fx+ base 1) (fx- cnt 1) (cons (lr pfx base) acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Parameterized Pure SW128 & WGMMA Pipeline Protocol Verifiers
-  ;; ---------------------------------------------------------------------------
 
   (def- sw128-panel-off ((r i64) (c i64)) -> i64
     (fx+ (fx* r 128) (fx* (fxxor c (fxand r 7)) 16)))
 
-  ;; O(1) bijection verifier for one 64x64 SW128 panel (512 16B slots strictly inside [0, 8192));
-  ;; since panel p translates by +p*8192, all n-panels in [0, n-panels) are pairwise disjoint.
+  ;; O(1) bijection verifier for one 64x64 SW128 panel (512 16B slots strictly inside [0, 8192)); since panel p translates by +p*8192, all n-panels in [0, n-panels) are pairwise disjoint.
   (def- verify-one-panel-bijection ((r i64) (c i64) (seen (map i64 bool)) (cnt i64)) -> bool
     (cond
       ((fx>= r 64) (fx= cnt 512))
@@ -127,9 +122,7 @@
                  (fx= (sw128-panel-off (fx* kk 16) 0) desc-byte-off))))
         (if ok (verify-desc-fetches layout-kind step-bytes (fx+ kk 1)) nil))))
 
-  ;; Verifies SW128 geometry, overflow-free panel capacity, 14-bit WGMMA descriptor addressability
-  ;; (n_stages * stage_bytes + 1024 B alignment headroom <= 262144 B = 2^18), O(1) bijection,
-  ;; bank-conflict freedom, and descriptor fetch steps.
+  ;; Verifies SW128 geometry, overflow-free panel capacity, 14-bit WGMMA descriptor addressability (n_stages * stage_bytes + 1024 B alignment headroom <= 262144 B = 2^18), O(1) bijection, bank-conflict freedom, and descriptor fetch steps.
   (def sw128-verify-layout ((rows i64) (k-cols i64) (n-panels i64) (stage-bytes i64)
                             (n-stages i64) (layout-kind sym)) -> bool
     (let* ((panel-ok (and (fx> rows 0) (fx> k-cols 0) (fx> n-panels 0) (fx<= n-panels 31)
@@ -166,9 +159,7 @@
            (fx>= wait-depth 0) (fx< wait-depth n-stages) (fx> k-tiles 0)
            (or (fx< k-tiles 3) (fx> n-stages (fx+ 2 j-max))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. alien_h100_colsum_1k_{bf16,f16} (128-bit streaming + strict release/acquire ticket)
-  ;; ---------------------------------------------------------------------------
 
   (def h100-colsum-name ((dt sym)) -> str (cat "alien_h100_colsum_1k_" (dt-tag dt)))
   (def h100-colsum-block () -> (list i64) '(256 1 1))
@@ -185,8 +176,7 @@
   (def h100-colsum-1k-part-elems ((rows i64) (cols i64)) -> i64
     (fx+ (fx* (h100-colsum-gy rows) cols) (ceil-div cols 128)))
 
-  ;; Single-kernel 128-col/CTA (256B/half-warp, 2 rows/warp) 4x-overlapped streaming colsum + 256T v4.f32 parallel L_FOLD!
-  ;; Emits declarations, 719 traps (including 64-bit gy*rps>=rows coverage), and overflow-free row bounds for colsum.
+  ;; Single-kernel 128-col/CTA (256B/half-warp, 2 rows/warp) 4x-overlapped streaming colsum + 256T v4.f32 parallel L_FOLD! Emits declarations, 719 traps (including 64-bit gy*rps>=rows coverage), and overflow-free row bounds for colsum.
   (def- colsum-prologue-body () -> (list str)
     '("  .shared .align 16 .b32 s_red[1024];"
       "  .shared .align 4 .b32 s_last;"
@@ -364,10 +354,7 @@
           '("}"))
         "\n")))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. alien_h100_bar_silu_{bf16,f16}
-  ;;    (2x-overlapped ld.global.cs.L2::256B.v4.u32 + st.global.cs.v4.u32 with pre-unpacked bias!)
-  ;; ---------------------------------------------------------------------------
+  ;; 3. alien_h100_bar_silu_{bf16,f16} (2x-overlapped ld.global.cs.L2::256B.v4.u32 + st.global.cs.v4.u32 with pre-unpacked bias!)
 
   (def- gcd-i64 ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-i64 b (fxmod a b))))
   (def h100-bar-silu-name ((dt sym)) -> str (cat "alien_h100_bar_silu_" (dt-tag dt)))
@@ -524,16 +511,13 @@
           '("}"))
         "\n")))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. alien_h100_dcn_f32_fused_fwd_nk (strict-IEEE 128x64x8, 128T, 8x8 tile/thread = 4.0 FMA/load)
-  ;; ---------------------------------------------------------------------------
 
   (def h100-dcn-f32-fwd-name () -> str "alien_h100_dcn_f32_fused_fwd_nk")
   (def h100-dcn-f32-fwd-block () -> i64 128)
   (def h100-dcn-f32-fwd-grid-x ((m i64) (n i64)) -> i64 (fx* (ceil-div m 128) (ceil-div n 64)))
 
-  ;; 2-stage static SMEM: sA[2][8][132] (8448 B) + sB[2][8][68] (4352 B) = 12800 B (<= 48 KiB!).
-  ;; Stage stride = 6400 B (sA stage = 4224 B, sB stage = 2176 B; row stride A = 528 B, row stride B = 272 B).
+  ;; 2-stage static SMEM: sA[2][8][132] (8448 B) + sB[2][8][68] (4352 B) = 12800 B (<= 48 KiB!). Stage stride = 6400 B (sA stage = 4224 B, sB stage = 2176 B; row stride A = 528 B, row stride B = 272 B).
   (def- f32-ld-ab88 ((ab-base i64) (a-off i64) (b-off i64)) -> (list str)
     (let ((fb (lambda ((k i64)) (lr "fr" (fx+ ab-base k)))))
       (list
@@ -728,9 +712,7 @@
           '("}"))
         "\n")))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5 & 6. Hopper sm_90a 4-Stage SW128 WGMMA DCN-V2 Forward & Fused Bwd-dX-Prep
-  ;; ---------------------------------------------------------------------------
 
   ;; 4 stages x 32 KiB (16 KiB A + 16 KiB B) = 128 KiB + 2 KiB alignment/bias = 133120 B.
   (def h100-dcn-wgmma-smem () -> i64 133120)
@@ -1078,8 +1060,7 @@
             "add.u64 %rd20, %rd20, %rd28" "add.u64 %rd21, %rd21, %rd28" "add.u64 %rd22, %rd22, %rd28"))
         nil)))
 
-  ;; Emits 4-stage overlapped 2-WG (256T) BM=128 BN=128 BK=64 dual-m64n64k16 (trans_b=1 MN-major) fused bwd_dx_prep.
-  ;; Computes: dx = dy @ W, g_prev = dx + res, dy_prev = g_prev * x0, db_prev += sum_m(dy_prev) (CTA-reduced).
+  ;; Emits 4-stage overlapped 2-WG (256T) BM=128 BN=128 BK=64 dual-m64n64k16 (trans_b=1 MN-major) fused bwd_dx_prep. Computes: dx = dy @ W, g_prev = dx + res, dy_prev = g_prev * x0, db_prev += sum_m(dy_prev) (CTA-reduced).
   (def h100-dcn-wgmma-bwd-dx-prep-ptx ((dt sym) (write-gprev bool)) -> str
     (let* ((nm (h100-dcn-wgmma-bwd-dx-prep-name dt write-gprev))
            (dty (if (eq dt 'bf16) "bf16" "f16"))
@@ -1288,8 +1269,7 @@
           '("}"))
         "\n")))
 
-  ;; Emits 1-launch 4-matrix 1-WG (128T) BM=64 BN=64 4-stage single-barrier SW128 Hopper WGMMA
-  ;; m64n64k16 (trans_a=1, trans_b=1) for all 4 dW matrices (dW.0..3 = dy.l^T @ x.l): zero split-K, zero atomics.
+  ;; Emits 1-launch 4-matrix 1-WG (128T) BM=64 BN=64 4-stage single-barrier SW128 Hopper WGMMA m64n64k16 (trans_a=1, trans_b=1) for all 4 dW matrices (dW.0..3 = dy.l^T @ x.l): zero split-K, zero atomics.
   (def h100-dcn-wgmma-dw4-ptx ((dt sym)) -> str
     (let* ((nm (h100-dcn-wgmma-dw4-name dt))
            (dty (if (eq dt 'bf16) "bf16" "f16"))
@@ -1441,9 +1421,7 @@
           '("}"))
         "\n")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Hopper WGMMA DCN-V2 KSpec list & params-only plan compiler (100% Pure-Alien WGMMA, 10 launches!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns Hopper WGMMA DCN-V2 kernel specs for inference or params-only training.
   (def h100-dcn-wgmma-kernels ((c dcn/DcnTcDynCfg)) -> (list dcn/DcnTcDynKSpec)

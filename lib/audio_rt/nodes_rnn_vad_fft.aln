@@ -203,8 +203,7 @@
                     (ir/SStore v4 re-rn i3 (ir/XFBin (ir/FSub) v4 (ir/XVar "m2r") (ir/XVar "n2m")))
                     (ir/SStore v4 im-rn i3 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m2m") (ir/XVar "n2r"))))))))))))
 
-  ;; Unpack 240-point complex spectrum (`re-rn`, `im-rn`) into 480-float PFFFT ordered real spectrum `out-rn`.
-  ;; Sets `out[1] = 0.0` when `zero-nyq` is true, or `Re(Z[0]) - Im(Z[0])` (Nyquist) otherwise.
+  ;; Unpack 240-point complex spectrum (`re-rn`, `im-rn`) into 480-float PFFFT ordered real spectrum `out-rn`. Sets `out[1] = 0.0` when `zero-nyq` is true, or `Re(Z[0]) - Im(Z[0])` (Nyquist) otherwise.
   (def- emit-real-unpack ((fused bool) (unp-rn str) (re-rn str) (im-rn str) (out-rn str) (zero-nyq bool))
       -> (list ir/Stmt)
     (let* ((f32 (ir/TF32))
@@ -242,8 +241,7 @@
             (ir/SStore f32 out-rn mk2 (ir/XFBin (ir/FSub) f32 (ir/XVar "er") (ir/XVar "tr")))
             (ir/SStore f32 out-rn (ir/IAdd mk2 (ir/IConst 1)) (ir/XFBin (ir/FSub) f32 (ir/XVar "tm") (ir/XVar "em"))))))))
 
-  ;; Emit complete 480-point real forward FFT: reads `in-rn[0..479]`, uses 240-float scratch `re-rn`/`im-rn`,
-  ;; and writes PFFFT-ordered real spectrum to `out-rn[0..479]`.
+  ;; Emit complete 480-point real forward FFT: reads `in-rn[0..479]`, uses 240-float scratch `re-rn`/`im-rn`, and writes PFFFT-ordered real spectrum to `out-rn[0..479]`.
   (def emit-rfft480 ((fused bool) (pfx str) (in-rn str) (re-rn str) (im-rn str) (out-rn str) (zero-nyq bool))
       -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
@@ -392,8 +390,7 @@
                                                          (ir/XVar "cv0"))
                                          (fc/kf32 0.0))))))))
 
-  ;; Emit unpack loop for one radix-`r` stage (`q` butterflies, base angle step `step960` in units of `2*pi/960`)
-  ;; writing into `tw-rn` starting at `off`.
+  ;; Emit unpack loop for one radix-`r` stage (`q` butterflies, base angle step `step960` in units of `2*pi/960`) writing into `tw-rn` starting at `off`.
   (def- emit-unpack-tw960-stage ((qcos-rn str) (tw-rn str) (off i64) (r i64) (q i64) (step960 i64)) -> ir/Stmt
     (let* ((i32 (ir/TI32)) (k (lambda ((n i64)) (ir/XInt i32 n)))
            (k-1 (fx- r 1)))
@@ -531,8 +528,7 @@
             (ir/SStore f32 out-re mk (ir/XFBin (ir/FSub) f32 (ir/XVar "er") (ir/XVar "tr")))
             (ir/SStore f32 out-im mk (ir/XFBin (ir/FSub) f32 (ir/XVar "tm") (ir/XVar "em"))))))))
 
-  ;; Emit complete `1/960`-scaled 960-pt real forward FFT: reads `in-rn[0..959]`, uses 480-float scratch
-  ;; `re-rn`/`im-rn`, and writes `481` unique complex bins to `out-re[0..480]`/`out-im[0..480]`.
+  ;; Emit complete `1/960`-scaled 960-pt real forward FFT: reads `in-rn[0..959]`, uses 480-float scratch `re-rn`/`im-rn`, and writes `481` unique complex bins to `out-re[0..480]`/`out-im[0..480]`.
   (def emit-rfft960 ((fused bool) (pfx str) (in-rn str) (re-rn str) (im-rn str) (out-re str) (out-im str))
       -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
@@ -554,8 +550,7 @@
               (emit-cfft480 fused re-rn im-rn tw-rn))
             (emit-real-unpack960 fused unp-rn re-rn im-rn out-re out-im))))))
 
-  ;; Inverse real pre-butterfly: packs `481` bins `in-re`/`in-im` into `2 * conj(Z[0..479])` in `zre-rn`/`zim-rn`
-  ;; so running forward `emit-cfft480` + `(re, -im)` unpack yields exact `960x`-matched inverse real samples.
+  ;; Inverse real pre-butterfly: packs `481` bins `in-re`/`in-im` into `2 * conj(Z[0..479])` in `zre-rn`/`zim-rn` so running forward `emit-cfft480` + `(re, -im)` unpack yields exact `960x`-matched inverse real samples.
   (def- emit-real-pack960 ((fused bool) (unp-rn str) (in-re str) (in-im str) (zre-rn str) (zim-rn str))
       -> (list ir/Stmt)
     (let* ((f32 (ir/TF32))
@@ -592,8 +587,7 @@
             (ir/SStore f32 zre-rn mk (ir/XFBin (ir/FSub) f32 (ir/XVar "sr") (ir/XVar "pr")))
             (ir/SStore f32 zim-rn mk (ir/XFBin (ir/FSub) f32 (ir/XVar "sm") (ir/XVar "pm"))))))))
 
-  ;; Emit complete `960x`-matched inverse real FFT: reads `481` complex bins `in-re`/`in-im`, uses 480-float
-  ;; scratch `zre-rn`/`zim-rn`/`re-rn`/`im-rn`, and writes `960` time-domain samples to `out-rn[0..959]`.
+  ;; Emit complete `960x`-matched inverse real FFT: reads `481` complex bins `in-re`/`in-im`, uses 480-float scratch `zre-rn`/`zim-rn`/`re-rn`/`im-rn`, and writes `960` time-domain samples to `out-rn[0..959]`.
   (def emit-irfft960 ((fused bool) (pfx str) (in-re str) (in-im str)
                       (zre-rn str) (zim-rn str) (re-rn str) (im-rn str) (out-rn str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
@@ -621,8 +615,7 @@
                     (ir/SStore f32 out-rn (ir/IAdd i2 (ir/IConst 1))
                                (ir/XFUn (ir/FNeg) f32 (ir/XLoad f32 im-rn (ir/IVar "i")))))))))))))
 
-  ;; Standalone certified 960-pt real forward FFT test Program (`1 in -> 2 out` `[re, im]` over 481+479 slots,
-  ;; 960-frame `SKBlock`). Outputs `X_re[0..480]` on ch 0 and `X_im[0..480]` on ch 1 (0 for indices `481..959`).
+  ;; Standalone certified 960-pt real forward FFT test Program (`1 in -> 2 out` `[re, im]` over 481+479 slots, 960-frame `SKBlock`). Outputs `X_re[0..480]` on ch 0 and `X_im[0..480]` on ch 1 (0 for indices `481..959`).
   (def fft960-test-program ((fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (kname (cat "adsp_rfft960" (if fused "_f" "_u")))

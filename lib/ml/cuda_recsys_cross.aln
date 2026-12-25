@@ -51,8 +51,7 @@
           rc-bfm-fwd-plan-compile-for! rc-bfm-train-plan-compile-for!
           rc-bfm-fwd-plan-compile! rc-bfm-train-plan-compile!
           rc-plan-run! rc-plan-free! rc-all-kernels-for)
-  ;; Low-Rank DCN-V2 config: dtype ('f32/'bf16/'f16), gate ('none/'sigmoid/'silu),
-  ;; batch size B, feature width D, low rank R, and layer count L >= 1.
+  ;; Low-Rank DCN-V2 config: dtype ('f32/'bf16/'f16), gate ('none/'sigmoid/'silu), batch size B, feature width D, low rank R, and layer count L >= 1.
   (struct RcDcnLrCfg
     (dt sym) (gate sym) (b-size i64) (d-dim i64) (rank i64) (layers i64))
   ;; Dense Bilinear-FM config: dtype ('f32/'bf16/'f16), batch B, input dim D, factor rank R.
@@ -76,8 +75,7 @@
            (fx< (fx* a b) 4294967296)
            (or (fx= a 0) (fx= b 0)
                (and (fx< a 4294967296) (fx< b 4294967296) (fx<= a (fx/ 4294967295 b)))))))
-  ;; Default split-row count S in [1, 128] targeting >= 128 CTAs for SM saturation.
-  ;; Backward plans use bwd-plan-splits (S = 216 when aligned B >= 2048 and D <= 4096).
+  ;; Default split-row count S in [1, 128] targeting >= 128 CTAs for SM saturation. Backward plans use bwd-plan-splits (S = 216 when aligned B >= 2048 and D <= 4096).
   (def rc-num-splits ((b i64)) -> i64
     (cond
       ((fx<= b 32) 1)
@@ -282,8 +280,7 @@
   (def rc-cross-bwd-grid ((b i64) (d i64)) -> (list i64)
     (list (mr/ceil-div d 256) (rc-num-splits b) 1))
 
-  ;; Fast split-row count for DCN backward plans: 216 (2x108 A100 SMs, zero wave tail)
-  ;; when aligned B >= 2048, D <= 4096, dvec <= 256; falls back to rc-num-splits otherwise.
+  ;; Fast split-row count for DCN backward plans: 216 (2x108 A100 SMs, zero wave tail) when aligned B >= 2048, D <= 4096, dvec <= 256; falls back to rc-num-splits otherwise.
   (def- bwd-plan-splits ((dt sym) (b i64) (d i64)) -> i64
     (let* ((vw (mr/dt-vec-w dt))
            (aligned (fx= (fxmod d vw) 0))
@@ -296,8 +293,7 @@
            (cols (if (fx= (fxmod d vw) 0) (fx/ d vw) d)))
       (list (mr/ceil-div cols 256) sp 1)))
 
-  ;; Emits cross-bwd math on explicit registers (uses %f40..45):
-  ;; Inputs: dy, x0, z, b, g -> Outputs: dz, dx0, dg; accumulates acc_db += dz.
+  ;; Emits cross-bwd math on explicit registers (uses %f40..45): Inputs: dy, x0, z, b, g -> Outputs: dz, dx0, dg; accumulates acc_db += dz.
   (def- cross-bwd-lane ((gate sym) (dy str) (x0 str) (z str) (b str) (g str)
                         (dz str) (dx0 str) (dg str) (accdb str)) -> (list str)
     (cond
@@ -320,8 +316,7 @@
           (lb-skp (cat "L_CB" tag "_SKIP_LD"))
           (lb-nd  (cat "L_CB" tag "_ND")) (lb-na (cat "L_CB" tag "_NA")))
       (if (eq dt 'f32)
-        ;; %f16..19=b, %f20..23=acc_db; load dy(%f0..3), x0(%f4..7), z(%f8..11), g(%f12..15)
-        ;; compute dz(%f24..27), dx0(%f28..31), dg(%f32..35)
+        ;; %f16..19=b, %f20..23=acc_db; load dy(%f0..3), x0(%f4..7), z(%f8..11), g(%f12..15) compute dz(%f24..27), dx0(%f28..31), dg(%f32..35)
         (mr/cat-lines
           (list
             (mr/addr "%rd32" "%rd1" "%r7" 16)
@@ -351,8 +346,7 @@
             (u/il (cat "ld.global.v4.f32 {%f36, %f37, %f38, %f39}, [%rd32]|add.rn.f32 %f28, %f28, %f36|add.rn.f32 %f29, %f29, %f37|add.rn.f32 %f30, %f30, %f38|add.rn.f32 %f31, %f31, %f39|" lb-nac ":"))
             (mr/addr "%rd33" dx0-rd "%r7" 16)
             (list (mr/ins "st.global.v4.f32 [%rd33], {%f28, %f29, %f30, %f31}"))))
-        ;; 16-bit: %r10..13=b (8 halves), %f20..27=acc_db (8 f32s!)
-        ;; load dy(%r14..17), x0(%r18..21), z(%r22..25), g(%r26..29); out dz(%r30..33), dx0(%r34..37), dg(%r38..41)
+        ;; 16-bit: %r10..13=b (8 halves), %f20..27=acc_db (8 f32s!) load dy(%r14..17), x0(%r18..21), z(%r22..25), g(%r26..29); out dz(%r30..33), dx0(%r34..37), dg(%r38..41)
         (mr/cat-lines
           (list
             (mr/addr "%rd32" "%rd1" "%r7" 16)
@@ -406,8 +400,7 @@
         (if (fx= i 0)
           (list "  ld.shared.f32 %f0, [%r49];" (cat "  add.rn.f32 " rf ", " rf ", %f0;"))
           (u/il (cat "add.u32 %r49, %r49, 4|ld.shared.f32 %f0, [%r49]|add.rn.f32 " rf ", " rf ", %f0")))))))
-  ;; Multi-row 256-thread fast path for cross-bwd when grid.x == 1 and d_vec <= 128.
-  ;; Packs n_rows = floor(256 / d_vec) contiguous rows per CTA step and reduces acc_db in SMEM.
+  ;; Multi-row 256-thread fast path for cross-bwd when grid.x == 1 and d_vec <= 128. Packs n_rows = floor(256 / d_vec) contiguous rows per CTA step and reduces acc_db in SMEM.
   (def- cross-bwd-mr-path ((dt sym) (gate sym) (dz-rd str) (dx0-rd str) (dbp-rd str)) -> (list str)
     (let ((is-f32 (eq dt 'f32))
           (nw (if (eq dt 'f32) 4 8))
@@ -578,8 +571,7 @@
             (if (eq dt 'f32)
               (list (mr/ins (cat "st.global.v4.f32 [%rd33], {" (string-join fregs ", ") "}")))
               (list (mr/ins (cat "st.global.v4.b32 [%rd33], {" (string-join rregs ", ") "}"))))))
-  ;; Generates 1D vectorized (128-bit) + scalar fallback kernel body for elementwise ops.
-  ;; op-f32-1: (fn (i) -> lines) operates on %f{i} / %f{8+i} / %f{16+i} -> %f{24+i} [, %f{32+i}]
+  ;; Generates 1D vectorized (128-bit) + scalar fallback kernel body for elementwise ops. op-f32-1: (fn (i) -> lines) operates on %f{i} / %f{8+i} / %f{16+i} -> %f{24+i} [, %f{32+i}]
   (def- mk-ptr-params ((pfx str) (i i64) (n i64)) -> (list any)
     (if (fx>= i n) nil (cons (cons 'ptr (cat pfx (str i))) (mk-ptr-params pfx (fx+ i 1) n))))
   (def- mk-1d-needs ((i i64) (n i64)) -> (list any)
@@ -712,8 +704,7 @@
         (mr/pe-emit p (string-join (list "LT_GEMM" "none" a b "none" (str m) (str n) (str k) tas tbs) " "))
         (mr/pe-emit p (string-join (list "GEMM" a b (str m) (str n) (str k) tas tbs) " ")))))
 
-  ;; Emits cuBLASLt LT_GEMM_ACC (beta = 1 residual add: out = A @ B + C) when aligned, else GEMM + rc_add2.
-  ;; Returns (cons new-mpe out-reg).
+  ;; Emits cuBLASLt LT_GEMM_ACC (beta = 1 residual add: out = A @ B + C) when aligned, else GEMM + rc_add2. Returns (cons new-mpe out-reg).
   (def- pe-gemm-acc ((p mr/Mpe) (kids (map str i64)) (dt sym) (a str) (b str) (c str)
                      (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> (pair mr/Mpe i64)
     (let ((tas (if ta "1" "0")) (tbs (if tb "1" "0")))

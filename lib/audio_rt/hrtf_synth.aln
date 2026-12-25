@@ -163,8 +163,7 @@
              (nz2 (f64- (f64* b2 x) (f64* a2 y))))
         (apply-biquad-loop src (f64-vec-set dst i y) (fx+ i 1) n b0 b1 b2 a1 a2 nz1 nz2))))
 
-  ;; Synthesize one ear HRIR given incidence angle `theta` (`0` = ipsilateral, `pi` = contralateral),
-  ;; elevation `el-deg`, distance gain `dist-gain`, sample rate `sr`, and length `n-taps`.
+  ;; Synthesize one ear HRIR given incidence angle `theta` (`0` = ipsilateral, `pi` = contralateral), elevation `el-deg`, distance gain `dist-gain`, sample rate `sr`, and length `n-taps`.
   (def- synth-one-ear ((theta f64) (el-deg f64) (dist-gain f64) (sr f64) (n-taps i64)) -> f64-vec
     (let* ((head-r 0.0875)
            (c-snd 343.0)
@@ -197,8 +196,7 @@
            (h2 (apply-peak-eq h1 f-notch 4.0 (f64* -8.0 el-fade) sr)))
       (apply-peak-eq h2 f-res 3.0 (f64* 3.0 el-fade) sr)))
 
-  ;; License-clean procedural spherical-head HRIR synthesizer (`az = +90 deg` left ear leads, `-90 deg` right
-  ;; ear leads, `el in [-45, +90]`, `dist >= 0.25 m`, `sr in {44100, 48000}`, `n-taps in 64..4096`).
+  ;; License-clean procedural spherical-head HRIR synthesizer (`az = +90 deg` left ear leads, `-90 deg` right ear leads, `el in [-45, +90]`, `dist >= 0.25 m`, `sr in {44100, 48000}`, `n-taps in 64..4096`).
   (def synth-hrir ((az-deg f64) (el-deg f64) (dist-m f64) (sr i64) (n-taps i64))
       -> (res/Result (pair f64-vec f64-vec) str)
     (cond
@@ -236,8 +234,7 @@
           (let ((ax (fabs x)))
             (scan-taps v (fx+ i 1) n (if (f64> ax max-a) ax max-a) (f64+ l1 ax)))))))
 
-  ;; Inner windowed-sinc accumulation for one impulse-response output sample at `src-pos`.
-  ;; `gain` is `ratio * cutoff = min(1.0, src_sr / dst_sr)` so unit impulses preserve unity DC gain (`sum(h) == 1`).
+  ;; Inner windowed-sinc accumulation for one impulse-response output sample at `src-pos`. `gain` is `ratio * cutoff = min(1.0, src_sr / dst_sr)` so unit impulses preserve unity DC gain (`sum(h) == 1`).
   (def- resamp-dot ((src f64-vec) (n-src i64) (k i64) (k-end i64) (src-pos f64)
                     (cutoff f64) (gain f64) (acc f64)) -> f64
     (if (fx> k k-end)
@@ -283,8 +280,7 @@
       (let ((v (if (fx< i n-src) (f64-vec-ref src i) 0.0)))
         (fit-len-loop src (f64-vec-set dst i v) (fx+ i 1) n-src target-len))))
 
-  ;; Validate, resample, truncate/pad to `n-parts * 128`, and enforce `max |h| <= 16.0` & `L1(h) <= 64.0`
-  ;; on the final kernel-rate taps (section 4.1).
+  ;; Validate, resample, truncate/pad to `n-parts * 128`, and enforce `max |h| <= 16.0` & `L1(h) <= 64.0` on the final kernel-rate taps (section 4.1).
   (def validate-prepare-hrir ((hrir-l f64-vec) (hrir-r f64-vec) (src-sr i64) (dst-sr i64) (n-parts i64))
       -> (res/Result PreparedHrir str)
     (let ((nl (f64-vec-len hrir-l))
@@ -353,8 +349,7 @@
                                (copy-bins129 (fft/complexvec-re cv) dre off 0)
                                (copy-bins129 (fft/complexvec-im cv) dim off 0))))))))))
 
-  ;; Append one transposed `[j in 0..32][p in 0..P-1][lane in 0..3]` spectral array (`132 * P` floats) onto
-  ;; reversed accumulator `acc`, rejecting any non-finite binary32 bin.
+  ;; Append one transposed `[j in 0..32][p in 0..P-1][lane in 0..3]` spectral array (`132 * P` floats) onto reversed accumulator `acc`, rejecting any non-finite binary32 bin.
   (def- append-transposed ((src f64-vec) (n-parts i64) (is-im bool)
                            (j i64) (p i64) (lane i64) (acc (list f64))) -> (res/Result (list f64) str)
     (cond
@@ -440,8 +435,7 @@
              (az (if (f64> raw 180.0) (f64- raw 360.0) raw)))
         (ring-dirs (fx+ i 1) n step-deg el-deg (cons (make-HrirDir az el-deg 1.0) acc)))))
 
-  ;; Default 24-direction horizontal HRTF ring (15-degree azimuth spacing: idx 0 = 0 deg, idx 6 = +90 deg left,
-  ;; idx 12 = 180 deg back, idx 18 = -90 deg right).
+  ;; Default 24-direction horizontal HRTF ring (15-degree azimuth spacing: idx 0 = 0 deg, idx 6 = +90 deg left, idx 12 = 180 deg back, idx 18 = -90 deg right).
   (def default-hrtf-dirs-24 () -> (list HrirDir)
     (ring-dirs 0 24 15.0 0.0 nil))
 

@@ -128,8 +128,7 @@
     (xf-call! sess "XFORM_RMSNORM_BWD"
               (append (toks (list dy x w inv dres dx dx2 dw)) (list (str m) (str d) (_cu/bool-s accum-dw)))))
 
-  ;; Online softmax of x*scale over rows of [r, c] with optional causal mask (query = row % sq)
-  ;; and GPU-resident valid length (*kv-len + kv-add) when kv-len is non-nil.
+  ;; Online softmax of x*scale over rows of [r, c] with optional causal mask (query = row % sq) and GPU-resident valid length (*kv-len + kv-add) when kv-len is non-nil.
   (def xf-softmax-fwd! ((sess rt/RtSession) (x any) (y any) (r i64) (c i64) (scale f64)
                         (causal bool) (sq i64) (kv-len any) (kv-add i64)) -> (pair sym any) (!io !net !try)
     (xf-call! sess "XFORM_SOFTMAX_FWD"
@@ -141,8 +140,7 @@
     -> (pair sym any) (!io !net !try)
     (xf-call! sess "XFORM_SOFTMAX_BWD" (append (toks (list y dy dx)) (strs (list r c scale)))))
 
-  ;; One-kernel cross-entropy: loss[0] = mean NLL over non-ignored rows; dlogits (may alias logits,
-  ;; nil = forward only) = grad-scale * (softmax - onehot) / n_valid.
+  ;; One-kernel cross-entropy: loss[0] = mean NLL over non-ignored rows; dlogits (may alias logits, nil = forward only) = grad-scale * (softmax - onehot) / n_valid.
   (def xf-xent-fwd-bwd! ((sess rt/RtSession) (logits any) (targets any) (loss any) (dlogits any)
                          (n i64) (v i64) (ignore-index i64) (grad-scale f64)) -> (pair sym any) (!io !net !try)
     (xf-call! sess "XFORM_XENT_FWD_BWD"
@@ -189,8 +187,7 @@
             (strs (list b s-len h dh n-rot in-layout in-ld out-layout out-ld))
             (list (xf-tok pos) (str pos-off))))
 
-  ;; NeoX RoPE fused with head-layout permutes for up to 3 groups (ins/outs are 3-element lists,
-  ;; nil = unused group); groups < n-rot rotate. Layout 0 = BSHD (token stride ld), 1 = BHSD.
+  ;; NeoX RoPE fused with head-layout permutes for up to 3 groups (ins/outs are 3-element lists, nil = unused group); groups < n-rot rotate. Layout 0 = BSHD (token stride ld), 1 = BHSD.
   (def xf-rope-fwd! ((sess rt/RtSession) (ins (list any)) (outs (list any)) (cos any) (sin any)
                      (b i64) (s-len i64) (h i64) (dh i64) (n-rot i64)
                      (in-layout i64) (in-ld i64) (out-layout i64) (out-ld i64)
@@ -210,8 +207,7 @@
       (xf-call! sess "XFORM_ROPE_BWD"
                 (rope-args ins outs cos sin b s-len h dh n-rot in-layout in-ld out-layout out-ld pos pos-off))))
 
-  ;; Appends s-len tokens of k/v (from fused qkv rows, + optional bias, RoPE when rope is t) into
-  ;; [b, hkv, max-seq, dh] caches at the GPU-resident position *pos, and writes rotated q.
+  ;; Appends s-len tokens of k/v (from fused qkv rows, + optional bias, RoPE when rope is t) into [b, hkv, max-seq, dh] caches at the GPU-resident position *pos, and writes rotated q.
   (def xf-kv-append! ((sess rt/RtSession) (qkv any) (bias any) (q-out any) (kcache any) (vcache any)
                       (cos any) (sin any) (pos any) (b i64) (s-len i64) (h i64) (hkv i64) (dh i64)
                       (max-seq i64) (ld i64) (rope bool)) -> (pair sym any) (!io !net !try)
@@ -226,15 +222,13 @@
     (xf-call! sess "XFORM_DECODE_ATTN"
               (append (toks (list q kcache vcache out pos)) (strs (list b s-len h hkv dh max-seq scale)))))
 
-  ;; Fused flash-style training attention (head_dim 32): o (token-major [b, s, h*dh]) = causal
-  ;; softmax(scale * q k^T) v for BHSD q/k/v; saves f32 log-sum-exp rows lse [b*h*s] for the backward.
+  ;; Fused flash-style training attention (head_dim 32): o (token-major [b, s, h*dh]) = causal softmax(scale * q k^T) v for BHSD q/k/v; saves f32 log-sum-exp rows lse [b*h*s] for the backward.
   (def xf-attn-fwd! ((sess rt/RtSession) (q any) (k any) (v any) (o any) (lse any)
                      (b i64) (h i64) (s-len i64) (dh i64) (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
     (xf-call! sess "XFORM_ATTN_FWD"
               (append (toks (list q k v o lse)) (strs (list b h s-len dh scale)) (list (_cu/bool-s causal)))))
 
-  ;; Fused attention backward: dq/dk/dv (BHSD) from do (token-major), the forward's o and lse,
-  ;; using dsum (f32 [b*h*s]) as workspace for rowsum(do * o).
+  ;; Fused attention backward: dq/dk/dv (BHSD) from do (token-major), the forward's o and lse, using dsum (f32 [b*h*s]) as workspace for rowsum(do * o).
   (def xf-attn-bwd! ((sess rt/RtSession) (q any) (k any) (v any) (o any) (do any) (lse any) (dsum any)
                      (dq any) (dk any) (dv any) (b i64) (h i64) (s-len i64) (dh i64) (scale f64) (causal bool))
     -> (pair sym any) (!io !net !try)
@@ -253,8 +247,7 @@
     (xf-call! sess "XFORM_EMBED_BWD"
               (append (toks (list dout ids dtable)) (strs (list n d s-len ids-ld)) (list (_cu/bool-s accum)))))
 
-  ;; xf-embed-fwd! with explicit table / pos-table row counts v and p (needed when the tables live
-  ;; inside a larger slot, so out-of-range ids and positions yield NaN instead of reading neighbours).
+  ;; xf-embed-fwd! with explicit table / pos-table row counts v and p (needed when the tables live inside a larger slot, so out-of-range ids and positions yield NaN instead of reading neighbours).
   (def xf-embed-fwd-v! ((sess rt/RtSession) (table any) (ids any) (pos-table any) (out any)
                         (n i64) (d i64) (s-len i64) (ids-ld i64) (pos any) (v i64) (p i64))
     -> (pair sym any) (!io !net !try)
@@ -284,8 +277,7 @@
   (def xf-grad-sumsq! ((sess rt/RtSession) (grad any) (n i64) (state any)) -> (pair sym any) (!io !net !try)
     (xf-call! sess "XFORM_GRAD_SUMSQ" (list (xf-tok grad) (str n) (xf-tok state))))
 
-  ;; Graph-safe AdamW over n f32 params with clip_grad_norm (max-norm <= 0 disables) and an
-  ;; optional bf16 shadow copy of the updated parameters.
+  ;; Graph-safe AdamW over n f32 params with clip_grad_norm (max-norm <= 0 disables) and an optional bf16 shadow copy of the updated parameters.
   (def xf-adamw! ((sess rt/RtSession) (param any) (grad any) (m any) (v any) (shadow any) (n i64)
                   (state any) (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64) (max-norm f64))
     -> (pair sym any) (!io !net !try)

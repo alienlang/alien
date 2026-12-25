@@ -30,9 +30,7 @@
           wh-x! wh-call! wh-alloc! wh-free-all!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; Whisper encoder-decoder architecture hyper-parameters.
   (struct WhConfig
@@ -91,9 +89,7 @@
                 (cons 'err "wh-parse-config-json: invalid Whisper config fields")
                 (cons 'ok (make-whconfig el dl d nh (fx/ d nh) ffn nm ms mt v (align16 v) 0.00001)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RPC Transport Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Positive per-RPC request id from the monotonic clock.
   (def- next-id () -> i64 !io
@@ -165,9 +161,7 @@
          (if (null v) defv v)))
       (t (kv-find-int (cdr toks) prefix defv))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Model Representation & Checkpoint Loading (Native FP16)
-  ;; ---------------------------------------------------------------------------
 
   ;; One Whisper Transformer encoder layer (fused QKV weight/bias, O, FFN, LayerNorms).
   (struct WhEncLayer
@@ -414,9 +408,7 @@
   (def wh-model-free! ((sess rt/RtSession) (m WhModel)) -> bool (!io !net !try)
     (wh-free-all! sess (whmodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine Construction, Encoder & Decoder Execution (CUDA-Graph-Captured)
-  ;; ---------------------------------------------------------------------------
 
   ;; Static per-batch Whisper execution state, caches, and captured CUDA graphs.
   (struct WhEngine
@@ -498,8 +490,7 @@
         (wh-call! sess (_iu/join-any (list "WHISPER_SPLIT_KV_BHSD" big (car cks) (car cvs) b s h hd)))
         (emit-cross-kv! sess e (cdr dlys) (cdr cks) (cdr cvs)))))
 
-  ;; Emits the full audio encoder (Conv1 + Conv2 + PosEmb + 32 layers + Final LN + 32 cross-KV).
-  ;; Reuses enc-big for col1/col2/qkv/ffn/ckv to minimize peak VRAM.
+  ;; Emits the full audio encoder (Conv1 + Conv2 + PosEmb + 32 layers + Final LN + 32 cross-KV). Reuses enc-big for col1/col2/qkv/ffn/ckv to minimize peak VRAM.
   (def- emit-encode-ops! ((sess rt/RtSession) (e WhEngine)) -> bool (!io !net !try)
     (let* ((m (whengine-model e)) (c (whmodel-cfg m))
            (b (whengine-batch e)) (nm (whconfig-n-mels c)) (s (whconfig-max-src c))
@@ -696,9 +687,7 @@
     (if (fx> (whengine-dec-gid e) 0) (cg/cg-free! sess (whengine-dec-gid e)) nil)
     (wh-free-all! sess (whengine-handles e)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Audio Frontend, Encode, Decode, Transcription & Benchmarking
-  ;; ---------------------------------------------------------------------------
 
   ;; Extracts exact 128-bin Whisper Log-Mel spectrogram for clip idx from wav-path into eng.mel[idx].
   (def- wav-clip-to-mel! ((sess rt/RtSession) (e WhEngine) (wav-path str) (idx i64)) -> bool (!io !net !try)
@@ -845,9 +834,7 @@
            (tot-ms (f64/ (f64 (fx- t2 t0)) 1000000.0)))
       (list enc-ms dec-ms tot-ms)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure-Alien Whisper GPT-2 Byte-Level BPE Decoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Loaded Whisper vocabulary maps for pure-Alien token-id -> UTF-8 text decoding.
   (struct WhTokenizer
@@ -900,8 +887,7 @@
                   (sp (mark-special (map-keys am) am (make-map))))
              (cons 'ok (make-whtokenizer i2t sp (build-gpt2-u2b))))))))
 
-  ;; Decodes one UTF-8 character starting at byte offset i within length n, returning (codepoint . next-i).
-  ;; Malformed or truncated sequences return (-1 . i+1) so the caller emits the raw byte safely without OOB access.
+  ;; Decodes one UTF-8 character starting at byte offset i within length n, returning (codepoint . next-i). Malformed or truncated sequences return (-1 . i+1) so the caller emits the raw byte safely without OOB access.
   (def- utf8-next ((s str) (i i64) (n i64)) -> (pair i64 i64)
     (let ((b0 (byte s i)))
       (cond

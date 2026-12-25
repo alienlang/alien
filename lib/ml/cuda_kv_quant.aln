@@ -56,9 +56,7 @@
   (def- any-null ((xs (list any))) -> bool
     (cond ((null xs) nil) ((null (car xs)) t) (t (any-null (cdr xs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure VRAM footprint helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates positive KV-pool dimensions and checks that exact byte/element count fits in 61-bit i64.
   (def- checked-i64 ((who str) (v int)) -> i64
@@ -85,9 +83,7 @@
       (error "kvq-bf16-pool-bytes: dimensions must be non-negative")
       (checked-i64 "kvq-bf16-pool-bytes" (* 4 (* num-blocks (* h-kv (* block-size d)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Quantized KV pool allocation / release helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocate a 4-handle quantized KV pool (k-cache v-cache k-scales v-scales) on device.
   (def kvq-alloc-pool! ((sess rt/RtSession) (num-blocks i64) (h-kv i64) (block-size i64) (d i64) (scale-dt str))
@@ -137,9 +133,7 @@
           ((eq (car r3) 'err) r3)
           (t (cons 'ok ""))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused quantized paged KV write RPCs (CUDA-Graph-capturable after warmup)
-  ;; ---------------------------------------------------------------------------
 
   ;; Quantize K_new/V_new [T, H_kv, D] (bf16/f32) to INT8 + f16/f32 scales directly into paged pools.
   (def kvq-write-int8! ((sess rt/RtSession) (k-new i64) (v-new i64)
@@ -159,9 +153,7 @@
                                   (_cu/strs (list k-new v-new k-cache v-cache k-scales v-scales
                                               slot-mapping h-kv d block-size))) " ")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused quantized PagedAttention decode RPCs (CUDA-Graph-capturable)
-  ;; ---------------------------------------------------------------------------
 
   ;; INT8 PagedAttention decode with automatic split-KV planning and full causal context.
   (def kvq-decode-int8! ((sess rt/RtSession) (out i64) (q i64)

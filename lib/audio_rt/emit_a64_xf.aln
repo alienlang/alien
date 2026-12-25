@@ -29,8 +29,7 @@
     (fx+ (es/slab-off "emit_a64_xf" p (sc/program-sched p))
          (fx* (fx+ (rt/bank-sched-base p) (fx* 4 (sc/bankspec-id bk))) 4)))
 
-  ;; Copy `nbytes` (multiple of 2) inside slab from `[x19 + src-off]` to `[x19 + dst-off]`.
-  ;; Uses 2-byte steps for odd-count EI16 regions. Clobbers `x10..x13`, `x16`.
+  ;; Copy `nbytes` (multiple of 2) inside slab from `[x19 + src-off]` to `[x19 + dst-off]`. Uses 2-byte steps for odd-count EI16 regions. Clobbers `x10..x13`, `x16`.
   (def- copy-slab-const ((b buf/A64Buf) (src-off i64) (dst-off i64) (nbytes i64)) -> buf/A64Buf
     (if (fx<= nbytes 0) b
       (let* ((step (if (fx= (fxand nbytes 3) 0) 4 2))
@@ -45,9 +44,7 @@
                    (buf/buf-emit (buf/buf-emit b6 (enc/enc-ldrsh-reg 13 10 12)) (enc/enc-strh-reg 13 11 12)))))
         (buf/buf-cbnz b7 1 12 lt))))
 
-  ;; Emit inline crossfade starter for bank `bk` from `src-off` (`stage` or `pending`).
-  ;; Uses stack slots `[sp + tmp-off .. tmp-off + 15]` to preserve warm-up loop counters across `emit-step-body`!
-  ;; Returns `(pair updated-buf updated-pool)`.
+  ;; Emit inline crossfade starter for bank `bk` from `src-off` (`stage` or `pending`). Uses stack slots `[sp + tmp-off .. tmp-off + 15]` to preserve warm-up loop counters across `emit-step-body`! Returns `(pair updated-buf updated-pool)`.
   (def- emit-start-xf ((b buf/A64Buf) (p sc/Program) (bk sc/BankSpec) (src-off i64)
                        (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                        (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
@@ -92,8 +89,7 @@
            (b4 (buf/b-str-mem b3 0 (enc/REG-ZR) 19 (fx+ boff 8) 16)))
       (cons b4 (cdr wr))))
 
-  ;; Emit bank-group apply dispatch cases (`w0 = bid`, `w1 = head_idx`, `w2 = n_mem`, `x19 = slab`).
-  ;; Returns `(pair updated-buf updated-pool)`.
+  ;; Emit bank-group apply dispatch cases (`w0 = bid`, `w1 = head_idx`, `w2 = n_mem`, `x19 = slab`). Returns `(pair updated-buf updated-pool)`.
   (def- emit-bank-grp-cases ((b buf/A64Buf) (p sc/Program) (bs (list sc/BankSpec))
                              (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                              (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
@@ -226,8 +222,7 @@
                      (buf/b-str-fp-sp bd 4 0 oa 16)))))
         (emit-blend-chans b2 out-base a-slot b-slot (fx+ c 1) nout final-p))))
 
-  ;; Emit the per-frame crossfade history recording + optional target instance B + blend for step `si` owning bank `bk`.
-  ;; Runs immediately AFTER instance A's step body wrote its outputs to `a-slot .. a-slot + nout - 1`.
+  ;; Emit the per-frame crossfade history recording + optional target instance B + blend for step `si` owning bank `bk`. Runs immediately AFTER instance A's step body wrote its outputs to `a-slot .. a-slot + nout - 1`.
   (def emit-xf-frame-tail ((b buf/A64Buf) (p sc/Program) (bk sc/BankSpec) (st ir/Step) (ws (list sc/Wire))
                            (a-slot i64) (b-slot i64) (eval-base i64) (loc-base i64) (out-base i64)
                            (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))

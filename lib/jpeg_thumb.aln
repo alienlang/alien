@@ -109,8 +109,7 @@
            (n3 (if (fx> n2 (len bw)) (len bw) n2)))
       (build-scaled-geom-loop w h n3 hs vs bw max-h max-v scale 0 (i64-vec-make 20 1))))
 
-  ;; Populates per-component scaled (stride4, cw, ch, h-up, v-up) entries in g (g is pre-filled with 1s).
-  ;; At scale=8 (min_DCT_scaled_size=1), libjpeg-turbo disables fancy upsampling (uses box upsampling: negative -10 for 2x).
+  ;; Populates per-component scaled (stride4, cw, ch, h-up, v-up) entries in g (g is pre-filled with 1s). At scale=8 (min_DCT_scaled_size=1), libjpeg-turbo disables fancy upsampling (uses box upsampling: negative -10 for 2x).
   (def- build-scaled-geom-loop ((w i64) (h i64) (nf i64) (hs i64-vec) (vs i64-vec) (bw i64-vec)
                                 (max-h i64) (max-v i64) (scale i64) (i i64) (g !i64-vec)) -> i64-vec
     (if (fx>= i nf)
@@ -138,9 +137,7 @@
         (build-scaled-geom-loop w h nf hs vs bw max-h max-v scale (fx+ i 1)
                                 (i64-vec-set g4 (fx+ b 4) vu-code)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact IJG jidctred.c 1x1, 2x2, and 4x4 integer IDCT kernels
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes 1x1 scaled IDCT sample (divisor 8) for block (bx, by) into packed 4-px-per-i32 dst.
   (def idct-1x1-i32! ((dc-dequant i64) (dst !i32-vec) (bx i64) (by i64) (stride4 i64)) -> !i32-vec
@@ -249,9 +246,7 @@
   (def idct-4x4-i32! ((st !i64-vec) (dst !i32-vec) (bx i64) (by i64) (stride4 i64)) -> !i32-vec
     (let (((s1 !i64-vec) (idct-4x4-pass1-loop! st 0))) (idct-4x4-pass2! s1 dst bx by stride4)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared dequant/IDCT dispatch (cscale in {1, 2, 4, 8}) & progressive scaled plane
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds 64-entry packed qzz table mapping zigzag k to (qt[k] << 8) | (16 + zz-to-nat(k)).
   (def make-qzz-loop ((qt i64-vec) (k i64) (v !i64-vec)) -> i64-vec
@@ -332,9 +327,7 @@
         (prog-scaled-loop coef (make-qzz-loop qt 0 (i64-vec-make 64 0)) bw bh s4 cscale 0 0 (i64-vec-make 208 0)
                           (i32-vec-make (fx+ (fx* s4 (fx* bh (fx/ 8 cscale))) 4) 0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Baseline scaled single-scan entropy decoder (gray, 4:4:4, 4:2:0, 4:2:2, 4:4:0, 4:1:1)
-  ;; ---------------------------------------------------------------------------
 
   ;; Sign-extends an sz-bit unsigned JPEG Huffman extra-bits value v.
   (def- jext ((v i64) (sz i64)) -> i64
@@ -366,8 +359,7 @@
              (refill-bits data end (fx+ pos 1) (fxor (fxshl bb 8) b) (fx+ bc 8) nil)
              (refill-bits data end (fx+ pos 1) bb bc t))))))
 
-  ;; Cold-path bit reader: sz==0 decodes one Huffman symbol (-1=EOF, -2=invalid); sz>0 reads sz xbits (65536=EOF).
-  ;; Returns (val, pmb=(pos<<15)|((mk+1)<<6)|bc, bb).
+  ;; Cold-path bit reader: sz==0 decodes one Huffman symbol (-1=EOF, -2=invalid); sz>0 reads sz xbits (65536=EOF). Returns (val, pmb=(pos<<15)|((mk+1)<<6)|bc, bb).
   (def- read-huff-or-xbits ((data str) (send i64) (tab i64-vec) (sz i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64)
     (let ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1))))
           (need (if (fx= sz 0) 16 sz)))
@@ -547,8 +539,7 @@
       (t (let ((q (i64-vec-ref (vec-ref qts (i64-vec-ref cqt i)) k)))
            (if (and (fx>= q 1) (fx<= q 16384)) (qts-s15-ok? qts cqt i (fx+ k 1)) nil)))))
 
-  ;; Pure leaf 6-param zero-spill 12-bit AC skipper (sk[0..4095]=skip2 for rem<=-17, sk[4096..8191]=skip1 for rem>-17).
-  ;; plim = (lim6 << 30) | pos (pos <= lim6 < 2^30, so plim+4/+6 never carries). Returns rem=0 done, 1 overflow, <0 slow.
+  ;; Pure leaf 6-param zero-spill 12-bit AC skipper (sk[0..4095]=skip2 for rem<=-17, sk[4096..8191]=skip1 for rem>-17). plim = (lim6 << 30) | pos (pos <= lim6 < 2^30, so plim+4/+6 never carries). Returns rem=0 done, 1 overflow, <0 slow.
   (def- skip-ac-hot ((data str) (sk i32-vec) (plim i64) (bb i64) (bc i64) (rem i64))
     -> (values i64 i64 i64 i64)
     (cond
@@ -595,8 +586,7 @@
              ((b3 !i32-vec) (i32-vec-set (i32-vec-set b2 105 err) 110 k)))
         (i32-vec-set b3 113 (if (fx= k 1) 0 1)))))
 
-  ;; Pure 6-param zero-TLS-spill branchless 12-bit scaled AC decoder into i32-vec blk[0..64] (blk[64]=inactive trash sink).
-  ;; tab32[0..4095]=12b ac-fast (>0 fused, -12..-1 EOB, 0 slow, <-12 unfused); tab32[4096..4159]=qzz32; pk=(pos<<7)|k.
+  ;; Pure 6-param zero-TLS-spill branchless 12-bit scaled AC decoder into i32-vec blk[0..64] (blk[64]=inactive trash sink). tab32[0..4095]=12b ac-fast (>0 fused, -12..-1 EOB, 0 slow, <-12 unfused); tab32[4096..4159]=qzz32; pk=(pos<<7)|k.
   (def- dec-ac32-hot! ((data str) (tab32 i32-vec) (pk i64) (bb i64) (bc i64) (blk !i32-vec)) -> !i32-vec
     (let ((k (fxand pk 127)))
       (cond
@@ -922,8 +912,7 @@
     (let (((s1 !i64-vec) (decode-blk-scaled! data dc-t ac-t qz (fxor (fxshl ci 1) (if (fx= cscale 8) 0 1)) st)))
       (if (and (not (fx= cscale 8)) (fx= (i64-vec-ref s1 5) 0)) (scaled-pass1! s1 cscale) s1)))
 
-  ;; Unified 1-comp (mode=0) or 3-comp 4:4:4(1)/4:2:0(2)/4:2:2(3)/4:4:0(4)/4:1:1(5) baseline scaled MCU loop.
-  ;; g = mode | (y_sc<<3) | (c_sc<<7) | (mcols<<11) | (mrows<<27) | (dri<<43); s4p = s4_0 | (s4_1<<20) | (s4_2<<40).
+  ;; Unified 1-comp (mode=0) or 3-comp 4:4:4(1)/4:2:0(2)/4:2:2(3)/4:4:0(4)/4:1:1(5) baseline scaled MCU loop. g = mode | (y_sc<<3) | (c_sc<<7) | (mcols<<11) | (mrows<<27) | (dri<<43); s4p = s4_0 | (s4_1<<20) | (s4_2<<40).
   (def- base-3comp-loop ((data str) (g i64) (s4p i64) (tabs (vec i64-vec))
                          (mx i64) (my i64) (bi i64) (rst-left i64)
                          (st !i64-vec) (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec)) -> (res/Result ScaledScanOut str)
@@ -1238,8 +1227,7 @@
                    (u8-vec-png-unfilter-row 9 3 dst (fx* (fx- y0 1) (fx* sw 3)) prev-seam 0 cps 0 sw))))
            (if (fx<= rend 0) d0 (flush-sub-rows! 2 sw sh pw ms my y0 0 rend cur-s prev-seam cps d0)))))))
 
-  ;; Unified self-tail 1-MCU-row streaming scaled decoder for 4:2:2(0), 4:1:1(1), 4:4:0(2) across 1/8, 1/4, 1/2.
-  ;; st[16]=g0=(sw<<40)|(sh<<20)|pw; st[17]=g1=(kind<<56)|(mc<<40)|(mrows<<24)|(ms<<21)|(eff_s<<17)|dri; mymx=(my<<16)|mx.
+  ;; Unified self-tail 1-MCU-row streaming scaled decoder for 4:2:2(0), 4:1:1(1), 4:4:0(2) across 1/8, 1/4, 1/2. st[16]=g0=(sw<<40)|(sh<<20)|pw; st[17]=g1=(kind<<56)|(mc<<40)|(mrows<<24)|(ms<<21)|(eff_s<<17)|dri; mymx=(my<<16)|mx.
   (def- sub-stream! ((data str) (t32s (vec i32-vec)) (t64s (vec i64-vec)) (mymx i64) (brst i64)
                      (st !i64-vec) (blk !i32-vec) (cur-s !u8-vec) (prev-seam !u8-vec)
                      (dst !u8-vec)) -> (res/Result (pair u8-vec i64) str)
@@ -1462,8 +1450,7 @@
       ((jpg/jpegsoflayout-prog lay) (decode-prog-scaled data lay eff-s lim rw0 lenient))
       (t (decode-base-scaled data lay eff-s lim rw0 lenient))))
 
-  ;; Exact IJG reduced decoding with explicit work budget; returns (Image . remaining work).
-  ;; At 1/8, discarded progressive AC is validated for framing/restarts, not Huffman symbols.
+  ;; Exact IJG reduced decoding with explicit work budget; returns (Image . remaining work). At 1/8, discarded progressive AC is validated for framing/restarts, not Huffman symbols.
   (def jpeg-decode-scaled-work ((data str) (scale i64) (lim img/ImageLimits)
                                 (max-work i64)) -> (res/Result (pair img/Image i64) str)
     (cond

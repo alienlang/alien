@@ -32,9 +32,7 @@
           serve-pool-pad-dense-f32 serve-pool-pad-offsets-i32
           serve-pool-pad-offsets-i64 serve-pool-pad-indices-i64 serve-pool-slice-out-f32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Data Structures
-  ;; ---------------------------------------------------------------------------
 
   ;; Routing decision mapping live batch actual-b onto bucket-cap with exact pad count and slice [0, actual-b).
   (struct BucketRoute
@@ -58,8 +56,7 @@
     (handle i64)
     (pool ServePool))
 
-  ;; Latency distribution summary over recorded serving requests in microseconds.
-  ;; serial-qps reports serial per-stream throughput (1e6 / mean-us).
+  ;; Latency distribution summary over recorded serving requests in microseconds. serial-qps reports serial per-stream throughput (1e6 / mean-us).
   (struct ServePoolLatencyStats
     (count i64)
     (p50-us f64)
@@ -83,9 +80,7 @@
     (lat-back (list f64))
     (lat-count i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bucket Validation & Routing
-  ;; ---------------------------------------------------------------------------
 
   ;; Standard power-of-two serving bucket ladder covering B = 1..4096.
   (def serve-pool-default-buckets () -> (list i64)
@@ -136,9 +131,7 @@
              (cons 'err (cat "serve-pool-select-bucket: batch size " (str b) " exceeds max bucket"))
              (cons 'ok (make-bucketroute cap b (fx- cap b) 0 b))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pool Construction & Queries
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes an empty rollback-safe LRU ServePool after validating buckets and capacity.
   (def serve-pool-init ((buckets (list i64)) (max-entries i64)) -> (pair sym any)
@@ -210,12 +203,9 @@
   (def- peek-lru-tail ((es (list ServePoolEntry))) -> ServePoolEntry
     (if (null (cdr es)) (car es) (peek-lru-tail (cdr es))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Rollback-Safe LRU Lookup, Eviction Preview, Post-Compile Admit & Teardown
-  ;; ---------------------------------------------------------------------------
 
-  ;; Routes live batch b and checks the LRU cache without ever pre-evicting on miss.
-  ;; On hit, promotes the entry to MRU and records hit + padded rows; on miss, increments misses only.
+  ;; Routes live batch b and checks the LRU cache without ever pre-evicting on miss. On hit, promotes the entry to MRU and records hit + padded rows; on miss, increments misses only.
   (def serve-pool-lookup ((pool ServePool) (b i64)) -> (pair sym any)
     (let ((rr (serve-pool-select-bucket (servepool-buckets pool) b)))
       (if (eq (car rr) 'err)
@@ -255,8 +245,7 @@
        (cons 'ok nil))
       (t (cons 'ok (peek-lru-tail (servepool-entries pool))))))
 
-  ;; Admits a newly compiled plan handle after compilation succeeds, returning (ok . (victim-handle-or-nil . new-pool)).
-  ;; Callers only invoke this after PLAN_CREATE succeeds, so compile failures never evict cached plans.
+  ;; Admits a newly compiled plan handle after compilation succeeds, returning (ok . (victim-handle-or-nil . new-pool)). Callers only invoke this after PLAN_CREATE succeeds, so compile failures never evict cached plans.
   (def serve-pool-plan-admit ((pool ServePool) (bucket i64) (handle i64) (pad-rows i64)) -> (pair sym any)
     (let ((owner-b (find-handle-bucket (servepool-entries pool) handle)))
       (cond
@@ -328,9 +317,7 @@
                                   (servepool-padded-rows-total pool))))
       (cons hs empty)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounded Latency Ring & Percentile Statistics (p50 / p95 / p99 / mean / serial_qps)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when x is finite (neither NaN nor +/-Inf).
   (def- f64-finite-p ((x f64)) -> bool
@@ -340,8 +327,7 @@
   (def serve-pool-latency-sample-count ((pool ServePool)) -> i64
     (servepool-lat-count pool))
 
-  ;; Records one non-negative finite serving latency sample in microseconds into the bounded FIFO ring.
-  ;; Evicts the oldest sample in amortized O(1) once serve-pool-max-latency-samples is reached.
+  ;; Records one non-negative finite serving latency sample in microseconds into the bounded FIFO ring. Evicts the oldest sample in amortized O(1) once serve-pool-max-latency-samples is reached.
   (def serve-pool-record-latency ((pool ServePool) (lat-us f64)) -> (pair sym any)
     (if (or (not (f64-finite-p lat-us)) (f64< lat-us 0.0))
       (cons 'err "serve-pool-record-latency: latency must be finite and >= 0")
@@ -468,8 +454,7 @@
       ((f64< b c) c)
       (t b)))
 
-  ;; Self-tail-recursive 3-way Introselect partitioning [lo, hi] so v[0..k-1] <= v[k] <= v[k+1..hi].
-  ;; Uses i < 0 to start a new partition step and i >= 0 to advance the Dutch National Flag scan.
+  ;; Self-tail-recursive 3-way Introselect partitioning [lo, hi] so v[0..k-1] <= v[k] <= v[k+1..hi]. Uses i < 0 to start a new partition step and i >= 0 to advance the Dutch National Flag scan.
   (def- introselect-f64! ((v !f64-vec) (lo i64) (hi i64) (k i64) (depth i64)
                           (piv f64) (lt i64) (i i64) (gt i64)) -> !f64-vec
     (cond
@@ -554,9 +539,7 @@
                      (serial-qps (if (f64> mean 0.0) (f64/ 1000000.0 mean) 0.0)))
                 (cons 'ok (make-servepoollatencystats n p50 p95 p99 mean serial-qps))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-Pad Request Packing & Active Output Slicing Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Copies n f32 elements from src[0..n) into dst[0..n).
   (def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
@@ -677,8 +660,7 @@
       (let (((d1 !i64-vec) (put dst i (at src i))))
         (copy-i64-loop src d1 (fx+ i 1) n))))
 
-  ;; Zero-pads sparse embedding indices i64-vec of length nnz to fixed bucket capacity nnz-cap
-  ;; (zero-copy when nnz == nnz-cap) so CUDA-Graph input signatures stay fixed across hits.
+  ;; Zero-pads sparse embedding indices i64-vec of length nnz to fixed bucket capacity nnz-cap (zero-copy when nnz == nnz-cap) so CUDA-Graph input signatures stay fixed across hits.
   (def serve-pool-pad-indices-i64 ((indices i64-vec) (nnz-cap i64)) -> (pair sym any)
     (let ((nnz (len indices)))
       (cond

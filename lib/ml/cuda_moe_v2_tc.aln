@@ -23,9 +23,7 @@
           moe-tc-down-smem moe-tc-down-ptx-for moe-tc-down-ptx
           moe-tc-all-kernels-for)
 
-  ;; ---------------------------------------------------------------------------
   ;; Validation & launch geometry
-  ;; ---------------------------------------------------------------------------
 
   ;; True when dt is a supported 16-bit TensorCore dtype ('bf16 or 'f16).
   (def moe-tc-dt-ok-p ((dt sym)) -> bool
@@ -80,9 +78,7 @@
   (def moe-tc-down-grid ((ee i64) (cap i64) (dd i64)) -> (list i64)
     (list (mr/ceil-div dd 128) (mr/ceil-div cap 64) ee))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level PTX helpers (64x128x32, 3-stage static 36 KiB / 4-stage dyn 49280 B)
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats %r<i>.
   (def- rr ((i i64)) -> str (mr/rg "r" i))
@@ -184,8 +180,7 @@
                             "cvt.u64.u32 %rd31, %r71" "setp.lt.u64 %p29, %rd30, %rd31")))))
       (mr/guard-dims 128 nil nil needs extra)))
 
-  ;; Emits count-skipping prologue, expert base pointers, and fast-path check.
-  ;; Params: %rd1=x_perm, %rd2=w, %rd3=counts, %rd4=out; %r70=E, %r71=cap, %r72=N_out, %r73=K.
+  ;; Emits count-skipping prologue, expert base pointers, and fast-path check. Params: %rd1=x_perm, %rd2=w, %rd3=counts, %rd4=out; %r70=E, %r71=cap, %r72=N_out, %r73=K.
   (def- tc-prologue ((mode sym)) -> (list str)
     (let* ((bn (if (eq mode 'swiglu) 64 128))
            (nw-line (if (eq mode 'swiglu) "shl.b32 %r6, %r72, 1" "mov.u32 %r6, %r72")))

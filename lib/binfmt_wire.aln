@@ -26,9 +26,7 @@
           bytes-to-hex int-to-hex format-uuid
           list-to-vec sort-list)
 
-  ;; ---------------------------------------------------------------------------
   ;; BinfmtLimits: strict resource caps enforced before allocation
-  ;; ---------------------------------------------------------------------------
 
   ;; Resource limits enforced before allocating tables across ELF, Mach-O, PE/COFF, and DWARF parsers.
   (struct BinfmtLimits
@@ -61,8 +59,7 @@
          (if (> xi 0) (if (fx< hi 0) 0 hi) 0)))
       (t 0)))
 
-  ;; Default security limits: 1024 phdrs, 65536 shdrs, 524288 syms/relas, 4096 cmds, 2M line rows,
-  ;; 16 KiB single string, 65536 imports, 16 MiB total decoded string bytes, and 4M header work units.
+  ;; Default security limits: 1024 phdrs, 65536 shdrs, 524288 syms/relas, 4096 cmds, 2M line rows, 16 KiB single string, 65536 imports, 16 MiB total decoded string bytes, and 4M header work units.
   (def binfmt-default-limits () -> BinfmtLimits
     (make-binfmtlimits 1024 65536 524288 524288 4096 2097152 16384 65536 16777216 4000000))
 
@@ -170,9 +167,7 @@
       (binfmtlimits-max-str-len lim) (binfmtlimits-max-imports lim)
       (binfmtlimits-max-str-bytes lim) (clamp-cap v 33554432)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Overflow-safe extent and table bounds helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when [start, start + size) lies within [0, end] without fixnum addition overflow.
   (def fits? ((start i64) (size i64) (end i64)) -> bool
@@ -195,9 +190,7 @@
           (let ((pad (fx- a rem)))
             (if (fx> pad (fx- cap n)) -1 (fx+ n pad)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Endianness-aware unaligned word readers
-  ;; ---------------------------------------------------------------------------
 
   ;; Unsigned 16-bit integer at off (caller has verified fits? off 2 len).
   (def u16-at ((s str) (off i64) (be bool)) -> i64
@@ -244,9 +237,7 @@
           (hi (if be (bytes-u32be-at s off) (bytes-u32-at s (fx+ off 4)))))
       (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounded SIMD NUL-terminated string readers & interned StrPool
-  ;; ---------------------------------------------------------------------------
 
   ;; Index of the first NUL byte in s[start..min(limit, len(s))), or -1 if absent.
   (def find-nul-bounded ((s str) (start i64) (limit i64)) -> i64
@@ -281,8 +272,7 @@
       (let ((room (fx- end start)))
         (if (fx< max-len room) (fx+ start (fx+ max-len 1)) end))))
 
-  ;; Cache-miss helper for StrPool: scans bounded NUL, charges budget, and interns under key.
-  ;; Returns (values str-or-empty pool status): status 0 = ok, 1 = unterminated/oversized, 2 = budget exceeded.
+  ;; Cache-miss helper for StrPool: scans bounded NUL, charges budget, and interns under key. Returns (values str-or-empty pool status): status 0 = ok, 1 = unterminated/oversized, 2 = budget exceeded.
   (def- strpool-intern-miss ((pool StrPool) (s str) (start i64) (end i64) (key i64) (max-len i64))
     -> (values str StrPool i64)
     (let* ((lim (cstr-scan-end start end max-len))
@@ -377,9 +367,7 @@
              (nul (bytes-find-byte-in s off end 0)))
         (sub s off (if (fx< nul 0) end nul)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Checked ULEB128 and SLEB128 decoders (bounded to 64-bit, zero raises)
-  ;; ---------------------------------------------------------------------------
 
   ;; Finish 9th/10th byte (shift 56 or 63) of a 64-bit ULEB128 using two 32-bit limbs.
   (def- uleb-wide ((s str) (p i64) (end i64) (shift i64) (lo i64) (hi i64)) -> (r/Result (pair int i64) str)
@@ -478,9 +466,7 @@
           (r/Ok (cons (if (fx>= b0 64) (fx- b0 128) b0) (fx+ off 1)))
           (sleb-fx-loop s (fx+ off 1) end 7 (fxand b0 127))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Hex and UUID formatters
-  ;; ---------------------------------------------------------------------------
 
   ;; Append lowercase hex bytes of s[i..end) to sb.
   (def- hex-bytes-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
@@ -547,9 +533,7 @@
              ((s4 !strbuf) (hex-bytes-loop s (fx+ off 10) (fx+ off 16) (strbuf-push-byte! s3 45))))
         (strbuf-to-str s4))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Generic list->vec conversion and O(N log N) natural-run bottom-up merge sort
-  ;; ---------------------------------------------------------------------------
 
   ;; Convert a proper list to a flat vector in one allocation.
   (def (list-to-vec a) ((xs (list a))) -> (vec a)

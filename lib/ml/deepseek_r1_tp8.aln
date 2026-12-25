@@ -134,14 +134,12 @@
 
   ;; --- Sharding plan ---
 
-  ;; One rank's slice: heads [h0, h0 + hl), experts [e0, e0 + el) of its group with intermediate rows [i0, i0 + il)
-  ;; (etp ranks share an expert), dense FFN rows [f0, f0 + fl), shared-expert rows [s0, s0 + sl), vocab [v0, v0 + vl).
+  ;; One rank's slice: heads [h0, h0 + hl), experts [e0, e0 + el) of its group with intermediate rows [i0, i0 + il) (etp ranks share an expert), dense FFN rows [f0, f0 + fl), shared-expert rows [s0, s0 + sl), vocab [v0, v0 + vl).
   (struct DsShard
     (rank i64) (world i64) (pg i64) (hl i64) (h0 i64) (etp i64) (el i64) (e0 i64) (il i64) (i0 i64)
     (fl i64) (f0 i64) (sl i64) (s0 i64) (vl i64) (v0 i64))
 
-  ;; Plans rank `rank` of `world` on group pg with an expert-TP width of at most etp-max (0: up to world, 1: pure EP):
-  ;; (ok . DsShard) or (err . why).
+  ;; Plans rank `rank` of `world` on group pg with an expert-TP width of at most etp-max (0: up to world, 1: pure EP): (ok . DsShard) or (err . why).
   (def ds-shard ((c DsConfig) (rank i64) (world i64) (pg i64) (etp-max i64)) -> (pair sym any)
     (let* ((nh (dsconfig-n-heads c)) (ne (dsconfig-n-experts c)) (mf (dsconfig-moe-ffn c))
            (t (_iu/moe-tp mf ne world (if (fx> etp-max 0) etp-max world)))
@@ -158,14 +156,12 @@
 
   ;; --- Model loading ---
 
-  ;; One rank's layer. wa: fused [q_a | kv_a] rows; wuk / wuv: [hl, 128, 512] halves of kv_b; wo: o_proj columns of the
-  ;; local heads; mgu / mdn: the BF16 SwiGLU (shared expert or dense FFN) with mi local rows; W4 experts when moe.
+  ;; One rank's layer. wa: fused [q_a | kv_a] rows; wuk / wuv: [hl, 128, 512] halves of kv_b; wo: o_proj columns of the local heads; mgu / mdn: the BF16 SwiGLU (shared expert or dense FFN) with mi local rows; W4 experts when moe.
   (struct DsLayer
     (an i64) (fn i64) (qan i64) (kvn i64) (wa i64) (wqb i64) (wuk i64) (wuv i64) (wo i64)
     (moe bool) (router i64) (bias i64) (gu-p i64) (gu-s i64) (dn-p i64) (dn-s i64) (mgu i64) (mdn i64) (mi i64))
 
-  ;; One rank's loaded model. embed-vp: embed holds only this rank's vocabulary rows [v0, v0 + vl) (vocab-parallel
-  ;; embedding: KIMI_EMBED_VP rows plus one sum all-reduce), else the whole replicated table.
+  ;; One rank's loaded model. embed-vp: embed holds only this rank's vocabulary rows [v0, v0 + vl) (vocab-parallel embedding: KIMI_EMBED_VP rows plus one sum all-reduce), else the whole replicated table.
   (struct DsModel
     (cfg DsConfig) (shard DsShard) (embed i64) (fnorm i64) (lm i64) (layers (list DsLayer)) (handles (list i64))
     (load-ms f64) (weight-bytes i64) (embed-vp bool))
@@ -199,8 +195,7 @@
             (whole! sess fid (_cu/lname l "self_attn.kv_a_layernorm.weight") "bf16")
             wa wqb wuk wuv wo)))
 
-  ;; BF16 SwiGLU slice under prefix (e.g. "mlp" or "mlp.shared_experts"): gate rows then up rows [r0, r0 + n) as one
-  ;; [2n, D] matrix, and down columns [r0, r0 + n) as [D, n]: (gu . dn).
+  ;; BF16 SwiGLU slice under prefix (e.g. "mlp" or "mlp.shared_experts"): gate rows then up rows [r0, r0 + n) as one [2n, D] matrix, and down columns [r0, r0 + n) as [D, n]: (gu . dn).
   (def- load-mlp! ((sess rt/RtSession) (fid i64) (l i64) (prefix str) (r0 i64) (n i64) (d i64)) -> (pair i64 i64)
     (!io !net !try)
     (let ((gu (l3/l3-alloc! sess "bf16" (fx* (fx* 2 n) d))))
@@ -300,8 +295,7 @@
   (def ds-load! ((sess rt/RtSession) (c DsConfig) (sh DsShard) (path str)) -> (pair sym any) (!io !net !try)
     (mru/load-ckpt-common! sess path (lambda (fid) (load-body sess c sh fid)) (lambda (m) (dsmodel-handles m))))
 
-  ;; Loads a Hugging Face DeepSeek-V3 / R1 directory for rank `rank` of `world` on group pg (expert-TP width <= etp-max,
-  ;; 0 = automatic): (ok . DsModel).
+  ;; Loads a Hugging Face DeepSeek-V3 / R1 directory for rank `rank` of `world` on group pg (expert-TP width <= etp-max, 0 = automatic): (ok . DsModel).
   (def ds-load-dir! ((sess rt/RtSession) (dir str) (rank i64) (world i64) (pg i64) (etp-max i64)) -> (pair sym any)
     (!io !fs-ro !net !try)
     (let* ((idx (sh/path-join dir "model.safetensors.index.json"))
@@ -383,8 +377,7 @@
     (!io !net !try) (ok! "gemm" (xf/xf-gemm! sess a b c 1 m n k nil t -1 -1 -1 -1 -1 -1 1.0 beta))
     t)
 
-  ;; Pre-attention of one layer for the rows of u: the fused q_a / kv_a projection, the latent cache write (DS_MLA_PREP,
-  ;; or MLA_FP8_KV_WRITE when tabs' kv8 flag is set) and q_b.
+  ;; Pre-attention of one layer for the rows of u: the fused q_a / kv_a projection, the latent cache write (DS_MLA_PREP, or MLA_FP8_KV_WRITE when tabs' kv8 flag is set) and q_b.
   (def- mla-pre! ((sess rt/RtSession) (m DsModel) (tabs (list any)) (ly DsLayer) (cache i64) (u DsBufs)) -> bool
     (!io !net !try)
     (let* ((c (dsmodel-cfg m)) (d (dsconfig-dim c)) (rq (dsconfig-q-rank c)) (hl (dsshard-hl (dsmodel-shard m)))
@@ -414,8 +407,7 @@
                                  tt -1 -1 -1 -1 -1 1.0 0.0))
       t))
 
-  ;; Verb v, or its E <= 512 KIMI_ form (rt_cuda_kimi_fp8.h: same arguments) when n experts exceed the 256 of the
-  ;; DS / Q3 kernels (Kimi-K2's 384 routed experts on one rank).
+  ;; Verb v, or its E <= 512 KIMI_ form (rt_cuda_kimi_fp8.h: same arguments) when n experts exceed the 256 of the DS / Q3 kernels (Kimi-K2's 384 routed experts on one rank).
   (def- wide ((n i64) (v str) (kimi str)) -> str (if (fx> n 256) kimi v))
 
   ;; Routed experts of one MoE layer into dsbufs-part (overwritten): router, DS_ROUTE, EP localize (when the experts
@@ -465,8 +457,7 @@
                                  (if grouped (dsbufs-dtmp u) 0) (dsbufs-part u) tt d il el tk)))
       t))
 
-  ;; FFN of one layer into dsbufs-part: routed experts (MoE layers) plus the BF16 SwiGLU (shared expert, accumulated
-  ;; into the expert partial, or the dense FFN).
+  ;; FFN of one layer into dsbufs-part: routed experts (MoE layers) plus the BF16 SwiGLU (shared expert, accumulated into the expert partial, or the dense FFN).
   (def- ffn! ((sess rt/RtSession) (m DsModel) (ly DsLayer) (li i64) (u DsBufs)) -> bool (!io !net !try)
     (let* ((d (dsconfig-dim (dsmodel-cfg m))) (tt (dsbufs-t u)) (mi (dslayer-mi ly)))
       (if (dslayer-moe ly) (moe-experts! sess m ly li u) nil)
@@ -528,8 +519,7 @@
                                  tok n w)))
       t))
 
-  ;; Embeds the n token IDs of slot ids into h: a gather of the replicated table, or (vocab-parallel table) this
-  ;; rank's rows (zeros elsewhere) into h2 summed into h by one all-reduce (exact: one nonzero term per element).
+  ;; Embeds the n token IDs of slot ids into h: a gather of the replicated table, or (vocab-parallel table) this rank's rows (zeros elsewhere) into h2 summed into h by one all-reduce (exact: one nonzero term per element).
   (def- embed! ((sess rt/RtSession) (m DsModel) (u DsBufs) (ids i64) (n i64) (h i64) (h2 i64) (seq i64)) -> bool
     (!io !net !try)
     (let* ((c (dsmodel-cfg m)) (sh (dsmodel-shard m)) (d (dsconfig-dim c)))
@@ -596,8 +586,7 @@
                     (fx* 2 nl))
       t))
 
-  ;; Allocates n per-layer latent caches of nslots tokens each (zero-filled): bf16 [nslots, 576], or with kv8 an FP8
-  ;; region of nslots * 644 bytes (rt_cuda_mla_fp8.h: E4M3 c_kv + f32 per-token scale + bf16 k_pe) held as i32.
+  ;; Allocates n per-layer latent caches of nslots tokens each (zero-filled): bf16 [nslots, 576], or with kv8 an FP8 region of nslots * 644 bytes (rt_cuda_mla_fp8.h: E4M3 c_kv + f32 per-token scale + bf16 k_pe) held as i32.
   (def- alloc-caches ((sess rt/RtSession) (n i64) (nslots i64) (kv8 bool) (acc (list i64))) -> (list i64) (!io !net !try)
     (if (fx<= n 0) acc
       (alloc-caches sess (fx- n 1) nslots kv8
@@ -652,8 +641,7 @@
                    (dsengine-cand e) (dsengine-cand2 e) (dsengine-nsplit e) gid (dsengine-handles e)
                    (dsengine-kv-bytes e) (dsengine-kv8 e) (dsengine-pre e)))
 
-  ;; Allocates, warms up (one eager step: lazy modules, cuBLAS heuristics, the group's graph-collective negotiation)
-  ;; and, with use-graph, captures the decode step. Collective: call on every rank in the same order.
+  ;; Allocates, warms up (one eager step: lazy modules, cuBLAS heuristics, the group's graph-collective negotiation) and, with use-graph, captures the decode step. Collective: call on every rank in the same order.
   (def- engine-new ((sess rt/RtSession) (m DsModel) (b i64) (max-ctx i64) (use-graph bool) (record bool) (kv8 bool)
                     (tc bool)) -> DsEngine (!io !fs !net !try)
     (if (or (fx< b 1) (fx> b 64) (fx< max-ctx 16)) (error "deepseek_r1_tp8: max-batch must be 1..64 and max-ctx >= 16") nil)
@@ -672,8 +660,7 @@
   (def ds-engine-new! ((sess rt/RtSession) (m DsModel) (b i64) (max-ctx i64) (use-graph bool)) -> (pair sym any)
     (!io !fs !net !try) (ds-engine-new-ex! sess m b max-ctx use-graph nil))
 
-  ;; ds-engine-new! with routing records: every decode step's MoE top-k IDs land in ds-engine-route-rec (i32
-  ;; [moe layers, B, k]), and ds-prefill-logits! fills a caller record. Collective.
+  ;; ds-engine-new! with routing records: every decode step's MoE top-k IDs land in ds-engine-route-rec (i32 [moe layers, B, k]), and ds-prefill-logits! fills a caller record. Collective.
   (def ds-engine-new-ex! ((sess rt/RtSession) (m DsModel) (b i64) (max-ctx i64) (use-graph bool) (record bool))
     -> (pair sym any) (!io !fs !net !try) (ds-engine-new-opts! sess m b max-ctx use-graph record nil 0))
 
@@ -713,8 +700,7 @@
 
   ;; --- Prefill (eager, position chunks over equal-length prompts) ---
 
-  ;; Runs positions [p0, p1) of every vectorized prompt through all layers (eager all-reduces); returns the bufs of the chunk
-  ;; (their xn holds the final-normed rows).
+  ;; Runs positions [p0, p1) of every vectorized prompt through all layers (eager all-reduces); returns the bufs of the chunk (their xn holds the final-normed rows).
   (def- prefill-chunk! ((sess rt/RtSession) (e DsEngine) (prompts (list i64-vec)) (blocks (list i64-vec)) (bt i64) (p0 i64)
                         (p1 i64) (rec i64)) -> DsBufs (!io !fs !net !try)
     (let* ((m (dsengine-model e)) (c (dsmodel-cfg m)) (d (dsconfig-dim c)) (bp (length prompts))
@@ -755,8 +741,7 @@
       (head-argmax! sess m xlast bp logits cand cand2 tok 199999)
       (mru/download-i32-rt! sess "deepseek_r1_tp8: " tok bp)))
 
-  ;; Prefills bp equal-length prompts into their paged-latent blocks in chunks of at most `chunk` positions; returns
-  ;; each prompt's first generated token. Collective (eager all-reduces): every rank calls it with the same prompts.
+  ;; Prefills bp equal-length prompts into their paged-latent blocks in chunks of at most `chunk` positions; returns each prompt's first generated token. Collective (eager all-reduces): every rank calls it with the same prompts.
   (def ds-prefill! ((sess rt/RtSession) (e DsEngine) (prompts (list any)) (blocks (list any)) (chunk i64)) -> (list i64)
     (!io !fs !fs-ro !net !try)
     (let* ((sl (length (car prompts)))
@@ -793,12 +778,10 @@
            (_p (rt/rt-epoch-pop sess nil)))
       (if (eq (at r 0) 'ok) out (progn (rt/rt-free sess out) (error (str (at r 1)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Turbo prefill (opt-in, single prompt): graph-captured chunk segments with tiled host-SHM all-reduces and the
   ;; tensor-core grouped MoE; the variable-length attention core runs eagerly between the segments on materialized keys /
   ;; values (MLA_KV_GATHER of the latent rows [0, p0 + rows), K = c_kv W_UK^T and V = c_kv W_UV^T as two GEMMs,
   ;; MLA_PREFILL_ATTN).
-  ;; ---------------------------------------------------------------------------
 
   ;; Turbo prefill state of an engine: chunk rows, the chunk's bufs (fixed addresses; pos / slots / ids refreshed per
   ;; chunk), residuals h / h2, the prompt's block-table row bt, the gathered latent rows ckv / kpe and the materialized
@@ -823,8 +806,7 @@
                    (dsengine-cand e) (dsengine-cand2 e) (dsengine-nsplit e) (dsengine-gid e)
                    (append (dspre-handles p) (dsengine-handles e)) (dsengine-kv-bytes e) (dsengine-kv8 e) p))
 
-  ;; Graph segment k of a turbo chunk on bufs u: k = 0 embeds the chunk and runs layer 0's pre-attention; k = l + 1 runs
-  ;; layer l's o_proj on ao, both all-reduces, the FFN and layer l + 1's pre-attention (the final norm after the last).
+  ;; Graph segment k of a turbo chunk on bufs u: k = 0 embeds the chunk and runs layer 0's pre-attention; k = l + 1 runs layer l's o_proj on ao, both all-reduces, the FFN and layer l + 1's pre-attention (the final norm after the last).
   (def- pre-segment! ((sess rt/RtSession) (e DsEngine) (p DsPre) (u DsBufs) (k i64)) -> bool (!io !net !try)
     (let* ((m (dsengine-model e)) (c (dsmodel-cfg m)) (d (dsconfig-dim c)) (nl (dsconfig-n-layers c))
            (eps (dsconfig-eps c)) (tabs (engine-tabs e)) (tt (dsbufs-t u)) (h (dspre-h p)) (h2 (dspre-h2 p))
@@ -855,8 +837,7 @@
       (segs! sess e p u (fx+ k 1) n capture
              (cons (if capture (capture-seg! sess e p u k) (progn (pre-segment! sess e p u k) 0)) acc))))
 
-  ;; Allocates the turbo state for chunks of `chunk` rows, warms every segment up eagerly (plain all-reduces) and
-  ;; captures the nl + 1 segment graphs (tiled all-reduces). Collective.
+  ;; Allocates the turbo state for chunks of `chunk` rows, warms every segment up eagerly (plain all-reduces) and captures the nl + 1 segment graphs (tiled all-reduces). Collective.
   (def- pre-new ((sess rt/RtSession) (e DsEngine) (chunk i64)) -> DsPre (!io !fs !net !try)
     (if (or (fx< chunk 16) (fx> chunk 8192)) (error "deepseek_r1_tp8: turbo chunk must be 16..8192") nil)
     (l3/l3-call! sess "MLA_PREPARE")
@@ -888,8 +869,7 @@
                                          (dspre-bt p) (dspre-ckv p) (dspre-kpe p) (dspre-kn p) (dspre-vn p) (dspre-ao p)
                                          (cdr (dspre-gids p)) nil 0)))))
 
-  ;; Eager attention core of layer ly for the chunk's cl rows at positions [p0, p0 + cl): keys / values of the
-  ;; positions [0, p0 + cl) materialized from the latent cache, then causal MLA_PREFILL_ATTN into ao.
+  ;; Eager attention core of layer ly for the chunk's cl rows at positions [p0, p0 + cl): keys / values of the positions [0, p0 + cl) materialized from the latent cache, then causal MLA_PREFILL_ATTN into ao.
   (def- pre-attn-core! ((sess rt/RtSession) (e DsEngine) (p DsPre) (ly DsLayer) (cache i64) (cl i64) (p0 i64)) -> bool
     (!io !net !try)
     (let* ((m (dsengine-model e)) (hl (dsshard-hl (dsmodel-shard m))) (npos (fx+ p0 cl)) (hw (fx* hl 128)))
@@ -950,8 +930,7 @@
         nil)
       (if (fx>= p1 sl) (list (dsbufs-xn u) ch (fx- cl 1)) (turbo-chunks! sess e p prompt blocks p1 rec))))
 
-  ;; Turbo-prefills one prompt into its blocks; returns the handle of a fresh bf16 [1, D] copy of its last final-normed
-  ;; row (the caller frees it). Collective.
+  ;; Turbo-prefills one prompt into its blocks; returns the handle of a fresh bf16 [1, D] copy of its last final-normed row (the caller frees it). Collective.
   (def- turbo-last-row! ((sess rt/RtSession) (e DsEngine) (prompt (list i64)) (blocks (list i64)) (rec i64)) -> i64
     (!io !fs !net !try)
     (let* ((p (dsengine-pre e)) (d (dsconfig-dim (dsmodel-cfg (dsengine-model e))))
@@ -981,8 +960,7 @@
 
   ;; --- Generation & benchmarking ---
 
-  ;; Prefills one prompt into slot 0 (room for `max-new` more tokens) and arms the decode state (block table, context,
-  ;; input token) so ds-decode-step! continues it; returns the first generated token. Collective.
+  ;; Prefills one prompt into slot 0 (room for `max-new` more tokens) and arms the decode state (block table, context, input token) so ds-decode-step! continues it; returns the first generated token. Collective.
   (def ds-start! ((sess rt/RtSession) (e DsEngine) (prompt (list i64)) (max-new i64) (chunk i64)) -> i64
     (!io !fs !fs-ro !net !try)
     (mru/tp8-start-common! sess "deepseek_r1_tp8: " (dsengine-max-batch e) (dsengine-nblocks e) (dsengine-mbps e)
@@ -991,8 +969,7 @@
                              (if (ds-engine-turbo-p e) (turbo-first! sess e prompt blocks)
                                (car (ds-prefill! sess e (list prompt) (list blocks) chunk))))))
 
-  ;; Single-prompt greedy generation (prefill + decode graph): (ok . (generated-ids prefill-ns decode-ns)).
-  ;; Collective: every rank runs the same prompt.
+  ;; Single-prompt greedy generation (prefill + decode graph): (ok . (generated-ids prefill-ns decode-ns)). Collective: every rank runs the same prompt.
   (def ds-generate! ((sess rt/RtSession) (e DsEngine) (prompt (list i64)) (max-new i64) (stops (list i64)) (chunk i64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((r (xa-try (lambda ()
@@ -1012,8 +989,7 @@
   (def ds-bench-preseed! ((sess rt/RtSession) (e DsEngine) (ctx i64) (warmup i64) (steps i64)) -> (pair sym any)
     (!io !fs !fs-ro !net !try) (ds-bench-preseed-ex! sess e ctx warmup steps nil))
 
-  ;; Seed token of row i: 9 for every row, or with distinct a different token per row (so the rows route to
-  ;; different experts, as a batch of independent requests does).
+  ;; Seed token of row i: 9 for every row, or with distinct a different token per row (so the rows route to different experts, as a batch of independent requests does).
   (def- seed-tokens ((b i64) (i i64) (vocab i64) (distinct bool) (acc (list i64))) -> (list i64)
     (if (fx>= i b) (reverse acc)
       (seed-tokens b (fx+ i 1) vocab distinct (cons (if distinct (fxmod (fx+ 1000 (fx* 7919 i)) vocab) 9) acc))))

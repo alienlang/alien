@@ -34,9 +34,7 @@
           swish-ln-prepare! swish-ln-fwd! swish-ln-bwd!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_swish_ln.h)
-  ;; ---------------------------------------------------------------------------
 
   (extern-c c-sln-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-sln-free "free" ((p c-ptr)) -> void)
@@ -58,9 +56,7 @@
   (extern-c c-sln-bwd "alien_ml_ffi_swish_ln_bwd"
             ((st c-ptr) (desc c-ptr)) -> i32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Session struct, mode constants, and descriptor records
-  ;; ---------------------------------------------------------------------------
 
   ;; Live in-process runtime session handle with never-reused session id and ownership flag.
   (struct SwishLnCtx
@@ -148,9 +144,7 @@
                          row-scale-h global-amax-h dgamma-h dbeta-h part-dg-h part-db-h
                          m d fp8-inv-scale mode tiles))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure validation helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when x is finite both as f64 and after rounding to IEEE binary32.
   (def- finite-f32-p ((x f64)) -> bool
@@ -219,9 +213,7 @@
         ((or (fx< tiles 0) (fx> tiles 65535)) (cons 'err "swish-ln-bwd!: tiles must be in 0..65535"))
         (t (cons 'ok mc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal FFI error and memory helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads this thread's last error string from libalien_ml_rt.so.
   (def- last-err-str () -> str !ffi
@@ -252,9 +244,7 @@
   (def- read-c-bytes ((buf i64) (n i64)) -> str !ffi
     (if (fx<= n 0) "" (ffi-read-str buf n)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Session lifecycle and tensor I/O helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks whether ctx still refers to a live runtime session with a positive handle and original id.
   (def swish-ln-live-p ((ctx SwishLnCtx)) -> bool !ffi
@@ -367,9 +357,7 @@
         (if (not (fx= cell 0)) (c-sln-free cell) nil)
         res)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused SwishLN / RMSNorm + FP8 Quantization Operations
-  ;; ---------------------------------------------------------------------------
 
   ;; Pre-loads CUDA SwishLN PTX modules and optionally reserves dwdb scratch (elems floats each).
   (def swish-ln-prepare! ((ctx SwishLnCtx) (dwdb-scratch-elems i64)) -> (pair sym any) !ffi

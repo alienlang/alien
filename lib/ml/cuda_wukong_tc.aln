@@ -64,8 +64,7 @@
   (def- block-sum256 ((reg str) (lbl str)) -> (list str)
     (u/block-red256 "add.rn.f32" "0f00000000" reg "%f44" "%f45" lbl "_bcast"))
 
-  ;; True when a bf16 Wukong layer fits in the sm_80/sm_90 BF16 Tensor Core SMEM-fused kernels.
-  ;; Forward cap: 24576 B (12288 bf16s); Backward cap: 32768 B (lifetime-aliased SMEM -> 3-4+ CTAs/SM).
+  ;; True when a bf16 Wukong layer fits in the sm_80/sm_90 BF16 Tensor Core SMEM-fused kernels. Forward cap: 24576 B (12288 bf16s); Backward cap: 32768 B (lifetime-aliased SMEM -> 3-4+ CTAs/SM).
   (def wukong-tc-smem-p ((dt sym) (nn i64) (dd i64) (kk i64) (nl i64)) -> bool
     (if (not (eq dt 'bf16)) nil
       (let* ((mw (fx+ kk nl))
@@ -85,9 +84,7 @@
       ((fx< b-sz 256) b-sz)
       (t 256)))
 
-  ;; -------------------------------------------------------------------------
   ;; 1. wukong_trans_bnd_<dt>: [A, B, D] -> [B, A, D] (128-bit coalesced vector)
-  ;; -------------------------------------------------------------------------
   (def wukong-trans-bnd-name ((dt sym)) -> str
     (let ((_d (check-dt! "wukong-trans-bnd-name" dt))) (cat "wukong_trans_bnd_" (str dt))))
   (def wukong-trans-bnd-threads () -> i64 256)
@@ -120,9 +117,7 @@
     (let ((_d (check-dt! "wukong-trans-bnd-ptx-for" dt))) (ptx-mod arch (list (trans-bnd-entry dt)))))
   (def wukong-trans-bnd-ptx ((dt sym)) -> str (wukong-trans-bnd-ptx-for "sm_80" dt))
 
-  ;; -------------------------------------------------------------------------
   ;; 2. wukong_concat_res_ln_t_<dt>: 8 warps/CTA warp-per-row forward
-  ;; -------------------------------------------------------------------------
   (def wukong-concat-res-ln-t-name ((dt sym)) -> str
     (let ((_d (check-dt! "wukong-concat-res-ln-t-name" dt))) (cat "wukong_concat_res_ln_t_" (str dt))))
   (def wukong-concat-res-ln-t-threads () -> i64 256)
@@ -192,9 +187,7 @@
     (let ((_d (check-dt! "wukong-concat-res-ln-t-ptx-for" dt))) (ptx-mod arch (list (concat-res-ln-t-entry dt)))))
   (def wukong-concat-res-ln-t-ptx ((dt sym)) -> str (wukong-concat-res-ln-t-ptx-for "sm_80" dt))
 
-  ;; -------------------------------------------------------------------------
   ;; 3. wukong_concat_res_ln_bwd_t_<dt>: 8 warps/CTA deterministic backward
-  ;; -------------------------------------------------------------------------
   (def wukong-concat-res-ln-bwd-t-name ((dt sym)) -> str
     (let ((_d (check-dt! "wukong-concat-res-ln-bwd-t-name" dt))) (cat "wukong_concat_res_ln_bwd_t_" (str dt))))
   (def wukong-concat-res-ln-bwd-t-threads () -> i64 256)
@@ -268,9 +261,7 @@
     (let ((_d (check-dt! "wukong-concat-res-ln-bwd-t-ptx-for" dt))) (ptx-mod arch (list (concat-res-ln-bwd-t-entry dt)))))
   (def wukong-concat-res-ln-bwd-t-ptx ((dt sym)) -> str (wukong-concat-res-ln-bwd-t-ptx-for "sm_80" dt))
 
-  ;; -------------------------------------------------------------------------
   ;; 4. wukong_add4_t_<dt>: 128-bit vectorized fused [N,B,D]->[B,N,D] + 4-add
-  ;; -------------------------------------------------------------------------
   (def wukong-add4-t-name ((dt sym)) -> str
     (let ((_d (check-dt! "wukong-add4-t-name" dt))) (cat "wukong_add4_t_" (str dt))))
   (def wukong-add4-t-threads () -> i64 256)
@@ -333,10 +324,7 @@
     (let ((_d (check-dt! "wukong-add4-t-ptx-for" dt))) (ptx-mod arch (list (add4-t-entry dt)))))
   (def wukong-add4-t-ptx ((dt sym)) -> str (wukong-add4-t-ptx-for "sm_80" dt))
 
-  ;; -------------------------------------------------------------------------
-  ;; 5. Warp-per-column Stage-2 colsums: wukong_colsum2_f32 & wukong_colsum_f32_<dt>
-  ;;    8 warps/CTA (1 warp per column -> 32x parallel across splits, deterministic shfl tree!)
-  ;; -------------------------------------------------------------------------
+  ;; 5. Warp-per-column Stage-2 colsums: wukong_colsum2_f32 & wukong_colsum_f32_<dt> 8 warps/CTA (1 warp per column -> 32x parallel across splits, deterministic shfl tree!)
   (def wukong-colsum2-f32-name () -> str "wukong_colsum2_f32")
   (def wukong-colsum2-f32-threads () -> i64 256)
   (def wukong-colsum2-f32-grid ((cols i64)) -> (list i64) (list (ceil-div cols 8) 1 1))
@@ -383,9 +371,7 @@
     (let ((_d (check-dt! "wukong-colsum-f32-dt-ptx-for" dt))) (ptx-mod arch (list (colsum-f32-dt-entry dt)))))
   (def wukong-colsum-f32-dt-ptx ((dt sym)) -> str (wukong-colsum-f32-dt-ptx-for "sm_80" dt))
 
-  ;; -------------------------------------------------------------------------
   ;; 6. Shared sm_80/sm_90 BF16 Tensor Core (mma.m16n8k16) PTX helpers
-  ;; -------------------------------------------------------------------------
 
   ;; Emits one conflict-free mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 k-loop:
   ;; Accumulates A[m0..+15, 0..Kp-1] (s-a, sa-str) @ B[n0..+7, 0..Kp-1]^T (s-b, sb-str) into (%f0..%f3).
@@ -393,8 +379,7 @@
   (def- emit-mma-kloop ((lbl str) (s-a str) (sa-str str) (s-b str) (sb-str str) (k-pad str)) -> (list str)
     (u/il (cat "add.u32 %r56, %r54, %r5|add.u32 %r57, %r56, 8|add.u32 %r58, %r55, %r5|mul.lo.u32 %r56, %r56, " sa-str "|mul.lo.u32 %r57, %r57, " sa-str "|mul.lo.u32 %r58, %r58, " sb-str "|add.u32 %r56, %r56, %r6|add.u32 %r57, %r57, %r6|add.u32 %r58, %r58, %r6|shl.b32 %r56, %r56, 1|shl.b32 %r57, %r57, 1|shl.b32 %r58, %r58, 1|add.u32 %r56, " s-a ", %r56|add.u32 %r57, " s-a ", %r57|add.u32 %r58, " s-b ", %r58|mov.u32 %r59, 0|" lbl ":|setp.ge.u32 %p10, %r59, " k-pad "|@%p10 bra " lbl "_d|ld.shared.u32 %r60, [%r56]|ld.shared.u32 %r61, [%r57]|ld.shared.u32 %r62, [%r56+16]|ld.shared.u32 %r63, [%r57+16]|ld.shared.u32 %r64, [%r58]|ld.shared.u32 %r65, [%r58+16]|mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0, %f1, %f2, %f3}, {%r60, %r61, %r62, %r63}, {%r64, %r65}, {%f0, %f1, %f2, %f3}|add.u32 %r56, %r56, 32|add.u32 %r57, %r57, 32|add.u32 %r58, %r58, 32|add.u32 %r59, %r59, 16|bra " lbl "|" lbl "_d:")))
 
-  ;; Div-free O(1) 2D loop header for (row=%r54, col=%r55) over [0..R-1) x [0..C-1) stepping by `step` (4 or 128).
-  ;; Sets %r71=step_r, %r72=step_c, %r54=start/C, %r55=start%C. Clobbers %r71, %r72.
+  ;; Div-free O(1) 2D loop header for (row=%r54, col=%r55) over [0..R-1) x [0..C-1) stepping by `step` (4 or 128). Sets %r71=step_r, %r72=step_c, %r54=start/C, %r55=start%C. Clobbers %r71, %r72.
   (def- emit-2d-init ((start-reg str) (c-reg str) (step i64)) -> (list str)
     (u/il (cat "div.u32 %r54, " start-reg ", " c-reg "|rem.u32 %r55, " start-reg ", " c-reg "|mov.u32 %r71, " (str step) "|div.u32 %r72, %r71, " c-reg "|rem.u32 %r71, %r71, " c-reg)))
 
@@ -443,9 +428,7 @@
 
   (def- cvt-bf16 ((dst str) (src str)) -> str (cat "cvt.rn.bf16.f32 " dst ", " src))
 
-  ;; -------------------------------------------------------------------------
   ;; 7. wukong_fmb_lcb_fwd_tc_bf16: 24 KB SMEM sm_80/sm_90 BF16 TC Fused Forward
-  ;; -------------------------------------------------------------------------
   (def wukong-fmb-lcb-fwd-tc-bf16-name () -> str "wukong_fmb_lcb_fwd_tc_bf16")
   (def wukong-fmb-lcb-fwd-tc-bf16-threads () -> i64 128)
   (def wukong-fmb-lcb-fwd-tc-bf16-grid ((b-sz i64)) -> (list i64) (list b-sz 1 1))
@@ -521,9 +504,7 @@
   (def wukong-fmb-lcb-fwd-tc-bf16-ptx-for ((arch str)) -> str (ptx-mod arch (list (fmb-lcb-fwd-tc-bf16-entry))))
   (def wukong-fmb-lcb-fwd-tc-bf16-ptx () -> str (wukong-fmb-lcb-fwd-tc-bf16-ptx-for "sm_80"))
 
-  ;; -------------------------------------------------------------------------
   ;; 8. wukong_fmb_lcb_bwd_tc_bf16: 32 KB Aliased-SMEM BF16 TC Fused Backward
-  ;; -------------------------------------------------------------------------
   (def wukong-fmb-lcb-bwd-tc-bf16-name () -> str "wukong_fmb_lcb_bwd_tc_bf16")
   (def wukong-fmb-lcb-bwd-tc-bf16-threads () -> i64 128)
   (def wukong-fmb-lcb-bwd-tc-bf16-grid ((splits i64)) -> (list i64) (list splits 1 1))

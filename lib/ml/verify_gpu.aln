@@ -13,9 +13,7 @@
           bank-conflict-degree bank-stride-degree
           bank-hist-max-n bank-hist-degree)
 
-  ;; ---------------------------------------------------------------------------
   ;; Uniform control-flow barrier depth invariants
-  ;; ---------------------------------------------------------------------------
 
   ;; Verify that sync-threads occurs at uniform control-flow depth (div-depth == 0).
   (def bar-uniform-depth-safe ((div-depth i64)) -> i64
@@ -37,9 +35,7 @@
     (ensures (and (= result (- div-depth 1)) (>= result 0)))
     (- div-depth 1))
 
-  ;; ---------------------------------------------------------------------------
   ;; Ampere/Hopper cp.async commit/wait pipelining invariants
-  ;; ---------------------------------------------------------------------------
 
   ;; Record a newly issued cp.async copy, incrementing uncommitted async operations.
   (def cp-async-issue ((uncommitted i64)) -> i64
@@ -73,9 +69,7 @@
                   (or (= result 1) (> (+ uncommitted committed) 0))))
     (if (= (+ uncommitted committed) 0) 1 0))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared-memory bounds and byte-offset verification
-  ;; ---------------------------------------------------------------------------
 
   ;; Verify that shared-memory element index idx lies strictly within [0, count).
   (def smem-addr-in-bounds-p ((idx i64) (count i64)) -> i64
@@ -104,9 +98,7 @@
                   (or (= result 0) (and (>= bytes 0) (<= bytes limit)))))
     (if (and (>= bytes 0) (<= bytes limit)) 1 0))
 
-  ;; ---------------------------------------------------------------------------
   ;; 32-bank shared-memory warp bank indexing and bank-conflict degree bounds
-  ;; ---------------------------------------------------------------------------
 
   ;; Map any non-negative shared-memory byte address to its 32-bank index ((byte-addr / 4) mod 32) in [0, 31].
   (def warp-bank-index ((byte-addr i64)) -> i64
@@ -114,8 +106,7 @@
     (ensures (and (>= result 0) (<= result 31)))
     (mod (/ byte-addr 4) 32))
 
-  ;; Compute the first bank touched by an element of width 1, 2, 4, or 8 bytes.
-  ;; An 8-byte element also touches the next bank; this is not a full access-footprint model.
+  ;; Compute the first bank touched by an element of width 1, 2, 4, or 8 bytes. An 8-byte element also touches the next bank; this is not a full access-footprint model.
   (def warp-bank-elem ((elem-idx i64) (elem-bytes i64)) -> i64
     (requires (and (>= elem-idx 0) (<= elem-idx 1048576)
                    (or (= elem-bytes 1) (= elem-bytes 2)

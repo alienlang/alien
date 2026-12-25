@@ -24,9 +24,7 @@
   (export oai-server-start! oai-server-run-main! oai-server-port oai-server-metrics oai-server-health
           oai-server-leak-check oai-server-stop! oai-validate-chat-req oai-format-metrics oai-json-object-regex)
 
-  ;; ---------------------------------------------------------------------------
   ;; Small helpers & option accessors
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns option key k from map opts, or default fb when absent.
   (def- opt ((opts any) (k sym) (fb any)) -> any
@@ -94,9 +92,7 @@
         nil
         (prefix-paths dir (s/sort-strings (non-empty-strs (s/split-lines (at r 1)) nil)) nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; OpenAI Request Validation & Error / Response Builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Generic flat JSON object regex for response_format {"type": "json_object"} (RFC 8259 ASCII + escapes + UTF-8).
   (def oai-json-object-regex () -> str
@@ -211,9 +207,7 @@
                         'ignore-eos (j/json-true-p igeos-v)
                         'response-format (cdr rf-r)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dynamic GPU Grammar Pool (Bitmask Slot Allocator + Schema Cache)
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs u32 words of an i64-vec into a little-endian binary string in 4096-word chunks.
   (def- pack-u32-i64v ((v i64-vec)) -> str
@@ -272,9 +266,7 @@
   (def- gpool-free! ((sess rt/RtSession) (gp any)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (get gp 'handles)))
 
-  ;; Compiles (or fetches cached) response_format schema and uploads its bitmask into the GPU pool.
-  ;; Negative-caches compile failures so repeated bad schemas fail in O(1).
-  ;; Returns (list 'ok entry next-gp) or (list 'err msg next-gp).
+  ;; Compiles (or fetches cached) response_format schema and uploads its bitmask into the GPU pool. Negative-caches compile failures so repeated bad schemas fail in O(1). Returns (list 'ok entry next-gp) or (list 'err msg next-gp).
   (def- gpool-get-or-compile! ((sess rt/RtSession) (gp any) (sd-vocab any) (rf any)) -> (list any) (!io !fs !net !try)
     (let* ((key (nth 1 rf))
            (hit (map-get-or (get gp 'cache) key nil))
@@ -313,9 +305,7 @@
                                 (gp1 (put (put gp 'used (fx+ used ms)) 'cache (put (get gp 'cache) key entry))))
                            (list 'ok entry gp1))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prometheus /metrics Formatter
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats live engine metrics snapshot into Prometheus 0.0.4 text exposition format.
   (def oai-format-metrics ((m any)) -> str
@@ -367,9 +357,7 @@
           "alien_requests_aborted_total " (str (get m 'req-aborted)) "\n"
           "alien_structured_requests_total " (str (get m 'req-structured)) "\n"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Continuous-Batching Engine Actor (Owns Tokenizer, Grammar Vocab & GPU State)
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes metrics counter map.
   (def- init-metrics () -> any
@@ -450,8 +438,7 @@
                         'pid-to-req (put (get st 'pid-to-req) reply-pid rid))
                    'metrics m1)))))))
 
-  ;; Handles a single control or data message arriving at the engine actor.
-  ;; Returns (cons stop-flag next-st).
+  ;; Handles a single control or data message arriving at the engine actor. Returns (cons stop-flag next-st).
   (def- handle-engine-msg! ((st any) (msg any)) -> (pair bool any) (!io !fs !net !actors !try)
     (cond
       ((and (pairp msg) (eq (car msg) 'submit))
@@ -620,9 +607,7 @@
                    (st2 (dispatch-step-outputs! (put st1 'sched sc1) (map-keys (get st1 'clients)) now)))
               (engine-actor-loop st2)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HTTP/1.1 + SSE Streaming Route Handlers (Zero Heavy Captures!)
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds an OpenAI non-streaming chat.completion JSON payload.
   (def- build-completion-json ((cid str) (created i64) (model str) (content str) (reason str)
@@ -664,8 +649,7 @@
        (send eng (list 'abort rid))
        (oai-error-resp 504 "server_error" "timeout" "generation timed out"))))
 
-  ;; Streams emitted UTF-8 chunks as real SSE frames with immediate broken-pipe abort cleanup.
-  ;; Wraps an HttpStreamDone into the (map sym any) legacy handler return expected by acr-http-start.
+  ;; Streams emitted UTF-8 chunks as real SSE frames with immediate broken-pipe abort cleanup. Wraps an HttpStreamDone into the (map sym any) legacy handler return expected by acr-http-start.
   (def- stream-done->map ((d http/HttpStreamDone)) -> (map sym any)
     (map ':streamed (get d ':streamed) ':keep-alive (get d ':keep-alive) ':ok (get d ':ok)))
 
@@ -774,9 +758,7 @@
          (oai-error-resp 404 "invalid_request_error" "not_found"
            (cat "unknown route: " path))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine Actor Bootstrap & Public Server Lifecycle API
-  ;; ---------------------------------------------------------------------------
 
   ;; Loads tokenizer and grammar vocab inside the engine actor heap (zero cross-actor copy).
   (def- load-tokenizers ((opts any) (vocab-size i64)) -> (pair sym any) !fs-ro
@@ -866,8 +848,7 @@
               (send parent (list 'boot-ok max-ctx model-id))
               (engine-actor-loop init-st)))))))
 
-  ;; Starts a production Pure-Alien OpenAI-compatible HTTP/SSE server bound to 127.0.0.1:port by default.
-  ;; Supports either 'ckpt-dir (real HF Llama-3.1 checkpoint) or pre-loaded 'sess/'model (synthetic/custom).
+  ;; Starts a production Pure-Alien OpenAI-compatible HTTP/SSE server bound to 127.0.0.1:port by default. Supports either 'ckpt-dir (real HF Llama-3.1 checkpoint) or pre-loaded 'sess/'model (synthetic/custom).
   (def oai-server-start! ((opts any)) -> (pair sym any) (!io !fs !fs-ro !net !exec !actors !try)
     (let* ((me (self))
            (eng-pid (spawn (lambda () (engine-actor-boot! me opts)) nil)))
@@ -906,8 +887,7 @@
         (progn (send eng (list 'stop-main)) 'done)
         (stop-file-watcher eng stop-file))))
 
-  ;; Runs the production server directly on the calling (main) actor heap so 128K BPE/grammar tables
-  ;; never enter a small spawned actor nursery, while lightweight HTTP actors serve all connections.
+  ;; Runs the production server directly on the calling (main) actor heap so 128K BPE/grammar tables never enter a small spawned actor nursery, while lightweight HTTP actors serve all connections.
   (def oai-server-run-main! ((opts any)) -> (pair sym any) (!io !fs !fs-ro !net !exec !actors !try)
     (let* ((t0 (sys-time-ns))
            (ckpt (opt opts 'ckpt-dir ""))

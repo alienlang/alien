@@ -14,9 +14,7 @@
           l3tok-utf8-new l3tok-utf8-push l3tok-utf8-flush)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Small helpers & UTF-8 / GPT-2 byte-level unicode tables
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds integers [a, b).
   (def- range ((a i64) (b i64)) -> (list i64) (range-go a (fx- b 1) nil))
@@ -59,9 +57,7 @@
              (b (map-get-or u2b ch -1)))
         (bpe->raw-go tok (fx+ i step) n u2b (cons (if (fx>= b 0) (bytes-byte b) ch) acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fast streaming scanner for HuggingFace tokenizer.json
-  ;; ---------------------------------------------------------------------------
 
   ;; Skips JSON whitespace starting at i.
   (def- jskip ((txt str) (i i64) (n i64)) -> i64
@@ -88,8 +84,7 @@
       (let ((c (byte txt i)))
         (if (or (fx= c 34) (fx= c 92)) i (scan-jstr-plain txt (fx+ i 1) n)))))
 
-  ;; Decodes one JSON string literal starting after opening '"' at index i: (decoded-str next-i).
-  ;; Unpaired UTF-16 surrogates decode to U+FFFD so decoded tokens never contain invalid CESU-8 surrogates.
+  ;; Decodes one JSON string literal starting after opening '"' at index i: (decoded-str next-i). Unpaired UTF-16 surrogates decode to U+FFFD so decoded tokens never contain invalid CESU-8 surrogates.
   (def- scan-jstr ((txt str) (i i64) (n i64) (acc (list str))) -> (list any)
     (if (fx>= i n)
       (list (bytes-concat (reverse acc)) i)
@@ -189,8 +184,7 @@
           i
           (skip-jatom txt (fx+ i 1) n)))))
 
-  ;; Parses one object inside "added_tokens" starting after '{', extracting "id" and "content" in any field order.
-  ;; Returns (list 'ok id content next-i) or (list 'err msg).
+  ;; Parses one object inside "added_tokens" starting after '{', extracting "id" and "content" in any field order. Returns (list 'ok id content next-i) or (list 'err msg).
   (def- scan-added-obj ((txt str) (i i64) (n i64) (id i64) (has-id bool) (cs str)) -> (list any)
     (let ((p (jskip txt i n)))
       (cond
@@ -252,10 +246,7 @@
                            (if (fx> (len cs) 0) (put i2s id cs) i2s)
                            (if is-eos (cons id eos) eos)))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Open-addressed i64-vec hash table for O(1) BPE merge lookup
-  ;; ---------------------------------------------------------------------------
-  ;; Single interleaved i64-vec of 2*1048576 entries: [slot*2] = (id_a<<18)|id_b, [slot*2+1] = (rank<<18)|id_ab.
+  ;; Open-addressed i64-vec hash table for O(1) BPE merge lookup Single interleaved i64-vec of 2*1048576 entries: [slot*2] = (id_a<<18)|id_b, [slot*2+1] = (rank<<18)|id_ab.
 
   ;; Computes initial probe slot in [0, 1048575] for pair (id_a, id_b).
   (def- mtab-slot ((ia i64) (ib i64)) -> i64
@@ -488,9 +479,7 @@
   (def l3tok-is-special-p ((tok any) (tid i64)) -> bool
     (not (null (get (get tok 'id-to-special) tid))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact Llama-3 Pre-Tokenizer & Priority-Ranked BPE Encoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns byte length (1..4) of the UTF-8 character starting at index i.
   (def- utf8-char-len ((s str) (i i64) (n i64)) -> i64
@@ -654,15 +643,15 @@
   (def- push-buf-onto ((buf &i64-vec) (k i64) (plen i64) (acc (list i64))) -> (list i64)
     (if (fx>= k plen) acc (push-buf-onto buf (fx+ k 1) plen (cons (at buf k) acc))))
 
-  ;; @opt-hot
   ;; Sifts packed key `(rk << 26) | pos` up in affine binary min-heap hp at slot c (0 allocations, 0 PWF kills).
+  ;; @opt-hot
   (def- bpe-hp-sift-up ((hp !i64-vec) (c i64) (key i64)) -> !i64-vec
     (if (fx<= c 0) (put hp 0 key)
       (let* ((p (fxshr (fx- c 1) 1)) (pk (at hp p)))
         (if (fx< key pk) (bpe-hp-sift-up (put hp c pk) p key) (put hp c key)))))
 
-  ;; @opt-hot
   ;; Sifts packed key val down from index i in affine binary min-heap hp[0..sz) (0 allocations, 0 PWF kills).
+  ;; @opt-hot
   (def- bpe-hp-sift-down ((hp !i64-vec) (sz i64) (i i64) (val i64)) -> !i64-vec
     (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l sz) (put hp i val)
@@ -676,8 +665,8 @@
             ((fx< lk val) (bpe-hp-sift-down (put hp i lk) sz l val))
             (t (put hp i val)))))))
 
-  ;; @opt-hot
   ;; Drains pend[i..psz) into affine binary min-heap hp starting at size hsz.
+  ;; @opt-hot
   (def- bpe-drain-pend ((hp !i64-vec) (hsz i64) (pend &i64-vec) (i i64) (psz i64)) -> !i64-vec
     (if (fx>= i psz) hp (bpe-drain-pend (bpe-hp-sift-up hp hsz (at pend i)) (fx+ hsz 1) pend (fx+ i 1) psz)))
 
@@ -792,8 +781,7 @@
   (def- bpe-collect-rev ((toks i64-vec) (prevs i64-vec) (i i64) (acc (list i64))) -> (list i64)
     (if (fx< i 0) acc (bpe-collect-rev toks prevs (at prevs i) (cons (at toks i) acc))))
 
-  ;; Pops lowest-rank leftmost live pairs from hp (O(1) cursor pop when h0 >= 0 sorted mode, else binary min-heap),
-  ;; draining pre-existing cur-rk pairs before pend; swaps sorted pend into hp in O(1) when hp empties.
+  ;; Pops lowest-rank leftmost live pairs from hp (O(1) cursor pop when h0 >= 0 sorted mode, else binary min-heap), draining pre-existing cur-rk pairs before pend; swaps sorted pend into hp in O(1) when hp empties.
   (def- bpe-fast-loop ((orig-ids (list i64)) (n i64) (tail i64) (toks !i64-vec) (prevs !i64-vec) (nexts !i64-vec)
                        (mt i64-vec) (hp !i64-vec) (h0 i64) (hsz i64) (cur-rk i64)
                        (pend !i64-vec) (psz i64) (p-last i64) (p-sorted bool)) -> (list i64)
@@ -925,9 +913,7 @@
                      (acc1 (cons eot (_cu/rev-onto ctoks (cons eh (_cu/rev-onto rtoks (cons sh acc)))))))
                 (encode-chat-msgs tok (cdr msgs) sh eh eot acc1))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Detokenization & Multi-Byte UTF-8 Boundary-Buffered Stream Decoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Decodes one token ID into its raw byte string (special tokens return "").
   (def l3tok-decode-id ((tok any) (tid i64)) -> str
@@ -968,8 +954,7 @@
           ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
           (t (_cu/utf8-cont-p b1))))
 
-  ;; Pushes raw bytes into the incremental UTF-8 decoder: returns (emit-valid-utf8 . next-pending).
-  ;; Holds incomplete multi-byte trailing sequences in next-pending so streamed chunks never split codepoints.
+  ;; Pushes raw bytes into the incremental UTF-8 decoder: returns (emit-valid-utf8 . next-pending). Holds incomplete multi-byte trailing sequences in next-pending so streamed chunks never split codepoints.
   (def l3tok-utf8-push ((pending str) (raw str)) -> (pair str str)
     (let ((buf (if (fx= (len pending) 0) raw (cat pending raw))))
       (utf8-scan buf 0 (len buf) 0 nil)))

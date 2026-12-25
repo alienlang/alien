@@ -12,9 +12,7 @@
   (export air-routine->gir air-routine->ptx)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Result, predicate, and fresh-name helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Wraps a value in an ok result pair.
   (def- ok ((v any)) -> (pair sym any)
@@ -78,9 +76,7 @@
         (fresh-sym tenv pfx (fx+ nid 1))
         (cons (sym cand) (fx+ nid 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Parameter lowering: (slice T) -> (slice T global), (slice T mut) -> (slice T global mut)
-  ;; ---------------------------------------------------------------------------
 
   ;; Lowers one routine parameter declaration into (ok (list gpu-param-form name-str env-entry)).
   (def- lower-one-param ((spec any)) -> (pair sym any)
@@ -117,9 +113,7 @@
           (err (cat "air_ptx: duplicate parameter name: " pname))
           (lower-params-loop (cdr specs) (put tenv pname entry) (cons gparam acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Expression lowering with bidirectional type inference and i32->i64 index coercion
-  ;; ---------------------------------------------------------------------------
 
   ;; Coerces an i32 index expression to i64 when required by global slice addressing.
   (def- coerce-idx-i64 ((form any) (ty sym) (who str)) -> (pair sym any)
@@ -327,8 +321,7 @@
       ((numberp form)
        (if (and (symbolp exp-ty) (ir/int-ty-p exp-ty))
          (ok (cons form exp-ty))
-         ;; An unanchored literal is i64 here but gpu_fe would default it to i32 (wrapping
-         ;; (* 65536 65536) to 0), so pin i64 with a typed let; its init sees no new binding.
+         ;; An unanchored literal is i64 here but gpu_fe would default it to i32 (wrapping (* 65536 65536) to 0), so pin i64 with a typed let; its init sees no new binding.
          (ok (cons (list 'let (list (list '__air_lit 'i64 form)) '__air_lit) 'i64))))
       ((f64p form)
        (let ((ty (if (eq exp-ty 'f64) 'f64 'f32)))
@@ -443,9 +436,7 @@
                     (ok (cons (cons hd (cons gbnds (car (cdr er)))) (cdr (cdr er)))))))))
            (t (err (cat "air_ptx: unsupported expression form: " (str hd)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Statement lowering (including coalesced SIMT grid-stride par-for)
-  ;; ---------------------------------------------------------------------------
 
   ;; Lowers a sequence of statements, tracking saw-par-for and fresh symbol id counter.
   ;; @opt-hot
@@ -640,9 +631,7 @@
              (err "air_ptx: GPU leaf routine return takes 0 arguments (write results to mutable slices)")))
           (t (err (cat "air_ptx: unsupported statement form: " (str hd))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; par-for composition rules (a grid-stride loop has no grid-wide barrier)
-  ;; ---------------------------------------------------------------------------
 
   ;; Extracts initializer expressions from let/let* bindings ((var ty init) or (var init)).
   ;; @opt-hot
@@ -716,8 +705,7 @@
                            acc))
                         (t (pf-body-scan (cdr f) acc)))))))
 
-  ;; Rejects global writes, and reads of slices the par-for writes, outside the par-for body.
-  ;; Every GPU thread runs that code, so such writes repeat per thread and such reads race.
+  ;; Rejects global writes, and reads of slices the par-for writes, outside the par-for body. Every GPU thread runs that code, so such writes repeat per thread and such reads race.
   (def- pf-outside-check ((forms any) (written any)) -> (pair sym any)
     (if (not (pairp forms))
       (ok t)
@@ -744,8 +732,7 @@
                   (t (pf-outside-check (cdr f) written)))))
         (if (not (ok-p r)) r (pf-outside-check (cdr forms) written)))))
 
-  ;; Enforces the grid-stride composition rules on a routine body, returning (ok t) or (err msg):
-  ;; at most one par-for, never under while, no return inside it, and no conflicting code around it.
+  ;; Enforces the grid-stride composition rules on a routine body, returning (ok t) or (err msg): at most one par-for, never under while, no return inside it, and no conflicting code around it.
   (def- pf-composition-check ((forms any)) -> (pair sym any)
     (let ((cnt (pf-count-forms forms nil (cons 0 nil))))
       (cond
@@ -761,9 +748,7 @@
              (err "air_ptx: return inside a par-for body is not supported: it would skip the thread's remaining grid-stride iterations")
              (pf-outside-check forms (car scan))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public entry points
-  ;; ---------------------------------------------------------------------------
 
   ;; Lowers a Typed Alien-S / AIR-L (routine name (params...) body...) into a verified GirKernel.
   ;; Parallel routines lower to one coalesced grid-stride par-for on the x grid of the y=z=0 plane
@@ -805,8 +790,7 @@
                      (err (cat "air_ptx: gpu_verify failed: " (str (cdr vr))))
                      vr))))))))))
 
-  ;; Lowers a Typed Alien-S / AIR-L leaf routine end-to-end into (ok . (cons GirKernel ptx-str))
-  ;; for target arch ('sm_80 or 'sm_90).
+  ;; Lowers a Typed Alien-S / AIR-L leaf routine end-to-end into (ok . (cons GirKernel ptx-str)) for target arch ('sm_80 or 'sm_90).
   (def air-routine->ptx ((form any) (block-size i64) (arch sym)) -> (pair sym any)
     (with-ok (gr (air-routine->gir form block-size))
       (let* ((k (cdr gr))

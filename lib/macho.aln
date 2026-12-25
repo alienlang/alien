@@ -48,9 +48,7 @@
   ;; Default BinfmtLimits for Mach-O parsing.
   (def macho-default-limits () -> w/BinfmtLimits (w/binfmt-default-limits))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public Mach-O data structures
-  ;; ---------------------------------------------------------------------------
 
   ;; Parsed 32-byte Mach-O 64-bit file header.
   (struct MachoHeader
@@ -156,9 +154,7 @@
     (csig (r/Option MachoCodeSig))
     (pool w/StrPool))
 
-  ;; ---------------------------------------------------------------------------
   ;; Magic detection & Universal Fat binary parser (disjoint slice validation)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when bytes start with a Universal Fat Mach-O magic (distinguishing 0xCAFEBABE from Java .class files).
   (def macho-fat-p ((s str)) -> bool
@@ -249,9 +245,7 @@
         (r/Err "macho: fat slice out of bounds")
         (macho-parse-opts (sub s off (fx+ off sz)) lim))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Load command parsers (interned LC_SYMTAB & budgeted LC_LOAD_DYLIB)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when section flags indicate a zerofill (no file backing) section type.
   (def- zerofill-sect? ((flags i64)) -> bool
@@ -441,9 +435,7 @@
              ((r/Err e) (r/Err e))
              ((r/Ok acc2) (walk-cmds s (fx+ pos cmdsize) cmds-end be lim (fx+ i 1) ncmds acc2))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Top-level Mach-O 64-bit parser
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse a 64-bit Mach-O binary (LE or BE) under explicit BinfmtLimits.
   (def macho-parse-opts ((s str) (raw-lim w/BinfmtLimits)) -> (r/Result MachoFile str)
@@ -489,9 +481,7 @@
   (def macho-parse ((s str)) -> (r/Result MachoFile str)
     (macho-parse-opts s (w/binfmt-default-limits)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Section lookup and O(log N) address-to-symbol lookup
-  ;; ---------------------------------------------------------------------------
 
   ;; Scan sections inside one segment for matching segname and sectname.
   (def- find-sect-in-vec ((secs (vec MachoSection64)) (seg str) (sect str) (i i64)) -> (r/Option MachoSection64)
@@ -578,9 +568,7 @@
   (def macho-lookup-addr ((mf MachoFile) (addr int)) -> (r/Option (pair MachoSym int))
     (macho-addr-index-lookup (macho-build-addr-index mf) addr))
 
-  ;; ---------------------------------------------------------------------------
   ;; Human-readable name helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Map Mach-O cputype to its architecture name.
   (def macho-cputype-name ((cpu i64)) -> str

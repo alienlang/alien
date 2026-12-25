@@ -224,8 +224,7 @@
   (def moe-topk-softmax-route-grid ((t-tok i64)) -> (list i64)
     (list (ceil-div t-tok 8) 1 1))
 
-  ;; Emits the PTX entry lines for moe-topk-softmax-route.
-  ;; Params: logits [T,E] f32, topk_ids [T,K] i32, topk_w [T,K] f32, counts [E] i32, T, E, K.
+  ;; Emits the PTX entry lines for moe-topk-softmax-route. Params: logits [T,E] f32, topk_ids [T,K] i32, topk_w [T,K] f32, counts [E] i32, T, E, K.
   (def- route-entry () -> (list str)
     (let* ((ps (pu/ps "s:logits|s:topk_ids|s:topk_w|s:counts|u32:T|u32:E|u32:K"))
            ;; %rd1=logits, %rd2=topk_ids, %rd3=topk_w, %rd4=counts; %r80=T, %r81=E, %r82=K
@@ -473,13 +472,10 @@
   ;; Grid dims (T*K 1 1) for moe-unpermute-bwd.
   (def moe-unpermute-bwd-grid ((t-tok i64) (top-k i64)) -> (list i64) (list (fx* t-tok top-k) 1 1))
 
-  ;; Emits the PTX entry lines for moe-unpermute-bwd.
-  ;; Params: dy [T,D], y_perm [in_rows,D], scatter_idx [T*K] i32, topk_w [T,K] f32,
-  ;;         dy_perm [in_rows,D], dw [T,K] f32, T, D, K, in_rows.
+  ;; Emits the PTX entry lines for moe-unpermute-bwd. Params: dy [T,D], y_perm [in_rows,D], scatter_idx [T*K] i32, topk_w [T,K] f32, dy_perm [in_rows,D], dw [T,K] f32, T, D, K, in_rows.
   (def- unperm-bwd-entry ((dt sym)) -> (list str)
     (let* ((ps (pu/ps "s:dy|s:y_perm|s:scatter_idx|s:topk_w|s:dy_perm|s:dw|u32:T|u32:D|u32:K|u32:in_rows"))
-           ;; %rd1=dy, %rd2=y_perm, %rd3=scatter_idx, %rd4=topk_w, %rd5=dy_perm, %rd6=dw
-           ;; %r80=T, %r81=D, %r82=K, %r83=in_rows
+           ;; %rd1=dy, %rd2=y_perm, %rd3=scatter_idx, %rd4=topk_w, %rd5=dy_perm, %rd6=dw %r80=T, %r81=D, %r82=K, %r83=in_rows
            (needs (pu/nds "%rd20:%r80,%r81|%rd21:%r83,%r81|%rd22:%r80,%r82|%rd23:%r80,%r82|%rd24:%r83,%r81|%rd25:%r80,%r82"))
            (extra (pu/xchk "setp.eq.u32 %p29, %r80, 0|setp.eq.u32 %p29, %r81, 0|setp.gt.u32 %p29, %r81, 4294967040|setp.eq.u32 %p29, %r82, 0|setp.gt.u32 %p29, %r82, 8|setp.eq.u32 %p29, %r83, 0|mov.u32 %r91, %nctaid.x;mul.wide.u32 %rd30, %r80, %r82;cvt.u64.u32 %rd31, %r91;setp.lt.u64 %p29, %rd31, %rd30")))
       (cat-lines
@@ -518,8 +514,7 @@
   ;; Grid dims (gx 1 1) for moe-topk-softmax-bwd on T tokens.
   (def moe-topk-softmax-bwd-grid ((t-tok i64)) -> (list i64)
     (list (ceil-div t-tok 8) 1 1))
-  ;; Emits the PTX entry lines for moe-topk-softmax-bwd.
-  ;; Params: topk_w [T,K] f32, topk_ids [T,K] i32, dw [T,K] f32, d_logits [T,E] f32, T, E, K.
+  ;; Emits the PTX entry lines for moe-topk-softmax-bwd. Params: topk_w [T,K] f32, topk_ids [T,K] i32, dw [T,K] f32, d_logits [T,E] f32, T, E, K.
   (def- route-bwd-entry () -> (list str)
     (let* ((ps (pu/ps "s:topk_w|s:topk_ids|s:dw|s:d_logits|u32:T|u32:E|u32:K"))
            ;; %rd1=topk_w, %rd2=topk_ids, %rd3=dw, %rd4=d_logits; %r80=T, %r81=E, %r82=K

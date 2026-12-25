@@ -129,9 +129,7 @@
           ((pid-alive-p! p) (error (cat "soak_chaos_rt: orphan daemon PID detected: " (str p))))
           (t (verify-no-orphan-pids! (cdr pids)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Direct zero-!dyn Serving v2 Fused DLRM Loader, Plan Cache & Executor
-  ;; ---------------------------------------------------------------------------
 
   ;; Releases a list of daemon tensor handles (best-effort).
   (def- free-handles! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
@@ -288,9 +286,7 @@
       (free-handles! sess (livemodel-resident-hs mdl))
       rp))
 
-  ;; ---------------------------------------------------------------------------
   ;; Process & daemon resource sampling
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads (pair rss-kb fd-count) for pid from /proc/<pid> (-1 when unavailable).
   (def- read-proc-metrics! ((pid i64)) -> (pair i64 i64) (!fs-ro !try)
@@ -324,9 +320,7 @@
                           (info-int info "active_bytes")
                           eval-us)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Closed-Loop E2E RecSys Pipeline
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs n-burst serving evaluations on mdl, returning (list last-logits mdl' latencies-us).
   (def- run-eval-burst-loop! ((sess rt/RtSession) (mdl LiveModel)
@@ -384,8 +378,7 @@
          (error (cat "soak_chaos_rt: safetensors encode/parse probe failed: " (str (cdr probe-dec)))))
         (t flat-w))))
 
-  ;; Executes all closed-loop E2E pipeline stages and returns
-  ;; (list timings v1-dir v2-dir v1-logits v2-logits eval-batch v1-params v1-opt).
+  ;; Executes all closed-loop E2E pipeline stages and returns (list timings v1-dir v2-dir v1-logits v2-logits eval-batch v1-params v1-opt).
   (def run-closed-loop-e2e! ((sess rt/RtSession) (cfg rec/DlrmCfg) (tmpdir str)
                              (num-rows i64) (train-steps i64) (n-burst i64))
     -> (list any) (!io !fs !fs-ro !net !try)
@@ -463,12 +456,9 @@
                                              reload-us infer-us total-us stats)))
       (list timings v1-dir v2-dir v1-ref v2-ref eval-batch p1 opt1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Production Soak Gate (bounded RSS / FD / handle / blob / plan-cache loop)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Runs repeated train + safetensors save + hot-reload + multi-bucket inference cycles,
-  ;; tracking total plans created and explicitly verified-freed via PLAN_FREE + PLAN_INFO.
+  ;; Runs repeated train + safetensors save + hot-reload + multi-bucket inference cycles, tracking total plans created and explicitly verified-freed via PLAN_FREE + PLAN_INFO.
   (def- soak-cycles-loop! ((sess rt/RtSession) (cfg rec/DlrmCfg)
                            (params (map str (map str ten/Tensor)))
                            (opt-st (pair rec/AdagradState opt/AdamState))
@@ -537,9 +527,7 @@
              (cons 'ok (cat (cdr br) " plans_verified=" (str tot-freed) "/" (str tot-created)))
              br))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Chaos Fault-Injection Suite (5 scenarios with bounded timeouts & clean reaping)
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes a corrupted copy of v1-dir, optionally re-signing manifest SHA-256 to reach parser checks.
   (def- write-corrupt-bundle! ((src-dir str) (dst-dir str) (bad-bytes str)
@@ -727,8 +715,7 @@
       (let ((m2 (c5-serve-one! w1 mdl req (car pending))))
         (c5-drain-pending! w1 m2 req (cdr pending)))))
 
-  ;; Buffers concurrent in-flight infer requests until the live 'reload command arrives from main,
-  ;; swaps v1 -> v2 on w1, frees v1, and drains the buffered requests on v2.
+  ;; Buffers concurrent in-flight infer requests until the live 'reload command arrives from main, swaps v1 -> v2 on w1, frees v1, and drains the buffered requests on v2.
   (def- c5-wait-reload! ((w1 rt/RtSession) (mdl LiveModel) (req rs/PredictRequest)
                          (v2-dir str) (pending (list any)))
     -> (pair bool LiveModel) (!io !fs !fs-ro !net !actors !try)

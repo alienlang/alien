@@ -16,9 +16,7 @@
   (export f64-cos f64-sin f64-log2 f64-log10 f64-floor-int f64-round-int tukey LpcSet lpcset-coefs lpcset-errors lpcset-order
           analyze analyze-q15 window-into window-into-pcm solve-windowed window-q15 best-order expected-bits quantize)
 
-  ;; ---------------------------------------------------------------------------
   ;; Math kernel
-  ;; ---------------------------------------------------------------------------
 
   ;; Taylor series of cos(x) for |x| <= pi / 2, summed from term k downward (Horner form).
   (def- cos-series ((x2 f64) (k i64) (acc f64)) -> f64
@@ -87,8 +85,7 @@
   (defmacro u64-fx (x mask)
     `(let ((m# (u64-and ,x ,mask))) (if (fixnump m#) m# 0)))
 
-  ;; log2(x) for finite positive x: -1100.0 (below any finite result) for zero, negative or NaN input, and +inf for +inf.
-  ;; Uses O(1) IEEE-754 exponent/mantissa bit extraction on normal positives and falls back to scaling for subnormals.
+  ;; log2(x) for finite positive x: -1100.0 (below any finite result) for zero, negative or NaN input, and +inf for +inf. Uses O(1) IEEE-754 exponent/mantissa bit extraction on normal positives and falls back to scaling for subnormals.
   (def f64-log2 ((x f64)) -> f64
     (cond
       ((not (f64> x 0.0)) -1100.0)
@@ -111,9 +108,7 @@
   (def f64-log10 ((x f64)) -> f64
     (f64* (f64-log2 x) 0.30102999566398120))
 
-  ;; ---------------------------------------------------------------------------
   ;; Window and autocorrelation
-  ;; ---------------------------------------------------------------------------
 
   ;; Fills the tapered ends of a Tukey window: np + 1 cosine samples at each end.
   (def- tukey-fill ((w !f64-vec) (k i64) (np i64) (n i64)) -> !f64-vec
@@ -152,8 +147,7 @@
       (let ((v (f64- (bits->f64 (u64+ (i64-vec-ref x i) 4843621399236968448)) 6755399441055744.0)))
         (windowed-pcm-tail! (f64-vec-set out i (f64* v (f64-vec-ref w i))) x w (fx+ i 1) n))))
 
-  ;; 4x-unrolled branch-free 0-ULP exact IEEE-754 integer-to-f64 windowing for validated PCM samples |x[i]| < 2^51
-  ;; (out at param #0 for zero PWF checks, single-exit stride-4 for #505 BCE, zero bare u64).
+  ;; 4x-unrolled branch-free 0-ULP exact IEEE-754 integer-to-f64 windowing for validated PCM samples |x[i]| < 2^51 (out at param #0 for zero PWF checks, single-exit stride-4 for #505 BCE, zero bare u64).
   (def- windowed-pcm! ((out !f64-vec) (x &i64-vec) (w f64-vec) (i i64) (n4 i64)) -> !f64-vec
     (if (fx>= i n4) out
       (let* ((v0 (f64- (bits->f64 (u64+ (i64-vec-ref x i) 4843621399236968448)) 6755399441055744.0))
@@ -172,8 +166,7 @@
       ((fx>= i n) out)
       (t (windowed (f64-vec-set out i (f64* (f64 (i64-vec-ref x (fx+ off i))) (f64-vec-ref w i))) x off w (fx+ i 1) n))))
 
-  ;; Single-backedge 8-accumulator same-lag autocorrelation loop (step-w == 8 -> lowered to 2x-unrolled 8-wide 512-bit
-  ;; AVX-512 %zmm SIMD = 16 f64 MACs/iter by xa-air-opt-lv-try-f64-red-wide, with zero shift-copy or extra buffer).
+  ;; Single-backedge 8-accumulator same-lag autocorrelation loop (step-w == 8 -> lowered to 2x-unrolled 8-wide 512-bit AVX-512 %zmm SIMD = 16 f64 MACs/iter by xa-air-opt-lv-try-f64-red-wide, with zero shift-copy or extra buffer).
   (def- lag-dot-w8 ((y &f64-vec) (k i64) (i i64) (stop8 i64)
                     (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> f64
     (if (fx>= i stop8)
@@ -202,8 +195,7 @@
              (s1 (lag-dot1 y k m8 m s0)))
         (autoc-fill8 y n (fx+ k 1) maxlag (f64-vec-set out k s1)))))
 
-  ;; Computes autocorrelation lags 0 .. maxlag of y[0 .. n) strictly in-bounds using non-FMA AVX-512/AVX2 lag-dot-w8
-  ;; for cross-target bit-exact determinism even when len(y) > n.
+  ;; Computes autocorrelation lags 0 .. maxlag of y[0 .. n) strictly in-bounds using non-FMA AVX-512/AVX2 lag-dot-w8 for cross-target bit-exact determinism even when len(y) > n.
   (def- autoc-simd ((y &f64-vec) (n i64) (maxlag i64)) -> f64-vec
     (let* ((m8 (fxand n -8))
            (r0a (if (fx> m8 0) (lag-dot-w8 y 0 0 m8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0))
@@ -221,12 +213,9 @@
   (def window-q15 ((w f64-vec)) -> i64-vec
     (q15-fill (i64-vec-make (len w) 0) w 0 (len w)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Levinson-Durbin
-  ;; ---------------------------------------------------------------------------
 
-  ;; LPC solutions: coefs[o - 1] holds the order-o predictor (coefficient j multiplies sample n-1-j), errors[o - 1]
-  ;; its prediction error; order is the highest order solved.
+  ;; LPC solutions: coefs[o - 1] holds the order-o predictor (coefficient j multiplies sample n-1-j), errors[o - 1] its prediction error; order is the highest order solved.
   (struct LpcSet (coefs (vec f64-vec)) (errors f64-vec) (order i64))
 
   ;; Windows x[0 .. n) into caller-owned scratch y[0 .. n) and returns y (no-op if n is out of bounds).
@@ -314,9 +303,7 @@
                      (f64 (fx* o overhead)))))
         (if (f64< b bits) (best-loop ls n overhead (fx+ o 1) o b) (best-loop ls n overhead (fx+ o 1) best bits)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Quantization
-  ;; ---------------------------------------------------------------------------
 
   ;; Largest |c[j]| for j < order (propagates NaN immediately so quantize rejects non-finite predictors).
   (def- cmax ((c f64-vec) (j i64) (order i64) (acc f64)) -> f64
@@ -334,8 +321,7 @@
              (q0 (f64-round-int v)) (q (cond ((fx> q0 hi) hi) ((fx< q0 lo) lo) (t q0))))
         (quant-vec c (fx+ j 1) order scale lo hi (f64- v (f64 q)) (i64-vec-set dst j q)))))
 
-  ;; Quantizes the order-order predictor c to precision bits (2..15): returns (shift . coefficients), or a shift
-  ;; of -1 when the coefficients are all zero, not finite, out of bounds, or would need a negative shift.
+  ;; Quantizes the order-order predictor c to precision bits (2..15): returns (shift . coefficients), or a shift of -1 when the coefficients are all zero, not finite, out of bounds, or would need a negative shift.
   (def quantize ((c f64-vec) (order i64) (precision i64)) -> (pair i64 i64-vec)
     (if (or (fx<= order 0) (fx> order (f64-vec-len c)) (fx< precision 2) (fx> precision 15))
       (cons -1 (i64-vec-make 0 0))

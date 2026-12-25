@@ -589,8 +589,7 @@
          (let ((opc (dec/decinsn-subop i)) (pp (dec/decinsn-cc i)))
            (or (fx= opc 40) (fx= opc 41) (and (fx= pp 1) (or (fx= opc 111) (fx= opc 127)))))))
 
-  ;; Audit pinned `xmm14/15` vs YMM width consistency: if `Lx64_abs_f32`/`Lx64_span_f32` are pinned with 16-byte
-  ;; `vmovdqa`, reject any 32-byte YMM instruction in `insns` reading `ymm14`/`ymm15` (upper 128b would be zeroed!).
+  ;; Audit pinned `xmm14/15` vs YMM width consistency: if `Lx64_abs_f32`/`Lx64_span_f32` are pinned with 16-byte `vmovdqa`, reject any 32-byte YMM instruction in `insns` reading `ymm14`/`ymm15` (upper 128b would be zeroed!).
   (def- audit-ymm-pin-loop ((nm str) (insns (list dec/DecInsn)) (rel-map (map i64 str))
                             (pin16 bool) (ymm-rd-pin bool)) -> (list str)
     (if (null insns)
@@ -690,8 +689,7 @@
               (audit-no-mid-epilogue-jumps nm (cdr insns) ep-spans m errs)))
           (audit-no-mid-epilogue-jumps nm (cdr insns) ep-spans m errs)))))
 
-  ;; Verify canonical MXCSR entry sequence at `iv[8..13]`, zero mid-body `vldmxcsr`, `vzeroupper` before every `ret`,
-  ;; AND zero branches into the middle of any FP epilogue `(vzeroupper_pc, ret_pc]` (H2!).
+  ;; Verify canonical MXCSR entry sequence at `iv[8..13]`, zero mid-body `vldmxcsr`, `vzeroupper` before every `ret`, AND zero branches into the middle of any FP epilogue `(vzeroupper_pc, ret_pc]` (H2!).
   (def- audit-fp-mxcsr ((nm str) (insns (list dec/DecInsn)) (iv (vec dec/DecInsn)) (rel-map (map i64 str))
                         (fbytes i64) (ret-idxs (list i64))) -> (list str)
     (let ((n (len iv)))
@@ -794,8 +792,7 @@
                     (t cur))))
         (build-vucomi-ok iv (fx+ i 1) n nxt (u8-vec-set out i cur)))))
 
-  ;; Audit CFG targets, loop back-edges (including certified IR count bound!), EFLAGS provenance on `vucomis*`,
-  ;; and dominating `#DE` guards with strictly-forward targets on every `OP-IDIV` (H5, M2).
+  ;; Audit CFG targets, loop back-edges (including certified IR count bound!), EFLAGS provenance on `vucomis*`, and dominating `#DE` guards with strictly-forward targets on every `OP-IDIV` (H5, M2).
   (def- audit-cfg-and-idiv ((nm str) (iv (vec dec/DecInsn)) (off-idx (map i64 i64)) (tgts (map i64 i64))
                             (ps i32-vec) (pc i32-vec) (vok u8-vec) (idx i64) (n i64)
                             (max-be i64) (be-cnt i64) (errs (list str))) -> (list str)
@@ -829,8 +826,7 @@
         (audit-cfg-and-idiv nm iv off-idx tgts ps pc vok (fx+ idx 1) n max-be
                             (if is-be (fx+ be-cnt 1) be-cnt) (ac/add-err errs e)))))
 
-  ;; Verify `OP-IDIV` at `idx` (`divisor` in `r-div`) is preceded by `cdq`, dominated by zero & `INT32_MIN/-1` guards,
-  ;; AND BOTH guard `je` branches jump strictly FORWARD past `idiv` (M2!).
+  ;; Verify `OP-IDIV` at `idx` (`divisor` in `r-div`) is preceded by `cdq`, dominated by zero & `INT32_MIN/-1` guards, AND BOTH guard `je` branches jump strictly FORWARD past `idiv` (M2!).
   (def- audit-idiv-guard ((nm str) (iv (vec dec/DecInsn)) (idx i64) (r-div i64)) -> str
     (if (fx< idx 7)
       (cat "x64_audit: unguarded idiv in " nm)
@@ -880,8 +876,7 @@
                       (fx= (dec/decinsn-dst a3) 14) (fx= (dec/decinsn-src1 a3) 1) (fx= (dec/decinsn-width a3) 4))))
         (if ok nil (list (cat "x64_audit: missing canonical ABI arg binding rbx/r12/r13/r14 in " nm))))))
 
-  ;; Reject any mid-body write to immutable ABI base registers `rbx (3)`, `r12 (12)`, `r13 (13)`, `r14 (14)`
-  ;; outside prologue arg binding (`idx in 14..17`) and epilogue callee-save restores (`ret - 7 .. ret - 4`).
+  ;; Reject any mid-body write to immutable ABI base registers `rbx (3)`, `r12 (12)`, `r13 (13)`, `r14 (14)` outside prologue arg binding (`idx in 14..17`) and epilogue callee-save restores (`ret - 7 .. ret - 4`).
   (def- check-proc-abi-const ((nm str) (insns (list dec/DecInsn)) (idx i64)
                               (ret-set (map i64 bool)) (errs (list str))) -> (list str)
     (if (null insns) errs
@@ -1072,8 +1067,7 @@
             (audit-direct-bodies p pfx (cdr sfxs) fmap rel-map ro-spans
                                  (append e5 (append e4 (append e3 (append e2 (append e1 (append e0 errs))))))))))))
 
-  ;; Full fail-closed sections 6.5 & 6.6 decoded object auditor for direct x86-64 AVX2/FMA ELF64 `.o` bytes.
-  ;; Returns `nil` when all checks pass, or a non-empty list of failure reasons.
+  ;; Full fail-closed sections 6.5 & 6.6 decoded object auditor for direct x86-64 AVX2/FMA ELF64 `.o` bytes. Returns `nil` when all checks pass, or a non-empty list of failure reasons.
   (def audit-x64-elf ((p sc/Program) (bs str)) -> (list str)
     (match (od/decode-x64-elf64 bs)
       ((res/Err m) (list m))

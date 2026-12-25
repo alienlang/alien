@@ -37,9 +37,7 @@
           ot-download-i32 ot-download-f32 ot-vram-used!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; Talker (t*), code predictor (c*) and Code2Wav (d*) hyper-parameters plus special token ids.
   (struct OtConfig
@@ -161,9 +159,7 @@
                      1 128 256 2 72 96 256 16 (list 8 5 4 3) (list 2 2) 0.00001 10000.0
                      ids (put (make-map) "tiny" 1510))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RPC helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Issues the space-joined command built from xs.
   (def- c! ((sess rt/RtSession) (xs (list any))) -> str (!io !net !try)
@@ -217,9 +213,7 @@
   (def- take-n ((xs (list i64)) (n i64)) -> (list i64)
     (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Weights (talker / code predictor BF16, Code2Wav FP32)
-  ;; ---------------------------------------------------------------------------
 
   ;; Loaded weights addressed by key ("tl.<l>.qkv", "c.head.<g>", "d.b.<i>.t", ...).
   (struct OtModel (cfg OtConfig) (w (map str i64)) (handles (list i64)) (load-ms f64) (bytes i64))
@@ -536,9 +530,7 @@
   (def ot-model-free! ((sess rt/RtSession) (m OtModel)) -> bool (!io !net !try)
     (free-all! sess (otmodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine: buffers, KV caches, captured per-frame CUDA Graph
-  ;; ---------------------------------------------------------------------------
 
   ;; Sampling baked into the frame graph: talker codebook 0 (temperature, top-k, top-p, repetition penalty) and code
   ;; predictor (temperature, top-k, top-p); temperature 0 = greedy argmax. tf32 opts the FP32 Code2Wav into single-pass TF32
@@ -587,8 +579,7 @@
         (kv-specs "t" 0 (otconfig-tl c) (fx* ms (fx* (otconfig-tnkv c) 128)) nil)
         (kv-specs "c" 0 (otconfig-cl c) (fx* (otconfig-cnkv c) (fx* 16 128)) nil))))
 
-  ;; Code2Wav scratch for up to dt frames per chunk (activation bound: 1920 dt x decoder_dim / 16; the direct convolutions
-  ;; need no im2col buffer).
+  ;; Code2Wav scratch for up to dt frames per chunk (activation bound: 1920 dt x decoder_dim / 16; the direct convolutions need no im2col buffer).
   (def- dec-specs ((c OtConfig) (dt i64) (mf i64)) -> (list any)
     (let* ((h (otconfig-dh c)) (act (fx* (fx* dt 1920) (fxshr (otconfig-ddim c) 4))))
       (list (list "dx" "f32" (fx* dt h)) (list "dxn" "f32" (fx* dt h)) (list "dqkv" "f32" (fx* dt (fx* 3 h)))
@@ -599,8 +590,7 @@
             (list "pcm" "f32" (fx* mf 1920)) (list "pcm16" "f32" (fx* mf 1280))
             (list "taps" "f32" 128))))
 
-  ;; Creates an engine (talker context max-slots, max-frames frames, max-trail trailing text rows) and builds (and
-  ;; optionally captures) the frame graph.
+  ;; Creates an engine (talker context max-slots, max-frames frames, max-trail trailing text rows) and builds (and optionally captures) the frame graph.
   (def ot-engine-new! ((sess rt/RtSession) (m OtModel) (max-slots i64) (max-frames i64) (max-trail i64) (samp OtSampling)
                        (with-decoder bool) (use-graph bool)) -> (pair sym any) (!io !fs !net !try)
     (let ((r (xa-try (lambda () (engine-build sess m max-slots max-frames max-trail samp with-decoder use-graph)))))
@@ -652,9 +642,7 @@
     (tts/tts-set-i32! sess (ot-buf e "pos") 0 (list pos))
     (tts/tts-set-i32! sess (ot-buf e "delta") 0 (list delta)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Frame emission (decode, B = 1)
-  ;; ---------------------------------------------------------------------------
 
   ;; TTS_GEMV y = epilogue(x' . W^T), ldy = N (mode 0 bias, 1 residual, 2 SwiGLU; nw fuses RMSNorm into x').
   (def- gemv! ((sess rt/RtSession) (y i64) (x i64) (wt i64) (bias i64) (res i64) (nw i64) (n i64) (k i64) (mode i64) (eps f64)
@@ -675,8 +663,7 @@
       (gemv! sess h sw (w m (cat k "down")) 0 h 0 d f 1 eps ctl)
       t))
 
-  ;; Code-predictor pass p: input row (p 0 talker hidden, p 1 codebook-0 embedding, p >= 2 codebook p-1 embedding) ->
-  ;; 5 layers -> (p >= 1) final norm + head p-1 -> (sample) codebook p.
+  ;; Code-predictor pass p: input row (p 0 talker hidden, p 1 codebook-0 embedding, p >= 2 codebook p-1 embedding) -> 5 layers -> (p >= 1) final norm + head p-1 -> (sample) codebook p.
   (def- cp-pass! ((sess rt/RtSession) (e OtEngine) (p i64) (sample bool)) -> bool (!io !net !try)
     (let* ((m (otengine-model e)) (c (otmodel-cfg m)) (ctl (ot-buf e "ctl")) (sp (otengine-samp e)))
       (c! sess (list "OT_CP_INPUT" (ot-buf e "ch") (ot-buf e "past") (w m "t.codec_emb") (otconfig-tv c) (w m "c.emb")
@@ -697,8 +684,7 @@
     (if (fx>= l (otconfig-cl (otmodel-cfg (otengine-model e)))) t
       (let ((_l (cp-layer! sess e l p))) (cp-layers! sess e (fx+ l 1) p))))
 
-  ;; One talker decode layer: [RMSNorm + qkv] [QK-norm + RoPE + KV + attention] [o + residual] [RMSNorm + router +
-  ;; top-K] [routed + shared gate/up] [down + combine + residual].
+  ;; One talker decode layer: [RMSNorm + qkv] [QK-norm + RoPE + KV + attention] [o + residual] [RMSNorm + router + top-K] [routed + shared gate/up] [down + combine + residual].
   (def- talker-layer! ((sess rt/RtSession) (e OtEngine) (l i64)) -> bool (!io !net !try)
     (let* ((m (otengine-model e)) (c (otmodel-cfg m)) (k (cat "tl." (str l) ".")) (ctl (ot-buf e "ctl")) (eps (otconfig-eps c))
            (d (otconfig-td c)) (nh (otconfig-tnh c)) (nkv (otconfig-tnkv c)) (qw (fx* 128 (fx+ nh (fx* 2 nkv)))) (hd (fx* 128 nh))
@@ -776,9 +762,7 @@
            (ctl (ot-download-i32 sess (ot-buf e "ctl") 6)))
       (if (or (fx= (nth 4 ctl) 1) (fx>= (fx+ done n) mx) (fx<= n 0)) (ot-frame-count! sess e) (gen-loop! sess e (fx+ done n) mx chunk))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Talker inputs from the Thinker (HF generate semantics)
-  ;; ---------------------------------------------------------------------------
 
   ;; GEMM y[M, N] = x[M, K] W[N, K]^T (+ bias), output dtype of y.
   (def- lt! ((sess rt/RtSession) (x i64) (wt i64) (y i64) (m i64) (n i64) (k i64) (bias i64)) -> bool (!io !net !try)
@@ -878,9 +862,7 @@
       (tts/tts-set-i32! sess (ot-buf e "ntrail") 0 (list n))
       (free-all! sess (list zi ri))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Talker prefill (cuBLASLt + FlashAttention-2 + tensor-core grouped MoE)
-  ;; ---------------------------------------------------------------------------
 
   ;; Named prefill scratch for s rows.
   (def- pf-specs ((c OtConfig) (s i64)) -> (list any)
@@ -955,16 +937,13 @@
       (ok! "epoch pop" (rt/rt-epoch-pop sess nil))
       (if (eq (at r 0) 'ok) t (error (str (at r 1))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Teacher forcing (parity dumps)
-  ;; ---------------------------------------------------------------------------
 
   ;; Copies row 0 of src ([rows, d] bf16) into row dst-row of dst.
   (def- grab! ((sess rt/RtSession) (e OtEngine) (src i64) (rows i64) (dst i64) (dst-row i64) (d i64)) -> str (!io !net !try)
     (c! sess (list "TTS_GATHER" src (ot-buf e "zidx") rows dst dst-row 1 d)))
 
-  ;; Teacher-forces frames (list of 16-code lists) after a prefill without sampling and saves "th" [F+1, td],
-  ;; "lg0" [F+1, tv] and "cplg" [F, 15, cv] (bf16) to out-path: (ok . bytes).
+  ;; Teacher-forces frames (list of 16-code lists) after a prefill without sampling and saves "th" [F+1, td], "lg0" [F+1, tv] and "cplg" [F, 15, cv] (bf16) to out-path: (ok . bytes).
   (def ot-teacher-force! ((sess rt/RtSession) (e OtEngine) (frames (list any)) (out-path str)) -> (pair sym any) (!io !fs !net !try)
     (let* ((c (otmodel-cfg (otengine-model e))) (nf (length frames)) (td (otconfig-td c)) (tv (otconfig-tv c)) (cv (otconfig-cv c))
            (dth (alloc! sess "bf16" (fx* (fx+ nf 1) td))) (dlg (alloc! sess "bf16" (fx* (fx+ nf 1) tv)))
@@ -998,12 +977,9 @@
         (if (fx>= p 1) (grab! sess e (ot-buf e "clg") 1 dcp (fx+ (fx* k 15) (fx- p 1)) cv) "")
         (tf-cp! sess e (fx+ p 1) k dcp cv))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Code2Wav (FP32)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Code2Wav ops are built as command strings and issued in batches (EXT_MULTI: one round trip per batch instead of one per
-  ;; op, so the short transformer kernels are not starved by RPC latency).
+  ;; Code2Wav ops are built as command strings and issued in batches (EXT_MULTI: one round trip per batch instead of one per op, so the short transformer kernels are not starved by RPC latency).
   (def- multi! ((sess rt/RtSession) (cmds (list str))) -> bool (!io !net !try)
     (let ((_r (tts/tts-call! sess (cat "EXT_MULTI " (string-join cmds " ; "))))) t))
 
@@ -1056,15 +1032,13 @@
             (c1d e (list v (w m (cat k "p1")) (w m (cat k "p1b")) 0 0 0 0 0 0 p 0) (list t1 t1 h h4 1 1 0 h4 1))
             (c1d e (list p (w m (cat k "p2")) (w m (cat k "p2b")) a (w m (cat k "g")) 0 0 0 0 a 0) (list t1 t1 h4 h 1 1 0 h 0)))))
 
-  ;; Causal conv 0 (kernel 7) over the t4-row upsampled input ("db"); its epilogue applies block 1's input SnakeBeta, so "dc"
-  ;; holds snake(conv(u1)) (the raw output has no other consumer).
+  ;; Causal conv 0 (kernel 7) over the t4-row upsampled input ("db"); its epilogue applies block 1's input SnakeBeta, so "dc" holds snake(conv(u1)) (the raw output has no other consumer).
   (def- dec-c0 ((e OtEngine) (t4 i64)) -> str
     (let* ((m (otengine-model e)) (c (otmodel-cfg m)) (dd (otconfig-ddim c)))
       (c1d e (list (ot-buf e "db") (w m "d.c0") (w m "d.c0b") 0 0 0 0 (w m "d.b.1.s0.a") (w m "d.b.1.s0.ib") (ot-buf e "dc") 0)
            (list t4 t4 (otconfig-dh c) dd 7 1 6 dd 0))))
 
-  ;; Buffers of block i: residual stream x ("da" odd / "db" even), input snake s0(x) of the block in "dc" (odd) / "dd"
-  ;; (even), and the block snake buffer s (the other one) holding a1-snake of x for each residual unit.
+  ;; Buffers of block i: residual stream x ("da" odd / "db" even), input snake s0(x) of the block in "dc" (odd) / "dd" (even), and the block snake buffer s (the other one) holding a1-snake of x for each residual unit.
   (def- blk-buf ((e OtEngine) (i i64) (odd-name str) (even-name str)) -> i64
     (ot-buf e (if (fx= (fxmod i 2) 1) odd-name even-name)))
 
@@ -1088,8 +1062,7 @@
                    (blk-buf e i "dc" "dd") 0)
            (list t0 t0 ch ch 7 dil (fx* 6 dil) ch 0))))
 
-  ;; Part 2: x += conv1x1(q) + b2 in place; the epilogue also writes the next consumer's snake of x into s (unit jj + 1's a1,
-  ;; else block i + 1's s0, else the final snake before the output conv).
+  ;; Part 2: x += conv1x1(q) + b2 in place; the epilogue also writes the next consumer's snake of x into s (unit jj + 1's a1, else block i + 1's s0, else the final snake before the output conv).
   (def- dec-res-pw ((e OtEngine) (i i64) (jj i64) (t0 i64)) -> str
     (let* ((m (otengine-model e)) (kk (cat "d.b." (str i) ".r" (str jj) ".")) (ch (fxshr (otconfig-ddim (otmodel-cfg m)) i))
            (x (blk-buf e i "da" "db"))
@@ -1110,8 +1083,7 @@
   (def- fused-res ((e OtEngine) (i i64)) -> bool
     (and (fx= (fxshr (otconfig-ddim (otmodel-cfg (otengine-model e))) i) 96) (not (otsampling-tf32 (otengine-samp e)))))
 
-  ;; Fused residual unit jj of block i: q = snake_a2(conv7_dil(s) + b1) stays on chip, x += conv1x1(q) + b2, and the next
-  ;; consumer's snake of x goes to the other snake buffer (the units alternate between the two, starting from s).
+  ;; Fused residual unit jj of block i: q = snake_a2(conv7_dil(s) + b1) stays on chip, x += conv1x1(q) + b2, and the next consumer's snake of x goes to the other snake buffer (the units alternate between the two, starting from s).
   (def- dec-res-fused ((e OtEngine) (i i64) (jj i64) (dil i64) (t0 i64)) -> str
     (let* ((m (otengine-model e)) (kk (cat "d.b." (str i) ".r" (str jj) ".")) (ch (fxshr (otconfig-ddim (otmodel-cfg m)) i))
            (odd (fx= (fxmod jj 2) 0)) (src (if odd (blk-buf e i "dd" "dc") (blk-buf e i "dc" "dd")))
@@ -1132,8 +1104,7 @@
   (def- pcm-len-go ((rs (list i64)) (l i64)) -> i64
     (if (null rs) l (pcm-len-go (cdr rs) (fx* (fx- l 1) (car rs)))))
 
-  ;; Emits Code2Wav for t0 frames of codes (rows [row-off, row-off + t0) of an i32 [*, 16] slot) into "dpcm"; returns
-  ;; the sample count.
+  ;; Emits Code2Wav for t0 frames of codes (rows [row-off, row-off + t0) of an i32 [*, 16] slot) into "dpcm"; returns the sample count.
   (def ot-decode-ops! ((sess rt/RtSession) (e OtEngine) (codes i64) (row-off i64) (t0 i64)) -> i64 (!io !net !try)
     (if (or (fx< t0 1) (fx> t0 (otengine-dec-t e))) (error "qwen3_omni_talker: Code2Wav chunk exceeds the engine decode size") nil)
     (let* ((t4 (fx* 4 t0)) (l1 (blk-rows e 1 t4)) (l2 (blk-rows e 2 l1)) (l3 (blk-rows e 3 l2)) (l4 (blk-rows e 4 l3)))
@@ -1142,8 +1113,7 @@
                                                                                                     (append (dec-block e 4 l3) (list (dec-final e l4))))))))
       l4))
 
-  ;; Stage profile of ot-decode-ops! (a SYNC after every stage): list of (stage . ms) in execution order; the residual-unit
-  ;; rows sum the three units of a block.
+  ;; Stage profile of ot-decode-ops! (a SYNC after every stage): list of (stage . ms) in execution order; the residual-unit rows sum the three units of a block.
   (def ot-decode-profile! ((sess rt/RtSession) (e OtEngine) (codes i64) (row-off i64) (t0 i64)) -> (list any) (!io !net !try)
     (let* ((t4 (fx* 4 t0)) (l1 (blk-rows e 1 t4)) (l2 (blk-rows e 2 l1)) (l3 (blk-rows e 3 l2)) (l4 (blk-rows e 4 l3))
            (a (sync-ns! sess)) (b (timed! sess (dec-front e codes row-off t0))) (c (timed! sess (dec-up e 0 (ot-buf e "dxn") t0)))
@@ -1174,8 +1144,7 @@
       (let* ((a (sync-ns! sess)) (b (timed! sess (list (dec-res-k7 e i jj dil t0)))) (c (timed! sess (list (dec-res-pw e i jj t0)))))
         (cons (ns-ms a b) (ns-ms b c)))))
 
-  ;; Decodes frames [0, n) of codes (default engine "hist") into "pcm" with chunked_decode semantics (300 frames + 25
-  ;; left context); returns the sample count.
+  ;; Decodes frames [0, n) of codes (default engine "hist") into "pcm" with chunked_decode semantics (300 frames + 25 left context); returns the sample count.
   (def ot-decode! ((sess rt/RtSession) (e OtEngine) (codes i64) (n i64)) -> i64 (!io !net !try)
     (dec-chunks! sess e (if (fx= codes 0) (ot-buf e "hist") codes) 0 n 0))
 

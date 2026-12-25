@@ -21,9 +21,7 @@
           sd-generate-graph! sd-generate-jump!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Small pure helpers and 256-bit byte-set operations
-  ;; ---------------------------------------------------------------------------
 
   ;; Tail accumulator building a list of n copies of v.
   (def- rep-go ((v any) (n i64) (acc (list any))) -> (list any)
@@ -100,9 +98,7 @@
   (def- bs-word () -> any
     (bs-add (bs-union (bs-union (bs-range 65 90) (bs-range 97 122)) (bs-digit)) 95))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure-Alien Regex Parser -> AST
-  ;; ---------------------------------------------------------------------------
 
   ;; Parses a single backslash escape at index i (after '\'): returns (ok bs next-i) or (err msg).
   (def- parse-esc ((pat str) (i i64)) -> (list any)
@@ -305,9 +301,7 @@
             ((not (fx= (nth 2 r) (len clean))) (cons 'err "unexpected ')' in regex"))
             (t (cons 'ok (nth 1 r))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Alphabet Equivalence Partitioning -> Thompson NFA -> Minimized Live DFA
-  ;; ---------------------------------------------------------------------------
 
   ;; Collects all distinct byte sets appearing in AST into map key -> bs.
   (def- collect-bs ((ast any) (m any)) -> any
@@ -579,8 +573,8 @@
           ((fx>= (fx+ s 1) n) (list 'ok adj rem))
           (t (build-rev-adj n tr-v (fx+ s 1) (at tr-v (fx+ s 1)) adj (fx- rem 1)))))
 
-  ;; @opt-hot
   ;; Reverse BFS marking all states reachable backwards from accepting states (exact parent budget: 1/seed + 1/edge).
+  ;; @opt-hot
   (def- rev-bfs ((rev vec) (stk !i64-vec) (sp i64) (es (list i64)) (seen !i64-vec) (rem i64)) -> (list any)
     (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
           ((pairp es)
@@ -648,16 +642,16 @@
                   ((and (fx= g pg) (fx= (fx+ hi 1) plo)) (state-sig-go (cdr rs) grp lo phi pg acc))
                   (t (state-sig-go (cdr rs) grp lo hi g (cons (cat (str plo) "-" (str phi) ":" (str pg)) acc)))))))))
 
-  ;; @opt-hot
   ;; Assigns contiguous new ids 0..m-1 into flat i64-vec g2id with start group fixed to 0.
+  ;; @opt-hot
   (def- order-groups ((ids (list i64)) (grp i64-vec) (g2id !i64-vec) (nxt i64)) -> (list any)
     (if (null ids) (list nxt g2id)
       (let ((g (i64-vec-ref grp (car ids))))
         (if (fx>= (i64-vec-ref g2id g) 0) (order-groups (cdr ids) grp g2id nxt)
           (order-groups (cdr ids) grp (put g2id g nxt) (fx+ nxt 1))))))
 
-  ;; @opt-hot
   ;; Picks one representative old state for each new state id into a flat i64-vec (0 PWF fallbacks).
+  ;; @opt-hot
   (def- group-reps-v ((ids (list i64)) (grp i64-vec) (g2id i64-vec) (reps !i64-vec)) -> i64-vec
     (if (null ids) reps
       (let ((nid (i64-vec-ref g2id (i64-vec-ref grp (car ids)))))
@@ -679,8 +673,8 @@
   (def- fill-run-i64 ((nrow !i64-vec) (c i64) (hi i64) (v i64)) -> !i64-vec
     (if (fx> c hi) nrow (fill-run-i64 (put nrow c v) (fx+ c 1) hi v)))
 
-  ;; @opt-hot
   ;; Builds minimized accept i64-vec (0/1) directly from flat acc-v and reps-v (0 PWF fallbacks).
+  ;; @opt-hot
   (def- build-min-acc ((m i64) (acc-v i64-vec) (reps i64-vec) (i i64) (out !i64-vec)) -> !i64-vec
     (if (fx>= i m) out (build-min-acc m acc-v reps (fx+ i 1) (put out i (i64-vec-ref acc-v (i64-vec-ref reps i))))))
 
@@ -771,9 +765,7 @@
     (let ((s (sd-dfa-step-bytes dfa (get dfa 'start) text)))
       (and (fx>= s 0) (fx= (i64-vec-ref (get dfa 'accept) s) 1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure-Alien JSON-Schema -> Regex Compiler (objects, arrays, enums, oneOf, tools)
-  ;; ---------------------------------------------------------------------------
 
   ;; Escapes literal string s for exact matching in regex syntax.
   (def- re-escape ((s str)) -> str (re-esc-go s 0 (len s) nil))
@@ -1158,9 +1150,7 @@
                       "properties" (map "tool" (map "const" nm) "arguments" pm))))
         (build-tool-branches (cdr tools) (cons br acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fast Pure-Alien Llama-3.1 Vocabulary Loader & Decoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds GPT-2 byte-level BPE reverse map: UTF-8 char string -> raw byte (0..255).
   (def- build-u2b () -> any
@@ -1386,9 +1376,7 @@
       (let ((id (car ids)))
         (decode-go toks v (cdr ids) (if (and (fx>= id 0) (fx< id v)) (cons (pvec-ref toks id) acc) acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Token-Level Transition Indexer, Jump-Forward Prefix Extractor & Multi-Schema Packer
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns target state u >= 0 iff every printable ASCII byte except '"' and '\' maps to u in state s, else -1.
   (def- ascii-uniform-tgt ((trans i64-vec) (s i64)) -> i64
@@ -1414,13 +1402,13 @@
             ((fx= (ascii-uniform-tgt trans u) u) u)
             (t -1))))
 
-  ;; @opt-hot
   ;; Copies precomputed ascii-str bitmask into row s of bm.
+  ;; @opt-hot
   (def- copy-bm-row ((bm !i64-vec) (src i64-vec) (dst-base i64) (w i64) (words i64)) -> !i64-vec
     (if (fx>= w words) bm (copy-bm-row (put bm (fx+ dst-base w) (i64-vec-ref src w)) src dst-base (fx+ w 1) words)))
 
-  ;; @opt-hot
   ;; Sets next_state[s * V + t] = s for every pure ASCII string token t.
+  ;; @opt-hot
   (def- fill-ascii-ns ((ns !i32-vec) (atoks i64-vec) (base i64) (s i64) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) ns (fill-ascii-ns (put ns (fx+ base (i64-vec-ref atoks i)) s) atoks base s (fx+ i 1) n)))
 
@@ -1646,12 +1634,10 @@
       (let* ((k (car ks)) (val (get src k)))
         (shift-jumps src (cdr ks) off (put dst (fx+ k off) (cons (car val) (fx+ (cdr val) off)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fast Sparse-Aware Binary Serialization & GPU Upload / RPC Wrappers
-  ;; ---------------------------------------------------------------------------
 
-  ;; @opt-hot
   ;; Packs an i64-vec of u32 bitmask words directly into a single pre-sized !strbuf (0 intermediate strings).
+  ;; @opt-hot
   (def- pack-u32-sb ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb) (pack-u32-sb v (fx+ i 1) n (strbuf-push-u32! sb (i64-vec-ref v i)))))
 
@@ -1674,8 +1660,8 @@
           (pack-ns-row ns bm z32 ns-base bm-base (fx+ w 1) words v (strbuf-push-str! sb z32))
           (pack-ns-row ns bm z32 ns-base bm-base (fx+ w 1) words v (pack-ns-word ns (fx+ ns-base t0) (fx+ ns-base t1) sb))))))
 
-  ;; @opt-hot
   ;; Encodes one non-zero 32-token slice of next_state directly into !strbuf with zero string allocations.
+  ;; @opt-hot
   (def- pack-ns-word ((ns i32-vec) (i i64) (hi i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i hi) sb (pack-ns-word ns (fx+ i 1) hi (strbuf-push-u32! sb (fxand (i32-vec-ref ns i) 4294967295)))))
 
@@ -1742,12 +1728,9 @@
     (map 'states states-h 'bitmask (get ggram 'bitmask) 'next (get ggram 'next)
          'row-map row-map-h 'num-states (get ggram 'num-states) 'err (get ggram 'err) 'advance advance-p))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-Sync On-GPU CUDA-Graph Constrained Decode & Jump-Forward Engine
-  ;; ---------------------------------------------------------------------------
 
-  ;; Prefills B prompts into static rows 0..B-1 of engine e (without grammar masking on prefill tokens);
-  ;; returns the sampled first token of each prompt when want-first is t.
+  ;; Prefills B prompts into static rows 0..B-1 of engine e (without grammar masking on prefill tokens); returns the sampled first token of each prompt when want-first is t.
   (def- prefill-batch! ((sess rt/RtSession) (e any) (prompts (list any)) (nb i64) (b i64)
                         (temp f64) (topp f64) (seed i64) (acc (list i64))) -> (list i64) (!io !net !try)
     (if (null prompts)
@@ -1807,8 +1790,7 @@
            (hist (l3/l3-alloc! sess "i32" (_cu/imax 1 (fx* (_cu/imax 1 steps) b))))
            (ctr (l3/l3-alloc! sess "u32" 1))
            (_zc (l3/l3-call! sess (jn (list "SV_ZERO" ctr 1))))
-           ;; Initialize steady-state decode metadata for batch B: ids=firsts, lidx=0..B-1, seg_row=0..B-1,
-           ;; seg_pos0=prompt_lens, seg_n=1, seg_tok0=0..B-1.
+           ;; Initialize steady-state decode metadata for batch B: ids=firsts, lidx=0..B-1, seg_row=0..B-1, seg_pos0=prompt_lens, seg_n=1, seg_tok0=0..B-1.
            (plens (prompt-lens prompts nil))
            (_m0 (sv/sv-set-i32! sess meta 0 firsts))
            (_m1 (sv/sv-set-i32! sess meta tmax (range 0 b)))
@@ -1843,8 +1825,7 @@
   (def- prompt-lens ((ps (list any)) (acc (list i64))) -> (list i64)
     (if (null ps) (reverse acc) (prompt-lens (cdr ps) (cons (length (car ps)) acc))))
 
-  ;; Runs constrained decoding with Jump-Forward deterministic multi-token injection on engine e (B = 1..max-seqs).
-  ;; Injects forced literal prefixes both at start-state (fused into prefill) and after every dynamic token.
+  ;; Runs constrained decoding with Jump-Forward deterministic multi-token injection on engine e (B = 1..max-seqs). Injects forced literal prefixes both at start-state (fused into prefill) and after every dynamic token.
   (def sd-generate-jump! ((sess rt/RtSession) (e any) (ggram any) (idx any) (prompts (list any))
                           (start-states (list i64)) (max-new i64) (temp f64) (topp f64) (seed i64)
                           (eos-ids (list i64))) -> any (!io !net !try)

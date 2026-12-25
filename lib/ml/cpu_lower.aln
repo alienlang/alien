@@ -150,8 +150,7 @@
       (let ((r (ew/cpu-fused-line verb (append refs args))))
         (if (eq (car r) 'ok) (cdr r) r))))
 
-  ;; True iff refs then args fit the wire kinds exactly: a ref takes a lowering ref string (opt-ref and
-  ;; none-ref also nil), i64 a fixnum, f64 an f64 and flag t or nil, with nothing left over on either side.
+  ;; True iff refs then args fit the wire kinds exactly: a ref takes a lowering ref string (opt-ref and none-ref also nil), i64 a fixnum, f64 an f64 and flag t or nil, with nothing left over on either side.
   ;; @opt-hot
   (def- fused-fast-ok-p ((kinds any) (refs any) (args any)) -> bool
     (cond
@@ -436,8 +435,7 @@
                    (line (ew/fmt-copy-strided ref 0 ns nst out-n 0 out-st)))
               (values (fast-reg-ref nr) (cons line ops) (fx+ nr 1))))))))
 
-  ;; Product of every dimension but the last: the GEMM row count M of a rank >= 2 operand. numel / K
-  ;; would collapse to 0 rows when K = 0 and leave a (.., M, N) output with an empty buffer.
+  ;; Product of every dimension but the last: the GEMM row count M of a rank >= 2 operand. numel / K would collapse to 0 rows when K = 0 and leave a (.., M, N) output with an empty buffer.
   ;; @opt-hot
   (def- leading-rows ((sh (list i64)) (acc i64)) -> i64
     (if (null (cdr sh)) acc (leading-rows (cdr sh) (fx* acc (car sh)))))
@@ -468,8 +466,7 @@
         (values rf ops nr)
         (emit1 (cat "FILL " (ew/dtype-token-str dt) " " (str (ten/tensor-numel tn)) " " (cdr rf)) ops nr))))
 
-  ;; Emits a GEMM for unbatched matmul info (ok-stripped fast-shape-matmul result), else broadcasts each
-  ;; operand to the batch shape and emits one BMM.
+  ;; Emits a GEMM for unbatched matmul info (ok-stripped fast-shape-matmul result), else broadcasts each operand to the batch shape and emits one BMM.
   (def- cpu-lower-bmm ((info any) (ash (list i64)) (bsh (list i64)) (in-refs (list str))
                        (ops (list str)) (nr i64)) -> (values any (list str) i64)
     (let ((batch-sh (cadr info))
@@ -488,8 +485,7 @@
                             " " (str m) " " (str n) " " (str k) " 0 0")
                        ops2 nr2))))))))
 
-  ;; Lowers matmul/bmm: one GEMM when B is rank 2 (A's leading dims fold into M), else a BMM over
-  ;; batch-broadcast operands.
+  ;; Lowers matmul/bmm: one GEMM when B is rank 2 (A's leading dims fold into M), else a BMM over batch-broadcast operands.
   (def- cpu-lower-matmul ((ins (list ten/Tensor)) (in-refs (list str)) (ops (list str)) (nr i64)) -> (values any (list str) i64)
     (let ((ash (ten/tensor-shape (car ins)))
           (bsh (ten/tensor-shape (cadr ins))))
@@ -502,8 +498,7 @@
             (values (cons 'err (cat "ml-run!: matmul shape error: " (cdr mr))) ops nr)
             (cpu-lower-bmm (cdr mr) ash bsh in-refs ops nr))))))
 
-  ;; Lowers transpose/permute/slice/expand of a packed source: the source ref itself when the view keeps
-  ;; the packed layout, else one COPY_STRIDED into a fresh contiguous register.
+  ;; Lowers transpose/permute/slice/expand of a packed source: the source ref itself when the view keeps the packed layout, else one COPY_STRIDED into a fresh contiguous register.
   (def- cpu-lower-view ((op sym) (ins (list ten/Tensor)) (in-refs (list str)) (attrs any)
                         (ops (list str)) (nr i64)) -> (values any (list str) i64)
     (let* ((src-sh (ten/tensor-shape (car ins)))
@@ -631,8 +626,7 @@
                 (ops7 (cons (cat "EW_TERNARY where " r-cond " " r-ninf " " r-zero) ops6)))
            (values (fast-reg-ref (fx+ nr 6)) ops7 (fx+ nr 7)))))))
 
-  ;; Delegates RecSys/HSTU/specialized ops to exec_rt's generic per-op lowering through fb, which returns
-  ;; #(ref ops nr) or (err . msg).
+  ;; Delegates RecSys/HSTU/specialized ops to exec_rt's generic per-op lowering through fb, which returns #(ref ops nr) or (err . msg).
   (def- cpu-lower-fallback ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str)) (attrs any)
                             (ops (list str)) (nr i64) (fb CpuFallback)) -> (values any (list str) i64)
     (let ((r (fb tn op ins in-refs attrs ops nr)))
@@ -1001,8 +995,7 @@
 
   ;; Transport-generic run and plan drivers
 
-  ;; Lowers and runs lazy CPU Tensor DAGs through transport callbacks (daemon RtSession or in-process
-  ;; RtFfiSession), freeing donated inputs and temporary uploads exactly as the batch contract requires.
+  ;; Lowers and runs lazy CPU Tensor DAGs through transport callbacks (daemon RtSession or in-process RtFfiSession), freeing donated inputs and temporary uploads exactly as the batch contract requires.
   (def (run-via !e) ((outputs (list ten/Tensor)) (donate-tensors (list ten/Tensor)) (cpu-fused bool)
                      (upload-fn (fn (ten/Tensor) (pair sym any) !e))
                      (batch-run-fn (fn ((list i64) (list i64) (list str)) (pair sym any) !e))
@@ -1028,8 +1021,7 @@
                         rb
                         (cons 'ok (ew/wrap-output-tensors outputs (cdr rb) nil)))))))))))))
 
-  ;; Lowers a CPU Tensor DAG with inputs bound to plan placeholders p:0.. and creates the plan through
-  ;; plan-create-fn, returning (ok . #(plan-id n-inputs out-dtypes out-shapes temp-hs ops)) or (err . msg).
+  ;; Lowers a CPU Tensor DAG with inputs bound to plan placeholders p:0.. and creates the plan through plan-create-fn, returning (ok . #(plan-id n-inputs out-dtypes out-shapes temp-hs ops)) or (err . msg).
   (def (plan-compile-via !e) ((inputs (list ten/Tensor)) (outputs (list ten/Tensor))
                               (upload-fn (fn (ten/Tensor) (pair sym any) !e))
                               (plan-create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))

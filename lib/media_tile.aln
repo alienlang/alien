@@ -69,9 +69,7 @@
   (def tile-jpeg-scratch-bytes ((iw i64) (max-v i64)) -> i64
     (jtg/tile-jpeg-scratch-bytes iw max-v))
 
-  ;; ---------------------------------------------------------------------------
   ;; Common scalar, byte-order, and CRC-32 helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Smaller of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -195,9 +193,7 @@
     (and (png-ascii-alpha? (byte data off)) (png-ascii-alpha? (byte data (fx+ off 1)))
          (png-ascii-alpha? (byte data (fx+ off 2))) (png-ascii-alpha? (byte data (fx+ off 3)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Header-only media-probe across PNG, JPEG, WebP, GIF, and BMP
-  ;; ---------------------------------------------------------------------------
 
   ;; Scans PNG pre-IDAT chunks (header-only probe; full post-IDAT validation runs in png-scan-chunks).
   (def- probe-png-chunks ((data str) (n i64) (pos i64) (ct i64) (has-trns bool) (ori i64)
@@ -300,8 +296,7 @@
                               (probe-jpeg-loop data n end lim w h nf-fl (if (fx> r 0) r -1) (fx+ segs 1) rw2)))
                            (t (probe-jpeg-loop data n end lim w h nf-fl ori (fx+ segs 1) rw2)))))))))))))
 
-  ;; Unified VP8X chunk walker for both probe (region?=nil) and region decode (region?=t).
-  ;; Returns WebpChunk with kind in {'none, 'vp8, 'vp8l}, payload [start..end), and resolved EXIF orientation.
+  ;; Unified VP8X chunk walker for both probe (region?=nil) and region decode (region?=t). Returns WebpChunk with kind in {'none, 'vp8, 'vp8l}, payload [start..end), and resolved EXIF orientation.
   (def- webp-walk-vp8x ((data str) (riff-end i64) (pos i64) (cw i64) (ch i64) (anim bool) (region? bool)
                         (kind sym) (s0 i64) (e0 i64) (ori i64) (chunks i64) (rw i64)) -> (res/Result WebpChunk str)
     (cond
@@ -422,9 +417,7 @@
             ((bmp-sig? data) (probe-bmp data n lim))
             (t (err-r "tile: unrecognized image format")))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; PNG streaming decoder (non-interlaced 8-bit Gray/RGB/Palette8/RGBA)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parsed PNG streaming header + collected IDAT byte slices.
   (struct PngTileHdr
@@ -457,8 +450,7 @@
   ;; Immutable context for png-scan-chunks (cuts 14-param tailcalls to 9 params).
   (struct PngScanC (data str) (n i64) (w i64) (h i64) (ct i64) (lim TileLimits))
 
-  ;; Scans PNG chunks after IHDR collecting PLTE, tRNS, and <= 16,384 IDAT spans while pre-admitting memory and work.
-  ;; fl packs: bit0=has-plte, bit1=saw-trns, bit2=has-trns, bits3..4=idat-st; constructs PngTileHdr once at IEND.
+  ;; Scans PNG chunks after IHDR collecting PLTE, tRNS, and <= 16,384 IDAT spans while pre-admitting memory and work. fl packs: bit0=has-plte, bit1=saw-trns, bit2=has-trns, bits3..4=idat-st; constructs PngTileHdr once at IEND.
   (def- png-scan-chunks ((sc PngScanC) (pos i64) (fl i64) (plte u8-vec) (plte-n i64) (trns u8-vec)
                          (rev-idats (list (pair i64 i64))) (cnt i64) (rw i64)) -> (res/Result PngTileHdr str)
     (let ((data (pngscanc-data sc)) (n (pngscanc-n sc)) (w (pngscanc-w sc))
@@ -756,9 +748,7 @@
                   (png-stream-loop (car zp) (u8-vec-make 0 0) 0 hdr cfg 0 0 0 sh0 (cdr zp)
                                    (u8-vec-make (fx* 2 (fx+ 1 rb)) 0) (u8-vec-make 0 0) init fold)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; JPEG streaming decoder (single-scan SOF0/SOF1 with all-component vertical halo)
-  ;; ---------------------------------------------------------------------------
 
   ;; Encodes component upsampling factor matching lib/jpeg.aln scale-code.
   (def- jpg-scale-code ((hi i64) (mh i64)) -> i64
@@ -1150,9 +1140,7 @@
                                   emp (i64-vec-make 4 0) 0 0 0 rs0 nil 0 emp emp
                                   0 sh0 (u8-vec-make (fx* (fx* iw sh0) obpp) 0) init fold))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Progressive JPEG (SOF2) region decode (132 B/block peak + single-MCU-row serial render)
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs 8x8 IDCT for block rows [by0..by1) of one progressive component into a local packed strip plane.
   (def- prog-idct-rows! ((coef i32-vec) (qzz i64-vec) (bw i64) (by0 i64) (bx i64) (by i64) (by1 i64)
@@ -1255,9 +1243,7 @@
                  (if (res/err-p r) (re-err r)
                    (mf/frame-make-packed rw-px rh ofmt (ok-get r) (mf/frame-limits rw-px rh (fx* rw-px rh) out-nb))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; WebP (VP8 lossy & VP8L lossless) bounded region decode
-  ;; ---------------------------------------------------------------------------
 
   ;; Parsed WebP RIFF image chunk locator (rejects VP8X+ALPH and animated WebP for region decode).
   (struct WebpChunk (kind sym) (start i64) (end i64) (ori i64))
@@ -1461,9 +1447,7 @@
             (decode-webp-vp8-region data (webpchunk-start ck) (webpchunk-end ck) rx ry rw-px rh lim)
             (decode-webp-vp8l-region data (webpchunk-start ck) (webpchunk-end ck) rx ry rw-px rh lim))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Composed thumbnail decode (JPEG 1/2-1/4-1/8 IDCT + PNG/WebP + EXIF orient + ResizeBilinear)
-  ;; ---------------------------------------------------------------------------
 
   ;; Thumbnail decode output carrying Frame, resolved EXIF orientation (1..8), and whether auto-orient was applied.
   (struct ThumbResult
@@ -1650,9 +1634,7 @@
                               (let ((pr (ok-get dr)))
                                 (thumb-finish-frame (car pr) ori auto-orient tw th lim (cdr pr))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public streaming region, strip, and thumbnail entrypoints
-  ;; ---------------------------------------------------------------------------
 
   ;; Decodes stored-orientation ROI [rx, rx+rw) x [ry, ry+rh) from PNG, JPEG (SOF0/SOF1/SOF2), or WebP (VP8/VP8L).
   (def media-decode-region ((data str) (rx i64) (ry i64) (rw i64) (rh i64)

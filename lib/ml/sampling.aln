@@ -63,9 +63,7 @@
     ;; Pending raw key or number bytes when a token ends inside a lexeme.
     (cur-key (? str)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deterministic Philox uniform draws (53-bit IEEE f64 in [0.0, 1.0))
-  ;; ---------------------------------------------------------------------------
 
   ;; Convert two unsigned 32-bit Philox words into a 53-bit uniform f64 in [0.0, 1.0).
   (def- u32-pair-to-uniform-f64 ((w0 i64) (w1 i64)) -> f64
@@ -92,9 +90,7 @@
   (def philox-uniform-4 ((seed i64) (round i64) (tag i64) (idx i64)) -> f64
     (philox-uniform-key (philox/rng-split (philox/rng-key-from-int seed) round) tag idx))
 
-  ;; ---------------------------------------------------------------------------
   ;; Canonical 9-stage sampling pipeline
-  ;; ---------------------------------------------------------------------------
 
   ;; Validate all numeric hyperparameters of SamplingConfig, failing closed on non-finite or out-of-range values.
   (def sampling-validate-config ((cfg SamplingConfig)) -> (pair sym any)
@@ -208,8 +204,7 @@
          (if (f64< p -1.0e-290) (f64* p 1.00000000000001) (num/f64-ninf))))
       (t 0.0)))
 
-  ;; Lean unmasked unpenalized top-k heap scanner: 99.5% of finite logits skip f64/ and heap access via (neg-lim <= x < raw-lo).
-  ;; NaN and +Inf fail (f64< x raw-lo); -Inf fails (f64>= x neg-lim); all fall through to exact validation.
+  ;; Lean unmasked unpenalized top-k heap scanner: 99.5% of finite logits skip f64/ and heap access via (neg-lim <= x < raw-lo). NaN and +Inf fail (f64< x raw-lo); -Inf fails (f64>= x neg-lim); all fall through to exact validation.
   (def- stage123-heap-fast ((logits (list f64)) (idx i64) (temp f64) (unit-t bool) (k i64)
                             (sz i64) (root-v f64) (raw-lo f64) (neg-lim f64) (heap !f64-vec)) -> (pair sym any)
     (if (null logits)
@@ -541,8 +536,7 @@
           (scale-shifted-temp cands (max-cand-val (cdr cands) (cdr (car cands))) temp nil)
           scaled))))
 
-  ;; Shared 9-stage core with input validation, returning ('onehot . best-id), ('ranked . after-k), or ('err . msg).
-  ;; Fast-paths unmasked, unpenalized greedy (temp == 0.0) and top-k heap scan without dense vocab allocation.
+  ;; Shared 9-stage core with input validation, returning ('onehot . best-id), ('ranked . after-k), or ('err . msg). Fast-paths unmasked, unpenalized greedy (temp == 0.0) and top-k heap scan without dense vocab allocation.
   (def- sample-pipeline-core ((logits (list f64)) (cfg SamplingConfig)
                               (seen (map i64 i64)) (valid-mask (? (list bool)))
                               (vocab-size i64)) -> (pair sym any)
@@ -669,8 +663,7 @@
               (sample-from-probs-f64v v (fx+ idx 1) n u ncum idx)))
           (sample-from-probs-f64v v (fx+ idx 1) n u cum last-pos)))))
 
-  ;; Run the full 9-stage pipeline and draw a deterministic token ID using Philox(seed, stream-id, step).
-  ;; Draws directly from ascending-ID surviving candidates (zero vocab-size allocation or full-vocab scan).
+  ;; Run the full 9-stage pipeline and draw a deterministic token ID using Philox(seed, stream-id, step). Draws directly from ascending-ID surviving candidates (zero vocab-size allocation or full-vocab scan).
   (def sample-token ((logits (list f64)) (cfg SamplingConfig)
                      (seen (map i64 i64)) (valid-mask (? (list bool)))
                      (stream-id i64) (step i64)) -> (pair sym any)
@@ -685,9 +678,7 @@
                                    (philox-uniform-draw (samplingconfig-seed cfg) stream-id step) 0.0 -1)))
         (t core))))
 
-  ;; ---------------------------------------------------------------------------
   ;; GrammarAllowSet
-  ;; ---------------------------------------------------------------------------
 
   ;; Populate an affine u8-vec allow mask with 1 at each valid token ID in allowed-ids.
   (def- fill-allow-mask-loop ((ids (list i64)) (vocab-size i64) (v !u8-vec)) -> (pair sym any)
@@ -723,9 +714,7 @@
                          (i64-vec-make 0 0) (i64-vec-make 0 0)
                          cache (pvec-empty) 0 0 0 0 nil nil))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounded-depth RFC 8259 JSON object PDA + token-level reverse BFS
-  ;; ---------------------------------------------------------------------------
   ;; Packed PDA state key (40 bits): mode 6b | depth 4b | stack 12b | fields 8b | active byte length 10b.
   ;; Modes 0..31 preserve the structural layout below; 32..63 are split Unicode escape phases.
   ;;   0=START, 1=OBJ_FIRST, 2=OBJ_NEXT, 3=KEY_STR, 4=KEY_ESC, 5=COLON,
@@ -1246,9 +1235,7 @@
                       (cons 'err "grammar unreachable for supplied vocab")
                       (cons 'ok gs))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dynamic JSON semantics: decoded object-key uniqueness and finite f64 numbers
-  ;; ---------------------------------------------------------------------------
 
   ;; Carry one immutable key map per container and a pending raw key or number across token boundaries.
   (type JsonHistory (pair (list (map str bool)) (? str)))
@@ -1497,9 +1484,7 @@
           (mark-valid-json (cdr ts) gs sid hist left (put m tid 1))
           (mark-valid-json (cdr ts) gs sid hist left m)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Grammar runtime interface (valid mask, advance, accept, min-close)
-  ;; ---------------------------------------------------------------------------
 
   ;; Copy just the dynamic cursor and cache while sharing the immutable grammar graph.
   (def- grammar-state-at ((gs GrammarState) (sid i64) (history JsonHistory)

@@ -72,9 +72,7 @@
     (lines (list str)) (out-regs (list i64)) (out-names (list str))
     (regs (map str i64)) (input-keys (list str)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Configuration Validation & Memory Accounting
-  ;; ---------------------------------------------------------------------------
 
   ;; Dot-interaction concatenated feature width D + T * (T + 1) / 2.
   (def quant-dlrm-inter-dim ((nt i64) (d i64)) -> i64
@@ -164,9 +162,7 @@
            (b32 (at m2 0)) (b16 (at m2 1)) (bq (at m2 2)))
       (make-quantmemorystats b32 b16 bq (f64/ (f64 b32) (f64 bq)) (f64/ (f64 b16) (f64 bq)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. O(N) End-to-End FP32 -> Quantized DLRM-V2 Packer
-  ;; ---------------------------------------------------------------------------
 
   ;; True when v is finite (neither NaN nor +/-Inf).
   (def- f64-finite-p ((v f64)) -> bool (f64= (f64- v v) 0.0))
@@ -357,9 +353,7 @@
            (stats (quant-dlrm-memory-stats cfg nrows)))
       (make-quantdlrmmodel cfg table-rows nrows emb-rb emb-q emb-qp bot-lys top-lys stats)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Single-File .safetensors v1 Serving Bundle Codec
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs an f32-vec as little-endian IEEE-754 f16 bytes into an affine !u8-vec.
   ;; @opt-hot
@@ -708,9 +702,7 @@
                                                         (cdr rbot) (cdr rtop)
                                                         (quant-dlrm-memory-stats cfg nrows)))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Fused End-to-End Serving Kernel Catalog & PLAN_CREATE Builder
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the exact 3 deduplicated PTX kernels required by cfg targeting arch.
   (def quant-dlrm-serve-kernels-for ((arch str) (cfg QuantDlrmCfg)) -> (list QuantDlrmKSpec)
@@ -847,9 +839,7 @@
       (make-quantdlrmplan (reverse (mr/mpe-rev p5)) (list out-r) (list "logits")
                           regs (quant-dlrm-serve-input-keys cfg))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Exact CPU FP64 Dequantized-Weight Reference
-  ;; ---------------------------------------------------------------------------
 
   ;; Inner dot product of x[m, 0..k) with dequantized INT4 W[j, 0..k) in exact FP64 order.
   ;; @opt-hot

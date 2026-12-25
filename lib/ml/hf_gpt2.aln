@@ -41,9 +41,7 @@
     (seq-len i64)
     (batch-size i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal validation and tensor helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates all Gpt2Config hyperparameters and raises an error on invalid values.
   (def- validate-gpt2-cfg ((cfg Gpt2Config)) -> bool
@@ -119,8 +117,7 @@
   (def- pure-ones-f32 ((shape (list i64))) -> ten/Tensor
     (ten/ml-eval-pure (ten/tensor-ones shape 'f32)))
 
-  ;; Applies either Conv1D [in, out] matmul or Linear [out, in] projection plus bias (ops/t-proj
-  ;; builds the same primitive graph and adds a GEMM_EPI eager CPU plan for Conv1D weights).
+  ;; Applies either Conv1D [in, out] matmul or Linear [out, in] projection plus bias (ops/t-proj builds the same primitive graph and adds a GEMM_EPI eager CPU plan for Conv1D weights).
   (def- proj-fwd ((x ten/Tensor) (w ten/Tensor) (b ten/Tensor) (use-conv1d bool)) -> ten/Tensor
     (ops/t-proj x w b nil (not use-conv1d)))
 
@@ -183,9 +180,7 @@
            (t (error "gpt2-generate: prompt tensor must have shape (T,) or (1, T)")))))
       (t (error "gpt2-generate: prompt-ids must be a non-empty list of i64 or Tensor"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; HuggingFace GPT-2 parameter initialization
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes one transformer block's HuggingFace-named weights and biases into params.
   (def- init-gpt2-blocks-loop ((cfg Gpt2Config) (key (pair i64 i64))
@@ -238,9 +233,7 @@
            (base1 (put (put base0 "transformer.ln_f.weight" ln-f-w) "transformer.ln_f.bias" ln-f-b)))
       (init-gpt2-blocks-loop cfg key 0 nl base1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; HuggingFace .safetensors save and load with Conv1D <-> Linear conversion
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff key is one of GPT-2's four per-block Conv1D projection weights.
   (def- conv1d-weight-key-p ((k str)) -> bool
@@ -406,12 +399,9 @@
             top-res
             (load-gpt2-blocks-loop cfg norm-map 0 nl (cdr top-res)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Full-sequence GPT-2 forward pass and cross-entropy loss
-  ;; ---------------------------------------------------------------------------
 
-  ;; Runs one GPT-2 Transformer block on x (B, T, D), returning (next-x (k-cache . v-cache) . gelu-cache).
-  ;; gelu-cache comes from the previous layer (nil first) so stacked layers share the GELU constants.
+  ;; Runs one GPT-2 Transformer block on x (B, T, D), returning (next-x (k-cache . v-cache) . gelu-cache). gelu-cache comes from the previous layer (nil first) so stacked layers share the GELU constants.
   (def- gpt2-block-prefill ((params (map str ten/Tensor)) (li i64) (x ten/Tensor)
                             (d i64) (nh i64) (dh i64) (eps f64) (conv1d bool)
                             (qkv-sh (list i64)) (out-sh (list i64)) (gelu-cache any))
@@ -514,9 +504,7 @@
               (flat-targets (ten/t-reshape target-ids (list bt))))
          (ops/t-cross-entropy flat-logits flat-targets ignore-index)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; KV-cached single-token incremental decoding and greedy generation
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs one GPT-2 Transformer block for 1 new token attending over cached (k-past . v-past).
   ;; caches is (attention-scale-cache . gelu-cache) from the previous layer (nil first); returns

@@ -21,8 +21,7 @@
   ;; The binary32 bit pattern (0 .. 2^32 - 1) of the f32 nearest to x.
   (def f32-bits ((x f64)) -> i64 (f64->f32-bits x))
 
-  ;; The f32 with bit pattern b (0 .. 2^32 - 1), as an f64. The value is preserved; a signaling NaN may come back
-  ;; quieted, which ADSP cannot observe.
+  ;; The f32 with bit pattern b (0 .. 2^32 - 1), as an f64. The value is preserved; a signaling NaN may come back quieted, which ADSP cannot observe.
   (def f32-of-bits ((b i64)) -> f64 (f32-bits->f64 b))
 
   ;; The binary64 bit pattern of x, 0 .. 2^64 - 1.
@@ -132,21 +131,18 @@
                (q2 (if (or (> r half) (and (= r half) (= (mod q 2) 1))) (+ q 1) q)))
           (* q2 unit)))))
 
-  ;; The exact integer n converted to the f32 nearest to it, rounded once with integer arithmetic (a magnitude
-  ;; that rounds to 2^128 or more is infinite).
+  ;; The exact integer n converted to the f32 nearest to it, rounded once with integer arithmetic (a magnitude that rounds to 2^128 or more is infinite).
   (def int-to-f32 ((n int)) -> f64
     (let* ((m (if (< n 0) (- 0 n) n))
            (r (round-bits m 24))
            (v (if (>= r (pow2 128)) (f64/ 1.0 0.0) (f64 r))))
       (if (< n 0) (f-neg v) v)))
 
-  ;; The exact integer n converted to the f64 nearest to it, rounded once with integer arithmetic (the IR's
-  ;; sources are 32- and 64-bit integers, far below the binary64 overflow threshold).
+  ;; The exact integer n converted to the f64 nearest to it, rounded once with integer arithmetic (the IR's sources are 32- and 64-bit integers, far below the binary64 overflow threshold).
   (def int-to-f64 ((n int)) -> f64
     (if (< n 0) (f-neg (f64 (round-bits (- 0 n) 53))) (f64 (round-bits n 53))))
 
-  ;; The saturating float-to-i32 conversion: NaN is 0, values at or above 2^31 are INT32_MAX, values below -2^31
-  ;; are INT32_MIN, and other values truncate toward zero.
+  ;; The saturating float-to-i32 conversion: NaN is 0, values at or above 2^31 are INT32_MAX, values below -2^31 are INT32_MIN, and other values truncate toward zero.
   (def f-to-i32 ((x f64)) -> i64
     (cond ((not (f64= x x)) 0)
           ((not (f64< x 2147483648.0)) 2147483647)

@@ -41,8 +41,7 @@
   (def dc-bwd-du-grid ((bsz i64) (k i64)) -> (list i64)
     (list (ceil-div k 16) (ceil-div bsz 16) 1))
 
-  ;; Grid dims (gx gy gz) for dc-bwd-dw-dbias (block 32x8x1: 32-wide C warp, 2 K-rows/thread, 8 split-B warps).
-  ;; Caps grid-y at 65535 (CUDA gridDim.y limit); kernel loops over K with grid-stride when K > 131070 (F >= 363).
+  ;; Grid dims (gx gy gz) for dc-bwd-dw-dbias (block 32x8x1: 32-wide C warp, 2 K-rows/thread, 8 split-B warps). Caps grid-y at 65535 (CUDA gridDim.y limit); kernel loops over K with grid-stride when K > 131070 (F >= 363).
   (def dc-bwd-dw-dbias-grid ((k i64) (c i64)) -> (list i64)
     (let ((gy (ceil-div k 2)))
       (list (ceil-div c 32) (if (fx> gy 65535) 65535 gy) 1)))
@@ -247,8 +246,7 @@
                             (shared-at sx (+ (* j 128) tid32)) acc))
              (set! j (+ j 1)))))
 
-  ;; FP32 body for dX: caches dU[b] and X[b, :, d_tile] in smem (F<=16, K<=512) for 0 global reads in i/j loop.
-  ;; Splits j < i and j > i to skip the diagonal (NaN-safe) while preserving 4-way FMA unrolling.
+  ;; FP32 body for dX: caches dU[b] and X[b, :, d_tile] in smem (F<=16, K<=512) for 0 global reads in i/j loop. Splits j < i and j > i to skip the diagonal (NaN-safe) while preserving 4-way FMA unrolling.
   (def- dc-dx-body-f32 () -> any
     `(let* ((b i64 (cast i64 (bid-x)))
             (tid i64 (cast i64 (tid-x)))
@@ -358,8 +356,7 @@
          (set! j (+ j 1)))
        (set! ,out-var acc)))
 
-  ;; Odd-D race-free row-pair body for 16-bit dX: CTA pidx owns rows (2*pidx, 2*pidx+1) of [B*F, D].
-  ;; Lone-row0 tail masked RMW relies on 4-byte-aligned device allocation padding (all alien-ml-rt buffers are 256B padded).
+  ;; Odd-D race-free row-pair body for 16-bit dX: CTA pidx owns rows (2*pidx, 2*pidx+1) of [B*F, D]. Lone-row0 tail masked RMW relies on 4-byte-aligned device allocation padding (all alien-ml-rt buffers are 256B padded).
   (def- dc-dx-odd-half ((dt sym)) -> any
     `(let* ((tid i64 (cast i64 (tid-x)))
             (hw i64 (shr nd 1))
@@ -400,8 +397,7 @@
                     (hi-mask u32 (shl (cast u32 65535) (cast u32 16))))
                (put! dx tidx (bit-or (bit-and prev hi-mask) (bit-and (shared-at stail 0) (cast u32 65535))))))))))
 
-  ;; Synthesizes the streaming dX backward kernel AST for dt in {f32, bf16, f16}.
-  ;; Guards slice lengths, positive dims, and kdim >= F*(F-1)/2 (division-free, overflow-proof) for unchecked launches.
+  ;; Synthesizes the streaming dX backward kernel AST for dt in {f32, bf16, f16}. Guards slice lengths, positive dims, and kdim >= F*(F-1)/2 (division-free, overflow-proof) for unchecked launches.
   (def dc-bwd-dx-ast ((dt sym)) -> any
     (let ((sty (if (dc-half-dt-p dt) 'u32 'f32))
           (kname (sym (cat "dc_bwd_dx_" (str dt)))))

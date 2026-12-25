@@ -22,9 +22,7 @@
           kernel-jagged-flash-hstu-f32-cfg
           kernel-jagged-flash-hstu-f32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes ceiling division ceil(a / b) for positive b without fixnum addition overflow.
   (def- ceil-div ((a i64) (b i64)) -> i64
@@ -60,9 +58,7 @@
       (t (ten/tensor-from-i64-list (list (fx+ batch 1))
                                    (uniform-offsets-loop 0 batch seq-len nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure reference evaluators (100% pure --caps none)
-  ;; ---------------------------------------------------------------------------
 
   ;; Evaluates jagged Flash-HSTU forward attention purely (zero daemon/IO), returning realized f32 Tensor.
   (def eval-hstu-attn-fwd ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
@@ -90,9 +86,7 @@
                      (ten/t-reshape (ten/t-slice packed 0 (fx* 3 n-qkv) (fx+ (fx* 3 n-qkv) b-num)) bsh))))
           (list dq dk dv db)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; High-level Fused Jagged Flash-HSTU Ops & Layers
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds a lazy fused jagged Flash-HSTU forward attention node on Q, K, V [total_L, H, D].
   (def hstu-flash-attn-fwd ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)
@@ -182,9 +176,7 @@
     (hstu-flash-stack-loop cfg params prefix 0 (rec/hstucfg-num-layers cfg)
                            jagged-x seq-offsets rel-bias-opt norm-mode))
 
-  ;; ---------------------------------------------------------------------------
   ;; Verified Alien-S-GPU PTX Kernel: Tiled Jagged Flash-HSTU Forward (f32)
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes the 3D launch grid (q_tiles, num_heads, batch_size) for kernel-jagged-flash-hstu-f32.
   (def jagged-flash-hstu-grid ((batch-size i64) (num-heads i64) (max-seq-len i64) (br i64)) -> (list i64)

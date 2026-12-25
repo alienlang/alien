@@ -254,8 +254,7 @@
 
   ;; ---- Relocation Type, `.bss` Section Binding & Per-Entry Target Binding Audits (M4) ----
 
-  ;; Verify every `.rela.text` relocation in `DISP`/`WRAP`/`COMBINED` carries an exact allowed type & addend,
-  ;; and every `adsp_x64_isa_state` / `.bss` reference binds `st_shndx == bss-idx` on a 32-bit `mov`.
+  ;; Verify every `.rela.text` relocation in `DISP`/`WRAP`/`COMBINED` carries an exact allowed type & addend, and every `adsp_x64_isa_state` / `.bss` reference binds `st_shndx == bss-idx` on a 32-bit `mov`.
   (def- audit-c11-relocs ((rels (list od/DecReloc)) (disp-map (map i64 dec/DecInsn))
                           (bss-idx i64) (allow-bss bool) (mode i64) (errs (list str))) -> (list str)
     (if (null rels) errs
@@ -398,8 +397,7 @@
       ((funcall pred (at iv i)) i)
       (t (find-idx-from iv (fx+ i 1) n pred))))
 
-  ;; Collect all `(store-idx . imm-val)` for every `adsp_x64_isa_state` store in probe, rejecting any store whose
-  ;; source register is NOT initialized immediately beforehand by `mov r_src, 1|2` with no intervening branch target!
+  ;; Collect all `(store-idx . imm-val)` for every `adsp_x64_isa_state` store in probe, rejecting any store whose source register is NOT initialized immediately beforehand by `mov r_src, 1|2` with no intervening branch target!
   (def- scan-probe-stores ((iv (vec dec/DecInsn)) (rel-map (map i64 od/DecReloc)) (bss-idx i64)
                            (targets (map i64 bool)) (i i64) (n i64)
                            (sts (list (pair i64 i64))) (errs (list str)))
@@ -437,8 +435,7 @@
           ((and hit (fx= sv 1)) (check-fail-reach (cdr sts) reach t))
           (t (check-fail-reach (cdr sts) reach has-s1))))))
 
-  ;; Verify all 4 CPUID/XGETBV predicates, exact branch polarities (`jb`, `jne`, `jne`, `je`), and CFG dominance
-  ;; inside `__<pfx>_x64_probe_isa` (H3).
+  ;; Verify all 4 CPUID/XGETBV predicates, exact branch polarities (`jb`, `jne`, `jne`, `je`), and CFG dominance inside `__<pfx>_x64_probe_isa` (H3).
   (def- audit-probe-cfg ((insns (list dec/DecInsn)) (rel-map (map i64 od/DecReloc)) (bss-idx i64)) -> (list str)
     (let* ((iv (insns-to-vec insns))
            (n (len iv))
@@ -496,8 +493,7 @@
                (sts (car sr)) (e-st (cdr sr))
                (pass-idx (fx+ c7 3))
                (s2-idx (fx+ pass-idx 1))
-               ;; Must have exact store-2 immediately at `pass-idx + 1`, with `pass-idx` NOT a branch target,
-               ;; AND strictly dominated from entry `0` by all 4 checks (`c0`, `c1`, `xg`, `c7`)!
+               ;; Must have exact store-2 immediately at `pass-idx + 1`, with `pass-idx` NOT a branch target, AND strictly dominated from entry `0` by all 4 checks (`c0`, `c1`, `xg`, `c7`)!
                (s2s (filter-store-val sts 2 nil))
                (dom-ok (and (fx< s2-idx n)
                             (null (map-get targets (dec/decinsn-off (at iv pass-idx))))
@@ -570,8 +566,7 @@
                                     (cons (cat "x64_audit_c11: entry " nm " illegally targets " tgt) errs)))))
           (check-entry-edges nm (cdr insns) rel-map pc-syms want-x64 want-c11 want-prb is-cached seen-x64 seen-c11 errs)))))
 
-  ;; Verify cached dispatcher entry `nm` loads `eax = adsp_x64_isa_state`, calls probe iff `eax == 0`
-  ;; (without clobbering `eax`), and jumps to `want-x64` ONLY when `cmp eax, 2; jne fallback` passes (H3).
+  ;; Verify cached dispatcher entry `nm` loads `eax = adsp_x64_isa_state`, calls probe iff `eax == 0` (without clobbering `eax`), and jumps to `want-x64` ONLY when `cmp eax, 2; jne fallback` passes (H3).
   (def- audit-entry-state-flow ((nm str) (insns (list dec/DecInsn)) (rel-map (map i64 od/DecReloc))
                                 (pc-syms (map i64 str)) (bss-idx i64) (want-x64 str) (want-prb str)) -> (list str)
     (if (fx< (len insns) 8)

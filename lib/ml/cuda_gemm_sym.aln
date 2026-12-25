@@ -25,9 +25,7 @@
           sym-gemm-kernel-names sym-gemm-kernel-name sym-gemm-ptx sym-gemm-c-block sym-gemm-launch
           sym-gemm-ep-flags sym-gemm-ep-p sym-gemm-tile sym-gemm-max-grid-y sym-gemm-ref)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
   ;; CTA tile edge in M and N for every kernel.
   (def sym-gemm-tile () -> i64 64)
@@ -58,8 +56,7 @@
   (struct SymLaunch (kernel str) (gx i64) (gy i64) (block i64) (sam i64) (sak i64) (sbk i64) (sbn i64)
           (flags i64))
 
-  ;; Launch of a packed row-major LT_GEMM (A [M,K] or [K,M] with ta, B [K,N] or [N,K] with tb); nil when the
-  ;; dtype, epilogue, a dimension or the grid is out of range. Mirrors rt_sym_gemm_plan in the runtime.
+  ;; Launch of a packed row-major LT_GEMM (A [M,K] or [K,M] with ta, B [K,N] or [N,K] with tb); nil when the dtype, epilogue, a dimension or the grid is out of range. Mirrors rt_sym_gemm_plan in the runtime.
   (def sym-gemm-launch ((dt sym) (m i64) (n i64) (k i64) (ta bool) (tb bool) (ep str)) -> any
     (let* ((name (sym-gemm-kernel-name dt)) (fl (sym-gemm-ep-flags ep))
            (gx (fx/ (fx+ n 63) 64)) (gy (fx/ (fx+ m 63) 64)) (lim 2147483647))
@@ -67,9 +64,7 @@
               (fx> gy (sym-gemm-max-grid-y))) nil
         (make-symlaunch name gx gy (if (eq dt 'f32) 256 128) (if ta 1 k) (if ta m 1) (if tb 1 n) (if tb k 1) fl))))
 
-  ;; ---------------------------------------------------------------------------
   ;; PTX text helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; A numbered f32 register.
   (def- f ((i i64)) -> str (cat "%f" (str i)))
@@ -118,8 +113,7 @@
           (_cu/ins "mov.u32 %r12, %ctaid.y") (_cu/ins "shl.b32 %r12, %r12, 6")
           (_cu/ins "mov.u32 %r25, sg_sa") (_cu/ins "mov.u32 %r26, sg_sb")))
 
-  ;; Geometry of one operand tile (rows of the M or N edge, bk columns along K) and its thread mapping.
-  ;; ld: shared row stride in elements; tr: true when shared memory holds the tile k-major ([k][row]).
+  ;; Geometry of one operand tile (rows of the M or N edge, bk columns along K) and its thread mapping. ld: shared row stride in elements; tr: true when shared memory holds the tile k-major ([k][row]).
   (struct Geo (bk i64) (threads i64) (esz i64) (ld i64) (ldt i64) (tr bool))
 
   ;; Registers of one operand: stride regs (row, k), tile row origin, global base / delta, map regs, smem.
@@ -130,8 +124,7 @@
   (def- lg ((x i64)) -> i64
     (if (fx<= x 1) 0 (fx+ 1 (lg (fx/ x 2)))))
 
-  ;; Thread mapping of one operand tile: k-contiguous operands spread lanes along k, row-contiguous ones
-  ;; along rows, so both layouts coalesce; per-element deltas (dr, dc) step through the tile.
+  ;; Thread mapping of one operand tile: k-contiguous operands spread lanes along k, row-contiguous ones along rows, so both layouts coalesce; per-element deltas (dr, dc) step through the tile.
   (def- operand-map ((g Geo) (o Opr)) -> (list str)
     (let* ((bk (geo-bk g)) (per-k (fx/ (geo-threads g) bk)) (per-r (fx/ (geo-threads g) 64))
            (pk (p (opr-pkc o))) (esz (geo-esz g)) (ld (geo-ld g)))
@@ -215,12 +208,9 @@
               (list (_cu/ins "bar.sync 0")) (funcall sto "1")
               (list (_cu/ins "bar.sync 0") (_cu/ins "setp.lt.u32 %p21, %r21, %r3") (_cu/ins "@%p21 bra.uni Lsg_loop"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 16-byte vector path of the 16-bit kernels
-  ;; ---------------------------------------------------------------------------
 
-  ;; Vector registers of one operand: uniform predicate, map regs, shared offset / step, global delta,
-  ;; row origin (tile origin obase plus r0) and the first of 8 prefetch b32 registers.
+  ;; Vector registers of one operand: uniform predicate, map regs, shared offset / step, global delta, row origin (tile origin obase plus r0) and the first of 8 prefetch b32 registers.
   (struct Vv (pv i64) (r0 i64) (c0 i64) (dr i64) (dc i64) (soff i64) (sd i64) (delta str) (obase str)
           (origin i64) (regs i64))
 
@@ -305,8 +295,7 @@
       (list (_cu/ins "@%p8 cvt.u32.u16 %r63, %h33") (_cu/ins "@%p8 shl.b32 %r63, %r63, 16") (_cu/ins (cat "@%p8 mov.b32 " fv ", %r63")))
       (list (_cu/ins (cat "@%p8 cvt.f32.f16 " fv ", %h33")))))
 
-  ;; Loads bias[colbase + off] into fv (0 when the column is out of range or there is no bias); pc is the
-  ;; column predicate the stores reuse. dt "f32" or a 16-bit dtype name.
+  ;; Loads bias[colbase + off] into fv (0 when the column is out of range or there is no bias); pc is the column predicate the stores reuse. dt "f32" or a 16-bit dtype name.
   (def- bias-col ((dt str) (off i64) (pc i64) (fv str)) -> (list str)
     (let ((esz (if (equal dt "f32") 4 2)))
       (append
@@ -344,9 +333,7 @@
         (t (list (_cu/ins (cat "cvt.rn." dt ".f32 %h34, %f41"))
                  (_cu/ins (cat "@%p17 st.global.u16 [%rd12+" (str off) "], %h34")))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Tensor-core kernels (bf16 / f16 operands, FP32 accumulation)
-  ;; ---------------------------------------------------------------------------
 
   ;; Accumulator register of warp sub-tile (mi, ni) element q.
   (def- tc-acc ((mi i64) (ni i64) (q i64)) -> str
@@ -453,9 +440,7 @@
               (main-loop 32 t 5120 ld sto (append (tc-kstep dt 0) (tc-kstep dt 1)))
               (tc-epilogue dt) (list (_cu/ins "ret") "}")))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Strict FP32 kernel
-  ;; ---------------------------------------------------------------------------
 
   ;; One k step of the 4x4 micro-tile: 4 A and 4 B shared loads, 16 fma.rn in fixed order.
   (def- f32-kstep ((kk i64)) -> (list str)
@@ -507,9 +492,7 @@
                          (for-range 0 16 (lambda ((kk i64)) -> (list str) (f32-kstep kk)) nil))
               (f32-epilogue) (list (_cu/ins "ret") "}")))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Module text, C rendering and the f64 reference
-  ;; ---------------------------------------------------------------------------
 
   ;; PTX lines of the whole module.
   (def- ptx-lines () -> (list str)
@@ -553,8 +536,7 @@
            (vr (if (and (fx= (fxand fl 2) 2) (or (f64< vb 0.0) (f64= vb 0.0))) 0.0 vb)))
       (if (fx= (fxand fl 4) 4) (f64/ vr (f64+ 1.0 (mp/exp (f64- 0.0 vr)))) vr)))
 
-  ;; f64 reference of D = act(op(A) @ op(B) (+ bias)), row-major [m, n]; an unsupported epilogue
-  ;; yields an empty vector.
+  ;; f64 reference of D = act(op(A) @ op(B) (+ bias)), row-major [m, n]; an unsupported epilogue yields an empty vector.
   (def sym-gemm-ref ((a f32-vec) (b f32-vec) (bias f32-vec) (m i64) (n i64) (k i64) (ta bool) (tb bool)
                      (ep str)) -> f32-vec
     (let ((fl (sym-gemm-ep-flags ep)))

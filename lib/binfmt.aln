@@ -121,9 +121,7 @@
   (def (binfmtlimits-with-max-work a) ((lim w/BinfmtLimits) (v a)) -> w/BinfmtLimits
     (w/binfmtlimits-with-max-work lim v))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified public data types
-  ;; ---------------------------------------------------------------------------
 
   ;; Normalized cross-format symbol record.
   (struct BinfmtSymbol
@@ -150,12 +148,9 @@
     (BfMachoFat (archs (vec macho/MachoFatArch)) (slices (vec macho/MachoFile)))
     (BfPe (file pe/PeFile) (sym-idx pe/PeAddrIndex)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Auto-detection, SHF_COMPRESSED decompression & unified inspection
-  ;; ---------------------------------------------------------------------------
 
-  ;; Sniff the binary format from magic bytes without full parsing ('elf, 'macho, 'macho-fat, 'pe, 'coff, or None).
-  ;; 1179403647 = little-endian "\x7fELF".
+  ;; Sniff the binary format from magic bytes without full parsing ('elf, 'macho, 'macho-fat, 'pe, 'coff, or None). 1179403647 = little-endian "\x7fELF".
   (def binfmt-detect ((s str)) -> (r/Option sym)
     (let ((n (len s)))
       (cond
@@ -294,9 +289,7 @@
   (def binfmt-inspect ((s str)) -> (r/Result BinfmtDoc str)
     (binfmt-inspect-opts s (w/binfmt-default-limits)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified metadata accessors
-  ;; ---------------------------------------------------------------------------
 
   ;; Return the format tag symbol ('elf, 'macho, 'macho-fat, 'pe, or 'coff).
   (def binfmt-kind ((doc BinfmtDoc)) -> sym
@@ -353,9 +346,7 @@
          ((r/None) (r/None))
          ((r/Some opt) (r/Some (+ (pe/peoptheader-image-base opt) (pe/peoptheader-entry-rva opt))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified symbol enumeration
-  ;; ---------------------------------------------------------------------------
 
   ;; Map ELF symbol type to unified kind symbol.
   (def- elf-sym-kind ((st i64)) -> sym
@@ -436,8 +427,7 @@
                   (if is-fwd 'forwarder 'export) 'global ".edata")
                 acc)))))
 
-  ;; Append PE imported symbols from one DLL onto acc as (remaining-budget . acc). A "dll!name" (or "dll!#ordinal")
-  ;; name is synthesized only while its bytes fit rem; later imports keep the bare name and report the DLL in section.
+  ;; Append PE imported symbols from one DLL onto acc as (remaining-budget . acc). A "dll!name" (or "dll!#ordinal") name is synthesized only while its bytes fit rem; later imports keep the bare name and report the DLL in section.
   (def- norm-pe-imp-fns ((dll str) (dlen i64) (fns (vec pe/PeImportFn)) (j i64) (n i64) (rem i64)
                          (acc (list BinfmtSymbol))) -> (pair i64 (list BinfmtSymbol))
     (if (fx>= j n)
@@ -491,8 +481,7 @@
   (def binfmt-symbols ((doc BinfmtDoc)) -> (vec BinfmtSymbol)
     (binfmt-symbols-opts doc (w/binfmt-default-limits)))
 
-  ;; Return normalized symbols; synthesized PE import names ("dll!name") share lim's max-str-bytes budget, so
-  ;; many imports of one long DLL name stay bounded (over budget, imports keep the bare name with section = DLL).
+  ;; Return normalized symbols; synthesized PE import names ("dll!name") share lim's max-str-bytes budget, so many imports of one long DLL name stay bounded (over budget, imports keep the bare name with section = DLL).
   (def binfmt-symbols-opts ((doc BinfmtDoc) (lim w/BinfmtLimits)) -> (vec BinfmtSymbol)
     (match doc
       ((BfElf ef _ _ _)
@@ -531,9 +520,7 @@
               (a3 (norm-pe-imports imps 0 (len imps) (w/binfmtlimits-max-str-bytes lim) a2)))
          (w/list-to-vec (reverse a3))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unified O(log N) address resolution (symbol + DWARF .debug_line)
-  ;; ---------------------------------------------------------------------------
 
   ;; Build a BinfmtResolution from resolved symbol fields and an optional DwarfLineTable (shared compact core).
   (def- finish-resolution ((addr int) (sym-opt (r/Option str)) (sym-off int) (lopt (r/Option dw/DwarfLineTable)))
@@ -571,9 +558,7 @@
          ((r/None) (make-binfmtresolution addr (r/None) 0 (r/None) 0 0))
          ((r/Some pr) (make-binfmtresolution addr (r/Some (pe/peaddrentry-name (car pr))) (cdr pr) (r/None) 0 0))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Strictly bounded zero-raise human-readable summary formatter
-  ;; ---------------------------------------------------------------------------
 
   ;; Push string s clipped to at most max-n bytes onto sb, appending "..." when truncated.
   (def- push-clipped ((sb !strbuf) (s str) (max-n i64)) -> !strbuf

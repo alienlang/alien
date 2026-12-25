@@ -49,9 +49,7 @@
           recsys-loader-reset! recsys-loader-seek! recsys-loader-free!
           recsys-loader-num-batches recsys-loader-epoch)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration, Slot, Batch, and Loader Structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Configuration for deterministic tabular DLRM-V2 mini-batches (dense + multi-table CSR sparse + binary CTR).
   (struct DlrmDataCfg
@@ -129,9 +127,7 @@
     (slot1-used bool)
     (last-slot i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deterministic PRNG, Fisher-Yates Shuffler, and Byte Packing
-  ;; ---------------------------------------------------------------------------
 
   ;; Deterministic SplitMix-style hash returning a non-negative 31-bit integer.
   (def- hash31 ((x i64) (seed i64)) -> i64
@@ -234,9 +230,7 @@
     (bc/u8-vec-to-bytes (let (((out !u8-vec) (u8-vec-make (fx* (i32-vec-len v) 4) 0)))
                           (pack-i32v-loop v 0 (i32-vec-len v) out))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Synthetic Learnable DLRM-V2 & Jagged HSTU Batch Generators
-  ;; ---------------------------------------------------------------------------
 
   ;; Fills one DLRM sample's dense features in place into x.
   (def- dlrm-dense-row-fill ((x !f32-vec) (sid i64) (row i64) (d i64) (in-dim i64) (seed i64))
@@ -397,9 +391,7 @@
                       (rb/make-bulktensor "f32" b (pack-f32v-dt 'f32 (at st 2))))))
       (vec bxs b (at st 4) (at st 5) (at st 3))))
 
-  ;; ---------------------------------------------------------------------------
   ;; GPU Resource Allocation & Rollback-Safe Cleanup
-  ;; ---------------------------------------------------------------------------
 
   ;; Frees a list of positive GPU tensor handles on sess, collecting the first error while freeing all.
   (def- free-handles-loop! ((sess rt/RtSession) (hs (list i64)) (first-err (? str)))
@@ -491,16 +483,13 @@
                 rc1)
               (cons 'ok (vec sid (cdr re0) (cdr re1) (cdr rc0) (cdr rc1)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public DataLoader Lifecycle
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff positive a * b <= lim without fixnum wraparound.
   (def- prod2-le-p ((a i64) (b i64) (lim i64)) -> bool
     (and (fx> a 0) (fx> b 0) (fx<= a (fx/ lim b))))
 
-  ;; Largest BulkTensor upload payload (the 64 MiB runtime string limit), and the i64-vec length limit that bounds the
-  ;; epoch permutation; validating against them keeps create and next fail-closed instead of raising mid-allocation.
+  ;; Largest BulkTensor upload payload (the 64 MiB runtime string limit), and the i64-vec length limit that bounds the epoch permutation; validating against them keeps create and next fail-closed instead of raising mid-allocation.
   (def- max-payload-bytes () -> i64 67108864)
   (def- max-perm-len () -> i64 33554432)
 
@@ -750,8 +739,7 @@
                                                                 (recsysloader-prefetched-batch ld1)
                                                                 u0 u1 (recsysloader-last-slot ld1)))))))))))))))
 
-  ;; Prefetches the next batch at cursor into front-slot if not already staged.
-  ;; Call after launching compute on stream 0 to overlap CPU synthesis + async H2D with GPU compute.
+  ;; Prefetches the next batch at cursor into front-slot if not already staged. Call after launching compute on stream 0 to overlap CPU synthesis + async H2D with GPU compute.
   (def recsys-loader-prefetch! ((sess rt/RtSession) (ld RecSysLoader))
     -> (pair sym any) (!io !fs !net !try)
     (let ((cur (recsysloader-cursor ld))
@@ -770,8 +758,7 @@
                                             (recsysloader-slot1-used ld1)
                                             (recsysloader-last-slot ld1))))))))))
 
-  ;; Returns (ok . (batch-or-nil . next-loader)), synchronizing stream 0 with H2D completion of front-slot.
-  ;; Does not block to stage batch t+1 before returning batch t; call recsys-loader-prefetch! after launch.
+  ;; Returns (ok . (batch-or-nil . next-loader)), synchronizing stream 0 with H2D completion of front-slot. Does not block to stage batch t+1 before returning batch t; call recsys-loader-prefetch! after launch.
   (def recsys-loader-next! ((sess rt/RtSession) (ld RecSysLoader))
     -> (pair sym any) (!io !fs !net !try)
     (let ((cur (recsysloader-cursor ld))

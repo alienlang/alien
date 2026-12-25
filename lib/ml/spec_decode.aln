@@ -59,9 +59,7 @@
     (draft-state any)
     (target-state any))
 
-  ;; ---------------------------------------------------------------------------
   ;; List, range, stop-condition, and residual sampling helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Build integer sequence [start, start + 1, ..., start + count - 1].
   (def- iota-range-loop ((start i64) (count i64) (acc (list i64))) -> (list i64)
@@ -212,9 +210,7 @@
       (cons 'ok nil)
       (samp/grammar-advance gram tok-id)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Step 1: Draft proposal loop (advancing tentative state with Philox tag = 1)
-  ;; ---------------------------------------------------------------------------
 
   ;; Proposes up to d-max tokens and reports whether full acceptance would end generation.
   (def- (draft-propose-loop !e) ((draft (ModelStepperOf !e)) (d-st any) (cfg samp/SamplingConfig)
@@ -266,9 +262,7 @@
                                               emitted-count max-new x-next t-seen2
                                               t-gram2 t-text2 toks-rev2 probs-rev2)))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Step 3: Exact rejection sampling verification loop (Philox tag = 2, residual tag = 3)
-  ;; ---------------------------------------------------------------------------
 
   ;; Truncate both draft and target KV caches to new-kv-len, returning ('ok . (pair d-st t-st)).
   (def- (trunc-both !e) ((draft (ModelStepperOf !e)) (d-st any)
@@ -433,9 +427,7 @@
                                              emitted-rev2 emitted-count2
                                              accepted-count seen2 gram2 gen-text2))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Main speculative decoding outer round loop
-  ;; ---------------------------------------------------------------------------
 
   ;; Execute speculative decoding rounds under the pending-token KV invariant until stop or max-new.
   (def- (spec-round-loop !e) ((draft (ModelStepperOf !e)) (d-st any)
@@ -466,8 +458,7 @@
                  (d-toks (at dp 1))
                  (d-probs (at dp 2))
                  (d-cnt (len d-toks))
-                 ;; The last proposal is pending if accepted at a stop or output limit. Scoring
-                 ;; it requires the previous token's row, not a KV write at the next position.
+                 ;; The last proposal is pending if accepted at a stop or output limit. Scoring it requires the previous token's row, not a KV write at the next position.
                  (bonus (not (or (at dp 3) (fx= d-cnt rem))))
                  (tr (if (fx> d-cnt (fx- 1152921504606846975 drafted-count))
                        (cons 'err "spec-decode: drafted token count exceeds fixnum range")

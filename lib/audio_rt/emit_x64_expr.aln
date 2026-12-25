@@ -522,8 +522,7 @@
   (def- t0-safe-rhs-p ((ctx StepCtx) (env (map str ra/LocSlot)) (e ir/Expr)) -> bool
     (fold/t0-safe-rhs-p (StepCtxRec-vconsts ctx) env e))
 
-  ;; Evaluate binary operand pair `(a, rhs)` cleanly into `(b . (ra . rb))` without clobbering temps.
-  ;; Borrows a free XMM register from `lp` before ever spilling to `[rsp + eval-base]`!
+  ;; Evaluate binary operand pair `(a, rhs)` cleanly into `(b . (ra . rb))` without clobbering temps. Borrows a free XMM register from `lp` before ever spilling to `[rsp + eval-base]`!
   (def- eval-bin-ops-for ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
                           (nn (map str bool)) (wrote (list str))
                           (a0 ir/Expr) (rhs0 ir/Expr) (ty-a ir/Ty) (ty-b ir/Ty) (dst i64) (depth i64))
@@ -571,8 +570,7 @@
       -> (pair enc/X64Buf (pair i64 i64))
     (eval-bin-ops-for b ctx lp env nn wrote a rhs ty-a ty-b -1 depth))
 
-  ;; Evaluate ternary operand triple `(a, b-e, c)` into `(buf . (ra . (rb . rc)))`; `c` lands in `XMM2`/`RAX` if temp.
-  ;; Borrows free XMM registers from `lp` before spilling to `[rsp + eval-base]`.
+  ;; Evaluate ternary operand triple `(a, b-e, c)` into `(buf . (ra . (rb . rc)))`; `c` lands in `XMM2`/`RAX` if temp. Borrows free XMM registers from `lp` before spilling to `[rsp + eval-base]`.
   (def- eval-tri-ops ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
                       (nn (map str bool)) (wrote (list str))
                       (a ir/Expr) (be ir/Expr) (c ir/Expr) (ty-a ir/Ty) (ty-b ir/Ty) (ty-c ir/Ty) (depth i64))
@@ -806,8 +804,7 @@
            (ops/emit-fcmp-xmm-w b2 fop ty mdst s1 (ops/SCR-V1) wp)))
         (t nil))))
 
-  ;; Emit float `vblendv` selecting `a` (true) or `rhs` (false) with XMM mask `rm` -> `dst`.
-  ;; Uses 1-insn `vpand`/`vpandn` when either branch is `+0.0`, and folds `a` from memory when possible.
+  ;; Emit float `vblendv` selecting `a` (true) or `rhs` (false) with XMM mask `rm` -> `dst`. Uses 1-insn `vpand`/`vpandn` when either branch is `+0.0`, and folds `a` from memory when possible.
   (def- emit-vblend-operands ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
                               (nn (map str bool)) (wrote (list str))
                               (ty ir/Ty) (rm i64) (a ir/Expr) (rhs ir/Expr) (dst i64) (depth i64)) -> enc/X64Buf
@@ -870,8 +867,7 @@
            (vc (emit-vucomi-lt-le b3 ctx lp env nn wrote fop mty c1 c2 depth)))
       (enc/x-cmovcc (car vc) (cdr vc) w dst ra1)))
 
-  ;; Emit scalar GPR `XSelect(TI32|TI64, XICmp(iop, mty, c1, c2), a, rhs) -> dst` via direct `cmp + cmov`
-  ;; (eliminates mask materialization + spill in `make-readout-step` and integer wraparounds!).
+  ;; Emit scalar GPR `XSelect(TI32|TI64, XICmp(iop, mty, c1, c2), a, rhs) -> dst` via direct `cmp + cmov` (eliminates mask materialization + spill in `make-readout-step` and integer wraparounds!).
   (def- eval-gpr-icmp-select ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
                               (nn (map str bool)) (wrote (list str))
                               (ty ir/Ty) (iop ir/ICmp) (mty ir/Ty) (c1 ir/Expr) (c2 ir/Expr)
@@ -916,8 +912,7 @@
            (ops/emit-ibin (car pr) (ir/IOr) (ir/TI64) dst (car (cdr pr)) (cdr (cdr pr)))))
         (t (eval-select-to b ctx lp env nn wrote (ir/TMask) m a rhs dst depth)))))
 
-  ;; Emit `XSelect ty m a rhs -> dst` with fused `denan`, XMM-resident `TMask`, `+0.0` `vpand`/`vpandn`,
-  ;; NaN-safe `vucomis* + cmov` and direct `cmp + cmov` for GPR selects, and short-circuit `vdivss` bypass when `rhs` has `FDiv`.
+  ;; Emit `XSelect ty m a rhs -> dst` with fused `denan`, XMM-resident `TMask`, `+0.0` `vpand`/`vpandn`, NaN-safe `vucomis* + cmov` and direct `cmp + cmov` for GPR selects, and short-circuit `vdivss` bypass when `rhs` has `FDiv`.
   (def- eval-select-to ((b enc/X64Buf) (ctx StepCtx) (lp ra/LocPool) (env (map str ra/LocSlot))
                         (nn (map str bool)) (wrote (list str))
                         (ty ir/Ty) (m ir/Expr) (a ir/Expr) (rhs ir/Expr) (dst i64) (depth i64)) -> enc/X64Buf
@@ -981,8 +976,7 @@
            ((ir/XICmp iop mty c1 c2)
             (eval-gpr-icmp-select b ctx lp env nn wrote ty iop mty c1 c2 a rhs dst depth))
            (_ b)))
-        ;; Scalar GPR `XSelect(TI32|TI64, XFCmp(FLt|FLe, TF32|TF64, c1, c2), a, rhs)` -> NaN-safe `vucomis* + cmov`
-        ;; strictly when `c2` is in a direct XMM reg and `c1` is reg/mem (guaranteeing zero GPR clobber during `vucomis*`)!
+        ;; Scalar GPR `XSelect(TI32|TI64, XFCmp(FLt|FLe, TF32|TF64, c1, c2), a, rhs)` -> NaN-safe `vucomis* + cmov` strictly when `c2` is in a direct XMM reg and `c1` is reg/mem (guaranteeing zero GPR clobber during `vucomis*`)!
         ((and (or (equal ty (ir/TI32)) (equal ty (ir/TI64)))
               (match m
                 ((ir/XFCmp fop mty c1 c2)
@@ -1408,8 +1402,7 @@
              (b2 (enc/x-alu-ri b1 0 0 (ops/SCR-G0) 1)))
         (emit-store-slot b2 ctx sl (ops/SCR-G0)))))
 
-  ;; Return slab byte offset `>= 0` if `e` is a direct constant-index `XLoad` of read-only `KBank`/`KParam`
-  ;; (eligible for zero-cost rematerialization instead of spilling to the stack), else `-1`.
+  ;; Return slab byte offset `>= 0` if `e` is a direct constant-index `XLoad` of read-only `KBank`/`KParam` (eligible for zero-cost rematerialization instead of spilling to the stack), else `-1`.
   (def- remat-ro-slab-off ((ctx StepCtx) (ty ir/Ty) (e ir/Expr)) -> i64
     (match e
       ((ir/XLoad lty rn (ir/IConst c))

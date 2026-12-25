@@ -27,9 +27,7 @@
   (import jtools.jsonpath_text :as jtxt)
   (import jtools.jsonpath_lex :as jlex)
 
-  ;; ---------------------------------------------------------------------------
   ;; Error prefixes
-  ;; ---------------------------------------------------------------------------
 
   ;; Rewrites an jsonpath error so every message of this module starts with "jsonpatch: ".
   (def- rebrand ((e str)) -> str
@@ -41,9 +39,7 @@
       ((res/Ok v) (res/Ok v))
       ((res/Err e) (res/Err (rebrand e)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RFC 6901 JSON Pointer
-  ;; ---------------------------------------------------------------------------
 
   ;; Splits a pointer into unescaped reference tokens; "~01" decodes to "~1" and other "~" escapes are errors.
   (def jptr-parse ((ptr str)) -> (res/Result (list str) str)
@@ -73,8 +69,7 @@
   (def jptr-has? ((doc jp/JVal) (ptr str)) -> bool
     (jp/jptr-has? doc ptr))
 
-  ;; Sets the value at ptr: an existing location is replaced, a missing object member is added, and an array index
-  ;; equal to the length or "-" appends; the parent must exist. The empty pointer replaces the whole document.
+  ;; Sets the value at ptr: an existing location is replaced, a missing object member is added, and an array index equal to the length or "-" appends; the parent must exist. The empty pointer replaces the whole document.
   (def jptr-set ((doc jp/JVal) (ptr str) (v jp/JVal)) -> (res/Result jp/JVal str)
     (rb (jp/jpatch-apply doc (list (if (jp/jptr-has? doc ptr) (jp/PReplace ptr v) (jp/PAdd ptr v))))))
 
@@ -82,9 +77,7 @@
   (def jptr-del ((doc jp/JVal) (ptr str)) -> (res/Result jp/JVal str)
     (rb (jp/jpatch-apply doc (list (jp/PRemove ptr)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RFC 6902 JSON Patch
-  ;; ---------------------------------------------------------------------------
 
   ;; Default caps: 500,000 inserted nodes (shared subtrees counted per occurrence), nesting 128 and 10,000,000 steps.
   (def default-patch-opts () -> jp/JPatchOpts
@@ -102,13 +95,11 @@
   (def json-patch-format ((ops (list jp/JPatchOp))) -> (res/Result str str)
     (rb (jp/jpatch-format ops)))
 
-  ;; Applies a patch document (a JSON array of operation objects) atomically under the default caps: the first
-  ;; failing operation returns Err naming its index and the caller's doc is never modified.
+  ;; Applies a patch document (a JSON array of operation objects) atomically under the default caps: the first failing operation returns Err naming its index and the caller's doc is never modified.
   (def json-patch-apply ((doc jp/JVal) (patch jp/JVal)) -> (res/Result jp/JVal str)
     (json-patch-apply-opts doc patch (default-patch-opts)))
 
-  ;; Applies a patch document atomically under explicit caps, using a zero-intermediate-list fast path for clean
-  ;; add/remove/replace patches without ~ escapes and falling back to jsonpath for move/copy/test, escapes, deep paths or errors.
+  ;; Applies a patch document atomically under explicit caps, using a zero-intermediate-list fast path for clean add/remove/replace patches without ~ escapes and falling back to jsonpath for move/copy/test, escapes, deep paths or errors.
   (def json-patch-apply-opts ((doc jp/JVal) (patch jp/JVal) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
     (match patch
       ((jp/JArr xs)
@@ -448,8 +439,7 @@
             ((fx< (fx+ idx 1) n) (vec-blit! xs (fx+ idx 1) n idx o1))
             (t o1))))))
 
-  ;; Read-only O(depth) check that unescaped pointer p[pos..plen) is a valid target for kind (0=add, 1=remove, 2=replace)
-  ;; without allocating or copying any arrays; used to reject over-budget array ops directly without reference fallback.
+  ;; Read-only O(depth) check that unescaped pointer p[pos..plen) is a valid target for kind (0=add, 1=remove, 2=replace) without allocating or copying any arrays; used to reject over-budget array ops directly without reference fallback.
   (def- fast-path-valid? ((doc jp/JVal) (p str) (pos i64) (plen i64) (kind i64) (depth i64) (max-d i64)) -> bool
     (if (or (fx> depth 24) (fx> depth max-d))
       nil
@@ -545,8 +535,7 @@
       ((jp/JArr _) t)
       (_ nil)))
 
-  ;; Formats the canonical max-steps error string matching lib/jtools/jsonpath.aln byte-for-byte (including op index/name)
-  ;; so over-budget fast-path rejections return immediately without replaying array copies through the reference path.
+  ;; Formats the canonical max-steps error string matching lib/jtools/jsonpath.aln byte-for-byte (including op index/name) so over-budget fast-path rejections return immediately without replaying array copies through the reference path.
   (def- fast-steps-err ((opts jp/JPatchOpts) (op-idx i64) (op-name str)) -> (res/Result jp/JVal str)
     (res/Err (cat "jsonpatch: patch op " (str op-idx) " (" op-name "): patch exceeds max-steps ("
                   (str (jlex/clamp-opt (jp/jpatchopts-max-steps opts) 1000000000)) ")")))
@@ -565,8 +554,7 @@
             (,sz-sym (cond ((fx= ,kind 1) 0) (vc# (fast-val-size ,v (if (fx> dr# 8) 8 dr#) ,nodes)) ((fx>= ,nodes 1) 1) (t -1))))
        ,body))
 
-  ;; Self-tail-recursive 3-segment "/<k>/<idx>/<field>" batch applying consecutive field edits to element map em.
-  ;; st encodes (op-idx << 1) | seen-ctr (>= 0 on ok), -1 on atomic fallback, or -2 - ((op-idx << 2) | kind) on max-steps error.
+  ;; Self-tail-recursive 3-segment "/<k>/<idx>/<field>" batch applying consecutive field edits to element map em. st encodes (op-idx << 1) | seen-ctr (>= 0 on ok), -1 on atomic fallback, or -2 - ((op-idx << 2) | kind) on max-steps error.
   (def- apply-arr-el-obj ((xs (vec jp/JVal)) (idx i64) (em (map str jp/JVal))
                           (p0 str) (pfxlen i64) (ops (list jp/JPatchOp)) (max-d i64)
                           (nodes i64) (steps i64) (st i64)) -> (values jp/JVal (list jp/JPatchOp) i64 i64 i64)
@@ -823,9 +811,7 @@
       ((res/Ok _) t)
       ((res/Err _) nil)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Structural diff
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes typed RFC 6902 operations turning a into b in canonical forward order (zero reverse allocation for depth <= 16).
   (def json-diff-ops ((a jp/JVal) (b jp/JVal)) -> (res/Result (list jp/JPatchOp) str)
@@ -852,13 +838,11 @@
                             ((jp/PTest p v) (map "op" (jp/JStr "test") "path" (jp/JStr p) "value" v))))))
         (ops-fwd-fill (cdr ops) (fx+ i 1) (put dst i obj) ja jr jp0))))
 
-  ;; Computes the patch document turning a into b in time linear in their sizes; applying it to a reproduces b
-  ;; exactly (integer versus float and the sign of zero included).
+  ;; Computes the patch document turning a into b in time linear in their sizes; applying it to a reproduces b exactly (integer versus float and the sign of zero included).
   (def json-diff ((a jp/JVal) (b jp/JVal)) -> (res/Result jp/JVal str)
     (res/Ok (ops-fwd-to-jval (sdiff a b "" 0 0 nil))))
 
-  ;; Typed operations of a minimal edit script: a longest-common-subsequence diff of arrays with moves for renamed or
-  ;; relocated values (jsonpath's diff; more work than json-diff-ops, shorter patches for reordered arrays).
+  ;; Typed operations of a minimal edit script: a longest-common-subsequence diff of arrays with moves for renamed or relocated values (jsonpath's diff; more work than json-diff-ops, shorter patches for reordered arrays).
   (def json-diff-lcs-ops ((a jp/JVal) (b jp/JVal)) -> (res/Result (list jp/JPatchOp) str)
     (rb (jp/jpatch-diff a b)))
 
@@ -868,9 +852,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok ops) (res/Ok (jp/jpatch-to-jval ops)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Structural diff
-  ;; ---------------------------------------------------------------------------
 
   ;; Containers nested deeper than this are replaced whole instead of diffed (the patch stays exact).
   (def- diff-depth () -> i64 512)
@@ -1298,8 +1280,7 @@
                       (acc1 (sdiff-direct av bv epfx (fx+ (fx+ plen 1) (string-length tok)) (fx+ depth 1) acc)))
                  (sdiff-arr-direct xa xb p (fx- i 1) pfx psl plen depth acc1)))))))))
 
-  ;; Diffs a into b at the location whose formatted pointer prefix is pfx (plen bytes), pushing ops newest first;
-  ;; uses direct recursion up to depth 16 and heap continuations beyond for Wasm32 stack safety.
+  ;; Diffs a into b at the location whose formatted pointer prefix is pfx (plen bytes), pushing ops newest first; uses direct recursion up to depth 16 and heap continuations beyond for Wasm32 stack safety.
   (def- sdiff ((a jp/JVal) (b jp/JVal) (pfx str) (plen i64) (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
     (sdiff-direct a b pfx plen depth acc))
 
@@ -1563,12 +1544,9 @@
       ((res/Ok p) p)
       ((res/Err _) (jp/JArr (vec)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RFC 7396 JSON Merge Patch
-  ;; ---------------------------------------------------------------------------
 
-  ;; Applies a merge patch: object patches merge member by member (null deletes, objects recurse into the member or a
-  ;; fresh {}), any other patch replaces the target; Err past 1024 nested objects.
+  ;; Applies a merge patch: object patches merge member by member (null deletes, objects recurse into the member or a fresh {}), any other patch replaces the target; Err past 1024 nested objects.
   (def json-merge-patch ((target jp/JVal) (patch jp/JVal)) -> (res/Result jp/JVal str)
     (rb (jp/jmerge-patch target patch)))
 
@@ -1586,16 +1564,14 @@
   (def- depth-msg () -> str
     "jsonpatch: merge diff nesting exceeds 1024 levels")
 
-  ;; Accepts object b, placed at object nesting depth, as a whole patch value (merged into a fresh {}), unless it holds
-  ;; a null member somewhere or an object of it would sit at depth 1024 or deeper (json-merge-patch refuses those).
+  ;; Accepts object b, placed at object nesting depth, as a whole patch value (merged into a fresh {}), unless it holds a null member somewhere or an object of it would sit at depth 1024 or deeper (json-merge-patch refuses those).
   (def- whole-obj ((b jp/JVal) (depth i64)) -> (res/Result jp/JVal str)
     (case (obj-scan (list (cons b depth)) 0)
       ((0) (res/Ok b))
       ((1) (res/Err (null-msg)))
       (else (res/Err (depth-msg)))))
 
-  ;; Walks the objects nested in the work values (through objects only, as merging never enters arrays), each paired
-  ;; with its nesting depth: 1 at a null member, 2 at an object at depth 1024 or past 1,000,000 visited objects, else 0.
+  ;; Walks the objects nested in the work values (through objects only, as merging never enters arrays), each paired with its nesting depth: 1 at a null member, 2 at an object at depth 1024 or past 1,000,000 visited objects, else 0.
   (def- obj-scan ((work (list (pair jp/JVal i64))) (seen i64)) -> i64
     (cond
       ((null work) 0)
@@ -1630,8 +1606,7 @@
       acc
       (md-deleted bm (cdr aks) (if (has bm (car aks)) acc (put acc (car aks) (jp/JNull))))))
 
-  ;; Iterative merge diff: object pairs diff by member, an object replacing anything else must be free of null
-  ;; members, and any other b replaces a verbatim. A patch object can sit at depths 0..1023.
+  ;; Iterative merge diff: object pairs diff by member, an object replacing anything else must be free of null members, and any other b replaces a verbatim. A patch object can sit at depths 0..1023.
   (def- merge-diff-at ((a jp/JVal) (b jp/JVal) (depth i64)) -> (res/Result jp/JVal str)
     (md-loop 0 a b depth (jp/JNull) (map) (map) nil (map) nil))
 
@@ -1671,9 +1646,7 @@
            (md-loop 1 a b (mdframe-depth f) val (mdframe-am f) (mdframe-bm f) (mdframe-bks f)
                     (put (mdframe-acc f) (mdframe-key f) val) (cdr stk)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; JSON value utilities shared by jsonschema and jmespath
-  ;; ---------------------------------------------------------------------------
 
   ;; RFC equality: numbers by exact value (1 equals 1.0), strings bytewise, arrays in order, objects by member set.
   (def json-equal? ((a jp/JVal) (b jp/JVal)) -> bool
@@ -1696,8 +1669,7 @@
       ((jp/JFloat _) t)
       (_ nil)))
 
-  ;; True for a number JSON can hold: a JInt, a JBig with canonical decimal digits (at most 4300) or a finite JFloat.
-  ;; Values built in code can hold NaN, infinities or malformed JBig text, which no JSON text parses to.
+  ;; True for a number JSON can hold: a JInt, a JBig with canonical decimal digits (at most 4300) or a finite JFloat. Values built in code can hold NaN, infinities or malformed JBig text, which no JSON text parses to.
   (def json-valid-number? ((v jp/JVal)) -> bool
     (match v
       ((jp/JInt _) t)
@@ -1717,8 +1689,7 @@
   (def json-type-name ((v jp/JVal)) -> str
     (str (jp/jval-kind v)))
 
-  ;; Orders two numbers by exact mathematical value (-1, 0 or 1), comparing integers of any size with doubles
-  ;; without rounding; 2 when either value is not a number (or is NaN or malformed JBig text).
+  ;; Orders two numbers by exact mathematical value (-1, 0 or 1), comparing integers of any size with doubles without rounding; 2 when either value is not a number (or is NaN or malformed JBig text).
   (def json-compare ((a jp/JVal) (b jp/JVal)) -> i64
     (match a
       ((jp/JInt x)
@@ -1801,13 +1772,11 @@
            ((f64-integral? x) 0)
            (t -1))))))
 
-  ;; Exact integer floor of a finite double of any magnitude (JMESPath floor and ceil, integral-double keys); 0 for
-  ;; NaN and the infinities, which callers reject first.
+  ;; Exact integer floor of a finite double of any magnitude (JMESPath floor and ceil, integral-double keys); 0 for NaN and the infinities, which callers reject first.
   (def json-floor-int ((x f64)) -> int
     (f64-floor-int x))
 
-  ;; Exact integer floor of x of any magnitude (rebuilt from its significand above 2^62); 0 when x is not finite, so
-  ;; the halving loop of big-floor only ever sees finite values and ends after at most 971 steps.
+  ;; Exact integer floor of x of any magnitude (rebuilt from its significand above 2^62); 0 when x is not finite, so the halving loop of big-floor only ever sees finite values and ends after at most 971 steps.
   (def- f64-floor-int ((x f64)) -> int
     (cond
       ((not (f64-finite? x)) 0)
@@ -1829,8 +1798,7 @@
   (def- pow2 ((e i64) (acc int)) -> int
     (if (fx<= e 0) acc (pow2 (fx- e 1) (* acc 2))))
 
-  ;; Number of Unicode code points of UTF-8 text: its bytes minus continuation bytes, skipping ASCII runs with the
-  ;; SIMD scanner (JSON Schema minLength/maxLength and JMESPath length count code points, not bytes).
+  ;; Number of Unicode code points of UTF-8 text: its bytes minus continuation bytes, skipping ASCII runs with the SIMD scanner (JSON Schema minLength/maxLength and JMESPath length count code points, not bytes).
   (def json-codepoints ((s str)) -> i64
     (cp-loop s (bytes-find-non-ascii s 0) (len s) (len s)))
 
@@ -1844,8 +1812,7 @@
           ((fx= (fxand b 192) 128) (cp-loop s (fx+ i 1) n (fx- acc 1)))
           (t (cp-loop s (fx+ i 1) n acc))))))
 
-  ;; Pending canonical-key output: a value, literal text, the next element of an array or the remaining members of
-  ;; an object; an explicit stack keeps any nesting depth off the native stack.
+  ;; Pending canonical-key output: a value, literal text, the next element of an array or the remaining members of an object; an explicit stack keeps any nesting depth off the native stack.
   (data CkWork
     (CkVal (v jp/JVal))
     (CkLit (s str))

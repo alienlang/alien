@@ -71,8 +71,7 @@
       ((and (fx> (len s) 0) (fx= (byte s 0) 95)) (sub s 1 (len s)))
       (t "")))
 
-  ;; Verify every relocation inside the function pairs adjacent `(AIAdrp rd 0)` + `(AIAddSubImm 1 0 0 rd rd 0 0)`
-  ;; targeting the exact same verified `.rodata` symbol index in `ro-idx`, and that every `AIAdrp` carries a relocation.
+  ;; Verify every relocation inside the function pairs adjacent `(AIAdrp rd 0)` + `(AIAddSubImm 1 0 0 rd rd 0 0)` targeting the exact same verified `.rodata` symbol index in `ro-idx`, and that every `AIAdrp` carries a relocation.
   (def- check-reloc-pairs ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (is-elf bool)
                            (rm (map i64 od/DecReloc)) (ro-idx (map i64 str))
                            (out (map i64 str)) (errs (list str))) -> (pair (map i64 str) (list str))
@@ -323,8 +322,7 @@
   (def- any-outside ((ss (list i64)) (body (map i64 bool))) -> bool
     (if (null ss) nil (or (null (map-get body (car ss))) (any-outside (cdr ss) body))))
 
-  ;; True when `v[pc]` is a valid non-off-by-one loop exit `b.<cc>` (rejects `b.gt`, `b.ls`, `b.le`, `b.lt`,
-  ;; and restricts `b.hi` strictly to planar 4-wide vector loop `add w3, w2, #4; cmp w3, w22; b.hi`).
+  ;; True when `v[pc]` is a valid non-off-by-one loop exit `b.<cc>` (rejects `b.gt`, `b.ls`, `b.le`, `b.lt`, and restricts `b.hi` strictly to planar 4-wide vector loop `add w3, w2, #4; cmp w3, w22; b.hi`).
   (def- loop-exit-cc-ok-p ((v (vec dec/A64Insn)) (pc i64) (cc i64)) -> bool
     (cond
       ((or (fx= cc (enc/CC-CS)) (fx= cc (enc/CC-GE)) (fx= cc (enc/CC-CC))) t)
@@ -357,8 +355,7 @@
            (e1 (if (equal eb "") errs (cons eb errs))))
       (if (equal eh "") e1 (cons eh e1))))
 
-  ;; Scan all backward edges `(b -> s)` (`s <= b`), checking reducibility, back-edge multiplicity, exit existence,
-  ;; and exit predicates. Caps full natural-loop extraction at `be-cap` to prevent O(V*E) hostile-CFG bombs.
+  ;; Scan all backward edges `(b -> s)` (`s <= b`), checking reducibility, back-edge multiplicity, exit existence, and exit predicates. Caps full natural-loop extraction at `be-cap` to prevent O(V*E) hostile-CFG bombs.
   (def- audit-back-edges ((nm str) (v (vec dec/A64Insn)) (ben (vec i64)) (pbb (vec i64)) (succs (vec (list i64)))
                           (preds (vec (list i64))) (tin i32-vec) (tout i32-vec) (b i64) (nbb i64)
                           (be-seen i64) (be-cap i64) (hcnt (map i64 i64)) (errs (list str))) -> (pair (map i64 i64) (list str))
@@ -738,8 +735,7 @@
           (check-split-relocs nm v (fx+ i 1) n relmap errs))
         (check-split-relocs nm v (fx+ i 1) n relmap errs))))
 
-  ;; Check body instructions `[prol-end, ep-start)` never modify `sp`, `x29`, `x30`, or `AIPair`, and every `ret`
-  ;; has a valid matching epilogue!
+  ;; Check body instructions `[prol-end, ep-start)` never modify `sp`, `x29`, `x30`, or `AIPair`, and every `ret` has a valid matching epilogue!
   (def- check-stack-body ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (prol-end i64) (fsz i64)
                           (ep-spans (list (pair i64 i64))) (errs (list str))) -> (list str)
     (if (fx>= i n) (reverse errs)
@@ -789,8 +785,7 @@
     (if (null sp) nil
       (or (and (fx>= i (car (car sp))) (fx< i (cdr (car sp)))) (in-any-span i (cdr sp)))))
 
-  ;; Verify no branch in `v[0..n)` targets the interior of prologue `[1, prol-end)` or any epilogue `[ep-st, ep-en)`
-  ;; (prevents skipping callee-saved / frame / SP restores by jumping into the middle of an epilogue).
+  ;; Verify no branch in `v[0..n)` targets the interior of prologue `[1, prol-end)` or any epilogue `[ep-st, ep-en)` (prevents skipping callee-saved / frame / SP restores by jumping into the middle of an epilogue).
   (def- check-prol-ep-branches ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (prol-end i64)
                                 (ep-spans (list (pair i64 i64))) (errs (list str))) -> (list str)
     (if (fx>= i n) (reverse errs)
@@ -825,8 +820,7 @@
              (cons (cons fsz pe) (append (cdr ep) (append e2 e3)))))))
       (cons (cons 0 0) (check-zero-stack nm v 0 n nil))))
 
-  ;; Run complete Pass A (decode + reloc pairs + CFG + dominators + natural loops) and Pass B (AAPCS64 frame)
-  ;; on one decoded ABI function body.
+  ;; Run complete Pass A (decode + reloc pairs + CFG + dominators + natural loops) and Pass B (AAPCS64 frame) on one decoded ABI function body.
   (def audit-fn-cfg ((nm str) (role str) (fn-bytes str) (fn-off i64) (is-elf bool)
                      (all-rels (list od/DecReloc)) (ro-idx (map i64 str)) (p sc/Program)) -> CfgInfo
     (let* ((v (dec/decode-a64-text fn-bytes))

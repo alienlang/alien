@@ -60,9 +60,7 @@
   ;; Vector dimension accepted by the daemon, matching ann-spec-validate's [1, 65536].
   (type AnnDim (i64 d (and (>= d 1) (<= d 65536))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Specs and wire formatting
-  ;; ---------------------------------------------------------------------------
 
   ;; Exact brute-force index spec.
   (def ann-flat-spec ((metric sym) (d i64)) -> AnnSpec
@@ -150,9 +148,7 @@
          " ef=" (str (annsearchparams-ef p))
          " rerank=" (str (annsearchparams-rerank p))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bit-exact f32 arithmetic and distances
-  ;; ---------------------------------------------------------------------------
 
   ;; Advances the MINSTD (Park-Miller, a = 48271) generator without 61-bit multiplication overflow.
   (def ann-minstd-next ((s i64)) -> i64
@@ -765,8 +761,7 @@
              ((c2 !f32-vec) (if (has-empty-p cnt 0 k) (chp-build-and-split c1 cnt (i64-vec-make k 0) 0 0 k d) c1)))
         (kmeans-iter-loop x n d k metric (fx+ it 1) iters c2))))
 
-  ;; Deterministic k-means bit-identical to the daemon: MINSTD partial Fisher-Yates init from seed,
-  ;; fixed iterations, f64 sums in point order rounded to f32, empty cluster split. Requires n >= k >= 1.
+  ;; Deterministic k-means bit-identical to the daemon: MINSTD partial Fisher-Yates init from seed, fixed iterations, f64 sums in point order rounded to f32, empty cluster split. Requires n >= k >= 1.
   (def ann-kmeans ((x f32-vec) (n i64) (d i64) (k i64) (iters i64) (seed i64) (metric sym)) -> f32-vec
     (cond
       ((or (fx< k 1) (fx< n k)) (error "ann-kmeans: needs n >= k >= 1"))
@@ -778,9 +773,7 @@
               ((cent !f32-vec) (init-cent-loop x perm (f32-vec-make (fx* k d) 0.0) 0 k d)))
          (kmeans-iter-loop x n d k metric 0 iters cent)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact and IVF reference search
-  ;; ---------------------------------------------------------------------------
 
   ;; Counts rows per cell into length-nlist ends[cell] for O(n) IVF CSR bucketing (supports nlist up to 33,554,432).
   (def- ann-csr-count ((asg i64-vec) (i i64) (n i64) (ends !i64-vec)) -> !i64-vec
@@ -960,8 +953,7 @@
              (s (if (f64= r1 r1) r1 (num/f64-inf))))
         (if (f64> s root) (tb-next-cand acc (fx+ j 1) cnt l2-p root) j))))
 
-  ;; Self-tail block-transposed exact top-k driver: transposes each bsz-row tile of x once into L1d-resident tb,
-  ;; scores all nq queries in 8-wide AVX2, and updates flat per-query heaps in place with zero per-block allocation.
+  ;; Self-tail block-transposed exact top-k driver: transposes each bsz-row tile of x once into L1d-resident tb, scores all nq queries in 8-wide AVX2, and updates flat per-query heaps in place with zero per-block allocation.
   (def- tb-exact-go ((x f32-vec) (q f32-vec) (ids (? i64-vec)) (bm (? u8-vec)) (n i64) (d i64) (bsz i64)
                      (nq i64) (k i64) (l2-p bool) (r0 i64) (cnt i64) (qi i64) (j i64) (sz i64) (root f64)
                      (tb !f32-vec) (acc !f32-vec) (hs !f64-vec) (hi !i64-vec) (hr !i64-vec) (szs !i64-vec))
@@ -1214,9 +1206,7 @@
              (pack-rows (ivf-query-loop x d ids (at csr 0) (at csr 1) (at csr 2) (at csr 3) cent nlist nprobe
                                         q nq k metric bm 0 nil) nq k metric)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Residual product quantization reference (8-bit codes)
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes residual x[i] - cent[asg[i]] (f32) for rows [i, n).
   (def- residual-loop ((x f32-vec) (cent f32-vec) (asg i64-vec) (i i64) (n i64) (d i64) (out !f32-vec)) -> !f32-vec
@@ -1441,9 +1431,7 @@
                                            (cdr enc) q nq k nprobe rerank metric bm 0 nil)
                          nq k metric))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Filters and retrieval metrics
-  ;; ---------------------------------------------------------------------------
 
   ;; Sets the bits of every id in [0, nbits) in a fresh little-endian u8 bitmap.
   (def- bitmap-loop ((ids (list i64)) (nbits i64) (bm !u8-vec)) -> !u8-vec
@@ -1463,8 +1451,7 @@
        (bitmap-loop ids nbits
                     (u8-vec-make (fx+ (fxshr nbits 3) (if (fx= (fxand nbits 7) 0) 0 1)) 0)))))
 
-  ;; Raises a clear error unless v holds nq rows of stride w (nq, w > 0); the division form cannot
-  ;; overflow, so a truncated backing vector is never indexed past its end.
+  ;; Raises a clear error unless v holds nq rows of stride w (nq, w > 0); the division form cannot overflow, so a truncated backing vector is never indexed past its end.
   (def- check-rows ((who str) (what str) (v i64-vec) (w i64) (nq i64)) -> bool
     (if (fx<= nq (fx/ (i64-vec-len v) w))
       t
@@ -1509,8 +1496,7 @@
       (f64/ (f64 (recall-loop labels lk gt gk k 0 nq 0)) (f64* (f64 nq) (f64 k)))
       0.0))
 
-  ;; Counts queries whose true nearest neighbor appears in the first min(k, lk) results. A negative
-  ;; (-1 padding) truth means the query has no neighbor, so it never matches the -1 padding of a short row.
+  ;; Counts queries whose true nearest neighbor appears in the first min(k, lk) results. A negative (-1 padding) truth means the query has no neighbor, so it never matches the -1 padding of a short row.
   (def- hit-loop ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (kl i64) (qi i64) (nq i64) (acc i64)) -> i64
     (if (fx>= qi nq)
       acc
@@ -1518,8 +1504,7 @@
         (hit-loop labels lk gt gk kl (fx+ qi 1) nq
                   (if (and (fx>= g 0) (fx>= (rank-of labels (fx* qi lk) 0 kl g) 0)) (fx+ acc 1) acc)))))
 
-  ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results (a
-  ;; negative / -1 padding truth counts as a miss); nq, k, lk or gk <= 0 gives 0.0.
+  ;; 1-recall@k: fraction of queries whose exact nearest neighbor is among the first k results (a negative / -1 padding truth counts as a miss); nq, k, lk or gk <= 0 gives 0.0.
   (def ann-hit-rate-at-k ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64) (k i64)) -> f64
     (if (metric-rows-ok-p "ann-hit-rate-at-k" labels lk gt gk nq (fx<= k 0))
       (f64/ (f64 (hit-loop labels lk gt gk (if (fx< k lk) k lk) 0 nq 0)) (f64 nq))
@@ -1540,8 +1525,7 @@
              (r (if (fx< g 0) -1 (rank-of labels (fx* qi lk) 0 lk g))))
         (mrr-loop labels lk gt gk (fx+ qi 1) nq (if (fx< r 0) acc (f64+ acc (f64/ 1.0 (f64 (fx+ r 1)))))))))
 
-  ;; Mean reciprocal rank of each query's exact nearest neighbor within its full result row;
-  ;; nq, lk or gk <= 0 gives 0.0.
+  ;; Mean reciprocal rank of each query's exact nearest neighbor within its full result row; nq, lk or gk <= 0 gives 0.0.
   (def ann-mrr ((labels i64-vec) (lk i64) (gt i64-vec) (gk i64) (nq i64)) -> f64
     (if (metric-rows-ok-p "ann-mrr" labels lk gt gk nq nil)
       (f64/ (mrr-loop labels lk gt gk 0 nq 0.0) (f64 nq))

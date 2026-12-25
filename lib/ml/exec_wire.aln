@@ -18,9 +18,7 @@
           upload-via to-host-list-via collect-donate-handles wrap-output-tensors collect-out-dtypes
           collect-out-shapes collect-plan-input-handles wrap-plan-outputs free-handles-via!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Scalar and CPU fusion wire formatting
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the ASCII code of the lowercase hexadecimal digit for a 4-bit nibble in [0, 15].
   (def- hex-ascii ((d i64)) -> i64
@@ -83,12 +81,10 @@
       ((eq dt 'u8) "u8")
       (t (str dt))))
 
-  ;; Describes the V1 CPU fusion wire contract. Optional refs use 0, never h:0. The training-step verbs come
-  ;; first because ml.cpu_lower looks a schema up for every fused op it formats.
+  ;; Describes the V1 CPU fusion wire contract. Optional refs use 0, never h:0. The training-step verbs come first because ml.cpu_lower looks a schema up for every fused op it formats.
   (def- cpu-fused-schema ((verb sym)) -> (list any)
     (cond
-      ;; x w bias|none res|none M N K trans-a trans-b; C = (x @ op(w) + bias) + res, rounded like
-      ;; GEMM then EW_BINARY add (see ops/t-proj).
+      ;; x w bias|none res|none M N K trans-a trans-b; C = (x @ op(w) + bias) + res, rounded like GEMM then EW_BINARY add (see ops/t-proj).
       ((eq verb 'gemm-epi) (list "GEMM_EPI none" 'ref 'ref 'none-ref 'none-ref 'i64 'i64 'i64 'flag 'flag))
       ((eq verb 'adamw-m) (list "CPU_ADAMW_M" 'ref 'ref 'opt-ref 'f64 'f64))
       ((eq verb 'adamw-v) (list "CPU_ADAMW_V" 'ref 'ref 'opt-ref 'f64 'f64))
@@ -129,9 +125,7 @@
         (let ((c (byte s i)))
           (and (fx>= c 48) (fx<= c 57) (ascii-digits-from-p s (fx+ i 1) n)))))
 
-  ;; Accepts positive handles and nonnegative register indices, not arbitrary wire text.
-  ;; Up to 18 digits (a ref of at most 20 bytes) the leading-digit rule alone bounds the value;
-  ;; only 19-digit refs need the exact numeric range check.
+  ;; Accepts positive handles and nonnegative register indices, not arbitrary wire text. Up to 18 digits (a ref of at most 20 bytes) the leading-digit rule alone bounds the value; only 19-digit refs need the exact numeric range check.
   (def- cpu-fused-ref-p ((arg any)) -> bool
     (if (not (stringp arg)) nil
       (let ((n (len arg)))
@@ -166,8 +160,7 @@
            (cons 'err "CPU fusion: invalid wire argument")
            (cpu-fused-tokens opcode (cdr schema) (cdr args) (cons token rev)))))))
 
-  ;; Wire argument kinds of a CPU fusion verb after its opcode (ref, opt-ref, none-ref, i64, f64, flag), or
-  ;; nil for an unknown verb. ml.cpu_lower checks hints against it before formatting them directly.
+  ;; Wire argument kinds of a CPU fusion verb after its opcode (ref, opt-ref, none-ref, i64, f64, flag), or nil for an unknown verb. ml.cpu_lower checks hints against it before formatting them directly.
   (def cpu-fused-arg-kinds ((verb sym)) -> (list any)
     (cdr (cpu-fused-schema verb)))
 
@@ -178,9 +171,7 @@
         (cons 'err "CPU fusion: unsupported verb")
         (cpu-fused-tokens (car schema) (cdr schema) args nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shape-list, view and COPY_STRIDED helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats a list of i64 values separated by sep.
   (def- join-ints ((xs (list i64)) (sep str)) -> str
@@ -283,9 +274,7 @@
       (cons (cons (car refs) (fx* (list-nth-i64 (ten/tensor-shape (car ins)) ax) inner))
             (concat2-collect-items (cdr ins) (cdr refs) ax inner))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Host buffer marshalling for uploads and downloads
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs f32 lanes directly from a list into one pre-sized !strbuf with zero per-lane string/cons allocation.
   (def- pack-f32-list-sb ((xs (list any)) (sb !strbuf)) -> !strbuf
@@ -452,8 +441,7 @@
         (half-bytes->list-loop raw (fx- i 1) is-bf16
                                (cons (if is-bf16 (bc/bits-to-bf16 u) (bc/bits-to-f16 u)) acc)))))
 
-  ;; Converts one typed download result into a flat element list: f32-vec lanes (f32, or the daemon's
-  ;; widened f16/bf16), f64/i32/i64 vectors, and raw bytes as bools, exact f16/bf16 values or u8 ints.
+  ;; Converts one typed download result into a flat element list: f32-vec lanes (f32, or the daemon's widened f16/bf16), f64/i32/i64 vectors, and raw bytes as bools, exact f16/bf16 values or u8 ints.
   (def download-result->list ((r (pair sym any)) (dt sym)) -> (pair sym any)
     (if (eq (car r) 'err)
       r
@@ -511,8 +499,7 @@
           rh
           (cons 'ok (ten/tensor-from-rt-handle (cdr rh) dt (ten/tensor-shape tn)))))))
 
-  ;; Downloads a realized runtime Tensor through transport callbacks into a flat Alien list, reading
-  ;; f16/bf16 as raw bytes and gathering strided views on the host.
+  ;; Downloads a realized runtime Tensor through transport callbacks into a flat Alien list, reading f16/bf16 as raw bytes and gathering strided views on the host.
   (def (to-host-list-via !e) ((tn ten/Tensor)
                               (dl-bytes (fn (i64) (pair sym any) !e))
                               (dl-f32 (fn (i64) (pair sym any) !e))
@@ -539,9 +526,7 @@
           (cons 'ok (gather-strided-list (cdr raw-res) (ten/tensor-offset tn)
                                          (ten/tensor-shape tn) (ten/tensor-strides tn)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Transport-generic batch and plan plumbing
-  ;; ---------------------------------------------------------------------------
 
   ;; Extracts rt-handle integers from donate-tensors list.
   (def collect-donate-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)

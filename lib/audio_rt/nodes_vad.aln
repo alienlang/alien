@@ -44,8 +44,7 @@
 
   ;; ---- Compile-time constant tables (`KConst`) & initial state images (`ResetInit`) ----
 
-  ;; Constant table regions for WebRTC VAD (`vad_c_nw`, `vad_c_sw`, `vad_c_spec`, `vad_c_mdiff`,
-  ;; `vad_c_maxs`, `vad_c_maxn`, `vad_c_minm`, `vad_c_thr`).
+  ;; Constant table regions for WebRTC VAD (`vad_c_nw`, `vad_c_sw`, `vad_c_spec`, `vad_c_mdiff`, `vad_c_maxs`, `vad_c_maxn`, `vad_c_minm`, `vad_c_thr`).
   (def vad-const-regions () -> (list ir/Region)
     (fc/make-regions (ir/EI32) 16 (ir/KConst) "" (list
           (cons "vad_c_nw" 12) (cons "vad_c_sw" 12) (cons "vad_c_spec" 8) (cons "vad_c_mdiff" 8)
@@ -191,8 +190,7 @@
         (ir/SSet en-v (ir/XIBin (ir/IAddW) i32 (ir/XVar en-v)
                                 (ir/XIBin (ir/IMulW) i32 (ir/XVar val-v) (ir/XVar val-v)))))))
 
-  ;; Fused bit-exact `SplitFilter(in, data-len, band, hp-out, lp-out)` + optional inline `LogOfEnergy` on HP/LP
-  ;; (`hp-fi`/`lp-fi` >= 0 fuses `smax`+`en` right inside the allpass loop, hiding it behind IIR latency!).
+  ;; Fused bit-exact `SplitFilter(in, data-len, band, hp-out, lp-out)` + optional inline `LogOfEnergy` on HP/LP (`hp-fi`/`lp-fi` >= 0 fuses `smax`+`en` right inside the allpass loop, hiding it behind IIR latency!).
   (def- emit-split-filter ((in-rn str) (data-len i64) (band i64) (hp-rn str) (lp-rn str)
                            (hp-fi i64) (hp-off i64) (lp-fi i64) (lp-off i64)) -> (list ir/Stmt)
     (let* ((i32 (ir/TI32)) (half (fxshr data-len 1))
@@ -273,8 +271,7 @@
           (ir/SStore i32 "vad_hp" (ir/IConst 3) (ir/XVar "h3"))
           (emit-log-energy-finish out-rn len-n offset feat-idx "sm0" "en0")))))
 
-  ;; Bit-exact `WebRtcVad_CalculateFeatures` for 10 ms 8 kHz (`80` samples in `nb-rn`), populating `vad_feat[0..5]`
-  ;; and binding `"tot_en"` with inline fused energy accumulation across all 6 subbands.
+  ;; Bit-exact `WebRtcVad_CalculateFeatures` for 10 ms 8 kHz (`80` samples in `nb-rn`), populating `vad_feat[0..5]` and binding `"tot_en"` with inline fused energy accumulation across all 6 subbands.
   (def- emit-calc-features ((nb-rn str)) -> (list ir/Stmt)
     (let ((i32 (ir/TI32)))
       (append
@@ -288,8 +285,7 @@
 
   ;; ---- GMM probability & adaptive model update (`vad_gmm.c`, `vad_sp.c`, `vad_core.c`) ----
 
-  ;; Bit-exact branchless `WebRtcVad_GaussianProbability(inp, mean, inv_std, inv_std2)` binding `<pfx>_val` (Q20)
-  ;; and `<pfx>_del` (Q11), using cached `inv_std`/`inv_std2` so the LRT hot loop performs zero divisions or branches.
+  ;; Bit-exact branchless `WebRtcVad_GaussianProbability(inp, mean, inv_std, inv_std2)` binding `<pfx>_val` (Q20) and `<pfx>_del` (Q11), using cached `inv_std`/`inv_std2` so the LRT hot loop performs zero divisions or branches.
   (def- emit-gauss-prob ((pfx str) (inp ir/Expr) (mean ir/Expr) (is-e ir/Expr) (is2-e ir/Expr)) -> (list ir/Stmt)
     (let ((i32 (ir/TI32))
           (is (cat pfx "_is")) (xm (cat pfx "_xm")) (del (cat pfx "_del"))
@@ -713,8 +709,7 @@
           (ir/SStore i32 "vad_meta" (ir/IConst 3)
                      (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 0) (ir/XVar "vflag")) (fc/ki32 1) (fc/ki32 0)))))))
 
-  ;; Build certified W7 WebRTC VAD Program for sample rate `sr` in `{8000, 16000, 32000, 48000}`
-  ;; (10 ms `SKBlock (sr/100)`, param 0 = aggressiveness mode `0..3` defaulting to `mode-def`, 1 in -> 1 out 0.0/1.0).
+  ;; Build certified W7 WebRTC VAD Program for sample rate `sr` in `{8000, 16000, 32000, 48000}` (10 ms `SKBlock (sr/100)`, param 0 = aggressiveness mode `0..3` defaulting to `mode-def`, 1 in -> 1 out 0.0/1.0).
   (def w7-vad-program ((sr i64) (mode-def i64) (fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (_m (if (or (fx< mode-def 0) (fx> mode-def 3))

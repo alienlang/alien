@@ -42,9 +42,7 @@
           eft-qlora70-trainable-handles eft-qlora70-base-handles
           eft-f32-bytes-max-diff)
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level V1 RPC Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request id from the monotonic clock.
   (def- next-id () -> i64 !io
@@ -95,9 +93,7 @@
   ;; Splits xs into (first-n . remainder).
   (def- take-n ((xs (list any)) (n i64)) -> (pair (list any) (list any)) (take-n-go xs n nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Async Checkpoint & Fault-Watchdog RPC Wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Pre-allocates the pinned host staging buffer of pinned-bytes on the runtime daemon.
   (def ckpt-async-init! ((sess rt/RtSession) (pinned-bytes i64)) -> (pair sym any) (!io !net !try)
@@ -143,8 +139,7 @@
              (r (rpc! sess cmd)))
         (if (eq (car r) 'err) r (ckpt-async-add-many! sess job-id rest)))))
 
-  ;; Snapshots staged tensors via dedicated D2H copy stream and starts background POSIX disk write.
-  ;; Returns (ok . (job-id total-bytes snap-ms disk-ms)).
+  ;; Snapshots staged tensors via dedicated D2H copy stream and starts background POSIX disk write. Returns (ok . (job-id total-bytes snap-ms disk-ms)).
   (def ckpt-async-commit! ((sess rt/RtSession) (job-id i64)) -> (pair sym any) (!io !net !try)
     (let ((r (rpc! sess (cat "CKPT_ASYNC_COMMIT " (str job-id)))))
       (if (eq (car r) 'err)
@@ -162,8 +157,7 @@
           (cons 'ok (list (nth 0 ps) (int-or (nth 1 ps) 0) (int-or (nth 2 ps) 0)
                           (f64 (nth 3 ps)) (f64 (nth 4 ps))))))))
 
-  ;; Waits for a background checkpoint write to complete (bounded by timeout-ms when > 0).
-  ;; Returns (ok . (state total-bytes snap-ms disk-ms)).
+  ;; Waits for a background checkpoint write to complete (bounded by timeout-ms when > 0). Returns (ok . (state total-bytes snap-ms disk-ms)).
   (def ckpt-async-wait! ((sess rt/RtSession) (job-id i64) (timeout-ms i64)) -> (pair sym any) (!io !net !try)
     (let ((r (rpc! sess (jn (list "CKPT_ASYNC_WAIT" job-id timeout-ms)))))
       (if (eq (car r) 'err)
@@ -233,8 +227,7 @@
   (def dist-watchdog-check! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "DIST_WATCHDOG_CHECK " (str pg-id))))
 
-  ;; Concurrently aborts and closes all active process groups on this rank for clean epoch + 1 recovery.
-  ;; Returns (ok . (closed-count wedged-flag vram-used-bytes)).
+  ;; Concurrently aborts and closes all active process groups on this rank for clean epoch + 1 recovery. Returns (ok . (closed-count wedged-flag vram-used-bytes)).
   (def dist-abort-epoch! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (let ((r (rpc! sess "DIST_ABORT_EPOCH")))
       (if (eq (car r) 'err)
@@ -259,8 +252,7 @@
                              (fx+ tot-b (int-or (nth 0 ps) 0))
                              (f64+ tot-ms (f64 (nth 1 ps)))))))))
 
-  ;; Broadcasts an arbitrary list of CUDA slot handles bit-for-bit over pg-id from root.
-  ;; Returns (ok . (total-bytes . elapsed-ms)).
+  ;; Broadcasts an arbitrary list of CUDA slot handles bit-for-bit over pg-id from root. Returns (ok . (total-bytes . elapsed-ms)).
   (def nccl-bcast-batch! ((sess rt/RtSession) (pg-id i64) (root i64) (handles (list i64)))
     -> (pair sym any) (!io !net !try)
     (bcast-batch-go! sess pg-id root handles 0 0.0))
@@ -269,9 +261,7 @@
   (def optim-state-reset-round! ((sess rt/RtSession) (state-h i64)) -> (pair sym any) (!io !net !try)
     (rpc! sess (cat "CKPT_OPTIM_RESET_ROUND " (str state-h))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Process, Rendezvous & Parity Utilities
-  ;; ---------------------------------------------------------------------------
 
   ;; Sleeps for ms milliseconds using the native actor timer without spawning a subprocess.
   (def eft-sleep-ms! ((ms i64)) -> bool (!actors)
@@ -379,16 +369,13 @@
         ((fx= exp 0) (f64* sign (f64* (f64 frac) (pow2-f64 -149 1.0))))
         (t (f64* sign (f64* (f64+ 1.0 (f64/ (f64 frac) 8388608.0)) (pow2-f64 (fx- exp 127) 1.0)))))))
 
-  ;; Returns exact max absolute difference between two equal-length raw f32 byte buffers (0.0 when bit-identical).
-  ;; Fails closed with 1e308 when lengths differ or are not a multiple of 4 bytes.
+  ;; Returns exact max absolute difference between two equal-length raw f32 byte buffers (0.0 when bit-identical). Fails closed with 1e308 when lengths differ or are not a multiple of 4 bytes.
   (def eft-f32-bytes-max-diff ((a str) (b str)) -> f64
     (if (or (not (fx= (len a) (len b))) (not (fx= (fxand (len a) 3) 0)))
       1e308
       (f32-bytes-diff-go a b 0 (len a) 0.0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Part A1: F8Engine (FSDP2 / DDP / TP) Async DCP Checkpointing & Elastic Resharding
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds (name handle global-numel shard-offset) list for all F8Engine buffers + optimizer state.
   (def- f8-save-specs-go ((bufs (list f2/F8Buf)) (idx i64) (rank i64) (f2p bool) (acc (list (list any))))
@@ -405,8 +392,7 @@
                                 (cons (list (cat pfx ".m") (f2/f8buf-m b) gnum soff)
                                       (cons (list (cat pfx ".p") p gnum soff) acc)))))))
 
-  ;; Saves this rank's F8Engine shard (params + AdamW m/v + ostate) asynchronously (or sync when sync-mode=t).
-  ;; Returns (job-id total-bytes snap-ms disk-ms).
+  ;; Saves this rank's F8Engine shard (params + AdamW m/v + ostate) asynchronously (or sync when sync-mode=t). Returns (job-id total-bytes snap-ms disk-ms).
   (def eft-fsdp2-save! ((e f2/F8Engine) (dir str) (step i64) (sync-mode bool) (do-fsync bool))
     -> (list any) (!io !net !try)
     (let* ((sess (f2/f8engine-sess e))
@@ -519,9 +505,7 @@
       (f2/fsdp2-sync-shadows! e)
       res))
 
-  ;; ---------------------------------------------------------------------------
   ;; Part A2 & B2: Qlora70Model (80L 70B) Async Checkpointing, Hot-Sync & GA x2
-  ;; ---------------------------------------------------------------------------
 
   ;; Collects (name handle 0 0) specs for trainable LoRA weights + AdamW moments in one layer.
   (def- ql70-proj-specs ((l i64) (ps (list ql70/Qlora70Proj)) (acc (list (list any)))) -> (list (list any))
@@ -553,8 +537,7 @@
       (let ((it (car xs)))
         (to-load-specs (cdr xs) (cons (list (nth 0 it) (nth 1 it) 0 0 0) acc)))))
 
-  ;; Saves this rank's full Qlora70Model trainable state (LoRA A/B + AdamW m/v + ostate) asynchronously or sync.
-  ;; Returns (job-id total-bytes snap-ms disk-ms).
+  ;; Saves this rank's full Qlora70Model trainable state (LoRA A/B + AdamW m/v + ostate) asynchronously or sync. Returns (job-id total-bytes snap-ms disk-ms).
   (def eft-qlora70-save! ((sess rt/RtSession) (model ql70/Qlora70Model) (dir str) (step i64)
                           (sync-mode bool) (do-fsync bool)) -> (list any) (!io !net !try)
     (let* ((mesh (ql70/qlora70model-mesh model))
@@ -623,8 +606,7 @@
     (append (list (ql70/qlora70model-embed model) (ql70/qlora70model-final-norm model) (ql70/qlora70model-lm-head model))
             (ql70-base-layers-hs (ql70/qlora70model-layers model) nil)))
 
-  ;; Hot-broadcasts live Qlora70Model state (optionally including W4A16 base shards) over dp-pg from root-dp.
-  ;; Zero disk reads! Returns (total-bytes . elapsed-ms).
+  ;; Hot-broadcasts live Qlora70Model state (optionally including W4A16 base shards) over dp-pg from root-dp. Zero disk reads! Returns (total-bytes . elapsed-ms).
   (def eft-qlora70-hot-sync! ((sess rt/RtSession) (model ql70/Qlora70Model) (dp-pg i64)
                               (root-dp i64) (include-base bool)) -> (pair i64 f64) (!io !net !try)
     (let* ((train-hs (eft-qlora70-trainable-handles model))
@@ -708,8 +690,7 @@
         (must (cg/cg-copy-2d-slice-scaled! sess ab db 1 nb 0 nb 0 nb 0.5) "scale db")
         (avg-grads-from-accum! sess (cdr gs) (cdr acc)))))
 
-  ;; Executes one 2-microbatch grad-accum QLoRA step (DP=1, GA=2) matching DP=2 global batch size.
-  ;; Returns (ok . (mean-loss . gnorm)).
+  ;; Executes one 2-microbatch grad-accum QLoRA step (DP=1, GA=2) matching DP=2 global batch size. Returns (ok . (mean-loss . gnorm)).
   (def eft-qlora70-step-ga2! ((sess rt/RtSession) (tr ql70/Qlora70Trainer) (acc (list (pair i64 i64)))
                               (tok0 (list i64)) (tgt0 (list i64)) (tok1 (list i64)) (tgt1 (list i64))
                               (lr f64) (masked bool)) -> (pair sym any) (!io !fs !fs-ro !net !try)

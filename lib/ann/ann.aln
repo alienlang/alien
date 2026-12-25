@@ -55,9 +55,7 @@
   (import ann.ann_hnsw :as h)
   (import ann.ann_pq :as pq)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Type and function re-exports from ann.ann_hnsw and ann.ann_pq
-  ;; ---------------------------------------------------------------------------
 
   (type AnnMetric h/AnnMetric)
   (type AnnLimits h/AnnLimits)
@@ -77,8 +75,7 @@
     (pnorms f32-vec)
     (cols (vec f32-vec)))
 
-  ;; Bundle describing an exact brute-force scan context (raw data, optional centered/scaled slab, optional chunked
-  ;; transposed orthonormal projection for exact Pythagorean axpy early-abandon, and certificate params).
+  ;; Bundle describing an exact brute-force scan context (raw data, optional centered/scaled slab, optional chunked transposed orthonormal projection for exact Pythagorean axpy early-abandon, and certificate params).
   (struct ExactCtx
     (mc i64)
     (n i64)
@@ -407,9 +404,7 @@
       -> (res/Result (vec (vec AnnHit)) str)
     (pq/ivfpq-search-batch idx queries k nprobe rerank-k))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Provably-Exact Brute-Force Top-K (AVX2 + exactness certificate + f64 fallback)
-  ;; ---------------------------------------------------------------------------
 
   ;; Exact f64 distance between query q[qoff..qoff+dim) (norm2 qn2) and raw data row doff (norm2 vn2).
   (def- exact-dist-raw ((mc i64) (q f32-vec) (qoff i64) (qn2 f64)
@@ -456,9 +451,7 @@
       (let ((sq (h/ann-row-norm2-f64 v (fx* i dim) dim)))
         (fill-norms-f64! v (fx+ i 1) n dim (if (f64> sq mx) sq mx) (f64-vec-set out i sq)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2b. Pivoted Modified Gram-Schmidt Orthonormal Subspace Exact Lower Bound
-  ;; ---------------------------------------------------------------------------
 
   ;; Fills ns evenly-spaced corpus sample row indices into out[0..ns).
   (def- fill-sample-ids! ((out !i32-vec) (n i64) (ns i64) (s i64)) -> i32-vec
@@ -525,8 +518,7 @@
   (def- u-row-to-f32! ((u &f64-vec) (j i64) (d i64) (out !f32-vec)) -> f32-vec
     (if (fx>= j d) out (u-row-to-f32! u (fx+ j 1) d (f32-vec-set out j (f64-vec-ref u j)))))
 
-  ;; Builds up to kmax lazy-deflated pivoted MGS basis vectors (returns nk, f64 uvecs, f32 urows, energy ratio).
-  ;; Skips linearly dependent/duplicate pivots (zeroing res[best] with step cap tries < ns) so large duplicates do not abort MGS.
+  ;; Builds up to kmax lazy-deflated pivoted MGS basis vectors (returns nk, f64 uvecs, f32 urows, energy ratio). Skips linearly dependent/duplicate pivots (zeroing res[best] with step cap tries < ns) so large duplicates do not abort MGS.
   (def- mgs-lazy-loop! ((data f32-vec) (sids i32-vec) (res !f64-vec) (dots !f64-vec)
                         (uvecs (!vec f64-vec)) (urows (!vec f32-vec))
                         (nk i64) (tries i64) (kmax i64) (ns i64) (d i64) (tot f64))
@@ -868,8 +860,7 @@
       (let ((v (f64* -2.0 (f64* (f64- (f32-vec-ref queries (fx+ qoff j)) (f64-vec-ref mu j)) scale))))
         (fill-shifted-q! queries qoff mu scale (fx+ j 1) dim (f32-vec-set qbuf j v)))))
 
-  ;; Checks the provable exactness certificate after computing exact f64 distances on kcand candidates; for L2 it
-  ;; also budgets binary64 rounding of lb and of every exact distance (scale |q|^2), so far queries keep f64 ties.
+  ;; Checks the provable exactness certificate after computing exact f64 distances on kcand candidates; for L2 it also budgets binary64 rounding of lb and of every exact distance (scale |q|^2), so far queries keep f64 ties.
   (def- cert-passes? ((ctx ExactCtx) (qn2-eff f64) (kw f64) (dk f64)) -> bool
     (let ((mc (exactctx-mc ctx))
           (d (exactctx-dim ctx))
@@ -1304,8 +1295,7 @@
                    (let (((s3 !f64-vec) (proj-stage2! s ctx ch qv sv1 ns boff kcand eu)))
                      (scan-proj-chunks! s3 a2 sv1 ctx qvs qp-flat qeff qpad ci nc tboff b0 bstr (fx+ q 1) m ei eu)))))))))))
 
-  ;; Strictly self-tail-recursive L2-tiled corpus scan returning !f64-vec (zero pair allocs, O(1) Wasm32 stack).
-  ;; For row0 > 0 with d1 > 0, runs exact prefix early abandon -> full d on survivors.
+  ;; Strictly self-tail-recursive L2-tiled corpus scan returning !f64-vec (zero pair allocs, O(1) Wasm32 stack). For row0 > 0 with d1 > 0, runs exact prefix early abandon -> full d on survivors.
   (def- scan-qtile-loop! ((s !f64-vec) (surv !i32-vec) (ctx ExactCtx) (qvs (vec f32-vec))
                           (qeff f64-vec) (qpad f64-vec) (row0 i64) (n i64) (blk i64) (b0 i64) (bstr i64)
                           (q i64) (m i64) (ei i32-vec) (eu u8-vec)) -> !f64-vec
@@ -1526,8 +1516,7 @@
              (pack-hits-list! xs q (fx+ j 1) ki rstr
                (f64-vec-set (f64-vec-set out oo (f64 (h/annhit-id h))) (fx+ oo 1) (h/annhit-dist h)))))))))
 
-  ;; Sorts each beam and runs exactness certification for the m queries in tile [lo..lo+m).
-  ;; Uses in-place canonical (dist asc, id asc) insertion sort for kcand <= 32 (zero AnnHit/list churn on hot path).
+  ;; Sorts each beam and runs exactness certification for the m queries in tile [lo..lo+m). Uses in-place canonical (dist asc, id asc) insertion sort for kcand <= 32 (zero AnnHit/list churn on hot path).
   (def- finish-qtile! ((s !f64-vec) (ctx ExactCtx) (queries f32-vec)
                        (pq (tuple (vec f32-vec) f64-vec f64-vec f64-vec f64-vec))
                        (lo i64) (blk i64) (b0 i64) (bstr i64) (q i64) (m i64) (max-l i64)
@@ -1888,9 +1877,7 @@
       -> (res/Result (vec (vec AnnHit)) str)
     (exact-batch-core data dim queries k metric limits threads))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Recall@k evaluation
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff integer id appears among the first lim elements of hits.
   (def- id-in-hits? ((id int) (hits (vec AnnHit)) (i i64) (lim i64)) -> bool

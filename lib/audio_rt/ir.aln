@@ -79,8 +79,7 @@
   (def elem-name ((e Elem)) -> str
     (match e ((EF32) "f32") ((EF64) "f64") ((EI32) "i32") ((EI64) "i64") ((EI16) "i16")))
 
-  ;; The element type a value of type t is loaded from or stored to, or nil for masks. An i16x8 value uses i16
-  ;; elements; a scalar i32 may also use i16 elements (checked by the caller against the region).
+  ;; The element type a value of type t is loaded from or stored to, or nil for masks. An i16x8 value uses i16 elements; a scalar i32 may also use i16 elements (checked by the caller against the region).
   (def elem-of-ty ((ty Ty)) -> (? Elem)
     (match ty
       ((TF32) (EF32)) ((TF32x4) (EF32)) ((TF64) (EF64)) ((TF64x2) (EF64)) ((TI32) (EI32)) ((TI32x4) (EI32))
@@ -103,15 +102,13 @@
   ;; True for the kinds a node owns: its persistent state and its invocation-local scratch.
   (def rkind-node-owned-p ((k RKind)) -> bool (match k ((KState) t) ((KScratch) t) (_ nil)))
 
-  ;; A region: its name, element type, element count, alignment in bytes, kind, and owning node ("" for regions
-  ;; no single node owns).
+  ;; A region: its name, element type, element count, alignment in bytes, kind, and owning node ("" for regions no single node owns).
   (struct Region (name str) (elem Elem) (count i64) (align i64) (kind RKind) (owner str))
 
   ;; Bytes a region occupies.
   (def region-bytes ((r Region)) -> i64 (fx* (region-count r) (elem-bytes (region-elem r))))
 
-  ;; Index expressions (section 6.2), the IR form of the Lean model's `IExpr`. Variables are constant-trip loop
-  ;; counters or data integers (i32 locals); `IMask k a` and `IClamp lo hi a` are the modular nodes.
+  ;; Index expressions (section 6.2), the IR form of the Lean model's `IExpr`. Variables are constant-trip loop counters or data integers (i32 locals); `IMask k a` and `IClamp lo hi a` are the modular nodes.
   (data IExpr (IConst (c i64)) (IVar (name str)) (IAdd (a IExpr) (b IExpr)) (IMulc (c i64) (a IExpr))
     (IMask (k i64) (a IExpr)) (IClamp (lo i64) (hi i64) (a IExpr)))
 
@@ -137,8 +134,7 @@
   ;; Ordered float comparisons, producing masks.
   (data FCmp (FLt) (FLe) (FEq))
 
-  ;; Integer binary operations (section 5.3): wrapping arithmetic, total division, saturation, high products, and
-  ;; the exact signed and unsigned 32 x 32 -> 64 products (`mul32x32to64_s`, `mul32x32to64_u`).
+  ;; Integer binary operations (section 5.3): wrapping arithmetic, total division, saturation, high products, and the exact signed and unsigned 32 x 32 -> 64 products (`mul32x32to64_s`, `mul32x32to64_u`).
   (data IBin (IAddW) (ISubW) (IMulW) (IAnd) (IOr) (IXor) (IShl) (IShrU) (IShrS) (IDivS) (IRemS) (IAddSatS) (ISubSatS)
     (IMulhiS) (IMulhiU) (IMul64S) (IMul64U))
 
@@ -148,12 +144,10 @@
   ;; Integer comparisons, producing masks.
   (data ICmp (ILtS) (ILtU) (ILeS) (ILeU) (IEqI))
 
-  ;; Conversions (section 5.3): f32 and f64, saturating float to i32 (NaN to 0), signed and unsigned integer to
-  ;; float rounded once to the target, and bit casts (a float-to-integer bit cast takes a `canon` value).
+  ;; Conversions (section 5.3): f32 and f64, saturating float to i32 (NaN to 0), signed and unsigned integer to float rounded once to the target, and bit casts (a float-to-integer bit cast takes a `canon` value).
   (data Cvt (CvtF32F64) (CvtF64F32) (CvtFI32) (CvtS) (CvtU) (BitsFI) (BitsIF))
 
-  ;; Expressions of the step dialect. XF32 holds the IEEE bits of an f32 constant; XIn reads input port p of
-  ;; the current frame; XDelayRead and XBlockIn are scheduler primitives (their cursors are never visible).
+  ;; Expressions of the step dialect. XF32 holds the IEEE bits of an f32 constant; XIn reads input port p of the current frame; XDelayRead and XBlockIn are scheduler primitives (their cursors are never visible).
   (data Expr
     (XF32 (bits i64))
     (XF64 (v f64))
@@ -193,8 +187,7 @@
     (SOut (port i64) (e Expr))
     (SDelayWrite (line str) (v Expr)))
 
-  ;; Step kinds (section 5.4): frame steps, block steps of block size B, control steps of period P, and event
-  ;; steps.
+  ;; Step kinds (section 5.4): frame steps, block steps of block size B, control steps of period P, and event steps.
   (data StepKind (SKFrame) (SKBlock (b i64)) (SKControl (p i64)) (SKEvent))
 
   ;; The IR spelling of a step kind.

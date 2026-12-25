@@ -36,9 +36,7 @@
           recsys-ref-map-from-keys recsys-dcn-tc-cfg-of recsys-dcn-fuse-cfg-of
           recsys-ln-fwd-plan-build recsys-ln-bwd-plan-build)
 
-  ;; ---------------------------------------------------------------------------
   ;; Declarative block & model specifications
-  ;; ---------------------------------------------------------------------------
 
   ;; Pure configuration for a (Swish-)LayerNorm forward or 1-pass backward block.
   (struct RecSysSwishLnCfg
@@ -83,9 +81,7 @@
     (input-keys (list str))
     (output-keys (list str)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Idiomatic block & model constructors
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds a declarative DCN-V2 cross-network block spec.
   (def recsys-dcn-v2-block ((name str) (dt sym) (b i64) (d i64) (layers i64)
@@ -144,9 +140,7 @@
   (def make-recsys-model-arch ((name str) (arch str) (blocks (list RecSysBlockSpec))) -> RecSysModelSpec
     (make-recsysmodelspec name arch blocks))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared input-key & DCN config conversion helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Maps ordered input keys (k0 k1 ...) to PLAN_CREATE parameter refs ("p:0" "p:1" ...).
   (def recsys-ref-map-from-keys ((keys (list str))) -> (map str str)
@@ -189,12 +183,9 @@
     (if (fx< i 0) acc
       (dcn-fuse-dwb-tail (fx- i 1) (cons (cat "dw." (str i)) (cons (cat "db." (str i)) acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shape-driven automatic backend dispatch policy (fail-closed)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Routes a DCN-V2 block spec to TensorCore dyn (16-bit D >= 128 fast), plan_dcn_fuse (strict FP32),
-  ;; or TensorCore dyn general scalar fallback for odd/small 16-bit shapes.
+  ;; Routes a DCN-V2 block spec to TensorCore dyn (16-bit D >= 128 fast), plan_dcn_fuse (strict FP32), or TensorCore dyn general scalar fallback for odd/small 16-bit shapes.
   (def- route-dcn-v2 ((name str) (cfg any) (train bool)) -> (pair sym any)
     (if (not (recsysdcnspec-p cfg))
       (cons 'err (cat "recsys-auto-route: block " name " requires RecSysDcnSpec"))
@@ -264,8 +255,7 @@
                    "low-batch B<64 latency-optimal unfused expert GEMM + fused gate-combine")
                  cfg train ik ok))))))
 
-  ;; Routes a Sparse MoE block spec to non-transposed W_gate_up SwiGLU fast path or general moe_route_fused.
-  ;; Fails closed when train=t on non-SwiGLU configs (moe_route_fused is forward-only).
+  ;; Routes a Sparse MoE block spec to non-transposed W_gate_up SwiGLU fast path or general moe_route_fused. Fails closed when train=t on non-SwiGLU configs (moe_route_fused is forward-only).
   (def- route-sparse-moe ((name str) (cfg any) (train bool)) -> (pair sym any)
     (cond
       ((not (mr/moeroutecfg-p cfg))
@@ -392,9 +382,7 @@
               r
               (plan-model-loop (cdr bs) (put seen nm t) (cons (cdr r) acc))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure PLAN_CREATE builders for 16-bit (Swish-)LayerNorm forward & 1-pass backward
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats a PLAN_CREATE KERNEL_LAUNCH line.
   (def- fmt-klaunch ((kid i64) (g (list i64)) (b (list i64)) (args (list str))) -> str
@@ -425,8 +413,7 @@
            (l1 (fmt-klaunch kid g '(256 1 1) args)))
       (cons (list alloc-y l1) (list 0))))
 
-  ;; Builds (lines out-regs) for a 1-pass 16-bit (Swish-)LayerNorm backward PLAN_CREATE body.
-  ;; Outputs (dx, dw, db) are all cast to the input dtype dt for parity with ln-autograd-fallback.
+  ;; Builds (lines out-regs) for a 1-pass 16-bit (Swish-)LayerNorm backward PLAN_CREATE body. Outputs (dx, dw, db) are all cast to the input dtype dt for parity with ln-autograd-fallback.
   (def recsys-ln-bwd-plan-build ((cfg RecSysSwishLnCfg) (kid1 i64) (kid2 i64) (refs (map str str)))
     -> (pair (list str) (list i64))
     (let* ((dt (recsysswishlncfg-dt cfg))

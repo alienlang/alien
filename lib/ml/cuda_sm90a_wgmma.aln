@@ -39,9 +39,7 @@
           wgmma-prepare! wgmma-jagged-attn-fwd! wgmma-grouped-gemm!)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_sm90a_wgmma.h)
-  ;; ---------------------------------------------------------------------------
 
   (extern-c c-wgmma-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-wgmma-free "free" ((p c-ptr)) -> void)
@@ -62,9 +60,7 @@
   (extern-c c-wgmma-grouped-gemm "alien_ml_ffi_wgmma_grouped_gemm"
             ((st c-ptr) (desc c-ptr)) -> i32)
 
-  ;; ---------------------------------------------------------------------------
   ;; Session struct, mode/epilogue constants, and descriptor records
-  ;; ---------------------------------------------------------------------------
 
   ;; Live in-process runtime session handle with never-reused session id and ownership flag.
   (struct WgmmaCtx
@@ -168,9 +164,7 @@
     (make-wgmmagroupedgemmdesc x-h w-h offsets-h bias-h alpha-h out-h
                                g total-m k n ab-scale out-inv-scale epilogue))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure validation helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when x is finite both as f64 and after rounding to IEEE binary32.
   (def- finite-f32-p ((x f64)) -> bool
@@ -251,9 +245,7 @@
          (cons 'err "wgmma-grouped-gemm!: out-inv-scale must be finite in f32"))
         (t (cons 'ok ep)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal FFI error and memory helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads this thread's last error string from libalien_ml_rt.so.
   (def- last-err-str () -> str !ffi
@@ -284,9 +276,7 @@
   (def- read-c-bytes ((buf i64) (n i64)) -> str !ffi
     (if (fx<= n 0) "" (ffi-read-str buf n)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Session lifecycle and tensor I/O helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks whether ctx still refers to a live runtime session with a positive handle and original id.
   (def wgmma-live-p ((ctx WgmmaCtx)) -> bool !ffi
@@ -399,9 +389,7 @@
         (if (not (fx= cell 0)) (c-wgmma-free cell) nil)
         res)))
 
-  ;; ---------------------------------------------------------------------------
   ;; P1 Jagged Attention Forward & P1.5 Persistent Grouped GEMM Operations
-  ;; ---------------------------------------------------------------------------
 
   ;; Pre-loads CUDA sm_90a/sm_89/sm_80 WGMMA PTX modules before CUDA Graph capture.
   (def wgmma-prepare! ((ctx WgmmaCtx)) -> (pair sym any) !ffi

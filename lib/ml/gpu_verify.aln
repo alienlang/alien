@@ -18,9 +18,7 @@
           verify-coord-recycle-matrix-p
           cache-record-auth-valid-p)
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal verification context, analysis state, and result helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Immutable declaration tables and launch invariants shared across the walk.
   (struct VerifyCtx (block-size i64) (pmap any) (smap any) (aliased-ro any) (aliased-mut any)
@@ -93,9 +91,7 @@
         (eq which 'bdim-x) (eq which 'bdim-y) (eq which 'bdim-z)
         (eq which 'gdim-x) (eq which 'gdim-y) (eq which 'gdim-z)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Map-set and version-map utilities
-  ;; ---------------------------------------------------------------------------
 
   ;; Inserts all keys from list ks into map-set dst.
   (def- set-add-keys ((dst any) (ks (list any))) -> any
@@ -248,8 +244,7 @@
              (r (alias-dfs-push nbrs rep comp (cdr stk))))
         (alias-dfs-loop adj rep (car r) (cdr r)))))
 
-  ;; Precomputes slice-name -> connected-component representative map over :alias pairs in strict O(V + E)
-  ;; using unordered map-fold (avoiding O(V log V) map-keys sorting).
+  ;; Precomputes slice-name -> connected-component representative map over :alias pairs in strict O(V + E) using unordered map-fold (avoiding O(V log V) map-keys sorting).
   (def- build-alias-comp ((aliases (list (pair str str)))) -> any
     (if (null aliases)
       (map)
@@ -275,15 +270,13 @@
     (has (verifystate-cp-async-gsrc st)
          (alias-comp-id (verifyctx-alias-comp ctx) sname)))
 
-  ;; Rejects a global write to sname while a pending cp.async may still read that memory: the async
-  ;; copy is unordered with later same-thread stores until cp-async-wait completes, so it is a WAR race.
+  ;; Rejects a global write to sname while a pending cp.async may still read that memory: the async copy is unordered with later same-thread stores until cp-async-wait completes, so it is a WAR race.
   (def- check-cp-async-src-write ((ctx VerifyCtx) (st VerifyState) (sname str) (what str)) -> (pair sym any)
     (if (cp-async-src-races-p ctx st sname)
       (err (cat what " to " sname " races with a pending cp-async that reads it; issue cp-async-commit and cp-async-wait 0 first"))
       (ok t)))
 
-  ;; Keep one versioned expression per slice, or a sticky conflict. Do not report it
-  ;; until after statement verification: body errors and alias declaration order win.
+  ;; Keep one versioned expression per slice, or a sticky conflict. Do not report it until after statement verification: body errors and alias declaration order win.
   (def- record-alias-idx ((alias-idxs any) (sname str) (vexpr any)) -> any
     (let ((prev (get-or alias-idxs sname nil)))
       (cond ((null prev) (put alias-idxs sname vexpr))
@@ -348,9 +341,7 @@
                (version-expr (nth 4 e) var-ver)))
         (t e))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Rules 1, 2, 3: Header validation (block dims, params, smem, aliases)
-  ;; ---------------------------------------------------------------------------
 
   ;; Rule 1: validates block dimensions (bx/by/bz > 0, bz <= 64, bx*by*bz <= 1024).
   (def- check-block-dims ((k ir/GirKernel)) -> (pair sym any)
@@ -470,9 +461,7 @@
                                           (put aro ro t)
                                           (put amut mut t))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Rules 4 & 5: Expression type checking and uniformity analysis
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks unary operator operand/result types for e-unop.
   (def- check-unop-ty ((op sym) (ty sym) (ta sym)) -> (pair sym any)
@@ -845,9 +834,7 @@
           ((eq tag 'e-atomic-add) (verify-expr-atomic-add ctx st n e))
           (t (err (cat "unknown expression tag: " (str tag)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Statement verification with control/data uniformity and while fixed-point
-  ;; ---------------------------------------------------------------------------
 
   ;; Updates div-vars for a variable assignment given value uniformity and control context.
   (def- update-div-var ((st VerifyState) (name str) (val-unif bool)) -> any
@@ -1373,9 +1360,7 @@
           r
           (verify-stmts ctx (cdr (cdr r)) (cdr ss) (cons (car (cdr r)) acc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Rule 6: :alias same-index RMW verification
-  ;; ---------------------------------------------------------------------------
 
   ;; Rule 6: compare only the two representatives per edge, even on high-fanout slices.
   ;; @opt-hot
@@ -1391,9 +1376,7 @@
           (err (cat "alias same-index RMW violation for (" ro " " mut
                     "): loads and stores must use identical index expressions"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public entry point
-  ;; ---------------------------------------------------------------------------
 
   ;; Verifies GirKernel k against all 6 static safety rules and stamps uniform-p on control flow.
   (def verify-kernel ((k ir/GirKernel)) -> (pair sym any)

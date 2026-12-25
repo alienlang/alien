@@ -43,9 +43,7 @@
           fuse-cpu-program
           synth-fused-adamw-kernel)
 
-  ;; ---------------------------------------------------------------------------
   ;; Module-private fusion matcher macros (Tier-1 cacheable, pure, flat)
-  ;; ---------------------------------------------------------------------------
 
   ;; Flattens sequential (:let ((v e) ...)) and (:require cond) matcher steps, returning nil on failure.
   (defmacro match-steps (steps body)
@@ -61,9 +59,7 @@
                       (t rest)))))))
       (go go steps)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public data structures
-  ;; ---------------------------------------------------------------------------
 
   ;; One scheduled execution step in a fused plan (verified kernel launch or single rt-op).
   (struct FusedStep
@@ -193,9 +189,7 @@
                (vr (gv/verify-kernel gir)))
           vr))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Standalone fused AdamW kernel synthesizer
-  ;; ---------------------------------------------------------------------------
 
   ;; Synthesizes and verifies an in-place fused AdamW Alien-S-GPU kernel.
   (def synth-fused-adamw-kernel () -> (pair sym any)
@@ -237,9 +231,7 @@
                      (put! p-out idx64 p-new)))))))
       (parse-and-verify ast)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Row-wise RMSNorm and Softmax kernel synthesizers
-  ;; ---------------------------------------------------------------------------
 
   ;; Reduces the 32 f64 partial sums in shared memory, where f64 warp shuffles are unavailable.
   (def- wide-rms-sum-steps ((stride i64)) -> (list any)
@@ -359,9 +351,7 @@
                            (put! out gidx (/ ev row-sum)))
                          (set! c3 (+ c3 stride)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pattern matching helpers for RMSNorm and Softmax
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps an optional 'expand node, returning its source node idx.
   (def- unwrap-expand ((nmap vec) (idx i64)) -> i64
@@ -424,8 +414,7 @@
           nil
           (internals-exclusive-p (cdr internals) counts out-set claimed)))))
 
-  ;; Checks whether node idx is an unweighted RMSNorm core: mul(x, expand?(rsqrt(add(div(sum(mul(x, x), -1, t), D), eps)))).
-  ;; Returns nil or (list x-idx eps-val internal-idxs).
+  ;; Checks whether node idx is an unweighted RMSNorm core: mul(x, expand?(rsqrt(add(div(sum(mul(x, x), -1, t), D), eps)))). Returns nil or (list x-idx eps-val internal-idxs).
   (def- match-rmsnorm-core ((nmap vec) (idx i64) (counts i64-vec) (out-set u8-vec) (claimed any) (dt sym)) -> any
     (let ((n (if (has claimed idx) nil (n-get-or nmap idx))))
       (cond
@@ -536,8 +525,7 @@
        (:require (internals-exclusive-p base-internals counts out-set claimed)))
       (list x-idx eps-val internals)))
 
-  ;; Tries to match a weighted or unweighted RMSNorm rooted at node idx.
-  ;; Returns nil or (list root-idx x-idx w-idx w-is-1d eps-val all-claimed-idxs).
+  ;; Tries to match a weighted or unweighted RMSNorm rooted at node idx. Returns nil or (list root-idx x-idx w-idx w-is-1d eps-val all-claimed-idxs).
   (def- match-rmsnorm-mul ((nmap vec) (idx i64) (counts i64-vec) (out-set u8-vec) (claimed any) (dt sym)) -> any
     (let ((n (if (has claimed idx) nil (n-get-or nmap idx))))
       (if (not (is-op-node-p n 'mul dt 2))
@@ -642,9 +630,7 @@
             (if (null pat) nil (append-any pat (list nil)))))
         nil)))
 
-  ;; Tries to match an innermost-row Softmax rooted at node idx:
-  ;; div(exp(sub(x, expand?(reduce-max(x, -1, t)))), expand?(sum(exp(...), -1, t))).
-  ;; Returns nil or (list root-idx x-idx all-claimed-idxs).
+  ;; Tries to match an innermost-row Softmax rooted at node idx: div(exp(sub(x, expand?(reduce-max(x, -1, t)))), expand?(sum(exp(...), -1, t))). Returns nil or (list root-idx x-idx all-claimed-idxs).
   (def- match-softmax ((nmap vec) (idx i64) (counts i64-vec) (out-set u8-vec) (claimed any)) -> any
     (match-steps
       ((:let ((n (if (has claimed idx) nil (n-get-or nmap idx)))))
@@ -688,9 +674,7 @@
        (:require (and e-ok (internals-exclusive-p other-internals counts out-set claimed))))
       (list idx x-idx (cons idx (cons e-idx other-internals)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pointwise cluster synthesis
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns true when op symbol is a fusible f32 pointwise operation.
   (def- pointwise-op-p ((op sym)) -> bool
@@ -729,8 +713,7 @@
                 nil)))
       (if (null x) base x)))
 
-  ;; Classifies a cluster input node idx: returns (list real-idx mode-sym)
-  ;; where mode-sym is 'same, 'scalar, or 'inner-1d.
+  ;; Classifies a cluster input node idx: returns (list real-idx mode-sym) where mode-sym is 'same, 'scalar, or 'inner-1d.
   (def- classify-pw-base ((nmap vec) (in-idx i64) (target-sh (list i64))) -> any
     (let* ((n (n-get nmap in-idx))
            (n-sh (gr/mlnode-shape n)))
@@ -785,8 +768,7 @@
                      '(tx2 f32 (* tcl tcl))
                      '(tp f32 (* tcl (+ 4.89352455891786e-03 (* tx2 (+ 6.37261928875436e-04 (* tx2 (+ 1.48572235717979e-05 (* tx2 (+ 5.12229709037114e-08 (* tx2 (+ -8.60467152213735e-11 (* tx2 (+ 2.00018790482477e-13 (* tx2 -2.76076847742355e-16))))))))))))))
                      '(tq f32 (+ 4.89352518554385e-03 (* tx2 (+ 2.26843463243900e-03 (* tx2 (+ 1.18534705686654e-04 (* tx2 1.19825839466702e-06)))))))
-                     ;; Bind the quotient: a division inside an if branch lowers to control flow, which
-                     ;; keeps the cluster off the vectorized fast-pw C11 path.
+                     ;; Bind the quotient: a division inside an if branch lowers to control flow, which keeps the cluster off the vectorized fast-pw C11 path.
                      '(tr f32 (/ tp tq)))
                (list 'if (list '< (list 'abs x) 0.0004) x (list 'if (list '= x x) 'tr x)))))
       ((eq op 'silu)
@@ -824,8 +806,7 @@
   (def- sym-idx ((prefix str) (id i64)) -> sym
     (sym (cat prefix (str id))))
 
-  ;; Collects unique external inputs for a pointwise cluster.
-  ;; Returns (list in-idxs in-modes in-dtypes).
+  ;; Collects unique external inputs for a pointwise cluster. Returns (list in-idxs in-modes in-dtypes).
   (def- collect-cluster-inputs ((ext any)
                                 (nmap vec)
                                 (c-nodes (list i64))
@@ -953,8 +934,7 @@
       (t (build-pw-binds ext nmap (cdr c-nodes) c-set target-sh
                          (cons (pw-bind ext nmap (car c-nodes) c-set target-sh) acc)))))
 
-  ;; One cluster member's let* binding: CR7 comparison/cast ops, rt-op numerics for nodes the CR6
-  ;; plan did not fuse (cuda_fuse_bwd.aln), else the cluster expression.
+  ;; One cluster member's let* binding: CR7 comparison/cast ops, rt-op numerics for nodes the CR6 plan did not fuse (cuda_fuse_bwd.aln), else the cluster expression.
   (def- pw-bind ((ext any) (nmap vec) (k i64) (c-set any) (target-sh (list i64))) -> any
     (let* ((n (n-get nmap k))
            (op (gr/mlnode-op n))
@@ -1014,9 +994,7 @@
                         (list 'if '(< idx64 n64) inner-body)))
             in-idxs)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Graph fusion driver
-  ;; ---------------------------------------------------------------------------
 
   ;; Marks a list of node idxs in a map with value val.
   (def- mark-idxs ((idxs (list i64)) (val any) (m any)) -> any
@@ -1024,8 +1002,7 @@
       m
       (mark-idxs (cdr idxs) val (put m (car idxs) val))))
 
-  ;; Pass 1 & 2: scans nodes in reverse topological order to claim RMSNorm and Softmax patterns.
-  ;; Returns (list claimed-map pattern-map member->group).
+  ;; Pass 1 & 2: scans nodes in reverse topological order to claim RMSNorm and Softmax patterns. Returns (list claimed-map pattern-map member->group).
   (def- match-patterns-loop ((rev-nodes (list gr/MlNode))
                              (nmap vec)
                              (counts i64-vec)
@@ -1192,9 +1169,7 @@
       (let ((i (car ins)))
         (outside-inputs (cdr ins) c-set (if (has c-set i) acc (cons i acc))))))
 
-  ;; Detects an alternate path from the cluster to the candidate via an outside input.
-  ;; The quotient is fixed during growth, and a previously excluded vertex cannot
-  ;; become reachable when adding a new member already reachable from the seed.
+  ;; Detects an alternate path from the cluster to the candidate via an outside input. The quotient is fixed during growth, and a previously excluded vertex cannot become reachable when adding a new member already reachable from the seed.
   (def- quotient-search ((todo (list (list i64))) (seen any) (c-set any) (claimed any) (adj any) (nmap vec)
                          (lo i64) (hi i64)) -> (pair bool any)
     (cond
@@ -1239,8 +1214,7 @@
           (grow-pw-cluster cx pending nmap users target-sh claimed adj window lo
                            c-nodes c-set queued (if (car check) safe (cdr check)))))))
 
-  ;; CR7: adds the stored slices among a new member's users; c-nodes may be in descending growth
-  ;; order here and is sorted by the caller.
+  ;; CR7: adds the stored slices among a new member's users; c-nodes may be in descending growth order here and is sorted by the caller.
   (def- add-stores ((cx any) (us (list i64)) (c-nodes (list i64)) (c-set any)) -> (pair (list i64) any)
     (cond
       ((null us) (cons c-nodes c-set))
@@ -1248,8 +1222,7 @@
        (add-stores cx (cdr us) (cons (car us) c-nodes) (put c-set (car us) t)))
       (t (add-stores cx (cdr us) c-nodes c-set))))
 
-  ;; CR7: slices of an f32 pointwise source that a non-pointwise consumer (or the graph output) needs
-  ;; materialized; the source's kernel writes them instead of a separate copy launch.
+  ;; CR7: slices of an f32 pointwise source that a non-pointwise consumer (or the graph output) needs materialized; the source's kernel writes them instead of a separate copy launch.
   (def- stored-slices ((ext any) (nodes (list gr/MlNode)) (nmap vec) (users (map i64 any)) (out-set u8-vec)
                        (claimed any) (acc any)) -> any
     (if (null nodes) acc
@@ -1279,8 +1252,7 @@
   (def- users-in-p ((us (list i64)) (c-set any)) -> bool
     (or (null us) (and (has c-set (car us)) (users-in-p (cdr us) c-set))))
 
-  ;; CR7: pulls unclaimed same-shape pointwise producers whose every user is a member into the cluster.
-  ;; Such a producer has no path back into the cluster through an outside node, so the result stays convex.
+  ;; CR7: pulls unclaimed same-shape pointwise producers whose every user is a member into the cluster. Such a producer has no path back into the cluster through an outside node, so the result stays convex.
   (def- pull-producers ((cx any) (work (list i64)) (nmap vec) (users (map i64 any)) (target-sh (list i64))
                         (claimed any) (c-nodes (list i64)) (c-set any)) -> any
     (if (null work)
@@ -1387,8 +1359,7 @@
   ;; Arguments a daemon KERNEL_LAUNCH accepts (RT_MAX_KERNEL_ARGS in ext/ml/rt_common.h).
   (def- max-kernel-args () -> i64 64)
 
-  ;; Grows the cluster seeded at idx (plus CR7 slice stores and producer pulls); returns (c-nodes c-set)
-  ;; with c-nodes in ascending (topological) order.
+  ;; Grows the cluster seeded at idx (plus CR7 slice stores and producer pulls); returns (c-nodes c-set) with c-nodes in ascending (topological) order.
   (def- form-cluster ((cx any) (idx i64) (nmap vec) (users (map i64 any)) (target-sh (list i64))
                       (claimed any) (adj any) (window (list (pair i64 i64))) (lo i64)) -> any
     (let* ((frontier (frontier-add (users-get users idx) nil (map)))
@@ -1402,15 +1373,13 @@
                                (nth 1 p) nmap claimed adj window lo))
         g)))
 
-  ;; Drops each absorbed concat store whose outside parts reach the cluster through the quotient graph (a part
-  ;; claimed by an earlier group can sit behind a consumer of this cluster); returns (c-nodes c-set).
+  ;; Drops each absorbed concat store whose outside parts reach the cluster through the quotient graph (a part claimed by an earlier group can sit behind a consumer of this cluster); returns (c-nodes c-set).
   (def- drop-cyclic-concats ((g any) (pre any) (nmap vec) (claimed any) (adj any) (window any) (lo i64)) -> any
     (let ((bad (cyclic-concats (nth 0 g) (nth 1 g) pre nmap claimed adj window lo nil)))
       (if (null bad) g
         (let ((kept (filter-out-idxs (nth 0 g) (mark-idxs bad t (map)) nil))) (list kept (mark-idxs kept t (map)))))))
 
-  ;; Concat members added after pre whose outside parts have a quotient path from c-set (checked conservatively
-  ;; against the full final c-set, so each kept store is safe on its own).
+  ;; Concat members added after pre whose outside parts have a quotient path from c-set (checked conservatively against the full final c-set, so each kept store is safe on its own).
   (def- cyclic-concats ((xs (list i64)) (c-set any) (pre any) (nmap vec) (claimed any) (adj any) (window any)
                         (lo i64) (acc (list i64))) -> (list i64)
     (if (null xs) acc
@@ -1585,8 +1554,7 @@
       (renumber-steps (cdr steps) (fx+ i 1)
                       (cons (fusedstep-with-step-idx (car steps) i) acc))))
 
-  ;; Topologically sorts FusedSteps so every step's inputs are produced strictly before use.
-  ;; Returns (ok sorted-steps) or (err msg) if a cycle exists.
+  ;; Topologically sorts FusedSteps so every step's inputs are produced strictly before use. Returns (ok sorted-steps) or (err msg) if a cycle exists.
   (def- topo-sort-steps ((steps (list FusedStep))) -> (pair sym any)
     (let* ((maps (build-step-maps steps (map) (map)))
            (stk0 (push-step-enters (rev-any steps nil) nil)))
@@ -1736,8 +1704,7 @@
                                  (fx+ next 1) (if (eq op 'sum) (fx+ sums 1) sums) sb1))))
             (t nil))))))
 
-  ;; Recognizes dense f32 DAGs large enough to amortize native dispatch and tile setup.
-  ;; Fast-math and small kernels stay on the existing optimizer/Alien-S-GPU path.
+  ;; Recognizes dense f32 DAGs large enough to amortize native dispatch and tile setup. Fast-math and small kernels stay on the existing optimizer/Alien-S-GPU path.
   (def fuse-cpu-program ((g gr/MlGraph)) -> (? (pair FusedPlan str))
     (let* ((nodes (gr/mlgraph-nodes g))
            (outs (gr/mlgraph-output-idxs g))
@@ -1902,8 +1869,7 @@
                                        (gr/mlgraph-fast-math g) (gr/mlgraph-cache-key g))))
           (list new-g dead-claimed live-nodes)))))
 
-  ;; True when every user reads v through its source: a pointwise-cluster member's kernel, or a
-  ;; dropped concat that reads v as a broadcast scalar part (a CR8 concat store reads its parts as inputs).
+  ;; True when every user reads v through its source: a pointwise-cluster member's kernel, or a dropped concat that reads v as a broadcast scalar part (a CR8 concat store reads its parts as inputs).
   (def- read-through-p ((us (list i64)) (v i64) (nmap vec) (claimed any) (pw-map any) (ext any)) -> bool
     (or (null us)
         (let* ((u (car us)) (a (get-or claimed u nil)) (info (if (null a) nil (get-or pw-map a nil))))
@@ -1913,8 +1879,7 @@
                         (cfb/free-part-p nmap (n-get nmap v))))
                (read-through-p (cdr us) v nmap claimed pw-map ext)))))
 
-  ;; CR7: drops views, broadcasts and concats every consumer kernel reads in place (no copy launch).
-  ;; Nodes arrive in reverse topological order, so a dropped concat is decided before its parts.
+  ;; CR7: drops views, broadcasts and concats every consumer kernel reads in place (no copy launch). Nodes arrive in reverse topological order, so a dropped concat is decided before its parts.
   (def- claim-read-through ((nodes (list gr/MlNode)) (nmap vec) (users (map i64 any)) (out-set u8-vec)
                             (pw-map any) (ext any) (claimed any)) -> any
     (if (null nodes) claimed

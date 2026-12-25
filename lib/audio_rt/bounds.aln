@@ -38,8 +38,7 @@
   ;; Every byte an access touches lies below offset 2^27 within its region.
   (def BYTE-LIMIT () -> i64 134217728)
 
-  ;; An index variable in scope: a constant-trip loop counter with its trip count, or a data integer (an i32
-  ;; local, any 32-bit value).
+  ;; An index variable in scope: a constant-trip loop counter with its trip count, or a data integer (an i32 local, any 32-bit value).
   (struct VarInfo (name str) (trips i64) (data-p bool))
 
   ;; An inclusive integer range.
@@ -57,8 +56,7 @@
   ;; True when trips is a valid trip count: 1 to 2^31 - 1.
   (def- trips-ok-p ((trips i64)) -> bool (and (fx>= trips 1) (fx<= trips (INT32-MAX))))
 
-  ;; Whether e is well formed inside a modular node: every constant is a 32-bit value, every variable is in
-  ;; scope, and nested modular nodes have valid parameters. Inner exact nodes may wrap. "" when well formed.
+  ;; Whether e is well formed inside a modular node: every constant is a 32-bit value, every variable is in scope, and nested modular nodes have valid parameters. Inner exact nodes may wrap. "" when well formed.
   (def- modular-error ((env (list VarInfo)) (e ir/IExpr)) -> str
     (match e
       ((ir/IConst c) (if (in32-p c) "" (cat "constant " (str c) " is not a 32-bit value")))
@@ -70,8 +68,7 @@
        (if (and (in32-p lo) (in32-p hi) (fx<= lo hi)) (modular-error env a)
          (cat "clamp bounds " (str lo) " " (str hi) " are not 32-bit values with lo <= hi")))))
 
-  ;; One term of an affine form: a key ("v:<name>" for a loop counter, or "m:<n>" for the n-th modular node), its
-  ;; coefficient, and the range of the value it multiplies.
+  ;; One term of an affine form: a key ("v:<name>" for a loop counter, or "m:<n>" for the n-th modular node), its coefficient, and the range of the value it multiplies.
   (struct Term (key str) (coeff int) (lo int) (hi int))
 
   ;; An affine form: a constant plus terms with distinct keys and nonzero coefficients.
@@ -129,8 +126,7 @@
     (if (null ts) (reverse acc)
       (let ((x (car ts))) (scale-terms c (cdr ts) (cons (make-term (term-key x) (* c (term-coeff x)) (term-lo x) (term-hi x)) acc)))))
 
-  ;; The affine form of a well-formed exact-domain node and its operands, each checked against the signed 32-bit
-  ;; range; n numbers the modular nodes met so far.
+  ;; The affine form of a well-formed exact-domain node and its operands, each checked against the signed 32-bit range; n numbers the modular nodes met so far.
   (def- affine ((env (list VarInfo)) (e ir/IExpr) (n i64)) -> (res/Result AffR str)
     (match e
       ((ir/IConst c) (if (in32-p c) (res/Ok (make-affr (make-aff c nil) n)) (res/Err (cat "constant " (str c) " is not a 32-bit value"))))
@@ -165,16 +161,14 @@
   ;; The narrowed fixnum of an exact integer known to be a 32-bit value.
   (def- small ((x int)) -> i64 (if (fixnump x) x 0))
 
-  ;; The range of an index expression (exact when each modular node occurs once), or why it is outside the
-  ;; grammar or the 32-bit range at some node.
+  ;; The range of an index expression (exact when each modular node occurs once), or why it is outside the grammar or the 32-bit range at some node.
   (def iexpr-range ((env (list VarInfo)) (e ir/IExpr)) -> (res/Result Range str)
     (match (affine env e 0)
       ((res/Err m) (res/Err m))
       ((res/Ok r) (let ((f (affr-aff r)))
                     (res/Ok (make-range (small (aff-lo (aff-c f) (aff-terms f))) (small (aff-hi (aff-c f) (aff-terms f)))))))))
 
-  ;; A power of two that divides every value of e, at most 2^30 (conservative: a modular node or a loop counter
-  ;; gives 1, and a sum the smaller of its operands' powers).
+  ;; A power of two that divides every value of e, at most 2^30 (conservative: a modular node or a loop counter gives 1, and a sum the smaller of its operands' powers).
   (def iexpr-stride ((e ir/IExpr)) -> i64
     (match e
       ((ir/IConst c) (pow2-divisor c))
@@ -192,21 +186,18 @@
   (def- pow2-div-loop ((c i64) (p i64)) -> i64
     (if (or (fx= (fxand c 1) 1) (fx>= p 1073741824)) p (pow2-div-loop (fxshr c 1) (fx* p 2))))
 
-  ;; The proven byte alignment of an access to a region placed at alignment place-align, with element bytes
-  ;; eb and index e: the placement alignment combined with the index stride times the element size.
+  ;; The proven byte alignment of an access to a region placed at alignment place-align, with element bytes eb and index e: the placement alignment combined with the index stride times the element size.
   (def access-align ((place-align i64) (eb i64) (e ir/IExpr)) -> i64
     (let ((s (fx* eb (iexpr-stride e)))) (if (fx< s place-align) s place-align)))
 
-  ;; True when a value of type ty may be loaded from or stored to a region of element type el: the same
-  ;; element type, or a scalar i32 with an i16 region (sign-extending loads, `sat16` stores).
+  ;; True when a value of type ty may be loaded from or stored to a region of element type el: the same element type, or a scalar i32 with an i16 region (sign-extending loads, `sat16` stores).
   (def- elem-ok-p ((ty ir/Ty) (el ir/Elem)) -> bool
     (let ((e (ir/elem-of-ty ty)))
       (cond ((null e) nil)
             ((equal e el) t)
             (t (and (equal ty (ir/TI32)) (equal el (ir/EI16)))))))
 
-  ;; The violations of one access of type ty (its lane count is the width) at index idx into the region named
-  ;; rname, in context ctx.
+  ;; The violations of one access of type ty (its lane count is the width) at index idx into the region named rname, in context ctx.
   (def access-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (ty ir/Ty) (rname str) (idx ir/IExpr))
       -> (list str)
     (let ((r (ir/kernel-find-region k rname))
@@ -254,8 +245,7 @@
           ""
           (cat "a masked vector index must be c * mask(k, e) + d with 0 <= d and d + " (str w) " <= c")))))
 
-  ;; The scale c and offset d of an index of the form c * mask(k, e) + d (either operand order, c or d may be
-  ;; omitted, e free of further masks), or (0 . -1) for any other form.
+  ;; The scale c and offset d of an index of the form c * mask(k, e) + d (either operand order, c or d may be omitted, e free of further masks), or (0 . -1) for any other form.
   (def- mask-form ((idx ir/IExpr)) -> (pair i64 i64)
     (match idx
       ((ir/IMask _ e) (if (has-mask-p e) (cons 0 -1) (cons 1 0)))
@@ -289,8 +279,7 @@
       ((ir/XDelayRead _ d) (expr-violations k env ctx blk d))
       (_ nil)))
 
-  ;; The violations of a block-buffer read at index j: only in block steps (blk > 0 is the block size), with j
-  ;; inside [0, blk).
+  ;; The violations of a block-buffer read at index j: only in block steps (blk > 0 is the block size), with j inside [0, blk).
   (def- block-in-violations ((env (list VarInfo)) (ctx str) (blk i64) (j ir/IExpr)) -> (list str)
     (if (fx<= blk 0)
       (list (cat ctx ": a block-buffer read outside a block step"))
@@ -365,8 +354,7 @@
   (def- steps-violations ((k ir/Kernel) (sts (list ir/Step)) (acc (list str))) -> (list str)
     (if (null sts) acc (steps-violations k (cdr sts) (append acc (step-violations k (car sts))))))
 
-  ;; One IR memory-access site `(enclosing loop bounds, actual IExpr, lanes, region count, elem bytes)` for
-  ;; Lean certificate emission (fail-closed; Lean replays AllInRange and exactEval directly on `idx`).
+  ;; One IR memory-access site `(enclosing loop bounds, actual IExpr, lanes, region count, elem bytes)` for Lean certificate emission (fail-closed; Lean replays AllInRange and exactEval directly on `idx`).
   (struct AccessSite (loops (list (pair str i64))) (idx ir/IExpr) (w i64) (count i64) (elem-bytes i64))
 
   ;; Extract enclosing non-data loop counters `(name . trips)` from `env` (outermost first).

@@ -171,9 +171,7 @@
       (make-jpegst 0 0 0 0 z4 z4 z4 z4 z4 z4 z4 z4 z4 z4 1 1 0 0 0 0 0
                    q4 q4 q4 q4 p4 p4 (i64-vec-make 256 -1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Marker parsers: DQT, DHT, DRI, APP0, APP1, APP14, SOF
-  ;; ---------------------------------------------------------------------------
 
   ;; Shared 28-field updater for all mutable non-SOF fields on JpegSt (replaces 3 separate 38-field copiers).
   (def- upd-st ((st JpegSt) (bits i64) (dri i64) (pre i64) (sc i64)
@@ -420,9 +418,7 @@
   (defmacro parse-sof (data off end prog st lim)
     `(parse-sof-core ,data ,off ,end ,prog ,st t ,lim 0 0 -1))
 
-  ;; ---------------------------------------------------------------------------
   ;; SOS header validation, progressive state tracking (M7/L2), and zero-clone scan dispatch (H3/M5)
-  ;; ---------------------------------------------------------------------------
 
   ;; Finds frame component index 0..nf-1 matching component ID cid, or -1 if absent.
   (def- find-comp-idx ((ids i64-vec) (nf i64) (cid i64) (i i64)) -> i64
@@ -518,16 +514,14 @@
              (lo (if refine (fxand (fxor (fxand old 65535) dv) 65535) (fxand dv 65535))))
         (scatter-dc16-loop dc (i32-vec-set coef wi (fxor (fxand old -65536) lo)) (fx+ i 1) n refine))))
 
-  ;; Allocates a fresh zeroed working buffer for component ci (+4 trailing status slots):
-  ;; progressive = nblks*32 + 4 i32s (16-bit coefs); baseline = nblks*16 + 4 i32s (4-px-per-i32 packed plane).
+  ;; Allocates a fresh zeroed working buffer for component ci (+4 trailing status slots): progressive = nblks*32 + 4 i32s (16-bit coefs); baseline = nblks*16 + 4 i32s (4-px-per-i32 packed plane).
   (def- alloc-comp-buf ((st JpegSt) (ci i64)) -> !i32-vec
     (if (fx>= ci (jpegst-ncomp st))
       (i32-vec-make 0 0)
       (let ((nblks (fx* (i64-vec-ref (jpegst-comp-bw st) ci) (i64-vec-ref (jpegst-comp-bh st) ci))))
         (i32-vec-make (fx+ (fxshl nblks (if (st-prog st) 5 4)) 4) 0))))
 
-  ;; Returns affine buffer for baseline component ci: keeps existing affine c if non-empty, else clones st.planes[ci] once
-  ;; (or allocates fresh if neither exists). Never touches planes of components not referenced by a single-component scan.
+  ;; Returns affine buffer for baseline component ci: keeps existing affine c if non-empty, else clones st.planes[ci] once (or allocates fresh if neither exists). Never touches planes of components not referenced by a single-component scan.
   (def- take-base-buf ((st JpegSt) (ci i64) (c !i32-vec)) -> !i32-vec
     (if (fx> (i32-vec-len c) 0)
       c
@@ -912,8 +906,7 @@
       (jpegst-mcu-cols st-p) (jpegst-mcu-rows st-p) (jpegst-dri st-p)
       ss se ah al (jpegst-qts st-p) (jpegst-dc-tabs st-p) (jpegst-ac-tabs st-p)))
 
-  ;; Parses SOS header, validates P13 jpeg-scan-spec-ok + progressive state (M7) and latches DQT (L2), returning SosParsed.
-  ;; When dc8-skip is true (1/8 progressive R5 AC on DC-only comp), scan-cost is 0 and scan-min-bytes-ok? is skipped.
+  ;; Parses SOS header, validates P13 jpeg-scan-spec-ok + progressive state (M7) and latches DQT (L2), returning SosParsed. When dc8-skip is true (1/8 progressive R5 AC on DC-only comp), scan-cost is 0 and scan-min-bytes-ok? is skipped.
   (def- handle-sos-ex ((data str) (n i64) (off i64) (end i64) (st JpegSt) (rem-work i64)
                        (dc8-skip bool)) -> (res/Result SosParsed str)
     (cond
@@ -966,9 +959,7 @@
   (def- handle-sos ((data str) (n i64) (off i64) (end i64) (st JpegSt) (rem-work i64)) -> (res/Result SosParsed str)
     (handle-sos-ex data n off end st rem-work nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Marker loop and final plane/color assembly
-  ;; ---------------------------------------------------------------------------
 
   ;; Finalizes baseline planes at EOI: merges any affine in-place buffers c0..c3 over st.planes, 128-filling unvisited comps.
   (def- finalize-base-plane ((st JpegSt) (ci i64) (c !i32-vec)) -> i32-vec
@@ -1021,8 +1012,7 @@
                             (jpegst-coefs st) (jpegst-coef-bits st)))
               rw0 (u8-vec-make 0 0))))
 
-  ;; Strictly self-tail-recursive marker scanner (O(1) stack on --wasm-no-tail-call); charges bytes when rw >= 0.
-  ;; mode: 0 = strict header (0xFF 0x00 -> -2), 1 = pre-scan marker-loop, 2 = after-scan.
+  ;; Strictly self-tail-recursive marker scanner (O(1) stack on --wasm-no-tail-call); charges bytes when rw >= 0. mode: 0 = strict header (0xFF 0x00 -> -2), 1 = pre-scan marker-loop, 2 = after-scan.
   (def- next-marker-budget-loop ((data str) (n i64) (pos i64) (mode i64) (in-ff bool) (rw i64)) -> (values i64 i64 i64)
     (cond
       ((fx>= pos n) (values -1 pos rw))
@@ -1060,8 +1050,7 @@
       ((or (fx= mk 197) (fx= mk 198) (fx= mk 205) (fx= mk 206) (fx= mk 222)) "jpeg: differential/hierarchical JPEG is not supported")
       (t "")))
 
-  ;; Reads 2-byte big-endian segment length at p1 with work-budget checking; returns (values err-kind off end rw1).
-  ;; err-kind: 0=ok, 1=trunc-len, 2=bad-seg, 3=work-budget.
+  ;; Reads 2-byte big-endian segment length at p1 with work-budget checking; returns (values err-kind off end rw1). err-kind: 0=ok, 1=trunc-len, 2=bad-seg, 3=work-budget.
   (def- read-seg-hdr ((data str) (n i64) (p1 i64) (rw0 i64) (strict-rw2 bool)) -> (values i64 i64 i64 i64)
     (cond
       ((fx> (fx+ p1 2) n) (values 1 0 0 rw0))
@@ -1118,8 +1107,7 @@
          (not (fx= mk 192)) (not (fx= mk 193)) (not (fx= mk 194))
          (all-comps-decoded? st c0 c1 c2 c3)))
 
-  ;; Handles all terminal EOI, EOF, bad-prefix, and truncated-segment exits for marker-loop (single finish-eoi site).
-  ;; kind: 0=EOF, 1=bad-0xFF, 2=EOI, 3=lenient-mk, 4=trunc-len, 5=bad-seg.
+  ;; Handles all terminal EOI, EOF, bad-prefix, and truncated-segment exits for marker-loop (single finish-eoi site). kind: 0=EOF, 1=bad-0xFF, 2=EOI, 3=lenient-mk, 4=trunc-len, 5=bad-seg.
   (def- marker-term ((kind i64) (mk i64) (p1 i64) (n i64) (lenient bool) (st JpegSt) (rw0 i64)
                      (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec) (c3 !i32-vec)) -> (res/Result ProgLoopOut str)
     (let* ((seg-ok (and (or (fx= kind 4) (fx= kind 5)) (lenient-seg-ok? lenient mk st c0 c1 c2 c3)))
@@ -1142,8 +1130,7 @@
             ((fx= kind 4) "jpeg: truncated marker segment length")
             (t "jpeg: invalid or truncated marker segment"))))))
 
-  ;; Processes JPEG markers sequentially until EOI (0xD9), keeping working buffers c0..c3 affine and lazy (zero SOF alloc).
-  ;; flags bit 0 = prog-only (SOF2 required); bit 1 = allow-missing-eoi (opt-in lenient trailer after all MCUs decode).
+  ;; Processes JPEG markers sequentially until EOI (0xD9), keeping working buffers c0..c3 affine and lazy (zero SOF alloc). flags bit 0 = prog-only (SOF2 required); bit 1 = allow-missing-eoi (opt-in lenient trailer after all MCUs decode).
   (def- marker-loop ((data str) (n i64) (pos i64) (pending-mk i64) (st JpegSt) (lim img/ImageLimits)
                      (flags i64) (rem-work i64)
                      (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec) (c3 !i32-vec)) -> (res/Result ProgLoopOut str)
@@ -1271,8 +1258,7 @@
   (def classify-subsampling ((hdr JpegHeader)) -> sym
     (classify-subsampling-fields (jpegheader-ncomp hdr) (jpegheader-comp-h hdr) (jpegheader-comp-v hdr)))
 
-  ;; Resolves final per-component quantization tables for progressive IDCT: uses each component's latched DQT from its
-  ;; first scan (L2), falling back to the final active DQT if a component never appeared in any scan.
+  ;; Resolves final per-component quantization tables for progressive IDCT: uses each component's latched DQT from its first scan (L2), falling back to the final active DQT if a component never appeared in any scan.
   (def- resolve-prog-qts ((st JpegSt) (i i64) (out (vec i64-vec))) -> (res/Result (vec i64-vec) str)
     (cond
       ((fx>= i (jpegst-ncomp st)) (res/Ok out))
@@ -1290,8 +1276,7 @@
       (fx/ mh hi)
       (fx- 0 (fxor (fxshl hi 3) mh))))
 
-  ;; Packs per-component geometry (stride4, cw, ch, h-scale, v-scale) into a 20-element i64-vec for jpeg_color.
-  ;; stride4 = bw * 2 (number of packed 4-pixel i32 words per plane row).
+  ;; Packs per-component geometry (stride4, cw, ch, h-scale, v-scale) into a 20-element i64-vec for jpeg_color. stride4 = bw * 2 (number of packed 4-pixel i32 words per plane row).
   (def- build-geom ((st JpegSt) (i i64) (g !i64-vec)) -> i64-vec
     (if (fx>= i (jpegst-ncomp st))
       g
@@ -1559,9 +1544,7 @@
                                              (classify-subsampling-fields nf (jpegst-comp-h st) (jpegst-comp-v st))
                                              (st-adobe-xform st)))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounded streaming header parser (no full-frame raster admission)
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads the next header marker starting at pos while charging every scanned byte against rem-work.
   (defmacro hdr-next-marker (data n pos rem-work)
@@ -1655,8 +1638,7 @@
                              ((res/Err e) (jerr e))
                              ((res/Ok pr) (hdr-marker-loop data n end (car pr) max-w max-h (cdr pr) dht-cnt))))))))))))))
 
-  ;; Parses baseline/sequential JPEG headers up to the first SOS without full-frame raster admission.
-  ;; Pre-admits 393,216 B table scratch before DHT allocation and charges every scanned byte + 2336+seg-len per DHT.
+  ;; Parses baseline/sequential JPEG headers up to the first SOS without full-frame raster admission. Pre-admits 393,216 B table scratch before DHT allocation and charges every scanned byte + 2336+seg-len per DHT.
   (def jpeg-parse-header ((data str) (max-w i64) (max-h i64) (max-work-bytes i64)
                           (max-work i64)) -> (res/Result (pair JpegHeader i64) str)
     (cond
@@ -1711,9 +1693,7 @@
   (def jpeg-decode-image ((data str)) -> (res/Result img/Image str)
     (jpeg-decode-image-opts data (jpeg-default-opts)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Region SOF admission, SOF layout probe, and progressive SOF2 region parse
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff component layout is in the 6-layout scaled-IDCT allowlist: gray, 4:4:4, 4:2:0, 4:2:2, 4:4:0, or 4:1:1.
   (def- fast-scaled-layout-3? ((nf i64) (hs i64-vec) (vs i64-vec)) -> bool
@@ -1741,8 +1721,7 @@
                   "jpeg: baseline component exceeds i32-vec plane limit"))
           (check-comp-words-sum (fx+ i 1) nf prog hs vs mcols mrows (fx+ acc nblks))))))
 
-  ;; Region SOF parsing enforces component-word and SOF2 workspace caps for nonnegative budgets.
-  ;; Geometry-only probes use a negative budget; compact callers admit their actual buffers separately.
+  ;; Region SOF parsing enforces component-word and SOF2 workspace caps for nonnegative budgets. Geometry-only probes use a negative budget; compact callers admit their actual buffers separately.
   (def- parse-sof-region-scaled ((data str) (off i64) (end i64) (prog bool) (st JpegSt)
                                  (max-w i64) (max-h i64) (mwb i64)) -> (res/Result JpegSt str)
     (parse-sof-core data off end prog st nil (img/image-default-limits) max-w max-h mwb))

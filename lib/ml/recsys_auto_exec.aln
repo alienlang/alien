@@ -46,9 +46,7 @@
     (arch str)
     (handles (list RecSysAutoHandle)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared session adapters for effect-polymorphic fused plan compilers
-  ;; ---------------------------------------------------------------------------
 
   ;; Maps a validated model CUDA arch string to the PTX target ("sm_80" or "sm_90") accepted by fused builders.
   (def- ptx-arch-for ((arch str)) -> str
@@ -111,9 +109,7 @@
           r
           (load-wukong-kspecs! sess (cdr ks) (put acc nm (cdr r)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Per-backend compilation dispatch
-  ;; ---------------------------------------------------------------------------
 
   ;; Compiles a DCN-V2 block routed to ml.cuda_dcn_tc_dyn (fast or general) or ml.plan_dcn_fuse.
   (def- compile-dcn! ((sess rt/RtSession) (rt-info rag/RecSysRoute)) -> (pair sym any) (!io !fs !net !try)
@@ -256,8 +252,7 @@
                  rp
                  (cons 'ok (make-recsysautohandle rt-info (cdr rp) nil nil nil nil nil)))))))
         (t
-         ;; Portable autograd / exec_rt fallback for arbitrary shapes or f32.
-         ;; Uses distinct non-zero placeholder values so same-shape inputs never collide on content ID.
+         ;; Portable autograd / exec_rt fallback for arbitrary shapes or f32. Uses distinct non-zero placeholder values so same-shape inputs never collide on content ID.
          (let* ((x (ten/tensor-full (list rows cols) dt 0.5))
                 (w (ten/tensor-full (list cols) dt 1.5))
                 (b (ten/tensor-full (list cols) dt 2.5))
@@ -277,12 +272,9 @@
                  rp
                  (cons 'ok (make-recsysautohandle rt-info -1 (cdr rp) nil nil nil nil))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public zero-boilerplate compile / run / free API
-  ;; ---------------------------------------------------------------------------
 
-  ;; Auto-routes and compiles one RecSysBlockSpec into a replayable CUDA-Graph handle on sess targeting arch.
-  ;; Jagged HSTU blocks require weight handles and use recsys-auto-compile-jagged-hstu!.
+  ;; Auto-routes and compiles one RecSysBlockSpec into a replayable CUDA-Graph handle on sess targeting arch. Jagged HSTU blocks require weight handles and use recsys-auto-compile-jagged-hstu!.
   (def recsys-auto-compile-arch! ((sess rt/RtSession) (blk rag/RecSysBlockSpec) (arch str)) -> (pair sym any)
     (!io !fs !net !try)
     (cond

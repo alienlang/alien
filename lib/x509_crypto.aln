@@ -19,9 +19,7 @@
           ecdsa-sig-encode-der ecdsa-sig-decode-der
           ed25519-verify-msg)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. FIPS 180-4 SHA-384 (runtime builtin) and 32-bit byte helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Mask an integer to its low 32 unsigned bits.
   (def- u32 ((x i64)) -> i64
@@ -64,9 +62,7 @@
       ((eq alg 'sha512) (r/Ok (crypto/sha512 msg)))
       (t (r/Err (cat "x509_crypto: unsupported hash algorithm: " (str alg))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Unsigned BigInt Codecs and Modular Arithmetic
-  ;; ---------------------------------------------------------------------------
 
   ;; Convert big-endian unsigned bytes s[i..n) into an exact non-negative integer using 56-bit chunks.
   (def- bytes->uint-loop ((s str) (i i64) (n i64) (acc int)) -> int
@@ -218,9 +214,7 @@
   (def mod-inv ((a int) (m int)) -> int
     (if (<= m 1) 0 (mod-inv-loop (mod (+ (mod a m) m) m) m 1 0 m)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. RSA PKCS#1 v1.5 (Bleichenbacher-Safe) & RSA-PSS Verification
-  ;; ---------------------------------------------------------------------------
 
   ;; Return the exact RFC 8017 Section 9.2 DER DigestInfo prefix (with explicit NULL) for alg.
   (def- pkcs1-digest-prefix ((alg sym)) -> (? str)
@@ -379,9 +373,7 @@
                            (msg str) (sig str) (min-bits i64)) -> (r/Result bool str)
     (rsa-verify-pss-core n e hash-alg mgf-hash (if (fx< min-salt-len 0) 0 min-salt-len) nil msg sig min-bits))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. ECDSA P-256 (secp256r1) via crypto_p256 (constant-time comb signing, wNAF verification)
-  ;; ---------------------------------------------------------------------------
 
   ;; Check that priv32 is exactly 32 bytes encoding 1 <= d < N (branch-free; only the accept bit is released).
   (def p256-scalar-ok? ((priv32 str)) -> bool
@@ -409,9 +401,7 @@
       ((r/Err err) (r/Err err))
       ((r/Ok d) (p256-verify-digest pub-sec1 d r-val s-val))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. BigInt Jacobian ECDSA P-384 & P-521 Verification + DER Signature Codec
-  ;; ---------------------------------------------------------------------------
 
   ;; Short-Weierstrass curve parameters (a = -3 mod p) for P-384 and P-521 verification.
   (struct BigCurve (p int) (b int) (n int) (gx int) (gy int) (coord-bytes i64) (bit-size i64))

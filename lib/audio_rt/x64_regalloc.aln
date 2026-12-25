@@ -20,9 +20,7 @@
   (import audio_rt.regalloc_common :as rc)
   (import common_util :as _cu)
 
-  ;; Allocated storage for one IR `SLet` local or loop counter.
-  ;; `is-reg`: `t` -> register number in `idx` (`8..11` for int/mask, `4..13` for float/vec);
-  ;; `is-reg`: `nil` -> 16-byte stack spill slot index (`rsp + loc-base + idx * 16`).
+  ;; Allocated storage for one IR `SLet` local or loop counter. `is-reg`: `t` -> register number in `idx` (`8..11` for int/mask, `4..13` for float/vec); `is-reg`: `nil` -> 16-byte stack spill slot index (`rsp + loc-base + idx * 16`).
   (struct LocSlot
     (is-reg bool)
     (idx i64)
@@ -192,8 +190,7 @@
   (def gowners-bind ((go (map i64 (pair str LocSlot))) (nm str) (sl LocSlot)) -> (map i64 (pair str LocSlot))
     (if (gpr-reg-slot-p sl) (map-put go (greg-to-bit (LocSlot-idx sl)) (cons nm sl)) go))
 
-  ;; Update `go` after `(SLet nm ty e)` in `O(1)`: fresh GPR alloc binds `nm`, copy-alias (`src-alias`) marks
-  ;; the shared physical GPR non-evictable (`""`), and dest-coalescing (`coal-dnm`) preserves its live target owner.
+  ;; Update `go` after `(SLet nm ty e)` in `O(1)`: fresh GPR alloc binds `nm`, copy-alias (`src-alias`) marks the shared physical GPR non-evictable (`""`), and dest-coalescing (`coal-dnm`) preserves its live target owner.
   (def gowners-after-slet ((go (map i64 (pair str LocSlot))) (lp LocPool) (env (map str LocSlot))
                            (env-next (map str LocSlot)) (nm str) (e ir/Expr)) -> (map i64 (pair str LocSlot))
     (if-some (sl (map-get env-next nm))
@@ -361,8 +358,7 @@
                    (_ nil))))
         (if hit t (stmts-mutated-in-range-p (cdr ss) (fx- rem 1) nm)))))
 
-  ;; True when `nm` is mutated before its last use at `span` (`rest[0..span-2]`, or via compound stmt at `rest[span-1]`).
-  ;; Allows `SSet nm (expr-using-alias)` at `rest[span-1]` because the RHS is evaluated strictly before `nm` is written!
+  ;; True when `nm` is mutated before its last use at `span` (`rest[0..span-2]`, or via compound stmt at `rest[span-1]`). Allows `SSet nm (expr-using-alias)` at `rest[span-1]` because the RHS is evaluated strictly before `nm` is written!
   (def stmts-mutated-before-lu-p ((rest (list ir/Stmt)) (span i64) (nm str)) -> bool
     (cond
       ((or (null rest) (fx<= span 0)) nil)
@@ -637,8 +633,7 @@
       ((stmt-indep-of-p (car ss) nm dnm env dsl) (stmts-indep-prefix-p (cdr ss) (fx- k 1) nm dnm env dsl))
       (t nil)))
 
-  ;; Return `dnm` if `SLet nm ty e` has its sole use at `span in 1..4` as `SSet dnm (XVar nm)`,
-  ;; `e` does not read `dsl` (or any alias), and intermediate statements are independent of `nm` and `dsl`.
+  ;; Return `dnm` if `SLet nm ty e` has its sole use at `span in 1..4` as `SSet dnm (XVar nm)`, `e` does not read `dsl` (or any alias), and intermediate statements are independent of `nm` and `dsl`.
   (def find-coalesce-dst ((rest (list ir/Stmt)) (nm str) (ty ir/Ty) (e ir/Expr)
                           (span i64) (env (map str LocSlot))) -> str
     (if (or (fx< span 1) (fx> span 4) (fx> span (len rest))) ""

@@ -115,8 +115,7 @@
   (def cmp-lines ((fs (list str)) (needs (list any))) -> (list str)
     (u/cmp-lines fs needs "%p28" "%p29" "%rd28"))
 
-  ;; Emits each distinct factor product once and checks every slice length needing it
-  ;; (O((N + M_vis) * K) expected time via needs-only HAMT + single-pass done prefix scan; O(1) stack).
+  ;; Emits each distinct factor product once and checks every slice length needing it (O((N + M_vis) * K) expected time via needs-only HAMT + single-pass done prefix scan; O(1) stack).
   (def need-lines ((needs (list any)) (done (list (list str)))) -> (list str)
     (u/need-lines needs done "%p28" "%p29" "%rd28" "%rd29" nil))
 
@@ -178,9 +177,7 @@
   ;; Full-warp butterfly max of f32 register reg across all 32 lanes (clobbers %f44).
   (def shfl-max32 ((reg str)) -> (list str) (u/shfl-op "max.f32" reg "%f44" '(16 8 4 2 1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel A: mmoe-gate-combine-packed-ptx (8 warps/CTA, 0 bar.sync)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-gate-combine-packed for dtype dt.
   (def mmoe-gate-combine-packed-name ((dt sym)) -> str
@@ -191,8 +188,7 @@
   (def mmoe-gate-combine-packed-grid ((bb i64)) -> (list i64)
     (list (ceil-div bb 8) 1 1))
 
-  ;; Emits warp-local softmax over all tasks t=0..T-1 into warp-private smem (%r95 = base) and probs_out.
-  ;; %r1 = b, %r5 = lane, %r82 = T, %r85 = E_k, %r95 = ple_smem + w*2048.
+  ;; Emits warp-local softmax over all tasks t=0..T-1 into warp-private smem (%r95 = base) and probs_out. %r1 = b, %r5 = lane, %r82 = T, %r85 = E_k, %r95 = ple_smem + w*2048.
   (def- gcp-softmax-stage ((dt sym)) -> (list str)
     (cat-lines
       (list
@@ -381,9 +377,7 @@
   (def mmoe-gate-combine-packed-ptx ((dt sym)) -> str
     (mmoe-gate-combine-packed-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel B: mmoe-relu-tower1-fwd-ptx (fused max.NaN.f32 ReLU + tower-1 GEMV)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-relu-tower1-fwd for dtype dt.
   (def mmoe-relu-tower1-fwd-name ((dt sym)) -> str
@@ -397,8 +391,7 @@
   ;; Emits 128-bit vectorized ReLU + dot product step into %f0.
   (def- t1-fwd-vec-step ((dt sym)) -> (list str) (vec-relu-dot-step dt t 20 24))
 
-  ;; Emits PTX entry lines for mmoe-relu-tower1-fwd.
-  ;; Params: t0_pre [T,B,tw], w_t1 [T,tw], logits_out [T,B], T, B, tw.
+  ;; Emits PTX entry lines for mmoe-relu-tower1-fwd. Params: t0_pre [T,B,tw], w_t1 [T,tw], logits_out [T,B], T, B, tw.
   (def- relu-tower1-fwd-entry ((dt sym)) -> (list str)
     (let* ((esz (dt-esz dt)) (vw (dt-vec-w dt)) (vmask (fx- vw 1)) (vstep (fx* 32 vw)) (amask (fx- esz 1))
            (ps '((s . "t0_pre") (s . "w_t1") (s . "logits_out") (u32 . "T") (u32 . "B") (u32 . "tw")))
@@ -432,9 +425,7 @@
   (def mmoe-relu-tower1-fwd-ptx ((dt sym)) -> str
     (mmoe-relu-tower1-fwd-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel C: mmoe-tower1-bwd-dpre-ptx (fused outer product K=1 + ReLU bwd)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-tower1-bwd-dpre for dtype dt.
   (def mmoe-tower1-bwd-dpre-name ((dt sym)) -> str
@@ -466,8 +457,7 @@
                                         (pack2 dt dr "%f5" "%f6"))))))
           (list (ins "st.global.v4.b32 [%rd33], {%r28, %r29, %r30, %r31}"))))))
 
-  ;; Emits PTX entry lines for mmoe-tower1-bwd-dpre.
-  ;; Params: dlogit [T,B], w_t1 [T,tw], t0_act [T,B,tw], d_t0_pre [T,B,tw], T, B, tw.
+  ;; Emits PTX entry lines for mmoe-tower1-bwd-dpre. Params: dlogit [T,B], w_t1 [T,tw], t0_act [T,B,tw], d_t0_pre [T,B,tw], T, B, tw.
   (def- tower1-bwd-dpre-entry ((dt sym)) -> (list str)
     (let* ((esz (dt-esz dt)) (vw (dt-vec-w dt)) (vmask (fx- vw 1)) (vstep (fx* 32 vw)) (amask (fx- esz 1))
            (ps '((s . "dlogit") (s . "w_t1") (s . "t0_act") (s . "d_t0_pre") (u32 . "T") (u32 . "B") (u32 . "tw")))
@@ -504,9 +494,7 @@
   (def mmoe-tower1-bwd-dpre-ptx ((dt sym)) -> str
     (mmoe-tower1-bwd-dpre-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel D1: mmoe-gate-combine-bwd-exp-relu-ptx (8 warps/CTA + fused ReLU bwd)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-gate-combine-bwd-exp-relu for dtype dt.
   (def mmoe-gate-combine-bwd-exp-relu-name ((dt sym)) -> str
@@ -517,8 +505,7 @@
   (def mmoe-gate-combine-bwd-exp-relu-grid ((bb i64) (etot i64)) -> (list i64)
     (if (or (fx<= bb 0) (fx<= etot 0)) (list 0 1 1) (list (ceil-div (fx* bb etot) 8) 1 1)))
 
-  ;; Emits 128-bit vectorized d_ExpertPre = (expert_out > 0) ? d_ExpertOut : 0.
-  ;; %r1 = idx (b*E_total+e_g), %r4 = b, %r5 = e_g, %r15 = d0.
+  ;; Emits 128-bit vectorized d_ExpertPre = (expert_out > 0) ? d_ExpertOut : 0. %r1 = idx (b*E_total+e_g), %r4 = b, %r5 = e_g, %r15 = d0.
   (def- bwd-er-vec-body ((dt sym)) -> (list str)
     (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
       (cat-lines
@@ -593,9 +580,7 @@
         (list "  setp.gt.f32 %p10, %f22, 0f00000000;\n  selp.f32 %f10, %f10, 0f00000000, %p10;")
         (st-elem dt "%rd4" "%r22" "%f10"))))
 
-  ;; Emits PTX entry lines for mmoe-gate-combine-bwd-exp-relu.
-  ;; Params: dY [T,B,D], probs [B,T,E_k] f32, expert_out [B,E_total,D], d_expert_pre [B,E_total,D],
-  ;;         B, D, T, E_s, E_t.
+  ;; Emits PTX entry lines for mmoe-gate-combine-bwd-exp-relu. Params: dY [T,B,D], probs [B,T,E_k] f32, expert_out [B,E_total,D], d_expert_pre [B,E_total,D], B, D, T, E_s, E_t.
   (def- bwd-exp-relu-entry ((dt sym)) -> (list str)
     (let* ((vw (dt-vec-w dt)) (vmask (fx- vw 1)) (vstep (fx* 32 vw)) (amask (fx- (dt-esz dt) 1))
            (ps '((s . "dy") (s . "probs") (s . "expert_out") (s . "d_expert_pre")
@@ -628,9 +613,7 @@
   (def mmoe-gate-combine-bwd-exp-relu-ptx ((dt sym)) -> str
     (mmoe-gate-combine-bwd-exp-relu-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel D2: mmoe-gate-combine-bwd-gate-packed-ptx (8 warps/CTA, vec4, 0 bar.sync)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-gate-combine-bwd-gate-packed for dtype dt.
   (def mmoe-gate-combine-bwd-gate-packed-name ((dt sym)) -> str
@@ -686,9 +669,7 @@
   (def mmoe-gate-combine-bwd-gate-packed-ptx ((dt sym)) -> str
     (mmoe-gate-combine-bwd-gate-packed-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel E1/E2: mmoe-tower1-bwd-fused + final (fuses d_t0_pre + split-row d_w_t1)
-  ;; ---------------------------------------------------------------------------
 
   ;; Deterministic split-row count S for mmoe-tower1-bwd-fused (1..54; S=54 gives 216 CTAs = 2/SM on A100).
   ;; @opt-hot
@@ -733,9 +714,7 @@
   (def- st-vec128-f ((dt sym) (base str) (idx str) (fbase i64)) -> (list str)
     (append (addr "%rd33" base idx (dt-esz dt)) (st-vec128-base dt nil fbase 34)))
 
-  ;; Emits PTX entry lines for mmoe-tower1-bwd-fused.
-  ;; Params: dlog [T,B], w_t1 [T,TW], t0_pre [T,B,TW], d_t0_pre [T,B,TW], dw_part [T,S,TW] f32,
-  ;;         T, B, TW, S. 128-bit vectorized fast path (vw row lanes x 256/vw col vecs) + scalar fallback.
+  ;; Emits PTX entry lines for mmoe-tower1-bwd-fused. Params: dlog [T,B], w_t1 [T,TW], t0_pre [T,B,TW], d_t0_pre [T,B,TW], dw_part [T,S,TW] f32, T, B, TW, S. 128-bit vectorized fast path (vw row lanes x 256/vw col vecs) + scalar fallback.
   (def- t1-bwd-fused-entry ((dt sym)) -> (list str)
     (let* ((vw (dt-vec-w dt)) (vmask (fx- vw 1)) (amask (fx- (dt-esz dt) 1))
            (nv (fx/ 256 vw)) (nvmask (fx- nv 1)) (nvsh (if (eq dt 'f32) 6 5))
@@ -800,8 +779,7 @@
   (def mmoe-tower1-bwd-fused-ptx ((dt sym)) -> str
     (mmoe-tower1-bwd-fused-ptx-for "sm_80" dt))
 
-  ;; Emits PTX entry lines for mmoe-tower1-bwd-final.
-  ;; Params: dw_part [T,S,TW] f32, d_w_t1 [T,TW] dt, T, S, TW.
+  ;; Emits PTX entry lines for mmoe-tower1-bwd-final. Params: dw_part [T,S,TW] f32, d_w_t1 [T,TW] dt, T, S, TW.
   (def- t1-bwd-final-entry ((dt sym)) -> (list str)
     (let* ((amask (fx- (dt-esz dt) 1))
            (ps (list '(s . "dw_part") '(s . "d_w_t1") '(u32 . "T") '(u32 . "S") '(u32 . "TW")))
@@ -833,9 +811,7 @@
   (def mmoe-tower1-bwd-final-ptx ((dt sym)) -> str
     (mmoe-tower1-bwd-final-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel F: mmoe-gate-combine-bwd-fused-ptx (single-pass d_ExpertOut + d_gate for E_t==0, T<=4)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-gate-combine-bwd-fused for dtype dt.
   (def mmoe-gate-combine-bwd-fused-name ((dt sym)) -> str
@@ -995,12 +971,9 @@
   (def mmoe-gate-combine-bwd-fused-ptx ((dt sym)) -> str
     (mmoe-gate-combine-bwd-fused-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel H: mmoe-splitk-sum-ptx (deterministic FP32 split-K BMM reducer [T, S, MN] -> [T, MN])
-  ;; ---------------------------------------------------------------------------
 
-  ;; Split-K factor S for f32 d_wt0 = d_t0p^T @ y_mix BMM (raises CTA occupancy on tall-K f32
-  ;; BMM while keeping 16-bit d_wt0 single-pass bit-identical with zero partial-sum rounding).
+  ;; Split-K factor S for f32 d_wt0 = d_t0p^T @ y_mix BMM (raises CTA occupancy on tall-K f32 BMM while keeping 16-bit d_wt0 single-pass bit-identical with zero partial-sum rounding).
   ;; @opt-hot
   (def mmoe-dwt0-splits ((dt sym) (bb i64) (tw i64) (dd i64)) -> i64
     (let ((mn (fx* tw dd)))
@@ -1021,8 +994,7 @@
     (let ((tile (fx* 256 (dt-vec-w dt))))
       (if (or (fx<= mn 0) (fx<= tt 0)) (list 0 0 1) (list (ceil-div mn tile) tt 1))))
 
-  ;; Emits 128-bit vectorized split-K reduction body for one thread's vw elements at %r4 = d0.
-  ;; Reads FP32 partials [T, S, MN] unconditionally and casts to dt once at final store.
+  ;; Emits 128-bit vectorized split-K reduction body for one thread's vw elements at %r4 = d0. Reads FP32 partials [T, S, MN] unconditionally and casts to dt once at final store.
   (def- splitk-sum-vec-body ((dt sym)) -> (list str)
     (let ((vw (dt-vec-w dt)) (esz (dt-esz dt)))
       (cat-lines
@@ -1086,9 +1058,7 @@
   (def mmoe-splitk-sum-ptx ((dt sym)) -> str
     (mmoe-splitk-sum-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel J: mmoe-gate-combine-mmoe4-ptx (4KB smem, <=44 regs, 5 CTAs/SM on A100, 1-wave B=4096, 4x e-unroll)
-  ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-gate-combine-mmoe4 for dtype dt.
   (def mmoe-gate-combine-mmoe4-name ((dt sym)) -> str

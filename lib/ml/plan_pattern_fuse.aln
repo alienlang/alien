@@ -27,19 +27,15 @@
           session-grad-keys session-split-rows plan-kernel-line plan-arg plan-f32-scalar
           plan-renumber-ref plan-renumber-line plan-fuse-sdpa-lines)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
-  ;; Session Ranker plan shape: precision ('f32, 'bf16 / 'f16 or their -pure aliases), train (loss + every gradient)
-  ;; or inference, batch b, positions s, model width d, vocabulary v, user features fu, head hidden width hid.
+  ;; Session Ranker plan shape: precision ('f32, 'bf16 / 'f16 or their -pure aliases), train (loss + every gradient) or inference, batch b, positions s, model width d, vocabulary v, user features fu, head hidden width hid.
   (struct SessCfg (prec sym) (train bool) (b i64) (s i64) (d i64) (v i64) (fu i64) (hid i64))
 
   ;; One kernel to load: entry name, PTX module text and block size (threads).
   (struct KSpec (name str) (ptx str) (threads i64))
 
-  ;; A compiled plan: op lines, output registers, the name of each output (logits, loss or a gradient key) and the
-  ;; register of every named intermediate (y, xm, qkv, l, att, om, feat, h1, z, ...; for hooks and diagnostics).
+  ;; A compiled plan: op lines, output registers, the name of each output (logits, loss or a gradient key) and the register of every named intermediate (y, xm, qkv, l, att, om, feat, h1, z, ...; for hooks and diagnostics).
   (struct SessPlan (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
 
   ;; Storage dtype of a precision ('f32 for 'f32, 'bf16 / 'f16 for the 16-bit pure modes, 'none otherwise).
@@ -49,8 +45,7 @@
           ((or (eq prec 'f16) (eq prec 'f16-pure)) 'f16)
           (t 'none)))
 
-  ;; True when the fused plan covers cfg: a supported dtype, a one-CTA attention head, positive sizes, and 32-bit-safe
-  ;; element indices across QKV, embedding, head feature, hidden, and weight buffers.
+  ;; True when the fused plan covers cfg: a supported dtype, a one-CTA attention head, positive sizes, and 32-bit-safe element indices across QKV, embedding, head feature, hidden, and weight buffers.
   (def session-cfg-ok-p ((c SessCfg)) -> bool
     (let ((dt (session-dt (sesscfg-prec c))) (b (sesscfg-b c)) (s (sesscfg-s c)) (d (sesscfg-d c))
           (v (sesscfg-v c)) (fu (sesscfg-fu c)) (hid (sesscfg-hid c)))
@@ -79,8 +74,7 @@
               (list "qk.w" "qk.b" "proj.2.w" "proj.2.b"))
             (list "proj.3.w" "proj.3.b" "head.0.w" "head.0.b" "head.1.w" "head.1.b")))
 
-  ;; Output names of a training plan after the loss: one gradient per parameter (qkv.w / qkv.b hold the stacked
-  ;; gradients of proj.0..2, rows [i d, (i + 1) d) of projection i).
+  ;; Output names of a training plan after the loss: one gradient per parameter (qkv.w / qkv.b hold the stacked gradients of proj.0..2, rows [i d, (i + 1) d) of projection i).
   (def session-grad-keys () -> (list str)
     (list "items" "pos" "ln.w" "ln.b" "qkv.w" "qkv.b" "proj.3.w" "proj.3.b" "head.0.w" "head.0.b" "head.1.w" "head.1.b"))
 
@@ -88,16 +82,13 @@
   (def session-split-rows ((c SessCfg) (i i64)) -> (pair i64 i64)
     (cons (fx* i (sesscfg-d c)) (sesscfg-d c)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel set
-  ;; ---------------------------------------------------------------------------
 
   ;; KSpec of PTX entry lines.
   (def- kspec ((name str) (lines (list str)) (threads i64)) -> KSpec
     (make-kspec name (fa/fa-ptx-module (list lines)) threads))
 
-  ;; Forward attention mode of a plan: inference pushes the mean pool through the V projection ('mx / 'mxh: pbar @ X,
-  ;; 16-bit result for the 16-bit Wv GEMM), training keeps V in the stacked QKV GEMM and stores L for the backward.
+  ;; Forward attention mode of a plan: inference pushes the mean pool through the V projection ('mx / 'mxh: pbar @ X, 16-bit result for the 16-bit Wv GEMM), training keeps V in the stacked QKV GEMM and stores L for the backward.
   (def- fwd-mode ((c SessCfg)) -> sym
     (let ((dt (session-dt (sesscfg-prec c))))
       (cond ((sesscfg-train c) 'ml) ((eq dt 'f32) 'mx) (t 'mxh))))
@@ -127,9 +118,7 @@
   (def- feat-dt ((c SessCfg)) -> sym
     (if (or (sesscfg-train c) (eq (session-dt (sesscfg-prec c)) 'f32)) 'f32 (session-dt (sesscfg-prec c))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Plan line emitter
-  ;; ---------------------------------------------------------------------------
 
   ;; Emitted lines (reversed) and the next register index (one register per op line).
   (struct Pe (rev (list str)) (n i64))
@@ -192,9 +181,7 @@
               (string-join (list "GEMM" a b (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")
               (string-join (list "LT_GEMM" ep a b bias (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0") (str odt)) " "))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Session Ranker plans
-  ;; ---------------------------------------------------------------------------
 
   ;; Forward pass shared by inference and training: returns (emitter . register map) with keys y (LayerNorm rows),
   ;; xm (per-batch mean), qkv (Q | K | V for training, Q | K for inference), l, att (pooled attention; for inference
@@ -253,8 +240,7 @@
                           (cons "n" (str (fx* d d))) (cons "nb" (str d)))
                     (map)))))
 
-  ;; Column sum of rows x cols (dtype dt, ref x) into a fresh f32 [cols] register (the last ALLOC of the returned
-  ;; emitter is the result's register minus one): splits capped at CUDA gridDim.y <= 65535 until one split remains.
+  ;; Column sum of rows x cols (dtype dt, ref x) into a fresh f32 [cols] register (the last ALLOC of the returned emitter is the result's register minus one): splits capped at CUDA gridDim.y <= 65535 until one split remains.
   (def- colsum-tree ((p0 Pe) (kids (map str i64)) (dt sym) (x str) (rows i64) (cols i64)) -> Pe
     (let* ((ns0 (if (fx<= rows 64) 1 (fx/ (fx+ rows 63) 64)))
            (ns (if (fx> ns0 65535) 65535 ns0))
@@ -354,9 +340,7 @@
                (names (cons "loss" (session-grad-keys))))
           (make-sessplan (reverse (pe-rev (car a))) (regs-of g names) names (merge (cdr f) g (map-keys g)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; SDPA plan-line rewrite
-  ;; ---------------------------------------------------------------------------
 
   ;; True when s[i..] is a non-empty run of decimal digits.
   (def- digits-p ((s str) (i i64)) -> bool
@@ -385,8 +369,7 @@
   (def- parse-nat ((s str) (i i64) (acc i64)) -> i64
     (if (fx>= i (len s)) acc (parse-nat s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
 
-  ;; Renumbers the register of one token through f (non-register tokens are returned unchanged): a plain "r:<n>" or
-  ;; the trailing ":r:<n>" of a kernel argument ("r:<dt>:r:<n>", "w:<dt>:r:<n>").
+  ;; Renumbers the register of one token through f (non-register tokens are returned unchanged): a plain "r:<n>" or the trailing ":r:<n>" of a kernel argument ("r:<dt>:r:<n>", "w:<dt>:r:<n>").
   (def plan-renumber-ref ((tok str) (f (fn (i64) i64))) -> str
     (let ((r (tok-reg tok)))
       (cond ((fx< r 0) tok)
@@ -466,8 +449,7 @@
           ((and (funcall cert-p (at v j)) (in-range-p (line-reads (at v j)) i j t)) (sdpa-try v i (fx+ j 1) outs dt kid scale cert-p))
           (t (cons 'none "uncertified line in SDPA window"))))
 
-  ;; True when line j is "BMM r:<chain register> v B S D S 0 0" matching the head's B, S and D, the probabilities
-  ;; produced inside the window and v produced before it.
+  ;; True when line j is "BMM r:<chain register> v B S D S 0 0" matching the head's B, S and D, the probabilities produced inside the window and v produced before it.
   (def- sdpa-tail-p ((head str) (line str) (i i64) (j i64) (v (vec str))) -> bool
     (let ((h (bmm-toks head)) (ts (bmm-toks line)))
       (and (pairp ts) (equal (at ts 3) (at h 3)) (equal (at ts 4) (at h 4)) (equal (at ts 5) (at h 6)) (equal (at ts 6) (at h 4))
@@ -482,8 +464,7 @@
          (let ((b (parse-nat (at h 3) 0 0)) (s (parse-nat (at h 4) 0 0)) (d (parse-nat (at h 6) 0 0)))
            (and (fx>= b 1) (fa/fa-shape-ok-p dt s d) (fa/fa-index-ok-p (fx* b s) d 0)))))
 
-  ;; True when a token list holds an external write ("w:<dt>:h:.." handle or "w:<dt>:p:.." parameter), whose side
-  ;; effect would be lost if the line were fused away.
+  ;; True when a token list holds an external write ("w:<dt>:h:.." handle or "w:<dt>:p:.." parameter), whose side effect would be lost if the line were fused away.
   (def- ext-write-p ((ts (list str))) -> bool
     (cond ((null ts) nil)
           ((and (_cu/starts-with-p (car ts) "w:") (or (fx>= (string-find (car ts) ":h:" 0) 0) (fx>= (string-find (car ts) ":p:" 0) 0))) t)

@@ -111,9 +111,7 @@
     (labels ten/Tensor)
     (items (list rs/PredictItem)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Default configs and deterministic PRNG helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns a compact production-shaped DLRM configuration for E2E soak and chaos gates.
   (def default-dlrm-cfg () -> rec/DlrmCfg
@@ -149,9 +147,7 @@
            (fs (if (fx< f 10) (cat "0" (str f)) (str f))))
       (cat (if neg "-" "") (str w) "." fs)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Synthetic Parquet envelope + RecSys batch generation
-  ;; ---------------------------------------------------------------------------
 
   ;; Verifies a minimal Parquet PAR1 envelope, schema validation, and dense/CSR projection planning.
   (def synthetic-parquet-envelope-ok-p () -> bool
@@ -262,9 +258,7 @@
       (cons (ten/tensor-from-f32-list sh (car rx))
             (ten/tensor-from-f32-list sh (car ry)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure DLRM / TBE / HSTU training & parity evaluation
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes paired (rowwise-adagrad-state . adam-state) for a DLRM parameter PyTree.
   (def init-dlrm-opt-state ((params (map str (map str ten/Tensor)))) -> (pair rec/AdagradState opt/AdamState)
@@ -434,9 +428,7 @@
     (and (fx= (len flat-a) (len flat-b))
          (params-exact-loop (map-keys flat-a) flat-a flat-b)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Serving JSON formatting and adversarial/chaos payload builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats a list of f64 numbers as a JSON array string.
   (def- f64-list-json ((xs (list f64)) (acc (list str))) -> str
@@ -553,9 +545,7 @@
           (cons "bad-binary-magic" "BADM000011112222")
           (cons "truncated-binary" (cat "AREC" (bytes-byte 1) (bytes-byte 0)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Process metrics parsing, soak bounds, latency quantiles & report formatters
-  ;; ---------------------------------------------------------------------------
 
   ;; Drops trailing slashes from p[0, n) by index, preserving root "/" and slicing once.
   (def- strip-trailing-slashes ((p str) (n i64)) -> str
@@ -569,8 +559,7 @@
            (slash (s/last-index-of clean "/")))
       (if (fx< slash 0) clean (sub clean (fx+ slash 1) (len clean)))))
 
-  ;; Parses the daemon PID (> 1) strictly from the basename of session-dir, or -1 if invalid.
-  ;; Supports "alien-ml-<uid>-<pid>-<nonce>" and "alien-ml-<pid>.sock" without matching parent dirs.
+  ;; Parses the daemon PID (> 1) strictly from the basename of session-dir, or -1 if invalid. Supports "alien-ml-<uid>-<pid>-<nonce>" and "alien-ml-<pid>.sock" without matching parent dirs.
   (def parse-daemon-pid-from-dir ((session-dir str)) -> i64
     (let ((base (path-basename session-dir)))
       (if (not (s/starts-with base "alien-ml-"))

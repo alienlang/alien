@@ -64,8 +64,7 @@
                        (d i64) (top-dims (list i64)) (pool-mode sym) (pad-inter bool) (prepack-nn bool))
   ;; One PTX kernel to load: entry name, full PTX module text, and CTA block thread count.
   (struct DlrmKSpec (name str) (ptx str) (threads i64))
-  ;; Compiled DLRM plan: PLAN_CREATE op lines, output register indices, output names, named
-  ;; intermediate registers, and the dot-interact output row stride.
+  ;; Compiled DLRM plan: PLAN_CREATE op lines, output register indices, output names, named intermediate registers, and the dot-interact output row stride.
   (struct DlrmPlan (lines (list str)) (out-regs (list i64)) (out-names (list str))
                    (regs (map str i64)) (inter-stride i64))
   ;; One packed host parameter ready for device upload: flat f32 values, target device dtype, and shape.
@@ -137,29 +136,24 @@
   (def- check-dt! ((who str) (dt sym)) -> bool
     (if (dlrm-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
 
-  ;; Returns t when weight B should be transposed (tb=1, [N, K] layout) or nil for NN (tb=0, [K, N]).
-  ;; When prepack-nn is nil, callers keep standard [N, K] weights (tb=1) everywhere.
+  ;; Returns t when weight B should be transposed (tb=1, [N, K] layout) or nil for NN (tb=0, [K, N]). When prepack-nn is nil, callers keep standard [N, K] weights (tb=1) everywhere.
   (def dlrm-layer-tb ((prec sym) (m i64) (n i64) (k i64) (prepack-nn bool)) -> bool
     (let ((dt (dlrm-dt prec)))
       (cond
         ((not prepack-nn) t)
         ((eq dt 'f32)
-         ;; On A100 strict FP32: LT0(NT) wins on odd wide K=479 (276 vs 337 us) and small K<=256;
-         ;; NN (tb=0) wins on large K>=512 or K=164/168 (116 vs 122 us, 529 vs 532 us, 286 vs 292 us).
+         ;; On A100 strict FP32: LT0(NT) wins on odd wide K=479 (276 vs 337 us) and small K<=256; NN (tb=0) wins on large K>=512 or K=164/168 (116 vs 122 us, 529 vs 532 us, 286 vs 292 us).
          (or (fx= (fxand k 1) 1) (fx<= k 128) (and (fx<= k 256) (fx<= n 256))))
         (t
-         ;; On A100 16-bit Tensor Core: NN (tb=0) wins on wide aligned mid-K shapes (K%8==0, M>=2048,
-         ;; N>=1024, 128<=K<512 such as over_arch.0); NT (tb=1) wins on unaligned and large square shapes.
+         ;; On A100 16-bit Tensor Core: NN (tb=0) wins on wide aligned mid-K shapes (K%8==0, M>=2048, N>=1024, 128<=K<512 such as over_arch.0); NT (tb=1) wins on unaligned and large square shapes.
          (not (and (fx= (fxand k 7) 0) (fx>= m 2048) (fx>= n 1024) (fx>= k 128) (fx< k 512)))))))
 
-  ;; Returns t when the layer should use LT_GEMM (relu_bias for 16-bit, none for f32 shapes where
-  ;; cuBLASLt autotuning beats classic SGEMM).
+  ;; Returns t when the layer should use LT_GEMM (relu_bias for 16-bit, none for f32 shapes where cuBLASLt autotuning beats classic SGEMM).
   (def dlrm-layer-use-lt ((prec sym) (m i64) (n i64) (k i64) (has-act bool)) -> bool
     (let ((dt (dlrm-dt prec)))
       (cond
         ((not (eq dt 'f32)) has-act)
-        ;; On A100 strict FP32: LT_GEMM none (NT) is ~60 us faster on odd wide K (e.g. 4096x479x1024)
-        ;; and slightly faster on large square GEMMs (4096x1024x1024, 4096x512x256).
+        ;; On A100 strict FP32: LT_GEMM none (NT) is ~60 us faster on odd wide K (e.g. 4096x479x1024) and slightly faster on large square GEMMs (4096x1024x1024, 4096x512x256).
         (t (or (and (fx= (fxand k 1) 1) (fx>= k 256) (fx>= n 512))
                (and (fx>= m 2048) (fx>= n 1024) (fx>= k 1024)))))))
 
@@ -262,8 +256,7 @@
   (def dlrm-bias-relu-inplace-threads () -> i64 256)
   ;; Rows packed per 256-thread CTA for dlrm-bias-relu-inplace (keeps 100% of threads active for N=128/256/512).
   (def- br-rows-per-cta ((n i64)) -> i64 (cond ((fx= n 512) 2) ((fx= n 256) 4) ((fx= n 128) 8) (t 1)))
-  ;; Grid dims (gx gy gz) for dlrm-bias-relu-inplace on [m, n].
-  ;; Uses 2D grid (gx, min(ceil(m/rpb), 65535), 1) so row = ctaid.y*rpb + subrow and col has zero div/rem.
+  ;; Grid dims (gx gy gz) for dlrm-bias-relu-inplace on [m, n]. Uses 2D grid (gx, min(ceil(m/rpb), 65535), 1) so row = ctaid.y*rpb + subrow and col has zero div/rem.
   (def dlrm-bias-relu-inplace-grid ((m i64) (n i64)) -> (list i64)
     (let* ((vec-ok (fx= (fxand n 3) 0))
            (cols (if vec-ok (fx/ n 4) n))
@@ -333,8 +326,7 @@
     (let ((gx (u/ceil-div b 8)))
       (list (if (fx< gx 1) 1 gx) 1 1)))
 
-  ;; PTX entry lines for dlrm-skinny-out: 1 warp per row, 128-bit v4.f32 / 64-bit v2.u32 when K % 4 == 0,
-  ;; coalesced scalar otherwise, butterfly warp reduction, fused bias[0] add.
+  ;; PTX entry lines for dlrm-skinny-out: 1 warp per row, 128-bit v4.f32 / 64-bit v2.u32 when K % 4 == 0, coalesced scalar otherwise, butterfly warp reduction, fused bias[0] add.
   (def dlrm-skinny-out-entry ((in-dt sym) (out-dt sym)) -> (list str)
     (let* ((_c1 (check-dt! "dlrm-skinny-out-entry" in-dt))
            (_c2 (check-dt! "dlrm-skinny-out-entry" out-dt))
@@ -344,8 +336,7 @@
         (list
           (head nm (decl-params ps) 256 0)
           (u/load-params ps 1 80 40 19 nil)
-          ;; %rd1 = x, %rd2 = w, %rd3 = bias (dtype out-dt), %rd4 = out (counts %rd20..%rd23)
-          ;; %r80 = B, %r81 = K
+          ;; %rd1 = x, %rd2 = w, %rd3 = bias (dtype out-dt), %rd4 = out (counts %rd20..%rd23) %r80 = B, %r81 = K
           (guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r81") (list "%rd22" "1") (list "%rd23" "%r80"))
                  (cons (list "setp.gt.u32 %p29, %r80, 2147483647") (cons (list "setp.gt.u32 %p29, %r81, 2147483647")
                                (cons (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
@@ -563,8 +554,7 @@
   (def- klaunch-line ((kid i64) (grid (list i64)) (bx i64) (args (list str))) -> str
     (cat "KERNEL_LAUNCH " (str kid) " " (str (car grid)) " " (str (at grid 1)) " " (str (at grid 2))
          " " (str bx) " 1 1 0 " (str (length args)) " " (string-join args " ")))
-  ;; Layer keys for n layers consed onto tail from the last layer down, so
-  ;; no reversal, append copy or repeated index formatting is needed.
+  ;; Layer keys for n layers consed onto tail from the last layer down, so no reversal, append copy or repeated index formatting is needed.
   ;; @opt-hot
   (def- mlp-keys ((prefix str) (n i64) (tail (list str))) -> (list str)
     (if (fx<= n 0) tail
@@ -679,8 +669,7 @@
              (r (emit-mlp-layer p c kids refs prefix idx in-ref in-dim n-dim has-act (and last-p final-out-f32)))
              (oreg (cdr r)))
         (emit-mlp (car r) c kids refs prefix (fx+ idx 1) (rref oreg) oreg n-dim (cdr dims) final-act final-out-f32))))
-  ;; Copy rows of k values, stepping the destination by step inside a row and
-  ;; by fix at its end. Padding uses step 1; transposing uses the row count.
+  ;; Copy rows of k values, stepping the destination by step inside a row and by fix at its end. Padding uses step 1; transposing uses the row count.
   ;; @opt-hot
   (def- row-copy-loop ((dst !f32-vec) (src f32-vec) (di i64) (si i64) (se i64) (step i64) (k i64) (fix i64)) -> !f32-vec
     (cond ((fx< si se) (row-copy-loop (put dst di (at src si)) src (fx+ di step) (fx+ si 1) se step k fix))

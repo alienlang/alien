@@ -17,9 +17,7 @@
     (if (fx>= i n) acc
       (reg-seq pfx (fx+ i 1) n (if (fx= i 0) (cat pfx "0") (cat acc "," pfx (str i))))))
 
-  ;; Helper: emit WGMMA descriptor (SWIZZLE_128B=1, LBO=128>>4=8, SBO=1024>>4=64):
-  ;;   desc = ((smem_addr & 0x3FFFF) >> 4) | (8 << 16) | (64 << 32) | (1 << 62)
-  ;;   constant high bits = 0x4000004000080000ULL = 4611686293300707328
+  ;; Helper: emit WGMMA descriptor (SWIZZLE_128B=1, LBO=128>>4=8, SBO=1024>>4=64): desc = ((smem_addr & 0x3FFFF) >> 4) | (8 << 16) | (64 << 32) | (1 << 62) constant high bits = 0x4000004000080000ULL = 4611686293300707328
   (def- emit-gmma-desc ((dst64 str) (smem32 str) (byte-off i64)) -> (list str)
     (list
       (pu/ins (cat "add.u32 %u_tmp, " smem32 ", " (str byte-off)))
@@ -51,8 +49,7 @@
                                  s-regs "}, %rda, %rdb, " (if (fx= ks 0) "0" "1") ", 1, 1, 0, 0")))))))
           (list (h90/wgmma-commit) (h90/wgmma-wait 0))))))
 
-  ;; Helper: emit shuffle-free 8-K-step RS P@V WGMMA m64n64k16.f32.f16.f16 (transB=1).
-  ;; Packs ALL 32 u32 registers %ra0..%ra31 BEFORE wgmma.fence.sync.aligned!
+  ;; Helper: emit shuffle-free 8-K-step RS P@V WGMMA m64n64k16.f32.f16.f16 (transB=1). Packs ALL 32 u32 registers %ra0..%ra31 BEFORE wgmma.fence.sync.aligned!
   (def- emit-pv-wgmma () -> (list str)
     (let ((o-regs (reg-seq "%o" 0 32 "")))
       (pu/cat-lines
@@ -84,8 +81,7 @@
   (def- emit-fa3-consumer-tail () -> (list str)
     (pu/cat-lines
       (list
-        ;; 2. Online softmax + NaN check across 16 c8 groups
-        ;; Interior fast path strictly for FA3 tiles t < 11 (cols 0..1407 < 1500), keeping all 64 !isfinite checks active!
+        ;; 2. Online softmax + NaN check across 16 c8 groups Interior fast path strictly for FA3 tiles t < 11 (cols 0..1407 < 1500), keeping all 64 !isfinite checks active!
         (list
           "  mov.f32 %f4, 0ff149f2ca; mov.f32 %f5, 0ff149f2ca;"
           "  setp.lt.s32 %p4, %r18, 11; @!%p4 bra L_fa3_tail;")
@@ -244,8 +240,7 @@
           "  ld.param.u64 %rd_tq, [p_tq]; ld.param.u64 %rd_tk, [p_tk]; ld.param.u64 %rd_tv, [p_tv];"
           "  ld.param.u64 %rd0, [p_out]; ld.param.u64 %rd1, [p_flt];"
           "  ld.param.s32 %r0, [p_B]; ld.param.s32 %r1, [p_tw];"
-          ;; SMEM layout: sQ=0 (16384B), sK=16384 (3*16384=49152B), sV=65536 (3*16384=49152B),
-          ;; bars=114688: q_full=+0, q_empty=+8, full[0..2]=+16,+24,+32, empty[0..2]=+40,+48,+56
+          ;; SMEM layout: sQ=0 (16384B), sK=16384 (3*16384=49152B), sV=65536 (3*16384=49152B), bars=114688: q_full=+0, q_empty=+8, full[0..2]=+16,+24,+32, empty[0..2]=+40,+48,+56
           "  mov.u32 %u0, smem_fa3;"
           "  add.u32 %u1, %u0, 114688;" ;; q_full
           "  add.u32 %u2, %u0, 114696;" ;; q_empty

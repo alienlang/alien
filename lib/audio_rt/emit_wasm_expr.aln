@@ -256,8 +256,7 @@
     (cond ((= c 2) 1) ((= c 4) 2) ((= c 8) 3) ((= c 16) 4) ((= c 32) 5)
           ((= c 64) 6) ((= c 128) 7) ((= c 256) 8) ((= c 512) 9) ((= c 1024) 10) (t -1)))
 
-  ;; True when every subterm of `e` is statically guaranteed non-negative (so peeling positive constants
-  ;; into Wasm unsigned `memarg.offset` can never leave a negative base that wraps across `2^32`).
+  ;; True when every subterm of `e` is statically guaranteed non-negative (so peeling positive constants into Wasm unsigned `memarg.offset` can never leave a negative base that wraps across `2^32`).
   (def- iexpr-nonneg-p ((pl Pool) (e ir/IExpr)) -> bool
     (match e
       ((ir/IConst c) (and (fixnump c) (fx>= c 0)))
@@ -325,8 +324,7 @@
   ;; Concatenate a list of byte strings cleanly via one `!strbuf`.
   (def- join-bytes ((xs (list str))) -> str (strbuf-to-str (ih/append-chunks! (strbuf-new 256) xs)))
 
-  ;; Emit memory address prefix folding non-negative constant addends into `memarg.offset` when every subterm
-  ;; is proven non-negative and `addr + c * eb <= 2^31 - 1` (impossible to wrap across `2^32` in Wasm32!).
+  ;; Emit memory address prefix folding non-negative constant addends into `memarg.offset` when every subterm is proven non-negative and `addr + c * eb <= 2^31 - 1` (impossible to wrap across `2^32` in Wasm32!).
   (def- emit-addr-and-off ((pl Pool) (addr i64) (idx ir/IExpr) (eb i64)) -> (pair str i64)
     (cond
       ((fx< addr 0)
@@ -395,8 +393,7 @@
              (we/SIMD-V128-BITSELECT))))
         (_ (error "audio_rt.emit_wasm_expr: unsupported type for FCanon")))))
 
-  ;; Emit fused `FFlush(XGuard(x, 0.0f))` in 4 single-cycle ops (scalar `<_u`, `TF32x4` signed `<_s` with `0x8D800000`/`0xF2000000`),
-  ;; 0-ULP bit-exact on all 2^32 binary32 values (including -0.0, subnormals, +-Inf, and NaN).
+  ;; Emit fused `FFlush(XGuard(x, 0.0f))` in 4 single-cycle ops (scalar `<_u`, `TF32x4` signed `<_s` with `0x8D800000`/`0xF2000000`), 0-ULP bit-exact on all 2^32 binary32 values (including -0.0, subnormals, +-Inf, and NaN).
   (def- emit-safe-f32! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
     (let* ((sc (pool-scr pl))
            (cl (PoolRec-clocs pl))
@@ -900,8 +897,7 @@
   ;; If `e` is `denan(x, fb)` = `XSelect ty (XFCmp FEq ty x x) x fb` with `fb` bit-identical to `bound`, return `x`, else `nil`.
   (def- denan-match-bound ((ty ir/Ty) (e ir/Expr) (bound ir/Expr)) -> (? ir/Expr) (ec/denan-match-bound ty e bound))
 
-  ;; Emit fused 0-ULP `pmax(denan(x, b), b)` or `pmin(denan(x, b), b)` for finite non-NaN leaf `b`.
-  ;; For SIMD types with non-zero finite `b`, `f32x4/f64x2.pmax(b, x)` / `.pmin(b, x)` is 1 single 0-ULP instruction!
+  ;; Emit fused 0-ULP `pmax(denan(x, b), b)` or `pmin(denan(x, b), b)` for finite non-NaN leaf `b`. For SIMD types with non-zero finite `b`, `f32x4/f64x2.pmax(b, x)` / `.pmin(b, x)` is 1 single 0-ULP instruction!
   (def- emit-pm-denan! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)
                         (ty ir/Ty) (x ir/Expr) (b ir/Expr) (is-max bool)) -> !strbuf
     (let ((nz (if-some (bv (es/finite-float-lit ty b)) (not (f64= bv 0.0)) nil)))
@@ -1312,8 +1308,7 @@
              (pl2 (if (null dying) pl1 (pool-free-pairs pl1 dying))))
         (emit-stmts-loop p wml pl2 (cdr ss) (fx+ idx 1) recycle lu pf1 (cons bs acc)))))
 
-  ;; Restore lexical environment `(saved-env, saved-nn)` onto `pl` while clearing straight-line `nn-f32`/`bfin` facts
-  ;; and preserving step-level `safe-ins`, newly allocated locals, and free-lists.
+  ;; Restore lexical environment `(saved-env, saved-nn)` onto `pl` while clearing straight-line `nn-f32`/`bfin` facts and preserving step-level `safe-ins`, newly allocated locals, and free-lists.
   (def- restore-env ((pl Pool) (saved-env (list (pair str i64))) (saved-nn (list str))) -> Pool
     (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) saved-env
                   (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
@@ -1418,8 +1413,7 @@
               ((sb2 !strbuf) (we/sb-f32-st! (emit-expr! sb1 p wml pl v) 2 addr)))
          (cons (strbuf-to-str (we/sb-lset! (we/sb-i32-c! sb2 1) wr-l)) pl)))))
 
-  ;; Allocate and load masked delay cursors (reusing segment-promoted `seg-dcur` O(1) map when present) + zeroed `wrote` flags.
-  ;; Returns `(pair init-bytes (pair updated-pool temp-i32-locals-to-free))`.
+  ;; Allocate and load masked delay cursors (reusing segment-promoted `seg-dcur` O(1) map when present) + zeroed `wrote` flags. Returns `(pair init-bytes (pair updated-pool temp-i32-locals-to-free))`.
   (def- init-step-delays ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (lns (list str))
                           (seg-dcur (map str i64)) (acc (list str)) (tmps (list i64)))
       -> (pair str (pair Pool (list i64)))
@@ -1466,8 +1460,7 @@
   (def- free-i32s ((pl Pool) (ls (list i64))) -> Pool
     (if (null ls) pl (free-i32s (pool-free pl (we/WT-I32) (car ls)) (cdr ls))))
 
-  ;; Emit hoisted statements with pre-bound `init-env` and non-negative index names `nn` (no recycling!).
-  ;; returns `(encoded-bytes . (updated-pool . extended-env))`.
+  ;; Emit hoisted statements with pre-bound `init-env` and non-negative index names `nn` (no recycling!). returns `(encoded-bytes . (updated-pool . extended-env))`.
   (def emit-hoist-stmts-with-env ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64)
                                   (hoist (list ir/Stmt)) (init-env (list (pair str i64))) (nn (list str)))
       -> (pair str (pair Pool (list (pair str i64))))
@@ -1485,8 +1478,7 @@
                                   (PoolRec-freep plf) (map) (map) (map) (PoolRec-clocs plf))
                     henv)))))
 
-  ;; Emit segment-hoisted invariant `SLet` statements once before the inner frame loop;
-  ;; returns `(encoded-bytes . (updated-pool . hoisted-env))`.
+  ;; Emit segment-hoisted invariant `SLet` statements once before the inner frame loop; returns `(encoded-bytes . (updated-pool . hoisted-env))`.
   (def emit-hoist-stmts ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (si i64) (hoist (list ir/Stmt)))
       -> (pair str (pair Pool (list (pair str i64))))
     (emit-hoist-stmts-with-env p wml pl si hoist nil nil))

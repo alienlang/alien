@@ -8,8 +8,7 @@
           AldwStream aldwstream-p AldwBatch aldwbatch-p aldwbatch-sequence aldwbatch-sparse-ids
           aldw-open aldw-next-batch aldw-close)
 
-  ;; Options copied at open. Table rows determine the table count; normalization
-  ;; contains the means followed by inverse standard deviations (narrowed to f32).
+  ;; Options copied at open. Table rows determine the table count; normalization contains the means followed by inverse standard deviations (narrowed to f32).
   (struct AldwConfig
     (batch-size i64)
     (history-count i64)
@@ -25,8 +24,7 @@
     (table-rows i64-vec)
     (normalization f64-vec))
 
-  ;; Existing tensor handles from the stream's session. Zero means a column with
-  ;; zero configured capacity; CSR offsets always need a target for the sentinel.
+  ;; Existing tensor handles from the stream's session. Zero means a column with zero configured capacity; CSR offsets always need a target for the sentinel.
   (struct AldwTargets
     (dense i64)
     (sparse-offsets i64)
@@ -38,8 +36,7 @@
   ;; Opaque identifiers, never native pointers. Only the C session owns the stream.
   (struct AldwStream (session-token i64) (id i64))
 
-  ;; Zero-based sequence and the number of written sparse IDs; the rest of that
-  ;; target is untouched. The other columns have fixed lengths from AldwConfig.
+  ;; Zero-based sequence and the number of written sparse IDs; the rest of that target is untouched. The other columns have fixed lengths from AldwConfig.
   (struct AldwBatch (sequence i64) (sparse-ids i64))
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
@@ -91,8 +88,7 @@
           (cons 'ok (make-aldwstream st (ffi-read-i64 id-cell 0)))
           (ffi-error "aldw-open" rc)))))
 
-  ;; Start one stream on a live in-process session. The caller must keep the
-  ;; regular-file shard immutable; hash seed is sign-extended to 64 bits.
+  ;; Start one stream on a live in-process session. The caller must keep the regular-file shard immutable; hash seed is sign-extended to 64 bits.
   (def aldw-open ((session rtf/RtFfiSession) (path str) (config AldwConfig)) -> (pair sym any) !ffi
     (let ((nr (i64-vec-len (aldwconfig-table-rows config)))
           (nn (f64-vec-len (aldwconfig-normalization config))))
@@ -111,8 +107,7 @@
                (c-free buf)
                res)))))))
 
-  ;; Poll and distinguish backpressure from end of input without leaking a slab
-  ;; lease or exposing a raw buffer pointer to Alien.
+  ;; Poll and distinguish backpressure from end of input without leaking a slab lease or exposing a raw buffer pointer to Alien.
   (def- next-with ((stream AldwStream) (targets AldwTargets) (buf i64)) -> (pair sym any) !ffi
     (write-words buf 0
                  (list (aldwtargets-dense targets) (aldwtargets-sparse-offsets targets)
@@ -126,9 +121,7 @@
         ((fx= rc 3) (cons 'eof nil))
         (t (ffi-error "aldw-next-batch" rc)))))
 
-  ;; Return (ok . AldwBatch), (again . nil), (eof . nil) or (err . message).
-  ;; CPU targets are ready on return; CUDA targets are ordered on the session's
-  ;; compute stream. Targets must have capacity for the configuration maxima.
+  ;; Return (ok . AldwBatch), (again . nil), (eof . nil) or (err . message). CPU targets are ready on return; CUDA targets are ordered on the session's compute stream. Targets must have capacity for the configuration maxima.
   (def aldw-next-batch ((stream AldwStream) (targets AldwTargets)) -> (pair sym any) !ffi
     (let ((buf (c-malloc 64)))
       (if (fx= buf 0)

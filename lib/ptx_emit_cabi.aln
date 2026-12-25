@@ -69,9 +69,7 @@
   (def- mem-sym-p ((k sym) (xs (list sym))) -> bool
     (cond ((null xs) nil) ((eq k (car xs)) t) (t (mem-sym-p k (cdr xs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; C-ABI parameter, shared-memory, and kernel structs + constructors
-  ;; ---------------------------------------------------------------------------
 
   (struct CabiParam (name str) (kind sym) (ty sym) (align i64) (size i64))
   (struct CabiSmem (name str) (kind sym) (align i64) (bytes i64))
@@ -118,9 +116,7 @@
              (minn (if has-b (nth 2 mx) 0)))
         (cabikernel-with-maxntid k (list 'bounds base minn maxnreg)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Structured GIR expression constructors
-  ;; ---------------------------------------------------------------------------
 
   ;; Typed literal expression.
   (def c-lit ((ty sym) (val any)) -> (list any) (list 'c-lit ty val))
@@ -229,9 +225,7 @@
   ;; CTA barrier population-count reduction bar.red.popc.u32 returning u32.
   (def c-bar-red-popc ((bar-id i64) (pred-e any)) -> (list any) (list 'c-bar-red 'u32 'popc bar-id pred-e))
 
-  ;; ---------------------------------------------------------------------------
   ;; Structured GIR statement constructors
-  ;; ---------------------------------------------------------------------------
 
   ;; Declares and initializes a named register variable.
   (def c-let ((name str) (ty sym) (init-e any)) -> (list any) (list 'c-let name ty init-e))
@@ -453,9 +447,7 @@
   ;; Groups a list of statements into one spliceable statement node.
   (def c-seq ((ss (list any))) -> (list any) (list 'c-seq ss))
 
-  ;; ---------------------------------------------------------------------------
   ;; Reusable GIR math and warp-reduction helpers (zero raw PTX strings)
-  ;; ---------------------------------------------------------------------------
 
   ;; Fast expf(x) = exp2(x * log2(e)) in GIR.
   (def c-expf-fast ((x any)) -> any (c-math 'ex2-ftz (c-binop 'f32 'mul x (c-lit 'f32 1.4426950408889634))))
@@ -483,9 +475,7 @@
   ;; Warp butterfly NaN-propagating max reduction of f32 variable vname across all 32 lanes.
   (def c-warp-max-f32 ((vname str)) -> (list any) (s100/ast-warp-max-f32 vname))
 
-  ;; ---------------------------------------------------------------------------
   ;; Compiler state with permanent named regs + statement-scoped temp recycling
-  ;; ---------------------------------------------------------------------------
 
   (struct CabiState
     (target sym)
@@ -1077,9 +1067,7 @@
                  (ok (cons (car d) (emit-ln (cdr d) ln)))))))))
       (t (err (cat "unsupported expr tag: " (str tag))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Statement code generation
-  ;; ---------------------------------------------------------------------------
 
   ;; Resolves a list of destination variable names or (c-ra-slot name idx) pairs into PTX register names.
   (def- resolve-vars ((st CabiState) (names (list any)) (acc (list str))) -> (pair sym any)
@@ -1809,9 +1797,7 @@
   (def- emit-stmts ((st CabiState) (ss (list any))) -> (pair sym any)
     (if (null ss) (ok st) (with-ok ((st1 (emit-stmt st (car ss)))) (emit-stmts st1 (cdr ss)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel header, shared-memory, parameter, and module emission
-  ;; ---------------------------------------------------------------------------
 
   ;; Pre-scans statements to collect all c-reg-array declarations into CabiState.
   (def- prescan-ra ((st CabiState) (ss (list any))) -> (pair sym any)

@@ -27,8 +27,7 @@
   (import flac_frame :as ff)
   (import flac_crc :as fc)
 
-  ;; Decoder options: allocation limits, whether to verify the STREAMINFO MD5, and the number of parallel runs
-  ;; (1 decodes sequentially).
+  ;; Decoder options: allocation limits, whether to verify the STREAMINFO MD5, and the number of parallel runs (1 decodes sequentially).
   (struct FlacOpts (limits pcm/AudioLimits) (verify-md5 bool) (threads i64))
 
   ;; Options from their parts (threads clamped to 1..256).
@@ -50,8 +49,7 @@
   (def flac-inspect ((s str)) -> (res/Result fm/FlacMeta str)
     (fm/parse-meta s))
 
-  ;; The end of the frame data without a trailing 128-byte ID3v1 tag ("TAG" at len - 128), else the input length.
-  ;; Frames are first scanned to the input length; this end is only the retry after that fails.
+  ;; The end of the frame data without a trailing 128-byte ID3v1 tag ("TAG" at len - 128), else the input length. Frames are first scanned to the input length; this end is only the retry after that fails.
   (def frames-end ((s str) (off i64)) -> i64
     (let ((n (len s)))
       (if (and (fx>= (fx- n 128) off) (string-eq-at s (fx- n 128) "TAG")) (fx- n 128) n)))
@@ -62,16 +60,14 @@
       (ff/scan-frames s (fm/flacmeta-frames-offset m) end (fm/streaminfo-rate si) (fm/streaminfo-channels si) (fm/streaminfo-bits si)
                       (fm/streaminfo-min-block si) (fm/streaminfo-max-block si))))
 
-  ;; Samples per channel the decoder's sync scan may cover under lim, with the limit error past them: the smaller
-  ;; of max-frames and the sample ceiling per channel, as limits-check applies them once the frames are known.
+  ;; Samples per channel the decoder's sync scan may cover under lim, with the limit error past them: the smaller of max-frames and the sample ceiling per channel, as limits-check applies them once the frames are known.
   (def- scan-bound ((ch i64) (lim pcm/AudioLimits)) -> (pair i64 str)
     (let* ((cap (fx/ (if (fx< (pcm/audiolimits-max-samples lim) 33554432) (pcm/audiolimits-max-samples lim) 33554432)
                      (if (fx< ch 1) 1 ch)))
            (mf (pcm/audiolimits-max-frames lim)))
       (if (fx<= mf cap) (cons mf "audio: frame count exceeds limit") (cons cap "audio: sample count exceeds limit"))))
 
-  ;; Sync-scans the frames of s[frames offset .. end) for a decode under lim, failing on the limit before the frame
-  ;; records outgrow it.
+  ;; Sync-scans the frames of s[frames offset .. end) for a decode under lim, failing on the limit before the frame records outgrow it.
   (def- scan-to-lim ((s str) (m fm/FlacMeta) (end i64) (lim pcm/AudioLimits)) -> (res/Result (list ff/FrameRec) str)
     (let* ((si (fm/flacmeta-info m)) (b (scan-bound (fm/streaminfo-channels si) lim)))
       (ff/scan-frames-bounded s (fm/flacmeta-frames-offset m) end (fm/streaminfo-rate si) (fm/streaminfo-channels si)
@@ -135,8 +131,7 @@
   (def- copy-lanes ((out !i64-vec) (src i64-vec) (i i64) (n i64) (off i64)) -> !i64-vec
     (copy-lanes4 out src i (fx- n 4) n off))
 
-  ;; Joins decoded runs in order into one vector, folding each run into the running MD5 when md5 is set (the first
-  ;; error wins).
+  ;; Joins decoded runs in order into one vector, folding each run into the running MD5 when md5 is set (the first error wins).
   (def- join-runs ((parts (vec ff/Dres)) (i i64) (out !i64-vec) (off i64) (m fc/Md5) (md5 bool) (nb i64)) -> (pair ff/Dres fc/Md5)
     (if (fx>= i (len parts)) (cons (ff/DOk out) m)
       (match (at parts i)
@@ -293,8 +288,7 @@
                ((res/Err _) (res/Err e))
                ((res/Ok recs) (match (decode-recs s m opts recs) ((res/Ok d) (res/Ok d)) ((res/Err _) (res/Err e)))))))))))
 
-  ;; Decodes a parsed stream: frames to the input length first, then (only when that fails and the input ends with
-  ;; one) without the trailing 128-byte ID3v1 tag.
+  ;; Decodes a parsed stream: frames to the input length first, then (only when that fails and the input ends with one) without the trailing 128-byte ID3v1 tag.
   (def- decode-parsed ((s str) (m fm/FlacMeta) (opts FlacOpts)) -> (res/Result FlacDecoded str)
     (let ((si (fm/flacmeta-info m)) (lim (flacopts-limits opts)))
       (if (fx> (fm/streaminfo-max-block si) (pcm/audiolimits-max-block-size lim)) (res/Err "flac: block size exceeds limit")

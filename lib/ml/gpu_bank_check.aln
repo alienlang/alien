@@ -80,9 +80,7 @@
     (and (bankstate-cp-async-ok st)
          (fx= (vgpu/cp-async-outstanding-safe (bankstate-cp-uncommitted st) (bankstate-cp-committed st)) 1)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Arithmetic and interval helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Return the smaller exact integer; generic comparison keeps BigInt interval endpoints exact.
   (def- min2 ((a any) (b any)) -> any
@@ -259,9 +257,7 @@
          (iv-join (eval-interval st (nth 3 e)) (eval-interval st (nth 4 e))))
         (t nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 32-lane concrete warp expression evaluator
-  ;; ---------------------------------------------------------------------------
 
   ;; Keep a lane value only if it is an exact integer inside ty's range (or 0/1 for bool) and the fixnum range, else nil.
   (def- lane-fit ((ty any) (v any)) -> any
@@ -311,8 +307,7 @@
              ((eq w 'bdim-z) bz)
              ((eq w 'lane-id) (fxand l 31))
              ((eq w 'warp-id) (fx/ l 32))
-             ;; Block ids and grid dims are unknown here: fixing them to 0 and 1 hid conflicts such as
-             ;; (* (tid-x) (bid-x)) being a 32-way stride in block 32.
+             ;; Block ids and grid dims are unknown here: fixing them to 0 and 1 hid conflicts such as (* (tid-x) (bid-x)) being a 32-way stride in block 32.
              (t nil))))
         ((eq tag 'e-cast)
          (let ((src-ty (nth 2 e))
@@ -384,14 +379,12 @@
              ((v !i64-vec) (i64-vec-make n 0)))
         (eval-all-lanes-loop st e 0 n v))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Loop induction variables: a variable entering with known lanes and stepping by one constant is kept as a
   ;; marker (uvar id base) whose lanes are base plus a uniform offset from a short exact list, instead of being
   ;; forgotten, and locals computed from it as (utable ids table) of per-assignment lane vectors, so accesses
   ;; in loop bodies get the maximum degree over every trip. Ids >= 0 are such uniform offsets. A variable with
   ;; unknown lanes but a short known interval becomes a free marker (id < 0, zero base): each lane may hold any
   ;; value of the interval, so an access takes the union of its words over every free value.
-  ;; ---------------------------------------------------------------------------
 
   ;; Most values one uniform induction variable may enumerate.
   (def- uvar-max-values () -> i64 64)
@@ -402,8 +395,7 @@
   ;; Most lane evaluations (assignments times active lanes) spent on one access or local.
   (def- uvar-max-work () -> i64 262144)
 
-  ;; Union of uniform-marker ids that e's lane value depends on, or the symbol unknown when some operand
-  ;; has no lane facts at all (then enumeration cannot help).
+  ;; Union of uniform-marker ids that e's lane value depends on, or the symbol unknown when some operand has no lane facts at all (then enumeration cannot help).
   (def- uvar-deps ((st BankState) (e any) (acc any)) -> any
     (if (or (eq acc 'unknown) (eq (gir-expr-kids e) 'unknown))
       'unknown
@@ -461,8 +453,7 @@
   (def- uvar-key ((ids (list any)) (env any)) -> str
     (uvar-key-loop ids env nil))
 
-  ;; Lanes map with every uniform marker replaced by its concrete vector under assignment env (markers whose
-  ;; table lacks this assignment are dropped, so they read as unknown).
+  ;; Lanes map with every uniform marker replaced by its concrete vector under assignment env (markers whose table lacks this assignment are dropped, so they read as unknown).
   (def- materialize-lanes ((lanes any) (ks (list any)) (env any) (n i64)) -> any
     (if (null ks)
       lanes
@@ -491,8 +482,7 @@
       out
       (offset-lanes base off (fx+ l 1) n (put out l (fx+ (i64-vec-ref base l) off)))))
 
-  ;; Free-marker conversion: every variable of e with unknown lanes, an integer interval of at most
-  ;; uvar-max-values values and no marker yet gets a fresh free marker (persisted until it is reassigned).
+  ;; Free-marker conversion: every variable of e with unknown lanes, an integer interval of at most uvar-max-values values and no marker yet gets a fresh free marker (persisted until it is reassigned).
   (def- resolve-free ((st BankState) (e any)) -> BankState
     (if (eq (gir-expr-kids e) 'unknown)
       st
@@ -551,9 +541,7 @@
             nil
             (list 'utable ids (utable-loop st e ids (uvar-assignments st ids (map)) (map))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 32-bank conflict histogram computation using verify_gpu verified contracts
-  ;; ---------------------------------------------------------------------------
 
   ;; Compute exact concrete min and max across active warp lanes in lane-idxs.
   (def- lane-vec-minmax ((lane-idxs i64-vec) (l i64) (n i64) (cur-min i64) (cur-max i64)) -> (pair i64 i64)
@@ -632,8 +620,7 @@
                (per-bank (/ (+ (- hi-w lo-w) 32) 32)))
           (list (max2 1 (min2 wl per-bank)) nil wl)))))
 
-  ;; Folds the warp analysis over each uniform-marker assignment env: (max-degree all-broadcast max-raw), or nil
-  ;; as soon as one assignment leaves some lane unknown.
+  ;; Folds the warp analysis over each uniform-marker assignment env: (max-degree all-broadcast max-raw), or nil as soon as one assignment leaves some lane unknown.
   (def- enum-bank-loop ((st BankState) (idx-e any) (envs (list any)) (eb i64) (n i64) (acc any)) -> any
     (if (or (null envs) (null acc))
       acc
@@ -674,8 +661,7 @@
            (union-words-loop lvs rest (fx+ l 1) l0 l1 eb (put seen waddr t)
                              (cons (byte-addr-bank byte-addr) banks)))))))
 
-  ;; Folds every warp of the union of the word sets of lvs: (max-degree all-broadcast); a warp's degree is
-  ;; its largest per-bank count of possible words, at most its lane count.
+  ;; Folds every warp of the union of the word sets of lvs: (max-degree all-broadcast); a warp's degree is its largest per-bank count of possible words, at most its lane count.
   (def- union-warp-loop ((lvs (list any)) (w i64) (n i64) (eb i64) (deg i64) (bcast bool)) -> (list any)
     (let ((l0 (fx* w 32)))
       (if (fx>= l0 n)
@@ -688,8 +674,7 @@
                (wsame (and (fx= (len (car r)) 1) (fx> (fx- l1 l0) 1))))
           (union-warp-loop lvs (fx+ w 1) n eb (max2 deg wdeg) (and bcast wsame))))))
 
-  ;; Folds the bank analysis over each uniform assignment env, taking for each the union over the free ids
-  ;; fids: (max-degree all-broadcast max-raw), or nil when some lane stays unknown.
+  ;; Folds the bank analysis over each uniform assignment env, taking for each the union over the free ids fids: (max-degree all-broadcast max-raw), or nil when some lane stays unknown.
   (def- enum-union-loop ((st BankState) (idx-e any) (envs (list any)) (fids (list any)) (eb i64) (n i64)
                          (acc any)) -> any
     (if (or (null envs) (null acc))
@@ -708,9 +693,7 @@
       ((< (car ids) 0) (split-ids (cdr ids) us (cons (car ids) fs)))
       (t (split-ids (cdr ids) (cons (car ids) us) fs))))
 
-  ;; Bank analysis of an access whose index depends on markers: exact (the maximum over every uniform
-  ;; assignment) without free ids, else the union bound per uniform assignment, falling back to
-  ;; unknown-lanes-bank-bound.
+  ;; Bank analysis of an access whose index depends on markers: exact (the maximum over every uniform assignment) without free ids, else the union bound per uniform assignment, falling back to unknown-lanes-bank-bound.
   (def- enum-bank-bound ((st BankState) (idx-e any) (iv any) (eb i64) (n i64)) -> (list any)
     (let ((ids (uvar-enum-ids st idx-e)))
       (if (null ids)
@@ -785,9 +768,7 @@
           (bankstate-with-oob-count oob1)
           (bankstate-with-max-conflict mconf1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Expression and statement traversal
-  ;; ---------------------------------------------------------------------------
 
   ;; Exact node shape (tag length required-slots optional-slots) of every GIR v1/v2 expression tag.
   (def- gir-expr-shapes () -> (list any)
@@ -802,8 +783,7 @@
   (def- plist-p ((x any)) -> bool (cond ((null x) t) ((pairp x) (plist-p (cdr x))) (t nil)))
   ;; Returns t iff x is a syntactically well-formed expression node (proper list headed by a symbol).
   (def- expr-node-p ((x any)) -> bool (and (pairp x) (symbolp (car x)) (plist-p x)))
-  ;; Picks expression operands of e at slots; required slots (opt-p=nil) reject nil or malformed nodes,
-  ;; while explicitly optional slots (opt-p=t, e.g. e-cvt-fp8x2 slot 4) allow nil.
+  ;; Picks expression operands of e at slots; required slots (opt-p=nil) reject nil or malformed nodes, while explicitly optional slots (opt-p=t, e.g. e-cvt-fp8x2 slot 4) allow nil.
   (def- pick-kids ((e any) (slots (list any)) (opt-p bool) (acc (list any))) -> (list any)
     (if (null slots)
       acc
@@ -814,8 +794,7 @@
   ;; Normalizes a raw integer reg-array index to an e-lit expression; passes expression nodes through unchanged.
   (def- reg-array-idx-expr ((idx any)) -> any
     (if (and (numberp idx) (not (f64p idx))) (ir/e-lit 'i32 idx) idx))
-  ;; Immediate child expressions of GIR expression node e, or the symbol unknown for an unrecognized tag,
-  ;; improper list, wrong node length, missing required operand, or malformed operand (callers fail closed).
+  ;; Immediate child expressions of GIR expression node e, or the symbol unknown for an unrecognized tag, improper list, wrong node length, missing required operand, or malformed operand (callers fail closed).
   (def- gir-expr-kids ((e any)) -> any
     (let ((sh (if (expr-node-p e) (assoc (car e) (gir-expr-shapes)) nil)))
       (cond
@@ -828,8 +807,7 @@
         (t
          (let ((ks (pick-kids e (nth 3 sh) t (pick-kids e (nth 2 sh) nil nil))))
            (if (member 'bad ks) 'unknown (reverse ks)))))))
-  ;; Records one unrecognized or malformed GIR node: the final report fails closed (unverified bounds,
-  ;; conflicts, barriers, and cp.async state).
+  ;; Records one unrecognized or malformed GIR node: the final report fails closed (unverified bounds, conflicts, barriers, and cp.async state).
   (def- bank-unknown ((st BankState)) -> BankState
     (bankstate-with-unverified st (fx+ (bankstate-unverified st) 1)))
   ;; Latches cp-violated when an ordinary SMEM load or store runs with any cp.async group still pending.
@@ -837,8 +815,7 @@
     (if (or (fx> (bankstate-cp-uncommitted st) 0) (fx> (bankstate-cp-committed st) 0))
       (bankstate-with-cp-violated st t)
       st))
-  ;; Scan an expression tree (every GIR v1/v2 tag) for e-load-shared accesses and record each in state st;
-  ;; unrecognized or malformed nodes fail closed.
+  ;; Scan an expression tree (every GIR v1/v2 tag) for e-load-shared accesses and record each in state st; unrecognized or malformed nodes fail closed.
   (def- scan-expr ((st BankState) (e any)) -> BankState
     (let ((ks (gir-expr-kids e)))
       (cond
@@ -992,8 +969,7 @@
       (let ((x (i64-vec-ref lv l)))
         (lanes-range lv (fx+ l 1) n (min2 lo x) (max2 hi x)))))
 
-  ;; Ascending arithmetic sequence v, v + step, ... of cnt values.
-  ;; Callers keep every listed value in the fixnum range; v + step is never formed past the last value.
+  ;; Ascending arithmetic sequence v, v + step, ... of cnt values. Callers keep every listed value in the fixnum range; v + step is never formed past the last value.
   (def- step-values ((v i64) (step i64) (cnt i64) (acc (list i64))) -> (list i64)
     (cond
       ((fx<= cnt 0) (reverse acc))
@@ -1023,8 +999,7 @@
                      (eq (ir/expr-ty e) (ir/expr-ty v)) (equal (nth 3 e) v))
               (let* ((step (eval-interval st (nth 4 e)))
                      (hi (- (cdr end) 1)))
-                ;; Exact checks: the step, the offset span and every phantom lane value base + offset + step
-                ;; must be fixnums (an i64 step of 2^60 with a negative base once reached step-values).
+                ;; Exact checks: the step, the offset span and every phantom lane value base + offset + step must be fixnums (an i64 step of 2^60 with a negative base once reached step-values).
                 (if (and (not (null step)) (= (car step) (cdr step)) (> (car step) 0) (<= (car br) hi)
                          (<= (car step) 1152921504606846975)
                          (<= (- hi (car br)) 1152921504606846975)
@@ -1051,9 +1026,7 @@
   (def- cp-sat ((n i64)) -> i64
     (if (fx> n 0) 1 0))
 
-  ;; ---------------------------------------------------------------------------
   ;; Loop re-analysis over 5-bit sync codes (cp.async counts, barrier and return flags)
-  ;; ---------------------------------------------------------------------------
   ;; A loop re-run changes only the head's cp.async counts and div-returned flag, and its only surviving outputs are
   ;; whether each count is nonzero, cp-async-ok, bar-uniform-ok and div-returned; intervals, lanes and accesses never
   ;; depend on them. Every count transfer (issue, commit, wait, branch max, loop join) commutes with cp-sat, so re-runs
@@ -1432,8 +1405,7 @@
       st
       (analyze-stmts (analyze-stmt st (car ss)) (cdr ss))))
 
-  ;; Computes exact sm_80+ aligned static SMEM layout bytes matching ptx_emit_sm80 (128B if size>=128, else 16B);
-  ;; returns -1 on invalid counts/types or overflow past fixnum max.
+  ;; Computes exact sm_80+ aligned static SMEM layout bytes matching ptx_emit_sm80 (128B if size>=128, else 16B); returns -1 on invalid counts/types or overflow past fixnum max.
   (def- sm80-smem-layout-loop ((ss (list ir/GirSmem)) (off i64)) -> i64
     (if (null ss)
       off
@@ -1469,12 +1441,9 @@
            (or (stmts-has-extern-smem-p (nth 2 s)) (stmts-has-extern-smem-p (cdr ss))))
           (t (stmts-has-extern-smem-p (cdr ss)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; O(I) computed CTA uniformity pass (never trusts caller s-if/s-while uniform-p)
-  ;; ---------------------------------------------------------------------------
 
-  ;; Graph for O(I) computed CTA uniformity: adj maps node -> dependent nodes, tv lists non-uniform seed nodes,
-  ;; vid allocates fresh variable (#vN) ids, and cid allocates preorder branch/loop condition (#cN) ids.
+  ;; Graph for O(I) computed CTA uniformity: adj maps node -> dependent nodes, tv lists non-uniform seed nodes, vid allocates fresh variable (#vN) ids, and cid allocates preorder branch/loop condition (#cN) ids.
   (struct UnifG (adj any) (tv (list any)) (vid i64) (cid i64))
 
   ;; Maps each scalar kernel parameter name to a CTA-uniform graph node id ("#p:" + name).
@@ -1492,8 +1461,7 @@
     (not (null (member w '(bid-x bid-y bid-z bdim-x bdim-y bdim-z gdim-x gdim-y gdim-z
                            ntid-x ntid-y ntid-z nctaid-x nctaid-y nctaid-z)))))
 
-  ;; Summarizes expression e under lexical scope env as (used-node-ids . non-uniform-seed-p); memory loads,
-  ;; atomics, warp collectives, reg-array reads, undeclared vars, and malformed nodes fail closed as non-uniform.
+  ;; Summarizes expression e under lexical scope env as (used-node-ids . non-uniform-seed-p); memory loads, atomics, warp collectives, reg-array reads, undeclared vars, and malformed nodes fail closed as non-uniform.
   (def- unif-ex-sum ((e any) (env any) (acc (pair (list any) bool))) -> (pair (list any) bool)
     (let ((ks (gir-expr-kids e)) (vs (car acc)) (tv (cdr acc)))
       (if (eq ks 'unknown)
@@ -1566,8 +1534,7 @@
              (unif-walk (cdr ss) env ctx g2)))
           (t (unif-walk (cdr ss) env ctx g))))))
 
-  ;; Stamps every s-if and s-while in ss with its computed CTA uniformity (ignoring caller uniform-p flags),
-  ;; returning (stamped-stmts . next-cid).
+  ;; Stamps every s-if and s-while in ss with its computed CTA uniformity (ignoring caller uniform-p flags), returning (stamped-stmts . next-cid).
   (def- stamp-unif-stmts ((ss any) (tv any) (cid i64) (acc (list any))) -> (pair (list any) i64)
     (if (not (pairp ss))
       (cons (reverse acc) cid)
@@ -1595,12 +1562,9 @@
            (tv (taint-close (unifg-tv g) (unifg-adj g) (map))))
       (car (stamp-unif-stmts (ir/girkernel-body k) tv 0 nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public GirKernel static shared-memory bank-conflict and bounds entry point
-  ;; ---------------------------------------------------------------------------
 
-  ;; Exact 32-bank conflict degree in [1, 32] for a 32-lane warp at constant 32-bit word stride:
-  ;; stride == 0 is a hardware broadcast (degree 1); nonzero stride has degree gcd(|stride|, 32).
+  ;; Exact 32-bank conflict degree in [1, 32] for a 32-lane warp at constant 32-bit word stride: stride == 0 is a hardware broadcast (degree 1); nonzero stride has degree gcd(|stride|, 32).
   (def stride-conflict-degree ((stride i64)) -> i64
     (cond
       ((fx= stride 0) 1)
@@ -1664,8 +1628,7 @@
                      ((> total img-span) nil)
                      ((<= total 65536) (tile-bijection-scan 0 0 rows cols stride-words swizzle-mask (map)))
                      (t nil))))))
-  ;; Returns immediate child expressions of a GIR expression node for data-dependence traversal (none for an
-  ;; unknown node, which ex-sum taints as data-dependent instead).
+  ;; Returns immediate child expressions of a GIR expression node for data-dependence traversal (none for an unknown node, which ex-sum taints as data-dependent instead).
   (def- ddep-expr-kids ((e any)) -> (list any)
     (let ((ks (gir-expr-kids e))) (if (eq ks 'unknown) nil ks)))
   ;; Flow-insensitive SMEM access-mode graph: adj maps each variable or condition node to the nodes it flows
@@ -1689,8 +1652,7 @@
   ;; Folds ex-sum over a list of expressions.
   (def- ex-sums ((es (list any)) (acc (list any))) -> (list any)
     (if (null es) acc (ex-sums (cdr es) (ex-sum (car es) acc))))
-  ;; Proves e syntactically affine: literals, thread/block coordinates and dims, variables (tainted via the graph),
-  ;; neg, int casts, +/-, and * by a literal; never x * y, shifts, masks, selects, or loads.
+  ;; Proves e syntactically affine: literals, thread/block coordinates and dims, variables (tainted via the graph), neg, int casts, +/-, and * by a literal; never x * y, shifts, masks, selects, or loads.
   (def- expr-affine-p ((e any)) -> bool
     (if (eq (gir-expr-kids e) 'unknown) nil
       (let ((tag (car e)))
@@ -1709,8 +1671,7 @@
   ;; Pairs each SMEM index expression in ix with its enclosing control-condition node ctx onto acc.
   (def- tag-idxs ((ctx any) (ix (list any)) (acc (list any))) -> (list any)
     (if (null ix) acc (tag-idxs ctx (cdr ix) (cons (cons ctx (car ix)) acc))))
-  ;; Records an assignment of nodes vs from expressions es under condition node ctx (nil at top level);
-  ;; src-load marks values read from memory (ldmatrix destinations).
+  ;; Records an assignment of nodes vs from expressions es under condition node ctx (nil at top level); src-load marks values read from memory (ldmatrix destinations).
   (def- cls-assign ((g ClsG) (vs (list any)) (es (list any)) (ctx any) (src-load bool)) -> ClsG
     (let ((sm (ex-sums es (list nil src-load src-load nil))))
       (cls-dests (clsg-with-idxs g (tag-idxs ctx (nth 3 sm) (clsg-idxs g))) vs sm (or src-load (not (every-affine-p es))) ctx)))
@@ -1787,8 +1748,7 @@
   ;; Returns the thread-varying condition nodes of cs (assignments under them are piecewise, not affine).
   (def- tv-conds ((cs (list any)) (tv any) (acc (list any))) -> (list any)
     (cond ((null cs) acc) ((has tv (car cs)) (tv-conds (cdr cs) tv (cons (car cs) acc))) (t (tv-conds (cdr cs) tv acc))))
-  ;; Classifies kernel k's SMEM indexing as 'data-dependent (index derived from memory or under memory-dependent
-  ;; control), 'non-affine (not provably affine in thread coordinates), or 'affine, via one graph pass + worklists.
+  ;; Classifies kernel k's SMEM indexing as 'data-dependent (index derived from memory or under memory-dependent control), 'non-affine (not provably affine in thread coordinates), or 'affine, via one graph pass + worklists.
   (def classify-smem-access-mode ((k ir/GirKernel)) -> sym
     (let* ((g (cls-walk (ir/girkernel-body k) nil (make-clsg (map) nil nil nil nil nil 0)))
            (adj (clsg-adj g))

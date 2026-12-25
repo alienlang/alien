@@ -104,9 +104,7 @@
          (res/Err "hnsw: ef-search out of allowed range"))
         (t (res/Ok (hnswconfig-with-limits cfg sl))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; SIMD Distance Kernels & Contiguous Flat f32 Slab Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes squared L2 norm via AVX2/NEON f32-vec-dot (finite iff every lane is finite).
   (def vec-norm2 ((v f32-vec)) -> f64
@@ -120,8 +118,7 @@
   (def inv-norm-of ((n2 f64)) -> f64
     (if (f64> n2 0.0) (f64/ 1.0 (f64sqrt n2)) 0.0))
 
-  ;; True iff an index of (mcode, n, dim, m0, max-n2) safely fits f32-beam-search / f32-vec-rng-select bounds
-  ;; (no f32 overflow, and no f32 product underflow for tiny-scale IP/L2 data).
+  ;; True iff an index of (mcode, n, dim, m0, max-n2) safely fits f32-beam-search / f32-vec-rng-select bounds (no f32 overflow, and no f32 product underflow for tiny-scale IP/L2 data).
   (def slab-eligible? ((mcode i64) (n i64) (dim i64) (m0 i64) (max-n2 f64)) -> bool
     (let ((st (fx+ dim 1)))
       (and (fx> n 0)
@@ -158,8 +155,7 @@
       dst
       (copy-f32-neg! v (fx+ i 1) dim (f32-vec-set dst i (f64- 0.0 (f32-vec-ref v i))))))
 
-  ;; Populates reusable query-form buffer out (length dim+1) for f32-beam-search / f32-vec-dot-batch.
-  ;; Cosine: [-q*qinv, 0.0]; IP: [-q, 0.0]; L2: [-2*q, 1.0].
+  ;; Populates reusable query-form buffer out (length dim+1) for f32-beam-search / f32-vec-dot-batch. Cosine: [-q*qinv, 0.0]; IP: [-q, 0.0]; L2: [-2*q, 1.0].
   (def fill-qform-into! ((v f32-vec) (dim i64) (mcode i64) (qinv f64) (out !f32-vec)) -> !f32-vec
     (cond
       ((fx= mcode 0) (f32-vec-set (copy-f32-scaled! v 0 dim (f64- 0.0 qinv) 0 out) dim 0.0))
@@ -170,8 +166,7 @@
   (def make-qform ((v f32-vec) (dim i64) (mcode i64) (qinv f64)) -> f32-vec
     (fill-qform-into! v dim mcode qinv (f32-vec-make (fx+ dim 1) 0.0)))
 
-  ;; Packs one augmented vector row (stride dim+1) into contiguous slab starting at lane base.
-  ;; Cosine: [v*inv, 0.0]; IP: [v, 0.0]; L2: [v, ||v||^2].
+  ;; Packs one augmented vector row (stride dim+1) into contiguous slab starting at lane base. Cosine: [v*inv, 0.0]; IP: [v, 0.0]; L2: [v, ||v||^2].
   (def pack-slab-row! ((v f32-vec) (dim i64) (mcode i64) (sq f64) (inv f64) (base i64) (slab !f32-vec)) -> !f32-vec
     (cond
       ((fx= mcode 0) (f32-vec-set (copy-f32-scaled! v 0 dim inv base slab) (fx+ base dim) 0.0))
@@ -273,8 +268,7 @@
              (bad (count-l2-cancel vecs (car pr) (cdr pr) 0 s dim 0)))
         (fx>= (fxshl bad 2) s))))
 
-  ;; Builds the mean-centered L2 slab (translation invariant: no ||a||^2 + ||b||^2 - 2ab offset cancellation).
-  ;; Falls back to exact f64 distances when outlier/multi-cluster dynamic range causes centered-norm f32 cancellation.
+  ;; Builds the mean-centered L2 slab (translation invariant: no ||a||^2 + ||b||^2 - 2ab offset cancellation). Falls back to exact f64 distances when outlier/multi-cluster dynamic range causes centered-norm f32 cancellation.
   (def- build-slab-l2 ((vecs (vec f32-vec)) (n i64) (dim i64) (m0 i64)) -> (pair f32-vec i64)
     (let ((st (fx+ dim 1)))
       (if (or (fx<= n 0) (fx> m0 512) (not (lim/safe-mul-le? (fx+ n 1) st (lim/i32-vec-limit))))
@@ -366,8 +360,7 @@
           t
           (ip-has-tiny-norm? n2 (fx+ i 1) n)))))
 
-  ;; Builds contiguous augmented row-major f32 slab (stride dim+1) when eligible, returning (slab . stride).
-  ;; L2 slabs are mean-centered with the center stored as an extra row n (never an adjacency target).
+  ;; Builds contiguous augmented row-major f32 slab (stride dim+1) when eligible, returning (slab . stride). L2 slabs are mean-centered with the center stored as an extra row n (never an adjacency target).
   (def build-slab ((vecs (vec f32-vec)) (n2 f64-vec) (invs f64-vec) (mcode i64)
                    (n i64) (dim i64) (m0 i64) (max-n2 f64)) -> (pair f32-vec i64)
     (cond
@@ -434,9 +427,7 @@
   (def dist-better? ((da f64) (ia i64) (db f64) (ib i64)) -> bool
     (or (f64< da db) (and (f64= da db) (fx< ia ib))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Hardened Binary Snapshot Codec ("AHNS" v1)
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends all n vectors into sb via bulk bytes-from-tvec copies.
   (def- push-all-vecs! ((vs (vec f32-vec)) (i i64) (n i64) (dim i64) (sb !strbuf)) -> !strbuf

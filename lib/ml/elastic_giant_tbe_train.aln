@@ -162,9 +162,7 @@
     (ev-a2a-bwd-done i64)
     (ev-ar-done i64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small Pure & Wire Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Generates a positive per-RPC request id from the monotonic clock.
   (def- next-id () -> i64 !io
@@ -290,9 +288,7 @@
           h16)
         h)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-Level ETBE Runtime RPC Wrappers
-  ;; ---------------------------------------------------------------------------
 
   ;; Preloads ETBE PTX module and sizes persistent radix-sort scratch for graph capture.
   (def etbe-prepare! ((sess rt/RtSession) (scratch-bytes i64)) -> (pair sym any) (!io !net !try)
@@ -397,9 +393,7 @@
   (def- flat-i64-lists ((xs (list (list i64))) (acc (list any))) -> (list any)
     (if (null xs) (reverse acc) (flat-i64-lists (cdr xs) (append (reverse (car xs)) acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dense Linear & Wukong-8L Layer Construction / Execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Allocates a deterministic linear layer (FP32 master + optional BF16 mirror + Adam moments).
   (def- init-lin! ((sess rt/RtSession) (in-d i64) (out-d i64) (b-loc i64) (do-relu bool)
@@ -607,9 +601,7 @@
         (must (rpc! sess (jn (list "SCALE8_ADD_INPLACE" dsk dx-lcb (fx* b-loc h)))) "wk dsk+lcb")
         (wk-bwd! sess (cdr ws) (cdr ins) dsk b-loc h use-bf16))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Dense Parameter Bucket Pack / Unpack / AdamW / State Listing
-  ;; ---------------------------------------------------------------------------
 
   ;; Collects all linear layers owned by the engine in canonical order.
   (def- all-lins ((dense-ls (list EtbeLin)) (over-ls (list EtbeLin)) (arch sym)
@@ -743,9 +735,7 @@
          (adam-all! sess nil (cdr ws) step-buf-h lr wd use-bf16)))
       (t 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; AllToAllV Metadata Builders (Supports Arbitrary Elastic W, e.g. 8 -> 7 -> 8)
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds peer table counts, table offsets, and recv element offsets for AllToAllV.
   (def- build-peer-meta ((t-glob i64) (b-glob i64) (b-loc i64) (t-loc i64) (d i64) (w i64)
@@ -833,9 +823,7 @@
       ((not (null ws)) (count-b-ln nil (cdr ws) h (fx+ acc (fx* 2 h))))
       (t acc)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Graph-Captured Training Phases
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits TBE forward into either all_f (W=1) or tbe_local_out (W>1).
   (def- emit-tbe-fwd! ((sess rt/RtSession) (w i64) (tables-h i64) (row-offs-h i64) (indices-h i64)
@@ -951,9 +939,7 @@
       (must (etbe-bwd-update! sess tables-h row-acc-h row-offs-h indices-h offsets-h 0 tbe-dout-h
                               drows-h dcnt-h b-glob t-loc d t-loc 0 nil opt-mode lr eps wd) "tbe bwd w")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine Initialization, Training Step, Checkpointing & Elastic Recovery
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes an elastic giant-TBE engine on rank r of world w (supports W=1,4,7,8, DLRM & Wukong-8L).
   (def etbe-engine-init! ((sess rt/RtSession) (pg-id i64) (rank i64) (world i64)
@@ -1304,8 +1290,7 @@
         (must (rt/rt-download-bf16 sess (etbeengine-tables-h e)) "dl tab bf16")
         (must (rt/rt-download-f32 sess (etbeengine-tables-h e)) "dl tab f32"))))
 
-  ;; Enqueues a non-blocking double-buffered async delta checkpoint snapshot (<3% step overhead).
-  ;; Replicated DP dense state is written by rank 0 only (ranks 1..W-1 save only their unique TBE delta).
+  ;; Enqueues a non-blocking double-buffered async delta checkpoint snapshot (<3% step overhead). Replicated DP dense state is written by rank 0 only (ranks 1..W-1 save only their unique TBE delta).
   (def etbe-engine-delta-snap! ((e EtbeEngine) (path str) (step i64)) -> (pair sym any) (!io !net !try)
     (let ((r (etbeengine-rank e)))
       (etbe-delta-ckpt-snap! (etbeengine-sess e) path step r (etbeengine-world-size e)

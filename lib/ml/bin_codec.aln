@@ -27,9 +27,7 @@
           unpack-f64-vec-le
           u8-vec-to-bytes)
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact IEEE-754 bit encoding and decoding via native f64->bits / bits->f64
-  ;; ---------------------------------------------------------------------------
 
   ;; Rounds sig53 right by shift bits (1 <= shift <= 53) using exact IEEE round-to-nearest-even.
   (def- rne-shift-sig53 ((sig53 i64) (shift i64)) -> i64
@@ -141,9 +139,7 @@
     (let ((v (f32-bits->f64 (fxshl (fxand u 65535) 16))))
       (if (f64= v v) v (f64/ 0.0 0.0))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact ULP distance for f64 and f32
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns exact ULP distance between two f64s, 0 for matching Inf, or -1 for NaN/mismatch/overflow.
   (def f64-ulp-diff ((a f64) (b f64)) -> i64
@@ -186,9 +182,7 @@
                 (diff (fx- oa ob)))
            (if (fx< diff 0) (fx- 0 diff) diff))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact single-rounded IEEE f32-fma via Boldo-Melquiond round-to-odd
-  ;; ---------------------------------------------------------------------------
 
   ;; Adjusts finite f64 sum s by 1 ULP toward odd mantissa when TwoSum residual e is non-zero.
   (def- round-to-odd-step ((s f64) (e f64)) -> f64
@@ -233,9 +227,7 @@
                     (s-rto (round-to-odd-step s e)))
                (bits-to-f32 (f32-to-bits s-rto)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Little-endian u32, u64, f32-vec, and f64-vec binary codecs
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes an unsigned 32-bit word in little-endian order into affine u8-vec at byte offset off.
   (def- put-u32-le ((v !u8-vec) (off i64) (u i64)) -> !u8-vec
@@ -295,8 +287,7 @@
       (let (((out1 !f32-vec) (put out i (bits-to-f32 (u8-vec-u32-at buf (fxshl i 2))))))
         (unpack-f32-loop buf out1 (fx+ i 1) n))))
 
-  ;; Unpacks a little-endian u8-vec (length divisible by 4) into an f32-vec.
-  ;; Uses bulk memcpy and verifies via f32-vec-sum that no NaN lane requires canonicalization.
+  ;; Unpacks a little-endian u8-vec (length divisible by 4) into an f32-vec. Uses bulk memcpy and verifies via f32-vec-sum that no NaN lane requires canonicalization.
   (def unpack-f32-vec-le ((buf u8-vec)) -> f32-vec
     (let ((blen (u8-vec-len buf)))
       (if (not (fx= (fxand blen 3) 0))

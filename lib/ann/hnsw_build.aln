@@ -37,9 +37,7 @@
     (up-off i32-vec)
     (eu u8-vec))
 
-  ;; ---------------------------------------------------------------------------
   ;; Vector validation, norm/slab precomputation, and deterministic SplitMix64 levels
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates every vector has length dim and finite f32 lanes, populating norms2, inv-norms, and max-n2.
   (def- prep-vecs ((vecs (vec f32-vec)) (i i64) (n i64) (dim i64) (max-sq f64)
@@ -104,12 +102,9 @@
           (f64-beam-reset (f64-vec-set s0 (fx- sl 1) 1.0) 520 efc ccap))
         (f64-beam-reset (f64-vec-set s (fx- sl 1) (f64+ g 1.0)) 520 efc ccap))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Slab Fast Path: native f32-beam-search / f32-beam-step / f32-vec-rng-select
-  ;; ---------------------------------------------------------------------------
 
-  ;; Greedily descends upper layers max-l down to cur-lv+1 via batched f32-vec-dot-batch.
-  ;; Writes final (ep-key, ep) into s[tb+4..tb+5] and returns s.
+  ;; Greedily descends upper layers max-l down to cur-lv+1 via batched f32-vec-dot-batch. Writes final (ep-key, ep) into s[tb+4..tb+5] and returns s.
   (def- greedy-descend-slab ((bi BuildInfo) (qf &f32-vec) (cur-lv i64) (lvl i64)
                              (ep i64) (epk f64) (steps i64) (up &i32-vec) (s !f64-vec)) -> !f64-vec
     (let ((tb (buildinfo-tb bi)))
@@ -157,8 +152,7 @@
           (f64-beam-sort s2 520 efc))
         (search-up-slab bi qf lvl adj s1))))
 
-  ;; Two-pointer O(cnt) backfill appending pruned candidates from cbuf[r0..r0+2*cnt) into sel[nsel0+1..max-m].
-  ;; Stores final count at sel[0]. Skipped completely whenever f32-vec-rng-select already found max-m neighbors.
+  ;; Two-pointer O(cnt) backfill appending pruned candidates from cbuf[r0..r0+2*cnt) into sel[nsel0+1..max-m]. Stores final count at sel[0]. Skipped completely whenever f32-vec-rng-select already found max-m neighbors.
   (def- backfill-rng! ((cbuf &f64-vec) (r0 i64) (cnt i64) (nsel0 i64) (max-m i64)
                        (i i64) (ki i64) (bi i64) (sel !i32-vec)) -> !i32-vec
     (if (or (fx>= i cnt) (fx> bi max-m))
@@ -188,8 +182,7 @@
           (t
            (fill-dists-rng! cbuf r0 cnt nsel0 scnt is-sym mcode qn2 (fx+ i 1) ki bi sel seld))))))
 
-  ;; Runs native f32-vec-rng-select on beam b in cbuf + O(cnt) keep-pruned-connections backfill into sel[0..max-m].
-  ;; Stores original RNG count nsel0 at sel[max-m + 1] for two-pointer distance extraction.
+  ;; Runs native f32-vec-rng-select on beam b in cbuf + O(cnt) keep-pruned-connections backfill into sel[0..max-m]. Stores original RNG count nsel0 at sel[max-m + 1] for two-pointer distance extraction.
   (def- select-heur-rng! ((bi BuildInfo) (cbuf &f64-vec) (b i64) (cnt i64) (max-m i64)
                           (qadd f64) (sel !i32-vec)) -> !i32-vec
     (let* (((s1 !i32-vec) (f32-vec-rng-select sel 0 max-m cbuf b qadd (buildinfo-slab bi)
@@ -200,9 +193,7 @@
         s2
         (backfill-rng! cbuf (fx+ b 4) cnt nsel0 max-m 0 1 (fx+ nsel0 1) s2))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact f32-vec-dot Fallback Path (when m0 > 512 or extreme IP/L2 norms)
-  ;; ---------------------------------------------------------------------------
 
   ;; Evaluates exact f32-vec-dot distance between node a (hoisted qv, qn2, qinv) and node id.
   (def- dist-q-exact ((bi BuildInfo) (qv f32-vec) (qn2 f64) (qinv f64) (id i64)) -> f64
@@ -314,9 +305,7 @@
           (select-heur-exact! bi cbuf r0 (fx+ i 1) cnt max-m (fx+ scnt 1) (i32-vec-set sel (fx+ scnt 1) e))
           (select-heur-exact! bi cbuf r0 (fx+ i 1) cnt max-m scnt sel)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Adjacency & edge-distance cache writers and reverse-link insertion sort
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes 1-indexed sel[1..cnt] into adj[base+1..base+cnt] and sets adj[base] = cnt.
   (def- write-adj-1! ((adj !i32-vec) (base i64) (sel &i32-vec) (i i64) (cnt i64)) -> !i32-vec
@@ -381,9 +370,7 @@
                                  (u8-vec-set (u8-vec-make (buildinfo-n bi) 0) cur-ep 1)
                                  (i32-vec-make 1 0) s2))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Single strictly self-tail-recursive outer build driver (O(1) Wasm32 stack)
-  ;; ---------------------------------------------------------------------------
 
   ;; Drives node insertion across phases (0=node, 1=layer search+select, 2=rev-link; strictly self-tail).
   (def- insert-driver ((bi BuildInfo) (phase i64) (cur i64) (cur-lv i64) (qn2 f64)
@@ -507,9 +494,7 @@
                                 l0d (write-dist-1! upd nb-b rsd1 1 rcnt)
                                 qbuf s sel seld sb1 rs1 rsd1)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public HNSW builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Creates an empty HnswIndex of dimension dim with validated config.
   (def hnsw-build-empty ((dim i64) (raw-cfg core/HnswConfig)) -> (res/Result core/HnswIndex str)
@@ -652,8 +637,7 @@
                        ((s2 !f32-vec) (copy-f32-span! old-slab mu-base s1 (fx* n1 ost) 0 ost)))
                   (cons s2 ost)))))))))
 
-  ;; Returns a new immutable HnswIndex containing all vectors of idx plus v via incremental single-node insertion;
-  ;; power-of-two sizes rebuild in batch (total rebuild work < 2 batch builds) to re-derive slab, L2 center and guards.
+  ;; Returns a new immutable HnswIndex containing all vectors of idx plus v via incremental single-node insertion; power-of-two sizes rebuild in batch (total rebuild work < 2 batch builds) to re-derive slab, L2 center and guards.
   (def hnsw-insert ((idx core/HnswIndex) (v f32-vec)) -> (res/Result core/HnswIndex str)
     (let ((n (core/hnswindex-n idx))
           (cfg (core/hnswindex-cfg idx)))

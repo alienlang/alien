@@ -50,12 +50,9 @@
   (import ml.num :only (f64-abs))
   (import ml.math_pure :only (exp))
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration, structs, and fail-closed validation
-  ;; ---------------------------------------------------------------------------
 
-  ;; Multi-level PLE config: dtype ('f32/'bf16/'f16), batch B (1..65535), input dim D_in (1..65536),
-  ;; hidden dim D (1..65536), levels L (1..4), tasks T (1..8), task experts E_t (1..8), shared E_s (1..8).
+  ;; Multi-level PLE config: dtype ('f32/'bf16/'f16), batch B (1..65535), input dim D_in (1..65536), hidden dim D (1..65536), levels L (1..4), tasks T (1..8), task experts E_t (1..8), shared E_s (1..8).
   (struct PleMlCfg
     (dt sym) (b i64) (in-dim i64) (d-dim i64)
     (n-levels i64) (n-task i64) (n-task-exp i64) (n-shared i64))
@@ -116,9 +113,7 @@
            (ver (cond ((equal arch "sm_100") ".version 8.6") ((equal arch "sm_90") ".version 8.0") (t ".version 7.4"))))
       (cat (string-join (append (list ver (cat ".target " arch) ".address_size 64" "") (cat-lines entries)) "\n") "\n")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared PTX prologue, 64-bit addressing, and overlap checks (0 bra.uni)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits 64-bit byte address: out = base + ((u64)idx64 << sh).
   (def- addr64 ((out str) (base str) (idx64 str) (sh i64)) -> (list str)
@@ -145,8 +140,7 @@
   (def- no-alias-pair ((pa str) (ba str) (pb str) (bb str)) -> (list str)
     (list (cat "  add.u64 %rd30, " pa ", " ba ";\n  add.u64 %rd31, " pb ", " bb ";\n  setp.lt.u64 %p29, %rd30, " pa ";\n  or.pred %p28, %p28, %p29;\n  setp.lt.u64 %p29, %rd31, " pb ";\n  or.pred %p28, %p28, %p29;\n  setp.lt.u64 %p29, " pa ", %rd31;\n  setp.lt.u64 %p30, " pb ", %rd30;\n  and.pred %p29, %p29, %p30;\n  or.pred %p28, %p28, %p29;")))
 
-  ;; Common scalar/grid/segment prologue checks (BEFORE any 64-bit mul.wide.u32).
-  ;; Expects %r80=B, %r81=D, %r82=E_tot, %r83=s0s, %r84=s0l, %r85=s1s, %r86=s1l; sets %r88=E_sel.
+  ;; Common scalar/grid/segment prologue checks (BEFORE any 64-bit mul.wide.u32). Expects %r80=B, %r81=D, %r82=E_tot, %r83=s0s, %r84=s0l, %r85=s1s, %r86=s1l; sets %r88=E_sel.
   (def- ple-common-pre-checks ((has-accum bool)) -> (list str)
     (append
       (map-ins
@@ -296,8 +290,7 @@
                    "add.u32 %r22, %r94, %r22" "add.u32 %r22, %r22, 256" "st.shared.f32 [%r22], %f25"))
         (list "Lpb_rd:" (ins "bar.sync 0")))))
 
-  ;; Emits backward body: load probs -> loop e in [0, E_sel) updating d_experts_out + dp[e] ->
-  ;; warp-0 softmax Jacobian writing d_gate_logits[b, :].
+  ;; Emits backward body: load probs -> loop e in [0, E_sel) updating d_experts_out + dp[e] -> warp-0 softmax Jacobian writing d_gate_logits[b, :].
   (def- bwd-body ((dt sym)) -> (list str)
     (let ((sh (_cu/elem-shift dt)))
       (cat-lines
@@ -372,11 +365,7 @@
   ;; Portable sm_80 PTX module for alien_ple_sel_gate_bwd_{dt}.
   (def ple-sel-gate-bwd-ptx ((dt sym)) -> str (ple-sel-gate-bwd-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Expert Segment Scatter/Extract Kernel (alien_ple_exp_slice_{f32,bf16,f16})
-  ;; dir=0: scatter seg[B, Eseg, D] -> full[B, Etot, D] at expert offset e_off.
-  ;; dir=1: extract full[B, Etot, D] at e_off -> seg[B, Eseg, D].
-  ;; ---------------------------------------------------------------------------
+  ;; Expert Segment Scatter/Extract Kernel (alien_ple_exp_slice_{f32,bf16,f16}) dir=0: scatter seg[B, Eseg, D] -> full[B, Etot, D] at expert offset e_off. dir=1: extract full[B, Etot, D] at e_off -> seg[B, Eseg, D].
 
   ;; Entry name of expert segment slice kernel for dtype dt.
   (def ple-exp-slice-name ((dt sym)) -> str
@@ -433,9 +422,7 @@
   ;; Portable sm_80 PTX module for alien_ple_exp_slice_{dt}.
   (def ple-exp-slice-ptx ((dt sym)) -> str (ple-exp-slice-ptx-for "sm_80" dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel spec lists & plan key contracts
-  ;; ---------------------------------------------------------------------------
 
   ;; All 9 PLE PTX kernels (fwd, bwd, slice x f32/bf16/f16) for arch ("sm_80"/"sm_86"/"sm_90"/"sm_100").
   (def ple-ml-all-kernels-for ((arch str)) -> (list PleMlKSpec)
@@ -505,9 +492,7 @@
   (def ple-ml-train-output-keys ((c PleMlCfg)) -> (list str)
     (let ((_c (chk-cfg! "ple-ml-train-output-keys" c)) (ll (plemlcfg-n-levels c)) (tt (plemlcfg-n-task c)))
       (range-keys "out_" tt (cons "d_x" (level-weight-keys ll ll tt "d_" nil)))))
-  ;; ---------------------------------------------------------------------------
   ;; Multi-Level PLE (L=1..4) CUDA-Graph PLAN_CREATE Builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends one PLAN_CREATE line to emitter state p.
   (def- pe-emit ((p PleMlPe) (line str)) -> PleMlPe (make-plemlpe (cons line (plemlpe-rev p)) (fx+ (plemlpe-n p) 1)))
@@ -745,9 +730,7 @@
                       (regs-for-keys (cdr br) (range-keys (cat "ht_" (str last-l) "_") tt tail))
                       (range-keys "out_" tt tail) (cdr br))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact CPU FP64 Reference & Central Finite-Difference Gradcheck
-  ;; ---------------------------------------------------------------------------
 
   ;; Maps local expert index e in [0, seg0_len + seg1_len) to global expert index.
   (def- cpu-exp-idx ((e i64) (s0s i64) (s0l i64) (s1s i64)) -> i64
@@ -1022,8 +1005,7 @@
              (fd (f64/ (f64- lp lm) (f64* 2.0 eps))) (af (f64-abs fd))
              (err (f64-abs (f64- (at ana i) fd))))
         (fd-check-key c ws ana k eps (fx+ i 1) n (if (f64> err mxe) err mxe) (if (f64> af mxr) af mxr)))))
-  ;; Central finite-difference gradcheck over all keys in ple-ml-infer-input-keys;
-  ;; returns worst per-key relative error max_k (max|ana - fd| / max(max|fd|, 1e-12)).
+  ;; Central finite-difference gradcheck over all keys in ple-ml-infer-input-keys; returns worst per-key relative error max_k (max|ana - fd| / max(max|fd|, 1e-12)).
   (def ple-ml-fd-gradcheck-cpu ((c PleMlCfg) (ws (map str f64-vec)) (eps f64)) -> f64
     (let* ((_c (chk-cfg! "ple-ml-fd-gradcheck-cpu" c))
            (st (ple-ml-fwd-cpu c ws)) (gs (ple-ml-bwd-cpu c ws st)))

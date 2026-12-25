@@ -40,12 +40,9 @@
   (def- sb-push-ids ((sb !strbuf) (ids (list i64))) -> !strbuf
     (if (null ids) sb (let (((s1 !strbuf) (strbuf-push-u64! sb (car ids)))) (sb-push-ids s1 (cdr ids)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Request packing: fixed-shape dense rows and the fused CSR tensor
-  ;; ---------------------------------------------------------------------------
 
-  ;; Packing source of a validated application/x-alien-recsys body: #('w raw b feature-pos nnz).
-  ;; feature-pos holds the byte offset of each table's CSR offsets block (copied verbatim later).
+  ;; Packing source of a validated application/x-alien-recsys body: #('w raw b feature-pos nnz). feature-pos holds the byte offset of each table's CSR offsets block (copied verbatim later).
   (def wire-source ((raw str) (nd i64) (nt i64)) -> (vec any)
     (let* ((b (bytes-u32-at raw 8))
            (pos0 (fx+ 20 (fx* (fx* b nd) 4)))
@@ -107,8 +104,7 @@
   (def source-nnz ((src (vec any))) -> i64
     (at src 4))
 
-  ;; Dense f32 bytes [bucket, nd]: wire blocks are copied verbatim, parsed rows rounded to binary32, the tail
-  ;; rows zero-filled from the shared zero block.
+  ;; Dense f32 bytes [bucket, nd]: wire blocks are copied verbatim, parsed rows rounded to binary32, the tail rows zero-filled from the shared zero block.
   (def pack-dense ((srcs (list (vec any))) (nd i64) (bucket i64) (zeros str)) -> str
     (let* (((s0 !strbuf) (strbuf-new (fx* (fx* bucket nd) 4)))
            ((s1 !strbuf) (sb-dense-srcs s0 srcs nd))
@@ -299,9 +295,7 @@
       (let (((s1 !strbuf) (sb-push-ids sb (at (at sv i) t-idx))))
         (sb-item-ids s1 sv t-idx (fx+ i 1) n))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Jagged HSTU packing (history ++ candidate per sequence)
-  ;; ---------------------------------------------------------------------------
 
   ;; Token count of an HSTU item (history plus its candidate token).
   (def- hstu-item-len ((it rs/PredictItem)) -> i64
@@ -373,9 +367,7 @@
       (let ((nxt (fx+ cur (hstu-item-len (car items)))))
         (hstu-last-loop (cdr items) nxt (cons (fx- nxt 1) acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; SHM binary in-place update frame (daemon frame kind 0x03, see ext/ml/rt_shm.h)
-  ;; ---------------------------------------------------------------------------
 
   ;; Byte width of an MLB1 dtype code used by serving inputs (0 = f32, 4 = i64).
   (def- code-width ((code i64)) -> i64
@@ -457,9 +449,7 @@
            ((s7 !strbuf) (strbuf-push-str! s6 line)))
       (strbuf-to-str s7)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Single-pass checked f32 output slicing (contiguous and indexed HSTU rows)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when v is finite (NaN fails both comparisons; every finite f32 is below 1e300).
   (def- finite-f32? ((v f64)) -> bool
@@ -544,9 +534,7 @@
           (take-f64-checked (cdr xs) (fx- k 1) (cons v acc) t)
           (take-f64-checked (cdr xs) (fx- k 1) nil nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure serving helpers (list/value utilities, wave validation and source prep)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns element i of an i64 list (0 when out of range).
   (def nth-i64 ((xs (list i64)) (i i64)) -> i64

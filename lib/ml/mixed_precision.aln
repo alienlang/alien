@@ -50,9 +50,7 @@
     (min-scale f64)
     (max-scale f64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the default list of numerically sensitive ops pinned to f32.
   (def- default-fp32-ops () -> (list sym)
@@ -72,9 +70,7 @@
         (error (cat "mixed_precision: missing parameter key: " k))
         v)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Autocast policies and casting helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs the standard bfloat16 autocast policy with norms, softmax, and losses in f32.
   (def make-bf16-policy () -> AutocastPolicy
@@ -101,9 +97,7 @@
         ((eq src-dt 'f32) x)
         (t (ops/t-cast x 'f32)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Autocast layers and Mini-GPT forward/loss
-  ;; ---------------------------------------------------------------------------
 
   ;; Runs linear projection x @ transpose(w, -2, -1) in compute-dtype, returning f32 (with optional bias in f32).
   (def autocast-linear ((policy AutocastPolicy) (x ten/Tensor) (w ten/Tensor) (b (? ten/Tensor))) -> ten/Tensor
@@ -277,8 +271,7 @@
               (flat-targets (ten/t-reshape y-ids (list bs))))
          (ops/t-cross-entropy flat-logits flat-targets ignore-idx)))))
 
-  ;; CR1-W1 begin
-  ;; Applies an f32 pointwise activation by symbol ('relu, 'silu, 'gelu, 'tanh, 'sigmoid, 'none).
+  ;; CR1-W1 begin Applies an f32 pointwise activation by symbol ('relu, 'silu, 'gelu, 'tanh, 'sigmoid, 'none).
   (def- autocast-apply-act ((act sym) (x ten/Tensor)) -> ten/Tensor
     (cond
       ((eq act 'relu) (ops/t-relu x))
@@ -324,9 +317,7 @@
         (autocast-mlp-loop policy params prefix 0 num-layers activation final-act-p x))))
   ;; CR1-W1 end
 
-  ;; ---------------------------------------------------------------------------
   ;; Dynamic GradScaler for overflow-safe mixed-precision training
-  ;; ---------------------------------------------------------------------------
 
   ;; Clamps loss scale s to the closed interval [min-s, max-s], mapping NaN safely to min-s.
   (def- clamp-scale ((s f64) (min-s f64) (max-s f64)) -> f64
@@ -342,8 +333,7 @@
       (error "grad-scaler-init: init-scale must be finite and positive")
       (make-gradscaler (clamp-scale init-scale 1.0 16777216.0) 2.0 0.5 2000 0 1.0 16777216.0)))
 
-  ;; Promotes an f16/bf16 tensor to f32 for loss-scaling arithmetic. f32, f64 and non-float tensors
-  ;; pass through unchanged, so the GradScaler never downcasts an f64 loss or gradient.
+  ;; Promotes an f16/bf16 tensor to f32 for loss-scaling arithmetic. f32, f64 and non-float tensors pass through unchanged, so the GradScaler never downcasts an f64 loss or gradient.
   (def- scaler-widen-lp ((x ten/Tensor)) -> ten/Tensor
     (let ((src-dt (ten/tensor-dtype x)))
       (if (or (eq src-dt 'f16) (eq src-dt 'bf16))
@@ -458,8 +448,7 @@
              (num/f64-finite-p (num/f32-round s))
              (num/f64-finite-p (num/f32-round inv-s))))))
 
-  ;; Updates GradScaler state after a step: backs off on non-finite grads, or grows after growth-interval good steps.
-  ;; Caps bounds of binary32-safe scalers to [2.938735964636876e-39, 3.4028234663852886e38] to prevent f32 lockout.
+  ;; Updates GradScaler state after a step: backs off on non-finite grads, or grows after growth-interval good steps. Caps bounds of binary32-safe scalers to [2.938735964636876e-39, 3.4028234663852886e38] to prevent f32 lockout.
   (def grad-scaler-update ((scaler GradScaler) (found-inf-p bool)) -> GradScaler
     (let* ((sc (gradscaler-scale scaler))
            (gf (gradscaler-growth-factor scaler))
@@ -500,9 +489,7 @@
                     (make-gradscaler clamped gf bf gi 0 eff-min eff-max))
                   (make-gradscaler (clamp-scale sc eff-min eff-max) gf bf gi gs1 eff-min eff-max))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; FP32 master-weight AdamW step
-  ;; ---------------------------------------------------------------------------
 
   ;; Preserve the parameter tree structure while widening only floating-point leaves.
   (def- master-tree ((tree any)) -> any (ag/tree-map autocast-cast-out tree))

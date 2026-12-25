@@ -9,9 +9,7 @@
   (import ml.fuse_rt_util)
   (export rt-wire-fill-line rt-op-wire-line)
 
-  ;; ---------------------------------------------------------------------------
   ;; Elementwise, view, and reduction lines
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds the FILL line for a uniform fill node, or the scalar formatting error.
   (def rt-wire-fill-line ((dt sym) (numel i64) (attrs any)) -> (pair sym any)
@@ -69,9 +67,7 @@
       (cons 'ok (cat "SCATTER_ADD " (str rows) " " (str cols) " "
                      (car in-refs) " " (car (cdr in-refs))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RecSys embedding, optimizer, and jagged-layout lines
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds the EMBEDDING_BAG forward line (optional per-sample weights default to "none").
   (def- rt-wire-embedding-bag-line ((shape (list i64)) (attrs any) (ins (list gr/MlNode)) (in-refs (list str)))
@@ -194,9 +190,7 @@
                      (car (cdr (cdr in-refs))) " " (car (cdr (cdr (cdr in-refs)))) " "
                      psw-ref " " (str b) " " (str t-cnt) " " (str d) " " (str mode-code)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; LayerNorm lines and the rt-op dispatcher
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds the LAYERNORM_FWD line over (m, d) with optional bias and the f32 eps wire scalar.
   (def- rt-wire-layernorm-fwd-line ((attrs any) (ins (list gr/MlNode)) (in-refs (list str))) -> (pair sym any)

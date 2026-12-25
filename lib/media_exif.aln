@@ -17,9 +17,7 @@
   (import media_exif_tiff :as tiff)
   (import webp :as webp)
 
-  ;; ---------------------------------------------------------------------------
   ;; Re-exports from WebP-free lib/media_exif_tiff.aln
-  ;; ---------------------------------------------------------------------------
 
   ;; Parses TIFF IFD0 orientation from buf[off..off+len); returns Ok 0 if tag 0x0112 is absent, Ok 1..8, or Err.
   (def exif-parse-tiff-orientation-opt ((buf str) (off i64) (slen i64)) -> (res/Result i64 str)
@@ -41,9 +39,7 @@
   (def exif-png-orientation ((data str)) -> (res/Result i64 str)
     (tiff/exif-png-orientation data))
 
-  ;; ---------------------------------------------------------------------------
   ;; WebP EXIF orientation via shared ParsedWebpLayout & lenient sniffer
-  ;; ---------------------------------------------------------------------------
 
   ;; Extracts EXIF orientation (1..8) from a validated ParsedWebpLayout; returns Ok 1 when no EXIF chunk is present.
   (def exif-orientation-from-riff-layout ((pl webp/ParsedWebpLayout)) -> (res/Result i64 str)

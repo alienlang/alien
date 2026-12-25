@@ -113,8 +113,7 @@
                     "selp.b32 %r12, %r30, %r31, %p6")
               nil)) nil))
 
-  ;; Warp-parallel shift-insert into Top-64 registers (%rd10, %rd11) + optional aux (%r10, %r11).
-  ;; mode: is-f64=t inserts (%rd13, %r13); is-f64=nil inserts packed %rd13 (with dedup & track-exp).
+  ;; Warp-parallel shift-insert into Top-64 registers (%rd10, %rd11) + optional aux (%r10, %r11). mode: is-f64=t inserts (%rd13, %r13); is-f64=nil inserts packed %rd13 (with dedup & track-exp).
   (def- emit-warp-ins ((lbl str) (is-f64 bool) (dedup bool) (track-exp bool)) -> (list str)
     (let ((aux-new (if is-f64 "%r13" "0")))
       (flat
@@ -159,8 +158,7 @@
           (cat "shl.b32 %r30, %r29, 2; add.u32 %r30, %r3, %r30; st.shared.f32 [%r30 + " (str sm-off) "], %f14")
           (cat "add.u32 %r29, %r29, 256; bra " lbl "_l") (cat lbl "_d:") "bar.sync 0"))
 
-  ;; Coalesced warp L2 or IP over q (SMEM at +sm-off for j<1024, global q-row-ptr for j>=1024) and x-row-ptr -> %f0.
-  ;; mode: 'l2 = squared L2; 'l2-max = squared L2 + max_abs bits in %r19; 'ip = inner product <q, x>.
+  ;; Coalesced warp L2 or IP over q (SMEM at +sm-off for j<1024, global q-row-ptr for j>=1024) and x-row-ptr -> %f0. mode: 'l2 = squared L2; 'l2-max = squared L2 + max_abs bits in %r19; 'ip = inner product <q, x>.
   (def- emit-warp-l2 ((q-row-ptr str) (x-row-ptr str) (d-reg str) (sm-off i64) (mode sym) (lbl str)) -> (list str)
     (let ((track-max (eq mode 'l2-max))
           (is-ip (eq mode 'ip)))
@@ -549,8 +547,7 @@
   (def dw-ptx-v2-coarse-l2 ((arch sym)) -> str (emit-v2-coarse arch "dw_ptx_v2_coarse_l2" nil))
   (def dw-ptx-v2-coarse-ip ((arch sym)) -> str (emit-v2-coarse arch "dw_ptx_v2_coarse_ip" t))
 
-  ;; 7. V2a ADC Distance LUT builder: always emits clean query-only LUT [Q, M, 256]
-  ;; (precomp/cids kept in ABI for caller compatibility; emit-v2-scan owns L2 precomp).
+  ;; 7. V2a ADC Distance LUT builder: always emits clean query-only LUT [Q, M, 256] (precomp/cids kept in ABI for caller compatibility; emit-v2-scan owns L2 precomp).
   (def dw-ptx-v2a-adc-lut ((arch sym)) -> str
     (ptx-entry arch "dw_ptx_v2a_adc_lut"
       (flat (list (p-sl "q" nil) (p-sl "cb" nil) (p-sl "precomp" nil) (p-sl "cids" nil) (p-sl "out_lut" nil)
@@ -582,8 +579,7 @@
         (list (cat ex "; shl.b32 %r32, %r32, 2; add.u32 %r32, %r26, %r32; ld.shared.f32 %f1, [%r32 + "
                    (str (fxshl k 10)) "]; add.rn.f32 %f0, %f0, %f1"))))))
 
-  ;; 8 & 9. Shared IVF-PQ scan body for V2a (L2, is-ip=nil: owns precomp) & V2b (IP, is-ip=t: never adds precomp).
-  ;; Supports 2D split-probe grid (Q, S) with zero ABI change (S=1 identical to single-CTA/query).
+  ;; 8 & 9. Shared IVF-PQ scan body for V2a (L2, is-ip=nil: owns precomp) & V2b (IP, is-ip=t: never adds precomp). Supports 2D split-probe grid (Q, S) with zero ABI change (S=1 identical to single-CTA/query).
   (def- emit-v2-scan ((arch sym) (nm str) (is-ip bool)) -> str
     (ptx-entry arch nm
       (flat (list (p-sl "lut_q" nil) (p-sl "precomp" nil) (p-sl "probe_cids" nil) (p-sl "probe_base" nil)
@@ -660,8 +656,7 @@
         (list "bra L_v2m_il" "L_v2m_nx:" "add.u32 %r15, %r15, 256; bra L_v2m_lp" "L_v2m_mrg:")
         (emit-cta-merge-pk 0 "%r6" "%r8" "%rd2" "%rd3" t))))
 
-  ;; Helpers for V3a CAGRA: 8192-slot u32 SMEM CAS visited set (bounded 32-probe approximate open addressing),
-  ;; threshold-filtered staging append, register-resident warp-0 merge & parent pick, and bit-exact D=128 32-team scorer.
+  ;; Helpers for V3a CAGRA: 8192-slot u32 SMEM CAS visited set (bounded 32-probe approximate open addressing), threshold-filtered staging append, register-resident warp-0 merge & parent pick, and bit-exact D=128 32-team scorer.
   (def- emit-v3-vis-cas32 ((nid-reg str) (lbl str)) -> (list str)
     (list (cat "mov.u32 %r22, 0; mul.lo.u32 %r23, " nid-reg ", 2654435761; shr.u32 %r23, %r23, 19; mov.u32 %r25, 0")
           (cat lbl "_p:") (cat "setp.ge.u32 %p0, %r25, 32; @%p0 bra " lbl "_d")

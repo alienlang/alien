@@ -47,9 +47,7 @@
           mmoe-tower1-bwd-name mmoe-tower1-bwd-params mmoe-tower1-bwd-ptx
           mmoe-drelu-colsum-2d-name mmoe-drelu-colsum-2d-params mmoe-drelu-colsum-2d-ptx
           mtml-input-keys mtml-grad-keys mtml-fused-kernels mtml-fused-plan-compile!)
-  ;; MTML MMoE plan shape: precision ('f32, 'bf16, 'f16 or -pure aliases), train flag, batch b,
-  ;; input width in-dim, bottom hidden width h, expert output width e-dim, tower hidden width tw,
-  ;; expert count n-exp, and task count n-task.
+  ;; MTML MMoE plan shape: precision ('f32, 'bf16, 'f16 or -pure aliases), train flag, batch b, input width in-dim, bottom hidden width h, expert output width e-dim, tower hidden width tw, expert count n-exp, and task count n-task.
   (struct MmoeCfg (prec sym) (train bool) (b i64) (in-dim i64) (h i64) (e-dim i64) (tw i64) (n-exp i64) (n-task i64))
   ;; One PTX kernel to load: entry name, full PTX module text, and CTA block thread count.
   (struct MmoeKSpec (name str) (ptx str) (threads i64))
@@ -158,14 +156,12 @@
   ;; Entry name of mmoe-gate-combine-fwd-ptx.
   (def mmoe-gate-combine-fwd-name ((dt sym) (save-probs bool)) -> str
     (cat "alien_mmoe_gate_combine_fwd_" (str dt) (if save-probs "_p" "")))
-  ;; Ordered parameter list of mmoe-gate-combine-fwd-ptx:
-  ;; g_logits (f32 [B,T,E]), e_out (dt [B,E,D]), mix (dt [T,B,D]), [probs (f32 [B,T,E])], B, D, E, T.
+  ;; Ordered parameter list of mmoe-gate-combine-fwd-ptx: g_logits (f32 [B,T,E]), e_out (dt [B,E,D]), mix (dt [T,B,D]), [probs (f32 [B,T,E])], B, D, E, T.
   (def mmoe-gate-combine-fwd-params ((save-probs bool)) -> (list any)
     (cons (cons 'r "g_logits") (cons (cons 'r "e_out") (cons (cons 'w "mix")
       (let ((t1 (list (cons 'u32 "nb") (cons 'u32 "nd") (cons 'u32 "ne") (cons 'u32 "nt")))) (if save-probs (cons (cons 'w "probs") t1) t1))))))
 
-  ;; Softmax prologue of mmoe-gate-combine-fwd-ptx: threads t = tid, tid+256 .. < T compute
-  ;; row softmax over E into mmoe_smem[t*E+e] (and optionally write probs[b*T*E + t*E + e]).
+  ;; Softmax prologue of mmoe-gate-combine-fwd-ptx: threads t = tid, tid+256 .. < T compute row softmax over E into mmoe_smem[t*E+e] (and optionally write probs[b*T*E + t*E + e]).
   (def- fwd-softmax-body ((save-probs bool)) -> (list str)
     (cat-lines (list
       (u/il "mul.lo.u32 %r10, %r103, %r102|mul.lo.u32 %r11, %r5, %r10|mov.u32 %r12, %r0|Lf_sm_t:|setp.ge.u32 %p1, %r12, %r103|@%p1 bra Lf_sm_done|mul.lo.u32 %r13, %r12, %r102|add.u32 %r14, %r11, %r13|mov.f32 %f1, 0fFF7FFFFF|mov.u32 %r15, 0|Lf_max:|setp.ge.u32 %p2, %r15, %r102|@%p2 bra Lf_max_done|add.u32 %r16, %r14, %r15")
@@ -359,9 +355,7 @@
   (def mmoe-bce-fwd-bwd-name ((dt sym) (has-bias bool) (out-dt sym)) -> str
     (cat "alien_mmoe_bce_fwd_bwd_" (str dt) (if has-bias "_b_" "_") (str out-dt)))
 
-  ;; Ordered parameter list of mmoe-bce-fwd-bwd-ptx:
-  ;; logits (dt [T,B]), [bias (f32 [T])], labels (f32 [B,T]), loss (f32 [1]), d_logits (out-dt [T,B]),
-  ;; [d_bias (f32 [T])], B, T.
+  ;; Ordered parameter list of mmoe-bce-fwd-bwd-ptx: logits (dt [T,B]), [bias (f32 [T])], labels (f32 [B,T]), loss (f32 [1]), d_logits (out-dt [T,B]), [d_bias (f32 [T])], B, T.
   (def mmoe-bce-fwd-bwd-params ((has-bias bool)) -> (list any)
     (cons (cons 'r "logits")
       (let* ((t1 (list (cons 'u32 "nb") (cons 'u32 "nt")))
@@ -414,8 +408,7 @@
   (def mmoe-bias-act-3d-params () -> (list any)
     (list (cons 'r "x") (cons 'r "bias") (cons 'w "out") (cons 'u32 "nt") (cons 'u32 "nb") (cons 'u32 "nc")))
 
-  ;; Scalar replacement of ld-elem4 for a base that is not vector-aligned: element loads at idx .. idx + 3 into fs
-  ;; (clobbers %r16 and %rd50).
+  ;; Scalar replacement of ld-elem4 for a base that is not vector-aligned: element loads at idx .. idx + 3 into fs (clobbers %r16 and %rd50).
   ;; @opt-hot
   (def- ld4s ((dt sym) (fs (list str)) (base str) (idx str) (k i64)) -> (list str)
     (if (null fs) nil
@@ -428,8 +421,7 @@
       (cons (ins (cat "add.u32 %r16, " idx ", " (str k)))
             (append (st-elem dt base "%r16" (car fs)) (st4s dt base idx (cdr fs) (fx+ k 1))))))
 
-  ;; Four elements of mmoe-bias-act-3d-ptx at x / out index %r13 and bias index %r14: vector accesses, or (scalar)
-  ;; element accesses with the same coverage when a base is only element-aligned.
+  ;; Four elements of mmoe-bias-act-3d-ptx at x / out index %r13 and bias index %r14: vector accesses, or (scalar) element accesses with the same coverage when a base is only element-aligned.
   (def- bias-act-body4 ((dt sym) (do-relu bool) (out-dt sym) (scalar bool)) -> (list str)
     (let ((fx (list "%f1" "%f2" "%f3" "%f4")) (fb (list "%f5" "%f6" "%f7" "%f8")))
       (cat-lines
@@ -470,14 +462,12 @@
   ;; Entry name of mmoe-tower1-fwd-ptx.
   (def mmoe-tower1-fwd-name ((dt sym) (add-bias bool)) -> str
     (cat "alien_mmoe_tower1_fwd_" (str dt) (if add-bias "_b" "")))
-  ;; Ordered parameter list of mmoe-tower1-fwd-ptx:
-  ;; t1 (dt [T,B,TW]), w_t1 (dt [T,TW]), [b_t1 (f32 [T])], out (f32 [T,B]), T, B, TW.
+  ;; Ordered parameter list of mmoe-tower1-fwd-ptx: t1 (dt [T,B,TW]), w_t1 (dt [T,TW]), [b_t1 (f32 [T])], out (f32 [T,B]), T, B, TW.
   (def mmoe-tower1-fwd-params ((add-bias bool)) -> (list any)
     (cons (cons 'r "t1") (cons (cons 'r "w_t1")
       (let ((t1 (list (cons 'w "out") (cons 'u32 "nt") (cons 'u32 "nb") (cons 'u32 "ntw")))) (if add-bias (cons (cons 'r "b_t1") t1) t1)))))
 
-  ;; Fused tower-1 GEMV (+ optional bias) -> f32 [T, B] (eliminates N=1 BMM).
-  ;; Grid: (ceil(B/8), T, 1), block: (256, 1, 1) (8 warps/CTA, 1 warp per row b).
+  ;; Fused tower-1 GEMV (+ optional bias) -> f32 [T, B] (eliminates N=1 BMM). Grid: (ceil(B/8), T, 1), block: (256, 1, 1) (8 warps/CTA, 1 warp per row b).
   (def mmoe-tower1-fwd-ptx ((dt sym) (add-bias bool)) -> (list str)
     (let* ((_c (check-dt! "mmoe-tower1-fwd-ptx" dt))
            (ps (mmoe-tower1-fwd-params add-bias))
@@ -509,13 +499,10 @@
 
   ;; Entry name of mmoe-tower1-bwd-ptx.
   (def mmoe-tower1-bwd-name ((dt sym)) -> str (cat "alien_mmoe_tower1_bwd_" (str dt)))
-  ;; Ordered parameter list of mmoe-tower1-bwd-ptx:
-  ;; d_t2 (dt [T,B]), w_t1 (dt [T,TW]), t1 (dt [T,B,TW]), d_t1 (dt [T,B,TW]),
-  ;; d_b_t0 (f32 [T,TW]), d_w_t1 (f32 [T,TW]), T, B, TW.
+  ;; Ordered parameter list of mmoe-tower1-bwd-ptx: d_t2 (dt [T,B]), w_t1 (dt [T,TW]), t1 (dt [T,B,TW]), d_t1 (dt [T,B,TW]), d_b_t0 (f32 [T,TW]), d_w_t1 (f32 [T,TW]), T, B, TW.
   (def mmoe-tower1-bwd-params () -> (list any)
     (list (cons 'r "d_t2") (cons 'r "w_t1") (cons 'r "t1") (cons 'w "d_t1") (cons 'w "d_b_t0") (cons 'w "d_w_t1") (cons 'u32 "nt") (cons 'u32 "nb") (cons 'u32 "ntw")))
-  ;; Fuses d_t1 = (t1 > 0) ? (d_t2 * w_t1) : 0, d_b_t0 = sum_b d_t1, and d_w_t1 = sum_b d_t2 * t1.
-  ;; Grid: (ceil(TW/256), T, ceil(B/64)), block: (256, 1, 1).
+  ;; Fuses d_t1 = (t1 > 0) ? (d_t2 * w_t1) : 0, d_b_t0 = sum_b d_t1, and d_w_t1 = sum_b d_t2 * t1. Grid: (ceil(TW/256), T, ceil(B/64)), block: (256, 1, 1).
   (def mmoe-tower1-bwd-ptx ((dt sym)) -> (list str)
     (let* ((_c (check-dt! "mmoe-tower1-bwd-ptx" dt))
            (ps (mmoe-tower1-bwd-params)))
@@ -538,13 +525,11 @@
               (u/il "atom.global.add.f32 %f78, [%rd10], %f2|atom.global.add.f32 %f78, [%rd11], %f5|Lt1_end:|ret|}")))))
   ;; Entry name of mmoe-drelu-colsum-2d-ptx.
   (def mmoe-drelu-colsum-2d-name ((dt sym)) -> str (cat "alien_mmoe_drelu_colsum_2d_" (str dt)))
-  ;; Ordered parameter list of mmoe-drelu-colsum-2d-ptx:
-  ;; dy (dt [B,C]), y (dt [B,C]), d_pre (dt [B,C]), d_bias (f32 [C]), B, C.
+  ;; Ordered parameter list of mmoe-drelu-colsum-2d-ptx: dy (dt [B,C]), y (dt [B,C]), d_pre (dt [B,C]), d_bias (f32 [C]), B, C.
   (def mmoe-drelu-colsum-2d-params () -> (list any)
     (list (cons 'r "dy") (cons 'r "y") (cons 'w "d_pre") (cons 'w "d_bias") (cons 'u32 "nb") (cons 'u32 "nc")))
 
-  ;; Row loop of the 4-column path of mmoe-drelu-colsum-2d-ptx (labels suffixed sfx): vector accesses, or (scalar)
-  ;; element accesses with the same 4-column coverage when a base is only element-aligned; then the 4 dbias atomics.
+  ;; Row loop of the 4-column path of mmoe-drelu-colsum-2d-ptx (labels suffixed sfx): vector accesses, or (scalar) element accesses with the same 4-column coverage when a base is only element-aligned; then the 4 dbias atomics.
   (def- drelu-v4-loop ((dt sym) (scalar bool) (sfx str)) -> (list str)
     (let ((fy (list "%f10" "%f11" "%f12" "%f13")) (fm (list "%f14" "%f15" "%f16" "%f17")))
       (cat-lines

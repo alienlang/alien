@@ -37,13 +37,10 @@
   ;; Appends batch KERNEL_LAUNCH scalar tokens ("s:i64:<v>") onto reversed acc.
   (def- fmt-i64-scalar-args-acc ((xs (list i64)) (acc (list str))) -> (list str)
     (if (null xs) acc (fmt-i64-scalar-args-acc (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
-  ;; Uploads a cpu-pure (or lazy) Tensor to alien-ml-rt, returning (ok . rt-Tensor).
-  ;; One loaded PTX kernel signature from a KERNEL_LIST `@kid:nparams:bx:by:bz:smem:aliases:sha:name` token.
+  ;; Uploads a cpu-pure (or lazy) Tensor to alien-ml-rt, returning (ok . rt-Tensor). One loaded PTX kernel signature from a KERNEL_LIST `@kid:nparams:bx:by:bz:smem:aliases:sha:name` token.
   (struct KernelSig
     (kid i64) (nparams i64) (bx i64) (by i64) (bz i64) (smem i64) (aliases str) (sha str) (name str))
-  ;; Emits one op line into LowerState and returns (cons reg-ref new-state).
-  ;; CUDA VRAM lowering helpers (zero CPU fallbacks, per-batch PTX kernel cache)
-  ;; Synthesizes a verified cuda_ops GirKernel by op family symbol without closures.
+  ;; Emits one op line into LowerState and returns (cons reg-ref new-state). CUDA VRAM lowering helpers (zero CPU fallbacks, per-batch PTX kernel cache) Synthesizes a verified cuda_ops GirKernel by op family symbol without closures.
   (def- build-cuda-op-kernel ((family sym) (arg1 any) (arg2 any)) -> (pair sym any)
     (cond
       ((eq family 'arange)
@@ -170,8 +167,7 @@
                  (equal (kernelsig-aliases c) (kernelsig-aliases want))
                  (equal (kernelsig-sha c) (kernelsig-sha want)) (equal (kernelsig-name c) (kernelsig-name want)))
           (kernelsig-kid c) (find-kernel-sig-loop (cdr cands) want)))))
-  ;; Returns the kid of an already-loaded kernel whose full signature (checked arity, block dims, smem,
-  ;; aliases, PTX sha256) equals gir's canonical one, or 0. A name match alone is never trusted.
+  ;; Returns the kid of an already-loaded kernel whose full signature (checked arity, block dims, smem, aliases, PTX sha256) equals gir's canonical one, or 0. A name match alone is never trusted.
   (def- find-loaded-kernel ((gir ir/GirKernel) (arch sym) (klist any)) -> i64
     (let* ((kname (ptx/sanitize-kernel-name (ir/girkernel-name gir)))
            (cands (map-get-or klist kname nil)))
@@ -391,8 +387,7 @@
              (rc (cuda-copy-strided-into! sess dt cur-ref out-ref 0 in-sh in-st out-off out-strides st)))
         (if (eq (car rc) 'err) rc
           (cuda-lower-concat-loop! sess dt (cdr ins) (cdr refs) ax (fx+ cum-ax ax-len) inner out-ref out-strides (cdr rc))))))
-  ;; CR1-W3 begin
-  ;; Emits a 1D/2D f32 sum reduction on CUDA for (outer, alen, inner) -> (outer * inner).
+  ;; CR1-W3 begin Emits a 1D/2D f32 sum reduction on CUDA for (outer, alen, inner) -> (outer * inner).
   (def- cuda-emit-reduce-sum-f32! ((sess rt/RtSession) (in-ref str) (outer i64) (alen i64) (inner i64)
                                    (st erl/LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((out-n (fx* outer inner))
@@ -543,9 +538,7 @@
                                                                                           (if (eq (car rcp3) 'err)
                                                                                             rcp3
                                                                                             (cons 'ok (cons out-ref (cdr rcp3))))))))))))))))))))))))))))))))))))))))))))))))
-  ;; CR1-W3 end
-  ;; Lowers a single op node on --backend cuda into 100% VRAM batch ops (cuBLAS + PTX kernels).
-  ;; Lowers transpose/permute/slice/expand views on CUDA into a single copy_strided kernel launch.
+  ;; CR1-W3 end Lowers a single op node on --backend cuda into 100% VRAM batch ops (cuBLAS + PTX kernels). Lowers transpose/permute/slice/expand views on CUDA into a single copy_strided kernel launch.
   (def- cuda-lower-view! ((sess rt/RtSession) (dt sym) (op sym) (ins (list ten/Tensor))
                           (in-refs (list str)) (attrs any) (st erl/LowerState)) -> (pair sym any) (!io !fs !net !try)
     (let* ((src (car ins))
@@ -640,8 +633,7 @@
                         (cons 'ok (erl/emit-op st1 (cat "BMM " a-ref " " b-ref " "
                                                         (str nb) " " (str m) " " (str n) " " (str k) " 0 0")))
                         (cuda-lower-bmm-ptx! sess dt a-ref b-ref nb m n k st1))))))))))))
-  ;; Lowers 1-launch 2D SMEM-fold column reduction: grid=(ceil(inner/32), outer, 1), block=(256,1,1),
-  ;; zero scratch partial allocation and zero Stage-2 launch.
+  ;; Lowers 1-launch 2D SMEM-fold column reduction: grid=(ceil(inner/32), outer, 1), block=(256,1,1), zero scratch partial allocation and zero Stage-2 launch.
   (def- cuda-lower-reduce-col-1k! ((sess rt/RtSession) (rop-sym sym) (work-dt sym) (dt sym) (half-p bool)
                                    (work-ref str) (outer i64) (alen i64) (inner i64) (st-w erl/LowerState))
     -> (pair sym any) (!io !fs !net !try)
@@ -893,15 +885,13 @@
            (if (null why) (erl/lower-op-node tn op ins in-refs attrs st)
              (cons 'err (cons (cat "ml-run!: CUDA " (str op) " " why) st)))))
         (t (cons 'err (cons (cat "ml-run!: unsupported op: " (str op)) st))))))
-  ;; RecSys ops whose daemon verbs (EMBEDDING_BAG, TBE_FWD, HSTU_ATTN_*, ...) run on the CUDA backend
-  ;; too, so the CUDA lowering emits the same verb lines as the CPU one instead of rejecting the op.
+  ;; RecSys ops whose daemon verbs (EMBEDDING_BAG, TBE_FWD, HSTU_ATTN_*, ...) run on the CUDA backend too, so the CUDA lowering emits the same verb lines as the CPU one instead of rejecting the op.
   (def- cuda-recsys-verb-op-p ((op sym)) -> bool
     (or (eq op 'embedding-bag) (eq op 'embedding-bag-bwd) (eq op 'rowwise-adagrad-state)
         (eq op 'rowwise-adagrad-param) (eq op 'jagged-to-padded) (eq op 'padded-to-jagged)
         (eq op 'argsort) (eq op 'bucketize) (eq op 'hstu-attn-fwd) (eq op 'hstu-attn-bwd)
         (eq op 'dot-interact-fwd) (eq op 'dot-interact-bwd) (eq op 'tbe-fwd)))
-  ;; Returns why the CUDA kernel behind a RecSys verb cannot take these operand dtypes (f32-only kernels,
-  ;; i64 argsort along the innermost axis), or nil when the daemon verb runs on the device as is.
+  ;; Returns why the CUDA kernel behind a RecSys verb cannot take these operand dtypes (f32-only kernels, i64 argsort along the innermost axis), or nil when the daemon verb runs on the device as is.
   (def- cuda-recsys-unsupported ((op sym) (ins (list ten/Tensor)) (attrs any) (plan-p bool)) -> (? str)
     (let ((dt0 (ten/tensor-dtype (car ins))))
       (cond

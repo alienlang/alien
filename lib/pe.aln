@@ -55,9 +55,7 @@
   ;; Default BinfmtLimits for PE/COFF parsing.
   (def pe-default-limits () -> w/BinfmtLimits (w/binfmt-default-limits))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public PE / COFF data structures
-  ;; ---------------------------------------------------------------------------
 
   ;; 20-byte COFF File Header (shared by PE executables/DLLs and COFF .obj files).
   (struct PeCoffHeader
@@ -164,9 +162,7 @@
   ;; Sorted address-to-symbol lookup index for PE/COFF binaries.
   (struct PeAddrIndex (entries (vec PeAddrEntry)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Format sniffers and header parsers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when machine is a standard PE/COFF architecture ID.
   (def- known-coff-machine? ((m i64)) -> bool
@@ -256,9 +252,7 @@
                              ndirs
                              (parse-ddirs-loop s dd-base 0 keep nil)))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; COFF string table, section headers, and O(log S) RVA <-> offset translation
-  ;; ---------------------------------------------------------------------------
 
   ;; Locate the COFF string table span (off . end), or (-1 . 0) when no COFF symbol table is present.
   (def- coff-strtab-span ((s str) (coff PeCoffHeader)) -> (r/Result (pair i64 i64) str)
@@ -465,9 +459,7 @@
           (fx+ (pesection-virtual-address sc) (fx- off rptr))
           (off-to-rva-loop secs off (fx+ i 1))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Import Directory Table parser (PE32 and PE32+, O(log S) RVA + StrPool)
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse one ILT/IAT thunk array starting at file offset pos under remaining budget rem & StrPool.
   (def- parse-thunks ((s str) (rmap PeRvaMap) (pos i64) (p64 bool) (max-str i64)
@@ -556,9 +548,7 @@
                 (parse-import-descs s rmap off (peoptheader-is-pe32-plus opt)
                   (w/binfmtlimits-max-str-len lim) (w/binfmtlimits-max-imports lim) pool nil))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Export Directory Table parser (O(log S) RVA + StrPool)
-  ;; ---------------------------------------------------------------------------
 
   ;; Map each export function index to its interned exported names in reverse wire order from AddressOfNames + AddressOfNameOrdinals.
   (def- build-exp-names ((s str) (rmap PeRvaMap) (names-off i64) (ords-off i64)
@@ -672,9 +662,7 @@
                                 (r/Ok (cons (r/Some (make-peexportdir (car dpr) ord-base nfuncs nnames (car fpr)))
                                             (cdr fpr))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; COFF Symbol Table parser (interned COFF string table)
-  ;; ---------------------------------------------------------------------------
 
   ;; Walk primary 18-byte COFF symbols i..cnt, interning long names via StrPool and skipping auxiliary slots.
   (def- parse-coff-syms-loop ((s str) (base i64) (st-off i64) (st-end i64) (max-str i64)
@@ -717,9 +705,7 @@
         (t (parse-coff-syms-loop s ptr st-off st-end (w/binfmtlimits-max-str-len lim)
              0 cnt (w/strpool-reset-cache pool) nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Top-level PE32/PE32+ and COFF .obj parsers
-  ;; ---------------------------------------------------------------------------
 
   ;; Parse a standalone COFF .obj file under explicit BinfmtLimits.
   (def pe-parse-coff-obj-opts ((s str) (raw-lim w/BinfmtLimits)) -> (r/Result PeFile str)
@@ -811,9 +797,7 @@
   (def pe-parse ((s str)) -> (r/Result PeFile str)
     (pe-parse-opts s (w/binfmt-default-limits)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Section lookup and O(log N) address-to-symbol lookup
-  ;; ---------------------------------------------------------------------------
 
   ;; Find the first section with exact name, or None.
   (def pe-section-by-name ((pf PeFile) (name str)) -> (r/Option PeSection)
@@ -900,9 +884,7 @@
   (def pe-lookup-addr ((pf PeFile) (addr int)) -> (r/Option (pair PeAddrEntry int))
     (pe-addr-index-lookup (pe-build-addr-index pf) addr))
 
-  ;; ---------------------------------------------------------------------------
   ;; Human-readable name helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Map PE/COFF machine code to its canonical architecture name.
   (def pe-machine-name ((m i64)) -> str

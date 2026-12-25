@@ -33,9 +33,7 @@
     (mgr pid)
     (acc pid))
 
-  ;; ---------------------------------------------------------------------------
   ;; Response constructors & status phrases
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds an HTTP response map with :status, :headers, and :body fields.
   (def http1-response ((status i64) (headers (? map)) (body str)) -> map
@@ -65,9 +63,7 @@
   (def- status-no-body-p ((code i64)) -> bool
     (or (and (fx>= code 100) (fx< code 200)) (fx= code 204) (fx= code 304)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level ASCII / RFC 9110 token & framing scanners
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff byte b is an RFC 9110 tchar (token character).
   (def- tchar-p ((b i64)) -> bool
@@ -172,8 +168,7 @@
               (parse-uint-loop s (fx+ i 1) end (fx+ (fx* acc 10) d))))
           nil))))
 
-  ;; Parses a strict RFC 9112 Content-Length value: canonical decimal digits only (no leading zeros), <= max-body.
-  ;; Returns (ok . n), (err . 400) on malformed/negative/leading-zero/overflow, or (err . 413) if > max-body.
+  ;; Parses a strict RFC 9112 Content-Length value: canonical decimal digits only (no leading zeros), <= max-body. Returns (ok . n), (err . 400) on malformed/negative/leading-zero/overflow, or (err . 413) if > max-body.
   (def parse-content-length ((raw str) (max-body i64)) -> (pair sym i64)
     (let ((n (len raw)))
       (if (or (fx= n 0) (and (fx> n 1) (fx= (byte raw 0) 48)))
@@ -245,8 +240,7 @@
           ((fx>= digits 15) nil)
           (t (parse-hex-prefix s (fx+ i 1) end (fx+ digits 1) (fx+ (fx* acc 16) d)))))))
 
-  ;; Parses a chunk-size line (without trailing CRLF), validating hex size and RFC 9112 chunk-ext grammar.
-  ;; Returns (ok . chunk-size) or (err . 400).
+  ;; Parses a chunk-size line (without trailing CRLF), validating hex size and RFC 9112 chunk-ext grammar. Returns (ok . chunk-size) or (err . 400).
   (def parse-chunk-size-line ((line str)) -> (pair sym i64)
     (let* ((n (len line))
            (hp (parse-hex-prefix line 0 n 0 0)))
@@ -400,9 +394,7 @@
           ((fx>= c 0) (header-token-scan val (fx+ c 1) n tok))
           (t nil)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Request-line & header-block parser (strict RFC 9112)
-  ;; ---------------------------------------------------------------------------
 
   ;; Finds the first '/' or '?' in s[i..end), returning end if absent.
   (def- find-auth-end ((s str) (i i64) (end i64)) -> i64
@@ -411,8 +403,7 @@
       ((or (fx= (byte s i) 47) (fx= (byte s i) 63)) i)
       (t (find-auth-end s (fx+ i 1) end))))
 
-  ;; Parses an RFC 9112 request-target (origin-form, absolute-form http://..., or OPTIONS *).
-  ;; Returns (ok . (list path query abs-auth-lower)) or (err . 400).
+  ;; Parses an RFC 9112 request-target (origin-form, absolute-form http://..., or OPTIONS *). Returns (ok . (list path query abs-auth-lower)) or (err . 400).
   (def- parse-request-target ((method str) (target str)) -> (pair sym any)
     (let ((tlen (len target)))
       (cond
@@ -533,8 +524,7 @@
                                                 (put hdrs name val) dups
                                                 seen-cl cl-val seen-te seen-host)))))))))))))))
 
-  ;; Parses an HTTP/1.x request head from buf according to cfg caps.
-  ;; Returns (need . 0), (err . status-code), or (ok . head-map).
+  ;; Parses an HTTP/1.x request head from buf according to cfg caps. Returns (need . 0), (err . status-code), or (ok . head-map).
   (def parse-request-head ((buf str) (cfg Http1Cfg)) -> (pair sym any)
     (let* ((n (len buf))
            (rl-cap (http1cfg-max-req-line-bytes cfg))
@@ -591,9 +581,7 @@
                                         ':seen-te seen-te
                                         ':expect-100 (and exp-100 (equal ver "HTTP/1.1"))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deadline-bounded socket reader & chunked body decoder
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns remaining milliseconds until deadline-ns, clamped to >= 0.
   (def- remaining-ms ((deadline-ns i64)) -> i64 !io
@@ -828,9 +816,7 @@
            (read-exact-loop! fd cl (len rest) (list rest) deadline-ns))))
       (t (cons 'ok (cons "" rest)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Response serialization & safe write
-  ;; ---------------------------------------------------------------------------
 
   ;; Appends sanitized non-CTL bytes of s[i..n) directly into sb (retaining HTAB 9 and printable/obs-text bytes).
   (def- push-sanitized-hdr ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
@@ -928,9 +914,7 @@
            (fx< req-n (http1cfg-max-requests-per-conn cfg))
            (if (equal ver "HTTP/1.1") t req-ka))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Per-connection actor loop, acceptor, and connection manager
-  ;; ---------------------------------------------------------------------------
 
   ;; Sends HTTP/1.1 100 Continue when the client expects it and body bytes have not yet arrived.
   (def- maybe-send-100! ((fd i64) (head map) (rest0 str) (w-tmo i64)) -> bool !io
@@ -954,8 +938,7 @@
           (and (fx>= n 7) (equal (sub buf 0 7) "DELETE "))
           (and (fx>= n 8) (equal (sub buf 0 8) "OPTIONS ")))))
 
-  ;; Peeks up to 8 bytes within deadline-ns on an overloaded socket; defaults to bodyless ("HEAD") unless
-  ;; a complete non-HEAD method token ("GET ", "POST ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ") is confirmed.
+  ;; Peeks up to 8 bytes within deadline-ns on an overloaded socket; defaults to bodyless ("HEAD") unless a complete non-HEAD method token ("GET ", "POST ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ") is confirmed.
   (def- peek-overload-method-loop! ((fd i64) (buf str) (deadline-ns i64)) -> str !io
     (let ((n (len buf)))
       (cond
@@ -1082,8 +1065,7 @@
         (sup/exit-actor (car ks) 'kill)
         (kill-remaining-conns! (cdr ks)))))
 
-  ;; Blocks until 'acc-stopped has been received (closing any late 'accept sockets and tracking late 'closed/'down),
-  ;; then drains any remaining queued messages so no late accepted fd can ever be orphaned after manager exit.
+  ;; Blocks until 'acc-stopped has been received (closing any late 'accept sockets and tracking late 'closed/'down), then drains any remaining queued messages so no late accepted fd can ever be orphaned after manager exit.
   (def- await-acc-stopped! ((conns (map pid i64)) (acc-done bool) (waiters (list pid)))
     -> (pair (map pid i64) (list pid)) (!io !actors)
     (let ((got (if acc-done (recv-timeout 0) (cons 'ok (recv)))))
@@ -1120,8 +1102,7 @@
         (if (fx>= cfd 0) (net/acr-tcp-close cfd) nil)
         (close-remaining-conns! conns (cdr ks)))))
 
-  ;; Waits briefly for 'down/'closed from killed connection actors, always awaiting 'acc-stopped before
-  ;; explicitly closing any remaining handles and returning the collected stop waiters.
+  ;; Waits briefly for 'down/'closed from killed connection actors, always awaiting 'acc-stopped before explicitly closing any remaining handles and returning the collected stop waiters.
   (def- await-downs-and-drain! ((conns (map pid i64)) (acc-done bool) (waiters (list pid)) (deadline-ns i64))
     -> (list pid) (!io !actors)
     (if (and (fx= (len conns) 0) acc-done)

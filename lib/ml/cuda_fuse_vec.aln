@@ -57,8 +57,7 @@
       ((null (cdr codes)) (and (fx= (car vals) 1) (fx= (fxmod (cadr vals) 4) 0)))
       (t (and (fx= (fxmod (car vals) 4) 0) (strided-aligned-p (cdr codes) (cdr vals))))))
 
-  ;; Access class of one leaf: 'vq (one aligned 4-element vector per quad), 'bc (one value per quad) or
-  ;; 'ln (four independent strided loads).
+  ;; Access class of one leaf: 'vq (one aligned 4-element vector per quad), 'bc (one value per quad) or 'ln (four independent strided loads).
   (def- leaf-class ((m any) (vals (list i64))) -> sym
     (cond
       ((eq (car m) 'contig) 'vq)
@@ -92,9 +91,7 @@
     (let* ((quads (fx/ numel 4)) (per (fx* nq (vec-block))))
       (fx* (fx/ (fx+ quads (fx- per 1)) per) (vec-block))))
 
-  ;; ---------------------------------------------------------------------------
   ;; AST helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; <pfx><n><sfx> symbol.
   (def- kv ((pfx str) (n any) (sfx str)) -> sym
@@ -132,9 +129,7 @@
   (def- store-ty ((dt sym)) -> sym
     (if (bf/bf16-half-dt-p dt) 'u64 dt))
 
-  ;; ---------------------------------------------------------------------------
   ;; Parameters (same order and launch tokens as cuda_fuse_lower's scalar kernel)
-  ;; ---------------------------------------------------------------------------
 
   ;; (l<j> (slice ty global)) leaf params.
   (def- leaf-params ((dts (list sym)) (j i64) (acc (list any))) -> (list any)
@@ -180,9 +175,7 @@
            (dps (dim-params rank (if (fx> kmin 0) kmin 1) ity ops)))
       (const-params consts 0 (val-params modes 0 ity dps))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Per-quad coordinates, leaf loads and members
-  ;; ---------------------------------------------------------------------------
 
   ;; c<k>_<j> = q % d<k>, q' = q / d<k> from dim k down to kmin (c0 = q at dim 0).
   (def- coord-chain ((k i64) (kmin i64) (ity sym) (q sym) (sfx str) (acc (list any))) -> (list any)
@@ -288,8 +281,7 @@
       (let ((sm (car sms)))
         (stored-puts (cdr sms) (fx+ k 1) q (out-puts (kv "out" k "") (ten/tensor-dtype (cdr sm)) (car sm) q acc)))))
 
-  ;; Coordinate and leaf-load bindings of quads [q, q1) (reversed accumulator). Every load of the thread
-  ;; precedes all member arithmetic: activations branch, and loads are never hoisted across a branch.
+  ;; Coordinate and leaf-load bindings of quads [q, q1) (reversed accumulator). Every load of the thread precedes all member arithmetic: activations branch, and loads are never hoisted across a branch.
   (def- load-binds ((g any) (q i64) (q1 i64) (acc (list any))) -> (list any)
     (if (fx>= q q1) acc
       (let* ((rank (at g 0)) (kmin (at g 1)) (ity (at g 2))

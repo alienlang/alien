@@ -16,9 +16,7 @@
   (export crc8 crc8-table crc8-with crc16-table crc16 crc16-update crc16-table16 crc16-update16
           Md5 md5-total md5-new md5-update md5-update-samples md5-update-samples-b md5-final md5 md5-hex hex-of)
 
-  ;; ---------------------------------------------------------------------------
   ;; CRC-8 (frame header), polynomial 0x07
-  ;; ---------------------------------------------------------------------------
 
   ;; CRC-8 of one byte value shifted through the polynomial bit by bit.
   (def- crc8-bits ((c i64) (k i64)) -> i64
@@ -48,9 +46,7 @@
   (def crc8 ((s str) (from i64) (to i64)) -> i64
     (crc8-with (crc8-table) s from to))
 
-  ;; ---------------------------------------------------------------------------
   ;; CRC-16 (frame footer), polynomial 0x8005, slicing-by-8
-  ;; ---------------------------------------------------------------------------
 
   ;; CRC-16 of one byte value placed in the high byte and shifted through the polynomial.
   (def- crc16-bits ((c i64) (k i64)) -> i64
@@ -128,8 +124,7 @@
       (crc16-loop1-i32 tb s (fx+ i 1) n
                        (fxxor (fxand (fxshl c 8) 65535) (i32-vec-ref tb (fxxor (fxshr c 8) (byte s i)))))))
 
-  ;; Slicing-by-16 CRC-16 over two little-endian u64 loads per step: balanced depth-4 fxxor tree off c's critical path
-  ;; (zero bare u64, hoisted table bound check, zero u64->val conversion).
+  ;; Slicing-by-16 CRC-16 over two little-endian u64 loads per step: balanced depth-4 fxxor tree off c's critical path (zero bare u64, hoisted table bound check, zero u64->val conversion).
   (def- crc16-loop16 ((tb i32-vec) (s str) (i i64) (n i64) (c i64)) -> i64
     (if (or (fx> (fx+ i 16) n) (fx< (len tb) 4096))
       (crc16-loop1-i32 tb s i n c)
@@ -162,9 +157,7 @@
       (if (fx< (len tb) 4096) (crc16-loop1-i32 (crc16-table16) s a b (fxand c 65535))
         (crc16-loop16 tb s a b (fxand c 65535)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; MD5 (RFC 1321)
-  ;; ---------------------------------------------------------------------------
 
   ;; Streaming MD5 state: the four chaining words, total bytes absorbed and the pending tail (< 64 bytes).
   (struct Md5 (a i64) (b i64) (c i64) (d i64) (total i64) (tail str))
@@ -192,8 +185,7 @@
           ((fx< i 48) (fxand (fx+ (fx* 3 i) 5) 15))
           (t (fxand (fx* 7 i) 15))))
 
-  ;; Round function source form for step i over unboxed u64 symbols b, c, d.
-  ;; Round 2 uses (b & d) | (c & ~d) so c & ~d resolves off the critical path of b.
+  ;; Round function source form for step i over unboxed u64 symbols b, c, d. Round 2 uses (b & d) | (c & ~d) so c & ~d resolves off the critical path of b.
   (def- md5-f ((i i64) (b sym) (c sym) (d sym)) -> any
     (cond ((fx< i 16) (list 'u64-xor d (list 'u64-and b (list 'u64-xor c d))))
           ((fx< i 32) (list 'u64-or (list 'u64-and b d) (list 'u64-and c (list 'u64-not d))))
@@ -286,8 +278,7 @@
          (let* ((whole (fxand n -64)) (st (md5-blocks m s 0 whole)))
            (make-md5 (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4) total (sub s whole n)))))))
 
-  ;; Absorbs whole blocks of 16-bit (nb = 2) samples from a borrowed vector v[from .. to) when the context has no
-  ;; pending tail; other widths return (cons m from) so callers pack via md5-chunks -> md5-run (keeps Wasm32 compact).
+  ;; Absorbs whole blocks of 16-bit (nb = 2) samples from a borrowed vector v[from .. to) when the context has no pending tail; other widths return (cons m from) so callers pack via md5-chunks -> md5-run (keeps Wasm32 compact).
   (def md5-update-samples-b ((m Md5) (v &i64-vec) (from i64) (to i64) (nb i64)) -> (pair Md5 i64)
     (if (or (fx> (len (md5-tail m)) 0) (not (fx= nb 2))
             (fx< from 0) (fx< to 0) (fx>= from to) (fx> to (len v)))
@@ -298,8 +289,7 @@
                         (fx+ (md5-total m) (fxshl (fx- stop from) 1)) "")
               stop))))
 
-  ;; Absorbs whole blocks of samples v[from .. to) of nb (1, 2 or 4) bytes each straight from the vector when the
-  ;; context has no pending tail; returns the context and the first sample not absorbed (callers pack the rest).
+  ;; Absorbs whole blocks of samples v[from .. to) of nb (1, 2 or 4) bytes each straight from the vector when the context has no pending tail; returns the context and the first sample not absorbed (callers pack the rest).
   (def md5-update-samples ((m Md5) (v i64-vec) (from i64) (to i64) (nb i64)) -> (pair Md5 i64)
     (md5-update-samples-b m v from to nb))
 

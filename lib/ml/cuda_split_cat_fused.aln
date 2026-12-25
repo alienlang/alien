@@ -22,8 +22,7 @@
           fused-cat-table-u64-ast fused-cat-table-ast
           split-cat-u64-grid split-cat-elem-grid split-cat-half-grid split-cat-half-words
           split-cat-build-table-meta split-ref cat-ref)
-  ;; Dtype validation and alignment predicates
-  ;; True iff dt is one of the supported floating-point dtypes (f32, bf16, f16).
+  ;; Dtype validation and alignment predicates True iff dt is one of the supported floating-point dtypes (f32, bf16, f16).
   (def split-cat-dt-p ((dt any)) -> bool
     (and (symbolp dt) (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16))))
   ;; Fail-closed dtype guard invoked by every kernel builder.
@@ -52,8 +51,7 @@
   (def split-cat-kernel-verified ((ast any)) -> (pair sym any)
     (let ((pr (fe/parse-kernel ast)))
       (if (eq (car pr) 'err) pr (gv/verify-kernel (cdr pr)))))
-  ;; AST construction helpers
-  ;; Validates chunk count k in [1, 16].
+  ;; AST construction helpers Validates chunk count k in [1, 16].
   (def- assert-k! ((k i64) (who str)) -> i64
     (if (and (fx>= k 1) (fx<= k 16))
       k
@@ -83,8 +81,7 @@
   (def- store-half16-tail ((buf sym) (widx any) (lo16 any)) -> any
     `(let ((old u32 (at ,buf ,widx)))
        (put! ,buf ,widx (bit-or (bit-and old (shl (cast u32 65535) (cast u32 16))) ,lo16))))
-  ;; Dispatch chains for fixed-K split and cat
-  ;; Emits nested if chain storing val into chunk j's slice at row * d_j + (col - off_j).
+  ;; Dispatch chains for fixed-K split and cat Emits nested if chain storing val into chunk j's slice at row * d_j + (col - off_j).
   (def- split-store-chain ((i i64) (k i64) (col sym) (val sym)) -> any
     (let ((st `(put! ,(_cu/nm "out" i) (+ (* row ,(_cu/nm "d" i)) (- ,col ,(_cu/nm "off" i))) ,val)))
       (if (fx= i (fx- k 1))
@@ -124,8 +121,7 @@
       (if (fx= i (fx- k 1))
         st
         `(if (= _ci ,i) ,st ,(split-half-store-chain (fx+ i 1) k full-p)))))
-  ;; Fixed-K Fused split_with_sizes kernels (k = 2, 4, 8, or any 1..16)
-  ;; Returns the capacity expression (in elements when sh=0, or u64 words when sh>0) of slice sym.
+  ;; Fixed-K Fused split_with_sizes kernels (k = 2, 4, 8, or any 1..16) Returns the capacity expression (in elements when sh=0, or u64 words when sh>0) of slice sym.
   (def- buf-cap-expr ((s sym) (sh i64)) -> any
     (if (fx= sh 0) `(len ,s) `(shr (len ,s) ,sh)))
   ;; Builds flat branch-free statements checking per-chunk bounds (0 <= d_i <= tot, rows * d_i <= cap_i) and accumulating dsum.
@@ -271,8 +267,7 @@
   (def fused-split-4-ast ((dt sym) (aligned-p bool)) -> any (if aligned-p (fused-split-u64-ast dt 4) (fused-split-ast dt 4)))
   ;; 8-way fused split kernel builder (aligned dual-u64 or general arbitrary-width).
   (def fused-split-8-ast ((dt sym) (aligned-p bool)) -> any (if aligned-p (fused-split-u64-ast dt 8) (fused-split-ast dt 8)))
-  ;; General table-driven fused-split-k (arbitrary K via device sizes/offsets)
-  ;; Binary search over sorted prefix offsets src_offs[0..num_k-1] returning the owning chunk index.
+  ;; General table-driven fused-split-k (arbitrary K via device sizes/offsets) Binary search over sorted prefix offsets src_offs[0..num_k-1] returning the owning chunk index.
   (def- bsearch-chunk-stmt ((offs-sym sym) (col-sym sym) (out-var sym)) -> any
     `(let ((lo i64 0) (hi i64 (- num_k 1)))
        (while (< lo hi)
@@ -408,8 +403,7 @@
   (def fused-split-table-ast ((dt sym)) -> any
     (let* ((d (assert-dt! dt "fused-split-table-ast")) (kname (sym (cat "alien_fused_split_table_" (str d)))))
       (if (eq d 'f32) (make-sc-table-f32-ast t kname) (make-sc-table-half-ast t kname))))
-  ;; Fixed-K Fused chunk_cat kernels (k = 2, 4, 8, or any 1..16)
-  ;; Coalesced dual-u64 fused chunk_cat kernel for aligned f32 (d_i % 2 == 0) or bf16/f16 (d_i % 4 == 0).
+  ;; Fixed-K Fused chunk_cat kernels (k = 2, 4, 8, or any 1..16) Coalesced dual-u64 fused chunk_cat kernel for aligned f32 (d_i % 2 == 0) or bf16/f16 (d_i % 4 == 0).
   (def fused-cat-u64-ast ((dt sym) (k i64)) -> any
     (make-sc-u64-ast nil nil dt k "fused-cat-u64-ast"))
   ;; Coalesced dual-u64 column-offset fused chunk_cat writing out[row * full_w + col_off_w + c].
@@ -503,15 +497,13 @@
   (def fused-cat-4-ast ((dt sym) (aligned-p bool)) -> any (if aligned-p (fused-cat-u64-ast dt 4) (fused-cat-ast dt 4)))
   ;; 8-way fused chunk_cat kernel builder (aligned dual-u64 or general arbitrary-width).
   (def fused-cat-8-ast ((dt sym) (aligned-p bool)) -> any (if aligned-p (fused-cat-u64-ast dt 8) (fused-cat-ast dt 8)))
-  ;; General table-driven fused-cat-k (arbitrary K via device sizes/offsets)
-  ;; Table-driven dual-u64 fused chunk_cat for arbitrary K from a packed input buffer (dims in u64 words).
+  ;; General table-driven fused-cat-k (arbitrary K via device sizes/offsets) Table-driven dual-u64 fused chunk_cat for arbitrary K from a packed input buffer (dims in u64 words).
   (def fused-cat-table-u64-ast ((dt sym)) -> any (make-sc-table-u64-ast nil dt "fused-cat-table-u64-ast"))
   ;; Table-driven general fused chunk_cat for arbitrary K (f32 or odd-width bf16/f16 from packed input buffer).
   (def fused-cat-table-ast ((dt sym)) -> any
     (let* ((d (assert-dt! dt "fused-cat-table-ast")) (kname (sym (cat "alien_fused_cat_table_" (str d)))))
       (if (eq d 'f32) (make-sc-table-f32-ast nil kname) (make-sc-table-half-ast nil kname))))
-  ;; Launch grid helpers and pure FP64 references
-  ;; Grid dimensions (gx gy 1) for dual-u64 split/cat over rows x total_w u64 words.
+  ;; Launch grid helpers and pure FP64 references Grid dimensions (gx gy 1) for dual-u64 split/cat over rows x total_w u64 words.
   (def split-cat-u64-grid ((rows i64) (total-w i64)) -> (list i64)
     (let ((gx (fx/ (fx+ total-w 511) 512)) (gy (if (fx> rows 65535) 65535 rows)))
       (list (if (fx< gx 1) 1 gx) (if (fx< gy 1) 1 gy) 1)))

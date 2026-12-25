@@ -110,8 +110,7 @@
                  (ir/XSelect (ir/TMask) (ir/XVar "cap_m") (ir/XVar "far_act")
                              (ir/XICmp (ir/IEqI) i32 (fc/ki32 0) (fc/ki32 1)))))))
 
-  ;; Emit WebRTC AEC3 / SpeexDSP divergence guards (`shad_div`, `main_div`) gated by `cap_m`,
-  ;; with pause-safe energy floors and a bounded leaky counter (`aec_meta[5]`, `0..4`).
+  ;; Emit WebRTC AEC3 / SpeexDSP divergence guards (`shad_div`, `main_div`) gated by `cap_m`, with pause-safe energy floors and a bounded leaky counter (`aec_meta[5]`, `0..4`).
   (def- emit-aec-div-guard ((fused bool)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (mfalse (ir/XICmp (ir/IEqI) i32 (fc/ki32 0) (fc/ki32 1)))
@@ -195,8 +194,7 @@
                              (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (fc/ki32 24) (ir/XVar "dt_raw_c"))
                                          (fc/ki32 24) (ir/XVar "dt_raw_c"))))
         (ir/SLet "stall_p" (ir/TMask) (ir/XICmp (ir/ILeS) i32 (fc/ki32 24) (ir/XVar "dt_c0")))
-        ;; Main filter is misaligned when `sm_dot` strongly disagrees with `sm_yh`
-        ;; (`< 0.65 * sm_yh` or `> 1.35 * sm_yh`, or cold start `sm_yh < 1e-4`).
+        ;; Main filter is misaligned when `sm_dot` strongly disagrees with `sm_yh` (`< 0.65 * sm_yh` or `> 1.35 * sm_yh`, or cold start `sm_yh < 1e-4`).
         (ir/SLet "m_mis_lo" (ir/TMask)
                  (ir/XFCmp (ir/FLt) f32 (ir/XVar "sm_dot") (ir/XFBin (ir/FMul) f32 (fc/kf32 0.65) (ir/XVar "sm_yh"))))
         (ir/SLet "m_mis_hi" (ir/TMask)
@@ -207,8 +205,7 @@
                              (ir/XSelect (ir/TMask) (ir/XVar "m_mis_lo")
                                          (ir/XICmp (ir/IEqI) i32 (fc/ki32 1) (fc/ki32 1))
                                          (ir/XVar "m_mis_hi"))))
-        ;; Shadow-to-main transfer: shadow must NOT be diverged, must cancel echo strictly below BOTH main (0.45x)
-        ;; and mic (0.35x) AND either `m_misalign`, `s_deep` (> 11 dB absolute cancellation), OR `stall_p`.
+        ;; Shadow-to-main transfer: shadow must NOT be diverged, must cancel echo strictly below BOTH main (0.45x) and mic (0.35x) AND either `m_misalign`, `s_deep` (> 11 dB absolute cancellation), OR `stall_p`.
         (ir/SLet "s_lt_m" (ir/TMask)
                  (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sm_es") (fc/kf32 1.0e-7))
                            (ir/XFBin (ir/FMul) f32 (fc/kf32 0.45) (ir/XVar "sm_em"))))
@@ -278,13 +275,11 @@
         (ir/SStore f32 "aec_sm" (ir/IConst 4)
                    (fc/safe-t f32 (ir/XSelect f32 (ir/XVar "main_reset") (fc/kf32 0.0) (ir/XVar "sm_dot"))))))))
 
-  ;; Emit Benesty NCC + trough double-talk detector, bounded `dt_cnt`/`div_cnt` matching `AdspWave345.lean`,
-  ;; and mutually-exclusive main/shadow step sizes (`mu_m` when `!dt_raw`, `mu_s` only when `dt_raw`).
+  ;; Emit Benesty NCC + trough double-talk detector, bounded `dt_cnt`/`div_cnt` matching `AdspWave345.lean`, and mutually-exclusive main/shadow step sizes (`mu_m` when `!dt_raw`, `mu_s` only when `dt_raw`).
   (def- emit-aec-dtd () -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
-        ;; Benesty NCC (`rho^2 < 0.72`) + syllabic-trough (`e_mic > 3 * e_yh` once converged) DTD:
-        ;; freezes main filter `W_m` and bypasses RES whenever near-end speech or a sudden echo shift appears.
+        ;; Benesty NCC (`rho^2 < 0.72`) + syllabic-trough (`e_mic > 3 * e_yh` once converged) DTD: freezes main filter `W_m` and bypasses RES whenever near-end speech or a sudden echo shift appears.
         (ir/SLet "e_ref" f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar "e_far") (ir/XFBin (ir/FMul) f32 (fc/kf32 0.0003) (ir/XVar "e_fdl"))))
         (ir/SLet "act_p" (ir/TMask)
                  (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (fc/kf32 1.0e-6) (ir/XVar "e_yh"))
@@ -296,8 +291,7 @@
                  (ir/XSelect (ir/TMask) (ir/XVar "act_p")
                              (ir/XFCmp (ir/FLt) f32 (ir/XVar "rho_n") (ir/XFBin (ir/FMul) f32 (fc/kf32 0.72) (ir/XVar "rho_d")))
                              (ir/XICmp (ir/IEqI) i32 (fc/ki32 0) (fc/ki32 1))))
-        ;; Freeze main once adapted (`sm_yh0 > 1e-5` or `sm_em0 < 0.25 * sm_mic0`) whenever mic jumps above
-        ;; `3 * e_yh` (sustained & syllabic-trough double-talk; shadow handles echo-path shifts via `copy_s2m`).
+        ;; Freeze main once adapted (`sm_yh0 > 1e-5` or `sm_em0 < 0.25 * sm_mic0`) whenever mic jumps above `3 * e_yh` (sustained & syllabic-trough double-talk; shadow handles echo-path shifts via `copy_s2m`).
         (ir/SLet "adapted_p" (ir/TMask)
                  (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (fc/kf32 1.0e-5) (ir/XVar "sm_yh0"))
                              (ir/XICmp (ir/IEqI) i32 (fc/ki32 1) (fc/ki32 1))
@@ -374,8 +368,7 @@
       (append
         (list
           (ir/SLet "vmu" v4 (ir/XSplat v4 (ir/XVar mu-var)))
-          ;; Spectral-floor regularization (`beta * mean_px`, `beta = 0.01`, `K = 129`): prevents
-          ;; unregularized step amplification in quiet high-frequency bins of bandlimited speech.
+          ;; Spectral-floor regularization (`beta * mean_px`, `beta = 0.01`, `K = 129`): prevents unregularized step amplification in quiet high-frequency bins of bandlimited speech.
           (ir/SLet "vreg" v4 (ir/XSplat v4 (ir/XFBin (ir/FMul) f32 (fc/kf32 0.00007751938) (ir/XVar "e_fdl"))))
           (ir/SFor "j" 33
             (list
@@ -448,8 +441,7 @@
             (ir/SStore i32 "aec_meta" (ir/IConst 3)
                        (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "prot") (fc/ki32 10)) (ir/XVar "p1") (fc/ki32 0))))
           nil)
-        ;; 0. Copy untouched raw mic spectrum `aec_dr`/`aec_dm` into `aec_er`/`aec_em` before step 1
-        ;;    whenever `main_reset` triggers, so fallback output is immune to `emit-bank-update` scratch writes.
+        ;; 0. Copy untouched raw mic spectrum `aec_dr`/`aec_dm` into `aec_er`/`aec_em` before step 1 whenever `main_reset` triggers, so fallback output is immune to `emit-bank-update` scratch writes.
         (ir/SIf (ir/XVar "main_reset")
           (list
             (ir/SFor "j" 33
@@ -539,8 +531,7 @@
               nil))
           nil))))
 
-  ;; Build certified W9 Acoustic Echo Canceller Program (`sr` in `{16000, 32000, 48000}`, `B = 128`, `latency = 128`,
-  ;; 3 in `[capture, far_end, capture_validity]` -> 2 out `[speaker, send]`).
+  ;; Build certified W9 Acoustic Echo Canceller Program (`sr` in `{16000, 32000, 48000}`, `B = 128`, `latency = 128`, 3 in `[capture, far_end, capture_validity]` -> 2 out `[speaker, send]`).
   (def w9-aec-program ((sr i64) (fused bool)) -> sc/Program
     (let* ((_ (if (or (fx= sr 16000) (fx= sr 32000) (fx= sr 48000)) t
                 (error (cat "audio_rt.nodes_aec: unsupported AEC sample rate " (str sr)))))

@@ -72,9 +72,7 @@
            (tu (ceil-div (split-units rows cols dt) (if (fx< splits 1) 1 splits))))
       (if (fx< tu 1) 1 tu)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level GPU IR AST helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Extracts low (j=0) or high (j=1) u32 sub-word from a u64 word.
   (def- sub32 ((w any) (j i64)) -> any
@@ -227,9 +225,7 @@
       '((put! pdg (+ pb fc) (shared-at sdg (cast i32 fc)))
         (put! pdb (+ pb fc) (shared-at sdb (cast i32 fc))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared Register-Cached 4-Lane LN Stage Helpers (FP32 & 16-bit u64)
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds one FP32 4-lane register-cached LN stage wrapping continuation body.
   (def- f32-reg-stage ((xbuf sym) (dy-binds (list any)) (g-expr (fn (i64) any))
@@ -282,9 +278,7 @@
   (def- u64-flush4 ((buf sym) (vs (list sym))) -> (list any)
     (stmts4 (lambda ((i i64)) `(put! ,buf ,(off1 'po i) ,(nth i vs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Single-stage LayerNorm + Residual Backward v2 (Stage 1: 0 atomics)
-  ;; ---------------------------------------------------------------------------
 
   ;; FP32 Stage 1 fast path for cols <= 1024: 8-warp register-cached (1 HBM pass, 64B smem).
   (def- ln-s1-f32-reg-ast () -> any
@@ -491,9 +485,7 @@
                  (let ((po i64 (+ (* s width) (shl tid 2))))
                    ,@(u64-flush4 'pdg dgs) ,@(u64-flush4 'pdb dbs)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared Odd-Width 16-bit u32 Stage 1 Kernel (Single-Stage & Chained)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits odd-width 16-bit LN stats into mutable locals for single-stage (chained=nil) or Stage 1 (chained=t).
   (def- odd-ln-stats ((chained bool) (dt sym)) -> (list any)
@@ -656,9 +648,7 @@
         ((fx= (fxand cols 1) 0) '(256 1 1))
         (t '(32 1 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared Stage 2 Deterministic Reduction (Single-Stage & Chained)
-  ;; ---------------------------------------------------------------------------
 
   ;; Tail-recursive accumulator helper for map-list.
   (def- map-list-acc ((f (fn (any) any)) (xs (list any)) (acc (list any))) -> (list any)
@@ -746,9 +736,7 @@
   (def ln-res-bwd-split-s2-block () -> (list i64)
     '(128 1 1))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Chained 2-Stage LayerNorm + Residual Backward v2 (Stage 1 + Stage 2)
-  ;; ---------------------------------------------------------------------------
 
   ;; FP32 Chained LN Stage 1 fast path (cols <= 1024): register-resident d_mid, 64B smem, 0 atomics.
   (def- cln-s1-f32-reg-ast () -> any

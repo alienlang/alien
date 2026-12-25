@@ -42,9 +42,7 @@
   ;; Unreflected MSB-first Ogg CRC-32 polynomial `0x04C11DB7`.
   (def- OGG-CRC-POLY () -> i64 79764919)
 
-  ;; ===========================================================================
   ;; Exact Unreflected MSB-First Ogg CRC-32 (`poly = 0x04C11DB7`, init 0, xorout 0)
-  ;; ===========================================================================
 
   ;; Shift one byte through 8 bits of MSB-first CRC-32 polynomial `0x04C11DB7`.
   (def- crc32-bits ((c i64) (k i64)) -> i64
@@ -96,9 +94,7 @@
                (c2 (crc32-zeros tb 4 c1)))
           (crc32-loop tb s (fx+ base 26) (fx+ base page-len) c2)))))
 
-  ;; ===========================================================================
   ;; RFC 7845 Data Structures & Header Parsers
-  ;; ===========================================================================
 
   ;; Parsed RFC 7845 section 5.1 `OpusHead` header (mapping family 0).
   (struct OpusHead
@@ -185,9 +181,7 @@
                    ((res/Err e) (res/Err e))
                    ((res/Ok cmts) (res/Ok (make-opustags vendor cmts))))))))))))
 
-  ;; ===========================================================================
   ;; Bounded Streaming Demuxer State Machine
-  ;; ===========================================================================
 
   ;; Demuxer stage: `0` = expecting OpusHead BOS, `1` = expecting OpusTags, `2` = audio pages, `3` = saw EOS.
   (struct DemuxSt
@@ -224,8 +218,7 @@
           ((fx= stage 1) (OGG-MAX-TAGS-BYTES))
           (t (OGG-MAX-AUDIO-PACKET-BYTES))))
 
-  ;; Reassemble segments on one page enforcing pre-append packet ceilings; returns
-  ;; `(res/Ok (cons completed-pkts (cons new-pending-chunks new-pending-bytes)))`.
+  ;; Reassemble segments on one page enforcing pre-append packet ceilings; returns `(res/Ok (cons completed-pkts (cons new-pending-chunks new-pending-bytes)))`.
   (def- walk-page-segs ((raw str) (seg-off i64) (n-segs i64) (idx i64) (body-pos i64) (cap i64)
                         (pend (list str)) (pbytes i64) (done-rev (list str)))
     -> (res/Result (pair (list str) (pair (list str) i64)) str)
@@ -385,8 +378,7 @@
                                               eos-gran
                                               (demuxst-total-packets st)))))))))))
 
-  ;; Compute checked `[start-frame, end-frame)` trim bounds for decoded 48 kHz frames given `pre-skip`
-  ;; and `eos-granule` (`-1` if no EOS trimming), enforcing `AUDIO-RT-MAX-FRAMES`.
+  ;; Compute checked `[start-frame, end-frame)` trim bounds for decoded 48 kHz frames given `pre-skip` and `eos-granule` (`-1` if no EOS trimming), enforcing `AUDIO-RT-MAX-FRAMES`.
   (def ogg-trim-bounds ((total-decoded i64) (pre-skip i64) (eos-granule i64)) -> (res/Result (pair i64 i64) str)
     (cond
       ((or (fx< total-decoded 0) (fx> total-decoded (AUDIO-RT-MAX-FRAMES)))
@@ -397,9 +389,7 @@
               (start (if (fx> pre-skip end0) end0 pre-skip)))
          (res/Ok (cons start end0))))))
 
-  ;; ===========================================================================
   ;; RFC 7845 Ogg Opus Muxer
-  ;; ===========================================================================
 
   ;; Build a canonical 19-byte RFC 7845 `OpusHead` packet (version 1, family 0).
   (def ogg-build-opus-head ((channels i64) (pre-skip i64) (input-rate i64) (output-gain i64)) -> (res/Result str str)
@@ -504,8 +494,7 @@
                   (mux-audio-pages tb serial (fx+ seq 1) pg-g end-gran (cdr pkts)
                                    (strbuf-push-str! sb pg)))))))))))
 
-  ;; Mux Opus audio packets into a canonical RFC 7845 single-stream family-0 Ogg Opus byte stream.
-  ;; `total-pcm-frames` (`< 0` to disable EOS end-trimming) sets the exact final EOS granule `pre-skip + total-pcm-frames`.
+  ;; Mux Opus audio packets into a canonical RFC 7845 single-stream family-0 Ogg Opus byte stream. `total-pcm-frames` (`< 0` to disable EOS end-trimming) sets the exact final EOS granule `pre-skip + total-pcm-frames`.
   (def ogg-mux-opus ((channels i64) (pre-skip i64) (input-rate i64) (output-gain i64)
                      (serial i64) (vendor str) (packets (list str)) (total-pcm-frames i64))
     -> (res/Result str str)

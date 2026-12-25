@@ -30,9 +30,7 @@
           step-bar-cohort merge-bar-cohorts bar-cohorts-eq-p check-bar-cohorts-exit
           kernel-in-place-safe-p)
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level pure list, map, set, age-map, and TMA barrier-list helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff x is a proper nil-terminated list.
   (def plist-p ((x any)) -> bool
@@ -243,12 +241,9 @@
                    (t (map-del-if m k)))))
         (restore-var-map (cdr ks) m1 base-m mod-m is-decl))))
 
-  ;; ---------------------------------------------------------------------------
   ;; SMEM generic->async proxy state machine & join helpers
-  ;; ---------------------------------------------------------------------------
 
-  ;; Steps the 5-state SMEM generic->async proxy machine (0=clean, 1=dirty, 2=fenced, 3=released,
-  ;; 4=dirtyReleased; op: 0=storeShared, 1=proxyFence, 2=releaseSync, 3=asyncRead -- 1-to-1 with Lean).
+  ;; Steps the 5-state SMEM generic->async proxy machine (0=clean, 1=dirty, 2=fenced, 3=released, 4=dirtyReleased; op: 0=storeShared, 1=proxyFence, 2=releaseSync, 3=asyncRead -- 1-to-1 with Lean).
   (def smem-proxy-step ((st i64) (op i64)) -> i64
     (cond
       ((fx= op 0) 1)
@@ -298,9 +293,7 @@
   (def any-proxy-unreleased-p ((pm any)) -> bool
     (if (fx= (len pm) 0) nil (any-proxy-unreleased-go (map-keys pm) pm)))
 
-  ;; ---------------------------------------------------------------------------
   ;; MbarInfo struct, lifecycle checks, 8-byte overlap protection, & exact joins
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-mbarrier lifecycle state keyed by "smem:byte_off" during sm_90a kernel verification.
   (struct MbarInfo
@@ -506,9 +499,7 @@
       ((and (fx= (len ma) 0) (fx= (len mb) 0)) ma)
       (t (merge-mbars-both-go (map-keys (set-union ma mb)) ma mb mbase cu (map)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Physical warpgroup setmaxnreg ledger & claim joins (keys "0".."7")
-  ;; ---------------------------------------------------------------------------
 
   ;; Updates setreg-claims for each physical warpgroup wg in [wg-cur .. wg-hi), failing closed on conflict.
   (def apply-wg-setreg-claims ((wg-cur i64) (wg-hi i64) (dir sym) (rc i64) (cm any)) -> (pair sym any)
@@ -645,9 +636,7 @@
              (hi (if (fx> (nth 3 sm) 0) (nth 3 sm) 256)))
         (find-feasible-claims-r lo hi ntid mc cs sm))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Named barrier.cta cohort tracking (bid -> (list bthr pending bad gen seen-mask))
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes the 32-bit warp bitmask for physical warps in [lo/32 .. hi/32).
   (def- bar-warp-mask ((lo i64) (hi i64)) -> i64
@@ -780,9 +769,7 @@
   (def check-bar-cohorts-exit ((bc any)) -> any
     (if (fx= (len bc) 0) nil (check-bar-cohorts-exit-go (map-keys bc) bc)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Single-pass O(|body| + |params|) in-place kernel safety verifier
-  ;; ---------------------------------------------------------------------------
 
   ;; Collects global slice names read within expression list es into read-set map acc.
   (def- collect-read-exprs ((es (list any)) (acc any)) -> any

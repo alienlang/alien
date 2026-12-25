@@ -47,9 +47,7 @@
   (type U64 (pair i64 i64))
   (type U64Pair (pair U64 U64))
 
-  ;; ---------------------------------------------------------------------------
   ;; IEEE 754 f64 constants, predicates, and rounding operations
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns positive infinity (+inf) as f64.
   (def f64-inf () -> f64
@@ -83,8 +81,7 @@
   (def f64-neg-zero-p ((x f64)) -> bool
     (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
 
-  ;; Returns 1 if x is negative (including -0.0 and -inf), else 0 (including NaN).
-  ;; Branchless cmov on all non-zero values (including NaN and inf).
+  ;; Returns 1 if x is negative (including -0.0 and -inf), else 0 (including NaN). Branchless cmov on all non-zero values (including NaN and inf).
   (def f64-signbit ((x f64)) -> i64
     (cond
       ((f64= x 0.0) (if (f64< (f64/ 1.0 x) 0.0) 1 0))
@@ -95,8 +92,7 @@
   (def f64-neg ((x f64)) -> f64
     (f64* -1.0 x))
 
-  ;; Returns absolute value of x, mapping -0.0 to +0.0 and preserving exact NaN bits.
-  ;; Uses branchless maxsd(x+0.0, 0.0-x) for all non-NaN values (zero sign mispredictions).
+  ;; Returns absolute value of x, mapping -0.0 to +0.0 and preserving exact NaN bits. Uses branchless maxsd(x+0.0, 0.0-x) for all non-NaN values (zero sign mispredictions).
   (def f64-abs ((x f64)) -> f64
     (if (f64= x x)
       (let ((nx (f64- 0.0 x))
@@ -134,8 +130,7 @@
        (f64* -1.0 mag))
       (t mag)))
 
-  ;; Returns minimum of a and b, propagating NaN (a before b) and ordering -0.0 < +0.0.
-  ;; Uses branchless minsd whenever a != 0.0 and neither operand is NaN.
+  ;; Returns minimum of a and b, propagating NaN (a before b) and ordering -0.0 < +0.0. Uses branchless minsd whenever a != 0.0 and neither operand is NaN.
   (def f64-min-nan ((a f64) (b f64)) -> f64
     (cond
       ((and (f64= a a) (f64= b b))
@@ -154,8 +149,7 @@
       ((f64= a a) b)
       (t a)))
 
-  ;; Returns maximum of a and b, propagating NaN (a before b) and ordering -0.0 < +0.0.
-  ;; Uses branchless maxsd whenever a != 0.0 and neither operand is NaN.
+  ;; Returns maximum of a and b, propagating NaN (a before b) and ordering -0.0 < +0.0. Uses branchless maxsd whenever a != 0.0 and neither operand is NaN.
   (def f64-max-nan ((a f64) (b f64)) -> f64
     (cond
       ((and (f64= a a) (f64= b b))
@@ -190,9 +184,7 @@
   (def f32-round ((x f64)) -> f64
     (f32-bits->f64 (f64->f32-bits x)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Unsigned 32-bit integer arithmetic (values in [0, 4294967295])
-  ;; ---------------------------------------------------------------------------
 
   ;; Masks any 61-bit fixnum to an unsigned 32-bit integer in [0, 4294967295].
   (def u32-mask ((x i64)) -> i64
@@ -279,9 +271,7 @@
   (def u32-le ((a i64) (b i64)) -> bool
     (fx<= (u32-mask a) (u32-mask b)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Signed 32-bit integer arithmetic (values in [-2147483648, 2147483647])
-  ;; ---------------------------------------------------------------------------
 
   ;; Reinterprets an unsigned 32-bit value as a signed 32-bit fixnum.
   (def u32-to-i32 ((x i64)) -> i64
@@ -349,9 +339,7 @@
   (def i32-sar ((a i64) (n i64)) -> i64
     (fxshr (u32-to-i32 a) (fxand n 31)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact 64-bit unsigned and signed integer arithmetic via (lo32 . hi32) pairs
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs a normalized 64-bit (lo32 . hi32) limb pair.
   (def u64-make ((lo i64) (hi i64)) -> U64
@@ -540,8 +528,7 @@
       n
       (bitlen-loop (fxshr x 1) (fx+ n 1))))
 
-  ;; Converts an unsigned 64-bit limb pair to the nearest binary32 (ties to even) with one rounding,
-  ;; like PTX cvt.rn.f32.u64 and C (float); a direct f64 detour would double-round above 2^53.
+  ;; Converts an unsigned 64-bit limb pair to the nearest binary32 (ties to even) with one rounding, like PTX cvt.rn.f32.u64 and C (float); a direct f64 detour would double-round above 2^53.
   (def u64-to-f32 ((x U64)) -> f64
     (let ((lo (car x))
           (hi (cdr x)))
@@ -554,16 +541,13 @@
                (lo2 (fxor (fxand lo (fxxor m 4294967295)) sticky)))
           (f32-round (f64+ (f64* (f64 hi) 4294967296.0) (f64 lo2)))))))
 
-  ;; Converts a signed 64-bit limb pair to the nearest binary32 (ties to even) with one rounding,
-  ;; like PTX cvt.rn.f32.s64 and C (float).
+  ;; Converts a signed 64-bit limb pair to the nearest binary32 (ties to even) with one rounding, like PTX cvt.rn.f32.s64 and C (float).
   (def i64-to-f32 ((x U64)) -> f64
     (if (fx>= (cdr x) 2147483648)
       (f64-neg (u64-to-f32 (u64-neg x)))
       (u64-to-f32 x)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 120-bit deterministic hash (two non-negative 60-bit fixnum limbs)
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes the low 60 bits of the product. fx* already wraps modulo 2^61.
   (def- mul60 ((x i64) (c i64)) -> i64

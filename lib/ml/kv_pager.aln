@@ -100,9 +100,7 @@
     (pending-writes (map i64 i64))
     (hash-override-key (? str)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Generic list, arithmetic, and hash helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Compute ceil(n / d) without adding d to n near the fixnum limit.
   (def- ceil-div ((n i64) (d i64)) -> i64
@@ -251,9 +249,7 @@
       ((or (null stored) (not (fx= (car stored) (car incoming)))) nil)
       (t (same-segment-p (cdr stored) (cdr incoming) (fx- n 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Refcount, Radix bucket, and leaf-only LRU eviction helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Increment sequence ownership with a single lookup and no counter wrap.
   (def- seq-ref-inc ((refs (map i64 i64)) (phys i64)) -> (map i64 i64)
@@ -449,8 +445,7 @@
           (pager-state-with st ((free-list fl1) (seq-refs refs) (radix-ref rref1)
                                 (radix-nodes rnodes1) (radix-by-id rby2)))))
 
-  ;; Drains the LRU frontier in O(K log L) via packed binary min-heap, pushing any newly uncovered evictable parent.
-  ;; Since each pop pushes at most one parent, heap size never exceeds initial L.
+  ;; Drains the LRU frontier in O(K log L) via packed binary min-heap, pushing any newly uncovered evictable parent. Since each pop pushes at most one parent, heap size never exceeds initial L.
   (def- evict-leaves-heap ((st KvPagerState) (shortfall i64) (pinned (map i64 bool))
                            (h !i64-vec) (sz i64)) -> (? KvPagerState)
     (if (fx<= sz 0)
@@ -543,9 +538,7 @@
                                   (radixentry-exact-tokens ent))))
         (rebuild-radix-nodes-loop (cdr eids) rby override (radix-bucket-add acc hkey eid)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Public PagedKV lifecycle and prefix-cache API
-  ;; ---------------------------------------------------------------------------
 
   ;; Initialize a fresh PagedKV manager with num-blocks free physical blocks of block-size tokens.
   (def pager-init ((num-blocks i64) (block-size i64) (max-blocks-per-seq i64)) -> KvPagerState
@@ -1181,9 +1174,7 @@
         -1
         (seqkventry-written-len seq))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Runtime invariant checker (verifies all 7 structural and conservation invariants)
-  ;; ---------------------------------------------------------------------------
 
   ;; Verify free-list entries are distinct, in [0, num-blocks), and have zero seq-refs and no radix-ref.
   (def- check-free-list-loop ((fl (list i64)) (num-blocks i64)

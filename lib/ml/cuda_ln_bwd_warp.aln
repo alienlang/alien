@@ -44,8 +44,7 @@
   (def ln-bwd-pk-ok-p ((dt sym) (cols i64)) -> bool
     (and (or (eq dt 'bf16) (eq dt 'f16)) (fx>= cols 128) (fx<= cols 512) (fx= (fxmod cols 128) 0)))
 
-  ;; Persistent split-row CTA count S in [1, 1024] with every CTA owning >= 1 row.
-  ;; Uses 432 CTAs (4/SM) for large rows and cols <= 384, 216 CTAs (2/SM) for cols = 512 or smaller rows.
+  ;; Persistent split-row CTA count S in [1, 1024] with every CTA owning >= 1 row. Uses 432 CTAs (4/SM) for large rows and cols <= 384, 216 CTAs (2/SM) for cols = 512 or smaller rows.
   (def ln-bwd-pk-splits ((rows i64) (cols i64)) -> i64
     (let* ((target (if (and (fx<= cols 384) (fx>= rows 32768)) 432 216))
            (cap (ceil-div rows 8))
@@ -81,9 +80,7 @@
   ;; Stage 2 PTX module text (reuses deterministic alien_pk_dwdb_s2).
   (def ln-bwd-pk-s2-module () -> str (v8/pk-sr-s2-module 'dwdb))
 
-  ;; ---------------------------------------------------------------------------
   ;; Stage 1 PTX code generation
-  ;; ---------------------------------------------------------------------------
 
   ;; Launch guard: slice sizes (dy/x/dx >= rows*cols, w >= cols, dw_part/db_part >= gridDim.x*cols), 2-byte
   ;; alignment trap on 16-bit slices (with 16-byte flag in %p29), 4-byte alignment trap on f32 dw_part/db_part,
@@ -183,8 +180,7 @@
       (lw/ln-pk-bfly-n 32 "%f34")
       (list (_cu/ins "fma.rn.f32 %f34, %f34, %f102, %f100") (_cu/ins "rsqrt.approx.f32 %f36, %f34"))))
 
-  ;; Padded SMEM bytes per warp for dw (or db): 40B/lane per v4 chunk (10 banks, 0-way conflict for v2.f32)
-  ;; + 24B/lane per trailing v2 chunk (6 banks, 0-way conflict for v2.f32).
+  ;; Padded SMEM bytes per warp for dw (or db): 40B/lane per v4 chunk (10 banks, 0-way conflict for v2.f32) + 24B/lane per trailing v2 chunk (6 banks, 0-way conflict for v2.f32).
   (def- lnb-warp-smem-bytes ((nv4 i64) (nv2 i64)) -> i64
     (fx+ (fx* nv4 1280) (fx* nv2 768)))
 
@@ -196,8 +192,7 @@
       (let* ((sub (fx- q (fx* 4 nv4))) (off (fx+ extra (fx+ (fx* nv4 1280) (fx* sub 8)))))
         (if (fx= off 0) "[%r66]" (cat "[%r66+" (str off) "]")))))
 
-  ;; Pass 3: computes c1 = mean(dy*w) in %f38, c2 = mean(dy*w*xhat) in %f39, and accumulates per-warp
-  ;; dw_acc (SMEM +0) and db_acc (SMEM +8*warp_bytes) in bank-conflict-free padded SMEM (0 spills, 40-112 regs).
+  ;; Pass 3: computes c1 = mean(dy*w) in %f38, c2 = mean(dy*w*xhat) in %f39, and accumulates per-warp dw_acc (SMEM +0) and db_acc (SMEM +8*warp_bytes) in bank-conflict-free padded SMEM (0 spills, 40-112 regs).
   (def- lnb-sums-and-dwdb ((dt sym) (pre-silu bool) (nv4 i64) (nv2 i64) (nw i64)) -> (list str)
     (let ((db-off (fx* 8 (lnb-warp-smem-bytes nv4 nv2))))
       (append
@@ -254,14 +249,12 @@
     (let ((tot (fx* 4 (lnb-warp-smem-bytes nv4 nv2))))
       (list (cat "  mov.u32 %r62, %r0;\nL_sc_z:\n  setp.ge.u32 %p6, %r62, " (str tot) ";\n  @%p6 bra L_sc_ze;\n  shl.b32 %r63, %r62, 2;\n  add.u32 %r63, %r63, %r25;\n  add.u32 %r63, %r63, 1024;\n  st.shared.f32 [%r63], 0f00000000;\n  add.u32 %r62, %r62, 256;\n  bra L_sc_z;\nL_sc_ze:\n  bar.sync 0;"))))
 
-  ;; Emits the 2-byte scalar fallback for Stage 1 (joins L_end after writing dw_part and db_part).
-  ;; Uses its own deterministic lane-strided summation order (may differ by 1 ULP from the aligned vector path).
+  ;; Emits the 2-byte scalar fallback for Stage 1 (joins L_end after writing dw_part and db_part). Uses its own deterministic lane-strided summation order (may differ by 1 ULP from the aligned vector path).
   (def- lnb-scalar ((dt sym) (pre-silu bool) (cols i64)) -> (list str)
     (let ((rowb (fx* cols 4)))
       (append
         (list "L_lnb_scalar:" (_cu/ins "mov.b16 %h7, 0"))
-        ;; First pass over rows computes dx and accumulates dw in SMEM, then folds dw_part;
-        ;; second pass (db only) is tiny since scalar is a rare misaligned fallback.
+        ;; First pass over rows computes dx and accumulates dw in SMEM, then folds dw_part; second pass (db only) is tiny since scalar is a rare misaligned fallback.
         (list (cat "  mov.u32 %r20, %r9;\n  add.u32 %r20, %r20, %r2;\n  mad.lo.u32 %r60, %r2, " (str rowb) ", %r25;\n  add.u32 %r60, %r60, 1024;\nL_sc_top:\n  setp.ge.u32 %p0, %r20, %r10;\n  @%p0 bra L_sc_dw;\n  mul.wide.u32 %rd20, %r20, %r12;\n  add.u64 %rd21, %rd2, %rd20;\n  add.u64 %rd22, %rd1, %rd20;\n  add.u64 %rd23, %rd4, %rd20;\n  mov.f32 %f30, 0f00000000;\n  mov.u32 %r21, %r1;\nL_sc_p1:\n  .pragma \"nounroll\";\n  setp.ge.u32 %p0, %r21, " (str cols) ";\n  @%p0 bra L_sc_p1e;")
               (cat "  mul.wide.u32 %rd50, %r21, 2;\n  add.u64 %rd51, %rd21, %rd50;\n  ld.global.nc.b16 %h0, [%rd51];\n" (v8/pk-widen1 dt "%h0" "%f20")))
         (if pre-silu (lnb-sig-silu "%f28" "%f20" "%f20") nil)

@@ -45,9 +45,7 @@
           recsys-checkpoint-save! recsys-checkpoint-load!
           recsys-train-free!)
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration, Parameter, Trainer, and Report Structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Full end-to-end DLRM-V2 training configuration (architecture, TBE, AdamW, grad clipping).
   (struct RecSysTrainCfg
@@ -107,9 +105,7 @@
     (elapsed-ms f64)
     (steps-per-sec f64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Deterministic Parameter Initialization & Helper Utilities
-  ;; ---------------------------------------------------------------------------
 
   ;; Deterministic hash in [0, 2^31 - 1] for reproducible parameter initialization.
   (def- init-hash ((i i64) (seed i64)) -> i64
@@ -274,9 +270,7 @@
                            (cdr r-hk) (cdr r-hs) (cdr r-ar) (cdr r-ac)
                            (cdr r-ns) (cdr r-ag) ht-cap max-act)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Config Validation, Session-Flag Helpers, and Trainer State Updates
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads current session deterministic flag from rt-info (default nil if unavailable).
   (def- session-det-flag! ((sess rt/RtSession)) -> bool (!io !net !try)
@@ -377,9 +371,7 @@
                                         (recsystrainer-step tr))))
           (cons 'ok (trainer-with-progress tr ls1 (recsystrainer-step tr) (recsystrainer-epoch tr)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Trainer Creation & Teardown
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff positive a * b <= lim without fixnum wraparound.
   (def- prod2-le-p ((a i64) (b i64) (lim i64)) -> bool
@@ -529,9 +521,7 @@
         ((not (null eh)) (cons 'err eh))
         (t (cons 'ok t)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Training Step, Multi-Epoch Loop & No-Grad Evaluation
-  ;; ---------------------------------------------------------------------------
 
   ;; Copies each plan-produced gradient handle into its pre-allocated OptimList grad slot.
   (def- copy-grads-loop! ((sess rt/RtSession) (srcs (list i64)) (dsts (list i64)))
@@ -566,8 +556,7 @@
         (recsystrainer-ht-cap tr) (recsystrainer-max-active tr)
         (recsystraincfg-tbe-lr cfg) (recsystraincfg-eps cfg))))
 
-  ;; Unified optimizer tail: computes grad-norm first, gates TBE backward on finite grads,
-  ;; runs GPU-side found_inf skip + scaler-update in AdamW, and downloads loss only when read-loss is t.
+  ;; Unified optimizer tail: computes grad-norm first, gates TBE backward on finite grads, runs GPU-side found_inf skip + scaler-update in AdamW, and downloads loss only when read-loss is t.
   (def- step-optim! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch)
                      (d-emb-h i64) (loss-h i64) (read-loss bool)) -> (pair sym any) (!io !fs !net !try)
     (let* ((cfg (recsystrainer-cfg tr))
@@ -608,8 +597,7 @@
                              (cons 'ok (cons (f32-vec-ref (cdr dlr) 0) ls1)))))
                         (t (cons 'ok (cons 0.0 ls1))))))))))))))
 
-  ;; Executes one full DLRM-V2 training step on GPU: TBE fwd -> fused DLRM plan -> LossScaler/grad-norm -> TBE bwd + AdamW.
-  ;; Returns (ok . (step-loss . next-trainer)); validates batch dimensions and frees all transient outputs even on error.
+  ;; Executes one full DLRM-V2 training step on GPU: TBE fwd -> fused DLRM plan -> LossScaler/grad-norm -> TBE bwd + AdamW. Returns (ok . (step-loss . next-trainer)); validates batch dimensions and frees all transient outputs even on error.
   (def recsys-train-step! ((sess rt/RtSession) (tr RecSysTrainer) (batch dl/RecSysBatch) (read-loss bool)) -> (pair sym any) (!io !fs !net !try)
     (let ((berr (validate-batch-for-trainer tr batch)))
       (if (not (null berr))
@@ -790,9 +778,7 @@
             pr
             (eval-loop! sess tr (cdr pr) (rm/metrics-acc-init)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Atomic .safetensors Checkpoint Save & Exact-Resume Load
-  ;; ---------------------------------------------------------------------------
 
   ;; Downloads one f32 GPU tensor handle and wraps it as an rm/StEntry.
   (def- dl-entry! ((sess rt/RtSession) (nm str) (sh (list i64)) (h i64))

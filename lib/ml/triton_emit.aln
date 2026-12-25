@@ -12,9 +12,7 @@
           generic-scalar-types lower-generic-stmts find-i32-param generic-stmts-binder-error
           build-packed-gemv-ast build-paged-attn-ast)
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared activation & scalar expression builders (GPU-FE AST fragments)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits a numerically stable GPU-FE expression for exp(x) via exp2-approx(x * log2(e)).
   (def gpu-exp-expr ((x-e any)) -> any
@@ -86,9 +84,7 @@
         (apply-matmul-epilogue-op (car ops) cur-e g-row-e g-col-e n-sym bias-sym res-sym)
         g-row-e g-col-e n-sym bias-sym res-sym)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Matmul AST builders (2D tile loaders, FMA/MMA compute & stores, K-loop)
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds a coalesced 2D tile loader statement list (either regular SMEM or cp.async).
   (def- build-2d-tile-loader ((smem-sym sym) (gmem-sym sym)
@@ -379,9 +375,7 @@
                                         '(set! stage next-stage)
                                         '(set! kt (+ kt 1)))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Block reduction & FlashAttention-2 forward AST builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds a block-wide warp-shuffle tree reduction (op = 'add or 'max) storing final value into out-var.
   (def build-block-reduce ((val-var sym) (out-var sym) (op sym) (num-warps i64) (smem-sym sym)) -> (list any)
@@ -591,9 +585,7 @@
                              (set! d-out (+ d-out 1)))
                            (put! lse (+ bh-seq-off (cast i64 q-row)) lse-val)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Generic 1D Fused Tile Kernel Lowering helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Records each declared scalar type so index lowering never guesses a cast.
   (def generic-scalar-types ((params (list any)) (env any)) -> any
@@ -754,8 +746,7 @@
           (car p)
           (find-i32-param (cdr params))))))
 
-  ;; Checks one generic tl-let binding list: each entry must be (symbol expr) and must not rebind a reserved
-  ;; name, since a shadowed parameter would silently retarget the implicit tail bound or a mask.
+  ;; Checks one generic tl-let binding list: each entry must be (symbol expr) and must not rebind a reserved name, since a shadowed parameter would silently retarget the implicit tail bound or a mask.
   (def- generic-bindings-error ((bs any) (reserved (list any))) -> any
     (cond
       ((null bs) nil)
@@ -768,8 +759,7 @@
        (cat "tl-let binding " (str (car (car bs))) " shadows a parameter, meta name, or BLOCK_N"))
       (t (generic-bindings-error (cdr bs) reserved))))
 
-  ;; Returns nil when every tl-let in a generic statement list (nested bodies included) has well-formed,
-  ;; non-shadowing bindings, else a description of the first offending binding.
+  ;; Returns nil when every tl-let in a generic statement list (nested bodies included) has well-formed, non-shadowing bindings, else a description of the first offending binding.
   (def generic-stmts-binder-error ((stmts any) (reserved (list any))) -> any
     (cond
       ((not (pairp stmts)) nil)
@@ -782,9 +772,7 @@
              (if (null ie) (generic-stmts-binder-error (cdr stmts) reserved) ie)))))
       (t (generic-stmts-binder-error (cdr stmts) reserved))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Word-Packed Q8/Q4 GEMV & PagedAttention Decode AST builders
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds cooperative 1D chunk load of global slice gsym[base .. base+chunk) into smem ssym[0..chunk).
   (def- build-1d-chunk-load ((ssym sym) (gsym sym) (base-e any) (chunk-e any)
@@ -999,8 +987,7 @@
                       '(d-init i32 tid)
                       '(kp i32 0))
                 (list
-                  ;; Like the C11 PAGED_ATTN check, a sequence longer than its block-table row
-                  ;; (or negative) is rejected rather than read from the next sequence's pages.
+                  ;; Like the C11 PAGED_ATTN check, a sequence longer than its block-table row (or negative) is rejected rather than read from the next sequence's pages.
                   '(if (or (>= q-head-offset (/ (len q) dh))
                            (>= q-head-offset (/ (len out) dh))
                            (< sl 0)

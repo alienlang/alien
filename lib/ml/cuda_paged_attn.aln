@@ -50,9 +50,7 @@
   (def- any-null ((xs (list any))) -> bool
     (cond ((null xs) nil) ((null (car xs)) t) (t (any-null (cdr xs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RPC wrappers (all stream-ordered and CUDA-Graph-capturable after one eager warmup)
-  ;; ---------------------------------------------------------------------------
 
   ;; Scatters the new tokens' K/V rows into the paged pools in one launch; slots < 0 are skipped.
   (def pa-kv-write! ((sess rt/RtSession) (k-new i64) (v-new i64) (k-cache i64) (v-cache i64)
@@ -96,8 +94,7 @@
     (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
       (rt/rt-upload-i32 sess (_iu/fill-i32 xs v 0))))
 
-  ;; Rewrites an existing i32 buffer in place (stream-ordered D2D copy), keeping its device address
-  ;; stable so captured CUDA Graphs replay against the new values without re-capture.
+  ;; Rewrites an existing i32 buffer in place (stream-ordered D2D copy), keeping its device address stable so captured CUDA Graphs replay against the new values without re-capture.
   (def pa-update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> (pair sym any) (!io !fs !net !try)
     (let ((up (pa-upload-i32! sess xs)))
       (if (eq (car up) 'err)
@@ -106,9 +103,7 @@
           (rt/rt-free sess (cdr up))
           cp))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure block-table manager (physical block free list + per-sequence block lists)
-  ;; ---------------------------------------------------------------------------
 
   ;; Number of block-size pages needed to hold ctx tokens.
   (def pa-blocks-needed ((ctx i64) (block-size i64)) -> i64
@@ -125,8 +120,7 @@
   (def pa-bm-free-count ((free (list i64))) -> i64
     (length free))
 
-  ;; Probe at most n pairs before copying. Return the available count on exhaustion (like length,
-  ;; stop at any non-pair), otherwise the split pair with the original list guard on the suffix.
+  ;; Probe at most n pairs before copying. Return the available count on exhaustion (like length, stop at any non-pair), otherwise the split pair with the original list guard on the suffix.
   ;; @opt-hot
   (def- take-go ((free (list i64)) (n i64) (probe any) (have i64) (acc (list i64))) -> any
     (cond ((fx< have n) (if (pairp probe) (take-go free n (cdr probe) (fx+ have 1) nil) have))
@@ -158,8 +152,7 @@
               r
               (cons 'ok (cons (append blocks (car (cdr r))) (cdr (cdr r))))))))))
 
-  ;; Physical slot (block * block-size + offset) of logical token position pos, or -1 (a padding slot
-  ;; the kernel skips) when block-size <= 0 or the sequence has no block for pos yet.
+  ;; Physical slot (block * block-size + offset) of logical token position pos, or -1 (a padding slot the kernel skips) when block-size <= 0 or the sequence has no block for pos yet.
   (def pa-slot ((blocks (list i64)) (pos i64) (block-size i64)) -> i64
     (if (or (fx<= block-size 0) (fx< pos 0))
       -1
@@ -168,8 +161,7 @@
           -1
           (fx+ (fx* (nth bi blocks) block-size) (fxmod pos block-size))))))
 
-  ;; Conses the pa-slot of every position p..n-1 of one block list onto acc (position n-1 first) in O(n): one walk of the
-  ;; block list instead of a length + nth per position (O(n^2 / block-size) for a long prompt). -1 past the last block.
+  ;; Conses the pa-slot of every position p..n-1 of one block list onto acc (position n-1 first) in O(n): one walk of the block list instead of a length + nth per position (O(n^2 / block-size) for a long prompt). -1 past the last block.
   (def pa-slots-onto ((blocks (list i64)) (p i64) (n i64) (block-size i64) (acc (list i64))) -> (list i64)
     (cond ((fx>= p n) acc)
           ((fx<= block-size 0) (pa-slots-go nil p n 1 acc))
@@ -196,8 +188,7 @@
   (def- table-go ((seqs (list (list i64))) (max-blocks i64)) -> (list i64)
     (if (null seqs) nil (append (pad-go (car seqs) max-blocks nil) (table-go (cdr seqs) max-blocks))))
 
-  ;; Row-major [B, max-blocks] block table (unused entries padded with block 0) as (ok . list), or
-  ;; (err . msg) when max-blocks < 0 or a sequence holds more blocks than a row can address.
+  ;; Row-major [B, max-blocks] block table (unused entries padded with block 0) as (ok . list), or (err . msg) when max-blocks < 0 or a sequence holds more blocks than a row can address.
   (def pa-block-table-flat ((seqs (list (list i64))) (max-blocks i64)) -> (pair sym any)
     (cond
       ((fx< max-blocks 0) (cons 'err "pa-block-table-flat: max-blocks must be non-negative"))
@@ -214,8 +205,7 @@
       (t (cons (if (fx< (car positions) 0) -1 (pa-slot (car seqs) (car positions) block-size))
                (pa-slot-mapping (cdr seqs) (cdr positions) block-size)))))
 
-  ;; Slot mapping for a decode step: each sequence appends its next token at position ctx (current length);
-  ;; sequences must already own a block for position ctx (pa-seq-ensure with ctx + 1), else the slot is -1.
+  ;; Slot mapping for a decode step: each sequence appends its next token at position ctx (current length); sequences must already own a block for position ctx (pa-seq-ensure with ctx + 1), else the slot is -1.
   (def pa-decode-slots ((seqs (list (list i64))) (ctx-lens (list i64)) (block-size i64)) -> (list i64)
     (pa-slot-mapping seqs ctx-lens block-size))
 

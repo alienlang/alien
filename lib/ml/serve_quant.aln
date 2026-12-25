@@ -34,8 +34,7 @@
     (download (fn (i64) (pair sym any) !e))
     (backend str))
 
-  ;; Daemon-resident model: identity, typed config + request schema, engine, memory accounting, the resident
-  ;; plan inputs (names and handles in plan order), legacy per-table handles, and the bucketed plan cache.
+  ;; Daemon-resident model: identity, typed config + request schema, engine, memory accounting, the resident plan inputs (names and handles in plan order), legacy per-table handles, and the bucketed plan cache.
   (struct ServeModel
     (version i64)
     (digest str)
@@ -53,9 +52,7 @@
     (dense-hs (list i64))
     (plan-cache (map i64 i64)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pure helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff emsg reports a terminal transport failure (the session must be retired, never reused).
   (def link-fatal-err-p ((emsg str)) -> bool
@@ -109,9 +106,7 @@
   (def- stat-dir-p ((mode i64)) -> bool
     (fx= (fxand mode 61440) 16384))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bundle file access (#230: sys-stat regular-file checks so FIFOs/devices never block a worker)
-  ;; ---------------------------------------------------------------------------
 
   ;; Scans s[i..n) for a NUL byte.
   ;; @opt-hot
@@ -151,8 +146,7 @@
                      (cons 'err (cat "load-infer-bundle: " label " size exceeds maximum limit")))
                     (t (cons 'ok (at rr 1)))))))))))))
 
-  ;; Reads a bundle-confined regular file via single-fd O_NOFOLLOW bounded fd-pread (<= max-bytes + 1),
-  ;; anchored to both bundle-dir and auth-root (when non-empty) through open time.
+  ;; Reads a bundle-confined regular file via single-fd O_NOFOLLOW bounded fd-pread (<= max-bytes + 1), anchored to both bundle-dir and auth-root (when non-empty) through open time.
   (def- read-bundle-file-confined! ((auth-root str) (bundle-dir str) (rel str) (label str) (max-bytes i64))
     -> (pair sym any) (!fs !fs-ro !try)
     (let ((r (sh/read-confined-file-under! auth-root bundle-dir rel max-bytes)))
@@ -165,9 +159,7 @@
     (let ((dsr (xa-try (lambda () (sys-stat path)))))
       (and (eq (at dsr 0) 'ok) (not (null (at dsr 1))) (stat-dir-p (nth 2 (at dsr 1))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Link primitives
-  ;; ---------------------------------------------------------------------------
 
   ;; Sends one command with the session default timeout.
   (def- (lrpc !e) ((link (RtLink !e)) (cmd str)) -> (pair sym any) !e
@@ -229,9 +221,7 @@
          (if (eq (car v) 'ok) (cdr v) -1)))
       (t (info-active-bytes-loop (cdr toks)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounded piece uploads (8 MiB pieces joined on the daemon by rank)
-  ;; ---------------------------------------------------------------------------
 
   ;; Joins two f32 pieces on the daemon via CONCAT2, freeing both inputs.
   (def- (join-pieces! !e) ((link (RtLink !e)) (a (pair i64 i64)) (b (pair i64 i64))) -> (pair sym any) !e
@@ -282,12 +272,9 @@
       (let ((r (upload-pieces! link raw 0 nil)))
         (if (eq (car r) 'err) r (finish-pieces! link (cdr r))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Zero-unpack shard streaming
-  ;; ---------------------------------------------------------------------------
 
-  ;; Uploads every pending table whose turn has come (config order); fused mode appends to one rank stack,
-  ;; legacy mode keeps one handle per table. Returns (ok . (rem-names pending stack table-hs owned)).
+  ;; Uploads every pending table whose turn has come (config order); fused mode appends to one rank stack, legacy mode keeps one handle per table. Returns (ok . (rem-names pending stack table-hs owned)).
   (def- (drain-tables! !e) ((link (RtLink !e)) (legacy-p bool) (rem-names (list str)) (pending (map str str))
                             (stack (list any)) (table-hs (list i64))) -> (pair sym any) !e
     (if (or (null rem-names) (not (has pending (car rem-names))))
@@ -304,8 +291,7 @@
               r
               (drain-tables! link legacy-p (cdr rem-names) rest-p (cdr r) table-hs)))))))
 
-  ;; Sorts one verified shard's tensors: validates both dense and sparse keys/shapes and dense byte budget
-  ;; immediately before retaining any tensor or reading subsequent shards.
+  ;; Sorts one verified shard's tensors: validates both dense and sparse keys/shapes and dense byte budget immediately before retaining any tensor or reading subsequent shards.
   (def- classify-shard-keys ((ks (list str)) (s-map (map str (list i64))) (r-map (map str str))
                              (want-sp (map str (list i64))) (want-dn (map str (list i64)))
                              (shapes (map str (list i64))) (dense (map str str)) (dense-bytes i64)
@@ -338,8 +324,7 @@
       acc
       (want-sparse-loop (cdr names) (cdr sizes) d (put acc (cat "sparse." (car names)) (list (car sizes) d)))))
 
-  ;; Streams shards one at a time via confined O_NOFOLLOW bounded reads, validating expected dense/sparse keys
-  ;; and aggregate byte budget per shard before opening subsequent shards.
+  ;; Streams shards one at a time via confined O_NOFOLLOW bounded reads, validating expected dense/sparse keys and aggregate byte budget per shard before opening subsequent shards.
   (def- (stream-shards! !e) ((link (RtLink !e)) (auth-root str) (bundle-dir str) (shards (list (pair str str)))
                              (legacy-p bool) (want-sp (map str (list i64))) (want-dn (map str (list i64)))
                              (rem-names (list str)) (pending (map str str))
@@ -374,9 +359,7 @@
                                 (nth 0 (cdr rc)) (nth 1 (cdr rc)) (nth 3 (cdr rc))
                                 (fx+ agg-bytes (len (cdr rf)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Engine-specific dense uploads
-  ;; ---------------------------------------------------------------------------
 
   ;; Uploads dense FP32 tensors in key order, returning (ok . handles) and freeing all on failure.
   (def- (upload-dense-f32! !e) ((link (RtLink !e)) (dense (map str str)) (ks (list str)) (acc (list i64)))
@@ -447,9 +430,7 @@
                 (cons 'ok (cons (cdr rq) (cdr rp)))
                 (cons 'err "rts-link: malformed TBE quantization handles"))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bundle loader (any model type, any engine)
-  ;; ---------------------------------------------------------------------------
 
   ;; Sums table sizes.
   ;; @opt-hot
@@ -463,8 +444,7 @@
         r
         (cons 'ok (if (and (fx>= before 0) (fx> (cdr r) before)) (fx- (cdr r) before) estimate)))))
 
-  ;; Builds the resident TBE + dense handles for a fused engine from the streamed table stack.
-  ;; Returns (ok . (resident-names . resident-hs)).
+  ;; Builds the resident TBE + dense handles for a fused engine from the streamed table stack. Returns (ok . (resident-names . resident-hs)).
   (def- (finish-fused-upload! !e) ((link (RtLink !e)) (engine sym) (model-type sym) (cfg any)
                                    (stack (list any)) (dense (map str str)) (shapes (map str (list i64)))
                                    (dense-ks (list str))) -> (pair sym any) !e
@@ -607,9 +587,7 @@
       t
       (progn (lrpc link (cat "PLAN_FREE " (str (get pc (car ks))))) (free-plans-loop! link pc (cdr ks)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bucketed plan cache & execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns the plan spec (n-inputs out-reg op-lines) of a model at plan key (bucket, or HSTU (b, l) pair).
   (def- model-plan-spec ((mdl ServeModel) (b-bkt i64) (l-bkt i64)) -> (list any)
@@ -658,8 +636,7 @@
           err
           (cons 'err (cat "rts-link: cannot reclaim failed first-use plan"))))))
 
-  ;; Donate the request handles, validate the entire padded output, but unpack only real rows.
-  ;; Both the download and the handle release precede validation, even for short buffers.
+  ;; Donate the request handles, validate the entire padded output, but unpack only real rows. Both the download and the handle release precede validation, even for short buffers.
   (def- (run-plan-download! !e) ((link (RtLink !e)) (plan-id i64) (ins (list i64)) (donate (list i64))
                                  (n-out i64) (real i64)) -> (pair sym any) !e
     (let ((rx (lrpc-i64 link (cat "PLAN_RUN " (str plan-id) " " (str (len ins)) " " (join-ints ins)
@@ -817,8 +794,7 @@
   (def- rev-prepend-items ((xs (list rs/PredictItem)) (acc (list rs/PredictItem))) -> (list rs/PredictItem)
     (if (null xs) acc (rev-prepend-items (cdr xs) (cons (car xs) acc))))
 
-  ;; Decodes validated binary bodies (passed through by the server) into PredictRequests for the engines that
-  ;; consume parsed items (legacy per-table bags, HSTU); returns (ok . reqs) or (err . msg).
+  ;; Decodes validated binary bodies (passed through by the server) into PredictRequests for the engines that consume parsed items (legacy per-table bags, HSTU); returns (ok . reqs) or (err . msg).
   (def- decode-wire-reqs ((reqs (list any)) (schema rs/ServeSchema) (acc (list rs/PredictRequest))) -> (pair sym any)
     (cond
       ((null reqs) (cons 'ok (reverse acc)))

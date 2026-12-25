@@ -75,8 +75,7 @@
             (or (fx>= ks 16) (fx> (car (ra/stmts-peak-regs (ir/step-body (car sts)))) 6))) t)
       (t (steps-high-vec-p (cdr sts) ks))))
 
-  ;; Decide whether `_process` pins `xmm14/15` (`t`, 10 XMM locals) or unlocks them (`nil`, 12 XMM locals).
-  ;; Unlocks for SFI kernels (W3), multi-step pipelines (W6), and heavy `KState`/SIMD kernels (W1, W2).
+  ;; Decide whether `_process` pins `xmm14/15` (`t`, 10 XMM locals) or unlocks them (`nil`, 12 XMM locals). Unlocks for SFI kernels (W3), multi-step pipelines (W6), and heavy `KState`/SIMD kernels (W1, W2).
   (def- prog-pin-safe32-p ((p sc/Program) (sts (list ir/Step))) -> bool
     (let ((ks (count-kstate-elems (ir/kernel-regions (sc/program-kernel p)) 0)))
       (if (or (not (null (es/match-single-frame-sfi p t -1)))
@@ -355,8 +354,7 @@
             (or (map-get (ex/step-outs-non-nan (nth si (ir/kernel-steps (sc/program-kernel p)))) pt) nil)))
       (_ nil)))
 
-  ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + r15) * 4`.
-  ;; Skips `vcmpeqss + vmovaps [rip+qnan] + vblendvps` when the output expression is statically proven non-NaN.
+  ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + r15) * 4`. Skips `vcmpeqss + vmovaps [rip+qnan] + vblendvps` when the output expression is statically proven non-NaN.
   (def- emit-out-writes ((b enc/X64Buf) (p sc/Program) (ows (list sc/Wire)) (c i64) (ctx ex/StepCtx)) -> enc/X64Buf
     (if (null ows) b
       (let* ((w (car ows))
@@ -437,8 +435,7 @@
                    (_ nil))))
         (or bad (any-blk-wire-out-p (cdr sts) (cdr sws))))))
 
-  ;; Bulk YMM (8-wide + scalar tail) copy for one `SKBlock` `WireIn` channel: `_adsp_io_in[ch]` (or host `in[ch]` when
-  ;; `direct-in`) `[sstart..sstart+slen)` -> `slab[rn][c0..c0+slen)` (`r8d=c0`, `r9d=slen`, `r10d=sstart`).
+  ;; Bulk YMM (8-wide + scalar tail) copy for one `SKBlock` `WireIn` channel: `_adsp_io_in[ch]` (or host `in[ch]` when `direct-in`) `[sstart..sstart+slen)` -> `slab[rn][c0..c0+slen)` (`r8d=c0`, `r9d=slen`, `r10d=sstart`).
   (def- emit-bulk-blk-chans ((b enc/X64Buf) (p sc/Program) (rns (list str)) (ws (list sc/Wire)) (direct-in bool)) -> enc/X64Buf
     (if (null rns) b
       (let* ((ch (match (car ws) ((sc/WireIn c) c) (_ 0)))
@@ -715,8 +712,7 @@
   (def- touts-to-stmts ((ts (list (pair i64 ir/Expr))) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (null ts) (reverse acc) (touts-to-stmts (cdr ts) (cons (ir/SOut (car (car ts)) (cdr (car ts))) acc))))
 
-  ;; Emit exact 0-ULP interchanged x86-64 AVX2/FMA segment (`for vg { hoist; for f { acc += delta }; flush }; finalize`).
-  ;; Automatically widens even-trip `TF32x4` loops (e.g. W3 `synth64`) to 8-wide 256-bit YMM (`VEX.L=1`).
+  ;; Emit exact 0-ULP interchanged x86-64 AVX2/FMA segment (`for vg { hoist; for f { acc += delta }; flush }; finalize`). Automatically widens even-trip `TF32x4` loops (e.g. W3 `synth64`) to 8-wide 256-bit YMM (`VEX.L=1`).
   (def- emit-x64-sfi-seg ((b enc/X64Buf) (p sc/Program) (hoist (list ir/Stmt)) (plan opt/SForInterPlan)
                           (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                           (out-map (map i64 i64)) (dmap (map str i64)) (ctx-io ex/StepCtx)
@@ -1015,8 +1011,7 @@
            (b43 (enc/x-jmp (enc/x-alu-rr b42 6 0 (enc/RAX) (enc/RAX)) l-ret)))
       (cons b43 (cdr rpr))))
 
-  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`) for `abi`.
-  ;; Returns `(buf . frame-sz)`; fails closed if total stack frame exceeds `4080` bytes.
+  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`) for `abi`. Returns `(buf . frame-sz)`; fails closed if total stack frame exceeds `4080` bytes.
   (def- emit-process-fn-abi ((p sc/Program) (interleaved bool) (abi i64)) -> (res/Result (pair enc/X64Buf i64) str)
     (let* ((w64 (fx= abi (rt/ABI-WIN64)))
            (k (sc/program-kernel p))
@@ -1028,8 +1023,7 @@
            (dmap (es/build-delay-map (sc/program-delays p) 0 (map)))
            (osp (es/build-out-slots p sts 0 0 (map) (map)))
            (out-map (car osp)) (xf-map (car (cdr osp))) (n-outs (cdr (cdr osp)))
-           ;; SysV protected [0..47], tmp-off=48, out-base=144;
-           ;; Win64 protected [0..223] (7 GPRs + MXCSR@56 + xmm6..15), tmp-off=224, out-base=320.
+           ;; SysV protected [0..47], tmp-off=48, out-base=144; Win64 protected [0..223] (7 GPRs + MXCSR@56 + xmm6..15), tmp-off=224, out-base=320.
            (tmp-off (if w64 224 48))
            (out-base (if w64 320 144))
            (stride (if (prog-uses-ymm-p p) 32 16))
@@ -1124,8 +1118,7 @@
                                                          (fx+ (oe/objsym-offset sy) (oe/objsym-size sy))
                                                          fsz fp) acc))))))
 
-  ;; Validate `p` (must be `fused` profile) and assemble all 18 C ABI functions + `.rodata` for `abi`.
-  ;; Internal helper returning `(X64Parts . (fsz-proc . fsz-inter))`.
+  ;; Validate `p` (must be `fused` profile) and assemble all 18 C ABI functions + `.rodata` for `abi`. Internal helper returning `(X64Parts . (fsz-proc . fsz-inter))`.
   (def- emit-x64-parts-with-frames ((p sc/Program) (abi i64)) -> (res/Result (pair X64Parts (pair i64 i64)) str)
     (let ((vs (sc/program-violations p))
           (k (sc/program-kernel p)))
@@ -1229,8 +1222,7 @@
            (b7 (enc/x-sse-ldmxcsr-m b6 (enc/RSP) 0)))
       (enc/x-ret (enc/x-pop (enc/x-alu-ri b7 0 1 (enc/RSP) 16) (enc/RBP)))))
 
-  ;; Emit the baseline-SSE2 4-predicate CPUID/XGETBV probe (`_adsp_x64_probe_isa`), saving `rbx, rcx, rdx`
-  ;; and storing `2` (pass) or `1` (fail) into `adsp_x64_isa_state` via exact 32-bit aligned `mov`, returning it in `eax`.
+  ;; Emit the baseline-SSE2 4-predicate CPUID/XGETBV probe (`_adsp_x64_probe_isa`), saving `rbx, rcx, rdx` and storing `2` (pass) or `1` (fail) into `adsp_x64_isa_state` via exact 32-bit aligned `mov`, returning it in `eax`.
   (def- emit-probe-fn () -> enc/X64Buf
     (let* ((b0 (enc/x-alu-ri (enc/x-mov-rr (enc/x-push (enc/buf-new) (enc/RBP)) 1 (enc/RBP) (enc/RSP)) 5 1 (enc/RSP) 32))
            (b1 (enc/x-mov-mr (enc/x-mov-mr (enc/x-mov-mr b0 1 (enc/RSP) 0 (enc/RBX)) 1 (enc/RSP) 8 (enc/RCX))
@@ -1315,8 +1307,7 @@
          (let ((errs (au/audit-x64-c11-elf p bs (au/C11-MODE-DISP) nm)))
            (if (null errs) (res/Ok bs) (res/Err (cat "emit_x64: dispatcher audit failed: " (car errs)))))))))
 
-  ;; Emit and fail-closed audit a baseline-SSE2 heterogeneous always-fallback wrapper ELF64 `.o`
-  ;; (`<p>_*` -> `<p>_c11_*`, zero `.bss`, zero `cpuid`, zero `xgetbv`, full MXCSR isolation).
+  ;; Emit and fail-closed audit a baseline-SSE2 heterogeneous always-fallback wrapper ELF64 `.o` (`<p>_*` -> `<p>_c11_*`, zero `.bss`, zero `cpuid`, zero `xgetbv`, full MXCSR isolation).
   (def emit-x64-fallback-wrapper-elf ((p sc/Program)) -> (res/Result str str)
     (let* ((nm (ir/kernel-name (sc/program-kernel p)))
            (rp (enc/ro-add (enc/ro-new) "Lx64_mxcsr_1f80" 16 (enc/ro-pack-u32s (list 8064))))

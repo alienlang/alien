@@ -24,9 +24,7 @@
           argon2-phc-encode argon2-phc-parse argon2-phc-parse-limits
           argon2-hash-phc argon2-verify argon2-verify-limits)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Bitwise helpers and strict canonical unpadded standard Base64 (RFC 4648)
-  ;; ---------------------------------------------------------------------------
 
   ;; Mask an integer to its low 32 unsigned bits.
   (def- u32 ((x i64)) -> i64
@@ -128,9 +126,7 @@
              (res/Err "argon2: base64 decoded output exceeds string limit")
              (b64-dec-loop s (b64-dec128) 0 n (strbuf-new out-len))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. RFC 7693 BLAKE2b (native 64-bit constant-time `bytes-blake2b` builtin)
-  ;; ---------------------------------------------------------------------------
 
   ;; Build a zero-padded 128-byte block from s[off..end) for RFC 2104 HMAC-BLAKE2b-512 key padding.
   (def- pad-block-128 ((s str) (off i64) (end i64)) -> str
@@ -175,9 +171,7 @@
            (inner (blake2b-512 (cat ipad msg))))
       (blake2b-512 (cat opad inner))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. RFC 9106 Argon2 H' variable-length hash, G compression, and block matrix
-  ;; ---------------------------------------------------------------------------
 
   ;; Pre-allocation resource bounds enforced before hashing or parsing untrusted PHC strings.
   (struct Argon2Limits
@@ -355,9 +349,7 @@
            (sum (fx+ start-pos rel-pos)))
       (if (fx>= sum q) (fx- sum q) sum)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Single-lane zero-allocation path (p == 1, m <= 128 MiB) & Multi-lane path
-  ;; ---------------------------------------------------------------------------
 
   ;; Loop-invariant single-lane parameters packed into a struct so hot loops stay in registers.
   (struct SingleCfg (sl i64) (q i64) (passes i64) (y i64))
@@ -581,9 +573,7 @@
   (def argon2d ((password str) (salt str) (memory-kib i64) (passes i64) (lanes i64) (tag-len i64)) -> (res/Result str str)
     (argon2-hash-raw (make-argon2params 'argon2d memory-kib passes lanes tag-len) password salt "" "" (argon2-default-limits)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. PHC String Format ($argon2id$v=19$m=...,t=...,p=...$salt$hash) & Verify
-  ;; ---------------------------------------------------------------------------
 
   ;; Unpadded RFC 4648 Base64 length, computed without allocating the encoding.
   (def- b64-unpadded-len ((n i64)) -> i64

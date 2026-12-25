@@ -46,8 +46,7 @@
   (def lp-max-spills ((lp ra/LocPool)) -> i64 (ra/lp-max-spills lp))
   (def lp-used-vregs ((lp ra/LocPool)) -> i64 (ra/lp-used-vregs lp))
 
-  ;; Fixed callee-saved registers active throughout `process` / `process_interleaved`:
-  ;;   x19 = slab base, w25 = current frame index `fr`.
+  ;; Fixed callee-saved registers active throughout `process` / `process_interleaved`: x19 = slab base, w25 = current frame index `fr`.
   (def- R-SLAB () -> i64 19)
   (def- R-FR () -> i64 25)
   ;; Address/load scratch GPRs (`ops/R-SCR-G0..G3` = `x8, x15, x16, x17`).
@@ -58,8 +57,7 @@
   ;; Register-resident expression depth limit (`depths 0..4` live in `v0..v4`/`x0..x4`; `>= 5` spill & reload in `5..7`).
   (def- REG-DEPTH-CAP () -> i64 5)
 
-  ;; Context passed while compiling one step's statements/expressions, including optional loop-pinned
-  ;; `TF32x4` constant map (`vconsts`: 32-bit float bits -> NEON reg) and `SFor` region base pointers (`aptrs`).
+  ;; Context passed while compiling one step's statements/expressions, including optional loop-pinned `TF32x4` constant map (`vconsts`: 32-bit float bits -> NEON reg) and `SFor` region base pointers (`aptrs`).
   (struct StepCtxRec
     (prog sc/Program)
     (eval-base i64)
@@ -279,8 +277,7 @@
       ((ir/IClamp _ _ a) (iexpr-depth a))
       (_ 0)))
 
-  ;; Memoized bottom-up Sethi-Ullman eval-stack depth + canonical bit-exact hash-cons ID tree parallel to `ir/Expr`,
-  ;; computed once per top-level expression so depths AND bit-exact equality (`DTree-id`) are read in O(1) (strict O(|expr|)).
+  ;; Memoized bottom-up Sethi-Ullman eval-stack depth + canonical bit-exact hash-cons ID tree parallel to `ir/Expr`, computed once per top-level expression so depths AND bit-exact equality (`DTree-id`) are read in O(1) (strict O(|expr|)).
   (struct DTree (d i64) (id i64) (kids (list DTree)))
 
   ;; Fetch `i`-th child `DTree` of `dt`.
@@ -302,8 +299,7 @@
        (imax (imax da 1) (imax (fx+ 1 (imax dm 1)) (fx+ 2 db))))
       (t (imax (imax dm 1) (imax (fx+ 1 (imax da 1)) (fx+ 2 db))))))
 
-  ;; Compute conservative `XSelect` eval-stack depth from precomputed child `DTree`s (`tm`, `ta`, `tb`) in strict O(1)
-  ;; (compares canonical `DTree-id` instead of re-traversing subtrees, so `build-dtree` is strictly O(|expr|)).
+  ;; Compute conservative `XSelect` eval-stack depth from precomputed child `DTree`s (`tm`, `ta`, `tb`) in strict O(1) (compares canonical `DTree-id` instead of re-traversing subtrees, so `build-dtree` is strictly O(|expr|)).
   (def- select-dtree-depth ((ty ir/Ty) (m ir/Expr) (tm DTree) (ta DTree) (tb DTree)) -> i64
     (let ((is-sc (not (ir/ty-vector-p ty))) (da (DTree-d ta)) (db (DTree-d tb)))
       (match m
@@ -333,8 +329,7 @@
       (cons eid (cons tab nxt))
       (cons nxt (cons (map-put tab k nxt) (fx+ nxt 1)))))
 
-  ;; Intern `IExpr` bottom-up in O(|ix|), returning `((id . depth) . (tab' . nxt'))` with disjoint `ix*:` key prefixes
-  ;; (zero `(str ix)` formatting, so deep nested `IClamp`/`IAdd` index chains stay strictly linear).
+  ;; Intern `IExpr` bottom-up in O(|ix|), returning `((id . depth) . (tab' . nxt'))` with disjoint `ix*:` key prefixes (zero `(str ix)` formatting, so deep nested `IClamp`/`IAdd` index chains stay strictly linear).
   (def- intern-iexpr-rec ((ix ir/IExpr) (tab (map str i64)) (nxt i64))
       -> (pair (pair i64 i64) (pair (map str i64) i64))
     (match ix
@@ -691,8 +686,7 @@
                   (b6 (buf/buf-emit b5 (enc/enc-subs-reg 0 (enc/REG-ZR) (R-TMP0) (R-TMP3)))))
              (buf/buf-emit b6 (enc/enc-csel 0 dst (R-TMP3) (R-TMP0) (enc/CC-GT)))))))))
 
-  ;; Compute element-byte-scaled address of region `rn` at `ix` for an access of `acc-bytes` (`2/4/8/16`).
-  ;; Returns `(buf . (base-reg . imm-byte-off))` where `base-reg` is `R-SLAB`, a pinned `kreg`/`aptr`, or `R-TMP1`.
+  ;; Compute element-byte-scaled address of region `rn` at `ix` for an access of `acc-bytes` (`2/4/8/16`). Returns `(buf . (base-reg . imm-byte-off))` where `base-reg` is `R-SLAB`, a pinned `kreg`/`aptr`, or `R-TMP1`.
   (def- emit-region-addr ((b buf/A64Buf) (ctx StepCtx) (env (map str ra/LocSlot))
                           (rn str) (ix0 ir/IExpr) (acc-bytes i64) (depth i64)) -> (pair buf/A64Buf (pair i64 i64))
     (let* ((r (find-region ctx rn))
@@ -908,8 +902,7 @@
              (mb (mat-op (car ma) ctx ty (car (cdr pb)) 6)))
         (cons (car mb) (cons (cdr ma) (cdr mb))))))
 
-  ;; Evaluate operand `e` with precomputed `DTree` `dt`: returns `(buf . (reg-or-spill-tag . next-depth))`.
-  ;; Register `XVar`s, `XExtract lane 0`, register-forwarded `XIn` wires, pinned constants, and elided guards are ZERO-COPY!
+  ;; Evaluate operand `e` with precomputed `DTree` `dt`: returns `(buf . (reg-or-spill-tag . next-depth))`. Register `XVar`s, `XExtract lane 0`, register-forwarded `XIn` wires, pinned constants, and elided guards are ZERO-COPY!
   (def- eval-op ((b buf/A64Buf) (ctx StepCtx) (env (map str ra/LocSlot)) (wrote (list str))
                  (e ir/Expr) (dt DTree) (depth i64)) -> (pair buf/A64Buf (pair i64 i64))
     (let* ((e0 (unwrap-elided-op ctx e))
@@ -1056,8 +1049,7 @@
         ((and (fx> db da) (fx>= db dm))
          (if (and (ir/ty-vector-p ty) (fx= depth 0) (not (fx= dst 0)) (fx< (var-reg-of env m) 0)
                   (not (expr-uses-vreg-p env a dst)) (not (expr-uses-vreg-p env rhs dst)))
-           ;; Evaluate `rhs` first (depth 0), then `m` into `dst` (depth 1, freeing depth 1), then `a` (depth 1):
-           ;; max eval reg is `max(db, 1 + dm, 1 + da) <= select-depth`, never clobbering `v3..v7` locals!
+           ;; Evaluate `rhs` first (depth 0), then `m` into `dst` (depth 1, freeing depth 1), then `a` (depth 1): max eval reg is `max(db, 1 + dm, 1 + da) <= select-depth`, never clobbering `v3..v7` locals!
            (let* ((pb (eval-op b ctx env wrote rhs tb 0))
                   (d1 (cdr (cdr pb)))
                   (bm (eval-expr-dt (car pb) ctx env wrote m tm dst d1))
@@ -1103,8 +1095,7 @@
   ;; Re-export `collect-fin-vars` from `audio_rt.emit_a64_vec`.
   (def collect-fin-vars ((hs (list ir/Stmt)) (acc (map str bool))) -> (map str bool) (vec/collect-fin-vars hs acc))
 
-  ;; If `e` is `denan(x, fb)` = `XSelect ty (XFCmp FEq ty x x) x fb` with `fb` bit-identical to `rhs` (via O(1) `DTree-id`),
-  ;; return `x`, else `nil`.
+  ;; If `e` is `denan(x, fb)` = `XSelect ty (XFCmp FEq ty x x) x fb` with `fb` bit-identical to `rhs` (via O(1) `DTree-id`), return `x`, else `nil`.
   (def- denan-match-bound-dt ((ty ir/Ty) (e ir/Expr) (te DTree) (tb DTree)) -> (? ir/Expr)
     (match e
       ((ir/XSelect sty (ir/XFCmp (ir/FEq) cty _ _) x _)
@@ -1274,8 +1265,7 @@
                (mb (mat-op (car ma) ctx ty (car (cdr pb)) 6)))
           (ops/emit-ibin (car mb) op ty dst (cdr ma) (cdr mb))))))
 
-  ;; Evaluate float unary expression `XFUn op ty a` directly into `dst` (incl. `FCanon`/`safe32` elision,
-  ;; parallel `fabd+fsub` vector `safe32(a - b)`, and pinned-zero `FFlush`).
+  ;; Evaluate float unary expression `XFUn op ty a` directly into `dst` (incl. `FCanon`/`safe32` elision, parallel `fabd+fsub` vector `safe32(a - b)`, and pinned-zero `FFlush`).
   (def- eval-xfun-dt ((b buf/A64Buf) (ctx StepCtx) (env (map str ra/LocSlot)) (wrote (list str))
                       (op ir/FUn) (ty ir/Ty) (a ir/Expr) (ta DTree) (dst i64) (depth i64)) -> buf/A64Buf
     (let* ((nn (StepCtxRec-nn-vars ctx))
@@ -1591,8 +1581,7 @@
              (ib-th (map str (pair i64 i64))) (ixc-th (map str i64)) (k-th (map str bool)) (l-end i64))
     (CLoopEnd (res StmtResume) (ctx-post StepCtx) (lk (map str bool)) (sl ra/LocSlot) (l-top i64) (l-end i64) (keep-wrote bool)))
 
-  ;; Result of preparing a loop header (`SFor`/`SLoopExit`): either a fast-path finished `buf` + post-loop `ctx`/killed,
-  ;; or body-entry state plus precomputed post-loop `ctx`/`lk` (reused on loop exit without rescanning `body`).
+  ;; Result of preparing a loop header (`SFor`/`SLoopExit`): either a fast-path finished `buf` + post-loop `ctx`/killed, or body-entry state plus precomputed post-loop `ctx`/`lk` (reused on loop exit without rescanning `body`).
   (data LoopPrep
     (LPDone (buf buf/A64Buf) (ctx-post StepCtx) (lk (map str bool)))
     (LPEnter (buf buf/A64Buf) (ctx StepCtx) (ctx-post StepCtx) (lk (map str bool))
@@ -1970,8 +1959,7 @@
            (r (emit-stmts-loop b ctx lp (map) nil (map) nil (ctx-tracked-keys ctx) bm 1 kmap hs 0 t hcap lu (map) nil)))
       (cons (car r) (cons (car (cdr r)) (car (cdr (cdr r)))))))
 
-  ;; Emit segment-hoisted `SLet`s recycling dead hoisted intermediates not referenced by `body-ss` and
-  ;; reserving `max(6, body_peak)` NEON registers for the hot inner frame loop.
+  ;; Emit segment-hoisted `SLet`s recycling dead hoisted intermediates not referenced by `body-ss` and reserving `max(6, body_peak)` NEON registers for the hot inner frame loop.
   (def emit-hoist-stmts-for ((b buf/A64Buf) (ctx StepCtx) (lp ra/LocPool) (hs (list ir/Stmt))
                              (body-ss (list ir/Stmt))) -> (pair buf/A64Buf (pair ra/LocPool (map str ra/LocSlot)))
     (let* ((vlim (ra/lp-vlim lp))

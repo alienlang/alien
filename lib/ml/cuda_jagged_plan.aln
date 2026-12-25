@@ -67,8 +67,7 @@
       (let ((_f (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil)))
         (free-hs! sess (cdr hs)))))
 
-  ;; Loads a verified GPU-IR kernel AST once per cache key, reusing any daemon-resident kernel of the
-  ;; same name (via KERNEL_LIST) so error rollbacks after load never leak or duplicate kernel slots.
+  ;; Loads a verified GPU-IR kernel AST once per cache key, reusing any daemon-resident kernel of the same name (via KERNEL_LIST) so error rollbacks after load never leak or duplicate kernel slots.
   (def- ensure-kernel! ((sess rt/RtSession) (kcache any) (kkey str) (ast any)) -> (pair sym any)
     (!io !fs !net !try)
     (let* ((kc (if (null kcache) (map) kcache))
@@ -87,8 +86,7 @@
                     rl
                     (cons 'ok (cons (cdr rl) (put kc kkey (cdr rl)))))))))))))
 
-  ;; Loads a raw PTX kernel module once per cache key via rt-kernel-load-ptx,
-  ;; reusing any daemon-resident kernel of the same name via KERNEL_LIST.
+  ;; Loads a raw PTX kernel module once per cache key via rt-kernel-load-ptx, reusing any daemon-resident kernel of the same name via KERNEL_LIST.
   (def jagged-ensure-ptx-kernel! ((sess rt/RtSession) (kcache any) (kkey str) (ptx str) (bx i64)) -> (pair sym any)
     (!io !fs !net !try)
     (let* ((kc (if (null kcache) (map) kcache))
@@ -399,8 +397,7 @@
                        (r4 (rt/rt-plan-run sess o-plan-id o-ins nil)))
                   (if (eq (car r4) 'err) r4 (cons 'ok (car (cdr r4))))))))))))
 
-  ;; Runs all layers in sequence using fast (b-cnt > 0) or legacy (b-cnt == 0) dispatch.
-  ;; Returns (ok . (last-x . produced-handles)) or (err . (msg . produced-handles)).
+  ;; Runs all layers in sequence using fast (b-cnt > 0) or legacy (b-cnt == 0) dispatch. Returns (ok . (last-x . produced-handles)) or (err . (msg . produced-handles)).
   (def- hstu-run-layers! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights))
                           (sc HstuScratch) (b-cnt i64) (kid1 i64) (kid2 i64) (o-plan-id i64)
                           (x-cur i64) (cu-in i64) (prod (list i64))) -> (pair sym any) (!io !net !try)
@@ -414,8 +411,7 @@
           (hstu-run-layers! sess cfg (cdr layers) sc b-cnt kid1 kid2 o-plan-id
                             (cdr rl) cu-in (cons (cdr rl) prod))))))
 
-  ;; Captures the L-layer Jagged HSTU forward pass into one CUDA Graph with zero final copy-into.
-  ;; Returns (ok . (gid . (x-last . produced-handles))) or (err . msg).
+  ;; Captures the L-layer Jagged HSTU forward pass into one CUDA Graph with zero final copy-into. Returns (ok . (gid . (x-last . produced-handles))) or (err . msg).
   (def- hstu-capture! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg) (layers (list JaggedHstuLayerWeights))
                        (sc HstuScratch) (b-cnt i64) (kid1 i64) (kid2 i64) (o-plan-id i64)
                        (x-in i64) (cu-in i64)) -> (pair sym any) (!io !net !try)
@@ -554,8 +550,7 @@
            (cat "layer " (str idx) ": has-o-bias is true but b-o handle is 0"))
           (t (hstu-layers-error cfg (cdr layers) (fx+ idx 1)))))))
 
-  ;; Compiles a multi-layer variable-length Jagged HSTU stack into ONE replayable CUDA Graph.
-  ;; Returns (ok . (JaggedHstuStack . kcache1)) or (err . msg) with full rollback on any error.
+  ;; Compiles a multi-layer variable-length Jagged HSTU stack into ONE replayable CUDA Graph. Returns (ok . (JaggedHstuStack . kcache1)) or (err . msg) with full rollback on any error.
   (def jagged-hstu-stack-compile! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg)
                                    (layers (list JaggedHstuLayerWeights))
                                    (x-in i64) (cu-in i64) (kcache any)) -> (pair sym any) (!io !fs !fs-ro !net !try)
@@ -649,8 +644,7 @@
          "dpos-w > 0 requires pos-w > 0 and pos-bias-len > 0")
         (t ""))))
 
-  ;; Prepares, warms up, and captures HSTU_ATTN_BWD into a replayable CUDA Graph.
-  ;; Pass 0 for optional handles (u, du, gamma, beta, dgamma, dbeta, pos-w, dpos-w); pass dy=0 for ungated bwd.
+  ;; Prepares, warms up, and captures HSTU_ATTN_BWD into a replayable CUDA Graph. Pass 0 for optional handles (u, du, gamma, beta, dgamma, dbeta, pos-w, dpos-w); pass dy=0 for ungated bwd.
   (def jagged-hstu-bwd-compile! ((sess rt/RtSession) (cfg pw/JaggedHstuCfg)
                                  (q i64) (k i64) (v i64) (cu i64) (dout i64) (dq i64) (dk i64) (dv i64)
                                  (dy i64) (attn i64) (u i64) (du i64) (mean i64) (rstd i64)

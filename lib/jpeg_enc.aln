@@ -28,9 +28,7 @@
   (import jpeg_enc_geom :as eg)
   (import jpeg_fdct :as fdct)
 
-  ;; ---------------------------------------------------------------------------
   ;; Public options struct, constructors, updaters
-  ;; ---------------------------------------------------------------------------
 
   ;; Baseline DCT JPEG encoding options.
   (struct JpegEncOpts
@@ -121,9 +119,7 @@
   (def jpegencopts-with-max-output-bytes ((opts JpegEncOpts) (cap i64)) -> JpegEncOpts
     (upd-jopts-i64 opts 2 cap))
 
-  ;; ---------------------------------------------------------------------------
   ;; Annex K tables, category LUT, and DQT construction
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds a 64-entry zigzag-ordered scaled DQT table from a natural-order i64-vec base table and quality.
   (def- build-dqt-i64 ((base i64-vec) (zz-nat i64-vec) (q i64) (dst !i64-vec) (k i64)) -> i64-vec
@@ -145,9 +141,7 @@
       (i64-vec-make 64 1)
       (build-dqt-loop base (fdct/zz-to-nat-vec) q (i64-vec-make 64 0) 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Canonical Huffman validation, standard Annex K tables, and Annex K.2 optimizer
-  ;; ---------------------------------------------------------------------------
 
   ;; Checks HUFFVAL uniqueness and legal DC/AC symbol domain across indices 0..n-1.
   (def- check-huffval-loop ((hv i64-vec) (i i64) (n i64) (is-ac bool) (seen !u8-vec)) -> bool
@@ -235,9 +229,7 @@
       "000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
       t))
 
-  ;; Annex K.2 workspace `kw` (length 1156):
-  ;;   0..256: nz-sym, 257..513: nz-freq, 514..770: codesize, 771..1027: others (-1 init),
-  ;;   1028..1091: bits64, 1092..1155: bit-pos
+  ;; Annex K.2 workspace `kw` (length 1156): 0..256: nz-sym, 257..513: nz-freq, 514..770: codesize, 771..1027: others (-1 init), 1028..1091: bits64, 1092..1155: bit-pos
 
   ;; Compacts non-zero frequencies from hst[foff .. foff+255] into kw, appending pseudo-symbol 256 (freq=1).
   (def- compact-freqs! ((hst &i64-vec) (foff i64) (s i64) (cnt i64) (kw !i64-vec)) -> !i64-vec
@@ -352,9 +344,7 @@
                        (hv (fill-huffval! k5 0 m (i64-vec-make m 0))))
                   (jpeg-enc-validate-dht bits hv is-ac)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bounded output buffer and MSB-first entropy bit writer (header in out[0..63])
-  ;; ---------------------------------------------------------------------------
   ;; Header u32 slots in out[0..63]:
   ;;   0: pos (>= 64), 4: cap, 8: max-off (64 + max-out), 12: bb-lo, 16: bb-hi,
   ;;   20: bc (0..56), 24: err (0=ok, 1=cap, 2=coef), 28: dc0+2048, 32: dc1+2048,
@@ -443,9 +433,7 @@
                ((o1 !u8-vec) (set-bb-bc! out 0 0)))
           (put-ent-byte! o1 b)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Marker emission (SOI, APP0, DQT, SOF0, DRI, DHT, SOS, EOI)
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes bytes from an i64-vec[i..n-1] into out.
   (def- put-i64-bytes! ((out !u8-vec) (v i64-vec) (i i64) (n i64)) -> !u8-vec
@@ -495,9 +483,7 @@
                            (put-raw! (put-raw! (put-raw! (put-raw! (put-raw! (put-raw! o1 1) 0) 2) 17) 3) 17))))
       (put-raw! (put-raw! (put-raw! o2 0) 63) 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Strip preparation (chunked or contiguous img/Image, zero flattening)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns (src-u8-vec . byte-offset) for row y, clamping y >= h to bottom row h - 1.
   (def- row-slice ((im img/Image) (y i64) (h i64) (row-b i64)) -> (pair u8-vec i64)
@@ -533,8 +519,7 @@
   (def- prep-y420-strip-r5! ((strip !u8-vec) (pw i64) (im-bytes &u8-vec) (y0 i64) (row-b i64) (w i64)) -> !u8-vec
     (u8-vec-png-unfilter-row 11 11 strip pw im-bytes (fx* y0 row-b) im-bytes row-b w))
 
-  ;; Fills 16-row Y420 MCU strip: Y at 0 (16*pw), Cb_ds at 16*pw (8*cw), Cr_ds at 20*pw (8*cw).
-  ;; Fast path: single-call R5 flt=11 bpp=11 when contiguous RGB8 with w == pw and y0+16 <= h (ZERO temp alloc!).
+  ;; Fills 16-row Y420 MCU strip: Y at 0 (16*pw), Cb_ds at 16*pw (8*cw), Cr_ds at 20*pw (8*cw). Fast path: single-call R5 flt=11 bpp=11 when contiguous RGB8 with w == pw and y0+16 <= h (ZERO temp alloc!).
   (def- prep-y420-strip! ((im img/Image) (w i64) (h i64) (row-b i64) (pw i64)
                           (y0 i64) (cr i64) (strip !u8-vec)) -> !u8-vec
     (cond
@@ -576,9 +561,7 @@
       (prep-strip-im! sub (enccfg-im cfg) (enccfg-w cfg) (enccfg-h cfg) (enccfg-row-b cfg) (enccfg-pad-w cfg)
                       (fxshl my (if (eq sub 'y420) 4 3)) strip)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pass 1: Frequency histogram counting (single flat !i64-vec hst, len 1168)
-  ;; ---------------------------------------------------------------------------
   ;; hst layout:
   ;;   0..63: fdct ws (0 = last-nz after Pass 2), 64..127: quantized zz, 128: err, 129..131: dc0..dc2,
   ;;   132: rst-rem, 133: total-mcus, 144..399: df0, 400..655: af0,
@@ -681,8 +664,7 @@
              (mrem (fx- (fx- (i64-vec-ref h5 133) 1) mcu-idx)))
         (count-row-y420! cfg strip my (fx+ mx 1) (fx+ mcu-idx 1) (count-step-dri! (enccfg-dri cfg) mrem h5)))))
 
-  ;; Runs Pass 1 strip-by-strip to collect DC/AC frequency histograms, then builds optimized DHTs and emits Pass 2
-  ;; reusing the single strip buffer in-place (zero second strip allocation).
+  ;; Runs Pass 1 strip-by-strip to collect DC/AC frequency histograms, then builds optimized DHTs and emits Pass 2 reusing the single strip buffer in-place (zero second strip allocation).
   (def- pass1-and-emit! ((cfg EncCfg) (my i64) (mcu-idx i64) (strip !u8-vec) (hst !i64-vec)) -> (res/Result str str)
     (if (or (fx>= my (enccfg-mcu-rows cfg)) (not (fx= (i64-vec-ref hst 128) 0)))
       (match (build-opt-huff-set cfg hst)
@@ -695,9 +677,7 @@
                               (count-row-1x1! cfg s1 0 mcu-idx hst))))
         (pass1-and-emit! cfg (fx+ my 1) (fx+ mcu-idx (enccfg-mcu-cols cfg)) s1 h1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pass 2 (and 1-pass fast): Entropy emission
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits one Huffman symbol plus optional amplitude bits (0..11) in a single bit-writer update.
   (def- emit-sym-val! ((out !u8-vec) (ht HuffTbl) (sym-v i64) (val i64) (cat i64)) -> !u8-vec
@@ -868,9 +848,7 @@
                              (emit-row-1x1! cfg s1 0 mcu-idx dc0 ac0 dc1 ac1 (i64-vec-make 128 0) out))))
         (pass2-loop! cfg (fx+ my 1) (fx+ mcu-idx (enccfg-mcu-cols cfg)) dc0 ac0 dc1 ac1 s1 o1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Input validation and top-level orchestration
-  ;; ---------------------------------------------------------------------------
 
   ;; Verifies row-aligned chunked Image backing lengths match height and row-bytes.
   (def- check-chunks ((chunks (vec u8-vec)) (i i64) (n i64) (rem i64) (crows i64) (row-b i64)) -> bool
@@ -1461,8 +1439,7 @@
             (let (((tb2 !u8-vec) (sync-dc-from-ft! tb1 ft)))
               (append-tok-hist! ft 16 ntoks (u8-vec-u32-at tb2 0) tb2)))))))
 
-  ;; Rejects guaranteed max-output-bytes overflow (every token emits >=1 bit -> pos-4160 > 32*max-out proves overflow),
-  ;; bails (err=3) if projected tokens > 64 MiB, and pre-grows once at row 1 bounded by min(cap-lim, 4 MiB).
+  ;; Rejects guaranteed max-output-bytes overflow (every token emits >=1 bit -> pos-4160 > 32*max-out proves overflow), bails (err=3) if projected tokens > 64 MiB, and pre-grows once at row 1 bounded by min(cap-lim, 4 MiB).
   (def- opt-tb-budget! ((tb !u8-vec) (my1 i64) (mrows i64) (tok-lim i64) (cap-lim i64)) -> !u8-vec
     (let ((pos (u8-vec-u32-at tb 0)))
       (cond

@@ -36,9 +36,7 @@
           kimi-load! kimi-load-dir! kimi-max-ctx kimi-max-ctx-kv kimi-layer-name)
   (import internal_util :as _iu)
 
-  ;; ---------------------------------------------------------------------------
   ;; Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Unwraps an (ok . v) result or raises with context.
   (def- ok! ((what str) (r (pair sym any))) -> any
@@ -52,16 +50,12 @@
   (def- w4-bytes ((n i64) (k i64)) -> i64
     (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 4 (fx* n (fx/ k 128)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Configuration
-  ;; ---------------------------------------------------------------------------
 
-  ;; A parsed checkpoint configuration: the DeepSeek-V3 architecture, whether the projections are blockwise FP8, and
-  ;; the declared model type.
+  ;; A parsed checkpoint configuration: the DeepSeek-V3 architecture, whether the projections are blockwise FP8, and the declared model type.
   (struct KimiCkpt (cfg ds/DsConfig) (fp8 bool) (model-type str))
 
-  ;; Problem with a quantization_config map (nil: none), or "" when the loader supports it. Only blockwise FP8-E4M3
-  ;; with [128, 128] blocks (or unquantized BF16) is accepted: other formats belong to deepseek_r1_tp8's loader.
+  ;; Problem with a quantization_config map (nil: none), or "" when the loader supports it. Only blockwise FP8-E4M3 with [128, 128] blocks (or unquantized BF16) is accepted: other formats belong to deepseek_r1_tp8's loader.
   (def- quant-problem ((q any)) -> str
     (if (null q)
       ""
@@ -74,8 +68,7 @@
            "FP8 weight_block_size must be [128, 128]")
           (t "")))))
 
-  ;; Parses a Kimi-K2 / DeepSeek-V3 config.json: (ok . KimiCkpt) or (err . msg). The architecture checks are
-  ;; deepseek_r1_tp8's (MLA geometry, noaux_tc sigmoid routing, E <= 512); this adds the FP8 format checks.
+  ;; Parses a Kimi-K2 / DeepSeek-V3 config.json: (ok . KimiCkpt) or (err . msg). The architecture checks are deepseek_r1_tp8's (MLA geometry, noaux_tc sigmoid routing, E <= 512); this adds the FP8 format checks.
   (def kimi-parse-config-json ((src str)) -> (pair sym any)
     (let ((pc (ds/ds-parse-config-json src)) (dec (sj/decode src)))
       (if (or (eq (car pc) 'err) (not (eq (car dec) 'ok)))
@@ -90,9 +83,7 @@
     (let ((raw (xa-try (lambda () (read-file (sh/path-join dir "config.json"))))))
       (if (eq (at raw 0) 'ok) (kimi-parse-config-json (at raw 1)) (cons 'err "kimi_k2_1t_tp8: missing config.json"))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Memory plan
-  ;; ---------------------------------------------------------------------------
 
   ;; Resident bytes of one rank: W4T routed experts, the BF16 rest, their total and the latent-cache bytes per token
   ;; (576 bf16 values per layer, replicated on every rank), and with the opt-in FP8 latent cache (644 bytes per layer:
@@ -130,9 +121,7 @@
     (let ((per (fx* b (fx* (ds/ds-kv-row-bytes kv8) (ds/dsconfig-n-layers c)))))
       (if (fx<= per 0) 0 (fx* 16 (fx/ (fx/ budget per) 16)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Loading (FP8 windows dequantized on the GPU, FP8 experts quantized to W4T on the GPU)
-  ;; ---------------------------------------------------------------------------
 
   ;; KIMI_LOAD_WINDOW of rows [r0, r0 + nr) x columns [c0, c0 + nc) of tensor name into dst at element offset off.
   (def- window! ((sess rt/RtSession) (fid i64) (name str) (r0 i64) (nr i64) (c0 i64) (nc i64) (dst i64) (off i64))
@@ -181,8 +170,7 @@
             (whole! sess fid (kimi-layer-name l "self_attn.kv_a_layernorm.weight") "bf16")
             wa wqb wuk wuv wo)))
 
-  ;; SwiGLU slice under prefix ("mlp" or "mlp.shared_experts"): gate rows then up rows [r0, r0 + n) as one [2n, D]
-  ;; matrix and down columns [r0, r0 + n) as [D, n]: (gu . dn).
+  ;; SwiGLU slice under prefix ("mlp" or "mlp.shared_experts"): gate rows then up rows [r0, r0 + n) as one [2n, D] matrix and down columns [r0, r0 + n) as [D, n]: (gu . dn).
   (def- load-mlp! ((sess rt/RtSession) (fid i64) (l i64) (prefix str) (r0 i64) (n i64) (d i64)) -> (pair i64 i64)
     (!io !net !try)
     (let ((gu (l3/l3-alloc! sess "bf16" (fx* (fx* 2 n) d))))
@@ -269,8 +257,7 @@
                (let ((p (rt/rt-epoch-pop sess (ds/dsmodel-handles (cdr r))))) (if (eq (car p) 'err) p r))
                (let ((_p (rt/rt-epoch-pop sess nil))) r)))))))
 
-  ;; Loads a Hugging Face Kimi-K2 directory for rank `rank` of `world` on process group pg (expert-TP width <= etp-max,
-  ;; 0 = automatic: 8 on Kimi-K2, every rank holding a 256-wide slice of all 384 experts): (ok . ds/DsModel).
+  ;; Loads a Hugging Face Kimi-K2 directory for rank `rank` of `world` on process group pg (expert-TP width <= etp-max, 0 = automatic: 8 on Kimi-K2, every rank holding a 256-wide slice of all 384 experts): (ok . ds/DsModel).
   (def kimi-load-dir! ((sess rt/RtSession) (dir str) (rank i64) (world i64) (pg i64) (etp-max i64)) -> (pair sym any)
     (!io !fs-ro !net !try)
     (let* ((idx (sh/path-join dir "model.safetensors.index.json"))

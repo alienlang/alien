@@ -25,8 +25,7 @@
           optim-adamw-step! optim-adamw-multi-line optim-adamw-multi-step!
           optim-adamw-amp-multi-line optim-adamw-amp-multi-step! optim-grad-norm-multi-line)
   (import internal_util :as _iu)
-  ;; A packed list: runtime list id, kind ("G" "ADAM" "AMP" "SGD"), private device
-  ;; descriptor size in bytes, CTA count, total elements and per-CTA chunk.
+  ;; A packed list: runtime list id, kind ("G" "ADAM" "AMP" "SGD"), private device descriptor size in bytes, CTA count, total elements and per-CTA chunk.
   (struct OptimList
     (lid i64)
     (kind str)
@@ -76,8 +75,7 @@
   ;; Accumulates the bitmask of a flag-name list.
   (def- flags-go ((names (list sym)) (acc i64)) -> i64
     (if (null names) acc (flags-go (cdr names) (fxor acc (flag-bit (car names))))))
-  ;; Optimizer launch flags from names: use-norm use-scaler decoupled (AdamW) / nesterov (SGD)
-  ;; zero-grad scaler-update lr-from-state no-advance.
+  ;; Optimizer launch flags from names: use-norm use-scaler decoupled (AdamW) / nesterov (SGD) zero-grad scaler-update lr-from-state no-advance.
   (def optim-flags ((names (list sym))) -> i64
     (flags-go names 0))
   ;; Grad-norm launch flags: use-scaler (unscale by 1/scale), no-finalize (accumulate only).
@@ -196,9 +194,7 @@
       ((null ts) t)
       ((fx= (length (car ts)) ar) (tuples-arity-ok-p (cdr ts) ar))
       (t nil)))
-  ;; One-call setup: NEW + batched ADD + optional per-tensor wd + PACK.
-  ;; kind: "G" (grad), "ADAM" (param grad m v), "AMP" (master grad-bf16 m v model-bf16),
-  ;; "SGD" (param grad momentum-buf). wds: nil or one f64 per tuple (negative = default).
+  ;; One-call setup: NEW + batched ADD + optional per-tensor wd + PACK. kind: "G" (grad), "ADAM" (param grad m v), "AMP" (master grad-bf16 m v model-bf16), "SGD" (param grad momentum-buf). wds: nil or one f64 per tuple (negative = default).
   (def optim-pack-list! ((sess rt/RtSession) (kind str) (tuples (list (list i64))) (wds (list f64)) (chunk i64))
     -> (pair sym any) (!io !net !try)
     (let ((ar (kind-arity kind))
@@ -258,8 +254,7 @@
                                (flags i64) (tuples (list (list str)))) -> str
     (string-join (cons "ADAMW_MULTI_STEP" (cons state-ref (cons (str lr) (cons (str beta1) (cons (str beta2)
       (cons (str eps) (cons (str wd) (cons (str flags) (cons (str (length tuples)) (flatten-ref-tuples tuples nil)))))))))) " "))
-  ;; Formats one ADAMW_AMP_MULTI_STEP plan op line from state ref, hyperparams, flags, and
-  ;; ((master grad m v model) ...) 5-element ref tuples (f32 master/m/v, bf16 grad/model).
+  ;; Formats one ADAMW_AMP_MULTI_STEP plan op line from state ref, hyperparams, flags, and ((master grad m v model) ...) 5-element ref tuples (f32 master/m/v, bf16 grad/model).
   (def optim-adamw-amp-multi-line ((state-ref str) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64)
                                    (flags i64) (tuples (list (list str)))) -> str
     (string-join (cons "ADAMW_AMP_MULTI_STEP" (cons state-ref (cons (str lr) (cons (str beta1) (cons (str beta2)
@@ -280,8 +275,7 @@
           (cat (string-join (list "ADAMW_AMP_MULTI_STEP" (str state) (str lr) (str beta1) (str beta2)
                                   (str eps) (str wd) (str flags) (str (length tuples))) " ")
                " " (join-handles (flatten-go tuples nil)))))
-  ;; Full 2-launch AdamW training-step tail: grad norm (clip at max-norm, 0 = off) then the
-  ;; fused AdamW with found_inf skip, optional GradScaler unscale/update and zero-grad.
+  ;; Full 2-launch AdamW training-step tail: grad norm (clip at max-norm, 0 = off) then the fused AdamW with found_inf skip, optional GradScaler unscale/update and zero-grad.
   (def optim-adamw-step! ((sess rt/RtSession) (l OptimList) (state i64) (lr f64) (beta1 f64) (beta2 f64)
                           (eps f64) (wd f64) (max-norm f64) (use-scaler bool) (zero-grad bool))
     -> (pair sym any) (!io !net !try)

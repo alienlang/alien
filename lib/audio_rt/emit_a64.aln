@@ -85,8 +85,7 @@
   (def- glim-of-prog ((p sc/Program)) -> i64
     (if (null (sc/program-banks p)) 10 6))
 
-  ;; Emit segment-hoisted `SLet`s FIRST, then promote eligible `KState` slots strictly within remaining free NEON
-  ;; and GPR registers (with copy-propagation and post-promotion `stmts-peak-regs` spill-free verification!).
+  ;; Emit segment-hoisted `SLet`s FIRST, then promote eligible `KState` slots strictly within remaining free NEON and GPR registers (with copy-propagation and post-promotion `stmts-peak-regs` spill-free verification!).
   (def- emit-seg-hoist ((b buf/A64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (rem-b i64)
                         (post-vlim i64) (post-glim i64) (eval-base i64) (loc-base i64) (out-base i64)
                         (out-map (map i64 i64)) (dmap (map str i64)) (base-nn (map str bool)) (lp ex/LocPool)
@@ -331,8 +330,7 @@
                                eval-base loc-base out-base out-map xf-map dmap lp
                                vconsts sconsts gconsts dcur-regs out-regs do-all io-ptrs safe-outs))))))
 
-  ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + w25) * 4`,
-  ;; skipping outputs already written directly by `SOut` (`do-all`) and NaN checks via precomputed `nn-outs`.
+  ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + w25) * 4`, skipping outputs already written directly by `SOut` (`do-all`) and NaN checks via precomputed `nn-outs`.
   (def- emit-out-writes ((b buf/A64Buf) (p sc/Program) (ows (list sc/Wire)) (c i64)
                          (ctx ex/StepCtx) (do-all (map i64 (map i64 (pair i64 bool))))
                          (io-ptrs (map i64 i64)) (nn-outs (map i64 (map i64 bool)))) -> buf/A64Buf
@@ -643,8 +641,7 @@
 
   ;; ---- Main `process` / `process_interleaved` leaf emitter with exact AAPCS64 frame ----
 
-  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`).
-  ;; Returns `(res/Err ...)` if the computed AAPCS64 stack frame exceeds the section 6.1 4 KiB ceiling.
+  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`). Returns `(res/Err ...)` if the computed AAPCS64 stack frame exceeds the section 6.1 4 KiB ceiling.
   (def- emit-process-fn ((p sc/Program) (interleaved bool)) -> (res/Result buf/A64Buf str)
     (let* ((k (sc/program-kernel p))
            (maxf (ir/kernel-max-frames k))
@@ -864,8 +861,7 @@
               (b2 (buf/buf-emit (buf/b-add-off b1 16 19 ho 16) (enc/enc-str-fp-reg 4 0 16 15))))
          (emit-a64-cas-hist-missing b2 p cs hoff hw (fx+ c 1) ci)))))
 
-  ;; Load `io_in[ip][w25]` -> `io_out[op][w25]` (and optional `hist[ip][w1]` when `hw > 0` and `ip < ci`),
-  ;; reusing precomputed `x17 = w25 << 2`, `x15 = w1 << 2`, and hoisted channel base registers in `bmap`.
+  ;; Load `io_in[ip][w25]` -> `io_out[op][w25]` (and optional `hist[ip][w1]` when `hw > 0` and `ip < ci`), reusing precomputed `x17 = w25 << 2`, `x15 = w1 << 2`, and hoisted channel base registers in `bmap`.
   (def- emit-a64-cas-seed-chans ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan))
                                  (hoff i64) (hw i64) (ci i64) (bmap (map i64 i64))) -> buf/A64Buf
     (if (null cs) b
@@ -1217,8 +1213,7 @@
       (let ((r (emit-a64-cas-one-scalar b p (car cs) ctx0 henv sl-s0 lp)))
         (emit-a64-cas-tail-list (car r) p (cdr cs) ctx0 henv sl-s0 (cdr r)))))
 
-  ;; Emit 4-stage diagonal wavefront NEON (`TF32x4`) for 1 or 2 lockstep channels + scalar tail fallback.
-  ;; Emits exact `2 + 2 * len(cs)` natural loops (outer group `g`, steady-state wavefront, + 2 per channel tail).
+  ;; Emit 4-stage diagonal wavefront NEON (`TF32x4`) for 1 or 2 lockstep channels + scalar tail fallback. Emits exact `2 + 2 * len(cs)` natural loops (outer group `g`, steady-state wavefront, + 2 per channel tail).
   (def- emit-a64-wf-group ((b buf/A64Buf) (p sc/Program) (cs (list opt/CascadeChan)) (v4s (list (list ir/Stmt)))
                            (ctx0 ex/StepCtx) (henv (map str ex/LocSlot)) (lp ex/LocPool))
       -> (pair buf/A64Buf ex/LocPool)
@@ -1513,8 +1508,7 @@
                   (cons bper (cdr rev))))
                (t (emit-a64-gen-seg b27 p sts nb 2048 eval-base loc-base out-base out-map xf-map dmap ctx-io (cdr rev)))))
            (b38 (car rseg))
-           ;; 5. Phase 2: crossfade retirement FIRST (matching Lean `AdspModel.lean.in`), then periodic steps!
-           ;; Reset non-hoisted locals back to `lp` (all hoisted invariants are dead after inner frame loop!).
+           ;; 5. Phase 2: crossfade retirement FIRST (matching Lean `AdspModel.lean.in`), then periodic steps! Reset non-hoisted locals back to `lp` (all hoisted invariants are dead after inner frame loop!).
            (lp-p2 (ex/lp-reset-to lp (cdr rseg)))
            (rxf (xf/emit-phase2-xf b38 p (sc/program-banks p) eval-base loc-base out-base tmp-off out-map dmap lp-p2))
            (rpr (emit-phase2-per (car rxf) p sts 0 0 0 nb eval-base loc-base out-base out-map dmap (cdr rxf)))
@@ -1595,8 +1589,7 @@
           (let ((errs (au/audit-a64-elf p bs)))
             (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: elf audit failed: " (car errs))))))))))
 
-  ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`)
-  ;; for `platform` (`om/PLAT-MACOS`, `om/PLAT-IOS`, or `om/PLAT-IOSSIM`) with explicit packed `minos` version.
+  ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`) for `platform` (`om/PLAT-MACOS`, `om/PLAT-IOS`, or `om/PLAT-IOSSIM`) with explicit packed `minos` version.
   (def emit-a64-macho-minos ((p sc/Program) (platform i64) (minos i64)) -> (res/Result str str)
     (match (emit-a64-parts p)
       ((res/Err m) (res/Err m))
@@ -1608,7 +1601,6 @@
           (let ((errs (au/audit-a64-macho p platform bs)))
             (if (null errs) (res/Ok bs) (res/Err (cat "emit_a64: macho audit failed: " (car errs))))))))))
 
-  ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`)
-  ;; for `platform` using freestanding defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 12.0`).
+  ;; Emit and fail-closed section 6.5/6.6 audit a freestanding `arm64` Mach-O relocatable object (`MH_OBJECT`, `.o`) for `platform` using freestanding defaults (`macOS 11.0`, `iOS 12.0`, `iOS Simulator 12.0`).
   (def emit-a64-macho ((p sc/Program) (platform i64)) -> (res/Result str str)
     (emit-a64-macho-minos p platform (om/default-minos platform))))

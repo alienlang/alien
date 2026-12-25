@@ -23,8 +23,7 @@
   ;; A name in scope: its value type, and whether it is a loop counter (read only through index expressions).
   (struct Local (name str) (ty ir/Ty) (counter bool))
 
-  ;; The checking context of one step: the kernel, the step, its label for messages, and the regions the kernel
-  ;; uses as delay lines.
+  ;; The checking context of one step: the kernel, the step, its label for messages, and the regions the kernel uses as delay lines.
   (struct Ctx (k ir/Kernel) (st ir/Step) (label str) (lines (list str)))
 
   ;; The name in scope, or nil.
@@ -47,8 +46,7 @@
   ;; Prefix a message with the step's label.
   (def- err ((c Ctx) (m str)) -> (res/Result ir/Ty str) (res/Err (cat (ctx-label c) ": " m)))
 
-  ;; Why a step may not read region rn, or "": its own state or scratch, or a param, bank, table, or constant
-  ;; region, and never a delay line.
+  ;; Why a step may not read region rn, or "": its own state or scratch, or a param, bank, table, or constant region, and never a delay line.
   (def- read-error ((c Ctx) (rn str)) -> str
     (let ((r (ir/kernel-find-region (ctx-k c) rn)))
       (cond
@@ -69,8 +67,7 @@
             ((and (ir/rkind-node-owned-p (ir/region-kind r)) (equal (ir/region-owner r) (ir/step-node (ctx-st c)))) "")
             (t (cat "a step may write only its own state and scratch, not '" rn "'")))))
 
-  ;; Why region rn is not a delay line of this step's node, or "": its own state region of f32 elements whose
-  ;; count is a positive power of two.
+  ;; Why region rn is not a delay line of this step's node, or "": its own state region of f32 elements whose count is a positive power of two.
   (def- line-error ((c Ctx) (rn str)) -> str
     (let ((r (ir/kernel-find-region (ctx-k c) rn)))
       (cond ((null r) (cat "unknown delay line '" rn "'"))
@@ -275,8 +272,7 @@
   ;; A scratch write: the region, the index expression (naming only loop counters in scope), and its lanes.
   (struct Wr (region str) (idx ir/IExpr) (w i64))
 
-  ;; Facts that hold on every path at a program point: the scratch writes seen, the scratch regions written in
-  ;; full, and the output ports written.
+  ;; Facts that hold on every path at a program point: the scratch writes seen, the scratch regions written in full, and the output ports written.
   (struct Facts (writes (list Wr)) (full (list str)) (outs (list i64)))
 
   ;; True when region rn is a scratch region (the permission table already limits a step to its own).
@@ -341,8 +337,7 @@
       (cons f acc)
       (let ((r (flow1 c cs f (car ss) acc))) (flow c cs (car r) (cdr ss) (cdr r)))))
 
-  ;; The facts after one statement and the undominated reads in it. A write is recorded only when its index
-  ;; names loop counters alone; a loop whose trip limit is below 1 contributes nothing.
+  ;; The facts after one statement and the undominated reads in it. A write is recorded only when its index names loop counters alone; a loop whose trip limit is below 1 contributes nothing.
   (def- flow1 ((c Ctx) (cs (list str)) (f Facts) (s ir/Stmt) (acc (list str))) -> (pair Facts (list str))
     (match s
       ((ir/SLet _ _ e) (cons f (append acc (expr-reads c cs f e))))
@@ -412,8 +407,7 @@
       (and (or (map-get cmap (cat rn ":" (cat (str s) ":" (cat (str w) ":" (str cur))))) nil)
            (has-all-chunks-p cmap rn s w (fx+ cur w)))))
 
-  ;; The number of leading elements a write sweeping counter v over n iterations covers: index v with w lanes
-  ;; covers n + w - 1, index w * v with w lanes covers w * n, and multi-chunk `s * v + {0, w, ..., s - w}` covers s * n.
+  ;; The number of leading elements a write sweeping counter v over n iterations covers: index v with w lanes covers n + w - 1, index w * v with w lanes covers w * n, and multi-chunk `s * v + {0, w, ..., s - w}` covers s * n.
   (def- sweep ((cmap (map str bool)) (x Wr) (v str) (n i64)) -> i64
     (let ((w (wr-w x)))
       (match (wr-idx x)
@@ -482,8 +476,7 @@
   (def- kernel-lines ((sts (list ir/Step)) (acc (list str))) -> (list str)
     (if (null sts) acc (kernel-lines (cdr sts) (stmt-lines (ir/step-body (car sts)) acc))))
 
-  ;; Every structure violation of one step: typing and the dialect, the permission table, scratch dominance,
-  ;; and definite assignment of the outputs.
+  ;; Every structure violation of one step: typing and the dialect, the permission table, scratch dominance, and definite assignment of the outputs.
   (def step-check ((k ir/Kernel) (st ir/Step)) -> (list str)
     (let* ((c (make-ctx k st (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)")
                         (kernel-lines (ir/kernel-steps k) nil)))

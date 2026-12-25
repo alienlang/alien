@@ -55,8 +55,7 @@
                    (if (eq dt 'f32) "64" "32") "==0, D<=256)")))
       (t t)))
 
-  ;; True when every element index of a launch fits the kernels' 32-bit index math: rows (BH * S) of row stride ld
-  ;; plus the largest column offset cols stay below 2^32 (overflow-free in 61-bit fixnum math).
+  ;; True when every element index of a launch fits the kernels' 32-bit index math: rows (BH * S) of row stride ld plus the largest column offset cols stay below 2^32 (overflow-free in 61-bit fixnum math).
   (def fa-index-ok-p ((rows i64) (ld i64) (cols i64)) -> bool
     (and (fx>= rows 0) (fx>= ld 0) (fx>= cols 0)
          (fx< rows 4294967296) (fx< ld 4294967296) (fx< cols 4294967296)
@@ -155,8 +154,7 @@
   (def- addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
     (list (_cu/ins (cat "mul.wide.u32 " out ", " idx ", " (str esz))) (_cu/ins (cat "add.u64 " out ", " out ", " base))))
 
-  ;; Thread index prologue: r0 tid, r1 lane, r2 warp, r3 g = lane / 4, r4 t = lane % 4, r5 bh = ctaid.x,
-  ;; r6 = bh * s (first row of the head), r12 = shared base.
+  ;; Thread index prologue: r0 tid, r1 lane, r2 warp, r3 g = lane / 4, r4 t = lane % 4, r5 bh = ctaid.x, r6 = bh * s (first row of the head), r12 = shared base.
   (def- tid-prologue ((s i64) (smem bool)) -> (list str)
     (append
       (list (_cu/ins "mov.u32 %r0, %tid.x") (_cu/ins "and.b32 %r1, %r0, 31") (_cu/ins "shr.u32 %r2, %r0, 5")
@@ -198,15 +196,13 @@
     (append (list (_cu/ins "mov.u32 %r191, %nctaid.x") (_cu/ins "mul.wide.u32 %rd74, %r191, 256") (_cu/ins (cat "add.u64 %rd74, %rd74, " n)))
             (chk-gt "%rd74" "4294967296")))
 
-  ;; Checks: slice name holds the row block (rows - 1) * ld + off + w (rows - 1 in %rd71; ld / off u32 registers,
-  ;; off "" for none), with 32-bit element indices.
+  ;; Checks: slice name holds the row block (rows - 1) * ld + off + w (rows - 1 in %rd71; ld / off u32 registers, off "" for none), with 32-bit element indices.
   (def- chk-rows ((name str) (ld str) (off str) (w i64)) -> (list str)
     (append (list (_cu/ins (cat "cvt.u64.u32 %rd74, " ld)) (_cu/ins "mul.lo.u64 %rd73, %rd71, %rd74"))
             (if (equal off "") nil (list (_cu/ins (cat "cvt.u64.u32 %rd74, " off)) (_cu/ins "add.u64 %rd73, %rd73, %rd74")))
             (cons (_cu/ins (cat "add.u64 %rd73, %rd73, " (str w))) (chk-len name "%rd73" t))))
 
-  ;; Guard head: %p125 = blockDim.x != threads, gridDim.y != 1, gridDim.z != 1 or rows > 2^32; %rd70 = rows =
-  ;; gridDim.x * s, %rd71 = rows - 1, %rd72 = gridDim.x * d, %r191 = gridDim.x.
+  ;; Guard head: %p125 = blockDim.x != threads, gridDim.y != 1, gridDim.z != 1 or rows > 2^32; %rd70 = rows = gridDim.x * s, %rd71 = rows - 1, %rd72 = gridDim.x * d, %r191 = gridDim.x.
   (def- chk-head ((threads i64) (s i64) (d i64)) -> (list str)
     (append (list (_cu/ins "mov.u32 %r190, %ntid.x") (_cu/ins (cat "setp.ne.u32 %p125, %r190, " (str threads)))
                   (_cu/ins "mov.u32 %r191, %nctaid.x") (_cu/ins (cat "mul.wide.u32 %rd70, %r191, " (str s)))
@@ -223,8 +219,7 @@
   (def- map-ins ((pre str) (xs (list str))) -> (list str)
     (if (null xs) nil (cons (_cu/ins (cat pre (car xs))) (map-ins pre (cdr xs)))))
 
-  ;; %p127 = every base (u64 register) 16-byte aligned and every u32 register a multiple of unit elements, so every
-  ;; cp.async / v4 / v2 / b32 global access of a body is naturally aligned.
+  ;; %p127 = every base (u64 register) 16-byte aligned and every u32 register a multiple of unit elements, so every cp.async / v4 / v2 / b32 global access of a body is naturally aligned.
   (def- vec-ok ((bases (list str)) (u32s (list str)) (unit i64)) -> (list str)
     (append (list (_cu/ins "mov.u64 %rd75, 0")) (map-ins "or.b64 %rd75, %rd75, " bases)
             (list (_cu/ins "and.b64 %rd75, %rd75, 15") (_cu/ins "setp.eq.u64 %p127, %rd75, 0") (_cu/ins "mov.u32 %r192, 0"))
@@ -262,8 +257,7 @@
   (def- last-op ((s str) (i i64)) -> str
     (let ((j (string-find s ", " i))) (if (fx< j 0) (sub s i (len s)) (last-op s (fx+ j 2)))))
 
-  ;; 16-byte cp.async [dst], [src], 16, sz (sz 16 copies, 0 zero-fills; issued unpredicated) as a non-unrolled loop
-  ;; of 2-byte copies (label Lfa_c<n>), so the scalar path stages through one register.
+  ;; 16-byte cp.async [dst], [src], 16, sz (sz 16 copies, 0 zero-fills; issued unpredicated) as a non-unrolled loop of 2-byte copies (label Lfa_c<n>), so the scalar path stages through one register.
   (def- cp-scalar ((b str) (n i64)) -> (list str)
     (let ((dst (addr-at b 0)) (src (addr-at b (string-find b "]" 0))) (lbl (cat "Lfa_c" (str n))))
       (list (_cu/ins (cat "setp.ne.u32 %p126, " (last-op b 0) ", 0")) (_cu/ins "mov.u32 %r193, 0") (cat lbl ":") (_cu/ins ".pragma \"nounroll\"")
@@ -293,8 +287,7 @@
       (list (_cu/ins (cat pp "ld.global.nc.u16 %r190, " (adr a 0))) (_cu/ins (cat pp "ld.global.nc.u16 %r191, " (adr a 2)))
             (_cu/ins "shl.b32 %r191, %r191, 16") (_cu/ins (cat pp "or.b32 " r ", %r190, %r191")))))
 
-  ;; Scalar form of body line n ("  [@p ]op args;"): 16-byte cp.async and v4 / v2 / b32 global accesses become 2-byte
-  ;; (16-bit data) or 4-byte (f32) accesses with the same predicate, registers and zero fill.
+  ;; Scalar form of body line n ("  [@p ]op args;"): 16-byte cp.async and v4 / v2 / b32 global accesses become 2-byte (16-bit data) or 4-byte (f32) accesses with the same predicate, registers and zero fill.
   (def- scalar-line ((l str) (n i64)) -> (list str)
     (let* ((s (sub l 2 (fx- (len l) 1))) (pp (if (fx= (byte s 0) 64) (sub s 0 (fx+ (string-find s " " 0) 1)) ""))
            (b (sub s (len pp) (len s))) (c (if (fx> (len b) 0) (byte b 0) 0)))
@@ -319,8 +312,7 @@
   (def- scalar-body ((ls (list str)) (n i64) (acc (list str))) -> (list str)
     (if (null ls) (reverse acc) (scalar-body (cdr ls) (fx+ n 1) (_cu/rev-prepend (scalar-line (car ls) n) acc))))
 
-  ;; A guarded kernel: header, parameter loads, launch guard + %p127 lines pre, then the body twice: (body t) with every
-  ;; vector access aligned and the scalar form of (body nil) for element-aligned bases, strides or column offsets.
+  ;; A guarded kernel: header, parameter loads, launch guard + %p127 lines pre, then the body twice: (body t) with every vector access aligned and the scalar form of (body nil) for element-aligned bases, strides or column offsets.
   (def- fa-kernel ((hd (list str)) (ps (list any)) (pre (list str)) (body (fn (bool) (list str)))) -> (list str)
     (append hd (load-params ps 1 100) pre (list (_cu/ins "@!%p127 bra.uni Lfa_scalar")) (funcall body t) (list (_cu/ins "ret") "Lfa_scalar:")
             (scalar-body (funcall body nil) 0 nil) (list (_cu/ins "ret") "}")))
@@ -348,8 +340,7 @@
 
   ;; cp.async tile loader: rows [0, sp) of a [rows, w] column block into a padded shared tile
 
-  ;; One loader: element pointer reg, column offset reg, block width w (elements), shared pitch (elements), shared
-  ;; byte offset of the tile, element size, register bases (rd: nv u64, r: 2 + nv b32).
+  ;; One loader: element pointer reg, column offset reg, block width w (elements), shared pitch (elements), shared byte offset of the tile, element size, register bases (rd: nv u64, r: 2 + nv b32).
   (struct Tl (ptr str) (off str) (w i64) (pitch i64) (sbase i64) (esz i64) (rd0 i64) (r0 i64))
 
   ;; 16-byte vectors per tile row.
@@ -361,8 +352,7 @@
   ;; Row distance between one thread's consecutive vectors.
   (def- tl-rstep ((t Tl) (nthr i64)) -> i64 (fx/ nthr (tl-vrow t)))
 
-  ;; Per-thread setup: global source of each vector (row clamped to 0 past s, size 0 => zero fill) and the shared
-  ;; destination base. Uses rowbase r6, ld (row stride, elements) ldr and the tid r0.
+  ;; Per-thread setup: global source of each vector (row clamped to 0 past s, size 0 => zero fill) and the shared destination base. Uses rowbase r6, ld (row stride, elements) ldr and the tid r0.
   (def- tl-setup ((t Tl) (s i64) (sp i64) (nthr i64) (ldr str)) -> (list str)
     (let* ((vr (tl-vrow t)) (epv (fx/ 16 (tl-esz t))) (c8 (_cu/rg "r" (tl-r0 t))) (rr (_cu/rg "r" (fx+ (tl-r0 t) 1))))
       (append
@@ -395,8 +385,7 @@
   (def- cp-wait () -> (list str)
     (list (_cu/ins "cp.async.commit_group") (_cu/ins "cp.async.wait_group 0") (_cu/ins "bar.sync 0")))
 
-  ;; Double-buffered chunk pipeline: (ld c so) issues chunk c into the shared stage at byte offset so and (comp c so)
-  ;; consumes it; chunk c + 1 streams in while chunk c is computed, stages alternating by stride bytes.
+  ;; Double-buffered chunk pipeline: (ld c so) issues chunk c into the shared stage at byte offset so and (comp c so) consumes it; chunk c + 1 streams in while chunk c is computed, stages alternating by stride bytes.
   (def- pipe ((n i64) (stride i64) (ld (fn (i64 i64) (list str))) (comp (fn (i64 i64) (list str)))) -> (list str)
     (append (funcall ld 0 0) (list (_cu/ins "cp.async.commit_group"))
             (for-n n (lambda ((c i64)) -> (list str)
@@ -475,8 +464,7 @@
     (list (_cu/ins (cat "shfl.sync.bfly.b32 %f9, " v ", 1, 31, -1")) (_cu/ins (cat op " " v ", " v ", %f9"))
           (_cu/ins (cat "shfl.sync.bfly.b32 %f9, " v ", 2, 31, -1")) (_cu/ins (cat op " " v ", " v ", %f9"))))
 
-  ;; Row-wise softmax of the accumulators (rows g: q 0,1; g+8: q 2,3) with scale %f0. Leaves normalized P in acc
-  ;; and L (natural log) of the two rows in %f5 / %f6.
+  ;; Row-wise softmax of the accumulators (rows g: q 0,1; g+8: q 2,3) with scale %f0. Leaves normalized P in acc and L (natural log) of the two rows in %f5 / %f6.
   (def- softmax16 ((acc str) (nt i64)) -> (list str)
     (progn
       (cat-lines
@@ -572,8 +560,7 @@
   ;; Register of u32 argument name (%r100 + its position among u32 args).
   (def- u32-reg ((ps (list any)) (name str) (i i64)) -> str (param-reg ps name i t))
 
-  ;; Element-count checks of the slices of FlashAttention argument list ps (all: the whole list): row blocks of q / k /
-  ;; v / do / o / dqkv at their strides and column offsets, l = rows, m / g = heads * d, bias = nb.
+  ;; Element-count checks of the slices of FlashAttention argument list ps (all: the whole list): row blocks of q / k / v / do / o / dqkv at their strides and column offsets, l = rows, m / g = heads * d, bias = nb.
   (def- fa-checks ((ps (list any)) (all (list any)) (d i64) (nb i64) (acc (list (list str)))) -> (list (list str))
     (if (null ps) (reverse acc)
       (let* ((n (cdr (car ps))) (u (lambda ((x str)) -> str (u32-reg all x 100)))
@@ -598,8 +585,7 @@
           ((or u32 (eq (car (car ps)) 'f32) (equal (cdr (car ps)) "l") (equal (cdr (car ps)) "m")) (fa-vregs (cdr ps) all u32 acc))
           (t (fa-vregs (cdr ps) all u32 (cons (slice-reg all (cdr (car ps)) 1) acc)))))
 
-  ;; Launch guard and %p127 lines of a FlashAttention kernel (argument list ps, nb bias elements): blockDim.x, every
-  ;; slice's element count and 32-bit indices; the vector path needs 16-byte bases and strides / offsets in 16 bytes.
+  ;; Launch guard and %p127 lines of a FlashAttention kernel (argument list ps, nb bias elements): blockDim.x, every slice's element count and 32-bit indices; the vector path needs 16-byte bases and strides / offsets in 16 bytes.
   (def- fa-pre ((dt sym) (s i64) (d i64) (ps (list any)) (nb i64)) -> (list str)
     (append (guard (chk-head (fa-threads dt s) s d) (fa-checks ps ps d nb nil))
             (vec-ok (fa-vregs ps ps nil nil) (fa-vregs ps ps t nil) (if (eq dt 'f32) 4 8))))
@@ -625,8 +611,7 @@
                      (if (fx< j1 nt) (pack2 dt (funcall u 2) (_cu/rg acc (fx* 4 j1)) (_cu/rg acc (fx+ (fx* 4 j1) 1))) (_cu/ins (cat "mov.b32 " (funcall u 2) ", 0")))
                      (if (fx< j1 nt) (pack2 dt (funcall u 3) (_cu/rg acc (fx+ (fx* 4 j1) 2)) (_cu/rg acc (fx+ (fx* 4 j1) 3))) (_cu/ins (cat "mov.b32 " (funcall u 3) ", 0"))))))))
 
-  ;; Column sums over valid rows of the warp's P fragments, reduced across the CTA into shared red (f32 [w][sp]) and
-  ;; then into pbar (f32 [sp], scaled by mul), both at byte offsets of fa_smem.
+  ;; Column sums over valid rows of the warp's P fragments, reduced across the CTA into shared red (f32 [w][sp]) and then into pbar (f32 [sp], scaled by mul), both at byte offsets of fa_smem.
   (def- colsum16 ((acc str) (nt i64) (sp i64) (nthr i64) (red i64) (pbar i64) (mul str)) -> (list str)
     (cat-lines
       (list (list (_cu/ins "selp.f32 %f12, 0f3F800000, 0f00000000, %p10") (_cu/ins "selp.f32 %f13, 0f3F800000, 0f00000000, %p11")
@@ -649,8 +634,7 @@
                            (_cu/ins "@%p7 add.f32 %f14, %f14, %f15"))))
             (list (_cu/ins (cat "mul.f32 %f14, %f14, " mul)) (_cu/ins (cat "@%p7 st.shared.f32 [%r21+" (str pbar) "], %f14")) (_cu/ins "bar.sync 0")))))
 
-  ;; Mean-pool GEMV over one staged V chunk (shared stage so, pitch pv, width w): m[bh * d + col0 + c] =
-  ;; sum_{j < s} pbar[j] * V[j][c] for c = tid, tid + nthr, ... < w. Stores f32 (odt 'f32) or 16-bit (odt dt).
+  ;; Mean-pool GEMV over one staged V chunk (shared stage so, pitch pv, width w): m[bh * d + col0 + c] = sum_{j < s} pbar[j] * V[j][c] for c = tid, tid + nthr, ... < w. Stores f32 (odt 'f32) or 16-bit (odt dt).
   (def- pool-chunk16 ((dt sym) (odt sym) (s i64) (d i64) (nthr i64) (pbar i64) (pv i64) (w i64) (col0 i64) (so i64) (mreg str)) -> (list str)
     (for-n (fx/ (fx+ w (fx- nthr 1)) nthr)
            (lambda ((kp i64)) -> (list str)
@@ -780,8 +764,7 @@
             (if (eq mode 'p) nil (list (cons 'u32 "dooff") (cons 'u32 "ldo")))
             (list (cons 'u32 "dqoff") (cons 'u32 "dkoff") (cons 'u32 "dvoff") (cons 'u32 "ldd") (cons 'f32 "scale"))))
 
-  ;; Pooled u[j] = (1 / s) g[bh] . V[j] for keys j < s (0 for padded keys) into shared u (f32 [sp]); warp w takes
-  ;; keys w, w + nw, ...; g is held in registers %f40.. (pairs of lane columns).
+  ;; Pooled u[j] = (1 / s) g[bh] . V[j] for keys j < s (0 for padded keys) into shared u (f32 [sp]); warp w takes keys w, w + nw, ...; g is held in registers %f40.. (pairs of lane columns).
   (def- pooled-u16 ((dt sym) (s i64) (sp i64) (d i64) (nw i64) (g str) (v str) (voff str) (ldr str) (uoff i64)) -> (list str)
     (let ((np (fx/ (fx+ (fx/ d 2) 31) 32)))
       (cat-lines
@@ -817,8 +800,7 @@
                                      (_cu/ins "setp.eq.u32 %p8, %r1, 0") (_cu/ins "shl.b32 %r23, %r22, 2") (_cu/ins "add.u32 %r23, %r23, %r12")
                                      (_cu/ins (cat "@%p8 st.shared.f32 [%r23+" (str uoff) "], %f20")))))))))))
 
-  ;; P = exp(scale S - L) (0 at padded rows / keys), delta = rowsum(P dP), dS = P (dP - delta) into the "t" family
-  ;; (pooled: dP[i][j] = u[j] read from shared uoff). Leaves P in "s".
+  ;; P = exp(scale S - L) (0 at padded rows / keys), delta = rowsum(P dP), dS = P (dP - delta) into the "t" family (pooled: dP[i][j] = u[j] read from shared uoff). Leaves P in "s".
   (def- p-ds16 ((nt i64) (pooled bool) (lreg str) (uoff i64)) -> (list str)
     (cat-lines
       (list (list (_cu/ins "mov.f32 %f5, 0f7F800000") (_cu/ins "mov.f32 %f6, 0f7F800000")
@@ -854,8 +836,7 @@
                         (_cu/ins (cat "st.shared.b32 [%r20+" (str (fx+ off (fx* 16 j))) "], %r30"))
                         (_cu/ins (cat "st.shared.b32 [%r20+" (str (fx+ off (fx+ (fx* 16 j) (fx* 16 pp)))) "], %r31")))))))
 
-  ;; acc quads [qb, qb + dc/8) += A(frag regs per k16 step) x B (ldmatrix.trans of a [k][d] tile): A is either the
-  ;; register fragments of family af (afrag t) or ldmatrix.trans of a [k = query][m = key] shared matrix at adr-a.
+  ;; acc quads [qb, qb + dc/8) += A(frag regs per k16 step) x B (ldmatrix.trans of a [k][d] tile): A is either the register fragments of family af (afrag t) or ldmatrix.trans of a [k = query][m = key] shared matrix at adr-a.
   (def- kd-mma ((dt sym) (sp i64) (dc i64) (pitch i64) (qb i64) (afrag bool) (af str) (adr-a str) (pp i64) (adr-b str) (so i64)) -> (list str)
     (for-n (fx/ sp 16)
            (lambda ((kk i64)) -> (list str)
@@ -966,8 +947,7 @@
 
   ;; Strict f32 SIMT kernels (256 threads, 16 x 16 thread grid, rm x rm register micro-tiles)
 
-  ;; One f32 staging loader: [rows < s] x w-column block of ptr (column offset off, + bias[boff + col] when bias is
-  ;; not "") into shared at sbase (pitch elements, transposed [col][row] when tr); prefetch registers %f(fb + ..).
+  ;; One f32 staging loader: [rows < s] x w-column block of ptr (column offset off, + bias[boff + col] when bias is not "") into shared at sbase (pitch elements, transposed [col][row] when tr); prefetch registers %f(fb + ..).
   (struct Fl (ptr str) (off str) (w i64) (pitch i64) (sbase i64) (tr bool) (bias str) (boff i64) (rd0 i64) (r0 i64) (fb i64))
 
   ;; v4 vectors per staged row.
@@ -1040,8 +1020,7 @@
                          (list (_cu/ins (cat "@%p8 st.shared.v4.f32 [" sb "+" (str (fx+ (fl-sbase f) (fx* k (fx* (fl-rstep f) pb)))) "], "
                                          (regs (list (fl-reg f k 0) (fl-reg f k 1) (fl-reg f k 2) (fl-reg f k 3)))))))))))))
 
-  ;; Register-prefetched single-stage chunk loop: chunk c + 1 loads into registers while chunk c is computed (the
-  ;; scalar path, vec nil, loads and stages each chunk right before computing it).
+  ;; Register-prefetched single-stage chunk loop: chunk c + 1 loads into registers while chunk c is computed (the scalar path, vec nil, loads and stages each chunk right before computing it).
   (def- fpipe ((vec bool) (n i64) (ld (fn (i64) (list str))) (st (list str)) (comp (fn (i64) (list str)))) -> (list str)
     (if (not vec)
       (for-n n (lambda ((c i64)) -> (list str) (append (funcall ld c) st (list (_cu/ins "bar.sync 0")) (funcall comp c) (list (_cu/ins "bar.sync 0")))))
@@ -1121,8 +1100,7 @@
                            (let* ((i (fx/ q rm)) (j (fxmod q rm)) (o (if tr (fx+ (fx* j pp) i) (fx+ (fx* i pp) j))))
                              (list (_cu/ins (cat "st.shared.f32 [%r20+" (str (fx+ off (fx* 4 o))) "], " (_cu/rg acc q)))))))))
 
-  ;; Column sums over valid rows of micro-tile family acc, reduced across the CTA into shared out (f32 [sp],
-  ;; scaled by mul) via red (f32 [8][sp]).
+  ;; Column sums over valid rows of micro-tile family acc, reduced across the CTA into shared out (f32 [sp], scaled by mul) via red (f32 [8][sp]).
   (def- colsum32 ((acc str) (rm i64) (sp i64) (red i64) (out i64) (mul str)) -> (list str)
     (cat-lines
       (list (list (_cu/ins (cat "mad.lo.u32 %r20, %r2, " (str sp) ", 0")) (_cu/ins (cat "mad.lo.u32 %r20, %r8, " (str rm) ", %r20"))
@@ -1174,8 +1152,7 @@
                                                            (regs (list (_cu/rg "o" (fx* 4 i)) (_cu/rg "o" (fx+ (fx* 4 i) 1)) (_cu/rg "o" (fx+ (fx* 4 i) 2)) (_cu/rg "o" (fx+ (fx* 4 i) 3))))))
                                                  (_cu/ins "add.u64 %rd60, %rd60, %rd61"))))))))))))
 
-  ;; Mean-pool phase of the f32 forward: pbar (shared), then 64-column V chunks: m[bh][c] = sum_j pbar[j] V[j][c]
-  ;; with 4 key groups per column reduced through shared red2.
+  ;; Mean-pool phase of the f32 forward: pbar (shared), then 64-column V chunks: m[bh][c] = sum_j pbar[j] V[j][c] with 4 key groups per column reduced through shared red2.
   (def- f32-pool ((s i64) (sp i64) (d i64) (rm i64) (ps (list any)) (bias bool) (vec bool)) -> (list str)
     (let* ((pbar 0) (red (fx* 4 sp)) (vb (fx+ red (fx* 32 sp))) (red2 (fx+ vb (fx* 4 (fx* sp 68)))) (px (u32-reg ps "ldv" 100))
            (fv (make-fl (slice-reg ps "v" 1) (u32-reg ps "voff" 100) 64 68 vb nil (if (equal px "%r0") (bias-reg ps bias) "") (fx* 2 d) 24 72 100)))
@@ -1228,8 +1205,7 @@
         (fa-kernel (head-r (fa-fwd-name 'f32 s d mode bias) (decl-params ps) 256 smem2 (if (fx= s 64) 128 0)) ps pre mk)
         (fa-kernel-inline (head-r (fa-fwd-name 'f32 s d mode bias) (decl-params ps) 256 smem2 0) ps pre (funcall mk t)))))
 
-  ;; Pooled u[j] = (1 / s) g[bh] . (V[j] + bias_v) into shared u (f32 [sp]): thread (j = tid / 4, q = tid % 4) sums
-  ;; columns 16 m + 4 q .. + 3, then a quad reduction; only rows j < sp are stored (u holds sp entries).
+  ;; Pooled u[j] = (1 / s) g[bh] . (V[j] + bias_v) into shared u (f32 [sp]): thread (j = tid / 4, q = tid % 4) sums columns 16 m + 4 q .. + 3, then a quad reduction; only rows j < sp are stored (u holds sp entries).
   (def- pooled-u32 ((s i64) (sp i64) (d i64) (ps (list any)) (bias bool) (uoff i64)) -> (list str)
     (cat-lines
       (list (list (_cu/ins "shr.u32 %r22, %r0, 2") (_cu/ins "and.b32 %r23, %r0, 3") (_cu/ins (cat "setp.lt.u32 %p9, %r22, " (str s)))
@@ -1283,8 +1259,7 @@
                                               (let ((y (_cu/rg "t" (fx+ (fx* i rm) j))))
                                                 (list (_cu/ins (cat "sub.f32 " y ", " y ", " dl)) (_cu/ins (cat "mul.f32 " y ", " y ", " (_cu/rg "s" (fx+ (fx* i rm) j))))))))))))))))
 
-  ;; One phase-B product: acc[i][e] (rm x 2) = sum_{k < s} X(k, i) T[k][tx 2 + e]; X from shared at xadr: per-k
-  ;; row-major rows (xrow: X(k, i) = M[row i][k], rm scalar loads) or a contiguous row (M[k][ty rm + i]).
+  ;; One phase-B product: acc[i][e] (rm x 2) = sum_{k < s} X(k, i) T[k][tx 2 + e]; X from shared at xadr: per-k row-major rows (xrow: X(k, i) = M[row i][k], rm scalar loads) or a contiguous row (M[k][ty rm + i]).
   (def- kb-prod ((s i64) (rm i64) (pp i64) (xrow bool) (xadr str) (xoff i64) (tadr str) (toff i64)) -> (list str)
     (append (zero-acc "o" (fx* 2 rm))
             (for-n s (lambda ((k i64)) -> (list str)
@@ -1322,8 +1297,7 @@
                     (for-n 4 (lambda ((q i64)) -> (list str) (list (_cu/ins (cat "mul.f32 " (_cu/rg "f" (fx+ 21 q)) ", " (_cu/rg "f" (fx+ 21 q)) ", %f20")))))
                     (list (_cu/ins "@%p8 st.global.v4.f32 [%rd61], {%f21, %f22, %f23, %f24}")))))))
 
-  ;; Register ceiling of the strict f32 backward kernel: pins S == 64 (constant-folded 4 x 4 tiles) and the biased
-  ;; rm = 1 / 2 / 3 shapes where ptxas's occupancy guess spills 8..16 B.
+  ;; Register ceiling of the strict f32 backward kernel: pins S == 64 (constant-folded 4 x 4 tiles) and the biased rm = 1 / 2 / 3 shapes where ptxas's occupancy guess spills 8..16 B.
   (def- fa32-bwd-maxreg ((s i64) (rm i64) (pooled bool) (bias bool)) -> i64
     (cond ((fx= s 64) (if pooled 128 168))
           ((and pooled bias (fx= rm 1)) 64)
@@ -1331,8 +1305,7 @@
           ((and pooled bias (fx= rm 3)) 96)
           (t 0)))
 
-  ;; The strict f32 backward kernel (mode 'g or 'p): dQ = scale dS K, dK = scale dS^T Q, dV = P^T dO. The pooled u,
-  ;; csum and red buffers sit above both the phase-A staging (2 or 4 tb) and the P / dS + phase-B tiles at every S.
+  ;; The strict f32 backward kernel (mode 'g or 'p): dQ = scale dS K, dK = scale dS^T Q, dV = P^T dO. The pooled u, csum and red buffers sit above both the phase-A staging (2 or 4 tb) and the P / dS + phase-B tiles at every S.
   (def fa32-bwd-ptx ((s i64) (d i64) (mode sym) (bias bool)) -> (list str)
     (let* ((_c (fa-check-shape "fa32-bwd" 'f32 s d)) (_m (check-bwd-mode mode))
            (pooled (eq mode 'p)) (sp (fa-sp s)) (rm (fx/ sp 16)) (pitch (fx+ sp 4)) (tb (fx* 4 (fx* 32 pitch)))
@@ -1406,8 +1379,7 @@
   (def- chk-256-1d () -> (list str)
     (append (chk-256) (cons (_cu/ins "mov.u32 %r190, %nctaid.y") (chk-ne "%r190" 1))))
 
-  ;; emb-ln-fwd-ptx: ids B s, items vocab d (64-bit row addresses), pos s d, w / b d, y / ydt B s d and xmean B d
-  ;; elements (B = gridDim.x), 32-bit row-element indices.
+  ;; emb-ln-fwd-ptx: ids B s, items vocab d (64-bit row addresses), pos s d, w / b d, y / ydt B s d and xmean B d elements (B = gridDim.x), 32-bit row-element indices.
   (def- emb-ln-guard ((s i64) (d i64) (outs sym) (mean bool)) -> (list str)
     (guard (chk-head 256 s d)
            (append (list (chk-len "ids" "%rd70" t) (chk-prod "items" "%r100" (str d) nil) (chk-imm "pos" (fx* s d)) (chk-imm "w" d)
@@ -1416,8 +1388,7 @@
                    (if (or (eq outs 'dt) (eq outs 'both)) (list (chk-rw "ydt" d)) nil)
                    (if mean (list (chk-len "xmean" "%rd72" t)) nil))))
 
-  ;; ln-bwd-emb-ptx on grid (s, nb): ids nbatch s, items / ditems vocab d (64-bit row addresses), pos s d, w d, dy
-  ;; nbatch s d, gp nbatch d, dpos nb s d and dw / db s nb d elements, 32-bit indices (gp bounds nbatch below 2^27).
+  ;; ln-bwd-emb-ptx on grid (s, nb): ids nbatch s, items / ditems vocab d (64-bit row addresses), pos s d, w d, dy nbatch s d, gp nbatch d, dpos nb s d and dw / db s nb d elements, 32-bit indices (gp bounds nbatch below 2^27).
   (def- ln-bwd-guard ((s i64) (d i64) (nb i64) (rows bool)) -> (list str)
     (guard (chk-256)
            (append (list (cons (_cu/ins "mov.u32 %r191, %nctaid.x") (chk-ne "%r191" s)) (cons (_cu/ins "mov.u32 %r191, %nctaid.y") (chk-ne "%r191" nb))
@@ -1426,8 +1397,7 @@
                    (list (chk-prod "gp" "%r100" (str d) t) (chk-prod "ditems" "%r101" (str d) nil) (chk-imm "dpos" (fx* nb (fx* s d)))
                          (chk-imm "dw" (fx* s (fx* nb d))) (chk-imm "db" (fx* s (fx* nb d)))))))
 
-  ;; colsum-ptx: x rows cols and out ns cols elements (ns = gridDim.y), 32-bit indices, rows <= 2^32 - 8 (so r + 8
-  ;; never wraps), ns rps < 2^32 covering every row, and gridDim.x * 256 in [cols, 2^32] (no shl wrap, no gaps).
+  ;; colsum-ptx: x rows cols and out ns cols elements (ns = gridDim.y), 32-bit indices, rows <= 2^32 - 8 (so r + 8 never wraps), ns rps < 2^32 covering every row, and gridDim.x * 256 in [cols, 2^32] (no shl wrap, no gaps).
   (def- colsum-guard () -> (list str)
     (guard (chk-256)
            (list (chk-prod "x" "%r100" "%r101" t) (cons (_cu/ins "mov.u32 %r191, %nctaid.y") (chk-prod "out" "%r191" "%r101" t))
@@ -1445,8 +1415,7 @@
                  (chk-u "b2" "%r101") (chk-prod "wqkv" "%r100" "3" t) (chk-loop "%rd73") (chk-prod "bqkv" "%r101" "3" t)
                  (chk-loop "%rd73"))))
 
-  ;; res-mean-concat-ptx: xa / xb B s d, user B fu and feat B (d + fu) elements (B = gridDim.x), 32-bit indices and a
-  ;; column loop that never wraps.
+  ;; res-mean-concat-ptx: xa / xb B s d, user B fu and feat B (d + fu) elements (B = gridDim.x), 32-bit indices and a column loop that never wraps.
   (def- rmc-guard ((s i64) (two bool)) -> (list str)
     (guard (chk-head 256 s 1)
            (append (list (append (list (_cu/ins "cvt.u64.u32 %rd74, %r100") (_cu/ins "mul.lo.u64 %rd73, %rd70, %rd74")) (chk-len "xa" "%rd73" t)))
@@ -1469,8 +1438,7 @@
            (list (chk-u "dl" "%r100") (chk-u "w1" "%r101") (chk-prod "h1" "%r100" "%r101" t) (chk-len "dz1" "%rd73" t)
                  (chk-loop "%rd73"))))
 
-  ;; pool-bwd-ptx: x (rows - 1) ldi + w (0 for no rows) and out rows w elements, 32-bit indices; the grid-stride loop
-  ;; never wraps.
+  ;; pool-bwd-ptx: x (rows - 1) ldi + w (0 for no rows) and out rows w elements, 32-bit indices; the grid-stride loop never wraps.
   (def- pool-bwd-guard () -> (list str)
     (guard (chk-256-1d)
            (list (append (list (_cu/ins "max.u32 %r192, %r100, 1") (_cu/ins "sub.u32 %r192, %r192, 1") (_cu/ins "mul.wide.u32 %rd73, %r192, %r102")
@@ -1491,8 +1459,7 @@
     (for-n 5 (lambda ((k i64)) -> (list str)
                (list (_cu/ins (cat "shfl.sync.bfly.b32 %f9, " v ", " (str (fxshr 16 k)) ", 31, -1")) (_cu/ins (cat "add.f32 " v ", " v ", %f9"))))))
 
-  ;; Embedding + position row x0 = items[id] + pos[s] into %f(40 + k) (id = %rd40 checked against vocab %r101;
-  ;; an out-of-range id reads a zero item row), then mean / rstd (%f30 / %f31) and xhat into %f(40 + k).
+  ;; Embedding + position row x0 = items[id] + pos[s] into %f(40 + k) (id = %rd40 checked against vocab %r101; an out-of-range id reads a zero item row), then mean / rstd (%f30 / %f31) and xhat into %f(40 + k).
   (def- emb-row ((nk i64) (items str) (pos str) (vocab str) (eps str)) -> (list str)
     (cat-lines
       (list (list (_cu/ins (cat "cvt.u64.u32 %rd41, " vocab)) (_cu/ins "setp.lt.u64 %p12, %rd40, %rd41") (_cu/ins "selp.b64 %rd40, %rd40, 0, %p12")
@@ -1522,8 +1489,7 @@
   (def emb-ln-fwd-name ((odt sym) (s i64) (d i64) (outs sym) (mean bool)) -> str
     (cat "alien_emb_ln_fwd_" (str odt) "_s" (str s) "_d" (str d) "_" (str outs) (if mean "_m" "")))
 
-  ;; Arguments of emb-ln-fwd-ptx: ids (i64 [B * s]), item table (f32 [V, d]), positions (f32 [s, d]), LayerNorm w / b,
-  ;; outputs y (f32 and / or odt [B * s, d]) and xmean (f32 [B, d], mean over positions of y); vocab V; eps.
+  ;; Arguments of emb-ln-fwd-ptx: ids (i64 [B * s]), item table (f32 [V, d]), positions (f32 [s, d]), LayerNorm w / b, outputs y (f32 and / or odt [B * s, d]) and xmean (f32 [B, d], mean over positions of y); vocab V; eps.
   (def emb-ln-fwd-params ((outs sym) (mean bool)) -> (list any)
     (append (list (cons 'r "ids") (cons 'r "items") (cons 'r "pos") (cons 'r "w") (cons 'r "b"))
             (if (or (eq outs 'f32) (eq outs 'both)) (list (cons 'w "y")) nil)
@@ -1531,16 +1497,14 @@
             (if mean (list (cons 'w "xmean")) nil)
             (list (cons 'u32 "vocab") (cons 'f32 "eps"))))
 
-  ;; Per-warp row loop over rows w, w + 8, ... < s of batch bh (labels tag); body uses %r27 = row in batch,
-  ;; %r28 = global row.
+  ;; Per-warp row loop over rows w, w + 8, ... < s of batch bh (labels tag); body uses %r27 = row in batch, %r28 = global row.
   (def- row-loop ((tag str) (s i64) (body (list str))) -> (list str)
     (append (list (_cu/ins "mov.u32 %r27, %r2") (cat "L" tag "_top:") (_cu/ins (cat "setp.ge.u32 %p13, %r27, " (str s))) (_cu/ins (cat "@%p13 bra.uni L" tag "_end"))
                   (_cu/ins "add.u32 %r28, %r6, %r27"))
             body
             (list (_cu/ins "add.u32 %r27, %r27, 8") (_cu/ins (cat "bra.uni L" tag "_top")) (cat "L" tag "_end:"))))
 
-  ;; Reduces per-warp column accumulators %f(base + k) across the 8 warps through shared (f32 [8][d]) and stores
-  ;; sum * mul to out + (row0 * d + c) * 4 for c < d (row0 register).
+  ;; Reduces per-warp column accumulators %f(base + k) across the 8 warps through shared (f32 [8][d]) and stores sum * mul to out + (row0 * d + c) * 4 for c < d (row0 register).
   (def- cta-col-reduce ((nk i64) (base i64) (soff i64) (out str) (row0 str) (mul str)) -> (list str)
     (let ((d (fx* 32 nk)))
       (cat-lines
@@ -1560,8 +1524,7 @@
                          (list (_cu/ins "@%p8 st.global.f32 [%rd60], %f20")))))
               (list (_cu/ins "bar.sync 0"))))))
 
-  ;; Fused embedding + positions + LayerNorm forward (one CTA per batch row group of s rows); a 16-bit ydt output
-  ;; needs a 16-bit odt (f32 with outs 'dt / 'both is rejected rather than silently writing nothing).
+  ;; Fused embedding + positions + LayerNorm forward (one CTA per batch row group of s rows); a 16-bit ydt output needs a 16-bit odt (f32 with outs 'dt / 'both is rejected rather than silently writing nothing).
   (def emb-ln-fwd-ptx ((odt sym) (s i64) (d i64) (outs sym) (mean bool)) -> (list str)
     (let* ((_c (check-row-d "emb-ln-fwd" d s)) (_d (if (fa-dt-ok-p odt) t (error (cat "emb-ln-fwd: bad dtype " (str odt)))))
            (_v (if (or (eq outs 'f32) (eq outs 'dt) (eq outs 'both)) t (error (cat "emb-ln-fwd: bad outs " (str outs)))))
@@ -1669,8 +1632,7 @@
   ;; Split column sum entry name (input dtype idt).
   (def colsum-name ((idt sym)) -> str (cat "alien_colsum_" (str idt)))
 
-  ;; Arguments of colsum-ptx: x (idt [R, C]) -> out (f32 [ns, C]); grid (ceil(C / 256), ns), split ns sums rows
-  ;; [ns rps, min(R, (ns + 1) rps)).
+  ;; Arguments of colsum-ptx: x (idt [R, C]) -> out (f32 [ns, C]); grid (ceil(C / 256), ns), split ns sums rows [ns rps, min(R, (ns + 1) rps)).
   (def colsum-params () -> (list any)
     (list (cons 'r "x") (cons 'w "out") (cons 'u32 "rows") (cons 'u32 "cols") (cons 'u32 "rps")))
 
@@ -1703,8 +1665,7 @@
   ;; QKV packing entry name.
   (def pack-qkv-name ((idt sym) (odt sym)) -> str (cat "alien_pack_qkv_" (str idt) "_" (str odt)))
 
-  ;; Arguments of pack-qkv-ptx: three [d, d] projection weights (idt) and f32 biases -> stacked [3d, d] weight (odt)
-  ;; and f32 [3d] bias; n = d * d, nb = d.
+  ;; Arguments of pack-qkv-ptx: three [d, d] projection weights (idt) and f32 biases -> stacked [3d, d] weight (odt) and f32 [3d] bias; n = d * d, nb = d.
   (def pack-qkv-params () -> (list any)
     (list (cons 'r "w0") (cons 'r "w1") (cons 'r "w2") (cons 'r "b0") (cons 'r "b1") (cons 'r "b2")
           (cons 'w "wqkv") (cons 'w "bqkv") (cons 'u32 "n") (cons 'u32 "nb")))
@@ -1748,8 +1709,7 @@
   (def res-mean-concat-name ((odt sym) (s i64) (two bool)) -> str
     (cat "alien_res_mean_concat_" (str odt) "_s" (str s) (if two "_2" "_1")))
 
-  ;; Arguments of res-mean-concat-ptx: xa (f32 [B s, d]) [+ xb (f32 [B s, d])], user (f32 [B, fu]) -> feat (odt
-  ;; [B, d + fu]) = [mean_s(xa + xb) | user]; grid B.
+  ;; Arguments of res-mean-concat-ptx: xa (f32 [B s, d]) [+ xb (f32 [B s, d])], user (f32 [B, fu]) -> feat (odt [B, d + fu]) = [mean_s(xa + xb) | user]; grid B.
   (def res-mean-concat-params ((two bool)) -> (list any)
     (append (list (cons 'r "xa")) (if two (list (cons 'r "xb")) nil)
             (list (cons 'r "user") (cons 'w "feat") (cons 'u32 "d") (cons 'u32 "fu"))))
@@ -1809,8 +1769,7 @@
   ;; Head ReLU-gradient entry name.
   (def head-bwd-name () -> str "alien_session_head_dz")
 
-  ;; Arguments of head-bwd-ptx: dlogit (f32 [B]), h1 (f32 [B, H], post-ReLU), w1 (f32 [H]) -> dz1 (f32 [B, H] = dlogit
-  ;; w1 [h1 > 0]); grid-stride over B H (dw1 = h1^T dlogit, db1 and db0 are column sums in the plan).
+  ;; Arguments of head-bwd-ptx: dlogit (f32 [B]), h1 (f32 [B, H], post-ReLU), w1 (f32 [H]) -> dz1 (f32 [B, H] = dlogit w1 [h1 > 0]); grid-stride over B H (dw1 = h1^T dlogit, db1 and db0 are column sums in the plan).
   (def head-bwd-params () -> (list any)
     (list (cons 'r "dl") (cons 'r "h1") (cons 'r "w1") (cons 'w "dz1") (cons 'u32 "nbatch") (cons 'u32 "hid")))
 
@@ -1830,8 +1789,7 @@
   ;; Column-slice copy entry name.
   (def pool-bwd-name () -> str "alien_slice_cols_f32")
 
-  ;; Arguments of pool-bwd-ptx: x (f32 [rows, ldi]) -> out (f32 [rows, w]) = x[:, 0:w] (the pooled columns of the
-  ;; concatenated head-input gradient); grid-stride over rows w.
+  ;; Arguments of pool-bwd-ptx: x (f32 [rows, ldi]) -> out (f32 [rows, w]) = x[:, 0:w] (the pooled columns of the concatenated head-input gradient); grid-stride over rows w.
   (def pool-bwd-params () -> (list any)
     (list (cons 'r "x") (cons 'w "out") (cons 'u32 "rows") (cons 'u32 "w") (cons 'u32 "ldi")))
 

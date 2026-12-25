@@ -19,9 +19,7 @@
           plan-sound-p slots-disjoint-p
           tree-depth-walk vec-leaf-count list-len-nonneg)
 
-  ;; ---------------------------------------------------------------------------
   ;; Linear ownership state transitions and refcount invariants
-  ;; ---------------------------------------------------------------------------
 
   ;; Verify that a buffer slot ownership state code lies in [0, 3].
   (def slot-state-ok-p ((st i64)) -> i64
@@ -69,9 +67,7 @@
     (ensures (and (= result (- rc 1)) (>= result 0)))
     (- rc 1))
 
-  ;; ---------------------------------------------------------------------------
   ;; Slot table transitions over packed i64-vec with read-after-write proofs
-  ;; ---------------------------------------------------------------------------
 
   ;; Initialize a fresh ownership slot table of n entries (all state 0) and prove its length equals n.
   (def table-init-len ((n i64)) -> i64
@@ -108,9 +104,7 @@
     (let ((st (i64-vec-ref tbl sid)))
       (if (or (= st 1) (= st 2)) 1 0)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Pairwise disjointness and donation plan soundness with decreases proofs
-  ;; ---------------------------------------------------------------------------
 
   ;; Search for src[src-i] inside v[0 .. rem), returning 1 if found and 0 otherwise with termination proof.
   (def vec-has-below ((v i64-vec) (src i64-vec) (src-i i64) (rem i64)) -> i64
@@ -170,9 +164,7 @@
       1
       0))
 
-  ;; ---------------------------------------------------------------------------
   ;; Recursive tree-depth and vector/list-length traversal termination proofs
-  ;; ---------------------------------------------------------------------------
 
   ;; Traverse down a PyTree of non-negative depth accumulating visited levels with termination proof.
   (def tree-depth-walk ((depth i64) (acc i64)) -> i64

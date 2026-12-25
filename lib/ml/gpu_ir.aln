@@ -48,9 +48,7 @@
           s-sync s-if s-while s-return stmt-tag
           gir-format)
 
-  ;; ---------------------------------------------------------------------------
   ;; Scalar types, predicates, and opcode validators
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff ty is a valid GPU IR scalar type symbol.
   (def scalar-ty-p ((ty any)) -> bool
@@ -134,9 +132,7 @@
         (eq op 'bit-and) (eq op 'bit-or) (eq op 'bit-xor) (eq op 'shl) (eq op 'shr)
         (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel parameter, shared memory, and kernel IR structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Named scalar or slice argument and its element type.
   (struct GirParam (name str) (kind sym) (elem-ty sym))
@@ -151,8 +147,7 @@
   ;; Returns the total number of threads per block (bx * by * bz) for kernel k.
   (def gir-block-size ((k GirKernel)) -> i64 (fx* (fx* (girkernel-bx k) (girkernel-by k)) (girkernel-bz k)))
 
-  ;; Rounds a shared memory byte offset up to the 8-byte boundary every emitted
-  ;; `.shared .align 8` array starts at, matching the ptxas layout.
+  ;; Rounds a shared memory byte offset up to the 8-byte boundary every emitted `.shared .align 8` array starts at, matching the ptxas layout.
   (def smem-align8 ((off i64)) -> i64 (fxand (fx+ off 7) -8))
 
   ;; Accumulates the padded shared memory end offset, or -1 for an invalid layout.
@@ -203,9 +198,7 @@
   ;; Returns a copy of kernel k with its checked flag replaced by checked.
   (def gir-with-checked ((k GirKernel) (checked bool)) -> GirKernel (girkernel-with-checked k checked))
 
-  ;; ---------------------------------------------------------------------------
   ;; Expression constructors and accessors
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs a typed scalar literal expression node.
   (def e-lit ((ty sym) (val any)) -> (list any) (list 'e-lit ty val))
@@ -349,9 +342,7 @@
          (expr-pure-non-trapping-p (nth 2 e)))
         (t nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Statement constructors and accessors
-  ;; ---------------------------------------------------------------------------
 
   ;; Constructs a local variable binding statement node.
   (def s-let ((name str) (ty sym) (init-e any)) -> (list any) (list 's-let name ty init-e))
@@ -551,9 +542,7 @@
   ;; Returns the leading tag symbol of an IR statement node.
   (def stmt-tag ((s any)) -> sym (car s))
 
-  ;; ---------------------------------------------------------------------------
   ;; Canonical S-expression printer
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats a literal value according to its scalar type, including U64 limb pairs.
   (def- fmt-lit-val ((ty sym) (val any)) -> str
@@ -637,8 +626,7 @@
             (cat "(atomic-add:" (str ty) " " (nth 2 e) " " (fmt-expr (nth 3 e)) " " (fmt-expr (nth 4 e)) ")"))
           (t (fmt-expr-v2 tag ty e))))))
 
-  ;; Accumulate reversed chunks across nested blocks. Share the newline and indentation
-  ;; prefix between siblings and close each control node without recopying its body.
+  ;; Accumulate reversed chunks across nested blocks. Share the newline and indentation prefix between siblings and close each control node without recopying its body.
   ;; @opt-hot
   (def- fmt-stmts ((ss (list any)) (pad str) (acc (list str))) -> (list str)
     (if (null ss) acc

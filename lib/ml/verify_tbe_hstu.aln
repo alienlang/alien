@@ -15,9 +15,7 @@
           hstu-tile-ok hstu-seq-len
           hstu-kv-limit hstu-flat-off)
 
-  ;; ---------------------------------------------------------------------------
   ;; TBE contiguous rank shard partitioning (world size in {1, 2, 4, 8})
-  ;; ---------------------------------------------------------------------------
 
   ;; Compute exact shard cut point floor(k * n / w) for w in {1, 2, 4, 8} and 0 <= k <= w.
   (def- tbe-shard-cut ((n i64) (k i64) (w i64)) -> i64
@@ -108,9 +106,7 @@
            ((= r 6) (- (tbe-shard-hi n 6 8) (tbe-shard-lo n 6 8)))
            (t (- (tbe-shard-hi n 7 8) (tbe-shard-lo n 7 8)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Multi-table packing, CSR bag bounds, and row-wise INT8/INT4 quantization
-  ;; ---------------------------------------------------------------------------
 
   ;; Prove appending a positive-row table advances cumulative row offset strictly monotonically.
   (def tbe-off-mono ((row-off i64) (v i64)) -> i64
@@ -166,9 +162,7 @@
     (ensures (and (= result (+ (* 2 row) 1)) (>= result 1) (< result (* 2 rows))))
     (+ (* 2 row) 1))
 
-  ;; ---------------------------------------------------------------------------
   ;; Jagged Flash-HSTU shared-memory stride, tiling, causal limit, and addressing
-  ;; ---------------------------------------------------------------------------
 
   ;; Compute bank-conflict-free odd SMEM row stride (head-dim + 1 when even, head-dim when odd).
   (def hstu-stride-odd ((head-dim i64)) -> i64

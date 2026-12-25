@@ -23,9 +23,7 @@
   (def qlora-warmup! ((sess rt/RtSession) (scratch-bytes i64)) -> (pair sym any) (!io !net !try)
     (lora-rpc! sess (list "LORA_WARMUP" (str scratch-bytes))))
 
-  ;; Projects X[M,K] through S18 packed W4[N,K] and A[R,K], B[N,R].
-  ;; H[M,R] is FP32 scratch. Y[M,N] has X's dtype. Alpha is the effective multiplier.
-  ;; The Tensor Core path rounds decoded weights and the base result to X's dtype.
+  ;; Projects X[M,K] through S18 packed W4[N,K] and A[R,K], B[N,R]. H[M,R] is FP32 scratch. Y[M,N] has X's dtype. Alpha is the effective multiplier. The Tensor Core path rounds decoded weights and the base result to X's dtype.
   (def qlora-linear-fwd! ((sess rt/RtSession) (x i64) (packed i64) (scales i64) (zeros i64)
                           (a i64) (b i64) (h i64) (y i64) (m i64) (n i64) (k i64)
                           (group i64) (rank i64) (alpha f64)) -> (pair sym any) (!io !net !try)
@@ -33,8 +31,7 @@
                           (str a) (str b) (str h) (str y) (str m) (str n) (str k)
                           (str group) (str rank) (str alpha))))
 
-  ;; Overwrites DX[M,K], FP32 DA[R,K] and FP32 DB[N,R]. DX has X's dtype.
-  ;; The packed weights stay frozen. H and G are distinct FP32 scratch buffers [M,R].
+  ;; Overwrites DX[M,K], FP32 DA[R,K] and FP32 DB[N,R]. DX has X's dtype. The packed weights stay frozen. H and G are distinct FP32 scratch buffers [M,R].
   (def qlora-linear-bwd! ((sess rt/RtSession) (x i64) (dy i64) (packed i64) (scales i64) (zeros i64)
                           (a i64) (b i64) (h i64) (g i64) (dx i64) (da i64) (db i64)
                           (m i64) (n i64) (k i64) (group i64) (rank i64) (alpha f64))
@@ -43,16 +40,14 @@
                           (str a) (str b) (str h) (str g) (str dx) (str da) (str db)
                           (str m) (str n) (str k) (str group) (str rank) (str alpha))))
 
-  ;; Gathers one A[R,K] per request from A_POOL[adapters,R,K] into FP32 H[batch,R].
-  ;; IDS is an i32 vector; out-of-range IDs such as -1 yield a zero row.
+  ;; Gathers one A[R,K] per request from A_POOL[adapters,R,K] into FP32 H[batch,R]. IDS is an i32 vector; out-of-range IDs such as -1 yield a zero row.
   (def lora-sgmv-shrink! ((sess rt/RtSession) (x i64) (a-pool i64) (ids i64) (h i64)
                          (batch i64) (adapters i64) (k i64) (rank i64))
     -> (pair sym any) (!io !net !try)
     (lora-rpc! sess (list "LORA_SGMV_SHRINK" (str x) (str a-pool) (str ids) (str h)
                           (str batch) (str adapters) (str k) (str rank))))
 
-  ;; Gathers B[N,R] for each request, writing Y = BASE + ALPHA * H @ B^T.
-  ;; BASE may alias Y or use 0 for zeros. Out-of-range IDs copy BASE to Y.
+  ;; Gathers B[N,R] for each request, writing Y = BASE + ALPHA * H @ B^T. BASE may alias Y or use 0 for zeros. Out-of-range IDs copy BASE to Y.
   (def lora-sgmv-expand! ((sess rt/RtSession) (h i64) (b-pool i64) (ids i64) (base i64) (y i64)
                          (batch i64) (adapters i64) (n i64) (rank i64) (alpha f64))
     -> (pair sym any) (!io !net !try)

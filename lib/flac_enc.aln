@@ -122,9 +122,7 @@
                       (flacencopts-max-porder o) (flacencopts-precision o) (flacencopts-escape o) (flacencopts-blocksizes o)
                       (flacencopts-md5 o) padding comments seek-every (flacencopts-subframes o) (flacencopts-threads o)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Bit writer
-  ;; ---------------------------------------------------------------------------
 
   ;; Pending output: finished chunks (newest first) and up to 31 pending bits, right-aligned.
   (struct BitW (chunks (list str)) (acc i64) (an i64))
@@ -183,9 +181,7 @@
   (def- bw-put-zeros ((b BitW) (n i64)) -> BitW
     (if (fx<= n 28) (if (fx<= n 0) b (bw-put b 0 n)) (bw-put-zeros (bw-put b 0 28) (fx- n 28))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Small integer helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Number of significant bits of a non-negative x (0 for 0).
   (def- bitlen ((x i64) (acc i64)) -> i64
@@ -194,9 +190,7 @@
   ;; |x| without a branch (residual signs are unpredictable).
   (defmacro absx (x) `(let* ((x# ,x) (m# (fxshr x# 60))) (fx- (fxxor x# m#) m#)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Residual analysis (zero-spill unboxed u64 + SWAR 2x-tap LPC residuals)
-  ;; ---------------------------------------------------------------------------
 
   ;; Order-0 FIXED residuals (copy x[off+i..off+n) into res[i..n)) in unboxed u64.
   (def- fixed-res0 ((x &i64-vec) (off i64) (res !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -335,8 +329,7 @@
                   (list 'u64 (list 'i64-vec-ref 'x (list 'fx- 'i (fx+ j 1)))))
             (lpcres-u64-taps (fx+ j 1) lim))))
 
-  ;; Generates 6-param zero-spill unrolled 12-tap exact u64 LPC residual loop for non-SWAR orders <= 12 (e.g. 17-bit
-  ;; side channels at L8 with 15-bit coef precision, eliminating the slow 9-param lpc-res-any fallback).
+  ;; Generates 6-param zero-spill unrolled 12-tap exact u64 LPC residual loop for non-SWAR orders <= 12 (e.g. 17-bit side channels at L8 with 15-bit coef precision, eliminating the slow 9-param lpc-res-any fallback).
   (defmacro def-lpcres-u64-12 ()
     (let ((pred (u64-sum-tree (lpcres-u64-taps 0 12))))
       (list 'def- 'lpcres-u64-12 '((res !i64-vec) (x &i64-vec) (cf12 i64-vec) (i i64) (n i64) (sh i64)) '-> '!i64-vec
@@ -377,8 +370,7 @@
     (and (fx>= sh 0) (fx<= sbps 17) (fx>= o 5) (fx<= o 12)
          (fx< (cf-abs-sum cf 0 o 0) (if (fx<= sbps 16) 65536 32768))))
 
-  ;; Computes order-o LPC residuals of x[0 .. n) into caller-owned res[o .. n), using pre-packed SWAR 2x-tap in xpk
-  ;; when proven exact and 6-param unrolled lpcres-u64-12 for non-SWAR orders <= 12.
+  ;; Computes order-o LPC residuals of x[0 .. n) into caller-owned res[o .. n), using pre-packed SWAR 2x-tap in xpk when proven exact and 6-param unrolled lpcres-u64-12 for non-SWAR orders <= 12.
   (def- lpc-residual-into ((x &i64-vec) (res !i64-vec) (xpk &i64-vec) (n i64) (cf i64-vec) (o i64) (sh i64)
                            (sbps i64)) -> !i64-vec
     (cond
@@ -439,8 +431,7 @@
           ((fx< (i64-vec-ref s i) bv) (pick-min s (fx+ i 1) k i (i64-vec-ref s i)))
           (t (pick-min s (fx+ i 1) k best bv))))
 
-  ;; Single-pass unboxed u64 2nd-difference stereo mode estimator over borrowed (l, r) stepping by step (4 for bs >= 512,
-  ;; 1 for smaller blocks): minimizes estimated Rice entropy log2(sum|d2_A|) + log2(sum|d2_B|) via product comparison.
+  ;; Single-pass unboxed u64 2nd-difference stereo mode estimator over borrowed (l, r) stepping by step (4 for bs >= 512, 1 for smaller blocks): minimizes estimated Rice entropy log2(sum|d2_A|) + log2(sum|d2_B|) via product comparison.
   (def- stereo-est ((l &i64-vec) (r &i64-vec) (i i64) (bs i64) (step i64) (sl int) (sr int) (ss int) (sm int)) -> i64
     (if (fx>= i bs)
       (let* ((fl (f64 (u64->i64 sl))) (fr (f64 (u64->i64 sr)))
@@ -459,9 +450,7 @@
         (stereo-est l r (fx+ i step) bs step (u64+ sl (u64-abs ddl)) (u64+ sr (u64-abs ddr))
                     (u64+ ss (u64-abs dds)) (u64+ sm (u64-abs ddm))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Rice partitioning (1-cycle unboxed u64 psum-or + zero-list-alloc merge/search)
-  ;; ---------------------------------------------------------------------------
 
   ;; Cold exact maximum check over folded res[i .. end), called only if bitwise OR >= 4294967294 (31..32-bit overflow).
   (def- psum-exact-max ((res &i64-vec) (i i64) (end i64) (m int)) -> i64
@@ -498,8 +487,7 @@
   ;; Estimated Rice bits of a partition with n samples and folded sum s at parameter k.
   (defmacro rice-cost (n s k) `(fx+ (fx* ,n (fx+ ,k 1)) (fxshr ,s ,k)))
 
-  ;; Best parameter for a partition: (values k bits) with k in [0, kmax], or (-1 - w, bits) for an escape of width w.
-  ;; Uses a 1-cycle shift instead of 30-cycle idiv when n is a power of two (all partitions j > 0 for power-of-two bs).
+  ;; Best parameter for a partition: (values k bits) with k in [0, kmax], or (-1 - w, bits) for an escape of width w. Uses a 1-cycle shift instead of 30-cycle idiv when n is a power of two (all partitions j > 0 for power-of-two bs).
   (def- part-param ((n i64) (s i64) (mx i64) (kmax i64) (pb i64) (esc bool)) -> (values i64 i64)
     (let* ((q (cond ((fx<= n 0) 0)
                     ((fx= (fxand n (fx- n 1)) 0) (fxshr s (fx- 63 (i64-clz n))))
@@ -555,9 +543,7 @@
           ((and (fx= (fxshl (fxshr bs pmax) pmax) bs) (fx> (fxshr bs pmax) order)) pmax)
           (t (po-limit bs order (fx- pmax 1)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Subframe planning (zero-alloc early-exit or-all + LPC-first smart FIXED probe)
-  ;; ---------------------------------------------------------------------------
 
   ;; A planned subframe: kind (0 CONSTANT, 1 VERBATIM, 2 FIXED, 3 LPC), order, wasted bits, sample bits, total
   ;; bits, LPC shift, precision and coefficients, optional own residuals (nil = use caller's resbuf), Rice plan
@@ -604,8 +590,7 @@
                                 (fx+ (fx+ (head-bits w) (fx* ord sbps)) (riceplan-bits rp)))
                  0 0 (i64-vec-make 0 0) r rp xown)))
 
-  ;; Fast 32-sample FIXED probe: true when FIXED's Rice lower bound (2 + bitlen(mean|e|) bits/sample, or exact 0)
-  ;; could beat lpc-bits (catches ramps/polynomials/pulses while skipping redundant plan-fixed on real audio).
+  ;; Fast 32-sample FIXED probe: true when FIXED's Rice lower bound (2 + bitlen(mean|e|) bits/sample, or exact 0) could beat lpc-bits (catches ramps/polynomials/pulses while skipping redundant plan-fixed on real audio).
   (def- fixed-might-beat? ((x &i64-vec) (bs i64) (lpc-bits i64)) -> bool
     (let* ((pn (if (fx< bs 32) bs 32))
            (bf (best-fixed x 0 pn 4))
@@ -623,9 +608,7 @@
   (def- max-abs ((r &i64-vec) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (let ((a (absx (i64-vec-ref r i)))) (max-abs r (fx+ i 1) n (if (fx> a acc) a acc)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Subframe writing (64-bit u64 bswap + strbuf-push-u64! bitwriter)
-  ;; ---------------------------------------------------------------------------
 
   ;; Writes x[i .. n) as raw signed values of w bits.
   (def- emit-raw ((sb !strbuf) (acc i64) (an i64) (x &i64-vec) (i i64) (n i64) (w i64) (chunks (list str))) -> BitW
@@ -850,9 +833,7 @@
              (emit-parts-outer b5 res0 (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1 cap-h)
              (emit-parts-outer b5 pr (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1 cap-h)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Frames
-  ;; ---------------------------------------------------------------------------
 
   ;; Per-stream encoder context: options resolved for this stream, Tukey window, and prebuilt CRC-8 table.
   (struct EncCtx (pmax i64) (max-lpc i64) (precision i64) (escape bool) (subframes i64) (stereo i64)
@@ -862,8 +843,7 @@
   (def- window-for ((o EncCtx) (bs i64)) -> f64-vec
     (if (fx= bs (encctx-win-bs o)) (encctx-win o) (lpc/tukey bs 0.5)))
 
-  ;; Tail scalar stereo extraction with fused signed bps-bit range check; writes 1 to out[bs] if any sample overflows.
-  ;; Scalar tail for stereo extraction with fused bps-bit signed range check (out #0 -> zero PWF).
+  ;; Tail scalar stereo extraction with fused signed bps-bit range check; writes 1 to out[bs] if any sample overflows. Scalar tail for stereo extraction with fused bps-bit signed range check (out #0 -> zero PWF).
   (def- extract2-chk-tail ((out !i64-vec) (v i64-vec) (i i64) (bs i64) (base i64) (bps i64) (ovf int)) -> !i64-vec
     (if (fx>= i bs)
       (i64-vec-set out bs (if (u64= ovf 0) 0 1))
@@ -872,8 +852,7 @@
              (ov1 (u64-or ovf (u64-shr (u64+ x bias) bps))))
         (extract2-chk-tail (i64-vec-set out i x) v (fx+ i 1) bs base bps ov1))))
 
-  ;; 4x-unrolled stereo extraction with fused bps-bit signed range check (out #0 -> zero PWF, compact single body).
-  ;; Stores 0 (ok) or 1 (out of range) in out[bs] (caller allocates out of length bs + 1).
+  ;; 4x-unrolled stereo extraction with fused bps-bit signed range check (out #0 -> zero PWF, compact single body). Stores 0 (ok) or 1 (out of range) in out[bs] (caller allocates out of length bs + 1).
   (def- extract2-chk ((out !i64-vec) (v i64-vec) (i i64) (bs i64) (base i64) (bps i64) (ovf int)) -> !i64-vec
     (if (fx> (fx+ i 4) bs)
       (extract2-chk-tail out v i bs base bps ovf)
@@ -931,8 +910,7 @@
   (def- est-bits ((x &i64-vec) (bs i64)) -> (pair i64 i64)
     (let ((bf (best-fixed x 0 bs 4))) (cons (fx* bs (fx+ 1 (bitlen (fx/ (cdr bf) (if (fx> bs 4) (fx- bs 4) 1)) 0))) (car bf))))
 
-  ;; Channel assignment code for a stereo frame (the forced mode, or the cheapest by FIXED estimates) and the best
-  ;; FIXED orders of its two coded channels: (assign order0 order1).
+  ;; Channel assignment code for a stereo frame (the forced mode, or the cheapest by FIXED estimates) and the best FIXED orders of its two coded channels: (assign order0 order1).
   (def- pick-stereo ((mode i64) (l &i64-vec) (r &i64-vec) (s &i64-vec) (m &i64-vec) (bs i64)) -> (list i64)
     (if (fx>= mode 0) (list (case mode ((0) 1) ((1) 8) ((2) 9) (else 10)) -1 -1)
       (let* ((el (est-bits l bs)) (er (est-bits r bs)) (es (est-bits s bs)) (em (est-bits m bs))
@@ -986,8 +964,7 @@
            (h (strbuf-to-str s5)))
       (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 17) h) (fc/crc8-with tb8 h 0 (len h))))))
 
-  ;; Shared pre-LPC subframe analysis: computes wasted bits, optional shifted x, and returns
-  ;; (values mode w sbps xown) where mode is 0=CONSTANT, 1=VERBATIM, 2=FIXED-only, 3=LPC-first.
+  ;; Shared pre-LPC subframe analysis: computes wasted bits, optional shifted x, and returns (values mode w sbps xown) where mode is 0=CONSTANT, 1=VERBATIM, 2=FIXED-only, 3=LPC-first.
   (def- prep-subframe ((x0 &i64-vec) (bs i64) (bps i64) (o EncCtx)) -> (values i64 i64 i64 (? i64-vec))
     (let* ((orv (or-all-nz x0 0 bs 0))
            (w (if (or (fx= orv 0) (fx= (encctx-subframes o) 1)) 0 (tz orv 0 (fx- bps 1))))
@@ -1024,8 +1001,7 @@
         (let ((q (lpc/quantize (at (lpc/lpcset-coefs ls) (fx- ord 1)) ord prec)))
           (values ord (car q) prec (cdr q))))))
 
-  ;; Evaluates LPC residuals in res1 (running plan-fixed only if LPC fails or the 64-sample FIXED probe can beat it)
-  ;; and emits the winning subframe to BitW b.
+  ;; Evaluates LPC residuals in res1 (running plan-fixed only if LPC fails or the 64-sample FIXED probe can beat it) and emits the winning subframe to BitW b.
   (def- finish-lpc-subframe ((b BitW) (x0 &i64-vec) (res1 &i64-vec) (bs i64) (w i64) (sbps i64)
                              (xown (? i64-vec)) (o EncCtx) (fo i64) (ord i64) (sh i64) (prec i64) (cf i64-vec)) -> BitW
     (let* ((verb (make-plan 1 0 w sbps (fx+ (head-bits w) (fx* bs sbps)) 0 0 (i64-vec-make 0 0) nil
@@ -1065,8 +1041,7 @@
            (tail (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxshr crc 8)) (fxand crc 255)))))
       (bytes-concat (append cs (list tail)))))
 
-  ;; Thin scratch-threading wrapper: calls prep-subframe, window-into-pcm, solve-lpc-q (lag-dot-w8), lpc-residual-into
-  ;; (reusing xpk-in scratch for pre-packed SWAR), and finish-lpc-subframe while keeping (resbuf, xpkbuf, ybuf) affine.
+  ;; Thin scratch-threading wrapper: calls prep-subframe, window-into-pcm, solve-lpc-q (lag-dot-w8), lpc-residual-into (reusing xpk-in scratch for pre-packed SWAR), and finish-lpc-subframe while keeping (resbuf, xpkbuf, ybuf) affine.
   (defmacro enc-subframe-scratch (b-in x0 bs bps o fo res-in xpk-in y-in b-out res-out xpk-out y-out body)
     `(bind (mode# w# sbps# xown#) (prep-subframe ,x0 ,bs ,bps ,o)
        (if (not (fx= mode# 3))
@@ -1254,8 +1229,7 @@
           (list (make-encframe "" 0 -1))
           (encode-run-any p variable cx tb (cdr run) (cons (make-encframe (encode-frame-fresh p cx start bs num variable tb) start bs) acc))))))
 
-  ;; Encodes the frames of a layout run, allocating one reusable set of per-run scratch buffers for stereo streams
-  ;; (lbuf/rbuf have length wbs + 1 so slot wbs carries the fused range-check overflow flag).
+  ;; Encodes the frames of a layout run, allocating one reusable set of per-run scratch buffers for stereo streams (lbuf/rbuf have length wbs + 1 so slot wbs carries the fused range-check overflow flag).
   (def- encode-run ((p pcm/Pcm) (variable bool) (cx EncCtx) (tb i32-vec) (run (list (list i64))) (acc (list EncFrame))) -> (list EncFrame)
     (if (and (fx= (pcm/pcm-channels p) 2) (fx> (encctx-win-bs cx) 0))
       (let ((wbs (encctx-win-bs cx)))
@@ -1282,8 +1256,7 @@
   (def- parts-md5 ((parts (vec EncPart)) (i i64)) -> str
     (cond ((fx>= i (len parts)) "") ((fx= (len (encpart-md5 (at parts i))) 16) (encpart-md5 (at parts i))) (t (parts-md5 parts (fx+ i 1)))))
 
-  ;; Encodes every frame and computes the MD5 (when requested): sequentially, or as one pmap-vec over frame runs
-  ;; plus an MD5 job (a single fork-join level, so the pool is never re-entered).
+  ;; Encodes every frame and computes the MD5 (when requested): sequentially, or as one pmap-vec over frame runs plus an MD5 job (a single fork-join level, so the pool is never re-entered).
   (def- encode-all ((p pcm/Pcm) (o FlacEncOpts) (cx EncCtx)) -> EncPart
     (let* ((variable (variable-stream-p o)) (lay (layout o variable (pcm/pcm-frames p) 0 0 nil))
            (th (clamp-threads (flacencopts-threads o))) (md5 (flacencopts-md5 o)))

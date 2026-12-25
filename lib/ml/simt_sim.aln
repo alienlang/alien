@@ -19,9 +19,7 @@
           sim-f64-fma
           sim-launch)
 
-  ;; ---------------------------------------------------------------------------
   ;; Module-private simulator macros (Tier-1 cacheable, pure, flat)
-  ;; ---------------------------------------------------------------------------
 
   ;; Threads (ok (val . st)) results sequentially, short-circuiting on (err msg).
   (defmacro with-ok-st (bnds body)
@@ -88,9 +86,7 @@
                 (list 't (list u64-fn a b)))
           'nil))
 
-  ;; ---------------------------------------------------------------------------
   ;; Buffer values and launch argument wrappers
-  ;; ---------------------------------------------------------------------------
 
   (struct SimBuf
     (id i64)
@@ -185,9 +181,7 @@
   (def sim-arg-slice ((ty sym) (buf any)) -> any
     (list 'sim-slice ty buf))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal simulator state structs
-  ;; ---------------------------------------------------------------------------
 
   (struct GEntry
     (used-atomic bool)
@@ -270,9 +264,7 @@
           (t 1)))
       (t v)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact M0 arithmetic, casts, and comparison evaluators
-  ;; ---------------------------------------------------------------------------
 
   ;; Converts an unsigned 64-bit limb pair to f64.
   (def- u64-to-f64 ((u (pair i64 i64))) -> f64
@@ -561,9 +553,7 @@
         ((eq which 'warp-id) (fxshr tid 5))
         (t 0))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Shared and global memory access with race and hazard detection
-  ;; ---------------------------------------------------------------------------
 
   ;; Reads shared memory array aname at idx for thread tid, checking uninit and RAW races.
   (def- shared-load ((st BlkState) (tid i64) (aname str) (idx i64)) -> (pair sym any)
@@ -734,9 +724,7 @@
                    (st2 (blkstate-with-gmeta (blkstate-with-gbufs st gbufs2) gmeta2)))
               (cons 'ok (cons old st2))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Expression evaluation (fast per-lane path and lockstep shuffle path)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff expression e contains any warp-shuffle subexpression.
   (def- expr-has-shfl-p ((e any)) -> bool
@@ -850,9 +838,7 @@
          (map-cast-lanes dst-ty src-ty mask va (fx+ tid 1) bdim
                          (pvec-push acc (car r)) (or fault (cdr r)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exact single-rounded binary64 fused multiply-add (PTX fma.rn.f64 / C fma)
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns 2^k (k >= 0) as an exact integer by binary exponentiation.
   (def- big-pow2-loop ((k i64) (base any) (acc any)) -> any
@@ -909,8 +895,7 @@
                 (q (if (or (> rem half) (and (= rem half) (= (mod q0 2) 1))) (+ q0 1) q0)))
            (f64-encode sign q ex))))))
 
-  ;; Computes the single-rounded IEEE-754 binary64 fma(a, b, c), matching PTX fma.rn.f64 and C fma:
-  ;; exact BigInt product-sum with one ties-to-even rounding, IEEE NaN/Inf and signed-zero rules.
+  ;; Computes the single-rounded IEEE-754 binary64 fma(a, b, c), matching PTX fma.rn.f64 and C fma: exact BigInt product-sum with one ties-to-even rounding, IEEE NaN/Inf and signed-zero rules.
   (def sim-f64-fma ((a f64) (b f64) (c f64)) -> f64
     (cond
       ((or (num/f64-nan-p a) (num/f64-nan-p b) (num/f64-nan-p c)) (num/f64-nan))
@@ -1082,9 +1067,7 @@
                (map-atomic-lanes ctx st2 mask (nth 2 e) ty vi vv 0 bdim (pvec-empty))))
             (t (cons 'err (cat "unsupported lockstep expr: " (str tag)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Mask helpers and lockstep statement execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Updates variable name in all active lanes from a pvec of evaluated values.
   (def- bind-lanes-loop ((lanes any) (mask any) (name str) (vals any) (tid i64) (bdim i64)) -> any
@@ -1231,8 +1214,7 @@
   (def- zero-mask ((bdim i64)) -> any
     (pvec-fill-loop bdim 0 (pvec-empty)))
 
-  ;; Copies global slice sname[gidx] to shared array aname[sidx] across active lanes with bounds and race checks.
-  ;; On global OOB with in-bounds sidx, sets err-flag and zero-fills smem[sidx] to match ptx_emit.
+  ;; Copies global slice sname[gidx] to shared array aname[sidx] across active lanes with bounds and race checks. On global OOB with in-bounds sidx, sets err-flag and zero-fills smem[sidx] to match ptx_emit.
   (def- cp-async-lanes-loop ((ctx SimCtx) (st BlkState) (mask any) (aname str) (ty sym)
                               (vsi any) (sname str) (vgi any) (tid i64) (bdim i64)) -> (pair sym any)
     (cond
@@ -1513,9 +1495,7 @@
                                                (simctx-bdim ctx))))
               (cons 'ok (list (blkstate-with-lanes st-end lanes2) mask-end cnt-end))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Launch argument binding, block initialization, and grid execution
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes fresh shared memory arrays for a block from kernel GirSmem list.
   (def- init-smem-loop ((ss (list ir/GirSmem)) (acc any)) -> any
@@ -1656,8 +1636,7 @@
       ((and (equal (car (car aliases)) ro) (equal (cdr (car aliases)) mut)) t)
       (t (alias-pair-declared-p (cdr aliases) ro mut))))
 
-  ;; Verifies slice parameter p1 shares a buffer with no later slice parameter in rest unless both are
-  ;; read-only or the (ro . mut) pair is :alias-declared; the verifier assumes undeclared slices are disjoint.
+  ;; Verifies slice parameter p1 shares a buffer with no later slice parameter in rest unless both are read-only or the (ro . mut) pair is :alias-declared; the verifier assumes undeclared slices are disjoint.
   (def- check-alias-against ((p1 ir/GirParam) (rest (list ir/GirParam)) (pbid any) (aliases (list (pair str str)))) -> (pair sym any)
     (if (null rest)
       (cons 'ok nil)

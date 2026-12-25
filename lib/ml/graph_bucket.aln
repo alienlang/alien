@@ -31,9 +31,7 @@
           cache-create cache-lookup cache-peek cache-insert cache-evict-lru cache-remove cache-clear
           cache-keys cache-stats cache-hit-rate)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Shape-Bucketing Policies
-  ;; ---------------------------------------------------------------------------
 
   ;; Shape-bucketing strategy: kind is 'pow2, 'geometric, 'linear, or 'table.
   (struct BucketPolicy
@@ -178,8 +176,7 @@
         (if (fx> prog hi) hi prog))
       (geo-step-wide cur rn rd hi)))
 
-  ;; Bounded-factor fast geometric loop when hi < 2^30 and rn < 2^30 (zero 61-bit division, step-bounded).
-  ;; cur * rn + rd - 1 < 2^60 here, so ceil(cur * rn / rd) needs no post-division +1 on the loop-carried chain.
+  ;; Bounded-factor fast geometric loop when hi < 2^30 and rn < 2^30 (zero 61-bit division, step-bounded). cur * rn + rd - 1 < 2^60 here, so ceil(cur * rn / rd) needs no post-division +1 on the loop-carried chain.
   (def- geo-bucket-loop-fast ((cur i64) (size i64) (rn i64) (rd i64) (hi i64) (rem i64)) -> i64
     (cond
       ((fx>= cur size) (if (fx> cur hi) hi cur))
@@ -270,9 +267,7 @@
   (def bucket-key-str ((tag str) (dims (list i64))) -> str
     (cat tag ":" (dims->str dims "")))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Padded-Slice Metadata & Tail-Row Mask / Unpad Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Explicit actual-vs-bucketed row metadata for safe zero-padding, masking, and unpadding.
   (struct BucketSlice
@@ -509,9 +504,7 @@
                     (cons 'err (cat "bucket-pad-jagged-lens: cap-b-cnt=" (str cap-b-cnt) " < required " (str min-b))))
                    (t (cons 'ok (append lens (pad-tail-lens rem (fx- cap-b-cnt bcnt) max-seq-len nil)))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Pure Deterministic LRU Cache (MRU at head, LRU at tail)
-  ;; ---------------------------------------------------------------------------
 
   ;; One cached bucket entry with its monotonic last-used tick.
   (struct CacheEntry
@@ -577,8 +570,7 @@
                                  (fx+ (graphcache-hits cache) 1) (graphcache-misses cache)
                                  (graphcache-evictions cache)))))))
 
-  ;; Inserts (key, val) at MRU head, returning (ok . (list new-cache evicted-entry-or-nil)) or (err . msg).
-  ;; Replacing an existing key returns the replaced entry as evicted-entry so callers never leak handles.
+  ;; Inserts (key, val) at MRU head, returning (ok . (list new-cache evicted-entry-or-nil)) or (err . msg). Replacing an existing key returns the replaced entry as evicted-entry so callers never leak handles.
   (def cache-insert ((cache GraphCache) (key str) (val any)) -> (pair sym any)
     (cond
       ((fx<= (graphcache-max-entries cache) 0)

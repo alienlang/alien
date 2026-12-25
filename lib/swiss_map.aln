@@ -29,9 +29,7 @@
   ;; Opaque affine single-arena SwissTable handle backed by one uniquely owned !u8-vec.
   (newtype SwissMapI64 !u8-vec)
 
-  ;; ==========================================================================
   ;; 1. Shared Private Constants, Offsets & Bitmath Macros (Single Source)
-  ;; ==========================================================================
 
   ;; Private macro: canonical EMPTY control-byte sentinel (0x80 = 128).
   (defmacro sw-empty-tag-expr () `128)
@@ -87,9 +85,7 @@
   ;; Private macro: losslessly reconstruct 61-bit signed fixnum from little-endian (lo32, hi32).
   (defmacro sw-i64-from-u32s-expr (lo hi) `(fxor ,lo (fxshl ,hi 32)))
 
-  ;; ==========================================================================
   ;; 2. Pure Mathematical Core (mechanically extracted to Lean 4.36.0)
-  ;; ==========================================================================
 
   ;; Control byte sentinel marking a never-occupied or reclaimed empty slot (0x80).
   (def CTRL-EMPTY () -> i64 (sw-empty-tag-expr))
@@ -168,9 +164,7 @@
   ;; Losslessly reconstruct a 61-bit signed fixnum from little-endian (lo32, hi32) words.
   (def swiss-i64-from-u32s ((lo i64) (hi i64)) -> i64 (sw-i64-from-u32s-expr lo hi))
 
-  ;; ==========================================================================
   ;; 3. Private Inline SIMD16 Macros & Cold Probe Loops
-  ;; ==========================================================================
 
   ;; Private macro: narrow raw u64 holding a 61-bit signed fixnum to i64 (zero BigInt boxing).
   (defmacro sw-u64->fx (u)
@@ -476,9 +470,7 @@
           buf
           (sw-erase-slot! buf slot (not (fx= (sw-eq16-empty-expr buf (sw-ctrl-off-expr (fxand slot -16))) 0)))))))
 
-  ;; ==========================================================================
   ;; 4. Public Affine-FBIP SwissMapI64 API
-  ;; ==========================================================================
 
   ;; Allocate an empty SwissMapI64 sized so at least min-entries fit without rehashing.
   (def with-capacity ((min-entries i64)) -> SwissMapI64

@@ -126,11 +126,7 @@
                 ((out0 !f64-vec) (f64-vec-make n 0.0)))
            (apply-blend-loop models weights bias out0 0 n nm))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Dense Gaussian elimination with partial pivoting for (K+1)x(K+1) systems
-  ;; Packed flat !f64-vec layout: A in [0..dim*dim), b in [dim*dim..dim*dim+dim),
-  ;; ok flag (1.0/0.0) in slot dim*dim+dim (zero COW copies, O(D^3)).
-  ;; ---------------------------------------------------------------------------
+  ;; Dense Gaussian elimination with partial pivoting for (K+1)x(K+1) systems Packed flat !f64-vec layout: A in [0..dim*dim), b in [dim*dim..dim*dim+dim), ok flag (1.0/0.0) in slot dim*dim+dim (zero COW copies, O(D^3)).
 
   ;; Finds the row in [r, dim) with maximum |A[row, col]| for partial pivoting.
   (def- find-pivot ((ab &f64-vec) (dim i64) (col i64) (r i64) (best-r i64) (best-v f64)) -> (pair i64 f64)
@@ -712,8 +708,7 @@
             (pass2-cov ord keys probs labels weights sw hi n mr mop mor
               (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)))))))
 
-  ;; Fused validation for group-residual-correlation: non-NaN logits, finite labels,
-  ;; finite non-negative weights, finite total weight.
+  ;; Fused validation for group-residual-correlation: non-NaN logits, finite labels, finite non-negative weights, finite total weight.
   (def- check-grc-inputs ((logits f64-vec) (labels f64-vec) (weights f64-vec) (i i64) (n i64) (acc f64)) -> f64
     (if (fx>= i n)
       (if (f64= (f64- acc acc) 0.0) acc (error "group-residual-correlation: total weight overflowed to non-finite"))
@@ -732,8 +727,7 @@
             (not (f64> vx 1e-30)) (not (f64> vy 1e-30)))
       0.0 (clamp-box (f64/ (f64/ cov (f64sqrt vx)) (f64sqrt vy)) -1.0 1.0)))
 
-  ;; Exact O(N) weighted Pearson correlation between candidate residual (y - p)
-  ;; and leave-one-out same-group sibling mean prediction & sibling mean residual.
+  ;; Exact O(N) weighted Pearson correlation between candidate residual (y - p) and leave-one-out same-group sibling mean prediction & sibling mean residual.
   (def group-residual-correlation ((logits f64-vec) (labels f64-vec)
                                    (weights f64-vec) (req-ids i64-vec)) -> ResidualDiag
     (let* ((n (f64-vec-len logits))
@@ -974,8 +968,7 @@
 
   ;; Exact Euclidean projection onto the probability simplex (Duchi et al. 2008) & BB-SPG simplex blender.
 
-  ;; Small-n (n <= 32) single-pass copy + max + branchless finiteness accumulator,
-  ;; going straight to insertion sort with zero pre-scan or filter overhead.
+  ;; Small-n (n <= 32) single-pass copy + max + branchless finiteness accumulator, going straight to insertion sort with zero pre-scan or filter overhead.
   (def- simplex-copy-small ((v f64-vec) (dst !f64-vec) (i i64) (n i64) (mx f64) (nan-acc f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= nan-acc 0.0)
@@ -985,8 +978,7 @@
       (let ((x (f64-vec-ref v i)))
         (simplex-copy-small v (f64-vec-set dst i x) (fx+ i 1) n (if (f64> x mx) x mx) (f64+ nan-acc (f64- x x))))))
 
-  ;; Large-n (n > 32) single-pass branchless finite check, running max, and exact
-  ;; active-candidate pre-filter (v[i] - running_max <= -1.0 implies weight 0).
+  ;; Large-n (n > 32) single-pass branchless finite check, running max, and exact active-candidate pre-filter (v[i] - running_max <= -1.0 implies weight 0).
   (def- simplex-copy-filter ((v f64-vec) (dst !f64-vec) (i i64) (n i64) (mx f64) (k i64) (nan-acc f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= nan-acc 0.0)
@@ -1019,8 +1011,7 @@
   ;; ceil(log2 x) for x >= 1.
   (def- ilog2-ceil ((x i64) (acc i64)) -> i64 (if (fx<= x 1) acc (ilog2-ceil (fx/ (fx+ x 1) 2) (fx+ acc 1))))
 
-  ;; Single self-recursive adaptive insertion-sort state machine (j = -2 advances to key i;
-  ;; switches to O(k log k) heapsort when a shift is needed after the shift budget is spent).
+  ;; Single self-recursive adaptive insertion-sort state machine (j = -2 advances to key i; switches to O(k log k) heapsort when a shift is needed after the shift budget is spent).
   (def- sort-bnd-step ((v !f64-vec) (i i64) (k i64) (j i64) (key f64) (rem i64)) -> !f64-vec
     (cond
       ((fx< j -1)
@@ -1066,8 +1057,7 @@
   (def- sort-desc-heap ((v !f64-vec) (k i64)) -> !f64-vec
     (heap-extract-desc (heap-build-min v (fx- (fx/ k 2) 1) k) k))
 
-  ;; Computes shift-invariant Duchi simplex threshold tau on descending u[0..k) with shift = max(v),
-  ;; exiting immediately once (ui - t) <= 0 (also exits on ui <= -1.0 or -Inf), then reuses u in place.
+  ;; Computes shift-invariant Duchi simplex threshold tau on descending u[0..k) with shift = max(v), exiting immediately once (ui - t) <= 0 (also exits on ui <= -1.0 or -Inf), then reuses u in place.
   (def- simplex-tau-and-thresh ((v f64-vec) (u !f64-vec) (shift f64) (i i64) (k i64)
                                 (csum f64) (tau f64)) -> f64-vec
     (if (fx>= i k) (simplex-thresh-loop v shift u tau 0 (f64-vec-len v))
@@ -1232,11 +1222,7 @@
                              (fit-bias bool) (max-iters i64) (seed i64)) -> f64-vec
     (cv-models-oof "cv-oof-simplex-blend" models labels weights req-ids n-folds t l2-reg seed
                    (lambda (tm ty tw) (fit-simplex-logit-blend tm ty tw l2-reg fit-bias max-iters))))
-  ;; ---------------------------------------------------------------------------
-  ;; Within-group Leave-One-Out (LOO) sibling probability calibrator
-  ;; Captures unobserved session/group-level affinity (corr(y - p, other_mean_p) != 0)
-  ;; via 2-parameter L2-regularized damped Newton: z' = z + c * (loo_p - mu_p) + b.
-  ;; ---------------------------------------------------------------------------
+  ;; Within-group Leave-One-Out (LOO) sibling probability calibrator Captures unobserved session/group-level affinity (corr(y - p, other_mean_p) != 0) via 2-parameter L2-regularized damped Newton: z' = z + c * (loo_p - mu_p) + b.
 
   ;; Fitted within-group LOO sibling probability calibrator parameters and pre/post NE.
   (defstruct SiblingCal

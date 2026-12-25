@@ -21,9 +21,7 @@
           emit-setmaxnreg-line
           emit-ptx-sm90a-module)
 
-  ;; ---------------------------------------------------------------------------
   ;; Core result, table, type, and hex helpers (zero closures/lambdas)
-  ;; ---------------------------------------------------------------------------
 
   ;; Binds one tagged (ok . val) / (err . msg) result, short-circuiting on err.
   (defmacro with-ok (binding body)
@@ -111,9 +109,7 @@
     (if (eq ty 'bool) (cat "or.pred " dst ", " src ", " src ";")
       (cat "mov." (mov-ty ty) " " dst ", " src ";")))
 
-  ;; ---------------------------------------------------------------------------
   ;; Hopper sm_90a feature detection and minimum PTX version calculator
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns t iff expression e or any nested sub-expression uses a Hopper sm_90a tag.
   (def- expr-uses-sm90a-p ((e any)) -> bool
@@ -271,9 +267,7 @@
   (def sm90a-min-ptx-version-code ((k ir/GirKernel)) -> i64
     (stmts-min-sm90a-isa (ir/girkernel-body k) 80))
 
-  ;; ---------------------------------------------------------------------------
   ;; Exported GMMA descriptor encoders and Hopper PTX 8.5 line emitters
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates and packs an NVIDIA PTX ISA 8.5 64-bit GMMA SMEM descriptor into (lo32 . hi32).
   (def wgmma-desc-encode-u64 ((start-addr i64) (lbo i64) (sbo i64) (base-off i64) (swizzle sym)) -> (pair sym any)
@@ -399,9 +393,7 @@
        (err (cat "setmaxnreg regcount must be a multiple of 8 in [24, 256], got: " (str regcount))))
       (t (ok (list (cat "setmaxnreg." (str dir) ".sync.aligned.u32 " (str regcount) ";"))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Sm90State and low-level emitter helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Mutable-style functional emission state for Hopper sm_90a PTX module codegen.
   (struct Sm90State
@@ -600,8 +592,7 @@
                       (s1 (emit-ln (cdr op) (cat "shl." bty " " (car op) ", " (car up) ", " sh ";"))))
                  (ok (cons (car ap) (emit-ln s1 (cat "add." aty " " (car ap) ", " (car bp) ", " (car op) ";"))))))))))))
 
-  ;; Evaluates e as an unsigned 32-bit immediate (masking i32/s32 literals) or a .u32/.b32 register
-  ;; (coercing dynamic i32/s32 registers via cvt.u32.s32 so shfl.sync / vote.sync / redux.sync / nanosleep stay PTX-valid).
+  ;; Evaluates e as an unsigned 32-bit immediate (masking i32/s32 literals) or a .u32/.b32 register (coercing dynamic i32/s32 registers via cvt.u32.s32 so shfl.sync / vote.sync / redux.sync / nanosleep stay PTX-valid).
   (def- sm90a-u32-imm-or-reg ((st Sm90State) (e any)) -> (pair sym any)
     (if (and (pairp e) (eq (ir/expr-tag e) 'e-lit) (not (eq (ir/expr-ty e) 'bool)))
       (let ((ety (ir/expr-ty e)) (val (nth 2 e)))
@@ -629,9 +620,7 @@
   (def- finish-reg-lns ((dst (pair str Sm90State)) (lns-res (pair sym any))) -> (pair sym any)
     (with-ok (lns lns-res) (ok (cons (car dst) (emit-lns (cdr dst) (cdr lns))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Expression lowering (v1 + v2 + Hopper sm_90a)
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits one FP4 E2M1 nibble decode lane into f32 register out.
   (def- e2m1-lane-lines ((pk str) (out str) (t0 str) (t1 str) (t2 str) (lane i64)) -> (list str)
@@ -1098,9 +1087,7 @@
                  (ok (cons (car d) (sm90a-mem (cdr d) (if global "ld.global" "ld.shared") ty (car d) (car (cdr ra)) nil))))))))
         (t (sm90a-emit-expr-v2 st tag ty e)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Statement lowering (WGMMA, TMA, mbarrier, Hopper sync, and core v1/v2)
-  ;; ---------------------------------------------------------------------------
 
   ;; Copies each register in regs into a fresh .b32 register when not already %rb.
   (def- sm90a-to-b32 ((st Sm90State) (regs (list str)) (acc (list str))) -> (pair any Sm90State)
@@ -1522,9 +1509,7 @@
       (ok st)
       (with-ok (r (sm90a-emit-stmt st (car ss))) (sm90a-emit-stmts (cdr r) (cdr ss)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Prescan, declarations, prologue, and exported emit-ptx-sm90a-module
-  ;; ---------------------------------------------------------------------------
 
   ;; Registers all alias forms for reg-array slots 0..cnt-1 in O(cnt) for WGMMA acc-var lookup.
   (def- add-ra-slots-loop ((nm str) (id str) (ty sym) (i i64) (cnt i64) (m any)) -> any

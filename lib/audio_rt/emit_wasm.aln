@@ -540,8 +540,7 @@
   ;; True when `p` has delay lines and zero crossfading steps (safe to promote delay cursors into Wasm locals).
   (def- wasm-promo-delays-p ((p sc/Program) (sts (list ir/Step)) (si i64)) -> bool (ec/promo-delays-ok-p p sts si))
 
-  ;; Allocate and pre-load masked delay cursors ONCE before the inner segment frame loop,
-  ;; sharing one local per power-of-two capacity `cap` in O(|delays|) using pre-indexed `cap-map` and `sched-base`.
+  ;; Allocate and pre-load masked delay cursors ONCE before the inner segment frame loop, sharing one local per power-of-two capacity `cap` in O(|delays|) using pre-indexed `cap-map` and `sched-base`.
   (def- emit-wasm-delay-pre ((cap-map (map str i64)) (sched-base i64) (pl ex/Pool) (ds (list sc/DelaySpec)) (di i64)
                              (cm (map i64 i64)) (dm (map str i64)) (grps (list (pair i64 i64))) (acc str))
       -> (pair str (pair ex/Pool (pair (map str i64) (list (pair i64 i64)))))
@@ -617,8 +616,7 @@
              ((s3 !strbuf) (we/sb-f32-st! s2 2 addr)))
         (emit-blk-fills! s3 p wml souts (cdr rns) (cdr ws) l-fr l-bc))))
 
-  ;; Pre-load & clamp each `SKBlock`/`SKControl` counter once before the inner frame loop (O(N), matching `emit_c11`),
-  ;; returning `(pre-bytes . (updated-pool . (list (pair si l-b0))))` in ascending step order.
+  ;; Pre-load & clamp each `SKBlock`/`SKControl` counter once before the inner frame loop (O(N), matching `emit_c11`), returning `(pre-bytes . (updated-pool . (list (pair si l-b0))))` in ascending step order.
   (def- emit-periodic-pre ((pl ex/Pool) (sts (list ir/Step)) (nd i64) (nb i64) (sbase i64)
                            (si i64) (bi i64) (ci i64) (acc-b (list str)) (acc-ls (list (pair i64 i64))))
       -> (pair str (pair ex/Pool (list (pair i64 i64))))
@@ -877,8 +875,7 @@
              ((s3 !strbuf) (we/sb-f32-st! s2 2 addr)))
         (emit-tail-outs! s3 p wml pl (cdr touts) l-off))))
 
-  ;; Emit exact 0-ULP interchanged segment body (`for vg { hoist; for f { acc += delta }; flush }; for f { finalize }`).
-  ;; Returns `(encoded-bytes . updated-pool)`.
+  ;; Emit exact 0-ULP interchanged segment body (`for vg { hoist; for f { acc += delta }; flush }; for f { finalize }`). Returns `(encoded-bytes . updated-pool)`.
   (def- emit-interchanged-seg ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (hoist (list ir/Stmt))
                                (plan opt/SForInterPlan) (l-segs i64) (l-seglen i64))
       -> (pair str ex/Pool)
@@ -1369,8 +1366,7 @@
            (plf (ex/pool-free (ex/pool-free (cdr rc) (we/WT-I32) l-off) (we/WT-I32) l-hp)))
       (cons (cat (car hp) sd-str (car rc) cn-str) plf)))
 
-  ;; True when `p` has 0 delays, only `WireIn` block wires, 1 non-NaN output from 1 pure segment-invariant `SKFrame` step
-  ;; (zero flushes, zero crossfade), so the entire frame loop collapses into 1 eval + 4-wide `v128.store` splat fill!
+  ;; True when `p` has 0 delays, only `WireIn` block wires, 1 non-NaN output from 1 pure segment-invariant `SKFrame` step (zero flushes, zero crossfade), so the entire frame loop collapses into 1 eval + 4-wide `v128.store` splat fill!
   (def- const-out0-seg-p ((p sc/Program) (sts (list ir/Step))
                           (plans (list (pair i64 (pair (list ir/Stmt) (pair (list (pair str i64)) (list ir/Stmt))))))
                           (nn-outs (map i64 (map i64 bool)))) -> bool
@@ -1719,8 +1715,7 @@
            (cat "function #" (str idx) " exceeds wasm32 engine body ceiling (7000000 bytes)"))
           (t (funcs-limit-err (cdr fs) (fx+ idx 1)))))))
 
-  ;; Validate `p` (must be `unfused`, layout within wasm32 ceilings, and functions within engine limits)
-  ;; and compile directly to a standalone wasm32 SIMD128 binary.
+  ;; Validate `p` (must be `unfused`, layout within wasm32 ceilings, and functions within engine limits) and compile directly to a standalone wasm32 SIMD128 binary.
   (def emit-wasm ((p sc/Program) (shared bool)) -> (res/Result str str)
     (let* ((vs (sc/program-violations p))
            (k (sc/program-kernel p)))

@@ -594,8 +594,7 @@
 
   ;; ---- 3. Multi-Stage Pitch Search (`12 kHz` FFT autocorr -> `24 kHz` refine -> `48 kHz` sub-harmonics) ----
 
-  ;; Compute 12 kHz autocorrelation `rv_ac12[0..146]` via 4-lag 8-wide paired `TF32x4` SIMD dot products
-  ;; (`rv_ac12[i] = sum_{j=0..239} rv_p12[192+j] * rv_p12[i+j]`, hits 256-bit YMM on x64 and 8-acc NEON on A64!).
+  ;; Compute 12 kHz autocorrelation `rv_ac12[0..146]` via 4-lag 8-wide paired `TF32x4` SIMD dot products (`rv_ac12[i] = sum_{j=0..239} rv_p12[192+j] * rv_p12[i+j]`, hits 256-bit YMM on x64 and 8-acc NEON on A64!).
   (def- emit-ac12-fft512 ((fused bool)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
            (g4 (ir/IMulc 4 (ir/IVar "g")))
@@ -688,8 +687,7 @@
                                    (fmac fused f32 (ir/XVar "nc") (ir/XVar "nc")
                                          (fmsub fused f32 (ir/XVar "oc") (ir/XVar "oc") (ir/XVar yyv))))))))))
 
-  ;; Emit 4-accumulator `TF32x4` SIMD dot product `sum_{j=0..479} rv_lpr[384+j] * rv_lpr[clamp(0, 384, inv-lag-v) + j]`
-  ;; using aligned shifted views `rv_lpr{,1,2,3}` (4 independent FMA chains break the 4-cycle FMA latency bottleneck!).
+  ;; Emit 4-accumulator `TF32x4` SIMD dot product `sum_{j=0..479} rv_lpr[384+j] * rv_lpr[clamp(0, 384, inv-lag-v) + j]` using aligned shifted views `rv_lpr{,1,2,3}` (4 independent FMA chains break the 4-cycle FMA latency bottleneck!).
   (def- emit-lpr-dot ((fused bool) (inv-lag-v str) (out-v str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (lv (cat out-v "_lc")) (qv (cat out-v "_q")) (pv (cat out-v "_ph"))
@@ -737,8 +735,7 @@
                                   (ir/XFBin (ir/FSub) f32 (ir/XVar "pa") (ir/XVar "pc")))
                   (list (ir/SSet out-v (fc/ki32 -1))) nil))))))
 
-  ;; Emit 24 kHz pitch refinement + sub-harmonic halving + parabolic refinement, updating `rv_i[0]`/`rv_f[0]`
-  ;; and writing `rv_feat[40] = 0.01f * (period48 - 300)` unconditionally on every block.
+  ;; Emit 24 kHz pitch refinement + sub-harmonic halving + parabolic refinement, updating `rv_i[0]`/`rv_f[0]` and writing `rv_feat[40] = 0.01f * (period48 - 300)` unconditionally on every block.
   (def- emit-pitch-refine-and-subharm ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
@@ -948,8 +945,7 @@
                                          (ir/XLoad f32 "rv_hvorb480" i2)))))))))
         (rvfft/emit-rfft480 fused "rv480" "rv_w480" "rv_f240r" "rv_f240m" out-rn t))))
 
-  ;; Compute 20-band Opus spectral cross-correlation into `rv_xcc[0..19]` (`rv_xcc[0] *= 2.0f`) via 4-wide `TF32x4` SIMD
-  ;; (every Opus band width is a multiple of 4; `rv_opus_w[0..479]` duplicates re/im weights for zero-shuffle SIMD!).
+  ;; Compute 20-band Opus spectral cross-correlation into `rv_xcc[0..19]` (`rv_xcc[0] *= 2.0f`) via 4-wide `TF32x4` SIMD (every Opus band width is a multiple of 4; `rv_opus_w[0..479]` duplicates re/im weights for zero-shuffle SIMD!).
   (def- emit-opus-corr-sel ((fused bool) (use-ref-v str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (k8 (ir/IMulc 8 (ir/IClamp 0 59 (ir/IVar "kb"))))
@@ -990,8 +986,7 @@
             (ir/SSet "ok4" (ir/XIBin (ir/IAddW) i32 (ir/XVar "ok4") (ir/XVar "ni4")))))
         (ir/SStore f32 "rv_xcc" (ir/IConst 19) (ir/XVar "acur")))))
 
-  ;; Emit non-silence spectral features after `rv_rfft`/`rv_lfft`/`rv_ebref`/`rv_eblag` are populated:
-  ;; smoothed log10, DCT, cepstral ring, diff-stats, cross-corr, and variability.
+  ;; Emit non-silence spectral features after `rv_rfft`/`rv_lfft`/`rv_ebref`/`rv_eblag` are populated: smoothed log10, DCT, cepstral ring, diff-stats, cross-corr, and variability.
   (def- emit-nonsilence-features ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)))
       (append
@@ -1141,8 +1136,7 @@
 
   ;; ---- 5. 4-Wide SIMD128 `RnnBasedVad` (`42->24` Dense -> `24->24` GRU -> `24->1` Dense) ----
 
-  ;; Emit 6-tile contiguous row-major `TF32x4` GEMV step (`stride = 24`, offsets `0, 4, 8, 12, 16, 20`):
-  ;; hits 3x 256-bit YMM paired FMAs in `emit_x64_gemv` and contiguous L1 NEON streaming in `emit_a64_gemv`!
+  ;; Emit 6-tile contiguous row-major `TF32x4` GEMV step (`stride = 24`, offsets `0, 4, 8, 12, 16, 20`): hits 3x 256-bit YMM paired FMAs in `emit_x64_gemv` and contiguous L1 NEON streaming in `emit_a64_gemv`!
   (def- emit-gemv6-mac-ix ((fused bool) (src-rn str) (w-rn str) (iv str) (w-base-ix ir/IExpr) (row-stride i64))
       -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (b0 (ir/IAdd w-base-ix (ir/IMulc row-stride (ir/IVar iv)))))
@@ -1290,8 +1284,7 @@
                     (emit-nonsilence-features fused)
                     nil)))))))))
 
-  ;; Emit complete RNN-VAD 10 ms block on FloatS16 `src-rn[0..blk-1]` at `sr`, applying `SmoothedVadProbability`
-  ;; (`attack = 1.0`) and storing raw prob to `rv_f[1]` and smoothed prob to `rv_f[2]`.
+  ;; Emit complete RNN-VAD 10 ms block on FloatS16 `src-rn[0..blk-1]` at `sr`, applying `SmoothedVadProbability` (`attack = 1.0`) and storing raw prob to `rv_f[1]` and smoothed prob to `rv_f[2]`.
   (def emit-rnn-vad-block ((fused bool) (sr i64) (src-rn str)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)))
       (append (emit-rnn-vad-unpack-once)
@@ -1396,8 +1389,7 @@
                         (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0))
                         (rnn-vad-resets) (rnn-vad-const-inits 24000) nil)))
 
-  ;; Certified `W7_rnn_vad` Program (`sr` in `{16000, 24000, 32000, 48000}`, `1 in -> 1 out` held speech probability).
-  ;; Scales normalized `[-1, 1]` input by `32768.0f` into upstream FloatS16 domain; outputs `0.0` until first block.
+  ;; Certified `W7_rnn_vad` Program (`sr` in `{16000, 24000, 32000, 48000}`, `1 in -> 1 out` held speech probability). Scales normalized `[-1, 1]` input by `32768.0f` into upstream FloatS16 domain; outputs `0.0` until first block.
   (def w7-rnn-vad-program ((sr i64) (fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32))
            (blk (case sr (16000 160) (24000 240) (32000 320) (48000 480)
@@ -1420,8 +1412,7 @@
                         (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0))
                         (rnn-vad-resets) (rnn-vad-const-inits sr) nil)))
 
-  ;; Exact single-rounded `a * b + c` (or `c - a * b` when `sub-p`) for scalar `f32`: uses `XFma` in `fused`
-  ;; and `TF64`-widened exact multiply-add in `unfused` (avoiding pole-amplified rounding drift in the 100 Hz HPF).
+  ;; Exact single-rounded `a * b + c` (or `c - a * b` when `sub-p`) for scalar `f32`: uses `XFma` in `fused` and `TF64`-widened exact multiply-add in `unfused` (avoiding pole-amplified rounding drift in the 100 Hz HPF).
   (def- fmac-exact32 ((fused bool) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
     (let ((f32 (ir/TF32)) (f64 (ir/TF64)))
       (if fused

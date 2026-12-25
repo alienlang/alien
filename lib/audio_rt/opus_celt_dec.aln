@@ -94,9 +94,7 @@
   (def- clone-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst (clone-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
 
-  ;; ===========================================================================
   ;; Coarse, Fine, and Finalise Energy Decoding (`celt/quant_bands.c`)
-  ;; ===========================================================================
 
   ;; Decode one channel of coarse energy for band `i`.
   (def- unquant-coarse-ch ((dec rc/EcDec) (budget i64) (pm i64-vec) (pm-base i64) (s-icdf i64-vec)
@@ -193,9 +191,7 @@
                                  (bits-left i64) (dec rc/EcDec) (ch i64)) -> (values f64-vec rc/EcDec)
     (unquant-fin-pass start start end ch 0 0 fq fp bits-left (clone-f64 obe (f64-vec-make 42 0.0) 0 42) dec))
 
-  ;; ===========================================================================
   ;; TF Resolution, Dynalloc & Exact Bit Allocation (`celt/rate.c`)
-  ;; ===========================================================================
 
   ;; Decode per-band TF flags loop (`tf_decode`) in-place on unique `!i64-vec` `tf` (zero per-band clones).
   (def- tf-dec-loop ((tf !i64-vec) (i i64) (end i64) (is-tr bool) (budget i64) (logp i64) (curr i64)
@@ -309,9 +305,7 @@
                   (cc/alloc-post-skip eb logn cap start cb end ch lm dual-st intens tot5 psum1 bits1)
                   (values cb intens dual-st bal pulses ebits fprio d3)))))))))
 
-  ;; ===========================================================================
   ;; Band PVQ Decoding, Theta Splitting, Stereo Merge & Folding (`celt/bands.c`)
-  ;; ===========================================================================
 
   ;; Convert pulse vector `iy[0..n)` into normalized float slice `gain * iy / sqrt(yy)` and extract collapse mask.
   (def- fill-pvq-norm ((iy i64-vec) (dst !f64-vec) (i i64) (n i64) (g f64)) -> !f64-vec
@@ -809,9 +803,7 @@
                                    tot-bits coded-bands (fx+ bal1 (fx+ (i64-vec-ref pulses i) tell))
                                    nlb-off (fx> b (fxshl n 3)) norm-off norm-sz xv2 n1-c n2-c cmv sd-n d-n))))))
 
-  ;; ===========================================================================
   ;; Anti-Collapse, Denormalisation, Synthesis IMDCT, Postfilter & De-emphasis
-  ;; ===========================================================================
 
   ;; Fill one collapsed transient sub-block `k` in band `i` with `+/-r`.
   (def- ac-fill-sub ((x !f64-vec) (base i64) (j i64) (n0 i64) (lm i64) (k i64) (r f64) (seed i64))
@@ -837,8 +829,7 @@
          (ac-subblocks x1 base (fx+ k 1) m n0 lm cm r sd1 t)))
       (t (ac-subblocks x base (fx+ k 1) m n0 lm cm r seed renorm))))
 
-  ;; Apply `anti_collapse` across bands `[start, end)`.
-  ;; Compute anti-collapse noise amplitude `r` for one channel of band `i` and run `ac-subblocks`.
+  ;; Apply `anti_collapse` across bands `[start, end)`. Compute anti-collapse noise amplitude `r` for one channel of band `i` and run `ac-subblocks`.
   (def- ac-band-ch ((x f64-vec) (off i64) (m i64) (n0 i64) (lm i64) (cm i64) (thresh f64) (sqrt1 f64)
                     (ei f64) (p1 f64) (p2 f64) (seed i64)) -> (values f64-vec i64)
     (let* ((ed (fmax 0.0 (f64- ei (fmin p1 p2))))
@@ -1142,8 +1133,7 @@
                                          (rc/ecdec-rng d15) 0 (celtdecstate-tbl st))
                       d15)))))))
 
-  ;; Decode one CELT frame (or PLC when `is-plc` or `len-bytes <= 1`), returning `(values pcm new-state new-dec)`.
-  ;; Fails closed with zero PCM on out-of-range `lm`, `start`/`end`, or `stream-ch`.
+  ;; Decode one CELT frame (or PLC when `is-plc` or `len-bytes <= 1`), returning `(values pcm new-state new-dec)`. Fails closed with zero PCM on out-of-range `lm`, `start`/`end`, or `stream-ch`.
   (def celt-decode-frame ((st CeltDecState) (dec rc/EcDec) (len-bytes i64) (lm i64)
                           (start i64) (end i64) (stream-ch i64) (is-plc bool))
     -> (values f64-vec CeltDecState rc/EcDec)

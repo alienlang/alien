@@ -111,9 +111,7 @@
       (copy-i64-slice (i64-vec-set dst (fx+ d-off i) (i64-vec-ref src (fx+ s-off i)))
                       d-off src s-off (fx+ i 1) n)))
 
-  ;; ===========================================================================
   ;; Stereo Predictor Decoding & MS-to-LR Conversion
-  ;; ===========================================================================
 
   ;; Decode SILK stereo mid/side predictors (`silk_stereo_decode_pred`), returning `(values pred-q13 dec)`.
   (def- stereo-decode-pred ((tbl st/SilkTables) (dec rc/EcDec)) -> (values i64-vec rc/EcDec)
@@ -183,9 +181,7 @@
         (ms-to-lr-loop 0 flen ilen x1 x2 p0 p1 dp0 dp1 t0 t1 (i64-vec-make flen 0) (i64-vec-make flen 0))
         (values out-l out-r new-sm new-ss))))
 
-  ;; ===========================================================================
   ;; Side-Information Indices Decoding (`silk/decode_indices.c`)
-  ;; ===========================================================================
 
   ;; Decode remaining subframe delta gain indices `k = 1 .. nb - 1`.
   (def- dec-gains-rest ((k i64) (nb i64) (icdf i64-vec) (g !i64-vec) (dec rc/EcDec)) -> (values i64-vec rc/EcDec)
@@ -247,8 +243,7 @@
                   (bind (ltp-sc d5) (if (fx= cond-code 0) (rc/ec-dec-icdf d4 (st/silktables-ltpscale-icdf tbl) 0 8) (values 0 d4))
                     (values lag-idx contour per ltp-v ltp-sc d5))))))))))
 
-  ;; Decode SILK frame side-information indices (`silk_decode_indices`).
-  ;; `cond-code`: `0 = CODE_INDEPENDENTLY`, `1 = CODE_CONDITIONALLY`, `2 = CODE_INDEPENDENTLY_NO_LTP_SCALING`.
+  ;; Decode SILK frame side-information indices (`silk_decode_indices`). `cond-code`: `0 = CODE_INDEPENDENTLY`, `1 = CODE_CONDITIONALLY`, `2 = CODE_INDEPENDENTLY_NO_LTP_SCALING`.
   (def- silk-decode-indices ((tbl st/SilkTables) (c SilkChanDec) (dec rc/EcDec) (vad-flag i64) (nb i64) (cond-code i64))
     -> (values SilkIndices i64 i64 rc/EcDec)
     (bind (ix d1)
@@ -284,9 +279,7 @@
                           (values (make-silkindices sig qoff gains nlsf-i n-int lag-idx cont per ltp-v ltp-sc seed)
                                   sig lag-idx d8)))))))))))))
 
-  ;; ===========================================================================
   ;; Shell-Coded Pulse Excitation & Sign Decoding (`decode_pulses.c`, `shell_coder.c`, `code_signs.c`)
-  ;; ===========================================================================
 
   ;; Decode one shell split (`decode_split`) on zero-alloc `EcDecFast` (writes `c1` to `st[11]`).
   (def- shell-split-f ((buf str) (st !i64-vec) (p i64) (tab i64-vec) (offs i64-vec)) -> !i64-vec
@@ -432,9 +425,7 @@
       (values (copy-i64-slice (i64-vec-make plen 0) 0 sf 13 0 plen)
               (rc/ec-decf-to-dec buf sf))))
 
-  ;; ===========================================================================
   ;; SILK Core Synthesis (Excitation, LTP Re-whitening, LTP, LPC) (`decode_core.c`)
-  ;; ===========================================================================
 
   ;; Build `exc_Q14[0..flen)` from decoded `pulses` and LCG seed (`silk_decode_core`, 100% leaf loop).
   (def- build-exc-q14 ((pulses i64-vec) (i i64) (flen i64) (off-q14 i64) (seed i64) (dst !i64-vec)) -> i64-vec
@@ -553,8 +544,7 @@
              (u64+ s10# (u64+ q3# q4#)))
            s10#))))
 
-  ;; Unified LPC synthesis subframe loop (single copy of 4-way balanced unboxed-u64 dot -> zero call overhead & compact Wasm32).
-  ;; When `self-p` is true reads voiced `res` from `buf[res-off..+slen)`, else from external `res[res-off..+slen)`.
+  ;; Unified LPC synthesis subframe loop (single copy of 4-way balanced unboxed-u64 dot -> zero call overhead & compact Wasm32). When `self-p` is true reads voiced `res` from `buf[res-off..+slen)`, else from external `res[res-off..+slen)`.
   (def- lpc-subfr-go ((buf !i64-vec) (res i64-vec) (self-p bool) (res-off i64) (a i64-vec) (ord i64) (gain-q10 i64)
                       (i i64) (slen i64) (slpc-base i64) (xq-off i64)) -> !i64-vec
     (if (or (fx>= i slen) (fx< (i64-vec-len a) ord))
@@ -714,9 +704,7 @@
                                             ec-sig ec-lag sig new-lag nil 0 (silkchandec-resamp c))
                           d2)))))))))
 
-  ;; ===========================================================================
   ;; Packet-Level SILK Header (VAD/LBRR) & Multi-Frame (10/20/40/60 ms) Decode
-  ;; ===========================================================================
 
   ;; Read `n` VAD flag bits into `dst`.
   (def- read-vad-bits ((i i64) (n i64) (dst !i64-vec) (dec rc/EcDec)) -> (values i64-vec rc/EcDec)

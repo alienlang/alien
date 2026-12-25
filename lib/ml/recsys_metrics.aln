@@ -37,9 +37,7 @@
           st-pack-i64-list st-unpack-i64-list
           st-pack-i32-list st-unpack-i32-list)
 
-  ;; ---------------------------------------------------------------------------
   ;; Structs
-  ;; ---------------------------------------------------------------------------
 
   ;; Streaming chunk accumulator for binary RecSys evaluation metrics (log-loss, NE, ROC-AUC).
   (struct MetricsAcc
@@ -91,9 +89,7 @@
     (tensors (map str StTensor))
     (keys (list str)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Streaming Metrics Accumulator, Exact NE & ROC-AUC
-  ;; ---------------------------------------------------------------------------
 
   ;; True iff y is a finite binary label (0.0 or 1.0).
   (def- binary-label-p ((y f64)) -> bool
@@ -304,9 +300,7 @@
                      (cons 'ok auc)
                      (cons 'err "recsys-roc-auc-f64: non-finite AUC")))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Dynamic Loss Scaler & Gradient-Norm Clipping
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes a validated dynamic LossScaler, failing closed on invalid or non-finite parameters.
   (def loss-scaler-init ((init-scale f64) (growth-factor f64) (backoff-factor f64)
@@ -334,8 +328,7 @@
   (def loss-scaler-default () -> LossScaler
     (make-lossscaler 65536.0 2.0 0.5 2000 0 1.0 16777216.0 0 0))
 
-  ;; Updates dynamic loss scaler from grad-norm; returns (ok . (step-ok? . next-scaler)).
-  ;; Backs off and skips optimizer step when grad-norm is NaN, Inf, or negative.
+  ;; Updates dynamic loss scaler from grad-norm; returns (ok . (step-ok? . next-scaler)). Backs off and skips optimizer step when grad-norm is NaN, Inf, or negative.
   (def loss-scaler-update ((ls LossScaler) (grad-norm f64)) -> (pair sym any)
     (let* ((sc (lossscaler-scale ls))
            (gf (lossscaler-growth-factor ls))
@@ -438,9 +431,7 @@
            ((out !f64-vec) (f64-vec-make n 0.0)))
       (scale-f64v-loop g out 0 n coef)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Pure PyTorch-Compatible .safetensors v1 Binary Codec
-  ;; ---------------------------------------------------------------------------
 
   ;; Byte width of supported .safetensors v1 dtypes (F32, BF16, F16, I64, I32, U8), or -1 if unsupported.
   (def st-dtype-bytes ((dt str)) -> i64
@@ -812,9 +803,7 @@
                                   (let ((st (cdr er)))
                                     (cons 'ok (make-stfile (cdr mr) (at st 0) (at st 1)))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Typed Payload Pack / Unpack Helpers (F32, I64, I32)
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs an f32-vec into little-endian raw bytes for StEntry.
   (def st-pack-f32v ((v f32-vec)) -> str

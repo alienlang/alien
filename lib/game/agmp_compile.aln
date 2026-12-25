@@ -71,8 +71,7 @@
            ((s4 !strbuf) (b1 s3 11))) ;; end
       (strbuf-to-str s4)))
 
-  ;; Fixed helper f0: agmp_canon(x: f64) -> f64
-  ;; If (x - x) != 0.0 -> 0.0; clamp to [-1e6, 1e6]; if abs(x) < 1e-30 -> 0.0 (also clears -0.0).
+  ;; Fixed helper f0: agmp_canon(x: f64) -> f64 If (x - x) != 0.0 -> 0.0; clamp to [-1e6, 1e6]; if abs(x) < 1e-30 -> 0.0 (also clears -0.0).
   (def- build-f0-canon () -> str
     (let* (((c !strbuf) (strbuf-new 160))
            ;; if (x - x != 0.0) return 0.0
@@ -120,9 +119,7 @@
            ((c !strbuf) (b1 c 11)))
       (wrap-func-body (strbuf-to-str (b1 (strbuf-new 2) 0)) (strbuf-to-str c))))
 
-  ;; Fixed helper f3: agmp_sin(x: f64) -> f64, bit-identical to game.core/ag-sin-core:
-  ;; trunc reduction, +/-2pi fold to [-pi, pi], mirror to [-pi/2, pi/2], r + (r2*r)*p.
-  ;; Locals: param 0=x/r, local 1=r2 (f64)
+  ;; Fixed helper f3: agmp_sin(x: f64) -> f64, bit-identical to game.core/ag-sin-core: trunc reduction, +/-2pi fold to [-pi, pi], mirror to [-pi/2, pi/2], r + (r2*r)*p. Locals: param 0=x/r, local 1=r2 (f64)
   (def- build-f3-sin () -> str
     (let* (((c !strbuf) (strbuf-new 400))
            ;; Guard non-finite or |x| > 1000002.0 -> return 0.0 (preserves cos(1e6) = sin(1e6 + pi/2))
@@ -178,8 +175,7 @@
            ((c !strbuf) (op-local-get c 1)))
       (wrap-func-body (strbuf-to-str (b1 (strbuf-new 2) 0)) (strbuf-to-str c))))
 
-  ;; Fixed helper f5: agmp_add_spawn(kind, flags, x, y, vx, vy, aux) -> f64
-  ;; Local 7: ptr (i32)
+  ;; Fixed helper f5: agmp_add_spawn(kind, flags, x, y, vx, vy, aux) -> f64 Local 7: ptr (i32)
   (def- build-f5-add-spawn () -> str
     (let* (((c !strbuf) (strbuf-new 160))
            ((c !strbuf) (b1 (op-i32-const (op-global-get c 2) 16) 73)) ;; (u32)g2 < 16
@@ -198,8 +194,7 @@
            ((c !strbuf) (b1 (op-global-get c 2) 183))) ;; f64.convert_i32_s (0xb7)
       (wrap-func-body (strbuf-to-str (b3 (strbuf-new 4) 1 1 127)) (strbuf-to-str c))))
 
-  ;; Fixed helper f6: agmp_add_fx(kind, rgba, x, y, sz) -> f64
-  ;; Local 5: ptr (i32)
+  ;; Fixed helper f6: agmp_add_fx(kind, rgba, x, y, sz) -> f64 Local 5: ptr (i32)
   (def- build-f6-add-fx () -> str
     (let* (((c !strbuf) (strbuf-new 128))
            ((c !strbuf) (b1 (op-i32-const (op-global-get c 3) 32) 73)) ;; (u32)g3 < 32
@@ -216,8 +211,7 @@
            ((c !strbuf) (b1 (op-global-get c 3) 183)))
       (wrap-func-body (strbuf-to-str (b3 (strbuf-new 4) 1 1 127)) (strbuf-to-str c))))
 
-  ;; Inline fuel decrement check inside f7 (agmp_mutate):
-  ;; g0 = g0 - w; if g0 <= 0 { return -10; }
+  ;; Inline fuel decrement check inside f7 (agmp_mutate): g0 = g0 - w; if g0 <= 0 { return -10; }
   (def- emit-fuel-check ((c !strbuf) (w i64)) -> !strbuf
     (let* (((c !strbuf) (op-global-set (b1 (op-i32-const (op-global-get c 0) w) 107) 0))
            ((c !strbuf) (b1 (op-i32-const (op-global-get c 0) 0) 76)) ;; i32.le_s (0x4c)

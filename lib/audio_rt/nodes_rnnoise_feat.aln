@@ -336,8 +336,7 @@
 
   ;; ---- Pitch Analysis (`pitch.c` + `celt_lpc.c`) ----
 
-  ;; `pitch_downsample`: 2x LP decimation of `rn_pbuf[0..1727]` -> `rn_plp[0..863]`, 4th-order autocorr +
-  ;; Levinson-Durbin `_celt_lpc`, bandwidth expansion + zero, and in-place 5-tap `celt_fir5`.
+  ;; `pitch_downsample`: 2x LP decimation of `rn_pbuf[0..1727]` -> `rn_plp[0..863]`, 4th-order autocorr + Levinson-Durbin `_celt_lpc`, bandwidth expansion + zero, and in-place 5-tap `celt_fir5`.
   (def- emit-pitch-downsample ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32))
           (i2 (ir/IMulc 2 (ir/IVar "i"))))
@@ -441,8 +440,7 @@
         (ir/SStore f32 "rn_plp1" (ir/IConst 862) (ir/XLoad f32 "rn_plp" (ir/IConst 863)))
         (ir/SStore f32 "rn_plp2" (ir/IConst 861) (ir/XLoad f32 "rn_plp" (ir/IConst 863))))))
 
-  ;; Emit 16-byte-aligned 480-sample `TF32x4` dot product `dst = dot(rn_plp[384..863], rn_plp[base..base+479])`.
-  ;; Dispatches once on `base & 3` into `rn_plp{,1,2,3}` so every dynamic `TF32x4` load is 16-byte aligned.
+  ;; Emit 16-byte-aligned 480-sample `TF32x4` dot product `dst = dot(rn_plp[384..863], rn_plp[base..base+479])`. Dispatches once on `base & 3` into `rn_plp{,1,2,3}` so every dynamic `TF32x4` load is 16-byte aligned.
   (def- emit-plp-dot4 ((fused bool) (base-expr ir/Expr) (dst-v str)) -> (list ir/Stmt)
     (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4)) (g4 (ir/IMulc 4 (ir/IVar "g")))
            (vb (cat "_pdb_" dst-v)) (vq (cat "_pdq_" dst-v))
@@ -506,8 +504,7 @@
                                              (fmsub fused f32 (ir/XVar "yb") (ir/XVar "yb")
                                                     (ir/XFBin (ir/FMul) f32 (ir/XVar "ya") (ir/XVar "ya")))))))))))
 
-  ;; Coarse 4-way SIMD `celt_pitch_xcorr` (`len=240`, `max_pitch=147`) + 2x fine search + pseudo-interp,
-  ;; binding `pidx-v = PITCH_MAX_PERIOD - pitch_index` (`pitch_index` in `denoise.c:302`).
+  ;; Coarse 4-way SIMD `celt_pitch_xcorr` (`len=240`, `max_pitch=147`) + 2x fine search + pseudo-interp, binding `pidx-v = PITCH_MAX_PERIOD - pitch_index` (`pitch_index` in `denoise.c:302`).
   (def- emit-pitch-search ((fused bool) (pidx-v str)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
           (k4 (ir/IMulc 4 (ir/IVar "k")))
@@ -587,8 +584,7 @@
                                               (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "f_bp0") (ki32 1))
                                                         (ir/XVar "off")))))))))))
 
-  ;; Exact `pitch.c:remove_doubling` (`maxperiod=768`, `minperiod=60`, `N=960`): refines `pidx-v` in-place
-  ;; and updates `rn_i[3] = last_period`, `rn_f[0] = last_gain`.
+  ;; Exact `pitch.c:remove_doubling` (`maxperiod=768`, `minperiod=60`, `N=960`): refines `pidx-v` in-place and updates `rn_i[3] = last_period`, `rn_f[0] = last_gain`.
   (def- emit-remove-doubling ((fused bool) (pidx-v str)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (g4 (ir/IMulc 4 (ir/IVar "g"))))
       (append
@@ -710,8 +706,7 @@
 
   ;; ---- Active-Frame Cepstral Ring & Spectral Variability ----
 
-  ;; Active-frame (`E >= 0.04f`) DCT of `rn_ly` -> `rn_feat[0..21]`, `-12/-4` offsets, `rn_cmem` update,
-  ;; delta/delta-delta `rn_feat[0..5, 22..33]`, and 8-frame spectral variability `rn_feat[41]`.
+  ;; Active-frame (`E >= 0.04f`) DCT of `rn_ly` -> `rn_feat[0..21]`, `-12/-4` offsets, `rn_cmem` update, delta/delta-delta `rn_feat[0..5, 22..33]`, and 8-frame spectral variability `rn_feat[41]`.
   (def- emit-active-ceps-and-var ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (append (emit-dct22 fused "rn_ly" "rn_feat" 22)
@@ -764,8 +759,7 @@
 
   ;; ---- Full `compute_frame_features` (`denoise.c:280-402`) ----
 
-  ;; Exact `denoise.c:compute_frame_features` on `rn_xhp[0..479]`: produces `rn_xre/xim`, `rn_pre/pim`,
-  ;; `rn_ex/ep/exp`, sets `rn_i[2] = is_silence` (`E < 0.04f`), and populates `rn_feat[0..41]` when active.
+  ;; Exact `denoise.c:compute_frame_features` on `rn_xhp[0..479]`: produces `rn_xre/xim`, `rn_pre/pim`, `rn_ex/ep/exp`, sets `rn_i[2] = is_silence` (`E < 0.04f`), and populates `rn_feat[0..41]` when active.
   (def emit-compute-frame-features ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)))
       (append (emit-zero-rn-scratch)

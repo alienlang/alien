@@ -13,9 +13,7 @@
   (import ml.fuse_rt_util)
   (export build-cuda-op-kernel preload-output-copies-cuda! preload-kernels-loop! cuda-wide-sum-p)
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA primitive kernel synthesis
-  ;; ---------------------------------------------------------------------------
 
   ;; Formats the uniform unsupported-argument rejection for CUDA op family fam (sep nil names arg1 only).
   (def- cuda-family-unsupported ((fam sym) (what str) (sep any) (arg1 any) (arg2 any)) -> (pair sym any)
@@ -23,8 +21,7 @@
                  (cat "ml-compile-plan: CUDA " (str fam) " unsupported " what ": " (str arg1))
                  (cat "ml-compile-plan: CUDA " (str fam) " unsupported " what ": " (str arg1) sep (str arg2)))))
 
-  ;; Synthesizes a verified cuda_ops GirKernel by op family symbol without closures: (ok . kernel) when the
-  ;; family supports the arguments, else the family's unsupported-argument error (unknown families also fail).
+  ;; Synthesizes a verified cuda_ops GirKernel by op family symbol without closures: (ok . kernel) when the family supports the arguments, else the family's unsupported-argument error (unknown families also fail).
   (def build-cuda-op-kernel ((family sym) (arg1 any) (arg2 any)) -> (pair sym any)
     (cond
       ((eq family 'arange)
@@ -65,9 +62,7 @@
       (t (cons 'err (cat "ml-compile-plan: unknown CUDA op family: " (str family))))))
 
 
-  ;; ---------------------------------------------------------------------------
   ;; CUDA primitive kernel preloading
-  ;; ---------------------------------------------------------------------------
 
   ;; Preloads one CUDA primitive kernel by key into step-kids/kids-acc if not already present.
   (def- preload-cuda-key! ((sess rt/RtSession)
@@ -236,9 +231,7 @@
               (preload-output-copies-cuda! sess (cdr out-idxs) node-map (put seen oidx t) cuda-arch
                                            (car (cdr rc)) (cdr (cdr rc)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Fused-kernel launch precomputation and plan preloading
-  ;; ---------------------------------------------------------------------------
 
   ;; Precomputes static arg descriptors for a fused-kernel step once at compile time.
   (def- precompute-kernel-args-loop ((params (list ir/GirParam))

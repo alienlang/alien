@@ -268,8 +268,7 @@
       ((JStr x) (text/emit-jstr x out))
       (_ out)))
 
-  ;; Strictly self-tail-recursive single-pass JSON emitter (O(1) Wasm32 stack even with --wasm-no-tail-call);
-  ;; streams consecutive scalar array elements inline via (axs ai an ad aesh) with zero EmVal/EmArr allocation.
+  ;; Strictly self-tail-recursive single-pass JSON emitter (O(1) Wasm32 stack even with --wasm-no-tail-call); streams consecutive scalar array elements inline via (axs ai an ad aesh) with zero EmVal/EmArr allocation.
   (def- emit-json-loop ((stk (list EmWork)) (axs (vec JVal)) (ai i64) (an i64) (ad i64) (aesh JShape) (out !strbuf)) -> !strbuf
     (cond
       ((fx> (strbuf-len out) 67108864) (text/emit-fail out 5))
@@ -356,8 +355,7 @@
                   (cond ((fx< acc 0) (fx- acc ln)) ((null (get mb k)) (fx- -1 (fx+ acc ln))) (t (fx+ acc ln)))))
               0 ma))
 
-  ;; Drains pending comparisons (self-tail-recursive for O(1) Wasm32 stack), returning (values verdict steps):
-  ;; verdict 1 equal, 0 unequal, or -1 once a non-negative limit is passed.
+  ;; Drains pending comparisons (self-tail-recursive for O(1) Wasm32 stack), returning (values verdict steps): verdict 1 equal, 0 unequal, or -1 once a non-negative limit is passed.
   (def- eq-walk ((work (list EqWork)) (exact bool) (steps i64) (limit i64)) -> (values i64 i64)
     (cond
       ((null work) (values 1 steps))
@@ -445,8 +443,7 @@
          (_ (and (not exact) (fx= (num-cmp a b) 0)))))
       (_ (and (not (and exact (float? b))) (fx= (num-cmp a b) 0)))))
 
-  ;; Orders two JSON numbers by exact mathematical value (-1, 0 or 1), or 2 when either is not a number, is NaN or is
-  ;; malformed JBig text.
+  ;; Orders two JSON numbers by exact mathematical value (-1, 0 or 1), or 2 when either is not a number, is NaN or is malformed JBig text.
   (def- num-cmp ((a JVal) (b JVal)) -> i64
     (match a
       ((JInt x) (num-cmp-int x b))
@@ -524,8 +521,7 @@
       ((res/Err e) (res/Err e))
       ((res/Ok v) (jpatch-from-jval v))))
 
-  ;; Validates an RFC 6902 patch document (an array of operation objects). Unknown members are ignored; a missing or
-  ;; mistyped "op", "path", "from" or "value" member or a malformed pointer is an error naming the operation index.
+  ;; Validates an RFC 6902 patch document (an array of operation objects). Unknown members are ignored; a missing or mistyped "op", "path", "from" or "value" member or a malformed pointer is an error naming the operation index.
   (def jpatch-from-jval ((doc JVal)) -> (res/Result (list JPatchOp) str)
     (match doc
       ((JArr xs) (ops-from-vec xs 0 (len xs) nil))
@@ -613,8 +609,7 @@
   (def default-jpatch-opts () -> JPatchOpts
     (make-jpatchopts 500000 128 10000000))
 
-  ;; Builds patch caps from exact integers of any size, clamped to [0, 10,000,000] nodes, [0, 1,000,000] levels and
-  ;; [0, 10^9] steps; Err when an argument is not an integer.
+  ;; Builds patch caps from exact integers of any size, clamped to [0, 10,000,000] nodes, [0, 1,000,000] levels and [0, 10^9] steps; Err when an argument is not an integer.
   (def (jpatch-opts a b c) ((max-nodes a) (max-depth b) (max-steps c)) -> (res/Result JPatchOpts str)
     (if (and (numberp max-nodes) (numberp max-depth) (numberp max-steps))
       (res/Ok (make-jpatchopts (lex/clamp-opt max-nodes 10000000) (lex/clamp-opt max-depth 1000000) (lex/clamp-opt max-steps 1000000000)))
@@ -630,8 +625,7 @@
   (def jpatch-apply ((doc JVal) (ops (list JPatchOp))) -> (res/Result JVal str)
     (jpatch-apply-opts doc ops (default-jpatch-opts)))
 
-  ;; Applies operations in order to persistent copies of doc. The first operation that fails (missing target, bad index,
-  ;; failed test, a move into its own child, a passed cap) returns Err naming it, and doc itself is never modified.
+  ;; Applies operations in order to persistent copies of doc. The first operation that fails (missing target, bad index, failed test, a move into its own child, a passed cap) returns Err naming it, and doc itself is never modified.
   (def jpatch-apply-opts ((doc JVal) (ops (list JPatchOp)) (opts JPatchOpts)) -> (res/Result JVal str)
     (let ((o (make-jpatchopts (lex/clamp-opt (jpatchopts-max-nodes opts) 10000000) (lex/clamp-opt (jpatchopts-max-depth opts) 1000000)
                               (lex/clamp-opt (jpatchopts-max-steps opts) 1000000000))))
@@ -702,8 +696,7 @@
          ((res/Err e) (res/Err e))
          ((res/Ok v) (res/Ok (cons v s1)))))))
 
-  ;; Inserts v at toks (mode 0 add, 2 replace) after charging its logical size against the node budget and checking
-  ;; its nesting against max-depth.
+  ;; Inserts v at toks (mode 0 add, 2 replace) after charging its logical size against the node budget and checking its nesting against max-depth.
   (def- insert-op ((doc JVal) (toks (list str)) (mode i64) (v JVal) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (size-check v (len toks) t st)
       ((res/Err e) (res/Err e))
@@ -777,8 +770,7 @@
                   (count-val (text/push-vals m (map-keys m) d1 rest) cache (fx+ size 1) (if (fx> depth d1) depth d1) vis room droom))))
              (_ (count-val rest cache (fx+ size 1) depth vis room droom))))))))
 
-  ;; Moves the value at fts to pts (a no-op when they are equal; Err when fts is a proper prefix of pts), checking the
-  ;; moved value's nesting at its new place.
+  ;; Moves the value at fts to pts (a no-op when they are equal; Err when fts is a proper prefix of pts), checking the moved value's nesting at its new place.
   (def- move-op ((doc JVal) (fts (list str)) (pts (list str)) (st PState)) -> (res/Result (pair JVal PState) str)
     (match (walk-op doc fts st)
       ((res/Err e) (res/Err (cat "from: " e)))
@@ -1015,12 +1007,9 @@
                          ((diff/DMove f p) (PMove f p)))
                        acc))))
 
-  ;; ---------------------------------------------------------------------------
   ;; RFC 9535 JSONPath: options and syntax tree
-  ;; ---------------------------------------------------------------------------
 
-  ;; Query resource caps: query length in bytes, nesting depth (of filters, parentheses and calls in the query and of
-  ;; nodes in the document), nodes in any one nodelist, and evaluation steps.
+  ;; Query resource caps: query length in bytes, nesting depth (of filters, parentheses and calls in the query and of nodes in the document), nodes in any one nodelist, and evaluation steps.
   (struct JPathOpts (max-query-bytes i64) (max-depth i64) (max-nodes i64) (max-steps i64))
 
   ;; Default caps: 64 KiB queries, depth 256, 100,000 nodes per nodelist and 1,000,000 steps.
@@ -1030,8 +1019,7 @@
   ;; Compiled query: source text, syntax tree and the sanitized caps used to evaluate it.
   (struct JPath (source str) (ast (ast/JpQuery JVal)) (limits JPathOpts))
 
-  ;; Builds query caps from exact integers of any size (such as +-10^100 or 2^63), clamped to their hard ranges
-  ;; (16 MiB, depth 1024, 10,000,000 nodes, 10^9 steps); Err when an argument is not an integer.
+  ;; Builds query caps from exact integers of any size (such as +-10^100 or 2^63), clamped to their hard ranges (16 MiB, depth 1024, 10,000,000 nodes, 10^9 steps); Err when an argument is not an integer.
   (def (jpath-opts a b c d) ((max-query-bytes a) (max-depth b) (max-nodes c) (max-steps d)) -> (res/Result JPathOpts str)
     (if (and (numberp max-query-bytes) (numberp max-depth) (numberp max-nodes) (numberp max-steps))
       (res/Ok (make-jpathopts (lex/clamp-opt max-query-bytes 16777216) (lex/clamp-opt max-depth 1024) (lex/clamp-opt max-nodes 10000000)
@@ -1052,9 +1040,7 @@
     (make-jpathopts (lex/clamp-opt (jpathopts-max-query-bytes o) 16777216) (lex/clamp-opt (jpathopts-max-depth o) 1024)
                     (lex/clamp-opt (jpathopts-max-nodes o) 10000000) (lex/clamp-opt (jpathopts-max-steps o) 1000000000)))
 
-  ;; ---------------------------------------------------------------------------
   ;; RFC 9535 parser bridge
-  ;; ---------------------------------------------------------------------------
 
   ;; Compiles a filter whose expression reads no query to SelWild or SelNone; other filters stay SelFilter.
   (def- fold-filter ((e (ast/JpExpr JVal))) -> (ast/JpSel JVal)
@@ -1070,9 +1056,7 @@
   (def- parse-root ((s str) (n i64) (md i64)) -> (lex/Pr (ast/JpQuery JVal))
     (jparse/parse-root (jval-codec) fold-filter s n md))
 
-  ;; ---------------------------------------------------------------------------
   ;; RFC 9535 evaluator
-  ;; ---------------------------------------------------------------------------
   ;; Nodelist builders return (values acc cnt steps): the reversed output, its length and the steps used, with cnt < 0
   ;; carrying an error code instead (-1 max-steps, -2 max-nodes, -3 max-depth). Logical and value results return
   ;; (values result steps) with negative steps carrying the same codes.
@@ -1091,8 +1075,7 @@
   (def- child-path ((path (list JStep)) (k JStep) (cx Ctx)) -> (list JStep)
     (if (ctx-paths cx) (cons k path) nil))
 
-  ;; Appends the child holding v at step k of the node at (path, depth) to acc, enforcing the depth, nodelist and step
-  ;; caps.
+  ;; Appends the child holding v at step k of the node at (path, depth) to acc, enforcing the depth, nodelist and step caps.
   (def- emit ((path (list JStep)) (depth i64) (v JVal) (k JStep) (acc (list JpNode)) (cnt i64) (steps i64) (cx Ctx))
               -> (values (list JpNode) i64 i64)
     (cond
@@ -1378,8 +1361,7 @@
       (let ((s1 (fx+ (fx+ steps 1) (sel-cost sel v))))
         (if (fx> s1 (ctx-max-steps cx)) (values -1 s1) (count-emits (sel-count sel v) depth cnt s1 cx)))))
 
-  ;; Text steps apply-sel charges before running a filter-free selector on v: the looked-up name, or the member names
-  ;; an object wildcard sorts.
+  ;; Text steps apply-sel charges before running a filter-free selector on v: the looked-up name, or the member names an object wildcard sorts.
   (def- sel-cost ((sel (ast/JpSel JVal)) (v JVal)) -> i64
     (match v
       ((JObj m)
@@ -1410,8 +1392,7 @@
       ((ast/SelFilter _) 0)
       ((ast/SelNone) 0)))
 
-  ;; Applies a child segment's selectors to each input node.
-  ;; Runs one non-filter selector once its dispatch step is paid (pure, non-recursive).
+  ;; Applies a child segment's selectors to each input node. Runs one non-filter selector once its dispatch step is paid (pure, non-recursive).
   (def- apply-nonfilter-sel ((sel (ast/JpSel JVal)) (v JVal) (path (list JStep)) (depth i64) (acc (list JpNode)) (cnt i64)
                              (steps i64) (cx Ctx)) -> (values (list JpNode) i64 i64)
     (match sel
@@ -1849,8 +1830,7 @@
               (_ (values (res/None) (fx+ steps 1)))))
            (_ (values (res/None) (fx+ steps 1))))))))
 
-  ;; RFC 9535 comparison: == holds when both sides are Nothing or equal values, < orders numbers by value and strings
-  ;; by scalar values, and the other operators derive from these two.
+  ;; RFC 9535 comparison: == holds when both sides are Nothing or equal values, < orders numbers by value and strings by scalar values, and the other operators derive from these two.
   (def- compare ((op i64) (a (res/Option JVal)) (b (res/Option JVal)) (steps0 i64) (cx Ctx)) -> (values bool i64)
     (let ((steps (fx+ steps0 (opt-scalar-cost a b))))
       (if (fx> steps (ctx-max-steps cx)) (values nil -1) (compare-at op a b steps cx))))

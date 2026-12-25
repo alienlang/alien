@@ -57,9 +57,7 @@
          (if use-pos "pos_" "seq_")
          (str dt)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Low-level GPU IR AST helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Extracts low (j=0) or high (j=1) u32 sub-word from a u64 value.
   (def- sub32 ((w any) (j i64)) -> any
@@ -211,9 +209,7 @@
                    ,(rot1 bwd 'a 'b 'cv 'sv))
                  ,(val-at (if inv-r 'ce '(+ hb d)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Standalone RoPE Forward & Backward (in-place or out-of-place)
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds parameter list for standalone RoPE kernels with slice type sty.
   (def- rope-params ((inplace bool) (sty sym) (use-pos bool)) -> (list any)
@@ -488,9 +484,7 @@
     (let ((_dt (assert-dt! "rope-block" dt)) (_ly (assert-layout! "rope-block" layout)))
       (if (or (eq dt 'f32) (rope-u64-ok-p dt head-dim)) '(256 1 1) '(32 1 1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Fused RMSNorm + RoPE Forward (1 HBM pass, optional saved rstd)
-  ;; ---------------------------------------------------------------------------
 
   ;; Optional rstd slice parameter fragment for rmsnorm-rope-fwd.
   (def- rstd-param ((save-rstd bool)) -> (list any)
@@ -707,9 +701,7 @@
     (let ((_dt (assert-dt! "rmsnorm-rope-fwd-block" dt)))
       (if (or (eq dt 'f32) (rope-u64-ok-p dt head-dim)) '(128 1 1) '(32 1 1))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Fused RMSNorm + RoPE Backward (Stage 1 + Stage 2, 0 atomics, deterministic)
-  ;; ---------------------------------------------------------------------------
 
   ;; Chooses deterministic split-row tile count S for rmsnorm-rope-bwd Stage 1.
   (def rope-bwd-num-splits ((n-tokens i64) (cols i64)) -> i64

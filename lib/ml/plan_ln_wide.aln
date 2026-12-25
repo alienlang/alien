@@ -33,9 +33,7 @@
           swish-ln-wide-fwd-key-dt swish-ln-wide-fwd-ast-dt
           swish-ln-wide-dx-key-dt swish-ln-wide-dx-ast-dt)
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Eligibility predicates and shared wide-kernel helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; True when cols uses the wide multi-warp vectorized kernels (cols > 64).
   (def wide-row-p ((cols i64)) -> bool (fx> cols 64))
@@ -54,9 +52,7 @@
     (if (null pairs) nil
       (cons `(slice-aligned-p ,(car (car pairs)) ,(cdr (car pairs))) (align-preds (cdr pairs)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Multi-warp (4-warp) butterfly + 4-f64 SMEM cross-warp reduction (1 bar.sync)
-  ;; ---------------------------------------------------------------------------
 
   ;; Reduces one f64 variable v across all 4 warps using offset off in 4-f64 SMEM array sw (1 bar.sync).
   (def- xwarp-reduce1 ((v sym) (off i64)) -> (list any)
@@ -76,16 +72,13 @@
                   `(set! ,v2 (+ (+ (shared-at sw ,off2) (shared-at sw ,(fx+ off2 1)))
                                 (+ (shared-at sw ,(fx+ off2 2)) (shared-at sw ,(fx+ off2 3))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Vectorized load/store & element-math helpers (f32 v4, bf16 v2/v4, scalar)
-  ;; ---------------------------------------------------------------------------
 
   ;; Packs two f32 expressions (lo, hi) into one u32 carrying two RNE bf16 values.
   (def- pack-bf16-u32 ((lo any) (hi any)) -> any
     `(bit-or (f32-to-bf16-u32 ,lo) (shl (f32-to-bf16-u32 ,hi) (cast u32 16))))
 
-  ;; Loads 4 contiguous elements of dtype dt from buf at idx into f32 locals pfx0..pfx3.
-  ;; f32 uses ld.global.v4.f32 (128-bit); bf16 uses ld.global.v2.u32 (64-bit) + unpack.
+  ;; Loads 4 contiguous elements of dtype dt from buf at idx into f32 locals pfx0..pfx3. f32 uses ld.global.v4.f32 (128-bit); bf16 uses ld.global.v2.u32 (64-bit) + unpack.
   (def- vec4-load-into ((dt sym) (buf sym) (idx any) (pfx str)) -> (list any)
     (let ((v0 (sln/knm pfx 0)) (v1 (sln/knm pfx 1)) (v2 (sln/knm pfx 2)) (v3 (sln/knm pfx 3)))
       (if (eq dt 'f32)
@@ -144,9 +137,7 @@
   (def- add4-ltr ((acc sym) (e0 any) (e1 any) (e2 any) (e3 any)) -> any
     `(set! ,acc (+ (+ (+ (+ ,acc ,e0) ,e1) ,e2) ,e3)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Register-cached (64 < cols <= 512) multi-warp Forward & Backward dX
-  ;; ---------------------------------------------------------------------------
 
   ;; Builds forward register-cached multi-warp kernel AST (<= 512 cols, 1 HBM read of x, 2 bar.sync).
   (def- make-fwd-rc-ast ((kname sym) (dt sym) (wdt sym) (biased bool) (swish bool) (rnd i64)) -> any
@@ -311,9 +302,7 @@
                      (if ok2 ,(sln/store-f32 dt out-sym `(+ base ,(vc-col 2)) e2))
                      (if ok3 ,(sln/store-f32 dt out-sym `(+ base ,(vc-col 3)) e3)))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Streaming (cols > 512) 128-bit vectorized multi-warp Forward & Backward dX
-  ;; ---------------------------------------------------------------------------
 
   ;; Coalesced 4x-unrolled + tail stride-128 scalar loop over c = tid + k*128 for full warp L2 coalescing.
   (def- stream-coalesced-loop ((body4 any) (body1 any)) -> (list any)
@@ -578,8 +567,7 @@
                  `(progn ,p0 ,p1)))))
         (t (error (cat "plan_ln_wide: unsupported streaming dX dtype pair " (str dt) "/" (str wdt)))))))
 
-  ;; Coalesced stride-128 scalar fallback for streaming dX Pass 3 / Pass 4: 1x stride-128 for plain LN dX
-  ;; (keeps <= 32 regs / 100% occupancy on sm_80 & sm_90a) and 4x-unrolled 2-wide hoisted pairs for SwishLN dX.
+  ;; Coalesced stride-128 scalar fallback for streaming dX Pass 3 / Pass 4: 1x stride-128 for plain LN dX (keeps <= 32 regs / 100% occupancy on sm_80 & sm_90a) and 4x-unrolled 2-wide hoisted pairs for SwishLN dX.
   (def- stream-dx-scalar-pass ((swish bool) (dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool)
                                (out-sym sym) (store-p bool)) -> (list any)
     (let* ((sb (and swish biased)) (sa-add (and swish has-add store-p))
@@ -661,9 +649,7 @@
                             (set! c (+ c (cast u32 512)))))
                    (progn ,@(stream-dx-scalar-pass swish dt wdt sb sa-add nat out-sym t))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 6. Exported live-routed kernel ASTs, keys, grids, blocks, and launch args
-  ;; ---------------------------------------------------------------------------
 
   ;; Cache key of plain wide LayerNorm forward kernel (rc = register-cached <= 512, else streaming > 512).
   (def ln-wide-fwd-key ((dt sym) (biased bool) (rc bool)) -> str

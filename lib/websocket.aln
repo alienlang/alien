@@ -40,9 +40,7 @@
   (import crypto_hash :as ch)
   (import http.http1 :as http)
 
-  ;; ---------------------------------------------------------------------------
   ;; Handshake (RFC 6455 Sections 1.3 and 4)
-  ;; ---------------------------------------------------------------------------
 
   ;; The Section 1.3 GUID appended to Sec-WebSocket-Key.
   (def ws-guid () -> str
@@ -220,8 +218,7 @@
           ((fx< c 0) nil)
           (t (token-in s token (fx+ c 1) n))))))
 
-  ;; Single-pass scan of client opening request headers: bit 0=host-seen, 1=host-bad, 2=upg-ok, 3=conn-ok,
-  ;; 4=ver-ok, 5=ver-bad, 6=key-seen, 7=key-bad, 8=body-framing, 9=cl-seen. Returns (values flags key-str).
+  ;; Single-pass scan of client opening request headers: bit 0=host-seen, 1=host-bad, 2=upg-ok, 3=conn-ok, 4=ver-ok, 5=ver-bad, 6=key-seen, 7=key-bad, 8=body-framing, 9=cl-seen. Returns (values flags key-str).
   (def- scan-req-headers ((hs (list (pair str str))) (fl i64) (key str)) -> (values i64 str)
     (if (null hs)
       (values fl key)
@@ -337,8 +334,7 @@
              (scan-resp-headers (cdr hs) fl acc)))
           (else (scan-resp-headers (cdr hs) fl acc))))))
 
-  ;; Client-side validation of a parsed response: status 101, Upgrade and Connection tokens, no body framing, the exact
-  ;; accept value for our key, and no Sec-WebSocket-Extensions (none were offered).
+  ;; Client-side validation of a parsed response: status 101, Upgrade and Connection tokens, no body framing, the exact accept value for our key, and no Sec-WebSocket-Extensions (none were offered).
   (def ws-check-response ((status i64) (hs (list (pair str str))) (key str)) -> (res/Result bool str)
     (if (not (fx= status 101))
       (res/Err (cat "websocket: handshake status " (str status) " is not 101"))
@@ -359,8 +355,7 @@
       ((http/BodyFixed cl) (fx= cl 0))
       (_ nil)))
 
-  ;; Server: parses a raw opening request with http1 and returns (response-bytes . consumed-octets), or
-  ;; (res/Err "websocket: incomplete") until the whole head has arrived.
+  ;; Server: parses a raw opening request with http1 and returns (response-bytes . consumed-octets), or (res/Err "websocket: incomplete") until the whole head has arrived.
   (def ws-accept-handshake ((raw str)) -> (res/Result (pair str i64) str)
     (match (http/http-parse-request-head raw)
       ((res/Err e) (res/Err (cat "websocket: " e)))
@@ -376,8 +371,7 @@
                               ((res/Ok wire) (res/Ok (cons wire (http/httprequesthead-consumed-bytes h))))
                               ((res/Err e) (res/Err e)))))))))))
 
-  ;; Client: parses a raw response head with http1 and checks HTTP/1.1 and our key; returns the consumed octets
-  ;; (frames may follow in the same buffer).
+  ;; Client: parses a raw response head with http1 and checks HTTP/1.1 and our key; returns the consumed octets (frames may follow in the same buffer).
   (def ws-verify-handshake ((raw str) (key str)) -> (res/Result i64 str)
     (match (http/http-parse-response-head raw)
       ((res/Err e) (res/Err (cat "websocket: " e)))
@@ -391,9 +385,7 @@
               ((res/Ok _) (res/Ok (http/httpresponsehead-consumed-bytes h)))
               ((res/Err e) (res/Err e)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Frames (RFC 6455 Section 5)
-  ;; ---------------------------------------------------------------------------
 
   ;; Opcode 0x0, continuation.
   (def ws-op-continuation () -> i64
@@ -427,9 +419,7 @@
     (masked bool)
     (payload str))
 
-  ;; Decoder limits and policy: payload octets per frame, octets per reassembled message, frames per message,
-  ;; whether incoming frames must be masked (a server) or must not be (a client), and the RSV bits an extension
-  ;; negotiated.
+  ;; Decoder limits and policy: payload octets per frame, octets per reassembled message, frames per message, whether incoming frames must be masked (a server) or must not be (a client), and the RSV bits an extension negotiated.
   (struct WsLimits
     (max-frame-bytes i64)
     (max-message-bytes i64)
@@ -460,13 +450,11 @@
                    (if (fx< max-fragments 1) 1 (if (fx> max-fragments 1048576) 1048576 max-fragments))
                    require-mask reject-mask (fxand rsv 7) 33554432))
 
-  ;; Limits with a different cap on the automatic replies (PONG, CLOSE) one ws-conn-feed may produce, clamped to
-  ;; 1..32 MiB (the default is 32 MiB).
+  ;; Limits with a different cap on the automatic replies (PONG, CLOSE) one ws-conn-feed may produce, clamped to 1..32 MiB (the default is 32 MiB).
   (def ws-limits-with-max-reply-bytes ((lim WsLimits) (n i64)) -> WsLimits
     (wslimits-with-max-reply-bytes lim (if (fx< n 1) 1 (if (fx> n 33554432) 33554432 n))))
 
-  ;; Server defaults: 16 MiB frames, 32 MiB messages, 4096 fragments, masked input required, no RSV bits, 32 MiB of
-  ;; automatic replies per feed.
+  ;; Server defaults: 16 MiB frames, 32 MiB messages, 4096 fragments, masked input required, no RSV bits, 32 MiB of automatic replies per feed.
   (def ws-limits-default () -> WsLimits
     (make-wslimits 16777216 33554432 4096 t nil 0 33554432))
 
@@ -474,8 +462,7 @@
   (def ws-limits-client () -> WsLimits
     (make-wslimits 16777216 33554432 4096 nil t 0 33554432))
 
-  ;; Outcome of decoding one frame: more octets needed (total from the offset), a frame and the offset after it, or
-  ;; a failure with the close code to send (1002 protocol error, 1009 too big).
+  ;; Outcome of decoding one frame: more octets needed (total from the offset), a frame and the offset after it, or a failure with the close code to send (1002 protocol error, 1009 too big).
   (data WsDecode
     (WsNeedMore (needed i64))
     (WsGot (frame WsFrame) (next i64))
@@ -638,9 +625,8 @@
            (or (not (wslimits-require-mask lim)) masked)
            (or (not (wslimits-reject-mask lim)) (not masked)))))
 
+  ;; status >= 0 is packed header (fin<<8 | rsv<<4 | op | masked<<9), payload at buf[p..p+n), next = p+n; status = -1 NeedMore (next = needed); status < -1 Fail (close code = -status).
   ;; @opt-hot Validates the RFC 6455 header at off of u8-vec buf under lim with zero allocations. Returns (values status p n next):
-  ;; status >= 0 is packed header (fin<<8 | rsv<<4 | op | masked<<9), payload at buf[p..p+n), next = p+n;
-  ;; status = -1 NeedMore (next = needed); status < -1 Fail (close code = -status).
   (def ws-frame-parse-header-u8 ((buf u8-vec) (off i64) (lim WsLimits)) -> (values i64 i64 i64 i64)
     (let ((avail (fx- (u8-vec-len buf) off)))
       (cond
@@ -675,8 +661,7 @@
                                           (fxor (if (fx>= b0 128) 256 0) (if masked 512 0)))))
                            (values tag p n (fx+ p n)))))))))))))
 
-  ;; Appends s[start..start+n) XORed with 32-bit little-endian key k directly into caller's !strbuf sb.
-  ;; Out-of-range spans return sb unchanged.
+  ;; Appends s[start..start+n) XORed with 32-bit little-endian key k directly into caller's !strbuf sb. Out-of-range spans return sb unchanged.
   (def ws-mask-into ((sb !strbuf) (s str) (start i64) (n i64) (k i64)) -> !strbuf
     (if (or (fx< start 0) (fx< n 0) (fx> start (len s)) (fx> n (fx- (len s) start)))
       sb
@@ -692,8 +677,7 @@
   (def ws-mask ((s str) (key str)) -> str
     (ws-mask-span s 0 (len s) key))
 
-  ;; Appends the first two header octets and the extended length (7-bit, 16-bit or 64-bit form) of an n-octet
-  ;; payload; mb is the mask bit (0 or 128).
+  ;; Appends the first two header octets and the extended length (7-bit, 16-bit or 64-bit form) of an n-octet payload; mb is the mask bit (0 or 128).
   (def- push-header ((sb !strbuf) (fin bool) (rsv i64) (op i64) (n i64) (mb i64)) -> !strbuf
     (let ((b0 (fxor (fxor (if fin 128 0) (fxshl (fxand rsv 7) 4)) (fxand op 15))))
       (cond
@@ -714,15 +698,13 @@
         (let (((s1 !strbuf) (push-header sb fin rsv op n 0)))
           (if (fx= n 0) s1 (strbuf-push-slice! s1 s start end))))))
 
-  ;; Appends one RFC 6455 frame carrying s[start..end) directly into caller's !strbuf sb (zero intermediate strbuf).
-  ;; Out-of-range spans return sb unchanged; key is "" for an unmasked frame or 4 octets to mask while copying.
+  ;; Appends one RFC 6455 frame carrying s[start..end) directly into caller's !strbuf sb (zero intermediate strbuf). Out-of-range spans return sb unchanged; key is "" for an unmasked frame or 4 octets to mask while copying.
   (def ws-frame-push-span ((sb !strbuf) (fin bool) (rsv i64) (op i64) (s str) (start i64) (end i64) (key str)) -> !strbuf
     (if (or (fx< start 0) (fx< end start) (fx> end (len s)))
       sb
       (push-frame-span sb fin rsv op s start end key)))
 
-  ;; Encodes one frame carrying s[start..end) without copying the span first; key is "" for an unmasked frame or 4
-  ;; octets to mask it while copying. The length always uses the minimal form; an out-of-range span yields "".
+  ;; Encodes one frame carrying s[start..end) without copying the span first; key is "" for an unmasked frame or 4 octets to mask it while copying. The length always uses the minimal form; an out-of-range span yields "".
   (def ws-frame-encode-span ((fin bool) (rsv i64) (op i64) (s str) (start i64) (end i64) (key str)) -> str
     (if (or (fx< start 0) (fx< end start) (fx> end (len s)))
       ""
@@ -730,13 +712,11 @@
              (hl (fx+ (cond ((fx< n 126) 2) ((fx< n 65536) 4) (t 10)) (if (fx= (len key) 4) 4 0))))
         (strbuf-to-str (push-frame-span (strbuf-new (fx+ n hl)) fin rsv op s start end key)))))
 
-  ;; Encodes one frame; key is "" for an unmasked frame or 4 octets to mask it. The length always uses the minimal
-  ;; form.
+  ;; Encodes one frame; key is "" for an unmasked frame or 4 octets to mask it. The length always uses the minimal form.
   (def ws-frame-encode ((fin bool) (rsv i64) (op i64) (payload str) (key str)) -> str
     (ws-frame-encode-span fin rsv op payload 0 (len payload) key))
 
-  ;; Payload length for a 7-bit field value l7 at off (header already available); -1 non-minimal, -2 MSB set,
-  ;; -3 above 4 GiB.
+  ;; Payload length for a 7-bit field value l7 at off (header already available); -1 non-minimal, -2 MSB set, -3 above 4 GiB.
   (def- ext-len ((s str) (off i64) (l7 i64)) -> i64
     (cond
       ((fx< l7 126) l7)
@@ -788,8 +768,7 @@
                                           (fxor (if (fx>= b0 128) 256 0) (if masked 512 0)))))
                            (values tag p n (fx+ p n)))))))))))))
 
-  ;; Decodes the frame at off of buf under lim. Lengths and policy are checked from the header alone, so an
-  ;; oversized or malformed frame fails before its payload is buffered.
+  ;; Decodes the frame at off of buf under lim. Lengths and policy are checked from the header alone, so an oversized or malformed frame fails before its payload is buffered.
   (def ws-frame-decode ((buf str) (off i64) (lim WsLimits)) -> WsDecode
     (let ((avail (fx- (len buf) off)))
       (cond
@@ -815,12 +794,9 @@
                                                   (if (fx= n 0) "" (sub buf p (fx+ p n)))))
                                   (fx+ p n)))))))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; UTF-8 (incremental, Unicode Table 3-7) and close payloads
-  ;; ---------------------------------------------------------------------------
 
-  ;; State after a lead octet: 0 ASCII, 1..3 continuations pending, 4 after E0, 5 after ED, 6 after F0, 7 after F4,
-  ;; 8 invalid.
+  ;; State after a lead octet: 0 ASCII, 1..3 continuations pending, 4 after E0, 5 after ED, 6 after F0, 7 after F4, 8 invalid.
   (def- utf8-lead ((b i64)) -> i64
     (cond
       ((fx< b 128) 0)
@@ -853,8 +829,7 @@
       st
       (utf8-tail (utf8-next st (byte s i)) s (fx+ i 1) n)))
 
-  ;; Ground-state UTF-8 loop over s[i..n): skips ASCII runs directly with SIMD bytes-find-non-ascii and decodes complete
-  ;; 2/3/4-byte sequences inline, delegating only partial sequences at fragment boundaries to utf8-tail (O(1) stack).
+  ;; Ground-state UTF-8 loop over s[i..n): skips ASCII runs directly with SIMD bytes-find-non-ascii and decodes complete 2/3/4-byte sequences inline, delegating only partial sequences at fragment boundaries to utf8-tail (O(1) stack).
   (def- utf8-run0 ((s str) (i i64) (n i64)) -> i64
     (let ((j (if (fx>= i n) n (bytes-find-non-ascii s i))))
       (if (fx>= j n)
@@ -916,8 +891,7 @@
   (def ws-close-code-valid ((c i64)) -> bool
     (or (and (fx>= c 1000) (fx<= c 1003)) (and (fx>= c 1007) (fx<= c 1014)) (and (fx>= c 3000) (fx<= c 4999))))
 
-  ;; CLOSE payload for code and reason (code 0 sends an empty payload); fails on an invalid code, invalid UTF-8 or a
-  ;; payload above 125 octets.
+  ;; CLOSE payload for code and reason (code 0 sends an empty payload); fails on an invalid code, invalid UTF-8 or a payload above 125 octets.
   (def ws-close-payload ((code i64) (reason str)) -> (res/Result str str)
     (cond
       ((and (fx= code 0) (equal reason "")) (res/Ok ""))
@@ -928,8 +902,7 @@
                                                (fxor (fxshr code 8) (fxshl (fxand code 255) 8)))))
            (res/Ok (strbuf-to-str (if (fx= (len reason) 0) s1 (strbuf-push-str! s1 reason))))))))
 
-  ;; Parses a received CLOSE payload into (values code reason error-code): code 1005 for an empty payload,
-  ;; error-code 1002 for a one-octet payload or an invalid code, 1007 for a reason that is not UTF-8, else 0.
+  ;; Parses a received CLOSE payload into (values code reason error-code): code 1005 for an empty payload, error-code 1002 for a one-octet payload or an invalid code, 1007 for a reason that is not UTF-8, else 0.
   (def ws-parse-close ((p str)) -> (values i64 str i64)
     (let ((n (len p)))
       (cond
@@ -942,12 +915,9 @@
                ((not (ws-utf8-valid reason)) (values code "" 1007))
                (t (values code reason 0))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Sans-I/O message layer
-  ;; ---------------------------------------------------------------------------
 
-  ;; A message-level event. Automatic replies (PONG, the echoed CLOSE, a CLOSE for a protocol error) are already in
-  ;; the outbound bytes.
+  ;; A message-level event. Automatic replies (PONG, the echoed CLOSE, a CLOSE for a protocol error) are already in the outbound bytes.
   (data WsEvent
     (WsText (data str))
     (WsBinary (data str))
@@ -981,8 +951,7 @@
     (seed str)
     (counter i64))
 
-  ;; A connection: a server (masked input required) or a client whose masking keys derive from seed (supply at
-  ;; least 16 octets of OS entropy). The mask policy of lim is forced to match the role and every cap is clamped.
+  ;; A connection: a server (masked input required) or a client whose masking keys derive from seed (supply at least 16 octets of OS entropy). The mask policy of lim is forced to match the role and every cap is clamped.
   (def ws-conn-new ((server bool) (lim WsLimits) (seed str)) -> WsConn
     (let ((sane (ws-limits-with-max-reply-bytes
                   (ws-limits (wslimits-max-frame-bytes lim) (wslimits-max-message-bytes lim)
@@ -1084,15 +1053,13 @@
   (def- imin ((a i64) (b i64)) -> i64
     (if (fx< a b) a b))
 
-  ;; Reply flood: once the automatic replies of one feed pass max-reply-bytes the connection fails with CLOSE 1008 at
-  ;; once (pending replies dropped); a handler that already closed the connection keeps only its own CLOSE.
+  ;; Reply flood: once the automatic replies of one feed pass max-reply-bytes the connection fails with CLOSE 1008 at once (pending replies dropped); a handler that already closed the connection keeps only its own CLOSE.
   (def- reply-flood ((c WsConn) (ev (list WsEvent)) (out (list str))) -> (values WsConn (list WsEvent) (list str))
     (if (fx= (wsconn-state c) 2)
       (values c ev (if (null out) nil (list (car out))))
       (fail c 1008 "websocket: automatic replies to one feed exceed max-reply-bytes" ev nil)))
 
-  ;; Parses and handles frames from off until more input is needed or the connection closes; ob counts the reply
-  ;; octets of this feed so far, checked after every frame so a flood stops at the cap instead of at the next piece.
+  ;; Parses and handles frames from off until more input is needed or the connection closes; ob counts the reply octets of this feed so far, checked after every frame so a flood stops at the cap instead of at the next piece.
   (def- feed-loop ((c WsConn) (buf str) (off i64) (ev (list WsEvent)) (out (list str)) (ob i64))
     -> (values WsConn (list WsEvent) (list str) i64)
     (if (fx= (wsconn-state c) 2)
@@ -1126,8 +1093,7 @@
           (values c2 ev2 out2)
           (feed-pieces (wsconn-with-buf c2 (in-empty)) (wsin-head (wsconn-buf c2)) data q ev2 out2 ob2)))))
 
-  ;; Feeds incoming bytes; returns (values next-conn events outbound-bytes). Input that still cannot complete the
-  ;; pending frame is only queued; closed connections ignore input.
+  ;; Feeds incoming bytes; returns (values next-conn events outbound-bytes). Input that still cannot complete the pending frame is only queued; closed connections ignore input.
   (def ws-conn-feed ((c WsConn) (data str)) -> (values WsConn (list WsEvent) str)
     (let* ((in (wsconn-buf c))
            (hlen (len (wsin-head in)))
@@ -1148,8 +1114,7 @@
   (def- frame-hdr-len ((plen i64) (masked bool)) -> i64
     (fx+ (cond ((fx< plen 126) 2) ((fx< plen 65536) 4) (t 10)) (if masked 4 0)))
 
-  ;; Sends one complete message or control frame with opcode op; text must be valid UTF-8, control payloads at most
-  ;; 125 octets, and nothing but CLOSE handling may follow our CLOSE.
+  ;; Sends one complete message or control frame with opcode op; text must be valid UTF-8, control payloads at most 125 octets, and nothing but CLOSE handling may follow our CLOSE.
   (def ws-send ((c WsConn) (op i64) (payload str)) -> (res/Result (pair WsConn str) str)
     (let ((plen (len payload)))
       (cond

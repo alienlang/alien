@@ -123,9 +123,7 @@
   (struct EmbCachePlan
     (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Validation, Constants & Naming
-  ;; ---------------------------------------------------------------------------
 
   ;; IEEE-754 binary32 bit pattern for default Adagrad lr = 0.01 (0x3c23d70a).
   (def emb-cache-f32-bits-lr-default () -> i64 1008981770)
@@ -178,9 +176,7 @@
       (list m 1 1)
       (error (cat "emb-cache-row-grid: m out of range [1, 16777216]: " (str m)))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. 4-Way Set-Associative LRU HBM Cache Manager (--caps none, O(NNZ))
-  ;; ---------------------------------------------------------------------------
 
   ;; Deterministic positive SplitMix64-style hash for (table_id, row_id) up to 1B+ rows.
   (def- hash-key ((tid i64) (rid i64)) -> i64
@@ -249,8 +245,8 @@
     (let (((dst !i32-vec) (i32-vec-make m 0)))
       (slice-i32v-loop! src dst 0 m)))
 
-  ;; @opt-hot
   ;; Deduplicates `(tids, rids)` in O(NNZ) into compact unique arrays + `key-to-uniq` with 1-trip inline probe (0 PWF kills).
+  ;; @opt-hot
   (def- dedup-loop! ((tids i64-vec) (rids i64-vec) (nt i64) (i i64) (nnz i64) (mask i64)
                      (tid i64) (rid i64) (pos i64)
                      (ht-t !i64-vec) (ht-r !i64-vec) (ht-u !i64-vec)
@@ -314,8 +310,8 @@
                             (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0
                             (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0 0 clk max-p hits)))
 
-  ;; @opt-hot
   ;; Phase A: resolves all cache hits via 1-trip inline O(1) hash probe (0 heap pairs, 0 PWF kills).
+  ;; @opt-hot
   (def- resolve-hits-loop! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64)
                             (ns i64) (imask i64) (bseq i64) (mark-dirty bool)
                             (tid i64) (rid i64) (pos i64) (prb i64)
@@ -385,8 +381,7 @@
         ((fx<= rem 0) -1)
         (t (idx-find-key idx-t idx-r imask old-t old-r (fxand (fx+ pos 1) imask) (fx- rem 1))))))
 
-  ;; Phase B: allocates slots for all misses in O(1) Wasm32 stack, recording evictions, writebacks, and fetches.
-  ;; mode 0 = process miss u; mode 1 = backward-shift delete; mode 2 = inline find-empty insert into hash index.
+  ;; Phase B: allocates slots for all misses in O(1) Wasm32 stack, recording evictions, writebacks, and fetches. mode 0 = process miss u; mode 1 = backward-shift delete; mode 2 = inline find-empty insert into hash index.
   (def- resolve-misses-loop! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64)
                               (ns i64) (imask i64) (bseq i64) (mark-dirty bool)
                               (mode i64) (b-hole i64) (b-cur i64) (b-rem i64) (b-tid i64) (b-rid i64) (b-sl i64)
@@ -461,8 +456,7 @@
     (if (fx>= i nnz) out
       (remap-slots-loop! k2u uslot (put out i (at uslot (at k2u i))) (fx+ i 1) nnz)))
 
-  ;; Resolves a multi-table lookup batch `(table-ids, row-ids)` against the 4-way LRU HBM cache.
-  ;; `EmbCacheStats.hit-rate` is `hits / (hits + misses)` over deduplicated unique batch keys.
+  ;; Resolves a multi-table lookup batch `(table-ids, row-ids)` against the 4-way LRU HBM cache. `EmbCacheStats.hit-rate` is `hits / (hits + misses)` over deduplicated unique batch keys.
   (def emb-cache-resolve-batch ((st EmbCacheState) (table-ids i64-vec) (row-ids i64-vec)
                                 (mark-dirty bool)) -> EmbBatchResult
     (let* ((_st (validate-cache-state! "emb-cache-resolve-batch" st))
@@ -594,8 +588,8 @@
            (cs (embcachestate-cache-slots st)))
       (dirty-i32-loop! (embcachestate-slot-dirty st) (i32-vec-make cs 0) 0 cs)))
 
-  ;; @opt-hot
   ;; Iterates `slots[0..m)` verifying `0 <= slot < cache-slots` and strict uniqueness with inline probe (pos=-1 loads i).
+  ;; @opt-hot
   (def- uniq-slot-loop! ((slots i32-vec) (i i64) (m i64) (cs i64) (mask i64) (sl i64) (pos i64)
                          (ht !i64-vec)) -> bool
     (cond
@@ -625,8 +619,8 @@
          (let ((cap (_cu/next-pow2 (if (fx> (fxshl m 1) 8) (fxshl m 1) 8) 8)))
            (uniq-slot-loop! slots 0 m cache-slots (fx- cap 1) 0 -1 (i64-vec-make cap -1)))))))
 
-  ;; @opt-hot
   ;; Accumulates `grads[src-base..src-base+d)` into `out[dst-base..dst-base+d)`.
+  ;; @opt-hot
   (def- add-grad-row! ((grads f32-vec) (src-base i64) (out !f32-vec) (dst-base i64)
                        (c i64) (d i64)) -> !f32-vec
     (if (fx>= c d) out
@@ -635,8 +629,8 @@
                        (put out (fx+ dst-base c) (f64+ cur (at grads (fx+ src-base c))))
                        dst-base (fx+ c 1) d))))
 
-  ;; @opt-hot
   ;; Iterates `(slots, grads)` aggregating duplicate `slot_id` gradients with inline probe (pos=-1 loads i).
+  ;; @opt-hot
   (def- dedup-grad-loop! ((slots i32-vec) (grads f32-vec) (i i64) (m i64) (cs i64) (d i64)
                           (mask i64) (sl i64) (pos i64) (ht-s !i64-vec) (ht-u !i64-vec)
                           (uslots !i32-vec) (ugrads !f32-vec) (nu i64)) -> (list any)
@@ -687,9 +681,7 @@
            (cons (take-i32v us nu)
                  (slice-f32v-loop! ug (f32-vec-make (fx* nu dim) 0.0) 0 (fx* nu dim))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. Sparse Host Backing Store (1B+ Virtual IDs) & .safetensors v1 Codec
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes an empty sparse host BackingStore for `num-tables` tables of width `dim`.
   (def backing-store-init ((num-tables i64) (dim i64)) -> BackingStore
@@ -1022,9 +1014,7 @@
                 (cons 'err "emb-cache-safetensors-decode: invalid num_tables, dim, or cache_slots metadata")
                 (decode-tensors-checked ts nt d))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 4. Fused GPU HBM PTX Kernels (0 bra.uni, 719 Traps, 128-bit + Scalar)
-  ;; ---------------------------------------------------------------------------
 
   ;; Joins PTX lines with newlines in O(N) via string-join (zero quadratic suffix copies).
   (def- join-lines ((ls (list str))) -> str
@@ -1164,9 +1154,7 @@
             (make-embcachekspec (emb-cache-gather-name 'f16) (emb-cache-gather-ptx-for arch 'f16) 256)
             (make-embcachekspec (emb-cache-adagrad-name) (emb-cache-adagrad-ptx-for arch) 256))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 5. Host-GPU Fused Step Plan Builder (gather -> scatter -> tbe-fwd -> adagrad)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates EmbCacheStepCfg bounds and dtype/dim compatibility.
   (def- check-step-cfg! ((who str) (c EmbCacheStepCfg)) -> EmbCacheStepCfg

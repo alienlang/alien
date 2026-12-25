@@ -50,9 +50,7 @@
     (eps PosF64)
     (weight-decay NonNegF64))
 
-  ;; ---------------------------------------------------------------------------
   ;; Internal helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Pushes ('v . val) frames for reversed map keys rks onto stk.
   (def- push-map-v-rev ((m any) (rks (list any)) (stk (list any))) -> (list any)
@@ -255,9 +253,7 @@
            (ten/tensor-full '() 'f64 0.0)
            (ten/make-op-tensor-raw 'sqrt 'f64 '() (list ssq) '()))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Single-pass SGD optimizer
-  ;; ---------------------------------------------------------------------------
 
   ;; Initializes an SgdState with step 0 and zero momentum buffers matching params.
   (def sgd-init ((params any)) -> SgdState
@@ -460,9 +456,7 @@
                 (new-bufs (if save-mom (sgdwalkres-b res) bufs)))
            (cons new-params (make-sgdstate step1 new-bufs)))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Single-pass AdamW optimizer (exact PyTorch decoupled weight decay)
-  ;; ---------------------------------------------------------------------------
 
   ;; Validates the gradient and aligns it to the moment dtype without first rounding to half.
   (def- adam-grad ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
@@ -479,12 +473,10 @@
     (let ((moments (opt-zeros-work (list (cons 'v params)) nil t)))
       (make-adamstate 0 moments moments)))
 
-  ;; Private packed f64-vec layout for AdamW host hyperparameters:
-  ;; [0:beta1, 1:one-m-b1, 2:beta2, 3:one-m-b2, 4:bc1, 5:bc2, 6:eps, 7:lr, 8:decay].
+  ;; Private packed f64-vec layout for AdamW host hyperparameters: [0:beta1, 1:one-m-b1, 2:beta2, 3:one-m-b2, 4:bc1, 5:bc2, 6:eps, 7:lr, 8:decay].
   (type AdamScalars f64-vec)
 
-  ;; Private 9-slot vector of cached scalar views per (dtype . shape):
-  ;; [0:t-b1, 1:t-1mb1, 2:t-b2, 3:t-1mb2, 4:t-eps, 5:t-step, 6:t-bc1, 7:t-sqrt-bc2, 8:t-decay].
+  ;; Private 9-slot vector of cached scalar views per (dtype . shape): [0:t-b1, 1:t-1mb1, 2:t-b2, 3:t-1mb2, 4:t-eps, 5:t-step, 6:t-bc1, 7:t-sqrt-bc2, 8:t-decay].
   (type AdamShapeScalars (vec ten/Tensor))
 
   ;; Return bundle for single-pass AdamW PyTree walk threading the shape-scalar cache.
@@ -741,9 +733,7 @@
     (adamw-step params grads state (adamwcfg-lr cfg) (adamwcfg-beta1 cfg) (adamwcfg-beta2 cfg)
                 (adamwcfg-eps cfg) (adamwcfg-weight-decay cfg)))
 
-  ;; ---------------------------------------------------------------------------
   ;; Learning rate schedule
-  ;; ---------------------------------------------------------------------------
 
   ;; Computes learning rate with linear warmup for step < warmup-steps and cosine decay to min-lr.
   (def cosine-warmup-lr ((step i64) (warmup-steps i64) (total-steps i64) (max-lr f64) (min-lr f64)) -> f64
@@ -765,9 +755,7 @@
                   (coeff (f64* 0.5 (f64+ 1.0 cos-val))))
              (f64+ min-lr (f64* coeff (f64- max-lr min-lr)))))))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Gradient norm and clipping
-  ;; ---------------------------------------------------------------------------
 
   ;; Return bundle for path-free gradient scaling threading pre-widened leaves and expanded-coef cache.
   (struct ClipWalkRes

@@ -39,9 +39,7 @@
           recsys-fp8-quant-ptx recsys-fp8-dequant-ptx
           recsys-fp8-quant-spec recsys-fp8-dequant-spec recsys-sm90a-all-kernels)
 
-  ;; ---------------------------------------------------------------------------
   ;; Specification Record & Architecture Dispatch Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; One PTX kernel specification with entry name, PTX source, block size, dynamic SMEM, and target.
   (struct RecsysSm90aKSpec
@@ -127,9 +125,7 @@
     (fx+ (fx+ (fx* (fxshr r 3) sbo) (fx* (fxshr k-byte 4) lbo))
          (fx+ (fx* (fxand r 7) 16) (fxand k-byte 15))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Canonical Entry Names & Shared PTX Helpers
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns canonical suffix string for prec, raising on invalid precision.
   (def- prec-tag ((prec sym)) -> str
@@ -321,9 +317,7 @@
           "  add.u64 %g_off, %g_off, %g_tmp;" "  shl.b64 %g_off, %g_off, 2;"
           (cat "  add.u64 %g_addr, " ptr ", %g_off;") "  st.global.f32 [%g_addr], %f_out;"))
 
-  ;; ---------------------------------------------------------------------------
   ;; 1. Hopper sm_90a WGMMA Fused DCN-V2 Cross Layer
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits DCN-V2 bias + x0 * acc + x + f32 store for (r-reg, %e_c, acc-reg, scales).
   (def- emit-dcn-store ((prec sym) (r-reg str) (acc-reg str)
@@ -409,9 +403,7 @@
             (list "DCN_DONE:" "  ret;" "}"))
           nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; 2. Hopper sm_90a WGMMA Count-Skipping Grouped-MoE Gate+Up+Act & Down
-  ;; ---------------------------------------------------------------------------
 
   ;; Emits 64-bit overflow-checked mul.lo (%g_need = %g_tmp * dim) + optional high-bit shift trap.
   (def- emit-moe-mul-need ((dim str) (hi-shift (? str))) -> (list str)
@@ -559,9 +551,7 @@
   ;; Emits native Hopper sm_90a WGMMA count-skipping Grouped-MoE Down projection PTX.
   (def moe-sm90a-wgmma-down-ptx ((prec sym)) -> str (emit-moe-wgmma-ptx prec nil 'relu))
 
-  ;; ---------------------------------------------------------------------------
   ;; 3. OCP E4M3FN Row-Wise Dynamic Quantizer & Dequantizer (sm_80 + sm_89+)
-  ;; ---------------------------------------------------------------------------
 
   ;; True when target supports native hardware FP8 E4M3FN conversion instructions.
   (def- fp8-hw-cvt-p ((target str)) -> bool
@@ -652,9 +642,7 @@
             (list "  mul.rn.f32 %f_out, %f_v, %f_sc;\n  shl.b64 %g_addr, %g_off, 2;\n  add.u64 %g_addr, %p_out, %g_addr;\n  st.global.f32 [%g_addr], %f_out;\n  add.u32 %u_j, %u_j, 128;\n  bra DQ_LOOP;\nDQ_DONE:\n  ret;\n}"))
           nil))))
 
-  ;; ---------------------------------------------------------------------------
   ;; Kernel Specification Constructors
-  ;; ---------------------------------------------------------------------------
 
   ;; Returns a RecsysSm90aKSpec for the FP8 quantizer targeting target.
   (def recsys-fp8-quant-spec ((target str)) -> RecsysSm90aKSpec
