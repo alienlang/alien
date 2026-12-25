@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved [AlienTouch](touch.md) schema type-expression validation to Typed Alien-S for native and Wasm builds.
+  The same leaf now checks sequence depth and named references wherever the C codec walks a descriptor.
 - The [AlienBrowser comparison with WKWebView and Mobile Safari](../bench/browser/README.md#wkwebview-and-mobile-safari-on-a-mac)
   now runs in pure Alien instead of Python. A failed Safari check exits 1, and the asset version follows the web app.
 - Accelerated AArch64 NEON 2D blits (`u8-vec-blit-2d`), long string/buffer copies (`rt_w1d_str_append_copy_long`,
