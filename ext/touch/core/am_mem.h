@@ -519,9 +519,9 @@ static inline uint32_t am_rotr32(uint32_t x, unsigned n) {
 }
 
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
-void am_sha256_transform(uint32_t st[8], const uint8_t blk[64]);
+void am_sha256_transform(uint32_t st[8], const uint8_t *blk);
 #else
-AM_OUT_LINK void am_sha256_transform(uint32_t st[8], const uint8_t blk[64]) {
+AM_OUT_LINK void am_sha256_transform(uint32_t st[8], const uint8_t *blk) {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
         0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
