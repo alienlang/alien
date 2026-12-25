@@ -1,6 +1,8 @@
 #!/usr/bin/env alien-run
 ;; Pure-OSS git diff hygiene verifier (zero literal proprietary tokens, zero self-exemption).
-;; Usage: alien-run --lib-dir lib tools/scripts/check-oss-hygiene.aln [git-range]
+;; Usage: alien-run --lib-dir lib tools/scripts/check-oss-hygiene.aln [range | --file path]
+;; --file checks tables in a working copy; range mode also checks IP, ASCII and binary data.
+(import sync_doc_tables :as sdt)
 (import sh :as sh)
 (import str :as str)
 (import result :as res)
@@ -635,7 +637,7 @@
       (let ((dec (html5-decode-attr-loop s va ve (strbuf-new (- ve va)))))
         (or (equal dec "text/html")
             (equal dec "application/xhtml+xml"))))))
-;; Scan attributes in `s[i..gt)`: mode=0 `<font>` breakout, mode=1 `<annotation-xml>` encoding.
+;; Attribute modes: 0 font breakout, 1 annotation-xml encoding, 2 forbidden icon spans.
 (def html5-scan-attrs (s i gt mode)
   (let ((p (html5-skip-attr-ws s i gt)))
     (if (>= p gt)
@@ -649,6 +651,8 @@
              (q (html5-skip-ws-only s ne gt)))
         (cond
           (is-font-attr t)
+          ((and (= mode 2) (or (html5-tag-eq? s p ne "colspan")
+                               (html5-tag-eq? s p ne "rowspan"))) t)
           ((and (< q gt) (= (byte s q) 61))
            (let* ((v0 (html5-skip-ws-only s (+ q 1) gt)))
              (if (>= v0 gt)
@@ -1281,7 +1285,8 @@
 (def count-binary-blobs (range) (!exec)
   (let ((res (sh/exec-cmd
                (list "git" "-c" "diff.external=" "-c" "core.quotePath=false"
-                     "diff" "--no-ext-diff" "--no-textconv" "--numstat" range "--")
+                     "diff" "--no-relative" "--no-ext-diff" "--no-textconv"
+                     "--numstat" range "--")
                nil)))
     (if (not (= (at res 0) 0))
       -1
@@ -1340,31 +1345,33 @@
       (scan-plain-lines (cdr xs) nip nas))))
 
 ;; Unified diff hunk scanner for IP terms and non-ASCII on added lines and paths.
-(def scan-diff-lines (xs cur-file in-hunk ip-hits ascii-hits)
+(def scan-diff-lines (xs cur-file in-hunk ip-hits ascii-hits proof)
   (if (null xs)
     (list ip-hits ascii-hits)
     (let ((ln (car xs)))
       (cond
         ((str/starts-with ln "diff --git ")
-         (scan-diff-lines (cdr xs) "" nil ip-hits ascii-hits))
+         (scan-diff-lines (cdr xs) "" nil ip-hits ascii-hits proof))
         ((and (not in-hunk) (str/starts-with ln "+++ ") (not (str/starts-with ln "+++ /dev/null")))
          (let* ((p (decode-diff-path (sub ln 4 (len ln)) t))
                 (nip (if (has-blocked-ip? p) (+ ip-hits 1) ip-hits))
                 (nas (if (has-non-ascii? p) (+ ascii-hits 1) ascii-hits)))
-           (scan-diff-lines (cdr xs) p nil nip nas)))
+           (scan-diff-lines (cdr xs) p nil nip nas proof)))
         ((and (not in-hunk) (str/starts-with ln "rename to "))
          (let* ((p (decode-diff-path (sub ln 10 (len ln)) nil))
                 (nip (if (has-blocked-ip? p) (+ ip-hits 1) ip-hits))
                 (nas (if (has-non-ascii? p) (+ ascii-hits 1) ascii-hits)))
-           (scan-diff-lines (cdr xs) p nil nip nas)))
+           (scan-diff-lines (cdr xs) p nil nip nas proof)))
         ((str/starts-with ln "@@ ")
-         (scan-diff-lines (cdr xs) cur-file t ip-hits ascii-hits))
+         (scan-diff-lines (cdr xs) cur-file t ip-hits ascii-hits proof))
         ((and in-hunk (str/starts-with ln "+"))
          (let* ((body (sub ln 1 (len ln)))
                 (nip (if (has-blocked-ip? body) (+ ip-hits 1) ip-hits))
-                (nas (if (has-non-ascii? body) (+ ascii-hits 1) ascii-hits)))
-           (scan-diff-lines (cdr xs) cur-file t nip nas)))
-        (t (scan-diff-lines (cdr xs) cur-file in-hunk ip-hits ascii-hits))))))
+                (left (if (equal cur-file "README.md") (map-get-or proof body 0) 0))
+                (nas (if (and (= left 0) (has-non-ascii? body)) (+ ascii-hits 1) ascii-hits)))
+           (scan-diff-lines (cdr xs) cur-file t nip nas
+             (if (> left 0) (put proof body (- left 1)) proof))))
+        (t (scan-diff-lines (cdr xs) cur-file in-hunk ip-hits ascii-hits proof))))))
 ;; Count consecutive occurrences of byte `ch` starting at index i.
 (def count-run-at (s i n ch cnt)
   (if (or (>= i n) (not (= (byte s i) ch)))
@@ -1977,6 +1984,73 @@
 ;; Scan a list of CommonMark lines for rendered GFM or HTML tables.
 (def scan-md-lines (lines)
   (scan-md-blob-tables lines 0 0 nil 0 nil nil nil nil -1 nil -1 "" "" nil nil))
+;; The shared doc gate checks spans, headers and cell limits. Also require explicit
+;; cell/row closes and a real image in the first cell, not just a marked data table.
+(def- icon-step (state tag)
+  (cond
+    ((equal tag "table") (and (eq state 'start) 'row))
+    ((equal tag "tr") (and (or (eq state 'row) (eq state 'more)) 'icon))
+    ((equal tag "td") (cond ((eq state 'icon) 'image) ((eq state 'text) 'body)))
+    ((equal tag "img") (and (eq state 'image) 'pictured))
+    ((equal tag "/td") (cond ((eq state 'pictured) 'text) ((eq state 'body) 'end-row)))
+    ((equal tag "/tr") (and (eq state 'end-row) 'more))
+    ((equal tag "/table") (and (eq state 'more) 'done))
+    ((and (member state '(image pictured body))
+          (member tag '("a" "/a" "picture" "/picture" "source" "strong" "/strong"
+                        "br" "code" "/code" "em" "/em" "span" "/span"))) state)))
+;; Tokenize the complete block, skipping attribute values rather than counting tag substrings.
+(def- icon-shape? (s i n state)
+  (let ((lt (bytes-find-byte s i 60)))
+    (cond
+      ((and (not (member state '(image pictured body)))
+            (< (skip-html-ws s i n) (if (< lt 0) n lt))) nil)
+      ((< lt 0) (eq state 'done))
+      ((string-eq-at s lt "<!--")
+       (let ((end (car (match-gfm-inline-cmt s lt n))))
+         (if (> end 0) (icon-shape? s end n state) nil)))
+      (t
+       (let* ((a (+ lt 1)) (b (skip-html5-tag-name s (if (string-eq-at s a "/") (+ a 1) a) n))
+              (tag (html5-lower-slice s a b)) (next (icon-step state tag))
+              (end (car (parse-html-open-attrs s b n nil nil))))
+         (if (and next (> end 0) (not (html5-scan-attrs s b (- end 1) 2))
+                  (or (not (= (byte s (- end 2)) 47)) (member tag '("img" "br" "source"))))
+           (icon-shape? s end n next) nil))))))
+;; Validate the entire destination, including marker-only edits that leave the HTML unchanged.
+;; Return the icon lines (empty if absent) wrapped in a vector, or nil on any violation.
+(def- readme-icon (lines state body outside)
+  (if (null lines)
+    (let* ((rows (reverse body)) (html (string-join rows "\n")))
+      (and (or (null state) (and (not (sdt/sdh-itbl-open-p state))
+                                 (icon-shape? html 0 (len html) 'start)))
+           (null (scan-md-lines (reverse outside))) (vec rows)))
+    (let* ((line (car lines))
+           (inside (sdt/sdh-itbl-open-p state))
+           (step (sdt/sdh-check-readme-table-line "README.md" 1 line line nil t state nil))
+           (open (sdt/sdh-itbl-open-p (at step 0)))
+           (marker (or (equal line "<!-- README-ICON-TABLE:START -->")
+                       (equal line "<!-- README-ICON-TABLE:END -->"))))
+      (cond
+        ((or (at step 1) (and (not marker) (contains-ci? line "readme-icon-table"))
+             (and (not inside) (contains-ci? line "<table")))
+         nil)
+        ((and inside open)
+         (let ((s (str/trim line)))
+           (if (or (= (len s) 0) (> (count-gfm-delim-cells s) 0)) nil
+             (readme-icon (cdr lines) (at step 0) (cons line body) outside))))
+        (t (readme-icon (cdr lines) (at step 0) body (cons line outside)))))))
+;; A count refresh retains the existing bullet byte-for-byte. Never pardon new Unicode.
+(def- proof-key (line)
+  (let* ((suffix "</strong> public Lean proofs.") (i (str/last-index-of line "<strong>"))
+         (a (+ i 8)) (b (- (len line) (len suffix))))
+    (and (>= i 0) (< a b) (str/ends-with line suffix)
+         (str/digits-p (str/replace-all (sub line a b) "," "")) (sub line 0 a))))
+;; Pair count-only replacements by position. If the old line still occurs anywhere in
+;; the new README, this may be an insertion rather than a replacement. Give no credit.
+(def- proof-edits (old new kept acc)
+  (if (or (null old) (null new)) acc
+    (let* ((line (car new)) (key (and (not (has kept (car old))) (proof-key line)))
+           (hit (and key (equal key (proof-key (car old))))))
+      (proof-edits (cdr old) (cdr new) kept (if hit (cons line acc) acc)))))
 ;; O(|B|) frequency map builder for rendered table occurrences.
 (def build-freq-map (xs m)
   (if (null xs)
@@ -2092,10 +2166,12 @@
                            (next-toks (if is-cr (cdr (cdr rest1)) (cdr rest1)))
                            (is-mod (equal st "M"))
                            (is-reg (regular-mode? dst-mode))
-                           (is-html (is-html-path? dst-path))
+                           (doc (or (is-markdown-path? dst-path) (is-html-path? dst-path)
+                                    (equal dst-path "README.md.bak")))
                            (ip1 (if is-mod ip-paths (cons dst-path ip-paths)))
-                           (md1 (if (and (or (is-markdown-path? dst-path) is-html) is-reg)
-                                  (cons (list is-html (and is-mod (regular-mode? src-mode)) src-oid dst-oid) md-entries)
+                           (md1 (if (and doc is-reg)
+                                  (cons (list dst-path (and is-mod src-oid) dst-oid)
+                                        md-entries)
                                   md-entries))
                            (bo1 (if is-reg (cons dst-oid bin-oids) bin-oids)))
                       (parse-raw-diff-tokens next-toks oid-len ip1 md1 bo1))))))))))))
@@ -2109,45 +2185,46 @@
         (let* ((raw (at res 1))
                (has-nul (has-byte-at? raw 0 (len raw) 0)))
           (scan-nul-blobs (cdr oids) (+ hits (if has-nul 1 0))))))))
-;; Scan parsed Markdown and HTML raw-diff entries by exact blob OID (fail-closed -1 on error).
-(def scan-md-raw-entries (entries hits) (!exec)
+;; Preserve the rendered-table multiset comparison for ordinary Markdown and HTML.
+(def- doc-tables (path raw)
+  (if (is-html-path? path)
+    (extract-raw-html-tables-doc-res raw)
+    (list t (scan-md-lines (split-lines-cm raw 0 0 (len raw) nil)))))
+;; A README violation cannot cancel against the base, even if only markers changed.
+(def- doc-check (path base head)
+  (if (equal path "README.md")
+    (let* ((lines (split-lines-cm head 0 0 (len head) nil))
+           (old (readme-icon (split-lines-cm base 0 0 (len base) nil) nil nil nil))
+           (new (readme-icon lines nil nil nil)))
+      (vec (if new 0 1)
+        (and old new (proof-edits (at old 0) (at new 0) (build-freq-map lines (map)) nil))))
+    (let ((b (doc-tables path base)) (h (doc-tables path head)))
+      (and (car b) (car h)
+           (vec (count-new-with-map (at h 1) (build-freq-map (at b 1) (map)) 0) nil)))))
+;; Read only the recorded OIDs, never the working copy. A missing base means an addition.
+(def- doc-blob (oid) (!exec)
+  (if (null oid) ""
+    (let ((r (sh/exec-cmd (list "git" "cat-file" "blob" oid) nil)))
+      (and (= (at r 0) 0) (at r 1)))))
+;; Accumulate table hits and verified count refreshes, failing closed on errors.
+(def scan-md-raw-entries (entries hits proof) (!exec)
   (if (null entries)
-    hits
-    (let* ((e (car entries))
-           (is-html (at e 0))
-           (is-mod (at e 1))
-           (src-oid (at e 2))
-           (dst-oid (at e 3)))
-      (if is-mod
-        (let ((bres (sh/exec-cmd (list "git" "cat-file" "blob" src-oid) nil))
-              (hres (sh/exec-cmd (list "git" "cat-file" "blob" dst-oid) nil)))
-          (cond
-            ((or (not (= (at bres 0) 0)) (not (= (at hres 0) 0))) -1)
-            (is-html
-             (let* ((bt-r (extract-raw-html-tables-doc-res (at bres 1)))
-                    (ht-r (extract-raw-html-tables-doc-res (at hres 1))))
-               (if (or (not (at bt-r 0)) (not (at ht-r 0)))
-                 -1
-                 (let* ((bm (build-freq-map (at bt-r 1) (map)))
-                        (delta (count-new-with-map (at ht-r 1) bm 0)))
-                   (scan-md-raw-entries (cdr entries) (+ hits delta))))))
-            (t
-             (let* ((bt (scan-md-lines (split-lines-cm (at bres 1) 0 0 (len (at bres 1)) nil)))
-                    (ht (scan-md-lines (split-lines-cm (at hres 1) 0 0 (len (at hres 1)) nil)))
-                    (bm (build-freq-map bt (map)))
-                    (delta (count-new-with-map ht bm 0)))
-               (scan-md-raw-entries (cdr entries) (+ hits delta))))))
-        (let ((hres (sh/exec-cmd (list "git" "cat-file" "blob" dst-oid) nil)))
-          (cond
-            ((not (= (at hres 0) 0)) -1)
-            (is-html
-             (let ((ht-r (extract-raw-html-tables-doc-res (at hres 1))))
-               (if (not (at ht-r 0))
-                 -1
-                 (scan-md-raw-entries (cdr entries) (+ hits (len (at ht-r 1)))))))
-            (t
-             (let ((bh (len (scan-md-lines (split-lines-cm (at hres 1) 0 0 (len (at hres 1)) nil)))))
-               (scan-md-raw-entries (cdr entries) (+ hits bh))))))))))
+    (vec hits proof)
+    (let* ((e (car entries)) (base (doc-blob (at e 1))) (head (doc-blob (at e 2)))
+           (r (and base head (doc-check (car e) base head))))
+      (if r (scan-md-raw-entries (cdr entries) (+ hits (at r 0)) (or (at r 1) proof)) nil))))
+;; Explicit full-file table check using the same destination policy as a new blob.
+(def- check-doc-file (args) (!io !fs-ro !exec)
+  (let* ((path (and (= (len args) 2) (at args 1)))
+         (cmd (list "git" "rev-parse" "--is-inside-work-tree" "--show-prefix"))
+         (prefix (sh/exec-cmd cmd nil))
+         (root (and (= (at prefix 0) 0) (equal (at prefix 1) "true\n\n")))
+         (r (and path (sh/file-p path)
+                 (equal (sh/realpath path) (cat (sys-getcwd) "/" path))
+                 (doc-check (if root path (cat "./" path)) "" (read-file path)))))
+    (if (and r (= (at r 0) 0))
+      (progn (print "[PASS] TABLES=0") 0)
+      (progn (print (if r (cat "[FAIL] TABLES=" (str (at r 0))) "[FAIL] file scan")) 1))))
 ;; Resolve a git revision string to its 40-char commit SHA (rejects option-shaped inputs).
 (def resolve-commit (rev) (!exec)
   (if (or (= (len rev) 0) (str/starts-with rev "-"))
@@ -2487,12 +2564,13 @@
       (progn (print (cat "[FAIL] check-oss-hygiene.aln GFM golden selftest fails=" (str fails))) 1))))
 
 ;; Entry point: verify git range (default origin/main...HEAD) for pure-OSS hygiene, or `--selftest`.
-(def xa-cli-main () -> i64 (!io !exec)
+(def xa-cli-main () -> i64 (!io !exec !fs-ro)
   (let* ((args (cdr (sys-argv)))
          (raw-range (if (null args) "origin/main...HEAD" (car args))))
-    (if (equal raw-range "--selftest")
-      (run-gfm-selftest)
-      (let ((rtrip (canonicalize-range-triple raw-range)))
+    (cond
+      ((equal raw-range "--selftest") (run-gfm-selftest))
+      ((equal raw-range "--file") (check-doc-file args))
+      (t (let ((rtrip (canonicalize-range-triple raw-range)))
         (if (null rtrip)
           (progn
             (print (cat "[FAIL] invalid or non-commit git range: " raw-range))
@@ -2501,13 +2579,13 @@
                  (dres (sh/exec-cmd
                          (list "git" "-c" "diff.external=" "-c" "core.quotePath=false"
                                "-c" "diff.renames=true"
-                               "diff" "--no-ext-diff" "--no-textconv"
+                               "diff" "--no-relative" "--no-ext-diff" "--no-textconv"
                                "-U0" "--no-color" range "--")
                          nil))
                  (rres (sh/exec-cmd
                          (list "git" "-c" "diff.external=" "-c" "core.quotePath=false"
                                "-c" "diff.renames=true"
-                               "diff" "--no-ext-diff" "--no-textconv"
+                               "diff" "--no-relative" "--no-ext-diff" "--no-textconv"
                                "--raw" "-z" "--no-abbrev" "--diff-filter=ACMRT" range "--")
                          nil))
                  (lres (sh/exec-cmd
@@ -2538,12 +2616,14 @@
                              ((or (< bins-numstat 0) (< bins-nul 0)) -1)
                              ((> bins-nul bins-numstat) bins-nul)
                              (t bins-numstat)))
-                         (table-hits (scan-md-raw-entries md-entries 0)))
-                    (if (or (< bins 0) (< table-hits 0))
+                         (docs (scan-md-raw-entries md-entries 0 nil)))
+                    (if (or (< bins 0) (null docs))
                       (progn
                         (print (cat "[FAIL] git diff --numstat or markdown/HTML blob scan failed for range: " raw-range))
                         1)
-                      (let* ((counts (scan-diff-lines (str/split-lines (at dres 1)) "" nil 0 0))
+                      (let* ((table-hits (at docs 0)) (diff (str/split-lines (at dres 1)))
+                             (proof (build-freq-map (at docs 1) (map)))
+                             (counts (scan-diff-lines diff "" nil 0 0 proof))
                              (pcounts (scan-plain-lines acr-paths 0 0))
                              (lcounts (scan-plain-lines (str/split-lines (at lres 1)) 0 0))
                              (ip-hits (+ (+ (at counts 0) (at pcounts 0)) (at lcounts 0)))
@@ -2556,4 +2636,4 @@
                             1)
                           (progn
                             (print (cat "[PASS] check-oss-hygiene (" raw-range "): STRICT_IP_HITS=0, 0 binary blobs, ASCII-only, 0 tables"))
-                            0))))))))))))))
+                            0)))))))))))))))
