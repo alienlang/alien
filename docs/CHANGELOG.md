@@ -91,6 +91,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     longer count against new ones. A failed `node-listen` never exposes a node id and can be retried.
   - Pool and large vectors: a failed pool start releases its lock, and a vector lent to a pool task is
     never updated in place.
+  - Futures: a pool worker no longer keeps a finished result as a GC root after resetting its heap. On x86-64 a later
+    future on the same worker could crash in the collector.
 
 - Fixed a memory and speed regression in parallel jobs with results of 1 MiB or more. The caller now collects
   before it dispatches a batch, not while it takes over that batch's results, so workers reuse dead buffers at

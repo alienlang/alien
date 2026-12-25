@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; A pool worker must not keep a finished future's result in a GC root across the reset of its scratch heap.
+
+;; Allocate n pairs of nursery garbage, so the next result lands past the start of the worker heap.
+(def- junk ((n i64) (acc (list i64))) -> (list i64)
+  (if (= n 0) acc (junk (- n 1) (cons n acc))))
+
+;; Double a string up to exactly n bytes, where n is a power of two.
+(def- grow ((s str) (n i64)) -> str
+  (if (= (len s) n) s (grow (cat s s) n)))
+
+;; Overwrite the whole worker heap with 0x5d bytes and force collections. Every byte is odd, so one collection reads a
+;; stale root as a forwarding pointer and the next one faults on the address it was forwarded to.
+(def- fill () -> i64 (byte (grow (bytes-byte 93) 16777216) 16777215))
+
+;; Queue n pairs of futures: a small heap result, then a run that overwrites the heap it lived in.
+(def- queue ((n i64) (fs list)) -> list !actors
+  (if (= n 0) (reverse fs)
+    (let* ((a (future (progn (len (junk 1000 nil)) (f64-vec-make 16 1.0))))
+           (b (future (fill))))
+      (queue (- n 1) (cons b (cons a fs))))))
+
+;; Force every pair in order and check both results.
+(def- check ((fs list)) -> bool !actors
+  (if (null fs) t
+    (let ((v (force (car fs))) (b (force (cadr fs))))
+      (and (f64= (at v 15) 1.0) (= b 93) (check (cddr fs))))))
+
+;; Queue more pairs than the pool has workers, so some worker runs a whole pair back to back at any pool width.
+(def main () -> bool !actors (check (queue 32 nil)))
