@@ -1759,16 +1759,16 @@
       (unch-raw (cat "(func f5 ((n i64) (s i64)) -> (i64) (attrs loop-opt)
         (block e ((n i64) (s i64)) (h.catch.enter (blk hdr)) (jump sel))
         (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx lp slow)) " tail))
-      ;; 5. `h.case` targeting `lp`, `hdr`, and `body`.
+      ;; 5. `h.case` targeting `lp`, `hdr`, and `body` (the last unverified: that arm skips `hdr`, which defines `i`).
       (unch (cat "(func f6 ((u val) (n i64) (s i64)) -> (i64) (attrs (effects trap) loop-opt)
         (block e ((u val) (n i64) (s i64)) (h.case u (foo (lp)) (default (sel))) (jump sel))
         (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx lp slow)) " tail) 'direct)
       (unch (cat "(func f7 ((u val) (n i64) (s i64)) -> (i64) (attrs (effects trap) loop-opt)
         (block e ((u val) (n i64) (s i64)) (h.case u (foo (hdr (i 0) (i 0))) (default (sel))) (jump sel))
         (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx lp slow)) " tail) 'direct)
-      (unch (cat "(func f8 ((u val) (n i64) (s i64)) -> (i64) (attrs (effects trap) loop-opt)
+      (unch-raw (cat "(func f8 ((u val) (n i64) (s i64)) -> (i64) (attrs (effects trap) loop-opt)
         (block e ((u val) (n i64) (s i64)) (h.case u (foo (body)) (default (sel))) (jump sel))
-        (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx lp slow)) " tail) 'direct)
+        (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx lp slow)) " tail))
       ;; 6. `"handler"` attr on `lp`, `hdr`, and `body` (without `h.catch.enter` so `"handler"` attr guard is exercised directly).
       (unch-raw "(func f9 ((n i64) (s i64)) -> (i64) (attrs loop-opt) (block e ((n i64) (s i64)) (jump sel))
         (block sel () (attrs lv-avx2) (= (hx b1) (l.cpu.has (sym avx2-fma))) (br hx lp slow))
