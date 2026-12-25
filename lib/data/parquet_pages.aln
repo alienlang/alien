@@ -20,7 +20,8 @@
           Scan scan-pages scan-dict scan-budget scan-entries
           SnappyPlain snappyplain-buf snappyplain-entries snappyplain-raw-tot snappyplain-budget try-snappy-plain-chunk
           PlainSpan plainspan-q plainspan-e plainspan-raw plainspan-n plainspan-boff plainspan-comp
-          PlainPlan plainplan-spans plainplan-entries plainplan-raw-tot plainplan-max-raw plainplan-budget scan-plain-plan
+          PlainPlan plainplan-spans plainplan-entries plainplan-raw-tot plainplan-max-raw plainplan-budget
+          scan-plain-plan scan-col-slab
           scan-chunk fill-levels levels-scan-ok? codec-name)
   (import macros :only (let-result))
 
@@ -59,12 +60,6 @@
   (def codec-name ((c i64)) -> str
     (case c ((0) "UNCOMPRESSED") ((1) "SNAPPY") ((2) "GZIP") ((3) "LZO") ((4) "BROTLI") ((5) "LZ4")
       ((6) "ZSTD") ((7) "LZ4_RAW") (else (cat "codec " (str c)))))
-
-  ;; Requires a codec's output to match the independently declared page size.
-  (def- expect-size ((v (r/Result str str)) (n i64)) -> (r/Result Span str)
-    (match v
-      ((r/Err e) (r/Err e))
-      ((r/Ok s) (if (fx= (len s) n) (r/Ok (make-span s 0 n)) (r/Err "parquet: decompressed size mismatch")))))
 
   ;; Accepts gzip framing and falls back to zlib framing, both capped at the declared size.
   (def- gunzip ((src str) (n i64)) -> (r/Result str str)
@@ -122,25 +117,25 @@
           (r/Ok (bytes-from-tvec d1 0 (i32-vec-ref fs1 291)))
           (r/Err (cat "zstd: decode error " (str (i32-vec-ref fs1 315))))))))
 
-  ;; Inflates ZSTD extent s[p..end) into at most n bytes via zstd-inflate-loop (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- zstd-inflate-range ((s str) (p i64) (end i64) (n i64)) -> (r/Result str str)
-    (let* ((dc (zstd/empty-dictionary))
-           (hint (if (fx< n 65536) n 65536))
-           ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (zstd/make-zctx-fscr) s p end dc n 134217728)))
-      (zstd-inflate-loop s p end n dc (zstd/make-dctx hint) (zstd/make-zctx-ftab) fs0
-                         (zstd/make-zctx-htab) (zstd/make-zctx-htab))))
-
   ;; Decompresses an extent into exactly n bytes; uncompressed data is borrowed, never copied.
   (def- inflate ((s str) (p i64) (end i64) (n i64) (codec i64)) -> (r/Result Span str)
     (cond
       ((and (fx= n 0) (fx= p end)) (r/Ok (make-span s p end)))
       ((fx= codec 0) (if (fx= n (fx- end p)) (r/Ok (make-span s p end)) (r/Err "parquet: uncompressed size mismatch")))
       ((fx> n (w/string-limit)) (r/Err (w/string-limit-error)))
-      ((fx= codec 1) (expect-size (snappy/decompress-range s p end n) n))
-      ((fx= codec 2) (expect-size (gunzip (sub s p end) n) n))
-      ((fx= codec 5) (expect-size (match (lz4-hadoop s p end n nil 0) ((r/Ok x) (r/Ok x)) (_ (lz4/block-decompress-limit (sub s p end) n))) n))
-      ((fx= codec 6) (expect-size (zstd-inflate-range s p end n) n))
-      ((fx= codec 7) (expect-size (z4/block-decompress-range s p end n) n))
+      ((or (fx= codec 1) (fx= codec 2) (fx= codec 5) (fx= codec 6) (fx= codec 7))
+       (match (cond
+                ((fx= codec 1) (snappy/decompress-range s p end n))
+                ((fx= codec 2) (gunzip (sub s p end) n))
+                ((fx= codec 5) (match (lz4-hadoop s p end n nil 0) ((r/Ok x) (r/Ok x)) (_ (lz4/block-decompress-limit (sub s p end) n))))
+                ((fx= codec 6)
+                 (let* ((dc (zstd/empty-dictionary))
+                        ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (zstd/make-zctx-fscr) s p end dc n 134217728)))
+                   (zstd-inflate-loop s p end n dc (zstd/make-dctx (if (fx< n 65536) n 65536))
+                                      (zstd/make-zctx-ftab) fs0 (zstd/make-zctx-htab) (zstd/make-zctx-htab))))
+                (t (z4/block-decompress-range s p end n)))
+         ((r/Err e) (r/Err e))
+         ((r/Ok raw) (if (fx= (len raw) n) (r/Ok (make-span raw 0 n)) (r/Err "parquet: decompressed size mismatch")))))
       (t (r/Err (cat "parquet: compression codec not supported: " (codec-name codec))))))
 
   ;; Checks IEEE CRC-32 of the compressed page bytes when the header declares one.
@@ -261,42 +256,36 @@
        (r/Err (cat "parquet: compression codec not supported: " (codec-name (m/chunk-codec c)))))
       (t (walk s c (m/chunk-start c) (make-scan nil nil bg 0)))))
 
-  ;; Decodes one page's level section (rep when rep is set, else def) into out at the page's base entry.
-  (def- page-levels ((pi Page) (rep bool) (mx i64) (out !i64-vec)) -> !i64-vec
-    (let ((kind (if rep (page-rep-kind pi) (page-def-kind pi)))
-          (st (if rep (page-rep-start pi) (page-def-start pi)))
-          (en (if rep (page-rep-end pi) (page-def-end pi))))
-      (cond
-        ((fx= (page-n pi) 0) out)
-        ((and (not rep) (fx= (page-nulls pi) 0)) out)
-        ((fx= kind 1) (b/hybrid-into (page-lbuf pi) st en (b/width mx) mx (page-n pi) out (page-base pi)))
-        ((fx= kind 2) (b/legacy-into (page-lbuf pi) st en mx (page-n pi) out (page-base pi)))
-        (t (i64-vec-set out (page-base pi) -1)))))
-
-  ;; Zero-allocation validator for high-ratio level streams before allocating chunk-wide level vectors.
-  (def- page-levels-ok? ((pi Page) (rep bool) (mx i64)) -> bool
-    (let ((n (page-n pi))
-          (kind (if rep (page-rep-kind pi) (page-def-kind pi)))
-          (st (if rep (page-rep-start pi) (page-def-start pi)))
-          (en (if rep (page-rep-end pi) (page-def-end pi))))
-      (cond
-        ((fx= n 0) t)
-        ((and (not rep) (fx= (page-nulls pi) 0)) t)
-        ((and (fx>= n 16384) (fx>= (fx- en st) (fxshr n 3))) t)
-        ((fx= kind 1) (b/hybrid-scan-ok? (page-lbuf pi) st en (b/width mx) mx n))
-        ((fx= kind 2) (b/legacy-scan-ok? (page-lbuf pi) st en mx n))
-        (t nil))))
-
   ;; Returns true iff every high-ratio page level stream in ps structurally validates without allocation.
   (def levels-scan-ok? ((ps (list Page)) (rep bool) (mx i64)) -> bool
-    (or (null ps) (and (page-levels-ok? (car ps) rep mx) (levels-scan-ok? (cdr ps) rep mx))))
+    (if (null ps) t
+      (let* ((pi (car ps)) (n (page-n pi))
+             (kind (if rep (page-rep-kind pi) (page-def-kind pi)))
+             (st (if rep (page-rep-start pi) (page-def-start pi)))
+             (en (if rep (page-rep-end pi) (page-def-end pi)))
+             (ok (cond
+                   ((or (fx= n 0) (and (not rep) (fx= (page-nulls pi) 0))
+                        (and (fx>= n 16384) (fx>= (fx- en st) (fxshr n 3)))) t)
+                   ((fx= kind 1) (b/hybrid-scan-ok? (page-lbuf pi) st en (b/width mx) mx n))
+                   ((fx= kind 2) (b/legacy-scan-ok? (page-lbuf pi) st en mx n))
+                   (t nil))))
+        (and ok (levels-scan-ok? (cdr ps) rep mx)))))
 
   ;; Fills chunk-wide levels page by page; the vector starts at mx so pages known to have no nulls are skipped.
   ;; A page whose first slot ends negative failed to decode, and the caller reports it.
   (def fill-levels ((ps (list Page)) (rep bool) (mx i64) (out !i64-vec)) -> !i64-vec
     (if (null ps) out
-      (let (((v !i64-vec) (page-levels (car ps) rep mx out)))
-        (if (and (fx> (page-n (car ps)) 0) (fx< (i64-vec-ref v (page-base (car ps))) 0)) v
+      (let* ((pi (car ps)) (n (page-n pi))
+             (kind (if rep (page-rep-kind pi) (page-def-kind pi)))
+             (st (if rep (page-rep-start pi) (page-def-start pi)))
+             (en (if rep (page-rep-end pi) (page-def-end pi)))
+             ((v !i64-vec)
+              (cond
+                ((or (fx= n 0) (and (not rep) (fx= (page-nulls pi) 0))) out)
+                ((fx= kind 1) (b/hybrid-into (page-lbuf pi) st en (b/width mx) mx n out (page-base pi)))
+                ((fx= kind 2) (b/legacy-into (page-lbuf pi) st en mx n out (page-base pi)))
+                (t (i64-vec-set out (page-base pi) -1)))))
+        (if (and (fx> n 0) (fx< (i64-vec-ref v (page-base pi)) 0)) v
           (fill-levels (cdr ps) rep mx v)))))
 
   ;; One validated required PLAIN data page span (V1 or V2, compressed or uncompressed) for zero-alloc streaming decode.
@@ -446,21 +435,6 @@
            (if (fx< q2 0) (values -1 0 0 0 0) (fast-page-hdr s q2 end fid kind raw size nv cv))))
         (t (values -1 0 0 0 0)))))
 
-  ;; Validates compressed page size and framing headers before fast-plain pre-allocation:
-  ;; Snappy checks exact header varint + 32x cap; ZSTD checks RFC 8878 magic + minimum 4 B per 128 KiB block;
-  ;; LZ4_RAW checks 255x cap.
-  (def- plain-comp-ok? ((s str) (q i64) (e i64) (size i64) (raw i64) (codec i64)) -> bool
-    (cond
-      ((fx= codec 1)
-       (bind ((np i64) (sn i64)) (w/read-u32-var s q e)
-         (and (fx>= np 0) (fx= sn raw) (fx<= raw (fx* 32 (fx- e np))))))
-      ((fx= codec 6)
-       (and (fx<= raw (fxshl (fxshr (fx- size 6) 2) 17))
-            (let ((mg (bytes-u32-at s q)))
-              (or (fx= mg 4247762216) (fx= (fxand mg 4294967280) 407710288)))))
-      ((fx= codec 7) (fx<= raw (fx* 255 size)))
-      (t nil)))
-
   ;; Sums compressed payload bytes across all planned page spans.
   (def- spans-comp-bytes ((xs (list PlainSpan)) (acc i64)) -> i64
     (if (null xs) acc
@@ -489,8 +463,16 @@
                   (size-ok
                     (cond
                       ((fx> e end) nil)
-                      (is-comp (plain-comp-ok? s q e size raw codec))
-                      (t (fx= size raw))))
+                      ((not is-comp) (fx= size raw))
+                      ((fx= codec 1)
+                       (bind ((np i64) (sn i64)) (w/read-u32-var s q e)
+                         (and (fx>= np 0) (fx= sn raw) (fx<= raw (fx* 32 (fx- e np))))))
+                      ((fx= codec 6)
+                       (and (fx<= raw (fxshl (fxshr (fx- size 6) 2) 17))
+                            (let ((mg (bytes-u32-at s q)))
+                              (or (fx= mg 4247762216) (fx= (fxand mg 4294967280) 407710288)))))
+                      ((fx= codec 7) (fx<= raw (fx* 255 size)))
+                      (t nil)))
                   (tw-ok (if (fx= tw 0) (fx>= raw (fxshl n 2)) (fx= raw (fx* n tw)))))
              (if (or (fx> raw (w/string-limit)) (not size-ok) (not tw-ok) (fx> (fx+ inf-tot inf) rmax))
                nil
@@ -604,4 +586,36 @@
                 (make-snappyplain buf cnt tot
                                   (make-budget (fx- (budget-raw bg) (sphdrs-need res))
                                                (fx- (budget-pages bg) (sphdrs-pages res))
-                                               (fx- (budget-values bg) cnt)))))))))))
+                                               (fx- (budget-values bg) cnt))))))))))
+
+  ;; Pre-scans a multi-row-group required-PLAIN numeric column into one contiguous PlainPlan when total bytes >= 12 MiB.
+  ;; Pass mx=-2 on entry (codec=1 allows Snappy), mx=-1 (pre-sums total entries), mx>=0 (scans pages & prepends spans).
+  (def scan-col-slab ((f m/File) (gs0 (list i64)) (gs (list i64)) (li i64) (codec i64) (bg Budget)
+                      (base i64) (mx i64) (sp-xs (list PlainSpan)) (spans (list PlainSpan))) -> (? PlainPlan)
+    (cond
+      ((pairp sp-xs)
+       (scan-col-slab f gs0 gs li codec bg base mx (cdr sp-xs) (cons (car sp-xs) spans)))
+      ((fx= mx -2)
+       (let* ((leaf (at (m/file-leaves f) li)) (ty (m/leaf-type leaf)))
+         (if (or (null gs0) (null (cdr gs0)) (not (and (or (fx= ty 1) (fx= ty 2) (fx= ty 5))
+                                                       (fx= (m/leaf-def leaf) 0) (fx= (m/leaf-rep leaf) 0)))) nil
+           (let ((cd (m/chunk-codec (at (m/group-chunks (at (m/file-groups f) (car gs0))) li))))
+             (if (not (or (and (fx= codec 0) (fx= cd 0)) (and (fx= codec 1) (fx= cd 1)) (fx= cd 6) (fx= cd 7))) nil
+               (scan-col-slab f gs0 gs0 li cd bg 0 -1 nil nil))))))
+      (t
+       (let ((tw (if (fx= (m/leaf-type (at (m/file-leaves f) li)) 1) 4 8)))
+         (if (null gs)
+           (if (fx= mx -1)
+             (if (fx< (fx* base tw) 12582912) nil (scan-col-slab f gs0 gs0 li codec bg 0 0 nil nil))
+             (make-plainplan (reverse spans) base (fx* base tw) mx bg))
+           (let ((c (at (m/group-chunks (at (m/file-groups f) (car gs))) li)))
+             (if (fx= mx -1)
+               (let* ((cnt (m/chunk-count c)) (bv (budget-values bg)) (vmax (if (fx< bv 33554431) bv 33554431)))
+                 (if (or (not (fx= (m/chunk-codec c) codec)) (fx<= cnt 0) (fx> cnt (fx- vmax base))
+                         (fx> (fx* (fx+ base cnt) tw) 268435440)) nil
+                   (scan-col-slab f gs0 (cdr gs) li codec bg (fx+ base cnt) -1 nil nil)))
+               (let ((pl (scan-plain-plan (m/file-bytes f) c bg tw)))
+                 (if (or (null pl) (and (fx= codec 7) (fx> (plainplan-max-raw pl) 16777216))) nil
+                   (let ((pmx (plainplan-max-raw pl)))
+                     (scan-col-slab f gs0 (cdr gs) li codec (plainplan-budget pl) (fx+ base (plainplan-entries pl))
+                                    (if (fx> pmx mx) pmx mx) (plainplan-spans pl) spans))))))))))))
