@@ -94,7 +94,8 @@
                   "many() { [ $(git diff --name-only --no-renames \"$1\" HEAD -- \"$2\" | wc -c) -gt 2097152 ]; }; ")))
     (list
       (vec "a move of more paths than a command line holds passes"
-           (cat "new m0; " big "fill l '(def  f%s_%s   ( )  -> i64 1 )\\n'; ci b; g tag -f large; g mv l n; ci a; many large n") (topic "large") 0 "0 violations")
+           (cat "new m0; " big "fill l '(def  f%s_%s   ( )\\n -> i64\\n   1 )\\n'; ci b; g tag -f large; g mv l n; ci a; many large n") (topic "large") 0 "0 violations")
+      (vec "the same files without their deletion fail, so that move needed the exemption" "new large; cp -R l n; ci a" (topic "large") 1 "alien-fmt --check failed")
       (vec "as many new files are all format-checked" (cat "new m0; " big "fill n '(def f%s_%s () -> i64 1)\\n'; ci a; many m0 n") (topic "m0") 0 "0 violations")
       (vec "and one unformatted file among them fails" (cat big "bad \"n/$p/50/${w}50.aln\" 9; ci b") (topic "m0") 1 "alien-fmt --check failed"))))
 
