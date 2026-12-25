@@ -32,11 +32,11 @@ this.stopEnv=watchMeasureEnv(()=>{this.envGen++;this.measurer.clear();this.viewp
 this.modal?.resume();this.viewport();return 0;
 });
 }
-fault(reason,trapped){
+fault(msg,t){
 if(this.state<"N")throw HALT;
-this.state="FAULTED";this.clear(trapped);
+this.state="FAULTED";this.clear(t);
 const n=this.doc.createElement("div");n.setAttribute("role","alert");n.textContent="This app stopped. Reload to retry.";
-this.rec.main.replaceChildren(n);this.onFault?.(reason);throw HALT;
+this.rec.main.replaceChildren(n);this.onFault?.(msg);throw HALT;
 }
 clear(t){
 const x=this.x;this.x=null;this.preReset=this.ledger=EMPTY_LEDGER;this.cancelQ=[];this.queue=[];this.fifo=[];
@@ -92,17 +92,17 @@ this.enqueue({kind:1,arg0:cl(M.round((w.devicePixelRatio||1)*16),16,128),arg1:vp
 navPop(done){this.enqueue({kind:7,arg1:M.max(0,this.rec.committed.stack.length-1),arg3:this.epoch(),done});}
 lifecycle(k){if(!this.ready()||!this.hasTree||(k|0)!==k||k<0||k>4)return !1;this.enqueue({kind:19,arg0:k,arg3:this.call("committed_code_epoch")});return !0;}
 modalChanged(a,b){this.modal?.changed(a,b);}
-native(id,nat,m,code,a1,a2,s,ev){
-const str=String(s??"");if(nat.mount!==m||!this.ready()||code!==(code|0)||utf8Len(str)>4096||str.includes("\0"))return !1;
-const r={kind:18,target:id,handler:this.bound(id,18),arg0:code,arg1:a1>>>0,arg2:a2|0,arg3:this.epoch(),str,nat,snap:[nat.mount,nat.bind]};
+native(id,nat,m,c,a1,a2,s,ev){
+const str=String(s??"");if(nat.mount!==m||!this.ready()||c!==(c|0)||utf8Len(str)>4096||str.includes("\0"))return !1;
+const r={kind:18,target:id,handler:this.bound(id,18),arg0:c,arg1:a1>>>0,arg2:a2|0,arg3:this.epoch(),str,nat,snap:[nat.mount,nat.bind]};
 ev?this.emitDirect(r,ev):this.enqueue(r);return !0;
 }
-turn(recs,permit){
-recs=recs.filter((r)=>this.live(r));if(!recs.length||!this.ready())return 0;this.busy=!0;
+turn(rs,p){
+rs=rs.filter(r=>this.live(r));if(!rs.length||!this.ready())return 0;this.busy=!0;
 try{
-const amev=encodeEvBatch(0,...this.applied,recs);if(!this.write(1,amev))return -1;
-const rc=this.pump(this.call("step",amev.length));
-if(rc===2)this.transact(permit);else if(rc<0)this.onCoreError?.(rc);
+const b=encodeEvBatch(0,...this.applied,rs);if(!this.write(1,b))return -1;
+const rc=this.pump(this.call("step",b.length));
+if(rc===2)this.transact(p);else if(rc<0)this.onCoreError?.(rc);
 return rc;
 }finally{this.busy=!1;}
 }
@@ -116,25 +116,25 @@ if(rc<0&&this.call("turn_state")===3){this.call("abort",o.token,1);return rc;}
 }
 return rc;
 }
-transact(permit,rec){
+transact(p,rec){
 const o=this.out(),retry=()=>!rec&&this.recover();if(o.flags!==1)this.fault("p");
-let prep;
-try{prep=prepare(decodeAmbp(this.span(o,2),this.profile),this.rec.committed,this.ledger);}catch(e){
+let a;
+try{a=prepare(decodeAmbp(this.span(o,2),this.profile),this.rec.committed,this.ledger);}catch(e){
 if(!(e instanceof AmInvalid))throw e;
 this.call("abort",o.token,1);if(this.breaker.hit()||!this.hasTree)this.fault("val");return retry();
 }
 if(this.call("commit",o.token)){if(this.call("turn_state")!==4)this.fault("cm");this.call("abort",o.token,2);return retry();}
-const pre=this.ledger,{reset,viewEpoch,frameSeq}=prep.patch;
+const pre=this.ledger,{reset,viewEpoch,frameSeq}=a.patch;
 this.hasTree=!0;this.applied=[viewEpoch,frameSeq];this.intake();
 if(reset&&!this.preReset.length)this.preReset=pre;
-try{this.rec.publish(prep);}catch(e){
+try{this.rec.publish(a);}catch(e){
 if(e===HALT)throw e;
-permit?.revoke();if(!this.preReset.length)this.preReset=pre;
+p?.revoke();if(!this.preReset.length)this.preReset=pre;
 this.gestures.reset();try{this.rec.teardown();}catch{this.fault("td");}return retry();
 }
-this.ledger=prep.nextLedger;
+this.ledger=a.nextLedger;
 if(reset){this.gestures.reset();try{this.cancelQ=this.cancelQ.concat(buildCancelBatch(this.preReset,(i,k)=>this.bound(i,k),viewEpoch));this.preReset=EMPTY_LEDGER;}catch{}}
-this.dispatch(rec?null:permit);return !0;
+this.dispatch(rec?null:p);return !0;
 }
 recover(){for(let i=0;i<2;i++)if(!this.hasTree||this.call("emit_recovery_reset")!==2)this.fault("rec");else if(this.transact(null,1))return !0;this.fault("rec2");}
 intake(){
@@ -145,14 +145,14 @@ if(!this.fifo.some((e)=>e.key===key))this.fifo.push({key,bytes:this.span(o)});
 for(let i=0;i<3;i++){if(!this.call("ack_effects"))return;rc=this.call("read_effects");o=this.out();if(empty())return;if(rc||!this.okOut(o))break;}
 this.fifo=[];this.fault("ack");
 }
-dispatch(permit){
+dispatch(p){
 const fifo=this.fifo;this.fifo=[];
 for(const e of fifo){
 let a;try{a=decodeAmef(e.bytes);}catch{this.fault("amef");}
 for(const f of a.effects){
 if(!this.ready())break;
 let o=0;const done=(st,d="")=>!o++&&this.complete(f.id,a.codeEpoch,st,d);
-try{Promise.resolve(f.kind===6?dispatchNative(this.registry,f.payload,permit,this.nav).then((r)=>done(r.status,r.detail)):this.effects[f.kind]?.(f.payload,{id:f.id,codeEpoch:a.codeEpoch,complete:done,host:this})).catch(()=>done(-26));}catch(er){if(er===HALT)throw er;done(-26);}
+try{Promise.resolve(f.kind===6?dispatchNative(this.registry,f.payload,p,this.nav).then(r=>done(r.status,r.detail)):this.effects[f.kind]?.(f.payload,{id:f.id,codeEpoch:a.codeEpoch,complete:done,host:this})).catch(()=>done(-26));}catch(er){if(er===HALT)throw er;done(-26);}
 }
 }
 }

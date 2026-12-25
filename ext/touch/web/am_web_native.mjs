@@ -15,8 +15,8 @@ if(/[@:[\]]/.test(h)||h.length>253)return !1;
 const ls=h.split(".");return ls.length>1&&ls.every((l)=>LABEL_RE.test(l))&&/^[a-z]/.test(ls.at(-1))&&PATH_RE.test(t);
 }
 const SC={"native.share":{title:[0,120],text:[0,1024],url:"url"},"native.clipboard":{text:[1,7800]},"native.open_url":{url:"url"}};
-export function validateServiceBody(svc,body){
-const own=Object.hasOwn,sc=own(SC,svc)&&SC[svc],m=sc&&scanFlatJson(body);if(!m||m.size>3)return null;
+export function validateServiceBody(id,body){
+const own=Object.hasOwn,sc=own(SC,id)&&SC[id],m=sc&&scanFlatJson(body);if(!m||m.size>3)return null;
 const o={};
 for(const[k,v]of m){const r=own(sc,k)&&sc[k];if(!r||(r==="url"?!isHttpsUrl(v):utf8Len(v)<r[0]||utf8Len(v)>r[1]))return null;o[k]=v;}
 return own(o,"text")||own(o,"url")?o:null;
@@ -29,10 +29,10 @@ view(k){return this.#v.get(k)||null;}
 effect(id){return this.#e.get(id)||null;}
 }
 const norm=(r)=>(typeof r==="number"?{status:r,detail:""}:{status:r?.status|0,detail:String(r?.detail??"")});
-export async function dispatchNative(reg,payload,permit,nav=G.navigator){
-const f=parseNativePayload(payload);if(f.status)return norm(f.status);
+export async function dispatchNative(reg,b,p,nav=G.navigator){
+const f=parseNativePayload(b);if(f.status)return norm(f.status);
 const s=reg.effect(f.service);if(!s)return norm(-25);
-if(s.activationSensitive&&!(permit?.tryConsume()===!0&&nav?.userActivation?.isActive!==!1))return norm(-31);
+if(s.activationSensitive&&!(p?.tryConsume()===!0&&nav?.userActivation?.isActive!==!1))return norm(-31);
 try{return norm(await s.handler(f.body,{service:f.service}));}catch{return norm(-26);}
 }
 export function installStandardServices(reg,{navigator:nav=G.navigator,document:doc=G.document}={}){

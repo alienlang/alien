@@ -198,23 +198,47 @@
     (fx+ (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))
          (check-icons-loop ios-tab all 0))))
 
-;; Verify all 11 chrome:* roles exist in both iOS and Android stock hosts and pass chrome-role-valid?.
-(def- check-chrome-loop ((ios-hdr str) (and-src str) (roles (list str)) (fails i64)) -> i64 !io
+;; Inspect the Android SDK parser itself, not the role names in its style comments.
+(def- android-role-parser ((forms (list any))) -> (list any)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'def)
+          (eq (cadr (car forms)) 'am_sdk_s_chrome_role_id)) (car forms))
+    (t (android-role-parser (cdr forms)))))
+
+;; The SDK rejects a mismatch at any byte of the shared prefix before matching suffixes.
+(def- android-prefix? ((parser (list any)) (i i64) (guards (list any))) -> bool
+  (if (fx< i 0)
+    (not (null (member (list 'if (cons 'or guards) '(return 0)) parser)))
+    (let ((guard (list '!= (list 'ptr-load-u8 'utf8 i) (byte "chrome:" i))))
+      (android-prefix? parser (fx- i 1) (cons guard guards)))))
+
+;; The SDK compares the suffix after "chrome:" as two zero-padded little-endian words.
+(def- android-role-arm? ((parser (list any)) (role str) (id i64)) -> bool
+  (let* ((padded (s/pad-right role 23 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0))))
+         (call (list 'call-leaf 'am_sdk_s_match_suffix 'utf8 'slen (len role)
+                     (bytes-u64-at padded 7) (bytes-u64-at padded 15))))
+    (and (s/starts-with role "chrome:")
+         (not (null (member (list 'if (list '= call 1) (list 'return id)) parser))))))
+
+;; Verify all 11 roles against the iOS host, Android SDK dispatch IDs and Kit validator.
+(def- check-chrome-loop ((ios-hdr str) (parser (list any)) (roles (list str)) (id i64) (fails i64)) -> i64 !io
   (if (null roles) fails
     (let* ((r (car roles))
            (f1 (chk (th/chrome-role-valid? r) (cat "chrome-role-valid? false for " r)))
            (f2 (chk (s/contains ios-hdr r) (cat "iOS host missing chrome role " r)))
-           (f3 (chk (s/contains and-src r) (cat "Android host missing chrome role " r))))
-      (check-chrome-loop ios-hdr and-src (cdr roles) (fx+ fails (fx+ f1 (fx+ f2 f3)))))))
+           (f3 (chk (android-role-arm? parser r id) (cat "am_sdk_leaf_s.aln expected " r " -> " (str id)))))
+      (check-chrome-loop ios-hdr parser (cdr roles) (fx+ id 1) (fx+ fails (fx+ f1 (fx+ f2 f3)))))))
 
 ;; Cross-check the exact 11 verified chrome:* tokens and verify rejection of invented roles.
 (def- test-chrome-roles () -> i64 (!io !fs-ro)
   (let* ((ios-hdr (cat (read-file "ext/touch/ios/AMUIKitHostChrome.h")
                        (read-file "ext/touch/ios/AMUIKitHost.m")))
-         (and-src (read-file "ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewChromeStyle.java"))
+         (parser (android-role-parser (parse-lisp (read-file "ext/touch/android/sdk/am_sdk_leaf_s.aln"))))
+         ;; Android SDK role IDs 1..11 (card follows fab).
          (roles (list (th/CHROME-ROOT) (th/CHROME-NAV) (th/CHROME-TABBAR) (th/CHROME-TAB-ACTIVE)
-                      (th/CHROME-CARD) (th/CHROME-CHIP) (th/CHROME-CHIP-ACTIVE) (th/CHROME-ACTION-BTN)
-                      (th/CHROME-FAB) (th/CHROME-GLASS-PILL) (th/CHROME-HEART-BURST)))
+                      (th/CHROME-CHIP) (th/CHROME-CHIP-ACTIVE) (th/CHROME-ACTION-BTN) (th/CHROME-FAB)
+                      (th/CHROME-CARD) (th/CHROME-GLASS-PILL) (th/CHROME-HEART-BURST)))
          (f0 (chk (fx= (len roles) 11) "exact 11 chrome roles"))
          (f1 (chk (not (th/chrome-role-valid? "chrome:avatar")) "reject chrome:avatar"))
          (f2 (chk (not (th/chrome-role-valid? "chrome:badge")) "reject chrome:badge"))
@@ -224,7 +248,7 @@
          (f5 (chk (equal (ui/vnode-get-str (th/kit-badge 1 (th/theme-light) "NEW" nil) (p/AM-PROP-A11Y-ROLE)) "")
                   "kit-badge has zero chrome:* role")))
     (fx+ (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))
-         (check-chrome-loop ios-hdr and-src roles 0))))
+         (check-chrome-loop ios-hdr parser roles 1 (chk (android-prefix? parser 6 nil) "Android chrome: prefix")))))
 
 ;; Verify monotonicity and idempotence of slider-snap-q4 across [lo-10, hi+10].
 (def- check-slider-mono ((lo i64) (hi i64) (step i64) (v i64) (prev i64) (fails i64)) -> i64 !io

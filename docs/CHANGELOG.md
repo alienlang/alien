@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Trimmed the [AlienTouch](touch.md) web bundle by 122 B gzipped and checked all 11 Kit roles against Android's parser.
+
 - Fixed [AudioWorklet](audio-dsp.md) hot swaps allocating boxed timestamps when the sample counter crosses 2^31 or wraps.
 - Removed a garbage-collection source from the [audio_rt AudioWorklet](audio-dsp.md) hot swap: replayed events no longer
   allocate a boxed number per record when V8 leaves the event writer out of line, as Node 22 does. The audio_rt suites
