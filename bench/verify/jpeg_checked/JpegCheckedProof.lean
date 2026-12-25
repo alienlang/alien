@@ -1197,8 +1197,12 @@ theorem jpeg_sos_spectral_and_table_mask_universal (buf : List Int) (p end_v fla
       ?_))))))))
   . unfold jpeg_checked_sos_spectral_ok_p_typed; simp only [reduceDIte, Bool.and_eq_true, decide_eq_true_eq]
     constructor <;> (intro h; omega)
-  . intro hne; unfold jpeg_checked_sos_spectral_ok_p_typed
-    simp only [hne, reduceDIte, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]; constructor <;> (intro h; omega)
+  . intro hne; unfold jpeg_checked_sos_spectral_ok_p_typed; rw [dF hne]
+    simp only [dite_eq_ite, Bool.ite_false_right, Bool.and_eq_true, decide_eq_true_eq]
+    repeat' split
+    all_goals simp only [jpeg_checked_sos_dc_band_ok_p_typed, jpeg_checked_sos_ac_count_ok_p_typed,
+      jpeg_checked_sos_refinement_ok_p_typed, Bool.or_eq_true, decide_eq_true_eq, Bool.false_eq_true] at *
+    all_goals constructor <;> (intro h; omega)
   . unfold jpeg_checked_prog_scan_order_ok_p_typed
     simp only [decide_true, Bool.not_true, Bool.false_eq_true, reduceDIte]; by_cases hss : ss = 0
     . simp only [hss, reduceDIte, reduceIte]; by_cases hah : ah = 0 <;> simp [hah]

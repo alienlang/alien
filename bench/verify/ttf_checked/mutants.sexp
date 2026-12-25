@@ -4,6 +4,7 @@
   (roots-file "bench/verify/ttf_checked/ttf_roots.txt")
   (roots-module "TtfCheckedExtracted")
   (extracted-mod "TtfCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/ttf_checked/TtfCheckedProof.lean")
   (mutants (
     ("T01_flags_allow_neg1" "ttf_flags_and_bounds_exact_universal"
@@ -76,7 +77,7 @@
     ("T36_strict_hdr_drop_rs_check" "ttf_dir_entry_and_strict_header_universal" "(= (get-be16 buf (+ pos 10)) exp-rs)" "t")
     ("T37_dir_allow_dup_tag" "ttf_dir_entry_and_strict_header_universal"
       "((and (> i 0) (<= tag prev-tag)) -3)" "((and (> i 0) (< tag prev-tag)) -3)")
-    ("T38_dir_allow_unsorted_tag" "ttf_dir_entry_and_strict_header_universal" "((and (> i 0) (<= tag prev-tag)) -3)" "(nil -3)")
+    ("T38_dir_allow_unsorted_tag" "ttf_dir_entry_and_strict_header_universal" "((and (> i 0) (<= tag prev-tag)) -3)" "((= 0 1) -3)")
     ("T39_dir_allow_off_lt_dirend" "ttf_dir_entry_and_strict_header_universal"
       "((or (< off dir-end) (> off avail) (> tlen (- avail off))) -3)"
       "((or (< off (- dir-end 1)) (> off avail) (> tlen (- avail off))) -3)")
@@ -85,9 +86,9 @@
       "((or (< off dir-end) (> off avail) (> tlen (+ (- avail off) 1))) -3)")
     ("T41_dir_ignore_strict_align" "ttf_dir_entry_and_strict_header_universal"
       "((and strict-align\n              (or (not (= (fxand off 3) 0))\n                  (> plen (- avail off))\n                  (not (pad-zero-ok? buf (+ pos off) tlen plen))))\n         -3)"
-      "(nil\n         -3)")
+      "((= 0 1)\n         -3)")
     ("T42_dir_drop_pad_zero_check" "ttf_dir_entry_and_strict_header_universal"
-      "(not (pad-zero-ok? buf (+ pos off) tlen plen))" "nil")
+      "(not (pad-zero-ok? buf (+ pos off) tlen plen))" "(= 0 1)")
     ("T43_overlap_strict_lt_le_i" "ttf_overlapping_tables_rejected_universal"
       "(and (< oi (+ oj lj)) (< oj (+ oi li)))" "(and (<= oi (+ oj lj)) (< oj (+ oi li)))")
     ("T44_overlap_strict_lt_le_j" "ttf_overlapping_tables_rejected_universal"
@@ -114,8 +115,8 @@
     ("T57_head_upem_gt_16385" "ttf_check_head_exact_universal" "(< upem 16) (> upem 16384)" "(< upem 16) (> upem 16385)")
     ("T58_head_lfmt_allow_2" "ttf_check_head_exact_universal"
       "(not (or (= lfmt 0) (= lfmt 1)))" "(not (or (= lfmt 0) (= lfmt 1) (= lfmt 2)))")
-    ("T59_head_drop_xmin_xmax" "ttf_check_head_exact_universal" "(> xmin xmax) (> ymin ymax)" "nil (> ymin ymax)")
-    ("T60_head_drop_ymin_ymax" "ttf_check_head_exact_universal" "(> xmin xmax) (> ymin ymax)" "(> xmin xmax) nil")
+    ("T59_head_drop_xmin_xmax" "ttf_check_head_exact_universal" "(> xmin xmax) (> ymin ymax)" "(= 0 1) (> ymin ymax)")
+    ("T60_head_drop_ymin_ymax" "ttf_check_head_exact_universal" "(> xmin xmax) (> ymin ymax)" "(> xmin xmax) (= 0 1)")
     ("T61_maxp_otto_ver_corrupt" "ttf_check_maxp_hhea_hmtx_exact_universal"
       "(and (= mver 20480) (>= mlen 6))" "(and (= mver 20481) (>= mlen 6))")
     ("T62_maxp_tt_mlen_31" "ttf_check_maxp_hhea_hmtx_exact_universal"

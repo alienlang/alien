@@ -4,6 +4,7 @@
   (roots-file "bench/verify/bmp_checked/bmp_roots.txt")
   (roots-module "BmpCheckedExtracted")
   (extracted-mod "BmpCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/bmp_checked/BmpCheckedProof.lean")
   (mutants (
     ("B01_flags_allow_neg1" "bmp_flags_and_bounds_exact_universal"
@@ -115,9 +116,9 @@
     ("B56_pal_extra_masks_drop" "bmp_palette_and_bfoffbits_bounds_universal"
       "(extra-masks (if (and (= bi-size 40) (= comp 3)) 12 0))" "(extra-masks 0)")
     ("B57_pal_clr_used_indexed_drop" "bmp_palette_and_bfoffbits_bounds_universal"
-      "((and (<= bpp 8) (> clr-used max-pal)) -6)" "(nil -6)")
+      "((and (<= bpp 8) (> clr-used max-pal)) -6)" "((= 0 1) -6)")
     ("B58_pal_clr_used_truecolor_drop" "bmp_palette_and_bfoffbits_bounds_universal"
-      "((and (> bpp 8) (> clr-used 256)) -6)" "(nil -6)")
+      "((and (> bpp 8) (> clr-used 256)) -6)" "((= 0 1) -6)")
     ("B59_pal_bfoff_lt_min_drop" "bmp_palette_and_bfoffbits_bounds_universal"
       "(if (or (< bf-off min-off) (> bf-off bf-size)) -6 0)" "(if (> bf-off bf-size) -6 0)")
     ("B60_pal_bfoff_gt_bfsize_drop" "bmp_palette_and_bfoffbits_bounds_universal"
@@ -131,7 +132,7 @@
     ("B64_bitfields_skip_contiguous" "bmp_format_planes_bpp_comp_bitfields_universal"
       "(= (fxand (fx+ m (fxand m (fx- 0 m))) m) 0)))" "t))")
     ("B65_decoded_drop_ovf_guard" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal"
-      "((> h (div-pos (div-pos (max-fixnum) 4) w)) -1)" "(nil -1)")
+      "((> h (div-pos (div-pos (max-fixnum) 4) w)) -1)" "((= 0 1) -1)")
     ("B66_decoded_mul_3" "bmp_row_stride_and_decoded_bytes_overflow_safe_universal" "(t (* (* w h) 4))))" "(t (* (* w h) 3))))")
     ("B67_bomb_drop_dec_lt_4" "bmp_bomb_caps_and_bisizeimage_desync_universal"
       "((or (< stride 4) (< dec 4)) (meta-fail meta -7))" "((< stride 4) (meta-fail meta -7))")

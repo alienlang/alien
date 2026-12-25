@@ -4,6 +4,7 @@
   (roots-file "bench/verify/wav_checked/wav_roots.txt")
   (roots-module "WavCheckedExtracted")
   (extracted-mod "WavCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/wav_checked/WavCheckedProof.lean")
   (mutants (
     ("W01_flags_allow_neg1" "wav_flags_and_bounds_exact_universal"
@@ -85,7 +86,7 @@
     ("W38_chunk_odd_mid_drop_pad" "wav_chunk_framing_truncation_and_pad_universal"
       "((< payload-end riff-end) (+ payload-end 1))" "((< payload-end riff-end) payload-end)")
     ("W39_chunk_odd_eof_allow_default" "wav_chunk_framing_truncation_and_pad_universal"
-      "((flag-set? flags 2) payload-end)" "(t payload-end)")
+      "((flag-set? flags 2) payload-end)" "((flag-set? 2 2) payload-end)")
     ("W40_chunk_odd_eof_err_neg4" "wav_chunk_framing_truncation_and_pad_universal"
       "((flag-set? flags 2) payload-end)\n              (t -3)" "((flag-set? flags 2) payload-end)\n              (t -4)")
     ("W41_chunk_storm_off_by_one" "wav_chunk_storm_dos_cap_universal"

@@ -396,8 +396,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - `verify-png-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (53/53
     typed roots, `0` `AValModel`, `0` `eval*_eq`), Init-only proofs, and target-pinned real-production
     semantic mutants + 500,000-iteration differential/property fuzzing (`0` violations) for
-    [`lib/png_checked.aln`](../lib/png_checked.aln) (53 roots, 22 public / 38 total theorems separating 19
-    universal theorems + 2 extracted `*_spec` termination theorems for IEEE 802.3 CRC-32, `flags`
+    [`lib/png_checked.aln`](../lib/png_checked.aln) (53 roots, 30 public / 46 total theorems separating 19
+    universal theorems + 2 extracted `*_spec` termination theorems + 8 `*_aval_bridge` theorems for IEEE 802.3 CRC-32, `flags`
     `0..31`/CRC policy, 61-bit/BE32 safety, undersized/reused meta hygiene, 8-byte PNG signature, chunk
     framing/ASCII alpha type/RFC 2083 s3.3 reserved bit/truncation, exhaustive RFC 2083
     `(color_type, bit_depth)` matrix and overflow-free non-interlaced + universal exact 7-pass RFC 2083
@@ -454,8 +454,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     production roots, `0` `AValModel` in the proof module, `0` `eval*_eq`), Init-only proofs,
     500,000-iteration decorrelated fuzzing (`0` violations), and 100/100 target-pinned strictly
     non-equivalent & pairwise-distinct real-production semantic mutant kills for
-    [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) (50 roots, 28 public / 82 total theorems separating 18
-    universal proof theorems + 6 extracted recursive-loop `*_spec` theorems whose termination is checked by
+    [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) (50 roots, 36 public / 90 total theorems separating 18
+    universal proof theorems + 6 extracted recursive-loop `*_spec` theorems + 8 `*_aval_bridge` theorems whose termination is checked by
     Lean's `termination_by`/`decreasing_by` for Windows/OS2 BMP + RLE4/RLE8 `bmp-flags-valid?` `0..3`
     bitmask, `0..9`-slot `meta` clearing to `-1` / `>= 10`-slot reuse clearing, `"BM"` magic / `bfSize`
     bounds, `FLAG-STRICT-RESERVED` & `biSize` DIB spoofing, INT_MIN `-2147483648` top-down height negation
@@ -494,8 +494,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
     500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned
     strictly non-equivalent real-production semantic mutant kills for
-    [`lib/gif_checked.aln`](../lib/gif_checked.aln) (45 roots, 28 public / 39 total theorems separating 20
-    universal proof theorems + 5 extracted `*_spec` termination theorems for `flags` `0..31`, color-table
+    [`lib/gif_checked.aln`](../lib/gif_checked.aln) (45 roots, 32 public / 43 total theorems separating 20
+    universal proof theorems + 5 extracted `*_spec` termination theorems + 4 `*_aval_bridge` theorems for `flags` `0..31`, color-table
     entries, bounds/LE16/div-pos, undersized `< 10`-slot meta clearing & reused meta hygiene, invalid args,
     `GIF87a`/`GIF89a` magic header, LSD dims/bg and logical-screen canvas pixel caps `-3`/`-9` guarding
     against CVE-2021-40633 GIFLIB #157 oversized logical-screen early allocation OOM when `gif_checked` runs
@@ -515,8 +515,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `*Extracted.lean` carries `variable [AValModel]` for byte-vector builtins), Init-only proofs,
     500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned
     strictly non-equivalent & pairwise-distinct real-production semantic mutant kills for
-    [`lib/wav_checked.aln`](../lib/wav_checked.aln) (41 roots, 25 public / 72 total theorems separating 18
-    universal proof theorems + 3 extracted `*_spec` termination theorems for RIFF/WAVE header,
+    [`lib/wav_checked.aln`](../lib/wav_checked.aln) (41 roots, 28 public / 75 total theorems separating 18
+    universal proof theorems + 3 extracted `*_spec` termination theorems + 3 `*_aval_bridge` theorems for RIFF/WAVE header,
     `wav-flags-valid?` `0..31`, undersized `0..9`-slot clearing & dirty reused-meta hygiene, RIFF/chunk
     truncation & odd-size pad smuggling including `FLAG-ALLOW-UNPADDED-EOF` = `2` for Python `wave`-style
     unpadded odd-length EOF chunks, chunk-storm DoS caps, duplicate/missing/reordered `fmt`/`data` chunks,
@@ -532,8 +532,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     500,000-iteration decorrelated differential/property fuzzing (`0` violations), and `101/101`
     target-pinned Lean 4 kills across `23/23` public theorems via
     [`webp mutants`](../bench/verify/webp_checked/mutants.sexp) for
-    [`lib/webp_checked.aln`](../lib/webp_checked.aln) (39 roots, 26 public / 77 total theorems separating 19
-    universal proof theorems + 3 extracted recursive-loop `*_spec` theorems with Lean
+    [`lib/webp_checked.aln`](../lib/webp_checked.aln) (39 roots, 30 public / 81 total theorems separating 19
+    universal proof theorems + 3 extracted recursive-loop `*_spec` theorems + 4 `*_aval_bridge` theorems with Lean
     `termination_by`/`decreasing_by` termination checks for `webp-flags-valid?` `0..31`, undersized
     `0..9`-slot `meta` clearing & dirty reused-meta hygiene, RIFF/WEBP header including RFC 9649 s2.1
     `riff_size <= 2^32 - 10`, chunk framing/odd-size pad/unknown FourCC, chunk-storm DoS caps, `VP8 `/`VP8L`
@@ -606,8 +606,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     500,000-iteration decorrelated differential/property fuzzing (`0` violations), and 100/100 target-pinned
     real-production semantic mutants KILLED across 22 proof-module public theorems on Lean 4.36.0 via
     [`flac mutants`](../bench/verify/flac_checked/mutants.sexp) for
-    [`lib/flac_checked.aln`](../lib/flac_checked.aln) (52 roots, 34 public / 90 total theorems separating 19
-    universal proof theorems + 11 extracted recursive-loop `*_spec` theorems whose termination is checked by
+    [`lib/flac_checked.aln`](../lib/flac_checked.aln) (52 roots, 39 public / 95 total theorems separating 19
+    universal proof theorems + 11 extracted recursive-loop `*_spec` theorems + 5 `*_aval_bridge` theorems whose termination is checked by
     Lean `termination_by`/`decreasing_by` for `flac-flags-valid?` `0..31` excluding bits `0+1` together,
     undersized `< 10`-slot `meta` clearing slots `0..len-1` to `-1` & `>= 10`-slot dirty reused-`meta`
     overwriting slots `0..9` while leaving slots `>= 10` untouched, `"fLaC"` magic & `< 42 B` truncation,
@@ -631,8 +631,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     refinement), and 12-bit `SOF2` seeds, and `117/117` target-pinned real-production semantic mutants
     KILLED across `26/26` public proof theorems on Lean 4.36.0 via
     [`jpeg mutants`](../bench/verify/jpeg_checked/mutants.sexp) for
-    [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) (73 roots, 38 public / 85 total theorems separating 14
-    universal proof theorems + 12 extracted `*_spec` termination theorems from 12 concrete end-to-end
+    [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) (73 roots, 50 public / 97 total theorems separating 14
+    universal proof theorems + 12 extracted `*_spec` termination theorems + 12 `*_aval_bridge` theorems from 12 concrete end-to-end
     witness theorems). Scope: progressive DC successive-approximation bitplanes (`Ah == prev_Al`,
     `Al == Ah - 1`) are tracked per component, while progressive AC initial-before-refinement is tracked per
     component (not per individual coefficient `1..63`, keeping zero-alloc O(1) framing state).
@@ -643,8 +643,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     Init-only proofs, 500,000-iteration decorrelated differential/property fuzzing (`0` violations), and
     `100/100` target-pinned Lean 4 real-production semantic mutant kills across all `24/24` public proof
     theorems via [`ttf mutants`](../bench/verify/ttf_checked/mutants.sexp) for
-    [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) (69 roots, 39 public / 124 total theorems separating 20
-    universal proof theorems + 15 extracted `*_spec` theorems with Lean `termination_by`/`decreasing_by`
+    [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) (69 roots, 42 public / 127 total theorems separating 20
+    universal proof theorems + 15 extracted `*_spec` theorems + 3 `*_aval_bridge` theorems with Lean `termination_by`/`decreasing_by`
     termination checks for `ttf-flags-valid?` exact bitmask `0..31`, `0..9`-slot `clear-short-meta` &
     reused-meta hygiene, SFNT offset-table & OTTO policy, `max-cmap-subtables <= 64`, ascending unique table
     directories with `FLAG-STRICT-ALIGN` 4B-padded bounds/0x00 physical pad bytes/4B-padded overlap, missing

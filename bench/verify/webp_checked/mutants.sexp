@@ -4,6 +4,7 @@
   (roots-file "bench/verify/webp_checked/webp_roots.txt")
   (roots-module "WebpCheckedExtracted")
   (extracted-mod "WebpCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/webp_checked/WebpCheckedProof.lean")
   (mutants (
     ("W01_flags_allow_neg1" "webp_flags_and_bounds_exact_universal"

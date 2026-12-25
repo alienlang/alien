@@ -620,7 +620,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**418** Lean 4 proof files prove **15,720 public / 22,403 total deduplicated theorems** with
+**418** Lean 4 proof files prove **15,767 public / 22,450 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -2235,15 +2235,15 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 2083 PNG Anti-CVE Header & Chunk Codec (`bench/verify/png_checked/`):**
   - **Directory / Files:** [`bench/verify/png_checked/`](../bench/verify/png_checked/) (`PngCheckedExtracted`, `PngCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 22
-  - **Total Theorems:** 38
+  - **Public Theorems:** 30
+  - **Total Theorems:** 46
   - **Make Target / Notes:** `make verify-png-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 53 typed production roots from
     [`lib/png_checked.aln`](../lib/png_checked.aln) via
     [`check-lean-extraction.aln --suite png-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs with `0` `AValModel` and `0` `eval*_eq` (20 public / 36 total in `PngCheckedProof.lean`
     plus 2 extracted `*_spec` termination theorems `png_checked_crc32_loop_spec` and
-    `png_checked_scan_chunks_loop_spec` in `PngCheckedExtracted.lean`). **Universal theorems (19 + 2
+    `png_checked_scan_chunks_loop_spec` plus 8 `*_aval_bridge` theorems in `PngCheckedExtracted.lean`). **Universal theorems (19 + 2
     `*_spec`):** `flags` `0..31` bounds and CRC default-on/override policy
     (`png_flags_and_crc_policy_exact`), 61-bit fixnum and BE32 bounds safety
     (`png_fixnum61_and_be32_bounds_safe`), undersized-meta (`png-meta-new`, `png-meta-rc`,
@@ -2414,8 +2414,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked GIF87a/GIF89a Anti-CVE Codec (`bench/verify/gif_checked/`):**
   - **Directory / Files:** [`bench/verify/gif_checked/`](../bench/verify/gif_checked/) (`GifCheckedExtracted`, `GifCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 28
-  - **Total Theorems:** 39
+  - **Public Theorems:** 32
+  - **Total Theorems:** 43
   - **Make Target / Notes:** `make verify-gif-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
     [`lib/gif_checked.aln`](../lib/gif_checked.aln) via
@@ -2423,7 +2423,7 @@ promotion into `.github/workflows/multi-target.yml`).
     4.36.0 proofs (23 public / 34 total in `GifCheckedProof.lean` with `0` `AValModel` references, plus 5
     extracted `*_spec` termination theorems `gif_checked_clear_short_meta_loop_spec`,
     `gif_checked_scan_lzw_subblocks_spec`, `gif_checked_scan_ext_subblocks_spec`,
-    `gif_checked_scan_blocks_loop_spec`, and `gif_checked_encode_lzw_loop_spec` in
+    `gif_checked_scan_blocks_loop_spec`, and `gif_checked_encode_lzw_loop_spec` plus 4 `*_aval_bridge` theorems in
     `GifCheckedExtracted.lean` which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`).
     **Universal theorems (20 + 5 `*_spec`):** `flags` `0..31` validity & color-table entry sizing
     (`gif_flags_and_color_table_entries_universal`), bounds/byte/LE16/div-pos safety
@@ -2467,15 +2467,15 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RIFF/WAVE PCM, IEEE-Float & WAVE_FORMAT_EXTENSIBLE Audio Codec (`bench/verify/wav_checked/`):**
   - **Directory / Files:** [`bench/verify/wav_checked/`](../bench/verify/wav_checked/) (`WavCheckedExtracted`, `WavCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 25
-  - **Total Theorems:** 72
+  - **Public Theorems:** 28
+  - **Total Theorems:** 75
   - **Make Target / Notes:** `make verify-wav-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 41 typed production roots from
     [`lib/wav_checked.aln`](../lib/wav_checked.aln) via
     [`check-lean-extraction.aln --suite wav-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 69 total in `WavCheckedProof.lean` with `0` `AValModel` references, plus 3
     extracted `*_spec` termination theorems `wav_checked_clear_short_meta_loop_spec`,
-    `wav_checked_scan_chunks_loop_spec`, and `wav_checked_copy_pcm_loop_spec` in `WavCheckedExtracted.lean`
+    `wav_checked_scan_chunks_loop_spec`, and `wav_checked_copy_pcm_loop_spec` plus 3 `*_aval_bridge` theorems in `WavCheckedExtracted.lean`
     which carries `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). **Universal theorems (18 +
     3 `*_spec`):** `wav-flags-valid?` `0..31` (bits `0..4`) and span/bounds exactness
     (`wav_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to `-1` via
@@ -2511,8 +2511,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked Windows/OS2 BMP + RLE4/RLE8 Anti-CVE Codec (`bench/verify/bmp_checked/`):**
   - **Directory / Files:** [`bench/verify/bmp_checked/`](../bench/verify/bmp_checked/) (`BmpCheckedExtracted`, `BmpCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 28
-  - **Total Theorems:** 82
+  - **Public Theorems:** 36
+  - **Total Theorems:** 90
   - **Make Target / Notes:** `make verify-bmp-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 50 production roots from
     [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) via
@@ -2521,7 +2521,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `eval*_eq`, plus 6 extracted recursive-loop `*_spec` theorems `bmp_checked_clear_short_meta_loop_spec`,
     `bmp_checked_rle_abs_pal_ok_p_spec`, `bmp_checked_rle_validate_loop_spec`,
     `bmp_checked_write_zero_pad_spec`, `bmp_checked_write_bgr_row_spec`, and
-    `bmp_checked_write_bmp24_rows_spec` in `BmpCheckedExtracted.lean`, where termination is checked by
+    `bmp_checked_write_bmp24_rows_spec` plus 8 `*_aval_bridge` theorems in `BmpCheckedExtracted.lean`, where termination is checked by
     Lean's `termination_by`/`decreasing_by`). **Universal theorems (18 + 6 extracted `*_spec`):**
     `bmp-flags-valid?` exact `0..3` bitmask (`1 = FLAG-ALLOW-TRAILING`, `2 = FLAG-STRICT-RESERVED`),
     `check-bounds`/`check-span`, and LE integer bounds (`bmp_flags_and_bounds_exact_universal`), undersized
@@ -2567,8 +2567,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 9649 WebP RIFF/VP8/VP8L/VP8X/ANIM/ANMF/ALPH Image Codec (`bench/verify/webp_checked/`):**
   - **Directory / Files:** [`bench/verify/webp_checked/`](../bench/verify/webp_checked/) (`WebpCheckedExtracted`, `WebpCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 26
-  - **Total Theorems:** 77
+  - **Public Theorems:** 30
+  - **Total Theorems:** 81
   - **Make Target / Notes:** `make verify-webp-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 39 typed production roots from
     [`lib/webp_checked.aln`](../lib/webp_checked.aln) via
@@ -2576,7 +2576,7 @@ promotion into `.github/workflows/multi-target.yml`).
     4.36.0 proofs (23 public / 74 total in `WebpCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 3 extracted recursive-loop `*_spec` theorems
     `webp_checked_clear_short_meta_loop_spec`, `webp_checked_scan_anmf_loop_spec`, and
-    `webp_checked_walk_vp8x_loop_spec` in `WebpCheckedExtracted.lean`, where termination is checked by Lean
+    `webp_checked_walk_vp8x_loop_spec` plus 4 `*_aval_bridge` theorems in `WebpCheckedExtracted.lean`, where termination is checked by Lean
     `termination_by`/`decreasing_by` and `WebpCheckedExtracted.lean` carries `variable [AValModel]` for
     byte-vector builtins). **Universal theorems (19 in `WebpCheckedProof.lean` + 3 extracted `*_spec`):**
     `webp-flags-valid?` exact range `0..31` (bits `0..4`) and span/bounds exactness
@@ -2759,14 +2759,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked RFC 9639 FLAC Framing, Metadata Block Chain & CRC-8 Frame-Sync Audio Codec (`bench/verify/flac_checked/`):**
   - **Directory / Files:** [`bench/verify/flac_checked/`](../bench/verify/flac_checked/) (`FlacCheckedExtracted`, `FlacCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 34
-  - **Total Theorems:** 90
+  - **Public Theorems:** 39
+  - **Total Theorems:** 95
   - **Make Target / Notes:** `make verify-flac-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 52 typed production roots from
     [`lib/flac_checked.aln`](../lib/flac_checked.aln) via
     [`check-lean-extraction.aln --suite flac-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 79 total in `FlacCheckedProof.lean` with `0` `AValModel` references and
-    `0 eval*_eq`, plus 11 extracted recursive-loop `*_spec` theorems in `FlacCheckedExtracted.lean` whose
+    `0 eval*_eq`, plus 11 extracted recursive-loop `*_spec` theorems and 5 `*_aval_bridge` theorems in `FlacCheckedExtracted.lean` whose
     termination is checked by Lean `termination_by`/`decreasing_by` and which carries `variable [AValModel]`
     for byte-vector builtins: `flac_checked_zero_u8_loop_spec`, `flac_checked_clear_short_meta_spec`,
     `flac_checked_crc8_loop_spec`, `flac_checked_crc16_loop_spec`, `flac_checked_all_zero_loop_spec`,
@@ -2824,14 +2824,14 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked ITU-T T.81 / JFIF 1.02 JPEG Anti-CVE Validator & 1x1 Baseline Encoder (`bench/verify/jpeg_checked/`):**
   - **Directory / Files:** [`bench/verify/jpeg_checked/`](../bench/verify/jpeg_checked/) (`JpegCheckedExtracted`, `JpegCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 38
-  - **Total Theorems:** 85
+  - **Public Theorems:** 50
+  - **Total Theorems:** 97
   - **Make Target / Notes:** `make verify-jpeg-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 73 typed production roots from
     [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) via
     [`check-lean-extraction.aln --suite jpeg-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (26 public / 73 total in `JpegCheckedProof.lean` with `0` `AValModel` references, plus 12
-    extracted `*_spec` termination theorems in `JpegCheckedExtracted.lean` which carries
+    extracted `*_spec` termination theorems and 12 `*_aval_bridge` theorems in `JpegCheckedExtracted.lean` which carries
     `variable [AValModel]` for byte-vector builtins; `0 eval*_eq`). Covers undersized `< 12`-slot `meta`
     clearing via `clear-short-meta`, SOI/EOI framing, bounded `<= 16` `0xFF` fill bytes, trailing-byte
     smuggling, 61-bit overflow-free dimension/pixel/decoded-byte caps (2 bytes/sample for 12-bit frames),
@@ -2974,15 +2974,15 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Checked OpenType / TrueType SFNT Font Codec (`bench/verify/ttf_checked/`):**
   - **Directory / Files:** [`bench/verify/ttf_checked/`](../bench/verify/ttf_checked/) (`TtfCheckedExtracted`, `TtfCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 39
-  - **Total Theorems:** 124
+  - **Public Theorems:** 42
+  - **Total Theorems:** 127
   - **Make Target / Notes:** `make verify-ttf-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 69 typed production roots from
     [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) via
     [`check-lean-extraction.aln --suite ttf-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public = 20 universal + 4 concrete `witness_*` / 109 total in `TtfCheckedProof.lean`
     with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus 15 public / 15 total
-    extracted `*_spec` theorems in `TtfCheckedExtracted.lean` whose recursive termination is checked by Lean
+    extracted `*_spec` theorems and 3 `*_aval_bridge` theorems in `TtfCheckedExtracted.lean` whose recursive termination is checked by Lean
     `termination_by`/`decreasing_by` and which carries `variable [AValModel]` for byte-vector builtins).
     **Universal theorems (20 + 15 `*_spec`):** `ttf-flags-valid?` exact bitmask `0..31` (bits `0..4`) and
     span/bounds exactness (`ttf_flags_and_bounds_exact_universal`), undersized-meta (`0..9` slots cleared to
@@ -3875,8 +3875,8 @@ promotion into `.github/workflows/multi-target.yml`).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **418**
-  - **Public Theorems:** **15,720**
-  - **Total Theorems:** **22,403**
+  - **Public Theorems:** **15,767**
+  - **Total Theorems:** **22,450**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

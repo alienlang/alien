@@ -5,6 +5,7 @@
   (roots-file "bench/verify/png_checked/png_roots.txt")
   (roots-module "PngCheckedExtracted")
   (extracted-mod "PngCheckedExtracted")
+  (extract-args ("--import-prelude" "--typed"))
   (proof-file "bench/verify/png_checked/PngCheckedProof.lean")
   (mutants (
     ("P01_flags_allow_neg1" "png_flags_and_crc_policy_exact" "(and (>= flags 0) (<= flags 31))" "(and (>= flags -1) (<= flags 31))")
@@ -119,7 +120,7 @@
     ("P53_decoded_row_round_down" "png_decoded_bytes_overflow_free_safe"
       "(row-bytes (+ 1 (/ (+ (* pw bpp) 7) 8)))" "(row-bytes (+ 1 (/ (* pw bpp) 8)))")
     ("P54_decoded_drop_overflow_guard" "png_decoded_bytes_overflow_free_safe"
-      "(if (> ph (div-pos (max-fixnum) row-bytes))\n          -1" "(if nil\n          -1")
+      "(if (> ph (div-pos (max-fixnum) row-bytes))\n          -1" "(if (= 0 1)\n          -1")
     ("P94_decoded_adam7_drop_pass2" "png_decoded_bytes_overflow_free_safe" "(a2 (add-adam7-pass a1 w h bpp 4 8 0 8))" "(a2 a1)")
     ("P95_decoded_adam7_drop_pass6" "png_decoded_bytes_overflow_free_safe" "(a6 (add-adam7-pass a5 w h bpp 1 2 0 2))" "(a6 a5)")
     ("P96_decoded_adam7_allow_im2" "png_decoded_bytes_overflow_free_safe"
@@ -177,7 +178,7 @@
     ("P75_anc_drop_iccp" "png_ancillary_bomb_and_dos_caps_rejected"
       "(or (= tag 1766015824) (= tag 2052348020) (= tag 1767135348))" "(or (= tag 2052348020) (= tag 1767135348))")
     ("P76_anc_ignore_forbid_flag4" "png_ancillary_bomb_and_dos_caps_rejected"
-      "(if (or (flag-set? flags 4) (> clen max-ancillary-bytes)) -11 0)" "(if (> clen max-ancillary-bytes) -11 0)")
+      "(if (or (flag-set? flags 4) (> clen max-ancillary-bytes)) -11 0)" "(if (or (flag-set? 0 4) (> clen max-ancillary-bytes)) -11 0)")
     ("P77_max_chunks_init_allow_0" "png_ancillary_bomb_and_dos_caps_rejected"
       "((<= max-chunks 0) (meta-fail meta -10))" "((< max-chunks 0) (meta-fail meta -10))")
     ("P78_scan_chunks_mono_break" "png_scan_chunks_dos_cap_monotonicity"
