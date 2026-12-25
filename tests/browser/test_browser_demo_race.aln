@@ -345,7 +345,7 @@
                       (jbools-eq (j/jget-vec v17 "bar" (vec)) (list t nil nil nil) 0)
                       (jbools-eq (j/jget-vec v17 "toks" (vec)) (list nil nil nil nil t nil) 0)
                       (not (s/contains (string-downcase hm) "<script")) (not (s/contains (string-downcase hm) "<svg"))
-                      (s/contains hm "388 KiB") (s/contains hm "850 Proofs")
+                      (s/contains hm "403 KiB") (s/contains hm "850 Proofs")
                       (jtrue (j/jget-map vl "f0" (map)) "ok") (fx= (j/jget-int (j/jget-map vl "f0" (map)) "count" 0) 1)
                       (fx= (j/jget-int (j/jget-map vl "f0" (map)) "content_rev" -1) (j/jget-int (j/jget-map vl "m0" (map)) "content_rev" -2))
                       (fx> (j/jget-int (j/jget-map vl "m1" (map)) "frame_id" 0) (j/jget-int (j/jget-map vl "m0" (map)) "frame_id" 0))

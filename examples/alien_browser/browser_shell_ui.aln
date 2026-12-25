@@ -9,8 +9,8 @@
   (import browser_demo_logic :as demo)
   (import browser_shell_text :as c)
 
-  ;; Typed JSON for requests and replies.
-  (data J (JNull) (JFlag (on bool)) (JNum (n i64)) (JFlo (x f64)) (JStr (s str)) (JArr (xs (vec J))) (JObj (m (map str J))))
+  ;; Typed JSON for requests and replies (`JOrd` emits object keys in exact list order).
+  (data J (JNull) (JFlag (on bool)) (JNum (n i64)) (JFlo (x f64)) (JStr (s str)) (JArr (xs (vec J))) (JObj (m (map str J))) (JOrd (ps (list (pair str J)))))
 
   ;; Convert parsed array elements from index `i`.
   (def- (of-vec a) ((v (vec a)) (i i64) (out (!vec J))) -> (vec J)
@@ -34,13 +34,34 @@
     (if (null ks) sb
       (emit-map m (cdr ks) nil
         (emit (get m (car ks)) (strbuf-push-byte! (json/strbuf-push-json-str! (if first sb (strbuf-push-byte! sb 44)) (car ks)) 58)))))
-  ;; Write one value. Replies hold no fractions and nest at most eight levels.
+  ;; Format a finite f64 to up to 4 fractional digits with trailing zeros stripped (exact for Q4 DPR, 0.1 ms, and 0.01 zoom).
+  (def- trim-z ((s str) (n i64)) -> str
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48)) (trim-z s (fx- n 1)) (sub s 0 n)))
+  (def- pad4 ((n i64)) -> str
+    (let ((s (str n)))
+      (cond ((fx>= (len s) 4) s) ((fx= (len s) 3) (cat "0" s)) ((fx= (len s) 2) (cat "00" s)) (t (cat "000" s)))))
+  (def- fmt-f64-j ((x f64)) -> str
+    (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x)))
+      (if (or (not (f64= x x)) (f64> ax 100000000000.0)) "null"
+        (let* ((c (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+               (wh (lim/lim-fxd c 10000)) (fr (fx- c (fx* wh 10000)))
+               (fs0 (if (fx= fr 0) "" (trim-z (pad4 fr) 4))))
+          (cat (if (and neg (fx> c 0)) "-" "") (str wh) (if (fx> (len fs0) 0) (cat "." fs0) ""))))))
+  ;; Emit ordered key-value pairs for `JOrd`.
+  (def- emit-pairs ((ps (list (pair str J))) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null ps) sb
+      (let ((p (car ps)))
+        (emit-pairs (cdr ps) nil
+          (emit (cdr p) (strbuf-push-byte! (json/strbuf-push-json-str! (if first sb (strbuf-push-byte! sb 44)) (car p)) 58))))))
+  ;; Write one value. Replies nest at most eight levels.
   (def- emit ((v J) (sb !strbuf)) -> !strbuf
     (match v
       ((JStr s) (json/strbuf-push-json-str! sb s))
       ((JNum n) (strbuf-push-str! sb (str n)))
+      ((JFlo x) (strbuf-push-str! sb (fmt-f64-j x)))
       ((JArr xs) (strbuf-push-byte! (emit-vec xs 0 (strbuf-push-byte! sb 91)) 93))
       ((JObj m) (strbuf-push-byte! (emit-map m (map-keys m) t (strbuf-push-byte! sb 123)) 125))
+      ((JOrd ps) (strbuf-push-byte! (emit-pairs ps t (strbuf-push-byte! sb 123)) 125))
       ((JFlag b) (strbuf-push-str! sb (if b "true" "false")))
       (_ (strbuf-push-str! sb "null"))))
 
@@ -48,9 +69,17 @@
   (def- fld ((m J) (k str)) -> J (match m ((JObj o) (get-or o k (JNull))) (_ (JNull))))
   ;; String field, or "".
   (def- fs ((m J) (k str)) -> str (match (fld m k) ((JStr s) s) (_ "")))
+  ;; True when JSON value `v` is an exact finite integer (rejects null, strings, booleans, and fractional floats).
+  (def- jint? ((v J)) -> bool
+    (match v
+      ((JNum _n) t)
+      ((JFlo x) (and (f64= x x) (f64> x -1000000000000.0) (f64< x 1000000000000.0) (f64= x (f64-floor x))))
+      (_ nil)))
   ;; Integer field, or `d`.
   (def- fid ((m J) (k str) (d i64)) -> i64
     (match (fld m k) ((JNum n) n) ((JFlo x) (if (and (f64> x -1000000000000.0) (f64< x 1000000000000.0)) (f64->int x) d)) (_ d)))
+  ;; Strict integer field: returns `d` unless the field is an exact integer.
+  (def- fi-strict ((m J) (k str) (d i64)) -> i64 (if (jint? (fld m k)) (fid m k d) d))
   ;; Integer field, or 0.
   (def- fi ((m J) (k str)) -> i64 (fid m k 0))
   ;; Numeric field, or `d`.
@@ -210,10 +239,10 @@
       (paint
         (cat
           "<div class=\"hero\"><div class=\"kicker\">(( )) ALIEN BROWSER</div><h1>Native speed, verified by math.</h1><p class=\"lead\">Memory-safe HTML5, CSS5, BiDi &amp;"
-          " ES6 engine compiled to sub-400 KiB zero-import WebAssembly.</p><form class=\"search\" action=\"https://lite.duckduckgo.com/lite/\">"
+          " ES6 engine compiled to 403 KiB zero-import WebAssembly.</p><form class=\"search\" action=\"https://lite.duckduckgo.com/lite/\">"
           "<input name=\"q\" id=\"home-q\" placeholder=\"Search the web or enter any URL\"><select name=\"kl\" id=\"home-preset\"><option value=\"\">Web Search</option><option value=\"us-en\">"
           "DuckDuckGo US</option><option value=\"wt-wt\">Global</option></select><button type=\"submit\">Search</button></form></div><div class=\"stats\">"
-          (cards (vec (vec "388 KiB" "Cold Wasm32" "~o") (vec "0 Imports" "Zero-Cap Sandbox" "~p") (vec "850 Proofs" "Lean 4 Verified" "~q") (vec "21x Faster" "Cold Launch" "~r")) stat)
+          (cards (vec (vec "403 KiB" "Cold Wasm32" "~o") (vec "0 Imports" "Zero-Cap Sandbox" "~p") (vec "850 Proofs" "Lean 4 Verified" "~q") (vec "21x Faster" "Cold Launch" "~r")) stat)
           "</div><h2>Interactive Demos</h2><div class=\"grid2\">"
           (cards (demos) tile)
           "</div><h2>Explore the Web</h2><div class=\"grid\">"
@@ -225,7 +254,7 @@
           " corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 4-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code>"
           " and <code>alien_browser_shell.wasm</code>, with a dedicated 64 MiB <code>alien_browser_imgdec.wasm</code> decode sandbox).</p><div class=\"lab-stage\"><div class=\"lab-badge\">Verified</div><p><b>Pure CSS Controls</b>"
           " (no scripts loaded)</p><p>Cold Diet: <progress value=\"98\" max=\"100\"></progress> &nbsp; Shield: <meter value=\"99\" min=\"0\" max=\"100\" low=\"30\" high=\"70\" optimum=\"98\">"
-          "</meter></p><textarea id=\"v13-notes\" name=\"notes\">AlienBrowser V18 script-free start page (388 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea></div>"
+          "</meter></p><textarea id=\"v13-notes\" name=\"notes\">AlienBrowser V18 script-free start page (403 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea></div>"
           "</details><footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>")
         dark)
       dark))
@@ -295,11 +324,15 @@
       (JObj (map "rawW" (JNum rw) "rawH" (JNum rh) "cssW" (JNum w) "cssH" (JNum h) "dprQ4" (JNum q4)
                  "phys" (JObj (map "w" (JNum (c/clampi (fxshr (fx+ (fx* w dq) 15) 4) 1 2560)) "h" (JNum (c/clampi (fxshr (fx+ (fx* h dq) 15) 4) 1 1600))))))))
 
-  ;; True when `(x, y)` lies in every clip rectangle.
+  ;; True when JSON value `v` is a finite number (integer or finite float).
+  (def- fnum? ((v J)) -> bool
+    (match v ((JNum _n) t) ((JFlo x) (and (f64= x x) (f64> x -1.0e308) (f64< x 1.0e308))) (_ nil)))
+  ;; True when `(x, y)` lies in every clip rectangle; missing or non-finite clip bounds fail closed.
   (def- in-clips? ((v (vec J)) (x f64) (y f64) (i i64)) -> bool
     (or (fx>= i (len v))
         (let ((r (at v i)))
-          (and (not (f64< x (ff r "left" 0.0))) (f64< x (ff r "right" 0.0)) (not (f64< y (ff r "top" 0.0))) (f64< y (ff r "bottom" 0.0))
+          (and (fnum? (fld r "left")) (fnum? (fld r "right")) (fnum? (fld r "top")) (fnum? (fld r "bottom"))
+               (not (f64< x (ff r "left" 0.0))) (f64< x (ff r "right" 0.0)) (not (f64< y (ff r "top" 0.0))) (f64< y (ff r "bottom" 0.0))
                (in-clips? v x y (fx+ i 1))))))
   ;; Convert client coordinates to backing-store and page coordinates.
   (def- dev-point ((m J)) -> J
@@ -313,17 +346,19 @@
                              (in-clips? (fv m "clips") x y 0)))))))
 
   ;; Append visible device-pixel boxes `[x, y, w, h, kind]` for document rectangles, newest first.
-  (def- overlay-go ((v (vec J)) (i i64) (m J) (kind i64) (acc (list J))) -> (list J)
+  (def- overlay-go ((v (vec J)) (i i64) (m J) (kind i64) (aidx i64) (acc (list J))) -> (list J)
     (if (fx>= i (len v)) acc
       (let* ((r (at v i)) (vw (fpos m "cssW")) (vh (fpos m "cssH")) (x (ff r "x" 0.0)) (w (ff r "w" 0.0)) (h (ff r "h" 0.0)) (sy (if (fb r "fixed") 0.0 (ff m "scrollY" 0.0))) (top (f64- (ff r "y" 0.0) sy))
-             (kx (f64/ (ff m "w" 1.0) vw)) (ky (f64/ (ff m "h" 1.0) vh)))
-        (overlay-go v (fx+ i 1) m kind
+             (kx (f64/ (ff m "w" 1.0) vw)) (ky (f64/ (ff m "h" 1.0) vh))
+             (act (or (fb r "active") (and (fx>= aidx 0) (fx= i aidx)))))
+        (overlay-go v (fx+ i 1) m kind aidx
           (if (not (and (f64> (f64+ top h) 0.0) (f64< top vh) (f64> (f64+ x w) 0.0) (f64< x vw))) acc
             (cons (JArr (vec (JNum (rnd (f64* x kx))) (JNum (rnd (f64* top ky))) (JNum (mx 2 (rnd (f64* w kx))))
-                             (JNum (mx 2 (rnd (f64* h ky)))) (JNum (if (fb r "active") 2 kind)))) acc))))))
+                             (JNum (mx 2 (rnd (f64* h ky)))) (JNum (if act 2 kind)))) acc))))))
   ;; Selection (kind 0) under find matches (1) with the active match marked (2), in paint order.
   (def- overlay ((m J)) -> J
-    (JArr (apply vec (reverse (overlay-go (fv m "matches") 0 m 1 (overlay-go (fv m "sel") 0 m 0 nil))))))
+    (let ((aidx (fid m "activeIdx" -1)))
+      (JArr (apply vec (reverse (overlay-go (fv m "matches") 0 m 1 aidx (overlay-go (fv m "sel") 0 m 0 -1 nil)))))))
 
   ;; Position the native input over its painted control.
   (def- field-box ((m J)) -> J
@@ -521,6 +556,725 @@
     (and (fx>= (len s) 8) (fx= (bytes-u32-at s 0) 1836278016) (fx= (bytes-u32-at s 4) 1)
          (let ((m (ceiling-go s 8 (len s) -1 nil no-eh))) (and (fx> m 0) (fx<= m max-pages)))))
 
+  ;; --- Pass 2 pure state machines: tabs, omnibox, find, subresources, forms, devtools, chrome ---
+
+  ;; Build a `JArr` from a reversed list of `J`.
+  (def- jlist ((xs (list J))) -> J (JArr (apply vec (reverse xs))))
+  ;; Slice up to `lim` elements from `xs[i..]`.
+  (def- vslice-go ((xs (vec J)) (i i64) (lim i64) (acc (list J))) -> (vec J)
+    (if (or (fx>= i (len xs)) (fx>= i lim)) (apply vec (reverse acc))
+      (vslice-go xs (fx+ i 1) lim (cons (at xs i) acc))))
+  ;; Vector slice `[0..min(len, lim))`.
+  (def- vslice ((xs (vec J)) (lim i64)) -> (vec J) (vslice-go xs 0 lim nil))
+  ;; Append `item` to `xs` returning a new vector.
+  (def- vpush-go ((xs (vec J)) (i i64) (item J) (out (!vec J))) -> (vec J)
+    (if (fx>= i (len xs)) (put out i item) (vpush-go xs (fx+ i 1) item (put out i (at xs i)))))
+  (def- vpush ((xs (vec J)) (item J)) -> (vec J) (vpush-go xs 0 item (vec-make (fx+ (len xs) 1) (JNull))))
+  ;; Drop element at index `skip` from `xs`.
+  (def- vdrop-go ((xs (vec J)) (i i64) (skip i64) (acc (list J))) -> (vec J)
+    (if (fx>= i (len xs)) (apply vec (reverse acc))
+      (vdrop-go xs (fx+ i 1) skip (if (fx= i skip) acc (cons (at xs i) acc)))))
+  ;; Replace element at index `idx` in `xs`.
+  (def- vset-go ((xs (vec J)) (i i64) (idx i64) (v J) (out (!vec J))) -> (vec J)
+    (if (fx>= i (len xs)) out (vset-go xs (fx+ i 1) idx v (put out i (if (fx= i idx) v (at xs i))))))
+  ;; Concatenate two `vec J` arrays.
+  (def- vcat-go ((a (vec J)) (b (vec J)) (i i64) (na i64) (n i64) (out (!vec J))) -> (vec J)
+    (if (fx>= i n) out (vcat-go a b (fx+ i 1) na n (put out i (if (fx< i na) (at a i) (at b (fx- i na)))))))
+  (def- vcat ((a (vec J)) (b (vec J))) -> (vec J)
+    (let ((na (len a)) (nb (len b))) (vcat-go a b 0 na (fx+ na nb) (vec-make (fx+ na nb) (JNull)))))
+  ;; Compute scroll target when `(y, h)` falls outside `[scrollY + 8, scrollY + cssH - 8]`, or null.
+  (def- scroll-match ((y i64) (h i64) (sy i64) (ch i64)) -> J
+    (if (or (fx< y (fx+ sy 8)) (fx> (fx+ y h) (fx- (fx+ sy ch) 8)))
+      (JNum (fx- y (lim/lim-fxd ch 3))) (JNull)))
+  ;; Bound display copies stored in ST so 12 tabs x 64 history entries stay < 2 MiB even under worst-case 6x JSON escaping.
+  (def- cap-title ((s str)) -> str (c/sh-utf8-cap s 128))
+  (def- cap-url ((s str)) -> str (c/sh-utf8-cap s 256))
+  (def- cap-hist-url ((s str)) -> str (c/sh-utf8-cap s 128))
+  (def- cap-hist-title ((s str)) -> str (c/sh-utf8-cap s 64))
+  (def- doc-title ((title str)) -> str
+    (let ((s (safe (cap-title title)))) (if (fx> (len s) 0) (cat s " - AlienBrowser") "AlienBrowser")))
+  ;; Compute bounded tab display label from `(url, title)`.
+  (def- tab-label ((url str) (title str)) -> str
+    (let ((t0 (or-str (cap-title title) (c/sh-strip-http-prefix (cap-url url))))) (cap-title (or-str t0 "New Tab"))))
+  ;; Normalize one history entry with compact display URL and title (full URL lives on JS doc objects).
+  (def- cap-hist-entry ((e J)) -> J
+    (let ((u (cap-hist-url (fs e "url"))))
+      (JObj (map "doc" (JNum (fi e "doc")) "url" (JStr u) "title" (JStr (cap-hist-title (tab-label u (fs e "title"))))
+                 "scrollY" (JNum (fi e "scrollY")) "stateN" (JNum (fi e "stateN"))))))
+  ;; Append `v` to a history stack capped at 64 entries (dropping oldest entry when full).
+  (def- vpush-cap-go ((xs (vec J)) (off i64) (i i64) (k i64) (v J) (out (!vec J))) -> (vec J)
+    (if (fx>= i k) (put out k v) (vpush-cap-go xs off (fx+ i 1) k v (put out i (at xs (fx+ off i))))))
+  (def- vpush-cap ((xs (vec J)) (v J) (lim i64)) -> (vec J)
+    (let* ((n (len xs)) (keep (mn n (fx- lim 1))) (off (fx- n keep)))
+      (vpush-cap-go xs off 0 keep v (vec-make (fx+ keep 1) (JNull)))))
+
+  ;; --- Tab manager & history state machine (`tabOp`) ---
+
+  ;; Build one tab record with bounded URL, title, and history stacks (<= 64 entries each).
+  (def- mk-tab ((id i64) (url str) (title str) (doc i64) (sy i64) (sn i64) (st bool) (back (vec J)) (fwd (vec J))) -> J
+    (let ((u (cap-url url)) (t0 (cap-title title)))
+      (JObj (map "id" (JNum id) "url" (JStr u) "title" (JStr t0) "doc" (JNum doc)
+                 "scrollY" (JNum sy) "stateN" (JNum sn) "streaming" (JFlag st) "back" (JArr back) "fwd" (JArr fwd)))))
+  ;; Find tab index by numeric `id`, or -1.
+  (def- find-tab-idx ((ts (vec J)) (id i64) (i i64)) -> i64
+    (cond ((fx>= i (len ts)) -1) ((fx= (fi (at ts i) "id") id) i) (t (find-tab-idx ts id (fx+ i 1)))))
+  ;; Merge live `cur` snapshot fields into a tab record if `cur` carries a live document.
+  (def- save-cur-tab ((tab J) (cur J)) -> J
+    (let ((doc (fi-strict cur "doc" 0)))
+      (if (fx<= doc 0) tab
+        (let ((url (cap-url (or-str (fs cur "url") (fs tab "url")))))
+          (mk-tab (fi tab "id") url (tab-label url (fs cur "title")) doc
+                  (fi cur "scrollY") (fi cur "stateN") (fb cur "streaming") (fv tab "back") (fv tab "fwd"))))))
+  ;; Collect positive doc ids from a history stack vector into `seen`.
+  (def- stack-docs ((stk (vec J)) (i i64) (seen (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i (len stk)) seen
+      (let ((d (fi (at stk i) "doc")))
+        (stack-docs stk (fx+ i 1) (if (fx> d 0) (put seen d t) seen)))))
+  ;; Collect all live doc ids referenced by all tabs and their back/fwd stacks.
+  (def- live-docs ((ts (vec J)) (i i64) (seen (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i (len ts)) seen
+      (let* ((tb (at ts i)) (d (fi tb "doc")) (s0 (if (fx> d 0) (put seen d t) seen))
+             (s1 (stack-docs (fv tb "back") 0 s0)))
+        (live-docs ts (fx+ i 1) (stack-docs (fv tb "fwd") 0 s1)))))
+  ;; Compute doc ids from `old-seen` absent from `new-seen` so JS can free unreferenced docs.
+  (def- dropped-docs-go ((ks (list i64)) (keep (map i64 bool)) (acc (list J))) -> J
+    (if (null ks) (jlist acc)
+      (let ((k (car ks))) (dropped-docs-go (cdr ks) keep (if (has keep k) acc (cons (JNum k) acc))))))
+  (def- dropped-docs ((old-ts (vec J)) (new-ts (vec J))) -> J
+    (let ((o (live-docs old-ts 0 (map))) (n (live-docs new-ts 0 (map))))
+      (dropped-docs-go (map-keys o) n nil)))
+  ;; Build structural tab strip + nav button UI ops for `(ts, active, max)` (rebuilds `#tabs` children).
+  (def- tab-ops ((ts (vec J)) (active i64) (max-t i64)) -> J
+    (let* ((ai (find-tab-idx ts active 0))
+           (atb (if (fx>= ai 0) (at ts ai) (JNull)))
+           (rows (vmap ts (lambda ((tb J) (_i i64))
+                            (let ((u (or-str (fs tb "url") "New Tab")))
+                              (tab-node (vec (JNum (fi tb "id")) (JStr u) (JStr (or-str (fs tb "title") "New Tab"))) active))))))
+      (JArr (vec (upd "tabs" "kids" (JArr rows))
+                 (upd "btn-newtab" "disabled" (JFlag (fx>= (len ts) max-t)))
+                 (upd "btn-back" "disabled" (JFlag (fx= (len (fv atb "back")) 0)))
+                 (upd "btn-fwd" "disabled" (JFlag (fx= (len (fv atb "fwd")) 0)))))))
+  ;; Build in-place active-tab label + nav button UI ops (NEVER rebuilds `#tabs` DOM children).
+  (def- tab-patch-ops ((ts (vec J)) (active i64) (max-t i64) (u str) (lbl str)) -> J
+    (let* ((ai (find-tab-idx ts active 0))
+           (atb (if (fx>= ai 0) (at ts ai) (JNull)))
+           (su (safe (or-str u "New Tab")))
+           (st (safe (or-str lbl "New Tab"))))
+      (JArr (vec (upd "tabs" "patch" (JArr (vec (JNum active) (JStr su) (JStr st))))
+                 (upd "btn-newtab" "disabled" (JFlag (fx>= (len ts) max-t)))
+                 (upd "btn-back" "disabled" (JFlag (fx= (len (fv atb "back")) 0)))
+                 (upd "btn-fwd" "disabled" (JFlag (fx= (len (fv atb "fwd")) 0)))))))
+  ;; Build target restoration / navigation payload for entering tab `tb`.
+  ;; Committed non-streaming tabs restore by doc ID; streaming tabs emit `navTabId` so host resolves the full URL;
+  ;; tabs left before their first byte (`doc <= 0`) reopen `aml://home`.
+  (def- enter-tab-reply ((st J) (ops J) (tb J) (leave bool) (closed-act bool) (drops J)) -> J
+    (let* ((doc (fi tb "doc")) (can-res (and (fx> doc 0) (not (fb tb "streaming"))))
+           (base (map "ok" (JFlag t) "leave" (JFlag leave) "closedActive" (JFlag closed-act)
+                      "state" st "ops" ops "dropDocs" drops)))
+      (JObj (cond
+              (can-res
+               (put base "restore" (JObj (map "doc" (JNum doc) "scrollY" (JNum (fi tb "scrollY")) "stateN" (JNum (fi tb "stateN"))))))
+              ((fx> doc 0)
+               (put (put (put base "navUrl" (JStr (or-str (fs tb "url") "aml://home"))) "navTabId" (JNum (fi tb "id"))) "navDoc" (JNum doc)))
+              (t (put base "navUrl" (JStr "aml://home")))))))
+  ;; Build tab-state JSON object.
+  (def- mk-tab-state ((seq i64) (active i64) (max-t i64) (ts (vec J))) -> J
+    (JObj (map "seq" (JNum seq) "active" (JNum active) "max" (JNum max-t) "tabs" (JArr ts))))
+  ;; Step active tab backward (`back?=t`) or forward (`back?=nil`) in history.
+  (def- tab-step-hist ((ts (vec J)) (ai i64) (seq i64) (active i64) (max-t i64) (cur J) (back? bool)) -> J
+    (let* ((tb (at ts ai)) (from (fv tb (if back? "back" "fwd"))) (to (fv tb (if back? "fwd" "back"))) (nf (len from)))
+      (if (fx= nf 0) (JObj (map "ok" (JFlag nil)))
+        (let* ((e (at from (fx- nf 1))) (from1 (vslice from (fx- nf 1)))
+               (to1 (if (fx> (fi-strict cur "doc" 0) 0) (vpush-cap to (cap-hist-entry cur) 64) to))
+               (eu (cap-url (fs e "url"))) (et (tab-label eu (fs e "title")))
+               (tb1 (mk-tab active eu et (fi e "doc") (fi e "scrollY") (fi e "stateN") nil
+                            (if back? from1 to1) (if back? to1 from1)))
+               (ts1 (vset-go ts 0 ai tb1 (vec-make (len ts) (JNull))))
+               (st1 (mk-tab-state seq active max-t ts1)))
+          (JObj (map "ok" (JFlag t) "state" st1 "ops" (tab-patch-ops ts1 active max-t eu et) "dropDocs" (dropped-docs ts ts1)
+                     "restore" (JObj (map "doc" (JNum (fi e "doc")) "scrollY" (JNum (fi e "scrollY")) "stateN" (JNum (fi e "stateN"))))))))))
+  ;; Commit or replace current document on active tab (validates doc ID strictly and patches `#tabs` in place).
+  (def- tab-commit ((ts (vec J)) (ai i64) (seq i64) (active i64) (max-t i64) (m J) (is-rep bool)) -> J
+    (let ((doc (fi-strict m "doc" -1)))
+      (if (fx< doc 0) (JObj (map "ok" (JFlag nil)))
+        (let* ((tb (at ts ai)) (cur (fld m "cur")) (push (and (not is-rep) (fb m "push") (fx> (fi-strict cur "doc" 0) 0)))
+               (back1 (if push (vpush-cap (fv tb "back") (cap-hist-entry cur) 64) (fv tb "back")))
+               (fwd1 (if push (vec) (fv tb "fwd")))
+               (url (cap-url (fs m "url"))) (raw-t (fs m "title"))
+               (prev-t (fs tb "title"))
+               (title (if (and is-rep (eqs raw-t "") (not (eqs prev-t "")) (not (eqs prev-t "New Tab"))) prev-t (tab-label url raw-t)))
+               (tb1 (mk-tab active url title doc (if is-rep (fi tb "scrollY") (fi m "scrollY"))
+                            (if is-rep (fi tb "stateN") (fi m "stateN")) (fb m "streaming") back1 fwd1))
+               (ts1 (vset-go ts 0 ai tb1 (vec-make (len ts) (JNull))))
+               (st1 (mk-tab-state seq active max-t ts1)))
+          (JObj (map "ok" (JFlag t) "state" st1 "ops" (tab-patch-ops ts1 active max-t url title) "dropDocs" (dropped-docs ts ts1)))))))
+  ;; Dispatch all tab & history state transitions (`init`, `new`, `switch`, `close`, `commit`, `replace`, `back`, `fwd`, `label`).
+  (def- tab-op ((m J)) -> J
+    (let* ((act (fs m "act")) (st (fld m "state")) (seq (fi st "seq")) (active (fi st "active"))
+           (max-t (c/clampi (fid st "max" (fid m "max" 12)) 1 64)) (ts (fv st "tabs"))
+           (ai (find-tab-idx ts active 0)) (cur (fld m "cur")) (none (JObj (map "ok" (JFlag nil)))))
+      (cond
+        ((eqs act "init")
+         (let* ((u-full (or-str (fs m "url") "aml://home")) (t0 (mk-tab 1 (cap-url u-full) "New Tab" 0 0 0 nil (vec) (vec)))
+                (ts0 (vec t0)) (st0 (mk-tab-state 1 1 max-t ts0)))
+           (JObj (map "ok" (JFlag t) "state" st0 "ops" (tab-ops ts0 1 max-t) "navUrl" (JStr u-full)))))
+        ((eqs act "new")
+         (if (fx>= (len ts) max-t) none
+           (let* ((ts0 (if (fx>= ai 0) (vset-go ts 0 ai (save-cur-tab (at ts ai) cur) (vec-make (len ts) (JNull))) ts))
+                  (nid (fx+ seq 1)) (u-full (or-str (fs m "url") "aml://home"))
+                  (nt (mk-tab nid (cap-url u-full) "New Tab" 0 0 0 nil (vec) (vec))) (ts1 (vpush ts0 nt))
+                  (st1 (mk-tab-state nid nid max-t ts1)))
+             (JObj (map "ok" (JFlag t) "leave" (JFlag t) "state" st1 "ops" (tab-ops ts1 nid max-t)
+                        "dropDocs" (dropped-docs ts ts1) "navUrl" (JStr u-full))))))
+        ((eqs act "switch")
+         (let* ((tid (fi-strict m "id" -1)) (ti (if (fx> tid 0) (find-tab-idx ts tid 0) -1)))
+           (if (or (fx< ti 0) (fx= tid active)) none
+             (let* ((ts0 (if (fx>= ai 0) (vset-go ts 0 ai (save-cur-tab (at ts ai) cur) (vec-make (len ts) (JNull))) ts))
+                    (st1 (mk-tab-state seq tid max-t ts0)))
+               (enter-tab-reply st1 (tab-ops ts0 tid max-t) (at ts0 ti) t nil (dropped-docs ts ts0))))))
+        ((eqs act "close")
+         (let* ((tid (fi-strict m "id" -1)) (ti (if (fx> tid 0) (find-tab-idx ts tid 0) -1)))
+           (if (fx< ti 0) none
+             (let ((rem (vdrop-go ts 0 ti nil)))
+               (cond
+                 ((not (fx= tid active))
+                  (let ((st1 (mk-tab-state seq active max-t rem)))
+                    (JObj (map "ok" (JFlag t) "leave" (JFlag nil) "closedActive" (JFlag nil)
+                               "state" st1 "ops" (tab-ops rem active max-t) "dropDocs" (dropped-docs ts rem)))))
+                 ((fx= (len rem) 0)
+                  (let* ((nid (fx+ seq 1)) (nt (mk-tab nid "aml://home" "New Tab" 0 0 0 nil (vec) (vec)))
+                         (ts1 (vec nt)) (st1 (mk-tab-state nid nid max-t ts1)))
+                    (JObj (map "ok" (JFlag t) "leave" (JFlag t) "closedActive" (JFlag t) "state" st1
+                               "ops" (tab-ops ts1 nid max-t) "navUrl" (JStr "aml://home") "dropDocs" (dropped-docs ts ts1)))))
+                 (t
+                  (let* ((ni (mn ti (fx- (len rem) 1))) (nt (at rem ni)) (nid (fi nt "id"))
+                         (st1 (mk-tab-state seq nid max-t rem)))
+                    (enter-tab-reply st1 (tab-ops rem nid max-t) nt t t (dropped-docs ts rem)))))))))
+        ((fx< ai 0) none)
+        ((eqs act "commit") (tab-commit ts ai seq active max-t m nil))
+        ((eqs act "replace") (tab-commit ts ai seq active max-t m t))
+        ((eqs act "back") (tab-step-hist ts ai seq active max-t cur t))
+        ((eqs act "fwd") (tab-step-hist ts ai seq active max-t cur nil))
+        ((eqs act "label")
+         (let* ((tb (at ts ai)) (url (cap-url (or-str (fs m "url") (fs tb "url")))) (raw-t (cap-title (fs m "title")))
+                (lbl (tab-label url raw-t))
+                (same (and (eqs url (fs tb "url")) (eqs lbl (fs tb "title")))))
+           (if same
+             (JObj (map "ok" (JFlag t) "changed" (JFlag nil) "state" st "ops" (JArr (vec)) "docTitle" (JStr (doc-title raw-t))))
+             (let* ((tb1 (mk-tab active url lbl (fi tb "doc") (fi tb "scrollY") (fi tb "stateN") (fb tb "streaming") (fv tb "back") (fv tb "fwd")))
+                    (ts1 (vset-go ts 0 ai tb1 (vec-make (len ts) (JNull))))
+                    (st1 (mk-tab-state seq active max-t ts1)))
+               (JObj (map "ok" (JFlag t) "changed" (JFlag t) "state" st1 "ops" (tab-patch-ops ts1 active max-t url lbl) "docTitle" (JStr (doc-title raw-t))))))))
+        (t none))))
+
+  ;; --- Omnibox state machine (`omniOp`) ---
+
+  ;; Build omnibox state object and corresponding DOM ops.
+  (def- omni-reply ((hits (vec J)) (idx i64) (q str) (extra (map str J))) -> J
+    (let* ((st (JObj (map "hits" (JArr hits) "idx" (JNum idx) "query" (JStr q))))
+           (m0 (put (put extra "state" st) "ops" (omni-view st))))
+      (JObj m0)))
+  ;; Handle omnibox actions (`close`, `results`, `key`, `submit`, `pick`).
+  (def- omni-op ((m J)) -> J
+    (let* ((act (fs m "act")) (st (fld m "state")) (hits (fv st "hits")) (n (len hits))
+           (idx (fid st "idx" -1)) (q (fs st "query")) (empty (vec)))
+      (cond
+        ((eqs act "close") (omni-reply empty -1 "" (map)))
+        ((eqs act "results") (omni-reply (vslice (fv m "hits") 8) -1 (fs m "query") (map)))
+        ((eqs act "key")
+         (let ((k (fs m "key")))
+           (cond
+             ((and (fx> n 0) (or (eqs k "ArrowDown") (eqs k "ArrowUp")))
+              (let ((ni (cond ((and (fx< idx 0) (eqs k "ArrowDown")) 0)
+                              ((and (fx< idx 0) (eqs k "ArrowUp")) (fx- n 1))
+                              ((eqs k "ArrowDown") (fxmod (fx+ idx 1) n))
+                              (t (fxmod (fx+ idx (fx- n 1)) n)))))
+                (omni-reply hits ni q (map "prevent" (JFlag t)))))
+             ((and (fx> n 0) (eqs k "Escape")) (omni-reply empty -1 "" (map "prevent" (JFlag t))))
+             ((and (fx= n 0) (eqs k "Escape") (fb m "hasDoc"))
+              (JObj (map "state" st "restoreUrl" (JStr (fs m "docUrl")) "blur" (JFlag t))))
+             (t (JObj (map "state" st))))))
+        ((eqs act "submit")
+         (let* ((raw (fs m "input")) (tr (c/sh-es-trim raw)))
+           (cond
+             ((and (eqs tr "") (fb m "hasDoc"))
+              (omni-reply empty -1 "" (map "restoreUrl" (JStr (safe (fs m "docUrl"))) "blur" (JFlag t))))
+             ((eqs tr "") (omni-reply empty -1 "" (map)))
+             (t
+              (let ((go (if (and (eqs q tr) (fx>= idx 0) (fx< idx n)) (fs (at hits idx) "url") raw)))
+                (omni-reply empty -1 "" (map "goUrl" (JStr go))))))))
+        ((eqs act "pick")
+         (let ((pi (fi-strict m "index" -1)))
+           (if (and (fx>= pi 0) (fx< pi n))
+             (omni-reply empty -1 "" (map "goUrl" (JStr (fs (at hits pi) "url"))))
+             (JObj (map "state" st)))))
+        (t (JObj (map "state" st))))))
+
+  ;; --- Find-in-page state machine (`findOp`) ---
+
+  ;; Handle find bar lifecycle, navigation, staleness, and keydown routing (`open`, `close`, `hud`, `key`).
+  (def- find-op ((m J)) -> J
+    (let ((act (fs m "act")))
+      (cond
+        ((eqs act "open")
+         (JObj (map "open" (JFlag t) "ops" (JArr (vec (upd "findbar" "hidden" (JFlag nil)) (upd "btn-find" "@aria-pressed" (JStr "true")))))))
+        ((eqs act "close")
+         (JObj (map "open" (JFlag nil) "ops"
+                    (JArr (vec (upd "findbar" "hidden" (JFlag t)) (upd "btn-find" "@aria-pressed" (JStr "false"))
+                               (upd "find-count" "textContent" (JStr "0 / 0")) (upd "findbar" ".nomatch" (JFlag nil)))))))
+        ((eqs act "hud")
+         (if (fb m "stale")
+           (JObj (map "rerun" (JFlag t)))
+           (let* ((ms (fv m "matches")) (hud (find-hud (JObj (map "idx" (JNum (fi m "idx")) "delta" (JNum (fi m "delta"))
+                                                                  "n" (JNum (len ms)) "q" (JStr (fs m "q"))
+                                                                  "more" (JFlag (fb m "more")) "aml" (JNum (fid m "aml" -1))))))
+                  (ni (fi hud "idx"))
+                  (sc (if (and (fb m "doScroll") (fx>= ni 0) (fx< ni (len ms)))
+                        (let ((hit (at ms ni)))
+                          (if (fb hit "fixed") (JNull) (scroll-match (fi hit "y") (fi hit "h") (fi m "scrollY") (fi m "cssH"))))
+                        (JNull))))
+             (JObj (map "rerun" (JFlag nil) "idx" (JNum ni) "ops" (fld hud "ops") "scrollTo" sc)))))
+        ((eqs act "key")
+         (let ((k (fs m "key")))
+           (cond
+             ((eqs k "Escape") (JStr "close"))
+             ((eqs k "Enter")
+              (cond ((not (eqs (fs m "q") (c/sh-es-trim (fs m "input")))) (JStr "run"))
+                    ((fb m "shift") (JStr "prev"))
+                    (t (JStr "next"))))
+             (t (JNull)))))
+        (t (JNull)))))
+
+  ;; --- Subresource planner, progress & image budget/scaling (`subOp`) ---
+
+  ;; Format subresource progress string ("X/Y css" / "A/B imgs").
+  (def- sub-prog-str ((co i64) (ct i64) (io i64) (it i64)) -> str
+    (let ((a (if (fx> ct 0) (cat (str co) "/" (str ct) " css") ""))
+          (b (if (fx> it 0) (cat (str io) "/" (str it) " imgs") ""))
+          (dot (cat " " (bytes-byte 194) (bytes-byte 183) " ")))
+      (cond ((and (fx> (len a) 0) (fx> (len b) 0)) (cat a dot b))
+            ((fx> (len a) 0) a) (t b))))
+  ;; Keep at most `lim` non-empty string entries from `xs`, ignoring non-string rows.
+  (def- only-strs-go ((xs (vec J)) (i i64) (lim i64) (cnt i64) (acc (list J))) -> (vec J)
+    (if (or (fx>= i (len xs)) (fx>= cnt lim)) (items (jlist acc))
+      (match (at xs i)
+        ((JStr s) (if (fx> (len s) 0) (only-strs-go xs (fx+ i 1) lim (fx+ cnt 1) (cons (JStr s) acc))
+                    (only-strs-go xs (fx+ i 1) lim cnt acc)))
+        (_ (only-strs-go xs (fx+ i 1) lim cnt acc)))))
+  ;; Subresource admission/slicing (`plan`), progress formatting (`progress`), and pixel budget/scale (`scale`).
+  (def- sub-op ((m J)) -> J
+    (let ((act (fs m "act")))
+      (cond
+        ((eqs act "progress")
+         (JStr (sub-prog-str (fi m "cssOk") (fi m "cssTotal") (fi m "imgOk") (fi m "imgTotal"))))
+        ((eqs act "scale")
+         (let* ((tot (mx 1 (fi m "imgTotal"))) (max-px (c/clampi (lim/lim-fxd 4194304 tot) 16384 1048576))
+                (bw (ff m "bw" 0.0)) (bh (ff m "bh" 0.0)))
+           (if (or (not (f64> bw 0.0)) (not (f64> bh 0.0)))
+             (JObj (map "maxPx" (JNum max-px) "w" (JNum 0) "h" (JNum 0)))
+             (let* ((ms (if (f64> bw bh) bw bh))
+                    (k1 (f64/ 1024.0 ms))
+                    (k2 (f64sqrt (f64/ (f64 max-px) (let ((p (f64* bw bh))) (if (f64> p 1.0) p 1.0)))))
+                    (k0 (if (f64< k1 1.0) k1 1.0)) (k (if (f64< k2 k0) k2 k0)))
+               (JObj (map "maxPx" (JNum max-px) "w" (JNum (mx 1 (rnd (f64* bw k)))) "h" (JNum (mx 1 (rnd (f64* bh k))))))))))
+        ((eqs act "plan")
+         (let ((kind (fs m "kind")) (via (fs m "via")) (url (fs m "url")))
+           (if (or (not (eqs kind "html")) (fb m "streaming") (eqs via "error") (eqs via "blocked"))
+             (JObj (map "active" (JFlag nil)))
+             (let* ((http? (or (c/sh-starts-ci? url "https:" 0) (c/sh-starts-ci? url "http:" 0)))
+                    (css (if http? (only-strs-go (fv m "stylesheets") 0 6 0 nil) (vec)))
+                    (imgs (if http? (only-strs-go (fv m "images") 0 16 0 nil) (vec)))
+                    (aud (if http? (only-strs-go (fv m "audios") 0 1 0 nil) (vec)))
+                    (inl (fb m "hasInline"))
+                    (ct (len css)) (it (fx+ (len imgs) (if inl 1 0))))
+               (if (and (fx= ct 0) (fx= it 0) (fx= (len aud) 0))
+                 (JObj (map "active" (JFlag nil)))
+                 (JObj (map "active" (JFlag t) "css" (JArr css) "imgs" (JArr imgs) "audios" (JArr aud)
+                            "hasInline" (JFlag inl) "cssTotal" (JNum ct) "imgTotal" (JNum it)
+                            "pill" (JStr (sub-prog-str 0 ct 0 it)))))))))
+        (t (JNull)))))
+
+  ;; --- Form field, focus ring & page-key routing (`formOp`) ---
+
+  ;; Count Unicode scalar values in UTF-8 string `s` (to check `ev.key.length === 1` without splitting non-ASCII).
+  (def- utf8-len-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((b (byte s i)))
+        (utf8-len-go s (fx+ i 1) n (if (fx= (fxand b 192) 128) acc (fx+ acc 1))))))
+  ;; Handle form overlay open (`open`), overlay keydown (`fieldKey`), focus ring step (`focusStep`), and viewport key routing (`pageKeyRoute`).
+  (def- form-op ((m J)) -> J
+    (let ((act (fs m "act")))
+      (cond
+        ((eqs act "open")
+         (let* ((kind (fs m "kind")) (info (fld m "info")) (area (eqs kind "textarea")) (pwd (eqs kind "password"))
+                (el (if area "field-area" "field-input"))
+                (base (vec (upd "field-input" "hidden" (JFlag area)) (upd "field-area" "hidden" (JFlag (not area)))
+                           (upd "field-input" "type" (JStr (if pwd "password" "text")))
+                           (upd el "value" (JStr (if pwd "" (fs info "value"))))
+                           (upd el "placeholder" (JStr (fs info "placeholder")))
+                           (upd "field-pill" "hidden" (JFlag nil))))
+                (box (items (field-box m))))
+           (JObj (map "area" (JFlag area) "pwd" (JFlag pwd) "ops" (JArr (vcat base box))))))
+        ((eqs act "fieldKey")
+         (let ((k (fs m "key")) (mod (fb m "mod")) (alt (fb m "alt")) (kind (fs m "kind")))
+           (cond ((and (eqs k "Tab") (not mod) (not alt)) (JStr (if (fb m "shift") "tabPrev" "tabNext")))
+                 ((and (eqs k "Enter") (or (not (eqs kind "textarea")) mod)) (JStr "submit"))
+                 ((eqs k "Escape") (JStr "escape"))
+                 (t (JNull)))))
+        ((eqs act "focusStep")
+         (let* ((r (fld m "reply"))
+                (prev (fi m "prevIdx"))
+                (dir (fi m "dir"))
+                (ctl (fs r "ctl"))
+                (ni (fi-strict r "index" -1))
+                (tot (fi-strict r "count" -1)))
+           (cond
+             ((or (not (fb r "ok")) (not (eqs (fs r "action") "focus")) (eqs ctl "")
+                  (fx< ni 0) (fx< tot 0) (and (fx> tot 0) (fx>= ni tot)))
+              (JObj (map "ok" (JFlag nil) "reset" (JFlag nil))))
+             ((and (fx> tot 0) (fx>= prev 0) (if (fx> dir 0) (fx<= ni prev) (fx>= ni prev)))
+              (JObj (map "ok" (JFlag nil) "reset" (JFlag t))))
+             (t
+              (let* ((sc (scroll-match (fi r "y") (mx 24 (fi r "h")) (fi m "scrollY") (fi m "cssH")))
+                     (ca (control-act (JObj (map "kind" (JStr (fs r "kind")) "info" r))))
+                     (open? (eqs (fs ca "act") "open"))
+                     (lbl (safe (or-str (fs r "name") (or-str ctl (fs r "kind"))))))
+                (JObj (map "ok" (JFlag t) "mode" (JStr (if open? "open" "nonText")) "nextIdx" (JNum ni) "scrollTo" sc
+                           "pill" (JStr (if open? "" (cat "Focus: " lbl " (" (str (fx+ ni 1)) "/" (str tot) ") - Enter/Space to activate"))))))))))
+        ((eqs act "pageKeyRoute")
+         (let ((k (fs m "key")) (mod (fb m "mod")) (alt (fb m "alt")))
+           (cond
+             ((and (not mod) (not alt) (fb m "focusedNonText") (or (eqs k "Enter") (eqs k " ")))
+              (JObj (map "act" (JStr "activate"))))
+             ((and (not mod) (not alt) (eqs k "Tab"))
+              (JObj (map "act" (JStr "tab") "dir" (JNum (if (fb m "shift") -1 1)))))
+             ((and (not mod) (not alt) (fb m "hasV13Focus") (or (eqs k "Enter") (eqs k "Backspace") (fx= (utf8-len-go k 0 (len k) 0) 1)))
+              (JObj (map "act" (JStr "v13Key"))))
+             (t
+              (let ((to (page-key m)))
+                (match to
+                  ((JArr xs) (JObj (map "act" (JStr "scroll") "y" (at xs 0) "prevent" (at xs 1))))
+                  (_ (JObj (map "act" (JStr "none"))))))))))
+        (t (JNull)))))
+
+  ;; --- DevTools panel UI ops & JSON payload (`devtoolsView`) ---
+
+  ;; Build DevTools Shield chips, cards, tier pill, console, and structured JSON summary.
+  (def- devtools-view ((m J)) -> J
+    (let* ((rep (fld m "rep")) (kind (fs m "kind")) (html-pdf (or (eqs kind "html") (eqs kind "pdf")))
+           (chips (vmap (fv rep "chips") (lambda ((v J) (_i i64)) (leaf "span" "dt-chip" (safe (match v ((JStr s) s) (_ ""))) nil))))
+           (cards (vmap (fv rep "cards") (lambda ((v J) (_i i64))
+                                          (let* ((p (items v)) (k (safe (sat p 0))) (val (safe (sat p 1))))
+                                            (node "div" "dt-card" nil (vec (leaf "b" "" val (list "title" val)) (leaf "span" "" k nil)))))))
+           (ops (JArr (vec (upd "dt-shield" "kids" (JArr chips))
+                           (upd "dt-cards" "kids" (JArr cards))
+                           (upd "dt-console" "textContent" (JStr (fs rep "console_text")))
+                           (upd "tier-pill" "textContent" (JStr (fs rep "tier_text")))
+                           (upd "tier-pill" "className" (JStr (if (fb rep "tier_ok") "pill ok" "pill err"))))))
+           (vp (JObj (map "css" (JStr (cat (str (fi m "cssW")) "x" (str (fi m "cssH"))))
+                          "physical" (JStr (cat (str (fi m "physW")) "x" (str (fi m "physH"))))
+                          "dpr" (JFlo (f64/ (f64 (fi m "dprQ4")) 16.0)))))
+           (meta (fld m "meta")) (dt (fld meta "devtools")) (os (fld m "os")) (fh (fld rep "frames_host"))
+           (url (fs m "url")) (via0 (fs m "via"))
+           (via (or-str via0 (cond ((or (c/sh-starts-ci? url "aml:" 0) (c/sh-starts-ci? url "about:" 0)) "built-in")
+                                   ((fb m "live") "live-edit") (t "-"))))
+           (sub (JObj (map "stylesheets" (fld meta "cssCount") "images_decoded" (fld meta "imgsLoaded")
+                           "images_laid_out" (fld meta "imgCount") "form_controls" (fld meta "controlCount")
+                           "form_values" (fld m "formVals"))))
+           (safe-j (lambda ((v J)) (match v ((JStr s) (JStr (safe s))) (_ v))))
+           (js0 (if html-pdf
+                  (let* ((fm (ff m "fetchMs" 0.0))
+                         (tail (list (cons "url_audit" (fld m "urlAudit"))
+                                     (cons "security" (match (fld dt "security") ((JObj _o) (fld dt "security")) (_ (JObj (map)))))
+                                     (cons "alienos" os) (cons "fonts_loaded" (fld meta "fonts_loaded"))
+                                     (cons "viewport" vp) (cons "frames_host" fh)
+                                     (cons "source_bytes" (fld dt "source_bytes"))
+                                     (cons "ignored_tags" (fld meta "ignored_tags")) (cons "subresources" sub)))
+                         (tail1 (if (f64> fm 0.0) (cons (cons "fetch_ms" (JFlo (f64/ (f64 (rnd (f64* fm 10.0))) 10.0))) tail) tail)))
+                    (JOrd (cons (cons "url" (funcall safe-j (fld meta "url")))
+                            (cons (cons "title" (funcall safe-j (fld meta "title")))
+                              (cons (cons "kind" (JStr kind)) (cons (cons "fetched_via" (JStr via)) tail1))))))
+                  (let ((aml (fld m "aml")))
+                    (JOrd (list (cons "url" (JStr (safe url)))
+                                (cons "audit" (JObj (map "ok" (fld aml "ok") "no_auto_fetch" (fld aml "no_auto_fetch")
+                                                          "cap_mask" (fld aml "cap_mask") "error" (fld aml "error"))))
+                                (cons "alienos" os) (cons "fonts_loaded" (JNum (fi m "fontsLoaded")))
+                                (cons "viewport" vp) (cons "frames_host" fh)))))))
+      (JObj (map "ops" ops "json" js0))))
+
+  ;; --- Unified chrome, library, streaming & navigation decisions (`chrome`) ---
+
+  ;; Approximate log2(x) for x >= 1.0 (accurate to < 0.001) using binary reduction + 2-term atanh series.
+  (def- log2-pos ((x f64) (acc f64)) -> f64
+    (if (f64< x 2.0)
+      (let* ((t0 (f64/ (f64- x 1.0) (f64+ x 1.0))) (t2 (f64* t0 t0)))
+        (f64+ acc (f64* 2.88539008 (f64* t0 (f64+ 1.0 (f64/ t2 3.0))))))
+      (log2-pos (f64* x 0.5) (f64+ acc 1.0))))
+  ;; Check if any `[url, title]` pair in `xs[i..]` has a non-builtin URL.
+  (def- any-ext-pair? ((xs (vec J)) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil)
+          ((not (c/sh-is-builtin-url? (sat (items (at xs i)) 0))) t)
+          (t (any-ext-pair? xs (fx+ i 1)))))
+  ;; Check if `url` is present in bookmarks array `xs[i..]`.
+  (def- has-bm-url? ((xs (vec J)) (url str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil)
+          ((eqs (sat (items (at xs i)) 0) url) t)
+          (t (has-bm-url? xs url (fx+ i 1)))))
+  ;; Emit drawer toggle ops for all 3 side drawers (`markup`, `devtools`, `library`).
+  (def- drawer-toggle ((m J)) -> J
+    (let* ((st (fld m "states"))
+           (tgt (fs m "target"))
+           (narrow (fb m "narrow"))
+           (m0 (fb st "markup"))
+           (d0 (fb st "devtools"))
+           (l0 (fb st "library"))
+           (open? (not (cond ((eqs tgt "markup") m0) ((eqs tgt "devtools") d0) (t l0))))
+           (nxt
+             (lambda ((nm str) (cur bool))
+               (cond
+                 ((eqs tgt nm) open?)
+                 ((and open? narrow) nil)
+                 (t cur))))
+           (m1 (funcall nxt "markup" m0))
+           (d1 (funcall nxt "devtools" d0))
+           (l1 (funcall nxt "library" l0)))
+      (JObj (map "opened" (JFlag open?)
+                 "states" (JObj (map "markup" (JFlag m1) "devtools" (JFlag d1) "library" (JFlag l1)))
+                 "ops" (JArr (vec (upd "drawer-markup" "hidden" (JFlag (not m1))) (upd "btn-markup" "@aria-pressed" (JStr (tf m1)))
+                                  (upd "drawer-devtools" "hidden" (JFlag (not d1))) (upd "btn-devtools" "@aria-pressed" (JStr (tf d1)))
+                                  (upd "library-drawer" "hidden" (JFlag (not l1))) (upd "btn-library" "@aria-pressed" (JStr (tf l1)))))))))
+  ;; Format Reader Mode HUD message and title.
+  (def- reader-hud ((m J)) -> J
+    (let* ((r (fld m "r")) (rt (fs r "title")) (ot (fs m "origTitle"))
+           (hud0 (fs r "hud_text")) (dot (cat " " (bytes-byte 194) (bytes-byte 183) " "))
+           (wc (fid r "word_count" (fi r "words")))
+           (mins (fid r "est_read_min" (lim/lim-fxd (fx+ (fi r "est_read_sec") 59) 60)))
+           (hud (or-str hud0 (cat "Reader Mode" dot (str wc) " words" (if (fx> mins 0) (cat dot "~" (str mins) " min read") "")))))
+      (JObj (map "title" (JStr (if (fx> (len rt) 0) (cat rt " (Reader)") ot)) "hud" (JStr hud)))))
+  ;; Dispatch stateless chrome UI updates and navigation/library/render decisions.
+  (def- chrome-op ((m J)) -> J
+    (let ((op (fs m "op")))
+      (cond
+        ((eqs op "loading")
+         (let* ((on (fb m "on")) (lbl (if on "Stop" "Reload")))
+           (JArr (vec (upd "$body" ".loading" (JFlag on)) (upd "btn-reload" "title" (JStr lbl))
+                      (upd "btn-reload" "@aria-label" (JStr lbl)) (upd "progress" ".done" (JFlag (not on)))
+                      (upd "$bar" "%width" (JStr (if on "12%" "100%")))))))
+        ((eqs op "urlBar")
+         (let* ((url (fs m "url")) (lt (c/sh-lock-state-title url (fs m "via")))
+                (base (vec (upd "url-lock" "className" (JStr (cat "lock " (car lt)))) (upd "url-lock" "title" (JStr (cdr lt))))))
+           (JArr (if (fb m "focused") base (vcat (vec (upd "url-input" "value" (JStr (safe url)))) base)))))
+        ((eqs op "frame")
+         (let* ((ms (ff m "ms" 0.0)) (dot (cat " " (bytes-byte 194) (bytes-byte 183) " "))
+                (ms-s (if (f64< ms 10.0) (c/sh-fmt-f64-1 ms) (str (rnd ms)))))
+           (JArr (vec (upd "speed-badge" "textContent" (JStr (cat ms-s " ms" dot "Wasm32")))
+                      (upd "speed-badge" ".fast" (JFlag (f64< ms 16.0)))
+                      (upd "$doc" "title" (JStr (doc-title (fs m "title"))))))))
+        ((eqs op "hover")
+         (let* ((href (fs m "href")) (has (fx> (len href) 0))
+                (cur (or-str (if (fb m "info") (fs m "cursor") (if (or (fb m "interactive") has) "pointer" "")) "default"))
+                (base (vec (upd "viewport" "%cursor" (JStr cur)) (upd "viewport" ".pointer" (JFlag (eqs cur "pointer")))
+                           (upd "viewport" ".text" (JFlag (eqs cur "text"))) (upd "hover-pill" ".show" (JFlag has)))))
+           (JArr (if has (vpush base (upd "hover-pill" "textContent" (JStr (safe href)))) base))))
+        ((eqs op "drawer") (drawer-toggle m))
+        ((eqs op "star")
+         (let* ((u (fs m "url")) (on (and (fx> (len u) 0) (has-bm-url? (fv m "bookmarks") u 0))))
+           (JObj (map "on" (JFlag on) "ops"
+                      (JArr (vec (upd "btn-star" "@aria-pressed" (JStr (tf on)))
+                                 (upd "btn-star" "title" (JStr (if on "Remove bookmark (ADML v1 WAL)" "Bookmark this page (ADML v1 WAL)")))))))))
+        ((eqs op "libPlan")
+         (let* ((d (fld m "delta")) (ha (items (fld d "histAdd"))) (bms (fv m "bookmarks"))
+                (skip (and (fx> (len ha) 0) (fx= (len bms) 0) (not (fb m "hasFlag"))
+                           (c/sh-is-builtin-url? (sat ha 0)) (not (any-ext-pair? (fv m "history") 0)))))
+           (JObj (map "skipPersist" (JFlag skip)))))
+        ((eqs op "libAction")
+         (let ((a (fs m "action")))
+           (cond ((eqs a "full") (JObj (map "ok" (JFlag nil) "pill" (JStr "Bookmark limit (256) reached"))))
+                 ((eqs a "too_long") (JObj (map "ok" (JFlag nil) "pill" (JStr "URL too long for ADML v1 WAL (>4000 B)"))))
+                 ((eqs a "added") (JObj (map "ok" (JFlag t) "pill" (JStr "Bookmarked (ADML v1 WAL)"))))
+                 ((eqs a "removed") (JObj (map "ok" (JFlag t) "pill" (JStr "Bookmark removed"))))
+                 (t (JObj (map "ok" (JFlag t) "pill" (JStr "")))))))
+        ((eqs op "stream")
+         (let* ((rec (mx 0 (fi m "received"))) (tot (mx 0 (fi m "total"))) (url (fs m "url")) (head (fs m "head"))
+                (pct (fx+ 18 (if (fx> tot 0) (mn 72 (rnd (f64/ (f64* (f64 rec) 72.0) (f64 tot))))
+                               (mn 68 (rnd (f64* (log2-pos (f64+ 1.0 (f64/ (f64 rec) 1024.0)) 0.0) 11.0))))))
+                (kb (mx 1 (rnd (f64/ (f64 rec) 1024.0)))) (el (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 166)))
+                (skip (or (and (fx>= (len head) 5) (eqs (sub head 0 5) "%PDF-"))
+                          (and (c/sh-has-ext-ci? url ".aml") (c/sh-is-aml-source? head)))))
+           (JObj (map "skip" (JFlag skip) "ops"
+                      (JArr (vec (upd "$bar" "%width" (JStr (cat (str (c/clampi pct 0 100)) "%")))
+                                 (upd "speed-badge" "textContent" (JStr (cat (str kb) " KB" el)))))))))
+        ((eqs op "docKind")
+         (let* ((u (fs m "url")) (s (fs m "src")) (tp (fs m "type")) (aml-s (c/sh-is-aml-source? s)))
+           (JObj (map "amlSrc" (JFlag aml-s) "amlDoc" (JFlag (and (c/sh-has-ext-ci? u ".aml") aml-s))
+                      "pdfUrl" (JFlag (or (fx>= (c/sh-find-ci tp "application/pdf" 0) 0) (c/sh-has-ext-ci? u ".pdf")))))))
+        ((eqs op "zoom")
+         (let* ((cur (ff m "cur" 1.0)) (nx0 (ff m "next" cur))
+                (cl (cond ((f64< nx0 0.75) 0.75) ((f64> nx0 2.0) 2.0) (t nx0)))
+                (z100 (rnd (f64* cl 100.0))) (c100 (rnd (f64* cur 100.0))))
+           (JObj (map "changed" (JFlag (not (fx= z100 c100))) "zoom" (JFlo (f64/ (f64 z100) 100.0))
+                      "pill" (JStr (cat "Zoom: " (str z100) "%"))))))
+        ((eqs op "scrollMatch") (scroll-match (fi m "y") (fi m "h") (fi m "scrollY") (fi m "cssH")))
+        ((eqs op "adoptFrame")
+         (let* ((meta (fld m "meta")) (atomic (fb m "atomic")) (prev (fi-strict m "prev" 0))
+                (next (if (and (fx> prev 0) (fx< prev 2147483647)) (fx+ prev 1) 1))
+                (fid (if atomic (fi-strict meta "frame_id" 0) next))
+                (valid (and (fx> fid 0) (fx<= fid 2147483647)))
+                (fc (fld meta "frame_complete"))
+                (comp (if atomic (match fc ((JFlag b) b) (_ nil)) (match fc ((JFlag b) b) (_ t))))
+                (ok (and (fb meta "ok") valid comp))
+                (upd-rev (or ok (and (fb meta "ok") (not atomic))))
+                (cr (fi-strict meta "content_rev" 0)))
+           (JObj (map "ok" (JFlag ok) "fid" (JNum (if ok fid 0)) "updateRev" (JFlag upd-rev)
+                      "contentRev" (JNum (if (fx>= cr 0) cr 0))))))
+        ((eqs op "reload")
+         (let ((u (fs m "url")))
+           (cond ((fb m "loading") (JStr "cancel"))
+                 ((not (fb m "hasDoc")) (JStr "none"))
+                 ((and (not (fb m "live"))
+                       (or (c/sh-starts-ci? u "https:" 0) (c/sh-starts-ci? u "http:" 0)
+                           (c/sh-starts-ci? u "aml://" 0) (c/sh-starts-ci? u "about:" 0)))
+                  (JStr "nav"))
+                 (t (JStr "show")))))
+        ((eqs op "retheme")
+         (let ((u (fs m "url")))
+           (cond ((or (not (fb m "hasDoc")) (fb m "live")) (JStr "none"))
+                 ((fb m "readerOn") (JStr "reader"))
+                 ((eqs (fs m "kind") "pdf") (JStr "pdf"))
+                 ((fb m "hasErrMeta") (JStr "errMeta"))
+                 ((let ((k (demo/builtin-kind u))) (and (not (eqs k "")) (not (eqs k "not-found")))) (JStr "builtin"))
+                 (t (JStr "none")))))
+        ((eqs op "readerHud") (reader-hud m))
+        ((eqs op "follow")
+         (let ((nu (fs m "navUrl")) (bu (fs m "baseUrl")) (tgt (fs m "target")))
+           (cond ((eqs nu "") (JObj (map "act" (JStr "none"))))
+                 ((fx= (byte nu 0) 35) (JObj (map "act" (JStr "top"))))
+                 ((and (c/sh-starts-ci? tgt "aml:" 0) (not (c/sh-starts-ci? bu "aml:" 0))) (JObj (map "act" (JStr "none"))))
+                 ((and (fb m "newTab") (fx< (fi m "tabsLen") (fid m "maxTabs" 12))) (JObj (map "act" (JStr "newTab") "url" (JStr tgt))))
+                 (t (JObj (map "act" (JStr "nav") "url" (JStr tgt)))))))
+        (t (JNull)))))
+
+  ;; --- Unified Pure-Alien shell reducer (`step`) ---
+
+  ;; Patch one key inside JSON object `st`.
+  (def- jput ((st J) (k str) (v J)) -> J (match st ((JObj o) (JObj (put o k v))) (_ (JObj (map k v)))))
+  ;; Pack a reducer transition `{ state, ui, fx, prevent }`.
+  (def- step-out ((st J) (u J) (fx (vec J)) (prev bool)) -> J
+    (JObj (map "state" st "ui" u "fx" (JArr fx) "prevent" (JFlag prev))))
+  ;; One effect tuple `[tag, ...args]`.
+  (def- fx0 ((t0 str)) -> J (JArr (vec (JStr t0))))
+  (def- fx1 ((t0 str) (a J)) -> J (JArr (vec (JStr t0) a)))
+  (def- fx2 ((t0 str) (a J) (b J)) -> J (JArr (vec (JStr t0) a b)))
+  (def- fx3 ((t0 str) (a J) (b J) (c0 J)) -> J (JArr (vec (JStr t0) a b c0)))
+  ;; Translate a `tab-op` reply into a unified `step` reply.
+  (def- tab-step ((st J) (act str) (req J)) -> J
+    (let ((r (tab-op (jput (jput req "act" (JStr act)) "state" (fld st "tabs")))))
+      (if (not (fb r "ok")) (step-out st (JArr (vec)) (vec) nil)
+        (let* ((st1 (jput st "tabs" (fld r "state")))
+               (f0 (let ((ds (fv r "dropDocs"))) (if (fx> (len ds) 0) (vec (fx1 "dropDocs" (JArr ds))) (vec))))
+               (f1 (if (fb r "leave") (vpush f0 (fx1 "leaveTab" (JFlag (not (fb r "closedActive"))))) f0))
+               (f2 (if (or (eqs act "init") (eqs act "new") (eqs act "switch") (eqs act "close")) (vpush f1 (fx0 "scrollTab")) f1))
+               (f3 (if (or (eqs act "back") (eqs act "fwd")) (vpush f2 (fx0 "cancelNav")) f2))
+               (res (fld r "restore")) (nu (fs r "navUrl"))
+               (f4 (cond ((match res ((JObj _o) t) (_ nil))
+                          (vpush f3 (fx3 "restore" (fld res "doc") (fld res "scrollY") (fld res "stateN"))))
+                         ((and (fx> (len nu) 0) (not (eqs act "init")))
+                          (vpush f3 (fx3 "navFresh" (JStr nu) (JNum (fi r "navTabId")) (JNum (fi r "navDoc")))))
+                         (t f3))))
+          (step-out st1 (fld r "ops") f4 nil)))))
+  ;; Apply a zoom step or reset on unified shell state `st`.
+  (def- zoom-step ((st J) (next f64) (prev bool)) -> J
+    (let ((z (chrome-op (JObj (map "op" (JStr "zoom") "cur" (fld st "zoom") "next" (JFlo next))))))
+      (if (fb z "changed")
+        (step-out (jput st "zoom" (fld z "zoom")) (JArr (vec)) (vec (fx0 "resize") (fx2 "pill" (fld z "pill") (JNum 1400))) prev)
+        (step-out st (JArr (vec)) (vec) prev))))
+  ;; Open or close find bar in unified shell state `st`.
+  (def- find-toggle-step ((st J) (open? bool) (prev bool)) -> J
+    (let ((r (find-op (JObj (map "act" (JStr (if open? "open" "close")))))))
+      (step-out (jput st "findOpen" (JFlag open?)) (fld r "ops")
+                (if open? (vec (fx2 "focus" (JStr "find-input") (JFlag t)) (fx0 "findInit"))
+                  (vec (fx0 "findClear") (fx2 "focus" (JStr "viewport") (JFlag nil)))) prev)))
+  ;; Translate an `omni-op` reply into a unified `step` reply.
+  (def- omni-step ((st J) (act str) (ev J)) -> J
+    (let* ((r (omni-op (jput (jput ev "act" (JStr act)) "state" (fld st "omni"))))
+           (st1 (jput st "omni" (fld r "state"))) (u (fld r "ops")) (prev (fb r "prevent"))
+           (go (fld r "goUrl")) (ru (fld r "restoreUrl")))
+      (cond
+        ((match go ((JStr _s) t) (_ nil))
+         (step-out st1 u (vec (fx1 "blur" (JStr "url-input")) (fx2 "setVal" (JStr "url-input") go) (fx2 "nav" go (JFlag t)) (fx2 "focus" (JStr "viewport") (JFlag nil))) prev))
+        ((match ru ((JStr _s) t) (_ nil))
+         (step-out st1 u (vec (fx2 "setVal" (JStr "url-input") ru) (fx1 "blur" (JStr "url-input")) (fx2 "focus" (JStr "viewport") (JFlag nil))) prev))
+        (t (step-out st1 u (vec) prev)))))
+  ;; Dispatch a unified shell event `{ state, ev }` -> `{ state, ui, fx, prevent }`.
+  (def- shell-step ((m J)) -> J
+    (let* ((st (fld m "state")) (ev (fld m "ev")) (ty (fs ev "type")))
+      (cond
+        ((or (eqs ty "init") (eqs ty "new") (eqs ty "switch") (eqs ty "close") (eqs ty "back") (eqs ty "fwd") (eqs ty "commit") (eqs ty "replace") (eqs ty "label"))
+         (tab-step st ty ev))
+        ((eqs ty "drawer")
+         (let ((r (drawer-toggle (jput ev "states" (fld st "drawers")))))
+           (step-out (jput st "drawers" (fld r "states")) (fld r "ops")
+                     (if (fb r "opened") (vec (fx1 "onDrawer" (JStr (fs ev "target")))) (vec)) nil)))
+        ((eqs ty "findToggle") (find-toggle-step st (not (fb st "findOpen")) nil))
+        ((eqs ty "findClose") (find-toggle-step st nil nil))
+        ((eqs ty "findKey")
+         (let ((act (match (find-op (jput ev "act" (JStr "key"))) ((JStr s) s) (_ ""))))
+           (cond ((eqs act "close") (find-toggle-step st nil t))
+                 ((eqs act "run") (step-out st (JArr (vec)) (vec (fx1 "runFind" (JFlag t))) t))
+                 ((eqs act "prev") (step-out st (JArr (vec)) (vec (fx1 "findStep" (JNum -1))) t))
+                 ((eqs act "next") (step-out st (JArr (vec)) (vec (fx1 "findStep" (JNum 1))) t))
+                 (t (step-out st (JArr (vec)) (vec) nil)))))
+        ((eqs ty "omniClose") (omni-step st "close" ev))
+        ((eqs ty "omniResults") (omni-step st "results" ev))
+        ((eqs ty "omniKey") (omni-step st "key" ev))
+        ((eqs ty "omniSubmit") (omni-step st "submit" ev))
+        ((eqs ty "omniPick") (omni-step st "pick" ev))
+        ((eqs ty "reload")
+         (let ((act (match (chrome-op (jput ev "op" (JStr "reload"))) ((JStr s) s) (_ "none"))))
+           (step-out st (JArr (vec))
+             (cond ((eqs act "cancel") (vec (fx0 "cancelNav")))
+                   ((eqs act "nav") (vec (fx2 "nav" (JStr (fs ev "url")) (JFlag nil))))
+                   ((eqs act "show") (vec (fx0 "reshow")))
+                   (t (vec))) nil)))
+        ((eqs ty "follow")
+         (let* ((ts (fv (fld st "tabs") "tabs")) (max-t (fid (fld st "tabs") "max" 12))
+                (f (chrome-op (jput (jput (jput ev "op" (JStr "follow")) "tabsLen" (JNum (len ts))) "maxTabs" (JNum max-t))))
+                (a (fs f "act")))
+           (cond ((eqs a "top") (step-out st (JArr (vec)) (vec (fx1 "scrollTo" (JNum 0))) nil))
+                 ((eqs a "newTab") (tab-step st "new" (JObj (map "url" (fld f "url") "cur" (fld ev "cur")))))
+                 ((eqs a "nav") (step-out st (JArr (vec)) (vec (fx2 "nav" (fld f "url") (JFlag t))) nil))
+                 (t (step-out st (JArr (vec)) (vec) nil)))))
+        ((eqs ty "hotkey")
+         (let* ((ts (fv (fld st "tabs") "tabs"))
+                (cmd (hotkey (jput ev "tabs" (JNum (len ts))))))
+           (cond ((eqs cmd "") (step-out st (JArr (vec)) (vec) nil))
+                 ((eqs cmd "copy") (step-out st (JArr (vec)) (vec (fx0 "copySel")) t))
+                 ((eqs cmd "address") (step-out st (JArr (vec)) (vec (fx2 "focus" (JStr "url-input") (JFlag t))) t))
+                 ((eqs cmd "find") (find-toggle-step st t t))
+                 ((eqs cmd "newTab") (jput (tab-step st "new" (JObj (map "url" (JStr "aml://home") "cur" (fld ev "cur")))) "prevent" (JFlag t)))
+                 ((eqs cmd "closeTab") (jput (tab-step st "close" (JObj (map "id" (fld (fld st "tabs") "active")))) "prevent" (JFlag t)))
+                 ((eqs cmd "back") (jput (tab-step st "back" (JObj (map "cur" (fld ev "cur")))) "prevent" (JFlag t)))
+                 ((eqs cmd "forward") (jput (tab-step st "fwd" (JObj (map "cur" (fld ev "cur")))) "prevent" (JFlag t)))
+                 ((eqs cmd "zoomIn") (zoom-step st (f64+ (ff st "zoom" 1.0) 0.1) t))
+                 ((eqs cmd "zoomOut") (zoom-step st (f64- (ff st "zoom" 1.0) 0.1) t))
+                 ((eqs cmd "zoomReset") (zoom-step st 1.0 t))
+                 (t (step-out st (JArr (vec)) (vec) nil)))))
+        ((eqs ty "pageKey")
+         (let* ((r (form-op (jput ev "act" (JStr "pageKeyRoute")))) (a (fs r "act")))
+           (cond ((eqs a "activate") (step-out st (JArr (vec)) (vec (fx0 "activateKey")) nil))
+                 ((eqs a "tab") (step-out st (JArr (vec)) (vec (fx1 "tabKey" (fld r "dir"))) nil))
+                 ((eqs a "v13Key") (step-out st (JArr (vec)) (vec (fx0 "v13Key")) nil))
+                 ((eqs a "scroll") (step-out st (JArr (vec)) (vec (fx1 "scrollTo" (fld r "y"))) (fb r "prevent")))
+                 (t (step-out st (JArr (vec)) (vec) nil)))))
+        ((eqs ty "fieldKey")
+         (let ((a (match (form-op (jput ev "act" (JStr "fieldKey"))) ((JStr s) s) (_ ""))))
+           (cond ((eqs a "tabNext") (step-out st (JArr (vec)) (vec (fx1 "fieldTab" (JNum 1))) nil))
+                 ((eqs a "tabPrev") (step-out st (JArr (vec)) (vec (fx1 "fieldTab" (JNum -1))) nil))
+                 ((eqs a "submit") (step-out st (JArr (vec)) (vec (fx0 "fieldSubmit")) t))
+                 ((eqs a "escape") (step-out st (JArr (vec)) (vec (fx0 "fieldEsc")) t))
+                 (t (step-out st (JArr (vec)) (vec) nil)))))
+        (t (step-out st (JArr (vec)) (vec) nil)))))
+
   ;; Answer one parsed host request as JSON text. Unknown operations return JSON null.
   (def (dispatch a) ((op str) (req a)) -> str
     (let ((m (of-raw req)))
@@ -535,5 +1289,7 @@
                ((eqs op "findHud") (find-hud m)) ((eqs op "overlay") (overlay m)) ((eqs op "omni") (omni-view m)) ((eqs op "library") (library-view m))
                ((eqs op "builtin") (builtin-class (fs m "url"))) ((eqs op "errDoc") (JObj (err-doc m)))
                ((eqs op "home") (JStr (home-html (fb m "dark")))) ((eqs op "jsDemo") (JStr (js-demo-html (fb m "dark") (fs m "script")))) ((eqs op "coldError") (JStr (cold-error-html m)))
-               (t (JNull))))))))
-)
+               ((eqs op "tabOp") (tab-op m)) ((eqs op "omniOp") (omni-op m)) ((eqs op "findOp") (find-op m))
+               ((eqs op "subOp") (sub-op m)) ((eqs op "formOp") (form-op m)) ((eqs op "devtoolsView") (devtools-view m)) ((eqs op "chrome") (chrome-op m))
+               ((eqs op "step") (shell-step m))
+               (t (JNull)))))))))

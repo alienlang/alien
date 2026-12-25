@@ -1,7 +1,7 @@
 ;;; Pure string and URL helpers shared by the browser shell modules: ASCII matching, UTF-8 caps, HTML and URI
 ;;; escaping, URL bar normalization, fetch planning, script stripping and the media-tier error page.
 (module browser_shell_text
-  (export clampi esc-html-go esc-html-len max-media-bytes plan-json report-json sh-build-error-page sh-card-json sh-count-pairs sh-dedup-newest-go sh-digit? sh-es-trim sh-esc-html sh-find-byte sh-find-ci sh-find-ci-lim sh-fit-lib-quota sh-fmt-f64-2 sh-has-pair-url? sh-is-svg? sh-json-scan-str-go sh-json-scan-val sh-json-skip-ws sh-lock-state-title sh-lower sh-normalize-url-trimmed sh-nth-f64 sh-pairs-json sh-rekey-ctl-key sh-rekey-emit-order sh-remove-pair-go sh-starts-ci? sh-strip-http-prefix sh-strip-scripts-go sh-sum-f64 sh-utf8-cap sh-utf8-cut sh-word-byte?)
+  (export clampi esc-html-go esc-html-len max-media-bytes plan-json report-json sh-build-error-page sh-card-json sh-count-pairs sh-dedup-newest-go sh-digit? sh-es-trim sh-esc-html sh-find-byte sh-find-ci sh-find-ci-lim sh-fit-lib-quota sh-fmt-f64-1 sh-fmt-f64-2 sh-has-ext-ci? sh-has-pair-url? sh-is-aml-source? sh-is-builtin-url? sh-is-svg? sh-json-scan-str-go sh-json-scan-val sh-json-skip-ws sh-lock-state-title sh-lower sh-normalize-url-trimmed sh-nth-f64 sh-pairs-json sh-rekey-ctl-key sh-rekey-emit-order sh-remove-pair-go sh-starts-ci? sh-strip-http-prefix sh-strip-scripts-go sh-sum-f64 sh-utf8-cap sh-utf8-cut sh-word-byte?)
   (import result :as res)
   (import json :as json)
   (import browser.limits :as lim)
@@ -657,4 +657,44 @@
                  (or (fx= (fx+ st 5) n) (not (sh-word-byte? (lim/lim-b-at raw (fx+ st 5))))))
             (and (fx<= (fx+ st 4) n) (sh-starts-ci? raw "<svg" st)
                  (or (fx= (fx+ st 4) n) (not (sh-word-byte? (lim/lim-b-at raw (fx+ st 4))))))))))
+
+  ;; Format a finite f64 in [-1e12, 1e12] rounded half-away-from-zero to 1 decimal place ("0.0" on NaN or overflow).
+  (def sh-fmt-f64-1 ((x f64)) -> str
+    (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x)))
+      (if (or (not (f64= x x)) (f64> ax 1000000000000.0)) "0.0"
+        (let* ((c (f64->int (f64+ (f64* ax 10.0) 0.5)))
+               (wh (lim/lim-fxd c 10)) (fr (fx- c (fx* wh 10))))
+          (cat (if neg "-" "") (str wh) "." (str fr))))))
+
+  ;; Scan s[i..n) for leading whitespace + `;...\n` comments followed by `(` (matches `/^\s*(;[^\n]*\n\s*)*\(/`).
+  (def- sh-is-aml-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((w (sh-es-ws-len s i n)))
+        (cond
+          ((fx> w 0) (sh-is-aml-go s (fx+ i w) n))
+          ((fx= (lim/lim-b-at s i) 40) t)
+          ((fx= (lim/lim-b-at s i) 59)
+           (let ((nl (bytes-find-byte-in s (fx+ i 1) n 10)))
+             (if (fx< nl 0) nil (sh-is-aml-go s (fx+ nl 1) n))))
+          (t nil)))))
+
+  ;; True when source begins with an AML S-expression (after optional whitespace and `;` comment lines).
+  (def sh-is-aml-source? ((s str)) -> bool (sh-is-aml-go s 0 (len s)))
+
+  ;; True when lowercase extension `ext` (e.g. ".pdf" or ".aml") appears before '?', '#', or end-of-string.
+  (def- sh-has-ext-go? ((url str) (ext str) (m i64) (from i64) (n i64)) -> bool
+    (let ((p (sh-find-ci url ext from)))
+      (if (fx< p 0) nil
+        (let ((e (fx+ p m)))
+          (if (or (fx= e n) (fx= (lim/lim-b-at url e) 63) (fx= (lim/lim-b-at url e) 35)) t
+            (sh-has-ext-go? url ext m (fx+ p 1) n))))))
+
+  ;; Case-insensitive URL extension check matching `/\<ext>(?:\?|#|$)/i`.
+  (def sh-has-ext-ci? ((url str) (ext str)) -> bool (sh-has-ext-go? url ext (len ext) 0 (len url)))
+
+  ;; True when `url` is a built-in/empty URL that does not require external persistence by itself.
+  (def sh-is-builtin-url? ((url str)) -> bool
+    (or (lim/lim-se? url "") (lim/lim-se? url "about:home") (lim/lim-se? url "aml://home")
+        (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "aml://"))
+        (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "about:"))))
 )

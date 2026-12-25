@@ -1,7 +1,7 @@
 // examples/alien_browser/web/browser_reader_ai.mjs -- Thin Opt-In Lazy On-Device Reader AI Bridge
 // Strictly lazy-loaded on "AI Summarize"; parsing, HTML stripping, and summarization run in alien_browser_media.wasm.
 
-import { requireMedia, boundedUtf8 } from "./browser_wasm_host.mjs?v=18.3";
+import { requireMedia, boundedUtf8 } from "./browser_wasm_host.mjs?v=18.4";
 const GIB = 1024 ** 3;
 const SIMD_PROBE = new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,123,123,1,123,3,2,1,0,10,11,1,9,0,32,0,32,1,253,156,1,11]);
 const RELAXED_PROBE = new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,123,123,123,1,123,3,2,1,0,10,13,1,11,0,32,0,32,1,32,2,253,147,2,11]);

@@ -15,9 +15,9 @@ Runnable examples demonstrating **AlienBrowser**: the live zero-import Retina Hi
 Try it live at **[https://alienlang.github.io/alien/browser/](https://alienlang.github.io/alien/browser/)**!
 Compiled to `wasm32-web` with **0 Wasm imports** (universal `--wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call`):
 - [Recorded Wasm sizes](../../bench/browser/results.json), gzip level 9, excluding fonts and demo content:
-  - Lean Web (`alien_browser_web.wasm`): `312.9 KiB`.
-  - Cold shell logic (`alien_browser_shell.wasm`, loaded beside Lean Web): `78.1 KiB`, measured separately. Pages,
-    chrome views, routing, geometry and planning run here, so a deployment without this file cannot boot.
+  - Lean Web (`alien_browser_web.wasm`): `308.3 KiB` (`690.0 KiB` raw).
+  - Cold shell logic (`alien_browser_shell.wasm`, loaded beside Lean Web): `94.7 KiB` (`237.5 KiB` raw), measured separately (`403.0 KiB` combined cold Wasm32). Pages,
+    chrome views, tab/history/omnibox/find/drawer/form/subresource state machines, routing, geometry and planning run here, so a deployment without this file cannot boot.
   - Separate image decoder (`alien_browser_imgdec.wasm`, 64 MiB sandbox): `274.5 KiB`.
   - Lazy JS worker (`alien_browser_js.wasm`): `274.7 KiB`.
   - Lazy media and tools (`alien_browser_media.wasm`): `517.5 KiB`.
