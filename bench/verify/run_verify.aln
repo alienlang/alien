@@ -3630,6 +3630,8 @@
          "@manifest-slice-modules:bench/verify/ml/dcn_launch_roots.txt")
     (vec "DcnWideExtracted" 'extracted-typed "bench/verify/ml/DcnWideExtracted.lean"
          "lib/ml/cuda_dcn_tc_dyn.aln" "@manifest-slice-modules:bench/verify/ml/dcn_wide_roots.txt")
+    (vec "DlrmLaunchExtracted" 'extracted-typed "bench/verify/ml/DlrmLaunchExtracted.lean"
+         "lib/ml/cuda_dlrm_train_fused.aln" "@manifest-slice-modules:bench/verify/ml/dlrm_launch_roots.txt")
     (vec "OcpMxfpCdna4Extracted" 'extracted-typed "bench/verify/ml/OcpMxfpCdna4Extracted.lean"
          "lib/ml/ocp_mxfp_cdna4_contracts.aln" nil)
     (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
@@ -11759,11 +11761,11 @@
          ((null (member "RecSysServingKernelExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import RecSysServingKernelExtracted'")))
          (t (cons 'ok nil)))))
-    ((or (equal label "DcnLaunchProofs.lean") (equal label "DcnWideProofs.lean"))
+    ((or (equal label "DcnLaunchProofs.lean") (equal label "DcnWideProofs.lean") (equal label "DlrmLaunchProofs.lean"))
      (let* ((imps (rv-lean-file-imports raw)) (ext (s/replace-all label "Proofs.lean" "Extracted"))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" ext))))
        (cond
-         ((not (null bad)) (cons 'err (cat label ": forbidden DCN launch import '" bad "'")))
+         ((not (null bad)) (cons 'err (cat label ": forbidden ML launch import '" bad "'")))
          ((null (member ext imps)) (cons 'err (cat label ": missing mandatory 'import " ext "'")))
          (t (cons 'ok nil)))))
     ((equal label "OcpMxfpCdna4Proofs.lean")
@@ -14391,53 +14393,163 @@
 (def- rv-str-in-list-p (name xs)
   (and (not (null xs)) (or (equal name (car xs)) (rv-str-in-list-p name (cdr xs)))))
 
-;; Collect unmodified expanded AST defs from a module body matching roots, returning (count defs exps).
-(def- rv-slice-mod-defs (mname body roots defs exps)
+;; Add every symbol in the pending forms to seen, in the lower case that alien-lean compares. Quoted and
+;; locally bound names count as well, so the only possible mistake is to reject a slice.
+(def- rv-slice-symbols (todo seen)
+  (cond
+    ((null todo) seen)
+    ((pairp (car todo)) (rv-slice-symbols (cons (car (car todo)) (cons (cdr (car todo)) (cdr todo))) seen))
+    ((and (symbolp (car todo)) (not (null (car todo))))
+     (rv-slice-symbols (cdr todo) (put seen (string-downcase (str (car todo))) t)))
+    (t (rv-slice-symbols (cdr todo) seen))))
+
+;; Members of names that the sliced definitions mention with the import prefix pfx, or bare when bare is set.
+(def- rv-slice-mentioned (names pfx bare used)
+  (if (null names) nil
+    (let ((n (string-downcase (str (car names)))) (rest (rv-slice-mentioned (cdr names) pfx bare used)))
+      (if (or (and bare (has used n)) (has used (cat pfx n))) (cons (car names) rest) rest))))
+
+;; Lower-case name of a declaration, field or variant: a symbol, or the first symbol of a list. Otherwise nil.
+(def- rv-slice-head (x)
+  (let ((y (if (pairp x) (car x) x)))
+    (if (and (symbolp y) (not (null y))) (string-downcase (str y)) nil)))
+
+;; Names of the specs xs, each behind pfx.
+(def- rv-slice-heads (xs pfx)
+  (if (not (pairp xs)) nil
+    (let ((h (rv-slice-head (car xs))) (rest (rv-slice-heads (cdr xs) pfx)))
+      (if (null h) rest (cons (cat pfx h) rest)))))
+
+;; Updaters, accessors, predicate, constructor and type name of struct n.
+(def- rv-slice-struct-names (n fields)
+  (append (rv-slice-heads fields (cat n "-with-"))
+    (append (rv-slice-heads fields (cat n "-")) (list (cat n "-p") (cat "make-" n) n))))
+
+;; Accessors, predicate and constructor of every variant.
+(def- rv-slice-variant-names (vs)
+  (if (not (pairp vs)) nil
+    (let ((v (rv-slice-head (car vs))) (rest (rv-slice-variant-names (cdr vs))))
+      (if (null v) rest
+        (append (if (pairp (car vs)) (rv-slice-heads (cdr (car vs)) (cat v "-")) nil) (cons (cat v "-p") (cons v rest)))))))
+
+;; Methods and associated types of a trait body.
+(def- rv-slice-member-names (ms)
+  (if (not (pairp ms)) nil
+    (let* ((m (car ms)) (h (rv-slice-head m)) (rest (rv-slice-member-names (cdr ms)))
+           (n (if (and (pairp m) (pairp (cdr m)) (rv-str-in-list-p h (list "def" "defun" ":type"))) (rv-slice-head (cadr m)) h)))
+      (if (null n) rest (cons n rest)))))
+
+;; Every name that a module form binds, as xal-mod-scan-body in alien-lean lists them. A newtype is still in source
+;; form here, so its struct names are added, and a struct with a single list gets both readings of that list. Any
+;; other form (def, defmacro, type, extern-c or an unknown one) counts as binding the name after its head.
+(def- rv-slice-bindings (f)
+  (if (not (and (pairp f) (pairp (cdr f)))) nil
+    (let ((hn (rv-slice-head f)) (n (rv-slice-head (cadr f))) (body (cddr f)))
+      (cond
+        ((or (null hn) (null n) (equal hn "import") (equal hn "export")) nil)
+        ((or (equal hn "struct") (equal hn "defstruct") (equal hn "defrecord"))
+         (rv-slice-struct-names n (if (and (pairp body) (null (cdr body)) (pairp (car body))) (append body (car body)) body)))
+        ((or (equal hn "newtype") (s/ends-with hn "/newtype"))
+         (rv-slice-struct-names n (if (and (pairp body) (pairp (cdr body))) (cdr body) (list 'val))))
+        ((equal hn "data") (append (rv-slice-variant-names body) (list (cat n "-p") n)))
+        ((equal hn "trait") (append (rv-slice-member-names body) (list n)))
+        (t (list n))))))
+
+;; Collect unmodified expanded AST defs from a module body matching roots, returning (count defs exps used).
+;; A dropped binding that the slice still mentions stays in exps, so alien-lean rejects the undefined export.
+(def- rv-slice-mod-defs (mname body roots defs exps used lost)
   (if (null body)
-    (vec (length defs) (reverse defs) (reverse exps))
-    (let ((f (car body)))
-      (if (and (pairp f) (pairp (cdr f))
-               (or (equal (str (car f)) "def") (equal (str (car f)) "def-")
-                   (equal (str (car f)) "defun") (equal (str (car f)) "defun-local"))
-               (rv-str-in-list-p (cat mname "/" (str (car (cdr f)))) roots))
-        (rv-slice-mod-defs mname (cdr body) roots (cons (format-sexp f) defs) (cons (str (car (cdr f))) exps))
-        (rv-slice-mod-defs mname (cdr body) roots defs exps)))))
+    (vec (length defs) (reverse defs) (append (reverse exps) (rv-slice-mentioned lost "" t used)) used)
+    (let* ((f (car body))
+           (def-p (and (pairp f) (pairp (cdr f)) (rv-str-in-list-p (str (car f)) (list "def" "def-" "defun" "defun-local"))))
+           (name (cond ((not def-p) "") ((pairp (cadr f)) (str (car (cadr f)))) (t (str (cadr f))))))
+      (if (and def-p (rv-str-in-list-p (cat mname "/" name) roots))
+        (rv-slice-mod-defs mname (cdr body) roots (cons (format-sexp f) defs) (cons name exps) (rv-slice-symbols (list f) used) lost)
+        (rv-slice-mod-defs mname (cdr body) roots defs exps used (append (rv-slice-bindings f) lost))))))
 
-;; Locate the first (module <name> ...) form in forms and rebuild it with only the requested roots.
-(def- rv-slice-find-mod (forms roots)
-  (if (null forms)
-    nil
-    (let ((f (car forms)))
-      (if (and (pairp f) (equal (str (car f)) "module") (pairp (cdr f)))
-        (let* ((mname (str (car (cdr f))))
-               (r (rv-slice-mod-defs mname (cdr (cdr f)) roots nil nil)))
-          (vec (at r 0)
-               (cat "(module " mname " (export " (s/join-nonempty (at r 2) " ") ")\n"
-                    (s/join-nonempty (at r 1) "\n") ")\n")))
-        (rv-slice-find-mod (cdr forms) roots)))))
+;; Value of an import option as (value . rest), or nil when the option is absent.
+(def- rv-slice-option (opts key)
+  (cond
+    ((or (not (pairp opts)) (not (pairp (cdr opts)))) nil)
+    ((equal (string-downcase (str (car opts))) key) (cdr opts))
+    (t (rv-slice-option (cddr opts) key))))
 
-;; A multi-module slice keeps the original import aliases and module boundaries.
-;; Empty dependency modules carry no logic. Only exact, qualified manifest roots
-;; survive expansion; alien-lean must resolve every call from those definitions.
-(def- rv-slice-imports (body acc)
+;; Names exported by module mname in the unsliced source.
+(def- rv-slice-exports (forms mname)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'module) (equal (str (cadr (car forms))) mname))
+     (rv-slice-export-names (cddr (car forms))))
+    (t (rv-slice-exports (cdr forms) mname))))
+
+;; Names in every export form of a module body.
+(def- rv-slice-export-names (body)
+  (cond
+    ((null body) nil)
+    ((and (pairp (car body)) (eq (car (car body)) 'export)) (append (cdr (car body)) (rv-slice-export-names (cdr body))))
+    (t (rv-slice-export-names (cdr body)))))
+
+;; True when a mentioned symbol starts with the import prefix pfx.
+(def- rv-slice-qualified-p (syms pfx)
+  (and (not (null syms)) (or (s/starts-with (car syms) pfx) (rv-slice-qualified-p (cdr syms) pfx))))
+
+;; Trim one import to the names that the slice mentions, or nil when it mentions none. A mentioned name whose
+;; definition was dropped has to stay in :only: alien-lean then reports that the module does not export it.
+;; Without it, a call to an imported name that shadows a builtin would silently mean the builtin.
+;; An import without options brings every export into scope, so it is trimmed like the complete :only list.
+;; An alias binds only alias/name, so a bare mention does not refer to an aliased import.
+(def- rv-slice-import (form used forms)
+  (let* ((mname (str (cadr form))) (alias (rv-slice-option (cddr form) ":as")) (only (rv-slice-option (cddr form) ":only"))
+         (names (cond ((not (null only)) (car only)) ((null alias) (rv-slice-exports forms mname)) (t nil)))
+         (pfx (cat (string-downcase (str (if (null alias) mname (car alias)))) "/")) (kept (rv-slice-mentioned names pfx (null alias) used)))
+    (cond
+      ((and (null kept) (not (rv-slice-qualified-p (map-keys used) pfx))) nil)
+      ((and (null only) (not (null alias))) form)
+      (t (append (list 'import (cadr form) ':only kept) (if (null alias) nil (list ':as (car alias))))))))
+
+;; Format the trimmed imports of a module body in source order.
+(def- rv-slice-imports (body used forms acc)
   (cond
     ((null body) (s/join-nonempty (reverse acc) " "))
     ((and (pairp (car body)) (eq (car (car body)) 'import))
-     (rv-slice-imports (cdr body) (cons (format-sexp (car body)) acc)))
-    (t (rv-slice-imports (cdr body) acc))))
+     (let ((imp (rv-slice-import (car body) used forms)))
+       (rv-slice-imports (cdr body) used forms (if (null imp) acc (cons (format-sexp imp) acc)))))
+    (t (rv-slice-imports (cdr body) used forms acc))))
 
-;; Retain every expanded module so that the extractor resolves qualified calls.
-(def- rv-slice-modules (forms roots count acc)
+;; Names bound outside every module. A module body can use them, and the expander keeps the module form when they
+;; follow it.
+(def- rv-slice-outer-names (forms)
+  (cond
+    ((null forms) nil)
+    ((equal (rv-slice-head (car forms)) "module") (rv-slice-outer-names (cdr forms)))
+    (t (append (rv-slice-bindings (car forms)) (rv-slice-outer-names (cdr forms))))))
+
+;; Rebuild one module with only its root definitions and the imports they mention, returning (count source).
+(def- rv-slice-module (f roots forms)
+  (let* ((name (str (cadr f))) (body (cddr f)) (r (rv-slice-mod-defs name body roots nil nil (map) (rv-slice-outer-names forms))))
+    (vec (at r 0)
+         (cat "(module " name " " (rv-slice-imports body (at r 3) forms nil) " (export "
+              (s/join-nonempty (at r 2) " ") ")\n" (s/join-nonempty (at r 1) "\n") ")\n"))))
+
+;; Slice the first (module <name> ...) form alone. An import that the roots mention names a module that is
+;; missing from the slice, so alien-lean rejects it.
+(def- rv-slice-find-mod (forms roots all)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (equal (str (car (car forms))) "module") (pairp (cdr (car forms))))
+     (rv-slice-module (car forms) roots all))
+    (t (rv-slice-find-mod (cdr forms) roots all))))
+
+;; A multi-module slice retains every expanded module, with its boundaries and import aliases, so that alien-lean
+;; resolves qualified calls. Only exact, qualified manifest roots keep a definition. Other modules are empty.
+(def- rv-slice-modules (forms roots all count acc)
   (if (null forms)
     (vec count (string-join (reverse acc) ""))
     (let ((f (car forms)))
       (if (not (and (pairp f) (eq (car f) 'module) (pairp (cdr f))))
-        (if (and (pairp f) (eq (car f) 'import)) (rv-slice-modules (cdr forms) roots count acc) nil)
-        (let* ((name (str (car (cdr f)))) (body (cdr (cdr f)))
-               (r (rv-slice-mod-defs name body roots nil nil))
-               (src (cat "(module " name " " (rv-slice-imports body nil) " (export "
-                         (s/join-nonempty (at r 2) " ") ")\n" (s/join-nonempty (at r 1) "\n") ")\n")))
-          (rv-slice-modules (cdr forms) roots (fx+ count (at r 0)) (cons src acc)))))))
+        (if (and (pairp f) (eq (car f) 'import)) (rv-slice-modules (cdr forms) roots all count acc) nil)
+        (let ((r (rv-slice-module f roots all)))
+          (rv-slice-modules (cdr forms) roots all (fx+ count (at r 0)) (cons (at r 1) acc)))))))
 
 ;; Slice only manifest root defs from expanded module source so unmodelled sibling float defs do not block alien-lean.
 (def- rv-slice-expanded-file (expanded roots-csv out-path mod modules-p) (!fs !try)
@@ -14446,8 +14558,8 @@
       (cons 'err (cat mod ": cannot read expanded source: " (cdr rd)))
       (let* ((roots (s/split-str roots-csv ","))
              (forms (parse-lisp (cdr rd)))
-             (res (if modules-p (rv-slice-modules forms roots 0 nil)
-                    (rv-slice-find-mod forms roots))))
+             (res (if modules-p (rv-slice-modules forms roots forms 0 nil)
+                    (rv-slice-find-mod forms roots forms))))
         (cond
           ((null res) (cons 'err (cat mod ": no (module ...) form in expanded source")))
           ((not (fx= (at res 0) (length roots)))
