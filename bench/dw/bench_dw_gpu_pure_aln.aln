@@ -1450,11 +1450,13 @@
                              (let ((h (ok! (rtf/rtf-fill sess "u32" (fx* n deg) 0) "v3g")))
                                (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div (fx* n deg) 256) 256 (list (cat "w:u32:" (str h)) (cat "s:u32:" (str (fx* n deg))) (cat "s:u32:" (str n)) "s:u32:2654435761" "s:u32:17")) "iv3g") h)))
                        (hsd (if has-vd (at b3a 3) (ok! (rtf/rtf-fill sess "u32" 32 1) "v3sd")))
+                       (hpd (ok! (rtf/rtf-fill sess "f32" (fx* (fx* qn 3) 10) 0) "v3pd")) (hpi (ok! (rtf/rtf-fill sess "u32" (fx* (fx* qn 3) 10) 0) "v3pi"))
                        (hod (ok! (rtf/rtf-fill sess "f32" (fx* qn 10) 0) "v3od")) (hoi (ok! (rtf/rtf-fill sess "u32" (fx* qn 10) 0) "v3oi"))
                        (idp (if has-vd (cat vdir "/v3a_alien_ids.bin") ""))
                        (r7 (run-cell! sess "V3a_GraphANN_CAGRA_HNSW_1Mx128_Q64" l2p l2on wu it serve? (list
-                             (l1 kv3 qn 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hx)) (cat "r:u32:" (str hg)) (cat "r:u32:" (str hsd)) (cat "w:f32:" (str hod)) (cat "w:u32:" (str hoi)) "s:u32:64" (cat "s:u32:" (str n)) "s:u32:128" "s:u32:32" "s:u32:64" "s:u32:10" "s:u32:256" "s:u32:32" "s:u32:0"))) (list 'ids-file idp hoi))))
-                  (free-all! sess (list hq hx hg hsd hod hoi)) r7) nil)))
+                             (l2 kv3 qn 3 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hx)) (cat "r:u32:" (str hg)) (cat "r:u32:" (str hsd)) (cat "w:f32:" (str hpd)) (cat "w:u32:" (str hpi)) "s:u32:64" (cat "s:u32:" (str n)) "s:u32:128" "s:u32:32" "s:u32:64" "s:u32:10" "s:u32:32" "s:u32:32" "s:u32:0"))
+                             (l1 kvm qn 256 (list (cat "r:f32:" (str hpd)) (cat "r:u32:" (str hpi)) (cat "w:f32:" (str hod)) (cat "w:u32:" (str hoi)) "s:u32:64" "s:u32:3" "s:u32:10" "s:u32:0"))) (list 'ids-file idp hoi))))
+                  (free-all! sess (list hq hx hg hsd hpd hpi hod hoi)) r7) nil)))
     (append v1 (append v2a (append v2b v3a)))))
 
 ;; --- CLI Parsing & Main ---
