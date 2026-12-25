@@ -1118,12 +1118,10 @@
       (batch-split-compute (batchctx2-cs ctx) (batchctx2-wovl ctx) bmeta biw b (i64-vec-ref bmeta ser) ser ser1 off
         (fxshr rsb 27) (fxand (fxshr rsb 7) 1048575) l k (if (fx= ds 0) 0 (pid dr ds)) pk (cmax))))
 
-  ;; Closed-world non-inlined u16 tail lookup taking BatchCtx2 directly (keeps wb0..wb3 dispatch out of hot batch-loop-2rep!).
-  (def- batch-wv-tail-ctx ((ctx BatchCtx2) (bwt &u8-vec) (dsl i64) (ds i64)) -> i64
-    (if (fx< ds 0) (batch-wv-tail-ctx ctx bwt dsl 0)
-      (let* ((wb (case dsl (0 (batchctx2-wb0 ctx)) (1 (batchctx2-wb1 ctx)) (2 (batchctx2-wb2 ctx))
-                   (t (rgaidx-wb3 (rgatext-idx (scctx-d (batchctx2-sc ctx)))))))
-             (wbl (fxshr (u8-vec-len wb) 1)) (abA (batchctx2-abA ctx)) (abB (batchctx2-abB ctx))
+  ;; Closed-world non-inlined u16 tail lookup taking pre-loaded wbl directly (eliminates duplicate wb dispatch + len!).
+  (def- batch-wv-tail-ctx ((ctx BatchCtx2) (bwt &u8-vec) (dsl i64) (ds i64) (wbl i64)) -> i64
+    (if (fx< ds 0) (batch-wv-tail-ctx ctx bwt dsl 0 wbl)
+      (let* ((abA (batchctx2-abA ctx)) (abB (batchctx2-abB ctx))
              (slA (fx- (fxand (fxshr abA 28) 7) 1)) (baseA (fxand abA 1048575)) (sumA (fxand (fxshr abA 20) 255)))
         (cond
           ((and (fx= dsl slA) (fx>= ds baseA))
@@ -1171,8 +1169,8 @@
       (let* ((remA (fxand (fxshr pr 15) 63)) (remB (fxand (fxshr pr 21) 63))
              (posA (fxand pr 127)) (posB (fxand (fxshr pr 7) 255))
              (sd (batchctx2-sdata ctx))
-             (wA (if (and (fx> remA 0) (fx< posA 64)) (i64-vec-ref sd posA) 0))
-             (wB (if (and (fx> remB 0) (fx< posB 128)) (i64-vec-ref sd posB) 0)))
+             (wA (if (fx> remA 0) (i64-vec-ref sd posA) 0))
+             (wB (if (fx> remB 0) (i64-vec-ref sd posB) 0)))
         (if (or (and (fx> remA 0) (fx= wA 0)) (and (fx> remB 0) (fx= wB 0)))
           (batch-fallback ctx)
           (let* ((kA (if (fx= remA 0) 1073741823 (fxshl (fxshr wA 27) 1)))
@@ -1197,7 +1195,7 @@
                                         (t (rgaidx-wb3 (rgatext-idx (scctx-d (batchctx2-sc ctx)))))))
                                   (wbn (u8-vec-len wb)))
                              (if (fx< bp wbn) (u8-vec-u16-at wb bp)
-                               (batch-wv-tail-ctx ctx bwt dsl ds))))))
+                               (batch-wv-tail-ctx ctx bwt dsl ds (fxshr wbn 1)))))))
                 (cond
                   ((fx= wv 0) (batch-fallback ctx))
                   ((and (fx= delb 0) (fx= (fxshr pr 35) 0))
@@ -1393,7 +1391,9 @@
     (if (null ops)
       (let ((sumA (fxand (fxshr ab 8) 255)) (maxA (fxand (fxshr ab 16) 255))
             (sumB (fxand (fxshr ab 32) 255)) (maxB (fxshr ab 40)))
-        (if (and (fx= sumA maxA) (fx= sumB maxB) (fx<= (fx+ sumA sumB) (scctx-mpend sc)) (fx<= (fxshr tn 12) (scctx-madd sc)))
+        (if (and (fx= sumA maxA) (fx= sumB maxB) (fx<= sumA 63) (fx<= sumB 63)
+                 (fx= (fx+ (fxshr tn 12) (fxand tn 4095)) (fx+ sumA sumB))
+                 (fx<= (fx+ sumA sumB) (scctx-mpend sc)) (fx<= (fxshr tn 12) (scctx-madd sc)))
           (launch-batch-2rep sc sdata ab tn rAB) (sc-fail sc)))
       (let ((rA1 (fxand rAB 33554431)) (rB1 (fxshr rAB 25)) (bAB (scctx-bAB sc)))
         (match (car ops)
@@ -1401,7 +1401,7 @@
            (let* ((n (string-length t0)) (r1 (fx+ r0 1))
                   (sb (cond ((fx= r1 rA1) 1) ((fx= r1 rB1) 65) (t 0)))
                   (ds (pid-s o0)))
-             (if (or (fx= sb 0) (fx< (fxor s0 (fxor (fx- s0 1) (fxor (fx- n 1) (fxor (fx- 6 n) (fxor l0 (fxor (fx- l0 1) (fx- 536870890 l0))))))) 0)
+             (if (or (fx= sb 0) (fx< (fxor (fx- n 1) (fxor (fx- 6 n) (fxor (fx- l0 1) (fx- 536870890 l0)))) 0)
                      (and (not (fx= o0 0)) (fx< (fxor o0 (fxor (fx- ds 1) (fx- 1048575 ds))) 0)))
                (sc-fail sc)
                (let* ((dr (if (fx= o0 0) 0 (pid-r o0))) (dsl (if (fx= o0 0) 0 (rslot-sc sc dr))))
@@ -1419,7 +1419,7 @@
           ((RgaDel r0 s0 l0 x0)
            (let* ((ds (pid-s x0)) (r1 (fx+ r0 1))
                   (sb (cond ((fx= r1 rA1) 1) ((fx= r1 rB1) 65) (t 0))))
-             (if (or (fx= sb 0) (fx< (fxor s0 (fxor (fx- s0 1) (fxor l0 (fxor (fx- l0 1) (fxor (fx- 536870890 l0) (fxor x0 (fxor (fx- x0 1) (fxor (fx- ds 1) (fx- 1048575 ds))))))))) 0))
+             (if (or (fx= sb 0) (fx< (fxor (fx- l0 1) (fxor (fx- 536870890 l0) (fxor (fx- x0 1) (fxor (fx- ds 1) (fx- 1048575 ds))))) 0))
                (sc-fail sc)
                (let* ((dr (pid-r x0)) (dsl (rslot-sc sc dr)))
                  (if (fx< dsl 0) (scatter-intern-retry sc ops sdata ab tn rAB dr)
