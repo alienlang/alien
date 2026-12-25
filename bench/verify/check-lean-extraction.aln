@@ -20,6 +20,7 @@
 (import cli :as cli)
 (import devtools.mod_path :as mp)
 (import lean_extract_manifest_ast :as lma)
+(import rv_layout :as lay)
 (import sh :as sh)
 (import sjson :as sjson)
 (import str :as s)
@@ -812,6 +813,15 @@
         (append (manifest-domains)
           (append (manifest-alien-s-and-os-extract)
             (append (manifest-os-core-and-ui) (manifest-os-net-and-vault))))))))
+
+;; Entries with every listed file at the path it has in tree root (see rv_layout.aln). One layout holds for all of them.
+(def- entries-in ((root str) (es (list CheckEntry))) -> (list CheckEntry) !fs-ro (entries-at (lay/tree-layout root) es))
+(def- entries-at ((l sym) (es (list CheckEntry))) -> (list CheckEntry)
+  (if (null es) nil (cons (entry-at l (car es)) (entries-at l (cdr es)))))
+(def- entry-at ((l sym) (e CheckEntry)) -> CheckEntry
+  (make-checkentry (checkentry-id e) (checkentry-kind e) (lay/homes-in l (checkentry-cmd-spec e))
+    (lay/homes-in l (checkentry-extracted e)) (lay/homes-in l (checkentry-watched e)) (lay/homes-in l (checkentry-proofs e))
+    (string-join (lay/homes-in l (s/split-str (checkentry-regen e) " ")) " ") (checkentry-suite-mode e) (checkentry-suite-flags e)))
 
 ;;; Safe regular-file reads, path validation, and transitive .aln import closure
 
@@ -2848,7 +2858,7 @@
 ;; Dispatch CLI options after argument parsing and root/trusted-mode validation.
 (def- dispatch-main ((opts any) (root str) (scripts-root str) (explicit-sroot bool) (trusted-mode bool) (jobs i64))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((mf (full-manifest))
+  (let* ((mf (entries-in root (full-manifest)))
          (files-opt (get opts "files"))
          (files-file (get opts "files-file"))
          (pos (get opts "_pos"))
@@ -2907,7 +2917,7 @@
                            (progn (print-err (cat "[FAIL] check-lean-extraction: " (cdr snap-r))) 1)
                            (let* ((target-root (car (cdr snap-r)))
                                   (eff-sroot (if explicit-sroot scripts-root target-root))
-                                  (rc (run-targeted-flow target-root eff-sroot mf changed jobs trusted-mode
+                                  (rc (run-targeted-flow target-root eff-sroot (entries-in target-root mf) changed jobs trusted-mode
                                         has-triggers-only (get opts "verify-affected-lean")
                                         (get opts "require-lean") (get opts "lean")))
                                   (_cl (cleanup-git-snapshot root (cdr snap-r))))
