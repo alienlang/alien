@@ -143,7 +143,11 @@
               (if (= w 8679950919446324594) (set! ep 134))
               (if (= w 8679950919446324583) (set! ep 164))))
           (if (= ep 0) (return 0))
-          (return (bit-or ep (shl tf32 24))))))
+          (return (bit-or ep (shl tf32 24))))))))
+
+;; Environment and device policy, independent of libc parsing and locale.
+(def xa-lt-env-src ()
+  '(
 
     ;; Strict ASCII digit parser for ALIEN_ML_LT_TUNE_MIN_HITS in [1, 1000000], default 2.
     (def lt_as_parse_tune_min_hits ((s (slice u8))) -> i64
@@ -214,7 +218,11 @@
               (if (or (< c 48) (> c 57)) (break))
               (if (< v 1000) (set! v (+ (* v 10) (- c 48)))))
             (set! i (+ i 1)))
-          (return (if (>= v 100) 1 0)))))
+          (return (if (>= v 100) 1 0)))))))
+
+;; Budget reservation and checked handle views.
+(def xa-lt-view-src ()
+  '(
 
     ;; Confirmation reserve: 0 if budget < 30ms, else max(budget / 6, 5ms) via exact u64 reciprocal.
     (def lt_as_confirm_reserve_ns ((budget_ns i64)) -> i64
@@ -297,16 +305,15 @@
       (if (or (u> n0 (- -1 p0)) (u> n1 (- -1 p1))) (return 1))
       (return (if (and (u< p0 (+ p1 n1)) (u< p1 (+ p0 n0))) 1 0)))
 
-    ;; Checks LtSlot at byte offset base in slots fits (dt, elems) with 256B alignment.
+    ;; Shared by plan callers, cached plain GEMM and full execution validation. Addresses are unsigned.
+    (def lt_as_slot_fits ((ptr i64) (numel i64) (dtype i64) (dt i64) (elems i64)) -> i64
+      (return (if (and (= dtype dt) (>= numel elems) (!= ptr 0) (= (bit-and ptr 255) 0)) 1 0)))
+
+    ;; Only present, device-resident slots may be used as operands.
     (def- lt_slot_fits_at ((slots (slice u8)) (base i64) (dt i64) (elems i64)) -> i64
-      (let ((fl i64 (field-get LtSlot flags slots base))
-            (ptr i64 (field-get LtSlot dev_ptr slots base)))
-        (if (or (!= (bit-and fl 3) 3)
-                (!= (field-get LtSlot dtype slots base) dt)
-                (< (field-get LtSlot numel slots base) elems)
-                (= ptr 0) (!= (bit-and ptr 255) 0))
-          (return 0))
-        (return 1)))
+      (if (!= (bit-and (field-get LtSlot flags slots base) 3) 3) (return 0))
+      (return (call-leaf lt_as_slot_fits (field-get LtSlot dev_ptr slots base) (field-get LtSlot numel slots base)
+                         (field-get LtSlot dtype slots base) dt elems)))
 
     ;; Checks whether slot at byte offset ba (bytes na) overlaps slot at bb (bytes nb) when present.
     (def- lt_slot_ov ((slots (slice u8)) (ba i64) (na i64) (bb i64) (nb i64)) -> i64
@@ -398,8 +405,11 @@
               (field-put! LtKey lda out 16 lda) (field-put! LtKey ldb out 16 ldb) (field-put! LtKey ldc out 16 ldc)
               (field-put! LtKey dtype out 16 dt) (field-put! LtKey ep out 16 ep)
               (field-put! LtKey tf32 out 16 tf32) (field-put! LtKey acc out 16 acc)
-              (return 0))))))
+              (return 0))))))))
 
+;; Descriptor geometry, transpose and pre-capture scratch sizing.
+(def xa-lt-desc-src ()
+  '(
     ;; Computes cuBLASLt MatmulDesc & MatrixLayout geometry for key.
     ;; transpose_first: 0 = none, 1 = stage first (B for BGRADB+tb=1, Lt BGRADA needs transa=N),
     ;; 2 = stage second (A for BGRADA+ta=0, Lt BGRADB needs transb=T: stages col-major [K,M] -> [M,K] ld=M).
@@ -518,8 +528,11 @@
                   (field-put! LtCgScratch a_elems out 0 a_el)
                   (field-put! LtCgScratch b_elems out 0 b_el)
                   (field-put! LtCgScratch c_elems out 0 c_el)
-                  (return 1))))))))
+                  (return 1))))))))))
 
+;; Kernel eligibility and trial workspace layout.
+(def xa-lt-select-src ()
+  '(
     ;; Fused sm_80 GEMM+bias+SiLU eligibility, tile (32/64/128), grid, bx, and fn_idx (0..11).
     (def lt_as_silu_plan ((key (slice u8)) (env_force2 i64) (out (slice u8 mut))) -> i64
       (if (or (< (len key) 48) (< (len out) 48)) (return 0))
@@ -605,8 +618,11 @@
               (field-put! LtSelPlan try_sweep out 0 try_sw)
               (field-put! LtSelPlan budget_ns out 0 bud)
               (field-put! LtSelPlan confirm_ns out 0 (call-leaf lt_as_confirm_reserve_ns bud))
-              (return 1)))))))
+              (return 1)))))))))
 
+;; Plain tuning, reduction and measurement primitives.
+(def xa-lt-plain-src ()
+  '(
     ;; Plain GEMM autotune config: flags = bit0=is_bw_bf16, bit1=tf32, bit2=has_gemm_ex.
     (def lt_as_plain_tune_cfg ((m i64) (n i64) (k i64) (flags i64) (out (slice u8 mut))) -> i64
       (if (< (len out) 32) (return 0))
@@ -723,8 +739,11 @@
               (progn (put-u16! ht (shl pos 1) v) (return 0))))
           (set! p (+ p 1)))
         (put-u16! ht (shl slot 1) v)
-        (return 0)))
+        (return 0)))))
 
+;; Entry lookup and algorithm hashing.
+(def xa-lt-lookup-src ()
+  '(
     ;; O(1) self-validating hash lookup + exact LRU scan fallback across RtLtEntry[0..count).
     (def lt_as_cache_lookup ((entries (slice u8)) (ht (slice u8 mut)) (meta (slice u8 mut))) -> i64
       (if (or (< (len meta) 112) (< (len entries) 0) (< (len ht) 0)) (return -1))
@@ -790,8 +809,11 @@
         (while (< i 8)
           (if (!= (load-u64 a (+ oa (shl i 3))) (load-u64 b (+ ob (shl i 3)))) (return 0))
           (set! i (+ i 1)))
-        (return 1)))
+        (return 1)))))
 
+;; Merge and compare representatives without sorting candidate lists.
+(def xa-lt-merge-src ()
+  '(
     ;; O(N) open-addressing 256-slot hash dedup replacing O(N^2) rt_lt_merge_heuristics.
     ;; work[0..32): stride, count, cap, n_extra; work[32..544): u16 ht[256]; work[544..800): u32 keep[64].
     ;; Returns number of indices from extra written into work[544..).
@@ -847,8 +869,11 @@
                (= (load-u64 a (+ oa 32)) (load-u64 b (+ ob 32)))
                (= (load-u64 a (+ oa 40)) (load-u64 b (+ ob 40))))
         (return 1))
-      (return 0))
+      (return 0))))
 
+;; Family and sibling selection.
+(def xa-lt-family-src ()
+  '(
     ;; Finds nearest-M-bucket sibling entry in lt->entries[0..cap) (or -1).
     (def lt_as_bucket_sibling ((entries (slice u8)) (meta (slice u8 mut))) -> i64
       (if (or (< (len meta) 112) (< (len entries) 0)) (return -1))
@@ -970,7 +995,11 @@
         (put-u16! tbkt (+ 3240 (shl gid 1)) (bit-and sc_cnt 65535))
         (put-u32! tbkt 8 (bit-and (+ (sar (shl (load-u32 tbkt 8) 32) 32) sc_cnt) 4294967295))
         (put-u64! tbkt 0 (bit-or (load-u64 tbkt 0) (shl 1 b)))
-        (return 1)))
+        (return 1)))))
+
+;; Select reclaimable transpose leases and size replacement buffers.
+(def xa-lt-reclaim-src ()
+  '(
 
     ;; O(1) dead-graph gid selector for transpose scratch >= bytes (unlinks chosen gid, skips in_use).
     ;; Bounded loops + strict gid validation guarantee termination even on corrupted RtLtTbktState buffers.
@@ -1037,3 +1066,221 @@
             (if (u< sz smallest) (progn (set! smallest sz) (set! target s))))
           (set! s (+ s 1)))
         (return target)))))
+
+;; Tuning budget inputs, plain sampling policy and event sequencing. The C side owns clocks and device calls.
+(def xa-lt-trial-src ()
+  '(
+    ;; Fill the tuning request from bounded environment strings. Only an exact '1' opts into BF16 sweeps.
+    (def lt_as_trial_plan ((req (slice u8 mut)) (ws i64) (budget (slice u8)) (sweep (slice u8))
+                           (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? out) (< (len req) 96) (< (len out) 64)
+              (and (> (len budget) 0) (slice-null? budget)) (and (> (len sweep) 0) (slice-null? sweep))) (return 0))
+      (let ((fl i64 (bit-and (field-get LtSelReq flags req 0) -49)))
+        (if (and (= (len sweep) 1) (= (at sweep 0) 49)) (set! fl (bit-or fl 16)))
+        (if (> (len budget) 0) (set! fl (bit-or fl 32)))
+        (field-put! LtSelReq flags req 0 fl)
+        (field-put! LtSelReq env_budget_ns req 0 (call-leaf lt_as_parse_budget_ns budget))
+        (return (call-leaf lt_as_select_plan req ws out))))
+
+    ;; Plan once per plain search, not once per timed candidate.
+    (def lt_as_plain_search ((key (slice u8)) (arch (slice u8)) (gemm_ex i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? key) (< (len key) 48) (slice-null? out) (slice-null? arch)) (return 0))
+      (let ((fl i64 (if (!= gemm_ex 0) 4 0)))
+        (if (and (= (field-get LtKey dtype key 0) 8) (!= (call-leaf lt_as_sm_ge_100 arch) 0))
+          (set! fl (+ fl 1)))
+        (if (!= (field-get LtKey tf32 key 0) 0) (set! fl (+ fl 2)))
+        (return (call-leaf lt_as_plain_tune_cfg (call-leaf w3_sext32 (field-get LtKey m key 0))
+                          (call-leaf w3_sext32 (field-get LtKey n key 0))
+                          (call-leaf w3_sext32 (field-get LtKey k key 0)) fl out))))
+
+    ;; A trial advances one driver operation at a time. State words: warmups, samples, reps, plain,
+    ;; previous action, current sample and remaining launches. Feedback is zero for success.
+    (def lt_as_trial_step ((state (slice u8 mut)) (feedback i64)) -> i64
+      (if (or (slice-null? state) (< (len state) 56)) (return 0))
+      (let ((warm i64 (load-u64 state 0)) (n i64 (load-u64 state 8)) (reps i64 (load-u64 state 16))
+            (plain i64 (load-u64 state 24)) (prev i64 (load-u64 state 32)) (idx i64 (load-u64 state 40))
+            (left i64 (load-u64 state 48)) (next i64 0))
+        (if (or (u> warm 2) (and (!= n 1) (!= n 2) (!= n 3) (!= n 5)) (<= reps 0) (> reps 4)
+                (u>= idx n) (u> left reps) (u> prev 8) (u> plain 1)
+                (and (= prev 3) (= warm 0) (= left 0))) (return 0))
+        ;; 0 stop, -1 poison, -2 drain stream, -3 drain via event, 9 median.
+        (if (!= feedback 0)
+          (progn
+            (if (or (= prev 1) (= prev 2) (= prev 5))
+              (return (if (and (= prev 2) (= plain 0) (!= left 0)) -3 0)))
+            (if (and (= prev 7) (= feedback 1)) (return 0))
+            (if (and (= prev 8) (= feedback 2)) (return 0))
+            (if (= plain 0) (return -2))
+            (if (or (and (= prev 3) (= feedback 15)) (and (= prev 8) (= feedback 1))) (return 0))
+            (return -1)))
+        ;; 1 initial budget, 2 budget before next warmup/sample, 3 launch, 4 start record,
+        ;; 5 plain post-launch budget, 6 stop record, 7 wait, 8 elapsed time.
+        (if (= prev 0) (set! next 1))
+        (if (= prev 1) (set! next 2))
+        (if (= prev 2) (set! next (if (> warm 0) 3 4)))
+        (if (= prev 3)
+          (if (> warm 0)
+            (progn (set! warm (- warm 1)) (set! left 1) (set! next 2))
+            (progn (set! left (- left 1)) (set! next (if (> left 0) 3 (if (!= plain 0) 5 6))))))
+        (if (= prev 4) (progn (set! left reps) (set! next 3)))
+        (if (= prev 5) (set! next 6))
+        (if (= prev 6) (set! next 7))
+        (if (= prev 7) (progn (set! left 0) (set! next 8)))
+        (if (= prev 8) (progn (set! idx (+ idx 1)) (set! next (if (= idx n) 9 2))))
+        (put-u64! state 0 warm) (put-u64! state 32 next)
+        (put-u64! state 40 idx) (put-u64! state 48 left)
+        (return next)))))
+
+;; Prepare graph and tuning worklists entirely on the host, before allocating any device scratch.
+(def xa-lt-work-src ()
+  '(
+    ;; Compact eligible u16 indices in place. Return (max_bytes << 16) | count, bounded by two 2 GiB caps.
+    (def lt_as_pending_layout ((entries (slice u8)) (ids (slice u8 mut)) (n i64) (cap i64) (work (slice u8 mut))) -> i64
+      (if (or (slice-null? entries) (slice-null? ids) (slice-null? work) (< (len entries) 81920)
+              (u> n 256) (< (len ids) (* n 2)) (u> cap 2147483648) (< (len work) 64)) (return 0))
+      (let ((i i64 0) (kept i64 0) (peak i64 0))
+        (while (< i n)
+          (let ((idx i64 (load-u16 ids (* i 2))))
+            (if (< idx 256)
+              (let ((key (slice u8) (slice-sub entries (+ (* idx 320) 8) 48)))
+                (if (!= (call-leaf lt_as_cgraph_scratch_layout key cap work) 0)
+                  (let ((bytes i64 (field-get LtCgScratch total work 0)))
+                    (put-u16! ids (* kept 2) idx)
+                    (set! kept (+ kept 1))
+                    (if (> bytes peak) (set! peak bytes)))))))
+          (set! i (+ i 1)))
+        (return (bit-or (shl peak 16) kept))))
+
+    ;; Extend a preference list with distinct algorithms. The two driver buffers and workspace are disjoint.
+    (def lt_as_append_heuristics ((out (slice u8 mut)) (count i64) (cap i64) (extra (slice u8)) (n i64)
+                                  (work (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (slice-null? extra) (slice-null? work) (u> cap 64) (u>= count cap)
+              (u> n 64) (< (len out) (* cap 96)) (< (len extra) (* n 96)) (< (len work) 800)) (return count))
+      (put-u64! work 0 96) (put-u64! work 8 count) (put-u64! work 16 cap) (put-u64! work 24 n)
+      (let ((kept i64 (call-leaf lt_as_merge_heuristics out extra work)) (i i64 0))
+        (while (< i kept)
+          (let ((src i64 (load-u32 work (+ 544 (* i 4)))))
+            (slice-memmove! out (* (+ count i) 96) extra (* src 96) 96))
+          (set! i (+ i 1)))
+        (return (+ count kept))))
+
+    ;; Choose the first zero-workspace success in a bounded query. Driver state is independent of call status.
+    (def lt_as_cache_fallback ((entry (slice u8 mut)) (hs (slice u8)) (first i64) (count i64)) -> i64
+      (if (or (slice-null? entry) (slice-null? hs) (< (len entry) 320) (u> count 64) (u>= first count)
+              (< (len hs) (* count 96))) (return 0))
+      (let ((i i64 first))
+        (while (< i count)
+          (let ((off i64 (* i 96)))
+            (if (and (= (load-u32 hs (+ off 72)) 0) (= (load-u64 hs (+ off 64)) 0))
+              (progn (slice-memmove! entry 160 hs off 64) (put! entry 304 1) (return 1))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Select the correct workspace and fallback for plain dispatch. Only RETRY consumes a try.
+    ;; result: -1 before tuning, 0 settled, 1 busy, 2 retry. Return bits: classic, needs workspace, deterministic algo.
+    (def lt_as_plain_action ((entry (slice u8 mut)) (det i64) (result i64)) -> i64
+      (if (or (slice-null? entry) (< (len entry) 320) (< result -1) (> result 2)) (return 0))
+      (if (>= result 0)
+        (let ((done i64 (if (= result 0) 1 0)))
+          (if (= result 2)
+            (let ((tries i64 (bit-and (+ (load-u32 entry 312) 1) 4294967295)))
+              (put-u32! entry 312 tries)
+              (if (>= tries 3) (set! done 1))))
+          (put! entry 307 done)))
+      (let* ((classic i64 (if (and (= det 0) (!= (at entry 306) 0)) 1 0))
+             (use_det i64 (if (and (!= det 0) (!= (at entry 305) 0)) 1 0))
+             (ws i64 (load-u64 entry (+ 288 (* use_det 8)))))
+        (return (+ classic (+ (if (!= ws 0) 2 0) (* use_det 4))))))
+
+    ;; Compute launch geometry for pre-capture scratch slots. Each row is device address, elements, bytes.
+    (def lt_as_scratch_slots ((key (slice u8)) (base i64) (cap i64) (work (slice u8 mut)) (slots (slice u8 mut))) -> i64
+      (if (or (slice-null? key) (slice-null? work) (slice-null? slots) (< (len slots) 96)
+              (= base 0) (!= (bit-and base 255) 0) (u> cap 2147483648)
+              (= (call-leaf lt_as_cgraph_scratch_layout key cap work) 0)
+              (u> base (- -1 (field-get LtCgScratch total work 0)))) (return 0))
+      (let ((i i64 0) (ptr i64 base))
+        (while (< i 4)
+          (let* ((bytes i64 (load-u64 work (* i 8))) (off i64 (* i 24))
+                 (nel i64 (if (= i 2) (field-get LtKey n key 0) (load-u64 work (if (= i 3) 56 (+ 40 (* i 8)))))))
+            (put-u64! slots off ptr) (put-u64! slots (+ off 8) nel) (put-u64! slots (+ off 16) bytes)
+            (set! ptr (+ ptr bytes)))
+          (set! i (+ i 1)))
+        (return 1)))))
+
+;; Bind generic cache algorithms to the pinned production layouts. No pointer escapes the caller.
+(def xa-lt-table-src ()
+  '(
+    ;; Complete an unpacked plan key without overwriting any explicit leading dimension.
+    (def lt_as_pack_key ((key (slice u8 mut))) -> i64
+      (if (or (slice-null? key) (< (len key) 48)) (return 0))
+      (let ((ignored i64 (call-leaf lt_norm_key_at key 0))) (return 1)))
+
+    ;; Lookup returns a hit index or the bitwise complement of the replacement index.
+    (def lt_as_find_entry ((entries (slice u8)) (ht (slice u8 mut)) (meta (slice u8 mut)) (count i64)) -> i64
+      (if (or (slice-null? entries) (slice-null? ht) (slice-null? meta) (< (len meta) 112)) (return -1))
+      (field-put! LtCacheMeta used_off meta 0 0)
+      (let ((cap i64 (if (= (len entries) 81920) 256 512)))
+        (if (or (!= (len entries) (* cap 320)) (!= (len ht) (* cap 4))) (return -1))
+        (field-put! LtCacheMeta stride meta 0 320)
+        (field-put! LtCacheMeta key_off meta 0 8)
+        (field-put! LtCacheMeta count meta 0 count)
+        (field-put! LtCacheMeta cap meta 0 cap)
+        (field-put! LtCacheMeta ht_mask meta 0 (- (* cap 2) 1))
+        (let ((idx i64 (call-leaf lt_as_cache_lookup entries ht meta)))
+          (if (< idx 0) (return -1))
+          (return (if (= (field-get LtCacheMeta is_hit meta 0) 0) (- -1 idx) idx)))))
+
+    ;; Choose a usable sibling, protecting it from the next cache eviction before descriptor checks.
+    (def lt_as_touch_sibling ((entries (slice u8 mut)) (meta (slice u8 mut)) (tick i64)) -> i64
+      (if (or (slice-null? entries) (slice-null? meta) (< (len meta) 112) (!= (len entries) 81920)) (return -1))
+      (field-put! LtSibMeta used_off meta 0 0)
+      (field-put! LtSibMeta stride meta 0 320)
+      (field-put! LtSibMeta key_off meta 0 8)
+      (field-put! LtSibMeta op_off meta 0 56)
+      (field-put! LtSibMeta tr_off meta 0 88)
+      (field-put! LtSibMeta cap meta 0 256)
+      (let ((idx i64 (call-leaf lt_as_bucket_sibling entries meta)))
+        (if (>= idx 0) (put-u64! entries (* idx 320) tick))
+        (return idx)))
+
+    ;; Reset only an evicted family. Preserve tried and warm state across M and lda changes.
+    (def lt_as_touch_family ((fams (slice u8 mut)) (meta (slice u8 mut)) (tick i64)) -> i64
+      (if (or (slice-null? fams) (slice-null? meta) (< (len meta) 112) (!= (len fams) 37120)) (return -1))
+      (field-put! LtSibMeta key_off meta 0 0)
+      (field-put! LtSibMeta stride meta 0 1160)
+      (field-put! LtSibMeta used_off meta 0 48)
+      (field-put! LtSibMeta cap meta 0 32)
+      (let* ((idx i64 (call-leaf lt_as_family_find fams meta)) (off i64 (* idx 1160)))
+        (if (< idx 0) (return -1))
+        (if (= (field-get LtSibMeta rsv meta 0) 0)
+          (progn (slice-memmove! fams off meta 64 48) (slice-memset! fams (+ off 56) 0 1104)))
+        (put-u64! fams (+ off 48) tick)
+        (return idx)))
+
+    ;; Claim the lowest untried bucket before querying the driver. Failed queries stay tried.
+    (def lt_as_family_next ((fam (slice u8 mut)) (key (slice u8 mut)) (fp32 i64)) -> i64
+      (if (or (slice-null? fam) (slice-null? key) (< (len fam) 1160) (< (len key) 48)) (return -1))
+      (let* ((tried i64 (load-u32 fam 60)) (todo i64 (bit-and (bit-xor tried -1) 131071))
+             (dt i64 (field-get LtKey dtype key 0)))
+        (if (= todo 0) (return -1))
+        (let* ((b i64 (ctz todo)) (m i64 (shl 1 b))
+               (req i64 (if (and (!= fp32 0) (or (= dt 7) (= dt 8))) 4 1)))
+          (put-u32! fam 60 (bit-or tried m))
+          (field-put! LtKey m key 0 m)
+          (field-put! LtKey lda key 0 (if (!= (field-get LtKey ta key 0) 0) m (field-get LtKey k key 0)))
+          (return (bit-or (shl req 8) b)))))
+
+    ;; Publish only a successful workspace-bounded representative; invalidate its previous warm bit.
+    (def lt_as_family_commit ((fam (slice u8 mut)) (b i64) (hs (slice u8)) (count i64)) -> i64
+      (if (or (slice-null? fam) (slice-null? hs) (< (len fam) 1160) (u>= b 17) (< (len hs) 384)) (return 0))
+      (let ((i i64 0) (bit i64 (shl 1 b)))
+        (while (and (< i count) (< i 4))
+          (let ((off i64 (* i 96)))
+            (if (and (= (load-u32 hs (+ off 72)) 0) (u<= (load-u64 hs (+ off 64)) 33554432))
+              (progn
+                (slice-memmove! fam (+ 72 (* b 64)) hs off 64)
+                (put-u32! fam 56 (bit-or (load-u32 fam 56) bit))
+                (put-u32! fam 64 (bit-and (load-u32 fam 64) (bit-xor bit -1)))
+                (return 1))))
+          (set! i (+ i 1)))
+        (return 0)))))

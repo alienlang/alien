@@ -395,7 +395,7 @@
                                 "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
                                 "--visibility" "hidden"
                                 "--src" "ext/ml/kernels/rt_cublaslt_leaves.aln"
-                                "--quoted-def" "xa-lt-layout-src,xa-lt-parse-src,xa-lt-plan-src,xa-lt-cache-src,xa-lt-lease-src"
+                                "--quoted-def" "auto"
                                 "--out" leaf-o "--alien" alien "--verifier" verifier) ""))
          (_cb (assert-true (cat "build rt_cublaslt_leaves.o: " (at rb 1) (at rb 2)) (fx= (at rb 0) 0)))
          (po-o (sh/path-join tmpdir "rt_w7_planops_leaves.o"))

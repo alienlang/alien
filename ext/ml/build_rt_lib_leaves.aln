@@ -370,7 +370,7 @@
                    (cons "rt_safetensors_leaves" "xa-st-layout-src,xa-st-core-src,xa-st-quant-src,xa-st-writer-src")
                    (cons "rt_bulk_io_leaves" "xa-bio-layout-src,xa-bio-wire-src,xa-bio-dma-src,xa-bio-proto-src")))
         (w3b (list (cons "rt_cublas_leaves" "xa-cb-layout-src,xa-cb-core-src")
-                   (cons "rt_cublaslt_leaves" "xa-lt-layout-src,xa-lt-parse-src,xa-lt-plan-src,xa-lt-cache-src,xa-lt-lease-src")
+                   (cons "rt_cublaslt_leaves" "auto")
                    (cons "rt_cublaslt_fp8_leaves" "xa-fp8-layout-src,xa-fp8-util-src,xa-fp8-plan-src,xa-fp8-tune-src")
                    (cons "rt_cublaslt_fp4_leaves" "xa-fp4-layout-src,xa-fp4-core-src,xa-fp4-plan-src")))
         (w3c (list (cons "rt_dist_hostred_8gpu_leaves" "xa-w3-parse-i64-src,xa-hr8-layout-src,xa-hr-core-src,xa-s8-util-src,xa-s8-ops-src,xa-s8-moe-src")
