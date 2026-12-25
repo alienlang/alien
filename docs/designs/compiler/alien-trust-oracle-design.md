@@ -160,7 +160,7 @@ Every mutation gate in Layers A, B, and C enforces `planned > 0 && executed == p
   - `tools/lean/{typed/xa_lean_contracts,boxed/xa_lean_pipeline,traits/xa_lean_record_traits}.aln` & `tools/xa_lean.aln` (`+73 LOC` for `--obligations-out` and `xal-t15-emit-methods`).
   - `tools/opt/xa_opt_lean.aln` (`+15 LOC` for `O(1)` suffix map); `bench/verify/run_verify.aln` (`+20 LOC` for `rv-lean-argv`).
 - **New modules:** `bench/verify/tcb_profiles_v1.json`, `lib/trust_verdict.aln` (`<= 1,760 LOC`, zero imports), `tools/alien_cli/xa_cli_verdict.aln` (`<= 920 LOC`), `tools/scripts/verify_verdict_sidecars.aln` (`<= 580 LOC`), `tools/scripts/alien_cache_oracle.aln` (`<= 1,800 LOC`), and `tests/trust/{run_trust_gates,cache_oracle_test,verdict_sidecar_test,mutate_verify_gate,mutate_lean_gate,mutate_ir_verify_gate}.aln`.
-- **Sync lists:** Update `Makefile` `CLI_MODULES`, `tests/alien_s/run_alien_s_num_selftest.aln`, `tests/multi_target/elf_stream_and_acr_android_r16_test.aln`, `tools/scripts/check-test-hygiene.aln`, `tools/xa_run_tests.aln`, `tools/xa_run_tests_lib.aln`, and CI workflow files.
+- **Sync lists:** Update `Makefile` `CLI_MODULES`, `tests/alien_s/run_alien_s_num_selftest.aln`, `tests/multi_target/lib_objects/elf_stream_and_acr_android_r16_test.aln`, `tools/scripts/check-test-hygiene.aln`, `tools/xa_run_tests.aln`, `tools/xa_run_tests_lib.aln`, and CI workflow files.
 
 ## 6. Implementation Waves and Verification Gates
 

@@ -1068,7 +1068,7 @@
     "write-stdout" "xa-jit-call" "xa-jit-sandbox" "xa-jit-sandbox-isolated" "xa-jit-sandbox-stats" "xa-try"
     "xa-write-elf-raw"
     ;; Later xa-air-rt-bclo-table closures (typed byte views, column and beam kernels, io_uring, Wave-T21 vec-*, the
-    ;; Wave-13 float builtins); tests/multi_target/irv_regress_test.aln checks that this list keeps mirroring the table.
+    ;; Wave-13 float builtins); tests/multi_target/toolchain/irv_regress_test.aln checks that this list keeps mirroring the table.
     "bytes-aes128-cbc-mac" "bytes-aes128-ctr32be" "bytes-aes128-ccm-star-seal" "bytes-aes128-ccm-star-open"
     "bytes-aes128-ecb-block" "bytes-aes128-ecb-decrypt-block"
     "bytes-aes128-gcm-seal" "bytes-aes128-gcm-open" "bytes-aes128-gcm-seal-iv" "bytes-aes128-gcm-open-iv"

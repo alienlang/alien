@@ -1,0 +1,168 @@
+;;; tests/multi_target/leaf_cabi/leaf_cabi_g2w1.aln -- Expanded leaf promoter 3-arch parity, MT, and fuzz suite:
+;;;   1. Section 6.3 qualify.aln --obj across x86-64-linux, aarch64-linux, and x86-64-pc-windows-msvc --win64-leaf-tier2
+;;;      (100% 3-arch tier parity: 13 Tier-1 + 4 Tier-2 + 7 fail-closed Tier-0 negative controls).
+;;;   2. Live fast-vs-slow == C-ref parity, real Tier-2 cold-error bailouts, 8-thread MT & 5,120-iter fuzz on
+;;;      x86-64-linux (gs:), x86-64-linux --lib-tc=r15, x86-64-linux-android, and freestanding aarch64-linux (qemu-aarch64).
+;;;   3. Live Win64 COFF ms_abi execution (--win64-leaf-tier2): zero TlsGetValue calls, LastError preserved, real bailouts.
+
+(module leaf_cabi_g2w1
+  (import sh :as sh)
+  (import str :as s)
+  (export g2w1-run)
+
+  (def g2-chk (st name ok) !io
+    (if ok
+      (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st) (nth 3 st)))
+      (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st) (nth 3 st)))))
+
+  (def g2-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1) (nth 3 st))))
+
+  (def g2-opt-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (nth 2 st) (fx+ (nth 3 st) 1))))
+
+  (def g2-run-cmd (argv) (!fs-ro !exec) (sh/exec-timeout 180 nil argv ""))
+  (def g2-ok-p (r) (fx= (at r 0) 0))
+  (def g2-out (r) (cat (at r 1) (at r 2)))
+  (def g2-fix () "tests/multi_target/fixtures/leaf_cabi")
+
+  (def g2-tool (env names fbs) (!fs-ro !exec)
+    (let ((v (sh/getenv env))) (if (and (stringp v) (sh/file-p v)) v (g2-tool-scan names fbs))))
+  (def g2-tool-scan (names fbs) (!fs-ro !exec)
+    (cond
+      ((pairp names) (let ((p (sh/which (car names)))) (if (and (stringp p) (fx> (len p) 0)) p (g2-tool-scan (cdr names) fbs))))
+      ((pairp fbs) (if (sh/file-p (car fbs)) (car fbs) (g2-tool-scan nil (cdr fbs))))
+      (t nil)))
+
+  (def g2-build-res (alien src tgt flags out) (!fs-ro !exec)
+    (g2-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
+
+  (def g2-expect ()
+    "g2_err_post_load=2,g2_lut_then_err=2,g2_scratch_then_err=2,g2_scratch_512_u8=1,g2_scratch_2048_i32=1,g2_scratch_f64=1,g2_scratch_f64_negzero=1,g2_scratch_two_1024=1,g2_xxh64_u64=1,g2_xxh64_i64=1,g2_skip_json_ws=1,g2_find_json_special=1,g2_span_eq=2,g2_write_leb128=1,g2_read_leb128=1,g2_write_zigzag=1,g2_read_zigzag=1,g2_neg_write_then_err=0,g2_neg_two_1536=0,g2_neg_write_leb_i64=0,g2_neg_f64_inexact_int=0,g2_neg_fp_then_err=0,g2_neg_popcnt_then_err=0,g2_neg_call_then_err=0")
+
+  (def g2-slow-names ()
+    '("g2_err_post_load" "g2_lut_then_err" "g2_scratch_then_err" "g2_scratch_512_u8"
+      "g2_scratch_2048_i32" "g2_scratch_f64" "g2_scratch_f64_negzero" "g2_scratch_two_1024"
+      "g2_xxh64_u64" "g2_xxh64_i64" "g2_skip_json_ws" "g2_find_json_special"
+      "g2_span_eq" "g2_write_leb128" "g2_read_leb128" "g2_write_zigzag" "g2_read_zigzag"))
+
+  (def g2-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"))
+      (let ((n (car ns)))
+        (g2-slow-flags-loop (cdr ns)
+          (cons (cat "--globalize-symbol=xa_lf_slow_" n)
+            (cons (cat "--globalize-symbol=lf_slow_" n)
+              (cons (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n) acc)))))))
+
+  (def g2-slow-flags () (g2-slow-flags-loop (g2-slow-names) nil))
+
+  (def g2-qualify (st alien dir tag tgt extra) (!io !fs-ro !exec)
+    (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
+           (obj (cat dir "/g2w1_q_" tag ".o"))
+           (arun (cat alien "-run"))
+           (br (g2-build-res alien src tgt
+                 (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (qr (if (g2-ok-p br)
+                 (g2-run-cmd (list arun "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln" "--obj" obj (g2-expect)))
+                 br))
+           (ok (and (g2-ok-p br) (g2-ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+      (if (not ok) (print (cat "    g2w1-qualify-" tag ": rc=" (str (at qr 0)) " " (s/trim (g2-out qr)))) nil)
+      (g2-chk st (cat "G2W1 qualify " tgt ": 17/17 promoted (13 T1 + 4 T2 + 7 neg T0), 0 calls/TC in fast, metadata & unwind clean") ok)))
+
+  (def g2-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
+    (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
+           (host (cat (g2-fix) "/host_g2w1.aln"))
+           (stub (cat (g2-fix) "/cabi_x64_stub.c"))
+           (hobj (cat dir "/g2w1_x64_host.o"))
+           (obj (cat dir "/g2w1_" tag ".o"))
+           (gobj (cat dir "/g2w1_" tag "_g.o"))
+           (exe (cat dir "/g2w1_" tag "_exe"))
+           (br (g2-build-res alien src tgt
+                 (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (hr (cond ((not (g2-ok-p br)) br)
+                     ((sh/file-p hobj) (vec 0 "" ""))
+                     (t (g2-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib" "--lib-prefix" "mt_"
+                                      "--lib-dir" (g2-fix) "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
+           (gr (if (g2-ok-p hr) (g2-run-cmd (append (cons oc (g2-slow-flags)) (list obj gobj))) hr))
+           (lr (if (g2-ok-p gr) (g2-run-cmd (list gcc "-std=gnu11" "-O2" "-DCABI_MT_LIB_HOST" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
+           (rx (if (g2-ok-p lr) (g2-run-cmd (list exe)) lr))
+           (ok (and (g2-ok-p lr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_OK"))))
+      (if (not ok) (print (cat "    g2w1-" tag ": rc=" (str (at rx 0)) " " (s/trim (g2-out rx)))) nil)
+      (g2-chk st (cat "G2W1 live " tag ": --verify-ir, 17/17 fast == slow == C ref, R8e bailouts, 8T MT + fuzz + 7 neg T0") ok)))
+
+  ;; Live freestanding AArch64 parity arm under qemu-aarch64 (0-TLS fast check + real Tier-2 bailouts).
+  (def g2-live-a64 (st alien dir) (!io !fs-ro !exec)
+    (let* ((oc (g2-tool "A64_OBJCOPY" '("llvm-objcopy" "aarch64-linux-gnu-objcopy")
+                 '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/aarch64-linux-gnu-objcopy")))
+           (clang (g2-tool "CLANG" '("clang") '("/opt/llvm/bin/clang" "/usr/bin/clang")))
+           (lld (g2-tool "LLD" '("ld.lld") '("/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld")))
+           (qemu (sh/find-qemu-aarch64)))
+      (if (or (null oc) (null clang) (null lld) (null qemu))
+        (g2-opt-skip st "G2W1 live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
+        (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
+               (host (cat (g2-fix) "/host_g2w1.aln"))
+               (stub (cat (g2-fix) "/cabi_a64_stub.c"))
+               (obj (cat dir "/g2w1_a64.o"))
+               (gobj (cat dir "/g2w1_a64_g.o"))
+               (ho (cat dir "/g2w1_a64_host.o"))
+               (so (cat dir "/g2w1_a64_stub.o"))
+               (exe (cat dir "/g2w1_a64_exe"))
+               (br (g2-build-res alien src "aarch64-linux"
+                     '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
+               (gr (if (g2-ok-p br) (g2-run-cmd (append (cons oc (g2-slow-flags)) (list obj gobj))) br))
+               (hr (if (g2-ok-p gr)
+                     (g2-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (g2-fix)
+                                   "--caps" "io,ffi" "--out-obj" ho "--file" host))
+                     gr))
+               (cr (if (g2-ok-p hr)
+                     (g2-run-cmd (list clang "--target=aarch64-linux-gnu"
+                                   "-ffreestanding" "-fno-stack-protector" "-nostdlib"
+                                   "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
+                     hr))
+               (lr (if (g2-ok-p cr) (g2-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
+               (rx (if (g2-ok-p lr) (g2-run-cmd (list qemu exe)) lr))
+               (ok (and (g2-ok-p lr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_OK"))))
+          (if (not ok) (print (cat "    g2w1-a64: rc=" (str (at rx 0)) " " (s/trim (g2-out rx)))) nil)
+          (g2-chk st "G2W1 live aarch64-linux (qemu-aarch64): --verify-ir, 17/17 0-TLS fast paths + real R8e bailouts + 7 neg T0" ok)))))
+
+  (def g2-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
+    (let* ((src (cat (g2-fix) "/pc_g2w1.aln"))
+           (host (cat (g2-fix) "/host_g2w1_win64.aln"))
+           (bridge (cat (g2-fix) "/win64_msabi_bridge.c"))
+           (obj (cat dir "/g2w1_win64.obj"))
+           (hobj (cat dir "/g2w1_win64_host.o"))
+           (exe (cat dir "/g2w1_win64_exe"))
+           (br (g2-build-res alien src "x86-64-pc-windows-msvc"
+                 '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--win64-leaf-tier2") obj))
+           (hr (if (g2-ok-p br)
+                 (g2-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (g2-fix)
+                               "--caps" "io,fs-ro,ffi" "--out-obj" hobj "--file" host))
+                 br))
+           (cr (if (g2-ok-p hr) (g2-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj bridge "-lm" "-pthread")) hr))
+           (rx (if (g2-ok-p cr) (g2-run-cmd (list exe obj)) cr))
+           (ok (and (g2-ok-p cr) (g2-ok-p rx) (s/contains (at rx 1) "G2W1_WIN64_OK"))))
+      (if (not ok) (print (cat "    g2w1-win64: rc=" (str (at rx 0)) " " (s/trim (g2-out rx)))) nil)
+      (g2-chk st "G2W1 live Win64 COFF ms_abi (--win64-leaf-tier2): --verify-ir, 17/17 zero-TlsGetValue + LastError + real Tier-2 bailouts" ok)))
+
+  (def g2w1-run (st _comp alien dir) (!io !fs !fs-ro !exec)
+    (let* ((od (g2-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+           (dd (g2-tool "LLVM_DWARFDUMP" '("llvm-dwarfdump") '("/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump")))
+           (oc (g2-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
+           (gcc (g2-tool "CC" '("gcc" "cc" "clang") '("/usr/bin/gcc" "/usr/bin/cc" "/usr/bin/clang")))
+           (sq (if (or (null od) (null dd))
+                 (g2-opt-skip st "G2W1 qualify (3 targets)" "llvm-objdump or llvm-dwarfdump")
+                 (g2-qualify (g2-qualify (g2-qualify st alien dir "x64" "x86-64-linux" nil)
+                               alien dir "a64" "aarch64-linux" nil)
+                   alien dir "w64" "x86-64-pc-windows-msvc" '("--win64-leaf-tier2"))))
+           (sx (if (or (null oc) (null gcc))
+                 (g2-skip sq "G2W1 live x86-64 ELF suite" "objcopy or gcc")
+                 (g2-live-x64 (g2-live-x64 (g2-live-x64 sq alien oc gcc dir "sysv" "x86-64-linux" nil)
+                                alien oc gcc dir "r15" "x86-64-linux" '("--lib-tc=r15"))
+                   alien oc gcc dir "android" "x86-64-linux-android" nil)))
+           (sa (g2-live-a64 sx alien dir)))
+      (if (null gcc)
+        (g2-skip sa "G2W1 live Win64 COFF ms_abi" "gcc")
+        (g2-live-win64 sa alien gcc dir)))))

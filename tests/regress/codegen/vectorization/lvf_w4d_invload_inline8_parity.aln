@@ -2,7 +2,7 @@
 ;; Note: `eval` is omitted because `bytes-to-f32-vec`/`bytes-from-tvec` (needed to inject raw 0x7f800001 sNaN bytes
 ;; and inspect raw stored output bytes) are compiled-runtime-only; valid `alien-test --only 23` modes are
 ;; `o1,o2,gc64k,eval,a64,noa64,notc`, while automated Wasm32 `-O1`/`-O2` Node/Bun WASI execution parity is verified by
-;; `tests/multi_target/wasm32_simd_2x128_test.aln` (`check-w4d-wasm`) alongside `xa-air-opt-lvf-w4d-ok-p`.
+;; `tests/multi_target/wasm32/wasm32_simd_2x128_test.aln` (`check-w4d-wasm`) alongside `xa-air-opt-lvf-w4d-ok-p`.
 ;; Wave-4D cross-target regression test for xa-lvf:
 ;;   1. Loop-invariant f32-vec-ref broadcasts (`aabb4-buf!`: 24 invariant reads from b4[off..off+23], 4 bitmasks,
 ;;      coalesced [off+0, off+23] bounds check, zero runtime exactness checks, zero %ymm loop spills),

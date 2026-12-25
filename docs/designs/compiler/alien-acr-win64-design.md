@@ -734,7 +734,7 @@ not a second scheduler. Require negative controls to fail. Any later proof must
 1. **Compiler and ABI.** Add a test-only `.aln` harness linked to the internal
    Windows builder, absent from release dispatch and unreachable via flags or
    environment. Use it through wave 4. Keep public and direct rejects tested.
-   Wire `tests/multi_target/win64_acr_coff_test.aln` into `make test-mt` and
+   Wire `tests/multi_target/platforms/win64_acr_coff_test.aln` into `make test-mt` and
    the Linux `core-and-mt` job in [multi-target CI](../../../.github/workflows/multi-target.yml).
    Check live versus dead hooks, `t08_reject_*`, relocations, callbacks, GC
    roots and call target, probes, imports and forbidden bytes. Corrupt unwind

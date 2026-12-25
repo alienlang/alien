@@ -1,0 +1,252 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/runtime/par_pool_handoff_unwind_test.aln
+;;; Regression suite for the deferred L0 result handoff (workers keep 16 KiB..<1 MiB leaves in their own
+;;; heaps until the caller copies them out, through a kind-5 job from 32 KiB in total). Every batch has one
+;;; item per lane, so it defers at 8 lanes and at 4:
+;;;   (a) str / u8-vec / i64-vec / f64-vec results from 4 KiB to 1 MiB through pmap-vec, pmap and par-let,
+;;;       on both sides of the 16 KiB handoff floor.
+;;;   (b) Traps beside deferred results release every worker, 50 times in a row.
+;;;   (c) Stack overflow under `ulimit -s 512` while results are in flight unwinds to xa-try 50 times. An
+;;;       unwind past a published copy job left workers writing into a reused heap (SIGSEGV).
+;;;   (d) Stack overflow on entry to a pmap or pfold job too large for the inline block releases its mapping.
+;;;   (e) The same jobs release their mapping when the caller's scratch heap cannot be mapped (ulimit -v sweep).
+;;;   (f) 16 KiB x 4 deferred batches never lift the soft nursery (peak RSS bound).
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (first-line))
+
+;; Peak RSS allowed for the 16 KiB x 4 batches: 25 MiB on the soft nursery, 35 MiB when every batch lifts it.
+(def- small-batch-hwm-kb () -> i64 30720)
+
+;; Joins xs with single spaces.
+(def- join-sp ((xs (list str))) -> str
+  (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (cat (car xs) " " (join-sp (cdr xs))))))
+
+;; Executes argv and raises with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Fixture part 1: payload builders and checkers for the four deferred leaf kinds.
+(def- src-payloads () -> str
+  (cat
+    "(import str :as s)\n"
+    "(def- grow-str ((n i64) (p str)) -> str\n"
+    "  (if (fx>= (len p) n) (sub p 0 n) (grow-str n (cat p p))))\n"
+    "(def- leaf ((n i64) (i i64)) -> any\n"
+    "  (let ((k (fxand i 3)) (b (fxand i 127)))\n"
+    "    (cond ((fx= k 0) (u8-vec-make n b))\n"
+    "          ((fx= k 1) (i64-vec-make (fxshr n 3) i))\n"
+    "          ((fx= k 2) (f64-vec-make (fxshr n 3) (f64 i)))\n"
+    "          (t (grow-str n (bytes-byte b))))))\n"
+    "(def- leaf-ok ((n i64) (i i64) (x any)) -> bool\n"
+    "  (let ((k (fxand i 3)) (b (fxand i 127)) (m (fxshr n 3)))\n"
+    "    (cond ((fx= k 0) (and (u8-vecp x) (fx= (u8-vec-len x) n) (fx= (u8-vec-ref x 0) b)\n"
+    "                          (fx= (u8-vec-ref x (fxshr n 1)) b) (fx= (u8-vec-ref x (fx- n 1)) b)))\n"
+    "          ((fx= k 1) (and (i64-vecp x) (fx= (i64-vec-len x) m) (fx= (i64-vec-ref x 0) i)\n"
+    "                          (fx= (i64-vec-ref x (fxshr m 1)) i) (fx= (i64-vec-ref x (fx- m 1)) i)))\n"
+    "          ((fx= k 2) (and (f64-vecp x) (fx= (f64-vec-len x) m) (f64= (f64-vec-ref x 0) (f64 i))\n"
+    "                          (f64= (f64-vec-ref x (fxshr m 1)) (f64 i)) (f64= (f64-vec-ref x (fx- m 1)) (f64 i))))\n"
+    "          (t (and (stringp x) (fx= (len x) n) (fx= (byte x 0) b)\n"
+    "                  (fx= (byte x (fxshr n 1)) b) (fx= (byte x (fx- n 1)) b))))))\n"
+    "(def- vec-ok ((n i64) (base i64) (v vec) (i i64)) -> bool\n"
+    "  (if (fx= i (len v)) t\n"
+    "    (and (leaf-ok n (fx+ base i) (vec-ref v i)) (vec-ok n base v (fx+ i 1)))))\n"
+    "(def- id-list ((base i64) (w i64)) -> (list i64)\n"
+    "  (if (fx= w 0) nil (cons base (id-list (fx+ base 1) (fx- w 1)))))\n"
+    "(def- ids ((base i64) (w i64)) -> (vec i64) (apply vec (id-list base w)))\n"
+    "(def- mk ((w i64) (n i64) (base i64)) -> vec (pmap-vec (lambda ((i i64)) (leaf n i)) (ids base w)))\n"
+    "(def- hwm-kb ((xs (list str))) -> str\n"
+    "  (cond ((null xs) \"\")\n"
+    "        ((fx= (string-find (car xs) \"VmHWM:\" 0) 0) (s/trim (sub (car xs) 6 (fx- (len (car xs)) 3))))\n"
+    "        (t (hwm-kb (cdr xs)))))\n"))
+
+;; Fixture part 2: size sweep, trap, stack overflow and small-batch modes. CLI arguments: mode, items per batch.
+(def- src-modes () -> str
+  (cat
+    ;; Older results stay live across later rounds, so a collection walks the copied objects.
+    "(def- sweep-one ((w i64) (n i64) (r i64) (old vec)) -> bool !actors\n"
+    "  (if (fx= r 0) t\n"
+    "    (let* ((v (mk w n r))\n"
+    "           (l (pmap (lambda ((i i64)) (leaf n i)) (id-list 4 w)))\n"
+    "           (p (par-let ((a (leaf n 1)) (b (leaf n 2)) (c (leaf n 3)) (d (leaf n 4))) (vec a b c d))))\n"
+    "      (if (and (vec-ok n (fx+ r 1) old 0) (vec-ok n r v 0) (vec-ok n 4 (apply vec l) 0) (vec-ok n 1 p 0))\n"
+    "        (sweep-one w n (fx- r 1) v) nil))))\n"
+    "(def- sweep ((w i64) (sizes (list i64))) -> i64 !actors\n"
+    "  (cond ((null sizes) 0)\n"
+    "        ((sweep-one w (car sizes) 6 (mk w (car sizes) 7)) (sweep w (cdr sizes)))\n"
+    "        (t (car sizes))))\n"
+    "(def- boom ((n i64) (i i64)) -> any (if (fx= i 3) (error \"boom\") (leaf n i)))\n"
+    "(def- traps ((w i64) (k i64) (ok i64)) -> i64 !try\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let* ((n (fxshl 4096 (fxand k 7)))\n"
+    "           (r (xa-try (lambda () (len (pmap-vec (lambda ((i i64)) (boom n i)) (ids 0 w))))))\n"
+    "           (good (and (eq (vec-ref r 0) 'err) (equal (vec-ref r 1) \"boom\") (vec-ok n k (mk w n k) 0))))\n"
+    "      (traps w (fx- k 1) (if good (fx+ ok 1) ok)))))\n"
+    ;; Pair graphs reach the kind-5 job through rt_w2p_pool_decode_par instead of the deferred-leaf path.
+    "(def- dive ((w i64) (d i64) (n i64) (graph bool)) -> i64\n"
+    "  (let* ((r (cond ((fx> (fxand d 15) 0) 0)\n"
+    "                  (graph (len (pmap-vec (lambda ((i i64)) (cons i (u8-vec-make n 7))) (ids d w))))\n"
+    "                  (t (len (mk w n d)))))\n"
+    "         (s (dive w (fx+ d 1) n graph)))\n"
+    "    (fx+ (fx+ r s) (fxand d 7))))\n"
+    "(def- dives ((w i64) (k i64) (ok i64)) -> i64 !try\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let* ((n (if (fx= (fxand k 1) 0) 65536 100000))\n"
+    "           (r (xa-try (lambda () (dive w (fxand k 15) n (fx= (fxand k 3) 3)))))\n"
+    "           (good (and (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1))\n"
+    "                      (fx>= (string-find (vec-ref r 1) \"Stack overflow\" 0) 0) (vec-ok n k (mk w n k) 0))))\n"
+    "      (dives w (fx- k 1) (if good (fx+ ok 1) ok)))))\n"
+    "(def- small ((w i64) (k i64) (ok i64)) -> i64\n"
+    "  (if (fx= k 0) ok (small w (fx- k 1) (if (vec-ok 16384 k (mk w 16384 k) 0) (fx+ ok 1) ok))))\n"
+    ;; Jobs above 126 items (pfold: 126 chunks) own a mapped block that a trap on entry to the runner must release.
+    "(def- deep-job ((xs (list i64)) (fold bool)) -> i64 !actors\n"
+    "  (if fold (pfold (lambda ((x i64)) x) (lambda ((a i64) (b i64)) (fx+ a b)) 0 xs)\n"
+    "    (len (pmap (lambda ((i i64)) (fx+ i 1)) xs))))\n"
+    "(def- deep ((d i64) (xs (list i64)) (m i64) (fold bool)) -> i64 !actors\n"
+    "  (let* ((r (if (fx= (fxand d 15) m) (deep-job xs fold) 0))\n"
+    "         (s (deep (fx+ d 1) xs m fold)))\n"
+    "    (fx+ (fx+ r s) d)))\n"
+    "(def- deeps ((k i64) (xs (list i64)) (fold bool) (ok i64)) -> i64 (!try !actors)\n"
+    "  (if (fx= k 0) ok\n"
+    "    (let ((r (xa-try (lambda () (deep 0 xs (fxand k 15) fold)))))\n"
+    "      (deeps (fx- k 1) xs fold (if (and (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1))\n"
+    "                                        (fx>= (string-find (vec-ref r 1) \"Stack overflow\" 0) 0)) (fx+ ok 1) ok)))))\n"
+    ;; Counts attempts of a large job that fail to map the caller's scratch heap.
+    "(def- nomem ((k i64) (xs (list i64)) (fold bool) (bad i64)) -> i64 (!try !actors)\n"
+    "  (if (fx= k 0) bad\n"
+    "    (let ((r (xa-try (lambda () (deep-job xs fold)))))\n"
+    "      (nomem (fx- k 1) xs fold (if (and (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1))\n"
+    "                                        (fx>= (string-find (vec-ref r 1) \"pool error\" 0) 0)) (fx+ bad 1) bad)))))\n"
+    "(def- vm-kb ((xs (list str))) -> i64\n"
+    "  (cond ((null xs) -1)\n"
+    "        ((fx= (string-find (car xs) \"VmSize:\" 0) 0)\n"
+    "         (string-to-number (s/trim (sub (car xs) 7 (fx- (len (car xs)) 3)))))\n"
+    "        (t (vm-kb (cdr xs)))))\n"
+    "(def- status () -> (list str) !fs-ro (s/split-lines (read-file \"/proc/self/status\")))\n"
+    "(def main () -> i64 (!actors !io !fs-ro !try)\n"
+    "  (let* ((args (cli-args)) (cmd (car args)) (w (string-to-number (nth 1 args))))\n"
+    "    (cond ((equal cmd \"sweep\")\n"
+    "           (print (cat \"SWEEP bad=\" (str (sweep w (list 4096 5000 16000 16368 16384 30000 65536 98304\n"
+    "                                                         262144 524288 1048000 1048576))))))\n"
+    "          ((equal cmd \"traps\") (print (cat \"TRAPS \" (str (traps w 50 0)))))\n"
+    "          ((equal cmd \"dives\") (print (cat \"DIVES \" (str (dives w 50 0)))))\n"
+    "          ((or (equal cmd \"deep-pmap\") (equal cmd \"deep-pfold\"))\n"
+    "           (let* ((fold (equal cmd \"deep-pfold\")) (xs (id-list 0 (if fold 4096 127)))\n"
+    "                  (a (deeps 32 xs fold 0)) (v0 (vm-kb (status))) (b (deeps 128 xs fold 0)) (v1 (vm-kb (status))))\n"
+    "             (print (cat \"DEEP \" (str (fx+ a b)) \" flat=\" (if (and (fx> v0 0) (fx< (fx- v1 v0) 1024)) \"t\" (str (fx- v1 v0)))))))\n"
+    "          ((or (equal cmd \"nomem-pmap\") (equal cmd \"nomem-pfold\"))\n"
+    "           (let* ((fold (equal cmd \"nomem-pfold\")) (xs (id-list 0 w)) (a (nomem 4 xs fold 0)) (v0 (vm-kb (status)))\n"
+    "                  (b (nomem 60 xs fold 0)) (v1 (vm-kb (status))))\n"
+    "             (print (str (fx+ a b))) (print (str v0)) (print (str v1))))\n"
+    "          (t (print (cat \"SMALL \" (str (small w 20000 0))))\n"
+    "             (print (hwm-kb (s/split-lines (read-file \"/proc/self/status\"))))))\n"
+    "    0))\n"))
+
+;; Runs one fixture mode with `w` pool lanes and `w` items per batch, an optional stack ulimit in KiB (0 = inherit)
+;; and extra runtime flags.
+(def- run-mode ((bin str) (w i64) (mode str) (stack-kb i64) (flags (list str))) -> str !exec
+  (run-ok (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)) (cat "ALIEN_PAR_WORKERS=" (str w))
+                        "/bin/sh" "-c"
+                        (cat (if (fx> stack-kb 0) (cat "ulimit -s " (str stack-kb) " && ") "") "exec \"$@\"") "_" bin)
+                  (append flags (list "--call" "main" "--" mode (str w))))
+          (cat mode " " (join-sp flags))))
+
+;; Requires the first output line of a mode to equal `want`.
+(def- expect ((bin str) (tag str) (w i64) (mode str) (stack-kb i64) (flags (list str)) (want str)) -> i64 (!io !exec)
+  (let ((got (first-line (run-mode bin w mode stack-kb flags))))
+    (if (not (equal got want)) (error (cat tag " " mode ": got " got ", want " want)))
+    (print (cat "PASS " tag " lanes=" (str w) " " got (if flags (cat " (" (join-sp flags) ")") "")))
+    0))
+
+;; Repeats the overflow run: one crash in several runs is enough to prove a lost unwind.
+(def- repeat-dives ((bin str) (tag str) (w i64) (k i64)) -> i64 (!io !exec)
+  (if (fx= k 0) 0
+    (progn (expect bin tag w "dives" 512 nil "DIVES 50") (repeat-dives bin tag w (fx- k 1)))))
+
+;; Requires small batches to keep the caller's nursery soft.
+(def- check-small-rss ((bin str) (tag str)) -> i64 (!io !exec)
+  (let* ((rows (s/split-lines (run-mode bin 4 "small" 0 nil)))
+         (kb (s/parse-uint (nth 1 rows))))
+    (if (not (equal (car rows) "SMALL 20000")) (error (cat tag " small: got " (car rows))))
+    (if (or (null kb) (fx> kb (small-batch-hwm-kb)))
+      (error (cat tag " small-batch RSS: VmHWM=" (nth 1 rows) " KiB (<=" (str (small-batch-hwm-kb)) ")")))
+    (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB"))
+    0))
+
+;; Sweeps `ulimit -v` from `lim` to 28000 KiB over a job of `n` items with two lanes. VmSize must stay flat at every limit;
+;; returns how many limits failed all 64 attempts with at least 1 MiB of address space left for a leak to show in.
+(def- nomem-sweep ((bin str) (mode str) (n i64) (lim i64) (hits i64)) -> i64 !exec
+  (if (fx> lim 28000) hits
+    (let* ((r (sys-exec (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" "ALIEN_PAR_WORKERS=2" "/bin/sh" "-c"
+                              (cat "ulimit -v " (str lim) " && exec \"$@\"") "_" bin "--gc-size" "4194304"
+                              "--call" "main" "--" mode (str n)) ""))
+           (rows (if (fx= (nth 0 r) 0) (s/split-lines (nth 1 r)) nil)))
+      (if (fx< (len rows) 3)
+        (nomem-sweep bin mode n (fx+ lim 500) hits)
+        (let ((bad (s/parse-uint (nth 0 rows))) (v0 (s/parse-uint (nth 1 rows))) (v1 (s/parse-uint (nth 2 rows))))
+          (if (fx>= (fx- v1 v0) 256)
+            (error (cat mode " leaks when scratch cannot be mapped: ulimit -v " (str lim) " VmSize " (str v0) " -> " (str v1) " KiB")))
+          (nomem-sweep bin mode n (fx+ lim 500) (if (and (fx= bad 64) (fx>= (fx- lim v1) 1024)) (fx+ hits 1) hits)))))))
+
+;; Requires a flat sweep that really exercised the failure.
+(def- check-nomem ((bin str) (tag str) (mode str) (n i64)) -> i64 (!io !exec)
+  (let ((hits (nomem-sweep bin mode n 16000 0)))
+    (if (fx= hits 0) (error (cat tag " " mode ": no ulimit -v setting failed the scratch mapping")))
+    (print (cat "PASS " tag " " mode " items=" (str n) " VmSize flat (" (str hits) " failing limits)"))
+    0))
+
+;; Runs the whole matrix for one optimization level.
+(def- check-level ((alien str) (td str) (src str) (opt str)) -> i64 (!io !exec)
+  (let ((bin (sh/path-join td (cat "handoff" opt))) (gc64 (list "--gc-size" "65536")) (bcap (sh/path-join td (cat "handoff_cap" opt))))
+    (run-ok (list alien opt "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bin) (cat "compile " opt))
+    (run-ok (list alien opt "--gc-max-heap" "268435456" "--lib-dir" "lib" "--file" src "--bin" bcap) (cat "compile capped " opt))
+    (expect bin opt 8 "sweep" 0 nil "SWEEP bad=0")
+    (expect bin opt 8 "sweep" 0 gc64 "SWEEP bad=0")
+    (expect bcap (cat opt " --gc-max-heap") 8 "sweep" 0 nil "SWEEP bad=0")
+    (expect bcap (cat opt " --gc-max-heap") 8 "dives" 512 nil "DIVES 50")
+    (expect bin opt 8 "traps" 0 nil "TRAPS 50")
+    (expect bin opt 8 "traps" 0 gc64 "TRAPS 50")
+    (repeat-dives bin opt 8 6)
+    (expect bin opt 4 "sweep" 0 nil "SWEEP bad=0")
+    (expect bin opt 4 "sweep" 0 gc64 "SWEEP bad=0")
+    (expect bin opt 4 "traps" 0 nil "TRAPS 50")
+    (repeat-dives bin opt 4 3)
+    (expect bin opt 8 "dives" 512 gc64 "DIVES 50")
+    (expect bin opt 4 "deep-pmap" 512 nil "DEEP 160 flat=t")
+    (expect bin opt 8 "deep-pmap" 512 nil "DEEP 160 flat=t")
+    (expect bin opt 8 "deep-pmap" 512 gc64 "DEEP 160 flat=t")
+    (expect bin opt 8 "deep-pfold" 512 nil "DEEP 160 flat=t")
+    (check-nomem bin opt "nomem-pmap" 127)
+    (check-nomem bin opt "nomem-pfold" 4064)
+    (check-small-rss bin opt)))
+
+;; Runs one mode of the AArch64 build under qemu with a 512 KiB stack.
+(def- check-a64 ((qemu str) (bin str) (mode str) (want str)) -> i64 (!io !exec)
+  (let ((got (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4" "/bin/sh" "-c"
+                                       "ulimit -s 512 && exec \"$@\"" "_" qemu bin "--call" "main" "--" mode "4")
+                                 (cat "run a64 " mode)))))
+    (if (not (equal got want)) (error (cat "a64 " mode ": got " got ", want " want)))
+    (print (cat "PASS aarch64 " got))
+    0))
+
+;; Entry point: x86-64 -O1/-O2 matrix plus AArch64 parity (run under qemu when available).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((alien (sh/path-join (sys-getcwd) "build/alien")) (qemu (sh/find-qemu-aarch64)))
+    (sh/with-temp-dir "par-pool-handoff-"
+      (lambda ((td str)) -> i64
+        (let ((src (sh/path-join td "handoff.aln")) (ba64 (sh/path-join td "handoff_a64")))
+          (write-file src (cat (src-payloads) (src-modes)))
+          (check-level alien td src "-O1")
+          (check-level alien td src "-O2")
+          (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" ba64)
+                  "compile a64")
+          (if (null qemu)
+            (print "[SKIP] par_pool_handoff_unwind aarch64 run: qemu-aarch64 not found")
+            (progn (check-a64 qemu ba64 "sweep" "SWEEP bad=0") (check-a64 qemu ba64 "traps" "TRAPS 50")
+                   (check-a64 qemu ba64 "dives" "DIVES 50")))
+          (print "PASS par_pool_handoff_unwind_test: all checks verified")
+          0)))))

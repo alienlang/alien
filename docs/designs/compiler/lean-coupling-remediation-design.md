@@ -661,7 +661,7 @@ checks; Tier B-DIFF strengthens partial evidence rather than replacing it with h
 **COUPLE-DIFF / PIN** (2,027 lines). Anchor: `verifyRawIRStream_sound` at line 1733.
 
 - Target: `src/xa_comp_mod_iface.aln`.
-- Existing check: `tests/compiler/jit_export_a64_storex_lean_test.aln`.
+- Existing check: `tests/compiler/driver/jit_export_a64_storex_lean_test.aln`.
 - Existing `xa-lean-inst-checks` cases reach `verifyRawIRStream`. Pin the lowering and verifier. Prove the
   Boolean verdict iff the required encoding bounds hold for the tested forms. Evaluate it on actual dumped
   checks and compare with independently decoded live operands at the legal and first illegal offsets. Drop

@@ -1,0 +1,287 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/simd/adler32_vnni_u8_set_u64_test.aln -- Regression gate for:
+;;;   1. AVX-512 VNNI (`vpdpbusd`) 64B/iter `mode == 3` tier in `rt_adler32_hw`:
+;;;      exact parity vs pure-Alien reference and across all 4 x86-64 modes (VNNI / AVX2 / SSSE3 / SW)
+;;;      on edge lengths 0..130, 3072/4096/5552/65536, all-0xFF worst-case overflow (a=b=65520), and 4 MiB;
+;;;      plus `objdump -d` verification of `vpdpbusd` and `vextracti64x4` in `rt_adler32_hw`.
+;;;   2. Cross-target `u8-vec-set-u64` (`(!u8-vec, i64, int) -> !u8-vec`):
+;;;      affine in-place, shared COW, unboxed u64 (high bit 63 set), fixnum & negative & BigInt values,
+;;;      constant & variable offsets, OOB & non-int traps, verified across x86-64 (-O2/-O1/-Os/GC64K),
+;;;      AArch64 (`qemu-aarch64`), Wasm32 (`node` default & `--wasm-compact`), and `objdump -d` 0-BCE `movq`.
+
+(import sh :as sh)
+(import str :as s)
+(import compiler_test_util :only (count-sub join-lines))
+(import compiler_test_io :only (report))
+
+;; Extract disassembly block for symbol `<sym>:` from `objdump -d` output.
+(def- sym-disasm ((dis str) (sym str)) -> str
+  (let* ((hdr (cat "<" sym ">:"))
+         (p0 (string-find dis hdr 0)))
+    (if (fx< p0 0)
+      ""
+      (let ((p1 (string-find dis "\n\n" p0)))
+        (if (fx< p1 0) (sub dis p0 (len dis)) (sub dis p0 p1))))))
+
+;; Part 1 of test probe: reference Adler-32, edge lengths, all-0xFF overflow stress, and 4 MiB stream.
+(def- probe-src-adler () -> str
+  (join-lines
+    (list
+      ";; Pure scalar reference Adler-32 over u8-vec slice `[off, off + n)`."
+      "(def- ref-adler-go ((v &u8-vec) (i i64) (end i64) (a i64) (b i64)) -> i64"
+      "  (if (fx>= i end)"
+      "    (fxor (fxshl b 16) a)"
+      "    (let* ((a1 (fx+ a (u8-vec-ref v i)))"
+      "           (a2 (if (fx>= a1 65521) (fx- a1 65521) a1))"
+      "           (b1 (fx+ b a2))"
+      "           (b2 (if (fx>= b1 65521) (fx- b1 65521) b1)))"
+      "      (ref-adler-go v (fx+ i 1) end a2 b2))))"
+      ";; Reference Adler-32 matching `adler32-update` for canonical state."
+      "(def- ref-adler ((st i64) (v &u8-vec) (off i64) (n i64)) -> i64"
+      "  (ref-adler-go v off (fx+ off n) (fxand st 65535) (fxand (fxshr st 16) 65535)))"
+      ";; Fill `v[i..n)` with deterministic pseudo-random bytes covering 0..255."
+      "(def- fill-prng ((v !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec"
+      "  (if (fx>= i n) v"
+      "    (let ((ns (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))"
+      "      (fill-prng (u8-vec-set v i (fxand (fxshr ns 16) 255)) (fx+ i 1) n ns))))"
+      ";; Verify `adler32-update` against `ref-adler` for every length in `0..130`."
+      "(def- check-edges ((v &u8-vec) (n i64) (ok bool)) -> bool"
+      "  (if (or (not ok) (fx> n 130)) ok"
+      "    (let* ((got (adler32-update 1 v 0 n))"
+      "           (want (ref-adler 1 v 0 n))"
+      "           (got2 (adler32-update 4293984240 v 3 n))"
+      "           (want2 (ref-adler 4293984240 v 3 n)))"
+      "      (check-edges v (fx+ n 1) (and (fx= got want) (fx= got2 want2))))))"
+      ";; Verify worst-case all-0xFF overflow (a=b=65520) across chunk and NMAX sizes."
+      "(def- check-ff ((ff &u8-vec) (xs (list i64)) (ok bool)) -> bool"
+      "  (if (or (not ok) (null xs)) ok"
+      "    (let* ((n (car xs))"
+      "           (got (adler32-update 4293984240 ff 0 n))"
+      "           (want (ref-adler 4293984240 ff 0 n)))"
+      "      (check-ff ff (cdr xs) (fx= got want)))))")))
+
+;; Part 2 of test probe: `u8-vec-set-u64` 0-BCE loop, COW/BigInt/error checks, and main entrypoint.
+(def- probe-src-u64 () -> str
+  (join-lines
+    (list
+      ";; Guarded 0-BCE affine `u8-vec-set-u64` loop consuming unboxed `u64` directly."
+      "(def- fill-u64-loop ((out !u8-vec) (i i64) (end i64) (seed i64)) -> !u8-vec"
+      "  (let ((lim (fx- (u8-vec-len out) 8)))"
+      "    (if (or (fx< i 0) (fx> i end) (fx> i lim))"
+      "      out"
+      "      (let* ((w (u64-or (u64 seed) (u64-shl (u64 (fx+ seed 1)) 32)))"
+      "             ((o1 !u8-vec) (u8-vec-set-u64 out i w)))"
+      "        (fill-u64-loop o1 (fx+ i 8) end (fx+ seed 7))))))"
+      ";; Exported wrapper keeping `fill-u64-loop` unspecialized for 0-BCE `objdump` verification."
+      "(def fill-u64-0bce-entry ((n i64) (start i64)) -> i64"
+      "  (let* (((b0 !u8-vec) (u8-vec-make n 0))"
+      "         ((b1 !u8-vec) (fill-u64-loop b0 start (fx- n 8) 17)))"
+      "    (u8-vec-u32-at b1 0)))"
+      ";; Erase static type to exercise runtime non-integer error trap."
+      "(def- as-any ((x any)) -> any x)"
+      ";; Verify `u8-vec-set-u64` on affine/COW/high-bit/negative/BigInt/const/var offsets and traps."
+      "(def- test-set-u64 () -> str !try"
+      "  (let* (((b0 !u8-vec) (u8-vec-make 64 0))"
+      "         ((b1 !u8-vec) (fill-u64-loop b0 0 56 17))"
+      "         (l0 (u8-vec-u32-at b1 0))"
+      "         (h0 (u8-vec-u32-at b1 4))"
+      "         (l7 (u8-vec-u32-at b1 56))"
+      "         (h7 (u8-vec-u32-at b1 60))"
+      "         (hi-bit (u64-or (u64-shl (u64 4275878552) 32) (u64 1985229328)))"
+      "         ((b2 !u8-vec) (u8-vec-set-u64 b1 8 hi-bit))"
+      "         (bh-lo (u8-vec-u32-at b2 8))"
+      "         (bh-hi (u8-vec-u32-at b2 12))"
+      "         ((b3 !u8-vec) (u8-vec-set-u64 b2 16 -1))"
+      "         (neg-lo (u8-vec-u32-at b3 16))"
+      "         (neg-hi (u8-vec-u32-at b3 20))"
+      "         (sh (u8-vec-make 16 11))"
+      "         (sh2 (u8-vec-set-u64 sh 0 (u64-shl (u64 1) 63)))"
+      "         (cow-ok (and (fx= (u8-vec-ref sh 7) 11) (fx= (u8-vec-ref sh2 7) 128) (fx= (u8-vec-ref sh2 0) 0)))"
+      "         (oob1 (xa-try (lambda () (u8-vec-set-u64 sh 9 0))))"
+      "         (oob2 (xa-try (lambda () (u8-vec-set-u64 sh -1 0))))"
+      "         (oob3 (xa-try (lambda () (u8-vec-set-u64 (u8-vec-make 7 0) 0 0))))"
+      "         (badv (xa-try (lambda () (u8-vec-set-u64 sh 0 (as-any \"bad\")))))"
+      "         (traps-ok (and (eq (vec-ref oob1 0) 'err)"
+      "                        (eq (vec-ref oob2 0) 'err)"
+      "                        (eq (vec-ref oob3 0) 'err)"
+      "                        (eq (vec-ref badv 0) 'err))))"
+      "    (cat (str l0) \":\" (str h0) \":\" (str l7) \":\" (str h7) \":\""
+      "         (str bh-lo) \":\" (str bh-hi) \":\" (str neg-lo) \":\" (str neg-hi) \":\""
+      "         (if cow-ok \"1\" \"0\") \":\" (if traps-ok \"1\" \"0\"))))"
+      ";; Entry point running both Adler-32 parity and `u8-vec-set-u64` checks."
+      "(def xa-cli-main () -> i64 (!io !try)"
+      "  (let* (((pr !u8-vec) (fill-prng (u8-vec-make 4200 0) 0 4200 42))"
+      "         (e-ok (check-edges pr 0 t))"
+      "         ((ff !u8-vec) (u8-vec-make 65536 255))"
+      "         (ff-ok (check-ff ff '(64 128 192 3071 3072 3073 4095 4096 4097 5551 5552 5553 6144 65536) t))"
+      "         (m4 (u8-vec-make 4194304 171))"
+      "         (a4 (adler32-update 1 m4 0 4194304))"
+      "         (u64s (test-set-u64)))"
+      "    (print (cat \"OK:\" (if e-ok \"1\" \"0\") \":\" (if ff-ok \"1\" \"0\") \":\" (str a4) \":\" u64s))"
+      "    0))")))
+
+;; Find the PTW leaf loop block (`toplevel.lambda<k>`) containing the 0-BCE `movq` store (`0xb(%`) with zero calls.
+(def- find-0bce-movq-blk ((dis str) (k i64)) -> str
+  (if (fx>= k 16)
+    ""
+    (let ((b (sym-disasm dis (cat "toplevel.lambda" (str k)))))
+      (if (and (fx> (len b) 0)
+               (fx> (count-sub b "0xb(%" 0 0) 0)
+               (fx= (count-sub b "\tcall " 0 0) 0)
+               (fx= (count-sub b "rt_w1d_vec_writable" 0 0) 0)
+               (fx= (count-sub b "rt_w1d_u64_to_val" 0 0) 0))
+        b
+        (find-0bce-movq-blk dis (fx+ k 1))))))
+
+;; Verify x86-64 disassembly: `vpdpbusd` + `vextracti64x4` in `rt_adler32_hw` and 0-BCE `movq` in PTW worker.
+(def- check-disasm ((bin str)) -> i64 (!io !fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (null od)
+      (progn (print "[SKIP] objdump disassembly checks: objdump not found") 0)
+      (let* ((r (sh/exec-cmd (list od "-d" bin) ""))
+             (dis (vec-ref r 1))
+             (ad-blk (sym-disasm dis "rt_adler32_hw"))
+             (lp-blk (find-0bce-movq-blk dis 0))
+             (has-vnni (and (fx> (count-sub ad-blk "vpdpbusd" 0 0) 0)
+                            (fx> (count-sub ad-blk "vextracti64x4" 0 0) 0)))
+             (has-movq (and (fx> (len lp-blk) 0)
+                            (fx> (count-sub lp-blk "mov    %r" 0 0) 0)
+                            (fx= (count-sub lp-blk "js " 0 0) 0)))
+             (f1 (report (and (fx= (vec-ref r 0) 0) has-vnni)
+                         "x86-64 objdump: rt_adler32_hw emits AVX-512 VNNI vpdpbusd + vextracti64x4"
+                         (cat "rc=" (str (vec-ref r 0)) " len=" (str (len ad-blk)))))
+             (f2 (report (and (fx= (vec-ref r 0) 0) has-movq)
+                         "x86-64 objdump: u8-vec-set-u64 loop emits 0-BCE single movq with zero calls"
+                         lp-blk)))
+        (fx+ f1 f2)))))
+
+;; Verify AArch64 and Wasm32 cross-target compilation (`--verify-ir`) and execution (`qemu-aarch64` / `node`).
+(def- check-cross-targets ((alien str) (fp str) (tdir str) (want str)) -> i64 (!io !fs !exec !try)
+  (let* ((ba64 (sh/path-join tdir "probe_a64"))
+         (bwasm (sh/path-join tdir "probe.wasm"))
+         (bwasmc (sh/path-join tdir "probe_compact.wasm"))
+         (ra64 (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" fp "--out-elf" ba64) ""))
+         (rw1 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" fp "--out-obj" bwasm) ""))
+         (rw2 (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--verify-ir" "--file" fp "--out-obj" bwasmc) ""))
+         (f1 (report (fx= (vec-ref ra64 0) 0) "aarch64-linux -O2 --verify-ir compile" (vec-ref ra64 2)))
+         (f2 (report (and (fx= (vec-ref rw1 0) 0) (fx= (vec-ref rw2 0) 0))
+                     "wasm32-wasi -O2 & --wasm-compact --verify-ir compile"
+                     (cat (vec-ref rw1 2) " " (vec-ref rw2 2))))
+         (qa (sh/which "qemu-aarch64"))
+         (f3 (cond
+               ((fx> f1 0) 0)
+               ((null qa) (progn (print "[SKIP] aarch64 qemu execution: qemu-aarch64 not found") 0))
+               (t
+                (let* ((rq (sh/exec-cmd (list qa ba64) ""))
+                       (oq (s/trim (vec-ref rq 1))))
+                  (report (and (fx= (vec-ref rq 0) 0) (equal oq want))
+                          "aarch64-linux -O2 qemu-aarch64 runtime parity"
+                          (cat "rc=" (str (vec-ref rq 0)) " got=" oq " want=" want))))))
+         (nd (sh/which "node"))
+         (f4 (cond
+               ((fx> f2 0) 0)
+               ((null nd) (progn (print "[SKIP] wasm32 node execution: node not found") 0))
+               (t
+                (let* ((js "const fs=require('fs'),{WASI}=require('wasi');(async()=>{const b=fs.readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(2);const w=new WASI({version:'preview1',args:['m']});const m=await WebAssembly.compile(b);const inst=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});w.start(inst);})();")
+                       (n1 (sh/exec-cmd (list nd "-e" js bwasm) ""))
+                       (n2 (sh/exec-cmd (list nd "-e" js bwasmc) ""))
+                       (o1 (s/trim (vec-ref n1 1)))
+                       (o2 (s/trim (vec-ref n2 1))))
+                  (report (and (fx= (vec-ref n1 0) 0) (fx= (vec-ref n2 0) 0) (equal o1 want) (equal o2 want))
+                          "wasm32-wasi -O2 & --wasm-compact node WASI runtime parity"
+                          (cat "o1=" o1 " o2=" o2 " want=" want)))))))
+    (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+
+;; Verify sbf zero-copy alias, loop-versioned BCE (`_lf0`), and Lean 4 extraction for `u8-vec-set-u64`.
+(def- check-opt-and-lean ((alien str) (tdir str)) -> i64 (!io !fs !exec)
+  (let* ((op (sh/path-join tdir "opt_u64.aln"))
+         (al (sh/path-join tdir "opt_u64.airl"))
+         (lp (sh/path-join tdir "lean_u64.aln"))
+         (lo (sh/path-join tdir "lean_u64.lean"))
+         (src-opt
+           (cat "(def- f-sbf ((c bool)) -> str\n"
+                "  (let* (((v !u8-vec) (u8-vec-make 64 65))\n"
+                "         ((w !u8-vec) (if c (u8-vec-set-u64 v 0 1234567) v)))\n"
+                "    (bytes-from-tvec w 0 32)))\n"
+                "(def- f-lv ((v u8-vec) (i i64) (n i64)) -> u8-vec\n"
+                "  (if (or (fx< i 0) (fx>= i n)) v\n"
+                "    (f-lv (u8-vec-set-u64 v i (u8-vec-ref v i)) (fx+ i 1) n)))\n"
+                "(def main () -> i64 (fx+ (len (f-sbf t)) (u8-vec-ref (f-lv (u8-vec-make 32 1) 0 24) 0)))\n"))
+         (src-lean "(def store64 ((v u8-vec) (x int)) -> u8-vec (u8-vec-set-u64 v 0 x))\n"))
+    (write-file op src-opt)
+    (write-file lp src-lean)
+    (let* ((r1 (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" op "--out" al) ""))
+           (txt (if (fx= (vec-ref r1 0) 0) (read-file al) ""))
+           (f1 (report (and (fx= (vec-ref r1 0) 0)
+                            (fx>= (string-find txt "rt_fbip_bytes_from_tvec" 0) 0)
+                            (fx>= (string-find txt "_lf0" 0) 0))
+                       "u8-vec-set-u64 sbf zero-copy alias & loop-versioned BCE (_lf0)"
+                       (cat "rc=" (str (vec-ref r1 0)) " " (vec-ref r1 2))))
+           (lean-bin "./build/alien-lean")
+           (f2 (if (not (sh/exec-p lean-bin))
+                 (progn (print "[SKIP] alien-lean u8-vec-set-u64 check: ./build/alien-lean not found") 0)
+                 (let* ((r2 (sh/exec-cmd (list lean-bin "--file" lp "--out" lo) ""))
+                        (ltxt (if (fx= (vec-ref r2 0) 0) (read-file lo) "")))
+                   (report (and (fx= (vec-ref r2 0) 0) (fx>= (string-find ltxt "aU8VecSetU64" 0) 0))
+                           "alien-lean models u8-vec-set-u64 as aU8VecSetU64"
+                           (cat "rc=" (str (vec-ref r2 0)) " " (vec-ref r2 2)))))))
+      (fx+ f1 f2))))
+
+;; Run one x86-64 binary with an optional `ALIEN_NO_HW_MEDIA` override and extra CLI args, returning trimmed stdout.
+(def- run-mode ((bin str) (env-val str) (extra (list str))) -> (vec any) !exec
+  (if (fx= (len env-val) 0)
+    (sh/exec-cmd (cons bin extra) "")
+    (sh/exec-cmd (cons "/usr/bin/env" (cons (cat "ALIEN_NO_HW_MEDIA=" env-val) (cons bin extra))) "")))
+
+;; Entry point: compile probe across tiers/targets and check Adler-32 VNNI + `u8-vec-set-u64` parity and codegen.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "./build/alien")
+        (comp "./build/alien-compiler"))
+    (if (or (not (sh/exec-p alien)) (not (sh/exec-p comp)))
+      (progn (print "[FAIL] adler32_vnni_u8_set_u64_test requires ./build/alien and ./build/alien-compiler") 1)
+      (let* ((tdir (sh/mktemp-dir "adler_u64"))
+             (fp (sh/path-join tdir "probe.aln"))
+             (bo2 (sh/path-join tdir "probe_o2"))
+             (bo1 (sh/path-join tdir "probe_o1"))
+             (bos (sh/path-join tdir "probe_os"))
+             (want "OK:1:1:3806167391:17:18:66:67:1985229328:4275878552:4294967295:4294967295:1:1"))
+        (write-file fp (cat (probe-src-adler) "\n" (probe-src-u64)))
+        (let* ((c2 (sh/exec-cmd (list alien "-O2" "-g" "--verify-ir" "--file" fp "--out-elf" bo2) ""))
+               (c1 (sh/exec-cmd (list alien "-O1" "--verify-ir" "--file" fp "--out-elf" bo1) ""))
+               (cs (sh/exec-cmd (list alien "-Os" "--verify-ir" "--file" fp "--out-elf" bos) ""))
+               (fc (report (and (fx= (vec-ref c2 0) 0) (fx= (vec-ref c1 0) 0) (fx= (vec-ref cs 0) 0))
+                           "x86-64 -O2/-O1/-Os --verify-ir compile"
+                           (cat (vec-ref c2 2) " " (vec-ref c1 2) " " (vec-ref cs 2)))))
+          (if (fx> fc 0)
+            (progn (sh/rm-rf tdir) 1)
+            (let* ((r-vnni (run-mode bo2 "" nil))
+                   (r-avx2 (run-mode bo2 "3" nil))
+                   (r-ssse (run-mode bo2 "2" nil))
+                   (r-sw (run-mode bo2 "1" nil))
+                   (r-o1 (run-mode bo1 "" nil))
+                   (r-os (run-mode bos "" nil))
+                   (r-gc (run-mode bo2 "" (list "--gc-size" "65536")))
+                   (o-vnni (s/trim (vec-ref r-vnni 1)))
+                   (o-avx2 (s/trim (vec-ref r-avx2 1)))
+                   (o-ssse (s/trim (vec-ref r-ssse 1)))
+                   (o-sw (s/trim (vec-ref r-sw 1)))
+                   (o-o1 (s/trim (vec-ref r-o1 1)))
+                   (o-os (s/trim (vec-ref r-os 1)))
+                   (o-gc (s/trim (vec-ref r-gc 1)))
+                   (f1 (report (and (fx= (vec-ref r-vnni 0) 0) (fx= (vec-ref r-avx2 0) 0)
+                                    (fx= (vec-ref r-ssse 0) 0) (fx= (vec-ref r-sw 0) 0)
+                                    (equal o-vnni want) (equal o-avx2 want) (equal o-ssse want) (equal o-sw want))
+                               "x86-64 Adler-32 VNNI/AVX2/SSSE3/SW + all-0xFF overflow + 4MiB + u8-vec-set-u64 parity"
+                               (cat "vnni=" o-vnni " avx2=" o-avx2 " ssse3=" o-ssse " sw=" o-sw)))
+                   (f2 (report (and (fx= (vec-ref r-o1 0) 0) (fx= (vec-ref r-os 0) 0) (fx= (vec-ref r-gc 0) 0)
+                                    (equal o-o1 want) (equal o-os want) (equal o-gc want))
+                               "x86-64 -O1 == -O2 == -Os == GC64K parity"
+                               (cat "o1=" o-o1 " os=" o-os " gc=" o-gc)))
+                   (f3 (check-disasm bo2))
+                   (f4 (check-cross-targets alien fp tdir want))
+                   (f5 (check-opt-and-lean alien tdir))
+                   (fails (fx+ (fx+ f1 f2) (fx+ f3 (fx+ f4 f5)))))
+              (sh/rm-rf tdir)
+              (if (fx= fails 0)
+                (progn (print "ALL_TESTS_PASSED adler32_vnni_u8_set_u64_test") 0)
+                1))))))))

@@ -1,0 +1,167 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/toolchain/compiler_concat_test.aln -- Parallel runner for compiler-concat multi-target suites
+;;; Covers frontend, PAL, ELF, FFI, object bundles and private Windows ACR COFF construction.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(type cc-case (tuple str str str))
+(type cc-env (list (pair str str)))
+(type cc-job (tuple cc-case (list str) (? cc-env) str i64))
+(type cc-res (tuple cc-case i64 str str i64))
+
+;; Concatenate build/xa_compiler_all.aln and the suites once to build a single test binary.
+;; Compiling multiple copies of the full 510k-LOC compiler concurrently exceeds 16 GiB RAM / 120s on 4-vCPU CI runners.
+(def- build-combined-cmd () -> str
+  (cat "set -eu\n"
+       "comp=$1; out_aln=$2; out_bin=$3; shift 3\n"
+       "cat build/xa_compiler_all.aln \"$@\" > \"$out_aln\"\n"
+       "\"$comp\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$out_aln\" --out-elf \"$out_bin\"\n"))
+
+;; Construct one parallel execution job invoking `entry` on the shared compiled binary `bin`.
+(def- make-run-job ((root str) (bin str) (tag str) (entry str) (marker str) (want-last str)) -> cc-job
+  (vec (vec tag marker want-last) (list bin "--call" entry) nil root 120))
+
+;; Return the last non-empty trimmed line of stdout, or "".
+(def- last-line ((lines (list str)) (last str)) -> str
+  (if (null lines)
+    last
+    (let ((tline (s/trim (car lines))))
+      (last-line (cdr lines) (if (equal tline "") last tline)))))
+
+;; Report parallel compiler-concat results fail-closed (exit code, [FAIL] scan, pass marker, and return value).
+(def- report-concat ((results (list cc-res)) (fails i64)) -> i64 !io
+  (if (null results)
+    fails
+    (let* ((r (car results))
+           (meta (at r 0))
+           (tag (at meta 0))
+           (marker (at meta 1))
+           (want-last (at meta 2))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ms (at r 4))
+           (combined (cat out "\n" err))
+           (last (last-line (s/split-lines out) ""))
+           (flines (tk/fail-lines combined))
+           (why (cond
+                  ((not (fx= rc 0)) (cat "exit " (str rc)))
+                  ((not (null flines)) (cat "reported failure: " (car flines)))
+                  ((and (not (equal marker "")) (not (s/contains out marker)))
+                   (cat "missing pass marker: " marker))
+                  ((and (not (equal want-last "")) (not (equal last want-last)))
+                   (cat "unexpected return line: " last " (expected " want-last ")"))
+                  (t ""))))
+      (if (equal why "")
+        (progn
+          (print (cat "[PASS] " tag " (" (str ms) " ms)"))
+          (report-concat (cdr results) fails))
+        (progn
+          (print (cat "[FAIL] " tag " (" why ", " (str ms) " ms)"))
+          (print (s/rstrip-nl combined))
+          (report-concat (cdr results) (fx+ fails 1)))))))
+
+;; Locate repository root containing src/xa_comp_mod.aln.
+(def- find-repo ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "src/xa_comp_mod.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-repo p))))))
+
+;; Extract defined symbol name from one parsed top-level form, or "" if it is not a permitted definition form.
+(def- form-def-name (form) -> str
+  (if (and (pairp form) (pairp (cdr form)) (symbolp (car form)))
+    (let ((hd (str (car form)))
+          (nm (nth 1 form)))
+      (if (or (equal hd "def") (equal hd "def-") (equal hd "type") (equal hd "defmacro") (equal hd "defstruct"))
+        (cond
+          ((symbolp nm) (str nm))
+          ((and (pairp nm) (symbolp (car nm))) (str (car nm)))
+          (t ""))
+        ""))
+    ""))
+
+;; Validate parsed top-level forms `forms` from `rel` against `seen`; returns updated map or error string.
+(def- check-forms ((rel str) (forms (list any)) (seen (map str str))) -> (or (map str str) str)
+  (if (null forms)
+    seen
+    (let ((nm (form-def-name (car forms))))
+      (cond
+        ((equal nm "") (cat "non-definition top-level form in " rel ": " (format-sexp (car forms))))
+        ((has seen nm) (cat "duplicate top-level symbol '" nm "' in " rel " and " (get seen nm)))
+        (t (check-forms rel (cdr forms) (put seen nm rel)))))))
+
+;; Self-check `check-forms` against indented duplicates, same-line forms, `|sym|` aliases, generics, and bare forms.
+(def- check-precheck-self () -> str
+  (let* ((m0 (check-forms "a" (parse-lisp "(def foo () 1) (def- (gen a) () 2)") (map)))
+         (r-ind (if (stringp m0) "" (check-forms "b" (parse-lisp "  (def foo () 3)") m0)))
+         (r-same (if (stringp m0) "" (check-forms "b" (parse-lisp "(def ok () 1) (def foo () 2)") m0)))
+         (r-esc (if (stringp m0) "" (check-forms "b" (parse-lisp "(def |foo| () 4)") m0)))
+         (r-bare (if (stringp m0) "" (check-forms "b" (parse-lisp "(print 1)") m0))))
+    (cond
+      ((stringp m0) (cat "precheck self-test failed on valid defs: " m0))
+      ((not (stringp r-ind)) "precheck self-test missed indented duplicate")
+      ((not (stringp r-same)) "precheck self-test missed same-line duplicate")
+      ((not (stringp r-esc)) "precheck self-test missed escaped |foo| duplicate")
+      ((not (stringp r-bare)) "precheck self-test missed non-definition top-level form")
+      (t ""))))
+
+;; Pre-check all combined test files via `parse-lisp` for duplicate definitions or bare top-level forms (fail-closed).
+(def- check-suite-files ((root str) (rels (list str)) (seen (map str str))) -> str !fs-ro
+  (if (null rels)
+    ""
+    (let* ((rel (car rels))
+           (res (check-forms rel (parse-lisp (read-file (sh/path-join root rel))) seen)))
+      (if (stringp res) res (check-suite-files root (cdr rels) res)))))
+
+;; Build the shared compiler harness once, then run independent entrypoints in parallel.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-repo (sh/cwd)) (if (null script) nil (find-repo (sh/dirname script))))))
+    (if (null root)
+      (progn (print-err "[FAIL] compiler_concat_test: run from Alien repo root") 1)
+      (let* ((comp (sh/path-join root "build/alien-compiler"))
+             (rels (list "tests/multi_target/ffi/ws1_frontend_test.aln"
+                         "tests/multi_target/lib_objects/ws2_pal_test.aln"
+                         "tests/multi_target/lib_objects/ws3_elf_obj_test.aln"
+                         "tests/multi_target/ffi/ffi_v2_test.aln"
+                         "tests/multi_target/lib_objects/obj_bundle_strbuf_r16_test.aln"
+                         "tests/multi_target/platforms/win64_acr_coff_test.aln"))
+             (self-err (check-precheck-self))
+             (chk-err (if (equal self-err "") (check-suite-files root rels (map)) self-err)))
+        (if (not (equal chk-err ""))
+          (progn (print-err (cat "[FAIL] compiler_concat_test precheck: " chk-err)) 1)
+          (sh/with-temp-dir "alien-cc-mt"
+            (lambda ((dir str)) -> i64
+              (let* ((start (sys-time-ns))
+                     (out-aln (sh/path-join dir "combined.aln"))
+                     (out-bin (sh/path-join dir "combined.bin"))
+                     (build-cmd (append (list "/bin/sh" "-c" (build-combined-cmd) "cc-build" comp out-aln out-bin) rels))
+                     (bres (car (sh/run-parallel 1 (list (vec (vec "build" "" "") build-cmd nil root 300)))))
+                     (brc (at bres 1))
+                     (bms (at bres 4)))
+                (if (not (fx= brc 0))
+                  (progn
+                    (print (cat "[FAIL] build combined compiler-concat binary (exit " (str brc) ", " (str bms) " ms)"))
+                    (print (s/rstrip-nl (cat (at bres 2) "\n" (at bres 3))))
+                    1)
+                  (let* ((jobs (list
+                                 (make-run-job root out-bin "ws1_frontend" "xa-ws1-run-tests"
+                                               "WS-1 ALL TESTS PASSED!" "0")
+                                 (make-run-job root out-bin "ws2_pal" "ws2-pal-test-main"
+                                               "WS2-PAL-TEST: ALL PASS" "\"WS2-PAL-TEST: ALL PASS\"")
+                                 (make-run-job root out-bin "ws3_elf_obj" "ws3-run-all" "WS-3_TESTS_OK" "0")
+                                 (make-run-job root out-bin "ffi_v2" "fv2-main" "FAIL=0" "0")
+                                 (make-run-job root out-bin "obj_bundle_r16" "xa-obj-bundle-r16-test"
+                                               "obj-bundle-r16 PASS" "\"obj-bundle-r16 PASS\"")
+                                 (make-run-job root out-bin "win64_acr_coff" "xa-win64-acr-coff-test"
+                                               "WIN64_ACR_COFF_OK" "0")))
+                         (results (sh/run-parallel (len jobs) jobs))
+                         (fails (report-concat results 0))
+                         (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
+                    (print (cat "compiler_concat_test: " (str (len jobs)) " suites, " (str fails) " failed (build " (str bms)
+                                " ms, total " (str ms) " ms)"))
+                    (if (fx= fails 0) 0 1)))))))))))

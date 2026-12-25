@@ -393,7 +393,7 @@ capabilities:
   `__DATA,__bss` `S_ZEROFILL`/`__DATA,__data` + `ARM64_RELOC_PAGE21`/`PAGEOFF12`, Wasm32
   `xa_irv_wasm_fs.aln` `linking` v2 + `R_WASM_MEMORY_ADDR_SLEB`).
 
-**Gate (`tests/multi_target/alien_s_s3_static_data_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
+**Gate (`tests/multi_target/freestanding/alien_s_s3_static_data_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
 
 - Live native x86-64 (static, `-fPIE -pie`, `-shared -Wl,-z,defs`, negative `-shared` link test rejecting
   Local-Exec TLS `.o`), `qemu-aarch64` ELF64 (`PT_TLS` `p_align >= 64` + thread isolation), Apple Mach-O64
@@ -591,7 +591,7 @@ section plumbing), `--allow-fp-simd`.
   rcx, r11` on x86-64 `linux-syscall`/`x64-syscall0`; `x0..x5, x8` on Linux AArch64 `linux-syscall`;
   `x0..x18` on `a64-svc0`).
 
-**Gate (`tests/multi_target/alien_s_s3_syscall_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
+**Gate (`tests/multi_target/freestanding/alien_s_s3_syscall_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
 
 - Live native x86-64 and `qemu-aarch64` Linux execution of `getpid`, `clock_gettime`,
   `openat`/`pwrite64`/`pread64`/`fstat`/`close`, `mmap`/`munmap`, `futex`, and negative `-ENOENT` (`-2`)
@@ -664,7 +664,7 @@ section plumbing), `--allow-fp-simd`.
    -> `static_assert(...)`; `#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L` ->
    `_Static_assert(...)`; `#else` -> `typedef char <tag>[(cond) ? 1 : -1];` for strict C99).
 
-**Gate (`tests/multi_target/alien_s_s3_ergonomics_size_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
+**Gate (`tests/multi_target/freestanding/alien_s_s3_ergonomics_size_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
 
 - Matched before/after measurements on full shipped Wasm32 (`alien_touch_core.wasm`) and native `-Os`
   outputs plus compiler bytes and `-O0/-O1/-O2/-Os` compile time per `docs/tradeoff-framework.md`.
@@ -831,7 +831,7 @@ and AArch64 nested EL0 exception veneers
   zero symbol collisions, and path-alias rejection against output files (payloads generated at build
   time; zero checked-in binary blobs).
 
-**Gate (`tests/multi_target/alien_s_s3_priv_isa_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
+**Gate (`tests/multi_target/freestanding/alien_s_s3_priv_isa_test.aln` (proposed), wired into `tools/xa_run_tests.aln`):**
 
 - Byte-for-byte opcode verification against GNU `as`/`objdump` (x86-64) and `llvm-mc`/`llvm-objdump`
   (AArch64) for every new opcode, SMP `tlbi`, and EL1 sysreg; cached-profile exact CPU-reported-size and

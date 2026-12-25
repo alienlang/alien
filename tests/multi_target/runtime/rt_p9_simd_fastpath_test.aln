@@ -1,0 +1,329 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/runtime/rt_p9_simd_fastpath_test.aln -- Cross-target runtime SIMD and frameless fastpath regressions:
+;;;   1. bytes-skip-json-ws inline 0/1-byte fast path (0x20/0x09/0x0A/0x0D ONLY, 0x0B/0x0C NOT skipped, >32B runs, clamps).
+;;;   2. f32-vec-dot-batch and f32-vec-dot-rows zero-copy cnt==n and tail-preserving 0<=cnt<n.
+;;;   3. elt noguard frameless dispatch across list, vector, string, typed-vec fallback, and error/OOB paths.
+;;;   4. Frameless nursery bump-alloc + slow paths for f64-vec-mul-add1, i32-vec-mask-range, and f64-vec-mask-filter.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (run-log-out-err tally-check))
+
+;; Part 1: Candidate 1 (bytes-skip-json-ws) and Candidate 3 (elt).
+(def- p9-suite-part1 () -> str
+  (cat
+    "(def mk-str-byte ((b i64)) -> str (bytes-byte b))\n"
+    "(def rep-str ((s str) (n i64) (acc str)) -> str\n"
+    "  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))\n"
+    "(def chk-c1 () -> bool\n"
+    "  (let* ((vt (mk-str-byte 11))\n"
+    "         (ff (mk-str-byte 12))\n"
+    "         (nul (mk-str-byte 0))\n"
+    "         (s-vt (cat \" \" vt \"x\"))\n"
+    "         (s-ff (cat ff \" x\"))\n"
+    "         (s-nul (cat nul \"x\"))\n"
+    "         (s-mix (cat \"\\t\\r\\n \" \"a\"))\n"
+    "         (s-long (cat (rep-str \" \\t\\r\\n\" 12 \"\") \"Z\"))\n"
+    "         (s-sp40 (cat (rep-str \" \" 40 \"\") \"Q\"))\n"
+    "         (s-allws \"   \\t\\n\"))\n"
+    "    (and ;; 0-byte non-ws b0\n"
+    "         (fx= (bytes-skip-json-ws \"abc\" 0 3) 0)\n"
+    "         (fx= (bytes-skip-json-ws \"abc\" 1 3) 1)\n"
+    "         ;; 1-byte ws\n"
+    "         (fx= (bytes-skip-json-ws \" a\" 0 2) 1)\n"
+    "         (fx= (bytes-skip-json-ws \"\\ta\" 0 2) 1)\n"
+    "         (fx= (bytes-skip-json-ws \"\\na\" 0 2) 1)\n"
+    "         (fx= (bytes-skip-json-ws \"\\ra\" 0 2) 1)\n"
+    "         (fx= (bytes-skip-json-ws \" \" 0 1) 1)\n"
+    "         ;; 2-byte ws and mixed JSON ws\n"
+    "         (fx= (bytes-skip-json-ws \"  a\" 0 3) 2)\n"
+    "         (fx= (bytes-skip-json-ws \"  \" 0 2) 2)\n"
+    "         (fx= (bytes-skip-json-ws s-mix 0 (len s-mix)) 4)\n"
+    "         ;; 0x0B (VT), 0x0C (FF), 0x00 (NUL) are NOT JSON whitespace\n"
+    "         (fx= (bytes-skip-json-ws s-vt 0 (len s-vt)) 1)\n"
+    "         (fx= (bytes-skip-json-ws s-ff 0 (len s-ff)) 0)\n"
+    "         (fx= (bytes-skip-json-ws s-nul 0 (len s-nul)) 0)\n"
+    "         ;; >32B whitespace runs (mixed and pure spaces)\n"
+    "         (fx= (bytes-skip-json-ws s-long 0 (len s-long)) 48)\n"
+    "         (fx= (bytes-skip-json-ws s-sp40 0 (len s-sp40)) 40)\n"
+    "         (fx= (bytes-skip-json-ws s-sp40 0 20) 20)\n"
+    "         ;; all-ws and empty/clamped ranges\n"
+    "         (fx= (bytes-skip-json-ws s-allws 0 (len s-allws)) 5)\n"
+    "         (fx= (bytes-skip-json-ws \"   \" 0 0) 0)\n"
+    "         (fx= (bytes-skip-json-ws \"  a\" -5 99) 2)\n"
+    "         (fx= (bytes-skip-json-ws \"  a\" 5 2) 2)\n"
+    "         (fx= (bytes-skip-json-ws \"  a\" -3 -1) 0)\n"
+    "         (fx= (bytes-skip-json-ws \"\" 0 0) 0))))\n"
+    "(def chk-c3 () -> bool\n"
+    "  (let* ((lst (list 10 20 30))\n"
+    "         (v (vec-make 3 0))\n"
+    "         (v (vec-set (vec-set (vec-set v 0 100) 1 200) 2 300))\n"
+    "         (s \"xyz\")\n"
+    "         (tv (i64-vec-make 2 7)))\n"
+    "    (and (fx= (elt lst 0) 10)\n"
+    "         (fx= (elt lst 2) 30)\n"
+    "         (null (elt lst 5))\n"
+    "         (fx= (elt v 0) 100)\n"
+    "         (fx= (elt v 2) 300)\n"
+    "         (equal (elt s 0) \"x\")\n"
+    "         (equal (elt s 2) \"z\")\n"
+    "         ;; typed-vec falls through to rt_b_nth (returns nil)\n"
+    "         (null (elt tv 0)))))\n"))
+
+;; Part 2: Candidate 2 (f32-vec-dot-batch and f32-vec-dot-rows with cnt==0, 0<cnt<n, cnt==n).
+(def- p9-suite-part2 () -> str
+  (cat
+    "(def mk-f32v ((n i64) (b i64)) -> f32-vec (mk-f32v-lp (f32-vec-make n 0.0) 0 n b))\n"
+    "(def mk-f32v-lp ((v f32-vec) (i i64) (n i64) (b i64)) -> f32-vec\n"
+    "  (if (fx>= i n) v (mk-f32v-lp (f32-vec-set v i (f64 (fx+ b i))) (fx+ i 1) n b)))\n"
+    "(def mk-f64v ((n i64) (b i64)) -> f64-vec (mk-f64v-lp (f64-vec-make n 0.0) 0 n b))\n"
+    "(def mk-f64v-lp ((v f64-vec) (i i64) (n i64) (b i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v (mk-f64v-lp (f64-vec-set v i (f64 (fx+ b i))) (fx+ i 1) n b)))\n"
+    "(def mk-i32v ((n i64) (b i64)) -> i32-vec (mk-i32v-lp (i32-vec-make n 0) 0 n b))\n"
+    "(def mk-i32v-lp ((v i32-vec) (i i64) (n i64) (b i64)) -> i32-vec\n"
+    "  (if (fx>= i n) v (mk-i32v-lp (i32-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n"
+    "(def chk-c2 () -> bool\n"
+    "  (let* ((dim 8)\n"
+    "         (q (mk-f32v dim 1))\n"
+    "         ;; 4 rows of dim=8: row r has values r*8 .. r*8+7\n"
+    "         (fl (mk-f32v 32 0))\n"
+    "         (ids (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 0 3) 1 1) 2 0) 3 2))\n"
+    "         (out (mk-f64v 6 100))\n"
+    "         ;; cnt == 0: must preserve all 6 tail elements of out\n"
+    "         (b0 (f32-vec-dot-batch q fl dim dim ids 0 0 out))\n"
+    "         (r0 (f32-vec-dot-rows q fl dim dim 0 0 out))\n"
+    "         ;; 0 < cnt < n (cnt = 2, n = 6): overwrites [0..2), preserves [2..6)\n"
+    "         (b2 (f32-vec-dot-batch q fl dim dim ids 0 2 out))\n"
+    "         (r2 (f32-vec-dot-rows q fl dim dim 1 2 out))\n"
+    "         ;; cnt == n (cnt = 4, n = 4): zero-copy path\n"
+    "         (out4 (mk-f64v 4 500))\n"
+    "         (b4 (f32-vec-dot-batch q fl dim dim ids 0 4 out4))\n"
+    "         (r4 (f32-vec-dot-rows q fl dim dim 0 4 out4))\n"
+    "         ;; Expected dots: q=(1..8), row0=(0..7)->168, row1=(8..15)->456, row2=(16..23)->744, row3=(24..31)->1032\n"
+    "         (ok0 (and (equal b0 out) (equal r0 out)))\n"
+    "         (ok2 (and (f64= (at b2 0) 1032.0) (f64= (at b2 1) 456.0)\n"
+    "                   (f64= (at b2 2) 102.0) (f64= (at b2 5) 105.0)\n"
+    "                   (f64= (at r2 0) 456.0) (f64= (at r2 1) 744.0)\n"
+    "                   (f64= (at r2 2) 102.0) (f64= (at r2 5) 105.0)))\n"
+    "         (ok4 (and (f64= (at b4 0) 1032.0) (f64= (at b4 1) 456.0)\n"
+    "                   (f64= (at b4 2) 168.0) (f64= (at b4 3) 744.0)\n"
+    "                   (f64= (at r4 0) 168.0) (f64= (at r4 1) 456.0)\n"
+    "                   (f64= (at r4 2) 744.0) (f64= (at r4 3) 1032.0))))\n"
+    "    (and ok0 ok2 ok4)))\n"))
+
+;; Part 3: Candidate 4 (f64-vec-mul-add1, i32-vec-mask-range, f64-vec-mask-filter + nursery churn loop).
+(def- p9-suite-part3 () -> str
+  (cat
+    "(def chk-mul-add1 ((n i64)) -> bool\n"
+    "  (let* ((a (mk-f64v n 1)) (b (mk-f64v n 2))\n"
+    "         (r1 (f64-vec-mul-add1 a b 0.5))\n"
+    "         (r2 (f64-vec-mul-add1 a b 2)))\n"
+    "    (if (fx= n 0) (and (fx= (len r1) 0) (fx= (len r2) 0))\n"
+    "      (and (fx= (len r1) n) (fx= (len r2) n)\n"
+    "           (f64= (at r1 0) 2.0) (f64= (at r2 0) 5.0)\n"
+    "           (f64= (at r1 (fx- n 1)) (f64* (f64 n) (f64+ 1.0 (f64* 0.5 (f64 (fx+ n 1))))))\n"
+    "           (f64= (at r2 (fx- n 1)) (f64* (f64 n) (f64+ 1.0 (f64* 2.0 (f64 (fx+ n 1))))))))))\n"
+    "(def chk-mask-i32 ((n i64)) -> bool\n"
+    "  (let* ((v (mk-i32v n -10))\n"
+    "         (m (i32-vec-mask-range v 0 n -5 5))\n"
+    "         (m-inv (i32-vec-mask-range v 0 n 10 -10))\n"
+    "         (nb (fx/ (fx+ n 7) 8)))\n"
+    "    (and (fx= (len m) nb) (fx= (len m-inv) nb)\n"
+    "         (fx= (u8-vec-sum m-inv) 0)\n"
+    "         (if (fx>= n 16) (and (fx= (at m 0) 224) (fx= (at m 1) 255)) t))))\n"
+    "(def chk-mask-f64-nb ((nb i64)) -> bool\n"
+    "  (let* ((n (fx* nb 8))\n"
+    "         (nan (f64/ 0.0 0.0))\n"
+    "         (v0 (mk-f64v (if (fx> n 0) n 1) 0))\n"
+    "         (v (if (fx> n 2) (f64-vec-set v0 2 nan) v0))\n"
+    "         (m (u8-vec-make nb 255))\n"
+    "         (r0 (f64-vec-mask-filter v m 0 0 1.0 5.0))\n"
+    "         (r1 (f64-vec-mask-filter v m 0 1 0.0 4.0))\n"
+    "         (r2 (f64-vec-mask-filter v m 0 2 3 0)))\n"
+    "    (if (fx= nb 0) (and (fx= (len r0) 0) (fx= (len r1) 0) (fx= (len r2) 0))\n"
+    "      (and (fx= (len r0) nb) (fx= (len r1) nb) (fx= (len r2) nb)\n"
+    "           (fx= (at r0 0) 58) (fx= (at r1 0) 11) (fx= (at r2 0) 240)\n"
+    "           (if (fx> nb 1) (and (fx= (at r0 (fx- nb 1)) 0) (fx= (at r2 (fx- nb 1)) 255)) t)))))\n"
+    "(def chk-c4-churn ((a f64-vec) (b f64-vec) (iv i32-vec) (mv u8-vec) (k i64)) -> bool\n"
+    "  (if (fx<= k 0) t\n"
+    "    (let* ((r1 (f64-vec-mul-add1 a b 0.5))\n"
+    "           (r2 (i32-vec-mask-range iv 0 128 -5 5))\n"
+    "           (r3 (f64-vec-mask-filter a mv 0 0 1.0 5.0)))\n"
+    "      (if (and (f64= (at r1 0) 2.0) (fx= (at r2 0) 224) (fx= (at r3 0) 31))\n"
+    "        (chk-c4-churn a b iv mv (fx- k 1))\n"
+    "        nil))))\n"
+    "(def chk-c4 ((reps i64)) -> bool\n"
+    "  (let ((a (mk-f64v 128 1)) (b (mk-f64v 128 2)) (iv (mk-i32v 128 -10)) (mv (u8-vec-make 16 255)))\n"
+    "    (and (chk-mul-add1 0) (chk-mul-add1 1) (chk-mul-add1 7) (chk-mul-add1 256)\n"
+    "         (chk-mask-i32 0) (chk-mask-i32 1) (chk-mask-i32 17) (chk-mask-i32 137)\n"
+    "         (chk-mask-f64-nb 0) (chk-mask-f64-nb 1) (chk-mask-f64-nb 8) (chk-mask-f64-nb 17)\n"
+    "         (chk-c4-churn a b iv mv reps))))\n"
+    "(def run-p9-pure () -> i64 (if (and (chk-c1) (chk-c2) (chk-c3) (chk-c4 120)) 1 0))\n"
+    "(def run-p9-sb () -> i64 (if (and (chk-c1) (chk-c2) (chk-c3) (chk-c4 8)) 1 0))\n"))
+
+;; CLI-only runtime error/OOB checks (uses xa-try, omitted from --wasm-no-eh and --sandbox).
+(def- p9-suite-cli-errs () -> str
+  (cat
+    "(def dyn-any ((x any)) -> any x)\n"
+    "(def is-err ((r any)) -> bool (eq (at r 0) 'err))\n"
+    "(def chk-errs () -> bool !try\n"
+    "  (let ((f64a (mk-f64v 4 1)) (f64b (mk-f64v 5 1))\n"
+    "        (i32a (mk-i32v 4 1)) (u8a (u8-vec-make 4 255))\n"
+    "        (v (vec-make 2 0)))\n"
+    "    (and (is-err (xa-try (lambda () (bytes-skip-json-ws (dyn-any 1) 0 1))))\n"
+    "         (is-err (xa-try (lambda () (bytes-skip-json-ws \"a\" (dyn-any \"x\") 1))))\n"
+    "         (is-err (xa-try (lambda () (elt v (dyn-any \"x\")))))\n"
+    "         (is-err (xa-try (lambda () (elt v 5))))\n"
+    "         (is-err (xa-try (lambda () (elt \"ab\" 5))))\n"
+    "         (is-err (xa-try (lambda () (f64-vec-mul-add1 f64a f64b 1.0))))\n"
+    "         (is-err (xa-try (lambda () (i32-vec-mask-range i32a 0 9 0 5))))\n"
+    "         (is-err (xa-try (lambda () (f64-vec-mask-filter f64a u8a 0 3 0.0 1.0)))))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let ((r (if (and (fx= (run-p9-pure) 1) (chk-errs)) 1 0)))\n"
+    "    (print (if (fx= r 1) \"OK_P9_SIMD\" \"FAIL_P9_SIMD\"))\n"
+    "    (if (fx= r 1) 0 1)))\n"))
+
+;; Minimal ESM harness for Node V8 to load, run, and (with --no-simd) verify 0 v128/0xFD SIMD ops in the Wasm32 module.
+(def- p9-wasm-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if ((x & 128) === 0) return [r >>> 0, p]; s += 7; } }\n"
+    "function skipLeb(b, p) { while (b[p++] & 128) {} return p; }\n"
+    "function vt(x) { if (x === 0x63 || x === 0x64) throw new Error('unsupported ref type'); return x === 0x7b ? 1 : 0; }\n"
+    "function checkNoSimd(b) {\n"
+    "  let p = 8, v128 = 0, fdOps = 0;\n"
+    "  while (p < b.length) {\n"
+    "    const id = b[p++]; const [sz, q] = uleb(b, p); p = q; const end = p + sz;\n"
+    "    if (id === 1) {\n"
+    "      const [n, q0] = uleb(b, p); let c = q0;\n"
+    "      for (let i = 0; i < n; i++) {\n"
+    "        if (b[c++] !== 0x60) throw new Error('unexpected type form');\n"
+    "        const [np, qp] = uleb(b, c); c = qp; for (let j = 0; j < np; j++) v128 += vt(b[c++]);\n"
+    "        const [nr, qr] = uleb(b, c); c = qr; for (let j = 0; j < nr; j++) v128 += vt(b[c++]);\n"
+    "      }\n"
+    "    } else if (id === 2) {\n"
+    "      if (uleb(b, p)[0] !== 0) throw new Error('unexpected wasm import');\n"
+    "    } else if (id === 6) {\n"
+    "      const [n, q0] = uleb(b, p); let c = q0;\n"
+    "      for (let i = 0; i < n; i++) {\n"
+    "        v128 += vt(b[c++]); c++;\n"
+    "        while (c < end && b[c] !== 0x0b) {\n"
+    "          const op = b[c++];\n"
+    "          if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd2) c = skipLeb(b, c);\n"
+    "          else if (op === 0x43) c += 4; else if (op === 0x44) c += 8; else if (op === 0xd0) c = skipLeb(b, c);\n"
+    "          else if (op === 0xfd) { fdOps++; const [sub, sq] = uleb(b, c); c = sq; if (sub === 12) c += 16; else throw new Error('unexpected global 0xfd'); }\n"
+    "          else throw new Error('unexpected global init op 0x' + op.toString(16));\n"
+    "        }\n"
+    "        c++;\n"
+    "      }\n"
+    "    } else if (id === 10) {\n"
+    "      const [n, q0] = uleb(b, p); let c = q0;\n"
+    "      for (let i = 0; i < n; i++) {\n"
+    "        const [bs, q1] = uleb(b, c); const be = q1 + bs; const [nd, q2] = uleb(b, q1); let k = q2;\n"
+    "        for (let d = 0; d < nd; d++) { const [cnt, q3] = uleb(b, k); v128 += vt(b[q3]) * cnt; k = q3 + 1; }\n"
+    "        while (k < be) {\n"
+    "          const op = b[k++];\n"
+    "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+    "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) { const bt = b[k]; v128 += vt(bt); k = (bt & 0x80) ? skipLeb(b, k) : k + 1; }\n"
+    "          else if (op === 0x07 || op === 0x08 || op === 0x09 || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x18 || (op >= 0x20 && op <= 0x26) || op === 0x3f || op === 0x40 || op === 0x41 || op === 0x42 || op === 0xd2) k = skipLeb(b, k);\n"
+    "          else if (op === 0x0e) { const [tc, tq] = uleb(b, k); k = tq; for (let t = 0; t <= tc; t++) k = skipLeb(b, k); }\n"
+    "          else if (op === 0x11 || op === 0x13 || (op >= 0x28 && op <= 0x3e)) { if (op >= 0x28 && (b[k] & 0x40)) throw new Error('unsupported memarg'); k = skipLeb(b, skipLeb(b, k)); }\n"
+    "          else if (op === 0x1c) { const [vc, vq] = uleb(b, k); for (let t = 0; t < vc; t++) v128 += vt(b[vq + t]); k = vq + vc; }\n"
+    "          else if (op === 0xd0) k = skipLeb(b, k); else if (op === 0x43) k += 4; else if (op === 0x44) k += 8;\n"
+    "          else if (op === 0xfc) {\n"
+    "            const [sub, sq] = uleb(b, k); k = sq;\n"
+    "            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) k = skipLeb(b, skipLeb(b, k));\n"
+    "            else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) k = skipLeb(b, k);\n"
+    "            else if (sub > 7) throw new Error('unknown 0xfc sub=' + sub);\n"
+    "          } else if (op === 0xfd) {\n"
+    "            fdOps++; const [sub, sq] = uleb(b, k); k = sq;\n"
+    "            if (sub <= 11 || sub === 92 || sub === 93) k = skipLeb(b, skipLeb(b, k));\n"
+    "            else if (sub === 12 || sub === 13) k += 16;\n"
+    "            else if (sub >= 21 && sub <= 34) k += 1;\n"
+    "            else if (sub >= 84 && sub <= 91) k = skipLeb(b, skipLeb(b, k)) + 1;\n"
+    "          } else throw new Error('unknown wasm opcode 0x' + op.toString(16));\n"
+    "        }\n"
+    "        if (k !== be) throw new Error('body decode desync: ' + k + ' !== ' + be);\n"
+    "        c = be;\n"
+    "      }\n"
+    "    }\n"
+    "    p = end;\n"
+    "  }\n"
+    "  if (v128 !== 0 || fdOps !== 0) throw new Error('expected 0 SIMD ops/types, got v128=' + v128 + ' fdOps=' + fdOps);\n"
+    "}\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "if (!WebAssembly.validate(bytes)) throw new Error('validate failed');\n"
+    "if (process.argv[3] === '--no-simd') checkNoSimd(bytes);\n"
+    "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+    "const e = instance.exports;\n"
+    "if (e.alien_lib_init() !== 0) throw new Error('init failed');\n"
+    "const r = e.p9_run_all();\n"
+    "e.alien_lib_shutdown();\n"
+    "console.log('WASM_RES=' + r);\n"
+    "if (r !== 1n) process.exit(1);\n"))
+
+;; Run all P9-2 SIMD and frameless fastpath tests across x86-64, GC64K, sandbox mode 2, qemu-aarch64, Wasm32, and Win64.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-rt-p9-simd"
+    (lambda ((dir str))
+      (let* ((core (cat (p9-suite-part1) (p9-suite-part2) (p9-suite-part3)))
+             (cli-aln (cat dir "/p9_cli.aln"))
+             (pure-aln (cat dir "/p9_pure.aln"))
+             (lib-aln (cat dir "/p9_lib.aln"))
+             (wasm-js (cat dir "/run_wasm.mjs"))
+             (bin-x64 (cat dir "/p9.x64"))
+             (bin-a64 (cat dir "/p9.a64"))
+             (obj-win (cat dir "/p9_win.obj"))
+             (obj-wasm (cat dir "/p9.wasm"))
+             (obj-wasm-ns (cat dir "/p9_nosimd.wasm"))
+             (_ (write-file cli-aln (cat core (p9-suite-cli-errs))))
+             (_ (write-file pure-aln core))
+             (_ (write-file lib-aln (cat core "(export-c \"p9_run_all\" run-p9-pure () -> i64)\n")))
+             (_ (write-file wasm-js (p9-wasm-js)))
+             (st (cons 0 0))
+             ;; 1. x86-64 -O2 standalone + GC64K
+             (bx64 (run-log-out-err "build x64" (list "./build/alien" "-O2" "--file" cli-aln "--out-elf" bin-x64)))
+             (st (tally-check st "x86-64 -O2 build" (fx= (nth 0 bx64) 0)))
+             (rx64 (if (fx= (nth 0 bx64) 0) (run-log-out-err "run x64" (list bin-x64 "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 live parity (all 5 candidates + error/OOB paths)"
+                   (and (fx= (nth 0 rx64) 0) (equal (s/trim (nth 1 rx64)) "OK_P9_SIMD\n0"))))
+             (rgc (if (fx= (nth 0 bx64) 0) (run-log-out-err "run gc64k" (list bin-x64 "--gc-size" "65536" "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 GC64K nursery-overflow slow path"
+                   (and (fx= (nth 0 rgc) 0) (equal (s/trim (nth 1 rgc)) "OK_P9_SIMD\n0"))))
+             ;; 2. Sandbox mode 2
+             (rsb (run-log-out-err "sandbox mode 2"
+                    (list "./build/alien" "--compiler" "./build/alien-compiler" "--sandbox"
+                          "--max-steps" "50000000" "--max-bytes" "67108864"
+                          "--jit-aln" pure-aln "--run" "run-p9-sb")))
+             (st (tally-check st "sandbox mode 2 parity"
+                   (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "1"))))
+             ;; 3. AArch64 ELF + live qemu-aarch64
+             (ba64 (run-log-out-err "build a64" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" cli-aln "--out-elf" bin-a64)))
+             (st (tally-check st "aarch64-linux -O2 ELF build" (fx= (nth 0 ba64) 0)))
+             (qemu (or (sh/find-qemu-aarch64) (sh/getenv "QEMU_AARCH64")))
+             (st (if (and (fx= (nth 0 ba64) 0) (stringp qemu) (sh/exec-p qemu))
+                   (let ((rq (run-log-out-err "qemu a64" (list qemu bin-a64 "--call" "main"))))
+                     (tally-check st "aarch64-linux live parity under qemu-aarch64"
+                       (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_P9_SIMD\n0"))))
+                   (progn (print "  [SKIP] qemu-aarch64 not found") st)))
+             ;; 4. Wasm32 --lib + live Node V8 (default and --wasm-no-simd with bytecode 0-SIMD proof)
+             (bwasm (run-log-out-err "build wasm32" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--file" lib-aln "--out-obj" obj-wasm)))
+             (st (tally-check st "wasm32-unknown-unknown --lib build" (fx= (nth 0 bwasm) 0)))
+             (node (sh/which "node"))
+             (st (if (and (fx= (nth 0 bwasm) 0) (not (null node)))
+                   (let ((rn (run-log-out-err "node wasm32" (list node wasm-js obj-wasm))))
+                     (tally-check st "wasm32 live parity under Node V8"
+                       (and (fx= (nth 0 rn) 0) (equal (s/trim (nth 1 rn)) "WASM_RES=1"))))
+                   (progn (print "  [SKIP] node not found") st)))
+             (bwasm-ns (run-log-out-err "build wasm32 no-simd" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-no-simd" "--file" lib-aln "--out-obj" obj-wasm-ns)))
+             (st (tally-check st "wasm32-unknown-unknown --wasm-no-simd --lib build" (fx= (nth 0 bwasm-ns) 0)))
+             (st (if (and (fx= (nth 0 bwasm-ns) 0) (not (null node)))
+                   (let ((rn2 (run-log-out-err "node wasm32 no-simd" (list node wasm-js obj-wasm-ns "--no-simd"))))
+                     (tally-check st "wasm32 --wasm-no-simd live parity + bytecode 0-SIMD proof under Node V8"
+                       (and (fx= (nth 0 rn2) 0) (equal (s/trim (nth 1 rn2)) "WASM_RES=1"))))
+                   (progn (print "  [SKIP] node not found") st)))
+             ;; 5. Win64 COFF --lib build
+             (bwin (run-log-out-err "build win64" (list "./build/alien" "--lib" "-O2" "--target" "x86_64-pc-windows-msvc" "--file" lib-aln "--out-obj" obj-win)))
+             (st (tally-check st "x86_64-pc-windows-msvc --lib COFF build" (fx= (nth 0 bwin) 0))))
+        (print (cat "=== rt_p9_simd_fastpath_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+        (if (fx= (cdr st) 0) 0 1)))))

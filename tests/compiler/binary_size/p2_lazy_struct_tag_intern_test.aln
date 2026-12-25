@@ -1,0 +1,609 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/binary_size/p2_lazy_struct_tag_intern_test.aln -- P2 lazy __struct_* tag interning regression gate
+;;; Verifies startup lazy symbol registration across st-sym-p and w2_par, reflection identity
+;;; (eq/equal/case/parse-lisp/symbol-to-string/format-sexp), multi-chunk -O2 duplicate symord canonicalization,
+;;; GC64K safety before and after lazy bucket materialization, multicore pmap drain/freeze, large AArch64
+;;; --out-obj builds, and cross-target parity.
+
+(import sh :as sh)
+(import str :as s)
+(import compiler_test_check :only (chk))
+
+;; A vetted `qemu-aarch64`: an absolute-$HOME .local/bin copy passing sh/safe-exe-p, else sh/which.
+(def- find-qemu () -> any (!fs-ro !exec)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (loc (if (s/starts-with home "/") (cat home "/.local/bin/qemu-aarch64") "")))
+    (cond
+      ((sh/safe-exe-p loc) loc)
+      (t (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))))
+
+;; Format execution failure detail, calling out bounded timeout (`rc=124`) explicitly.
+(def- fmt-run-detail ((r vec)) -> str
+  (let ((rc (at r 0)))
+    (cat "rc=" (str rc) (if (fx= rc 124) " (TIMEOUT)" "")
+         " out=" (s/trim (at r 1)) " err=" (s/trim (at r 2)))))
+
+;; Run a compiled executable directly on x86-64 or under `qemu-aarch64` on AArch64 with a 60-second
+;; bounded timeout so GC-sweep stalls fail cleanly with exit 124 instead of hanging indefinitely.
+(def- run-bin ((bin str) (args (list str)) (qemu any)) -> vec (!fs-ro !exec)
+  (let ((cmd (cons bin args)))
+    (sh/exec-timeout 60 nil (if (stringp qemu) (cons qemu cmd) cmd) "")))
+
+;; Compile `src` to an executable, run normal + GC64K with `extra-args`, and assert exact stdout `want`.
+(def- check-exec-args ((alien str) (src str) (out str) (flags (list str)) (extra-args (list str)) (want str) (qemu any) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--out-elf" out))) "")))
+    (if (not (fx= (at r 0) 0))
+      (chk nil (cat lbl ": compile") (cat "rc=" (str (at r 0)) " err=" (s/trim (at r 2))) fail)
+      (let* ((r1 (run-bin out (append '("--call" "main") extra-args) qemu))
+             (r2 (run-bin out (append '("--call" "main" "--gc-size" "65536") extra-args) qemu)))
+        (->> fail
+          (chk (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) want))
+            (cat lbl ": normal") (fmt-run-detail r1))
+          (chk (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) want))
+            (cat lbl ": GC64K") (fmt-run-detail r2)))))))
+
+;; Compile `src` to an executable, run normal + GC64K with no extra CLI args, and assert exact stdout `want`.
+(def- check-exec ((alien str) (src str) (out str) (flags (list str)) (want str) (qemu any) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (check-exec-args alien src out flags nil want qemu lbl fail))
+
+;; Compile `src` to a relocatable object (`--out-obj`) and verify exit code 0 and non-empty output.
+(def- check-obj ((alien str) (src str) (out str) (flags (list str)) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--out-obj" out))) ""))
+         (sz (if (and (fx= (at r 0) 0) (sh/file-p out)) (sh/file-size out) -1)))
+    (chk (and (fx= (at r 0) 0) (fx> sz 0))
+      (cat lbl " (" (str sz) " B)")
+      (cat "rc=" (str (at r 0)) " err=" (s/trim (at r 2)))
+      fail)))
+
+;; Build `n` repeated copies of `seg` in O(n) via reversed list + `string-join`.
+(def- rep-str-loop ((n i64) (seg str) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (rep-str-loop (fx- n 1) seg (cons seg acc))))
+
+;; Build `n` numbered `(defstruct St<k> ...)` lines in O(n).
+(def- gen-structs-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (gen-structs-loop (fx+ i 1) n (cons (cat "(defstruct St" (str i) " (a i64) (b str))") acc))))
+
+;; Build `n` numbered functions returning `'shared` (and optionally `'__struct_parity`) in O(n).
+(def- gen-dup-defs-loop ((i i64) (n i64) (with-struct bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let ((line (if with-struct
+                  (cat "(def f-" (str i) " ((x i64)) -> list (if (fx= x 0) (list 'shared '__struct_parity) (list 'SHARED '__STRUCT_PARITY)))")
+                  (cat "(def f-" (str i) " ((x i64)) -> sym (if (fx= x 0) 'shared 'SHARED))"))))
+      (gen-dup-defs-loop (fx+ i 1) n with-struct (cons line acc)))))
+
+;; Build `n` trivial functions for large `--out-obj` AArch64 fused-compile verification in O(n).
+(def- gen-obj-defs-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (gen-obj-defs-loop (fx+ i 1) n (cons (cat "(def fn-" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))") acc))))
+
+;; Source for a 20-struct standalone binary with boxed, raw-i64, and raw-f64 structs and no reflection.
+(def- src-no-refl () -> str
+  (cat
+    "(defstruct S01 (a i64) (b str))\n(defstruct S02 (a i64) (b i64))\n(defstruct S03 (a f64) (b f64))\n"
+    "(defstruct S04 (x i64))\n(defstruct S05 (x i64))\n(defstruct S06 (x i64))\n(defstruct S07 (x i64))\n"
+    "(defstruct S08 (x i64))\n(defstruct S09 (x i64))\n(defstruct S10 (x i64))\n(defstruct S11 (x i64))\n"
+    "(defstruct S12 (x i64))\n(defstruct S13 (x i64))\n(defstruct S14 (x i64))\n(defstruct S15 (x i64))\n"
+    "(defstruct S16 (x i64))\n(defstruct S17 (x i64))\n(defstruct S18 (x i64))\n(defstruct S19 (x i64))\n"
+    "(defstruct S20 (x i64))\n"
+    "(def main () -> list\n"
+    "  (let ((a (make-S01 10 \"ok\")) (b (make-S02 3 4)) (c (make-S03 1.5 2.5)) (d (make-S20 99)))\n"
+    "    (list (S01-p a) (S02-p b) (S03-p c) (S20-p d) (S01-a a) (S02-b b) (S20-x d))))\n"))
+
+;; True `st-sym-p` lazy-materialization source: ZERO `string-to-symbol`/`parse-lisp` in user code, 70 structs
+;; (forcing minor GC inside `xa_init_program` under GC64K), triggering dynamic intern via CLI `--args` (>512 B
+;; symbol + case-insensitive struct tag + quoted dotted pair) and `xa-try`.
+(def- src-st-lazy-cli () -> str
+  (cat
+    (gen-structs-loop 0 70 nil)
+    "\n(def- mk-g ((n i64) (acc list)) -> i64 (if (<= n 0) (len acc) (mk-g (- n 1) (cons (cat \"g-\" (str n)) acc))))\n"
+    "(def main ((s1 sym) (s2 sym) (b1 sym) (b2 sym) (q list)) -> list !try\n"
+    "  (let* ((a (make-St0 42 \"hi\")) (z (make-St69 7 \"lo\")) (_g1 (mk-g 3000 nil))\n"
+    "         (okv (xa-try (lambda () 99)))\n"
+    "         (erv (xa-try (lambda () (error \"st-boom\"))))\n"
+    "         (_g2 (mk-g 3000 nil)))\n"
+    "    (list (St0-p a) (St69-p z) (eq (vec-ref a 0) s1) (eq s1 s2) (eq b1 b2)\n"
+    "          (eq (car q) 'quote) (eq (at okv 0) 'ok) (eq (at erv 0) 'err))))\n"))
+
+;; Source exercising hot-sym (`w2_par`) lazy bucket materialization via `string-to-symbol`, `parse-lisp`, >512B sym, with-arena.
+(def- src-hot-refl () -> str
+  (cat
+    "(defstruct BoxA (x i64) (y str))\n(defstruct BoxB (u i64) (v i64))\n(defstruct BoxF (a f64) (b f64))\n"
+    "(def- mk-g ((n i64) (acc list)) -> i64 (if (<= n 0) (len acc) (mk-g (- n 1) (cons (cat \"g-\" (str n)) acc))))\n"
+    "(def- mk-big ((n i64) (seg str) (acc str)) -> str (if (<= n 0) acc (mk-big (- n 1) seg (cat acc seg))))\n"
+    "(def main () -> list\n"
+    "  (let* ((a (make-BoxA 42 \"hi\")) (b (make-BoxB 7 9)) (f (make-BoxF 1.5 2.5)) (_g1 (mk-g 3000 nil))\n"
+    "         (s1 (string-to-symbol \"__struct_BoxA\")) (s2 (string-to-symbol \"__STRUCT_BOXA\"))\n"
+    "         (p1 (car (parse-lisp \"__struct_BoxA\"))) (q1 (car (parse-lisp \"'(x . y)\")))\n"
+    "         (v1 (car (parse-lisp \"#(1 2 3)\")))\n"
+    "         (b1 (string-to-symbol (mk-big 60 \"abcdefghij\" \"\")))\n"
+    "         (b2 (string-to-symbol (mk-big 60 \"ABCDEFGHIJ\" \"\")))\n"
+    "         (ar (with-arena (let* ((ps (car (parse-lisp \"'(1 . 2)\"))) (sa (string-to-symbol \"__struct_BoxA\")))\n"
+    "                           (and (eq (car ps) 'quote) (eq sa (vec-ref a 0))))))\n"
+    "         (_g2 (mk-g 3000 nil)))\n"
+    "    (list (BoxA-p a) (BoxB-p b) (BoxF-p f) (eq (vec-ref a 0) s1) (eq s1 s2) (eq s1 p1)\n"
+    "          (eq (car q1) 'quote) (equal (format-sexp v1) \"#(1 2 3)\") (equal (symbol-to-string s1) \"__struct_boxa\")\n"
+    "          (equal (format-sexp s1) \"__struct_boxa\") (eq b1 b2) ar)))\n"))
+
+;; Source exercising w2_par multicore pmap drain/freeze of weak-sym-head before any main-thread dynamic intern.
+(def- src-par-refl () -> str
+  (cat
+    "(defstruct BoxA (x i64) (y str))\n(defstruct BoxB (u i64) (v i64))\n(defstruct BoxF (a f64) (b f64))\n"
+    "(def- mk-g ((n i64) (acc list)) -> i64 (if (<= n 0) (len acc) (mk-g (- n 1) (cons (cat \"g-\" (str n)) acc))))\n"
+    "(def- mk-big ((n i64) (seg str) (acc str)) -> str (if (<= n 0) acc (mk-big (- n 1) seg (cat acc seg))))\n"
+    "(def- all-t ((xs list)) -> bool (if (null xs) t (if (car xs) (all-t (cdr xs)) nil)))\n"
+    "(def main () -> list !actors\n"
+    "  (let* ((a (make-BoxA 42 \"hi\")) (b (make-BoxB 7 9)) (f (make-BoxF 1.5 2.5)) (_g1 (mk-g 3000 nil))\n"
+    "         (res (pmap (lambda (i)\n"
+    "                      (let* ((s1 (string-to-symbol \"__struct_BoxA\")) (s2 (string-to-symbol \"__STRUCT_BOXA\"))\n"
+    "                             (p1 (car (parse-lisp \"__struct_BoxA\"))) (q1 (car (parse-lisp \"'(x . y)\")))\n"
+    "                             (a2 (make-BoxA i \"w\")))\n"
+    "                        (and (BoxA-p a2) (eq (vec-ref a2 0) s1) (eq s1 s2) (eq s1 p1)\n"
+    "                             (eq (car q1) 'quote) (equal (symbol-to-string s1) \"__struct_boxa\"))))\n"
+    "                    '(1 2 3 4 5 6 7 8)))\n"
+    "         (b1 (string-to-symbol (mk-big 60 \"abcdefghij\" \"\")))\n"
+    "         (b2 (string-to-symbol (mk-big 60 \"ABCDEFGHIJ\" \"\")))\n"
+    "         (_g2 (mk-g 3000 nil)))\n"
+    "    (list (BoxA-p a) (BoxB-p b) (BoxF-p f) (eq (vec-ref a 0) (string-to-symbol \"__struct_BoxA\"))\n"
+    "          (eq b1 b2) (len res) (all-t res))))\n"))
+
+;; Multi-chunk `-O2` duplicate-`symord` identity test (48 defs, no `defstruct`: st-sym-p path).
+(def- src-dup-symord-48 () -> str
+  (cat
+    (gen-dup-defs-loop 0 48 nil nil)
+    "\n(def main () -> list\n"
+    "  (let* ((a (f-0 0)) (b (f-23 1)) (c (f-47 0))\n"
+    "         (c1 (case a ((shared) 1) (else 0)))\n"
+    "         (c2 (case c ((shared) 1) (else 0))))\n"
+    "    (list (eq a b) (eq b c) (eq a 'shared) (equal (list a b) (list c 'shared)) c1 c2)))\n"))
+
+;; Multi-chunk `-O2` duplicate-`symord` identity test (140 defs + `defstruct Parity` + `string-to-symbol` + `case` + `equal`).
+(def- src-dup-symord-140 () -> str
+  (cat
+    "(defstruct Parity (v i64))\n"
+    (gen-dup-defs-loop 0 140 t nil)
+    "\n(def main () -> list\n"
+    "  (let* ((p (make-Parity 7))\n"
+    "         (r0 (f-0 0)) (r1 (f-69 1)) (r2 (f-139 0))\n"
+    "         (s0 (car r0)) (s1 (car r1)) (s2 (car r2))\n"
+    "         (t0 (car (cdr r0))) (t1 (car (cdr r1))) (t2 (car (cdr r2)))\n"
+    "         (ds (string-to-symbol \"shared\")) (dt (string-to-symbol \"__struct_parity\"))\n"
+    "         (cs (case s2 ((shared) 1) (else 0)))\n"
+    "         (ct (case t2 ((__struct_parity) 1) (else 0))))\n"
+    "    (list (Parity-p p) (eq s0 s1) (eq s1 s2) (eq s0 ds) (equal r0 r2)\n"
+    "          (eq t0 t1) (eq t1 t2) (eq t0 dt) (eq (vec-ref p 0) t2) cs ct)))\n"))
+
+;; Large 2,100-def + 1 `defstruct` program verifying AArch64 `--out-obj` fused compile (`>= 2,048` defs `-O1`).
+(def- src-large-obj-2100 () -> str
+  (cat
+    "(defstruct ObjTag (v i64))\n"
+    (gen-obj-defs-loop 0 2100 nil)
+    "\n(def main () -> i64 (fx+ (ObjTag-v (make-ObjTag 5)) (fx+ (fn-0 1) (fn-2099 2))))\n"))
+
+;; Build `'ws_<i> ... 'ws_<end-1>` space-separated symbol literals in O(n).
+(def- gen-ws-syms-loop ((i i64) (end i64) (acc (list str))) -> str
+  (if (fx>= i end)
+    (string-join (reverse acc) " ")
+    (gen-ws-syms-loop (fx+ i 1) end (cons (cat "'ws_" (str i)) acc))))
+
+;; Build `nb` chunk functions `mk-ws-0..mk-ws-<nb-1>`, each returning a 256-symbol vector, in O(nb * 256).
+(def- gen-ws-fns-loop ((b i64) (nb i64) (acc (list str))) -> str
+  (if (fx>= b nb)
+    (string-join (reverse acc) "\n")
+    (let* ((lo (fx* b 256))
+           (line (cat "(def- mk-ws-" (str b) " () -> vec (vec " (gen-ws-syms-loop lo (fx+ lo 256) nil) "))")))
+      (gen-ws-fns-loop (fx+ b 1) nb (cons line acc)))))
+
+;; Build `(mk-ws-0) ... (mk-ws-<nb-1>)` call expressions in O(nb).
+(def- gen-ws-calls-loop ((b i64) (nb i64) (acc (list str))) -> str
+  (if (fx>= b nb)
+    (string-join (reverse acc) " ")
+    (gen-ws-calls-loop (fx+ b 1) nb (cons (cat "(mk-ws-" (str b) ")") acc))))
+
+;; Build `n` distinct 100-digit static bignum literals in O(n) so `xa_init_program` allocates heap bytes after
+;; `xa-init-syms` (forcing minor -> major GC transitions while `weak-sym-head` holds old-gen symbols and bit 4 is clear).
+(def- gen-bigs-loop ((i i64) (n i64) (pfx str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (gen-bigs-loop (fx+ i 1) n pfx (cons (cat pfx (str (fx+ 1000 i))) acc))))
+
+;; `nb * 256` static symbols + 1 `defstruct` + 400 x 1,000-digit static bignums under GC64K: forces repeated minor
+;; and major GCs across `xa-init-syms` and `xa-init-bigs` (with zero symbol pushes during `xa-init-bigs`),
+;; deterministically killing both weak-sym-dirty bit-4 minor-mask mutants AND bit-8 post-sweep `wbits` mutants,
+;; then verifies `eq` identity for `__struct_bigtag` and all `nb * 256` symbols after lazy bucket drain.
+(def- src-gc64k-syms ((nb i64)) -> str
+  (let ((bpfx (rep-str-loop 996 "9" nil)))
+    (cat
+      "(defstruct BigTag (v i64))\n"
+      (gen-ws-fns-loop 0 nb nil)
+      "\n(def- mk-bigs () -> vec (vec " (gen-bigs-loop 0 400 bpfx nil) "))\n"
+      "(def- chk-chunk ((v vec) (base i64) (j i64) (ok i64)) -> i64\n"
+      "  (if (fx>= j 256) ok\n"
+      "    (let ((d (string-to-symbol (cat \"ws_\" (str (fx+ base j))))))\n"
+      "      (chk-chunk v base (fx+ j 1) (if (eq (vec-ref v j) d) (fx+ ok 1) ok)))))\n"
+      "(def- chk-all ((chunks vec) (b i64) (ok i64)) -> i64\n"
+      "  (if (fx>= b " (str nb) ") ok\n"
+      "    (chk-all chunks (fx+ b 1) (chk-chunk (vec-ref chunks b) (fx* b 256) 0 ok))))\n"
+      "(def main () -> list\n"
+      "  (let* ((bt (make-BigTag 77))\n"
+      "         (nb (len (mk-bigs)))\n"
+      "         (chunks (vec " (gen-ws-calls-loop 0 nb nil) "))\n"
+      "         (n-ok (chk-all chunks 0 0))\n"
+      "         (dt (string-to-symbol \"__struct_bigtag\")))\n"
+      "    (list (BigTag-p bt) (eq (vec-ref bt 0) dt) nb n-ok)))\n")))
+
+;; Parse an integer field like `MINOR=34` from `--gc-stats` stderr text, returning -1 if absent.
+(def- parse-gc-stat ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0)
+      -1
+      (parse-gc-stat-digits txt (fx+ p (len key)) (len txt) 0 nil))))
+
+;; Accumulate decimal digits starting at `i` in `txt`.
+(def- parse-gc-stat-digits ((txt str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((c (char-code-at txt i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (parse-gc-stat-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Compile a `nb * 256`-symbol GC64K scaling binary, run with `--gc-size 65536 --gc-stats`, and verify exact
+;; identity output, zero weak removals, and expected minor/major GC thresholds.
+(def- check-gc64k-scale ((alien str) (src str) (out str) (flags (list str)) (want str) (min-minor i64) (min-major i64) (qemu any) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--out-elf" out))) "")))
+    (if (not (fx= (at r 0) 0))
+      (chk nil (cat lbl ": compile") (cat "rc=" (str (at r 0)) " err=" (s/trim (at r 2))) fail)
+      (let* ((rr (run-bin out '("--call" "main" "--gc-size" "65536" "--gc-stats") qemu))
+             (err (at rr 2))
+             (mn (parse-gc-stat err "MINOR="))
+             (mj (parse-gc-stat err "MAJOR="))
+             (ws (parse-gc-stat err "WEAK_SWEPT="))
+             (ok (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) want)
+                      (fx>= mn min-minor) (fx>= mj min-major) (fx= ws 0))))
+        (chk ok (cat lbl " (minor=" (str mn) " major=" (str mj) " swept=" (str ws) ")") (fmt-run-detail rr) fail)))))
+
+;; Exercises `parse-lisp` with token-free inputs before every lazy reader token (`'`, `` ` ``, `,`, `,@`, `.`, `#(`),
+;; plus repeated quoted dotted pairs, multi-element dotted lists, nested quotes, and bare-dot non-dotted lists.
+(def- src-parse-lisp-lazy () -> str
+  (cat
+    "(def main () -> list\n"
+    "  (let* ((a (parse-lisp \"(1 2 3 abc)\"))\n"
+    "         (b (parse-lisp \"; comment\\n(10 20)\"))\n"
+    "         (c (parse-lisp \"\\\"hi\\\"\"))\n"
+    "         (q (car (parse-lisp \"'x\")))\n"
+    "         (qq (car (parse-lisp \"`(a ,b ,@c)\")))\n"
+    "         (dp (car (parse-lisp \"(1 . 2)\")))\n"
+    "         (dp3 (car (parse-lisp \"(1 2 3 . 4)\")))\n"
+    "         (qdp (parse-lisp \"'(a . b) ''(c . d)\"))\n"
+    "         (bd (car (parse-lisp \"(1 .)\")))\n"
+    "         (vl (car (parse-lisp \"#(7 8)\"))))\n"
+    "    (list (equal a '((1 2 3 abc))) (equal b '((10 20))) (equal c '(\"hi\"))\n"
+    "          (eq (car q) 'quote) (eq (car qq) 'quasiquote) (equal dp (cons 1 2))\n"
+    "          (equal dp3 (cons 1 (cons 2 (cons 3 4))))\n"
+    "          (equal qdp (list (list 'quote (cons 'a 'b)) (list 'quote (list 'quote (cons 'c 'd)))))\n"
+    "          (equal bd (list 1 (string-to-symbol \".\")))\n"
+    "          (equal (format-sexp vl) \"#(7 8)\"))))\n"))
+
+;; Fresh-process cold-path bare-dot witness (Opus R4 LOW-1): the process's very first reader token is `.` in `(1 . 2)`
+;; so TC+69784 is 0 on entry and any mutant dropping the dot cold reload produces `(1 0 2)` instead of `(1 . 2)`.
+(def- src-pl-cold-dot () -> str
+  "(def main () -> bool (equal (car (parse-lisp \"(1 . 2)\")) (cons 1 2)))\n")
+
+;; Fresh-process cold-path `--aln-file-arg` `#(` witness (Opus R4 LOW-1): the process's very first reader token in
+;; `as_val=0` mode is `#(` so TC+69792 is 0 on entry and any mutant dropping the veclit cold reload emits `0`.
+(def- src-pl-cold-veclit () -> str
+  (cat
+    "(def main ((forms list)) -> list\n"
+    "  (let ((f0 (car forms)))\n"
+    "    (list (equal (format-sexp forms) \"((__xa_vec_lit 1 2) 'q)\")\n"
+    "          (equal (symbol-to-string (car f0)) \"__xa_vec_lit\"))))\n"))
+
+;; Find the `(routine "<name>" ...)` form inside the parsed list returned by `xa-air-rt-w1s-gc-arena-routines-b`.
+(def- find-routine-form ((forms list) (name str)) -> any
+  (if (null forms)
+    nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'routine) (pairp (cdr f)) (equal (car (cdr f)) name))
+        f
+        (find-routine-form (cdr forms) name)))))
+
+;; Alien-S driver stub + mode 0 (self-cycled sentinel at old_head proves strictly 0 old-node visits during minor GC).
+(def- air-sweep-drv-m0 () -> str
+  (cat
+    "(data \"rt_multicore_active\" \"raw\" (0 0 0 0 0 0 0 0))\n"
+    "(data \"rt_weak_swept\" \"raw\" (0 0 0 0 0 0 0 0))\n"
+    "(data \"rt_sym_buckets\" \"raw\" (0 0 0 0 0 0 0 0))\n"
+    "(routine \"rt_w2p_sym_sweep_table\" ((ns i64) (nsz i64) (os i64) (osz i64) (is_maj i64)) -> (i64)\n"
+    "  (attrs noguard) (ret 0))\n"
+    "(routine \"sw_run_m0\" ((tc i64) (ns i64) (ne i64) (os i64)) -> (val)\n"
+    "  (attrs noguard)\n"
+    "  (let ((sent i64 (+ os 1048576)) (head i64 (+ os 1048576)) (i i64 0) (op i64 os)\n"
+    "        (wsp ptr (i64->ptr (sym-addr \"rt_weak_swept\"))))\n"
+    "    (store i64 (i64->ptr sent) 0 8216)\n"
+    "    (store i64 (i64->ptr (+ sent 24)) 0 sent)\n"
+    "    (store i64 (i64->ptr (+ tc 73976)) 0 sent)\n"
+    "    (while (< i 64)\n"
+    "      (let ((np i64 (+ ns (* i 32))))\n"
+    "        (if (< i 60)\n"
+    "          (progn (store i64 (i64->ptr np) 0 (+ op 1)) (store i64 (i64->ptr op) 0 8216) (set! op (+ op 32)))\n"
+    "          (store i64 (i64->ptr np) 0 8216))\n"
+    "        (store i64 (i64->ptr (+ np 24)) 0 head) (set! head np))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (store i64 (i64->ptr (+ tc 104)) 0 head)\n"
+    "    (tc-store weak-sym-dirty 12)\n"
+    "    (call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne 0 0 0)\n"
+    "    (let ((h2 i64 (load i64 (i64->ptr (+ tc 104)) 0)) (b2 i64 (load i64 (i64->ptr (+ tc 73976)) 0))\n"
+    "          (d2 i64 (tc-load weak-sym-dirty)) (sw i64 (load i64 wsp 0)) (cnt i64 0) (cur i64 0))\n"
+    "      (set! cur h2)\n"
+    "      (while (and (!= cur 0) (!= cur sent) (< cnt 100))\n"
+    "        (set! cnt (+ cnt 1)) (set! cur (load i64 (i64->ptr (+ cur 24)) 0)))\n"
+    "      (if (and (== h2 b2) (== cur sent) (== cnt 60) (== sw 4) (== d2 8))\n"
+    "        (ret (fix-word 8)) (ret (fix-word 0))))))\n"))
+
+;; Alien-S driver mode 1/2: K=16,384 or K=32,768 already-promoted old-gen symbols + 32 dirty minor batches of 16
+;; nursery symbols each under a tight O(K) --fuel cap (clean O(1)-per-batch passes; O(G*K) mutant traps on fuel).
+(def- air-sweep-drv-m12 () -> str
+  (cat
+    "(routine \"sw_run_m12\" ((tc i64) (ns i64) (ne i64) (os i64) (k i64)) -> (val)\n"
+    "  (attrs noguard)\n"
+    "  (let* ((head i64 0) (i i64 0) (op i64 (+ os (* k 32))) (wsp ptr (i64->ptr (sym-addr \"rt_weak_swept\"))))\n"
+    "    (while (< i k)\n"
+    "      (let ((p i64 (+ os (* i 32))))\n"
+    "        (store i64 (i64->ptr p) 0 8216) (store i64 (i64->ptr (+ p 24)) 0 head) (set! head p))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (store i64 (i64->ptr (+ tc 104)) 0 head)\n"
+    "    (store i64 (i64->ptr (+ tc 73976)) 0 head)\n"
+    "    (tc-store weak-sym-dirty 8)\n"
+    "    (let ((b i64 0) (ok i64 1))\n"
+    "      (while (< b 32)\n"
+    "        (let ((j i64 0) (h i64 (load i64 (i64->ptr (+ tc 104)) 0)))\n"
+    "          (while (< j 16)\n"
+    "            (let ((np i64 (+ ns (* j 32))))\n"
+    "              (if (< j 15)\n"
+    "                (progn (store i64 (i64->ptr np) 0 (+ op 1)) (store i64 (i64->ptr op) 0 8216) (set! op (+ op 32)))\n"
+    "                (store i64 (i64->ptr np) 0 8216))\n"
+    "              (store i64 (i64->ptr (+ np 24)) 0 h) (set! h np))\n"
+    "            (set! j (+ j 1)))\n"
+    "          (store i64 (i64->ptr (+ tc 104)) 0 h)\n"
+    "          (tc-store weak-sym-dirty (or (tc-load weak-sym-dirty) 4))\n"
+    "          (call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne 0 0 0)\n"
+    "          (if (or (!= (load i64 (i64->ptr (+ tc 104)) 0) (load i64 (i64->ptr (+ tc 73976)) 0))\n"
+    "                  (!= (tc-load weak-sym-dirty) 8))\n"
+    "            (set! ok 0)))\n"
+    "        (set! b (+ b 1)))\n"
+    "      (call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne 0 0 0)\n"
+    "      (let ((cur i64 (load i64 (i64->ptr (+ tc 104)) 0)) (pcnt i64 0))\n"
+    "        (while (and (!= cur 0) (!= cur head) (< pcnt 600))\n"
+    "          (set! pcnt (+ pcnt 1)) (set! cur (load i64 (i64->ptr (+ cur 24)) 0)))\n"
+    "        (if (and (== ok 1) (== cur head) (== pcnt 480) (== (load i64 wsp 0) 32) (== (tc-load weak-sym-dirty) 8))\n"
+    "          (ret (fix-word (shl (+ k pcnt) 3))) (ret (fix-word 0)))))))\n"))
+
+;; Alien-S driver mode 3 (minor -> minor -> major w/ perm+dead -> post-major minor -> semispace old-start==0) + xa_main.
+(def- air-sweep-drv-m3 () -> str
+  (cat
+    "(routine \"sw_run_m3\" ((tc i64) (ns i64) (ne i64) (os i64) (oe i64)) -> (val)\n"
+    "  (attrs noguard)\n"
+    "  (let ((os2 i64 268435456) (oe2 i64 335544320) (perm i64 536870912)\n"
+    "        (op i64 os) (op2 i64 268435456) (ok i64 1) (wsp ptr (i64->ptr (sym-addr \"rt_weak_swept\"))))\n"
+    "    (store i64 (i64->ptr perm) 0 8216) (store i64 (i64->ptr (+ perm 24)) 0 0)\n"
+    "    (store i64 (i64->ptr (+ tc 104)) 0 perm) (store i64 (i64->ptr (+ tc 73976)) 0 perm)\n"
+    "    (let ((i i64 0) (h i64 perm))\n"
+    "      (while (< i 10)\n"
+    "        (let ((np i64 (+ ns (* i 32))))\n"
+    "          (if (< i 8)\n"
+    "            (progn (store i64 (i64->ptr np) 0 (+ op 1)) (store i64 (i64->ptr op) 0 8216) (set! op (+ op 32)))\n"
+    "            (store i64 (i64->ptr np) 0 8216))\n"
+    "          (store i64 (i64->ptr (+ np 24)) 0 h) (set! h np)) (set! i (+ i 1)))\n"
+    "      (store i64 (i64->ptr (+ tc 104)) 0 h) (tc-store weak-sym-dirty 4)\n"
+    "      (call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne 0 0 0)\n"
+    "      (if (or (!= (load i64 (i64->ptr (+ tc 104)) 0) (load i64 (i64->ptr (+ tc 73976)) 0))\n"
+    "              (!= (tc-load weak-sym-dirty) 8) (!= (load i64 wsp 0) 2)) (set! ok 0)))\n"
+    "    (let ((c i64 (load i64 (i64->ptr (+ tc 104)) 0)) (idx i64 0))\n"
+    "      (while (and (!= c 0) (!= c perm))\n"
+    "        (let ((nx i64 (load i64 (i64->ptr (+ c 24)) 0)))\n"
+    "          (if (< idx 6)\n"
+    "            (progn (store i64 (i64->ptr c) 0 (+ op2 1)) (store i64 (i64->ptr op2) 0 8216) (set! op2 (+ op2 32)))\n"
+    "            (store i64 (i64->ptr c) 0 8216))\n"
+    "          (set! idx (+ idx 1)) (set! c nx))))\n"
+    "    (let ((i i64 0) (h i64 (load i64 (i64->ptr (+ tc 104)) 0)))\n"
+    "      (while (< i 3)\n"
+    "        (let ((np i64 (+ ns (* i 32))))\n"
+    "          (store i64 (i64->ptr np) 0 (+ op2 1)) (store i64 (i64->ptr op2) 0 8216) (set! op2 (+ op2 32))\n"
+    "          (store i64 (i64->ptr (+ np 24)) 0 h) (set! h np)) (set! i (+ i 1)))\n"
+    "      (store i64 (i64->ptr (+ tc 104)) 0 h) (tc-store weak-sym-dirty 12) (tc-store old-start os2)\n"
+    "      (call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne os oe 1)\n"
+    "      (let ((h3 i64 (load i64 (i64->ptr (+ tc 104)) 0)) (b3 i64 (load i64 (i64->ptr (+ tc 73976)) 0)) (cnt i64 0) (c i64 0))\n"
+    "        (set! c h3)\n"
+    "        (while (and (!= c 0) (< cnt 30)) (set! cnt (+ cnt 1)) (set! c (load i64 (i64->ptr (+ c 24)) 0)))\n"
+    "        (if (or (!= h3 b3) (< h3 os2) (>= h3 oe2) (!= cnt 10) (!= (load i64 wsp 0) 4) (!= (tc-load weak-sym-dirty) 8))\n"
+    "          (set! ok 0))))\n"
+    "    (let ((p2 i64 (+ perm 64)) (ns2 i64 (+ ns 65536)) (i i64 0) (h i64 (+ perm 64)))\n"
+    "      (store i64 (i64->ptr p2) 0 8216) (store i64 (i64->ptr (+ p2 24)) 0 p2)\n"
+    "      (store i64 (i64->ptr (+ tc 73976)) 0 p2)\n"
+    "      (while (< i 5)\n"
+    "        (let ((np i64 (+ ns (* i 32))) (dp i64 (+ ns2 (* i 32))))\n"
+    "          (store i64 (i64->ptr np) 0 (+ dp 1)) (store i64 (i64->ptr dp) 0 8216)\n"
+    "          (store i64 (i64->ptr (+ np 24)) 0 h) (set! h np)) (set! i (+ i 1)))\n"
+    "      (store i64 (i64->ptr (+ tc 104)) 0 h) (tc-store old-start 0) (tc-store weak-sym-dirty 4)\n"
+    "      (call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne 0 0 0)\n"
+    "      (let ((h4 i64 (load i64 (i64->ptr (+ tc 104)) 0)) (b4 i64 (load i64 (i64->ptr (+ tc 73976)) 0)) (cnt i64 0) (c i64 0))\n"
+    "        (set! c h4)\n"
+    "        (while (and (!= c 0) (!= c p2) (< cnt 20)) (set! cnt (+ cnt 1)) (set! c (load i64 (i64->ptr (+ c 24)) 0)))\n"
+    "        (if (or (!= b4 p2) (== h4 p2) (!= c p2) (!= cnt 5) (!= (tc-load weak-sym-dirty) 4)) (set! ok 0))))\n"
+    "    (ret (fix-word (shl ok 3)))))\n"
+    "(routine \"xa_main\" ((mode_v val)) -> (val)\n"
+    "  (attrs noguard)\n"
+    "  (let ((mode i64 (sar (val->i64 mode_v) 3)) (tc i64 1048576) (ns i64 16777216)\n"
+    "        (ne i64 33554432) (os i64 67108864) (oe i64 134217728))\n"
+    "    (store i64 (i64->ptr (sym-addr \"rt_multicore_active\")) 0 0)\n"
+    "    (store i64 (i64->ptr (sym-addr \"rt_sym_buckets\")) 0 0)\n"
+    "    (store i64 (i64->ptr (sym-addr \"rt_weak_swept\")) 0 0)\n"
+    "    (tc-store old-start os)\n"
+    "    (if (== mode 0) (tailcall \"sw_run_m0\" tc ns ne os))\n"
+    "    (if (== mode 1) (tailcall \"sw_run_m12\" tc ns ne os 16384))\n"
+    "    (if (== mode 2) (tailcall \"sw_run_m12\" tc ns ne os 32768))\n"
+    "    (tailcall \"sw_run_m3\" tc ns ne os oe)))\n"))
+
+;; Run one `alien-air-eval` check with explicit `--fuel` budget and assert exact stdout `want`.
+(def- check-air-case ((ae str) (air-file str) (mode str) (fuel str) (want str) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list ae "--file" air-file "--call" "xa_main" "--args" (cat "(" mode ")") "--fuel" fuel) "")))
+    (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) lbl (fmt-run-detail r) fail)))
+
+;; Extract the live `rt_w1s_gc_sweep_syms_2gen` and `rt_w1s_gc_sweep_syms_slow` Alien-S routines from `comp`,
+;; lower them to AIR-L for `tgt`, and verify Sol R4 M1 (0 old-node visits, 16k -> 32k non-quadratic scaling,
+;; promotion/major/semispace boundary invariants) deterministically via `alien-air-eval`.
+(def- check-air-sweep-scaling ((comp str) (ae str) (wd str) (tgt str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((raw (sh/exec-cmd (list comp "--call" "xa-air-rt-w1s-gc-arena-routines-b") ""))
+         (forms (if (fx= (at raw 0) 0) (car (parse-lisp (at raw 1))) nil))
+         (f2g (find-routine-form forms "rt_w1s_gc_sweep_syms_2gen"))
+         (fsl (find-routine-form forms "rt_w1s_gc_sweep_syms_slow")))
+    (if (or (null f2g) (null fsl))
+      (chk nil (cat "air-eval " tgt ": extract live sweep routines") (cat "rc=" (str (at raw 0))) fail)
+      (let* ((s-in (sh/path-join wd (cat "sw_in_" tgt ".sexp")))
+             (s-air (sh/path-join wd (cat "sw_mod_" tgt ".air")))
+             (_ (write-file s-in (cat (format-sexp f2g) "\n" (format-sexp fsl) "\n"
+                                      (air-sweep-drv-m0) (air-sweep-drv-m12) (air-sweep-drv-m3))))
+             (lm (sh/exec-cmd (list comp "--call" "xa-air-rt-lower-mod" "--arg" "sw_mod" "--aln-file-arg" s-in "--arg" tgt) ""))
+             (pm (if (fx= (at lm 0) 0)
+                   (sh/exec-cmd (list comp "--call" "xa-air-print-mod" "--args" (cat "(" (at lm 1) ")") "--raw") "")
+                   (vec 1 "" (at lm 2)))))
+        (if (not (and (fx= (at lm 0) 0) (fx= (at pm 0) 0)))
+          (chk nil (cat "air-eval " tgt ": lower live sweep routines") (cat (at lm 2) " " (at pm 2)) fail)
+          (progn
+            (write-file s-air (at pm 1))
+            (->> fail
+              (check-air-case ae s-air "0" "20000" "1" (cat "air-eval " tgt " M1: 0 old-node visits sentinel"))
+              (check-air-case ae s-air "1" "750000" "16864" (cat "air-eval " tgt " M1: 16k old + 32 minor batches O(1)"))
+              (check-air-case ae s-air "2" "1500000" "33248" (cat "air-eval " tgt " M1: 32k old + 32 minor batches O(1)"))
+              (check-air-case ae s-air "3" "50000" "1" (cat "air-eval " tgt " M1: minor/major/semispace lifecycle")))))))))
+
+;; Dump x86-64 image AIR for `src`, run `alien-ir-verify --image`, and verify every routine in `need-rts` is linked.
+(def- check-image-rts ((comp str) (irv str) (src str) (wd str) (tag str) (need-rts (list str)) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((elf (sh/path-join wd (cat tag ".elf")))
+         (dmp (sh/path-join wd (cat tag ".dump")))
+         (m (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" elf "--arg" dmp "--args" "(t)") ""))
+         (txt (if (and (fx= (at m 0) 0) (sh/file-p dmp)) (read-file dmp) ""))
+         (v (if (fx= (at m 0) 0) (sh/exec-cmd (list irv "--air-file" dmp "--image" elf) "") (vec 1 "" "dump failed")))
+         (f1 (chk (fx= (at v 0) 0) (cat lbl ": alien-ir-verify --image PASS") (cat (at m 2) (at v 1) (at v 2)) fail)))
+    (check-image-rts-loop txt need-rts lbl f1)))
+
+;; Assert each runtime routine name in `need-rts` appears as `(rt "<name>"` in `txt`.
+(def- check-image-rts-loop ((txt str) (need-rts (list str)) (lbl str) (fail i64)) -> i64 !io
+  (if (null need-rts)
+    fail
+    (let* ((rt (car need-rts))
+           (ok (s/contains txt (cat "(rt \"" rt "\"")))
+           (f1 (chk ok (cat lbl ": links " rt) (cat "missing (rt \"" rt "\" in dump len=" (str (len txt))) fail)))
+      (check-image-rts-loop txt (cdr need-rts) lbl f1))))
+
+;; Verify Wasm32, `--lib`, `--freestanding`, and large AArch64 `--out-obj` cross-target builds.
+(def- check-cross-targets ((alien str) (s-no str) (s-hot str) (s-fs str) (s-obj str) (wd str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (->> fail
+    (check-obj alien s-no (sh/path-join wd "nr.wasm") '("-O2" "--target" "wasm32-wasi") "wasm32-wasi 20-struct")
+    (check-obj alien s-no (sh/path-join wd "nr_e.wasm") '("-O2" "--target" "wasm32-wasi" "--wasm-embedded") "wasm32 embedded")
+    (check-obj alien s-no (sh/path-join wd "nr_c.wasm") '("-O2" "--target" "wasm32-wasi" "--wasm-compact") "wasm32 compact")
+    (check-obj alien s-hot (sh/path-join wd "lib_x64.o") '("-O2" "--lib") "lib x86-64")
+    (check-obj alien s-hot (sh/path-join wd "lib_a64.o") '("-O2" "--lib" "--target" "aarch64-linux") "lib aarch64-linux")
+    (check-obj alien s-hot (sh/path-join wd "lib_da64.o") '("-O2" "--lib" "--target" "aarch64-apple-darwin") "lib darwin-a64")
+    (check-obj alien s-hot (sh/path-join wd "lib_win.o") '("-O2" "--lib" "--target" "x86-64-pc-windows-msvc") "lib win64")
+    (check-obj alien s-fs (sh/path-join wd "lib_fs.o") '("-O2" "--lib" "--freestanding") "lib freestanding")
+    (check-obj alien s-obj (sh/path-join wd "big_da64.o") '("-O1" "--target" "aarch64-apple-darwin") "a64-darwin 2100-def -O1 --out-obj")
+    (check-obj alien s-obj (sh/path-join wd "big_la64.o") '("-O1" "--target" "aarch64-linux") "a64-linux 2100-def -O1 --out-obj")))
+
+;; Entry point: create scratch workspace, run all lazy struct-tag interning checks, and clean up.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((wd (sh/mktemp-dir "p2_lazy_sym"))
+         (alien "./build/alien")
+         (comp "./build/alien-compiler")
+         (irv "./build/alien-ir-verify")
+         (ae "./build/alien-air-eval")
+         (qemu (find-qemu))
+         (s-no (sh/path-join wd "no_refl.aln"))
+         (s-st (sh/path-join wd "st_lazy_cli.aln"))
+         (s-hot (sh/path-join wd "hot_refl.aln"))
+         (s-par (sh/path-join wd "par_refl.aln"))
+         (s-d48 (sh/path-join wd "dup48.aln"))
+         (s-d140 (sh/path-join wd "dup140.aln"))
+         (s-obj (sh/path-join wd "obj2100.aln"))
+         (s-8k (sh/path-join wd "gc64k_8192.aln"))
+         (s-16k (sh/path-join wd "gc64k_16384.aln"))
+         (s-32k (sh/path-join wd "gc64k_32768.aln"))
+         (s-pl (sh/path-join wd "pl_lazy.aln"))
+         (s-dot (sh/path-join wd "pl_cold_dot.aln"))
+         (s-vl (sh/path-join wd "pl_cold_veclit.aln"))
+         (s-vl-in (sh/path-join wd "pl_cold_veclit_in.aln"))
+         (s-fs (sh/path-join wd "fs.aln"))
+         (big-lo (rep-str-loop 60 "abcdefghij" nil))
+         (big-hi (rep-str-loop 60 "ABCDEFGHIJ" nil))
+         (st-cli-args (list "--args" (cat "(__struct_St0 __STRUCT_ST0 " big-lo " " big-hi " '(x . y))")))
+         (vl-cli-args (list "--aln-file-arg" s-vl-in))
+         (w-no "(t t t t 10 4 99)")
+         (w-st "(t t t t t t t t)")
+         (w-hot "(t t t t t t t t t t t t)")
+         (w-par "(t t t t t 8 t)")
+         (w-d48 "(t t t t 1 1)")
+         (w-d140 "(t t t t t t t t t 1 1)")
+         (w-8k "(t t 400 8192)")
+         (w-16k "(t t 400 16384)")
+         (w-32k "(t t 400 32768)")
+         (w-pl "(t t t t t t t t t t)"))
+    (write-file s-no (src-no-refl))
+    (write-file s-st (src-st-lazy-cli))
+    (write-file s-hot (src-hot-refl))
+    (write-file s-par (src-par-refl))
+    (write-file s-d48 (src-dup-symord-48))
+    (write-file s-d140 (src-dup-symord-140))
+    (write-file s-obj (src-large-obj-2100))
+    (write-file s-8k (src-gc64k-syms 32))
+    (write-file s-16k (src-gc64k-syms 64))
+    (write-file s-32k (src-gc64k-syms 128))
+    (write-file s-pl (src-parse-lisp-lazy))
+    (write-file s-dot (src-pl-cold-dot))
+    (write-file s-vl (src-pl-cold-veclit))
+    (write-file s-vl-in "#(1 2) 'q\n")
+    (write-file s-fs "(def add-fs ((a i64) (b i64)) -> i64 (fx+ a b))\n(export-c \"add_fs\" add-fs ((a i64) (b i64)) -> i64)\n")
+    (print "=== P2 Lazy __struct_* Tag Interning Regression Gate ===")
+    (let* ((f0 (->> 0
+                 (check-image-rts comp irv s-no wd "nr_img" '("rt_st_intern_init" "rt_w1s_init_heap_st") "x64 20-struct no-refl")
+                 (check-image-rts comp irv s-st wd "st_img"
+                   '("rt_w1s_init_heap_st" "rt_st_intern_init" "rt_st_intern_buf_ptr" "rt_w2p_sym_ensure")
+                   "x64 true st-sym-p lazy CLI+try")
+                 (check-image-rts comp irv s-par wd "par_img" '("rt_intern_init" "rt_w2p_sym_ensure") "x64 w2_par pmap lazy")
+                 (check-air-sweep-scaling comp ae wd "x86-64")
+                 (check-air-sweep-scaling comp ae wd "aarch64")
+                 (check-exec alien s-no (sh/path-join wd "nr_x64") '("-O2") w-no nil "x64 20-struct no-refl")
+                 (check-exec-args alien s-st (sh/path-join wd "st_x64") '("-O2") st-cli-args w-st nil "x64 true st-sym-p lazy CLI+try")
+                 (check-exec alien s-hot (sh/path-join wd "hot_x64") '("-O2") w-hot nil "x64 hot-sym refl")
+                 (check-exec alien s-par (sh/path-join wd "par_x64") '("-O2") w-par nil "x64 w2_par pmap refl")
+                 (check-exec alien s-d48 (sh/path-join wd "d48_x64") '("-O2") w-d48 nil "x64 -O2 48-def dup symord")
+                 (check-exec alien s-d140 (sh/path-join wd "d140_x64") '("-O2") w-d140 nil "x64 -O2 140-def dup symord+struct")
+                 (check-exec alien s-8k (sh/path-join wd "gc8k_x64") '("-O1") w-8k nil "x64 GC64K 8192-sym weak-dirty")
+                 (check-gc64k-scale alien s-16k (sh/path-join wd "gc16k_x64") '("-O1") w-16k 30 3 nil "x64 GC64K 16384-sym scaling")
+                 (check-gc64k-scale alien s-32k (sh/path-join wd "gc32k_x64") '("-O1") w-32k 60 4 nil "x64 GC64K 32768-sym scaling")
+                 (check-exec alien s-pl (sh/path-join wd "pl_x64") '("-O2") w-pl nil "x64 parse-lisp lazy reader")
+                 (check-exec alien s-dot (sh/path-join wd "pl_dot_x64") '("-O2") "t" nil "x64 parse-lisp cold bare-dot")
+                 (check-exec-args alien s-vl (sh/path-join wd "pl_vl_x64") '("-O2") vl-cli-args "(t t)" nil "x64 parse-lisp cold --aln-file-arg #(")
+                 (check-cross-targets alien s-no s-hot s-fs s-obj wd)))
+           (f1 (if (stringp qemu)
+                 (->> f0
+                   (check-exec alien s-no (sh/path-join wd "nr_a64") '("-O2" "--target" "aarch64-linux") w-no qemu "a64 20-struct no-refl")
+                   (check-exec-args alien s-st (sh/path-join wd "st_a64") '("-O2" "--target" "aarch64-linux") st-cli-args w-st qemu "a64 true st-sym-p lazy CLI+try")
+                   (check-exec alien s-hot (sh/path-join wd "hot_a64") '("-O2" "--target" "aarch64-linux") w-hot qemu "a64 hot-sym refl")
+                   (check-exec alien s-par (sh/path-join wd "par_a64") '("-O2" "--target" "aarch64-linux") w-par qemu "a64 w2_par pmap refl")
+                   (check-exec alien s-d48 (sh/path-join wd "d48_a64") '("-O2" "--target" "aarch64-linux") w-d48 qemu "a64 -O2 48-def dup symord")
+                   (check-exec alien s-d140 (sh/path-join wd "d140_a64") '("-O2" "--target" "aarch64-linux") w-d140 qemu "a64 -O2 140-def dup symord+struct")
+                   (check-exec alien s-8k (sh/path-join wd "gc8k_a64") '("-O1" "--target" "aarch64-linux") w-8k qemu "a64 GC64K 8192-sym weak-dirty")
+                   (check-gc64k-scale alien s-16k (sh/path-join wd "gc16k_a64") '("-O1" "--target" "aarch64-linux") w-16k 30 3 qemu "a64 GC64K 16384-sym scaling")
+                   (check-gc64k-scale alien s-32k (sh/path-join wd "gc32k_a64") '("-O1" "--target" "aarch64-linux") w-32k 60 4 qemu "a64 GC64K 32768-sym scaling")
+                   (check-exec alien s-pl (sh/path-join wd "pl_a64") '("-O2" "--target" "aarch64-linux") w-pl qemu "a64 parse-lisp lazy reader")
+                   (check-exec alien s-dot (sh/path-join wd "pl_dot_a64") '("-O2" "--target" "aarch64-linux") "t" qemu "a64 parse-lisp cold bare-dot")
+                   (check-exec-args alien s-vl (sh/path-join wd "pl_vl_a64") '("-O2" "--target" "aarch64-linux") vl-cli-args "(t t)" qemu "a64 parse-lisp cold --aln-file-arg #("))
+                 f0)))
+      (sh/rm-rf wd)
+      (if (fx= f1 0) (progn (print "ALL P2 LAZY STRUCT-TAG INTERNING CHECKS PASSED") 0) (error (cat (str f1) " check(s) failed"))))))

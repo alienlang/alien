@@ -1,0 +1,779 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/codegen/cross_target_parity_w2_test.aln -- Wave 2 Cross-Target Backend Parity Gate.
+;;; Verifies native AArch64 and Wasm32 counterparts of x86-64 optimizations from 772b7d8cf6 and 65d157a0:
+;;;   1) Bit-manipulation parity: AArch64 rbit+clz for l.ctz, ubfx (ubfm), and #imm (and-bm),
+;;;      and movn+lslv+bic-r low-bit mask fusion; Wasm32 native i64.ctz (0x7A) with zero helper calls.
+;;;   2) AArch64 No-GC Frame Compaction (xa-be-a64-compact-raw-frame-fn): omits sub sp,#16 / stur xzr,[x29,#-8]
+;;;      and mov sp,x29 in zero-spill no-GC user functions calling proven-nogc siblings.
+;;;   3) AArch64 & Wasm32 Cold Guarded Call-Diamond Sinking (scd): hot checks fall straight through on
+;;;      AArch64 with cold call arms sunk out-of-line; Wasm32 2-arm diamonds keep hot arms in `then`.
+;;;   4) AArch64 3-Load & 2-Load OR Branch Fusion (m32-or3): fuses adjacent 32-bit loads combined with
+;;;      orr-r + cbz/cbnz into 64-bit ldur-x/ldr-x + orr-r + cbz/cbnz (both left & right associated).
+;;;   5) Live execution parity: x86-64 -O1/-O2/GC64K == AArch64 -O1/-O2/-Os/GC64K == Wasm32 Node & Bun
+;;;      -O1/-O2/-Os/GC64K, plus alien-ir-verify across AArch64 and --verify-ir across all targets.
+
+(import str :as s)
+(import sh :as sh)
+(import runner_fixtures :only (count-substr-from safe-home-bin))
+(import mt_test_helpers :only (build-and-run ck400 env-or find-js-rt join-path safe-override))
+
+;; Locate qemu-aarch64 via env override, sh/which, or safe $HOME/{bin,.local/bin}.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let ((ov (safe-override (sh/getenv "QEMU_AARCH64"))))
+    (if (not (null ov))
+      ov
+      (let ((w (sh/which "qemu-aarch64")))
+        (if (not (null w)) w (safe-home-bin "qemu-aarch64"))))))
+
+;; Part 1 of parity fixture: bitops (ctz edge cases + bit-widths, ubfx, and-bm, bzhi-bic).
+(def- fixture-part-bitops () -> str
+  (string-join
+    (list
+      "(def- ctz-sweep ((k i64) (acc i64)) -> i64"
+      "  (if (fx> k 59)"
+      "    acc"
+      "    (let* ((v (fxshl 1 k))"
+      "           (c (i64-ctz v))"
+      "           (u (fxand (fxshr (fx+ (fx* k 1029) 77) 3) 63))"
+      "           (m (fxand (fx+ k 300) 255)))"
+      "      (ctz-sweep (fx+ k 1) (fx+ acc (fx+ (fx* c 3) (fx+ u m)))))))"
+      "(def- ctz-edges () -> i64"
+      "  (let* ((c0 (i64-ctz 0))"
+      "         (c1 (i64-ctz 1))"
+      "         (c2 (i64-ctz 2))"
+      "         (c31 (i64-ctz (fxshl 1 31)))"
+      "         (c59 (i64-ctz (fxshl 1 59)))"
+      "         (c60 (i64-ctz (u64-shl (u64 1) (u64 60))))"
+      "         (cm1 (i64-ctz -1)))"
+      "    (fx+ (fx* c0 1000000) (fx+ (fx* c1 100000) (fx+ (fx* c2 10000)"
+      "         (fx+ (fx* c31 1000) (fx+ (fx* c59 100) (fx+ c60 (fx* cm1 7)))))))))"
+      "(def- bzhi-u64-loop ((n i64) (acc int)) -> int"
+      "  (if (fx<= n 0)"
+      "    acc"
+      "    (let* ((u (u64 n))"
+      "           (k (u64 (fxand n 15)))"
+      "           (m (u64-and u (u64- (u64-shl (u64 1) k) (u64 1)))))"
+      "      (bzhi-u64-loop (fx- n 1) (+ acc (u64->i64 m))))))")
+    "\n"))
+
+;; Part 2 of parity fixture: no-GC compacted frame, cold call-diamond sinking, and 3-load/2-load OR fusion.
+(def- fixture-part-parity () -> str
+  (string-join
+    (list
+      "(def- nogc-leaf-step ((k i64) (acc i64)) -> i64"
+      "  (if (fx<= k 1)"
+      "    acc"
+      "    (fxxor (nogc-leaf-step (fx- k 1) (fx+ acc k))"
+      "           (nogc-leaf-step (fx- k 2) (fx- acc 1)))))"
+      "(def- nogc-caller-empty ((k i64)) -> i64"
+      "  (if (fx<= k 0) 1 (fx+ (nogc-caller-empty (fx- k 1)) 1)))"
+      "(def- nogc-caller-scd ((a i64) (b i64)) -> i64"
+      "  (let ((s0 (if (fx= a 0) (nogc-leaf-step 4 b) b)))"
+      "    (if (fx= b 0) (fx+ s0 (nogc-leaf-step 5 s0)) (fx+ s0 1))))"
+      "(def- wasm-hot-diamond ((x i64) (y i64)) -> i64"
+      "  (let ((r (if (fx< x 0)"
+      "             (nogc-leaf-step 4 y)"
+      "             (fx+ (fx* x 3) (fx- y 1)))))"
+      "    (fx+ r (fxxor x y))))"
+      "(def- or3-left-br ((v !i32-vec)) -> !i32-vec"
+      "  (if (fx< (i32-vec-len v) 8)"
+      "    v"
+      "    (if (fx= (fxor (fxor (i32-vec-ref v 0) (i32-vec-ref v 1)) (i32-vec-ref v 5)) 0)"
+      "      (i32-vec-set v 6 11)"
+      "      (i32-vec-set v 6 22))))"
+      "(def- or3-right-br ((v !i32-vec)) -> !i32-vec"
+      "  (if (fx< (i32-vec-len v) 8)"
+      "    v"
+      "    (if (fx= (fxor (i32-vec-ref v 5) (fxor (i32-vec-ref v 0) (i32-vec-ref v 1))) 0)"
+      "      (i32-vec-set v 7 33)"
+      "      (i32-vec-set v 7 44))))"
+      "(def- or2-br ((v !i32-vec)) -> !i32-vec"
+      "  (if (fx< (i32-vec-len v) 8)"
+      "    v"
+      "    (if (fx= (fxor (i32-vec-ref v 2) (i32-vec-ref v 3)) 0)"
+      "      (i32-vec-set v 4 55)"
+      "      (i32-vec-set v 4 66))))"
+      "(def- or2-odd-unaligned ((v !i32-vec)) -> !i32-vec"
+      "  (if (fx< (i32-vec-len v) 8)"
+      "    v"
+      "    (if (fx= (fxor (i32-vec-ref v 1) (i32-vec-ref v 2)) 0)"
+      "      (i32-vec-set v 4 77)"
+      "      (i32-vec-set v 4 88))))"
+      "(def- str-sink-a ((x i64)) -> i64 (if (fx<= x 0) 11 (fx+ 1 (str-sink-a (fx- x 1)))))"
+      "(def- str-sink-b ((x i64)) -> i64 (if (fx<= x 0) 22 (fx+ 2 (str-sink-b (fx- x 1)))))"
+      "(def- str-const-u32-or ((x i64)) -> i64"
+      "  (let* ((s \"0123456789abcdef\")"
+      "         (a (bytes-u32-at s 5))"
+      "         (b (bytes-u32-at s 9)))"
+      "    (if (fx= (fxor a b) 0) (fx+ (str-sink-a x) 1) (fx+ (str-sink-b x) 2))))"
+      "(def- str-param-u32-or ((s str) (x i64)) -> i64"
+      "  (if (fx< (len s) 16)"
+      "    0"
+      "    (let* ((a (bytes-u32-at s 5))"
+      "           (b (bytes-u32-at s 9)))"
+      "      (if (fx= (fxor a b) 0) (fx+ (str-sink-a x) 3) (fx+ (str-sink-b x) 4)))))"
+      "(def- test-or-combo ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64"
+      "  (let* (((v0 !i32-vec) (i32-vec-make 8 0))"
+      "         ((v1 !i32-vec) (i32-vec-set v0 0 a))"
+      "         ((v2 !i32-vec) (i32-vec-set v1 1 b))"
+      "         ((v3 !i32-vec) (i32-vec-set v2 5 c))"
+      "         ((v4 !i32-vec) (i32-vec-set v3 2 d))"
+      "         ((v5 !i32-vec) (i32-vec-set v4 3 e))"
+      "         ((v6 !i32-vec) (or3-left-br v5))"
+      "         ((v7 !i32-vec) (or3-right-br v6))"
+      "         ((v8 !i32-vec) (or2-br v7))"
+      "         (r8 (fx+ (fx* (i32-vec-ref v8 6) 10000) (fx+ (fx* (i32-vec-ref v8 7) 100) (i32-vec-ref v8 4))))"
+      "         ((v9 !i32-vec) (or2-odd-unaligned v8)))"
+      "    (fx+ (fx* r8 100) (i32-vec-ref v9 4))))"
+      "(def- test-or-matrix ((i i64) (acc i64)) -> i64"
+      "  (if (fx>= i 16)"
+      "    acc"
+      "    (let* ((a (if (fx= (fxand i 1) 0) 0 -1))"
+      "           (b (if (fx= (fxand i 2) 0) 0 1))"
+      "           (c (if (fx= (fxand i 4) 0) 0 -2147483648))"
+      "           (d (if (fx= (fxand i 8) 0) 0 7))"
+      "           (e (if (fx= (fxand i 3) 3) -5 0)))"
+      "      (test-or-matrix (fx+ i 1) (fx+ (fx* acc 3) (test-or-combo a b c d e))))))"
+      "(def- gc-pressure ((n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc"
+      "    (let* ((xs (list n (fx+ n 1) (fx+ n 2)))"
+      "           (v (fx+ (car xs) (fx+ (nogc-caller-empty (fxand n 7)) (nogc-caller-scd (fxand n 3) (fxand (fxshr n 2) 3))))))"
+      "      (gc-pressure (fx- n 1) (fx+ acc (fx+ v (wasm-hot-diamond (fx- n 50) n)))))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((r0 (ctz-edges))"
+      "         (r1 (ctz-sweep 0 0))"
+      "         (r2 (bzhi-u64-loop 64 0))"
+      "         (r3 (test-or-matrix 0 0))"
+      "         (r4 (fx+ (gc-pressure 200 0) (fx+ (str-const-u32-or 3) (str-param-u32-or \"0123456789abcdef\" 3)))))"
+      "    (print (cat (str r0) (cat \",\" (cat (str r1) (cat \",\" (cat (str r2) (cat \",\" (cat (str r3) (cat \",\" (str r4))))))))))"
+      "    0))")
+    "\n"))
+
+;; Minimal WASI runner JS printing stdout from a compiled Wasm32 WASI module.
+(def- wasi-runner-js () -> str
+  (string-join
+    (list
+      "import fs from 'node:fs';"
+      "const wasm = fs.readFileSync(process.argv[2]);"
+      "let mem = null; const chunks = [];"
+      "const wasi = {"
+      "  fd_write(fd, iovs, n, nwritten) {"
+      "    const dv = new DataView(mem.buffer);"
+      "    let tot = 0;"
+      "    for (let i = 0; i < n; i++) {"
+      "      const ptr = dv.getUint32(iovs + i * 8, true);"
+      "      const len = dv.getUint32(iovs + i * 8 + 4, true);"
+      "      if (fd === 1 || fd === 2) chunks.push(Buffer.from(mem.buffer, ptr, len));"
+      "      tot += len;"
+      "    }"
+      "    dv.setUint32(nwritten, tot, true); return 0;"
+      "  },"
+      "  fd_read() { return 0; }, fd_close() { return 0; }, fd_seek() { return 0; },"
+      "  proc_exit(code) { process.stdout.write(Buffer.concat(chunks)); process.exit(code); },"
+      "  args_sizes_get(c, s) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(s, 0, true); return 0; },"
+      "  args_get() { return 0; },"
+      "  environ_sizes_get(c, s) { const dv = new DataView(mem.buffer); dv.setUint32(c, 0, true); dv.setUint32(s, 0, true); return 0; },"
+      "  environ_get() { return 0; },"
+      "  clock_time_get(_id, _p, out) { new DataView(mem.buffer).setBigUint64(out, 0n, true); return 0; },"
+      "  random_get(buf, len) { new Uint8Array(mem.buffer, buf, len).fill(1); return 0; }"
+      "};"
+      "const { instance } = await WebAssembly.instantiate(wasm, { wasi_snapshot_preview1: wasi });"
+      "mem = instance.exports.memory;"
+      "instance.exports._start();"
+      "process.stdout.write(Buffer.concat(chunks));")
+    "\n"))
+
+;; Full Wasm32 instruction-decoding scanner verifying exact `ctz-sweep` (`0x7A`, 0 calls) and `inlif2` diamond placement.
+(def- wasm-ctz-scan-js () -> str
+  (string-join
+    (list
+      "import fs from 'node:fs';"
+      "const b = fs.readFileSync(process.argv[2]);"
+      "const checkDiamond = process.argv[3] === '1';"
+      "const fnName = process.argv[4] || 'ctz-sweep';"
+      "let i = 8; const secs = {}; const fnNames = new Map();"
+      "function uleb(buf, p) { let v = 0, sh = 0, x; do { x = buf[p++]; v |= (x & 0x7f) << sh; sh += 7; } while (x & 0x80); return [v, p]; }"
+      "function sleb(buf, p) { let v = 0n, sh = 0n, x; do { x = buf[p++]; v |= BigInt(x & 0x7f) << sh; sh += 7n; } while (x & 0x80); return [v, p]; }"
+      "while (i < b.length) {"
+      "  const id = b[i++]; let sz; [sz, i] = uleb(b, i); const end = i + sz;"
+      "  if (id === 0) {"
+      "    let p = i, nl; [nl, p] = uleb(b, p);"
+      "    const nm = Buffer.from(b.subarray(p, p + nl)).toString('utf8'); p += nl;"
+      "    if (nm === 'name') {"
+      "      while (p < end) {"
+      "        const sid = b[p++]; let ssz; [ssz, p] = uleb(b, p);"
+      "        if (sid === 1) {"
+      "          let q = p, cnt; [cnt, q] = uleb(b, q);"
+      "          for (let k = 0; k < cnt; k++) { let fi, fl; [fi, q] = uleb(b, q); [fl, q] = uleb(b, q); fnNames.set(Buffer.from(b.subarray(q, q + fl)).toString('utf8'), fi); q += fl; }"
+      "        }"
+      "        p += ssz;"
+      "      }"
+      "    }"
+      "  } else { secs[id] = b.subarray(i, end); }"
+      "  i = end;"
+      "}"
+      "let nImp = 0;"
+      "if (secs[2]) {"
+      "  let p = 0, n; [n, p] = uleb(secs[2], p);"
+      "  for (let k = 0; k < n; k++) {"
+      "    let l; [l, p] = uleb(secs[2], p); p += l; [l, p] = uleb(secs[2], p); p += l;"
+      "    const kind = secs[2][p++];"
+      "    if (kind === 0) { nImp++; [l, p] = uleb(secs[2], p); }"
+      "    else if (kind === 1) { p++; const fl = secs[2][p++]; [l, p] = uleb(secs[2], p); if (fl) [l, p] = uleb(secs[2], p); }"
+      "    else if (kind === 2) { const fl = secs[2][p++]; [l, p] = uleb(secs[2], p); if (fl) [l, p] = uleb(secs[2], p); }"
+      "    else { p += 2; }"
+      "  }"
+      "}"
+      "const code = secs[10]; let p = 0, nf; [nf, p] = uleb(code, p);"
+      "const bodies = [];"
+      "for (let k = 0; k < nf; k++) { let sz; [sz, p] = uleb(code, p); bodies.push(code.subarray(p, p + sz)); p += sz; }"
+      "function decodeOps(body) {"
+      "  let q = 0, nloc; [nloc, q] = uleb(body, q);"
+      "  for (let l = 0; l < nloc; l++) { let _c; [_c, q] = uleb(body, q); q++; }"
+      "  const ops = [];"
+      "  while (q < body.length) {"
+      "    const op = body[q++]; ops.push(op);"
+      "    if (op === 0x02 || op === 0x03 || op === 0x04) { const bt = body[q]; if (bt === 0x40 || (bt >= 0x7b && bt <= 0x7f)) q++; else [, q] = sleb(body, q); }"
+      "    else if (op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x20 || op === 0x21 || op === 0x22 || op === 0x23 || op === 0x24 || op === 0x08 || op === 0x09) { [, q] = uleb(body, q); }"
+      "    else if (op === 0x0e) { let nt; [nt, q] = uleb(body, q); for (let t = 0; t <= nt; t++) [, q] = uleb(body, q); }"
+      "    else if (op === 0x11 || op === 0x13) { [, q] = uleb(body, q); [, q] = uleb(body, q); }"
+      "    else if (op === 0x1c) { let nt; [nt, q] = uleb(body, q); q += nt; }"
+      "    else if (op >= 0x28 && op <= 0x3e) { [, q] = uleb(body, q); [, q] = uleb(body, q); }"
+      "    else if (op === 0x3f || op === 0x40) { q++; }"
+      "    else if (op === 0x41 || op === 0x42) { [, q] = sleb(body, q); }"
+      "    else if (op === 0x43) { q += 4; }"
+      "    else if (op === 0x44) { q += 8; }"
+      "    else if (op === 0xfc) { let sub; [sub, q] = uleb(body, q); if (sub === 10 || sub === 11) { q++; if (sub === 10) q++; } }"
+      "    else if (op === 0xfd) { let sub; [sub, q] = uleb(body, q); if (sub <= 11 || (sub >= 84 && sub <= 93)) { [, q] = uleb(body, q); [, q] = uleb(body, q); } else if (sub === 12 || sub === 13) q += 16; else if (sub >= 21 && sub <= 34) q++; }"
+      "  }"
+      "  return ops;"
+      "}"
+      "const ctzFi = fnNames.get(fnName);"
+      "if (ctzFi === undefined) { console.error('missing function in name section: ' + fnName + ' (have: ' + [...fnNames.keys()].filter(k=>!k.startsWith('rt_')).join(',') + ')'); process.exit(1); }"
+      "const ctzOps = decodeOps(bodies[ctzFi - nImp]);"
+      "const nCtz = ctzOps.filter(x => x === 0x7a).length;"
+      "const nCalls = ctzOps.filter(x => x === 0x10).length;"
+      "if (nCtz < 1 || nCalls !== 0) { console.error(fnName + ': expected >=1 i64.ctz (0x7A) and 0 call (0x10), got ctz=' + nCtz + ' calls=' + nCalls); process.exit(1); }"
+      "if (checkDiamond) {"
+      "  const dFi = fnNames.get('diamond-unboxed');"
+      "  if (dFi === undefined) { console.error('missing diamond-unboxed in name section'); process.exit(1); }"
+      "  const dOps = decodeOps(bodies[dFi - nImp]);"
+      "  let depth = 0, inThen = false, inElse = false, found = false, thenIns = 0, thenCalls = 0, elseCalls = 0;"
+      "  for (const op of dOps) {"
+      "    if (op === 0x04 && !found && depth === 0) { depth = 1; inThen = true; thenIns = 0; thenCalls = 0; elseCalls = 0; continue; }"
+      "    if (op === 0x02 || op === 0x03 || op === 0x04) { if (depth > 0) depth++; continue; }"
+      "    if (op === 0x05 && depth === 1 && inThen) { inThen = false; inElse = true; continue; }"
+      "    if (op === 0x0b && depth > 0) { depth--; if (depth === 0 && inElse) { inElse = false; if (thenCalls === 0 && thenIns >= 3 && elseCalls >= 1) found = true; } continue; }"
+      "    if (inThen) { thenIns++; if (op === 0x10) thenCalls++; }"
+      "    else if (inElse) { if (op === 0x10) elseCalls++; }"
+      "  }"
+      "  if (!found) { console.error('diamond-unboxed: expected inlif2 if/else with hot call-free then (>=3 insns, 0 calls) and cold else (>=1 call), ops=' + dOps.map(x=>x.toString(16)).join(',')); process.exit(1); }"
+      "}"
+      "console.log('ok:' + fnName + ':ctz=' + nCtz + ':calls=' + nCalls + ':diamond=' + checkDiamond);")
+    "\n"))
+
+;; Dedicated Wasm32 --lib fixture pinning exported ctz (`0x7A`, 0 calls) and non-trivial `inlif2` diamond cold-arm placement.
+(def- wasm-lib-pin-fixture () -> str
+  (string-join
+    (list
+      "(def- nogc-leaf-step ((k i64) (acc i64)) -> i64"
+      "  (if (fx<= k 1)"
+      "    acc"
+      "    (fxxor (nogc-leaf-step (fx- k 1) (fx+ acc k))"
+      "           (nogc-leaf-step (fx- k 2) (fx- acc 1)))))"
+      "(def- ctz-unboxed ((x i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0)"
+      "    acc"
+      "    (let* ((a (i64-ctz x))"
+      "           (b (i64-ctz (fx+ x 1)))"
+      "           (c (i64-ctz (fxxor x (fxshl a 1))))"
+      "           (d (i64-ctz (fxor (fx+ x 3) (fxshl b 2))))"
+      "           (e (i64-ctz (fx+ (fx* a 7) (fx+ (fx* b 5) (fx+ c (fx* d 3))))))"
+      "           (f (i64-ctz (fxxor (fx+ x e) (fxshr x 3)))))"
+      "      (ctz-unboxed (fx+ x (fx+ 1 (fxand f 7))) (fx- n 1)"
+      "                   (fx+ acc (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e f))))))))))"
+      "(def ctz-pin ((x i64) (n i64)) -> i64 (ctz-unboxed (fx+ x 0) (fx+ n 0) 0))"
+      "(def ctz-pin2 ((x i64) (n i64)) -> i64 (ctz-unboxed (fx+ x 1) (fx+ n 0) 1))"
+      "(def- diamond-unboxed ((x i64) (y i64)) -> i64"
+      "  (let ((r (if (fx< x 0)"
+      "             (nogc-leaf-step 4 y)"
+      "             (fx+ (fx* x 3) (fx- y 1)))))"
+      "    (fx+ r (fxxor x y))))"
+      "(def wasm-hot-diamond ((x i64) (y i64)) -> i64"
+      "  (diamond-unboxed (fx+ x 0) (fx+ y 0)))"
+      "(export-c \"test_ctz_pin\" ctz-pin ((x i64) (n i64)) -> i64)"
+      "(export-c \"test_ctz_pin2\" ctz-pin2 ((x i64) (n i64)) -> i64)"
+      "(export-c \"test_inlif2_diamond\" wasm-hot-diamond ((x i64) (y i64)) -> i64)")
+    "\n"))
+
+;; Extract the AArch64 MIR block for the named AIR function `fn-name` from an AArch64 MIR dump string.
+(def- find-a64-mir-fn ((dump str) (fn-name str)) -> str
+  (let* ((needle (cat "(air-fn \"" (cat fn-name "\")")))
+         (ep (string-find dump needle 0)))
+    (if (fx< ep 0)
+      ""
+      (let ((sp (find-last-xfn dump ep 0 -1)))
+        (if (fx< sp 0) "" (sub dump sp ep))))))
+
+;; Find the last occurrence of `\n("xfn_` before position `limit` in `s`.
+(def- find-last-xfn ((s str) (limit i64) (pos i64) (best i64)) -> i64
+  (let ((hit (string-find s "\n(\"xfn_" pos)))
+    (if (or (fx< hit 0) (fx>= hit limit))
+      best
+      (find-last-xfn s limit (fx+ hit 1) hit))))
+
+;; Verify AArch64 MIR pins on the parity fixture and Queens.aln (rbit+clz, ubfm, and-bm, bzhi-bic, nogc crf, scd, m32-or3).
+(def- check-a64-mir-pins ((compiler str) (src str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((dump1 (join-path dir "parity_a64_o2.sexp"))
+         (dump2 (join-path dir "queens_a64_o2.sexp"))
+         (src-txt (read-file src))
+         (q-txt (read-file "bench/perf_guard/awfy/Queens.aln"))
+         (r1 (sys-exec (list compiler "--call" "xa-dump-air-a64-mir-o2-to" "--args"
+                             (cat "((" (cat src-txt (cat ") \"" (cat dump1 "\")"))))) ""))
+         (r2 (sys-exec (list compiler "--call" "xa-dump-air-a64-mir-o2-to" "--args"
+                             (cat "((" (cat q-txt (cat ") \"" (cat dump2 "\")"))))) ""))
+         (f0 (fx+ (ck400 (fx= (nth 0 r1) 0) "dump AArch64 -O2 MIR for parity fixture" (nth 2 r1))
+                  (ck400 (fx= (nth 0 r2) 0) "dump AArch64 -O2 MIR for Queens.aln" (nth 2 r2)))))
+    (if (fx> f0 0)
+      f0
+      (let* ((d1 (read-file dump1))
+             (d2 (read-file dump2))
+             (ctz-fn (find-a64-mir-fn d1 "ctz-sweep"))
+             (bzhi-fn (find-a64-mir-fn d1 "bzhi-u64-loop"))
+             (nogc-emp (find-a64-mir-fn d1 "nogc-caller-empty"))
+             (nogc-scd (find-a64-mir-fn d1 "nogc-caller-scd"))
+             (or3l-fn (find-a64-mir-fn d1 "or3-left-br"))
+             (or3r-fn (find-a64-mir-fn d1 "or3-right-br"))
+             (or2-fn (find-a64-mir-fn d1 "or2-br"))
+             (or2-odd-fn (find-a64-mir-fn d1 "or2-odd-unaligned"))
+             (str-c-fn (find-a64-mir-fn d1 "str-const-u32-or"))
+             (str-p-fn (find-a64-mir-fn d1 "str-param-u32-or"))
+             (q-lam (find-a64-mir-fn d2 "queens-try"))
+             (f1 (fx+ (ck400 (and (fx>= (string-find ctz-fn "(rbit " 0) 0)
+                               (fx>= (string-find ctz-fn "(clz " 0) 0))
+                          "AArch64 MIR pin: ctz-sweep emits rbit + clz" ctz-fn)
+                      (fx+ (ck400 (and (fx>= (string-find ctz-fn "(ubfm " 0) 0)
+                                    (fx>= (string-find ctz-fn "(and-bm " 0) 0))
+                               "AArch64 MIR pin: ctz-sweep emits ubfm (ubfx) + and-bm (and #imm)" ctz-fn)
+                           (ck400 (and (fx>= (string-find bzhi-fn "(movn " 0) 0)
+                                    (fx>= (string-find bzhi-fn "(lslv " 0) 0)
+                                    (fx>= (string-find bzhi-fn "(bic-r " 0) 0))
+                               "AArch64 MIR pin: bzhi-u64-loop fuses to movn + lslv + bic-r" bzhi-fn))))
+             (f2 (fx+ (ck400 (and (fx>= (string-find nogc-emp "(stp-pre 29 30 31 -2)" 0) 0)
+                               (fx>= (string-find nogc-emp "(bl " 0) 0)
+                               (fx< (string-find nogc-emp "(sub-i 31 31 16)" 0) 0)
+                               (fx< (string-find nogc-emp "(stur-x 31 29 -8)" 0) 0)
+                               (fx< (string-find nogc-emp "(mov-rr 31 29)" 0) 0))
+                          "AArch64 MIR pin: nogc-caller-empty compacts empty 16B GC frame (xa-be-a64-compact-raw-frame-fn)" nogc-emp)
+                      (fx+ (ck400 (and (fx>= (string-find nogc-scd "(ret)" 0) 0)
+                                    (fx>= (string-find nogc-scd "(bl " 0) 0)
+                                    (fx< (string-find nogc-scd "(ret)" 0) (string-find nogc-scd "(bl " 0)))
+                               "AArch64 MIR pin: nogc-caller-scd sinks cold call-diamonds after hot ret" nogc-scd)
+                           (ck400 (and (fx>= (string-find or3l-fn "(ldur-x " 0) 0)
+                                    (fx>= (string-find or3l-fn "(orr-r " 0) 0)
+                                    (or (fx>= (string-find or3l-fn "(cbz " 0) 0) (fx>= (string-find or3l-fn "(cbnz " 0) 0)))
+                               "AArch64 MIR pin: or3-left-br fuses adjacent 32-bit loads into ldur-x + orr-r + cbz/cbnz" or3l-fn))))
+             (f3 (fx+ (ck400 (and (fx>= (string-find or3r-fn "(ldur-x " 0) 0)
+                               (fx>= (string-find or3r-fn "(orr-r " 0) 0)
+                               (or (fx>= (string-find or3r-fn "(cbz " 0) 0) (fx>= (string-find or3r-fn "(cbnz " 0) 0)))
+                          "AArch64 MIR pin: or3-right-br fuses adjacent 32-bit loads into ldur-x + orr-r + cbz/cbnz" or3r-fn)
+                      (fx+ (ck400 (and (fx>= (string-find or2-fn "(ldur-x " 0) 0)
+                                    (fx< (string-find or2-fn "(orr-r " 0) 0)
+                                    (or (fx>= (string-find or2-fn "(cbz " 0) 0) (fx>= (string-find or2-fn "(cbnz " 0) 0)))
+                               "AArch64 MIR pin: or2-br fuses 2 adjacent 32-bit loads into ldur-x + cbz/cbnz" or2-fn)
+                           (ck400 (and (fx>= (string-find d2 "(cbz 1 " 0) 0)
+                                    (fx< (string-find d2 "(sub-i 31 31 16)\n(stur-x 31 29 -8)\n(ldur-w 1 0 11)" 0) 0)
+                                    (fx> (len q-lam) 0))
+                               "AArch64 MIR pin: Queens.aln sinks cold call-diamonds (cbz straight-line) and compacts no-GC clones" ""))))
+             (f4 (fx+ (ck400 (and (fx> (len or2-odd-fn) 0)
+                               (fx< (string-find or2-odd-fn "(ldur-x 0 19 15)" 0) 0)
+                               (fx< (string-find or2-odd-fn "(ldur-x " 0) (string-find or2-odd-fn "(orr-r " 0))
+                               (fx>= (string-find or2-odd-fn "(ldursw-x " 0) 0)
+                               (fx>= (string-find or2-odd-fn "(orr-r " 0) 0))
+                          "AArch64 MIR negative pin: or2-odd-unaligned (15/19) does NOT widen to unaligned 64-bit load" or2-odd-fn)
+                      (fx+ (ck400 (and (fx> (len str-c-fn) 0)
+                                    (fx< (string-find str-c-fn "(ldur-x " 0) 0)
+                                    (fx>= (string-find str-c-fn " 19)" 0) 0)
+                                    (fx>= (string-find str-c-fn " 23)" 0) 0)
+                                    (fx>= (string-find str-c-fn "(ldur-w " 0) 0)
+                                    (fx>= (string-find str-c-fn "(orr-r " 0) 0))
+                               "AArch64 MIR negative pin: tag-2 const string bytes-u32-at (5/9 -> off 19/23) does NOT widen to ldur-x" str-c-fn)
+                           (ck400 (and (fx> (len str-p-fn) 0)
+                                    (fx= (count-substr-from str-p-fn "(ldur-x " 0 0) 1)
+                                    (fx>= (string-find str-p-fn " 6)" 0) 0)
+                                    (fx>= (string-find str-p-fn " 19)" 0) 0)
+                                    (fx>= (string-find str-p-fn " 23)" 0) 0)
+                                    (fx>= (string-find str-p-fn "(ldur-w " 0) 0)
+                                    (fx>= (string-find str-p-fn "(orr-r " 0) 0))
+                               "AArch64 MIR negative pin: tag-2 param string bytes-u32-at (5/9 -> off 19/23) does NOT widen to ldur-x" str-p-fn)))))
+        (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))))
+
+;; Build synthetic empty-16B AArch64 IR list inserting `body-insns` between canonical prologue and epilogue.
+(def- mk-crf-ir ((lbl str) (pre str) (body-insns str)) -> str
+  (cat "((lbl \"" (cat lbl "\") "
+    (cat pre
+      (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 31 29 -8) "
+        (cat body-insns " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"))))))
+
+;; Run `xa-be-a64-compact-raw-frame-fn` via compiler `--call` and check whether compaction was rejected (`want-reject`).
+(def- ck-crf-case ((compiler str) (name str) (ir-str str) (afn-str str) (raw-p bool) (want-reject bool)) -> i64 (!io !exec)
+  (let* ((rb (if raw-p "t" "nil"))
+         (args (cat "(" (cat ir-str (cat " " (cat afn-str (cat " " (cat rb (cat " " (cat rb " nil nil nil)")))))))))
+         (r (sys-exec (list compiler "--call" "xa-be-a64-compact-raw-frame-fn" "--args" args) ""))
+         (out (nth 1 r))
+         (kept (fx>= (string-find out "(sub-i 31 31 16)" 0) 0))
+         (ok (and (fx= (nth 0 r) 0) (if want-reject kept (not kept)))))
+    (ck400 ok name (cat out (nth 2 r)))))
+
+;; Negative unit & freestanding tests pinning bzhi-bic aliasing, crf sp/fp/tc208/trap-call guards, and freestanding m32-or3.
+(def- check-a64-negative-pins ((alien str) (compiler str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((bz-neg (sys-exec (list compiler "--call" "xa-be-a64-pp-fold-bzhi-bic" "--args"
+                             "((movz 0 1 0) ((lslv 1 0 2) (sub-i 1 1 1) (and-r 0 0 1) (ret)) () () () t nil)") ""))
+         (bz-pos (sys-exec (list compiler "--call" "xa-be-a64-pp-fold-bzhi-bic" "--args"
+                             "((movz 3 1 0) ((lslv 1 3 2) (sub-i 1 1 1) (and-r 0 4 1) (ret)) () () () t nil)") ""))
+         (afn-nogc "(air-fn \"f\" () (\"i64\") 0 0 () () () () (\"loop-opt\"))")
+         (afn-rt "(air-fn \"rt_bad\" () (\"i64\") 0 0 () () () () (\"loop-opt\"))")
+         (afn-ffi "(air-fn \"f\" () (\"i64\") 0 0 () () () () (\"loop-opt\" \"ffi-export\"))")
+         (afn-hnd "(air-fn \"f\" () (\"i64\") 0 0 (#(air-blk 0 \"b0\" () #() () (\"handler\"))) () () () (\"loop-opt\"))")
+         (afn-ce "(air-fn \"f\" () (\"i64\") 0 0 (#(air-blk 0 \"b0\" () #(#(air-inst () \"h.catch.enter\" () () () ())) () ())) () () () (\"loop-opt\"))")
+         (f1 (fx+ (ck400 (and (fx= (nth 0 bz-neg) 0) (equal (s/trim (nth 1 bz-neg)) "nil"))
+                      "bzhi-bic negative pin: t1 == x == dst returns nil" (cat (nth 1 bz-neg) (nth 2 bz-neg)))
+                  (ck400 (and (fx= (nth 0 bz-pos) 0) (fx>= (string-find (nth 1 bz-pos) "(bic-r 0 4 1)" 0) 0))
+                      "bzhi-bic positive control: disjoint t1/x folds to bic-r" (nth 1 bz-pos))))
+         (f2 (fx+ (ck-crf-case compiler "crf negative pin: sub-ext 31 does NOT compact"
+                    (mk-crf-ir "xfn_t" "" "(sub-ext 31 31 12) (bl \"xfn_t\")") "nil" t t)
+                  (fx+ (ck-crf-case compiler "crf negative pin: add-ext 31 does NOT compact"
+                         (mk-crf-ir "xfn_t" "" "(add-ext 16 31 12) (bl \"xfn_t\")") "nil" t t)
+                       (fx+ (ck-crf-case compiler "crf negative pin: ldr-rx _ 31 does NOT compact"
+                              (mk-crf-ir "xfn_t" "" "(ldr-rx 0 31 1 0) (bl \"xfn_t\")") "nil" t t)
+                            (fx+ (ck-crf-case compiler "crf negative pin: stur-x to TC[208] does NOT compact"
+                                   (mk-crf-ir "xfn_t" "" "(stur-x 1 28 208) (bl \"xfn_t\")") "nil" t t)
+                                 (fx+ (ck-crf-case compiler "crf negative pin: stp-off to TC[208] does NOT compact"
+                                        (mk-crf-ir "xfn_t" "" "(stp-off 1 2 28 26) (bl \"xfn_t\")") "nil" t t)
+                                      (fx+ (ck-crf-case compiler "crf negative pin: add-i12 _ 28 17 does NOT compact"
+                                             (mk-crf-ir "xfn_t" "" "(add-i12 17 28 17) (bl \"xfn_t\")") "nil" t t)
+                                           (ck-crf-case compiler "crf negative pin: add-r _ 29 _ does NOT compact"
+                                             (mk-crf-ir "xfn_t" "" "(add-r 0 29 1) (bl \"xfn_t\")") "nil" t t))))))))
+         (f3 (fx+ (ck-crf-case compiler "crf negative pin: cbz rt_prim_oob + bl xfn_other does NOT compact"
+                    (mk-crf-ir "xfn_t" "" "(cbz 0 \"rt_prim_oob\") (bl \"xfn_other\")") afn-nogc nil t)
+                  (fx+ (ck-crf-case compiler "crf negative pin: bl xfn_other + cbz rt_prim_oob does NOT compact"
+                         (mk-crf-ir "xfn_t" "" "(bl \"xfn_other\") (cbz 0 \"rt_prim_oob\")") afn-nogc nil t)
+                       (fx+ (ck-crf-case compiler "crf positive control: pre-prologue rt_sb_stack_err + bl xfn_other compacts"
+                              (mk-crf-ir "xfn_t" "(ldr-x 16 28 504) (cmp-sp 31 16) (bcond \"ls\" \"rt_sb_stack_err\") "
+                                "(bl \"xfn_other\")")
+                              afn-nogc nil nil)
+                            (fx+ (ck-crf-case compiler "crf negative pin: rt_* routine does NOT compact (non-raw)"
+                                   (mk-crf-ir "rt_bad" "" "(bl \"rt_bad\")") afn-rt nil t)
+                                 (fx+ (ck-crf-case compiler "crf negative pin: ffi-export does NOT compact (non-raw)"
+                                        (mk-crf-ir "xfn_t" "" "(bl \"xfn_t\")") afn-ffi nil t)
+                                      (fx+ (ck-crf-case compiler "crf negative pin: handler block does NOT compact (non-raw)"
+                                             (mk-crf-ir "xfn_t" "" "(bl \"xfn_t\")") afn-hnd nil t)
+                                           (ck-crf-case compiler "crf negative pin: h.catch.enter op does NOT compact (non-raw)"
+                                             (mk-crf-ir "xfn_t" "" "(bl \"xfn_t\")") afn-ce nil t))))))))
+         (fs-src (join-path dir "fs_m32_neg.aln"))
+         (fs-obj (join-path dir "fs_m32_neg.o"))
+         (fs-mir (join-path dir "fs_m32_neg.sexp"))
+         (fs-code (string-join
+                    (list
+                      "(struct-layout Pair32 (a u32) (b u32))"
+                      "(def fs_cptr_or2 ((buf (slice u8))) -> i64"
+                      "  (if (< (len buf) 20) (return -1))"
+                      "  (let* ((a i64 (field-get Pair32 a buf 0))"
+                      "         (b i64 (field-get Pair32 b buf 0))"
+                      "         (c i64 (field-get Pair32 a buf 11))"
+                      "         (d i64 (field-get Pair32 b buf 11)))"
+                      "    (if (= (bit-or a b) 0)"
+                      "      (if (= (bit-or c d) 0) (return 11) (return 22))"
+                      "      (return 33))))")
+                    "\n"))
+         (_wf (write-file fs-src fs-code))
+         (fs-c (sys-exec (list alien "--target" "aarch64-none" "-O2" "--verify-ir"
+                           "--file" fs-src "--out-obj" fs-obj "--emit-mir" fs-mir) ""))
+         (fs-txt (if (fx= (nth 0 fs-c) 0) (read-file fs-mir) ""))
+         (f4 (fx+ (ck400 (fx= (nth 0 fs-c) 0) "freestanding aarch64-none --verify-ir compile for C-pointer m32-or2"
+                      (cat (nth 1 fs-c) (nth 2 fs-c)))
+                  (ck400 (and (fx= (nth 0 fs-c) 0)
+                           (fx< (string-find fs-txt "(ldr-x " 0) 0)
+                           (fx< (string-find fs-txt "(ldur-x " 0) 0)
+                           (or (fx>= (string-find fs-txt "(ldr-w " 0) 0)
+                               (fx>= (string-find fs-txt "(ldur-w " 0) 0)))
+                      "freestanding negative pin: arbitrary C-pointer 32-bit loads are NOT widened to 64-bit" fs-txt))))
+    (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+
+;; Build a chain of `n` AIR blocks each doing two adjacent `i32` loads (off 11 & 15) + `l.or` + `br` for O(N) scaling tests.
+(def- mk-m32-chain-blks ((pdecl str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (cons (cat "(block b" (cat (str n) " () (ret (i 1)))")) acc))
+    (let* ((si (str i))
+           (sn (str (fx+ i 1)))
+           (bp (if (fx= i 0) (cat " (" (cat pdecl ")")) " ()"))
+           (blk (string-join
+                  (list "(block b" si bp
+                    " (= (a" si " i32) (l.load (type i32) p (i 11)))"
+                    " (= (b" si " i32) (l.load (type i32) p (i 15)))"
+                    " (= (x" si " i64) (l.zext (type i64) a" si "))"
+                    " (= (y" si " i64) (l.zext (type i64) b" si "))"
+                    " (= (o" si " i64) (l.or x" si " y" si "))"
+                    " (= (c" si " b1) (l.eq o" si " (i 0)))"
+                    " (br c" si " b" sn " bfail))")
+                  "")))
+      (mk-m32-chain-blks pdecl (fx+ i 1) n (cons blk acc)))))
+
+;; Build a complete AIR-L module string with `n` chained adjacent `i32` OR-branch sites on param `p` with `pfact`.
+(def- mk-m32-chain-air ((fn-nm str) (pfact str) (n i64)) -> str
+  (let ((pdecl (if (fx= (len pfact) 0) "(p val)" (cat "(p val (" (cat pfact "))")))))
+    (cat "(air-module m (func "
+      (cat fn-nm
+        (cat " (" (cat pdecl
+          (cat ") -> (i64) (attrs (effects read) loop-opt) "
+            (cat (string-join (mk-m32-chain-blks pdecl 0 n nil) " ")
+              " (block bfail () (ret (i 2)))))"))))))))
+
+;; Build `n` blocks each refining a distinct SSA base `p<i>` with `(tag 5)` and doing adjacent `i32` loads for O(N) pinning.
+(def- mk-m32-dist-blks ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (cons (cat "(block b" (cat (str n) " () (ret (i 1)))")) acc))
+    (let* ((si (str i))
+           (sn (str (fx+ i 1)))
+           (bp (if (fx= i 0) " ((p val))" " ()"))
+           (blk (string-join
+                  (list "(block b" si bp
+                    " (= (p" si " val) (h.refine p (fact (tag 5))))"
+                    " (= (a" si " i32) (l.load (type i32) p" si " (i 11)))"
+                    " (= (b" si " i32) (l.load (type i32) p" si " (i 15)))"
+                    " (= (x" si " i64) (l.zext (type i64) a" si "))"
+                    " (= (y" si " i64) (l.zext (type i64) b" si "))"
+                    " (= (o" si " i64) (l.or x" si " y" si "))"
+                    " (= (c" si " b1) (l.eq o" si " (i 0)))"
+                    " (br c" si " b" sn " bfail))")
+                  "")))
+      (mk-m32-dist-blks (fx+ i 1) n (cons blk acc)))))
+
+;; Build a complete AIR-L module string with `n` distinct tag-5 SSA bases `p0..p<n-1>` for O(N) distinct-base scaling.
+(def- mk-m32-dist-air ((fn-nm str) (n i64)) -> str
+  (cat "(air-module m (func "
+    (cat fn-nm
+      (cat " ((p val)) -> (i64) (attrs (effects read) loop-opt) "
+        (cat (string-join (mk-m32-dist-blks 0 n nil) " ")
+          " (block bfail () (ret (i 2)))))")))))
+
+;; Repeat `item` `n` times in a list for building padded parent fact lists.
+(def- rep-str-list ((item str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-str-list item (fx- n 1) (cons item acc))))
+
+;; Build `n` blocks each refining shared parent `p` with a non-tag fact and doing adjacent `i32` loads (memoization pin).
+(def- mk-m32-shared-blks ((pdecl str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (cons (cat "(block b" (cat (str n) " () (ret (i 1)))")) acc))
+    (let* ((si (str i))
+           (sn (str (fx+ i 1)))
+           (bp (if (fx= i 0) (cat " (" (cat pdecl ")")) " ()"))
+           (blk (string-join
+                  (list "(block b" si bp
+                    " (= (p" si " val) (h.refine p (fact nonzero)))"
+                    " (= (a" si " i32) (l.load (type i32) p" si " (i 11)))"
+                    " (= (b" si " i32) (l.load (type i32) p" si " (i 15)))"
+                    " (= (x" si " i64) (l.zext (type i64) a" si "))"
+                    " (= (y" si " i64) (l.zext (type i64) b" si "))"
+                    " (= (o" si " i64) (l.or x" si " y" si "))"
+                    " (= (c" si " b1) (l.eq o" si " (i 0)))"
+                    " (br c" si " b" sn " bfail))")
+                  "")))
+      (mk-m32-shared-blks pdecl (fx+ i 1) n (cons blk acc)))))
+
+;; Build an AIR-L module with 1 parent `p` carrying `nf` padding facts + `pfact` shared by `n` `h.refine` aliases `p0..p<n-1>`.
+(def- mk-m32-shared-air ((fn-nm str) (pfact str) (nf i64) (n i64)) -> str
+  (let* ((facts-s (string-join (append (rep-str-list "(len-is 8)" nf nil) (list pfact)) " "))
+         (pdecl (cat "(p val (" (cat facts-s "))"))))
+    (cat "(air-module m (func "
+      (cat fn-nm
+        (cat " (" (cat pdecl
+          (cat ") -> (i64) (attrs (effects read) loop-opt) "
+            (cat (string-join (mk-m32-shared-blks pdecl 0 n nil) " ")
+              " (block bfail () (ret (i 2)))))"))))))))
+
+;; Compile one AIR-L module via `xa-be-a64-compile-air-str-mir` and assert whether `(ldur-x _ 0 11)` appears.
+(def- ck-m32-air-case ((compiler str) (name str) (air-src str) (want-widen bool)) -> i64 (!io !exec)
+  (let* ((r (sys-exec (list compiler "--call" "xa-be-a64-compile-air-str-mir" "--arg" air-src) ""))
+         (out (nth 1 r))
+         (has-ld64 (and (fx>= (string-find out "(ldur-x " 0) 0)
+                        (or (fx>= (string-find out "(ldur-x 1 0 11)" 0) 0)
+                            (fx>= (string-find out "(ldur-x 2 0 11)" 0) 0)
+                            (fx>= (string-find out "(ldur-x 0 0 11)" 0) 0)
+                            (fx>= (string-find out "(ldur-x 3 0 11)" 0) 0))))
+         (ok (and (fx= (nth 0 r) 0) (if want-widen has-ld64 (not has-ld64)))))
+    (ck400 ok name (cat out (nth 2 r)))))
+
+;; Pin tag-1 pair, two-branch header-witness, unfacted/non-imm negative pins, tag-5 positive controls, and O(N) scaling.
+(def- check-m32-air-and-scaling-pins ((compiler str)) -> i64 (!io !exec)
+  (let* ((air-pair "(air-module m (func pair_f ((p val ((kind pair)))) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val ((kind pair)))) (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b1 b2)) (block b1 () (ret (i 1))) (block b2 () (ret (i 2)))))")
+         (air-t1 "(air-module m (func t1_f ((p val ((tag 1)))) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val ((tag 1)))) (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b1 b2)) (block b1 () (ret (i 1))) (block b2 () (ret (i 2)))))")
+         (air-unf "(air-module m (func unf_f ((p val)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val)) (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b1 b2)) (block b1 () (ret (i 1))) (block b2 () (ret (i 2)))))")
+         (air-ni "(air-module m (func ni_f ((p val ((kind i32-vec))) (k i64)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val ((kind i32-vec))) (k i64)) (= (x i32) (l.load (type i32) p k)) (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b1 b2)) (block b1 () (= (x64 i64) (l.zext (type i64) x)) (ret x64)) (block b2 () (ret (i 2)))))")
+         (air-br2 "(air-module m (func br2_f ((p val) (k i64)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val) (k i64)) (= (s b1) (l.eq k (i 0))) (br s b1 b2)) (block b1 () (= (h i64) (l.load (type i64) p (i -5))) (ret h)) (block b2 () (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b3 b4)) (block b3 () (ret (i 1))) (block b4 () (ret (i 2)))))")
+         (air-br2-rev "(air-module m (func br2r_f ((p val) (k i64)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val) (k i64)) (= (s b1) (l.eq k (i 0))) (br s b1 b2)) (block b1 () (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b3 b4)) (block b2 () (= (h i64) (l.load (type i64) p (i -5))) (ret h)) (block b3 () (ret (i 1))) (block b4 () (ret (i 2)))))")
+         (air-hdr-ord "(air-module m (func hord_f ((p val)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val)) (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (h i64) (l.load (type i64) p (i -5))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b1 b2)) (block b1 () (ret h)) (block b2 () (ret (i 2)))))")
+         (air-t5 "(air-module m (func t5_f ((p val ((kind i32-vec)))) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val ((kind i32-vec)))) (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b1 b2)) (block b1 () (ret (i 1))) (block b2 () (ret (i 2)))))")
+         (air-hdr "(air-module m (func hdr_f ((p val)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val)) (= (h i64) (l.load (type i64) p (i -5))) (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b1 b2)) (block b1 () (ret h)) (block b2 () (ret (i 2)))))")
+         (air-hdr-dom "(air-module m (func hdom_f ((p val)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((p val)) (= (h i64) (l.load (type i64) p (i -5))) (= (z b1) (l.eq h (i 0))) (br z b1 b2)) (block b1 () (= (a i32) (l.load (type i32) p (i 11))) (= (b i32) (l.load (type i32) p (i 15))) (= (a64 i64) (l.zext (type i64) a)) (= (b64 i64) (l.zext (type i64) b)) (= (o i64) (l.or a64 b64)) (= (c b1) (l.eq o (i 0))) (br c b3 b2)) (block b2 () (ret (i 2))) (block b3 () (ret (i 1)))))")
+         (f1 (fx+ (ck-m32-air-case compiler "m32-or3 negative pin: tag-1 pair AIR fixture (kind pair, off 11/15) does NOT widen to ldur-x" air-pair nil)
+                  (fx+ (ck-m32-air-case compiler "m32-or3 negative pin: tag-1 AIR fixture (tag 1, off 11/15) does NOT widen to ldur-x" air-t1 nil)
+                       (fx+ (ck-m32-air-case compiler "m32-or3 negative pin: unfacted val without tag-5 witness does NOT widen to ldur-x" air-unf nil)
+                            (fx+ (ck-m32-air-case compiler "m32-or3 negative pin: non-imm offset i32 l.load does NOT widen to ldur-x" air-ni nil)
+                                 (fx+ (ck-m32-air-case compiler "m32-or3 negative pin: sibling-branch -5 header load does NOT widen branch B to ldur-x" air-br2 nil)
+                                      (fx+ (ck-m32-air-case compiler "m32-or3 negative pin: reverse-ordered sibling-branch -5 header load does NOT widen to ldur-x" air-br2-rev nil)
+                                           (ck-m32-air-case compiler "m32-or3 negative pin: post-load -5 header load in same block does NOT widen earlier i32 loads" air-hdr-ord nil))))))))
+         (f2 (fx+ (ck-m32-air-case compiler "m32-or3 positive control: tag-5 i32-vec AIR fixture widens to ldur-x" air-t5 t)
+                  (fx+ (ck-m32-air-case compiler "m32-or3 positive control: same-block header-load -5 witness widens to ldur-x" air-hdr t)
+                       (ck-m32-air-case compiler "m32-or3 positive control: entry-block header-load -5 dominates b1 and widens to ldur-x" air-hdr-dom t))))
+         (r-pos (sys-exec (list compiler "--call" "xa-be-a64-compile-air-str-mir" "--arg" (mk-m32-chain-air "big_t5" "(kind i32-vec)" 96)) ""))
+         (r-neg (sys-exec (list compiler "--call" "xa-be-a64-compile-air-str-mir" "--arg" (mk-m32-chain-air "big_p1" "(kind pair)" 96)) ""))
+         (r-dist (sys-exec (list compiler "--call" "xa-be-a64-compile-air-str-mir" "--arg" (mk-m32-dist-air "big_dist" 96)) ""))
+         (r-shp (sys-exec (list compiler "--call" "xa-be-a64-compile-air-str-mir" "--arg" (mk-m32-shared-air "big_sh_t5" "(kind i32-vec)" 256 64)) ""))
+         (r-shn (sys-exec (list compiler "--call" "xa-be-a64-compile-air-str-mir" "--arg" (mk-m32-shared-air "big_sh_t3" "(tag 3)" 256 64)) ""))
+         (n-pos-64 (count-substr-from (nth 1 r-pos) "(ldur-x " 0 0))
+         (n-pos-32 (count-substr-from (nth 1 r-pos) "(ldur-w " 0 0))
+         (n-neg-64 (count-substr-from (nth 1 r-neg) "(ldur-x " 0 0))
+         (n-neg-32 (count-substr-from (nth 1 r-neg) "(ldur-w " 0 0))
+         (n-dist-64 (count-substr-from (nth 1 r-dist) "(ldur-x " 0 0))
+         (n-dist-32 (count-substr-from (nth 1 r-dist) "(ldur-w " 0 0))
+         (n-shp-64 (count-substr-from (nth 1 r-shp) "(ldur-x " 0 0))
+         (n-shp-32 (count-substr-from (nth 1 r-shp) "(ldur-w " 0 0))
+         (n-shn-64 (count-substr-from (nth 1 r-shn) "(ldur-x " 0 0))
+         (n-shn-32 (count-substr-from (nth 1 r-shn) "(ldur-w " 0 0))
+         (f3 (fx+ (ck400 (and (fx= (nth 0 r-pos) 0) (fx= n-pos-64 96) (fx= n-pos-32 0))
+                      "m32-or3 O(N) memoized scaling: 96-site tag-5 chain fuses all 96 pairs cleanly"
+                      (cat "ld64=" (cat (str n-pos-64) (cat " ld32=" (str n-pos-32)))))
+                  (fx+ (ck400 (and (fx= (nth 0 r-neg) 0) (fx= n-neg-64 0) (fx= n-neg-32 192))
+                           "m32-or3 O(N) memoized scaling: 96-site tag-1 pair chain rejects all 96 pairs cleanly"
+                           (cat "ld64=" (cat (str n-neg-64) (cat " ld32=" (str n-neg-32)))))
+                       (fx+ (ck400 (and (fx= (nth 0 r-dist) 0) (fx= n-dist-64 96) (fx= n-dist-32 0))
+                                "m32-or3 O(N) distinct-base scaling: 96 distinct tag-5 bases fuse all 96 pairs with zero sorting"
+                                (cat "ld64=" (cat (str n-dist-64) (cat " ld32=" (str n-dist-32)))))
+                            (fx+ (ck400 (and (fx= (nth 0 r-shp) 0) (fx= n-shp-64 64) (fx= n-shp-32 0))
+                                     "m32-or3 O(N) shared-parent memoization: 64 h.refine aliases on 257-fact tag-5 parent fuse all 64 cleanly"
+                                     (cat "ld64=" (cat (str n-shp-64) (cat " ld32=" (str n-shp-32)))))
+                                 (ck400 (and (fx= (nth 0 r-shn) 0) (fx= n-shn-64 0) (fx= n-shn-32 128))
+                                     "m32-or3 O(N) shared-parent memoization: 64 h.refine aliases on 257-fact non-5 parent reject all 64 cleanly"
+                                     (cat "ld64=" (cat (str n-shn-64) (cat " ld32=" (str n-shn-32)))))))))))
+    (fx+ f1 (fx+ f2 f3))))
+
+;; Run AArch64 compilation, --verify-ir, alien-ir-verify, and qemu-aarch64 execution checks; returns `(fails . skips)`.
+(def- run-a64-checks ((alien str) (irv str) (src str) (dir str) (base-out str) (qemu (? str))) -> (pair i64 i64) (!io !exec)
+  (let* ((a1 (join-path dir "p_a64_o1"))
+         (a2 (join-path dir "p_a64_o2"))
+         (as (join-path dir "p_a64_os"))
+         (agc (join-path dir "p_a64_gc64k"))
+         (vr (sys-exec (list irv "--file" src "--arch" "aarch64") ""))
+         (f0 (ck400 (fx= (nth 0 vr) 0) "alien-ir-verify --arch aarch64 on parity fixture" (cat (nth 1 vr) (nth 2 vr)))))
+    (if (null qemu)
+      (let* ((c1 (sys-exec (list alien "--target" "aarch64-linux" "-O1" "--verify-ir" "--file" src "--bin" a1) ""))
+             (c2 (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src "--bin" a2) ""))
+             (cs (sys-exec (list alien "--target" "aarch64-linux" "-Os" "--verify-ir" "--file" src "--bin" as) "")))
+        (print "[SKIP] AArch64 live execution: qemu-aarch64 not found")
+        (cons (fx+ f0 (fx+ (ck400 (fx= (nth 0 c1) 0) "compile aarch64 -O1 --verify-ir" (nth 2 c1))
+                           (fx+ (ck400 (fx= (nth 0 c2) 0) "compile aarch64 -O2 --verify-ir" (nth 2 c2))
+                                (ck400 (fx= (nth 0 cs) 0) "compile aarch64 -Os --verify-ir" (nth 2 cs))))) 1))
+      (let* ((r1 (build-and-run alien src a1 (list "--target" "aarch64-linux" "-O1" "--verify-ir") (list qemu)))
+             (r2 (build-and-run alien src a2 (list "--target" "aarch64-linux" "-O2" "--verify-ir") (list qemu)))
+             (rs (build-and-run alien src as (list "--target" "aarch64-linux" "-Os" "--verify-ir") (list qemu)))
+             (rg (build-and-run alien src agc (list "--target" "aarch64-linux" "-O2" "--gc-size" "65536") (list qemu))))
+        (cons
+          (fx+ f0
+            (fx+ (ck400 (and (car r1) (equal (cdr r1) base-out)) "AArch64 -O1 --verify-ir == x86-64 -O1" (cdr r1))
+                 (fx+ (ck400 (and (car r2) (equal (cdr r2) base-out)) "AArch64 -O2 --verify-ir == x86-64 -O1" (cdr r2))
+                      (fx+ (ck400 (and (car rs) (equal (cdr rs) base-out)) "AArch64 -Os --verify-ir == x86-64 -O1" (cdr rs))
+                           (ck400 (and (car rg) (equal (cdr rg) base-out)) "AArch64 -O2 GC64K == x86-64 -O1" (cdr rg))))))
+          0)))))
+
+;; Run Wasm32 compilation (-O1/-O2/-Os/GC64K), --verify-ir, Node & Bun execution, and i64.ctz (0x7A) bytecode pin.
+(def- run-wasm-checks ((alien str) (src str) (dir str) (base-out str) (node (? str)) (bun (? str))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((w1 (join-path dir "p_o1.wasm"))
+         (w2 (join-path dir "p_o2.wasm"))
+         (ws (join-path dir "p_os.wasm"))
+         (wg (join-path dir "p_gc64k.wasm"))
+         (wlib-src (join-path dir "wasm_lib_pin.aln"))
+         (wl1 (join-path dir "wl_o1.wasm"))
+         (wl2 (join-path dir "wl_o2.wasm"))
+         (wls (join-path dir "wl_os.wasm"))
+         (runner (join-path dir "run_wasi.mjs"))
+         (scanner (join-path dir "scan_ctz.mjs"))
+         (_w1 (write-file runner (wasi-runner-js)))
+         (_w2 (write-file scanner (wasm-ctz-scan-js)))
+         (_w3 (write-file wlib-src (wasm-lib-pin-fixture)))
+         (c1 (sys-exec (list alien "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" src "--out-obj" w1) ""))
+         (c2 (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" src "--out-obj" w2) ""))
+         (cs (sys-exec (list alien "--target" "wasm32-wasi" "-Os" "--verify-ir" "--file" src "--out-obj" ws) ""))
+         (cg (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--file" src "--out-obj" wg) ""))
+         (cl1 (sys-exec (list alien "--target" "wasm32-wasi" "--lib" "-O1" "--verify-ir" "--file" wlib-src "--out-obj" wl1) ""))
+         (cl2 (sys-exec (list alien "--target" "wasm32-wasi" "--lib" "-O2" "--verify-ir" "--file" wlib-src "--out-obj" wl2) ""))
+         (cls (sys-exec (list alien "--target" "wasm32-wasi" "--lib" "-Os" "--verify-ir" "--file" wlib-src "--out-obj" wls) ""))
+         (f0 (fx+ (ck400 (fx= (nth 0 c1) 0) "compile wasm32 -O1 --verify-ir" (nth 2 c1))
+                  (fx+ (ck400 (fx= (nth 0 c2) 0) "compile wasm32 -O2 --verify-ir" (nth 2 c2))
+                       (fx+ (ck400 (fx= (nth 0 cs) 0) "compile wasm32 -Os --verify-ir" (nth 2 cs))
+                            (fx+ (ck400 (fx= (nth 0 cg) 0) "compile wasm32 -O2 GC64K" (nth 2 cg))
+                                 (ck400 (and (fx= (nth 0 cl1) 0) (fx= (nth 0 cl2) 0) (fx= (nth 0 cls) 0))
+                                     "compile wasm32 --lib pin fixture -O1/-O2/-Os"
+                                     (cat (nth 2 cl1) (cat (nth 2 cl2) (nth 2 cls))))))))))
+    (if (fx> f0 0)
+      (cons f0 0)
+      (let* ((nr (if (null node)
+                   (progn (print "[SKIP] wasm32 Node execution & i64.ctz (0x7A) scan: node not found") (cons f0 1))
+                   (let* ((r1 (sys-exec (list node runner w1) ""))
+                          (r2 (sys-exec (list node runner w2) ""))
+                          (rs (sys-exec (list node runner ws) ""))
+                          (rg (sys-exec (list node runner wg) ""))
+                          (sc1 (sys-exec (list node scanner wl1 "0" "ctz-unboxed") ""))
+                          (sc2 (sys-exec (list node scanner wl2 "1" "ctz-unboxed") ""))
+                          (scs (sys-exec (list node scanner wls "0" "ctz-unboxed") "")))
+                     (cons
+                       (fx+ f0
+                         (fx+ (ck400 (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) base-out)) "Wasm32 -O1 (Node) == x86-64 -O1" (nth 1 r1))
+                              (fx+ (ck400 (and (fx= (nth 0 r2) 0) (equal (s/trim (nth 1 r2)) base-out)) "Wasm32 -O2 (Node) == x86-64 -O1" (nth 1 r2))
+                                   (fx+ (ck400 (and (fx= (nth 0 rs) 0) (equal (s/trim (nth 1 rs)) base-out)) "Wasm32 -Os (Node) == x86-64 -O1" (nth 1 rs))
+                                        (fx+ (ck400 (and (fx= (nth 0 rg) 0) (equal (s/trim (nth 1 rg)) base-out)) "Wasm32 -O2 GC64K (Node) == x86-64 -O1" (nth 1 rg))
+                                             (ck400 (and (fx= (nth 0 sc1) 0) (fx= (nth 0 sc2) 0) (fx= (nth 0 scs) 0))
+                                                 "Wasm32 exact decode pin: ctz-unboxed (0x7A, 0 calls) in -O1/-O2/-Os + inlif2 diamond in -O2"
+                                                 (cat (nth 1 sc2) (cat " " (cat (nth 2 sc1) (cat " " (cat (nth 2 sc2) (nth 2 scs))))))))))))
+                       0))))
+             (f1 (car nr)) (sk1 (cdr nr)))
+        (if (null bun)
+          (progn (print "[SKIP] wasm32 Bun execution: bun not found") (cons f1 (fx+ sk1 1)))
+          (let* ((b1 (sys-exec (list bun runner w1) ""))
+                 (b2 (sys-exec (list bun runner w2) ""))
+                 (bs (sys-exec (list bun runner ws) "")))
+            (cons
+              (fx+ f1
+                (fx+ (ck400 (and (fx= (nth 0 b1) 0) (equal (s/trim (nth 1 b1)) base-out)) "Wasm32 -O1 (Bun) == x86-64 -O1" (nth 1 b1))
+                     (fx+ (ck400 (and (fx= (nth 0 b2) 0) (equal (s/trim (nth 1 b2)) base-out)) "Wasm32 -O2 (Bun) == x86-64 -O1" (nth 1 b2))
+                          (ck400 (and (fx= (nth 0 bs) 0) (equal (s/trim (nth 1 bs)) base-out)) "Wasm32 -Os (Bun) == x86-64 -O1" (nth 1 bs)))))
+              sk1)))))))
+
+;; Entry point: run Wave 2 cross-target backend parity checks across x86-64, AArch64, and Wasm32.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (compiler (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (find-qemu))
+         (node (find-js-rt "NODE" "node"))
+         (bun (find-js-rt "BUN" "bun")))
+    (sh/with-temp-dir "alien-parity-w2"
+      (lambda ((dir str))
+        (let* ((src (join-path dir "parity_w2_fixture.aln"))
+               (_w (write-file src (cat (fixture-part-bitops) (cat "\n" (fixture-part-parity)))))
+               (x1 (build-and-run alien src (join-path dir "p_x64_o1") (list "-O1" "--verify-ir") nil))
+               (x2 (build-and-run alien src (join-path dir "p_x64_o2") (list "-O2" "--verify-ir") nil))
+               (xg (build-and-run alien src (join-path dir "p_x64_gc64k") (list "-O2" "--gc-size" "65536") nil))
+               (base-out (cdr x1))
+               (fx0 (fx+ (ck400 (car x1) "x86-64 -O1 --verify-ir run" base-out)
+                         (fx+ (ck400 (and (car x2) (equal (cdr x2) base-out)) "x86-64 -O2 --verify-ir == -O1" (cdr x2))
+                              (ck400 (and (car xg) (equal (cdr xg) base-out)) "x86-64 -O2 GC64K == -O1" (cdr xg)))))
+               (fm (check-a64-mir-pins compiler src dir))
+               (fn (check-a64-negative-pins alien compiler dir))
+               (fa (check-m32-air-and-scaling-pins compiler))
+               (ar (run-a64-checks alien irv src dir base-out qemu))
+               (wr (run-wasm-checks alien src dir base-out node bun))
+               (tot-f (fx+ fx0 (fx+ fm (fx+ fn (fx+ fa (fx+ (car ar) (car wr)))))))
+               (tot-sk (fx+ (cdr ar) (cdr wr))))
+          (print (cat "cross_target_parity_w2_test: fails=" (cat (str tot-f) (cat " skips=" (str tot-sk)))))
+          (if (fx= tot-f 0) 0 1))))))

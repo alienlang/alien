@@ -1,0 +1,885 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/runtime/arena_streaming_rss_test.aln
+;;; End-to-end multi-target verification suite for Wave B3 streaming with-arena RSS fixes:
+;;;  1-2. 16k-frame heap-returning 60 KiB with-arena (9 KiB result): exact checksum, VmHWM <= 12 MiB, MAJOR == 0.
+;;;  3-4. 16k-frame warm 32 MiB nursery scalar with-arena: exact checksum, MINOR >= 2, VmHWM <= 42 MiB, MAJOR == 0.
+;;;  5-6. Streaming lib/num/sparse.aln PCG solve inside with-arena: exact checksum, VmHWM <= 8 MiB, ARENA_PEAK >= 16 KiB, MINOR == 0, MAJOR == 0.
+;;;  7.   ALIEN_MAX_HEAP=8MiB bounded streaming heap-returning with-arena.
+;;;  8.   --gc-size 65536 (GC64K) streaming heap-returning with-arena + nested shared DAGs + HAMT unwind.
+;;;  9.   Enforced --caps none pure streaming with-arena.
+;;; 10.   Stock 3 GiB RLIMIT_AS dirty-exit fail-open (ANS=243, zero OOM).
+;;; 11.   --acr --gc-size 524288 3 GiB RLIMIT_AS dirty-exit fail-open (default pool + ALIEN_ACR_OLD_POOL_CAP=0).
+;;; 12.   Live-future old-gen fallback vs no-future young-compaction parity + old-gen reclamation.
+;;; 13.   xa-jit-sandbox nested shared-node parity + cumulative compacting exit memory-limit enforcement.
+;;; 14-15. Live qemu-aarch64 -O2 and -Os streaming parity (validated lookup via sh/safe-exe-p).
+;;; 16.   Live Node.js wasm32-wasi streaming parity + aarch64-apple-ios --verify-ir Mach-O .o cross-compile.
+;;; 17.   High-live-fraction & late-map with-arena: checksums, VmHWM, hang guards, and relative cycle ratios.
+
+(import sh :as sh)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (exec-argv first-line))
+
+;; Execute argv via sys-exec and raise with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Parse a non-negative integer immediately following key= in text, or -1 if absent.
+(def- parse-kv ((out str) (key str)) -> i64
+  (let ((i (string-find out key 0)))
+    (if (fx< i 0)
+      -1
+      (let* ((st (fx+ i (len key)))
+             (n (len out)))
+        (parse-digits out st n 0 nil)))))
+
+;; Parse ASCII digits starting at idx in s, returning -1 if none seen.
+(def- parse-digits ((s str) (idx i64) (n i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((and (fx< idx n) (fx>= (byte s idx) 48) (fx<= (byte s idx) 57))
+     (parse-digits s (fx+ idx 1) n (fx+ (fx* acc 10) (fx- (byte s idx) 48)) t))
+    (seen acc)
+    (t -1)))
+
+;; Parse the leading unsigned integer from a perf stat -x, CSV line containing ",",ev, or -1.
+(def- parse-perf-ev ((err str) (ev str)) -> i64
+  (let ((k (string-find err (cat "," ev) 0)))
+    (if (fx< k 0)
+      -1
+      (let ((ls (find-line-start err k)))
+        (parse-digits err ls (len err) 0 nil)))))
+
+;; Walk backward from idx to the start of its line in s.
+(def- find-line-start ((s str) (idx i64)) -> i64
+  (if (or (fx<= idx 0) (fx= (byte s (fx- idx 1)) 10))
+    idx
+    (find-line-start s (fx- idx 1))))
+
+;; Measure one run of bin via perf stat for event ev with a child deadline when available, else -1.
+(def- measure-ev ((perf-bin (? str)) (ev str) (bin str)) -> i64 (!fs-ro !exec)
+  (if (null perf-bin)
+    -1
+    (let ((r (sh/exec-timeout 10 nil (list perf-bin "stat" "-x," "-e" ev "--" bin) "")))
+      (if (fx= (at r 0) 0) (parse-perf-ev (at r 2) ev) -1))))
+
+;; Measure one run of bin in user cycles via perf stat when available, else -1.
+(def- measure-cycles ((perf-bin (? str)) (bin str)) -> i64 (!fs-ro !exec)
+  (measure-ev perf-bin "cycles:u" bin))
+
+;; Measure one run of bin in wall nanoseconds with a child deadline.
+(def- measure-ns ((bin str)) -> i64 (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (sh/exec-timeout 4 nil (list bin) ""))
+         (dt (- (sys-time-ns) t0)))
+    (if (fx= (at r 0) 0) dt -1)))
+
+;; Return the median of a non-empty list of i64 samples via insertion sort.
+(def- insert-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-i64 x (cdr xs))))))
+
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (insert-i64 (car xs) acc))))
+
+(def- median-i64 ((xs (list i64))) -> i64
+  (let ((ys (sort-i64 xs nil)))
+    (nth (fx/ (len ys) 2) ys)))
+
+;; Collect n interleaved pairs (a, b) using perf cycles:u when use-perf is true, else wall ns.
+(def- collect-pairs ((n i64) (use-perf bool) (perf-bin (? str)) (ba str) (bb str) (as (list i64)) (bs (list i64))) -> (list (list i64)) (!io !fs-ro !exec)
+  (if (fx<= n 0)
+    (list as bs)
+    (let* ((va (if use-perf (measure-cycles perf-bin ba) (measure-ns ba)))
+           (vb (if use-perf (measure-cycles perf-bin bb) (measure-ns bb))))
+      (if (or (<= va 0) (<= vb 0))
+        (error (cat "Check 17 measurement failed for " ba " vs " bb))
+        (collect-pairs (fx- n 1) use-perf perf-bin ba bb (cons va as) (cons vb bs))))))
+
+;; Helper Alien snippet to read /proc/self/status VmHWM in KiB (-1 if unavailable).
+(def- src-hwm-helper () -> str
+  (cat "(def- parse-u ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64\n"
+       "  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))\n"
+       "    (parse-u s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) t)\n"
+       "    (if seen acc -1)))\n"
+       "(def- skip-sp ((s str) (i i64) (n i64)) -> i64\n"
+       "  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))\n"
+       "    (skip-sp s (fx+ i 1) n) i))\n"
+       "(def- read-hwm-kb () -> i64 !fs-ro\n"
+       "  (let* ((txt (read-file \"/proc/self/status\"))\n"
+       "         (k (string-find txt \"VmHWM:\" 0)))\n"
+       "    (if (fx< k 0) -1 (parse-u txt (skip-sp txt (fx+ k 6) (len txt)) (len txt) 0 nil))))\n"))
+
+;; Program 1: 16k-frame heap-returning 60 KiB with-arena (9 KiB result) with VmHWM reporting.
+(def- src-stream-heap () -> str
+  (cat (src-hwm-helper)
+       "(def- mk-frame ((k i64))\n"
+       "  (let* ((t1 (u8-vec-make 24576 (fxand k 255)))\n"
+       "         (t2 (u8-vec-make 24576 (fxand (fx+ k 7) 255)))\n"
+       "         (res (u8-vec-make 9216 (fxand (fx+ (u8-vec-ref t1 0) (u8-vec-ref t2 0)) 255))))\n"
+       "    (cons k res)))\n"
+       "(def- loop-f ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let ((fr (with-arena (mk-frame n))))\n"
+       "      (loop-f (fx- n 1) (fx+ acc (u8-vec-ref (cdr fr) 0))))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+       "  (let ((ans (loop-f 16000 0)) (hwm (read-hwm-kb)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" HWM_KB=\" (str hwm))) 0))\n"))
+
+;; Program 2: 16k-frame warm 32 MiB nursery scalar with-arena with VmHWM reporting.
+;; Keeps a 1 MiB live anchor across 1 minor GC so rt_w1s_nursery_next_end lifts the soft nursery
+;; to full 32 MiB, then fills the nursery to ~31.9 MiB (warm 2040) before 16k 64 KiB scalar frames:
+;; parent finishes with MINOR=1; Wave B3 triggers Path-B shrink GC cleanly with MINOR >= 2, MAJOR == 0.
+(def- src-warm-scalar () -> str
+  (cat (src-hwm-helper)
+       "(def- mk-live ((i i64) (v (!vec u8-vec))) -> (vec u8-vec)\n"
+       "  (if (fx= i (len v)) v (mk-live (fx+ i 1) (put v i (u8-vec-make 16384 (fxand i 255))))))\n"
+       "(def- warm ((n i64) live (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (warm (fx- n 1) live (fx+ acc (fx+ (u8-vec-ref (u8-vec-make 16384 (fxand n 255)) 0)\n"
+       "                                       (u8-vec-ref (at live 0) 0))))))\n"
+       "(def- loop-s ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let ((v (with-arena\n"
+       "               (let* ((a (u8-vec-make 32768 (fxand n 255)))\n"
+       "                      (b (u8-vec-make 32768 (fxand (fx+ n 1) 255))))\n"
+       "                 (fx+ (u8-vec-ref a 0) (u8-vec-ref b 0))))))\n"
+       "      (loop-s (fx- n 1) (fx+ acc v)))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+       "  (let* ((live (mk-live 0 (vec-make 64 (u8-vec-make 0 0))))\n"
+       "         (w (warm 2040 live 0))\n"
+       "         (ans (fx+ w (loop-s 16000 0)))\n"
+       "         (hwm (read-hwm-kb)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" LIVE=\" (str (len live)) \" HWM_KB=\" (str hwm))) 0))\n"))
+
+;; Program 3: streaming lib/num/sparse.aln PCG solve loop inside with-arena.
+(def- src-stream-sparse () -> str
+  (cat "(import result :as r)\n(import num.sparse :as sp)\n"
+       (src-hwm-helper)
+       "(def- mk-rhs ((i i64) (n i64) (salt i64) (v !f64-vec)) -> f64-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let ((x (if (fx= (fxmod (fx+ i salt) 41) 0) 0.5 1.0)))\n"
+       "      (mk-rhs (fx+ i 1) n salt (f64-vec-set v i x)))))\n"
+       "(def- run-sp ((k i64) (a sp/CsrMatrix) (n i64) (opts sp/SolveOpts) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((out (with-arena\n"
+       "                 (let ((b (mk-rhs 0 n k (f64-vec-make n 0.0))))\n"
+       "                   (match (sp/sparse-pcg a b (f64-vec-make 0 0.0) 'jacobi opts)\n"
+       "                     ((r/Ok sr) (if (and (fx> (sp/solveresult-iterations sr) 0) (f64< (sp/solveresult-residual sr) 1.0e-7)) (cons 1 0) (cons -1 -1)))\n"
+       "                     ((r/Err _e) (cons -1 -1)))))))\n"
+       "      (if (fx< (car out) 0)\n"
+       "        (error \"sparse pcg failed\")\n"
+       "        (run-sp (fx- k 1) a n opts (fx+ acc (car out)))))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+       "  (let* ((a (match (sp/csr-poisson-2d 24 24) ((r/Ok m) m) ((r/Err e) (error e))))\n"
+       "         (opts (sp/solve-opts 1.0e-10 0.0 1000 30))\n"
+       "         (ans (run-sp 300 a 576 opts 0))\n"
+       "         (hwm (read-hwm-kb)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" HWM_KB=\" (str hwm))) 0))\n"))
+
+;; Program 3b: high-live-fraction with-arena scopes (when root-map-p is true, wraps the return value
+;; in a root HAMT map so evac_nur takes the zero-copy ok==2 direct old-gen control path).
+(def- src-high-live ((iters i64) (n i64) (m i64) (root-map-p bool)) -> str
+  (cat (src-hwm-helper)
+       "(def- build-vecs ((i i64) (n i64) (m i64) acc)\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let ((v (u8-vec-make 32752 (fxand (fx+ i n) 255))))\n"
+       "      (build-vecs (fx+ i 1) n m (if (fx>= i (fx- n m)) (cons v acc) acc)))))\n"
+       "(def- sum-vecs ((xs (list u8-vec)) (acc i64)) -> i64\n"
+       "  (if (null xs) acc (sum-vecs (cdr xs) (fx+ acc (u8-vec-ref (car xs) 0)))))\n"
+       "(def- run-hl ((k i64) (n i64) (m i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       (if root-map-p
+         "    (let ((r (with-arena (put (map) 'v (build-vecs 0 n m nil)))))\n      (run-hl (fx- k 1) n m (fx+ acc (sum-vecs (get r 'v) 0))))))\n"
+         "    (let ((r (with-arena (build-vecs 0 n m nil))))\n      (run-hl (fx- k 1) n m (fx+ acc (sum-vecs r 0))))))\n")
+       "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+       "  (let* ((ans (run-hl " (str iters) " " (str n) " " (str m) " 0))\n"
+       "         (hwm (read-hwm-kb)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" HWM_KB=\" (str hwm))) 0))\n"))
+
+;; Program 3c: late-map vs head-map with-arena loop (guards ok==3 mid-BFS child-map cooldown).
+(def- src-map-pos ((iters i64) (n i64) (m i64) (late-p bool)) -> str
+  (cat "(def- build-vecs ((i i64) (n i64) (m i64) acc)\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let ((v (u8-vec-make 32752 (fxand (fx+ i n) 255))))\n"
+       "      (build-vecs (fx+ i 1) n m (if (fx>= i (fx- n m)) (cons v acc) acc)))))\n"
+       "(def- sum-xs (xs (acc i64)) -> i64\n"
+       "  (if (null xs) acc\n"
+       "    (let ((x (car xs)))\n"
+       "      (sum-xs (cdr xs) (fx+ acc (if (mapp x) (get x 'a) (u8-vec-ref x 0)))))))\n"
+       "(def- run-mp ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       (if late-p
+         (cat "    (let ((r (with-arena (append (build-vecs 0 " (str n) " " (str m) " nil) (list (put (map) 'a k))))))\n")
+         (cat "    (let ((r (with-arena (cons (put (map) 'a k) (build-vecs 0 " (str n) " " (str m) " nil)))))\n"))
+       "      (run-mp (fx- k 1) (fx+ acc (sum-xs r 0))))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (print (cat \"ANS=\" (str (run-mp " (str iters) " 0)))) 0)\n"))
+
+;; Program 3d: temporary map allocated inside arena but discarded (returns 1 KiB non-map u8-vec):
+;; must keep compacting in nursery (MAJOR==0, low HWM) even when arena-frame bit 2 is set.
+(def- src-temp-map-stream () -> str
+  (cat (src-hwm-helper)
+       "(def- run-tm ((i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let ((v (with-arena\n"
+       "               (let ((tmp (put (put (map) 1 i) 2 (fx+ i 3)))\n"
+       "                     (_g (u8-vec-make 65536 1)))\n"
+       "                 (u8-vec-make 1024 (fxand (get tmp 2) 255))))))\n"
+       "      (run-tm (fx+ i 1) n (fx+ acc (u8-vec-ref v 5))))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+       "  (let* ((ans (run-tm 0 20000 0))\n"
+       "         (hwm (read-hwm-kb)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" HWM_KB=\" (str hwm))) 0))\n"))
+
+;; Program 4: enforced --caps none pure streaming with-arena.
+(def- src-caps-none () -> str
+  (cat "(def- step ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let ((v (with-arena\n"
+       "               (let* ((tmp (u8-vec-make 8192 (fxand n 255)))\n"
+       "                      (ret (u8-vec-make 1024 (u8-vec-ref tmp 0))))\n"
+       "                 (cons ret ret)))))\n"
+       "      (step (fx- n 1) (fx+ acc (if (eq (car v) (cdr v)) (u8-vec-ref (car v) 0) -1000000))))))\n"
+       "(def main () -> i64 (step 2000 0))\n"))
+
+;; Program 5: tight 3 GiB RLIMIT_AS dirty-exit fail-open repro (stock ENOMEM on old-init + --acr soft-end).
+(def- src-rlimit-failopen ((acr-p bool)) -> str
+  (cat (if acr-p "(def- acr-w ((x i64)) -> i64 x)\n" "")
+       "(def- fill-va ((sz i64) acc) (!ffi !try)\n"
+       "  (if (fx< sz 4096) acc\n"
+       "    (let ((r (xa-try (lambda () (ffi-alloc-buf sz)))))\n"
+       "      (if (eq (at r 0) 'ok) (fill-va sz (cons (cons (at r 1) sz) acc))\n"
+       "        (fill-va (fxshr sz 1) acc)))))\n"
+       "(def- free-va (bs) !ffi\n"
+       "  (if (null bs) 0 (progn (ffi-free-buf (car (car bs)) (cdr (car bs))) (free-va (cdr bs)))))\n"
+       "(def- keep-old ((i i64) (v (!vec u8-vec))) -> (vec u8-vec)\n"
+       "  (if (fx= i (len v)) v (keep-old (fx+ i 1) (put v i (u8-vec-make 16384 (fxand i 255))))))\n"
+       "(def- promote-dead ((i i64) (acc i64)) -> i64\n"
+       "  (if (fx= i 0) acc\n"
+       "    (let* ((tmp (keep-old 0 (vec-make 16 (u8-vec-make 0 0)))) (_p (u8-vec-make 300000 1)))\n"
+       "      (promote-dead (fx- i 1) (fx+ acc (u8-vec-ref (at tmp 0) 0))))))\n"
+       "(def- fill-nur ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc (fill-nur (fx- n 1) (fx+ acc (u8-vec-ref (u8-vec-make 32768 (fxand n 255)) 0)))))\n"
+       "(def xa-cli-main () -> i64 " (if acr-p "(!io !ffi !try !actors)" "(!io !ffi !try)") "\n"
+       "  (let* (" (if acr-p "(_p (spawn acr-w '(1)))\n         (_d (promote-dead 2 0))\n         " "")
+       "(live (keep-old 0 (vec-make 20 (u8-vec-make 0 0))))\n"
+       "         (bufs (fill-va 268435456 nil))\n"
+       "         (ans (with-arena\n"
+       "                (let ((_g (fill-nur " (if acr-p "18" "40") " 0)))\n"
+       "                  (bind (a _b) (with-arena (values 243 _g)) a))))\n"
+       "         (_f (free-va bufs)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" KEPT=\" (str (len live)))) 0))\n"))
+
+;; Program 6: zero-outer-allocation live-future old-gen fallback vs no-future young-compaction check.
+;; With with-fut-p=nil (TC+69720==0), evac_nur compacts all 20,000 frames in the nursery (MAJOR==0, MINOR>=10).
+;; With with-fut-p=t (TC+69720!=0), old-gen fallback promotes frames until major GC reclaims them
+;; (MAJOR>=1, MINOR==0, PEAK_LIVE<=16384, HWM<=40 MiB).
+(def- src-live-future-fallback ((with-fut-p bool)) -> str
+  (cat (src-hwm-helper)
+       "(def- mk-fr ((k i64))\n"
+       "  (let* ((tmp (u8-vec-make 16384 (fxand k 255)))\n"
+       "         (out (u8-vec-make 2048 (u8-vec-ref tmp 0))))\n"
+       "    (cons k out)))\n"
+       "(def- run-f ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let ((fr (with-arena (mk-fr n))))\n"
+       "      (run-f (fx- n 1) (fx+ acc (u8-vec-ref (cdr fr) 0))))))\n"
+       (if with-fut-p
+         (cat "(def xa-cli-main () -> i64 (!io !fs-ro !actors)\n"
+              "  (let* ((f1 (future (fx+ 200 16)))\n"
+              "         (s1 (run-f 20000 0))\n"
+              "         (v1 (force f1))\n"
+              "         (hwm (read-hwm-kb)))\n"
+              "    (print (cat \"SUM=\" (str (fx+ s1 v1)) \" HWM_KB=\" (str hwm))) 0))\n")
+         (cat "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+              "  (let* ((s1 (run-f 20000 0))\n"
+              "         (hwm (read-hwm-kb)))\n"
+              "    (print (cat \"SUM=\" (str s1) \" HWM_KB=\" (str hwm))) 0))\n"))))
+
+;; Program 3d: mixed-frame regression (1,800 batches of maps-per-batch child-map frames with a map-vec-bytes
+;; prefix followed by 15 compactable 9 KiB byte-vector frames; when interleave-p is true and maps-per-batch==2,
+;; runs map + 1 vec + map + 14 vecs with the exact same ANS as a zero-skip control; when startup-pair-p is true,
+;; prepends one extra map frame) verifying isolated, startup-pair, and recurring-pair child-map aborts keep
+;; vector compaction active with no phase-locking.
+(def- src-mixed-map-stream ((map-vec-bytes i64) (maps-per-batch i64) (startup-pair-p bool) (interleave-p bool)) -> str
+  (cat (src-hwm-helper)
+       "(def- mk-vec-fr ((k i64))\n"
+       "  (let* ((_t (u8-vec-make 16384 (fxand k 255)))\n"
+       "         (out (u8-vec-make 9216 (fxand (fx+ k 3) 255))))\n"
+       "    (cons k out)))\n"
+       "(def- run-vecs ((j i64) (base i64) (acc i64)) -> i64\n"
+       "  (if (fx<= j 0) acc\n"
+       "    (let ((fr (with-arena (mk-vec-fr (fx+ base j)))))\n"
+       "      (run-vecs (fx- j 1) base (fx+ acc (u8-vec-ref (cdr fr) 0))))))\n"
+       "(def- run-maps ((m i64) (b i64) (acc i64)) -> i64\n"
+       "  (if (fx<= m 0) acc\n"
+       "    (let* ((v (fxand b 255))\n"
+       "           (mf (with-arena (cons (u8-vec-make " (str map-vec-bytes) " v) (put (map) 'k v)))))\n"
+       "      (run-maps (fx- m 1) b (fx+ acc (fx+ (u8-vec-ref (car mf) 0) (get (cdr mf) 'k)))))))\n"
+       "(def- run-batches ((b i64) (acc i64)) -> i64\n"
+       "  (if (fx<= b 0) acc\n"
+       (if interleave-p
+         (cat "    (let* ((a1 (run-maps 1 b acc))\n"
+              "           (fr15 (with-arena (mk-vec-fr (fx+ (fx* b 16) 15))))\n"
+              "           (a2 (run-maps 1 b (fx+ a1 (u8-vec-ref (cdr fr15) 0))))\n"
+              "           (a3 (run-vecs 14 (fx* b 16) a2)))\n"
+              "      (run-batches (fx- b 1) a3))))\n")
+         (cat "    (let* ((a1 (run-maps " (str maps-per-batch) " b acc))\n"
+              "           (a2 (run-vecs 15 (fx* b 16) a1)))\n"
+              "      (run-batches (fx- b 1) a2))))\n"))
+       "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+       (if startup-pair-p
+         (cat "  (let* ((pre (with-arena (cons (u8-vec-make " (str map-vec-bytes)
+              " 1) (put (map) 'k 1))))\n"
+              "         (ans (run-batches 1800 (fx+ (u8-vec-ref (car pre) 0) (get (cdr pre) 'k))))\n")
+         "  (let* ((ans (run-batches 1800 0))\n")
+       "         (hwm (read-hwm-kb)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" HWM_KB=\" (str hwm))) 0))\n"))
+
+;; Program 3e: 21 warm-up 32 KiB child-map frames + 60 repeating 392-exit batches with 16 child-maps
+;; at the 16 linear-ramp probe slots (16,34,...,391), rotated by rot exits (rot=0 aligned vs rot=1 control).
+;; Uses pos (not j) for payload values so rot=0 and rot=1 compute identical ANS; verifies the 55-bit LCG
+;; breaks short-cycle phase-locking on both placements.
+(def- src-mixed-392 ((rot i64)) -> str
+  (cat (src-hwm-helper)
+       "(def- map-pos-p ((x i64)) -> bool\n"
+       "  (or (fx= x 16) (fx= x 34) (fx= x 53) (fx= x 73) (fx= x 94) (fx= x 116) (fx= x 139) (fx= x 163)\n"
+       "      (fx= x 188) (fx= x 214) (fx= x 241) (fx= x 269) (fx= x 298) (fx= x 328) (fx= x 359) (fx= x 391)))\n"
+       "(def- mk-vec ((k i64))\n"
+       "  (let* ((_t1 (u8-vec-make 24576 (fxand k 255)))\n"
+       "         (_t2 (u8-vec-make 24576 (fxand (fx+ k 7) 255)))\n"
+       "         (res (u8-vec-make 9216 (fxand (fx+ (u8-vec-ref _t1 0) (u8-vec-ref _t2 0)) 255))))\n"
+       "    (cons k res)))\n"
+       "(def- warm ((m i64) (acc i64)) -> i64\n"
+       "  (if (fx<= m 0) acc\n"
+       "    (let* ((v (fxand m 255))\n"
+       "           (mf (with-arena (cons (u8-vec-make 32768 v) (put (map) 'k v)))))\n"
+       "      (warm (fx- m 1) (fx+ acc (fx+ (u8-vec-ref (car mf) 0) (get (cdr mf) 'k)))))))\n"
+       "(def- run-batch ((j i64) (b i64) (acc i64)) -> i64\n"
+       "  (if (fx>= j 392) acc\n"
+       "    (let ((pos (fxmod (fx+ j " (str (fx- 392 rot)) ") 392)))\n"
+       "      (if (map-pos-p pos)\n"
+       "        (let* ((v (fxand (fx+ b pos) 255))\n"
+       "               (mf (with-arena (cons (u8-vec-make 32768 v) (put (map) 'k v)))))\n"
+       "          (run-batch (fx+ j 1) b (fx+ acc (fx+ (u8-vec-ref (car mf) 0) (get (cdr mf) 'k)))))\n"
+       "        (let ((fr (with-arena (mk-vec (fx+ (fx* b 392) pos)))))\n"
+       "          (run-batch (fx+ j 1) b (fx+ acc (u8-vec-ref (cdr fr) 0))))))))\n"
+       "(def- run-all ((b i64) (acc i64)) -> i64\n"
+       "  (if (fx<= b 0) acc (run-all (fx- b 1) (run-batch 0 b acc))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+       "  (let* ((a0 (warm 21 0))\n"
+       "         (ans (run-all 60 a0))\n"
+       "         (hwm (read-hwm-kb)))\n"
+       "    (print (cat \"ANS=\" (str ans) \" HWM_KB=\" (str hwm))) 0))\n"))
+
+;; Program 6f: streaming small-object with-arena returning 40 cons pairs + short strings across 50,000 scopes.
+;; Pins zero-call inline pair/short-string copy and slot-window scanning in rt_w1s_arena_evac_nur (MAJOR == 0).
+(def- src-small-pairs () -> str
+  (cat "(def- mk ((i i64) (k i64) acc)\n"
+       "  (if (fx<= i 0) acc\n"
+       "    (let* ((s (cat \"p\" (str (fxand (fx+ i k) 255))))\n"
+       "           (tmp (cons (cat \"dead_\" s) (cons i nil))))\n"
+       "      (mk (fx- i 1) k (cons (cons s i) acc)))))\n"
+       "(def- sm (xs (acc i64)) -> i64\n"
+       "  (if (null xs) acc (sm (cdr xs) (fx+ acc (fx+ (len (car (car xs))) (cdr (car xs)))))))\n"
+       "(def- loop ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((r (with-arena (mk 40 k nil))))\n"
+       "      (loop (fx- k 1) (fx+ acc (sm r 0))))))\n"
+       "(def xa-cli-main () -> i64 (!io)\n"
+       "  (print (cat \"ANS=\" (str (loop 50000 0)))) 0)\n"))
+
+;; Program 6g: parse a 1000-node S-expression inside with-arena and return the AST across 50 scopes.
+;; Pins zero-call inline pair/float/short-string evacuation in rt_w1s_arena_evac_val.
+(def- src-parse-tree () -> str
+  (cat "(def- gen ((i i64) (acc str)) -> str\n"
+       "  (if (fx<= i 0) acc\n"
+       "    (gen (fx- i 1) (cat acc \"(node \" (str i) \" (leaf a b) \\\"s\\\" 1.5) \"))))\n"
+       "(def- cnt (x (acc i64)) -> i64\n"
+       "  (if (pairp x) (cnt (cdr x) (cnt (car x) (fx+ acc 1))) acc))\n"
+       "(def- loop ((k i64) (src str) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((t (with-arena (parse-lisp src))))\n"
+       "      (loop (fx- k 1) src (fx+ acc (cnt t 0))))))\n"
+       "(def xa-cli-main () -> i64 (!io)\n"
+       "  (let ((src (cat \"(\" (gen 1000 \"\") \")\")))\n"
+       "    (print (cat \"ANS=\" (str (loop 50 src 0))))) 0)\n"))
+
+;; Measure instructions:u on `bin` and enforce `<= lim` independently of other probes.
+;; Returns `(list ins skipped)` where `skipped` is 1 if unavailable (prints explicit [SKIP]), else 0.
+(def- check-insns-budget ((perf-bin (? str)) (lbl str) (bin str) (lim i64)) -> (list i64) (!io !fs-ro !exec)
+  (let ((ins (measure-ev perf-bin "instructions:u" bin)))
+    (if (<= ins 0)
+      (progn
+        (print (cat "[SKIP] check 17 " lbl " instructions:u budget: perf unavailable"))
+        (list -1 1))
+      (progn
+        (if (> ins lim)
+          (error (cat "Check 17 " lbl " instructions:u budget exceeded: " (str ins) " (limit " (str lim) ")"))
+          t)
+        (list ins 0)))))
+
+;; Program 6b: Tight RLIMIT_AS + ALIEN_MAX_HEAP=8MiB nursery OOM-rescue regression (3 x 5*28 KiB > 128 KiB
+;; so exit 1 tests u_cap rescue, exit 2 sets cd=7 sk=4, and exit 3 tests cooldown-skip rescue; checksum 45).
+;; Program 6c: Grown-scope OOM-rescue regression (--gc-size 524288, ulimit -v 64800): grows nursery past 512 KiB
+;; so avail expands at exit via rt_w1s_arena_grow_at and post-growth avail rescues when old-gen init fails.
+(def- src-oom-rescue () -> str
+  (cat "(def- mk ((n i64) acc)\n"
+       "  (if (fx<= n 0) acc (mk (fx- n 1) (cons (u8-vec-make 28672 n) acc))))\n"
+       "(def- chk (xs (acc i64)) -> i64\n"
+       "  (if (null xs) acc (chk (cdr xs) (fx+ acc (u8-vec-ref (car xs) 28671)))))\n"
+       "(def- go ((k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((xs (with-arena (mk 5 nil))))\n"
+       "      (go (fx- k 1) (fx+ acc (chk xs 0))))))\n"
+       "(def xa-cli-main () -> i64 (!io)\n"
+       "  (print (cat \"ANS=\" (str (go 3 0)))) 0)\n"))
+
+(def- src-oom-rescue-grown ((pad-path str)) -> str
+  (cat "(def- mk ((n i64) acc)\n"
+       "  (if (fx<= n 0) acc (mk (fx- n 1) (cons (u8-vec-make 28672 n) acc))))\n"
+       "(def- chk (xs (acc i64)) -> i64\n"
+       "  (if (null xs) acc (chk (cdr xs) (fx+ acc (u8-vec-ref (car xs) 28671)))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs)\n"
+       "  (let* ((fd (fd-open \"" pad-path "\" 6 384))\n"
+       "         (_tr (fd-ftruncate fd 62914560))\n"
+       "         (m (fd-mmap-ro fd 62914560 0))\n"
+       "         (xs (with-arena (let* ((_t1 (u8-vec-make 327680 1)) (_t2 (u8-vec-make 300000 2)))\n"
+       "                           (mk 5 nil)))))\n"
+       "    (print (cat \"ANS=\" (str (chk xs 0))))\n"
+       "    (fd-munmap m) (fd-close fd)) 0)\n"))
+
+;; Program 7: xa-jit-sandbox nested shared-node parity + cumulative compacting exit memory-limit enforcement.
+;; ast2 runs 40 small 12 KiB compacting with-arena exits (each << 256 KiB budget, cumulative ~520 KiB > 256 KiB)
+;; and asserts exact "Sandbox memory limit exceeded" error reporting.
+(def- src-jit-sandbox () -> str
+  (cat "(def main () -> i64 (!io !jit)\n"
+       "  (let* ((ast1 '((def f ()\n"
+       "                   (let ((a (cons 77 88)))\n"
+       "                     (with-arena\n"
+       "                       (let ((in (with-arena\n"
+       "                                   (let* ((x (cons 123 a)) (_t (u8-vec-make 4096 9)))\n"
+       "                                     (cons x x)))))\n"
+       "                         (if (and (eq (car in) (cdr in)) (eq (cdr (car in)) a)) (car (car in)) -1)))))))\n"
+       "         (r1 (xa-jit-sandbox ast1 \"f\" nil \"none\" 1048576 200000))\n"
+       "         (ast2 '((def g (n acc)\n"
+       "                   (if (= n 0) acc\n"
+       "                     (let ((v (with-arena\n"
+       "                                (let* ((_t (u8-vec-make 12288 1)) (r (u8-vec-make 1024 (mod n 255)))) r))))\n"
+       "                       (g (- n 1) (+ acc (u8-vec-ref v 0))))))\n"
+       "                 (def f () (g 40 0))))\n"
+       "         (r2 (xa-jit-sandbox ast2 \"f\" nil \"none\" 262144 2000000)))\n"
+       "    (if (and (eq (at r1 0) 'ok) (fx= (at r1 1) 123)\n"
+       "             (eq (at r2 0) 'err) (equal (at r2 1) \"Sandbox memory limit exceeded\"))\n"
+       "      (progn (print \"SANDBOX_OK\") 0)\n"
+       "      (progn (print (cat \"SANDBOX_BAD \" (str r1) \" \" (str r2))) 1))))\n"))
+
+;; Node.js WASI runner for arena_streaming_evac_rss.aln.
+(def- js-wasi-runner () -> str
+  (cat "const fs = require('node:fs');\n"
+       "const assert = require('node:assert/strict');\n"
+       "const { WASI } = require('node:wasi');\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "assert.equal(WebAssembly.validate(bytes), true, 'WebAssembly.validate failed');\n"
+       "const wasi = new WASI({ version: 'preview1', args: ['prog', '--call', 'main'], env: {} });\n"
+       "(async () => {\n"
+       "  const mod = await WebAssembly.compile(bytes);\n"
+       "  const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n"
+       "  wasi.start(inst);\n"
+       "})().catch((e) => { console.error(e); process.exit(1); });\n"))
+
+;; Check 17: high-live-fraction, late-map, mixed 64B/32KiB/startup-pair/recurring-pair/392-cycle
+;; map+stream checks, and retired-instruction budgets for streaming 9 KiB, late-map, small-pairs, and parse-tree.
+;; Returns the number of skipped sub-checks (one per unavailable instructions:u probe).
+(def- run-high-live-check ((td str) (b-heap str)) -> i64 (!io !fs !exec)
+  (let* ((f-hl1 (sh/path-join td "high_live1.aln")) (b-hl1 (sh/path-join td "high_live1"))
+         (f-hl2 (sh/path-join td "high_live2.aln")) (b-hl2 (sh/path-join td "high_live2"))
+         (f-ctl (sh/path-join td "high_live2_ctrl.aln")) (b-ctl (sh/path-join td "high_live2_ctrl"))
+         (f-ml (sh/path-join td "map_late.aln")) (b-ml (sh/path-join td "map_late"))
+         (f-mf (sh/path-join td "map_first.aln")) (b-mf (sh/path-join td "map_first"))
+         (f-mx (sh/path-join td "mixed_map.aln")) (b-mx (sh/path-join td "mixed_map"))
+         (f-mx32 (sh/path-join td "mixed_map32.aln")) (b-mx32 (sh/path-join td "mixed_map32"))
+         (f-mxp (sh/path-join td "mixed_map32_pair.aln")) (b-mxp (sh/path-join td "mixed_map32_pair"))
+         (f-mxr (sh/path-join td "mixed_map32_recpair.aln")) (b-mxr (sh/path-join td "mixed_map32_recpair"))
+         (f-mxi (sh/path-join td "mixed_map32_inter.aln")) (b-mxi (sh/path-join td "mixed_map32_inter"))
+         (f-m392 (sh/path-join td "mixed_392.aln")) (b-m392 (sh/path-join td "mixed_392"))
+         (f-m392r (sh/path-join td "mixed_392_rot.aln")) (b-m392r (sh/path-join td "mixed_392_rot"))
+         (f-pairs (sh/path-join td "small_pairs.aln")) (b-pairs (sh/path-join td "small_pairs"))
+         (f-parse (sh/path-join td "parse_tree.aln")) (b-parse (sh/path-join td "parse_tree"))
+         (f-tm (sh/path-join td "temp_map.aln")) (b-tm (sh/path-join td "temp_map"))
+         (perf-bin (if (equal (sh/getenv "ALIEN_TEST_NO_PERF") "1") nil (sh/which "perf"))))
+    (write-file f-hl1 (src-high-live 1 1950 1900 nil))
+    (write-file f-hl2 (src-high-live 200 300 200 nil))
+    (write-file f-ctl (src-high-live 200 300 200 t))
+    (write-file f-ml (src-map-pos 200 300 30 t))
+    (write-file f-mf (src-map-pos 200 300 30 nil))
+    (write-file f-mx (src-mixed-map-stream 64 1 nil nil))
+    (write-file f-mx32 (src-mixed-map-stream 32768 1 nil nil))
+    (write-file f-mxp (src-mixed-map-stream 32768 1 t nil))
+    (write-file f-mxr (src-mixed-map-stream 32768 2 nil nil))
+    (write-file f-mxi (src-mixed-map-stream 32768 2 nil t))
+    (write-file f-m392 (src-mixed-392 0))
+    (write-file f-m392r (src-mixed-392 1))
+    (write-file f-pairs (src-small-pairs))
+    (write-file f-parse (src-parse-tree))
+    (write-file f-tm (src-temp-map-stream))
+    (run-ok (list "./build/alien" "-O2" "--file" f-hl1 "--bin" b-hl1) "build high_live1")
+    (run-ok (list "./build/alien" "-O2" "--file" f-hl2 "--bin" b-hl2) "build high_live2")
+    (run-ok (list "./build/alien" "-O2" "--file" f-ctl "--bin" b-ctl) "build high_live2_ctrl")
+    (run-ok (list "./build/alien" "-O2" "--file" f-ml "--bin" b-ml) "build map_late")
+    (run-ok (list "./build/alien" "-O2" "--file" f-mf "--bin" b-mf) "build map_first")
+    (run-ok (list "./build/alien" "-O2" "--file" f-mx "--bin" b-mx) "build mixed_map")
+    (run-ok (list "./build/alien" "-O2" "--file" f-mx32 "--bin" b-mx32) "build mixed_map32")
+    (run-ok (list "./build/alien" "-O2" "--file" f-mxp "--bin" b-mxp) "build mixed_map32_pair")
+    (run-ok (list "./build/alien" "-O2" "--file" f-mxr "--bin" b-mxr) "build mixed_map32_recpair")
+    (run-ok (list "./build/alien" "-O2" "--file" f-mxi "--bin" b-mxi) "build mixed_map32_inter")
+    (run-ok (list "./build/alien" "-O2" "--file" f-m392 "--bin" b-m392) "build mixed_392")
+    (run-ok (list "./build/alien" "-O2" "--file" f-m392r "--bin" b-m392r) "build mixed_392_rot")
+    (run-ok (list "./build/alien" "-O2" "--file" f-pairs "--bin" b-pairs) "build small_pairs")
+    (run-ok (list "./build/alien" "-O2" "--file" f-parse "--bin" b-parse) "build parse_tree")
+    (run-ok (list "./build/alien" "-O2" "--file" f-tm "--bin" b-tm) "build temp_map")
+    (let* ((t1a (sys-time-ns)) (r1 (sh/exec-timeout 2 nil (list b-hl1) "")) (ms1 (/ (- (sys-time-ns) t1a) 1000000))
+           (c1 (cat (at r1 1) "\n" (at r1 2)))
+           (a1 (parse-kv c1 "ANS=")) (h1 (parse-kv c1 "HWM_KB="))
+           (t2a (sys-time-ns)) (r2 (sh/exec-timeout 4 nil (list b-hl2) "")) (ms2 (/ (- (sys-time-ns) t2a) 1000000))
+           (c2 (cat (at r2 1) "\n" (at r2 2)))
+           (a2 (parse-kv c2 "ANS=")) (h2 (parse-kv c2 "HWM_KB="))
+           (rc (sh/exec-timeout 4 nil (list b-ctl) "")) (ac (parse-kv (at rc 1) "ANS="))
+           (rml (sh/exec-timeout 4 nil (list b-ml) "")) (aml (parse-kv (at rml 1) "ANS="))
+           (rmf (sh/exec-timeout 4 nil (list b-mf) "")) (amf (parse-kv (at rmf 1) "ANS="))
+           (rmx (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-mx) ""))
+           (cmx (cat (at rmx 1) "\n" (at rmx 2)))
+           (amx (parse-kv cmx "ANS=")) (hmx (parse-kv cmx "HWM_KB=")) (mjmx (parse-kv cmx "MAJOR="))
+           (rmx32 (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-mx32) ""))
+           (cmx32 (cat (at rmx32 1) "\n" (at rmx32 2)))
+           (amx32 (parse-kv cmx32 "ANS=")) (hmx32 (parse-kv cmx32 "HWM_KB=")) (mjmx32 (parse-kv cmx32 "MAJOR="))
+           (rmxp (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-mxp) ""))
+           (cmxp (cat (at rmxp 1) "\n" (at rmxp 2)))
+           (amxp (parse-kv cmxp "ANS=")) (hmxp (parse-kv cmxp "HWM_KB=")) (mjmxp (parse-kv cmxp "MAJOR="))
+           (rmxr (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-mxr) ""))
+           (cmxr (cat (at rmxr 1) "\n" (at rmxr 2)))
+           (amxr (parse-kv cmxr "ANS=")) (hmxr (parse-kv cmxr "HWM_KB="))
+           (mnmxr (parse-kv cmxr "MINOR=")) (mjmxr (parse-kv cmxr "MAJOR="))
+           (rmxi (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-mxi) ""))
+           (cmxi (cat (at rmxi 1) "\n" (at rmxi 2)))
+           (amxi (parse-kv cmxi "ANS=")) (hmxi (parse-kv cmxi "HWM_KB=")) (mjmxi (parse-kv cmxi "MAJOR="))
+           (rm392 (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-m392) ""))
+           (cm392 (cat (at rm392 1) "\n" (at rm392 2)))
+           (am392 (parse-kv cm392 "ANS=")) (hm392 (parse-kv cm392 "HWM_KB=")) (mjm392 (parse-kv cm392 "MAJOR="))
+           (rm392r (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-m392r) ""))
+           (cm392r (cat (at rm392r 1) "\n" (at rm392r 2)))
+           (am392r (parse-kv cm392r "ANS=")) (hm392r (parse-kv cm392r "HWM_KB=")) (mjm392r (parse-kv cm392r "MAJOR="))
+           (rpr (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-pairs) ""))
+           (cpr (cat (at rpr 1) "\n" (at rpr 2)))
+           (apr (parse-kv cpr "ANS=")) (mjpr (parse-kv cpr "MAJOR="))
+           (rpt (sh/exec-timeout 4 nil (list b-parse) ""))
+           (apt (parse-kv (at rpt 1) "ANS="))
+           (rtm (sh/exec-timeout 4 (list (cons "ALIEN_GC_STATS" "1")) (list b-tm) ""))
+           (ctm (cat (at rtm 1) "\n" (at rtm 2)))
+           (atm (parse-kv ctm "ANS=")) (htm (parse-kv ctm "HWM_KB=")) (mjtm (parse-kv ctm "MAJOR=")))
+      (if (or (not (fx= (at r1 0) 0)) (not (fx= a1 241362)) (fx<= h1 0) (fx> h1 139264) (> ms1 2000)
+              (not (fx= (at r2 0) 0)) (not (fx= a2 5234400)) (fx<= h2 0) (fx> h2 139264) (> ms2 4000)
+              (not (fx= (at rc 0) 0)) (not (fx= ac 5234400))
+              (not (fx= (at rml 0) 0)) (not (fx= aml 455100))
+              (not (fx= (at rmf 0) 0)) (not (fx= amf 455100))
+              (not (fx= (at rmx 0) 0)) (not (fx= amx 3902256)) (fx<= hmx 0) (fx> hmx 24576) (not (fx= mjmx 0))
+              (not (fx= (at rmx32 0) 0)) (not (fx= amx32 3902256)) (fx<= hmx32 0) (fx> hmx32 43008) (fx< mjmx32 0) (fx> mjmx32 2)
+              (not (fx= (at rmxp 0) 0)) (not (fx= amxp 3902258)) (fx<= hmxp 0) (fx> hmxp 43008) (fx< mjmxp 0) (fx> mjmxp 2)
+              (not (fx= (at rmxr 0) 0)) (not (fx= amxr 4359288)) (fx<= hmxr 0) (fx> hmxr 98304) (fx< mnmxr 150) (fx< mjmxr 0) (fx> mjmxr 3)
+              (not (fx= (at rmxi 0) 0)) (not (fx= amxi 4359288)) (fx<= hmxi 0) (fx> hmxi 98304) (fx< mjmxi 0) (fx> mjmxi 3)
+              (not (fx= (at rm392 0) 0)) (not (fx= (at rm392r 0) 0)) (fx<= am392 0) (not (fx= am392 am392r))
+              (fx<= hm392 0) (fx> hm392 43008) (fx< mjm392 0) (fx> mjm392 2)
+              (fx<= hm392r 0) (fx> hm392r 43008) (fx< mjm392r 0) (fx> mjm392r 2)
+              (not (fx= (at rpr 0) 0)) (not (fx= apr 48138995)) (not (fx= mjpr 0))
+              (not (fx= (at rpt 0) 0)) (not (fx= apt 450050))
+              (not (fx= (at rtm 0) 0)) (not (fx= atm 2546512)) (fx<= htm 0) (fx> htm 12288) (not (fx= mjtm 0)))
+        (error (cat "Check 17 functional/HWM/mixed failed: " c1 " (" (str ms1) "ms) / " c2 " (" (str ms2)
+                    "ms) / mixed64=" cmx " / mixed32k=" cmx32 " / mixed32k_pair=" cmxp
+                    " / mixed32k_recpair=" cmxr " / mixed32k_inter=" cmxi
+                    " / mixed32k_392=" cm392 " / mixed32k_392_rot=" cm392r
+                    " / small_pairs=" cpr " / parse_tree=" (at rpt 1) " / temp_map=" ctm))
+        t)
+      (let* ((use-perf (> (measure-cycles perf-bin b-ctl) 0))
+             (ih (check-insns-budget perf-bin "stream_heap" b-heap 165000000))
+             (im (check-insns-budget perf-bin "map_late" b-ml 190000000))
+             (ip (check-insns-budget perf-bin "small_pairs" b-pairs 1150000000))
+             (it (check-insns-budget perf-bin "parse_tree" b-parse 200000000))
+             (sk-ins (+ (+ (nth 1 ih) (nth 1 im)) (+ (nth 1 ip) (nth 1 it))))
+             (p-hl (collect-pairs 5 use-perf perf-bin b-hl2 b-ctl nil nil))
+             (med-hl (median-i64 (nth 0 p-hl)))
+             (med-ctl (median-i64 (nth 1 p-hl)))
+             (p-mp (collect-pairs 5 use-perf perf-bin b-ml b-mf nil nil))
+             (med-ml (median-i64 (nth 0 p-mp)))
+             (med-mf (median-i64 (nth 1 p-mp)))
+             (p-rp (collect-pairs 5 use-perf perf-bin b-mxr b-mxi nil nil))
+             (med-rp (median-i64 (nth 0 p-rp)))
+             (med-in (median-i64 (nth 1 p-rp)))
+             (pct-hl (/ (* med-hl 1000) med-ctl))
+             (pct-mp (/ (* med-ml 1000) med-mf))
+             (pct-rp (/ (* med-rp 1000) med-in))
+             (lim-permille (if use-perf 1080 1500))
+             (unit (if use-perf "cycles:u" "wall-ns")))
+        (if (or (> pct-hl lim-permille) (> pct-mp lim-permille) (> pct-rp lim-permille))
+          (error (cat "Check 17 throughput ratio failed (" unit "): hl/ctrl=" (str pct-hl)
+                      "pm late/first=" (str pct-mp) "pm recpair/inter=" (str pct-rp) "pm (limit " (str lim-permille) "pm)"))
+          t)
+        (print (cat "PASS [17/17] high_live_fraction: 1x1950/1900 HWM=" (str h1) "KiB (" (str ms1)
+                    "ms) 200x300/200 HWM=" (str h2) "KiB (" (str ms2) "ms) mixed64 HWM=" (str hmx)
+                    "KiB MAJOR=" (str mjmx) " mixed32k HWM=" (str hmx32) "KiB MAJOR=" (str mjmx32)
+                    " mixed32k_pair HWM=" (str hmxp) "KiB MAJOR=" (str mjmxp)
+                    " mixed32k_recpair HWM=" (str hmxr) "KiB MINOR=" (str mnmxr) " MAJOR=" (str mjmxr)
+                    " mixed32k_392 HWM=" (str hm392) "/" (str hm392r) "KiB MAJOR=" (str mjm392) "/" (str mjm392r)
+                    " tempmap HWM=" (str htm) "KiB MAJOR=" (str mjtm)
+                    (if (> (nth 0 ih) 0) (cat " heap_insns=" (str (nth 0 ih))) "")
+                    (if (> (nth 0 im) 0) (cat " ml_insns=" (str (nth 0 im))) "")
+                    (if (> (nth 0 ip) 0) (cat " pairs_insns=" (str (nth 0 ip))) "")
+                    (if (> (nth 0 it) 0) (cat " parse_insns=" (str (nth 0 it))) "")
+                    " " unit " hl/ctrl=" (str pct-hl) "pm late-map/first=" (str pct-mp)
+                    "pm recpair/inter=" (str pct-rp) "pm"))
+        sk-ins))))
+
+;; Check 1-9 & 17: x86-64 streaming RSS, warm scalar shrink GC, sparse PCG, high-live, ALIEN_MAX_HEAP, GC64K, --caps none.
+;; Returns the number of skipped sub-checks.
+(def- run-x64-streaming-checks ((td str)) -> i64 (!io !fs !exec)
+  (let* ((f-heap (sh/path-join td "s_heap.aln")) (b-heap (sh/path-join td "s_heap"))
+         (f-warm (sh/path-join td "s_warm.aln")) (b-warm (sh/path-join td "s_warm"))
+         (f-sp (sh/path-join td "s_sparse.aln")) (b-sp (sh/path-join td "s_sparse"))
+         (f-caps (sh/path-join td "s_caps.aln")) (b-caps (sh/path-join td "s_caps"))
+         (b-64k (sh/path-join td "s_64k")))
+    (write-file f-heap (src-stream-heap))
+    (write-file f-warm (src-warm-scalar))
+    (write-file f-sp (src-stream-sparse))
+    (write-file f-caps (src-caps-none))
+    (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" f-heap "--bin" b-heap) "build stream_heap")
+    (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-heap)))
+           (comb (cat (nth 1 r) "\n" (nth 2 r)))
+           (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB=")) (maj (parse-kv comb "MAJOR=")))
+      (if (or (not (fx= (nth 0 r) 0)) (not (fx= ans 2048000)) (fx<= hwm 0) (fx> hwm 12288) (not (fx= maj 0)))
+        (error (cat "Check 1-2 stream_heap failed: " comb)) t)
+      (print (cat "PASS [1-2/17] stream_heap: ANS=" (str ans) " HWM=" (str hwm) "KiB MAJOR=" (str maj))))
+    (run-ok (list "./build/alien" "-O2" "--file" f-warm "--bin" b-warm) "build warm_scalar")
+    (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-warm)))
+           (comb (cat (nth 1 r) "\n" (nth 2 r)))
+           (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB="))
+           (mn (parse-kv comb "MINOR=")) (maj (parse-kv comb "MAJOR=")))
+      (if (or (not (fx= (nth 0 r) 0)) (not (fx= ans 4323356)) (fx<= hwm 0) (fx> hwm 43008)
+              (fx< mn 2) (not (fx= maj 0)))
+        (error (cat "Check 3-4 warm_scalar failed: " comb)) t)
+      (print (cat "PASS [3-4/17] warm_scalar: ANS=" (str ans) " HWM=" (str hwm) "KiB MINOR=" (str mn) " MAJOR=" (str maj))))
+    (run-ok (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" f-sp "--bin" b-sp) "build stream_sparse")
+    (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-sp)))
+           (comb (cat (nth 1 r) "\n" (nth 2 r)))
+           (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB="))
+           (mn (parse-kv comb "MINOR=")) (maj (parse-kv comb "MAJOR="))
+           (apk (parse-kv comb "ARENA_PEAK=")))
+      (if (or (not (fx= (nth 0 r) 0)) (not (fx= ans 300)) (fx<= hwm 0) (fx> hwm 8192)
+              (fx< apk 16384) (not (fx= mn 0)) (not (fx= maj 0)))
+        (error (cat "Check 5-6 stream_sparse failed: " comb)) t)
+      (print (cat "PASS [5-6/17] stream_sparse: ANS=" (str ans) " HWM=" (str hwm) "KiB ARENA_PEAK=" (str apk) "B MINOR=" (str mn) " MAJOR=" (str maj))))
+    (let ((sk17 (run-high-live-check td b-heap)))
+      (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_MAX_HEAP=8388608" "ALIEN_GC_STATS=1" b-heap)))
+             (comb (cat (nth 1 r) "\n" (nth 2 r)))
+             (ans (parse-kv comb "ANS=")) (hwm (parse-kv comb "HWM_KB="))
+             (f-or (sh/path-join td "oom_res.aln")) (b-or (sh/path-join td "oom_res"))
+             (f-og (sh/path-join td "oom_res_g.aln")) (b-og (sh/path-join td "oom_res_g")))
+        (write-file f-or (src-oom-rescue))
+        (write-file f-og (src-oom-rescue-grown (sh/path-join td "oom_pad.bin")))
+        (run-ok (list "./build/alien" "-O2" "--file" f-or "--bin" b-or) "build oom_res")
+        (run-ok (list "./build/alien" "-O2" "--gc-size" "524288" "--file" f-og "--bin" b-og) "build oom_res_g")
+        (let ((ro (first-line (run-ok (list "/bin/sh" "-c"
+                                            "ulimit -v 37000 && ALIEN_MAX_HEAP=8388608 exec \"$1\"" "_" b-or)
+                                      "run oom_res")))
+              (rg (first-line (run-ok (list "/bin/sh" "-c"
+                                            "ulimit -v 64800 && exec \"$1\"" "_" b-og)
+                                      "run oom_res_g"))))
+          (if (or (not (fx= (nth 0 r) 0)) (not (fx= ans 2048000)) (fx<= hwm 0) (fx> hwm 16384)
+                  (not (equal ro "ANS=45")) (not (equal rg "ANS=15")))
+            (error (cat "Check 7 ALIEN_MAX_HEAP=8MiB failed: " comb " / oom_res=" ro " / grown=" rg)) t)
+          (print (cat "PASS [7/17] ALIEN_MAX_HEAP=8MiB: ANS=" (str ans) " HWM=" (str hwm)
+                      "KiB oom_rescue=" ro " grown=" rg))))
+      (run-ok (list "./build/alien" "-O2" "--gc-size" "65536" "--file" "tests/regress/runtime/arena_streaming_evac_rss.aln" "--bin" b-64k) "build gc64k")
+      (let ((g64 (first-line (run-ok (list b-64k "--call" "main") "run gc64k"))))
+        (if (not (equal g64 "((200 20100 777 888) 40200)"))
+          (error (cat "Check 8 GC64K mismatch: " g64)) t)
+        (print (cat "PASS [8/17] GC64K streaming shared-DAG: " g64)))
+      (run-ok (list "./build/alien" "-O2" "--caps" "none" "--file" f-caps "--bin" b-caps) "build caps-none")
+      (let ((gc (first-line (run-ok (list b-caps "--call" "main") "run caps-none"))))
+        (if (not (equal gc "250216"))
+          (error (cat "Check 9 --caps none mismatch: " gc)) t)
+        (print (cat "PASS [9/17] enforced --caps none: " gc)))
+      sk17)))
+
+;; Check 10-13: stock & --acr 3 GiB RLIMIT_AS fail-open, live-future fallback, and xa-jit-sandbox.
+(def- run-safety-checks ((td str)) -> bool (!io !fs !exec)
+  (let* ((f-st (sh/path-join td "rl_stock.aln")) (b-st (sh/path-join td "rl_stock"))
+         (f-ac (sh/path-join td "rl_acr.aln")) (b-ac (sh/path-join td "rl_acr"))
+         (f-nf (sh/path-join td "no_fut.aln")) (b-nf (sh/path-join td "no_fut"))
+         (f-fu (sh/path-join td "live_fut.aln")) (b-fu (sh/path-join td "live_fut"))
+         (f-sb (sh/path-join td "sb_test.aln")) (b-sb (sh/path-join td "sb_test")))
+    (write-file f-st (src-rlimit-failopen nil))
+    (write-file f-ac (src-rlimit-failopen t))
+    (write-file f-nf (src-live-future-fallback nil))
+    (write-file f-fu (src-live-future-fallback t))
+    (write-file f-sb (src-jit-sandbox))
+    (run-ok (list "./build/alien" "-O2" "--file" f-st "--bin" b-st) "build rl_stock")
+    (let ((out (first-line (run-ok (list "/bin/sh" "-c" "ulimit -v 3145728 && exec \"$1\"" "_" b-st) "run rl_stock"))))
+      (if (not (equal out "ANS=243 KEPT=20"))
+        (error (cat "Check 10 stock 3GiB RLIMIT_AS failed: " out)) t)
+      (print (cat "PASS [10/17] stock 3 GiB RLIMIT_AS fail-open: " out)))
+    (run-ok (list "./build/alien" "-O2" "--acr" "--gc-size" "524288" "--file" f-ac "--bin" b-ac) "build rl_acr")
+    (let ((o1 (first-line (run-ok (list "/bin/sh" "-c" "ulimit -v 3145728 && exec \"$1\"" "_" b-ac) "run rl_acr def")))
+          (o2 (first-line (run-ok (list "/bin/sh" "-c" "ulimit -v 3145728 && ALIEN_ACR_OLD_POOL_CAP=0 exec \"$1\"" "_" b-ac) "run rl_acr cap0"))))
+      (if (or (not (equal o1 "ANS=243 KEPT=20")) (not (equal o2 "ANS=243 KEPT=20")))
+        (error (cat "Check 11 --acr 3GiB RLIMIT_AS failed: " o1 " / " o2)) t)
+      (print (cat "PASS [11/17] --acr 3 GiB RLIMIT_AS fail-open (def + cap0): " o1)))
+    (run-ok (list "./build/alien" "-O2" "--file" f-nf "--bin" b-nf) "build no_fut")
+    (run-ok (list "./build/alien" "-O2" "--file" f-fu "--bin" b-fu) "build live_fut")
+    (let* ((rn (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-nf)))
+           (cn (cat (nth 1 rn) "\n" (nth 2 rn)))
+           (sn (parse-kv cn "SUM=")) (mnn (parse-kv cn "MINOR=")) (mjn (parse-kv cn "MAJOR="))
+           (rf (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-fu)))
+           (cf (cat (nth 1 rf) "\n" (nth 2 rf)))
+           (sf (parse-kv cf "SUM=")) (mnf (parse-kv cf "MINOR=")) (mjf (parse-kv cf "MAJOR="))
+           (plf (parse-kv cf "PEAK_LIVE=")) (hwf (parse-kv cf "HWM_KB=")))
+      (if (or (not (fx= (nth 0 rn) 0)) (not (fx= sn 2546448)) (fx< mnn 10) (not (fx= mjn 0))
+              (not (fx= (nth 0 rf) 0)) (not (fx= sf 2546664)) (not (fx= mnf 0)) (fx< mjf 1)
+              (fx<= plf 0) (fx> plf 16384) (fx<= hwf 0) (fx> hwf 40960))
+        (error (cat "Check 12 live-future fallback failed: no_fut=" cn " / live_fut=" cf)) t)
+      (print (cat "PASS [12/17] live-future old-gen fallback: no_fut MINOR=" (str mnn) " MAJOR=" (str mjn)
+                  " | live_fut SUM=" (str sf) " MINOR=" (str mnf) " MAJOR=" (str mjf)
+                  " PEAK_LIVE=" (str plf) "B HWM=" (str hwf) "KiB")))
+    (let ((so (first-line (run-ok (list "./build/alien-compiler" "--jit-aln" f-sb "--call" "main") "run sb_test"))))
+      (if (not (equal so "SANDBOX_OK"))
+        (error (cat "Check 13 xa-jit-sandbox failed: " so)) t)
+      (print (cat "PASS [13/17] xa-jit-sandbox nested shared-DAG + cumulative mem limit: " so)))
+    t))
+
+;; Little-endian unsigned integer readers for pure-Alien ELF64 AArch64 NEON verification.
+(def- rd-u16 ((b u8-vec) (o i64)) -> i64
+  (fxor (u8-vec-ref b o) (fxshl (u8-vec-ref b (fx+ o 1)) 8)))
+
+(def- rd-u32 ((b u8-vec) (o i64)) -> i64
+  (fxor (rd-u16 b o) (fxshl (rd-u16 b (fx+ o 2)) 16)))
+
+(def- rd-u64 ((b u8-vec) (o i64)) -> i64
+  (fxor (rd-u32 b o) (fxshl (rd-u32 b (fx+ o 4)) 32)))
+
+(def- cstr-eq-p ((b u8-vec) (off i64) (s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (fx= (u8-vec-ref b (fx+ off i)) 0))
+    ((fx= (u8-vec-ref b (fx+ off i)) (byte s i)) (cstr-eq-p b off s (fx+ i 1) n))
+    (t nil)))
+
+(def- find-symtab-sh ((b u8-vec) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+  (cond
+    ((fx>= i shnum) -1)
+    ((fx= (rd-u32 b (fx+ (fx+ shoff (fx* i shent)) 4)) 2) i)
+    (t (find-symtab-sh b shoff shent shnum (fx+ i 1)))))
+
+(def- find-sym-entry ((b u8-vec) (so i64) (se i64) (end i64) (stro i64) (name str)) -> i64
+  (cond
+    ((fx>= so end) -1)
+    ((cstr-eq-p b (fx+ stro (rd-u32 b so)) name 0 (len name)) so)
+    (t (find-sym-entry b (fx+ so se) se end stro name))))
+
+(def- count-a64-neon-q ((b u8-vec) (pos i64) (end i64) (lds i64) (sts i64)) -> (pair i64 i64)
+  (if (fx>= pos end)
+    (cons lds sts)
+    (let* ((w (rd-u32 b pos))
+           (m (fxand w 4292873216))
+           (is-ld (or (fx= m 1021315072) (fx= m 1019215872)))
+           (is-st (or (fx= m 1017120768) (fx= m 1015021568))))
+      (count-a64-neon-q b (fx+ pos 4) end (if is-ld (fx+ lds 1) lds) (if is-st (fx+ sts 1) sts)))))
+
+;; Verify that rt_w1s_evac_copy_mem in an AArch64 -O2 -g ELF emits >= 6 128-bit NEON loads and >= 6 stores.
+(def- verify-a64-neon-evac ((path str)) -> (pair i64 i64) !fs
+  (let* ((fd (fd-open path 0 0))
+         (sz (fd-size fd))
+         (b (fd-pread-u8 fd sz 0))
+         (_ (fd-close fd))
+         (shoff (rd-u64 b 40))
+         (shent (rd-u16 b 58))
+         (shnum (rd-u16 b 60))
+         (si (find-symtab-sh b shoff shent shnum 0)))
+    (if (fx< si 0)
+      (error (cat "AArch64 ELF missing SHT_SYMTAB: " path))
+      (let* ((sh (fx+ shoff (fx* si shent)))
+             (so (rd-u64 b (fx+ sh 24)))
+             (ss (rd-u64 b (fx+ sh 32)))
+             (sl (rd-u32 b (fx+ sh 40)))
+             (se (rd-u64 b (fx+ sh 56)))
+             (stro (rd-u64 b (fx+ (fx+ shoff (fx* sl shent)) 24)))
+             (ent (find-sym-entry b so se (fx+ so ss) stro "rt_w1s_evac_copy_mem")))
+        (if (fx< ent 0)
+          (error (cat "AArch64 ELF missing rt_w1s_evac_copy_mem symbol: " path))
+          (let* ((shndx (rd-u16 b (fx+ ent 6)))
+                 (sval (rd-u64 b (fx+ ent 8)))
+                 (ssz (rd-u64 b (fx+ ent 16)))
+                 (tsh (fx+ shoff (fx* shndx shent)))
+                 (taddr (rd-u64 b (fx+ tsh 16)))
+                 (toff (rd-u64 b (fx+ tsh 24)))
+                 (foff (fx+ toff (fx- sval taddr)))
+                 (cnts (count-a64-neon-q b foff (fx+ foff ssz) 0 0)))
+            (if (or (fx< (car cnts) 6) (fx< (cdr cnts) 6))
+              (error (cat "AArch64 rt_w1s_evac_copy_mem regressed off 32B NEON: lds="
+                          (str (car cnts)) " sts=" (str (cdr cnts))))
+              cnts)))))))
+
+;; Check 14-16: live qemu-aarch64 (-O2/-Os) + AArch64 NEON evac codegen, Node.js wasm32-wasi, Darwin Mach-O .o.
+;; Returns the number of skipped checks when optional host tools (qemu-aarch64 / node) are absent.
+(def- run-cross-target-checks ((td str)) -> i64 (!io !fs !exec)
+  (let* ((src "tests/regress/runtime/arena_streaming_evac_rss.aln")
+         (want "((200 20100 777 888) 40200)")
+         (a64-o2 (sh/path-join td "a64_o2"))
+         (a64-os (sh/path-join td "a64_os"))
+         (wasi-src (sh/path-join td "stream_wasi.aln"))
+         (wasi-w (sh/path-join td "stream.wasm"))
+         (ios-o (sh/path-join td "stream_ios.o"))
+         (js (sh/path-join td "run_wasi.js"))
+         (qemu (or (sh/find-qemu-aarch64)
+                   (safe-home-exe (list "bin/qemu-aarch64"))))
+         (node-bin (sh/which "node"))
+         (sk0 0))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "-g" "--verify-ir" "--file" src "--out-elf" a64-o2) "build a64 -O2")
+    (let ((nc (verify-a64-neon-evac a64-o2)))
+      (print (cat "PASS [14a/17] AArch64 rt_w1s_evac_copy_mem NEON 32B codegen: ldr_q="
+                  (str (car nc)) " str_q=" (str (cdr nc)))))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-Os" "--file" src "--out-elf" a64-os) "build a64 -Os")
+    (let ((sk1 (if (null qemu)
+                 (progn
+                   (print "[SKIP] check 14 a64 -O2: qemu-aarch64 not found")
+                   (print "[SKIP] check 15 a64 -Os: qemu-aarch64 not found")
+                   (fx+ sk0 2))
+                 (let ((r1 (first-line (run-ok (list qemu a64-o2 "--call" "main") "run a64 -O2")))
+                       (r2 (first-line (run-ok (list qemu a64-os "--call" "main") "run a64 -Os"))))
+                   (if (or (not (equal r1 want)) (not (equal r2 want)))
+                     (error (cat "Checks 14-15 a64 mismatch: O2=" r1 " Os=" r2)) t)
+                   (print (cat "PASS [14-15/17] qemu-aarch64 -O2 & -Os parity: " r1))
+                   sk0))))
+      (write-file wasi-src (cat (read-file src) "\n(print (main))\n"))
+      (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--file" wasi-src "--out-obj" wasi-w) "build wasm32-wasi")
+      (run-ok (list "./build/alien" "--target" "aarch64-apple-ios" "-O2" "--verify-ir" "--file" src "--out-obj" ios-o) "build ios .o")
+      (write-file js (js-wasi-runner))
+      (if (null node-bin)
+        (progn (print "[SKIP] check 16 wasm32 run: node not found") (fx+ sk1 1))
+        (let ((rw (first-line (run-ok (list node-bin js wasi-w) "run wasm32-wasi"))))
+          (if (not (equal rw want))
+            (error (cat "Check 16 wasm32-wasi mismatch: " rw)) t)
+          (print (cat "PASS [16/17] Node.js wasm32-wasi + aarch64-apple-ios Mach-O .o: " rw))
+          sk1)))))
+
+;; Suite entry point: run all 17 checks inside an isolated temporary directory and clean up.
+(def xa-cli-main () (!io !fs !exec !try)
+  (sh/with-temp-dir "arena-streaming-rss"
+    (lambda ((td str)) -> i64
+      (let ((sk1 (run-x64-streaming-checks td)))
+        (run-safety-checks td)
+        (let ((skipped (fx+ sk1 (run-cross-target-checks td))))
+          (if (fx= skipped 0)
+            (print "ALL 17/17 ARENA STREAMING RSS CHECKS PASSED")
+            (print (cat "ARENA STREAMING RSS CHECKS PASSED WITH " (str skipped) " SKIPPED")))))
+      0)))

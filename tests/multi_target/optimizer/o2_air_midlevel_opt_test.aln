@@ -1,0 +1,630 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/optimizer/o2_air_midlevel_opt_test.aln -- Multi-target soundness & codegen gate for -O2 AIR mid-level
+;;; optimizations: LICM string-table hoisting (without hoisting boxed f64 out of fabs), alias-aware LICM pressure
+;;; & multi-use length promotion, post-PTW writable-twin re-optimization, GVN block-local b1 branch-fusion preservation
+;;; + dom-prop edge-known b1 folding, shift-through-bitwise/add/sub factoring, extended sar3-add & l.loadx scale
+;;; folding, and multi-LUT combined preheader loop-BCE (including offset > 64).
+;;; Missing optional tools print [SKIP].
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [EVAL=...] [AIR_EVAL=...]
+;;;   ./tests/multi_target/optimizer/o2_air_midlevel_opt_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (air-fn-slice ck env-or join-path run-bin))
+
+;; Corpus part 1: static 256-byte LUT scan, fabs f64-vec loop, and post-PTW mutable i32-vec walk with aliasing.
+(def- src-part1 () -> str
+  (cat
+    "(def lut-scan-loop ((s str) (i i64) (hi i64) (acc i64)) -> i64\n"
+    "  (let ((tbl \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"))\n"
+    "    (if (fx>= i hi) acc\n"
+    "      (let* ((b0 (byte s i))\n"
+    "             (v0 (byte tbl (fxand b0 255))))\n"
+    "        (lut-scan-loop s (fx+ i 1) hi (fx+ acc v0))))))\n"
+    "(def fabs-max-loop ((v f64-vec) (i i64) (n i64) (best f64)) -> f64\n"
+    "  (if (fx>= i n) best\n"
+    "    (let* ((x (f64-vec-ref v i))\n"
+    "           (ax (if (f64< x 0.0) (f64- 0.0 x) (if (f64= x 0.0) 0.0 x))))\n"
+    "      (fabs-max-loop v (fx+ i 1) n (if (f64> ax best) ax best)))))\n"
+    "(def- ptw-mut-walk ((m !i32-vec) (i i64) (end i64) (bias i64)) -> !i32-vec\n"
+    "  (if (fx>= i end) m\n"
+    "    (let* ((x (i32-vec-ref m i))\n"
+    "           (h (fxshr x 1))\n"
+    "           (v0 (i32-vec-ref m (fx+ h 1)))\n"
+    "           (v1 (i32-vec-ref m (fx+ h 2)))\n"
+    "           (nv (fxand (fx- (fxxor v0 v1) bias) 268435455))\n"
+    "           ((m1 !i32-vec) (i32-vec-set m i nv))\n"
+    "           (rd (i32-vec-ref m1 i))\n"
+    "           ((m2 !i32-vec) (i32-vec-set m1 (fx+ h 1) (fxand (fx+ rd 7) 268435455))))\n"
+    "      (ptw-mut-walk m2 (fx+ i 1) end bias))))\n"
+    "(def run-ptw-walk ((n i64) (end i64) (bias i64)) -> i64\n"
+    "  (let* (((m0 !i32-vec) (i32-vec-make n 0))\n"
+    "         ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set m0 0 4) 1 6) 2 10) 3 12))\n"
+    "         ((m2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set m1 4 32768) 5 65536) 6 98304))\n"
+    "         ((m3 !i32-vec) (ptw-mut-walk m2 0 end bias)))\n"
+    "    (fx+ (fx+ (i32-vec-ref m3 0) (i32-vec-ref m3 1))\n"
+    "         (fx+ (i32-vec-ref m3 2) (fx+ (i32-vec-ref m3 3) (i32-vec-ref m3 4))))))\n"))
+
+;; Corpus part 2: shift-factoring (or/and/xor/add/sub + l.loadx scale4), narrow sar3-add edges, and multi-LUT BCE.
+(def- src-part2 () -> str
+  (cat
+    "(def shl-scale4-loop ((s str) (tbl str) (i i64) (lim i64) (acc i64)) -> i64\n"
+    "  (if (fx> (fx+ i 4) lim) acc\n"
+    "    (let* ((w (bytes-u32-at s i))\n"
+    "           (k0 (fxand (fxshl w 2) 252))\n"
+    "           (k1 (fxand (fxshr w 6) 252))\n"
+    "           (k2 (fxand (fxshr w 14) 252))\n"
+    "           (k3 (fxand (fxshr w 22) 252))\n"
+    "           (tbl2 \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\")\n"
+    "           (d0 (bytes-u32-at tbl2 k0))\n"
+    "           (d1 (bytes-u32-at tbl2 k1))\n"
+    "           (d2 (bytes-u32-at tbl2 k2))\n"
+    "           (d3 (bytes-u32-at tbl2 k3))\n"
+    "           (comb (fxor (fxor d0 d1) (fxor d2 d3)))\n"
+    "           (adj (fxand (fx- (fx+ comb 16) 7) 1073741823)))\n"
+    "      (shl-scale4-loop s tbl (fx+ i 4) lim (fx+ acc adj)))))\n"
+    "(def shl-edge-arith ((v i32-vec) (i i64)) -> i64\n"
+    "  (let* ((a (i32-vec-ref v i))\n"
+    "         (b (i32-vec-ref v (fx+ i 1)))\n"
+    "         (s1 (fx- a 32768))\n"
+    "         (s2 (fxand s1 268435455))\n"
+    "         (s3 (fxxor (fxand a 65535) (fxor b 4096)))\n"
+    "         (z0 (if (fx= (fxand a 15) 0) 1 0)))\n"
+    "    (fx+ (fx+ s2 s3) z0)))\n"
+    "(def multi-lut-loop ((s str) (t1 str) (t2 str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((c (byte s i))\n"
+    "           (a0 (byte t1 (fxand c 15)))\n"
+    "           (a1 (byte t1 (fx+ (fxand c 15) 16)))\n"
+    "           (b0 (byte t2 (fx+ (fxand c 15) 80)))\n"
+    "           (b1 (byte t2 (fx+ (fxand c 15) 96))))\n"
+    "      (multi-lut-loop s t1 t2 (fx+ i 1) n (fx+ acc (fx+ (fx+ a0 a1) (fx+ b0 b1)))))))\n"
+    "(def- mk-str-fill ((k i64) (n i64) (seed i64) (sb !strbuf)) -> !strbuf\n"
+    "  (if (fx>= k n) sb (mk-str-fill (fx+ k 1) n seed (strbuf-push-byte! sb (fxand (fx+ seed (fx* k 17)) 255)))))\n"
+    "(def- mk-str ((n i64) (seed i64)) -> str\n"
+    "  (strbuf-to-str (mk-str-fill 0 n seed (strbuf-new n))))\n"
+    "(def- ipa-mv-shared-f64 ((a f64) (b f64) (n i64)) -> (values f64 any)\n"
+    "  (if (fx> n 0) (ipa-mv-shared-f64 (f64+ a 0.25) b (fx- n 1))\n"
+    "    (let ((x (f64+ a b)))\n"
+    "      (values x (list x)))))\n"
+    "(def- ipa-cons-shared-f64 ((a f64) (b f64) (n i64)) -> any\n"
+    "  (if (fx> n 0) (ipa-cons-shared-f64 (f64+ a 0.25) b (fx- n 1))\n"
+    "    (let ((x (f64* a b)))\n"
+    "      (cons x x))))\n"
+    "(def- ipa-mv-fresh-f64 ((a f64) (b f64) (n i64)) -> (values f64 f64)\n"
+    "  (if (fx> n 0) (ipa-mv-fresh-f64 (f64+ a 0.25) b (fx- n 1))\n"
+    "    (values (f64+ a b) (f64- a b))))\n"
+    "(def- ipa-cons-const-f64 ((n i64)) -> any\n"
+    "  (if (fx> n 0) (ipa-cons-const-f64 (fx- n 1)) (let ((x 2.5)) (cons x x))))\n"
+    "(def- ipa-cons-const-pair ((n i64)) -> any\n"
+    "  (if (fx> n 0) (ipa-cons-const-pair (fx- n 1)) (cons 2.5 2.5)))\n"
+    "(def- ipa-cons-const-mix ((n i64)) -> any\n"
+    "  (if (fx> n 0) (ipa-cons-const-mix (fx- n 1)) (cons 2.5 3.5)))\n"
+    "(def- ipa-id-any ((x any)) -> any x)\n"
+    "(def- ipa-mv-rtbf64 ((x any) (n i64)) -> (values f64 any)\n"
+    "  (if (fx> n 0) (ipa-mv-rtbf64 x (fx- n 1)) (values (f64 x) (list x))))\n"
+    "(def- check-ipa-eq ((a f64) (b f64)) -> i64\n"
+    "  (bind (p l) (ipa-mv-shared-f64 a b 2)\n"
+    "    (let* ((pr (ipa-cons-shared-f64 a b 2))\n"
+    "           (pc (ipa-cons-const-f64 2))\n"
+    "           (fx0 (f64+ a b))\n"
+    "           (e1 (if (eq p (car l)) 1 0))\n"
+    "           (e2 (if (eq (car pr) (cdr pr)) 2 0))\n"
+    "           (e3 (if (eq (car pc) (cdr pc)) 8 0)))\n"
+    "      (bind (r1 rl) (ipa-mv-rtbf64 (ipa-id-any fx0) 2)\n"
+    "        (let ((e6 (if (and (eq r1 (car rl)) (eq r1 fx0)) 64 0)))\n"
+    "          (bind (s d) (ipa-mv-fresh-f64 a b 2)\n"
+    "            (fx+ (fx+ (fx+ (fx+ e1 e2) e3) e6)\n"
+    "                 (if (f64= (f64+ s d) (f64* (f64+ a 0.5) 2.0)) 4 0))))))))\n"
+    "(def- check-ipa-const-eq () -> i64\n"
+    "  (let* ((pc2 (ipa-cons-const-pair 2))\n"
+    "         (pm (ipa-cons-const-mix 2))\n"
+    "         (e4 (if (and (eq (car pc2) (cdr pc2)) (eq (car pc2) 2.5)) 16 0))\n"
+    "         (e5 (if (eq (car pm) 2.5) 32 0)))\n"
+    "    (fx+ e4 e5)))\n"
+    "(def- try-ok (f) -> str !try\n"
+    "  (let ((r (xa-try f)))\n"
+    "    (if (eq (vec-ref r 0) 'ok) (cat \"OK:\" (str (vec-ref r 1))) \"ERR\")))\n"))
+
+;; Corpus part 2b: raw-i64 unboxing soundness regressions (multi-edge switch joins, dual i64-vec-set, fixnump cmp/set, u64 mix).
+(def- src-part2b () -> str
+  (cat
+    "(def r2u64-sw-i32 ((a i32-vec) (b i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let* ((x (i32-vec-ref a i))\n"
+    "           (y (i32-vec-ref b i))\n"
+    "           (v (case (fxand i 7) ((0 1) x) ((2 3) y) ((4 5) (fx+ x 0)) (else 100))))\n"
+    "      (r2u64-sw-i32 a b (i32-vec-set dst i (if (fx< v 0) 0 v)) (fx+ i 1) n))))\n"
+    "(def r2u64-sw-live ((a i32-vec) (b i32-vec) (u u8-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let* ((x (i32-vec-ref a i))\n"
+    "           (y (i32-vec-ref b i))\n"
+    "           (z (u8-vec-ref u i))\n"
+    "           (v (case (fxand i 7) ((0 1) x) ((2 3) y) ((4 5) z) (else (if (fx< x y) x y)))))\n"
+    "      (r2u64-sw-live a b u (i32-vec-set dst i (if (fx< v 0) (fx- 0 (fxand v 1023)) v)) (fx+ i 1) n))))\n"
+    "(def r2u64-sw-i64 ((a i64-vec) (b i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let* ((x (i64-vec-ref a i))\n"
+    "           (y (i64-vec-ref b i))\n"
+    "           (x1 (if (fx< x 0) x x))\n"
+    "           (y1 (if (fx< y 0) y y))\n"
+    "           (v (case (fxand i 7) ((0 1) x1) ((2 3) y1) ((4 5) 42) (else -7))))\n"
+    "      (r2u64-sw-i64 a b (i64-vec-set dst i (if (fx< v 0) 0 v)) (fx+ i 1) n))))\n"
+    "(def r2u64-dbl-set ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) dst\n"
+    "    (let* ((x (i64-vec-ref src i))\n"
+    "           (off (if (< x 0) 0 1))\n"
+    "           ((d1 !i64-vec) (i64-vec-set dst i x))\n"
+    "           ((d2 !i64-vec) (i64-vec-set d1 (fx+ i (fx+ n off)) x)))\n"
+    "      (r2u64-dbl-set src d2 (fx+ i 1) n))))\n"
+    "(def r2u64-fxp-mix ((src i64-vec) (dst !i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) (fx+ acc (fxand (i64-vec-ref dst 1) 1023))\n"
+    "    (let* ((x (i64-vec-ref src i))\n"
+    "           (u (u64 (i64-vec-ref src i)))\n"
+    "           (c (if (fixnump x) (if (fx< x 0) 1 2) (if (< x 9223372036854775807) 3 4)))\n"
+    "           ((d1 !i64-vec) (if (fixnump x) (i64-vec-set dst i x) (i64-vec-set dst (fx+ i 1) x))))\n"
+    "      (r2u64-fxp-mix src d1 (fx+ i 1) n (fx+ (fx* (fxand acc 65535) 5) (fx+ c (if (u64= u (u64 0)) 0 1)))))))\n"
+    "(def- check-r2u64-unbox () -> str\n"
+    "  (let* ((a32 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 16 10) 0 -5) 1 20) 2 30))\n"
+    "         (b32 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 16 40) 0 50) 1 -60) 2 70))\n"
+    "         (u8v (u8-vec-set (u8-vec-set (u8-vec-make 16 88) 4 123) 5 201))\n"
+    "         (r1 (r2u64-sw-i32 a32 b32 (i32-vec-make 16 0) 0 16))\n"
+    "         (r2 (r2u64-sw-live a32 b32 u8v (i32-vec-make 16 0) 0 16))\n"
+    "         (a64 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 16 11) 0 -5) 1 22) 2 33))\n"
+    "         (b64 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 16 44) 0 55) 1 -66) 2 77))\n"
+    "         (r3 (r2u64-sw-i64 a64 b64 (i64-vec-make 16 0) 0 16))\n"
+    "         (esrc (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 16 42) 0 1152921504606846976) 1 -98765) 2 9223372036854775807) 3 -9223372036854775808))\n"
+    "         (r4 (r2u64-dbl-set esrc (i64-vec-make 40 99) 0 16))\n"
+    "         (r5 (r2u64-fxp-mix esrc (i64-vec-make 20 7) 0 16 0)))\n"
+    "    (cat (str (i32-vec-ref r1 2)) \",\" (str (i32-vec-ref r1 3)) \",\" (str (i32-vec-ref r2 2)) \",\" (str (i32-vec-ref r2 4))\n"
+    "         \",\" (str (i64-vec-ref r3 0)) \",\" (str (i64-vec-ref r3 1)) \",\" (str (i64-vec-ref r3 2))\n"
+    "         \",\" (str (i64-vec-ref r4 0)) \",\" (str (i64-vec-ref r4 17)) \",\" (str (i64-vec-ref r4 19)) \",\" (str r5))))\n"))
+
+;; Corpus part 3: pure deterministic driver for x86-64/AArch64/Wasm32/air-eval/eval.
+(def- src-core () -> str
+  (cat
+    "(def run-air () -> str\n"
+    "  (let* ((s16 (mk-str 32 7))\n"
+    "         (t1024 (mk-str 1024 3))\n"
+    "         (t32 (mk-str 32 11))\n"
+    "         (t128 (mk-str 128 29))\n"
+    "         (rlut (fx+ (lut-scan-loop s16 0 32 0) (lut-scan-loop s16 0 0 99)))\n"
+    "         (fv (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 -0.0) 1 -3.5) 2 2.25) 3 -7.75))\n"
+    "         (rfab (int (f64* (fabs-max-loop fv 0 4 0.0) 100.0)))\n"
+    "         (rptw (fx+ (run-ptw-walk 16 4 32768) (run-ptw-walk 16 0 32768)))\n"
+    "         (rshl (shl-scale4-loop s16 t1024 0 32 0))\n"
+    "         (iv (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 -1) 1 -2147483648) 2 2147483647))\n"
+    "         (redge (fx+ (shl-edge-arith iv 0) (shl-edge-arith iv 1)))\n"
+    "         (rml (fx+ (multi-lut-loop s16 t32 t128 0 32 0) (multi-lut-loop s16 \"x\" \"y\" 0 0 17)))\n"
+    "         (ru64 (check-r2u64-unbox))\n"
+    "         (req (check-ipa-eq 1.25 2.5)))\n"
+    "    (cat (str rlut) \"|\" (str rfab) \"|\" (str rptw) \"|\" (str rshl) \"|\" (str redge) \"|\" (str rml) \"|\" ru64 \"|\" (str req))))\n"))
+
+;; Full source including pinned trap checks (0-trip no-trap vs OOB trap parity).
+(def- full-src () -> str
+  (cat
+    (src-part1) (src-part2) (src-part2b) (src-core)
+    "(def run-all () -> i64 (!io !try)\n"
+    "  (let* ((base (run-air))\n"
+    "         (ceq (check-ipa-const-eq))\n"
+    "         (t1 (try-ok (lambda () (lut-scan-loop \"ab\" 0 5 0))))\n"
+    "         (t2 (try-ok (lambda () (run-ptw-walk 16 20 32768))))\n"
+    "         (t3 (try-ok (lambda () (multi-lut-loop \"abcd\" (mk-str 32 1) (mk-str 85 2) 0 4 0))))\n"
+    "         (t4 (try-ok (lambda () (multi-lut-loop \"abcd\" (mk-str 10 1) (mk-str 128 2) 0 4 0)))))\n"
+    "    (print (cat base \"|\" t1 \"|\" t2 \"|\" t3 \"|\" t4 \"|CEQ:\" (str ceq)))\n"
+    "    0))\n"
+    "(run-all)\n"))
+
+;; Pure source for Wasm32, alien-eval, and alien-air-eval.
+(def- pure-src () -> str
+  (cat (src-part1) (src-part2) (src-part2b) (src-core) "(def run-w () -> i64 !io (print (run-air)) 0)\n(run-w)\n"))
+
+;; True when `(h.const (data ` occurs in `fn-txt` strictly inside a preheader/dispatch block (never in a loop block).
+(def- lut-hoisted-to-preheader-p ((fn-txt str)) -> bool
+  (let ((cpos (string-find fn-txt "(h.const (data " 0)))
+    (if (fx< cpos 0)
+      nil
+      (let* ((pfx (sub fn-txt 0 cpos))
+             (bpos (s/last-index-of pfx "(block "))
+             (nl (if (fx< bpos 0) -1 (string-find fn-txt "\n" bpos)))
+             (hdr (if (or (fx< bpos 0) (fx< nl 0)) "" (sub fn-txt bpos nl))))
+        (and (fx< (string-find fn-txt "(h.const (data " (fx+ cpos 15)) 0)
+             (or (s/contains hdr "entry ") (s/contains hdr "lb_")
+                 (s/contains hdr "licm_pre") (s/contains hdr "_lvd")))))))
+
+;; Checks x86-64 parity (-O1, -O2 --verify-ir, -O2 GC64K), AIR-L opt firing, and standalone ir-verify.
+(def- check-x64 ((alien str) (comp str) (irv str) (dir str) (full-p str) (pure-p str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (let* ((b1 (join-path dir "o1"))
+         (b2 (join-path dir "o2"))
+         (al (join-path dir "pure.airl"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" full-p "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" full-p "--bin" b2) ""))
+         (cl (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" pure-p "--out" al) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
+         (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (out1 (cdr r1))
+         (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1)) "x86-64 -O1 build+run" out1)
+                  (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir parity"
+                      (cat "o1=" (cat out1 (cat " o2=" (cdr r2)))))))
+         (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1)) "x86-64 -O2 GC64K parity" (cdr rg))
+                          (ck (s/ends-with out1 "|79|ERR|ERR|ERR|ERR|CEQ:48") "x86-64 pinned ipa-eq=79+ceq=48 & OOB trap parity" out1))))
+         (airl (if (fx= (at cl 0) 0) (read-file al) ""))
+         (fn-lut (air-fn-slice airl "lut-scan-loop"))
+         (fn-shl (air-fn-slice airl "shl-scale4-loop"))
+         (fn-mlt (air-fn-slice airl "multi-lut-loop"))
+         (fn-ptw (air-fn-slice airl "ptw-mut-walk__pwf"))
+         (f2 (fx+ (fx+ (ck (lut-hoisted-to-preheader-p fn-lut) "AIR-L: LICM hoisted static string LUT to preheader" fn-lut)
+                       (ck (and (s/contains fn-shl "_sf_") (s/contains fn-shl "(i 4) (i 14)"))
+                           "AIR-L: shift-factor + l.loadx native scale=4 fired" fn-shl))
+                  (fx+ (ck (s/contains fn-mlt "_lut") "AIR-L: multi-LUT combined preheader loop-BCE fired" fn-mlt)
+                       (ck (and (s/contains fn-ptw " (i 1))")
+                                (s/contains fn-ptw " (i 2))"))
+                           "AIR-L: extended sar3-add fired in ptw-mut-walk__pwf" fn-ptw))))
+         (iv1 (if (and (fx= (at cl 0) 0) (sh/exec-p irv)) (sh/exec-cmd (list irv "--air-file" al) "") (vec -1 "" "missing")))
+         (ivx (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--file" full-p) "") (vec -1 "" "missing")))
+         (iva (if (sh/exec-p irv) (sh/exec-cmd (list irv "--compiler" comp "--target" "aarch64-linux" "--file" full-p) "") (vec -1 "" "missing")))
+         (f3 (fx+ (fx+ f1 f2)
+                  (if (sh/exec-p irv)
+                    (fx+ (ck (fx= (at iv1 0) 0) "alien-ir-verify --air-file on -O2 AIR-L" (cat (at iv1 1) (at iv1 2)))
+                         (fx+ (ck (fx= (at ivx 0) 0) "alien-ir-verify --file (x86-64)" (cat (at ivx 1) (at ivx 2)))
+                              (ck (fx= (at iva 0) 0) "alien-ir-verify --file (aarch64)" (cat (at iva 1) (at iva 2)))))
+                    (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)))))
+    (cons f3 out1)))
+
+;; Runs AArch64 (-O1/-O2/GC64K via qemu-aarch64), Wasm32 (-O1/-O2 via node), and alien-eval checks.
+(def- check-other ((alien str) (comp str) (ev str) (dir str) (full-p str) (pure-p str) (exp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a1 (join-path dir "a64_o1"))
+         (a2 (join-path dir "a64_o2"))
+         (w1 (join-path dir "w32_o1.wasm"))
+         (w2 (join-path dir "w32_o2.wasm"))
+         (pure-exp (let ((ep (string-find exp "|ERR" 0))) (if (fx>= ep 0) (sub exp 0 ep) exp)))
+         (qemu (let ((q0 (sh/which "qemu-aarch64")))
+                 (if (and (stringp q0) (fx> (len q0) 0))
+                   q0
+                   (let ((q1 (safe-home-exe (list "bin/qemu-aarch64")))) (if (null q1) "" q1)))))
+         (node (sh/which "node"))
+         (fa (if (and (stringp qemu) (fx> (len qemu) 0))
+               (let* ((ca1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O1" "--file" full-p "--bin" a1) ""))
+                      (ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--verify-ir" "--file" full-p "--bin" a2) ""))
+                      (ra1 (if (fx= (at ca1 0) 0) (run-bin (list qemu a1)) (cons nil (cat (at ca1 1) (at ca1 2)))))
+                      (ra2 (if (fx= (at ca2 0) 0) (run-bin (list qemu a2)) (cons nil (cat (at ca2 1) (at ca2 2)))))
+                      (rag (if (fx= (at ca2 0) 0) (run-bin (list qemu a2 "--gc-size" "65536")) (cons nil (cat (at ca2 1) (at ca2 2))))))
+                 (fx+ (fx+ (ck (and (car ra1) (equal (cdr ra1) exp)) "AArch64 -O1 parity" (cdr ra1))
+                           (ck (and (car ra2) (equal (cdr ra2) exp)) "AArch64 -O2 --verify-ir parity" (cdr ra2)))
+                      (ck (and (car rag) (equal (cdr rag) exp)) "AArch64 -O2 GC64K parity" (cdr rag))))
+               (progn (print "[SKIP] AArch64 parity: qemu-aarch64 not found") 0)))
+         (fw (if (and (stringp node) (fx> (len node) 0))
+               (let* ((cw1 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O1" "--file" pure-p "--out-obj" w1) ""))
+                      (cw2 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--file" pure-p "--out-obj" w2) ""))
+                      (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                               "const wasi=new WASI({version:'preview1',args:['t']});"
+                               "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                               ".then(({instance})=>wasi.start(instance));"))
+                      (rw1 (if (fx= (at cw1 0) 0) (run-bin (list node "-e" js w1)) (cons nil (cat (at cw1 1) (at cw1 2)))))
+                      (rw2 (if (fx= (at cw2 0) 0) (run-bin (list node "-e" js w2)) (cons nil (cat (at cw2 1) (at cw2 2))))))
+                 (fx+ (ck (and (car rw1) (equal (cdr rw1) pure-exp)) "Wasm32 -O1 parity" (cdr rw1))
+                      (ck (and (car rw2) (equal (cdr rw2) pure-exp)) "Wasm32 -O2 parity" (cdr rw2))))
+               (progn (print "[SKIP] Wasm32 parity: node not found") 0)))
+         (fe (if (sh/exec-p ev)
+               (let ((re (sh/exec-cmd (list ev "--eval-file" pure-p) "")))
+                 (ck (and (fx= (at re 0) 0) (s/contains (at re 1) pure-exp)) "alien-eval parity" (cat (at re 1) (at re 2))))
+               (progn (print (cat "[SKIP] alien-eval parity: " (cat ev " not found"))) 0))))
+    (fx+ fa (fx+ fw fe))))
+
+;; Recursive leaf cases: chains, cycles, repeated args, collisions, xa-try, loops, tail calls.
+(def- rec-leaf-base-src () -> str
+  (cat
+    "(def- rec-swap ((a any) (b any)) -> any\n"
+    "  (cond ((null a) b) ((null b) a)\n"
+    "        (t (list (car b) (rec-swap (cadr b) a)))))\n"
+    "(def- rec-chain ((n any) (a any) (b any)) -> any\n"
+    "  (cond ((null n) b) ((null a) b)\n"
+    "        (t (list a (rec-chain (cdr n) b n)))))\n"
+    "(def- rec-rotate ((n any) (a any) (b any) (c any) (d any) (e any)) -> any\n"
+    "  (cond ((null n) a) ((null a) e)\n"
+    "        (t (list a (rec-rotate (cdr n) b c d e a)))))\n"
+    "(def- rec-rot3 ((n any) (a any) (b any) (c any)) -> any\n"
+    "  (cond ((null n) a) ((null a) c)\n"
+    "        (t (list a (rec-rot3 (cdr n) b c a)))))\n"
+    "(def- rec-rot4 ((n any) (a any) (b any) (c any) (d any)) -> any\n"
+    "  (cond ((null n) a) ((null a) d)\n"
+    "        (t (list a (rec-rot4 (cdr n) b c d a)))))\n"
+    "(def- rec-repeat ((n any) (a any) (b any)) -> any\n"
+    "  (cond ((null n) b) ((null a) a)\n"
+    "        (t (list a (rec-repeat (cdr n) a a)))))\n"
+    "(def- rec-branches ((n any) (a any) (b any)) -> any\n"
+    "  (cond ((null n) b)\n"
+    "        ((null (car n)) (list 'swap (rec-branches (cdr n) b a)))\n"
+    "        (t (cons 'keep (rec-branches (cdr n) a b)))))\n"
+    "(def- rec-live ((n any) (a any) (b any) (c any)) -> any\n"
+    "  (cond ((null n) b) ((null a) c)\n"
+    "        (t (let* ((p (cons a b)) (x (if (null (cdr n)) a c))\n"
+    "                   (r (rec-live (cdr n) b x p)))\n"
+    "             (list p r)))))\n"
+    "(def- rec-col ((n any) (sum_rl0_ any) (diff_rl0_ any)) -> any\n"
+    "  (cond ((null n) sum_rl0_) ((null sum_rl0_) diff_rl0_)\n"
+    "        (t (list sum_rl0_ (rec-col (cdr n) diff_rl0_ sum_rl0_)))))\n"
+    "(def- rec-try-in ((n any) (a any) (b any)) -> any !try\n"
+    "  (if (null n) a (list a (xa-try (lambda () (rec-try-in (cdr n) b a))))))\n"
+    "(def- rec-loop ((k i64) acc) -> any\n"
+    "  (if (fx<= k 0) acc\n"
+    "      (rec-loop (fx- k 1) (cons (rec-swap (list 5 nil) (list 3 nil)) acc))))\n"
+    "(def- rec-tail ((n i64) (a any) (b any)) -> any\n"
+    "  (if (fx= n 0) b (rec-tail (fx- n 1) b a)))\n"
+    "(def- rec-guard-cmp ((n i64) (a i64) (b i64)) -> i64\n"
+    "  (if (fx< a b)\n"
+    "    (if (fx= n 0) a (fx+ a (rec-guard-cmp (fx- n 1) b a)))\n"
+    "    (error \"bounds\")))\n"
+    "(def- rec-guard-ge ((n i64) (a i64) (b i64)) -> i64\n"
+    "  (if (fx>= a b) (error \"bounds\")\n"
+    "    (if (fx= n 0) a (fx+ a (rec-guard-ge (fx- n 1) b a)))))\n"))
+
+;; Sibling recursive clone passes: r2tc, r4ml (values + IPA cons split), r4d2, and rl2.
+(def- rec-leaf-sib-src () -> str
+  (cat
+    "(def- rec-tc-g ((x any) (y any)) -> any !io\n"
+    "  (if (null x) (print \"z\") nil)\n"
+    "  (list x 'g (list y)))\n"
+    "(def- rec-tc-f ((k any) (a any) (b any)) -> any !io\n"
+    "  (if (null k) (rec-tc-g a b)\n"
+    "      (list (car k) (rec-tc-f (cdr k) b a))))\n"
+    "(def- rec-tc-g3 ((x any) (y any) (z any)) -> any !io\n"
+    "  (if (null x) (print \"z\") nil)\n"
+    "  (list x 'g (list y z)))\n"
+    "(def- rec-tc-rot ((k any) (a any) (b any) (c any)) -> any !io\n"
+    "  (if (null k) (rec-tc-g3 a b c)\n"
+    "      (list (car k) (rec-tc-rot (cdr k) b c a))))\n"
+    "(def- rec-mv-swap ((k any) (a any) (b any)) -> (values any any)\n"
+    "  (if (null k) (values (cons a b) a)\n"
+    "      (mv-let (x y) (rec-mv-swap (cdr k) b a)\n"
+    "        (values (cons (car k) x) y))))\n"
+    "(def- rec-mv-rot4 ((k any) (a any) (b any) (c any) (d any)) -> (values any any)\n"
+    "  (if (null k) (values (list a b c d) a)\n"
+    "      (mv-let (x y) (rec-mv-rot4 (cdr k) b c d a)\n"
+    "        (values (cons (car k) x) y))))\n"
+    "(def- rec-cons-swap ((k any) (a any) (b any)) -> any\n"
+    "  (if (null k) (cons a b)\n"
+    "      (let ((p (rec-cons-swap (cdr k) b a)))\n"
+    "        (cons (cons (car k) (car p)) (cdr p)))))\n"
+    "(def- rec-d2-swap ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64))\n"
+    "  -> (values i64 i64)\n"
+    "  (if (fx= n 0) (values (fx- a b) a)\n"
+    "      (mv-let (x y) (rec-d2-swap (fx- n 1) a b c d e f)\n"
+    "        (rec-d2-swap (fx- n 1) b a (fx+ x e) (fx+ y f) e f))))\n"
+    "(def- rec-rl2-vec ((v i64-vec) (i i64) (j i64) (n i64)) -> i64\n"
+    "  (let ((x (i64-vec-ref v i)))\n"
+    "    (if (fx= n 0) (fx- x j)\n"
+    "        (fx+ (fx* n 1000) (rec-rl2-vec v j i (fx- n 1))))))\n"
+    "(def- rec-rl2-term ((v i64-vec) (i i64) (a i64) (b i64) (n i64)) -> i64\n"
+    "  (let ((x (i64-vec-ref v i)))\n"
+    "    (if (fx= n 0) a\n"
+    "        (fx+ x (fx+ (fx* n 100) (rec-rl2-term v i b a (fx- n 1)))))))\n"
+    "(def- rec-rl2-2v ((u i64-vec) (v i64-vec) (i i64) (n i64)) -> i64\n"
+    "  (let ((x (i64-vec-ref u i)))\n"
+    "    (if (fx= n 0) x\n"
+    "        (fx+ (fx* n 100) (rec-rl2-2v v u i (fx- n 1))))))\n"))
+
+;; Combine all recursive parallel-binding regression cases and print one oracle line.
+(def- rec-leaf-src () -> str
+  (cat
+    (rec-leaf-base-src)
+    (rec-leaf-sib-src)
+    "(def xa-cli-main () -> i64 (!io !try)\n"
+    "  (let* ((v (i64-vec-from-list '(10 20 30 40)))\n"
+    "         (u2 (i64-vec-from-list '(10 20)))\n"
+    "         (v2 (i64-vec-from-list '(100 200 300 400)))\n"
+    "         (cp (rec-cons-swap (list 1) 'a 'b))\n"
+    "         (mvs (mv-let (x y) (rec-mv-swap (list 1) 10 20) (list x y)))\n"
+    "         (mvr (mv-let (x y) (rec-mv-rot4 (list 1) 1 2 3 4) (list x y)))\n"
+    "         (d2r (mv-let (x y) (rec-d2-swap 3 10 3 1 2 5 7) (list x y))))\n"
+    "    (print (str (list\n"
+    "      (rec-swap (list 5 nil) (list 3 nil))\n"
+    "      (rec-chain (list 1) 2 11) (rec-chain (list 1 2) 2 11)\n"
+    "      (rec-rotate (list 1) 7 11 13 17 19) (rec-rot3 (list 1 2) 10 20 30)\n"
+    "      (rec-rot4 (list 1) 1 2 3 4) (rec-repeat (list 1 2) 5 9)\n"
+    "      (rec-branches (list nil) 7 3) (rec-branches (list 1 nil) 7 3)\n"
+    "      (rec-live (list 1 2) 7 11 13) (rec-col (list 1) 9 4)\n"
+    "      (rec-try-in (list 1) 10 20)\n"
+    "      (xa-try (lambda () (rec-swap (list 5 nil) (list 3 nil))))\n"
+    "      (rec-loop 3 nil) (rec-tail 7 5 11)\n"
+    "      (rec-tc-f (list 1) 10 20) (rec-tc-rot (list 1 2) 10 20 30)\n"
+    "      mvs mvr (list (car cp) (cdr cp)) d2r\n"
+    "      (list (rec-rl2-vec v 0 2 0) (rec-rl2-vec v 0 2 1)\n"
+    "            (rec-rl2-vec v 0 2 2) (rec-rl2-vec v 0 2 3))\n"
+    "      (list (rec-rl2-term v 0 7 99 0) (rec-rl2-term v 0 7 99 1)\n"
+    "            (rec-rl2-term v 0 7 99 2) (rec-rl2-term v 0 7 99 3))\n"
+    "      (list (rec-rl2-2v u2 v2 1 0) (rec-rl2-2v u2 v2 1 1)\n"
+    "            (rec-rl2-2v u2 v2 1 2) (rec-rl2-2v u2 v2 1 3))\n"
+    "      (list (rec-guard-cmp 0 1 3) (xa-try (lambda () (rec-guard-cmp 1 1 3))))\n"
+    "      (list (rec-guard-ge 0 1 3) (xa-try (lambda () (rec-guard-ge 1 1 3))))))))\n"
+    "  0)\n"))
+
+;; Compare each optimization level to the same literal oracle, not just to the other level.
+(def- check-rec-leaf-mode (cmd runner (out str) (label str) (gc-p bool)) -> i64 (!io !exec)
+  (let* ((built (run-bin cmd)) (run (append runner (list out)))
+         (r (if (car built) (run-bin run) built))
+         (expected (cat "((3 (5 nil)) (2 (1)) (2 (11 (2))) (7 11) (10 (20 30)) "
+                        "(1 2) (5 (5 5)) (swap 7) (keep swap 7) "
+                        "((7 . 11) ((11 . 13) 11)) (9 4) (10 #(ok 20)) "
+                        "#(ok (3 (5 nil))) ((3 (5 nil)) (3 (5 nil)) (3 (5 nil))) 5 "
+                        "(1 (20 g (10))) (1 (2 (30 g (10 20)))) "
+                        "((1 20 . 10) 20) ((1 2 3 4 1) 2) ((1 . b) a) (-7 3) "
+                        "(8 1030 3008 6030) (7 209 327 729) (20 300 320 800) "
+                        "(1 #(err \"bounds\")) (1 #(err \"bounds\")))"))
+         (bad (ck (and (car r) (equal (cdr r) expected)) label (cdr r))))
+    (if (and (car r) gc-p)
+      (let ((rg (run-bin (append run (list "--gc-size" "65536")))))
+        (fx+ bad (ck (and (car rg) (equal (cdr rg) expected)) (cat label " GC64K") (cdr rg))))
+      bad)))
+
+;; Exercise both profiles on the selected target, failing on any compile or execution error.
+(def- check-rec-leaf-target (cmd (dir str) (target str) runner (tag str)) -> i64 (!io !exec)
+  (let* ((wasm (equal target "wasm32-wasi"))
+         (bin (join-path dir (cat target "-" tag (if wasm ".wasm" ".elf"))))
+         (flags (if wasm (list "--wasm-no-eh" "--out-obj" bin)
+                    (list "--verify-ir" "--out-elf" bin)))
+         (common (append cmd (list "--target" target))))
+    (fx+ (check-rec-leaf-mode (append common (cons "-O1" flags)) runner bin
+                              (cat target " " tag " recursive leaf -O1") nil)
+         (check-rec-leaf-mode (append common (cons "-O2" flags)) runner bin
+                              (cat target " " tag " recursive leaf -O2") (not wasm)))))
+
+;; Positive AIR pins catch deleting any sibling pass or rejecting overlapping actuals.
+(def- check-rec-leaf-air (cmd (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((path (join-path dir "rec-leaf.airl"))
+         (r (run-bin (append cmd (list "-O2" "--emit-air-l" "--out" path))))
+         (air (if (car r) (read-file path) ""))
+         (swap (air-fn-slice air "rec-swap")) (sites (air-fn-slice air "rec-branches"))
+         (dup (air-fn-slice air "rec-repeat")) (tail (air-fn-slice air "rec-tail"))
+         (live (air-fn-slice air "rec-live")) (tc (air-fn-slice air "rec-tc-f"))
+         (mv (air-fn-slice air "rec-mv-swap")) (ipa (air-fn-slice air "__ipa_ret_0"))
+         (rl2a (air-fn-slice air "rec-rl2-vec"))
+         (rl2b (air-fn-slice air "rec-rl2-term"))
+         (rl2c (air-fn-slice air "rec-rl2-2v"))
+         (gcmp (air-fn-slice air "rec-guard-cmp"))
+         (gge (air-fn-slice air "rec-guard-ge")))
+    (ck (and (s/contains swap "(block rl_slow_0 ") (s/contains live "(block rl_slow_0 ")
+             (s/contains sites "(block rl_slow_0 ") (s/contains sites "(block rl_slow_1 ")
+             (s/contains dup "(block rl_slow_0 ") (fx> (len tail) 0)
+             (not (s/contains tail "rl_slow_"))
+             (s/contains tc "(block tc_cont_0 ") (s/contains mv "(block r4ml_ct_0 ")
+             (s/contains ipa "(block r4ml_ct_0 ")
+             (s/contains air "_rmv__r4d2") (s/contains air "_rmv__r4d3")
+             (s/contains rl2a "(block rl2_sl_0 ") (s/contains rl2b "(block rl2_sl_0 ")
+             (s/contains rl2c "(block rl2_sl_0 ")
+             (s/contains gcmp "(block rl_fast_0 ") (s/contains gcmp "(block rl_ftrap_0 ")
+             (s/contains gge "(block rl_fast_0 ") (s/contains gge "(block rl_ftrap_0 "))
+        "AIR-L: r2rl, r2tc, r4ml, r4d2, and rl2 fast paths all fire"
+        (cdr r))))
+
+;; Locate an optional host binary on PATH or under a vetted `$HOME/bin`, or "".
+(def- find-host-bin ((name str)) -> str (!io !fs-ro !exec)
+  (let ((p0 (sh/which name)))
+    (if (and (stringp p0) (fx> (len p0) 0))
+      p0
+      (let ((p1 (safe-home-exe (list (cat "bin/" name))))) (if (null p1) "" p1)))))
+
+;; Run the recursive leaf differential on every available backend.
+(def- check-rec-leaf (alien comp dir) -> i64 (!io !fs !exec)
+  (let* ((path (join-path dir "rec-leaf.aln"))
+         (cmd (list alien "--compiler" comp "--file" path))
+         (qemu (find-host-bin "qemu-aarch64"))
+         (node (find-host-bin "node")) (bun (find-host-bin "bun"))
+         (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "const w=new WASI({version:'preview1',args:['t'],returnOnExit:true});"
+                  "const b=fs.readFileSync(process.argv[1]);"
+                  "WebAssembly.instantiate(b,{wasi_snapshot_preview1:w.wasiImport})"
+                  ".then(({instance})=>{process.exitCode=w.start(instance);});")))
+    (write-file path (rec-leaf-src))
+    (fx+ (fx+ (check-rec-leaf-air cmd dir)
+              (check-rec-leaf-target cmd dir "x86_64-linux" nil "native"))
+         (fx+ (if (sh/exec-p qemu)
+                (check-rec-leaf-target cmd dir "aarch64-linux" (list qemu) "qemu")
+                (progn (print "[SKIP] AArch64 recursive leaf: qemu-aarch64 not found") 0))
+              (fx+ (if (sh/exec-p node)
+                     (check-rec-leaf-target cmd dir "wasm32-wasi" (list node "-e" js) "node")
+                     (progn (print "[SKIP] Wasm32 recursive leaf: node not found") 0))
+                   (if (sh/exec-p bun)
+                     (check-rec-leaf-target cmd dir "wasm32-wasi" (list bun "-e" js) "bun")
+                     (progn (print "[SKIP] Wasm32 recursive leaf: bun not found") 0)))))))
+
+;; Corpus for `-O2`-only `rt_b_error_str`/`rt_fatal_str` NHR/NOGC admission (call-free accumulator loop + exact
+;; error backtrace) and `"ptw-wrap"` BMI2-clone suppression (with normal and `ALIEN_NO_BMI2=1` parity).
+(def- o2-nhr-ptw-src () -> str
+  (cat
+    "(def- nhr-err-loop ((i i64) (n i64) (k i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64\n"
+    "  (cond ((fx>= i n) (fx+ (fx+ a b) (fx+ c (fx+ d e))))\n"
+    "        ((fx< k 0) (error \"neg-k\"))\n"
+    "        ((fx= k 999) (error \"bad-k\"))\n"
+    "        (t (nhr-err-loop (fx+ i 1) n k (fxxor a (fx+ b i)) (fx+ b c) (fxxor c d) (fx+ d e) (fxxor e (fx+ a k))))))\n"
+    "(def- ptw-bmi2-lp ((v !i64-vec) (i i64) (n i64) (sh i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((s (fxand (fx+ sh i) 7))\n"
+    "           (x (fxshr (i64-vec-ref v i) s))\n"
+    "           ((v1 !i64-vec) (i64-vec-set v i (fx+ x (fxshl i s)))))\n"
+    "      (ptw-bmi2-lp v1 (fx+ i 1) n sh))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (ac (if (pairp args) (int (car args)) 1))\n"
+    "         (n (fx+ 32 (fxand ac 7)))\n"
+    "         (r-nhr (nhr-err-loop 0 n (if (fx< ac 0) 1 ac) 3 5 7 11 13))\n"
+    "         ((pv !i64-vec) (ptw-bmi2-lp (i64-vec-make 64 1024) 0 n (fxand ac 3)))\n"
+    "         (r-ptw (fx+ (i64-vec-ref pv 0) (i64-vec-ref pv (fx- n 1))))\n"
+    "         (e1 (let ((r (xa-try (lambda () (nhr-err-loop 0 4 -1 1 2 3 4 5))))) (if (eq (at r 0) 'ok) \"OK\" \"ERR\"))))\n"
+    "    (if (fx< ac 0)\n"
+    "      (progn (nhr-err-loop 0 4 -1 1 2 3 4 5) 0)\n"
+    "      (progn (print (cat (str r-nhr) \"|\" (str r-ptw) \"|\" e1)) 0))))\n"
+    "(main)\n"))
+
+;; Direct compiler unit pins for `-O2`-only `rt_b_error_str` NHR/NOGC gating (`-O1`/`-Os` `"loop-opt"` counted frame,
+;; `-O2` NHR sentinel `(20 1515870800)`) and live x86-64/AArch64/GC64K/`-O2` backtrace parity.
+(def- check-o2-nhr-ptw ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((run-fn (lambda (fn arg) (run-bin (list comp "--call" fn "--args" arg))))
+         (cm-o1 "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t nil nil nil))")
+         (cm-os "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t size nil nil))")
+         (cm-o2 "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t t nil nil))")
+         (fn5 "(air-fn \"f\" ((\"x\" \"val\" nil) (\"a\" \"val\" nil) (\"b\" \"val\" nil) (\"c\" \"val\" nil) (\"d\" \"val\" nil)) (\"val\") 511 0 #(#(air-blk 0 \"entry\" ((\"x\" \"val\" nil) (\"a\" \"val\" nil) (\"b\" \"val\" nil) (\"c\" \"val\" nil) (\"d\" \"val\" nil)) #(#(air-inst ((\"r\" \"val\")) \"call.rt\" ((imm-sym \"rt_b_error_str\") (var \"x\")) nil nil nil) #(air-inst ((\"z\" \"i64\")) \"l.val.bits\" ((var \"a\")) nil nil nil) #(air-inst ((\"q\" \"b1\")) \"l.eq\" ((var \"z\") (imm-i 0)) nil nil nil) #(air-inst ((\"t1\" \"val\")) \"l.select\" ((var \"q\") (var \"b\") (var \"c\")) nil nil nil) #(air-inst ((\"t2\" \"val\")) \"l.select\" ((var \"q\") (var \"t1\") (var \"d\")) nil nil nil)) #(air-term \"ret\" ((var \"t2\")) nil nil) nil)) nil (\"x\" \"a\" \"b\" \"c\" \"d\" \"r\" \"z\" \"q\" \"t1\" \"t2\") nil (\"loop-opt\"))")
+         (r-o1 (run-fn "xa-be-x64-compile-mod-full-opts" (cat "((air-mod \"u\" nil (" fn5 ") nil) nil " cm-o1 " nil nil nil t)")))
+         (r-os (run-fn "xa-be-x64-compile-mod-full-opts" (cat "((air-mod \"u\" nil (" fn5 ") nil) nil " cm-os " nil nil nil t)")))
+         (r-o2 (run-fn "xa-be-x64-compile-mod-full-opts" (cat "((air-mod \"u\" nil (" fn5 ") nil) nil " cm-o2 " nil nil nil t)")))
+         (nhr-0 (run-fn "xa-be-x64-compute-nhr-fns-o2" (cat "((" fn5 ") nil)")))
+         (nhr-1 (run-fn "xa-be-x64-compute-nhr-fns-o2" (cat "((" fn5 ") t)")))
+         (src-p (join-path dir "nhr_ptw.aln"))
+         (b1 (join-path dir "nhr_o1")) (b2 (join-path dir "nhr_o2"))
+         (a1 (join-path dir "nhr_a1")) (a2 (join-path dir "nhr_a2"))
+         (_w (write-file src-p (o2-nhr-ptw-src)))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src-p "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--" "3")) (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--" "3")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536" "--" "3")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (bt (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--" "-1") "") (vec 0 "" "")))
+         (bt-err (cat (at bt 1) (at bt 2)))
+         (qemu (find-host-bin "qemu-aarch64"))
+         (fa (if (sh/exec-p qemu)
+               (let* ((ca1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O1" "--file" src-p "--bin" a1) ""))
+                      (ca2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64" "-O2" "--verify-ir" "--file" src-p "--bin" a2) ""))
+                      (ra1 (if (fx= (at ca1 0) 0) (run-bin (list qemu a1 "--" "3")) (cons nil (cat (at ca1 1) (at ca1 2)))))
+                      (ra2 (if (fx= (at ca2 0) 0) (run-bin (list qemu a2 "--" "3")) (cons nil (cat (at ca2 1) (at ca2 2))))))
+                 (fx+ (ck (and (car ra1) (equal (cdr ra1) (cdr r1))) "nhr-ptw AArch64 -O1 parity" (cdr ra1))
+                      (ck (and (car ra2) (equal (cdr ra2) (cdr r1))) "nhr-ptw AArch64 -O2 --verify-ir parity" (cdr ra2))))
+               (progn (print "[SKIP] nhr-ptw AArch64 parity: qemu-aarch64 not found") 0))))
+    (fx+ (fx+ (ck (and (car r-o1) (string-eq-at (cdr r-o1) 0 "(t ")
+                       (car r-os) (string-eq-at (cdr r-os) 0 "(t ")
+                       (car r-o2) (string-eq-at (cdr r-o2) 0 "(t ")
+                       (car nhr-0) (equal (cdr nhr-0) "nil")
+                       (car nhr-1) (not (equal (cdr nhr-1) "nil"))
+                       (not (s/contains (cdr r-o1) "(20 1515870800)"))
+                       (not (s/contains (cdr r-os) "(20 1515870800)"))
+                       (s/contains (cdr r-o2) "(20 1515870800)"))
+                  "O2 NHR/NOGC: -Os/-O1 loop-opt rt_b_error_str compiles ok (counted frame); -O2 emits NHR frame" (cdr r-o2))
+              fa)
+         (fx+ (ck (and (car r1) (car r2) (equal (cdr r2) (cdr r1)) (s/contains (cdr r2) "|ERR"))
+                  "nhr-ptw x86-64 -O1 == -O2 --verify-ir parity" (cdr r2))
+              (fx+ (ck (and (car rg) (equal (cdr rg) (cdr r1))) "nhr-ptw x86-64 -O2 GC64K parity" (cdr rg))
+                   (ck (and (not (fx= (at bt 0) 0)) (s/contains bt-err "neg-k") (s/contains bt-err "at nhr-err-loop"))
+                       "nhr-ptw x86-64 -O2 call-free NHR error backtrace names nhr-err-loop" bt-err))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cli-args))
+         (dir (if (pairp args) (car args) (sh/mktemp-dir "o2_air_midlevel_")))
+         (own (not (pairp args)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (ev (env-or "EVAL" "build/alien-eval"))
+         (full-p (join-path dir "full.aln"))
+         (pure-p (join-path dir "pure.aln")))
+    (write-file full-p (full-src))
+    (write-file pure-p (pure-src))
+    (let* ((r1 (check-x64 alien comp irv dir full-p pure-p))
+           (f2 (check-other alien comp ev dir full-p pure-p (cdr r1)))
+           (fails (fx+ (fx+ (fx+ (car r1) f2) (check-rec-leaf alien comp dir))
+                       (check-o2-nhr-ptw alien comp dir))))
+      (if own (sh/rm-rf dir) nil)
+      (if (fx= fails 0)
+        (progn (print "[OK] o2_air_midlevel_opt_test: ALL PASSED") 0)
+        (progn (print (cat "[ERR] o2_air_midlevel_opt_test: " (cat (str fails) " failed"))) 1)))))

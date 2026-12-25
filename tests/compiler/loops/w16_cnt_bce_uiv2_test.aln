@@ -1,0 +1,834 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/loops/w16_cnt_bce_uiv2_test.aln -- End-to-end Wave 16 compiler soundness & parity gates:
+;;;   1. Counted-loop BCE (`cntub|` / `cntubt|` / `cntlb|`) positive 0-trap elimination + negative OOB trap
+;;;      specifically guarding the tagged-limit vs raw-untagged-index confusion (H1).
+;;;   2. Counted-loop `uiv2` range inference (`'f50` small-step vs `'f57` wide-step) verifying truncating
+;;;      `fxshl _ 9` on wide-step accumulators approaching 2^52 matches `-O1` exactly (H2).
+;;;   3. AArch64 `u8-vec-copy` / `l.memcpy` unrolled 32B dual-`ldp`/`stp` (`rem >= 32` and `25..31` tail)
+;;;      differential parity across x86-64, AArch64 (`qemu-aarch64`), and Wasm32 (`node`) + `alien-ir-verify`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Read environment variable `k`, returning `fallback` when unset or empty.
+(def- env-or ((k str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv k)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Report one gate check and return `0` on pass or `1` on fail.
+(def- report ((ok bool) (name str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) 0)
+    (progn (print (cat "[FAIL] " name (if (fx> (len detail) 0) (cat " -- " detail) ""))) 1)))
+
+;; Join line list `xs` with newlines using a tail-recursive accumulator.
+(def- join-lines-go ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc))
+    (join-lines-go (cdr xs) (cons "\n" (cons (car xs) acc)))))
+
+;; Convenience wrapper joining `xs` with trailing newlines.
+(def- join-lines ((xs (list str))) -> str (join-lines-go xs nil))
+
+;; Count non-overlapping occurrences of `needle` in `hay`.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Extract printed AIR-L function slice for `fn-name` from `txt`.
+(def- airl-fn-slice ((txt str) (fn-name str)) -> str
+  (let* ((key (cat "(func " fn-name " "))
+         (i (string-find txt key 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find txt "\n  (func " (fx+ i (len key)))))
+        (if (fx< j 0) (sub txt i (len txt)) (sub txt i j))))))
+
+;; Source exercising positive counted-loop BCE (`cntub|`/`cntubt|`/`cntlb|`), small-step `'f50` & wide-step `'f57`
+;; counted-loop `uiv2`, and fixed-size `u8-vec-copy` across all AArch64 `rem` tiers (`1..80` bytes).
+(def- w16-pos-src () -> str
+  (join-lines
+    (list
+      "(module w16m"
+      "  (export run-all wrap-neg-p)"
+      "  ;; Positive counted-loop BCE: forward unit-step loop bounded by `i <= (len - 1) - n`."
+      "  (def- cnt-fwd-loop ((v &u8-vec) (n i64) (i i64) (acc i64)) -> i64"
+      "    (let ((b (u8-vec-ref v i)))"
+      "      (if (fx> (fx- n 1) 0)"
+      "        (cnt-fwd-loop v (fx- n 1) (fx+ i 1) (fx+ acc b))"
+      "        (fx+ acc b))))"
+      "  (def- run-cnt-fwd ((v &u8-vec) (n0 i64) (i0 i64)) -> i64"
+      "    (let ((n (fxand n0 1023)) (i (fxand i0 1023)) (lv (u8-vec-len v)))"
+      "      (if (and (fx>= n 1) (fx>= lv 4) (fx<= i (fx- (fx- lv 1) n)))"
+      "        (cnt-fwd-loop v n i 0)"
+      "        -1)))"
+      "  ;; Positive counted-loop `cntlb|` backward loop bounded by `i >= n` and `i <= lv - 1`."
+      "  (def- cnt-bwd-loop ((v &u8-vec) (n i64) (i i64) (acc i64)) -> i64"
+      "    (let ((b (u8-vec-ref v i)))"
+      "      (if (fx> (fx- n 1) 0)"
+      "        (cnt-bwd-loop v (fx- n 1) (fx- i 1) (fx+ acc b))"
+      "        (fx+ acc b))))"
+      "  (def- run-cnt-bwd ((v &u8-vec) (n0 i64) (i0 i64)) -> i64"
+      "    (let ((n (fxand n0 1023)) (i (fxand i0 1023)) (lv (u8-vec-len v)))"
+      "      (if (and (fx>= n 1) (fx>= lv 4) (fx<= i (fx- lv 1)) (fx>= i n))"
+      "        (cnt-bwd-loop v n i 0)"
+      "        -1)))"
+      "  ;; Unguarded control: identical forward loop without `i <= lv - 1 - n` guard MUST keep bounds trap."
+      "  (def- cnt-ung-loop ((v &u8-vec) (n i64) (i i64) (acc i64)) -> i64"
+      "    (let ((b (u8-vec-ref v i)))"
+      "      (if (fx> (fx- n 1) 0)"
+      "        (cnt-ung-loop v (fx- n 1) (fx+ i 1) (fx+ acc b))"
+      "        (fx+ acc b))))"
+      "  (def- run-cnt-unguarded ((v &u8-vec) (n0 i64) (i0 i64)) -> i64"
+      "    (let ((n (fxand n0 1023)) (i (fxand i0 1023)))"
+      "      (if (fx>= n 1) (cnt-ung-loop v n i 0) -1)))"
+      "  ;; Non-candidate counted loop (zero bounds-checked container ops): exercises O(1) `_cntf` fast-exit cleanly."
+      "  (def- cnt-nocand-loop ((n i64) (acc i64)) -> i64"
+      "    (if (fx<= n 0) acc (cnt-nocand-loop (fx- n 1) (fx+ acc (fxand (fx* n 17) 255)))))"
+      "  ;; H2 negative semantic control: counted loop with wide increment reaching > 2^51 (`m3` hits `xa-air-snn-wl` depth 3, NOT depth 1)."
+      "  ;; `xa-air-uiv2-cnt-range-eds` MUST classify `acc` as `'f57` (NOT `'f50`), retaining `(l.sar _ (i 12))` 61-bit wrap truncation!"
+      "  ;; Empirically verified: mutating `xa_comp_cnt_bce.aln:137` to return `'f50` drops `(l.sar _ (i 12))` -> `(l.sar _ (i 9))` and flips RES sign!"
+      "  (def- wide-step-loop ((v &u8-vec) (n i64) (acc i64) (step i64) (mix i64)) -> i64"
+      "    (let* ((m0 (fxand step 524287))"
+      "           (m1 (fxshl m0 3))"
+      "           (m2 (fx+ m1 m1))"
+      "           (m3 (fxshl m2 3))"
+      "           (b (u8-vec-ref v (fxand acc 63)))"
+      "           (w (fxshr (fxshl acc 9) 9))"
+      "           (mix1 (fxxor mix (fx+ w b)))"
+      "           (acc1 (fx+ (fx+ (fx+ acc m3) m3) m3)))"
+      "      (if (fx> (fx- n 1) 0) (wide-step-loop v (fx- n 1) acc1 step mix1) mix1)))"
+      "  (def- wide-shl9 ((v &u8-vec) (n0 i64) (s0 i64)) -> i64"
+      "    (let ((n (fxand n0 16777215)))"
+      "      (if (fx>= n 1) (wide-step-loop v n 7 s0 0) 0)))"
+      "  ;; H2 positive control: small-step counted loop provably < 2^50 (`m0` hits `xa-air-snn-wl` depth 0 -> `'f50`)."
+      "  (def- small-step-loop ((v &u8-vec) (n i64) (acc i64) (step i64) (mix i64)) -> i64"
+      "    (let* ((m0 (fxand step 262143))"
+      "           (b (u8-vec-ref v (fxand acc 63)))"
+      "           (w (fxshr (fxshl acc 9) 9))"
+      "           (mix1 (fxxor mix (fx+ w b)))"
+      "           (acc1 (fx+ acc m0)))"
+      "      (if (fx> (fx- n 1) 0) (small-step-loop v (fx- n 1) acc1 step mix1) mix1)))"
+      "  (def- small-shl9 ((v &u8-vec) (n0 i64) (s0 i64)) -> i64"
+      "    (let ((n (fxand n0 16777215)))"
+      "      (if (fx>= n 1) (small-step-loop v n 7 s0 0) 0)))"
+      "  ;; Fill `u8-vec` with deterministic non-repeating bytes `(i * 37 + 13) & 255`."
+      "  (def- fill-pat ((v !u8-vec) (i i64) (n i64)) -> !u8-vec"
+      "    (if (fx>= i n) v (fill-pat (u8-vec-set v i (fxand (fx+ (fx* i 37) 13) 255)) (fx+ i 1) n)))"
+      "  ;; Compute FNV-like checksum over `v[0..n)`."
+      "  (def- cksum ((v &u8-vec) (i i64) (n i64) (h i64)) -> i64"
+      "    (if (fx>= i n) h (cksum v (fx+ i 1) n (fxand (fx+ (fx* h 131) (u8-vec-ref v i)) 1073741823))))"
+      "  ;; Fixed-size copy test covering every AArch64 `xa-be-a64-emit-memcpy-unroll` tier: 1,16,24,25,31,32,33,47,48,49,63,64,65,80."
+      "  (def- copy-tiers ((src &u8-vec)) -> i64"
+      "    (let* (((d0 !u8-vec) (u8-vec-make 1024 0))"
+      "           ((d1 !u8-vec) (u8-vec-copy d0 0 src 3 1))"
+      "           ((d2 !u8-vec) (u8-vec-copy d1 16 src 5 16))"
+      "           ((d3 !u8-vec) (u8-vec-copy d2 40 src 7 24))"
+      "           ((d4 !u8-vec) (u8-vec-copy d3 72 src 9 25))"
+      "           ((d5 !u8-vec) (u8-vec-copy d4 104 src 11 31))"
+      "           ((d6 !u8-vec) (u8-vec-copy d5 144 src 13 32))"
+      "           ((d7 !u8-vec) (u8-vec-copy d6 184 src 15 33))"
+      "           ((d8 !u8-vec) (u8-vec-copy d7 224 src 17 47))"
+      "           ((d9 !u8-vec) (u8-vec-copy d8 280 src 19 48))"
+      "           ((d10 !u8-vec) (u8-vec-copy d9 336 src 21 49))"
+      "           ((d11 !u8-vec) (u8-vec-copy d10 392 src 23 63))"
+      "           ((d12 !u8-vec) (u8-vec-copy d11 464 src 25 64))"
+      "           ((d13 !u8-vec) (u8-vec-copy d12 536 src 27 65))"
+      "           ((d14 !u8-vec) (u8-vec-copy d13 608 src 29 80)))"
+      "      (cksum d14 0 700 17)))"
+      "  (def run-all ((k i64)) -> i64"
+      "    (let* (((v !u8-vec) (fill-pat (u8-vec-make (fx+ 160 k) 0) 0 (fx+ 160 k)))"
+      "           (cf (fx+ (run-cnt-fwd v (fx+ 40 k) (fx+ 12 k)) (run-cnt-fwd v (fx+ 20 k) (fx+ 4 k))))"
+      "           (cb (fx+ (run-cnt-bwd v (fx+ 40 k) (fx+ 80 k)) (run-cnt-bwd v (fx+ 20 k) (fx+ 50 k))))"
+      "           (cu (fx+ (run-cnt-unguarded v (fx+ 40 k) (fx+ 12 k)) (run-cnt-unguarded v (fx+ 20 k) (fx+ 4 k))))"
+      "           (cn (cnt-nocand-loop (fx+ 40 k) 0))"
+      "           (wd-sh (wide-shl9 v (fx+ 16777214 k) (fx- 524287 k)))"
+      "           (sm-sh (fx+ (small-shl9 v (fx+ 4096 k) (fx+ 12345 k)) (small-shl9 v (fx+ 2048 k) (fx+ 777 k))))"
+      "           (ct (copy-tiers v)))"
+      "      (if (fx< wd-sh 0)"
+      "        (fxxor (fx+ (fx+ cf cb) (fx+ cu cn)) (fxxor (fx+ wd-sh sm-sh) ct))"
+      "        -999999)))"
+      "  (def wrap-neg-p ((k i64)) -> i64"
+      "    (let (((v !u8-vec) (fill-pat (u8-vec-make 64 0) 0 64)))"
+      "      (if (fx< (wide-shl9 v (fx+ 16777214 k) (fx- 524287 k)) 0) 1 0))))"
+      "(import w16m)"
+      "(def main () -> i64 !io"
+      "  (let ((k (if (fx> (len (sys-argv)) 99) 1 0)))"
+      "    (print (cat \"W16=\" (cat (str (w16m/run-all k)) (cat \" WRAP_NEG=\" (str (w16m/wrap-neg-p k))))))"
+      "    0))")))
+
+;; Positive AIR-L counted-loop BCE fixture (`cnt_fwd_ok` forward `cntub|`, `cnt_bwd_ok` backward `cntlb|`,
+;; plus unguarded control `cnt_ung_ctrl`): directly pins `xa-air-dsb-opt-airl-file` trap elimination independent of inliner heuristics.
+(def- w16-pos-cnt-airl-src () -> str
+  (join-lines
+    (list
+      "(air-module module (attrs no-shake target-independent)"
+      "  (func cnt_fwd_ok ((v val ((kind u8-vec))) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (n0 i64) (i0 i64))"
+      "      (= (lv i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (idx i64) (l.and i0 (i 1023)))"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b0 done))"
+      "    (block b0 ()"
+      "      (= (glv b1) (l.ge lv (i 4)))"
+      "      (br glv b1 done))"
+      "    (block b1 ()"
+      "      (= (lm1 i64) (l.sub lv (i 1)))"
+      "      (= (hi i64) (l.sub lm1 n))"
+      "      (= (ok0 b1) (l.le idx hi))"
+      "      (br ok0 b2 done))"
+      "    (block b2 () (jump hdr n idx))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i lv))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.add pn_i (i 1)))"
+      "      (= (more b1) (l.gt n1 (i 0)))"
+      "      (br more latch done))"
+      "    (block latch () (jump hdr n1 p1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds))))"
+      "  ;; Pure `cntub|`-only loop: `i0` has `i0@ge0` without `hi30|i0`, so `cntlb|` does NOT fire and only `cntub|` sets `_cntf`."
+      "  (func cnt_fwd_cntub_only ((v val ((kind u8-vec))) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (n0 i64) (i0 i64))"
+      "      (= (lv i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (gi b1) (l.ge i0 (i 0)))"
+      "      (br gi b_n done))"
+      "    (block b_n ()"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b0 done))"
+      "    (block b0 ()"
+      "      (= (glv b1) (l.ge lv (i 4)))"
+      "      (br glv b1 done))"
+      "    (block b1 ()"
+      "      (= (lm1 i64) (l.sub lv (i 1)))"
+      "      (= (hi i64) (l.sub lm1 n))"
+      "      (= (ok0 b1) (l.le i0 hi))"
+      "      (br ok0 b2 done))"
+      "    (block b2 () (jump hdr n i0))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i lv))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.add pn_i (i 1)))"
+      "      (= (more b1) (l.gt n1 (i 0)))"
+      "      (br more latch done))"
+      "    (block latch () (jump hdr n1 p1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds))))"
+      "  (func cnt_bwd_ok ((v val ((kind u8-vec))) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (n0 i64) (i0 i64))"
+      "      (= (lv i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (idx i64) (l.and i0 (i 1023)))"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b0 done))"
+      "    (block b0 ()"
+      "      (= (glv b1) (l.ge lv (i 4)))"
+      "      (br glv b1 done))"
+      "    (block b1 ()"
+      "      (= (lm1 i64) (l.sub lv (i 1)))"
+      "      (= (ok0 b1) (l.le idx lm1))"
+      "      (br ok0 b2 done))"
+      "    (block b2 ()"
+      "      (= (ok1 b1) (l.ge idx n))"
+      "      (br ok1 b3 done))"
+      "    (block b3 () (jump hdr n idx))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i lv))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.sub pn_i (i 1)))"
+      "      (= (more b1) (l.gt n1 (i 0)))"
+      "      (br more latch done))"
+      "    (block latch () (jump hdr n1 p1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds))))"
+      "  (func cnt_ung_ctrl ((v val ((kind u8-vec))) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (n0 i64) (i0 i64))"
+      "      (= (lv i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (idx i64) (l.and i0 (i 1023)))"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b0 done))"
+      "    (block b0 () (jump hdr n idx))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i lv))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.add pn_i (i 1)))"
+      "      (= (more b1) (l.gt n1 (i 0)))"
+      "      (br more latch done))"
+      "    (block latch () (jump hdr n1 p1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds)))))")))
+
+;; H1 negative AIR-L fixture: `lim_t = 8 * (len - 1)`, raw untagged `i <= lim_t - (n << 0)`.
+;; With `len = 16, n = 1, i = 16`: `16 <= 8*15 - 1 = 119` passes the guard, so `(l.ult pn_i len)` MUST NOT be elided!
+(def- w16-neg-airl-src () -> str
+  (join-lines
+    (list
+      "(air-module module (attrs no-shake target-independent)"
+      "  (func cntub_tagged_leak ((v val ((kind u8-vec))) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (n0 i64) (i0 i64))"
+      "      (= (lv i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (idx i64) (l.and i0 (i 1023)))"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b1 done))"
+      "    (block b1 ()"
+      "      (= (lm1 i64) (l.sub lv (i 1)))"
+      "      (= (limt i64) (l.shl lm1 (i 3)))"
+      "      (= (ns i64) (l.shl n (i 0)))"
+      "      (= (hi i64) (l.sub limt ns))"
+      "      (= (ok0 b1) (l.le idx hi))"
+      "      (br ok0 b2 done))"
+      "    (block b2 ()"
+      "      (jump hdr n idx))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i lv))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.add pn_i (i 1)))"
+      "      (= (more b1) (l.gt n1 (i 0)))"
+      "      (br more latch done))"
+      "    (block latch ()"
+      "      (jump hdr n1 p1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds)))))")))
+
+;; HIGH-1 negative AIR-L fixture: unbounded `i64` `lv` (`lv >= 1`, NOT in `len-m`/`hi30`/`f57u`) with `a = (l.shl lv 3)`,
+;; `lim = a - 0 <= blen - 1`, `hi = lim - n`, `idx <= hi`. With `lv = 2^60`, `a = -2^63`, `hi = +2^63 - 1`, so `(l.ult pn_i blen)` MUST NOT be elided!
+(def- w16-neg-shl3-wrap-airl-src () -> str
+  (join-lines
+    (list
+      "(air-module module (attrs no-shake target-independent)"
+      "  (func lim_shl3_wrap ((v val ((kind u8-vec))) (lv i64) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (lv i64) (n0 i64) (i0 i64))"
+      "      (= (blen i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (idx i64) (l.and i0 (i 1023)))"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b0 done))"
+      "    (block b0 ()"
+      "      (= (glv b1) (l.ge lv (i 1)))"
+      "      (br glv b1 done))"
+      "    (block b1 ()"
+      "      (= (a i64) (l.shl lv (i 3)))"
+      "      (= (lim i64) (l.sub a (i 0)))"
+      "      (= (bm1 i64) (l.sub blen (i 1)))"
+      "      (= (oklim b1) (l.le lim bm1))"
+      "      (br oklim b2 done))"
+      "    (block b2 ()"
+      "      (= (ns i64) (l.shl n (i 0)))"
+      "      (= (hi i64) (l.sub lim ns))"
+      "      (= (ok0 b1) (l.le idx hi))"
+      "      (br ok0 b3 done))"
+      "    (block b3 ()"
+      "      (jump hdr n idx))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i blen))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.add pn_i (i 1)))"
+      "      (= (more b1) (l.gt n1 (i 0)))"
+      "      (br more latch done))"
+      "    (block latch ()"
+      "      (jump hdr n1 p1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds)))))")))
+
+;; HIGH-2 negative AIR-L fixture: unreachable block `dead_be` targeting loop header `hdr` with `pn_n - 1`
+;; MUST NOT crash `xa-air-dsb-dom-gt0-p` (`idom[dead_be] == -1 -> nil`).
+(def- w16-neg-unreach-dom-airl-src () -> str
+  (join-lines
+    (list
+      "(air-module module (attrs no-shake target-independent)"
+      "  (func unreach_dom_gt0 ((v val ((kind u8-vec))) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (n0 i64) (i0 i64))"
+      "      (= (lv i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (idx i64) (l.and i0 (i 1023)))"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b0 done))"
+      "    (block b0 ()"
+      "      (= (glv b1) (l.ge lv (i 1)))"
+      "      (br glv b1 done))"
+      "    (block b1 ()"
+      "      (= (lm1 i64) (l.sub lv (i 1)))"
+      "      (= (hi i64) (l.sub lm1 n))"
+      "      (= (ok0 b1) (l.le idx hi))"
+      "      (br ok0 b2 done))"
+      "    (block b2 ()"
+      "      (jump hdr n idx))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i lv))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.add pn_i (i 1)))"
+      "      (= (more b1) (l.gt n1 (i 0)))"
+      "      (br more latch done))"
+      "    (block latch ()"
+      "      (jump hdr n1 p1))"
+      "    (block dead_be ()"
+      "      (= (dn1 i64) (l.sub pn_n (i 1)))"
+      "      (= (dp1 i64) (l.add pn_i (i 1)))"
+      "      (jump hdr dn1 dp1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds)))))")))
+
+;; MEDIUM-1 negative AIR-L fixture: `lv-bce-disp` block branching to `hdr` on its FALSE arm (`pol = nil`)
+;; MUST NOT assume negated `n1 <= 0` -> `n1 > 0` (dispatch guards can be strengthened later), so `(l.ult pn_i lv)` MUST remain!
+(def- w16-neg-disp-false-airl-src () -> str
+  (join-lines
+    (list
+      "(air-module module (attrs no-shake target-independent)"
+      "  (func disp_false_guard ((v val ((kind u8-vec))) (n0 i64) (i0 i64)) -> (i64)"
+      "    (attrs (effects read trap div noreturn) (export t) sv-nomv loop-opt)"
+      "    (block entry ((v val ((kind u8-vec))) (n0 i64) (i0 i64))"
+      "      (= (lv i64) (l.load (type i64) v (i 3)))"
+      "      (= (n i64) (l.and n0 (i 1023)))"
+      "      (= (idx i64) (l.and i0 (i 1023)))"
+      "      (= (gn b1) (l.ge n (i 1)))"
+      "      (br gn b0 done))"
+      "    (block b0 ()"
+      "      (= (glv b1) (l.ge lv (i 1)))"
+      "      (br glv b1 done))"
+      "    (block b1 ()"
+      "      (= (lm1 i64) (l.sub lv (i 1)))"
+      "      (= (hi i64) (l.sub lm1 n))"
+      "      (= (ok0 b1) (l.le idx hi))"
+      "      (br ok0 b2 done))"
+      "    (block b2 ()"
+      "      (jump hdr n idx))"
+      "    (block hdr ((pn_n i64) (pn_i i64))"
+      "      (attrs loop-header)"
+      "      (= (ok b1) (l.ult pn_i lv))"
+      "      (br ok body bad))"
+      "    (block body ()"
+      "      (attrs (lv-bce-disp slow_hdr))"
+      "      (= (n1 i64) (l.sub pn_n (i 1)))"
+      "      (= (p1 i64) (l.add pn_i (i 1)))"
+      "      (= (stop b1) (l.le n1 (i 0)))"
+      "      (br stop done latch))"
+      "    (block latch ()"
+      "      (jump hdr n1 p1))"
+      "    (block done () (ret (i 0)))"
+      "    (block bad () (trap (sym bounds)))))")))
+
+;; Minimal Node WASI runner matching `w14_bmi2_bzhi_dsb_sub_test.aln`.
+(def- wasi-js () -> str
+  "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:[process.argv[1]],env:{}});(async()=>{const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));const i=await WebAssembly.instantiate(m,w.getImportObject());w.start(i);})().catch(e=>{console.error(e);process.exit(1);});")
+
+;; Decode unsigned little-endian integer of `n` bytes (`1..8`) from `b` at `off`.
+(def- macho-le-go ((b str) (off i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (macho-le-go b off (fx+ i 1) n (fxor acc (fxshl (at b (fx+ off i)) (fx* i 8))))))
+(def- macho-le ((b str) (off i64) (n i64)) -> i64 (macho-le-go b off 0 n 0))
+
+;; Decode a fixed-width NUL-padded 16-byte Mach-O segment/section name at `off`.
+(def- macho-cstr16-go ((b str) (off i64) (i i64)) -> str
+  (if (or (fx>= i 16) (fx= (at b (fx+ off i)) 0))
+    (sub b off (fx+ off i))
+    (macho-cstr16-go b off (fx+ i 1))))
+(def- macho-cstr16 ((b str) (off i64)) -> str (macho-cstr16-go b off 0))
+
+;; Locate `__DATA,__data` raw bytes inside an `LC_SEGMENT_64` section table, returning `""` if absent.
+(def- macho-find-data-sects ((b str) (so i64) (rem i64)) -> str
+  (if (fx<= rem 0) ""
+    (let ((sn (macho-cstr16 b so)) (gn (macho-cstr16 b (fx+ so 16))))
+      (if (and (equal gn "__DATA") (equal sn "__data"))
+        (let ((sz (macho-le b (fx+ so 40) 8)) (foff (macho-le b (fx+ so 48) 4)))
+          (if (and (fx>= sz 0) (fx>= foff 0) (fx<= (fx+ foff sz) (len b)))
+            (sub b foff (fx+ foff sz))
+            ""))
+        (macho-find-data-sects b (fx+ so 80) (fx- rem 1))))))
+
+;; Scan Mach-O64 load commands for `__DATA,__data` raw bytes, returning `""` if missing or invalid.
+(def- macho-find-data-cmds ((b str) (off i64) (end i64) (rem i64)) -> str
+  (if (or (fx<= rem 0) (fx> (fx+ off 8) end))
+    ""
+    (let ((cmd (macho-le b off 4))
+          (csz (macho-le b (fx+ off 4) 4)))
+      (cond
+        ((or (fx< csz 8) (fx> (fx+ off csz) end)) "")
+        ((and (fx= cmd 25) (fx>= csz 72))
+         (let* ((nsects (macho-le b (fx+ off 64) 4))
+                (hit (if (fx<= (fx+ 72 (fx* nsects 80)) csz) (macho-find-data-sects b (fx+ off 72) nsects) "")))
+           (if (fx> (len hit) 0) hit (macho-find-data-cmds b (fx+ off csz) end (fx- rem 1)))))
+        (t (macho-find-data-cmds b (fx+ off csz) end (fx- rem 1)))))))
+
+;; Extract raw `__DATA,__data` section bytes from a 64-bit little-endian Mach-O object `b`.
+(def- macho-data-bytes ((b str)) -> str
+  (if (fx< (len b) 32) ""
+    (let ((magic (macho-le b 0 4)) (ncmds (macho-le b 16 4)) (szcmds (macho-le b 20 4)))
+      (if (and (fx= magic 4277009103) (fx> ncmds 0) (fx<= (fx+ 32 szcmds) (len b)))
+        (macho-find-data-cmds b 32 (fx+ 32 szcmds) ncmds)
+        ""))))
+
+;; Read NUL-terminated ASCII string from `b` starting at `off`, bounded by `end`.
+(def- cstr-at-go ((b str) (off i64) (i i64) (end i64)) -> str
+  (if (or (fx>= i end) (fx= (at b i) 0)) (sub b off i) (cstr-at-go b off (fx+ i 1) end)))
+
+;; Scan ELF64 section headers for `.data` raw bytes, returning `""` if missing or invalid.
+(def- elf64-find-data-sh ((b str) (shoff i64) (shent i64) (i i64) (shnum i64) (stroff i64) (strend i64)) -> str
+  (if (fx>= i shnum) ""
+    (let* ((ho (fx+ shoff (fx* i shent)))
+           (nm-o (fx+ stroff (macho-le b ho 4)))
+           (nm (if (and (fx>= nm-o stroff) (fx< nm-o strend)) (cstr-at-go b nm-o nm-o strend) "")))
+      (if (equal nm ".data")
+        (let ((doff (macho-le b (fx+ ho 24) 8)) (dsz (macho-le b (fx+ ho 32) 8)))
+          (if (and (fx>= doff 0) (fx>= dsz 0) (fx<= (fx+ doff dsz) (len b)))
+            (sub b doff (fx+ doff dsz))
+            ""))
+        (elf64-find-data-sh b shoff shent (fx+ i 1) shnum stroff strend)))))
+
+;; Extract raw `.data` section bytes from a 64-bit little-endian ELF object `b`.
+(def- elf64-data-bytes ((b str)) -> str
+  (if (or (fx< (len b) 64) (not (fx= (at b 0) 127)) (not (fx= (at b 1) 69))
+          (not (fx= (at b 2) 76)) (not (fx= (at b 3) 70)) (not (fx= (at b 4) 2)))
+    ""
+    (let* ((shoff (macho-le b 40 8)) (shent (macho-le b 58 2))
+           (shnum (macho-le b 60 2)) (shstr (macho-le b 62 2)))
+      (if (or (fx< shent 64) (fx<= shnum 0) (fx>= shstr shnum)
+              (fx< shoff 0) (fx> (fx+ shoff (fx* shnum shent)) (len b)))
+        ""
+        (let* ((sho (fx+ shoff (fx* shstr shent)))
+               (stroff (macho-le b (fx+ sho 24) 8))
+               (strsz (macho-le b (fx+ sho 32) 8)))
+          (if (or (fx< stroff 0) (fx<= strsz 0) (fx> (fx+ stroff strsz) (len b)))
+            ""
+            (elf64-find-data-sh b shoff shent 0 shnum stroff (fx+ stroff strsz))))))))
+
+;; True when missing optional host tools must fail closed (`ALIEN_NO_SKIP` set and non-zero).
+(def- no-skip-p () -> bool !exec
+  (let ((v (sh/getenv "ALIEN_NO_SKIP")))
+    (and (stringp v) (fx> (len v) 0) (not (equal v "0")))))
+
+;; Only substitute the native output for an explicitly permitted skip.
+(def- missing-runner ((reason str) (native-out str)) -> (tuple i64 str str) (!io !exec)
+  (if (no-skip-p)
+    (vec 1 (cat reason " (ALIEN_NO_SKIP=1)") "")
+    (progn (print (cat "[SKIP] " reason)) (vec 0 native-out ""))))
+
+;; Find `llvm-dwarfdump` or `llvm-nm` via explicit `env-k` override, `PATH`, or `/opt/llvm/bin`.
+;; An explicit non-executable `env-k` suppresses fallback so skip paths can be tested cleanly.
+(def- find-llvm-tool ((env-k str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv env-k)))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (if (sh/exec-p ev) ev nil)
+      (or (sh/which name)
+          (let ((p (cat "/opt/llvm/bin/" name))) (if (sh/exec-p p) p nil))))))
+
+;; True when DWARF `--debug-info` dump `txt` contains a `DW_TAG_subprogram` DIE with `DW_AT_name` `want-name`
+;; and `DW_AT_decl_line` `(want-line)` (proving owner-qualified naming and non-fallback line attribution).
+(def- dw-die-has-name-line-p ((txt str) (want-name str) (want-line i64)) -> bool
+  (let* ((needle (cat "DW_AT_name\t(\"" (cat want-name "\")")))
+         (p (string-find txt needle 0)))
+    (if (fx< p 0) nil
+      (let* ((nxt (string-find txt "\n0x" p))
+             (die (if (fx< nxt 0) (sub txt p (len txt)) (sub txt p nxt)))
+             (lp (string-find die "DW_AT_decl_line" 0)))
+        (and (fx>= lp 0)
+             (fx>= (string-find die (cat "(" (cat (str want-line) ")")) lp) 0))))))
+
+;; Capturing-lambda object fixture: `outer-cap` is strictly on line 5 (non-fallback `DW_AT_decl_line (5)`).
+(def- w16-lam-obj-src () -> str
+  (join-lines
+    (list
+      ";; line 1: capturing-lambda DWARF object regression fixture"
+      ";; line 2: spacer"
+      "(def- apply-rec ((f any) (n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc (apply-rec f (fx- n 1) (fx+ acc (funcall f n)))))"
+      "(def outer-cap ((k i64) (n i64)) -> i64"
+      "  (apply-rec (lambda ((x i64)) (fx+ x k)) n 0))"
+      "(def main () -> i64 !io"
+      "  (let ((k (if (fx> (len (sys-argv)) 99) 7 3)))"
+      "    (print (str (outer-cap k 5)))"
+      "    0))")))
+
+;; Capturing-lambda `--lib` fixture: `lib-cap` is strictly on line 6 (non-fallback `DW_AT_decl_line (6)`).
+;; Uses dynamic dispatch between two capturing lambdas so `-O2` preserves heap-allocated `lib-cap.lambda0`
+;; (while shaking its unreferenced static `xclo_lam_f*_0` record).
+(def- w16-lam-lib-src () -> str
+  (join-lines
+    (list
+      ";; line 1: capturing-lambda --lib DWARF object regression fixture"
+      ";; line 2: spacer"
+      ";; line 3: spacer"
+      "(def- lib-apply-rec ((fs any) (n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc (lib-apply-rec fs (fx- n 1) (fx+ acc (funcall (vec-ref fs (fxand n 1)) n)))))"
+      "(def lib-cap ((k i64) (n i64)) -> i64"
+      "  (lib-apply-rec (vec (lambda ((x i64)) (fx+ x k)) (lambda ((x i64)) (fx- x k))) n 0))"
+      "(export-c \"lib_cap\" lib-cap ((k i64) (n i64)) -> i64)")))
+
+;; True when `llvm-nm` output `so` contains an `xclo_lam_*_<idx>` symbol line (ending with `_<idx>\n`).
+(def- nm-has-xclo-lam-idx-p ((so str) (idx str) (pos i64)) -> bool
+  (let ((p (string-find so "xclo_lam_" pos)))
+    (if (fx< p 0)
+      nil
+      (let* ((nl (string-find so "\n" p))
+             (line (if (fx< nl 0) (sub so p (len so)) (sub so p nl)))
+             (sfx (cat "_" idx)))
+        (cond
+          ((and (fx>= (len line) (len sfx))
+                (equal (sub line (fx- (len line) (len sfx)) (len line)) sfx))
+           t)
+          ((fx< nl 0) nil)
+          (t (nm-has-xclo-lam-idx-p so idx (fx+ nl 1))))))))
+
+;; Verify `-g` object `obj-path` passes `llvm-dwarfdump --verify`, preserves `want-name` (at `want-line` when > 0)
+;; in DWARF and `.symtab`/Mach-O symbols, emits zero `bad-name` fallback and shakes `xclo_lam_*_<lam-idx>`.
+(def- w16-check-one-obj-lam ((dd str) (nm str) (obj-path str) (want-name str) (bad-name str) (lam-idx str) (want-line i64) (label str)) -> i64 (!io !fs-ro !exec)
+  (let* ((rv (sh/exec-cmd (list "timeout" "60" dd "--verify" obj-path) ""))
+         (ri (sh/exec-cmd (list "timeout" "60" dd "--debug-info" obj-path) ""))
+         (rn (sh/exec-cmd (list "timeout" "60" nm obj-path) ""))
+         (di (at ri 1)) (so (at rn 1))
+         (line-ok (if (fx> want-line 0) (dw-die-has-name-line-p di want-name want-line) (fx>= (string-find di (cat "DW_AT_name\t(\"" (cat want-name "\")")) 0) 0)))
+         (has-xclo (nm-has-xclo-lam-idx-p so lam-idx 0))
+         (ok (and (fx= (at rv 0) 0) (fx= (at ri 0) 0) (fx= (at rn 0) 0)
+                  line-ok
+                  (fx< (string-find di bad-name 0) 0)
+                  (fx>= (string-find so want-name 0) 0)
+                  (fx< (string-find so bad-name 0) 0)
+                  (not has-xclo))))
+    (report ok label
+      (cat "verify_rc=" (str (at rv 0)) " line_ok=" (str line-ok)
+           " has_nm=" (str (fx>= (string-find so want-name 0) 0))
+           " has_bad=" (str (or (fx>= (string-find di bad-name 0) 0) (fx>= (string-find so bad-name 0) 0)))
+           " has_xclo=" (str has-xclo)))))
+
+;; Verify `-g` object-file lambda owner names, non-fallback `DW_AT_decl_line`, `.symtab` symbols,
+;; shaken `xclo_lam_*` absence, and plain-vs-`-g` `.data` parity across ELF x86-64/AArch64, Mach-O, `--lib`, and `--link-exe`.
+(def- w16-check-obj-dwarf-lam-owners ((alien str) (work str) (hg-macho str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((dd (find-llvm-tool "LLVM_DWARFDUMP" "llvm-dwarfdump"))
+        (nm (find-llvm-tool "LLVM_NM" "llvm-nm")))
+    (if (or (null dd) (null nm))
+      (if (no-skip-p)
+        (report nil "W16 object -g lambda-owner gate tools present (llvm-dwarfdump, llvm-nm)"
+                "missing llvm-dwarfdump or llvm-nm (ALIEN_NO_SKIP=1)")
+        (progn (print "[SKIP] W16 object -g lambda-owner DWARF/symtab checks: llvm-dwarfdump or llvm-nm not found") 0))
+      (let* ((hx (cat work "/hello_x64_g.o")) (ha (cat work "/hello_a64_g.o")) (he (cat work "/hello_link_g.exe"))
+             (rx (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" "examples/hello_pure.aln" "-O2" "-g" "--target" "x86-64-linux" "--out-obj" hx) ""))
+             (ra (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" "examples/hello_pure.aln" "-O2" "-g" "--target" "aarch64-linux" "--out-obj" ha) ""))
+             (re (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" "examples/hello_pure.aln" "-O2" "-g" "--link-exe" he) ""))
+             (f-hx (if (fx= (at rx 0) 0)
+                     (fx+ (w16-check-one-obj-lam dd nm hx "simd-summary.lambda1" "lambda.lambda1" "1" 0 "W16 -g obj: hello_pure x86-64 ELF preserves simd-summary.lambda1 & shakes xclo_lam_*_1")
+                          (w16-check-one-obj-lam dd nm hx "toplevel.lambda2" "lambda.lambda2" "2" 0 "W16 -g obj: hello_pure x86-64 ELF preserves toplevel.lambda2 & shakes xclo_lam_*_2"))
+                     (report nil "W16 -g obj: hello_pure x86-64 ELF compile" (at rx 2))))
+             (f-ha (if (fx= (at ra 0) 0)
+                     (fx+ (w16-check-one-obj-lam dd nm ha "simd-summary.lambda1" "lambda.lambda1" "1" 0 "W16 -g obj: hello_pure AArch64 ELF preserves simd-summary.lambda1 & shakes xclo_lam_*_1")
+                          (w16-check-one-obj-lam dd nm ha "toplevel.lambda2" "lambda.lambda2" "2" 0 "W16 -g obj: hello_pure AArch64 ELF preserves toplevel.lambda2 & shakes xclo_lam_*_2"))
+                     (report nil "W16 -g obj: hello_pure AArch64 ELF compile" (at ra 2))))
+             (f-hm (fx+ (w16-check-one-obj-lam dd nm hg-macho "simd-summary.lambda1" "lambda.lambda1" "1" 0 "W16 -g obj: hello_pure AArch64 Mach-O preserves simd-summary.lambda1 & shakes xclo_lam_*_1")
+                        (w16-check-one-obj-lam dd nm hg-macho "toplevel.lambda2" "lambda.lambda2" "2" 0 "W16 -g obj: hello_pure AArch64 Mach-O preserves toplevel.lambda2 & shakes xclo_lam_*_2")))
+             (f-he (if (fx= (at re 0) 0)
+                     (fx+ (w16-check-one-obj-lam dd nm he "simd-summary.lambda1" "lambda.lambda1" "1" 0 "W16 -g --link-exe: hello_pure preserves simd-summary.lambda1 & shakes xclo_lam_*_1")
+                          (w16-check-one-obj-lam dd nm he "toplevel.lambda2" "lambda.lambda2" "2" 0 "W16 -g --link-exe: hello_pure preserves toplevel.lambda2 & shakes xclo_lam_*_2"))
+                     (report nil "W16 -g --link-exe: hello_pure compile" (at re 2))))
+             (lsrc (cat work "/w16_lam_obj.aln")) (_wl (write-file lsrc (w16-lam-obj-src)))
+             (lx0 (cat work "/w16_lam_x64.o")) (lxg (cat work "/w16_lam_x64_g.o"))
+             (lm0 (cat work "/w16_lam_m64.o")) (lmg (cat work "/w16_lam_m64_g.o"))
+             (cx0 (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" lsrc "-O2" "--target" "x86-64-linux" "--out-obj" lx0) ""))
+             (cxg (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" lsrc "-O2" "-g" "--target" "x86-64-linux" "--out-obj" lxg) ""))
+             (cm0 (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" lsrc "-O2" "--target" "aarch64-apple-darwin" "--out-obj" lm0) ""))
+             (cmg (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" lsrc "-O2" "-g" "--target" "aarch64-apple-darwin" "--out-obj" lmg) ""))
+             (exd0 (if (fx= (at cx0 0) 0) (elf64-data-bytes (read-file lx0)) ""))
+             (exdg (if (fx= (at cxg 0) 0) (elf64-data-bytes (read-file lxg)) ""))
+             (mxd0 (if (fx= (at cm0 0) 0) (macho-data-bytes (read-file lm0)) ""))
+             (mxdg (if (fx= (at cmg 0) 0) (macho-data-bytes (read-file lmg)) ""))
+             (f-par (report (and (fx= (at cx0 0) 0) (fx= (at cxg 0) 0) (fx= (at cm0 0) 0) (fx= (at cmg 0) 0)
+                                 (fx> (len exd0) 0) (equal exd0 exdg) (fx> (len mxd0) 0) (equal mxd0 mxdg))
+                            "W16 -g obj: capturing-lambda plain-vs-g .data byte parity on x86-64 ELF and AArch64 Mach-O"
+                            (cat "elf=" (str (len exd0)) "/" (str (len exdg)) " macho=" (str (len mxd0)) "/" (str (len mxdg)))))
+             (f-lx (w16-check-one-obj-lam dd nm lxg "outer-cap.lambda0" "lambda.lambda0" "0" 5
+                     "W16 -g obj: capturing lambda x86-64 ELF keeps outer-cap.lambda0 & DW_AT_decl_line (5)"))
+             (f-lm (w16-check-one-obj-lam dd nm lmg "outer-cap.lambda0" "lambda.lambda0" "0" 5
+                     "W16 -g obj: capturing lambda AArch64 Mach-O keeps outer-cap.lambda0 & DW_AT_decl_line (5)"))
+             (bsrc (cat work "/w16_lam_lib.aln")) (_wb (write-file bsrc (w16-lam-lib-src)))
+             (bx (cat work "/w16_lam_lib_x64.o")) (bm (cat work "/w16_lam_lib_m64.o"))
+             (cbx (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" bsrc "-O2" "-g" "--lib" "--target" "x86-64-linux" "--out-obj" bx) ""))
+             (cbm (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" bsrc "-O2" "-g" "--lib" "--target" "aarch64-apple-darwin" "--out-obj" bm) ""))
+             (f-bx (if (fx= (at cbx 0) 0)
+                     (w16-check-one-obj-lam dd nm bx "lib-cap.lambda0" "lambda.lambda0" "0" 6
+                       "W16 -g --lib: x86-64 ELF keeps lib-cap.lambda0 & DW_AT_decl_line (6)")
+                     (report nil "W16 -g --lib: x86-64 ELF compile" (at cbx 2))))
+             (f-bm (if (fx= (at cbm 0) 0)
+                     (w16-check-one-obj-lam dd nm bm "lib-cap.lambda0" "lambda.lambda0" "0" 6
+                       "W16 -g --lib: AArch64 Mach-O keeps lib-cap.lambda0 & DW_AT_decl_line (6)")
+                     (report nil "W16 -g --lib: AArch64 Mach-O compile" (at cbm 2)))))
+        (fx+ (fx+ (fx+ f-hx f-ha) (fx+ (fx+ f-hm f-he) f-par)) (fx+ (fx+ f-lx f-lm) (fx+ f-bx f-bm)))))))
+
+;; Regression gates pinning: (a) `hello_darwin_a64` `__DATA,__data` <= 1,560 B (pinning unreferenced `xclo_lam_*`
+;; shaking: 1,520 B vs 1,600 B without lambda filter) with exact plain-vs-`-g` byte parity, (b) `deltablue_o2_a64`
+;; binary size <= 154,656 B (single-site `one1` R3IP guard), and (c) `-g` object-file lambda-owner DWARF + `.symtab`.
+(def- w16-check-perf-guard-gates ((alien str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ho (cat work "/hello_darwin_a64.o"))
+         (hg (cat work "/hello_darwin_a64_g.o"))
+         (rh (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" "examples/hello_pure.aln" "-O2" "--target" "aarch64-apple-darwin" "--out-obj" ho) ""))
+         (rg (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" "examples/hello_pure.aln" "-O2" "-g" "--target" "aarch64-apple-darwin" "--out-obj" hg) ""))
+         (hd (if (fx= (at rh 0) 0) (macho-data-bytes (read-file ho)) ""))
+         (hgd (if (fx= (at rg 0) 0) (macho-data-bytes (read-file hg)) ""))
+         (fh (report (and (fx= (at rh 0) 0) (fx= (at rg 0) 0)
+                          (fx> (len hd) 0) (fx<= (len hd) 1560)
+                          (equal hd hgd))
+                     "W16 fix-forward gate: hello_darwin_a64 __DATA,__data <= 1,560 B (shaken xclo_lam_*) and byte-identical under -g"
+                     (cat "data_len=" (str (len hd)) " g_data_len=" (str (len hgd)) " eq=" (str (equal hd hgd)))))
+         (dbo (cat work "/deltablue_o2_a64.elf"))
+         (rd (sh/exec-cmd (list "timeout" "120" alien "--no-macro-cache" "--file" "bench/perf_guard/awfy/DeltaBlue.aln" "-O2" "--target" "aarch64-linux" "--out-elf" dbo) ""))
+         (dbsz (if (fx= (at rd 0) 0) (len (read-file dbo)) 0))
+         (fd (report (and (fx= (at rd 0) 0) (fx> dbsz 0) (fx<= dbsz 154656))
+                     "W16 fix-forward gate: deltablue_o2_a64 <= 154,656 B (single-site one1 R3IP guard)"
+                     (cat "rc=" (str (at rd 0)) " bytes=" (str dbsz))))
+         (fl (w16-check-obj-dwarf-lam-owners alien work hg)))
+    (fx+ (fx+ fh fd) fl)))
+
+;; CLI entry point running all Wave 16 compiler soundness & cross-target parity gates.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/w16_cnt_bce_uiv2_test"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (_mk (sh/mkdir-p work))
+         (psrc (cat work "/w16_pos.aln"))
+         (eo1 (cat work "/w16_o1.elf")) (ex (cat work "/w16_x64.elf"))
+         (ea (cat work "/w16_a64.elf")) (ew (cat work "/w16.wasm"))
+         (ax (cat work "/w16_pos.airl"))
+         (_wp (write-file psrc (w16-pos-src)))
+         (co1 (sh/exec-cmd (list "timeout" "90" alien "-O1" "--verify-ir" "--file" psrc "--out-elf" eo1) ""))
+         (cx (sh/exec-cmd (list "timeout" "90" alien "-O2" "--verify-ir" "--file" psrc "--out-elf" ex) ""))
+         (ca (sh/exec-cmd (list "timeout" "90" alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" psrc "--out-elf" ea) ""))
+         (cw (sh/exec-cmd (list "timeout" "90" alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" psrc "--out-obj" ew) ""))
+         (axc (sh/exec-cmd (list "timeout" "90" alien "-O2" "--emit-air-l" "--file" psrc "--out" ax) ""))
+         (atxt (if (fx= (at axc 0) 0) (read-file ax) ""))
+         (pin (cat work "/w16_pos_cnt.airl")) (pout (cat work "/w16_pos_cnt_out.airl"))
+         (_wpc (write-file pin (w16-pos-cnt-airl-src)))
+         (rpc (if (sh/exec-p comp)
+                (sh/exec-cmd (list "timeout" "60" comp "--call" "xa-air-dsb-opt-airl-file" "--arg" pin "--arg" pout) "")
+                (vec 1 "" "missing compiler")))
+         (ptxt (if (fx= (at rpc 0) 0) (read-file pout) ""))
+         (sfwd (airl-fn-slice ptxt "cnt_fwd_ok"))
+         (scub (airl-fn-slice ptxt "cnt_fwd_cntub_only"))
+         (sbwd (airl-fn-slice ptxt "cnt_bwd_ok"))
+         (sung (airl-fn-slice ptxt "cnt_ung_ctrl"))
+         (swide (cat (airl-fn-slice atxt "w16m/wide-shl9") (airl-fn-slice atxt "w16m/wide-step-loop")))
+         (ro1 (if (fx= (at co1 0) 0) (sh/exec-cmd (list eo1 "--call" "main") "") (vec 1 "" "o1 fail")))
+         (rx (if (fx= (at cx 0) 0) (sh/exec-cmd (list ex "--call" "main") "") (vec 1 "" "x64 fail")))
+         (qemu (sh/which "qemu-aarch64"))
+         (ra (cond ((null qemu) (missing-runner "W16 qemu-aarch64 run: qemu-aarch64 not found" (at rx 1)))
+                   ((fx= (at ca 0) 0) (sh/exec-cmd (list qemu ea "--call" "main") ""))
+                   (t (vec 1 "" "a64 compile failed"))))
+         (node-bin (sh/which "node"))
+         (rw (cond ((null node-bin) (missing-runner "W16 Node WASI run: node not found" (at rx 1)))
+                   ((fx= (at cw 0) 0) (sh/exec-cmd (list node-bin "-e" (wasi-js) ew) ""))
+                   (t (vec 1 "" "wasm compile failed"))))
+         (nlx (string-find (at rx 1) "\n" 0))
+         (lx (if (fx>= nlx 0) (sub (at rx 1) 0 nlx) (at rx 1)))
+         (nlw (string-find (at rw 1) "\n" 0))
+         (lw (if (fx>= nlw 0) (sub (at rw 1) 0 nlw) (at rw 1)))
+         (f1 (report (and (fx= (at co1 0) 0) (fx= (at cx 0) 0) (fx= (at ca 0) 0) (fx= (at cw 0) 0)
+                          (fx= (at ro1 0) 0) (fx= (at rx 0) 0) (fx= (at ra 0) 0) (fx= (at rw 0) 0)
+                          (equal (at ro1 1) (at rx 1)) (equal (at rx 1) (at ra 1)) (equal lx lw)
+                          (fx>= (string-find lx "W16=" 0) 0)
+                          (fx>= (string-find lx "WRAP_NEG=1" 0) 0))
+                     "W16 H2 wide-step >2^51 wrap (`WRAP_NEG=1`) + AArch64 32B memcpy tiers: -O1/-O2/x64/AArch64/Wasm32 exact parity"
+                     (cat "o1=" (at ro1 1) " x64=" (at rx 1) " a64=" (at ra 1) " wasm=" lw)))
+         (f2 (report (and (fx= (at axc 0) 0)
+                          (fx> (len sfwd) 0) (fx> (count-sub sfwd "loop-header" 0 0) 0)
+                          (fx= (count-sub sfwd "(trap (sym bounds))" 0 0) 0)
+                          (fx> (len scub) 0) (fx> (count-sub scub "loop-header" 0 0) 0)
+                          (fx= (count-sub scub "(trap (sym bounds))" 0 0) 0)
+                          (fx> (len sbwd) 0) (fx> (count-sub sbwd "loop-header" 0 0) 0)
+                          (fx= (count-sub sbwd "(trap (sym bounds))" 0 0) 0)
+                          (fx> (len sung) 0) (fx> (count-sub sung "loop-header" 0 0) 0)
+                          (fx> (count-sub sung "(trap (sym bounds))" 0 0) 0)
+                          (fx> (len swide) 0) (fx> (count-sub swide "(l.sar " 0 0) 0)
+                          (fx> (count-sub swide "(i 12))" 0 0) 0))
+                     "W16 counted-loop BCE (`cntub|`-only/`cntub|`/`cntlb|`) eliminates loop bounds traps & `wide-shl9` retains 61-bit wrap `(l.sar _ (i 12))` in -O2 AIR-L"
+                     (cat "fwd_lh=" (str (count-sub sfwd "loop-header" 0 0)) " fwd_tr=" (str (count-sub sfwd "(trap (sym bounds))" 0 0))
+                          " cub_lh=" (str (count-sub scub "loop-header" 0 0)) " cub_tr=" (str (count-sub scub "(trap (sym bounds))" 0 0))
+                          " bwd_lh=" (str (count-sub sbwd "loop-header" 0 0)) " bwd_tr=" (str (count-sub sbwd "(trap (sym bounds))" 0 0))
+                          " ung_lh=" (str (count-sub sung "loop-header" 0 0)) " ung_tr=" (str (count-sub sung "(trap (sym bounds))" 0 0))
+                          " wide_len=" (str (len swide)) " wide_sar12=" (str (count-sub swide "(i 12))" 0 0)))))
+         (ain (cat work "/w16_neg.airl")) (aout (cat work "/w16_neg_out.airl"))
+         (_wn (write-file ain (w16-neg-airl-src)))
+         (rn (if (sh/exec-p comp)
+               (sh/exec-cmd (list "timeout" "60" comp "--call" "xa-air-dsb-opt-airl-file" "--arg" ain "--arg" aout) "")
+               (vec 1 "" "missing compiler")))
+         (ntxt (if (fx= (at rn 0) 0) (read-file aout) ""))
+         (f3 (report (and (fx= (at rn 0) 0)
+                          (fx> (count-sub ntxt "(l.ult pn_i lv)" 0 0) 0)
+                          (fx> (count-sub ntxt "(trap (sym bounds))" 0 0) 0))
+                     "W16 H1 negative AIR-L gate: tagged lim 8*(len-1) never elides untagged (l.ult pn_i lv)"
+                     ntxt))
+         (a2i (cat work "/w16_neg_shl3.airl")) (a2o (cat work "/w16_neg_shl3_out.airl"))
+         (_w2 (write-file a2i (w16-neg-shl3-wrap-airl-src)))
+         (r2 (if (sh/exec-p comp)
+               (sh/exec-cmd (list "timeout" "60" comp "--call" "xa-air-dsb-opt-airl-file" "--arg" a2i "--arg" a2o) "")
+               (vec 1 "" "missing compiler")))
+         (t2 (if (fx= (at r2 0) 0) (read-file a2o) ""))
+         (f3b (report (and (fx= (at r2 0) 0)
+                           (fx> (count-sub t2 "(l.ult pn_i blen)" 0 0) 0)
+                           (fx> (count-sub t2 "(trap (sym bounds))" 0 0) 0))
+                      "W16 HIGH-1 negative AIR-L gate: unbounded (l.shl lv 3) never elides (l.ult pn_i blen)"
+                      t2))
+         (a3i (cat work "/w16_neg_unreach.airl")) (a3o (cat work "/w16_neg_unreach_out.airl"))
+         (_w3 (write-file a3i (w16-neg-unreach-dom-airl-src)))
+         (r3 (if (sh/exec-p comp)
+               (sh/exec-cmd (list "timeout" "60" comp "--call" "xa-air-dsb-opt-airl-file" "--arg" a3i "--arg" a3o) "")
+               (vec 1 "" "missing compiler")))
+         (f3c (report (fx= (at r3 0) 0)
+                      "W16 HIGH-2 negative AIR-L gate: unreachable pred to loop header never crashes xa-air-dsb-dom-gt0-p"
+                      (cat (at r3 1) " " (at r3 2))))
+         (a4i (cat work "/w16_neg_disp.airl")) (a4o (cat work "/w16_neg_disp_out.airl"))
+         (_w4 (write-file a4i (w16-neg-disp-false-airl-src)))
+         (r4 (if (sh/exec-p comp)
+               (sh/exec-cmd (list "timeout" "60" comp "--call" "xa-air-dsb-opt-airl-file" "--arg" a4i "--arg" a4o) "")
+               (vec 1 "" "missing compiler")))
+         (t4 (if (fx= (at r4 0) 0) (read-file a4o) ""))
+         (f3d (report (and (fx= (at r4 0) 0)
+                           (fx> (count-sub t4 "(l.ult pn_i lv)" 0 0) 0)
+                           (fx> (count-sub t4 "(trap (sym bounds))" 0 0) 0))
+                      "W16 MEDIUM-1 negative AIR-L gate: lv-bce-disp false arm never proves n1 > 0 for counted BCE"
+                      t4))
+         (f4 (if (sh/exec-p irv)
+               (let ((vx (sh/exec-cmd (list "timeout" "120" irv "--file" psrc "--arch" "x86-64") ""))
+                     (va (sh/exec-cmd (list "timeout" "120" irv "--file" psrc "--arch" "aarch64") "")))
+                 (report (and (fx= (at vx 0) 0) (fx= (at va 0) 0))
+                         "W16 alien-ir-verify x86-64 & aarch64 on w16_pos (incl. AArch64 32B memcpy)"
+                         (cat (at vx 2) " " (at va 2))))
+               0))
+         (st-bin (env-or "ALIEN_SELFTEST_COMPILER" "build/alien-compiler-selftest"))
+         (f-cntf (if (sh/exec-p st-bin)
+                   (let ((rc (sh/exec-cmd (list "timeout" "60" st-bin "--call" "xa-be-x64-w16-cntf-selftest") "")))
+                     (report (and (fx= (at rc 0) 0) (equal (s/trim (at rc 1)) "t"))
+                             "W16 white-box selftest: _cntf sentinel set on cntub|/cntubt|/cntlb| & O(1) fast-exit skips when absent"
+                             (cat (at rc 1) " " (at rc 2))))
+                   (report nil "W16 white-box _cntf selftest binary present" (cat "missing: " st-bin))))
+         (f5 (w16-check-perf-guard-gates alien work))
+         (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f3b)) (fx+ (fx+ f3c f3d) (fx+ (fx+ f4 f-cntf) f5)))))
+    (if (fx= fails 0)
+      (progn (print "w16_cnt_bce_uiv2_test: PASS") 0)
+      (progn (print (cat "w16_cnt_bce_uiv2_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

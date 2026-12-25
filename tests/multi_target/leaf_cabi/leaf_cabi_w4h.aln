@@ -1,0 +1,170 @@
+;;; tests/multi_target/leaf_cabi/leaf_cabi_w4h.aln -- Wave 4H borrowed-slice / read-only LUT / stack-scratch (`<= 256 B`)
+;;; Tier-1 & Tier-2 leaf promoter 3-arch parity & live execution suite.
+;;; Verifies, on `--verify-ir` object builds of `pc_w4h.aln` (15 promoted patterns + 3 negative controls):
+;;;   1. Section 6.3 `qualify.aln --obj` across `x86-64-linux`, `aarch64-linux`, and `x86-64-pc-windows-msvc --win64-leaf-tier2`
+;;;      (100% 3-arch tier parity: 11 Tier-1 + 4 Tier-2 + 3 Tier-0 negative controls, zero calls / zero TC reads on fast
+;;;      ranges, exact `.pdata`/UNWIND_INFO on Win64, exact `xa_lf_fast_*`/`xa_lf_slow_*` 3-arch symbol agreement).
+;;;   2. Live fast-vs-slow parity against independent C references on x86-64-linux (gs:), x86-64-linux --lib-tc=r15,
+;;;      x86-64-linux-android, and freestanding aarch64-linux under qemu-aarch64 (zero TC lookups on every fast call,
+;;;      real Tier-2 bailouts on `w4h_crc32c_dyn` > 256 B / `w4h_bloom_probe` / `w4h_multiarg_compact_skip`).
+;;;   3. Live Win64 COFF ms_abi execution (`--win64-leaf-tier2`, zero TlsGetValue calls, LastError preserved, real bailouts).
+
+(module leaf_cabi_w4h
+  (import sh :as sh)
+  (import str :as s)
+  (export w4h-run)
+
+  (def w4h-chk (st name ok) !io
+    (if ok
+      (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st) (nth 3 st)))
+      (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st) (nth 3 st)))))
+
+  (def w4h-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1) (nth 3 st))))
+
+  (def w4h-opt-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (nth 2 st) (fx+ (nth 3 st) 1))))
+
+  (def w4h-run-cmd (argv) (!fs-ro !exec) (sh/exec-timeout 180 nil argv ""))
+  (def w4h-ok-p (r) (fx= (at r 0) 0))
+  (def w4h-out (r) (cat (at r 1) (at r 2)))
+  (def w4h-fix () "tests/multi_target/fixtures/leaf_cabi")
+
+  (def w4h-tool (env names fbs) (!fs-ro !exec)
+    (let ((v (sh/getenv env))) (if (and (stringp v) (sh/file-p v)) v (w4h-tool-scan names fbs))))
+  (def w4h-tool-scan (names fbs) (!fs-ro !exec)
+    (cond
+      ((pairp names) (let ((p (sh/which (car names)))) (if (and (stringp p) (fx> (len p) 0)) p (w4h-tool-scan (cdr names) fbs))))
+      ((pairp fbs) (if (sh/file-p (car fbs)) (car fbs) (w4h-tool-scan nil (cdr fbs))))
+      (t nil)))
+
+  (def w4h-build-res (alien src tgt flags out) (!fs-ro !exec)
+    (w4h-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
+
+  (def w4h-expect ()
+    "w4h_bloom_probe=1,w4h_crc32c_small=1,w4h_crc32c_dyn=2,w4h_ascii_lower=1,w4h_hdr_u16_le_be=1,w4h_find_byte=1,w4h_memeq_copy=1,w4h_hex_encode_lut=1,w4h_ipv4_parse_lut=1,w4h_b64_decode_lut=1,w4h_ipv6_parse_lut=1,w4h_path_confine=1,w4h_hdr_scratch=1,w4h_nibble_hist=1,w4h_multiarg_compact_skip=2,w4h_neg_escape_scratch=0,w4h_neg_big_scratch=0,w4h_neg_wrap_scratch=0")
+
+  (def w4h-slow-names ()
+    '("w4h_bloom_probe" "w4h_crc32c_small" "w4h_crc32c_dyn" "w4h_ascii_lower"
+      "w4h_hdr_u16_le_be" "w4h_find_byte" "w4h_memeq_copy" "w4h_hex_encode_lut"
+      "w4h_ipv4_parse_lut" "w4h_b64_decode_lut" "w4h_ipv6_parse_lut" "w4h_path_confine"
+      "w4h_hdr_scratch" "w4h_nibble_hist" "w4h_multiarg_compact_skip"))
+
+  (def w4h-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init" "--redefine-sym=alien_last_error=cabi_last_error"))
+      (let ((n (car ns)))
+        (w4h-slow-flags-loop (cdr ns)
+          (cons (cat "--globalize-symbol=xa_lf_slow_" n)
+            (cons (cat "--globalize-symbol=lf_slow_" n)
+              (cons (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n) acc)))))))
+
+  (def w4h-slow-flags () (w4h-slow-flags-loop (w4h-slow-names) nil))
+
+  ;; Run Section 6.3 qualify.aln --obj gate on one target object.
+  (def w4h-qualify (st alien dir tag tgt extra) (!io !fs-ro !exec)
+    (let* ((src (cat (w4h-fix) "/pc_w4h.aln"))
+           (obj (cat dir "/w4h_q_" tag ".o"))
+           (arun (cat alien "-run"))
+           (br (w4h-build-res alien src tgt
+                 (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (qr (if (w4h-ok-p br)
+                 (w4h-run-cmd (list arun "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln" "--obj" obj (w4h-expect)))
+                 br))
+           (ok (and (w4h-ok-p br) (w4h-ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+      (if (not ok) (print (cat "    w4h-qualify-" tag ": rc=" (str (at qr 0)) " " (s/trim (w4h-out qr)))) nil)
+      (w4h-chk st (cat "W4H qualify " tgt ": 15/15 promoted (13 T1 + 2 T2 + 3 neg T0), 0 calls/TC in fast, metadata & unwind clean") ok)))
+
+  ;; Live x86-64 ELF parity arm.
+  (def w4h-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
+    (let* ((src (cat (w4h-fix) "/pc_w4h.aln"))
+           (host (cat (w4h-fix) "/host_w4h.aln"))
+           (stub (cat (w4h-fix) "/cabi_x64_stub.c"))
+           (hobj (cat dir "/w4h_x64_host.o"))
+           (obj (cat dir "/w4h_" tag ".o"))
+           (gobj (cat dir "/w4h_" tag "_g.o"))
+           (exe (cat dir "/w4h_" tag "_exe"))
+           (br (w4h-build-res alien src tgt
+                 (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (hr (cond ((not (w4h-ok-p br)) br)
+                     ((sh/file-p hobj) (vec 0 "" ""))
+                     (t (w4h-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4h-fix)
+                                       "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
+           (gr (if (w4h-ok-p hr) (w4h-run-cmd (append (cons oc (w4h-slow-flags)) (list obj gobj))) hr))
+           (lr (if (w4h-ok-p gr) (w4h-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
+           (rx (if (w4h-ok-p lr) (w4h-run-cmd (list exe)) lr))
+           (ok (and (w4h-ok-p lr) (w4h-ok-p rx) (s/contains (at rx 1) "W4H_OK"))))
+      (if (not ok) (print (cat "    w4h-" tag ": rc=" (str (at rx 0)) " " (s/trim (w4h-out rx)))) nil)
+      (w4h-chk st (cat "W4H live " tag ": --verify-ir, 15/15 borrowed-slice/LUT/stack-scratch/R17 fast == slow == C ref + 2 neg T0") ok)))
+
+  ;; Live freestanding AArch64 parity arm under qemu-aarch64.
+  (def w4h-live-a64 (st alien dir) (!io !fs-ro !exec)
+    (let* ((oc (w4h-tool "OBJCOPY" '("llvm-objcopy" "aarch64-linux-gnu-objcopy")
+                 '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/aarch64-linux-gnu-objcopy")))
+           (clang (w4h-tool "CLANG" '("clang") '("/opt/llvm/bin/clang" "/usr/bin/clang")))
+           (lld (w4h-tool "LLD" '("ld.lld") '("/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld")))
+           (qemu (sh/find-qemu-aarch64)))
+      (if (or (null oc) (null clang) (null lld) (null qemu))
+        (w4h-opt-skip st "W4H live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
+        (let* ((src (cat (w4h-fix) "/pc_w4h.aln"))
+               (host (cat (w4h-fix) "/host_w4h.aln"))
+               (stub (cat (w4h-fix) "/cabi_a64_stub.c"))
+               (obj (cat dir "/w4h_a64.o"))
+               (gobj (cat dir "/w4h_a64_g.o"))
+               (ho (cat dir "/w4h_a64_host.o"))
+               (so (cat dir "/w4h_a64_stub.o"))
+               (exe (cat dir "/w4h_a64_exe"))
+               (br (w4h-build-res alien src "aarch64-linux"
+                     '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
+               (gr (if (w4h-ok-p br) (w4h-run-cmd (append (cons oc (w4h-slow-flags)) (list obj gobj))) br))
+               (hr (if (w4h-ok-p gr)
+                     (w4h-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (w4h-fix)
+                                    "--caps" "io,ffi" "--out-obj" ho "--file" host))
+                     gr))
+               (cr (if (w4h-ok-p hr)
+                     (w4h-run-cmd (list clang "--target=aarch64-linux-gnu"
+                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
+                                    "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
+                     hr))
+               (lr (if (w4h-ok-p cr) (w4h-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
+               (rx (if (w4h-ok-p lr) (w4h-run-cmd (list qemu exe)) lr))
+               (ok (and (w4h-ok-p lr) (w4h-ok-p rx) (s/contains (at rx 1) "W4H_OK"))))
+          (if (not ok) (print (cat "    w4h-a64: rc=" (str (at rx 0)) " " (s/trim (w4h-out rx)))) nil)
+          (w4h-chk st "W4H live aarch64-linux (qemu-aarch64): --verify-ir, 15/15 0-TLS fast paths + real Tier-2 bailouts + 2 neg T0" ok)))))
+
+  ;; Live Win64 COFF ms_abi parity arm.
+  (def w4h-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
+    (let* ((src (cat (w4h-fix) "/pc_w4h.aln"))
+           (host (cat (w4h-fix) "/host_w4h_win64.aln"))
+           (bridge (cat (w4h-fix) "/win64_msabi_bridge.c"))
+           (obj (cat dir "/w4h_win64.obj"))
+           (hobj (cat dir "/w4h_win64_host.o"))
+           (exe (cat dir "/w4h_win64_exe"))
+           (br (w4h-build-res alien src "x86-64-pc-windows-msvc"
+                 '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--win64-leaf-tier2") obj))
+           (hr (if (w4h-ok-p br)
+                 (w4h-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4h-fix)
+                                "--caps" "io,fs-ro,ffi" "--out-obj" hobj "--file" host))
+                 br))
+           (cr (if (w4h-ok-p hr) (w4h-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj bridge "-lm" "-pthread")) hr))
+           (rx (if (w4h-ok-p cr) (w4h-run-cmd (list exe obj)) cr))
+           (ok (and (w4h-ok-p cr) (w4h-ok-p rx) (s/contains (at rx 1) "W4H_WIN64_OK"))))
+      (if (not ok) (print (cat "    w4h-win64: rc=" (str (at rx 0)) " " (s/trim (w4h-out rx)))) nil)
+      (w4h-chk st "W4H live Win64 COFF ms_abi (--win64-leaf-tier2): --verify-ir, 15/15 zero-TlsGetValue + LastError + real Tier-2 bailouts" ok)))
+
+  ;; Entrypoint called by tests/multi_target/leaf_cabi/leaf_cabi_test.aln.
+  (def w4h-run (st _comp alien dir) (!io !fs !fs-ro !exec)
+    (let ((oc (w4h-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
+          (gcc (w4h-tool "CC" '("gcc" "cc" "clang") '("/usr/bin/gcc" "/usr/bin/cc" "/usr/bin/clang"))))
+      (if (or (null oc) (null gcc))
+        (w4h-skip st "W4H live parity suite" "objcopy or gcc")
+        (let* ((s1 (w4h-qualify st alien dir "x64" "x86-64-linux" nil))
+               (s2 (w4h-qualify s1 alien dir "a64" "aarch64-linux" nil))
+               (s3 (w4h-qualify s2 alien dir "w64" "x86-64-pc-windows-msvc" '("--win64-leaf-tier2")))
+               (s4 (w4h-live-x64 s3 alien oc gcc dir "sysv" "x86-64-linux" nil))
+               (s5 (w4h-live-x64 s4 alien oc gcc dir "r15" "x86-64-linux" '("--lib-tc=r15")))
+               (s6 (w4h-live-x64 s5 alien oc gcc dir "android" "x86-64-linux-android" nil))
+               (s7 (w4h-live-a64 s6 alien dir)))
+          (w4h-live-win64 s7 alien gcc dir))))))

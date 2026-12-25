@@ -96,7 +96,7 @@ On the exact pushed tree (rebased onto 800a42c216, with compiler and tools rebui
 - uk_vmm.c is 1,099 LOC and 49,733 B, with 0 lines over 120 columns.
 
 Earlier on the identical pre-rebase payload:
-- tests/multi_target/alienos_target_test.aln with live A64 required: 81/81 PASS.
+- tests/multi_target/freestanding/alienos_target_test.aln with live A64 required: 81/81 PASS.
 - sync-doc-links check: 0 drift.
 - check-oss-hygiene: STRICT_IP_HITS=0, ASCII only.
 - alien-fmt check, gofmt and go vet: all clean.

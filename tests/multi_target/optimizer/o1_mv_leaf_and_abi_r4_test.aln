@@ -1,0 +1,512 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/optimizer/o1_mv_leaf_and_abi_r4_test.aln -- multi-target verification for:
+;;;   1. Self-recursive `_rmv` functions with `!i32-vec`, `!i64-vec`, `!f64-vec`, `!u8-vec` at pos 0, mid, and last
+;;;      (including >=64-fn empty-inline-plan `-O2` modules): exact `(abi ...)` + `raw-mv` preservation on x86-64,
+;;;      GC64K, AArch64, and Wasm32.
+;;;   2. `xa-be-x64-crf-*` R4 compliance: never emits unframed `push r12`/`r13` on trap-free leaves; standalone
+;;;      `alien-ir-verify --file` passes on both the minimal repro and `lib/num/linalg_decomp.aln`.
+;;;   3. `-O1` unboxed closed-world `(values ...)` returns (`_rmv`): 0 B/call heap delta at `-O1` and `-O2` across
+;;;      <64-fn and >=64-fn modules, with `eq` identity and IEEE-754 `-0.0`/NaN parity across targets.
+;;;   4. `-O1` tiny closed-world leaf `def-` inlining: 0 B/iter allocation on `f64` leaf loops at `-O1` and `-O2`,
+;;;      call elimination verified via `objdump`, exact sNaN bit preservation, and cross-target parity.
+;;; Usage: ./tests/multi_target/optimizer/o1_mv_leaf_and_abi_r4_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import runner_fixtures :only (safe-home-bin))
+(import mt_test_helpers :only (line1 report))
+
+;; Build `n` public filler functions so the module crosses the >=64-fn parallel M4b threshold with an empty inline plan.
+(def- pad-fns ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (pad-fns (fx+ i 1) n (cat acc "(def pad-" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n"))))
+
+;; Source 1: >=64-fn module with self-recursive `_rmv` helpers taking `!i32/!i64/!f64/!u8-vec` at pos 0, mid, and last.
+(def- bug1-src () -> str
+  (cat
+    (pad-fns 0 66 "")
+    "(def- rec-i32-first ((v !i32-vec) (i i64) (acc i64)) -> (values i32-vec i64)\n"
+    "  (if (fx<= i 0) (values v acc)\n"
+    "    (let* ((k (fx- i 1)) (x (i32-vec-ref v k)) ((v2 !i32-vec) (i32-vec-set v k (fx+ x 1))))\n"
+    "      (rec-i32-first v2 k (fx+ acc x)))))\n"
+    "(def- rec-i64-mid ((i i64) (v !i64-vec) (acc i64)) -> (values i64-vec i64)\n"
+    "  (if (fx<= i 0) (values v acc)\n"
+    "    (let* ((k (fx- i 1)) (x (i64-vec-ref v k)) ((v2 !i64-vec) (i64-vec-set v k (fx+ x 2))))\n"
+    "      (rec-i64-mid k v2 (fx+ acc x)))))\n"
+    "(def- rec-f64-last ((i i64) (acc f64) (v !f64-vec)) -> (values f64-vec f64)\n"
+    "  (if (fx<= i 0) (values v acc)\n"
+    "    (let* ((k (fx- i 1)) (x (f64-vec-ref v k)) ((v2 !f64-vec) (f64-vec-set v k (f64+ x 1.0))))\n"
+    "      (rec-f64-last k (f64+ acc x) v2))))\n"
+    "(def- rec-u8-first ((v !u8-vec) (i i64) (acc i64)) -> (values u8-vec i64)\n"
+    "  (if (fx<= i 0) (values v acc)\n"
+    "    (let* ((k (fx- i 1)) (x (u8-vec-ref v k)) ((v2 !u8-vec) (u8-vec-set v k (fxand (fx+ x 3) 255))))\n"
+    "      (rec-u8-first v2 k (fx+ acc x)))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let ((res (bind (v1 s1) (rec-i32-first (i32-vec-make 8 1) 8 0)\n"
+    "               (bind (v2 s2) (rec-i64-mid 8 (i64-vec-make 8 2) 0)\n"
+    "                 (bind (v3 s3) (rec-f64-last 8 0.0 (f64-vec-make 8 3.0))\n"
+    "                   (bind (v4 s4) (rec-u8-first (u8-vec-make 8 4) 8 0)\n"
+    "                     (fx+ (fx+ s1 s2) (fx+ (f64->int s3) (fx+ s4 (fx+ (i32-vec-ref v1 0) (u8-vec-ref v4 0)))))))))))\n"
+    "    (print res) 0))\n"
+    "(main)\n"))
+
+;; Source 2: minimal closed-world trap-free leaf that exhausts caller-saved GPRs and needs callee-saved spills.
+(def- bug2-src () -> str
+  (cat
+    "(def- crf-leaf ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> i64\n"
+    "  (if (fx<= n 0)\n"
+    "    (fx+ (fx+ a b) (fx+ (fx+ c d) e))\n"
+    "    (let* ((x1 (fx+ a (fx* n 3))) (x2 (fx+ b (fx* n 5))) (x3 (fx+ c (fx* n 7)))\n"
+    "           (x4 (fx+ d (fx* n 11))) (x5 (fx+ e (fx* n 13))) (x6 (fx+ x1 x2))\n"
+    "           (x7 (fx+ x3 x4)) (x8 (fx+ x5 x6)) (x9 (fx+ x7 x8)) (x10 (fx+ x9 x1))\n"
+    "           (x11 (fx+ x10 x2)) (x12 (fx+ x11 x3)))\n"
+    "      (crf-leaf (fx- n 1) (fxxor x6 x12) (fxxor x7 x11) (fxxor x8 x10) (fxxor x9 x5) (fxxor x4 x1)))))\n"
+    "(def main () -> i64 (crf-leaf 10 1 2 3 4 5))\n"))
+
+;; Source 3: >=64-fn module exercising `-O1` unboxed `_rmv` returns (2/3/4 lanes + const-mix + eq) and tiny leaf inlining.
+(def- o1-perf-src () -> str
+  (cat
+    "(module o1p (export finite-ok)\n"
+    "  (def finite-ok ((x f64)) -> bool (f64= (f64- x x) 0.0)))\n"
+    "(import o1p :as p)\n"
+    (pad-fns 0 66 "")
+    "(def- flux2 ((a f64) (b f64) (k i64)) -> (values f64 f64)\n"
+    "  (let* ((s (f64+ a b)) (d (f64- a b)) (p1 (f64* s 0.5)) (q1 (f64* d 0.25)))\n"
+    "    (if (fx= (fxand k 1) 0) (values (f64+ p1 0.125) (f64- q1 0.0625)) (values (f64- p1 0.0625) (f64+ q1 0.125)))))\n"
+    "(def- flux3 ((a f64) (b f64) (c f64)) -> (values bool f64 f64 f64)\n"
+    "  (if (f64< a -1000.0) (values nil 0.0 0.0 0.0)\n"
+    "    (values t (f64+ a b) (f64- b c) (f64* (f64+ a c) 0.5))))\n"
+    "(def- mv-loop ((n i64) (x f64) (y f64) (z f64)) -> f64\n"
+    "  (if (fx<= n 0) (f64+ x (f64+ y z))\n"
+    "    (bind (u v) (flux2 x y n)\n"
+    "      (bind (ok r0 r1 r2) (flux3 u v z)\n"
+    "        (mv-loop (fx- n 1) (if (and ok (p/finite-ok r0)) (f64* r0 0.5) 0.0) (f64* r1 0.25) (f64* r2 0.25))))))\n"
+    "(def- lerp-in ((a f64) (b f64) (t f64)) -> f64 (f64+ a (f64* t (f64- b a))))\n"
+    "(def- leaf-loop ((n i64) (x f64)) -> f64\n"
+    "  (if (fx<= n 0) x (leaf-loop (fx- n 1) (lerp-in x 1.0 0.001))))\n"
+    "(def- keep-f ((a f64)) -> f64 a)\n"
+    "(def- g4-undef ((q f64) z c)\n"
+    "  (if c (let* ((d (keep-f q)) (d2 (keep-f d))) (list d (f64+ d2 z))) (list q)))\n"
+    "(def eq-chain (p q)\n"
+    "  (let* ((b (keep-f (f64+ p q))) (b2 (keep-f b))) (eq b b2)))\n"
+    "(def eq-f64-id (p)\n"
+    "  (let ((b (keep-f (f64 p)))) (eq b p)))\n"
+    "(def- with-list ((a f64) (b f64)) -> (values f64 (list f64))\n"
+    "  (let ((x (f64* a b))) (values x (list x))))\n"
+    "(def- with-vec ((a f64) (b f64)) -> (values f64 (vec any))\n"
+    "  (let ((x (f64* a b))) (values x (vec 1 x))))\n"
+    "(def- same-box ((a f64) (b f64)) -> (values f64 f64)\n"
+    "  (let ((x (f64* a b))) (values x x)))\n"
+    "(def- v2-tier1 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64)) -> f64\n"
+    "  (bind (u v) (flux2 a0 a1 0)\n"
+    "    (f64+ u (f64+ v (f64+ (f64* a2 10.0) (f64+ (f64* a3 100.0) (f64+ (f64* a4 1000.0)\n"
+    "      (f64+ (f64* a5 10000.0) (f64+ (f64* a6 100000.0) (f64+ (f64* a7 1000000.0)\n"
+    "        (f64+ (f64* a8 10000000.0) (f64* a9 100000000.0))))))))))))\n"
+    "(def- v2-tier2 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "                (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)) -> f64\n"
+    "  (bind (u v) (flux2 a0 a1 0)\n"
+    "    (f64+ u (f64+ v (f64+ a2 (f64+ a3 (f64+ a4 (f64+ a5 (f64+ a6 (f64+ a7\n"
+    "      (f64+ a8 (f64+ a9 (f64+ a10 (f64+ a11 (f64+ a12 (f64+ a13 (f64+ a14 a15)))))))))))))))))\n"
+    "(def call-v2-cross-chunk () -> (list i64)\n"
+    "  (let* ((v0 1.0) (v1 2.0) (v2 3.0) (v3 4.0) (v4 5.0) (v5 6.0) (v6 7.0) (v7 8.0) (v8 9.0) (v9 10.0)\n"
+    "         (r1 (v2-tier1 v9 v8 v7 v6 v5 v4 v3 v2 v1 v0))\n"
+    "         (r2 (v2-tier2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))\n"
+    "    (list (f64->int (f64* r1 16.0)) (f64->int (f64* r2 16.0)))))\n"
+    "(def- bt-leaf ((v (vec i64)) (i i64)) -> i64 (vec-ref v i))\n"
+    "(def- bt-mid ((v (vec i64)) (i i64)) -> i64 (fx+ 1 (bt-leaf v i)))\n"
+    "(def bt-entry () -> i64 (fx+ 2 (bt-mid (vec 10 20) 99)))\n"
+    "(def probe-mv ((n i64)) -> f64 (mv-loop n 1.0 0.5 0.25))\n"
+    "(def probe-leaf ((n i64)) -> f64 (leaf-loop n 0.0))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((m1 (mv-loop 200 1.0 0.5 0.25))\n"
+    "         (l1 (leaf-loop 200 0.0))\n"
+    "         (sn (f64->bits (keep-f (bits->f64 9218868437227405313))))\n"
+    "         (nz (f64->bits (keep-f -0.0)))\n"
+    "         (u1 (g4-undef 1.5 1.0 t))\n"
+    "         (u2 (g4-undef 2.5 1.0 nil))\n"
+    "         (e1 (eq-chain 1.5 2.25))\n"
+    "         (e2 (eq-f64-id (f64+ 1.0 2.0)))\n"
+    "         (eq-l (bind (p l) (with-list 3.0 4.0) (eq p (car l))))\n"
+    "         (eq-v (bind (p v) (with-vec 3.0 4.0) (eq p (vec-ref v 1))))\n"
+    "         (eq-s (bind (p q) (same-box 3.0 4.0) (eq p q)))\n"
+    "         (v2cc (call-v2-cross-chunk)))\n"
+    "    (print (list (f64->int (f64* m1 1000000.0)) (f64->int (f64* l1 1000000.0)) sn nz u1 u2 e1 e2 eq-l eq-v eq-s v2cc))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Minimal WASI runner for `node <harness.mjs> <file.wasm>`.
+(def- wasi-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+    "let inst;\n"
+    "const u8 = () => new Uint8Array(inst.exports.memory.buffer);\n"
+    "const dv = () => new DataView(inst.exports.memory.buffer);\n"
+    "const imp = {wasi_snapshot_preview1: {\n"
+    "  fd_write(fd, iov, n, nw) { let t = 0; for (let i = 0; i < n; i++, iov += 8) {\n"
+    "    const p = dv().getUint32(iov, true), l = dv().getUint32(iov + 4, true);\n"
+    "    fs.writeSync(fd === 2 ? 2 : 1, u8().subarray(p, p + l)); t += l; }\n"
+    "    dv().setUint32(nw, t, true); return 0; },\n"
+    "  fd_read(fd, iov, n, nr) { dv().setUint32(nr, 0, true); return 0; },\n"
+    "  clock_time_get(id, pr, out) { dv().setBigUint64(out, process.hrtime.bigint(), true); return 0; },\n"
+    "  proc_exit(c) { throw Object.assign(new Error('exit'), {code: c}); }}};\n"
+    "inst = new WebAssembly.Instance(mod, imp);\n"
+    "let rc = 0;\n"
+    "try { inst.exports._start(); } catch (e) { if (e.code === undefined) throw e; rc = e.code; }\n"
+    "process.exit(rc);\n"))
+
+;; Parse decimal integer starting at `i` in `s`.
+(def- parse-dec ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57)) (parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc)))
+
+;; Extract ALLOC_BYTES integer from `--gc-stats` stderr, or -1 if missing.
+(def- gc-alloc-bytes ((err str)) -> i64
+  (let ((i (string-find err "ALLOC_BYTES=" 0)))
+    (if (fx< i 0) -1 (parse-dec err (fx+ i 12) 0))))
+
+;; Run a native/emulated/Wasm build and verify stdout matches `want`.
+(def- run-parity ((label str) (build-cmd (list str)) (run-cmd (list str)) (want str)) -> i64 (!exec !io)
+  (let ((b (sh/exec-cmd build-cmd "")))
+    (if (not (fx= (at b 0) 0))
+      (report nil label (cat "compile failed: " (at b 2)))
+      (let* ((r (sh/exec-cmd run-cmd ""))
+             (got (line1 (at r 1))))
+        (report (and (fx= (at r 0) 0) (equal got want)) label (cat "rc=" (str (at r 0)) " got=" got " want=" want " err=" (at r 2)))))))
+
+;; Locate `qemu-aarch64` via `sh/which` or a vetted `$HOME/bin` / `$HOME/.local/bin` without hardcoding usernames.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let ((q0 (sh/which "qemu-aarch64")))
+    (if (not (null q0)) q0 (safe-home-bin "qemu-aarch64"))))
+
+;; Extract disassembly body of function symbol prefix `pfx` (e.g. "<rec-i32-first.lambda") from `dump`.
+(def- objdump-fn ((dump str) (pfx str)) -> str
+  (let ((i0 (string-find dump pfx 0)))
+    (if (fx< i0 0)
+      ""
+      (let ((i1 (string-find dump "\n\n" i0)))
+        (if (fx> i1 i0) (sub dump i0 i1) (sub dump i0 (len dump)))))))
+
+;; True when every `_rmv` lambda worker named in `pfxs` exists in `dump` and uses 0 legacy `%gs:0xd8` TC multi-returns.
+(def- raw-mv-workers-ok-p ((dump str) (pfxs (list str))) -> bool
+  (if (null pfxs)
+    t
+    (let ((b (objdump-fn dump (car pfxs))))
+      (and (fx> (len b) 0) (not (s/contains b "%gs:0xd8")) (raw-mv-workers-ok-p dump (cdr pfxs))))))
+
+;; Check section 1: Bug #1 (`_rmv` + `!*-vec` + >=64-fn empty-plan `-O2` `raw-mv`).
+(def- test-bug1 ((tmp str) (js str) (qemu (? str)) (node (? str))) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/bug1.aln"))
+         (_ (write-file src (bug1-src)))
+         (want "89")
+         (b1 (cat tmp "/b1_o1"))
+         (b2 (cat tmp "/b1_o2"))
+         (ba (cat tmp "/b1_a64"))
+         (bw (cat tmp "/b1.wasm"))
+         (f0 (run-parity "bug1 x86-64 -O1 --verify-ir" (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1) (list b1) want))
+         (f1 (run-parity "bug1 x86-64 -O2 -g --verify-ir" (list "./build/alien" "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) (list b2) want))
+         (f2 (run-parity "bug1 x86-64 -O2 GC64K" (list "./build/alien" "-O2" "--file" src "--bin" b2) (list b2 "--gc-size" "65536") want))
+         (od (sh/which "objdump"))
+         (f3 (if (null od)
+               (progn (print "[SKIP] bug1 objdump raw-mv check: objdump not found") 0)
+               (let* ((r (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--file" src "--bin" b2) ""))
+                      (d (sh/exec-cmd (list od "-d" b2) ""))
+                      (ok (and (fx= (at r 0) 0) (fx= (at d 0) 0)
+                               (raw-mv-workers-ok-p (at d 1)
+                                 (list "<rec-i32-first.lambda" "<rec-i64-mid.lambda"
+                                       "<rec-f64-last.lambda" "<rec-u8-first.lambda")))))
+                 (report ok "bug1 >=64-fn empty-plan -O2 keeps 0 %gs:0xd8 raw-mv" "found %gs:0xd8 or missing _rmv worker"))))
+         (f4 (if (null qemu)
+               (progn (print "[SKIP] bug1 AArch64 -O2: qemu-aarch64 not found") 0)
+               (run-parity "bug1 AArch64 -O2 --verify-ir"
+                 (list "./build/alien" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--bin" ba) (list qemu ba) want)))
+         (f5 (if (null node)
+               (progn (print "[SKIP] bug1 Wasm32 -O2: node not found") 0)
+               (run-parity "bug1 Wasm32 -O2"
+                 (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--file" src "--out-obj" bw) (list node js bw) want))))
+    (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) (fx+ f4 f5)))))
+
+;; Check section 2: Bug #2 (`xa-be-x64-crf-*` R4 compliance on minimal repro + `lib/num/linalg_decomp.aln`).
+(def- test-bug2 ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat tmp "/bug2.aln"))
+         (mir (cat tmp "/bug2.mir"))
+         (_ (write-file src (bug2-src)))
+         (dm (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-dump-air-mir-to" "--aln-file-arg" src "--arg" mir) ""))
+         (mtxt (if (fx= (at dm 0) 0) (read-file mir) ""))
+         (no-push (and (fx= (at dm 0) 0) (not (s/contains mtxt "\n(18 12)\n")) (not (s/contains mtxt "\n(18 13)\n"))))
+         (f0 (report no-push "bug2 MIR contains 0 unframed push r12/r13" (at dm 2)))
+         (v1 (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
+         (f1 (report (fx= (at v1 0) 0) "bug2 standalone alien-ir-verify on minimal repro" (at v1 2)))
+         (v2 (sh/exec-cmd (list "./build/alien-ir-verify" "--lib-dir" "lib" "--file" "lib/num/linalg_decomp.aln") ""))
+         (f2 (report (fx= (at v2 0) 0) "bug2 standalone alien-ir-verify on lib/num/linalg_decomp.aln" (at v2 2))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Check zero per-iteration heap allocation delta between 100,000 and 200,000 iterations of entry `fn` on `bin`.
+(def- check-zero-alloc ((label str) (bin str) (fn str)) -> i64 (!io !exec)
+  (let* ((r1 (sh/exec-cmd (list bin "--gc-stats" "--call" fn "--args" "(100000)") ""))
+         (r2 (sh/exec-cmd (list bin "--gc-stats" "--call" fn "--args" "(200000)") ""))
+         (a1 (gc-alloc-bytes (at r1 2)))
+         (a2 (gc-alloc-bytes (at r2 2)))
+         (ok (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx> a1 0) (fx= a1 a2))))
+    (report ok label (cat "a1=" (str a1) " a2=" (str a2)))))
+
+;; Verify `bin --call bt-entry` exits 1 with exact `at bt-leaf`, `at bt-mid`, `at bt-entry` backtrace order.
+(def- check-ge64-bt ((label str) (bin str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list bin "--call" "bt-entry") ""))
+         (e (at r 2))
+         (i0 (string-find e "Index out of bounds" 0))
+         (i1 (if (fx>= i0 0) (string-find e "  at bt-leaf\n" i0) -1))
+         (i2 (if (fx>= i1 0) (string-find e "  at bt-mid\n" i1) -1))
+         (i3 (if (fx>= i2 0) (string-find e "  at bt-entry\n" i2) -1))
+         (ok (and (fx= (at r 0) 1) (fx>= i3 0))))
+    (report ok label e)))
+
+;; Check sections 3 & 4: `-O1` parallel fused + `--verify-ir` `_rmv`, tiny leaf inlining, `eq`, backtraces, and parity.
+(def- test-o1-mv-and-leaf ((tmp str) (js str) (qemu (? str)) (node (? str))) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/o1p.aln"))
+         (_ (write-file src (o1-perf-src)))
+         (b1 (cat tmp "/o1p_o1"))
+         (b1v (cat tmp "/o1p_o1v"))
+         (b2 (cat tmp "/o1p_o2"))
+         (ba1 (cat tmp "/o1p_a1"))
+         (bw1 (cat tmp "/o1p_w1.wasm"))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "-g" "--file" src "--bin" b1) ""))
+         (c1v (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" b1v) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1) "") (vec 1 "" (at c1 2))))
+         (want (line1 (at r1 1)))
+         (f0 (report (and (fx= (at c1 0) 0) (fx= (at r1 0) 0)
+                      (s/contains want "9218868437227405313 9223372036854775808 (1.5 2.5) (2.5) nil nil t t t (1975308637 2149)"))
+               "o1-mv-leaf x86-64 -O1 parallel fused preserves sNaN, -0.0, g4, eq identity, and cross-chunk v2 ABI" want))
+         (f0v (report (fx= (at c1v 0) 0) "o1-mv-leaf x86-64 -O1 --verify-ir compile" (at c1v 2)))
+         (f0p (run-parity "o1-mv-leaf x86-64 -O1 --verify-ir parity" (list "true") (list b1v) want))
+         (f1 (run-parity "o1-mv-leaf x86-64 -O2 --verify-ir parity" (list "true") (list b2) want))
+         (f2 (run-parity "o1-mv-leaf x86-64 -O1 GC64K parity" (list "true") (list b1 "--gc-size" "65536") want))
+         (f3 (check-zero-alloc "o1-mv >=64-fn -O1 parallel fused 0 B/call on 2+4-lane (values ...)" b1 "probe-mv"))
+         (f4 (check-zero-alloc "o1-mv >=64-fn -O2 0 B/call on 2+4-lane (values ...)" b2 "probe-mv"))
+         (f5 (check-zero-alloc "o1-leaf >=64-fn -O1 parallel fused 0 B/iter on lerp-in loop" b1 "probe-leaf"))
+         (f6 (check-zero-alloc "o1-leaf >=64-fn -O2 0 B/iter on lerp-in loop" b2 "probe-leaf"))
+         (fbt1 (check-ge64-bt "o1-bt >=64-fn -O1 parallel fused preserves bt-leaf/bt-mid/bt-entry frames" b1))
+         (fbt2 (check-ge64-bt "o1-bt >=64-fn -O1 --verify-ir preserves bt-leaf/bt-mid/bt-entry frames" b1v))
+         (od (sh/which "objdump"))
+         (f7 (if (null od)
+               (progn (print "[SKIP] o1-leaf objdump check: objdump not found") 0)
+               (let* ((d (sh/exec-cmd (list od "-d" b1) ""))
+                      (body (objdump-fn (at d 1) "<leaf-loop>:"))
+                      (ok (and (fx> (len body) 0) (not (s/contains body "lerp-in")) (not (s/contains body "rt_f64_box")))))
+                 (report ok "o1-leaf -O1 parallel fused inlined lerp-in into leaf-loop with 0 rt_f64_box" body))))
+         (f8 (if (null qemu)
+               (progn (print "[SKIP] o1-mv-leaf AArch64 -O1: qemu-aarch64 not found") 0)
+               (run-parity "o1-mv-leaf AArch64 -O1 parity"
+                 (list "./build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--bin" ba1) (list qemu ba1) want)))
+         (f9 (if (null node)
+               (progn (print "[SKIP] o1-mv-leaf Wasm32 -O1: node not found") 0)
+               (run-parity "o1-mv-leaf Wasm32 -O1 parity"
+                 (list "./build/alien" "-O1" "--target" "wasm32-wasi" "--file" src "--out-obj" bw1) (list node js bw1) want))))
+    (fx+ (fx+ (fx+ f0 (fx+ f0v f0p)) (fx+ f1 f2))
+         (fx+ (fx+ f3 f4) (fx+ (fx+ f5 f6) (fx+ (fx+ fbt1 fbt2) (fx+ f7 (fx+ f8 f9))))))))
+
+;; Build `n` live non-tail chained functions so neither tree-shaking nor tail-elision removes their return clears.
+(def- chain-fns ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((body (if (fx= i 0) "(fx+ (fx* x 3) 1)" (cat "(fx+ (ch-" (str (fx- i 1)) " x) (fx+ x " (str i) "))"))))
+      (chain-fns (fx+ i 1) n (cat acc "(def ch-" (str i) " (x) " body ")\n")))))
+
+;; Count exact 13-byte x86-64 `mov qword gs:[224], 0` (`65 48 c7 04 25 e0 00 00 00 00 00 00 00`) occurrences in `b`.
+(def- count-gs224-clr ((b str) (i i64) (lim i64) (acc i64)) -> i64
+  (if (fx> i lim)
+    acc
+    (let ((hit (and (fx= (at b i) 101) (fx= (at b (fx+ i 1)) 72) (fx= (at b (fx+ i 2)) 199)
+                    (fx= (at b (fx+ i 3)) 4) (fx= (at b (fx+ i 4)) 37) (fx= (at b (fx+ i 5)) 224)
+                    (fx= (at b (fx+ i 6)) 0) (fx= (at b (fx+ i 7)) 0) (fx= (at b (fx+ i 8)) 0)
+                    (fx= (at b (fx+ i 9)) 0) (fx= (at b (fx+ i 10)) 0) (fx= (at b (fx+ i 11)) 0)
+                    (fx= (at b (fx+ i 12)) 0))))
+      (count-gs224-clr b (fx+ i (if hit 13 1)) lim (if hit (fx+ acc 1) acc)))))
+
+;; Count `mov qword gs:[224], 0` clears inside ELF file `path`, or -1 when too short.
+(def- elf-gs224-clr-count ((path str)) -> i64 !fs-ro
+  (let ((b (read-file path)))
+    (if (fx< (len b) 13) -1 (count-gs224-clr b 0 (fx- (len b) 13) 0))))
+
+;; Read `n`-byte little-endian unsigned integer from `b` starting at `off`.
+(def- elf-le ((b str) (off i64) (i i64) (acc i64)) -> i64
+  (if (fx< i 0) acc (elf-le b off (fx- i 1) (fx+ (fx* acc 256) (at b (fx+ off i))))))
+
+;; Index of the terminating NUL byte of a C string in `b` at or after `i`.
+(def- elf-cstr-end ((b str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (at b i) 0)) i (elf-cstr-end b (fx+ i 1) n)))
+
+;; Find section header index with `sh_type == 2` (`SHT_SYMTAB`), or -1 if absent.
+(def- elf-find-symtab ((b str) (shoff i64) (shent i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (elf-le b (fx+ shoff (fx+ (fx* i shent) 4)) 3 0) 2) i)
+    (t (elf-find-symtab b shoff shent (fx+ i 1) n))))
+
+;; Walk `SHT_SYMTAB` and return `#(seen_distinct bad_meta with_clr total_clr)` across defined `STT_FUNC` `ch-0..ch-64` bodies.
+(def- elf-ch-walk ((b str) (shoff i64) (shent i64) (shnum i64) (soff i64) (sent i64) (i i64) (n i64)
+                   (stroff i64) (strend i64) (want map) (seen map) (bad i64) (wc i64) (tc i64)) -> vec
+  (if (fx>= i n)
+    (vec (len seen) bad wc tc)
+    (let* ((e (fx+ soff (fx* i sent)))
+           (nrel (elf-le b e 3 0))
+           (n-ok (and (fx>= nrel 0) (fx< nrel (fx- strend stroff))))
+           (no (if n-ok (fx+ stroff nrel) strend))
+           (nend (if n-ok (elf-cstr-end b no strend) strend))
+           (nt-ok (and n-ok (fx< nend strend)))
+           (nm (if nt-ok (sub b no nend) "")))
+      (if (and nt-ok (has want nm))
+        (let* ((info (at b (fx+ e 4)))
+               (shndx (elf-le b (fx+ e 6) 1 0))
+               (sva (elf-le b (fx+ e 8) 7 0))
+               (ssz (elf-le b (fx+ e 16) 7 0))
+               (dup (has seen nm))
+               (sh-ok (and (fx= (fxand info 15) 2) (fx> shndx 0) (fx< shndx shnum) (fx> ssz 0) (not dup)))
+               (sh (if sh-ok (fx+ shoff (fx* shndx shent)) 0))
+               (styp (if sh-ok (elf-le b (fx+ sh 4) 3 0) 0))
+               (sflg (if sh-ok (elf-le b (fx+ sh 8) 7 0) 0))
+               (sec-ok (and sh-ok (fx= styp 1) (not (fx= (fxand sflg 4) 0))))
+               (sva0 (if sec-ok (elf-le b (fx+ sh 16) 7 0) 0))
+               (soff0 (if sec-ok (elf-le b (fx+ sh 24) 7 0) 0))
+               (sfsz (if sec-ok (elf-le b (fx+ sh 32) 7 0) 0))
+               (rel (fx- sva sva0))
+               (fo (fx+ soff0 rel))
+               (ok (and sec-ok (fx>= rel 0) (fx<= rel sfsz) (fx<= ssz (fx- sfsz rel))
+                        (fx>= soff0 0) (fx<= soff0 (len b)) (fx<= rel (fx- (len b) soff0))
+                        (fx<= ssz (fx- (len b) fo))))
+               (c (if (and ok (fx>= ssz 13)) (count-gs224-clr b fo (fx- (fx+ fo ssz) 13) 0) 0)))
+          (elf-ch-walk b shoff shent shnum soff sent (fx+ i 1) n stroff strend want
+            (if ok (put seen nm t) seen) (if ok bad (fx+ bad 1)) (if (fx> c 0) (fx+ wc 1) wc) (fx+ tc c)))
+        (elf-ch-walk b shoff shent shnum soff sent (fx+ i 1) n stroff strend want seen bad wc tc)))))
+
+;; Build a lookup map containing the exact expected chain function names `ch-0` .. `ch-(n-1)`.
+(def- elf-ch-want ((i i64) (n i64) (m map)) -> map
+  (if (fx>= i n) m (elf-ch-want (fx+ i 1) n (put m (cat "ch-" (str i)) t))))
+
+;; Return `#(seen_distinct bad_meta with_clr total_clr)` for `ch-0..ch-64` in a `-g` ELF64 binary, or `#(-1 1 0 0)` on error.
+(def- elf-ch-gs224-stats ((path str)) -> vec !fs-ro
+  (let* ((b (read-file path)) (blen (len b)))
+    (if (fx< blen 64)
+      (vec -1 1 0 0)
+      (let* ((shoff (elf-le b 40 7 0))
+             (shent (elf-le b 58 1 0))
+             (shnum (elf-le b 60 1 0))
+             (sht-ok (and (fx>= shent 64) (fx> shnum 0) (fx>= shoff 0) (fx<= shoff blen)
+                          (fx<= shnum (fx/ (fx- blen shoff) shent)))))
+        (if (not sht-ok)
+          (vec -1 1 0 0)
+          (let ((si (elf-find-symtab b shoff shent 0 shnum)))
+            (if (fx< si 0)
+              (vec -1 1 0 0)
+              (let* ((sh (fx+ shoff (fx* si shent)))
+                     (soff (elf-le b (fx+ sh 24) 7 0))
+                     (ssz (elf-le b (fx+ sh 32) 7 0))
+                     (sidx (elf-le b (fx+ sh 40) 3 0))
+                     (sent (elf-le b (fx+ sh 56) 7 0))
+                     (sym-ok (and (fx>= sent 24) (fx> sidx 0) (fx< sidx shnum)
+                                  (fx>= soff 0) (fx<= soff blen) (fx>= ssz 0) (fx<= ssz (fx- blen soff)))))
+                (if (not sym-ok)
+                  (vec -1 1 0 0)
+                  (let* ((strh (fx+ shoff (fx* sidx shent)))
+                         (strt (elf-le b (fx+ strh 4) 3 0))
+                         (stroff (elf-le b (fx+ strh 24) 7 0))
+                         (strsz (elf-le b (fx+ strh 32) 7 0))
+                         (str-ok (and (fx= strt 3) (fx>= stroff 0) (fx<= stroff blen)
+                                      (fx> strsz 0) (fx<= strsz (fx- blen stroff)))))
+                    (if (not str-ok)
+                      (vec -1 1 0 0)
+                      (elf-ch-walk b shoff shent shnum soff sent 0 (fx/ ssz sent)
+                        stroff (fx+ stroff strsz) (elf-ch-want 0 65 (map)) (map) 0 0 0))))))))))))
+
+;; Verify `sv-clean-x64` fails closed on both escaping MV-calling lambdas (>=64-fn par-fused) and MV `h.catch-ret` (<64-fn par-small).
+(def- test-sv-clean-failclosed ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s1 (cat tmp "/sv_lam_esc.aln"))
+         (s1v (cat tmp "/sv_lam_clean.aln"))
+         (b10 (cat tmp "/sv_lam_esc_o0"))
+         (b11 (cat tmp "/sv_lam_esc_o1"))
+         (b11g (cat tmp "/sv_lam_esc_o1_g"))
+         (b11vg (cat tmp "/sv_lam_clean_o1_g"))
+         (b12 (cat tmp "/sv_lam_esc_o2"))
+         (ch65 (chain-fns 0 65 ""))
+         (s1-tail (cat "(def make-lam () (let ((f (lambda (x) (mv-prod x)))) (cons f nil)))\n"
+                       "(def run-clo (p x) (funcall (car p) x))\n"
+                       "(def clean-after-clo (p x) (let ((u (run-clo p x))) (fx+ u 1)))\n"
+                       "(def xa-cli-main () -> i64 !io\n"
+                       "  (let ((p (make-lam)))\n"
+                       "    (print (list (ch-64 5) (clean-after-clo p 5)\n"
+                       "                 (bind (a b) (run-clo p 5) (list a b))\n"
+                       "                 (bind (a b) (clean-after-clo p 5) (list a b)))) 0))\n"))
+         (_w1 (write-file s1 (cat ch65 "(def mv-prod (x) (values x (fx+ x 100)))\n" s1-tail)))
+         (_w1v (write-file s1v (cat ch65 "(def mv-prod (x) (fx+ x 100))\n" s1-tail)))
+         (c10 (sh/exec-cmd (list "./build/alien" "-O0" "--file" s1 "--bin" b10) ""))
+         (c11 (sh/exec-cmd (list "./build/alien" "-O1" "--file" s1 "--bin" b11) ""))
+         (c11g (sh/exec-cmd (list "./build/alien" "-O1" "-g" "--file" s1 "--bin" b11g) ""))
+         (c11vg (sh/exec-cmd (list "./build/alien" "-O1" "-g" "--file" s1v "--bin" b11vg) ""))
+         (c12 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" s1 "--bin" b12) ""))
+         (n10 (if (fx= (at c10 0) 0) (elf-gs224-clr-count b10) -1))
+         (n11 (if (fx= (at c11 0) 0) (elf-gs224-clr-count b11) -2))
+         (mv-st (if (fx= (at c11g 0) 0) (elf-ch-gs224-stats b11g) (vec -1 1 0 0)))
+         (sv-st (if (fx= (at c11vg 0) 0) (elf-ch-gs224-stats b11vg) (vec -1 1 0 0)))
+         (w1 "(2416 6 (5 105) (6 nil))")
+         (f1a (report (and (fx= (at c10 0) 0) (fx= (at c11 0) 0) (fx= (at c11g 0) 0)
+                       (fx= (at c11vg 0) 0) (fx= (at c12 0) 0)
+                       (fx> n10 0) (fx>= n11 n10)
+                       (fx= (at mv-st 0) 65) (fx= (at mv-st 1) 0) (fx= (at mv-st 2) 65) (fx= (at mv-st 3) 65)
+                       (fx= (at sv-st 0) 65) (fx= (at sv-st 1) 0) (fx= (at sv-st 2) 0) (fx= (at sv-st 3) 0))
+                "sv-clean-x64 >=64-fn fails closed when lambda wraps MV producer call"
+                (cat "o0=" (str n10) " o1=" (str n11) " mv=" (str mv-st) " sv=" (str sv-st))))
+         (f1b (run-parity "sv-clean-x64 >=64-fn escaping MV lambda -O1 parity" (list "true") (list b11) w1))
+         (f1c (run-parity "sv-clean-x64 >=64-fn escaping MV lambda -O2 --verify-ir parity" (list "true") (list b12) w1))
+         (f1d (run-parity "sv-clean-x64 >=64-fn escaping MV lambda GC64K parity" (list "true") (list b11 "--gc-size" "65536") w1))
+         (s2 (cat tmp "/sv_catch_ret_mv.aln"))
+         (b20 (cat tmp "/sv_catch_ret_mv_o0"))
+         (b21 (cat tmp "/sv_catch_ret_mv_o1"))
+         (b22 (cat tmp "/sv_catch_ret_mv_o2"))
+         (_w2 (write-file s2
+                (cat (chain-fns 0 10 "")
+                  "(def throw-mv (x) (return-val (values x (fx+ x 10))))\n"
+                  "(def throw-sv (x) (return-val (fx+ x 1)))\n"
+                  "(def clean-fn (x) (fx+ x 99))\n"
+                  "(def xa-cli-main () -> i64 !io\n"
+                  "  (print (list (ch-9 7) (catch-return (throw-mv 7))\n"
+                  "               (bind (a b) (catch-return (throw-mv 7)) (list a b))\n"
+                  "               (bind (a b) (catch-return (throw-sv 7)) (list a b))\n"
+                  "               (bind (a b) (catch-return (clean-fn 7)) (list a b)))) 0)\n")))
+         (c20 (sh/exec-cmd (list "./build/alien" "-O0" "--file" s2 "--bin" b20) ""))
+         (c21 (sh/exec-cmd (list "./build/alien" "-O1" "--file" s2 "--bin" b21) ""))
+         (c22 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" s2 "--bin" b22) ""))
+         (p-sv (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-ipa-svnm-tag-clean-x64" "--args"
+                 "(((air-fn clean-fn ((x val)) (val) nil nil #(#(air-blk 0 entry ((x val)) #() #(air-term ret ((var x)) nil nil) nil)) nil nil nil nil) (air-fn throw-sv ((x val)) (val) nil nil #(#(air-blk 0 entry ((x val)) #() #(air-term h.catch-ret ((var x)) nil nil) nil)) nil nil nil nil)))") ""))
+         (p-mv (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-ipa-svnm-tag-clean-x64" "--args"
+                 "(((air-fn clean-fn ((x val)) (val) nil nil #(#(air-blk 0 entry ((x val)) #() #(air-term ret ((var x)) nil nil) nil)) nil nil nil nil) (air-fn throw-mv ((x val) (y val)) (val) nil nil #(#(air-blk 0 entry ((x val) (y val)) #() #(air-term h.catch-ret ((var x) (var y)) nil nil) nil)) nil nil nil nil)))") ""))
+         (n20 (if (fx= (at c20 0) 0) (elf-gs224-clr-count b20) -1))
+         (n21 (if (fx= (at c21 0) 0) (elf-gs224-clr-count b21) -2))
+         (w2 "(130 7 (7 17) (8 nil) (106 nil))")
+         (f2a (report (and (fx= (at c20 0) 0) (fx= (at c21 0) 0) (fx= (at c22 0) 0)
+                       (fx= (at p-sv 0) 0) (s/contains (at p-sv 1) "(\"sv-clean-x64\")")
+                       (fx= (at p-mv 0) 0) (not (s/contains (at p-mv 1) "sv-clean-x64"))
+                       (fx> n20 0) (fx>= n21 n20))
+                "sv-clean-x64 <64-fn fails closed on multi-value h.catch-ret"
+                (cat "o0=" (str n20) " o1=" (str n21) " p-sv=" (at p-sv 1) " p-mv=" (at p-mv 1))))
+         (f2b (run-parity "sv-clean-x64 <64-fn MV h.catch-ret -O1 parity" (list "true") (list b21) w2))
+         (f2c (run-parity "sv-clean-x64 <64-fn MV h.catch-ret -O2 --verify-ir parity" (list "true") (list b22) w2))
+         (f2d (run-parity "sv-clean-x64 <64-fn MV h.catch-ret GC64K parity" (list "true") (list b21 "--gc-size" "65536") w2)))
+    (fx+ (fx+ (fx+ f1a f1b) (fx+ f1c f1d)) (fx+ (fx+ f2a f2b) (fx+ f2c f2d)))))
+
+;; Execute all 5 compiler regression suites and exit 0 only when every check passes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tmp (sh/mktemp-dir "o1_mv_leaf_abi_r4"))
+         (js (cat tmp "/wasi.mjs"))
+         (_ (write-file js (wasi-js)))
+         (qemu (find-qemu))
+         (node (sh/which "node"))
+         (f1 (test-bug1 tmp js qemu node))
+         (f2 (test-bug2 tmp))
+         (f3 (test-o1-mv-and-leaf tmp js qemu node))
+         (f4 (test-sv-clean-failclosed tmp))
+         (tot (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+    (sh/rm-rf tmp)
+    (print (cat "o1_mv_leaf_and_abi_r4_test: FAIL=" (str tot)))
+    (if (fx= tot 0) 0 1)))

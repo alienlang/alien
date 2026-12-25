@@ -284,7 +284,7 @@
 (def xa-be-leaf-stc-ir (code data globals)
   (xa-be-leaf-gm-set (xa-be-a64-emit-obj-bundle code data 0 globals nil (xa-tgt-lookup "aarch64-apple-darwin") nil) (xa-be-leaf-gm-encode nil) nil))
 
-;; The hand-built bundle of kind: "ws4" (the tests/multi_target/ws4_macho_test.aln subsections shape: roots 0, 16, 20,
+;; The hand-built bundle of kind: "ws4" (the tests/multi_target/platforms/ws4_macho_test.aln subsections shape: roots 0, 16, 20,
 ;; one BRANCH26 at 4 against _fn_helper, N_ALT_ENTRY on L_intra and d_off8), "backspan" (a backward b.eq from 12 to 0
 ;; merges the candidate at 8), "globalonly" (a global _g at 16 merged by a fallthrough span and reached by a bl from
 ;; another atom: the BRANCH26 names _g), "pageoff1" (an 8-byte load at addend 16 and an ldrb at addend 1 against one data

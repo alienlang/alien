@@ -1,0 +1,2169 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/runtime/gc_los_nonmoving_test.aln
+;;; End-to-end multi-target torture suite for non-moving Large-Object Space (LOS) promotion and
+;;; bounded ACR old-gen/arena-nursery sizing:
+;;; - Live + dead large pointer-free buffers (u8-vec, f64-vec, i64-vec, f32-vec, i32-vec, str)
+;;;   and large pointer-bearing vecs (with old->young remset writes) across 50+ major GCs.
+;;; - Proven non-moving LOS via --gc-stats (MAJOR >= 50 with PEAK_LIVE << live LOS bytes) and
+;;;   alias eq + byte/element integrity across GCs.
+;;; - Zero-leak RSS reclamation after promoting and dropping 100 x 2 MiB buffers.
+;;; - with-arena, const-freeze, --gc-size 65536, and xa-jit-sandbox memory-limit enforcement.
+;;; - ACR actor exit LOS cleanup, zero-copy LOS send, linear !i64-vec send after GC, and the
+;;;   1,200-actor 24 KiB with-arena + xa-try storm plus 4-actor --gc-size 65536 check.
+;;; - Cross-target parity: x86-64 (-O1/-O2/GC64K/--verify-ir), AArch64 (qemu-aarch64), Wasm32
+;;;   (wasm32-wasi and wasm32-web fallback with zero mmap/munmap), plus Apple/Win64 .o compiles.
+
+(import sh :as sh)
+(import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (exec-argv first-line parse-kv-int))
+
+;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Core portable torture source (Part 1): constructors for >= 256 KiB pointer-free leaves and
+;; a 524 KiB pointer-bearing vec with old->young remset updates.
+(def- src-core-part1 () -> str
+  (cat "(def- mk-u8 ((sz i64) (k i64)) -> u8-vec\n"
+       "  (let* (((v !u8-vec) (u8-vec-make sz (fxand k 255)))\n"
+       "         ((v1 !u8-vec) (u8-vec-set v 0 (fxand (fx+ k 7) 255)))\n"
+       "         ((v2 !u8-vec) (u8-vec-set v1 (fx/ sz 2) (fxand (fx+ k 19) 255)))\n"
+       "         ((v3 !u8-vec) (u8-vec-set v2 (fx- sz 1) (fxand (fx+ k 31) 255))))\n"
+       "    v3))\n"
+       "(def- mk-f64 ((n i64) (k i64)) -> f64-vec\n"
+       "  (let* (((v !f64-vec) (f64-vec-make n (f64 k)))\n"
+       "         ((v1 !f64-vec) (f64-vec-set v 0 (f64+ (f64 k) 0.5)))\n"
+       "         ((v2 !f64-vec) (f64-vec-set v1 (fx- n 1) (f64+ (f64 k) 0.25))))\n"
+       "    v2))\n"
+       "(def- mk-i64 ((n i64) (k i64)) -> i64-vec\n"
+       "  (let* (((v !i64-vec) (i64-vec-make n k))\n"
+       "         ((v1 !i64-vec) (i64-vec-set v 0 (fx+ k 101)))\n"
+       "         ((v2 !i64-vec) (i64-vec-set v1 (fx- n 1) (fx+ k 202))))\n"
+       "    v2))\n"
+       "(def- mk-f32 ((n i64) (k i64)) -> f32-vec\n"
+       "  (let* (((v !f32-vec) (f32-vec-make n (f64 k)))\n"
+       "         ((v1 !f32-vec) (f32-vec-set v 0 (f64+ (f64 k) 0.5)))\n"
+       "         ((v2 !f32-vec) (f32-vec-set v1 (fx- n 1) (f64+ (f64 k) 0.25))))\n"
+       "    v2))\n"
+       "(def- mk-i32 ((n i64) (k i64)) -> i32-vec\n"
+       "  (let* (((v !i32-vec) (i32-vec-make n k))\n"
+       "         ((v1 !i32-vec) (i32-vec-set v 0 (fx+ k 33)))\n"
+       "         ((v2 !i32-vec) (i32-vec-set v1 (fx- n 1) (fx+ k 44))))\n"
+       "    v2))\n"
+       "(def- fill-str ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-str (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- mk-str ((sz i64) (k i64)) -> str\n"
+       "  (let ((blk (cat (str (fxmod k 10)) \"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ7\")))\n"
+       "    (fill-str (strbuf-new sz) blk (fx/ sz 64))))\n"))
+
+;; Core portable torture source (Part 2): churn, remset updates on large pointer-bearing vec,
+;; with-arena evacuation, const-freeze on LOS leaves, and main verification summary.
+(def- src-core-part2 () -> str
+  (cat "(def- alloc-pairs ((n i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx<= n 0) acc (alloc-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))\n"
+       "(def- churn-gc ((waves i64) (acc i64)) -> i64\n"
+       "  (if (fx<= waves 0) acc\n"
+       "    (let* ((xs (alloc-pairs 6000 nil))\n"
+       "           (v (int (car (car xs)))))\n"
+       "      (churn-gc (fx- waves 1) (fx+ acc v)))))\n"
+       "(def- mut-big-vec ((pv !vec) (i i64) (steps i64)) -> !vec\n"
+       "  (if (fx<= steps 0) pv\n"
+       "    (let* ((idx (fxmod (fx* i 997) 65536))\n"
+       "           (yp (cons (fx+ i 1000) (fx+ i 2000)))\n"
+       "           ((pv1 !vec) (vec-set pv idx yp))\n"
+       "           (_c (churn-gc 2 0)))\n"
+       "      (mut-big-vec pv1 (fx+ i 1) (fx- steps 1)))))\n"
+       "(def- chk-big-vec ((pv vec) (i i64) (steps i64)) -> i64\n"
+       "  (if (fx<= steps 0) 1\n"
+       "    (let* ((idx (fxmod (fx* i 997) 65536))\n"
+       "           (p (vec-ref pv idx)))\n"
+       "      (if (and (pairp p) (fx= (int (car p)) (fx+ i 1000)) (fx= (int (cdr p)) (fx+ i 2000)))\n"
+       "        (chk-big-vec pv (fx+ i 1) (fx- steps 1))\n"
+       "        0))))\n"
+       "(def- arena-round ((k i64)) -> i64\n"
+       "  (let ((ev (with-arena\n"
+       "              (let ((s (mk-str 327680 k))\n"
+       "                    (u (mk-u8 327680 k)))\n"
+       "                (cons (byte s 0) (u8-vec-ref u 327679))))))\n"
+       "    (fx+ (int (car ev)) (int (cdr ev)))))\n"
+       "(def- frozen-tag () -> (list str)\n"
+       "  '(\"los-frozen-alpha\" \"los-frozen-beta\"))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((u (mk-u8 327680 11))\n"
+       "         (u-alias u)\n"
+       "         (f64v (mk-f64 40960 12))\n"
+       "         (f64-alias f64v)\n"
+       "         (i64v (mk-i64 40960 13))\n"
+       "         (i64-alias i64v)\n"
+       "         (f32v (mk-f32 81920 14))\n"
+       "         (i32v (mk-i32 81920 15))\n"
+       "         (sv (mk-str 327680 7))\n"
+       "         (sv-alias sv)\n"
+       "         ((pv0 !vec) (vec-make 65536 0))\n"
+       "         (_c1 (churn-gc 30 0))\n"
+       "         ((pv1 !vec) (mut-big-vec pv0 1 24))\n"
+       "         (_c2 (churn-gc 30 0))\n"
+       "         (ft (frozen-tag))\n"
+       "         (ar (arena-round 5))\n"
+       "         (eq-ok (if (and (eq u u-alias) (eq f64v f64-alias) (eq i64v i64-alias) (eq sv sv-alias)) 1 0))\n"
+       "         (val-ok (if (and (fx= (u8-vec-ref u 0) 18) (fx= (u8-vec-ref u 327679) 42)\n"
+       "                          (fx= (int (f64+ (f64-vec-ref f64v 0) (f64-vec-ref f64v 40959))) 24)\n"
+       "                          (fx= (fx+ (i64-vec-ref i64v 0) (i64-vec-ref i64v 40959)) 329)\n"
+       "                          (fx= (int (f64+ (f32-vec-ref f32v 0) (f32-vec-ref f32v 81919))) 28)\n"
+       "                          (fx= (fx+ (i32-vec-ref i32v 0) (i32-vec-ref i32v 81919)) 107)\n"
+       "                          (fx= (byte sv 0) 55) (fx= (len sv) 327680)\n"
+       "                          (equal (nth 0 ft) \"los-frozen-alpha\") (equal (nth 1 ft) \"los-frozen-beta\"))\n"
+       "                   1 0))\n"
+       "         (pv-ok (chk-big-vec pv1 1 24)))\n"
+       "    (print (list eq-ok val-ok pv-ok ar))\n"
+       "    0))\n"))
+
+;; Linux x86-64 non-moving PEAK_LIVE + 100 x 2 MiB drop zero-leak RSS test source.
+(def- src-los-rss () -> str
+  (cat "(def- parse-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64\n"
+       "  (if (fx>= i n) (if (fx= seen 0) -1 acc)\n"
+       "    (let ((b (byte s i)))\n"
+       "      (if (and (fx>= b 48) (fx<= b 57))\n"
+       "        (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1)\n"
+       "        (if (fx= seen 0) (parse-digits s (fx+ i 1) n acc 0) acc)))))\n"
+       "(def- parse-rss-kb ((txt str)) -> i64\n"
+       "  (let ((i (string-find txt \"VmRSS:\" 0)))\n"
+       "    (if (fx< i 0) -1 (parse-digits txt (fx+ i 6) (len txt) 0 0))))\n"
+       "(def- read-rss-kb () -> i64 !fs-ro\n"
+       "  (parse-rss-kb (read-file \"/proc/self/status\")))\n"
+       "(def- mk-u8 ((sz i64) (k i64)) -> u8-vec\n"
+       "  (u8-vec-set (u8-vec-make sz (fxand k 255)) (fx- sz 1) (fxand (fx+ k 9) 255)))\n"
+       "(def- mk-f64 ((n i64) (k i64)) -> f64-vec\n"
+       "  (f64-vec-set (f64-vec-make n (f64 k)) (fx- n 1) (f64+ (f64 k) 0.5)))\n"
+       "(def- fill-s ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-s (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- mk-s ((sz i64) (k i64)) -> str\n"
+       "  (fill-s (strbuf-new sz) \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" (fx/ sz 64)))\n"
+       "(def- build-16m ((k i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((b (cond ((fx= (fxmod k 3) 0) (mk-u8 1048576 k))\n"
+       "                   ((fx= (fxmod k 3) 1) (mk-f64 131072 k))\n"
+       "                   (t (mk-s 1048576 k)))))\n"
+       "      (build-16m (fx- k 1) (cons b acc)))))\n"
+       "(def- alloc-pairs ((n i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx<= n 0) acc (alloc-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))\n"
+       "(def- churn-major ((waves i64) (acc i64)) -> i64\n"
+       "  (if (fx<= waves 0) acc\n"
+       "    (let ((xs (alloc-pairs 6000 nil)))\n"
+       "      (churn-major (fx- waves 1) (fx+ acc (int (car (car xs))))))))\n"
+       "(def- drop-100x2m ((waves i64) (acc i64)) -> i64\n"
+       "  (if (fx<= waves 0) acc\n"
+       "    (let* ((a (mk-u8 2097152 waves))\n"
+       "           (b (mk-f64 262144 waves))\n"
+       "           (c (mk-s 2097152 waves))\n"
+       "           (d (mk-u8 2097152 (fx+ waves 1)))\n"
+       "           (e (mk-u8 2097152 (fx+ waves 2)))\n"
+       "           (_g (churn-major 4 0))\n"
+       "           (s (fx+ (u8-vec-ref a 2097151) (fx+ (int (f64-vec-ref b 262143)) (fx+ (byte c 0) (fx+ (u8-vec-ref d 0) (u8-vec-ref e 0)))))))\n"
+       "      (drop-100x2m (fx- waves 1) (fx+ acc s)))))\n"
+       "(def- mut-u8-loop ((v !u8-vec) (r i64) (acc i64)) -> i64\n"
+       "  (if (fx<= r 0) (fx+ acc (u8-vec-ref v 0))\n"
+       "    (let* ((_c (len (alloc-pairs 4000 nil)))\n"
+       "           (b (fxand r 255))\n"
+       "           ((v1 !u8-vec) (u8-vec-set v (fxmod r 1048576) b)))\n"
+       "      (mut-u8-loop v1 (fx- r 1) (fx+ acc b)))))\n"
+       "(def- transient-str-loop ((r i64) (acc i64)) -> i64\n"
+       "  (if (fx<= r 0) acc\n"
+       "    (let* ((s (mk-s 1153408 r))\n"
+       "           (g (alloc-pairs 20000 nil)))\n"
+       "      (transient-str-loop (fx- r 1) (fx+ acc (fx+ (byte s 0) (int (car (car g)))))))))\n"
+       "(def- live-200m ((n i64) (acc (list i64-vec))) -> (list i64-vec)\n"
+       "  (if (fx<= n 0) acc (live-200m (fx- n 1) (cons (i64-vec-make 131072 n) acc))))\n"
+       "(def- sum-200m ((xs (list i64-vec)) (acc i64)) -> i64\n"
+       "  (if (null xs) acc (sum-200m (cdr xs) (fx+ acc (i64-vec-ref (car xs) 0)))))\n"
+       "(def main () -> i64 (!io !fs-ro)\n"
+       "  (let* ((args (reverse (sys-argv)))\n"
+       "         (mode (if (pairp args) (car args) \"\")))\n"
+       "    (cond\n"
+       "      ((equal mode \"rlim\")\n"
+       "       (let* ((xs (live-200m 200 nil))\n"
+       "              (s (sum-200m xs 0)))\n"
+       "         (print (cat \"RLIM_OK sum=\" (str s)))\n"
+       "         0))\n"
+       "      ((equal mode \"drop\")\n"
+       "       (let* ((sum (drop-100x2m 20 0))\n"
+       "              (_c (churn-major 10 0))\n"
+       "              (rss (read-rss-kb)))\n"
+       "         (print (cat \"DROP_OK sum=\" (str sum) \" rss_kb=\" (str rss)))\n"
+       "         0))\n"
+       "      ((equal mode \"mut\")\n"
+       "       (let ((sum (mut-u8-loop (u8-vec-make 1048576 7) 500 0)))\n"
+       "         (print (cat \"MUT_OK sum=\" (str sum)))\n"
+       "         0))\n"
+       "      ((equal mode \"trans\")\n"
+       "       (let* ((live (alloc-pairs 1000000 nil))\n"
+       "              (sum (transient-str-loop 60 0)))\n"
+       "         (print (cat \"TRANS_OK sum=\" (str sum) \" live=\" (str (int (car (car live))))))\n"
+       "         0))\n"
+       "      (t\n"
+       "       (let* ((live (build-16m 16 nil))\n"
+       "              (live-alias live)\n"
+       "              (c (churn-major 70 0))\n"
+       "              (ok (if (and (eq live live-alias) (fx= (len live) 16)) 1 0)))\n"
+       "         (print (cat \"LIVE16M ok=\" (str ok) \" c=\" (str c)))\n"
+       "         0)))))\n"
+       "(main)\n"))
+
+;; Sandbox memory-limit enforcement program (Tier-1/Tier-2 must disable LOS so mem-limit holds).
+(def- src-sandbox () -> str
+  (cat "(def main () (!io !jit)\n"
+       "  (let* ((p-oom '((def lp (k acc)\n"
+       "                    (if (fx<= k 0) (len acc)\n"
+       "                      (lp (fx- k 1) (cons (u8-vec-make 524288 k) acc))))\n"
+       "                  (def g () (lp 20 nil))))\n"
+       "         (p-ok  '((def g ()\n"
+       "                    (let ((v (u8-vec-make 327680 9)))\n"
+       "                      (u8-vec-ref v 327679)))))\n"
+       "         (r1 (xa-jit-sandbox p-oom \"g\" nil \"none\" 4194304 2000000))\n"
+       "         (r2 (xa-jit-sandbox p-ok  \"g\" nil \"none\" 4194304 2000000)))\n"
+       "    (print (list r1 r2))\n"
+       "    0))\n"))
+
+;; ACR torture program (Part 1): RSS reader, actor exit LOS cleanup + zero-copy share, linear send after GC.
+(def- src-acr-part1 () -> str
+  (cat "(import acr_linear :as lin)\n"
+       "(def- parse-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64\n"
+       "  (if (fx>= i n) (if (fx= seen 0) -1 acc)\n"
+       "    (let ((b (byte s i)))\n"
+       "      (if (and (fx>= b 48) (fx<= b 57))\n"
+       "        (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1)\n"
+       "        (if (fx= seen 0) (parse-digits s (fx+ i 1) n acc 0) acc)))))\n"
+       "(def- parse-rss-kb ((txt str)) -> i64\n"
+       "  (let ((i (string-find txt \"VmRSS:\" 0)))\n"
+       "    (if (fx< i 0) -1 (parse-digits txt (fx+ i 6) (len txt) 0 0))))\n"
+       "(def- read-rss-kb () -> i64 !fs-ro\n"
+       "  (parse-rss-kb (read-file \"/proc/self/status\")))\n"
+       "(def- fill-s ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-s (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- mk-s ((sz i64) (k i64)) -> str\n"
+       "  (fill-s (strbuf-new sz) (cat (str (fxmod k 10)) \"123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\") (fx/ sz 64)))\n"
+       "(def- churn-p ((n i64) (acc (list any))) -> i64\n"
+       "  (if (fx<= n 0) (len acc) (churn-p (fx- n 1) (cons (cons n (fx+ n 1)) (if (fx= (fxand n 63) 0) nil acc)))))\n"
+       "(def- los-worker ((parent (pid any)) (k i64)) -> i64 !actors\n"
+       "  (let* ((u (u8-vec-make 2097152 (fxand k 255)))\n"
+       "         (s (mk-s 1048576 k))\n"
+       "         (_g1 (u8-vec-make 2097152 1))\n"
+       "         (_g2 (u8-vec-make 2097152 2))\n"
+       "         (_c (churn-p 2000 nil))\n"
+       "         (chk (fx+ (u8-vec-ref u 2097151) (byte s 0))))\n"
+       "    (send parent (cons chk s))\n"
+       "    0))\n"
+       "(def- spawn-los ((parent (pid any)) (k i64)) -> i64 !actors\n"
+       "  (if (fx<= k 0) 0\n"
+       "    (progn (spawn (lambda () (los-worker parent k)) nil) (spawn-los parent (fx- k 1)))))\n"
+       "(def- recv-los ((k i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let* ((m (cdr (recv-timeout 15000)))\n"
+       "           (chk (int (car m)))\n"
+       "           (s (cdr m)))\n"
+       "      (recv-los (fx- k 1) (fx+ acc (fx+ chk (len s)))))))\n"
+       "(def- lin-peer ((parent (pid i64-vec))) -> i64 !actors\n"
+       "  (let* (((v !i64-vec) (lin/recv-i64-vec 15000))\n"
+       "         ((v2 !i64-vec) (i64-vec-set v 0 (fx+ (i64-vec-ref v 0) 1))))\n"
+       "    (send parent v2)\n"
+       "    0))\n"
+       "(def- test-linear-after-gc () -> i64 !actors\n"
+       "  (let* ((me (self))\n"
+       "         (p (spawn (lambda () (lin-peer me)) nil))\n"
+       "         ((v0 !i64-vec) (i64-vec-make 131072 77))\n"
+       "         (_c (churn-p 4000 nil)))\n"
+       "    (send p v0)\n"
+       "    (let (((vr !i64-vec) (lin/recv-i64-vec 15000)))\n"
+       "      (if (and (fx= (i64-vec-ref vr 0) 78) (fx= (i64-vec-ref vr 131071) 77)) 1 0))))\n"))
+
+;; ACR torture program (Part 2): 1,200-actor 24 KiB with-arena + xa-try storm and main driver.
+(def- src-acr-part2 () -> str
+  (cat "(def- fill-html ((sb !strbuf) (target i64) (seed i64) (blk str)) -> str\n"
+       "  (if (fx>= (strbuf-len sb) target) (strbuf-to-str sb)\n"
+       "    (let* (((sb1 !strbuf) (strbuf-push-str! sb blk))\n"
+       "           ((sb2 !strbuf) (strbuf-push-byte! sb1 (fx+ 48 (fxmod seed 10)))))\n"
+       "      (fill-html sb2 target (fx+ seed 1) blk))))\n"
+       "(def- str-chk ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (str-chk s (fx+ i 256) n (fx+ acc (byte s i)))))\n"
+       "(def- serve-24k ((n i64) (blk str)) -> i64 !try\n"
+       "  (with-arena\n"
+       "    (let ((r (xa-try (lambda ()\n"
+       "                       (let* ((cap (if (fx= (fxand n 1) 0) 24576 4096))\n"
+       "                              (s (fill-html (strbuf-new cap) 24576 n blk)))\n"
+       "                         (str-chk s 0 (len s) 0))))))\n"
+       "      (if (eq (at r 0) 'ok) (int (at r 1)) -1))))\n"
+       "(def- hm-actor ((blk str) (rounds i64) (acc i64)) -> i64 (!actors !try)\n"
+       "  (if (fx<= rounds 0) acc\n"
+       "    (let ((m (recv-timeout 20000)))\n"
+       "      (if (null m) -1\n"
+       "        (let* ((p (cdr m))\n"
+       "               (parent (car p))\n"
+       "               (seq (int (cdr p)))\n"
+       "               (chk (serve-24k seq blk)))\n"
+       "          (send parent chk)\n"
+       "          (hm-actor blk (fx- rounds 1) (fx+ acc chk)))))))\n"
+       "(def- spawn-hm ((n i64) (rounds i64) (blk str) (acc (list any))) -> (list any) (!actors !try)\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (spawn-hm (fx- n 1) rounds blk (cons (spawn (lambda () (hm-actor blk rounds 0)) nil) acc))))\n"
+       "(def- bcast ((ps (list any)) (parent (pid any)) (seq i64)) -> i64 !actors\n"
+       "  (if (null ps) 0 (progn (send (car ps) (cons parent seq)) (bcast (cdr ps) parent (fx+ seq 1)))))\n"
+       "(def- collect ((n i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= n 0) acc (collect (fx- n 1) (fx+ acc (int (cdr (recv-timeout 20000)))))))\n"
+       "(def- run-hm-rounds ((ps (list any)) (me (pid any)) (n i64) (r i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= r 0) acc\n"
+       "    (progn (bcast ps me r) (run-hm-rounds ps me n (fx- r 1) (fx+ acc (collect n 0))))))\n"
+       "(def main () -> i64 (!io !fs-ro !actors !try)\n"
+       "  (let* ((args (reverse (sys-argv)))\n"
+       "         (small (and (pairp args) (equal (car args) \"small\")))\n"
+       "         (me (self))\n"
+       "         (blk \"<div class=\\\"card\\\"><span>hello-alien-acr-24k-row</span></div>\\n\"))\n"
+       "    (if small\n"
+       "      (let* ((ps (spawn-hm 4 40 blk nil))\n"
+       "             (s (run-hm-rounds ps me 4 40 0)))\n"
+       "        (print (cat \"ACR_SMALL sum=\" (str s)))\n"
+       "        0)\n"
+       "      (let* ((_sp (spawn-los me 24))\n"
+       "             (los-sum (recv-los 24 0))\n"
+       "             (_c (churn-p 2000 nil))\n"
+       "             (rss-los (read-rss-kb))\n"
+       "             (lin-ok (test-linear-after-gc))\n"
+       "             (t0 (sys-time-ns))\n"
+       "             (ps (spawn-hm 1200 8 blk nil))\n"
+       "             (hm-sum (run-hm-rounds ps me 1200 8 0))\n"
+       "             (t1 (sys-time-ns))\n"
+       "             (ms (fx/ (fx- t1 t0) 1000000))\n"
+       "             (rss-hm (read-rss-kb)))\n"
+       "        (print (cat \"ACR_OK los=\" (str los-sum) \" lin=\" (str lin-ok) \" hm=\" (str hm-sum)\n"
+       "                    \" ms=\" (str ms) \" rss_los=\" (str rss-los) \" rss_hm=\" (str rss-hm)))\n"
+       "        0))))\n"
+       "(main)\n"))
+
+;; Node.js runner for wasm32-wasi and wasm32-web parity checks.
+(def- js-wasm-runner () -> str
+  (cat "const fs = require('node:fs');\n"
+       "const assert = require('node:assert/strict');\n"
+       "const [,, mode, wasmPath] = process.argv;\n"
+       "const bytes = fs.readFileSync(wasmPath);\n"
+       "assert.equal(WebAssembly.validate(bytes), true, 'WebAssembly.validate failed');\n"
+       "if (mode === 'wasi') {\n"
+       "  const { WASI } = require('node:wasi');\n"
+       "  const wasi = new WASI({ version: 'preview1' });\n"
+       "  WebAssembly.instantiate(bytes, wasi.getImportObject()).then(({ instance }) => {\n"
+       "    wasi.start(instance);\n"
+       "  }).catch(e => { console.error(e); process.exit(1); });\n"
+       "} else {\n"
+       "  WebAssembly.instantiate(bytes, {}).then(({ instance }) => {\n"
+       "    const e = instance.exports;\n"
+       "    assert.equal(e.main(), 0);\n"
+       "    const ptr = e.alien_out_ptr() >>> 0, len = e.alien_out_len() >>> 0;\n"
+       "    process.stdout.write(Buffer.from(new Uint8Array(e.memory.buffer, ptr, len)).toString('utf8'));\n"
+       "  }).catch(e => { console.error(e); process.exit(1); });\n"
+       "}\n"))
+
+;; Runs x86-64 core parity (-O1, -O2, GC64K, --verify-ir), non-moving PEAK_LIVE, 100 x 2 MiB drop RSS, and sandbox.
+(def- run-x64-and-rss ((td str) (core-aln str)) -> str (!io !fs !exec)
+  (let* ((o1 (sh/path-join td "core_o1"))
+         (o2 (sh/path-join td "core_o2"))
+         (rss-aln (sh/path-join td "los_rss.aln"))
+         (rss-bin (sh/path-join td "los_rss"))
+         (sb-aln (sh/path-join td "sb.aln"))
+         (want "(1 1 1 89)"))
+    (run-ok (list "./build/alien" "-O1" "--verify-ir" "--file" core-aln "--out-elf" o1) "compile x64 -O1")
+    (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" core-aln "--out-elf" o2) "compile x64 -O2")
+    (let ((r1 (first-line (run-ok (list o1 "--call" "main") "run x64 -O1")))
+          (r2 (first-line (run-ok (list o2 "--call" "main") "run x64 -O2")))
+          (r3 (first-line (run-ok (list o2 "--gc-size" "65536" "--call" "main") "run x64 GC64K"))))
+      (if (not (and (equal r1 want) (equal r2 want) (equal r3 want)))
+        (error (cat "x86-64 core parity mismatch: O1=" r1 " O2=" r2 " GC64K=" r3)) t))
+    (write-file rss-aln (src-los-rss))
+    (run-ok (list "./build/alien" "-O2" "--file" rss-aln "--bin" rss-bin) "compile los_rss")
+    (let* ((rr1 (exec-argv (list rss-bin "--gc-size" "65536" "--gc-stats")))
+           (txt1 (cat (nth 1 rr1) "\n" (nth 2 rr1)))
+           (ok1 (parse-kv-int txt1 "ok="))
+           (maj (parse-kv-int txt1 "MAJOR="))
+           (plive (parse-kv-int txt1 "PEAK_LIVE="))
+           (rr2 (exec-argv (list rss-bin "--gc-size" "65536" "--" "drop")))
+           (txt2 (cat (nth 1 rr2) "\n" (nth 2 rr2)))
+           (rss-kb (parse-kv-int txt2 "rss_kb="))
+           (rr3 (exec-argv (list rss-bin "--gc-stats" "--" "mut")))
+           (txt3 (cat (nth 1 rr3) "\n" (nth 2 rr3)))
+           (maj3 (parse-kv-int txt3 "MAJOR="))
+           (rr4 (exec-argv (list rss-bin "--gc-stats" "--" "trans")))
+           (txt4 (cat (nth 1 rr4) "\n" (nth 2 rr4)))
+           (maj4 (parse-kv-int txt4 "MAJOR="))
+           (rr5 (exec-argv (list "/bin/sh" "-c" "ulimit -v 360000 && exec \"$1\" -- rlim" "_" rss-bin)))
+           (txt5 (cat (nth 1 rr5) "\n" (nth 2 rr5)))
+           (rlim-sum (parse-kv-int txt5 "sum=")))
+      (if (or (not (fx= (nth 0 rr1) 0)) (not (fx= ok1 1)) (fx< maj 50) (fx<= plive 0) (fx> plive 5000000))
+        (error (cat "non-moving LOS stats failed: " txt1)) t)
+      (if (or (not (fx= (nth 0 rr2) 0)) (fx< rss-kb 0) (fx> rss-kb 65536))
+        (error (cat "100 x 2 MiB drop RSS leak: " txt2)) t)
+      (if (or (not (fx= (nth 0 rr3) 0)) (not (fx= maj3 0)))
+        (error (cat "in-place !u8-vec minor-GC bounce regression: " txt3)) t)
+      (if (or (not (fx= (nth 0 rr4) 0)) (fx< maj4 0) (fx> maj4 4))
+        (error (cat "transient 1.1 MiB string spurious major GC regression: " txt4)) t)
+      (if (or (not (fx= (nth 0 rr5) 0)) (not (fx= rlim-sum 20100)))
+        (error (cat "200 x 1 MiB page-aligned LOS under ulimit -v 360 MB failed: " txt5)) t)
+      (print (cat "PASS x86-64 LOS non-moving + zero-leak + major-only + page-aligned VA: MAJOR=" (str maj)
+                  " PEAK_LIVE=" (str plive) "B (<5MB for 16MB live), drop100x2MB VmRSS=" (str rss-kb)
+                  "KiB, mut_maj=" (str maj3) " trans_maj=" (str maj4) " rlim360M_sum=" (str rlim-sum))))
+    (write-file sb-aln (src-sandbox))
+    (let ((osb (first-line (run-ok (list "./build/alien-compiler" "--jit-aln" sb-aln "--call" "main") "run sandbox"))))
+      (if (not (equal osb "(#(err \"Sandbox memory limit exceeded\") #(ok 9))"))
+        (error (cat "sandbox mem-limit check failed: got=" osb)) t))
+    (print "PASS x86-64 core (-O1==-O2==GC64K, --verify-ir, remset, arena, const-freeze) + sandbox mem-limit")
+    want))
+
+;; Verifies steal-exit caching of dropped and positive remset capacities and live-heap restore.
+(def- run-pool-steal-exit-checks ((td str) (gdb str)) -> bool (!io !fs !exec)
+  (let ((src (sh/path-join td "pool_steal.aln"))
+        (exe (sh/path-join td "pool_steal"))
+        (cmd-drop (sh/path-join td "pool_steal_drop.gdb"))
+        (cmd-pos (sh/path-join td "pool_steal_pos.gdb")))
+    (write-file src
+      (cat "(def xa-cli-main () -> i64 !io\n"
+           "  (let* ((xs (vec 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))\n"
+           "         (ys (pmap-vec (lambda ((x i64)) -> i64 (fx+ x 1)) xs)))\n"
+           "    (print (str (vec-len ys)))\n"
+           "    0))\n"))
+    (run-ok (list "./build/alien" "-g" "--file" src "--bin" exe)
+            "compile pool steal exit probe")
+    (write-file cmd-drop
+      (cat "set confirm off\n"
+           "set environment ALIEN_POOL_MAX_WORKERS 2\n"
+           "set environment ALIEN_PAR_WORKERS 2\n"
+           "break *rt_w2p_pool_exit_steal\n"
+           "run\n"
+           "disable 1\n"
+           "set $tc = $gs_base\n"
+           "set $sb = *(long*)($tc+69632)\n"
+           "set $sc = *(long*)($sb+200)\n"
+           "set $sv_cap = *(long*)($sb+104)\n"
+           "set $sv_maj = *(long*)($sb+2952)\n"
+           "set *(long*)($tc+96) = 1\n"
+           "set *(long*)($tc+120) = 0\n"
+           "set *(long*)($tc+128) = 0\n"
+           "set *(long*)($tc+136) = -1\n"
+           "tbreak *(*(void**)$rsp) if $gs_base == $tc\n"
+           "continue\n"
+           "printf \"STEAL_DROP_CAP=%ld BUF=%lx LIVE_EQ=%d LIVE_CAP=%ld "
+           "SV_CAP=%ld LIVE_MAJ=%ld SV_MAJ=%ld\\n\", *(long*)($sc+56), "
+           "*(long*)($sc+48), (*(long*)($tc+136) == $sv_cap && "
+           "*(long*)($tc+96) == $sv_maj), *(long*)($tc+136), $sv_cap, "
+           "*(long*)($tc+96), $sv_maj\n"))
+    (let ((out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2"
+                             "ALIEN_PAR_WORKERS=2" gdb "-nx" "-batch" "-iex"
+                             "set auto-load off" "-x" cmd-drop exe)
+                       "inspect pool steal exit dropped remset")))
+      (if (not (s/contains out "STEAL_DROP_CAP=0 BUF=0 LIVE_EQ=1 "))
+        (error (cat "pool steal exit dropped remset failed: " out)) t)
+      (print "PASS native pool steal exit caches 0 and restores live heap"))
+    (write-file cmd-pos
+      (cat "set confirm off\n"
+           "set environment ALIEN_POOL_MAX_WORKERS 2\n"
+           "set environment ALIEN_PAR_WORKERS 2\n"
+           "break *rt_w2p_pool_exit_steal\n"
+           "run\n"
+           "disable 1\n"
+           "set $tc = $gs_base\n"
+           "set $sb = *(long*)($tc+69632)\n"
+           "set $sc = *(long*)($sb+200)\n"
+           "set *(long*)($sb+104) = -1\n"
+           "set *(long*)($sb+2952) = 1\n"
+           "set *(long*)($tc+96) = 0\n"
+           "set *(long*)($tc+120) = 0x12345000\n"
+           "set *(long*)($tc+128) = 7\n"
+           "set *(long*)($tc+136) = 1024\n"
+           "tbreak *(*(void**)$rsp) if $gs_base == $tc\n"
+           "continue\n"
+           "printf \"STEAL_POS_CAP=%ld BUF=%lx LIVE_CAP=%ld LIVE_MAJ=%ld\\n\", "
+           "*(long*)($sc+56), *(long*)($sc+48), *(long*)($tc+136), "
+           "*(long*)($tc+96)\n"))
+    (let ((out (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2"
+                             "ALIEN_PAR_WORKERS=2" gdb "-nx" "-batch" "-iex"
+                             "set auto-load off" "-x" cmd-pos exe)
+                       "inspect pool steal exit positive capacity")))
+      (if (not (s/contains out "STEAL_POS_CAP=1024 BUF=12345000 LIVE_CAP=-1 LIVE_MAJ=1\n"))
+        (error (cat "pool steal exit positive cap failed: " out)) t)
+      (print "PASS native pool steal exit caches positive remset capacity"))
+    t))
+
+;; Runs 4 pmap-vec rounds of 8 tasks writing fresh pairs into promoted 3,000-slot vectors.
+(def- run-pool-remset-reuse-check ((td str)) -> bool (!io !fs !exec)
+  (let ((src (sh/path-join td "pool_reuse.aln"))
+        (exe (sh/path-join td "pool_reuse")))
+    (write-file src
+      (cat "(def- churn ((k i64) (prev any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+           "    (churn (fx- k 1)\n"
+           "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+           "(def- fill-p ((v !vec) (i i64) (n i64) (id i64)) -> !vec\n"
+           "  (if (fx>= i n) v\n"
+           "    (fill-p (vec-set v i (cons i (fx+ i id))) (fx+ i 1) n id)))\n"
+           "(def- sum-chk ((v vec) (i i64) (n i64) (id i64) (acc i64)) -> i64\n"
+           "  (if (fx>= i n) acc\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (if (and (pairp el) (fx= (int (car el)) i)\n"
+           "               (fx= (int (cdr el)) (fx+ i id)))\n"
+           "        (sum-chk v (fx+ i 1) n id (fx+ acc i))\n"
+           "        -1))))\n"
+           "(def- task ((id i64)) -> i64\n"
+           "  (let* (((v0 !vec) (vec-make 3000 nil))\n"
+           "         (c1 (churn 30000 nil))\n"
+           "         ((v1 !vec) (fill-p v0 0 3000 id))\n"
+           "         (c2 (churn 4000 nil))\n"
+           "         (s (sum-chk v1 0 3000 id 0)))\n"
+           "    (if (fx< s 0) -1 (fx+ s (fx+ c1 c2)))))\n"
+           "(def- check-res ((rs vec) (i i64) (n i64) (acc i64)) -> i64\n"
+           "  (if (fx>= i n) (fx/ acc n)\n"
+           "    (let ((x (int (vec-ref rs i))))\n"
+           "      (if (fx= x 4498502)\n"
+           "        (check-res rs (fx+ i 1) n (fx+ acc x))\n"
+           "        -1))))\n"
+           "(def- rounds ((r i64) (acc i64)) -> i64\n"
+           "  (if (fx<= r 0) acc\n"
+           "    (let* ((rs (pmap-vec task (vec 0 1 2 3 4 5 6 7)))\n"
+           "           (v (check-res rs 0 8 0)))\n"
+           "      (if (fx< v 0) -1 (rounds (fx- r 1) (fx+ acc v))))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (print (str (rounds 4 0)))\n"
+           "  0)\n"))
+    (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" exe)
+            "compile pool remset reuse probe")
+    (let* ((rr (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2"
+                              "ALIEN_PAR_WORKERS=2" exe)))
+           (out (first-line (nth 1 rr))))
+      (if (not (and (fx= (nth 0 rr) 0) (equal out "17994008")))
+        (error (cat "pool remset reuse failed: rc=" (str (nth 0 rr))
+                    " out=" out " err=" (nth 2 rr))) t)
+      (print (cat "PASS native pool remset reuse (4 rounds x 8 tasks, 2 workers): sum=" out)))
+    t))
+
+;; Seed the exact post-drop and positive-cap states at pool reset and steal-exit boundaries.
+(def- run-pool-remset-reset-check ((td str)) -> bool (!io !fs !exec)
+  (let ((gdb (sh/which "gdb")))
+    (if (null gdb)
+      (print "[SKIP] native pool remset reset/steal: gdb not found")
+      (let ((src (sh/path-join td "pool_reset.aln"))
+            (exe (sh/path-join td "pool_reset"))
+            (cmd (sh/path-join td "pool_reset.gdb"))
+            (cmd-pos (sh/path-join td "pool_reset_pos.gdb")))
+        (write-file src
+          (cat "(def xa-cli-main () -> i64 (!actors !try)\n"
+               "  (spawn (lambda () (error \"discard scratch heap\")) nil)\n"
+               "  (recv-timeout 1000)\n"
+               "  0)\n"))
+        (run-ok (list "./build/alien" "--acr" "-g" "--file" src "--bin" exe)
+                "compile pool remset reset probe")
+        (write-file cmd
+          (cat "set confirm off\n"
+               "break *rt_w2p_pool_reset_scratch\n"
+               "run\n"
+               "disable 1\n"
+               "set $tc = $gs_base\n"
+               "set *(long*)($tc+96) = 1\n"
+               "set *(long*)($tc+120) = 0\n"
+               "set *(long*)($tc+128) = 0\n"
+               "set *(long*)($tc+136) = -1\n"
+               "tbreak *(*(void**)$rsp) if $gs_base == $tc\n"
+               "continue\n"
+               "printf \"RESET_CAP=%ld MAJOR_MODE=%ld\\n\", "
+               "*(long*)($tc+136), *(long*)($tc+96)\n"))
+        (let ((out (run-ok (list gdb "-nx" "-batch" "-iex" "set auto-load off" "-x" cmd exe)
+                           "inspect pool remset reset")))
+          (if (not (s/contains out "RESET_CAP=0 MAJOR_MODE=0\n"))
+            (error (cat "pool reset left stale remset state: " out)) t)
+          (print "PASS native pool/ACR heap reset clears the dropped remset marker"))
+        (write-file cmd-pos
+          (cat "set confirm off\n"
+               "break *rt_w2p_pool_reset_scratch\n"
+               "run\n"
+               "disable 1\n"
+               "set $tc = $gs_base\n"
+               "set *(long*)($tc+96) = 0\n"
+               "set *(long*)($tc+120) = 0x12345000\n"
+               "set *(long*)($tc+128) = 7\n"
+               "set *(long*)($tc+136) = 1024\n"
+               "tbreak *(*(void**)$rsp) if $gs_base == $tc\n"
+               "continue\n"
+               "printf \"RESET_POS_CAP=%ld BUF=%lx CNT=%ld\\n\", "
+               "*(long*)($tc+136), *(long*)($tc+120), *(long*)($tc+128)\n"))
+        (let ((out (run-ok (list gdb "-nx" "-batch" "-iex" "set auto-load off"
+                                 "-x" cmd-pos exe)
+                           "inspect pool remset reset positive capacity")))
+          (if (not (s/contains out "RESET_POS_CAP=1024 BUF=12345000 CNT=0\n"))
+            (error (cat "pool reset dropped positive remset state: " out)) t)
+          (print "PASS native pool/ACR heap reset keeps positive remset cap and buf"))
+        (run-pool-steal-exit-checks td gdb)))
+    (run-pool-remset-reuse-check td)
+    t))
+
+;; Runs ACR actor LOS exit cleanup, linear-send-after-GC, 1,200-actor 24 KiB storm, and 4-actor GC64K.
+(def- run-acr-suite ((td str)) -> bool (!io !fs !exec)
+  (let* ((acr-aln (sh/path-join td "acr_los.aln"))
+         (acr-bin (sh/path-join td "acr_los")))
+    (write-file acr-aln (cat (src-acr-part1) (src-acr-part2)))
+    (run-ok (list "./build/alien" "--acr" "--lib-dir" "lib" "-O2" "--file" acr-aln "--bin" acr-bin) "compile acr_los")
+    (let* ((out (first-line (run-ok (list acr-bin) "run acr_los")))
+           (lin-ok (parse-kv-int out "lin="))
+           (ms (parse-kv-int out "ms="))
+           (rss-los (parse-kv-int out "rss_los="))
+           (rss-hm (parse-kv-int out "rss_hm="))
+           (out-s (first-line (run-ok (list acr-bin "--gc-size" "65536" "--" "small") "run acr_los small"))))
+      (if (or (not (s/starts-with out "ACR_OK ")) (not (fx= lin-ok 1))
+              (fx< ms 0) (fx> ms 5000) (fx< rss-los 0) (fx> rss-los 98304) (fx> rss-hm 393216))
+        (error (cat "ACR LOS/hm24k check failed: " out)) t)
+      (if (not (s/starts-with out-s "ACR_SMALL sum="))
+        (error (cat "ACR 4-actor GC64K check failed: " out-s)) t)
+      (print (cat "PASS ACR LOS cleanup + linear-after-GC + 1200-actor 24KiB storm: " out " | " out-s))
+      t)))
+
+;; Runs AArch64 (qemu-aarch64), Wasm32 (Node wasi + web fallback), and Apple/Win64 cross-target compiles.
+(def- run-cross-targets ((td str) (core-aln str) (want str)) -> bool (!io !fs !exec)
+  (let* ((a64-bin (sh/path-join td "core_a64"))
+         (wasi-w (sh/path-join td "core_wasi.wasm"))
+         (web-w (sh/path-join td "core_web.wasm"))
+         (mac-o (sh/path-join td "core_darwin.o"))
+         (win-o (sh/path-join td "core_win64.obj"))
+         (js (sh/path-join td "run_wasm.js"))
+         (qemu (or (sh/find-qemu-aarch64)
+                   (safe-home-exe (list "bin/qemu-aarch64"))))
+         (node-bin (sh/which "node")))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" core-aln "--out-elf" a64-bin) "compile a64")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--file" core-aln "--out-obj" wasi-w) "compile wasi")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "-O2" "--file" core-aln "--out-obj" web-w) "compile web")
+    (run-ok (list "./build/alien" "--target" "aarch64-apple-darwin" "-O2" "--file" core-aln "--out-obj" mac-o) "compile darwin .o")
+    (run-ok (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "-O2" "--file" core-aln "--out-obj" win-o) "compile win64 .obj")
+    (if (null qemu)
+      (print "[SKIP] gc_los_nonmoving_test aarch64 run: qemu-aarch64 not found")
+      (let ((ra1 (first-line (run-ok (list qemu a64-bin "--call" "main") "run a64")))
+            (ra2 (first-line (run-ok (list qemu a64-bin "--gc-size" "65536" "--call" "main") "run a64 GC64K"))))
+        (if (not (and (equal ra1 want) (equal ra2 want)))
+          (error (cat "aarch64 parity mismatch: def=" ra1 " GC64K=" ra2)) t)
+        (print "PASS aarch64 (qemu-aarch64): default==GC64K==x86-64")))
+    (write-file js (js-wasm-runner))
+    (if (null node-bin)
+      (print "[SKIP] gc_los_nonmoving_test wasm32 run: node not found")
+      (let ((rw1 (first-line (run-ok (list node-bin js "wasi" wasi-w) "run wasi")))
+            (rw2 (first-line (run-ok (list node-bin js "web" web-w) "run web"))))
+        (if (not (and (equal rw1 want) (equal rw2 want)))
+          (error (cat "wasm32 parity mismatch: wasi=" rw1 " web=" rw2)) t)
+        (print "PASS wasm32 (Node): wasi==web==x86-64 (clean fallback without mmap/munmap)")))
+    (print "PASS cross-target object compiles: aarch64-apple-darwin Mach-O .o + x86-64-pc-windows-msvc COFF .obj")
+    t))
+
+;; Alien --lib source with unawaited future holding a 2 MiB leaf slab plus pmap-vec pool churn.
+(def- src-lib-slab () -> str
+  (cat "(export-c \"make_dead_fut\" make-dead-fut () -> i64)\n"
+       "(export-c \"run_pmap\" run-pmap () -> i64)\n"
+       "(def- fill-aff ((dst !f64-vec) (i i64) (n i64) (v f64)) -> !f64-vec\n"
+       "  (if (fx>= i n) dst (fill-aff (f64-vec-set dst i v) (fx+ i 1) n v)))\n"
+       "(def make-dead-fut () -> i64 !actors\n"
+       "  (let* ((f1 (future (f64-vec-make 262144 42.0)))\n"
+       "         (f2 (future (f64-vec-make 262144 99.0)))\n"
+       "         (v2 (force f2)))\n"
+       "    (if (and (futurep f1) (f64= (f64-vec-ref v2 0) 99.0)) 1 0)))\n"
+       "(def run-pmap () -> i64 !actors\n"
+       "  (let* ((res (pmap-vec (lambda ((w i64)) -> f64-vec\n"
+       "                          (let (((b !f64-vec) (f64-vec-make 262144 0.0)))\n"
+       "                            (fill-aff b 0 262144 (f64+ 10.0 (f64 w)))))\n"
+       "                        (vec 0 1 2 3))))\n"
+       "    (f64->int (f64-vec-ref (at res 0) 100))))\n"))
+
+;; C host testing repeated dlopen/init/dead-future-slab-teardown/shutdown/dlclose with zero VMA leaks.
+(def- src-lib-slab-c () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n#include <dlfcn.h>\n#include <pthread.h>\n#include <unistd.h>\n"
+       "typedef int64_t (*fn0)(void);\ntypedef void (*vfn0)(void);\n"
+       "typedef struct { fn0 mdf; fn0 rpm; } wa_t;\n"
+       "static void *wfn(void *p) {\n"
+       "  wa_t *w = (wa_t *)p;\n"
+       "  if (w->mdf() != 1 || w->rpm() != 10) return (void *)1;\n"
+       "  usleep(25000);\n"
+       "  return NULL;\n"
+       "}\n"
+       "static long count_maps(void) {\n"
+       "  FILE *f = fopen(\"/proc/self/maps\", \"r\");\n"
+       "  if (!f) return 0;\n"
+       "  char buf[512]; long n = 0;\n"
+       "  while (fgets(buf, sizeof(buf), f)) n++;\n"
+       "  fclose(f); return n;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc < 2) return 2;\n"
+       "  long base = 0;\n"
+       "  for (int r = 0; r < 3; r++) {\n"
+       "    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n"
+       "    if (!h) return 10;\n"
+       "    fn0 init = (fn0)dlsym(h, \"alien_lib_init\");\n"
+       "    fn0 shut = (fn0)dlsym(h, \"alien_lib_shutdown\");\n"
+       "    vfn0 det = (vfn0)dlsym(h, \"alien_lib_thread_detach\");\n"
+       "    fn0 mdf = (fn0)dlsym(h, \"make_dead_fut\");\n"
+       "    fn0 rpm = (fn0)dlsym(h, \"run_pmap\");\n"
+       "    if (!init || !shut || !det || !mdf || !rpm) return 11;\n"
+       "    if (init() != 0 || rpm() != 10) return 12;\n"
+       "    pthread_t th; wa_t wa = { mdf, rpm }; void *wr = NULL;\n"
+       "    pthread_create(&th, NULL, wfn, &wa); pthread_join(th, &wr);\n"
+       "    if (wr != NULL || mdf() != 1) return 13;\n"
+       "    usleep(25000); det();\n"
+       "    if (shut() != 0 || dlclose(h) != 0) return 14;\n"
+       "    long m = count_maps();\n"
+       "    if (r == 0) base = m;\n"
+       "    if (m > base + 8) return 15;\n"
+       "  }\n"
+       "  printf(\"LIB_SLAB_OK\\n\"); return 0;\n"
+       "}\n"))
+
+;; Verifies no-TC --lib teardown of dead futures holding >= 1 MiB leaf slabs (gs: and --lib-tc=r15) and IR verification.
+(def- run-lib-slab-teardown ((td str)) -> bool (!io !fs !exec)
+  (let* ((cc (or (sh/which "cc") (sh/which "gcc")))
+         (aln (sh/path-join td "lib_slab.aln"))
+         (cfile (sh/path-join td "host_slab.c"))
+         (host (sh/path-join td "host_slab"))
+         (gs-o (sh/path-join td "lib_slab_gs.o"))
+         (gs-so (sh/path-join td "lib_slab_gs.so"))
+         (r15-o (sh/path-join td "lib_slab_r15.o"))
+         (r15-so (sh/path-join td "lib_slab_r15.so")))
+    (run-ok (list "./build/alien-ir-verify" "--file" "tests/regress/conc/parallel_collections/pmap_large_leaf_handoff.aln")
+            "ir-verify pmap_large_leaf_handoff x64")
+    (run-ok (list "./build/alien-ir-verify" "--target" "aarch64-linux" "--file" "tests/regress/conc/parallel_collections/pmap_large_leaf_handoff.aln")
+            "ir-verify pmap_large_leaf_handoff a64")
+    (if (null cc)
+      (print "[SKIP] gc_los_nonmoving_test --lib slab teardown: cc not found")
+      (progn
+        (write-file aln (src-lib-slab))
+        (write-file cfile (src-lib-slab-c))
+        (run-ok (list "./build/alien" "--lib" "-O2" "--file" aln "--out-obj" gs-o) "compile --lib gs slab")
+        (run-ok (list "./build/alien" "--lib" "--lib-tc=r15" "-O2" "--file" aln "--out-obj" r15-o)
+                "compile --lib tc-r15 slab")
+        (run-ok (list cc "-O2" cfile "-ldl" "-lpthread" "-o" host) "compile host_slab")
+        (run-ok (list cc "-shared" "-fPIC" gs-o "-lpthread" "-lm" "-o" gs-so) "link lib_slab_gs.so")
+        (run-ok (list cc "-shared" "-fPIC" r15-o "-lpthread" "-lm" "-o" r15-so) "link lib_slab_r15.so")
+        (let ((o1 (first-line (run-ok (list host gs-so) "run --lib gs slab teardown")))
+              (o2 (first-line (run-ok (list host r15-so) "run --lib tc-r15 slab teardown"))))
+          (if (not (and (equal o1 "LIB_SLAB_OK") (equal o2 "LIB_SLAB_OK")))
+            (error (cat "--lib slab teardown failed: gs=" o1 " r15=" o2)) t)
+          (print "PASS --lib no-TC dead-future slab teardown + dlopen/shutdown drain (gs: + tc-r15) & ir-verify"))))
+    t))
+
+;; Verifies rem-set stays O(1) bounded when alternating nursery pairs (with and without nil) across 2..4 slots and
+;; cycling D=128/256 slots of a 40k-slot old-space !vec on x86-64 and Wasm32 --wasm-embedded (--gc-size 65536 --wasm-max-pages 32).
+(def- run-remset-alt-check ((td str)) -> bool (!io !fs !exec)
+  (let ((rm-src (sh/path-join td "remset_alt.aln"))
+        (rm-bin (sh/path-join td "remset_alt"))
+        (w-ar-src (sh/path-join td "remset_alt_wa.aln"))
+        (w-ar-bin (sh/path-join td "remset_alt_wa.wasm"))
+        (w-no-src (sh/path-join td "remset_alt_wn.aln"))
+        (w-no-bin (sh/path-join td "remset_alt_wn.wasm"))
+        (alt-fns
+          (cat "(def- alt2 ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+               "  (if (fx<= k 0) v\n"
+               "    (let* (((v1 !vec) (vec-set v 0 p0)) ((v2 !vec) (vec-set v1 0 nil))\n"
+               "           ((v3 !vec) (vec-set v2 1 p1)) ((v4 !vec) (vec-set v3 1 nil)))\n"
+               "      (alt2 v4 p0 p1 (fx- k 1)))))\n"
+               "(def- alt4 ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+               "  (if (fx<= k 0) v\n"
+               "    (let* (((v1 !vec) (vec-set v 0 p0)) ((v2 !vec) (vec-set v1 1 p1))\n"
+               "           ((v3 !vec) (vec-set v2 2 p0)) ((v4 !vec) (vec-set v3 3 p1))\n"
+               "           ((v5 !vec) (vec-set v4 0 nil)) ((v6 !vec) (vec-set v5 1 nil))\n"
+               "           ((v7 !vec) (vec-set v6 2 nil)) ((v8 !vec) (vec-set v7 3 nil)))\n"
+               "      (alt4 v8 p0 p1 (fx- k 1)))))\n"
+               "(def- alt4-live ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+               "  (if (fx<= k 0) v\n"
+               "    (let* (((v1 !vec) (vec-set v 0 p0)) ((v2 !vec) (vec-set v1 1 p1))\n"
+               "           ((v3 !vec) (vec-set v2 2 p0)) ((v4 !vec) (vec-set v3 3 p1)))\n"
+               "      (alt4-live v4 p1 p0 (fx- k 1)))))\n"
+               "(def- cyc-fill ((v !vec) (x any) (i i64) (d i64)) -> !vec\n"
+               "  (if (fx>= i d) v (cyc-fill (vec-set v i x) x (fx+ i 1) d)))\n"
+               "(def- cyc ((v !vec) (p0 any) (d i64) (rounds i64)) -> !vec\n"
+               "  (if (fx<= rounds 0) v\n"
+               "    (let* (((v1 !vec) (cyc-fill v p0 0 d)) ((v2 !vec) (cyc-fill v1 nil 0 d)))\n"
+               "      (cyc v2 p0 d (fx- rounds 1)))))\n")))
+    (write-file rm-src
+      (cat alt-fns
+           "(def- parse-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64\n"
+           "  (if (fx>= i n) (if (fx= seen 0) -1 acc)\n"
+           "    (let ((b (byte s i)))\n"
+           "      (if (and (fx>= b 48) (fx<= b 57))\n"
+           "        (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1)\n"
+           "        (if (fx= seen 0) (parse-digits s (fx+ i 1) n acc 0) acc)))))\n"
+           "(def- read-rss-kb () -> i64 !fs-ro\n"
+           "  (let* ((s (read-file \"/proc/self/status\")) (p (string-find s \"VmRSS:\" 0)))\n"
+           "    (if (fx< p 0) -1 (parse-digits s (fx+ p 6) (len s) 0 0))))\n"
+           "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+           "  (with-arena\n"
+           "    (let* (((v !vec) (vec-make 40001 nil))\n"
+           "           (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "           (r0 (read-rss-kb))\n"
+           "           ((v1 !vec) (alt2 v p0 p1 131072))\n"
+           "           (r1 (read-rss-kb))\n"
+           "           ((v2 !vec) (alt4 v1 p0 p1 131072))\n"
+           "           (r2 (read-rss-kb))\n"
+           "           ((v3 !vec) (alt4-live v2 p0 p1 131072))\n"
+           "           (r3 (read-rss-kb))\n"
+           "           ((v4 !vec) (cyc v3 p0 128 1024))\n"
+           "           (r4 (read-rss-kb))\n"
+           "           ((v5 !vec) (cyc v4 p0 256 512))\n"
+           "           (r5 (read-rss-kb))\n"
+           "           (v6 (vec-set (vec-set v5 0 p0) 1 p1)))\n"
+           "      (print (cat \"OK dr1=\" (str (fx- r1 r0)) \" dr2=\" (str (fx- r2 r0)) \" dr3=\" (str (fx- r3 r0))\n"
+           "                  \" dr4=\" (str (fx- r4 r0)) \" dr5=\" (str (fx- r5 r0))\n"
+           "                  \" c=\" (str (fx+ (int (car (vec-ref v6 0))) (int (car (vec-ref v6 1)))))))\n"
+           "      0)))\n"))
+    (run-ok (list "./build/alien" "--file" rm-src "-O2" "--bin" rm-bin) "compile remset_alt")
+    (let* ((rr (exec-argv (list rm-bin "--gc-size" "65536")))
+           (out (first-line (nth 1 rr)))
+           (dr1 (parse-kv-int out "dr1="))
+           (dr2 (parse-kv-int out "dr2="))
+           (dr3 (parse-kv-int out "dr3="))
+           (dr4 (parse-kv-int out "dr4="))
+           (dr5 (parse-kv-int out "dr5="))
+           (chk (parse-kv-int out "c=")))
+      (if (not (and (fx= (nth 0 rr) 0) (fx= chk 4) (fx< dr1 1024) (fx< dr2 1024) (fx< dr3 1024) (fx< dr4 256) (fx< dr5 256)))
+        (error (cat "remset_alt growth regression: rc=" (str (nth 0 rr)) " out=" out " err=" (nth 2 rr))) t)
+      (print (cat "PASS remset O(1) boundedness (alt2 + alt4 + alt4-live + D=128 + D=256): " out)))
+    (write-file w-ar-src
+      (cat alt-fns
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (with-arena\n"
+           "    (let* (((v !vec) (vec-make 40001 nil)) (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "           ((v1 !vec) (alt4 v p0 p1 131072))\n"
+           "           ((v2 !vec) (alt4-live v1 p0 p1 131072))\n"
+           "           ((v3 !vec) (cyc v2 p0 128 1024))\n"
+           "           ((v4 !vec) (cyc v3 p0 256 512))\n"
+           "           ((v5 !vec) (cyc v4 p0 1024 64))\n"
+           "           (v6 (vec-set (vec-set v5 0 p0) 1 p1)))\n"
+           "      (print (str (fx+ (int (car (vec-ref v6 0))) (int (car (vec-ref v6 1)))))) 0)))\n"))
+    (write-file w-no-src
+      (cat alt-fns
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* (((v !vec) (vec-make 40001 nil)) (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "         ((v1 !vec) (alt4 v p0 p1 131072))\n"
+           "         ((v2 !vec) (alt4-live v1 p0 p1 131072))\n"
+           "         ((v3 !vec) (cyc v2 p0 128 1024))\n"
+           "         ((v4 !vec) (cyc v3 p0 256 512))\n"
+           "         ((v5 !vec) (cyc v4 p0 1024 64))\n"
+           "         (v6 (vec-set (vec-set v5 0 p0) 1 p1)))\n"
+           "    (print (str (fx+ (int (car (vec-ref v6 0))) (int (car (vec-ref v6 1)))))) 0))\n"))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--gc-size" "65536"
+                  "--wasm-max-pages" "32" "--file" w-ar-src "--out-obj" w-ar-bin)
+            "compile remset_alt wasm32 embedded (with-arena)")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--gc-size" "65536"
+                  "--wasm-max-pages" "32" "--file" w-no-src "--out-obj" w-no-bin)
+            "compile remset_alt wasm32 embedded (no-arena)")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] remset_alt wasm32 embedded: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const p=process.argv[1];"
+                        "const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject());"
+                        "w.start(instance);"
+                        "const buf=instance.exports.memory.buffer;const dv=new DataView(buf);"
+                        "const pg=buf.byteLength/65536;"
+                        "const cap=Number(dv.getBigInt64(4232,true));"
+                        "const maj=Number(dv.getBigInt64(4192,true));"
+                        "if(pg>32||cap>8192||maj!==0){console.error('UNBOUNDED pg='+pg+' cap='+cap+' maj='+maj);process.exit(1);}"
+                        "console.error('OK pg='+pg+' cap='+cap+' maj='+maj);"
+                        "})();"))
+               (ra (exec-argv (list node "--no-warnings" "-e" js w-ar-bin)))
+               (rn (exec-argv (list node "--no-warnings" "-e" js w-no-bin))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "4")
+                        (fx= (nth 0 rn) 0) (equal (first-line (nth 1 rn)) "4")))
+            (error (cat "remset_alt wasm32 embedded failed: ar=" (str (nth 0 ra)) "/" (first-line (nth 1 ra)) "/" (nth 2 ra)
+                        " no=" (str (nth 0 rn)) "/" (first-line (nth 1 rn)) "/" (nth 2 rn))) t)
+          (print (cat "PASS remset O(1) boundedness wasm32 --wasm-embedded (alt4+alt4-live+D=128+D=256+D=1024): arena["
+                      (first-line (nth 2 ra)) "] no-arena[" (first-line (nth 2 rn)) "]")))))
+    t))
+
+;; Verifies offline --image verification for arena-free and arena-using !f64-vec executables, plus bounded Wasm32
+;; --wasm-embedded fallback on a saturated 65,534-live-slot remset with 200,000 alternating writes.
+(def- run-image-and-patho-checks ((td str)) -> bool (!io !fs !exec)
+  (let ((noar-src (sh/path-join td "img_noar_f64v.aln"))
+        (noar-exe (sh/path-join td "img_noar_f64v"))
+        (noar-dmp (sh/path-join td "img_noar_f64v.mir"))
+        (ar-src (sh/path-join td "img_ar_f64v.aln"))
+        (ar-exe (sh/path-join td "img_ar_f64v"))
+        (ar-dmp (sh/path-join td "img_ar_f64v.mir"))
+        (p-src (sh/path-join td "patho_120001.aln"))
+        (p-wasm (sh/path-join td "patho_120001.wasm")))
+    (write-file noar-src
+      (cat "(def- fill ((v !f64-vec) (i i64)) -> !f64-vec\n"
+           "  (if (fx>= i 64) v (fill (f64-vec-set v i (f64 i)) (fx+ i 1))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((v (fill (f64-vec-make 64 0.0) 0)))\n"
+           "    (print (str (f64->int (f64-vec-ref v 63)))) 0))\n"))
+    (write-file ar-src
+      (cat "(def- fill ((v !f64-vec) (i i64)) -> !f64-vec\n"
+           "  (if (fx>= i 64) v (fill (f64-vec-set v i (f64 i)) (fx+ i 1))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((r (with-arena (f64->int (f64-vec-ref (fill (f64-vec-make 64 0.0) 0) 63)))))\n"
+           "    (print (str r)) 0))\n"))
+    (run-ok (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" noar-src
+                  "--arg" noar-exe "--arg" noar-dmp "--args" "(t)")
+            "dump offline --image (arena-free !f64-vec)")
+    (run-ok (list "./build/alien-ir-verify" "--image" noar-exe "--air-file" noar-dmp)
+            "alien-ir-verify --image (arena-free !f64-vec)")
+    (run-ok (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" ar-src
+                  "--arg" ar-exe "--arg" ar-dmp "--args" "(t)")
+            "dump offline --image (arena !f64-vec)")
+    (run-ok (list "./build/alien-ir-verify" "--image" ar-exe "--air-file" ar-dmp)
+            "alien-ir-verify --image (arena !f64-vec)")
+    (print "PASS offline alien-ir-verify --image (arena-free and arena !f64-vec f64-vec-set loops)")
+    (write-file p-src
+      (cat "(def- fill ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- alt ((v !vec) (p0 any) (p1 any) (k i64)) -> !vec\n"
+           "  (if (fx<= k 0) v\n"
+           "    (let* (((v1 !vec) (vec-set v 65534 nil))\n"
+           "           ((v2 !vec) (vec-set v1 65535 nil))\n"
+           "           ((v3 !vec) (vec-set v2 65534 p0))\n"
+           "           ((v4 !vec) (vec-set v3 65535 p1)))\n"
+           "      (alt v4 p0 p1 (fx- k 1)))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* (((v !vec) (vec-make 120001 nil))\n"
+           "         (p0 (cons 1 2)) (p1 (cons 3 4))\n"
+           "         ((v1 !vec) (fill v p0 0 65534))\n"
+           "         ((v2 !vec) (alt v1 p0 p1 200000)))\n"
+           "    (print (str (fx+ (int (car (vec-ref v2 65534))) (int (car (vec-ref v2 65535)))))) 0))\n"))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--gc-size" "65536"
+                  "--wasm-max-pages" "32" "--file" p-src "--out-obj" p-wasm)
+            "compile patho_120001 wasm32 embedded")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] patho_120001 wasm32 embedded: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const p=process.argv[1];const t0=Date.now();"
+                        "const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject());"
+                        "w.start(instance);const ms=Date.now()-t0;"
+                        "console.error('MS='+ms);if(ms>200){process.exit(1);}"
+                        "})();"))
+               (rp (exec-argv (list node "--no-warnings" "-e" js p-wasm))))
+          (if (not (and (fx= (nth 0 rp) 0) (equal (first-line (nth 1 rp)) "4")))
+            (error (cat "patho_120001 wasm32 embedded failed: rc=" (str (nth 0 rp)) " out=" (first-line (nth 1 rp)) " err=" (nth 2 rp))) t)
+          (print (cat "PASS patho_120001 wasm32 --wasm-embedded (65534 live + 200k alt): " (first-line (nth 2 rp)))))))
+    t))
+
+;; Randomized nil/young-cons remset saturation, is-major drop, active with-arena dirty propagation,
+;; and post-GC survival harness verified across x86-64 (tight RLIMIT_AS), AArch64 qemu, and Wasm32.
+(def- run-remset-drop-survival-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_drop_surv.aln"))
+         (b-x64 (sh/path-join td "remset_drop_surv_x64"))
+         (b-a64 (sh/path-join td "remset_drop_surv_a64"))
+         (b-wc (sh/path-join td "remset_drop_surv_c.wasm"))
+         (b-we (sh/path-join td "remset_drop_surv_e.wasm")))
+    (write-file src
+      (cat "(def- rng-next ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))\n"
+           "(def- fill-init ((v !vec) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v\n"
+           "    (let ((tag (fx+ i 100)))\n"
+           "      (fill-init (vec-set v i (cons tag (fx+ tag 7))) (fx+ i 1) n))))\n"
+           "(def- fill-exp ((ex !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+           "  (if (fx>= i n) ex (fill-exp (i64-vec-set ex i (fx+ i 100)) (fx+ i 1) n)))\n"
+           "(def- rand-mut ((v !vec) (n i64) (k i64) (seed i64)) -> !vec\n"
+           "  (if (fx<= k 0) v\n"
+           "    (let* ((s1 (rng-next seed))\n"
+           "           (idx (fxmod s1 n))\n"
+           "           (s2 (rng-next s1))\n"
+           "           (is-nil (fx= (fxand s2 3) 0)))\n"
+           "      (if is-nil\n"
+           "        (rand-mut (vec-set v idx nil) n (fx- k 1) s2)\n"
+           "        (let ((val (fx+ (fxand s2 1048575) 1)))\n"
+           "          (rand-mut (vec-set v idx (cons val (fx+ val 7))) n (fx- k 1) s2))))))\n"
+           "(def- rand-exp ((ex !i64-vec) (n i64) (k i64) (seed i64)) -> !i64-vec\n"
+           "  (if (fx<= k 0) ex\n"
+           "    (let* ((s1 (rng-next seed))\n"
+           "           (idx (fxmod s1 n))\n"
+           "           (s2 (rng-next s1))\n"
+           "           (is-nil (fx= (fxand s2 3) 0)))\n"
+           "      (rand-exp (i64-vec-set ex idx (if is-nil -1 (fx+ (fxand s2 1048575) 1))) n (fx- k 1) s2))))\n"
+           "(def- churn-gc ((n i64) (acc any)) -> i64\n"
+           "  (if (fx<= n 0) (if (pairp acc) (int (car acc)) 0)\n"
+           "    (churn-gc (fx- n 1) (cons n nil))))\n"
+           "(def- verify-all ((v vec) (ex i64-vec) (i i64) (n i64) (ok i64)) -> i64\n"
+           "  (if (fx>= i n) ok\n"
+           "    (let ((want (i64-vec-ref ex i)) (el (vec-ref v i)))\n"
+           "      (verify-all v ex (fx+ i 1) n\n"
+           "        (if (fx= want -1)\n"
+           "          (if (null el) (fx+ ok 1) ok)\n"
+           "          (if (and (pairp el) (fx= (int (car el)) want) (fx= (int (cdr el)) (fx+ want 7))) (fx+ ok 1) ok))))))\n"
+           "(def- run-case ((n i64) (steps i64)) -> i64\n"
+           "  (let* (((v0 !vec) (vec-make n nil))\n"
+           "         ((v1 !vec) (fill-init v0 0 n))\n"
+           "         ((v2 !vec) (rand-mut v1 n steps 424242))\n"
+           "         (_g1 (churn-gc 6000 nil))\n"
+           "         ((v3 !vec) (rand-mut v2 n (fx/ steps 2) 98765))\n"
+           "         (_g2 (churn-gc 6000 nil))\n"
+           "         ((e1 !i64-vec) (fill-exp (i64-vec-make n -1) 0 n))\n"
+           "         ((e2 !i64-vec) (rand-exp e1 n steps 424242))\n"
+           "         (e3 (rand-exp e2 n (fx/ steps 2) 98765))\n"
+           "         (ok1 (verify-all v3 e3 0 n 0))\n"
+           "         ;; Also verify with-arena active during remset saturation/drop + large old-gen alloc + post-exit GC survival.\n"
+           "         (av2 (with-arena (let* (((av !vec) (vec-make n nil))\n"
+           "                                 ((a1 !vec) (fill-init av 0 n))\n"
+           "                                 (_big (vec-make n (cons 3 10))))\n"
+           "                            (rand-mut a1 n (fx/ steps 2) 13579))))\n"
+           "         (_g3 (churn-gc 6000 nil))\n"
+           "         ((ae1 !i64-vec) (fill-exp (i64-vec-make n -1) 0 n))\n"
+           "         (ae2 (rand-exp ae1 n (fx/ steps 2) 13579))\n"
+           "         (ar-ok (verify-all av2 ae2 0 n 0)))\n"
+           "    (if (and (fx= ok1 n) (fx= ar-ok n)) 1 0)))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (print (str (run-case 16384 30000)))\n"
+           "  0)\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_drop_surv x64")
+    (let* ((prlim (sh/which "prlimit"))
+           (rx (if (null prlim)
+                 (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-x64 "--gc-size" "65536"))
+                 (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim "--as=8388608" b-x64 "--gc-size" "65536")))))
+      (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "1")))
+        (error (cat "remset_drop_surv x64 failed: rc=" (str (nth 0 rx)) " out=" (first-line (nth 1 rx)) " err=" (nth 2 rx))) t)
+      (print "PASS remset randomized drop + arena dirty + post-GC survival x64 (RLIMIT_AS=8 MiB, GC64K)"))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile remset_drop_surv a64")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] remset_drop_surv aarch64: qemu-aarch64 not found")
+        (let ((ra (exec-argv (list qemu b-a64 "--gc-size" "65536"))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "1")))
+            (error (cat "remset_drop_surv a64 failed: rc=" (str (nth 0 ra)) " out=" (first-line (nth 1 ra)) " err=" (nth 2 ra))) t)
+          (print "PASS remset randomized drop + arena dirty + post-GC survival aarch64 (qemu-aarch64, GC64K)"))))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--wasm-max-pages" "64"
+                  "--gc-size" "65536" "--file" src "--out-obj" b-wc)
+            "compile remset_drop_surv wasm32 compact")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-embedded" "--wasm-max-pages" "48"
+                  "--gc-size" "65536" "--file" src "--out-obj" b-we)
+            "compile remset_drop_surv wasm32 embedded")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] remset_drop_surv wasm32: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
+                        "w.start(instance);})();"))
+               (rwc (exec-argv (list node "--no-warnings" "-e" js b-wc)))
+               (rwe (exec-argv (list node "--no-warnings" "-e" js b-we))))
+          (if (not (and (fx= (nth 0 rwc) 0) (equal (first-line (nth 1 rwc)) "1")
+                        (fx= (nth 0 rwe) 0) (equal (first-line (nth 1 rwe)) "1")))
+            (error (cat "remset_drop_surv wasm32 failed: c=" (str (nth 0 rwc)) "/" (first-line (nth 1 rwc)) "/" (nth 2 rwc)
+                        " e=" (str (nth 0 rwe)) "/" (first-line (nth 1 rwe)) "/" (nth 2 rwe))) t)
+          (print "PASS remset randomized drop + arena dirty + post-GC survival wasm32 (--wasm-compact + --wasm-embedded)"))))
+    t))
+
+;; Verifies `is-major = 1` survives both `xa-try` `(error "boom")` unwind (`rt_sb_unlock_locks*`) and
+;; caught Path-C OOM after remembered-set saturation/drop, leaving 0 corrupted old-space slots after GC churn.
+(def- run-remset-unwind-is-major-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_unwind_ismajor.aln"))
+         (b-x64 (sh/path-join td "remset_unwind_ismajor_x64"))
+         (b-a64 (sh/path-join td "remset_unwind_ismajor_a64")))
+    (write-file src
+      (cat "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- fill-young ((v !vec) (n i64)) -> !vec\n"
+           "  (fill-p v (cons 424242 737373) 0 n))\n"
+           "(def- churn ((k i64) (acc any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp acc) (int (car acc)) 0)\n"
+           "    (churn (fx- k 1) (cons 999999 888888))))\n"
+           "(def- count-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+           "  (if (fx>= i n) bad\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (count-bad v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242) (fx= (int (cdr el)) 737373)) bad (fx+ bad 1))))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* (((v0 !vec) (vec-make 120001 nil))\n"
+           "         ((v1 !vec) (fill-young v0 70000))\n"
+           "         (e1 (xa-try (lambda () -> i64 (error \"boom\"))))\n"
+           "         (e2 (xa-try (lambda () -> i64 (len (vec-make 20000000 nil)))))\n"
+           "         (_c (churn 4000 nil))\n"
+           "         (bad (count-bad v1 0 70000 0)))\n"
+           "    (print (cat \"E1=\" (str (if (eq (at e1 0) 'err) 1 0))\n"
+           "                \" E2=\" (str (if (eq (at e2 0) 'err) 1 0))\n"
+           "                \" BAD=\" (str bad))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_unwind_ismajor x64")
+    (let* ((prlim (sh/which "prlimit"))
+           (rx (if (null prlim)
+                 (exec-argv (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" b-x64 "--gc-size" "65536"))
+                 (exec-argv (list prlim "--as=5242880" b-x64 "--gc-size" "65536"))))
+           (ox (first-line (nth 1 rx))))
+      (if (not (and (fx= (nth 0 rx) 0) (equal ox "E1=1 E2=1 BAD=0")))
+        (error (cat "remset_unwind_ismajor x64 failed: rc=" (str (nth 0 rx)) " out=" ox " err=" (nth 2 rx))) t)
+      (print (cat "PASS remset xa-try + Path-C OOM is-major preservation x64: " ox)))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile remset_unwind_ismajor a64")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] remset_unwind_ismajor aarch64: qemu-aarch64 not found")
+        (let* ((ra (exec-argv (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" qemu b-a64 "--gc-size" "65536")))
+               (oa (first-line (nth 1 ra))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal oa "E1=1 E2=1 BAD=0")))
+            (error (cat "remset_unwind_ismajor a64 failed: rc=" (str (nth 0 ra)) " out=" oa " err=" (nth 2 ra))) t)
+          (print (cat "PASS remset xa-try + Path-C OOM is-major preservation aarch64: " oa)))))
+    t))
+
+;; Verifies unallocated-remset and post-major-recovery large-alloc OOMs do not spuriously set
+;; is-major=1 (no extra major GC) on native x86-64 and AArch64 under tight memory limits.
+(def- run-remset-clean-oom-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_clean_oom.aln"))
+         (b-x64 (sh/path-join td "remset_clean_oom_x64"))
+         (b-a64 (sh/path-join td "remset_clean_oom_a64"))
+         (prlim (sh/which "prlimit"))
+         (qemu (sh/which "qemu-aarch64")))
+    (write-file src
+      (cat "(def- fill-u8 ((n i64) (acc any)) -> any\n"
+           "  (if (fx<= n 0) acc\n"
+           "    (fill-u8 (fx- n 1) (cons (u8-vec-make 1000 0) acc))))\n"
+           "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (prev any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+           "    (churn (fx- k 1)\n"
+           "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((args (cli-args))\n"
+           "         (m (if (pairp args) (car args) \"oom\"))\n"
+           "         (is-rec (or (equal m \"rb\") (equal m \"ro\")))\n"
+           "         (do-oom (or (equal m \"oom\") (equal m \"ro\")))\n"
+           "         (_dr (if is-rec\n"
+           "                (let* (((v0 !vec) (vec-make 120001 nil))\n"
+           "                       (v1 (fill-p v0 (cons 42 73) 0 70000)))\n"
+           "                  (vec-len v1))\n"
+           "                0))\n"
+           "         (kp (fill-u8 200 nil))\n"
+           "         (pre (churn (if is-rec 30000 10000) nil))\n"
+           "         (r1 (if do-oom\n"
+           "               (xa-try (lambda () -> i64\n"
+           "                         (len (vec-make 10000000 nil))))\n"
+           "               (vec 'err \"skip\")))\n"
+           "         (r2 (xa-try (lambda () -> i64\n"
+           "                       (churn (if is-rec 100000 10000) nil)))))\n"
+           "    (print (cat \"OK \" (str pre) \" \" (str (length kp)) \" \"\n"
+           "                (if (and (eq (at r1 0) 'err)\n"
+           "                         (eq (at r2 0) 'ok)) \"1\" \"0\"))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_clean_oom x64")
+    (if (null prlim)
+      (print "[SKIP] remset_clean_oom x64: prlimit not found")
+      (let* ((run1 (lambda ((as str) (md str))
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                                    as b-x64 "--gc-size" "65536" "--" md))))
+             (rb (run1 "--as=8388608" "base")) (ro (run1 "--as=8388608" "oom"))
+             (rrb (run1 "--as=5242880" "rb")) (rro (run1 "--as=5242880" "ro"))
+             (mb (parse-kv-int (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
+             (mo (parse-kv-int (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
+             (mrb (parse-kv-int (cat (nth 1 rrb) "\n" (nth 2 rrb)) "MAJOR="))
+             (mro (parse-kv-int (cat (nth 1 rro) "\n" (nth 2 rro)) "MAJOR=")))
+        (if (not (and (fx= (nth 0 rb) 0) (fx= (nth 0 ro) 0)
+                      (fx= (nth 0 rrb) 0) (fx= (nth 0 rro) 0)
+                      (equal (first-line (nth 1 rb)) "OK 1 200 1")
+                      (equal (first-line (nth 1 ro)) "OK 1 200 1")
+                      (equal (first-line (nth 1 rrb)) "OK 1 200 1")
+                      (equal (first-line (nth 1 rro)) "OK 1 200 1")
+                      (fx= mo mb) (fx= mro mrb) (fx<= mrb 4)))
+          (error (cat "remset_clean_oom x64 spurious major GC: base=" (str mb)
+                      " oom=" (str mo) " rec_base=" (str mrb) " rec_oom=" (str mro))) t)
+        (print (cat "PASS native clean/recovered remset OOM (0 spurious major GC): "
+                    "base=" (str mb) " oom=" (str mo)
+                    " rec_base=" (str mrb) " rec_oom=" (str mro)))))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2"
+                  "--verify-ir" "--bin" b-a64) "compile remset_clean_oom a64")
+    (if (null qemu)
+      (print "[SKIP] remset_clean_oom a64: qemu-aarch64 not found")
+      (let* ((runa (lambda ((md str))
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1"
+                                    "QEMU_RESERVED_VA=0x2000000"
+                                    "QEMU_STACK_SIZE=1048576"
+                                    qemu b-a64 "--gc-size" "65536" "--" md))))
+             (rab (runa "base")) (rao (runa "oom"))
+             (mab (parse-kv-int (cat (nth 1 rab) "\n" (nth 2 rab)) "MAJOR="))
+             (mao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR=")))
+        (if (not (and (fx= (nth 0 rab) 0) (fx= (nth 0 rao) 0)
+                      (equal (first-line (nth 1 rab)) "OK 1 200 1")
+                      (equal (first-line (nth 1 rao)) "OK 1 200 1")
+                      (fx= mao mab)))
+          (error (cat "remset_clean_oom a64 spurious major GC: base=" (str mab)
+                      " oom=" (str mao))) t)
+        (print (cat "PASS native clean remset OOM aarch64 (QEMU_RESERVED_VA): "
+                    "base=" (str mab) " oom=" (str mao)))))
+    t))
+
+;; Verifies dropped remset + >=12 MiB LOS emergency sweep (is-major=-1) preserves is-major=1
+;; in rt_gc_run preamble so subsequent minor churn does not corrupt old-space slots.
+(def- run-remset-los-sweep-corrupt-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_los2.aln"))
+         (b-x64 (sh/path-join td "remset_los2_x64"))
+         (prlim (sh/which "prlimit")))
+    (write-file src
+      (cat "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (prev any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+           "    (churn (fx- k 1)\n"
+           "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+           "(def- cnt-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+           "  (if (fx>= i n) bad\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (cnt-bad v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+           "                 (fx= (int (cdr el)) 737373))\n"
+           "          bad (fx+ bad 1))))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((_d0 (u8-vec-len (u8-vec-make 13631488 0)))\n"
+           "         ((v0 !vec) (vec-make 120001 nil))\n"
+           "         (_p0 (churn 40000 nil))\n"
+           "         ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 70000))\n"
+           "         (_r1 (xa-try (lambda () -> i64\n"
+           "                        (u8-vec-len (u8-vec-make 13631488 0)))))\n"
+           "         (_c1 (churn 50000 nil))\n"
+           "         (bad (cnt-bad v1 0 70000 0)))\n"
+           "    (print (cat \"BAD=\" (str bad))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_los2 x64")
+    (if (null prlim)
+      (print "[SKIP] remset_los2 x64: prlimit not found")
+      (let* ((rx (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                                "--as=20971520" b-x64 "--gc-size" "1048576")))
+             (ox (first-line (nth 1 rx))))
+        (if (not (and (fx= (nth 0 rx) 0) (equal ox "BAD=0")))
+          (error (cat "remset_los2 x64 failed: rc=" (str (nth 0 rx))
+                      " out=" ox " err=" (nth 2 rx))) t)
+        (print (cat "PASS remset drop + LOS emergency sweep corruption pin x64: " ox))))
+    t))
+
+;; Verifies an allocated live remset (remset-cap > 0) triggers 0 spurious major GCs across
+;; plain minor churn (al) and caught OOM unwind via rt_sb_unlock_locks_nopar (ao).
+(def- run-remset-alloc-churn-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_alloc_churn.aln"))
+         (b-x64 (sh/path-join td "remset_alloc_churn_x64"))
+         (prlim (sh/which "prlimit")))
+    (write-file src
+      (cat "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (prev any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+           "    (churn (fx- k 1)\n"
+           "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+           "(def- cnt-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+           "  (if (fx>= i n) bad\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (cnt-bad v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+           "                 (fx= (int (cdr el)) 737373))\n"
+           "          bad (fx+ bad 1))))))\n"
+           "(def xa-cli-main () -> i64 (!io !try)\n"
+           "  (let* ((args (cli-args))\n"
+           "         (m (if (pairp args) (car args) \"ao\"))\n"
+           "         ((v0 !vec) (vec-make 20000 nil))\n"
+           "         ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 2000))\n"
+           "         (r1 (if (equal m \"ao\")\n"
+           "               (xa-try (lambda () -> i64\n"
+           "                         (len (vec-make 10000000 nil))))\n"
+           "               (vec 'err \"skip\")))\n"
+           "         (ch (churn 60000 nil))\n"
+           "         (bad (cnt-bad v1 0 2000 0)))\n"
+           "    (print (cat \"OK \" (str ch) \" \" (str bad) \" \"\n"
+           "                (if (eq (at r1 0) 'err) \"1\" \"0\"))) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_alloc_churn x64")
+    (if (null prlim)
+      (print "[SKIP] remset_alloc_churn x64: prlimit not found")
+      (let* ((run1 (lambda ((md str))
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                                    "--as=8388608" b-x64 "--gc-size" "65536" "--" md))))
+             (ral (run1 "al")) (rao (run1 "ao"))
+             (mal (parse-kv-int (cat (nth 1 ral) "\n" (nth 2 ral)) "MAJOR="))
+             (mao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
+             (nal (parse-kv-int (cat (nth 1 ral) "\n" (nth 2 ral)) "MINOR="))
+             (nao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
+        (if (not (and (fx= (nth 0 ral) 0) (fx= (nth 0 rao) 0)
+                      (equal (first-line (nth 1 ral)) "OK 1 0 1")
+                      (equal (first-line (nth 1 rao)) "OK 1 0 1")
+                      (fx= mal 0) (fx= mao 0) (fx> nal 0) (fx> nao 0)))
+          (error (cat "remset_alloc_churn x64 failed: al_maj=" (str mal)
+                      " ao_maj=" (str mao) " al_min=" (str nal)
+                      " ao_min=" (str nao))) t)
+        (print (cat "PASS live-remset churn x64 (0 spurious major GC): "
+                    "al=" (str mal) "/" (str nal) " ao=" (str mao) "/" (str nao)))))
+    t))
+
+;; Writes the par-let source linking parallel rt_sb_unlock_locks for unwind/clean-OOM/churn.
+(def- write-remset-par-src ((src str)) -> i64 !fs
+  (write-file src
+    (cat "(def- fill-u8 ((n i64) (acc any)) -> any\n"
+         "  (if (fx<= n 0) acc\n"
+         "    (fill-u8 (fx- n 1) (cons (u8-vec-make 1000 0) acc))))\n"
+         "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+         "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+         "(def- churn ((k i64) (prev any)) -> i64\n"
+         "  (if (fx<= k 0) (if (pairp prev) (int (car prev)) 0)\n"
+         "    (churn (fx- k 1)\n"
+         "      (cons k (if (pairp prev) (car prev) 0)))))\n"
+         "(def- cnt-bad ((v vec) (i i64) (n i64) (bad i64)) -> i64\n"
+         "  (if (fx>= i n) bad\n"
+         "    (let ((el (vec-ref v i)))\n"
+         "      (cnt-bad v (fx+ i 1) n\n"
+         "        (if (and (pairp el) (fx= (int (car el)) 424242)\n"
+         "                 (fx= (int (cdr el)) 737373))\n"
+         "          bad (fx+ bad 1))))))\n"
+         "(def xa-cli-main () -> i64 (!io !try)\n"
+         "  (let* ((args (cli-args))\n"
+         "         (m (if (pairp args) (car args) \"oom\"))\n"
+         "         (ps (par-let ((a (fx+ 1 2)) (b (fx+ 3 4))) (fx+ a b))))\n"
+         "    (cond\n"
+         "      ((equal m \"unwind\")\n"
+         "       (let* (((v0 !vec) (vec-make 120001 nil))\n"
+         "              ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 70000))\n"
+         "              (e1 (xa-try (lambda () -> i64 (error \"boom\"))))\n"
+         "              (e2 (xa-try (lambda () -> i64\n"
+         "                            (len (vec-make 20000000 nil)))))\n"
+         "              (_c (churn 4000 nil))\n"
+         "              (bad (cnt-bad v1 0 70000 0)))\n"
+         "         (print (cat \"P=\" (str ps)\n"
+         "                     \" E1=\" (str (if (eq (at e1 0) 'err) 1 0))\n"
+         "                     \" E2=\" (str (if (eq (at e2 0) 'err) 1 0))\n"
+         "                     \" BAD=\" (str bad))) 0))\n"
+         "      ((equal m \"ao\")\n"
+         "       (let* (((v0 !vec) (vec-make 20000 nil))\n"
+         "              ((v1 !vec) (fill-p v0 (cons 424242 737373) 0 2000))\n"
+         "              (r1 (xa-try (lambda () -> i64\n"
+         "                            (len (vec-make 10000000 nil)))))\n"
+         "              (ch (churn 60000 nil))\n"
+         "              (bad (cnt-bad v1 0 2000 0)))\n"
+         "         (print (cat \"OK \" (str ps) \" \" (str ch) \" \" (str bad)\n"
+         "                     \" \" (if (eq (at r1 0) 'err) \"1\" \"0\"))) 0))\n"
+         "      (t\n"
+         "       (let* ((kp (fill-u8 200 nil))\n"
+         "              (pre (churn 10000 nil))\n"
+         "              (r1 (if (equal m \"oom\")\n"
+         "                    (xa-try (lambda () -> i64\n"
+         "                              (len (vec-make 10000000 nil))))\n"
+         "                    (vec 'err \"skip\")))\n"
+         "              (r2 (xa-try (lambda () -> i64 (churn 10000 nil)))))\n"
+         "         (print (cat \"OK \" (str ps) \" \" (str pre) \" \"\n"
+         "                     (str (length kp)) \" \"\n"
+         "                     (if (and (eq (at r1 0) 'err)\n"
+         "                              (eq (at r2 0) 'ok)) \"1\" \"0\"))) 0)))))\n")) 0)
+
+;; Verifies parallel rt_sb_unlock_locks via par-let unwind, clean-OOM, and live-remset churn.
+(def- run-remset-par-checks ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_par.aln"))
+         (b-x64 (sh/path-join td "remset_par_x64"))
+         (prlim (sh/which "prlimit")))
+    (write-remset-par-src src)
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64)
+            "compile remset_par x64")
+    (if (null prlim)
+      (print "[SKIP] remset_par x64: prlimit not found")
+      (let* ((run1 (lambda ((as str) (md str))
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1"
+                                    "ALIEN_POOL_MAX_WORKERS=1"
+                                    "ALIEN_PAR_WORKERS=1" prlim as
+                                    b-x64 "--gc-size" "65536" "--" md))))
+             (ru (run1 "--as=5242880" "unwind"))
+             (rb (run1 "--as=8388608" "base"))
+             (ro (run1 "--as=8388608" "oom"))
+             (rao (run1 "--as=8388608" "ao"))
+             (mu (parse-kv-int (cat (nth 1 ru) "\n" (nth 2 ru)) "MAJOR="))
+             (mb (parse-kv-int (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
+             (mo (parse-kv-int (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
+             (mao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
+             (nao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
+        (if (not (and (fx= (nth 0 ru) 0) (fx>= mu 1)
+                      (equal (first-line (nth 1 ru)) "P=10 E1=1 E2=1 BAD=0")))
+          (error (cat "remset_par unwind failed: rc=" (str (nth 0 ru))
+                      " maj=" (str mu) " out=" (first-line (nth 1 ru))
+                      " err=" (nth 2 ru))) t)
+        (if (not (and (fx= (nth 0 rb) 0) (fx= (nth 0 ro) 0)
+                      (equal (first-line (nth 1 rb)) "OK 10 1 200 1")
+                      (equal (first-line (nth 1 ro)) "OK 10 1 200 1")
+                      (fx= mo mb)))
+          (error (cat "remset_par clean_oom failed: base=" (str mb)
+                      " oom=" (str mo))) t)
+        (if (not (and (fx= (nth 0 rao) 0)
+                      (equal (first-line (nth 1 rao)) "OK 10 1 0 1")
+                      (fx= mao 0) (fx> nao 0)))
+          (error (cat "remset_par ao failed: maj=" (str mao)
+                      " min=" (str nao) " out=" (first-line (nth 1 rao)))) t)
+        (print (cat "PASS par-let rt_sb_unlock_locks x64 (unwind BAD=0, "
+                    "clean_oom=" (str mb) "/" (str mo)
+                    ", ao=" (str mao) "/" (str nao) ")"))))
+    t))
+
+;; Verifies O(cap) half-buffer linear-HT remset dedup stays fast on queue-style churn (`v[i%K]=nil` then fresh cons).
+(def- run-remset-queue-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "remset_queue.aln"))
+         (b-x64 (sh/path-join td "remset_queue_x64"))
+         (b-a64 (sh/path-join td "remset_queue_a64"))
+         (b-w (sh/path-join td "remset_queue.wasm"))
+         (b-wc (sh/path-join td "remset_queue_c.wasm")))
+    (write-file src
+      (cat "(def- q-loop ((v !vec) (k i64) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v\n"
+           "    (let* ((idx (fxmod i k))\n"
+           "           ((v1 !vec) (vec-set v idx nil))\n"
+           "           ((v2 !vec) (vec-set v1 idx (cons i (fx+ i 1)))))\n"
+           "      (q-loop v2 k (fx+ i 1) n))))\n"
+           "(def- run-k ((k i64) (steps i64)) -> i64\n"
+           "  (let* (((v !vec) (q-loop (vec-make 65536 nil) k 0 steps))\n"
+           "         (last (fxmod (fx- steps 1) k))\n"
+           "         (el (vec-ref v last)))\n"
+           "    (if (and (pairp el) (fx= (int (car el)) (fx- steps 1))) 1 0)))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* ((args (cli-args))\n"
+           "         (fast-p (and (pairp args) (equal (car args) \"wall\")))\n"
+           "         (ok (if fast-p (run-k 1000 5000000)\n"
+           "               (fx+ (run-k 16 100000) (fx+ (run-k 100 100000) (fx+ (run-k 1000 100000) (run-k 10000 100000)))))))\n"
+           "    (print (str ok)) 0))\n"))
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_queue x64")
+    (let* ((rx (exec-argv (list b-x64 "--gc-size" "65536")))
+           (t0 (sys-time-ns))
+           (rw (exec-argv (list b-x64 "--" "wall")))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "4")
+                    (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "1")))
+        (error (cat "remset_queue x64 failed: gc64=" (str (nth 0 rx)) "/" (first-line (nth 1 rx))
+                    " wall=" (str (nth 0 rw)) "/" (first-line (nth 1 rw)))) t)
+      (if (fx>= ms 450)
+        (error (cat "remset_queue x64 wall regression (K=1000, 5M steps): " (str ms) " ms >= 450 ms")) t)
+      (print (cat "PASS remset queue-style churn x64 (GC64K + K=1000 5M wall=" (str ms) " ms < 450 ms)")))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile remset_queue a64")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] remset_queue aarch64: qemu-aarch64 not found")
+        (let* ((ra (exec-argv (list qemu b-a64 "--gc-size" "65536")))
+               (oa (first-line (nth 1 ra))))
+          (if (not (and (fx= (nth 0 ra) 0) (equal oa "4")))
+            (error (cat "remset_queue a64 failed: rc=" (str (nth 0 ra)) " out=" oa " err=" (nth 2 ra))) t)
+          (print "PASS remset queue-style churn aarch64 (qemu-aarch64 GC64K)"))))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--file" src "--out-obj" b-w)
+            "compile remset_queue wasm32")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--gc-size" "65536" "--file" src "--out-obj" b-wc)
+            "compile remset_queue wasm32 compact")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] remset_queue wasm32: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
+                        "w.start(instance);})();"))
+               (rw (exec-argv (list node "--no-warnings" "-e" js b-w)))
+               (rwc (exec-argv (list node "--no-warnings" "-e" js b-wc))))
+          (if (not (and (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "4")
+                        (fx= (nth 0 rwc) 0) (equal (first-line (nth 1 rwc)) "4")))
+            (error (cat "remset_queue wasm32 failed: w=" (str (nth 0 rw)) "/" (first-line (nth 1 rw))
+                        " wc=" (str (nth 0 rwc)) "/" (first-line (nth 1 rwc)))) t)
+          (print "PASS remset queue-style churn wasm32 (-O2 + --wasm-compact)"))))
+    t))
+
+;; Verifies arena-owned old-space / LOS vector in-place writability stays strictly O(n) across x86-64, AArch64, and Wasm32.
+(def- run-arena-los-writable-budget ((td str)) -> bool (!io !fs !exec)
+  (let* ((src "tests/regress/runtime/arena_los_vec_writable.aln")
+         (b-o1 (sh/path-join td "alw_o1"))
+         (b-o2 (sh/path-join td "alw_o2"))
+         (b-a64 (sh/path-join td "alw_a64"))
+         (b-w (sh/path-join td "alw.wasm"))
+         (b-wc (sh/path-join td "alw_c.wasm"))
+         (want "11111111"))
+    (run-ok (list "./build/alien" "--file" src "-O1" "--verify-ir" "--bin" b-o1) "compile alw x64 -O1")
+    (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-o2) "compile alw x64 -O2")
+    (let* ((o1 (run-ok (list b-o1) "run alw x64 -O1"))
+           (o2 (run-ok (list b-o2) "run alw x64 -O2"))
+           (g64r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-o2 "--gc-size" "65536")))
+           (ab (parse-kv-int (cat (nth 1 g64r) (nth 2 g64r)) "ALLOC_BYTES=")))
+      (if (not (and (fx= (nth 0 g64r) 0) (equal (first-line o1) want) (equal (first-line o2) want) (equal (first-line (nth 1 g64r)) want)))
+        (error (cat "alw x64 mismatch: o1=" (first-line o1) " o2=" (first-line o2) " g64=" (first-line (nth 1 g64r)))) t)
+      (if (or (fx<= ab 0) (fx>= ab 30000000))
+        (error (cat "alw x64 GC64K ALLOC_BYTES O(n^2) regression: " (str ab))) t)
+      (print (cat "PASS arena_los_vec_writable x64 (-O1/-O2/GC64K --verify-ir): ALLOC_BYTES=" (str ab))))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--verify-ir" "--bin" b-a64)
+            "compile alw a64 -O2")
+    (let ((qemu (sh/which "qemu-aarch64")))
+      (if (null qemu)
+        (print "[SKIP] arena_los_vec_writable aarch64: qemu-aarch64 not found")
+        (let* ((gar (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" qemu b-a64 "--gc-size" "65536")))
+               (aba (parse-kv-int (cat (nth 1 gar) (nth 2 gar)) "ALLOC_BYTES=")))
+          (if (not (and (fx= (nth 0 gar) 0) (equal (first-line (nth 1 gar)) want)))
+            (error (cat "alw a64 mismatch: " (first-line (nth 1 gar)))) t)
+          (if (or (fx<= aba 0) (fx>= aba 30000000))
+            (error (cat "alw a64 GC64K ALLOC_BYTES O(n^2) regression: " (str aba))) t)
+          (print (cat "PASS arena_los_vec_writable aarch64 (qemu-aarch64 GC64K): ALLOC_BYTES=" (str aba))))))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--file" src "--out-obj" b-w)
+            "compile alw wasm32 -O2")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--gc-size" "65536" "--file" src "--out-obj" b-wc)
+            "compile alw wasm32 -O2 compact")
+    (let ((node (sh/which "node")))
+      (if (null node)
+        (print "[SKIP] arena_los_vec_writable wasm32: node not found")
+        (let* ((js (cat "const fs=require('fs');const {WASI}=require('wasi');"
+                        "(async()=>{const p=process.argv[1];"
+                        "const w=new WASI({version:'preview1',args:['t'],env:{}});"
+                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject());"
+                        "w.start(instance);"
+                        "const buf=instance.exports.memory.buffer;"
+                        "const pg=buf.byteLength/65536;"
+                        "const ab=new DataView(buf).getBigInt64(4256,true);"
+                        "if(pg>256){console.error('OOM pages='+pg);process.exit(1);}"
+                        "if(ab<=0n||ab>=30000000n){console.error('O(n^2) wasm ALLOC_BYTES='+ab);process.exit(1);}"
+                        "})();"))
+               (ow1 (run-ok (list node "-e" js b-w) "run alw wasm32 -O2"))
+               (ow2 (run-ok (list node "-e" js b-wc) "run alw wasm32 -O2 compact")))
+          (if (not (and (equal (first-line ow1) want) (equal (first-line ow2) want)))
+            (error (cat "alw wasm32 mismatch: reg=" (first-line ow1) " compact=" (first-line ow2))) t)
+          (print "PASS arena_los_vec_writable wasm32 (Node -O2 + --wasm-compact GC64K, ALLOC_BYTES < 30MB)"))))
+    (run-remset-alt-check td)
+    (run-image-and-patho-checks td)
+    (run-remset-drop-survival-check td)
+    (run-remset-unwind-is-major-check td)
+    (run-remset-clean-oom-check td)
+    (run-remset-los-sweep-corrupt-check td)
+    (run-remset-alloc-churn-check td)
+    (run-remset-par-checks td)
+    (run-remset-queue-check td)
+    ;; Non-arena, non-JIT --verify-ir grounding regression: affine vec update + xa-try (sets bit 256 sblj + bit 524288 noar).
+    (let ((noar-src (sh/path-join td "noar_try.aln"))
+          (noar-bin (sh/path-join td "noar_try")))
+      (write-file noar-src
+        (cat "(def- upd ((v !f64-vec) (i i64)) -> !f64-vec (if (fx>= i 16) v (upd (f64-vec-set v i (f64 i)) (fx+ i 1))))\n"
+             "(def xa-cli-main () -> i64 (!io !try)\n"
+             "  (let ((v (upd (f64-vec-make 64 0.0) 0))\n"
+             "        (e (xa-try (lambda () -> i64 (error \"boom\")))))\n"
+             "    (print (str (fx+ (f64->int (f64-vec-ref v 15)) (if (eq (at e 0) 'err) 100 0)))) 0))\n"))
+      (run-ok (list "./build/alien" "--file" noar-src "-O2" "--verify-ir" "--bin" noar-bin) "compile noar_try --verify-ir")
+      (let ((on (run-ok (list noar-bin) "run noar_try")))
+        (if (not (equal (first-line on) "115")) (error (cat "noar_try mismatch: " (first-line on))) t))
+      (print "PASS no-arena + xa-try --verify-ir trampoline grounding"))
+    ;; ACR page-move regression: escaped arena-stamped old-space !i64-vec detaches via page-move (zeroes sender len)
+    ;; and receiver adopts it cleanly (zeros sender epoch so inner with-arena COW remains sound).
+    (let ((acr-mv-src (sh/path-join td "acr_arena_mv.aln"))
+          (acr-mv-bin (sh/path-join td "acr_arena_mv")))
+      (write-file acr-mv-src
+        (cat "(import acr_linear :as lin)\n"
+             "(def- fill-i64 ((v !i64-vec) (i i64)) -> !i64-vec (if (fx>= i 200) v (fill-i64 (i64-vec-set v i (fx* i 7)) (fx+ i 1))))\n"
+             "(def- mv-peer ((me (pid any))) -> i64 !actors\n"
+             "  (let* (((v !i64-vec) (lin/recv-i64-vec 5000))\n"
+             "         (vlen (len v))\n"
+             "         (e10 (i64-vec-ref v 10))\n"
+             "         (e199 (i64-vec-ref v 199))\n"
+             "         (chk (with-arena (let ((c (i64-vec-set v 10 999))) (i64-vec-ref c 10)))))\n"
+             "    (send me (fx+ vlen (fx+ e10 (fx+ e199 chk)))) 0))\n"
+             "(def xa-cli-main () (!io !actors)\n"
+             "  (let* ((me (self))\n"
+             "         (w (spawn (lambda () (mv-peer me)) nil))\n"
+             "         ((v !i64-vec) (with-arena (fill-i64 (i64-vec-make 100000 1) 0)))\n"
+             "         (moved-rem (len (send w v)))\n"
+             "         (ans (int (cdr (recv-timeout 5000)))))\n"
+             "    (print (cat (str moved-rem) \" \" (str ans))) 0))\n"))
+      (run-ok (list "./build/alien" "--acr" "--lib-dir" "lib" "--file" acr-mv-src "-O2" "--bin" acr-mv-bin) "compile acr_arena_mv")
+      (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" acr-mv-bin "--gc-size" "65536")))
+             (out (first-line (nth 1 r))))
+        (if (not (and (fx= (nth 0 r) 0) (equal out "0 102462")))
+          (error (cat "acr_arena_mv mismatch: rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r))) t))
+      (print "PASS ACR page-move of escaped arena-stamped old-space !i64-vec (sender emptied, moved-rem=0)"))
+    t))
+
+;; Verifies Wasm32 --lib OOM recovery (both --wasm-no-eh + alien_wasm_reset and Wasm EH) preserves is-major=1 after
+;; remset ENOMEM drop + major-GC OOM (verify returns 1000000, zero corrupted pairs), and native (map-keys outer) compacts.
+(def- run-wasm-lib-oom-and-mapkeys-check ((td str)) -> bool (!io !fs !exec)
+  (let* ((wsrc (sh/path-join td "wasm_lib_oom.aln"))
+         (wnoeh (sh/path-join td "wasm_lib_oom_noeh.wasm"))
+         (weh (sh/path-join td "wasm_lib_oom_eh.wasm"))
+         (msrc (sh/path-join td "map_keys_remset.aln"))
+         (mbin (sh/path-join td "map_keys_remset"))
+         (mdmp (sh/path-join td "map_keys_remset.mir"))
+         (node (sh/which "node")))
+    (write-file wsrc
+      (cat "(export-c \"setup\" setup () -> i64)\n"
+           "(export-c \"trigger_oom\" trigger-oom () -> i64)\n"
+           "(export-c \"verify\" verify () -> i64)\n"
+           "(def- fill-p ((v !vec) (p any) (i i64) (n i64)) -> !vec\n"
+           "  (if (fx>= i n) v (fill-p (vec-set v i p) p (fx+ i 1) n)))\n"
+           "(def- churn ((k i64) (acc any)) -> i64\n"
+           "  (if (fx<= k 0) (if (pairp acc) (int (car acc)) 0) (churn (fx- k 1) (cons 999999 888888))))\n"
+           "(def- count-ok ((v vec) (i i64) (n i64) (ok i64)) -> i64\n"
+           "  (if (fx>= i n) ok\n"
+           "    (let ((el (vec-ref v i)))\n"
+           "      (count-ok v (fx+ i 1) n\n"
+           "        (if (and (pairp el) (fx= (int (car el)) 424242) (fx= (int (cdr el)) 737373)) (fx+ ok 1) ok)))))\n"
+           "(def setup () -> i64 !ffi\n"
+           "  (let* (((v0 !vec) (vec-make 70000 nil)) (p (cons 424242 737373)) (v1 (fill-p v0 p 0 70000)))\n"
+           "    (ffi-state-set v1) 70000))\n"
+           "(def trigger-oom () -> i64 (len (vec-make 1000000 nil)))\n"
+           "(def verify () -> i64 !ffi\n"
+           "  (let* ((_c (churn 5000 nil)) (v (ffi-state-get)) (ok (count-ok v 0 70000 0)))\n"
+           "    (if (fx= ok 70000) 1000000 ok)))\n"))
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact" "--wasm-no-eh"
+                  "--wasm-max-pages" "40" "--gc-size" "65536" "-O2" "--file" wsrc "--out-obj" wnoeh)
+            "compile wasm_lib_oom (--wasm-no-eh)")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact"
+                  "--wasm-max-pages" "40" "--gc-size" "65536" "-O2" "--file" wsrc "--out-obj" weh)
+            "compile wasm_lib_oom (Wasm EH)")
+    (if (null node)
+      (print "[SKIP] wasm_lib_oom recovery: node not found")
+      (let* ((js (cat "const fs=require('fs');"
+                      "async function run(p,noeh){"
+                      "const {instance}=await WebAssembly.instantiate(fs.readFileSync(p),{});"
+                      "const e=instance.exports;if(Number(e.setup())!==70000)throw new Error('setup');"
+                      "let dv=new DataView(e.memory.buffer);"
+                      "if(dv.getBigInt64(4096+120,true)!==0n||dv.getBigInt64(4096+96,true)!==1n)throw new Error('setup-tc');"
+                      "let trapped=false;try{e.trigger_oom();}catch(_){trapped=true;}"
+                      "if(noeh&&!trapped)throw new Error('noeh-notrap');"
+                      "dv=new DataView(e.memory.buffer);"
+                      "if(dv.getBigInt64(4096+120,true)!==0n||dv.getBigInt64(4096+96,true)!==1n)throw new Error('oom-tc');"
+                      "if(noeh)e.alien_wasm_reset();"
+                      "const v=Number(e.verify());if(v!==1000000)throw new Error('verify='+v);}"
+                      "(async()=>{await run(process.argv[1],true);await run(process.argv[2],false);"
+                      "console.log('WASM_LIB_OOM_OK');})().catch(err=>{console.error(err);process.exit(1);});"))
+             (r (exec-argv (list node "--no-warnings" "-e" js wnoeh weh))))
+        (if (not (and (fx= (nth 0 r) 0) (equal (first-line (nth 1 r)) "WASM_LIB_OOM_OK")))
+          (error (cat "wasm_lib_oom recovery failed: rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))) t)
+        (print "PASS Wasm32 --lib OOM recovery (--wasm-compact --wasm-no-eh + Wasm EH): is-major=1 preserved, verify=1000000")))
+    (write-file msrc
+      (cat "(def- build-outer ((i i64) (n i64) (m map)) -> map\n"
+           "  (if (fx>= i n) m\n"
+           "    (let ((k (map-put (map-put (make-map) 1 i) 2 (fx+ i 100000))))\n"
+           "      (build-outer (fx+ i 1) n (map-put m k i)))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let* ((outer (build-outer 0 20000 (make-map))) (ks (map-keys outer)))\n"
+           "    (print (str (length ks))) 0))\n"))
+    (run-ok (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" msrc
+                  "--arg" (sh/path-join td "map_keys_remset.img") "--arg" mdmp "--args" "(t)")
+            "dump map_keys_remset image")
+    (let ((mir (read-file mdmp)))
+      (if (fx< (string-find mir "rt_w1s_rem_compact" 0) 0)
+        (error "map_keys_remset failed to retain rt_w1s_rem_compact via rem-mut-p") t))
+    (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" msrc "--bin" mbin) "compile map_keys_remset")
+    (let* ((rm (exec-argv (list mbin "--gc-size" "65536")))
+           (om (first-line (nth 1 rm))))
+      (if (not (and (fx= (nth 0 rm) 0) (equal om "20000")))
+        (error (cat "map_keys_remset run failed: rc=" (str (nth 0 rm)) " out=" om " err=" (nth 2 rm))) t)
+      (print "PASS native (map-keys outer) retains rt_w1s_rem_compact and completes cleanly under GC64K"))
+    t))
+
+;; Pure-.aln fixture verifying >= 2 MiB strbuf (old-gen first-2MiB THP), >= 2 MiB LOS major-GC
+;; promotion THP (MAJOR >= 1, PEAK_LOS >= 2 MiB), expanded nursery (>= 2 MiB) THP, and zero byte
+;; corruption across page boundaries.
+(def- src-thp-large-nursery () -> str
+  (cat
+    "(def- mk-chunk ((seed str) (n i64)) -> str\n"
+    "  (if (fx>= (len seed) n) (sub seed 0 n) (mk-chunk (cat seed seed) n)))\n"
+    "(def- fill-sb ((sb !strbuf) (chunk str) (k i64)) -> !strbuf\n"
+    "  (if (fx<= k 0) sb (fill-sb (strbuf-push-str! sb chunk) chunk (fx- k 1))))\n"
+    "(def- stamp-u8 ((v !u8-vec) (i i64) (n i64) (tag i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (stamp-u8 (u8-vec-set v i (fxand (fx+ tag (fxshr i 12)) 255)) (fx+ i 4096) n tag)))\n"
+    "(def- chk-u8 ((v &u8-vec) (i i64) (n i64) (tag i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (fx= (u8-vec-ref v i) (fxand (fx+ tag (fxshr i 12)) 255)) (chk-u8 v (fx+ i 4096) n tag) nil)))\n"
+    "(def- chk-sb ((s str) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (fx= (byte s i) (fx+ 65 (fxand i 3))) (chk-sb s (fx+ i 4096) n) nil)))\n"
+    "(def- churn-expand ((k i64) (keep (list u8-vec))) -> (list u8-vec)\n"
+    "  (if (fx<= k 0) keep\n"
+    "    (let ((v (stamp-u8 (u8-vec-make 1048576 0) 0 1048576 k)))\n"
+    "      (churn-expand (fx- k 1) (cons v keep)))))\n"
+    "(def- mk-pairs ((n i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx<= n 0) acc (mk-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))\n"
+    "(def- churn-major ((waves i64) (acc i64)) -> i64\n"
+    "  (if (fx<= waves 0) acc\n"
+    "    (let* ((tmp (u8-vec-make 1572864 (fxand waves 255)))\n"
+    "           (ps (mk-pairs 4000 nil))\n"
+    "           (b (fx+ (u8-vec-ref tmp 1572863) (int (car (car ps))))))\n"
+    "      (churn-major (fx- waves 1) (fx+ acc b)))))\n"
+    "(def- chk-kept ((xs (list u8-vec)) (k i64)) -> bool\n"
+    "  (if (null xs) t (and (chk-u8 (car xs) 0 1048576 k) (chk-kept (cdr xs) (fx+ k 1)))))\n"
+    "(def- smaps-has-hg-p ((s str)) -> bool\n"
+    "  (or (fx>= (string-find s \" hg \" 0) 0) (fx>= (string-find s \" hg\\n\" 0) 0)))\n"
+    "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+    "  (let* ((chunk (mk-chunk \"ABCD\" 4096))\n"
+    "         ((sb !strbuf) (fill-sb (strbuf-new 16777216) chunk 4096))\n"
+    "         (s (strbuf-to-str sb))\n"
+    "         (v4 (stamp-u8 (u8-vec-make 4194304 0) 0 4194304 37))\n"
+    "         (kept (churn-expand 10 nil))\n"
+    "         (ch (churn-major 56 0))\n"
+    "         (hg (smaps-has-hg-p (read-file \"/proc/self/smaps\")))\n"
+    "         (ok (and (fx> ch 0) (fx= (len s) 16777216) (chk-sb s 0 16777216)\n"
+    "                  (chk-u8 v4 0 4194304 37) (chk-kept kept 1))))\n"
+    "    (print (cat (if ok \"THP-OK\" \"THP-FAIL\") \" hg=\" (if hg \"1\" \"0\")))\n"
+    "    (if ok 0 1)))\n"))
+
+;; True when ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI demands fail-closed errors instead of skips.
+(def- thp-no-skip-p () -> bool !exec
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
+        (st (sh/getenv "ALIEN_STRICT_TESTS"))
+        (ci (sh/getenv "CI")))
+    (or (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Read integer counter k from map m, returning 0 when absent.
+(def- thp-map-i64 ((m map) (k str)) -> i64
+  (let ((v (map-get-or m k 0)))
+    (if (numberp v) (int v) 0)))
+
+;; Increment integer counter k in map m by 1.
+(def- thp-map-inc ((m map) (k str)) -> map
+  (map-put m k (fx+ (thp-map-i64 m k) 1)))
+
+;; Read string value k from map m, returning "" when absent.
+(def- thp-map-str ((m map) (k str)) -> str
+  (let ((v (map-get-or m k "")))
+    (if (stringp v) v "")))
+
+;; Extract the leading PID prefix before `madvise(` or `<... ` on a `strace -f` line (or "" when absent).
+(def- thp-line-pid ((line str)) -> str
+  (let* ((p0 (string-find line "madvise(" 0))
+         (p1 (if (fx>= p0 0) p0 (string-find line "<... " 0))))
+    (if (fx> p1 0) (s/trim (sub line 0 p1)) "")))
+
+;; Reassemble `strace -f` `<unfinished ...>` / `<... madvise resumed>` line pairs per PID in O(N).
+(def- thp-reassemble-loop ((lines (list str)) (pend map) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((ln (car lines))
+           (uf (string-find ln "<unfinished ...>" 0)))
+      (if (fx>= uf 0)
+        (let* ((pid (thp-line-pid ln))
+               (cut (if (and (fx> uf 0) (fx= (byte ln (fx- uf 1)) 32)) (fx- uf 1) uf)))
+          (thp-reassemble-loop (cdr lines) (map-put pend pid (sub ln 0 cut)) acc))
+        (let* ((rtag "<... madvise resumed>")
+               (rs (string-find ln rtag 0)))
+          (if (fx>= rs 0)
+            (let* ((pid (thp-line-pid ln))
+                   (pre (thp-map-str pend pid))
+                   (full (cat pre (sub ln (fx+ rs (len rtag)) (len ln)))))
+              (thp-reassemble-loop (cdr lines) (map-put pend pid "") (cons full acc)))
+            (thp-reassemble-loop (cdr lines) pend (cons ln acc))))))))
+
+;; Split strace text into lines and reassemble any split madvise syscalls in O(N).
+(def- thp-reassemble-lines ((txt str)) -> (list str)
+  (thp-reassemble-loop (s/split-lines txt) (make-map) nil))
+
+;; True when a complete strace line carries `madvise(..., sz-tok, adv-name|adv-num)` returning `= 0`.
+(def- thp-line-adv-ok-p ((line str) (sz-tok str) (adv-name str) (adv-num str)) -> bool
+  (let ((p0 (string-find line "madvise(" 0)))
+    (if (fx< p0 0) nil
+      (let* ((k1 (cat ", " sz-tok ", " adv-name ")"))
+             (k2 (cat ", " sz-tok ", " adv-num ")"))
+             (p1 (string-find line k1 p0))
+             (p2 (if (fx>= p1 0) -1 (string-find line k2 p0)))
+             (rp (cond ((fx>= p1 0) (fx+ p1 (fx- (len k1) 1)))
+                       ((fx>= p2 0) (fx+ p2 (fx- (len k2) 1)))
+                       (t -1))))
+        (and (fx>= rp 0) (equal (s/trim (sub line (fx+ rp 1) (len line))) "= 0"))))))
+
+;; True when any reassembled strace line matches `thp-line-adv-ok-p`.
+(def- thp-lines-have-adv-p ((lines (list str)) (sz-tok str) (adv-name str) (adv-num str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((thp-line-adv-ok-p (car lines) sz-tok adv-name adv-num) t)
+    (t (thp-lines-have-adv-p (cdr lines) sz-tok adv-name adv-num))))
+
+;; True when strace text carries a successful (`= 0`) MADV_HUGEPAGE (14) madvise syscall with size sz-tok.
+(def- line-has-thp-p ((txt str) (sz-tok str)) -> bool
+  (thp-lines-have-adv-p (thp-reassemble-lines txt) sz-tok "MADV_HUGEPAGE" "14"))
+
+;; True when strace text carries a successful (`= 0`) MADV_NOHUGEPAGE (15) madvise syscall with size sz-tok.
+(def- line-has-nohg-p ((txt str) (sz-tok str)) -> bool
+  (thp-lines-have-adv-p (thp-reassemble-lines txt) sz-tok "MADV_NOHUGEPAGE" "15"))
+
+;; Return index of `, MADV_HUGEPAGE)` or `, 14)` after `madvise(` on line, or -1 if not a THP line.
+(def- thp-line-adv-start ((line str)) -> i64
+  (let ((p0 (string-find line "madvise(" 0)))
+    (if (fx< p0 0) -1
+      (let ((p1 (string-find line ", MADV_HUGEPAGE)" p0)))
+        (if (fx>= p1 0) p1 (string-find line ", 14)" p0))))))
+
+;; True when a MADV_HUGEPAGE strace line returned `= 0` (not EINVAL/-1).
+(def- thp-line-ok-p ((line str) (en i64)) -> bool
+  (let ((rp (string-find line ")" en)))
+    (and (fx>= rp 0) (equal (s/trim (sub line (fx+ rp 1) (len line))) "= 0"))))
+
+;; Extract the size token from an `"addr, len"` span, or "" when malformed.
+(def- thp-span-sz ((sp str)) -> str
+  (let ((c (string-find sp ", " 0)))
+    (if (fx>= c 0) (s/trim (sub sp (fx+ c 2) (len sp))) "")))
+
+;; O(N) map-backed scan of reassembled strace lines collecting exact per-PID, per-size,
+;; duplicate-span, and success/failure counts for MADV_HUGEPAGE (14) syscalls.
+(def- thp-scan-loop ((lines (list str)) (main-pid str) (pids map) (spans map) (st map)) -> map
+  (if (null lines)
+    (map-put st "pids" (map-len pids))
+    (let* ((ln (car lines))
+           (en (thp-line-adv-start ln)))
+      (if (fx< en 0)
+        (thp-scan-loop (cdr lines) main-pid pids spans st)
+        (let* ((p0 (string-find ln "madvise(" 0))
+               (sp (sub ln (fx+ p0 8) en))
+               (sz (thp-span-sz sp))
+               (pid (thp-line-pid ln))
+               (mpid (if (fx> (len main-pid) 0) main-pid pid))
+               (ok (thp-line-ok-p ln en))
+               (is-dup (and (fx> (len sp) 0) (map-has spans sp)))
+               (spans2 (if (or (fx= (len sp) 0) is-dup) spans (map-put spans sp 1)))
+               (st0 (if is-dup (thp-map-inc st "dups") st)))
+          (if (not ok)
+            (thp-scan-loop (cdr lines) mpid pids spans2 (thp-map-inc st0 "fail"))
+            (let* ((pids2 (if (fx= (len pid) 0) pids (map-put pids pid 1)))
+                   (st1 (thp-map-inc st0 "ok"))
+                   (st2 (if (fx> (len sz) 0) (thp-map-inc st1 (cat "sz:" sz)) st1))
+                   (is-main (or (fx= (len mpid) 0) (equal pid mpid)))
+                   (st3 (if is-main (thp-map-inc st2 "main") st2))
+                   (st4 (if (and is-main (fx> (len sz) 0)) (thp-map-inc st3 (cat "msz:" sz)) st3)))
+              (thp-scan-loop (cdr lines) mpid pids2 spans2 st4))))))))
+
+;; Scan strace text in O(N) time and return a map of MADV_HUGEPAGE counts ("ok", "fail",
+;; "main", "pids", "dups", "sz:<bytes>", "msz:<bytes>").
+(def- thp-scan-log ((txt str)) -> map
+  (thp-scan-loop (thp-reassemble-lines txt) "" (make-map) (make-map) (make-map)))
+
+;; True when a 2-worker pmap-order trace has exact 1 successful (= 0) MADV_HUGEPAGE hint per
+;; eligible mapping: 6 main-thread calls (1 main nursery + 1 62MiB main old-gen + 2 16MiB pool
+;; nurseries + 2 6MiB perm/L0-scratch old-gen) + 1 worker 6MiB old-gen = 7 total, 0 failures, 0 dups.
+(def- thp-pmap-order-ok-p ((s map)) -> bool
+  (let ((ok (thp-map-i64 s "ok"))
+        (fail (thp-map-i64 s "fail"))
+        (main (thp-map-i64 s "main"))
+        (pids (thp-map-i64 s "pids"))
+        (dups (thp-map-i64 s "dups"))
+        (m-nur (fx+ (thp-map-i64 s "msz:266338304")
+                    (fx+ (thp-map-i64 s "msz:132120576") (thp-map-i64 s "msz:31457280"))))
+        (m-old (thp-map-i64 s "msz:65011712"))
+        (m-pwn (fx+ (thp-map-i64 s "msz:16777216") (thp-map-i64 s "msz:14680064")))
+        (m-6m (thp-map-i64 s "msz:6291456"))
+        (a-6m (thp-map-i64 s "sz:6291456")))
+    (and (fx= fail 0) (fx= dups 0) (fx= ok 7) (fx= main 6) (fx= pids 2)
+         (fx= m-nur 1) (fx= m-old 1) (fx= m-pwn 2) (fx= m-6m 2) (fx= a-6m 3))))
+
+;; Pure-.aln 50-iteration temporary 5 MiB u8-vec loop pinning 0 repeated MADV_HUGEPAGE calls.
+(def- src-thp-temp-loop () -> str
+  (cat
+    "(def- loop50 ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* (((v !u8-vec) (u8-vec-make 5242880 (fxand n 255)))\n"
+    "           (b (u8-vec-ref v 5242879)))\n"
+    "      (loop50 (fx- n 1) (fx+ acc b)))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (print (str (loop50 50 0)))\n"
+    "  0)\n"))
+
+;; Pure-.aln 64-task pmap with 4 MiB strbuf per task pinning 0 worker-thread MADV_HUGEPAGE calls
+;; while witnessing real multi-worker OS thread participation via /proc/self/task/*/schedstat.
+(def- src-thp-pmap-64 () -> str
+  (cat
+    "(def- mk-chunk ((seed str) (n i64)) -> str\n"
+    "  (if (fx>= (len seed) n) (sub seed 0 n) (mk-chunk (cat seed seed) n)))\n"
+    "(def- fill-sb ((sb !strbuf) (chunk str) (k i64)) -> !strbuf\n"
+    "  (if (fx<= k 0) sb (fill-sb (strbuf-push-str! sb chunk) chunk (fx- k 1))))\n"
+    "(def- mk-tasks ((n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx<= n 0) acc (mk-tasks (fx- n 1) (cons n acc))))\n"
+    "(def- sum-list ((xs (list i64)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))\n"
+    "(def- scan-threads ((names (list str)) (thr i64) (busy i64) (rd i64)) -> (list i64) !fs-ro\n"
+    "  (if (null names) (list thr busy rd)\n"
+    "    (let ((nm (car names)))\n"
+    "      (if (or (equal nm \".\") (equal nm \"..\"))\n"
+    "        (scan-threads (cdr names) thr busy rd)\n"
+    "        (let* ((p (cat \"/proc/self/task/\" nm \"/schedstat\"))\n"
+    "               (s (if (null (sys-stat p)) \"\" (read-file p)))\n"
+    "               (sp (string-find s \" \" 0))\n"
+    "               (ns (if (fx> sp 0) (int (sub s 0 sp)) 0)))\n"
+    "          (scan-threads (cdr names) (fx+ thr 1)\n"
+    "                        (if (fx> ns 250000) (fx+ busy 1) busy)\n"
+    "                        (if (fx> sp 0) (fx+ rd 1) rd)))))))\n"
+    "(def xa-cli-main () -> i64 (!io !actors !fs-ro)\n"
+    "  (let* ((chunk (mk-chunk \"ABCD\" 4096))\n"
+    "         (tasks (mk-tasks 64 nil))\n"
+    "         (res (pmap (lambda ((i i64)) -> i64\n"
+    "                      (let* (((sb !strbuf) (fill-sb (strbuf-new 4194304) chunk 1024))\n"
+    "                             (s (strbuf-to-str sb)))\n"
+    "                        (fx+ i (len s))))\n"
+    "                    tasks))\n"
+    "         (tb (scan-threads (sys-readdir \"/proc/self/task\") 0 0 0))\n"
+    "         (tot (sum-list res 0))\n"
+    "         (want (fx+ 2080 (fx* 64 4194304))))\n"
+    "    (print (cat \"PMAP64 len=\" (str (len res)) \" threads=\" (str (nth 0 tb))\n"
+    "                \" busy=\" (str (nth 1 tb)) \" rd=\" (str (nth 2 tb))))\n"
+    "    (if (and (fx= (len res) 64) (fx= tot want)) 0 1)))\n"))
+
+;; Pure-.aln Case A (pmap before main GC) / Case B (main GC before pmap) map-time THP witness.
+(def- src-thp-pmap-order () -> str
+  (cat
+    "(def- mk-list ((n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))\n"
+    "(def- churn ((k i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx<= k 0) acc (churn (fx- k 1) (cons (u8-vec-make 65536 (fxand k 255)) acc))))\n"
+    "(def- smaps-62m-hg-p ((s str)) -> bool\n"
+    "  (let ((p (string-find s \"Size:              63488 kB\" 0)))\n"
+    "    (if (fx< p 0) nil\n"
+    "      (let* ((vm (string-find s \"VmFlags:\" p))\n"
+    "             (nl (if (fx>= vm 0) (string-find s \"\\n\" vm) -1)))\n"
+    "        (and (fx>= vm 0) (fx> nl vm) (fx>= (string-find (sub s vm nl) \" hg\" 0) 0))))))\n"
+    "(def xa-cli-main () -> i64 (!io !actors !fs-ro)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (mode (if (null args) \"a\" (car args))))\n"
+    "    (if (equal mode \"a\")\n"
+    "      (let* ((r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 8 nil)))\n"
+    "             (kept (churn 40 nil))\n"
+    "             (hg (smaps-62m-hg-p (read-file \"/proc/self/smaps\"))))\n"
+    "        (print (cat \"CASE-A \" (str (len r)) \" \" (str (len kept)) \" hg62m=\" (if hg \"1\" \"0\")))\n"
+    "        (if (and (fx= (len r) 8) (fx= (len kept) 40) hg) 0 1))\n"
+    "      (let* ((kept (churn 40 nil))\n"
+    "             (r (pmap (lambda ((i i64)) -> i64 (fx+ i (len (churn 80 nil)))) (mk-list 8 nil))))\n"
+    "        (print (cat \"CASE-B \" (str (len kept)) \" \" (str (len r))))\n"
+    "        (if (and (fx= (len kept) 40) (fx= (len r) 8)) 0 1)))))\n"))
+
+;; Verify map-time old-gen THP hints across both pmap-before-GC (Case A) and GC-before-pmap (Case B)
+;; requiring exact 1 successful (= 0) MADV_HUGEPAGE hint per eligible mapping (6 main + 1 worker = 7,
+;; all 3 6MiB mappings hinted, 0 failures, 0 dups) and /proc/self/smaps hg on main's 62 MiB VMA.
+(def- run-thp-pmap-order-check ((td str) (st str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join td "thp_pmap_ord.aln"))
+         (bin (sh/path-join td "thp_pmap_ord"))
+         (la (sh/path-join td "thp_case_a.log"))
+         (lb (sh/path-join td "thp_case_b.log")))
+    (write-file src (src-thp-pmap-order))
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,actors,fs-ro" "--file" src "--bin" bin)
+            "compile thp_pmap_order")
+    (let* ((ra (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" "ALIEN_PAR_WORKERS=2"
+                                st "-f" "-e" "trace=madvise" "-o" la bin "--" "a")))
+           (ta (if (fx= (nth 0 ra) 0) (read-file la) ""))
+           (sa (thp-scan-log ta))
+           (rb (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2" "ALIEN_PAR_WORKERS=2"
+                                st "-f" "-e" "trace=madvise" "-o" lb bin "--" "b")))
+           (tb (if (fx= (nth 0 rb) 0) (read-file lb) ""))
+           (sb (thp-scan-log tb)))
+      (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "CASE-A 8 40 hg62m=1")
+                    (thp-pmap-order-ok-p sa)))
+        (error (cat "thp_pmap_order Case A regression: rc=" (str (nth 0 ra))
+                    " out=" (first-line (nth 1 ra)) " ok=" (str (thp-map-i64 sa "ok"))
+                    " fail=" (str (thp-map-i64 sa "fail")) " main=" (str (thp-map-i64 sa "main"))
+                    " pids=" (str (thp-map-i64 sa "pids")) " dups=" (str (thp-map-i64 sa "dups"))
+                    " sz6m=" (str (thp-map-i64 sa "sz:6291456"))
+                    " msz6m=" (str (thp-map-i64 sa "msz:6291456")) "\n" ta)) t)
+      (if (not (and (fx= (nth 0 rb) 0) (equal (first-line (nth 1 rb)) "CASE-B 40 8")
+                    (thp-pmap-order-ok-p sb)))
+        (error (cat "thp_pmap_order Case B regression: rc=" (str (nth 0 rb))
+                    " out=" (first-line (nth 1 rb)) " ok=" (str (thp-map-i64 sb "ok"))
+                    " fail=" (str (thp-map-i64 sb "fail")) " main=" (str (thp-map-i64 sb "main"))
+                    " pids=" (str (thp-map-i64 sb "pids")) " dups=" (str (thp-map-i64 sb "dups"))
+                    " sz6m=" (str (thp-map-i64 sb "sz:6291456"))
+                    " msz6m=" (str (thp-map-i64 sb "msz:6291456")) "\n" tb)) t)
+      (print "PASS thp_pmap_order (Case A + Case B: exact 6 main + 1 worker = 7 ok, 3x6MiB, fail=0, dups=0, hg62m=1)")))
+  t)
+
+;; Build a compact fixture with ~1.54 MiB init prefix (60 x 3200-elem quoted vecs) to pin rt_w2s_thp_advise.
+(def- thp-nohg-defs ((i i64) (vlit str) (acc (list str))) -> str
+  (if (fx<= i 0) (s/join-nonempty (reverse acc) "\n")
+    (thp-nohg-defs (fx- i 1) vlit (cons (cat "(def- q" (str i) " () -> any " vlit ")") acc))))
+
+;; Build sum calls across q1..qN so tree-shaker retains every quoted vector in xa_init_program.
+(def- thp-nohg-calls ((i i64) (acc (list str))) -> str
+  (if (fx<= i 0) (s/join-nonempty (reverse acc) " ")
+    (thp-nohg-calls (fx- i 1) (cons (cat "(vec-len (q" (str i) "))") acc))))
+
+;; Compact pins covering rt_w2s_thp_advise (MADV_NOHUGEPAGE), rt_w1s_read_stream (>= 2 MiB pipe THP),
+;; and rt_w1s_map_nursery plain-mmap fallback (31457280 B under tight RLIMIT_AS with valid stdin).
+(def- run-thp-edge-pins ((td str) (st str)) -> bool (!io !fs !exec)
+  (let* ((nsrc (sh/path-join td "thp_nohg.aln"))
+         (nbin (sh/path-join td "thp_nohg"))
+         (nlog (sh/path-join td "thp_nohg.log"))
+         (ssrc (sh/path-join td "thp_stream.aln"))
+         (sbin (sh/path-join td "thp_stream"))
+         (sdat (sh/path-join td "thp_stream.dat"))
+         (slog (sh/path-join td "thp_stream.log"))
+         (mlog (sh/path-join td "thp_map_fb.log"))
+         (vlit (cat "#(" (s/repeat "1 " 3200) ")")))
+    (write-file nsrc
+      (cat (thp-nohg-defs 60 vlit nil) "\n"
+           "(def- churn ((k i64) (acc i64)) -> i64\n"
+           "  (if (fx<= k 0) acc (churn (fx- k 1) (fx+ acc (u8-vec-ref (u8-vec-make 65536 1) 0)))))\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (print (str (fx+ (+ 0 " (thp-nohg-calls 60 nil) ") (churn 30 0)))) 0)\n"))
+    (write-file ssrc
+      (cat "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+           "  (let ((s (read-file \"/dev/stdin\")))\n"
+           "    (print (str (len s))) (if (fx= (len s) 2621440) 0 1)))\n"))
+    (write-file sdat (s/repeat "A" 2621440))
+    (run-ok (list "./build/alien" "-O1" "--file" nsrc "--bin" nbin) "compile thp_nohg")
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,fs-ro" "--file" ssrc "--bin" sbin) "compile thp_stream")
+    (let* ((rn (exec-argv (list st "-e" "trace=madvise" "-o" nlog nbin)))
+           (nt (if (fx= (nth 0 rn) 0) (read-file nlog) ""))
+           (rs (exec-argv (list "/bin/sh" "-c" "cat \"$1\" | \"$2\" -e trace=madvise -o \"$3\" \"$4\""
+                                "_" sdat st slog sbin)))
+           (stx (if (fx= (nth 0 rs) 0) (read-file slog) ""))
+           (rm (exec-argv (list "/bin/sh" "-c" "ulimit -v 1048576 && \"$1\" -e trace=madvise -o \"$2\" \"$3\" < \"$4\""
+                                "_" st mlog sbin sdat)))
+           (mt (if (fx= (nth 0 rm) 0) (read-file mlog) "")))
+      (if (not (and (fx= (nth 0 rn) 0) (equal (first-line (nth 1 rn)) "192030")
+                    (line-has-nohg-p nt "2097152")))
+        (error (cat "thp_nohg rt_w2s_thp_advise MADV_NOHUGEPAGE regression: rc=" (str (nth 0 rn))
+                    " out=" (first-line (nth 1 rn)) "\n" nt)) t)
+      (if (not (and (fx= (nth 0 rs) 0) (equal (first-line (nth 1 rs)) "2621440")
+                    (line-has-thp-p stx "2097152") (line-has-thp-p stx "4194304")))
+        (error (cat "thp_stream rt_w1s_read_stream MADV_HUGEPAGE regression: rc=" (str (nth 0 rs))
+                    " out=" (first-line (nth 1 rs)) "\n" stx)) t)
+      (if (not (and (fx= (nth 0 rm) 0) (equal (nth 1 rm) "2621440\n")
+                    (line-has-thp-p mt "31457280")))
+        (error (cat "thp_map_nursery plain-mmap fallback (31457280) regression: rc=" (str (nth 0 rm))
+                    " out=" (nth 1 rm) "\n" mt)) t)
+      (print "PASS thp_edge_pins (rt_w2s_thp_advise MADV_NOHUGEPAGE + rt_w1s_read_stream 2/4MiB + map_nursery 30MiB rc=0)")))
+  t)
+
+;; Negative/scaling strace checks pinning 0 redundant MADV_HUGEPAGE calls across repeated
+;; temporary 5 MiB lifts and 64 parallel pool tasks at explicit 4 workers (zero worker contention).
+(def- run-thp-scaling-check ((td str) (st str)) -> bool (!io !fs !exec)
+  (let* ((lsrc (sh/path-join td "thp_temp50.aln"))
+         (lbin (sh/path-join td "thp_temp50"))
+         (llog (sh/path-join td "thp_temp50.log"))
+         (psrc (sh/path-join td "thp_pmap64.aln"))
+         (pbin (sh/path-join td "thp_pmap64"))
+         (plog (sh/path-join td "thp_pmap64.log")))
+    (write-file lsrc (src-thp-temp-loop))
+    (write-file psrc (src-thp-pmap-64))
+    (run-ok (list "./build/alien" "-O2" "--file" lsrc "--bin" lbin) "compile thp_temp50")
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,actors,fs-ro" "--file" psrc "--bin" pbin) "compile thp_pmap64")
+    (let* ((rl (exec-argv (list st "-f" "-e" "trace=madvise" "-o" llog lbin)))
+           (lt (if (fx= (nth 0 rl) 0) (read-file llog) ""))
+           (ls (thp-scan-log lt))
+           (lcnt (thp-map-i64 ls "ok")) (lfail (thp-map-i64 ls "fail")) (ldup (thp-map-i64 ls "dups")))
+      (if (not (and (fx= (nth 0 rl) 0) (equal (first-line (nth 1 rl)) "1275")
+                    (fx= lfail 0) (fx>= lcnt 1) (fx<= lcnt 4) (fx= ldup 0)))
+        (error (cat "thp_temp50 redundant MADV_HUGEPAGE regression: rc=" (str (nth 0 rl))
+                    " out=" (first-line (nth 1 rl)) " ok=" (str lcnt) " fail=" (str lfail)
+                    " dups=" (str ldup) "\n" lt)) t)
+      (let* ((rp (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4"
+                                  st "-f" "-e" "trace=madvise" "-o" plog pbin)))
+             (pout (first-line (nth 1 rp)))
+             (plen (parse-kv-int pout "len="))
+             (pthr (parse-kv-int pout "threads="))
+             (pbusy (parse-kv-int pout "busy="))
+             (prd (parse-kv-int pout "rd="))
+             (pt (if (fx= (nth 0 rp) 0) (read-file plog) ""))
+             (ps (thp-scan-log pt))
+             (pcnt (thp-map-i64 ps "ok")) (pfail (thp-map-i64 ps "fail"))
+             (ppids (thp-map-i64 ps "pids")) (pdup (thp-map-i64 ps "dups")))
+        (if (not (and (fx= (nth 0 rp) 0) (fx= plen 64)
+                      (fx>= pthr 2) (or (and (not (thp-no-skip-p)) (fx= prd 0)) (and (fx>= prd 2) (fx>= pbusy 2)))
+                      (fx= pfail 0) (fx>= pcnt 4) (fx<= pcnt 24) (fx= ppids 1) (fx= pdup 0)))
+          (error (cat "thp_pmap64 worker MADV_HUGEPAGE contention regression: rc=" (str (nth 0 rp))
+                      " out=" pout " ok=" (str pcnt) " fail=" (str pfail)
+                      " pids=" (str ppids) " dups=" (str pdup) "\n" pt)) t)
+        (print (cat "PASS thp_scaling (50x5MiB MADV_HUGEPAGE=" (str lcnt) " dups=0; 64-task pmap threads="
+                    (str pthr) " busy=" (str pbusy) " rd=" (str prd) " MADV_HUGEPAGE=" (str pcnt)
+                    " pids=" (str ppids) " dups=0)")))))
+  t)
+
+;; Read a single numeric counter from /proc/vmstat (returns -1 when unavailable).
+(def- read-vmstat-u64 ((key str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/vmstat")))))
+    (if (not (eq (at r 0) 'ok)) -1
+      (let* ((s (at r 1))
+             (pat (cat key " "))
+             (p (string-find s pat 0)))
+        (if (fx< p 0) -1
+          (let* ((st (fx+ p (len pat)))
+                 (nl (string-find s "\n" st))
+                 (en (if (fx< nl 0) (len s) nl))
+                 (v (s/parse-uint (s/trim (sub s st en)))))
+            (if (numberp v) v -1)))))))
+
+;; Verify >= 2 MiB large allocations and expanded nurseries: x64 -O1/-O2/GC64K, AArch64 QEMU,
+;; MAJOR >= 1 & PEAK_LOS >= 2 MiB, mutant-killing whole old-gen (pfree + rt_old_alloc) & promoted LOS
+;; MADV_HUGEPAGE syscalls, pmap Case A/B order, edge pins, scaling, fail-closed ALIEN_NO_SKIP=1, and ru_minflt.
+(def- run-thp-large-nursery-check ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((tsrc (sh/path-join td "thp_large_nur.aln"))
+         (bo1 (sh/path-join td "thp_o1"))
+         (bo2 (sh/path-join td "thp_o2"))
+         (ba64 (sh/path-join td "thp_a64"))
+         (slog (sh/path-join td "thp_strace.log"))
+         (glog (sh/path-join td "thp_gc64k_strace.log"))
+         (strict (thp-no-skip-p))
+         (qemu (or (sh/find-qemu-aarch64) (sh/which "qemu-aarch64")))
+         (st (sh/which "strace"))
+         (tm (if (sh/exec-p "/usr/bin/time") "/usr/bin/time" nil)))
+    (write-file tsrc (src-thp-large-nursery))
+    (run-ok (list "./build/alien" "-O1" "--caps" "io,fs-ro" "--verify-ir" "--file" tsrc "--bin" bo1)
+            "compile thp_large_nursery -O1")
+    (run-ok (list "./build/alien" "-O2" "--caps" "io,fs-ro" "--verify-ir" "--file" tsrc "--bin" bo2)
+            "compile thp_large_nursery -O2")
+    (run-ok (list "./build/alien" "-O2" "--target" "aarch64-linux" "--caps" "io,fs-ro" "--file" tsrc "--bin" ba64)
+            "compile thp_large_nursery aarch64-linux")
+    (let* ((r1 (run-ok (list bo1) "run thp_large_nursery -O1"))
+           (r2 (run-ok (list bo2) "run thp_large_nursery -O2"))
+           (rg (run-ok (list bo2 "--gc-size" "65536") "run thp_large_nursery GC64K")))
+      (if (not (and (equal (first-line r1) "THP-OK hg=1")
+                    (equal (first-line r2) "THP-OK hg=1")
+                    (equal (first-line rg) "THP-OK hg=1")))
+        (error (cat "thp_large_nursery output mismatch: o1=" (first-line r1)
+                    " o2=" (first-line r2) " gc64k=" (first-line rg))) t))
+    (if (null qemu)
+      (if strict (error "thp_large_nursery: qemu-aarch64 missing under ALIEN_NO_SKIP=1")
+        (print "[SKIP] thp_large_nursery aarch64 QEMU: qemu-aarch64 not found"))
+      (let ((ra (run-ok (list qemu ba64) "run thp_large_nursery aarch64 QEMU")))
+        (if (not (s/starts-with (first-line ra) "THP-OK"))
+          (error (cat "thp_large_nursery aarch64 mismatch: " (first-line ra))) t)))
+    (if (null st)
+      (if strict (error "thp_large_nursery: strace missing under ALIEN_NO_SKIP=1")
+        (print "[SKIP] thp_large_nursery strace: strace not found"))
+      (let* ((rs (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" st "-e" "trace=madvise" "-o" slog bo2)))
+             (gtxt (cat (nth 1 rs) "\n" (nth 2 rs)))
+             (maj (parse-kv-int gtxt "MAJOR="))
+             (plos (parse-kv-int gtxt "PEAK_LOS="))
+             (log (if (fx= (nth 0 rs) 0) (read-file slog) ""))
+             (rgs (exec-argv (list st "-e" "trace=madvise" "-o" glog bo2 "--gc-size" "65536")))
+             (glog-t (if (fx= (nth 0 rgs) 0) (read-file glog) "")))
+        (if (not (and (fx= (nth 0 rs) 0) (fx>= maj 1) (fx>= plos 2097152)))
+          (error (cat "thp_large_nursery failed to exercise LOS promotion: rc=" (str (nth 0 rs))
+                      " MAJOR=" (str maj) " PEAK_LOS=" (str plos) "\n" gtxt)) t)
+        (if (not (line-has-thp-p log "67108864"))
+          (error (cat "thp_large_nursery missing full 64MiB old-gen MADV_HUGEPAGE (67108864):\n" log)) t)
+        (if (not (line-has-thp-p log "4194304"))
+          (error (cat "thp_large_nursery missing promoted 4MiB LOS MADV_HUGEPAGE (4194304):\n" log)) t)
+        (if (not (and (fx= (nth 0 rgs) 0) (line-has-thp-p glog-t "16781312")))
+          (error (cat "thp_large_nursery GC64K missing full rt_old_alloc MADV_HUGEPAGE (16781312):\n" glog-t)) t)
+        (print (cat "PASS thp_strace (MAJOR=" (str maj) " PEAK_LOS=" (str plos)
+                    "B, pfree 64MiB + rt_old_alloc 16MiB + LOS 4MiB MADV_HUGEPAGE verified)"))
+        (run-thp-scaling-check td st)
+        (run-thp-pmap-order-check td st)
+        (run-thp-edge-pins td st)))
+    (let* ((en-r (xa-try (lambda () (read-file "/sys/kernel/mm/transparent_hugepage/enabled"))))
+           (st-r (xa-try (lambda () (read-file "/proc/self/status"))))
+           (en (if (eq (at en-r 0) 'ok) (at en-r 1) ""))
+           (ps (if (eq (at st-r 0) 'ok) (at st-r 1) ""))
+           (thp-on (and (fx< (string-find en "[never]" 0) 0)
+                        (fx>= (string-find ps "THP_enabled:\t1" 0) 0))))
+      (if (and thp-on (not (null tm)))
+        (let* ((fb0 (read-vmstat-u64 "thp_fault_fallback"))
+               (rt (exec-argv (list tm "-f" "%R" bo2)))
+               (fb1 (read-vmstat-u64 "thp_fault_fallback"))
+               (mfo (s/parse-uint (s/trim (nth 2 rt))))
+               (mf (if (numberp mfo) mfo -1)))
+          (if (not (and (fx= (nth 0 rt) 0) (fx> mf 0)))
+            (error (cat "thp_large_nursery time probe failed: mf=" (str mf))) t)
+          ;; With active 2 MiB THP (0 fallbacks), irreducible 4 KiB faults are ~4,055:
+          ;; 10x 1 MiB LOS (2,570) + 1.5 MiB LOS (385) + unaligned 4 MiB LOS (513) + 2 MiB nursery skip (512) + ~75 THP/rt
+          ;; vs ~24,749 without THP; < 6000 catches losing THP on any of the 16 MiB LOS, 64 MiB old-gen, or nursery.
+          (if (and (fx>= fb0 0) (fx= fb0 fb1) (fx>= mf 6000))
+            (error (cat "thp_large_nursery ru_minflt too high with 0 kernel THP fallbacks: " (str mf))) t)
+          (print (cat "PASS thp_large_nursery (x64 -O1/-O2/GC64K, aarch64, MADV_HUGEPAGE, active THP ru_minflt="
+                      (str mf) " fb_delta=" (str (if (fx>= fb0 0) (fx- fb1 fb0) -1)) ")")))
+        (print "PASS thp_large_nursery (x64 -O1/-O2/GC64K, aarch64, MADV_HUGEPAGE + smaps hg=1 verified; host THP inactive in subshell)")))
+    t))
+
+;; Entry point running the full non-moving LOS and ACR sizing multi-target torture suite.
+(def xa-cli-main () (!io !fs !exec !try)
+  (sh/with-temp-dir "gc-los-nonmoving"
+    (lambda ((td str)) -> i64
+      (let ((core-aln (sh/path-join td "core.aln")))
+        (write-file core-aln (cat (src-core-part1) (src-core-part2)))
+        (let ((want (run-x64-and-rss td core-aln)))
+          (run-acr-suite td)
+          (run-pool-remset-reset-check td)
+          (run-cross-targets td core-aln want)
+          (run-lib-slab-teardown td)
+          (run-arena-los-writable-budget td)
+          (run-wasm-lib-oom-and-mapkeys-check td)
+          (run-thp-large-nursery-check td)
+          (print "PASS gc_los_nonmoving_test (all targets)")
+          0)))))

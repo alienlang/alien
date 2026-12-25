@@ -1,0 +1,718 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/optimizer/f32_cvt_fma_parity_test.aln -- Cross-target IEEE-754 parity, qNaN bit parity,
+;;; direct l.fmsub coverage, and Wasm32 -O2/-Os gating gate for Wave-4F A2 (A2a, A2d, A2e).
+;;; Usage: [ALIEN=...] [IRV=...] [EVAL=...] [SELFTEST_COMPILER=...] ./tests/multi_target/optimizer/f32_cvt_fma_parity_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck count-of env-or join-path run-cmd))
+
+;; Find qemu-aarch64 or qemu-aarch64-static via vetted sh/which only, else "".
+(def- find-qemu () -> str (!fs-ro !exec)
+  (let ((q (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))
+    (if (and (stringp q) (fx> (len q) 0)) q "")))
+
+;; Return trimmed `uname` output for flag `fl` (`"-m"` or `"-s"`).
+(def- host-uname ((fl str)) -> str !exec
+  (s/trim (nth 1 (sys-exec (list "uname" fl) ""))))
+
+;; Return true when running on a Linux x86_64 host.
+(def- host-x86-64-p () -> bool !exec
+  (and (equal (host-uname "-s") "Linux") (equal (host-uname "-m") "x86_64")))
+
+;; Return true when running on a Linux AArch64 host (can execute AArch64 ELF directly without QEMU).
+(def- host-a64-linux-p () -> bool !exec
+  (let ((m (host-uname "-m")) (s (host-uname "-s")))
+    (and (equal s "Linux") (or (equal m "aarch64") (equal m "arm64")))))
+
+;; Return the canonical native `--target` string matching the current host OS/ISA, or "" if unsupported.
+(def- host-native-target () -> str !exec
+  (let ((m (host-uname "-m")) (s (host-uname "-s")))
+    (cond
+      ((and (equal s "Darwin") (or (equal m "arm64") (equal m "aarch64"))) "aarch64-apple-darwin")
+      ((and (equal s "Linux") (or (equal m "aarch64") (equal m "arm64"))) "aarch64")
+      ((and (equal s "Linux") (equal m "x86_64")) "x86-64")
+      (t ""))))
+
+;; Split corpus output into `(cons cross-target-body qnan-hex-line)` so cross-target compares non-NaN body
+;; while same-target compares exact raw hex qNaN bits.
+(def- split-qnan ((txt str)) -> (pair str str)
+  (let ((p (string-find txt "\nQNAN|" 0)))
+    (if (fx< p 0)
+      (cons txt "")
+      (let* ((q0 (fx+ p 1))
+             (nl (string-find txt "\n" q0))
+             (ql (if (fx< nl 0) (sub txt q0 (len txt)) (sub txt q0 nl)))
+             (tail (if (fx< nl 0) "" (sub txt nl (len txt)))))
+        (cons (cat (sub txt 0 p) tail) ql)))))
+
+;; Corpus part 1: BVH8 8-lane AABB mask, tagged-offset f32 FMA loops, scalar FMA chains, and alias panel.
+(def- corpus-part1 () -> str
+  (cat
+    "(def- fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))\n"
+    "(def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))\n"
+    "(def bvh8-aabb8-k ((b8 &f32-vec) (base i64) (ix f64) (ox f64) (iy f64) (oy f64) (iz f64) (oz f64) (tmax f64)) -> i64\n"
+    "  (bvh8-aabb8-lp 0 0 b8 base ix ox iy oy iz oz tmax))\n"
+    "(def- bvh8-aabb8-lp ((i i64) (m i64) (b8 &f32-vec) (base i64) (ix f64) (ox f64) (iy f64) (oy f64) (iz f64) (oz f64) (tmax f64)) -> i64\n"
+    "  (if (fx>= i 8) m\n"
+    "    (let* ((k (fx+ base i))\n"
+    "           (x0 (f32-fma (f32-vec-ref b8 k) ix ox))\n"
+    "           (y0 (f32-fma (f32-vec-ref b8 (fx+ k 16)) iy oy))\n"
+    "           (z0 (f32-fma (f32-vec-ref b8 (fx+ k 32)) iz oz))\n"
+    "           (x1 (f32-fma (f32-vec-ref b8 (fx+ k 8)) ix ox))\n"
+    "           (y1 (f32-fma (f32-vec-ref b8 (fx+ k 24)) iy oy))\n"
+    "           (z1 (f32-fma (f32-vec-ref b8 (fx+ k 40)) iz oz))\n"
+    "           (t0 (fmax 0.0 (fmax (fmin x0 x1) (fmax (fmin y0 y1) (fmin z0 z1)))))\n"
+    "           (t1 (fmin tmax (fmin (fmax x0 x1) (fmin (fmax y0 y1) (fmax z0 z1)))))\n"
+    "           (nm (if (f64< t0 t1) (fxor m (fxshl 1 i)) m)))\n"
+    "      (bvh8-aabb8-lp (fx+ i 1) nm b8 base ix ox iy oy iz oz tmax))))\n"
+    "(def f32-off-fma-k ((i i64) (n i64) (out !f32-vec) (in &f32-vec) (off i64) (k0 f64) (k1 f64) (k2 f64)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((x (f32-vec-ref in (fx+ off i)))\n"
+    "           (t1 (f32-fma x k0 k1))\n"
+    "           (t2 (f32-fma (f64- 0.0 t1) k0 k2))\n"
+    "           (t3 (f32-fma t2 k1 t1)))\n"
+    "      (f32-off-fma-k (fx+ i 1) n (f32-vec-set out i t3) in off k0 k1 k2))))\n"
+    "(def f32-off-any-k ((i i64) (n i64) (out !f32-vec) (in &f32-vec) (off any) (k0 f64) (k1 f64)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((x (f32-vec-ref in (fx+ off i)))\n"
+    "           (y (f32-fma (f32-fma x k0 k1) k0 k1)))\n"
+    "      (f32-off-any-k (fx+ i 1) n (f32-vec-set out i y) in off k0 k1))))\n"
+    "(def scalar-fma-chain-k ((a f64) (b f64) (c f64) (d f64) (n i64)) -> (values f64 f64)\n"
+    "  (scalar-fma-lp 0 n a b c d a b))\n"
+    "(def scalar-f32-fold-k ((a f64) (b f64) (c f64) (d f64)) -> f64\n"
+    "  (let* ((u0 (f32-fma a b c))\n"
+    "         (u1 (f32-fma u0 b d))\n"
+    "         (u2 (f32-fma u1 c u0))\n"
+    "         (u3 (f32-fma u2 d u1)))\n"
+    "    u3))\n"
+    "(def- scalar-fma-lp ((i i64) (n i64) (a f64) (b f64) (c f64) (d f64) (s32 f64) (s64 f64)) -> (values f64 f64)\n"
+    "  (if (fx>= i n) (values s32 s64)\n"
+    "    (let* ((u0 (f32-fma s32 a b))\n"
+    "           (u1 (f32-fma (f64- 0.0 u0) c d))\n"
+    "           (u2 (f32-fma u1 a u0))\n"
+    "           (u3 (f32-fma u2 b u1))\n"
+    "           (v0 (f64-fma s64 a b))\n"
+    "           (v1 (f64-fma (f64- 0.0 v0) c d)))\n"
+    "      (scalar-fma-lp (fx+ i 1) n a b c d u3 v1))))\n"
+    "(def alias-panel-k ((m !f32-vec) (ioff i64) (koff i64) (a f64) (j i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= j n) m\n"
+    "    (let ((v (f32-fma a (f32-vec-ref m (fx+ koff j)) (f32-vec-ref m (fx+ ioff j)))))\n"
+    "      (alias-panel-k (f32-vec-set m (fx+ ioff j) v) ioff koff a (fx+ j 1) n))))\n"))
+
+;; Corpus part 2: exhaustive IEEE-754 f32/f64 FMA torture cases plus raw hex quiet-NaN bit-preservation checks.
+(def- corpus-part2 () -> str
+  (cat
+    "(def- mk-f32-lp ((v !f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((x (f64+ (f64* (f64 (fx- (fxmod (fx* i 13) 29) 14)) 0.125) 0.0625)))\n"
+    "      (mk-f32-lp (f32-vec-set v i x) (fx+ i 1) n))))\n"
+    "(def- mk-f32 ((n i64)) -> !f32-vec (mk-f32-lp (f32-vec-make n 0.0) 0 n))\n"
+    "(def- hash-f32 ((v &f32-vec) (i i64) (n i64) (h int)) -> int\n"
+    "  (if (fx>= i n) h\n"
+    "    (let ((b (f64->bits (f32-vec-ref v i))))\n"
+    "      (hash-f32 v (fx+ i 1) n (u64+ (u64* h 1315423911) (u64-xor b (u64-shr b 17)))))))\n"
+    "(def- hex-nib ((n i64)) -> str (sub \"0123456789abcdef\" n (fx+ n 1)))\n"
+    "(def- u32-hex ((u i64)) -> str\n"
+    "  (cat \"0x\"\n"
+    "       (hex-nib (fxand (fxshr u 28) 15)) (hex-nib (fxand (fxshr u 24) 15))\n"
+    "       (hex-nib (fxand (fxshr u 20) 15)) (hex-nib (fxand (fxshr u 16) 15))\n"
+    "       (hex-nib (fxand (fxshr u 12) 15)) (hex-nib (fxand (fxshr u 8) 15))\n"
+    "       (hex-nib (fxand (fxshr u 4) 15)) (hex-nib (fxand u 15))))\n"
+    "(def- f32-bits-tag ((z f64)) -> str (if (f64= z z) (str (f64->f32-bits z)) \"NaN\"))\n"
+    "(def- f64-bits-tag ((z f64)) -> str (if (f64= z z) (str (f64->bits z)) \"NaN\"))\n"
+    "(def- f32-pair-tag ((a f64) (b f64) (c f64)) -> str\n"
+    "  (cat (f32-bits-tag (f32-fma a b c)) \":\" (f32-bits-tag (f32-fma (f64- 0.0 a) b c))))\n"
+    "(def- f64-pair-tag ((a f64) (b f64) (c f64)) -> str\n"
+    "  (cat (f64-bits-tag (f64-fma a b c)) \":\" (f64-bits-tag (f64-fma (f64- 0.0 a) b c))))\n"
+    "(def- fma-torture-a () -> str\n"
+    "  (let* ((u23 (f64+ 1.0 (f64/ 1.0 8388608.0)))\n"
+    "         (c22 (f64- -1.0 (f64/ 1.0 4194304.0)))\n"
+    "         (p22 (f64+ 1.0 (f64/ 1.0 4194304.0)))\n"
+    "         (ev-m (f32-bits->f64 1065355264))\n"
+    "         (od-a (f32-bits->f64 1069547520)) (od-b (f32-bits->f64 1065353217))\n"
+    "         (tiny-p (f32-bits->f64 226492416)) (tiny-n (f32-bits->f64 2373976064))\n"
+    "         (sub1 (f32-bits->f64 1)) (sub3 (f32-bits->f64 3)) (subm (f32-bits->f64 8388607))\n"
+    "         (minn (f32-bits->f64 8388608)) (h-dn (f32-bits->f64 1056964607)) (h-up (f32-bits->f64 1056964609))\n"
+    "         (fmax (f32-bits->f64 2139095039)) (ov-h (f32-bits->f64 1929379840)) (ov-b (f32-bits->f64 1929379839))\n"
+    "         (p64 (f32-bits->f64 1602224128)) (m104 (f32-bits->f64 4085252096))\n"
+    "         (t0 (f32-pair-tag u23 u23 c22)) (t1 (f32-pair-tag u23 u23 p22))\n"
+    "         (t2 (f32-pair-tag ev-m ev-m tiny-p)) (t3 (f32-pair-tag ev-m ev-m tiny-n))\n"
+    "         (t4 (f32-pair-tag ev-m ev-m 0.0)) (t5 (f32-pair-tag (f64- 0.0 ev-m) ev-m tiny-n))\n"
+    "         (t6 (f32-pair-tag od-a od-b tiny-n)) (t7 (f32-pair-tag od-a od-b tiny-p))\n"
+    "         (t8 (f32-pair-tag od-a od-b 0.0)) (t9 (f32-pair-tag sub1 h-dn sub1))\n"
+    "         (t10 (f32-pair-tag sub1 h-up sub1)) (t11 (f32-pair-tag sub3 0.5 0.0))\n"
+    "         (t12 (f32-pair-tag sub1 sub1 0.0)) (t13 (f32-pair-tag (f64- 0.0 sub1) sub1 0.0))\n"
+    "         (t14 (f32-pair-tag subm 0.5 sub1)) (t15 (f32-pair-tag minn 0.5 sub1))\n"
+    "         (t16 (f32-pair-tag fmax 1.0 ov-h)) (t17 (f32-pair-tag fmax 1.0 ov-b))\n"
+    "         (t18 (f32-pair-tag fmax 2.0 (f64- 0.0 fmax))) (t19 (f32-pair-tag p64 p64 m104)))\n"
+    "    (cat \"TA|\" t0 \"|\" t1 \"|\" t2 \"|\" t3 \"|\" t4 \"|\" t5 \"|\" t6 \"|\" t7 \"|\" t8 \"|\" t9\n"
+    "         \"|\" t10 \"|\" t11 \"|\" t12 \"|\" t13 \"|\" t14 \"|\" t15 \"|\" t16 \"|\" t17 \"|\" t18 \"|\" t19)))\n"
+    "(def- fma-torture-b () -> str\n"
+    "  (let* ((inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)) (qnan (f64/ 0.0 0.0))\n"
+    "         (snan (f32-bits->f64 2139095041))\n"
+    "         (dr-a (f32-bits->f64 1065353217)) (dr-b (f32-bits->f64 1065353219)) (dr-c (f32-bits->f64 864026624))\n"
+    "         (s0 (f32-pair-tag dr-a dr-b dr-c)) (s1 (f32-pair-tag 0.0 -0.0 -0.0))\n"
+    "         (s2 (f32-pair-tag -0.0 0.0 -0.0)) (s3 (f32-pair-tag 0.0 0.0 -0.0))\n"
+    "         (s4 (f32-pair-tag -0.0 -0.0 -0.0)) (s5 (f32-pair-tag 1.0 -1.0 1.0))\n"
+    "         (s6 (f32-pair-tag inf 2.0 -1.0)) (s7 (f32-pair-tag ninf 2.0 inf))\n"
+    "         (s8 (f32-pair-tag 0.0 inf 1.0)) (s9 (f32-pair-tag 1.0e20 1.0e20 -1.0e38))\n"
+    "         (s10 (str (not (f64= (f32-fma qnan 1.0 2.0) (f32-fma qnan 1.0 2.0)))))\n"
+    "         (s11 (str (not (f64= (f32-fma 1.0 qnan 2.0) (f32-fma 1.0 qnan 2.0)))))\n"
+    "         (s12 (str (not (f64= (f32-fma 1.0 2.0 qnan) (f32-fma 1.0 2.0 qnan)))))\n"
+    "         (s13 (str (not (f64= (f32-fma snan 1.0 2.0) (f32-fma snan 1.0 2.0)))))\n"
+    "         (d0 (f64-pair-tag 1.0000000074505806 1.0000000074505806 -1.0000000149011612))\n"
+    "         (d1 (f64-pair-tag 1.0e-310 0.5 -0.0)))\n"
+    "    (cat \"TB|\" s0 \"|\" s1 \"|\" s2 \"|\" s3 \"|\" s4 \"|\" s5 \"|\" s6 \"|\" s7 \"|\" s8 \"|\" s9\n"
+    "         \"|\" s10 \"|\" s11 \"|\" s12 \"|\" s13 \"|\" d0 \"|\" d1)))\n"
+    "(def qnan-raw-k ((qp f64) (qn f64) (h1 i64) (h2 i64)) -> str\n"
+    "  (let* ((q0 (f32-fma qp 1.0 2.0))\n"
+    "         (q1 (f32-fma q0 1.5 0.5))\n"
+    "         (q2 (f32-round q0))\n"
+    "         (q3 (f32-fma 1.0 (f32-fma qn 2.0 3.0) 4.0))\n"
+    "         (w1 (f16-bits->f32 h1))\n"
+    "         (w2 (f16-bits->f32 h2))\n"
+    "         (q4 (f32-round w1))\n"
+    "         (q5 (f32-fma w1 1.0 0.0))\n"
+    "         (q6 (f32-round w2))\n"
+    "         (q7 (f32-fma w2 1.0 0.0)))\n"
+    "    (cat \"QNAN|\" (u32-hex (f64->f32-bits q0)) \"|\" (u32-hex (f64->f32-bits q1))\n"
+    "         \"|\" (u32-hex (f64->f32-bits q2)) \"|\" (u32-hex (f64->f32-bits q3))\n"
+    "         \"|\" (u32-hex (f64->f32-bits q4)) \"|\" (u32-hex (f64->f32-bits q5))\n"
+    "         \"|\" (u32-hex (f64->f32-bits q6)) \"|\" (u32-hex (f64->f32-bits q7)))))\n"
+    "(def- sweep-len ((n i64)) -> str\n"
+    "  (let* ((in (mk-f32 (fx+ n 64)))\n"
+    "         (b8 (mk-f32 128))\n"
+    "         (m0 (bvh8-aabb8-k b8 0 1.25 -0.25 0.75 0.125 -1.5 0.5 10.0))\n"
+    "         (m1 (bvh8-aabb8-k b8 16 -0.5 0.25 1.5 -0.125 0.5 0.25 4.0))\n"
+    "         ((o1 !f32-vec) (f32-off-fma-k 0 n (f32-vec-make (fx+ n 1) 0.0) in 7 1.375 -0.25 0.5))\n"
+    "         ((o2 !f32-vec) (f32-off-any-k 0 n (f32-vec-make (fx+ n 1) 0.0) in 5 1.25 -0.5))\n"
+    "         ((al0 !f32-vec) (alias-panel-k (mk-f32 (fx+ (fx* n 2) 16)) (fx+ n 4) 0 0.75 0 n))\n"
+    "         ((al1 !f32-vec) (alias-panel-k (mk-f32 (fx+ (fx* n 2) 16)) 1 0 0.75 0 n)))\n"
+    "    (bind (s32 s64) (scalar-fma-chain-k 0.75 0.125 0.25 0.5 (fx+ (fxmod n 7) 1))\n"
+    "      (cat (str n) \",\" (str m0) \",\" (str m1) \",\"\n"
+    "           (str (hash-f32 o1 0 n 0)) \",\" (str (hash-f32 o2 0 n 0)) \",\"\n"
+    "           (str (hash-f32 al0 0 (fx+ n 8) 0)) \",\" (str (hash-f32 al1 0 (fx+ n 8) 0)) \",\"\n"
+    "           (str (f64->f32-bits s32)) \",\" (str (f64->bits s64)) \",\"\n"
+    "           (str (f64->f32-bits (scalar-f32-fold-k 0.75 0.125 0.25 0.5)))))))\n"
+    "(def- run-ns ((ns (list i64))) -> i64 !io\n"
+    "  (if (null ns) 0 (progn (print (sweep-len (car ns))) (run-ns (cdr ns)))))\n"
+    "(def main () -> i64 !io\n"
+    "  (run-ns (list 0 1 2 3 7 8 9 15 16 17 31 32 33 64))\n"
+    "  (print (fma-torture-a))\n"
+    "  (print (fma-torture-b))\n"
+    "  (print (qnan-raw-k (f32-bits->f64 2143363909) (f32-bits->f64 4290824958) 31745 32257))\n"
+    "  0)\n"))
+
+;; OOB trap parity source verifying -O1, -O2, and -Os trap identically on out-of-bounds f32-vec access.
+(def- oob-src () -> str
+  (cat
+    "(def- f32-oob-lp ((i i64) (n i64) (out !f32-vec) (in &f32-vec) (off i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (f32-oob-lp (fx+ i 1) n (f32-vec-set out i (f32-fma (f32-vec-ref in (fx+ off i)) 1.5 0.5)) in off)))\n"
+    "(def main () -> i64 !io\n"
+    "  (let ((r (f32-oob-lp 0 32 (f32-vec-make 32 0.0) (f32-vec-make 16 1.0) 0)))\n"
+    "    (if (f64> (f32-vec-ref r 0) 0.0) (progn (print \"NO_OOB\") 0) 0)))\n"))
+
+;; Wasm32 f32 FMA micro-benchmark source comparing `-O2` Boldo-Melquiond vs `-O1` soft core (and `-Os` gating).
+(def- wasm-bench-src () -> str
+  (cat
+    "(def- fma-bench-lp ((i i64) (n i64) (a f64) (b f64) (c f64)) -> f64\n"
+    "  (if (fx>= i n) a\n"
+    "    (let* ((u0 (f32-fma a b c))\n"
+    "           (u1 (f32-fma u0 c b))\n"
+    "           (u2 (f32-fma (f64- 0.0 u1) b a))\n"
+    "           (u3 (f32-fma u2 a c)))\n"
+    "      (fma-bench-lp (fx+ i 1) n u3 b c))))\n"
+    "(def main () -> i64 !io\n"
+    "  (print (str (f64->f32-bits (fma-bench-lp 0 400000 0.375 0.75 -0.25))))\n"
+    "  0)\n"))
+
+;; Emit one AIR-L non-NaN `l.fmsub` exact 32-bit check line updating error code `e{idx}`.
+(def- fmsub-case-air ((idx i64) (ab str) (bb str) (cb str) (want str)) -> str
+  (let ((s (str idx)) (p (str (fx- idx 1))))
+    (cat "      (= (r" s " i64) (call (sym fmsub_bits) (i " ab ") (i " bb ") (i " cb ")))\n"
+         "      (= (k" s " b1) (l.eq r" s " (i " want ")))\n"
+         "      (= (e" s " i64) (l.select k" s " e" p " (i " s ")))\n")))
+
+;; Emit one AIR-L NaN `l.fmsub` check line verifying NaN and mixing raw 32-bit NaN bits into `h{idx}`.
+(def- fmsub-nan-air ((idx i64) (ab str) (bb str) (cb str)) -> str
+  (let ((s (str idx)) (p (str (fx- idx 1))))
+    (cat "      (= (r" s " i64) (call (sym fmsub_bits) (i " ab ") (i " bb ") (i " cb ")))\n"
+         "      (= (t" s " i32) (l.trunc (type i32) r" s "))\n"
+         "      (= (f" s " f32) (l.bitcast (type f32) t" s "))\n"
+         "      (= (k" s " b1) (l.fcmp (sym uno) f" s " f" s "))\n"
+         "      (= (e" s " i64) (l.select k" s " e" p " (i " s ")))\n"
+         "      (= (m" s " i64) (l.mul h" p " (i 1315423911)))\n"
+         "      (= (x" s " i64) (l.xor m" s " r" s "))\n"
+         "      (= (h" s " i64) (l.and x" s " (i 1048575)))\n")))
+
+;; Build the 33-case AIR-L `f32 l.fmsub` fixture covering finite, RN-odd midpoint, subnormal, overflow, signed-zero, Inf, and NaN.
+(def- f32-fmsub-air-src ((wasm-p bool)) -> str
+  (cat
+    "(air-module f32_fmsub_st\n"
+    "  (attrs privileged)\n"
+    "  (func fmsub_bits ((ab i64) (bb i64) (cb i64)) -> (i64)\n"
+    "    (attrs (effects) (caps) noguard)\n"
+    "    (block entry ((ab i64) (bb i64) (cb i64))\n"
+    "      (= (ai i32) (l.trunc (type i32) ab)) (= (bi i32) (l.trunc (type i32) bb)) (= (ci i32) (l.trunc (type i32) cb))\n"
+    "      (= (af f32) (l.bitcast (type f32) ai)) (= (bf f32) (l.bitcast (type f32) bi)) (= (cf f32) (l.bitcast (type f32) ci))\n"
+    "      (= (rf f32) (l.fmsub af bf cf)) (= (ri i32) (l.bitcast (type i32) rf))\n"
+    "      (= (r64 i64) (l.zext (type i64) ri)) (ret r64)))\n"
+    "  (func " (if wasm-p "main" "fmsub_check") " () -> (i64)\n"
+    "    (attrs (effects trap) (caps) noguard)\n"
+    "    (block entry ()\n"
+    "      (= (e0 i64) (l.add (i 42) (i 0))) (= (h27 i64) (l.add (i 17) (i 0)))\n"
+    (fmsub-case-air 1 "1077936128" "1084227584" "1101004800" "1084227584")
+    (fmsub-case-air 2 "1080033280" "1073741824" "1092616192" "1077936128")
+    (fmsub-case-air 3 "1065353217" "1065353217" "1065353218" "2826960896")
+    (fmsub-case-air 4 "3212838912" "1065355264" "226492416" "1065357313")
+    (fmsub-case-air 5 "1065355264" "1065355264" "2373976064" "3212840961")
+    (fmsub-case-air 6 "3212838912" "1065355264" "0" "1065357312")
+    (fmsub-case-air 7 "3217031168" "1065353217" "226492416" "1069547522")
+    (fmsub-case-air 8 "3217031168" "1065353217" "2373976064" "1069547521")
+    (fmsub-case-air 9 "3212836865" "1065353219" "864026624" "1065353221")
+    (fmsub-case-air 10 "2147483649" "1056964607" "1" "1")
+    (fmsub-case-air 11 "2147483649" "1056964609" "1" "2")
+    (fmsub-case-air 12 "3" "1056964608" "0" "2147483650")
+    (fmsub-case-air 13 "1" "1" "0" "2147483648")
+    (fmsub-case-air 14 "2147483649" "1" "0" "0")
+    (fmsub-case-air 15 "2155872255" "1056964608" "1" "4194304")
+    (fmsub-case-air 16 "2155872256" "1056964608" "1" "4194305")
+    (fmsub-case-air 17 "4286578687" "1065353216" "1929379840" "2139095040")
+    (fmsub-case-air 18 "4286578687" "1065353216" "1929379839" "2139095039")
+    (fmsub-case-air 19 "4286578687" "1073741824" "4286578687" "2139095039")
+    (fmsub-case-air 20 "3749707776" "1602224128" "4085252096" "2139095039")
+    (fmsub-case-air 21 "0" "0" "2147483648" "2147483648")
+    (fmsub-case-air 22 "0" "2147483648" "2147483648" "0")
+    (fmsub-case-air 23 "2147483648" "0" "2147483648" "0")
+    (fmsub-case-air 24 "2147483648" "2147483648" "2147483648" "2147483648")
+    (fmsub-case-air 25 "1065353216" "1065353216" "1065353216" "0")
+    (fmsub-case-air 26 "2139095040" "1073741824" "3212836864" "4286578688")
+    (fmsub-case-air 27 "4286578688" "1073741824" "2139095040" "2139095040")
+    (fmsub-nan-air 28 "2139095040" "1073741824" "2139095040")
+    (fmsub-nan-air 29 "0" "2139095040" "1065353216")
+    (fmsub-nan-air 30 "2143363909" "1065353216" "1073741824")
+    (fmsub-nan-air 31 "1065353216" "2143363909" "1073741824")
+    (fmsub-nan-air 32 "1065353216" "1073741824" "2143363909")
+    (fmsub-nan-air 33 "2139095041" "1065353216" "1073741824")
+    (if wasm-p
+      (cat "      (= (hs i64) (l.shl h33 (i 8))) (= (ok b1) (l.eq e33 (i 42)))\n"
+           "      (= (pk i64) (l.or hs (i 42))) (= (out i64) (l.select ok pk e33))\n"
+           "      (= (ew i64) (l.shl out (i 3))) (ret ew))))\n")
+      "      (ret e33))))\n")))
+
+;; Node helper script checking decoded Wasm opcodes for frameless Boldo-Melquiond f32 FMA/FMSUB.
+(def- wasm-f32-bc-js () -> str
+  (cat
+    "const fs=require('fs'),b=fs.readFileSync(process.argv[1]),fn=process.argv[2],wantFast=process.argv[3]==='1';\n"
+    "const u=(buf,i)=>{let v=0,s=0;while(true){const x=buf[i++];v|=(x&127)<<s;if(!(x&128))return[v,i];s+=7;}};\n"
+    "const skipSleb=(buf,i)=>{while(buf[i++]&128){}return i;};\n"
+    "const decodeOps=(c)=>{const ops=new Set();let p=0;\n"
+    "  while(p<c.length){const op=c[p++];ops.add(op);\n"
+    "    if(op===0x02||op===0x03||op===0x04||op===0x06){if((c[p]&128)===0)p++;else p=skipSleb(c,p);}\n"
+    "    else if(op===0x07||op===0x08||op===0x09||op===0x0c||op===0x0d||op===0x10||op===0x12||op===0x14||op===0x15||op===0x18||op===0x20||op===0x21||op===0x22||op===0x23||op===0x24||op===0x25||op===0x26||op===0xd2){[,p]=u(c,p);}\n"
+    "    else if(op===0x0e){let n;[n,p]=u(c,p);for(let k=0;k<=n;k++)[,p]=u(c,p);}\n"
+    "    else if(op===0x11||op===0x13){[,p]=u(c,p);[,p]=u(c,p);}\n"
+    "    else if(op===0x1c){let n;[n,p]=u(c,p);p+=n;}\n"
+    "    else if(op>=0x28&&op<=0x3e){[,p]=u(c,p);[,p]=u(c,p);}\n"
+    "    else if(op===0x3f||op===0x40||op===0xd0){p++;}\n"
+    "    else if(op===0x41||op===0x42){p=skipSleb(c,p);}\n"
+    "    else if(op===0x43){p+=4;}else if(op===0x44){p+=8;}\n"
+    "    else if(op===0xfc){let sub;[sub,p]=u(c,p);\n"
+    "      if(sub===8||sub===10||sub===12||sub===14){[,p]=u(c,p);[,p]=u(c,p);}\n"
+    "      else if(sub===9||sub===11||sub===13||sub===15||sub===16||sub===17){[,p]=u(c,p);}}\n"
+    "    else if(op===0xfd){let sub;[sub,p]=u(c,p);\n"
+    "      if(sub<=11||sub===92||sub===93){[,p]=u(c,p);[,p]=u(c,p);}\n"
+    "      else if(sub===12||sub===13){p+=16;}\n"
+    "      else if(sub>=21&&sub<=34){p++;}\n"
+    "      else if(sub>=84&&sub<=91){[,p]=u(c,p);[,p]=u(c,p);p++;}}\n"
+    "  }return ops;};\n"
+    "let i=8,imp=0,bodies=[],names={};\n"
+    "while(i<b.length){const sid=b[i++];let sz;[sz,i]=u(b,i);const end=i+sz;\n"
+    "if(sid===2){let n,j;[n,j]=u(b,i);for(let k=0;k<n;k++){let l;[l,j]=u(b,j);j+=l;[l,j]=u(b,j);j+=l;const kd=b[j++];\n"
+    "if(kd===0){[,j]=u(b,j);imp++;}else if(kd===1){j++;const fl=b[j++];[,j]=u(b,j);if(fl&1)[,j]=u(b,j);}\n"
+    "else if(kd===2){const fl=b[j++];[,j]=u(b,j);if(fl&1)[,j]=u(b,j);}else j+=2;}}\n"
+    "else if(sid===10){let n,j;[n,j]=u(b,i);for(let k=0;k<n;k++){let l;[l,j]=u(b,j);bodies.push(b.subarray(j,j+l));j+=l;}}\n"
+    "else if(sid===0){let l,j;[l,j]=u(b,i);const cn=b.subarray(j,j+l).toString();j+=l;if(cn==='name'){while(j<end){const sb=b[j++];let ss;[ss,j]=u(b,j);const se=j+ss;if(sb===1){let cnt,k;[cnt,k]=u(b,j);for(let t=0;t<cnt;t++){let fid,fl;[fid,k]=u(b,k);[fl,k]=u(b,k);names[fid]=b.subarray(k,k+fl).toString();k+=fl;}}j=se;}}}\n"
+    "i=end;}\n"
+    "const bodyCode=(bd)=>{let p=0,nl;[nl,p]=u(bd,p);for(let k=0;k<nl;k++){[,p]=u(bd,p);p++;}return bd.subarray(p);};\n"
+    "const proFns=new Set();for(const[fid,nm]of Object.entries(names))if(nm.startsWith('__wasm_pro'))proFns.add(+fid);\n"
+    "const isFramed=(bd)=>{const c=bodyCode(bd);if(c[0]===0x23&&c[1]===0x03)return true;\n"
+    "let k=0;for(let n=0;n<2&&c[k]===0x41;n++){k++;while(c[k++]&128){}}if(c[k]===0x10){const[fid]=u(c,k+1);if(proFns.has(fid))return true;}return false;};\n"
+    "const fnIdx=(name)=>{for(const[fid,nm]of Object.entries(names))if(nm===name)return+fid;return-1;};\n"
+    "const idx=fnIdx(fn);if(idx<0){console.error('missing '+fn);process.exit(1);}\n"
+    "const bd=bodies[idx-imp],ops=decodeOps(bodyCode(bd));\n"
+    "const hasFast=ops.has(0xbb)&&ops.has(0xb6);\n"
+    "if(wantFast){if(!hasFast){console.error('missing f64.promote_f32/f32.demote_f64 in '+fn);process.exit(1);}\n"
+    "if(isFramed(bd)){console.error(fn+' must stay frameless');process.exit(1);}}\n"
+    "else if(hasFast){console.error('unexpected fast path in non-O2 '+fn);process.exit(1);}\n"
+    "console.log('OK:'+fn+':'+(wantFast?'fast':'soft'));\n"))
+
+;; Find the first symbol in `objdump -t` output containing `pfx`, or fallback `fb`.
+(def- find-symtab-pfx ((txt str) (pfx str) (fb str)) -> str
+  (let ((p (string-find txt pfx 0)))
+    (if (fx< p 0) fb
+      (let ((nl (string-find txt "\n" p)))
+        (s/trim (sub txt p (if (fx< nl 0) (len txt) nl)))))))
+
+;; Slice disassembly text `txt` up to the first `ret` instruction.
+(def- pre-first-ret ((txt str)) -> str
+  (let ((p (string-find txt "\tret" 0)))
+    (if (fx< p 0) txt (sub txt 0 (fx+ p 4)))))
+
+;; Check x86-64 `-O2 -g` vs `-O1 -g` objdump invariants (gated on x86_64 host).
+(def- check-disasm ((alien str) (src str) (work str)) -> i64 (!io !fs-ro !exec)
+  (if (not (host-x86-64-p))
+    (progn (print "[SKIP] x86-64 objdump checks: host arch is not x86_64") 0)
+    (let ((objd (sh/which "objdump")))
+      (if (not (and (stringp objd) (fx> (len objd) 0)))
+        (progn (print "[SKIP] x86-64 objdump checks: objdump not found") 0)
+        (let* ((bg2 (join-path work "corpus_o2g"))
+               (bg1 (join-path work "corpus_o1g"))
+               (rb2 (run-cmd (list alien "-O2" "-g" "--file" src "--bin" bg2)))
+               (rb1 (run-cmd (list alien "-O1" "-g" "--file" src "--bin" bg1))))
+          (if (not (and (car rb2) (car rb1)))
+            (ck nil "build x86-64 -O1/-O2 -g for objdump" (cat (cdr rb2) (cdr rb1)))
+            (let* ((st2 (run-cmd (list objd "-t" bg2)))
+                   (st1 (run-cmd (list objd "-t" bg1)))
+                   (ss2 (find-symtab-pfx (if (car st2) (cdr st2) "") "scalar-f32-fold-k.lambda" "scalar-f32-fold-k"))
+                   (ss1 (find-symtab-pfx (if (car st1) (cdr st1) "") "scalar-f32-fold-k.lambda" "scalar-f32-fold-k"))
+                   (db (run-cmd (list objd "-d" "--disassemble=bvh8-aabb8-lp" bg2)))
+                   (ds2 (run-cmd (list objd "-d" (cat "--disassemble=" ss2) bg2)))
+                   (ds1 (run-cmd (list objd "-d" (cat "--disassemble=" ss1) bg1)))
+                   (tb (if (car db) (cdr db) "")) (hb (pre-first-ret tb))
+                   (ts2 (if (car ds2) (cdr ds2) "")) (hs2 (pre-first-ret ts2))
+                   (ts1 (if (car ds1) (cdr ds1) "")) (hs1 (pre-first-ret ts1))
+                   (c2 (fx+ (count-of hs2 "cvtss2sd" 0 0) (count-of hs2 "cvtsd2ss" 0 0)))
+                   (c1 (fx+ (count-of hs1 "cvtss2sd" 0 0) (count-of hs1 "cvtsd2ss" 0 0)))
+                   (has-b-vec (and (or (s/contains hb "vfmadd132ps") (s/contains hb "vfmadd231ps"))
+                                   (fx= (count-of hb "rt_fma_soft_f32" 0 0) 0)))
+                   (has-s-cvt (and (s/contains hs2 "vfmadd231ss") (fx> c1 0) (fx< c2 c1))))
+              (fx+ (ck has-b-vec "objdump: bvh8-aabb8-lp AVX2 vfmadd*ps, 0 hot rt_fma_soft_f32" hb)
+                   (ck has-s-cvt (cat "objdump: scalar-f32-fold-k hot cvt folded (" (cat (str c2) (cat " < " (cat (str c1) ")")))) hs2)))))))))
+
+;; Check AArch64 (`qemu-aarch64` -O1/-O2/-Os + same-target qNaN raw hex parity) and Wasm32 (`node` -O1/-O2/-Os + qNaN parity).
+(def- check-cross ((alien str) (irv str) (src str) (work str) (gold-body str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((a1 (join-path work "corpus_a64_o1"))
+         (a2 (join-path work "corpus_a64_o2"))
+         (as (join-path work "corpus_a64_os"))
+         (ba1 (run-cmd (list alien "-O1" "--target" "aarch64" "--verify-ir" "--file" src "--bin" a1)))
+         (ba2 (run-cmd (list alien "-O2" "--target" "aarch64" "--verify-ir" "--file" src "--bin" a2)))
+         (bas (run-cmd (list alien "-Os" "--target" "aarch64" "--verify-ir" "--file" src "--bin" as)))
+         (irva (run-cmd (list irv "--file" src "--target" "aarch64-linux")))
+         (f1 (fx+ (fx+ (ck (car ba1) "aarch64 -O1 --verify-ir build" (cdr ba1))
+                       (ck (car ba2) "aarch64 -O2 --verify-ir build" (cdr ba2)))
+                  (fx+ (ck (car bas) "aarch64 -Os --verify-ir build" (cdr bas))
+                       (ck (car irva) "alien-ir-verify --file (aarch64)" (cdr irva)))))
+         (a64-native (host-a64-linux-p))
+         (q (if a64-native "" (find-qemu)))
+         (f2 (if (and (not a64-native) (fx= (len q) 0))
+               (progn (print "[SKIP] aarch64 runtime parity: qemu-aarch64 not found") 0)
+               (let* ((rq1 (run-cmd (if a64-native (list a1 "--call" "main") (list q a1 "--call" "main"))))
+                      (rq2 (run-cmd (if a64-native (list a2 "--call" "main") (list q a2 "--call" "main"))))
+                      (rqs (run-cmd (if a64-native (list as "--call" "main") (list q as "--call" "main"))))
+                      (sq1 (split-qnan (cdr rq1))) (sq2 (split-qnan (cdr rq2))) (sqs (split-qnan (cdr rqs)))
+                      (runner (if a64-native "native" "qemu-aarch64")))
+                 (fx+ (fx+ (ck (and (car rq1) (equal (car sq1) gold-body)) (cat "aarch64 -O1 " (cat runner " bit-exact parity")) (cdr rq1))
+                           (ck (and (car rq2) (equal (car sq2) gold-body)) (cat "aarch64 -O2 " (cat runner " bit-exact parity")) (cdr rq2)))
+                      (fx+ (ck (and (car rqs) (equal (car sqs) gold-body)) (cat "aarch64 -Os " (cat runner " bit-exact parity")) (cdr rqs))
+                           (ck (and (car rq1) (car rq2) (car rqs) (fx> (len (cdr sq1)) 10)
+                                    (equal (cdr sq2) (cdr sq1)) (equal (cdr sqs) (cdr sq1)))
+                               "aarch64 same-target -O1 == -O2 == -Os raw hex qNaN bit parity"
+                               (cat (cdr sq1) (cat " vs " (cdr sq2)))))))))
+         (w1 (join-path work "corpus_o1.wasm"))
+         (w2 (join-path work "corpus_o2.wasm"))
+         (ws (join-path work "corpus_os.wasm"))
+         (bw1 (run-cmd (list alien "-O1" "--target" "wasm32-wasi" "--verify-ir" "--file" src "--out-obj" w1)))
+         (bw2 (run-cmd (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" src "--out-obj" w2)))
+         (bws (run-cmd (list alien "-Os" "--target" "wasm32-wasi" "--verify-ir" "--file" src "--out-obj" ws)))
+         (f3 (fx+ (fx+ (ck (car bw1) "wasm32 -O1 --verify-ir build" (cdr bw1))
+                       (ck (car bw2) "wasm32 -O2 --verify-ir build" (cdr bw2)))
+                  (ck (car bws) "wasm32 -Os --verify-ir build" (cdr bws))))
+         (nd (sh/which "node"))
+         (f4 (if (not (and (stringp nd) (fx> (len nd) 0)))
+               (progn (print "[SKIP] wasm32 runtime parity: node not found") 0)
+               (let* ((js (join-path work "run_wasm.mjs"))
+                      (_ (write-file js
+                           "import fs from 'fs';\nconst b=fs.readFileSync(process.argv[2]);\nconst dec=new TextDecoder();\nlet mem,out='';\nconst base={fd_write(fd,iov,cnt,nw){const dv=new DataView(mem.buffer);let t=0;for(let i=0;i<cnt;i++){const p=dv.getUint32(iov+i*8,true),l=dv.getUint32(iov+i*8+4,true);if(fd===1)out+=dec.decode(new Uint8Array(mem.buffer,p,l));t+=l;}dv.setUint32(nw,t,true);return 0;},proc_exit(c){process.stdout.write(out);process.exit(c);}};\nconst wasi=new Proxy(base,{get:(t,k)=>k in t?t[k]:()=>0});\nconst {instance}=await WebAssembly.instantiate(b,{wasi_snapshot_preview1:wasi});\nmem=instance.exports.memory;\ninstance.exports._start();\nprocess.stdout.write(out);\n"))
+                      (rw1 (run-cmd (list nd js w1)))
+                      (rw2 (run-cmd (list nd js w2)))
+                      (rws (run-cmd (list nd js ws)))
+                      (sw1 (split-qnan (cat (cdr rw1) "\n0")))
+                      (sw2 (split-qnan (cat (cdr rw2) "\n0")))
+                      (sws (split-qnan (cat (cdr rws) "\n0"))))
+                 (fx+ (fx+ (ck (and (car rw1) (equal (car sw1) gold-body)) "wasm32 -O1 node bit-exact parity" (cdr rw1))
+                           (ck (and (car rw2) (equal (car sw2) gold-body)) "wasm32 -O2 node bit-exact parity (Boldo-Melquiond f32 FMA)" (cdr rw2)))
+                      (fx+ (ck (and (car rws) (equal (car sws) gold-body)) "wasm32 -Os node bit-exact parity" (cdr rws))
+                           (ck (and (car rw1) (car rw2) (car rws) (fx> (len (cdr sw1)) 10)
+                                    (equal (cdr sw2) (cdr sw1)) (equal (cdr sws) (cdr sw1)))
+                               "wasm32 same-target -O1 == -O2 == -Os raw hex qNaN bit parity"
+                               (cat (cdr sw1) (cat " vs " (cdr sw2))))))))))
+    (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+
+;; Check Wasm32 `-O2` vs `-O1` vs `-Os` f32 FMA output parity, bytecode gating, `-Os` size (`os_sz <= o1_sz`), and log timing as [INFO].
+(def- check-wasm-perf ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((nd (sh/which "node")))
+    (if (not (and (stringp nd) (fx> (len nd) 0)))
+      (progn (print "[SKIP] wasm32 f32 FMA gating & timing check: node not found") 0)
+      (let* ((bsrc (join-path work "wasm_fma_bench.aln"))
+             (_ (write-file bsrc (wasm-bench-src)))
+             (w1 (join-path work "bench_o1.wasm"))
+             (w2 (join-path work "bench_o2.wasm"))
+             (ws (join-path work "bench_os.wasm"))
+             (c1 (run-cmd (list alien "-O1" "--target" "wasm32-wasi" "--file" bsrc "--out-obj" w1)))
+             (c2 (run-cmd (list alien "-O2" "--target" "wasm32-wasi" "--file" bsrc "--out-obj" w2)))
+             (cs (run-cmd (list alien "-Os" "--target" "wasm32-wasi" "--file" bsrc "--out-obj" ws)))
+             (tjs (join-path work "time_wasm.mjs"))
+             (_ (write-file tjs
+                  "import fs from 'fs';\nimport {performance} from 'perf_hooks';\nconst run=(p)=>{const b=fs.readFileSync(p);const dec=new TextDecoder();const mod=new WebAssembly.Module(b);const go=()=>{let mem,out='';const base={fd_write(fd,iov,cnt,nw){const dv=new DataView(mem.buffer);let t=0;for(let i=0;i<cnt;i++){const p=dv.getUint32(iov+i*8,true),l=dv.getUint32(iov+i*8+4,true);if(fd===1)out+=dec.decode(new Uint8Array(mem.buffer,p,l));t+=l;}dv.setUint32(nw,t,true);return 0;},proc_exit(){}};const wasi=new Proxy(base,{get:(t,k)=>k in t?t[k]:()=>0});const inst=new WebAssembly.Instance(mod,{wasi_snapshot_preview1:wasi});mem=inst.exports.memory;const t0=performance.now();inst.exports._start();return [performance.now()-t0,out.trim(),b.length];};go();const r1=go(),r2=go(),r3=go();const ms=[r1[0],r2[0],r3[0]].sort((a,b)=>a-b)[1];return {ms,out:r1[1],sz:r1[2]};};\nconst a=run(process.argv[2]),b=run(process.argv[3]),c=run(process.argv[4]);\nconst ok=a.out===b.out&&a.out===c.out&&c.sz<=a.sz&&a.sz<b.sz;\nconsole.log(`${ok?'OK':'FAIL'} bits=${a.out} o1_ms=${a.ms.toFixed(2)} o2_ms=${b.ms.toFixed(2)} speedup=${(a.ms/b.ms).toFixed(2)}x os_sz=${c.sz} o1_sz=${a.sz} o2_sz=${b.sz}`);\nprocess.exit(ok?0:1);\n"))
+             (rt (if (and (car c1) (car c2) (car cs)) (run-cmd (list nd tjs w1 w2 ws)) (cons nil "build failed")))
+             (bcjs (wasm-f32-bc-js))
+             (i1 (if (car c1) (run-cmd (list nd "-e" bcjs w1 "rt_fma_soft_f32" "0")) (cons nil "no w1")))
+             (i2 (if (car c2) (run-cmd (list nd "-e" bcjs w2 "rt_fma_soft_f32" "1")) (cons nil "no w2")))
+             (is (if (car cs) (run-cmd (list nd "-e" bcjs ws "rt_fma_soft_f32" "0")) (cons nil "no ws"))))
+        (print (cat "[INFO] wasm32 f32 FMA timing: " (cdr rt)))
+        (fx+ (fx+ (ck (car rt) "wasm32 f32 FMA output parity & -Os size (os_sz <= o1_sz < o2_sz)" (cdr rt))
+                  (ck (car i2) "wasm32 -O2 emits frameless Boldo-Melquiond rt_fma_soft_f32" (cdr i2)))
+             (fx+ (ck (car i1) "wasm32 -O1 omits fast rt_fma_soft_f32" (cdr i1))
+                  (ck (car is) "wasm32 -Os omits fast rt_fma_soft_f32" (cdr is))))))))
+
+;; Start from raw bits, not an already-quiet host float. The first conversion pair must quiet the
+;; sNaN; the next pair travels through a real, non-inlined f32 argument and result. Check all 32 bits.
+(def- narrow-bits-src () -> str
+  "(func bits ((word i64)) -> (i64) (attrs loop-opt)
+     (block e ((word i64))
+       (= (i32bits i32) (l.trunc (type i32) word)) (= (raw f32) (l.bitcast (type f32) i32bits))
+       (= (wide f64) (l.cvt.f64.f32 raw)) (= (quiet f32) (l.cvt.f32.f64 wide))
+       (= (x f64) (l.cvt.f64.f32 quiet)) (= (r f64) (call (sym relay) x))
+       (= (s f32) (l.cvt.f32.f64 r)) (= (out i32) (l.bitcast (type i32) s))
+       (= (z i64) (l.zext (type i64) out)) (ret z)))
+   (func main () -> (i64) (attrs loop-opt)
+     (block e () (= (neg i64) (call (sym bits) (i 2147483648)))
+       (= (nan i64) (call (sym bits) (i 2139095041)))
+       (= (sign b1) (l.eq neg (i 2147483648))) (= (payload b1) (l.eq nan (i 2143289345)))
+       (= (rc i64) (l.select payload (i 0) (i 2))) (= (result i64) (l.select sign rc (i 1))) (ret result)))")
+
+;; Use the production narrowing pass and require it to change the signature before compiling the ELF.
+(def- check-narrow-bits ((sc str) (src str) (work str)) -> i64 (!io !exec)
+  (let* ((air (join-path work "narrow_x64.air")) (exe (join-path work "narrow_x64.elf"))
+         (opt (run-cmd (list sc "--call" "xa-air-nf-st-emit-cli" "--" src air "tgt-x64-sysv")))
+         (bin (if (car opt) (run-cmd (list sc "--call" "xa-be-x64-air-elf-cli" "--" air exe)) opt))
+         (cx (if (car bin) (run-cmd (list "chmod" "+x" exe)) bin))
+         (res (if (car cx) (sh/exec-cmd (list exe) "") (vec -1 "" (cdr cx)))))
+    (ck (fx= (at res 0) 0) "x64 narrowed call: -0.0 and 0x7f800001 -> 0x7fc00001"
+      (cat "exit=" (str (at res 0)) " (1: sign, 2: payload) " (at res 2)))))
+
+;; Only a closed x86-64 Linux program may drop a widening. The same quiet module must stay wide on AArch64.
+(def- check-narrow-calls ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((sc (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")))
+    (if (not (sh/exec-p sc))
+      (progn (print "[SKIP] narrowed call fixture: build/alien-compiler-selftest not found") 0)
+      (let* ((src (join-path work "narrow.in")) (_ (write-file src (narrow-bits-src))) (a64 (join-path work "narrow_a64.air"))
+             (arm (run-cmd (list sc "--call" "xa-air-nf-st-emit-cli" "--" src a64 "tgt-a64"))))
+        (fx+ (ck (and (not (car arm)) (s/contains (cdr arm) "expected a narrowed f32 argument and result"))
+               "a64 call keeps its f64 ABI" (cdr arm))
+             (if (host-x86-64-p) (check-narrow-bits sc src work)
+               (progn (print "[SKIP] narrowed call: host arch is not x86_64") 0)))))))
+
+;; Force the runtime dispatch word, not a compiler feature flag. Each ELF checks all 32 result bits.
+(def- run-x64-fma ((sc str) (work str) (air str) (tag str) (hw bool)) -> i64 (!io !fs !exec)
+  (let* ((name (cat tag (if hw "_fma3" "_soft"))) (base (join-path work name))
+         (src (cat base ".aln")) (exe (cat base ".elf"))
+         (_ (write-file src (cat air "\n((\"label\" \"_start\") (\"sub-ri\" 4 512) (\"mov-ri\" 0 158) (\"mov-ri\" 7 4097) (\"mov-rr\" 6 4) (\"syscall\")"
+              " (\"call\" \"xfn_fmsub_check\") (\"mov-rr\" 7 0) (\"mov-ri\" 0 60) (\"syscall\") (0 \"rt_has_avx2_fma\") (46 " (if hw "1" "0") "))\n()\nt\n")))
+         (bin (run-cmd (list sc "--call" "xa-be-x64-emit-air-raw-elf" "--aln-file-arg" src "--out-elf" exe)))
+         (cx (if (car bin) (run-cmd (list "chmod" "+x" exe)) bin))
+         (res (if (car cx) (sh/exec-cmd (list exe) "") (vec -1 "" (cdr cx)))))
+    (ck (fx= (at res 0) 42) (cat "x86-64 " name) (cat "exit=" (str (at res 0)) " " (at res 2)))))
+
+;; Force the same raw input through an actual f64 parameter and result before each fused operation.
+(def- nf-operand ((x str)) -> str
+  (cat " (= (i" x " i32) (l.trunc (type i32) " x ")) (= (f" x " f32) (l.bitcast (type f32) i" x "))"
+       " (= (w" x " f64) (l.cvt.f64.f32 f" x ")) (= (r" x " f64) (call (sym relay) w" x "))"
+       " (= (s" x " f32) (l.cvt.f32.f64 r" x "))\n"))
+
+;; All operations share the relay, so failing to narrow any one of the nine operands pins the ABI.
+(def- nf-fused ((name str) (body str)) -> str
+  (cat "(func " name " ((a i64) (b i64) (c i64)) -> (i64) (attrs loop-opt) (block e ((a i64) (b i64) (c i64))\n"
+       (nf-operand "a") (nf-operand "b") (nf-operand "c") body
+       " (= (bits i32) (l.bitcast (type i32) result)) (= (out i64) (l.zext (type i64) bits)) (ret out)))\n"))
+
+;; Distinct payloads catch priority reversals. sNaNs in the addend also outrank invalid 0*inf.
+(def- nf-checks (xs (i i64) acc) -> str
+  (if (null xs) (string-join (reverse (cons (cat " (ret e" (str i) ")))\n") acc)) "")
+    (let* ((v (car xs)) (args (cat " (i " (str (car v)) ") (i " (str (nth 1 v)) ") (i " (str (nth 2 v)) ")"))
+           (n (str (fx+ i 1))) (want (str (nth 3 v))) (subwant (if (nth 4 v) (str (nth 4 v)) want))
+           (row (cat " (= (a" n " i64) (call (sym madd)" args ")) (= (b" n " i64) (call (sym msub)" args "))"
+           " (= (c" n " i64) (call (sym packed)" args ")) (= (ka" n " b1) (l.eq a" n " (i " want ")))"
+           " (= (kb" n " b1) (l.eq b" n " (i " subwant "))) (= (kc" n " b1) (l.eq c" n " (i " want ")))"
+           " (= (ea" n " i64) (l.select ka" n " e" (str i) " (i " n ")))"
+           " (= (eb" n " i64) (l.select kb" n " ea" n " (i 1" n ")))"
+           " (= (e" n " i64) (l.select kc" n " eb" n " (i 2" n ")))\n")))
+      (nf-checks (cdr xs) (fx+ i 1) (cons row acc)))))
+
+;; Include negative sNaN, two signaling inputs, all qNaN/sNaN orders, and signed-zero cancellation.
+(def- nf-fma-src () -> str
+  (let ((s 2139095041) (q 2143289346) (quiet 2143289345) (one 1065353216) (inf 2139095040) (neg 2147483648))
+    (cat (nf-fused "madd" " (= (result f32) (l.fma sa sb sc))") (nf-fused "msub" " (= (result f32) (l.fmsub sa sb sc))")
+         (nf-fused "packed" " (= (x (v f32 4)) (v.broadcast sa)) (= (y (v f32 4)) (v.broadcast sb))
+           (= (z (v f32 4)) (v.broadcast sc)) (= (p (v f32 4)) (v.fma x y z)) (= (result f32) (v.extract (type f32) p (i 0)))")
+         "(func fmsub_check () -> (i64) (attrs loop-opt) (block e () (= (e0 i64) (l.add (i 42) (i 0)))\n"
+         (nf-checks (list (list s one one quiet) (list one s one quiet) (list one one s quiet)
+                       (list s q one quiet) (list q s one q) (list s one q quiet) (list q one s q)
+                       (list one s q quiet) (list one q s q) (list 0 inf s quiet) (list inf 0 s quiet)
+                       (list 4286578691 s q 4290772995) (list neg one neg neg 0) (list 0 one neg 0 neg)) 0 nil))))
+
+;; Always exercise the integer fallback, even on an FMA3 host.
+(def- both-x64-fma ((sc str) (work str) (air str) (tag str) (hw bool)) -> i64 (!io !fs !exec)
+  (fx+ (run-x64-fma sc work air tag nil) (if hw (run-x64-fma sc work air tag t) 0)))
+
+;; Compile the unmodified and narrowed modules independently against both runtime paths.
+(def- check-x64-f32-fmsub ((sc str) (work str) (air-x64 str)) -> i64 (!io !fs-ro !fs !exec)
+  (if (not (host-x86-64-p))
+    (progn (print "[SKIP] x86-64 direct FMA fixture: host arch is not x86_64") 0)
+    (let* ((src (join-path work "nf.in")) (opt (join-path work "nf.air")) (ref (join-path work "nf.ref"))
+           (_ (write-file src (nf-fma-src)))
+           (built (run-cmd (list sc "--call" "xa-air-nf-st-emit-cli" "--" src opt "tgt-x64-sysv" ref)))
+           (hw (and (sh/which "grep") (fx= (at (sh/exec-cmd (list "grep" "-qw" "fma" "/proc/cpuinfo") "") 0) 0)))
+           (_ (if hw nil (print "[SKIP] x86-64 FMA3 fixture: host lacks fma")))
+           (f0 (both-x64-fma sc work air-x64 "fmsub_33" hw)))
+      (if (not (car built)) (fx+ f0 (ck nil "narrowed FMA ABI" (cdr built)))
+        (fx+ f0 (fx+ (both-x64-fma sc work (read-file ref) "fma_reference" hw)
+                     (both-x64-fma sc work (read-file opt) "fma_narrowed" hw)))))))
+
+;; Check direct `f32 l.fmsub` (`rt_fmsub_soft_f32`) live execution & bytecode gating across Wasm32 -O1/-O2/-Os and x86-64.
+(def- check-f32-fmsub ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((sc (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")))
+    (if (not (sh/exec-p sc))
+      (progn (print "[SKIP] direct f32 l.fmsub fixture: build/alien-compiler-selftest not found") 0)
+      (let* ((air-w (join-path work "f32_fmsub_wasm.air"))
+             (_ (write-file air-w (f32-fmsub-air-src t)))
+             (fx64 (check-x64-f32-fmsub sc work (f32-fmsub-air-src nil)))
+             (w1 (join-path work "f32_fmsub_o1.wasm"))
+             (w2 (join-path work "f32_fmsub_o2.wasm"))
+             (ws (join-path work "f32_fmsub_os.wasm"))
+             (b1 (run-cmd (list sc "--call" "xa-be-wasm-f32-fmsub-fixture-cli" "--" air-w w1 "o1")))
+             (b2 (run-cmd (list sc "--call" "xa-be-wasm-f32-fmsub-fixture-cli" "--" air-w w2 "o2")))
+             (bs (run-cmd (list sc "--call" "xa-be-wasm-f32-fmsub-fixture-cli" "--" air-w ws "os")))
+             (fb (fx+ (fx+ (ck (car b1) "wasm32 -O1 direct f32 l.fmsub build" (cdr b1))
+                           (ck (car b2) "wasm32 -O2 direct f32 l.fmsub build" (cdr b2)))
+                      (ck (car bs) "wasm32 -Os direct f32 l.fmsub build" (cdr bs))))
+             (nd (sh/which "node")))
+        (if (not (and (stringp nd) (fx> (len nd) 0)))
+          (progn (print "[SKIP] wasm32 direct f32 l.fmsub node run: node not found") (fx+ fx64 fb))
+          (let* ((rjs (cat
+                        "const fs=require('fs');\n"
+                        "const run=(p)=>{const b=fs.readFileSync(p);if(!WebAssembly.validate(b))throw Error('invalid '+p);\n"
+                        "  const i=new WebAssembly.Instance(new WebAssembly.Module(b),{env:{dummy:()=>0n}});\n"
+                        "  const v=BigInt(i.exports.main());return v;};\n"
+                        "const r1=run(process.argv[1]),r2=run(process.argv[2]),rs=run(process.argv[3]);\n"
+                        "const ok=(r1&255n)===42n&&(r2&255n)===42n&&(rs&255n)===42n&&r1===r2&&r1===rs;\n"
+                        "console.log((ok?'OK ':'FAIL ')+'o1='+r1+' o2='+r2+' os='+rs);\n"
+                        "process.exit(ok?0:1);\n"))
+                 (rr (if (fx= fb 0) (run-cmd (list nd "-e" rjs w1 w2 ws)) (cons nil "build failed")))
+                 (bcjs (wasm-f32-bc-js))
+                 (i1 (if (car b1) (run-cmd (list nd "-e" bcjs w1 "rt_fmsub_soft_f32" "0")) (cons nil "no w1")))
+                 (i2 (if (car b2) (run-cmd (list nd "-e" bcjs w2 "rt_fmsub_soft_f32" "1")) (cons nil "no w2")))
+                 (is (if (car bs) (run-cmd (list nd "-e" bcjs ws "rt_fmsub_soft_f32" "0")) (cons nil "no ws"))))
+            (fx+ (fx+ fx64 fb)
+                 (fx+ (fx+ (ck (car rr) "wasm32 -O1/-O2/-Os direct f32 l.fmsub exact + NaN-bits parity (33 cases)" (cdr rr))
+                           (ck (car i2) "wasm32 -O2 emits frameless Boldo-Melquiond rt_fmsub_soft_f32" (cdr i2)))
+                      (fx+ (ck (car i1) "wasm32 -O1 omits fast rt_fmsub_soft_f32" (cdr i1))
+                           (ck (car is) "wasm32 -Os omits fast rt_fmsub_soft_f32" (cdr is)))))))))))
+
+;; True when process result vector `r` exited non-zero with the runtime `"Index out of bounds"` diagnostic.
+(def- oob-trapped-p ((r vec)) -> bool
+  (and (not (fx= (at r 0) 0))
+       (s/contains (cat (at r 1) (at r 2)) "Index out of bounds")))
+
+;; Check OOB trap parity across native `-O1`, `-O2`, and `-Os`.
+(def- check-oob ((alien str) (nt str) (oob str) (work str)) -> i64 (!io !exec)
+  (let* ((dar-p (equal nt "aarch64-apple-darwin"))
+         (o1 (join-path work "oob_o1")) (o2 (join-path work "oob_o2")) (os (join-path work "oob_os"))
+         (b1 (run-cmd (list alien "-O1" "--target" nt "--file" oob "--bin" o1)))
+         (b2 (run-cmd (list alien "-O2" "--target" nt "--verify-ir" "--file" oob "--bin" o2)))
+         (bs (run-cmd (list alien "-Os" "--target" nt "--verify-ir" "--file" oob "--bin" os)))
+         (t1 (if (car b1) (sh/exec-cmd (if dar-p (list o1) (list o1 "--call" "main")) "") (vec 0 "" "")))
+         (t2 (if (car b2) (sh/exec-cmd (if dar-p (list o2) (list o2 "--call" "main")) "") (vec 0 "" "")))
+         (ts (if (car bs) (sh/exec-cmd (if dar-p (list os) (list os "--call" "main")) "") (vec 0 "" ""))))
+    (ck (and (car b1) (car b2) (car bs) (oob-trapped-p t1) (oob-trapped-p t2) (oob-trapped-p ts))
+        "OOB trap parity (-O1, -O2, -Os all trap)"
+        (cat (str (at t1 0)) (cat "/" (cat (str (at t2 0)) (cat "/" (str (at ts 0)))))))))
+
+;; Run the full parity, qNaN bit-equality, disasm, OOB, cross-target, Wasm32 gating, and direct l.fmsub suite inside `work`.
+(def- run-suite ((alien str) (irv str) (evl str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((nt (host-native-target)))
+    (if (fx= (len nt) 0)
+      (progn (print (cat "[SKIP] unsupported native host target: " (cat (host-uname "-s") (cat " " (host-uname "-m"))))) 0)
+      (let* ((x64-p (host-x86-64-p))
+             (src (join-path work "corpus.aln"))
+             (oob (join-path work "oob.aln"))
+             (b1 (join-path work "corpus_o1")) (b2 (join-path work "corpus_o2")) (bs (join-path work "corpus_os")))
+        (write-file src (cat (corpus-part1) (corpus-part2)))
+        (write-file oob (oob-src))
+        (let* ((dar-p (equal nt "aarch64-apple-darwin"))
+               (b2gc (join-path work "corpus_o2_gc64k"))
+               (r1 (run-cmd (list alien "-O1" "--target" nt "--verify-ir" "--file" src "--bin" b1)))
+               (r2 (run-cmd (list alien "-O2" "--target" nt "--verify-ir" "--file" src "--bin" b2)))
+               (rs (run-cmd (list alien "-Os" "--target" nt "--verify-ir" "--file" src "--bin" bs)))
+               (rgc (if dar-p
+                      (run-cmd (list alien "-O2" "--target" nt "--gc-size" "65536" "--verify-ir" "--file" src "--bin" b2gc))
+                      r2))
+               (irvx (run-cmd (list irv "--file" src)))
+               (fb (fx+ (fx+ (ck (car r1) (cat "build " (cat nt " -O1 --verify-ir")) (cdr r1))
+                             (ck (car r2) (cat "build " (cat nt " -O2 --verify-ir")) (cdr r2)))
+                        (fx+ (ck (car rs) (cat "build " (cat nt " -Os --verify-ir")) (cdr rs))
+                             (ck (car irvx) "alien-ir-verify --file" (cdr irvx)))))
+               (g1 (if (car r1) (run-cmd (if dar-p (list b1) (list b1 "--call" "main"))) (cons nil "no b1")))
+               (g2 (if (car r2) (run-cmd (if dar-p (list b2) (list b2 "--call" "main"))) (cons nil "no b2")))
+               (gs (if (car rs) (run-cmd (if dar-p (list bs) (list bs "--call" "main"))) (cons nil "no bs")))
+               (gna (if (and x64-p (car r2)) (run-cmd (list "env" "ALIEN_NO_AVX2=1" b2 "--call" "main")) (cons t "")))
+               (ggc (if (car rgc)
+                      (if dar-p
+                        (run-cmd (list b2gc))
+                        (run-cmd (list b2 "--gc-size" "65536" "--call" "main")))
+                      (cons nil (cdr rgc))))
+               (gev (run-cmd (list evl "--eval-file" src "--call" "main")))
+               (n1 (if dar-p (cat (cdr g1) "\n0") (cdr g1)))
+               (n2 (if dar-p (cat (cdr g2) "\n0") (cdr g2)))
+               (ns (if dar-p (cat (cdr gs) "\n0") (cdr gs)))
+               (ngc (if dar-p (cat (cdr ggc) "\n0") (cdr ggc)))
+               (s1 (split-qnan n1)) (s2 (split-qnan n2)) (ss (split-qnan ns))
+               (sna (split-qnan (cdr gna))) (sgc (split-qnan ngc)) (sev (split-qnan (cdr gev)))
+               (gold-body (car s1)) (gold-qnan (cdr s1))
+               (f-na (if x64-p
+                       (ck (and (car gna) (equal (car sna) gold-body)) "x86-64 -O2 ALIEN_NO_AVX2=1 bit-exact parity" (cdr gna))
+                       0))
+               (fp (fx+ (fx+ (ck (and (car g1) (fx> (len gold-body) 40)) (cat nt " -O1 golden non-empty") gold-body)
+                             (ck (and (car g2) (equal (car s2) gold-body)) (cat nt " -O2 bit-exact parity") (cdr g2)))
+                        (fx+ (fx+ (ck (and (car gs) (equal (car ss) gold-body)) (cat nt " -Os bit-exact parity") (cdr gs)) f-na)
+                             (fx+ (fx+ (ck (and (car ggc) (equal (car sgc) gold-body)) (cat nt " -O2 GC64K bit-exact parity") (cdr ggc))
+                                       (ck (and (car gev) (equal (car sev) gold-body)) "alien-eval bit-exact parity" (cdr gev)))
+                                  (ck (and (car g1) (car g2) (car gs) (fx> (len gold-qnan) 10)
+                                           (equal (cdr s2) gold-qnan) (equal (cdr ss) gold-qnan))
+                                      (cat nt " same-target -O1 == -O2 == -Os raw hex qNaN bit parity")
+                                      (cat gold-qnan (cat " vs " (cdr s2))))))))
+               (fd (check-disasm alien src work))
+               (fo (check-oob alien nt oob work))
+               (fx (if (car g1) (check-cross alien irv src work gold-body) 1))
+               (fw (check-wasm-perf alien work))
+               (ffm (fx+ (check-f32-fmsub work) (check-narrow-calls work)))
+               (tot (fx+ (fx+ fb fp) (fx+ (fx+ fd fo) (fx+ (fx+ fx fw) ffm)))))
+          (if (fx= tot 0)
+            (progn (print "ALL f32_cvt_fma_parity_test CHECKS PASSED") 0)
+            (progn (print (cat "FAILED checks: " (str tot))) 1)))))))
+
+;; Main test entrypoint: uses explicit CLI work-dir when given, else isolated `sh/with-temp-dir`.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (evl (env-or "EVAL" "build/alien-eval"))
+         (args (sys-argv)))
+    (if (pairp (cdr args))
+      (let ((work (nth 1 args)))
+        (sh/exec-cmd (list "mkdir" "-p" work) "")
+        (run-suite alien irv evl work))
+      (sh/with-temp-dir "f32_cvt_fma_parity_"
+        (lambda ((work str)) (run-suite alien irv evl work))))))

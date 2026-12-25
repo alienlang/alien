@@ -162,7 +162,7 @@
     ((let ((e (xa-sb-get-val (xa-air-fn-name (car fns)) tbl))) (and (not (null e)) (stringp (vec-ref e 1)))) (car fns))
     (t (xa-air-wproof-st-relied (cdr fns) tbl))))
 
-;; Self-test entry over AIR-L text `src` (driven by tests/compiler/w13c_wproof_airl_test.aln): the first function,
+;; Self-test entry over AIR-L text `src` (driven by tests/compiler/inlining/w13c_wproof_airl_test.aln): the first function,
 ;; marked a twin with entry facts `efs` when given, gets the `wproof` clause `wits` on every worker call; then
 ;; xa-air-wproof-l-check runs, and the backstop verifies the clause beside the second function marked a twin with
 ;; entry facts `cefs`. Returns `(callee-of-block-ok backstop-error-count)`, or `("parse-error" -1)`.

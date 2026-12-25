@@ -1,0 +1,683 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/lib_objects/hidden_visibility_test.aln -- Comprehensive verification of P1 `--hidden` symbol visibility:
+;;;   1. x86-64 ELF64 (`--lib --out-obj --hidden`, `--lib --freestanding --out-obj --hidden`, `--acr --lib --hidden`,
+;;;      -O1/-O2/-Os, `--function-sections`, `-g` DWARF): raw ELF64 .symtab + readelf -sW + real `-shared` .so `.dynsym`
+;;;      check (0 leaked hidden symbols) + live execution + dlsym NULL check.
+;;;   2. AArch64 Linux & Android ELF64 (`aarch64-linux`, `aarch64-linux-android`, plus `--acr --lib --hidden`):
+;;;      raw ELF64 + readelf -sW + real AArch64 `ld.lld -shared` `.dynsym` check (0 leaked) + live `qemu-aarch64` exec.
+;;;   3. Typed Alien-S (`x86-64-none`, `aarch64-none`, `def` public + `def-` private helper + `--verify-ir` +
+;;;      `--trap-mode extern` + `--lean --alien-s` extraction): public `def` = GLOBAL HIDDEN, `def-` = LOCAL DEFAULT,
+;;;      undef trap = GLOBAL DEFAULT UND, and Lean 4 extraction accepts `def-`.
+;;;   4. Apple ARM64 Mach-O64 (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-none`, plus `-g` DWARF
+;;;      and Typed Alien-S `def`/`def-`/`--trap-mode extern`): raw `nlist_64` + `LC_DYSYMTAB` audit verifying exact
+;;;      `0x1f` (N_SECT|N_EXT|N_PEXT) on exports, `0x0e` on locals, `0x01` on undef imports.
+;;;   5. `--hidden --emit-header`: collision-free `#pragma GCC visibility push(hidden)` / `pop` under C11
+;;;      (`clang -std=c11 -Wall -Wextra -Werror -Wreserved-identifier`, `gcc -std=c11 -Wall -Wextra -Werror`) and
+;;;      C++20 (`clang++ -std=c++20 -Wall -Wextra -Werror -Wreserved-identifier`) with `(export-c "ALIEN_VIS_HIDDEN" ...)`
+;;;      and host `#define ALIEN_VIS_HIDDEN 42` preservation, plus live `-shared` .so execution from C++20.
+;;;   6. Fail-closed negative rejections (no `--out-obj`, wasm32, windows, `--emit-lib-rt`, direct ACR compiler CLI
+;;;      `xa-acr-compile-{x64,a64}-obj-cli --hidden --emit-lib-rt`, freestanding without `--out-obj`) + default
+;;;      (non-`--hidden`) STV_DEFAULT / 0x0f preservation check.
+
+(import sh :as sh)
+(import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (all-substrs-p cstr rd-u16 rd-u32 rd-u64))
+
+;; State pair `(fail . skip)` helpers.
+(def- st-fail ((st (pair i64 i64))) -> i64 (car st))
+(def- st-skip ((st (pair i64 i64))) -> i64 (cdr st))
+
+;; Record one [PASS]/[FAIL] assertion and update `(fail . skip)` state.
+(def- chk ((ok bool) (msg str) (detail str) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) st)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 320 "...")))
+           (cons (fx+ (st-fail st) 1) (st-skip st)))))
+
+;; Record one honest `[SKIP]` line for a missing optional external tool.
+(def- rec-skip ((label str) (tool str) (st (pair i64 i64))) -> (pair i64 i64) !io
+  (progn
+    (print (cat "[SKIP] " label ": " tool " not found"))
+    (cons (st-fail st) (fx+ (st-skip st) 1))))
+
+;; Locate optional external tool via `sh/which`, returning executable path or nil.
+(def- find-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (sh/exec-p w)) w nil)))
+
+;; Locate `qemu-aarch64` via PATH, /usr/local/bin, or a vetted $HOME/bin without hardcoding any username.
+(def- find-qemu () -> (? str) (!fs-ro !exec)
+  (let ((w (find-tool "qemu-aarch64")))
+    (cond
+      ((stringp w) w)
+      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      (t (safe-home-exe (list "bin/qemu-aarch64"))))))
+
+;; Preflight all optional external tools into a map of tool-name -> path|nil.
+(def- preflight-tools () -> map (!fs-ro !exec)
+  (put (put (put (put (put (put (map)
+    "readelf" (find-tool "readelf"))
+    "clang" (find-tool "clang"))
+    "clang++" (find-tool "clang++"))
+    "gcc" (find-tool "gcc"))
+    "ld.lld" (find-tool "ld.lld"))
+    "qemu-aarch64" (find-qemu)))
+
+;; Locate ELF64 section header index with `sh_type == want-ty`, or -1 if absent.
+(def- elf-find-sh-by-type ((b str) (shoff i64) (shent i64) (i i64) (n i64) (want-ty i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (rd-u32 b (fx+ (fx+ shoff (fx* i shent)) 4)) want-ty) i)
+    (t (elf-find-sh-by-type b shoff shent (fx+ i 1) n want-ty))))
+
+;; Scan ELF64 `.symtab` entries into `#(locals globals-hid globals-def undefs bad-vis)`.
+(def- elf-scan-syms-loop ((b str) (so i64) (n i64) (i i64) (stro i64) (strend i64)
+                          (locs map) (ghid map) (gdef map) (unds map) (bad list)) -> vec
+  (if (fx>= i n)
+    (vec locs ghid gdef unds (reverse bad))
+    (let* ((p (fx+ so (fx* i 24)))
+           (stx (rd-u32 b p))
+           (info (byte b (fx+ p 4)))
+           (other (byte b (fx+ p 5)))
+           (shndx (rd-u16 b (fx+ p 6)))
+           (bind (fxshr info 4))
+           (vis (fxand other 3))
+           (nm (if (fx> stx 0) (cstr b (fx+ stro stx) strend) "")))
+      (cond
+        ((fx= i 0) (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid gdef unds bad))
+        ((fx= bind 0)
+         (let ((bad1 (if (fx= vis 0) bad (cons (cat "local-vis:" nm ":" (str vis)) bad))))
+           (elf-scan-syms-loop b so n (fx+ i 1) stro strend
+             (if (fx> (len nm) 0) (put locs nm t) locs) ghid gdef unds bad1)))
+        ((fx= shndx 0)
+         (let ((bad1 (if (and (fx= bind 1) (fx= vis 0)) bad (cons (cat "undef-vis:" nm ":" (str bind) ":" (str vis)) bad))))
+           (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid gdef (put unds nm t) bad1)))
+        ((fx= bind 1)
+         (cond
+           ((fx= vis 2) (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs (put ghid nm t) gdef unds bad))
+           ((fx= vis 0) (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid (put gdef nm t) unds bad))
+           (t (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid gdef unds
+                (cons (cat "glob-other-vis:" nm ":" (str vis)) bad)))))
+        (t (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid gdef unds bad))))))
+
+;; Parse ELF64 relocatable object file `path` and return `#(locs ghid gdef unds bad)`.
+(def- elf-parse-syms ((path str)) -> vec !fs-ro
+  (let* ((b (read-file path))
+         (shoff (rd-u64 b 40))
+         (shent (rd-u16 b 58))
+         (shnum (rd-u16 b 60))
+         (si (elf-find-sh-by-type b shoff shent 0 shnum 2))
+         (sp (fx+ shoff (fx* si shent)))
+         (sym-off (rd-u64 b (fx+ sp 24)))
+         (sym-sz (rd-u64 b (fx+ sp 32)))
+         (str-idx (rd-u32 b (fx+ sp 40)))
+         (strp (fx+ shoff (fx* str-idx shent)))
+         (str-off (rd-u64 b (fx+ strp 24)))
+         (str-sz (rd-u64 b (fx+ strp 32))))
+    (elf-scan-syms-loop b sym-off (/ sym-sz 24) 0 str-off (fx+ str-off str-sz) (map) (map) (map) (map) nil)))
+
+;; Return true when every symbol name in `names` is present in map `m`.
+(def- all-in-map-p ((names (list str)) (m map)) -> bool
+  (cond ((null names) t) ((not (has m (car names))) nil) (t (all-in-map-p (cdr names) m))))
+
+;; Return true when no symbol name in `names` is present in map `m`.
+(def- none-in-map-p ((names (list str)) (m map)) -> bool
+  (cond ((null names) t) ((has m (car names)) nil) (t (none-in-map-p (cdr names) m))))
+
+;; Audit an ELF64 `.o` file for exact two-tier visibility (`want-hid`: t -> all globals STV_HIDDEN, nil -> STV_DEFAULT).
+(def- audit-elf-vis ((label str) (path str) (want-hid bool) (want-globs (list str)) (want-locs (list str))
+                     (want-unds (list str)) (tools map) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((sv (elf-parse-syms path))
+         (locs (at sv 0)) (ghid (at sv 1)) (gdef (at sv 2)) (unds (at sv 3)) (bad (at sv 4))
+         (re (get tools "readelf"))
+         (vis-raw (if want-hid
+                    (and (fx= (map-len gdef) 0) (fx>= (map-len ghid) (len want-globs)) (all-in-map-p want-globs ghid))
+                    (and (fx= (map-len ghid) 0) (fx>= (map-len gdef) (len want-globs)) (all-in-map-p want-globs gdef))))
+         (loc-ok (and (all-in-map-p want-locs locs) (none-in-map-p want-locs ghid) (none-in-map-p want-locs gdef)))
+         (und-ok (all-in-map-p want-unds unds))
+         (det (cat "ghid=" (str (map-len ghid)) " gdef=" (str (map-len gdef))
+                   " locs=" (str (map-len locs)) " unds=" (str (map-len unds)) " bad=" (str bad)))
+         (st1 (chk (and (null bad) vis-raw loc-ok und-ok) label det st)))
+    (if (null re)
+      (rec-skip (cat label " (readelf cross-check)") "readelf" st1)
+      (let* ((rd (sys-exec (list re "-sW" path) ""))
+             (rout (at rd 1))
+             (rok (and (fx= (at rd 0) 0) (if want-hid (s/contains rout "GLOBAL HIDDEN") (not (s/contains rout "GLOBAL HIDDEN"))))))
+        (chk rok (cat label " [readelf -sW]") (cat (at rd 1) (at rd 2)) st1)))))
+
+;; Walk Mach-O64 load commands returning `#(symoff nsyms stroff strsize iloc nloc iext next iund nund)`.
+(def- macho-walk-lcs ((b str) (pos i64) (rem i64) (sv vec) (dv vec)) -> vec
+  (if (fx<= rem 0)
+    (vec (at sv 0) (at sv 1) (at sv 2) (at sv 3)
+         (at dv 0) (at dv 1) (at dv 2) (at dv 3) (at dv 4) (at dv 5))
+    (let ((cmd (rd-u32 b pos)) (csz (rd-u32 b (fx+ pos 4))))
+      (cond
+        ((fx= cmd 2)
+         (macho-walk-lcs b (fx+ pos csz) (fx- rem 1)
+           (vec (rd-u32 b (fx+ pos 8)) (rd-u32 b (fx+ pos 12)) (rd-u32 b (fx+ pos 16)) (rd-u32 b (fx+ pos 20))) dv))
+        ((fx= cmd 11)
+         (macho-walk-lcs b (fx+ pos csz) (fx- rem 1) sv
+           (vec (rd-u32 b (fx+ pos 8)) (rd-u32 b (fx+ pos 12)) (rd-u32 b (fx+ pos 16))
+                (rd-u32 b (fx+ pos 20)) (rd-u32 b (fx+ pos 24)) (rd-u32 b (fx+ pos 28)))))
+        (t (macho-walk-lcs b (fx+ pos csz) (fx- rem 1) sv dv))))))
+
+;; Scan Mach-O64 `nlist_64` records verifying exact `n_type` per LC_DYSYMTAB range (`0x0e` local, `0x1f`/`0x0f` extdef, `0x01` undef).
+(def- macho-scan-nlists ((b str) (so i64) (i i64) (n i64) (stro i64) (strend i64)
+                         (iext i64) (iund i64) (want-ext-ty i64) (exts map) (unds map) (nloc-ok i64) (bad list)) -> vec
+  (if (fx>= i n)
+    (vec exts unds nloc-ok (reverse bad))
+    (let* ((e (fx+ so (fx* i 16)))
+           (stx (rd-u32 b e))
+           (nty (byte b (fx+ e 4)))
+           (nsc (byte b (fx+ e 5)))
+           (nm (cstr b (fx+ stro stx) strend)))
+      (cond
+        ((fx< i iext)
+         (let ((bad1 (if (and (fx= nty 14) (fx>= nsc 1)) bad
+                       (cons (cat "loc-bad:" nm ":nty=" (str nty) ":nsc=" (str nsc)) bad))))
+           (macho-scan-nlists b so (fx+ i 1) n stro strend iext iund want-ext-ty exts unds (fx+ nloc-ok 1) bad1)))
+        ((fx< i iund)
+         (let ((bad1 (if (and (fx= nty want-ext-ty) (fx>= nsc 1)) bad
+                       (cons (cat "ext-bad:" nm ":nty=" (str nty) ":nsc=" (str nsc)) bad))))
+           (macho-scan-nlists b so (fx+ i 1) n stro strend iext iund want-ext-ty (put exts nm t) unds nloc-ok bad1)))
+        (t
+         (let ((bad1 (if (and (fx= nty 1) (fx= nsc 0)) bad
+                       (cons (cat "und-bad:" nm ":nty=" (str nty) ":nsc=" (str nsc)) bad))))
+           (macho-scan-nlists b so (fx+ i 1) n stro strend iext iund want-ext-ty exts (put unds nm t) nloc-ok bad1)))))))
+
+;; Audit an ARM64 Mach-O64 `.o` file for exact `nlist_64` types (`0x1f` hidden / `0x0f` default) and `LC_DYSYMTAB` bounds.
+(def- audit-macho-vis ((label str) (path str) (want-hid bool) (want-exts (list str)) (want-unds (list str))
+                       (min-locs i64) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro)
+  (let* ((b (read-file path))
+         (magic-ok (and (fx>= (len b) 32) (fx= (rd-u32 b 0) 4277009103) (fx= (rd-u32 b 12) 1)))
+         (ncmds (rd-u32 b 16))
+         (lc (macho-walk-lcs b 32 ncmds (vec 0 0 0 0) (vec -1 -1 -1 -1 -1 -1)))
+         (so (at lc 0)) (nsyms (at lc 1)) (stro (at lc 2)) (strsz (at lc 3))
+         (iloc (at lc 4)) (nloc (at lc 5)) (iext (at lc 6)) (next (at lc 7)) (iund (at lc 8)) (nund (at lc 9))
+         (bounds-ok (and (fx= iloc 0) (fx= iext nloc) (fx= iund (fx+ iext next))
+                         (fx= (fx+ iund nund) nsyms) (fx>= next (len want-exts)) (fx>= nloc min-locs)))
+         (want-ty (if want-hid 31 15))
+         (sr (macho-scan-nlists b so 0 nsyms stro (fx+ stro strsz) iext iund want-ty (map) (map) 0 nil))
+         (exts (at sr 0)) (unds (at sr 1)) (bad (at sr 3))
+         (ok (and magic-ok bounds-ok (null bad) (all-in-map-p want-exts exts) (all-in-map-p want-unds unds)))
+         (det (cat "magic=" (str magic-ok) " bounds=" (str bounds-ok)
+                   " nloc=" (str nloc) " next=" (str next) " nund=" (str nund) " bad=" (str bad))))
+    (chk ok label det st)))
+
+;; Return the first substring in `xs` that appears in `hay`, or nil if none appear.
+(def- find-first-substring ((hay str) (xs (list str))) -> (? str)
+  (cond ((null xs) nil) ((s/contains hay (car xs)) (car xs)) (t (find-first-substring hay (cdr xs)))))
+
+;; Verify `readelf --dyn-syms -W <so>` exports every `want-pub` symbol and ZERO `forbid` symbols.
+(def- check-dynsym ((label str) (so-path str) (want-pub (list str)) (forbid (list str))
+                    (tools map) (st (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let ((re (get tools "readelf")))
+    (if (null re)
+      (rec-skip label "readelf" st)
+      (let* ((r (sys-exec (list re "--dyn-syms" "-W" so-path) ""))
+             (out (at r 1))
+             (has-all (all-substrs-p out want-pub))
+             (bad-hit (find-first-substring out forbid))
+             (ok (and (fx= (at r 0) 0) has-all (null bad-hit))))
+        (chk ok label (if (null bad-hit) out (cat "leaked into .dynsym: " bad-hit)) st)))))
+
+;; Hosted `--lib` source with private helper (`def-`), allocating code, and `export-c` entries.
+(def- hosted-lib-src () -> str
+  (cat
+    "(def- priv-mix ((x i64) (y i64)) -> i64 (fx+ (fx* x 5) (fx- y 3)))\n"
+    "(def pub-hosted-calc ((a i64) (b i64)) -> i64\n"
+    "  (let ((v (u8-vec-make 16 (fxand a 255))))\n"
+    "    (fx+ (priv-mix a b) (u8-vec-ref v 0))))\n"
+    "(export-c \"hv_hosted_calc\" pub-hosted-calc ((a i64) (b i64)) -> i64)\n"))
+
+;; ACR `--acr --lib` source exercising green-actor spawn/send/recv plus `export-c`.
+(def- acr-lib-src () -> str
+  (cat
+    "(def pub-acr-calc ((a i64) (b i64)) -> i64 !actors\n"
+    "  (let ((me (self)))\n"
+    "    (spawn (lambda () (send me (fx+ (fx* a 6) b))) nil)\n"
+    "    (recv)))\n"
+    "(export-c \"hv_acr_calc\" pub-acr-calc ((a i64) (b i64)) -> i64)\n"))
+
+;; Freestanding `--lib --freestanding` source with private helper (`def-`) and `export-c`.
+(def- fs-lib-src () -> str
+  (cat
+    "(def- fs-helper ((x i64)) -> i64 (fx+ (fx* x 7) 11))\n"
+    "(def fs-calc ((a i64) (b i64)) -> i64 (fx+ (fs-helper a) (fx* b 3)))\n"
+    "(export-c \"hv_fs_calc\" fs-calc ((a i64) (b i64)) -> i64)\n"))
+
+;; Source exporting a symbol literally named `ALIEN_VIS_HIDDEN` to prove zero macro collision in `--hidden --emit-header`.
+(def- collision-lib-src () -> str
+  (cat
+    "(def col-calc ((a i64) (b i64)) -> i64 (fx+ (fx* a 4) b))\n"
+    "(export-c \"ALIEN_VIS_HIDDEN\" col-calc ((a i64) (b i64)) -> i64)\n"))
+
+;; Typed Alien-S source with BOTH private `def-` helper and public `def` exports + slice bounds trap.
+(def- alien-s-src () -> str
+  (cat
+    "(def- s_priv_step ((x i64)) -> i64\n"
+    "  (return (+ (* x 3) 7)))\n\n"
+    "(def s_pub_calc ((a i64) (b i64)) -> i64\n"
+    "  (let ((h i64 (call-leaf s_priv_step a)))\n"
+    "    (return (+ h (* b 2)))))\n\n"
+    "(def s_pub_byte ((buf (slice u8)) (idx i64)) -> i64\n"
+    "  (return (at buf idx)))\n"))
+
+;; Link an x86-64 `--hidden` `.o` into a real `-shared` `.so`, audit `.dynsym`, and run live `dlopen`/`dlsym` NULL check.
+(def- link-and-run-x64-so ((d str) (tag str) (obj str) (hdr str) (sym str) (pfx str) (want-v i64)
+                           (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((cl (get tools "clang")))
+    (if (null cl)
+      (rec-skip (cat "x64 " tag ": clang -shared + dlopen/dlsym") "clang" st0)
+      (let* ((wc (cat d "/" tag "_wrap.c"))
+             (so (cat d "/lib" tag ".so"))
+             (drv-c (cat d "/" tag "_drv.c"))
+             (drv (cat d "/" tag "_drv"))
+             (_w1 (write-file wc
+                    (cat "#include \"" hdr "\"\n"
+                         "__attribute__((visibility(\"default\"))) int64_t wrap_call(int64_t a, int64_t b) {\n"
+                         "  if (" pfx "alien_lib_init() != 0) return -1;\n"
+                         "  int64_t r = " sym "(a, b);\n"
+                         "  if (" pfx "alien_lib_thread_detach() != 0) return -2;\n"
+                         "  if (" pfx "alien_lib_shutdown() != 0) return -3;\n"
+                         "  return r;\n}\n")))
+             (sr (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11" "-fPIC" "-shared"
+                                 wc obj "-o" so "-lpthread" "-lm" "-ldl") ""))
+             (st (chk (fx= (at sr 0) 0) (cat "x64 " tag ": clang -shared lib" tag ".so") (cat (at sr 1) (at sr 2)) st0))
+             (forbid (list sym (cat pfx "alien_lib_init") (cat pfx "alien_lib_shutdown") (cat pfx "alien_abi_version")))
+             (st (check-dynsym (cat "x64 " tag ": .dynsym exports wrap_call and ZERO hidden Alien symbols")
+                   so (list "wrap_call") forbid tools st))
+             (_w2 (write-file drv-c
+                    (cat "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+                         "int main(void) {\n"
+                         "  void *h = dlopen(\"" so "\", RTLD_NOW);\n"
+                         "  if (!h) { fprintf(stderr, \"dlopen failed: %s\\n\", dlerror()); return 2; }\n"
+                         "  if (dlsym(h, \"" sym "\") != NULL) { fprintf(stderr, \"hidden sym leaked to dlsym\\n\"); return 3; }\n"
+                         "  int64_t (*fn)(int64_t, int64_t) = (int64_t (*)(int64_t, int64_t))dlsym(h, \"wrap_call\");\n"
+                         "  if (!fn) { fprintf(stderr, \"wrap_call missing\\n\"); return 4; }\n"
+                         "  int64_t v = fn(10, 3);\n"
+                         "  dlclose(h);\n"
+                         "  if (v != " (str want-v) ") { fprintf(stderr, \"got %lld want " (str want-v) "\\n\", (long long)v); return 5; }\n"
+                         "  return 0;\n}\n")))
+             (cr (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-std=c11" drv-c "-o" drv "-ldl") ""))
+             (st (chk (fx= (at cr 0) 0) (cat "x64 " tag ": build dlopen driver") (cat (at cr 1) (at cr 2)) st))
+             (rr (sys-exec (list drv) ""))
+             (st (chk (fx= (at rr 0) 0) (cat "x64 " tag ": live .so call + dlsym NULL check (got " (str want-v) ")")
+                   (cat (at rr 1) (at rr 2)) st)))
+        st))))
+
+;; Build one x86-64 `--lib --out-obj --hidden` variant, audit ELF .symtab, link `.so`, check `.dynsym` & live exec + dlsym.
+(def- test-x64-so-one ((alien str) (d str) (src str) (tag str) (extra (list str)) (sym str) (want-v i64)
+                       (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((obj (cat d "/" tag ".o"))
+         (hdr (cat d "/" tag ".h"))
+         (pfx (cat tag "_"))
+         (base-args (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" pfx "--hidden"
+                          "--file" src "--out-obj" obj "--emit-header" hdr))
+         (br (sys-exec (append base-args extra) ""))
+         (st (chk (fx= (at br 0) 0) (cat "x64 " tag ": build --lib --out-obj --hidden") (cat (at br 1) (at br 2)) st0))
+         (want-g (list sym (cat pfx "alien_lib_init") (cat pfx "alien_lib_shutdown")))
+         (st (audit-elf-vis (cat "x64 " tag ": ELF64 GLOBAL HIDDEN / LOCAL DEFAULT / UND DEFAULT")
+               obj t want-g nil nil tools st)))
+    (link-and-run-x64-so d tag obj hdr sym pfx want-v tools st)))
+
+;; Suite 1: x86-64 ELF64 (`--lib`, `--lib --freestanding`, `--acr --lib`, -O1/-O2/-Os, `--function-sections`, `-g`).
+(def- test-suite-x64 ((alien str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f-host (cat d "/hosted.aln"))
+         (f-fs (cat d "/fs.aln"))
+         (f-acr (cat d "/acr.aln"))
+         (_w1 (write-file f-host (hosted-lib-src)))
+         (_w2 (write-file f-fs (fs-lib-src)))
+         (_w3 (write-file f-acr (acr-lib-src)))
+         (st st0)
+         (st (test-x64-so-one alien d f-host "hosted_o1" (list "-O1") "hv_hosted_calc" 60 tools st))
+         (st (test-x64-so-one alien d f-host "hosted_o2" (list "-O2") "hv_hosted_calc" 60 tools st))
+         (st (test-x64-so-one alien d f-host "hosted_os" (list "-Os") "hv_hosted_calc" 60 tools st))
+         (st (test-x64-so-one alien d f-host "hosted_gc" (list "-O2" "--function-sections") "hv_hosted_calc" 60 tools st))
+         (st (test-x64-so-one alien d f-host "hosted_dbg" (list "-O1" "-g") "hv_hosted_calc" 60 tools st))
+         (st (test-x64-so-one alien d f-fs "fs_o1" (list "-O1" "--freestanding") "hv_fs_calc" 90 tools st))
+         (st (test-x64-so-one alien d f-fs "fs_o2" (list "-O2" "--freestanding") "hv_fs_calc" 90 tools st))
+         (st (test-x64-so-one alien d f-fs "fs_os" (list "-Os" "--freestanding") "hv_fs_calc" 90 tools st))
+         (st (test-x64-so-one alien d f-acr "hv_acr_x64" (list "-O2" "--acr") "hv_acr_calc" 63 tools st)))
+    st))
+
+;; Link AArch64 `.so` and nostdlib static ELF calling hidden `hv_fs_calc(10,3)==90` under `qemu-aarch64`.
+(def- test-a64-link-and-qemu ((d str) (o-lin str) (h-lin str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((cl (get tools "clang")) (lld (get tools "ld.lld")) (qemu (get tools "qemu-aarch64")))
+    (cond
+      ((null cl) (rec-skip "a64: clang + ld.lld -shared + qemu-aarch64" "clang" st0))
+      ((null lld) (rec-skip "a64: ld.lld -shared + qemu-aarch64" "ld.lld" st0))
+      (t
+       (let* ((wc (cat d "/a64_wrap.c"))
+              (wo (cat d "/a64_wrap.o"))
+              (so (cat d "/liba64_hid.so"))
+              (_w1 (write-file wc (cat "#include \"" h-lin "\"\n"
+                                       "__attribute__((visibility(\"default\"))) int64_t a64_pub_wrap(int64_t a, int64_t b) {\n"
+                                       "  if (alien_lib_init() != 0) return -1;\n"
+                                       "  return hv_fs_calc(a, b);\n}\n")))
+              (c1 (sys-exec (list cl "--target=aarch64-linux-gnu" "-ffreestanding" "-Wall" "-Wextra" "-Werror"
+                                  "-Wreserved-identifier" "-std=c11" "-fPIC" "-c" wc "-o" wo) ""))
+              (st (chk (fx= (at c1 0) 0) "a64: compile C wrapper targeting aarch64-linux-gnu" (cat (at c1 1) (at c1 2)) st0))
+              (l1 (sys-exec (list lld "-shared" wo o-lin "-o" so) ""))
+              (st (chk (fx= (at l1 0) 0) "a64: ld.lld -shared liba64_hid.so" (cat (at l1 1) (at l1 2)) st))
+              (st (check-dynsym "a64: .dynsym exports a64_pub_wrap and ZERO hidden hv_fs_calc"
+                    so (list "a64_pub_wrap") (list "hv_fs_calc" "alien_lib_init") tools st))
+              (st-c (cat d "/a64_start.c"))
+              (st-o (cat d "/a64_start.o"))
+              (st-e (cat d "/a64_start.elf"))
+              (_w2 (write-file st-c
+                     (cat "#include \"" h-lin "\"\n"
+                          "void _start(void) {\n"
+                          "  int64_t ok = (alien_lib_init() == 0 && hv_fs_calc(10, 3) == 90) ? 0 : 1;\n"
+                          "  register long x0 __asm__(\"x0\") = ok;\n"
+                          "  register long x8 __asm__(\"x8\") = 94;\n"
+                          "  __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n"
+                          "  __builtin_unreachable();\n}\n")))
+              (c2 (sys-exec (list cl "--target=aarch64-linux-gnu" "-ffreestanding" "-O2" "-c" st-c "-o" st-o) ""))
+              (st (chk (fx= (at c2 0) 0) "a64: compile nostdlib _start driver" (cat (at c2 1) (at c2 2)) st))
+              (l2 (sys-exec (list lld "-static" st-o o-lin "-o" st-e) ""))
+              (st (chk (fx= (at l2 0) 0) "a64: ld.lld -static a64_start.elf" (cat (at l2 1) (at l2 2)) st)))
+         (if (null qemu)
+           (rec-skip "a64: live qemu-aarch64 call to hidden hv_fs_calc(10,3)==90" "qemu-aarch64" st)
+           (let ((qr (sys-exec (list qemu st-e) "")))
+             (chk (fx= (at qr 0) 0) "a64: live qemu-aarch64 call to hidden hv_fs_calc(10,3)==90"
+               (cat (at qr 1) (at qr 2)) st))))))))
+
+;; Suite 2: AArch64 Linux & Android ELF64 (`--lib --freestanding --hidden`, `--lib --hidden`, `--acr --lib --hidden`).
+(def- test-suite-a64 ((alien str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f-fs (cat d "/fs.aln"))
+         (f-host (cat d "/hosted.aln"))
+         (f-acr (cat d "/acr.aln"))
+         (o-lin (cat d "/a64_lin_fs.o"))
+         (h-lin (cat d "/a64_lin_fs.h"))
+         (o-and (cat d "/a64_and_fs.o"))
+         (o-and-h (cat d "/a64_and_host.o"))
+         (o-acr (cat d "/a64_lin_acr.o"))
+         (r1 (sys-exec (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "--hidden" "-O2"
+                             "--file" f-fs "--out-obj" o-lin "--emit-header" h-lin) ""))
+         (st (chk (fx= (at r1 0) 0) "a64-linux: build --lib --freestanding --hidden" (cat (at r1 1) (at r1 2)) st0))
+         (st (audit-elf-vis "a64-linux: ELF64 GLOBAL HIDDEN" o-lin t (list "hv_fs_calc") nil nil tools st))
+         (r2 (sys-exec (list alien "--target" "aarch64-linux-android" "--lib" "--freestanding" "--hidden" "-O2"
+                             "--file" f-fs "--out-obj" o-and) ""))
+         (st (chk (fx= (at r2 0) 0) "a64-android: build --lib --freestanding --hidden" (cat (at r2 1) (at r2 2)) st))
+         (st (audit-elf-vis "a64-android: ELF64 GLOBAL HIDDEN" o-and t (list "hv_fs_calc") nil nil tools st))
+         (r3 (sys-exec (list alien "--target" "aarch64-linux-android" "--lib" "--hidden" "-O2"
+                             "--file" f-host "--out-obj" o-and-h) ""))
+         (st (chk (fx= (at r3 0) 0) "a64-android: build hosted --lib --hidden" (cat (at r3 1) (at r3 2)) st))
+         (st (audit-elf-vis "a64-android hosted: ELF64 GLOBAL HIDDEN" o-and-h t
+               (list "hv_hosted_calc" "alien_lib_init") nil nil tools st))
+         (r4 (sys-exec (list alien "--target" "aarch64-linux" "--acr" "--lib" "--hidden" "-O2"
+                             "--file" f-acr "--out-obj" o-acr) "")))
+    (->> st
+      (chk (fx= (at r4 0) 0)
+        "a64-linux: build --acr --lib --hidden"
+        (cat (at r4 1) (at r4 2)))
+      (audit-elf-vis
+        "a64-linux ACR: ELF64 GLOBAL HIDDEN (preserved across target rewrite)"
+        o-acr
+        t
+        (list "hv_acr_calc" "alien_lib_init" "alien_lib_shutdown")
+        nil
+        nil
+        tools)
+      (test-a64-link-and-qemu d o-lin h-lin tools))))
+
+;; Suite 3: Typed Alien-S (`x86-64-none`, `aarch64-none`, `def`/`def-`, `--verify-ir`, `--trap-mode extern`, `--lean --alien-s`).
+(def- test-suite-alien-s ((alien str) (irv str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((fs (cat d "/smod.aln"))
+         (_w (write-file fs (alien-s-src)))
+         (ox (cat d "/s_x64.o"))
+         (hx (cat d "/s_x64.h"))
+         (oa (cat d "/s_a64.o"))
+         (oxe (cat d "/s_x64_ext.o"))
+         (lout (cat d "/smod.lean"))
+         (r1 (sys-exec (list alien "--target" "x86-64-none" "-O2" "--hidden" "--verify-ir" "--ir-verify-bin" irv
+                             "--file" fs "--out-obj" ox "--emit-header" hx) ""))
+         (st (chk (fx= (at r1 0) 0) "alien-s x86-64-none: --hidden --verify-ir --emit-header" (cat (at r1 1) (at r1 2)) st0))
+         (st (audit-elf-vis "alien-s x86-64-none: def=GLOBAL HIDDEN, def-=LOCAL DEFAULT"
+               ox t (list "s_pub_calc" "s_pub_byte") (list "s_priv_step") nil tools st))
+         (htxt (read-file hx))
+         (st (chk (and (s/contains htxt "#pragma GCC visibility push(hidden)")
+                       (s/contains htxt "#pragma GCC visibility pop")
+                       (not (s/contains htxt "#define ALIEN_VIS_HIDDEN"))
+                       (s/contains htxt "s_pub_calc")
+                       (not (s/contains htxt "s_priv_step")))
+               "alien-s x86-64-none: pragma-guarded header declares public defs and omits def- helper" htxt st))
+         (r2 (sys-exec (list alien "--target" "aarch64-none" "-O2" "--hidden" "--verify-ir" "--ir-verify-bin" irv
+                             "--file" fs "--out-obj" oa) ""))
+         (st (chk (fx= (at r2 0) 0) "alien-s aarch64-none: --hidden --verify-ir" (cat (at r2 1) (at r2 2)) st))
+         (st (audit-elf-vis "alien-s aarch64-none: def=GLOBAL HIDDEN, def-=LOCAL DEFAULT"
+               oa t (list "s_pub_calc" "s_pub_byte") (list "s_priv_step") nil tools st))
+         (r3 (sys-exec (list alien "--target" "x86-64-none" "-O2" "--hidden" "--trap-mode" "extern"
+                             "--file" fs "--out-obj" oxe) ""))
+         (st (chk (fx= (at r3 0) 0) "alien-s x86-64-none: --hidden --trap-mode extern" (cat (at r3 1) (at r3 2)) st))
+         (st (audit-elf-vis "alien-s x86-64-none extern trap: def=HIDDEN, def-=LOCAL, rt_prim_oob=UND DEFAULT"
+               oxe t (list "s_pub_calc" "s_pub_byte") (list "s_priv_step") (list "rt_prim_oob") tools st))
+         (rl (sys-exec (list alien "--lean" "--alien-s" "--file" fs "--out" lout) ""))
+         (ltxt (if (and (fx= (at rl 0) 0) (sh/file-p lout)) (read-file lout) (at rl 1)))
+         (st (chk (and (fx= (at rl 0) 0) (s/contains ltxt "def s_priv_step") (s/contains ltxt "def s_pub_calc"))
+               "alien-s --lean --alien-s: extracts module containing def- helper cleanly" (cat (at rl 1) (at rl 2)) st)))
+    st))
+
+;; Suite 4: Apple ARM64 Mach-O64 (`darwin`, `ios`, `aarch64-apple-none`, `-g` DWARF, Typed Alien-S `def`/`def-`/`extern`).
+(def- test-suite-macho ((alien str) (irv str) (d str) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f-fs (cat d "/fs.aln"))
+         (f-host (cat d "/hosted.aln"))
+         (f-s (cat d "/smod.aln"))
+         (o-dar (cat d "/m_dar_fs.o"))
+         (o-ios (cat d "/m_ios_fs.o"))
+         (o-ios-g (cat d "/m_ios_host_g.o"))
+         (o-an (cat d "/m_apple_none.o"))
+         (o-ane (cat d "/m_apple_none_ext.o"))
+         (r1 (sys-exec (list alien "--target" "aarch64-apple-darwin" "--lib" "--freestanding" "--hidden" "-O2"
+                             "--file" f-fs "--out-obj" o-dar) ""))
+         (st (chk (fx= (at r1 0) 0) "macho darwin: --lib --freestanding --hidden" (cat (at r1 1) (at r1 2)) st0))
+         (st (audit-macho-vis "macho darwin: n_type=0x1f (N_PEXT) + 0x0e locals + LC_DYSYMTAB"
+               o-dar t (list "_hv_fs_calc") nil 1 st))
+         (r2 (sys-exec (list alien "--target" "aarch64-apple-ios" "--lib" "--freestanding" "--hidden" "-O2"
+                             "--file" f-fs "--out-obj" o-ios) ""))
+         (st (chk (fx= (at r2 0) 0) "macho ios: --lib --freestanding --hidden" (cat (at r2 1) (at r2 2)) st))
+         (st (audit-macho-vis "macho ios: n_type=0x1f (N_PEXT) + 0x0e locals + LC_DYSYMTAB"
+               o-ios t (list "_hv_fs_calc") nil 1 st))
+         (r3 (sys-exec (list alien "--target" "aarch64-apple-ios" "--lib" "--hidden" "-O1" "-g"
+                             "--file" f-host "--out-obj" o-ios-g) ""))
+         (st (chk (fx= (at r3 0) 0) "macho ios -g: hosted --lib --hidden -g DWARF" (cat (at r3 1) (at r3 2)) st))
+         (st (audit-macho-vis "macho ios -g: DWARF preserves 0x1f (N_PEXT), 0x0e locals, 0x01 undefs"
+               o-ios-g t (list "_hv_hosted_calc" "_alien_lib_init") nil 1 st))
+         (r4 (sys-exec (list alien "--target" "aarch64-apple-none" "-O2" "--hidden" "--verify-ir" "--ir-verify-bin" irv
+                             "--file" f-s "--out-obj" o-an) ""))
+         (st (chk (fx= (at r4 0) 0) "macho aarch64-apple-none: --hidden --verify-ir (def + def-)"
+               (cat (at r4 1) (at r4 2)) st))
+         (st (audit-macho-vis "macho aarch64-apple-none: def=0x1f (N_PEXT), def-=0x0e local"
+               o-an t (list "_s_pub_calc" "_s_pub_byte") nil 1 st))
+         (r5 (sys-exec (list alien "--target" "aarch64-apple-none" "-O2" "--hidden" "--trap-mode" "extern"
+                             "--file" f-s "--out-obj" o-ane) ""))
+         (st (chk (fx= (at r5 0) 0) "macho aarch64-apple-none: --hidden --trap-mode extern"
+               (cat (at r5 1) (at r5 2)) st))
+         (st (audit-macho-vis "macho aarch64-apple-none extern: def=0x1f, def-=0x0e, _rt_prim_oob=0x01"
+               o-ane t (list "_s_pub_calc" "_s_pub_byte") (list "_rt_prim_oob") 1 st)))
+    st))
+
+;; Verify `(export-c "ALIEN_VIS_HIDDEN" ...)` and host `#define ALIEN_VIS_HIDDEN 42` preservation across clang/clang++/gcc.
+(def- test-header-collision-free ((alien str) (d str) (h-fs str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f-col (cat d "/col.aln"))
+         (o-col (cat d "/col.o"))
+         (h-col (cat d "/col.h"))
+         (_w0 (write-file f-col (collision-lib-src)))
+         (rb (sys-exec (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "--hidden" "-O2"
+                             "--file" f-col "--out-obj" o-col "--emit-header" h-col) ""))
+         (st (chk (fx= (at rb 0) 0) "header collision: build (export-c \"ALIEN_VIS_HIDDEN\" ...) --hidden --emit-header"
+               (cat (at rb 1) (at rb 2)) st0))
+         (ht (read-file h-col))
+         (st (chk (and (s/contains ht "#pragma GCC visibility push(hidden)")
+                       (s/contains ht "#pragma GCC visibility pop")
+                       (not (s/contains ht "#define ALIEN_VIS_HIDDEN"))
+                       (not (s/contains ht "#undef ALIEN_VIS_HIDDEN"))
+                       (s/contains ht "int64_t ALIEN_VIS_HIDDEN("))
+               "header collision: emits pragma push/pop with zero ALIEN_VIS_HIDDEN macro" ht st))
+         (cc (cat d "/col_use.c"))
+         (hm (cat d "/host_macro.c"))
+         (_w1 (write-file cc (cat "#include \"" h-col "\"\n"
+                                  "int64_t call_col(int64_t a, int64_t b) { return ALIEN_VIS_HIDDEN(a, b); }\n")))
+         (_w2 (write-file hm (cat "#define ALIEN_VIS_HIDDEN 42\n#include \"" h-fs "\"\n"
+                                  "int64_t use_host_macro(int64_t b) { return hv_fs_calc(ALIEN_VIS_HIDDEN, b); }\n")))
+         (cl (get tools "clang")) (clpp (get tools "clang++")) (gc (get tools "gcc"))
+         (st (if (null cl)
+               (rec-skip "header collision: clang C11 -Wreserved-identifier" "clang" st)
+               (let* ((r1 (sys-exec (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-fPIC" "-c"
+                                          cc "-o" (cat d "/col_c11.o")) ""))
+                      (st1 (chk (fx= (at r1 0) 0) "header collision: clang C11 -Wreserved-identifier on export-c ALIEN_VIS_HIDDEN"
+                             (cat (at r1 1) (at r1 2)) st))
+                      (r2 (sys-exec (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-fPIC" "-c"
+                                          hm "-o" (cat d "/hm_c11.o")) "")))
+                 (chk (fx= (at r2 0) 0) "header collision: host #define ALIEN_VIS_HIDDEN 42 preserved across include"
+                   (cat (at r2 1) (at r2 2)) st1))))
+         (st (if (null clpp)
+               (rec-skip "header collision: clang++ C++20 -Wreserved-identifier" "clang++" st)
+               (let ((r3 (sys-exec (list clpp "-std=c++20" "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier"
+                                         "-fPIC" "-x" "c++" "-c" cc "-o" (cat d "/col_cpp20.o")) "")))
+                 (chk (fx= (at r3 0) 0) "header collision: clang++ C++20 -Wreserved-identifier on export-c ALIEN_VIS_HIDDEN"
+                   (cat (at r3 1) (at r3 2)) st))))
+         (st (if (null gc)
+               (rec-skip "header collision: gcc C11 -Wall -Wextra -Werror" "gcc" st)
+               (let ((r4 (sys-exec (list gc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-c"
+                                         cc "-o" (cat d "/col_gcc.o")) "")))
+                 (chk (fx= (at r4 0) 0) "header collision: gcc C11 -Wall -Wextra -Werror on export-c ALIEN_VIS_HIDDEN"
+                   (cat (at r4 1) (at r4 2)) st)))))
+    st))
+
+;; Suite 5: `--hidden --emit-header` strict C11 + C++20 compilation, collision checks, and live C++20 `.so` execution.
+(def- test-suite-headers ((alien str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((h-host (cat d "/hosted_o2.h"))
+         (h-fs (cat d "/fs_o2.h"))
+         (h-s (cat d "/s_x64.h"))
+         (o-fs (cat d "/fs_o2.o"))
+         (o-s (cat d "/s_x64.o"))
+         (st (test-header-collision-free alien d h-fs tools st0))
+         (cl (get tools "clang")) (clpp (get tools "clang++"))
+         (c11 (cat d "/chk_c11.c"))
+         (cpp (cat d "/chk_cpp20.cpp"))
+         (so (cat d "/libcpp20_hid.so"))
+         (drv (cat d "/cpp20_drv.c"))
+         (bin (cat d "/cpp20_drv"))
+         (_w1 (write-file c11
+                (cat "#include \"" h-host "\"\n#include \"" h-fs "\"\n#include \"" h-s "\"\n"
+                     "int64_t c11_check(int64_t a, int64_t b) {\n"
+                     "  return hv_fs_calc(a, b) + s_pub_calc(a, b);\n}\n")))
+         (st (if (null cl)
+               (rec-skip "header C11 compilation" "clang" st)
+               (let* ((r1 (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11"
+                                          "-fvisibility=hidden" "-fPIC" "-c" c11 "-o" (cat d "/chk_c11_hid.o")) ""))
+                      (st1 (chk (fx= (at r1 0) 0) "header C11 -fvisibility=hidden -Wall -Wextra -Werror -Wreserved-identifier"
+                             (cat (at r1 1) (at r1 2)) st))
+                      (r2 (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11"
+                                          "-fPIC" "-c" c11 "-o" (cat d "/chk_c11_def.o")) "")))
+                 (chk (fx= (at r2 0) 0) "header C11 default visibility -Wall -Wextra -Werror -Wreserved-identifier"
+                   (cat (at r2 1) (at r2 2)) st1))))
+         (_w2 (write-file cpp
+                (cat "#include \"" h-host "\"\n#include \"" h-fs "\"\n#include \"" h-s "\"\n"
+                     "extern \"C\" __attribute__((visibility(\"default\"))) int64_t cpp20_wrap(int64_t a, int64_t b) {\n"
+                     "  if (fs_o2_alien_lib_init() != 0) return -1;\n"
+                     "  int64_t r = hv_fs_calc(a, b) + s_pub_calc(a, b);\n"
+                     "  if (fs_o2_alien_lib_thread_detach() != 0) return -2;\n"
+                     "  if (fs_o2_alien_lib_shutdown() != 0) return -3;\n"
+                     "  return r;\n}\n")))
+         (st (if (null clpp)
+               (rec-skip "header C++20 compilation + -shared link" "clang++" st)
+               (let* ((r3 (sys-exec (list clpp "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20"
+                                          "-fvisibility=hidden" "-fPIC" "-c" cpp "-o" (cat d "/chk_cpp_hid.o")) ""))
+                      (st1 (chk (fx= (at r3 0) 0) "header C++20 -fvisibility=hidden -Wall -Wextra -Werror -Wreserved-identifier"
+                             (cat (at r3 1) (at r3 2)) st))
+                      (r4 (sys-exec (list clpp "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20"
+                                          "-fPIC" "-shared" cpp o-fs o-s "-o" so) ""))
+                      (st2 (chk (fx= (at r4 0) 0) "header C++20 -shared link against --hidden .o files"
+                             (cat (at r4 1) (at r4 2)) st1))
+                      (st3 (check-dynsym "header C++20 .so: exports cpp20_wrap and ZERO hidden Alien symbols"
+                             so (list "cpp20_wrap") (list "hv_fs_calc" "s_pub_calc" "s_pub_byte") tools st2)))
+                 (if (null cl)
+                   (rec-skip "header C++20 live driver build" "clang" st3)
+                   (let* ((_w3 (write-file drv
+                                 (cat "#include <dlfcn.h>\n#include <stdint.h>\n"
+                                      "int main(void) {\n"
+                                      "  void *h = dlopen(\"" so "\", RTLD_NOW);\n"
+                                      "  if (!h) return 2;\n"
+                                      "  int64_t (*fn)(int64_t, int64_t) = (int64_t (*)(int64_t, int64_t))dlsym(h, \"cpp20_wrap\");\n"
+                                      "  if (!fn) return 3;\n"
+                                      "  int64_t v = fn(10, 3);\n"
+                                      "  dlclose(h);\n"
+                                      "  return (v == 133) ? 0 : 4;\n}\n")))
+                          (r5 (sys-exec (list cl "-Wall" "-Wextra" "-Werror" "-std=c11" drv "-o" bin "-ldl") ""))
+                          (st4 (chk (fx= (at r5 0) 0) "header C++20 live driver build" (cat (at r5 1) (at r5 2)) st3))
+                          (r6 (sys-exec (list bin) "")))
+                     (chk (fx= (at r6 0) 0) "header C++20 live .so call (90 + 43 == 133)"
+                       (cat (at r6 1) (at r6 2)) st4)))))))
+    st))
+
+;; Suite 6: Negative fail-closed rejections (incl. direct ACR compiler CLI) + default STV_DEFAULT / 0x0f preservation.
+(def- test-suite-neg-and-default ((alien str) (comp str) (d str) (tools map) (st0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f-fs (cat d "/fs.aln"))
+         (f-s (cat d "/smod.aln"))
+         (f-acr (cat d "/acr.aln"))
+         (n1 (sys-exec (list alien "--file" f-fs "--out-elf" (cat d "/bad.elf") "--hidden") ""))
+         (st (chk (and (not (fx= (at n1 0) 0)) (s/contains (cat (at n1 1) (at n1 2)) "--out-obj"))
+               "neg: --hidden without --out-obj rejected" (cat (at n1 1) (at n1 2)) st0))
+         (n2 (sys-exec (list alien "--target" "wasm32" "--lib" "--hidden" "--file" f-fs "--out-obj" (cat d "/bad.wasm")) ""))
+         (st (chk (not (fx= (at n2 0) 0)) "neg: --hidden on wasm32 rejected" (cat (at n2 1) (at n2 2)) st))
+         (n3 (sys-exec (list alien "--target" "x86-64-windows" "--lib" "--hidden" "--file" f-fs "--out-obj" (cat d "/bad.obj")) ""))
+         (st (chk (not (fx= (at n3 0) 0)) "neg: --hidden on x86-64-windows COFF rejected" (cat (at n3 1) (at n3 2)) st))
+         (n4 (sys-exec (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "--hidden" "--out-obj" (cat d "/bad_rt.o")) ""))
+         (st (chk (not (fx= (at n4 0) 0)) "neg: --hidden with --emit-lib-rt rejected" (cat (at n4 1) (at n4 2)) st))
+         (n5 (sys-exec (list alien "--target" "x86-64-none" "--hidden" "--file" f-s "--out-bin" (cat d "/bad.bin")) ""))
+         (st (chk (and (not (fx= (at n5 0) 0)) (s/contains (cat (at n5 1) (at n5 2)) "--out-obj"))
+               "neg: freestanding --hidden without --out-obj rejected" (cat (at n5 1) (at n5 2)) st))
+         ;; Direct ACR object CLI entry points must reject --hidden --emit-lib-rt fail-closed
+         (n6 (sys-exec (list comp "--call" "xa-acr-compile-x64-obj-cli" "--" "--target" "x86-64-linux"
+                             "--lib" "--emit-lib-rt" "--hidden" "--file" f-acr "--out-obj" (cat d "/bad_acr_x64.o")) ""))
+         (st (chk (and (not (fx= (at n6 0) 0)) (s/contains (cat (at n6 1) (at n6 2)) "--emit-lib-rt"))
+               "neg: direct xa-acr-compile-x64-obj-cli rejects --hidden --emit-lib-rt" (cat (at n6 1) (at n6 2)) st))
+         (n7 (sys-exec (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-linux"
+                             "--lib" "--emit-lib-rt" "--hidden" "--file" f-acr "--out-obj" (cat d "/bad_acr_a64.o")) ""))
+         (st (chk (and (not (fx= (at n7 0) 0)) (s/contains (cat (at n7 1) (at n7 2)) "--emit-lib-rt"))
+               "neg: direct xa-acr-compile-a64-obj-cli rejects --hidden --emit-lib-rt" (cat (at n7 1) (at n7 2)) st))
+         ;; Default (without --hidden) must still emit STV_DEFAULT (ELF) and 0x0f (Mach-O) and pragma-free headers
+         (od-e (cat d "/def_elf.o"))
+         (hd-e (cat d "/def_elf.h"))
+         (od-m (cat d "/def_macho.o"))
+         (r1 (sys-exec (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2"
+                             "--file" f-fs "--out-obj" od-e "--emit-header" hd-e) ""))
+         (st (chk (fx= (at r1 0) 0) "default: x86-64-linux without --hidden builds" (cat (at r1 1) (at r1 2)) st))
+         (st (audit-elf-vis "default: ELF64 without --hidden stays STV_DEFAULT" od-e nil (list "hv_fs_calc") nil nil tools st))
+         (st (chk (not (s/contains (read-file hd-e) "visibility push(hidden)"))
+               "default: header without --hidden omits visibility push(hidden) pragma" (read-file hd-e) st))
+         (r2 (sys-exec (list alien "--target" "aarch64-apple-ios" "--lib" "--freestanding" "-O2"
+                             "--file" f-fs "--out-obj" od-m) ""))
+         (st (chk (fx= (at r2 0) 0) "default: aarch64-apple-ios without --hidden builds" (cat (at r2 1) (at r2 2)) st))
+         (st (audit-macho-vis "default: Mach-O64 without --hidden stays 0x0f (no N_PEXT)"
+               od-m nil (list "_hv_fs_calc") nil 1 st)))
+    st))
+
+;; Standalone CLI entrypoint running all 6 hidden-visibility suites in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "./build/alien"))
+         (comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" "./build/alien-compiler"))
+         (irv (if (sh/file-p "build/alien-ir-verify") "build/alien-ir-verify" "./build/alien-ir-verify"))
+         (tools (preflight-tools)))
+    (print "=== P1 Hidden Symbol Visibility (--hidden) Multi-Target Suite ===")
+    (sh/with-temp-dir "alien-hidden-vis-"
+      (lambda (d)
+        (let* ((s1 (test-suite-x64 alien d tools (cons 0 0)))
+               (s2 (test-suite-a64 alien d tools s1))
+               (s3 (test-suite-alien-s alien irv d tools s2))
+               (s4 (test-suite-macho alien irv d s3))
+               (s5 (test-suite-headers alien d tools s4))
+               (s6 (test-suite-neg-and-default alien comp d tools s5))
+               (nf (st-fail s6))
+               (ns (st-skip s6)))
+          (print (cat "=== hidden_visibility_test: "
+                   (cond
+                     ((and (fx= nf 0) (fx= ns 0)) "ALL PASSED (0 failures, 0 skips)")
+                     ((fx= nf 0) (cat "PASSED-WITH-SKIPS (0 failures, " (str ns) " skips)"))
+                     (t (cat (str nf) " FAILURES, " (str ns) " skips")))
+                   " ==="))
+          (if (fx= nf 0) 0 1))))))

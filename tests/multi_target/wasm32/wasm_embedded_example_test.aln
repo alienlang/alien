@@ -1,0 +1,502 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32/wasm_embedded_example_test.aln -- Verifies the 4-module OSS embedded reference kit
+;;; (dsp_signal, interlock_fsm, crc8_frame, power_budget) built with
+;;; `--target wasm32-unknown-unknown --lib -O2 --wasm-embedded --verify-ir`:
+;;; checks raw/gz9 size ceilings, 0 imports, stripped name section, no EH tag section, <= 8 pages with
+;;; zero nursery growth on `alien_lib_init()`, exact C-ABI outputs for every export, overflow-free
+;;; boundary behavior, and overflow-trap + `alien_last_error()` + clean recovery live in Node/V8.
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Check optional `gzip -9 -n -c` ceiling fail-closed: `[SKIP]` only if `gzip` is absent; FAIL if `gzip` errors or exceeds `max-gz`.
+(def- check-gz-ceiling ((tag str) (wasm str) (max-gz i64)) -> i64 (!io !fs-ro !exec)
+  (let ((gz-bin (sh/which "gzip")))
+    (if (null gz-bin)
+      (progn (print (cat "[SKIP] " tag " gz9 check: gzip not found")) 0)
+      (let ((gz-r (sh/exec-cmd (list gz-bin "-9" "-n" "-c" wasm) "")))
+        (if (not (fx= (at gz-r 0) 0))
+          (progn (print-err (cat "[FAIL] " tag " gzip failed (rc=" (str (at gz-r 0)) "):\n" (at gz-r 2))) 1)
+          (let ((gz-b (len (at gz-r 1))))
+            (if (fx> gz-b max-gz)
+              (progn (print-err (cat "[FAIL] " tag " gz9=" (str gz-b) " B exceeds " (str max-gz) " B ceiling")) 1)
+              (progn (print (cat "[PASS] " tag " gz9=" (str gz-b) " B (<= " (str max-gz) ")")) 0))))))))
+
+;; Compile one embedded module with `--wasm-embedded --wasm-max-pages 1 --verify-ir` and enforce raw + gzip-9 size ceilings.
+(def- check-wasm-one ((name str) (src str) (wasm str) (max-raw i64) (max-gz i64)) -> i64 (!io !fs-ro !exec)
+  (let ((cr (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                               "--wasm-embedded" "--wasm-max-pages" "1" "--verify-ir" "--file" src "--out-obj" wasm) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (print-err (cat "[FAIL] wasm-embedded compile " name ":\n" (at cr 1) (at cr 2))) 1)
+      (let* ((raw (read-file wasm)) (rlen (len raw)))
+        (cond
+          ((not (and (fx> rlen 16) (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
+                     (fx= (byte raw 2) 115) (fx= (byte raw 3) 109)))
+           (print-err (cat "[FAIL] " name ".wasm missing WASM magic")) 1)
+          ((fx> rlen max-raw)
+           (print-err (cat "[FAIL] " name ".wasm raw=" (str rlen) " B exceeds " (str max-raw) " B ceiling")) 1)
+          (t
+           (print (cat "[PASS] wasm-embedded " name " (--verify-ir): raw=" (str rlen) " B (<= " (str max-raw) ")"))
+           (check-gz-ceiling (cat "wasm-embedded " name) wasm max-gz)))))))
+
+;; Audit Wasm binary hygiene (0 imports, stripped names, no EH tag, <=8 pages, zero nursery growth) and live C-ABI behavior across all 4 modules in Node/V8.
+(def- check-runtime-all ((work str) (js str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] wasm-embedded runtime check: node not found") 0)
+      (progn
+        (write-file js
+          (cat "import fs from 'fs';\n"
+               "const dir = process.argv[2];\n"
+               "function loadAudit(name) {\n"
+               "  const bytes = fs.readFileSync(`${dir}/${name}.wasm`);\n"
+               "  const mod = new WebAssembly.Module(bytes);\n"
+               "  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error(`${name}: unexpected imports`);\n"
+               "  if (WebAssembly.Module.customSections(mod, 'name').length !== 0) throw new Error(`${name}: unstripped name`);\n"
+               "  let off = 8, memCount = 0, memMin = -1, memMax = -1;\n"
+               "  const uleb = () => { let v = 0, sh = 0; while (true) { const b = bytes[off++]; v |= (b & 0x7f) << sh; if ((b & 0x80) === 0) return v; sh += 7; } };\n"
+               "  while (off < bytes.length) {\n"
+               "    const id = bytes[off++];\n"
+               "    const sz = uleb();\n"
+               "    const end = off + sz;\n"
+               "    if (id === 5) {\n"
+               "      memCount = uleb();\n"
+               "      if (memCount > 0) { const fl = bytes[off++]; memMin = uleb(); if (fl & 1) memMax = uleb(); }\n"
+               "    } else if (id === 13) {\n"
+               "      throw new Error(`${name}: unexpected EH tag section`);\n"
+               "    }\n"
+               "    off = end;\n"
+               "  }\n"
+               "  if (memCount !== 1 || memMin !== 1 || memMax !== 1) {\n"
+               "    throw new Error(`${name}: expected fixed 1-page memory (min=1,max=1), got count=${memCount} min=${memMin} max=${memMax}`);\n"
+               "  }\n"
+               "  const inst = new WebAssembly.Instance(mod, {});\n"
+               "  const e = inst.exports;\n"
+               "  const pages = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
+               "  if (pages !== 1) throw new Error(`${name}: expected 1 page (64 KiB), got ${pages}`);\n"
+               "  const rc = e.alien_lib_init();\n"
+               "  if (rc !== 0) throw new Error(`${name}: init failed rc=${rc}`);\n"
+               "  const pagesAfter = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
+               "  if (pagesAfter !== pages) throw new Error(`${name}: unexpected nursery growth ${pages}->${pagesAfter}`);\n"
+               "  let grew = false; try { e.memory.grow(1); grew = true; } catch (_) {}\n"
+               "  if (grew) throw new Error(`${name}: memory.grow(1) succeeded on fixed 1-page build`);\n"
+               "  return { e, pages, bytes: bytes.length };\n"
+               "}\n"
+               "// 1. dsp_signal (+ overflow trap & alien_last_error recovery)\n"
+               "const dsp = loadAudit('dsp_signal');\n"
+               "let wantFld = 1n;\n"
+               "for (let i = 0n; i < 10000n; ++i) wantFld = (wantFld * 31n + ((i * 37n + 13n) & 1023n)) & 1073741823n;\n"
+               "if (dsp.e.dsp_ema_step(100n, 200n) !== 112n || dsp.e.dsp_clamp(-5n, 0n, 1023n) !== 0n ||\n"
+               "    dsp.e.dsp_clamp(42n, 0n, 1023n) !== 42n || dsp.e.dsp_clamp(1500n, 0n, 1023n) !== 1023n ||\n"
+               "    dsp.e.dsp_ring_fold(1n, 10000n) !== wantFld) throw new Error('dsp_signal mismatch');\n"
+               "let ovfTrap = false;\n"
+               "try { dsp.e.dsp_ema_step(1n << 61n, 0n); } catch (_) { ovfTrap = true; }\n"
+               "const readErr = (m) => { const p = m.e.alien_last_error(), b = new Uint8Array(m.e.memory.buffer); let s = ''; if (p) { for (let q = p; b[q]; ++q) s += String.fromCharCode(b[q]); } return s; };\n"
+               "const emsg = readErr(dsp);\n"
+               "if (!ovfTrap || !emsg.includes('61-bit i64 range') || dsp.e.dsp_ema_step(100n, 200n) !== 112n) {\n"
+               "  throw new Error(`dsp_signal ovf recovery fail: ${ovfTrap} ${emsg}`);\n"
+               "}\n"
+               "let rfTrap = false; try { dsp.e.dsp_ring_fold(1n << 61n, 10n); } catch (_) { rfTrap = true; }\n"
+               "if (!rfTrap || !readErr(dsp).includes('61-bit i64 range') || dsp.e.dsp_ring_fold(1n, 10000n) !== wantFld || dsp.e.alien_last_error() !== 0) {\n"
+               "  throw new Error('dsp_ring_fold ovf recovery fail');\n"
+               "}\n"
+               "// 2. interlock_fsm (all action codes 0..8 + out-of-range fail-safe)\n"
+               "const il = loadAudit('interlock_fsm');\n"
+               "if (il.e.interlock_sweep_two() !== 0n) throw new Error('interlock_sweep_two failed');\n"
+               "let st = il.e.interlock_pack(0n, 0n, 0n, 0n, 0n);\n"
+               "st = il.e.interlock_step(st, 0n);\n"
+               "st = il.e.interlock_step(st, 5n);\n"
+               "st = il.e.interlock_step(st, 2n);\n"
+               "if (st !== 3n || il.e.interlock_is_safe(st) !== 1n) throw new Error('interlock active mismatch');\n"
+               "if (il.e.interlock_step(st, 4n) !== 1n || il.e.interlock_step(1n, 3n) !== 3n ||\n"
+               "    il.e.interlock_step(3n, 1n) !== 0n || il.e.interlock_step(3n, 6n) !== 5n ||\n"
+               "    il.e.interlock_step(3n, 9n) !== 1n || il.e.interlock_step(3n, -1n) !== 1n) throw new Error('interlock br_table mismatch');\n"
+               "st = il.e.interlock_step(st, 7n);\n"
+               "if ((st & 3n) !== 0n || ((st >> 3n) & 1n) !== 1n || il.e.interlock_step(st, 8n) !== 0n) throw new Error('interlock fault mismatch');\n"
+               "// 3. crc8_frame (+ 61-bit max, duplicate bit rejection, negative fail-closed & ovf recovery)\n"
+               "const fr = loadAudit('crc8_frame');\n"
+               "const hdr = fr.e.frame_pack_hdr(5n, 123n, 64n);\n"
+               "if (fr.e.frame_verify_hdr(hdr) !== 1n) throw new Error('frame_verify_hdr valid failed');\n"
+               "for (let b = 0n; b < 32n; ++b) {\n"
+               "  if (fr.e.frame_verify_hdr(hdr ^ (1n << b)) !== 0n) throw new Error(`crc8 missed flip bit ${b}`);\n"
+               "}\n"
+               "let fvTrap = false; try { fr.e.frame_verify_hdr(1n << 61n); } catch (_) { fvTrap = true; }\n"
+               "if (!fvTrap || !readErr(fr).includes('61-bit i64 range') || fr.e.frame_verify_hdr(hdr) !== 1n || fr.e.alien_last_error() !== 0) throw new Error('frame_verify_hdr ovf fail');\n"
+               "const fxmax = (1n << 60n) - 1n;\n"
+               "if (fr.e.replay_window_accept(100n, 5n, 101n) !== 1n ||\n"
+               "    fr.e.replay_window_accept(100n, 5n, 100n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(100n, 5n, 99n) !== 1n ||\n"
+               "    fr.e.replay_window_accept(100n, 5n, 68n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 0n, fxmax - 5n) !== 1n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 1n << 5n, fxmax - 5n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 1n, fxmax) !== 0n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 0n, fxmax - 32n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(-1n, 0n, 0n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(10n, 0n, -1n) !== 0n) throw new Error('replay_window mismatch');\n"
+               "// 4. power_budget (+ overflow-free 61-bit max power_budget_admit & ewma ovf recovery)\n"
+               "const pw = loadAudit('power_budget');\n"
+               "if (pw.e.power_ewma_step(1000n, 1800n) !== 1100n ||\n"
+               "    pw.e.power_duty_limit(50n, 800n) !== 1000n ||\n"
+               "    pw.e.power_duty_limit(85n, 500n) !== 0n ||\n"
+               "    pw.e.power_duty_limit(60n, 2000n) !== 500n ||\n"
+               "    pw.e.power_budget_admit(700n, 300n, 1000n) !== 1n ||\n"
+               "    pw.e.power_budget_admit(700n, 301n, 1000n) !== 0n ||\n"
+               "    pw.e.power_budget_admit(1n << 59n, 1n << 59n, fxmax) !== 0n ||\n"
+               "    pw.e.power_budget_admit(1n << 59n, (1n << 59n) - 1n, fxmax) !== 1n) throw new Error('power_budget mismatch');\n"
+               "let ewTrap = false; try { pw.e.power_ewma_step(1n << 61n, 0n); } catch (_) { ewTrap = true; }\n"
+               "if (!ewTrap || !readErr(pw).includes('61-bit i64 range') || pw.e.power_ewma_step(1000n, 1800n) !== 1100n || pw.e.alien_last_error() !== 0) throw new Error('power_ewma ovf fail');\n"
+               "// 5. Negative check: a 2-page (--wasm-max-pages 2) module must be rejected by loadAudit.\n"
+               "let twoPageErr = '';\n"
+               "try { loadAudit('power_budget_2p'); } catch (err) { twoPageErr = String(err); }\n"
+               "if (!twoPageErr.includes('expected fixed 1-page memory')) throw new Error(`2-page negative check failed: ${twoPageErr}`);\n"
+               "console.log(`ALL_4_MODULES_PASS pages=${dsp.pages} imports=0 stripped=1 eh_tag=0 ovf=ok neg2p=ok dsp=${dsp.bytes}B il=${il.bytes}B crc8=${fr.bytes}B power=${pw.bytes}B`);\n"))
+        (let* ((cr2 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                       "--wasm-embedded" "--wasm-max-pages" "2" "--verify-ir"
+                                       "--file" "examples/wasm_embedded/power_budget.aln"
+                                       "--out-obj" (cat work "/power_budget_2p.wasm")) ""))
+               (vr (if (fx= (at cr2 0) 0) (sh/exec-cmd (list node js work) "") cr2))
+               (out (s/trim (at vr 1))))
+          (if (and (fx= (at cr2 0) 0) (fx= (at vr 0) 0) (s/contains out "ALL_4_MODULES_PASS")
+                   (s/contains out "imports=0") (s/contains out "stripped=1")
+                   (s/contains out "eh_tag=0") (s/contains out "ovf=ok") (s/contains out "neg2p=ok"))
+            (progn (print (cat "[PASS] 4-module wasm-embedded live audit: " out)) 0)
+            (progn (print-err (cat "[FAIL] 4-module wasm-embedded live audit:\n" (at vr 1) (at vr 2))) 1)))))))
+
+;; Verify that `interlock_sweep_two` detects injected safety violations on both step 1 and step 2 with an exact count.
+;; Mutating `act=1` from `(0, 0, ...)` to `(0, 1, ...)` makes indicator=0 with sensor=1 across all 18 safe states:
+;; 18*9=162 violations when a1=1 (tests `s1` safety check) plus 18*8*1=144 when a1!=1,a2=1 (tests `s2` safety check) = 306.
+(def- check-sweep-fault ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] interlock_sweep_two fault-injection check: node not found") 0)
+      (let* ((orig (read-file "examples/wasm_embedded/interlock_fsm.aln"))
+             (needle "((fx= act 1) (interlock-pack 0 0 therm flt tok))")
+             (faulty (s/replace-all orig needle "((fx= act 1) (interlock-pack 0 1 therm flt tok))"))
+             (fsrc (cat work "/interlock_fsm_fault.aln"))
+             (fwasm (cat work "/interlock_fsm_fault.wasm"))
+             (fjs (cat work "/verify_fault.mjs")))
+        (if (equal orig faulty)
+          (progn (print-err "[FAIL] interlock fault-injection needle missing in interlock_fsm.aln") 1)
+          (progn
+            (write-file fsrc faulty)
+            (let ((cr (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                         "--wasm-embedded" "--wasm-max-pages" "1" "--verify-ir"
+                                         "--file" fsrc "--out-obj" fwasm) "")))
+              (if (not (fx= (at cr 0) 0))
+                (progn (print-err (cat "[FAIL] interlock fault-injection compile:\n" (at cr 1) (at cr 2))) 1)
+                (progn
+                  (write-file fjs
+                    (cat "import fs from 'fs';\n"
+                         "const b = fs.readFileSync(process.argv[2]);\n"
+                         "const e = new WebAssembly.Instance(new WebAssembly.Module(b), {}).exports;\n"
+                         "if (e.alien_lib_init() !== 0) throw new Error('init fail');\n"
+                         "const got = e.interlock_sweep_two();\n"
+                         "if (got !== 306n) throw new Error(`expected 306 violations, got ${got}`);\n"
+                         "console.log(`FAULT_COUNT=${got}`);\n"))
+                  (let ((vr (sh/exec-cmd (list node fjs fwasm) "")))
+                    (if (and (fx= (at vr 0) 0) (equal (s/trim (at vr 1)) "FAULT_COUNT=306"))
+                      (progn (print "[PASS] interlock_sweep_two fault-injection check: detected exact 306/306 violations") 0)
+                      (progn (print-err (cat "[FAIL] interlock_sweep_two fault-injection check:\n" (at vr 1) (at vr 2))) 1))))))))))))
+
+;; Verify `bench/embedded/gen_charts.aln` fails closed on a missing `alien_emb1p_ms` median in both render and --check modes without partial SVG writes.
+(def- check-gen-charts-failclosed ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((tmp (cat work "/gc_failclosed"))
+         (bd (cat tmp "/bench/embedded"))
+         (sd (cat tmp "/docs/assets/bench/embedded"))
+         (dec (j/decode (read-file "bench/embedded/results.json")))
+         (doc (if (car dec) (cdr dec) (error "invalid bench/embedded/results.json")))
+         (nb (j/jget-vec doc "native_benchmarks" (vec)))
+         (nb0 (put (at nb 0) "alien_ms" 999.5))
+         (nb-mut (vec nb0 (at nb 1) (at nb 2) (at nb 3)))
+         (w (j/jget-map doc "wasm32" (map)))
+         (wb (j/jget-vec w "benchmarks" (vec)))
+         (wb0 (del (at wb 0) "alien_emb1p_ms"))
+         (wb-mut (vec wb0 (at wb 1) (at wb 2) (at wb 3)))
+         (w-mut (put w "benchmarks" wb-mut))
+         (doc-mut (put (put doc "native_benchmarks" nb-mut) "wasm32" w-mut))
+         (mut-json (j/encode doc-mut))
+         (orig-nl (read-file "docs/assets/bench/embedded/embedded-native-light.svg"))
+         (orig-nd (read-file "docs/assets/bench/embedded/embedded-native-dark.svg"))
+         (orig-wl (read-file "docs/assets/bench/embedded/embedded-wasm-light.svg"))
+         (orig-wd (read-file "docs/assets/bench/embedded/embedded-wasm-dark.svg")))
+    (sh/exec-cmd (list "mkdir" "-p" bd sd) "")
+    (write-file (cat bd "/results.json") mut-json)
+    (write-file (cat sd "/embedded-native-light.svg") orig-nl)
+    (write-file (cat sd "/embedded-native-dark.svg") orig-nd)
+    (write-file (cat sd "/embedded-wasm-light.svg") orig-wl)
+    (write-file (cat sd "/embedded-wasm-dark.svg") orig-wd)
+    (let* ((r-chk (sh/exec-cmd (list "./build/alien-run" "bench/embedded/gen_charts.aln" "--root" tmp "--check") ""))
+           (r-gen (sh/exec-cmd (list "./build/alien-run" "bench/embedded/gen_charts.aln" "--root" tmp) ""))
+           (msg-chk (cat (at r-chk 1) (at r-chk 2)))
+           (msg-gen (cat (at r-gen 1) (at r-gen 2)))
+           (untouched (and (equal (read-file (cat sd "/embedded-native-light.svg")) orig-nl)
+                           (equal (read-file (cat sd "/embedded-native-dark.svg")) orig-nd)
+                           (equal (read-file (cat sd "/embedded-wasm-light.svg")) orig-wl)
+                           (equal (read-file (cat sd "/embedded-wasm-dark.svg")) orig-wd))))
+      (if (and (not (fx= (at r-chk 0) 0)) (s/contains msg-chk "alien_emb1p_ms")
+               (not (fx= (at r-gen 0) 0)) (s/contains msg-gen "alien_emb1p_ms")
+               untouched)
+        (progn (print "[PASS] gen_charts fail-closed check: missing alien_emb1p_ms rejected with diagnostic in --check and render, 0 partial writes") 0)
+        (progn (print-err (cat "[FAIL] gen_charts fail-closed check:\nchk=" msg-chk "\ngen=" msg-gen)) 1)))))
+
+;; Audit `--wasm-minimal-abi` (-Os 1-page MCU): 0 globals, 0 data segments, 0 alien_* exports, 0 imports, 0 EH tags,
+;; tightened raw/gz9 ceilings, live 14-fn parity + 61-bit signed/u64 overflow traps, heap auto-init, and negative CLI gates.
+(def- check-minimal-abi-all ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f1 (check-min-one "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_min.wasm") 320 250))
+         (f2 (check-min-one "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/il_min.wasm") 850 540))
+         (f3 (check-min-one "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc_min.wasm") 720 430))
+         (f4 (check-min-one "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/pwr_min.wasm") 360 280))
+         (hsrc (cat work "/min_heap.aln"))
+         (hwasm (cat work "/min_heap.wasm"))
+         (_ (write-file hsrc
+              (cat "(def mk-sum ((n i64) (u i64)) -> i64\n"
+                   "  (let ((v (u8-vec-make 16 (fxand n 255)))) (fx+ (u8-vec-ref v 0) u)))\n"
+                   "(def u64-inc ((u any)) -> i64 (fx+ u 1))\n"
+                   "(export-c \"mk_sum\" mk-sum ((n i64) (u i64)) -> i64)\n"
+                   "(export-c \"u64_inc\" u64-inc ((u u64)) -> i64)\n")))
+         (hc (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-Os"
+                                "--wasm-embedded" "--wasm-minimal-abi" "--verify-ir" "--file" hsrc "--out-obj" hwasm) ""))
+         (f5 (if (fx= (at hc 0) 0) 0 (progn (print-err (cat "[FAIL] min-abi heap compile:\n" (at hc 1) (at hc 2))) 1)))
+         (f6 (check-min-neg-cli work))
+         (pre-fail (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6))))
+         (node (sh/which "node")))
+    (cond
+      ((not (fx= pre-fail 0)) 1)
+      ((null node) (progn (print "[SKIP] --wasm-minimal-abi live audit: node not found") 0))
+      (t
+       (let ((mjs (cat work "/verify_min.mjs")))
+         (write-file mjs
+           (cat "import fs from 'fs';\n"
+                "const d = process.argv[2];\n"
+                "function auditPure(path, wantExps) {\n"
+                "  const b = fs.readFileSync(path);\n"
+                "  const mod = new WebAssembly.Module(b);\n"
+                "  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error(`${path}: unexpected imports`);\n"
+                "  let i = 8, secs = new Set(), memMin = -1, memMax = -1;\n"
+                "  const uleb = () => { let v = 0, s = 0; while (true) { const x = b[i++]; v |= (x & 127) << s; if (!(x & 128)) return v; s += 7; } };\n"
+                "  while (i < b.length) {\n"
+                "    const id = b[i++], sz = uleb(), end = i + sz; secs.add(id);\n"
+                "    if (id === 5) { const c = uleb(); if (c === 1) { const fl = b[i++]; memMin = uleb(); if (fl & 1) memMax = uleb(); } }\n"
+                "    i = end;\n"
+                "  }\n"
+                "  if (secs.has(6) || secs.has(11) || secs.has(13) || secs.has(0)) throw new Error(`${path}: unexpected section in ${[...secs]}`);\n"
+                "  if (memMin !== 1 || memMax !== 1) throw new Error(`${path}: expected 1-page fixed memory, got ${memMin}..${memMax}`);\n"
+                "  const e = new WebAssembly.Instance(mod, {}).exports;\n"
+                "  const ks = Object.keys(e).sort();\n"
+                "  const want = ['memory', ...wantExps].sort();\n"
+                "  if (JSON.stringify(ks) !== JSON.stringify(want)) throw new Error(`${path}: exports=${ks} want=${want}`);\n"
+                "  let g = false; try { e.memory.grow(1); g = true; } catch (_) {}\n"
+                "  if (g) throw new Error(`${path}: memory.grow(1) succeeded`);\n"
+                "  return e;\n"
+                "}\n"
+                "const dsp = auditPure(`${d}/dsp_min.wasm`, ['dsp_ema_step', 'dsp_ring_fold', 'dsp_clamp']);\n"
+                "if (dsp.dsp_ema_step(100n, 200n) !== 112n || dsp.dsp_clamp(-5n, 0n, 1023n) !== 0n || dsp.dsp_clamp(1500n, 0n, 1023n) !== 1023n) throw new Error('dsp min mismatch');\n"
+                "let w = 1n; for (let i = 0n; i < 1000n; ++i) w = (w * 31n + ((i * 37n + 13n) & 1023n)) & 1073741823n;\n"
+                "if (dsp.dsp_ring_fold(1n, 1000n) !== w) throw new Error('dsp ring min mismatch');\n"
+                "for (const bad of [1n << 60n, -(1n << 60n) - 1n]) {\n"
+                "  let t = false; try { dsp.dsp_ema_step(bad, 0n); } catch (_) { t = true; }\n"
+                "  if (!t) throw new Error(`dsp min missed 61-bit trap on ${bad}`);\n"
+                "}\n"
+                "if (dsp.dsp_ema_step(100n, 200n) !== 112n) throw new Error('dsp min post-trap fail');\n"
+                "const il = auditPure(`${d}/il_min.wasm`, ['interlock_pack', 'interlock_step', 'interlock_is_safe', 'interlock_sweep_two']);\n"
+                "if (il.interlock_sweep_two() !== 0n || il.interlock_step(il.interlock_step(il.interlock_step(0n, 0n), 5n), 2n) !== 3n) throw new Error('il min mismatch');\n"
+                "const crc = auditPure(`${d}/crc_min.wasm`, ['crc8_byte', 'frame_pack_hdr', 'frame_verify_hdr', 'replay_window_accept']);\n"
+                "const hdr = crc.frame_pack_hdr(5n, 123n, 64n);\n"
+                "if (crc.frame_verify_hdr(hdr) !== 1n || crc.frame_verify_hdr(hdr ^ 1n) !== 0n || crc.replay_window_accept(100n, 5n, 101n) !== 1n || crc.replay_window_accept(100n, 5n, 100n) !== 0n) throw new Error('crc min mismatch');\n"
+                "const pwr = auditPure(`${d}/pwr_min.wasm`, ['power_ewma_step', 'power_duty_limit', 'power_budget_admit']);\n"
+                "if (pwr.power_ewma_step(500n, 900n) !== 550n || pwr.power_duty_limit(50n, 800n) !== 1000n || pwr.power_budget_admit(700n, 300n, 1000n) !== 1n || pwr.power_budget_admit(-1n, 0n, 1000n) !== 0n) throw new Error('pwr min mismatch');\n"
+                "let pt = false; try { pwr.power_budget_admit(-(1n << 60n) - 1n, 0n, 1000n); } catch (_) { pt = true; }\n"
+                "if (!pt) throw new Error('pwr min missed negative 61-bit overflow trap');\n"
+                "const hb = fs.readFileSync(`${d}/min_heap.wasm`);\n"
+                "const he = new WebAssembly.Instance(new WebAssembly.Module(hb), {}).exports;\n"
+                "if (JSON.stringify(Object.keys(he).sort()) !== JSON.stringify(['memory', 'mk_sum', 'u64_inc'])) throw new Error(`heap min exports=${Object.keys(he)}`);\n"
+                "if (he.mk_sum(40n, 2n) !== 42n || he.u64_inc(41n) !== 42n) throw new Error('heap min value mismatch');\n"
+                "let ut = false; try { he.mk_sum(1n, 1n << 60n); } catch (_) { ut = true; }\n"
+                "if (!ut || he.mk_sum(40n, 2n) !== 42n) throw new Error('heap min u64 trap/recovery fail');\n"
+                "let ut2 = false; try { he.u64_inc(1n << 60n); } catch (_) { ut2 = true; }\n"
+                "if (!ut2 || he.u64_inc(41n) !== 42n) throw new Error('u64_inc trap/recovery fail');\n"
+                "console.log('MIN_ABI_ALL_PASS');\n"))
+         (let ((vr (sh/exec-cmd (list node mjs work) "")))
+           (if (and (fx= (at vr 0) 0) (equal (s/trim (at vr 1)) "MIN_ABI_ALL_PASS"))
+             (progn (print "[PASS] --wasm-minimal-abi live audit (4 pure 0-global 0-data 1p MCU kits + heap auto-init + 61-bit/u64 traps)") 0)
+             (progn (print-err (cat "[FAIL] --wasm-minimal-abi live audit:\n" (at vr 1) (at vr 2))) 1))))))))
+
+;; Extract first non-empty diagnostic line from `out` and strip driver prefix (`xa_cli: error: ` or `LispError: Target error: `).
+(def- strip-diag-line ((out str)) -> str
+  (let* ((tr (s/trim out))
+         (nl (string-find tr "\n" 0))
+         (line (s/trim (if (fx>= nl 0) (sub tr 0 nl) tr)))
+         (p1 "xa_cli: error: ")
+         (p2 "LispError: Target error: "))
+    (cond
+      ((and (fx>= (len line) (len p1)) (string-eq-at line 0 p1)) (sub line (len p1) (len line)))
+      ((and (fx>= (len line) (len p2)) (string-eq-at line 0 p2)) (sub line (len p2) (len line)))
+      (t line))))
+
+;; Assert one negative CLI command exits non-zero and prints the exact full diagnostic line `want`.
+(def- assert-cli-err ((tag str) (cmd (list str)) (want str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd cmd ""))
+         (out (cat (at r 1) (at r 2)))
+         (got (strip-diag-line out)))
+    (if (and (not (fx= (at r 0) 0)) (equal got want))
+      0
+      (progn (print-err (cat "[FAIL] negative CLI " tag ": expected '" want "', got '" got "' (rc=" (str (at r 0)) ")")) 1))))
+
+;; Assert `xa-be-wasm-rt-uses-outbuf-p` classifies runtime symbol `sym` as `want` (`"t"` or `"nil"`).
+(def- assert-outbuf-rt ((sym str) (want str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" (cat "(\"" sym "\")")) ""))
+         (got (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (equal got want))
+      0
+      (progn (print-err (cat "[FAIL] uses-outbuf " sym ": expected '" want "', got '" got "' (rc=" (str (at r 0)) ")")) 1))))
+
+;; Verify all fail-closed `--wasm-minimal-abi` CLI and compiler rejections with exact full-line diagnostic matching.
+(def- check-min-neg-cli ((work str)) -> i64 (!io !fs !exec)
+  (let* ((imp-s (cat work "/neg_imp.aln"))
+         (io-s (cat work "/neg_io.aln"))
+         (clo-s (cat work "/neg_clo.aln"))
+         (fdp-s (cat work "/neg_fdp.aln"))
+         (fdw-s (cat work "/neg_fdw.aln"))
+         (_ (write-file imp-s "(extern-c f \"f\" ((x i64)) -> i64)\n(def g ((x i64)) -> i64 (!ffi) (f x))\n(export-c \"g\" g ((x i64)) -> i64)\n"))
+         (_ (write-file io-s "(def g ((x i64)) -> i64 (!io) (print \"hi\") x)\n(export-c \"g\" g ((x i64)) -> i64)\n"))
+         (_ (write-file clo-s "(def g ((x i64)) -> i64 (!io !dyn) (let ((f print)) (funcall f \"hi\") x))\n(export-c \"g\" g ((x i64)) -> i64)\n"))
+         (_ (write-file fdp-s "(def g ((x i64)) -> i64 (!io !ffi) (sys-fd-write-ptr 1 (ffi-null-ptr) 0) x)\n(export-c \"g\" g ((x i64)) -> i64)\n"))
+         (_ (write-file fdw-s "(def g ((x i64)) -> i64 (!fs-rw) (fd-write-append 1 \"hi\") x)\n(export-c \"g\" g ((x i64)) -> i64)\n"))
+         (io-msg "--wasm-minimal-abi does not support stdout/stderr output on wasm32-unknown-unknown (omit --wasm-minimal-abi to retain alien_out_ptr/alien_out_len/alien_out_reset)")
+         (e1 (assert-cli-err "no-lib" (list "build/alien" "--target" "wasm32-unknown-unknown" "--wasm-embedded" "--wasm-minimal-abi"
+                                            "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" (cat work "/neg1.wasm"))
+               "--wasm-minimal-abi requires --lib on a wasm32 target"))
+         (e2 (assert-cli-err "non-wasm" (list "build/alien" "--target" "x86-64-linux" "--lib" "--wasm-minimal-abi"
+                                              "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" (cat work "/neg2.o"))
+               "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>"))
+         (e3 (assert-cli-err "no-eh" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-minimal-abi"
+                                           "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" (cat work "/neg3.wasm"))
+               "--wasm-minimal-abi requires --wasm-no-eh (or --wasm-embedded)"))
+         (e4 (assert-cli-err "direct-no-eh" (list "build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--"
+                                                  "--target" "wasm32-unknown-unknown" "--lib" "--wasm-minimal-abi"
+                                                  "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" (cat work "/neg4.wasm"))
+               "--wasm-minimal-abi requires --wasm-no-eh (or --wasm-embedded)"))
+         (e5 (assert-cli-err "extern-c" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi"
+                                              "--file" imp-s "--out-obj" (cat work "/neg5.wasm"))
+               "--wasm-minimal-abi does not support extern-c imports (omit --wasm-minimal-abi to retain alien_wasm_reset)"))
+         (e6 (assert-cli-err "io-outbuf" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi"
+                                               "--file" io-s "--out-obj" (cat work "/neg6.wasm"))
+               io-msg))
+         (e7 (assert-cli-err "clo-print" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi"
+                                               "--file" clo-s "--out-obj" (cat work "/neg7.wasm"))
+               io-msg))
+         (e8 (assert-cli-err "sys-fd-write-ptr" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi"
+                                                      "--file" fdp-s "--out-obj" (cat work "/neg8.wasm"))
+               io-msg))
+         (e9 (assert-cli-err "fd-write-append" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi"
+                                                     "--file" fdw-s "--out-obj" (cat work "/neg9.wasm"))
+               "LispError: Target error in g: capability not supported on target: fs-rw"))
+         (e10 (fx+ (fx+ (assert-outbuf-rt "rt_b_fd_write_append" "t") (assert-outbuf-rt "rt_clo_fd_write_append" "t"))
+                   (fx+ (assert-outbuf-rt "rt_b_sys_fd_write_bytes" "t") (assert-outbuf-rt "rt_clo_sys_fd_write_bytes" "t"))))
+         (e11 (fx+ (assert-outbuf-rt "rt_clo_sys_fd_write_ptr" "t") (assert-outbuf-rt "rt_add2" "nil"))))
+    (if (fx= (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ (fx+ e5 e6) (fx+ (fx+ e7 e8) (fx+ e9 (fx+ e10 e11))))) 0)
+      (progn (print "[PASS] --wasm-minimal-abi negative CLI guards (9/9 exact CLI + 6/6 direct uses-outbuf classification)") 0)
+      1)))
+
+;; Compile one embedded module with `-Os --wasm-embedded --wasm-minimal-abi --wasm-max-pages 1 --verify-ir` and check tight ceilings.
+(def- check-min-one ((name str) (src str) (wasm str) (max-raw i64) (max-gz i64)) -> i64 (!io !fs-ro !exec)
+  (let ((cr (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-Os"
+                               "--wasm-embedded" "--wasm-minimal-abi" "--wasm-max-pages" "1" "--verify-ir"
+                               "--file" src "--out-obj" wasm) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (print-err (cat "[FAIL] wasm-minimal-abi compile " name ":\n" (at cr 1) (at cr 2))) 1)
+      (let* ((raw (read-file wasm)) (rlen (len raw)))
+        (if (fx> rlen max-raw)
+          (progn (print-err (cat "[FAIL] " name " min-abi raw=" (str rlen) " B > " (str max-raw) " B")) 1)
+          (progn
+            (print (cat "[PASS] wasm-minimal-abi " name " (-Os --verify-ir): raw=" (str rlen) " B (<= " (str max-raw) ")"))
+            (check-gz-ceiling (cat "wasm-minimal-abi " name) wasm max-gz)))))))
+
+;; Compile helper returning 0 on success or 1 with stderr diagnostic.
+(def- compile-wasm-chk ((tag str) (args (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd args "")))
+    (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] compile " tag ":\n" (at r 1) (at r 2))) 1))))
+
+;; Soundness & optimizer regressions: tagged nil-return trap, -Os lasterr clear, no-tail-call trap recovery,
+;; static-data + -Os outlining, i64.and -8 + shr shift-edge parity, and xa__wlp_* / outliner -O1 == -O2 == -Os parity.
+(def- check-mcu-soundness-regressions ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((bad-s (cat work "/bad_ret.aln"))
+         (err-s (cat work "/err_clr.aln"))
+         (rec-s (cat work "/rec_ntc.aln"))
+         (opt-s (cat work "/opt_par.aln"))
+         (_ (write-file bad-s "(def bad-ret ((x i64)) -> any (if (fx= x 0) nil x))\n(export-c \"bad_ret\" bad-ret ((x i64)) -> i64)\n"))
+         (_ (write-file err-s "(def err-fn ((x i64)) -> i64 (fx/ 1 x))\n(def pure-fn ((x i64)) -> i64 (fx+ x 1))\n(export-c \"err_fn\" err-fn ((x i32)) -> i32)\n(export-c \"pure_fn\" pure-fn ((x i32)) -> i32)\n"))
+         (_ (write-file rec-s
+              (cat "(def even-r ((n i64)) -> i64 (if (fx= n 0) 1 (if (fx< n 0) (fx/ 1 0) (odd-r (fx- n 1)))))\n"
+                   "(def odd-r ((n i64)) -> i64 (if (fx= n 0) 0 (even-r (fx- n 1))))\n"
+                   "(def d4 ((x i64)) -> i64 (if (fx= x 0) (fx/ 1 0) (fx+ x 1)))\n"
+                   "(def d3 ((x i64)) -> i64 (fx+ (d4 x) 2))\n(def d2 ((x i64)) -> i64 (fx+ (d3 x) 3))\n"
+                   "(def d1 ((x i64)) -> i64 (fx+ (d2 x) 4))\n(def d0 ((x i64)) -> i64 (fx+ (d1 x) 5))\n"
+                   "(export-c \"even_r\" even-r ((n i64)) -> i64)\n(export-c \"d0\" d0 ((x i64)) -> i64)\n")))
+         (_ (write-file opt-s
+              (cat "(def tag-str () -> str \"static-data-marker\")\n"
+                   "(def sh-edge ((x i64)) -> i64 (fx+ (fx+ (fxshr x 3) (fxshr x 63)) (fx+ (fxshr x 64) (fx+ (fxshr x 67) (fxshr x -1)))))\n"
+                   "(def step ((x i64)) -> i64 (fxxor (fxand (fx+ (fx* x 3) 7) 255) (fxshr x 2)))\n"
+                   "(def calc ((a i64) (b i64)) -> i64 (let* ((s1 (step a)) (s2 (step b)) (s3 (step (fx+ s1 s2))) (s4 (step (fx+ s3 a)))) (fx+ (fx+ s4 (len (tag-str))) (sh-edge a))))\n"
+                   "(export-c \"sh_edge\" sh-edge ((x i64)) -> i64)\n(export-c \"calc\" calc ((a i64) (b i64)) -> i64)\n")))
+         (c1 (compile-wasm-chk "bad-o2" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" bad-s "--out-obj" (cat work "/bad_o2.wasm"))))
+         (c2 (compile-wasm-chk "bad-min" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-Os" "--wasm-embedded" "--wasm-minimal-abi" "--verify-ir" "--file" bad-s "--out-obj" (cat work "/bad_min.wasm"))))
+         (c3 (compile-wasm-chk "err-o2" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" err-s "--out-obj" (cat work "/err_o2.wasm"))))
+         (c4 (compile-wasm-chk "err-os" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-Os" "--wasm-embedded" "--verify-ir" "--file" err-s "--out-obj" (cat work "/err_os.wasm"))))
+         (c5 (compile-wasm-chk "rec-os" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-Os" "--wasm-embedded" "--verify-ir" "--file" rec-s "--out-obj" (cat work "/rec_os.wasm"))))
+         (c6 (compile-wasm-chk "opt-o1" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-embedded" "--verify-ir" "--file" opt-s "--out-obj" (cat work "/opt_o1.wasm"))))
+         (c7 (compile-wasm-chk "opt-o2" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" opt-s "--out-obj" (cat work "/opt_o2.wasm"))))
+         (c8 (compile-wasm-chk "opt-os" (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-Os" "--wasm-embedded" "--wasm-minimal-abi" "--verify-ir" "--file" opt-s "--out-obj" (cat work "/opt_os.wasm"))))
+         (cf (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) (fx+ (fx+ c5 c6) (fx+ c7 c8))))
+         (node (sh/which "node")))
+    (cond
+      ((not (fx= cf 0)) 1)
+      ((null node) (progn (print "[SKIP] MCU soundness regressions: node not found") 0))
+      (t
+       (let ((mjs (cat work "/verify_r1.mjs")))
+         (write-file mjs
+           (cat "import fs from 'fs';\nconst d = process.argv[2];\n"
+                "const load = (p) => new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${d}/${p}`)), {}).exports;\n"
+                "for (const f of ['bad_o2.wasm', 'bad_min.wasm']) {\n"
+                "  const e = load(f); if (e.bad_ret(5n) !== 5n) throw new Error(`${f} bad_ret(5)`);\n"
+                "  let tr = false; try { e.bad_ret(0n); } catch (_) { tr = true; }\n"
+                "  if (!tr) throw new Error(`${f} missed trap on nil->i64`);\n"
+                "}\n"
+                "for (const f of ['err_o2.wasm', 'err_os.wasm']) {\n"
+                "  const e = load(f); let tr = false; try { e.err_fn(0); } catch (_) { tr = true; }\n"
+                "  if (!tr || e.alien_last_error() === 0) throw new Error(`${f} err_fn trap/lasterr`);\n"
+                "  if (e.pure_fn(5) !== 6 || e.alien_last_error() !== 0) throw new Error(`${f} pure_fn failed to clear lasterr`);\n"
+                "}\n"
+                "const r = load('rec_os.wasm');\n"
+                "if (r.even_r(10n) !== 1n || r.d0(10n) !== 25n) throw new Error('rec_os base');\n"
+                "for (let i = 0; i < 400; ++i) { let t1 = false, t2 = false; try { r.even_r(-1n); } catch (_) { t1 = true; } try { r.d0(0n); } catch (_) { t2 = true; } if (!t1 || !t2) throw new Error('rec_os trap'); }\n"
+                "if (r.even_r(10n) !== 1n || r.d0(10n) !== 25n || r.alien_last_error() !== 0) throw new Error('rec_os recover');\n"
+                "const o1 = load('opt_o1.wasm'), o2 = load('opt_o2.wasm'), os = load('opt_os.wasm');\n"
+                "for (const x of [0n, 1n, -1n, -8n, 123456n, -987654321n, (1n << 59n) - 1n, -(1n << 59n)]) {\n"
+                "  const s1 = o1.sh_edge(x), s2 = o2.sh_edge(x), ss = os.sh_edge(x);\n"
+                "  if (s1 !== s2 || s1 !== ss) throw new Error(`sh_edge mismatch x=${x}: ${s1}/${s2}/${ss}`);\n"
+                "  const c1 = o1.calc(x, 17n), c2 = o2.calc(x, 17n), cs = os.calc(x, 17n);\n"
+                "  if (c1 !== c2 || c1 !== cs) throw new Error(`calc mismatch x=${x}: ${c1}/${c2}/${cs}`);\n"
+                "}\nconsole.log('R1_REGRESS_PASS');\n"))
+         (let ((vr (sh/exec-cmd (list node mjs work) "")))
+           (if (and (fx= (at vr 0) 0) (equal (s/trim (at vr 1)) "R1_REGRESS_PASS"))
+             (progn (print "[PASS] MCU soundness regressions (nil->i64 trap, -Os lasterr clear, no-tail-call trap recovery, static-data -Os, shift-edge & outliner -O1==-O2==-Os)") 0)
+             (progn (print-err (cat "[FAIL] MCU soundness regressions:\n" (at vr 1) (at vr 2))) 1))))))))
+
+;; Entry point: build and live-audit all 4 modules in examples/wasm_embedded/ under tight raw and gzip-9 ratchets.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((work (sh/mktemp-dir "alien-wasm-emb-"))
+         (f1 (check-wasm-one "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal.wasm") 1150 720))
+         (f2 (check-wasm-one "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm.wasm") 1950 1100))
+         (f3 (check-wasm-one "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc8_frame.wasm") 2350 850))
+         (f4 (check-wasm-one "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/power_budget.wasm") 1050 660))
+         (f5 (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0)
+               (check-runtime-all work (cat work "/verify.mjs"))
+               1))
+         (f6 (if (fx= f5 0) (check-sweep-fault work) 1))
+         (f7 (if (fx= f6 0) (check-gen-charts-failclosed work) 1))
+         (f8 (if (fx= f7 0) (check-minimal-abi-all work) 1))
+         (f9 (if (fx= f8 0) (check-mcu-soundness-regressions work) 1))
+         (_ (sh/rm-rf work)))
+    (if (fx= (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ (fx+ f5 f6) (fx+ f7 (fx+ f8 f9))))) 0) 0 1)))

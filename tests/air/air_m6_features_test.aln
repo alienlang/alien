@@ -3,7 +3,7 @@
 ;;;   1. --check-contracts, 2. --trace <fn>|'*', 3. --profile / --profile-json / ALIEN_PROFILE_JSON=1 (incl. >=160-fn
 ;;;      fused parallel builds and JSON symbol escaping), 4. runtime CLI driver flags (--aln-manifest, REPL,
 ;;;      --format-program, --compile-daemon xa-daemon-* hooks, unknown/invalid flag exit 2), 5. x86-64 XAO via
-;;;      alien-link / --xao-cache (tests/multi_target/compiler_fast_xao_test.aln links the whole compiler),
+;;;      alien-link / --xao-cache (tests/multi_target/toolchain/compiler_fast_xao_test.aln links the whole compiler),
 ;;;   6. stage0_vm.c --bootstrap-entry and the in-VM defmacro expander,
 ;;;   7. the warm AF_UNIX daemon: `--fast` served byte-identically to cold builds, protocol refusals, and --daemon-dir
 ;;;      symlink guards.

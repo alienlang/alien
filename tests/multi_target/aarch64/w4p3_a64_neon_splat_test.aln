@@ -1,0 +1,300 @@
+#!/usr/bin/env alien-run
+;;; Wave-4P-3: cross-check NEON splat selection, pressure and loop placement against scalar x64.
+;;; Usage: [ALIEN=...] ./tests/multi_target/aarch64/w4p3_a64_neon_splat_test.aln [work-dir]
+;;; Checks which need a missing qemu-aarch64 or llvm-objdump print [SKIP]; ALIEN_W4P3_REQUIRE_TOOLS=1 makes that an error.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path run-cmd))
+
+;; Fail closed on a missing tool, symbol, vector loop or expected instruction.
+(def- assert-ok ((ok bool) (msg str)) -> nil
+  (if ok nil (error msg)))
+
+;; Capture stdout and require the command to succeed.
+(def- must-run ((label str) (argv (list str))) -> str !exec
+  (let ((r (run-cmd argv)))
+    (if (car r) (cdr r) (error (cat label " failed: " (cdr r))))))
+
+;; Prefer the installed LLVM toolchain, falling back to PATH. Return "" when neither has the tool.
+(def- find-objdump () -> str (!fs-ro !exec)
+  (if (sys-eaccess-x "/opt/llvm/bin/llvm-objdump") "/opt/llvm/bin/llvm-objdump"
+    (let ((p (sh/which "llvm-objdump"))) (if (stringp p) p ""))))
+
+;; True when `tool` was found at `path`. Otherwise report the skipped `check`, or fail when the run must be complete.
+(def- have-tool ((check str) (tool str) (path str)) -> bool (!io !exec)
+  (cond
+    ((not (equal path "")) t)
+    ((equal (env-or "ALIEN_W4P3_REQUIRE_TOOLS" "0") "1") (error (cat tool " required for " check)))
+    (t (progn (print (cat "[SKIP] " check ": " tool " not found")) nil))))
+
+;; The stripped ELF has no section table. Use the debug ELF's first section (.text), bounded by both RX loads.
+(def- check-text ((plain str) (debug str)) -> nil !fs-ro
+  (let* ((a (read-file plain)) (b (read-file debug)) (sh (fx+ (bytes-u32-at b 40) 64))
+         (off (bytes-u32-at b (fx+ sh 24))) (size (bytes-u32-at b (fx+ sh 32))) (end (fx+ off size)))
+    (assert-ok (and (fx= (bytes-u32-at b (fx+ sh 4)) 1) (fx= (bytes-u32-at b (fx+ sh 8)) 6)
+                    (fx= (bytes-u32-at a 68) 5) (fx= (bytes-u32-at b 68) 5)
+                    (fx= off 192) (fx> size 0) (fx= end (bytes-u32-at a 96)) (fx= end (bytes-u32-at b 96))
+                    (equal (sub a off end) (sub b off end))) "AArch64 -O2 vs -O2 -g .text mismatch")))
+
+;; Count adjacent scalar GPR-to-FPR moves and element duplicates.
+(def- count-fmov-dup-elt ((ls (list str)) (prev bool) (acc i64)) -> i64
+  (if (null ls) acc
+    (let* ((ln (car ls)) (fm (and (s/contains ln "\tfmov\ts") (s/contains ln ", w")))
+           (dup (and prev (s/contains ln "\tdup\tv") (s/contains ln ".4s, v") (s/contains ln ".s[0]"))))
+      (count-fmov-dup-elt (cdr ls) fm (if dup (fx+ acc 1) acc)))))
+
+;; Extract instructions up to the next symbol.
+(def- fn-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (or (null ls) (equal (car ls) "") (s/contains (car ls) ">:")) (reverse acc)
+    (fn-lines (cdr ls) (cons (car ls) acc))))
+
+;; The compiler can specialize a kernel into a lambda. Inspect the vector loop QEMU actually entered.
+(def- executed-loop ((ls (list str)) (name str) (trace str)) -> (list str)
+  (if (null ls) (error (cat "missing executed vector loop: " name))
+    (let* ((ln (car ls)) (candidate (and (s/contains ln ">:") (s/contains ln (cat "<" name "!"))))
+           (fn (if candidate (fn-lines (cdr ls) nil) nil))
+           (body (if (fx> (hits fn "\tfmla\tv" 0) 0) (cdr (vector-loop fn nil nil)) nil))
+           (pc (if (pairp body) (car (s/split-ws (car body))) "")))
+      (if (and (fx> (len pc) 1) (s/contains trace (cat (sub pc 0 (fx- (len pc) 1)) "/"))) fn
+        (executed-loop (cdr ls) name trace)))))
+
+;; Count matching instruction fragments.
+(def- hits ((ls (list str)) (pat str) (acc i64)) -> i64
+  (if (null ls) acc (hits (cdr ls) pat (if (s/contains (car ls) pat) (fx+ acc 1) acc))))
+
+;; Match exactly dup vN.4s, w16, without accepting a different use of w16.
+(def- dup-w16 ((ls (list str)) (acc i64)) -> i64
+  (if (null ls) acc
+    (let* ((ws (s/split-ws (car ls))) (d (if (fx= (len ws) 4) (nth 2 ws) ""))
+           (ok (and (fx>= (len d) 6) (equal (nth 1 ws) "dup") (equal (nth 3 ws) "w16")
+                    (s/starts-with d "v") (s/ends-with d ".4s,") (s/digits-p (sub d 1 (fx- (len d) 4))))))
+      (dup-w16 (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Reject scaled, unscaled and paired vector stack accesses via either frame base, not ordinary array loads.
+(def- no-spills ((ls (list str))) -> nil
+  (if (null ls) nil
+    (let ((ln (car ls)))
+      (if (and (or (s/contains ln "[sp") (s/contains ln "[x29"))
+               (or (s/contains ln "\tldur\tq") (s/contains ln "\tstur\tq") (s/contains ln "\tldr\tq")
+                   (s/contains ln "\tstr\tq") (s/contains ln "\tldp\tq") (s/contains ln "\tstp\tq")))
+        (error (cat "vector stack access: " ln)) (no-spills (cdr ls))))))
+
+;; Walk backward from the latch to its actual target, preserving instruction order in the loop body.
+(def- split-loop ((rev (list str)) (target str) (body (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null rev) (error (cat "missing backward branch target " target)))
+    ((s/starts-with (s/trim (car rev)) target) (cons (reverse (cdr rev)) (cons (car rev) body)))
+    (t (split-loop (cdr rev) target (cons (car rev) body)))))
+
+;; Find the first counted NEON FMA loop, not the scalar cleanup loop or a cold block.
+(def- vector-loop ((ls (list str)) (seen bool) (rev (list str))) -> (pair (list str) (list str))
+  (if (null ls) (error "missing NEON FMA loop latch")
+    (let ((ln (car ls)))
+      (if (and seen (or (s/contains ln "\tb.le\t0x") (s/contains ln "\tb.lt\t0x")))
+        (let ((addr (nth 2 (s/split-ws ln)))) (split-loop rev (cat (sub addr 2 (len addr)) ":") nil))
+        (vector-loop (cdr ls) (or seen (s/contains ln "\tfmla\tv")) (cons ln rev))))))
+
+;; Count the shared negative zero in the preheader, then bound the literal duplicates in each region separately.
+(def- check-loop ((ls (list str)) (trace str) (name str) (fmas i64) (pre i64) (local i64)) -> nil !io
+  (let* ((fn (executed-loop ls name trace)) (parts (vector-loop fn nil nil))
+         (p (hits (car parts) "\tdup\tv" 0)) (b (hits (cdr parts) "\tdup\tv" 0))
+         (f (hits (cdr parts) "\tfmla\tv" 0))
+         (desc (cat name " pre_dup=" (str p) " body_dup=" (str b) " fmla=" (str f))))
+    (no-spills fn)
+    (assert-ok (and (fx= f fmas) (fx= p pre) (fx= b local)) (cat "unexpected NEON loop: " desc))
+    (print (cat desc " stack_q=0")) nil))
+
+;; Return one closing parenthesis for each opening one in `s`.
+(def- close-parens ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) acc (close-parens s (fx+ i 1) (if (equal (sub s i (fx+ i 1)) "(") (cat acc ")") acc))))
+
+;; Use distinct exactly representable non-imm8 constants, then store `(last prev)`. The 19-literal case reuses 33.
+(def- chain ((j i64) (n i64) (prev str) (acc str) (last str)) -> str
+  (if (fx>= j n) (cat acc " ((r !f32-vec) (f32-vec-set out i " last prev (close-parens last 0 "") "))")
+    (let* ((v (cat "t" (str j))) (a (if (fx= (fx+ j 1) n) 33 (fx+ 33 j))) (b (fx+ 34 j)))
+      (chain (fx+ j 2) n v (cat acc " (" v " (f32-fma " (str a) ".0 " prev " " (str b) ".0))") last))))
+
+;; One loaded wide vector, a low result and the quieting constant leave exactly 18 fully hoistable literals.
+(def- pressure-kernel ((name str) (n i64)) -> str
+  (cat "(def " name " ((i i64) (n i64) (out !f32-vec) (src &f32-vec)) -> !f32-vec\n"
+       "  (if (fx>= i n) out (let* ((x (f32-vec-ref src i))" (chain 0 n "x" "" "") ")\n"
+       "    (" name " (fx+ i 1) n r src))))\n"))
+
+;; Continue `prev` through taps `j..15`: `(fma h[k+j] x prev)`, or `(fma prev c h[k+j])` to repeat the coefficient `c`.
+(def- taps ((j i64) (rep bool) (prev str) (acc str)) -> str
+  (if (fx>= j 16) (cat acc " ((r !f32-vec) (f32-vec-set out i " prev "))")
+    (let ((v (cat "s" (str j))) (h (cat "(f32-vec-ref h (fx+ k " (str j) "))")))
+      (taps (fx+ j 1) rep v (cat acc " (" v " (f32-fma " (if rep (cat prev " c " h) (cat h " x " prev)) "))")))))
+
+;; Sixteen loop-invariant loads, each a separate splat: either exactly fill the budget or add one repeated coefficient.
+(def- fir-kernel ((name str) (rep bool)) -> str
+  (cat "(def " name " ((i i64) (n i64) (out !f32-vec) (src &f32-vec) (h &f32-vec) (k i64)) -> !f32-vec\n"
+       "  (if (fx>= i n) out (let* ((x (f32-vec-ref src i))"
+       (if rep (taps 0 t "x" " (c (f64* 0.25 (f64 k)))") (taps 1 nil "s0" " (s0 (f32-round (f64* x (f32-vec-ref h k))))")) ")\n"
+       "    (" name " (fx+ i 1) n r src h k))))\n"))
+
+;; Evaluate a polynomial in `x` by Horner's rule: `t = (fma t x c)` for the literals `32+j..48`, then store `x - t`.
+(def- horner ((j i64) (prev str) (acc str)) -> str
+  (if (fx> j 16) (cat acc " ((r !f32-vec) (f32-vec-set out i (f64- x " prev ")))")
+    (let ((v (cat "t" (str j)))) (horner (fx+ j 1) v (cat acc " (" v " (f32-fma " prev " x " (str (fx+ 32 j)) ".0))")))))
+
+;; Chain 12 FMAs over 24 literals in a distance-four recurrence. Later passes must not hoist the splats beyond the budget.
+(def- recur-kernel ((j i64) (prev str) (acc str)) -> str
+  (if (fx>= j 24)
+    (cat "(def a64-splat-128b-over! ((i i64) (n i64) (out !f32-vec)) -> !f32-vec\n"
+         "  (if (fx>= i n) out (let* ((x (f32-vec-ref out i))" acc " ((r !f32-vec) (f32-vec-set out (fx+ i 4) " prev ")))\n"
+         "    (a64-splat-128b-over! (fx+ i 1) n r))))\n")
+    (let ((v (cat "t" (str j))))
+      (recur-kernel (fx+ j 2) v (cat acc " (" v " (f32-fma 0." (str (fx+ 33 j)) " " prev " " (str (fx+ 34 j)) ".0))")))))
+
+;; Use raw loads again after an FMA quieted them: one across 16 literals, or three wide ones around 12 literals.
+(def- requiet-kernels () -> str
+  (cat "(def a64-splat-horner! ((i i64) (n i64) (out !f32-vec) (src &f32-vec)) -> !f32-vec\n"
+       "  (if (fx>= i n) out (let* ((x (f32-vec-ref src i))" (horner 2 "33.0" "") ")\n"
+       "    (a64-splat-horner! (fx+ i 1) n r src))))\n"
+       "(def a64-splat-raw3! ((i i64) (n i64) (out !f32-vec) (a &f32-vec) (b &f32-vec) (c &f32-vec)) -> !f32-vec\n"
+       "  (if (fx>= i n) out (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)) (z (f32-vec-ref c i)) (m (f32-fma x y z))"
+       (chain 0 12 "m" "" "(f64- x (f32-round (f64- y (f32-round (f64- z ") ")\n"
+       "    (a64-splat-raw3! (fx+ i 1) n r a b c))))\n"))
+
+;; Exercise converted constants, direct literals and a distance-four recurrence that forbids eight lanes.
+(def- build-corpus () -> str
+  (cat
+    (fir-kernel "a64-splat-fir16!" nil)
+    (fir-kernel "a64-splat-coef16!" t)
+    (requiet-kernels)
+    (recur-kernel 0 "x" "")
+    (pressure-kernel "a64-splat-bound!" 18)
+    (pressure-kernel "a64-splat-near!" 19)
+    (pressure-kernel "a64-splat-overcommit!" 20)
+    "(def a64-splat-12-fit! ((i i64) (n i64) (out !f32-vec) (a &f32-vec) (b &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i))\n"
+    "           (t0 (f32-fma 3.1415927 x 1.4142135)) (t1 (f32-fma 2.7182818 t0 0.6931472))\n"
+    "           (t2 (f32-fma 1.7320508 t1 0.5772157)) (t3 (f32-fma 2.2360680 t2 1.6180340))\n"
+    "           (t4 (f32-fma 0.8660254 t3 0.7071068)) (t5 (f32-fma 1.2599210 t4 0.3010300))\n"
+    "           ((p !f32-vec) (f32-vec-set out i (f64+ t5 y))))\n"
+    "      (a64-splat-12-fit! (fx+ i 1) n p a b))))\n"
+    "(def a64-splat-128b-fit! ((i i64) (n i64) (out !f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((x (f32-vec-ref out i))\n"
+    "           (t0 (f32-fma 1.03125 x 1.09375)) (t1 (f32-fma 1.15625 t0 1.21875))\n"
+    "           (t2 (f32-fma 1.28125 t1 1.34375)) (t3 (f32-fma 1.40625 t2 1.46875))\n"
+    "           (t4 (f32-fma 1.53125 t3 1.59375)) (t5 (f32-fma 1.65625 t4 1.71875))\n"
+    "           ((p !f32-vec) (f32-vec-set out (fx+ i 4) t5)))\n"
+    "      (a64-splat-128b-fit! (fx+ i 1) n p))))\n"
+    "(def a64-f32-edges! ((i i64) (n i64) (out !f32-vec) (src &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((x (f32-vec-ref src i))\n"
+    "           (a0 (f32-fma 1.0 (f64+ x 0.0) -1.0)) (a1 (f32-fma 0.5 a0 3.1415927))\n"
+    "           (a2 (f32-fma -1.0 a1 1.401298464324817e-45)) (a3 (f64+ a2 -0.0))\n"
+    "           ((p !f32-vec) (f32-vec-set out i a3)))\n"
+    "      (a64-f32-edges! (fx+ i 1) n p src))))\n"
+    "(def a64-f32-inf! ((i i64) (n i64) (out !f32-vec) (src &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((r (f32-fma 0.0 (f32-vec-ref src i) (f64/ 1.0 0.0)))\n"
+    "           ((p !f32-vec) (f32-vec-set out i r)))\n"
+    "      (a64-f32-inf! (fx+ i 1) n p src))))\n"
+    "(def a64-f32-subn! ((i i64) (out !f32-vec) (src &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i 8) out\n"
+    "    (let* ((r (f32-fma 0.0 (f32-vec-ref src i) 1.401298464324817e-45))\n"
+    "           ((p !f32-vec) (f32-vec-set out i r)))\n"
+    "      (a64-f32-subn! (fx+ i 1) p src))))\n"
+    "(def- fill-src ((i i64) (n i64) (v !f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((val (cond ((fx= (fxand i 7) 0) -0.0) ((fx= (fxand i 7) 1) 0.0)\n"
+    "                      (t (f64* 0.125 (f64 (fx- (fxand i 31) 15))))))\n"
+    "           ((v1 !f32-vec) (f32-vec-set v i val)))\n"
+    "      (fill-src (fx+ i 1) n v1))))\n"
+    "(def- raw-u32 ((v f32-vec) (i i64)) -> i64 (bytes-u32-at (bytes-from-tvec v i 1) 0))\n"
+    "(def- hash-f32 ((i i64) (n i64) (v f32-vec) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (hash-f32 (fx+ i 1) n v (fx+ (fx* acc 131) (raw-u32 v i)))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((start (fx- (len (sys-argv)) 1)) (n (fx+ start 40))\n"
+    "         (src (fill-src 0 64 (f32-vec-make 64 0.0))) (b (fill-src 0 64 (f32-vec-make 64 0.0)))\n"
+    "         (o-fit (a64-splat-12-fit! start n (f32-vec-make 40 0.0) src b))\n"
+    "         (o-128 (a64-splat-128b-fit! start n (fill-src 0 44 (f32-vec-make 44 0.0))))\n"
+    "         (bound (a64-splat-bound! start n (f32-vec-make 40 0.0) src))\n"
+    "         (near (a64-splat-near! start n (f32-vec-make 40 0.0) src))\n"
+    "         (o-ov (a64-splat-overcommit! start n (f32-vec-make 40 0.0) src))\n"
+    "         (edg (a64-f32-edges! start n (f32-vec-make 40 0.0) src))\n"
+    "         (oinf (a64-f32-inf! start n (f32-vec-make 40 0.0) src))\n"
+    "         (osub (a64-f32-subn! 0 (f32-vec-make 8 0.0) src))\n"
+    "         (fir (a64-splat-fir16! start n (f32-vec-make 40 0.0) src b (fx+ start 9)))\n"
+    "         (coef (a64-splat-coef16! start n (f32-vec-make 40 0.0) src b (fx+ start 9)))\n"
+    "         (over (a64-splat-128b-over! start n (fill-src 0 44 (f32-vec-make 44 0.0))))\n"
+    "         (hor (a64-splat-horner! start n (f32-vec-make 40 0.0) src))\n"
+    "         (raw (a64-splat-raw3! start n (f32-vec-make 40 0.0) src b (fill-src 3 64 (f32-vec-make 64 1.0)))))\n"
+    "    (print (cat \"FIR|\" (str (hash-f32 0 40 fir 0)) \"|COEF|\" (str (hash-f32 0 40 coef 0))\n"
+    "                \"|HORNER|\" (str (hash-f32 0 40 hor 0)) \"|RAW3|\" (str (hash-f32 0 40 raw 0))\n"
+    "                \"|OVER128|\" (str (hash-f32 4 44 over 0))))\n"
+    "    (print (cat \"FIT12|\" (str (hash-f32 0 40 o-fit 0)) \"|FIT128|\" (str (hash-f32 4 44 o-128 0))))\n"
+    "    (print (cat \"BOUND|\" (str (hash-f32 0 40 bound 0)) \"|NEAR|\" (str (hash-f32 0 40 near 0))\n"
+    "                \"|OV|\" (str (hash-f32 0 40 o-ov 0))))\n"
+    "    (print (cat \"EDGES|\" (str (hash-f32 0 40 edg 0))\n"
+    "                \"|INF|\" (str (raw-u32 oinf 0)) \"|\" (str (hash-f32 0 40 oinf 0))\n"
+    "                \"|SUBN|\" (str (raw-u32 osub 0)) \"|\" (str (hash-f32 0 8 osub 0))))\n"
+    "    0))\n"))
+
+;; Assert the split width, invariant placement, pressure cutoff and edge literal encodings.
+(def- verify-a64-disasm ((objdump str) (bin-g str) (trace str)) -> nil (!io !exec)
+  (let* ((ls (s/split-lines (must-run "disassemble" (list objdump "-d" "--no-show-raw-insn" bin-g))))
+         (edge (executed-loop ls "a64-f32-edges" trace)) (inf (executed-loop ls "a64-f32-inf" trace))
+         (edg-dups (dup-w16 edge 0)))
+    (check-loop ls trace "a64-splat-12-fit" 12 13 0)
+    (check-loop ls trace "a64-splat-128b-fit" 6 13 0)
+    (check-loop ls trace "a64-splat-bound" 18 19 0)
+    (check-loop ls trace "a64-splat-near" 20 18 2)
+    (check-loop ls trace "a64-splat-overcommit" 20 17 4)
+    (check-loop ls trace "a64-splat-fir16" 30 17 0)
+    (check-loop ls trace "a64-splat-coef16" 32 18 0)
+    (check-loop ls trace "a64-splat-horner" 30 14 3)
+    (check-loop ls trace "a64-splat-raw3" 14 5 8)
+    (check-loop ls trace "a64-splat-128b-over" 12 19 6)
+    (assert-ok (fx= (hits (cdr (vector-loop inf nil nil)) "\tfmla\tv" 0) 2) "missing wide +Inf FMA")
+    (assert-ok (fx>= edg-dups 1) "expected dup vN.4s, w16")
+    (assert-ok (fx>= (hits edge "\tfmov\tv" 0) 3) "expected three VFP literals")
+    (assert-ok (fx>= (hits edge "\tmovi\tv" 0) 1) "expected movi zero")
+    (assert-ok (fx= (count-fmov-dup-elt ls nil 0) 0) "unexpected fmov + element dup")
+    (print (cat "A64_DISASM_OK edg_dups=" (str edg-dups) " bad_fmov_dup=0")) nil))
+
+;; Compile one target and return the executable path.
+(def- build-one ((alien str) (src str) (path str) (flags (list str))) -> str !exec
+  (must-run path (append (list alien "--lib-dir" "lib" "--file" src "--bin" path) flags)) path)
+
+;; Require every AArch64 build, including the debug variant, to agree with x64 -O0.
+(def- run-a64 ((qemu str) (bins (list str)) (want str)) -> nil !exec
+  (if (null bins) nil
+    (let ((got (must-run (car bins) (list qemu (car bins)))))
+      (assert-ok (equal got want) (cat "QEMU mismatch: " (car bins) "\n" got "\nwant:\n" want))
+      (run-a64 qemu (cdr bins) want))))
+
+;; Run the cross-target parity and machine-code gates. The x64 and `.text` checks need no optional tool.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((args (cdr (sys-argv))) (alien (env-or "ALIEN" "./build/alien")) (q (sh/find-qemu-aarch64))
+         (qemu (if (stringp q) q "")) (objdump (find-objdump))
+         (run-p (have-tool "AArch64 execution parity" "qemu-aarch64" qemu))
+         ;; The loop checks inspect the code which QEMU entered, so they need both tools.
+         (dis-p (have-tool "AArch64 loop disassembly" (if run-p "llvm-objdump" "qemu-aarch64") (if run-p objdump "")))
+         (wdir (if (pairp args) (car args) (join-path (env-or "TMPDIR" "/tmp") (cat "w4p3_" (str (sys-time-ns))))))
+         (_ (if (not (sys-eaccess-x wdir)) (sys-mkdir wdir) nil)) (src (join-path wdir "corpus.aln"))
+         (_ (write-file src (build-corpus))) (a64 (list "--target" "aarch64-linux"))
+         (x0 (build-one alien src (join-path wdir "x64_o0") (list "-O0")))
+         (x2 (build-one alien src (join-path wdir "x64_o2") (list "-O2" "--verify-ir")))
+         (a0 (build-one alien src (join-path wdir "a64_o0") (cons "-O0" a64)))
+         (a1 (build-one alien src (join-path wdir "a64_o1") (cons "-O1" a64)))
+         (a2 (build-one alien src (join-path wdir "a64_o2") (cons "-O2" (cons "--verify-ir" a64))))
+         (ag (build-one alien src (join-path wdir "a64_o2g") (cons "-O2" (cons "-g" a64))))
+         (os (build-one alien src (join-path wdir "a64_os") (cons "-Os" a64)))
+         (trace (join-path wdir "qemu.trace")) (want (must-run "x64 -O0" (list x0))))
+    (assert-ok (and (s/contains want "|INF|2139095040|") (s/contains want "|SUBN|1|")) (cat "bad edge bits: " want))
+    (assert-ok (equal (must-run "x64 -O2" (list x2)) want) "x64 -O2 mismatch")
+    (check-text a2 ag)
+    (if run-p (progn
+                (run-a64 qemu (list a0 a1 a2 os) want)
+                (assert-ok (equal (must-run "QEMU -O2 -g" (list qemu "-d" "exec,nochain" "-D" trace ag)) want) "debug mismatch"))
+      nil)
+    (if dis-p (verify-a64-disasm objdump ag (read-file trace)) nil)
+    (print (cat "OK w4p3_a64_neon_splat_test (qemu=" (if run-p "5/5" "skipped") ", .text identical, disasm="
+             (if dis-p "pass" "skipped") ")")) 0))

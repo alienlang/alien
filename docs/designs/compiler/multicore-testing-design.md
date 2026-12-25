@@ -44,7 +44,7 @@ wave plan. It covers:
     and `rt_lib_*` tests needing external native `pthread_create` callers (unavailable in Typed
     Alien-S per [`docs/alien-s.md`](../../alien-s.md)) are driven by Pure-`.aln` harnesses that
     emit the minimal C caller into an isolated temp directory and compile it at test runtime
-    (matching [`tests/multi_target/r2_ext_bytes_test.aln`](../../../tests/multi_target/r2_ext_bytes_test.aln)),
+    (matching [`tests/multi_target/runtime/r2_ext_bytes_test.aln`](../../../tests/multi_target/runtime/r2_ext_bytes_test.aln)),
     leaving zero checked-in `.c` files under `tests/multicore/`.
 - **Fail-Closed Test Hygiene and CI Sync:**
   - Wave W1 extends [`tools/scripts/check-test-hygiene.aln`](../../../tools/scripts/check-test-hygiene.aln)
@@ -126,7 +126,7 @@ wave plan. It covers:
     [`docs/concurrency-guide.md`](../../concurrency-guide.md)) against native `T=1` checksums,
     plus `pmap` as a negative capability-control fixture verifying non-zero compiler exit and
     the diagnostic `capability not supported on target: actors`
-    ([`tests/multi_target/wasm32_serial_par_r6_test.aln`](../../../tests/multi_target/wasm32_serial_par_r6_test.aln),
+    ([`tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln`](../../../tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln),
     Wave W1/W5).
   - **Android (`aarch64-linux-android`):** Linux `epoll` reactor + `portable` pool cap (`lim=7`);
     device-runner parity deferred to Wave W5.
@@ -299,7 +299,7 @@ Target modules: [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_
     `rt_lib_shutdown()` returning `0` once `rt_lib_init_state == -2`, fail-closed same-image
     re-initialization (`rt_lib_init()` returning `-1` with `rt_d_lib_shutdown_msg`), and fresh
     repeated lifecycle cycles across an unload/reload boundary (`dlclose`/`dlopen`, as in
-    [`tests/multi_target/acr_lib_mobile_test.aln`](../../../tests/multi_target/acr_lib_mobile_test.aln))
+    [`tests/multi_target/lib_objects/acr_lib_mobile_test.aln`](../../../tests/multi_target/lib_objects/acr_lib_mobile_test.aln))
     or isolated child processes.
 - **External-Bytes Registry (`[existing]` `r2_ext_bytes_test.aln`; `[extend]` W3):**
   - Follows [`docs/designs/compiler/alien-ext-bytes-r2-design.md`](alien-ext-bytes-r2-design.md)
@@ -523,7 +523,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
   StoreStore, and LoadStore. Both ordinary AIR-L `(fence)`/`(fence sc)` AND `ffi-atomic-fence!`
   lower via `l.fence (ord "sc")` to `mfence`
   ([`src/be/x64/xa_be_x64_isel_a.aln`](../../../src/be/x64/xa_be_x64_isel_a.aln), verified in
-  [`tests/multi_target/ffi_cptr_atomics_test.aln`](../../../tests/multi_target/ffi_cptr_atomics_test.aln)).
+  [`tests/multi_target/ffi/ffi_cptr_atomics_test.aln`](../../../tests/multi_target/ffi/ffi_cptr_atomics_test.aln)).
   Typed Alien-S hardware I/O `(fence-seq)` -> `(fence io-seq)`
   ([`src/air/rt/xa_air_rt_expand.aln`](../../../src/air/rt/xa_air_rt_expand.aln)) also lowers to
   `mfence` on x86-64, but to `dsb sy` (not `dmb ish`) on AArch64. Because

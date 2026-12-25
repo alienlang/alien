@@ -1,0 +1,643 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/optimizer/opt_h2l_f64_result_f64vec_sroa_test.aln -- Cross-target regression,
+;;; IR/size-pin, and parity suite for:
+;;;   0f: AIR H2L `(f64 x)` specialization on verified `i64`/`int`/typed-vec-ref/`at` operands
+;;;       (zero `rt_b_f64`/`rt_f64_parse_str` pull-in on pure numeric paths; exact string/BigInt/
+;;;       f64/untyped dynamic semantics preserved).
+;;;   0e: Constant-tag jump threading with dominated region-param lifting (`Result f64 str`
+;;;       unboxed `Ok`/`Err` arms, multi-edge `Ok`, nested `match`, escaping/mixed negative cases)
+;;;       and small fixed-size `f64-vec` inline + SROA (pure non-escaping, cold-fallback phi-lane,
+;;;       COW aliasing, escaping, OOB trap, and NaN/-0.0 preservation).
+
+(import str :as s)
+(import sh :as sh)
+(import runner_fixtures :only (count-substr-from wasi-runner-js))
+(import mt_test_helpers :only (air-fn-slice ck400 find-js-rt find-qemu join-path))
+
+;; Pure numeric `(f64 x)` fixture for AIR-L and Wasm32 `-Os` size/symbol pins (zero `rt_b_f64` / `rt_f64_parse_str`).
+(def- f64-num-fixture () -> str
+  (cat
+    "(def f-param ((x i64)) -> f64 (f64 x))\n"
+    "(def f-int ((x int)) -> f64 (f64 x))\n"
+    "(def f-let ((x i64)) -> f64 (let (((y i64) x)) (f64 y)))\n"
+    "(def f-refs ((v64 i64-vec) (v32 i32-vec) (vu8 u8-vec) (i i64)) -> f64\n"
+    "  (f64+ (f64 (i64-vec-ref v64 i))\n"
+    "        (f64+ (f64 (i32-vec-ref v32 i)) (f64 (u8-vec-ref vu8 i)))))\n"
+    "(def f-ats ((v64 i64-vec) (v32 i32-vec) (vu8 u8-vec) (i i64)) -> f64\n"
+    "  (f64+ (f64 (at v64 i)) (f64+ (f64 (at v32 i)) (f64 (at vu8 i)))))\n"
+    "(def main () -> f64\n"
+    "  (let ((v64 (i64-vec-make 4 11)) (v32 (i32-vec-make 4 -7)) (vu8 (u8-vec-make 4 250)))\n"
+    "    (f64+ (f-param 42)\n"
+    "          (f64+ (f-int 99)\n"
+    "                (f64+ (f-let -13)\n"
+    "                      (f64+ (f-refs v64 v32 vu8 0) (f-ats v64 v32 vu8 0)))))))\n"))
+
+;; Minimal `(f64 (at v i))` on `i64-vec` fixture pinning Wasm32 `-Os` absence of `rt_f64_parse_str`.
+(def- f64-wasm-pin-fixture () -> str
+  (cat
+    "(def f-at-i64 ((v i64-vec) (i i64)) -> f64 (f64 (at v i)))\n"
+    "(def f-param-i64 ((x i64)) -> f64 (f64 x))\n"
+    "(def main () -> f64 (f64+ (f-param-i64 42) (f-at-i64 (i64-vec-make 4 7) 0)))\n"))
+
+;; Proven-fixnum boxed `(vec (f64 n))` fixture pinning Wasm32 `-Os` stays inline (zero `rt_b_f64_i64` / `rt_w1d_big_to_f64`).
+(def- f64-fix-vec-fixture () -> str
+  (cat
+    "(def f ((n i64)) (vec (f64 n)))\n"
+    "(def main () !io (print (f 42)))\n"))
+
+;; Tight loop fixture for `0e` Result-arm SROA and small fixed-size `f64-vec` inline+SROA IR pins.
+(def- sroa-ir-pin-fixture () -> str
+  (cat
+    "(import result :as r)\n"
+    "(def- make-mat3 ((a f64) (b f64) (c f64)) -> f64-vec\n"
+    "  (let (((out !f64-vec) (f64-vec-make 9 0.0)))\n"
+    "    (f64-vec-set (f64-vec-set (f64-vec-set out 0 a) 4 b) 8 c)))\n"
+    "(def- checked-div ((x f64) (y f64)) -> (r/Result f64 str)\n"
+    "  (if (f64= y 0.0) (r/Err \"div0\") (r/Ok (f64/ x y))))\n"
+    "(def- unwrap ((v (r/Result f64 str))) -> f64\n"
+    "  (match v ((r/Ok x) x) ((r/Err m) (error m))))\n"
+    "(def hot-loop ((n i64) (i i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((a (f64 (fx+ i 1)))\n"
+    "           (d (unwrap (checked-div a 2.0)))\n"
+    "           (m (make-mat3 d (f64* d 2.0) (f64* d 3.0)))\n"
+    "           (s (f64+ (f64-vec-ref m 0) (f64+ (f64-vec-ref m 4) (f64-vec-ref m 8)))))\n"
+    "      (hot-loop n (fx+ i 1) (f64+ acc s)))))\n"
+    "(def main () -> f64 (hot-loop 100 0 0.0))\n"))
+
+;; Generate a 70-step chained `f64-vec-ref` -> `f64-vec-set` straight-line SROA regression function.
+(def- chain70-steps ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n)
+    acc
+    (let* ((prev (str (fx- i 1)))
+           (cur (str i))
+           (ridx (if (fx= (fxand i 1) 1) "0" "1"))
+           (widx (if (fx= (fxand i 1) 1) "1" "0"))
+           (line (cat "         (x" (cat cur (cat " (f64-vec-ref b" (cat prev (cat " " (cat ridx (cat "))\n         (b" (cat cur (cat " (f64-vec-set b" (cat prev (cat " " (cat widx (cat " x" (cat cur "))\n"))))))))))))))))
+      (chain70-steps (fx+ i 1) n (cat acc line)))))
+
+;; Complete `test-chain70` definition with 70 chained ref->set steps (tests unbounded `subm` flattening).
+(def- chain70-src () -> str
+  (cat "(def- test-chain70 ((a f64)) -> f64\n"
+       "  (let* ((b0 (f64-vec-make 2 a))\n"
+       (chain70-steps 1 70 "")
+       "         (out (f64-vec-ref b70 0)))\n"
+       "    (f64+ out 1.0)))\n"))
+
+;; `0f` positive & negative semantic parity definitions (including `(f64 (bytes-byte 53))` == `5.0`).
+(def- parity-0f-src () -> str
+  (cat
+    "(data (Res a e) (ROk a) (RErr e))\n"
+    ";; 0f positive & negative cases\n"
+    "(def f-i64 ((x i64)) -> f64 (f64 x))\n"
+    "(def f-int ((x int)) -> f64 (f64 x))\n"
+    "(def f-bbyte ((n i64)) -> f64 (f64 (bytes-byte n)))\n"
+    "(def f-bbyte-untyped (n) (f64 (bytes-byte n)))\n"
+    "(def f-let ((x i64)) -> f64 (let (((y i64) (if (fx> x 0) x (fx- 0 x)))) (f64 y)))\n"
+    "(def dyn-f64 (v) (f64 v))\n"
+    "(def test-0f () -> str !try\n"
+    "  (let* ((v64 (i64-vec-set (i64-vec-make 3 0) 0 4611686018427387921))\n"
+    "         (v64b (i64-vec-set v64 1 -9007199254740993))\n"
+    "         (v32 (i32-vec-set (i32-vec-make 2 0) 0 -2147483648))\n"
+    "         (vu8 (u8-vec-set (u8-vec-make 2 0) 0 255))\n"
+    "         (big61 1152921504606846975)\n"
+    "         (neg61 -1152921504606846976)\n"
+    "         (bg 1000000000000000000000000)\n"
+    "         (e1 (xa-try (lambda () (dyn-f64 'bad-sym))))\n"
+    "         (e2 (xa-try (lambda () (dyn-f64 nil)))))\n"
+    "    (cat (str (f64->bits (f-i64 big61))) \",\"\n"
+    "         (str (f64->bits (f-i64 neg61))) \",\"\n"
+    "         (str (f64->bits (f-int 42))) \",\"\n"
+    "         (str (f64->bits (f-int bg))) \",\"\n"
+    "         (str (f64->bits (f-bbyte 53))) \",\"\n"
+    "         (str (f64->bits (f-bbyte-untyped 53))) \",\"\n"
+    "         (str (f64->bits (f64 (bytes-byte 53)))) \",\"\n"
+    "         (str (f64->bits (f-let -1234567))) \",\"\n"
+    "         (str (f64->bits (f64 (i64-vec-ref v64b 0)))) \",\"\n"
+    "         (str (f64->bits (f64 (at v64b 1)))) \",\"\n"
+    "         (str (f64->bits (f64 (i32-vec-ref v32 0)))) \",\"\n"
+    "         (str (f64->bits (f64 (at v32 0)))) \",\"\n"
+    "         (str (f64->bits (f64 (u8-vec-ref vu8 0)))) \",\"\n"
+    "         (str (f64->bits (f64 (at vu8 0)))) \",\"\n"
+    "         (str (f64->bits (f64 \"3.5\"))) \",\"\n"
+    "         (str (f64->bits (f64 \"-1.25e2\"))) \",\"\n"
+    "         (str (f64->bits (f64 bg))) \",\"\n"
+    "         (str (f64->bits (f64 -0.0))) \",\"\n"
+    "         (str (f64->bits (dyn-f64 7))) \",\"\n"
+    "         (str (f64->bits (dyn-f64 \"2.5\"))) \",\"\n"
+    "         (str (f64->bits (dyn-f64 bg))) \",\"\n"
+    "         (str (f64->bits (dyn-f64 1.25))) \",\"\n"
+    "         (if (eq (at e1 0) 'err) \"E1\" \"BAD1\") \",\"\n"
+    "         (if (eq (at e2 0) 'err) \"E2\" \"BAD2\"))))\n"))
+
+;; `0e` positive & negative semantic parity definitions (Result SROA, phi-subm, chain70, `eq` identity).
+(def- parity-0e-src () -> str
+  (cat
+    ";; 0e Part 2a: Result-arm SROA (single-edge, multi-edge Ok/Err, nested match, escaping, mixed)\n"
+    "(def- multi-res ((k i64) (x f64)) -> (Res f64 str)\n"
+    "  (cond\n"
+    "    ((fx= k 0) (ROk (f64+ x 1.5)))\n"
+    "    ((fx= k 1) (ROk (f64* x 2.25)))\n"
+    "    ((fx= k 2) (RErr \"e2\"))\n"
+    "    (t (RErr \"e3\"))))\n"
+    "(def- nested-res ((a i64) (b i64) (x f64)) -> f64\n"
+    "  (match (multi-res a x)\n"
+    "    ((ROk v1)\n"
+    "     (match (multi-res b v1)\n"
+    "       ((ROk v2) (f64+ v1 v2))\n"
+    "       ((RErr m2) (if (equal m2 \"e2\") -20.0 -30.0))))\n"
+    "    ((RErr m1) (if (equal m1 \"e2\") -2.0 -3.0))))\n"
+    "(def- esc-res ((k i64) (x f64)) -> (vec (Res f64 str))\n"
+    "  (vec (multi-res k x)))\n"
+    "(def- mixed-res-sum ((n i64) (i i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((r (multi-res (fxand i 3) (f64 i))))\n"
+    "      (mixed-res-sum n (fx+ i 1)\n"
+    "        (f64+ acc (match r ((ROk v) v) ((RErr m) (f64 (len m)))))))))\n"
+    ";; 0e Part 2b: Small fixed f64-vec inline + SROA (FBIP, COW, phi-subm hot/cold, chain70, eq identity)\n"
+    "(def- make-m3-fbip ((a f64) (b f64) (c f64)) -> f64-vec\n"
+    "  (let (((m !f64-vec) (f64-vec-make 9 0.0)))\n"
+    "    (f64-vec-set (f64-vec-set (f64-vec-set m 0 a) 4 b) 8 c)))\n"
+    "(def- cold-fallback ((x f64)) -> (? f64-vec)\n"
+    "  (if (f64> x 1000.0) (f64-vec-make 9 x) nil))\n"
+    "(def- cold-dyn-v ((n i64) (x f64)) -> f64-vec (f64-vec-make n x))\n"
+    "(def- test-phi-subm-hot ((c bool) (a f64) (b f64)) -> f64\n"
+    "  (let* ((b0 (f64-vec-make 4 a))\n"
+    "         (x (f64-vec-ref b0 0))\n"
+    "         (b1 (f64-vec-set b0 1 x))\n"
+    "         (v (if c b1 (f64-vec-make 4 b))))\n"
+    "    (f64-vec-ref v 1)))\n"
+    "(def- test-phi-subm-cold ((c bool) (a f64) (b f64) (n i64)) -> f64\n"
+    "  (let* ((b0 (f64-vec-make 4 a))\n"
+    "         (x (f64-vec-ref b0 0))\n"
+    "         (b1 (f64-vec-set b0 1 x))\n"
+    "         (v (if c b1 (cold-dyn-v n b))))\n"
+    "    (f64-vec-ref v 1)))\n"
+    "(def- test-eq-id ((a f64)) -> str\n"
+    "  (let* ((x (f64+ a 2.0))\n"
+    "         (m (f64-vec-set (f64-vec-make 2 0.0) 0 x))\n"
+    "         (r (f64-vec-ref m 0)))\n"
+    "    (cat (str (eq r x))\n"
+    "         (str (eq (f64-vec-ref m 0) (f64-vec-ref m 1)))\n"
+    "         (str (equal r x)))))\n"
+    "(def- test-phi-eq-id ((c bool) (a f64) (b f64)) -> str\n"
+    "  (let* ((x (f64+ a 1.0))\n"
+    "         (v (if c (f64-vec-set (f64-vec-make 2 0.0) 1 x) (f64-vec-make 2 b)))\n"
+    "         (r (f64-vec-ref v 1)))\n"
+    "    (cat (str (eq r x)) (str (equal r (if c x b))))))\n"
+    (chain70-src)
+    "(def- hybrid-m3 ((x f64)) -> (Res f64-vec str)\n"
+    "  (let* (((m !f64-vec) (f64-vec-make 9 0.0))\n"
+    "         (v (if (and (fx>= (f64-vec-len m) 9) (f64< x 500.0) (f64> x 0.0))\n"
+    "              (f64-vec-set (f64-vec-set (f64-vec-set m 8 (f64* x 3.0)) 4 (f64* x 2.0)) 0 x)\n"
+    "              (cold-fallback x))))\n"
+    "    (if (null v) (RErr \"bad\") (ROk v))))\n"
+    "(def- test-cow-alias ((a f64) (b f64)) -> f64\n"
+    "  (let* ((v0 (f64-vec-make 4 a))\n"
+    "         (v1 (f64-vec-set v0 1 b))\n"
+    "         (v2 (f64-vec-set v0 1 (f64* b 10.0))))\n"
+    "    (f64+ (f64-vec-ref v0 1) (f64+ (f64-vec-ref v1 1) (f64-vec-ref v2 1)))))\n"
+    "(def- test-esc-vec ((x f64)) -> f64-vec\n"
+    "  (make-m3-fbip x (f64+ x 1.0) (f64+ x 2.0)))\n"
+    "(def test-0e () -> str !try\n"
+    "  (let* ((m1 (make-m3-fbip 1.5 -0.0 (f64/ 0.0 0.0)))\n"
+    "         (h-hot (match (hybrid-m3 10.0) ((ROk v) (f64+ (f64-vec-ref v 0) (f64+ (f64-vec-ref v 4) (f64-vec-ref v 8)))) ((RErr _) -1.0)))\n"
+    "         (h-cold (match (hybrid-m3 2000.0) ((ROk v) (f64+ (f64-vec-ref v 0) (f64+ (f64-vec-ref v 4) (f64-vec-ref v 8)))) ((RErr _) -1.0)))\n"
+    "         (h-err (match (hybrid-m3 -5.0) ((ROk _) 1.0) ((RErr m) (f64 (len m)))))\n"
+    "         (ev (test-esc-vec 3.0))\n"
+    "         (er (at (esc-res 1 4.0) 0))\n"
+    "         (oob1 (xa-try (lambda () (f64-vec-ref (make-m3-fbip 1.0 2.0 3.0) 9))))\n"
+    "         (oob2 (xa-try (lambda () (f64-vec-ref (make-m3-fbip 1.0 2.0 3.0) -10))))\n"
+    "         (neg1 (f64-vec-ref (make-m3-fbip 1.0 2.0 3.0) -1)))\n"
+    "    (cat (str (f64->bits (nested-res 0 1 3.0))) \",\"\n"
+    "         (str (f64->bits (nested-res 1 2 3.0))) \",\"\n"
+    "         (str (f64->bits (nested-res 3 0 3.0))) \",\"\n"
+    "         (str (f64->bits (mixed-res-sum 20 0 0.0))) \",\"\n"
+    "         (str (f64->bits (match er ((ROk v) v) ((RErr _) -9.0)))) \",\"\n"
+    "         (str (f64->bits (f64-vec-ref m1 0))) \",\"\n"
+    "         (str (f64->bits (f64-vec-ref m1 4))) \",\"\n"
+    "         (if (f64= (f64-vec-ref m1 8) (f64-vec-ref m1 8)) \"NOTNAN\" \"NAN\") \",\"\n"
+    "         (str (f64->bits h-hot)) \",\"\n"
+    "         (str (f64->bits h-cold)) \",\"\n"
+    "         (str (f64->bits h-err)) \",\"\n"
+    "         (str (f64->bits (test-cow-alias 2.0 5.0))) \",\"\n"
+    "         (str (f64->bits (f64+ (f64-vec-ref ev 0) (f64-vec-ref ev 8)))) \",\"\n"
+    "         (str (f64->bits neg1)) \",\"\n"
+    "         (str (f64->bits (test-phi-subm-hot t 3.25 7.5))) \",\"\n"
+    "         (str (f64->bits (test-phi-subm-hot nil 3.25 7.5))) \",\"\n"
+    "         (str (f64->bits (test-phi-subm-cold t 4.5 9.25 4))) \",\"\n"
+    "         (str (f64->bits (test-phi-subm-cold nil 4.5 9.25 4))) \",\"\n"
+    "         (str (f64->bits (test-chain70 6.25))) \",\"\n"
+    "         (test-eq-id 1.0) \",\"\n"
+    "         (test-phi-eq-id t 2.5 8.0) \",\"\n"
+    "         (test-phi-eq-id nil 2.5 8.0) \",\"\n"
+    "         (if (eq (at oob1 0) 'err) \"OOB1\" \"BAD_O1\") \",\"\n"
+    "         (if (eq (at oob2 0) 'err) \"OOB2\" \"BAD_O2\"))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (print (cat (test-0f) \"|\" (test-0e)))\n"
+    "  0)\n"))
+
+;; Full cross-target semantic parity fixture covering `0f` positive/negative and `0e` positive/negative cases.
+(def- parity-fixture () -> str (cat (parity-0f-src) (parity-0e-src)))
+
+;; Run a command and return `(ok-bool . trimmed-stdout-or-err)`.
+(def- run-out ((argv (list str))) -> (pair bool str) !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (cons t (s/trim (nth 1 r)))
+      (cons nil (cat (nth 1 r) (cat "\n" (nth 2 r)))))))
+
+;; Run `0f` AIR-L and Wasm32 `-Os` size/symbol pins, returning failure count.
+(def- check-0f-pins ((alien str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-num (join-path tmp "num0f.aln"))
+         (f-o1 (join-path tmp "num0f_o1.airl"))
+         (f-o2 (join-path tmp "num0f_o2.airl"))
+         (f-wp (join-path tmp "wasm_pin.aln"))
+         (f-wasm (join-path tmp "wasm_pin.wasm"))
+         (f-fv (join-path tmp "fix_vec.aln"))
+         (f-fvw (join-path tmp "fix_vec.wasm"))
+         (f-fva (join-path tmp "fix_vec.a64.o"))
+         (_ (write-file f-num (f64-num-fixture)))
+         (_ (write-file f-wp (f64-wasm-pin-fixture)))
+         (_ (write-file f-fv (f64-fix-vec-fixture)))
+         (r1 (run-out (list alien "--file" f-num "-O1" "--emit-air-l" "--out" f-o1)))
+         (r2 (run-out (list alien "--file" f-num "-O2" "--emit-air-l" "--out" f-o2)))
+         (rw (run-out (list alien "--file" f-wp "--target" "wasm32" "-Os" "--out-obj" f-wasm)))
+         (rfw (run-out (list alien "--file" f-fv "--target" "wasm32" "-Os" "--out-obj" f-fvw)))
+         (rfa (run-out (list alien "--file" f-fv "--target" "aarch64-linux" "-Os" "--out-obj" f-fva)))
+         (ir1 (if (car r1) (read-file f-o1) ""))
+         (ir2 (if (car r2) (read-file f-o2) ""))
+         (wbytes (if (car rw) (read-file f-wasm) ""))
+         (fvbytes (if (car rfw) (read-file f-fvw) ""))
+         (fabytes (if (car rfa) (read-file f-fva) ""))
+         (no-rt1 (and (car r1) (fx< (string-find ir1 "(sym rt_b_f64)" 0) 0)))
+         (no-rt2 (and (car r2) (fx< (string-find ir2 "(sym rt_b_f64)" 0) 0)))
+         (no-pstr (and (car rw) (fx< (string-find wbytes "rt_f64_parse_str" 0) 0)))
+         (sz-ok (and (car rw) (fx< (len wbytes) 22000)))
+         (fv-sz-ok (and (car rfw) (fx<= (len fvbytes) 28440)))
+         (fv-no-rt (and (car rfw) (car rfa)
+                        (fx< (string-find fabytes "rt_b_f64_i64" 0) 0)
+                        (fx< (string-find fabytes "rt_w1d_big_to_f64" 0) 0))))
+    (fx+ (ck400 no-rt1 "0f AIR-L -O1: zero rt_b_f64 calls on verified i64/int/vec-ref/at" (cdr r1))
+         (fx+ (ck400 no-rt2 "0f AIR-L -O2: zero rt_b_f64 calls on verified i64/int/vec-ref/at" (cdr r2))
+              (fx+ (ck400 no-pstr "0f Wasm32 -Os: rt_f64_parse_str NOT linked for pure i64/at-i64-vec" (cdr rw))
+                   (fx+ (ck400 sz-ok (cat "0f Wasm32 -Os size pin (< 22 KiB, got " (cat (str (len wbytes)) " B)")) "")
+                        (fx+ (ck400 fv-sz-ok (cat "0f Wasm32 -Os kfix1 inline pin (<= 28440 B, got " (cat (str (len fvbytes)) " B)")) (cdr rfw))
+                             (ck400 fv-no-rt "0f -Os kfix1 inline: zero rt_b_f64_i64 / rt_w1d_big_to_f64 pull-in" (cdr rfa)))))))))
+
+;; Negative pin fixture: tail-returned small `f64-vec` factory (`done-vec`, like `num.ode/rk45-3d-done`) must not inline.
+(def- f64v-tail-esc-fixture () -> str
+  (cat
+    "(def done-vec ((a f64) (b f64) (c f64) (s f64)) -> f64-vec\n"
+    "  (let (((v !f64-vec) (f64-vec-make 6 0.0)))\n"
+    "    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v 0 a) 1 b) 2 c) 3 s)))\n"
+    "(def step-loop ((k i64) (a f64) (b f64) (c f64)) -> f64-vec\n"
+    "  (cond\n"
+    "    ((fx<= k 0) (done-vec a b c 0.0))\n"
+    "    ((f64> a 100.0) (done-vec a b c 1.0))\n"
+    "    ((f64< b -100.0) (done-vec a b c 2.0))\n"
+    "    ((f64> c 100.0) (done-vec a b c 3.0))\n"
+    "    (t (step-loop (fx- k 1) (f64+ a 0.25) (f64- b 0.25) (f64+ c 0.125)))))\n"
+    "(def main () -> f64 (f64-vec-ref (step-loop 10 1.0 2.0 3.0) 0))\n"))
+
+;; Run `0e` AIR-L zero-alloc IR pins on `hot-loop` and negative non-inlining pin on tail-returned `f64-vec` factory.
+(def- check-0e-pins ((alien str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-ir (join-path tmp "sroa_pin.aln"))
+         (f-o2 (join-path tmp "sroa_pin.airl"))
+         (f-te (join-path tmp "f64v_tail_esc.aln"))
+         (f-teo2 (join-path tmp "f64v_tail_esc.airl"))
+         (_ (write-file f-ir (sroa-ir-pin-fixture)))
+         (_ (write-file f-te (f64v-tail-esc-fixture)))
+         (r (run-out (list alien "--lib-dir" "lib" "--file" f-ir "-O2" "--emit-air-l" "--out" f-o2)))
+         (rt (run-out (list alien "--lib-dir" "lib" "--file" f-te "-O2" "--emit-air-l" "--out" f-teo2)))
+         (ir (if (car r) (read-file f-o2) ""))
+         (irt (if (car rt) (read-file f-teo2) ""))
+         (fn-txt (air-fn-slice ir "__air_lam_hot-loop_f64"))
+         (te-txt0 (air-fn-slice irt "__air_lam_step-loop_f64"))
+         (te-txt (if (fx> (len te-txt0) 0) te-txt0 (air-fn-slice irt "step-loop")))
+         (els-p (string-find fn-txt "(block els_1" 0))
+         (els-txt (if (fx>= els-p 0) (sub fn-txt els-p (len fn-txt)) fn-txt))
+         (no-make (and (car r) (fx> (len fn-txt) 0) (fx< (string-find fn-txt "rt_b_f64_vec_make" 0) 0)))
+         (no-set (and (car r) (fx> (len fn-txt) 0) (fx< (string-find fn-txt "f64_vec_set" 0) 0)))
+         (no-alloc (and (car r) (fx>= els-p 0) (fx< (string-find els-txt "l.alloc" 0) 0)))
+         (te-ok (and (car rt) (fx> (len te-txt) 0)
+                     (fx< (string-find te-txt "rt_b_f64_vec_make" 0) 0)
+                     (fx>= (string-find te-txt "done-vec" 0) 0))))
+    (fx+ (ck400 no-make "0e AIR-L -O2: small fixed f64-vec SROA eliminates rt_b_f64_vec_make" fn-txt)
+         (fx+ (ck400 no-set "0e AIR-L -O2: small fixed f64-vec SROA eliminates f64_vec_set" fn-txt)
+              (fx+ (ck400 no-alloc "0e AIR-L -O2: Result+f64-vec hot loop body has zero l.alloc" els-txt)
+                   (ck400 te-ok "0e AIR-L -O2: tail-returned f64-vec factory stays uninlined (no CFG bloat)" te-txt))))))
+
+;; Check x86-64 parity (`alien-eval == -O1 == -O2 == GC64K` + `--verify-ir`), returning `(cons fails expected)`.
+(def- check-x64-parity ((alien str) (aeval str) (src str) (tmp str)) -> (pair i64 str) (!io !fs !exec)
+  (let* ((b1 (join-path tmp "par_x64_o1"))
+         (b2 (join-path tmp "par_x64_o2"))
+         (re (run-out (list aeval "--eval-file" src "--call" "main")))
+         (c1 (run-out (list alien "--lib-dir" "lib" "--file" src "-O1" "--verify-ir" "--bin" b1)))
+         (c2 (run-out (list alien "--lib-dir" "lib" "--file" src "-O2" "--verify-ir" "--bin" b2)))
+         (o1 (if (car c1) (run-out (list b1 "--call" "main")) (cons nil (cdr c1))))
+         (o2 (if (car c2) (run-out (list b2 "--call" "main")) (cons nil (cdr c2))))
+         (og (if (car c2) (run-out (list b2 "--gc-size" "65536" "--call" "main")) (cons nil (cdr c2))))
+         (exp0 (if (car o1) (car (s/split-lines (cdr o1))) ""))
+         (exp (s/trim exp0))
+         (nonempty (and (fx> (len exp) 40) (fx>= (string-find exp "|" 0) 0) (fx< (string-find exp "BAD" 0) 0)
+                        (fx>= (string-find exp ",nilnilt,nilt,nilt," 0) 0)
+                        (fx>= (string-find exp ",4617315517961601024,4617315517961601024,4617315517961601024," 0) 0)))
+         (o2l (if (car o2) (s/trim (car (s/split-lines (cdr o2)))) ""))
+         (ogl (if (car og) (s/trim (car (s/split-lines (cdr og)))) ""))
+         (ev-ok (and (car re) nonempty (fx>= (string-find (cdr re) exp 0) 0)))
+         (f0 (fx+ (ck400 (car c1) "x86-64 -O1 compile + --verify-ir" (cdr c1))
+                  (fx+ (ck400 (car c2) "x86-64 -O2 compile + --verify-ir" (cdr c2))
+                       (fx+ (ck400 (and nonempty (car o1) (car o2) (equal exp o2l)) "x86-64 -O1 == -O2 parity"
+                              (cat exp (cat " vs " o2l)))
+                            (fx+ (ck400 (and nonempty (car o1) (car og) (equal exp ogl)) "x86-64 -O1 == -O2 GC64K parity"
+                                   (cat exp (cat " vs " ogl)))
+                                 (ck400 ev-ok "alien-eval == x86-64 -O1 parity" (cat (cdr re) (cat " vs " exp)))))))))
+    (cons f0 exp)))
+
+;; Check AArch64 parity (`-O1 == -O2 == GC64K == x86-64` + `--verify-ir` under `qemu-aarch64`), returning fail count.
+(def- check-a64-parity ((alien str) (src str) (tmp str) (exp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((b1 (join-path tmp "par_a64_o1"))
+         (b2 (join-path tmp "par_a64_o2"))
+         (c1 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "aarch64-linux" "-O1" "--verify-ir" "--bin" b1)))
+         (c2 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "aarch64-linux" "-O2" "--verify-ir" "--bin" b2)))
+         (fc (fx+ (ck400 (car c1) "AArch64 -O1 compile + --verify-ir" (cdr c1))
+                  (ck400 (car c2) "AArch64 -O2 compile + --verify-ir" (cdr c2))))
+         (qemu (find-qemu)))
+    (if (null qemu)
+      (progn (print "[SKIP] AArch64 execution parity: qemu-aarch64 not found") fc)
+      (let* ((o1 (if (car c1) (run-out (list qemu b1 "--call" "main")) (cons nil (cdr c1))))
+             (o2 (if (car c2) (run-out (list qemu b2 "--call" "main")) (cons nil (cdr c2))))
+             (og (if (car c2) (run-out (list qemu b2 "--gc-size" "65536" "--call" "main")) (cons nil (cdr c2))))
+             (l1 (if (car o1) (s/trim (car (s/split-lines (cdr o1)))) ""))
+             (l2 (if (car o2) (s/trim (car (s/split-lines (cdr o2)))) ""))
+             (lg (if (car og) (s/trim (car (s/split-lines (cdr og)))) "")))
+        (fx+ fc
+             (fx+ (ck400 (and (car o1) (equal l1 exp)) "AArch64 -O1 == x86-64 (qemu-aarch64)" l1)
+                  (fx+ (ck400 (and (car o2) (equal l2 exp)) "AArch64 -O2 == x86-64 (qemu-aarch64)" l2)
+                       (ck400 (and (car og) (equal lg exp)) "AArch64 -O2 GC64K == x86-64 (qemu-aarch64)" lg))))))))
+
+;; Check Wasm32 parity (`wasm32-wasi -O1 == -O2 == GC64K == x86-64` under Node and Bun), returning fail count.
+(def- check-wasm-parity ((alien str) (src str) (tmp str) (exp str)) -> i64 (!io !fs !exec)
+  (let* ((w1 (join-path tmp "par_w32_o1.wasm"))
+         (w2 (join-path tmp "par_w32_o2.wasm"))
+         (wg (join-path tmp "par_w32_gc.wasm"))
+         (rjs (join-path tmp "run_wasi.mjs"))
+         (_ (write-file rjs (wasi-runner-js)))
+         (c1 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "wasm32-wasi" "-O1" "--verify-ir" "--out-obj" w1)))
+         (c2 (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "wasm32-wasi" "-O2" "--verify-ir" "--out-obj" w2)))
+         (cg (run-out (list alien "--lib-dir" "lib" "--file" src "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--out-obj" wg)))
+         (fc (fx+ (ck400 (car c1) "Wasm32 -O1 compile + --verify-ir" (cdr c1))
+                  (fx+ (ck400 (car c2) "Wasm32 -O2 compile + --verify-ir" (cdr c2))
+                       (ck400 (car cg) "Wasm32 -O2 GC64K compile" (cdr cg)))))
+         (node (find-js-rt "ALIEN_NODE" "node"))
+         (bun (find-js-rt "ALIEN_BUN" "bun"))
+         (fn1 (if (null node)
+                (progn (print "[SKIP] Wasm32 Node execution parity: node not found") 0)
+                (let ((o1 (if (car c1) (run-out (list node rjs w1)) (cons nil (cdr c1))))
+                      (o2 (if (car c2) (run-out (list node rjs w2)) (cons nil (cdr c2))))
+                      (og (if (car cg) (run-out (list node rjs wg)) (cons nil (cdr cg)))))
+                  (fx+ (ck400 (and (car o1) (equal (cdr o1) exp)) "Wasm32 -O1 (Node) == x86-64" (cdr o1))
+                       (fx+ (ck400 (and (car o2) (equal (cdr o2) exp)) "Wasm32 -O2 (Node) == x86-64" (cdr o2))
+                            (ck400 (and (car og) (equal (cdr og) exp)) "Wasm32 -O2 GC64K (Node) == x86-64" (cdr og)))))))
+         (fb1 (if (null bun)
+                (progn (print "[SKIP] Wasm32 Bun execution parity: bun not found") 0)
+                (let ((o2 (if (car c2) (run-out (list bun rjs w2)) (cons nil (cdr c2)))))
+                  (ck400 (and (car o2) (equal (cdr o2) exp)) "Wasm32 -O2 (Bun) == x86-64" (cdr o2))))))
+    (fx+ fc (fx+ fn1 fb1))))
+
+;; Build N-branch cond arms for linear compile-time stress tests (Result bypass and OOB f64-vec join).
+(def- cond-arms-src ((i i64) (n i64) (kind str) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let* ((si (str i))
+           (arm (if (equal kind "res")
+                  (cat "    ((fx= k " (cat si (cat ") (ROk (f64+ x " (cat si ".0)))\n"))))
+                  (cat "    ((fx= k " (cat si (cat ") (f64-vec-make 2 (f64+ x " (cat si ".0)))\n")))))))
+      (cond-arms-src (fx+ i 1) n kind (cat acc arm)))))
+
+;; Build `K` 1-block escaping `f64-vec` factory call bindings in O(K) via `string-join`.
+(def- esc-f64v-binds ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let* ((si (str i))
+           (prev (if (fx= i 0) "0.0" (cat "a" (str (fx- i 1)))))
+           (line (cat "    (a" (cat si (cat " (sink (mk3 x) 0 " (cat prev "))\n"))))))
+      (esc-f64v-binds (fx+ i 1) n (cons line acc)))))
+
+;; Build a 1-block caller fixture with `K` escaping calls to an `f64-vec` factory `mk3`.
+(def- esc-f64v-caller-src ((k i64)) -> str
+  (cat "(def- mk3 ((x f64)) -> f64-vec\n"
+       "  (let ((v (f64-vec-make 3 x)))\n"
+       "    (f64-vec-set (f64-vec-set v 1 (f64+ x 1.0)) 2 (f64+ x 2.0))))\n"
+       "(def sink ((v f64-vec) (n i64) (acc f64)) -> f64\n"
+       "  (if (fx<= n 0) (f64+ acc (f64-vec-ref v 0)) (sink v (fx- n 1) acc)))\n"
+       "(def caller ((x f64)) -> f64\n"
+       "  (let* (\n" (esc-f64v-binds 0 k nil)
+       "    ) a" (cat (str (fx- k 1)) "))\n"
+       "(def main () -> f64 (caller 1.0))\n")))
+
+;; Verify linear compile-time on 192-branch unliftable Result bypass, 64-branch OOB f64-vec join,
+;; and 1-block K=256/1024 escaping f64-vec factory calls (O(I+K) def->uses index, zero factory bloat).
+(def- check-linear-compile ((alien str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-res (join-path tmp "lin_res192.aln"))
+         (b-res (join-path tmp "lin_res192"))
+         (f-vec (join-path tmp "lin_f64v64.aln"))
+         (b-vec (join-path tmp "lin_f64v64"))
+         (f-e256 (join-path tmp "esc_f64v_256.aln"))
+         (f-e1024 (join-path tmp "esc_f64v_1024.aln"))
+         (res-src (cat "(data (Res a e) (ROk a) (RErr e))\n"
+                       "(def f ((k i64) (x f64)) -> f64\n"
+                       "  (let ((r (cond\n" (cond-arms-src 0 192 "res" "") "    (t (RErr \"e\")))))\n"
+                       "    (match r ((ROk v) (f64+ v 1.0)) ((RErr _) 0.0))))\n"
+                       "(def main () -> f64 (f 5 1.0))\n"))
+         (vec-src (cat "(def g ((k i64) (x f64)) -> f64\n"
+                       "  (let ((v (cond\n" (cond-arms-src 0 64 "vec" "") "    (t (f64-vec-make 2 x)))))\n"
+                       "    (f64-vec-ref v 3)))\n"
+                       "(def main () -> f64 (g 1 2.0))\n"))
+         (_ (write-file f-res res-src))
+         (_ (write-file f-vec vec-src))
+         (_ (write-file f-e256 (esc-f64v-caller-src 256)))
+         (_ (write-file f-e1024 (esc-f64v-caller-src 1024)))
+         (c1 (run-out (list alien "--file" f-res "-O2" "--verify-ir" "--bin" b-res)))
+         (c2 (run-out (list alien "--file" f-vec "-O2" "--verify-ir" "--bin" b-vec)))
+         (t0 (sys-time-ns))
+         (e256 (run-out (list alien "--file" f-e256 "-O2" "--emit-air-l")))
+         (t1 (sys-time-ns))
+         (e1024 (run-out (list alien "--file" f-e1024 "-O2" "--emit-air-l")))
+         (t2 (sys-time-ns))
+         (dt256 (fx- t1 t0))
+         (dt1024 (fx- t2 t1))
+         (mk256 (if (car e256) (count-substr-from (cdr e256) "rt_b_f64_vec_make" 0 0) 999))
+         (mk1024 (if (car e1024) (count-substr-from (cdr e1024) "rt_b_f64_vec_make" 0 0) 999))
+         (scale-ok (and (car e256) (car e1024) (fx<= mk256 2) (fx<= mk1024 2)
+                        (fx< dt1024 (fx* (if (fx> dt256 1) dt256 1) 8)))))
+    (fx+ (ck400 (car c1) "0e linear compile: 192-branch Result join -O2 --verify-ir" (cdr c1))
+         (fx+ (ck400 (car c2) "0e linear compile: 64-branch OOB f64-vec join -O2 --verify-ir" (cdr c2))
+              (ck400 scale-ok "0e linear compile: 1-block K=256/1024 escaping f64-vec factory calls O(I+K)"
+                  (cat "mk256=" (cat (str mk256) (cat " mk1024=" (cat (str mk1024)
+                    (cat " dt256_ms=" (cat (str (fx/ dt256 1000000))
+                      (cat " dt1024_ms=" (str (fx/ dt1024 1000000))))))))))))))
+
+;; AIR-H fixture: jump threading lifts join param `jv` referenced inside `(h.refine jn (fact (len-of jv)))`.
+(def- airh-h1-lenof-src () -> str
+  (cat "(air-module h1_lift\n"
+       "  (func main ((cond_i i64) (dyn_tag val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps) loop-opt)\n"
+       "    (block entry ((cond_i i64) (dyn_tag val))\n"
+       "      (= (k0 val) (h.const (i 0)) (facts fix))\n"
+       "      (= (k2 val) (h.const (i 2)) (facts fix))\n"
+       "      (= (k3 val) (h.const (i 3)) (facts fix))\n"
+       "      (= (z0 f64) (l.bitcast (type f64) (i 0)))\n"
+       "      (= (zf val) (h.f64.box z0) (facts (kind f64)))\n"
+       "      (= (v1 val) (call.rt (sym rt_b_f64_vec_make) k2 zf) (facts (kind f64-vec)))\n"
+       "      (= (v2 val) (call.rt (sym rt_b_f64_vec_make) k3 zf) (facts (kind f64-vec)))\n"
+       "      (= (t1 val) (h.const (sym ok)))\n"
+       "      (= (c b1) (l.ne cond_i (i 0)))\n"
+       "      (br c (b_left) (b_right)))\n"
+       "    (block b_left () (jump join t1 v1 k2))\n"
+       "    (block b_right () (jump join dyn_tag v2 k3))\n"
+       "    (block join ((tag val) (jv val ((kind f64-vec))) (jn val (fix)))\n"
+       "      (= (tk val) (h.const (sym ok))) (= (eq1 b1) (h.eq tag tk)) (br eq1 (tgt) (errb)))\n"
+       "    (block tgt () (= (nr val) (h.refine jn (fact (len-of jv)))) (ret nr))\n"
+       "    (block errb () (ret k0))))\n"))
+
+;; AIR-H fixtures: straight-line and phi `f64-vec` referenced by `(h.refine n (fact (len-of v)))`.
+(def- airh-h2-straight-src () -> str
+  (cat "(air-module h2_straight\n"
+       "  (func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps) loop-opt)\n"
+       "    (block entry ()\n"
+       "      (= (k2 val) (h.const (i 2)) (facts fix)) (= (k0 val) (h.const (i 0)) (facts fix))\n"
+       "      (= (z0 f64) (l.bitcast (type f64) (i 0))) (= (zf val) (h.f64.box z0) (facts (kind f64)))\n"
+       "      (= (v val) (call.rt (sym rt_b_f64_vec_make) k2 zf) (facts (kind f64-vec)))\n"
+       "      (= (r val) (call.rt (sym rt_b_f64_vec_ref) v k0) (facts (kind f64))) (jump done k2))\n"
+       "    (block done ((n val (fix))) (= (nr val) (h.refine n (fact (len-of v)))) (ret nr))))\n"))
+
+;; AIR-H fixture: phi-parameter `f64-vec` `pv` referenced by `(h.refine n (fact (len-of pv)))`.
+(def- airh-h2-phi-src () -> str
+  (cat "(air-module h2_phi\n"
+       "  (func main ((cond_i i64)) -> (val) (attrs (effects read write alloc move hp trap div) (caps) loop-opt)\n"
+       "    (block entry ((cond_i i64))\n"
+       "      (= (k2 val) (h.const (i 2)) (facts fix)) (= (k0 val) (h.const (i 0)) (facts fix))\n"
+       "      (= (z0 f64) (l.bitcast (type f64) (i 0))) (= (zf val) (h.f64.box z0) (facts (kind f64)))\n"
+       "      (= (c b1) (l.ne cond_i (i 0))) (br c (b_t) (b_f)))\n"
+       "    (block b_t () (= (v1 val) (call.rt (sym rt_b_f64_vec_make) k2 zf) (facts (kind f64-vec))) (jump join v1 k2))\n"
+       "    (block b_f () (= (v2 val) (call.rt (sym rt_b_f64_vec_make) k2 zf) (facts (kind f64-vec))) (jump join v2 k2))\n"
+       "    (block join ((pv val ((kind f64-vec))) (n val (fix)))\n"
+       "      (= (nr val) (h.refine n (fact (len-of pv))))\n"
+       "      (= (r val) (call.rt (sym rt_b_f64_vec_ref) pv k0) (facts (kind f64))) (ret nr))))\n"))
+
+;; Run `xa-air-opt-h-mod` via `alien-compiler-selftest` and verify `--check-facts` via `alien-air-eval` on H1/H2.
+(def- check-airh-facts-pins ((tmp str)) -> i64 (!io !fs !exec)
+  (let ((stbin "build/alien-compiler-selftest")
+        (airev "build/alien-air-eval"))
+    (if (not (and (sh/exec-p stbin) (sh/exec-p airev)))
+      (progn (print "[SKIP] AIR-H --check-facts H1/H2 pins: build/alien-compiler-selftest or build/alien-air-eval not found") 0)
+      (let* ((f1i (join-path tmp "h1_in.air")) (f1o (join-path tmp "h1_out.air"))
+             (f2i (join-path tmp "h2s_in.air")) (f2o (join-path tmp "h2s_out.air"))
+             (f3i (join-path tmp "h2p_in.air")) (f3o (join-path tmp "h2p_out.air"))
+             (_ (write-file f1i (airh-h1-lenof-src)))
+             (_ (write-file f2i (airh-h2-straight-src)))
+             (_ (write-file f3i (airh-h2-phi-src)))
+             (o1 (run-out (list stbin "--call" "xa-air-opt-h-mod-file" "--args" (cat "(\"" f1i "\" \"" f1o "\")"))))
+             (o2 (run-out (list stbin "--call" "xa-air-opt-h-mod-file" "--args" (cat "(\"" f2i "\" \"" f2o "\")"))))
+             (o3 (run-out (list stbin "--call" "xa-air-opt-h-mod-file" "--args" (cat "(\"" f3i "\" \"" f3o "\")"))))
+             (ir1 (if (car o1) (read-file f1o) ""))
+             (h1-lifted (and (car o1) (fx>= (string-find ir1 "(fact (len-of _tt_" 0) 0)))
+             (e1a (if (car o1) (run-out (list airev "--check-facts" "--file" f1o "--call" "main" "--args" "(1 ok)")) (cons nil (cdr o1))))
+             (e1b (if (car o1) (run-out (list airev "--check-facts" "--file" f1o "--call" "main" "--args" "(0 ok)")) (cons nil (cdr o1))))
+             (e1c (if (car o1) (run-out (list airev "--check-facts" "--file" f1o "--call" "main" "--args" "(0 err)")) (cons nil (cdr o1))))
+             (e2 (if (car o2) (run-out (list airev "--check-facts" "--file" f2o "--call" "main" "--args" "()")) (cons nil (cdr o2))))
+             (e3a (if (car o3) (run-out (list airev "--check-facts" "--file" f3o "--call" "main" "--args" "(1)")) (cons nil (cdr o3))))
+             (e3b (if (car o3) (run-out (list airev "--check-facts" "--file" f3o "--call" "main" "--args" "(0)")) (cons nil (cdr o3)))))
+        (fx+ (ck400 (and h1-lifted (car e1a) (equal (cdr e1a) "2") (car e1b) (equal (cdr e1b) "3") (car e1c) (equal (cdr e1c) "0"))
+                 "0e AIR-H --check-facts H1: jump threading rewrites (fact (len-of jv)) -> _tt_*" (cat (cdr e1a) (cat " " (cdr o1))))
+             (fx+ (ck400 (and (car o2) (car e2) (equal (cdr e2) "2"))
+                      "0e AIR-H --check-facts H2a: straight-line f64-vec SROA preserves (fact (len-of v))" (cat (cdr e2) (cat " " (cdr o2))))
+                  (ck400 (and (car o3) (car e3a) (equal (cdr e3a) "2") (car e3b) (equal (cdr e3b) "2"))
+                      "0e AIR-H --check-facts H2b: phi f64-vec SROA preserves (fact (len-of pv))" (cat (cdr e3a) (cat " " (cdr o3))))))))))
+
+;; AIR-H fixture: colon-containing block names `|a:b| -> c -> d` and `a -> |b:c| -> d` test injective cache keys.
+(def- airh-tt-colon-key-src () -> str
+  (cat "(air-module tt_colon_key\n"
+       "  (func main ((cond_i i64) (dyn_tag val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps) loop-opt)\n"
+       "    (block entry ((cond_i i64) (dyn_tag val))\n"
+       "      (= (z0 val) (h.const (i 10)) (facts fix))\n"
+       "      (= (v1 val) (h.const (i 100)) (facts fix))\n"
+       "      (= (v2 val) (h.const (i 200)) (facts fix))\n"
+       "      (= (t_ok val) (h.const (sym ok)))\n"
+       "      (= (c0 b1) (l.ne cond_i (i 0)))\n"
+       "      (br c0 (p2_const) (p2_dyn)))\n"
+       "    (block p1 () (jump |a:b| t_ok))\n"
+       "    (block p2_const () (jump a t_ok v1))\n"
+       "    (block p2_dyn () (jump a dyn_tag v2))\n"
+       "    (block a ((tag2 val) (pay2 val (fix)))\n"
+       "      (= (tk2 val) (h.const (sym ok))) (= (eq2 b1) (h.eq tag2 tk2)) (br eq2 (|b:c|) (p1)))\n"
+       "    (block |b:c| () (jump d z0))\n"
+       "    (block |a:b| ((tag1 val))\n"
+       "      (= (tk1 val) (h.const (sym ok))) (= (eq1 b1) (h.eq tag1 tk1)) (br eq1 (c) (e1)))\n"
+       "    (block c () (= (k9 val) (h.const (i 9)) (facts fix)) (jump d k9))\n"
+       "    (block d ((dp val (fix))) (= (res val) (h.add dp pay2) (facts fix)) (ret res))\n"
+       "    (block e1 () (ret z0))))\n"))
+
+;; AIR-H fixture: `body_0` with `(shape __struct_Foo)` param branching on constant tag must NOT violate C-F1.
+(def- airh-tt-shape-cf1-src () -> str
+  (cat "(air-module tt_shape_cf1\n"
+       "  (func main ((cond_i i64) (dyn_tag val) (s1 val ((shape __struct_Foo))) (s2 val ((shape __struct_Foo)))) -> (val)\n"
+       "    (attrs (effects read write alloc move hp trap div) (caps) loop-opt)\n"
+       "    (block entry ((cond_i i64) (dyn_tag val) (s1 val ((shape __struct_Foo))) (s2 val ((shape __struct_Foo))))\n"
+       "      (= (k0 val) (h.const (i 0)) (facts fix))\n"
+       "      (= (t1 val) (h.const (sym ok)))\n"
+       "      (= (c b1) (l.ne cond_i (i 0)))\n"
+       "      (br c (b_left) (b_right)))\n"
+       "    (block b_left () (jump body_0 t1 s1))\n"
+       "    (block b_right () (jump body_0 dyn_tag s2))\n"
+       "    (block body_0 ((tag val) (jv val ((shape __struct_Foo))))\n"
+       "      (= (tk val) (h.const (sym ok))) (= (eq1 b1) (h.eq tag tk)) (br eq1 (tgt) (errb)))\n"
+       "    (block tgt () (ret jv))\n"
+       "    (block errb () (ret k0))))\n"))
+
+;; Run AIR-H regression tests for injective `:` cache key (`|a:b|->c->d` vs `a->|b:c|->d`) and `body_0` `shape` C-F1 guard.
+(def- check-airh-tt-edge-shape-pins ((tmp str)) -> i64 (!io !fs !exec)
+  (let ((stbin "build/alien-compiler-selftest")
+        (airev "build/alien-air-eval"))
+    (if (not (and (sh/exec-p stbin) (sh/exec-p airev)))
+      (progn (print "[SKIP] AIR-H tt colon-key/shape pins: build/alien-compiler-selftest or build/alien-air-eval not found") 0)
+      (let* ((fci (join-path tmp "tt_colon_in.air")) (fco (join-path tmp "tt_colon_out.air"))
+             (fsi (join-path tmp "tt_shape_in.air")) (fso (join-path tmp "tt_shape_out.air"))
+             (_ (write-file fci (airh-tt-colon-key-src)))
+             (_ (write-file fsi (airh-tt-shape-cf1-src)))
+             (oc (run-out (list stbin "--call" "xa-air-opt-h-mod-file" "--args" (cat "(\"" fci "\" \"" fco "\")"))))
+             (os (run-out (list stbin "--call" "xa-air-opt-h-mod-file" "--args" (cat "(\"" fsi "\" \"" fso "\")"))))
+             (ec1 (if (car oc) (run-out (list airev "--file" fco "--call" "main" "--args" "(1 ok)")) (cons nil (cdr oc))))
+             (ec2 (if (car oc) (run-out (list airev "--file" fco "--call" "main" "--args" "(0 ok)")) (cons nil (cdr oc))))
+             (ec3 (if (car oc) (run-out (list airev "--file" fco "--call" "main" "--args" "(0 err)")) (cons nil (cdr oc))))
+             (es1 (if (car os) (run-out (list airev "--file" fso "--call" "main" "--args" "(1 ok 42 99)")) (cons nil (cdr os))))
+             (es2 (if (car os) (run-out (list airev "--file" fso "--call" "main" "--args" "(0 err 42 99)")) (cons nil (cdr os)))))
+        (fx+ (ck400 (and (car oc) (car ec1) (equal (cdr ec1) "110") (car ec2) (equal (cdr ec2) "210") (car ec3) (equal (cdr ec3) "209"))
+                 "0e AIR-H tt colon-key: |a:b|->c->d vs a->|b:c|->d passes verify + eval" (cat (cdr oc) (cat " " (cdr ec1))))
+             (ck400 (and (car os) (car es1) (equal (cdr es1) "42") (car es2) (equal (cdr es2) "0"))
+                 "0e AIR-H tt shape C-F1: body_0 (shape __struct_Foo) passes verify + eval" (cat (cdr os) (cat " " (cdr es1)))))))))
+
+;; Entry point: run all `0f` and `0e` IR/size pins and cross-target parity checks in an isolated temp dir.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "build/alien")
+        (aeval "build/alien-eval"))
+    (if (not (and (sh/exec-p alien) (sh/exec-p aeval)))
+      (progn (print "[FAIL] build/alien or build/alien-eval not found") 1)
+      (sh/with-temp-dir "alien-opt-0f0e-"
+        (lambda (tmp)
+          (let* ((f0 (check-0f-pins alien tmp))
+                 (f1 (check-0e-pins alien tmp))
+                 (ff (check-airh-facts-pins tmp))
+                 (ft (check-airh-tt-edge-shape-pins tmp))
+                 (fl (check-linear-compile alien tmp))
+                 (par-src (join-path tmp "parity_0f0e.aln"))
+                 (_ (write-file par-src (parity-fixture)))
+                 (xr (check-x64-parity alien aeval par-src tmp))
+                 (f2 (car xr))
+                 (exp (cdr xr))
+                 (f3 (check-a64-parity alien par-src tmp exp))
+                 (f4 (check-wasm-parity alien par-src tmp exp))
+                 (tot (fx+ f0 (fx+ f1 (fx+ ff (fx+ ft (fx+ fl (fx+ f2 (fx+ f3 f4)))))))))
+            (print (cat "opt_h2l_f64_result_f64vec_sroa_test: " (if (fx= tot 0) "PASS" (cat "FAIL (" (cat (str tot) ")")))))
+            (if (fx= tot 0) 0 1)))))))

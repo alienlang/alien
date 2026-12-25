@@ -4,7 +4,7 @@
 ;; 2. 32-bit `bswap32` / `ror32` + mask hi32-dead peepholes across boundary signed/unsigned 32-bit words.
 ;; 3. Narrow-width untagged sum/diff arithmetic and FP-only leaf scalar math.
 ;; 4. Phase 23 `i32-vec` byte-swap/difference loop regression across sizes 0..33 and overlapping offsets
-;;    (for `export-c` MIR vectorizer coverage, see `tests/multi_target/leaf_cabi_parity.aln`).
+;;    (for `export-c` MIR vectorizer coverage, see `tests/multi_target/leaf_cabi/leaf_cabi_parity.aln`).
 
 (def- mix31 ((x i64)) -> i64
   (fx- (fxshl x 5) x))

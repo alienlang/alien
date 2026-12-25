@@ -1047,7 +1047,7 @@
     (xa-be-a64-emit-callback-tramps-loop cbs lib-p tgt-desc fn-lbl-map lse-p nil)))
 
 ;; Hex texts of the x86-64 encodings of code-IR instructions `insts` laid out from address 0 (label alist `lbls`), one
-;; per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/w13c_abi_entry_test).
+;; per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/codegen/w13c_abi_entry_test).
 (def xa-ir-enc-tile-hex (insts lbls)
   (xa-ir-enc-tile-loop insts 0 lbls nil))
 

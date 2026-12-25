@@ -1,5 +1,5 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/pc_w4a3.aln -- Wave 4A-3 classifier-driven C-stack extra arguments (7..10)
-;;; multi-target kernels for tests/multi_target/leaf_cabi_test.aln (docs/ALIEN-LEAF-CABI-DESIGN.md Section 3.8,
+;;; multi-target kernels for tests/multi_target/leaf_cabi/leaf_cabi_test.aln (docs/ALIEN-LEAF-CABI-DESIGN.md Section 3.8,
 ;;; Tests #10, #11, #15a).
 ;;; Build: alien -O2 --lib --strict-c-abi --strict-types --caps ffi --target <tgt> --out-obj <out> --file pc_w4a3.aln
 

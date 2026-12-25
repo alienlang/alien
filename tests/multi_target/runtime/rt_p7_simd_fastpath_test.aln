@@ -1,0 +1,340 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/runtime/rt_p7_simd_fastpath_test.aln -- Cross-target SIMD regressions for Phase 7 runtime SIMD:
+;;;   1. SIMD lexicographic byte compare (rt_w1d_cmp_bytes / rt_w1x_cmp_bytes_avx): AVX2/SSE2/NEON/portable.
+;;;   2. AArch64 NEON i32 range filter count & write (rt_w1x_i32_filter_{count,write}_avx).
+;;;   3. Frameless nursery fast path for vec-append & vec-push (all 5 unboxed typed vecs + boxed + error cases).
+;;;   4. AArch64 NEON byte-equality for rt_w1d_eq_bytes_raw via HAMT long-key lookup.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (run-log-out-err tally-check))
+
+;; Part 1: builders + Candidate 1 (rt_w1d_cmp_bytes via map-keys on strings & slices) + Candidate 4 (HAMT long keys).
+(def- p7-suite-part1 () -> str
+  (cat
+    "(def mk-patch ((n i64) (fill i64) (idx i64) (v i64)) -> str\n"
+    "  (let ((sb (strbuf-new (if (fx< n 32) 32 n))))\n"
+    "    (mk-patch-lp sb 0 n fill idx v)))\n"
+    "(def mk-patch-lp ((sb strbuf) (i i64) (n i64) (fill i64) (idx i64) (v i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-patch-lp (strbuf-push-byte! sb (if (fx= i idx) v fill)) (fx+ i 1) n fill idx v)))\n"
+    "(def str-lt-via-map ((a str) (b str)) -> bool\n"
+    "  (let* ((m (map-put (map-put (make-map) b 2) a 1))\n"
+    "         (ks (map-keys m)))\n"
+    "    (and (fx= (length ks) 2) (equal (nth 0 ks) a) (equal (nth 1 ks) b))))\n"
+    "(def slice-lt-via-map ((a str) (b str)) -> bool\n"
+    "  (let* ((sa (slice a 0 (len a))) (sb (slice b 0 (len b)))\n"
+    "         (m (map-put (map-put (make-map) sb 2) sa 1))\n"
+    "         (ks (map-keys m)))\n"
+    "    (and (fx= (length ks) 2) (equal (nth 0 ks) sa) (equal (nth 1 ks) sb))))\n"
+    "(def chk-c1-off ((n i64) (off i64)) -> bool\n"
+    "  (let ((a (mk-patch n 65 off 65))\n"
+    "        (b (mk-patch n 65 off 66))\n"
+    "        (lo (mk-patch n 65 off 0))\n"
+    "        (mid1 (mk-patch n 65 off 127))\n"
+    "        (mid2 (mk-patch n 65 off 128))\n"
+    "        (hi (mk-patch n 65 off 255)))\n"
+    "    (and (str-lt-via-map a b) (slice-lt-via-map a b)\n"
+    "         (str-lt-via-map lo mid1) (str-lt-via-map mid1 mid2) (str-lt-via-map mid2 hi)\n"
+    "         (str-lt-via-map lo hi))))\n"
+    "(def chk-c1-all-off ((n i64) (off i64)) -> bool\n"
+    "  (if (fx>= off n) t (if (chk-c1-off n off) (chk-c1-all-off n (fx+ off 1)) nil)))\n"
+    "(def chk-c1-len ((n i64)) -> bool\n"
+    "  (let* ((s0 (mk-patch n 65 -1 65))\n"
+    "         (s1 (mk-patch (fx+ n 1) 65 -1 65))\n"
+    "         (pfx-ok (and (str-lt-via-map s0 s1) (slice-lt-via-map s0 s1))))\n"
+    "    (if (not pfx-ok) nil\n"
+    "      (if (fx= n 0) t\n"
+    "        (if (fx<= n 40) (chk-c1-all-off n 0)\n"
+    "          (and (chk-c1-off n 0) (chk-c1-off n 1) (chk-c1-off n 7) (chk-c1-off n 8)\n"
+    "               (chk-c1-off n 15) (chk-c1-off n 16) (chk-c1-off n 31) (chk-c1-off n 32)\n"
+    "               (chk-c1-off n (fx- n 17)) (chk-c1-off n (fx- n 16)) (chk-c1-off n (fx- n 9))\n"
+    "               (chk-c1-off n (fx- n 8)) (chk-c1-off n (fx- n 1))))))))\n"
+    "(def chk-c1-lp ((n i64) (lim i64)) -> bool\n"
+    "  (if (fx> n lim) t (if (chk-c1-len n) (chk-c1-lp (fx+ n 1) lim) nil)))\n"
+    "(def chk-c4-len ((n i64)) -> bool\n"
+    "  (let* ((k1 (mk-patch n 77 -1 77))\n"
+    "         (k1b (mk-patch n 77 -1 77))\n"
+    "         (m (map-put (make-map) k1 (fx+ n 100)))\n"
+    "         (ok1 (and (map-has m k1b) (fx= (map-get m k1b) (fx+ n 100)))))\n"
+    "    (if (or (not ok1) (fx= n 0)) ok1\n"
+    "      (let ((k-beg (mk-patch n 77 0 78))\n"
+    "            (k-mid (mk-patch n 77 (fx/ n 2) 78))\n"
+    "            (k-end (mk-patch n 77 (fx- n 1) 78)))\n"
+    "        (and (not (map-has m k-beg)) (not (map-has m k-mid)) (not (map-has m k-end)))))))\n"
+    "(def chk-c4-lp ((n i64) (lim i64)) -> bool\n"
+    "  (if (fx> n lim) t (if (chk-c4-len n) (chk-c4-lp (fx+ n 1) lim) nil)))\n"))
+
+;; Part 2: Candidate 2 (i32-vec-filter-range & i32-vec-filter-sel across short, >4096 2-pass, and INT32_MIN/MAX).
+(def- p7-suite-part2 () -> str
+  (cat
+    "(def fill-i32-pat ((v i32-vec) (i i64) (n i64)) -> i32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((val (if (fx= (fxmod i 11) 0) -2147483648\n"
+    "                 (if (fx= (fxmod i 11) 1) 2147483647\n"
+    "                   (fx- (fxmod (fx* i 37) 200) 100)))))\n"
+    "      (fill-i32-pat (i32-vec-set v i val) (fx+ i 1) n))))\n"
+    "(def chk-filt-match ((v i32-vec) (out i32-vec) (i i64) (hi i64) (k i64) (mn i64) (mx i64)) -> bool\n"
+    "  (if (fx>= i hi) (fx= k (len out))\n"
+    "    (let ((x (at v i)))\n"
+    "      (if (and (fx>= x mn) (fx<= x mx))\n"
+    "        (if (and (fx< k (len out)) (fx= (at out k) i))\n"
+    "          (chk-filt-match v out (fx+ i 1) hi (fx+ k 1) mn mx) nil)\n"
+    "        (chk-filt-match v out (fx+ i 1) hi k mn mx)))))\n"
+    "(def chk-c2-case ((v i32-vec) (lo i64) (hi i64) (mn i64) (mx i64)) -> bool\n"
+    "  (let ((out (i32-vec-filter-range v lo hi mn mx)))\n"
+    "    (chk-filt-match v out lo hi 0 mn mx)))\n"
+    "(def chk-c2-len ((n i64)) -> bool\n"
+    "  (let ((v (fill-i32-pat (i32-vec-make n 0) 0 n))\n"
+    "        (lo (if (fx> n 3) 2 0)))\n"
+    "    (and (chk-c2-case v 0 n -50 50)\n"
+    "         (chk-c2-case v lo n -2147483648 -2147483648)\n"
+    "         (chk-c2-case v 0 n 2147483647 2147483647)\n"
+    "         (chk-c2-case v 0 n -2147483648 2147483647)\n"
+    "         (chk-c2-case v 0 n 500 600)\n"
+    "         (chk-c2-case v 0 n 10 -10))))\n"
+    "(def chk-c2-lp ((n i64) (lim i64)) -> bool\n"
+    "  (if (fx> n lim) t (if (chk-c2-len n) (chk-c2-lp (fx+ n 1) lim) nil)))\n"
+    "(def chk-c2-sel () -> bool\n"
+    "  (let* ((v (fill-i32-pat (i32-vec-make 64 0) 0 64))\n"
+    "         (sel (i32-vec-filter-range v 0 64 -20 40))\n"
+    "         (sub (i32-vec-filter-sel v sel -10 20))\n"
+    "         (exp (i32-vec-filter-range v 0 64 -10 20)))\n"
+    "    (equal sub exp)))\n"
+    "(def chk-c2 () -> bool\n"
+    "  (and (chk-c2-lp 0 35) (chk-c2-len 129) (chk-c2-len 5000) (chk-c2-sel)))\n"))
+
+;; Part 3: Candidate 3 (vec-append & vec-push across all 5 unboxed typed vecs + boxed + error cases) + runners.
+(def- p7-suite-part3 () -> str
+  (cat
+    "(def mk-i64v ((n i64) (b i64)) -> i64-vec (mk-i64v-lp (i64-vec-make n 0) 0 n b))\n"
+    "(def mk-i64v-lp ((v i64-vec) (i i64) (n i64) (b i64)) -> i64-vec\n"
+    "  (if (fx>= i n) v (mk-i64v-lp (i64-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n"
+    "(def mk-f64v ((n i64) (b i64)) -> f64-vec (mk-f64v-lp (f64-vec-make n 0.0) 0 n b))\n"
+    "(def mk-f64v-lp ((v f64-vec) (i i64) (n i64) (b i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v (mk-f64v-lp (f64-vec-set v i (f64 (fx+ b i))) (fx+ i 1) n b)))\n"
+    "(def mk-f32v ((n i64) (b i64)) -> f32-vec (mk-f32v-lp (f32-vec-make n 0.0) 0 n b))\n"
+    "(def mk-f32v-lp ((v f32-vec) (i i64) (n i64) (b i64)) -> f32-vec\n"
+    "  (if (fx>= i n) v (mk-f32v-lp (f32-vec-set v i (f64 (fx+ b i))) (fx+ i 1) n b)))\n"
+    "(def mk-i32v ((n i64) (b i64)) -> i32-vec (mk-i32v-lp (i32-vec-make n 0) 0 n b))\n"
+    "(def mk-i32v-lp ((v i32-vec) (i i64) (n i64) (b i64)) -> i32-vec\n"
+    "  (if (fx>= i n) v (mk-i32v-lp (i32-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n"
+    "(def mk-u8v ((n i64) (b i64)) -> u8-vec (mk-u8v-lp (u8-vec-make n 0) 0 n b))\n"
+    "(def mk-u8v-lp ((v u8-vec) (i i64) (n i64) (b i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v (mk-u8v-lp (u8-vec-set v i (fxmod (fx+ b i) 256)) (fx+ i 1) n b)))\n"
+    "(def chk-c3-append ((na i64) (nb i64)) -> bool\n"
+    "  (let* ((tot (fx+ na nb))\n"
+    "         (ai (mk-i64v na 10)) (bi (mk-i64v nb (fx+ 10 na))) (ci (vec-append ai bi))\n"
+    "         (af (mk-f64v na 10)) (bf (mk-f64v nb (fx+ 10 na))) (cf (vec-append af bf))\n"
+    "         (as (mk-f32v na 10)) (bs (mk-f32v nb (fx+ 10 na))) (cs (vec-append as bs))\n"
+    "         (a3 (mk-i32v na 10)) (b3 (mk-i32v nb (fx+ 10 na))) (c3 (vec-append a3 b3))\n"
+    "         (au (mk-u8v na 10))  (bu (mk-u8v nb (fx+ 10 na)))  (cu (vec-append au bu))\n"
+    "         (ab (vec 1 2)) (bb (vec 3 4)) (cb (vec-append ab bb)))\n"
+    "    (and (equal ci (mk-i64v tot 10)) (equal cf (mk-f64v tot 10))\n"
+    "         (equal cs (mk-f32v tot 10)) (equal c3 (mk-i32v tot 10))\n"
+    "         (equal cu (mk-u8v tot 10))  (equal cb (vec 1 2 3 4)))))\n"
+    "(def chk-c3-push ((n i64)) -> bool\n"
+    "  (let* ((vi (vec-push (mk-i64v n 5) (fx+ 5 n)))\n"
+    "         (vf (vec-push (vec-push (mk-f64v n 5) (f64 (fx+ 5 n))) (fx+ 6 n)))\n"
+    "         (vs (vec-push (vec-push (mk-f32v n 5) (f64 (fx+ 5 n))) (fx+ 6 n)))\n"
+    "         (v3 (vec-push (vec-push (mk-i32v n 5) -2147483648) 2147483647))\n"
+    "         (vu (vec-push (vec-push (mk-u8v n 5) 0) 255))\n"
+    "         (vb (vec-push (vec \"a\" \"b\") \"c\")))\n"
+    "    (and (equal vi (mk-i64v (fx+ n 1) 5))\n"
+    "         (equal vf (mk-f64v (fx+ n 2) 5))\n"
+    "         (equal vs (mk-f32v (fx+ n 2) 5))\n"
+    "         (fx= (len v3) (fx+ n 2)) (fx= (at v3 n) -2147483648) (fx= (at v3 (fx+ n 1)) 2147483647)\n"
+    "         (fx= (len vu) (fx+ n 2)) (fx= (at vu n) 0) (fx= (at vu (fx+ n 1)) 255)\n"
+    "         (equal vb (vec \"a\" \"b\" \"c\")))))\n"
+    "(def chk-c3 () -> bool\n"
+    "  (and (chk-c3-append 0 0) (chk-c3-append 0 5) (chk-c3-append 5 0)\n"
+    "       (chk-c3-append 3 5) (chk-c3-append 17 29) (chk-c3-append 100 200) (chk-c3-append 400 400)\n"
+    "       (chk-c3-push 0) (chk-c3-push 1) (chk-c3-push 7) (chk-c3-push 33) (chk-c3-push 300)))\n"
+    "(def run-p7-pure () -> i64\n"
+    "  (if (and (chk-c1-lp 0 130) (chk-c1-len 256) (chk-c1-len 4096)\n"
+    "           (chk-c2) (chk-c3)\n"
+    "           (chk-c4-lp 0 130) (chk-c4-len 256) (chk-c4-len 512)) 1 0))\n"
+    "(def run-p7-sb () -> i64\n"
+    "  (if (and (chk-c1-lp 0 40) (chk-c1-len 128) (chk-c2-lp 0 20) (chk-c2-sel)\n"
+    "           (chk-c3-append 5 11) (chk-c3-push 9) (chk-c4-lp 0 40)) 1 0))\n"))
+
+;; CLI-only runtime error checks (uses try/catch, omitted from --wasm-no-eh and --sandbox).
+(def- p7-suite-cli-errs () -> str
+  (cat
+    "(def dyn-any ((x any)) -> any x)\n"
+    "(def chk-c3-errs () -> bool !try\n"
+    "  (let ((e1 (eq (at (xa-try (lambda () (vec-append (dyn-any (mk-i64v 2 0)) (dyn-any (mk-i32v 2 0))))) 0) 'err))\n"
+    "        (e2 (eq (at (xa-try (lambda () (vec-append (dyn-any 42) (dyn-any (mk-i64v 1 0))))) 0) 'err))\n"
+    "        (e3 (eq (at (xa-try (lambda () (vec-push (mk-i32v 2 0) 2147483648))) 0) 'err))\n"
+    "        (e4 (eq (at (xa-try (lambda () (vec-push (mk-u8v 2 0) 256))) 0) 'err))\n"
+    "        (e5 (eq (at (xa-try (lambda () (vec-push (mk-u8v 2 0) -1))) 0) 'err))\n"
+    "        (e6 (eq (at (xa-try (lambda () (vec-push (dyn-any (mk-i64v 2 0)) (dyn-any \"bad\")))) 0) 'err)))\n"
+    "    (and e1 e2 e3 e4 e5 e6)))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let ((r (if (and (fx= (run-p7-pure) 1) (chk-c3-errs)) 1 0)))\n"
+    "    (print (if (fx= r 1) \"OK_P7_SIMD\" \"FAIL_P7_SIMD\"))\n"
+    "    (if (fx= r 1) 0 1)))\n"))
+
+;; Minimal Node.js V8 Wasm32 runner with fail-closed --assert-no-simd bytecode verification for p7_run_all().
+(def- p7-wasm-js () -> str
+  (cat
+    "import { readFileSync } from 'node:fs';\n"
+    "const bytes = readFileSync(process.argv[2]);\n"
+    "const noSimd = process.argv[3] === '--assert-no-simd';\n"
+    "if (!WebAssembly.validate(bytes)) throw new Error('validate failed');\n"
+    "function verifyNoSimd(b) {\n"
+    "  if (b.length < 8 || b[0] !== 0 || b[1] !== 97 || b[2] !== 115 || b[3] !== 109) throw new Error('bad wasm magic');\n"
+    "  let p = 8, v128 = 0, simd = 0;\n"
+    "  const u = () => { let r = 0, s = 0, x; do { if (p >= b.length) throw new Error('eof'); x = b[p++]; r += (x & 127) * (2 ** s); s += 7; } while (x & 128); return r; };\n"
+    "  const s33 = () => { let r = 0n, s = 0n, x; do { if (p >= b.length) throw new Error('eof'); x = b[p++]; r |= BigInt(x & 127) << s; s += 7n; } while (x & 128); return (x & 64) ? (r | -(1n << s)) : r; };\n"
+    "  const vt = () => { if (p >= b.length) throw new Error('eof'); const t = b[p++]; if (t === 0x7b) v128++; else if (t !== 0x7f && t !== 0x7e && t !== 0x7d && t !== 0x7c && t !== 0x70 && t !== 0x6f) throw new Error('unsupported valtype 0x' + t.toString(16)); };\n"
+    "  const bt = () => { if (p >= b.length) throw new Error('eof'); const t = b[p]; if (t === 0x40) p++; else if (t >= 0x6f && t <= 0x7f) vt(); else if (s33() < 0) throw new Error('unsupported blocktype'); };\n"
+    "  while (p < b.length) {\n"
+    "    const id = b[p++], sz = u(), end = p + sz;\n"
+    "    if (end > b.length) throw new Error('section overrun');\n"
+    "    if (![0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].includes(id)) throw new Error('unsupported section ' + id);\n"
+    "    if (id === 1) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        if (b[p++] !== 0x60) throw new Error('bad functype');\n"
+    "        for (let k = u(); k > 0; k--) vt();\n"
+    "        for (let k = u(); k > 0; k--) vt();\n"
+    "      }\n"
+    "    } else if (id === 6) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        vt();\n"
+    "        const mut = b[p++];\n"
+    "        if (mut !== 0 && mut !== 1) throw new Error('bad global mut');\n"
+    "        while (p < end && b[p] !== 0x0b) {\n"
+    "          const op = b[p++];\n"
+    "          if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd0 || op === 0xd2) s33();\n"
+    "          else if (op === 0x43) p += 4;\n"
+    "          else if (op === 0x44) p += 8;\n"
+    "          else if (op === 0xfd) { simd++; if (u() === 12) p += 16; else throw new Error('bad global 0xfd'); }\n"
+    "          else throw new Error('bad global op 0x' + op.toString(16));\n"
+    "        }\n"
+    "        if (p >= end || b[p++] !== 0x0b) throw new Error('bad global end');\n"
+    "      }\n"
+    "    } else if (id === 10) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        const bsz = u(), bend = p + bsz;\n"
+    "        if (bend > end) throw new Error('body overrun');\n"
+    "        for (let lc = u(); lc > 0; lc--) { u(); vt(); }\n"
+    "        while (p < bend) {\n"
+    "          const op = b[p++];\n"
+    "          if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x19 || op === 0x1a || op === 0x1b || op === 0xd1 || (op >= 0x45 && op <= 0xc4)) {}\n"
+    "          else if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) bt();\n"
+    "          else if ((op >= 0x07 && op <= 0x09) || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12 || op === 0x18 || op === 0xd2) u();\n"
+    "          else if (op === 0xd0) s33();\n"
+    "          else if (op === 0x0e) { const m = u(); for (let i = 0; i <= m; i++) u(); }\n"
+    "          else if (op === 0x11 || op === 0x13) { u(); u(); }\n"
+    "          else if (op === 0x1c) { for (let k = u(); k > 0; k--) vt(); }\n"
+    "          else if (op >= 0x20 && op <= 0x26) u();\n"
+    "          else if (op >= 0x28 && op <= 0x3e) { if (u() & 0x40) throw new Error('multi-memory memarg'); u(); }\n"
+    "          else if (op === 0x3f || op === 0x40) { if (b[p++] !== 0) throw new Error('non-zero memidx'); }\n"
+    "          else if (op === 0x41 || op === 0x42) s33();\n"
+    "          else if (op === 0x43) p += 4;\n"
+    "          else if (op === 0x44) p += 8;\n"
+    "          else if (op === 0xfc) {\n"
+    "            const sub = u();\n"
+    "            if (sub <= 7) {}\n"
+    "            else if (sub === 8 || sub === 10 || sub === 12 || sub === 14) { u(); u(); }\n"
+    "            else if (sub <= 17) u();\n"
+    "            else throw new Error('bad 0xfc sub 0x' + sub.toString(16));\n"
+    "          } else if (op === 0xfd) {\n"
+    "            simd++;\n"
+    "            const sub = u();\n"
+    "            if (sub <= 11 || sub === 92 || sub === 93) { if (u() & 0x40) throw new Error('multi-memory simd memarg'); u(); }\n"
+    "            else if (sub === 12 || sub === 13) p += 16;\n"
+    "            else if (sub >= 21 && sub <= 34) p++;\n"
+    "            else if (sub >= 84 && sub <= 91) { if (u() & 0x40) throw new Error('multi-memory simd memarg'); u(); p++; }\n"
+    "          } else throw new Error('unknown op 0x' + op.toString(16));\n"
+    "        }\n"
+    "        if (p !== bend) throw new Error('body length mismatch');\n"
+    "      }\n"
+    "    }\n"
+    "    if ((id === 1 || id === 6 || id === 10) && p !== end) throw new Error('section length mismatch');\n"
+    "    p = end;\n"
+    "  }\n"
+    "  if (v128 !== 0 || simd !== 0) throw new Error(`expected 0 SIMD in --wasm-no-simd, got v128=${v128} simd=${simd}`);\n"
+    "}\n"
+    "if (noSimd) verifyNoSimd(bytes);\n"
+    "const { instance } = await WebAssembly.instantiate(bytes, {\n"
+    "  env: { alien_host_write: () => 0, alien_host_time_ns: () => 0n, alien_host_exit: (c) => { throw new Error('exit ' + c); } }\n"
+    "});\n"
+    "const e = instance.exports;\n"
+    "if (e.alien_lib_init() !== 0) throw new Error('init failed');\n"
+    "const r = e.p7_run_all();\n"
+    "e.alien_lib_shutdown();\n"
+    "console.log('WASM_RES=' + r);\n"
+    "if (r !== 1n) process.exit(1);\n"))
+
+;; Run all P7-2 SIMD fastpath tests across x86-64, GC64K, sandbox mode 2, qemu-aarch64, Wasm32 Node V8, and Win64 COFF.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-rt-p7-simd"
+    (lambda ((dir str))
+      (let* ((core (cat (p7-suite-part1) (p7-suite-part2) (p7-suite-part3)))
+             (cli-aln (cat dir "/p7_cli.aln"))
+             (pure-aln (cat dir "/p7_pure.aln"))
+             (lib-aln (cat dir "/p7_lib.aln"))
+             (wasm-js (cat dir "/run_wasm.mjs"))
+             (bin-x64 (cat dir "/p7.x64"))
+             (bin-a64 (cat dir "/p7.a64"))
+             (obj-win (cat dir "/p7_win.obj"))
+             (obj-wasm (cat dir "/p7.wasm"))
+             (obj-wasm-ns (cat dir "/p7_nosimd.wasm"))
+             (_ (write-file cli-aln (cat core (p7-suite-cli-errs))))
+             (_ (write-file pure-aln core))
+             (_ (write-file lib-aln (cat core "(export-c \"p7_run_all\" run-p7-pure () -> i64)\n")))
+             (_ (write-file wasm-js (p7-wasm-js)))
+             (st (cons 0 0))
+             ;; 1. x86-64 -O2 standalone + GC64K
+             (bx64 (run-log-out-err "build x64" (list "./build/alien" "-O2" "--file" cli-aln "--out-elf" bin-x64)))
+             (st (tally-check st "x86-64 -O2 build" (fx= (nth 0 bx64) 0)))
+             (rx64 (if (fx= (nth 0 bx64) 0) (run-log-out-err "run x64" (list bin-x64 "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 live parity (all 4 P7-2 candidates + error cases)"
+                   (and (fx= (nth 0 rx64) 0) (equal (s/trim (nth 1 rx64)) "OK_P7_SIMD\n0"))))
+             (rgc (if (fx= (nth 0 bx64) 0) (run-log-out-err "run gc64k" (list bin-x64 "--gc-size" "65536" "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 GC64K nursery-overflow slow path"
+                   (and (fx= (nth 0 rgc) 0) (equal (s/trim (nth 1 rgc)) "OK_P7_SIMD\n0"))))
+             ;; 2. Sandbox mode 2
+             (rsb (run-log-out-err "sandbox mode 2"
+                    (list "./build/alien" "--compiler" "./build/alien-compiler" "--sandbox"
+                          "--max-steps" "50000000" "--max-bytes" "67108864"
+                          "--jit-aln" pure-aln "--run" "run-p7-sb")))
+             (st (tally-check st "sandbox mode 2 parity"
+                   (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "1"))))
+             ;; 3. AArch64 ELF + live qemu-aarch64
+             (ba64 (run-log-out-err "build a64" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" cli-aln "--out-elf" bin-a64)))
+             (st (tally-check st "aarch64-linux -O2 ELF build" (fx= (nth 0 ba64) 0)))
+             (qemu (or (sh/find-qemu-aarch64) (sh/getenv "QEMU_AARCH64")))
+             (st (if (and (fx= (nth 0 ba64) 0) (stringp qemu) (sh/exec-p qemu))
+                   (let ((rq (run-log-out-err "qemu a64" (list qemu bin-a64 "--call" "main"))))
+                     (tally-check st "aarch64-linux live parity under qemu-aarch64"
+                       (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_P7_SIMD\n0"))))
+                   (progn (print "  [SKIP] qemu-aarch64 not found") st)))
+             ;; 4. Wasm32 --lib + live Node V8 (default and --wasm-no-simd with fail-closed 0-SIMD bytecode proof)
+             (bwasm (run-log-out-err "build wasm32" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--file" lib-aln "--out-obj" obj-wasm)))
+             (st (tally-check st "wasm32-unknown-unknown --lib build" (fx= (nth 0 bwasm) 0)))
+             (node (sh/which "node"))
+             (st (if (and (fx= (nth 0 bwasm) 0) (not (null node)))
+                   (let ((rn (run-log-out-err "node wasm32" (list node wasm-js obj-wasm))))
+                     (tally-check st "wasm32 live parity under Node V8"
+                       (and (fx= (nth 0 rn) 0) (equal (s/trim (nth 1 rn)) "WASM_RES=1"))))
+                   (progn (print "  [SKIP] node not found") st)))
+             (st (if (and (fx= (nth 0 bwasm) 0) (not (null node)))
+                   (let ((rneg (sys-exec (list node wasm-js obj-wasm "--assert-no-simd") "")))
+                     (tally-check st "wasm32 default SIMD build rejected by --assert-no-simd negative control"
+                       (and (not (fx= (nth 0 rneg) 0)) (fx>= (string-find (nth 2 rneg) "expected 0 SIMD" 0) 0))))
+                   (progn (print "  [SKIP] node not found") st)))
+             (bwasm-ns (run-log-out-err "build wasm32 no-simd" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-tail-call" "--wasm-no-simd" "--file" lib-aln "--out-obj" obj-wasm-ns)))
+             (st (tally-check st "wasm32-unknown-unknown --wasm-no-simd --lib build" (fx= (nth 0 bwasm-ns) 0)))
+             (st (if (and (fx= (nth 0 bwasm-ns) 0) (not (null node)))
+                   (let ((rn2 (run-log-out-err "node wasm32 no-simd" (list node wasm-js obj-wasm-ns "--assert-no-simd"))))
+                     (tally-check st "wasm32 --wasm-no-simd live parity + 0-SIMD bytecode proof under Node V8"
+                       (and (fx= (nth 0 rn2) 0) (equal (s/trim (nth 1 rn2)) "WASM_RES=1"))))
+                   (progn (print "  [SKIP] node not found") st)))
+             ;; 5. Win64 COFF --lib build
+             (bwin (run-log-out-err "build win64" (list "./build/alien" "--lib" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" lib-aln "--out-obj" obj-win)))
+             (st (tally-check st "x86-64-pc-windows-msvc --lib COFF build" (fx= (nth 0 bwin) 0))))
+        (print (cat "=== rt_p7_simd_fastpath_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+        (if (fx= (cdr st) 0) 0 1)))))

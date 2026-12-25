@@ -1,0 +1,1364 @@
+#!/usr/bin/env alien-run
+;;; Wasm32 runtime dead-stripping, binary-size ratchets, and hostile x86-64 parity test.
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/wasm32/wasm32_rt_diet_test.aln
+
+;; Return trimmed stdout of a command or error with its stderr.
+(import testkit :as tk)
+(import runner_fixtures :only (trim-trailing-crlf command-v-or-home))
+
+(def- wd-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "wasm32_rt_diet_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover an executable by checking PATH and a vetted $HOME/bin without hardcoded user paths.
+(def- wd-find-bin ((name str)) -> str (!fs-ro !exec)
+  (command-v-or-home name (list (cat "bin/" name))))
+
+;; Return the last non-empty line of string `s`.
+(def- wd-last-line ((s str)) -> str
+  (let* ((t0 (trim-trailing-crlf s))
+         (n (len t0)))
+    (wd-last-line-scan t0 (- n 1) n)))
+
+;; Tail-recursive backwards scan finding the last newline in `s`.
+(def- wd-last-line-scan ((s str) (i i64) (n i64)) -> str
+  (cond
+    ((< i 0) s)
+    ((= (byte s i) 10) (sub s (+ i 1) n))
+    (t (wd-last-line-scan s (- i 1) n))))
+
+;; Measure `(list raw-bytes gz9-bytes)` for a compiled Wasm file using gzip -9.
+(def- wd-measure-size ((path str)) -> (list i64) !exec
+  (let* ((raw-s (trim-trailing-crlf (wd-exec-ok "wc-raw" (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")))))
+         (gz-s (trim-trailing-crlf (wd-exec-ok "gzip-9" (list "sh" "-c" (cat "gzip -9 -c \"" path "\" | wc -c | tr -d ' '"))))))
+    (list (int raw-s) (int gz-s))))
+
+;; Assert raw and gz9 byte ceilings for one Wasm build and print a summary line.
+(def- wd-check-size ((label str) (path str) (max-raw i64) (max-gz i64)) -> i64 (!io !exec)
+  (let* ((sz (wd-measure-size path))
+         (raw (at sz 0))
+         (gz (at sz 1)))
+    (if (> raw max-raw)
+      (error (cat label ": raw " (str raw) " B exceeds ceiling " (str max-raw) " B")))
+    (if (> gz max-gz)
+      (error (cat label ": gz9 " (str gz) " B exceeds ceiling " (str max-gz) " B")))
+    (print (cat "[PASS] size " label ": raw=" (str raw) " B (<= " (str max-raw) "), gz9=" (str gz) " B (<= " (str max-gz) ")"))
+    0))
+
+;; Minimal bare-42 source testing complete runtime + heap + symbol shaking.
+(def- wd-bare42-src () -> str
+  "(def main () 42)\n")
+
+;; Pure u8-vec + fixnum arithmetic kernel testing heap-only non-symbol non-BigInt non-float shaking.
+(def- wd-u8vec-src () -> str
+  (cat
+    "(def fill-sum ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((b (fxand (fx+ (fx* i 17) 3) 255))\n"
+    "           (v2 (u8-vec-set v i b)))\n"
+    "      (fill-sum v2 (fx+ i 1) n (fx+ acc (u8-vec-ref v2 i))))))\n"
+    "(def main () -> i64\n"
+    "  (let ((v (u8-vec-make 64 0)))\n"
+    "    (fxand (fill-sum v 0 64 0) 255)))\n"))
+
+;; Map, string, and CRC32C workload exercising HAMT, formatting, and lazy BSS CRC32C.
+(def- wd-map-str-src () -> str
+  (cat
+    "(def build-map ((i i64) (m any)) -> any\n"
+    "  (if (= i 0) m\n"
+    "    (build-map (- i 1) (put m (cat \"k\" (str i)) (* i i)))))\n"
+    "(def sum-map ((i i64) (m any) (acc i64)) -> i64\n"
+    "  (if (= i 0) acc\n"
+    "    (sum-map (- i 1) m (+ acc (get m (cat \"k\" (str i)))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((m (build-map 48 (map)))\n"
+    "         (s (sum-map 48 m 0))\n"
+    "         (c (bytes-crc32c \"123456789\" 0 9)))\n"
+    "    (print (list s (has m \"k1\") (has m \"k99\") c)) 0))\n"))
+
+;; Hostile parity program covering closures, apply, symbols (>512B), BigInt, HAMT, NaN, CRC32C, arenas, and parse-lisp.
+(def- wd-hostile-src () -> str
+  (cat
+    "(def make-mul (k) (lambda (x) (* k x)))\n"
+    "(def call-indirect (f x) (funcall f x))\n"
+    "(def rep-str (s n acc) (if (<= n 0) acc (rep-str s (- n 1) (cat acc s))))\n"
+    "(def build-hamt (i m)\n"
+    "  (if (<= i 0) m\n"
+    "    (build-hamt (- i 1) (put (put m (cat \"key-\" (str i)) (+ i 100)) i (* i 3)))))\n"
+    "(def check-hamt (i m acc)\n"
+    "  (if (<= i 0) acc\n"
+    "    (check-hamt (- i 1) m (+ acc (get m (cat \"key-\" (str i))) (get m i)))))\n"
+    "(def arena-evac (n)\n"
+    "  (with-arena\n"
+    "    (let ((inner (with-arena (list (cat \"ar-\" (str n)) (+ n 1)))))\n"
+    "      (cons (car inner) (cons (* n n) nil)))))\n"
+    "(def dead-unused-helper (x) (cat \"dead-blob-\" (str (* x 123456789012345678901234567890))))\n"
+    "(def xa-cli-main () !io\n"
+    "  (let* ((f3 (make-mul 3))\n"
+    "         (b1 (+ 1000000000000000000000000000000 234567890123456789012345678901))\n"
+    "         (bq (/ b1 999999999999))\n"
+    "         (bm (mod b1 999999999999))\n"
+    "         (s-long (rep-str \"AbCdEfGh\" 70 \"\"))\n"
+    "         (sym-a (sym \"HeLLo\"))\n"
+    "         (sym-b (sym \"hello\"))\n"
+    "         (sym-l1 (sym s-long))\n"
+    "         (sym-l2 (sym (string-downcase s-long)))\n"
+    "         (sl-sym (sym (slice \"xxFooBarzz\" 2 8)))\n"
+    "         (m0 (build-hamt 45 (map)))\n"
+    "         (m1 (put (put m0 sym-a 777) b1 888))\n"
+    "         (nan-v (f64/ 0.0 0.0))\n"
+    "         (p-nan (list 1 nan-v))\n"
+    "         (p-ok (list 1 2.5))\n"
+    "         (parsed (parse-lisp \"(alpha 42 1.5 \\\"hi\\\")\")))\n"
+    "    (print (list (call-indirect f3 14) (apply + (list 10 20 30 40))))\n"
+    "    (print (list (str b1) (str bq) (str bm)))\n"
+    "    (print (list (eq sym-a sym-b) (eq sym-l1 sym-l2) (eq sl-sym 'foobar) (len (str sym-l1))))\n"
+    "    (print (list (check-hamt 45 m1 0) (get m1 'hello) (get m1 b1) (has m1 'missing)))\n"
+    "    (print (list (equal nan-v nan-v) (equal p-nan p-nan) (equal p-ok p-ok) (f64= -0.0 0.0)))\n"
+    "    (print (list (bytes-crc32c \"\" 0 0) (bytes-crc32c \"123456789\" 0 9)))\n"
+    "    (print (arena-evac 9))\n"
+    "    (print parsed)\n"
+    "    (print '(q1 (q2 99999999999999999999999) \"q3\" 3.25))\n"
+    "    0))\n"))
+
+;; Library fixture exercising export-c + multi-arg error formatting + --wasm-import-memory.
+(def- wd-lib-err-src () -> str
+  (cat
+    "(def add-big ((a i64) (b i64)) -> i64 (+ a b))\n"
+    "(def fail-multi () -> i64 (error \"diet-err\" 42 'tok))\n"
+    "(export-c \"add_big\" add-big ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"fail_multi\" fail-multi () -> i64)\n"))
+
+;; JavaScript runner validating Wasm bytecode, running standalone/lib/import-memory/gc-stress checks.
+(def- wd-js-runner () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const mode = process.argv[2];\n"
+    "const wasmPath = process.argv[3];\n"
+    "const buf = fs.readFileSync(wasmPath);\n"
+    "if (!WebAssembly.validate(buf)) { console.error('WebAssembly.validate failed:', wasmPath); process.exit(2); }\n"
+    "const mod = new WebAssembly.Module(buf);\n"
+    "const readOut = (e) => {\n"
+    "  const m = new Uint8Array(e.memory.buffer);\n"
+    "  return new TextDecoder().decode(m.subarray(e.alien_out_ptr(), e.alien_out_ptr() + e.alien_out_len()));\n"
+    "};\n"
+    "const readErr = (e) => {\n"
+    "  const m = new Uint8Array(e.memory.buffer);\n"
+    "  const p = e.alien_last_error();\n"
+    "  if (!p) return '';\n"
+    "  let q = p; while (m[q]) q++;\n"
+    "  return new TextDecoder().decode(m.subarray(p, q));\n"
+    "};\n"
+    "if (mode === 'bare42' || mode === 'ret-rc') {\n"
+    "  const e = new WebAssembly.Instance(mod).exports;\n"
+    "  const rc = e.main();\n"
+    "  if (mode === 'bare42' && rc !== 42) { console.error('bare42 rc=', rc); process.exit(3); }\n"
+    "  if (mode === 'ret-rc') process.stdout.write(String(rc));\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'run' || mode === 'run-stress') {\n"
+    "  const e = new WebAssembly.Instance(mod).exports;\n"
+    "  if (mode === 'run-stress') e.alien_wasm_gc_stress(1);\n"
+    "  const rc = e.main();\n"
+    "  if (rc !== 0) { console.error('rc=', rc, 'err=', readErr(e)); process.exit(4); }\n"
+    "  process.stdout.write(readOut(e));\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'lib-imp') {\n"
+    "  const mem = new WebAssembly.Memory({ initial: 16, maximum: 64 });\n"
+    "  const e = new WebAssembly.Instance(mod, { env: { memory: mem } }).exports;\n"
+    "  if (e.alien_lib_init() !== 0) { console.error('lib_init failed'); process.exit(5); }\n"
+    "  if (e.add_big(17n, 25n) !== 42n) { console.error('add_big wrong'); process.exit(6); }\n"
+    "  let trapped = false;\n"
+    "  try { e.fail_multi(); } catch (_) { trapped = true; }\n"
+    "  const msg = readErr(e).trim();\n"
+    "  if (msg !== 'LispError: diet-err 42 tok') {\n"
+    "    console.error('unexpected error msg:', JSON.stringify(msg), 'trapped=', trapped);\n"
+    "    process.exit(7);\n"
+    "  }\n"
+    "  if (e.add_big(100n, 23n) !== 123n) { console.error('recovery failed'); process.exit(8); }\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'diet-seal' || mode === 'diet-seal-stress') {\n"
+    "  const e = new WebAssembly.Instance(mod).exports;\n"
+    "  if (e.alien_lib_init() !== 0) { console.error('diet-seal lib_init failed'); process.exit(13); }\n"
+    "  if (mode === 'diet-seal-stress') e.alien_wasm_gc_stress(1);\n"
+    "  const okRc = e.run_ok();\n"
+    "  if (okRc !== 1n) { console.error('diet-seal run_ok=', okRc, 'err=', readErr(e)); process.exit(14); }\n"
+    "  const wantErrs = [\n"
+    "    'corrupted ADT arity', 'Runtime type error', 'Runtime type error', 'Runtime type error',\n"
+    "    'Runtime type error', 'Runtime type error', 'Runtime type error', 'Runtime type error',\n"
+    "    'Expected pair', 'Expected pair', 'Runtime type error', 'Runtime type error', 'Runtime type error',\n"
+    "    'corrupted ADT arity', 'Match failure', 'Match failure'\n"
+    "  ];\n"
+    "  for (let i = 0; i < wantErrs.length; i++) {\n"
+    "    try { e.probe_err(BigInt(i)); } catch (_) {}\n"
+    "    const msg = readErr(e).trim();\n"
+    "    if (!msg.includes(wantErrs[i])) {\n"
+    "      console.error('diet-seal probe_err(' + i + ') want substring', wantErrs[i], 'got', JSON.stringify(msg));\n"
+    "      process.exit(15);\n"
+    "    }\n"
+    "  }\n"
+    "  if (e.run_ok() !== 1n) { console.error('diet-seal post-err recovery failed:', readErr(e)); process.exit(16); }\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'raw-air') {\n"
+    "  const cases = [\n"
+    "    ['cmp_narrow', 111], ['eq_narrow', 222], ['cmp_mixed', 222],\n"
+    "    ['add_wrap32', 111], ['add_wrap64', 111], ['imm_unnorm', 111],\n"
+    "    ['udiv8_256', 'div0'], ['urem32_wrap0', 'div0'], ['udiv8_big', -1],\n"
+    "    ['sdiv64_umax', 111], ['sdiv8_257', -128], ['srem16_65537', 0],\n"
+    "    ['sdiv8_256', 'div0'], ['srem16_65536', 'div0'], ['sdiv8_255_min', -128],\n"
+    "    ['srem8_255_min', 0], ['sdiv32_m1', 7], ['sdiv8_imm_a', -64]\n"
+    "  ];\n"
+    "  for (let i = 0; i < cases.length; i++) {\n"
+    "    const [nm, want] = cases[i];\n"
+    "    const e = new WebAssembly.Instance(mod, { env: { dummy() { return BigInt(i); } } }).exports;\n"
+    "    let rc;\n"
+    "    try { rc = e.main(); } catch (ex) {\n"
+    "      console.error('raw-air trap in', nm, ex.message, 'err=', JSON.stringify(readErr(e))); process.exit(10);\n"
+    "    }\n"
+    "    const err = readErr(e);\n"
+    "    if (want === 'div0') {\n"
+    "      if (rc !== 1 || !err.includes('Division by zero')) {\n"
+    "        console.error('raw-air', nm, 'expected rt_div_zero, got rc=', rc, 'err=', JSON.stringify(err)); process.exit(11);\n"
+    "      }\n"
+    "    } else if (rc !== want || err !== '') {\n"
+    "      console.error('raw-air', nm, 'want=', want, 'got rc=', rc, 'err=', JSON.stringify(err)); process.exit(12);\n"
+    "    }\n"
+    "  }\n"
+    "  process.exit(0);\n"
+    "}\n"
+    (wd-js-runner-guards)
+    "console.error('unknown mode:', mode); process.exit(9);\n"))
+
+;; JS runner modes verifying --wasm-compact per-function struct/ADT guard outlining (shapes B/C) and 17 trap paths.
+(def- wd-js-runner-guards () -> str
+  (cat
+    "if (mode === 'check-guards-o1' || mode === 'check-guards-o2') {\n"
+    "  const leb = (b, i) => {\n"
+    "    let v = 0, s = 0;\n"
+    "    while (true) { const x = b[i++]; v |= (x & 127) << s; if (x < 128) return [v, i]; s += 7; }\n"
+    "  };\n"
+    "  let pos = 8, impCount = 0, codeStart = -1;\n"
+    "  const names = new Map(), byIdx = new Map();\n"
+    "  while (pos < buf.length) {\n"
+    "    const sid = buf[pos++]; const [sz, b0] = leb(buf, pos); const end = b0 + sz;\n"
+    "    if (sid === 2) {\n"
+    "      let [cnt, q] = leb(buf, b0);\n"
+    "      for (let k = 0; k < cnt; k++) {\n"
+    "        let [ml, q1] = leb(buf, q); q = q1 + ml; let [nl, q2] = leb(buf, q); q = q2 + nl;\n"
+    "        const kind = buf[q++];\n"
+    "        if (kind === 0) { impCount++; [, q] = leb(buf, q); }\n"
+    "        else if (kind === 1) { q++; const f = buf[q++]; [, q] = leb(buf, q); if (f & 1) [, q] = leb(buf, q); }\n"
+    "        else if (kind === 2) { const f = buf[q++]; [, q] = leb(buf, q); if (f & 1) [, q] = leb(buf, q); }\n"
+    "        else if (kind === 3) { q += 2; }\n"
+    "      }\n"
+    "    } else if (sid === 0) {\n"
+    "      const [nl, p0] = leb(buf, b0); const sn = Buffer.from(buf.subarray(p0, p0 + nl)).toString('utf8');\n"
+    "      let p = p0 + nl;\n"
+    "      if (sn === 'name') {\n"
+    "        while (p < end) {\n"
+    "          const sub = buf[p++]; const [ssz, q0] = leb(buf, p); const send = q0 + ssz;\n"
+    "          if (sub === 1) {\n"
+    "            let [cnt, q] = leb(buf, q0);\n"
+    "            for (let k = 0; k < cnt; k++) {\n"
+    "              const [fi, q1] = leb(buf, q); const [fnl, q2] = leb(buf, q1);\n"
+    "              const fnm = Buffer.from(buf.subarray(q2, q2 + fnl)).toString('utf8');\n"
+    "              names.set(fnm, fi); byIdx.set(fi, fnm); q = q2 + fnl;\n"
+    "            }\n"
+    "          }\n"
+    "          p = send;\n"
+    "        }\n"
+    "      }\n"
+    "    } else if (sid === 10) { codeStart = b0; }\n"
+    "    pos = end;\n"
+    "  }\n"
+    "  const stIdx = names.get('rt_wasm_chk_struct');\n"
+    "  const adtIdx = names.get('rt_wasm_chk_adt');\n"
+    "  if (stIdx === undefined || adtIdx === undefined || codeStart < 0) {\n"
+    "    console.error('missing outlined guard helpers:', { stIdx, adtIdx, wasmPath }); process.exit(13);\n"
+    "  }\n"
+    "  const encOp = (op, idx) => { const out = [op]; let x = idx; while (true) { let byte = x & 127; x >>>= 7; if (x) byte |= 128; out.push(byte); if (!x) break; } return Buffer.from(out); };\n"
+    "  const stPats = [encOp(0x10, stIdx)];\n"
+    "  for (const [nm, fi] of names.entries()) {\n"
+    "    if (nm.startsWith('rt_wasm_sget_')) { stPats.push(encOp(0x10, fi)); stPats.push(encOp(0x12, fi)); }\n"
+    "  }\n"
+    "  const adtPat = encOp(0x10, adtIdx);\n"
+    "  const countPat = (b, pat) => { let c = 0, i = 0; while ((i = b.indexOf(pat, i)) >= 0) { c++; i += pat.length; } return c; };\n"
+    "  const stByFn = new Map(), adtByFn = new Map();\n"
+    "  let totSt = 0, totAdt = 0;\n"
+    "  let [nc, q] = leb(buf, codeStart);\n"
+    "  for (let i = 0; i < nc; i++) {\n"
+    "    const [bsz, b0] = leb(buf, q); const body = Buffer.from(buf.subarray(b0, b0 + bsz)); q = b0 + bsz;\n"
+    "    const fnm = byIdx.get(impCount + i) || '';\n"
+    "    let sc = 0; for (const pat of stPats) sc += countPat(body, pat);\n"
+    "    const ac = countPat(body, adtPat);\n"
+    "    if (sc) { stByFn.set(fnm, (stByFn.get(fnm) || 0) + sc); totSt += sc; }\n"
+    "    if (ac) { adtByFn.set(fnm, (adtByFn.get(fnm) || 0) + ac); totAdt += ac; }\n"
+    "  }\n"
+    "  const isO2 = mode === 'check-guards-o2';\n"
+    "  const minSt = isO2 ? 1 : 6, minAdt = isO2 ? 7 : 10;\n"
+    "  const reqSt = isO2 ? ['typed-recb'] : ['typed-reca', 'typed-recb', 'wgd-st'];\n"
+    "  const reqAdt = isO2 ? ['typed-area', 'adt-live-lfx', 'wrap-v', 'adt-dead-lfx', 'id-shape', 'id-box1']\n"
+    "                      : ['typed-area', 'adt-live-lfx', 'adt-dead-lfx', 'id-shape', 'id-box1', 'wgd-adt'];\n"
+    "  const missSt = reqSt.filter((f) => !(stByFn.get(f) > 0));\n"
+    "  const missAdt = reqAdt.filter((f) => !(adtByFn.get(f) > 0));\n"
+    "  if (totSt < minSt || totAdt < minAdt || missSt.length || missAdt.length) {\n"
+    "    console.error('guard outline check failed:', { mode, totSt, minSt, totAdt, minAdt, missSt, missAdt, wasmPath });\n"
+    "    process.exit(14);\n"
+    "  }\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'lib-guards') {\n"
+    "  const e = new WebAssembly.Instance(mod).exports;\n"
+    "  if (e.alien_lib_init() !== 0) { console.error('lib-guards init failed'); process.exit(15); }\n"
+    "  if (e.ok_sum(10n, 20n) !== 150n) { console.error('lib-guards ok_sum wrong:', e.ok_sum(10n, 20n)); process.exit(16); }\n"
+    "  const badFns = [\n"
+    "    'bad_tag', 'bad_str', 'bad_sub120', 'bad_sub152', 'bad_len', 'bad_sym', 'bad_wrong_struct',\n"
+    "    'bad_adt_tag', 'bad_adt_sub120', 'bad_adt_sub152', 'bad_adt_empty',\n"
+    "    'bad_adt_lo', 'bad_adt_hi', 'bad_adt_str', 'bad_adt_big', 'bad_box1_wrong', 'bad_circle_r'\n"
+    "  ];\n"
+    "  for (const fn of badFns) {\n"
+    "    let trapped = false;\n"
+    "    try { e[fn](); } catch (_) { trapped = true; }\n"
+    "    const msg = readErr(e).trim();\n"
+    "    if (!msg.includes('Runtime type error')) {\n"
+    "      console.error('lib-guards', fn, 'expected Runtime type error, got:', JSON.stringify(msg), 'trapped=', trapped);\n"
+    "      process.exit(17);\n"
+    "    }\n"
+    "  }\n"
+    "  if (e.ok_sum(3n, 4n) !== 20n) { console.error('lib-guards recovery wrong:', e.ok_sum(3n, 4n)); process.exit(18); }\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'reenter-tsb') {\n"
+    "  let ex = null, sawBoom = false;\n"
+    "  const e = new WebAssembly.Instance(mod, { env: { host_bounce: (x) => { try { ex.nested_trap(x + 1n); } catch (_) { sawBoom = true; } if (readErr(ex).includes('nested-boom')) sawBoom = true; return x + 10n; } } }).exports;\n"
+    "  ex = e;\n"
+    "  if (e.alien_lib_init() !== 0) { console.error('reenter-tsb init failed'); process.exit(19); }\n"
+    "  if (e.alien_wasm_gc_stress) e.alien_wasm_gc_stress(1);\n"
+    "  const r = e.outer_reenter(7n);\n"
+    "  const rf = e.f64_gc_root(42n);\n"
+    "  if (!sawBoom || r !== 42n || rf !== 1n) { console.error('reenter-tsb failed:', { sawBoom, r, rf }); process.exit(20); }\n"
+    "  process.exit(0);\n"
+    "}\n"))
+
+;; Run one JS engine check on a compiled Wasm file and optionally assert exact stdout equality.
+(def- wd-run-js ((engine str) (runner str) (mode str) (wasm str) (want str)) -> i64 (!io !exec)
+  (let ((got (wd-exec-ok (cat engine " " mode " " wasm) (list engine runner mode wasm))))
+    (if (and (> (len want) 0) (not (equal got want)))
+      (error (cat "stdout mismatch (" engine " " mode " " wasm "):\nWANT:\n" want "\nGOT:\n" got)))
+    0))
+
+;; Regression fixture: `with-arena` symbol interning + `parse-lisp` cache across GC churn.
+(def- wd-arena-sym-src () -> str
+  (cat
+    "(def mk (s) (with-arena (sym s)))\n"
+    "(def lp (n acc) (if (<= n 0) acc (let ((s (with-arena (sym (cat \"ar-sym-\" (str n)))))) (lp (- n 1) (+ acc (len (str s)))))))\n"
+    "(def junk (n acc) (if (<= n 0) acc (junk (- n 1) (cons n acc))))\n"
+    "(def xa-cli-main () !io\n"
+    "  (let* ((a (mk \"ArenaSymA\")) (j1 (junk 5000 nil)) (b (mk \"arenasyma\")))\n"
+    "    (print (list (eq a b) (str a) (len j1))))\n"
+    "  (print (lp 3000 0))\n"
+    "  (let* ((p1 (with-arena (parse-lisp \"'(foo bar baz)\"))) (j2 (junk 20000 nil)) (p2 (parse-lisp \"'q\")))\n"
+    "    (print (list p1 (len j2) p2)))\n"
+    "  0)\n"))
+
+;; Regression fixture: standalone `bytes-xxh64` BigInt (`rt_w1d_u64_to_val`/`rt_w1d_alloc_big2`) with zero other BigInt producers.
+(def- wd-xxh64-only-src () -> str
+  (cat
+    "(def xa-cli-main () !io\n"
+    "  (let* ((a (bytes-xxh64 \"hello\" 0 5 0))\n"
+    "         (b (bytes-xxh64 \"hello\" 0 5 0)))\n"
+    "    (print (list (equal a b) (= a b) (str a) (number-to-string b))))\n"
+    "  0)\n"))
+
+;; Run standalone `bytes-xxh64` BigInt parity across all discovered JS engines.
+(def- wd-run-xxh64-engines ((engines (list str)) (runner str) (dir str) (want str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "run" (cat dir "/r_xxh_o1.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_xxh_o2.wasm") want)
+      (print (cat "[PASS] " eng ": regress(standalone-bytes-xxh64-bigint-equal-and-str)"))
+      (wd-run-xxh64-engines (cdr engines) runner dir want))))
+
+;; Compile and verify standalone `bytes-xxh64` BigInt equality and formatting on Wasm32 `-O1` and `-O2 --wasm-compact`.
+(def- wd-run-xxh64-only-check ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let ((s-xxh (cat dir "/r_xxh_only.aln")))
+    (write-file s-xxh (wd-xxh64-only-src))
+    (wd-exec-ok "nat-xxh" (list "./build/alien" "-O2" "--file" s-xxh "--out-elf" (cat dir "/r_xxh_nat")))
+    (wd-exec-ok "w-xxh-o1" (list "./build/alien" "--target" "wasm32-web" "-O1" "--file" s-xxh "--out-obj" (cat dir "/r_xxh_o1.wasm")))
+    (wd-exec-ok "w-xxh-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-xxh "--out-obj" (cat dir "/r_xxh_o2.wasm")))
+    (wd-run-xxh64-engines engines runner dir (wd-exec-ok "run-xxh-nat" (list (cat dir "/r_xxh_nat"))))))
+
+;; Regression fixture: runtime-internal BigInt construction (`bytes-xxh64`, `i32-vec-dot`) with zero BigInt literals.
+(def- wd-rt-big-src () -> str
+  (cat
+    "(def xa-cli-main () !io\n"
+    "  (let ((h (bytes-xxh64 \"hello\" 0 5 0))\n"
+    "        (d (i32-vec-dot (i32-vec-make 4 -2147483648) (i32-vec-make 4 -2147483648))))\n"
+    "    (print (list (str h) (str d))))\n"
+    "  0)\n"))
+
+;; Regression fixture: float vector literals `#(...)` and `'#(...)` with zero inline float literals in code.
+(def- wd-fvec-lit-src () -> str
+  (cat
+    "(def xa-cli-main () !io\n"
+    "  (let ((v #(1.5 2.5)) (qv '#(3.5 4.25)))\n"
+    "    (print v) (print (+ (at v 0) (at v 1)))\n"
+    "    (print qv) (print (+ (at qv 0) (at qv 1))))\n"
+    "  0)\n"))
+
+;; Regression fixture: 2-generation GC live-heap churn + in-place FBIP vector loop under GC64K + gc_stress=1.
+(def- wd-gc2gen-src () -> str
+  (cat
+    "(def mkl (n acc) (if (<= n 0) acc (mkl (- n 1) (cons n acc))))\n"
+    "(def churn (k live acc) (if (<= k 0) (+ acc (car live)) (churn (- k 1) live (+ acc (car (cons k (cons (+ k 1) nil)))))))\n"
+    "(def spin-u8 ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (spin-u8 (u8-vec-set v (fxand i 1023) (fxand i 255)) (fx+ i 1) n)))\n"
+    "(def xa-cli-main () !io\n"
+    "  (let* ((live (mkl 150000 nil))\n"
+    "         (c (churn 100000 live 0))\n"
+    "         (v (spin-u8 (u8-vec-make 1024 0) 0 4096)))\n"
+    "    (print (list (len live) c (u8-vec-ref v 77))))\n"
+    "  0)\n"))
+
+;; Regression fixture: `xa-be-wasm-pconst-inst` 64-bit wrapping on `fx+`/`fx-` near fixnum bounds at -O1 and -O2.
+(def- wd-pconst-wrap-src () -> str
+  (cat
+    "(def wrap-add ((p i64)) -> i64\n"
+    "  (let* ((z (fxand p 0)) (a (fx+ z 1152921504606846975)) (b (fx+ a 1)))\n"
+    "    (if (fx< b 0) 111 222)))\n"
+    "(def wrap-sub ((p i64)) -> i64\n"
+    "  (let* ((z (fxand p 0)) (a (fx+ z -1152921504606846976)) (b (fx- a 1)))\n"
+    "    (if (fx> b 0) 333 444)))\n"
+    "(def wrap-eq ((p i64)) -> i64\n"
+    "  (let* ((z (fxand p 0)) (a (fx+ z 1152921504606846975)) (b (fx+ a 1)))\n"
+    "    (if (fx= b -1152921504606846976) 555 666)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((p (len (sys-argv))))\n"
+    "    (print (list (wrap-add p) (wrap-sub p) (wrap-eq p))))\n"
+    "  0)\n"))
+
+;; Regression fixture: closed-world subtype analysis for runtime producers whose names omit the output subtype.
+(def- wd-rt-subtypes-src () -> str
+  (cat
+    "(def poly-at ((x any) (i i64)) -> any (at x i))\n"
+    "(def poly-put ((x any) (i i64) (v any)) -> any (put x i v))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((v (i32-vec-make 4 10))\n"
+    "         (m (i32-vec-mask-range v 0 4 5 15))\n"
+    "         (h (i32-vec-hist v 0 4 16))\n"
+    "         (m2 (poly-put m 0 7))\n"
+    "         (h2 (poly-put h 10 99)))\n"
+    "    (print (list (poly-at m 0) (poly-at h 10) (poly-at m2 0) (poly-at h2 10))))\n"
+    "  0)\n"))
+
+;; Regression fixture: isolated `ffi-read-bytes` as sole `u8-vec` producer with polymorphic `at`/`put`.
+(def- wd-rt-ffi-bytes-src () -> str
+  (cat
+    "(def poly-at ((x any) (i i64)) -> any (at x i))\n"
+    "(def poly-put ((x any) (i i64) (v any)) -> any (put x i v))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let* ((p (ffi-alloc-buf 4096))\n"
+    "         (_w (ffi-write-bytes p 16 \"ABCD\"))\n"
+    "         (bs (ffi-read-bytes p 4))\n"
+    "         (bs2 (poly-put bs 0 90))\n"
+    "         (_f (ffi-free-buf p 4096)))\n"
+    "    (print (list (poly-at bs 0) (poly-at bs2 0) (poly-at bs2 3))))\n"
+    "  0)\n"))
+
+;; Raw-AIR probe functions covering i64 compare width, width-wrapping folds, and divrem-diet edge cases (part 1).
+(def- wd-rawair-funcs-a () -> str
+  (cat
+    "  (func c_cmp_narrow () -> (i64) (attrs noguard)\n"
+    "    (block entry () (= (x i32) (l.add (i 2) (i 3))) (= (c b1) (l.lt x (i 4294967295))) (br c y n))\n"
+    "    (block y () (ret (i 111))) (block n () (ret (i 222))))\n"
+    "  (func c_eq_narrow () -> (i64) (attrs noguard)\n"
+    "    (block entry () (= (x i32) (l.add (i 0) (i 0))) (= (c b1) (l.eq x (i 4294967296))) (br c y n))\n"
+    "    (block y () (ret (i 111))) (block n () (ret (i 222))))\n"
+    "  (func c_cmp_mixed () -> (i64) (attrs noguard)\n"
+    "    (block entry () (= (x i32) (l.add (i 0) (i 0))) (= (y i64) (l.add (i 4294967296) (i 0)))\n"
+    "      (= (c b1) (l.eq x y)) (br c yy nn))\n"
+    "    (block yy () (ret (i 111))) (block nn () (ret (i 222))))\n"
+    "  (func c_add_wrap32 () -> (i64) (attrs noguard)\n"
+    "    (block entry () (= (x i32) (l.add (i 2147483647) (i 1))) (= (c b1) (l.lt x (i 0))) (br c y n))\n"
+    "    (block y () (ret (i 111))) (block n () (ret (i 222))))\n"
+    "  (func c_add_wrap64 () -> (i64) (attrs noguard)\n"
+    "    (block entry () (= (x i64) (l.add (i 9223372036854775807) (i 1))) (= (c b1) (l.lt x (i 0))) (br c y n))\n"
+    "    (block y () (ret (i 111))) (block n () (ret (i 222))))\n"
+    "  (func c_imm_unnorm () -> (i64) (attrs noguard)\n"
+    "    (block entry () (= (c b1) (l.eq (i 18446744073709551615) (i -1))) (br c y n))\n"
+    "    (block y () (ret (i 111))) (block n () (ret (i 222))))\n"))
+
+;; Raw-AIR probe functions covering unsigned masked-zero, BigInt, INT_MIN/-1, and signed narrow divrem cases (part 2).
+(def- wd-rawair-funcs-b () -> str
+  (cat
+    "  (func c_udiv8_256 () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i8) (l.udiv (i 5) (i 256))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_urem32_wrap0 () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i32) (l.urem (i 5) (i 4294967296))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_udiv8_big () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i8) (l.udiv (i 255) (i 18446744073709551873))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_sdiv64_umax () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i64) (l.sdiv (i -9223372036854775808) (i 18446744073709551615)))\n"
+    "      (= (c b1) (l.eq q (i -9223372036854775808))) (br c y n))\n"
+    "    (block y () (ret (i 111))) (block n () (ret (i 222))))\n"
+    "  (func c_sdiv8_257 () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i8) (l.sdiv (i -128) (i 257))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_srem16_65537 () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i16) (l.srem (i -32768) (i 65537))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_sdiv8_256 () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i8) (l.sdiv (i 5) (i 256))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_srem16_65536 () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i16) (l.srem (i 5) (i 65536))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_sdiv8_255_min () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i8) (l.sdiv (i -128) (i 255))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_srem8_255_min () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i8) (l.srem (i -128) (i 255))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_sdiv32_m1 () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i32) (l.sdiv (i -7) (i -4294967297))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"
+    "  (func c_sdiv8_imm_a () -> (i64) (attrs (effects 32) noguard)\n"
+    "    (block entry () (= (q i8) (l.sdiv (i 128) (i 2))) (= (r i64) (l.sext (type i64) q)) (ret r)))\n"))
+
+;; Build dispatch blocks for raw-AIR probe `main` selecting case `i` among `fns`.
+(def- wd-rawair-dispatch ((fns (list str)) (i i64) (acc str)) -> str
+  (if (null fns)
+    (cat acc "    (block k" (str i) " () (ret (i -8)))\n")
+    (let ((is (str i)) (ns (str (+ i 1))))
+      (wd-rawair-dispatch (cdr fns) (+ i 1)
+        (cat acc
+          "    (block k" is " () (= (p" is " b1) (l.eq sel (i " is "))) (br p" is " c" is " k" ns "))\n"
+          "    (block c" is " () (= (r" is " i64) (call (sym " (car fns) "))) (= (w" is " i64) (l.shl r" is " (i 3))) (ret w" is "))\n")))))
+
+;; Complete raw-AIR module (for Wasm32 fixture build and alien-air-eval reference checks).
+(def- wd-rawair-mod ((with-main bool)) -> str
+  (let ((fns (list "c_cmp_narrow" "c_eq_narrow" "c_cmp_mixed" "c_add_wrap32" "c_add_wrap64" "c_imm_unnorm"
+                   "c_udiv8_256" "c_urem32_wrap0" "c_udiv8_big" "c_sdiv64_umax" "c_sdiv8_257" "c_srem16_65537"
+                   "c_sdiv8_256" "c_srem16_65536" "c_sdiv8_255_min" "c_srem8_255_min" "c_sdiv32_m1" "c_sdiv8_imm_a")))
+    (cat "(air-module raw_diet (attrs privileged)\n"
+         (wd-rawair-funcs-a)
+         (wd-rawair-funcs-b)
+         (if with-main
+           (cat "  (func main () -> (i64) (attrs (effects 383) noguard)\n"
+                "    (block entry () (= (v val) (call (sym noop))) (= (bw i64) (l.val.bits v)) (= (sel i64) (l.sar bw (i 3))) (jump k0))\n"
+                (wd-rawair-dispatch fns 0 "")
+                "  )\n")
+           "")
+         ")\n")))
+
+;; Verify every raw-AIR probe case against `build/alien-air-eval` before comparing Wasm32 engines.
+(def- wd-check-air-eval ((air str) (cases (list (list str)))) -> i64 !exec
+  (if (null cases)
+    0
+    (let* ((c (car cases))
+           (fn (at c 0))
+           (want (at c 1)))
+      (if (equal want "div0")
+        (wd-exec-ok (cat "air-eval-" fn) (list "./build/alien-air-eval" "--file" air "--call" fn "--expect-trap" "div0"))
+        (let ((got (trim-trailing-crlf (wd-exec-ok (cat "air-eval-" fn) (list "./build/alien-air-eval" "--file" air "--call" fn)))))
+          (if (not (equal got want))
+            (error (cat "alien-air-eval mismatch for " fn ": want " want ", got " got)))))
+      (wd-check-air-eval air (cdr cases)))))
+
+;; Regression fixture for --wasm-compact negative-index typed-vec setters, singleton bytes-concat, and guard-tail SSA closure.
+(def- wd-compact-fixes-src () -> str
+  (cat
+    "(data TagBox (TbA int) (TbB str))\n"
+    "(def- use-adt ((b TagBox)) -> int (match b ((TbA n) n) ((TbB s) (len s))))\n"
+    "(def- check-guard-ext ((x any)) -> int\n"
+    "  (let ((is-s (stringp x)))\n"
+    "    (if is-s (+ (len x) (if is-s 10 0)) (if (integerp x) (+ x 1) 0))))\n"
+    "(def- affine-set-i32 ((v !i32-vec)) -> !i32-vec\n"
+    "  (i32-vec-set (i32-vec-set v -1 99) -3 77))\n"
+    "(def- affine-set-u8 ((v !u8-vec)) -> !u8-vec\n"
+    "  (u8-vec-set (u8-vec-set v -1 250) -3 11))\n"
+    "(def- affine-set-f32 ((v !f32-vec)) -> !f32-vec\n"
+    "  (f32-vec-set (f32-vec-set v -1 3.5) -3 1.25))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((iv (i32-vec-set (i32-vec-set (i32-vec-make 3 0) -1 42) -3 10))\n"
+    "         (uv (u8-vec-set (u8-vec-set (u8-vec-make 3 0) -1 200) -3 5))\n"
+    "         (fv (f32-vec-set (f32-vec-set (f32-vec-make 3 0.0) -1 2.5) -3 0.5))\n"
+    "         (aiv (affine-set-i32 (i32-vec-make 3 0)))\n"
+    "         (auv (affine-set-u8 (u8-vec-make 3 0)))\n"
+    "         (afv (affine-set-f32 (f32-vec-make 3 0.0)))\n"
+    "         (s1 (bytes-concat (list \"singleton-ok\")))\n"
+    "         (s0 (bytes-concat nil))\n"
+    "         (g1 (check-guard-ext \"hello\"))\n"
+    "         (g2 (check-guard-ext 41))\n"
+    "         (t1 (use-adt (TbA 12)))\n"
+    "         (t2 (use-adt (TbB \"abcd\"))))\n"
+    "    (print (list (i32-vec-ref iv 0) (i32-vec-ref iv 2) (u8-vec-ref uv 0) (u8-vec-ref uv 2)\n"
+    "                 (f32-vec-ref fv 0) (f32-vec-ref fv 2)\n"
+    "                 (i32-vec-ref aiv 0) (i32-vec-ref aiv 2) (u8-vec-ref auv 0) (u8-vec-ref auv 2)\n"
+    "                 (f32-vec-ref afv 0) (f32-vec-ref afv 2)\n"
+    "                 s1 (len s0) g1 g2 t1 t2))\n"
+    "    0))\n"))
+
+;; Regression fixture for post-R2 compact diet: symbol-collision const-ret dedup, forged-ADT/laundered-type probes
+;; (`rt_wasm_match_adt2`, `chk_sub`, `chk_pair`, `vref0`/`vref1`), `rt_alloc_vec{6,7,8}_wasm` & strbuf push under GC stress.
+(def- wd-diet-seal-src () -> str
+  (cat
+    "(data PairAdt (PaA (x i64)) (PaB (s str)))\n"
+    "(struct RawF64 (a f64) (b f64))\n"
+    "(struct RawI64 (a i64) (b i64))\n"
+    "(def sym-coll-ret ((n i64)) -> (vec sym)\n"
+    "  (cond\n"
+    "    ((fx< n 0) (sym-coll-ret (fx+ n 1)))\n"
+    "    ((fx= n 0) (vec '|a,s:b| 'c))\n"
+    "    (t (vec 'a '|b,s:c|))))\n"
+    "(def match-pair-adt ((x PairAdt)) -> i64\n"
+    "  (match x ((PaA n) (fx+ n 10)) ((PaB s) (fx+ (len s) 100))))\n"
+    "(def match-pair-any ((x any)) -> i64\n"
+    "  (match x ((PaA n) (fx+ n 20)) ((PaB s) (fx+ (len s) 200))))\n"
+    "(def chk-pair-fn ((x any)) -> any (car x))\n"
+    "(def chk-sub-fn ((x u8-vec)) -> i64 (u8-vec-len x))\n"
+    "(def chk-vec-ops ((v any)) -> i64\n"
+    "  (let ((l (vec-len v)) (e0 (vec-ref v 0)) (e1 (vec-ref v 1)))\n"
+    "    (fx+ l (if (equal e0 e1) 1 2))))\n"
+    "(def alloc-v678 ((i i64) (n i64) (acc i64) (keep (list any))) -> (list any)\n"
+    "  (if (fx>= i n) (cons acc keep)\n"
+    "    (let* ((s (cat \"p\" (str i)))\n"
+    "           (v6 (vec s \"a\" i (fx+ i 1) (fx+ i 2) s))\n"
+    "           (v7 (vec s \"b\" i (fx+ i 1) (fx+ i 2) (fx+ i 3) s))\n"
+    "           (v8 (vec s \"c\" i (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) s)))\n"
+    "      (alloc-v678 (fx+ i 1) n\n"
+    "        (fx+ acc (fx+ (len (vec-ref v6 5)) (fx+ (vec-ref v7 4) (vec-ref v8 6))))\n"
+    "        (list v6 v7 v8)))))\n"
+    "(def sb-chain ((sb !strbuf) (i i64) (n i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (sb-chain\n"
+    "      (strbuf-push-u64!\n"
+    "        (strbuf-push-u32!\n"
+    "          (strbuf-push-u16!\n"
+    "            (strbuf-push-byte!\n"
+    "              (strbuf-push-byte! sb (fxand i 255))\n"
+    "              65)\n"
+    "            (fxand (fx* i 3) 65535))\n"
+    "          305419896)\n"
+    "        (fx+ i 100000))\n"
+    "      (fx+ i 1) n)))\n"
+    "(def chk-pair-wrap ((cid i64)) -> any\n"
+    "  (let ((x (vec-ref (vec (cons 3 4) 42 (vec 1 2)) (fx- cid 7))))\n"
+    "    (if (null x) 0 (let ((_ (alloc-v678 0 1 0 nil))) (car x)))))\n"
+    "(def chk-sub-wrap ((cid i64)) -> i64\n"
+    "  (let ((x (cond ((fx= cid 10) (cons 1 2)) ((fx= cid 11) \"abc\")\n"
+    "                 ((fx= cid 12) (i64-vec-make 2 0)) (t (u8-vec-make 5 0)))))\n"
+    "    (chk-sub-fn x)))\n"
+    "(def match-adt-wrap ((cid i64) (tag-a any) (rf any)) -> i64\n"
+    "  (let ((x (cond ((fx= cid 0) (vec tag-a 1 2)) ((fx= cid 1) (vec (fx+ tag-a 999) 1))\n"
+    "                 ((fx= cid 2) nil) ((fx= cid 3) 42) ((fx= cid 4) \"str\")\n"
+    "                 ((fx= cid 5) (cons 1 2)) ((fx= cid 6) rf)\n"
+    "                 ((fx= cid 7) (f64-vec-make 2 0.0)) (t (PaA 7)))))\n"
+    "    (match-pair-adt x)))\n"
+    "(def run-ok () -> i64\n"
+    "  (let* ((sc0 (sym-coll-ret 0))\n"
+    "         (sc1 (sym-coll-ret 1))\n"
+    "         (pa (PaA 7))\n"
+    "         (pb (PaB \"hi\"))\n"
+    "         (rf (make-rawf64 1.5 2.5))\n"
+    "         (ri (make-rawi64 11 22))\n"
+    "         (sbs (sb-chain (strbuf-new 4) 0 12))\n"
+    "         (ok-sym (and (equal (str (vec-ref sc0 0)) \"a,s:b\") (equal (str (vec-ref sc0 1)) \"c\")\n"
+    "                      (equal (str (vec-ref sc1 0)) \"a\") (equal (str (vec-ref sc1 1)) \"b,s:c\")\n"
+    "                      (not (equal sc0 sc1))))\n"
+    "         (ok-adt (and (fx= (match-pair-adt pa) 17) (fx= (match-pair-adt pb) 102)\n"
+    "                      (fx= (match-pair-any pa) 27) (fx= (match-pair-any pb) 202)))\n"
+    "         (ok-vec (and (fx= (chk-vec-ops (vec 10 20 30)) 5)\n"
+    "                      (fx= (chk-vec-ops rf) 5) (fx= (chk-vec-ops ri) 5)))\n"
+    "         (ok-sub (and (fx= (chk-sub-wrap 99) 5) (equal (chk-pair-wrap 7) 3)))\n"
+    "         (v68r (alloc-v678 0 24 0 nil))\n"
+    "         (ok-v68 (and (equal (car v68r) 758) (equal (vec-ref (nth 1 v68r) 5) \"p23\")\n"
+    "                      (equal (vec-ref (nth 2 v68r) 6) \"p23\") (equal (vec-ref (nth 3 v68r) 7) \"p23\")))\n"
+    "         (ok-sb (and (fx= (len sbs) 192) (fx= (byte sbs 0) 0) (fx= (byte sbs 1) 65)\n"
+    "                     (fx= (bytes-u32-at sbs 4) 305419896))))\n"
+    "    (if (and ok-sym ok-adt ok-vec ok-sub ok-v68 ok-sb) 1 0)))\n"
+    "(def probe-err ((cid i64)) -> i64\n"
+    "  (let* ((pa (PaA 7))\n"
+    "         (tag-a (vec-ref pa 0))\n"
+    "         (rf (make-rawf64 1.5 2.5)))\n"
+    "    (cond\n"
+    "      ((fx<= cid 7) (match-adt-wrap cid tag-a rf))\n"
+    "      ((fx<= cid 9) (if (equal (chk-pair-wrap cid) nil) 1 0))\n"
+    "      ((fx<= cid 12) (chk-sub-wrap cid))\n"
+    "      ((fx= cid 13) (match-pair-any (vec tag-a 1 2)))\n"
+    "      ((fx= cid 14) (match-pair-any (vec (fx+ tag-a 999) 1)))\n"
+    "      (t (match-pair-any (vec-make 0 0))))))\n"
+    "(export-c \"run_ok\" run-ok () -> i64)\n"
+    "(export-c \"probe_err\" probe-err ((cid i64)) -> i64)\n"))
+
+;; Verify every listed helper name appears in the non-stripped compact Wasm name section.
+(def- wd-check-wasm-syms ((wasm str) (syms (list str))) -> i64 !exec
+  (if (null syms)
+    0
+    (let* ((sym (car syms))
+           (hit (trim-trailing-crlf (wd-exec-ok (cat "sym-" sym)
+                           (list "sh" "-c" (cat "grep -a -o -F '" sym "' \"" wasm "\" | head -n 1 || true"))))))
+      (if (not (equal hit sym))
+        (error (cat "expected compact diet helper '" sym "' missing from " wasm)))
+      (wd-check-wasm-syms wasm (cdr syms)))))
+
+;; Compile and verify pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, diet-seal, and raw-AIR parity across engines.
+(def- wd-run-diet-soundness ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let* ((s-pc (cat dir "/r_pconst.aln"))
+         (s-st (cat dir "/r_subtypes.aln"))
+         (s-ff (cat dir "/r_ffi_bytes.aln"))
+         (s-cf (cat dir "/r_compact_fixes.aln"))
+         (s-ds (cat dir "/r_diet_seal.aln"))
+         (s-ev (cat dir "/r_raw_eval.air"))
+         (s-rw (cat dir "/r_raw_wasm.air"))
+         (eval-cases (list (list "c_cmp_narrow" "111") (list "c_eq_narrow" "222") (list "c_cmp_mixed" "222")
+                           (list "c_add_wrap32" "111") (list "c_add_wrap64" "111") (list "c_imm_unnorm" "111")
+                           (list "c_udiv8_256" "div0") (list "c_urem32_wrap0" "div0") (list "c_udiv8_big" "-1")
+                           (list "c_sdiv64_umax" "111") (list "c_sdiv8_257" "-128") (list "c_srem16_65537" "0")
+                           (list "c_sdiv8_256" "div0") (list "c_srem16_65536" "div0") (list "c_sdiv8_255_min" "-128")
+                           (list "c_srem8_255_min" "0") (list "c_sdiv32_m1" "7") (list "c_sdiv8_imm_a" "-64"))))
+    (write-file s-pc (wd-pconst-wrap-src))
+    (write-file s-st (wd-rt-subtypes-src))
+    (write-file s-ff (wd-rt-ffi-bytes-src))
+    (write-file s-cf (wd-compact-fixes-src))
+    (write-file s-ds (wd-diet-seal-src))
+    (write-file s-ev (wd-rawair-mod nil))
+    (write-file s-rw (wd-rawair-mod t))
+    (wd-exec-ok "diet-neg-air" (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-diet-neg-selftest-cli"))
+    (wd-check-air-eval s-ev eval-cases)
+    (wd-exec-ok "nat-pc" (list "./build/alien" "-O2" "--file" s-pc "--out-elf" (cat dir "/r_pc_nat")))
+    (wd-exec-ok "nat-st" (list "./build/alien" "-O2" "--file" s-st "--out-elf" (cat dir "/r_st_nat")))
+    (wd-exec-ok "nat-ff" (list "./build/alien" "-O2" "--file" s-ff "--out-elf" (cat dir "/r_ff_nat")))
+    (wd-exec-ok "nat-cf" (list "./build/alien" "-O2" "--file" s-cf "--out-elf" (cat dir "/r_cf_nat")))
+    (let* ((w-pc (wd-exec-ok "run-pc-nat" (list (cat dir "/r_pc_nat"))))
+           (w-st (wd-exec-ok "run-st-nat" (list (cat dir "/r_st_nat"))))
+           (w-ff (wd-exec-ok "run-ff-nat" (list (cat dir "/r_ff_nat"))))
+           (w-cf (wd-exec-ok "run-cf-nat" (list (cat dir "/r_cf_nat")))))
+      (wd-exec-ok "w-pc-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-pc "--out-obj" (cat dir "/r_pc_o1.wasm")))
+      (wd-exec-ok "w-pc-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-pc "--out-obj" (cat dir "/r_pc_o2.wasm")))
+      (wd-exec-ok "w-st-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-st "--out-obj" (cat dir "/r_st_o1.wasm")))
+      (wd-exec-ok "w-st-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-st "--out-obj" (cat dir "/r_st_o2.wasm")))
+      (wd-exec-ok "w-ff-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-ff "--out-obj" (cat dir "/r_ff_o1.wasm")))
+      (wd-exec-ok "w-ff-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-ff "--out-obj" (cat dir "/r_ff_o2.wasm")))
+      (wd-exec-ok "w-cf-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-cf "--out-obj" (cat dir "/r_cf_o1.wasm")))
+      (wd-exec-ok "w-cf-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-cf "--out-obj" (cat dir "/r_cf_o2.wasm")))
+      (wd-exec-ok "w-ds-nc-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--file" s-ds "--out-obj" (cat dir "/r_ds_nc_o1.wasm")))
+      (wd-exec-ok "w-ds-nc-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--file" s-ds "--out-obj" (cat dir "/r_ds_nc_o2.wasm")))
+      (wd-exec-ok "w-ds-c-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact" "-O1" "--file" s-ds "--out-obj" (cat dir "/r_ds_c_o1.wasm")))
+      (wd-exec-ok "w-ds-c-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-compact" "-O2" "--file" s-ds "--out-obj" (cat dir "/r_ds_c_o2.wasm")))
+      (wd-check-wasm-syms (cat dir "/r_ds_c_o2.wasm")
+        (list "rt_wasm_match_adt2" "rt_wasm_vref0" "rt_wasm_vref1" "rt_wasm_chk_sub" "rt_wasm_chk_pair"
+              "rt_alloc_vec6_wasm" "rt_alloc_vec7_wasm" "rt_alloc_vec8_wasm"))
+      (wd-exec-ok "w-rawair" (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-sdot-fixture-cli" "--" s-rw (cat dir "/r_raw.wasm") "fp16"))
+      (wd-run-soundness-engines engines runner dir w-pc w-st w-ff w-cf))))
+
+;; Execute pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, diet-seal, and raw-AIR parity checks across every JS engine.
+(def- wd-run-soundness-engines ((engines (list str)) (runner str) (dir str) (w-pc str) (w-st str) (w-ff str) (w-cf str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "run" (cat dir "/r_pc_o1.wasm") w-pc)
+      (wd-run-js eng runner "run" (cat dir "/r_pc_o2.wasm") w-pc)
+      (wd-run-js eng runner "run" (cat dir "/r_st_o1.wasm") w-st)
+      (wd-run-js eng runner "run" (cat dir "/r_st_o2.wasm") w-st)
+      (wd-run-js eng runner "run" (cat dir "/r_ff_o1.wasm") w-ff)
+      (wd-run-js eng runner "run" (cat dir "/r_ff_o2.wasm") w-ff)
+      (wd-run-js eng runner "run" (cat dir "/r_cf_o1.wasm") w-cf)
+      (wd-run-js eng runner "run" (cat dir "/r_cf_o2.wasm") w-cf)
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_nc_o1.wasm") "")
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_nc_o2.wasm") "")
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_c_o1.wasm") "")
+      (wd-run-js eng runner "diet-seal" (cat dir "/r_ds_c_o2.wasm") "")
+      (wd-run-js eng runner "diet-seal-stress" (cat dir "/r_ds_c_o2.wasm") "")
+      (wd-run-js eng runner "raw-air" (cat dir "/r_raw.wasm") "")
+      (print (cat "[PASS] " eng ": regress(pconst-wrap + rt-subtypes + ffi-read-bytes + compact-fixes + diet-seal/stress + raw-air-18)"))
+      (wd-run-soundness-engines (cdr engines) runner dir w-pc w-st w-ff w-cf))))
+
+;; Regression fixture exercising --wasm-compact struct/ADT guard outlining (shapes B/C), all 9 fresh-name collision sites, and parity.
+(def- wd-compact-guards-src () -> str
+  (cat
+    "(struct RecA (a any) (b str) (c i64) (d any) (e i64) (f any))\n"
+    "(struct RecB (x any) (y str) (z i64) (w any))\n"
+    "(data Shape (Circle (r i64)) (Rect (w i64) (h i64)) (Unit))\n"
+    "(data Box1 (Wrap (v i64)))\n"
+    "(data PairAdt (PaA (x i64)) (PaB (s str)))\n"
+    "(def typed-reca ((r RecA)) -> i64 (+ (reca-c r) (reca-e r)))\n"
+    "(def typed-recb ((r RecB)) -> i64 (if (fx< (recb-z r) -999999999) (typed-recb r) (+ (recb-z r) (len (recb-y r)))))\n"
+    "(def typed-area ((s Shape)) -> i64 (match s ((Circle r) (* r r)) ((Rect w h) (* w h)) ((Unit) 0)))\n"
+    "(def adt-live-lfx ((s Shape) (k i64)) -> i64 (match s ((Circle r) (+ (* r r) k)) ((Rect w h) (+ (* w h) k)) ((Unit) k)))\n"
+    "(def adt-dead-lfx ((s Shape) (k i64)) -> Shape (if (= k 999) (Unit) s))\n"
+    "(def id-shape ((s Shape)) -> Shape s)\n"
+    "(def id-box1 ((b Box1)) -> Box1 b)\n"
+    "(def wgd-st ((__wgd_0 i64) (r RecB)) -> i64 (+ __wgd_0 (recb-z r)))\n"
+    "(def wgd-adt ((__wgd_0 any) (s Shape)) -> any (cons __wgd_0 (id-shape s)))\n"
+    "(def wgd-tm (__wgd_0 x) (if (symbolp x) __wgd_0 (error \"wgd: not a symbol\")))\n"
+    "(def wm2-a ((__wm2a_0 any) (x any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wm2a_0 0)\n"
+    "    (cons __wm2a_0 (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (cdr (wm2-a __wm2a_0 x (fx- n 1)))))))\n"
+    "(def wm2-f ((__wm2f_0 any) (x any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wm2f_0 0)\n"
+    "    (cons __wm2f_0 (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (cdr (wm2-f __wm2f_0 x (fx- n 1)))))))\n"
+    "(def wm2-r ((__wm2r_0 i64) (x any) (n i64)) -> i64\n"
+    "  (if (fx<= n 0) __wm2r_0\n"
+    "    (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (wm2-r __wm2r_0 x (fx- n 1)))))\n"
+    "(def wm2-c ((__wm2c_0 any) (x any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wm2c_0 0)\n"
+    "    (cons __wm2c_0 (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (cdr (wm2-c __wm2c_0 x (fx- n 1)))))))\n"
+    "(def wdm-sb ((__wdm_0 any) (sb !strbuf) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wdm_0 (len (strbuf-to-str sb)))\n"
+    "    (wdm-sb __wdm_0 (strbuf-push-byte! sb 65) (fx- n 1))))\n"
+    "(def wdm-p1 ((__wdm_0 any) (v any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wdm_0 0)\n"
+    "    (let ((l (vec-len v)) (e0 (vec-ref v 0)) (e1 (vec-ref v 1)))\n"
+    "      (cons __wdm_0 (fx+ l (if (equal e0 e1) 1 (fx+ 2 (cdr (wdm-p1 __wdm_0 v (fx- n 1))))))))))\n"
+    "(def wdm-p2 ((__wdm_0 any) (v (vec any)) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wdm_0 0)\n"
+    "    (let ((l (vec-len v)))\n"
+    "      (cons __wdm_0 (fx+ l (cdr (wdm-p2 __wdm_0 v (fx- n 1))))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((ra (make-reca 'k \"alpha\" 11 'm 22 '(1 2)))\n"
+    "         (rb (make-recb 'q \"beta\" 33 nil))\n"
+    "         (sc (Circle 7))\n"
+    "         (sr (Rect 4 9))\n"
+    "         (su (Unit))\n"
+    "         (b1 (Wrap 55))\n"
+    "         (pa (PaA 7))\n"
+    "         (pb (PaB \"hi\"))\n"
+    "         (v3 (vec 10 20 30)))\n"
+    "    (print (list (reca-a ra) (reca-b ra) (reca-c ra) (reca-d ra) (reca-e ra) (reca-f ra) (typed-reca ra)))\n"
+    "    (print (list (recb-x rb) (recb-y rb) (recb-z rb) (recb-w rb) (typed-recb rb)))\n"
+    "    (print (list (typed-area (id-shape sc)) (typed-area sr) (typed-area su) (circle-r sc) (rect-w sr) (rect-h sr) (wrap-v (id-box1 b1))))\n"
+    "    (print (list (adt-live-lfx sc 5) (adt-live-lfx sr 6) (adt-live-lfx su 7) (adt-dead-lfx sc 10) (adt-dead-lfx sr 20)))\n"
+    "    (print (list (reca-p ra) (reca-p rb) (reca-p (f64-vec-make 7 1.0)) (reca-p (i64-vec-make 7 1))))\n"
+    "    (print (list (circle-p sc) (rect-p sr) (unit-p su) (wrap-p b1) (circle-p sr) (wrap-p sc)))\n"
+    "    (print (list (wgd-st 1000 rb) (car (wgd-adt \"keep\" sr)) (wgd-tm \"kept\" 'ok)))\n"
+    "    (print (list (wm2-a \"ka\" pa 2) (wm2-f \"kf\" pb 2) (wm2-r 5000 pa 2) (wm2-c \"kc\" pb 2)))\n"
+    "    (print (list (wdm-sb \"ksb\" (strbuf-new 4) 3) (wdm-p1 \"kp1\" v3 2) (wdm-p2 \"kp2\" v3 2)))\n"
+    "    0))\n"))
+
+;; Library fixture exercising uncaught --wasm-compact struct/ADT guard traps (17 negative paths) and post-trap recovery.
+(def- wd-compact-guards-lib-src () -> str
+  (cat
+    "(struct RecA (a any) (b str) (c i64) (d any) (e i64) (f any))\n"
+    "(struct RecB (x any) (y str) (z i64) (w any))\n"
+    "(data Shape (Circle (r i64)) (Rect (w i64) (h i64)) (Unit))\n"
+    "(data Box1 (Wrap (v i64)))\n"
+    "(def typed-reca ((r RecA)) -> i64 (+ (reca-c r) (reca-e r)))\n"
+    "(def typed-area ((s Shape)) -> i64 (match s ((Circle r) (* r r)) ((Rect w h) (* w h)) ((Unit) 0)))\n"
+    "(def id-box1 ((b Box1)) -> Box1 b)\n"
+    "(def dyn-reca (x) (reca-c x))\n"
+    "(def dyn-treca (x) (typed-reca x))\n"
+    "(def dyn-area (x) (typed-area x))\n"
+    "(def dyn-box1 (x) (wrap-v (id-box1 x)))\n"
+    "(def dyn-cr (x) (circle-r x))\n"
+    "(def ok-sum ((a i64) (b i64)) -> i64\n"
+    "  (let ((r (make-reca 1 \"ok\" a 2 b 3)))\n"
+    "    (+ (reca-c r) (+ (reca-e r) (+ (typed-area (Circle a)) (+ (typed-area (Unit)) (wrap-v (id-box1 (Wrap b)))))))))\n"
+    "(def bad-tag () -> i64 (dyn-reca 42))\n"
+    "(def bad-str () -> i64 (dyn-reca \"nope\"))\n"
+    "(def bad-sub120 () -> i64 (dyn-reca (f64-vec-make 7 1.0)))\n"
+    "(def bad-sub152 () -> i64 (dyn-reca (i64-vec-make 7 1)))\n"
+    "(def bad-len () -> i64 (dyn-reca (vec '__struct_reca 1 2)))\n"
+    "(def bad-sym () -> i64 (dyn-reca (vec '__struct_wrong 1 \"a\" 2 3 4 5)))\n"
+    "(def bad-wrong-struct () -> i64 (dyn-treca (make-recb 1 \"x\" 2 3)))\n"
+    "(def bad-adt-tag () -> i64 (dyn-area 42))\n"
+    "(def bad-adt-sub120 () -> i64 (dyn-area (f64-vec-make 3 1.0)))\n"
+    "(def bad-adt-sub152 () -> i64 (dyn-area (i64-vec-make 3 1)))\n"
+    "(def bad-adt-empty () -> i64 (dyn-area (vec)))\n"
+    "(def bad-adt-lo () -> i64 (dyn-area (vec 0 1)))\n"
+    "(def bad-adt-hi () -> i64 (dyn-area (vec 999999999 1)))\n"
+    "(def bad-adt-str () -> i64 (dyn-area (vec \"bad\" 1)))\n"
+    "(def bad-adt-big () -> i64 (dyn-area (vec (+ 1000000000000000000000000 1) 1)))\n"
+    "(def bad-box1-wrong () -> i64 (dyn-box1 (Circle 5)))\n"
+    "(def bad-circle-r () -> i64 (dyn-cr (vec 0 1)))\n"
+    "(export-c \"ok_sum\" ok-sum ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"bad_tag\" bad-tag () -> i64)\n"
+    "(export-c \"bad_str\" bad-str () -> i64)\n"
+    "(export-c \"bad_sub120\" bad-sub120 () -> i64)\n"
+    "(export-c \"bad_sub152\" bad-sub152 () -> i64)\n"
+    "(export-c \"bad_len\" bad-len () -> i64)\n"
+    "(export-c \"bad_sym\" bad-sym () -> i64)\n"
+    "(export-c \"bad_wrong_struct\" bad-wrong-struct () -> i64)\n"
+    "(export-c \"bad_adt_tag\" bad-adt-tag () -> i64)\n"
+    "(export-c \"bad_adt_sub120\" bad-adt-sub120 () -> i64)\n"
+    "(export-c \"bad_adt_sub152\" bad-adt-sub152 () -> i64)\n"
+    "(export-c \"bad_adt_empty\" bad-adt-empty () -> i64)\n"
+    "(export-c \"bad_adt_lo\" bad-adt-lo () -> i64)\n"
+    "(export-c \"bad_adt_hi\" bad-adt-hi () -> i64)\n"
+    "(export-c \"bad_adt_str\" bad-adt-str () -> i64)\n"
+    "(export-c \"bad_adt_big\" bad-adt-big () -> i64)\n"
+    "(export-c \"bad_box1_wrong\" bad-box1-wrong () -> i64)\n"
+    "(export-c \"bad_circle_r\" bad-circle-r () -> i64)\n"))
+
+;; Compact re-entrancy + `$g_tsb` restore + wide BigInt GC64K fixture (Opus C1 / H1 / Sol #1 / #2).
+(def- wd-reenter-tsb-src () -> str
+  (cat
+    "(extern-c host-bounce \"host_bounce\" ((x i64)) -> i64)\n"
+    "(def- churn ((n i64) (acc any)) -> any (if (fx<= n 0) acc (churn (fx- n 1) (cons n acc))))\n"
+    "(def nested-trap ((x i64)) -> i64\n"
+    "  (let* ((a (cat \"deep-a-\" (str x))) (b (cat \"deep-b-\" (str (fx+ x 1)))) (c (cat a b)))\n"
+    "    (if (fx> (len c) 0) (error \"nested-boom\") 0)))\n"
+    "(def outer-reenter ((x i64)) -> i64 !ffi\n"
+    "  (let* ((s1 (cat \"keep-outer-\" (str x)))\n"
+    "         (s2 (cat \"live-slot-\" (str (fx+ x 1))))\n"
+    "         (big 9223372036854775807)\n"
+    "         (hb (host-bounce x))\n"
+    "         (_gc (churn 10000 nil))\n"
+    "         (big-ok (if (equal (+ big 1) 9223372036854775808) 1 0))\n"
+    "         (s-ok (if (and (equal s1 \"keep-outer-7\") (equal s2 \"live-slot-8\") (fx= hb 17)) 1 0)))\n"
+    "    (if (and (fx= big-ok 1) (fx= s-ok 1)) 42 0)))\n"
+    "(def- f64-spin ((n any) (k i64) (acc any)) -> any\n"
+    "  (let ((_g (fx+ n 0))) (if (fx<= k 0) acc (f64-spin n (fx- k 1) (f64 n)))))\n"
+    "(def f64-gc-root ((n any)) -> i64\n"
+    "  (let* ((_g (fx+ n 0))\n"
+    "         (s1 (cat \"ALPHA-SECRET-\" (str 12345)))\n"
+    "         (f1 (f64-spin n 6000 nil))\n"
+    "         (l1 (len s1)) (b0 (byte s1 0)) (b1 (byte s1 1)))\n"
+    "    (if (and (fx= l1 18) (fx= b0 65) (fx= b1 76) (f64p f1)) 1 (fx- 0 l1))))\n"
+    "(export-c \"nested_trap\" nested-trap ((x i64)) -> i64)\n"
+    "(export-c \"outer_reenter\" outer-reenter ((x i64)) -> i64)\n"
+    "(export-c \"f64_gc_root\" f64-gc-root ((n i64)) -> i64)\n"))
+
+;; Execute struct/ADT guard outlining, fresh-name collision, trap parity, and compact-mode checks on every discovered JS engine.
+(def- wd-run-compact-guards-engines ((engines (list str)) (runner str) (dir str) (want str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "check-guards-o1" (cat dir "/r_gd_o1_cmp.wasm") "")
+      (wd-run-js eng runner "check-guards-o2" (cat dir "/r_gd_o2_cmp.wasm") "")
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o1.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o2.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o1_cmp.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o2_cmp.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o1_strip.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o2_strip.wasm") want)
+      (wd-run-js eng runner "lib-guards" (cat dir "/r_gd_lib_o1.wasm") "")
+      (wd-run-js eng runner "lib-guards" (cat dir "/r_gd_lib_o2.wasm") "")
+      (wd-run-js eng runner "reenter-tsb" (cat dir "/r_reenter_o1.wasm") "")
+      (wd-run-js eng runner "reenter-tsb" (cat dir "/r_reenter_o2.wasm") "")
+      (print (cat "[PASS] " eng ": regress(compact-struct-adt-guards + reenter-tsb-gc64k-bigint)"))
+      (wd-run-compact-guards-engines (cdr engines) runner dir want))))
+
+;; Verify --wasm-compact outlines struct/ADT guards with collision-free fresh names, full x86-64 parity, and size savings.
+(def- wd-run-compact-guards ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let* ((s-gd (cat dir "/r_gd.aln"))
+         (s-lib (cat dir "/r_gd_lib.aln"))
+         (s-re (cat dir "/r_reenter.aln")))
+    (write-file s-gd (wd-compact-guards-src))
+    (write-file s-lib (wd-compact-guards-lib-src))
+    (write-file s-re (wd-reenter-tsb-src))
+    (wd-exec-ok "nat-gd-o1" (list "./build/alien" "-O1" "--file" s-gd "--out-elf" (cat dir "/r_gd_nat_o1")))
+    (wd-exec-ok "nat-gd-o2" (list "./build/alien" "-O2" "--file" s-gd "--out-elf" (cat dir "/r_gd_nat_o2")))
+    (let* ((w-o1 (wd-exec-ok "run-gd-nat-o1" (list (cat dir "/r_gd_nat_o1"))))
+           (w-o2 (wd-exec-ok "run-gd-nat-o2" (list (cat dir "/r_gd_nat_o2")))))
+      (if (not (equal w-o1 w-o2))
+        (error (cat "compact-guards native -O1 != -O2:\nO1:\n" w-o1 "\nO2:\n" w-o2)))
+      (wd-exec-ok "w-gd-o1" (list "./build/alien" "--target" "wasm32-web" "-O1" "--file" s-gd "--out-obj" (cat dir "/r_gd_o1.wasm")))
+      (wd-exec-ok "w-gd-o2" (list "./build/alien" "--target" "wasm32-web" "-O2" "--file" s-gd "--out-obj" (cat dir "/r_gd_o2.wasm")))
+      (wd-exec-ok "w-gd-o1-cmp" (list "./build/alien" "--target" "wasm32-web" "-O1" "--wasm-compact" "--file" s-gd "--out-obj" (cat dir "/r_gd_o1_cmp.wasm")))
+      (wd-exec-ok "w-gd-o2-cmp" (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-compact" "--file" s-gd "--out-obj" (cat dir "/r_gd_o2_cmp.wasm")))
+      (wd-exec-ok "w-gd-o1-strip" (list "./build/alien" "--target" "wasm32-web" "-O1" "--wasm-compact" "--wasm-strip" "--file" s-gd "--out-obj" (cat dir "/r_gd_o1_strip.wasm")))
+      (wd-exec-ok "w-gd-o2-strip" (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-compact" "--wasm-strip" "--file" s-gd "--out-obj" (cat dir "/r_gd_o2_strip.wasm")))
+      (wd-exec-ok "w-gd-lib-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-strip" "--file" s-lib "--out-obj" (cat dir "/r_gd_lib_o1.wasm")))
+      (wd-exec-ok "w-gd-lib-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip" "--file" s-lib "--out-obj" (cat dir "/r_gd_lib_o2.wasm")))
+      (wd-exec-ok "w-re-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "--file" s-re "--out-obj" (cat dir "/r_reenter_o1.wasm")))
+      (wd-exec-ok "w-re-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "--file" s-re "--out-obj" (cat dir "/r_reenter_o2.wasm")))
+      (let* ((sz-o1-raw (at (wd-measure-size (cat dir "/r_gd_o1.wasm")) 0))
+             (sz-o1-cmp (at (wd-measure-size (cat dir "/r_gd_o1_cmp.wasm")) 0))
+             (sz-o2-raw (at (wd-measure-size (cat dir "/r_gd_o2.wasm")) 0))
+             (sz-o2-cmp (at (wd-measure-size (cat dir "/r_gd_o2_cmp.wasm")) 0)))
+        (if (>= sz-o1-cmp (- sz-o1-raw 6800))
+          (error (cat "compact-guards -O1 did not shrink by >= 6800 B: base=" (str sz-o1-raw) " cmp=" (str sz-o1-cmp))))
+        (if (>= sz-o2-cmp (- sz-o2-raw 5800))
+          (error (cat "compact-guards -O2 did not shrink by >= 5800 B: base=" (str sz-o2-raw) " cmp=" (str sz-o2-cmp))))
+        (if (> sz-o2-cmp 48000)
+          (error (cat "compact-guards -O2 --wasm-compact exceeded 48000 B (f64-vec SROA regression?): cmp=" (str sz-o2-cmp))))
+        (print (cat "[PASS] compact-guards delta: -O1 " (str sz-o1-raw) " -> " (str sz-o1-cmp) " B (-" (str (- sz-o1-raw sz-o1-cmp))
+                    " B), -O2 " (str sz-o2-raw) " -> " (str sz-o2-cmp) " B (-" (str (- sz-o2-raw sz-o2-cmp)) " B)")))
+      (wd-run-compact-guards-engines engines runner dir w-o2))))
+
+;; Compile and verify all adversarial regression suites on each JS engine against x86-64 -O2.
+(def- wd-run-regress-suite ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let* ((s-ar (cat dir "/r_arena_sym.aln"))
+         (s-big (cat dir "/r_rt_big.aln"))
+         (s-fv (cat dir "/r_fvec.aln"))
+         (s-gc (cat dir "/r_gc2gen.aln")))
+    (write-file s-ar (wd-arena-sym-src))
+    (write-file s-big (wd-rt-big-src))
+    (write-file s-fv (wd-fvec-lit-src))
+    (write-file s-gc (wd-gc2gen-src))
+    (wd-exec-ok "nat-ar" (list "./build/alien" "-O2" "--file" s-ar "--out-elf" (cat dir "/r_ar_nat")))
+    (wd-exec-ok "nat-big" (list "./build/alien" "-O2" "--file" s-big "--out-elf" (cat dir "/r_big_nat")))
+    (wd-exec-ok "nat-fv" (list "./build/alien" "-O2" "--file" s-fv "--out-elf" (cat dir "/r_fv_nat")))
+    (wd-exec-ok "nat-gc" (list "./build/alien" "-O2" "--file" s-gc "--out-elf" (cat dir "/r_gc_nat")))
+    (let* ((w-ar (wd-exec-ok "run-ar-nat" (list (cat dir "/r_ar_nat"))))
+           (w-big (wd-exec-ok "run-big-nat" (list (cat dir "/r_big_nat"))))
+           (w-fv (wd-exec-ok "run-fv-nat" (list (cat dir "/r_fv_nat"))))
+           (w-gc (wd-exec-ok "run-gc-nat" (list (cat dir "/r_gc_nat")))))
+      (wd-exec-ok "w-ar-cmp" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-ar "--out-obj" (cat dir "/r_ar_cmp.wasm")))
+      (wd-exec-ok "w-ar-emb" (list "./build/alien" "--target" "wasm32-web" "--wasm-embedded" "-O2" "--file" s-ar "--out-obj" (cat dir "/r_ar_emb.wasm")))
+      (wd-exec-ok "w-big" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-big "--out-obj" (cat dir "/r_big.wasm")))
+      (wd-exec-ok "w-fv" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-fv "--out-obj" (cat dir "/r_fv.wasm")))
+      (wd-exec-ok "w-gc" (list "./build/alien" "--target" "wasm32-web" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-gc "--out-obj" (cat dir "/r_gc.wasm")))
+      (wd-run-regress-engines engines runner dir w-ar w-big w-fv w-gc)
+      (wd-run-xxh64-only-check dir runner engines)
+      (wd-run-track3-checks dir runner engines)
+      (wd-run-diet-soundness dir runner engines)
+      (wd-run-compact-guards dir runner engines))))
+
+;; No-BigInt fixnum -> f32 rounding and f64 unbox parity fixture (exercises --wasm-compact no-BigInt overrides).
+(def- wd-nobig-f32-src () -> str
+  (cat
+    "(def- f32of ((x any)) -> f64 (f32-vec-ref (f32-vec-set (f32-vec-make 1 0.0) 0 x) 0))\n"
+    "(def- show ((xs list)) -> i64 !io\n"
+    "  (if (null xs) 0 (progn (print (cat (str (car xs)) \" -> \" (str (f32of (car xs))))) (show (cdr xs)))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (show (list 0 1 -1 16777216 16777217 16777218 16777219 33554435 33554437 -16777217\n"
+    "              1152921504606846975 -1152921504606846976 123456789 -987654321 2147483647 1073741825))\n"
+    "  (print (f64+ (f64 7) 0.5))\n"
+    "  (print (f32of 2.5))\n"
+    "  0)\n"))
+
+;; Program verifying `--strict-types` Wasm32 `spec-f64` never confuses a plain vector whose slot 0 equals an ADT tag
+;; with that ADT variant, and never breaks `(f64 x)` string parsing when gradual containers (`map`/`list`/`apply`)
+;; carry a string element inside a `(vec i64)` or boxed ADT parameter.
+(def- wd-strict-adt-f64-src () -> str
+  (cat
+    "(data Foo (Bar (x i64) (s str)) (Baz (y i64)))\n"
+    "(def- as-is ((x (or i64 str))) -> (or i64 str) x)\n"
+    "(def- check-vec ((v (vec (or i64 str)))) -> f64\n"
+    "  (if (eq (at v 0) 648104) (f64 (at v 1)) 0.0))\n"
+    "(def check-ivec ((v (vec i64))) -> f64 (f64 (vec-ref v 0)))\n"
+    "(def check-adt ((f Foo)) -> f64\n"
+    "  (match f ((Bar x s) (f64+ (f64 x) (f64 s))) ((Baz y) (f64 y))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((a (Bar 10 \"3.25\"))\n"
+    "         (v (vec (as-is (at a 0)) (as-is \"3.25\")))\n"
+    "         (m (put (map) 'k (vec \"3.14\")))\n"
+    "         (ma (put (map) 'a (list (vec \"4.25\"))))\n"
+    "         (xs (list (vec 1) (vec \"2.5\")))\n"
+    "         (mf (put (map) 'f (vec (at a 0) \"1.5\" \"0.25\")))\n"
+    "         (mfl (put (map) 'f (list a (vec (at a 0) \"1.5\" \"0.25\")))))\n"
+    "    (print \"vec=\" (check-vec v) \"adt=\" (check-adt a)\n"
+    "           \"map=\" (check-ivec (get m 'k)) \"lst=\" (check-ivec (nth 1 xs))\n"
+    "           \"app=\" (apply check-ivec (get ma 'a)) \"fadt=\" (check-adt (get mf 'f))\n"
+    "           \"fadt2=\" (check-adt (nth 1 (get mfl 'f)))))\n"
+    "  0)\n"))
+
+;; Verify Wasm32 no-BigInt f32/f64 overrides, `--strict-types` ADT-tag `spec-f64` safety, and dead-result v.sdot.
+(def- wd-run-track3-checks ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let* ((s-nb (cat dir "/r_nb_f32.aln"))
+         (s-adt (cat dir "/r_strict_adt_f64.aln"))
+         (air-dead (cat dir "/r_dead_sdot.air"))
+         (w-dead (cat dir "/r_dead_sdot.wasm")))
+    (write-file s-nb (wd-nobig-f32-src))
+    (write-file s-adt (wd-strict-adt-f64-src))
+    (write-file air-dead
+      (cat "(air-module ds (attrs privileged) (func dot_check () -> (i64)\n"
+           " (attrs (effects read write) noguard) (block entry ()\n"
+           " (= (c (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+           " (= (a (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 1)))\n"
+           " (= (b (vec i8 16)) (v.broadcast (type (vec i8 16)) (i 2)))\n"
+           " (= (_d (vec i32 4)) (v.sdot c a b)) (ret (i 42)))))\n"))
+    (wd-exec-ok "nat-nb" (list "./build/alien" "-O2" "--file" s-nb "--out-elf" (cat dir "/r_nb_nat")))
+    (wd-exec-ok "w-nb" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-nb "--out-obj" (cat dir "/r_nb.wasm")))
+    (wd-exec-ok "nat-adt" (list "./build/alien" "--strict-types" "-O2" "--file" s-adt "--out-elf" (cat dir "/r_adt_nat")))
+    (wd-exec-ok "w-adt-o1" (list "./build/alien" "--strict-types" "--target" "wasm32-web" "--file" s-adt "--out-obj" (cat dir "/r_adt_o1.wasm")))
+    (wd-exec-ok "w-adt-o2" (list "./build/alien" "--strict-types" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-adt "--out-obj" (cat dir "/r_adt_o2.wasm")))
+    (wd-exec-ok "w-dead-sdot" (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-sdot-fixture-cli" "--" air-dead w-dead))
+    (let ((want-nb (wd-exec-ok "run-nb-nat" (list (cat dir "/r_nb_nat"))))
+          (want-adt (wd-exec-ok "run-adt-nat" (list (cat dir "/r_adt_nat")))))
+      (wd-run-track3-engines engines runner dir want-nb want-adt w-dead))))
+
+;; Run no-BigInt f32/f64 rounding, strict-ADT f64 parity, and dead-result v.sdot across all discovered JS engines.
+(def- wd-run-track3-engines ((engines (list str)) (runner str) (dir str) (want-nb str) (want-adt str) (w-dead str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "run" (cat dir "/r_nb.wasm") want-nb)
+      (wd-run-js eng runner "run" (cat dir "/r_adt_o1.wasm") want-adt)
+      (wd-run-js eng runner "run" (cat dir "/r_adt_o2.wasm") want-adt)
+      (wd-exec-ok (cat eng "-dead-sdot")
+        (list eng "-e" (cat "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);"
+                            "if(!WebAssembly.validate(b))process.exit(2);"
+                            "const i=new WebAssembly.Instance(new WebAssembly.Module(b),{host:{trap(){},unused(){}}});"
+                            "if(i.exports.check()!==42n)process.exit(3);") w-dead))
+      (print (cat "[PASS] " eng ": regress(no-bigint-f32-rounding + strict-adt-f64-parity + dead-result-vsdot-tv0)"))
+      (wd-run-track3-engines (cdr engines) runner dir want-nb want-adt w-dead))))
+
+;; Run all 4 regression suites across every discovered JS engine (`node` / `bun`).
+(def- wd-run-regress-engines ((engines (list str)) (runner str) (dir str) (w-ar str) (w-big str) (w-fv str) (w-gc str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "run" (cat dir "/r_ar_cmp.wasm") w-ar)
+      (wd-run-js eng runner "run" (cat dir "/r_ar_emb.wasm") w-ar)
+      (wd-run-js eng runner "run" (cat dir "/r_big.wasm") w-big)
+      (wd-run-js eng runner "run" (cat dir "/r_fv.wasm") w-fv)
+      (wd-run-js eng runner "run-stress" (cat dir "/r_gc.wasm") w-gc)
+      (print (cat "[PASS] " eng ": regress(with-arena-syms + rt-bigints + fvec-lits + 2gen-gc-churn/stress)"))
+      (wd-run-regress-engines (cdr engines) runner dir w-ar w-big w-fv w-gc))))
+
+;; Run the full Wasm32 runtime diet validation across engines, flag matrices, and size ratchets.
+(def- wd-run-suite ((dir str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let* ((runner (cat dir "/run.js"))
+         (s-bare (cat dir "/bare42.aln"))
+         (s-u8 (cat dir "/u8vec.aln"))
+         (s-map (cat dir "/mapstr.aln"))
+         (s-host (cat dir "/hostile.aln"))
+         (s-lib (cat dir "/liberr.aln")))
+    (write-file runner (wd-js-runner))
+    (write-file s-bare (wd-bare42-src))
+    (write-file s-u8 (wd-u8vec-src))
+    (write-file s-map (wd-map-str-src))
+    (write-file s-host (wd-hostile-src))
+    (write-file s-lib (wd-lib-err-src))
+    ;; Build and ratchet bare42, pure u8-vec, and map+string+CRC32C targets
+    (wd-exec-ok "bare42-emb" (list "./build/alien" "--target" "wasm32-web" "--wasm-embedded" "-O2" "--file" s-bare "--out-obj" (cat dir "/bare42_emb.wasm")))
+    (wd-exec-ok "bare42-cmp" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-bare "--out-obj" (cat dir "/bare42_cmp.wasm")))
+    (wd-exec-ok "u8-emb" (list "./build/alien" "--target" "wasm32-web" "--wasm-embedded" "-O2" "--file" s-u8 "--out-obj" (cat dir "/u8_emb.wasm")))
+    (wd-exec-ok "u8-cmp" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-u8 "--out-obj" (cat dir "/u8_cmp.wasm")))
+    (wd-exec-ok "map-emb" (list "./build/alien" "--target" "wasm32-web" "--wasm-embedded" "-O2" "--file" s-map "--out-obj" (cat dir "/map_emb.wasm")))
+    (wd-exec-ok "map-cmp" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-map "--out-obj" (cat dir "/map_cmp.wasm")))
+    (wd-check-size "bare42-embedded" (cat dir "/bare42_emb.wasm") 4200 2200)
+    (wd-check-size "bare42-compact-strip" (cat dir "/bare42_cmp.wasm") 4200 2200)
+    (wd-check-size "u8vec-embedded" (cat dir "/u8_emb.wasm") 42000 20000)
+    (wd-check-size "u8vec-compact-strip" (cat dir "/u8_cmp.wasm") 42000 20000)
+    (wd-check-size "mapstr-embedded" (cat dir "/map_emb.wasm") 82000 43000)
+    (wd-check-size "mapstr-compact-strip" (cat dir "/map_cmp.wasm") 82000 43000)
+    ;; Native x86-64 -O2 reference outputs
+    (wd-exec-ok "native-u8" (list "./build/alien" "-O2" "--file" s-u8 "--out-elf" (cat dir "/u8_nat")))
+    (wd-exec-ok "native-map" (list "./build/alien" "-O2" "--file" s-map "--out-elf" (cat dir "/map_nat")))
+    (wd-exec-ok "native-host" (list "./build/alien" "-O2" "--file" s-host "--out-elf" (cat dir "/host_nat")))
+    (let* ((want-u8 (wd-last-line (wd-exec-ok "run-nat-u8" (list "./build/alien" "-O2" "--file" s-u8 "--run" "main"))))
+           (want-map (wd-exec-ok "run-nat-map" (list (cat dir "/map_nat"))))
+           (want-host (wd-exec-ok "run-nat-host" (list (cat dir "/host_nat")))))
+      ;; Build hostile parity across compact+strip, embedded, no-tail-call, no-eh, and lib+import-memory
+      (wd-exec-ok "host-cmp" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-host "--out-obj" (cat dir "/host_cmp.wasm")))
+      (wd-exec-ok "host-emb" (list "./build/alien" "--target" "wasm32-web" "--wasm-embedded" "-O2" "--file" s-host "--out-obj" (cat dir "/host_emb.wasm")))
+      (wd-exec-ok "host-ntc" (list "./build/alien" "--target" "wasm32-web" "--wasm-no-tail-call" "-O2" "--file" s-host "--out-obj" (cat dir "/host_ntc.wasm")))
+      (wd-exec-ok "host-neh" (list "./build/alien" "--target" "wasm32-web" "--wasm-no-eh" "-O2" "--file" s-host "--out-obj" (cat dir "/host_neh.wasm")))
+      (wd-exec-ok "lib-imp" (list "./build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory" "--wasm-compact" "--wasm-strip" "--wasm-min-pages" "16" "--wasm-max-pages" "64" "-O2" "--file" s-lib "--out-obj" (cat dir "/lib_imp.wasm")))
+      (wd-run-engines engines runner dir want-u8 want-map want-host)
+      (wd-run-regress-suite dir runner engines)
+      (wd-run-sfind-wasm-checks dir runner engines)
+      (wd-run-lhoist-tlim8-checks dir engines))))
+
+;; Differential Wasm32 `string-find` source exercising SWAR, carry false-positive guards, tail `rt_w1d_eq_bytes`
+;; (`lim - si` in 0..8, needle lengths 2/3/8/9/10), high bytes (0x00/0x7F/0x80/0xFE/0xFF), periodic & non-periodic
+;; Two-Way (`ell == 0`, `ell < per`, `q + 1` shift), and 1 MiB geometric window doubling under `--wasm-no-tail-call`.
+(def- wd-sfind-wasm-src () -> str
+  (cat
+    "(def- rep ((s str) (n i64) (acc str)) -> str\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let ((h (rep s (fxshr n 1) \"\")))\n"
+    "      (if (fx= (fxand n 1) 1) (cat acc h h s) (cat acc h h)))))\n"
+    "(def- naive ((h str) (n str) (st i64)) -> i64\n"
+    "  (let* ((s (if (fx< st 0) 0 st)) (hl (len h)) (nl (len n)))\n"
+    "    (cond ((fx= nl 0) (if (fx> s hl) -1 s)) ((fx> (fx+ s nl) hl) -1)\n"
+    "          (t (naive-lp h n s (fx- hl nl))))))\n"
+    "(def- naive-lp ((h str) (n str) (p i64) (lim i64)) -> i64\n"
+    "  (cond ((fx> p lim) -1) ((string-eq-at h p n) p) (t (naive-lp h n (fx+ p 1) lim))))\n"
+    "(def- sweep ((h str) (n str) (st i64) (end i64) (bad i64)) -> i64\n"
+    "  (if (fx> st end) bad\n"
+    "    (sweep h n (fx+ st 1) end (if (fx= (string-find h n st) (naive h n st)) bad (fx+ bad 1)))))\n"
+    "(def- sweep-ns ((h str) (ns (list str)) (bad i64)) -> i64\n"
+    "  (if (null ns) bad\n"
+    "    (sweep-ns h (cdr ns) (sweep h (car ns) -1 (fx+ (len h) 1) bad))))\n"
+    "(def- per-hay ((jk str) (pat str) (ell i64) (per i64) (mid str) (bad str)) -> str\n"
+    "  (let* ((nl (len pat)) (half (fxshr nl 1))\n"
+    "         (mut (cat (sub pat 0 half) mid (sub pat (fx+ half 1) nl)))\n"
+    "         (trap (cat (rep bad ell \"\") (sub pat ell per) pat)))\n"
+    "    (cat jk (rep mut 6 \"\") trap)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((b0 (bytes-byte 0)) (b1 (bytes-byte 1)) (b7f (bytes-byte 127))\n"
+    "         (b80 (bytes-byte 128)) (bfe (bytes-byte 254)) (bff (bytes-byte 255))\n"
+    "         (h1 (cat (rep (cat b0 b1 b7f b80 bfe bff) 6 \"\") \"abcdefghij0123456789\"))\n"
+    "         (bad0 (sweep-ns h1 (list \"\" \"a\" \"z\" \"xyz\" \"89\" \"789\" \"23456789\" \"123456789\" \"0123456789\"\n"
+    "                                  (cat b0 b1) (cat b0 b1 b7f) (cat b80 bfe bff)\n"
+    "                                  (cat b7f b80 bfe bff b0 b1 b7f b80) (cat b0 b0 b0 b0 b0 b0 b0 b0 b1)) 0))\n"
+    "         ;; Non-periodic q+1 shift killer + periodic ell=0 & 0<ell<per + high-byte Two-Way\n"
+    "         (u (cat \"c\" (rep \"b\" 147 \"\") \"d\")) (n300 (cat u \"yz\" u))\n"
+    "         (t300 (cat (sub n300 0 298) \"q\" (sub n300 299 300)))\n"
+    "         (hq (cat t300 (rep \"p\" 400 \"\") (rep \"x\" 150 \"\") (sub n300 150 300) (sub n300 149 300)))\n"
+    "         (bu (cat b80 (rep bff 140 \"\") b7f)) (bn (cat bu b0 b80 bu))\n"
+    "         (bm (cat (sub bn 0 284) bfe b7f)) (bm2 (cat b80 bfe (sub bn 2 286)))\n"
+    "         (bh (cat (rep bm 3 \"\") bm2 (rep bff 1500 \"\") bn b0))\n"
+    "         ;; Periodic ell=0 (all-same needle) and 0<ell<per needle (block len 240 < 241 forces Two-Way)\n"
+    "         (np0 (rep \"a\" 300 \"\")) (hp0 (cat (rep \"a\" 299 \"\") \"b\" (rep \"a\" 300 \"\")))\n"
+    "         (nper (cat (rep \"ab\" 120 \"\") \"a\"))\n"
+    "         (hper (cat (rep (cat (rep \"ab\" 119 \"\") \"ac\") 20 \"\") nper))\n"
+    "         ;; 1 MiB geometric window doubling & SWAR<->Two-Way alternating burst (0 stack overflows)\n"
+    "         (n256 (cat (rep \"a\" 254 \"\") \"ba\"))\n"
+    "         (h1m (cat (rep (cat (rep \"a\" 512 \"\") (rep \"c\" 512 \"\")) 1024 \"\") n256))\n"
+    "         ;; Periodic Two-Way shift/nmem/eq_bytes killer (junk prefix + 6 mid-mutated copies + trap + match at pos+per)\n"
+    "         (jk \"!@#$%^&*()-+=~?/\")\n"
+    "         (np1 (rep \"bcda\" 10 \"\")) (hp1 (per-hay jk np1 3 4 \"Z\" \"X\"))\n"
+    "         (np2 (rep \"cdabefgh\" 10 \"\")) (hp2 (per-hay jk np2 7 8 \"Z\" \"X\"))\n"
+    "         (np3 (rep (cat b80 bfe bff b0 b1) 10 \"\")) (hp3 (per-hay jk np3 3 5 b7f b7f))\n"
+    "         (r1 (string-find hq n300 0)) (r2 (string-find hq n300 852))\n"
+    "         (r3 (string-find bh bn 0)) (r4 (string-find hp0 np0 0))\n"
+    "         (r5 (string-find hper nper 0)) (r6 (string-find h1m n256 0))\n"
+    "         (r7 (string-find (rep \"a\" 1048576 \"\") n256 0))\n"
+    "         (r8 (string-find hp1 np1 0)) (r9 (string-find hp2 np2 0))\n"
+    "         (r10 (string-find hp3 np3 0)))\n"
+    "    (print bad0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10))\n"
+    "  0)\n"))
+
+;; Build and execute Wasm32 `string-find` differential parity across std, compact, no-tail-call, and embedded builds.
+(def- wd-run-sfind-wasm-checks ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let ((src (cat dir "/r_sfind.aln"))
+        (nat (cat dir "/r_sfind_nat"))
+        (want "0 851 -1 2644 300 4800 1048576 -1 260 504 321\n"))
+    (write-file src (wd-sfind-wasm-src))
+    (wd-exec-ok "nat-sfind" (list "./build/alien" "-O2" "--file" src "--out-elf" nat))
+    (wd-exec-ok "w-sfind-std" (list "./build/alien" "--target" "wasm32-web" "-O2" "--verify-ir" "--file" src "--out-obj" (cat dir "/r_sfind_std.wasm")))
+    (wd-exec-ok "w-sfind-cmp" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--verify-ir" "--file" src "--out-obj" (cat dir "/r_sfind_cmp.wasm")))
+    (wd-exec-ok "w-sfind-ntc" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-no-tail-call" "-O2" "--verify-ir" "--file" src "--out-obj" (cat dir "/r_sfind_ntc.wasm")))
+    (wd-exec-ok "w-sfind-emb" (list "./build/alien" "--target" "wasm32-web" "--wasm-embedded" "--wasm-max-pages" "512" "-O2" "--verify-ir" "--file" src "--out-obj" (cat dir "/r_sfind_emb.wasm")))
+    (let ((nat-out (wd-exec-ok "run-sfind-nat" (list nat))))
+      (if (not (equal nat-out want))
+        (error (cat "sfind native mismatch:\nWANT:\n" want "\nGOT:\n" nat-out)))
+      (wd-run-sfind-wasm-engs engines runner dir want))))
+
+;; Run all four Wasm32 `string-find` builds on every discovered JS runtime (`node` / `bun`).
+(def- wd-run-sfind-wasm-engs ((engines (list str)) (runner str) (dir str) (want str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "run" (cat dir "/r_sfind_std.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_sfind_cmp.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_sfind_ntc.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_sfind_emb.wasm") want)
+      (print (cat "[PASS] " eng ": regress(string-find wasm32 std/cmp/no-tc/emb parity + 1MiB Two-Way stack safety)"))
+      (wd-run-sfind-wasm-engs (cdr engines) runner dir want))))
+
+;; AIR-L regression fixtures for Wasm32 `nogrow` `$tlim8` refresh and Mode-1 `lhoist` soundness.
+(def- wd-lhoist-tlim8-fixtures () -> (list (list str))
+  (list
+    (list "tlim8_grow" "ok" "48"
+      (cat "(air-module tlim8_grow (attrs privileged)\n"
+           "  (func nogc_grow ((sz i64)) -> (i64) (attrs noguard (effects read write alloc move hp trap div sync))\n"
+           "    (block entry ((sz i64)) (= (p i64) (l.sys (sym mmap) (i 0) sz (i 3) (i 34) (i -1) (i 0))) (ret p)))\n"
+           "  (func main () -> (i64) (attrs noguard (effects read write alloc move hp trap div sync))\n"
+           "    (block entry () (jump hdr (i 0) (i 0)))\n"
+           "    (block hdr ((iv i64) (acc i64)) (= (c b1) (l.lt iv (i 4))) (br c body after))\n"
+           "    (block body () (= (a2 i64) (l.add acc iv)) (= (i2 i64) (l.add iv (i 1))) (jump hdr i2 a2))\n"
+           "    (block after () (= (mp i64) (call (sym nogc_grow) (i 12582912))) (= (pp ptr) (l.i64.to.ptr mp))\n"
+           "      (l.store (type i64) pp (i 12582904) (i 42)) (= (v i64) (l.load (type i64) pp (i 12582904)))\n"
+           "      (= (o i64) (l.add v acc)) (= (ew i64) (l.shl o (i 3))) (ret ew))))\n"))
+    (list "hoist_call_trap" "err" "Division by zero"
+      (cat "(air-module hoist_call_trap (attrs privileged)\n"
+           "  (func nogc_trap ((i i64)) -> (i64) (attrs noguard (effects trap div noreturn))\n"
+           "    (block entry ((i i64)) (= (c b1) (l.eq i (i 0))) (br c boom ok))\n"
+           "    (block boom () (trap (sym div0))) (block ok () (ret i)))\n"
+           "  (func test_hoist ((base ptr) (n i64)) -> (i64) (attrs noguard (effects read trap div noreturn))\n"
+           "    (block entry ((base ptr) (n i64)) (jump hdr (i 0) (i 0)))\n"
+           "    (block hdr ((iv i64) (acc i64)) (= (c b1) (l.lt iv n)) (br c body done))\n"
+           "    (block body () (= (k i64) (call (sym nogc_trap) iv)) (= (v i64) (l.loadx (type i64) base iv (i 8) (i 0)))\n"
+           "      (= (a2 i64) (l.add acc v)) (= (a3 i64) (l.add a2 k)) (= (i2 i64) (l.add iv (i 1))) (jump hdr i2 a3))\n"
+           "    (block done () (ret acc)))\n"
+           "  (func main () -> (i64) (attrs noguard (effects read trap div noreturn))\n"
+           "    (block entry () (= (p ptr) (l.i64.to.ptr (i 4096))) (= (r i64) (call (sym test_hoist) p (i 10000000)))\n"
+           "      (= (ew i64) (l.shl r (i 3))) (ret ew))))\n"))
+    (list "hoist_bigiv_ok" "ok" "11"
+      (cat "(air-module hoist_bigiv_ok (attrs privileged)\n"
+           "  (func walk_bigiv ((base ptr) (start i64) (lim i64)) -> (i64) (attrs noguard (effects read div))\n"
+           "    (block entry ((base ptr) (start i64) (lim i64)) (jump hdr start (i 0)))\n"
+           "    (block hdr ((iv i64) (acc i64)) (= (c b1) (l.lt iv lim)) (br c body done))\n"
+           "    (block body () (= (v i64) (l.loadx (type i64) base iv (i 1) (i 0))) (= (a2 i64) (l.add acc v))\n"
+           "      (= (i2 i64) (l.add iv (i 1))) (jump hdr i2 a2))\n"
+           "    (block done () (ret acc)))\n"
+           "  (func main () -> (i64) (attrs noguard (effects read write trap div))\n"
+           "    (block entry () (= (buf ptr) (l.alloca (i 64))) (l.store (type i64) buf (i 0) (i 11))\n"
+           "      (= (bp i64) (l.ptr.to.i64 buf)) (= (big i64) (l.add (i 40000000000) (i 0)))\n"
+           "      (= (b2 i64) (l.sub bp big)) (= (p2 ptr) (l.i64.to.ptr b2)) (= (lim i64) (l.add big (i 1)))\n"
+           "      (= (r i64) (call (sym walk_bigiv) p2 big lim)) (= (ew i64) (l.shl r (i 3))) (ret ew))))\n"))
+    (list "hoist_wrap_oob" "err" "Memory access out of bounds"
+      (cat "(air-module hoist_wrap_oob (attrs privileged)\n"
+           "  (func walk_wrap ((base ptr) (start i64) (lim i64)) -> (i64) (attrs noguard (effects read div))\n"
+           "    (block entry ((base ptr) (start i64) (lim i64)) (jump hdr start (i 0)))\n"
+           "    (block hdr ((iv i64) (acc i64)) (= (c b1) (l.lt iv lim)) (br c body done))\n"
+           "    (block body () (= (v i64) (l.loadx (type i64) base iv (i 1) (i 0))) (= (a2 i64) (l.add acc v))\n"
+           "      (= (i2 i64) (l.add iv (i 8))) (jump hdr i2 a2))\n"
+           "    (block done () (ret acc)))\n"
+           "  (func main () -> (i64) (attrs noguard (effects read write trap div))\n"
+           "    (block entry () (= (buf ptr) (l.alloca (i 64))) (l.store (type i64) buf (i 0) (i 77))\n"
+           "      (= (bp i64) (l.ptr.to.i64 buf)) (= (st i64) (l.add (i 9223372036854775800) (i 0)))\n"
+           "      (= (lm i64) (l.add (i 9223372036854775807) (i 0))) (= (b2 i64) (l.sub bp st))\n"
+           "      (= (p2 ptr) (l.i64.to.ptr b2)) (= (r i64) (call (sym walk_wrap) p2 st lm))\n"
+           "      (= (ew i64) (l.shl r (i 3))) (ret ew))))\n"))))
+
+;; Build and validate all Wasm32 `nogrow` `$tlim8` and Mode-1 `lhoist` regression fixtures on every JS engine.
+(def- wd-run-lhoist-tlim8-checks ((dir str) (engines (list str))) -> i64 (!io !exec !fs)
+  (wd-run-lhoist-tlim8-loop (wd-lhoist-tlim8-fixtures) dir engines))
+
+;; Compile each AIR-L fixture via `xa-be-wasm-sdot-fixture-cli` and verify return value or error message.
+(def- wd-run-lhoist-tlim8-loop ((fs (list (list str))) (dir str) (engines (list str))) -> i64 (!io !exec !fs)
+  (if (null fs)
+    0
+    (let* ((f (car fs))
+           (nm (nth 0 f))
+           (kind (nth 1 f))
+           (want (nth 2 f))
+           (air (cat dir "/r_" nm ".air"))
+           (wasm (cat dir "/r_" nm ".wasm")))
+      (write-file air (nth 3 f))
+      (wd-exec-ok (cat "w-" nm) (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-sdot-fixture-cli" "--" air wasm "fp16"))
+      (wd-run-lhoist-tlim8-engs engines nm kind want wasm)
+      (wd-run-lhoist-tlim8-loop (cdr fs) dir engines))))
+
+;; Execute one compiled Wasm32 regression fixture on each JS runtime (`node` / `bun`).
+(def- wd-run-lhoist-tlim8-engs ((engines (list str)) (nm str) (kind str) (want str) (wasm str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let* ((eng (car engines))
+           (js (cat "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);"
+                    "if(!WebAssembly.validate(b))process.exit(2);"
+                    "const i=new WebAssembly.Instance(new WebAssembly.Module(b),{env:{dummy:()=>0n}});"
+                    "const rc=Number(i.exports.main());"
+                    "const mem=new Uint8Array(i.exports.memory.buffer);"
+                    "const lp=Number(i.exports.alien_last_error());let e='';"
+                    "if(lp>0){let q=lp;while(q<mem.length&&mem[q]!==0)q++;e=new TextDecoder().decode(mem.subarray(lp,q));}"
+                    "if(process.argv[2]==='ok'){if(rc!==Number(process.argv[3])||e!==''){console.error('got',rc,e);process.exit(3);}}"
+                    "else{if(rc===0||!e.includes(process.argv[3])){console.error('got',rc,e);process.exit(4);}}")))
+      (wd-exec-ok (cat eng "-" nm) (list eng "-e" js wasm kind want))
+      (print (cat "[PASS] " eng ": regress(" nm ")"))
+      (wd-run-lhoist-tlim8-engs (cdr engines) nm kind want wasm))))
+
+;; Execute all Wasm parity checks across each discovered JS runtime (`node` / `bun`).
+(def- wd-run-engines ((engines (list str)) (runner str) (dir str) (want-u8 str) (want-map str) (want-host str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "bare42" (cat dir "/bare42_emb.wasm") "")
+      (wd-run-js eng runner "bare42" (cat dir "/bare42_cmp.wasm") "")
+      (wd-run-js eng runner "ret-rc" (cat dir "/u8_emb.wasm") want-u8)
+      (wd-run-js eng runner "ret-rc" (cat dir "/u8_cmp.wasm") want-u8)
+      (wd-run-js eng runner "run" (cat dir "/map_emb.wasm") want-map)
+      (wd-run-js eng runner "run" (cat dir "/map_cmp.wasm") want-map)
+      (wd-run-js eng runner "run" (cat dir "/host_cmp.wasm") want-host)
+      (wd-run-js eng runner "run-stress" (cat dir "/host_cmp.wasm") want-host)
+      (wd-run-js eng runner "run" (cat dir "/host_emb.wasm") want-host)
+      (wd-run-js eng runner "run" (cat dir "/host_ntc.wasm") want-host)
+      (wd-run-js eng runner "run" (cat dir "/host_neh.wasm") want-host)
+      (wd-run-js eng runner "lib-imp" (cat dir "/lib_imp.wasm") "")
+      (print (cat "[PASS] " eng ": bare42 + u8vec + mapstr + hostile(cmp/stress/emb/no-tc/no-eh) + lib(import-memory/error)"))
+      (wd-run-engines (cdr engines) runner dir want-u8 want-map want-host))))
+
+;; Entrypoint: preflight Node/Bun, create isolated temp dir, run suite, and clean up.
+(def xa-cli-main () -> i64 (!io !exec !fs !try)
+  (let* ((node-bin (wd-find-bin "node"))
+         (bun-bin (wd-find-bin "bun"))
+         (eng0 (if (> (len bun-bin) 0) (list bun-bin) nil))
+         (engines (if (> (len node-bin) 0) (cons node-bin eng0) eng0)))
+    (if (null engines)
+      (progn (print "[SKIP] wasm32_rt_diet_test: neither node nor bun found") 0)
+      (let* ((dir (trim-trailing-crlf (wd-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-wasm32-diet.XXXXXX"))))
+             (res (xa-try (lambda () (wd-run-suite dir engines))))
+             (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (if (eq (at res 0) 'ok)
+          (progn (print "PASS wasm32_rt_diet_test") 0)
+          (error (at res 1)))))))

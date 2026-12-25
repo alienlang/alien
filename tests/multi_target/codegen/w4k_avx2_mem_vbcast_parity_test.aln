@@ -1,0 +1,795 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/codegen/w4k_avx2_mem_vbcast_parity_test.aln -- Regression, MIR unit, disassembly,
+;;; --verify-ir, --lib --out-obj .rodata PC32, and cross-target execution parity test for Wave-4K:
+;;;   1. Op 419 (vex-ym-op) adjacent (dist=1) and 1-op-apart (dist=2) AVX2 memory-operand folding,
+;;;      including ALU/FMA/vcmp (LT_OS <-> GT_OS, EQ_OQ), dual-NaN payload priority, sNaN quieting,
+;;;      +0.0/-0.0 signed-zero ties, and negative aliasing / live-YMM / fail-closed GPR / far-JIT r11 guards.
+;;;   2. Op 420 (vbroadcast-yrip) RIP-relative 256-bit f32/f64 broadcasts (O(1) .rodata pool dedup),
+;;;      verified present at -O2 and structurally absent at -Os.
+;;;   3. De Morgan mask folding (~a) & (~b) -> ~(a | b) across all 4 truth-table states + NaN lanes.
+;;;   4. Bit-exact parity across x86-64 (-O2, -O0, -O1, -Os, -O2 ALIEN_NO_AVX2=1), AArch64 QEMU (-O2 --verify-ir,
+;;;      incl. NEON v-fmov-s4/v-dup-gpr broadcast check), and Wasm32 Node (-O2 --verify-ir, all 2,116 bytes incl. NANPAY).
+;;; Usage: [ALIEN=...] [COMPILER=...] ./tests/multi_target/codegen/w4k_avx2_mem_vbcast_parity_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Join directory path and filename.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Print `[PASS]`/`[FAIL]` line and return 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Run argv and return `(cons ok-p trimmed-output)`.
+(def- run-cmd ((argv (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))
+
+;; Return true when ALIEN_NO_SKIP=1 demands zero skips (missing tools fail closed).
+(def- no-skip-p () -> bool !exec
+  (equal (env-or "ALIEN_NO_SKIP" "0") "1"))
+
+;; Emit `[SKIP]` (returns 0) unless ALIEN_NO_SKIP=1, in which case fail closed (returns 1).
+(def- skip-or-fail ((lbl str) (why str)) -> i64 (!io !exec)
+  (if (no-skip-p)
+    (ck nil (cat lbl " (ALIEN_NO_SKIP=1: " why ")") "")
+    (progn (print (cat "[SKIP] " lbl " (" why ")")) 0)))
+
+;; Find qemu-aarch64 or qemu-aarch64-static via PATH, else "".
+(def- find-qemu () -> str (!fs-ro !exec)
+  (let ((q (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))
+    (if (and (stringp q) (fx> (len q) 0)) q "")))
+
+;; Find node via PATH, else "".
+(def- find-node () -> str (!fs-ro !exec)
+  (let ((n (sh/which "node")))
+    (if (and (stringp n) (fx> (len n) 0)) n "")))
+
+;; Find an AArch64-capable disassembler (llvm-objdump or aarch64-linux-gnu-objdump), else "".
+(def- find-a64-objdump () -> str (!fs-ro !exec)
+  (let ((d (or (sh/which "llvm-objdump") (sh/which "aarch64-linux-gnu-objdump"))))
+    (if (and (stringp d) (fx> (len d) 0)) d "")))
+
+;; Run a compiled WASI `.wasm` file under Node.js and return `(cons ok-p raw-stdout-or-err)`.
+(def- run-wasi-node ((node-bin str) (wasm-path str)) -> (pair bool str) !exec
+  (let* ((js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "const w=new WASI({version:'preview1',args:['w4k']});"
+                  "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:w.wasiImport})"
+                  ".then(({instance})=>w.start(instance));"))
+         (r (sh/exec-cmd (list node-bin "--no-warnings" "-e" js wasm-path) "")))
+    (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil (cat (at r 1) (at r 2))))))
+
+;; Build a raw byte string from a list of byte values `0..255`.
+(def- bytes-str-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (bytes-str-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+(def- bytes-str ((xs (list i64))) -> str (bytes-str-loop xs (strbuf-new (len xs))))
+
+;; Decode an unsigned LEB128 u32 at `bs[p..end)`, returning `(cons val next-pos)` or `(cons -1 -1)` on error.
+(def- wasm-uleb ((bs str) (p i64) (end i64) (acc i64) (sh i64)) -> (pair i64 i64)
+  (if (or (fx>= p end) (fx> sh 35)) (cons -1 -1)
+    (let* ((b (at bs p)) (v (fxor acc (fxshl (fxand b 127) sh))))
+      (if (fx= (fxand b 128) 0) (cons v (fx+ p 1))
+        (wasm-uleb bs (fx+ p 1) end v (fx+ sh 7))))))
+
+;; Skip a signed LEB128 immediate of up to `maxk` bytes at `bs[p..end)`, returning next offset or -1.
+(def- wasm-skip-sleb ((bs str) (p i64) (end i64) (k i64) (maxk i64)) -> i64
+  (cond
+    ((or (fx>= p end) (fx>= k maxk)) -1)
+    ((fx= (fxand (at bs p) 128) 0) (fx+ p 1))
+    (t (wasm-skip-sleb bs (fx+ p 1) end (fx+ k 1) maxk))))
+
+;; Skip one or two unsigned LEB128 immediates at `bs[p..end)`, returning next offset or -1.
+(def- wasm-skip-uleb ((bs str) (p i64) (end i64)) -> i64 (cdr (wasm-uleb bs p end 0 0)))
+(def- wasm-skip-uleb2 ((bs str) (p i64) (end i64)) -> i64
+  (let ((q (wasm-skip-uleb bs p end))) (if (fx< q 0) -1 (wasm-skip-uleb bs q end))))
+
+;; Skip `n` unsigned LEB128 immediates (for `br_table`), returning next offset or -1.
+(def- wasm-skip-uleb-n ((bs str) (p i64) (end i64) (n i64)) -> i64
+  (if (fx<= n 0) p
+    (let ((q (wasm-skip-uleb bs p end))) (if (fx< q 0) -1 (wasm-skip-uleb-n bs q end (fx- n 1))))))
+
+;; Skip a Wasm structured-control blocktype at `bs[p..end)`, returning next offset or -1.
+(def- wasm-skip-blocktype ((bs str) (p i64) (end i64)) -> i64
+  (if (fx>= p end) -1
+    (let ((b (at bs p)))
+      (if (or (fx= b 64) (and (fx>= b 123) (fx<= b 127)) (fx= b 111) (fx= b 112)) (fx+ p 1)
+        (wasm-skip-sleb bs p end 0 5)))))
+
+;; Skip immediates of a `0xFD` SIMD128 instruction starting after `0xFD`, returning next offset or -1.
+(def- wasm-skip-simd ((bs str) (p i64) (end i64)) -> i64
+  (let* ((sr (wasm-uleb bs p end 0 0)) (sub (car sr)) (q (cdr sr)))
+    (cond
+      ((fx< sub 0) -1)
+      ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) (wasm-skip-uleb2 bs q end))
+      ((or (fx= sub 12) (fx= sub 13)) (if (fx<= (fx+ q 16) end) (fx+ q 16) -1))
+      ((and (fx>= sub 21) (fx<= sub 34)) (if (fx< q end) (fx+ q 1) -1))
+      ((and (fx>= sub 84) (fx<= sub 91))
+       (let ((r (wasm-skip-uleb2 bs q end))) (if (and (fx>= r 0) (fx< r end)) (fx+ r 1) -1)))
+      ((fx<= sub 255) q)
+      (t -1))))
+
+;; Skip immediates of a `0xFC` prefixed instruction starting after `0xFC`, returning next offset or -1.
+(def- wasm-skip-fc ((bs str) (p i64) (end i64)) -> i64
+  (let* ((sr (wasm-uleb bs p end 0 0)) (sub (car sr)) (q (cdr sr)))
+    (cond
+      ((fx< sub 0) -1)
+      ((fx<= sub 7) q)
+      ((fx= sub 8) (let ((r (wasm-skip-uleb bs q end))) (if (and (fx>= r 0) (fx< r end)) (fx+ r 1) -1)))
+      ((or (fx= sub 9) (fx= sub 13) (and (fx>= sub 15) (fx<= sub 17))) (wasm-skip-uleb bs q end))
+      ((fx= sub 10) (if (fx<= (fx+ q 2) end) (fx+ q 2) -1))
+      ((fx= sub 11) (if (fx< q end) (fx+ q 1) -1))
+      ((or (fx= sub 12) (fx= sub 14)) (wasm-skip-uleb2 bs q end))
+      (t -1))))
+
+;; Advance past immediates of one non-structural Wasm opcode `op` at `bs[p1..end)`, returning next offset or -1.
+(def- wasm-step-inst ((bs str) (op i64) (p1 i64) (end i64)) -> i64
+  (cond
+    ((or (fx<= op 1) (fx= op 15) (fx= op 26) (fx= op 27) (fx= op 209) (and (fx>= op 69) (fx<= op 196))) p1)
+    ((fx= op 28) (let ((cr (wasm-uleb bs p1 end 0 0)))
+                   (if (and (fx>= (car cr) 0) (fx<= (fx+ (cdr cr) (car cr)) end)) (fx+ (cdr cr) (car cr)) -1)))
+    ((or (fx= op 8) (fx= op 9) (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (fx= op 210)
+         (and (fx>= op 32) (fx<= op 38))) (wasm-skip-uleb bs p1 end))
+    ((fx= op 14) (let ((cr (wasm-uleb bs p1 end 0 0)))
+                   (if (fx< (car cr) 0) -1 (wasm-skip-uleb-n bs (cdr cr) end (fx+ (car cr) 1)))))
+    ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62))) (wasm-skip-uleb2 bs p1 end))
+    ((or (fx= op 63) (fx= op 64) (fx= op 208)) (if (fx< p1 end) (fx+ p1 1) -1))
+    ((fx= op 65) (wasm-skip-sleb bs p1 end 0 5))
+    ((fx= op 66) (wasm-skip-sleb bs p1 end 0 10))
+    ((fx= op 67) (if (fx<= (fx+ p1 4) end) (fx+ p1 4) -1))
+    ((fx= op 68) (if (fx<= (fx+ p1 8) end) (fx+ p1 8) -1))
+    ((fx= op 252) (wasm-skip-fc bs p1 end))
+    ((fx= op 253) (wasm-skip-simd bs p1 end))
+    (t -1)))
+
+;; Walk one Wasm function body at real instruction boundaries, counting `f32.const` (`0x43`) and
+;; adjacent `f64.const (0x44) + f32.demote_f64 (0xb6)` pairs; returns `(list ok n-f32 n-dem)`.
+(def- wasm-scan-body ((bs str) (p i64) (end i64) (depth i64) (prev-f64 bool) (n-f32 i64) (n-dem i64)) -> (list i64)
+  (if (fx>= p end) (list 0 0 0)
+    (let ((op (at bs p)) (p1 (fx+ p 1)))
+      (cond
+        ((or (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6))
+         (let ((p2 (wasm-skip-blocktype bs p1 end)))
+           (if (fx< p2 0) (list 0 0 0) (wasm-scan-body bs p2 end (fx+ depth 1) nil n-f32 n-dem))))
+        ((or (fx= op 5) (fx= op 25))
+         (if (fx< depth 2) (list 0 0 0) (wasm-scan-body bs p1 end depth nil n-f32 n-dem)))
+        ((fx= op 7)
+         (let ((p2 (wasm-skip-uleb bs p1 end)))
+           (if (or (fx< depth 2) (fx< p2 0)) (list 0 0 0) (wasm-scan-body bs p2 end depth nil n-f32 n-dem))))
+        ((fx= op 24)
+         (let ((p2 (wasm-skip-uleb bs p1 end)))
+           (if (or (fx< depth 2) (fx< p2 0)) (list 0 0 0) (wasm-scan-body bs p2 end (fx- depth 1) nil n-f32 n-dem))))
+        ((fx= op 11)
+         (let ((nd (fx- depth 1)))
+           (if (fx= nd 0) (if (fx= p1 end) (list 1 n-f32 n-dem) (list 0 0 0))
+             (wasm-scan-body bs p1 end nd nil n-f32 n-dem))))
+        (t
+         (let ((p2 (wasm-step-inst bs op p1 end)))
+           (if (fx< p2 0) (list 0 0 0)
+             (wasm-scan-body bs p2 end depth (fx= op 68)
+               (if (fx= op 67) (fx+ n-f32 1) n-f32)
+               (if (and prev-f64 (fx= op 182)) (fx+ n-dem 1) n-dem)))))))))
+
+;; Skip `rem` local declaration groups `(uleb count, 1B valtype)` at `bs[p..end)`, returning next offset or -1.
+(def- wasm-skip-locals ((bs str) (p i64) (end i64) (rem i64)) -> i64
+  (if (fx<= rem 0) p
+    (let ((q (wasm-skip-uleb bs p end)))
+      (if (or (fx< q 0) (fx>= q end)) -1 (wasm-skip-locals bs (fx+ q 1) end (fx- rem 1))))))
+
+;; Decode all `rem` function bodies inside the Wasm Code section (`id == 10`); returns `(list ok n-f32 n-dem)`.
+(def- wasm-scan-code-bodies ((bs str) (p i64) (end i64) (rem i64) (n-f32 i64) (n-dem i64)) -> (list i64)
+  (if (fx<= rem 0) (if (fx= p end) (list 1 n-f32 n-dem) (list 0 0 0))
+    (let* ((sr (wasm-uleb bs p end 0 0)) (bsz (car sr)) (bstart (cdr sr)) (bend (fx+ bstart bsz)))
+      (if (or (fx<= bsz 0) (fx> bend end)) (list 0 0 0)
+        (let* ((lr (wasm-uleb bs bstart bend 0 0)) (nloc (car lr))
+               (istart (if (fx< nloc 0) -1 (wasm-skip-locals bs (cdr lr) bend nloc))))
+          (if (fx< istart 0) (list 0 0 0)
+            (let ((br (wasm-scan-body bs istart bend 1 nil n-f32 n-dem)))
+              (if (fx= (nth 0 br) 0) (list 0 0 0)
+                (wasm-scan-code-bodies bs bend end (fx- rem 1) (nth 1 br) (nth 2 br))))))))))
+
+;; Walk all Wasm module sections from `p` to `n`, decoding only Code section (`id == 10`) at real instruction boundaries;
+;; returns `(list ok n-bodies n-f32 n-dem)` (fail-closed if framing/opcodes fail or Code section is missing).
+(def- wasm-walk-secs ((bs str) (p i64) (n i64) (seen-code bool) (nb i64) (n-f32 i64) (n-dem i64)) -> (list i64)
+  (cond
+    ((fx= p n) (if seen-code (list 1 nb n-f32 n-dem) (list 0 0 0 0)))
+    ((fx> p n) (list 0 0 0 0))
+    (t
+     (let* ((sid (at bs p))
+            (sr (wasm-uleb bs (fx+ p 1) n 0 0))
+            (ssz (car sr))
+            (sstart (cdr sr))
+            (send (fx+ sstart ssz)))
+       (cond
+         ((or (fx< ssz 0) (fx> send n)) (list 0 0 0 0))
+         ((fx= sid 10)
+          (let* ((cr (wasm-uleb bs sstart send 0 0)) (cnt (car cr)))
+            (if (fx< cnt 0) (list 0 0 0 0)
+              (let ((br (wasm-scan-code-bodies bs (cdr cr) send cnt n-f32 n-dem)))
+                (if (fx= (nth 0 br) 0) (list 0 0 0 0)
+                  (wasm-walk-secs bs send n t (fx+ nb cnt) (nth 1 br) (nth 2 br)))))))
+         (t (wasm-walk-secs bs send n seen-code nb n-f32 n-dem)))))))
+
+;; Validate 8-byte `\x00asm\x01\x00\x00\x00` header and decode Wasm Code section (`id == 10`) for f32.const/demote counts.
+(def- wasm-scan-code-f32 ((bs str)) -> (list i64)
+  (let ((n (len bs)))
+    (if (and (fx>= n 8) (fx= (at bs 0) 0) (fx= (at bs 1) 97) (fx= (at bs 2) 115) (fx= (at bs 3) 109)
+             (fx= (at bs 4) 1) (fx= (at bs 5) 0) (fx= (at bs 6) 0) (fx= (at bs 7) 0))
+      (wasm-walk-secs bs 8 n nil 0 0 0)
+      (list 0 0 0 0))))
+
+;; Verify AArch64 cross-target execution parity (all 2,116 bytes incl. NANPAY) + NEON `fmov v*.4s` broadcast lowering.
+(def- check-a64-parity ((alien str) (src str) (work str) (want-x64 str)) -> i64 (!io !fs-ro !exec)
+  (let ((qemu (find-qemu)))
+    (if (equal qemu "")
+      (skip-or-fail "AArch64 cross-target parity" "qemu-aarch64 not found")
+      (let* ((b-a64 (join-path work "c_a64"))
+             (o-a64 (join-path work "c_a64.o"))
+             (c-a64 (run-cmd (list alien "--file" src "--lib-dir" "lib" "--target" "aarch64" "-O2" "--verify-ir" "--out-elf" b-a64)))
+             (r-a64 (if (car c-a64) (run-cmd (list qemu b-a64 "--call" "main")) (cons nil (cdr c-a64))))
+             (f0 (ck (and (car c-a64) (car r-a64) (equal want-x64 (cdr r-a64)))
+                   "cross-target exact bit parity: x86-64 -O2 == AArch64 -O2 --verify-ir (QEMU, incl. NANPAY)"
+                   (cat "x64=" want-x64 "\na64=" (cdr r-a64))))
+             (aod (find-a64-objdump)))
+        (if (equal aod "")
+          (fx+ f0 (skip-or-fail "AArch64 NEON fmov v*.4s broadcast disasm" "llvm-objdump/aarch64-objdump not found"))
+          (let* ((co (run-cmd (list alien "--file" src "--lib-dir" "lib" "--target" "aarch64-linux" "-O2" "--out-obj" o-a64)))
+                 (da (if (car co) (run-cmd (list aod "-d" o-a64)) co))
+                 (ls (if (car da) (s/split-str (cdr da) "\n") nil))
+                 (n-vfmov (count-lines-both ls "fmov" ".4s," 0)))
+            (fx+ f0 (ck (and (car co) (car da) (fx>= n-vfmov 1))
+                      (cat "AArch64 -O2 emits native 1-insn NEON fmov v*.4s literal broadcasts (count=" (str n-vfmov) ")")
+                      (if (car da) "" (cdr da))))))))))
+
+;; Verify Wasm32 (`wasm32-wasi -O2 --verify-ir` + `node`) bit-exact 2,116-byte parity (incl. NANPAY) &
+;; Code-section (`id == 10`) instruction-boundary `f32.const` (`0x43`) / zero `f64.const+f32.demote_f64` lowering.
+(def- check-wasm32-parity ((alien str) (src str) (work str) (want-x64 str)) -> i64 (!io !fs-ro !exec)
+  (let ((node-bin (find-node)))
+    (if (equal node-bin "")
+      (skip-or-fail "Wasm32 cross-target parity" "node not found")
+      (let* ((w-o2 (join-path work "c_o2.wasm"))
+             (cw (run-cmd (list alien "--file" src "--lib-dir" "lib" "--target" "wasm32-wasi" "-O2" "--verify-ir" "--out-obj" w-o2)))
+             (rw (if (car cw) (run-wasi-node node-bin w-o2) (cons nil (cdr cw))))
+             (wraw (if (car rw) (cdr rw) ""))
+             (wlen (len wraw))
+             (wtrim (cat (s/trim wraw) "\n0"))
+             (wbytes (if (car cw) (read-file w-o2) ""))
+             (scan (wasm-scan-code-f32 wbytes))
+             (sok (fx= (nth 0 scan) 1)) (snb (nth 1 scan)) (nf32 (nth 2 scan)) (ndem (nth 3 scan))
+             ;; Negative custom-section self-check: append valid Custom section (`id=0`, name="decoy") containing
+             ;; raw `f64.const 0.0 + f32.demote_f64` and `f32.const 0.0` decoy bytes and prove counts stay identical.
+             (decoy-sec (bytes-str (list 0 21 5 100 101 99 111 121
+                                         68 0 0 0 0 0 0 0 0 182
+                                         67 0 0 0 0)))
+             (dscan (wasm-scan-code-f32 (cat wbytes decoy-sec)))
+             ;; Positive Code-section self-check: tiny valid Wasm module with 1 real `f64.const+f32.demote_f64` and 1 `f32.const`.
+             (pos-wasm (bytes-str (list 0 97 115 109 1 0 0 0
+                                        1 4 1 96 0 0
+                                        3 2 1 0
+                                        10 21 1 19 0
+                                        68 0 0 0 0 0 0 0 0 182 26
+                                        67 0 0 0 0 26 11)))
+             (pscan (wasm-scan-code-f32 pos-wasm)))
+        (fx+ (ck (and (car cw) (car rw) (fx= wlen 2116) (equal wtrim want-x64))
+               (cat "cross-target exact bit parity: x86-64 -O2 == Wasm32 -O2 --verify-ir (Node, " (str wlen) " B incl. NANPAY)")
+               (cat "len=" (str wlen) " wasm=" (s/trunc wraw 200 "...")))
+          (fx+ (ck (and (car cw) sok (fx> snb 0) (fx>= nf32 1) (fx= ndem 0))
+                 (cat "Wasm32 -O2 Code section (id=10, " (str snb) " bodies): emits f32.const=" (str nf32)
+                      " (>=1) and zero f64.const+f32.demote_f64 pairs (count=" (str ndem) ")")
+                 (cat "scan=" (str scan)))
+               (ck (and (fx= (nth 0 dscan) 1) (fx= (nth 1 dscan) snb) (fx= (nth 2 dscan) nf32) (fx= (nth 3 dscan) 0)
+                        (fx= (nth 0 pscan) 1) (fx= (nth 1 pscan) 1) (fx= (nth 2 pscan) 1) (fx= (nth 3 pscan) 1))
+                 "Wasm32 Code-section decoder self-check: ignores Custom-section decoy bytes and detects real Code-section demote+f32.const"
+                 (cat "dscan=" (str dscan) " pscan=" (str pscan)))))))))
+
+;; Return true when running on a Linux x86_64 host.
+(def- host-x86-64-p () -> bool !exec
+  (and (equal (s/trim (nth 1 (sys-exec (list "uname" "-s") ""))) "Linux")
+       (equal (s/trim (nth 1 (sys-exec (list "uname" "-m") ""))) "x86_64")))
+
+;; Count disassembly lines containing both `a` and `b` (tail-recursive).
+(def- count-lines-both ((lines (list str)) (a str) (b str) (acc i64)) -> i64
+  (if (null lines) acc
+    (let ((ln (car lines)))
+      (count-lines-both (cdr lines) a b
+        (if (and (s/contains ln a) (s/contains ln b)) (fx+ acc 1) acc)))))
+
+;; Run one direct MIR folding unit test via `build/alien-compiler --call xa-be-x64-fold-avx2-mem`.
+(def- run-mir-case ((comp str) (lbl str) (in-ir str) (want-ir str)) -> i64 (!io !exec)
+  (let ((r (run-cmd (list comp "--call" "xa-be-x64-fold-avx2-mem" "--args" (cat "(" in-ir ")")))))
+    (ck (and (car r) (equal (cdr r) want-ir))
+      (cat "MIR fold: " lbl)
+      (cat "got=" (cdr r) " want=" want-ir))))
+
+;; Execute a list of `(lbl in-ir want-ir)` direct MIR unit cases (tail-recursive).
+(def- run-mir-cases ((comp str) (cases (list any)) (fails i64)) -> i64 (!io !exec)
+  (if (null cases) fails
+    (let* ((c (car cases))
+           (f (run-mir-case comp (nth 0 c) (nth 1 c) (nth 2 c))))
+      (run-mir-cases comp (cdr cases) (fx+ fails f)))))
+
+;; Positive and negative direct MIR cases for `xa-be-x64-fold-avx2-mem`.
+(def- mir-fold-cases () -> (list any)
+  (list
+    ;; dist=1 positive: ALU ps/pd, FMA3 231/132/213, SIB load (210 k=2/3), vcmp normal & flipped (LT_OS<->GT_OS, EQ_OQ)
+    (list "dist1 vaddps self-kill"
+      "((121 0 7 16) (123 0 1 0) (105) (21))"
+      "((419 0 1 7 -1 16 0 0) (105) (21))")
+    (list "dist1 vmulpd dead-after"
+      "((106 2 7 32) (109 3 1 2) (106 2 6 0) (105) (21))"
+      "((419 3 1 7 -1 32 0 14) (106 2 6 0) (105) (21))")
+    (list "dist1 vfmadd231ps SIB dead-after"
+      "((210 2 7 6 11 2 3) (125 3 1 2) (121 2 7 0) (105) (21))"
+      "((419 3 1 7 6 11 2 6) (121 2 7 0) (105) (21))")
+    (list "dist1 vcmpps LT_OS flipped -> GT_OS"
+      "((121 2 7 0) (393 2 2 1 1) (105) (21))"
+      "((419 2 1 7 -1 0 0 10) (105) (21))")
+    (list "dist1 vcmppd GT_OS flipped -> LT_OS"
+      "((106 2 7 8) (270 2 2 1 14) (105) (21))"
+      "((419 2 1 7 -1 8 0 21) (105) (21))")
+    (list "dist1 vcmpps EQ_OQ flipped"
+      "((121 2 7 0) (393 2 2 1 0) (105) (21))"
+      "((419 2 1 7 -1 0 0 11) (105) (21))")
+    ;; dist=2 positive: strictly non-trapping, non-memory-accessing reg-reg middle ops (vbroadcastss reg, lea)
+    (list "dist2 across reg-reg vbroadcastss op 166"
+      "((121 2 7 16) (166 1 3) (123 2 1 2) (105) (21))"
+      "((166 1 3) (419 2 1 7 -1 16 0 0) (105) (21))")
+    (list "dist2 across non-clobbering lea op 14"
+      "((121 2 7 16) (14 8 6 32) (123 2 1 2) (105) (21))"
+      "((14 8 6 32) (419 2 1 7 -1 16 0 0) (105) (21))")
+    ;; NEGATIVE: dist=2 must NOT hoist across ANY memory load (fault ordering!) or RIP-relative load (420)
+    (list "neg dist2 across GPR load op 2"
+      "((121 2 7 16) (2 8 6 0) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (2 8 6 0) (123 2 1 2) (105) (21))")
+    (list "neg dist2 across vector load op 121"
+      "((121 2 7 16) (121 4 6 0) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (121 4 6 0) (123 2 1 2) (105) (21))")
+    (list "neg dist2 across op 420 RIP load"
+      "((121 2 7 16) (420 1 \"xbx_f32k_0\" 0) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (420 1 \"xbx_f32k_0\" 0) (123 2 1 2) (105) (21))")
+    ;; NEGATIVE: dist=2 must NOT hoist across potentially trapping FP ops (vdivps / vaddps!)
+    (list "neg dist2 across FP vdivps op 322"
+      "((121 2 7 16) (322 4 5 6) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (322 4 5 6) (123 2 1 2) (105) (21))")
+    (list "neg dist2 across FP vaddps op 123"
+      "((121 2 7 16) (123 4 5 6) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (123 4 5 6) (123 2 1 2) (105) (21))")
+    ;; NEGATIVE: dist=2 across memory store (potential aliasing!)
+    (list "neg dist2 across store op 3"
+      "((121 2 7 16) (3 6 0 0) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (3 6 0 0) (123 2 1 2) (105) (21))")
+    ;; NEGATIVE: dist=2 across vector store (potential aliasing!)
+    (list "neg dist2 across vstore op 122"
+      "((121 2 7 16) (122 6 0 4) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (122 6 0 4) (123 2 1 2) (105) (21))")
+    ;; NEGATIVE: dist=2 across GPR write to base (fail-closed)
+    (list "neg dist2 across base clobber"
+      "((121 2 7 16) (14 7 7 32) (123 2 1 2) (105) (21))"
+      "((121 2 7 16) (14 7 7 32) (123 2 1 2) (105) (21))")
+    ;; NEGATIVE: dist=2 across rsp (reg 4) write (frame load must never cross mov rsp, rbp / add rsp)
+    (list "neg dist2 across rsp write"
+      "((121 2 5 -32) (1 4 5) (123 2 1 2) (105) (21))"
+      "((121 2 5 -32) (1 4 5) (123 2 1 2) (105) (21))")
+    ;; NEGATIVE: dist=2 across implicit-GPR-clobber op 63 (mul-r) -> fail-closed!
+    (list "neg dist2 across implicit-clobber mul"
+      "((121 2 0 16) (63 6) (123 2 1 2) (105) (21))"
+      "((121 2 0 16) (63 6) (123 2 1 2) (105) (21))")
+    ;; NEGATIVE: live YMM read after consumer (ucomisd op 91 reads BOTH nth 1 and nth 2!)
+    (list "neg live yt read in ucomisd nth1"
+      "((121 2 7 0) (123 3 1 2) (91 2 4) (121 2 7 32) (105) (21))"
+      "((121 2 7 0) (123 3 1 2) (91 2 4) (121 2 7 32) (105) (21))")
+    ;; NEGATIVE: legacy SSE pxor (op 168) preserves upper 128 bits of YMM (not a full YMM kill!)
+    (list "neg legacy pxor not full YMM kill"
+      "((121 2 7 0) (123 3 1 2) (168 2 2) (122 6 0 2) (105) (21))"
+      "((121 2 7 0) (123 3 1 2) (168 2 2) (122 6 0 2) (105) (21))")
+    ;; NEGATIVE: ret (op 21) may return raw-mv xmm1..xmm7 (fail-closed!)
+    (list "neg ret not YMM kill for raw-mv"
+      "((121 1 7 0) (123 2 3 1) (21))"
+      "((121 1 7 0) (123 2 3 1) (21))")
+    ;; NEGATIVE: call-r (59) and jmp-r (60) stop deadness lookahead fail-closed!
+    (list "neg call-r stops deadness scan"
+      "((121 2 7 0) (123 3 1 2) (59 0) (121 2 7 32) (105) (21))"
+      "((121 2 7 0) (123 3 1 2) (59 0) (121 2 7 32) (105) (21))")
+    (list "neg jmp-r stops deadness scan"
+      "((121 2 7 0) (123 3 1 2) (60 0) (121 2 7 32) (105) (21))"
+      "((121 2 7 0) (123 3 1 2) (60 0) (121 2 7 32) (105) (21))")
+    ;; NEGATIVE: never commute s1==yt on vadd/vmin (dual-NaN payload & signed-zero priority!)
+    (list "neg no-commute vaddps s1==yt"
+      "((121 2 7 0) (123 2 2 1) (105) (21))"
+      "((121 2 7 0) (123 2 2 1) (105) (21))")
+    (list "neg no-commute vminpd s1==yt"
+      "((106 2 7 0) (289 2 2 1) (105) (21))"
+      "((106 2 7 0) (289 2 2 1) (105) (21))")
+    ;; NEGATIVE: 128-bit FMA (nth 4 == 0) must never fold into 256-bit op 419
+    (list "neg 128-bit vfmadd231ps"
+      "((121 2 7 0) (125 3 1 2 0) (121 2 7 32) (105) (21))"
+      "((121 2 7 0) (125 3 1 2 0) (121 2 7 32) (105) (21))")))
+
+;; Corpus part 1: f32 & f64 vector loops exercising op 419 (ALU/FMA/min/max/cmp), op 420 (vbroadcastss/sd),
+;; quiet-load ordering, De Morgan mask folding (~a & ~b), and in-place aliasing negative case.
+(def- corpus-part1 () -> str
+  (cat
+    "(def- fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))\n"
+    "(def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))\n"
+    "(def w4k-f32-fma3 ((i i64) (n i64) (out !f32-vec) (a &f32-vec) (b &f32-vec) (c &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (w4k-f32-fma3 (fx+ i 1) n (f32-vec-set out i (f32-fma (f32-vec-ref a i) (f32-vec-ref b i) (f32-vec-ref c i))) a b c)))\n"
+    "(def w4k-f64-axpy ((i i64) (n i64) (out !f64-vec) (a &f64-vec) (b &f64-vec)) -> !f64-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (w4k-f64-axpy (fx+ i 1) n (f64-vec-set out i (f64+ (f64* (f64-vec-ref a i) 3.141592653589793) (f64-vec-ref b i))) a b)))\n"
+    "(def w4k-f32-alu-fma ((i i64) (n i64) (out !f32-vec) (a &f32-vec) (b &f32-vec) (c &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((va (f32-vec-ref a i))\n"
+    "           (vb (f32-vec-ref b i))\n"
+    "           (vc (f32-vec-ref c i))\n"
+    "           (t0 (f64+ (f64* va 1.5) (f64- vb 0.25)))\n"
+    "           (t1 (f32-fma t0 -2.25 vc))\n"
+    "           (t2 (f64/ t1 (f64+ (fmax vb 1.25) 0.5)))\n"
+    "           (t3 (fmin (fmax t2 -10.5) 10.5)))\n"
+    "      (w4k-f32-alu-fma (fx+ i 1) n (f32-vec-set out i t3) a b c))))\n"
+    "(def w4k-f64-alu-fma ((i i64) (n i64) (out !f64-vec) (a &f64-vec) (b &f64-vec) (c &f64-vec)) -> !f64-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((va (f64-vec-ref a i))\n"
+    "           (vb (f64-vec-ref b i))\n"
+    "           (vc (f64-vec-ref c i))\n"
+    "           (t0 (f64+ (f64* va 3.141592653589793) (f64- vb 0.125)))\n"
+    "           (t1 (f64-fma t0 -0.375 vc))\n"
+    "           (t2 (f64/ t1 (f64+ (fmax vb 1.5) 0.75)))\n"
+    "           (t3 (fmin (fmax t2 -25.25) 25.25)))\n"
+    "      (w4k-f64-alu-fma (fx+ i 1) n (f64-vec-set out i t3) a b c))))\n"
+    "(def w4k-f32-demorgan ((i i64) (n i64) (out !f32-vec) (a &f32-vec) (b &f32-vec) (c &f32-vec) (d &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((va (f32-vec-ref a i))\n"
+    "           (vb (f32-vec-ref b i))\n"
+    "           (vc (f32-vec-ref c i))\n"
+    "           (vd (f32-vec-ref d i))\n"
+    "           (r (if (and (not (f64> va vb)) (not (f64> vc vd))) (f64+ va 1.5) (f64- vb 0.5))))\n"
+    "      (w4k-f32-demorgan (fx+ i 1) n (f32-vec-set out i r) a b c d))))\n"
+    "(def w4k-f32-min-edge ((i i64) (n i64) (omin !f32-vec) (a &f32-vec) (b &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) omin\n"
+    "    (w4k-f32-min-edge (fx+ i 1) n (f32-vec-set omin i (fmin (f32-vec-ref a i) (f32-vec-ref b i))) a b)))\n"
+    "(def w4k-f32-max-edge ((i i64) (n i64) (omax !f32-vec) (a &f32-vec) (b &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) omax\n"
+    "    (w4k-f32-max-edge (fx+ i 1) n (f32-vec-set omax i (fmax (f32-vec-ref a i) (f32-vec-ref b i))) a b)))\n"
+    "(def w4k-f32-dualnan ((i i64) (n i64) (oadd !f32-vec) (a &f32-vec) (b &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) oadd\n"
+    "    (w4k-f32-dualnan (fx+ i 1) n (f32-vec-set oadd i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b)))\n"
+    "(def w4k-f32-inplace ((i i64) (n i64) (a !f32-vec) (b &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) a\n"
+    "    (let* ((x (f32-vec-ref a i))\n"
+    "           (y (f32-vec-ref b i))\n"
+    "           (z (f32-fma x 1.75 (f64+ y x))))\n"
+    "      (w4k-f32-inplace (fx+ i 1) n (f32-vec-set a i z) b))))\n"))
+
+;; Corpus part 2: deterministic input construction, special IEEE-754 bit patterns (+0/-0/qNaN1/qNaN2/sNaN/Inf),
+;; and exact hex output driver.
+(def- corpus-part2 () -> str
+  (cat
+    "(def- hex-nib ((d i64)) -> str\n"
+    "  (sub \"0123456789abcdef\" (fxand d 15) (fx+ (fxand d 15) 1)))\n"
+    "(def- hex-u32 ((v i64) (sh i64) (acc str)) -> str\n"
+    "  (if (fx< sh 0) acc (hex-u32 v (fx- sh 4) (cat acc (hex-nib (fxshr v sh))))))\n"
+    "(def- hex-f64 ((x f64)) -> str (str (f64->bits x)))\n"
+    "(def- hex-f32 ((x f64)) -> str (hex-u32 (f64->f32-bits x) 28 \"\"))\n"
+    "(def- dump-f32 ((i i64) (n i64) (v &f32-vec) (acc str)) -> str\n"
+    "  (if (fx>= i n) acc (dump-f32 (fx+ i 1) n v (cat acc (if (fx= i 0) \"\" \",\") (hex-f32 (f32-vec-ref v i))))))\n"
+    "(def- dump-f64 ((i i64) (n i64) (v &f64-vec) (acc str)) -> str\n"
+    "  (if (fx>= i n) acc (dump-f64 (fx+ i 1) n v (cat acc (if (fx= i 0) \"\" \",\") (hex-f64 (f64-vec-ref v i))))))\n"
+    "(def- fill-f32 ((i i64) (n i64) (v !f32-vec) (s f64) (b f64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v (fill-f32 (fx+ i 1) n (f32-vec-set v i (f64+ b (f64* (f64 (fx- (fxmod (fx* i 7) 13) 6)) s))) s b)))\n"
+    "(def- fill-f64 ((i i64) (n i64) (v !f64-vec) (s f64) (b f64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v (fill-f64 (fx+ i 1) n (f64-vec-set v i (f64+ b (f64* (f64 (fx- (fxmod (fx* i 5) 11) 5)) s))) s b)))\n"
+    "(def- set-f32-bits ((v !f32-vec) (idx i64) (bits i64)) -> !f32-vec\n"
+    "  (f32-vec-set v idx (f32-bits->f64 bits)))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((n32 24) (n64 16)\n"
+    "         (a32 (fill-f32 0 n32 (f32-vec-make n32 0.0) 0.375 0.5))\n"
+    "         (b32 (fill-f32 0 n32 (f32-vec-make n32 0.0) 0.25 1.0))\n"
+    "         (c32 (fill-f32 0 n32 (f32-vec-make n32 0.0) 0.5 -0.75))\n"
+    "         (d32 (fill-f32 0 n32 (f32-vec-make n32 0.0) 0.125 0.25))\n"
+    "         (r32 (w4k-f32-alu-fma 0 n32 (f32-vec-make n32 0.0) a32 b32 c32))\n"
+    "         (fm32 (w4k-f32-fma3 0 n32 (f32-vec-make n32 0.0) a32 b32 c32))\n"
+    "         (dm32 (w4k-f32-demorgan 0 n32 (f32-vec-make n32 0.0) a32 b32 c32 d32))\n"
+    "         (ip32 (w4k-f32-inplace 0 n32 (fill-f32 0 n32 (f32-vec-make n32 0.0) 0.25 0.5) b32))\n"
+    "         (a64 (fill-f64 0 n64 (f64-vec-make n64 0.0) 0.375 0.5))\n"
+    "         (b64 (fill-f64 0 n64 (f64-vec-make n64 0.0) 0.25 1.0))\n"
+    "         (c64 (fill-f64 0 n64 (f64-vec-make n64 0.0) 0.5 -0.75))\n"
+    "         (r64 (w4k-f64-alu-fma 0 n64 (f64-vec-make n64 0.0) a64 b64 c64))\n"
+    "         (ax64 (w4k-f64-axpy 0 n64 (f64-vec-make n64 0.0) a64 b64))\n"
+    "         ;; Edge cases: +0.0 vs -0.0, -0.0 vs +0.0, +Inf, -Inf, subnormal\n"
+    "         (ez0 (set-f32-bits (set-f32-bits (set-f32-bits (set-f32-bits (f32-vec-make 16 0.0) 0 0) 1 2147483648) 2 2139095040) 3 4286578688))\n"
+    "         (ez1 (set-f32-bits (set-f32-bits (set-f32-bits (set-f32-bits (f32-vec-make 16 0.0) 0 2147483648) 1 0) 2 4286578688) 3 1))\n"
+    "         ;; Dual-NaN payloads (qNaN1=0x7fc00011 vs qNaN2=0x7fc00022) and sNaN=0x7f800033\n"
+    "         (na0 (set-f32-bits (set-f32-bits (set-f32-bits (f32-vec-make 16 1.0) 0 2143289361) 1 2139095091) 2 2143289361))\n"
+    "         (nb0 (set-f32-bits (set-f32-bits (set-f32-bits (f32-vec-make 16 2.0) 0 2143289378) 1 2147483648) 2 0))\n"
+    "         (dna (w4k-f32-dualnan 0 16 (f32-vec-make 16 0.0) na0 nb0))\n"
+    "         (dm-nan (w4k-f32-demorgan 0 16 (f32-vec-make 16 0.0) na0 ez0 ez1 nb0))\n"
+    "         (emn (w4k-f32-min-edge 0 16 (f32-vec-make 16 0.0) ez0 ez1))\n"
+    "         (emx (w4k-f32-max-edge 0 16 (f32-vec-make 16 0.0) ez0 ez1))\n"
+    "         (nmn (w4k-f32-min-edge 0 16 (f32-vec-make 16 0.0) na0 nb0))\n"
+    "         (nmx (w4k-f32-max-edge 0 16 (f32-vec-make 16 0.0) na0 nb0)))\n"
+    "    (print (cat \"F32|\" (dump-f32 0 n32 r32 \"\")))\n"
+    "    (print (cat \"FM32|\" (dump-f32 0 n32 fm32 \"\")))\n"
+    "    (print (cat \"F64|\" (dump-f64 0 n64 r64 \"\")))\n"
+    "    (print (cat \"AX64|\" (dump-f64 0 n64 ax64 \"\")))\n"
+    "    (print (cat \"DM32|\" (dump-f32 0 n32 dm32 \"\")))\n"
+    "    (print (cat \"IP32|\" (dump-f32 0 n32 ip32 \"\")))\n"
+    "    (print (cat \"EMIN|\" (dump-f32 0 16 emn \"\")))\n"
+    "    (print (cat \"EMAX|\" (dump-f32 0 16 emx \"\")))\n"
+    "    (print (cat \"DMNAN|\" (dump-f32 0 16 dm-nan \"\")))\n"
+    "    (print (cat \"NANPAY|\" (dump-f32 0 4 dna \"\") \"|\" (dump-f32 0 4 nmn \"\") \"|\" (dump-f32 0 4 nmx \"\")))\n"
+    "    0))\n"))
+
+;; Small `--lib --out-obj` module emitting both op 419 & op 420 to verify `.rodata` PC32 splitting.
+(def- lib-obj-src () -> str
+  (cat
+    "(def- w4k-obj-lp ((i i64) (n i64) (out !f32-vec) (a &f32-vec) (b &f32-vec) (c &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (w4k-obj-lp (fx+ i 1) n (f32-vec-set out i (f32-fma (f32-vec-ref a i) (f32-vec-ref b i) (f32-vec-ref c i))) a b c)))\n"
+    "(def- w4k-obj-add ((i i64) (n i64) (out !f32-vec) (a &f32-vec) (b &f32-vec)) -> !f32-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (w4k-obj-add (fx+ i 1) n (f32-vec-set out i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b)))\n"
+    "(def w4k-obj-sum ((n i64)) -> i64\n"
+    "  (let* ((a (f32-vec-make n 2.0)) (b (f32-vec-make n 3.0)) (c (f32-vec-make n 1.0))\n"
+    "         (o1 (w4k-obj-lp 0 n (f32-vec-make n 0.0) a b c))\n"
+    "         (o2 (w4k-obj-add 0 n (f32-vec-make n 0.0) o1 b)))\n"
+    "    (f64->int (f32-vec-ref o2 0))))\n"
+    "(export-c \"w4k_obj_sum\" w4k-obj-sum ((n i64)) -> i64)\n"))
+
+;; Verify disassembly of `-O2 -g` (expects op 419 & 420) and `-Os -g` (expects zero op 419 & 420).
+(def- check-disasm ((alien str) (src str) (work str)) -> i64 (!io !fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (not (and (stringp od) (fx> (len od) 0)))
+      (skip-or-fail "-O2/-Os disassembly check" "objdump not found")
+      (let* ((g-o2 (join-path work "c_o2_g"))
+             (g-os (join-path work "c_os_g"))
+             (b2 (run-cmd (list alien "--file" src "--lib-dir" "lib" "-O2" "-g" "--out-elf" g-o2)))
+             (bs (run-cmd (list alien "--file" src "--lib-dir" "lib" "-Os" "-g" "--out-elf" g-os)))
+             (d2 (if (car b2) (run-cmd (list od "-d" "-M" "intel" g-o2)) b2))
+             (ds (if (car bs) (run-cmd (list od "-d" "-M" "intel" g-os)) bs)))
+        (if (or (not (car d2)) (not (car ds)))
+          (ck nil "objdump -d -M intel on -O2 -g and -Os -g binaries" (cat (cdr d2) " " (cdr ds)))
+          (let* ((l2 (s/split-str (cdr d2) "\n"))
+                 (ls (s/split-str (cdr ds) "\n"))
+                 (n-vbss-o2 (count-lines-both l2 "vbroadcastss" "[rip+" 0))
+                 (n-mem-o2 (fx+ (count-lines-both l2 "vaddps" "YMMWORD PTR [" 0)
+                                (fx+ (count-lines-both l2 "vcmpltps" "YMMWORD PTR [" 0)
+                                     (fx+ (count-lines-both l2 "vfmadd" "YMMWORD PTR [" 0)
+                                          (count-lines-both l2 "vaddpd" "YMMWORD PTR [" 0)))))
+                 (n-vb-os (fx+ (count-lines-both ls "vbroadcastss" "[rip+" 0)
+                               (count-lines-both ls "vbroadcastsd" "[rip+" 0)))
+                 (n-mem-os (fx+ (count-lines-both ls "vaddps" "YMMWORD PTR [" 0)
+                                (fx+ (count-lines-both ls "vcmpltps" "YMMWORD PTR [" 0)
+                                     (fx+ (count-lines-both ls "vfmadd" "YMMWORD PTR [" 0)
+                                          (count-lines-both ls "vaddpd" "YMMWORD PTR [" 0))))))
+            (fx+ (ck (fx>= n-vbss-o2 1)
+                   (cat "-O2 disassembly emits op 420 vbroadcastss [rip+lbl] (count=" (str n-vbss-o2) ")") "")
+                 (fx+ (ck (fx>= n-mem-o2 1)
+                        (cat "-O2 disassembly emits op 419 AVX2 memory operands (count=" (str n-mem-o2) ")") "")
+                      (ck (and (fx= n-vb-os 0) (fx= n-mem-os 0))
+                        (cat "-Os disassembly emits zero op 419/420 (vb=" (str n-vb-os) ", mem=" (str n-mem-os) ")") "")))))))))
+
+;; Parse a non-negative hexadecimal integer string (without `0x` prefix), returning -1 on invalid input.
+(def- parse-hex-u64 ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) (if (fx= n 0) -1 acc)
+    (let* ((c (at s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (parse-hex-u64 s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+;; Format a 4-hex-digit lowercase offset string for matching `objdump -s -j .rodata` lines.
+(def- hex-4 ((v i64) (sh i64) (acc str)) -> str
+  (if (fx< sh 0) acc
+    (let ((d (fxand (fxshr v sh) 15)))
+      (hex-4 v (fx- sh 4) (cat acc (sub "0123456789abcdef" d (fx+ d 1)))))))
+
+;; Parse `.rodata` PC32 relocation target (`.rodata+0x...`, `.rodata-0x...`, or bare `.rodata`) -> `.rodata` symbol offset or -1.
+(def- parse-rodata-pc32-off ((rt str)) -> i64
+  (let ((rp (string-find rt ".rodata" 0)))
+    (if (fx< rp 0) -1
+      (let ((tail (s/trim (sub rt (fx+ rp 7) (len rt)))))
+        (cond
+          ((equal tail "") 4)
+          ((s/starts-with tail "+0x")
+           (let* ((hs (sub tail 3 (len tail))) (v (parse-hex-u64 hs 0 (len hs) 0)))
+             (if (fx>= v 0) (fx+ v 4) -1)))
+          ((s/starts-with tail "-0x")
+           (let* ((hs (sub tail 3 (len tail))) (v (parse-hex-u64 hs 0 (len hs) 0)))
+             (if (and (fx>= v 0) (fx>= (fx- 4 v) 0)) (fx- 4 v) -1)))
+          (t -1))))))
+
+;; Find the first `vbroadcastss` `[rip+0x0]` instruction line followed by an `R_X86_64_PC32 .rodata[+/-0x...]` relocation
+;; at exact `insn_addr + 5`, returning `(cons t rodata-sym-off)` or `(cons nil detail)`.
+(def- find-vbss-ro-rel ((lines (list str))) -> (pair bool any)
+  (if (null lines)
+    (cons nil "no vbroadcastss [rip+0x0] + R_X86_64_PC32 .rodata found")
+    (let ((ln (car lines))
+          (rest (cdr lines)))
+      (if (and (s/contains ln "vbroadcastss") (s/contains ln "[rip+0x0]"))
+        (let* ((t0 (s/trim ln))
+               (col (string-find t0 ":" 0))
+               (ia (if (fx> col 0) (parse-hex-u64 (sub t0 0 col) 0 col 0) -1))
+               (rln
+                 (cond
+                   ((and (pairp rest) (s/contains (car rest) "R_X86_64_PC32"))
+                    (car rest))
+                   ((and (pairp rest) (pairp (cdr rest)) (s/contains (cadr rest) "R_X86_64_PC32"))
+                    (cadr rest))
+                   (t "")))
+               (rt (s/trim rln))
+               (rc (string-find rt ":" 0))
+               (ra (if (fx> rc 0) (parse-hex-u64 (sub rt 0 rc) 0 rc 0) -1))
+               (sym-off (parse-rodata-pc32-off rt)))
+          (if (and (fx>= ia 0) (fx= ra (fx+ ia 5)) (fx>= sym-off 0))
+            (cons t sym-off)
+            (find-vbss-ro-rel rest)))
+        (find-vbss-ro-rel rest)))))
+
+;; Split a string into non-empty whitespace-delimited tokens (tail-recursive).
+(def- split-ws ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((c (at s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13))
+        (split-ws s (fx+ i 1) n acc)
+        (let ((j (split-ws-end s i n)))
+          (split-ws s j n (cons (sub s i j) acc)))))))
+
+;; Return end index of current non-whitespace token starting at `i`.
+(def- split-ws-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) n
+    (let ((c (at s i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13)) i (split-ws-end s (fx+ i 1) n)))))
+
+;; Find section index string of `.rodata` in `readelf -S -W` output lines.
+(def- find-rodata-sec-idx ((lines (list str))) -> str
+  (if (null lines) ""
+    (let ((ln (car lines)))
+      (if (s/contains ln ".rodata")
+        (let* ((p0 (string-find ln "[" 0)) (p1 (if (fx>= p0 0) (string-find ln "]" p0) -1)))
+          (if (fx> p1 p0) (s/trim (sub ln (fx+ p0 1) p1)) ""))
+        (find-rodata-sec-idx (cdr lines))))))
+
+;; Verify `readelf -s -W` defines an `xbx_f32k_*` symbol with exact Value == `off` and Ndx == `sec-idx` (not `.data`).
+(def- has-f32k-ro-sym-p ((lines (list str)) (off i64) (sec-idx str)) -> bool
+  (if (null lines) nil
+    (let* ((ln (car lines))
+           (toks (if (s/contains ln "xbx_f32k_") (split-ws ln 0 (len ln) nil) nil)))
+      (if (and (fx>= (length toks) 8)
+               (let ((vs (nth 1 toks))) (fx= (parse-hex-u64 vs 0 (len vs) 0) off))
+               (equal (nth 6 toks) sec-idx)
+               (s/starts-with (nth 7 toks) "xbx_f32k_"))
+        t
+        (has-f32k-ro-sym-p (cdr lines) off sec-idx)))))
+
+;; Verify `objdump -s -j .rodata` contains exact 4-byte little-endian hex `want-hex` at offset `off` (aligned to 4B).
+(def- has-ro-bytes-at-p ((lines (list str)) (off i64) (want-hex str)) -> bool
+  (if (null lines) nil
+    (let* ((ln (s/trim (car lines))) (row-off (fxand off (fx- 0 16))) (col (fxshr (fxand off 15) 2))
+           (pfx (cat (hex-4 row-off 12 "") " ")))
+      (if (s/starts-with ln pfx)
+        (let ((w-start (fx+ 5 (fx* col 9))))
+          (and (fx<= (fx+ w-start 8) (len ln)) (equal (sub ln w-start (fx+ w-start 8)) want-hex)))
+        (has-ro-bytes-at-p (cdr lines) off want-hex)))))
+
+;; Verify `--lib -O2 --out-obj` emits op 419, op 420, `.rodata` PC32 relocation at exact `+5` targeting `.rodata`
+;; (NOT `.data`), an `xbx_f32k_*` symbol at exact Value in `.rodata`, and exact `1.0f` (`0000803f`) bytes in `.rodata`.
+(def- check-lib-obj ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((od (sh/which "objdump"))
+         (re (sh/which "readelf"))
+         (src (join-path work "w4k_obj.aln"))
+         (obj (join-path work "w4k_obj.o"))
+         (_ (write-file src (lib-obj-src)))
+         (br (run-cmd (list alien "--file" src "--lib-dir" "lib" "--lib" "-O2" "--out-obj" obj))))
+    (if (not (and (stringp od) (fx> (len od) 0) (stringp re) (fx> (len re) 0)))
+      (fx+ (skip-or-fail "--lib --out-obj .rodata PC32 check" "objdump/readelf not found")
+           (ck (car br) "--lib -O2 --out-obj compilation succeeded" (cdr br)))
+      (let* ((rr (if (car br) (run-cmd (list od "-d" "-r" "-M" "intel" obj)) (cons nil (cdr br))))
+             (rs (if (car br) (run-cmd (list re "-S" "-W" obj)) (cons nil "")))
+             (rt (if (car br) (run-cmd (list re "-s" "-W" obj)) (cons nil "")))
+             (ro (if (car br) (run-cmd (list od "-s" "-j" ".rodata" obj)) (cons nil "")))
+             (ls (if (car rr) (s/split-str (cdr rr) "\n") nil))
+             (rel (find-vbss-ro-rel ls))
+             (sec-idx (if (car rs) (find-rodata-sec-idx (s/split-str (cdr rs) "\n")) ""))
+             (off (if (car rel) (cdr rel) -1))
+             (sym-ok (and (car rel) (fx> (len sec-idx) 0) (car rt) (has-f32k-ro-sym-p (s/split-str (cdr rt) "\n") off sec-idx)))
+             (bytes-ok (and (car rel) (car ro) (has-ro-bytes-at-p (s/split-str (cdr ro) "\n") off "0000803f")))
+             (has-419 (fx>= (count-lines-both ls "vaddps" "YMMWORD PTR [" 0) 1)))
+        (ck (and (car br) (car rel) sym-ok bytes-ok has-419)
+          "--lib -O2 --out-obj: op 419 + op 420 +5 PC32 -> .rodata xbx_f32k_* == 0000803f (1.0f)"
+          (cat "rel=" (str rel) " sec=" sec-idx " off=" (str off) " sym=" (str sym-ok) " bytes=" (str bytes-ok) " 419=" (str has-419)))))))
+
+;; Verify strict fail-closed rejection of malformed op 419 operands (incl. boxed bigints) in native sizer/encoder/GAS and Lean RawEncCheck.
+(def- check-op419-neg ((comp str)) -> i64 (!io !exec)
+  (let* ((bad-ins "(419 0 1 7 -2 0 4 0)")
+         (big-ins "(419 0 1 7 -1 99999999999999999999999999 0 0)")
+         (r-enc (run-cmd (list comp "--call" "xa-enc-vex-ym-op-raw" "--args" (cat "(" bad-ins " ())"))))
+         (r-sz (run-cmd (list comp "--call" "xa-vex-ym-op-size" "--args" (cat "(" bad-ins ")"))))
+         (r-gas (run-cmd (list comp "--call" "xa-gas-vex-ym-op" "--args" (cat "(" bad-ins ")"))))
+         (r-lean (run-cmd (list comp "--call" "xa-lean-inst-checks" "--args" (cat "(" bad-ins " 0 () ())"))))
+         (r-big-v (run-cmd (list comp "--call" "xa-op419-valid-p" "--args" (cat "(" big-ins ")"))))
+         (r-big-l (run-cmd (list comp "--call" "xa-lean-inst-checks" "--args" (cat "(" big-ins " 0 () ())"))))
+         (r-rsp (run-cmd (list comp "--call" "xa-enc-vex-ym-op-raw" "--args" "((419 0 1 7 4 0 0 0) ())")))
+         (r-sc (run-cmd (list comp "--call" "xa-enc-vex-ym-op-raw" "--args" "((419 0 1 7 6 0 4 0) ())"))))
+    (ck (and (not (car r-enc)) (not (car r-sz)) (not (car r-gas)) (not (car r-rsp)) (not (car r-sc))
+             (car r-lean) (equal (cdr r-lean) "(\".invalidOp 419\")")
+             (car r-big-v) (equal (cdr r-big-v) "nil")
+             (car r-big-l) (equal (cdr r-big-l) "(\".invalidOp 419\")"))
+      "op 419 malformed operands (-2/4, rsp idx, bad scale, bigint) rejected fail-closed in enc/size/GAS/Lean"
+      (cat "enc=" (str (car r-enc)) " sz=" (str (car r-sz)) " gas=" (str (car r-gas))
+           " rsp=" (str (car r-rsp)) " sc=" (str (car r-sc)) " big=" (cdr r-big-v) " lean=" (cdr r-lean)))))
+
+;; Verify op 420 GAS printer for both kind=0 (vbroadcastss) and kind=1 (vbroadcastsd).
+(def- check-op420-gas ((comp str)) -> i64 (!io !exec)
+  (let* ((r0 (run-cmd (list comp "--call" "xa-gas-vbcast-yrip" "--args" "((420 3 \"xbx_f32k_0\" 0))")))
+         (r1 (run-cmd (list comp "--call" "xa-gas-vbcast-yrip" "--args" "((420 15 \"xbx_dfk_0\" 1))"))))
+    (ck (and (car r0) (car r1)
+             (s/contains (cdr r0) "vbroadcastss ymm3, dword ptr [rip + xbx_f32k_0]")
+             (s/contains (cdr r1) "vbroadcastsd ymm15, qword ptr [rip + xbx_dfk_0]"))
+      "op 420 GAS printer covers both vbroadcastss (kind=0) and vbroadcastsd (kind=1)"
+      (cat (cdr r0) " | " (cdr r1)))))
+
+;; Run full Wave-4K test suite in `work`: MIR unit tests, x86-64 parity, --verify-ir, disasm, --out-obj, AArch64 QEMU.
+(def- run-suite ((alien str) (comp str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (join-path work "w4k_corpus.aln"))
+         (_ (write-file src (cat (corpus-part1) (corpus-part2))))
+         (f0 (run-mir-cases comp (mir-fold-cases) 0)))
+    (if (not (host-x86-64-p))
+      (progn (print "[SKIP] x86-64 host execution/disassembly/obj checks (non-x86-64 host)")
+             (if (fx= f0 0) 0 1))
+      (let* ((b-o2 (join-path work "c_o2"))
+             (b-o0 (join-path work "c_o0"))
+             (b-o1 (join-path work "c_o1"))
+             (b-os (join-path work "c_os"))
+             (c-o2 (run-cmd (list alien "--file" src "--lib-dir" "lib" "-O2" "--verify-ir" "--out-elf" b-o2)))
+             (c-o0 (run-cmd (list alien "--file" src "--lib-dir" "lib" "-O0" "--out-elf" b-o0)))
+             (c-o1 (run-cmd (list alien "--file" src "--lib-dir" "lib" "-O1" "--out-elf" b-o1)))
+             (c-os (run-cmd (list alien "--file" src "--lib-dir" "lib" "-Os" "--out-elf" b-os)))
+             (f1 (fx+ f0 (ck (and (car c-o2) (car c-o0) (car c-o1) (car c-os))
+                           "compile corpus -O2 --verify-ir, -O0, -O1, -Os"
+                           (cat (if (car c-o2) "" (cdr c-o2)) (if (car c-o0) "" (cdr c-o0))
+                                (if (car c-o1) "" (cdr c-o1)) (if (car c-os) "" (cdr c-os))))))
+             (r-o2 (if (car c-o2) (run-cmd (list b-o2 "--call" "main")) (cons nil "skip")))
+             (r-o0 (if (car c-o0) (run-cmd (list b-o0 "--call" "main")) (cons nil "skip")))
+             (r-o1 (if (car c-o1) (run-cmd (list b-o1 "--call" "main")) (cons nil "skip")))
+             (r-os (if (car c-os) (run-cmd (list b-os "--call" "main")) (cons nil "skip")))
+             (r-noavx (if (car c-o2) (run-cmd (list "env" "ALIEN_NO_AVX2=1" b-o2 "--call" "main")) (cons nil "skip")))
+             (f2 (fx+ f1
+                   (fx+ (ck (and (car r-o2) (car r-o0) (equal (cdr r-o2) (cdr r-o0)))
+                          "x86-64 exact bit parity: -O2 == -O0 (incl. dual-NaN payload & signed-zero)"
+                          (cat "o2=" (cdr r-o2) "\no0=" (cdr r-o0)))
+                        (fx+ (ck (and (car r-o2) (car r-o1) (equal (cdr r-o2) (cdr r-o1)))
+                               "x86-64 exact bit parity: -O2 == -O1" "")
+                             (fx+ (ck (and (car r-o2) (car r-os) (equal (cdr r-o2) (cdr r-os)))
+                                    "x86-64 exact bit parity: -O2 == -Os" "")
+                                  (ck (and (car r-o2) (car r-noavx) (equal (cdr r-o2) (cdr r-noavx)))
+                                    "x86-64 exact bit parity: -O2 AVX2 == -O2 ALIEN_NO_AVX2=1" ""))))))
+             (f3 (fx+ f2 (if (and (car c-o2) (car c-os)) (check-disasm alien src work) 1)))
+             (f4 (fx+ f3 (fx+ (check-lib-obj alien work) (fx+ (check-op420-gas comp) (check-op419-neg comp)))))
+             (f5 (fx+ f4 (if (car r-o2) (check-a64-parity alien src work (cdr r-o2)) 1)))
+             (f6 (fx+ f5 (if (car r-o2) (check-wasm32-parity alien src work (cdr r-o2)) 1))))
+        (if (fx= f6 0)
+          (progn (print "[PASS] w4k_avx2_mem_vbcast_parity_test: ALL checks passed") 0)
+          (progn (print (cat "[FAIL] w4k_avx2_mem_vbcast_parity_test: " (str f6) " check(s) failed")) 1))))))
+
+;; Main test entrypoint: uses explicit CLI work-dir when given, else isolated `sh/with-temp-dir`.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (comp (env-or "COMPILER" "./build/alien-compiler"))
+         (args (sys-argv)))
+    (if (pairp (cdr args))
+      (let ((work (nth 1 args)))
+        (sh/exec-cmd (list "mkdir" "-p" work) "")
+        (run-suite alien comp work))
+      (sh/with-temp-dir "w4k_parity_"
+        (lambda ((work str)) (run-suite alien comp work))))))

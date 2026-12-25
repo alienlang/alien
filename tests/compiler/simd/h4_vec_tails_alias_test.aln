@@ -1,0 +1,957 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/simd/h4_vec_tails_alias_test.aln -- Gates 3-7 verification suite for
+;;; docs/ALIEN-VEC-TAILS-ALIAS-DESIGN.md (Pillar 1 overlapping-lap vector tails +
+;;; Pillar 2 alias-guarded cell register promotion across x86-64, AArch64, and wasm32).
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/compiler/simd/h4_vec_tails_alias_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import compiler_test_io :only (env-or))
+
+;; Run a command and fail closed on non-zero exit, returning stdout.
+(def- must-exec ((cmd (list str)) (label str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "): " (at r 2) (at r 1))))))
+
+;; Assert `hay` contains `needle` (or does NOT contain it when `want` is nil).
+(def- assert-has ((hay str) (needle str) (want bool) (label str)) -> i64 !io
+  (let ((found (fx>= (s/index-of hay needle) 0)))
+    (if (eq found want)
+      (progn (print (cat "[PASS] " label)) 0)
+      (error (cat "[FAIL] " label " (expected " (if want "present" "absent") ": " needle ")")))))
+
+;; Extract the text of function `(func <name> ...)` from emitted AIR-L text `ir`.
+(def- fn-section ((ir str) (name str)) -> str
+  (let* ((pat (cat "(func " name " "))
+         (i (s/index-of ir pat)))
+    (if (fx< i 0)
+      ""
+      (let* ((rest (sub ir (fx+ i (len pat)) (len ir)))
+             (j (s/index-of rest "\n  (func ")))
+        (if (fx< j 0) rest (sub rest 0 j))))))
+
+;; Core corpus split into focused fixture helpers (each <= 90 lines):
+;; Path 1A maps, Path 1B SLP, negative exclusions, base-case-first `(fx>= i n)` and `(fx<= n i)` guards,
+;; Mode RO & Mode RMW cell promotion, IEEE-754 raw-byte NaN parity at N = W + 1, and full N = 0..131 sweeps.
+(def- corpus-p1-src () -> str
+  (cat
+    ";; --- Pillar 1 Path 1A Maps & Path 1B Single-Latch SLP (`fx<`) ---\n"
+    "(def vec-add-f64-go ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-add-f64-go (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-add-f32-go ((d !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx< i n) (vec-add-f32-go (f32-vec-set d i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-xor-u8-go ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx< i n) (vec-xor-u8-go (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-xor-i32-go ((d !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx< i n) (vec-xor-i32-go (i32-vec-set d i (fxxor (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-add-i64-go ((d !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx< i n) (vec-add-i64-go (i64-vec-set d i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-copy-f64-go ((d !f64-vec) (src f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-copy-f64-go (f64-vec-set d i (f64-vec-ref src i)) src (fx+ i 1) n) d))\n"
+    "(def vec-copy-f32-go ((d !f32-vec) (src f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx< i n) (vec-copy-f32-go (f32-vec-set d i (f32-vec-ref src i)) src (fx+ i 1) n) d))\n"
+    "(def vec-fill-u8-go ((d !u8-vec) (v i64) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx< i n) (vec-fill-u8-go (u8-vec-set d i v) v (fx+ i 1) n) d))\n"
+    ";; --- Pillar 1 Negative Exclusions (MUST NOT emit overlapping-lap tails) ---\n"
+    "(def vec-self-f64-go ((d !f64-vec) (a f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-self-f64-go (f64-vec-set d i (f64+ (f64-vec-ref d i) (f64-vec-ref a i))) a (fx+ i 1) n) d))\n"
+    "(def vec-fma-f64-go ((d !f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-fma-f64-go (f64-vec-set d i (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) (f64-vec-ref c i))) a b c (fx+ i 1) n) d))\n"
+    "(def vec-shift-f64-go ((d !f64-vec) (s f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (vec-shift-f64-go (f64-vec-set d i (f64-vec-ref s (fx+ i 1))) s (fx+ i 1) n) d))\n"
+    "(def vec-ovf-i32-go ((d !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx< i n) (vec-ovf-i32-go (i32-vec-set d i (fx+ (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+    "(def vec-mul-i64-go ((d !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx< i n) (vec-mul-i64-go (i64-vec-set d i (fx* (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n) d))\n"))
+
+;; Pillar 2 Mode RO/RMW fixtures (`fx<`) + base-case-first `(fx>= i n)` and `(fx<= n i)` fixtures for Pillars 1 & 2.
+(def- corpus-p2-inv-src () -> str
+  (cat
+    ";; --- Pillar 2 Mode RO & Mode RMW (`fx<`) ---\n"
+    "(def ro-coeff-go ((out !f64-vec) (x f64-vec) (coeff f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (ro-coeff-go (f64-vec-set out i (f64+ (f64* (f64-vec-ref coeff 0) (f64-vec-ref x i)) (f64-vec-ref coeff 1)))\n"
+    "                 x coeff (fx+ i 1) n) out))\n"
+    "(def cell-accum-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i)) ((a1 !f64-vec) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "           ((o1 !f64-vec) (f64-vec-set out i (f64* v 2.0))))\n"
+    "      (cell-accum-go a1 o1 x (fx+ i 1) n)) acc))\n"
+    "(def cell-accum2-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i)) ((a1 !f64-vec) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "           ((a2 !f64-vec) (f64-vec-set a1 1 (f64+ (f64-vec-ref a1 1) (f64* v v))))\n"
+    "           ((o1 !f64-vec) (f64-vec-set out i (f64+ v 1.0))))\n"
+    "      (cell-accum2-go a2 o1 x (fx+ i 1) n)) acc))\n"
+    "(def cell-cond-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (thr f64) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i)) ((o1 !f64-vec) (f64-vec-set out i (f64* v 3.0)))\n"
+    "           ((a1 !f64-vec) (if (f64> v thr) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)) acc)))\n"
+    "      (cell-cond-go a1 o1 x thr (fx+ i 1) n)) acc))\n"
+    "(def cell-early-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let ((v (f64-vec-ref x i)))\n"
+    "      (if (f64< v 0.0) acc\n"
+    "        (let* (((a1 !f64-vec) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "               ((o1 !f64-vec) (f64-vec-set out i v)))\n"
+    "          (cell-early-go a1 o1 x (fx+ i 1) n)))) acc))\n"
+    ";; --- Base-case-first `(fx>= i n)` and `(fx<= n i)` (`iv[11] = t`) across f64/f32/i64/i32/u8 ---\n"
+    "(def vec-add-f64-ge-go ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) d (vec-add-f64-ge-go (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def vec-add-f32-ge-go ((d !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) d (vec-add-f32-ge-go (f32-vec-set d i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def vec-xor-u8-le-go ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx<= n i) d (vec-xor-u8-le-go (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def vec-xor-i32-ge-go ((d !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) d (vec-xor-i32-ge-go (i32-vec-set d i (fxxor (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def vec-add-i64-ge-go ((d !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) d (vec-add-i64-ge-go (i64-vec-set d i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def vec-copy-f64-ge-go ((d !f64-vec) (src f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) d (vec-copy-f64-ge-go (f64-vec-set d i (f64-vec-ref src i)) src (fx+ i 1) n)))\n"
+    "(def vec-fill-u8-le-go ((d !u8-vec) (v i64) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx<= n i) d (vec-fill-u8-le-go (u8-vec-set d i v) v (fx+ i 1) n)))\n"
+    "(def ro-coeff-ge-go ((out !f64-vec) (x f64-vec) (coeff f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (ro-coeff-ge-go (f64-vec-set out i (f64+ (f64* (f64-vec-ref coeff 0) (f64-vec-ref x i)) (f64-vec-ref coeff 1)))\n"
+    "                    x coeff (fx+ i 1) n)))\n"
+    "(def ro-coeff-le-go ((out !f64-vec) (x f64-vec) (coeff f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx<= n i) out\n"
+    "    (ro-coeff-le-go (f64-vec-set out i (f64+ (f64* (f64-vec-ref coeff 0) (f64-vec-ref x i)) (f64-vec-ref coeff 1)))\n"
+    "                    x coeff (fx+ i 1) n)))\n"
+    "(def cell-accum-ge-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((v (f64-vec-ref x i)) ((a1 !f64-vec) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "           ((o1 !f64-vec) (f64-vec-set out i (f64* v 2.0))))\n"
+    "      (cell-accum-ge-go a1 o1 x (fx+ i 1) n))))\n"
+    "(def cell-cond-ge-go ((acc !f64-vec) (out !f64-vec) (x f64-vec) (thr f64) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((v (f64-vec-ref x i)) ((o1 !f64-vec) (f64-vec-set out i (f64* v 3.0)))\n"
+    "           ((a1 !f64-vec) (if (f64> v thr) (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)) acc)))\n"
+    "      (cell-cond-ge-go a1 o1 x thr (fx+ i 1) n))))\n"
+    "(def unbox-only-f64-go ((x f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx< i n) (unbox-only-f64-go x (fx+ i 1) n (f64+ (f64* acc 0.5) (f64-vec-ref x i))) acc))\n"))
+
+;; Deterministic pattern generators, raw-bit hashers, and IEEE-754 NaN payload checks for corpus.
+(def- corpus-helpers-src () -> str
+  (cat
+    "(def hash-f64 ((v f64-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (let* ((b (f64->bits (f64-vec-ref v i))) (lo (mod b 4294967296)) (hi (mod (/ b 4294967296) 4294967296)))\n"
+    "      (hash-f64 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (fxxor lo (fx* hi 2654435761))) 1152921504606846975)))))\n"
+    "(def hash-f32 ((v f32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (let* ((b (f64->bits (f32-vec-ref v i))) (lo (mod b 4294967296)) (hi (mod (/ b 4294967296) 4294967296)))\n"
+    "      (hash-f32 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (fxxor lo (fx* hi 2654435761))) 1152921504606846975)))))\n"
+    "(def hash-u8 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-u8 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (u8-vec-ref v i)) 1152921504606846975))))\n"
+    "(def hash-i32 ((v i32-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-i32 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (i32-vec-ref v i)) 1152921504606846975))))\n"
+    "(def hash-i64 ((v i64-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-i64 v (fx+ i 1) n (fxand (fxxor (fx* (fxand h 2147483647) 16777619) (fxand (i64-vec-ref v i) 4294967295)) 1152921504606846975))))\n"
+    "(def fill-f64-pat ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-f64-pat (f64-vec-set v i (f64* (f64 (fx- (fxand s 1023) 512)) 0.125)) (fx+ i 1) n s))))\n"
+    "(def fill-u8-pat ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-u8-pat (u8-vec-set v i (fxand s 255)) (fx+ i 1) n s))))\n"
+    "(def fill-i32-pat ((v !i32-vec) (i i64) (n i64) (seed i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-i32-pat (i32-vec-set v i (fx- (fxand s 65535) 32768)) (fx+ i 1) n s))))\n"
+    "(def fill-i64-pat ((v !i64-vec) (i i64) (n i64) (seed i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823)))\n"
+    "      (fill-i64-pat (i64-vec-set v i (fx- s 536870912)) (fx+ i 1) n s))))\n"
+    "(def test-nan-one ((n i64) (h i64)) -> i64\n"
+    "  (let* (((a !f64-vec) (f64-vec-make n 1.0)) ((b !f64-vec) (f64-vec-make n 2.0)) (c (f64-vec-make n 3.0))\n"
+    "         ((a1 !f64-vec) (f64-vec-set a 0 (bits->f64 9221120237041095220)))\n"
+    "         ((b1 !f64-vec) (f64-vec-set b 0 (bits->f64 9221120237041112440)))\n"
+    "         (a2 (f64-vec-set a1 (fx- n 1) (bits->f64 9223372036854775808)))\n"
+    "         (b2 (f64-vec-set b1 (fx- n 1) (bits->f64 9223372036854775808)))\n"
+    "         (r1 (vec-add-f64-go (f64-vec-make n 0.0) a2 b2 0 n))\n"
+    "         (r2 (vec-copy-f64-go (f64-vec-make n 0.0) a2 0 n))\n"
+    "         (r3 (vec-fma-f64-go (f64-vec-make n 0.0) a2 b2 c 0 n))\n"
+    "         (r4 (vec-add-f64-ge-go (f64-vec-make n 0.0) a2 b2 0 n)))\n"
+    "    (hash-f64 r4 0 n (hash-f64 r3 0 n (hash-f64 r2 0 n (hash-f64 r1 0 n h))))))\n"))
+
+;; Full N = 0..131 differential sweep covering both `fx<` and inverted `fx>=` / `(fx<= n i)` kernels.
+(def- corpus-sweep-src () -> str
+  (cat
+    "(def sweep-n ((n i64) (h i64)) -> i64\n"
+    "  (if (fx> n 131) h\n"
+    "    (let* ((a (fill-f64-pat (f64-vec-make n 0.0) 0 n (fx+ n 17)))\n"
+    "           (b (fill-f64-pat (f64-vec-make n 0.0) 0 n (fx+ n 97)))\n"
+    "           (u1 (fill-u8-pat (u8-vec-make n 0) 0 n (fx+ n 31)))\n"
+    "           (u2 (fill-u8-pat (u8-vec-make n 0) 0 n (fx+ n 61)))\n"
+    "           (j1 (fill-i32-pat (i32-vec-make n 0) 0 n (fx+ n 13)))\n"
+    "           (j2 (fill-i32-pat (i32-vec-make n 0) 0 n (fx+ n 29)))\n"
+    "           (k1 (fill-i64-pat (i64-vec-make n 0) 0 n (fx+ n 43)))\n"
+    "           (k2 (fill-i64-pat (i64-vec-make n 0) 0 n (fx+ n 71)))\n"
+    "           (r-add (vec-add-f64-go (f64-vec-make n 0.0) a b 0 n))\n"
+    "           (r-cp (vec-copy-f64-go (f64-vec-make n 0.0) a 0 n))\n"
+    "           (r-f32 (vec-copy-f32-go (f32-vec-make n 0.0) (f32-vec-make n 2.5) 0 n))\n"
+    "           (r-f32a (vec-add-f32-go (f32-vec-make n 0.0) r-f32 r-f32 0 n))\n"
+    "           (r-ux (vec-xor-u8-go (u8-vec-make n 0) u1 u2 0 n))\n"
+    "           (r-uf (vec-fill-u8-go (u8-vec-make n 0) (fxand n 255) 0 n))\n"
+    "           (r-ix (vec-xor-i32-go (i32-vec-make n 0) j1 j2 0 n))\n"
+    "           (r-io (vec-ovf-i32-go (i32-vec-make n 0) j1 j2 0 n))\n"
+    "           (r-ia (vec-add-i64-go (i64-vec-make n 0) k1 k2 0 n))\n"
+    "           (r-im (vec-mul-i64-go (i64-vec-make n 0) k1 k2 0 n))\n"
+    "           (r-self (vec-self-f64-go (f64-vec-make n 1.25) a 0 n))\n"
+    "           (r-sh (if (fx>= n 2) (vec-shift-f64-go (f64-vec-make n 0.0) a 0 (fx- n 1)) (f64-vec-make n 0.0)))\n"
+    "           ((cf0 !f64-vec) (f64-vec-make 2 0.0)) ((cf1 !f64-vec) (f64-vec-set cf0 0 1.5))\n"
+    "           (cf (f64-vec-set cf1 1 -0.75))\n"
+    "           (r-ro (ro-coeff-go (f64-vec-make n 0.0) a cf 0 n))\n"
+    "           (r-ro-al (if (fx>= n 2) (ro-coeff-go (f64-vec-make n 1.5) a (f64-vec-make n 1.5) 0 n) (f64-vec-make n 0.0)))\n"
+    "           (r-ac (cell-accum-go (f64-vec-make 2 10.0) (f64-vec-make n 0.0) a 0 n))\n"
+    "           (r-ac2 (cell-accum2-go (f64-vec-make 2 5.0) (f64-vec-make n 0.0) a 0 n))\n"
+    "           (r-ct (cell-cond-go (f64-vec-make 2 3.0) (f64-vec-make n 0.0) a 0.0 0 n))\n"
+    "           (r-cn (cell-cond-go (f64-vec-make 2 7.5) (f64-vec-make n 0.0) a 99999.0 0 n))\n"
+    "           (r-ce (cell-early-go (f64-vec-make 2 1.0) (f64-vec-make n 0.0) a 0 n))\n"
+    "           ;; Inverted-guard (`fx>=` and `fx<=`) full-sweep across all element types\n"
+    "           (g-f64 (vec-add-f64-ge-go (f64-vec-make n 0.0) a b 0 n))\n"
+    "           (g-f32 (vec-add-f32-ge-go (f32-vec-make n 0.0) r-f32 r-f32 0 n))\n"
+    "           (g-u8x (vec-xor-u8-le-go (u8-vec-make n 0) u1 u2 0 n))\n"
+    "           (g-u8f (vec-fill-u8-le-go (u8-vec-make n 0) (fxand n 255) 0 n))\n"
+    "           (g-i32 (vec-xor-i32-ge-go (i32-vec-make n 0) j1 j2 0 n))\n"
+    "           (g-i64 (vec-add-i64-ge-go (i64-vec-make n 0) k1 k2 0 n))\n"
+    "           (g-cp (vec-copy-f64-ge-go (f64-vec-make n 0.0) a 0 n))\n"
+    "           (g-ro (ro-coeff-le-go (f64-vec-make n 0.0) a cf 0 n))\n"
+    "           (g-ac (cell-accum-ge-go (f64-vec-make 2 10.0) (f64-vec-make n 0.0) a 0 n))\n"
+    "           (h1 (hash-f64 r-add 0 n (hash-f64 r-cp 0 n (hash-f32 r-f32a 0 n h))))\n"
+    "           (h2 (hash-u8 r-ux 0 n (hash-u8 r-uf 0 n (hash-i32 r-ix 0 n (hash-i32 r-io 0 n h1)))))\n"
+    "           (h3 (hash-i64 r-ia 0 n (hash-i64 r-im 0 n (hash-f64 r-self 0 n (hash-f64 r-sh 0 n h2)))))\n"
+    "           (h4 (hash-f64 r-ro 0 n (hash-f64 r-ro-al 0 n (hash-f64 r-ac 0 2 (hash-f64 r-ac2 0 2 h3)))))\n"
+    "           (h5 (hash-f64 r-ct 0 2 (hash-f64 r-cn 0 2 (hash-f64 r-ce 0 2 h4))))\n"
+    "           (h6 (hash-f64 g-f64 0 n (hash-f32 g-f32 0 n (hash-u8 g-u8x 0 n (hash-u8 g-u8f 0 n h5)))))\n"
+    "           (h7 (hash-i32 g-i32 0 n (hash-i64 g-i64 0 n (hash-f64 g-cp 0 n (hash-f64 g-ro 0 n (hash-f64 g-ac 0 2 h6)))))))\n"
+    "      (sweep-n (fx+ n 1) h7))))\n"))
+
+;; Dynamic-aliasing fallbacks, colon-quoted parameter names, non-zero start indices, and `main`.
+(def- corpus-aliased-src () -> str
+  (cat
+    "(def ro-coeff-alias ((out f64-vec) (x f64-vec) (coeff f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (ro-coeff-alias (f64-vec-set out i (f64+ (f64* (f64-vec-ref coeff 0) (f64-vec-ref x i)) (f64-vec-ref coeff 1)))\n"
+    "                    x coeff (fx+ i 1) n) out))\n"
+    "(def cell-accum-alias ((acc f64-vec) (out f64-vec) (x f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((v (f64-vec-ref x i)) (a1 (f64-vec-set acc 0 (f64+ (f64-vec-ref acc 0) v)))\n"
+    "           (o1 (f64-vec-set out i (f64* v 2.0))))\n"
+    "      (cell-accum-alias a1 o1 x (fx+ i 1) n)) acc))\n"
+    "(def colon-alias-go ((|b:x| !f64-vec) (|x:b| !f64-vec) (|b| f64-vec) (|x| f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((vx (f64-vec-ref |b| i)) (vy (f64-vec-ref |x| i))\n"
+    "           ((a1 !f64-vec) (f64-vec-set |b:x| 0 (f64+ (f64-vec-ref |b:x| 0) vx)))\n"
+    "           ((a2 !f64-vec) (f64-vec-set |x:b| 0 (f64+ (f64-vec-ref |x:b| 0) vy))))\n"
+    "      (colon-alias-go a1 a2 |b| |x| (fx+ i 1) n)) |x:b|))\n"
+    "(def test-aliased ((h i64)) -> i64\n"
+    "  (let* ((v1 (fill-f64-pat (f64-vec-make 33 0.0) 0 33 777))\n"
+    "         (x1 (fill-f64-pat (f64-vec-make 33 0.0) 0 33 888))\n"
+    "         (r0 (ro-coeff-alias v1 x1 v1 0 33)) (r1 (cell-accum-alias x1 x1 x1 0 33))\n"
+    "         (r2 (vec-add-f64-go (f64-vec-make 33 0.0) v1 v1 0 33))\n"
+    "         (nz1 (vec-add-f64-go (f64-vec-make 33 0.0) v1 x1 1 33))\n"
+    "         (nz2 (vec-copy-f64-go (f64-vec-make 33 0.0) v1 3 33))\n"
+    "         (nz3 (ro-coeff-go (f64-vec-make 33 0.0) x1 v1 7 33))\n"
+    "         (nz4 (cell-accum-go (f64-vec-make 4 2.0) (f64-vec-make 33 0.0) x1 3 33))\n"
+    "         (ubx (unbox-only-f64-go x1 0 33 1.0))\n"
+    "         (cal (colon-alias-go (f64-vec-make 4 0.0) (f64-vec-make 33 1.0) v1 x1 0 33))\n"
+    "         (ge1 (vec-add-f64-ge-go (f64-vec-make 33 0.0) v1 x1 0 33))\n"
+    "         (ge2 (vec-copy-f64-ge-go (f64-vec-make 33 0.0) v1 3 33))\n"
+    "         (ge3 (ro-coeff-ge-go (f64-vec-make 33 0.0) x1 v1 1 33))\n"
+    "         (ge4 (cell-accum-ge-go (f64-vec-make 4 2.5) (f64-vec-make 33 0.0) x1 0 33))\n"
+    "         (ge5 (cell-cond-ge-go (f64-vec-make 4 7.5) (f64-vec-make 33 0.0) x1 999999.0 0 33))\n"
+    "         (ge6 (cell-cond-ge-go (f64-vec-make 4 3.0) (f64-vec-make 33 0.0) x1 0.0 0 33))\n"
+    "         (r3 (cell-cond-go (f64-vec-make 4 7.5) (f64-vec-make 33 0.0) x1 999999.0 0 33)))\n"
+    "    (if (or (not (= (f64-vec-ref r3 0) 7.5)) (not (= (f64-vec-ref ge5 0) 7.5)))\n"
+    "      (error \"dirty flag wrote back on never-taken conditional store\")\n"
+    "      (hash-f64 ge6 0 4 (hash-f64 ge4 0 4 (hash-f64 ge3 0 33 (hash-f64 ge2 0 33 (hash-f64 ge1 0 33\n"
+    "        (hash-f64 cal 0 33 (hash-f64 (f64-vec-set (f64-vec-make 1 0.0) 0 ubx) 0 1\n"
+    "          (hash-f64 nz4 0 4 (hash-f64 nz3 0 33 (hash-f64 nz2 0 33 (hash-f64 nz1 0 33\n"
+    "            (hash-f64 r2 0 33 (hash-f64 r1 0 33 (hash-f64 r0 0 33 h)))))))))))))))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((h0 (sweep-n 0 2166136261)) (h-det (test-aliased h0))\n"
+    "         (h-nan (test-nan-one 3 (test-nan-one 5 (test-nan-one 9 (test-nan-one 17 2166136261))))))\n"
+    "    (print (cat (str h-det) \":\" (str h-nan))) 0))\n"
+    "(main)\n"))
+
+;; Assemble full differential test corpus from focused helpers.
+(def- corpus-src () -> str
+  (cat (corpus-p1-src) (corpus-p2-inv-src) (corpus-helpers-src) (corpus-sweep-src) (corpus-aliased-src)))
+
+;; Positive Gate 6a ACR revocation unit test: compile Mode RMW cell-prom fixture to AIR-L, assert reachable
+;; `lv-wdisp` and `lv-wfh` BEFORE revocation, then invoke `xa-air-opt-loop-unforce-fn` via `alien-compiler-selftest`
+;; and assert ZERO `lv-wfh` blocks remain afterwards!
+(def- run-acr-revoke-unit ((air-path str)) -> i64 (!io !fs !exec !try)
+  (let* ((st-bin "build/alien-compiler-selftest")
+         (out (must-exec (list st-bin "--call" "xa-h4-acr-revoke-cli" "--" air-path) "Gate 6a ACR revocation unit"))
+         (ok (fx>= (s/index-of out "ACR_REVOKE_OK:") 0)))
+    (if ok (progn (print (cat "[PASS] Gate 6a positive ACR revocation: " (s/trim out))) 0)
+      (error (cat "[FAIL] Gate 6a ACR revocation output: " out)))))
+
+;; Pure-Alien AArch64 ELF word scanner matching `(w & mask) == want` (e.g. `fadd.2d` / `eor.16b`).
+(def- count-a64-op ((bs str) (i i64) (n i64) (mask i64) (want i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 4) n) acc
+    (let* ((w (fxor (byte bs i)
+                    (fxor (fxshl (byte bs (fx+ i 1)) 8)
+                          (fxor (fxshl (byte bs (fx+ i 2)) 16)
+                                (fxshl (byte bs (fx+ i 3)) 24)))))
+           (hit (fx= (fxand w mask) want)))
+      (count-a64-op bs (fx+ i 4) n mask want (if hit (fx+ acc 1) acc)))))
+
+;; Pure-Alien byte-pattern counter over binary buffer `bs` for 2-byte (`b2 < 0`) or 3-byte (`b2 >= 0`) wasm SIMD opcodes.
+(def- count-pat ((bs str) (i i64) (n i64) (b0 i64) (b1 i64) (b2 i64) (acc i64)) -> i64
+  (let ((w (if (fx< b2 0) 2 3)))
+    (if (fx> (fx+ i w) n) acc
+      (let ((hit (and (fx= (byte bs i) b0) (fx= (byte bs (fx+ i 1)) b1)
+                      (or (fx< b2 0) (fx= (byte bs (fx+ i 2)) b2)))))
+        (count-pat bs (fx+ i 1) n b0 b1 b2 (if hit (fx+ acc 1) acc))))))
+
+;; Gate 7 multi-target checks: both constant-bound AND dynamic-bound (`fx<`, `fx>=`, `fx<=`) Path 1A map & Path 1B SLP
+;; on AArch64 NEON (`fadd.2d`, `eor.16b`, zero `a64_w256_malformed_select`) and Wasm32 SIMD128 (`f64x2.add` exclusion,
+;; `v128.xor` 2x128-bit inclusion, zero `wasm_w256_malformed_select`).
+(def- run-multitarget-gate7 ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((f64-s (cat "(def vec-add-f64-go ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+                     "  (if (fx< i n) (vec-add-f64-go (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+                     "(let* (((d0 !f64-vec) (f64-vec-make 64 0.0)) (a (f64-vec-make 64 1.5)) (b (f64-vec-make 64 2.5))\n"
+                     "       (r (vec-add-f64-go d0 a b 0 63))) (print (str (f64-vec-ref r 62))))\n"))
+         (u8-s (cat "(def vec-xor-u8-go ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+                    "  (if (fx< i n) (vec-xor-u8-go (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+                    "(let* (((d0 !u8-vec) (u8-vec-make 128 0)) (a (u8-vec-make 128 17)) (b (u8-vec-make 128 42))\n"
+                    "       (r (vec-xor-u8-go d0 a b 0 127))) (print (str (u8-vec-ref r 126))))\n"))
+         (dyn-s (cat "(def d-map-lt ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+                     "  (if (fx< i n) (d-map-lt (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+                     "(def d-map-ge ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+                     "  (if (fx>= i n) d (d-map-ge (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))\n"
+                     "(def d-u8-le ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+                     "  (if (fx<= n i) d (d-u8-le (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))\n"
+                     "(def d-slp-ge ((d !f64-vec) (a f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+                     "  (if (fx>= i n) d (d-slp-ge (f64-vec-set d i (f64-vec-ref a i)) a (fx+ i 1) n)))\n"
+                     "(def d-fill-le ((d !u8-vec) (v i64) (i i64) (n i64)) -> !u8-vec\n"
+                     "  (if (fx<= n i) d (d-fill-le (u8-vec-set d i v) v (fx+ i 1) n)))\n"
+                     "(def main () -> i64 !io\n"
+                     "  (let* ((n (fx+ 63 (fxand (len (sys-argv)) 1)))\n"
+                     "         (fa (f64-vec-make 128 1.5)) (fb (f64-vec-make 128 2.5))\n"
+                     "         (ua (u8-vec-make 128 170)) (ub (u8-vec-make 128 85))\n"
+                     "         (r1 (d-map-lt (f64-vec-make 128 0.0) fa fb 0 n))\n"
+                     "         (r2 (d-map-ge (f64-vec-make 128 0.0) fa fb 0 n))\n"
+                     "         (r3 (d-u8-le (u8-vec-make 128 0) ua ub 0 n))\n"
+                     "         (r4 (d-slp-ge (f64-vec-make 128 0.0) fa 0 n))\n"
+                     "         (r5 (d-fill-le (u8-vec-make 128 0) 42 0 n)))\n"
+                     "    (print (cat (str (u8-vec-ref r3 62)) \":\" (str (u8-vec-ref r5 62)) \":\"\n"
+                     "                (str (f64+ (f64-vec-ref r1 62) (f64+ (f64-vec-ref r2 62) (f64-vec-ref r4 62)))))) 0))\n"
+                     "(main)\n"))
+         (f64-f (cat dir "/g7_f64.aln")) (u8-f (cat dir "/g7_u8.aln")) (dyn-f (cat dir "/g7_dyn.aln"))
+         (a64-o (cat dir "/g7_f64.a64.o")) (dyn-a64 (cat dir "/g7_dyn.a64"))
+         (w-f64 (cat dir "/g7_f64.wasm")) (w-u8 (cat dir "/g7_u8.wasm")) (w-dyn (cat dir "/g7_dyn.wasm"))
+         (_ (sh/write-atomic f64-f f64-s 420))
+         (_ (sh/write-atomic u8-f u8-s 420))
+         (_ (sh/write-atomic dyn-f dyn-s 420))
+         (_ (must-exec (list alien "-O2" "--target" "aarch64-linux" "--out-obj" a64-o "--file" f64-f) "Gate 7 a64 .o"))
+         (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--out-obj" w-f64 "--file" f64-f) "Gate 7 wasm f64"))
+         (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--out-obj" w-u8 "--file" u8-f) "Gate 7 wasm u8"))
+         (on-a64 (must-exec (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--opt-notes" "--json"
+                                  "--bin" dyn-a64 "--file" dyn-f) "Gate 7 dyn a64"))
+         (on-wsm (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--opt-notes" "--json"
+                                  "--out-obj" w-dyn "--file" dyn-f) "Gate 7 dyn wasm"))
+         (a64-bs (sh/read-file-or a64-o "")) (da-bs (sh/read-file-or dyn-a64 ""))
+         (wf-bs (sh/read-file-or w-f64 "")) (wu-bs (sh/read-file-or w-u8 "")) (wd-bs (sh/read-file-or w-dyn ""))
+         (n-fadd (count-a64-op a64-bs 0 (len a64-bs) 4292934656 1314968576 0))
+         (n-dfadd (count-a64-op da-bs 0 (len da-bs) 4292934656 1314968576 0))
+         (n-deor (count-a64-op da-bs 0 (len da-bs) 4292934656 1847598080 0))
+         (n-wf64 (count-pat wf-bs 0 (len wf-bs) 253 240 1 0))
+         (n-wu8 (count-pat wu-bs 0 (len wu-bs) 253 81 -1 0))
+         (n-wdyn (count-pat wd-bs 0 (len wd-bs) 253 81 -1 0)))
+    (assert-has on-a64 "\"a64_w256_" nil "Gate 7 dynamic-n AArch64 2x128-bit has zero a64_w256_* bailouts")
+    (assert-has on-wsm "\"wasm_w256_" nil "Gate 7 dynamic-n Wasm32 2x128-bit has zero wasm_w256_* bailouts")
+    (if (fx>= n-fadd 12)
+      (print (cat "[PASS] Gate 7 AArch64 broadcast-free 2x128-bit NEON overlap preserved (fadd.2d=" (str n-fadd) " >= 12)"))
+      (error (cat "[FAIL] Gate 7 AArch64 2x128-bit NEON stripped on broadcast-free overlap (fadd.2d=" (str n-fadd) ")")))
+    (if (and (fx>= n-dfadd 32) (fx>= n-deor 16))
+      (print (cat "[PASS] Gate 7 AArch64 dynamic-n (fx</fx>=/fx<=) 2x128-bit active (fadd.2d=" (str n-dfadd) ", eor.16b=" (str n-deor) ")"))
+      (error (cat "[FAIL] Gate 7 AArch64 dynamic-n 2x128-bit stripped (fadd.2d=" (str n-dfadd) ", eor.16b=" (str n-deor) ")")))
+    (if (and (fx>= n-wf64 4) (fx<= n-wf64 8))
+      (print (cat "[PASS] Gate 7 Wasm32 SIMD128 excludes FP arithmetic overlap (f64x2.add=" (str n-wf64) " in 4..8)"))
+      (error (cat "[FAIL] Gate 7 Wasm32 FP arithmetic overlap unexpected (f64x2.add=" (str n-wf64) ")")))
+    (if (and (fx>= n-wu8 10) (fx>= n-wdyn 6))
+      (print (cat "[PASS] Gate 7 Wasm32 SIMD128 const+dynamic integer overlap 2x128-bit active (const=" (str n-wu8) ", dyn=" (str n-wdyn) ")"))
+      (error (cat "[FAIL] Gate 7 Wasm32 integer overlap missing (const=" (str n-wu8) ", dyn=" (str n-wdyn) ")")))
+    0))
+
+;; Little-endian unsigned integer readers and NUL-terminated C-string reader for ELF64 / Wasm32 inspection.
+(def- le-u16 ((bs str) (o i64)) -> i64
+  (fxor (byte bs o) (fxshl (byte bs (fx+ o 1)) 8)))
+
+(def- le-u32 ((bs str) (o i64)) -> i64
+  (fxor (le-u16 bs o) (fxshl (le-u16 bs (fx+ o 2)) 16)))
+
+(def- le-u56 ((bs str) (o i64)) -> i64
+  (fxor (le-u32 bs o)
+        (fxor (fxshl (byte bs (fx+ o 4)) 32)
+              (fxor (fxshl (byte bs (fx+ o 5)) 40) (fxshl (byte bs (fx+ o 6)) 48)))))
+
+(def- read-cstr-end ((bs str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte bs i) 0)) i (read-cstr-end bs (fx+ i 1) n)))
+
+(def- read-cstr ((bs str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (read-cstr-end bs off lim))))
+
+;; Decode unsigned LEB128 at `bs[i..]`, returning `(vec val next-i)`.
+(def- uleb-step ((bs str) (i i64) (n i64) (val i64) (sh i64)) -> (vec i64)
+  (if (fx>= i n) (vec val i)
+    (let* ((b (byte bs i)) (nv (fxor val (fxshl (fxand b 127) sh))))
+      (if (fx= (fxand b 128) 0) (vec nv (fx+ i 1))
+        (uleb-step bs (fx+ i 1) n nv (fx+ sh 7))))))
+
+;; Membership helper for small per-block integer offset lists (`O(k)` with `k <= 8`).
+(def- i64-mem-p ((xs (list i64)) (v i64)) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) v) t) (t (i64-mem-p (cdr xs) v))))
+
+;; Sign-extend a `bits`-wide two's-complement integer `v` (`bits` in 1..30).
+(def- sext-bits ((v i64) (bits i64)) -> i64
+  (let ((half (fxshl 1 (fx- bits 1))))
+    (if (fx>= v half) (fx- v (fxshl half 1)) v)))
+
+;; Collect all PC-relative AArch64 branch target byte offsets inside `[i, e)` (`B`/`BL`/`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`).
+(def- a64-branch-tgts ((bs str) (i i64) (e i64) (m (map i64 bool))) -> (map i64 bool)
+  (if (fx> (fx+ i 4) e) m
+    (let* ((w (le-u32 bs i))
+           (rel (cond
+                  ((fx= (fxand w 2080374784) 335544320) (fx* (sext-bits (fxand w 67108863) 26) 4))
+                  ((or (fx= (fxand w 4261412880) 1409286144) (fx= (fxand w 2113929216) 872415232))
+                   (fx* (sext-bits (fxand (fxshr w 5) 524287) 19) 4))
+                  ((fx= (fxand w 2113929216) 905969664)
+                   (fx* (sext-bits (fxand (fxshr w 5) 16383) 14) 4))
+                  (t 0)))
+           (nm (if (fx= rel 0) m (put m (fx+ i rel) t))))
+      (a64-branch-tgts bs (fx+ i 4) e nm))))
+
+;; Count AArch64 128-bit NEON ops and SAME-BLOCK paired `(off, off+16)` Q-stores in `[i, e)`:
+;; returns `(vec qld qst dup eor fadd4s pair16)`. Resets active store history `stks` at BOTH branch targets (`tgts`)
+;; and branch fallthroughs so stores in distinct basic blocks can never pair.
+(def- scan-a64-span ((bs str) (i i64) (e i64) (tgts (map i64 bool))
+                     (qld i64) (qst i64) (dup i64) (eor i64) (fa4 i64)
+                     (stks (list i64)) (pairs i64)) -> (vec i64)
+  (if (fx> (fx+ i 4) e) (vec qld qst dup eor fa4 pairs)
+    (let* ((w (le-u32 bs i))
+           (cur-stks (if (has tgts i) nil stks))
+           (is-br (fx= (fxand w 469762048) 335544320))
+           (m1 (fxand w 4290772992)) (m2 (fxand w 4292873216)) (m3 (fxand w 4292934656))
+           (is-ld (or (fx= m1 1035993088) (fx= m2 1019215872) (fx= m2 1021315072)))
+           (is-str (fx= m1 1031798784)) (is-stur (fx= m2 1015021568))
+           (is-st (or is-str is-stur (fx= m2 1017120768)))
+           (is-dup (fx= (fxand w 4294966272) 1308691456))
+           (is-eor (fx= m3 1847598080)) (is-fa4 (fx= m3 1310774272))
+           (rn (fxand (fxshr w 5) 31))
+           (imm (cond (is-str (fx* (fxand (fxshr w 10) 4095) 16))
+                      (is-stur (let ((r (fxand (fxshr w 12) 511))) (if (fx>= r 256) (fx- r 512) r)))
+                      (t -99999)))
+           (skey (fx+ (fxshl rn 16) (fx+ imm 512)))
+           (hit-p (and (or is-str is-stur)
+                       (or (i64-mem-p cur-stks (fx- skey 16)) (i64-mem-p cur-stks (fx+ skey 16)))))
+           (nstks (cond (is-br nil) ((or is-str is-stur) (cons skey cur-stks)) (t cur-stks))))
+      (scan-a64-span bs (fx+ i 4) e tgts
+        (if is-ld (fx+ qld 1) qld) (if is-st (fx+ qst 1) qst)
+        (if is-dup (fx+ dup 1) dup) (if is-eor (fx+ eor 1) eor) (if is-fa4 (fx+ fa4 1) fa4)
+        nstks (if hit-p (fx+ pairs 1) pairs)))))
+
+;; Scan ELF64 section headers in `bs` to locate `(vec text-off text-sz sym-off sym-sz str-off str-sz)`.
+(def- elf-find-secs ((bs str) (shoff i64) (shent i64) (k i64) (shnum i64) (shstr-o i64) (shstr-e i64)
+                     (to i64) (ts i64) (yo i64) (ys i64) (ro i64) (rs i64)) -> (vec i64)
+  (if (fx>= k shnum) (vec to ts yo ys ro rs)
+    (let* ((o (fx+ shoff (fx* k shent)))
+           (nm (read-cstr bs (fx+ shstr-o (le-u32 bs o)) shstr-e))
+           (fo (le-u56 bs (fx+ o 24))) (fs (le-u56 bs (fx+ o 32))))
+      (cond
+        ((equal nm ".text") (elf-find-secs bs shoff shent (fx+ k 1) shnum shstr-o shstr-e fo fs yo ys ro rs))
+        ((equal nm ".symtab") (elf-find-secs bs shoff shent (fx+ k 1) shnum shstr-o shstr-e to ts fo fs ro rs))
+        ((equal nm ".strtab") (elf-find-secs bs shoff shent (fx+ k 1) shnum shstr-o shstr-e to ts yo ys fo fs))
+        (t (elf-find-secs bs shoff shent (fx+ k 1) shnum shstr-o shstr-e to ts yo ys ro rs))))))
+
+;; Find the next `.text` symbol offset strictly after `start` (or `ts` if none) to bound `xfn_k`.
+(def- elf-next-sym ((bs str) (yo i64) (ye i64) (start i64) (best i64)) -> i64
+  (if (fx> (fx+ yo 24) ye) best
+    (let* ((shndx (le-u16 bs (fx+ yo 6))) (sv (le-u56 bs (fx+ yo 8)))
+           (nb (if (and (fx> shndx 0) (fx> sv start) (fx< sv best)) sv best)))
+      (elf-next-sym bs (fx+ yo 24) ye start nb))))
+
+;; Locate `want` symbol offset in ELF64 `.symtab` (returns `-1` if absent).
+(def- elf-sym-val ((bs str) (yo i64) (ye i64) (ro i64) (re i64) (want str)) -> i64
+  (if (fx> (fx+ yo 24) ye) -1
+    (let* ((st-name (le-u32 bs yo)) (nm (if (fx= st-name 0) "" (read-cstr bs (fx+ ro st-name) re))))
+      (if (equal nm want) (le-u56 bs (fx+ yo 8))
+        (elf-sym-val bs (fx+ yo 24) ye ro re want)))))
+
+;; Check one exact-W256 kernel symbol `nm` in AArch64 ELF `.o` for same-block paired `(off, off+16)` Q-stores
+;; plus minimum paired 128-bit NEON op counts (rejecting any W128-only loop+tail fallback).
+(def- chk-a64-exact-fn ((bs str) (to i64) (ts i64) (yo i64) (ye i64) (ro i64) (re i64)
+                        (nm str) (lbl str) (mld i64) (mst i64) (mdup i64) (meor i64) (mfa4 i64)) -> i64 (!try)
+  (let* ((sv (elf-sym-val bs yo ye ro re nm))
+         (ev (if (fx< sv 0) -1 (elf-next-sym bs yo ye sv ts)))
+         (cs (if (fx< sv 0) (vec 0 0 0 0 0 0)
+               (let* ((s0 (fx+ to sv)) (e0 (fx+ to ev)) (tgts (a64-branch-tgts bs s0 e0 (map))))
+                 (scan-a64-span bs s0 e0 tgts 0 0 0 0 0 nil 0)))))
+    (if (and (fx>= sv 0) (fx>= (at cs 0) mld) (fx>= (at cs 1) mst)
+             (fx>= (at cs 2) mdup) (fx>= (at cs 3) meor) (fx>= (at cs 4) mfa4) (fx>= (at cs 5) 1))
+      0
+      (error (cat "[FAIL] Gate 7 exact-W256 AArch64 same-block paired (off,off+16) NEON missing in " lbl " (" nm "): "
+                  "qld=" (str (at cs 0)) " qst=" (str (at cs 1)) " dup=" (str (at cs 2))
+                  " eor=" (str (at cs 3)) " fadd4s=" (str (at cs 4)) " pair16=" (str (at cs 5)))))))
+
+;; Assert per-kernel same-block paired `(off, off+16)` 2x128-bit NEON ops on all 5 exact-W256 entry kernels
+;; (`xfn_1`..`xfn_5`) AND all 5 `__pwf` twins (`xfn_lam_0`..`xfn_lam_4`) in AArch64 `.o`.
+(def- verify-a64-exact-w256 ((a64-o str)) -> i64 (!io !fs !try)
+  (let* ((bs (sh/read-file-or a64-o ""))
+         (shoff (le-u56 bs 40)) (shent (le-u16 bs 58)) (shnum (le-u16 bs 60)) (shstr (le-u16 bs 62))
+         (sso (le-u56 bs (fx+ (fx+ shoff (fx* shstr shent)) 24)))
+         (sss (le-u56 bs (fx+ (fx+ shoff (fx* shstr shent)) 32)))
+         (sc (elf-find-secs bs shoff shent 0 shnum sso (fx+ sso sss) 0 0 0 0 0 0))
+         (to (at sc 0)) (ts (at sc 1)) (yo (at sc 2)) (ye (fx+ yo (at sc 3)))
+         (ro (at sc 4)) (re (fx+ ro (at sc 5))))
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_1" "slp-f64-4" 2 2 0 0 0)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_2" "slp-i64-4" 2 2 0 0 0)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_3" "slp-f32-8" 2 2 0 0 2)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_4" "slp-fill-u8-32" 0 2 2 0 0)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_5" "map-u8-32" 4 2 0 2 0)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_lam_0" "slp-f64-4__pwf" 0 2 0 0 0)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_lam_1" "slp-i64-4__pwf" 2 2 0 0 0)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_lam_2" "slp-f32-8__pwf" 2 2 0 0 2)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_lam_3" "slp-fill-u8-32__pwf" 0 2 2 0 0)
+    (chk-a64-exact-fn bs to ts yo ye ro re "xfn_lam_4" "map-u8-32__pwf" 4 2 0 2 0)
+    (print "[PASS] Gate 7 exact-W256 AArch64 per-kernel same-block (off,off+16) NEON verified (5 entry + 5 __pwf)")
+    0))
+
+;; Skip Wasm32 function body local declarations starting at `bs[i..e)`.
+(def- wasm-skip-locals ((bs str) (i i64) (e i64) (rem i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= i e)) i
+    (let ((cnt (uleb-step bs i e 0 0)))
+      (wasm-skip-locals bs (fx+ (at cnt 1) 1) e (fx- rem 1)))))
+
+;; Skip `n` unsigned/signed LEB128 values starting at `bs[i..e)`.
+(def- wasm-skip-lebs ((bs str) (i i64) (e i64) (n i64)) -> i64
+  (if (or (fx<= n 0) (fx>= i e)) i
+    (wasm-skip-lebs bs (at (uleb-step bs i e 0 0) 1) e (fx- n 1))))
+
+;; Skip `rem` `try_table` catch clauses starting at `bs[i..e)`.
+(def- wasm-skip-catches ((bs str) (i i64) (e i64) (rem i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= i e)) i
+    (let* ((k (byte bs i)) (ni (wasm-skip-lebs bs (fx+ i 1) e (if (fx<= k 1) 2 1))))
+      (wasm-skip-catches bs ni e (fx- rem 1)))))
+
+;; Advance past immediate bytes of a non-`0xFD` Wasm32 instruction `op` whose payload starts at `bs[i..e)`,
+;; covering MVP, tail-call, modern `try_table`, and legacy exception-handling (`try`/`catch`/`throw`/`rethrow`/`delegate`).
+(def- wasm-skip-imm ((bs str) (op i64) (i i64) (e i64)) -> i64
+  (cond
+    ((or (and (fx>= op 2) (fx<= op 4)) (and (fx>= op 6) (fx<= op 9)) (fx= op 12) (fx= op 13)
+         (fx= op 16) (fx= op 18) (fx= op 24) (and (fx>= op 32) (fx<= op 38)) (fx= op 65) (fx= op 66)
+         (fx= op 208) (fx= op 210))
+     (wasm-skip-lebs bs i e 1))
+    ((fx= op 14)
+     (let ((cnt (uleb-step bs i e 0 0))) (wasm-skip-lebs bs (at cnt 1) e (fx+ (at cnt 0) 1))))
+    ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62))) (wasm-skip-lebs bs i e 2))
+    ((fx= op 28) (let ((cnt (uleb-step bs i e 0 0))) (fx+ (at cnt 1) (at cnt 0))))
+    ((fx= op 31)
+     (let* ((i1 (wasm-skip-lebs bs i e 1)) (cnt (uleb-step bs i1 e 0 0)))
+       (wasm-skip-catches bs (at cnt 1) e (at cnt 0))))
+    ((or (fx= op 63) (fx= op 64)) (fx+ i 1))
+    ((fx= op 67) (fx+ i 4))
+    ((fx= op 68) (fx+ i 8))
+    ((fx= op 252)
+     (let* ((u (uleb-step bs i e 0 0)) (subop (at u 0)) (ni (at u 1)))
+       (cond ((or (fx= subop 8) (fx= subop 12) (fx= subop 14)) (wasm-skip-lebs bs ni e 2))
+             ((fx= subop 10) (fx+ ni 2))
+             ((fx= subop 11) (fx+ ni 1))
+             ((or (fx= subop 9) (fx= subop 13) (and (fx>= subop 15) (fx<= subop 17))) (wasm-skip-lebs bs ni e 1))
+             (t ni))))
+    (t i)))
+
+;; Advance past immediate bytes of an untracked `0xFD` SIMD128 instruction `subop` whose payload starts at `bs[i..e)`.
+(def- wasm-skip-simd-imm ((bs str) (subop i64) (i i64) (e i64)) -> i64
+  (cond
+    ((or (and (fx>= subop 0) (fx<= subop 11)) (fx= subop 92) (fx= subop 93)) (wasm-skip-lebs bs i e 2))
+    ((or (fx= subop 12) (fx= subop 13)) (fx+ i 16))
+    ((and (fx>= subop 21) (fx<= subop 34)) (fx+ i 1))
+    ((and (fx>= subop 84) (fx<= subop 91)) (fx+ (wasm-skip-lebs bs i e 2) 1))
+    (t i)))
+
+;; Walk one Wasm32 function body `[i, e)` on true instruction boundaries (never misinterpreting `f64.const` / `f32.const`
+;; payload bytes as `0xFD`) and decode `v128.load`/`v128.store` memarg offsets: returns `(vec ld st vc sp xr fa ldp stp)`.
+(def- scan-wasm-body ((bs str) (i i64) (e i64) (ld i64) (st i64) (vc i64) (sp i64) (xr i64) (fa i64)
+                      (ldos (list i64)) (stos (list i64)) (ldp i64) (stp i64)) -> (vec i64)
+  (if (fx>= i e) (vec ld st vc sp xr fa ldp stp)
+    (let ((op (byte bs i)))
+      (if (not (fx= op 253))
+        (scan-wasm-body bs (wasm-skip-imm bs op (fx+ i 1) e) e ld st vc sp xr fa ldos stos ldp stp)
+        (let* ((u (uleb-step bs (fx+ i 1) e 0 0)) (sop (at u 0)) (ni (at u 1)))
+          (cond
+            ((fx= sop 0)
+             (let* ((al (uleb-step bs ni e 0 0)) (of (uleb-step bs (at al 1) e 0 0))
+                    (ov (at of 0)) (hit (or (i64-mem-p ldos (fx- ov 16)) (i64-mem-p ldos (fx+ ov 16)))))
+               (scan-wasm-body bs (at of 1) e (fx+ ld 1) st vc sp xr fa (cons ov ldos) stos (if hit (fx+ ldp 1) ldp) stp)))
+            ((fx= sop 11)
+             (let* ((al (uleb-step bs ni e 0 0)) (of (uleb-step bs (at al 1) e 0 0))
+                    (ov (at of 0)) (hit (or (i64-mem-p stos (fx- ov 16)) (i64-mem-p stos (fx+ ov 16)))))
+               (scan-wasm-body bs (at of 1) e ld (fx+ st 1) vc sp xr fa ldos (cons ov stos) ldp (if hit (fx+ stp 1) stp))))
+            ((fx= sop 12) (scan-wasm-body bs (fx+ ni 16) e ld st (fx+ vc 1) sp xr fa ldos stos ldp stp))
+            ((fx= sop 15) (scan-wasm-body bs ni e ld st vc (fx+ sp 1) xr fa ldos stos ldp stp))
+            ((fx= sop 81) (scan-wasm-body bs ni e ld st vc sp (fx+ xr 1) fa ldos stos ldp stp))
+            ((fx= sop 228) (scan-wasm-body bs ni e ld st vc sp xr (fx+ fa 1) ldos stos ldp stp))
+            (t (scan-wasm-body bs (wasm-skip-simd-imm bs sop ni e) e ld st vc sp xr fa ldos stos ldp stp))))))))
+
+;; Walk all function bodies in Wasm32 Code Section and count per-kernel paired `(off, off+16)` 2x128-bit buckets.
+(def- scan-wasm-code ((bs str) (j i64) (end i64) (rem i64) (cp i64) (fp i64) (fl i64) (xp i64)) -> (vec i64)
+  (if (or (fx<= rem 0) (fx>= j end)) (vec cp fp fl xp)
+    (let* ((bl (uleb-step bs j end 0 0)) (len-b (at bl 0)) (b0 (at bl 1)) (b1 (fx+ b0 len-b))
+           (nl (uleb-step bs b0 b1 0 0)) (code0 (wasm-skip-locals bs (at nl 1) b1 (at nl 0)))
+           (c (scan-wasm-body bs code0 b1 0 0 0 0 0 0 nil nil 0 0))
+           (ld (at c 0)) (st (at c 1)) (vc (at c 2)) (sp (at c 3))
+           (xr (at c 4)) (fa (at c 5)) (ldp (at c 6)) (stp (at c 7))
+           (ncp (if (and (fx>= ldp 1) (fx>= stp 1) (fx= xr 0) (fx= fa 0)) (fx+ cp 1) cp))
+           (nfp (if (and (fx>= ldp 1) (fx>= stp 1) (fx>= fa 2)) (fx+ fp 1) fp))
+           (nfl (if (and (or (fx>= vc 1) (fx>= sp 1)) (fx>= stp 1) (fx= ld 0)) (fx+ fl 1) fl))
+           (nxp (if (and (fx>= ldp 1) (fx>= stp 1) (fx>= xr 2)) (fx+ xp 1) xp)))
+      (scan-wasm-code bs b1 end (fx- rem 1) ncp nfp nfl nxp))))
+
+;; Find Wasm32 Code Section (`id == 10`) and assert all 5 exact-W256 kernels emitted paired `(off, off+16)` SIMD128.
+(def- verify-wasm-exact-w256-loop ((bs str) (i i64) (n i64)) -> (vec i64)
+  (if (fx>= i n) (vec 0 0 0 0)
+    (let* ((sid (byte bs i)) (su (uleb-step bs (fx+ i 1) n 0 0))
+           (slen (at su 0)) (s0 (at su 1)) (s1 (fx+ s0 slen)))
+      (if (fx= sid 10)
+        (let ((nf (uleb-step bs s0 s1 0 0)))
+          (scan-wasm-code bs (at nf 1) s1 (at nf 0) 0 0 0 0))
+        (verify-wasm-exact-w256-loop bs s1 n)))))
+
+;; Pack a list of byte integers into a raw binary string via `strbuf-push-byte!`.
+(def- pack-bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (pack-bytes-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Build a valid scalar-only Wasm32 body wrapping spoofed `0xFD` bytes inside `try (void) ... f64.const <8B>; drop ... end`
+;; to prove `scan-wasm-body` handles legacy `try` (`0x06`) + `f64.const` (`0x44`) boundaries without false SIMD matches.
+(def- wasm-legacy-try-spoof-body () -> str
+  (pack-bytes-loop (list 6 64 68 253 0 0 11 253 0 0 27 26 68 253 11 0 11 253 11 0 27 26 11 11) (strbuf-new 32)))
+
+(def- verify-wasm-exact-w256 ((wasm str)) -> i64 (!io !fs !try)
+  (let* ((sp (wasm-legacy-try-spoof-body))
+         (sc (scan-wasm-body sp 0 (len sp) 0 0 0 0 0 0 nil nil 0 0))
+         (_ (if (and (fx= (at sc 0) 0) (fx= (at sc 1) 0) (fx= (at sc 6) 0) (fx= (at sc 7) 0)) 0
+              (error "[FAIL] Gate 7 Wasm32 scanner misread legacy try + f64.const payload as SIMD")))
+         (bs (sh/read-file-or wasm ""))
+         (res (verify-wasm-exact-w256-loop bs 8 (len bs)))
+         (cp (at res 0)) (fp (at res 1)) (fl (at res 2)) (xp (at res 3)))
+    (if (and (fx>= cp 2) (fx>= fp 1) (fx>= fl 1) (fx>= xp 1))
+      (print (cat "[PASS] Gate 7 exact-W256 Wasm32 per-kernel paired (off,off+16) SIMD128 verified "
+                  "(copy=" (str cp) " f32q=" (str fp) " fill=" (str fl) " xor=" (str xp) ")"))
+      (error (cat "[FAIL] Gate 7 exact-W256 Wasm32 paired (off,off+16) SIMD128 missing "
+                  "(copy=" (str cp) "/2 f32q=" (str fp) "/1 fill=" (str fl) "/1 xor=" (str xp) "/1)")))
+    0))
+
+;; Run a Wasm32-WASI module under located `nb` (`node`) binary and return full trimmed stdout.
+(def- run-wasi ((nb str) (dir str) (wasm str)) -> str (!fs !exec !try)
+  (let ((wjs (cat dir "/wasi_g7.mjs")))
+    (sh/write-atomic wjs
+      "import fs from 'node:fs'; import { WASI } from 'node:wasi';\nconst wasi = new WASI({ version: 'preview1', args: ['p'] });\nconst mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\nconst inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\nwasi.start(inst);\n" 420)
+    (s/trim (must-exec (list nb wjs wasm) "run exact-W256 wasm"))))
+
+;; Exact-width `N == W256` straight-line 1-shot SLP + map Gate 7 check (`f64 n=4`, `i64 n=4`, `f32 n=8`, `u8 fill n=32`,
+;; `u8 map n=32` with constant start `0`): asserts zero `a64_w256_*` / `wasm_w256_*` bailouts, positive paired
+;; `(off, off+16)` 2x128-bit SIMD codegen per kernel on BOTH AArch64 (entry + `__pwf`) and Wasm32, AND exact full-stdout
+;; runtime parity on x86-64, AArch64 (`qemu-aarch64`, or explicit SKIP), and Wasm32 (`node`, or explicit SKIP).
+(def- run-exact-w256-gate7 ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat "(def slp-f64-4 ((d !f64-vec) (a f64-vec) (i i64)) -> !f64-vec\n"
+                   "  (if (fx< i 4) (slp-f64-4 (f64-vec-set d i (f64-vec-ref a i)) a (fx+ i 1)) d))\n"
+                   "(def slp-i64-4 ((d !i64-vec) (a i64-vec) (i i64)) -> !i64-vec\n"
+                   "  (if (fx>= i 4) d (slp-i64-4 (i64-vec-set d i (i64-vec-ref a i)) a (fx+ i 1))))\n"
+                   "(def slp-f32-8 ((d !f32-vec) (a f32-vec) (i i64)) -> !f32-vec\n"
+                   "  (if (fx< i 8) (slp-f32-8 (f32-vec-set d i (f32-vec-ref a i)) a (fx+ i 1)) d))\n"
+                   "(def slp-fill-u8-32 ((d !u8-vec) (v i64) (i i64)) -> !u8-vec\n"
+                   "  (if (fx<= 32 i) d (slp-fill-u8-32 (u8-vec-set d i v) v (fx+ i 1))))\n"
+                   "(def map-u8-32 ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64)) -> !u8-vec\n"
+                   "  (if (fx< i 32) (map-u8-32 (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1)) d))\n"
+                   "(let* ((fa (f64-vec-make 8 1.5)) (ia (i64-vec-make 8 7)) (f3 (f32-vec-make 16 2.5))\n"
+                   "       (ua (u8-vec-make 64 170)) (ub (u8-vec-make 64 85))\n"
+                   "       (r1 (slp-f64-4 (f64-vec-make 8 0.0) fa 0))\n"
+                   "       (r2 (slp-i64-4 (i64-vec-make 8 0) ia 0))\n"
+                   "       (r3 (slp-f32-8 (f32-vec-make 16 0.0) f3 0))\n"
+                   "       (r4 (slp-fill-u8-32 (u8-vec-make 64 0) 42 0))\n"
+                   "       (r5 (map-u8-32 (u8-vec-make 64 0) ua ub 0)))\n"
+                   "  (print (cat (str (f64-vec-ref r1 3)) \":\" (str (i64-vec-ref r2 3)) \":\"\n"
+                   "              (str (f32-vec-ref r3 7)) \":\" (str (u8-vec-ref r4 31)) \":\" (str (u8-vec-ref r5 31)))))\n"))
+         (sf (cat dir "/g7_w256.aln")) (bx (cat dir "/g7_w256.x64"))
+         (ba (cat dir "/g7_w256.a64")) (bo (cat dir "/g7_w256.a64.o")) (bw (cat dir "/g7_w256.wasm"))
+         (_ (sh/write-atomic sf src 420))
+         (_ (must-exec (list alien "-O2" "--verify-ir" "--file" sf "--bin" bx) "Gate 7 exact-W256 x64"))
+         (ona (must-exec (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--opt-notes" "--json"
+                               "--file" sf "--bin" ba) "Gate 7 exact-W256 a64"))
+         (_ (must-exec (list alien "-O2" "--target" "aarch64-linux" "--file" sf "--out-obj" bo) "Gate 7 exact-W256 a64 .o"))
+         (onw (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--opt-notes" "--json"
+                               "--file" sf "--out-obj" bw) "Gate 7 exact-W256 wasm"))
+         (ox (s/trim (must-exec (list bx) "run exact-W256 x64")))
+         (qb (sh/which "qemu-aarch64")))
+    (assert-has ona "\"a64_w256_" nil "Gate 7 exact-W256 SLP/map AArch64 has zero a64_w256_* bailouts")
+    (assert-has onw "\"wasm_w256_" nil "Gate 7 exact-W256 SLP/map Wasm32 has zero wasm_w256_* bailouts")
+    (verify-a64-exact-w256 bo)
+    (verify-wasm-exact-w256 bw)
+    (if (equal ox "1.5:7:2.5:42:255")
+      (print (cat "[PASS] Gate 7 exact-W256 x64 runtime output: " ox))
+      (error (cat "[FAIL] Gate 7 exact-W256 x64 output: " ox)))
+    (if (stringp qb)
+      (let ((oa (s/trim (must-exec (list qb ba) "run exact-W256 a64"))))
+        (if (equal ox oa)
+          (print (cat "[PASS] Gate 7 exact-W256 a64 runtime parity (x64==a64): " oa))
+          (error (cat "[FAIL] Gate 7 exact-W256 a64 parity: x64=" ox " a64=" oa))))
+      (print "[SKIP] Gate 7 exact-W256 a64 runtime parity (qemu-aarch64 not found)"))
+    (let ((nb (sh/which "node")))
+      (if (stringp nb)
+        (let ((ow (run-wasi nb dir bw)))
+          (if (equal ox ow)
+            (print (cat "[PASS] Gate 7 exact-W256 wasm32 runtime parity (x64==wasm32): " ow))
+            (error (cat "[FAIL] Gate 7 exact-W256 wasm32 parity: x64=" ox " wasm=" ow))))
+        (print "[SKIP] Gate 7 exact-W256 wasm32 runtime parity (node not found)")))
+    0))
+
+;; Constant-bound overlapping-lap regression corpus covering Path 1A maps (W128/W256/W512) and Path 1B SLP
+;; across small/negative constant limits (`n = -1, 1, 3, 5, 16, 20, 32`) with dynamic entry index `i`.
+(def- const-bound-corpus-src () -> str
+  (cat
+    "(def const-xor-u8-16 ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (fx< i 16) (const-xor-u8-16 (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1)) d))\n"
+    "(def const-xor-u8-32 ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (fx< i 32) (const-xor-u8-32 (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1)) d))\n"
+    "(def const-xor-u8-5 ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (fx< i 5) (const-xor-u8-5 (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1)) d))\n"
+    "(def const-add-f64-5 ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx< i 5) (const-add-f64-5 (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1)) d))\n"
+    "(def const-add-f64-3 ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx< i 3) (const-add-f64-3 (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1)) d))\n"
+    "(def const-add-f64-1 ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx< i 1) (const-add-f64-1 (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1)) d))\n"
+    "(def const-add-f64-neg ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx< i -1) (const-add-f64-neg (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1)) d))\n"
+    "(def const-slp-f64-5 ((d !f64-vec) (a f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx< i 5) (const-slp-f64-5 (f64-vec-set d i (f64-vec-ref a i)) a (fx+ i 1)) d))\n"
+    "(def const-slp-f64-1 ((d !f64-vec) (a f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx< i 1) (const-slp-f64-1 (f64-vec-set d i (f64-vec-ref a i)) a (fx+ i 1)) d))\n"
+    "(def const-slp-u8-20 ((d !u8-vec) (a u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (fx< i 20) (const-slp-u8-20 (u8-vec-set d i (u8-vec-ref a i)) a (fx+ i 1)) d))\n"
+    "(def const-slp-u8-5 ((d !u8-vec) (a u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (fx< i 5) (const-slp-u8-5 (u8-vec-set d i (u8-vec-ref a i)) a (fx+ i 1)) d))\n"
+    "(def const-slp-f64-neg ((d !f64-vec) (a f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx< i -1) (const-slp-f64-neg (f64-vec-set d i (f64-vec-ref a i)) a (fx+ i 1)) d))\n"
+    "(def const-add-f64-ge-5 ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx>= i 5) d (const-add-f64-ge-5 (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1))))\n"
+    "(def const-xor-u8-ge-32 ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (fx<= 32 i) d (const-xor-u8-ge-32 (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1))))\n"
+    "(def const-slp-u8-ge-20 ((d !u8-vec) (a u8-vec) (i i64)) -> !u8-vec\n"
+    "  (if (fx>= i 20) d (const-slp-u8-ge-20 (u8-vec-set d i (u8-vec-ref a i)) a (fx+ i 1))))\n"
+    "(def const-add-f64-ge-1 ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64)) -> !f64-vec\n"
+    "  (if (fx>= i 1) d (const-add-f64-ge-1 (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((k (fxand (len (sys-argv)) 1))\n"
+    "         (ua (u8-vec-make 32 170)) (ub (u8-vec-make 32 85))\n"
+    "         (fa (f64-vec-make 8 1.5)) (fb (f64-vec-make 8 2.5))\n"
+    "         (r1 (const-xor-u8-16 (u8-vec-make 32 0) ua ub k))\n"
+    "         (r2 (const-xor-u8-32 (u8-vec-make 32 0) ua ub k))\n"
+    "         (r3 (const-add-f64-5 (f64-vec-make 8 0.0) fa fb k))\n"
+    "         (r4 (const-add-f64-3 (f64-vec-make 8 0.0) fa fb k))\n"
+    "         (r5 (const-add-f64-neg (f64-vec-make 8 7.0) fa fb k))\n"
+    "         (r6 (const-slp-f64-5 (f64-vec-make 8 0.0) fa k))\n"
+    "         (r7 (const-slp-u8-20 (u8-vec-make 32 0) ua k))\n"
+    "         (r8 (const-slp-f64-neg (f64-vec-make 8 9.0) fa k))\n"
+    "         (r9 (const-add-f64-1 (f64-vec-make 8 3.0) fa fb k))\n"
+    "         (r10 (const-xor-u8-5 (u8-vec-make 32 0) ua ub k))\n"
+    "         (r11 (const-slp-u8-5 (u8-vec-make 32 0) ua k))\n"
+    "         (r12 (const-slp-f64-1 (f64-vec-make 8 4.0) fa k))\n"
+    "         (r13 (const-add-f64-ge-5 (f64-vec-make 8 0.0) fa fb k))\n"
+    "         (r14 (const-xor-u8-ge-32 (u8-vec-make 32 0) ua ub k))\n"
+    "         (r15 (const-slp-u8-ge-20 (u8-vec-make 32 0) ua k))\n"
+    "         (r16 (const-add-f64-ge-1 (f64-vec-make 8 3.0) fa fb k)))\n"
+    "    (print (cat (str (u8-vec-ref r1 15)) \":\" (str (u8-vec-ref r2 31)) \":\" (str (f64-vec-ref r3 4)) \":\"\n"
+    "                (str (f64-vec-ref r4 2)) \":\" (str (f64-vec-ref r5 0)) \":\" (str (f64-vec-ref r6 4)) \":\"\n"
+    "                (str (u8-vec-ref r7 19)) \":\" (str (f64-vec-ref r8 0)) \":\" (str (f64-vec-ref r9 0)) \":\"\n"
+    "                (str (u8-vec-ref r10 4)) \":\" (str (u8-vec-ref r11 4)) \":\" (str (f64-vec-ref r12 0)) \":\"\n"
+    "                (str (f64-vec-ref r13 4)) \":\" (str (u8-vec-ref r14 31)) \":\" (str (u8-vec-ref r15 19)) \":\"\n"
+    "                (str (f64-vec-ref r16 0))))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Verify constant-bound `< W` overlapping-lap tiers prune unreachable negative-offset tails cleanly across
+;; x86-64, AArch64, and Wasm32 under `--emit-air-l`, `--verify-ir`, and runtime `-O1 == -O2` parity.
+(def- run-const-bound-gate ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((src-f (cat dir "/const_ovl.aln"))
+         (air-f (cat dir "/const_ovl.airl"))
+         (b1 (cat dir "/const_ovl_o1"))
+         (b2 (cat dir "/const_ovl_o2"))
+         (ba (cat dir "/const_ovl_a64"))
+         (bw (cat dir "/const_ovl.wasm")))
+    (sh/write-atomic src-f (const-bound-corpus-src) 420)
+    (must-exec (list alien "-O2" "--emit-air-l" "--file" src-f "--out" air-f) "const-ovl emit-air-l")
+    (let ((ir (sh/read-file-or air-f "")))
+      (assert-has (fn-section ir "const-xor-u8-16__pwf") "_vtb" t "const u8-16 keeps 128-bit overlap tail")
+      (assert-has (fn-section ir "const-xor-u8-16__pwf") "lv-avx2" nil "const u8-16 prunes unreachable 256-bit arm")
+      (assert-has (fn-section ir "const-xor-u8-16__pwf") "lv-avx512" nil "const u8-16 prunes unreachable 512-bit arm")
+      (assert-has (fn-section ir "const-xor-u8-32__pwf") "lv-avx2" t "const u8-32 keeps 256-bit arm")
+      (assert-has (fn-section ir "const-xor-u8-32__pwf") "lv-avx512" nil "const u8-32 prunes unreachable 512-bit arm")
+      (assert-has (fn-section ir "const-xor-u8-5__pwf") "_vtb" nil "const u8-5 prunes 128-bit overlap tail")
+      (assert-has (fn-section ir "const-add-f64-5__pwf") "lv-avx2" t "const f64-5 keeps 256-bit arm")
+      (assert-has (fn-section ir "const-add-f64-5__pwf") "lv-avx512" nil "const f64-5 prunes unreachable 512-bit arm")
+      (assert-has (fn-section ir "const-add-f64-3__pwf") "_vtb" t "const f64-3 keeps 128-bit overlap tail")
+      (assert-has (fn-section ir "const-add-f64-3__pwf") "lv-avx2" nil "const f64-3 prunes unreachable 256-bit arm")
+      (assert-has (fn-section ir "const-add-f64-1__pwf") "_vtb" nil "const f64-1 prunes 128-bit overlap tail")
+      (assert-has (fn-section ir "const-add-f64-neg__pwf") "_vtb" nil "const f64-neg prunes all overlap tails")
+      (assert-has (fn-section ir "const-slp-f64-5__pwf") "lv-avx2" t "const SLP f64-5 keeps 256-bit arm")
+      (assert-has (fn-section ir "const-slp-f64-5__pwf") "lv-avx512" nil "const SLP f64-5 prunes 512-bit arm")
+      (assert-has (fn-section ir "const-slp-f64-5__pwf") "(i -13)" nil "const SLP f64-5 emits zero negative vector offsets")
+      (assert-has (fn-section ir "const-slp-f64-1__pwf") "_vtb" nil "const SLP f64-1 prunes 128-bit overlap tail")
+      (assert-has (fn-section ir "const-slp-u8-20__pwf") "_vtb" t "const SLP u8-20 keeps 128-bit overlap tail")
+      (assert-has (fn-section ir "const-slp-u8-20__pwf") "lv-avx2" nil "const SLP u8-20 prunes 256-bit arm")
+      (assert-has (fn-section ir "const-slp-u8-20__pwf") "(i -33)" nil "const SLP u8-20 emits zero negative 512-bit offsets")
+      (assert-has (fn-section ir "const-slp-u8-20__pwf") "(i -1)" nil "const SLP u8-20 emits zero negative 256-bit offsets")
+      (assert-has (fn-section ir "const-slp-u8-5__pwf") "_vtb" nil "const SLP u8-5 prunes 128-bit overlap tail")
+      (assert-has (fn-section ir "const-slp-f64-neg__pwf") "_vtb" nil "const SLP f64-neg prunes all overlap tails")
+      (assert-has (fn-section ir "const-add-f64-ge-5__pwf") "lv-avx2" t "const (fx>=) f64-5 keeps 256-bit arm")
+      (assert-has (fn-section ir "const-add-f64-ge-5__pwf") "lv-avx512" nil "const (fx>=) f64-5 prunes 512-bit arm")
+      (assert-has (fn-section ir "const-xor-u8-ge-32__pwf") "lv-avx2" t "const (fx<=) u8-32 keeps 256-bit arm")
+      (assert-has (fn-section ir "const-xor-u8-ge-32__pwf") "lv-avx512" nil "const (fx<=) u8-32 prunes 512-bit arm")
+      (assert-has (fn-section ir "const-slp-u8-ge-20__pwf") "_vtb" t "const (fx>=) SLP u8-20 keeps 128-bit overlap tail")
+      (assert-has (fn-section ir "const-slp-u8-ge-20__pwf") "lv-avx2" nil "const (fx>=) SLP u8-20 prunes 256-bit arm")
+      (assert-has (fn-section ir "const-add-f64-ge-1__pwf") "_vtb" nil "const (fx>=) f64-1 prunes 128-bit overlap tail"))
+    (must-exec (list alien "-O1" "--verify-ir" "--file" src-f "--bin" b1) "const-ovl x64 -O1")
+    (must-exec (list alien "-O2" "--verify-ir" "--file" src-f "--bin" b2) "const-ovl x64 -O2 --verify-ir")
+    (let* ((ona (must-exec (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--opt-notes" "--json"
+                                 "--file" src-f "--bin" ba) "const-ovl a64 --verify-ir"))
+           (onw (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--opt-notes" "--json"
+                                 "--file" src-f "--out-obj" bw) "const-ovl wasm32 --verify-ir")))
+      (assert-has ona "\"a64_w256_" nil "const-ovl AArch64 has zero a64_w256_* bailouts")
+      (assert-has onw "\"wasm_w256_" nil "const-ovl Wasm32 has zero wasm_w256_* bailouts"))
+    (let* ((o1 (s/trim (must-exec (list b1) "run const-ovl -O1")))
+           (o2 (s/trim (must-exec (list b2) "run const-ovl -O2")))
+           (o2a (s/trim (must-exec (list "/usr/bin/env" "ALIEN_NO_AVX512=1" b2) "run const-ovl AVX2")))
+           (o2s (s/trim (must-exec (list "/usr/bin/env" "ALIEN_NO_AVX512=1" "ALIEN_NO_AVX2=1" b2) "run const-ovl SSE2"))))
+      (if (and (equal o1 o2) (equal o1 o2a) (equal o1 o2s))
+        (print (cat "[PASS] const-bound overlap parity (x64 O1==O2==AVX2==SSE2, a64 & wasm32 --verify-ir): " o2))
+        (error (cat "[FAIL] const-bound overlap parity: O1=" o1 " O2=" o2 " AVX2=" o2a " SSE2=" o2s))))
+    0))
+
+;; Inner body of Gate 3-7 runner (wrapped by `xa-cli-main` to guarantee scratch cleanup on failure).
+(def- run-gates ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((src-f (cat dir "/corpus.aln"))
+         (air-f (cat dir "/corpus.airl"))
+         (o1-bin (cat dir "/corpus_o1"))
+         (o2-bin (cat dir "/corpus_o2"))
+         (a64-bin (cat dir "/corpus_a64"))
+         (acr-bin (cat dir "/corpus_acr"))
+         (wasm-o1 (cat dir "/corpus_o1.wasm"))
+         (wasm-f (cat dir "/corpus.wasm"))
+         (wasm-ns (cat dir "/corpus_nosimd.wasm")))
+    (sh/write-atomic src-f (corpus-src) 420)
+    ;; Gate 7 AIR-L positive & negative transformation assertions
+    (must-exec (list alien "-O2" "--emit-air-l" "--file" src-f "--out" air-f) "emit-air-l")
+    (let ((ir (sh/read-file-or air-f "")))
+      (assert-has (fn-section ir "vec-add-f64-go__pwf") "_vtb" t "P1 map f64 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-xor-u8-go__pwf") "_vtb" t "P1 map u8 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-copy-f64-go__pwf") "_vtb" t "P1 SLP copy f64 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-fill-u8-go__pwf") "_vtb" t "P1 SLP fill u8 emits overlapping-lap tail")
+      (assert-has (fn-section ir "vec-self-f64-go__pwf") "_vtb" nil "P1 negative: self RMW map excluded from overlap")
+      (assert-has (fn-section ir "vec-fma-f64-go__pwf") "_vtb" nil "P1 negative: v.fma map excluded from overlap")
+      (assert-has (fn-section ir "vec-shift-f64-go__pwf") "_vtb" nil "P1 negative: shifted SLP excluded from overlap")
+      (assert-has (fn-section ir "vec-ovf-i32-go__pwf") "_vtb" nil "P1 negative: i32 ovf map excluded from overlap")
+      (assert-has (fn-section ir "vec-mul-i64-go__pwf") "_vtb" nil "P1 negative: i64 v.mul excluded from overlap")
+      (assert-has (fn-section ir "ro-coeff-go__pwf") "lv-cp-fh" t "P2 Mode RO hoists coeff[0], coeff[1]")
+      (assert-has (fn-section ir "ro-coeff-go__pwf") "(v.mul " t "P2 Mode RO unlocks downstream SIMD")
+      (assert-has (fn-section ir "ro-coeff-go__pwf") "_vtb" t "P2 Mode RO unlocks Pillar 1 overlapping-lap tail")
+      (assert-has (fn-section ir "cell-accum-go") "lv-wfh" t "P2 Mode RMW stamps lv-wfh on revocable entry fn")
+      (assert-has (fn-section ir "cell-accum-go") "lv-wdisp" t "P2 Mode RMW stamps lv-wdisp on revocable entry fn")
+      (assert-has (fn-section ir "cell-accum-go__pwf") "lv-cp-fh" t "P2 Mode RMW promotes cell in __pwf twin")
+      (assert-has (fn-section ir "cell-accum-go__pwf") "_cpw" t "P2 Mode RMW emits exit write-back")
+      (assert-has (fn-section ir "cell-accum-go__pwf") "rt_w1d_vec_writable" nil "P2 Mode RMW __pwf elides redundant writability probe")
+      (assert-has (fn-section ir "vec-add-f64-ge-go__pwf") "_vtb" t "P1 map f64 base-case-first (fx>=) emits overlap tail")
+      (assert-has (fn-section ir "vec-xor-u8-le-go__pwf") "_vtb" t "P1 map u8 reversed (fx<= n i) emits overlap tail")
+      (assert-has (fn-section ir "vec-copy-f64-ge-go__pwf") "_vtb" t "P1 SLP copy f64 base-case-first (fx>=) emits overlap tail")
+      (assert-has (fn-section ir "vec-fill-u8-le-go__pwf") "_vtb" t "P1 SLP fill u8 reversed (fx<= n i) emits overlap tail")
+      (assert-has (fn-section ir "ro-coeff-ge-go__pwf") "lv-cp-fh" t "P2 Mode RO base-case-first (fx>=) promotes cells")
+      (assert-has (fn-section ir "ro-coeff-ge-go__pwf") "_vtb" t "P2 Mode RO base-case-first (fx>=) unlocks SIMD + overlap tail")
+      (assert-has (fn-section ir "ro-coeff-le-go__pwf") "_vtb" t "P2 Mode RO reversed (fx<= n i) unlocks SIMD + overlap tail")
+      (assert-has (fn-section ir "cell-accum-ge-go") "lv-wfh" t "P2 Mode RMW base-case-first (fx>=) stamps lv-wfh")
+      (assert-has (fn-section ir "cell-accum-ge-go__pwf") "_cpw" t "P2 Mode RMW base-case-first (fx>=) emits exit write-back")
+      (assert-has (fn-section ir "cell-accum-ge-go__pwf") "rt_w1d_vec_writable" nil "P2 Mode RMW (fx>=) __pwf elides writability probe")
+      (assert-has (fn-section ir "__air_lam_cell-cond-ge-go_f64__pwf") "_cpd" t "P2 Mode RMW (fx>=) conditional store emits dirty guard")
+      (assert-has (fn-section ir "__air_lam_cell-cond-go_f64__pwf") "_cpd" t "P2 Mode RMW conditional store emits dirty guard")
+      (assert-has (fn-section ir "cell-early-go__pwf") "_cpd" t "P2 Mode RMW early-exit emits dirty-guarded write-back")
+      (assert-has (fn-section ir "cell-accum2-go__pwf") "lv-cp-fh" t "P2 Mode RMW promotes 2 same-base cells")
+      (assert-has (fn-section ir "colon-alias-go__pwf") "cp_dj_lv4" t "P2 injective alias-pair keys emit all 5 cp_dj guards on colon names")
+      (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") " f64)" t "P2 early f64 unboxing retained without cell-prom/SIMD")
+      (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") "lv-cp-fh" nil "P2 unbox-only negative: cell-prom did not fire")
+      (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") "(v." nil "P2 unbox-only negative: SIMD did not fire"))
+    (run-multitarget-gate7 alien dir)
+    (run-exact-w256-gate7 alien dir)
+    (run-const-bound-gate alien dir)
+    ;; Gate 3 & Gate 4: --verify-ir + alien-ir-verify 100%
+    (must-exec (list alien "-O1" "--verify-ir" "--file" src-f "--bin" o1-bin) "x64 -O1 --verify-ir")
+    (must-exec (list alien "-O2" "--verify-ir" "--file" src-f "--bin" o2-bin) "x64 -O2 --verify-ir")
+    (must-exec (list irv "--file" src-f) "Gate 4 alien-ir-verify")
+    (print "[PASS] Gate 3 & 4: --verify-ir and alien-ir-verify 100%")
+    ;; Gate 5: x86-64 -O1 == -O2 == GC64K == --acr == AArch64 (qemu-aarch64) == Wasm32 (SIMD128 & --wasm-no-simd)
+    (let* ((out-o1 (s/trim (must-exec (list o1-bin) "run x64 -O1")))
+           (out-o2 (s/trim (must-exec (list o2-bin) "run x64 -O2")))
+           (_ (if (equal out-o1 out-o2) (print (cat "[PASS] x86-64 -O1 == -O2 hash=" out-o2))
+                (error (cat "[FAIL] x86-64 parity: O1=" out-o1 " O2=" out-o2))))
+           (gc-bin (cat dir "/corpus_gc64k"))
+           (_ (must-exec (list alien "-O2" "--gc-size" "65536" "--verify-ir" "--file" src-f "--bin" gc-bin) "build GC64K"))
+           (out-gc (s/trim (must-exec (list gc-bin) "run GC64K")))
+           (_ (if (equal out-o1 out-gc) (print "[PASS] x86-64 -O2 --gc-size 65536 == -O1")
+                (error (cat "[FAIL] GC64K parity: O1=" out-o1 " GC=" out-gc))))
+           (_ (must-exec (list alien "-O2" "--acr" "--no-actor-fastpath" "--file" src-f "--bin" acr-bin) "build --acr"))
+           (out-acr (s/trim (must-exec (list acr-bin) "run --acr")))
+           (_ (if (equal out-o1 out-acr) (print "[PASS] x86-64 --acr --no-actor-fastpath -O2 == -O1")
+                (error (cat "[FAIL] ACR parity: O1=" out-o1 " ACR=" out-acr))))
+           (_ (must-exec (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src-f "--bin" a64-bin) "build aarch64 -O2"))
+           (qemu-bin (sh/which "qemu-aarch64"))
+           (_ (if (stringp qemu-bin)
+                (let ((out-a64 (s/trim (must-exec (list qemu-bin a64-bin) "run qemu-aarch64 -O2"))))
+                  (if (equal out-o1 out-a64) (print "[PASS] AArch64 (qemu-aarch64) -O2 == x86-64 -O1")
+                    (error (cat "[FAIL] AArch64 parity: x64=" out-o1 " a64=" out-a64))))
+                (print "[SKIP] qemu-aarch64 not installed (AArch64 --verify-ir compile verified)")))
+           (_ (must-exec (list alien "-O1" "--target" "wasm32-wasi" "--verify-ir" "--file" src-f "--out-obj" wasm-o1) "build wasm32 -O1"))
+           (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" src-f "--out-obj" wasm-f) "build wasm32 SIMD128"))
+           (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--wasm-no-simd" "--verify-ir" "--file" src-f "--out-obj" wasm-ns) "build wasm32 --wasm-no-simd"))
+           (node-bin (sh/which "node")))
+      (if (stringp node-bin)
+        (let* ((wasi-js (cat dir "/run_wasi.mjs"))
+               (_ (sh/write-atomic wasi-js
+                    "import fs from 'node:fs'; import { WASI } from 'node:wasi';\nconst wasi = new WASI({ version: 'preview1', args: ['p'] });\nconst mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\nconst inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\nwasi.start(inst);\n" 420))
+               (out-w0 (car (s/split-lines (s/trim (must-exec (list node-bin wasi-js wasm-o1) "run node wasm32 -O1")))))
+               (out-w1 (car (s/split-lines (s/trim (must-exec (list node-bin wasi-js wasm-f) "run node wasm32 SIMD128")))))
+               (out-w2 (car (s/split-lines (s/trim (must-exec (list node-bin wasi-js wasm-ns) "run node wasm32 --wasm-no-simd")))))
+               (det-x64 (car (s/split-str out-o1 ":")))
+               (det-w1 (car (s/split-str out-w1 ":"))))
+          (if (and (equal det-x64 det-w1) (equal out-w0 out-w1) (equal out-w0 out-w2))
+            (print (cat "[PASS] wasm32-wasi (Node -O1 == -O2 SIMD128 == --wasm-no-simd, det=" det-w1 " == x64)"))
+            (error (cat "[FAIL] wasm32 parity: x64=" out-o1 " w-o1=" out-w0 " simd=" out-w1 " nosimd=" out-w2))))
+        (print "[SKIP] node not installed (wasm32 --verify-ir compile verified)")))
+    ;; Gate 6a positive ACR revocation unit test
+    (run-acr-revoke-unit air-f)
+    ;; Gate 6b starter_api.aln --acr build check
+    (let ((sapi (cat dir "/starter_api_acr")))
+      (must-exec (list alien "-O2" "--acr" "--lib-dir" "lib" "--file" "examples/web/starter_api.aln" "--bin" sapi) "Gate 6b starter_api.aln --acr")
+      (print "[PASS] Gate 6b: examples/web/starter_api.aln --acr"))
+    0))
+
+;; Main Gate 3-7 verification runner (always cleans up temporary scratch directory).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (dir (s/trim (must-exec (list "mktemp" "-d" "/tmp/h4-gate-XXXXXX") "mktemp")))
+         (res (xa-try (lambda () (run-gates alien irv dir)))))
+    (sh/rm-rf dir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn (print "h4_vec_tails_alias_test: PASS") 0)
+      (error (str (if (vecp res) (at res 1) res))))))

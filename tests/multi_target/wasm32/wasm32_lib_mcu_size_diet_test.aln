@@ -1,0 +1,896 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32/wasm32_lib_mcu_size_diet_test.aln -- End-to-end Wasm32 --lib, embedded 1-page MCU,
+;;; and T0 size-diet soundness & regression suite.
+;;;
+;;; Verifies across Node/V8 and Bun/JSC (when available):
+;;;   1. Pure leaf --lib (--wasm-embedded --wasm-max-pages 1): 0 imports, 0 Table/Elem/Tag/name sections,
+;;;      <= 9 globals, 1 Data segment, <= 1100 B raw / <= 700 B gz9, 61-bit boundaries & overflow recovery.
+;;;   2. Mixed --lib with linear-memory loads/stores, c-ptr/u32/i32/i64 params, with-arena, f32-vec-set,
+;;;      and pure-leaf export: 0 Table section, 0 BigInt runtime, 0 rt_str_append2 bloat, unboxed f32-vec-set
+;;;      fast/COW/negative/OOB parity, interleaved pure-leaf overflow trap + non-leaf error clear, and u32/i32 edge parity.
+;;;   3. --lib with indirect calls/closures, substring/bytes-byte/string-ref, and rt_err_arity_clo:
+;;;      Table & Elem sections retained, 6 KiB rt_d_byte_strs replaced by lazy BSS rt_wasm_byte_tab (0..255 eq identity),
+;;;      and streaming singular + plural arity-mismatch error formatting (including trailing newline) + recovery.
+;;;   4. --lib with GC allocations under both -O1 --wasm-embedded (compact scan_obj_2gen) and
+;;;      -O2 --wasm-embedded (inlined Cheney BFS + Jonkers mark-compact fallback) + gc_stress + pruned rt_type_name
+;;;      error checks (including trailing newline in alien_last_error).
+;;;   5. WASI CLI executable (-O1 and -O2 --wasm-compact): 0 Table section when closure-free, live WASI stdout + exit code.
+;;;   6. Embedded 1-page MCU reference modules (dsp_signal, interlock_fsm, crc8_frame, power_budget): tightened size
+;;;      ceilings, 0 Table section, <= 9 globals, 1 Data segment, and live checksum parity on all 4 kernel modules.
+;;;   7. tests/ml_mobile/w7_compiler_gaps.aln (gap-verify-all() == 0) + tests/ml_mobile/w7_lib_entry.aln (--lib size & 0 Table).
+;;;   8. Regression & soundness pins:
+;;;      - Mixed heap + leaf --lib under tight --wasm-max-pages 2 --gc-size 16384 OOM init: leaf export must trap and
+;;;        preserve alien_last_error().
+;;;      - Symbol-free rt_type_name(t) and rt_err_i64_msg(t) in WASI, --lib EH, and --lib --wasm-compact --wasm-no-eh
+;;;        all report "got symbol".
+;;;      - Unboxed f32-vec-set slow path (rt_wasm_fbip_f32_vec_set_slow) with non-fixnum index (1.5, "a") raises
+;;;        "Index out of bounds\n" under both Wasm EH and --wasm-no-eh with xa-try.
+;;;      - Leading non-trapping int-guard diamond `(if (or (fixnump b) (eq b t)) (need-i64 q) 0)` keeps BigInt support
+;;;        so f(false, 2^61) == 0.
+;;;      - Zero-frame export elision keeps frame rooting for i64/u64 BigInt params across allocating callees under gc_stress.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (chk-err-indented))
+
+;; Pure leaf --lib fixture (single scalar export exercising 61-bit boundary arithmetic and overflow traps).
+(def- pure-leaf-src () -> str
+  (cat "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
+       "(def leaf-dot-step ((w i64) (a i64) (acc i64)) -> i64\n"
+       "  (fx+ acc (fx* (s8 (fxand w 255)) (s8 (fxand a 255)))))\n"
+       "(export-c \"leaf_dot_step\" leaf-dot-step ((w i64) (a i64) (acc i64)) -> i64)\n"))
+
+;; Mixed --lib fixture with c-ptr memory loads/stores, u32/i32/i64 params, with-arena, f32-vec-set, and pure leaf export.
+(def- mixed-mem-src () -> str
+  (cat "(def- sum-u8-loop ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi\n"
+       "  (if (fx>= i n) acc (sum-u8-loop p (fx+ i 1) n (fx+ acc (ffi-read-u8 p i)))))\n"
+       "(def mem-sum-and-scale ((p int) (n i64) (u i64) (s i64) (out int)) -> i64 !ffi\n"
+       "  (if (or (fx< n 0) (ffi-ptr-null? p) (ffi-ptr-null? out)) -1\n"
+       "    (with-arena\n"
+       "      (let* ((tot (sum-u8-loop p 0 n 0))\n"
+       "             ((fv !f32-vec) (f32-vec-make 4 0.0))\n"
+       "             ((fv1 !f32-vec) (f32-vec-set fv 0 (f64 tot)))\n"
+       "             ((fv2 !f32-vec) (f32-vec-set fv1 -1 (f64+ (f64 u) (f64 s))))\n"
+       "             (shared fv2)\n"
+       "             (cow (f32-vec-set shared 1 42.5)))\n"
+       "        (ffi-write-f32 out 0 (f32-vec-ref cow 0))\n"
+       "        (ffi-write-f32 out 4 (f32-vec-ref cow 1))\n"
+       "        (ffi-write-f32 out 8 (f32-vec-ref cow 3))\n"
+       "        (fx+ tot (fx+ u s))))))\n"
+       "(def leaf-inc ((x i64)) -> i64 (fx+ x 1))\n"
+       "(def bad-f32-oob () -> f64\n"
+       "  (let ((v (f32-vec-make 2 1.0))) (f32-vec-ref (f32-vec-set v 9 2.0) 0)))\n"
+       "(export-c \"mem_sum_and_scale\" mem-sum-and-scale ((p c-ptr) (n i64) (u u32) (s i32) (out c-ptr)) -> i64)\n"
+       "(export-c \"leaf_inc\" leaf-inc ((x i64)) -> i64)\n"
+       "(export-c \"bad_f32_oob\" bad-f32-oob () -> f64)\n"))
+
+;; Closure + indirect-call + lazy byte-string table + streaming rt_err_arity_clo (singular & plural) fixture.
+(def- clo-bytes-src () -> str
+  (cat "(def- make-adder ((k i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (fx+ x k)))\n"
+       "(def- one-arg ((a i64)) -> i64 (fx+ a 1))\n"
+       "(def- two-arg ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def- check-byte-eq ((b i64)) -> i64\n"
+       "  (if (fx>= b 256) 1\n"
+       "    (let ((s1 (bytes-byte b)) (s2 (bytes-byte b)))\n"
+       "      (if (and (eq s1 s2) (fx= (len s1) 1) (fx= (byte s1 0) b)) (check-byte-eq (fx+ b 1)) 0))))\n"
+       "(def clo-run ((x i64)) -> i64\n"
+       "  (let* ((f1 (make-adder 10)) (f2 (make-adder 25))\n"
+       "         (sub1 (substring \"abcdef\" 2 3))\n"
+       "         (ref1 (string-ref \"abcdef\" 2))\n"
+       "         (ok-b (check-byte-eq 0)))\n"
+       "    (if (and (fx= ok-b 1) (eq sub1 ref1) (equal (substring \"abcdef\" 1 4) \"bcd\"))\n"
+       "      (fx+ (funcall f1 x) (funcall f2 x)) -1)))\n"
+       "(def- dyn-id ((v any)) -> any v)\n"
+       "(def clo-bad-arity () -> i64\n"
+       "  (funcall (dyn-id two-arg) 7))\n"
+       "(def clo-bad-arity-1 () -> i64\n"
+       "  (funcall (dyn-id one-arg) 7 8))\n"
+       "(export-c \"clo_run\" clo-run ((x i64)) -> i64)\n"
+       "(export-c \"clo_bad_arity\" clo-bad-arity () -> i64)\n"
+       "(export-c \"clo_bad_arity_1\" clo-bad-arity-1 () -> i64)\n"))
+
+;; GC-allocation + pruned rt_type_name + streaming rt_err_expects fixture (compiled at -O1 and -O2 --wasm-embedded).
+(def- gc-alloc-src () -> str
+  (cat "(def- mk-list ((n i64) (acc any)) -> any\n"
+       "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons (u8-vec-make 16 (fxand n 255)) acc))))\n"
+       "(def- sum-list ((xs any) (acc i64)) -> i64\n"
+       "  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (u8-vec-ref (car xs) 0)))))\n"
+       "(def gc-churn ((n i64) (rounds i64)) -> i64\n"
+       "  (if (fx<= rounds 0) 0 (fx+ (sum-list (mk-list n nil) 0) (gc-churn n (fx- rounds 1)))))\n"
+       "(def- dyn-id ((v any)) -> any v)\n"
+       "(def bad-u8v-type () -> i64\n"
+       "  (u8-vec-len (dyn-id (cons 1 2))))\n"
+       "(export-c \"gc_churn\" gc-churn ((n i64) (rounds i64)) -> i64)\n"
+       "(export-c \"bad_u8v_type\" bad-u8v-type () -> i64)\n"))
+
+;; WASI CLI executable fixture (closure-free, exercises stdout + substring + bytes-byte + non-zero exit code).
+(def- wasi-cli-src () -> str
+  (cat "(def xa-cli-main () -> i64 !io\n"
+       "  (let ((s (cat (substring \"hello-wasi\" 0 5) (bytes-byte 33))))\n"
+       "    (print s) 17))\n"))
+
+;; Wrapper exporting gap-verify-all from tests/ml_mobile/w7_compiler_gaps.aln for Wasm32 --lib execution.
+(def- w7-gaps-lib-src () -> str
+  (cat "(import w7_compiler_gaps :as w7g)\n"
+       "(def run-gaps () -> i64 (w7g/gap-verify-all))\n"
+       "(export-c \"run_gaps\" run-gaps () -> i64)\n"))
+
+;; Mixed heap + pure-leaf --lib fixture for failed heap-init OOM recovery check.
+(def- mixed-oom-src () -> str
+  (cat "(u8-vec-make 131072 1)\n"
+       "(def alloc-one ((n i64)) -> i64 (u8-vec-len (u8-vec-make n 1)))\n"
+       "(def leaf ((x i64)) -> i64 (fx+ x 1))\n"
+       "(export-c \"alloc_one\" alloc-one ((n i64)) -> i64)\n"
+       "(export-c \"leaf\" leaf ((x i64)) -> i64)\n"))
+
+;; Symbol-free --lib fixture checking rt_type_name(t), rt_type_name((fx< 1 2)), and rt_err_i64_msg(t).
+(def- symfree-lib-src () -> str
+  (cat "(def- dyn-id ((v any)) -> any v)\n"
+       "(def- need-i64 ((x i64)) -> i64 (fx+ x 1))\n"
+       "(def bad-t () -> i64 (u8-vec-len (dyn-id t)))\n"
+       "(def bad-cmp () -> i64 (u8-vec-len (dyn-id (fx< 1 2))))\n"
+       "(def bad-i64-t () -> i64 (need-i64 (dyn-id t)))\n"
+       "(export-c \"bad_t\" bad-t () -> i64)\n"
+       "(export-c \"bad_cmp\" bad-cmp () -> i64)\n"
+       "(export-c \"bad_i64_t\" bad-i64-t () -> i64)\n"))
+
+;; Symbol-free WASI CLI fixture checking rt_type_name((fx< 1 2)) on stderr.
+(def- symfree-wasi-src () -> str
+  (cat "(def- dyn-id ((v any)) -> any v)\n"
+       "(def xa-cli-main () -> i64 (u8-vec-len (dyn-id (fx< 1 2))))\n"))
+
+;; Unboxed f32-vec-set slow-path fixture exercising rt_wasm_fbip_f32_vec_set_slow on non-fixnum indices (1.5 / "a") under xa-try.
+(def- f32-slow-src () -> str
+  (cat "(def- dyn-id ((v any)) -> any v)\n"
+       "(def- check-msg ((r any) (want str)) -> i64\n"
+       "  (if (and (vecp r) (eq (at r 0) 'err) (equal (at r 1) want)) 1 0))\n"
+       "(def check-f32-slow () -> i64 !try\n"
+       "  (let* ((r1 (xa-try (lambda () (let (((v !f32-vec) (f32-vec-make 2 1.0))) (f32-vec-set v (dyn-id 1.5) 2.0)))))\n"
+       "         (r2 (xa-try (lambda () (let (((v !f32-vec) (f32-vec-make 2 1.0))) (f32-vec-set v (dyn-id \"a\") 2.0))))))\n"
+       "    (fx+ (check-msg r1 \"Index out of bounds\\n\")\n"
+       "         (fx* 2 (check-msg r2 \"Index out of bounds\\n\")))))\n"
+       "(export-c \"check_f32_slow\" check-f32-slow () -> i64)\n"))
+
+;; Witness 1: non-trapping leading diamond `(if (or (fixnump b) (eq b t)) (need-i64 q) 0)` must retain BigInt support.
+(def- diamond-witness-src () -> str
+  (cat "(def- need-i64 ((q i64)) -> i64 (fx+ q 1))\n"
+       "(def diamond-guard ((b any) (q any)) -> i64\n"
+       "  (if (or (fixnump b) (eq b t)) (need-i64 q) 0))\n"
+       "(export-c \"diamond_guard\" diamond-guard ((b bool) (q i64)) -> i64)\n"))
+
+;; Witness 2: i64/u64 BigInt params must remain rooted in a shadow-stack frame across allocating marshaling & callees.
+(def- big-root-witness-src () -> str
+  (cat "(def- churn ((n i64) (acc any)) -> any\n"
+       "  (if (fx<= n 0) acc (churn (fx- n 1) (cons (u8-vec-make 64 (fxand n 255)) acc))))\n"
+       "(def big-root-sweep ((a any) (b any) (n i64)) -> i64\n"
+       "  (let ((xs (churn n nil)))\n"
+       "    (cond\n"
+       "      ((not (pairp xs)) -1)\n"
+       "      ((= (- b a) 12345) (fx+ (u8-vec-ref (car xs) 0) 12345))\n"
+       "      ((= (+ a b) 7) (fx+ (u8-vec-ref (car xs) 0) 7))\n"
+       "      (t -1))))\n"
+       "(export-c \"big_root_sweep\" big-root-sweep ((a i64) (b u64) (n i32)) -> i64)\n"))
+
+;; Fixture for retguard tailcall + sibling stack-overflow recovery regression at -O1 and -O2.
+(def- retguard-recovery-src () -> str
+  (cat "(def helper (x) (let* ((a (if (fx= 1 1) x nil))) a))\n"
+       "(def top () -> i64 (helper 42))\n"
+       "(def boom ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (boom (fx- n 1)))))\n"
+       "(export-c \"top\" top () -> i64)\n"
+       "(export-c \"boom\" boom ((n i64)) -> i64)\n"))
+
+;; Fixture for `exp-has-64 = nil` pure-MCU module (`i32` + 0-param exports).
+(def- mcu-i32-src () -> str
+  (cat "(def add32 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def const42 () -> i64 42)\n"
+       "(export-c \"add32\" add32 ((a i32) (b i32)) -> i64)\n"
+       "(export-c \"const42\" const42 () -> i64)\n"))
+
+;; Fixture for Wasm32 shift-fusion peephole edge cases (`k1+k2 < 64` vs `k1+k2 >= 64`).
+(def- shift-edge-src () -> str
+  (cat "(def shr-3-5 ((x i64)) -> i64 (fxshr (fxshr x 3) 5))\n"
+       "(def shr-40-23 ((x i64)) -> i64 (fxshr (fxshr x 40) 23))\n"
+       "(def shr-40-24 ((x i64)) -> i64 (fxshr (fxshr x 40) 24))\n"
+       "(export-c \"shr_3_5\" shr-3-5 ((x i64)) -> i64)\n"
+       "(export-c \"shr_40_23\" shr-40-23 ((x i64)) -> i64)\n"
+       "(export-c \"shr_40_24\" shr-40-24 ((x i64)) -> i64)\n"))
+
+;; Fixture for leaf-clone / `'direct` symbol-collision regressions (`xa__wlu_*` & `xa__wlt_*` user fns).
+(def- leaf-clone-col-src () -> str
+  (cat "(def h-loop ((i i64) (acc i64)) -> i64\n"
+       "  (if (fx<= i 0) acc\n"
+       "    (let* ((a (fx+ acc i)) (b (fxxor a (fxshr i 1))) (c (fx+ b (fxand i 7)))\n"
+       "           (d (fx+ c (fx* i 3))) (e (fxxor d (fxshr a 2))) (f (fx+ e (fxand d 15)))\n"
+       "           (g (fx+ f (fx* i 5))) (h (fxxor g (fxshr b 3))) (j (fx+ h (fx* a 7)))\n"
+       "           (k (fxxor j (fxshr c 2))) (l (fx+ k (fxand j 31))) (m (fx+ l (fx* d 11)))\n"
+       "           (n (fxxor m (fxshr e 1))) (o (fx+ n (fxand m 63))) (p (fx+ o (fx* f 13))))\n"
+       "      (h-loop (fx- i 1) p))))\n"
+       "(def xa__wlt_foo () -> i64 (h-loop 10 0))\n"
+       "(def xa__wlt_bar ((x i64)) -> i64 (if (fx<= x 0) 100 (fx+ 1 (xa__wlt_bar (fx- x 1)))))\n"
+       "(def xa__wlt_baz ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ 1 (xa__wlt_baz (fx- x 1) y))))\n"
+       "(def xa__wlu_qux ((x i64)) -> i64 (if (fx<= x 0) 100 (fx+ 1 (xa__wlu_qux (fx- x 1)))))\n"
+       "(def xa__wlu_qux__0 ((x i64)) -> i64 (if (fx<= x 0) 200 (fx+ 1 (xa__wlu_qux__0 (fx- x 1)))))\n"
+       "(def real-tag ((a i64)) -> i64 (fx+ a 1))\n"
+       "(def real-untag ((a i64)) -> i64 (if (fx< a 0) 0 (if (fx> a 100) 100 a)))\n"
+       "(def caller-all ((x i64)) -> i64\n"
+       "  (fx+ (xa__wlt_bar x) (fx+ (xa__wlt_baz x 300) (fx+ (xa__wlu_qux x) (xa__wlu_qux__0 x)))))\n"
+       "(export-c \"foo\" real-tag ((a i32)) -> i64)\n"
+       "(export-c \"bar\" real-tag ((a i32)) -> i64)\n"
+       "(export-c \"baz\" real-tag ((a i32)) -> i64)\n"
+       "(export-c \"qux\" real-untag ((a i64)) -> i64)\n"
+       "(export-c \"direct_top\" xa__wlt_foo () -> i64)\n"
+       "(export-c \"caller_all\" caller-all ((x i64)) -> i64)\n"
+       "(export-c \"hl\" h-loop ((i i32) (acc i32)) -> i64)\n"))
+
+;; JS verifier prelude: imports, ULEB128/section decoder, and `alien_last_error` reader.
+(def- verify-js-hdr () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import zlib from 'node:zlib';\n"
+       "import assert from 'node:assert/strict';\n"
+       "const dir = process.argv[2];\n"
+       "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if (!(x & 128)) return [r >>> 0, p]; s += 7; } }\n"
+       "function parseSections(buf) {\n"
+       "  assert.ok(WebAssembly.validate(buf), 'WebAssembly.validate failed');\n"
+       "  const secs = new Map(); const names = []; let p = 8;\n"
+       "  while (p < buf.length) {\n"
+       "    const id = buf[p++]; let sz; [sz, p] = uleb(buf, p); const end = p + sz;\n"
+       "    if (id === 0) {\n"
+       "      let nl, q = p; [nl, q] = uleb(buf, q); const cn = Buffer.from(buf.subarray(q, q + nl)).toString('utf8');\n"
+       "      secs.set('custom:' + cn, sz);\n"
+       "      if (cn === 'name') {\n"
+       "        let sp = q + nl;\n"
+       "        while (sp < end) {\n"
+       "          const sub = buf[sp++]; let sl; [sl, sp] = uleb(buf, sp); const send = sp + sl;\n"
+       "          if (sub === 1) {\n"
+       "            let cnt, np = sp; [cnt, np] = uleb(buf, np);\n"
+       "            for (let i = 0; i < cnt; i++) { let fl; [, np] = uleb(buf, np); [fl, np] = uleb(buf, np); names.push(Buffer.from(buf.subarray(np, np + fl)).toString('utf8')); np += fl; }\n"
+       "          }\n"
+       "          sp = send;\n"
+       "        }\n"
+       "      }\n"
+       "    } else {\n"
+       "      let cnt = 0; if (id !== 8) [cnt] = uleb(buf, p);\n"
+       "      secs.set(id, { sz, cnt });\n"
+       "    }\n"
+       "    p = end;\n"
+       "  }\n"
+       "  return { secs, names, raw: buf.length, gz9: zlib.gzipSync(buf, { level: 9 }).length };\n"
+       "}\n"
+       "const readErr = (e) => { const p = e.alien_last_error(); if (!p) return ''; const m = new Uint8Array(e.memory.buffer); let q = p; while (m[q]) q++; return Buffer.from(m.subarray(p, q)).toString('utf8'); };\n"))
+
+;; JS verifier groups 1-4: pure leaf, mixed mem, closures/byte-table, and GC allocators.
+(def- verify-js-g1-g4 () -> str
+  (cat "// 1. Pure leaf --lib\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/pure_leaf.wasm`);\n"
+       "  const info = parseSections(buf);\n"
+       "  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(buf)).length, 0);\n"
+       "  assert.ok(!info.secs.has(4), 'pure leaf must omit table section');\n"
+       "  assert.ok(!info.secs.has(9), 'pure leaf must omit elem section');\n"
+       "  assert.ok(!info.secs.has(13), 'pure leaf must omit tag section');\n"
+       "  assert.ok(!info.secs.has('custom:name'), 'pure leaf must strip name');\n"
+       "  assert.equal(info.secs.get(6).cnt, 1, `pure leaf globals=${info.secs.get(6).cnt}`);\n"
+       "  assert.equal(info.secs.get(11).cnt, 1, 'pure leaf should have 1 data segment');\n"
+       "  assert.ok(info.raw <= 960 && info.gz9 <= 620, `pure leaf size ${info.raw}/${info.gz9}`);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.memory.buffer.byteLength, 65536);\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.alien_abi_version(), 1);\n"
+       "  assert.equal(e.alien_wasm_alloc(1), 0);\n"
+       "  e.alien_wasm_free(0, 0);\n"
+       "  e.alien_wasm_gc_stress(0);\n"
+       "  assert.equal(e.alien_wasm_gc_stress_count(), 0n);\n"
+       "  assert.equal(e.alien_out_ptr(), 0);\n"
+       "  assert.equal(e.alien_out_len(), 0);\n"
+       "  e.alien_out_reset();\n"
+       "  assert.equal(e.alien_exit_code(), 0);\n"
+       "  assert.equal(e.alien_lib_thread_detach(), 0);\n"
+       "  assert.equal(e.alien_lib_thread_trim(), 0n);\n"
+       "  assert.equal(e.alien_lib_shutdown(), 0);\n"
+       "  assert.equal(e.leaf_dot_step(253n, 5n, 100n), 85n);\n"
+       "  assert.equal(e.leaf_dot_step(0n, 0n, -(1n << 60n)), -(1n << 60n));\n"
+       "  assert.equal(e.leaf_dot_step(0n, 0n, (1n << 60n) - 1n), (1n << 60n) - 1n);\n"
+       "  assert.throws(() => e.leaf_dot_step(1n << 60n, 0n, 0n));\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "  assert.throws(() => e.leaf_dot_step(1n << 60n, 0n, 0n));\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.leaf_dot_step(253n, 5n, 100n), 85n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "}\n"
+       "// 2. Mixed --lib with memory loads/stores, c-ptr/u32/i32/i64, with-arena, f32-vec-set, and pure leaf export\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/mixed_mem.wasm`);\n"
+       "  const nbuf = fs.readFileSync(`${dir}/mixed_mem_named.wasm`);\n"
+       "  const info = parseSections(buf), ninfo = parseSections(nbuf);\n"
+       "  assert.ok(!info.secs.has(4), 'mixed mem without closures must omit table section');\n"
+       "  assert.ok(!ninfo.names.includes('rt_alloc_big'), 'c-ptr/u32/i32 must not pull rt_alloc_big');\n"
+       "  assert.ok(!ninfo.names.includes('rt_u64_to_val'), 'c-ptr/u32 must not pull rt_u64_to_val');\n"
+       "  assert.ok(!ninfo.names.includes('rt_i64_to_val'), 'i32/guarded i64 must not pull rt_i64_to_val');\n"
+       "  assert.ok(!ninfo.names.includes('rt_str_append2'), 'no-try rt_err_expects must not pull rt_str_append2');\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  const pIn = e.alien_wasm_alloc(16), pOut = e.alien_wasm_alloc(16);\n"
+       "  assert.ok(pIn > 0 && pOut > 0);\n"
+       "  new Uint8Array(e.memory.buffer, pIn, 4).set([10, 20, 30, 40]);\n"
+       "  assert.equal(e.mem_sum_and_scale(pIn, 4n, 0xffffffff, -1, pOut), 4294967394n);\n"
+       "  const fv = new Float32Array(e.memory.buffer, pOut, 3);\n"
+       "  assert.equal(fv[0], 100); assert.equal(fv[1], 42.5); assert.equal(fv[2], Math.fround(4294967294));\n"
+       "  assert.equal(e.leaf_inc(41n), 42n);\n"
+       "  assert.throws(() => e.leaf_inc(1n << 61n));\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.mem_sum_and_scale(pIn, 4n, 5, -2, pOut), 103n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "  assert.throws(() => e.bad_f32_oob());\n"
+       "  assert.ok(readErr(e).includes('Index out of bounds'));\n"
+       "  assert.equal(e.mem_sum_and_scale(pIn, 4n, 1, 2, pOut), 103n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "  e.alien_wasm_free(pOut, 16); e.alien_wasm_free(pIn, 16);\n"
+       "}\n"
+       "// 3. --lib with indirect calls/closures + lazy BSS rt_wasm_byte_tab + streaming rt_err_arity_clo\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/clo_bytes.wasm`);\n"
+       "  const info = parseSections(buf);\n"
+       "  assert.ok(info.secs.has(4) && info.secs.has(9), 'closures must keep table and elem sections');\n"
+       "  assert.ok(info.secs.get(11).sz < 3500, `rt_d_byte_strs must be lazy BSS, got data=${info.secs.get(11).sz}`);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.clo_run(7n), 49n);\n"
+       "  assert.throws(() => e.clo_bad_arity());\n"
+       "  const msg = readErr(e);\n"
+       "  assert.ok(msg.includes('Arity mismatch:') && msg.endsWith('expects 2 arguments, got 1\\n'), `bad plural arity msg: ${JSON.stringify(msg)}`);\n"
+       "  assert.throws(() => e.clo_bad_arity_1());\n"
+       "  const msg1 = readErr(e);\n"
+       "  assert.ok(msg1.includes('Arity mismatch:') && msg1.endsWith('expects 1 argument, got 2\\n'), `bad singular arity msg: ${JSON.stringify(msg1)}`);\n"
+       "  assert.equal(e.clo_run(5n), 45n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "}\n"
+       "// 4. --lib with GC allocations (-O1 and -O2 --wasm-embedded) + pruned rt_type_name + trailing newline\n"
+       "for (const tag of ['gc_o1', 'gc_o2']) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "  const info = parseSections(buf);\n"
+       "  assert.ok(!info.secs.has(4), `${tag} must omit table section`);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  e.alien_wasm_gc_stress(1);\n"
+       "  assert.equal(e.gc_churn(64n, 4n), 8320n);\n"
+       "  assert.ok(e.alien_wasm_gc_stress_count() > 0n);\n"
+       "  e.alien_wasm_gc_stress(0);\n"
+       "  assert.throws(() => e.bad_u8v_type());\n"
+       "  const errMsg = readErr(e);\n"
+       "  assert.equal(errMsg, 'LispError: u8-vec operation expects a u8-vec, got pair\\n', `${tag} exact type err: ${JSON.stringify(errMsg)}`);\n"
+       "  assert.equal(e.gc_churn(16n, 2n), 272n);\n"
+       "}\n"))
+
+;; JS verifier groups 5-7: WASI CLI, embedded 1-page MCU kernels, and w7_gaps / w7_lib.
+(def- verify-js-g5-g7 () -> str
+  (cat "// 5. WASI CLI executable (-O1 and -O2 --wasm-compact)\n"
+       "for (const tag of ['wasi_o1', 'wasi_cmp']) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "  const info = parseSections(buf);\n"
+       "  assert.ok(!info.secs.has(4), `${tag} closure-free WASI must omit table section`);\n"
+       "  let mem = null, out = '', code = -1;\n"
+       "  const EXIT = new Error('WASI_EXIT');\n"
+       "  const wasi = {\n"
+       "    fd_write(fd, iov, cnt, nw) { const dv = new DataView(mem.buffer); let t = 0; for (let i = 0; i < cnt; i++) { const p = dv.getUint32(iov + i * 8, true), l = dv.getUint32(iov + i * 8 + 4, true); if (fd === 1) out += Buffer.from(mem.buffer, p, l).toString('utf8'); t += l; } dv.setUint32(nw, t, true); return 0; },\n"
+       "    fd_read() { return 0; }, clock_time_get() { return 0; },\n"
+       "    proc_exit(c) { code = c; throw EXIT; },\n"
+       "  };\n"
+       "  const inst = new WebAssembly.Instance(new WebAssembly.Module(buf), { wasi_snapshot_preview1: wasi });\n"
+       "  mem = inst.exports.memory;\n"
+       "  assert.throws(() => inst.exports._start(), (err) => err === EXIT);\n"
+       "  assert.equal(code, 17); assert.equal(out.trim(), 'hello!');\n"
+       "}\n"
+       "// 6. Embedded 1-page MCU kernels (dsp_signal, interlock_fsm, crc8_frame, power_budget) + live checksum parity\n"
+       "const embExports = {};\n"
+       "for (const [nm, maxRaw, maxGz] of [['emb_dsp', 1180, 740], ['emb_fsm', 1980, 1100], ['emb_crc', 2360, 830], ['emb_pwr', 1060, 670]]) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${nm}.wasm`);\n"
+       "  const info = parseSections(buf);\n"
+       "  assert.ok(!info.secs.has(4), `${nm} must omit table section`);\n"
+       "  assert.equal(info.secs.get(6).cnt, 1, `${nm} globals=${info.secs.get(6).cnt}`);\n"
+       "  assert.equal(info.secs.get(11).cnt, 1, `${nm} should have 1 data segment`);\n"
+       "  assert.ok(info.raw <= maxRaw && info.gz9 <= maxGz, `${nm} size ${info.raw}/${info.gz9} > ${maxRaw}/${maxGz}`);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.memory.buffer.byteLength, 65536);\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  embExports[nm] = e;\n"
+       "}\n"
+       "{\n"
+       "  let wantFld = 1n;\n"
+       "  for (let i = 0n; i < 10000n; ++i) wantFld = (wantFld * 31n + ((i * 37n + 13n) & 1023n)) & 1073741823n;\n"
+       "  assert.equal(embExports.emb_dsp.dsp_ring_fold(1n, 10000n), wantFld);\n"
+       "  assert.equal(embExports.emb_dsp.dsp_ema_step(100n, 200n), 112n);\n"
+       "  assert.equal(embExports.emb_dsp.dsp_ema_step(-100n, -1n), -88n);\n"
+       "  assert.equal(embExports.emb_dsp.dsp_clamp(-5n, 0n, 1023n), 0n);\n"
+       "  assert.equal(embExports.emb_dsp.dsp_clamp(1500n, 0n, 1023n), 1023n);\n"
+       "  assert.equal(embExports.emb_fsm.interlock_sweep_two(), 0n);\n"
+       "  assert.throws(() => embExports.emb_fsm.interlock_step(1n << 60n, 0n));\n"
+       "  assert.ok(readErr(embExports.emb_fsm).includes('61-bit i64 range'));\n"
+       "  assert.equal(embExports.emb_fsm.interlock_sweep_two(), 0n);\n"
+       "  assert.equal(embExports.emb_fsm.alien_last_error(), 0);\n"
+       "  let st = embExports.emb_fsm.interlock_pack(0n, 0n, 0n, 0n, 0n);\n"
+       "  st = embExports.emb_fsm.interlock_step(embExports.emb_fsm.interlock_step(embExports.emb_fsm.interlock_step(st, 0n), 5n), 2n);\n"
+       "  assert.equal(st, 3n);\n"
+       "  assert.equal(embExports.emb_fsm.interlock_is_safe(st), 1n);\n"
+       "  assert.equal(embExports.emb_fsm.interlock_step(st, 4n), 1n);\n"
+       "  assert.equal(embExports.emb_fsm.interlock_step(st, 9n), 1n);\n"
+       "  const hdr = embExports.emb_crc.frame_pack_hdr(5n, 123n, 64n);\n"
+       "  assert.equal(embExports.emb_crc.frame_verify_hdr(hdr), 1n);\n"
+       "  for (let b = 0n; b < 32n; ++b) assert.equal(embExports.emb_crc.frame_verify_hdr(hdr ^ (1n << b)), 0n);\n"
+       "  assert.equal(embExports.emb_crc.replay_window_accept(100n, 5n, 101n), 1n);\n"
+       "  assert.equal(embExports.emb_crc.replay_window_accept(100n, 5n, 100n), 0n);\n"
+       "  assert.equal(embExports.emb_pwr.power_ewma_step(1000n, 1800n), 1100n);\n"
+       "  assert.equal(embExports.emb_pwr.power_duty_limit(50n, 800n), 1000n);\n"
+       "  assert.equal(embExports.emb_pwr.power_duty_limit(85n, 500n), 0n);\n"
+       "  assert.equal(embExports.emb_pwr.power_budget_admit(700n, 300n, 1000n), 1n);\n"
+       "  assert.equal(embExports.emb_pwr.power_budget_admit(700n, 301n, 1000n), 0n);\n"
+       "  assert.equal(embExports.emb_pwr.power_budget_admit(1n << 59n, 1n << 59n, (1n << 60n) - 1n), 0n);\n"
+       "}\n"
+       "// 7. w7_compiler_gaps + w7_lib_entry (--lib)\n"
+       "{\n"
+       "  const gbuf = fs.readFileSync(`${dir}/w7_gaps.wasm`);\n"
+       "  const ginfo = parseSections(gbuf);\n"
+       "  assert.ok(!ginfo.secs.has(4), 'w7_gaps must omit table section');\n"
+       "  const ge = new WebAssembly.Instance(new WebAssembly.Module(gbuf), {}).exports;\n"
+       "  assert.equal(ge.alien_lib_init(), 0);\n"
+       "  assert.equal(ge.run_gaps(), 0n);\n"
+       "  const lbuf = fs.readFileSync(`${dir}/w7_lib.wasm`);\n"
+       "  const linfo = parseSections(lbuf);\n"
+       "  assert.ok(!linfo.secs.has(4), 'w7_lib must omit table section');\n"
+       "  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(lbuf)).length, 0);\n"
+       "  assert.ok(linfo.raw <= 60000, `w7_lib raw=${linfo.raw} > 60000`);\n"
+       "  const le = new WebAssembly.Instance(new WebAssembly.Module(lbuf), {}).exports;\n"
+       "  assert.equal(le.alien_lib_init(), 0);\n"
+       "  assert.equal(le.alien_q8_0_noop(41n), 42n);\n"
+       "  assert.equal(le.alien_q8_0_max_nb_i32(), 480n);\n"
+       "}\n"))
+
+;; JS verifier groups 8a-8f: OOM init, symbol-free errors, f32 slow path, diamond/BigInt witnesses, and retguard recovery.
+(def- verify-js-g8a-g8f () -> str
+  (cat "// 8a. Mixed heap + leaf --lib failed heap-init OOM: leaf export MUST trap and preserve alien_last_error()\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/mixed_oom.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e1 = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  e1.alien_wasm_gc_stress(1);\n"
+       "  assert.throws(() => e1.alien_lib_init());\n"
+       "  const oomMsg = readErr(e1);\n"
+       "  assert.ok(oomMsg.includes('Out of memory') && oomMsg.endsWith('\\n'), `expected OOM diag, got ${JSON.stringify(oomMsg)}`);\n"
+       "  assert.throws(() => e1.leaf(41n));\n"
+       "  assert.equal(readErr(e1), oomMsg, 'leaf call after failed heap init must preserve OOM alien_last_error()');\n"
+       "  const e2 = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  e2.alien_wasm_gc_stress(1);\n"
+       "  assert.throws(() => e2.leaf(41n));\n"
+       "  const oomMsg2 = readErr(e2);\n"
+       "  assert.ok(oomMsg2.includes('Out of memory') && oomMsg2.endsWith('\\n'), `direct leaf OOM diag: ${JSON.stringify(oomMsg2)}`);\n"
+       "  assert.throws(() => e2.leaf(41n));\n"
+       "  assert.equal(readErr(e2), oomMsg2);\n"
+       "}\n"
+       "// 8b. Symbol-free rt_type_name(t), rt_type_name((fx< 1 2)), and rt_err_i64_msg(t) across WASI, --lib EH, and --lib --wasm-no-eh\n"
+       "{\n"
+       "  const wbuf = fs.readFileSync(`${dir}/symfree_wasi.wasm`);\n"
+       "  parseSections(wbuf);\n"
+       "  let mem = null, errOut = '', code = -1;\n"
+       "  const EXIT = new Error('WASI_EXIT');\n"
+       "  const wasi = {\n"
+       "    fd_write(fd, iov, cnt, nw) { const dv = new DataView(mem.buffer); let t = 0; for (let i = 0; i < cnt; i++) { const p = dv.getUint32(iov + i * 8, true), l = dv.getUint32(iov + i * 8 + 4, true); if (fd === 2) errOut += Buffer.from(mem.buffer, p, l).toString('utf8'); t += l; } dv.setUint32(nw, t, true); return 0; },\n"
+       "    fd_read() { return 0; }, clock_time_get() { return 0; },\n"
+       "    proc_exit(c) { code = c; throw EXIT; },\n"
+       "  };\n"
+       "  const inst = new WebAssembly.Instance(new WebAssembly.Module(wbuf), { wasi_snapshot_preview1: wasi });\n"
+       "  mem = inst.exports.memory;\n"
+       "  assert.throws(() => inst.exports._start(), (err) => err === EXIT);\n"
+       "  assert.equal(code, 1);\n"
+       "  assert.equal(errOut, 'LispError: u8-vec operation expects a u8-vec, got symbol\\n', `wasi symfree: ${JSON.stringify(errOut)}`);\n"
+       "  for (const [tag, eh] of [['symfree_eh', true], ['symfree_noeh', false]]) {\n"
+       "    const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "    parseSections(buf);\n"
+       "    const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "    assert.equal(e.alien_lib_init(), 0);\n"
+       "    if (eh) { assert.equal(e.bad_t(), 0n); } else { assert.throws(() => e.bad_t()); }\n"
+       "    assert.equal(readErr(e), 'LispError: u8-vec operation expects a u8-vec, got symbol\\n', `${tag} bad_t`);\n"
+       "    if (eh) { assert.equal(e.bad_cmp(), 0n); } else { assert.throws(() => e.bad_cmp()); }\n"
+       "    assert.equal(readErr(e), 'LispError: u8-vec operation expects a u8-vec, got symbol\\n', `${tag} bad_cmp`);\n"
+       "    if (eh) { assert.equal(e.bad_i64_t(), 0n); } else { assert.throws(() => e.bad_i64_t()); }\n"
+       "    assert.equal(readErr(e), 'LispError: Type error: expected i64, got symbol\\n', `${tag} bad_i64_t`);\n"
+       "  }\n"
+       "}\n"
+       "// 8c. Unboxed f32-vec-set slow path (rt_wasm_fbip_f32_vec_set_slow: 1.5 & 'a' -> Index out of bounds) under EH and --wasm-no-eh xa-try\n"
+       "for (const [tag, checkNames] of [['f32_slow_eh', true], ['f32_slow_noeh', false]]) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "  const info = parseSections(buf);\n"
+       "  if (checkNames) {\n"
+       "    assert.ok(info.names.includes('rt_wasm_fbip_f32_vec_set_slow'), 'must exercise rt_wasm_fbip_f32_vec_set_slow');\n"
+       "    assert.ok(!info.names.includes('rt_b_f32_vec_set'), 'must not bypass via boxed rt_b_f32_vec_set');\n"
+       "  }\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.check_f32_slow(), 3n, `${tag} check_f32_slow failed`);\n"
+       "}\n"
+       "// 8d. Safety witness 1: non-trapping int-guard diamond retains BigInt support so diamond_guard(false, 2^61) === 0n\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/diamond_w.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.diamond_guard(0, 1n << 61n), 0n);\n"
+       "  assert.equal(e.diamond_guard(1, 41n), 42n);\n"
+       "  assert.throws(() => e.diamond_guard(1, 1n << 61n));\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "}\n"
+       "// 8e. Safety witness 2: i64/u64 BigInt params rooted across allocating marshaling & callee GC churn under gc_stress\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/big_root_w.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  e.alien_wasm_gc_stress(1);\n"
+       "  assert.equal(e.big_root_sweep(1n << 61n, (1n << 61n) + 12345n, 32), 12346n);\n"
+       "  assert.equal(e.big_root_sweep(-(1n << 61n), (1n << 61n) + 7n, 48), 8n);\n"
+       "  assert.equal(e.big_root_sweep((1n << 61n) + 99n, (1n << 61n) + 12444n, 40), 12346n);\n"
+       "  assert.ok(e.alien_wasm_gc_stress_count() > 0n);\n"
+       "  e.alien_wasm_gc_stress(0);\n"
+       "}\n"
+       "// 8f. Retguard tailcall + sibling stack-overflow recovery at both -O1 and -O2\n"
+       "for (const tag of ['retg_o1', 'retg_o2']) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.top(), 42n, `${tag} pre-trap`);\n"
+       "  assert.throws(() => e.boom(10000n));\n"
+       "  assert.equal(e.top(), 42n, `${tag} post-trap recovery`);\n"
+       "}\n"))
+
+;; JS verifier groups 8g-8j: pure-MCU i32, shift-fusion, leaf-clone collisions, and zero-GC c-ptr/arena shaking.
+(def- verify-js-g8g-g8j () -> str
+  (cat "// 8g. exp-has-64=nil pure-MCU module (i32 + 0-param) keeps all 15 ABI-v1 exports\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/mcu_i32.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_abi_version(), 1);\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.alien_wasm_alloc(1), 0);\n"
+       "  assert.equal(e.alien_out_len(), 0);\n"
+       "  assert.equal(e.alien_exit_code(), 0);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "  e.alien_wasm_reset();\n"
+       "  assert.equal(e.add32(100, -58), 42n);\n"
+       "  assert.equal(e.const42(), 42n);\n"
+       "}\n"
+       "// 8h. Shift-fusion peephole boundary parity (k1+k2 < 64 vs k1+k2 >= 64)\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/shift_edge.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  for (const x of [0n, 1n, -1n, -9n, 1024n, -(1n << 60n), (1n << 60n) - 1n]) {\n"
+       "    assert.equal(e.shr_3_5(x), (x >> 3n) >> 5n);\n"
+       "    assert.equal(e.shr_40_23(x), (x >> 40n) >> 23n);\n"
+       "    assert.equal(e.shr_40_24(x), (x >> 40n) >> 24n);\n"
+       "  }\n"
+       "}\n"
+       "// 8i. Leaf-clone / direct user-function collision regressions (xa__wlu_* & xa__wlt_*)\n"
+       "for (const tag of ['lcol_emb1', 'lcol_cmp']) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.foo(5), 6n, `${tag} foo`);\n"
+       "  assert.equal(e.bar(5), 6n, `${tag} bar`);\n"
+       "  assert.equal(e.baz(5), 6n, `${tag} baz`);\n"
+       "  assert.equal(e.qux(5n), 5n, `${tag} qux(5)`);\n"
+       "  assert.equal(e.qux(-3n), 0n, `${tag} qux(-3)`);\n"
+       "  assert.equal(e.qux(250n), 100n, `${tag} qux(250)`);\n"
+       "  assert.equal(e.direct_top(), e.hl(10, 0), `${tag} direct_top`);\n"
+       "  assert.equal(e.caller_all(5n), 720n, `${tag} caller_all`);\n"
+       "  assert.throws(() => e.qux(1n << 60n));\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.direct_top(), e.hl(10, 0), `${tag} post-trap direct_top`);\n"
+       "  assert.equal(e.alien_last_error(), 0, `${tag} post-trap err cleared`);\n"
+       "}\n"
+       "// 8j. Zero-GC c-ptr+f32 leaf shaking + w7_lib arena shaking + nested arena negative control\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/leaf_cptr.wasm`);\n"
+       "  const nbuf = fs.readFileSync(`${dir}/leaf_cptr_named.wasm`);\n"
+       "  assert.ok(buf.length <= 8500, `leaf_cptr stripped ${buf.length} B > 8500 B`);\n"
+       "  const ninfo = parseSections(nbuf);\n"
+       "  for (const dead of ['rt_gc_run', 'rt_alloc', 'rt_f64_box', 'rt_ffi_box_f64']) {\n"
+       "    assert.ok(!ninfo.names.includes(dead), `leaf_cptr leaked ${dead}`);\n"
+       "  }\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  const wOff = e.alien_wasm_alloc(256), aOff = e.alien_wasm_alloc(256), outOff = e.alien_wasm_alloc(64);\n"
+       "  const mem = new Uint8Array(e.memory.buffer);\n"
+       "  mem.fill(0, wOff, wOff + 256); mem.fill(0, aOff, aOff + 256); mem.fill(0, outOff, outOff + 64);\n"
+       "  for (let b = 0; b < 3; b++) {\n"
+       "    mem[wOff + b*34] = 0x00; mem[wOff + b*34 + 1] = 0x3c;\n"
+       "    mem[aOff + b*36] = 0x00; mem[aOff + b*36 + 1] = 0x38;\n"
+       "    for (let j = 0; j < 32; j++) { mem[wOff + b*34 + 2 + j] = (b === 1 ? -2 : 2) & 0xff; mem[aOff + b*36 + 4 + j] = 3; }\n"
+       "  }\n"
+       "  assert.equal(e.leaf_q8_dot(wOff, aOff, 3n), 96.0);\n"
+       "  assert.equal(e.leaf_q8_dot(0, aOff, 3n), 0.0);\n"
+       "  assert.equal(e.leaf_q8_dot(wOff, 0, 3n), 0.0);\n"
+       "  assert.equal(e.leaf_q8_dot(wOff, aOff, 0n), 0.0);\n"
+       "  assert.equal(e.leaf_write_f32(outOff, 8n, 42.5), 0n);\n"
+       "  assert.equal(new DataView(e.memory.buffer).getFloat32(outOff + 8, true), 42.5);\n"
+       "  assert.equal(e.leaf_write_f32(0, 0n, 1.0), -1n);\n"
+       "  e.alien_wasm_free(wOff); e.alien_wasm_free(aOff); e.alien_wasm_free(outOff);\n"
+       "  const w7sz = fs.readFileSync(`${dir}/w7_lib.wasm`).length;\n"
+       "  assert.ok(w7sz <= 52500, `w7_lib stripped ${w7sz} B > 52500 B`);\n"
+       "  const anb = fs.readFileSync(`${dir}/arena_nest.wasm`);\n"
+       "  const aninfo = parseSections(anb);\n"
+       "  assert.ok(aninfo.names.includes('rt_w1s_arena_exit_evac') && aninfo.names.includes('rt_w1s_arena_exit_nest'), 'nested arena neg control must retain evac+nest');\n"
+       "  const ae = new WebAssembly.Instance(new WebAssembly.Module(anb), {}).exports;\n"
+       "  assert.equal(ae.nest_sum(4n), 5n, 'nested arena neg control value');\n"
+       "  for (const tag of ['int_f64_o1', 'int_f64_o2']) {\n"
+       "    const fe = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/${tag}.wasm`)), {}).exports;\n"
+       "    assert.equal(fe.scale(7n), 3.5, `${tag} scale`);\n"
+       "    assert.equal(fe.scalef(7n), 1.75, `${tag} scalef`);\n"
+       "    assert.equal(fe.b1(0n), 1.5, `${tag} b1`);\n"
+       "    assert.equal(fe.b2(0n), 2.5, `${tag} b2`);\n"
+       "  }\n"
+       "  const he = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/hof_arena.wasm`)), {}).exports;\n"
+       "  assert.equal(he.loop_mf(0n, 200n, 0n), 2000n, 'hof arena map-fold');\n"
+       "  assert.equal(he.loop_ap(0n, 200n, 0n), 1000n, 'hof arena apply');\n"
+       "  assert.equal(he.loop_try(0n, 200n, 0n), 1000n, 'hof arena xa-try');\n"
+       "  for (const tag of ['eq_arena_o1', 'eq_arena_o2']) {\n"
+       "    const qe = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/${tag}.wasm`)), {}).exports;\n"
+       "    assert.equal(qe.same(2.5), 1n, `${tag} outer-heap f64 eq identity`);\n"
+       "  }\n"
+       "  for (const tag of ['tc_dual_o1', 'tc_dual_o2']) {\n"
+       "    const te = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(`${dir}/${tag}.wasm`)), {}).exports;\n"
+       "    assert.equal(te.wrapper(0n), 0.0, `${tag} wrapper returns 0.0`);\n"
+       "    assert.equal(te.alien_last_error(), 0, `${tag} wrapper no error`);\n"
+       "    te.h_i64(0n);\n"
+       "    assert.notEqual(te.alien_last_error(), 0, `${tag} h_i64 must set alien_last_error`);\n"
+       "    assert.ok(readErr(te).includes('Expected integer'), `${tag} h_i64 error message`);\n"
+       "  }\n"
+       "  {\n"
+       "    const nb = fs.readFileSync(`${dir}/noar_vec.wasm`);\n"
+       "    parseSections(nb);\n"
+       "    const ne = new WebAssembly.Instance(new WebAssembly.Module(nb), {}).exports;\n"
+       "    assert.ok(ne.memory.buffer.byteLength <= 2 * 65536, `noar_vec compact-TC pages=${ne.memory.buffer.byteLength / 65536}`);\n"
+       "    assert.equal(ne.alien_lib_init(), 0, 'noar_vec init');\n"
+       "    for (let r = 0; r < 4; r++) assert.equal(ne.vec_upd(64n), 157n, `noar_vec vec_upd round ${r}`);\n"
+       "    assert.ok(ne.memory.buffer.byteLength <= 2 * 65536, `noar_vec post-run pages=${ne.memory.buffer.byteLength / 65536}`);\n"
+       "    const vb = fs.readFileSync(`${dir}/vec_alloc_only.wasm`);\n"
+       "    const vnb = fs.readFileSync(`${dir}/vec_alloc_only_named.wasm`);\n"
+       "    const vinfo = parseSections(vnb);\n"
+       "    assert.ok(vinfo.names.includes('rt_w1s_rem_grow_and_push'), 'vec_alloc_only must retain rt_w1s_rem_grow_and_push');\n"
+       "    for (const dead of ['rt_w1s_rem_compact', 'rt_w1s_rem_probe', 'rt_w1s_rem_dedup']) {\n"
+       "      assert.ok(!vinfo.names.includes(dead), `vec_alloc_only leaked ${dead}`);\n"
+       "    }\n"
+       "    const ve = new WebAssembly.Instance(new WebAssembly.Module(vb), {}).exports;\n"
+       "    assert.equal(ve.alien_lib_init(), 0, 'vec_alloc_only init');\n"
+       "    assert.equal(ve.vec_mk_ref(64n), 71n, 'vec_alloc_only vec_mk_ref(64)');\n"
+       "  }\n"
+       "}\n"
+       "console.log('WASM_DIET_SUITE_OK');\n"))
+
+;; Assemble full Node/Bun JS verifier decoding Wasm sections, enforcing size/section invariants, and running live tests.
+(def- verify-js () -> str
+  (cat (verify-js-hdr) (verify-js-g1-g4) (verify-js-g5-g7) (verify-js-g8a-g8f) (verify-js-g8g-g8j)))
+
+;; Zero-GC `c-ptr` + FP16 + `f32` leaf C-ABI `--lib` source (shakes GC/alloc/f64-box completely on Wasm32).
+(def- leaf-cptr-src () -> str
+  (cat
+    "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
+    "(def- ptr-u16-at ((p int) (off i64)) -> i64 !ffi (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))\n"
+    "(def- ptr-block-isum ((w int) (wo i64) (a int) (ao i64) (j i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (fx>= j 32) acc\n"
+    "    (ptr-block-isum w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (ffi-read-u8 w (fx+ wo j))) (s8 (ffi-read-u8 a (fx+ ao j))))))))\n"
+    "(def- ptr-dot-loop ((w int) (a int) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> f64 !ffi\n"
+    "  (if (fx>= b nb) (f64+ acc0 acc1)\n"
+    "    (let* ((wb (fx* b 34)) (ab (fx* b 36)) (isum (ptr-block-isum w (fx+ wb 2) a (fx+ ab 4) 0 0))\n"
+    "           (term (f64* (f64 isum) (f64* (f16-bits->f32 (ptr-u16-at w wb)) (f16-bits->f32 (ptr-u16-at a ab))))))\n"
+    "      (if (fx= (fxand b 1) 0) (ptr-dot-loop w a (fx+ b 1) nb (f64+ acc0 term) acc1)\n"
+    "        (ptr-dot-loop w a (fx+ b 1) nb acc0 (f64+ acc1 term))))))\n"
+    "(def leaf-q8-dot ((w int) (a int) (nb i64)) -> f64 !ffi\n"
+    "  (if (or (fx<= nb 0) (ffi-ptr-null? w) (ffi-ptr-null? a)) 0.0 (ptr-dot-loop w a 0 nb 0.0 0.0)))\n"
+    "(def leaf-write-f32 ((out int) (off i64) (v f64)) -> i64 !ffi\n"
+    "  (if (ffi-ptr-null? out) -1 (progn (ffi-write-f32 out off v) 0)))\n"
+    "(export-c \"leaf_q8_dot\" leaf-q8-dot ((w c-ptr) (a c-ptr) (nb i64)) -> f32)\n"
+    "(export-c \"leaf_write_f32\" leaf-write-f32 ((out c-ptr) (off i64) (v f32)) -> i64)\n"))
+
+;; Nested `with-arena` negative control returning a heap vector (must retain `rt_w1s_arena_exit_{evac,nest}` on Wasm32).
+(def- arena-nest-neg-src () -> str
+  (cat
+    "(def nest-sum ((n i64)) -> i64\n"
+    "  (with-arena (let ((v (with-arena (f32-vec-make n 2.5)))) (int (f64+ (f32-vec-ref v 0) (f32-vec-ref v (fx- n 1)))))))\n"
+    "(export-c \"nest_sum\" nest-sum ((n i64)) -> i64)\n"))
+
+;; Int-param -> `f64`/`f32` exports (both MCU-routed and paired with two-caller helper keeping `rt_ffi_val_to_f64` live).
+(def- int-f64-mcu-src () -> str
+  (cat
+    "(def- k2 ((n i64)) -> f64 (if (fx= n 0) 1.5 2.5))\n"
+    "(def b1 ((n i64)) -> f64 (k2 n))\n"
+    "(def b2 ((n i64)) -> f64 (k2 (fx+ n 1)))\n"
+    "(def scale ((n i64)) -> f64 (f64* (f64 n) 0.5))\n"
+    "(def scalef ((n i64)) -> f64 (f64* (f64 n) 0.25))\n"
+    "(export-c \"b1\" b1 ((n i64)) -> f64)\n"
+    "(export-c \"b2\" b2 ((n i64)) -> f64)\n"
+    "(export-c \"scale\" scale ((n i64)) -> f64)\n"
+    "(export-c \"scalef\" scalef ((n i64)) -> f32)\n"))
+
+;; Runtime HOF (`map-fold`/`apply`/`xa-try`) nested `with-arena` source (must retain `rt_w1s_arena_exit_nest` on Wasm32).
+(def- hof-arena-src () -> str
+  (cat
+    "(def cb ((acc i64) (k i64) (v i64)) -> i64 (fx+ acc (with-arena (i32-vec-ref (i32-vec-make (fx+ v 1) 3) 0))))\n"
+    "(def inner-a ((n i64)) -> i64 (with-arena (i32-vec-ref (i32-vec-make (fx+ n 1) 5) 0)))\n"
+    "(def outer-mf ((n i64)) -> i64 (with-arena (map-fold cb n (map-put (map-put (map) 1 2) 3 4))))\n"
+    "(def outer-ap ((n i64)) -> i64 (with-arena (apply inner-a (list n))))\n"
+    "(def outer-try ((n i64)) -> i64 !try (with-arena (at (xa-try (lambda () (inner-a n))) 1)))\n"
+    "(def loop-mf ((i i64) (lim i64) (acc i64)) -> i64 (if (fx>= i lim) acc (loop-mf (fx+ i 1) lim (fx+ acc (outer-mf 4)))))\n"
+    "(def loop-ap ((i i64) (lim i64) (acc i64)) -> i64 (if (fx>= i lim) acc (loop-ap (fx+ i 1) lim (fx+ acc (outer-ap 2)))))\n"
+    "(def loop-try ((i i64) (lim i64) (acc i64)) -> i64 !try (if (fx>= i lim) acc (loop-try (fx+ i 1) lim (fx+ acc (outer-try 2)))))\n"
+    "(export-c \"loop_mf\" loop-mf ((i i64) (lim i64) (acc i64)) -> i64)\n"
+    "(export-c \"loop_ap\" loop-ap ((i i64) (lim i64) (acc i64)) -> i64)\n"
+    "(export-c \"loop_try\" loop-try ((i i64) (lim i64) (acc i64)) -> i64)\n"))
+
+;; Outer-heap `f64` `(eq b c)` identity regression source through `with-arena` on Wasm32.
+(def- eq-arena-src () -> str
+  (cat
+    "(def same ((x f64)) -> i64\n"
+    "  (let* ((b (f64+ x 1.0)) (c (with-arena (let ((v (f64-vec-make 2 b))) (if (f64< (f64-vec-ref v 0) -100.0) 0.0 b)))))\n"
+    "    (if (eq b c) 1 0)))\n"
+    "(export-c \"same\" same ((x f64)) -> i64)\n"))
+
+;; Tailcall callee `h` also exported as non-float `export-c` `h_i64` must stay boxed at both `-O1` and `-O2`.
+(def- tc-dual-exp-src () -> str
+  (cat
+    "(def- spin ((i i64) (acc i64)) -> i64 (if (fx<= i 0) acc (spin (fx- i 1) (fx+ acc i))))\n"
+    "(def h ((x i64))\n"
+    "  (let* ((a (spin x 0)) (b (spin (fx+ x 1) a)) (c (spin (fx+ x 2) b))\n"
+    "         (d (spin (fx+ x 3) c)) (e (spin (fx+ x 4) d)) (f (spin (fx+ x 5) e))\n"
+    "         (g (spin (fx+ x 6) f)) (k (spin (fx+ x 7) g)))\n"
+    "    (if (fx= (fx+ (fx+ a b) (fx+ c d)) (fx- (fx+ e f) (fx+ g k))) 1.5 0.0)))\n"
+    "(def wrapper ((x i64)) (h x))\n"
+    "(export-c \"wrapper\" wrapper ((x i64)) -> f64)\n"
+    "(export-c \"h_i64\" h ((x i64)) -> i64)\n"))
+
+;; Non-arena affine `!vec` `vec-set` `--lib` fixture verifying 2-page compact-TC on nursery and promoted old-space vectors.
+(def- noar-vec-src () -> str
+  (cat
+    "(def- fill-box ((v !vec) (i i64) (n i64)) -> !vec\n"
+    "  (if (fx>= i n) v (fill-box (vec-set v i (cons i (fx+ i 1))) (fx+ i 1) n)))\n"
+    "(def- churn-box ((n i64) (acc any)) -> any\n"
+    "  (if (fx<= n 0) acc (churn-box (fx- n 1) (cons n acc))))\n"
+    "(def vec-upd ((n i64)) -> i64\n"
+    "  (let* (((v0 !vec) (vec-make n nil))\n"
+    "         (_c (churn-box 800 nil))\n"
+    "         ((v1 !vec) (fill-box v0 0 n))\n"
+    "         ((v2 !vec) (vec-set v1 -1 (cons 99 1)))\n"
+    "         ((v3 !vec) (vec-set v2 0 nil))\n"
+    "         ((v4 !vec) (vec-set v3 0 (cons 7 8)))\n"
+    "         (sh v4)\n"
+    "         (cow (vec-set sh 1 (cons 50 51))))\n"
+    "    (fx+ (int (car (vec-ref sh 1)))\n"
+    "      (fx+ (int (car (vec-ref cow 1)))\n"
+    "        (fx+ (int (car (vec-ref sh 0))) (int (car (vec-ref sh (fx- n 1)))))))))\n"
+    "(export-c \"vec_upd\" vec-upd ((n i64)) -> i64)\n"))
+
+;; Allocation-only `--lib -O2 --wasm-embedded` (`vec-make` + `vec-ref`) control verifying `rt_w1s_rem_compact` is shaken out.
+(def- vec-alloc-only-src () -> str
+  (cat
+    "(def vec-mk-ref ((n i64)) -> i64\n"
+    "  (let ((v (vec-make n (cons 7 n))))\n"
+    "    (fx+ (int (car (vec-ref v 0))) (int (cdr (vec-ref v (fx- n 1)))))))\n"
+    "(export-c \"vec_mk_ref\" vec-mk-ref ((n i64)) -> i64)\n"))
+
+;; Compile one test case and return updated fail count.
+(def- build-case ((alien str) (label str) (args (list str)) (fail i64)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (cons alien args) "")))
+    (chk-err-indented (fx= (at r 0) 0) (cat "compile " label) (cat (at r 1) (at r 2)) fail)))
+
+;; Entry point: compiles all 7 scenario groups and executes live validation/parity under Node and Bun.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (dir (sh/mktemp-dir "wasm32_lib_mcu_diet"))
+         (s-leaf (sh/path-join dir "pure_leaf.aln"))
+         (s-mix (sh/path-join dir "mixed_mem.aln"))
+         (s-clo (sh/path-join dir "clo_bytes.aln"))
+         (s-gc (sh/path-join dir "gc_alloc.aln"))
+         (s-wasi (sh/path-join dir "wasi_cli.aln"))
+         (s-gaps (sh/path-join dir "w7_gaps_lib.aln"))
+         (s-oom (sh/path-join dir "mixed_oom.aln"))
+         (s-sflib (sh/path-join dir "symfree_lib.aln"))
+         (s-sfwasi (sh/path-join dir "symfree_wasi.aln"))
+         (s-f32s (sh/path-join dir "f32_slow.aln"))
+         (s-diam (sh/path-join dir "diamond_w.aln"))
+         (s-bigw (sh/path-join dir "big_root_w.aln"))
+         (s-retg (sh/path-join dir "retguard_rec.aln"))
+         (s-mi32 (sh/path-join dir "mcu_i32.aln"))
+         (s-shft (sh/path-join dir "shift_edge.aln"))
+         (s-lcol (sh/path-join dir "leaf_clone_col.aln"))
+         (s-cptr (sh/path-join dir "leaf_cptr.aln"))
+         (s-anest (sh/path-join dir "arena_nest.aln"))
+         (s-if64 (sh/path-join dir "int_f64.aln"))
+         (s-hofa (sh/path-join dir "hof_arena.aln"))
+         (s-eqa (sh/path-join dir "eq_arena.aln"))
+         (s-tcd (sh/path-join dir "tc_dual.aln"))
+         (s-nvec (sh/path-join dir "noar_vec.aln"))
+         (s-vao (sh/path-join dir "vec_alloc_only.aln"))
+         (js (sh/path-join dir "verify.mjs"))
+         (_w1 (write-file s-leaf (pure-leaf-src)))
+         (_w2 (write-file s-mix (mixed-mem-src)))
+         (_w3 (write-file s-clo (clo-bytes-src)))
+         (_w4 (write-file s-gc (gc-alloc-src)))
+         (_w5 (write-file s-wasi (wasi-cli-src)))
+         (_w6 (write-file s-gaps (w7-gaps-lib-src)))
+         (_w7 (write-file s-oom (mixed-oom-src)))
+         (_w8 (write-file s-sflib (symfree-lib-src)))
+         (_w9 (write-file s-sfwasi (symfree-wasi-src)))
+         (_w10 (write-file s-f32s (f32-slow-src)))
+         (_w11 (write-file s-diam (diamond-witness-src)))
+         (_w12 (write-file s-bigw (big-root-witness-src)))
+         (_w12b (write-file s-retg (retguard-recovery-src)))
+         (_w12c (write-file s-mi32 (mcu-i32-src)))
+         (_w12d (write-file s-shft (shift-edge-src)))
+         (_w12e (write-file s-lcol (leaf-clone-col-src)))
+         (_w12f (write-file s-cptr (leaf-cptr-src)))
+         (_w12g (write-file s-anest (arena-nest-neg-src)))
+         (_w12h (write-file s-if64 (int-f64-mcu-src)))
+         (_w12i (write-file s-hofa (hof-arena-src)))
+         (_w12j (write-file s-eqa (eq-arena-src)))
+         (_w12k (write-file s-tcd (tc-dual-exp-src)))
+         (_w12l (write-file s-nvec (noar-vec-src)))
+         (_w12m (write-file s-vao (vec-alloc-only-src)))
+         (_w13 (write-file js (verify-js)))
+         (f0 0)
+         (f1 (build-case alien "pure_leaf" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-leaf "--out-obj" (sh/path-join dir "pure_leaf.wasm")) f0))
+         (f2 (build-case alien "mixed_mem" (list "--target" "wasm32-web" "--lib" "--caps" "ffi" "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-mix "--out-obj" (sh/path-join dir "mixed_mem.wasm")) f1))
+         (f3 (build-case alien "mixed_mem_named" (list "--target" "wasm32-web" "--lib" "--caps" "ffi" "--strict-types" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-mix "--out-obj" (sh/path-join dir "mixed_mem_named.wasm")) f2))
+         (f4 (build-case alien "clo_bytes" (list "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-no-eh" "--wasm-strip" "--verify-ir" "--file" s-clo "--out-obj" (sh/path-join dir "clo_bytes.wasm")) f3))
+         (f5 (build-case alien "gc_o1" (list "--target" "wasm32-web" "--lib" "-O1" "--wasm-embedded" "--verify-ir" "--file" s-gc "--out-obj" (sh/path-join dir "gc_o1.wasm")) f4))
+         (f6 (build-case alien "gc_o2" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" s-gc "--out-obj" (sh/path-join dir "gc_o2.wasm")) f5))
+         (f7 (build-case alien "wasi_o1" (list "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" s-wasi "--out-obj" (sh/path-join dir "wasi_o1.wasm")) f6))
+         (f8 (build-case alien "wasi_cmp" (list "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--wasm-strip" "--verify-ir" "--file" s-wasi "--out-obj" (sh/path-join dir "wasi_cmp.wasm")) f7))
+         (f9 (build-case alien "emb_dsp" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" (sh/path-join dir "emb_dsp.wasm")) f8))
+         (f10 (build-case alien "emb_fsm" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" "examples/wasm_embedded/interlock_fsm.aln" "--out-obj" (sh/path-join dir "emb_fsm.wasm")) f9))
+         (f11 (build-case alien "emb_crc" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" "examples/wasm_embedded/crc8_frame.aln" "--out-obj" (sh/path-join dir "emb_crc.wasm")) f10))
+         (f12 (build-case alien "emb_pwr" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" "examples/wasm_embedded/power_budget.aln" "--out-obj" (sh/path-join dir "emb_pwr.wasm")) f11))
+         (f13 (build-case alien "w7_gaps" (list "--target" "wasm32-web" "--lib" "--lib-dir" "tests/ml_mobile" "--caps" "none" "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-gaps "--out-obj" (sh/path-join dir "w7_gaps.wasm")) f12))
+         (f14 (build-case alien "w7_lib" (list "--target" "wasm32-web" "--lib" "--lib-dir" "lib" "--caps" "ffi" "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" "tests/ml_mobile/w7_lib_entry.aln" "--out-obj" (sh/path-join dir "w7_lib.wasm")) f13))
+         (f15 (build-case alien "mixed_oom" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--wasm-max-pages" "2" "--gc-size" "16384" "--verify-ir" "--file" s-oom "--out-obj" (sh/path-join dir "mixed_oom.wasm")) f14))
+         (f16 (build-case alien "symfree_wasi" (list "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--wasm-strip" "--verify-ir" "--file" s-sfwasi "--out-obj" (sh/path-join dir "symfree_wasi.wasm")) f15))
+         (f17 (build-case alien "symfree_eh" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-sflib "--out-obj" (sh/path-join dir "symfree_eh.wasm")) f16))
+         (f18 (build-case alien "symfree_noeh" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-strip" "--verify-ir" "--file" s-sflib "--out-obj" (sh/path-join dir "symfree_noeh.wasm")) f17))
+         (f19 (build-case alien "f32_slow_eh" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-f32s "--out-obj" (sh/path-join dir "f32_slow_eh.wasm")) f18))
+         (f20 (build-case alien "f32_slow_noeh" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-strip" "--verify-ir" "--file" s-f32s "--out-obj" (sh/path-join dir "f32_slow_noeh.wasm")) f19))
+         (f21 (build-case alien "diamond_w" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-strip" "--verify-ir" "--file" s-diam "--out-obj" (sh/path-join dir "diamond_w.wasm")) f20))
+         (f22 (build-case alien "big_root_w" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" s-bigw "--out-obj" (sh/path-join dir "big_root_w.wasm")) f21))
+         (f22a (build-case alien "retg_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O1" "--verify-ir" "--file" s-retg "--out-obj" (sh/path-join dir "retg_o1.wasm")) f22))
+         (f22b (build-case alien "retg_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-retg "--out-obj" (sh/path-join dir "retg_o2.wasm")) f22a))
+         (f22c (build-case alien "mcu_i32" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-mi32 "--out-obj" (sh/path-join dir "mcu_i32.wasm")) f22b))
+         (f22d (build-case alien "shift_edge" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-shft "--out-obj" (sh/path-join dir "shift_edge.wasm")) f22c))
+         (f22e (build-case alien "lcol_emb1" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-lcol "--out-obj" (sh/path-join dir "lcol_emb1.wasm")) f22d))
+         (f22f (build-case alien "lcol_cmp" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact" "--wasm-no-eh" "-O2" "--verify-ir" "--file" s-lcol "--out-obj" (sh/path-join dir "lcol_cmp.wasm")) f22e))
+         (f22g (build-case alien "leaf_cptr" (list "--target" "wasm32-web" "--lib" "--caps" "ffi" "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-cptr "--out-obj" (sh/path-join dir "leaf_cptr.wasm")) f22f))
+         (f22h (build-case alien "leaf_cptr_named" (list "--target" "wasm32-web" "--lib" "--caps" "ffi" "--strict-types" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-cptr "--out-obj" (sh/path-join dir "leaf_cptr_named.wasm")) f22g))
+         (f22i (build-case alien "arena_nest" (list "--target" "wasm32-web" "--lib" "--strict-types" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call" "--verify-ir" "--file" s-anest "--out-obj" (sh/path-join dir "arena_nest.wasm")) f22h))
+         (f22j (build-case alien "int_f64_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-compact" "--wasm-no-eh" "--verify-ir" "--file" s-if64 "--out-obj" (sh/path-join dir "int_f64_o1.wasm")) f22i))
+         (f22k (build-case alien "int_f64_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--verify-ir" "--file" s-if64 "--out-obj" (sh/path-join dir "int_f64_o2.wasm")) f22j))
+         (f22l (build-case alien "hof_arena" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--verify-ir" "--file" s-hofa "--out-obj" (sh/path-join dir "hof_arena.wasm")) f22k))
+         (f22m (build-case alien "eq_arena_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-compact" "--verify-ir" "--file" s-eqa "--out-obj" (sh/path-join dir "eq_arena_o1.wasm")) f22l))
+         (f22n (build-case alien "eq_arena_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-eqa "--out-obj" (sh/path-join dir "eq_arena_o2.wasm")) f22m))
+         (f22o (build-case alien "tc_dual_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-compact" "--verify-ir" "--file" s-tcd "--out-obj" (sh/path-join dir "tc_dual_o1.wasm")) f22n))
+         (f22p (build-case alien "tc_dual_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-compact" "--verify-ir" "--file" s-tcd "--out-obj" (sh/path-join dir "tc_dual_o2.wasm")) f22o))
+         (f22q (build-case alien "noar_vec" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--wasm-strip" "--wasm-compact" "--wasm-max-pages" "2" "--gc-size" "16384" "--verify-ir" "--file" s-nvec "--out-obj" (sh/path-join dir "noar_vec.wasm")) f22p))
+         (f22r (build-case alien "vec_alloc_only" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" s-vao "--out-obj" (sh/path-join dir "vec_alloc_only.wasm")) f22q))
+         (f22s (build-case alien "vec_alloc_only_named" (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact" "--verify-ir" "--file" s-vao "--out-obj" (sh/path-join dir "vec_alloc_only_named.wasm")) f22r))
+         (node (sh/which "node"))
+         (bun (sh/which "bun"))
+         (f23 (cond
+                ((fx> f22s 0) f22s)
+                ((null node) (progn (print "  [SKIP] node not found") f22s))
+                (t (let ((r (sh/exec-cmd (list node js dir) "")))
+                     (chk-err-indented (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
+                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22s)))))
+         (f24 (cond
+                ((fx> f22s 0) f23)
+                ((null bun) (progn (print "  [SKIP] bun not found") f23))
+                (t (let ((r (sh/exec-cmd (list bun js dir) "")))
+                     (chk-err-indented (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
+                       "bun live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f23)))))
+         (_rm (sh/rm-rf dir)))
+    (print (cat "=== wasm32_lib_mcu_size_diet_test: FAIL=" (str f24) " ==="))
+    (if (fx= f24 0) 0 1)))

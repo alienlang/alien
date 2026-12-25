@@ -3,7 +3,7 @@
 ;; non-fixnum raw-bit preservation across native GC collections, and cold-call loops.
 ;; Note: Phase 23 `modes=` checks value & GC64K parity without `--verify-ir`; the
 ;; strict fail-before x86-64/AArch64/Wasm32 `-O2 --verify-ir` + GC-stress gate is
-;; wired in `tests/multi_target/awfy_opt_soundness_test.aln` (`aos-check-w154-cold-sink`),
+;; wired in `tests/multi_target/optimizer/awfy_opt_soundness_test.aln` (`aos-check-w154-cold-sink`),
 ;; with AIR-L unit/mutant pins in `tests/compiler/selftest/xa_air_opt_selftest_d.aln`.
 
 (def- slow-other ((k i64) (d i64)) -> i64

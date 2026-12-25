@@ -1,0 +1,265 @@
+;;; tests/multi_target/leaf_cabi/leaf_cabi_g2w3.aln -- Wave G2-3 leaf C-ABI 3-arch parity, MT, and fuzz suite:
+;;;   1. Section 6.3 qualify.aln --obj across x86-64-linux, aarch64-linux, and x86-64-pc-windows-msvc --win64-leaf-tier2
+;;;      (100% 3-arch tier parity: 8 Tier-1 + 3 Tier-2 + 2 fail-closed Tier-0 negative controls).
+;;;   2. Live fast-vs-slow == C-ref parity, real 9-arg Tier-2 bailouts, coalesced signed 61-bit i64 boundary sweeps,
+;;;      8-thread MT & 4,096-iter fuzz on hosted x86-64-linux (gs:), --lib-tc=r15, and android; plus core 11/11 fast-path
+;;;      parity (live 9th arg, mixed-FP & 2^59-1) on aarch64-linux --lib via a freestanding C host under qemu-aarch64.
+;;;   3. Live Win64 COFF ms_abi execution (--win64-leaf-tier2): zero TlsGetValue, LastError preserved, real bailouts.
+
+(module leaf_cabi_g2w3
+  (import sh :as sh)
+  (import str :as s)
+  (export g2w3-run)
+
+  (def g2w3-chk (st name ok) !io
+    (if ok
+      (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st) (nth 3 st)))
+      (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st) (nth 3 st)))))
+
+  (def g2w3-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1) (nth 3 st))))
+
+  (def g2w3-opt-skip (st name tool) !io
+    (progn (print (cat "  [SKIP] " name ": " tool " not found"))
+           (list (nth 0 st) (nth 1 st) (nth 2 st) (fx+ (nth 3 st) 1))))
+
+  (def g2w3-run-cmd (argv) (!fs-ro !exec) (sh/exec-timeout 180 nil argv ""))
+  (def g2w3-ok-p (r) (fx= (at r 0) 0))
+  (def g2w3-out (r) (cat (at r 1) (at r 2)))
+  (def g2w3-fix () "tests/multi_target/fixtures/leaf_cabi")
+
+  (def g2w3-tool (env names fbs) (!fs-ro !exec)
+    (let ((v (sh/getenv env))) (if (and (stringp v) (sh/file-p v)) v (g2w3-tool-scan names fbs))))
+  (def g2w3-tool-scan (names fbs) (!fs-ro !exec)
+    (cond
+      ((pairp names) (let ((p (sh/which (car names)))) (if (and (stringp p) (fx> (len p) 0)) p (g2w3-tool-scan (cdr names) fbs))))
+      ((pairp fbs) (if (sh/file-p (car fbs)) (car fbs) (g2w3-tool-scan nil (cdr fbs))))
+      (t nil)))
+
+  (def g2w3-build-res (alien src tgt flags out) (!fs-ro !exec)
+    (g2w3-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
+
+  (def g2w3-expect ()
+    "g2w3_ptr4_sum=1,g2w3_two_ptr_sum=1,g2w3_two_ptr_r0=1,g2w3_f64_to_i64=1,g2w3_f64_near_p53=1,g2w3_nine_arg_t2=2,g2w3_nine_arg_used_t2=2,g2w3_nine_arg_live9_t2=2,g2w3_six_i64_coal=1,g2w3_four_i64_w64=1,g2w3_mixed_fp_i64=1,g2w3_neg_fp_then_bail=0,g2w3_neg_unbounded_ptr=0")
+
+  (def g2w3-slow-names ()
+    '("g2w3_ptr4_sum" "g2w3_two_ptr_sum" "g2w3_two_ptr_r0" "g2w3_f64_to_i64"
+      "g2w3_f64_near_p53" "g2w3_nine_arg_t2" "g2w3_nine_arg_used_t2"
+      "g2w3_nine_arg_live9_t2" "g2w3_six_i64_coal" "g2w3_four_i64_w64" "g2w3_mixed_fp_i64"))
+
+  (def g2w3-slow-flags-loop (ns acc)
+    (if (null ns)
+      (append acc '("--redefine-sym=alien_lib_init=cabi_lib_init"
+                    "--redefine-sym=alien_last_error=cabi_last_error"
+                    "--redefine-sym=alien_lib_thread_detach=cabi_lib_thread_detach"
+                    "--redefine-sym=alien_lib_shutdown=cabi_lib_shutdown"))
+      (let ((n (car ns)))
+        (g2w3-slow-flags-loop (cdr ns)
+          (cons (cat "--globalize-symbol=xa_lf_slow_" n)
+            (cons (cat "--globalize-symbol=lf_slow_" n)
+              (cons (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n) acc)))))))
+
+  (def g2w3-slow-flags () (g2w3-slow-flags-loop (g2w3-slow-names) nil))
+
+  (def g2w3-qualify (st alien dir tag tgt extra) (!io !fs-ro !exec)
+    (let* ((src (cat (g2w3-fix) "/pc_g2w3.aln"))
+           (obj (cat dir "/g2w3_q_" tag ".o"))
+           (arun (cat alien "-run"))
+           (br (g2w3-build-res alien src tgt
+                 (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (qr (if (g2w3-ok-p br)
+                 (g2w3-run-cmd (list arun "--lib-dir" "lib" "bench/leaf_cabi/qualify.aln" "--obj" obj (g2w3-expect)))
+                 br))
+           (ok (and (g2w3-ok-p br) (g2w3-ok-p qr) (s/contains (at qr 1) "FAIL=0"))))
+      (if (not ok) (print (cat "    g2w3-qualify-" tag ": rc=" (str (at qr 0)) " " (s/trim (g2w3-out qr)))) nil)
+      (g2w3-chk st (cat "G2W3 qualify " tgt ": 11/11 promoted (8 T1 + 3 T2 + 2 neg T0), 0 calls/TC in fast, metadata & unwind clean") ok)))
+
+  (def g2w3-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
+    (let* ((src (cat (g2w3-fix) "/pc_g2w3.aln"))
+           (host (cat (g2w3-fix) "/host_g2w3.aln"))
+           (stub (cat (g2w3-fix) "/cabi_x64_stub.c"))
+           (hobj (cat dir "/g2w3_x64_host.o"))
+           (obj (cat dir "/g2w3_" tag ".o"))
+           (gobj (cat dir "/g2w3_" tag "_g.o"))
+           (exe (cat dir "/g2w3_" tag "_exe"))
+           (br (g2w3-build-res alien src tgt
+                 (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
+           (hr (cond ((not (g2w3-ok-p br)) br)
+                     ((sh/file-p hobj) (vec 0 "" ""))
+                     (t (g2w3-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib" "--lib-prefix" "mt_"
+                                        "--lib-dir" (g2w3-fix) "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
+           (gr (if (g2w3-ok-p hr) (g2w3-run-cmd (append (cons oc (g2w3-slow-flags)) (list obj gobj))) hr))
+           (lr (if (g2w3-ok-p gr) (g2w3-run-cmd (list gcc "-std=gnu11" "-O2" "-DCABI_MT_LIB_HOST" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
+           (rx (if (g2w3-ok-p lr) (g2w3-run-cmd (list exe)) lr))
+           (ok (and (g2w3-ok-p lr) (g2w3-ok-p rx) (s/contains (at rx 1) "G2W3_OK"))))
+      (if (not ok) (print (cat "    g2w3-" tag ": rc=" (str (at rx 0)) " " (s/trim (g2w3-out rx)))) nil)
+      (g2w3-chk st (cat "G2W3 live " tag ": --verify-ir, 11/11 fast == slow == C ref, 9-arg T2 + mixed-FP & 61b sweep, 8T MT + fuzz") ok)))
+
+  (def g2w3-live-a64 (st alien dir) (!io !fs-ro !exec)
+    (let* ((oc (g2w3-tool "A64_OBJCOPY" '("llvm-objcopy" "aarch64-linux-gnu-objcopy")
+                 '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/aarch64-linux-gnu-objcopy")))
+           (clang (g2w3-tool "CLANG" '("clang") '("/opt/llvm/bin/clang" "/usr/bin/clang")))
+           (lld (g2w3-tool "LLD" '("ld.lld") '("/opt/llvm/bin/ld.lld" "/usr/bin/ld.lld")))
+           (qemu (sh/find-qemu-aarch64)))
+      (if (or (null oc) (null clang) (null lld) (null qemu))
+        (let ((req (sh/getenv "ALIEN_CERTIFY_A64")))
+          (if (and (stringp req) (not (equal req "")) (not (equal req "0")))
+            (g2w3-chk st "G2W3 live aarch64-linux (qemu-aarch64): required by ALIEN_CERTIFY_A64" nil)
+            (g2w3-opt-skip st "G2W3 live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")))
+        (let* ((src (cat (g2w3-fix) "/pc_g2w3.aln"))
+               (host (cat (g2w3-fix) "/host_g2w3.aln"))
+               (stub (cat (g2w3-fix) "/cabi_a64_stub.c"))
+               (obj (cat dir "/g2w3_a64.o"))
+               (gobj (cat dir "/g2w3_a64_g.o"))
+               (hobj (cat dir "/g2w3_a64_h.o"))
+               (sobj (cat dir "/g2w3_a64_stub.o"))
+               (exe (cat dir "/g2w3_a64_exe"))
+               (br (g2w3-build-res alien src "aarch64-linux"
+                     '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
+               (gr (if (g2w3-ok-p br) (g2w3-run-cmd (append (cons oc (g2w3-slow-flags)) (list obj gobj))) br))
+               (hr (if (g2w3-ok-p gr)
+                     (g2w3-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (g2w3-fix)
+                                     "--caps" "io,ffi" "--out-obj" hobj "--file" host))
+                     gr))
+               (cr (if (g2w3-ok-p hr)
+                     (g2w3-run-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding"
+                                         "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c" stub "-o" sobj))
+                     hr))
+               (lr (if (g2w3-ok-p cr) (g2w3-run-cmd (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe sobj hobj gobj)) cr))
+               (rx (if (g2w3-ok-p lr) (g2w3-run-cmd (list qemu exe)) lr))
+               (ok (and (g2w3-ok-p lr) (g2w3-ok-p rx) (s/contains (at rx 1) "G2W3_OK"))))
+          (if (not ok) (print (cat "    g2w3-a64: rc=" (str (at rx 0)) " " (s/trim (g2w3-out rx)))) nil)
+          (g2w3-chk st "G2W3 live aarch64-linux --lib (qemu-aarch64 freestanding C host): --verify-ir, 11/11 fast paths (live 9th arg, mixed-FP & 2^59-1)" ok)))))
+
+  (def g2w3-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
+    (let* ((src (cat (g2w3-fix) "/pc_g2w3.aln"))
+           (host (cat (g2w3-fix) "/host_g2w3_win64.aln"))
+           (bridge (cat (g2w3-fix) "/win64_msabi_bridge.c"))
+           (obj (cat dir "/g2w3_w64.o"))
+           (hobj (cat dir "/g2w3_w64_host.o"))
+           (exe (cat dir "/g2w3_w64_exe"))
+           (br (g2w3-build-res alien src "x86-64-pc-windows-msvc"
+                 '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--win64-leaf-tier2") obj))
+           (hr (if (g2w3-ok-p br)
+                 (g2w3-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (g2w3-fix)
+                                 "--caps" "io,fs-ro,ffi" "--out-obj" hobj "--file" host))
+                 br))
+           (cr (if (g2w3-ok-p hr) (g2w3-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-pthread" "-o" exe hobj bridge "-lm")) hr))
+           (rx (if (g2w3-ok-p cr) (g2w3-run-cmd (list exe obj)) cr))
+           (ok (and (g2w3-ok-p cr) (g2w3-ok-p rx) (s/contains (at rx 1) "G2W3_WIN64_OK"))))
+      (if (not ok) (print (cat "    g2w3-win64: rc=" (str (at rx 0)) " " (s/trim (g2w3-out rx)))) nil)
+      (g2w3-chk st "G2W3 live Win64 COFF ms_abi (--win64-leaf-tier2): --verify-ir, 11/11 zero-TlsGetValue + LastError + full 61b sweep" ok)))
+
+  ;; Extract the disassembly slice for symbol `<sym>:` from `objdump -d` output `txt` (up to the next blank line).
+  (def- g2w6-sym-dis (txt sym)
+    (let* ((hdr (cat "<" sym ">:"))
+           (i (s/index-of txt hdr)))
+      (if (< i 0) ""
+        (let* ((tail (sub txt i (len txt)))
+               (j (s/index-of tail "\n\n")))
+          (if (< j 0) tail (sub tail 0 j))))))
+
+  ;; Wave G2-6 live AVX2 8-wide i32 loop vectorizer execution differential test (bswap32/vpshufb, overlap -48..+48, unaligned, high-bit u32).
+  (def g2w6-live-avx2-vec (st alien gcc dir) (!io !fs-ro !fs !exec)
+    (let* ((src-f (cat dir "/g2w6_avx2.aln"))
+           (obj-f (cat dir "/g2w6_avx2.o"))
+           (host-f (cat dir "/g2w6_avx2_host.c"))
+           (exe-f (cat dir "/g2w6_avx2_exe"))
+           (aln-src
+             (cat "(def- diff-lp ((a int) (b int) (d int) (i i64) (n i64)) -> i64 (!ffi)\n"
+                  "  (if (fx>= i n) n\n"
+                  "    (let ((va (fxand (ffi-read-u32-be a (fx* i 4)) 1073741823))\n"
+                  "          (vb (fxand (ffi-read-u32-be b (fx* i 4)) 1073741823)))\n"
+                  "      (progn (ffi-write-i32 d (fx* i 4) (fx- va vb))\n"
+                  "             (diff-lp a b d (fx+ i 1) n)))))\n"
+                  "(def diff32 ((a int) (b int) (d int) (n i64)) -> i64 (!ffi)\n"
+                  "  (if (and (> a 0) (> b 0) (> d 0) (fx>= n 0) (fx<= n 65536)) (diff-lp a b d 0 n) -1))\n"
+                  "(export-c \"g2w6_diff32\" diff32 ((a c-ptr) (b c-ptr) (d c-ptr) (n i32)) -> i64)\n"
+                  "(def- xor-lp ((a int) (b int) (d int) (i i64) (n i64)) -> i64 (!ffi)\n"
+                  "  (if (fx>= i n) n\n"
+                  "    (let ((va (ffi-read-u32-be a (fx* i 4)))\n"
+                  "          (vb (ffi-read-u32 b (fx* i 4))))\n"
+                  "      (progn (ffi-write-i32 d (fx* i 4) (fxxor va vb))\n"
+                  "             (xor-lp a b d (fx+ i 1) n)))))\n"
+                  "(def xor32 ((a int) (b int) (d int) (n i64)) -> i64 (!ffi)\n"
+                  "  (if (and (> a 0) (> b 0) (> d 0) (fx>= n 0) (fx<= n 65536)) (xor-lp a b d 0 n) -1))\n"
+                  "(export-c \"g2w6_xor32\" xor32 ((a c-ptr) (b c-ptr) (d c-ptr) (n i32)) -> i64)\n"))
+           (c-src
+             (cat "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+                  "extern int alien_lib_init(void);\nextern void alien_lib_shutdown(void);\n"
+                  "extern int64_t g2w6_diff32(const void *a, const void *b, void *d, int32_t n);\n"
+                  "extern int64_t g2w6_xor32(const void *a, const void *b, void *d, int32_t n);\n"
+                  "static uint32_t bs32(uint32_t v){ return ((v&0xffu)<<24)|(((v>>8)&0xffu)<<16)|(((v>>16)&0xffu)<<8)|((v>>24)&0xffu); }\n"
+                  "static void fill(uint8_t *p, size_t n, uint32_t seed){ for(size_t i=0;i<n;i++){ seed=seed*1664525u+1013904223u; p[i]=(uint8_t)(seed>>24); } }\n"
+                  "int main(void){\n"
+                  "  if(alien_lib_init()!=0) return 1;\n"
+                  "  uint8_t a[512], b[512], out[512], ref[512];\n"
+                  "  for(int n=0; n<=64; n++){\n"
+                  "    for(int align=0; align<4; align++){\n"
+                  "      fill(a, sizeof(a), (uint32_t)(n*17 + align*3 + 1));\n"
+                  "      fill(b, sizeof(b), (uint32_t)(n*29 + align*5 + 11));\n"
+                  "      memcpy(out, a, sizeof(a)); memcpy(ref, a, sizeof(a));\n"
+                  "      for(int i=0;i<n;i++){ uint32_t va, vb; memcpy(&va, a+align+i*4, 4); memcpy(&vb, b+align+i*4, 4); uint32_t r = (bs32(va)&0x3fffffffu) - (bs32(vb)&0x3fffffffu); memcpy(ref+align+i*4, &r, 4); }\n"
+                  "      if(g2w6_diff32(a+align, b+align, out+align, n) != n) return 2;\n"
+                  "      if(memcmp(out, ref, sizeof(a)) != 0) return 3;\n"
+                  "      fill(a, sizeof(a), (uint32_t)(n*31 + align + 7));\n"
+                  "      fill(b, sizeof(b), (uint32_t)(n*43 + align + 19));\n"
+                  "      memcpy(out, a, sizeof(a)); memcpy(ref, a, sizeof(a));\n"
+                  "      for(int i=0;i<n;i++){ uint32_t va, vb; memcpy(&va, a+align+i*4, 4); memcpy(&vb, b+align+i*4, 4); uint32_t r = bs32(va) ^ vb; memcpy(ref+align+i*4, &r, 4); }\n"
+                  "      if(g2w6_xor32(a+align, b+align, out+align, n) != n) return 4;\n"
+                  "      if(memcmp(out, ref, sizeof(a)) != 0) return 5;\n"
+                  "    }\n"
+                  "  }\n"
+                  "  for(int off=-48; off<=48; off+=4){\n"
+                  "    fill(a, sizeof(a), (uint32_t)(off + 100)); fill(b, sizeof(b), (uint32_t)(off + 300)); memcpy(ref, a, sizeof(a));\n"
+                  "    for(int i=0;i<37;i++){ uint32_t va, vb; memcpy(&va, ref+64+i*4, 4); memcpy(&vb, b+64+i*4, 4); uint32_t r = bs32(va) ^ vb; memcpy(ref+64+off+i*4, &r, 4); }\n"
+                  "    if(g2w6_xor32(a+64, b+64, a+64+off, 37) != 37) return 6;\n"
+                  "    if(memcmp(a, ref, sizeof(a)) != 0) return 7;\n"
+                  "  }\n"
+                  "  alien_lib_shutdown(); puts(\"G2W6_AVX2_OK\"); return 0;\n"
+                  "}\n"))
+           (_ (write-file src-f aln-src))
+           (_ (write-file host-f c-src))
+           (br (g2w3-build-res alien src-f "x86-64-linux" '("-O2" "--lib" "--caps" "ffi" "--verify-ir") obj-f))
+           (od (g2w3-tool "OBJDUMP" '("llvm-objdump" "objdump") '("/usr/bin/objdump" "/opt/llvm/bin/llvm-objdump")))
+           (s1
+             (cond
+               ((not (g2w3-ok-p br))
+                (g2w3-chk st "G2W6 AVX2 per-symbol disassembly (xa_lf_fast_g2w6_diff32 & xa_lf_fast_g2w6_xor32)" nil))
+               ((null od)
+                (g2w3-opt-skip st "G2W6 AVX2 per-symbol disassembly" "objdump"))
+               (t
+                (let* ((dr (g2w3-run-cmd (list od "-d" obj-f)))
+                       (txt (if (g2w3-ok-p dr) (at dr 1) ""))
+                       (d-diff (g2w6-sym-dis txt "xa_lf_fast_g2w6_diff32"))
+                       (d-xor (g2w6-sym-dis txt "xa_lf_fast_g2w6_xor32"))
+                       (dok (and (g2w3-ok-p dr)
+                                 (s/contains d-diff "vpshufb") (s/contains d-diff "vmovdqu") (s/contains d-diff "vpsubd")
+                                 (s/contains d-xor "vpshufb") (s/contains d-xor "vmovdqu") (s/contains d-xor "vpxor"))))
+                  (if (not dok) (print (cat "    g2w6-avx2-dis: diff=" (str (len d-diff)) " xor=" (str (len d-xor)))) nil)
+                  (g2w3-chk st "G2W6 AVX2 per-symbol disassembly (xa_lf_fast_g2w6_diff32 & xa_lf_fast_g2w6_xor32)" dok)))))
+           (cr (if (g2w3-ok-p br) (g2w3-run-cmd (list gcc "-std=gnu11" "-O2" "-o" exe-f host-f obj-f "-lm" "-pthread")) br))
+           (rx (if (g2w3-ok-p cr) (g2w3-run-cmd (list exe-f)) cr))
+           (ok (and (g2w3-ok-p br) (g2w3-ok-p cr) (g2w3-ok-p rx) (s/contains (at rx 1) "G2W6_AVX2_OK"))))
+      (if (not ok) (print (cat "    g2w6-avx2: rc=" (str (at rx 0)) " " (s/trim (g2w3-out rx)))) nil)
+      (g2w3-chk s1 "G2W6 live x86-64 AVX2 8-wide i32 loop vectorizer (diff32/xor32 vpshufb, overlap -48..+48, unaligned, high-bit u32)" ok)))
+
+  ;; Run the Wave G2-3/G2-6 leaf C-ABI multi-target qualification and live execution checks.
+  (def g2w3-run (st _comp alien dir) (!io !fs-ro !fs !exec)
+    (let* ((s1 (g2w3-qualify st alien dir "x64" "x86-64-linux" nil))
+           (s2 (g2w3-qualify s1 alien dir "a64" "aarch64-linux" nil))
+           (s3 (g2w3-qualify s2 alien dir "w64" "x86-64-pc-windows-msvc" '("--win64-leaf-tier2")))
+           (oc (g2w3-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/opt/llvm/bin/llvm-objcopy")))
+           (gcc (g2w3-tool "CC" '("gcc" "cc") '("/usr/bin/gcc" "/usr/bin/cc")))
+           (s4 (if (or (null oc) (null gcc)) (g2w3-skip s3 "G2W3 live sysv" "objcopy or gcc")
+                 (g2w3-live-x64 s3 alien oc gcc dir "sysv" "x86-64-linux" nil)))
+           (s5 (if (or (null oc) (null gcc)) (g2w3-skip s4 "G2W3 live r15" "objcopy or gcc")
+                 (g2w3-live-x64 s4 alien oc gcc dir "r15" "x86-64-linux" '("--lib-tc=r15"))))
+           (s6 (if (or (null oc) (null gcc)) (g2w3-skip s5 "G2W3 live android" "objcopy or gcc")
+                 (g2w3-live-x64 s5 alien oc gcc dir "android" "x86-64-linux-android" nil)))
+           (s7 (g2w3-live-a64 s6 alien dir))
+           (s8 (if (null gcc) (g2w3-skip s7 "G2W3 live Win64 COFF ms_abi" "gcc")
+                 (g2w3-live-win64 s7 alien gcc dir))))
+      (if (null gcc) (g2w3-skip s8 "G2W6 live AVX2 8-wide i32 vectorizer" "gcc")
+        (g2w6-live-avx2-vec s8 alien gcc dir)))))

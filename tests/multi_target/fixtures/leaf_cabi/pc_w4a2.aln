@@ -1,5 +1,5 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/pc_w4a2.aln -- Wave 4A-2 + B0 (Wave 4A-1b) multi-target kernels for
-;;; tests/multi_target/leaf_cabi_test.aln (docs/ALIEN-LEAF-CABI-DESIGN.md Section 3.7, Tests #4i, #10, #15d).
+;;; tests/multi_target/leaf_cabi/leaf_cabi_test.aln (docs/ALIEN-LEAF-CABI-DESIGN.md Section 3.7, Tests #4i, #10, #15d).
 ;;; Built with -O2 --lib --strict-c-abi --strict-types --caps ffi --shake.
 
 ;; Test #15d: Section 6.1 u64_hash_16 (Wave 4A-2 Tier 1 framed helper splice).

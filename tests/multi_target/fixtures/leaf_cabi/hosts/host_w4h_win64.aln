@@ -1,0 +1,165 @@
+;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w4h_win64.aln
+;;; Pure-Alien live Win64 COFF ms_abi parity host for pc_w4h.aln (--win64-leaf-tier2).
+;;; Proves zero TlsGetValue & LastError preservation on all 15 promoted leaves,
+;;; real Tier-2 bailouts (crc32c > 256B and multiarg overflow), and exact Tier-0 controls.
+
+(import win64_coff_loader :as w)
+
+;; Fill 1024-byte buffer with (i * 37 + 19) & 255.
+(def- fill-in ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 1024)
+    0
+    (progn
+      (ffi-write-u8 p i (fxand (fx+ (fx* i 37) 19) 255))
+      (fill-in p (fx+ i 1)))))
+
+;; Bitwise reference CRC32C over p[0..n).
+(def- crc-bits ((c int) (b i64)) -> int
+  (if (fx>= b 8)
+    c
+    (let ((nc (if (not (= (u64-and c 1) 0))
+                (u64-xor (u64-shr c 1) 2197175160)
+                (u64-shr c 1))))
+      (crc-bits nc (fx+ b 1)))))
+
+(def- ref-crc32c ((p int) (i i64) (n i64) (c int)) -> int !ffi
+  (if (fx>= i n)
+    (u64-xor c 4294967295)
+    (ref-crc32c p (fx+ i 1) n (crc-bits (u64-xor c (ffi-read-u8 p i)) 0))))
+
+;; Compare FFI buffer p[0..n) against Alien string s.
+(def- buf-eq-str ((p int) (s str) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 p i) (byte s i)) (buf-eq-str p s (fx+ i 1) n))
+    (t nil)))
+
+;; Compare two FFI buffers a[0..n) and b[0..n).
+(def- buf-eq-buf ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (buf-eq-buf a b (fx+ i 1) n))
+    (t nil)))
+
+;; Verify fast call returned want with zero TlsGetValue calls and LastError 0x13572468 preserved.
+(def- win-fast ((msg str) (got int) (want int) (t0 i64)) -> bool (!io !ffi)
+  (w/w64-chk-eq got want msg)
+  (w/w64-chk-eq (w/w64-get-tls-calls) t0 (cat msg " tls"))
+  (w/w64-chk-eq (w/w64-get-last-err) 324478056 (cat msg " lasterr")))
+
+;; Verify bailout call returned want with TlsGetValue count strictly increased.
+(def- win-bail ((msg str) (got int) (want int) (b0 i64)) -> bool (!io !ffi)
+  (w/w64-chk-eq got want msg)
+  (w/w64-chk (> (w/w64-get-tls-calls) b0) (cat msg " bail tls")))
+
+;; Run all 15 W4H fast paths, 2 Tier-2 bailouts, and 2 Tier-0 negative controls.
+(def- run-w4h ((img any) (bloom int) (in-a int) (out int)) -> i64 (!io !ffi)
+  (let* ((f-bloom (w/coff-find img "w4h_bloom_probe"))
+         (f-crc-s (w/coff-find img "w4h_crc32c_small"))
+         (f-crc-d (w/coff-find img "w4h_crc32c_dyn"))
+         (f-lower (w/coff-find img "w4h_ascii_lower"))
+         (f-u16 (w/coff-find img "w4h_hdr_u16_le_be"))
+         (f-find (w/coff-find img "w4h_find_byte"))
+         (f-meq (w/coff-find img "w4h_memeq_copy"))
+         (f-hex (w/coff-find img "w4h_hex_encode_lut"))
+         (f-ip4 (w/coff-find img "w4h_ipv4_parse_lut"))
+         (f-b64 (w/coff-find img "w4h_b64_decode_lut"))
+         (f-ip6 (w/coff-find img "w4h_ipv6_parse_lut"))
+         (f-path (w/coff-find img "w4h_path_confine"))
+         (f-hdrs (w/coff-find img "w4h_hdr_scratch"))
+         (f-hist (w/coff-find img "w4h_nibble_hist"))
+         (f-multi (w/coff-find img "w4h_multiarg_compact_skip"))
+         (f-neg1 (w/coff-find img "w4h_neg_escape_scratch"))
+         (f-neg2 (w/coff-find img "w4h_neg_big_scratch"))
+         (s-129 (w/w64-alloc-str "123456789"))
+         (s-hi (w/w64-alloc-str "Hello WORLD!"))
+         (s-sl (w/w64-alloc-str "abcde/fghij"))
+         (s-ip4 (w/w64-alloc-str "10.20.30.40"))
+         (s-b64 (w/w64-alloc-str "SGVsbG8="))
+         (s-ip6 (w/w64-alloc-str "2001:0db8:0000:0042:0000:8a2e:0370:7334"))
+         (s-pth (w/w64-alloc-str "/a/b/../c/./d"))
+         (hx (ffi-alloc-buf 4))
+         (wire (ffi-alloc-buf 6))
+         (ref512 (ref-crc32c in-a 0 512 4294967295))
+         (exp-u16 (+ (fxor (fxshl (ffi-read-u8 in-a 0) 8) (ffi-read-u8 in-a 1))
+                     (fxor (fxshl (ffi-read-u8 in-a 2) 8) (ffi-read-u8 in-a 3)))))
+    (ffi-write-u8 hx 0 222) (ffi-write-u8 hx 1 173) (ffi-write-u8 hx 2 190) (ffi-write-u8 hx 3 239)
+    (ffi-write-u8 wire 0 0) (ffi-write-u8 wire 1 42) (ffi-write-u8 wire 2 1)
+    (ffi-write-u8 wire 3 150) (ffi-write-u8 wire 4 1) (ffi-write-u8 wire 5 4)
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "bloom" (w/w64-call5 f-bloom bloom 64 3735928559 2654435769 4) 1 t0))
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "crc_s" (w/w64-call2 f-crc-s s-129 9) 3808858755 t0))
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "crc_d" (w/w64-call2 f-crc-d s-129 9) 3808858755 t0))
+    (let ((b0 (w/w64-get-tls-calls)))
+      (win-bail "crc_d 512" (w/w64-call2 f-crc-d in-a 512) ref512 b0))
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "lower" (w/w64-call3 f-lower s-hi out 12) 12 t0))
+    (w/w64-chk (buf-eq-str out "hello world!" 0 12) "lower bytes")
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "u16" (w/w64-call3 f-u16 in-a 16 out) exp-u16 t0))
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "find" (w/w64-call3 f-find s-sl 11 47) 5 t0))
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "meq" (w/w64-call4 f-meq in-a in-a out 64) 64 t0))
+    (w/w64-chk (buf-eq-buf out in-a 0 64) "meq bytes")
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "hex" (w/w64-call3 f-hex hx out 4) 8 t0))
+    (w/w64-chk (buf-eq-str out "deadbeef" 0 8) "hex bytes")
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "ip4" (w/w64-call3 f-ip4 s-ip4 11 out) 1 t0))
+    (w/w64-chk (and (fx= (ffi-read-u8 out 3) 10) (fx= (ffi-read-u8 out 2) 20)
+                    (fx= (ffi-read-u8 out 1) 30) (fx= (ffi-read-u8 out 0) 40)) "ip4 bytes")
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "b64" (w/w64-call3 f-b64 s-b64 8 out) 5 t0))
+    (w/w64-chk (buf-eq-str out "Hello" 0 5) "b64 bytes")
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "ip6" (w/w64-call3 f-ip6 s-ip6 39 out) 1 t0))
+    (w/w64-chk (and (fx= (ffi-read-u8 out 0) 32) (fx= (ffi-read-u8 out 1) 1)
+                    (fx= (ffi-read-u8 out 14) 115) (fx= (ffi-read-u8 out 15) 52)) "ip6 bytes")
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "path" (w/w64-call4 f-path s-pth 13 out 64) 6 t0))
+    (w/w64-chk (buf-eq-str out "/a/c/d" 0 6) "path bytes")
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "hdrs" (w/w64-call4 f-hdrs in-a out 48 90) 48 t0))
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "hist" (w/w64-call3 f-hist in-a 64 out) 16 t0))
+    (let ((t0 (progn (w/w64-set-last-err 324478056) (w/w64-get-tls-calls))))
+      (win-fast "multi" (w/w64-call-m10 f-multi wire 6 32 10 2 3 4 5 1.5 2.5) 27 t0))
+    (let ((b0 (w/w64-get-tls-calls)))
+      (win-bail "multi ovf"
+        (w/w64-call-m10 f-multi wire 6 32 576460752303423488 576460752303423488 0 0 0 1.0 1.0)
+        (w/w64-s64->u64 -1) b0))
+    (w/w64-chk-eq (w/w64-call1 f-neg1 0) 0 "neg1 0")
+    (w/w64-chk-eq (w/w64-call1 f-neg1 5) 1 "neg1 5")
+    (w/w64-chk-eq (w/w64-call1 f-neg2 99) 99 "neg2 99")
+    (ffi-free-buf s-129 10)
+    (ffi-free-buf s-hi 13)
+    (ffi-free-buf s-sl 12)
+    (ffi-free-buf s-ip4 12)
+    (ffi-free-buf s-b64 9)
+    (ffi-free-buf s-ip6 40)
+    (ffi-free-buf s-pth 14)
+    (ffi-free-buf hx 4)
+    (ffi-free-buf wire 6)
+    0))
+
+;; Entry point: load Win64 COFF obj from argv[1], run all W4H checks, print W4H_WIN64_OK.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((argv (sys-argv))
+         (_a (w/w64-chk (fx= (len argv) 2) "usage: host_w4h_win64 <obj>"))
+         (img (w/coff-load (nth 1 argv)))
+         (init (w/coff-find img "alien_lib_init"))
+         (_i (w/w64-chk (= (w/w64-call0-i32 init) 0) "init"))
+         (bloom (ffi-alloc-buf 64))
+         (in-a (ffi-alloc-buf 1024))
+         (out (ffi-alloc-buf 256)))
+    (ffi-memset bloom 255 64)
+    (fill-in in-a 0)
+    (run-w4h img bloom in-a out)
+    (ffi-free-buf bloom 64)
+    (ffi-free-buf in-a 1024)
+    (ffi-free-buf out 256)
+    (print "W4H_WIN64_OK")
+    0))

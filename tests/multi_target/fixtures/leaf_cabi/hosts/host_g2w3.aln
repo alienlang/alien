@@ -1,0 +1,250 @@
+;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_g2w3.aln
+;;; Pure-Alien dual-arch (x86-64 glibc + freestanding AArch64) live parity, 61-bit sweep, 8-thread MT, and fuzz host for pc_g2w3.aln.
+
+(import cabi_host_util :as u)
+
+(extern-c c-detach "cabi_lib_thread_detach" () -> i32)
+(extern-c c-shut "cabi_lib_shutdown" () -> i32)
+(extern-c f-ptr4 "g2w3_ptr4_sum" ((p c-ptr) (n i64)) -> i64)
+(extern-c s-ptr4 "lf_slow_g2w3_ptr4_sum" ((p c-ptr) (n i64)) -> i64)
+(extern-c f-two "g2w3_two_ptr_sum" ((p c-ptr) (n i64)) -> i64)
+(extern-c s-two "lf_slow_g2w3_two_ptr_sum" ((p c-ptr) (n i64)) -> i64)
+(extern-c f-r0 "g2w3_two_ptr_r0" ((p c-ptr) (n i64)) -> i64)
+(extern-c s-r0 "lf_slow_g2w3_two_ptr_r0" ((p c-ptr) (n i64)) -> i64)
+(extern-c f-cvt "g2w3_f64_to_i64" ((d i64) (b i64)) -> i64)
+(extern-c s-cvt "lf_slow_g2w3_f64_to_i64" ((d i64) (b i64)) -> i64)
+(extern-c f-p53 "g2w3_f64_near_p53" ((x i64)) -> i64)
+(extern-c s-p53 "lf_slow_g2w3_f64_near_p53" ((x i64)) -> i64)
+(extern-c f-9a "g2w3_nine_arg_t2"
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64) (g c-ptr) (h i64) (i c-ptr)) -> i64)
+(extern-c s-9a "lf_slow_g2w3_nine_arg_t2"
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64) (g c-ptr) (h i64) (i c-ptr)) -> i64)
+(extern-c f-9b "g2w3_nine_arg_used_t2"
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64) (g i64) (h i64) (i c-ptr)) -> i64)
+(extern-c s-9b "lf_slow_g2w3_nine_arg_used_t2"
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64) (g i64) (h i64) (i c-ptr)) -> i64)
+(extern-c f-9c "g2w3_nine_arg_live9_t2"
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64) (g c-ptr) (h i64) (i i64)) -> i64)
+(extern-c s-9c "lf_slow_g2w3_nine_arg_live9_t2"
+  ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64) (g c-ptr) (h i64) (i i64)) -> i64)
+(extern-c f-6i "g2w3_six_i64_coal" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+(extern-c s-6i "lf_slow_g2w3_six_i64_coal" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+(extern-c f-4i "g2w3_four_i64_w64" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+(extern-c s-4i "lf_slow_g2w3_four_i64_w64" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+(extern-c f-mix "g2w3_mixed_fp_i64" ((x f64) (a i64) (y f64) (b i64)) -> i64)
+(extern-c s-mix "lf_slow_g2w3_mixed_fp_i64" ((x f64) (a i64) (y f64) (b i64)) -> i64)
+(extern-c f-neg1 "g2w3_neg_fp_then_bail" ((x f64) (p c-ptr)) -> i64)
+(extern-c f-neg2 "g2w3_neg_unbounded_ptr" ((p c-ptr) (n i64)) -> i64)
+
+;; Independent references matching pc_g2w3.aln.
+(def- ref-ptr-sum-go ((arr int) (i i64) (n4 i64) (acc int)) -> int !ffi
+  (if (fx>= i n4)
+    (u64-and acc 1152921504606846975)
+    (let ((w0 (ffi-read-i64 arr (fx* i 8)))
+          (w1 (ffi-read-i64 arr (fx* (fx+ i 1) 8)))
+          (w2 (ffi-read-i64 arr (fx* (fx+ i 2) 8)))
+          (w3 (ffi-read-i64 arr (fx* (fx+ i 3) 8))))
+      (if (not (= (u64-shr (u64-or (u64-or w0 w1) (u64-or w2 w3)) 40) 0))
+        -2
+        (ref-ptr-sum-go arr (fx+ i 4) n4 (u64+ acc (u64+ (u64+ w0 w1) (u64+ w2 w3))))))))
+
+(def- ref-ptr-sum ((arr int) (n i64)) -> int !ffi
+  (if (or (= arr 0) (fx<= n 0) (fx> n 64)) -1 (ref-ptr-sum-go arr 0 (fxand n -4) 0)))
+
+(def- ref-two-u8-go ((buf int) (o i64) (half i64) (acc i64)) -> i64 !ffi
+  (if (fx>= o half) acc
+    (ref-two-u8-go buf (fx+ o 8) half (fx+ acc (fx+ (ffi-read-u8 buf o) (fx* (ffi-read-u8 buf (fx+ half o)) 3))))))
+
+(def- ref-two-u8 ((buf int) (n i64)) -> i64 !ffi
+  (if (or (= buf 0) (fx<= n 0) (fx> n 64)) -1 (ref-two-u8-go buf 0 (fxshr (fxand n -8) 1) 0)))
+
+(def- in61-p ((v int)) -> bool (and (>= v -1152921504606846976) (<= v 1152921504606846975)))
+(def- low16 ((v int)) -> int (u64-and (if (>= v 0) v (+ 18446744073709551616 v)) 65535))
+
+(def- ref-six-i64 ((a int) (b int) (c int) (d int) (e int) (f int)) -> int
+  (if (and (in61-p a) (in61-p b) (in61-p c) (in61-p d) (in61-p e) (in61-p f))
+    (+ (+ (low16 a) (low16 b)) (+ (+ (low16 c) (low16 d)) (+ (low16 e) (low16 f))))
+    -99))
+
+(def- ref-four-i64 ((a int) (b int) (c int) (d int)) -> int
+  (if (and (in61-p a) (in61-p b) (in61-p c) (in61-p d))
+    (+ (+ (low16 a) (low16 b)) (+ (low16 c) (low16 d)))
+    -88))
+
+(def- ref-mix ((x f64) (a int) (y f64) (b int)) -> int
+  (if (and (in61-p a) (in61-p b))
+    (+ (if (f64> (f64+ x y) 0.0) 7 3) (+ (low16 a) (low16 b)))
+    -66))
+
+;; Core checks run on BOTH x86-64 and freestanding AArch64.
+(def- fill-core-arr ((arr int) (ubuf int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64) 0
+    (progn
+      (ffi-write-i64 arr (fx* i 8) (fx+ (fx* (fx+ i 1) 10007) (fx* (fxand i 7) 97)))
+      (ffi-write-u8 ubuf i (fxand (fx+ (fx* i 19) 5) 255))
+      (fill-core-arr arr ubuf (fx+ i 1)))))
+
+(def- sweep-core-lens ((arr int) (ubuf int) (ls (list i64))) -> i64 (!io !ffi)
+  (if (null ls) 0
+    (let* ((n (car ls)) (exp (ref-ptr-sum arr n)))
+      (u/cabi-chk-eq (f-ptr4 arr n) exp "core ptr4")
+      (u/cabi-chk-eq (f-two arr n) exp "core two")
+      (u/cabi-chk-eq (f-r0 ubuf n) (ref-two-u8 ubuf n) "core r0")
+      (sweep-core-lens arr ubuf (cdr ls)))))
+
+(def- sweep-cvt ((ds (list i64))) -> i64 (!io !ffi)
+  (if (null ds) 0
+    (let* ((d (car ds))
+           (q (f64->int (f64/ 4503599627370496.0 (f64 d))))
+           (s (f64->int (f64+ (f64* (f64 d) 2.5) 0.25))))
+      (u/cabi-chk-eq (f-cvt d 17) (fx+ (fx+ (fxand q 1048575) s) 17) "core cvt")
+      (sweep-cvt (cdr ds)))))
+
+(def- run-core-checks () -> i64 (!io !ffi)
+  (let ((arr (ffi-alloc-buf 512)) (ubuf (ffi-alloc-buf 64))
+        (lo61 -1152921504606846976) (hi61 1152921504606846975))
+    (fill-core-arr arr ubuf 0)
+    (sweep-core-lens arr ubuf '(0 1 4 8 12 16 32 48 60 64 65))
+    (ffi-write-i64 arr 24 4398046511104)
+    (u/cabi-chk-eq (f-ptr4 arr 16) -2 "oob lane3 p4")
+    (u/cabi-chk-eq (f-two arr 16) -2 "oob lane3 two")
+    (ffi-write-i64 arr 24 42)
+    (ffi-write-i64 arr 80 17592186044416)
+    (u/cabi-chk-eq (f-two arr 16) -2 "oob lane10 two")
+    (ffi-write-i64 arr 80 99)
+    (u/cabi-chk (and (= (f-ptr4 0 16) -1) (= (f-two 0 16) -1) (= (f-r0 0 16) -1)) "nulls")
+    (sweep-cvt '(3 7 19 1000 999999))
+    (u/cabi-chk (and (= (f-cvt 2 0) -1) (= (f-cvt 1000001 0) -1)) "cvt oob")
+    (u/cabi-chk-eq (f-p53 9007199254740995) 9007199254740996 "p53a")
+    (u/cabi-chk-eq (f-p53 576460752303423487) 576460752303423489 "p53b")
+    (u/cabi-chk (and (= (f-p53 42) 42) (= (f-p53 -1) -1)) "p53c")
+    (let ((u0 (ffi-read-u8 ubuf 0)))
+      (u/cabi-chk-eq (f-9a ubuf 4 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 (+ ubuf 3)) (+ u0 4) "9a")
+      (u/cabi-chk-eq (f-9a 0 4 ubuf 0 0 0 ubuf 0 ubuf) -1 "9a null")
+      (u/cabi-chk-eq (f-9b ubuf 8 (+ ubuf 1) 1 2 3 100 -15 (+ ubuf 3)) (+ u0 55) "9b")
+      (u/cabi-chk-eq (f-9b ubuf -1 ubuf 0 0 0 1 2 ubuf) -1 "9b neg")
+      (u/cabi-chk-eq (f-9c ubuf 6 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 -1234) (+ u0 -6170) "9c")
+      (u/cabi-chk-eq (f-9c ubuf 6 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 500000) u0 "9c hi"))
+    (u/cabi-chk-eq (f-6i lo61 hi61 0 -1 12345 -67890) (ref-six-i64 lo61 hi61 0 -1 12345 -67890) "6i")
+    (u/cabi-chk-eq (f-4i lo61 hi61 -42 99999) (ref-four-i64 lo61 hi61 -42 99999) "4i")
+    (u/cabi-chk-eq (f-mix 1.5 lo61 -0.25 hi61) (ref-mix 1.5 lo61 -0.25 hi61) "mix1")
+    (u/cabi-chk-eq (f-mix -2.0 123 0.5 -456) (ref-mix -2.0 123 0.5 -456) "mix2")
+    (ffi-free-buf arr 512) (ffi-free-buf ubuf 64)
+    0))
+
+;; 61-bit boundary sweep across every parameter slot of 6-arg, 4-arg, and mixed-FP leaves.
+(def- check-6i-slot ((v int) (a int) (b int) (c int) (d int) (e int) (f int)) -> i64 (!io !ffi)
+  (let ((g (f-6i a b c d e f)) (s (s-6i a b c d e f)) (ex (ref-six-i64 a b c d e f)))
+    (u/cabi-chk (and (= g s) (= g ex)) (cat "6i edge " (str v)))
+    0))
+
+(def- check-4i-slot ((a int) (b int) (c int) (d int)) -> i64 (!io !ffi)
+  (let ((g (f-4i a b c d)) (s (s-4i a b c d)) (ex (ref-four-i64 a b c d)))
+    (u/cabi-chk (and (= g s) (= g ex)) "4i edge")
+    0))
+
+(def- sweep-edges ((es (list int))) -> i64 (!io !ffi)
+  (if (null es) 0
+    (let ((v (car es)))
+      (check-6i-slot v v 2 3 4 5 6) (check-6i-slot v 1 v 3 4 5 6) (check-6i-slot v 1 2 v 4 5 6)
+      (check-6i-slot v 1 2 3 v 5 6) (check-6i-slot v 1 2 3 4 v 6) (check-6i-slot v 1 2 3 4 5 v)
+      (check-4i-slot v 22 33 44) (check-4i-slot 11 v 33 44) (check-4i-slot 11 22 v 44) (check-4i-slot 11 22 33 v)
+      (let ((g0 (f-mix 1.25 v -0.5 29)) (s0 (s-mix 1.25 v -0.5 29)) (e0 (ref-mix 1.25 v -0.5 29))
+            (g1 (f-mix 1.25 17 -0.5 v)) (s1 (s-mix 1.25 17 -0.5 v)) (e1 (ref-mix 1.25 17 -0.5 v)))
+        (u/cabi-chk (and (= g0 s0) (= g0 e0) (= g1 s1) (= g1 e1)) "mix edge"))
+      (sweep-edges (cdr es)))))
+
+;; 8-thread MT + 4,096-iter fuzz worker exported to cabi_x64_stub.c.
+(def- xs64 ((s int)) -> int
+  (let* ((x1 (u64-xor s (u64-shl s 13)))
+         (x2 (u64-xor x1 (u64-shr x1 7))))
+    (u64-xor x2 (u64-shl x2 17))))
+
+(def- fill-rand ((arr int) (ubuf int) (st int) (i i64)) -> int !ffi
+  (if (fx>= i 64) st
+    (let* ((s1 (xs64 st)) (s2 (xs64 s1)))
+      (ffi-write-i64 arr (fx* i 8) (u64-and s1 1099511627775))
+      (ffi-write-u8 ubuf i (u64-and s2 255))
+      (fill-rand arr ubuf s2 (fx+ i 1)))))
+
+(def- mt-loop ((arr int) (ubuf int) (st int) (it i64)) -> i64 !ffi
+  (if (fx>= it 512) 1515852340
+    (let* ((s0 (fill-rand arr ubuf st 0))
+           (s1 (xs64 s0)) (n (mod s1 66)) (er (ref-ptr-sum arr n))
+           (s2 (xs64 s1)) (a (- (u64-and s2 281474976710655) 140737488355328))
+           (s3 (xs64 s2)) (b (- (u64-and s3 281474976710655) 140737488355328))
+           (s4 (xs64 s3)) (c (- (u64-and s4 281474976710655) 140737488355328))
+           (s5 (xs64 s4)) (d (- (u64-and s5 281474976710655) 140737488355328))
+           (s6 (xs64 s5)) (e (- (u64-and s6 281474976710655) 140737488355328))
+           (s7 (xs64 s6)) (f (- (u64-and s7 281474976710655) 140737488355328))
+           (s8 (xs64 s7)) (gv (- (mod s8 1000) 500))
+           (s9 (xs64 s8)) (hv (- (mod s9 1000) 500)))
+      (cond
+        ((not (= (f-ptr4 arr n) er)) 1)
+        ((not (= (f-two arr n) er)) 2)
+        ((not (= (f-r0 ubuf n) (ref-two-u8 ubuf n))) 3)
+        ((not (= (f-6i a b c d e f) (ref-six-i64 a b c d e f))) 4)
+        ((not (= (f-4i a b c d) (ref-four-i64 a b c d))) 5)
+        ((not (= (f-9b ubuf 4 ubuf 1 2 3 gv hv ubuf) (+ (ffi-read-u8 ubuf 0) gv (* hv 3)))) 6)
+        (t (progn (u/cabi-mt-tick) (mt-loop arr ubuf s9 (fx+ it 1))))))))
+
+(def mt-worker ((tid i64)) -> i64 !ffi
+  (let* ((arr (ffi-alloc-buf 512))
+         (ubuf (ffi-alloc-buf 64))
+         (st (u64-xor 5871781006564002453 (u64* (fx+ tid 1) 11400714819323198485)))
+         (rc (mt-loop arr ubuf st 0))
+         (drc (c-detach)))
+    (ffi-free-buf arr 512)
+    (ffi-free-buf ubuf 64)
+    (cond
+      ((not (fx= rc 1515852340)) rc)
+      ((not (fx= drc 0)) 7)
+      (t 1515852340))))
+
+(export-c "cabi_mt_worker" mt-worker ((tid i64)) -> i64)
+
+;; Full x86-64 parity, Tier-2 bailouts, 61-bit edge sweeps, Tier-0 controls, 8-thread MT, and detach/shutdown.
+(def- fill-x64 ((arr int) (ubuf int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64) 0
+    (progn
+      (ffi-write-i64 arr (fx* i 8) (fx* (fx+ i 3) 7919))
+      (ffi-write-u8 ubuf i (fxand (fx+ (fx* i 13) 7) 255))
+      (fill-x64 arr ubuf (fx+ i 1)))))
+
+(def- run-x64-extra () -> i64 (!io !ffi)
+  (let ((arr (ffi-alloc-buf 512)) (ubuf (ffi-alloc-buf 64)))
+    (fill-x64 arr ubuf 0)
+    (u/cabi-chk-eq (f-ptr4 arr 64) (s-ptr4 arr 64) "x64 ptr4")
+    (u/cabi-chk-eq (f-two arr 64) (s-two arr 64) "x64 two")
+    (u/cabi-chk-eq (f-r0 ubuf 64) (s-r0 ubuf 64) "x64 r0")
+    (u/cabi-chk-eq (f-cvt 37 -13) (s-cvt 37 -13) "x64 cvt")
+    (u/cabi-chk-eq (f-p53 576460752303423487) (s-p53 576460752303423487) "x64 p53a")
+    (u/cabi-chk-eq (f-p53 9007199254740995) (s-p53 9007199254740995) "x64 p53b")
+    (u/cabi-chk-eq (f-9a ubuf 32 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 (+ ubuf 3)) 32 "9a b")
+    (u/cabi-chk-eq (f-9a ubuf 32 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 (+ ubuf 3))
+      (s-9a ubuf 32 (+ ubuf 1) 1 2 3 (+ ubuf 2) 77 (+ ubuf 3)) "9a bs")
+    (u/cabi-chk-eq (f-9b ubuf 24 ubuf 1 2 3 10 20 ubuf) 24 "9b b")
+    (u/cabi-chk-eq (f-9b ubuf 24 ubuf 1 2 3 10 20 ubuf) (s-9b ubuf 24 ubuf 1 2 3 10 20 ubuf) "9b bs")
+    (u/cabi-chk-eq (f-9c ubuf 28 ubuf 1 2 3 ubuf 20 -99) 28 "9c b")
+    (u/cabi-chk-eq (f-9c ubuf 28 ubuf 1 2 3 ubuf 20 -99) (s-9c ubuf 28 ubuf 1 2 3 ubuf 20 -99) "9c bs")
+    (sweep-edges '(-1152921504606846977 -1152921504606846976 1152921504606846975 1152921504606846976 -9223372036854775808 9223372036854775807))
+    (u/cabi-chk (>= (f-neg1 10.0 ubuf) 0) "neg1")
+    (u/cabi-chk-eq (f-neg2 ubuf 1) (* (ffi-read-u8 ubuf 0) 2) "neg2")
+    (u/cabi-chk-eq (u/cabi-run-mt-wk 8 4096) 0 "8-thread MT")
+    (u/cabi-chk-eq (c-detach) 0 "detach")
+    (u/cabi-chk-eq (c-shut) 0 "shutdown")
+    (ffi-free-buf arr 512) (ffi-free-buf ubuf 64)
+    0))
+
+;; Entry point: initialize library, run core checks (+ x86-64 parity/MT/shutdown), print G2W3_OK.
+(def host-main () -> i64 (!io !ffi)
+  (u/cabi-chk-eq (u/cabi-init) 0 "init")
+  (run-core-checks)
+  (if (not (u/cabi-is-fs)) (run-x64-extra) nil)
+  (print "G2W3_OK")
+  0)
+
+(export-c "cabi_host_main" host-main () -> i64 :on-error -1)
+
+;; Freestanding AArch64 executable entry.
+(def main () -> i64 (!io !ffi) (host-main))

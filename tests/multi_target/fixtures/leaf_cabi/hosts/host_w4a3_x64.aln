@@ -1,0 +1,11 @@
+;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w4a3_x64.aln
+;;; Pure-Alien Wave 4A-3 live host entry for glibc x86-64 (SysV gs: and Android tc-r15), linked with w4a3_cs_x64.S and
+;;; cabi_x64_stub.c: host_w4a3_x64 [parity | cs | <gdb scenario>] (see host_w4a3.aln).
+
+(import cabi_host_util :as u)
+(import host_w4a3 :as w)
+
+;; Entry point: dispatch argv[1] (default parity) to the shared core with this image's symbol table.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (mode (if (fx> (len av) 1) (nth 1 av) "parity")))
+    (w/w4a3-core mode (if (equal mode "cs") (u/cabi-elf-syms (nth 0 av)) nil))))
