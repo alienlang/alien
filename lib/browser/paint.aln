@@ -155,98 +155,21 @@
     (if (null work) acc
       (let ((item (car work)) (rest (cdr work)))
         (if (null item) (emit-work-go rest owned-bm cull? vy0 vy1 (cons (DPopClip) acc))
-          (bind ((a5 (list DisplayCmd)) (clip? bool)) (emit-one-box-self item owned-bm acc)
-            (let* ((rest1 (if clip? (cons nil rest) rest))
-                   (cs (lay/layoutbox-children item))
-                   (work1 (cond
-                            ((null cs) rest1)
-                            ((null (cdr cs))
-                             (if (or (not cull?) (box-visible? (car cs) vy0 vy1)) (cons (car cs) rest1) rest1))
-                            (cull? (prepend-box-rev (collect-visible-rev cs vy0 vy1 nil) rest1))
-                            (t (prepend-boxes cs rest1)))))
-              (emit-work-go work1 owned-bm cull? vy0 vy1 a5)))))))
+          (let (((bx lay/LayoutBox) item))
+            (bind ((a5 (list DisplayCmd)) (clip? bool)) (emit-one-box-self bx owned-bm acc)
+              (let* ((rest1 (if clip? (cons nil rest) rest)) (cs (lay/layoutbox-children bx))
+                     (work1 (cond ((null cs) rest1)
+                                  ((null (cdr cs))
+                                   (let (((c0 lay/LayoutBox) (car cs)))
+                                     (if (or (not cull?) (lay/layoutbox-visible-in-y? c0 vy0 vy1)) (cons c0 rest1) rest1)))
+                                  (cull? (prepend-box-rev (lay/layoutbox-collect-visible-rev cs vy0 vy1 nil) rest1))
+                                  (t (prepend-boxes cs rest1)))))
+                (emit-work-go work1 owned-bm cull? vy0 vy1 a5))))))))
   ;; Build a flat DisplayCmd list from a LayoutBox tree (without bitmap bindings, O(1) Wasm32 stack).
   (def build-display-list ((root lay/LayoutBox)) -> (list DisplayCmd) (reverse (emit-work-go (list root) (map) nil 0 0 nil)))
   ;; Build a flat DisplayCmd list emitting DDrawBitmap for every NK-IMG/NK-SVG node present in owned-bm.
   (def build-display-list-with-bitmaps ((root lay/LayoutBox) (owned-bm (map i64 bool))) -> (list DisplayCmd)
     (reverse (emit-work-go (list root) owned-bm nil 0 0 nil)))
-  ;; Updates 2-bit vertical ink-hull mask for one LayoutBox against rows `[vy0, vy1)` (bit 0: top < vy1, bit 1: bot > vy0).
-  (def- box-self-ink ((bx lay/LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64
-    (let* ((r (lay/layoutbox-rect bx)) (st (lay/layoutbox-style bx)) (bw (ast/computedstyle-border-w-q4 st))
-           (ry (lay/rectq4-y r)) (rh (lay/rectq4-h r))
-           (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1)) 1 0))
-           (b1 (if (or (not (fx= (fxand acc 2) 0))
-                       (and (fx> ry vy0) (fx< vy0 536870911) (fx>= rh 0) (fx>= bw 0)))
-                 2
-                 (let* ((y1-box (q4-end ry (fx+ rh bw)))
-                        (lines (lay/layoutbox-lines bx))
-                        (y1 (if (or (fx> y1-box vy0) (null lines)) y1-box
-                              (let* ((fs0 (ast/computedstyle-font-size-q4 st)) (fs (if (fx> fs0 0) fs0 256))
-                                     (lh (if (fx= fs 256) 341 (fx+ fs (fx/ fs 3))))
-                                     (y1-txt (q4-end ry (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
-                                (if (fx> y1-txt y1-box) y1-txt y1-box)))))
-                   (if (fx> y1 vy0) 2 0)))))
-      (fxor b0 b1)))
-  ;; Zero-append O(1)-stack iterative vertical ink-hull visibility fold over sibling list `cur` and pending stack `stk`.
-  (def- box-ink-work ((cur (list lay/LayoutBox)) (stk (list (list lay/LayoutBox)))
-                      (vy0 i64) (vy1 i64) (acc i64)) -> i64
-    (cond
-      ((fx= acc 3) 3)
-      ((null cur) (if (null stk) acc (box-ink-work (car stk) (cdr stk) vy0 vy1 acc)))
-      (t (let* ((bx (car cur)) (rst (cdr cur)) (acc1 (box-self-ink bx vy0 vy1 acc)))
-           (if (fx= acc1 3) 3
-             (let* ((st (lay/layoutbox-style bx)) (k (lay/layoutbox-kind bx))
-                    (cs (if (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-                          nil (lay/layoutbox-children bx))))
-               (cond
-                 ((null cs) (box-ink-work rst stk vy0 vy1 acc1))
-                 ((null rst) (box-ink-work cs stk vy0 vy1 acc1))
-                 (t (box-ink-work cs (cons rst stk) vy0 vy1 acc1)))))))))
-  ;; Fast zero-alloc check whether any unclipped box in `cur`/`stk` has top edge `ry - bw < vy1` (ptr-eq skip on shared leaf rect/style!).
-  (def- box-has-above? ((cur (list lay/LayoutBox)) (stk (list (list lay/LayoutBox))) (vy1 i64)) -> bool
-    (if (null cur) (if (null stk) nil (box-has-above? (car stk) (cdr stk) vy1))
-      (let* ((bx (car cur)) (rst (cdr cur)) (r (lay/layoutbox-rect bx)) (st (lay/layoutbox-style bx))
-             (ry (lay/rectq4-y r)) (bw (ast/computedstyle-border-w-q4 st)))
-        (if (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1) t
-          (let ((raw-cs (lay/layoutbox-children bx)))
-            (cond
-              ((null raw-cs) (box-has-above? rst stk vy1))
-              ((and (null (cdr raw-cs)) (null (lay/layoutbox-children (car raw-cs))))
-               (let* ((c0 (car raw-cs)) (cr (lay/layoutbox-rect c0)) (cst (lay/layoutbox-style c0)))
-                 (if (and (eq cr r) (eq cst st))
-                   (box-has-above? rst stk vy1)
-                   (let ((cy (lay/rectq4-y cr)) (cbw (if (eq cst st) bw (ast/computedstyle-border-w-q4 cst))))
-                     (if (and (fx< (if (fx= cbw 0) cy (q4c (fx- cy cbw))) vy1)
-                              (not (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL)))
-                              (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))
-                       t (box-has-above? rst stk vy1))))))
-              ((or (fx= (lay/layoutbox-kind bx) (ast/NK-SCROLL))
-                   (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-               (box-has-above? rst stk vy1))
-              ((null rst) (box-has-above? raw-cs stk vy1))
-              (t (box-has-above? raw-cs (cons rst stk) vy1))))))))
-  ;; True iff LayoutBox `cb` or any unclipped descendant intersects vertical viewport `[vy0, vy1)` (inlined fast visible/below check!).
-  (def- box-visible? ((cb lay/LayoutBox) (vy0 i64) (vy1 i64)) -> bool
-    (let* ((r (lay/layoutbox-rect cb)) (st (lay/layoutbox-style cb)) (bw (ast/computedstyle-border-w-q4 st))
-           (ry (lay/rectq4-y r)) (rh (lay/rectq4-h r))
-           (top-ok (fx< (if (fx= bw 0) ry (q4c (fx- ry bw))) vy1))
-           (bot-fast (and (fx> ry vy0) (fx< vy0 536870911) (fx>= rh 0) (fx>= bw 0))))
-      (cond
-        ((and top-ok bot-fast) t)
-        ((and (not top-ok) bot-fast)
-         (let ((k (lay/layoutbox-kind cb)))
-           (if (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-             nil (let ((cs (lay/layoutbox-children cb))) (if (null cs) nil (box-has-above? cs nil vy1))))))
-        (t (let ((m0 (box-self-ink cb vy0 vy1 0)))
-             (if (fx= m0 3) t
-               (let* ((k (lay/layoutbox-kind cb))
-                      (cs (if (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-                            nil (lay/layoutbox-children cb))))
-                 (cond ((null cs) nil) ((fx= m0 2) (box-has-above? cs nil vy1)) (t (fx= (box-ink-work cs nil vy0 vy1 m0) 3))))))))))
-  ;; Collect visible children in reverse order, skipping subtrees whose exact unclipped ink bounds miss `[vy0, vy1)`.
-  (def- collect-visible-rev ((cs (list lay/LayoutBox)) (vy0 i64) (vy1 i64) (rev (list lay/LayoutBox))) -> (list lay/LayoutBox)
-    (if (null cs) rev (let ((cb (car cs))) (collect-visible-rev (cdr cs) vy0 vy1
-          (if (box-visible? cb vy0 vy1) (cons cb rev) rev)))))
   ;; Viewport-culled DisplayList builder: sound against unclipped overflowing text & descendants (O(1) Wasm32 stack).
   (def build-display-list-visible ((root lay/LayoutBox) (owned-bm (map i64 bool)) (vp lay/RectQ4)) -> (list DisplayCmd)
     (let ((vy0 (lay/rectq4-y vp)) (vy1 (q4-end (lay/rectq4-y vp) (lay/rectq4-h vp))))
