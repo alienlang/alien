@@ -230,6 +230,14 @@
     (let ((ok (tel/telemetry-emit-http! h "GET" "/posts/:id<i64>" 200 1000 "0123456789abcdef0123456789abcdef" "0123456789abcdef")))
       (flood-stalled-direct h (fx+ i 1) n (if ok drops (fx+ drops 1))))))
 
+;; Poll TelemetryHandle dropped-credit count until at least min-drops is visible or deadline expires.
+(def- wait-cred-drops ((h tel/TelemetryHandle) (min-drops i64) (dl-ns i64)) -> i64 (!io !actors !try)
+  (let ((cur (tel/telemetry-dropped-credits h)))
+    (if (or (fx>= cur min-drops) (fx>= (net/acr-monotonic-ns) dl-ns))
+      cur
+      (progn (recv-match ((:after 10) t))
+             (wait-cred-drops h min-drops dl-ns)))))
+
 ;; Verify stalled TelemetryIngest triggers local producer ring drops while TelemetryCtl scrapes & Stop still work.
 (def- test-stalled-ingest () -> bool (!io !actors !try !fs-ro !fs)
   (let* ((tok (rep-str "s" 32))
@@ -245,7 +253,7 @@
          (p0 (tel/telemetry-producer-new h))
          (p1 (flood-stalled-producer p0 0 800 4096))
          (dir-drops (flood-stalled-direct h 0 300 0))
-         (cred-drops (tel/telemetry-dropped-credits h))
+         (cred-drops (wait-cred-drops h dir-drops (fx+ (net/acr-monotonic-ns) 2000000000)))
          (t0 (net/acr-monotonic-ns))
          (r-scrape (tel/telemetry-handle-metrics h tp
                      (mk-req "GET" "/metrics" "app.local:8443"
