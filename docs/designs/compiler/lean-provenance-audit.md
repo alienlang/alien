@@ -1,15 +1,15 @@
 # Lean 4 Proof Provenance Audit & 3-Tier Ratchet
 
-This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, toolchain pin, reusable `.pins` compatibility checker, and audit across all 318 `.lean` files in [`bench/verify/`](../../../bench/verify/) and [`lib/`](../../../lib/) (all 210 audited proof files enumerated individually; the 108 exempt generated/negative-fixture files summarized by category and explicit manifest).
+This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, toolchain pin, reusable `.pins` compatibility checker, and audit across [`bench/verify/`](../../../bench/verify/) and [`lib/`](../../../lib/). The [snapshot](#snapshot-inventory-summary) reports live counts separately from the original 318-file baseline.
 
 ## Toolchain Pin & Enforcement Tooling
 
 - **Repo-wide Lean 4 toolchain pin**: [`lean-toolchain`](../../../lean-toolchain) pins the default Elan toolchain to `leanprover/lean4:v4.36.0` (exact commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`), unifying default `make verify-*` runs under Lean 4.36.0; `LEAN=` overrides stay optional in `Makefile`.
-- **Reusable `.pins` verifier**: [`bench/verify/check-lean-pins.aln`](../../../bench/verify/check-lean-pins.aln) verifies Wave 7/8 prefix-SHA-256 manifests (`AlienWebWave7Safety.pins`, `AlienWebWave8Safety.pins`), `(ml-mobile-pin ...)` manifests (`MlMobile{Layout,Plan,Quant}Proofs.pins`), `(db-mobile-pin ...)` manifests (`DbMobileProofs.pins`), and structured `(lean-pins ...)` (`AlienOSModel.pins`) or `key = value` manifests.
+- **Reusable `.pins` verifier**: [`bench/verify/check-lean-pins.aln`](../../../bench/verify/check-lean-pins.aln) verifies Wave 7/8 prefix-SHA-256 manifests (`AlienWebWave7Safety.pins`, `AlienWebWave8Safety.pins`), `(ml-mobile-pin ...)` manifests (`MlMobile{Layout,Plan,Quant,Vision}Proofs.pins`), `(pure-aln-gpu-sm90a-pin ...)` manifests (`PureAlnGpuSm90aProofs.pins`), `(db-mobile-pin ...)` manifests (`DbMobileProofs.pins`), and structured `(lean-pins ...)` (`AlienOSModel.pins`) or `key = value` manifests.
   - Pins live constants, struct offsets, enum tags, whole-prefix SHA-256 digests, and wired differential harnesses across `.aln`, `.h`, `.c`, `.cu`, `.cuh`, and `.lean` files.
   - Enforces repo containment, C whole-file `#ifndef` include guards, lexical comment/string/char/guillemet/raw-string masking, C octal/unsigned/width rules, Lean balanced expressions and inner/declared integer width bounds, `O(N+K)` cached per-file symbol indexing, strict clause kinds, and proof-binding `--expect-lean-file`; fails closed on any 1-value mismatch or missing symbol.
-  - Run all repo `.pins` checks (`DbMobileProofs.pins` + `MlMobile{Layout,Plan,Quant}Proofs.pins` + `AlienOSModel.pins` + `verify_touch_theorems.pins` + `AlienWebWave{7,8}Safety.pins`, 8/8 verified): `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
-  - Run built-in 137-case positive and negative tamper tests: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --self-test`
+  - Check all 10 manifests, including [Vision](../../../bench/verify/ml_mobile/MlMobileVisionProofs.pins), `AlienOSModel.pins` and `verify_touch_theorems.pins`: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
+  - Run the 142 positive and negative self-tests: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --self-test`
   - Fail closed when no `lean` binary is installed: pass `--require-lean` (default emits an explicit `[SKIP]` line when `lean` is absent while still verifying `lean-toolchain`)
 - **3-tier provenance checker, auditor, and ratchet**: [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) (implemented in [`bench/verify/rv_provenance.aln`](../../../bench/verify/rv_provenance.aln)) provides:
   - Single-file fail-closed check: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-check <file.lean>`
@@ -41,7 +41,9 @@ Once wired into `check_pre_push.aln` via `--provenance-ratchet`, all newly added
 
 ## Snapshot Inventory Summary
 
-- **Current repo-wide `--provenance-audit` snapshot** (`build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`): `404` total `.lean` files (`134` generated/preludes, `2` support libs/tactics, `14` negative fixtures, `254` proof files audited: `103` tagged `extracted`, `7` tagged `pinned-model`, `16` tagged `design-spec`, `128` untagged-legacy, `0` invalid tags).
+- **Current repo-wide `--provenance-audit` snapshot** (`build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`): `428` total `.lean` files (`146` generated/preludes, `2` support libs/tactics, `14` negative fixtures).
+  - `266` proof files audited: `125` tagged `extracted`, `8` tagged `pinned-model`, `26` tagged `design-spec`, `107` untagged legacy.
+  - `0` invalid tags.
 - **AlienOS `--typed` Extracted Proof Migration (Waves 1 & 2)**:
   - **Wave 1** added 3 `--typed` generated modules (`OsRefKernelTypedExtracted.lean`, `OsSpecTypedExtracted.lean`, `OsFsFlashJournalTypedExtracted.lean`; 36 generated public theorems) and 3 `-- @alien-proof: extracted` suites (`OsRefKernelTypedProofs` `RK1..RK13`, `OsSpecTypedProofs` `OSP1..OSP15`, `OsFsFlashJournalTypedProofs` `FJE1..FJE15`; 79 public / 136 total), plus fixed `OsAccessSafety.lean`'s `[AValModel]` synthesis.
   - **Wave 2** added 4 `--typed` generated modules (`OsFsWireTypedExtracted.lean`, `OsBootKeystoreTypedExtracted.lean`, `OsIpcCapTypedExtracted.lean`, `OsNetHardeningTypedExtracted.lean`; 136 auto `*_aval_bridge` theorems) and 4 `-- @alien-proof: extracted` suites (`OsFsWireTypedProofs` `FSW1..FSW14`, `OsBootKeystoreTypedProofs` `BK1..BK15`, `OsIpcCapTypedProofs` `IC1..IC15`, `OsNetHardeningTypedProofs` `NHT1..NHT14`; 194 public / 309 total, `0 sorry`, 100% `#print axioms` audited).
@@ -105,13 +107,15 @@ The original 318-file baseline's extracted proofs plus the 7 AlienOS `--typed` s
   - `bench/verify/game/GameProofs.lean` (`GameExtracted`; check `bench/verify/game/check-game-extraction.aln`), `bench/verify/media/MediaProofs.lean` (`MediaExtracted`; check `bench/verify/media/check-media-extraction.aln`); `bench/verify/privacy/PrivacySafety.lean` (`PrivacyPolicyExtracted`; check `Makefile` `verify-mvc`, live privacy cert re-emission)
   - `bench/verify/touch/TouchExtractedProof.lean` (`TouchExtracted`; check `bench/verify/run_verify.aln` `--touch-extract`), `bench/verify/touch_kit/TouchKitExtractedProof.lean` (`TouchKitExtracted`; check `bench/verify/run_verify.aln` `--touch-kit-extract`)
 
-## Currently Pinned-Model Proof Files (16)
+## Currently Pinned-Model Proof Files (18)
 
-These proof files pair hand-written models with a live `.pins` file, elaborated obligation manifest, or differential planner/conformance harness (6 tagged `-- @alien-proof: pinned-model`, 10 untagged legacy). During legacy header burn-down, each domain adds `-- @alien-proof: pinned-model` plus explicit `-- @alien-pins:` / `-- @alien-diff-harness:` tags.
+These proof files pair hand-written models with a live `.pins` file, elaborated obligation manifest, or differential planner/conformance harness (8 tagged `-- @alien-proof: pinned-model`, 10 untagged legacy). During legacy header burn-down, each domain adds `-- @alien-proof: pinned-model` plus explicit `-- @alien-pins:` / `-- @alien-diff-harness:` tags.
 
-- **ML/GPU** (11 files)
+- **ML/GPU** (13 files, including three `diff_planner_check.lean` harnesses)
+  - [`PureAlnGpuSm90aProofs.lean`](../../../bench/verify/ml/PureAlnGpuSm90aProofs.lean): live constants and [differential bridge](../../../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln).
   - `bench/verify/dw_gpu/DwArenaProofs.lean`: covered by `bench/verify/dw_gpu/diff_planner_check.lean` (itself a live differential planner check, `rfl`)
-  - `bench/verify/ml_mobile/MlMobileLayoutProofs.lean`, `bench/verify/ml_mobile/MlMobilePlanProofs.lean`, `bench/verify/ml_mobile/MlMobileQuantProofs.lean`: elaborated obligation SHA-256 manifest via `bench/verify/ml_mobile/check_manifest.aln`
+  - `bench/verify/ml_mobile/MlMobile{Layout,Plan,Quant,Vision}Proofs.lean`: [elaborated obligation manifest](../../../bench/verify/ml_mobile/theorems.txt) and [live vectors](../../../bench/verify/ml_mobile/check-ml-mobile-vectors.aln).
+    [Vision](../../../bench/verify/ml_mobile/MlMobileVisionProofs.lean) also pins the native leaf and contract sources for [differential replay](../../../bench/verify/ml_mobile/vision_replay.aln).
   - `bench/verify/train/TrainArenaProofs.lean`, `bench/verify/train/TrainLoraGrpoProofs.lean`: covered by `bench/verify/train/diff_planner_check.lean` (itself a live differential planner check, `rfl`)
   - `bench/verify/vlm/VlmArenaProofs.lean`, `bench/verify/vlm/VlmGeometryProofs.lean`: 3-way live conformance via `bench/verify/vlm/check_vlm_conformance.aln` + `bench/verify/vlm/diff_planner_check.lean` (itself a live differential planner check, `rfl`, + `check_vlm_conformance.aln`)
 - **OS/XR** (1 file: tagged `-- @alien-proof: pinned-model`)
@@ -120,7 +124,9 @@ These proof files pair hand-written models with a live `.pins` file, elaborated 
   - `bench/verify/db_mobile/DbMobileProofs.lean`: `bench/verify/db_mobile/DbMobileProofs.pins` + `bench/verify/db_mobile/check-db-mobile-vectors.aln`; `lib/touch/verify_touch_theorems.lean`: `lib/touch/verify_touch_theorems.pins` + `tests/touch/test_wave1c_verify.aln`
   - `bench/verify/web/AlienWebWave7Safety.lean`, `bench/verify/web/AlienWebWave8Safety.lean`: `bench/verify/web/AlienWebWave7Safety.pins` / `bench/verify/web/AlienWebWave8Safety.pins` + generated differential vectors
 
-## Tagged Design-Spec Proof Files (16)
+## Tagged Design-Spec Proof Files (17)
+
+This list covers the 17 files outside `bench/verify/crypto/`. The repo-wide snapshot also counts nine files in that directory.
 
 Explicitly tagged `-- @alien-proof: design-spec`: they formalize abstract protocol, architecture, or model-level security specifications rather than extracted `.aln` implementations or runtime-pinned hardware models.
 
@@ -140,6 +146,7 @@ Explicitly tagged `-- @alien-proof: design-spec`: they formalize abstract protoc
   - `bench/verify/vault/OsVaultLockDag.lean`: Vault 5-lock DAG acyclicity and deadlock-freedom theorem
   - Standalone parametric contract proofs: `bench/verify/audio_rt/AdspPhase2.lean` (RT audio ring, DSP scheduler), `bench/verify/audio_rt/AdspPhase3.lean` (RNNoise, Opus, Win64, CLAP, MPE, GEMV ABI), `bench/verify/audio_rt/AdspWave345.lean` (RT audio Wave 3-5 scheduler, lock-free)
 - **Mobile/Web/DB** (1 file): `lib/browser/verify_sec_theorems.lean`: model-level AlienBrowser security proofs (capability lattice, pixel budget, BIPC stream bounds, V12 admission invariants)
+- **Translation validation** (1 file): [`TvElfObj.lean`](../../../bench/verify/tv/TvElfObj.lean).
 - **Core/ACR** (1 file): `bench/verify/acr/LifecycleWave2Safety.lean`: Issue #7 Wave 2 ACR lifecycle design models with negative controls (atomic spawn-link no-orphan and exit-reason propagation, amortized dead-watcher monitor sweep bound with descriptor-keyed registration identity, node creation epoch non-aliasing, packed (epoch, id) allocation with check-and-insert publication, per-actor node overflow isolation without byte-budget reservation)
 
 ## Currently Unpinned Legacy Hand-Written Models & Design-Specs (83)

@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;;; bench/verify/ml_mobile/check_manifest.aln -- Wave 1 formal-verification manifest gate for ml_mobile
+;;; bench/verify/ml_mobile/check_manifest.aln -- Formal-verification manifest gate for ml_mobile
 ;;; (docs/designs/ml/alien-ml-mobile-design.md, Section 10.1 and Appendix B).
 ;;;
 ;;; Verifies (fail closed):
 ;;;   1. Lean 4 binary is present and its version + commit match bench/verify/ml_mobile/theorems.txt.
 ;;;   2. Every manifest line is valid (no malformed lines, no duplicates), and every manifest file is audited.
-;;;   3. Each Lean file is read ONCE into a private snapshot; extraction freshness for verify_{quant,layout,plan}.aln
+;;;   3. Each Lean file is read ONCE into a private snapshot; extraction freshness for verify_{quant,layout,plan,vision}.aln
 ;;;      is verified against those exact snapshot bytes (zero TOCTOU between freshness, audit, and hashing).
 ;;;   4. Standalone `#print axioms` lines (at lexer CODE state, outside comments/strings/raw-strings/char-literals/
 ;;;      guillemets, with no leading closing delimiters) are stripped with an independent raw-byte diff check,
@@ -18,25 +18,28 @@
 ;;;      under `pp.all = true` directly to per-theorem files (zero stdout marker parsing), whose SHA-256 must match
 ;;;      the pinned digests in theorems.txt.
 ;;;
-;;; Usage: check_manifest.aln [--manifest FILE] [--lean PATH] [--jobs N] [--print-hashes | --self-test] [FILE ...]
+;;; Usage: check_manifest.aln [--manifest FILE] [--lean PATH] [--jobs N] [--require-replay] [--print-hashes | --self-test] [FILE ...]
 
 (import sh :as sh)
 (import str :as s)
 
-;; The three extracted contract pairs: (Alien source, committed Lean file, Lean module name).
+;; Extracted contract pairs: (Alien source, committed Lean file, Lean module name).
 (def- contract-pairs () -> (list (list str))
   (list (list "lib/ml_mobile/verify_quant.aln" "bench/verify/ml_mobile/MlMobileQuantContracts.lean" "MlMobileQuantContracts")
         (list "lib/ml_mobile/verify_layout.aln" "bench/verify/ml_mobile/MlMobileLayoutContracts.lean" "MlMobileLayoutContracts")
-        (list "lib/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "MlMobilePlanContracts")))
+        (list "lib/ml_mobile/verify_plan.aln" "bench/verify/ml_mobile/MlMobilePlanContracts.lean" "MlMobilePlanContracts")
+        (list "lib/ml_mobile/verify_vision.aln" "bench/verify/ml_mobile/MlMobileVisionContracts.lean" "MlMobileVisionContracts")))
 
-;; All six Wave 1 Lean files in canonical repo-relative form.
+;; All audited Lean files in canonical repo-relative form.
 (def- default-files () -> (list str)
   (list "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
         "bench/verify/ml_mobile/MlMobileLayoutContracts.lean"
         "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
+        "bench/verify/ml_mobile/MlMobileVisionContracts.lean"
         "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
         "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"
-        "bench/verify/ml_mobile/MlMobilePlanProofs.lean"))
+        "bench/verify/ml_mobile/MlMobilePlanProofs.lean"
+        "bench/verify/ml_mobile/MlMobileVisionProofs.lean"))
 
 ;; One required entry from theorems.txt: canonical file path, fully qualified theorem name, pinned SHA-256 hex.
 (struct ReqEntry (file str) (name str) (sha str))
@@ -584,7 +587,7 @@
              (fresh (check-prelude dir)))
         (if (and (car fresh) need-olean) (compile-preludes lean dir) fresh)))))
 
-;; [M] files currently need only Init. If one imports its pair, stage the fresh extraction, not a caller's olean.
+;; If a proof imports its pair, stage the fresh typed extraction, not a caller's olean.
 ;; The text check only avoids unnecessary builds; Lean's parsed header enforces the actual allowlist.
 (def- stage-pair ((lean str) (dir str) (allowed str) (pairs (list (list str)))) -> (pair bool str) (!fs !fs-ro !exec)
   (cond
@@ -1083,6 +1086,20 @@
 
 ;; ---- Worker & parallel runner ----
 
+;; Forward the same replay policy through both the worker and the native harness.
+(def- replay-args () -> (list str) !io
+  (if (has-flag (cdr (sys-argv)) "--require-replay") (list "--require-replay") nil))
+
+;; Evaluate the same module the kernel just inspected. No caller-supplied oleans.
+(def- replay-vision ((lean str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/ml_mobile/vision_replay.aln" lean dir))
+         (r (sh/exec-cmd (append cmd (replay-args)) "")))
+    (if (> (len (at r 1)) 0) (print (s/trim-right (at r 1))) nil)
+    (if (> (len (at r 2)) 0) (print-err (s/trim-right (at r 2))) nil)
+    (if (and (= (at r 0) 0)
+             (or (s/contains (at r 1) "[PASS] vision native replay:")
+                 (and (null (replay-args)) (s/contains (at r 1) "[SKIP] vision native replay:")))) 0 1)))
+
 ;; Audit one already-snapshotted file `snap-path` with canonical path `canon-file`; returns 0 on pass, 1 on fail.
 (def- audit-one-snapshot ((lean str) (snap-path str) (canon-file str) (reqs (list ReqEntry)) (dir str) (pdir str) (tag str))
   -> i64 (!io !fs !fs-ro !exec)
@@ -1091,35 +1108,38 @@
          (f-reqs (reqs-for-file canon-file reqs))
          (res (audit-snapshot lean snap-path raw (mod-name-of canon-file) names f-reqs dir pdir tag)))
     (if (car res)
-      (progn (print (cat "[PASS] " (cat canon-file (cat ": " (cat (str (len names)) (cat " public theorems audited, " (cat (str (len f-reqs)) " pinned obligation closures verified")))))))
-             0)
+      (progn (print (cat "[PASS] " canon-file ": " (str (len names)) " public theorems audited, "
+                         (str (len f-reqs)) " pinned obligation closures verified"))
+             (if (equal (mod-name-of canon-file) "MlMobileVisionProofs") (replay-vision lean pdir) 0))
       (progn (print-err (cat "[FAIL] " (cat canon-file (cat ": " (cdr res)))))
              1))))
 
 ;; Build parallel worker specs `#(id argv env dir timeout)` passing private snapshot paths (zero TOCTOU).
 (def- parallel-audit-specs ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (pdir str) (idx i64))
-  -> (list (vec any))
+  -> (list (vec any)) !io
   (if (null files)
     nil
-    (let* ((f (car files)) (sp (get-or snaps f f)) (tag (cat "snap_" (str idx))))
-      (cons (vec f (list "build/alien-run" "--lib-dir" "lib" "bench/verify/ml_mobile/check_manifest.aln"
-                         "--manifest" manifest-snap "--lean" lean "--prelude-dir" pdir
-                         "--audit-one" f "--snap" sp "--tag" tag)
-                 nil nil nil)
+    (let* ((f (car files)) (sp (get-or snaps f f)) (tag (cat "snap_" (str idx)))
+           (cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/ml_mobile/check_manifest.aln"
+                      "--manifest" manifest-snap "--lean" lean "--prelude-dir" pdir
+                      "--audit-one" f "--snap" sp "--tag" tag)))
+      (cons (vec f (append cmd (replay-args)) nil nil nil)
             (parallel-audit-specs lean manifest-snap (cdr files) snaps pdir (fx+ idx 1))))))
 
-;; Print child stdout/stderr from parallel audit results `#(id rc out err ms)` and count failures.
-(def- report-parallel-results ((rs (list (vec any)))) -> i64 !io
+;; Preserve worker output and report failures separately from optional skips.
+(def- report-parallel-results ((rs (list (vec any)))) -> (pair i64 bool) !io
   (if (null rs)
-    0
+    (cons 0 nil)
     (let* ((r (car rs)) (rc (at r 1)) (so (at r 2)) (se (at r 3)))
       (if (fx> (len so) 0) (print (s/trim-right so)) nil)
       (if (fx> (len se) 0) (print-err (s/trim-right se)) nil)
-      (fx+ (if (fx= rc 0) 0 1) (report-parallel-results (cdr rs))))))
+      (let ((rest (report-parallel-results (cdr rs))))
+        (cons (fx+ (if (fx= rc 0) 0 1) (car rest))
+              (or (cdr rest) (s/contains so "[SKIP]") (s/contains se "[SKIP]")))))))
 
 ;; Verify all `files` in parallel using up to `jobs` workers over their parent-taken private snapshots.
 (def- verify-files-parallel ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (pdir str) (jobs i64))
-  -> i64 (!io !fs-ro !exec !actors !try)
+  -> (pair i64 bool) (!io !fs-ro !exec !actors !try)
   (let ((specs (parallel-audit-specs lean manifest-snap files snaps pdir 0)))
     (report-parallel-results (sh/run-parallel jobs specs))))
 
@@ -1219,12 +1239,12 @@
                            (sh/rm-rf dir) 1)
                     (let* ((snaps (snapshot-inputs files dir 0 (map)))
                            (d-bad (check-extraction-drift (contract-pairs) snaps dir))
-                           (f-bad (if (fx= d-bad 0) (verify-files-parallel lean mf-snap files snaps dir jobs) 0))
+                           (audit (if (fx= d-bad 0) (verify-files-parallel lean mf-snap files snaps dir jobs) (cons 0 nil)))
                            (st-bad (run-self-test lean dir snaps reqs))
-                           (tot (fx+ d-bad (fx+ f-bad st-bad))))
+                           (tot (+ d-bad (car audit) st-bad (if (and (cdr audit) (replay-args)) 1 0))))
                       (sh/rm-rf dir)
                       (if (fx= tot 0)
-                        (progn (print (cat "[PASS] verify-ml-mobile: "
+                        (progn (print (cat (if (cdr audit) "[PASS-WITH-SKIPS]" "[PASS]") " verify-ml-mobile: "
                                            (cat (str (len files))
                                                 (cat " Lean files, "
                                                      (cat (str (len reqs)) " pinned obligations + extraction drift + 18 self-tests verified")))))

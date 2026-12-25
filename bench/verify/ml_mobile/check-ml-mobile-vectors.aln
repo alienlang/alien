@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; bench/verify/ml_mobile/check-ml-mobile-vectors.aln -- Live .pins provenance audit and differential
-;;; vector harness linking MlMobile{Quant,Layout,Plan}Proofs.lean to live lib/ml_mobile/*.aln modules.
+;;; vector harness linking MlMobile{Quant,Layout,Plan,Vision}Proofs.lean to live lib/ml_mobile/*.aln modules.
 ;;;
 ;;; Verifies (fail closed, zero `lean` binary required):
 ;;;   1. Full structure of `bench/verify/ml_mobile/theorems.txt` (unique valid `lean_version: version X.Y.Z,
-;;;      commit <hex>` header, 3-token 64-hex obligation lines, no duplicates, canonical 6 ml_mobile Lean
-;;;      files only, exact per-file obligation counts totaling 63).
+;;;      commit <hex>` header, 3-token 64-hex obligation lines, no duplicates, canonical 8 ml_mobile Lean
+;;;      files only, exact per-file obligation counts totaling 82).
 ;;;   2. Every non-generated ml_mobile proof file carries exactly one `-- @alien-proof: pinned-model`
 ;;;      and exactly one `-- @alien-pins: <path>` within its first 30 lines.
 ;;;   3. Every .pins file parses strictly as `(ml-mobile-pin ...)` with no unknown or duplicate fields,
@@ -16,7 +16,8 @@
 ;;;   4. Live differential vectors compare executable formulas, bounds, multi-block parity, and ties
 ;;;      from `MlMobile{Quant,Layout,Plan}Proofs.lean` directly against `lib/ml_mobile/{ref_numerics,
 ;;;      kernels_q8,ref_layout,ampk_defs,ampk_plan_check,ref_sample,verify_quant,verify_layout,
-;;;      verify_plan}.aln`.
+;;;      verify_plan}.aln`. Vision compares the paired contracts to ref_vision and independent
+;;;      boundaries; the Lean manifest additionally replays the pinned native leaf.
 ;;;
 ;;; Usage: check-ml-mobile-vectors.aln [--check | --self-test]
 
@@ -33,11 +34,16 @@
 (import ml_mobile.verify_layout :as vl)
 (import ml_mobile.verify_plan :as vp)
 (import ml_mobile.verify_quant :as vq)
+(import ml_mobile.verify_vision :as vv)
+(import ml_mobile.ref_vision :as rv)
 
-;; The one proof file whose pins also bind a production source slice (piece-sha256).
+;; The plan pins bind a production source slice (piece-sha256).
 (def- plan-lean-path () -> str "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
 
-;; Canonical (lean-file, pins-file) pairs for the three pinned-model proof files.
+;; Vision pins cover both the entire native leaf and the extractable contract.
+(def- vision-lean-path () -> str "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+
+;; Canonical (lean-file, pins-file) pairs for the pinned-model proof files.
 (def- pinned-pairs () -> (list (pair str str))
   (list
     (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
@@ -45,9 +51,10 @@
     (cons "bench/verify/ml_mobile/MlMobileLayoutProofs.lean"
           "bench/verify/ml_mobile/MlMobileLayoutProofs.pins")
     (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean"
-          "bench/verify/ml_mobile/MlMobilePlanProofs.pins")))
+          "bench/verify/ml_mobile/MlMobilePlanProofs.pins")
+    (cons (vision-lean-path) "bench/verify/ml_mobile/MlMobileVisionProofs.pins")))
 
-;; Exact expected obligation counts per canonical ml_mobile Lean file in bench/verify/ml_mobile/theorems.txt (total 63).
+;; Exact expected obligation counts per canonical ml_mobile Lean file in bench/verify/ml_mobile/theorems.txt (total 82).
 (def- manifest-expected-counts () -> (list (pair str i64))
   (list
     (cons "bench/verify/ml_mobile/MlMobileQuantContracts.lean" 1)
@@ -55,7 +62,9 @@
     (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" 6)
     (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean" 22)
     (cons "bench/verify/ml_mobile/MlMobileLayoutProofs.lean" 12)
-    (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 21)))
+    (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 21)
+    (cons "bench/verify/ml_mobile/MlMobileVisionContracts.lean" 7)
+    (cons (vision-lean-path) 12)))
 
 ;; Build lookup map of canonical ml_mobile Lean file -> exact required obligation count.
 (def- manifest-expected-map ((xs (list (pair str i64))) (acc (map str i64))) -> (map str i64)
@@ -163,7 +172,7 @@
               ver
               "")))))))
 
-;; Strictly validate theorems.txt (unique valid lean_version, canonical 6 files only, exact 63 obligations).
+;; Strictly validate theorems.txt (unique valid lean_version, canonical 8 files only, exact 82 obligations).
 (def- parse-theorems-manifest ((raw str)) -> (pair bool str)
   (let ((exp-map (manifest-expected-map (manifest-expected-counts) (map))))
     (parse-manifest-loop (s/split-lines (normalize-lf raw)) 1 "" (map) (map) exp-map 0)))
@@ -176,8 +185,8 @@
       (cond
         ((fx= (len ver) 0) (cons nil "theorems.txt missing valid lean_version: line"))
         ((not (null cerr)) (cons nil cerr))
-        ((not (fx= cnt 63))
-         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 63")))
+        ((not (fx= cnt 82))
+         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 82")))
         (t (cons t ver))))
     (let ((tr (s/trim (car lines))))
       (cond
@@ -333,13 +342,15 @@
            t
            (has-bounded-int-in-slice hay lo hi tok (fx+ idx 1))))))))
 
-;; True iff snip appears in lean-norm with tok occurring inside that match bounded by non-[0-9A-Za-z_] in lean-norm.
+;; Identifier-led anchors must start at a Lean token, not a suffix such as n in bn.
+;; Allow only whitespace and opening delimiters before the canonical identifiers.
 (def- snippet-carries-token-in-src ((lean-norm str) (snip str) (tok str) (from i64)) -> bool
   (let ((idx (string-find lean-norm snip from)))
     (cond
       ((fx< idx 0) nil)
-      ((has-bounded-int-in-slice lean-norm idx (fx+ idx (len snip)) tok idx)
-       t)
+      ((and (or (= idx 0) (not (ascii-ident-char-p (byte snip 0)))
+                (let ((c (byte lean-norm (- idx 1)))) (or (<= c 32) (= c 40) (= c 91) (= c 123))))
+            (has-bounded-int-in-slice lean-norm idx (fx+ idx (len snip)) tok idx)) t)
       (t (snippet-carries-token-in-src lean-norm snip tok (fx+ idx 1))))))
 
 ;; Exact canonical (key . "{N}"-anchor-template) list for each proof file (fails closed on unknown paths).
@@ -354,6 +365,9 @@
      (cons t (list
                (cons "span-align" "def spanAlign : Nat := {N}")
                (cons "span-max-size" "def spanMaxSize : Nat := {N}"))))
+    ((equal lean-file (vision-lean-path))
+     (cons t (list (cons "axis-limit" "n <= {N}") (cons "target-limit" "bn <= {N}")
+                   (cons "tap-limit" "km <= {N}") (cons "float-limit" "out <= {N}"))))
     ((equal lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
      (cons t (list
                (cons "attn-tile-len" "min {N} (L - {N} * t)")
@@ -393,7 +407,7 @@
             ((not (s/contains lean-norm snip))
              (cons nil (cat "model-constant " k " snippet not found in Lean source: " snip)))
             ((not (snippet-carries-token-in-src lean-norm snip tok 0))
-             (cons nil (cat "model-constant " k " value " tok " is truncated against Lean source token")))
+             (cons nil (cat "model-constant " k " value " tok " is truncated against Lean source token or identifier")))
             (t (verify-model-consts-loop mm (cdr want-anchors) lean-norm))))))))
 
 ;; ---- Shared O(N) byte/vector helpers ----
@@ -618,12 +632,19 @@
       (cons "tok-scratch-role-size" (ap/role-size pfx 12))
       (cons "vad-prob-role-size" (ap/role-size pfx 6)))))
 
-;; Dispatch live constants for one of the three canonical proof files, failing closed on unknown paths.
+;; Evaluate the paired contracts at boundary inputs, not a second constant table.
+(def- live-vision-consts () -> (list (pair str i64))
+  (list (cons "q22-one" (vv/normalize 1 1)) (cons "q22-half" (vv/normalize 1 2))
+        (cons "unit-kmax" (rv/vis-kmax 1)) (cons "max-row-bytes" (+ 1 (vv/rgb-index 4096 2 4095)))
+        (cons "last-float" (vv/norm-index 268435455))))
+
+;; Dispatch live constants for each canonical proof file, failing closed on unknown paths.
 (def- live-consts-for ((lean-file str)) -> (pair bool any)
   (cond
     ((equal lean-file "bench/verify/ml_mobile/MlMobileQuantProofs.lean") (cons t (live-quant-consts)))
     ((equal lean-file "bench/verify/ml_mobile/MlMobileLayoutProofs.lean") (cons t (live-layout-consts)))
     ((equal lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean") (cons t (live-plan-consts)))
+    ((equal lean-file (vision-lean-path)) (cons t (live-vision-consts)))
     (t (cons nil (cat "unknown lean-file (no live constant binding): " lean-file)))))
 
 ;; Audit one (lean-file, pins-file) pair using single-read in-memory strings (zero TOCTOU).
@@ -667,7 +688,8 @@
             (cons nil (cat pins-file ": unexpected vector-harness '" harn "'")))
            ((not (equal got-sha want-sha))
             (cons nil (cat pins-file ": prefix-sha256 mismatch (got " got-sha ", pinned " want-sha ")")))
-           ((and (not (equal lean-file (plan-lean-path))) (fx> (len (at pv 6)) 0))
+           ((and (not (equal lean-file (plan-lean-path))) (not (equal lean-file (vision-lean-path)))
+                 (fx> (len (at pv 6)) 0))
             (cons nil (cat pins-file ": unexpected piece-sha256")))
            ((not (car cres)) (cons nil (cat pins-file ": " (cdr cres))))
            ((not (car mres)) (cons nil (cat pins-file ": " (cdr mres))))
@@ -686,7 +708,14 @@
        (cons nil "piece-sha256 mismatch for the ampk_view_piece production slice"))
       (t (cons t "ok")))))
 
-;; Audit all three committed pinned-model pairs from disk, returning failure count.
+;; Frame both normalized sources with fixed-width hashes, so moving the boundary cannot preserve the pin.
+(def- audit-vision-pin ((pins str) (native str) (contract str)) -> (pair bool str)
+  (let* ((p (parse-pins pins))
+         (key (cat (crypto/sha256-hex (normalize-lf native)) ":" (crypto/sha256-hex (normalize-lf contract)))))
+    (if (and (car p) (equal (at (cdr p) 6) (crypto/sha256-hex key)))
+      (cons t "ok") (cons nil "piece-sha256 mismatch for vision native leaf or contract"))))
+
+;; Audit all committed pinned-model pairs from disk, returning failure count.
 (def- check-all-pins ((pairs (list (pair str str))) (manifest-ver str)) -> i64 (!io !fs-ro !try)
   (if (null pairs)
     0
@@ -701,9 +730,13 @@
         (t
          (let* ((pins (read-file pf))
                 (a (audit-pin-pair lf (read-file lf) pf pins manifest-ver))
-                (p (if (and (car a) (equal lf (plan-lean-path)))
-                     (audit-piece-pin pins (read-file "ext/ml_mobile/ampk_view_s.aln"))
-                     a))
+                (p (cond
+                     ((not (car a)) a)
+                     ((equal lf (plan-lean-path)) (audit-piece-pin pins (read-file "ext/ml_mobile/ampk_view_s.aln")))
+                     ((equal lf (vision-lean-path))
+                      (audit-vision-pin pins (read-file "lib/ml_mobile_vision_native.aln")
+                                       (read-file "lib/ml_mobile/verify_vision.aln")))
+                     (t a)))
                 (r (if (car p) a p)))
            (if (car r)
              (progn (print (cat "[PASS] pin " (cdr r))) (check-all-pins (cdr pairs) manifest-ver))
@@ -1340,7 +1373,7 @@
       (progn (print "[PASS] plan vectors: align-up 64..65536, masked/chunk4+tie argmax & NaN, regions-fit/scratch-fits/KV contracts") 0)
       (progn (print-err "[FAIL] plan vectors: differential mismatch against lib/ml_mobile plan/sampler modules") 1))))
 
-;; ---- Self-tests (positive + 23 fail-closed negative provenance/pin/manifest fixtures) ----
+;; ---- Self-tests (positive + 26 fail-closed negative provenance/pin/manifest fixtures) ----
 
 ;; Assert a negative fixture fails closed with the expected diagnostic substring.
 (def- expect-pin-fail ((label str) (res (pair bool str)) (want str)) -> i64 !io
@@ -1487,21 +1520,94 @@
       (fx+ f22 f23)
       (progn (print-err (cat "[FAIL] self-test 22/23 positive control: " (cdr ok))) 1))))
 
-;; Run positive live checks plus 23 fail-closed negative provenance/pin/manifest fixtures.
+;; Check both clipped edges, an interior span, a rejected capacity and the extreme upscale.
+(def- vision-axis ((n i64) (bn i64) (o i64) (km i64)) -> bool
+  (let* ((ref (rv/vis-axis-coefs n bn o km)) (lo (vv/axis-start n bn o))
+         (cnt (vv/axis-count n bn o km lo)))
+    (and (= cnt (len (cdr ref))) (or (= cnt 0) (= lo (car ref))))))
+
+;; Compare every signed Q22 tap against both the live reference and fixed golden data.
+(def- vision-coefs ((ws (list i64)) (ww i64) (ref (list i64)) (want (list i64))) -> bool
+  (cond
+    ((null ws) (and (null ref) (null want)))
+    ((or (null ref) (null want)) nil)
+    (t (and (= (vv/normalize (car ws) ww) (car ref)) (= (car ref) (car want))
+            (vision-coefs (cdr ws) ww (cdr ref) (cdr want))))))
+
+;; Q16 taps before normalization, including the two negative lobes of the upscale.
+(def- vision-lobes () -> bool
+  (and (vision-coefs (list -179 -3758 -3609 13334 46893 65536 46893 13334 -3609 -3758 -179) 170898
+                     (cdr (rv/vis-axis-coefs 13 5 2 16))
+                     (list -4393 -92232 -88575 327253 1150882 1608433 1150882 327253 -88575 -92232 -4393))
+       (vision-coefs (list -4608 56832 14848 -1536) 65536 (cdr (rv/vis-axis-coefs 4 8 3 5))
+                     (list -294912 3637248 950272 -98304))))
+
+;; Enumerate every start, span and tap, including empty scans, for capacities 1..12.
+(def- vision-ring ((km i64) (sl i64) (yl i64) (k i64)) -> bool
+  (cond
+    ((> km 12) t)
+    ((= sl km) (vision-ring (+ km 1) 0 0 0))
+    ((> yl km) (vision-ring km (+ sl 1) 0 0))
+    (t (let ((n1 (vv/segment-one km sl yl)))
+         (if (= k yl)
+           (and (<= n1 yl) (<= (+ n1 sl) km) (or (= n1 yl) (= (+ n1 sl) km))
+                (vision-ring km sl (+ yl 1) 0))
+           (let ((slot (vv/ring-slot sl n1 k)))
+             (and (= (vv/ring-byte slot 7 6) (- (* 7 (+ (mod (+ sl k) km) 1)) 1))
+                  (vision-ring km sl yl (+ k 1)))))))))
+
+;; Include the negative half tie, last paired tap, fringe patch, padded stride and last masked lane.
+(def- run-vision-vectors () -> i64 !io
+  (if (and (vision-axis 1 1 0 1) (vision-axis 13 5 0 16) (vision-axis 13 5 2 16)
+           (vision-axis 13 5 4 16) (vision-axis 13 5 2 1) (vision-axis 4096 16777216 16777215 5)
+           (vision-axis 4 8 3 5) (vision-lobes)
+           (vision-ring 1 0 0 0) (= (vv/weight -4294967296) -1) (= (vv/weight 4294967296) 1)
+           (= (vv/normalize -1 8388608) -1) (= (vv/normalize 1 8388608) 1) (= (vv/normalize -8 0) 0)
+           (= (vv/clip8 -1) 0) (= (vv/clip8 4194303) 0) (= (vv/clip8 4194304) 1) (= (vv/clip8 1073741824) 255)
+           (= (vv/tap-byte 13 9 4 3 2) 38) (= (vv/kernel-byte 4 16 3) 268)
+           (= (vv/patch-src 11 5 3 2 4 4) 350) (= (vv/patch-dst 5 2 4 4) 74)
+           (= (vv/patch-src 11 5 1 2 1 4) 262) (= (vv/patch-dst 5 2 1 4) 59)
+           (= (vv/patch-src 11 5 1 2 3 1) 281) (= (vv/patch-dst 5 2 3 1) 66)
+           (= (vv/clip8 50331648) 12) (= (vv/clip8 -71303168) 0) (= (vv/clip8 1155530752) 255)
+           (= (vv/pool-offset 8 36 3) 300)
+           (= (vv/simd-end 7) 4) (= (vv/pool-offset 8 36 6) 312) (= (vv/pool-offset 0 0 3) 12)
+           (= (vv/rgb-index 9 1 8) 25) (= (vv/chw-index 9 1 8) 17) (= (vv/norm-index 268435455) 268435455))
+    (progn (print "[PASS] vision vectors: reference axes, Q22, ring scans, CHW patches, stride and tails") 0)
+    (progn (print-err "[FAIL] vision contract differential mismatch") 1)))
+
+;; Run all families on both the regular and self-test paths.
+(def- run-live-vectors () -> i64 !io
+  (+ (run-quant-vectors) (run-layout-vectors) (run-plan-vectors) (run-vision-vectors)))
+
+;; Reject either source drifting and a valid target-limit masquerading as axis-limit.
+(def- vision-pin-fixtures ((mver str)) -> i64 (!io !fs-ro)
+  (let* ((pf "bench/verify/ml_mobile/MlMobileVisionProofs.pins") (pins (read-file pf))
+         (lf (vision-lean-path)) (proof (read-file lf))
+         (native (read-file "lib/ml_mobile_vision_native.aln"))
+         (contract (read-file "lib/ml_mobile/verify_vision.aln")))
+    (+ (expect-mutated-fail "24 (native Q22 drift)" native "(shr v 22)" "(shr v 21)"
+         (lambda ((m str)) (audit-vision-pin pins m contract)) "piece-sha256 mismatch")
+       (expect-mutated-fail "25 (contract Q22 drift)" contract "(/ v 4194304)" "(/ v 2097152)"
+         (lambda ((m str)) (audit-vision-pin pins native m)) "piece-sha256 mismatch")
+       (expect-mutated-fail "26 (n is not a suffix match for bn)" pins
+         "(axis-limit 4096 \"n <= 4096\")" "(axis-limit 16777216 \"n <= 16777216\")"
+         (lambda ((m str)) (audit-pin-pair lf proof pf m mver)) "axis-limit value 16777216 is truncated"))))
+
+;; Run positive live checks plus 26 fail-closed negative provenance/pin/manifest fixtures.
 (def- run-self-tests ((manifest-ver str)) -> i64 (!io !fs-ro !try)
   (let* ((qf "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
          (qp "bench/verify/ml_mobile/MlMobileQuantProofs.pins")
          (q-raw (read-file qf))
          (p-raw (read-file qp))
          (p-ok (check-all-pins (pinned-pairs) manifest-ver))
-         (v-ok (fx+ (run-quant-vectors) (fx+ (run-layout-vectors) (run-plan-vectors))))
+         (v-ok (run-live-vectors))
          (na (run-neg-fixtures-a qf qp q-raw p-raw manifest-ver))
          (nb (run-neg-fixtures-b qf qp q-raw p-raw manifest-ver))
          (nc (run-neg-fixtures-c qf qp q-raw p-raw manifest-ver))
          (nd (run-neg-fixtures-d manifest-ver))
-         (bad (fx+ p-ok (fx+ v-ok (fx+ na (fx+ nb (fx+ nc nd)))))))
+         (bad (+ p-ok v-ok na nb nc nd (vision-pin-fixtures manifest-ver))))
     (if (fx= bad 0)
-      (print "[PASS] check-ml-mobile-vectors self-test: 3 pins + live quant/layout/plan vectors + 23 negative fixtures passed")
+      (print "[PASS] check-ml-mobile-vectors self-test: 4 pins + live quant/layout/plan/vision vectors + 26 negative fixtures passed")
       nil)
     bad))
 
@@ -1526,12 +1632,11 @@
                   (bad (if self-t
                          (run-self-tests mver)
                          (fx+ (check-all-pins (pinned-pairs) mver)
-                              (fx+ (run-quant-vectors)
-                                   (fx+ (run-layout-vectors) (run-plan-vectors)))))))
+                              (run-live-vectors)))))
              (if (fx= bad 0)
                (progn
                  (if (not self-t)
-                   (print "[PASS] ml_mobile vectors: manifest + 3 .pins + live quant/layout/plan differential vectors verified")
+                   (print "[PASS] ml_mobile vectors: manifest + 4 .pins + live quant/layout/plan/vision differential vectors verified")
                    nil)
                  0)
                1))))))))

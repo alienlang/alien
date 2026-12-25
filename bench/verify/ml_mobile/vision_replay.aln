@@ -1,0 +1,295 @@
+#!/usr/bin/env alien-run
+;;; Differential replay for the seven ampk_vis_e10_* leaves. The manifest worker
+;;; supplies its private LEAN_PATH with the freshly compiled contract module.
+(import sh :as sh)
+(import str :as s)
+(import ml_mobile.ref_vision :as rv)
+(import ml_mobile.verify_vision :as vv)
+
+;; Exact pre-round cubic numerators for 13 -> 5 at o=2 and 4 -> 8 at o=3.
+(def- down () -> (list i64)
+  (list -1537279642095 -32285235926601 -31003623141512 114540510310976 402804268318280 562949953421312
+        402804268318280 114540510310976 -31003623141512 -32285235926601 -1537279642095))
+
+;; The upscale has negative end taps even though its Q16 weights sum to one.
+(def- up () -> (list i64)
+  (list -39582418599936 488183162732544 127543348822016 -13194139533312))
+
+;; Serialize the same finite input vectors for the Lean evaluator.
+(def- lean-list ((xs (list i64))) -> str
+  (cat "[" (s/replace-all (s/trim (signed-taps xs)) " " ",") "]"))
+
+;; Feed the pre-round cubic numerators through both extracted rounding stages.
+;; The reference independently computes the entire kernel from the axis geometry.
+(def- probes () -> str
+  (cat "import MlMobileVisionContracts\nopen MlMobileVisionContracts\n"
+       "def coefs (ns : List Int) : List Int :=\n"
+       "  let ws := ns.map ml_mobile_verify_vision_weight_typed\n"
+       "  ws.map fun w => ml_mobile_verify_vision_normalize_typed w ws.sum\n"
+       "def ringByte (k b : Int) : Int :=\n"
+       "  let n1 := ml_mobile_verify_vision_segment_one_int 3 2 3\n"
+       "  ml_mobile_verify_vision_ring_byte_typed (ml_mobile_verify_vision_ring_slot_typed 2 n1 k) 7 b\n"
+       "#eval IO.println <| String.intercalate \" \" (([\n"
+       "  ml_mobile_verify_vision_axis_start_typed 4 4 2,\n"
+       "  ml_mobile_verify_vision_axis_count_typed 4 4 2 5 1 (by decide),\n"
+       "  ml_mobile_verify_vision_kernel_byte_typed 0 5 1,\n"
+       "  ml_mobile_verify_vision_normalize_typed (ml_mobile_verify_vision_weight_typed 562949953421312) 65536,\n"
+       "  ml_mobile_verify_vision_tap_byte_int 4 1 3 1 2, ml_mobile_verify_vision_clip8_typed 39845888,\n"
+       "  ringByte 2 6,\n"
+       "  ml_mobile_verify_vision_patch_src_typed 11 5 1 2 1 4 (by decide),\n"
+       "  ml_mobile_verify_vision_patch_dst_typed 5 2 1 4, ml_mobile_verify_vision_simd_end_int 7,\n"
+       "  ml_mobile_verify_vision_pool_offset_typed 8 36 6, ml_mobile_verify_vision_rgb_index_int 4 1 3,\n"
+       "  ml_mobile_verify_vision_chw_index_typed 4 1 3, ml_mobile_verify_vision_norm_index_int 6,\n"
+       "  ml_mobile_verify_vision_patch_src_typed 11 5 1 2 3 1 (by decide),\n"
+       "  ml_mobile_verify_vision_patch_dst_typed 5 2 3 1,\n"
+       "  ml_mobile_verify_vision_clip8_typed 50331648, ml_mobile_verify_vision_clip8_typed (-71303168),\n"
+       "  ml_mobile_verify_vision_clip8_typed 1155530752, ml_mobile_verify_vision_clip8_typed 94371840,\n"
+       "  ml_mobile_verify_vision_axis_start_typed 13 5 2, ml_mobile_verify_vision_axis_count_typed 13 5 2 16 1 (by decide),\n"
+       "  ml_mobile_verify_vision_axis_start_typed 4 8 3, ml_mobile_verify_vision_axis_count_typed 4 8 3 5 0 (by decide),\n"
+       "  ml_mobile_verify_vision_pool_offset_typed 8 36 3] ++\n"
+       "  coefs " (lean-list (down)) " ++ coefs " (lean-list (up)) " ++ [\n"
+       "  ml_mobile_verify_vision_tap_byte_int 4 1 3 2 0, ml_mobile_verify_vision_tap_byte_int 4 1 3 2 1,\n"
+       "  ml_mobile_verify_vision_tap_byte_int 4 1 3 2 2, ml_mobile_verify_vision_kernel_byte_typed 1 3 2,\n"
+       "  ringByte 0 0, ringByte 1 0, ringByte 2 0,\n"
+       "  ml_mobile_verify_vision_axis_start_typed 4 4 0, ml_mobile_verify_vision_axis_count_typed 4 4 0 5 0 (by decide),\n"
+       "  ml_mobile_verify_vision_pool_offset_typed 8 36 7, ml_mobile_verify_vision_simd_end_int 8,\n"
+       "  ml_mobile_verify_vision_clip8_typed 31457280, ml_mobile_verify_vision_clip8_typed 56623104]).map toString)\n"))
+
+;; Serialize signed reference values without losing leading or trailing taps.
+(def- signed-taps ((xs (list i64))) -> str
+  (if (null xs) "" (cat " " (str (car xs)) (signed-taps (cdr xs)))))
+
+;; Compare the running contract with every reference tap before accepting the Lean record.
+(def- agree ((ns (list i64)) (ww i64) (ref (list i64))) -> bool
+  (if (null ns) (null ref)
+    (and (pairp ref) (= (vv/normalize (vv/weight (car ns)) ww) (car ref)) (agree (cdr ns) ww (cdr ref)))))
+
+;; Require exact independent offsets, row bytes and both complete coefficient lists.
+(def- expected ((record str)) -> bool
+  (let ((a (cdr (rv/vis-axis-coefs 13 5 2 16))) (b (cdr (rv/vis-axis-coefs 4 8 3 5))))
+    (and (agree (down) 170898 a) (agree (up) 65536 b)
+         (equal record (cat "1 3 4 4194304 8 9 13 262 59 4 312 10 7 6 281 66 12 0 255 22 1 11 0 4 300"
+                            (signed-taps a) (signed-taps b) " 9 10 11 20 14 0 7 0 3 316 8 7 13")))))
+
+;; Sign-extend every native u32 before comparing to the evaluated Lean output.
+(def- check-taps ((v (list str)) (base i64) (km i64) (k i64) (n i64) (rc i64)) -> str
+  (if (= k n) ""
+    (cat " (if (!= (sar (shl (load-u32 coef " (str (vv/kernel-byte 0 km k)) ") 32) 32) "
+         (at v (+ base k)) ") (return " (str rc) "))\n" (check-taps v base km (+ k 1) n rc))))
+
+;; Writable planar storage. The driver's only system call is process exit.
+(def- floats ((name str) (n i64)) -> str
+  (cat "(static-data " name " (array f32 " (str n) ") (" (s/repeat "0.0 " n) ") :mut)\n"))
+
+;; Select only the third tap in output pixel 1. Its RGB sentinels distinguish both
+;; adjacent-channel substitutions without clipping or interference from the paired taps.
+(def- third-tap ((v (list str))) -> str
+  (cat " (put-u32! lo 0 0) (put-u32! lo 4 1) (put-u32! cnt 0 2) (put-u32! cnt 4 3)\n"
+       " (put-u32! coef 0 4194304) (put-u32! coef 4 0) (put-u32! coef 12 0) (put-u32! coef 16 0)\n"
+       " (put-u32! coef " (at v 43) " 4194304) (put! rgb 0 1) (put! rgb 1 2) (put! rgb 2 3)\n"
+       " (put! rgb " (at v 40) " 5) (put! rgb " (at v 41) " 7) (put! rgb " (at v 42) " 13)\n"
+       " (if (!= (call-leaf ampk_vis_e10_hrow lo cnt coef rgb dst 2 3) 1) (return 54))\n"
+       " (if (or (!= (at dst 0) 1) (!= (at dst 1) 2) (!= (at dst 2) 3) (!= (at dst 3) 5)) (return 55))\n"
+       " (if (!= (at dst 4) " (at v 51) ") (return 56)) (if (!= (at dst 5) " (at v 52) ") (return 57))\n"
+       " (put-u32! cnt 0 3) (put-u32! lo 0 1)\n"))
+
+;; Select only the first wrapped word. A one-row shift reads the distinct next word.
+(def- wrapped-word ((v (list str))) -> str
+  (cat " (put-u32! ring " (at v 44) " 0x1EC8010A) (put-u32! ring " (at v 45) " 0x140A2806)\n"
+       " (put-u32! ring " (at v 46) " 0x04A00309)\n"
+       " (put-u32! coef 0 0) (put-u32! coef 4 4194304) (put-u32! coef 8 0)\n"
+       " (if (!= (call-leaf ampk_vis_e10_vrow ring coef dst 7 2 3 3) 1) (return 58))\n"
+       " (if (!= (load-u32 dst 0) (load-u32 ring " (at v 45) ")) (return 59))\n"))
+
+;; Weights [1, -1/2, 1/2] give 11.5, -17.5 and 275 before rounding.
+;; Row slots 2,0,1 repeat that triple across the four-byte loop and scalar tail.
+(def- resize ((v (list str))) -> str
+  (cat " (if (!= (call-leaf ampk_vis_e10_axis_coefs 4 4 2 5 lo coef) " (at v 1) ") (return 11))\n"
+       " (if (!= (load-u32 lo 0) " (at v 0) ") (return 12))\n"
+       " (if (!= (load-u32 coef " (at v 2) ") " (at v 3) ") (return 13))\n"
+       " (put-u32! cnt 0 3) (put! rgb " (at v 4) " 9)\n"
+       " (if (!= (call-leaf ampk_vis_e10_hrow lo cnt coef rgb dst 1 5) 1) (return 14))\n"
+       " (if (!= (at dst 2) " (at v 5) ") (return 15))\n" (third-tap v)
+       " (if (!= (call-leaf ampk_vis_e10_axis_coefs 4 4 0 5 lo coef) " (at v 48) ") (return 60))\n"
+       " (if (!= (load-u32 lo 0) " (at v 47) ") (return 61))\n"
+       " (if (!= (call-leaf ampk_vis_e10_axis_coefs 13 5 2 16 lo coef) " (at v 21) ") (return 16))\n"
+       " (if (!= (load-u32 lo 0) " (at v 20) ") (return 17))\n" (check-taps v 25 16 0 11 18)
+       " (if (!= (call-leaf ampk_vis_e10_axis_coefs 4 8 3 5 lo coef) " (at v 23) ") (return 19))\n"
+       " (if (!= (load-u32 lo 0) " (at v 22) ") (return 20))\n" (check-taps v 36 5 0 4 21)
+       " (put-u32! weights 0 4194304) (put-u32! weights 4 0xFFE00000) (put-u32! weights 8 2097152)\n"
+       " (put! rgb 0 10) (put! rgb 1 1) (put! rgb 2 200) (put! rgb 3 6) (put! rgb 4 40) (put! rgb 5 10)\n"
+       " (put! rgb 6 9) (put! rgb 7 3) (put! rgb 8 160)\n"
+       " (if (!= (call-leaf ampk_vis_e10_hrow lo cnt weights rgb dst 1 3) 1) (return 22))\n"
+       " (if (!= (at dst 0) " (at v 16) ") (return 23)) (if (!= (at dst 1) " (at v 17) ") (return 24))\n"
+       " (if (!= (at dst 2) " (at v 18) ") (return 25))\n"
+       " (put! rgb 1 20) (put! rgb 2 30) (put! rgb 4 8) (put! rgb 7 12) (put! rgb 8 16)\n"
+       " (if (!= (call-leaf ampk_vis_e10_hrow lo cnt weights rgb dst 1 3) 1) (return 48))\n"
+       " (if (or (!= (at dst 0) 12) (!= (at dst 1) 22) (!= (at dst 2) 33)) (return 49))\n"
+       " (put! ring 18 10) (put! ring 19 1) (put! ring 20 200) (put! ring 4 6) (put! ring 5 40) (put! ring 6 10)\n"
+       " (put! ring 11 9) (put! ring 12 3) (put! ring " (at v 6) " 160)\n" (wrapped-word v)
+       " (if (!= (call-leaf ampk_vis_e10_vrow ring weights dst 7 2 3 3) 1) (return 26))\n"
+       " (if (!= (at dst 0) " (at v 16) ") (return 27)) (if (!= (at dst 1) " (at v 17) ") (return 28))\n"
+       " (if (!= (at dst 2) " (at v 18) ") (return 29)) (if (!= (at dst 3) " (at v 19) ") (return 30))\n"
+       " (if (!= (at dst 4) " (at v 16) ") (return 31)) (if (!= (at dst 5) " (at v 17) ") (return 32))\n"
+       " (if (!= (at dst 6) " (at v 18) ") (return 33))\n"
+       " (if (!= (call-leaf ampk_vis_e10_vrow ring weights dst 7 2 3 0) 0) (return 34))\n"
+       " (put! ring 14 8) (put! ring 0 16) (put! ring 7 32) (put! ring 6 0) (put! ring 20 0) (put! ring 13 40)\n"
+       " (put-u32! weights 0 2097152) (put-u32! weights 4 1048576) (put-u32! weights 8 1048576)\n"
+       " (if (!= (call-leaf ampk_vis_e10_vrow ring weights dst 7 2 3 3) 1) (return 52))\n"
+       " (if (or (!= (at dst 0) 16) (!= (at dst 6) 10)) (return 53))\n"
+       ;; No wrap: average slots 0 and 1. A nonzero spare coefficient exposes a read of slot 2.
+       " (put-u32! weights 4 2097152)\n"
+       " (if (!= (call-leaf ampk_vis_e10_vrow ring weights dst 7 0 3 2) 1) (return 64))\n"
+       " (if (or (!= (at dst 0) 24) (!= (at dst 6) 20)) (return 65))\n"))
+
+;; The ninth and tenth rows exercise different remainder partials after the eight-row block.
+(def- wide-pool ((v (list str)) (trace bool)) -> str
+  (cat " (put-u32! rows " (at v 49) " 1091567616)\n"
+       " (if (!= (call-leaf ampk_vis_e10_pool_mean rows wide 8 9 36) 0) (return 62))\n"
+       " (if (!= (f32->bits (load-f32 wide (- " (at v 50) " 1))) 1065353216) (return 63))\n"
+       (if trace
+         " (if (!= (f32->bits (load-f32 wide 8)) 0x40000000) (return 66)) (put-f32! wide 8 0.0)\n" "")
+       " (put-u32! rows 328 0x41200000)\n"
+       " (if (!= (call-leaf ampk_vis_e10_pool_mean rows wide 8 10 36) 0) (return 67))\n"
+       " (if (!= (f32->bits (load-f32 wide 1)) 0x3F800000) (return 68))\n"))
+
+;; Reserve one extra counter lane only in the instrumented builds.
+(def- driver ((v (list str)) (trace bool)) -> str
+  (cat "\n(def vision-replay-src () '(\n"
+       (floats "img" 363) (floats "patch" 75) (floats "lut" 256) (floats "plane" 12)
+       (floats "pooled" (if trace 8 7)) (floats "unit" (if trace 8 7)) (floats "wide" (if trace 9 8))
+       "(def replay_entry () -> i64 (return (x64-syscall0 60 (call-leaf replay))))\n"
+       "(def- replay () -> i64\n"
+       " (local-buf lo 8) (local-buf cnt 8) (local-buf coef 64) (local-buf rgb 12) (local-buf dst 7)\n"
+       " (local-buf ring 21) (local-buf weights 12) (local-buf rows 356)\n" (resize v)
+       " (put-f32! img " (at v 7) " 1.0) (put-f32! img " (at v 14) " 2.0)\n"
+       " (if (!= (call-leaf ampk_vis_e10_patch_gather img patch 11 5 1) 1) (return 35))\n"
+       " (if (!= (f32->bits (load-f32 patch " (at v 8) ")) 1065353216) (return 36))\n"
+       " (if (!= (f32->bits (load-f32 patch " (at v 15) ")) 1073741824) (return 37))\n"
+       " (put-f32! img 350 1.0) (put-f32! img 302 2.0)\n"
+       " (if (!= (call-leaf ampk_vis_e10_patch_gather img patch 11 5 3) 1) (return 50))\n"
+       " (if (or (!= (f32->bits (load-f32 patch 74)) 1065353216) (!= (f32->bits (load-f32 patch 50)) 1073741824)) (return 51))\n"
+       " (put-u32! rows " (at v 10) " 1091567616) (put-u32! rows " (at v 24) " 1099956224)\n"
+       " (put-u32! rows 0 1091567616) (put-u32! rows 260 1099956224)\n"
+       " (if (!= (call-leaf ampk_vis_e10_pool_mean rows pooled 7 9 36) 0) (return 38))\n"
+       " (if (!= (f32->bits (load-f32 pooled 6)) 1065353216) (return 39))\n"
+       " (if (!= (f32->bits (load-f32 pooled (- " (at v 9) " 1))) 1073741824) (return 40))\n"
+       " (if (!= (f32->bits (load-f32 pooled 0)) 1065353216) (return 41))\n"
+       " (if (!= (f32->bits (load-f32 pooled 2)) 1073741824) (return 42))\n"
+       (if trace " (if (!= (f32->bits (load-f32 pooled 7)) 1065353216) (return 43)) (put-f32! pooled 7 0.0)\n" "")
+       " (put! rgb " (at v 11) " 255)\n"
+       " (if (!= (call-leaf ampk_vis_e10_image_norm rgb plane lut 2 0) 0) (return 44))\n"
+       " (if (!= (f32->bits (load-f32 plane " (at v 12) ")) 1065353216) (return 45))\n"
+       " (put-f32! pooled 0 0.0) (put-f32! pooled 2 0.0) (put-f32! pooled 3 0.0)\n"
+       " (if (!= (call-leaf ampk_vis_e10_l2_norm pooled unit) 0) (return 46))\n"
+       " (if (!= (f32->bits (load-f32 unit " (at v 13) ")) 1065353216) (return 47))\n"
+       ;; [3, 4] normalizes to the nearest binary32 values to 3/5 and 4/5.
+       " (put-f32! pooled 6 0.0) (put-f32! pooled 0 3.0) (put-f32! pooled 1 4.0)\n"
+       " (if (!= (call-leaf ampk_vis_e10_l2_norm pooled unit) 0) (return 69))\n"
+       " (if (or (!= (f32->bits (load-f32 unit 0)) 0x3F19999A) (!= (f32->bits (load-f32 unit 1)) 0x3F4CCCCD)) (return 70))\n"
+       (wide-pool v trace)
+       " (return 0))))\n"))
+
+;; Never accept a compile error, link failure or crash as a semantic kill.
+(def- replay ((dir str) (src str) (tag str) (want i64)) -> bool (!io !fs !exec)
+  (let* ((exe (cat dir "/" tag)) (file (cat exe ".aln")) (obj (cat exe ".o"))
+         (_ (write-file file src))
+         (r (sh/exec-cmd (list "build/alien" "--target" "x86-64-none" "--allow-fp-simd" "--allow-static-mut"
+                               "--allow-syscall" "-Os" "--file" file "--quoted-def" "xa-mlm-vision-e10-src,vision-replay-src"
+                               "--out-obj" obj) "")))
+    (if (not (= (at r 0) 0)) (progn (print-err (cat (at r 1) (at r 2))) nil)
+      (let ((link (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                     "--entry" "replay_entry" "--out" exe obj) "")))
+        (if (not (= (at link 0) 0)) (progn (print-err (cat tag ": " (at link 1) (at link 2))) nil)
+          (let ((run (sh/exec-cmd (list exe) "")))
+            (if (= (at run 0) want) t
+              (progn (print-err (cat tag ": got " (str (at run 0)) ", expected " (str want))) nil))))))))
+
+;; Each row names one edit, its zero-based occurrence and the exact mismatching output.
+(def- mutants () -> (list (vec any))
+  (list (vec "axis-start" "(bit-and xmin 0xFFFFFFFF)" "0" 0 12)
+        (vec "axis-count" "(return cnt)" "(return (- cnt 1))" 0 11)
+        (vec "q22-bias" "(+ (shl aw 23) ww)" "(shl aw 23)" 0 18)
+        (vec "q22-sign" "(if (< w 0) (- 0 q) q)" "q" 0 18)
+        (vec "weight-bias" "(+ (- 0 num) 0x100000000)" "(- 0 num)" 0 18)
+        (vec "hrow-tie" "(a0 i64 0x200000)" "(a0 i64 0)" 0 23)
+        (vec "hrow-negative" "(<= a1 0)" "(= a1 0)" 0 24)
+        (vec "hrow-channel2" "(if (> q2 255) 255 q2)" "q2" 0 25)
+        (vec "hrow-tap3-green" "(at src (+ p 1)) ki" "(at src p) ki" 0 56)
+        (vec "hrow-tap3" "(at src (+ p 2)) ki" "(at src (+ p 1)) ki" 0 57)
+        (vec "ring-wrap4" "(+ r_off0 b) b)" "(+ r_off0 b) (+ rb b))" 0 59)
+        (vec "ring-wrap-tail" "(+ r_off0 b) b)" "(+ r_off0 b) (+ rb b))" 1 31)
+        (vec "vrow-short-segment" "(if (< ylen rem) ylen rem)" "rem" 0 65)
+        (vec "vrow-tie4" "(a0 i64 0x200000)" "(a0 i64 0)" 1 27)
+        (vec "vrow-channel2" "(if (> q2 255) 255 q2)" "q2" 1 29)
+        (vec "vrow-tie-tail" "(acc i64 0x200000)" "(acc i64 0)" 0 31)
+        (vec "clip8-negative" "(<= v 0)" "(= v 0)" 0 32)
+        (vec "clip8-upper" "(if (> q 255) 255 q)" "q" 0 33)
+        (vec "patch-transpose" "(* (+ (* py ps) ky) s)) (* px ps)" "(* (+ (* px ps) ky) s)) (* py ps)" 0 36)
+        (vec "patch-xy" "(+ soff kx)" "(+ (- soff (* ky s)) (+ (* kx s) ky))" 1 36)
+        (vec "patch-vector" "(load-v128 img si)" "(load-v128 img 0)" 0 37)
+        (vec "pool-simd-store" "(put-f32! out dk y)" "(put-f32! out dk 0.0)" 0 40)
+        (vec "pool-row-ten" "(v128-f32x4-add p1 v)" "p1" 0 68)
+        (vec "pool-tail-stride" "(* j stride)" "(* j 28)" 0 39)
+        (vec "rgb-channel" "(+ (* 3 i) c)" "(* 3 i)" 0 45)
+        (vec "chw-plane" "(+ dbase i)" "i" 0 45)
+        (vec "l2-scale" "(f32-sqrt ss)" "ss" 0 70)
+        (vec "l2-index" "(bit-and k 268435455)" "(bit-and k 3)" 0 47)))
+
+;; Select one occurrence only: shared expressions in different loops must fail independently.
+(def- kill ((dir str) (leaf str) (body str) (m (vec any))) -> bool (!io !fs !exec)
+  (let* ((tag (at m 0)) (old (at m 1)) (first (string-find leaf old 0))
+         (i (if (or (< first 0) (= (at m 3) 0)) first (string-find leaf old (+ first (len old))))) (rc (at m 4)))
+    (if (< i 0) (progn (print-err (cat "[FAIL] missing mutant site: " tag)) nil)
+      (let ((src (cat (sub leaf 0 i) (at m 2) (sub leaf (+ i (len old)) (len leaf)) body)))
+        (if (replay dir src tag rc)
+          (progn (print (cat "[KILLED] " tag " exit=" (str rc))) t) nil)))))
+
+;; Build each isolated variant from the same unmodified source and driver.
+(def- kill-all ((dir str) (leaf str) (body str) (ms (list (vec any)))) -> bool (!io !fs !exec)
+  (or (null ms) (and (kill dir leaf body (car ms)) (kill-all dir leaf body (cdr ms)))))
+
+;; Scalar fallback gives the same mean. Count completed four-channel iterations in
+;; out[emb] on private copies: one for seven channels and two for eight.
+(def- pool-path ((dir str) (leaf str) (body str) (ms (list (vec any)))) -> bool (!io !fs !exec)
+  (let* ((step "(set! d (+ d 4))")
+         (marked (s/replace-all leaf step (cat "(put-f32! out emb (f32+ (load-f32 out emb) 1.0)) " step))))
+    (and (not (equal marked leaf)) (replay dir (cat marked body) "trace-clean" 0)
+         (kill-all dir marked body ms) (replay dir (cat marked body) "trace-restored" 0))))
+
+;; Require uninstrumented clean controls on both sides of the mutation suite.
+(def- compare-native ((dir str) (v (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((leaf (read-file "lib/ml_mobile_vision_native.aln")) (body (driver v nil)) (ms (mutants))
+         (guard "(<= (+ d 4) emb)")
+         (paths (list (vec "pool-simd-bypass" guard "(< emb 0)" 0 43)
+                      (vec "pool-simd-strict" guard "(< (+ d 4) emb)" 0 66))))
+    (if (and (replay dir (cat leaf body) "clean" 0) (kill-all dir leaf body ms)
+             (pool-path dir leaf (driver v t) paths) (replay dir (cat leaf body) "restored" 0))
+      (progn (print (cat "[PASS] vision native replay: seven leaves, " (str (+ (len paths) (len ms)))
+                         " mutants killed, clean replay restored")) 0)
+      (progn (print-err "[FAIL] vision native replay") 1))))
+
+;; Optional runs report the reason; required runs never downgrade to a skip.
+(def- unavailable ((required bool) (why str)) -> i64 !io
+  (if required (progn (print-err (cat "[FAIL] vision native replay: " why)) 1)
+    (progn (print (cat "[SKIP] vision native replay: " why)) 0)))
+
+;; Fail closed on a missing or altered evaluator result, independently of native tool availability.
+(def- evaluate ((lean str) (dir str) (required bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((path (cat dir "/Probe.lean")) (_ (write-file path (probes)))
+         (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" path) ""))
+         (v (s/trim (at r 1))) (uname (sh/sys-which "uname")))
+    (cond
+      ((or (not (= (at r 0) 0)) (not (expected v)) (not (= (len (s/split-ws v)) 53)))
+       (progn (print-err (cat "[FAIL] vision Lean probes: " v (at r 2))) 1))
+      ((null uname) (unavailable required "uname not found"))
+      (t (let ((host (sh/exec-cmd (list uname "-sm") "")))
+           (if (and (= (at host 0) 0) (equal (s/trim (at host 1)) "Linux x86_64"))
+             (compare-native dir (s/split-ws v)) (unavailable required "requires Linux x86_64")))))))
+
+;; Only accept the private snapshot directory and an optional strict replay flag.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (or (< (len args) 2) (> (len args) 3) (and (= (len args) 3) (not (equal (at args 2) "--require-replay"))))
+      (progn (print-err "usage: vision_replay.aln LEAN DIR [--require-replay]") 2)
+      (evaluate (car args) (cadr args) (= (len args) 3)))))

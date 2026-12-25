@@ -2591,20 +2591,23 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/ali
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/designs/ml/alien-ml-mobile-design.md, Section 10.1 & Appendix B):
 # checks zero-lean byte-exact alien-lean extraction freshness, 3-tier .pins provenance + live differential vectors,
 # pinned Lean 4.36.0 version + commit, run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public
-# theorem count equality), kernel-elaborated SHA-256 obligation closures for all 63 obligations, and 18 self-tests.
+# theorem count equality), kernel-elaborated SHA-256 obligation closures for all 82 obligations, and 18 self-tests.
 # Fails closed (exit 1) if lean is missing.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln --self-test; \
 	build/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \
+	host=$$(uname -sm); replay=""; if [ "$$host" = "Linux x86_64" ]; then replay=--require-replay; fi; \
+	build/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln $$replay \
 	  bench/verify/ml_mobile/MlMobileQuantContracts.lean \
 	  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \
 	  bench/verify/ml_mobile/MlMobilePlanContracts.lean \
+	  bench/verify/ml_mobile/MlMobileVisionContracts.lean \
 	  bench/verify/ml_mobile/MlMobileQuantProofs.lean \
 	  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \
-	  bench/verify/ml_mobile/MlMobilePlanProofs.lean
+	  bench/verify/ml_mobile/MlMobilePlanProofs.lean \
+	  bench/verify/ml_mobile/MlMobileVisionProofs.lean
 
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c, AlienTouch core & ml_mobile units).
 SAN_STRICT_FLAG ?=

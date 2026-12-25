@@ -1170,17 +1170,21 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Validates source rules, required theorems (`voice_alloc_unique`, `voice_alloc_bounded`, `voice_alloc_steals_oldest`, 48 shared-model and 18 per-kernel theorems), frozen contracts (`AdspContract.txt` with 20 negatives; `AdspHelpersContract.txt` with 8 negatives; `AdspWave345Contract.txt` with 4 negatives; `AdspPhase2Contract.txt` with 4 negatives; `AdspPhase3Contract.txt` with 12 negatives), and runs `run_verify.aln --verify-acr-file` (**248 public** theorems: 151 + 27 + 23 + 31 Init-only + 16 `AlienPrelude`, 100% axiom-audited, rejecting `sorry`/dropped axioms/broken proofs, plus emitted zero-step, `SIf`, and deep straight-line certificate compilation). Fails closed without `lean`.
 - **`make verify-ml-mobile`:**
   - Runs [`bench/verify/ml_mobile/check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln) on the
-    six `ml_mobile` Lean 4 files (`MlMobile{Quant,Layout,Plan}{Contracts,Proofs}.lean`): verifies the pinned
+    eight `ml_mobile` Lean 4 files (`MlMobile{Quant,Layout,Plan,Vision}{Contracts,Proofs}.lean`): verifies the pinned
     Lean 4.36.0 version + commit in
     [`bench/verify/ml_mobile/theorems.txt`](../bench/verify/ml_mobile/theorems.txt) and byte-exact
-    `alien-lean` extraction freshness of
+    `alien-lean --typed --import-prelude` extraction freshness of
     [`lib/ml_mobile/verify_quant.aln`](../lib/ml_mobile/verify_quant.aln),
-    [`lib/ml_mobile/verify_layout.aln`](../lib/ml_mobile/verify_layout.aln), and
-    [`lib/ml_mobile/verify_plan.aln`](../lib/ml_mobile/verify_plan.aln) on single-read private snapshots.
+    [`lib/ml_mobile/verify_layout.aln`](../lib/ml_mobile/verify_layout.aln),
+    [`lib/ml_mobile/verify_plan.aln`](../lib/ml_mobile/verify_plan.aln), and
+    [`lib/ml_mobile/verify_vision.aln`](../lib/ml_mobile/verify_vision.aln) on single-read private snapshots.
   - Runs `run_verify.aln --verify-acr-file` with exact public-theorem counts (`0 sorry`, zero skipped proof steps
     inside Lean, standard axioms only). Checks kernel-elaborated SHA-256 obligation-closure pins for all
-    **63 public / 107 total** theorems: 8 extracted `[E]` contracts, 55 Init-only `[M]` proofs, and 44 private helpers.
+    **82 public / 129 total** theorems: 15 extracted `[E]` contracts, 67 pinned `[M]` proofs, and 47 private helpers.
     Runs 18 manifest self-tests and fails closed without `lean`. Also run by `make verify` and `make check`.
+  - On Linux x86-64, Make passes `--require-replay` to the manifest checker. The [vision replay](../bench/verify/ml_mobile/vision_replay.aln)
+    links each control and mutant with the [Pure Alien ELF linker](../bench/alien_os/uk_web/uk_elf_link.aln), without GNU `ld`.
+    Compile or link failures never count as kills. Without the flag, unsupported hosts report `[SKIP]` and `[PASS-WITH-SKIPS]`.
 - **`make verify-aliennet`:**
   - Runs [`tests/run_os_net_access_test.aln`](../tests/run_os_net_access_test.aln) `--require-lean`,
     [`tests/os/net/run_os_net_wl_access_test.aln`](../tests/os/net/run_os_net_wl_access_test.aln)

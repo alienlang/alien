@@ -620,7 +620,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**414** Lean 4 proof files prove **15,590 public / 22,256 total deduplicated theorems** with
+**416** Lean 4 proof files prove **15,609 public / 22,278 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1037,17 +1037,25 @@ promotion into `.github/workflows/multi-target.yml`).
       generation-steal stale-release safety, plus 4-phase AVX2/NEON xcorr bounds, A64 Mach-O
       `LC_BUILD_VERSION` minos encoding, and dual-slot hot-swap crossfade conservation.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
-  - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
-  - **Files:** 6
-  - **Public Theorems:** 63
-  - **Total Theorems:** 107
+  - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileVisionContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`, `MlMobileVisionProofs`)
+  - **Files:** 8
+  - **Public Theorems:** 82
+  - **Total Theorems:** 129
   - **Make Target / Notes:** `make verify-ml-mobile` (also run by `make verify` and `make check`; see [Alien-ML Mobile Design](designs/ml/alien-ml-mobile-design.md#101-proofs)):
-    - 8 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with zero-`lean` byte-exact freshness verified by [`check-ml-mobile-extraction.aln`](../bench/verify/ml_mobile/check-ml-mobile-extraction.aln), importing the shared `AlienPrelude.lean` via `--import-prelude`).
-    - 55 `[M]` pinned-model proofs and 44 private helpers (imports limited to `Init` and the paired
+    - 15 mechanically extracted `[E]` contracts from `lib/ml_mobile/verify_{quant,layout,plan,vision}.aln` (including B35 `encoder_kv_index_bound` for Whisper `ENCODER_KV`, with zero-`lean` byte-exact freshness verified by [`check-ml-mobile-extraction.aln`](../bench/verify/ml_mobile/check-ml-mobile-extraction.aln), importing `AlienPrelude` and `AlienTypedPrelude` via `--typed --import-prelude`).
+    - 67 `[M]` pinned-model proofs and 47 private helpers (direct imports limited to `Init` and the paired
       contract module). The proof files carry `-- @alien-proof: pinned-model` tags and `.pins`
       manifests. Live `lib/ml_mobile/` differential vectors are verified by
       [`check-ml-mobile-vectors.aln`](../bench/verify/ml_mobile/check-ml-mobile-vectors.aln).
-      Coverage includes block quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum &
+      Vision covers resize tap and byte bounds, signed Q22 rounding before storage, two-segment ring
+      indexing, patch gathering, pool strides and tails, and RGB, planar and L2 buffer indices. These
+      are integer contract proofs, not proofs of floating-point accuracy or native code equivalence.
+      On AArch64 and Wasm SIMD, rows of at least 4 bytes use C `vi_vrow4_simd` in
+      [`ampk_ops_vision.c`](../ext/ml_mobile/ampk_ops_vision.c), outside the `ampk_vis_e10_vrow` ring proof.
+      The [native replay](../bench/verify/ml_mobile/vision_replay.aln) compares selected Linux x86-64
+      outputs with evaluated Lean contracts. A separate instrumented run counts SIMD iterations for
+      seven and eight channels because scalar fallback produces the same pool values.
+      Coverage also includes block quantization bounds (Q8_0, Q4_0, Q4_K, Q6_K, A8 group sum &
       clamp bounds, `smmla` 4-step lane bounds,
       zero-`c32` Q6_K `bsum16 * 32` algebraic equivalence and superblock non-overflow, WebAssembly SIMD128
       `i32x4.dot_i16x8_s` exactness, Q4_K/Q6_K vectorized lane-accumulation linearity, branchless 3x`uint32`
@@ -3845,9 +3853,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **414**
-  - **Public Theorems:** **15,590**
-  - **Total Theorems:** **22,256**
+  - **Files:** **416**
+  - **Public Theorems:** **15,609**
+  - **Total Theorems:** **22,278**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
