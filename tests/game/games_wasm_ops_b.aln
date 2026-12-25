@@ -2,7 +2,7 @@
 ;;; replacing the second half of tests/web/games_wasm_shim.mjs via tests/web/desktop_e2e_shim.mjs.
 
 (module games_wasm_ops_b
-  (export run-subsystems-and-rollback)
+  (export run-subsystems-and-rollback run-slab-free-rounds)
 
   (import game_bridge :as b)
 
@@ -473,6 +473,70 @@
             (cons "curTick" (b/r "curTickAfterStep")) (cons "lastRem" (b/rp (list "sE" "lastKnownRemote" "keysDown")))
             (cons "hiRem" (b/rp (list "sE" "highestRemoteTick"))) (cons "fb" (b/r "fb")))))
           (cons "fuzz" (b/r "fz"))))))))
+
+  ;; Forward the exports of instance "inst" while recording live blocks by pointer and size. A free whose pointer or
+  ;; size does not match its allocation counts in "badFrees".
+  (def- tracked-exports () -> any
+    (b/jspread (list (b/rp (list "inst" "exports")) (b/jmap (list
+      (cons "alien_wasm_alloc" (b/jfn (list "n")
+        (list (b/s-call "p" (list "inst" "exports" "alien_wasm_alloc") (list (b/r "n")))
+              (b/s-inc "allocs" 1) (b/s-set "live" (b/r "p") (b/r "n")))
+        (b/r "p")))
+      (cons "alien_wasm_free" (b/jfn (list "p" "n")
+        (list (b/s-if2 (b/jand (list (b/jin (b/r "p") (b/r "live")) (b/jeq (b/rp (list "live" (b/r "p"))) (b/r "n"))))
+                (list (b/s-del "live" (b/r "p"))) (list (b/s-inc "badFrees" 1)))
+              (b/s-call0 (list "inst" "exports" "alien_wasm_free") (list (b/r "p") (b/r "n"))))
+        (b/jundef))))))))
+
+  ;; Current linear memory size of "inst" in bytes.
+  (def- mem-bytes () -> any (b/rp (list "inst" "exports" "memory" "buffer" "byteLength")))
+
+  ;; Allocate slab nm and fill it with byte b, so an overlap with a slab holding another byte shows up.
+  (def- slab-fill ((nm str) (size any) (b i64)) -> (list any)
+    (list (b/s-call "s" (list "slabs" "alloc") (list nm size))
+          (b/s-new "v" (list "global" "Uint8Array")
+            (list (b/rp (list "inst" "exports" "memory" "buffer")) (b/rp (list "s" "ptr")) (b/rp (list "s" "cap"))))
+          (b/s-call0 (list "v" "fill") (list b))))
+
+  ;; Allocate slab nm and fill it with 90.
+  (def- slab-touch ((nm str) (size any)) -> (list any) (slab-fill nm size 90))
+
+  ;; Run body once to warm the heap, then 200 more times, reporting completed rounds and memory growth under label.
+  (def- slab-phase ((label str) (body (list any))) -> (list any)
+    (list (b/s-let "m0" (mem-bytes)) (b/s-let "rounds" 0) (b/s-let "err" "")
+          (b/s-try-blk (list (b/s-for "i" 0 1 body) (b/s-mut "m0" (mem-bytes))
+                             (b/s-for "i" 1 201 (append body (list (b/s-inc "rounds" 1)))))
+            "e" (list (b/s-mut "err" (b/rp (list "e" "err")))) nil)
+          (b/s-out label (b/jmap (list (cons "rounds" (b/r "rounds")) (cons "err" (b/r "err"))
+                                       (cons "grown" (b/jsub (mem-bytes) (b/r "m0"))))))))
+
+  ;; Drive SlabRegistry over a real game module through every path that frees a slab.
+  (def run-slab-free-rounds ((node-bin str)) -> any !exec
+    (let* ((mib 1048576)
+           (free1 (lambda ((nm str)) -> any (b/s-call0 (list "slabs" "free") (list nm))))
+           (setup (append
+             (list (b/s-imp "gh" "ext/game/web/alien_game_host.mjs")
+                   (b/s-read "wasm" "build/games/saucer_breaker.wasm" "bin")
+                   (b/s-wasm-mod "mod" (b/r "wasm")) (b/s-wasm-inst "inst" (b/r "mod") (b/jmap nil))
+                   (b/s-call0 (list "inst" "exports" "alien_lib_init") nil)
+                   (b/s-let "allocs" 0) (b/s-let "badFrees" 0) (b/s-let "live" (b/jmap nil))
+                   (b/s-new "slabs" (list "gh" "SlabRegistry") (list (tracked-exports))))
+             (append (slab-fill "keep" 4096 165) (list (b/s-let "keep" (b/r "s"))))))
+           (steps (list
+             setup
+             (slab-phase "allocFree" (append (slab-touch "big" mib) (list (free1 "big"))))
+             (slab-phase "replace" (slab-touch "big" (b/jsub (- mib 1) (b/jmod (b/r "i") 31))))
+             (list (free1 "big") (free1 "big") (free1 "missing"))
+             (slab-phase "regrow" (list (b/s-call0 (list "slabs" "ensure") (list "grow" 1000))
+                                        (b/s-call0 (list "slabs" "ensure") (list "grow" 300001)) (free1 "grow")))
+             (list (b/s-new "kv" (list "global" "Uint8Array")
+                     (list (b/rp (list "inst" "exports" "memory" "buffer")) (b/rp (list "keep" "ptr")) 4096))
+                   (b/s-out "keepIntact" (b/jbufeq (b/r "kv") (b/u8 (b/jfill 4096 165)))))
+             (slab-phase "freeAll" (append (slab-touch "a" 262144) (append (slab-touch "b" 262144)
+                                     (append (slab-touch "c" 262144) (list (b/s-call0 (list "slabs" "freeAll") nil))))))
+             (list (b/s-out "allocs" (b/r "allocs")) (b/s-out "badFrees" (b/r "badFrees"))
+                   (b/s-out "live" (b/jlen (b/jkeys (b/r "live")))) (b/s-out "count" (b/rp (list "slabs" "count")))))))
+      (b/run-steps node-bin (apply append steps) "games-slab-free")))
 
   ;; Run subsystems + rollback suites in one Node invocation and return decoded map {sub, rb}.
   (def run-subsystems-and-rollback ((node-bin str)) -> any !exec

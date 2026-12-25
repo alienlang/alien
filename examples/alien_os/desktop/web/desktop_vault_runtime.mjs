@@ -12,7 +12,7 @@ export function hexToBytes(hex, maxB = 2097152) { if (typeof hex !== 'string' ||
   for (let i = 0; i < o.length; i++) o[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16); return o; }
 export const wipeExportsFull = (e) => { if (!e) return; try { e.vlt_wasm_wipe_ack?.(); } catch (_) {} try { e.alien_wasm_reset?.(); } catch (_) {} try { if (e.memory?.buffer) new Uint8Array(e.memory.buffer).fill(0); } catch (_) {} };
 const safeInt = (v, d = 0) => { if (v == null) return d; if (!Number.isSafeInteger(v) || v < 0) throw new Error('ERR_ARG: invalid non-negative integer argument'); return v; };
-const zFree = (e, p, n) => { try { if (n > 0 && p > 0 && e.memory) new Uint8Array(e.memory.buffer, p, n).fill(0); } catch (_) {} try { if (p > 0) e.alien_wasm_free?.(p); } catch (_) {} };
+const zFree = (e, p, n) => { try { if (n > 0 && p > 0 && e.memory) new Uint8Array(e.memory.buffer, p, n).fill(0); } catch (_) {} try { if (p > 0) e.alien_wasm_free?.(p, n); } catch {} };
 function allocBytes(e, u8, lbl = 'vaultd') { if (!(u8 instanceof Uint8Array)) throw new Error('ERR_ARG: expected Uint8Array'); if (u8.length > MAX_CAP) throw new Error('ERR_SIZE: binary input exceeds 1 MiB cap');
   const allocLen = u8.length || 1, p = Number(e.alien_wasm_alloc(allocLen)); if (p <= 0) throw new Error(`ERR_NOMEM: ${lbl} alloc failed`); if (u8.length > 0) new Uint8Array(e.memory.buffer, p, u8.length).set(u8);
   return { p, len: u8.length, allocLen }; }

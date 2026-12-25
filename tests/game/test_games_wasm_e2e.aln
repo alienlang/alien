@@ -733,6 +733,30 @@
     (print "[PASS] r12-agdl-decode: Pure-Alien GL decode goldens + Canvas2D depth order + aliased memory.grow (C2D & GL composite)")
     t))
 
+;; Assert one slab phase: every round completed and Wasm linear memory did not grow.
+(def- check-slab-phase ((r any) (phase str)) -> bool
+  (let* ((p (j/jget-map r phase (map)))
+         (rounds (j/jget-int p "rounds" -1))
+         (grown (j/jget-int p "grown" -1)))
+    (chk (and (fx= rounds 200) (fx= grown 0))
+         (cat "SlabRegistry leaks Wasm linear memory (" phase "): " (str rounds) " of 200 rounds, +" (str grown)
+              " B: " (j/jget-str p "err" "")))))
+
+;; Verify SlabRegistry returns every block to a real game module's allocator with its exact size: 200 rounds each of
+;; 1 MiB alloc+free, unaligned replacement, ensure() regrowth and freeAll() at +0 B, beside an intact live slab.
+(def- run-slab-free-flat ((node-bin str)) -> bool (!io !exec)
+  (let ((r (ops-b/run-slab-free-rounds node-bin)))
+    (check-slab-phase r "allocFree")
+    (check-slab-phase r "replace")
+    (check-slab-phase r "regrow")
+    (check-slab-phase r "freeAll")
+    (chk (fx= (j/jget-int r "allocs" 0) 1408) "SlabRegistry rounds must reach the Wasm allocator")
+    (chk (and (fx= (j/jget-int r "badFrees" -1) 0) (fx= (j/jget-int r "live" -1) 0) (fx= (j/jget-int r "count" -1) 0))
+         "SlabRegistry must free every block exactly once with its allocated size")
+    (chk (j/jget-bool r "keepIntact" nil) "live neighbor slab was clobbered")
+    (print "[PASS] slab-free-flat: 200 x 1 MiB SlabRegistry alloc+free keeps Wasm linear memory at +0 MiB")
+    t))
+
 ;; CLI entry point: runs full Wasm32 Games E2E suite, or `--only hotreload` for alien-games check-reload.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -752,5 +776,6 @@
          (run-html-vm-suite node-bin)
          (run-r2-web-regressions node-bin)
          (run-r12-agdl-decode node-bin)
-         (print "[PASS] test_games_wasm_e2e: all 9 Wasm32 games + hot-reload + rollback + audio/store/Ed25519 + HTML VM + R2/R12 regressions verified")
+         (run-slab-free-flat node-bin)
+         (print "[PASS] test_games_wasm_e2e: all 9 Wasm32 games + hot-reload + rollback + audio/store/Ed25519 + HTML VM + R2/R12 + slab-free regressions verified")
          0)))))
