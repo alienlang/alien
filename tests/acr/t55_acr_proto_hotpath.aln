@@ -218,7 +218,7 @@
       (ets-launch tbl (self) 4 t)
       (ets-await 4)
       (report "ETS batched key ops/s" 16384 1000000000 start))
-    (check "ETS final size" (fx= (ets/ets-size tbl) 257))
+    (check "ETS final size" (equal (ets/ets-size tbl) 257))
     (check "ETS delete table" (ets/ets-delete-table tbl))))
 
 ;; Run the independent protocol and ETS workloads under the same worker/GC settings.

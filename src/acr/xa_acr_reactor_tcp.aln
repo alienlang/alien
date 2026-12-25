@@ -1,9 +1,6 @@
-;;; ============================================================================
 ;;; src/acr/xa_acr_reactor_tcp.aln -- ACR Owned-Handle TCP Reads into Per-Worker
-;;; Scratch Regions
-;;; ============================================================================
-;;; Pure Stage-0 compliant compiler module (xa-acr-reactor-* prefix, zero
-;;; non-tail direct self-recursion, no stock edits), split from
+;;; Scratch Regions Pure Stage-0 compliant compiler module (xa-acr-reactor-* prefix, zero non-tail direct
+;;; self-recursion, no stock edits), split from
 ;;; src/acr/xa_acr_reactor.aln, whose xa-acr-reactor-forms lists these routines.
 ;;;   - rt_acr_tcp_read (src/acr/xa_acr_reactor_net.aln) dispatches on the calling thread:
 ;;;     a green actor runs rt_acr_tcp_read_core on its worker's 64 KiB scratch
@@ -19,7 +16,6 @@
 ;;;     rt_acr_lib_free_reactor when an --acr --lib library shuts down.
 ;;;   - rt_acr_tcp_peer_addr reports a connected stream handle's peer endpoint,
 ;;;     or nil when the handle is not a live connected IP stream.
-;;; ============================================================================
 
 ;; Return Alien-S v2 routines for the worker-local hazard-pinned TCP read fast path.
 (def- xa-acr-reactor-tcp-pinned-routines ()
@@ -85,19 +81,27 @@ deadline d)))($x14(<= wr 0)(nil)))))))))))"))
                   (act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0))
                   (wk i64 0))
               (if (== act 0) (progn (store-rel i64 (i64->ptr ps) 0 0) (ret (fix-word 0))))
+              ;; Publish the wait before the lock's full barrier and the kill check below (see rt_acr_otp_force_exit).
+              (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 (or (shl 1 62) (+ fd 1)))
               (if (!= (xchg i64 (i64->ptr sb) 0 1) 0) (call-void "rt_spin_lock" sb))
               (let ((r i64 (load i64 (i64->ptr sb) 48)))
                 (if (or (!= (load-acq i64 (i64->ptr sp) 16) want) (== r 0)
                         (!= (load-acq i64 (i64->ptr r) 216) 0) (<= (load i64 (i64->ptr r) 376) 0)
                         (== (load i64 (i64->ptr r) 4064) 0))
-                  (progn (store-rel i64 (i64->ptr sb) 0 0) (store-rel i64 (i64->ptr ps) 0 0) (ret (fix-word 0))))
+                  (progn (store-rel i64 (i64->ptr sb) 0 0)
+                         (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
+                         (store-rel i64 (i64->ptr ps) 0 0) (ret (fix-word 0))))
                 (let ((e i64 (call "rt_acr_upb_ent" r fd)))
                   (if (== (load i64 (i64->ptr e) 0) 0)
-                    (progn (store-rel i64 (i64->ptr sb) 0 0) (store-rel i64 (i64->ptr ps) 0 0) (ret (fix-word 0))))
+                    (progn (store-rel i64 (i64->ptr sb) 0 0)
+                           (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
+                           (store-rel i64 (i64->ptr ps) 0 0) (ret (fix-word 0))))
                   (if (or (== (load-acq i64 (i64->ptr act) 192) 2)
                           (!= (and (load-acq i64 (i64->ptr tslot) 8) 2097152) 0)
                           (!= (load-acq i64 (i64->ptr tslot) 0) want_gen))
-                    (progn (store-rel i64 (i64->ptr sb) 0 0) (store-rel i64 (i64->ptr ps) 0 0) (ret (nil))))
+                    (progn (store-rel i64 (i64->ptr sb) 0 0)
+                           (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
+                           (store-rel i64 (i64->ptr ps) 0 0) (ret (nil))))
                   (store i64 (i64->ptr tslot) 16 0)
                   (if (and (== (load i32 (i64->ptr e) 8) (trunc i32 0)) (== (load i64 (i64->ptr e) 24) 0))
                     (let ((q_empty i64 (if (and (== (load-acq i64 (i64->ptr cw) 8) 0)
@@ -115,19 +119,24 @@ deadline d)))($x14(<= wr 0)(nil)))))))))))"))
                   (let ((got i64 (call "rt_acr_upb_take_locked" r e lbuf max_b)))
                     (if (> got 0)
                       (progn
-                        (store-rel i64 (i64->ptr sb) 0 0) (store-rel i64 (i64->ptr ps) 0 0)
+                        (store-rel i64 (i64->ptr sb) 0 0)
+                        (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
+                        (store-rel i64 (i64->ptr ps) 0 0)
                         (if (!= wk 0) (call "rt_acr_wake_batch_on_worker" cw wk 0))
                         (ret (call "rt_w1s_str_from_buf" lbuf got)))))
                   (let ((end i64 (load i64 (i64->ptr e) 24)))
                     (if (!= end 0)
                       (let ((cl i64 (and (load-acq i64 (i64->ptr tslot) 8) 2097152)))
                         (store i64 (i64->ptr e) 24 0) (store-rel i64 (i64->ptr sb) 0 0)
+                        (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
                         (store-rel i64 (i64->ptr ps) 0 0)
                         (if (!= wk 0) (call "rt_acr_wake_batch_on_worker" cw wk 0))
                         (ret (if (and (== end 1) (== cl 0)) (data "acr_d_reactor_empty") (nil))))))
                   (if (or (== (load i64 (i64->ptr e) 0) 0) (!= (load-acq i64 (i64->ptr r) 216) 0))
                     (progn
-                      (store-rel i64 (i64->ptr sb) 0 0) (store-rel i64 (i64->ptr ps) 0 0)
+                      (store-rel i64 (i64->ptr sb) 0 0)
+                      (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
+                      (store-rel i64 (i64->ptr ps) 0 0)
                       (if (!= wk 0) (call "rt_acr_wake_batch_on_worker" cw wk 0))
                       (ret (fix-word 0))))
                   (let ((wp ptr (i64->ptr w))
@@ -158,6 +167,7 @@ deadline d)))($x14(<= wr 0)(nil)))))))))))"))
                     ,(xa-acr-links-io-fast-handoff-form 63)
                     (while (== (load-acq i64 (i64->ptr w) 56) 0)
                       (call-void "rt_acr_park_wait_io" act))
+                    (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
                     (let ((rc i64 (load i64 (i64->ptr w) 48)))
                       (if (> rc 0) (ret (call "rt_w1s_str_from_buf" lbuf rc)))
                       (if (or (== rc -1000) (== rc -105)) (ret (fix-word 0)))
@@ -224,15 +234,13 @@ sys-void munmap buf mcap))(ret out)))))))"))
         (xa-acr-reactor-tcp-read-core-routines)))
     nil (xa-air-rt-w1n-stmpl) nil))
 
-;; Return Alien-S v2 routines for the owned-handle TCP peer address query.
-;; Append the decimal port and bracket IPv6, restoring the ::ffff: prefix for mapped IPv4.
-;; The stack snapshot keeps the string's interior pointer out of the final allocation.
-;; Borrow only live TCP stream handles so a concurrent close cannot recycle the OS fd during getpeername.
-;; Format the address snapshot after dropping the reference, so allocation failure cannot leak it.
-;; Legal ACR handles always fit the immediate range; a boxed i64 cannot name a slot.
-;; Only kind 1 (connected stream) handles have a peer: listeners (0) have none and
-;; datagrams (2) are not TCP streams. The kind is stable while the reference is held.
-;; RFC 5952 §5: only the exact ::ffff:0:0/96 prefix uses dotted decimal.
+;; Return Alien-S v2 routines for the owned-handle TCP peer address query. Append the decimal port and bracket IPv6,
+;; restoring the ::ffff: prefix for mapped IPv4. The stack snapshot keeps the string's interior pointer out of the
+;; final allocation. Borrow only live TCP stream handles so a concurrent close cannot recycle the OS fd during
+;; getpeername. Format the address snapshot after dropping the reference, so allocation failure cannot leak it. Legal
+;; ACR handles always fit the immediate range; a boxed i64 cannot name a slot. Only kind 1 (connected stream) handles
+;; have a peer: listeners (0) have none and datagrams (2) are not TCP streams. The kind is stable while the reference
+;; is held. RFC 5952 section 5: only the exact ::ffff:0:0/96 prefix uses dotted decimal.
 (def xa-acr-reactor-tcp-peer-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_tcp_peer_format\"((ip val)(family i64)(port i64)(mapped i64))->(val)(let*((buf i64(

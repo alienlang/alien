@@ -1,10 +1,7 @@
-;;; ============================================================================
 ;;; src/acr/xa_acr_par.aln -- ACR Structured Parallelism on Green Actors
-;;; ============================================================================
-;;; Pure Stage-0 compliant compiler module (xa-acr-par-* prefix, zero non-tail
-;;; direct self-recursion). Provides Alien-S v2 runtime routines executing
-;;; future / force / pmap / pmap-vec / pfold / par-run / par-let natively on
-;;; ACR green actors instead of stock OS worker threads:
+;;; Pure Stage-0 compliant compiler module (xa-acr-par-* prefix, zero non-tail direct self-recursion). Provides
+;;; Alien-S v2 runtime routines executing future / force / pmap / pmap-vec / pfold / par-run / par-let natively on ACR
+;;; green actors instead of stock OS worker threads:
 ;;;   - rt_acr_future   ((thunk val)) -> (val)
 ;;;   - rt_acr_force    ((fut val)) -> (val)
 ;;;   - rt_acr_pmap     ((fn val) (xs val)) -> (val)
@@ -26,15 +23,8 @@
 ;;;   +48  reserved    (i64: 0)
 ;;;   +56  refcount    (i64: starts at 2: 1 handle/weak-ref + 1 worker actor)
 ;;;   +64  shared_flag (i64: 0 unshared, 1 if serialized/copied to another actor)
-;;; ============================================================================
 
-;;; ============================================================================
-;;; 1. Stage-0 List Helpers
-;;; ============================================================================
-
-;;; ============================================================================
 ;;; 2. Static .data Builtin Closures & Labels
-;;; ============================================================================
 
 ;; Emit forward normalized x86-64 .data IR for the 6 ACR parallel builtin closures.
 (def xa-acr-par-data-ir ()
@@ -48,22 +38,18 @@
       (xa-rt-data-bclo "rt_acr_clo_pmap_vec" "rt_acr_pmap_vec" 2)
       (xa-rt-data-bclo "rt_acr_clo_pfold" "rt_acr_pfold" 4)
       (xa-rt-data-bclo "rt_acr_clo_par_run" "rt_acr_par_run" 1))))
-
 ;; Return the exact list of static .data labels defined by xa-acr-par-data-ir.
 (def xa-acr-par-data-labels ()
   (list "rt_acr_clo_future" "rt_acr_clo_force"
     "rt_acr_clo_pmap" "rt_acr_clo_pmap_vec"
     "rt_acr_clo_pfold" "rt_acr_clo_par_run"))
-
 ;; Return the exact quad-label relocation targets referenced by xa-acr-par-data-ir.
 (def xa-acr-par-reloc-targets ()
   (list "rt_acr_future" "rt_acr_force"
     "rt_acr_pmap" "rt_acr_pmap_vec"
     "rt_acr_pfold" "rt_acr_par_run"))
 
-;;; ============================================================================
 ;;; 3. Alien-S v2 Data Forms & Runtime Routines
-;;; ============================================================================
 
 ;; Return Alien-S v2 static string data forms for ACR parallel error messages.
 (def- xa-acr-par-data-forms ()
@@ -72,7 +58,6 @@
     (data "acr_d_par_msg_sb_fut" "string" "Cannot force pending future inside sandbox")
     (data "acr_d_par_msg_xfer_cell" "string" "Task value holds a mutable cell and cannot be transferred between threads\n")
    ))
-
 ;; Provide green-worker startup without requiring the public actor capability.
 (def- xa-acr-par-spawn-routines ()
   (xa-std-parse-lisp
@@ -112,7 +97,6 @@ stk_bytes)(xadd i64(i64->ptr(sym-addr\"acr_live_actors\"))0 -1)(ret 0))($x9(wake
 \"rt_acr_claim_worker_wake_ex\"w))(call-void\"rt_spin_unlock\"w)(if(!= need_wake 0)(call-void
 \"rt_acr_signal_worker\"w need_wake))(if(or(!= wake_peer 0)(== need_wake 0))(call-void
 \"rt_acr_wake_sleeping_peer\"w)))(ret 1)))))))))"))
-
 ;; Collect future completion, ownership and result-caching helpers.
 (def- xa-acr-par-worker-routines ()
   (xa-std-parse-lisp
@@ -137,7 +121,6 @@ i64(-(val->i64 fut)5)))(if(and(==(load-acq i64(i64->ptr fobj)16)cell)(==(load-ac
 0)0))(progn(call-void\"rt_rem_slot\"(+ fobj 8)(val->i64 res))($x48 fobj 16(if(== is_err 0)0 2))(set! freed
 1))))(call-void\"rt_w2p_tc_lock_clr\"32)(call-void\"rt_spin_unlock\"flk)($x11(!= freed 0)(call-void
 \"rt_w1s_fut_weak_unreg\"cell)(call-void\"rt_w2p_fut_release_blk\"cell))(ret res))))"))
-
 ;; Collect the chunk entry and vector slicing helpers for parallel thunk execution.
 (def- xa-acr-par-chunk-routines ()
   (xa-std-parse-lisp
@@ -149,15 +132,53 @@ call-void\"rt_rem_slot\"(+(-(val->i64 out)5)(+ 16(* i 8)))(val->i64 rv)))($x23 i
 \"rt_w2p_alloc_vec_nil\"cnt))(i i64 0))(while(< i cnt)(let((el val(loadx val(i64->ptr(-(val->i64 v)5))(+
 lo i)8 16)))(call-void\"rt_rem_slot\"(+(-(val->i64 out)5)(+ 16(* i 8)))(val->i64 el)))($x23 i 1))(ret out)
 ))"))
-
 ;; Return the internal parallel worker and future support routines in manifest order.
 (def- xa-acr-par-helper-routines ()
   (xa-air-rt-w1n-expand-list
     (xa-append-fast (xa-acr-par-spawn-routines)
       (xa-append-fast (xa-acr-par-worker-routines)
-        (xa-acr-par-chunk-routines)))
+        (xa-append-fast (xa-acr-par-chunk-routines) (xa-acr-par-wait-routines))))
     nil (xa-air-rt-w1n-stmpl) nil))
-
+;; Emit the blocking wait of rt_acr_force on a pending cell. A stack node on the cell's waiter list pins the actor.
+;; The TC+122976 hint (1 << 61) and the token reset are published before the xadd's full barrier and the kill check in
+;; the loop, so rt_acr_otp_force_exit either wakes this wait or is seen by it. A killed waiter unlinks its own node
+;; under the cell lock, which makes it the node's only owner again, and marks it done to leave the loop. When the
+;; worker has already detached the list, its completion word must still be awaited, because the worker reads and
+;; writes the node on this stack until it publishes done. Either way the kill flag is checked after the loop too: a
+;; future that completes between the kill and this actor's next slice must not let the caller run on. Clearing the
+;; sandbox mode first makes the exit untrappable: rt_fatal_str then calls the actor's own exit hook
+;; (rt_acr_actor_catch), never an enclosing xa-try or defer.
+(def- xa-acr-par-wait-routines ()
+  '(
+    (routine "rt_acr_par_unwait" (($x7 cell wnode)) -> (i64)
+      (attrs noguard)
+      ($x9 (lk (+ cell 8) cur 0 prev 0)
+        (call-void "rt_spin_lock" lk) (set! cur ($x6 cell 16))
+        (while (and (!= cur 0) (!= cur wnode)) ($x10 prev cur cur ($x6 cur 8)))
+        ($x12 cur (if (== prev 0) ($x45 cell 16 ($x6 cur 8)) ($x45 prev 8 ($x6 cur 8))))
+        (call-void "rt_spin_unlock" lk)
+        (ret (if (!= cur 0) 1 0))))
+    (routine "rt_acr_par_wait_cell" ((cell i64)) -> ()
+      ($x9 (act (call "rt_acr_current_actor") wnode (ptr->i64 (alloca 24)) lk (+ cell 8)
+           enqueued 0)
+        ($x45 (+ (tc-load base) 122976) 0 (shl 1 61))
+        (call-void "rt_spin_lock" lk)
+        ($x13 (load-acq i64 (i64->ptr cell) 0)
+          (progn
+            ($x48 act 216 0) (xadd i64 (i64->ptr act) 208 1)
+            ($x3 (i64->ptr wnode) 0 act 8 ($x6 cell 16) 16 0)
+            ($x45 cell 16 wnode) (set! enqueued 1)))
+        (call-void "rt_spin_unlock" lk)
+        ($x12 enqueued
+          (while (== (load-acq i64 (i64->ptr wnode) 16) 0)
+            (if (and (== (load-acq i64 (i64->ptr act) 192) 2)
+                     (!= (call "rt_acr_par_unwait" cell wnode) 0))
+              (progn (xadd i64 (i64->ptr act) 208 -1) ($x45 wnode 16 1))
+              (call-void "rt_acr_park_wait_io" act))))
+        ($x45 (+ (tc-load base) 122976) 0 0)
+        ($x11 (== (load-acq i64 (i64->ptr act) 192) 2)
+          (tc-store sandbox 0)
+          (call-void "rt_fatal_str" (data "acr_d_msg_killed")) (ret))))))
 ;; Collect the public future creation and force routines.
 (def- xa-acr-par-future-abi ()
   (xa-std-parse-lisp
@@ -187,17 +208,14 @@ emsg)(ret(nil))))(if(== st 1)(let*((th val(load val(i64->ptr(- w 5))8))(rv val(c
 val->i64 fut)5)))(if(==(load-acq i64(i64->ptr fobj)16)1)(progn(call-void\"rt_rem_slot\"(+ fobj 8)(val->i64
 rv))($x48 fobj 16 0))))(call-void\"rt_w2p_tc_lock_clr\"32)(call-void\"rt_spin_unlock\"flk)))(ret rv)))($x8
 (cell st cst(load-acq i64(i64->ptr cell)0))($x13 cst(progn($x11(==(tc-load sandbox)2)(call-void
-\"rt_fatal_str\"(data\"acr_d_par_msg_sb_fut\"))(ret(nil)))($x9(act(call\"rt_acr_current_actor\")wnode(
-ptr->i64(alloca 24))lk(+ cell 8)enqueued 0)(call-void\"rt_spin_lock\"lk)(set! cst(load-acq i64(i64->ptr
-cell)0))($x13 cst(progn($x48 act 216 0)(xadd i64(i64->ptr act)208 1)($x3(i64->ptr wnode)0 act 8($x6 cell
-16)16 0)($x45 cell 16 wnode)(set! enqueued 1)))(call-void\"rt_spin_unlock\"lk)($x12 enqueued(progn(while(
-==(load-acq i64(i64->ptr wnode)16)0)(call-void\"rt_acr_park_wait_io\"act))(set! cst(load-acq i64(i64->ptr
-cell)0)))))))($x9(enc(load-acq i64(i64->ptr cell)40))(if(== cst 1)(let((dv val(call\"rt_w2p_pool_dec_out\"
+\"rt_fatal_str\"(data\"acr_d_par_msg_sb_fut\"))(ret(nil)))
+(call-void\"rt_acr_par_wait_cell\"cell)
+(set! cst(load-acq i64(i64->ptr cell)0))))($x9(enc(load-acq i64(i64->ptr cell)40))(if(== cst 1)
+(let((dv val(call\"rt_w2p_pool_dec_out\"
 enc 1)))(tailcall\"rt_acr_par_cache_and_free\"fut dv cell 0)))(let*((err_msg val(call
 \"rt_w2p_pool_dec_out\"enc 1))(emsg val(if(==(and(val->i64 err_msg)7)2)err_msg(call\"rt_b_format_sexp\"
 err_msg))))(call\"rt_acr_par_cache_and_free\"fut emsg cell 1)(call-void\"rt_fatal_str\"emsg)(ret(nil))))))
 ))"))
-
 ;; Collect the vector and list parallel mapping entry points.
 (def- xa-acr-par-map-abi ()
   (xa-std-parse-lisp
@@ -238,7 +256,6 @@ while(< i cnt)(let((hd val(load val(i64->ptr(-(val->i64 c2)1))8))(tl val(load va
 ))16)))(call-void\"rt_rem_slot\"(+(-(val->i64 v)5)(+ 16(* i 8)))(val->i64 hd))(set! c2 tl))($x23 i 1))(let
 ((rv val(call\"rt_acr_pmap_vec\"fn v))(acc val(nil))(k i64(- cnt 1)))(while(>= k 0)(let((el val(loadx val(
 i64->ptr(-(val->i64 rv)5))k 8 16)))(set! acc(call\"rt_b_cons\"el acc)))($x24 k 1))(ret acc)))))"))
-
 ;; Provide the parallel map-reduce entry point.
 (def- xa-acr-par-fold-abi ()
   (xa-std-parse-lisp
@@ -267,7 +284,6 @@ total)))(call-void\"rt_acr_ensure_sched\")(let((coll val xs))(if(!= is_list 0)(l
 1))8))(tl val(load val(i64->ptr(-(val->i64 c2)1))16)))(call-void\"rt_rem_slot\"(+(-(val->i64 v)5)(+ 16(* i
 8)))(val->i64 hd))(set! c2 tl))($x23 i 1))($x10 coll v sub 104)))(tailcall\"rt_acr_pfold_par\"map_fn
 combine init coll n sub))))"))
-
 ;; Provide the chunk-group distribution of a large pfold.
 (def- xa-acr-par-fold-par ()
   (xa-std-parse-lisp
@@ -296,7 +312,6 @@ call-void\"rt_rem_slot\"(+(-(val->i64 av2)5)16)(val->i64 acc))(call-void\"rt_rem
 combine av2))($x23 j 1))(if(< k m)(let*((err val(load val(i64->ptr(-(val->i64 rv)5))24))(emsg val(if(==(
 and(val->i64 err)7)2)err(call\"rt_b_format_sexp\"err))))(call-void\"rt_fatal_str\"emsg)(ret(nil)))))($x23
 gi 1)))(ret acc))))"))
-
 ;; Provide the per-chunk folds of a large pfold.
 (def- xa-acr-par-fold-chunks ()
   (xa-std-parse-lisp
@@ -320,7 +335,6 @@ if(== sub 104)(loadx val(i64->ptr(-(val->i64 coll)5))i 8 16)(call\"rt_w2p_coll_e
 \"rt_rem_slot\"(+(-(val->i64 av1)5)16)(val->i64 el))(let((mv val(call\"rt_call_clo_task_vec\"map_fn av1)))
 (call-void\"rt_rem_slot\"(+(-(val->i64 av2)5)16)(val->i64 acc))(call-void\"rt_rem_slot\"(+(-(val->i64 av2)
 5)24)(val->i64 mv))(set! acc(call\"rt_call_clo_task_vec\"combine av2))))($x23 i 1))(ret acc)))"))
-
 ;; Provide the parallel thunk-vector entry point.
 (def- xa-acr-par-run-abi ()
   (xa-std-parse-lisp
@@ -351,7 +365,6 @@ $x23 k 1))($x9(wp hi0 ci 1)(while(< ci nchunks)(let*((f val(loadx val(i64->ptr(-
 ))(subres val(call\"rt_acr_force\"f))($x2 sn($x6(-(val->i64 subres)5)8)si 0))(while(< si sn)(let((el val(
 loadx val(i64->ptr(-(val->i64 subres)5))si 8 16)))(call-void\"rt_rem_slot\"(+(-(val->i64 out)5)(+ 16(* wp
 8)))(val->i64 el)))($x23 wp 1)($x23 si 1)))($x23 ci 1)))(ret out)))))))"))
-
 ;; Return the public structured-parallelism ABI routines in manifest order.
 (def- xa-acr-par-abi-routines ()
   (xa-air-rt-w1n-expand-list
@@ -362,21 +375,17 @@ loadx val(i64->ptr(-(val->i64 subres)5))si 8 16)))(call-void\"rt_rem_slot\"(+(-(
             (xa-append-fast (xa-acr-par-fold-chunks)
               (xa-acr-par-run-abi))))))
     nil (xa-air-rt-w1n-stmpl) nil))
-
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR structured parallelism module.
 (def xa-acr-par-forms ()
   (xa-acr-rt-concat
     (list (xa-acr-par-data-forms)
       (xa-acr-par-helper-routines)
       (xa-acr-par-abi-routines))))
-
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-par-forms.
 (def xa-acr-par-expected-sigs ()
-  (xa-acr-parse-sigs "rt_acr_par_spawn_green:v:i rt_acr_par_fut_worker::v rt_acr_par_owner_key::i rt_acr_par_can_cache:ii:i rt_acr_par_cache_and_free:vvii:v rt_acr_par_run_chunk_entry::v rt_acr_par_slice_vec:vii:v rt_acr_future:v:v rt_acr_force:v:v rt_acr_pmap_vec:vv:v rt_acr_pmap:vv:v rt_acr_pfold:vvvv:v rt_acr_pfold_par:vvvvii:v rt_acr_pfold_group_entry::v rt_acr_pfold_chunk_inline:vvvviii:v rt_acr_par_run:v:v"))
+  (xa-acr-parse-sigs "rt_acr_par_spawn_green:v:i rt_acr_par_fut_worker::v rt_acr_par_owner_key::i rt_acr_par_can_cache:ii:i rt_acr_par_cache_and_free:vvii:v rt_acr_par_run_chunk_entry::v rt_acr_par_slice_vec:vii:v rt_acr_par_unwait:ii:i rt_acr_par_wait_cell:i: rt_acr_future:v:v rt_acr_force:v:v rt_acr_pmap_vec:vv:v rt_acr_pmap:vv:v rt_acr_pfold:vvvv:v rt_acr_pfold_par:vvvvii:v rt_acr_pfold_group_entry::v rt_acr_pfold_chunk_inline:vvvviii:v rt_acr_par_run:v:v"))
 
-;;; ============================================================================
 ;;; 4. Builtin Closure Map & Self-Test Export
-;;; ============================================================================
 
 ;; Extend fn-lbl-map with first-class ACR parallel builtin closure mappings.
 (def xa-acr-par-bclo-fn-lbls (fn-lbl-map)

@@ -1,0 +1,544 @@
+;;; tests/acr/t78_acr_ets_failure_isolation.aln -- ETS tables under failing clients and shards
+;;; A shard is one actor shared by every client of its table, so one failing party must not
+;;; hurt the others. Covers, for string and packed i64 tables:
+;;;   1. A client whose mailbox is at ALIEN_ACR_MAX_MBOX loses only its own replies. Every
+;;;      command kind, in fast and in TTL mode, is answered to such a client; each reply once
+;;;      raised inside the shard and destroyed the table.
+;;;   2. A table-wide call (size, keys, expire-now, get-many, put-many) racing a shard exit
+;;;      returns nil promptly instead of waiting 12 s and returning 0, nil, or a partial
+;;;      result.
+;;;   3. No failed table-wide call leaves a reply from a surviving shard in the caller's
+;;;      mailbox.
+;;;   4. The reply hook itself returns t or nil, and never raises, for live, dead, full, and
+;;;      unreachable receivers, and for a message that cannot be encoded.
+;;;   5. A live shard's reply that arrives after the caller's 12 s timeout is never taken for
+;;;      the answer to a later ETS call: that call drops it. Only a wildcard receive before the
+;;;      next ETS call can see it.
+;;;   6. The 12 s deadline of a table-wide call is absolute: shards that answer one after
+;;;      another, each within the wait of the one before, cannot extend it.
+;;;   7. A reply ref never matches a later call's, even 2^36 calls apart (refs were once cut to
+;;;      36 bits), and the wait between two liveness checks never exceeds 250 ms.
+;;;   8. A reply sent after the 12 s deadline is not accepted, even when it is in the mailbox before
+;;;      the caller runs again. T78_LATE_ONLY=1 runs this group alone. It needs
+;;;      ALIEN_ACR_WORKERS=1 and a large ALIEN_ACR_BUDGET, so that the actor that sends the
+;;;      late replies holds the only worker from before the deadline until all are delivered.
+
+(import acr_ets :as ets)
+(import acr_ets_core :as core)
+(import acr_supervisor :as sup)
+(import acr_test_helpers :only (env-get))
+
+;; Abort with a focused diagnostic if ok is false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t78 FAIL: " label))))
+
+;; Repeat string s 2^k times.
+(def- str-repeat-pow2 ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (str-repeat-pow2 (cat s s) (fx- k 1))))
+
+;; Shard idx of a string (field 3) or packed i64 (field 1) table handle, read positionally
+;; because the handles' accessors are private.
+(def- table-shard ((h any) (field i64) (i i64)) -> (pid any)
+  (let* (((sv (vec (pid any))) (at h field))) (vec-ref sv i)))
+
+;; Send fixnums to this actor until its mailbox refuses one.
+(def- fill-own-mailbox ((me (pid i64)) (n i64)) -> i64 (!actors !try)
+  (let ((r (xa-try (lambda () (send me n)))))
+    (if (eq (at r 0) 'ok) (fill-own-mailbox me (fx+ n 1)) n)))
+
+;; Burn CPU without ever receiving, so this actor's mailbox stays full until it is killed.
+(def- never-receive ((n i64)) -> i64 (never-receive (fxxor n 1)))
+
+;; Overloaded client: fills its own mailbox to the cap, reports in, and never drains it.
+(def- full-client ((parent (pid sym))) -> i64 (!actors !try)
+  (fill-own-mailbox (self) 0)
+  (send parent 'full)
+  (never-receive 0))
+
+;; Fill out with the fields of h from index k on, putting v in place of field i.
+(def- copy-fields ((h (vec any)) (i i64) (v any) (k i64) (out (vec any))) -> (vec any)
+  (if (fx>= k (vec-len h))
+    out
+    (copy-fields h i v (fx+ k 1) (vec-set out k (if (fx= k i) v (at h k))))))
+
+;; Copy of table handle or command h with field i replaced by v (the handles' updaters are
+;; private).
+(def- with-field ((h any) (i i64) (v any)) -> any
+  (copy-fields h i v 0 (vec-make (vec-len h) nil)))
+
+;; Command m with its reply address (its only pid field, at or after index i) replaced by c.
+(def- readdress ((m (vec any)) (i i64) (c (pid any))) -> any
+  (cond
+    ((fx>= i (vec-len m)) m)
+    ((pidp (at m i)) (with-field m i c))
+    (t (readdress m (fx+ i 1) c))))
+
+;; Stand in for shard sh: forward every command twice, first with the full client c as its
+;; reply address, so sh must survive an undeliverable reply to each command before it serves
+;; the original.
+(def- poison-relay ((sh (pid any)) (c (pid any))) -> bool !actors
+  (let ((m (recv)))
+    (if (vecp m) (send sh (readdress m 0 c)) nil)
+    (send sh m)
+    (poison-relay sh c)))
+
+;; Every string call through a poisoned handle, in fast mode and then (once a TTL put switches
+;; the shard over) in TTL mode. The relay applies each write twice, so counters move by 2 *
+;; delta.
+(def- poisoned-str-ops ((tbl any) (ttl bool) (n i64)) -> bool (!io !actors)
+  (check "full client: string shard survives every command"
+    (and (if ttl (ets/ets-put-ttl tbl "t" "v" 600000) (ets/ets-put tbl "t" "v"))
+         (ets/ets-put tbl "k" "precious") (ets/ets-put tbl "p" "x") (ets/ets-del tbl "p")
+         (ets/ets-has tbl "k") (fx= (ets/ets-ttl tbl "k") -1)
+         (equal (ets/ets-update-counter tbl "n" 5) (fx+ n 10))
+         (null (ets/ets-update-counter tbl "k" 1))
+         (ets/ets-put-many tbl
+           (list (cons "m" "3") (cons "b" (str-repeat-pow2 "0123456789abcdef" 8))))
+         (equal (ets/ets-get tbl "k") "precious") (equal (ets/ets-size tbl) 5)
+         (equal (ets/ets-get-many tbl (list "k" "m")) (put (put (map) "k" "precious") "m" "3"))
+         (fx= (len (ets/ets-keys tbl)) 5) (equal (ets/ets-expire-now tbl) 0))))
+
+;; Packed vector of the first n (1 or 2) of a and b.
+(def- vec2 ((a i64) (b i64) (n i64)) -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make n a))) (if (fx= n 1) v (i64-vec-set v 1 b))))
+
+;; Every packed i64 call through a poisoned handle, as poisoned-str-ops.
+(def- poisoned-i64-ops ((tbl any) (ttl bool) (n i64)) -> bool (!io !actors)
+  (check "full client: i64 shard survives every command"
+    (and (if ttl (ets/ets-i64-put-ttl tbl 9 9 600000) (ets/ets-i64-put tbl 9 9))
+         (ets/ets-i64-put tbl 1 7) (ets/ets-i64-put tbl 2 2) (ets/ets-i64-del tbl 2)
+         (ets/ets-i64-has tbl 1) (fx= (ets/ets-i64-ttl tbl 1) -1)
+         (equal (ets/ets-i64-incr tbl 3 5) (fx+ n 10))
+         (null (ets/ets-i64-incr tbl 3 (core/ets-fx-max)))
+         (ets/ets-i64-put-many tbl (vec2 4 0 1) (vec2 6 0 1))
+         (equal (ets/ets-i64-get tbl 1) 7) (equal (ets/ets-i64-size tbl) 4)
+         (equal (ets/ets-i64-get-many tbl (vec2 1 4 2)) (cons (vec2 1 4 2) (vec2 7 6 2)))
+         (equal (ets/ets-i64-expire-now tbl) 0))))
+
+;; Regression: an undeliverable reply to a client at its mailbox cap raised inside the shared
+;; shard, destroying the table for every other client.
+(def- test-full-client-isolation () -> i64 (!io !actors !try)
+  (let* (((sh any) (ets/ets-new 1)) ((ih any) (ets/ets-i64-new 1))
+         ((c any) (spawn full-client (list (self))))
+         (_f (recv-match ('full t)))
+         (rs (spawn poison-relay (list (table-shard sh 3 0) c)))
+         (ri (spawn poison-relay (list (table-shard ih 1 0) c)))
+         ((st any) (with-field sh 3 (vec rs))) ((it any) (with-field ih 1 (vec ri))))
+    (poisoned-str-ops st nil 0)
+    (poisoned-str-ops st t 10)
+    (poisoned-i64-ops it nil 0)
+    (poisoned-i64-ops it t 10)
+    (sup/exit-actor c 'kill)
+    (sup/exit-actor rs 'kill)
+    (sup/exit-actor ri 'kill)
+    (ets/ets-delete-table sh)
+    (ets/ets-i64-delete-table ih)
+    1))
+
+;; Keys k0..kn-1 as (key . "v") pairs.
+(def- str-pairs ((n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc (str-pairs (fx- n 1) (cons (cons (cat "k" (str (fx- n 1))) "v") acc))))
+
+;; Run table-wide call number op on string table st, returning t when it reported failure.
+(def- str-call-failed-p ((st ets/EtsTable) (op i64) (es (list (pair str str)))) -> bool
+  (!io !actors)
+  (cond
+    ((fx= op 0) (null (ets/ets-size st)))
+    ((fx= op 1) (null (ets/ets-keys st)))
+    ((fx= op 2) (null (ets/ets-expire-now st)))
+    ((fx= op 3) (null (ets/ets-get-many st (map-list-keys es nil))))
+    (t (null (ets/ets-put-many st es)))))
+
+;; Keys of a (key . value) list, reversed.
+(def- map-list-keys ((es (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null es) acc (map-list-keys (cdr es) (cons (car (car es)) acc))))
+
+;; Run table-wide call number op on packed table it, returning t when it reported failure.
+(def- i64-call-failed-p ((it ets/EtsI64Table) (op i64) (ks i64-vec)) -> bool (!io !actors)
+  (cond
+    ((fx= op 0) (null (ets/ets-i64-size it)))
+    ((fx= op 1) (null (ets/ets-i64-expire-now it)))
+    ((fx= op 2) (null (ets/ets-i64-get-many it ks)))
+    (t (null (ets/ets-i64-put-many it ks ks)))))
+
+;; Lanes i..n-1 of an increasing key vector.
+(def- iota-vec ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (iota-vec (fx+ i 1) n (i64-vec-set v i (fx+ i 1)))))
+
+;; Kill shard sh, or run drop to stop its whole table.
+(def- end-shard ((sh (pid any)) (kill bool) (drop (fn () bool !actors))) -> bool !actors
+  (if kill (sup/exit-actor sh 'kill) (drop)))
+
+;; Regression: for every table-wide call, one shard of a 4-shard table is killed, or the whole
+;; table is told to stop, right before the call. The call must return nil promptly (it used to
+;; wait 12 s and return 0, nil, or a partial result), and must leave none of the live shards'
+;; replies in this mailbox.
+(def- test-shard-exit-mid-call ((i i64) (n i64) (es (list (pair str str))) (ks i64-vec)) -> i64
+  (!io !actors)
+  (if (fx>= i n)
+    1
+    (let* ((st (ets/ets-new 4)) (it (ets/ets-i64-new 4))
+           (op (fxmod i 5)) (kill (fx>= (fxmod i 10) 5)))
+      (ets/ets-put-many st es)
+      (ets/ets-i64-put-many it ks ks)
+      (end-shard (table-shard st 3 1) kill (lambda () (ets/ets-delete-table st)))
+      (let* ((t0 (sys-time-ns)) (failed (str-call-failed-p st op es))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check (cat "string call " (str op) " racing a shard exit: failed=" (str failed)
+                 " ms=" (str ms))
+          (and failed (fx< ms 2000))))
+      (end-shard (table-shard it 1 1) kill (lambda () (ets/ets-i64-delete-table it)))
+      (let* ((t0 (sys-time-ns)) (failed (i64-call-failed-p it (fxmod i 4) ks))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check (cat "i64 call " (str (fxmod i 4)) " racing a shard exit: failed=" (str failed)
+                 " ms=" (str ms))
+          (and failed (fx< ms 2000))))
+      (check "failed table-wide call left a stray reply" (recv-match (_ nil) ((:after 20) t)))
+      (ets/ets-delete-table st)
+      (ets/ets-i64-delete-table it)
+      (test-shard-exit-mid-call (fx+ i 1) n es ks))))
+
+;; Kill the last shard of a 4-shard table, wait until it is gone, and require each multi-shard
+;; call to fail without sending the live shards anything whose reply this mailbox would keep.
+(def- test-dead-shard-no-strays () -> i64 (!io !actors)
+  (let* ((st (ets/ets-new 4)) (es (str-pairs 64 nil)) (ks (map-list-keys es nil)))
+    (ets/ets-put-many st es)
+    (sup/exit-actor (table-shard st 3 3) 'kill)
+    (recv-match ((:after 100) t))
+    (check "dead shard: get-many and put-many fail"
+      (and (null (ets/ets-get-many st ks)) (null (ets/ets-put-many st es))))
+    (check "dead shard: size, keys and expire-now fail"
+      (and (null (ets/ets-size st)) (null (ets/ets-keys st)) (null (ets/ets-expire-now st))))
+    (check "dead shard: no stray replies" (recv-match (_ nil) ((:after 50) t)))
+    (ets/ets-delete-table st)
+    (test-dead-i64-shard-no-strays 4)
+    (test-dead-i64-shard-no-strays 1)))
+
+;; The same for a packed table of ns shards (1 takes the unpartitioned path).
+(def- test-dead-i64-shard-no-strays ((ns i64)) -> i64 (!io !actors)
+  (let* ((it (ets/ets-i64-new ns)) (ks (iota-vec 0 64 (i64-vec-make 64 0))))
+    (check "i64 table filled" (ets/ets-i64-put-many it ks ks))
+    (sup/exit-actor (table-shard it 1 (fx- ns 1)) 'kill)
+    (recv-match ((:after 100) t))
+    (check "dead i64 shard: every table-wide call fails"
+      (and (null (ets/ets-i64-get-many it ks)) (null (ets/ets-i64-put-many it ks ks))
+           (null (ets/ets-i64-size it)) (null (ets/ets-i64-expire-now it))))
+    (check "dead i64 shard: no stray replies" (recv-match (_ nil) ((:after 50) t)))
+    (ets/ets-i64-delete-table it)
+    1))
+
+;; Hook stub rewritten by xa_acr_pass.aln to rt_acr_try_send, the shards' non-raising reply path.
+(def- (__acr_rt_try_send m) ((p (pid m)) (msg m)) -> bool !actors
+  (let ((_s (self))) (send p msg) t))
+
+;; Exercise the hook with an immediate, a pair, and a heap message per kind of receiver.
+(def- try-all ((p (pid any)) (want bool)) -> bool !actors
+  (and (equal (__acr_rt_try_send p 7) want) (equal (__acr_rt_try_send p (cons 1 2)) want)
+       (equal (__acr_rt_try_send p (list "heap" 1.5 "message")) want)))
+
+;; A list nested n deep, too deep for the message encoder from a few hundred levels on.
+(def- deep-list ((n i64) (acc any)) -> any (if (fx<= n 0) acc (deep-list (fx- n 1) (list acc))))
+
+;; A live receiver gets every message, a dead one drops them like send does, and a full mailbox or
+;; a node without a connection refuses them. An unencodable message is refused by the encoder
+;; (its failure was once ignored, and the null message delivered), leaving nothing behind.
+(def- test-try-send () -> i64 (!io !net !actors !try)
+  (let* (((me any) (self)) ((dead any) (spawn (lambda () -> bool t) nil))
+         ((full any) (spawn full-client (list (self)))))
+    (recv-match ('full t))
+    (check "try-send live" (try-all me t))
+    (check "try-send delivered" (and (equal (recv) 7) (equal (recv) (cons 1 2))
+                                     (equal (recv) (list "heap" 1.5 "message"))))
+    (check "try-send unencodable" (null (__acr_rt_try_send me (deep-list 350 7))))
+    (check "try-send live after a refusal"
+      (and (__acr_rt_try_send me 8) (equal (recv) 8) (recv-match (_ nil) ((:after 0) t))))
+    (check "try-send dead" (try-all dead t))
+    (check "try-send full" (try-all full nil))
+    (check "try-send unreachable node" (try-all (make-pid 77 5) nil))
+    (sup/exit-actor full 'kill)
+    1))
+
+;; Send every message of ms to to.
+(def- send-all ((ms (list any)) (to (pid any))) -> bool !actors
+  (if (null ms) t (progn (send to (car ms)) (send-all (cdr ms) to))))
+
+;; Pid field of m, or nil: commands carry one (their reply address), replies do not.
+(def- pid-field ((m (vec any)) (i i64)) -> any
+  (cond ((fx>= i (vec-len m)) nil) ((pidp (at m i)) (at m i)) (t (pid-field m (fx+ i 1)))))
+
+;; Stand in for a live but slow shard: commands reach sh at once, but every reply to client to
+;; is held back until 'open arrives, and passed on directly from then on. to is nil until the
+;; first command. (list 'hand-to p) opens it too, but sends p (list 'held to replies) instead.
+(def- slow-relay ((sh (pid any)) (to any) (held (list any)) (open bool)) -> bool !actors
+  (let* ((m (recv)) (from (if (vecp m) (pid-field m 0) nil)))
+    (cond
+      ((pairp m)
+       (send (car (cdr m)) (list 'held to held))
+       (slow-relay sh to nil t))
+      ((eq m 'open) (if (null held) t (send-all held to)) (slow-relay sh to nil t))
+      ((not (null from)) (send sh (readdress m 0 (self))) (slow-relay sh from held open))
+      (open (send to m) (slow-relay sh to nil t))
+      (t (slow-relay sh to (cons m held) nil)))))
+
+;; Copy of a table handle whose shard i (in the shard vector at field) is replaced by p.
+(def- with-shard ((h any) (field i64) (i i64) (p (pid any))) -> any
+  (with-field h field (with-field (at h field) i p)))
+
+;; Every string call in turn on a table of 64 (k<i> . "v") pairs.
+(def- str-calls-right ((st any) (es (list (pair str str)))) -> bool (!io !actors)
+  (and (equal (ets/ets-get st "k1") "v") (equal (ets/ets-size st) 64)
+       (ets/ets-put st "k2" "w") (equal (ets/ets-get st "k2") "w") (ets/ets-put-many st es)
+       (fx= (len (ets/ets-get-many st (map-list-keys es nil))) 64)
+       (fx= (len (ets/ets-keys st)) 64) (null (ets/ets-get st "none"))))
+
+;; Every packed i64 call in turn on a table mapping 1..64 to itself.
+(def- i64-calls-right ((it any) (ks i64-vec)) -> bool (!io !actors)
+  (and (equal (ets/ets-i64-get it 1) 1) (equal (ets/ets-i64-size it) 64)
+       (ets/ets-i64-put it 2 9) (equal (ets/ets-i64-get it 2) 9) (ets/ets-i64-put-many it ks ks)
+       (let ((r (ets/ets-i64-get-many it ks))) (if (null r) nil (fx= (i64-vec-len (car r)) 64)))
+       (null (ets/ets-i64-get it 99))))
+
+;; Run call number op on the string or packed table h, returning t when it reported failure.
+(def- late-call-failed-p ((h any) (i64-p bool) (op i64) (es (list (pair str str))) (ks i64-vec))
+  -> bool (!io !actors)
+  (if i64-p (i64-call-failed-p h (fxmod op 4) ks) (str-call-failed-p h (fxmod op 5) es)))
+
+;; Client of a table whose last shard answers late: its call number op times out after 12 s,
+;; the reply then arrives, and every later call must still get its own answer.
+(def- late-client ((parent (pid any)) (op i64)) -> bool (!io !actors)
+  (let* ((i64-p (fx>= op 6)) (ns (if (fx= (fxand op 1) 0) 4 1)) (field (if i64-p 1 3))
+         (es (str-pairs 64 nil)) (ks (iota-vec 0 64 (i64-vec-make 64 0)))
+         ((h any) (if i64-p (ets/ets-i64-new ns) (ets/ets-new ns)))
+         (_p (if i64-p (ets/ets-i64-put-many h ks ks) (ets/ets-put-many h es)))
+         ((rl any) (spawn slow-relay (list (table-shard h field (fx- ns 1)) nil nil nil)))
+         ((slow any) (with-shard h field (fx- ns 1) rl)) (t0 (sys-time-ns))
+         (failed (late-call-failed-p slow i64-p op es ks))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check (cat "slow shard, call " (str op) ": failed=" (str failed) " ms=" (str ms))
+      (and failed (fx>= ms 11500) (fx< ms 16000)))
+    (send rl 'open)
+    (recv-match ((:after 100) t))
+    (if (fx= op 0) (check "wildcard receive sees the late reply" (vecp (recv))) nil)
+    (check (cat "calls after late reply to call " (str op))
+      (if i64-p (i64-calls-right slow ks) (str-calls-right slow es)))
+    (check "later calls dropped the late reply" (recv-match (_ nil) ((:after 20) t)))
+    (send parent (list 'late-ok op))
+    (if i64-p (ets/ets-i64-delete-table h) (ets/ets-delete-table h))))
+
+;; Table h with every shard from index i on behind a slow relay, and the relays, last first.
+(def- relay-shards ((h any) (field i64) (i i64) (n i64) (rls (list (pid any))))
+  -> (pair any (list (pid any))) !actors
+  (if (fx>= i n)
+    (cons h rls)
+    (let (((rl any) (spawn slow-relay (list (table-shard h field i) nil nil nil))))
+      (relay-shards (with-shard h field i rl) field (fx+ i 1) n (cons rl rls)))))
+
+;; Open one relay at start-ms after now and one more every 100 ms.
+(def- open-staggered ((rls (list (pid any))) (start-ms i64)) -> bool !actors
+  (if (null rls)
+    t
+    (progn
+      (recv-match ((:after start-ms) t))
+      (send (car rls) 'open)
+      (open-staggered (cdr rls) 100))))
+
+;; Client of a table whose 24 shards answer from 11.5 s on, 100 ms apart. Call number op must
+;; fail at 12 s, not collect the last reply near 13.8 s, and later calls must drop the rest.
+(def- stagger-client ((parent (pid any)) (op i64)) -> bool (!io !actors)
+  (let* ((i64-p (fx>= op 5)) (ns 24) (field (if i64-p 1 3))
+         (es (str-pairs 64 nil)) (ks (iota-vec 0 64 (i64-vec-make 64 0)))
+         ((h any) (if i64-p (ets/ets-i64-new ns) (ets/ets-new ns)))
+         (_p (if i64-p (ets/ets-i64-put-many h ks ks) (ets/ets-put-many h es)))
+         (hr (relay-shards h field 0 ns nil)) ((slow any) (car hr))
+         (_o (spawn open-staggered (list (cdr hr) 11500))) (t0 (sys-time-ns))
+         (failed (if i64-p (i64-call-failed-p slow (fx- op 5) ks) (str-call-failed-p slow op es)))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check (cat "staggered replies, call " (str op) ": failed=" (str failed) " ms=" (str ms))
+      (and failed (fx>= ms 11500) (fx< ms 13000)))
+    (recv-match ((:after 3000) t))
+    (check (cat "calls after staggered replies to call " (str op))
+      (if i64-p (i64-calls-right slow ks) (str-calls-right slow es)))
+    (check "later calls dropped the staggered replies" (recv-match (_ nil) ((:after 20) t)))
+    (send parent (list 'late-ok op))
+    (if i64-p (ets/ets-i64-delete-table h) (ets/ets-delete-table h))))
+
+;; Start one staggered client per table-wide call: ops 0-4 string, 5-8 packed.
+(def- spawn-stagger-clients ((op i64)) -> i64 (!io !actors)
+  (if (fx>= op 9)
+    op
+    (progn (monitor (spawn stagger-client (list (self) op))) (spawn-stagger-clients (fx+ op 1)))))
+
+;; Run call number op on table h, returning t when it reported failure: 0-4 and 5-8 as in
+;; stagger-client, then the single-key string (9-12) and packed (13-17) calls.
+(def- any-call-failed-p ((h any) (op i64) (es (list (pair str str))) (ks i64-vec)) -> bool
+  (!io !actors)
+  (cond
+    ((fx< op 5) (str-call-failed-p h op es))
+    ((fx< op 9) (i64-call-failed-p h (fx- op 5) ks))
+    ((fx= op 9) (null (ets/ets-get h "k1")))
+    ((fx= op 10) (null (ets/ets-has h "k1")))
+    ((fx= op 11) (null (ets/ets-put h "k1" "v")))
+    ((fx= op 12) (fx= (ets/ets-ttl h "k1") -2))
+    ((fx= op 13) (null (ets/ets-i64-get h 1)))
+    ((fx= op 14) (null (ets/ets-i64-has h 1)))
+    ((fx= op 15) (null (ets/ets-i64-put h 1 1)))
+    ((fx= op 16) (null (ets/ets-i64-incr h 1 0)))
+    (t (fx= (ets/ets-i64-ttl h 1) -2))))
+
+;; Client whose call number op on ns shards is answered after its deadline but before it runs
+;; again. Hands its relays to parent, and makes the call once they are all collected.
+(def- expired-client ((parent (pid any)) (op i64) (ns i64)) -> bool (!io !actors)
+  (let* ((i64-p (or (fx>= op 13) (and (fx>= op 5) (fx< op 9)))) (field (if i64-p 1 3))
+         (es (str-pairs 64 nil)) (ks (iota-vec 0 64 (i64-vec-make 64 0)))
+         ((h any) (if i64-p (ets/ets-i64-new ns) (ets/ets-new ns)))
+         (_p (if i64-p (ets/ets-i64-put-many h ks ks) (ets/ets-put-many h es)))
+         (hr (relay-shards h field 0 ns nil)) ((slow any) (car hr)))
+    (send parent (list 'relays (self) (cdr hr)))
+    (recv-match ('go t))
+    (let* ((t0 (sys-time-ns)) (failed (any-call-failed-p slow op es ks))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (check (cat "reply after the deadline, call " (str op) " shards " (str ns) ": failed="
+               (str failed) " ms=" (str ms))
+        (and failed (fx>= ms 12000)))
+      (recv-match ((:after 100) t))
+      (check (cat "calls after a reply past the deadline of call " (str op))
+        (if i64-p (i64-calls-right slow ks) (str-calls-right slow es)))
+      (check "later calls dropped the reply" (recv-match (_ nil) ((:after 20) t)))
+      (send parent (list 'late-ok op))
+      (if i64-p (ets/ets-i64-delete-table h) (ets/ets-delete-table h)))))
+
+;; Spawn one monitored client per call number and shard count (1 and 2), for numbers i/2 up to 17.
+(def- spawn-expired-clients ((i i64)) -> i64 (!io !actors)
+  (if (fx>= i 36)
+    i
+    (progn
+      (monitor (spawn expired-client (list (self) (fxshr i 1) (fx+ (fxand i 1) 1))))
+      (spawn-expired-clients (fx+ i 1)))))
+
+;; Collect n (client . relays) entries.
+(def- await-relays ((n i64) (acc (list any))) -> (list any) !actors
+  (if (fx<= n 0)
+    acc
+    (await-relays (fx- n 1)
+      (recv-match ((list 'relays c rls) (cons (cons c rls) acc))))))
+
+;; Start every client's call.
+(def- start-all ((cs (list any))) -> bool !actors
+  (if (null cs) t (progn (send (car (car cs)) 'go) (start-all (cdr cs)))))
+
+;; Have every relay of clients cs hand its held replies to this actor, returning how many will.
+(def- take-over ((cs (list any)) (n i64)) -> i64 !actors
+  (if (null cs)
+    n
+    (let (((rls (list (pid any))) (cdr (car cs))))
+      (send-each rls (list 'hand-to (self)))
+      (take-over (cdr cs) (fx+ n (len rls))))))
+
+;; Send message m to every actor in ps.
+(def- send-each ((ps (list (pid any))) (m any)) -> bool !actors
+  (if (null ps) t (progn (send (car ps) m) (send-each (cdr ps) m))))
+
+;; Collect the (caller . replies) entries of n relays, dropping those that held nothing.
+(def- await-held ((n i64) (acc (list any))) -> (list any) !actors
+  (if (fx<= n 0)
+    acc
+    (await-held (fx- n 1)
+      (recv-match ((list 'held to ms) (if (null ms) acc (cons (cons to ms) acc)))))))
+
+;; Send every held reply to its caller.
+(def- deliver ((hs (list any))) -> bool !actors
+  (if (null hs) t (progn (send-all (cdr (car hs)) (car (car hs))) (deliver (cdr hs)))))
+
+;; Busy-wait until monotonic time t-ns.
+(def- spin-until ((t-ns i64)) -> bool !io (if (fx>= (sys-time-ns) t-ns) t (spin-until t-ns)))
+
+;; Take over all held replies at 11.65 s, keep the worker until 12.55 s, and deliver them before
+;; any caller runs again.
+(def- expired-group ((parent (pid any))) -> bool (!io !actors)
+  (let* ((n (spawn-expired-clients 0)) (cs (await-relays n nil)) (t0 (sys-time-ns)))
+    (start-all cs)
+    (recv-match ((:after 11650) t))
+    (let ((hs (await-held (take-over cs 0) nil)))
+      (check "every call was answered in time by its shards" (fx>= (len hs) n))
+      (spin-until (fx+ t0 12550000000))
+      (deliver hs))
+    (await-late-clients n)
+    (send parent 'expired-ok)
+    t))
+
+;; Fill lanes i..n-1 of v with base + lane index.
+(def- refs-from ((base i64) (i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (refs-from base (fx+ i 1) n (i64-vec-set v i (fx+ base i)))))
+
+;; Regression: call refs 1 and 2^36 + 1 were one and the same once cut to 36 bits, so a reply to
+;; the first was taken for an answer to the second. Also checks the entries of shards that got no
+;; command (they repeat the ref before them), and the 250 ms cap (200 was once doubled to 400).
+(def- test-refs-and-slices () -> i64
+  (let* ((far 68719476737) (owed (i32-vec-make 4 1))
+         (near-refs (refs-from 1 0 4 (i64-vec-make 4 0)))
+         (far-refs (refs-from far 0 4 (i64-vec-make 4 0)))
+         (gaps (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 5) 2 5) 3 9))
+         (gap-owed (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 1 1) 3 1)))
+    (check "ref 1 and ref 2^36 + 1 differ"
+      (and (fx= (core/ets-fan-idx owed near-refs 1) 0) (fx= (core/ets-fan-idx owed near-refs 4) 3)
+           (fx= (core/ets-fan-idx owed near-refs far) -1) (fx= (core/ets-fan-idx owed far-refs 1) -1)
+           (fx= (core/ets-fan-idx owed far-refs far) 0)
+           (fx= (core/ets-fan-idx owed far-refs (fx+ far 3)) 3)))
+    (check "refs outside a call, and of shards without a command"
+      (and (fx= (core/ets-fan-idx owed near-refs 0) -1) (fx= (core/ets-fan-idx owed near-refs 5) -1)
+           (fx= (core/ets-fan-idx gap-owed gaps 0) -1) (fx= (core/ets-fan-idx gap-owed gaps 5) 1)
+           (fx= (core/ets-fan-idx gap-owed gaps 7) -1) (fx= (core/ets-fan-idx gap-owed gaps 9) 3)))
+    (check "liveness slices double up to 250 ms"
+      (and (fx= (core/ets-next-slice 25) 50) (fx= (core/ets-next-slice 100) 200)
+           (fx= (core/ets-next-slice 200) 250) (fx= (core/ets-next-slice 250) 250)))
+    1))
+
+;; Start clients op..n-1, one per kind of table-wide call, so they time out together.
+(def- spawn-late-clients ((op i64) (n i64)) -> i64 (!io !actors)
+  (if (fx>= op n)
+    n
+    (progn (monitor (spawn late-client (list (self) op))) (spawn-late-clients (fx+ op 1) n))))
+
+;; Await n late-client results.
+(def- await-late-clients ((n i64)) -> i64 !actors
+  (if (fx<= n 0)
+    1
+    (progn
+      (check "late reply client finished"
+        (recv-match
+          ((list 'late-ok _) t)
+          ((list 'down _ r) :when (eq r 'error) nil)
+          ((:after 30000) nil)))
+      (await-late-clients (fx- n 1)))))
+
+;; Run the late reply group in its own actor, because its clients sleep through 12 s while the
+;; other groups run, and report to main once asked (main's groups check for stray messages).
+(def- late-group () -> bool (!io !actors)
+  (await-late-clients (fx+ (spawn-late-clients 0 10) (spawn-stagger-clients 0)))
+  (recv-match ((list 'report to) (send to 'late-group-ok) t)))
+
+;; Run group 8 alone in its own actor.
+(def- run-expired () -> i64 (!io !actors)
+  (monitor (spawn expired-group (list (self))))
+  (check "replies after the deadline"
+    (recv-match ('expired-ok t) ((list 'down _ _) nil) ((:after 40000) nil)))
+  1)
+
+;; Run the other groups.
+(def- run-all () -> i64 (!io !net !actors !try)
+  (let* (((late any) (spawn late-group nil))
+         (a (test-full-client-isolation)) (b (test-dead-shard-no-strays)) (d (test-try-send))
+         (c (test-shard-exit-mid-call 0 40 (str-pairs 64 nil)
+           (iota-vec 0 64 (i64-vec-make 64 0))))
+         (e (test-refs-and-slices)))
+    (monitor late)
+    (send late (list 'report (self)))
+    (check "late replies"
+      (recv-match ('late-group-ok t) ((list 'down _ _) nil) ((:after 40000) nil)))
+    (fx+ (fx+ a b) (fx+ c (fx+ d (fx+ e 1))))))
+
+;; Run the selected groups and print PASS.
+(def xa-cli-main () -> i64 (!io !net !fs-ro !actors !try)
+  (let ((n (if (equal (env-get "T78_LATE_ONLY") "1") (run-expired) (run-all))))
+    (print (cat "PASS t78_acr_ets_failure_isolation: groups=" (str n)))
+    0))

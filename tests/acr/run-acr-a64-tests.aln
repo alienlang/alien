@@ -548,6 +548,11 @@
             (lib-step "t75_acr_mbox_lifecycle_signals" "4" 180 o2-64k nil " O2 W=4 GC64K" quiet)
             (lib-step "t76_acr_wave2_lifecycle" "4" 240 nil hooks " W=4" skip)
             (lib-step "t76_acr_wave2_lifecycle" "4" 240 o2 hooks " O2 W=4" quiet)
+            ;; t77 'kill against every blocking wait path; t78 ETS shard, client and reply
+            ;; failure isolation.
+            (lib-step "t77_acr_kill_blocking_waits" "4" 240 st2 (list (cons "T77_QUICK" "1"))
+              " O2 W=4" skip)
+            (lib-step "t78_acr_ets_failure_isolation" "4" 240 o2 nil " O2 W=4" skip)
             ;; Wave 14B O(1) chunked QUIC send queue and multi-MiB live QUIC and HTTP/3 streams.
             (lib-step "t_w14b_quic_tx_chunked" "4" 240 st2 nil " W=4" skip)
             (lib-step "t_w14b_quic_tx_chunked" "1" 240 st2 nil " W=1" quiet)))))

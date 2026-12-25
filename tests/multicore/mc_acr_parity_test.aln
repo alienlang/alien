@@ -159,7 +159,7 @@
 ;; Audit and delete the settled table. The control fault is one stray increment.
 (def- settle ((c mc/Cell) (tbl ets/EtsI64Table) (n i64) (dirty i64)) -> i64 (!actors !io)
   (if (equal (mc/cell-fault c) "") nil (ets/ets-i64-incr tbl 0 1))
-  (check (fx= (ets/ets-i64-size tbl) 8) "ETS size")
+  (check (equal (ets/ets-i64-size tbl) 8) "ETS size")
   (let ((total (fold-table tbl (mc/cell-seed c) 0 (fx/ n 8) dirty)))
     (check (ets/ets-i64-delete-table tbl) "ETS cleanup")
     total))

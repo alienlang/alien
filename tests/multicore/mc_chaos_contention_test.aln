@@ -277,7 +277,7 @@
 
 ;; Check ETS against the same independent per-rank counts as the recovered database.
 (def- counters ((tbl ets/EtsI64Table) (k i64) (n i64) (hash i64)) -> i64 (!io !actors)
-  (if (fx= k 8) (progn (check (fx= (ets/ets-i64-size tbl) 8) "ETS cardinality") hash)
+  (if (fx= k 8) (progn (check (equal (ets/ets-i64-size tbl) 8) "ETS cardinality") hash)
     (let ((got (or (ets/ets-i64-get tbl k) -1)))
       (mc/check (equal got (expected k n)) "lost ETS update")
       (counters tbl (fx+ k 1) n (mc/mix hash got)))))

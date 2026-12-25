@@ -1,6 +1,4 @@
-;;; ============================================================================
 ;;; src/acr/xa_acr_runtime.aln -- M:N Preemptive Green-Actor Runtime
-;;; ============================================================================
 ;;; Pure Stage-0 compliant compiler module (xa-acr-* prefix, zero non-tail
 ;;; direct self-recursion, no stock edits). Provides:
 ;;;   - Static .data globals, spinlocks, config vars, and 7 builtin closures
@@ -24,8 +22,10 @@
 ;;; Scheduler TC (128 KiB; every TC keeps its ACR fields at +122880..+123007; on live actors +122968 holds the
 ;;; monotonic recv-match stash_ever_used flag (0/1, zeroed in init/clear, preserved by snapshots) and after exit
 ;;; rt_acr_actor_finish reuses +122968 for the retired nursery/pool link; on green actors where +122888 != 0,
-;;; +122992 caches abs(acr_nursery_max) and +123000 carries the transient medium-alloc want_sz hint across rt_gc_entry,
-;;; while on ACR-joined native main where +122888 == 0, +123000 holds the rt_acr_no_thp_main flag): +114688 steal snapshots (256 x 16 B),
+;;; +122992 caches abs(acr_nursery_max) and +123000 carries the transient medium-alloc want_sz hint across
+;;; rt_gc_entry, while on ACR-joined native main where +122888 == 0, +123000 holds the rt_acr_no_thp_main flag;
+;;; +122976 publishes a blocking wait to rt_acr_otp_force_exit: (1 << 62) | (fd + 1) for a reactor wait, 5 << 60 for a
+;;; signal wait, 1 << 61 for a future wait, else 0): +114688 steal snapshots (256 x 16 B),
 ;;; +118784 reactor peer-stall snapshots (256 x 16 B),
 ;;; +124032/+124048/+124064 desc/sarg/slot magazines, +124080 linger, +124088 TC magazine, +124104 emergency TC,
 ;;; +124112 TC delta, +124120 I/O wake drain epoch, +124128 compact-block magazines (32 x 16 B) and +124640 their bump
@@ -41,19 +41,14 @@
 ;;; +128128..+130175 CL_BUF[256]); +130304..+130319 lock-free MPSC remote inbox (+130304 INBOX_HEAD, +130312 INBOX_LD); actor
 ;;; TC+184 (inside the live snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled);
 ;;; the rest is free.
-;;; ============================================================================
 
-;;; ============================================================================
 ;;; 1. Stage-0 List Helpers
-;;; ============================================================================
 
 ;; Flatten a list of Alien-S v2 form groups preserving declaration order.
 (def xa-acr-rt-concat (groups) (reverse (xa-air-rt-w2p-concat-rev groups nil)))
-
 ;; Prepend `n` zero `(quad-data 0)` items onto `acc` in tail-recursive order.
 (def xa-acr-emit-qzeros (n acc)
   (if (fx<= n 0) acc (xa-acr-emit-qzeros (fx- n 1) (xa-asm acc (quad-data 0)))))
-
 ;; Emit compact static `.data` quad specs onto `acc` in reverse: `"lbl"` -> label + 1 zero quad,
 ;; `("lbl" . val)` -> label + 1 initialized quad, integer `n` -> `n` extra zero quads.
 (def xa-acr-emit-qspecs (specs acc)
@@ -66,9 +61,7 @@
           ((pairp s) (xa-asm acc (label (car s)) (quad-data (cdr s))))
           (t (xa-acr-emit-qzeros s acc)))))))
 
-;;; ============================================================================
 ;;; 2. Static .data Globals, Locks, Config Vars & Builtin Closures
-;;; ============================================================================
 
 ;; Emit scheduler configuration, allocator state, and the pooled TC globals.
 (def- xa-acr-rt-data-config-ir (acc)
@@ -84,7 +77,6 @@
       "acr_sarg_batches" "acr_slab_batches" "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_batches"
       ("acr_tc_cache" . 1024) ("acr_tc_eff_cap" . 1024) "acr_glane_any")
     (xa-asm acc (align8))))
-
 ;; Emit the remaining shared state and counters in their original cache-line layout.
 (def- xa-acr-rt-data-shared-ir (acc)
   (xa-asm
@@ -105,7 +97,6 @@
         "acr_wake_stats" 7 "acr_vdso_clock_fn" ("acr_vdso_clock_clo" . 8224))
       acc)
     (quad-data 0) (quad-data 2) (quad-data 0)))
-
 ;; Emit the Wave 12D parked-image template arena and class hints and native main's fan-in lane state.
 (def- xa-acr-rt-data-w12d-ir (acc)
   (xa-acr-emit-qspecs
@@ -113,7 +104,6 @@
       8 "acr_mlane_head" 8 "acr_mlane_free" 8 "acr_mlane_ovf" "acr_mlane_pfirst" "acr_mlane_pcur" "acr_mlane_bulk" "acr_mlane_single" "acr_mlane_rr"
       8 "acr_mlane_bmap" 8 "acr_main_sleep" 8 "acr_main_spin_ns" "acr_main_spin_streak" 8)
     acc))
-
 ;; Emit forward x86-64 .data IR, ending with the apply-list and actor builtin closures.
 (def xa-acr-rt-data-ir ()
   (reverse
@@ -131,20 +121,16 @@
       (xa-rt-data-bclo "rt_acr_clo_recv_timeout" "rt_acr_recv_timeout" 1)
       (xa-rt-data-bclo "rt_acr_clo_recv_mbox_raw" "rt_acr_recv_mbox_raw" 1)
       (xa-rt-data-bclo "rt_acr_clo_monitor" "rt_acr_monitor" 1))))
-
 ;; Return the exact list of static .data labels defined by xa-acr-rt-data-ir.
 (def xa-acr-rt-data-labels ()
   (xa-append-fast (xa-acr-links-data-labels)
     (xa-std-parse-lisp "\"acr_inited\" \"acr_sched_lock\" \"acr_nworkers\" \"acr_allowed_cpus\" \"acr_w_asleep\" \"acr_mlane_bmap\" \"acr_main_sleep\" \"acr_mlane_bulk\" \"acr_mlane_single\" \"acr_mlane_rr\" \"acr_main_spin_ns\" \"acr_main_spin_streak\" \"acr_slice_budget\" \"acr_stack_bytes\" \"acr_max_frame\" \"acr_guard_bytes\" \"acr_max_live\" \"acr_max_mbox\" \"acr_max_mbox_inited\" \"acr_workers_ptr\" \"acr_tbl_lock\" \"acr_tbl_ptr\" \"acr_desc_lock\" \"acr_desc_ptr\" \"acr_desc_end\" \"acr_desc_free\" \"acr_live_actors\" \"acr_rr_seed\" \"acr_main_lock\" \"acr_main_act\" \"acr_lib_thr_lock\" \"acr_lib_thr_tab\" \"acr_lib_thr_n\" \"acr_lib_map_tab\" \"acr_lib_stopping\" \"acr_use_fsgsbase\" \"acr_tc_pgsz\" \"acr_pool_cap\" \"acr_steal_enabled\" \"acr_slab_enabled\" \"acr_nursery_bytes\" \"acr_nursery_max\" \"acr_slab_free\" \"acr_slab_lock\" \"acr_slab_cur\" \"acr_slab_end\" \"acr_slab_cold_pages\" \"acr_slab_warm_count\" \"acr_reactor_wshards\" \"acr_reactor_nwshards\" \"acr_sarg_lock\" \"acr_sarg_free\" \"acr_sarg_ptr\" \"acr_sarg_end\" \"acr_desc_batches\" \"acr_sarg_batches\" \"acr_slab_batches\" \"acr_tcp_lock\" \"acr_tcp_free\" \"acr_tcp_cur\" \"acr_tcp_batches\" \"acr_tc_attached\" \"acr_tc_cache\" \"acr_tc_eff_cap\" \"acr_glane_any\" \"acr_cblk_lock\" \"acr_cblk_ptr\" \"acr_cblk_end\" \"acr_cblk_free\" \"acr_cblk_batches\" \"acr_msg_lock\" \"acr_msg_head\" \"acr_msg_cnt\" \"acr_msg_cap\" \"acr_msg_batches\" \"acr_msg_gact\" \"acr_msg_trim_act\" \"acr_msg_trim_ns\" \"acr_sim_seed\" \"acr_sim_rng\" \"acr_sim_started\" \"acr_sim_tc_oom\" \"acr_idle_sleepers\" \"acr_idle_nappers\" \"acr_sleep_bits\" \"acr_idle_spinner\" \"acr_rmon_lock\" \"acr_rmon_head\" \"acr_rmon_next_ref\" \"acr_next_ref\" \"acr_rmon_fl_lock\" \"acr_rmon_fl_head\" \"acr_rwatch_lock\" \"acr_rwatch_head\" \"acr_rwatch_cnt\" \"acr_rwatch_fl_lock\" \"acr_rwatch_fl_head\" \"acr_conn_fl_lock\" \"acr_conn_fl_head\" \"acr_sym_ok\" \"acr_sym_down\" \"acr_sym_normal\" \"acr_sym_error\" \"acr_mv_pin_budget\" \"acr_cap_lock\" \"acr_cap_free\" \"acr_cap_cnt\" \"acr_old_pool_lock\" \"acr_old_pool_free\" \"acr_old_pool_cnt\" \"acr_old_pool_cap\" \"acr_old_pool_bytes\" \"acr_old_pool_hits\" \"acr_old_pool_misses\" \"acr_old_pool_dnz\" \"acr_old_bkt_act\" \"acr_old_bkt_seen\" \"acr_old_bkt_ns\" \"acr_nur_grown\" \"acr_nur_budget\" \"acr_wake_stats\" \"acr_vdso_clock_fn\" \"acr_vdso_clock_clo\" \"acr_stpl_lock\" \"acr_stpl_ptr\" \"acr_stpl_end\" \"acr_stpl_bytes\" \"acr_dimg_hints\" \"acr_mlane_head\" \"acr_mlane_free\" \"acr_mlane_ovf\" \"acr_mlane_pfirst\" \"acr_mlane_pcur\" \"acr_apply_list_clo\" \"rt_acr_clo_self\" \"rt_acr_clo_spawn\" \"rt_acr_clo_send\" \"rt_acr_clo_recv\" \"rt_acr_clo_recv_timeout\" \"rt_acr_clo_recv_mbox_raw\" \"rt_acr_clo_monitor\"")))
-
 ;; Return the exact quad-label relocation targets referenced by xa-acr-rt-data-ir.
 (def xa-acr-rt-reloc-targets ()
   (list "rt_acr_self" "rt_acr_spawn" "rt_acr_send" "rt_acr_recv"
     "rt_acr_recv_timeout" "rt_acr_recv_mbox_raw" "rt_acr_monitor" "rt_acr_apply_list_entry"))
 
-;;; ============================================================================
 ;;; 3. Handwritten x86-64 IR: rt_acr_poll Fast Path + Context Switch Stubs
-;;; ============================================================================
 
 ;; Subtract one reduction directly in GS-relative memory without clobbering a register.
 (def- xa-acr-x64-decrement-reds (acc)
@@ -152,24 +138,20 @@
   (xa-op1 "ascii"
     (bytes-concat (list (bytes-u32 746801253) (bytes-byte 37) (bytes-u32 122880) (bytes-byte 1)))
     acc))
-
 ;; Emit the three-instruction poll, preserving the signed <= 0 slow-path check.
 (def- xa-acr-x64-poll-ir ()
   (reverse
     (xa-asm nil (label "rt_acr_poll") xa-acr-x64-decrement-reds (jcc "le" "rt_acr_poll_slow") (ret))))
-
 ;; Subtract one reduction from the r15-pinned TC (tc-r15 x86-64 Android) without touching %gs or a register.
 (def- xa-acr-x64-decrement-reds-r15 (acc)
   ;; sub qword ptr [r15 + 0x1e000], 1 (REX.WB 83 /5, ModRM 10 101 111, disp32, imm8).
   (xa-op1 "ascii"
     (bytes-concat (list (bytes-byte 73) (bytes-byte 131) (bytes-byte 175) (bytes-u32 122880) (bytes-byte 1)))
     acc))
-
 ;; Emit the tc-r15 poll fast path (x86-64 Android), with the same signed <= 0 slow-path check.
 (def- xa-acr-x64-poll-ir-r15 ()
   (reverse
     (xa-asm nil (label "rt_acr_poll") xa-acr-x64-decrement-reds-r15 (jcc "le" "rt_acr_poll_slow") (ret))))
-
 ;; Drop a lookup/owner reference; only the last reference takes the freelist lock.
 (def- xa-acr-x64-desc-release-ir ()
   (reverse
@@ -178,7 +160,6 @@
       (lock-xadd-mr 7 208 0)
       (cmp-ri 0 1) (jcc "e" "rt_acr_desc_recycle")
       (ret))))
-
 ;; Raw Linux mremap (x86-64 syscall 25; the SysV 4th argument moves from rcx to r10) for the page-table moves of
 ;; linear packed-vector sends (rt_acr_mv_detach / rt_acr_mv_adopt), and madvise (28) for their copy fallback.
 (def- xa-acr-x64-mremap-ir ()
@@ -187,14 +168,12 @@
       (label "rt_acr_sys_mremap") (mov-rr 10 1) (mov-ri 0 25) (syscall) (ret) (label "rt_acr_madvise") (mov-ri 0 28)
       (syscall)
       (ret))))
-
 ;; Prepend n zero qwords at [rdi+off..] using 16-byte SSE2 movdqu-mx stores of xmm0 (and rax for an odd tail).
 (def- xa-acr-x64-zero-qwords (off n acc)
   (cond
     ((fx>= n 2) (xa-acr-x64-zero-qwords (fx+ off 16) (fx- n 2) (xa-op3 "movdqu-mx" 7 off 0 acc)))
     ((fx= n 1) (xa-op3 "mov-mr" 7 off 0 acc))
     (t acc)))
-
 ;; Clear a retired descriptor (32 qwords) or the five control/root regions of an off-stack TC (as xa-acr-a64-clear-ir
 ;; does) with straight-line 16-byte SSE2 stores of a zeroed xmm0 (and one trailing 8-byte rax store for TC+69792).
 (def- xa-acr-x64-clear-ir ()
@@ -219,14 +198,12 @@
       ;; [122880..123008): ACR scheduler & pool fields (16 qwords, matches AArch64 xa-acr-a64-clear-ir)
       (xa-acr-x64-zero-qwords 122880 16)
       (ret))))
-
 ;; Combine the context switch, scheduler fast paths, and the off-stack reset helper.
 (def xa-acr-rt-asm-ir ()
   (xa-acr-rt-concat
     (list (xa-acr-x64-switch-ir) (xa-acr-x64-trampoline-ir)
       (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir)
       (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
-
 ;; Combine the tc-r15 (x86-64 Android) context switch and poll with the shared x86-64 ACR stubs: zero %gs access,
 ;; FSGSBASE or arch_prctl.
 (def xa-acr-rt-asm-ir-r15 ()
@@ -234,7 +211,6 @@
     (list (xa-acr-x64-switch-ir-r15) (xa-acr-x64-trampoline-ir)
       (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir-r15)
       (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
-
 ;; Declare handwritten ASM root signatures checked by xa-acr-check-asm-calls.
 (def xa-acr-rt-asm-roots ()
   (list
@@ -246,13 +222,10 @@
     (list "rt_acr_clear_desc" (list "i64") nil)
     (list "rt_acr_sys_mremap" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_madvise" (list "i64" "i64" "i64") (list "i64"))))
-
 ;; Return any stock runtime routines referenced directly from handwritten ASM IR.
 (def xa-acr-rt-stock-asm-refs () nil)
 
-;;; ============================================================================
 ;;; 4. Trusted Alien-S v2 ACR Runtime Forms
-;;; ============================================================================
 
 ;; Return static AIR (data ...) forms for ACR env keys, symbols, and diagnostics.
 (def- xa-acr-rt-data-forms ()
@@ -300,7 +273,6 @@
     (data "acr_d_msg_mv_remap" "string" "ACR linear send: heap pages could not be restored after a failed remap")
     (data "acr_d_msg_unser" "string" "Unserializable message value\n") (data "acr_d_err_pfx" "string" "Error: ")
     (data "acr_d_nl" "string" "\n")))
-
 ;; Emit minor-GC block transfer helper used by rt_acr_park_evac.
 (def- xa-acr-rt-abi-park-gc-move ()
   (xa-std-parse-lisp
@@ -308,7 +280,6 @@
 152)g2($x6 tc 160)g3($x6 tc 168))($x3(i64->ptr tc)40 dst 56 dst 48(+ dst dlen)16 src 24(+ src slen)32 slen
 )(hp-set(+ src slen))(hl-set(+ src slen))(call-void\"rt_gc_entry\")($x9(written(-($x6 tc 56)dst))($x3(
 i64->ptr tc)16 cns 24(+ cns nsz)32 nsz0 40 0 48 0 56 0 144 g0 152 g1 160 g2 168 g3)(ret written))))"))
-
 ;; Emit nursery resizing for exhausted and cleanly parked slab actors.
 (def- xa-acr-rt-nursery-routines ()
   (xa-std-parse-lisp
@@ -339,28 +310,24 @@ ns cns)(!=(hp-get)ns)(!=(tc-load remset-count)0)(!=(tc-load is-major)0))(ret))($
 \"rt_acr_nur_free\"ns gsz)(xadd i64(i64->ptr(sym-addr\"acr_nur_grown\"))0(- 0 gsz)))(tc-store
 nursery-start cns)(tc-store nursery-end(+ cns base_size))(tc-store nursery-size base_size)(hp-set cns)(
 hl-set(+ cns base_size))))"))
-
 ;; Emit ACR old-gen slab pool idle trimmer and its per-bucket hysteresis; listed with the pool itself in
-;; xa-acr-rt-core-routines.
-;; Global warm floor kept by idle old-gen pool trimming: 4 MiB normally, 1 MiB when 1 MiB < cap < 4 MiB, 0 under
-;; low slab pool cap (<= 16) or low old-gen pool cap (<= 1 MiB).
-;; Trim excess idle slabs from acr_old_pool_free down to rt_acr_old_keep_floor (4 MiB normally, 1 MiB when
-;; cap < 4 MiB, 0 under low cap), evicting largest buckets first while yielding to worker wakes, timers, or ready
-;; epoll events. Above a low cap a bucket is trimmed only once it has served no allocation for 250 ms
+;; xa-acr-rt-core-routines. Global warm floor kept by idle old-gen pool trimming: 4 MiB normally, 1 MiB when 1 MiB <
+;; cap < 4 MiB, 0 under low slab pool cap (<= 16) or low old-gen pool cap (<= 1 MiB). Trim excess idle slabs from
+;; acr_old_pool_free down to rt_acr_old_keep_floor (4 MiB normally, 1 MiB when cap < 4 MiB, 0 under low cap), evicting
+;; largest buckets first while yielding to worker wakes, timers, or ready epoll events. Above a low cap a bucket is
+;; trimmed only once it has served no allocation for 250 ms
 ;; (rt_acr_old_bkt_idle): the brief idle gaps of a busy server never unmap the slabs its next major GCs recycle,
-;; while slabs of a size nobody allocates any more still go even under load, so they never squat on the pool's
-;; warm budget.
-;; 1 when old-pool bucket b may be trimmed at CLOCK_MONOTONIC time now: its allocation count (acr_old_bkt_act[b],
-;; hits and misses) has not moved for 250 ms (10 ms while the pool is over its warm budget, rt_acr_old_warm_cap, so
-;; slabs of a size nobody allocates any more go early instead of pushing the hot buckets' frees cold), or the
-;; clock read failed. Otherwise restamp [count seen, now] for b and return 0. Racing workers store the same kind of
-;; stamp, so a lost update only delays a trim.
-;; Warm budget of the old-gen pool: 256 KiB per worker, 1 MiB floor to 32 MiB ceiling (excess slabs use MADV_DONTNEED).
-;; Absolute CLOCK_MONOTONIC time the next deferred bucket trim becomes due (the oldest stamp of a bucket holding
-;; global slabs + 11 ms while over rt_acr_old_warm_cap or + 251 ms otherwise), or 0 when the pool trims
-;; immediately (keep floor 0), is within rt_acr_old_keep_floor, or has no stamped bucket; idle workers bound
-;; their sleep by it so an idle process still unmaps its excess slabs.
-;; A trim that yielded to work leaves a past due time: retry at most every 10 ms, never as a busy wake.
+;; while slabs of a size nobody allocates any more still go even under load, so they never squat on the pool's warm
+;; budget. 1 when old-pool bucket b may be trimmed at CLOCK_MONOTONIC time now: its allocation count
+;; (acr_old_bkt_act[b], hits and misses) has not moved for 250 ms (10 ms while the pool is over its warm budget,
+;; rt_acr_old_warm_cap, so slabs of a size nobody allocates any more go early instead of pushing the hot buckets'
+;; frees cold), or the clock read failed. Otherwise restamp [count seen, now] for b and return 0. Racing workers store
+;; the same kind of stamp, so a lost update only delays a trim. Warm budget of the old-gen pool: 256 KiB per worker, 1
+;; MiB floor to 32 MiB ceiling (excess slabs use MADV_DONTNEED). Absolute CLOCK_MONOTONIC time the next deferred
+;; bucket trim becomes due (the oldest stamp of a bucket holding global slabs + 11 ms while over rt_acr_old_warm_cap
+;; or + 251 ms otherwise), or 0 when the pool trims immediately (keep floor 0), is within rt_acr_old_keep_floor, or
+;; has no stamped bucket; idle workers bound their sleep by it so an idle process still unmaps its excess slabs. A
+;; trim that yielded to work leaves a past due time: retry at most every 10 ms, never as a busy wake.
 (def xa-acr-rt-old-pool-maint ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_old_keep_floor\"()->(i64)(attrs noguard)(let((pcap i64(load-acq i64(i64->ptr(sym-addr
@@ -397,11 +364,9 @@ load-acq i64(i64->ptr(+(sym-addr\"acr_old_pool_cnt\")(shl b 3)))0)0)(or(== ts 0)
 1))($x14(== ts 0)0)(let((now i64(call\"rt_acr_now_ns\"))(due i64(+ ts(if(u> bytes(call
 \"rt_acr_old_warm_cap\"))11000000 251000000))))($x14(<= now 0)0)(ret(if(> due now)due(+ now 10000000))))))
 )"))
-
-;; Emit the no-TC shutdown drain of the old-gen slab pool (for --acr --lib 0-byte teardown).
-;; Drain every global bucket of acr_old_pool_free on --acr --lib shutdown and reset all pool counters and trim
-;; stamps. No-TC.
-;; Mark pool disabled (-1) after --lib shutdown so any late rt_acr_old_free unmaps directly until re-init.
+;; Emit the no-TC shutdown drain of the old-gen slab pool (for --acr --lib 0-byte teardown). Drain every global bucket
+;; of acr_old_pool_free on --acr --lib shutdown and reset all pool counters and trim stamps. No-TC. Mark pool disabled
+;; (-1) after --lib shutdown so any late rt_acr_old_free unmaps directly until re-init.
 (def xa-acr-rt-old-pool-drain ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_old_pool_drain\"()->()(attrs noguard no-tc)(let*((lp i64(sym-addr\"acr_old_pool_lock\"
@@ -414,7 +379,6 @@ $x48(sym-addr\"acr_old_pool_bytes\")0 0)($x48(sym-addr\"acr_old_pool_cap\")0 -1)
 \"acr_old_pool_hits\")0 0)($x48(sym-addr\"acr_old_pool_misses\")0 0)($x48 lp 0 0)(set! b 0)(while(< b 6)(
 let((cur i64(loadx i64(i64->ptr hds)b 8 0))(sz i64(shl 65536 b)))(while(!= cur 0)(let((nx i64($x6 cur 0)))
 (call-void\"rt_pal_munmap_raw\"cur sz)(set! cur nx))))($x23 b 1))(ret)))"))
-
 ;; Emit heap evacuation before a receiver detaches its parked stack.
 (def- xa-acr-rt-abi-park-evac ()
   (xa-std-parse-lisp
@@ -449,7 +413,6 @@ top fpv)sw_sz)hkey(+(+(shl stk_est 16)hlen)(if(!= otel_pad 0)268435456 0))hc(cal
 $x11(> hlen 0)(set! hlen(call\"rt_acr_park_gc_move\"tc cns nsz nsz0 tmp hlen(+ blk 64)hlen))(hp-set cns)(
 hl-set(+ cns nsz)))($x3(i64->ptr blk)0 cls 8 0 16 hlen 24 0 56(or hkey(if(< hc 32)(shl 1 40)0)))(if(or(!=(
 hp-get)cns)(!=($x6 tc 128)0))($x45 blk 24 2))($x45 act 248 blk)))))))"))
-
 ;; Emit parked heap restoration and deadline clock helpers.
 (def- xa-acr-rt-abi-park-restore ()
   (xa-std-parse-lisp
@@ -463,7 +426,6 @@ hl-set(+ hb hlen))(call-void\"rt_gc_entry\")(set! nb($x6 tc 56))($x3(i64->ptr tc
 \"rt_acr_now_ns\")))(if(> now($x6(+ stc 126464)0))($x45(+ stc 126464)0 now))(ret now)))(routine
 \"rt_acr_dl_after\"(($x7 now rel_ns))i64($x14(< now 0)1)($x14(> rel_ns(- 9223372036854775807 now))
 9223372036854775807)(ret(+ now rel_ns)))"))
-
 ;; Emit parked deadline queue and timer arming routines.
 (def- xa-acr-rt-abi-park-timers ()
   (xa-std-parse-lisp
@@ -484,7 +446,6 @@ now(call\"rt_acr_clock_now\"stc))($x9(dl(call\"rt_acr_dl_after\"now($x6 e 16)))(
 \"rt_acr_runq_push_locked\"w act)(set! requeued 1)))))($x9(ke($x40 stc 126488(shl kept 5)))($x11(!= ke e)(
 $x3(i64->ptr ke)0 act 8($x6 e 8)16($x6 e 16)24($x6 e 24)))($x23 kept 1)))))($x23 i 1))($x45(+ stc 126472)0
 kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
-
 ;; Build the empty-mailbox park and timeout branch.
 (def- xa-acr-rt-abi-mailbox-empty ()
   '(if (== m 0)
@@ -613,13 +574,11 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
         )
       (continue))
     ))
-
 ;; Emit a tag-2 local DOWN decode check for `sym` (2-value return when `mv-p` is truthy), elided under acr-no-monitors.
 (def- xa-acr-rt-decode-down-form (sym mv-p)
   `(impl (acr-no-monitors (progn))
      (portable (if (== (and ,sym 7) 2)
                  ,(if mv-p `(ret (call "rt_acr_decode_local_down" ,sym) 1) `(ret (call "rt_acr_decode_local_down" ,sym)))))))
-
 ;; Build the lock-free private mailbox batch pop (4 KiB immediate page or odd-tagged glane chain).
 (def- xa-acr-rt-abi-mailbox-pop-batch ()
   `(progn
@@ -650,7 +609,6 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
                (ret (call "rt_b_cons" vc vd) 1)))
            ,(xa-acr-rt-decode-down-form 'word t)
            (ret (if (== word 6) (true) (i64->val word)) 1))))))
-
 ;; Emit the non-parking wire-decode unwind helper for detached ACR mailbox nodes.
 ;; Allocating the 1-slot unwind entry in its own frame guarantees the slot lives on the current
 ;; stack even when rt_acr_recv_mbox_impl previously parked and relocated its green-actor stack.
@@ -661,7 +619,6 @@ tc-load base))($x45 slot 0(or m 1))($x45(+ tcr 69656)0 0)($x45(+ tcr 69664)0 0)(
 $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wire_decode\"m)(call
 \"rt_w2p_pool_rec_clear\")(call-void\"rt_acr_msg_free\"m)(let((tc1 i64(tc-load base)))(if(!=($x6(+ tc1
 69720)0)0)(call-void\"rt_w2p_fut_drain_dead\"tc1)))(ret mv ok))))"))
-
 ;; Assemble the mailbox receive loop with its original lock and retry scopes.
 (def- xa-acr-rt-abi-mailbox-recv ()
   `(
@@ -812,7 +769,6 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
               ;; frame so the 1-slot unwind record never touches ts_i across a relocated green stack.
               (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_decode_wire" m) (if (!= ok 0) (ret mv 1)))))
           (ret (nil) 0))))))
-
 ;; Emit the current actor PID builtin.
 (def- xa-acr-rt-abi-self ()
   (xa-std-parse-lisp
@@ -820,7 +776,6 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
 nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0)lid(and($x6 act 0)4294967295)raw(or(shl nid 32)lid)p(
 call\"rt_alloc\"16))(if(== p 0)(progn(call-void\"rt_gc_oom\")(ret(nil))))($x3(i64->ptr p)0 4168 8 raw)(ret
 (i64->val(or p 5)))))"))
-
 ;; Emit a process-wide correlation reference allocator that saturates rather than recycling ids.
 (def- xa-acr-rt-abi-make-ref ()
   (xa-std-parse-lisp
@@ -828,7 +783,6 @@ call\"rt_alloc\"16))(if(== p 0)(progn(call-void\"rt_gc_oom\")(ret(nil))))($x3(i6
 next(load-acq i64(i64->ptr word)0))(while(<= next 1152921504606846975)(let-mv((old i64)(ok b1))(cas i64(
 i64->ptr word)0 next(+ next 1))($x14 ok(fix-word(shl next 3)))(set! next old)))(call-void\"rt_fatal_str\"(
 data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
-
 ;; Build descriptor initialization, publication, and failure cleanup.
 (def- xa-acr-rt-abi-spawn-publish ()
   '(let ((c_fn val fn_keep) (cap_b i64 0) (cap_bump i64 0) (cap_e i64 0))
@@ -918,7 +872,6 @@ data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
             (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached)))))
       (call-void "rt_acr_spawn_enqueue" w cur_w act) (ret pid_val))
     ))
-
 ;; Emit worker-local live-actor credit reservation, cold reclaim, and sticky peer placement helpers for rt_acr_spawn.
 (def- xa-acr-rt-abi-spawn-helpers ()
   (xa-std-parse-lisp
@@ -955,7 +908,6 @@ i64->ptr(+ stc 123144))))($x12 flush_all($x9(tk(call\"rt_acr_live_drain_stc\"stc
 (store-rel i64 rp 0 r)(if(< av 64)(if(>=(load-acq i64(i64->ptr(sym-addr\"acr_max_live\"))0)1024)(ret)))(
 let((take i64(if(>= av 64)64 av)))(if(> take 0)(let-mv((_old i64)(ok b1))(cas i64 clp 0 c(+ c take))(if ok
 (call-void\"rt_acr_live_sub\"take))))))))"))
-
 ;; Emit sticky peer worker selection helper for deep green spawners (kept under 150 LOC per def-).
 (def- xa-acr-rt-abi-spawn-pick ()
   (xa-std-parse-lisp
@@ -967,7 +919,6 @@ urem s nw))h(shr(* s 2654435761)16)d(+ 1(urem h(- nw 1)))i2(if p2(and(+ i1 d)(- 
 load-acq i64(i64->ptr(+ warr(* i1 192)))moff)l2(load-acq i64(i64->ptr(+ warr(* i2 192)))moff)pick0(if(<=
 l1 l2)i1 i2)pick(if(and(!= cur_w 0)(== pick0 my_idx))(if p2(and(+ pick0 1)(- nw 1))(urem(+ pick0 1)nw))
 pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
-
 ;; Assemble the actor spawn builtin with unchanged allocation and cleanup scopes.
 (def- xa-acr-rt-abi-spawn ()
   `(
@@ -1083,11 +1034,11 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
                     ;; Static closures return untouched without writing the child TC; captured heap closures are copied into
                     ;; a private block and register shared binaries/futures only in the child's TC tables (+69648/+69720).
                     ,(xa-acr-rt-abi-spawn-publish)))))))))))
-
-;; Emit local and remote actor message delivery.
-(def- xa-acr-rt-abi-send ()
+;; Emit local and remote actor message delivery as a template over its symbolic failure forms. _ENC_ and _REMOTE_ name
+;; the wire encoder and the cross-node sender; every other placeholder is one statement or one result value.
+(def- xa-acr-rt-abi-send-tmpl ()
   (xa-std-parse-lisp
-"(routine\"rt_acr_send\"((pid val)(msg val))->(val)(if(and(==(tc-load sandbox)2)(==(and(tc-load
+"(routine _NAME_ ((pid val)(msg val))->(val)(if(and(==(tc-load sandbox)2)(==(and(tc-load
 caps-mask)32)0))(tailcall\"rt_w2p_sb_cap_err_val\"))(let((wp i64(val->i64 pid)))(if(or(!=(and wp 7)5)(!=(
 and($x6(- wp 5)0)248)72))(progn(call-void\"rt_fatal_str\"(data\"acr_d_msg_not_pid\"))(ret(nil))))($x8(
 raw_pid($x6(- wp 5)8)dst_node(shr raw_pid 32)dst_local(and raw_pid 4294967295)cur_tc(tc-load base)cur_act(
@@ -1095,26 +1046,29 @@ $x6(+ cur_tc 122888)0)mw(val->i64 msg))(if(and(!= cur_act 0)(== dst_node 0)(==(a
 )(let*(($x2 cw0($x6(+ cur_tc 122896)0)ac0($x6(+ cur_tc 122944)0))(ac0_ok b1(and(!= ac0 0)(==($x6(+ cur_tc
 122952)0)dst_local)(!=(load-acq i64(i64->ptr ac0)88)0)))($x2 wc0(if(and(not ac0_ok)(!= cw0 0))($x6 cw0 104
 )0)hit(if ac0_ok ac0(if(and(!= wc0 0)(==($x6 cw0 112)dst_local)(!=(load-acq i64(i64->ptr wc0)88)0))wc0 0))
-))($x12 hit($x9(d0(call\"rt_acr_deliver_imm_fast\"hit mw cw0))(if(== d0 -2)(progn(call-void\"rt_gc_oom\")(
-ret(nil))))($x11(< d0 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret msg)))))(
+))($x12 hit($x9(d0(call\"rt_acr_deliver_imm_fast\"hit mw cw0))(if(== d0 -2)(progn _OOM_ (
+ret(nil))))($x11(< d0 0) _FULL_ (ret(nil)))(ret _OK_)))))(
 $x13 cur_act(progn(if(==(load-acq i64(i64->ptr(sym-addr\"rt_multicore_active\"))0)0)(call-void
 \"rt_w2p_enter_multicore\"))(if(or(==(load-acq i64(i64->ptr(sym-addr\"acr_main_act\"))0)0)(!=($x6(+ cur_tc
 122896)0)0)(and(!=(tc-load thread-kind)0)(!=(and(tc-load thread-kind)4294967295)1)))(call
 \"rt_acr_current_actor\"))))(if(!= dst_node 0)(if(!= dst_node(load-acq i64
-(i64->ptr(sym-addr\"rt_node_id\"))0))(impl(acr-no-node(call-void\"rt_fatal_str\"(data
-\"acr_d_node_msg_no_peer\"))(ret(nil)))(portable($x9(lr(call\"rt_acr_pid_lid\"raw_pid))(if(< lr 0)(tailcall
-\"rt_acr_node_send_remote\"raw_pid(and dst_node 65535)msg))(if(== lr 0)(ret msg))))
+(i64->ptr(sym-addr\"rt_node_id\"))0))(impl(acr-no-node _PEER_
+(ret(nil)))(portable($x9(lr(call\"rt_acr_pid_lid\"raw_pid))(if(< lr 0)(tailcall _REMOTE_
+raw_pid(and dst_node 65535)msg))(if(== lr 0)(ret _OK_))))
 )))($x9(pair_buf(ptr->i64(alloca 16))imm 1 enc 0)($x13(and mw 7)(set! enc mw)($x9(true_w(val->i64(true)))(
 if(or(==(and mw 7)3)(== mw 7)(== mw true_w))(set! enc(if(== mw true_w)6 mw))(progn(set! imm 0)(if(==(and
 mw 7)1)($x9(cw($x6(- mw 1)8)dw($x6(- mw 1)16))($x11(and(or(==(and cw 7)0)(==(and cw 7)3)(== cw 7)(== cw
 true_w))(or(==(and dw 7)0)(==(and dw 7)3)(== dw 7)(== dw true_w)))($x3(i64->ptr pair_buf)0(if(== cw true_w
-)6 cw)8(if(== dw true_w)6 dw))($x10 imm 2 enc pair_buf))))($x13 imm(set! enc(call\"rt_acr_wire_encode\"msg
-256)))))))(let((is_main b1(== dst_local 1)))(if(and(not is_main)(!= cur_act 0))($x9(ac0($x6(+ cur_tc
+)6 cw)8(if(== dw true_w)6 dw))($x10 imm 2 enc pair_buf))))($x13 imm(progn(set! enc
+(call _ENC_ msg 256)) _ENCCHK_))
+))))(let((is_main b1(== dst_local 1)))(if(and(not is_main)(!= cur_act 0))($x9(ac0($x6(+ cur_tc
 122944)0))(if(and(!= ac0 0)(==($x6(+ cur_tc 122952)0)dst_local)(!=(load-acq i64(i64->ptr ac0)88)0))($x9(d0
 (if(== imm 1)(call\"rt_acr_deliver_imm_fast\"ac0 enc($x6(+ cur_tc 122896)0))(call\"rt_acr_deliver_msg\"ac0
-enc imm)))(if(and(<= d0 0)(== imm 0))(call-void\"rt_acr_msg_free\"enc))(if(== d0 -2)(progn(call-void
-\"rt_gc_oom\")(ret(nil))))($x11(< d0 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))
-(ret msg)))))(let*(($x2 cur_w(if(and(not is_main)(!= cur_act 0))($x6(+ cur_tc 122896)0)0)wc($x12 cur_w($x6
+enc imm)))(if(and(<= d0 0)(== imm 0))(call-void\"rt_acr_msg_free\"enc))(if(== d0 -2)
+(progn _OOM_
+(ret(nil))))($x11(< d0 0) _FULL_ (ret(nil)))
+(ret _OK_)))))(let*(($x2 cur_w(if(and(not is_main)(!= cur_act 0))($x6(+ cur_tc 122896)0)0)wc
+($x12 cur_w($x6
 cur_w 104)0))(wc_hit b1(and(!= wc 0)(==($x6 cur_w 112)dst_local)(!=(load-acq i64(i64->ptr wc)88)0)))($x2
 stc(if(and(!= cur_w 0)(not wc_hit))($x6 cur_w 48)0)sc($x12 stc($x6(+ stc 127536)0)0))(sc_hit b1(and(!= sc
 0)(==($x6(+ stc 127544)0)dst_local)(!=(load-acq i64(i64->ptr sc)88)0)))(cache_hit b1(or wc_hit sc_hit))(
@@ -1129,9 +1083,25 @@ $x6(+ cur_tc 122944)0)0)(>($x6(sym-addr\"acr_tc_attached\")0)($x6(sym-addr\"acr_
 ($x45 lmp 0 dst_local)(call-void\"rt_acr_desc_release\"act))))($x12 cur_act($x9(old_ac($x6(+ cur_tc 122944
 )0))($x45(+ cur_tc 122944)0 act)($x45(+ cur_tc 122952)0 dst_local)($x12 old_ac(call-void
 \"rt_acr_desc_release\"old_ac)))(call-void\"rt_acr_desc_release\"act))))))(if(and(<= dres 0)(== imm 0))(call-void
-\"rt_acr_msg_free\"enc))(if(== dres -2)(progn(call-void\"rt_gc_oom\")(ret(nil))))($x11(< dres 0)(call-void
-\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret msg)))))))"))
-
+\"rt_acr_msg_free\"enc))(if(== dres -2)(progn _OOM_ (ret(nil))))($x11(< dres 0) _FULL_
+(ret(nil)))(ret _OK_)))))))"))
+;; Instantiate rt_acr_send, which raises when a message cannot be queued, and rt_acr_try_send, the non-raising reply
+;; path of shared server actors: nil when the receiver's mailbox is at its cap, its node is unreachable, or the
+;; message cannot be encoded, and t otherwise (a dead receiver drops the message, exactly like send). Sharing one
+;; template keeps every fast path, and only programs that reach the try hook link the second copy.
+(def- xa-acr-rt-abi-send ()
+  (xa-append-fast
+    (xa-air-rt-pal-ffi-sub (xa-acr-rt-abi-send-tmpl)
+      '((_NAME_ . "rt_acr_send") (_REMOTE_ . "rt_acr_node_send_remote")
+        (_ENC_ . "rt_acr_wire_encode") (_OK_ . msg)
+        (_ENCCHK_ . (progn)) (_OOM_ . (call-void "rt_gc_oom"))
+        (_FULL_ . (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")))
+        (_PEER_ . (call-void "rt_fatal_str" (data "acr_d_node_msg_no_peer")))))
+    (xa-air-rt-pal-ffi-sub (xa-acr-rt-abi-send-tmpl)
+      '((_NAME_ . "rt_acr_try_send") (_REMOTE_ . "rt_acr_node_try_send_remote")
+        (_ENC_ . "rt_acr_try_wire_encode") (_OK_ . (true))
+        (_ENCCHK_ . (if (== enc 0) (ret (nil)))) (_OOM_ . (progn)) (_FULL_ . (progn))
+        (_PEER_ . (progn))))))
 ;; Emit packed-vector detachment and page-move accounting.
 (def- xa-acr-rt-abi-move-detach ()
   (xa-std-parse-lisp
@@ -1154,7 +1124,6 @@ i64->ptr obj)h)(memcpy(i64->ptr($x40 tok 64 h))(i64->ptr b)tl)($x3(i64->ptr obj)
 tailcall\"rt_w2p_msg_free\"m))(routine\"rt_acr_mv_pin_ok\"((pinned i64))i64($x13 pinned(ret 1))($x14(<=(
 load-acq i64(i64->ptr(sym-addr\"acr_mv_pin_budget\"))0)0)0)(ret(if(>(xadd i64(i64->ptr(sym-addr
 \"acr_mv_pin_budget\"))0 -1)0)1 0)))"))
-
 ;; Emit the old-generation allocation path for adopting packed vectors.
 (def- xa-acr-rt-abi-move-old-space ()
   (xa-std-parse-lisp
@@ -1177,7 +1146,6 @@ nhl nhp)(- nhl nhp)0)))($x45(+ tc 368)0 nhl)($x45(+ tc 408)0 nhp)($x45(+ tc 416)
 (hl-set(+ nhp mlft2)))))($x10 ob(tc-load old-bump)oe(tc-load old-end))($x14(or(==(tc-load old-start)0)(u>(
 + ob sz)oe))0)))(impl(apple($x14(!=(call\"rt_pal_darwin_reuse_old\")0)0)))(tc-store old-bump(+ ob sz))(
 tc-store gc-bytes-alloc(+(tc-load gc-bytes-alloc)sz))(ret ob))))"))
-
 ;; Emit packed-vector adoption and linear send.
 (def- xa-acr-rt-abi-move-adopt ()
   (xa-std-parse-lisp
@@ -1207,7 +1175,6 @@ i64->ptr(sym-addr\"acr_main_act\"))0)(call\"rt_acr_tbl_lookup\"dst_local))dres 0
 dres(call\"rt_acr_deliver_msg\"act tok 0))(if(not is_main)(call-void\"rt_acr_desc_release\"act)))(if(<=
 dres 0)(call-void\"rt_acr_mv_drop\"tok))(if(== dres -2)(progn(call-void\"rt_gc_oom\")(ret(nil))))($x11(<
 dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret msg))))))"))
-
 ;; Build the lock-free native-main private-batch and lane-chunk fast path for rt_acr_recv.
 (def- xa-acr-rt-abi-recv-main-fast ()
   '(if (and (== act 0) (== (load i64 (i64->ptr (+ tc 122896)) 0) 0)
@@ -1233,7 +1200,6 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
                    (store i64 (i64->ptr (sym-addr "acr_mlane_single")) 0 0)
                    (store-rel i64 (i64->ptr ma) 224 0)
                    (ret (if (== word 6) (true) (i64->val word))))))))))))
-
 ;; Emit packed-vector receive wrappers and the plain receive fast path.
 (def- xa-acr-rt-abi-recv ()
   `(
@@ -1370,7 +1336,6 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
                   (store-rel i64 (i64->ptr mlk) 0 0))))
             ,(xa-acr-rt-abi-recv-main-fast)))
         (tailcall "rt_acr_recv_slow")))))
-
 ;; Emit timed receive and raw mailbox receive entrypoints.
 (def- xa-acr-rt-abi-recv-timeout ()
   (xa-std-parse-lisp
@@ -1397,7 +1362,6 @@ $x8(dl(+ now(* mc 1000000))mx 1152921504606846975)(ret(fix-word(shl(if(u> dl mx)
 \"rt_acr_recv_mbox_raw\"((dl val))->(val)(call-void\"rt_w1s_chk_cap\"32)(let((wd i64(val->i64 dl)))(if(!=(
 and wd 7)0)(progn(call-void\"rt_err_not_num\")(ret(nil))))(let-mv((mv val)(ok i64))(call
 \"rt_acr_recv_mbox_impl\"(if(< wd 0)-1(sar wd 3)))($x14(== ok 0)(nil))(tailcall\"rt_acr_ok_cons\"mv))))"))
-
 ;; Emit local and remote actor monitoring.
 (def- xa-acr-rt-abi-monitor ()
   (xa-std-parse-lisp
@@ -1423,7 +1387,6 @@ self_act ref raw_pid 3)(ret(fix-word(shl ref 3))))(call-void\"rt_acr_reactor_ens
 \"rt_acr_node_send_mon_req\"raw_pid(and dst_node 65535)peer my_node my_lid ref))(if(< rc 0)(progn(call-void
 \"rt_gc_oom\")(ret(nil))))(if(== rc 0)(call-void\"rt_acr_deliver_rmon_down\"self_act ref raw_pid 3))))))(
 ret(fix-word(shl ref 3)))))))"))
-
 ;; Return Alien-S v2 routines implementing the 7 ACR actor ABI entries and mailbox recv engine.
 (def- xa-acr-rt-abi-routines ()
   `(
@@ -1445,7 +1408,6 @@ ret(fix-word(shl ref 3)))))))"))
     ,@(xa-acr-rt-abi-recv)
     ,@(xa-acr-rt-abi-recv-timeout)
     ,@(xa-acr-rt-abi-monitor)))
-
 ;; Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
 ;; Each pending cell is a singleton visit task or nil to join two rebuilt children.
 (def- xa-acr-rt-gate-cancel (pending done hits)
@@ -1455,19 +1417,18 @@ ret(fix-word(shl ref 3)))))))"))
       (cond
         ((null task)
          (xa-acr-rt-gate-cancel rest (cons (cons (cadr done) (car done)) (cdr (cdr done))) hits))
-        ((equal x '(if (!= marked 0) (call-void "rt_acr_reactor_cancel_actor" target)))
+        ((equal x '(if (!= (and hint 4611686018427387904) 0)
+                     (call-void "rt_acr_reactor_cancel_actor" target hint)))
          (xa-acr-rt-gate-cancel rest (xa-cl3 'impl '(acr-no-reactor (progn)) (list 'portable x) done)
            (fx+ hits 1)))
         ((pairp x)
          (xa-acr-rt-gate-cancel (cons (list (car x)) (cons (list (cdr x)) (cons nil rest))) done hits))
         (t (xa-acr-rt-gate-cancel rest (cons x done) hits))))))
-
 ;; Preserve the demonitor header and capability check; without a transport no remote registration can exist.
 (def- xa-acr-rt-gate-demonitor (xs n head)
   (if (fx= n 0)
     (xa-rev-prepend head (list (list 'impl '(acr-no-node (ret (true))) (cons 'portable xs))))
     (xa-acr-rt-gate-demonitor (cdr xs) (fx- n 1) (cons (car xs) head))))
-
 ;; Attach compile-time gates to the two passive observers supplied by the supervision runtime.
 (def- xa-acr-rt-gate-links (fs acc)
   (if (null fs)
@@ -1482,7 +1443,6 @@ ret(fix-word(shl ref 3)))))))"))
                    (error "ACR demonitor capability guard changed")))
                 (t f))
           acc)))))
-
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
 (def xa-acr-rt-forms ()
   (xa-acr-rt-concat
@@ -1494,26 +1454,21 @@ ret(fix-word(shl ref 3)))))))"))
       (xa-air-rt-w1n-expand-list (xa-acr-rt-nursery-routines) nil (xa-air-rt-w1n-stmpl) nil)
       (xa-acr-rt-gate-links (xa-acr-links-routines) nil)
       (list (xa-air-rt-w1s-rt-gc-run-form-for t)))))
-
 ;; Return signature allowlist entries for fresh-TC, capture-pool, old-gen slab pool, and Linux vDSO helpers.
 (def- xa-acr-rt-expected-sigs-w9b ()
   (xa-acr-parse-sigs "rt_acr_tc_bump:i:i rt_acr_tc_get_ex::ii rt_acr_tc_alloc_ex::ii rt_acr_cap_pgz::i rt_acr_cap_alloc::i rt_acr_cap_release:ii: rt_acr_cap_reclaim_idle:iii: rt_acr_cap_copy_one_small:iiiiiiiiii:i rt_acr_copy_capture:vi:viii rt_acr_old_bucket:i:i rt_acr_old_soft_end:iiii:i rt_acr_old_pool_reserve:ii:i rt_acr_old_pool_cap::i rt_acr_old_alloc:i:i rt_acr_old_dn_zero:ii:i rt_acr_old_zero:iii: rt_acr_old_free:iii: rt_acr_old_keep_floor::i rt_acr_old_pool_trim_idle:iiii: rt_acr_old_bkt_idle:ii:i rt_acr_old_warm_cap::i rt_acr_old_trim_due::i rt_acr_old_pool_drain:: rt_acr_gc_run:: rt_acr_nursery_grow:iiii:i rt_acr_nursery_auto_want:ii:i rt_acr_nursery_auto:iiii:i rt_acr_nursery_unspill:ii: rt_acr_auxv_ehdr::i rt_acr_vdso_cstr_eq:ii:i rt_acr_vdso_gnu_nsyms:i:i rt_acr_vdso_lookup:ii:i rt_acr_vdso_init:: rt_acr_now_ns::i rt_acr_sys_time_ns::v rt_acr_wall_sec::i rt_acr_sys_wall_seconds::v"))
-
 ;; Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
 (def- xa-acr-rt-expected-sigs-wake ()
   (xa-acr-parse-sigs "rt_acr_rebase_range:iiiii: rt_acr_count_range:iiii:i rt_acr_rebase_pairs:iiiii: rt_acr_park_heap_direct:iiii:i rt_acr_wake_stats_probe::i rt_acr_wake_stat:i: rt_acr_wake_stat_fb:: rt_acr_wake_stat_ok:iiiii: rt_acr_wake_stat_k:i: rt_acr_stpl_alloc:i:i rt_acr_stpl_fill:iiiiii: rt_acr_stpl_new:iiiii:i rt_acr_dimg_pack:iiiii:i rt_acr_dimg_unpack:iiiiii:i rt_acr_dimg_try:iiiiiiiii:i rt_acr_dimg_store:iiiiiiii:i rt_acr_dimg_scan:iiiiiiiiii:i rt_acr_dimg_free_slot:i:i rt_acr_dimg_cp:iii: rt_acr_dimg_fixup:iiiiii:i rt_acr_dimg_restore:iiiii: rt_acr_dimg_word:iii:i rt_acr_dimg_hint:ii:i rt_acr_park_snap_bytes:i:i rt_acr_dimg_learn:ii: rt_acr_mlane_node::i rt_acr_mlane_free_chain:ii: rt_acr_mlane_ring_at:ii:i rt_acr_mlane_any_ready::i rt_acr_mlane_sync_worker:i: rt_acr_mlane_bmap_or:i: rt_acr_mlane_push:ii:i rt_acr_mbox_append_imm_locked:ii:i rt_acr_mlane_append_chain:ii:i rt_acr_mlane_reverse:i:i rt_acr_mlane_rings_op:i:i rt_acr_mlane_ring_cp:iiiii: rt_acr_mlane_drain_rings_locked:i:i rt_acr_mlane_drain_head:ii: rt_acr_mlane_spill_locked:i:i rt_acr_mlane_take_locked:i:i rt_acr_mlane_pop:i:ii rt_acr_live_sub:i: rt_acr_live_drain_stc:i:i rt_acr_live_reclaim_all::i rt_acr_live_take:ii:i rt_acr_live_put:ii: rt_acr_spawn_pick_w:iiii:i rt_acr_recv_decode_wire:i:vi"))
-
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-rt-forms.
 (def xa-acr-rt-expected-sigs ()
   (xa-append-fast
     (xa-append-fast
       (xa-append-fast (xa-acr-rt-expected-sigs-w9b) (xa-acr-rt-expected-sigs-wake))
-      (xa-acr-parse-sigs "rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i rt_acr_scrub_qwords:ii: rt_acr_scrub_tc:i: rt_acr_tc_ffi_release:i: rt_acr_slab_cold_push_locked:i: rt_acr_slab_cold_pop_locked::i rt_acr_alloc_actor_region::iiii rt_acr_free_actor_region:iiiii: rt_acr_slab_warm_add_locked:i: rt_acr_slab_detach_excess:iii:i rt_acr_slab_reclaim_yield:iiii:i rt_acr_slab_reclaim_idle:iii: rt_acr_tc_get::i rt_acr_tc_alloc::i rt_acr_madvise_pages:iii:i rt_acr_pagesz::i rt_acr_madvise_inward:ii:i rt_acr_tc_drop_cold_pages:i: rt_acr_tc_put:i: rt_acr_tc_fresh::i rt_acr_fn_needs_tc:v:i rt_acr_tc_clean:i:i rt_acr_tc_snapshot:iii: rt_acr_cblk_alloc:i:i rt_acr_cblk_pop_free:i:i rt_acr_cblk_shrink:iiii: rt_acr_cblk_free:i: rt_acr_msg_mag:i:i rt_acr_msg_node_init:ii:i rt_acr_msg_refill:ii:i rt_acr_msg_spill:iii: rt_acr_msg_alloc::i rt_acr_msg_alloc_fresh:iii:i rt_acr_msg_free:i: rt_acr_msg_pool_drain:: rt_acr_msg_trim_ready::i rt_acr_msg_trim_due::i rt_acr_msg_trim_detach:i:i rt_acr_msg_pool_trim_idle:iiii: rt_acr_wire_encode:vi:i rt_acr_nz_range:ii:i rt_acr_snap_nnz:i:i rt_acr_spk_pack:iiiiii:i rt_acr_spk_unpack:iiiii:i rt_acr_snap_sparse:iiii:i rt_acr_stk_detach:iii:i rt_acr_snap_word:ii:i rt_acr_stk_drop:i: rt_acr_stk_attach:i:i rt_acr_glob_pop:iiii:i rt_acr_sarg_try_inline:v:iii rt_acr_sarg_compact:i:i rt_acr_sarg_free:i: rt_acr_mag_slot:i:i rt_acr_mag_pop:iiiii:i rt_acr_mag_push:iiiiii: rt_acr_desc_alloc::i rt_acr_desc_recycle:i: rt_acr_tbl_ensure::i rt_acr_tbl_insert:i: rt_acr_tbl_lookup:i:i rt_acr_tbl_alive_lf:i:i rt_acr_tbl_unlink:i: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: rt_acr_timer_insert_locked:iii:i rt_acr_timer_update_locked:iii: rt_acr_timer_remove_locked:ii: rt_acr_runq_push_locked:ii: rt_acr_runq_dec_locked:ii: rt_acr_pop_ready:i:i rt_acr_wake_sleeping_peer:i: rt_acr_wake_sleeping_peer_io:i: rt_acr_sleep_bit:ii: rt_acr_signal_sleeping_peer:i: rt_acr_peer_runnext_locked:i:i rt_acr_rn_tag:i:i rt_acr_try_steal:ii:i rt_acr_no_thp_main:: rt_acr_ensure_max_mbox::i rt_acr_ensure_main::i rt_acr_current_actor::i rt_acr_claim_worker_wake_ex:i:i rt_acr_claim_worker_wake:i:i rt_acr_reactor_shard_has_waiters:i:i rt_acr_reactor_kick_worker:i: rt_acr_signal_worker:ii: rt_acr_wake_local_io:iiiii:i rt_acr_wake_batch_on_worker:iii:i rt_acr_pool_pop:ii:iiii rt_acr_init_tc:iiii:i rt_acr_deliver_msg:iii:i rt_acr_finish_handoff:: rt_acr_try_recv_handoff:i:i rt_acr_decode_local_down:i:v rt_acr_deliver_local_down:iiii: rt_acr_deliver_down_to:iii: rt_acr_reap_actor:iii: rt_acr_slot_oom:ii: rt_acr_worker_entry:i: rt_acr_sim_release:: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_probe_fsgsbase::i rt_acr_probe_pagesz::i rt_acr_auxv_pagesz::i rt_acr_ensure_sched:: rt_acr_reclaim_heap_keep_rb:i: rt_acr_actor_catch:v: rt_acr_apply_list_entry::v rt_acr_actor_entry:: rt_acr_actor_finish:i: rt_acr_poll_slow:: rt_acr_park_gc_move:iiiiiiii:i rt_acr_park_evac:: rt_acr_park_restore:: rt_acr_clock_now:i:i rt_acr_dl_after:ii:i rt_acr_park_timer_locked:iii:i rt_acr_park_key:i:i rt_acr_arm_pending_locked:iiii:ii rt_acr_recv_mbox_impl:i:vi rt_acr_self::v rt_acr_make_ref::v rt_acr_spawn:vv:v rt_acr_spawn_impl:vvi:v rt_acr_send:vv:v rt_acr_mv_detach:v:i rt_acr_mv_drop:i: rt_acr_mv_pin_ok:i:i rt_acr_mv_old_bump:i:i rt_acr_mv_adopt:i:v rt_acr_send_move:vv:v rt_acr_recv_vec_kind:vi:v rt_acr_recv_i64_vec:v:v rt_acr_recv_f64_vec:v:v rt_acr_recv_slow::v rt_acr_recv_pbatch::v rt_acr_recv::v rt_acr_recv_timeout:v:v rt_acr_ok_cons:v:v rt_acr_recv_deadline:v:v rt_acr_recv_mbox_raw:v:v rt_acr_monitor:v:v"))
+      (xa-acr-parse-sigs "rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i rt_acr_scrub_qwords:ii: rt_acr_scrub_tc:i: rt_acr_tc_ffi_release:i: rt_acr_slab_cold_push_locked:i: rt_acr_slab_cold_pop_locked::i rt_acr_alloc_actor_region::iiii rt_acr_free_actor_region:iiiii: rt_acr_slab_warm_add_locked:i: rt_acr_slab_detach_excess:iii:i rt_acr_slab_reclaim_yield:iiii:i rt_acr_slab_reclaim_idle:iii: rt_acr_tc_get::i rt_acr_tc_alloc::i rt_acr_madvise_pages:iii:i rt_acr_pagesz::i rt_acr_madvise_inward:ii:i rt_acr_tc_drop_cold_pages:i: rt_acr_tc_put:i: rt_acr_tc_fresh::i rt_acr_fn_needs_tc:v:i rt_acr_tc_clean:i:i rt_acr_tc_snapshot:iii: rt_acr_cblk_alloc:i:i rt_acr_cblk_pop_free:i:i rt_acr_cblk_shrink:iiii: rt_acr_cblk_free:i: rt_acr_msg_mag:i:i rt_acr_msg_node_init:ii:i rt_acr_msg_refill:ii:i rt_acr_msg_spill:iii: rt_acr_msg_alloc::i rt_acr_msg_alloc_fresh:iii:i rt_acr_msg_free:i: rt_acr_msg_pool_drain:: rt_acr_msg_trim_ready::i rt_acr_msg_trim_due::i rt_acr_msg_trim_detach:i:i rt_acr_msg_pool_trim_idle:iiii: rt_acr_wire_encode:vi:i rt_acr_try_wire_encode:vi:i rt_acr_nz_range:ii:i rt_acr_snap_nnz:i:i rt_acr_spk_pack:iiiiii:i rt_acr_spk_unpack:iiiii:i rt_acr_snap_sparse:iiii:i rt_acr_stk_detach:iii:i rt_acr_snap_word:ii:i rt_acr_stk_drop:i: rt_acr_stk_attach:i:i rt_acr_glob_pop:iiii:i rt_acr_sarg_try_inline:v:iii rt_acr_sarg_compact:i:i rt_acr_sarg_free:i: rt_acr_mag_slot:i:i rt_acr_mag_pop:iiiii:i rt_acr_mag_push:iiiiii: rt_acr_desc_alloc::i rt_acr_desc_recycle:i: rt_acr_tbl_ensure::i rt_acr_tbl_insert:i: rt_acr_tbl_lookup:i:i rt_acr_tbl_alive_lf:i:i rt_acr_tbl_unlink:i: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: rt_acr_timer_insert_locked:iii:i rt_acr_timer_update_locked:iii: rt_acr_timer_remove_locked:ii: rt_acr_runq_push_locked:ii: rt_acr_runq_dec_locked:ii: rt_acr_pop_ready:i:i rt_acr_wake_sleeping_peer:i: rt_acr_wake_sleeping_peer_io:i: rt_acr_sleep_bit:ii: rt_acr_signal_sleeping_peer:i: rt_acr_peer_runnext_locked:i:i rt_acr_rn_tag:i:i rt_acr_try_steal:ii:i rt_acr_no_thp_main:: rt_acr_ensure_max_mbox::i rt_acr_ensure_main::i rt_acr_current_actor::i rt_acr_claim_worker_wake_ex:i:i rt_acr_claim_worker_wake:i:i rt_acr_reactor_shard_has_waiters:i:i rt_acr_reactor_kick_worker:i: rt_acr_signal_worker:ii: rt_acr_wake_local_io:iiiii:i rt_acr_wake_batch_on_worker:iii:i rt_acr_pool_pop:ii:iiii rt_acr_init_tc:iiii:i rt_acr_deliver_msg:iii:i rt_acr_finish_handoff:: rt_acr_try_recv_handoff:i:i rt_acr_decode_local_down:i:v rt_acr_deliver_local_down:iiii: rt_acr_deliver_down_to:iii: rt_acr_reap_actor:iii: rt_acr_slot_oom:ii: rt_acr_worker_entry:i: rt_acr_sim_release:: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_probe_fsgsbase::i rt_acr_probe_pagesz::i rt_acr_auxv_pagesz::i rt_acr_ensure_sched:: rt_acr_reclaim_heap_keep_rb:i: rt_acr_actor_catch:v: rt_acr_apply_list_entry::v rt_acr_actor_entry:: rt_acr_actor_finish:i: rt_acr_poll_slow:: rt_acr_park_gc_move:iiiiiiii:i rt_acr_park_evac:: rt_acr_park_restore:: rt_acr_clock_now:i:i rt_acr_dl_after:ii:i rt_acr_park_timer_locked:iii:i rt_acr_park_key:i:i rt_acr_arm_pending_locked:iiii:ii rt_acr_recv_mbox_impl:i:vi rt_acr_self::v rt_acr_make_ref::v rt_acr_spawn:vv:v rt_acr_spawn_impl:vvi:v rt_acr_send:vv:v rt_acr_try_send:vv:v rt_acr_mv_detach:v:i rt_acr_mv_drop:i: rt_acr_mv_pin_ok:i:i rt_acr_mv_old_bump:i:i rt_acr_mv_adopt:i:v rt_acr_send_move:vv:v rt_acr_recv_vec_kind:vi:v rt_acr_recv_i64_vec:v:v rt_acr_recv_f64_vec:v:v rt_acr_recv_slow::v rt_acr_recv_pbatch::v rt_acr_recv::v rt_acr_recv_timeout:v:v rt_acr_ok_cons:v:v rt_acr_recv_deadline:v:v rt_acr_recv_mbox_raw:v:v rt_acr_monitor:v:v"))
     (xa-acr-links-expected-sigs)))
 
-;;; ============================================================================
 ;;; 5. Public Manifest, Builtin Closure Map & Self-Test Exports
-;;; ============================================================================
 
 ;; Extend fn-lbl-map with first-class ACR builtin closure mappings (__acr_b_*).
 (def xa-acr-rt-bclo-fn-lbls (fn-lbl-map)
