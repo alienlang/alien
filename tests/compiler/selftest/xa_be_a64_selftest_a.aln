@@ -2622,8 +2622,9 @@
          (h3-ok (and (equal (xa-be-a64-fwd-stack-reload-ex h3-fsrx -64 nil -8) h3-fsrx)
                      (equal (xa-be-a64-peephole-core-sv-bp3 h3-fsrx -64 nil nil nil nil nil nil -8) h3-fsrx)
                      (equal (xa-be-a64-promote-local-spills h3-pls -64 nil nil) h3-pls)))
-         (acse-fm-ok (xa-be-a64-acse-fold-mem-selftest)))
-    (and h1-ok h2-ok h3-ok acse-fm-ok (xa-be-a64-fp-neon-r1-selftest))))
+         (acse-fm-ok (xa-be-a64-acse-fold-mem-selftest))
+         (sprel-w4sb-ok (xa-be-a64-sprel-w4sb-selftest)))
+    (and h1-ok h2-ok h3-ok acse-fm-ok sprel-w4sb-ok (xa-be-a64-fp-neon-r1-selftest))))
 
 ;; Wave-4S available-base displacement folding selftest: positive folds (24-bit, cross-reg, 12-bit, cross-branch)
 ;; and negative controls (live scratch, self-store, base-overwrite kill, label upward-exposed, out-of-range).
@@ -2810,3 +2811,220 @@
       t
       (error (cat "fp-neon-r1-selftest failed: "
                (format-sexp (list 'c1 c1-ok 'c2 c2-ok 'h1 h1-ok 'h2 h2-ok 'h3 h3-ok 'm1 m1-ok 'm2 m2-ok)))))))
+
+;; Prepend `n` `(nop)` instructions onto `tail` for fuel-exhaustion selftest fixtures.
+(def- xa-be-a64-sprel-nops ((n i64) tail)
+  (if (fx<= n 0) tail (xa-be-a64-sprel-nops (fx- n 1) (cons '(nop) tail))))
+
+;; Wave-4S-B SP-relative deep-slot folding positive selftests: cross-branch x16/x17 liveness, downstream LDP pairing,
+;; 3-insn 24-bit sub-i12+sub-i fold (including lo>256), Q-reg 255/256 boundaries, FP non-aliasing, and guarded large init.
+(def- xa-be-a64-sprel-w4sb-selftest () -> bool
+  (let* (;; P1: store via x17 before bcond to label containing bl/ret (no x17 read) folds cleanly to [sp, #8].
+         (p1 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                 (sub-i 17 29 280) (str-x 23 17 0) (cmp-i 0 0) (bcond "ne" ".L1")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                 (lbl ".L1") (bl "g") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               288))
+         ;; P2: consecutive deep FP loads fold to [sp,#16]/[sp,#24] and pair into one ldp d21,d20,[sp,#16].
+         (p2a (xa-be-a64-sp-rel-deep-slots-max
+                '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 17 29 272) (ldr-d 21 17 0) (sub-i 17 29 264) (ldr-d 20 17 0)
+                  (cmp-i 0 0) (bcond "ne" ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                288))
+         (p2b (xa-be-a64-peep-pair-ldst-ex p2a nil nil))
+         ;; P3: 3-insn 24-bit deep-frame fold with lo>256 (frame=4608, off=-(4096+304)=-4400 -> sp_off=208).
+         (p3 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                 (sub-i12 17 29 1) (sub-i 17 17 304) (str-x 5 17 0)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               4608))
+         ;; P4: exact Q-reg boundaries: sp_off=255 -> ldur-q & stur-q; sp_off=256 -> ldr-q & str-q.
+         (p4 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544)
+                 (sub-i 17 29 289) (ldr-q 2 17 0) (sub-i 17 29 289) (str-q 2 17 0)
+                 (sub-i 17 29 288) (ldr-q 3 17 0) (sub-i 17 29 288) (str-q 3 17 0)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               544))
+         ;; P5: FP reg-index d17 does not alias GPR x17; both ldr-d 17 and str-d 17 fold when x17 is dead.
+         (p5 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                 (sub-i 17 29 280) (ldr-d 17 17 0) (sub-i 17 29 272) (str-d 17 17 0)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               288))
+         ;; P6: x16 symmetry: x16 folds across bcond even when x17 is upward-exposed at .L1 (proves bits 1/2 not swapped).
+         (p6 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                 (sub-i 16 29 280) (str-x 23 16 0) (cmp-i 0 0) (bcond "ne" ".L1")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                 (lbl ".L1") (ldr-x 0 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               288))
+         ;; P7 (GPT M2): guarded large-frame initializer (`ldr-x; cbz` + `tot-below=4608 > 4096`) folds deep slot cleanly.
+         (p7 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "xa_init_program")
+                 (ldr-x 16 28 504) (cbz 16 ".Lsg_0") (movz 17 4624 0)
+                 (adds-r 16 16 17) (bcond "cs" "rt_sb_stack_err")
+                 (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err") (lbl ".Lsg_0")
+                 (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                 (sub-i12 17 29 1) (sub-i 17 17 304) (str-x 0 17 0)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               4608))
+         ;; P8 (GPT M4): exact 96-step fuel boundary: 95 NOPs before unconditional x17 kill DOES fold.
+         (p8 (xa-be-a64-sp-rel-deep-slots-max
+               (append '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                         (sub-i 17 29 280) (str-x 23 17 0))
+                 (xa-be-a64-sprel-nops 95 '((movz 17 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+               288))
+         ;; P9 (Opus L1): epilogue teardown followed by external tail-call `(b "ext_fn")` (not in loc-lbls) folds cleanly.
+         (p9 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                 (sub-i 17 29 280) (str-x 23 17 0)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (b "ext_fn"))
+               288)))
+    (and (equal p1 '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                     (str-x 23 31 8) (cmp-i 0 0) (bcond "ne" ".L1")
+                     (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                     (lbl ".L1") (bl "g") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (fx= (xa-be-a64-r2-cnt-eq p2b '(ldp-d-off 21 20 31 2) 0) 1)
+         (equal p3 '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                     (str-x 5 31 208) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (equal p4 '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544)
+                     (ldur-q 2 31 255) (stur-q 2 31 255) (ldr-q 3 31 256) (str-q 3 31 256)
+                     (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (equal p5 '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                     (ldr-d 17 31 8) (str-d 17 31 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (equal p6 '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                     (str-x 23 31 8) (cmp-i 0 0) (bcond "ne" ".L1")
+                     (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                     (lbl ".L1") (ldr-x 0 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (equal p7 '((lbl "xa_init_program")
+                     (ldr-x 16 28 504) (cbz 16 ".Lsg_0") (movz 17 4624 0)
+                     (adds-r 16 16 17) (bcond "cs" "rt_sb_stack_err")
+                     (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err") (lbl ".Lsg_0")
+                     (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                     (str-x 0 31 208) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (equal p8 (append '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288) (str-x 23 31 8))
+                     (xa-be-a64-sprel-nops 95 '((movz 17 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+         (equal p9 '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                     (str-x 23 31 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "ext_fn")))
+         (xa-be-a64-sprel-w4sb-neg-selftest)
+         (xa-be-a64-sprel-w4sb-neg2-selftest))))
+
+;; Wave-4S-B SP-relative deep-slot negative hazard controls (part 1): upward-exposed x17/x16, fallthrough read, cbnz,
+;; GPR self-store, live x17 after FP load, active SP push bracket, Q-reg 257 boundary, and non-scratch reg.
+(def- xa-be-a64-sprel-w4sb-neg-selftest () -> bool
+  (let* (;; N1: upward-exposed x17 at target label blocks fold across bcond.
+         (n1-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 17 29 280) (str-x 23 17 0) (cmp-i 0 0) (bcond "ne" ".Lu")
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".Lu") (ldr-x 0 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N2: fallthrough read of x17 after cbz blocks fold even when branch target kills x17.
+         (n2-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 17 29 280) (str-x 23 17 0) (cbz 4 ".L1") (mov-rr 0 17)
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".L1") (movz 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N3: cbnz reading x17 directly blocks fold.
+         (n3-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 17 29 280) (str-x 23 17 0) (cbnz 17 ".L1")
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N4: GPR self-store (str-x 17 17 0) stores address x17 itself and must never fold.
+         (n4-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 17 29 280) (str-x 17 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N5: FP load (ldr-d 17 17 0) does NOT kill GPR x17; subsequent GPR read of x17 must block fold.
+         (n5-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 17 29 280) (ldr-d 17 17 0) (mov-rr 0 17)
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N6: active SP push bracket (sp_d = 16) blocks inner fold while permitting outer fold after pop.
+         (n6 (xa-be-a64-sp-rel-deep-slots-max
+               '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                 (sub-i 31 31 16) (sub-i 17 29 280) (str-x 23 17 0) (add-i 31 31 16)
+                 (sub-i 17 29 280) (ldr-x 1 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               288))
+         ;; N7: exact Q-reg 257 boundary (`sp_off=257`, unaligned & >255) rejected for both ldr-q and str-q.
+         (n7-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544)
+                  (sub-i 17 29 287) (ldr-q 2 17 0) (sub-i 17 29 287) (str-q 2 17 0)
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N8: non-scratch address register x5 (not overwritten by store) must not fold.
+         (n8-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 5 29 280) (str-x 23 5 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (and (equal (xa-be-a64-sp-rel-deep-slots-max n1-in 288) n1-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n2-in 288) n2-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n3-in 288) n3-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n4-in 288) n4-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n5-in 288) n5-in)
+         (equal n6 '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                     (sub-i 31 31 16) (sub-i 17 29 280) (str-x 23 17 0) (add-i 31 31 16)
+                     (ldr-x 1 31 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (equal (xa-be-a64-sp-rel-deep-slots-max n7-in 544) n7-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n8-in 288) n8-in))))
+
+;; Wave-4S-B SP-relative deep-slot negative hazard controls (part 2): x16 UE, multi-hop L1->L2, br/blr, tbz/tbnz,
+;; fuel exhaustion (>96 ops), 3-insn live x17, and local teardown branch (GPT M1).
+(def- xa-be-a64-sprel-w4sb-neg2-selftest () -> bool
+  (let* (;; N9: upward-exposed x16 at target label blocks x16 fold across bcond.
+         (n9-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                  (sub-i 16 29 280) (str-x 23 16 0) (cmp-i 0 0) (bcond "ne" ".Lu16")
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".Lu16") (ldr-x 0 16 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N10: multi-hop L1: b L2; L2: ldr x0, [x17] blocks fold.
+         (n10-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                   (sub-i 17 29 280) (str-x 23 17 0) (cmp-i 0 0) (bcond "ne" ".L1")
+                   (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                   (lbl ".L1") (b ".L2")
+                   (lbl ".L2") (ldr-x 0 17 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N11: indirect branch br and indirect call blr both block fold.
+         (n11a-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                    (sub-i 17 29 280) (str-x 23 17 0) (br 10)))
+         (n11b-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                    (sub-i 17 29 280) (str-x 23 17 0) (blr 10)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N12: tbz/tbnz reading x17 directly block fold.
+         (n12a-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                    (sub-i 17 29 280) (str-x 23 17 0) (tbz 17 0 ".L1")
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (n12b-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                    (sub-i 17 29 280) (str-x 23 17 0) (tbnz 17 0 ".L1")
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl ".L1") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N13 (GPT M4): exact 96-step fuel cutoff: 96 NOPs before unconditional x17 kill fails closed.
+         (n13-in (append '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                           (sub-i 17 29 280) (str-x 23 17 0))
+                   (xa-be-a64-sprel-nops 96 '((movz 17 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+         ;; N14: 3-insn 24-bit fold blocked by live x17.
+         (n14-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                   (sub-i12 17 29 1) (sub-i 17 17 304) (str-x 5 17 0) (mov-rr 0 17)
+                   (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         ;; N15 (GPT M1): epilogue followed by local `b`, `b-far`, or retguard `b "rt_tail_guard"` must be rejected.
+         (n15a-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (b ".Ltail")
+                    (lbl ".Ltail") (sub-i12 17 29 1) (sub-i 17 17 104) (ldr-x 0 17 0) (ret)))
+         (n15b-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (b-far ".Ltail")
+                    (lbl ".Ltail") (sub-i12 17 29 1) (sub-i 17 17 104) (ldr-x 0 17 0) (ret)))
+         (n15c-in '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2)
+                    (adr-lbl 10 "ext_fn") (movz 11 0 0) (b "rt_tail_guard")
+                    (lbl "rt_tail_guard") (sub-i12 17 29 1) (sub-i 17 17 104) (ldr-x 0 17 0) (ret)))
+         ;; N16 (Opus L2): guarded large-frame init with mismatched cbz target label must not fold.
+         (n16-in '((lbl "xa_init_program")
+                   (ldr-x 16 28 504) (cbz 16 ".Lsg_0") (movz 17 4624 0)
+                   (adds-r 16 16 17) (bcond "cs" "rt_sb_stack_err")
+                   (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err") (lbl ".Lsg_other")
+                   (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (sub-i 31 31 512)
+                   (sub-i12 17 29 1) (sub-i 17 17 304) (str-x 0 17 0)
+                   (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (and (equal (xa-be-a64-sp-rel-deep-slots-max n9-in 288) n9-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n10-in 288) n10-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n11a-in 288) n11a-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n11b-in 288) n11b-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n12a-in 288) n12a-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n12b-in 288) n12b-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n13-in 288) n13-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n14-in 4608) n14-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n15a-in 4608) n15a-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n15b-in 4608) n15b-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n15c-in 4608) n15c-in)
+         (equal (xa-be-a64-sp-rel-deep-slots-max n16-in 4608) n16-in))))
