@@ -13,98 +13,62 @@
   (struct Box64 (v i64))
 
   ;; True when the f64 is NaN.
-  (def nan-p ((x f64)) -> bool
-    (not (f64= x x)))
-
-  ;; Positive infinity.
-  (def f64-inf () -> f64
-    (f64 "inf"))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Number parsing (sqlite3AtoF / sqlite3Atoi64 rules)
-  ;; ---------------------------------------------------------------------------
-
+  (def nan-p ((x f64)) -> bool (not (f64= x x)))
+  ;; Positive infinity (IEEE-754 zero-alloc constant, no string parsing).
+  (def f64-inf () -> f64 (f64/ 1.0 0.0))
   ;; True for the bytes SQLite treats as space: space, \t, \n, \v, \f, \r.
-  (def space-p ((c i64)) -> bool
-    (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
-
+  (def space-p ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
   ;; True for an ASCII digit.
-  (def digit-p ((c i64)) -> bool
-    (and (fx>= c 48) (fx<= c 57)))
-
+  (def digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
   ;; Offset of the first non-space byte at or after i.
-  (def skip-sp ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (space-p (byte s i))) (skip-sp s (fx+ i 1) n) i))
-
+  (def skip-sp ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (space-p (byte s i))) (skip-sp s (fx+ i 1) n) i))
   ;; Offset of the first non-digit byte at or after i.
-  (def skip-digits ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (digit-p (byte s i))) (skip-digits s (fx+ i 1) n) i))
-
+  (def skip-digits ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (digit-p (byte s i))) (skip-digits s (fx+ i 1) n) i))
   ;; Offset of the first byte at or after i that is not '0'.
-  (def skip-zeros ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) n) i))
+  (def skip-zeros ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) n) i))
 
-  ;; Shape of a numeric prefix: SQLite's sqlite3AtoF return code (1 integer, 2+ real, 0 or -1 not a number), the
-  ;; offsets of the significand [st, me), whether digits were seen, and the offset after the parsed prefix.
+  ;; Shape of a numeric prefix: sqlite3AtoF return code, significand offsets [st, me), digits flag, end offset.
   (struct NumScan (rc i64) (st i64) (me i64) (ee i64) (digits bool))
 
   ;; Scans s like sqlite3AtoF: leading spaces, sign, digits, fraction, exponent, trailing spaces.
   (def scan-num ((s str)) -> NumScan
-    (let* ((n (len s))
-           (i0 (skip-sp s 0 n)))
-      (if (fx>= i0 n)
-        (make-numscan 0 i0 i0 i0 nil)
-        (let* ((c0 (byte s i0))
-               (i1 (if (or (fx= c0 45) (fx= c0 43)) (fx+ i0 1) i0))
-               (i2 (skip-digits s i1 n))
-               (int-digits (fx> i2 i1))
+    (let* ((n (len s)) (i0 (skip-sp s 0 n)))
+      (if (fx>= i0 n) (make-numscan 0 i0 i0 i0 nil)
+        (let* ((c0 (byte s i0)) (i1 (if (or (fx= c0 45) (fx= c0 43)) (fx+ i0 1) i0))
+               (i2 (skip-digits s i1 n)) (int-digits (fx> i2 i1))
                (has-dot (and (fx< i2 n) (fx= (byte s i2) 46)))
                (i3 (if has-dot (skip-digits s (fx+ i2 1) n) i2))
-               (frac-digits (and has-dot (fx> i3 (fx+ i2 1))))
-               (any-digits (or int-digits frac-digits))
+               (any-digits (or int-digits (and has-dot (fx> i3 (fx+ i2 1)))))
                (has-e (and (fx< i3 n) (or (fx= (byte s i3) 101) (fx= (byte s i3) 69))))
                (i4 (if has-e
-                     (let ((j (if (and (fx< (fx+ i3 1) n) (or (fx= (byte s (fx+ i3 1)) 45) (fx= (byte s (fx+ i3 1)) 43)))
-                                (fx+ i3 2)
-                                (fx+ i3 1))))
+                     (let ((j (if (and (fx< (fx+ i3 1) n) (or (fx= (byte s (fx+ i3 1)) 45) (fx= (byte s (fx+ i3 1)) 43))) (fx+ i3 2) (fx+ i3 1))))
                        (skip-digits s j n))
                      i3))
                (e-valid (or (not has-e) (and (fx> i4 0) (digit-p (byte s (fx- i4 1))))))
                (etype (fx+ 1 (fx+ (if has-dot 1 0) (if has-e 1 0))))
-               (val-end (if (and has-e e-valid) i4 i3))
-               (i5 (skip-sp s i4 n))
-               (rc (cond
-                     ((and (fx= i5 n) any-digits e-valid) etype)
-                     ((and (fx>= etype 2) (or (fx= etype 3) e-valid) any-digits) -1)
-                     (t 0))))
+               (val-end (if (and has-e e-valid) i4 i3)) (i5 (skip-sp s i4 n))
+               (rc (cond ((and (fx= i5 n) any-digits e-valid) etype)
+                         ((and (fx>= etype 2) (or (fx= etype 3) e-valid) any-digits) -1) (t 0))))
           (make-numscan rc i0 (if any-digits val-end i0) i5 any-digits)))))
 
   ;; Real value of the numeric prefix of s (0.0 when there is none), as sqlite3AtoF computes it.
   (def text-to-real ((s str)) -> f64
     (let ((sc (scan-num s)))
-      (cond
-        ((numscan-digits sc)
-         (->> (sub s (numscan-st sc) (numscan-me sc))
-           fix-num-text
-           f64))
-        ((and (fx< (numscan-st sc) (len s)) (fx= (byte s (numscan-st sc)) 45))
-         (f64 "-0.0"))
-        (t 0.0))))
+      (cond ((numscan-digits sc) (f64 (fix-num-text (sub s (numscan-st sc) (numscan-me sc)))))
+            ((and (fx< (numscan-st sc) (len s)) (fx= (byte s (numscan-st sc)) 45)) (f64 "-0.0"))
+            (t 0.0))))
 
   ;; Number text made acceptable to the f64 reader: digits around the point and after an exponent sign.
   (def fix-num-text ((t0 str)) -> str
-    (let* ((n (len t0))
-           (dot (string-find t0 "." 0))
+    (let* ((n (len t0)) (dot (string-find t0 "." 0))
            (epos (let ((a (string-find t0 "e" 0))) (if (fx>= a 0) a (string-find t0 "E" 0))))
-           (mant (if (fx>= epos 0) (sub t0 0 epos) t0))
-           (expo (if (fx>= epos 0) (sub t0 epos n) ""))
+           (mant (if (fx>= epos 0) (sub t0 0 epos) t0)) (expo (if (fx>= epos 0) (sub t0 epos n) ""))
            (m1 (if (and (fx>= dot 0) (or (fx< epos 0) (fx< dot epos))) (fix-mant mant) mant)))
       (cat m1 expo)))
 
   ;; Mantissa with a 0 inserted before a leading point and after a trailing point.
   (def- fix-mant ((m str)) -> str
-    (let* ((n (len m))
-           (sgn (if (and (fx> n 0) (or (fx= (byte m 0) 45) (fx= (byte m 0) 43))) (sub m 0 1) ""))
+    (let* ((n (len m)) (sgn (if (and (fx> n 0) (or (fx= (byte m 0) 45) (fx= (byte m 0) 43))) (sub m 0 1) ""))
            (body (sub m (len sgn) n))
            (b1 (if (and (fx> (len body) 0) (fx= (byte body 0) 46)) (cat "0" body) body))
            (b2 (if (and (fx> (len b1) 0) (fx= (byte b1 (fx- (len b1) 1)) 46)) (cat b1 "0") b1)))
@@ -227,9 +191,16 @@
   ;; Mantissa M (2^52 <= M < 2^53) and exponent E of a positive finite x = M * 2^E.
   (struct Fparts (m i64) (e i64))
 
-  ;; Mantissa and exponent of a positive finite double.
+  ;; Mantissa and exponent of a positive finite double via O(1) IEEE-754 bit extraction (subnormals fall back to fsplit-exact).
   (def- fparts ((x f64)) -> Fparts
-    (fsplit-exact x 0))
+    (if (not (f64> x 0.0)) (make-fparts 0 0)
+      (let* ((bits (f64->bits x))
+             (e0 (u64->i64 (u64-and (u64-shr bits 52) 2047))) (exp (if (fixnump e0) e0 0)))
+        (cond
+          ((fx= exp 2047) (make-fparts 0 0))
+          ((fx= exp 0) (fsplit-exact x 0))
+          (t (let* ((f0 (u64->i64 (u64-and bits 4503599627370495))) (frac (if (fixnump f0) f0 0)))
+               (make-fparts (fxor 4503599627370496 frac) (fx- exp 1075))))))))
 
   ;; Exact scaling by powers of two only (2^60 steps, then single steps); zero, negative, infinite and NaN
   ;; inputs give mantissa 0 instead of looping.
@@ -307,28 +278,38 @@
       ((f64< r 0.0) (cat "-" (real-text-pos (f64* r -1.0))))
       (t (real-text-pos r))))
 
-  ;; "%!.15g" text of a positive double.
+  ;; Exact decimal formatter for k/10000 (1 <= k < 10^14, guaranteed bit-identical to %!.15g when k/10000.0 == r).
+  (def- fmt-dec4 ((k i64)) -> str
+    (let ((q (fx/ k 10000)) (r (fxmod k 10000)))
+      (cond
+        ((fx= r 0) (cat (str q) ".0"))
+        ((fx= (fxmod r 1000) 0) (cat (str q) "." (str (fx/ r 1000))))
+        ((fx= (fxmod r 100) 0) (let ((d (fx/ r 100))) (cat (str q) (if (fx< d 10) ".0" ".") (str d))))
+        ((fx= (fxmod r 10) 0) (let ((d (fx/ r 10))) (cat (str q) (cond ((fx< d 10) ".00") ((fx< d 100) ".0") (t ".")) (str d))))
+        (t (cat (str q) (cond ((fx< r 10) ".000") ((fx< r 100) ".00") ((fx< r 1000) ".0") (t ".")) (str r))))))
+
+  ;; "%!.15g" text of a positive double (O(1) exact fast path for 0..4-decimal values in [1e-4, 1e10), BigInt exact fallback).
   (def- real-text-pos ((r f64)) -> str
-    (if (f64= r (f64-inf))
-      "Inf"
-      (let* ((d (dec-exact r))
-             (ds (dec-digits d))
-             (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
-             (rd (round-digits ds 15))
-             (carry (fx> (len rd) 15))
-             (digits (if carry (sub rd 0 15) rd))
-             (ex (if carry (fx+ x10 1) x10)))
-        (cond
-          ((or (fx< ex -4) (fx> ex 14))
-           (let ((frac (strip-zeros (sub digits 1 15))))
-             (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))
-          ((fx< ex 0)
-           (let ((frac (strip-zeros (cat (zeros (fx- (fx- ex) 1)) digits))))
-             (cat "0." frac)))
-          (t
-           (let ((ip (sub digits 0 (fx+ ex 1)))
-                 (frac (strip-zeros (sub digits (fx+ ex 1) 15))))
-             (cat ip "." (if (fx= (len frac) 0) "0" frac))))))))
+    (cond
+      ((f64= r (f64-inf)) "Inf")
+      ((and (not (f64< r 0.0001)) (f64< r 1.0e10))
+       (let ((k (f64->int (f64+ (f64* r 10000.0) 0.5))))
+         (if (and (fx>= k 1) (fx< k 100000000000000) (f64= (f64/ (f64 k) 10000.0) r))
+           (fmt-dec4 k) (real-text-pos-exact r))))
+      (t (real-text-pos-exact r))))
+
+  ;; General exact BigInt "%!.15g" text of a positive finite double.
+  (def- real-text-pos-exact ((r f64)) -> str
+    (let* ((d (dec-exact r)) (ds (dec-digits d)) (x10 (fx+ (dec-exp d) (fx- (len ds) 1)))
+           (rd (round-digits ds 15)) (carry (fx> (len rd) 15))
+           (digits (if carry (sub rd 0 15) rd)) (ex (if carry (fx+ x10 1) x10)))
+      (cond
+        ((or (fx< ex -4) (fx> ex 14))
+         (let ((frac (strip-zeros (sub digits 1 15))))
+           (cat (sub digits 0 1) "." (if (fx= (len frac) 0) "0" frac) (exp-suffix ex))))
+        ((fx< ex 0) (cat "0." (strip-zeros (cat (zeros (fx- (fx- ex) 1)) digits))))
+        (t (let ((frac (strip-zeros (sub digits (fx+ ex 1) 15))))
+             (cat (sub digits 0 (fx+ ex 1)) "." (if (fx= (len frac) 0) "0" frac)))))))
 
   ;; Lowercase hex of s[i .. n).
   (def hex-text ((s str) (i i64) (n i64) (acc (list str))) -> str
