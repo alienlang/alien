@@ -959,7 +959,7 @@
          (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
          (ng-attr (xa-air-v-get-attr attrs "nogc"))
          (aeres (xa-air-v-attr-eff-mask attrs 0 nil))
-         (nogc-call-p (or ext-raw-p
+         (nogc-call-p (or ext-raw-p (xa-air-v-raw-direct-p opstr attrs)
                           (and (equal opstr "call.rt")
                                (not (null ng-attr)) (not (null (cdr ng-attr)))
                                (fx= (fxand (cdr aeres) 28) 0)

@@ -611,17 +611,99 @@
       (if (and (!= base 0) (u<= base (- -1 sz))) ($x8 (end (+ base sz) hi (if (u<= end -4097) (+ end 4096) -1))
       ($x11 (and (u> fp base) (u< fp hi)) ($x14 (u>= sz 131072) (+ base 65536))
       ($x14 (u>= sz 16384) (+ base (shr sz 1)))))) (ret -1))))) (ret (- fp 524288)))))))")
+    ;; Online logical CPUs from Darwin sysconf(_SC_NPROCESSORS_ONLN = 58), or 0 when unknown or on another OS.
+    (routine "rt_pal_online_cpus" () -> (i64) (attrs noguard)
+      (impl (apple ($x9 (n (call-ext-raw "sysconf" 0 58)) (ret (if (> n 0) n 0)))) (portable (ret 0))))
+    ;; Look up a "NAME=" key (klen counts the "=") with getenv on Apple, where libSystem starts the program and envp may
+    ;; never reach rt_cli_envp. Returns the NUL-terminated value, or 0 when unset or on another OS.
+    (routine "rt_pal_getenv" (($x7 key klen)) -> (i64) (attrs noguard)
+      (impl
+        (apple
+          (if (or (< klen 2) (> klen 64)) (ret 0))
+          (let ((np ptr (alloca 64)) (n i64 (- klen 1)))
+            (memcpy np (i64->ptr key) n)
+            (store i8 np n (trunc i8 0))
+            (ret (call-ext-raw "getenv" 0 (ptr->i64 np)))))
+        (portable (ret 0))))
     (routine "rt_pal_sched_yield" ()
       ->
       ()
       (attrs noguard)
       (impl (apple (call-ext-raw-void "sched_yield" 0)) (portable (sys-void sched_yield))))))
 
-;; Provide futex setup, teardown, wait, and wake across native ABIs.
+;; Provide futex setup, teardown, wait, and wake across native ABIs. Apple parks on the macOS 14.4 / iOS 17.4
+;; os_sync_wait_on_address family when dlsym finds all four entry points, else on the hashed mutex + condvar table.
 (def- xa-air-rt-pal-sync-net-futex ()
   '(
+    ;; Cold half of rt_pal_futex_backend, run once by the thread that claims bucket 4. The spare qword at bucket + 120
+    ;; of buckets 0..3 holds the wait, timed-wait, wake-any, and wake-all entry points. A direct import would make dyld
+    ;; refuse to launch below macOS 14.4 / iOS 17.4.
+    (routine "rt_pal_futex_probe" ((tab i64)) -> (i64) (attrs noguard no-tc)
+      (impl
+        (apple
+          (let* ((np ptr (alloca 40)) (nm i64 (ptr->i64 np)) (w i64 0) (wt i64 0) (k1 i64 0) (ka i64 0)
+                 (mode i64 0))
+            (store i64 np 0 6873458924203242351) (store i64 np 8 6876556136806965623) (store i64 np 16 32496501869798497)
+            (set! w (call-ext-raw "dlsym" 0 -2 nm))
+            (store i64 np 16 6877967935472952417) (store i64 np 24 7883960575811938679) (store i64 np 32 1953853285)
+            (set! wt (call-ext-raw "dlsym" 0 -2 nm))
+            (store i64 np 8 6879638067648094583) (store i64 np 24 7958113)
+            (set! k1 (call-ext-raw "dlsym" 0 -2 nm))
+            (store i64 np 24 7105633)
+            (set! ka (call-ext-raw "dlsym" 0 -2 nm))
+            (set! mode (if (or (== w 0) (== wt 0) (== k1 0) (== ka 0)) 2 1))
+            (store i64 (i64->ptr (+ tab 120)) 0 w) (store i64 (i64->ptr (+ tab 248)) 0 wt)
+            (store i64 (i64->ptr (+ tab 376)) 0 k1) (store i64 (i64->ptr (+ tab 504)) 0 ka)
+            (store-rel i64 (i64->ptr (+ tab 632)) 0 mode)
+            (ret mode)))
+        (portable (ret 0))))
+    ;; Apple parking backend: 1 = os_sync, 2 = condvar table. rt_pal_futex_table_init settles it before any thread
+    ;; starts. A caller that gets here first claims 0 -> 3, probes, and publishes the answer; the rest wait on 3.
+    (routine "rt_pal_futex_backend" () -> (i64) (attrs noguard no-tc)
+      (impl
+        (apple
+          (let* ((tab i64 (sym-addr "rt_pal_futex_table")) (mp ptr (i64->ptr (+ tab 632))) (mode i64 (load-acq i64 mp 0)))
+            (while (u>= (- mode 1) 2)
+              (if (== mode 0)
+                (let-mv ((old i64) (won b1)) (cas i64 mp 0 0 3) (if won (tailcall "rt_pal_futex_probe" tab))))
+              (spin-hint)
+              (set! mode (load-acq i64 mp 0)))
+            (ret mode)))
+        (portable (ret 0))))
+    ;; Park on a 4-byte word through os_sync. A zero timeout expires here because XNU reads 0 as no deadline.
+    (routine "rt_pal_futex_wait_os" (($x7 addr expected timeout_ns)) -> (i64) (attrs noguard no-tc)
+      (impl
+        (apple
+          (let* ((e32 i64 (and expected 4294967295)) (tab i64 (sym-addr "rt_pal_futex_table"))
+                 (clo ptr (alloca 16)) (cv i64 (or (ptr->i64 clo) 4)) (rc i64 0))
+            (if (!= (zext i64 (load-acq i32 (i64->ptr addr) 0)) e32) (ret -11))
+            (if (< timeout_ns -1) (ret -22))
+            (if (== timeout_ns 0) (ret -110))
+            (if (== timeout_ns -1)
+              (progn
+                (store i64 clo 8 (load i64 (i64->ptr (+ tab 120)) 0))
+                (set! rc (val->i64 (call-clo-raw (i64->val cv) (i64->val addr) (i64->val e32) (i64->val 4) (i64->val 0)))))
+              (progn
+                (store i64 clo 8 (load i64 (i64->ptr (+ tab 248)) 0))
+                (set! rc (val->i64 (call-clo-raw (i64->val cv) (i64->val addr) (i64->val e32) (i64->val 4) (i64->val 0)
+                                                 (i64->val 32) (i64->val timeout_ns))))))
+            (if (< (sext i64 (trunc i32 rc)) 0) (tailcall "rt_pal_neg_errno_raw"))
+            (ret 0)))
+        (portable (ret -38))))
+    ;; Wake one or all os_sync waiters. No waiter (ENOENT, mapped to -2) is success, as for futex(2).
+    ;; Every futex routine here is no-tc because --lib shutdown wakes threads without a live TC register.
+    (routine "rt_pal_futex_wake_os" (($x7 addr count)) -> (i64) (attrs noguard no-tc)
+      (impl
+        (apple
+          (let* ((tab i64 (sym-addr "rt_pal_futex_table")) (clo ptr (alloca 16)) (cv i64 (or (ptr->i64 clo) 4)) (rc i64 0))
+            (store i64 clo 8 (load i64 (i64->ptr (+ tab (if (== count 1) 376 504))) 0))
+            (set! rc (val->i64 (call-clo-raw (i64->val cv) (i64->val addr) (i64->val 4) (i64->val 0))))
+            (if (>= (sext i64 (trunc i32 rc)) 0) (ret 0))
+            (let ((e i64 (call "rt_pal_neg_errno_raw"))) (ret (if (== e -2) 0 e)))))
+        (portable (ret -38))))
     (parse-s "rt_pal_futex_table_init" () (i64) (attrs noguard no-tc)
-      "(routine \"rt_pal_futex_table_init\" () -> (i64) (attrs noguard no-tc) (impl (apple ($x9 (base
+      "(routine \"rt_pal_futex_table_init\" () -> (i64) (attrs noguard no-tc) (impl (apple ($x14 (== (call
+        \"rt_pal_futex_backend\") 1) 0) ($x9 (base
         (sym-addr \"rt_pal_futex_table\") i 0) (while (< i 64) ($x8 (b (+ base (shl i 7)) rc1 (sext i64
         (trunc i32 (call-ext-raw \"pthread_mutex_init\" 0 b 0)))) ($x12 rc1 (progn ($x9 (j (- i 1)) (while
         (>= j 0) ($x9 (bj (+ base (shl j 7))) (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ bj 64))
@@ -639,8 +721,9 @@
         112) 0) (progn (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ b 64)) (call-ext-raw-void
         \"pthread_mutex_destroy\" 0 b) (store i64 (i64->ptr (+ b 112)) 0 0)))) (set! i (+ i 1))))) (portable
         (ret))))")
-    (parse-s "rt_pal_futex_wait" (($x7 addr expected timeout_ns)) (i64) (attrs noguard)
-      "(routine \"rt_pal_futex_wait\" (($x7 addr expected timeout_ns)) i64 (impl (apple ($x8 (idx (and (shr
+    (parse-s "rt_pal_futex_wait" (($x7 addr expected timeout_ns)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_futex_wait\" (($x7 addr expected timeout_ns)) -> (i64) (attrs noguard no-tc) (impl (apple ($x16 (== (call
+        \"rt_pal_futex_backend\") 1) \"rt_pal_futex_wait_os\" addr expected timeout_ns) ($x8 (idx (and (shr
         addr 3) 63) b (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk (sext i64 (trunc i32
         (call-ext-raw \"pthread_mutex_lock\" 0 b)))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\"
         rc_lk)))) ($x9 (cur (sext i64 (load-acq i32 (i64->ptr addr) 0)) exp32 (sext i64 (trunc i32
@@ -654,8 +737,12 @@
         (portable (if (< timeout_ns -1) (ret -22)) (if (== timeout_ns -1) (ret (sys futex addr 128
         expected 0 0 0)) (let* ((ts ptr (alloca 16))) ($x3 ts 0 (sdiv timeout_ns 1000000000) 8 (srem
         timeout_ns 1000000000)) (ret (sys futex addr 128 expected (ptr->i64 ts) 0 0)))))))")
-    (parse-s "rt_pal_futex_wake" (($x7 addr count)) (i64) (attrs noguard)
-      "(routine \"rt_pal_futex_wake\" (($x7 addr count)) i64 (impl (apple ($x8 (idx (and (shr addr 3) 63) b
+    ;; The condvar fallback always broadcasts: up to 1/64 of all addresses share a bucket, so signalling one waiter
+    ;; could wake a thread parked on a different address and lose the wakeup.
+    (parse-s "rt_pal_futex_wake" (($x7 addr count)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_pal_futex_wake\" (($x7 addr count)) -> (i64) (attrs noguard no-tc) (impl (apple ($x14 (<= count 0)
+        0) ($x16 (== (call
+        \"rt_pal_futex_backend\") 1) \"rt_pal_futex_wake_os\" addr count) ($x8 (idx (and (shr addr 3) 63) b
         (+ (sym-addr \"rt_pal_futex_table\") (shl idx 7)) rc_lk (sext i64 (trunc i32 (call-ext-raw
         \"pthread_mutex_lock\" 0 b)))) ($x12 rc_lk (ret (- 0 (call \"rt_pal_map_os_errno\" rc_lk)))) ($x9
         (rc_w (sext i64 (trunc i32 (call-ext-raw \"pthread_cond_broadcast\" 0 (+ b 64)))))
