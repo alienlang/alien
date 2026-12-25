@@ -759,7 +759,11 @@
     (check-substitution c victim "-sf")
     (check-substitution c victim "-f")
     (check-stdout c "full device" (list "sh" "-c" "exec \"$@\" >/dev/full" "sh"))
-    (check-stdout c "closed pipe" (list "bash" "-c" "exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash"))
+    (check-stdout c "closed pipe"
+      (list "sh" "-c"
+            (cat "set -eu; f=$1; shift; rm -f -- \"$f\"; mkfifo -m 600 -- \"$f\"; "
+                 "( : <\"$f\" ) & pid=$!; exec >\"$f\"; wait \"$pid\"; rm -f -- \"$f\"; exec \"$@\"")
+            "sh" (cat tmp "/epipe.fifo")))
     (check-stderr c script)
     (check-output-files c)
     (check-runner-files script)

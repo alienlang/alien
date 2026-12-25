@@ -37,12 +37,15 @@
            (special dir cmd input (cdr names))))))
 
 ;; Wait for the only reader to exit before exec, so even a one-byte write hits EPIPE.
-(def- stdout-errors ((dir str) (cmd (list str)) (args (list str)) (prefix str)) -> bool !exec
+(def- stdout-errors ((dir str) (fifo str) (cmd (list str)) (args (list str)) (prefix str)) -> bool !exec
   (let* ((full (append '("sh" "-c" "set -eu; exec \"$@\" >/dev/full" "sh") cmd))
-         (pipe (append '("bash" "-c" "set -eu; exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash") cmd))
-         (failure (vec 1 "" (cat prefix "Cannot write to stdout\n"))))
-    (and (require (equal (invoke dir full args) failure) "stdout ENOSPC")
-         (require (equal (invoke dir pipe args) failure) "stdout EPIPE"))))
+         (pipe-sh (cat "set -eu; f=$1; shift; rm -f -- \"$f\"; mkfifo -m 600 -- \"$f\"; "
+                       "( : <\"$f\" ) & pid=$!; exec >\"$f\"; wait \"$pid\"; rm -f -- \"$f\"; exec \"$@\""))
+         (pipe (append (list "sh" "-c" pipe-sh "sh" fifo) cmd))
+         (failure (vec 1 "" (cat prefix "Cannot write to stdout\n")))
+         (rf (invoke dir full args)) (rp (invoke dir pipe args)))
+    (and (require (equal rf failure) (cat "stdout ENOSPC: " (format-sexp rf)))
+         (require (equal rp failure) (cat "stdout EPIPE: " (format-sexp rp))))))
 
 ;; Scan hidden entries too; a failed directory listing is not an empty directory.
 (def- clean ((names (list str))) -> bool
@@ -61,13 +64,16 @@
   (append (list "env" "--default-signal=XFSZ" "prlimit" (cat "--fsize=" size ":") "--") cmd))
 
 ;; Hold fdatasync open while the temporary name is replaced by a link to the target. The formatter must
-;; neither publish nor remove the replacement; exit 99 reports a missing one.
+;; neither publish nor remove the replacement; exit 99 reports a missing one. Run bash under LC_ALL=C so
+;; runners without en_DK.utf8 do not pollute stderr with setlocale warnings, then restore en_DK.utf8.
 (def- substituted ((cmd (list str)) (dir str) (target str) (link str)) -> (list str)
-  (append (list "bash" "-c" (cat "set -eu; dir=$1 target=$2 link=$3; shift 3; \"$@\" & "
-                                 "until tmp=$(compgen -G \"$dir/.scorecard.*\"); do kill -0 \"$!\"; sleep 0.01; done; "
-                                 "ln \"$link\" -- \"$target\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; "
-                                 "[ \"$tmp\" -ef \"$target\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\"")
-                "bash" dir target link "strace" "-qq" "-o" "/dev/null" "-e" "inject=fdatasync:delay_enter=3000000")
+  (append (list "env" "LC_ALL=C" "bash" "-c"
+                (cat "set -eu; dir=$1 target=$2 link=$3; shift 3; \"$@\" & "
+                     "until tmp=$(compgen -G \"$dir/.scorecard.*\"); do kill -0 \"$!\"; sleep 0.01; done; "
+                     "ln \"$link\" -- \"$target\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; "
+                     "[ \"$tmp\" -ef \"$target\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\"")
+                "bash" dir target link "env" "LC_ALL=en_DK.utf8"
+                "strace" "-qq" "-o" "/dev/null" "-e" "inject=fdatasync:delay_enter=3000000")
           cmd))
 
 ;; Inject ENOSPC after creation to exercise unlink independently of the size preflight. Hide procfs with
@@ -133,7 +139,8 @@
          (expect repo cmd args 0 stdout) (expect (sh/path-join repo "bench/ml") cmd args 0 stdout)
          (expect "/" cmd (list (cat "--a100=" input)) 0 stdout)
          (expect repo runner args 0 stdout)
-         (stdout-errors repo runner args "alien-run: error: ") (stdout-errors dir cmd args "")
+         (stdout-errors repo (sh/path-join dir "epipe.fifo") runner args "alien-run: error: ")
+         (stdout-errors dir (sh/path-join dir "epipe.fifo") cmd args "")
          (expect dir cmd nil 1 "") (expect dir cmd '("--out" "only") 1 "")
          (syntax dir cmd '(("--bogus") ("--out" "--a100") ("--a100" "--h100") ("--help" "--bogus")
                            ("--a100") ("--out") ("--h100" "x" "positional") ("--a100" "a" "--a100" "b")))

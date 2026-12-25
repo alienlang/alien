@@ -60,9 +60,12 @@
 
 ;; A write to a full device or to a pipe without a reader fails with 1, also for the help text. The reader exits first.
 ;; alien-run captures the output of the program and writes it itself, so there the error is its own.
-(def- check-stdout ((cwd str) (cmd StrList) (err str)) -> bool !exec
+(def- check-stdout ((cwd str) (fifo str) (cmd StrList) (err str)) -> bool !exec
   (let ((full (append '("sh" "-c" "set -eu; exec \"$@\" >/dev/full" "sh") cmd))
-        (closed (append '("bash" "-c" "set -eu; exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash") cmd)))
+        (closed (append (list "sh" "-c"
+                              (cat "set -eu; f=$1; shift; rm -f -- \"$f\"; mkfifo -m 600 -- \"$f\"; "
+                                   "( : <\"$f\" ) & pid=$!; exec >\"$f\"; wait \"$pid\"; rm -f -- \"$f\"; exec \"$@\"")
+                              "sh" fifo) cmd)))
     (expect cwd full 1 "" err)
     (expect cwd closed 1 "" err)
     (expect cwd (append full '("--help")) 1 "" err)
@@ -218,8 +221,8 @@
             (cons "option --seed needs a value" '("--seed"))))
     (check-usage repo runner (list unknown (cons "option --steps is repeated" '("--steps=1" "--steps=1"))))
     (check-seeds repo elf runner)
-    (check-stdout "/" elf "verify_invariants.aln: error: cannot write to standard output\n")
-    (check-stdout repo runner "alien-run: error: Cannot write to stdout\n")
+    (check-stdout "/" (sh/path-join dir "epipe.fifo") elf "verify_invariants.aln: error: cannot write to standard output\n")
+    (check-stdout repo (sh/path-join dir "epipe.fifo") runner "alien-run: error: Cannot write to stdout\n")
     (require (fx= (at (invoke "/" (planted dir "same" text)) 0) 0) "an unchanged copy of the core must pass")
     (check-defects dir text (defects) 0)
     (require (fx= (at (invoke "/" (rechecked dir "strong" text)) 0) 0) "the pure checks must pass with an unchanged core")
