@@ -6,7 +6,7 @@
 
 (module browser.web_v14
   (export
-          v14-parse-text-overflow v14-parse-word-break Transform2D transform2d-tx transform2d-ty transform2d-sx-pct transform2d-sy-pct transform2d-tx-pct transform2d-ty-pct TrRect make-trrect v14-tr-x v14-tr-y v14-tr-w v14-tr-h v14-tr-rect v14-parse-trrect v14-tr-origin-valid? v14-identity-transform v14-resolve-var-bounded v14-eval-math-px v14-parse-transform v14-parse-transform-ctx v14-apply-transform-rect v14-sticky-clamp-y v14-utf8-prefix-end v14-truncate-ellipsis v14-word-break-split v14-progress-pct v14-meter-info v14-radio-group-update v14-toggle-key? v14-esc-hit? v14-skip-css-str v14-skip-css-atom v14-find-block-close v14-var-refs v14-font-size-of v14-font-lh-of v14-parse-font-sh)
+          v14-parse-text-overflow v14-mono-kw? v14-parse-word-break Transform2D transform2d-tx transform2d-ty transform2d-sx-pct transform2d-sy-pct transform2d-tx-pct transform2d-ty-pct TrRect make-trrect v14-tr-x v14-tr-y v14-tr-w v14-tr-h v14-tr-rect v14-parse-trrect v14-tr-origin-valid? v14-identity-transform v14-resolve-var-bounded v14-eval-math-px v14-parse-transform v14-parse-transform-ctx v14-apply-transform-rect v14-sticky-clamp-y v14-utf8-prefix-end v14-truncate-ellipsis v14-word-break-split v14-progress-pct v14-meter-info v14-radio-group-update v14-toggle-key? v14-esc-hit? v14-skip-css-str v14-skip-css-atom v14-find-block-close v14-var-refs v14-font-size-of v14-font-lh-of v14-parse-font-sh)
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
   (import browser.limits :as lim)
@@ -369,12 +369,12 @@
     (if (fx>= i n) n
       (let ((b (lim/lim-b-at s i)))
         (if (fx= b 41) (fx+ i 1)
-          (skip-c-url s (cond ((fx= b 92) (fx+ i 2)) ((or (fx= b 34) (fx= b 39)) (css/css-skip-str s (fx+ i 1) n b)) (t (fx+ i 1))) n)))))
+          (skip-c-url s (cond ((fx= b 92) (fx+ i 2)) ((w17/v17-quote? b) (css/css-skip-str s (fx+ i 1) n b)) (t (fx+ i 1))) n)))))
   ;; Skip a CSS `/*...*/` comment, quoted string, or optional `url(...)` at `i`, returning next index or `-1`.
   (def- v14-skip-css-atom ((s str) (i i64) (n i64) (b i64) (url? bool)) -> i64
     (cond ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 42))
            (let ((e (string-find s "*/" (fx+ i 2)))) (if (fx< e 0) n (fx+ e 2))))
-          ((or (fx= b 34) (fx= b 39)) (css/css-skip-str s (fx+ i 1) n b))
+          ((w17/v17-quote? b) (css/css-skip-str s (fx+ i 1) n b))
           ((and url? (fx<= (fx+ i 4) n) (_cu/ci-match? s i "url(" 0 4) (or (fx= i 0) (not (_cu/ident-byte? (lim/lim-b-at s (fx- i 1))))))
            (skip-c-url s (fx+ i 4) n))
           (t -1)))
@@ -385,14 +385,11 @@
         (if (and (fx< sk 0) (fx= b 125) (fx= depth 1)) i
           (v14-find-block-close s (if (fx>= sk 0) sk (fx+ i 1)) n
             (if (fx>= sk 0) depth (cond ((fx= b 123) (fx+ depth 1)) ((fx= b 125) (fx- depth 1)) (t depth))))))))
-  ;; True when `s[i..i+4)` is ASCII case-insensitive `"var("` not preceded by an ASCII identifier byte.
-  (def- var-at? ((s str) (i i64) (n i64)) -> bool
-    (and (fx<= (fx+ i 4) n) (_cu/ci-match? s i "var(" 0 4) (or (fx= i 0) (let ((pb (lim/lim-b-at s (fx- i 1)))) (and (not (_cu/ident-byte? pb)) (not (fx= pb 35)) (not (fx= pb 64)))))))
   ;; Scan top-level `var(--name[, fallback])` calls in plain `dv[i..n)` collecting up to 4 unique `--name` refs.
   (def- var-refs-go ((dv str) (i i64) (n i64) (acc (list str)) (cnt i64)) -> (list str)
     (let ((lp (bytes-find-byte dv i 40)))
       (cond ((fx< lp 0) acc)
-            ((or (fx< lp 3) (not (var-at? dv (fx- lp 3) n))) (var-refs-go dv (fx+ lp 1) n acc cnt))
+            ((or (fx< lp 3) (not (w17/v17-var-at? dv (fx- lp 3) n))) (var-refs-go dv (fx+ lp 1) n acc cnt))
             ((fx>= cnt 4) nil)
             (t (let* ((a0 (css/css-sep-trim-l dv (fx+ lp 1) n))
                       (ne (if (and (fx< (fx+ a0 2) n) (string-eq-at dv a0 "--"))
@@ -425,12 +422,11 @@
                (if (and (ka mp) (fx>= (kd mp) 0)) (_cu/clampi (lim/lim-fxd (kd mp) 10) 1 300)
                  (let ((px (w17/v17-eval-css-len-px v (_cu/imax 1 vw) (_cu/imax 1 vh) fs fs rfs nil 0 4096)))
                    (if (fx= px (w17/CSS-MATH-NONE)) -1 (_cu/clampi (lim/lim-fxd (fx* px 100) (_cu/imax fs 1)) 1 300))))))))
-  ;; True when any remaining font-family token contains a monospace keyword (`mono|courier|consolas|menlo`).
-  (def- fam-mono? ((ts (list str))) -> bool
-    (if (null ts) nil
-      (let ((lo (css/css-fast-lo (hd ts))))
-        (if (or (fx>= (string-find lo "mono" 0) 0) (fx>= (string-find lo "courier" 0) 0)
-                (fx<= 0 (string-find lo "consolas" 0)) (fx<= 0 (string-find lo "menlo" 0))) t (fam-mono? (tl ts))))))
+  ;; True when lowercase `lo` contains a monospace keyword (`mono|courier|consolas|menlo`).
+  (def- v14-mono-kw? ((lo str)) -> bool
+    (or (fx>= (string-find lo "mono" 0) 0) (fx>= (string-find lo "courier" 0) 0) (fx>= (string-find lo "consolas" 0) 0) (fx>= (string-find lo "menlo" 0) 0)))
+  ;; True when any remaining font-family token contains a monospace keyword.
+  (def- fam-mono? ((ts (list str))) -> bool (cond ((null ts) nil) ((v14-mono-kw? (css/css-fast-lo (hd ts))) t) (t (fam-mono? (tl ts)))))
   ;; Invalid `font:` shorthand sentinel `((0 . -1) . 0)`.
   (def- bad-fsh () -> (pair (pair i64 i64) i64) (cons (cons 0 -1) 0))
   ;; Walk `font:` shorthand tokens validating pre-size keywords/`oblique <angle>`, size (`length|keyword`), optional `/ <line-height>`, and mandatory `<font-family>` -> `((fs . lh) . flags)`.

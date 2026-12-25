@@ -635,6 +635,26 @@
        "./build/alien --check-only --caps none --lib-dir lib --file lib/browser/webauthn_v18_autofill.aln >/dev/null && "
        "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_ws_sse.aln >/dev/null"))
 
+;; Build the lazy-JS, raster and selector part of Gate 4 at -O2 and at -O1 with contracts.
+(def- js-sel-checks-cmd ((tmp str)) -> str
+  (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w9b.aln --bin " tmp "/tw9b && "
+       "out=$(" tmp "/tw9b) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
+       "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w9b.aln --bin " tmp "/tw9b_c && "
+       "out=$(" tmp "/tw9b_c) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
+       "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w10.aln --bin " tmp "/tjs10 && "
+       (run-bin-zero (cat tmp "/tjs10") "--call main") " && "
+       "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w10.aln --bin " tmp "/tjs10_c && "
+       (run-bin-zero (cat tmp "/tjs10_c") "--call main") " && "
+       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10b_js.aln --bin " tmp "/tw10b && out=$(" tmp "/tw10b) && printf '%s\\n' \"$out\" | grep -qxF 'W10B_JS_OK' || exit 1; done && "
+       "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin " tmp "/tw9c && "
+       (run-bin-zero (cat tmp "/tw9c") "--call main") " && "
+       "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin " tmp "/tw9c_c && "
+       (run-bin-zero (cat tmp "/tw9c_c") "--call main") " && "
+       "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin " tmp "/tw9d && "
+       (run-bin-zero (cat tmp "/tw9d") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
+       "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin " tmp "/tw9d_c && "
+       (run-bin-zero (cat tmp "/tw9d_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED'"))
+
 ;; Build the Wave 10 part of Gate 4: security/net, media, AML, HTML5 and shell-logic suites natively, canvas natively and in Wasm32.
 (def- w10-checks-cmd ((tmp str)) -> str
   (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c && "
@@ -655,14 +675,15 @@
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10j_color_sec.aln --bin "
        tmp "/tw10j && " (run-bin-zero (cat tmp "/tw10j") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/html5/test_browser_w10l_html5_diet.aln --bin "
        tmp "/tw10l && " (run-bin-zero (cat tmp "/tw10l") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10o_net_aml.aln --bin "
-       tmp "/tw10o && " (run-bin-zero (cat tmp "/tw10o") "--call main") " || exit 1; done && "
+       tmp "/tw10o && " (run-bin-zero (cat tmp "/tw10o") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/css/test_browser_w10k_web.aln --bin "
+       tmp "/tw10w && " (run-bin-zero (cat tmp "/tw10w") "--call main") " || exit 1; done && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --file tests/browser/test_browser_w10k_full.aln --bin "
        tmp "/tw10k && " (run-bin-zero (cat tmp "/tw10k") "--call main") " || exit 1; done"))
 
-;; Run the golden differential suites (AML; CSS layout, lists and counters; HTML5; CSS color, math, media, filters and URLs; HTML5/timer diet; OS DRAIN_SLOT; Wave 10O wire, layout, canvas and audio pins) as compact Wasm32 on a 60 KiB Node stack.
+;; Run the golden differential suites (AML; CSS layout, lists and counters; HTML5; CSS color, math, media, filters and URLs; HTML5/timer diet; CSS parser, cascade and pages; OS DRAIN_SLOT; Wave 10O wire, layout, canvas and audio pins) as compact Wasm32 on a 60 KiB Node stack.
 (def- w10-wasm-cmd ((tmp str)) -> str
-  (cat "for p in test_browser_w10a_aml test_browser_w10h_wpt_size test_browser_w10i_html5 test_browser_w10j_color_sec html5/test_browser_w10l_html5_diet test_browser_shell_logic test_browser_w10k_full test_browser_w10o_net_aml; do b=${p##*/}; ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --lib-dir examples/alien_browser --file tests/browser/$p.aln --out-obj " tmp "/$b.wasm"
-       " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/$b.wasm || exit 1; done"))
+  (cat "for t in w10a_aml w10h_wpt_size w10i_html5 w10j_color_sec html5/w10l_html5_diet css/w10k_web shell_logic w10k_full w10o_net_aml; do ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --lib-dir examples/alien_browser --file $(dirname tests/browser/$t)/test_browser_${t##*/}.aln --out-obj " tmp "/${t##*/}.wasm"
+       " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/${t##*/}.wasm || exit 1; done"))
 
 ;; Run all 23 V18 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
 (def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
@@ -688,26 +709,10 @@
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_security_v18.aln --bin " tmp "/tsec18_c && "
                     (run-bin-zero (cat tmp "/tsec18_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
                     (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED' && "
-                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w9b.aln --bin " tmp "/tw9b && "
-                    "out=$(" tmp "/tw9b) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w9b.aln --bin " tmp "/tw9b_c && "
-                    "out=$(" tmp "/tw9b_c) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_js_w10.aln --bin " tmp "/tjs10 && "
-                    (run-bin-zero (cat tmp "/tjs10") "--call main") " && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_js_w10.aln --bin " tmp "/tjs10_c && "
-                    (run-bin-zero (cat tmp "/tjs10_c") "--call main") " && "
-                    "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10b_js.aln --bin " tmp "/tw10b && out=$(" tmp "/tw10b) && printf '%s\\n' \"$out\" | grep -qxF 'W10B_JS_OK' || exit 1; done && "
+                    (js-sel-checks-cmd tmp) " && "
                     "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_render_math.aln --bin " tmp "/trm && "
                     (run-bin-zero (cat tmp "/trm") "--call main") " && "
-                    "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin " tmp "/tw9c && "
-                    (run-bin-zero (cat tmp "/tw9c") "--call main") " && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9c_raster.aln --bin " tmp "/tw9c_c && "
-                    (run-bin-zero (cat tmp "/tw9c_c") "--call main") " && "
                     (w10-checks-cmd tmp) " && "
-                    "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin " tmp "/tw9d && "
-                    (run-bin-zero (cat tmp "/tw9d") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin " tmp "/tw9d_c && "
-                    (run-bin-zero (cat tmp "/tw9d_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     (run-bin-zero (cat tmp "/treg") "--call main") " && "
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "

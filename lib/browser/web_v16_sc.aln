@@ -24,6 +24,7 @@
   (import html5_dom :as hd)
   (import html5_tags :as tg)
   (import browser.limits :as lim)
+  (import browser.web_v17 :as w17)
   (import browser.verify_sec :as vs)
   (import browser.css_core :as css)
 
@@ -85,7 +86,7 @@
         (cond
           ((and (fx= b 92) (fx< i1 end)) (scan-q-delim s (fx+ i 2) end d q mode))
           ((not (fx= q 0)) (scan-q-delim s i1 end d (if (fx= b q) 0 q) mode))
-          ((or (fx= b 34) (fx= b 39)) (scan-q-delim s i1 end d b mode))
+          ((w17/v17-quote? b) (scan-q-delim s i1 end d b mode))
           ((and (fx= mode 2) (fx= b 93)) i)
           ((and (fx= mode 1) (fx= b 44) (fx= d 0)) i)
           ((and (fx= mode 3) (fx= b 41) (fx= (fxand d 4095) 0)) -1)
@@ -181,7 +182,7 @@
   (def- parse-attr-rhs ((raw str)) -> (values i64 str)
     (let* ((s (css/css-trim raw)) (n (len s)))
       (if (fx= n 0) (values -1 "")
-        (let* ((b0 (lim/lim-b-at s 0)) (q? (or (fx= b0 34) (fx= b0 39))) (eqp (if q? (find-close-quote s 1 n b0) (tok-end-go s 0 n nil))))
+        (let* ((b0 (lim/lim-b-at s 0)) (q? (w17/v17-quote? b0)) (eqp (if q? (find-close-quote s 1 n b0) (tok-end-go s 0 n nil))))
           (if (fx< eqp 0) (values -1 "")
             (let* ((val (css/css-unesc-ident (sub s (if q? 1 0) eqp))) (fl (css/css-trim (sub s (if q? (fx+ eqp 1) eqp) n)))
                    (fn (len fl)) (fb (if (fx= fn 1) (fxor (lim/lim-b-at fl 0) 32) 0)))
@@ -272,7 +273,7 @@
   (def- lang-list-go ((cs (list str)) (s str) (i i64) (n i64) (val? bool)) -> bool
     (let* ((cm (find-top-comma s i n 0)) (it (trim-arm s i cm n)) (in (len it)) (b0 (if (fx> in 0) (lim/lim-b-at it 0) 0))
            (sub1 (cond ((fx= in 0) nil)
-                       ((or (fx= b0 34) (fx= b0 39)) (let ((q2 (find-close-quote it 1 in b0))) (if (and (fx= q2 (fx- in 1)) (fx> q2 1)) (sub it 1 q2) nil)))
+                       ((w17/v17-quote? b0) (let ((q2 (find-close-quote it 1 in b0))) (if (and (fx= q2 (fx- in 1)) (fx> q2 1)) (sub it 1 q2) nil)))
                        ((fx= (css/css-ident-end it 0 in) in) it)
                        (t nil))))
       (cond ((and val? (null sub1)) nil)
@@ -456,15 +457,6 @@
                      ((and (or lst? (fx= b0 111)) (fx= (fxshr p 30) 1)) (h5-count-same m (nd m nid 3) tk (fxor s1 1) 0 (fxand p 1073741823)))
                      (t p))))
       (fxor (if (pos-tot-ok? nm arg (fxshr p 30) (fxshr p2 30)) 1073741824 0) (fxand p2 1073741823))))
-  ;; Find index of ASCII case-insensitive `"of"` separator inside `:nth-[last-]child(An+B of S)` arg `s[i..n)`, or `-1`.
-  (def- nth-of-pos ((s str) (i i64) (n i64)) -> i64
-    (let ((i2 (fx+ i 2)))
-      (cond
-        ((fx>= i2 n) -1)
-        ((and (fx> i 0) (css/css-sep? (lim/lim-b-at s (fx- i 1))) (_cu/ci-match? s i "of" 0 2)
-              (let ((b (lim/lim-b-at s i2))) (not (or (_cu/ident-byte? b) (fx>= b 128) (fx= b 92)))))
-         i)
-        (t (nth-of-pos s (fx+ i 1) n)))))
   ;; Extract trimmed `<S>` selector list following `"of"` at `op` inside `arg`.
   (def- nth-of-sel ((arg str) (op i64)) -> str
     (let ((n (len arg))) (css/css-trim (sub arg (css/css-sep-trim-l arg (fx+ op 2) n) n))))
@@ -573,7 +565,7 @@
              (lp (_cu/find-char lo 0 pn 40)) (nm (if (fx< lp 0) lo (sub lo 0 lp)))
              (arg (if (and (fx>= lp 0) (fx> pn (fx+ lp 1)) (fx= (lim/lim-b-at lo (fx- pn 1)) 41)) (sub ps (fx+ lp 1) (fx- pn 1)) ""))
              (pid (pseudo-id nm (fx>= lp 0)))
-             (op (if (fx= pid 10) (nth-of-pos arg 0 (len arg)) -1)))
+             (op (if (fx= pid 10) (css/css-nth-of-pos arg 0 (len arg)) -1)))
         (cond
           ((or (fx= pid 7) (fx= pid 8))
            (bind (e0 r1 sc1) (h5-ctrl-dis (selctx-doc cx) m par (h5-ctrl-cls (selctx-doc cx) m nid) nil rem1 sc)
@@ -640,7 +632,7 @@
     (if (fx>= i n) n
       (let ((b (lim/lim-b-at s i)) (i1 (fx+ i 1)))
         (if (and (fx= d 0) (or (_cu/ws?-2 b) (fx> (comb-id b) 1) (and (fx= b 31) (fx= (sel-sep-kind s i1 n) 2)))) i
-          (let ((ni (cond ((fx= b 92) (css/css-escape-end s i n)) ((or (fx= b 34) (fx= b 39)) (let ((qe (find-close-quote s i1 n b))) (if (fx< qe 0) n (fx+ qe 1)))) (t i1)))
+          (let ((ni (cond ((fx= b 92) (css/css-escape-end s i n)) ((w17/v17-quote? b) (let ((qe (find-close-quote s i1 n b))) (if (fx< qe 0) n (fx+ qe 1)))) (t i1)))
                 (nd1 (cond ((or (fx= b 40) (fx= b 91)) (fx+ d 1)) ((or (fx= b 41) (fx= b 93)) (if (fx> d 0) (fx- d 1) 0)) (t d))))
             (scan-compound-end s ni n nd1))))))
   ;; Greedy O(D) right-to-left descendant combinator matcher walking ancestors of `nid` up to `anc`.
@@ -695,7 +687,7 @@
                  (if (fx< rp 0) -1
                    (let* ((in (sub s pe1 rp)) (has? (fx= id 14)) (d-ok (fx< (fxand dep 15) 8))
                           (ok (cond ((fx= id 10)
-                                     (let ((op (nth-of-pos in 0 (len in))))
+                                     (let ((op (css/css-nth-of-pos in 0 (len in))))
                                        (and (nth-eval (if (fx< op 0) in (sub in 0 op)) 0)
                                             (or (fx< op 0) (let ((ofs (nth-of-sel in op))) (and d-ok (sel-list-valid-go ofs 0 (len ofs) (fx+ dep 1) nil)))))))
                                     ((or (fx= id 11) (fx= id 20)) (nth-eval in 0))
@@ -868,9 +860,8 @@
                   (let* ((k (if (or (not (null (kd cs0))) (fx>= (bytes-find-byte sel 0 92) 0)) "*" (css/css-rule-bucket-key (css/css-fast-lo sel))))
                          (b0 (lim/lim-b-at k 0))
                          (c0 (if (and (not dead?) (null (kd cs0)) (not (null (kd (ka cs0))))) (fxand (pt-tg (ka cs0)) 7) 0))
-                         (rtag (fxor (fxshl rid 2) (cond ((fx= c0 1) 3) ((fx= c0 2) 1) (t 0))))
                          (fl1 (fxor (if dead? fl (fxshr sf 21)) (fxor (if (and (not dead?) (h5-sel-needs-tix? sel)) 1 0) (cond ((fx= b0 35) 2) ((fx= b0 46) 4) (t 0)))))
-                         (ent (make-cpxrule r cs1 am (fxor st2 (fxshl rtag 21)) rts)))
+                         (ent (make-cpxrule r cs1 am (fxor st2 (fxshl (fxor (fxshl rid 2) (cond ((fx= c0 1) 3) ((fx= c0 2) 1) (t 0))) 21)) rts)))
                     (cpx-prep-run (kd rs) hdoc mw (put idx k (cons ent (idx-g idx k))) sc1 (if dead? want want1) fl1 (fx+ rid 1)))))))))))
   ;; Prepend bucket `k` from `idx` onto candidate list `acc`.
   (def- add-bkt ((idx (map str (list CpxRule))) (k str) (acc (list CpxRule))) -> (list CpxRule)
@@ -971,10 +962,9 @@
       (let* ((hdoc (selctx-doc cx)) (m (selctx-m cx)) (w0 (lim/lim-iv-r ord k)) (nid (fxshr w0 20)) (e-tid (fxand w0 1048575)) (e-anc (lim/lim-iv-r ord (fx+ k 2))) (par (nd m nid 2))
              (has-kids (fx> (nd m nid 9) 0)) (has-anc (and has-kids (not (fx= (fxand fl 56) 0)))) (f2 (if has-anc fl (fxand fl 6)))
              (stk0 (cpx-pop-anc astk par)) (acls (if (null stk0) (map) (cpxframe-acls (ka stk0))))
-             (dep (if (null stk0) 0 (fx+ (fxand (cpxframe-meta (ka stk0)) 1048575) 1))) (tg-lo (h5/html-tag-name hdoc nid))
+             (tg-lo (h5/html-tag-name hdoc nid))
              (idv (if (fx= (fxand f2 18) 0) "" (h5-attr-s hdoc nid "id")))
              (cls (if (fx= (fxand f2 12) 0) "" (h5-attr-s hdoc nid "class")))
-             (acls1 (if has-anc (cpx-push-anc fl want tg-lo idv cls acls) acls))
              (c1 (add-bkt idx (cat "t:" tg-lo) (idx-g idx "*")))
              (c2 (if (or (fx= (fxand fl 2) 0) (fx= (len idv) 0)) c1 (add-bkt idx (cat "#" (css/css-fast-lo idv)) c1)))
              (cands (if (or (fx= (fxand fl 4) 0) (fx= (len cls) 0)) c2 (cpx-cls-cands idx cls 0 (len cls) (map) c2))))
@@ -983,7 +973,7 @@
                  (cm1 (if (and (null ms) (fx< wk mw)) cm (put cm nid (cons ms wk)))))
             (if (fx<= rem1 0) cm1
               (cpx-walk idx want fl cx ord (fx+ k 3) olen mw rem1 (fxshr wh 20) sc1
-                (if has-kids (cons (make-cpxframe (fxor (fxshl nid 20) dep) acls1 (map)) stk1) stk1) cm1)))))))
+                (if has-kids (cons (make-cpxframe (fxor (fxshl nid 20) (if (null stk0) 0 (fx+ (fxand (cpxframe-meta (ka stk0)) 1048575) 1))) (if has-anc (cpx-push-anc fl want tg-lo idv cls acls) acls) (map)) stk1) stk1) cm1)))))))
   ;; Pre-match complex CSS rules once across hdoc with O(1) HTML5 ancestor bloom, charged ancestor-token prefilter,
   ;; and stack-scoped inductive ancestor memoization under a two-tier per-document budget with 256-step fallback.
   (def css-prematch-html-rules ((cpx (list css/CssRule)) (hdoc h5/HtmlDoc) (lims lim/BrowserLimits)) -> (map i64 (pair (list css/CssRule) i64))
