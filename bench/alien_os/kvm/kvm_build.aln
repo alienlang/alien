@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Builds the K1 /dev/kvm benchmark behind a fail-closed MIR gate: the Typed Alien-S kernel image (aos.elf), its
-;;; routine map, export wrapper and offsets sidecar, both MIR dumps, and the C VMM (kvm_os_bench).
-;;; Usage from the repository root: kvm_build.aln ABS_SCRATCH_WORKDIR | kvm_build.aln --check-mir WORKDIR [VERIFIER]
+;;; routine map, export wrapper and offsets sidecar, both MIR dumps, and the VMM (kvm_os_bench): Typed Alien-S host
+;;; modules plus kvm_os_bench.c, which holds the guest stubs, the C rival and the small C boundary.
+;;; Usage from the repository root: kvm_build.aln ABS_SCRATCH_WORKDIR | kvm_build.aln --vmm-only ABS_SCRATCH_WORKDIR
+;;;                                 | kvm_build.aln --check-mir WORKDIR [VERIFIER]
 
 (import sh :as sh)
 (import str :as s)
@@ -9,7 +11,10 @@
 ;; Every file the build writes into the scratch directory, so failed or reused builds leave no stale outputs.
 (def- k1-outputs () -> (list str)
   (list "kvm_emit.aln" "kvm_emit" "aos-x64.mir" "aos-a64.mir" "aos.elf" "aos.elf.map" "aos.S" "offsets.txt"
-        "reencoded.elf" "kvm_os_bench"))
+        "reencoded.elf" "kvm_vmm.aln" "kvm_vmm.o" "kvm_vmm.mir" "kvm_vmm.h" "kvm_os_bench"))
+
+;; Typed Alien-S modules of the VMM, in concatenation order.
+(def- vmm-modules () -> (list str) (list "kvm_policy" "kvm_vmm_sys" "kvm_vmm_load" "kvm_vmm_guest" "kvm_vmm_bench"))
 
 ;; Exact sorted inventory of the 28 K1 routines: 19 Layer-0 leaves and the 9 Ring-0 syscall handlers.
 (def- expected-routines () -> (list str)
@@ -198,11 +203,35 @@
            (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "\"ok\"")) t
              (progn (print-err (cat "FAIL: K1 gated emitter: " (at r 1) (at r 2))) nil))))))
 
-;; Build the VMM with exactly the benchmark driver's flags (gcc -O3 -no-pie -fno-stack-protector).
-(def- build-vmm ((work str) (gcc str)) -> bool (!fs-ro !exec !io)
-  (run-ok (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector"
-                "bench/alien_os/kvm/kvm_os_bench.c" "-o" (cat work "/kvm_os_bench"))
-          300))
+;; Concatenate the VMM's modules, each followed by a newline.
+(def- vmm-source ((names (list str)) (acc (list str))) -> str !fs-ro
+  (if (null names) (bytes-concat (reverse acc))
+    (vmm-source (cdr names) (cons (cat (read-file (cat "bench/alien_os/kvm/" (car names) ".aln")) "\n") acc))))
+
+;; Build the VMM: compile and independently verify its Typed Alien-S object, then link it behind the guest stubs and the
+;; C rival of kvm_os_bench.c with exactly the benchmark's C flags.
+(def- build-vmm ((work str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((src (cat work "/kvm_vmm.aln")) (obj (cat work "/kvm_vmm.o")) (mir (cat work "/kvm_vmm.mir")))
+    (write-file src (vmm-source (vmm-modules) nil))
+    (and (run-ok (list "./build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut"
+                       "-O2" "--verify-ir" "--file" src "--out-obj" obj "--emit-mir" mir
+                       "--emit-header" (cat work "/kvm_vmm.h"))
+                 300)
+         (run-ok (list "./build/alien-ir-verify" "--strict-unpriv" "--allow-syscall" "--allow-static-mut" "--target"
+                       "x86-64-linux" "--air-file" mir "--obj-file" obj)
+                 300)
+         (run-ok (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector" "-I" work
+                       "bench/alien_os/kvm/kvm_os_bench.c" obj "-o" (cat work "/kvm_os_bench"))
+                 300))))
+
+;; Build only the VMM (for run_kvm_bench.aln, which stages the kernel image itself), leaving no partial executable.
+(def- build-vmm-only ((work str)) -> i64 (!fs-ro !fs !exec !io)
+  (let ((gcc (sh/which "gcc")) (names (list "kvm_vmm.aln" "kvm_vmm.o" "kvm_vmm.mir" "kvm_vmm.h" "kvm_os_bench")))
+    (cond
+      ((not (rm-stale work names t)) 1)
+      ((not (and gcc (sh/exec-p "./build/alien"))) (print-err "[SKIP] K1 VMM build: gcc or build/alien not found") 2)
+      ((build-vmm work gcc) 0)
+      (t (rm-stale work names t) 1))))
 
 ;; Build cleanly after removing stale outputs; unlink every partial artifact if any step fails.
 (def- build-clean ((work str)) -> i64 (!fs-ro !fs !exec !io)
@@ -211,8 +240,8 @@
         (verifier (sh/realpath-existing "./build/alien-ir-verify")))
     (cond
       ((not (rm-stale work (k1-outputs) t)) 1)
-      ((not (and gcc compiler (sh/exec-p compiler) (sh/sys-which "timeout")))
-       (print-err "[SKIP] K1 KVM build: gcc, timeout or build/alien-compiler not found") 2)
+      ((not (and gcc compiler (sh/exec-p compiler) (sh/exec-p "./build/alien") (sh/sys-which "timeout")))
+       (print-err "[SKIP] K1 KVM build: gcc, timeout, build/alien or build/alien-compiler not found") 2)
       ((not (and verifier (sh/exec-p verifier)))
        (print-err "FAIL: MIR gate: K1 KVM build requires executable ./build/alien-ir-verify") 1)
       ((and (emit-image work compiler) (mir-gate work verifier) (build-vmm work gcc))
@@ -223,14 +252,20 @@
 (def- abs-work ((path str)) -> str !fs-ro
   (if (s/starts-with path "/") path (cat (sys-getcwd) "/" path)))
 
-;; Dispatch either gate-only `--check-mir WORKDIR [VERIFIER]` or a full gated scratch build.
+;; An existing absolute directory other than the root.
+(def- work-dir-p ((path str)) -> bool !fs-ro
+  (and (s/starts-with path "/") (not (equal path "/")) (sh/dir-p path)))
+
+;; Dispatch the gate-only `--check-mir WORKDIR [VERIFIER]`, a `--vmm-only` build or a full gated scratch build.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
   (let* ((args (cdr (sys-argv))) (n (length args)))
     (cond
       ((and (or (fx= n 2) (fx= n 3)) (equal (car args) "--check-mir"))
        (let ((v (if (fx= n 3) (nth 2 args) (or (sh/realpath-existing "./build/alien-ir-verify") ""))))
          (if (mir-gate (abs-work (cadr args)) v) 0 1)))
-      ((not (and (fx= n 1) (s/starts-with (car args) "/") (not (equal (car args) "/")) (sh/dir-p (car args))))
-       (print-err "usage from repo root: kvm_build.aln ABS_SCRATCH_WORKDIR | kvm_build.aln --check-mir WORKDIR [VERIFIER]")
+      ((and (fx= n 2) (equal (car args) "--vmm-only") (work-dir-p (cadr args))) (build-vmm-only (cadr args)))
+      ((not (and (fx= n 1) (work-dir-p (car args))))
+       (print-err (cat "usage from repo root: kvm_build.aln [--vmm-only] ABS_SCRATCH_WORKDIR | "
+                       "kvm_build.aln --check-mir WORKDIR [VERIFIER]"))
        2)
       (t (build-clean (car args))))))

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; AlienOS /dev/kvm syscall & microkernel benchmark driver (Linux x86-64; run from the repository root).
 ;;; Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]
-;;; Builds the Typed Alien-S kernel image and the C VMM in WORK, runs every arm interleaved on CPU, verifies
+;;; Builds the Typed Alien-S kernel image and the VMM in WORK, runs every arm interleaved on CPU, verifies
 ;;; that all Layer-0 arms agree on each checksum, prints the tables and optionally writes OUT_JSON.
 ;;; BASELINE_WORK (a previous WORK) adds its Alien-S image as the interleaved "before" arms; the literal
 ;;; "plain" instead builds the same handlers without call-leaf inlining in WORK/plain.
@@ -264,7 +264,7 @@
 (def- result-json ((p samples/Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
   (progn
     (samples/jobj (list "schema" "alien-os-kvm-bench/1"
-                "harness" "bench/alien_os/run_kvm_bench.aln + bench/alien_os/kvm/kvm_os_bench.c"
+                "harness" "bench/alien_os/run_kvm_bench.aln + bench/alien_os/kvm/{kvm_build.aln, kvm_vmm_*.aln, kvm_os_bench.c}"
                 "rounds" rounds
                 "iters" iters
                 "units" "TSC cycles and ns per iteration; ns = cycles * 1e6 / meta.tsc_khz"
@@ -292,16 +292,14 @@
     ((s/starts-with (str (car keys)) pfx) (count-prefix (cdr keys) pfx (+ n 1)))
     (t (count-prefix (cdr keys) pfx n))))
 
-;; Builds the C host first, then the gated Alien images; runs the requested interleaved processes.
+;; Builds the VMM first, then the gated Alien images; runs the requested interleaved processes.
 (def- benchmark ((work str) (rounds i64) (iters i64) (cpu i64) (out (? str)) (baseline (? str))) -> i64
   (!fs-ro !fs !exec !io !try)
-  (let* ((gcc (or (sh/which "gcc") "gcc"))
-         (vmm (cat work "/kvm_os_bench"))
+  (let* ((vmm (cat work "/kvm_os_bench"))
          (aos (cat work "/aos.elf"))
          (plain (equal baseline "plain"))
          (baseline (if plain (cat work "/plain") baseline))
-         (_ (run 300 (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector"
-                           "bench/alien_os/kvm/kvm_os_bench.c" "-o" vmm)))
+         (_ (run 900 (list "./build/alien-run" "--lib-dir" "lib" "bench/alien_os/kvm/kvm_build.aln" "--vmm-only" work)))
          (_ (build-images work plain))
          (extra (if baseline (list (cat baseline "/aos.elf") (cat baseline "/offsets.txt")) nil))
          (no-kvm (if (equal (sh/getenv-or "ALIEN_KVM_BENCH_NO_KVM" "") "1") (list "--no-kvm") nil))
@@ -353,6 +351,7 @@
       ((null (sh/which "gcc")) (print "[SKIP] AlienOS KVM benchmark: gcc not found") 0)
       ((null (sh/sys-which "mktemp")) (print "[SKIP] AlienOS KVM benchmark: mktemp not found") 0)
       ((not (sh/exec-p "./build/alien-compiler")) (print "[SKIP] AlienOS KVM benchmark: build/alien-compiler not found") 0)
+      ((not (sh/exec-p "./build/alien")) (print "[SKIP] AlienOS KVM benchmark: build/alien not found") 0)
       (t (benchmark work rounds iters cpu out baseline)))))
 
 ;; Checks arguments, clears stale outputs upfront, and runs the build gate in the caller's scratch directory.

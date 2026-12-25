@@ -2,17 +2,22 @@
 ;;; tests/os/run_os_kvm_test.aln -- End-to-end hardening and functional test suite for the AlienOS K1 /dev/kvm benchmark.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_kvm_test.aln [--require-kvm] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches check-policy-unit compile-probe field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
+(import os_kvm_test_helpers :only (apply-elf-patches compile-probe field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
 (import os_test_util :only (tcase))
 (import os_test_io :only (read-all))
 
-;; File offset of the record of the section named `want` (via bounded section headers), or -1.
-(def- find-section ((buf str) (want str)) -> i64
+;; File offset of the header of the section named `want` (via bounded section headers), or -1.
+(def- find-section-header ((buf str) (want str)) -> i64
   (let* ((shoff (u32-le buf 40)) (shnum (u16-le buf 60)) (shstr (u16-le buf 62)))
     (if (or (fx= shnum 0) (fx>= shstr shnum) (fx> (fx+ shoff (fx* shnum 64)) (len buf))) -1
       (find-section-loop buf shoff 0 shnum (u32-le buf (fx+ (fx+ shoff (fx* shstr 64)) 24)) want))))
+
+;; File offset of the record of the section named `want`, or -1.
+(def- find-section ((buf str) (want str)) -> i64
+  (let ((sh (find-section-header buf want)))
+    (if (fx< sh 0) -1 (u32-le buf (fx+ sh 24)))))
 
 ;; Tail-recursive scan of section headers comparing NUL-terminated names in .shstrtab.
 (def- find-section-loop ((buf str) (shoff i64) (i i64) (n i64) (stroff i64) (want str)) -> i64
@@ -21,7 +26,7 @@
            (name-at (fx+ stroff (u32-le buf sh))))
       (if (and (fx<= (fx+ name-at (fx+ (len want) 1)) (len buf)) (equal (sub buf name-at (fx+ name-at (len want))) want)
                (fx= (byte buf (fx+ name-at (len want))) 0))
-        (u32-le buf (fx+ sh 24))
+        sh
         (find-section-loop buf shoff (fx+ i 1) n stroff want)))))
 
 ;; File offset of the section-name string table (0 when the section headers are absent or out of range).
@@ -243,7 +248,13 @@
       (cons (list (cons (fx+ (at ph 5) 4) (bytes-u32 7))) "executable PT_GNU_STACK")
       (cons (list (cons (fx+ p0 32) (bytes-u64 64))) "program headers are not file-backed"))))
 
-;; 15 malformed layout-metadata, parity, ELF-header and truncation cases over the real VMM ELF.
+;; Overwrite section header 1 with a second .k1_layout header, whose sh_offset is `off` when that is not negative.
+(def- dup-layout ((raw str) (off i64)) -> str
+  (let* ((sh (find-section-header raw ".k1_layout"))
+         (dup (patch-bytes raw (fx+ (u32-le raw 40) 64) (sub raw sh (fx+ sh 64)))))
+    (if (fx< off 0) dup (patch-bytes dup (fx+ (u32-le raw 40) 88) (bytes-u64 off)))))
+
+;; 19 malformed layout-metadata, parity, ELF-header and truncation cases over the real VMM ELF.
 (def- elf-file-cases ((raw str) (lay i64) (text-off i64) (names-off i64)) -> (list pair)
   (list
     (cons (patch-bytes raw lay "X") "invalid guest layout metadata header")
@@ -256,6 +267,8 @@
           "read-only or executable bytes differ from the running VMM image")
     (cons (patch-bytes raw 60 (sub (bytes-u32 0) 0 2)) "missing or invalid ELF64 section headers for .k1_layout")
     (cons (patch-bytes raw (fx+ names-off 9) "X") "missing .k1_layout metadata section")
+    (cons (dup-layout raw -1) "duplicate .k1_layout metadata section")
+    (cons (dup-layout raw 0) "duplicate .k1_layout metadata section")
     (cons (patch-bytes raw 0 (bytes-byte 0)) "invalid ELF64 header")
     (cons (patch-bytes raw 4 (bytes-byte 1)) "invalid ELF64 header")
     (cons (patch-bytes raw 5 (bytes-byte 2)) "invalid ELF64 header")
@@ -368,6 +381,25 @@
       (if (and (fx= (at r 0) 1) (s/contains (at r 2) (nth 2 c))) (run-bad-aos work ctx (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " (want \"" (nth 2 c) "\"): rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
+;; Offsets sidecar with an extra leading symbol of n bytes, one byte before the first real one.
+(def- long-symbol-offsets ((off str) (n i64)) -> str
+  (let ((first (or (s/parse-uint (cadr (s/split-ws (car (s/split-lines off))))) 0)))
+    (cat (s/repeat "a" n) " " (str (fx- first 1)) "\n" off)))
+
+;; Exit status of a witness run without /dev/kvm on an offsets sidecar with an extra symbol of n bytes.
+(def- long-symbol-rc ((ctx (vec str)) (path str) (n i64)) -> i64 (!fs-ro !fs !exec)
+  (progn
+    (write-file path (long-symbol-offsets (read-file (at ctx 2)) n))
+    (at (sh/exec-timeout 20 nil (list (at ctx 0) "--kvm-dev" "/nonexistent/w18-no-kvm" "--mode" "witness" (at ctx 1) path
+                                      (at ctx 3)) nil) 0)))
+
+;; Symbols of 126 and 127 bytes reach the missing --kvm-dev (rc=77); 128 bytes are malformed (rc=1).
+(def- check-symbol-lengths ((work str) (ctx (vec str))) -> sym (!fs-ro !fs !exec !io)
+  (let* ((path (cat work "/long-symbol.off"))
+         (got (list (long-symbol-rc ctx path 126) (long-symbol-rc ctx path 127) (long-symbol-rc ctx path 128))))
+    (report (equal got (list 77 77 1)) "kvm_os_bench offsets symbol length limit (126 and 127 accepted, 128 rejected)"
+            (cat "rc=" (str got)))))
+
 ;; Malformed, duplicated, option-like or out-of-range CLI argument vectors (each must exit 2 with Usage:).
 (def- bad-cli-cases ((a str) (o str) (cpu str)) -> (list (list str))
   (list
@@ -446,6 +478,78 @@
     (report ok "kvm_os_bench bench mode without /dev/kvm skips guest arms only (runner contract)"
             (if ok "SKIP + direct/Linux samples, rc=0" (cat "rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
+;; Run argv, which must end by --timeout: status 124 (in time, or the harness would kill it with an empty stderr) and
+;; exactly one message. Its stdout must contain `want` and not `reject`. Returns "" or the mismatch.
+(def- timeout-why ((name str) (argv (list str)) (want str) (reject str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 nil argv nil)) (out (at r 1)))
+    (if (and (fx= (at r 0) 124) (equal (at r 2) "kvm_os_bench: guest run timed out\n") (s/contains out want)
+             (not (s/contains out reject)))
+      ""
+      (cat name ": rc=" (str (at r 0)) " out=" (s/trim out) " err=" (s/trim (at r 2))))))
+
+;; --timeout must end a run that never finishes, also when SIGALRM is inherited blocked. `opts` selects the arms.
+(def- check-timeout ((ctx (vec str)) (name str) (opts (list str)) (want str)) -> (list sym) (!fs-ro !exec !io)
+  (let* ((argv (vmm-argv ctx (append (list "--timeout" "1") opts) (list "99" "50000000" (at ctx 3))))
+         (label (cat name " --timeout 1 (exit 124, one message)"))
+         (free (timeout-why "run" argv want " no such line "))
+         (blocked (timeout-why "blocked run" (append (list "env" "--block-signal=ALRM") argv) want " no such line ")))
+    (list (report (fx= (len free) 0) label free)
+          (report (fx= (len blocked) 0) (cat label " with SIGALRM inherited blocked") blocked))))
+
+;; Live --timeout: in the first second, and among the null workload's guest arms (50M round trips each, after the fuzz and
+;; before the first checksum line).
+(def- check-live-timeout ((ctx (vec str))) -> (list sym) (!fs-ro !exec !io)
+  (let ((why (timeout-why "parity" (vmm-argv ctx (list "--timeout" "4" "--mode" "parity") (list "50000000" (at ctx 3)))
+                          "META fuzz_hash" "META checksum_null")))
+    (append (check-timeout ctx "live KVM bench" nil "META kvm 1")
+            (list (report (fx= (len why) 0) "live KVM --timeout 4 during the guest workloads (exit 124, one message)" why)))))
+
+;; Whether strace can inject faults here (it may be missing, or ptrace forbidden).
+(def- strace-p () -> bool (!fs-ro !exec)
+  (let ((argv (list "strace" "-qq" "-o" "/dev/null" "-e" "inject=getpid:error=EPERM" "true")))
+    (and (sh/which "strace") (fx= (at (sh/exec-timeout 10 nil argv nil) 0) 0))))
+
+;; Run `--timeout 60` cases (faults argv rc message want reject) under strace. Each fault hits an exact system call, and
+;; an injected SIGALRM is the expiry, so host load cannot change a result. The run must exit rc with exactly one message
+;; and its stdout must contain `want` and not `reject`. Returns "" or the first mismatch.
+(def- run-faults ((cases (list (list any)))) -> str (!fs-ro !exec)
+  (if (null cases) ""
+    (let* ((c (car cases)) (faults (nth 0 c))
+           (strace (list "strace" "-qq" "-o" "/dev/null" "-e" "trace=getpid,setitimer,munmap"))
+           (r (sh/exec-timeout 60 nil (append strace (append faults (nth 1 c))) nil))
+           (out (at r 1)))
+      (if (and (fx= (at r 0) (nth 2 c)) (equal (at r 2) (cat "kvm_os_bench: " (nth 3 c) "\n"))
+               (s/contains out (nth 4 c)) (not (s/contains out (nth 5 c))))
+        (run-faults (cdr cases))
+        (cat (str faults) ": rc=" (str (at r 0)) " out=" (s/trim out) " err=" (s/trim (at r 2)))))))
+
+;; Report run-faults over cases, or skip without a usable strace.
+(def- check-faults ((name str) (cases (list (list any)))) -> sym (!fs-ro !exec !io)
+  (if (not (strace-p)) (skip name "strace not usable")
+    (let ((why (run-faults cases)))
+      (report (fx= (len why) 0) name (if (fx= (len why) 0) (cat (str (length cases)) " injected faults") why)))))
+
+;; An alarm during the first Linux operation (a getpid) publishes no Linux sample. When the disarm before the end (the
+;; second setitimer) fails, the bench run exits 1.
+(def- check-bench-faults ((ctx (vec str))) -> sym (!fs-ro !exec !io)
+  (let ((argv (vmm-argv ctx (list "--timeout" "60" "--no-kvm") (list "1" "1000" (at ctx 3)))))
+    (check-faults "kvm_os_bench --timeout: no sample after expiry, no success after a failed disarm"
+      (list (list (list "-e" "inject=getpid:signal=ALRM:when=1") argv 124 "guest run timed out"
+                  "SAMPLE layer0 cap_mint_check_revoke " "SAMPLE linux ")
+            (list (list "-e" "inject=setitimer:error=EPERM:when=2") argv 1 "setitimer: Operation not permitted"
+                  "SAMPLE linux mprotect_4KiB " "no such line")))))
+
+;; A probe whose disarm fails never prints ok. It exits 1, also when alarms arrive during cleanup (munmap), or 124 when
+;; the timeout expires by then.
+(def- check-probe-faults ((ctx (vec str))) -> sym (!fs-ro !exec !io)
+  (let ((argv (mode-argv ctx (list "--timeout" "60" "--mode" "probe"))) (eperm "setitimer: Operation not permitted"))
+    (check-faults "live KVM --timeout probe with a failed disarm (exit 1 or 124, never ok)"
+      (list (list (list "-e" "inject=setitimer:error=EPERM:when=2") argv 1 eperm "" "ok")
+            (list (list "-e" "inject=setitimer:error=EPERM:when=2+" "-e" "inject=munmap:signal=ALRM:when=3+")
+                  argv 1 eperm "" "ok")
+            (list (list "-e" "inject=setitimer:error=EPERM:signal=ALRM:when=2+")
+                  argv 124 "guest run timed out" "" "ok")))))
+
 ;; Live KVM_EXIT_IO policy: four disallowed guest I/O exits abort the VM; the one modeled write resumes it.
 (def- check-live-io-policy ((ctx (vec str))) -> sym (!fs-ro !exec !io)
   (let* ((cases (list (cons "0" "access to an unmodeled I/O port") (cons "1" "disallowed I/O access width or count")
@@ -493,7 +597,7 @@
               "live KVM probe (boot through the CPUID gate, SREGS/MSR/IDT attestation)"
               (if (fx= (at rp 0) 0) "ok" (s/trim (at rp 2))))
       (report (and (fx= (at rt 0) 0) (equal (s/trim (at rt 1)) "ok"))
-              "live KVM --timeout 60 probe (KVM_SET_SIGNAL_MASK watchdog starts and stops cleanly)"
+              "live KVM --timeout 60 probe (the alarm is armed and never fires)"
               (if (fx= (at rt 0) 0) "ok" (s/trim (at rt 2))))
       (report base-ok "live KVM Ring-3 AC/DF flag-leak (3/3 traps) + 32-vector IDT + SMEP/SMAP witness"
               (if base-ok wline (cat "rc=" (str (at rw 0)) " out=" wline " err=" (s/trim (at rw 2)))))
@@ -532,12 +636,55 @@
       (report b-ok "live KVM bench round (all KVM arms sampled, final SREGS/MSR attestation)"
               (if b-ok "1 round x 1000 iterations, rc=0" (cat "rc=" (str (at rb 0)) " " (s/trim (at rb 2))))))))
 
+;; C ABI between kvm_policy_probe.aln and the production leaves in kvm_vmm.o, through kvm_policy.h. The layout digest and
+;; matcher that the probe also names belong to K3 and are never called here.
+(def- policy-abi () -> str
+  (cat "#ifdef NDEBUG\n#error policy probe must not be built with NDEBUG\n#endif\n#include \"kvm/kvm_policy.h\"\n"
+       "#define BIND(sym,fn) extern __typeof__(fn) probe_##sym __attribute__((alias(#fn)));\n"
+       "BIND(path,k1_path_arg_valid) BIND(null_path,k1_path_arg_valid) BIND(parse,k1_parse_u64_range)\n"
+       "BIND(null_parse,k1_parse_u64_range) BIND(reason,k1_io_reason) BIND(floor,k1_page_floor) BIND(ceil,k1_page_ceil)\n"
+       "int probe_class(unsigned p,unsigned d,unsigned s,unsigned n){return k1_io_classify(p,d,s,n);}\n"
+       "int probe_allowed(unsigned p,unsigned d,unsigned s,unsigned n){return k1_io_allowed(p,d,s,n);}\n"
+       "size_t probe_size(void){return sizeof(struct kvm_run);}\n"
+       "int probe_payload(struct kvm_run *r,size_t len,uint64_t off,unsigned s,unsigned n){\n"
+       "  if(r){r->io.data_offset=off; r->io.size=s; r->io.count=n;}\n  return k1_io_payload_valid(r,len);\n}\n"
+       "uint64_t probe_hash(const char *s,uint64_t n){(void)s,(void)n; __builtin_trap();}\n"
+       "int probe_matches(const void *l,const void *e){(void)l,(void)e; __builtin_trap();}\n"))
+
+;; Run the strict policy probe against the VMM object that kvm_build.aln linked, and require the NDEBUG rejection.
+(def- check-policy ((work str) (gcc str)) -> sym (!fs-ro !exec !io)
+  (let ((name "K1 host policy and NDEBUG guard") (obj (cat work "/policy.o")) (bin (cat work "/policy-test"))
+        (flags (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os" "-x" "c" "-")))
+    (if (not (compile-probe "kvm_policy_probe" obj)) (report nil name "probe compilation failed")
+      (let ((nd (sh/exec-timeout 60 nil (append flags (list "-DNDEBUG" "-fsyntax-only")) (policy-abi)))
+            (b (sh/exec-timeout 60 nil
+                 (append flags (list "-x" "none" obj (cat work "/kvm_vmm.o") "-lm" "-ldl" "-lpthread" "-o" bin))
+                 (policy-abi))))
+        (cond
+          ((not (and (fx= (at nd 0) 1) (s/contains (at nd 2) "policy probe must not be built with NDEBUG")))
+           (report nil name (cat "missing NDEBUG rejection: " (at nd 2))))
+          ((not (fx= (at b 0) 0)) (report nil name (cat "link failed: " (at b 2))))
+          (t
+           (let ((r (sh/exec-timeout 20 nil (list bin "K1") nil)))
+             (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "K1-POLICY-UNIT PASS ports=65536")) name
+                     (cat "rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))))))
+
+;; kvm_policy.h must declare the policy leaves exactly like the generated kvm_vmm.h, in GCC and Clang.
+(def- check-policy-header ((work str) (cc str)) -> sym (!fs-ro !exec !io)
+  (let ((name (cat "kvm_policy.h agrees with the generated kvm_vmm.h (" cc ")")))
+    (if (null (sh/which cc)) (skip name (cat cc " not found"))
+      (let ((r (sh/exec-timeout 60 nil
+                 (list cc "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" (cat work "/kvm_vmm.h")
+                       "-include" "bench/alien_os/kvm/kvm_policy.h" "-x" "c" "/dev/null") nil)))
+        (report (fx= (at r 0) 0) name (s/trim (at r 2)))))))
+
 ;; Run the host-only checks that need gcc, returning their statuses.
 (def- gcc-checks ((work str)) -> (list sym) (!fs-ro !exec !io)
   (let ((gcc (sh/which "gcc")))
     (if (null gcc)
       (list (skip "K1 host policy unit tests and aos.S link test" "gcc not found"))
-      (cons (check-policy-unit work "K1") (check-aos-link work gcc)))))
+      (append (list (check-policy work gcc) (check-policy-header work "gcc") (check-policy-header work "clang"))
+              (check-aos-link work gcc)))))
 
 ;; Run the post-opt soundness guard selftest inside the already-built kvm_emit binary.
 (def- check-post-opt-guards ((work str)) -> sym (!fs-ro !exec !io)
@@ -562,11 +709,16 @@
                                      (append (gcc-checks work)
                                              (append
                                                (list (check-malformed-elfs work ctx) (check-malformed-aos work ctx)
+                                                     (check-symbol-lengths work ctx)
                                                      (check-cli-args ctx))
                                                (append (check-no-kvm-77 work ctx)
-                                                       (list (check-bench-no-kvm ctx)))))))))
+                                                   (append (list (check-bench-no-kvm ctx) (check-bench-faults ctx))
+                                                           (check-timeout ctx "kvm_os_bench --no-kvm" (list "--no-kvm")
+                                                                          "META kvm 0")))))))))
              (kvm (if (kvm-available-p)
-                    (append (list (check-live-io-policy ctx)) (append (check-live-witnesses ctx) (check-live-parity ctx)))
+                    (append (list (check-live-io-policy ctx) (check-probe-faults ctx))
+                            (append (check-live-witnesses ctx)
+                                    (append (check-live-timeout ctx) (check-live-parity ctx))))
                     (list (if require-kvm
                             (report nil "live /dev/kvm witnesses, port policy and K1 parity (--require-kvm)" "/dev/kvm unavailable")
                             (skip "live /dev/kvm witnesses, port policy and K1 parity" "/dev/kvm unavailable"))))))
@@ -582,8 +734,9 @@
     (cond
       ((or (not ok-cli) (null work))
        (print-err "usage: run_os_kvm_test.aln [--require-kvm] [WORKDIR]") 2)
-      ((not (and (sh/exec-p "./build/alien-compiler") (sh/exec-p "./build/alien-ir-verify") (sh/exec-p "./build/alien-run")))
-       (print-err "FAIL: missing required build/alien-{compiler,ir-verify,run} binaries") 1)
+      ((not (and (sh/exec-p "./build/alien") (sh/exec-p "./build/alien-compiler") (sh/exec-p "./build/alien-ir-verify")
+                 (sh/exec-p "./build/alien-run")))
+       (print-err "FAIL: missing required build/{alien,alien-compiler,alien-ir-verify,alien-run} binaries") 1)
       (t
        (if custom (sh/mkdir-p work))
        (let* ((abs-w (or (sh/realpath-existing work) work))

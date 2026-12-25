@@ -1,0 +1,944 @@
+;;; Typed Alien-S benchmark side of the K1 VMM: host runs, trap probes, direct-leaf checks, differential fuzz, checksum
+;;; parity, timed rounds, host Linux syscalls and the report. See kvm_vmm_sys.aln for the arena and conventions.
+;;;
+;;; kvm_os_bench.c calls k1_step in a loop. Each call runs the step in K1.step, which names its successor there and
+;;; returns the operation C must perform first (its result comes back as `r` of the next step):
+;;;   0 nothing   1 r = handler fn(a0..a5)   2 r = RDTSC   3 snapshot window = strerror(a0)
+;;;   timed into K1.cycles and K1.wall (-errno when the clock fails): 4 a1 direct-call iterations of workload a0,
+;;;   5 k1_linux_body(a0, a1), 6 a1 vDSO clock reads
+;;;   7 r = sigaction(SIGALRM, k1_alarm)   16..25 r = leaf fn (K1_SCRIPT ops 0..9)   26 r = os_ipra_mix fn
+;;; A step also ends wherever the next one needs a window that this one created.
+;;;
+;;;   start -> setup -> live [-> kernel] -> (aos -> check_aos) x images -> open [-> fill -> copy_aos x images -> mode]
+;;;   [-> spin -> khz] -> report -> trap [<- child] -> leaf <-> leaf_ret -> ipra -> (fuzz <-> fuzz_ret) x direct arms
+;;;   -> (check -> check_ret) x workloads x arms -> (round -> round_ret | linux_ret) x rounds -> final -> exit
+;;; Host runs pass through mint and direct_ret and then continue at K1.cont. A failure goes to perror or exit.
+(struct-layout :packed Step
+  (start u8) (setup u8) (live u8) (kernel u8) (aos u8) (check_aos u8) (open u8) (fill u8) (copy_aos u8) (mode u8)
+  (calibrate u8) (spin u8) (khz u8) (report u8) (trap u8) (child u8) (leaf u8) (leaf_ret u8) (ipra u8) (fuzz u8)
+  (fuzz_ret u8) (check u8) (check_ret u8) (round u8) (round_ret u8) (linux_ret u8) (final u8) (mint u8)
+  (direct_ret u8) (perror u8) (exit u8))
+
+;; Continues with step s after operation op.
+(def- k1_goto ((io (slice u8 mut)) (s i64) (op i64)) -> i64 (field-put! K1 step io 0 s) (return op))
+
+;; ---- Direct host calls ----
+
+;; Kernel state (0x1000) and descriptors (0x0400) for direct calls of implementation impl, with an optional trap probe.
+(def- k1_prepare_host ((io (slice u8 mut)) (ioa i64) (impl i64) (probe i64)) -> i64
+  (call-leaf k1_init_state io 0x1000)
+  (let ((op i64 0))
+    (while (< op 9)
+      (call-leaf k1_put_desc io 0x400 op (call-leaf k1_routine io impl 0 op) (+ ioa 0x1000))
+      (set! op (+ op 1))))
+  (return (call-leaf k1_put_probe io 0x400 probe (call-leaf k1_routine io impl 0 15))))
+
+;; Requests call operation op of address fn; the operation selects the C prototype.
+(def- k1_call ((io (slice u8 mut)) (op i64) (fn i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64
+  (field-put! K1 fn io 0 fn)
+  (field-put! K1 a0 io 0 a)
+  (field-put! K1 a1 io 0 b)
+  (field-put! K1 a2 io 0 c)
+  (field-put! K1 a3 io 0 d)
+  (field-put! K1 a4 io 0 e)
+  (field-put! K1 a5 io 0 f)
+  (return op))
+
+;; Requests syscall `op` of the host descriptor table, as the guest's entry stub would dispatch it.
+(def- k1_call_desc ((io (slice u8 mut)) (op i64) (a0 i64) (a1 i64)) -> i64
+  (let ((d i64 (+ 0x400 (shl op 6))))
+    (return (call-leaf k1_call io 1 (load-u64 io d) a0 a1 (load-u64 io (+ d 8)) (load-u64 io (+ d 16))
+                       (load-u64 io (+ d 24)) (load-u64 io (+ d 32))))))
+
+;; Requests a timed operation op with arguments a and n.
+(def- k1_timed ((io (slice u8 mut)) (op i64) (a i64) (n i64)) -> i64
+  (field-put! K1 a0 io 0 a)
+  (field-put! K1 a1 io 0 n)
+  (return op))
+
+;; Step mint: the cap_check workload mints its 8 capabilities before timing, like Ring-3 ku_cap. Then the timed loop.
+(def- k1_mint ((io (slice u8 mut))) -> i64
+  (let ((s i64 (field-get K1 mint io 0)))
+    (if (< s 8)
+      (progn
+        (field-put! K1 mint io 0 (+ s 1))
+        (return (call-leaf k1_goto io (offsetof Step mint) (call-leaf k1_call_desc io 7 s 0)))))
+    (field-put! K1 step io 0 (offsetof Step direct_ret))
+    (return (call-leaf k1_timed io 4 (field-get K1 kind io 0) (field-get K1 n io 0)))))
+
+;; Runs n iterations of workload `kind` on an arm, stores cycles, wall time and checksum in K1 and continues at `cont`.
+(def- k1_run_arm ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8)) (arm i64) (kind i64) (n i64)
+                  (cont i64)) -> i64
+  (field-put! K1 arm io 0 arm)
+  (if (< arm 5)
+    (let ((x i64 (call-leaf k1_guest_exec io ioa mem run arm kind n 0)))
+      (return (if (< x 0) x (call-leaf k1_goto io cont 0)))))
+  (field-put! K1 kind io 0 kind)
+  (field-put! K1 n io 0 n)
+  (field-put! K1 cont io 0 cont)
+  (field-put! K1 mint io 0 (if (= kind 1) 0 8))
+  (call-leaf k1_prepare_host io ioa (- arm 4) 0)
+  (return (call-leaf k1_mint io)))
+
+;; 1 when an arm runs workload `kind`: its image is present, the guest is up (guest arms), and the hardware floor only
+;; does the null workload.
+(def- k1_enabled ((io (slice u8)) (arm i64) (kind i64)) -> i64
+  (return
+    (if (or (and (= arm 0) (!= kind 0)) (and (= (call-leaf k1_impl arm) 4) (= (load-u64 io 0x1d00) 0))
+            (and (< arm 5) (= (field-get K1 kvm_ok io 0) 0)))
+      0 1)))
+
+;; ---- S1 trap probes ----
+
+;; waitpid for child pid. Returns the outcome of its probe: 1 for exit status 99 (Alien-S rt_prim_oob), 2 for SIGILL
+;; (ud2), 0 for a normal return, 3 for anything else.
+(def- k1_wait_probe ((io (slice u8)) (ioa i64) (pid i64)) -> i64
+  (let* ((r i64 (call-leaf k1_wait ioa pid)) (st i64 (load-u32 io 0xe80)))
+    (if (!= r pid) (return (call-leaf k1_err (offsetof Msg waitpid) r)))
+    (return (cond ((= st 0x6300) 1) ((= (bit-and st 127) 4) 2) ((= st 0) 0) (t 3)))))
+
+;; wait4 for pid with its status at 0x0e80, across EINTR.
+(def- k1_wait ((ioa i64) (pid i64)) -> i64
+  (let ((r i64 -4))
+    (while (= r -4) (set! r (linux-syscall 61 pid (+ ioa 0xe80) 0 0)))
+    (return r)))
+
+;; Checks outcome x of probe p (1 slice bounds, 2 u32 range) on an arm and reports it: Alien-S arms must stop in
+;; rt_prim_oob, C arms at ud2.
+(def- k1_probe_result ((io (slice u8 mut)) (ioa i64) (arm i64) (p i64) (x i64)) -> i64
+  (let* ((impl i64 (call-leaf k1_impl arm)) (want i64 (if (or (= impl 1) (= impl 4)) 1 2))
+         (name i64 (+ (offsetof Msg arms) arm)) (probe i64 (+ (offsetof Msg probes) (- p 1))))
+    (if (< x 0) (return x))
+    (if (!= x want) (return (call-leaf k1_fail io ioa (offsetof Msg trap_bad) name probe x want)))
+    (field-put! K1 probes io 0 (+ (field-get K1 probes io 0) 1))
+    (return (call-leaf k1_out io ioa (offsetof Msg trap_ok) name probe
+                       (if (= want 1) (offsetof Msg alien_trap) (offsetof Msg ud2_trap))))))
+
+;; In the forked child of a direct probe: one call that must trap. Step child then ends a child that survived.
+(def- k1_probe_child ((io (slice u8 mut)) (ioa i64) (arm i64) (p i64)) -> i64
+  (call-leaf k1_prepare_host io ioa (- arm 4) p)
+  (field-put! K1 told io 0 1) ; the parent reports --timeout
+  (field-put! K1 step io 0 (offsetof Step child))
+  (if (= p 1) (return (call-leaf k1_timed io 4 3 1)))
+  (return (call-leaf k1_call io 22 (load-u64 io 0x540) (+ ioa 0x1200) 208 (load-u64 io 0x548) (load-u64 io 0x550)
+                     (load-u64 io 0x558) (load-u64 io 0x560))))
+
+;; Step trap: both probes on every enabled arm, in the guest or in a forked child.
+(def- k1_trap_probes ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (let ((i i64 2) (r i64 0))
+    (while (< i 18)
+      (let ((arm i64 (shr i 1)) (p i64 (+ (bit-and i 1) 1)))
+        (cond
+          ((= (call-leaf k1_enabled io arm 3) 0) (set! r 0))
+          ((and (= p 2) (= (call-leaf k1_impl arm) 4) (= (load-u64 io (+ 0x1d00 (+ (offsetof Img off) 72))) 0))
+           (call-leaf k1_out io ioa (offsetof Msg skip_u32) (+ (offsetof Msg arms) arm) 0 0))
+          ((< arm 5)
+           (set! r (call-leaf k1_guest_exec io ioa mem run arm (+ p 2) 1 p))
+           (set! r (call-leaf k1_probe_result io ioa arm p r)))
+          (t
+           (let ((pid i64 (linux-syscall 57)))
+             (if (= pid 0) (return (call-leaf k1_probe_child io ioa arm p)))
+             (if (< pid 0) (return (call-leaf k1_err (offsetof Msg fork) pid)))
+             (set! r (call-leaf k1_wait_probe io ioa pid))
+             (if (!= (call-leaf k1_check_expired io ioa) 0) (return -1))
+             (set! r (call-leaf k1_probe_result io ioa arm p r)))))
+        (if (< r 0) (return r)))
+      (set! i (+ i 1)))
+    (return (call-leaf k1_goto io (offsetof Step leaf) 0))))
+
+;; ---- Direct-leaf hardening checks ----
+
+;; Script of the direct-leaf checks, interpreted by k1_script: rows of {op, a, b, c, d, e, f, want}. 0x9000 objects,
+;; 0x9080 capability slots, 0x9100 IPC ring, 0x9180 bitmap and 0x9200 a saved copy are arena offsets.
+;;   0..9  leaf op (obj_get_epoch, obj_init, obj_revoke_all, cap_check, cap_mint, cap_revoke_slot, ipc_ring_push,
+;;         ipc_ring_pop, phys_alloc_frame, phys_free_frame) on slice {a, b} with c..f must return want. For cap_check and
+;;         cap_mint {c, d} is the object slice, where c = 0x47554152 is an unmapped guard page.
+;;   10    handler sys_frame_alloc on {a, b} must return want
+;;   11..13 store b at a as u64, u32, u16           14..16 the u64, u32, u16 at a must equal want
+;;   17 fill {a, c} with byte b    18 copy c bytes from b to a    19 the c bytes at a and b must be equal
+;;   20 section a (names the failure)    21 repeat the last b words of rows a times; 0x49445821 is K1_WRAPS[iteration]
+;;   22 end
+(const-table K1_SCRIPT (array i64 1440) (
+  ;; sys_frame_alloc on short, partial-word and multi-word bitmaps
+  11 0x9180 0x7fffffffffffffff 0 0 0 0 0   11 0x9188 -3 0 0 0 0 0   11 0x9190 -5 0 0 0 0 0
+  10 0x9180 -1 0 0 0 0 -1   10 0x9180 7 0 0 0 0 -1   14 0x9180 0 0 0 0 0 0x7fffffffffffffff
+  10 0x9180 8 0 0 0 0 63   14 0x9180 0 0 0 0 0 -1   14 0x9188 0 0 0 0 0 -3   10 0x9180 15 0 0 0 0 -1
+  14 0x9188 0 0 0 0 0 -3   10 0x9180 16 0 0 0 0 65   14 0x9188 0 0 0 0 0 -1   10 0x9180 23 0 0 0 0 -1
+  14 0x9190 0 0 0 0 0 -5   10 0x9180 24 0 0 0 0 130   14 0x9190 0 0 0 0 0 -1   10 0x9180 24 0 0 0 0 -1
+  22 0 0 0 0 0 0 0
+  ;; monotonic obj_init: a fresh slot gets epoch 1, a second init epoch 2, which invalidates the old capability
+  20 1 0 0 0 0 0 0   17 0x9000 0 768 0 0 0 0   1 0x9000 80 0 10 1 0 0   0 0x9000 80 0 0 0 0 1
+  4 0x9080 128 0x9000 80 0 3 0   4 0x9080 128 0x9000 80 0x100000001 3 -1   3 0x9080 128 0x9000 80 0 3 1
+  1 0x9000 80 0 11 1 0 0   0 0x9000 80 0 0 0 0 2   3 0x9080 128 0x9000 80 0 1 0   4 0x9080 128 0x9000 80 0 3 0
+  3 0x9080 128 0x9000 80 0 3 1
+  ;; retired (epoch -1) and saturated (INT64_MAX) objects never resurrect through obj_init
+  2 0x9000 80 3 0 0 0 -2   0 0x9000 80 3 0 0 0 -1   1 0x9000 80 3 20 1 0 -2   0 0x9000 80 3 0 0 0 -1
+  11 0x9040 0x7fffffffffffffff 0 0 0 0 0   1 0x9000 80 4 21 1 0 -2   0 0x9000 80 4 0 0 0 -1
+  ;; slot and object indices whose byte offset wraps are rejected without touching slot 0 (loop over K1_WRAPS)
+  0 0x9000 80 1229215777 0 0 0 -1   1 0x9000 80 1229215777 1 1 0 -1   2 0x9000 80 1229215777 0 0 0 -1
+  3 0x9080 128 0x9000 80 1229215777 1 0   5 0x9080 128 1229215777 0 0 0 -1   9 0x9180 16 1229215777 0 0 0 -1
+  21 7 48 0 0 0 0 0   0 0x9000 -1 0 0 0 0 -1   0 0x9000 15 0 0 0 0 -1   3 0x9080 -1 0x9000 80 0 1 0
+  5 0x9080 31 0 0 0 0 -1   3 0x9080 128 0x9000 80 0 3 1
+  ;; a forged slot with an out-of-range object and epoch -1 never matches obj_get_epoch's -1
+  11 0x90a0 999 0 0 0 0 0   11 0x90a8 -1 0 0 0 0 0   12 0x90b0 3 0 0 0 0 0   13 0x90ba 1 0 0 0 0 0
+  3 0x9080 128 0x9000 80 1 1 0
+  ;; epoch 0 and INT64_MIN objects fail both cap_mint and cap_check
+  11 0x9020 -0x8000000000000000 0 0 0 0 0   4 0x9080 128 0x9000 80 0x200000002 3 -1   11 0x90c0 1 0 0 0 0 0
+  11 0x90c8 0 0 0 0 0 0   12 0x90d0 3 0 0 0 0 0   13 0x90da 1 0 0 0 0 0   11 0x90e0 2 0 0 0 0 0
+  11 0x90e8 -0x8000000000000000 0 0 0 0 0   12 0x90f0 3 0 0 0 0 0   13 0x90fa 1 0 0 0 0 0
+  3 0x9080 128 0x9000 80 2 1 0   3 0x9080 128 0x9000 80 3 1 0
+  ;; 32-bit ring counters wrap 0xffffffff -> 0 -> 1
+  12 0x9100 0xffffffff 0 0 0 0 0   12 0x9104 0xffffffff 0 0 0 0 0   12 0x9108 3 0 0 0 0 0
+  6 0x9100 128 501 1 2 64 0   15 0x9104 0 0 0 0 0 0   6 0x9100 128 502 1 2 64 0   7 0x9100 128 0 0 0 0 501
+  15 0x9100 0 0 0 0 0 0   7 0x9100 128 0 0 0 0 502   7 0x9100 128 0 0 0 0 -1
+  ;; a full ring rejects push and still pops
+  12 0x9100 0 0 0 0 0 0   12 0x9104 4 0 0 0 0 0   6 0x9100 128 503 1 2 64 -2   7 0x9100 128 0 0 0 0 502
+  ;; corrupted rings (head > tail, used > mask + 1) fail closed without mutation
+  12 0x9100 5 0 0 0 0 0   12 0x9104 2 0 0 0 0 0   6 0x9100 128 42 1 2 64 -2   7 0x9100 128 0 0 0 0 -1
+  15 0x9100 0 0 0 0 0 5   15 0x9104 0 0 0 0 0 2   12 0x9100 0 0 0 0 0 0   12 0x9104 8 0 0 0 0 0
+  6 0x9100 128 43 1 2 64 -2   7 0x9100 128 0 0 0 0 -1   15 0x9100 0 0 0 0 0 0   15 0x9104 0 0 0 0 0 8
+  ;; short and negative bitmap lengths
+  8 0x9180 0 0 0 0 0 -1   8 0x9180 7 0 0 0 0 -1   8 0x9180 -1 0 0 0 0 -1   8 0x9180 -0x8000000000000000 0 0 0 0 -1
+  ;; a rejected request never touches the object table, here an unmapped guard page
+  20 2 0 0 0 0 0 0   17 0x9000 0 768 0 0 0 0   11 0x9000 1 0 0 0 0 0   4 0x9080 128 0x9000 16 0 3 0
+  3 0x9080 128 0x9000 16 0 3 1   18 0x9200 0x9080 128 0 0 0 0   4 0x9080 128 1196769618 16 4 3 -1
+  4 0x9080 128 1196769618 16 0xffffffff 3 -1   4 0x9080 31 1196769618 16 0 3 -1
+  4 0x9080 -0x8000000000000000 1196769618 16 0 3 -1   4 0x9080 128 0x9000 16 0x100000000 3 -1
+  19 0x9080 0x9200 128 0 0 0 0   3 0x9080 128 1196769618 16 0 4 0   3 0x9080 128 1196769618 16 0 0x100000000 0
+  11 0x9088 0 0 0 0 0 0   3 0x9080 128 1196769618 16 0 3 0   11 0x9088 -1 0 0 0 0 0
+  3 0x9080 128 1196769618 16 0 3 0   11 0x9088 -0x8000000000000000 0 0 0 0 0   3 0x9080 128 1196769618 16 0 3 0
+  ;; both epoch counters stop at their limits without reviving an old capability
+  20 3 0 0 0 0 0 0   17 0x9000 0 768 0 0 0 0   11 0x9000 0x7ffffffffffffffe 0 0 0 0 0   13 0x900e 1 0 0 0 0 0
+  4 0x9080 32 0x9000 16 0 3 0   3 0x9080 32 0x9000 16 0 3 1   2 0x9000 16 0 0 0 0 0x7fffffffffffffff
+  0 0x9000 16 0 0 0 0 0x7fffffffffffffff   3 0x9080 32 0x9000 16 0 3 0   4 0x9080 32 0x9000 16 0 3 0
+  3 0x9080 32 0x9000 16 0 3 1   12 0x9094 0xfffffffe 0 0 0 0 0   5 0x9080 32 0 0 0 0 0
+  15 0x9094 0 0 0 0 0 0xffffffff   16 0x909a 0 0 0 0 0 0   3 0x9080 32 0x9000 16 0 3 0   5 0x9080 32 0 0 0 0 0
+  15 0x9094 0 0 0 0 0 0xffffffff   16 0x909a 0 0 0 0 0 0   4 0x9080 32 0x9000 16 0 3 0   2 0x9000 16 0 0 0 0 -2
+  0 0x9000 16 0 0 0 0 -1   16 0x900e 0 0 0 0 0 0   3 0x9080 32 0x9000 16 0 3 0   4 0x9080 32 0x9000 16 0 3 -1
+  1 0x9000 16 0 1 1 0 -2   2 0x9000 16 0 0 0 0 -2   0 0x9000 16 0 0 0 0 -1   16 0x900e 0 0 0 0 0 0
+  ;; the last complete bitmap word is usable; bad ranges and a second free keep every other bit
+  20 4 0 0 0 0 0 0   17 0x9180 255 16 0 0 0 0   8 0x9180 8 0 0 0 0 -1   9 0x9180 7 0 0 0 0 -1
+  9 0x9180 -0x8000000000000000 0 0 0 0 -1   9 0x9180 15 64 0 0 0 -1   9 0x9180 16 128 0 0 0 -1
+  14 0x9180 0 0 0 0 0 -1   14 0x9188 0 0 0 0 0 -1   9 0x9180 8 63 0 0 0 0   9 0x9180 8 63 0 0 0 0
+  14 0x9180 0 0 0 0 0 0x7fffffffffffffff   8 0x9180 8 0 0 0 0 63   9 0x9180 16 127 0 0 0 0
+  9 0x9180 16 127 0 0 0 0   14 0x9180 0 0 0 0 0 -1   14 0x9188 0 0 0 0 0 0x7fffffffffffffff
+  8 0x9180 15 0 0 0 0 -1   8 0x9180 16 0 0 0 0 127   8 0x9180 16 0 0 0 0 -1
+  ;; ring header and descriptor bounds reject without changing a byte, even at maximal masked indices
+  20 5 0 0 0 0 0 0   17 0x9100 0 64 0 0 0 0   12 0x9100 0xfffffffe 0 0 0 0 0   12 0x9104 0xffffffff 0 0 0 0 0
+  12 0x9108 0xffffffff 0 0 0 0 0   18 0x9200 0x9100 64 0 0 0 0   6 0x9100 15 1 1 2 64 -1
+  7 0x9100 -0x8000000000000000 0 0 0 0 -1   6 0x9100 16 1 1 2 64 -3   7 0x9100 16 0 0 0 0 -3
+  6 0x9100 64 1 1 2 64 -3   7 0x9100 64 0 0 0 0 -3   19 0x9100 0x9200 64 0 0 0 0   22 0 0 0 0 0 0 0))
+
+;; Indices whose byte offsets wrap around 2^64.
+(const-table K1_WRAPS (array i64 7)
+  (-1 -0x8000000000000000 0x7fffffffffffffff 0x400000000000000 0x800000000000000 0x1000000000000000 0x2000000000000000))
+
+(def- k1_row ((i i64)) -> i64 (return (table-ref K1_SCRIPT i)))
+(def- k1_wrap ((i i64)) -> i64 (return (table-ref K1_WRAPS i)))
+
+;; Resolves the wrap placeholder of a script argument.
+(def- k1_script_arg ((io (slice u8)) (i i64)) -> i64
+  (let ((v i64 (call-leaf k1_row i)))
+    (return (if (= v 0x49445821) (call-leaf k1_wrap (field-get K1 k io 0)) v))))
+
+;; Requests the leaf (or handler) call of the row at pc.
+(def- k1_script_call ((io (slice u8 mut)) (ioa i64) (pc i64)) -> i64
+  (let* ((op i64 (call-leaf k1_row pc)) (a i64 (+ ioa (call-leaf k1_row (+ pc 1)))) (n i64 (call-leaf k1_row (+ pc 2)))
+         (c i64 (call-leaf k1_script_arg io (+ pc 3))) (impl i64 (field-get K1 i io 0)))
+    (if (= op 10) (return (call-leaf k1_call io 1 (call-leaf k1_routine io impl 0 2) 0 0 a n 0 0)))
+    (if (or (= op 3) (= op 4)) (set! c (if (= c 0x47554152) (field-get K1 guard io 0) (+ ioa c))))
+    (return (call-leaf k1_call io (+ 16 op) (call-leaf k1_routine io impl 0 (+ 9 op)) a n c (call-leaf k1_row (+ pc 4))
+                       (call-leaf k1_script_arg io (+ pc 5)) (call-leaf k1_row (+ pc 6))))))
+
+;; Runs a memory row (ops 11..20); 0 when a comparison fails.
+(def- k1_script_mem ((io (slice u8 mut)) (pc i64)) -> i64
+  (let ((op i64 (call-leaf k1_row pc)) (a i64 (call-leaf k1_row (+ pc 1))) (b i64 (call-leaf k1_row (+ pc 2)))
+        (n i64 (call-leaf k1_row (+ pc 3))) (want i64 (call-leaf k1_row (+ pc 7))))
+    (cond
+      ((= op 11) (put-u64! io a b))
+      ((= op 12) (put-u32! io a b))
+      ((= op 13) (put-u16! io a b))
+      ((= op 14) (return (if (= (load-u64 io a) want) 1 0)))
+      ((= op 15) (return (if (= (load-u32 io a) want) 1 0)))
+      ((= op 16) (return (if (= (load-u16 io a) want) 1 0)))
+      ((= op 17) (slice-memset! io a b n))
+      ((= op 18) (slice-memcpy! io a io b n))
+      ((= op 19) (return (if (= (slice-memcmp io a io b n) 0) 1 0)))
+      (t (field-put! K1 sect io 0 a)))
+    (return 1)))
+
+;; A check failed for implementation K1.i in section K1.sect.
+(def- k1_leaf_fail ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((s i64 (field-get K1 sect io 0)) (impl i64 (field-get K1 i io 0)))
+    (let ((tag i64 (cond ((= impl 1) (offsetof Msg aos)) ((= impl 2) (offsetof Msg c_inl)) (t (offsetof Msg c_ipa)))))
+      (cond
+        ((= s 0) (return (call-leaf k1_fail io ioa (offsetof Msg leaf_alloc) 0 0 0 0)))
+        ((= s 1) (return (call-leaf k1_fail io ioa (offsetof Msg leaf_fail) tag 0 0 0)))
+        (t (return (call-leaf k1_fail io ioa (offsetof Msg leaf_sect) (+ (offsetof Msg sect_lookup) (- s 2)) tag 0 0)))))))
+
+;; Runs script rows from pc up to the next call (returns 1, K1.x = its row), or the end (0), or a failure.
+(def- k1_script ((io (slice u8 mut)) (ioa i64) (pc0 i64)) -> i64
+  (let ((pc i64 pc0))
+    (while (!= (call-leaf k1_row pc) 22)
+      (let ((op i64 (call-leaf k1_row pc)))
+        (cond
+          ((<= op 10)
+           (field-put! K1 x io 0 pc)
+           (return (call-leaf k1_goto io (offsetof Step leaf_ret) (call-leaf k1_script_call io ioa pc))))
+          ((= op 21)
+           (let ((k i64 (+ (field-get K1 k io 0) 1)))
+             (if (< k (call-leaf k1_row (+ pc 1)))
+               (progn (field-put! K1 k io 0 k) (set! pc (- pc (+ (call-leaf k1_row (+ pc 2)) 8))))
+               (field-put! K1 k io 0 0))))
+          (t (if (= (call-leaf k1_script_mem io pc) 0) (return (call-leaf k1_leaf_fail io ioa))))))
+      (set! pc (+ pc 8)))
+    (return 0)))
+
+;; Script start (K1.sect = 0, the allocation handler; word 152 on, the leaves) and implementation of leaf phase j.
+(def- k1_leaf_phase ((io (slice u8 mut)) (ioa i64) (j i64)) -> i64
+  (field-put! K1 j io 0 j)
+  (field-put! K1 i io 0 (cond ((or (= j 0) (= j 5)) 1) ((or (= j 1) (= j 3)) 2) (t 3)))
+  (return (call-leaf k1_script io ioa (if (< j 3) 0 152))))
+
+;; Steps leaf and leaf_ret: the allocation handler of all three implementations, then the leaf suite on both C twins and
+;; Alien-S. Every implementation must return the same values and preserve the same state. Ends with os_ipra_mix.
+(def- k1_leaf_checks ((io (slice u8 mut)) (ioa i64) (r i64)) -> i64
+  (let ((x i64 0) (j i64 (field-get K1 j io 0)))
+    (if (= (field-get K1 step io 0) (offsetof Step leaf))
+      (let ((g i64 (linux-syscall 9 0 4096 0 34 -1 0)))
+        (if (!= (call-leaf k1_bad g) 0) (return (call-leaf k1_err (offsetof Msg map_guard) g)))
+        (field-put! K1 guard io 0 g)
+        (field-put! K1 sect io 0 0)
+        (field-put! K1 k io 0 0)
+        (set! j 0)
+        (set! x (call-leaf k1_leaf_phase io ioa 0)))
+      (let ((pc i64 (field-get K1 x io 0)))
+        (if (!= r (call-leaf k1_row (+ pc 7))) (return (call-leaf k1_leaf_fail io ioa)))
+        (set! x (call-leaf k1_script io ioa (+ pc 8)))))
+    (while (= x 0)
+      (set! j (+ j 1))
+      (if (= j 6)
+        (progn
+          (call-leaf k1_unmap (field-get K1 guard io 0) 4096)
+          (return (call-leaf k1_goto io (offsetof Step ipra)
+                    (call-leaf k1_call io 26 (+ (field-get Img bytes io 0x1c00) (field-get Img ipra io 0x1c00)) 8192 12288
+                               0 0 0 0)))))
+      (set! x (call-leaf k1_leaf_phase io ioa j)))
+    (return x)))
+
+;; Step ipra: result of os_ipra_mix(8192, 12288).
+(def- k1_ipra ((io (slice u8 mut)) (ioa i64) (r i64)) -> i64
+  (if (!= r 114701) (return (call-leaf k1_fail io ioa (offsetof Msg ipra_bad) r 0 0 0)))
+  (call-leaf k1_out io ioa (offsetof Msg ipra_ok) 0 0 0)
+  (call-leaf k1_out io ioa (offsetof Msg leaf_ok) 0 0 0)
+  (field-put! K1 j io 0 0)
+  (return (call-leaf k1_goto io (offsetof Step fuzz) 0)))
+
+;; ---- Differential fuzz ----
+
+(const-table K1_EDGES (array i64 19)
+  (0 1 2 7 8 63 64 69 255 256 -1 -2 -8 -64 0x7fffffff 0xffffffff 0x100000000 0x7fffffffffffffff -0x8000000000000000))
+(def- k1_edge ((i i64)) -> i64 (return (table-ref K1_EDGES i)))
+
+;; Next value of the xorshift64 stream in K1.x: an edge case for 6 of 16 draws, else a random magnitude.
+(def- k1_rand ((io (slice u8 mut))) -> i64
+  (let ((x i64 (field-get K1 x io 0)))
+    (set! x (bit-xor x (shl x 13)))
+    (set! x (bit-xor x (shr x 7)))
+    (set! x (bit-xor x (shl x 17)))
+    (field-put! K1 x io 0 x)
+    (if (< (shr x 60) 6) (return (call-leaf k1_edge (urem (shr x 8) 19))))
+    (return (shr x (bit-and x 31)))))
+
+;; Requests one random syscall (number 0..8, two arguments).
+(def- k1_fuzz_call ((io (slice u8 mut))) -> i64
+  (let* ((a i64 (call-leaf k1_rand io)) (b i64 (call-leaf k1_rand io)) (c i64 (call-leaf k1_rand io)))
+    (return (call-leaf k1_goto io (offsetof Step fuzz_ret) (call-leaf k1_call_desc io (urem c 9) a b)))))
+
+;; Step fuzz: starts 200,000 random syscalls on direct arm c_direct (the oracle, K1.j = 0) or 4 + K1.j.
+(def- k1_fuzz ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let* ((j i64 (field-get K1 j io 0)) (arm i64 (if (= j 0) 6 (+ 4 j))))
+    (if (= j 5)
+      (progn
+        (call-leaf k1_out io ioa (offsetof Msg fuzz_steps) 0 0 0)
+        (call-leaf k1_out io ioa (offsetof Msg fuzz_hash) (field-get K1 fuzz io 0) 0 0)
+        (field-put! K1 k io 0 0)
+        (field-put! K1 j io 0 -1)
+        (return (call-leaf k1_goto io (offsetof Step check) 0))))
+    (if (= (call-leaf k1_enabled io arm 0) 0) (progn (field-put! K1 j io 0 (+ j 1)) (return 0)))
+    (call-leaf k1_prepare_host io ioa (- arm 4) 0)
+    (field-put! K1 x io 0 0x9e3779b97f4a7c15)
+    (field-put! K1 h io 0 0)
+    (field-put! K1 i io 0 200000)
+    (return (call-leaf k1_fuzz_call io))))
+
+;; Step fuzz_ret: folds one result; after the last, every arm must match the oracle's hash of results and final state.
+(def- k1_fuzz_ret ((io (slice u8 mut)) (ioa i64) (r i64)) -> i64
+  (let ((h i64 (* (bit-xor (field-get K1 h io 0) r) 0x100000001b3)) (i i64 (- (field-get K1 i io 0) 1))
+        (j i64 (field-get K1 j io 0)))
+    (field-put! K1 h io 0 h)
+    (field-put! K1 i io 0 i)
+    (if (> i 0) (return (call-leaf k1_fuzz_call io)))
+    (set! h (call-leaf k1_fold io 0x1000 h))
+    (if (= j 0) (field-put! K1 fuzz io 0 h))
+    (if (!= h (field-get K1 fuzz io 0))
+      (return (call-leaf k1_fail io ioa (offsetof Msg fuzz_bad) (+ (offsetof Msg arms) (+ 4 j)) 0 0 0)))
+    (field-put! K1 j io 0 (+ j 1))
+    (return (call-leaf k1_goto io (offsetof Step fuzz) 0))))
+
+;; ---- Checksum parity and timed rounds ----
+
+;; Offset of the K1 word with the oracle checksum of a workload.
+(def- k1_expect ((kind i64)) -> i64 (return (+ (offsetof K1 expect0) (shl kind 3))))
+
+;; Step check: warm-up and oracle. For each workload K1.k, c_direct (K1.j = -1) sets the checksum, then every enabled arm
+;; K1.j runs once.
+(def- k1_check ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (let ((k i64 (field-get K1 k io 0)) (j i64 (field-get K1 j io 0)))
+    (while (and (>= j 0) (< j 9) (= (call-leaf k1_enabled io j k) 0)) (set! j (+ j 1)))
+    (field-put! K1 j io 0 j)
+    (if (< j 9)
+      (return (call-leaf k1_run_arm io ioa mem run (if (< j 0) 6 j) k (field-get K1 iters io 0) (offsetof Step check_ret))))
+    (call-leaf k1_out io ioa (offsetof Msg sum_ok) (+ (offsetof Msg kinds) k) (load-u64 io (call-leaf k1_expect k)) 0)
+    (field-put! K1 j io 0 -1)
+    (field-put! K1 k io 0 (+ k 1))
+    (if (< k 5) (return 0))
+    (field-put! K1 i io 0 0)
+    (field-put! K1 j io 0 0)
+    (field-put! K1 k io 0 0)
+    (return (call-leaf k1_goto io (if (= (field-get K1 mode io 0) 1) (offsetof Step final) (offsetof Step round)) 0))))
+
+;; Step check_ret: stores the oracle checksum or compares an arm with it.
+(def- k1_check_ret ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((k i64 (field-get K1 k io 0)) (j i64 (field-get K1 j io 0)) (sum i64 (field-get K1 sum io 0)))
+    (if (< j 0) (put-u64! io (call-leaf k1_expect k) sum))
+    (let ((want i64 (load-u64 io (call-leaf k1_expect k))))
+      (if (and (> j 0) (!= sum want))
+        (return (call-leaf k1_fail io ioa (offsetof Msg sum_bad) (+ (offsetof Msg arms) j) (+ (offsetof Msg kinds) k)
+                           sum want))))
+    (field-put! K1 j io 0 (+ j 1))
+    (return (call-leaf k1_goto io (offsetof Step check) 0))))
+
+;; Prints one SAMPLE line: group, workload, arm, round K1.i, iterations, syscalls per iteration, cycles, wall ns, sum.
+;; Fails with status 124 instead when --timeout has expired, for example during the sampled operation.
+(def- k1_sample ((io (slice u8 mut)) (ioa i64) (group i64) (kind i64) (arm i64) (n i64) (syscalls i64)) -> i64
+  (call-leaf k1_set_args io group kind arm (field-get K1 i io 0))
+  (put-u64! io 0xa20 n)
+  (put-u64! io 0xa28 syscalls)
+  (put-u64! io 0xa30 (field-get K1 cycles io 0))
+  (put-u64! io 0xa38 (field-get K1 wall io 0))
+  (put-u64! io 0xa40 (field-get K1 sum io 0))
+  (call-leaf k1_fmt io (offsetof Msg sample))
+  (if (!= (call-leaf k1_check_expired io ioa) 0)
+    (progn (field-put! K1 on io 0 0) (return -1)))
+  (return (call-leaf k1_flush io ioa 1)))
+
+;; Syscalls per iteration of the 6 workloads, then of the 9 Linux operations; divisors of ITERS for the latter.
+(const-table K1_SYSCALLS (array u16 15) (1 1 2 1 2 3 1 1 1 2 4 4 2 1 1))
+(const-table K1_LINUX_DIV (array u16 9) (1 1 1 2 20 20 10 1 4))
+(def- k1_syscalls ((i i64)) -> i64 (return (table-ref K1_SYSCALLS i)))
+(def- k1_linux_n ((io (slice u8)) (i i64)) -> i64 (return (/ (field-get K1 iters io 0) (table-ref K1_LINUX_DIV i))))
+
+;; Step round: interleaved timing rounds K1.i. Workloads K1.k = 0..5 run on arms rotated by the round (K1.j), then K1.k =
+;; 6 times the Linux operations K1.j.
+(def- k1_round ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (let ((i i64 (field-get K1 i io 0)) (j i64 (field-get K1 j io 0)) (k i64 (field-get K1 k io 0)))
+    (if (= j 9)
+      (progn
+        (field-put! K1 j io 0 0)
+        (field-put! K1 k io 0 (if (= k 6) 0 (+ k 1)))
+        (if (= k 6) (field-put! K1 i io 0 (+ i 1)))
+        (return 0)))
+    (if (= i (field-get K1 rounds io 0)) (return (call-leaf k1_goto io (offsetof Step final) 0)))
+    (if (= k 6)
+      (progn
+        (field-put! K1 x io 0 0)
+        (return (call-leaf k1_goto io (offsetof Step linux_ret)
+                  (call-leaf k1_timed io (if (= j 1) 6 5) j (call-leaf k1_linux_n io j))))))
+    (let ((arm i64 (mod (+ i j) 9)))
+      (if (!= (call-leaf k1_enabled io arm k) 0)
+        (return (call-leaf k1_run_arm io ioa mem run arm k (field-get K1 iters io 0) (offsetof Step round_ret)))))
+    (field-put! K1 j io 0 (+ j 1))
+    (return 0)))
+
+;; Step round_ret: every timed run must keep the oracle checksum.
+(def- k1_round_ret ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((k i64 (field-get K1 k io 0)) (arm i64 (field-get K1 arm io 0)))
+    (if (and (!= arm 0) (!= (field-get K1 sum io 0) (load-u64 io (call-leaf k1_expect k))))
+      (return (call-leaf k1_fail io ioa (offsetof Msg drift) (+ (offsetof Msg arms) arm) (+ (offsetof Msg kinds) k) 0 0)))
+    (if (!= (call-leaf k1_sample io ioa (offsetof Msg layer0) (+ (offsetof Msg kinds) k) (+ (offsetof Msg arms) arm)
+                       (field-get K1 iters io 0) (call-leaf k1_syscalls k)) 0)
+      (return -1))
+    (field-put! K1 j io 0 (+ (field-get K1 j io 0) 1))
+    (return (call-leaf k1_goto io (offsetof Step round) 0))))
+
+;; Step linux_ret: reports Linux operation K1.j, or the failure that k1_linux_body left in K1.x or C in K1.wall.
+(def- k1_linux_ret ((io (slice u8 mut)) (ioa i64) (r i64)) -> i64
+  (let ((j i64 (field-get K1 j io 0)))
+    (if (!= (field-get K1 x io 0) 0) (return (field-get K1 x io 0)))
+    (if (< (field-get K1 wall io 0) 0) (return (call-leaf k1_err (offsetof Msg clock) (field-get K1 wall io 0))))
+    (field-put! K1 sum io 0 r)
+    (if (!= (call-leaf k1_sample io ioa (offsetof Msg group_linux) (+ (offsetof Msg linux) j) (offsetof Msg linux_host)
+                       (call-leaf k1_linux_n io j) (call-leaf k1_syscalls (+ 6 j))) 0)
+      (return -1))
+    (field-put! K1 j io 0 (+ j 1))
+    (return (call-leaf k1_goto io (offsetof Step round) 0))))
+
+;; ---- Host Linux syscalls on the same pinned CPU ----
+
+;; A benchmark syscall failed midway: SIGABRT.
+(def- k1_abort () -> i64
+  (let ((r i64 (linux-syscall 62 (linux-syscall 39) 6)))
+    (while (= 1 1) (set! r (linux-syscall 231 134)))
+    (return r)))
+
+;; Finishes a transfer of n bytes with syscall nr (0 read, 1 write) whose first call returned r. The timed loops issue that
+;; first call themselves, so a complete transfer costs no extra call.
+(def- k1_xfer_rest ((nr i64) (fd i64) (addr i64) (n i64) (r0 i64)) -> i64
+  (let ((done i64 0) (r i64 r0))
+    (while (= 1 1)
+      (if (> r 0) (set! done (+ done r)) (if (!= r -4) (call-leaf k1_abort)))
+      (if (>= done n) (return 0))
+      (set! r (linux-syscall nr fd (+ addr done) (- n done)))))
+  (return 0))
+
+;; Records a failed setup call for k1_linux_ret.
+(def- k1_linux_fail ((io (slice u8 mut)) (id i64) (r i64)) -> i64
+  (field-put! K1 x io 0 (call-leaf k1_err id r))
+  (return 0))
+
+;; eventfd write + read of the value 1.
+(def- k1_eventfd ((io (slice u8 mut)) (ioa i64) (n i64)) -> i64
+  (let ((fd i64 (linux-syscall 290 0 0x80000)) (one i64 (+ ioa 0xaa0)) (v i64 (+ ioa 0xaa8)) (i i64 0) (sum i64 0))
+    (if (< fd 0) (return (call-leaf k1_linux_fail io (offsetof Msg eventfd) fd)))
+    (put-u64! io 0xaa0 1)
+    (while (< i n)
+      (let ((w i64 (linux-syscall 1 fd one 8))) (if (!= w 8) (call-leaf k1_xfer_rest 1 fd one 8 w)))
+      (let ((r i64 (linux-syscall 0 fd v 8))) (if (!= r 8) (call-leaf k1_xfer_rest 0 fd v 8 r)))
+      (set! sum (+ sum (load-u64 io 0xaa8)))
+      (set! i (+ i 1)))
+    (call-leaf k1_close fd)
+    (return sum)))
+
+;; Closes both ends of the pipe whose descriptors are at o.
+(def- k1_close_pipe ((io (slice u8)) (o i64)) -> i64
+  (call-leaf k1_close (load-u32 io o))
+  (return (call-leaf k1_close (load-u32 io (+ o 4)))))
+
+;; pipe2 ping-pong of sz bytes with a forked child that echoes n messages and dies with its parent.
+(def- k1_pingpong ((io (slice u8 mut)) (ioa i64) (n i64) (sz i64)) -> i64
+  (let ((r i64 (linux-syscall 293 (+ ioa 0xab0) 0x80000)) (buf i64 (+ ioa 0xac0)) (parent i64 (linux-syscall 39))
+        (i i64 0) (sum i64 0))
+    (if (< r 0) (return (call-leaf k1_linux_fail io (offsetof Msg pipe2) r)))
+    (set! r (linux-syscall 293 (+ ioa 0xab8) 0x80000))
+    (if (< r 0)
+      (progn (call-leaf k1_close_pipe io 0xab0) (return (call-leaf k1_linux_fail io (offsetof Msg pipe2) r))))
+    (let ((in_r i64 (load-u32 io 0xab0)) (in_w i64 (load-u32 io 0xab4)) (out_r i64 (load-u32 io 0xab8))
+          (out_w i64 (load-u32 io 0xabc)) (pid i64 (linux-syscall 57)))
+      (if (< pid 0)
+        (progn
+          (call-leaf k1_close_pipe io 0xab0)
+          (call-leaf k1_close_pipe io 0xab8)
+          (return (call-leaf k1_linux_fail io (offsetof Msg fork) pid))))
+      (if (= pid 0)
+        (progn
+          (if (or (< (linux-syscall 157 1 9) 0) (!= (linux-syscall 110) parent)) (call-leaf k1_exit_now 1))
+          (call-leaf k1_close in_w)
+          (call-leaf k1_close out_r)
+          (while (< i n)
+            (set! r (linux-syscall 0 in_r buf sz))
+            (if (!= r sz) (call-leaf k1_xfer_rest 0 in_r buf sz r))
+            (set! r (linux-syscall 1 out_w buf sz))
+            (if (!= r sz) (call-leaf k1_xfer_rest 1 out_w buf sz r))
+            (set! i (+ i 1)))
+          (call-leaf k1_exit_now 0)))
+      (call-leaf k1_close in_r)
+      (call-leaf k1_close out_w)
+      (while (< i n)
+        (put! io 0xac0 (bit-and i 255))
+        (set! r (linux-syscall 1 in_w buf sz))
+        (if (!= r sz) (call-leaf k1_xfer_rest 1 in_w buf sz r))
+        (set! r (linux-syscall 0 out_r buf sz))
+        (if (!= r sz) (call-leaf k1_xfer_rest 0 out_r buf sz r))
+        (set! sum (+ sum (at io 0xac0)))
+        (set! i (+ i 1)))
+      (call-leaf k1_close in_w)
+      (call-leaf k1_close out_r)
+      (if (or (!= (call-leaf k1_wait ioa pid) pid) (!= (load-u32 io 0xe80) 0)) (call-leaf k1_abort)))
+    (return sum)))
+
+;; mmap + munmap of one populated page.
+(def- k1_mmap_loop ((n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((p i64 (linux-syscall 9 0 4096 3 0x8022 -1 0)))
+        (if (!= (call-leaf k1_bad p) 0) (call-leaf k1_abort))
+        (if (!= (linux-syscall 11 p 4096) 0) (call-leaf k1_abort)))
+      (set! i (+ i 1)))
+    (return n)))
+
+;; mprotect of one page, alternating R and RW.
+(def- k1_mprotect_loop ((io (slice u8 mut)) (n i64)) -> i64
+  (let ((p i64 (linux-syscall 9 0 4096 3 0x8022 -1 0)) (i i64 0) (sum i64 0))
+    (if (!= (call-leaf k1_bad p) 0) (return (call-leaf k1_linux_fail io (offsetof Msg mmap) p)))
+    (while (< i n)
+      (set! sum (+ (+ sum (linux-syscall 10 p 4096 (+ 1 (shl (bit-and i 1) 1)))) 1))
+      (set! i (+ i 1)))
+    (call-leaf k1_unmap p 4096)
+    (return sum)))
+
+;; n iterations of Linux operation `which` (report order; 1, the vDSO clock, is C's). C times this call.
+(def k1_linux_body ((io (slice u8 mut)) (ioa i64) (which i64) (n i64)) -> i64
+  (let ((i i64 0) (sum i64 0))
+    (cond
+      ((= which 0)
+       (while (< i n) (set! sum (+ sum (linux-syscall 39))) (set! i (+ i 1))))
+      ((= which 2)
+       (let ((bad i64 0))
+         (while (< i n)
+           (set! bad (bit-or bad (linux-syscall 228 1 (+ ioa 0xa90))))
+           (set! sum (+ sum (bit-and (load-u64 io 0xa98) 1)))
+           (set! i (+ i 1)))
+         (if (< bad 0) (return (call-leaf k1_linux_fail io (offsetof Msg clock) bad)))))
+      ((= which 3) (return (call-leaf k1_eventfd io ioa n)))
+      ((= which 4) (return (call-leaf k1_pingpong io ioa n 8)))
+      ((= which 5) (return (call-leaf k1_pingpong io ioa n 64)))
+      ((= which 6) (return (call-leaf k1_mmap_loop n)))
+      ((= which 7)
+       (while (< i n) (set! sum (+ (+ sum (linux-syscall 72 1 1 0)) 1)) (set! i (+ i 1))))
+      (t (return (call-leaf k1_mprotect_loop io n))))
+    (return sum)))
+
+;; ---- Report ----
+
+;; Appends the arena bytes from p up to a newline, a NUL or `end`.
+(def- k1_put_text ((io (slice u8 mut)) (p i64) (end i64)) -> i64
+  (let ((i i64 p))
+    (while (and (< i end) (!= (at io i) 10) (!= (at io i) 0))
+      (call-leaf k1_putc io (at io i))
+      (set! i (+ i 1)))
+    (return i)))
+
+;; Reads up to 16 KiB of the file at address path to 0x3000; returns the length, 0 when it cannot be read.
+(def- k1_read_text ((ioa i64) (path i64)) -> i64
+  (let ((fd i64 (linux-syscall 257 -100 path 0x80000 0)) (n i64 0))
+    (if (< fd 0) (return 0))
+    (set! n (linux-syscall 0 fd (+ ioa 0x3000) 16384))
+    (call-leaf k1_close fd)
+    (return (if (< n 0) 0 n))))
+
+(const-bytes K1_MODEL_NAME "model name")
+
+;; Prints the first "model name" of /proc/cpuinfo.
+(def- k1_print_cpu ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((end i64 (+ 0x3000 (call-leaf k1_read_text ioa (call-leaf k1_const_path io ioa (offsetof Msg proc_cpu)))))
+        (p i64 0x3000))
+    (while (< (+ p 12) end)
+      (if (= (slice-memcmp io p K1_MODEL_NAME 0 10) 0)
+        (let ((c i64 (call-leaf k1_find io p 58)))
+          (call-leaf k1_fmt io (offsetof Msg m_cpu_model))
+          (call-leaf k1_put_text io (+ c 2) end)
+          (call-leaf k1_putc io 10)
+          (return (call-leaf k1_flush io ioa 1))))
+      (set! p (+ (call-leaf k1_find io p 10) 1)))
+    (return 0)))
+
+;; Prints kernel release (up to the first '-': distribution build suffixes are not recorded), CPU, mitigations and clock.
+(def- k1_print_meta ((io (slice u8 mut)) (ioa i64)) -> i64
+  ;; struct utsname: sysname at 0, release at 130.
+  (if (>= (linux-syscall 63 (+ ioa 0x3000)) 0)
+    (let ((dash i64 (call-leaf k1_find io 0x3082 45)))
+      (call-leaf k1_fmt io (offsetof Msg m_kernel))
+      (call-leaf k1_put_text io 0x3000 0x3041)
+      (call-leaf k1_putc io 32)
+      (call-leaf k1_put_text io 0x3082 (if (< dash 0x30c3) dash 0x30c3))
+      (call-leaf k1_putc io 10)
+      (call-leaf k1_flush io ioa 1)))
+  (call-leaf k1_print_cpu io ioa)
+  (let ((i i64 0))
+    (while (< i 4)
+      (put-u64! io 0xa00 (+ (offsetof Msg vulns) i))
+      (call-leaf k1_fmt io (offsetof Msg vuln_dir))
+      (call-leaf k1_putc io 0)
+      (field-put! K1 on io 0 0)
+      (let ((n i64 (call-leaf k1_read_text ioa (+ ioa 0x2000))))
+        (if (> n 0)
+          (progn
+            (call-leaf k1_fmt io (offsetof Msg m_vuln))
+            (call-leaf k1_put_text io 0x3000 (+ 0x3000 n))
+            (call-leaf k1_putc io 10)
+            (call-leaf k1_flush io ioa 1))))
+      (set! i (+ i 1))))
+  (call-leaf k1_out io ioa (offsetof Msg m_cpu) (field-get K1 cpu io 0) 0 0)
+  (call-leaf k1_out io ioa (offsetof Msg m_khz) (field-get K1 khz io 0) 0 0)
+  (return (call-leaf k1_out io ioa (offsetof Msg m_kvm) (field-get K1 kvm_ok io 0) 0 0)))
+
+;; Step report: META lines, then the guest's protections or why its arms are skipped.
+(def- k1_report ((io (slice u8 mut)) (ioa i64) (mem (slice u8))) -> i64
+  (call-leaf k1_print_meta io ioa)
+  (if (= (field-get K1 kvm_ok io 0) 0)
+    (call-leaf k1_out io ioa (offsetof Msg skip) (field-get K1 reason io 0) 0 0)
+    (progn
+      (call-leaf k1_out io ioa (offsetof Msg m_prot) (if (!= (field-get K1 umip io 0) 0) (offsetof Msg umip) (offsetof Msg nl))
+                 0 0)
+      (call-leaf k1_out io ioa (offsetof Msg m_idt) (call-leaf k1_idt_gates mem (field-get Lay exc_stubs io 0x1e00)) 0 0)
+      (call-leaf k1_out io ioa (offsetof Msg m_image)
+                 (if (= (field-get K1 kernel io 0) 0) (offsetof Msg img_embedded) (offsetof Msg img_file)) 0 0)))
+  (return (call-leaf k1_goto io (offsetof Step trap) 0)))
+
+;; Step final: attests the vCPU again after the last run and, in parity mode, prints the summary line.
+(def- k1_final ((io (slice u8 mut)) (ioa i64) (mem (slice u8))) -> i64
+  (let ((parity i64 (field-get K1 mode io 0)) (arm i64 0) (guest i64 0) (direct i64 0) (k i64 0))
+    (if (!= (field-get K1 kvm_ok io 0) 0)
+      (let ((r i64 (call-leaf k1_attest io ioa mem (if (= parity 1) (offsetof Msg parity) (offsetof Msg final)))))
+        (if (< r 0) (return r))))
+    (let ((r i64 (call-leaf k1_finish io ioa))) (if (!= r 0) (return r)))
+    (if (= parity 0) (return (call-leaf k1_quit io 0)))
+    (while (< arm 9)
+      (if (< arm 5)
+        (set! guest (+ guest (call-leaf k1_enabled io arm 0)))
+        (set! direct (+ direct (call-leaf k1_enabled io arm 0))))
+      (set! arm (+ arm 1)))
+    (call-leaf k1_set_args io guest direct (field-get K1 probes io 0) (field-get K1 fuzz io 0))
+    (call-leaf k1_fmt io (offsetof Msg parity_ok))
+    (while (< k 6)
+      (call-leaf k1_set_args io (+ (offsetof Msg kinds) k) (load-u64 io (call-leaf k1_expect k)) 0 0)
+      (call-leaf k1_fmt io (offsetof Msg parity_sum))
+      (set! k (+ k 1)))
+    (call-leaf k1_putc io 10)
+    (call-leaf k1_flush io ioa 1)
+    (return (call-leaf k1_quit io 0))))
+
+;; ---- Startup, shutdown and dispatch ----
+
+;; Points the snapshot window at n bytes from address a.
+(def- k1_set_snap ((io (slice u8 mut)) (a i64) (n i64)) -> i64
+  (field-put! K1 snap io 0 a)
+  (field-put! K1 snap_n io 0 n)
+  (return 0))
+
+;; Reports loader rejection e of the embedded image, or of the --kernel file when `file` = 1.
+(def- k1_reject ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (file i64) (e i64)) -> i64
+  (if (= file 0) (return (call-leaf k1_fail io ioa (offsetof Msg load_embedded) e 0 0 0)))
+  (return (call-leaf k1_fail_path io ioa args (offsetof Msg load_file) (field-get K1 kernel io 0) (offsetof Msg load_why)
+                     e)))
+
+;; Step start: command line. Only --timeout installs a SIGALRM handler.
+(def- k1_start ((io (slice u8 mut)) (ioa i64) (args (slice u8))) -> i64
+  (field-put! K1 kvm io 0 -1)
+  (field-put! K1 vm io 0 -1)
+  (field-put! K1 vcpu io 0 -1)
+  (if (= (call-leaf k1_parse_args io args) 0) (return (call-leaf k1_usage io ioa args)))
+  (if (= (field-get K1 timeout io 0) 0) (return (call-leaf k1_goto io (offsetof Step setup) 0)))
+  (call-leaf k1_timeout_msg io)
+  (return (call-leaf k1_goto io (offsetof Step setup) 7)))
+
+;; Step setup: process setup (`installed` is the result of operation 7), and whether this executable can be a guest at
+;; all. Sanitizer and PIE builds cannot and only skip the guest arms.
+(def- k1_prepare ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (installed i64)) -> i64
+  (let ((r i64 (call-leaf k1_setup io ioa installed)) (lay i64 (field-get K1 layout io 0))
+        (why i64 (if (!= (field-get K1 sanitized io 0) 0) (offsetof Msg why_san) (offsetof Msg why_pie))))
+    (if (< r 0) (return r))
+    (if (and (= (field-get K1 sanitized io 0) 0) (u>= lay 0x400000) (u< lay 0x800000))
+      (progn
+        (field-put! K1 live io 0 0x400000)
+        (field-put! K1 live_n io 0 0x400000)
+        (return (call-leaf k1_goto io (offsetof Step live) 0))))
+    (field-put! K1 no_guest io 0 why)
+    (if (!= (field-get K1 kernel io 0) 0) (return (call-leaf k1_reject io ioa args 1 why)))
+    (return (call-leaf k1_goto io (offsetof Step aos) 0))))
+
+;; Step live: plans the embedded image, then snapshots --kernel.
+(def- k1_live ((io (slice u8 mut)) (ioa i64) (live (slice u8)) (args (slice u8))) -> i64
+  (let ((e i64 (call-leaf k1_plan_live io live)) (path i64 (field-get K1 kernel io 0)))
+    (if (!= e 0) (return (call-leaf k1_reject io ioa args 0 e)))
+    (if (= path 0) (return (call-leaf k1_goto io (offsetof Step aos) 0)))
+    (set! e (call-leaf k1_read_kernel io ioa (+ (field-get K1 args io 0) path)))
+    (if (!= e 0) (return (call-leaf k1_reject io ioa args 1 e)))
+    (call-leaf k1_set_snap io (field-get K1 file io 0) (field-get K1 file_n io 0))
+    (return (call-leaf k1_goto io (offsetof Step kernel) 0))))
+
+;; Step kernel: validates the --kernel snapshot against the running VMM.
+(def- k1_kernel ((io (slice u8 mut)) (ioa i64) (live (slice u8)) (snap (slice u8)) (args (slice u8))) -> i64
+  (let ((e i64 (call-leaf k1_plan_file io snap live)))
+    (if (!= e 0) (return (call-leaf k1_reject io ioa args 1 e)))
+    (return (call-leaf k1_goto io (offsetof Step aos) 0))))
+
+;; Goes back to step s for the baseline image when one was given and this was image 0, else on to `next`.
+(def- k1_each_image ((io (slice u8 mut)) (s i64) (next i64)) -> i64
+  (if (and (= (field-get K1 i io 0) 0) (!= (field-get K1 elf_b io 0) 0))
+    (progn (field-put! K1 i io 0 1) (return (call-leaf k1_goto io s 0))))
+  (field-put! K1 i io 0 0)
+  (return (call-leaf k1_goto io next 0)))
+
+;; Step open: gives direct Alien-S calls a GS block (Alien's x86-64 convention keeps thread state there) and opens the
+;; guest. Without one, bench mode goes on and every other mode exits 77.
+(def- k1_open ((io (slice u8 mut)) (ioa i64)) -> i64
+  (let ((r i64 (linux-syscall 158 0x1001 (+ ioa 0x800))))
+    (if (< r 0) (return (call-leaf k1_err (offsetof Msg prctl) r)))
+    (cond
+      ((!= (field-get K1 no_kvm io 0) 0) (field-put! K1 reason io 0 (offsetof Msg no_kvm)))
+      ((!= (field-get K1 no_guest io 0) 0) (field-put! K1 reason io 0 (field-get K1 no_guest io 0)))
+      (t
+       (set! r (call-leaf k1_open_guest io ioa))
+       ;; The first alarm can interrupt an ioctl; that is a timeout, not a missing KVM.
+       (if (!= (call-leaf k1_check_expired io ioa) 0) (return -1))
+       (if (< r 0) (return r))
+       (if (= r 0)
+         (progn
+           (field-put! K1 kvm_ok io 0 1)
+           (call-leaf k1_set_snap io (field-get K1 file io 0) (field-get K1 file_n io 0))
+           (return (call-leaf k1_goto io (offsetof Step fill) 0))))))
+    (if (= (field-get K1 mode io 0) 0) (return (call-leaf k1_goto io (offsetof Step calibrate) 0)))
+    (call-leaf k1_fail io ioa (offsetof Msg needs_kvm) (+ (offsetof Msg bench) (field-get K1 mode io 0))
+               (field-get K1 reason io 0) 0 0)
+    (return (call-leaf k1_quit io 77))))
+
+;; Step copy_aos: copies image K1.i, whose snapshot is the current window.
+(def- k1_copy_images ((io (slice u8 mut)) (mem (slice u8 mut)) (snap (slice u8))) -> i64
+  (call-leaf k1_copy_aos io mem snap (field-get K1 i io 0))
+  (call-leaf k1_set_snap io (field-get Img bytes io 0x1d00) (field-get Img map_n io 0x1d00))
+  (return (call-leaf k1_each_image io (offsetof Step copy_aos) (offsetof Step mode))))
+
+;; Step mode: boots and attests the guest (nosmap tests that boot itself), then dispatches the KVM-only modes.
+(def- k1_mode ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8))) -> i64
+  (let ((mode i64 (field-get K1 mode io 0)))
+    (if (= mode 5) (return (call-leaf k1_nosmap io ioa mem run)))
+    (let ((r i64 (call-leaf k1_boot_check io ioa mem run)))
+      (if (< r 0) (return r)))
+    (cond
+      ((= mode 2)
+       (let ((r i64 (call-leaf k1_finish io ioa))) (if (!= r 0) (return r)))
+       (call-leaf k1_out io ioa (offsetof Msg ok) 0 0 0)
+       (return (call-leaf k1_quit io 0)))
+      ((= mode 3) (return (call-leaf k1_witness io ioa mem run)))
+      ((= mode 4) (return (call-leaf k1_io_test io ioa mem run))))
+    (return (call-leaf k1_goto io (if (= (field-get K1 khz io 0) 0) (offsetof Step calibrate) (offsetof Step report)) 0))))
+
+;; Waits until ns nanoseconds after t0. Fails when the clock fails or stands still for 2^20 readings.
+(def- k1_spin ((io (slice u8 mut)) (ioa i64) (t0 i64) (ns i64)) -> i64
+  (let ((last i64 t0) (same i64 0))
+    (while (< (- last t0) ns)
+      (let ((now i64 (call-leaf k1_now io ioa 4)))
+        (if (< now 0) (return (call-leaf k1_err (offsetof Msg clock) now)))
+        (set! same (if (> now last) 0 (+ same 1)))
+        (if (= same 0x100000) (return (call-leaf k1_fail io ioa (offsetof Msg stuck_clock) 0 0 0 0)))
+        (if (> now last) (set! last now))))
+    (return 0)))
+
+;; Steps calibrate, spin and khz: TSC rate over 50 ms when KVM does not report it. RDTSC lies inside the clock readings.
+(def- k1_calibrate ((io (slice u8 mut)) (ioa i64) (r i64)) -> i64
+  (let ((s i64 (field-get K1 step io 0)) (now i64 (call-leaf k1_now io ioa 4)) (t0 i64 (field-get K1 t0 io 0))
+        (cycles i64 (- r (field-get K1 c0 io 0))))
+    (if (< now 0) (return (call-leaf k1_err (offsetof Msg clock) now)))
+    (cond
+      ((= s (offsetof Step calibrate))
+       (field-put! K1 t0 io 0 now)
+       (return (call-leaf k1_goto io (offsetof Step spin) 2)))
+      ((= s (offsetof Step spin))
+       (field-put! K1 c0 io 0 r)
+       (let ((e i64 (call-leaf k1_spin io ioa t0 50000000)))
+         (if (< e 0) (return e)))
+       (return (call-leaf k1_goto io (offsetof Step khz) 2))))
+    (if (or (<= now t0) (<= cycles 0)) (return (call-leaf k1_fail io ioa (offsetof Msg stuck_clock) 0 0 0 0)))
+    (field-put! K1 khz io 0 (/ (* cycles 1000000) (- now t0)))
+    (return (call-leaf k1_goto io (offsetof Step report) 0))))
+
+;; Step perror: completes the message of a k1_err failure (id K1.x) with the strerror text in the snapshot window.
+(def- k1_perror ((io (slice u8 mut)) (ioa i64) (snap (slice u8))) -> i64
+  (let ((id i64 (field-get K1 x io 0)))
+    (if (!= id (offsetof Msg path))
+      (progn (call-leaf k1_prefix io) (call-leaf k1_puts io id)))
+    (call-leaf k1_putc io 58)
+    (call-leaf k1_putc io 32)
+    (call-leaf k1_put_slice io snap)
+    (call-leaf k1_putc io 10)
+    (call-leaf k1_flush io ioa 2)
+    (return (call-leaf k1_quit io 1))))
+
+;; exit_group(code).
+(def- k1_exit_now ((code i64)) -> i64
+  (while (= 1 1)
+    (let ((r i64 (linux-syscall 231 code))) (set! r 0)))
+  (return 0))
+
+;; Step exit: stops --timeout, releases the VM, guest RAM, both Alien-S snapshots and the --kernel snapshot, and ends the
+;; process. Status 0 follows a k1_finish, which already stopped --timeout; any other status stands even when that fails.
+;; An alarm that still arrived turns success into status 124.
+(def- k1_exit ((io (slice u8 mut)) (ioa i64)) -> i64
+  (call-leaf k1_disarm io ioa)
+  (call-leaf k1_close_guest io)
+  (call-leaf k1_unmap (field-get K1 file io 0) (field-get K1 file_n io 0))
+  (call-leaf k1_unmap (field-get Img bytes io 0x1c00) (field-get Img map_n io 0x1c00))
+  (call-leaf k1_unmap (field-get Img bytes io 0x1d00) (field-get Img map_n io 0x1d00))
+  (if (= (field-get K1 code io 0) 0) (call-leaf k1_check_expired io ioa))
+  (return (call-leaf k1_exit_now (field-get K1 code io 0))))
+
+;; Runs step K1.step.
+(def- k1_dispatch ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8 mut)) (live (slice u8))
+                   (snap (slice u8 mut)) (args (slice u8)) (r i64)) -> i64
+  (let ((s i64 (field-get K1 step io 0)))
+    (return
+      (cond
+        ((= s (offsetof Step fuzz_ret)) (call-leaf k1_fuzz_ret io ioa r))
+        ((= s (offsetof Step start)) (call-leaf k1_start io ioa args))
+        ((= s (offsetof Step setup)) (call-leaf k1_prepare io ioa args r))
+        ((= s (offsetof Step live)) (call-leaf k1_live io ioa live args))
+        ((= s (offsetof Step kernel)) (call-leaf k1_kernel io ioa live snap args))
+        ((= s (offsetof Step aos)) (call-leaf k1_aos io ioa args))
+        ((= s (offsetof Step check_aos)) (call-leaf k1_aos_checked io ioa args snap))
+        ((= s (offsetof Step open)) (call-leaf k1_open io ioa))
+        ((= s (offsetof Step fill)) (call-leaf k1_fill io mem live snap))
+        ((= s (offsetof Step copy_aos)) (call-leaf k1_copy_images io mem snap))
+        ((= s (offsetof Step mode)) (call-leaf k1_mode io ioa mem run))
+        ((<= s (offsetof Step khz)) (call-leaf k1_calibrate io ioa r))
+        ((= s (offsetof Step report)) (call-leaf k1_report io ioa mem))
+        ((= s (offsetof Step trap)) (call-leaf k1_trap_probes io ioa mem run))
+        ((= s (offsetof Step child)) (call-leaf k1_exit_now 0))
+        ((<= s (offsetof Step leaf_ret)) (call-leaf k1_leaf_checks io ioa r))
+        ((= s (offsetof Step ipra)) (call-leaf k1_ipra io ioa r))
+        ((= s (offsetof Step fuzz)) (call-leaf k1_fuzz io ioa))
+        ((= s (offsetof Step check)) (call-leaf k1_check io ioa mem run))
+        ((= s (offsetof Step check_ret)) (call-leaf k1_check_ret io ioa))
+        ((= s (offsetof Step round)) (call-leaf k1_round io ioa mem run))
+        ((= s (offsetof Step round_ret)) (call-leaf k1_round_ret io ioa))
+        ((= s (offsetof Step linux_ret)) (call-leaf k1_linux_ret io ioa r))
+        ((= s (offsetof Step final)) (call-leaf k1_final io ioa mem))
+        ((= s (offsetof Step mint)) (call-leaf k1_mint io))
+        ((= s (offsetof Step direct_ret))
+         (call-leaf k1_direct_ret io r))
+        ((= s (offsetof Step perror)) (call-leaf k1_perror io ioa snap))
+        (t (call-leaf k1_exit io ioa))))))
+
+;; Step aos: reads image K1.i.
+(def- k1_aos ((io (slice u8 mut)) (ioa i64) (args (slice u8))) -> i64
+  (let ((r i64 (call-leaf k1_read_aos io ioa args (field-get K1 i io 0))))
+    (return (if (< r 0) r (call-leaf k1_goto io (offsetof Step check_aos) 0)))))
+
+;; Step check_aos: validates image K1.i and its offsets, and seals it.
+(def- k1_aos_checked ((io (slice u8 mut)) (ioa i64) (args (slice u8)) (snap (slice u8 mut))) -> i64
+  (let ((r i64 (call-leaf k1_check_aos io ioa args snap (field-get K1 i io 0))))
+    (return (if (< r 0) r (call-leaf k1_each_image io (offsetof Step aos) (offsetof Step open))))))
+
+;; Step fill: guest RAM from the plan (snap is the --kernel snapshot).
+(def- k1_fill ((io (slice u8 mut)) (mem (slice u8 mut)) (live (slice u8)) (snap (slice u8))) -> i64
+  (call-leaf k1_fill_guest io mem live snap)
+  (call-leaf k1_set_snap io (field-get Img bytes io 0x1c00) (field-get Img map_n io 0x1c00))
+  (return (call-leaf k1_goto io (offsetof Step copy_aos) 0)))
+
+;; Step direct_ret: checksum of a timed direct run with result sum r.
+(def- k1_direct_ret ((io (slice u8 mut)) (r i64)) -> i64
+  (if (< (field-get K1 wall io 0) 0) (return (call-leaf k1_err (offsetof Msg clock) (field-get K1 wall io 0))))
+  (field-put! K1 sum io 0 (call-leaf k1_fold io 0x1000 r))
+  (return (call-leaf k1_goto io (field-get K1 cont io 0) 0)))
+
+;; One step of the VMM (see the top of this file). The windows are the K1 words mem, run, live, snap and args.
+(def k1_step ((io (slice u8 mut)) (ioa i64) (mem (slice u8 mut)) (run (slice u8 mut)) (live (slice u8))
+              (snap (slice u8 mut)) (args (slice u8)) (r i64)) -> i64
+  (let ((op i64 (call-leaf k1_dispatch io ioa mem run live snap args r)))
+    (if (or (= op -1) (!= (call-leaf k1_check_expired io ioa) 0))
+      (return (call-leaf k1_goto io (offsetof Step exit) 0)))
+    (if (>= op 0) (return op))
+    (field-put! K1 x io 0 (shr (- 0 op) 12))
+    (field-put! K1 a0 io 0 (bit-and (- 0 op) 4095))
+    (return (call-leaf k1_goto io (offsetof Step perror) 3))))

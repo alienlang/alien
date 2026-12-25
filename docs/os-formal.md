@@ -8,7 +8,7 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
   - **Hand-written Init-only proof suite** (`bench/verify/os/*.lean`, 6 modules): **215 public theorems** (**389 total** including 174 `private` helpers), covering **38/38 headline invariants**, with `0 sorry`, `0 sorryAx`, and `0` warnings.
   - **Exact declaration enforcement:** the gate enforces exact counts, requires all headline names and the public T23..T26, T27..T30, T31..T34, and T35..T38 witnesses, and matches all **215/215** public declarations to their `#print axioms` reports by name and order.
   - **Drift checks:** the runner verifies 16 inventory claims across this guide, the OS [design](designs/os/alien-os-design.md), [API](os.md), [example README](../examples/alien_os/README.md), and broader proof summaries.
-  - **Implementation anchors:** the runner requires 382 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
+  - **Implementation anchors:** the runner requires 390 whitespace-normalized source fragments covering T19..T38; the T35..T38 pins quote whole definitions or guards with their neighbors, never test assertions. These pins catch source edits; they do not establish binary refinement.
   - **Direct Alien-to-Lean extraction** ([`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln)):
     - **22 pure (`--caps none`) contracts** discharged by **22 contract theorems** (`0 sorry`) via `build/alien --verify`.
     - **231 VCs / 169 kernel certificates** via `build/alien --verify-native`.

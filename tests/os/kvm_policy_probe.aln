@@ -1,4 +1,4 @@
-;;; Strict native test of the production K1, K3 and K4 header-only host policies. The suite links
+;;; Strict native test of the production K1 (Typed Alien-S), K3 and K4 (header-only) host policies. The suite links
 ;;; the common entry points to the selected VMM's actual helpers, not a model of their decisions.
 
 (extern-c allowed "probe_allowed" ((port u32) (dir u32) (size u32) (count u32)) -> i32)
