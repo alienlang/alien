@@ -1,0 +1,85 @@
+#!/usr/bin/env alien-run
+;;; bench/web/run_web_bench.aln -- Head-to-head benchmark of AlienWeb against C -O3, Go and Node.js.
+;;; Runs W1, W3, W4 (default and 64 KiB nursery) and W8a with a fresh loopback server per sample, checks every
+;;; checksum, and prints the median-throughput sample of each arm with its latency and server VmHWM.
+;;; Usage: build/alien-run --lib-dir lib bench/web/run_web_bench.aln [--help]
+(import sh :as sh)
+(import web_bench_common :as wb)
+
+;; Help text; the settings are environment variables, as in the other bench/web scripts.
+(def- usage () -> str
+  (cat "Usage: build/alien-run --lib-dir lib bench/web/run_web_bench.aln [--help]\n\n"
+       "AlienWeb vs C -O3, Go and Node.js on W1, W3, W4 and W8a. Go is required for the load generator.\n"
+       "Environment:\n"
+       "  RUNS=5          samples per arm; the median by throughput is reported\n"
+       "  WORKERS=4       AlienWeb and C workers (1..64); Go and Node.js are fixed at 4 and skipped otherwise\n"
+       "  WORKLOADS=...   comma list of w1, w3, w4, w8a (default: all)\n"
+       "  ALIEN_ONLY=1    run only the AlienWeb arms\n"
+       "  SKIP_C=1, SKIP_GO=1, SKIP_NODE=1   leave out one rival\n"
+       "  TIMEOUT=<secs>  limit each build and load generator run (default: no extra limit)\n"
+       "  WORK_DIR=<dir>  parent of the private scratch directory (default: TMPDIR, else /tmp)"))
+
+;; Resolved settings.
+(struct Cfg (runs i64) (workers i64) (workloads (list wb/Workload)) (alien-only bool)
+        (skip-c bool) (skip-go bool) (skip-node bool) (limit (list str)))
+
+;; Read and validate every setting before anything is built.
+(def- load-cfg () -> Cfg (!fs-ro !exec !try)
+  (make-cfg (wb/env-count "RUNS" "5" 1000000) (wb/env-count "WORKERS" "4" 64) (wb/parse-workloads) (wb/env-flag "ALIEN_ONLY")
+    (wb/env-flag "SKIP_C") (wb/env-flag "SKIP_GO") (wb/env-flag "SKIP_NODE") (wb/time-limit)))
+
+;; Reason why a rival is left out, or "" to run it. path is its tool, or nil when missing.
+(def- skip-reason ((cfg Cfg) (tool str) (path (? str)) (flag str) (skipped bool) (fixed bool)) -> str
+  (cond
+    ((cfg-alien-only cfg) "ALIEN_ONLY=1")
+    (skipped (cat flag "=1"))
+    ((and fixed (not (fx= (cfg-workers cfg) 4))) "WORKERS is not 4 and this server always runs 4 workers")
+    ((null path) (cat tool " not found"))
+    (t "")))
+
+;; Build one rival when it runs, or print why it does not.
+(def- rival ((work str) (label str) (why str) (build (list str)) (arm wb/Arm)) -> (list wb/Arm) (!io !fs-ro !exec)
+  (cond
+    ((not (equal why "")) (print (cat "[SKIP] " label ": " why)) nil)
+    ((null build) (list arm))
+    (t (wb/run-checked work (cat "build of " label) build) (list arm))))
+
+;; AlienWeb arms: the default nursery everywhere, and the 64 KiB nursery on W4.
+(def- alien-arms ((cfg Cfg) (bin str)) -> (list wb/Arm)
+  (let ((env (list "/usr/bin/env" (cat "ALIEN_ACR_WORKERS=" (str (cfg-workers cfg))))))
+    (list (wb/raw-arm "AlienWeb-O2" (append env (list bin "--")) "kv" nil)
+          (wb/make-arm "AlienWeb-O2-N64" (map "w4" (append env (list "ALIEN_ACR_NURSERY_KB=64" bin "--" "http" "0")))))))
+
+;; Build all arms in work, then measure them.
+(def- run-all ((cfg Cfg) (go str) (work str)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((lim (cfg-limit cfg))
+         (gcc (wb/find-on-path "gcc"))
+         (node (wb/find-node work))
+         (out (lambda ((name str)) -> str (cat work "/" name))))
+    (print "Building AlienWeb benchmark binary (--acr --strict-types -O2)...")
+    (wb/run-checked work "build of bench_web_alien" (append lim (wb/alien-argv "bench/web/bench_web_alien.aln" (out "bench_web_alien"))))
+    (wb/run-checked work "build of the load generator" (append lim (list go "build" "-o" (out "loadgen") "bench/web/loadgen.go")))
+    (let* ((c (rival work "C-gcc-O3" (skip-reason cfg "gcc" gcc "SKIP_C" (cfg-skip-c cfg) nil)
+                (append lim (list (or gcc "gcc") "-O3" "-pthread" "bench/web/bench_web_c.c" "-o" (out "bench_web_c")))
+                (wb/raw-arm "C-gcc-O3" (list (out "bench_web_c")) "http" (list (str (cfg-workers cfg))))))
+           (g (rival work "Go" (skip-reason cfg "go" go "SKIP_GO" (cfg-skip-go cfg) t)
+                (append lim (list go "build" "-o" (out "bench_web_go") "bench/web/bench_web_go.go"))
+                (wb/raw-arm "Go" (list (out "bench_web_go")) "http" nil)))
+           (n (rival work "Node.js" (skip-reason cfg "node" node "SKIP_NODE" (cfg-skip-node cfg) t) nil
+                (wb/raw-arm "Node.js" (list (or node "node") "bench/web/bench_web_node.mjs") "http" nil))))
+      (wb/run-suites
+        (wb/make-suite work (cfg-runs cfg) (append lim (list (out "loadgen"))) 18 100 (cfg-workers cfg) "" "")
+        (cfg-workloads cfg) (append (alien-arms cfg (out "bench_web_alien")) (append c (append g n)))))))
+
+;; Check the two required tools, then run in a scratch directory. A missing Go skips the suite with status 0.
+(def- run () -> i64 (!io !fs !exec !try !actors)
+  (let ((cfg (load-cfg))
+        (go (wb/find-on-path "go")))
+    (cond
+      ((not (sh/exec-p "build/alien")) (print-err "error: build/alien not found; run make build/alien first") 1)
+      ((null go) (print "[SKIP] loadgen/Go: go not found") 0)
+      (t (wb/with-scratch "alien-web-bench" (lambda ((work str)) -> i64 (run-all cfg go work)))))))
+
+;; Script entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (wb/bench-main (usage) (lambda () -> i64 (run))))

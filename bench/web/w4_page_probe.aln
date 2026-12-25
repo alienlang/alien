@@ -1,0 +1,72 @@
+;;; bench/web/w4_page_probe.aln -- Fetch one page from 127.0.0.1 and print the SHA-256 of its normalized body.
+;;; run_stacks_bench.aln uses it to compare W4 pages of all stacks although their template engines spell quotes
+;;; differently: &#34; becomes &quot; and &#39; becomes &#x27; before hashing. It is a separate program because TCP
+;;; clients need the ACR runtime:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/w4_page_probe.aln --out-elf <probe>
+;;;   <probe> -- <port> <path>
+(import acr_net :only (acr-tcp-connect-opt acr-tcp-read-opt acr-tcp-write-opt acr-tcp-close))
+(import crypto :as crypto)
+
+;; Largest accepted response; a W4 page is about 20 KiB.
+(def- max-bytes () -> i64 4194304)
+
+;; Replace every occurrence of old with new.
+(def- replace-all ((s str) (pos i64) (old str) (new str) (acc (list str))) -> str
+  (let ((hit (string-find s old pos)))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub s pos (len s)) acc)))
+      (replace-all s (fx+ hit (len old)) old new (cons new (cons (sub s pos hit) acc))))))
+
+;; Content-Length of a lowercased header block, or -1 when it is absent (the body then ends at EOF).
+(def- content-length ((head str)) -> i64
+  (let ((hit (string-find head "\r\ncontent-length:" 0)))
+    (if (fx< hit 0) -1
+      (let* ((from (fx+ hit 17))
+             (n (parse-lisp (sub head from (string-find head "\r\n" from)))))
+        (if (and (not (null n)) (null (cdr n)) (numberp (car n)) (>= (car n) 0) (<= (car n) (max-bytes))) (car n)
+          (error "invalid Content-Length"))))))
+
+;; Body of a complete 200 response, or nil while more bytes are needed; eof marks the end of the stream.
+(def- body-of ((raw str) (eof bool)) -> (? str)
+  (let ((split (string-find raw "\r\n\r\n" 0)))
+    (cond
+      ((fx< split 0) (if eof (error "connection closed inside the response header") nil))
+      ((not (fx= (string-find raw " 200 " 0) 8)) (error (cat "unexpected status: " (sub raw 0 (string-find raw "\r\n" 0)))))
+      (t (let* ((from (fx+ split 4))
+                (want (content-length (string-downcase (sub raw 0 from)))))
+           (cond
+             ((fx< want 0) (if eof (sub raw from (len raw)) nil))
+             ((fx>= (len raw) (fx+ from want)) (sub raw from (fx+ from want)))
+             (eof (error "connection closed inside the response body"))
+             (t nil)))))))
+
+;; Read until the body is complete; a stalled or oversized response is an error.
+(def- read-body ((fd i64) (raw str)) -> str !io
+  (let ((done (body-of raw nil)))
+    (if (not (null done))
+      done
+      (let ((chunk (acr-tcp-read-opt fd 65536 5000)))
+        (cond
+          ((null chunk) (error "read timed out or failed"))
+          ((equal chunk "") (let ((rest (body-of raw t))) (if (null rest) (error "incomplete response") rest)))
+          ((fx> (fx+ (len raw) (len chunk)) (max-bytes)) (error "response too large"))
+          (t (read-body fd (cat raw chunk))))))))
+
+;; HTTP/1.0 keeps the response free of chunked framing.
+(def- fetch ((port i64) (path str)) -> str !io
+  (let ((fd (acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd)
+      (error "connect failed")
+      (let* ((sent (acr-tcp-write-opt fd (cat "GET " path " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") 5000))
+             (body (if (null sent) (error "write failed") (read-body fd ""))))
+        (acr-tcp-close fd)
+        (if (equal body "") (error "empty body") body)))))
+
+;; Print the digest and return 0; any failure raises, which exits nonzero.
+(def xa-cli-main () -> i64 !io
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 3))
+      (progn (print-err "usage: w4_page_probe -- <port> <path>") 2)
+      (let ((body (fetch (int (nth 1 args)) (nth 2 args))))
+        (print (crypto/sha256-hex (replace-all (replace-all body 0 "&#34;" "&quot;" nil) 0 "&#39;" "&#x27;" nil)))
+        0))))

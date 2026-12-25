@@ -1,0 +1,825 @@
+;;; bench/web/web_bench_common.aln -- Shared helpers of the three AlienWeb benchmark runners
+;;; (run_web_bench.aln, run_stacks_bench.aln, run_extended_bench.aln):
+;;;   - pure sample parsing, medians, checksum groups and option parsing
+;;;   - PATH tool discovery, checked commands and private scratch directories
+;;;   - server lifecycle: spawn in a fresh session, wait for "READY <port>", sample VmHWM, stop the whole tree
+;;;   - a detached watchdog that waits for a signal to kill the runner or its launcher, then stops everything the run
+;;;     started (servers, load generators, compilers, tool probes) and removes the scratch directory
+;;; A process is always identified by pid AND start time, so a recycled pid is never signalled. Trees come from
+;;; /proc/<pid>/stat (parent and session ids): /proc/<pid>/task/<tid>/children needs CONFIG_PROC_CHILDREN, which many
+;;; kernels leave out, and a missing file there would look like "no children".
+;;; Compiles with --strict-types, so it imports sh and result but not the gradual str, cli and testkit modules.
+
+(module web_bench_common
+  (import result :as res)
+  (import result_io :as rio)
+  (import sh :as sh)
+  (import binfmt_wire :only (sort-list))
+  (export tokens starts-with has-item find-from field sample-checksum decimal-p hex-p median-line median-value fmt-ratio3 table-bullets
+          parse-stat proc-pid proc-start proc-sid proc-ppid proc-dead proc-get proc-tree signal! stop-tree! tree-hwm-kb
+          env-or env-count env-flag env-names time-limit find-on-path find-tool find-node alien-argv nap
+          run-job run-checked run-logged run-filtered
+          Proc make-proc Server server-pid server-root spawn-server! wait-ready! stop-server! with-server!
+          Workload workload-mode workload-title workload-clients workload-reqs core-workloads parse-workloads
+          Arm make-arm arm-label http-arm raw-arm Suite make-suite run-suites
+          usage-error-p with-scratch bench-main)
+
+  (type StrList (list str))
+  ;; Workload mode or checksum group -> checksum that every later sample must repeat.
+  (type Refs (map str str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure text helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Index of the first byte at or after i that is in seps, or the end of s.
+  (def- token-end ((s str) (i i64) (seps str)) -> i64
+    (if (or (fx>= i (len s)) (fx>= (bytes-find-byte seps 0 (byte s i)) 0)) i (token-end s (fx+ i 1) seps)))
+
+  (def- tokens-loop ((s str) (i i64) (seps str) (acc StrList)) -> StrList
+    (if (fx>= i (len s))
+      (reverse acc)
+      (let ((e (token-end s i seps)))
+        (tokens-loop s (fx+ e 1) seps (if (fx= e i) acc (cons (sub s i e) acc))))))
+
+  ;; Split s at every byte of seps, dropping empty pieces ("\n" gives lines, " \t\r\n" gives words).
+  (def tokens ((s str) (seps str)) -> StrList
+    (tokens-loop s 0 seps nil))
+
+  ;; True when s begins with prefix.
+  (def starts-with ((s str) (prefix str)) -> bool
+    (and (fx>= (len s) (len prefix)) (string-eq-at s 0 prefix)))
+
+  ;; True when xs holds x.
+  (def has-item ((x str) (xs StrList)) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (has-item x (cdr xs)))))
+
+  ;; First item that begins with prefix, or nil.
+  (def find-from ((prefix str) (xs StrList)) -> (? str)
+    (cond ((null xs) nil) ((starts-with (car xs) prefix) (car xs)) (t (find-from prefix (cdr xs)))))
+
+  ;; Value of the exact key in a "k=v k=v" line, or "" when it is absent.
+  (def field ((line str) (key str)) -> str
+    (let ((hit (find-from (cat key "=") (tokens line " \t\r\n"))))
+      (if (null hit) "" (sub hit (fx+ (len key) 1) (len hit)))))
+
+  ;; Checksum to compare between samples, or "" when it is missing. HTTP modes need the order-binding digest, because the
+  ;; plain sum cannot see swapped responses; only raw-TCP W3 has just the plain sum.
+  (def sample-checksum ((mode str) (line str)) -> str
+    (field line (if (equal mode "w3") "checksum" "ordered_checksum")))
+
+  (def- all-in-p ((s str) (i i64) (chars str)) -> bool
+    (cond ((fx>= i (len s)) t) ((fx< (bytes-find-byte chars 0 (byte s i)) 0) nil) (t (all-in-p s (fx+ i 1) chars))))
+
+  ;; True for a non-empty string of ASCII digits.
+  (def- digits-p ((s str)) -> bool
+    (and (fx> (len s) 0) (all-in-p s 0 "0123456789")))
+
+  ;; True for digits with an optional fraction ("12", "12.5"): the only number format the clients print.
+  (def decimal-p ((s str)) -> bool
+    (let ((dot (bytes-find-byte s 0 46)))
+      (if (fx< dot 0) (digits-p s) (and (digits-p (sub s 0 dot)) (digits-p (sub s (fx+ dot 1) (len s)))))))
+
+  ;; True for a non-empty hexadecimal string.
+  (def hex-p ((s str)) -> bool
+    (and (fx> (len s) 0) (all-in-p s 0 "0123456789abcdefABCDEF")))
+
+  ;; Parse 1..9 digits into a positive integer no larger than hi, else nil.
+  (def- parse-count ((s str) (hi i64)) -> (? i64)
+    (if (and (digits-p s) (fx<= (len s) 9))
+      (let ((n (int s))) (if (and (fx>= n 1) (fx<= n hi)) n nil))
+      nil))
+
+  ;; Pair every line with its numeric key, newest first.
+  (def- keyed-lines ((lines StrList) (key str) (acc (list (pair f64 str)))) -> (list (pair f64 str))
+    (if (null lines)
+      acc
+      (let ((v (field (car lines) key)))
+        (if (decimal-p v)
+          (keyed-lines (cdr lines) key (cons (cons (f64 v) (car lines)) acc))
+          (error (cat "FAIL: sample has no numeric " key ": " (car lines)))))))
+
+  ;; Lines in ascending key order, equal keys in input order (stable O(n log n) merge sort).
+  (def- sort-by-field ((lines StrList) (key str)) -> (list (pair f64 str))
+    (sort-list (reverse (keyed-lines lines key nil))
+      (lambda ((a (pair f64 str)) (b (pair f64 str))) -> bool (not (f64< (car b) (car a))))))
+
+  ;; Sample with the median value of key (the lower middle one for an even count), so the printed latency, memory
+  ;; and throughput all come from one real run.
+  (def median-line ((lines StrList) (key str)) -> str
+    (if (null lines)
+      (error "FAIL: no samples")
+      (cdr (nth (fx/ (fx- (len lines) 1) 2) (sort-by-field lines key)))))
+
+  ;; Median of one key alone, as printed by the client.
+  (def median-value ((lines StrList) (key str)) -> str
+    (field (median-line lines key) key))
+
+  ;; a/b with three decimals and an "x" suffix; both must be positive decimals.
+  (def fmt-ratio3 ((a str) (b str)) -> str
+    (let* ((milli (f64->int (f64-floor (f64+ (f64* (f64/ (f64 a) (f64 b)) 1000.0) 0.5))))
+           (frac (str (fx+ 1000 (fxmod milli 1000)))))
+      (cat (str (fx/ milli 1000)) "." (sub frac 1 4) "x")))
+
+  ;; Split s at every byte of seps and keep empty pieces, so blank lines and empty table cells survive.
+  (def- pieces ((s str) (i i64) (seps str) (acc StrList)) -> StrList
+    (let* ((e (token-end s i seps))
+           (next (cons (sub s i e) acc)))
+      (if (fx>= e (len s)) (reverse next) (pieces s (fx+ e 1) seps next))))
+
+  ;; s without outer blanks and with single inner ones.
+  (def- squeeze ((s str)) -> str
+    (string-join (tokens s " \t\r") " "))
+
+  ;; Cells of one "| a | b |" row. The first piece is the empty text before the leading '|'.
+  (def- row-cells ((cells StrList) (acc StrList)) -> StrList
+    (cond ((null cells) (reverse acc))
+          ((and (null (cdr cells)) (equal (squeeze (car cells)) "")) (reverse acc))
+          (t (row-cells (cdr cells) (cons (squeeze (car cells)) acc)))))
+
+  ;; True for the "| --- | ---: |" row below a table header.
+  (def- rule-row-p ((cells StrList)) -> bool
+    (or (null cells) (and (fx> (len (car cells)) 0) (all-in-p (car cells) 0 "-:") (rule-row-p (cdr cells)))))
+
+  ;; One data row as a bullet for its first column with the other columns nested below it.
+  (def- row-bullets ((header StrList) (cells StrList) (lead str) (acc StrList)) -> StrList
+    (if (null cells)
+      acc
+      (row-bullets (if (null header) nil (cdr header)) (cdr cells) "  - "
+        (cons (cat lead (if (null header) "" (cat (car header) ": ")) (car cells)) acc))))
+
+  (def- bullets-loop ((lines StrList) (header StrList) (acc StrList)) -> StrList
+    (cond
+      ((null lines) (reverse acc))
+      ((not (starts-with (squeeze (car lines)) "|"))
+       (bullets-loop (cdr lines) nil (cons (car lines) acc)))
+      (t
+       (let ((cells (row-cells (cdr (pieces (squeeze (car lines)) 0 "|" nil)) nil)))
+         (cond ((null header) (bullets-loop (cdr lines) cells acc))
+               ((rule-row-p cells) (bullets-loop (cdr lines) header acc))
+               (t (bullets-loop (cdr lines) header (row-bullets header cells "- " acc))))))))
+
+  ;; Text with every Markdown table rewritten as nested "column: value" bullets and all other lines unchanged.
+  (def table-bullets ((text str)) -> str
+    (string-join (bullets-loop (pieces text 0 "\n" nil) nil nil) "\n"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Processes, identified by pid and start time
+  ;; ---------------------------------------------------------------------------
+
+  ;; One /proc/<pid>/stat row; start is the start time in clock ticks since boot, dead marks a zombie.
+  (struct Proc (pid i64) (ppid i64) (sid i64) (start i64) (dead bool))
+  (type Procs (list Proc))
+
+  (def- last-byte ((s str) (b i64) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) b)) i (last-byte s b (fx- i 1))))
+
+  ;; Parse a stat row. The command name may itself hold spaces and ')', so fields start after the last ')'.
+  (def parse-stat ((text str)) -> (? Proc)
+    (let* ((close (last-byte text 41 (fx- (len text) 1)))
+           (pid-s (if (fx< close 0) nil (tokens (sub text 0 close) " ")))
+           (rest (if (fx< close 0) nil (tokens (sub text (fx+ close 1) (len text)) " \n"))))
+      (if (or (null pid-s) (fx< (len rest) 20))
+        nil
+        (make-proc (int (car pid-s)) (int (nth 1 rest)) (int (nth 3 rest)) (int (nth 19 rest))
+          (has-item (car rest) (list "Z" "X" "x"))))))
+
+  ;; File content, or "" when it cannot be read (a process can exit between readdir and open).
+  (def- read-or-empty ((path str)) -> str (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file path)))
+      ((res/Ok s) s)
+      ((res/Err _e) "")))
+
+  ;; Current row of one pid, or nil once it is gone.
+  (def proc-get ((pid i64)) -> (? Proc) (!fs-ro !try)
+    (parse-stat (read-or-empty (cat "/proc/" (str pid) "/stat"))))
+
+  ;; Rows of the listed /proc entries, without the calling process: nothing here may ever stop its own caller.
+  (def- proc-rows ((names StrList) (self i64) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null names)
+      acc
+      (let ((p (if (digits-p (car names)) (proc-get (int (car names))) nil)))
+        (proc-rows (cdr names) self (if (or (null p) (fx= (proc-pid p) self)) acc (cons p acc))))))
+
+  (def- pid-in-p ((pid i64) (ps Procs)) -> bool
+    (cond ((null ps) nil) ((fx= pid (proc-pid (car ps))) t) (t (pid-in-p pid (cdr ps)))))
+
+  ;; True when p is a child of a found process or belongs to the session one of them leads.
+  (def- belongs-p ((p Proc) (found Procs)) -> bool
+    (cond ((null found) nil)
+          ((and (or (fx= (proc-ppid p) (proc-pid (car found))) (fx= (proc-sid p) (proc-pid (car found))))
+                (fx>= (proc-start p) (proc-start (car found)))) t)
+          (t (belongs-p p (cdr found)))))
+
+  ;; One pass over the table: move every process that belongs to a known one into found.
+  (def- grow-tree ((todo Procs) (found Procs) (left Procs)) -> (pair Procs Procs)
+    (cond ((null todo) (cons found left))
+          ((pid-in-p (proc-pid (car todo)) found) (grow-tree (cdr todo) found left))
+          ((belongs-p (car todo) found) (grow-tree (cdr todo) (cons (car todo) found) left))
+          (t (grow-tree (cdr todo) found (cons (car todo) left)))))
+
+  (def- close-tree ((todo Procs) (found Procs)) -> Procs
+    (let* ((next (grow-tree todo found nil))
+           (grown (car next)))
+      (if (fx= (len grown) (len found)) grown (close-tree (cdr next) grown))))
+
+  ;; Drop every process whose pid now belongs to another one. An exited process stays, because the session it led can
+  ;; outlive it, and the kernel never reuses the id of a live session.
+  (def- without-reused ((ps Procs) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null ps)
+      acc
+      (let ((now (proc-get (proc-pid (car ps)))))
+        (without-reused (cdr ps) (if (or (null now) (fx= (proc-start now) (proc-start (car ps)))) (cons (car ps) acc) acc)))))
+
+  ;; All live processes among roots, their descendants, and the members of the sessions any of them leads (these
+  ;; survive a dead intermediate parent).
+  (def- proc-family ((roots Procs)) -> Procs (!fs-ro !try)
+    (let ((rows (proc-rows (sys-readdir "/proc") (proc-pid (self-proc)) nil)))
+      (without-gone (close-tree rows (without-reused roots nil)) nil)))
+
+  ;; Live processes of one tree.
+  (def proc-tree ((root Proc)) -> Procs (!fs-ro !try)
+    (proc-family (list root)))
+
+  ;; This process, from its own stat row.
+  (def- self-proc () -> Proc (!fs-ro !try)
+    (let ((p (parse-stat (read-or-empty "/proc/self/stat"))))
+      (if (null p) (error "FAIL: cannot read /proc/self/stat") p)))
+
+  ;; True while the same process (not a later one with its pid) runs and is not a zombie.
+  (def- alive-p ((p Proc)) -> bool (!fs-ro !try)
+    (let ((now (proc-get (proc-pid p))))
+      (and (not (null now)) (fx= (proc-start now) (proc-start p)) (not (proc-dead now)))))
+
+  (def- without-gone ((ps Procs) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null ps) acc (without-gone (cdr ps) (if (alive-p (car ps)) (cons (car ps) acc) acc))))
+
+  (def- pid-strings ((ps Procs) (acc StrList)) -> StrList
+    (if (null ps) acc (pid-strings (cdr ps) (cons (str (proc-pid (car ps))) acc))))
+
+  ;; Send sig ("TERM", "KILL", "STOP", "CONT") to the listed processes that are still the same ones.
+  (def signal! ((sig str) (ps Procs)) -> bool (!fs-ro !exec !try)
+    (let ((live (without-gone ps nil)))
+      (if (null live)
+        t
+        (progn
+          (sys-exec (append (list "/bin/sh" "-c" "kill -s \"$0\" \"$@\" 2>/dev/null" sig) (pid-strings live nil)) "")
+          t))))
+
+  ;; Sleep without a subprocess: no message is ever sent to the main actor.
+  (def nap ((ms i64)) -> bool !actors
+    (progn (recv-timeout ms) t))
+
+  (def- wait-gone ((ps Procs) (ms i64)) -> Procs (!fs-ro !try !actors)
+    (let ((live (without-gone ps nil)))
+      (if (or (null live) (fx<= ms 0)) live (progn (nap 20) (wait-gone live (fx- ms 20))))))
+
+  ;; Keep one entry per pid of two process lists.
+  (def- union-procs ((xs Procs) (ys Procs)) -> Procs
+    (cond ((null xs) ys)
+          ((pid-in-p (proc-pid (car xs)) ys) (union-procs (cdr xs) ys))
+          (t (union-procs (cdr xs) (cons (car xs) ys)))))
+
+  ;; Items of xs whose pid is not in ys.
+  (def- new-procs ((xs Procs) (ys Procs) (acc Procs)) -> Procs
+    (cond ((null xs) acc)
+          ((pid-in-p (proc-pid (car xs)) ys) (new-procs (cdr xs) ys acc))
+          (t (new-procs (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; SIGSTOP a family until it has no running member left, and return it. A stopped parent cannot start another child
+  ;; or exit, so no process can slip out between the snapshot and the final signal.
+  (def- freeze! ((roots Procs) (stopped Procs) (tries i64)) -> Procs (!fs-ro !exec !try)
+    (let* ((live (proc-family (union-procs stopped roots)))
+           (fresh (new-procs live stopped nil)))
+      (if (or (null fresh) (fx<= tries 0)) live (progn (signal! "STOP" fresh) (freeze! roots live (fx- tries 1))))))
+
+  (def- kill-until-gone ((known Procs) (tries i64)) -> bool (!fs-ro !exec !try !actors)
+    (let ((live (freeze! known nil 100)))
+      (cond
+        ((null live) t)
+        ((fx<= tries 0) (error (cat "FAIL: processes survived SIGKILL: " (format-sexp (pid-strings live nil)))))
+        (t (signal! "KILL" live) (nap 20) (kill-until-gone (union-procs live known) (fx- tries 1))))))
+
+  ;; Stop the listed processes and all their descendants: SIGTERM, up to grace-ms to exit (0 skips both), then SIGKILL
+  ;; until nothing is left. Raises if a process outlives five seconds of SIGKILL.
+  (def- stop-procs! ((roots Procs) (grace-ms i64)) -> bool (!fs-ro !exec !try !actors)
+    (let ((ps (freeze! roots nil 100)))
+      (if (fx> grace-ms 0) (progn (signal! "TERM" ps) (signal! "CONT" ps) (wait-gone ps grace-ms)) nil)
+      (kill-until-gone (union-procs ps roots) 250)))
+
+  ;; Stop one process tree.
+  (def stop-tree! ((root Proc) (grace-ms i64)) -> bool (!fs-ro !exec !try !actors)
+    (stop-procs! (list root) grace-ms))
+
+  ;; Sum VmHWM (KiB) over a process list; a process that exited contributes nothing.
+  (def- sum-hwm ((ps Procs) (acc i64)) -> i64 (!fs-ro !try)
+    (if (null ps)
+      acc
+      (let* ((line (find-from "VmHWM:" (tokens (read-or-empty (cat "/proc/" (str (proc-pid (car ps))) "/status")) "\n")))
+             (kb (if (null line) 0 (int (nth 1 (tokens line " \t"))))))
+        (sum-hwm (cdr ps) (fx+ acc kb)))))
+
+  ;; Peak memory of a server tree in KiB. Pages shared by forked workers count once per process, so this is an upper
+  ;; bound for multi-process stacks. A missing value is an error, never a 0 in the results.
+  (def tree-hwm-kb ((root Proc)) -> i64 (!fs-ro !try)
+    (let ((kb (sum-hwm (proc-tree root) 0)))
+      (if (fx> kb 0) kb (error (cat "FAIL: no VmHWM for server pid " (str (proc-pid root)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Environment, tools and commands
+  ;; ---------------------------------------------------------------------------
+
+  ;; Raise a usage error, which bench-main turns into exit status 2.
+  (def- (usage-error a) ((msg str)) -> a
+    (error (cat "usage: " msg)))
+
+  ;; True when a caught message came from usage-error.
+  (def usage-error-p ((msg str)) -> bool
+    (starts-with msg "usage: "))
+
+  ;; Environment value; unset and empty both give the default, like ${NAME:-default}.
+  (def env-or ((name str) (dflt str)) -> str !exec
+    (let ((v (sh/getenv name)))
+      (if (or (null v) (equal v "")) dflt v)))
+
+  ;; Positive integer setting, at most hi. Anything else is a usage error.
+  (def env-count ((name str) (dflt str) (hi i64)) -> i64 !exec
+    (let ((n (parse-count (env-or name dflt) hi)))
+      (if (null n) (usage-error (cat name " must be an integer from 1 to " (str hi))) n)))
+
+  ;; Switch that accepts only 1 (on) and 0 (off, the default).
+  (def env-flag ((name str)) -> bool !exec
+    (let ((v (env-or name "0")))
+      (cond ((equal v "1") t) ((equal v "0") nil) (t (usage-error (cat name " must be 0 or 1"))))))
+
+  (def- match-names ((name str) (wanted StrList) (known StrList) (acc StrList)) -> StrList
+    (if (null wanted)
+      acc
+      (let ((hit (find-name (car wanted) known)))
+        (if (null hit)
+          (usage-error (cat name ": unknown value " (car wanted) " (known: " (string-join known " ") ")"))
+          (match-names name (cdr wanted) known (cons hit acc))))))
+
+  ;; Item equal to x ignoring ASCII case, or nil.
+  (def- find-name ((x str) (xs StrList)) -> (? str)
+    (cond ((null xs) nil) ((equal (string-downcase x) (string-downcase (car xs))) (car xs)) (t (find-name x (cdr xs)))))
+
+  ;; Comma- or space-separated selection from known names, ignoring case. Unset or empty selects all; a value made only
+  ;; of separators is an error, because it asks for a selection but names nothing.
+  (def env-names ((name str) (known StrList)) -> StrList !exec
+    (let* ((raw (env-or name ""))
+           (wanted (tokens raw ", ")))
+      (cond
+        ((equal raw "") known)
+        ((null wanted) (usage-error (cat name " names nothing (known: " (string-join known " ") ")")))
+        (t (match-names name wanted known nil)))))
+
+  ;; True for an executable regular file; an unsearchable PATH directory counts as a miss.
+  (def- exe-p ((path str)) -> bool (!fs-ro !try)
+    (match (rio/try-result (lambda () -> bool (and (sh/file-p path) (sh/exec-p path))))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil)))
+
+  (def- find-in-dirs ((name str) (dirs StrList)) -> (? str) (!fs-ro !try)
+    (cond
+      ((null dirs) nil)
+      ((and (starts-with (car dirs) "/") (exe-p (cat (car dirs) "/" name))) (cat (car dirs) "/" name))
+      (t (find-in-dirs name (cdr dirs)))))
+
+  ;; First absolute PATH entry holding an executable name, or nil. sh/which looks in /usr/bin before PATH, which would
+  ;; benchmark a different toolchain than the one the caller put first.
+  (def find-on-path ((name str)) -> (? str) (!fs-ro !exec !try)
+    (find-in-dirs name (tokens (env-or "PATH" "") ":")))
+
+  ;; Tool from an override variable, else from PATH. A bare override is looked up on PATH; one that names a path is
+  ;; returned unchecked, so a wrong path fails its build instead of looking like a missing tool.
+  (def find-tool ((override str) (name str)) -> (? str) (!fs-ro !exec !try)
+    (let ((v (env-or override "")))
+      (cond
+        ((equal v "") (find-on-path name))
+        ((fx>= (bytes-find-byte v 0 47) 0) v)
+        (t (let ((hit (find-on-path v))) (if (null hit) v hit))))))
+
+  ;; Prefix that gives argv its own session (when setsid is installed) without changing its pid.
+  (def- in-session ((argv StrList)) -> StrList (!fs-ro !exec)
+    (let ((setsid (sh/sys-which "setsid")))
+      (if (null setsid) argv (cons setsid argv))))
+
+  ;; Shell text that names <work> in the environment of a job or server, where the watchdog looks for orphans, and moves
+  ;; its temporary files there, so a killed compiler leaves none behind.
+  (def- mark-env () -> str
+    "export ALIEN_WEB_BENCH_WORK=\"$1\" TMPDIR=\"$1\"; ")
+
+  ;; Run a tool probe, build or load generator quietly in its own session and return #(exit-status stdout stderr). Its
+  ;; own pid writes its stat row to <work>/jobs/job.pid before it becomes argv, so the watchdog finds it even if the
+  ;; runner dies right after the fork. The watchdog renames jobs/ before it reads the row: a job that recorded itself too
+  ;; late then misses its file and exits without running argv.
+  (def run-job ((work str) (argv StrList)) -> (tuple i64 str str) (!fs-ro !exec)
+    (sh/exec-cmd (append (list "/bin/sh" "-c" (cat (mark-env) "r=$1/jobs/job.pid; shift; read -r s <\"/proc/$$/stat\" "
+                                                   "&& printf '%s\\n' \"$s\" >\"$r\" && [ -e \"$r\" ] && exec \"$@\"") "job" work)
+                   (in-session argv)) ""))
+
+  ;; Drop one trailing newline, because print adds its own.
+  (def- chomp ((s str)) -> str
+    (let ((end (fx- (len s) 1)))
+      (if (and (fx>= end 0) (fx= (byte s end) 10)) (sub s 0 end) s)))
+
+  ;; Forward captured output of a child to the matching streams.
+  (def- echo ((out str) (err str)) -> bool !io
+    (progn
+      (if (equal out "") nil (print (chomp out)))
+      (if (equal err "") nil (print-err (chomp err)))
+      t))
+
+  ;; Run a job, forward its output with stdout passed through edit, and raise unless it exits 0.
+  (def run-filtered ((work str) (label str) (argv StrList) (edit (fn (str) str))) -> bool (!io !fs-ro !exec)
+    (let ((r (run-job work argv)))
+      (echo (funcall edit (at r 1)) (at r 2))
+      (if (fx= (at r 0) 0) t (error (cat "FAIL: " label " exited with status " (str (at r 0)))))))
+
+  ;; Run a job, forward its output, and raise unless it exits 0.
+  (def run-checked ((work str) (label str) (argv StrList)) -> bool (!io !fs-ro !exec)
+    (run-filtered work label argv (lambda ((out str)) -> str out)))
+
+  ;; Like run-checked, but sends all output to stderr, for runners whose stdout is a report.
+  (def run-logged ((work str) (label str) (argv StrList)) -> bool (!io !fs-ro !exec)
+    (let ((r (run-job work argv)))
+      (echo "" (cat (at r 1) (at r 2)))
+      (if (fx= (at r 0) 0) t (error (cat "FAIL: " label " exited with status " (str (at r 0)))))))
+
+  ;; Argv prefix that enforces TIMEOUT=<secs>, or nil when it is unset. Fails closed if timeout(1) is missing.
+  (def time-limit () -> StrList (!fs-ro !exec !try)
+    (if (equal (env-or "TIMEOUT" "") "")
+      nil
+      (let ((secs (env-count "TIMEOUT" "" 86400))
+            (tool (find-on-path "timeout")))
+        (if (null tool) (error "FAIL: TIMEOUT is set but timeout was not found") (list tool "-k" "5" (str secs))))))
+
+  ;; Native Node.js binary behind any wrapper script found on PATH, or nil when node is missing.
+  (def find-node ((work str)) -> (? str) (!fs-ro !exec !try)
+    (let ((node (find-on-path "node")))
+      (if (null node)
+        nil
+        (let* ((r (run-job work (list node "-p" "process.execPath")))
+               (words (tokens (at r 1) "\r\n")))
+          (if (and (fx= (at r 0) 0) (not (null words))) (car words) node)))))
+
+  ;; Compiler argv for one ACR program at -O2 under strict types.
+  (def alien-argv ((src str) (out str)) -> StrList
+    (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" src "--out-elf" out))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Server lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; A running server: its proc-* handle, root process, log file and the pid record read by the watchdog.
+  (struct Server (handle i64) (root Proc) (log str) (record str))
+
+  ;; Pid of the server process itself.
+  (def server-pid ((s Server)) -> i64
+    (proc-pid (server-root s)))
+
+  ;; Start argv with stdin from /dev/null and output to log. The child waits for "go" until its identity is in record,
+  ;; and exits if the runner dies first, so the watchdog can always find a server that started. Every step execs, so the pid
+  ;; stays the same.
+  (def- spawn-recorded! ((work str) (record str) (log str) (argv StrList)) -> Server (!fs !exec !try)
+    (let* ((h (proc-spawn (append (list "/bin/sh" "-c" (cat (mark-env) "shift; echo $$; read -r go "
+                                                            "&& exec \"$@\" </dev/null >\"$0\" 2>&1") log work)
+                            (in-session argv))))
+           (line (proc-read-line h))
+           (root (if (or (null line) (not (digits-p line))) nil (proc-get (int line)))))
+      (write-file log "")
+      (if (null root)
+        (progn (proc-wait h) (error "FAIL: could not start a server process"))
+        (progn
+          (write-file record (cat (str (proc-pid root)) " " (str (proc-start root)) "\n"))
+          (proc-write h "go\n")
+          (make-server h root log record)))))
+
+  ;; Start a server recorded in <work>/server.pid.
+  (def spawn-server! ((work str) (log str) (argv StrList)) -> Server (!fs !exec !try)
+    (spawn-recorded! work (cat work "/server.pid") log argv))
+
+  ;; First complete "READY ..." line of a log, or nil (a line still being written has no newline yet).
+  (def- ready-line ((text str)) -> (? str)
+    (let ((end (last-byte text 10 (fx- (len text) 1))))
+      (find-from "READY " (tokens (sub text 0 (fx+ end 1)) "\n"))))
+
+  ;; Poll the log every 50 ms until the server announces its port. Returns the words after READY, or raises when the
+  ;; server exits, prints a malformed port or runs out of tries.
+  (def wait-ready! ((label str) (s Server) (tries i64)) -> StrList (!fs-ro !try !actors)
+    (let* ((live (alive-p (server-root s)))
+           (line (ready-line (read-or-empty (server-log s)))))
+      (cond
+        ((or (not live) (and (null line) (fx<= tries 0))) (error (cat "FAIL [" label "]: failed to start")))
+        ((null line) (nap 50) (wait-ready! label s (fx- tries 1)))
+        (t (let ((words (cdr (tokens line " \r"))))
+             (if (and (not (null words)) (not (null (parse-count (car words) 65535))))
+               words
+               (error (cat "FAIL [" label "]: malformed " line))))))))
+
+  ;; Stop the server tree, reap it and drop its pid record.
+  (def stop-server! ((s Server) (grace-ms i64)) -> bool (!fs !exec !try !actors)
+    (progn
+      (stop-tree! (server-root s) grace-ms)
+      (proc-wait (server-handle s))
+      (sys-unlink (server-record s))
+      t))
+
+  ;; Start a server, pass it and its READY words to body, and always stop it. If body or the start fails, print the
+  ;; server log to stderr and raise the same message again.
+  (def (with-server! a !e) ((work str) (label str) (tries i64) (grace-ms i64) (argv StrList)
+                            (body (fn (Server StrList) a !e))) -> a (!io !fs !exec !try !actors !e)
+    (let* ((s (spawn-server! work (cat work "/server.log") argv))
+           (r (rio/try-result (lambda () -> a (body s (wait-ready! label s tries))))))
+      (stop-server! s grace-ms)
+      (match r
+        ((res/Ok v) v)
+        ((res/Err e) (echo "" (read-or-empty (server-log s))) (error e)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Core workloads (W1, W3, W4, W8a) shared by run_web_bench and run_stacks_bench
+  ;; ---------------------------------------------------------------------------
+
+  ;; One workload: load generator mode, heading, clients and requests per client.
+  (struct Workload (mode str) (title str) (clients i64) (reqs i64))
+
+  ;; One benchmark arm: its label and the server argv per workload mode; a missing mode means the arm does not run it.
+  (struct Arm (label str) (argvs (map str StrList)))
+
+  ;; Suite settings: scratch directory, runs per arm, load generator argv prefix, label column width, READY polls,
+  ;; worker count and lead text for headings, and the W4 page probe ("" skips that cross-check).
+  (struct Suite (work str) (runs i64) (loadgen StrList) (width i64) (tries i64) (workers i64) (lead str) (probe str))
+
+  ;; The four workloads in report order.
+  (def core-workloads () -> (list Workload)
+    (list (make-workload "w1" "W1: Dynamic Routed JSON API (64x500=32k reqs" 64 500)
+          (make-workload "w3" "W3: Typed Binary RPC ALNR v1 (32x1000=32k RPCs" 32 1000)
+          (make-workload "w4" "W4: Auto-Escaped SSR HTML 100-Row Table (32x100=3.2k pages" 32 100)
+          (make-workload "w8" "W8a: Full-Stack HTTP + 10k In-Memory KV (64x500=32k reqs" 64 500)))
+
+  (def- keep-workloads ((ws (list Workload)) (modes StrList) (acc (list Workload))) -> (list Workload)
+    (cond ((null ws) (reverse acc))
+          ((has-item (workload-mode (car ws)) modes) (keep-workloads (cdr ws) modes (cons (car ws) acc)))
+          (t (keep-workloads (cdr ws) modes acc))))
+
+  ;; Workloads chosen by WORKLOADS (w1, w3, w4, w8 or its report name w8a); unset selects all four.
+  (def parse-workloads () -> (list Workload) !exec
+    (let ((names (env-names "WORKLOADS" (list "w1" "w3" "w4" "w8" "w8a"))))
+      (keep-workloads (core-workloads) (if (has-item "w8a" names) (cons "w8" names) names) nil)))
+
+  ;; Arm whose framework serves only HTTP: the same argv for W1, W4 and W8a, no W3.
+  (def http-arm ((label str) (argv StrList)) -> Arm
+    (make-arm label (map "w1" argv "w4" argv "w8" argv)))
+
+  ;; Arm of a raw server with the "<http|alnr|kv> <port>" command line; kv names its W8a mode.
+  (def raw-arm ((label str) (prefix StrList) (kv str) (tail StrList)) -> Arm
+    (let ((http (append prefix (append (list "http" "0") tail))))
+      (make-arm label (map "w1" http
+                           "w3" (append prefix (append (list "alnr" "0") tail))
+                           "w4" http
+                           "w8" (append prefix (append (list kv "0") tail))))))
+
+  ;; Samples with the same key must have the same checksum. W4 has three groups because engines spell the escaped quotes
+  ;; differently: &#34; &#39; (Go html/template, Jinja2), &quot; &#39; (Ruby) and &quot; &#x27; (all others).
+  (def- checksum-group ((label str) (mode str)) -> str
+    (cond
+      ((not (equal mode "w4")) mode)
+      ((has-item label (list "Go" "Py-FastAPI" "Py-aiohttp" "Py-Flask")) "w4_e34_e39")
+      ((starts-with label "Ruby-") "w4_quot_e39")
+      (t "w4_quot_x27")))
+
+  ;; Record the first value of a group and raise on any different later one.
+  (def- check-ref ((refs Refs) (group str) (value str) (what str)) -> Refs
+    (let ((prev (get-or refs group "")))
+      (cond
+        ((equal prev "") (put refs group value))
+        ((equal prev value) refs)
+        (t (error (cat "FAIL [" what "]: checksum mismatch (" value " != " prev ")"))))))
+
+  ;; Load one running server and return its sample line, with the W4 page digest checked on the way.
+  (def- load-server ((su Suite) (w Workload) (what str) (s Server) (ready StrList) (refs Refs)) -> (pair str Refs) (!io !fs-ro !exec !try)
+    (let* ((mode (workload-mode w))
+           (extra (if (equal mode "w3") (cdr ready) nil))
+           (r (run-job (suite-work su) (append (suite-loadgen su)
+                (append (list mode (car ready) (str (workload-clients w)) (str (workload-reqs w))) extra))))
+           (lines (tokens (at r 1) "\n"))
+           (line (if (null lines) "" (car lines))))
+      (echo "" (at r 2))
+      (cond
+        ((not (fx= (at r 0) 0)) (error (cat "FAIL [" what "]: loadgen exited with status " (str (at r 0)))))
+        ((not (equal (field line "total") (str (fx* (workload-clients w) (workload-reqs w)))))
+         (error (cat "FAIL [" what "]: incomplete sample: " line)))
+        ((not (hex-p (sample-checksum mode line))) (error (cat "FAIL [" what "]: missing checksum in sample: " line)))
+        (t (cons (cat line " vmhwm_kb=" (str (tree-hwm-kb (server-root s))))
+                 (if (and (equal mode "w4") (not (equal (suite-probe su) "")))
+                   (check-ref refs "w4 normalized /table/0" (page-digest su what (car ready)) (cat what " normalized /table/0"))
+                   refs))))))
+
+  ;; Digest of /table/0 with quote entities normalized, so W4 is comparable across all three checksum groups.
+  (def- page-digest ((su Suite) (what str) (port str)) -> str (!fs-ro !exec)
+    (let* ((r (run-job (suite-work su) (list (suite-probe su) "--" port "/table/0")))
+           (words (tokens (at r 1) " \n")))
+      (if (and (fx= (at r 0) 0) (not (null words)) (hex-p (car words)))
+        (car words)
+        (error (cat "FAIL [" what "]: page probe failed: " (at r 1) (at r 2))))))
+
+  ;; Collect the remaining samples of one arm, a fresh server each, newest first.
+  (def- run-samples ((su Suite) (w Workload) (label str) (argv StrList) (left i64) (refs Refs) (acc StrList)) -> (pair StrList Refs) (!io !fs !exec !try !actors)
+    (if (fx<= left 0)
+      (cons acc refs)
+      (let* ((what (cat label "/" (workload-mode w)))
+             ((got (pair str Refs)) (with-server! (suite-work su) what (suite-tries su) 500 argv
+                    (lambda ((s Server) (ready StrList)) -> (pair str Refs) (load-server su w what s ready refs))))
+             (line (car got)))
+        (run-samples su w label argv (fx- left 1)
+          (check-ref (cdr got) (checksum-group label (workload-mode w)) (sample-checksum (workload-mode w) line) what)
+          (cons line acc)))))
+
+  (def- pad-right ((s str) (width i64)) -> str
+    (if (fx>= (len s) width) s (pad-right (cat s " ") width)))
+
+  ;; Measure each arm that supports the workload and print its median-throughput sample.
+  (def- run-arms ((su Suite) (w Workload) (arms (list Arm)) (refs Refs)) -> Refs (!io !fs !exec !try !actors)
+    (if (null arms)
+      refs
+      (let* ((arm (car arms))
+             (argv (get-or (arm-argvs arm) (workload-mode w) nil)))
+        (if (null argv)
+          (run-arms su w (cdr arms) refs)
+          (let ((got (run-samples su w (arm-label arm) argv (suite-runs su) refs nil)))
+            (print (cat (pad-right (arm-label arm) (suite-width su)) " | " (median-line (car got) "rps")))
+            (run-arms su w (cdr arms) (cdr got)))))))
+
+  ;; True when some arm runs the workload.
+  (def- served-p ((w Workload) (arms (list Arm))) -> bool
+    (and (not (null arms))
+         (or (not (null (get-or (arm-argvs (car arms)) (workload-mode w) nil))) (served-p w (cdr arms)))))
+
+  (def- any-served-p ((ws (list Workload)) (arms (list Arm))) -> bool
+    (and (not (null ws)) (or (served-p (car ws) arms) (any-served-p (cdr ws) arms))))
+
+  (def- suites-loop ((su Suite) (ws (list Workload)) (arms (list Arm)) (refs Refs)) -> i64 (!io !fs !exec !try !actors)
+    (cond
+      ((null ws) 0)
+      ((not (served-p (car ws) arms))
+       (print (cat (suite-lead su) "[SKIP] " (workload-mode (car ws)) ": no selected server runs this workload"))
+       (suites-loop su (cdr ws) arms refs))
+      (t
+       (print (cat (suite-lead su) "=== " (workload-title (car ws)) ", W=" (str (suite-workers su)) ", median of " (str (suite-runs su)) ") ==="))
+       (suites-loop su (cdr ws) arms (run-arms su (car ws) arms refs)))))
+
+  ;; Run every workload over all arms, comparing checksums across the whole suite. A run that would measure nothing is
+  ;; an error, not an empty pass.
+  (def run-suites ((su Suite) (ws (list Workload)) (arms (list Arm))) -> i64 (!io !fs !exec !try !actors)
+    (if (any-served-p ws arms)
+      (suites-loop su ws arms (map))
+      (error "FAIL: nothing was measured: no available server runs a selected workload")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Runner entry, scratch directory and watchdog
+  ;; ---------------------------------------------------------------------------
+
+  ;; Identities as "<pid> <start>" words, and back. Malformed words give nil.
+  (def- procs-words ((ps Procs)) -> StrList
+    (if (null ps) nil (cons (str (proc-pid (car ps))) (cons (str (proc-start (car ps))) (procs-words (cdr ps))))))
+
+  (def- words-procs ((ws StrList) (acc Procs)) -> Procs
+    (cond ((null ws) (reverse acc))
+          ((or (null (cdr ws)) (not (digits-p (car ws))) (not (digits-p (cadr ws)))) nil)
+          (t (words-procs (cddr ws) (cons (make-proc (int (car ws)) 0 0 (int (cadr ws)) nil) acc)))))
+
+  (def- all-alive-p ((ps Procs)) -> bool (!fs-ro !try)
+    (or (null ps) (and (alive-p (car ps)) (all-alive-p (cdr ps)))))
+
+  ;; Watchdog body: every 100 ms, read only the stat rows of the watched processes. Scanning /proc at that rate would
+  ;; take CPU time from the benchmarks, so clean-up! looks for what is left only after a watched process has died. The
+  ;; runner stops the watchdog itself on every normal path, so the cleanup only runs after a fatal signal to the runner,
+  ;; its launcher, or the outer runner that started it in the checkout root.
+  (def- watch ((runner Proc) (watched Procs) (work str)) -> i64 (!fs !exec !try !actors)
+    (if (all-alive-p watched)
+      (progn (nap 100) (watch runner watched work))
+      (clean-up! runner work)))
+
+  ;; Processes that inherited <work> from a job or server. This finds even a daemon that left its parent and session;
+  ;; work is a private mktemp name, so nothing outside this run can match.
+  (def- tagged ((rows Procs) (tag str) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null rows)
+      acc
+      (let ((env (read-or-empty (cat "/proc/" (str (proc-pid (car rows))) "/environ"))))
+        (tagged (cdr rows) tag (if (fx< (string-find env tag 0) 0) acc (cons (car rows) acc))))))
+
+  (def- stop-tagged! ((work str) (tries i64)) -> bool (!fs-ro !exec !try !actors)
+    (let ((ps (tagged (proc-rows (sys-readdir "/proc") (proc-pid (self-proc)) nil) (cat "ALIEN_WEB_BENCH_WORK=" work) nil)))
+      (if (or (null ps) (fx<= tries 0)) t (progn (stop-procs! ps 500) (stop-tagged! work (fx- tries 1))))))
+
+  ;; Close jobs/ first so no job can start any more, then stop the runner so it cannot start another server, and only
+  ;; then read both records. Their process trees are what is left, apart from daemons that only the tag finds.
+  (def- clean-up! ((runner Proc) (work str)) -> i64 (!fs !exec !try !actors)
+    (let ((closed (cat work "/jobs.closed")))
+      (rio/try-result (lambda () -> bool (progn (sys-rename (cat work "/jobs") closed) t)))
+      (signal! "KILL" (list runner))
+      (wait-gone (list runner) 5000)
+      (let ((server (words-procs (tokens (read-or-empty (cat work "/server.pid")) " \n") nil))
+            (job (parse-stat (read-or-empty (cat closed "/job.pid")))))
+        (stop-procs! (if (null job) server (cons job server)) 500)
+        (stop-tagged! work 10)
+        (sh/rm-rf work)
+        0)))
+
+  ;; Arguments after the "--" that separates them from the runtime's own options.
+  (def- user-args () -> StrList !io
+    (let ((raw (cdr (sys-argv))))
+      (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw)))
+
+  ;; Processes whose death must end this run besides the runner itself. A runner started again in the checkout root gets
+  ;; the outer runner and its launcher as arguments. Otherwise it is the alien-run above us, if there is one: killing
+  ;; only that would leave this process running. A directly started program may outlive its parent shell.
+  (def- outer-procs () -> Procs (!io !fs-ro !exec !try)
+    (let ((args (user-args)))
+      (if (and (not (null args)) (equal (car args) "--at-root"))
+        (words-procs (cdr args) nil)
+        (let ((parent (if (equal (env-or "ALIEN_SCRIPT_PATH" "") "") nil (proc-get (proc-ppid (self-proc))))))
+          (if (null parent) nil (list parent))))))
+
+  ;; Start the watchdog in its own session so a terminal or timeout(1) signal to our process group misses it. It has its
+  ;; own record file, because server.pid must only ever name a server, and no TMPDIR, because sh/rm-rf refuses to remove
+  ;; the directory TMPDIR names.
+  (def- start-watchdog! ((work str)) -> Server (!io !fs !exec !try)
+    (let ((exe (sys-readlink "/proc/self/exe")))
+      (if (null exe)
+        (error "FAIL: cannot resolve /proc/self/exe")
+        (spawn-recorded! work (cat work "/watchdog.pid") "/dev/null"
+          (append (list "/usr/bin/env" "-u" "TMPDIR" exe "--" "--watchdog" work) (procs-words (cons (self-proc) (outer-procs))))))))
+
+  ;; Run body in a private scratch directory below WORK_DIR (else TMPDIR, else /tmp) and remove it on every path.
+  (def (with-scratch a !e) ((prefix str) (body (fn (str) a !e))) -> a (!io !fs !exec !try !actors !e)
+    (let ((got (sh/resolve-scratch-dir (sh/getenv "WORK_DIR") prefix)))
+      (if (null got)
+        (error "FAIL: cannot create a scratch directory (check WORK_DIR and TMPDIR)")
+        (let* ((work (if (starts-with (car got) "/") (car got) (sh/path-join (sh/cwd) (car got))))
+               (_j (sys-mkdir (cat work "/jobs")))
+               (dog (start-watchdog! work))
+               (r (rio/try-result (lambda () -> a (body work)))))
+          (stop-server! dog 0)
+          (sh/rm-rf work)
+          (match r ((res/Ok v) v) ((res/Err e) (error e)))))))
+
+  ;; Checkout root at or above dir, or nil. Ends at "/" or, for a relative dir, at ".".
+  (def- find-root ((dir str)) -> (? str) !fs-ro
+    (cond
+      ((sh/file-p (sh/path-join dir "bench/web/web_bench_common.aln")) dir)
+      ((or (equal dir "/") (equal dir ".") (equal dir "")) nil)
+      (t (find-root (sh/dirname dir)))))
+
+  ;; Canonical checkout root: the one holding this script when alien-run names it, else the nearest one above here. An
+  ;; unset ALIEN_SCRIPT_PATH must not reach sh/dirname, which would turn it into the relative root ".".
+  (def- checkout-root ((here str)) -> (? str) (!fs-ro !exec)
+    (let* ((script (env-or "ALIEN_SCRIPT_PATH" ""))
+           (from-script (if (equal script "") nil (find-root (sh/dirname script)))))
+      (sh/realpath-existing (if (null from-script) (find-root here) from-script))))
+
+  ;; Environment pairs that make relative path settings absolute, so they keep meaning the caller's directory after the
+  ;; move to the checkout root. Bare tool names stay as they are, because they are looked up on PATH.
+  (def- caller-paths ((here str) (names StrList) (acc (list (pair str str)))) -> (list (pair str str)) !exec
+    (if (null names)
+      acc
+      (let* ((name (car names))
+             (v (env-or name ""))
+             (path (or (fx>= (bytes-find-byte v 0 47) 0) (has-item name (list "WORK_DIR" "TMPDIR")))))
+        (caller-paths here (cdr names)
+          (if (and path (not (equal v "")) (not (starts-with v "/"))) (cons (cons name (sh/path-join here v)) acc) acc)))))
+
+  ;; Run body from the checkout root, because servers, compilers and package lookups all use root-relative paths.
+  ;; There is no chdir builtin, so from any other directory the runner runs itself again there, at most once: the second
+  ;; run is marked --at-root, and fails instead of starting a third one.
+  (def- (at-root !e) ((again bool) (body (fn () i64 !e))) -> i64 (!io !fs-ro !exec !try !e)
+    (let* ((cwd (sh/cwd))
+           (here (if (null cwd) (error "FAIL: cannot resolve the current directory") cwd))
+           (root (checkout-root here))
+           (exe (sys-readlink "/proc/self/exe")))
+      (cond
+        ((or (null root) (null exe)) (error "FAIL: run this script from an Alien checkout"))
+        ((equal here root) (body))
+        (again (error (cat "FAIL: could not enter the checkout root " root)))
+        (t (let ((r (sh/exec-in-dir root
+                      (caller-paths here (list "WORK_DIR" "TMPDIR" "GO_BIN" "GCC_BIN" "RUSTC_BIN" "BUN_BIN" "NODE_BIN" "PYTHON_BIN" "RUBY_BIN") nil)
+                      (append (list exe "--" "--at-root") (procs-words (cons (self-proc) (outer-procs)))) "")))
+             (echo (at r 1) (at r 2))
+             (at r 0))))))
+
+  ;; Entry point of all three runners: handles --help, rejects other arguments, prints failures to stderr, and maps
+  ;; usage errors to exit status 2 and all other failures to 1. --at-root and --watchdog are internal.
+  (def (bench-main !e) ((usage str) (body (fn () i64 !e))) -> i64 (!io !fs !exec !try !actors !e)
+    (let* ((args (user-args))
+           (again (and (not (null args)) (equal (car args) "--at-root") (not (null (words-procs (cdr args) nil))))))
+      (cond
+        ((or (null args) again)
+         (match (rio/try-result (lambda () -> i64 (at-root again body)))
+           ((res/Ok rc) rc)
+           ((res/Err e) (print-err e) (if (usage-error-p e) 2 1))))
+        ((and (fx>= (len args) 4) (equal (car args) "--watchdog"))
+         (let ((watched (words-procs (cddr args) nil)))
+           (if (null watched) 2 (watch (car watched) watched (cadr args)))))
+        ((has-item (car args) (list "-h" "--help")) (print usage) 0)
+        (t (print-err (cat "usage: unknown argument " (car args) "\n" usage)) 2)))))

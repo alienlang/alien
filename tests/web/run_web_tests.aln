@@ -101,6 +101,10 @@
   (list (vec (vec "deploy_oss_playground_test.aln" "[PASS] deploy_oss_playground_test: all checks passed")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/deploy_oss_playground_test.aln")
              nil root 180)
+        ;; Benchmark runners of bench/web; prints [SKIP] for its live runs when Go is missing.
+        (vec (vec "run_web_bench_runners_test.aln" "PASS run_web_bench_runners_test")
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/run_web_bench_runners_test.aln")
+             nil root 600)
         (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 180)
         (aln-job-opt root "w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 180)
         (aln-job root "w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
