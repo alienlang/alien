@@ -240,7 +240,7 @@
 ;; Verify `r16_air_f64_box_sink_alloc.aln` stays zero-alloc under `-Os` (`probe 4` delta < 1 KiB between 500k and 1M iters).
 (def- test-f64-box-sink-os ((alien str) (dir str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((exe (cat dir "/r16_os"))
-         (b (run-alien alien (list "-Os" "--file" "tests/regress/r16-r94/r16_air_f64_box_sink_alloc.aln" "--out-elf" exe)))
+         (b (run-alien alien (list "-Os" "--file" "tests/regress/r16-r94/air_passes_and_f64/r16_air_f64_box_sink_alloc.aln" "--out-elf" exe)))
          (f1 (chk "T5 r16_air_f64_box_sink_alloc -Os build" (fx= (at b 0) 0) (cat (at b 1) (at b 2)) fail)))
     (if (not (fx= (at b 0) 0))
       f1

@@ -729,7 +729,7 @@
          (rbu (run (list link "--compiler" comp "--cache-dir" cache "--manifest" bman
                          "--out-elf" (wpath ctx "xao_bad_uniq"))))
          (f7 (chk (not (fx= (at rbu 0) 0)) "XAO rejects a cross-module !unique violation" (both rbu) f6))
-         (fz (sh/path-join repo "tests/regress/r1-r10/r2gc_freeze_top_spawn.aln"))
+         (fz (sh/path-join repo "tests/regress/r1-r10/spawn_and_gc/r2gc_freeze_top_spawn.aln"))
          (fzman (sh/path-join proj "freeze_top.manifest"))
          (_wfz (write-file fzman (cat fz "\n")))
          (fzbin (wpath ctx "xao_freeze_top"))
@@ -737,7 +737,7 @@
          (ofz (if (fx= (at rfz 0) 0) (run (list fzbin "--gc-size" "65536" "--call" "main")) rfz))
          (f7b (chk (and (fx= (at ofz 0) 0)
                         (equal (s/rstrip-nl (at ofz 1))
-                               (s/rstrip-nl (sh/read-file-or (sh/path-join repo "tests/regress/r1-r10/r2gc_freeze_top_spawn.expected") "?"))))
+                               (s/rstrip-nl (sh/read-file-or (sh/path-join repo "tests/regress/r1-r10/spawn_and_gc/r2gc_freeze_top_spawn.expected") "?"))))
                    "XAO units split xa_init_* / xa_top_* so constants freeze before a top-level spawn (GC64K)"
                    (both ofz) f7))
          (rc1 (run (list link "--compiler" comp "--target" "x86_64-linux-air" "--cache-dir" cache

@@ -1511,7 +1511,7 @@
     "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 a)))\n"
     "    (fx+ (funcall f n 1 2 3) (t9af-rs-rest n 4 5))))\n"))
 
-;; Wave-T9A closed-union regression source (`tests/regress/t9a-t9b/t9a_or_basic_ok.aln`) whose C++20 view must
+;; Wave-T9A closed-union regression source (`tests/regress/t9a-t9b/or_types/t9a_or_basic_ok.aln`) whose C++20 view must
 ;; pass `g++ -std=c++20 -fsyntax-only` with zero errors now that narrowed union returns convert.
 (def xar-st-t9a-fix-or-src ()
   (cat

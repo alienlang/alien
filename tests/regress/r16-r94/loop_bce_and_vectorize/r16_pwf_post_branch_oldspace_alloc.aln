@@ -93,7 +93,7 @@
 
 ;; Flag checks on the -O2 AIR-L of r16_pwf_post_branch_oldspace, or a list of nil when the dump fails.
 (def- flag-checks () -> list !exec
-  (let* ((r (sys-exec (list "./build/alien" "--file" "tests/regress/r16-r94/r16_pwf_post_branch_oldspace.aln" "-O2"
+  (let* ((r (sys-exec (list "./build/alien" "--file" "tests/regress/r16-r94/loop_bce_and_vectorize/r16_pwf_post_branch_oldspace.aln" "-O2"
                             "--emit-air-l") ""))
          (txt (if (fx= (nth 0 r) 0) (nth 1 r) "")))
     (list (flagged txt "wide-fmax" 2) (flagged txt "wide-arms" 2) (flagged txt "sw-loop" 2) (flagged txt "sw-wide" 2)
