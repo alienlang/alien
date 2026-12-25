@@ -1,0 +1,137 @@
+;;; Typed Alien-S supervisor of the K4 guest, part 2: failure report, zero checks, page frames, page tables, and the
+;;; objects and capabilities of new domains.
+
+;; Next free frame, 0x410000 at boot.
+(static-data k4_next_page (array u8 8) (0 0 65 0 0 0 0 0))
+;; Capability slots of the faulted domains 0..99 as copied before the revocation.
+(static-buf k4_stale 3200)
+
+;; ---- Failure report and zero checks ----
+
+;; Reports error and detail to the host, which stops the VM. Never returns.
+(def k4_fatal ((ram (slice u8 mut)) (error i64) (detail i64)) -> i64
+  (field-put! K4Shared error ram 0x1000 error)
+  (field-put! K4Shared detail ram 0x1000 detail)
+  (x64-out8! 0xe9 3)
+  (while (= 0 0) (x64-hlt))
+  (return 0))
+
+;; OR of the 512 words of the page at address page.
+(def- k4_page_or ((ram (slice u8)) (page i64)) -> i64
+  (slice-sub p ram page 4096)
+  (let ((i i64 0) (acc i64 0))
+    (while (<= i 4064)
+      (set! acc (bit-or acc (bit-or (bit-or (load-u64 p i) (load-u64 p (+ i 8)))
+                                    (bit-or (load-u64 p (+ i 16)) (load-u64 p (+ i 24))))))
+      (set! i (+ i 32)))
+    (return acc)))
+
+;; Requires the page at address page to be all zeros, without writing to it.
+(def- k4_check_zero ((ram (slice u8 mut)) (page i64)) -> i64
+  (if (or (!= (bit-and page 4095) 0) (u>= page 0x2000000)) (return (call-leaf k4_fatal ram 40 page)))
+  (if (!= (call-leaf k4_page_or ram page) 0) (return (call-leaf k4_fatal ram 41 page)))
+  (return 0))
+
+;; Requires the page-aligned range of size bytes at base to be all zeros.
+(def- k4_check_zero_range ((ram (slice u8 mut)) (base i64) (size i64)) -> i64
+  (if (or (!= (bit-and (bit-or base size) 4095) 0) (u> base 0x2000000) (u> size (- 0x2000000 base)))
+    (return (call-leaf k4_fatal ram 42 base)))
+  (let ((off i64 0))
+    (while (< off size)
+      (call-leaf k4_check_zero ram (+ base off))
+      (set! off (+ off 4096))))
+  (return 0))
+
+;; Copies n bytes, a multiple of 8, from src at so to dst at d.
+(def- k4_copy ((dst (slice u8 mut)) (d i64) (src (slice u8)) (so i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put-u64! dst (+ d i) (load-u64 src (+ so i)))
+      (set! i (+ i 8)))
+    (return 0)))
+
+;; ---- Page frames and page tables ----
+
+;; Takes the next page frame. Fresh frames come from a single-use anonymous host mapping; k4_init_domain checks that
+;; they are zero. Recycled frames are scrubbed by k4_run and checked by k4_check_retired.
+(def- k4_alloc ((ram (slice u8 mut))) -> i64
+  (let ((page i64 (call-leaf k4_alloc_page k4_next_page 0x2000000)))
+    (if (< page 0x410000) (return (call-leaf k4_fatal ram 1 page)))
+    (return page)))
+
+;; Adds a range to the request that k4_map_flush sends to the host. Ranges must be page-aligned and ascending.
+(def- k4_map_push ((ram (slice u8 mut)) (gpa i64) (size i64)) -> i64
+  (let* ((n i64 (field-get K4Shared map_count ram 0x1000)) (o i64 (+ 0x1000 (shl (bit-and n 3) 4))))
+    (if (u>= n 4) (return (call-leaf k4_fatal ram 39 n)))
+    (if (or (= size 0) (!= (bit-and (bit-or gpa size) 4095) 0) (u> gpa 0x2000000) (u> size (- 0x2000000 gpa)))
+      (return (call-leaf k4_fatal ram 44 gpa)))
+    (if (> n 0)
+      (if (u< gpa (+ (field-get K4Shared gpa0 ram (- o 16)) (field-get K4Shared size0 ram (- o 16))))
+        (return (call-leaf k4_fatal ram 45 gpa))))
+    (field-put! K4Shared gpa0 ram o gpa)
+    (field-put! K4Shared size0 ram o size)
+    (field-put! K4Shared map_count ram 0x1000 (+ n 1))
+    (return 0)))
+
+;; Asks the host to back the pushed ranges.
+(def- k4_map_flush ((ram (slice u8 mut))) -> i64
+  (if (!= (field-get K4Shared map_count ram 0x1000) 0)
+    (progn
+      (x64-out8! 0xe9 5)
+      (field-put! K4Shared map_count ram 0x1000 0)))
+  (return 0))
+
+;; Writes entry index of the page table at address table.
+(def- k4_pte ((ram (slice u8 mut)) (table i64) (index i64) (address i64) (flags i64)) -> i64
+  (slice-sub entries ram table 4096)
+  (if (!= (call-leaf k4_write_pte entries index address flags) 0)
+    (return (call-leaf k4_fatal ram 31 (bit-or table index))))
+  (return 0))
+
+;; Links the hierarchy of the domain at offset d: supervisor identity map without USER, shared user code R+X, private
+;; state and stack pages RW+NX.
+(def- k4_build_domain ((ram (slice u8 mut)) (user_page i64) (d i64)) -> i64
+  (let ((root i64 (field-get K4Domain root k4_domains d)) (pdpt i64 (field-get K4Domain pdpt k4_domains d))
+        (pd i64 (field-get K4Domain pd k4_domains d)) (pt i64 (field-get K4Domain pt k4_domains d))
+        (state i64 (field-get K4Domain state k4_domains d)))
+    (call-leaf k4_pte ram root 0 0x3000 3)
+    (call-leaf k4_pte ram root 1 pdpt 7)
+    (call-leaf k4_pte ram pdpt 0 pd 7)
+    (call-leaf k4_pte ram pd 0 pt 7)
+    (call-leaf k4_pte ram pt 0 user_page 5)
+    (call-leaf k4_pte ram pt 1 state 0x8000000000000007)
+    (call-leaf k4_pte ram pt 2 (field-get K4Domain stack k4_domains d) 0x8000000000000007)
+    (field-put! K4User id ram state (field-get K4Domain id k4_domains d))
+    (field-put! K4User epoch ram state (field-get K4Domain epoch k4_domains d))
+    (return 0)))
+
+;; Allocates the six frames of domain slot.
+(def- k4_alloc_domain ((ram (slice u8 mut)) (slot i64)) -> i64
+  (let ((j i64 0))
+    (while (< j 6)
+      (put-u64! k4_domains (+ (* slot 64) (* j 8)) (call-leaf k4_alloc ram))
+      (set! j (+ j 1)))
+    (return 0)))
+
+;; ---- Objects and capabilities ----
+
+;; 1 when the capability of retired domain i, copied before its revocation, is still accepted, else 0.
+(def- k4_stale_allowed ((i i64)) -> i64 (return (call-leaf cap_check k4_stale k4_objects i 1)))
+
+(def- k4_mint ((ram (slice u8 mut)) (slot i64) (obj i64) (rights i64)) -> i64
+  (if (!= (call-leaf cap_mint k4_caps k4_objects (bit-or (shl obj 32) slot) rights) 0)
+    (return (call-leaf k4_fatal ram 2 slot)))
+  (return 0))
+
+;; Checks that the frames of domain slot are zero, then gives it identity slot + 1, epoch 1, page tables, its object and
+;; its capability.
+(def- k4_init_domain ((ram (slice u8 mut)) (user_page i64) (slot i64)) -> i64
+  (let ((d i64 (* slot 64)) (j i64 0))
+    (while (< j 6)
+      (call-leaf k4_check_zero ram (load-u64 k4_domains (+ d (* j 8))))
+      (set! j (+ j 1)))
+    (field-put! K4Domain epoch k4_domains d 1)
+    (field-put! K4Domain id k4_domains d (+ slot 1))
+    (call-leaf k4_build_domain ram user_page d)
+    (if (!= (call-leaf obj_init k4_objects slot (+ slot 1) 1) 0) (return (call-leaf k4_fatal ram 3 slot)))
+    (return (call-leaf k4_mint ram slot slot 1))))

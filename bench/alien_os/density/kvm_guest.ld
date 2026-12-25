@@ -10,12 +10,19 @@ PHDRS {
 
 SECTIONS {
     . = 0x10000;
-    .k4_boot : { KEEP(*(.text.k4_start)) } :text
+    /* Entry and exception stubs, and at K4_LINK the table of image addresses that the supervisor reads. */
+    .k4_boot : {
+        KEEP(*(.text.k4_start))
+        KEEP(*(.k4_trap))
+        . = 0x800;
+        KEEP(*(.k4_link))
+    } :text
 
     /* Fixed guest-physical address so the host can verify the target without
      * relying on guest metadata (K4_USER_CODE_PAGE in kvm_abi.h). */
     .k4_user 0x11000 : ALIGN(4096) {
         k4_user_page = .;
+        KEEP(*(.k4_user.start))
         KEEP(*(.k4_user .k4_user.*))
         k4_user_end = .;
         . = ALIGN(4096);
@@ -65,7 +72,9 @@ SECTIONS {
            "K4 domain roots and boot PT0 must precede guest entry")
     ASSERT(k4_start == 0x10000, "K4 entry must be at 0x10000")
     ASSERT(k4_user_page == 0x11000, "K4 user page must be at K4_USER_CODE_PAGE")
-    ASSERT(SIZEOF(.k4_typed) > 0, "K4 typed leaf image is missing")
+    ASSERT(k4_link == 0x10800, "K4 link table must be at K4_LINK")
+    ASSERT(k4_user_start == k4_user_page, "K4 Ring-3 entry stub must be first in the user page")
+    ASSERT(SIZEOF(.k4_typed) > 0, "K4 Typed Alien-S supervisor is missing")
     ASSERT(k4_user_end > k4_user_page && k4_user_end - k4_user_page <= 4096,
            "K4 user payload must fit in one nonempty page")
     ASSERT((k4_text_end & 4095) == 0 && k4_text_end >= k4_user_page + 4096 &&

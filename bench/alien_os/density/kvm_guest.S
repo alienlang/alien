@@ -9,8 +9,7 @@ k4_start:
     mov $K4_STACK_TOP, %esp
     pushq $2                             /* normalize RFLAGS: AC=DF=IF=TF=NT=0, IOPL=0 */
     popfq
-    call k4_main
-    ud2
+    jmp k4_boot
 .size k4_start, .-k4_start
 
 /* Single-vCPU continuation and trap flag telemetry (kept on one hot cache line). */
@@ -106,10 +105,11 @@ k4_user_syscall:
     mov $K4_STACK_TOP, %esp
     jmp k4_unexpected_trap
 
+.section .k4_trap,"ax",@progbits
 /* Every architectural exception (0..31) owns a dedicated IDT stub starting with unconditional cld; clac
  * because interrupt gates do not clear DF or AC (IA32_FMASK covers SYSCALL only). */
 .macro k4_isr vector
-.pushsection .rodata,"a",@progbits
+.pushsection .k4_link,"a",@progbits
     .quad k4_isr_\vector
 .popsection
 k4_isr_\vector:
@@ -122,7 +122,7 @@ k4_isr_\vector:
     jmp k4_exc_common
 .endm
 
-.pushsection .rodata,"a",@progbits
+.pushsection .k4_link,"a",@progbits
 .balign 8
 .global k4_exception_vectors
 k4_exception_vectors:
@@ -174,9 +174,6 @@ k4_unexpected_trap:
     mov $K4_PML4, %ecx
     mov %rcx, %cr3
     mov $K4_STACK_TOP, %esp
-    mov $0xff, %edi
-    xor %esi, %esi
-    call k4_fatal
-    ud2
+    jmp k4_die
 
 .section .note.GNU-stack,"",@progbits

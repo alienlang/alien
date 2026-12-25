@@ -1,0 +1,72 @@
+;;; Typed Alien-S code of the K4 Ring-3 domains. It fills the fixed user page after the stub k4_user_start in
+;;; kvm_guest.c and sees only the domain's private state and stack pages: strict-unpriv, no statics, no constants
+;;; outside the code.
+
+;; Eight rounds of the worker's transform x = (33 * x + 17) mod 2^20.
+(def- k4_user_work ((v i64)) -> i64
+  (let ((x i64 v) (i i64 0))
+    (while (< i 8)
+      (set! x (bit-and (+ (* 33 x) 17) 0xfffff))
+      (set! i (+ i 1)))
+    (return x)))
+
+;; Writes operation, source, destination and value of the reply and marks the message as handled.
+(def- k4_user_reply ((s (slice u8 mut)) (op i64) (src i64) (dst i64) (value i64)) -> i64
+  (field-put! K4User op s 0 op)
+  (field-put! K4User src s 0 src)
+  (field-put! K4User dst s 0 dst)
+  (field-put! K4User value s 0 value)
+  (field-put! K4User ok s 0 1)
+  (return 0))
+
+;; Router: forwards a request whose capability (17 or 18) is live, names the router's object 1 at its current epoch and
+;; carries the RPC right 1. Denies any other with value -1.
+(def- k4_user_route ((s (slice u8 mut)) (value i64)) -> i64
+  (let* ((cap i64 (field-get K4User cap s 0)) (a i64 (if (= cap 18) 1160 1128)))
+    (if (and (or (= cap 17) (= cap 18)) (!= (field-get K4Auth flags s a) 0) (= (field-get K4Auth object s a) 1)
+             (= (field-get K4Auth cap_epoch s a) (field-get K4Auth epoch s 1128))
+             (= (bit-and (field-get K4Auth rights s a) 1) 1))
+      (return (call-leaf k4_user_reply s 6 2 3 value)))
+    (return (call-leaf k4_user_reply s 8 2 1 -1))))
+
+;; One stage of the RPC pipeline in domain id. A message that is not addressed as the pipeline defines stays unhandled.
+(def- k4_user_rpc ((s (slice u8 mut)) (id i64) (op i64) (src i64) (seq i64)) -> i64
+  (let ((value i64 (field-get K4User value s 0)) (cap i64 (field-get K4User cap s 0)))
+    (if (and (= id 1) (= op 5) (= src 0) (= value seq))
+      (return (call-leaf k4_user_reply s 5 1 2 value)))
+    (if (and (= id 2) (= op 5) (= src 1) (= value seq))
+      (return (call-leaf k4_user_route s value)))
+    (if (and (= id 3) (= op 6) (= src 2) (= cap 17) (= value seq))
+      (let ((x i64 (call-leaf k4_user_work value)))
+        (return (call-leaf k4_user_reply s 7 3 4 x))))
+    (if (and (= id 4) (= op 7) (= src 3) (= cap 17) (u<= value 0xfffff))
+      (let* ((slot i64 (+ 104 (* (bit-and (field-get K4User key s 0) 255) 4))) (previous i64 (load-u32 s slot)))
+        (put-u32! s slot value)
+        (return (call-leaf k4_user_reply s 8 4 1 (+ value (shl previous 20))))))
+    (if (and (= id 1) (= op 8)
+             (or (and (= src 4) (= cap 17) (u< value 0x10000000000)) (and (= src 2) (!= cap 17) (= value -1))))
+      (field-put! K4User ok s 0 1))
+    (return 0)))
+
+;; Handles the message in state page s. The visit counter at 4032 in stack page k exercises the real Ring-3 stack
+;; translation and rejects stale or aliased pages. It lies below the call frames, on their cache line. Returns 0 to
+;; leave by SYSCALL, or the probe (3, 4, 9..12) that the stub must execute.
+(def k4_user_main ((s (slice u8 mut)) (k (slice u8 mut))) -> i64
+  (if (or (< (len s) 4096) (< (len k) 4096)) (return 0))
+  (let ((id i64 (field-get K4User id s 0)) (turns i64 (field-get K4User turns s 0)))
+    (if (!= (load-u64 k 4032) turns) (return 0))
+    (put-u64! k 4032 (+ turns 1))
+    (field-put! K4User observed_id s 0 id)
+    (field-put! K4User observed_epoch s 0 (field-get K4User epoch s 0))
+    (field-put! K4User turns s 0 (+ turns 1))
+    (if (!= (field-get K4User dst s 0) id) (return 0))
+    (let ((op i64 (field-get K4User op s 0)) (src i64 (field-get K4User src s 0)) (seq i64 (field-get K4User seq s 0)))
+      (if (and (or (= op 1) (= op 2)) (= src 0))
+        (return (call-leaf k4_user_reply s op id 0
+                  (bit-xor (field-get K4User value s 0) (bit-or (shl id 16) (field-get K4User epoch s 0))))))
+      (if (and (!= seq 0) (u<= seq 50000) (= (field-get K4User key s 0) (bit-and (- seq 1) 255)))
+        (return (call-leaf k4_user_rpc s id op src seq)))
+      (if (!= src 0) (return 0))
+      (if (= op 3) (progn (put-u64! s 3072 id) (put-u64! k 64 id)))
+      (if (= op 10) (field-put! K4User ok s 0 1))
+      (return (if (or (= op 3) (= op 4) (and (>= op 9) (<= op 12))) op 0)))))

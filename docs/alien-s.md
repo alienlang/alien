@@ -702,7 +702,7 @@ Verified leaf & fuzz coverage across the repository:
 - **Production `--strict-unpriv` bare-metal leaf suites (both x86-64 & AArch64):**
   - Layer-0 OS self-test ([`tests/alien_s/run_alien_s_os_selftest.aln`](../tests/alien_s/run_alien_s_os_selftest.aln)): **31/31** leaves.
   - K1 Ring-0 syscall microkernel ([`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md)): **28/28** leaves.
-  - K4 1,000-domain density KVM ([`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md)): **9/9** leaves.
+  - K4 1,000-domain density KVM ([`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md)): **9/9** leaves, plus the logic of the x86-64 guest (Ring-3 domain code without permissions and a privileged supervisor), which leaves only entry, trap and probe assembly.
   - SMP + VirtIO-Net guest ([`alien-os-smp-net.md`](designs/os/alien-os-smp-net.md)): **45/45** leaves.
   - Boot image & Stage-1 KVM ([`os-boot.md`](os-boot.md), [`stage1_kvm_leaves.aln`](../examples/alien_os/boot_stage1/stage1_kvm_leaves.aln), [`alien-os-boot-pkg-keystore-design.md`](designs/os/alien-os-boot-pkg-keystore-design.md)): **33/33** kernel + **3/3** user leaves, plus **13/13** freestanding Stage-1 TPM 2.0 CRB MMIO leaves (`149,632 B` / `~146 KiB` fixture peak RAM).
   - Hardware Desktop compositor (`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`): **11/11** leaves (`5` decision + `6` compositor/strip) on x86-64 and AArch64.
