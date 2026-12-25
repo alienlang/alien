@@ -622,14 +622,136 @@
                   "RT-14/15/M1/M4: 257-B path, embedded '=', TLD rp_id='com', sneaky meta-only target & dom=3 VV7 all blocked")))
     t4))
 
+;; ---------------------------------------------------------------------------
+;; 4. VaultStoreLock (store-busy) Preservation Across Genesis & Phase-2 Staging
+;; ---------------------------------------------------------------------------
+
+;; Run Phase 2 for a PREPARED token on a broker with explicit store-busy / last-wipe-acked fields.
+(def- stage-as ((b vb/VaultBroker) (kp (pair vl/VaultKernel vl/VaultPublishToken)) (busy bool) (acked bool)
+                (rng (fn (i64 str) (res/Result str str))))
+    -> (res/Result (pair vb/VaultBroker vl/VaultStagedPayload) (pair vb/VaultBroker str))
+  (vb/vlt-b-phase2-stage (vb/make-vaultbroker (car kp) (vb/vaultbroker-backend b) (vb/vaultbroker-session b) busy acked)
+                         (cdr kp) 59000 59500 "" "" "" "" nil rng))
+
+;; CREATE must fail closed with ERR_STATE and hand back a broker that still holds VaultStoreLock.
+(def- create-fenced-p ((b vb/VaultBroker) (ent abi/VaultPlainEntry)
+                       (rng (fn (i64 str) (res/Result str str)))) -> bool
+  (match (vb/vlt-b-ui-create b 19 1 ent 0 rng)
+    ((res/Ok _c) nil)
+    ((res/Err ce) (and (vb/vaultbroker-store-busy (car ce))
+                       (equal (abi/vaultcommittederr-code (cdr ce)) "ERR_STATE")))))
+
+;; Read-only staging succeeds under a held lock without releasing it; the unlocked control still admits CREATE.
+(def- stage-keeps-lock-p ((b vb/VaultBroker) (kp (pair vl/VaultKernel vl/VaultPublishToken)) (want str)
+                          (ent abi/VaultPlainEntry) (rng (fn (i64 str) (res/Result str str)))) -> bool
+  (match (stage-as b kp t nil rng)
+    ((res/Err _e) nil)
+    ((res/Ok held)
+     (match (stage-as b kp nil t rng)
+       ((res/Err _e) nil)
+       ((res/Ok free)
+        (and (equal (vl/vaultstagedpayload-bytes (cdr held)) want)
+             (vb/vaultbroker-store-busy (car held))
+             (not (vb/vaultbroker-last-wipe-acked (car held)))
+             (create-fenced-p (car held) ent rng)
+             (not (vb/vaultbroker-store-busy (car free)))
+             (vb/vaultbroker-last-wipe-acked (car free))
+             (res/ok-p (vb/vlt-b-ui-create (car free) 19 1 ent 0 rng))))))))
+
+;; Passkey staging commits sign_count, so a held lock must reject it with ERR_BUSY (control: commits when free).
+(def- passkey-stage-fenced-p ((b vb/VaultBroker) (kp (pair vl/VaultKernel vl/VaultPublishToken)) (cid str)
+                              (chal str) (ent abi/VaultPlainEntry)
+                              (rng (fn (i64 str) (res/Result str str)))) -> bool
+  (let* ((b1 (vb/make-vaultbroker (car kp) (vb/vaultbroker-backend b) (vb/vaultbroker-session b) nil t))
+         (run (lambda ((bx vb/VaultBroker))
+                      -> (res/Result (pair vb/VaultBroker vl/VaultStagedPayload) (pair vb/VaultBroker str))
+                (vb/vlt-b-phase2-stage bx (cdr kp) 0 0 "bank.example" "https://bank.example" chal cid nil rng))))
+    (match (run (vb/vlt-b-set-store-busy b1 t))
+      ((res/Ok _r) nil)
+      ((res/Err pe) (and (equal (cdr pe) "ERR_BUSY: VaultStoreLock held")
+                         (create-fenced-p (car pe) ent rng)
+                         (res/ok-p (run b1)))))))
+
+;; Regression: stage-with-custody and genesis dropped a held VaultStoreLock, letting CREATE race the lock holder.
+(def- run-store-busy-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "store-busy"))
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-test-policy) (mk-live-gens))))
+         (b-new (vb/vlt-b-new k0 (vs/vlt-backend-empty)))
+         (gen (lambda ((bx vb/VaultBroker)) -> (res/Result vb/VaultBroker str)
+                (vb/vlt-b-init-new bx "BusyPass#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (g-busy (gen (vb/vlt-b-set-store-busy b-new t)))
+         (t1 (chk-eq t0 (match g-busy ((res/Err e) e) ((res/Ok _b) "")) "ERR_BUSY: VaultStoreLock held"
+                     "store-busy: genesis rejected while VaultStoreLock is held"))
+         (b0 (res/ok-val (gen b-new)))
+         (sha0 (cr/sha256 "")) (site (ui/VLT-CAT-SITE)) (s15m (ui/VLT-SCOPE-15M))
+         (e-pw (abi/make-vaultplainentry site (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 1000
+                 0 0 0 0 0 0 0 0 0 "GitHub" "octocat" "https://github.com" "/session" "" "" "" "busy-pw-1"))
+         (e-api (abi/make-vaultplainentry site (ui/VLT-KIND-SITE-API-KEY) 3 1 0 0 1001
+                  3 (abi/VLT-HDR-AUTH-BEARER) 0 0 0 0 0 0 0 "API" "svc" "https://api.example.com" "/v1/jobs" "" "" "" "busy-api-2"))
+         (e-otp (abi/make-vaultplainentry site (ui/VLT-KIND-SITE-TOTP) 3 1 0 0 1002
+                  0 0 0 0 (abi/VLT-TOTP-LEGACY) 30 8 0 0 "OTP" "u" "https://rfc.example" "/otp" "" "" "" "12345678901234567890"))
+         (e-app (abi/make-vaultplainentry (ui/VLT-CAT-APP) (ui/VLT-KIND-APP-TOKEN) 3 1 0 0 1003
+                  0 0 0 0 0 0 0 0 0 "AlienPic" "me" "app://alien-pic" "" "" "" "" "busy-app-4"))
+         (e-new (abi/make-vaultplainentry site (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1004
+                  0 0 0 0 0 0 0 0 0 "New" "u" "https://new.example" "/login" "" "" "" "busy-new-5"))
+         (c1 (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b0) (req-sess b0) e-pw rng)))
+         (c2 (res/ok-val (vs/vlt-store-create-entry (cdr (car c1)) (cdr c1) e-api rng)))
+         (c3 (res/ok-val (vs/vlt-store-create-entry (cdr (car c2)) (cdr c2) e-otp rng)))
+         (c4 (res/ok-val (vs/vlt-store-create-entry (cdr (car c3)) (cdr c3) e-app rng)))
+         (pk (res/ok-val (vs/vlt-passkey-create (cdr (car c4)) (cdr c4) "Bank" "alice" "https://bank.example"
+                                                "bank.example" "uid-1" (abi/VLT-PK-ED25519) t 1005 rng)))
+         (pk-id (vs/vaultwebauthncreateresult-entry-id (car (car pk))))
+         (cid (vs/vaultwebauthncreateresult-cred-id (car (car pk))))
+         (chal "0123456789abcdef0123456789abcdef")
+         (b1 (vb/make-vaultbroker (vb/vaultbroker-kernel b0) (cdr (car pk)) (cdr pk) nil t))
+         (g1 (res/ok-val (grant-lease b1 13 501 site (ui/VLT-KIND-SITE-PASSWORD) (ui/VLT-AUTH-BROWSER-FORM) 1 1
+                           (abi/vlt-target-digest 1 "https://github.com" "/session") 26 2 0 sha0 "" 3 600000 s15m 10000)))
+         (lid1 (vl/vaultauthlease-lease-id (cdr g1)))
+         (kp1 (res/ok-val (vl/vlt-k-phase1-reserve-browser (vb/vaultbroker-kernel (car g1)) lid1 13 1 1 (ui/VLT-AUTH-BROWSER-FORM)
+                            12000 10 0 1 1 1 1 1 1 1 1 0 (ui/VLT-CTL-PASSWORD) 1 1 1 1 0 0 0 0)))
+         (t2 (chk t1 (stage-keeps-lock-p b1 kp1 "busy-pw-1" e-new rng)
+                  "store-busy: password Phase-2 stage keeps VaultStoreLock and CREATE stays rejected"))
+         (g2 (res/ok-val (grant-lease b1 13 502 site (ui/VLT-KIND-SITE-API-KEY) (ui/VLT-AUTH-HTTP-HEADER) 2 1
+                           (abi/vlt-target-digest 1 "https://api.example.com" "/v1/jobs") 31 3 0 sha0 "" 3 600000 s15m 10000)))
+         (kp2 (res/ok-val (vl/vlt-k-phase1-reserve-net (vb/vaultbroker-kernel (car g2)) (vl/vaultauthlease-lease-id (cdr g2))
+                            13 2 1 12000 10 1 1 1 1 0 0 1 1 1 1 1)))
+         (t3 (chk t2 (stage-keeps-lock-p b1 kp2 "busy-api-2" e-new rng)
+                  "store-busy: HTTP header Phase-2 stage keeps VaultStoreLock and CREATE stays rejected"))
+         (g3 (res/ok-val (grant-lease b1 13 503 site (ui/VLT-KIND-SITE-TOTP) (ui/VLT-AUTH-TOTP) 3 1
+                           (abi/vlt-target-digest 1 "https://rfc.example" "/otp") 23 2 0 sha0 "" 1 60000 (ui/VLT-SCOPE-ONCE) 10000)))
+         (kp3 (res/ok-val (vl/vlt-k-phase1-reserve-browser (vb/vaultbroker-kernel (car g3)) (vl/vaultauthlease-lease-id (cdr g3))
+                            13 3 1 (ui/VLT-AUTH-TOTP) 12000 10 1 1 1 1 1 1 1 1 1 0 (ui/VLT-CTL-OTP) 1 1 1 1 1 0 0 0)))
+         (t4 (chk t3 (stage-keeps-lock-p b1 kp3 "94287082" e-new rng)
+                  "store-busy: TOTP Phase-2 stage keeps VaultStoreLock and CREATE stays rejected"))
+         (g4 (res/ok-val (grant-lease b1 13 504 (ui/VLT-CAT-APP) (ui/VLT-KIND-APP-TOKEN) (ui/VLT-AUTH-APP-HANDOFF) 4 1
+                           (abi/vlt-target-digest 2 "app://alien-pic" "") 15 1 0 sha0 "" 2 600000 s15m 10000)))
+         (kp4 (res/ok-val (vl/vlt-k-phase1-reserve-app (vb/vaultbroker-kernel (car g4)) (vl/vaultauthlease-lease-id (cdr g4))
+                            13 4 1 12000 6 10 0 1 1 1 1)))
+         (t5 (chk t4 (stage-keeps-lock-p b1 kp4 "busy-app-4" e-new rng)
+                  "store-busy: app handoff Phase-2 stage keeps VaultStoreLock and CREATE stays rejected"))
+         (g5 (res/ok-val (grant-lease b1 13 505 site (ui/VLT-KIND-SITE-PASSKEY) (ui/VLT-AUTH-PASSKEY) pk-id 1
+                           (abi/vlt-target-digest 1 "https://bank.example" "") 20 0 77 (cr/sha256 chal) cid
+                           1 60000 (ui/VLT-SCOPE-ONCE) 10000)))
+         (kp5 (res/ok-val (vl/vlt-k-phase1-reserve-browser (vb/vaultbroker-kernel (car g5)) (vl/vaultauthlease-lease-id (cdr g5))
+                            13 pk-id 1 (ui/VLT-AUTH-PASSKEY) 12000 10 0 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 1 1 1)))
+         (t6 (chk t5 (passkey-stage-fenced-p b1 kp5 cid chal e-new rng)
+                  "store-busy: Passkey Phase-2 stage rejects with ERR_BUSY and CREATE stays rejected"))
+         ;; Full Path 1 flow (Phase 1 -> stage -> Phase 3) publishes under a held lock without releasing it.
+         (bctx (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD) "https://github.com" "github.com"
+                 "https://github.com" "/session" t t t t nil 0 "" "" nil nil 0))
+         (e2e (vbr/vlt-browser-blind-auth (vb/vlt-b-set-store-busy (car g1) t) lid1 13 bctx bctx 12000 12000 12000 id-b rng)))
+    (chk t6 (match e2e ((res/Err _e) nil) ((res/Ok r) (create-fenced-p (car r) e-new rng)))
+         "store-busy: end-to-end browser blind auth keeps VaultStoreLock")))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t0 (cons 0 0))
          (t1 (run-confinement-and-fences t0))
          (t2 (run-consent-quota-and-cooldown t1))
          (t3 (run-blind-sinks-tests t2))
          (t4 (run-redteam-regressions t3))
-         (pass (car t4))
-         (fail (cdr t4)))
+         (t5 (run-store-busy-tests t4))
+         (pass (car t5))
+         (fail (cdr t5)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_broker_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))

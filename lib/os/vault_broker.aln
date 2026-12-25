@@ -58,11 +58,11 @@
                        (kdf-passes i64) (kdf-lanes i64)
                        (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultBroker str)
     (let ((k (vaultbroker-kernel b)))
-      (match (vs/vlt-store-init-new (vaultbroker-backend b) (vl/vaultkernel-policy k)
-                                    pass flags kdf-mem kdf-passes kdf-lanes rng)
+      (match (if (vaultbroker-store-busy b) (res/Err "ERR_BUSY: VaultStoreLock held")
+               (vs/vlt-store-init-new (vaultbroker-backend b) (vl/vaultkernel-policy k)
+                                      pass flags kdf-mem kdf-passes kdf-lanes rng))
         ((res/Err e) (res/Err e))
-        ((res/Ok p)
-         (res/Ok (make-vaultbroker (vl/vlt-k-mark-genesis-unlocked k) (car p) (cdr p) nil t))))))
+        ((res/Ok p) (res/Ok (make-vaultbroker (vl/vlt-k-mark-genesis-unlocked k) (car p) (cdr p) nil t))))))
 
   ;; Full Root 6 -> Argon2id/unwrap outside kernel locks -> Root 18 install fence!
   ;; Optional hook `mid-k-fn` lets adversarial tests simulate dismiss/SAK/lock during Argon2id!
@@ -486,7 +486,7 @@
          (let ((sp (vl/make-vaultstagedpayload pid (vl/vaultpublishtoken-entry-id pub)
                                                (vl/vaultpublishtoken-policy-ver pub)
                                                (vl/vaultpublishtoken-auth-mode pub) dig payload)))
-           (res/Ok (cons (make-vaultbroker k1 be s nil (vaultbroker-last-wipe-acked b)) sp)))))))
+           (res/Ok (cons (make-vaultbroker k1 be s (vaultbroker-store-busy b) (vaultbroker-last-wipe-acked b)) sp)))))))
 
   ;; Phase 2: decrypt ONLY pub.entry_id, verify delegable, (category, cred_kind, mode), policy_ver,
   ;; target_digest, commit Passkey sign_count+1 FIRST, register TCB custody, and return VaultStagedPayload!
