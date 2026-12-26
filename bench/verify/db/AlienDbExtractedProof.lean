@@ -16,7 +16,6 @@ import AlienDbExtracted
    11. `lib/db/pager_inline.aln`         -- Inline-row entry-count bounds, data-word bounds & head-word packing
 -/
 
-set_option maxRecDepth 4096
 set_option linter.unusedSimpArgs false
 set_option linter.unusedSectionVars false
 
