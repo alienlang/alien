@@ -1,0 +1,1837 @@
+;;; bench/ml/serve_scale/run_abba_proto.aln -- Pure byte-level BPE HuggingFace tokenizer.json loader,
+;;; exact CPython MT19937 prompt corpus builder, and strict O(N) byte-fragmented HTTP/1.1 + Chunked
+;;; + SSE framing parser.
+;;;
+;;; Supported configurations are Qwen3 and Llama-3 byte-level BPE: a null or NFC
+;;; normalizer, their exact Sequence(Split, ByteLevel) pre_tokenizer, and a null,
+;;; ByteLevel, TemplateProcessing, or Sequence post_processor, and a plain ByteLevel
+;;; decoder. Every added token needs lstrip, rstrip, single_word, and normalized all
+;;; false, as the real files have them, and its text can't occur in the raw text that
+;;; gets encoded or in the final prompts. This encoder doesn't match added tokens on
+;;; encode, so anything else fails rather than changing the prompts.
+;;;
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/serve_scale --caps none --strict-types \
+;;;     -O2 --verify-ir --lib --file bench/ml/serve_scale/run_abba_proto.aln --out-obj <out.o>
+
+(module run_abba_proto
+  (import result :as res)
+  (import crypto :as crypto)
+  (import http1_checked :as h1c)
+  (import run_abba_core :as core)
+  (export HfTok hftok-vocab-size hftok-parse-json hftok-encode hftok-decode
+          PromptRef make-promptref promptref-sum-tokens promptref-num-reqs promptref-avg
+          CorpusBuild make-corpusbuild
+          corpusbuild-json corpusbuild-sha256 corpusbuild-refs
+          build-prompt-corpus added-token-in-corpus added-token-in-raw-corpus
+          HttpStream http-stream-new http-stream-feed http-stream-eof
+          http-stream-status http-stream-headers-done? http-stream-done?
+          http-stream-err http-stream-body
+          SseState sse-state-new sse-feed-chunk
+          sse-got-token? sse-saw-done? sse-err
+          HttpSseProbe http-sse-probe-new http-sse-probe-feed http-sse-probe-eof
+          http-sse-probe-got-token? http-sse-probe-done? http-sse-probe-err)
+
+  ;; ---- Pure HuggingFace tokenizer.json BPE Loader & Encoder/Decoder ----
+
+  ;; Indexed byte-level BPE tokenizer loaded purely from HuggingFace tokenizer.json bytes.
+  (struct HfTok
+    (vocab-size i64)
+    (toks (vec str))
+    (byte-to-id i64-vec)
+    (mtab i64-vec)
+    (mtab-mask i64)
+    (special-ids (map i64 bool))
+    (single-digit bool)
+    (prefix-ids (list i64))
+    (suffix-ids (list i64))
+    (added-texts core/StrList)
+    (whole-pieces (map str i64)))
+
+  ;; Return minimum of two i64 values.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Return maximum of two i64 values.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Encode Unicode code point cp as UTF-8 bytes.
+  (def- utf8-cp-str ((cp i64)) -> str
+    (cond
+      ((fx< cp 128) (bytes-byte cp))
+      ((fx< cp 2048)
+       (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (cat (bytes-byte (fxor 224 (fxshr cp 12)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))
+      (t
+       (cat (bytes-byte (fxor 240 (fxshr cp 18)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))))
+
+  ;; True when byte b is kept identity-mapped in GPT-2 byte-to-unicode table.
+  (def- gpt2-kept-byte? ((b i64)) -> bool
+    (or (and (fx>= b 33) (fx<= b 126))
+        (and (fx>= b 161) (fx<= b 172))
+        (and (fx>= b 174) (fx<= b 255))))
+
+  ;; Build GPT-2 byte-level BPE unicode-char -> raw-byte reverse map.
+  (def- build-u2b-loop ((b i64) (extra i64) (m (map str i64))) -> (map str i64)
+    (cond
+      ((fx>= b 256) m)
+      ((gpt2-kept-byte? b)
+       (build-u2b-loop (fx+ b 1) extra (put m (utf8-cp-str b) b)))
+      (t
+       (build-u2b-loop (fx+ b 1) (fx+ extra 1) (put m (utf8-cp-str extra) b)))))
+
+  ;; Build complete GPT-2 byte-level BPE unicode-char -> raw-byte reverse map.
+  (def- build-u2b () -> (map str i64)
+    (build-u2b-loop 0 256 (map)))
+
+  ;; Decode a ByteLevel token into raw bytes, or nil when it holds a character
+  ;; outside the 256 ByteLevel characters. A literal space is the telling case:
+  ;; Hugging Face looks for the encoded spelling and doesn't match it, so a
+  ;; vocabulary like that isn't one this encoder can read faithfully.
+  (def- bpe-to-raw-loop ((tok str) (i i64) (n i64) (u2b (map str i64)) (sb !strbuf)) -> (? str)
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((c (byte tok i))
+             (step (cond ((fx< c 128) 1) ((fx< c 224) 2) ((fx< c 240) 3) (t 4)))
+             (end (imin n (fx+ i step)))
+             (ch (sub tok i end))
+             (b (map-get-or u2b ch -1)))
+        (if (fx< b 0)
+          nil
+          (bpe-to-raw-loop tok end n u2b (strbuf-push-byte! sb b))))))
+
+  ;; Decode GPT-2 BPE token string into raw UTF-8 bytes using u2b reverse table.
+  (def- bpe-to-raw ((tok str) (u2b (map str i64))) -> (? str)
+    (bpe-to-raw-loop tok 0 (len tok) u2b (strbuf-new (len tok))))
+
+  ;; Skip JSON whitespace in txt starting at i.
+  (def- jskip ((txt str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (byte txt i)))
+        (if (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9)) (jskip txt (fx+ i 1) n) i))))
+
+  ;; Parse unsigned integer token ID <= 262143 starting at i -> Result (pair i64 i64) str.
+  (def- scan-tok-id ((txt str) (i i64) (n i64) (acc i64) (digs i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((and (fx< i n) (fx>= (byte txt i) 48) (fx<= (byte txt i) 57))
+       (let ((d (fx- (byte txt i) 48)))
+         (if (fx> acc (fx/ (fx- 262143 d) 10))
+           (res/Err "hftok: token ID exceeds 262143")
+           (scan-tok-id txt (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ digs 1)))))
+      ((fx> digs 0) (res/Ok (cons acc i)))
+      (t (res/Err "hftok: expected non-negative token ID"))))
+
+  ;; Parsed vocab result bundle.
+  (struct VocabScan
+    (rmap (map i64 str))
+    (bmap (map str i64))
+    (max-id i64)
+    (end-pos i64))
+
+  ;; Scan "vocab": { ... } into VocabScan.
+  (def- scan-vocab ((txt str) (i i64) (n i64) (u2b (map str i64)) (rmap (map i64 str))
+                    (bmap (map str i64)) (mx i64)) -> (res/Result VocabScan str)
+    (let ((p (jskip txt i n)))
+      (cond
+        ((fx>= p n) (res/Err "hftok: unterminated vocab object"))
+        ((fx= (byte txt p) 125) (res/Ok (make-vocabscan rmap bmap mx (fx+ p 1))))
+        ((fx= (byte txt p) 44) (scan-vocab txt (fx+ p 1) n u2b rmap bmap mx))
+        ((not (fx= (byte txt p) 34)) (res/Err "hftok: expected string key in vocab"))
+        (t
+         (match (core/scan-json-string txt (fx+ p 1) n)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sr)
+            (let ((bpe-s (car sr))
+                  (p1 (jskip txt (cdr sr) n)))
+              (if (or (fx>= p1 n) (not (fx= (byte txt p1) 58)))
+                (res/Err "hftok: expected ':' in vocab")
+                (match (scan-tok-id txt (jskip txt (fx+ p1 1) n) n 0 0)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ir)
+                   (let* ((id (car ir))
+                          (p3 (jskip txt (cdr ir) n))
+                          (raw (bpe-to-raw bpe-s u2b)))
+                     (cond
+                       ((null raw)
+                        (res/Err "hftok: vocabulary entry outside the ByteLevel characters"))
+                       ((and (fx< p3 n) (or (fx= (byte txt p3) 44) (fx= (byte txt p3) 125)))
+                        (scan-vocab txt p3 n u2b (put rmap id raw) (put bmap bpe-s id) (imax mx id)))
+                       (t (res/Err "hftok: expected ',' or '}' after vocab ID"))))))))))))))
+
+  ;; Skip nested JSON container starting after opening delimiter at depth 1.
+  (def- skip-jcont ((txt str) (i i64) (n i64) (depth i64) (op i64) (cl i64) (in-str bool) (esc bool)) -> i64
+    (cond
+      ((fx<= depth 0) i)
+      ((fx>= i n) -1)
+      (esc (skip-jcont txt (fx+ i 1) n depth op cl in-str nil))
+      (in-str
+       (let ((c (byte txt i)))
+         (cond ((fx= c 92) (skip-jcont txt (fx+ i 1) n depth op cl t t))
+               ((fx= c 34) (skip-jcont txt (fx+ i 1) n depth op cl nil nil))
+               (t (skip-jcont txt (fx+ i 1) n depth op cl t nil)))))
+      (t
+       (let ((c (byte txt i)))
+         (cond ((fx= c 34) (skip-jcont txt (fx+ i 1) n depth op cl t nil))
+               ((fx= c op) (skip-jcont txt (fx+ i 1) n (fx+ depth 1) op cl nil nil))
+               ((fx= c cl) (skip-jcont txt (fx+ i 1) n (fx- depth 1) op cl nil nil))
+               (t (skip-jcont txt (fx+ i 1) n depth op cl nil nil)))))))
+
+  ;; Skip JSON scalar atom.
+  (def- skip-jatom ((txt str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (byte txt i)))
+        (if (or (fx= c 44) (fx= c 125) (fx= c 93) (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9))
+          i
+          (skip-jatom txt (fx+ i 1) n)))))
+
+  ;; Skip one JSON value starting at i, returning next index or -1.
+  (def- skip-jval ((txt str) (i i64) (n i64)) -> i64
+    (let ((p (jskip txt i n)))
+      (if (fx>= p n)
+        -1
+        (let ((c (byte txt p)))
+          (cond
+            ((fx= c 34)
+             (match (core/scan-json-string txt (fx+ p 1) n)
+               ((res/Err _e) -1)
+               ((res/Ok r) (cdr r))))
+            ((or (fx= c 123) (fx= c 91))
+             (skip-jcont txt (fx+ p 1) n 1 (if (fx= c 123) 123 91) (if (fx= c 123) 125 93) nil nil))
+            (t (skip-jatom txt p n)))))))
+
+  ;; Scan one added_tokens object into #(id special content next-i).
+  (def- scan-added-obj ((txt str) (i i64) (n i64) (id i64) (has-id bool) (is-sp bool) (content str))
+    -> (res/Result (tuple i64 bool str i64) str)
+    (let ((p (jskip txt i n)))
+      (cond
+        ((fx>= p n) (res/Err "hftok: unterminated added_tokens object"))
+        ((fx= (byte txt p) 125)
+         (if has-id (res/Ok (vec id is-sp content (fx+ p 1))) (res/Err "hftok: added_tokens entry missing id")))
+        ((fx= (byte txt p) 44) (scan-added-obj txt (fx+ p 1) n id has-id is-sp content))
+        ((not (fx= (byte txt p) 34)) (res/Err "hftok: expected key in added_tokens"))
+        (t
+         (match (core/scan-json-string txt (fx+ p 1) n)
+           ((res/Err e) (res/Err e))
+           ((res/Ok kr)
+            (let ((key (car kr)) (p1 (jskip txt (cdr kr) n)))
+              (if (or (fx>= p1 n) (not (fx= (byte txt p1) 58)))
+                (res/Err "hftok: expected ':' in added_tokens")
+                (let ((p2 (jskip txt (fx+ p1 1) n)))
+                  (cond
+                    ((equal key "id")
+                     (match (scan-tok-id txt p2 n 0 0)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ir) (scan-added-obj txt (cdr ir) n (car ir) t is-sp content))))
+                    ((equal key "content")
+                     (if (or (fx>= p2 n) (not (fx= (byte txt p2) 34)))
+                       (res/Err "hftok: malformed added_tokens.content")
+                       (match (core/scan-json-string txt (fx+ p2 1) n)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok sr) (scan-added-obj txt (cdr sr) n id has-id is-sp (car sr))))))
+                    ((or (equal key "lstrip") (equal key "rstrip")
+                         (equal key "single_word") (equal key "normalized"))
+                     (if (and (fx<= (fx+ p2 5) n) (string-eq-at txt p2 "false"))
+                       (scan-added-obj txt (fx+ p2 5) n id has-id is-sp content)
+                       (res/Err (cat "hftok: unsupported added_tokens." key
+                                     " (only false, as in Qwen3 and Llama-3)"))))
+                    ((equal key "special")
+                     (cond
+                       ((and (fx<= (fx+ p2 4) n) (string-eq-at txt p2 "true"))
+                        (scan-added-obj txt (fx+ p2 4) n id has-id t content))
+                       ((and (fx<= (fx+ p2 5) n) (string-eq-at txt p2 "false"))
+                        (scan-added-obj txt (fx+ p2 5) n id has-id nil content))
+                       (t (res/Err "hftok: invalid boolean in added_tokens.special"))))
+                    (t
+                     (let ((nx (skip-jval txt p2 n)))
+                       (if (fx< nx 0) (res/Err "hftok: malformed added_tokens field")
+                         (scan-added-obj txt nx n id has-id is-sp content))))))))))))))
+
+  ;; Scan added_tokens into #(max-id special-ids texts).
+  (def- scan-added-arr ((txt str) (i i64) (n i64) (mx i64) (sp (map i64 bool)) (texts core/StrList))
+    -> (res/Result (tuple i64 (map i64 bool) core/StrList) str)
+    (let ((p (jskip txt i n)))
+      (cond
+        ((or (fx>= p n) (fx= (byte txt p) 93)) (res/Ok (vec mx sp texts)))
+        ((fx= (byte txt p) 44) (scan-added-arr txt (fx+ p 1) n mx sp texts))
+        ((fx= (byte txt p) 123)
+         (match (scan-added-obj txt (fx+ p 1) n 0 nil t "")
+           ((res/Err e) (res/Err e))
+           ((res/Ok r)
+            (let* ((id (at r 0))
+                   (sp2 (if (at r 1) (put sp id t) sp))
+                   (texts2 (if (equal (at r 2) "") texts (cons (at r 2) texts))))
+              (scan-added-arr txt (at r 3) n (imax mx id) sp2 texts2)))))
+        (t
+         (let ((nx (skip-jval txt p n)))
+           (if (fx< nx 0) (res/Err "hftok: malformed entry in added_tokens")
+             (scan-added-arr txt nx n mx sp texts)))))))
+
+  ;; Collect merge entries from "merges": [ ... ] into list of (pair sa sb) in rank order.
+  (def- scan-merge-pairs ((txt str) (i i64) (n i64) (acc (list (pair str str))))
+    -> (res/Result (list (pair str str)) str)
+    (let ((p (jskip txt i n)))
+      (cond
+        ((fx>= p n) (res/Err "hftok: unterminated merges array"))
+        ((fx= (byte txt p) 93) (res/Ok (reverse acc)))
+        ((fx= (byte txt p) 44) (scan-merge-pairs txt (fx+ p 1) n acc))
+        ((fx= (byte txt p) 34)
+         (match (core/scan-json-string txt (fx+ p 1) n)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sr)
+            (let* ((ms (car sr))
+                   (sp (bytes-find-byte ms 0 32)))
+              (if (fx< sp 0)
+                (scan-merge-pairs txt (cdr sr) n acc)
+                (scan-merge-pairs txt (cdr sr) n
+                  (cons (cons (sub ms 0 sp) (sub ms (fx+ sp 1) (len ms))) acc)))))))
+        ((fx= (byte txt p) 91)
+         (let ((p1 (jskip txt (fx+ p 1) n)))
+           (if (or (fx>= p1 n) (not (fx= (byte txt p1) 34)))
+             (res/Err "hftok: expected first string in array merge")
+             (match (core/scan-json-string txt (fx+ p1 1) n)
+               ((res/Err e) (res/Err e))
+               ((res/Ok sr1)
+                (let ((p2 (jskip txt (cdr sr1) n)))
+                  (if (or (fx>= p2 n) (not (fx= (byte txt p2) 44)))
+                    (res/Err "hftok: expected ',' in array merge")
+                    (let ((p3 (jskip txt (fx+ p2 1) n)))
+                      (if (or (fx>= p3 n) (not (fx= (byte txt p3) 34)))
+                        (res/Err "hftok: expected second string in array merge")
+                        (match (core/scan-json-string txt (fx+ p3 1) n)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok sr2)
+                           (let ((p4 (jskip txt (cdr sr2) n)))
+                             (if (or (fx>= p4 n) (not (fx= (byte txt p4) 93)))
+                               (res/Err "hftok: expected ']' in array merge")
+                               (scan-merge-pairs txt (fx+ p4 1) n
+                                 (cons (cons (car sr1) (car sr2)) acc)))))))))))))))
+        (t (res/Err "hftok: unexpected token in merges array")))))
+
+  ;; Compute smallest power of two >= need, clamped to [4096, 1048576].
+  (def- pow2-cap ((cur i64) (need i64)) -> i64
+    (if (or (fx>= cur need) (fx>= cur 1048576)) cur (pow2-cap (fxshl cur 1) need)))
+
+  ;; Hash slot for token pair (ia, ib) modulo mask+1.
+  (def- mtab-slot ((ia i64) (ib i64) (mask i64)) -> i64
+    (fxand (fx+ (fx* ia 2654435761) (fx* ib 40503)) mask))
+
+  ;; Find insertion index in borrowed merge table mt (-2 duplicate, -1 full, >= 0 empty slot).
+  (def- mtab-find-slot ((mt &i64-vec) (slot i64) (mask i64) (key i64) (rem i64)) -> i64
+    (if (fx<= rem 0)
+      -1
+      (let* ((idx (fxshl slot 1))
+             (cur (i64-vec-ref mt idx)))
+        (cond
+          ((fx= cur key) -2)
+          ((fx< cur 0) idx)
+          (t (mtab-find-slot mt (fxand (fx+ slot 1) mask) mask key (fx- rem 1)))))))
+
+  ;; Populate open-addressed merge hash table from parsed merge pairs.
+  (def- fill-mtab ((ps (list (pair str str))) (bmap (map str i64)) (rank i64)
+                   (mask i64) (mt !i64-vec)) -> !i64-vec
+    (if (null ps)
+      mt
+      (let* ((p (car ps))
+             (ia (map-get-or bmap (car p) -1))
+             (ib (map-get-or bmap (cdr p) -1))
+             (iab (map-get-or bmap (cat (car p) (cdr p)) -1)))
+        (if (and (fx>= ia 0) (fx< ia 262144) (fx>= ib 0) (fx< ib 262144) (fx>= iab 0) (fx< iab 262144))
+          (let* ((key (fxor (fxshl ia 18) ib))
+                 (val (fxor (fxshl rank 18) iab))
+                 (idx (mtab-find-slot mt (mtab-slot ia ib mask) mask key (fx+ mask 1))))
+            (if (fx>= idx 0)
+              (fill-mtab (cdr ps) bmap (fx+ rank 1) mask (put (put mt idx key) (fx+ idx 1) val))
+              (fill-mtab (cdr ps) bmap (fx+ rank 1) mask mt)))
+          (fill-mtab (cdr ps) bmap (fx+ rank 1) mask mt)))))
+
+  ;; Look up (ia, ib) in read-only merge table mt: packed (rank << 18) | id_ab, or -1 if absent.
+  (def- mtab-get-go ((mt i64-vec) (slot i64) (mask i64) (key i64) (rem i64)) -> i64
+    (if (fx<= rem 0)
+      -1
+      (let* ((idx (fxshl slot 1))
+             (cur (i64-vec-ref mt idx)))
+        (cond
+          ((fx= cur key) (i64-vec-ref mt (fx+ idx 1)))
+          ((fx< cur 0) -1)
+          (t (mtab-get-go mt (fxand (fx+ slot 1) mask) mask key (fx- rem 1)))))))
+
+  ;; Look up packed (rank << 18) | merged_id for token pair (ia, ib), or -1 if absent.
+  (def- mtab-get ((mt i64-vec) (mask i64) (ia i64) (ib i64)) -> i64
+    (if (or (fx< ia 0) (fx>= ia 262144) (fx< ib 0) (fx>= ib 262144))
+      -1
+      (mtab-get-go mt (mtab-slot ia ib mask) mask (fxor (fxshl ia 18) ib) (fx+ mask 1))))
+
+  ;; Build token raw-byte vector of length v from rmap.
+  (def- build-tok-vec ((i i64) (v i64) (rmap (map i64 str)) (dst (!vec str))) -> (vec str)
+    (if (fx>= i v)
+      dst
+      (build-tok-vec (fx+ i 1) v rmap (vec-set dst i (map-get-or rmap i "")))))
+
+  ;; Build 256-entry single-byte -> token ID table from rmap.
+  (def- build-byte-to-id ((i i64) (v i64) (rmap (map i64 str)) (b2i !i64-vec)) -> !i64-vec
+    (if (fx>= i v)
+      b2i
+      (let* ((raw (map-get-or rmap i ""))
+             ((b2i1 !i64-vec) (if (and (fx= (len raw) 1) (fx< (i64-vec-ref b2i (byte raw 0)) 0))
+                                (put b2i (byte raw 0) i)
+                                b2i)))
+        (build-byte-to-id (fx+ i 1) v rmap b2i1))))
+
+  ;; Verify newline and printable ASCII exist in byte-to-id, since the corpus uses both.
+  (def- ascii-bytes-covered? ((b2i &i64-vec) (b i64)) -> bool
+    (cond
+      ((fx> b 126) (fx>= (i64-vec-ref b2i 10) 0))
+      ((fx< (i64-vec-ref b2i b) 0) nil)
+      (t (ascii-bytes-covered? b2i (fx+ b 1)))))
+
+  ;; Structural positions discovered in the top-level tokenizer.json object.
+  (struct TopTokLocs
+    (model-start i64)
+    (added-start i64)
+    (post-start i64)
+    (post-end i64)
+    (pre-start i64)
+    (pre-end i64)
+    (norm-start i64)
+    (norm-end i64)
+    (dec-start i64)
+    (dec-end i64))
+
+  ;; Structural fields discovered in the "model" JSON object regardless of key order.
+  (struct ModelMeta
+    (mtype (? str))
+    (vocab-start i64)
+    (merges-start i64)
+    (ignore-merges bool))
+
+  ;; Scan the entire top-level tokenizer.json object structurally in one O(N) pass.
+  (def- scan-top-obj ((txt str) (i i64) (n i64) (ms i64) (as i64) (ps i64) (pe i64) (prs i64) (pre i64) (ns i64) (ne i64) (ds i64) (de i64)) -> (res/Result TopTokLocs str)
+    (let ((p (jskip txt i n)))
+      (cond
+        ((fx>= p n) (res/Err "hftok: unterminated top-level tokenizer.json object"))
+        ((fx= (byte txt p) 125) (res/Ok (make-toptoklocs ms as ps pe prs pre ns ne ds de)))
+        ((fx= (byte txt p) 44) (scan-top-obj txt (fx+ p 1) n ms as ps pe prs pre ns ne ds de))
+        ((not (fx= (byte txt p) 34)) (res/Err "hftok: expected string key in tokenizer.json"))
+        (t
+         (match (core/scan-json-string txt (fx+ p 1) n)
+           ((res/Err e) (res/Err e))
+           ((res/Ok kr)
+             (let ((key (car kr))
+                   (p1 (jskip txt (cdr kr) n)))
+               (if (or (fx>= p1 n) (not (fx= (byte txt p1) 58)))
+                 (res/Err "hftok: expected ':' in tokenizer.json")
+                 (let* ((vs (jskip txt (fx+ p1 1) n))
+                        (ve (skip-jval txt vs n)))
+                   (cond
+                     ((fx< ve 0)
+                      (res/Err (cat "hftok: malformed top-level field '" key "'")))
+                     ((equal key "model") (scan-top-obj txt ve n vs as ps pe prs pre ns ne ds de))
+                     ((equal key "added_tokens") (scan-top-obj txt ve n ms vs ps pe prs pre ns ne ds de))
+                     ((equal key "post_processor") (scan-top-obj txt ve n ms as vs ve prs pre ns ne ds de))
+                     ((equal key "pre_tokenizer") (scan-top-obj txt ve n ms as ps pe vs ve ns ne ds de))
+                     ((equal key "normalizer") (scan-top-obj txt ve n ms as ps pe prs pre vs ve ds de))
+                     ((equal key "decoder") (scan-top-obj txt ve n ms as ps pe prs pre ns ne vs ve))
+                     (t (scan-top-obj txt ve n ms as ps pe prs pre ns ne ds de))))))))))))
+
+  ;; Check a BPE model option against the values this encoder implements. The raw
+  ;; JSON text is enough, since every accepted value has one spelling. unk_token
+  ;; can't matter (the corpus bytes are all in the vocab), and ignore_merges is
+  ;; implemented, because the published Llama-3 files set it.
+  (def- model-option-ok? ((key str) (raw str)) -> bool
+    (cond
+      ((or (equal key "vocab") (equal key "merges") (equal key "unk_token")) t)
+      ((equal key "dropout") (or (equal raw "null") (equal raw "0") (equal raw "0.0")))
+      ((equal key "continuing_subword_prefix") (or (equal raw "null") (equal raw "\"\"")))
+      ((equal key "end_of_word_suffix") (or (equal raw "null") (equal raw "\"\"")))
+      ((or (equal key "fuse_unk") (equal key "byte_fallback"))
+       (or (equal raw "false") (equal raw "null")))
+      ((equal key "ignore_merges") (or (equal raw "true") (equal raw "false")))
+      (t nil)))
+
+  ;; Scan the ENTIRE "model" JSON object structurally (regardless of key order: "vocab" before or after "type").
+  (def- scan-model-meta ((txt str) (i i64) (n i64) (mt (? str)) (vs i64) (mgs i64) (ig bool)) -> (res/Result ModelMeta str)
+    (let ((p (jskip txt i n)))
+      (cond
+        ((fx>= p n) (res/Err "hftok: unterminated \"model\" object"))
+        ((fx= (byte txt p) 125) (res/Ok (make-modelmeta mt vs mgs ig)))
+        ((fx= (byte txt p) 44) (scan-model-meta txt (fx+ p 1) n mt vs mgs ig))
+        ((not (fx= (byte txt p) 34)) (res/Err "hftok: expected string key in \"model\""))
+        (t
+         (match (core/scan-json-string txt (fx+ p 1) n)
+           ((res/Err e) (res/Err e))
+           ((res/Ok kr)
+             (let ((key (car kr))
+                   (p1 (jskip txt (cdr kr) n)))
+               (if (or (fx>= p1 n) (not (fx= (byte txt p1) 58)))
+                 (res/Err "hftok: expected ':' in \"model\"")
+                 (let ((val-p (jskip txt (fx+ p1 1) n)))
+                   (if (equal key "type")
+                     (if (or (fx>= val-p n) (not (fx= (byte txt val-p) 34)))
+                       (res/Err "hftok: malformed model.type")
+                       (match (core/scan-json-string txt (fx+ val-p 1) n)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok sr) (scan-model-meta txt (cdr sr) n (car sr) vs mgs ig))))
+                     (let ((ve (skip-jval txt val-p n)))
+                       (cond
+                         ((fx< ve 0)
+                          (res/Err (cat "hftok: malformed model field '" key "'")))
+                         ((and (not (or (equal key "vocab") (equal key "merges")))
+                                 (not (model-option-ok? key (core/trim-ascii (sub txt val-p ve)))))
+                          (res/Err (cat "hftok: unsupported model." key
+                                        " (it would change the corpus)")))
+                         ((equal key "vocab") (scan-model-meta txt ve n mt val-p mgs ig))
+                         ((equal key "merges") (scan-model-meta txt ve n mt vs val-p ig))
+                         (t (scan-model-meta txt ve n mt vs mgs
+                                  (or ig (and (equal key "ignore_merges")
+                                              (equal (core/trim-ascii (sub txt val-p ve)) "true")))))))))))))))))
+
+  ;; Extract integer list from JSON array of non-negative token IDs <= 262143.
+  (def- jarr-tok-ids ((xs (list core/JVal)) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (car xs)
+        ((core/JInt v)
+         (match (core/parse-u64-bounded (str v) 0 262143)
+           ((res/Err _e) (res/Err "hftok: post_processor special token ID out of range"))
+           ((res/Ok iv) (jarr-tok-ids (cdr xs) (cons iv acc)))))
+        (_ (res/Err "hftok: post_processor special token ID must be integer")))))
+
+  ;; Look up special token IDs for key tok-id inside TemplateProcessing.special_tokens.
+  (def- lookup-tpl-special ((st-map core/JVal) (tok-id str)) -> (res/Result (list i64) str)
+    (let ((ent (core/jobj-get st-map tok-id)))
+      (if (null ent)
+        (res/Err (cat "hftok: TemplateProcessing missing special_tokens entry '" tok-id "'"))
+        (match (core/jobj-get ent "ids")
+          ((core/JArr xs) (jarr-tok-ids xs nil))
+          (_ (res/Err (cat "hftok: TemplateProcessing special_tokens['" tok-id "'].ids invalid")))))))
+
+  ;; Walk TemplateProcessing.single array -> Result (pair prefix-ids suffix-ids) str.
+  (def- walk-tpl-single ((xs (list core/JVal)) (st-map core/JVal) (seen-seq bool)
+                         (pfx (list i64)) (sfx (list i64))) -> (res/Result (pair (list i64) (list i64)) str)
+    (if (null xs)
+      (if seen-seq
+        (res/Ok (cons pfx sfx))
+        (res/Err "hftok: TemplateProcessing.single missing Sequence"))
+      (let* ((item (car xs))
+             (sp (core/jobj-get item "SpecialToken"))
+             (sq (core/jobj-get item "Sequence")))
+        (cond
+          ((not (null sq))
+           (let ((sid (core/jstr-or sq "id" "")))
+             (if (or seen-seq (not (equal sid "A")))
+               (res/Err "hftok: unsupported TemplateProcessing.single Sequence entry")
+               (walk-tpl-single (cdr xs) st-map t pfx sfx))))
+          ((not (null sp))
+           (let ((tid (core/jstr-or sp "id" "")))
+             (if (equal tid "")
+               (res/Err "hftok: TemplateProcessing.single SpecialToken missing id")
+               (match (lookup-tpl-special st-map tid)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ids)
+                  (if seen-seq
+                    (walk-tpl-single (cdr xs) st-map t pfx (append sfx ids))
+                    (walk-tpl-single (cdr xs) st-map nil (append pfx ids) sfx)))))))
+          (t (res/Err "hftok: unsupported entry in TemplateProcessing.single"))))))
+
+  ;; Fold Sequence.processors list composing (prefix-ids . suffix-ids).
+  (def- fold-post-seq ((xs (list core/JVal)) (pfx (list i64)) (sfx (list i64)))
+    -> (res/Result (pair (list i64) (list i64)) str)
+    (if (null xs)
+      (res/Ok (cons pfx sfx))
+      (match (parse-post-processor-val (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok ps)
+         (fold-post-seq (cdr xs) (append (car ps) pfx) (append sfx (cdr ps)))))))
+
+  ;; Parse parsed JSON post_processor value -> Result (pair prefix-ids suffix-ids) str.
+  ;; Supports null, ByteLevel, TemplateProcessing (Llama-3 BOS/EOS), and Sequence of supported processors;
+  ;; fails closed on any unsupported post_processor (e.g. BertProcessing, RobertaProcessing).
+  (def- parse-post-processor-val ((jv core/JVal)) -> (res/Result (pair (list i64) (list i64)) str)
+    (match jv
+      ((core/JNull) (res/Ok (cons nil nil)))
+      ((core/JObj _es)
+       (let ((pt (core/jstr-or jv "type" "")))
+         (cond
+           ((equal pt "ByteLevel") (res/Ok (cons nil nil)))
+           ((equal pt "TemplateProcessing")
+            (match (core/jobj-get jv "single")
+              ((core/JArr sxs)
+               (let ((stm (or (core/jobj-get jv "special_tokens") (core/JObj nil))))
+                 (walk-tpl-single sxs stm nil nil nil)))
+              (_ (res/Err "hftok: malformed TemplateProcessing.single"))))
+           ((equal pt "Sequence")
+            (match (core/jobj-get jv "processors")
+              ((core/JArr pxs) (fold-post-seq pxs nil nil))
+              (_ (res/Err "hftok: malformed Sequence post_processor"))))
+           (t (res/Err (cat "hftok: unsupported post_processor.type '" pt "'"))))))
+      (_ (res/Err "hftok: malformed post_processor"))))
+
+  ;; Parse optional post_processor slice txt[ps..pe) -> Result (pair prefix-ids suffix-ids) str.
+  (def- parse-post-processor ((txt str) (ps i64) (pe i64)) -> (res/Result (pair (list i64) (list i64)) str)
+    (cond
+      ((or (fx< ps 0) (fx<= pe ps)) (res/Ok (cons nil nil)))
+      ((fx> (fx- pe ps) 1048576) (res/Err "hftok: post_processor exceeds 1 MiB limit"))
+      (t
+       (match (core/jparse (sub txt ps pe))
+         ((res/Err e) (res/Err (cat "hftok: invalid post_processor JSON: " e)))
+         ((res/Ok jv) (parse-post-processor-val jv))))))
+
+
+  ;; Parse one bounded top-level JSON slice, returning nil when the field is absent.
+  (def- parse-field ((txt str) (fs i64) (fe i64) (name str)) -> (res/Result (? core/JVal) str)
+    (cond
+      ((or (fx< fs 0) (fx<= fe fs)) (res/Ok nil))
+      ((fx> (fx- fe fs) 1048576) (res/Err (cat "hftok: " name " exceeds 1 MiB limit")))
+      (t (match (core/jparse (sub txt fs fe))
+           ((res/Err e) (res/Err (cat "hftok: invalid " name " JSON: " e)))
+           ((res/Ok jv) (res/Ok jv))))))
+
+  ;; True only for an explicit JSON false, because absent ByteLevel options take HF defaults.
+  (def- jfalse-field? ((jv core/JVal) (key str)) -> bool
+    (match (core/jobj-get jv key)
+      ((core/JBool b) (not b))
+      (_ nil)))
+
+  ;; The corpus is ASCII, so NFC cannot change it. Every other normalizer can, so reject it.
+  (def- validate-normalizer ((txt str) (ns i64) (ne i64)) -> (res/Result bool str)
+    (match (parse-field txt ns ne "normalizer")
+      ((res/Err e) (res/Err e))
+      ((res/Ok jv)
+       (if (or (null jv)
+               (match jv ((core/JNull) t) ((core/JObj _xs) (equal (core/jstr-or jv "type" "") "NFC")) (_ nil)))
+         (res/Ok t)
+         (res/Err "hftok: unsupported normalizer (only null or NFC, which is inert on this ASCII corpus)")))))
+
+  ;; Qwen3 uses one digit per piece and Llama-3 uses one to three; the rest of the pattern is shared.
+  (def- split-pattern ((digits str)) -> str
+    (cat "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|" digits
+         "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"))
+
+  ;; Accept exactly Sequence(Split, ByteLevel) with a known pattern, returning the single-digit flag.
+  (def- validate-pre-tokenizer ((txt str) (prs i64) (pre i64)) -> (res/Result bool str)
+    (match (parse-field txt prs pre "pre_tokenizer")
+      ((res/Err e) (res/Err e))
+      ((res/Ok jv)
+       (let* ((unsupported (res/Err "hftok: unsupported pre_tokenizer (only the Qwen3 and Llama-3 Sequence(Split, ByteLevel) pipelines)"))
+              (parts (if (null jv) nil (core/jobj-get jv "pretokenizers"))))
+         (if (or (null jv) (not (equal (core/jstr-or jv "type" "") "Sequence")))
+           unsupported
+           (match parts
+             ((core/JArr (cons split (cons byte-level nil)))
+              (let* ((pat (core/jobj-get split "pattern"))
+                     (regex (if (null pat) "" (core/jstr-or pat "Regex" "")))
+                     (shape-ok (and (equal (core/jstr-or split "type" "") "Split")
+                                    (equal (core/jstr-or split "behavior" "") "Isolated")
+                                    (jfalse-field? split "invert")
+                                    (equal (core/jstr-or byte-level "type" "") "ByteLevel")
+                                    (jfalse-field? byte-level "add_prefix_space")
+                                    (jfalse-field? byte-level "use_regex"))))
+                (cond
+                  ((not shape-ok) unsupported)
+                  ((equal regex (split-pattern "\\p{N}")) (res/Ok t))
+                  ((equal regex (split-pattern "\\p{N}{1,3}")) (res/Ok nil))
+                  (t unsupported))))
+             (_ unsupported)))))))
+
+  ;; Only a plain ByteLevel decoder matches hftok-decode. A Replace or Strip decoder
+  ;; would change every prompt after encoding, so it's rejected here.
+  (def- validate-decoder ((txt str) (ds i64) (de i64)) -> (res/Result bool str)
+    (match (parse-field txt ds de "decoder")
+      ((res/Err e) (res/Err e))
+      ((res/Ok jv)
+       (if (and (not (null jv)) (equal (core/jstr-or jv "type" "") "ByteLevel"))
+         (res/Ok t)
+         (res/Err "hftok: unsupported decoder (only plain ByteLevel)")))))
+
+  ;; Mark all token IDs in xs as special tokens and track max ID.
+  (def- mark-special-ids ((xs (list i64)) (mx i64) (sp (map i64 bool))) -> (pair i64 (map i64 bool))
+    (if (null xs)
+      (cons mx sp)
+      (mark-special-ids (cdr xs) (imax mx (car xs)) (put sp (car xs) t))))
+
+  ;; True when every template id is an added token marked special. Anything else
+  ;; would strip ordinary text on decode, which Hugging Face doesn't do.
+  (def- template-ids-special? ((xs (list i64)) (sp (map i64 bool))) -> bool
+    (or (null xs) (and (map-get-or sp (car xs) nil) (template-ids-special? (cdr xs) sp))))
+
+  ;; Raw piece text to token id, for ignore_merges whole-piece lookup.
+  (def- build-whole-pieces ((i i64) (v i64) (rmap (map i64 str)) (acc (map str i64))) -> (map str i64)
+    (if (fx>= i v)
+      acc
+      (let ((raw (map-get-or rmap i "")))
+        (build-whole-pieces (fx+ i 1) v rmap (if (equal raw "") acc (put acc raw i))))))
+
+  ;; Parse HuggingFace byte-level BPE tokenizer.json text purely (--caps none) into HfTok.
+  (def hftok-parse-json ((txt str)) -> (res/Result HfTok str)
+    (let* ((n (len txt))
+           (ob (jskip txt 0 n)))
+      (if (or (fx>= ob n) (not (fx= (byte txt ob) 123)))
+        (res/Err "hftok: tokenizer.json must be a JSON object")
+        (match (scan-top-obj txt (fx+ ob 1) n -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)
+          ((res/Err e) (res/Err e))
+          ((res/Ok locs)
+           (let ((ms (toptoklocs-model-start locs)))
+             (if (or (fx< ms 0) (fx>= ms n) (not (fx= (byte txt ms) 123)))
+               (res/Err "hftok: missing or malformed \"model\" object in tokenizer.json")
+               (match (scan-model-meta txt (fx+ ms 1) n nil -1 -1 nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok mm)
+                  (let ((mt (modelmeta-mtype mm)))
+                    (if (and (not (null mt)) (not (equal mt "BPE")))
+                      (res/Err (cat "hftok: unsupported model.type '" mt "' (only byte-level BPE tokenizer.json is supported)"))
+                      (match (parse-post-processor txt (toptoklocs-post-start locs) (toptoklocs-post-end locs))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pp)
+                         (match (validate-normalizer txt (toptoklocs-norm-start locs) (toptoklocs-norm-end locs))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok _norm)
+                            (match (validate-decoder txt (toptoklocs-dec-start locs) (toptoklocs-dec-end locs))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok _dec)
+                            (match (validate-pre-tokenizer txt (toptoklocs-pre-start locs) (toptoklocs-pre-end locs))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok sdig0)
+                         (let ((pfx-ids (car pp))
+                               (sfx-ids (cdr pp))
+                               (vbr (modelmeta-vocab-start mm)))
+                           (if (or (fx< vbr 0) (fx>= vbr n) (not (fx= (byte txt vbr) 123)))
+                             (res/Err "hftok: missing or malformed \"vocab\" object")
+                             (match (scan-vocab txt (fx+ vbr 1) n (build-u2b) (map) (map) 0)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok vs)
+                                (let* ((rmap (vocabscan-rmap vs))
+                                       (bmap (vocabscan-bmap vs))
+                                       (mx0 (vocabscan-max-id vs))
+                                       (as (toptoklocs-added-start locs))
+                                       (ar (if (and (fx>= as 0) (fx< as n) (fx= (byte txt as) 91))
+                                             (scan-added-arr txt (fx+ as 1) n mx0 (map) nil)
+                                             (res/Ok (vec mx0 (map) nil)))))
+                                  (match ar
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok ares)
+                                     (if (not (and (template-ids-special? pfx-ids (at ares 1))
+                                                   (template-ids-special? sfx-ids (at ares 1))))
+                                       (res/Err "hftok: post_processor template token is not an added special token")
+                                     (let* ((sp1 (mark-special-ids pfx-ids (imax mx0 (at ares 0)) (at ares 1)))
+                                            (sp2 (mark-special-ids sfx-ids (car sp1) (cdr sp1)))
+                                            (v (fx+ (car sp2) 1))
+                                            (sp (cdr sp2))
+                                            (tvec (build-tok-vec 0 v rmap (vec-make v "")))
+                                            ((b2i0 !i64-vec) (i64-vec-make 256 -1))
+                                            ((b2i !i64-vec) (build-byte-to-id 0 v rmap b2i0)))
+                                       (if (not (ascii-bytes-covered? b2i 32))
+                                         (res/Err "hftok: vocab missing printable ASCII single-byte tokens (only byte-level BPE is supported)")
+                                         (let* ((mbr (modelmeta-merges-start mm))
+                                                (mres (if (and (fx>= mbr 0) (fx< mbr n) (fx= (byte txt mbr) 91))
+                                                        (scan-merge-pairs txt (fx+ mbr 1) n nil)
+                                                        (res/Ok nil))))
+                                           (match mres
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok mpairs)
+                                              (let* ((mcnt (len mpairs))
+                                                     (cap (pow2-cap 4096 (fx* (imax mcnt 1) 4)))
+                                                     (mask (fx- cap 1))
+                                                     ((mt0 !i64-vec) (i64-vec-make (fxshl cap 1) -1))
+                                                     (mtab (fill-mtab mpairs bmap 0 mask mt0))
+                                                     (sdig sdig0))
+                                                (res/Ok (make-hftok v tvec b2i mtab mask sp sdig pfx-ids sfx-ids (at ares 2) (if (modelmeta-ignore-merges mm) (build-whole-pieces 0 v rmap (map)) (map)))))))))))))))))))))))))))))))))))))
+
+  ;; ---- Pre-Tokenizer & Priority-Ranked BPE Encoder/Decoder ----
+
+  ;; UTF-8 byte length (1..4) at index i.
+  (def- utf8-ch-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (imin (fx- n i) (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))))
+
+  ;; True when byte b is an ASCII letter A-Z or a-z.
+  (def- ascii-letter-b? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; True when s[i] begins an ASCII or multi-byte UTF-8 letter.
+  (def- letter-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((b (byte s i)))
+           (or (ascii-letter-b? b) (and (fx>= b 194) (fx<= b 239))))))
+
+  ;; True when s[i] is an ASCII decimal digit 0-9.
+  (def- digit-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57)))))
+
+  ;; True when s[i] is ASCII whitespace (SP, TAB, LF, CR, VT, FF).
+  (def- ws-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n)
+         (let ((b (byte s i)))
+           (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 11) (fx= b 12)))))
+
+  ;; True when s[i] is LF or CR.
+  (def- crlf-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (or (fx= b 10) (fx= b 13)))))
+
+  ;; Case-insensitive ASCII match of s[i] against lowercase byte lc.
+  (def- ci-byte? ((s str) (i i64) (n i64) (lc i64)) -> bool
+    (and (fx< i n)
+         (let ((b (byte s i)))
+           (or (fx= b lc) (and (fx>= b 65) (fx<= b 90) (fx= (fx+ b 32) lc))))))
+
+  ;; Match English contraction (?i:'s|'t|'re|'ve|'m|'ll|'d) at i.
+  (def- match-contraction ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((or (fx>= i n) (not (fx= (byte s i) 39))) -1)
+      ((or (ci-byte? s (fx+ i 1) n 115) (ci-byte? s (fx+ i 1) n 116)
+           (ci-byte? s (fx+ i 1) n 109) (ci-byte? s (fx+ i 1) n 100))
+       (fx+ i 2))
+      ((or (and (ci-byte? s (fx+ i 1) n 114) (ci-byte? s (fx+ i 2) n 101))
+           (and (ci-byte? s (fx+ i 1) n 118) (ci-byte? s (fx+ i 2) n 101))
+           (and (ci-byte? s (fx+ i 1) n 108) (ci-byte? s (fx+ i 2) n 108)))
+       (fx+ i 3))
+      (t -1)))
+
+  ;; Scan maximal run of letter code points starting at i.
+  (def- scan-letters ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (if (ascii-letter-b? b) (scan-letters s (fx+ i 1) n) i))
+          ((letter-at? s i n) (scan-letters s (fx+ i (utf8-ch-len s i n)) n))
+          (t i)))))
+
+  ;; Scan up to 3 ASCII digits starting at i.
+  (def- scan-digits3 ((s str) (i i64) (n i64) (k i64)) -> i64
+    (if (and (fx< k 3) (digit-at? s i n)) (scan-digits3 s (fx+ i 1) n (fx+ k 1)) i))
+
+  ;; True when s[i] is neither whitespace, letter, nor digit.
+  (def- punct-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n) (not (ws-at? s i n)) (not (letter-at? s i n)) (not (digit-at? s i n))))
+
+  ;; Scan consecutive CR/LF bytes starting at i.
+  (def- scan-crlf ((s str) (i i64) (n i64)) -> i64
+    (if (crlf-at? s i n) (scan-crlf s (fx+ i 1) n) i))
+
+  ;; Scan punctuation run followed by optional trailing CR/LF bytes.
+  (def- scan-punct-crlf ((s str) (i i64) (n i64)) -> i64
+    (if (punct-at? s i n) (scan-punct-crlf s (fx+ i (utf8-ch-len s i n)) n) (scan-crlf s i n)))
+
+  ;; Scan whitespace run returning (pair end-index index-after-last-crlf-or-neg1).
+  (def- scan-ws-info ((s str) (i i64) (n i64) (lc i64)) -> (pair i64 i64)
+    (if (ws-at? s i n)
+      (scan-ws-info s (fx+ i 1) n (if (crlf-at? s i n) (fx+ i 1) lc))
+      (cons i lc)))
+
+  ;; Exact Llama-3 / Qwen3 pre-tokenizer piece boundary starting at i.
+  (def- next-piece-end ((s str) (i i64) (n i64) (sd bool)) -> i64
+    (let ((b0 (byte s i)))
+      (cond
+        ((ascii-letter-b? b0) (scan-letters s (fx+ i 1) n))
+        ((and (fx= b0 32) (fx< (fx+ i 1) n) (ascii-letter-b? (byte s (fx+ i 1))))
+         (scan-letters s (fx+ i 2) n))
+        ((and (fx>= b0 48) (fx<= b0 57)) (if sd (fx+ i 1) (scan-digits3 s (fx+ i 1) n 1)))
+        (t
+         (let ((ce (if (fx= b0 39) (match-contraction s i n) -1)))
+           (if (fx> ce 0)
+             ce
+             (let* ((cl (if (fx< b0 128) 1 (utf8-ch-len s i n)))
+                    (nx (fx+ i cl)))
+               (cond
+                 ((letter-at? s i n) (scan-letters s nx n))
+                 ((and (not (crlf-at? s i n)) (not (digit-at? s i n)) (letter-at? s nx n))
+                  (scan-letters s (fx+ nx (utf8-ch-len s nx n)) n))
+                 ((digit-at? s i n) (if sd (fx+ i 1) (scan-digits3 s (fx+ i 1) n 1)))
+                 ((punct-at? s i n) (scan-punct-crlf s nx n))
+                 ((and (fx= b0 32) (punct-at? s (fx+ i 1) n))
+                  (scan-punct-crlf s (fx+ (fx+ i 1) (utf8-ch-len s (fx+ i 1) n)) n))
+                 ((ws-at? s i n)
+                  (let* ((wi (scan-ws-info s i n -1))
+                         (we (car wi)) (lc (cdr wi)))
+                    (cond ((fx> lc 0) lc)
+                          ((and (fx< we n) (fx> (fx- we i) 1)) (fx- we 1))
+                          (t we))))
+                 (t nx)))))))))
+
+  ;; Fill affine i64-vec buf[0..plen) with initial byte token IDs for s[i0..i0+plen).
+  (def- fill-piece-ids ((s str) (i0 i64) (k i64) (plen i64) (b2i i64-vec) (buf !i64-vec)) -> !i64-vec
+    (if (fx>= k plen)
+      buf
+      (let ((tid (i64-vec-ref b2i (byte s (fx+ i0 k)))))
+        (fill-piece-ids s i0 (fx+ k 1) plen b2i (put buf k (if (fx>= tid 0) tid 0))))))
+
+  ;; Find leftmost lowest-rank mergeable pair index in buf[0..plen), or -1.
+  (def- best-merge-idx ((buf &i64-vec) (mt i64-vec) (mask i64) (k i64) (lim i64) (bi i64) (br i64)) -> i64
+    (if (fx>= k lim)
+      bi
+      (let ((v (mtab-get mt mask (at buf k) (at buf (fx+ k 1)))))
+        (if (fx>= v 0)
+          (let ((rk (fxshr v 18)))
+            (if (or (fx< br 0) (fx< rk br))
+              (best-merge-idx buf mt mask (fx+ k 1) lim k rk)
+              (best-merge-idx buf mt mask (fx+ k 1) lim bi br)))
+          (best-merge-idx buf mt mask (fx+ k 1) lim bi br)))))
+
+  ;; Compact buf[0..plen) replacing non-overlapping left-to-right (a, b) with nid; writes new length at buf[cap].
+  (def- compact-merge ((buf !i64-vec) (r i64) (w i64) (plen i64) (cap i64) (a i64) (b i64) (nid i64)) -> !i64-vec
+    (cond
+      ((fx>= r plen) (put buf cap w))
+      ((and (fx< (fx+ r 1) plen) (fx= (at buf r) a) (fx= (at buf (fx+ r 1)) b))
+       (compact-merge (put buf w nid) (fx+ r 2) (fx+ w 1) plen cap a b nid))
+      (t (compact-merge (put buf w (at buf r)) (fx+ r 1) (fx+ w 1) plen cap a b nid))))
+
+  ;; Run priority-ranked BPE merges in-place on buf[0..plen) with final length stored at buf[cap].
+  (def- bpe-merge-vec ((buf !i64-vec) (plen i64) (cap i64) (mt i64-vec) (mask i64)) -> !i64-vec
+    (if (fx<= plen 1)
+      (put buf cap plen)
+      (let ((bi (best-merge-idx buf mt mask 0 (fx- plen 1) -1 -1)))
+        (if (fx< bi 0)
+          (put buf cap plen)
+          (let* ((a (at buf bi))
+                 (b (at buf (fx+ bi 1)))
+                 (nid (fxand (mtab-get mt mask a b) 262143))
+                 ((b1 !i64-vec) (compact-merge buf 0 0 plen cap a b nid))
+                 (n1 (at b1 cap)))
+            (bpe-merge-vec b1 n1 cap mt mask))))))
+
+  ;; Push buf[0..plen) onto reversed token accumulator acc.
+  (def- push-ids-onto ((buf &i64-vec) (k i64) (plen i64) (acc (list i64))) -> (list i64)
+    (if (fx>= k plen) acc (push-ids-onto buf (fx+ k 1) plen (cons (at buf k) acc))))
+
+  ;; Encode all pre-tokenizer pieces of text[i..n).
+  (def- encode-pieces ((s str) (i i64) (n i64) (b2i i64-vec) (mt i64-vec) (mask i64) (sd bool)
+                       (sbuf !i64-vec) (whole (map str i64)) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((end (next-piece-end s i n sd))
+             (plen (fx- end i)))
+        (cond
+          ;; ignore_merges: a whole piece in the vocab wins before any merge runs.
+          ((has whole (sub s i end))
+           (encode-pieces s end n b2i mt mask sd sbuf whole (cons (get whole (sub s i end)) acc)))
+          ((fx= plen 1)
+           (let ((tid (i64-vec-ref b2i (byte s i))))
+             (encode-pieces s end n b2i mt mask sd sbuf whole (cons (if (fx>= tid 0) tid 0) acc))))
+          ((fx<= plen 64)
+           (let* (((b0 !i64-vec) (fill-piece-ids s i 0 plen b2i sbuf))
+                  ((b1 !i64-vec) (bpe-merge-vec b0 plen 64 mt mask))
+                  (acc1 (push-ids-onto b1 0 (at b1 64) acc)))
+             (encode-pieces s end n b2i mt mask sd b1 whole acc1)))
+          ;; The merge scan is quadratic in piece length. Corpus pieces are short English
+          ;; fragments, so a longer one means this encoder is being given other text.
+          (t (error "hftok: pre-tokenizer piece over 64 bytes"))))))
+
+  ;; Encode UTF-8 string into BPE token IDs using HfTok (applying TemplateProcessing BOS/EOS if configured).
+  (def hftok-encode ((tok HfTok) (text str)) -> (list i64)
+    (let ((ids (encode-pieces text 0 (len text) (hftok-byte-to-id tok) (hftok-mtab tok)
+                              (hftok-mtab-mask tok) (hftok-single-digit tok) (i64-vec-make 65 0) (hftok-whole-pieces tok) nil))
+          (pfx (hftok-prefix-ids tok))
+          (sfx (hftok-suffix-ids tok)))
+      (if (and (null pfx) (null sfx))
+        ids
+        (append pfx (append ids sfx)))))
+
+  ;; Push raw token bytes into sb skipping special token IDs.
+  (def- decode-raw-loop ((toks (vec str)) (v i64) (sp (map i64 bool)) (ids (list i64)) (sb !strbuf)) -> str
+    (if (null ids)
+      (strbuf-to-str sb)
+      (let ((tid (car ids)))
+        (if (and (fx>= tid 0) (fx< tid v) (not (map-get-or sp tid nil)))
+          (decode-raw-loop toks v sp (cdr ids) (strbuf-push-str! sb (vec-ref toks tid)))
+          (decode-raw-loop toks v sp (cdr ids) sb)))))
+
+  ;; Decode token ID list into valid UTF-8 string skipping special tokens (skip_special_tokens=True).
+  (def hftok-decode ((tok HfTok) (ids (list i64))) -> str
+    (core/utf8-sanitize
+      (decode-raw-loop (hftok-toks tok) (hftok-vocab-size tok) (hftok-special-ids tok) ids (strbuf-new 256))))
+
+  ;; ---- Exact CPython random.Random Mersenne Twister (MT19937) & Prompt Corpus Builder ----
+
+  ;; Exact prompt-token count summary for one workload.
+  (struct PromptRef
+    (sum-tokens i64)
+    (num-reqs i64)
+    (avg f64))
+
+  ;; Built prompt corpus JSON, SHA-256 digest, and per-workload exact reference token totals.
+  (struct CorpusBuild
+    (json str)
+    (sha256 str)
+    (refs (map str PromptRef)))
+
+  ;; Exact unsigned 32-bit modular multiplication (a * b) mod 2^32 using 16-bit halves (zero fixnum overflow).
+  (def- u32-mul ((a i64) (b i64)) -> i64
+    (let* ((al (fxand a 65535))
+           (ah (fxand (fxshr a 16) 65535))
+           (bl (fxand b 65535))
+           (bh (fxand (fxshr b 16) 65535))
+           (lo (fx* al bl))
+           (mid (fxand (fx+ (fx* al bh) (fx* ah bl)) 65535)))
+      (fxand (fx+ lo (fxshl mid 16)) 4294967295)))
+
+  ;; Exact unsigned 32-bit modular addition (a + b) mod 2^32.
+  (def- u32-add ((a i64) (b i64)) -> i64
+    (fxand (fx+ a b) 4294967295))
+
+  ;; Exact unsigned 32-bit modular subtraction (a - b) mod 2^32 for 0 <= a, b < 2^32.
+  (def- u32-sub ((a i64) (b i64)) -> i64
+    (fxand (fx+ (fx- a b) 4294967296) 4294967295))
+
+  ;; Decompose non-negative integer seed into little-endian 32-bit unsigned word vector (matching CPython Random.seed).
+  (def- seed-to-words-loop ((s i64) (acc (list i64))) -> (vec i64)
+    (if (fx<= s 0)
+      (list-to-i64-vec (reverse acc))
+      (seed-to-words-loop (fxshr s 32) (cons (fxand s 4294967295) acc))))
+
+  ;; Fill mutable i64 vector dst from list xs starting at index i.
+  (def- list-to-i64-vec-fill ((xs (list i64)) (i i64) (dst (!vec i64))) -> (vec i64)
+    (if (null xs) dst (list-to-i64-vec-fill (cdr xs) (fx+ i 1) (vec-set dst i (car xs)))))
+
+  ;; Convert list of i64 words to an immutable vector.
+  (def- list-to-i64-vec ((xs (list i64))) -> (vec i64)
+    (list-to-i64-vec-fill xs 0 (vec-make (len xs) 0)))
+
+  ;; Decompose integer seed into non-empty little-endian 32-bit unsigned word vector.
+  (def- seed-to-words ((seed i64)) -> (vec i64)
+    (if (fx<= seed 0) (vec 0) (seed-to-words-loop seed nil)))
+
+  ;; MT19937 init_genrand(19650218) filling slots 0..623 of 626-slot state vector (slot 624=index, slot 625=last-out).
+  (def- mt-init-genrand-loop ((st !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 624)
+      (put st 624 624)
+      (let* ((prev (at st (fx- i 1)))
+             (nxt (u32-add (u32-mul 1812433253 (fxxor prev (fxshr prev 30))) i)))
+        (mt-init-genrand-loop (put st i nxt) (fx+ i 1)))))
+
+  ;; First mixing loop of MT19937 init_by_array; stores final index i in slot 625.
+  (def- mt-init-arr-p1 ((st !i64-vec) (key (vec i64)) (klen i64) (i i64) (j i64) (k i64)) -> !i64-vec
+    (if (fx<= k 0)
+      (put st 625 i)
+      (let* ((prev (at st (fx- i 1)))
+             (mix (u32-mul (fxxor prev (fxshr prev 30)) 1664525))
+             (nv (u32-add (u32-add (fxxor (at st i) mix) (vec-ref key j)) j))
+             ((st1 !i64-vec) (put st i nv))
+             (i1 (fx+ i 1))
+             (j1 (if (fx>= (fx+ j 1) klen) 0 (fx+ j 1))))
+        (if (fx>= i1 624)
+          (mt-init-arr-p1 (put st1 0 (at st1 623)) key klen 1 j1 (fx- k 1))
+          (mt-init-arr-p1 st1 key klen i1 j1 (fx- k 1))))))
+
+  ;; Second mixing loop of MT19937 init_by_array.
+  (def- mt-init-arr-p2 ((st !i64-vec) (i i64) (k i64)) -> !i64-vec
+    (if (fx<= k 0)
+      (put (put st 0 2147483648) 624 624)
+      (let* ((prev (at st (fx- i 1)))
+             (mix (u32-mul (fxxor prev (fxshr prev 30)) 1566083941))
+             (nv (u32-sub (fxxor (at st i) mix) i))
+             ((st1 !i64-vec) (put st i nv))
+             (i1 (fx+ i 1)))
+        (if (fx>= i1 624)
+          (mt-init-arr-p2 (put st1 0 (at st1 623)) 1 (fx- k 1))
+          (mt-init-arr-p2 st1 i1 (fx- k 1))))))
+
+  ;; Construct exact CPython random.Random(seed) MT19937 state vector.
+  (def- mt-seed ((seed i64)) -> !i64-vec
+    (let* ((key (seed-to-words seed))
+           (klen (vec-len key))
+           ((st0 !i64-vec) (put (i64-vec-make 626 0) 0 19650218))
+           ((st1 !i64-vec) (mt-init-genrand-loop st0 1))
+           ((st2 !i64-vec) (mt-init-arr-p1 st1 key klen 1 0 (imax 624 klen)))
+           (i1 (at st2 625)))
+      (mt-init-arr-p2 st2 i1 623)))
+
+  ;; Twist MT19937 state vector slots 0..623 and reset index (slot 624) to 0.
+  (def- mt-twist-loop ((st !i64-vec) (kk i64)) -> !i64-vec
+    (if (fx>= kk 624)
+      (put st 624 0)
+      (let* ((nxt-idx (if (fx= kk 623) 0 (fx+ kk 1)))
+             (y (fxor (fxand (at st kk) 2147483648) (fxand (at st nxt-idx) 2147483647)))
+             (src-idx (cond ((fx< kk 227) (fx+ kk 397)) ((fx< kk 623) (fx- kk 227)) (t 396)))
+             (mag (if (fx= (fxand y 1) 0) 0 2567483615))
+             (nv (fxxor (fxxor (at st src-idx) (fxshr y 1)) mag)))
+        (mt-twist-loop (put st kk nv) (fx+ kk 1)))))
+
+  ;; Draw one tempered uint32 from MT19937 state, storing it in slot 625.
+  (def- mt-next-u32! ((st !i64-vec)) -> !i64-vec
+    (let* (((st1 !i64-vec) (if (fx>= (at st 624) 624) (mt-twist-loop st 0) st))
+           (idx (at st1 624))
+           (y0 (at st1 idx))
+           (y1 (fxxor y0 (fxshr y0 11)))
+           (y2 (fxxor y1 (fxand (fxshl y1 7) 2636928640)))
+           (y3 (fxxor y2 (fxand (fxshl y2 15) 4022730752)))
+           (y4 (fxand (fxxor y3 (fxshr y3 18)) 4294967295)))
+      (put (put st1 624 (fx+ idx 1)) 625 y4)))
+
+  ;; Exact integer bit_length for n >= 0.
+  (def- bit-length-u ((n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc (bit-length-u (fxshr n 1) (fx+ acc 1))))
+
+  ;; Exact CPython _randbelow_with_getrandbits(n) for 1 <= n <= 2^31; stores result in slot 625.
+  (def- mt-randbelow-loop! ((st !i64-vec) (n i64) (shift i64)) -> !i64-vec
+    (let* (((st1 !i64-vec) (mt-next-u32! st))
+           (r (fxshr (at st1 625) shift)))
+      (if (fx< r n) (put st1 625 r) (mt-randbelow-loop! st1 n shift))))
+
+  ;; Draw uniform integer in [0, n) matching CPython _randbelow_with_getrandbits(n) into slot 625.
+  (def- mt-randbelow! ((st !i64-vec) (n i64)) -> !i64-vec
+    (if (fx<= n 1)
+      (put st 625 0)
+      (mt-randbelow-loop! st n (fx- 32 (bit-length-u n 0)))))
+
+  ;; Exact CPython Random.randint(lo, hi) for hi >= lo; stores result in slot 625.
+  (def- mt-randint! ((st !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+    (let (((st1 !i64-vec) (mt-randbelow! st (fx+ (fx- hi lo) 1))))
+      (put st1 625 (fx+ lo (at st1 625)))))
+
+  ;; The 8 systems-engineering topics matching run_abba.py build_prompt_corpus.
+  (def- corpus-topic ((idx i64)) -> str
+    (case (fxmod idx 8)
+      (0 "distributed consensus protocols and Raft state machine replication")
+      (1 "GPU memory hierarchies, HBM2e bandwidth saturation, and Tensor Core MMA pipelines")
+      (2 "BPE tokenization, Unicode normalization, and zero-copy streaming HTTP/SSE parsers")
+      (3 "continuous batching, paged KV caches, and Radix prefix trees with LRU eviction")
+      (4 "quantized W4A16 inference, group-wise FP16 scales, and zero-point dequantization")
+      (5 "Linux epoll event loops, green actors, and deterministic tail-latency scheduling")
+      (6 "transformer rotary position embeddings, grouped-query attention, and FlashDecoding")
+      (else "CUDA graph capture, two-microbatch overlap, and peer DMA collectives")))
+
+  ;; Parse first 8 lowercase hex characters into a 32-bit i64 seed.
+  (def- hex8-to-i64 ((h str) (i i64) (acc i64)) -> i64
+    (if (fx>= i 8)
+      acc
+      (let ((d (core/hex-digit-val (byte h i))))
+        (hex8-to-i64 h (fx+ i 1) (fx+ (fxshl acc 4) (if (fx< d 0) 0 d))))))
+
+  ;; Build initial 220-sentence vector for one prompt seed.
+  (def- fill-sentences ((seed-idx i64) (k i64) (dst (!vec str))) -> (!vec str)
+    (if (fx>= k 220)
+      dst
+      (let ((s (cat "Design dimension " (str k)
+                    " examines memory traffic, L2 residency, warp occupancy, and latency variance under load #"
+                    (str (fxmod (fx+ (fx* seed-idx 31) k) 997)) ". ")))
+        (fill-sentences seed-idx (fx+ k 1) (vec-set dst k s)))))
+
+  ;; Exact CPython Random.shuffle(sentences) Fisher-Yates shuffle using MT19937.
+  (def- mt-shuffle-vec ((v (!vec str)) (i i64) (st !i64-vec)) -> (vec str)
+    (if (fx<= i 0)
+      v
+      (let* (((st1 !i64-vec) (mt-randbelow! st (fx+ i 1)))
+             (j (at st1 625))
+             (vi (vec-ref v i))
+             (vj (vec-ref v j))
+             ((v1 (!vec str)) (vec-set v i vj))
+             ((v2 (!vec str)) (vec-set v1 j vi)))
+        (mt-shuffle-vec v2 (fx- i 1) st1))))
+
+  ;; Take first k elements of (list i64).
+  (def- take-i64 ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= k 0) (null xs)) (reverse acc) (take-i64 (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Append k shuffled sentences starting at idx (bounded by 220) onto sb.
+  (def- append-n-sents ((sents (vec str)) (idx i64) (k i64) (sb !strbuf)) -> (pair str i64)
+    (if (or (fx<= k 0) (fx>= idx 220))
+      (cons (strbuf-to-str sb) idx)
+      (append-n-sents sents (fx+ idx 1) (fx- k 1) (strbuf-push-str! sb (vec-ref sents idx)))))
+
+  ;; Grow prompt text with shuffled sentences matching run_abba.py exactly:
+  ;;   for s in sentences:
+  ;;     if len(ids) >= target_tokens: break
+  ;;     txt += s
+  ;;     ids = tok.encode(txt)
+  ;; Uses safe conservative batching while far below target_tokens (never crossing target_tokens),
+  ;; then steps 1 sentence at a time near the boundary so the exact stopping sentence matches Python 100%.
+  (def- grow-prompt ((tok HfTok) (sents (vec str)) (idx i64) (target i64)
+                     (txt str) (ids (list i64))) -> (list i64)
+    (let ((cur-len (len ids)))
+      (if (or (fx>= cur-len target) (fx>= idx 220))
+        ids
+        (let* ((need (fx- target cur-len))
+               (rem-sents (fx- 220 idx))
+               (max-tok-per-sent 140)
+               (safe-batch (imin rem-sents (imax 1 (fx/ (fx- need 1) max-tok-per-sent))))
+               (ar (append-n-sents sents idx safe-batch (strbuf-new (fx* safe-batch 140))))
+               (txt2 (cat txt (car ar)))
+               (ids2 (hftok-encode tok txt2)))
+          (grow-prompt tok sents (cdr ar) target txt2 ids2)))))
+
+  ;; Build one deterministic prompt matching HEAD^:run_abba.py make_prompt byte-for-byte.
+  (def- make-prompt ((tok HfTok) (target-tokens i64) (seed-idx i64) (nonce-tag str)) -> str
+    (let* ((head (cat "[" nonce-tag " req-" (str seed-idx) "] Analyze the systems engineering of "
+                      (corpus-topic seed-idx) ". "))
+           (tag-seed (hex8-to-i64 (crypto/sha256-hex nonce-tag) 0 0))
+           (shuf-seed (fx+ (fx* seed-idx 1337) tag-seed))
+           (sents (mt-shuffle-vec (fill-sentences seed-idx 0 (vec-make 220 "")) 219 (mt-seed shuf-seed)))
+           (ids0 (hftok-encode tok head))
+           (ids (grow-prompt tok sents 0 target-tokens head ids0)))
+      (hftok-decode tok (take-i64 ids target-tokens nil))))
+
+
+  ;; Full raw text one prompt encodes prefixes of: its header and all shuffled sentences.
+  (def- raw-prompt-text ((seed-idx i64) (nonce-tag str)) -> str
+    (let* ((head (cat "[" nonce-tag " req-" (str seed-idx) "] Analyze the systems engineering of "
+                      (corpus-topic seed-idx) ". "))
+           (tag-seed (hex8-to-i64 (crypto/sha256-hex nonce-tag) 0 0))
+           (sents (mt-shuffle-vec (fill-sentences seed-idx 0 (vec-make 220 ""))
+                                  219 (mt-seed (fx+ (fx* seed-idx 1337) tag-seed)))))
+      (cat head (car (append-n-sents sents 0 220 (strbuf-new 32768))))))
+
+  ;; Build n fixed-length prompts.
+  (def- build-fixed-prompts ((tok HfTok) (target i64) (tag str) (i i64) (n i64) (acc core/StrList)) -> core/StrList
+    (if (fx>= i n)
+      (reverse acc)
+      (build-fixed-prompts tok target tag (fx+ i 1) n (cons (make-prompt tok target i tag) acc))))
+
+  ;; Draw n exact CPython Random.randint(lo, hi) integers into dst[0..n) in one pass.
+  (def- mt-draw-randints ((st !i64-vec) (dst !i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> i64-vec
+    (if (fx>= i n)
+      dst
+      (let* (((st1 !i64-vec) (mt-randint! st lo hi))
+             (v (at st1 625)))
+        (mt-draw-randints st1 (put dst i v) (fx+ i 1) n lo hi))))
+
+  ;; Build n variable-length prompts using pre-drawn exact CPython MT19937 lengths at lens[off..off+n).
+  (def- build-rand-prompts ((tok HfTok) (lens i64-vec) (off i64) (tag str) (i i64) (n i64)
+                            (acc core/StrList)) -> core/StrList
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((tlen (i64-vec-ref lens (fx+ off i))))
+        (build-rand-prompts tok lens off tag (fx+ i 1) n (cons (make-prompt tok tlen i tag) acc)))))
+
+  ;; Build W3 shared-prefix prompts.
+  (def- build-w3-prompts ((tok HfTok) (prefix str) (i i64) (n i64) (acc core/StrList)) -> core/StrList
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((p (cat prefix "\nUser query: " (make-prompt tok 128 (fx+ 5000 i) (cat "W3-Q" (str i))))))
+        (build-w3-prompts tok prefix (fx+ i 1) n (cons p acc)))))
+
+  ;; Compute exact sum_tokens, num_reqs, and float mean for a workload prompt list via hftok-encode.
+  (def- measure-prompt-ref ((tok HfTok) (ps core/StrList) (sum i64) (cnt i64)) -> PromptRef
+    (if (null ps)
+      (make-promptref sum cnt (f64/ (f64 sum) (f64 (imax 1 cnt))))
+      (measure-prompt-ref tok (cdr ps) (fx+ sum (len (hftok-encode tok (car ps)))) (fx+ cnt 1))))
+
+  ;; Build deterministic prompt corpus identical byte-for-byte to HEAD^:run_abba.py build_prompt_corpus.
+  (def build-prompt-corpus ((tok HfTok) (w4-n i64)) -> CorpusBuild
+    (let* ((total-rand (fx+ (fx+ 48 (fx+ 128 (fx+ 192 w4-n))) 64))
+           (lens (mt-draw-randints (mt-seed 20261218) (i64-vec-make total-rand 0) 0 total-rand 256 768))
+           (shared (make-prompt tok 2048 9999 "W3-SHARED-SYS"))
+           (w1 (build-fixed-prompts tok 512 "W1-COLD" 0 6 nil))
+           (w2-16 (build-rand-prompts tok lens 0 "W2-C16" 0 48 nil))
+           (w2-64 (build-rand-prompts tok lens 48 "W2-C64" 0 128 nil))
+           (w2-128 (build-rand-prompts tok lens 176 "W2-C128" 0 192 nil))
+           (w3-prime (cat shared "\nUser query: " (make-prompt tok 128 4999 "W3-PRIME")))
+           (w3 (build-w3-prompts tok shared 0 128 nil))
+           (w4 (build-rand-prompts tok lens 368 "W4-POISSON" 0 w4-n nil))
+           (w5 (build-rand-prompts tok lens (fx+ 368 w4-n) "W5-STOCH" 0 64 nil))
+           (refs (put (put (put (put (put (put (put (map)
+                                                    "W1" (measure-prompt-ref tok w1 0 0))
+                                               "W2_c16" (measure-prompt-ref tok w2-16 0 0))
+                                          "W2_c64" (measure-prompt-ref tok w2-64 0 0))
+                                     "W2_c128" (measure-prompt-ref tok w2-128 0 0))
+                                "W3" (measure-prompt-ref tok w3 0 0))
+                           "W4" (measure-prompt-ref tok w4 0 0))
+                      "W5_stoch" (measure-prompt-ref tok w5 0 0)))
+           (jdoc (core/JObj (list (cons "W1" (core/strs-to-jarr w1 nil))
+                                  (cons "W2_c16" (core/strs-to-jarr w2-16 nil))
+                                  (cons "W2_c64" (core/strs-to-jarr w2-64 nil))
+                                  (cons "W2_c128" (core/strs-to-jarr w2-128 nil))
+                                  (cons "W3_prime" (core/JStr w3-prime))
+                                  (cons "W3" (core/strs-to-jarr w3 nil))
+                                  (cons "W4" (core/strs-to-jarr w4 nil))
+                                  (cons "W5_stoch" (core/strs-to-jarr w5 nil)))))
+           (jtxt (core/jencode-py-default jdoc)))
+      (make-corpusbuild jtxt (crypto/sha256-hex jtxt) refs)))
+
+
+  ;; Added tokens grouped by first byte. Reserved tokens start with bytes the corpus
+  ;; doesn't contain, so one byte search per group settles most real files.
+  (type TokenGroups (list (pair i64 core/StrList)))
+
+  ;; Add one token to its first-byte group.
+  (def- group-token ((t1 str) (gs TokenGroups)) -> TokenGroups
+    (cond
+      ((null gs) (list (cons (byte t1 0) (list t1))))
+      ((fx= (car (car gs)) (byte t1 0))
+       (cons (cons (car (car gs)) (cons t1 (cdr (car gs)))) (cdr gs)))
+      (t (cons (car gs) (group-token t1 (cdr gs))))))
+
+  ;; Group every added token by its first byte.
+  (def- token-groups ((texts core/StrList) (gs TokenGroups)) -> TokenGroups
+    (if (null texts) gs (token-groups (cdr texts) (group-token (car texts) gs))))
+
+  ;; First token in xs that matches text at i, or nil.
+  (def- token-at ((text str) (i i64) (xs core/StrList)) -> (? str)
+    (cond ((null xs) nil)
+          ((string-eq-at text i (car xs)) (car xs))
+          (t (token-at text i (cdr xs)))))
+
+  ;; Scan text for one first-byte group, jumping between occurrences of that byte.
+  (def- scan-group ((text str) (g (pair i64 core/StrList)) (i i64)) -> (? str)
+    (let ((p (bytes-find-byte text i (car g))))
+      (if (fx< p 0)
+        nil
+        (or (token-at text p (cdr g)) (scan-group text g (fx+ p 1))))))
+
+  ;; First added token that occurs in text, or nil.
+  (def- added-in-text ((gs TokenGroups) (text str)) -> (? str)
+    (if (null gs) nil (or (scan-group text (car gs) 0) (added-in-text (cdr gs) text))))
+
+  ;; First added token that occurs in any of these strings.
+  (def- added-in-strings ((gs TokenGroups) (ps core/StrList)) -> (? str)
+    (if (null ps) nil (or (added-in-text gs (car ps)) (added-in-strings gs (cdr ps)))))
+
+  ;; Scan one prompt family's raw texts, building each prompt only when it's reached.
+  (def- scan-raw-family ((gs TokenGroups) (base i64) (i i64) (n i64) (tag str)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (or (added-in-text gs (raw-prompt-text (fx+ base i)
+                                             (if (equal tag "") (cat "W3-Q" (str i)) tag)))
+          (scan-raw-family gs base (fx+ i 1) n tag))))
+
+  ;; Collect prompt strings from one corpus array.
+  (def- prompt-strings ((ps (list core/JVal)) (acc core/StrList)) -> core/StrList
+    (if (null ps)
+      acc
+      (prompt-strings (cdr ps) (match (car ps) ((core/JStr t1) (cons t1 acc)) (_ acc)))))
+
+  ;; Collect every prompt string from the corpus document.
+  (def- corpus-prompts ((xs (list (pair str core/JVal))) (acc core/StrList)) -> core/StrList
+    (if (null xs)
+      acc
+      (corpus-prompts (cdr xs)
+        (match (cdr (car xs))
+          ((core/JStr t1) (cons t1 acc))
+          ((core/JArr ps) (prompt-strings ps acc))
+          (_ acc)))))
+
+  ;; Added-token text in any raw text the corpus encodes, checked before any encoding.
+  ;; With no added tokens there's nothing to build or scan. Otherwise tokens are grouped
+  ;; by first byte and each prompt is built only when it's reached. Measured at 30 ms for 2,048 reserved tokens
+  ;; at the default W4 size, and 170 ms at --w4-n 4096, prompt building included.
+  ;; The worst case is worse than that: 2,048 invented tokens sharing a common
+  ;; first letter take about 13 s at the default size and about 70 s at
+  ;; --w4-n 4096, once, in a benchmark that runs for hours. Real files, whose
+  ;; added tokens start with reserved delimiters, take about 30 ms.
+  (def added-token-in-raw-corpus ((tok HfTok) (w4-n i64)) -> (? str)
+    (if (null (hftok-added-texts tok))
+      nil
+      (let ((gs (token-groups (hftok-added-texts tok) nil)))
+        (or (scan-raw-family gs 0 0 6 "W1-COLD")
+            (scan-raw-family gs 0 0 48 "W2-C16")
+            (scan-raw-family gs 0 0 128 "W2-C64")
+            (scan-raw-family gs 0 0 192 "W2-C128")
+            (scan-raw-family gs 5000 0 128 "")
+            (scan-raw-family gs 0 0 w4-n "W4-POISSON")
+            (scan-raw-family gs 0 0 64 "W5-STOCH")
+            (added-in-strings gs (list (raw-prompt-text 9999 "W3-SHARED-SYS")
+                                       (raw-prompt-text 4999 "W3-PRIME")
+                                       "\nUser query: "))))))
+
+  ;; The final-prompt check stays too, since joined pieces could spell a token.
+  (def added-token-in-corpus ((tok HfTok) (corpus CorpusBuild)) -> (? str)
+    (if (null (hftok-added-texts tok))
+      nil
+      (match (core/jparse (corpusbuild-json corpus))
+        ((res/Ok (core/JObj xs))
+         (added-in-strings (token-groups (hftok-added-texts tok) nil) (corpus-prompts xs nil)))
+        (_ nil))))
+
+  ;; ---- Strict O(N) Byte-Fragmented HTTP/1.1 + Chunked Response Parser ----
+
+  ;; Incremental O(N) HTTP/1.1 response parser state (safe across 1-byte fragmentation).
+  ;; phase: 0=headers, 1=body-none, 2=body-cl, 3=body-chunked, 4=body-close, 5=done, -1=error
+  ;; cstate (when phase==3): 0=chunk-size-line, 1=chunk-data, 2=chunk-cr, 5=chunk-lf, 3=trailer-line, 4=chunk-done
+  (struct HttpStream
+    (phase i64)
+    (status i64)
+    (body-mode i64)
+    (cl-rem i64)
+    (max-head i64)
+    (max-body i64)
+    (head-chunks core/StrList)
+    (head-len i64)
+    (crlf-state i64)
+    (cstate i64)
+    (chunk-rem i64)
+    (line-chunks core/StrList)
+    (line-len i64)
+    (line-saw-cr bool)
+    (trailer-cnt i64)
+    (body-total i64)
+    (body-chunks core/StrList)
+    (collect-body bool)
+    (err (? str)))
+
+  ;; Create a fresh HTTP/1.1 response stream parser.
+  (def http-stream-new ((max-head i64) (max-body i64) (collect-body bool)) -> HttpStream
+    (make-httpstream 0 0 0 0 max-head max-body nil 0 0 0 0 nil 0 nil 0 0 nil collect-body nil))
+
+  ;; Return parsed HTTP response status code (0 before headers complete).
+  (def http-stream-status ((hs HttpStream)) -> i64 (httpstream-status hs))
+
+  ;; True once HTTP response headers have been validated.
+  (def http-stream-headers-done? ((hs HttpStream)) -> bool (fx> (httpstream-phase hs) 0))
+
+  ;; True once the complete HTTP response (including body/chunk terminator) has been received.
+  (def http-stream-done? ((hs HttpStream)) -> bool (fx= (httpstream-phase hs) 5))
+
+  ;; Return framing error string, or nil if no error occurred.
+  (def http-stream-err ((hs HttpStream)) -> (? str) (httpstream-err hs))
+
+  ;; Return accumulated decoded body text (when collect-body was true).
+  (def http-stream-body ((hs HttpStream)) -> str
+    (bytes-concat (reverse (httpstream-body-chunks hs))))
+
+  ;; Transition HttpStream into error state.
+  (def- hs-fail ((hs HttpStream) (msg str)) -> HttpStream
+    (make-httpstream -1 (httpstream-status hs) (httpstream-body-mode hs) (httpstream-cl-rem hs)
+                     (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 0 0 nil 0 nil 0
+                     (httpstream-body-total hs) (httpstream-body-chunks hs) (httpstream-collect-body hs) msg))
+
+  ;; Copy bytes of string s into a u8-vec for http1_checked validation.
+  (def- str-to-u8-loop ((s str) (i i64) (n i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= i n) v (str-to-u8-loop s (fx+ i 1) n (u8-vec-set v i (byte s i)))))
+
+  ;; Convert string s into a fresh u8-vec.
+  (def- str-to-u8 ((s str)) -> u8-vec
+    (str-to-u8-loop s 0 (len s) (u8-vec-make (len s) 0)))
+
+  ;; Validate complete HTTP response head bytes via lib/http1_checked (flags=3: HTTP/1.0 + RFC 9110 obs-text).
+  (def- validate-head ((hs HttpStream) (head-str str)) -> HttpStream
+    (let* ((bv (str-to-u8 head-str))
+           (flags (fxor (h1c/http1-flag-allow-http10) (h1c/http1-flag-allow-obs-text)))
+           ((meta !i64-vec) (h1c/http1-validate-response-into bv 0 (len head-str) flags 256
+                                                              (httpstream-max-head hs)
+                                                              (httpstream-max-body hs)
+                                                              (h1c/http1-meta-new)))
+           (rc (h1c/http1-meta-rc meta)))
+      (if (fx< rc 0)
+        (hs-fail hs (cat "http1 framing error code " (str rc)))
+        (let* ((st (h1c/http1-meta-status-or-mlen meta))
+               (bm (h1c/http1-meta-body-mode meta))
+               (cl (h1c/http1-meta-content-length meta))
+               (next-phase (cond
+                             ((fx= bm (h1c/http1-body-none)) 1)
+                             ((fx= bm (h1c/http1-body-cl)) (if (fx= cl 0) 5 2))
+                             ((fx= bm (h1c/http1-body-chunked)) 3)
+                             (t 4))))
+          (make-httpstream next-phase st bm cl (httpstream-max-head hs) (httpstream-max-body hs)
+                           nil 0 0 0 0 nil 0 nil 0 0 (httpstream-body-chunks hs)
+                           (httpstream-collect-body hs) nil)))))
+
+  ;; Scan incoming chunk bytes in header phase (O(N), detects \r\n\r\n and rejects bare CR/LF immediately).
+  ;; Returns (pair end-offset-or-neg-status updated-crlf-state).
+  ;; Return codes in car: >= 0 index of final '\n' of \r\n\r\n; -1 need more bytes; -2 bare CR; -3 bare LF; -4 cap.
+  (def- scan-head-bytes ((s str) (i i64) (n i64) (st i64) (hlen i64) (hmax i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= i n) (cons -1 st))
+      ((fx>= hlen hmax) (cons -4 st))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx= st 0)
+            (cond
+              ((fx= b 13) (scan-head-bytes s (fx+ i 1) n 1 (fx+ hlen 1) hmax))
+              ((fx= b 10) (cons -3 st))
+              (t (scan-head-bytes s (fx+ i 1) n 0 (fx+ hlen 1) hmax))))
+           ((fx= st 1)
+            (if (fx= b 10) (scan-head-bytes s (fx+ i 1) n 2 (fx+ hlen 1) hmax) (cons -2 st)))
+           ((fx= st 2)
+            (cond
+              ((fx= b 13) (scan-head-bytes s (fx+ i 1) n 3 (fx+ hlen 1) hmax))
+              ((fx= b 10) (cons -3 st))
+              (t (scan-head-bytes s (fx+ i 1) n 0 (fx+ hlen 1) hmax))))
+           (t
+            (if (fx= b 10) (cons i 4) (cons -2 st))))))))
+
+  ;; Scan leading hex digits of chunk-size line and accumulate value <= max-sz.
+  (def- parse-chunk-hex ((s str) (i i64) (n i64) (acc i64) (max-sz i64) (seen bool)) -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons (if seen acc -1) i)
+      (let ((hv (h1c/http1-hex-val (byte s i))))
+        (if (fx< hv 0)
+          (cons (if seen acc -1) i)
+          (let ((q (fx/ max-sz 16)) (r (fxmod max-sz 16)))
+            (if (or (fx> acc q) (and (fx= acc q) (fx> hv r)))
+              (cons -2 i)
+              (parse-chunk-hex s (fx+ i 1) n (fx+ (fx* acc 16) hv) max-sz t)))))))
+
+  ;; Parse one chunk-size line the way http.client does: extensions after ';' don't
+  ;; matter on a loopback engine, and spaces around the size are fine.
+  (def- parse-chunk-size-line ((line str) (max-sz i64)) -> i64
+    (let* ((semi (bytes-find-byte line 0 59))
+           (head (core/trim-ascii (if (fx< semi 0) line (sub line 0 semi))))
+           (hr (parse-chunk-hex head 0 (len head) 0 max-sz nil)))
+      (if (fx= (cdr hr) (len head)) (car hr) -1)))
+
+  ;; Scan incoming slice s[pos..n) for line ending \r\n (rejecting bare CR and bare LF), up to line-cap.
+  ;; Returns (pair status-or-lf-idx new-saw-cr): >= 0 lf index, -1 need more, -2 bare CR, -3 bare LF, -4 cap.
+  (def- scan-crlf-line ((s str) (i i64) (n i64) (saw-cr bool) (llen i64) (lcap i64)) -> (pair i64 bool)
+    (cond
+      ((fx>= i n) (cons -1 saw-cr))
+      ((fx>= llen lcap) (cons -4 saw-cr))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           (saw-cr (if (fx= b 10) (cons i nil) (cons -2 nil)))
+           ((fx= b 13) (scan-crlf-line s (fx+ i 1) n t (fx+ llen 1) lcap))
+           ((fx= b 10) (cons -3 nil))
+           (t (scan-crlf-line s (fx+ i 1) n nil (fx+ llen 1) lcap)))))))
+
+  ;; Strip trailing '\r' from flattened line bytes (everything before '\n').
+  (def- strip-line-cr ((line str)) -> str
+    (let ((n (len line)))
+      (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13)) (sub line 0 (fx- n 1)) line)))
+
+  ;; Step chunked body FSM over s[pos..n) in strictly O(N).
+  (def- feed-chunked ((hs HttpStream) (s str) (pos i64) (n i64) (emitted core/StrList)) -> (pair HttpStream core/StrList)
+    (if (or (fx< (httpstream-phase hs) 0) (fx>= pos n))
+      (cons hs (reverse emitted))
+      (let ((cs (httpstream-cstate hs)))
+        (cond
+          ;; cstate 0: chunk-size line
+          ((fx= cs 0)
+           (let* ((sr (scan-crlf-line s pos n (httpstream-line-saw-cr hs) (httpstream-line-len hs) 1088))
+                  (rc (car sr))
+                  (ncr (cdr sr)))
+             (cond
+               ((fx= rc -2) (cons (hs-fail hs "bare CR in chunk-size line") (reverse emitted)))
+               ((fx= rc -3) (cons (hs-fail hs "bare LF in chunk-size line") (reverse emitted)))
+               ((fx= rc -4) (cons (hs-fail hs "chunk-size line exceeded limit") (reverse emitted)))
+               ((fx= rc -1)
+                (let ((part (sub s pos n)))
+                  (cons (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                         (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 0 0
+                                         (cons part (httpstream-line-chunks hs))
+                                         (fx+ (httpstream-line-len hs) (len part)) ncr
+                                         (httpstream-trailer-cnt hs) (httpstream-body-total hs)
+                                         (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+                        (reverse emitted))))
+               (t
+                (let* ((tail (sub s pos rc))
+                       (raw (bytes-concat (reverse (cons tail (httpstream-line-chunks hs)))))
+                       (line (strip-line-cr raw))
+                       (rem-cap (fx- (httpstream-max-body hs) (httpstream-body-total hs)))
+                       (sz (parse-chunk-size-line line rem-cap)))
+                  (cond
+                    ((fx< sz 0) (cons (hs-fail hs "invalid chunk-size") (reverse emitted)))
+                    ((fx= sz 0)
+                     (feed-chunked
+                       (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                        (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 3 0
+                                        nil 0 nil 0 (httpstream-body-total hs)
+                                        (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+                       s (fx+ rc 1) n emitted))
+                    (t
+                     (feed-chunked
+                       (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                        (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 1 sz
+                                        nil 0 nil (httpstream-trailer-cnt hs) (httpstream-body-total hs)
+                                        (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+                       s (fx+ rc 1) n emitted))))))))
+          ;; cstate 1: chunk data
+          ((fx= cs 1)
+           (let* ((avail (fx- n pos))
+                  (crem (httpstream-chunk-rem hs))
+                  (take (imin avail crem))
+                  (piece (sub s pos (fx+ pos take)))
+                  (nrem (fx- crem take))
+                  (ntot (fx+ (httpstream-body-total hs) take))
+                  (nb (if (httpstream-collect-body hs)
+                        (cons piece (httpstream-body-chunks hs))
+                        (httpstream-body-chunks hs)))
+                  (hs2 (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                        (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0
+                                        (if (fx= nrem 0) 2 1) nrem nil 0 nil
+                                        (httpstream-trailer-cnt hs) ntot nb
+                                        (httpstream-collect-body hs) nil)))
+             (feed-chunked hs2 s (fx+ pos take) n (cons piece emitted))))
+          ;; cstate 2: expect CR after chunk data
+          ((fx= cs 2)
+           (if (not (fx= (byte s pos) 13))
+             (cons (hs-fail hs "expected CR after chunk data") (reverse emitted))
+             (feed-chunked
+               (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 5 0
+                                nil 0 nil (httpstream-trailer-cnt hs) (httpstream-body-total hs)
+                                (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+               s (fx+ pos 1) n emitted)))
+          ;; cstate 5: expect LF after chunk data CR
+          ((fx= cs 5)
+           (if (not (fx= (byte s pos) 10))
+             (cons (hs-fail hs "bare CR after chunk data") (reverse emitted))
+             (feed-chunked
+               (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 0 0
+                                nil 0 nil (httpstream-trailer-cnt hs) (httpstream-body-total hs)
+                                (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+               s (fx+ pos 1) n emitted)))
+          ;; cstate 3: trailer lines until empty line
+          ((fx= cs 3)
+           (let* ((sr (scan-crlf-line s pos n (httpstream-line-saw-cr hs) (httpstream-line-len hs) 8192))
+                  (rc (car sr))
+                  (ncr (cdr sr)))
+             (cond
+               ((fx= rc -2) (cons (hs-fail hs "bare CR in chunked trailer") (reverse emitted)))
+               ((fx= rc -3) (cons (hs-fail hs "bare LF in chunked trailer") (reverse emitted)))
+               ((fx= rc -4) (cons (hs-fail hs "chunked trailer line exceeded limit") (reverse emitted)))
+               ((fx= rc -1)
+                (let ((part (sub s pos n)))
+                  (cons (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                         (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 3 0
+                                         (cons part (httpstream-line-chunks hs))
+                                         (fx+ (httpstream-line-len hs) (len part)) ncr
+                                         (httpstream-trailer-cnt hs) (httpstream-body-total hs)
+                                         (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+                        (reverse emitted))))
+               (t
+                (let* ((tail (sub s pos rc))
+                       (raw (bytes-concat (reverse (cons tail (httpstream-line-chunks hs)))))
+                       (line (strip-line-cr raw)))
+                  (cond
+                    ((fx= (len line) 0)
+                     (feed-chunked
+                       (make-httpstream 5 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                        (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 4 0
+                                        nil 0 nil (httpstream-trailer-cnt hs) (httpstream-body-total hs)
+                                        (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+                       s (fx+ rc 1) n emitted))
+                    ((fx>= (httpstream-trailer-cnt hs) 64)
+                     (cons (hs-fail hs "too many chunked trailers") (reverse emitted)))
+                    (t
+                     ;; Trailers don't matter here, and http.client ignored them too.
+                     (feed-chunked
+                           (make-httpstream 3 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                            (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 3 0
+                                            nil 0 nil (fx+ (httpstream-trailer-cnt hs) 1)
+                                            (httpstream-body-total hs) (httpstream-body-chunks hs)
+                                            (httpstream-collect-body hs) nil)
+                           s (fx+ rc 1) n emitted))))))))
+          ;; cstate 4 / phase 5: done, reject trailing bytes
+          (t (cons (hs-fail hs "unexpected trailing bytes after chunked terminator") (reverse emitted)))))))
+
+  ;; Feed decoded body slice into phase 1..5 of HttpStream.
+  (def- feed-body ((hs HttpStream) (s str) (pos i64) (n i64)) -> (pair HttpStream core/StrList)
+    (let ((ph (httpstream-phase hs)))
+      (cond
+        ((fx< ph 0) (cons hs nil))
+        ((fx>= pos n) (cons hs nil))
+        ((fx= ph 1) (cons (hs-fail hs "1xx/204/304 response must not have a body") nil))
+        ((fx= ph 5) (cons (hs-fail hs "unexpected trailing bytes after complete HTTP response") nil))
+        ((fx= ph 2)
+         (let ((avail (fx- n pos)) (rem (httpstream-cl-rem hs)))
+           (if (fx> avail rem)
+             (cons (hs-fail hs "response body exceeded Content-Length") nil)
+             (let* ((piece (sub s pos n))
+                    (nrem (fx- rem avail))
+                    (ntot (fx+ (httpstream-body-total hs) avail))
+                    (nb (if (httpstream-collect-body hs)
+                          (cons piece (httpstream-body-chunks hs))
+                          (httpstream-body-chunks hs)))
+                    (hs2 (make-httpstream (if (fx= nrem 0) 5 2) (httpstream-status hs) (httpstream-body-mode hs)
+                                          nrem (httpstream-max-head hs) (httpstream-max-body hs)
+                                          nil 0 0 0 0 nil 0 nil 0 ntot nb (httpstream-collect-body hs) nil)))
+               (cons hs2 (list piece))))))
+        ((fx= ph 3) (feed-chunked hs s pos n nil))
+        (t
+         (let ((avail (fx- n pos)) (tot (httpstream-body-total hs)) (lim (httpstream-max-body hs)))
+           (if (fx> avail (fx- lim tot))
+             (cons (hs-fail hs "response body exceeded maximum allowed bytes") nil)
+             (let* ((piece (sub s pos n))
+                    (nb (if (httpstream-collect-body hs)
+                          (cons piece (httpstream-body-chunks hs))
+                          (httpstream-body-chunks hs)))
+                    (hs2 (make-httpstream 4 (httpstream-status hs) (httpstream-body-mode hs) 0
+                                          (httpstream-max-head hs) lim nil 0 0 0 0 nil 0 nil 0
+                                          (fx+ tot avail) nb (httpstream-collect-body hs) nil)))
+               (cons hs2 (list piece)))))))))
+
+  ;; Feed an arbitrary raw TCP chunk into HttpStream -> (pair updated-HttpStream newly-decoded-body-chunks).
+  (def http-stream-feed ((hs HttpStream) (chunk str)) -> (pair HttpStream core/StrList)
+    (let ((ph (httpstream-phase hs)) (n (len chunk)))
+      (cond
+        ((or (fx< ph 0) (fx= n 0)) (cons hs nil))
+        ((fx= ph 0)
+         (let* ((sr (scan-head-bytes chunk 0 n (httpstream-crlf-state hs)
+                                     (httpstream-head-len hs) (httpstream-max-head hs)))
+                (rc (car sr))
+                (nst (cdr sr)))
+           (cond
+             ((fx= rc -2) (cons (hs-fail hs "bare CR in HTTP response headers") nil))
+             ((fx= rc -3) (cons (hs-fail hs "bare LF in HTTP response headers") nil))
+             ((fx= rc -4) (cons (hs-fail hs "HTTP response headers exceeded maximum size") nil))
+             ((fx= rc -1)
+              (cons (make-httpstream 0 0 0 0 (httpstream-max-head hs) (httpstream-max-body hs)
+                                     (cons chunk (httpstream-head-chunks hs))
+                                     (fx+ (httpstream-head-len hs) n) nst 0 0 nil 0 nil 0 0
+                                     (httpstream-body-chunks hs) (httpstream-collect-body hs) nil)
+                    nil))
+             (t
+              (let* ((head-tail (sub chunk 0 (fx+ rc 1)))
+                     (head-full (bytes-concat (reverse (cons head-tail (httpstream-head-chunks hs)))))
+                     (hs1 (validate-head hs head-full)))
+                (if (fx< (httpstream-phase hs1) 0)
+                  (cons hs1 nil)
+                  (feed-body hs1 chunk (fx+ rc 1) n)))))))
+        (t (feed-body hs chunk 0 n)))))
+
+  ;; Signal EOF on the TCP connection and verify framing completeness.
+  (def http-stream-eof ((hs HttpStream)) -> HttpStream
+    (let ((ph (httpstream-phase hs)))
+      (cond
+        ((fx< ph 0) hs)
+        ((fx= ph 0) (hs-fail hs "unexpected EOF before HTTP response headers complete"))
+        ((fx= ph 2)
+         (if (fx> (httpstream-cl-rem hs) 0)
+           (hs-fail hs "unexpected EOF before Content-Length bytes received")
+           (make-httpstream 5 (httpstream-status hs) (httpstream-body-mode hs) 0
+                            (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 0 0 nil 0 nil 0
+                            (httpstream-body-total hs) (httpstream-body-chunks hs)
+                            (httpstream-collect-body hs) nil)))
+        ((fx= ph 3) (hs-fail hs "unexpected EOF inside chunked response body"))
+        (t (make-httpstream 5 (httpstream-status hs) (httpstream-body-mode hs) 0
+                            (httpstream-max-head hs) (httpstream-max-body hs) nil 0 0 0 0 nil 0 nil 0
+                            (httpstream-body-total hs) (httpstream-body-chunks hs)
+                            (httpstream-collect-body hs) nil)))))
+
+  ;; ---- Incremental O(N) SSE First-Token Probe Parser ----
+
+  ;; Incremental SSE parser state for startup first-token verification.
+  (struct SseState
+    (line-chunks core/StrList)
+    (got-token bool)
+    (first-token-text str)
+    (saw-done bool)
+    (err (? str)))
+
+  ;; Create an empty SSE probe state.
+  (def sse-state-new () -> SseState
+    (make-ssestate nil nil "" nil nil))
+
+  ;; True once SSE probe received a non-empty completion token delta.
+  (def sse-got-token? ((st SseState)) -> bool (ssestate-got-token st))
+
+  ;; True once SSE probe observed a "data: [DONE]" sentinel.
+  (def sse-saw-done? ((st SseState)) -> bool (ssestate-saw-done st))
+
+  ;; Return SSE error string, or nil if no SSE error occurred.
+  (def sse-err ((st SseState)) -> (? str) (ssestate-err st))
+
+  ;; Extract choices[0].text or choices[0].delta.content from a parsed SSE JSON object.
+  (def- sse-extract-choice-text ((obj core/JVal)) -> str
+    (let ((chs (core/jobj-get obj "choices")))
+      (if (null chs)
+        ""
+        (match chs
+          ((core/JArr xs)
+           (if (null xs)
+             ""
+             (let* ((c0 (car xs))
+                    (t1 (core/jstr-or c0 "text" "")))
+               (if (fx> (len t1) 0)
+                 t1
+                 (let ((delta (core/jobj-get c0 "delta")))
+                   (if (null delta) "" (core/jstr-or delta "content" "")))))))
+          (_ "")))))
+
+  ;; Process one complete SSE line (without trailing '\n').
+  (def- sse-process-line ((st SseState) (raw-line str)) -> SseState
+    (if (or (ssestate-got-token st) (ssestate-saw-done st) (not (null (ssestate-err st))))
+      st
+      (let ((line (core/trim-ascii raw-line)))
+        (if (or (fx< (len line) 5) (not (string-eq-at line 0 "data:")))
+          st
+          (let ((payload (core/trim-ascii (sub line 5 (len line)))))
+            (if (equal payload "[DONE]")
+              (make-ssestate (ssestate-line-chunks st) (ssestate-got-token st)
+                             (ssestate-first-token-text st) t (ssestate-err st))
+              (match (core/jparse payload)
+                ((res/Err _e) st)
+                ((res/Ok obj)
+                 (cond
+                   ((core/jobj-has? obj "error")
+                    (let ((ev (core/jobj-get obj "error")))
+                      (make-ssestate nil nil "" t
+                                     (cat "SSE error: " (if (null ev) "unknown" (core/jencode-compact ev))))))
+                   (t
+                    (let ((tok-txt (sse-extract-choice-text obj)))
+                      (if (fx> (len tok-txt) 0)
+                        (make-ssestate nil t tok-txt nil nil)
+                        st))))))))))))
+
+  ;; Scan incoming decoded SSE bytes s[pos..n) in O(N), dispatching complete '\n'-delimited lines.
+  (def- sse-feed-loop ((st SseState) (s str) (pos i64) (n i64)) -> SseState
+    (if (or (fx>= pos n) (ssestate-got-token st) (ssestate-saw-done st) (not (null (ssestate-err st))))
+      st
+      (let ((nl (bytes-find-byte s pos 10)))
+        (if (fx< nl 0)
+          (make-ssestate (cons (sub s pos n) (ssestate-line-chunks st))
+                         (ssestate-got-token st) (ssestate-first-token-text st)
+                         (ssestate-saw-done st) (ssestate-err st))
+          (let* ((part (sub s pos nl))
+                 (full (bytes-concat (reverse (cons part (ssestate-line-chunks st)))))
+                 (st0 (make-ssestate nil (ssestate-got-token st) (ssestate-first-token-text st)
+                                     (ssestate-saw-done st) (ssestate-err st)))
+                 (st1 (sse-process-line st0 full)))
+            (sse-feed-loop st1 s (fx+ nl 1) n))))))
+
+  ;; Feed a decoded body chunk into SseState.
+  (def sse-feed-chunk ((st SseState) (chunk str)) -> SseState
+    (sse-feed-loop st chunk 0 (len chunk)))
+
+  ;; Combined strict HTTP/1.1 + SSE probe state machine.
+  (struct HttpSseProbe
+    (http HttpStream)
+    (sse SseState)
+    (err (? str)))
+
+  ;; Create a combined HTTP/1.1 + SSE probe (rejecting non-200 status immediately on headers).
+  (def http-sse-probe-new () -> HttpSseProbe
+    (make-httpsseprobe (http-stream-new 65536 4194304 nil) (sse-state-new) nil))
+
+  ;; True once the SSE probe received a verified non-empty first completion token.
+  (def http-sse-probe-got-token? ((p HttpSseProbe)) -> bool (sse-got-token? (httpsseprobe-sse p)))
+
+  ;; Return first HTTP or SSE error observed by the probe, or nil.
+  (def http-sse-probe-err ((p HttpSseProbe)) -> (? str)
+    (or (httpsseprobe-err p) (http-stream-err (httpsseprobe-http p)) (sse-err (httpsseprobe-sse p))))
+
+  ;; True when the HTTP/SSE probe has finished (first token, [DONE], EOF, or error).
+  (def http-sse-probe-done? ((p HttpSseProbe)) -> bool
+    (or (not (null (http-sse-probe-err p)))
+        (sse-got-token? (httpsseprobe-sse p))
+        (sse-saw-done? (httpsseprobe-sse p))
+        (http-stream-done? (httpsseprobe-http p))))
+
+  ;; Feed list of decoded HTTP body chunks into SseState.
+  (def- sse-feed-many ((st SseState) (chunks core/StrList)) -> SseState
+    (if (or (null chunks) (sse-got-token? st) (sse-saw-done? st) (not (null (sse-err st))))
+      st
+      (sse-feed-many (sse-feed-chunk st (car chunks)) (cdr chunks))))
+
+  ;; Feed raw TCP bytes into HttpSseProbe.
+  (def http-sse-probe-feed ((p HttpSseProbe) (raw str)) -> HttpSseProbe
+    (if (http-sse-probe-done? p)
+      p
+      (let* ((hr (http-stream-feed (httpsseprobe-http p) raw))
+             (hs2 (car hr))
+             (chunks (cdr hr))
+             (herr (http-stream-err hs2)))
+        (cond
+          ((not (null herr)) (make-httpsseprobe hs2 (httpsseprobe-sse p) herr))
+          ((and (http-stream-headers-done? hs2) (not (fx= (http-stream-status hs2) 200)))
+           (make-httpsseprobe hs2 (httpsseprobe-sse p) (cat "HTTP " (str (http-stream-status hs2)))))
+          (t
+           (let ((sse2 (sse-feed-many (httpsseprobe-sse p) chunks)))
+             (make-httpsseprobe hs2 sse2 (sse-err sse2))))))))
+
+  ;; Finalize HttpSseProbe on TCP EOF.
+  (def http-sse-probe-eof ((p HttpSseProbe)) -> HttpSseProbe
+    (if (or (sse-got-token? (httpsseprobe-sse p)) (not (null (http-sse-probe-err p))))
+      p
+      (let* ((hs2 (http-stream-eof (httpsseprobe-http p)))
+             (herr (http-stream-err hs2)))
+        (make-httpsseprobe hs2 (httpsseprobe-sse p)
+                           (or herr (sse-err (httpsseprobe-sse p))
+                               "empty completion stream (no non-empty token delta)"))))))

@@ -1,0 +1,914 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/serve_scale/run_abba.aln -- Pure-Alien Gate B N=5 paired ABBA benchmark
+;;; orchestrator for AlienServe-Scale, replacing run_abba.py.
+;;;
+;;; Build it with ACR, since the startup probes need TCP:
+;;;   build/alien --acr --lib-dir lib --lib-dir bench/ml/serve_scale --strict-types -O2 \
+;;;     --file bench/ml/serve_scale/run_abba.aln --out-elf build/run_abba
+;;;
+;;; Each engine runs in its own session and stops with TERM and then KILL. The startup
+;;; clock starts right before that launch, as it did in the Python, and the runner doesn't
+;;; add anything to the child environment beyond the engine's own overrides. Reports go
+;;; through a temporary beside the destination, an fsync, and a rename.
+;;;
+;;; Each invocation writes driver output into a directory the run created exclusively,
+;;; so no earlier result can be read. The corpus, engine logs, and merged trial JSON
+;;; still use shared --log-dir names, so concurrent runs shouldn't share one. It's
+;;; stricter than the Python about anything that could hand a run a win it didn't
+;;; earn: the planned request count, the exact workload, engine death, an occupied
+;;; port, tokenizer configurations it doesn't implement, output aliases, and workers
+;;; a driver leaves in its group. A server that binds after the port check but
+;;; before the engine does is still the Python's race, since readiness checks the port, not the owner.
+;;;
+;;; Driver progress goes to stdout with blocking writes. There's no nonblocking
+;;; descriptor primitive here, so a full pipe nobody reads can delay signal cleanup
+;;; until somebody drains it; a pending signal is checked before each relay, though.
+;;;
+;;; Exit status: 0 means the run completed, not that every row passed, since a one-block
+;;; run reports INVALID. Other codes are 1 for runtime or I/O errors, 2 for a CLI error
+;;; or disqualification, and
+;;; 128+signal after cleanup for SIGINT and SIGTERM.
+
+(import run_abba_core :as core)
+(import run_abba_proto :as proto)
+(import run_abba_stats :as stats)
+(import run_abba_guard :as guard)
+(import acr_net :as net)
+(import crypto :as crypto)
+(import datetime :as dt)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+
+;; ---- Runtime & Timestamp Helpers ----
+
+;; True when compiled with --acr runtime (stock stubs return t for invalid fd -2).
+(def- acr-active? () -> bool !io
+  (not (net/acr-tcp-owner-cas -2 9 0 0)))
+
+;; Format current UTC timestamp as ISO-8601 YYYY-MM-DDTHH:MM:SSZ purely without subprocesses.
+(def- timestamp-utc-now () -> str !io
+  (let ((sec (sys-wall-seconds)))
+    (if (fx< sec 0)
+      "1970-01-01T00:00:00Z"
+      (strbuf-to-str (dt/epoch-secs-append-rfc3339! (strbuf-new 24) sec 0)))))
+
+;; Write text to stdout, returning false when the descriptor won't take it.
+(def- emit-stdout ((text str)) -> bool (!io !fs !try)
+  (if (fx= (len text) 0)
+    t
+    (match (rio/try-result (lambda () -> bool (guard/write-all-fd 1 text 0)))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil))))
+
+;; Write one line to stderr.
+(def- emit-stderr ((msg str)) -> bool (!io !fs !try)
+  (match (rio/try-result (lambda () -> bool (guard/write-all-fd 2 (cat msg "\n") 0)))
+    ((res/Ok ok) ok)
+    ((res/Err _e) nil)))
+
+;; ---- Streaming SHA-256 & Log File Reading ----
+
+;; Read up to rem bytes of a file from off, or to the end when rem is negative.
+(def- read-chunks-loop ((fd i64) (off i64) (rem i64) (chunk-sz i64) (acc StrList))
+  -> (res/Result StrList str) (!fs-ro !try)
+  (if (fx= rem 0)
+    (res/Ok (reverse acc))
+    (match (guard/pread-checked fd (if (and (fx> rem 0) (fx< rem chunk-sz)) rem chunk-sz) off)
+      ((res/Err e) (res/Err e))
+      ((res/Ok got)
+       (if (fx= (len got) 0)
+         (res/Ok (reverse acc))
+         (read-chunks-loop fd (fx+ off (len got))
+                           (if (fx< rem 0) -1 (fx- rem (len got))) chunk-sz
+                           (cons got acc)))))))
+
+;; Compute SHA-256 hex digest of a regular file streaming in 1 MiB chunks, or nil if absent/not file.
+(def- sha256-file ((path (? str))) -> (? str) (!fs !fs-ro !try)
+  (if (or (null path) (equal path ""))
+    nil
+    (let ((fd (fd-open path 0 0)))
+      (if (fx< fd 0)
+        nil
+        (unwind-protect
+          (let ((st (fd-fstat fd)))
+            (if (or (not (vecp st)) (not (guard/reg-mode? (at st 3))))
+              nil
+              (match (read-chunks-loop fd 0 -1 1048576 nil)
+                ((res/Err _e) nil)
+                ((res/Ok chunks) (crypto/hex-encode (crypto/sha256-chunks chunks))))))
+          (fd-close fd))))))
+
+;; Read entire file into str using bounded 64 KiB chunks.
+(def- read-file-bounded ((path str)) -> (res/Result str str) (!io !fs !fs-ro !try)
+  (let ((fd (fd-open path 0 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "cannot open " path " (" (guard/errno-str fd) ")"))
+      (unwind-protect (match (read-chunks-loop fd 0 -1 65536 nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok cs) (res/Ok (bytes-concat cs)))) (fd-close fd)))))
+
+;; Parse SGLang log file byte slice [start-off, end-off), skipping partial first line if preceding byte is not CR/LF.
+(def- parse-sglang-log-file-slice ((log-path str) (start-off i64) (end-off i64)) -> (? i64) (!fs !fs-ro !try)
+  (if (or (fx< start-off 0) (fx< end-off start-off))
+    nil
+    (let ((fd (fd-open log-path 0 0)))
+      (if (fx< fd 0)
+        nil
+        (unwind-protect
+          (let ((skip-first (if (fx> start-off 0)
+                              (match (guard/pread-checked fd 1 (fx- start-off 1))
+                                ((res/Ok prev)
+                                 (and (fx= (len prev) 1)
+                                      (not (fx= (byte prev 0) 10))
+                                      (not (fx= (byte prev 0) 13))))
+                                ((res/Err _e) nil))
+                              nil)))
+            (match (read-chunks-loop fd start-off (fx- end-off start-off) 65536 nil)
+              ((res/Err _e) nil)
+              ((res/Ok cs) (core/parse-sglang-log-cached-tokens-slice (bytes-concat cs) skip-first t))))
+          (fd-close fd))))))
+
+;; Return current file size of path via sys-stat, or 0 if unavailable.
+(def- file-size-now ((path str)) -> i64 (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? (list i64)) (sys-stat path)))
+    ((res/Ok st) (if (null st) 0 (nth 0 st)))
+    ((res/Err _e) 0)))
+
+;; ---- Compile Pure-Alien Driver (ensure_bench_binary) ----
+
+;; Modification time in nanoseconds, or nil when the file isn't there. Whole
+;; seconds aren't enough, since a source edited just after a build looks current.
+(def- file-mtime-ns ((path str)) -> (? int) !fs-ro
+  (let ((st (fd-fstatat -100 path 0)))
+    (if (vecp st) (at st 5) nil)))
+
+;; Compile bench_scale when it's missing or older than its source. The compiler writes a
+;; temporary beside the destination, and a rename installs it only after success.
+(def- ensure-bench-binary ((tools guard/SysTools) (eenv core/EngineEnv)
+                           (bench-bin str) (bench-src str)) -> str (!io !fs !fs-ro !exec !try !actors)
+  (let* ((bin-mt (file-mtime-ns bench-bin))
+         (src-mt (file-mtime-ns bench-src)))
+    (if (null src-mt)
+      (error (cat "ERROR: cannot find driver source " bench-src
+                  " (ALIEN_ROOT may not point at a checkout)")))
+    (if (and (not (null src-mt)) (not (null bin-mt)) (<= src-mt bin-mt))
+      bench-bin
+      (let* ((parent-fd (guard/ensure-parent-fd bench-bin))
+             (leaf (core/path-basename bench-bin))
+             (parent-dir (core/path-dirname bench-bin))
+             (tmp-leaf (cat ".bench_scale_build." (sh/rand-hex 10)))
+             (tmp-path (if (equal parent-dir "/") (cat "/" tmp-leaf) (cat parent-dir "/" tmp-leaf)))
+             (cmd (list (core/engineenv-compiler eenv) "--acr" "--lib-dir" (core/engineenv-lib-dir eenv)
+                        "--file" bench-src "-O2" "--out-elf" tmp-path)))
+        (if (fx< parent-fd 0)
+          (error (cat "ERROR: cannot create directory for bench binary " bench-bin
+                      " (" (guard/errno-str parent-fd) ")")))
+        (unwind-protect
+          (unwind-protect
+            (progn
+              (emit-stdout (cat "[build] Compiling Pure-Alien driver: " (string-join cmd " ") "\n"))
+              (let ((r (guard/run-command tools nil cmd 0 nil nil)))
+                (if (not (fx= (at r 0) 0))
+                  (error (cat "ERROR: failed to compile bench_scale.aln (rc=" (str (at r 0)) "): "
+                              (guard/clean-err (at r 2))))))
+              (let ((fd (fd-openat parent-fd tmp-leaf 0 0)))
+                (if (fx< fd 0)
+                  (error (cat "ERROR: compiler produced no bench binary " bench-bin)))
+                (unwind-protect (fd-fsync fd) (fd-close fd)))
+              (let ((rc (fd-renameat2 parent-fd tmp-leaf parent-fd leaf 0)))
+                (if (fx< rc 0)
+                  (error (cat "ERROR: cannot install bench binary " bench-bin
+                              " (" (guard/errno-str rc) ")"))))
+              (fd-fsync parent-fd)
+              bench-bin)
+            (fd-unlinkat parent-fd tmp-leaf 0))
+          (fd-close parent-fd))))))
+
+;; ---- GPU Idle Check (nvidia-smi with 10s Timeout & Fail-Closed Parsing) ----
+
+;; Query active compute apps and GPU state via nvidia-smi with a real 10s wall-clock timeout per call.
+;; Fails closed on timeout, non-zero exit, empty GPU table, or any unparseable non-empty GPU row (e.g. "[N/A]").
+(def- query-gpu-state ((tools guard/SysTools) (smi-bin str)) -> (pair StrList (list core/GpuInfo))
+  (!io !fs !fs-ro !exec !try !actors)
+  (let* ((r1 (guard/run-command tools nil
+               (list smi-bin "--query-compute-apps=pid,used_memory" "--format=csv,noheader")
+               10000 nil nil))
+         (_chk1 (cond
+                  ((fx= (at r1 0) 124) (error "ERROR: nvidia-smi compute-apps query timed out after 10s"))
+                  ((not (fx= (at r1 0) 0))
+                   (error (cat "ERROR: nvidia-smi compute-apps query failed (rc=" (str (at r1 0)) "): " (guard/clean-err (at r1 2)))))
+                  (t t)))
+         (r2 (guard/run-command tools nil
+               (list smi-bin "--query-gpu=index,name,memory.used,memory.total,utilization.gpu"
+                     "--format=csv,noheader,nounits")
+               10000 nil nil))
+         (_chk2 (cond
+                  ((fx= (at r2 0) 124) (error "ERROR: nvidia-smi gpu query timed out after 10s"))
+                  ((not (fx= (at r2 0) 0))
+                   (error (cat "ERROR: nvidia-smi gpu query failed (rc=" (str (at r2 0)) "): " (guard/clean-err (at r2 2)))))
+                  (t t)))
+         (apps (core/parse-nvidia-smi-apps (at r1 1)))
+         (gpus (core/parse-nvidia-smi-gpus (at r2 1)))
+         (bad (core/first-bad-gpu gpus)))
+    (cond
+      ((not (null bad))
+       (error (cat "ERROR: unparseable nvidia-smi GPU row: " (core/gpuinfo-name bad))))
+      ((null gpus)
+       (error "ERROR: nvidia-smi returned no GPU rows"))
+      (t (cons apps gpus)))))
+
+;; Poll until GPUs are idle (0 compute apps, all rows valid, first 2 GPUs <= max-idle-mem-mb and <= 5% util) or timeout.
+(def- wait-idle-loop ((tools guard/SysTools) (smi-bin str) (deadline-ns i64) (max-mem i64))
+  -> (list core/GpuInfo) (!io !fs !fs-ro !exec !try !actors)
+  (guard/check-signal!)
+  (let* ((st (query-gpu-state tools smi-bin))
+         (apps (car st))
+         (gpus (cdr st)))
+    (cond
+      ((core/gpus-idle? apps gpus max-mem) gpus)
+      ((fx>= (guard/now-ns) deadline-ns)
+       (error (cat "ERROR: GPUs failed to become idle (apps=" (str (len apps)) ")")))
+      (t
+       (progn (guard/sleep-ms 1000) (wait-idle-loop tools smi-bin deadline-ns max-mem))))))
+
+;; Wait up to timeout-s seconds for GPUs to become idle.
+(def- wait-for-idle-gpus ((tools guard/SysTools) (smi-bin str) (timeout-s i64) (max-mem i64))
+  -> (list core/GpuInfo) (!io !fs !fs-ro !exec !try !actors)
+  (wait-idle-loop tools smi-bin (fx+ (guard/now-ns) (fx* timeout-s 1000000000)) max-mem))
+
+;; ---- Wall-Clock-Bounded ACR TCP HTTP/1.1 & SSE Probes ----
+
+;; Compute remaining milliseconds until deadline-ns, clamped to >= 50 ms when positive, or 0 if expired.
+(def- rem-timeout-ms ((deadline-ns i64)) -> i64 !io
+  (let ((rem-ns (fx- deadline-ns (guard/now-ns))))
+    (if (fx<= rem-ns 0)
+      0
+      (let ((ms (fx/ rem-ns 1000000)))
+        (if (fx< ms 50) 50 ms)))))
+
+;; Write all bytes of req-wire to TCP fd respecting wall-clock deadline-ns.
+(def- tcp-write-bounded ((fd i64) (data str) (off i64) (deadline-ns i64)) -> (? str) !io
+  (let ((n (len data)))
+    (if (fx>= off n)
+      nil
+      (let ((tms (rem-timeout-ms deadline-ns)))
+        (if (fx<= tms 0)
+          "request write exceeded deadline"
+          (let* ((slice (if (fx= off 0) data (sub data off n)))
+                 (w (net/acr-tcp-write-opt fd slice tms)))
+            (cond
+              ((fx> (guard/now-ns) deadline-ns) "request write exceeded deadline")
+              ((or (null w) (fx<= w 0)) "socket closed during request write")
+              (t (tcp-write-bounded fd data (fx+ off w) deadline-ns)))))))))
+
+;; Read strict HTTP/1.1 response into HttpStream until complete/EOF/error/deadline.
+(def- http-read-loop ((fd i64) (hs proto/HttpStream) (deadline-ns i64)) -> proto/HttpStream !io
+  (cond
+    ((or (proto/http-stream-done? hs) (not (null (proto/http-stream-err hs)))) hs)
+    (t
+     (let ((tms (rem-timeout-ms deadline-ns)))
+       (if (fx<= tms 0)
+         hs
+         (let ((chunk (net/acr-tcp-read-opt fd 16384 tms)))
+           (cond
+             ((fx> (guard/now-ns) deadline-ns) hs)
+             ((null chunk) hs)
+             ((fx= (len chunk) 0) (proto/http-stream-eof hs))
+             (t (http-read-loop fd (car (proto/http-stream-feed hs chunk)) deadline-ns)))))))))
+
+;; Perform one strict RFC 9110/9112 HTTP/1.1 GET on 127.0.0.1:port with wall-clock deadline and max body cap.
+(def- http-get-strict ((port i64) (path str) (timeout-ms i64) (max-body i64))
+  -> (res/Result (pair i64 str) str) !io
+  (if (not (acr-active?))
+    (res/Err "run_abba.aln requires an --acr compiled binary for TCP HTTP probes")
+    (let* ((dl (fx+ (guard/now-ns) (fx* timeout-ms 1000000)))
+           (fd (net/acr-tcp-connect-opt "127.0.0.1" port (rem-timeout-ms dl))))
+      (if (null fd)
+        (res/Err "connect failed")
+        (let* ((req (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: close\r\n\r\n"))
+               (werr (tcp-write-bounded fd req 0 dl)))
+          (if (not (null werr))
+            (progn (net/acr-tcp-close fd) (res/Err werr))
+            (let* ((hs0 (proto/http-stream-new 65536 max-body t))
+                   (hs1 (http-read-loop fd hs0 dl))
+                   (_cl (net/acr-tcp-close fd))
+                   (herr (proto/http-stream-err hs1)))
+              (cond
+                ((not (null herr)) (res/Err herr))
+                ((not (proto/http-stream-done? hs1)) (res/Err "HTTP GET exceeded deadline or incomplete"))
+                (t (res/Ok (cons (proto/http-stream-status hs1) (proto/http-stream-body hs1))))))))))))
+
+;; Stream SSE probe loop checking engine liveness and strict wall-clock deadline before/after every recv.
+;; Returns (pair first-tok-ns-or-neg err-opt).
+(def- sse-probe-loop ((fd i64) (pr proto/HttpSseProbe) (deadline-ns i64) (ep guard/EngineProc) (eng str))
+  -> (pair i64 (? str)) (!io !fs-ro !try)
+  (guard/check-signal!)
+  (cond
+    ((not (guard/proc-alive? (guard/engineproc-proc ep)))
+     (error (cat "[" eng "] Server exited during first-token startup probe")))
+    ((proto/http-sse-probe-got-token? pr) (cons (guard/now-ns) nil))
+    ((not (null (proto/http-sse-probe-err pr))) (cons -1 (proto/http-sse-probe-err pr)))
+    ((proto/http-sse-probe-done? pr) (cons -1 "empty completion stream (no non-empty token delta)"))
+    (t
+     (let ((tms (rem-timeout-ms deadline-ns)))
+       (if (fx<= tms 0)
+         (cons -1 "startup probe exceeded deadline")
+         (let* ((chunk (net/acr-tcp-read-opt fd 4096 (if (fx> tms 500) 500 tms)))
+                (t-now (guard/now-ns)))
+           (cond
+             ((fx> t-now deadline-ns) (cons -1 "startup probe exceeded deadline"))
+             ((null chunk)
+              (if (fx>= t-now deadline-ns)
+                (cons -1 "startup probe exceeded deadline")
+                (sse-probe-loop fd pr deadline-ns ep eng)))
+             ((fx= (len chunk) 0)
+              (let ((pr2 (proto/http-sse-probe-eof pr)))
+                (if (proto/http-sse-probe-got-token? pr2)
+                  (cons t-now nil)
+                  (cons -1 (or (proto/http-sse-probe-err pr2) "empty completion stream")))))
+             (t
+              (let ((pr2 (proto/http-sse-probe-feed pr chunk)))
+                (if (proto/http-sse-probe-got-token? pr2)
+                  (if (fx<= t-now deadline-ns) (cons t-now nil) (cons -1 "startup probe exceeded deadline"))
+                  (sse-probe-loop fd pr2 deadline-ns ep eng)))))))))))
+
+;; Wall-clock-bounded raw-socket streaming SSE probe matching run_abba.py probe_first_token_sse.
+(def- probe-first-token-sse ((port i64) (payload str) (deadline-ns i64) (ep guard/EngineProc) (eng str))
+  -> (pair i64 (? str)) (!io !fs-ro !try)
+  (if (not (acr-active?))
+    (error "ERROR: run_abba.aln requires an --acr compiled binary for TCP SSE probes"))
+  (let ((tms (rem-timeout-ms deadline-ns)))
+    (if (fx<= tms 0)
+      (cons -1 "startup probe exceeded deadline")
+      (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port tms)))
+        (if (null fd)
+          (cons -1 "connect failed")
+          (let* ((req (cat "POST /v1/completions HTTP/1.1\r\n"
+                           "Host: 127.0.0.1:" (str port) "\r\n"
+                           "Content-Type: application/json\r\n"
+                           "Connection: close\r\n"
+                           "Content-Length: " (str (len payload)) "\r\n\r\n"
+                           payload))
+                 (werr (tcp-write-bounded fd req 0 deadline-ns)))
+            (if (not (null werr))
+              (progn (net/acr-tcp-close fd) (cons -1 werr))
+              (unwind-protect
+                (sse-probe-loop fd (proto/http-sse-probe-new) deadline-ns ep eng)
+                (net/acr-tcp-close fd)))))))))
+
+;; Poll /v1/models until HTTP 200. The first second uses 2 ms, because the Python's
+;; 50 ms sleep only avoided quantizing fast starts through Popen returning late. After
+;; that the interval matches the Python, so a long model load sees no extra traffic.
+(def- poll-models-ready ((eng str) (port i64) (t-spawn i64) (deadline-ns i64) (ep guard/EngineProc))
+  -> (pair f64 str) (!io !fs-ro !try !actors)
+  (guard/check-signal!)
+  (if (not (guard/proc-alive? (guard/engineproc-proc ep)))
+    (error (cat "[" eng "] Server exited early during startup")))
+  (let ((rem-ns (fx- deadline-ns (guard/now-ns))))
+    (if (fx<= rem-ns 0)
+      (error (cat "[" eng "] /v1/models did not become ready before timeout")))
+    (let* ((rem-ms (fx/ rem-ns 1000000))
+           (tmo
+             (cond
+               ((fx> rem-ms 2000) 2000)
+               ((fx< rem-ms 50) 50)
+               (t rem-ms))))
+      (match (http-get-strict port "/v1/models" tmo 1048576)
+        ((res/Ok r)
+         (if (fx= (car r) 200)
+           (match (core/parse-models-response (cdr r))
+             ((res/Ok mid)
+              (let ((ms (f64/ (f64 (fx- (guard/now-ns) t-spawn)) 1000000.0)))
+                (cons (stats/round-f64-ties-even ms 2) mid)))
+             ((res/Err _e)
+              (progn (guard/sleep-ms (if (fx< (fx- (guard/now-ns) t-spawn) 1000000000) 2 50)) (poll-models-ready eng port t-spawn deadline-ns ep))))
+           (progn (guard/sleep-ms (if (fx< (fx- (guard/now-ns) t-spawn) 1000000000) 2 50)) (poll-models-ready eng port t-spawn deadline-ns ep))))
+        ((res/Err _e)
+         (progn (guard/sleep-ms (if (fx< (fx- (guard/now-ns) t-spawn) 1000000000) 2 50)) (poll-models-ready eng port t-spawn deadline-ns ep)))))))
+
+;; Poll streaming /v1/completions until verified non-empty first token or deadline.
+(def- poll-first-token ((eng str) (port i64) (payload str) (t-spawn i64) (deadline-ns i64)
+                        (ep guard/EngineProc) (last-err str)) -> f64 (!io !fs-ro !try !actors)
+  (guard/check-signal!)
+  (if (not (guard/proc-alive? (guard/engineproc-proc ep)))
+    (error (cat "[" eng "] Server exited during first-token startup probe")))
+  (if (fx>= (guard/now-ns) deadline-ns)
+    (error (cat "[" eng "] Startup probe failed to produce a verified non-empty first token: " last-err)))
+  (let ((pr (probe-first-token-sse port payload deadline-ns ep eng)))
+    (if (and (fx>= (car pr) 0) (fx<= (car pr) deadline-ns))
+      (stats/round-f64-ties-even (f64/ (f64 (fx- (car pr) t-spawn)) 1000000.0) 2)
+      (let ((nerr (or (cdr pr) last-err)))
+        (if (fx>= (guard/now-ns) deadline-ns)
+          (error (cat "[" eng "] Startup probe failed to produce a verified non-empty first token: " nerr)))
+        (guard/sleep-ms 100)
+        (poll-first-token eng port payload t-spawn deadline-ns ep nerr)))))
+
+;; Wait for engine readiness (/v1/models 200 -> streaming first token); returns #(models_ms first_tok_ms model_id).
+(def- wait-engine-ready ((eng str) (port i64) (t-spawn i64) (ep guard/EngineProc) (timeout-s i64))
+  -> (tuple f64 f64 str) (!io !fs-ro !try !actors)
+  (let* ((dl (fx+ t-spawn (fx* timeout-s 1000000000)))
+         (mr (poll-models-ready eng port t-spawn dl ep))
+         (models-ms (car mr))
+         (model-id (cdr mr))
+         (payload (core/jencode-compact
+                    (core/JObj (list (cons "model" (core/JStr model-id))
+                                     (cons "prompt" (core/JStr "[STARTUP-FIRST-TOKEN] Hello."))
+                                     (cons "max_tokens" (core/JInt 4))
+                                     (cons "temperature" (core/JFloat 0.0))
+                                     (cons "stream" (core/JBool t))))))
+         (ft-ms (poll-first-token eng port payload t-spawn dl ep "no response")))
+    (vec models-ms ft-ms model-id)))
+
+;; Query vLLM /metrics on loopback (rejecting payloads > MAX_METRICS_BYTES = 2 MiB).
+(def- query-vllm-prefix-cache-hits ((port i64)) -> (? i64) !io
+  (match (http-get-strict port "/metrics" 3000 (core/max-metrics-bytes))
+    ((res/Err _e) nil)
+    ((res/Ok r)
+     (if (not (fx= (car r) 200))
+       nil
+       (core/parse-vllm-prefix-cache-hits-text (cdr r))))))
+
+;; ---- Single Engine Trial & Full N-Block ABBA Orchestration ----
+
+;; Merge selected metadata keys from wl-data onto bench-data.
+(def- merge-keys ((dst core/JVal) (src core/JVal) (ks StrList)) -> core/JVal
+  (if (null ks)
+    dst
+    (let ((k (car ks)))
+      (if (core/jobj-has? src k)
+        (let ((v (core/jobj-get src k)))
+          (merge-keys (if (null v) dst (core/jobj-put dst k v)) src (cdr ks)))
+        (merge-keys dst src (cdr ks))))))
+
+;; Merge all entries of JObj src into JObj dst.
+(def- merge-jobj-entries ((dst core/JVal) (xs (list (pair str core/JVal)))) -> core/JVal
+  (if (null xs)
+    dst
+    (let ((p (car xs)))
+      (merge-jobj-entries (core/jobj-put dst (car p) (cdr p)) (cdr xs)))))
+
+;; Run all requested workloads sequentially against the live engine, bracketing W3 for vllm/sglang.
+(def- run-workloads-loop ((tools guard/SysTools) (cfg core/CliConfig) (eng str)
+                          (block-idx i64) (slot-idx i64) (model-id str) (server-pid i64)
+                          (bench-bin str) (prompts-path str) (log-path str) (run-dir str) (ep guard/EngineProc)
+                          (wls StrList) (wl-idx i64) (warmup-done bool)
+                          (bench-data core/JVal)) -> core/JVal (!io !fs !fs-ro !exec !try !actors)
+  (if (null wls)
+    bench-data
+    (let* ((wname (car wls))
+           (wl-warmup (if (or warmup-done (fx> wl-idx 0)) 0 4))
+           (port (core/cliconfig-port cfg))
+           (max-tok (core/cliconfig-max-tokens cfg))
+           (qps (core/cliconfig-poisson-qps cfg))
+           (wl-json (cat run-dir "/b" (str block-idx) "_s" (str slot-idx) "_" eng "_" wname "_bench.json"))
+           (hits-before (if (and (equal wname "W3") (equal eng "vllm"))
+                          (query-vllm-prefix-cache-hits port)
+                          nil))
+           (pos-before (if (and (equal wname "W3") (equal eng "sglang"))
+                         (progn (guard/sleep-ms (core/cliconfig-w3-log-settle-ms cfg)) (file-size-now log-path))
+                         -1))
+           (bcmd (core/build-bench-cmd bench-bin port model-id wname prompts-path max-tok qps wl-warmup server-pid wl-json))
+           (br (guard/run-command tools nil bcmd 0 t (guard/engineproc-proc ep))))
+      (if (fx< (at br 0) 0)
+        (error (cat "ERROR: [" eng "] Server exited during workload " wname)))
+      (if (not (fx= (at br 0) 0))
+        (error (cat "ERROR: bench_scale failed on " eng "/" wname " (rc=" (str (at br 0)) "): " (guard/clean-err (at br 2)))))
+      (if (not (guard/proc-alive? (guard/engineproc-proc ep)))
+        (error (cat "ERROR: [" eng "] Server exited during workload " wname)))
+      (let* ((wl-data (match (read-file-bounded wl-json)
+                        ((res/Err e) (error (cat "ERROR: cannot read " wl-json ": " e)))
+                        ((res/Ok raw)
+                         (match (core/jparse-bench-json raw)
+                           ((res/Err e) (error (cat "ERROR: invalid JSON in " wl-json ": " e)))
+                           ((res/Ok jv) jv)))))
+             (_exact
+               (let ((ws (core/jobj-get wl-data "workloads")))
+                 (cond
+                   ((or (null ws)
+                        (not (equal (core/jobj-keys ws) (list wname)))
+                        (match (core/jobj-get ws wname) ((core/JObj _xs) nil) (_ t)))
+                    (error (cat "ERROR: bench_scale for " eng "/" wname
+                                " must return exactly that workload")))
+                   ;; A result that names another endpoint measured someone
+                   ;; else, whatever its numbers say.
+                   ((or (and (core/jobj-has? wl-data "port")
+                             (not (= (core/jint-or wl-data "port" -1) port)))
+                        (and (core/jobj-has? wl-data "model_id")
+                             (not (equal (core/jstr-or wl-data "model_id" "") model-id)))
+                        (and (core/jobj-has? wl-data "host")
+                             (not (equal (core/jstr-or wl-data "host" "") "127.0.0.1"))))
+                    (error (cat "ERROR: bench_scale for " eng "/" wname
+                                " reported a different host, port, or model")))
+                   (t t))))
+             (wl-w0 (or (core/jobj-get wl-data "workloads") (core/JObj nil)))
+             (wl-w1 (if (and (equal wname "W3") (core/jobj-has? wl-w0 "W3"))
+                      (let* ((w3-0 (core/jobj-del (or (core/jobj-get wl-w0 "W3") (core/JObj nil)) "server_cached_tokens"))
+                             (w3-1 (cond
+                                     ((equal eng "vllm")
+                                      (let ((ha (query-vllm-prefix-cache-hits port)))
+                                        (if (and (not (null hits-before)) (not (null ha)))
+                                          (let ((delta (fx- ha hits-before)))
+                                            (if (and (fx>= delta 0) (fx<= delta 1000000000))
+                                              (core/jobj-put w3-0 "server_cached_tokens" (core/JInt delta))
+                                              w3-0))
+                                          w3-0)))
+                                     ((equal eng "sglang")
+                                      (progn
+                                        (guard/sleep-ms (core/cliconfig-w3-log-settle-ms cfg))
+                                        (let ((pa (file-size-now log-path)))
+                                          (if (and (fx>= pos-before 0) (fx>= pa pos-before))
+                                            (let ((shits (parse-sglang-log-file-slice log-path pos-before pa)))
+                                              (if (not (null shits))
+                                                (core/jobj-put w3-0 "server_cached_tokens" (core/JInt shits))
+                                                w3-0))
+                                            w3-0))))
+                                     (t w3-0))))
+                        (core/jobj-put wl-w0 "W3" w3-1))
+                      wl-w0))
+             (bd1 (merge-keys bench-data wl-data
+                              (list "driver" "host" "port" "model_id" "poisson_seed" "poisson_qps"
+                                    "final_rss_mb" "final_pss_mb" "final_vmhwm_mb")))
+             (bd2 (let ((wmt (core/jobj-get wl-data "max_tokens")))
+                    (if (or (not (core/jobj-has? bd1 "max_tokens"))
+                            (null wmt)
+                            (not (equal (core/jint-or wl-data "max_tokens" -1) max-tok)))
+                      (core/jobj-put bd1 "max_tokens" (or wmt (core/JNull)))
+                      bd1)))
+             (cur-w (or (core/jobj-get bd2 "workloads") (core/JObj nil)))
+             (new-w (match wl-w1
+                      ((core/JObj es) (merge-jobj-entries cur-w es))
+                      (_ cur-w)))
+             (bd3 (core/jobj-put bd2 "workloads" new-w)))
+        (run-workloads-loop tools cfg eng block-idx slot-idx model-id server-pid
+                            bench-bin prompts-path log-path run-dir ep (cdr wls) (fx+ wl-idx 1) warmup-done bd3)))))
+
+;; Search python* site-packages directories under lib-dir for nvidia/cu13/lib/libcublas.so.13.
+(def- find-cublas-in-pydirs ((lib-dir str) (ents StrList)) -> (? str) (!fs !fs-ro !try)
+  (if (null ents)
+    nil
+    (let* ((e (car ents))
+           (cand (cat lib-dir "/" e "/site-packages/nvidia/cu13/lib/libcublas.so.13")))
+      (if (and (fx>= (len e) 6) (string-eq-at e 0 "python") (sh/file-p cand))
+        (let ((abs-cand (guard/canonicalize-abs-path cand)))
+          (if (and (fx> (len abs-cand) 0) (fx= (byte abs-cand 0) 47))
+            abs-cand
+            nil))
+        (find-cublas-in-pydirs lib-dir (cdr ents))))))
+
+;; Discover canonical absolute venv cuBLAS 13 preload path relative to symlink-resolved vllm_bin.
+(def- discover-vllm-cublas ((vllm-bin str)) -> (? str) (!fs !fs-ro !try)
+  (let* ((resolved (guard/canonicalize-abs-path vllm-bin))
+         (venv-dir (core/path-dirname (core/path-dirname resolved)))
+         (lib-dir (cat venv-dir "/lib"))
+         (ents (sys-readdir-result lib-dir)))
+    (if (fixnump ents)
+      nil
+      (find-cublas-in-pydirs lib-dir ents))))
+
+;; Execute one engine trial (idle check -> spawn -> startup -> bench_scale -> stop -> validate).
+(def- run-one-engine-trial ((tools guard/SysTools) (cfg core/CliConfig)
+                            (eenv core/EngineEnv) (smi-bin str) (eng str)
+                            (block-idx i64) (slot-idx i64) (bench-bin str)
+                            (prompts-path str) (run-dir str) (exp-pt (map str core/JVal)))
+  -> core/JVal (!io !fs !fs-ro !exec !try !actors)
+  (wait-for-idle-gpus tools smi-bin (core/cliconfig-idle-timeout-s cfg) 512)
+  (let* ((port (core/cliconfig-port cfg))
+         (model-dir (core/cliconfig-model cfg))
+         (ldir (core/cliconfig-log-dir cfg))
+         (wls (core/cliconfig-workloads-run cfg))
+         (max-tok (core/cliconfig-max-tokens cfg))
+         (qps (core/cliconfig-poisson-qps cfg))
+         (cublas (if (equal eng "vllm") (discover-vllm-cublas (core/engineenv-vllm-bin eenv)) nil))
+         (launch (match (core/build-engine-launch eng model-dir port eenv cublas)
+                   ((res/Ok l) l)
+                   ((res/Err e) (error (cat "ERROR: " e)))))
+         (log-path (cat ldir "/b" (str block-idx) "_s" (str slot-idx) "_" eng ".log"))
+         (bench-json (cat ldir "/b" (str block-idx) "_s" (str slot-idx) "_" eng "_bench.json")))
+    (emit-stdout (cat "\n[Block " (str (fx+ block-idx 1)) " Slot " (str (fx+ slot-idx 1))
+                         "] Launching " eng " on port " (str port) " ...\n"))
+    ;; Another server on this port isn't ours to measure, and the engine we launch
+    ;; might not fail to bind until the workload is already running.
+    (let ((probe (net/acr-tcp-connect-opt "127.0.0.1" port 500)))
+      (if (not (null probe))
+        (progn
+          (net/acr-tcp-close probe)
+          (error (cat "ERROR: port " (str port)
+                      " already accepts connections, so refusing to launch " eng)))))
+    (guard/truncate-log! log-path)
+    (let* ((t-spawn (guard/now-ns))
+           (ep (guard/spawn-engine! tools log-path launch))
+           (res-tuple
+             (unwind-protect
+               (let* ((rr (wait-engine-ready eng port t-spawn ep (core/cliconfig-ready-timeout-s cfg)))
+                      (models-ms (at rr 0))
+                      (ft-ms (at rr 1))
+                      (model-id (at rr 2))
+                      (spid (core/procstat-pid (guard/engineproc-proc ep)))
+                      (_p (emit-stdout (cat "  [" eng "] ready: /v1/models="
+                                               (stats/fmt-f64-fixed models-ms 1 nil) " ms | first_token="
+                                               (stats/fmt-f64-fixed ft-ms 1 nil) " ms | model_id=" model-id "\n")))
+                      (bd0 (core/JObj (list (cons "workloads" (core/JObj nil))
+                                            (cons "server_pid" (core/JInt spid))
+                                            (cons "model_id" (core/JStr model-id)))))
+                      (warmup-done (if (and (not (null wls)) (equal (car wls) "W3"))
+                                     (let* ((wjson (cat run-dir "/b" (str block-idx) "_s" (str slot-idx) "_" eng "_warmup_bench.json"))
+                                            (wcmd (core/build-bench-cmd bench-bin port model-id "warmup_only"
+                                                                        prompts-path max-tok qps 4 spid wjson))
+                                            (wr (guard/run-command tools nil wcmd 0 t (guard/engineproc-proc ep))))
+                                       (if (fx< (at wr 0) 0)
+                                         (error (cat "ERROR: [" eng "] Server exited during warmup_only")))
+                                       (if (not (fx= (at wr 0) 0))
+                                         (error (cat "ERROR: warmup_only failed on " eng " (rc=" (str (at wr 0)) ")")))
+                                       (if (not (guard/proc-alive? (guard/engineproc-proc ep)))
+                                         (error (cat "ERROR: [" eng "] Server exited during warmup_only")))
+                                       t)
+                                     nil))
+                      (bd-final (run-workloads-loop tools cfg eng block-idx slot-idx model-id spid
+                                                    bench-bin prompts-path log-path run-dir ep wls 0 warmup-done bd0)))
+                 (if (not (guard/proc-alive? (guard/engineproc-proc ep)))
+                   (error (cat "ERROR: [" eng "] Server exited before its workloads finished")))
+                 (guard/publish-atomic-0644 bench-json (core/jencode-pretty bd-final))
+                 (vec models-ms ft-ms bd-final))
+               (guard/stop-engine! tools ep (core/cliconfig-stop-grace-ms cfg) (core/cliconfig-stop-settle-ms cfg))))
+           (models-ms (at res-tuple 0))
+           (ft-ms (at res-tuple 1))
+           (bd (at res-tuple 2))
+           (bin-sha (sha256-file (core/enginelaunch-bin-path launch)))
+           (log-txt (guard/read-or-empty log-path))
+           (audit (core/extract-log-audit-signals-text log-txt))
+           (trial0 (core/JObj
+                     (list (cons "engine" (core/JStr eng))
+                           (cons "block" (core/JInt block-idx))
+                           (cons "slot" (core/JInt slot-idx))
+                           (cons "cmd" (core/strs-to-jarr (core/enginelaunch-argv launch) nil))
+                           (cons "binary_sha256" (if (null bin-sha) (core/JNull) (core/JStr bin-sha)))
+                           (cons "server_pid" (or (core/jobj-get bd "server_pid") (core/JNull)))
+                           (cons "max_tokens" (or (core/jobj-get bd "max_tokens") (core/JNull)))
+                           (cons "models_200_ms" (core/JFloat models-ms))
+                           (cons "first_token_ms" (core/JFloat ft-ms))
+                           (cons "final_rss_mb" (or (core/jobj-get bd "final_rss_mb") (core/JFloat 0.0)))
+                           (cons "final_pss_mb" (or (core/jobj-get bd "final_pss_mb") (core/JFloat 0.0)))
+                           (cons "final_vmhwm_mb" (or (core/jobj-get bd "final_vmhwm_mb") (core/JFloat 0.0)))
+                           (cons "workloads" (or (core/jobj-get bd "workloads") (core/JObj nil)))
+                           (cons "disqualified" (core/JBool nil))
+                           (cons "disqualified_reasons" (core/JArr nil))
+                           (cons "log_path" (core/JStr log-path))
+                           (cons "log_audit" audit))))
+           (reasons (stats/validate-trial-metrics-and-gates trial0 wls exp-pt max-tok))
+           (is-disq (not (null reasons)))
+           (trial1 (core/jobj-put (core/jobj-put trial0 "disqualified" (core/JBool is-disq))
+                                  "disqualified_reasons" (core/strs-to-jarr reasons nil))))
+      (if is-disq
+        (emit-stdout (cat "  [DISQUALIFIED] " eng " block=" (str block-idx)
+                             " slot=" (str slot-idx) ": " (string-join reasons "; ") "\n")))
+      trial1)))
+
+;; Run all slots of one block.
+(def- run-block-slots ((tools guard/SysTools) (cfg core/CliConfig)
+                       (eenv core/EngineEnv) (smi-bin str) (block-idx i64) (slot-idx i64)
+                       (order StrList) (bench-bin str) (prompts-path str) (run-dir str)
+                       (exp-pt (map str core/JVal)) (acc (list core/JVal)))
+  -> (list core/JVal) (!io !fs !fs-ro !exec !try !actors)
+  (if (null order)
+    acc
+    (let ((tr (run-one-engine-trial tools cfg eenv smi-bin (car order) block-idx slot-idx
+                                    bench-bin prompts-path run-dir exp-pt)))
+      (run-block-slots tools cfg eenv smi-bin block-idx (fx+ slot-idx 1) (cdr order)
+                       bench-bin prompts-path run-dir exp-pt (cons tr acc)))))
+
+;; Run all N paired ABBA blocks.
+(def- run-all-blocks ((tools guard/SysTools) (cfg core/CliConfig)
+                      (eenv core/EngineEnv) (smi-bin str) (b i64) (total-blocks i64)
+                      (order StrList) (bench-bin str) (prompts-path str) (run-dir str)
+                      (exp-pt (map str core/JVal)) (acc (list core/JVal)))
+  -> (list core/JVal) (!io !fs !fs-ro !exec !try !actors)
+  (if (fx>= b total-blocks)
+    (reverse acc)
+    (let ((acc2 (run-block-slots tools cfg eenv smi-bin b 0 order bench-bin prompts-path run-dir exp-pt acc)))
+      (run-all-blocks tools cfg eenv smi-bin (fx+ b 1) total-blocks order
+                      bench-bin prompts-path run-dir exp-pt acc2))))
+
+;; Convert proto PromptRef map into JVal map for stats validation and report output.
+(def- refs-to-jval-map ((wls StrList) (refs (map str proto/PromptRef)) (acc (map str core/JVal))) -> (map str core/JVal)
+  (if (null wls)
+    acc
+    (let ((w (car wls)))
+      (if (has refs w)
+        (let ((pr (get refs w)))
+          (refs-to-jval-map (cdr wls) refs
+            (put acc w (core/JObj (list (cons "sum_tokens" (core/JInt (proto/promptref-sum-tokens pr)))
+                                        (cons "num_reqs" (core/JInt (proto/promptref-num-reqs pr)))
+                                        (cons "ref_avg_prompt_tokens" (core/JFloat (proto/promptref-avg pr))))))))
+        (refs-to-jval-map (cdr wls) refs acc)))))
+
+;; Discover ALIEN_ROOT from env or script/exe ancestry without calling cwd.
+(def- climb-for-bench-src ((dir str) (depth i64)) -> (? str) !fs-ro
+  (cond
+    ((fx<= depth 0) nil)
+    ((sh/file-p (cat dir "/bench/ml/serve_scale/bench_scale.aln")) dir)
+    (t
+     (let ((p (core/path-dirname dir)))
+       (if (equal p dir) nil (climb-for-bench-src p (fx- depth 1)))))))
+
+;; Resolve ALIEN_ROOT from ALIEN_ROOT env, script ancestry, or executable ancestry without calling cwd.
+(def- resolve-alien-root ((env-root str) (script-path str)) -> str (!fs-ro !try)
+  (if (not (equal env-root ""))
+    env-root
+    (let* ((from-scr (if (not (equal script-path ""))
+                       (climb-for-bench-src (core/path-dirname script-path) 6)
+                       nil))
+           (exe (sys-readlink "/proc/self/exe"))
+           (from-exe (if (and (null from-scr) (not (null exe)))
+                       (climb-for-bench-src (core/path-dirname exe) 6)
+                       nil)))
+      (or from-scr from-exe "."))))
+
+;; Build EngineEnv from inherited process environment and CLI overrides.
+(def- build-engine-env ((cfg core/CliConfig) (env-m (map str str))) -> core/EngineEnv (!fs-ro !try)
+  (let* ((aroot (resolve-alien-root (map-get-or env-m "ALIEN_ROOT" "") (map-get-or env-m "ALIEN_SCRIPT_PATH" "")))
+         (sroot (let ((v (map-get-or env-m "ALIEN_SERVE_SCALE_ROOT" "")))
+                  (if (not (equal v "")) v (core/path-dirname aroot))))
+         (comp (let ((v (map-get-or env-m "ALIEN_COMPILER" "")))
+                 (if (not (equal v "")) v (cat aroot "/build/alien"))))
+         (ldir (let ((v (map-get-or env-m "ALIEN_LIB_DIR" "")))
+                 (if (not (equal v "")) v (cat aroot "/lib"))))
+         (cuda (let ((v (map-get-or env-m "CUDA_HOME" "")))
+                 (if (not (equal v "")) v "/usr/local/cuda")))
+         (path (map-get-or env-m "PATH" ""))
+         (vllm (cond
+                 ((not (equal (core/cliconfig-vllm-bin cfg) "")) (core/cliconfig-vllm-bin cfg))
+                 ((not (equal (map-get-or env-m "ALIEN_SERVE_VLLM_BIN" "") "")) (map-get-or env-m "ALIEN_SERVE_VLLM_BIN" ""))
+                 (t (or (guard/resolve-prog "vllm" path) (cat sroot "/venv_vllm/bin/vllm")))))
+         (sgl (cond
+                ((not (equal (core/cliconfig-sglang-python cfg) "")) (core/cliconfig-sglang-python cfg))
+                ((not (equal (map-get-or env-m "ALIEN_SERVE_SGLANG_PYTHON" "") ""))
+                 (map-get-or env-m "ALIEN_SERVE_SGLANG_PYTHON" ""))
+                (t (cat sroot "/venv_sglang/bin/python"))))
+         (abin (cond
+                 ((not (equal (core/cliconfig-alien-bin cfg) "")) (core/cliconfig-alien-bin cfg))
+                 ((not (equal (map-get-or env-m "ALIEN_SERVE_BIN" "") "")) (map-get-or env-m "ALIEN_SERVE_BIN" ""))
+                 (t (cat aroot "/ext/ml/serve/build/alien-serve-stripped"))))
+         (bbin (cond
+                 ((not (equal (core/cliconfig-bench-bin cfg) "")) (core/cliconfig-bench-bin cfg))
+                 ((not (equal (map-get-or env-m "ALIEN_SERVE_BENCH_BIN" "") "")) (map-get-or env-m "ALIEN_SERVE_BENCH_BIN" ""))
+                 (t (cat (guard/scratch-base (map-get-or env-m "TMPDIR" "")) "/alien_serve_bench_scale"))))
+)
+    (core/make-engineenv aroot comp ldir cuda vllm sgl abin bbin path
+                         (map-get-or env-m "LD_LIBRARY_PATH" "")
+                         (map-get-or env-m "LD_PRELOAD" ""))))
+
+;; Recursively scan summary JObj entries for any "DISQUALIFIED" verdict.
+(def- any-summary-disq-loop ((xs (list (pair str core/JVal)))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (core/jstr-or (cdr (car xs)) "verdict" "") "DISQUALIFIED") t)
+    (t (any-summary-disq-loop (cdr xs)))))
+
+;; Check if any summary row verdict is "DISQUALIFIED".
+(def- any-summary-disq? ((sum core/JVal)) -> bool
+  (match sum
+    ((core/JObj xs) (any-summary-disq-loop xs))
+    (_ t)))
+
+;; Refuse outputs that turn out to be the same place.
+(def- check-output-collisions ((out-json str) (out-rep str) (log-dir str)) -> bool (!fs-ro !try)
+  (let ((rj (guard/resolved-output out-json t))
+        (rr (guard/resolved-output out-rep t))
+        (rl (guard/resolved-output log-dir nil)))
+    (if (or (core/paths-collide? rj rr)
+            (core/paths-collide? rj rl)
+            (core/paths-collide? rr rl))
+      (error "ERROR: --out-json, --out-report, and --log-dir must not collide")
+      t)))
+
+;; Check output paths and the model before building the driver or launching an engine.
+;; Collisions get checked twice, because realpath can't see through a directory
+;; without read permission until the subdirectory under it exists.
+(def- preflight-run-inputs ((cfg core/CliConfig)) -> bool (!io !fs !fs-ro !try)
+  (let ((out-json (core/cliconfig-out-json cfg))
+        (out-rep (core/cliconfig-out-report cfg))
+        (log-dir (core/cliconfig-log-dir cfg)))
+    (check-output-collisions out-json out-rep log-dir)
+    (guard/preflight-output out-json t)
+    (guard/preflight-output out-rep t)
+    (guard/preflight-output log-dir nil)
+    (check-output-collisions out-json out-rep log-dir)
+    (guard/preflight-model-dir (core/cliconfig-model cfg))))
+
+;; Execute complete Gate B N-block paired ABBA benchmark run (requires ACR runtime).
+(def- run-abba-main ((cfg core/CliConfig))
+  -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((env-m (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SERVE_SCALE_ROOT" "ALIEN_COMPILER" "ALIEN_LIB_DIR"
+                                      "CUDA_HOME" "ALIEN_SERVE_VLLM_BIN" "ALIEN_SERVE_SGLANG_PYTHON"
+                                      "ALIEN_SERVE_BIN" "ALIEN_SERVE_BENCH_BIN" "ALIEN_SERVE_MODELS"
+                                      "ALIEN_SERVE_NVIDIA_SMI_BIN" "ALIEN_SCRIPT_PATH" "TMPDIR"
+                                      "PATH" "LD_LIBRARY_PATH" "LD_PRELOAD")))
+         (tools (guard/resolve-sys-tools (map-get-or env-m "TMPDIR" "")))
+         (eenv (build-engine-env cfg env-m))
+         (out-json (core/cliconfig-out-json cfg))
+         (out-rep (core/cliconfig-out-report cfg))
+         (log-dir (core/cliconfig-log-dir cfg))
+         (prompts-path (cat log-dir "/prompts_corpus.json"))
+         (tok-path (cat (core/cliconfig-model cfg) "/tokenizer.json")))
+    (preflight-run-inputs cfg)
+    (if (not (acr-active?))
+      (error (cat "ERROR: run_abba.aln needs an --acr binary for its TCP probes; build one with "
+                  "build/alien --acr --lib-dir lib --lib-dir bench/ml/serve_scale --strict-types -O2 "
+                  "--file bench/ml/serve_scale/run_abba.aln --out-elf build/run_abba")))
+    (guard/arm-signals!)
+    (let* ((smi-spec (cond
+                       ((not (equal (core/cliconfig-nvidia-smi-bin cfg) "")) (core/cliconfig-nvidia-smi-bin cfg))
+                       ((not (equal (map-get-or env-m "ALIEN_SERVE_NVIDIA_SMI_BIN" "") ""))
+                        (map-get-or env-m "ALIEN_SERVE_NVIDIA_SMI_BIN" ""))
+                       (t "nvidia-smi")))
+           (smi-bin (guard/resolve-prog smi-spec (map-get-or env-m "PATH" ""))))
+      (if (null smi-bin)
+        (error (cat "ERROR: nvidia-smi executable not found: " smi-spec))
+        (let* ((tok-raw (match (read-file-bounded tok-path)
+                          ((res/Err e) (error (cat "ERROR: cannot read tokenizer " tok-path ": " e)))
+                          ((res/Ok s) s)))
+               (tok (match (proto/hftok-parse-json tok-raw)
+                      ((res/Err e) (error (cat "ERROR: invalid tokenizer.json: " e)))
+                      ((res/Ok t1) t1)))
+               (_raw (let ((bad (proto/added-token-in-raw-corpus tok (core/cliconfig-w4-n cfg))))
+                       (if (null bad)
+                         t
+                         (error (cat "ERROR: unsupported tokenizer.json: added token '" bad
+                                     "' occurs in the raw corpus text")))))
+               (corpus (proto/build-prompt-corpus tok (core/cliconfig-w4-n cfg)))
+               (_added (let ((bad (proto/added-token-in-corpus tok corpus)))
+                         (if (null bad)
+                           t
+                           (error (cat "ERROR: unsupported tokenizer.json: added token '" bad
+                                       "' occurs in the generated corpus")))))
+               (exp-pt (refs-to-jval-map (core/all-workloads) (proto/corpusbuild-refs corpus) (map)))
+               (ld-fd (guard/ensure-dir-fd log-dir)))
+          (if (fx< ld-fd 0)
+            (error (cat "ERROR: cannot create log directory " log-dir " (" (guard/errno-str ld-fd) ")")))
+          (fd-close ld-fd)
+          (let ((run-dir (guard/make-run-dir log-dir)))
+          (guard/publish-atomic-0644 prompts-path (proto/corpusbuild-json corpus))
+                (let* ((bench-src (cat (core/engineenv-alien-root eenv) "/bench/ml/serve_scale/bench_scale.aln"))
+                       (bench-bin (ensure-bench-binary tools eenv (core/engineenv-bench-bin eenv) bench-src))
+                       (rivals (core/cliconfig-rivals cfg))
+                       (wls (core/cliconfig-workloads-run cfg))
+                       (block-order (core/compute-block-order rivals))
+                       (gpus-initial (wait-for-idle-gpus tools smi-bin (core/cliconfig-idle-timeout-s cfg) 512))
+                       (trials (run-all-blocks tools cfg eenv smi-bin 0 (core/cliconfig-blocks cfg)
+                                               block-order bench-bin prompts-path run-dir exp-pt nil))
+                       (analysis (stats/analyze-abba-blocks trials rivals wls exp-pt (core/cliconfig-max-tokens cfg)))
+                       (alien-bin (core/engineenv-alien-bin eenv))
+                       (report (stats/build-full-report (timestamp-utc-now) (core/cliconfig-model cfg)
+                                                        (core/cliconfig-blocks cfg) block-order rivals wls
+                                                        (core/cliconfig-max-tokens cfg) (core/cliconfig-poisson-qps cfg)
+                                                        (proto/corpusbuild-sha256 corpus) exp-pt
+                                                        alien-bin (sha256-file alien-bin) bench-bin
+                                                        gpus-initial analysis))
+                       (report-json (cat (core/jencode-pretty report) "\n"))
+                       (bullet-txt (stats/format-bullet-report report)))
+                  (guard/publish-pair-0644 out-json report-json out-rep bullet-txt)
+                  (let ((out-ok (and (emit-stdout (cat bullet-txt "\n"))
+                                     (emit-stdout (cat "Saved structured JSON: " out-json "\n"))
+                                     (emit-stdout (cat "Saved bullet report:   " out-rep "\n"))))
+                        (disq (or (stats/abbaanalysis-any-disqualified analysis)
+                                  (not (stats/abbaanalysis-prompt-parity-ok analysis))
+                                  (any-summary-disq? (stats/abbaanalysis-summary analysis)))))
+                    (cond
+                      (disq 2)
+                      ((not out-ok)
+                       (emit-stderr "ERROR: cannot write to standard output")
+                       1)
+                      (t 0))))))))))
+
+;; Turn a marked signal error into 128+signal, or return nil for an ordinary failure.
+(def- signal-exit-code ((msg str)) -> (? i64)
+  (let ((i (string-find msg "__ABBA_SIGNAL__" 0)))
+    (if (fx< i 0)
+      nil
+      (match (core/parse-u64-bounded (core/trim-ascii (sub msg (fx+ i 15) (len msg))) 1 64)
+        ((res/Ok sig) (fx+ 128 sig))
+        ((res/Err _e) nil)))))
+
+;; CLI entrypoint. Cleanup has already run by the time a signal error reaches here.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((raw0 (cdr (sys-argv)))
+         (raw (if (and (not (null raw0)) (equal (car raw0) "--")) (cdr raw0) raw0)))
+    (match (core/parse-args raw)
+      ((core/CliHelp)
+       (if (emit-stdout (cat (core/help-text) "\n"))
+         0
+         (progn (emit-stderr "ERROR: cannot write to standard output") 1)))
+      ((core/CliBad msg)
+       (emit-stderr (cat (core/usage-text) "\nrun_abba.aln: error: " msg))
+       2)
+      ((core/CliRun cfg)
+       (match (rio/try-result (lambda () -> i64 (run-abba-main cfg)))
+         ((res/Ok rc) rc)
+         ((res/Err e)
+          (let ((sig-rc (signal-exit-code e)))
+            (if (null sig-rc)
+              (progn (emit-stderr (guard/clean-err e)) 1)
+              sig-rc))))))))

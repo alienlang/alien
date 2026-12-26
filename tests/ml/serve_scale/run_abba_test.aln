@@ -1,0 +1,1363 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/serve_scale/run_abba_test.aln -- Hermetic E2E suite for
+;;; bench/ml/serve_scale/run_abba.aln (and pure modules run_abba_core, run_abba_proto,
+;;; run_abba_stats). It covers the full mock ABBA run, equal-work gates, fresh and complete
+;;; driver work, engine death, driver progress and environment, path preflight, and
+;;; SIGINT/SIGTERM cleanup of the engine and driver process groups.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve_scale --lib-dir tests/ml/serve_scale \
+;;;     tests/ml/serve_scale/run_abba_test.aln
+
+(import run_abba_core :as core)
+(import run_abba_proto :as proto)
+(import run_abba_core_checks :as checks)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type ExecRes (tuple i64 str str))
+
+;; Shared test context: checkout root, private temp root, compiled run_abba ACR+stock ELFs, mock binaries.
+(struct TestCtx
+  (repo str)
+  (tmp str)
+  (elf str)
+  (stock-elf str)
+  (mock-engine str)
+  (mock-bench str)
+  (mock-smi str)
+  (model-dir str)
+  (is-root bool)
+  (has-setpriv bool)
+  (base-port i64))
+
+;; ---- Assertions & Process Helpers ----
+
+;; Assert predicate ok or raise descriptive failure message.
+(def- req ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "run_abba_test FAIL: " msg))))
+
+;; Execute external tool argv and require exit code 0.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (req (fx= (at r 0) 0) (cat (string-join argv " ") " rc=" (str (at r 0)) " err=" (at r 2)))))
+
+;; Return true when shell command name is available on PATH.
+(def- has-tool? ((name str)) -> bool (!fs-ro !exec !try)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\" >/dev/null 2>&1" "_" name) "")))
+    (fx= (at r 0) 0)))
+
+;; POSIX zombie-immune live-process predicate (excludes states Z, X, x).
+(def- pid-live-sh () -> str
+  (cat "pid_live() {\n"
+       "  _p=$1\n"
+       "  [ -n \"$_p\" ] && [ \"$_p\" -gt 1 ] 2>/dev/null || return 1\n"
+       "  [ -r \"/proc/$_p/stat\" ] || return 1\n"
+       "  IFS= read -r _st < \"/proc/$_p/stat\" 2>/dev/null || return 1\n"
+       "  _rest=${_st##*\\) }\n"
+       "  case \"$_rest\" in Z\\ *|X\\ *|x\\ *) return 1 ;; *) return 0 ;; esac\n"
+       "}\n"))
+
+;; True when missing optional host capabilities must fail closed rather than skip.
+(def- no-skip? () -> bool !exec
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
+        (st (sh/getenv "ALIEN_STRICT_TESTS"))
+        (ci (sh/getenv "CI")))
+    (or (and (not (null ns)) (not (equal ns "")) (not (equal ns "0")))
+        (and (not (null st)) (not (equal st "")) (not (equal st "0")))
+        (and (not (null ci)) (not (equal ci "")) (not (equal ci "0"))))))
+
+;; Run command in cwd with clean ALIEN_SCRIPT_PATH/NO_CACHE and TMPDIR pinned inside test temp dir.
+(def- run-cmd ((tmp str) (cwd str) (argv StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd nil
+    (append (list "timeout" "-k" "2" "90" "env" "-u" "ALIEN_SCRIPT_PATH" "-u" "ALIEN_SCRIPT_NO_CACHE"
+                  "LC_ALL=C" (cat "TMPDIR=" tmp) (cat "ALIEN_ROOT=" tmp "/repo"))
+            argv)
+    ""))
+
+;; Count one check this host cannot run: fail closed under ALIEN_NO_SKIP/CI, otherwise print [SKIP] and add 1.
+(def- skip-or-fail ((check str) (why str) (skips i64)) -> i64 (!io !exec)
+  (progn
+    (req (not (no-skip?)) (cat check " unavailable under ALIEN_NO_SKIP/CI: " why))
+    (print (cat "[SKIP] " check ": " why))
+    (fx+ skips 1)))
+
+;; Run command argv in cwd and assert its exit status equals want.
+(def- expect-rc ((tmp str) (cwd str) (argv StrList) (want i64) (label str)) -> ExecRes !exec
+  (let ((r (run-cmd tmp cwd argv)))
+    (req (fx= (at r 0) want)
+         (cat label ": got rc=" (str (at r 0)) " want " (str want) "\nstdout: " (at r 1) "\nstderr: " (at r 2)))
+    r))
+
+;; Shell wrapper under bash -c.
+(def- run-sh ((tmp str) (cwd str) (script str) (argv StrList)) -> ExecRes !exec
+  (run-cmd tmp cwd (append (list "bash" "-c" (cat "set -eu; " script) "bash") argv)))
+
+;; Wrap argv to drop CAP_DAC_OVERRIDE & CAP_DAC_READ_SEARCH when running as uid 0 (e.g. unshare -r).
+(def- dac-prefix ((c TestCtx)) -> StrList
+  (if (and (testctx-is-root c) (testctx-has-setpriv c))
+    (list "setpriv" "--bounding-set" "-dac_override,-dac_read_search" "--inh-caps" "-dac_override,-dac_read_search")
+    nil))
+
+;; Check directory has zero leftover publication or build temporaries.
+(def- no-temp-files? ((dir str)) -> bool !fs-ro
+  (let ((ents (sys-readdir-result dir)))
+    (if (fixnump ents) nil (no-temp-loop ents))))
+
+;; Check directory list for any leftover run_abba temp, preflight, or build files.
+(def- no-temp-loop ((xs StrList)) -> bool
+  (cond
+    ((null xs) t)
+    ((or (string-eq-at (car xs) 0 ".run_abba_tmp.")
+         (string-eq-at (car xs) 0 ".run_abba_preflight.")
+         (string-eq-at (car xs) 0 ".bench_scale_build.")) nil)
+    (t (no-temp-loop (cdr xs)))))
+
+;; Return low 12 permission bits of path via sys-lstat.
+(def- file-mode ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path)))
+    (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; Compute external sha256sum of path.
+(def- ext-sha256 ((path str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "sha256sum" "--" path) "")))
+    (req (fx= (at r 0) 0) (cat "sha256sum failed on " path))
+    (sub (at r 1) 0 64)))
+
+
+;; Count non-overlapping occurrences of needle in text.
+(def- count-occurrences ((text str) (needle str) (from i64) (acc i64)) -> i64
+  (let ((i (string-find text needle from)))
+    (if (fx< i 0) acc (count-occurrences text needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Run the compiled runner against the mocks with extra KEY=VALUE environment entries.
+(def- mock-run ((c TestCtx) (base str) (port i64) (envs StrList) (workload str) (blocks str)) -> ExecRes !exec
+  (run-cmd (testctx-tmp c) (testctx-tmp c)
+    (append (cons "env" envs)
+            (list (testctx-elf c) "--" "--model" (testctx-model-dir c)
+                  "--blocks" blocks "--rivals" "vllm" "--workload" workload "--w4-n" "4"
+                  "--port" (str port) "--bench-bin" (testctx-mock-bench c)
+                  "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                  "--nvidia-smi-bin" (testctx-mock-smi c)
+                  "--stop-grace-ms" "1000" "--stop-settle-ms" "0" "--w3-log-settle-ms" "0"
+                  "--out-json" (cat base "/out.json") "--out-report" (cat base "/out.md")
+                  "--log-dir" (cat base "/logs")))))
+
+;; ---- Mock Pure-Alien ACR HTTP/1.1 + SSE Engine Server & Helpers ----
+
+;; Source of tiny Pure-Alien ACR mock HTTP/1.1+SSE engine server compiled into temp dir.
+;; Supports GET /v1/models, POST /v1/completions (chunked SSE), GET /metrics, and
+;; GET /emit-sglang-w3. MOCK_HANG=1 starts an ordinary child in the engine process group.
+(def- mock-engine-src () -> str
+  (string-join
+    (list
+      "(import acr_net :as net)"
+      "(import result_io :as rio)"
+      "(import result :as res)"
+      "(import sh :as sh)"
+      "(def- find-port ((xs (list str))) -> i64"
+      "  (cond ((or (null xs) (null (cdr xs))) 18200)"
+      "        ((equal (car xs) \"--port\") (int (car (cdr xs))))"
+      "        (t (find-port (cdr xs)))))"
+      "(def- read-or ((p str) (fb str)) -> str (!fs-ro !try)"
+      "  (if (equal p \"\") fb (match (rio/try-result (lambda () -> str (read-file p))) ((res/Ok s) s) ((res/Err _e) fb))))"
+      "(def- handle-conn ((fd i64) (mfile str) (sgl-hits str) (bad-mod bool)) -> bool (!io !fs-ro !try)"
+      "  (let ((req (net/acr-tcp-read-opt fd 8192 2000)))"
+      "    (if (or (null req) (fx= (len req) 0))"
+      "      (progn (net/acr-tcp-close fd) t)"
+      "      (let ((resp (cond"
+      "                    ((fx>= (string-find req \"GET /v1/models \" 0) 0)"
+      "                     (let ((b (if bad-mod \"not-json\" \"{\\\"data\\\":[{\\\"id\\\":\\\"mock-qwen3-32b\\\"}]}\")))"
+      "                       (cat \"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nConnection: close\\r\\nContent-Length: \" (str (len b)) \"\\r\\n\\r\\n\" b)))"
+      "                    ((fx>= (string-find req \"GET /metrics \" 0) 0)"
+      "                     (let* ((cnt (read-or mfile \"0\"))"
+      "                            (b (cat \"# TYPE vllm:prefix_cache_hits_total counter\\nvllm:prefix_cache_hits_total{engine=\\\"0\\\"} \" cnt \"\\n\")))"
+      "                       (cat \"HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nConnection: close\\r\\nContent-Length: \" (str (len b)) \"\\r\\n\\r\\n\" b)))"
+      "                    ((fx>= (string-find req \"GET /emit-sglang-w3 \" 0) 0)"
+      "                     (progn (print (cat \"[2026] TP0 Prefill batch. #new-seq: 64, #cached-token: \" sgl-hits))"
+      "                            \"HTTP/1.1 200 OK\\r\\nConnection: close\\r\\nContent-Length: 2\\r\\n\\r\\nok\"))"
+      "                    ((fx>= (string-find req \"POST /v1/completions \" 0) 0)"
+      "                     (let ((c1 \"data: {\\\"choices\\\":[{\\\"text\\\":\\\"Hello\\\"}]}\\n\\n\")"
+      "                           (c2 \"data: [DONE]\\n\\n\"))"
+      "                       (cat \"HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\n\""
+      "                            \"26\\r\\n\" c1 \"\\r\\ne\\r\\n\" c2 \"\\r\\n0\\r\\n\\r\\n\")))"
+      "                    (t \"HTTP/1.1 404 Not Found\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n\"))))"
+      "        (net/acr-tcp-write-opt fd resp 2000)"
+      "        (net/acr-tcp-close fd)"
+      "        t))))"
+      "(def- accept-loop ((lfd i64) (mfile str) (sgl-hits str) (bad-mod bool)) -> i64 (!io !fs-ro !try)"
+      "  (let ((cfd (net/acr-tcp-accept-opt lfd 500)))"
+      "    (if (not (null cfd)) (handle-conn cfd mfile sgl-hits bad-mod))"
+      "    (accept-loop lfd mfile sgl-hits bad-mod)))"
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)"
+      "  (let* ((args (cdr (sys-argv)))"
+      "         (port (find-port args))"
+      "         (env (sh/getenv-many (list \"MOCK_METRICS_FILE\" \"MOCK_SGLANG_HITS\" \"MOCK_HANG\" \"MOCK_PID_FILE\" \"MOCK_BAD_MODELS\" \"MOCK_PRELOAD_FILE\" \"LD_PRELOAD\" \"MOCK_ENV_FILE\" \"ALIEN_ACR_WORKERS\" \"MOCK_PROTECT_DIR\" \"MOCK_STUBBORN_FILE\")))"
+      "         (mfile (map-get-or env \"MOCK_METRICS_FILE\" \"\"))"
+      "         (shits (map-get-or env \"MOCK_SGLANG_HITS\" \"220000\"))"
+      "         (hang (map-get-or env \"MOCK_HANG\" \"\"))"
+      "         (pfile (map-get-or env \"MOCK_PID_FILE\" \"\"))"
+      "         (bad-mod (equal (map-get-or env \"MOCK_BAD_MODELS\" \"\") \"1\"))"
+      "         (plfile (map-get-or env \"MOCK_PRELOAD_FILE\" \"\"))"
+      "         (ldpl (map-get-or env \"LD_PRELOAD\" \"\"))"
+      "         (envf (map-get-or env \"MOCK_ENV_FILE\" \"\"))"
+      "         (workers (map-get-or env \"ALIEN_ACR_WORKERS\" \"\"))"
+      "         (pdir (map-get-or env \"MOCK_PROTECT_DIR\" \"\"))"
+      "         (sfile (map-get-or env \"MOCK_STUBBORN_FILE\" \"\"))"
+      "         (st0 (read-or \"/proc/self/stat\" \"\"))"
+      "         (sp0 (bytes-find-byte st0 0 32))"
+      "         (mypid0 (if (fx> sp0 0) (sub st0 0 sp0) \"0\")))"
+      "    (if (and (not (equal plfile \"\")) (not (equal ldpl \"\"))) (write-file plfile ldpl))"
+      "    (if (not (equal envf \"\")) (append-file envf (cat \"engine workers=\" (if (equal workers \"\") \"unset\" workers) \" args=\" (string-join args \" \") \"\\n\")))"
+      "    (if (and (not (equal pfile \"\")) (not (equal hang \"1\"))) (write-file pfile (cat mypid0 \"\\n\")))"
+      "    (if (not (equal pdir \"\")) (sh/exec-cmd (list \"chmod\" \"555\" pdir) \"\"))"
+      "    (if (not (equal sfile \"\")) (proc-spawn (list \"/bin/sh\" \"-c\" \"trap '' TERM; echo $$ >> \\\"$1\\\"; while :; do sleep 1; done\" \"_\" sfile)))"
+      "    (print \"CustomAllreduce enabled on 2 GPUs\")"
+      "    (print \"NCCL INFO Using network Socket via P2P\")"
+      "    (print \"Allocated # GPU blocks: 16384\")"
+      "    (print \"Marlin AWQ quant kernels active\")"
+      "    (if (equal hang \"1\")"
+      "      (progn"
+      "        (let* ((h (proc-spawn (list \"/bin/sh\" \"-c\" \"echo $$; exec sleep 60\")))"
+      "               (cpid (or (proc-read-line h) \"0\")))"
+      "          (if (not (equal pfile \"\")) (write-file pfile (cat mypid0 \" \" cpid \"\n\")))"
+      "          (proc-wait h)"
+      "          0))"
+      "      (progn"
+      "        (let ((lp (net/acr-tcp-listen-opt port)))"
+      "          (if (null lp)"
+      "            1"
+      "            (accept-loop (car lp) mfile shits bad-mod)))))))")
+    "\n"))
+
+;; Build mock nvidia-smi POSIX script (returns 0 compute apps and 2 idle GPUs).
+(def- mock-smi-script () -> str
+  (string-join
+    (list
+      "#!/bin/sh"
+      "case \"$*\" in"
+      "  *query-compute-apps*) exit 0 ;;"
+      "  *query-gpu*)"
+      "    printf '0, Mock-PG509-210, 128, 97871, 0\\n'"
+      "    printf '1, Mock-PG509-210, 128, 97871, 0\\n'"
+      "    exit 0 ;;"
+      "  *) exit 1 ;;"
+      "esac")
+    "\n"))
+
+;; Build mock bench_scale POSIX script: inspects --workload, --max-tokens, --server-pid, --out-json,
+;; determines engine from /proc/<server-pid>/cmdline, triggers vLLM /metrics bump or SGLang W3 log line,
+;; and emits realistic Gate B JSON (controlled by MOCK_BENCH_MODE=pass|bad_exact|bad_w3|missing_fields|local_mt_64|nan_metric).
+(def- mock-bench-script () -> str
+  (string-join
+    (list
+      "#!/bin/sh"
+      "set -eu"
+      "all_args=$*"
+      "wl=''; mt='128'; out=''; spid='0'; port='18200'; warm='0'"
+      "while [ \"$#\" -gt 0 ]; do"
+      "  case \"$1\" in"
+      "    --workload) wl=$2; shift 2 ;;"
+      "    --max-tokens) mt=$2; shift 2 ;;"
+      "    --out-json) out=$2; shift 2 ;;"
+      "    --server-pid) spid=$2; shift 2 ;;"
+      "    --port) port=$2; shift 2 ;;"
+      "    --warmup) warm=$2; shift 2 ;;"
+      "    *) shift ;;"
+      "  esac"
+      "done"
+      "eng='alien'"
+      "if [ -r \"/proc/$spid/cmdline\" ]; then"
+      "  cmd=$(tr '\\0' ' ' < \"/proc/$spid/cmdline\" 2>/dev/null || :)"
+      "  case \"$cmd\" in"
+      "    *\" serve \"*) eng='vllm' ;;"
+      "    *\"sglang.launch_server\"*) eng='sglang' ;;"
+      "  esac"
+      "fi"
+      "mode=${MOCK_BENCH_MODE:-pass}"
+      "echo \"mock driver progress $wl warmup=$warm\""
+      "if [ -n \"${MOCK_ENV_FILE:-}\" ]; then printf 'driver %s warmup=%s workers=%s args=%s\\n' \"$wl\" \"$warm\" \"${ALIEN_ACR_WORKERS:-unset}\" \"$all_args\" >> \"$MOCK_ENV_FILE\"; fi"
+      "if [ \"$mode\" = 'hang_driver' ] && [ \"$wl\" != 'warmup_only' ]; then echo $$ > \"$MOCK_DRIVER_PID_FILE\"; exec sleep 60; fi"
+      "if [ -n \"${MOCK_COUNT_FILE:-}\" ]; then echo x >> \"$MOCK_COUNT_FILE\"; fi"
+      "if [ \"$mode\" = 'stale' ] && [ \"$wl\" != 'warmup_only' ]; then [ -n \"${MOCK_PROTECT_DIR:-}\" ] && chmod 755 \"$MOCK_PROTECT_DIR\"; exit 0; fi"
+      "if [ \"$mode\" = 'kill_and_hang' ]; then kill -9 \"$spid\"; exec sleep 60; fi"
+      "if [ \"$mode\" = 'missing_workload' ] && [ \"$wl\" != 'warmup_only' ]; then printf '{\"max_tokens\":%s,\"workloads\":{}}\\n' \"$mt\" > \"$out\"; exit 0; fi"
+      "case \"$eng\" in"
+      "  alien)  toks='5000.0'; ttft='100.0'; tpot='10.0'; rss='900.0' ;;"
+      "  vllm)   toks='4000.0'; ttft='150.0'; tpot='15.0'; rss='1200.0' ;;"
+      "  sglang) toks='4200.0'; ttft='140.0'; tpot='14.0'; rss='1150.0' ;;"
+      "esac"
+      "if [ \"$wl\" = 'warmup_only' ]; then"
+      "  printf '{\"driver\":\"mock_bench\",\"max_tokens\":%s,\"workloads\":{}}\\n' \"$mt\" > \"$out\""
+      "  exit 0"
+      "fi"
+      "reqs=6; tpt=3072; cached=0; extra=''"
+      "case \"$wl\" in"
+      "  W1) reqs=6; tpt=${MOCK_W1_TPT:-3072} ;;"
+      "  W3)"
+      "    reqs=128; tpt=${MOCK_W3_TPT:-279936}"
+      "    if [ \"$eng\" = 'alien' ]; then"
+      "      if [ \"$mode\" = 'bad_w3' ]; then cached=100; else cached=220000; fi"
+      "    elif [ \"$eng\" = 'vllm' ]; then"
+      "      cached=0"
+      "      if [ -n \"${MOCK_METRICS_FILE:-}\" ]; then"
+      "        cur=$(cat \"$MOCK_METRICS_FILE\" 2>/dev/null || echo 0)"
+      "        if [ \"$mode\" = 'bad_w3' ]; then inc=100; else inc=220000; fi"
+      "        printf '%s' \"$((cur + inc))\" > \"$MOCK_METRICS_FILE\""
+      "      fi"
+      "    else"
+      "      cached=0"
+      "      if [ -n \"${MOCK_HTTP_TRIGGER:-}\" ]; then"
+      "        \"$MOCK_HTTP_TRIGGER\" \"$port\" /emit-sglang-w3 >/dev/null 2>&1 || :"
+      "      fi"
+      "    fi"
+      "    extra=',\"prime_ok\":true,\"prime_completion_tokens\":8'"
+      "    ;;"
+      "  W4)"
+      "    reqs=8; tpt=${MOCK_W4_TPT:-4096}"
+      "    extra=',\"qps\":12.0,\"chunk_tpot_p50_ms\":10.0,\"chunk_tpot_p99_ms\":13.0'"
+      "    ;;"
+      "esac"
+      "if [ \"$mode\" = 'short_reqs' ] && [ \"$eng\" = 'vllm' ] && [ \"$wl\" = 'W1' ]; then reqs=1; tpt=512; fi"
+      "emr=$reqs; tot_out=$((reqs * mt))"
+      "if [ \"$mode\" = 'bad_exact' ] && [ \"$eng\" = 'vllm' ] && [ \"$wl\" = 'W1' ]; then"
+      "  emr=$((reqs - 1))"
+      "fi"
+      "if [ \"$mode\" = 'missing_fields' ] && [ \"$eng\" = 'vllm' ] && [ \"$wl\" = 'W1' ]; then"
+      "  printf '{\"driver\":\"mock_bench\",\"host\":\"127.0.0.1\",\"port\":%s,\"model_id\":\"mock-qwen3-32b\",\"max_tokens\":%s,\"final_rss_mb\":%s,\"final_pss_mb\":%s,\"final_vmhwm_mb\":%s,\"workloads\":{\"%s\":{\"wall_s\":2.0,\"out_tok_s\":%s,\"ttft_p50_ms\":%s,\"ttft_p99_ms\":%s,\"tpot_p50_ms\":%s,\"tpot_p99_ms\":%s,\"peak_rss_mb\":%s,\"peak_pss_mb\":%s,\"peak_vmhwm_mb\":%s,\"total_reqs\":%s,\"total_output_tokens\":%s,\"total_prompt_tokens\":%s,\"avg_prompt_tokens\":512.0,\"total_cached_tokens\":%s%s}}}\\n' \\"
+      "    \"$port\" \"$mt\" \"$rss\" \"$rss\" \"$rss\" \"$wl\" \"$toks\" \"$ttft\" \"$ttft\" \"$tpot\" \"$tpot\" \"$rss\" \"$rss\" \"$rss\" \"$reqs\" \"$tot_out\" \"$tpt\" \"$cached\" \"$extra\" > \"$out\""
+      "  exit 0"
+      "fi"
+      "if [ \"$mode\" = 'local_mt_64' ] && [ \"$eng\" = 'vllm' ] && [ \"$wl\" = 'W1' ]; then"
+      "  tot_out=$((reqs * 64))"
+      "  extra=',\"max_tokens\":64'"
+      "fi"
+      "if [ \"$mode\" = 'nan_metric' ] && [ \"$eng\" = 'vllm' ] && [ \"$wl\" = 'W1' ]; then"
+      "  toks='NaN'"
+      "fi"
+      "printf '{\"driver\":\"mock_bench\",\"host\":\"127.0.0.1\",\"port\":%s,\"model_id\":\"mock-qwen3-32b\",\"max_tokens\":%s,\"final_rss_mb\":%s,\"final_pss_mb\":%s,\"final_vmhwm_mb\":%s,\"workloads\":{\"%s\":{\"wall_s\":2.0,\"out_tok_s\":%s,\"ttft_p50_ms\":%s,\"ttft_p99_ms\":%s,\"tpot_p50_ms\":%s,\"tpot_p99_ms\":%s,\"peak_rss_mb\":%s,\"peak_pss_mb\":%s,\"peak_vmhwm_mb\":%s,\"total_reqs\":%s,\"error_rate\":0.0,\"error_reqs\":0,\"exact_max_tok_reqs\":%s,\"total_output_tokens\":%s,\"total_prompt_tokens\":%s,\"avg_prompt_tokens\":512.0,\"total_cached_tokens\":%s%s}}}\\n' \\"
+      "  \"$port\" \"$mt\" \"$rss\" \"$rss\" \"$rss\" \"$wl\" \"$toks\" \"$ttft\" \"$ttft\" \"$tpot\" \"$tpot\" \"$rss\" \"$rss\" \"$rss\" \"$reqs\" \"$emr\" \"$tot_out\" \"$tpt\" \"$cached\" \"$extra\" > \"$out\""
+      "if [ \"$mode\" = 'extra_workload' ]; then sed -i 's/}}}$/},\"ZZ\":{}}}/' \"$out\"; fi"
+      "if [ \"$mode\" = 'wrong_endpoint' ]; then sed -i \"s/mock-qwen3-32b/someone-else/\" \"$out\"; fi"
+      "if [ \"$mode\" = 'big_output' ]; then head -c 150000 /dev/zero | tr '\\0' x; echo; fi"
+      "case \"$mode\" in helper|helper_fail) sleep 60 & echo $! >> \"$MOCK_HELPER_FILE\" ;; esac"
+      "if [ \"$mode\" = 'helper_fail' ]; then exit 7; fi"
+      "if [ \"$mode\" = 'kill_engine' ]; then kill -9 \"$spid\"; sleep 0.2; fi")
+    "\n"))
+
+;; Tiny Pure-Alien ACR helper: it triggers SGLang W3 log emission and probes free ports.
+(def- mock-trigger-src () -> str
+  (string-join
+    (list
+      "(import acr_net :as net)"
+      "(import result :as res)"
+      "(import result_io :as rio)"
+      "(def- find-free ((p i64) (tries i64)) -> i64 !io"
+      "  (if (fx<= tries 0) p"
+      "    (let ((lp (net/acr-tcp-listen-opt p)))"
+      "      (if (not (null lp))"
+      "        (progn (net/acr-tcp-close (car lp)) p)"
+      "        (find-free (fx+ p 1) (fx- tries 1))))))"
+      "(def- listen-loop ((lfd i64)) -> i64 !io"
+      "  (let ((cfd (net/acr-tcp-accept-opt lfd 500)))"
+      "    (if (not (null cfd)) (net/acr-tcp-close cfd)) (listen-loop lfd)))"
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)"
+      "  (let ((a (cdr (sys-argv))))"
+      "    (cond"
+      "      ((and (not (null a)) (equal (car a) \"--listen\"))"
+      "       (let ((lp (net/acr-tcp-listen-opt (int (nth 1 a)))))"
+      "         (if (null lp) 1 (progn (write-file (nth 2 a) \"ready\")"
+      "           (listen-loop (car lp))))))"
+      "      ((and (not (null a)) (equal (car a) \"--free-port\"))"
+      "       (progn (print (str (find-free (int (nth 1 a)) 200))) 0))"
+      "      (t"
+      "       (let* ((port (int (nth 0 a)))"
+      "              (path (nth 1 a))"
+      "              (fd (net/acr-tcp-connect-opt \"127.0.0.1\" port 2000)))"
+      "         (if (null fd) 1"
+      "           (progn"
+      "             (net/acr-tcp-write-opt fd (cat \"GET \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\") 2000)"
+      "             (net/acr-tcp-read-opt fd 1024 2000)"
+      "             (net/acr-tcp-close fd)"
+      "             0)))))))")
+    "\n"))
+
+;; Build minimal 256-byte + merges HuggingFace tokenizer.json matching run_abba_core_checks.
+(def- gpt2-char ((b i64) (i i64) (extra i64)) -> str
+  (let ((kept (or (and (fx>= i 33) (fx<= i 126))
+                  (and (fx>= i 161) (fx<= i 172))
+                  (and (fx>= i 174) (fx<= i 255)))))
+    (cond
+      ((fx= i b)
+       (let ((cp (if kept i extra)))
+         (if (fx< cp 128) (bytes-byte cp)
+           (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))))
+      (kept (gpt2-char b (fx+ i 1) extra))
+      (t (gpt2-char b (fx+ i 1) (fx+ extra 1))))))
+
+;; Build JSON vocab entries for all 256 GPT-2 byte-to-unicode single-byte tokens.
+(def- build-byte-vocab ((b i64) (acc (list (pair str core/JVal)))) -> (list (pair str core/JVal))
+  (if (fx>= b 256)
+    (reverse acc)
+    (build-byte-vocab (fx+ b 1) (cons (cons (gpt2-char b 0 256) (core/JInt b)) acc))))
+
+;; Build compact synthetic byte-level BPE tokenizer.json for hermetic E2E mock model fixtures.
+(def- tiny-tokenizer-json () -> str
+  (let* ((gsp (gpt2-char 32 0 256))
+         (v (append (build-byte-vocab 0 nil)
+                    (list (cons (cat gsp "a") (core/JInt 256))
+                          (cons "in" (core/JInt 257))
+                          (cons "er" (core/JInt 258)))))
+         (m (core/JArr (list (core/JStr (cat gsp " a")) (core/JStr "i n") (core/JStr "e r"))))
+         (pat (cat "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}"
+                     "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"))
+         (pre (core/JObj
+                (list (cons "type" (core/JStr "Sequence"))
+                      (cons "pretokenizers"
+                            (core/JArr
+                              (list (core/JObj (list (cons "type" (core/JStr "Split"))
+                                                     (cons "pattern" (core/JObj (list (cons "Regex" (core/JStr pat)))))
+                                                     (cons "behavior" (core/JStr "Isolated"))
+                                                     (cons "invert" (core/JBool nil))))
+                                    (core/JObj (list (cons "type" (core/JStr "ByteLevel"))
+                                                     (cons "add_prefix_space" (core/JBool nil))
+                                                     (cons "trim_offsets" (core/JBool nil))
+                                                     (cons "use_regex" (core/JBool nil))))))))))
+         (doc (core/JObj (list (cons "decoder" (core/JObj (list (cons "type" (core/JStr "ByteLevel")))))
+                               (cons "pre_tokenizer" pre)
+                               (cons "added_tokens" (core/JArr nil))
+                               (cons "model" (core/JObj (list (cons "type" (core/JStr "BPE"))
+                                                              (cons "vocab" (core/JObj v))
+                                                              (cons "merges" m))))))))
+    (core/jencode-compact doc)))
+
+;; ---- 1. E2E Mock ABBA Run ----
+
+;; Probe a verified-free loopback port starting at start-p via mock_trigger.
+(def- pick-free-port ((trigger-bin str) (start-p i64)) -> i64 !exec
+  (let ((pr (sh/exec-cmd (list trigger-bin "--free-port" (str start-p)) "")))
+    (match (core/parse-u64-bounded (core/trim-ascii (at pr 1)) 1024 65000)
+      ((res/Ok v) v)
+      ((res/Err _e) start-p))))
+
+;; Run the mock ABBA checks: pass, symlinks, gates, bad models, nvidia-smi, and driver build.
+(def- check-e2e-abba ((c TestCtx) (trigger-bin str) (runner-argv StrList)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((base (cat (testctx-tmp c) "/e2e"))
+         (out-json (cat base "/abba_out.json"))
+         (out-rep (cat base "/abba_report.md"))
+         (log-dir (cat base "/logs"))
+         (mfile (cat base "/vllm_metrics.txt"))
+         (envf (cat base "/child_env.txt"))
+         (port (pick-free-port trigger-bin (testctx-base-port c))))
+    (tool! (list "mkdir" "-p" base))
+    (write-file mfile "0")
+    ;; 1a. Full 2-block 2-rival pass under restrictive umask 077 -> exact mode 0644 on ALL outputs.
+    (let* ((tok (match (proto/hftok-parse-json (tiny-tokenizer-json))
+                  ((res/Ok t1) t1)
+                  ((res/Err e) (error e))))
+           (cb (proto/build-prompt-corpus tok 8))
+           (refs (proto/corpusbuild-refs cb))
+           (w1-tpt (str (proto/promptref-sum-tokens (get refs "W1"))))
+           (w3-tpt (str (proto/promptref-sum-tokens (get refs "W3"))))
+           (w4-tpt (str (proto/promptref-sum-tokens (get refs "W4"))))
+           (r-pass (run-sh (testctx-tmp c) (testctx-tmp c)
+                     (cat "umask 077; unset ALIEN_ACR_WORKERS; MOCK_ENV_FILE=\"${15}\" "
+                          "MOCK_METRICS_FILE=\"$1\" MOCK_HTTP_TRIGGER=\"$2\" MOCK_BENCH_MODE=pass "
+                          "MOCK_SGLANG_HITS=220000 MOCK_W1_TPT=\"$3\" MOCK_W3_TPT=\"$4\" MOCK_W4_TPT=\"$5\" "
+                          "exec \"$6\" -- --model \"$7\" --blocks +2 --rivals vllm,sglang --workload W1,W3,W4 "
+                          "--poisson-qps 12.123456 --w4-n 8 --port \"$8\" --bench-bin \"$9\" --alien-bin \"${10}\" "
+                          "--vllm-bin \"${10}\" --sglang-python \"${10}\" --nvidia-smi-bin \"${11}\" "
+                          "--stop-grace-ms 2000 --stop-settle-ms 0 --w3-log-settle-ms 50 "
+                          "--out-json \"${12}\" --out-report \"${13}\" --log-dir \"${14}\"")
+                     (list mfile trigger-bin w1-tpt w3-tpt w4-tpt (testctx-elf c) (testctx-model-dir c) (str port)
+                           (testctx-mock-bench c) (testctx-mock-engine c) (testctx-mock-smi c)
+                           out-json out-rep log-dir envf))))
+      (req (fx= (at r-pass 0) 0) (cat "E2E pass rc=" (str (at r-pass 0)) " err=" (at r-pass 2) " out=" (at r-pass 1)))
+      (req (equal (at r-pass 2) "") (cat "E2E pass stderr empty, got: " (at r-pass 2)))
+      (req (fx= (count-occurrences (at r-pass 1) "mock driver progress " 0 0) 36)
+           "driver progress stays visible for all 36 workloads")
+      (let ((env-txt (read-file envf)))
+        (req (fx= (count-occurrences env-txt "engine workers=unset" 0 0) 12)
+             (cat "engines inherit no ALIEN_ACR_WORKERS cap: " env-txt))
+        (req (fx= (count-occurrences env-txt "workers=1" 0 0) 0) "no child gets ALIEN_ACR_WORKERS=1")
+        (req (fx= (count-occurrences env-txt "driver W1 warmup=4 workers=unset" 0 0) 12)
+             "first workload always warms up with 4 requests")
+        (req (fx= (count-occurrences env-txt "driver W3 warmup=0" 0 0) 12) "W3 does not repeat warmup")
+        (req (fx= (count-occurrences env-txt "driver W4 warmup=0" 0 0) 12) "W4 does not repeat warmup")
+        (req (fx= (count-occurrences env-txt "--poisson-seed 42 --warmup" 0 0) 36) "driver argv keeps the seed")
+        (req (fx= (count-occurrences env-txt "--server-pid " 0 0) 36) "driver argv keeps the server pid")
+        (req (fx>= (string-find env-txt "serve " 0) 0) "engine argv is recorded"))
+      ;; Exact 0644 (420) even under umask 077!
+      (req (fx= (file-mode out-json) 420) (cat "E2E umask 077 out-json mode 0644, got " (str (file-mode out-json))))
+      (req (fx= (file-mode out-rep) 420) (cat "E2E umask 077 out-report mode 0644, got " (str (file-mode out-rep))))
+      (req (fx= (file-mode (cat log-dir "/prompts_corpus.json")) 420) "E2E umask 077 prompts_corpus mode 0644")
+      (req (no-temp-files? base) "E2E no leftover temporaries in base")
+      (req (no-temp-files? log-dir) "E2E no leftover temporaries in log-dir")
+      (match (core/jparse (read-file out-json))
+        ((res/Err e) (req nil (cat "E2E out-json parse: " e)))
+        ((res/Ok jrep)
+         (req (= (core/jint-or jrep "blocks" 0) 2) "E2E blocks==2")
+         (let ((poll (or (core/jobj-get jrep "model_readiness_retry_ms") (core/JObj nil))))
+           (req (and (= (core/jint-or poll "first_second" 0) 2) (= (core/jint-or poll "after" 0) 50))
+                "E2E report records startup poll cadence"))
+         (req (= (core/jint-or jrep "disqualified_trials" -1) 0) "E2E disqualified_trials==0")
+         (req (core/jbool-or jrep "prompt_parity_ok" nil) "E2E prompt_parity_ok==true")
+         ;; Subset report preserves ALL 7 corpus reference fields.
+         (let ((exp-avgs (or (core/jobj-get jrep "expected_prompt_avg_tokens") (core/JObj nil)))
+               (ref-tots (or (core/jobj-get jrep "ref_prompt_totals") (core/JObj nil))))
+           (req (fx= (len (core/jobj-keys exp-avgs)) 7) "E2E expected_prompt_avg_tokens has all 7 workloads")
+           (req (fx= (len (core/jobj-keys ref-tots)) 7) "E2E ref_prompt_totals has all 7 workloads"))
+         (req (equal (core/jstr-or jrep "prompts_sha256" "") (ext-sha256 (cat log-dir "/prompts_corpus.json")))
+              "E2E prompts_sha256 matches sha256sum")
+         (req (equal (core/jstr-or jrep "alien_binary_sha256" "") (ext-sha256 (testctx-mock-engine c)))
+              "E2E alien_binary_sha256 matches sha256sum")
+         (let* ((sum (or (core/jobj-get jrep "summary") (core/JObj nil)))
+                (w1 (or (core/jobj-get sum "W1.out_tok_s") (core/JObj nil)))
+                (w3 (or (core/jobj-get sum "W3.out_tok_s") (core/JObj nil)))
+                (w4 (or (core/jobj-get sum "W4.out_tok_s") (core/JObj nil))))
+           (req (equal (core/jstr-or w1 "verdict" "") "WIN_NO1") "E2E W1.out_tok_s WIN_NO1")
+           (req (equal (core/jstr-or w3 "verdict" "") "WIN_NO1") "E2E W3.out_tok_s WIN_NO1")
+           (req (equal (core/jstr-or w4 "verdict" "") "WIN_NO1") "E2E W4.out_tok_s WIN_NO1"))))
+      (let ((rep-txt (read-file out-rep)))
+        (req (fx>= (string-find rep-txt "# AlienServe-Scale Gate B Paired ABBA Benchmark Report" 0) 0) "E2E bullet title")
+        (req (fx>= (string-find rep-txt "- W4 Poisson rate: 12.123456 QPS (seed=42, N=8)" 0) 0) "E2E bullet exact QPS + dynamic N=8")
+        (req (fx>= (string-find rep-txt "- W1.out_tok_s [WIN_NO1]:" 0) 0) "E2E bullet WIN_NO1")
+        (req (fx>= (string-find rep-txt "comparable with older reports" 0) 0) "E2E bullet startup cadence warning")
+        (req (fx< (string-find rep-txt "|---" 0) 0) "E2E bullet zero tables")
+        (req (fx< (string-find rep-txt (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 148)) 0) 0) "E2E bullet zero em dash")))
+    ;; A stock alien-run build explains the --acr requirement instead of compiling itself.
+    (let ((r-stock (run-cmd (testctx-tmp c) (testctx-repo c)
+                     (append runner-argv
+                             (list "--model" (testctx-model-dir c) "--blocks" "1" "--rivals" "vllm"
+                                   "--workload" "W1" "--out-json" (cat base "/stock.json"))))))
+      (req (fx= (at r-stock 0) 1) (cat "stock build rc=" (str (at r-stock 0))))
+      (req (fx>= (string-find (at r-stock 2) "--acr" 0) 0) (cat "stock build names --acr: " (at r-stock 2))))
+    ;; 1c. Symlinked --model (with trailing slash) + RELATIVE symlinked --vllm-bin canonical absolute LD_PRELOAD.
+    (let* ((sym-mod (cat base "/model_link"))
+           (fake-venv (cat base "/fake_venv"))
+           (cublas-dir (cat fake-venv "/lib/python3.12/site-packages/nvidia/cu13/lib"))
+           (cublas-so (cat cublas-dir "/libcublas.so.13"))
+           (vllm-real (cat fake-venv "/bin/vllm"))
+           (vllm-link (cat base "/vllm_sym"))
+           (pl-file (cat base "/preload_seen.txt"))
+           (sym-json (cat base "/sym_out.json"))
+           (sym-rep (cat base "/sym_rep.md"))
+           (sym-logs (cat base "/sym_logs"))
+           (p-sym (pick-free-port trigger-bin (fx+ port 2))))
+      (tool! (list "mkdir" "-p" (cat fake-venv "/bin") cublas-dir))
+      (tool! (list "ln" "-s" (testctx-model-dir c) sym-mod))
+      (tool! (list "cp" "--" (testctx-mock-engine c) vllm-real))
+      (tool! (list "chmod" "755" vllm-real))
+      (write-file cublas-so "mock-cublas")
+      ;; Relative symlink target + relative --vllm-bin ./vllm_sym MUST still yield an ABSOLUTE LD_PRELOAD!
+      (tool! (list "ln" "-s" "fake_venv/bin/vllm" vllm-link))
+      (let ((r-sym (run-sh (testctx-tmp c) base
+                     (cat "MOCK_PRELOAD_FILE=\"$1\" MOCK_METRICS_FILE=\"$2\" MOCK_BENCH_MODE=pass "
+                          "exec \"$3\" -- --model \"$4/\" --blocks 1 --rivals vllm --workload W1 --w4-n 4 "
+                          "--port \"$5\" --bench-bin \"$6\" --alien-bin \"$7\" --vllm-bin ./vllm_sym "
+                          "--nvidia-smi-bin \"$8\" --stop-grace-ms 1000 --stop-settle-ms 0 "
+                          "--out-json \"$9\" --out-report \"${10}\" --log-dir \"${11}\"")
+                     (list pl-file mfile (testctx-elf c) sym-mod (str p-sym)
+                           (testctx-mock-bench c) (testctx-mock-engine c) (testctx-mock-smi c)
+                           sym-json sym-rep sym-logs))))
+        (req (fx= (at r-sym 0) 0) (cat "relative symlink model+vllm E2E rc=" (str (at r-sym 0)) " err=" (at r-sym 2)))
+        (req (sh/file-p pl-file) "relative symlinked vllm received LD_PRELOAD")
+        (let ((pl-val (core/trim-ascii (read-file pl-file))))
+          (req (string-eq-at pl-val 0 "/") (cat "LD_PRELOAD must be absolute path, got: " pl-val))
+          (req (fx>= (string-find pl-val "libcublas.so.13" 0) 0)
+               (cat "symlinked vllm LD_PRELOAD contains libcublas.so.13, got: " pl-val)))))
+    ;; 1c2. Reordered WordPiece tokenizer ("vocab" before "type") fails closed E2E.
+    (let* ((wp-dir (cat base "/wp_model"))
+           (wp-json (core/jencode-compact
+                      (core/JObj (list (cons "added_tokens" (core/JArr nil))
+                                       (cons "model" (core/JObj (list (cons "vocab" (core/JObj (build-byte-vocab 0 nil)))
+                                                                      (cons "merges" (core/JArr nil))
+                                                                      (cons "type" (core/JStr "WordPiece"))))))))))
+      (tool! (list "mkdir" "-p" wp-dir))
+      (write-file (cat wp-dir "/tokenizer.json") wp-json)
+      (let ((r-wp (expect-rc (testctx-tmp c) base
+                    (list (testctx-elf c) "--" "--model" wp-dir "--blocks" "1" "--rivals" "vllm"
+                          "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                          "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                          "--nvidia-smi-bin" (testctx-mock-smi c)
+                          "--out-json" (cat base "/wp.json") "--out-report" (cat base "/wp.md")
+                          "--log-dir" (cat base "/wp_logs"))
+                    1 "reordered WordPiece model fails closed E2E")))
+        (req (fx>= (string-find (at r-wp 2) "unsupported model.type" 0) 0)
+             (cat "reordered WordPiece stderr: " (at r-wp 2)))))
+    ;; 1d. Equal-work gate FAIL runs: bad_exact, missing_fields, local_mt_64, nan_metric.
+    (let ((check-disq-mode
+            (lambda ((mode str) (p-off i64)) -> bool
+              (let* ((fj (cat base "/fail_" mode ".json"))
+                     (fr (cat base "/fail_" mode ".md"))
+                     (fl (cat base "/fail_" mode "_logs"))
+                     (p-f (pick-free-port trigger-bin (fx+ port p-off)))
+                     (r-f (run-sh (testctx-tmp c) (testctx-tmp c)
+                            (cat "MOCK_METRICS_FILE=\"$1\" MOCK_HTTP_TRIGGER=\"$2\" MOCK_BENCH_MODE=\"$3\" "
+                                 "MOCK_SGLANG_HITS=220000 "
+                                 "exec \"$4\" -- --model \"$5\" --blocks \"$6\" --rivals vllm --workload W1 "
+                                 "--w4-n 4 --port \"$7\" --bench-bin \"$8\" --alien-bin \"$9\" "
+                                 "--vllm-bin \"$9\" --nvidia-smi-bin \"${10}\" "
+                                 "--stop-grace-ms 1000 --stop-settle-ms 0 "
+                                 "--out-json \"${11}\" --out-report \"${12}\" --log-dir \"${13}\"")
+                            (list mfile trigger-bin mode (testctx-elf c) (testctx-model-dir c)
+                                  (if (equal mode "bad_exact") "2" "1") (str p-f)
+                                  (testctx-mock-bench c) (testctx-mock-engine c) (testctx-mock-smi c)
+                                  fj fr fl))))
+                (req (fx= (at r-f 0) 2) (cat "E2E disq " mode " expected rc=2, got " (str (at r-f 0)) " err=" (at r-f 2)))
+                (match (core/jparse (read-file fj))
+                  ((res/Err e) (req nil (cat "E2E disq " mode " out-json RFC 8259 parse err: " e)))
+                  ((res/Ok jrep)
+                   (req (> (core/jint-or jrep "disqualified_trials" 0) 0) (cat "E2E disq " mode " disqualified_trials > 0"))
+                   (let* ((sum (or (core/jobj-get jrep "summary") (core/JObj nil)))
+                          (w1 (or (core/jobj-get sum "W1.out_tok_s") (core/JObj nil))))
+                     (req (equal (core/jstr-or w1 "verdict" "") "DISQUALIFIED") (cat "E2E disq " mode " forces DISQUALIFIED")))))
+                t))))
+      (check-disq-mode "bad_exact" 3)
+      (check-disq-mode "missing_fields" 4)
+      (check-disq-mode "local_mt_64" 5)
+      (check-disq-mode "nan_metric" 6))
+    ;; 1e. Malformed /v1/models HTTP 200 "not-json" MUST retry until timeout and exit 1.
+    (let* ((bm-json (cat base "/bad_mod.json"))
+           (bm-rep (cat base "/bad_mod.md"))
+           (bm-logs (cat base "/bad_mod_logs"))
+           (p-bm (pick-free-port trigger-bin (fx+ port 7)))
+           (r-bm (run-sh (testctx-tmp c) (testctx-tmp c)
+                   (cat "MOCK_BAD_MODELS=1 MOCK_METRICS_FILE=\"$1\" "
+                        "exec \"$2\" -- --model \"$3\" --blocks 1 --rivals vllm --workload W1 --w4-n 4 "
+                        "--port \"$4\" --bench-bin \"$5\" --alien-bin \"$6\" --vllm-bin \"$6\" "
+                        "--nvidia-smi-bin \"$7\" --ready-timeout-s 1 --stop-grace-ms 500 --stop-settle-ms 0 "
+                        "--out-json \"$8\" --out-report \"$9\" --log-dir \"${10}\"")
+                   (list mfile (testctx-elf c) (testctx-model-dir c) (str p-bm)
+                         (testctx-mock-bench c) (testctx-mock-engine c) (testctx-mock-smi c)
+                         bm-json bm-rep bm-logs))))
+      (req (fx= (at r-bm 0) 1) (cat "malformed /v1/models expected rc=1, got " (str (at r-bm 0)) " err=" (at r-bm 2)))
+      (req (not (sh/file-p bm-json)) "malformed /v1/models did not write scorecard"))
+    ;; 1f. Unparseable [N/A] nvidia-smi, busy GPU 0 & busy GPU 1, and hanging nvidia-smi on BOTH query 1 & query 2.
+    (let* ((smi-na (cat base "/smi_na.sh"))
+           (smi-busy (cat base "/smi_busy.sh"))
+           (smi-busy1 (cat base "/smi_busy1.sh"))
+           (smi-hang (cat base "/smi_hang.sh"))
+           (smi-hang2 (cat base "/smi_hang2.sh"))
+           (smi-pid (cat base "/smi_hang.pid"))
+           (smi-pid2 (cat base "/smi_hang2.pid")))
+      (write-file smi-na
+        "#!/bin/sh\ncase \"$*\" in\n  *query-compute-apps*) exit 0 ;;\n  *query-gpu*) printf '0, PG509-210, 79000, 97871, [N/A]\\n'; exit 0 ;;\nesac\n")
+      (write-file smi-busy
+        "#!/bin/sh\ncase \"$*\" in\n  *query-compute-apps*) exit 0 ;;\n  *query-gpu*) printf '0, PG509-210, 2048, 97871, 0\\n1, PG509-210, 128, 97871, 0\\n'; exit 0 ;;\nesac\n")
+      (write-file smi-busy1
+        "#!/bin/sh\ncase \"$*\" in\n  *query-compute-apps*) exit 0 ;;\n  *query-gpu*) printf '0, PG509-210, 128, 97871, 0\\n1, PG509-210, 2048, 97871, 0\\n'; exit 0 ;;\nesac\n")
+      (write-file smi-hang
+        (cat "#!/bin/sh\necho $$ > \"" smi-pid "\"\nexec sleep 60\n"))
+      (write-file smi-hang2
+        (cat "#!/bin/sh\ncase \"$*\" in\n  *query-compute-apps*) exit 0 ;;\n  *query-gpu*) echo $$ > \"" smi-pid2 "\"; exec sleep 60 ;;\nesac\n"))
+      (tool! (list "chmod" "755" smi-na smi-busy smi-busy1 smi-hang smi-hang2))
+      (let* ((r-na (expect-rc (testctx-tmp c) base
+                    (list (testctx-elf c) "--" "--model" (testctx-model-dir c) "--blocks" "1" "--rivals" "vllm"
+                          "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                          "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                          "--nvidia-smi-bin" smi-na "--idle-timeout-s" "2"
+                          "--out-json" (cat base "/na.json") "--out-report" (cat base "/na.md") "--log-dir" (cat base "/na_logs"))
+                    1 "unparseable [N/A] nvidia-smi fails closed"))
+            (r-busy (expect-rc (testctx-tmp c) base
+                      (list (testctx-elf c) "--" "--model" (testctx-model-dir c) "--blocks" "1" "--rivals" "vllm"
+                            "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                            "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                            "--nvidia-smi-bin" smi-busy "--idle-timeout-s" "1"
+                            "--out-json" (cat base "/busy.json") "--out-report" (cat base "/busy.md") "--log-dir" (cat base "/busy_logs"))
+                      1 "busy GPU 0 fails closed"))
+            (_r-busy1 (expect-rc (testctx-tmp c) base
+                        (list (testctx-elf c) "--" "--model" (testctx-model-dir c) "--blocks" "1" "--rivals" "vllm"
+                              "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                              "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                              "--nvidia-smi-bin" smi-busy1 "--idle-timeout-s" "1"
+                              "--out-json" (cat base "/busy1.json") "--out-report" (cat base "/busy1.md") "--log-dir" (cat base "/busy1_logs"))
+                        1 "busy GPU 1 fails closed (kills gpus-idle-k? 2->1 mutant)"))
+            (t0 (sys-time-ns))
+            (r-hang (expect-rc (testctx-tmp c) base
+                      (list (testctx-elf c) "--" "--model" (testctx-model-dir c) "--blocks" "1" "--rivals" "vllm"
+                            "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                            "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                            "--nvidia-smi-bin" smi-hang "--idle-timeout-s" "15"
+                            "--out-json" (cat base "/hang.json") "--out-report" (cat base "/hang.md") "--log-dir" (cat base "/hang_logs"))
+                      1 "hanging nvidia-smi query 1 times out after 10s"))
+            (elapsed-s (fx/ (fx- (sys-time-ns) t0) 1000000000))
+            (t1 (sys-time-ns))
+            (r-hang2 (expect-rc (testctx-tmp c) base
+                       (list (testctx-elf c) "--" "--model" (testctx-model-dir c) "--blocks" "1" "--rivals" "vllm"
+                             "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                             "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                             "--nvidia-smi-bin" smi-hang2 "--idle-timeout-s" "15"
+                             "--out-json" (cat base "/hang2.json") "--out-report" (cat base "/hang2.md") "--log-dir" (cat base "/hang2_logs"))
+                       1 "hanging nvidia-smi query 2 times out after 10s (kills timeout 10000->0 mutant)"))
+            (elapsed2-s (fx/ (fx- (sys-time-ns) t1) 1000000000)))
+        (req (fx>= (string-find (at r-na 2) "unparseable" 0) 0) (cat "unparseable smi msg: " (at r-na 2)))
+        (req (fx>= (string-find (at r-hang 2) "timed out after 10s" 0) 0) (cat "hang smi msg: " (at r-hang 2)))
+        (req (and (fx>= elapsed-s 9) (fx<= elapsed-s 20)) (cat "hang smi elapsed " (str elapsed-s) "s not in [9, 20]"))
+        (req (fx>= (string-find (at r-hang2 2) "gpu query timed out after 10s" 0) 0) (cat "hang2 smi msg: " (at r-hang2 2)))
+        (req (and (fx>= elapsed2-s 9) (fx<= elapsed2-s 20)) (cat "hang2 smi elapsed " (str elapsed2-s) "s not in [9, 20]"))
+        ;; Zombie-immune live check: excludes 'Z'/'X'/'x' while confirming process is not alive.
+        (if (sh/file-p smi-pid)
+          (let ((r-dead (run-sh (testctx-tmp c) base
+                          (cat (pid-live-sh) "p=$(cat \"$1\"); pid_live \"$p\" && exit 1 || exit 0")
+                          (list smi-pid))))
+            (req (fx= (at r-dead 0) 0) "timed-out nvidia-smi query 1 process is dead")))
+        (if (sh/file-p smi-pid2)
+          (let ((r-dead2 (run-sh (testctx-tmp c) base
+                           (cat (pid-live-sh) "p=$(cat \"$1\"); pid_live \"$p\" && exit 1 || exit 0")
+                           (list smi-pid2))))
+            (req (fx= (at r-dead2 0) 0) "timed-out nvidia-smi query 2 process is dead")))))
+    ;; 1g. ensure_bench_binary driver build path + mid-build SIGTERM cleanup
+    (let* ((mock-cc (cat base "/mock_compiler.sh"))
+           (hang-cc (cat base "/hang_compiler.sh"))
+           (built-dir (cat base "/built"))
+           (built-bench (cat built-dir "/bench_scale"))
+           (b-json (cat base "/built_out.json"))
+           (b-rep (cat base "/built_report.md"))
+           (b-logs (cat base "/built_logs"))
+           (p-bld (pick-free-port trigger-bin (fx+ port 8))))
+      (write-file mock-cc
+        (cat "#!/bin/sh\nset -eu\nout=''\nwhile [ \"$#\" -gt 0 ]; do\n"
+             "  if [ \"$1\" = '--out-elf' ]; then out=$2; shift 2; else shift; fi\ndone\n"
+             "cp -- \"" (testctx-mock-bench c) "\" \"$out\"\nchmod 755 \"$out\"\n"))
+      (tool! (list "chmod" "755" mock-cc))
+      (let ((r-bld (run-sh (testctx-tmp c) (testctx-tmp c)
+                     (cat "ALIEN_COMPILER=\"$1\" MOCK_METRICS_FILE=\"$2\" MOCK_BENCH_MODE=pass "
+                          "exec \"$3\" -- --model \"$4\" --blocks 1 --rivals vllm --workload W1 "
+                          "--w4-n 4 --port \"$5\" --bench-bin \"$6\" --alien-bin \"$7\" "
+                          "--vllm-bin \"$7\" --nvidia-smi-bin \"$8\" "
+                          "--stop-grace-ms 1000 --stop-settle-ms 0 "
+                          "--out-json \"$9\" --out-report \"${10}\" --log-dir \"${11}\"")
+                     (list mock-cc mfile (testctx-elf c) (testctx-model-dir c) (str p-bld)
+                           built-bench (testctx-mock-engine c) (testctx-mock-smi c)
+                           b-json b-rep b-logs))))
+        (req (fx= (at r-bld 0) 0) (cat "driver build E2E rc=" (str (at r-bld 0)) " err=" (at r-bld 2)))
+        (req (sh/file-p built-bench) "ensure_bench_binary produced executable")
+        (req (no-temp-files? built-dir) "ensure_bench_binary left 0 .bench_scale_build.* files"))
+      ;; Mid-build SIGTERM cleanup of the build temporary and compiler process group
+      (let ((check-build-sig
+              (lambda ((sig str)) -> bool
+                (let* ((bd (cat base "/bsig_" sig))
+                       (btmp (cat bd "/wd_tmp"))
+                       (bpidf (cat bd "/cc.pid"))
+                       (target-bb (cat bd "/out/bench_scale")))
+                  (tool! (list "mkdir" "-p" bd btmp (cat bd "/out")))
+                  (write-file hang-cc
+                    (cat "#!/bin/sh\nset -eu\nout=''\nwhile [ \"$#\" -gt 0 ]; do\n"
+                         "  if [ \"$1\" = '--out-elf' ]; then out=$2; shift 2; else shift; fi\ndone\n"
+                         "printf 'partial' > \"$out\"\necho $$ > \"" bpidf "\"\nexec sleep 60\n"))
+                  (tool! (list "chmod" "755" hang-cc))
+                  (let ((rb (run-sh (testctx-tmp c) bd
+                              (cat (pid-live-sh)
+                                   "sig=$1; cc=$2; bpidf=$3; btmp=$4; elf=$5; mdir=$6; bb=$7; eng=$8; smi=$9; bd=${10}\n"
+                                   "env --default-signal=INT --default-signal=HUP --default-signal=TERM "
+                                   "  ALIEN_COMPILER=\"$cc\" TMPDIR=\"$btmp\" \"$elf\" -- --model \"$mdir\" --blocks 1 --rivals vllm --workload W1 --w4-n 4 "
+                                   "  --bench-bin \"$bb\" --alien-bin \"$eng\" --vllm-bin \"$eng\" --nvidia-smi-bin \"$smi\" "
+                                   "  --out-json \"$bd/o.json\" --out-report \"$bd/o.md\" --log-dir \"$bd/logs\" >/dev/null 2>&1 &\n"
+                                   "rpid=$!\n"
+                                   "i=0; while [ ! -s \"$bpidf\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done\n"
+                                   "[ -s \"$bpidf\" ] || { kill -s KILL \"$rpid\" 2>/dev/null || :; wait \"$rpid\" 2>/dev/null || :; exit 91; }\n"
+                                   "kill -s \"$sig\" \"$rpid\" 2>/dev/null || :\n"
+                                   "wait \"$rpid\" 2>/dev/null || :\n"
+                                   "cpid=$(cat \"$bpidf\")\n"
+                                   "j=0\n"
+                                   "while [ \"$j\" -lt 80 ]; do\n"
+                                   "  alive=0; left=0\n"
+                                   "  pid_live \"$cpid\" && alive=1 || :\n"
+                                   "  for f in \"$bd\"/out/.bench_scale_build.*; do [ -e \"$f\" ] && left=1; done\n"
+                                   "  if [ \"$alive\" -eq 0 ] && [ \"$left\" -eq 0 ]; then exit 0; fi\n"
+                                   "  sleep 0.05; j=$((j + 1))\n"
+                                   "done\n"
+                                   "echo \"BUILD_LEAK sig=$sig cpid=$cpid\"; exit 93\n")
+                              (list sig hang-cc bpidf btmp (testctx-elf c) (testctx-model-dir c)
+                                    target-bb (testctx-mock-engine c) (testctx-mock-smi c) bd))))
+                    (req (fx= (at rb 0) 0) (cat "build-stage cleanup " sig " rc=" (str (at rb 0)) " out=" (at rb 1) " err=" (at rb 2)))
+                    (req (not (sh/file-p target-bb)) (cat "build-stage " sig " never published partial bench_scale"))
+                    t)))))
+        (check-build-sig "TERM")
+    ))
+    (tool! (list "rm" "-rf" "--" base))
+    t))
+
+;; ---- 2. Fresh, Complete Work ----
+
+;; Check the three ways a run used to claim a win without valid work, plus worker
+;; forwarding, W3-first warmup, and publication over leftover files.
+(def- check-valid-work ((c TestCtx) (trigger-bin str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((base (cat (testctx-tmp c) "/valid"))
+         (tok (match (proto/hftok-parse-json (tiny-tokenizer-json))
+                ((res/Ok t1) t1)
+                ((res/Err e) (error e))))
+         (w3-tpt (str (proto/promptref-sum-tokens
+                        (get (proto/corpusbuild-refs (proto/build-prompt-corpus tok 4)) "W3")))))
+    (tool! (list "mkdir" "-p" base))
+    ;; The caller's worker count reaches engines and driver, and a leftover lock or an
+    ;; old report cannot throw away a finished run.
+    (let* ((b1 (cat base "/workers"))
+           (envf (cat b1 "/env.txt")))
+      (tool! (list "mkdir" "-p" (cat b1 "/logs")))
+      (write-file (cat b1 "/out.json") "old report")
+      (write-file (cat b1 "/.run_abba_lock.dead") "stale")
+      (write-file (cat b1 "/logs/.run_abba_lock.dead") "stale")
+      (let ((r (mock-run c b1 (pick-free-port trigger-bin (fx+ (testctx-base-port c) 30))
+                         (list "ALIEN_ACR_WORKERS=4" "MOCK_BENCH_MODE=pass"
+                               (cat "MOCK_ENV_FILE=" envf) (cat "MOCK_METRICS_FILE=" b1 "/metrics"))
+                         "W1" "1")))
+        (req (fx= (at r 0) 0) (cat "workers/stale-lock run rc=" (str (at r 0)) " err=" (at r 2)))
+        (req (fx>= (string-find (read-file (cat b1 "/out.json")) "\"blocks\"" 0) 0) "old report replaced")
+        (let ((txt (read-file envf)))
+          (req (fx= (count-occurrences txt "engine workers=4" 0 0) 4) (cat "engines get caller workers: " txt))
+          (req (fx= (count-occurrences txt "driver W1 warmup=4 workers=4" 0 0) 4)
+               (cat "driver gets caller workers: " txt)))))
+    ;; W3 first runs warmup_only before cache accounting, then W3 with no warmup.
+    (let* ((b2 (cat base "/w3first"))
+           (envf (cat b2 "/env.txt")))
+      (tool! (list "mkdir" "-p" b2))
+      (let ((r (mock-run c b2 (pick-free-port trigger-bin (fx+ (testctx-base-port c) 31))
+                         (list "MOCK_BENCH_MODE=pass" (cat "MOCK_ENV_FILE=" envf)
+                               (cat "MOCK_METRICS_FILE=" b2 "/metrics") (cat "MOCK_W3_TPT=" w3-tpt))
+                         "W3" "1")))
+        (req (fx= (at r 0) 0) (cat "W3-first rc=" (str (at r 0)) " err=" (at r 2) " out=" (at r 1)))
+        (let ((txt (read-file envf)))
+          (req (fx= (count-occurrences txt "driver warmup_only warmup=4" 0 0) 4) "W3-first warmup_only")
+          (req (fx= (count-occurrences txt "driver W3 warmup=0" 0 0) 4) "W3-first measured warmup 0"))))
+    ;; A new run directory means a silent driver cannot reuse earlier output, even when
+    ;; the engine makes the shared log directory unwritable during the workload.
+    (let ((b3 (cat base "/stale")))
+      (tool! (list "mkdir" "-p" (cat b3 "/logs")))
+      (let ((seed (lambda ((name str)) -> bool
+                    (write-file (cat b3 "/logs/" name)
+                      (cat "{\"driver\":\"mock\",\"host\":\"127.0.0.1\",\"port\":1,"
+                           "\"model_id\":\"mock-qwen3-32b\",\"max_tokens\":128,\"server_pid\":424242,"
+                           "\"final_rss_mb\":900.0,\"final_pss_mb\":900.0,\"final_vmhwm_mb\":900.0,"
+                           "\"workloads\":{\"W1\":{\"wall_s\":2.0,\"out_tok_s\":5000.0,"
+                           "\"ttft_p50_ms\":100.0,\"ttft_p99_ms\":100.0,\"tpot_p50_ms\":10.0,"
+                           "\"tpot_p99_ms\":10.0,\"peak_rss_mb\":900.0,\"peak_pss_mb\":900.0,"
+                           "\"peak_vmhwm_mb\":900.0,\"total_reqs\":6,\"error_rate\":0.0,\"error_reqs\":0,"
+                           "\"exact_max_tok_reqs\":6,\"total_output_tokens\":768,"
+                           "\"total_prompt_tokens\":3072,\"avg_prompt_tokens\":512.0,"
+                           "\"total_cached_tokens\":0}}}\n"))
+                    t)))
+        (seed "b0_s0_alien_W1_bench.json")
+        (seed "b0_s1_vllm_W1_bench.json")
+        (seed "b0_s2_vllm_W1_bench.json")
+        (seed "b0_s3_alien_W1_bench.json"))
+      (let ((r (mock-run c b3 (pick-free-port trigger-bin (fx+ (testctx-base-port c) 32))
+                         (list "MOCK_BENCH_MODE=stale" (cat "MOCK_METRICS_FILE=" b3 "/metrics")
+                               (cat "MOCK_PROTECT_DIR=" b3 "/logs"))
+                         "W1" "1")))
+        (req (fx= (at r 0) 1) (cat "stale driver output rc=" (str (at r 0)) " out=" (at r 1)))
+        (req (not (sh/file-p (cat b3 "/out.json"))) "stale driver output writes no scorecard")))
+    ;; Correct tokens per request do not hide a partial request count.
+    (let ((b4 (cat base "/short")))
+      (tool! (list "mkdir" "-p" b4))
+      (let ((r (mock-run c b4 (pick-free-port trigger-bin (fx+ (testctx-base-port c) 33))
+                         (list "MOCK_BENCH_MODE=short_reqs" (cat "MOCK_METRICS_FILE=" b4 "/metrics"))
+                         "W1" "2")))
+        (req (fx= (at r 0) 2) (cat "short request count rc=" (str (at r 0)) " err=" (at r 2)))
+        (req (fx>= (string-find (read-file (cat b4 "/out.json")) "DISQUALIFIED" 0) 0)
+             "short request count disqualifies the run")))
+    ;; An engine that dies during its workload fails the run, even with good driver JSON.
+    (let ((b5 (cat base "/killed")))
+      (tool! (list "mkdir" "-p" b5))
+      (let ((r (mock-run c b5 (pick-free-port trigger-bin (fx+ (testctx-base-port c) 34))
+                         (list "MOCK_BENCH_MODE=kill_engine" (cat "MOCK_METRICS_FILE=" b5 "/metrics"))
+                         "W1" "1")))
+        (req (fx= (at r 0) 1) (cat "killed engine rc=" (str (at r 0)) " out=" (at r 1)))
+        (req (fx>= (string-find (at r 2) "exited" 0) 0) (cat "killed engine message: " (at r 2)))
+        (req (not (sh/file-p (cat b5 "/out.json"))) "killed engine writes no scorecard")))
+
+    ;; Each call must return exactly its own workload, for the endpoint it was asked about.
+    (let ((check-mode (lambda ((mode str) (off i64) (want i64)) -> bool
+                        (let ((b (cat base "/" mode)))
+                          (tool! (list "mkdir" "-p" b))
+                          (let ((r (mock-run c b (pick-free-port trigger-bin (fx+ (testctx-base-port c) off))
+                                             (list (cat "MOCK_BENCH_MODE=" mode)
+                                                   (cat "MOCK_METRICS_FILE=" b "/metrics"))
+                                             "W1" "1")))
+                            (req (fx= (at r 0) want) (cat mode " rc=" (str (at r 0)) " err=" (at r 2)))
+                            (req (not (sh/file-p (cat b "/out.json"))) (cat mode " writes no scorecard"))
+                            t)))))
+      (check-mode "extra_workload" 35 1)
+      (check-mode "missing_workload" 36 1)
+      (check-mode "wrong_endpoint" 54 1))
+    ;; A non-special added token in the corpus text rejects the tokenizer.
+    (let* ((b6 (cat base "/added"))
+           (mdir (cat b6 "/model")))
+      (tool! (list "mkdir" "-p" mdir))
+      (let* ((tj (tiny-tokenizer-json))
+             (i (string-find tj "\"added_tokens\":[]" 0)))
+        (write-file (cat mdir "/tokenizer.json")
+          (cat (sub tj 0 i)
+               "\"added_tokens\":[{\"id\":300,\"content\":\"cache\",\"special\":false}]"
+               (sub tj (fx+ i 17) (len tj)))))
+      (let ((r (expect-rc (testctx-tmp c) b6
+                  (list (testctx-elf c) "--" "--model" mdir "--blocks" "1" "--rivals" "vllm"
+                        "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                        "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                        "--nvidia-smi-bin" (testctx-mock-smi c)
+                        "--out-json" (cat b6 "/out.json") "--out-report" (cat b6 "/out.md")
+                        "--log-dir" (cat b6 "/logs"))
+                  1 "added token in corpus rejected")))
+        (req (fx>= (string-find (at r 2) "added token" 0) 0) (cat "added token message: " (at r 2)))))
+
+    ;; Configuration checks run before encoding: an lstrip token and a Replace decoder
+    ;; both change prompts in ways a scan of decoded text can't see.
+    (let ((check-tok (lambda ((name str) (json str) (needle str)) -> bool
+                       (let* ((b (cat base "/" name))
+                              (md (cat b "/model")))
+                         (tool! (list "mkdir" "-p" md))
+                         (write-file (cat md "/tokenizer.json") json)
+                         (let ((r (expect-rc (testctx-tmp c) b
+                                    (list (testctx-elf c) "--" "--model" md "--blocks" "1" "--rivals" "vllm"
+                                          "--workload" "W1" "--w4-n" "4" "--bench-bin" (testctx-mock-bench c)
+                                          "--alien-bin" (testctx-mock-engine c) "--vllm-bin" (testctx-mock-engine c)
+                                          "--nvidia-smi-bin" (testctx-mock-smi c)
+                                          "--out-json" (cat b "/out.json") "--out-report" (cat b "/out.md")
+                                          "--log-dir" (cat b "/logs"))
+                                    1 (cat name " tokenizer rejected"))))
+                           (req (fx>= (string-find (at r 2) needle 0) 0)
+                                (cat name " message: " (at r 2))))
+                         (req (not (sh/file-p (cat b "/out.json"))) (cat name " writes no scorecard"))
+                         t)))
+          (tj (tiny-tokenizer-json)))
+      (let ((i (string-find tj "\"added_tokens\":[]" 0)))
+        (check-tok "lstrip_a"
+                   (cat (sub tj 0 i)
+                        "\"added_tokens\":[{\"id\":97,\"content\":\"a\",\"single_word\":false,\"lstrip\":true,\"rstrip\":false,\"normalized\":false,\"special\":true}]"
+                        (sub tj (fx+ i 17) (len tj))) "added_tokens.lstrip"))
+      (let ((i (string-find tj "\"added_tokens\":[]" 0)))
+        ;; Every flag false, so only the raw-text check can catch this: decode strips
+        ;; the special 'l', and no merged token in this vocabulary puts it back.
+        (check-tok "raw_l"
+                   (cat (sub tj 0 i)
+                        "\"added_tokens\":[{\"id\":108,\"content\":\"l\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}]"
+                        (sub tj (fx+ i 17) (len tj))) "raw corpus text"))
+      (let ((i (string-find tj "\"ByteLevel\"" 0)))
+        (check-tok "replace_decoder"
+                   (cat (sub tj 0 i) "\"Replace\"" (sub tj (fx+ i 11) (len tj))) "decoder")))
+    ;; Helpers left in a driver's group stop whether the driver succeeded or failed, and
+    ;; output over the copy chunk size still arrives whole.
+    (let ((check-helper (lambda ((mode str) (off i64) (want i64)) -> bool
+                          (let* ((b (cat base "/" mode))
+                                 (hf (cat b "/helpers")))
+                            (tool! (list "mkdir" "-p" b))
+                            (let ((r (mock-run c b (pick-free-port trigger-bin (fx+ (testctx-base-port c) off))
+                                               (list (cat "MOCK_BENCH_MODE=" mode)
+                                                     (cat "MOCK_HELPER_FILE=" hf)
+                                                     (cat "MOCK_METRICS_FILE=" b "/metrics"))
+                                               "W1" "1")))
+                              (req (fx= (at r 0) want) (cat mode " rc=" (str (at r 0)) " err=" (at r 2)))
+                              (let ((d (run-sh (testctx-tmp c) b
+                                         (cat (pid-live-sh)
+                                              "for p in $(cat \"$1\"); do pid_live \"$p\" && { kill -9 \"$p\"; exit 1; }; done; exit 0")
+                                         (list hf))))
+                                (req (fx= (at d 0) 0) (cat mode " left a helper alive"))))
+                            t))))
+      (check-helper "helper" 37 0)
+      (check-helper "helper_fail" 38 1))
+    (let ((b7 (cat base "/big")))
+      (tool! (list "mkdir" "-p" b7))
+      (let ((r (mock-run c b7 (pick-free-port trigger-bin (fx+ (testctx-base-port c) 39))
+                         (list "MOCK_BENCH_MODE=big_output" (cat "MOCK_METRICS_FILE=" b7 "/metrics"))
+                         "W1" "1")))
+        (req (fx= (at r 0) 0) "big driver output rc")
+        (req (fx>= (count-occurrences (at r 1) "xxxx" 0 0) 150000) "big driver output arrives whole")))
+    ;; A driver that hangs after its engine dies is stopped by the poll loop.
+    (let ((b8 (cat base "/killhang")))
+      (tool! (list "mkdir" "-p" b8))
+      (let* ((t0 (sys-time-ns))
+             (r (mock-run c b8 (pick-free-port trigger-bin (fx+ (testctx-base-port c) 43))
+                          (list "MOCK_BENCH_MODE=kill_and_hang" (cat "MOCK_METRICS_FILE=" b8 "/metrics"))
+                          "W1" "1"))
+             (elapsed (fx/ (fx- (sys-time-ns) t0) 1000000000)))
+        (req (fx= (at r 0) 1) (cat "kill_and_hang rc=" (str (at r 0))))
+        (req (fx< elapsed 20) (cat "kill_and_hang took " (str elapsed) "s"))))
+
+    ;; A driver path with "=" isn't an environment assignment.
+    (let ((b9 (cat base "/eqpath")))
+      (tool! (list "mkdir" "-p" b9))
+      (tool! (list "cp" "--" (testctx-mock-bench c) (cat b9 "/bench=x.sh")))
+      (tool! (list "chmod" "755" (cat b9 "/bench=x.sh")))
+      (expect-rc (testctx-tmp c) b9
+                 (list (testctx-elf c) "--" "--model" (testctx-model-dir c) "--blocks" "1"
+                       "--rivals" "vllm" "--workload" "W1" "--w4-n" "4"
+                       "--port" (str (pick-free-port trigger-bin (fx+ (testctx-base-port c) 45)))
+                       "--bench-bin" (cat b9 "/bench=x.sh") "--alien-bin" (testctx-mock-engine c)
+                       "--vllm-bin" (testctx-mock-engine c) "--nvidia-smi-bin" (testctx-mock-smi c)
+                       "--stop-grace-ms" "1000" "--stop-settle-ms" "0"
+                       "--out-json" (cat b9 "/out.json") "--out-report" (cat b9 "/out.md")
+                       "--log-dir" (cat b9 "/logs"))
+                 0 "driver path containing ="))
+    (tool! (list "rm" "-rf" "--" base))
+    t))
+
+;; A missing or newer driver source, an occupied port, and engine workers that
+;; ignore TERM. The last one fails if the group KILL goes away.
+(def- check-driver-port-workers ((c TestCtx) (trigger-bin str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((base (cat (testctx-tmp c) "/driver")))
+    (tool! (list "mkdir" "-p" (cat base "/empty") (cat base "/missing")))
+    (let ((r (mock-run c (cat base "/missing")
+                       (pick-free-port trigger-bin (fx+ (testctx-base-port c) 50))
+                       (list (cat "ALIEN_ROOT=" base "/empty") "MOCK_BENCH_MODE=pass"
+                             (cat "MOCK_METRICS_FILE=" base "/missing/metrics"))
+                       "W1" "1")))
+      (req (fx= (at r 0) 1) (cat "missing bench_scale.aln rc=" (str (at r 0))))
+      (req (fx>= (string-find (at r 2) "bench_scale.aln" 0) 0)
+           (cat "missing source names it: " (at r 2))))
+    ;; Same second, later nanoseconds: the driver is stale and must rebuild.
+    (let* ((b (cat base "/newer"))
+           (root (cat b "/root"))
+           (src (cat root "/bench/ml/serve_scale/bench_scale.aln"))
+           (drv (cat b "/bench_scale"))
+           (cc (cat b "/cc.sh"))
+           (marker (cat b "/rebuilt")))
+      (tool! (list "mkdir" "-p" (cat root "/bench/ml/serve_scale")))
+      (write-file src ";; newer source\n")
+      (tool! (list "cp" "--" (testctx-mock-bench c) drv))
+      (write-file cc (cat "#!/bin/sh\nset -eu\nout=''\nwhile [ \"$#\" -gt 0 ]; do\n"
+                          "  if [ \"$1\" = '--out-elf' ]; then out=$2; shift 2; else shift; fi\ndone\n"
+                          "cp -- \"" (testctx-mock-bench c) "\" \"$out\"\nchmod 755 \"$out\"\n"
+                          "printf rebuilt > \"" marker "\"\n"))
+      (tool! (list "chmod" "755" cc drv))
+      (tool! (list "touch" "-d" "@1700000000.100000000" drv))
+      (tool! (list "touch" "-d" "@1700000000.200000000" src))
+      (let ((r (run-cmd (testctx-tmp c) b
+                 (list "env" (cat "ALIEN_ROOT=" root) (cat "ALIEN_COMPILER=" cc)
+                       "MOCK_BENCH_MODE=pass" (cat "MOCK_METRICS_FILE=" b "/metrics")
+                       (testctx-elf c) "--" "--model" (testctx-model-dir c) "--blocks" "1"
+                       "--rivals" "vllm" "--workload" "W1" "--w4-n" "4"
+                       "--port" (str (pick-free-port trigger-bin (fx+ (testctx-base-port c) 51)))
+                       "--bench-bin" drv "--alien-bin" (testctx-mock-engine c)
+                       "--vllm-bin" (testctx-mock-engine c) "--nvidia-smi-bin" (testctx-mock-smi c)
+                       "--stop-grace-ms" "1000" "--stop-settle-ms" "0"
+                       "--out-json" (cat b "/out.json") "--out-report" (cat b "/out.md")
+                       "--log-dir" (cat b "/logs")))))
+        (req (fx= (at r 0) 0) (cat "newer source rc=" (str (at r 0)) " err=" (at r 2)))
+        (req (sh/file-p marker) "source newer within the same second rebuilds the driver")))
+    ;; Another server on the port isn't ours to measure.
+    (let* ((b (cat base "/port"))
+           (port (pick-free-port trigger-bin (fx+ (testctx-base-port c) 52))))
+      (tool! (list "mkdir" "-p" b))
+      (let ((r (run-sh (testctx-tmp c) b
+                 (cat "trig=$1; port=$2; b=$3; elf=$4; mdir=$5; bb=$6; eng=$7; smi=$8\n"
+                      "\"$trig\" --listen \"$port\" \"$b/ready\" >/dev/null 2>&1 & lpid=$!\n"
+                      "i=0; while [ ! -s \"$b/ready\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done\n"
+                      "rc=0; MOCK_BENCH_MODE=pass MOCK_METRICS_FILE=\"$b/metrics\" \"$elf\" -- --model \"$mdir\" "
+                      "--blocks 1 --rivals vllm --workload W1 --w4-n 4 --port \"$port\" --bench-bin \"$bb\" "
+                      "--alien-bin \"$eng\" --vllm-bin \"$eng\" --nvidia-smi-bin \"$smi\" --ready-timeout-s 10 "
+                      "--stop-grace-ms 500 --stop-settle-ms 0 --out-json \"$b/out.json\" "
+                      "--out-report \"$b/out.md\" --log-dir \"$b/logs\" >\"$b/stdout\" 2>\"$b/stderr\" || rc=$?\n"
+                      "kill -9 \"$lpid\" 2>/dev/null || :; wait \"$lpid\" 2>/dev/null || :\n"
+                      "echo \"rc=$rc\"; cat \"$b/stderr\"")
+                 (list trigger-bin (str port) b (testctx-elf c) (testctx-model-dir c)
+                       (testctx-mock-bench c) (testctx-mock-engine c) (testctx-mock-smi c)))))
+        (req (fx>= (string-find (at r 1) "rc=1" 0) 0) (cat "occupied port fails: " (at r 1)))
+        (req (fx>= (string-find (at r 1) "already accepts connections" 0) 0)
+             (cat "occupied port says so: " (at r 1)))))
+    (let* ((b (cat base "/stubborn")) (sf (cat b "/workers")))
+      (tool! (list "mkdir" "-p" b))
+      (let ((r (mock-run c b (pick-free-port trigger-bin (fx+ (testctx-base-port c) 53))
+                         (list "MOCK_BENCH_MODE=pass" (cat "MOCK_STUBBORN_FILE=" sf)
+                               (cat "MOCK_METRICS_FILE=" b "/metrics"))
+                         "W1" "1")))
+        (req (fx= (at r 0) 0) (cat "stubborn workers rc=" (str (at r 0)) " err=" (at r 2)))
+        (let ((d (run-sh (testctx-tmp c) b
+                   (cat (pid-live-sh)
+                        "[ \"$(wc -l < \"$1\")\" -eq 4 ] || { echo \"workers: $(cat $1)\"; exit 2; }\n"
+                        "for p in $(cat \"$1\"); do pid_live \"$p\" && { kill -9 \"$p\"; exit 1; }; done; exit 0")
+                   (list sf))))
+          (req (fx= (at d 0) 0)
+               (cat "TERM-ignoring engine workers are killed: " (at d 1))))))
+    (tool! (list "rm" "-rf" "--" base))
+    t))
+
+;; ---- 3. Signal Cleanup ----
+
+;; Send one signal while an engine or the driver hangs, then confirm the runner exits
+;; with 128+signal and leaves no process from either process group alive.
+(def- check-one-signal ((c TestCtx) (trigger-bin str) (sig str) (want str) (mode str) (port-off i64))
+  -> bool (!fs !fs-ro !exec)
+  (let* ((base (cat (testctx-tmp c) "/sig_" mode "_" sig))
+         (pfile (cat base "/pids.txt"))
+         (dfile (cat base "/driver.pid"))
+         (ready (if (equal mode "driver") dfile pfile))
+         (cfile (cat base "/count"))
+         (port (pick-free-port trigger-bin (fx+ (testctx-base-port c) port-off)))
+         (mode-env (cond ((equal mode "driver") "MOCK_BENCH_MODE=hang_driver")
+                         ((equal mode "final") "MOCK_BENCH_MODE=pass")
+                         (t "MOCK_HANG=1")))
+         (settle (if (equal mode "final") "2000" "0")))
+    (tool! (list "mkdir" "-p" base))
+    (let ((r (run-sh (testctx-tmp c) base
+               (cat (pid-live-sh)
+                    "sig=$1; want=$2; ready=$3; pfile=$4; dfile=$5; menv=$6; elf=$7; mdir=$8; port=$9; "
+                    "bb=${10}; eng=${11}; smi=${12}; base=${13}; cfile=${14}; settle=${15}; mode=${16}\n"
+                    "env --default-signal=INT --default-signal=TERM \"$menv\" "
+                    "  MOCK_PID_FILE=\"$pfile\" MOCK_DRIVER_PID_FILE=\"$dfile\" MOCK_COUNT_FILE=\"$cfile\" "
+                    "  \"$elf\" -- --model \"$mdir\" --blocks 1 --rivals vllm --workload W1 --w4-n 4 "
+                    "  --port \"$port\" --bench-bin \"$bb\" --alien-bin \"$eng\" --vllm-bin \"$eng\" "
+                    "  --nvidia-smi-bin \"$smi\" --ready-timeout-s 30 --stop-grace-ms 500 --stop-settle-ms \"$settle\" "
+                    "  --out-json \"$base/out.json\" --out-report \"$base/out.md\" --log-dir \"$base/logs\" "
+                    "  >/dev/null 2>&1 &\n"
+                    "rpid=$!\n"
+                    "if [ \"$mode\" = final ]; then i=0; while [ \"$(wc -l < \"$cfile\" 2>/dev/null || echo 0)\" -lt 4 ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; sleep 0.3; else "
+                    "i=0; while [ ! -s \"$ready\" ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done; "
+                    "[ -s \"$ready\" ] || { kill -s KILL \"$rpid\" 2>/dev/null || :; wait \"$rpid\" 2>/dev/null || :; exit 91; }; fi\n"
+                    "kill -s \"$sig\" \"$rpid\"\n"
+                    "rc=0; wait \"$rpid\" || rc=$?\n"
+                    "[ \"$rc\" -eq \"$want\" ] || { echo \"runner rc=$rc want=$want\"; exit 95; }\n"
+                    "read -r epid cpid < \"$pfile\" || epid=0\n"
+                    "dpid=$(cat \"$dfile\" 2>/dev/null || echo 0)\n"
+                    "j=0\n"
+                    "while [ \"$j\" -lt 100 ]; do\n"
+                    "  alive=0\n"
+                    "  pid_live \"${epid:-0}\" && alive=1 || :\n"
+                    "  pid_live \"${cpid:-0}\" && alive=1 || :\n"
+                    "  pid_live \"${dpid:-0}\" && alive=1 || :\n"
+                    "  if [ \"$alive\" -eq 0 ]; then exit 0; fi\n"
+                    "  sleep 0.05; j=$((j + 1))\n"
+                    "done\n"
+                    "echo \"LEAK sig=$sig epid=$epid cpid=${cpid:-} dpid=$dpid\"; "
+                    "kill -9 \"${epid:-0}\" \"${cpid:-0}\" \"${dpid:-0}\" 2>/dev/null || :; exit 93\n")
+               (list sig want ready pfile dfile mode-env (testctx-elf c) (testctx-model-dir c)
+                     (str port) (testctx-mock-bench c) (testctx-mock-engine c) (testctx-mock-smi c) base cfile settle mode))))
+      (req (fx= (at r 0) 0)
+           (cat "signal cleanup " mode "/" sig " rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
+      (req (not (sh/file-p (cat base "/out.json"))) (cat "signal " mode " writes no scorecard"))
+      (tool! (list "rm" "-rf" "--" base))
+      t)))
+
+
+;; Delay fsync with strace and send SIGTERM while the report temporary exists. The
+;; runner has to notice after staging, before its first rename.
+(def- check-staging-signal ((c TestCtx) (trigger-bin str) (skips i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((probe (sh/exec-cmd (list "strace" "-f" "-q" "-e" "inject=fsync:delay_exit=10ms" "-e" "fsync"
+                                  "dd" "if=/dev/zero" (cat "of=" (testctx-tmp c) "/fsync_probe") "bs=1" "count=1" "conv=fsync") "")))
+    (if (not (and (fx= (at probe 0) 0)
+                  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v pgrep >/dev/null") "") 0) 0)))
+      (skip-or-fail "staging signal" "strace fsync injection or pgrep unavailable" skips)
+      (let* ((base (cat (testctx-tmp c) "/staging_sig"))
+             (port (pick-free-port trigger-bin (fx+ (testctx-base-port c) 46))))
+        (tool! (list "mkdir" "-p" base))
+        (let ((r (run-sh (testctx-tmp c) base
+                   (cat "elf=$1; mdir=$2; port=$3; bb=$4; eng=$5; smi=$6; base=$7\n"
+                        "strace -f -q -e inject=fsync:delay_exit=400ms -e fsync "
+                        "  \"$elf\" -- --model \"$mdir\" --blocks 1 --rivals vllm --workload W1 --w4-n 4 "
+                        "  --port \"$port\" --bench-bin \"$bb\" --alien-bin \"$eng\" --vllm-bin \"$eng\" "
+                        "  --nvidia-smi-bin \"$smi\" --stop-grace-ms 500 --stop-settle-ms 0 "
+                        "  --out-json \"$base/out.json\" --out-report \"$base/out.md\" --log-dir \"$base/logs\" "
+                        "  >/dev/null 2>&1 &\n"
+                        "spid=$!; rpid=''; staged=0\n"
+                        "i=0; while [ \"$i\" -lt 600 ]; do "
+                        "  rpid=$(pgrep -P \"$spid\" | head -1); "
+                        "  for f in \"$base\"/.run_abba_tmp.*; do [ -e \"$f\" ] && [ -n \"$rpid\" ] && { staged=1; break 2; }; done; "
+                        "  sleep 0.01; i=$((i + 1)); done\n"
+                        "[ \"$staged\" -eq 1 ] || { kill -9 \"$spid\"; echo 'never observed staging'; exit 91; }\n"
+                        "kill -s TERM \"$rpid\"\n"
+                        "rc=0; wait \"$spid\" || rc=$?\n"
+                        "echo \"staging rc=$rc rpid=$rpid\"; [ \"$rc\" -eq 143 ]\n")
+                   (list (testctx-elf c) (testctx-model-dir c) (str port) (testctx-mock-bench c)
+                         (testctx-mock-engine c) (testctx-mock-smi c) base))))
+          (req (fx= (at r 0) 0) (cat "staging signal rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
+          (req (not (sh/file-p (cat base "/out.json"))) "staging signal writes no scorecard")
+          (req (no-temp-files? base) "staging signal removes staged files")
+          (tool! (list "rm" "-rf" "--" base))
+          skips)))))
+
+;; ---- 4. Path Preflight ----
+
+;; Reject unwritable and malformed output paths before the compiler or an engine starts.
+;; A root container without setpriv cannot make a directory unwritable, so that case skips.
+(def- check-path-preflight ((c TestCtx) (skips i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((base (cat (testctx-tmp c) "/sec")))
+    (tool! (list "mkdir" "-p" base))
+    ;; 0555 output dir preflight before building bench_scale or launching any engine.
+    (let ((sk1 (if (and (testctx-is-root c) (not (testctx-has-setpriv c)))
+                 (skip-or-fail "0555 output preflight" "root container has no setpriv to drop DAC override" skips)
+                 (progn
+    (let* ((ro-dir (cat base "/ro_out"))
+           (canary-hit (cat base "/canary_hit"))
+           (canary-bin (cat base "/canary.sh"))
+           (dac (dac-prefix c)))
+      (tool! (list "mkdir" "-p" ro-dir))
+      (write-file canary-bin (cat "#!/bin/sh\necho HIT > \"" canary-hit "\"\nexit 0\n"))
+      (tool! (list "chmod" "755" canary-bin))
+      (unwind-protect
+        (progn
+          (tool! (list "chmod" "555" ro-dir))
+          (let ((r (run-sh (testctx-tmp c) base
+                     "ALIEN_COMPILER=$1; shift; export ALIEN_COMPILER; exec \"$@\""
+                     (append (list canary-bin)
+                             (append dac
+                                     (list (testctx-elf c) "--" "--model" (testctx-model-dir c)
+                                           "--blocks" "1" "--rivals" "vllm" "--workload" "W1"
+                                           "--bench-bin" (cat base "/nonexistent_bench")
+                                           "--alien-bin" canary-bin "--vllm-bin" canary-bin
+                                           "--nvidia-smi-bin" canary-bin
+                                           "--out-json" (cat ro-dir "/sub/out.json")
+                                           "--out-report" (cat base "/rep.md")
+                                           "--log-dir" (cat base "/ro_logs")))))))
+            (req (fx= (at r 0) 1) (cat "0555 output dir preflight rc=" (str (at r 0))))
+            (req (not (sh/file-p canary-hit)) "0555 preflight aborted BEFORE compiler/engine launch")))
+        (sh/exec-cmd (list "chmod" "700" ro-dir) "")))
+                   skips))))
+    ;; An output under a regular file fails before the compiler or an engine starts.
+    (let* ((reg-file (cat base "/regular.txt"))
+           (canary-hit2 (cat base "/canary_hit2"))
+           (canary-bin2 (cat base "/canary2.sh")))
+      (write-file reg-file "hi")
+      (write-file canary-bin2 (cat "#!/bin/sh\necho HIT > \"" canary-hit2 "\"\nexit 0\n"))
+      (tool! (list "chmod" "755" canary-bin2))
+      (let ((r-file (expect-rc (testctx-tmp c) base
+                      (list (testctx-elf c) "--" "--model" (testctx-model-dir c)
+                            "--bench-bin" (cat base "/no_bench") "--alien-bin" canary-bin2
+                            "--nvidia-smi-bin" canary-bin2
+                            "--out-json" (cat reg-file "/../out.json")
+                            "--out-report" (cat base "/r2.md") "--log-dir" (cat base "/l2"))
+                      1 "file/.. rejected")))
+        (req (not (sh/file-p canary-hit2)) "file/.. did not run canary"))
+
+      ;; Different spellings of one output file collide before anything launches.
+      (let* ((adir (cat base "/alias"))
+             (link (cat base "/alias_link")))
+        (tool! (list "mkdir" "-p" adir))
+        (tool! (list "ln" "-s" adir link))
+        (let ((check-alias (lambda ((label str) (oj str) (orep str) (cwd str)) -> bool
+                             (let ((r (run-cmd (testctx-tmp c) cwd
+                                        (list (testctx-elf c) "--" "--model" (testctx-model-dir c)
+                                              "--blocks" "1" "--rivals" "vllm" "--workload" "W1" "--w4-n" "4"
+                                              "--bench-bin" canary-bin2 "--alien-bin" canary-bin2
+                                              "--nvidia-smi-bin" canary-bin2
+                                              "--out-json" oj "--out-report" orep
+                                              "--log-dir" (cat base "/alias_logs_" label)))))
+                               (req (fx= (at r 0) 1) (cat label " output alias rc=" (str (at r 0))))
+                               t))))
+          (check-alias "relative" (cat adir "/out.json") "out.json" adir)
+          (check-alias "symlink" (cat adir "/out.json") (cat link "/out.json") base)
+          (let ((ndir (cat base "/noread")))
+            (tool! (list "mkdir" "-p" ndir))
+            (tool! (list "chmod" "311" ndir))
+            (check-alias "noread" (cat ndir "/newsub/out.json") "newsub/out.json" ndir)
+            (tool! (list "chmod" "700" ndir)))
+          (req (not (sh/dir-p (cat base "/alias_logs_relative"))) "collision check created no log directory")
+          (req (not (sh/file-p canary-hit2)) "output aliases did not run canary"))))
+      (tool! (list "rm" "-rf" "--" base))
+      sk1)))
+
+;; ---- Main Test Entrypoint ----
+
+;; Run complete hermetic verification suite inside temporary directory tmp.
+(def- run-suite ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (cat repo "/build/alien"))
+         (alien-run (cat repo "/build/alien-run"))
+         (libs (list "--lib-dir" (cat repo "/lib")
+                     "--lib-dir" (cat repo "/bench/ml/serve_scale")
+                     "--lib-dir" (cat repo "/tests/ml/serve_scale")))
+         (elf-path (cat tmp "/run_abba_acr"))
+         (stock-path (cat tmp "/run_abba_stock"))
+         (core-o (cat tmp "/run_abba_core.o"))
+         (proto-o (cat tmp "/run_abba_proto.o"))
+         (stats-o (cat tmp "/run_abba_stats.o"))
+         (guard-o (cat tmp "/run_abba_guard.o"))
+         (checks-o (cat tmp "/run_abba_core_checks.o"))
+         (mock-eng-src (cat tmp "/mock_engine.aln"))
+         (mock-eng-bin (cat tmp "/mock_engine"))
+         (mock-trig-src (cat tmp "/mock_trigger.aln"))
+         (mock-trig-bin (cat tmp "/mock_trigger"))
+         (mock-bench (cat tmp "/mock_bench.sh"))
+         (mock-smi (cat tmp "/mock_nvidia_smi.sh"))
+         (model-dir (cat tmp "/model"))
+         (uid-r (sh/exec-cmd (list "id" "-u") ""))
+         (is-root (and (fx= (at uid-r 0) 0) (equal (core/trim-ascii (at uid-r 1)) "0")))
+         (has-sp (fx= (at (sh/exec-cmd (list "setpriv" "--bounding-set" "-dac_override,-dac_read_search"
+                                                  "--inh-caps" "-dac_override,-dac_read_search" "true") "") 0) 0))
+         (run-cache (cat tmp "/runner_cache"))
+         (runner-argv (append (list alien-run "--cache-dir" run-cache "--lib-dir" (cat repo "/lib")
+                                    "--lib-dir" (cat repo "/bench/ml/serve_scale"))
+                              (list (cat repo "/bench/ml/serve_scale/run_abba.aln")))))
+    (tool! (list "mkdir" "-p" "-m" "700" run-cache))
+    (tool! (list "ln" "-s" repo (cat tmp "/repo")))
+    ;; 0. Verify run_abba.py is DELETED (0 LOC Python!)
+    (req (not (sh/file-p (cat repo "/bench/ml/serve_scale/run_abba.py"))) "run_abba.py MUST be deleted")
+    ;; 1. Run pure unit checks in-process AND verify strict --caps none --strict-types -O2 --verify-ir builds
+    (req (checks/run-all-core-checks) "in-process run_abba_core_checks")
+    (expect-rc tmp repo (append (cons alien libs) (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--lib"
+                                                        "--file" (cat repo "/bench/ml/serve_scale/run_abba_core.aln")
+                                                        "--out-obj" core-o)) 0 "compile run_abba_core --caps none")
+    (expect-rc tmp repo (append (cons alien libs) (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--lib"
+                                                        "--file" (cat repo "/bench/ml/serve_scale/run_abba_proto.aln")
+                                                        "--out-obj" proto-o)) 0 "compile run_abba_proto --caps none")
+    (expect-rc tmp repo (append (cons alien libs) (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--lib"
+                                                        "--file" (cat repo "/bench/ml/serve_scale/run_abba_stats.aln")
+                                                        "--out-obj" stats-o)) 0 "compile run_abba_stats --caps none")
+    (expect-rc tmp repo (append (cons alien libs) (list "--caps" "none" "--strict-types" "-O2" "--verify-ir" "--lib"
+                                                        "--file" (cat repo "/tests/ml/serve_scale/run_abba_core_checks.aln")
+                                                        "--out-obj" checks-o)) 0 "compile run_abba_core_checks --caps none")
+    (expect-rc tmp repo (append (cons alien libs) (list "--strict-types" "-O2" "--verify-ir" "--lib"
+                                                        "--file" (cat repo "/bench/ml/serve_scale/run_abba_guard.aln")
+                                                        "--out-obj" guard-o)) 0 "compile run_abba_guard --strict-types --verify-ir")
+    ;; 2. Compile run_abba.aln under BOTH --acr --strict-types -O2 AND stock --strict-types -O2 --verify-ir
+    (expect-rc tmp repo (append (cons alien libs) (list "--acr" "--strict-types" "-O2"
+                                                        "--file" (cat repo "/bench/ml/serve_scale/run_abba.aln")
+                                                        "--out-elf" elf-path)) 0 "compile run_abba --acr")
+    (expect-rc tmp repo (append (cons alien libs) (list "--strict-types" "-O2" "--verify-ir"
+                                                        "--file" (cat repo "/bench/ml/serve_scale/run_abba.aln")
+                                                        "--out-elf" stock-path)) 0 "compile run_abba stock --verify-ir")
+    ;; Pre-warm alien-run script cache for run_abba.aln
+    (expect-rc tmp repo (append runner-argv (list "--help")) 0 "prewarm alien-run run_abba.aln")
+    ;; 3. Build Pure-Alien mock ACR engine server, trigger client, mock bench, mock nvidia-smi, tiny model dir
+    (tool! (list "mkdir" "-p" model-dir))
+    (write-file (cat model-dir "/tokenizer.json") (tiny-tokenizer-json))
+    (write-file mock-eng-src (mock-engine-src))
+    (write-file mock-trig-src (mock-trigger-src))
+    (write-file mock-bench (mock-bench-script))
+    (write-file mock-smi (mock-smi-script))
+    (tool! (list "chmod" "755" mock-bench mock-smi))
+    (expect-rc tmp repo (list alien "--acr" "--lib-dir" (cat repo "/lib") "-O2" "--file" mock-eng-src "--out-elf" mock-eng-bin)
+               0 "compile mock_engine")
+    (expect-rc tmp repo (list alien "--acr" "--lib-dir" (cat repo "/lib") "-O2" "--file" mock-trig-src "--out-elf" mock-trig-bin)
+               0 "compile mock_trigger")
+    ;; Pick verified-free loopback base port strictly below Linux ephemeral port range 32768..65535
+    (let* ((pid-r (sh/exec-cmd (list "/bin/sh" "-c" "echo $$") ""))
+           (pnum (match (core/parse-u64-bounded (core/trim-ascii (at pid-r 1)) 1 4194304)
+                   ((res/Ok v) v)
+                   ((res/Err _e) 100)))
+           (start-p (fx+ 18500 (fxmod (fx* pnum 37) 12000)))
+           (pr-free (sh/exec-cmd (list mock-trig-bin "--free-port" (str start-p)) ""))
+           (bport (match (core/parse-u64-bounded (core/trim-ascii (at pr-free 1)) 1024 65000)
+                    ((res/Ok v) v)
+                    ((res/Err _e) start-p)))
+           (ctx (make-testctx repo tmp elf-path stock-path mock-eng-bin mock-bench mock-smi model-dir is-root has-sp bport)))
+      (check-e2e-abba ctx mock-trig-bin runner-argv)
+      (check-valid-work ctx mock-trig-bin)
+      (check-driver-port-workers ctx mock-trig-bin)
+      (check-one-signal ctx mock-trig-bin "INT" "130" "engine" 40)
+      (check-one-signal ctx mock-trig-bin "TERM" "143" "engine" 41)
+      (check-one-signal ctx mock-trig-bin "TERM" "143" "driver" 42)
+      (check-one-signal ctx mock-trig-bin "TERM" "143" "final" 44)
+      (let ((sk4 (check-path-preflight ctx (check-staging-signal ctx mock-trig-bin 0))))
+        (if (fx= sk4 0)
+          (print "ML_SERVE_SCALE_RUN_ABBA_ALL_PASSED")
+          (print (cat "ML_SERVE_SCALE_RUN_ABBA_PASSED_WITH_SKIPS (" (str sk4) " skipped)")))
+        0))))
+
+;; Locate checkout root containing bench/ml/serve_scale/run_abba.aln.
+(def- find-repo-root () -> str (!fs-ro !try)
+  (if (sh/file-p "bench/ml/serve_scale/run_abba.aln")
+    (let ((d (sh/cwd)))
+      (if (null d) (error "cannot determine cwd") d))
+    (error "run_abba_test.aln must be run from the checkout root")))
+
+;; CLI entrypoint creating a private temp workspace and running run-suite with guaranteed cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((repo (find-repo-root))
+         (tbase (let ((v (sh/getenv "TMPDIR"))) (if (or (null v) (equal v "")) "/tmp" v)))
+         (mr (sh/exec-cmd (list "mktemp" "-d" (cat tbase "/run_abba_test.XXXXXX")) "")))
+    (req (fx= (at mr 0) 0) (cat "mktemp failed: " (at mr 2)))
+    (let ((tmp (core/trim-ascii (at mr 1))))
+      (unwind-protect
+        (run-suite repo tmp)
+        (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")))))

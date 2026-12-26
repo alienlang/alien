@@ -1,0 +1,1394 @@
+;;; bench/ml/serve_scale/run_abba_stats.aln -- Pure exact rational/BigInt validation,
+;;; paired block-difference 95% t-CI statistics, IEEE-754 ties-to-even formatting,
+;;; structured JSON report builder, and ASCII bullet-list formatter for Gate B ABBA.
+;;;
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/serve_scale --caps none --strict-types \
+;;;     -O2 --verify-ir --lib --file bench/ml/serve_scale/run_abba_stats.aln --out-obj <out.o>
+
+(module run_abba_stats
+  (import result :as res)
+  (import num.rational :as rat)
+  (import run_abba_core :as core)
+  (export round-f64-ties-even fmt-f64-fixed fmt-f64-clean fmt-py-f64
+          metric-higher-is-better?
+          is-valid-finite-num is-valid-pos-finite is-valid-safe-int
+          parse-ref-prompt-fraction extract-exact-prompt-mean scan-non-finite
+          validate-trial-metrics-and-gates validate-all-trial-metrics
+          get-t-crit-95 disqualified-ci compute-paired-ci extract-trial-metric
+          AbbaAnalysis make-abbaanalysis
+          abbaanalysis-summary abbaanalysis-prompt-parity abbaanalysis-prompt-parity-ok
+          abbaanalysis-trials abbaanalysis-any-disqualified
+          analyze-abba-blocks
+          build-full-report format-bullet-report)
+
+  ;; ---- Exact IEEE-754 binary64 Ties-to-Even Rounding & Decimal Formatting ----
+
+  ;; Exact integer 10^k for k >= 0.
+  (def- pow10-int ((k i64) (acc int)) -> int
+    (if (fx<= k 0) acc (pow10-int (fx- k 1) (* acc 10))))
+
+  ;; Round exact non-negative rational r = num/den to places decimal digits using IEEE-754 ties-to-even.
+  ;; Returns scaled non-negative integer q representing q / 10^places.
+  (def- round-nonneg-rat ((r rat/Rat) (places i64)) -> int
+    (let* ((scale (pow10-int places 1))
+           (sn (* (rat/rat-num r) scale))
+           (d (rat/rat-den r))
+           (q (/ sn d))
+           (rem (- sn (* q d)))
+           (twice (* 2 rem)))
+      (cond
+        ((< twice d) q)
+        ((> twice d) (+ q 1))
+        ((= (mod q 2) 0) q)
+        (t (+ q 1)))))
+
+  ;; Round finite f64 x to exact places decimal digits (ties-to-even on exact binary64 value, Python round parity).
+  (def round-f64-ties-even ((x f64) (places i64)) -> f64
+    (if (not (core/f64-finite? x))
+      x
+      (let* ((neg (core/f64-neg-bit? x))
+             (ax (if neg (f64- 0.0 x) x)))
+        (match (rat/rat-from-f64 ax)
+          ((res/Err _e) x)
+          ((res/Ok r)
+           (let* ((q (round-nonneg-rat r places))
+                  (scale (pow10-int places 1)))
+             (match (rat/rat-make (if neg (- 0 q) q) scale)
+               ((res/Err _e) x)
+               ((res/Ok r2)
+                (match (rat/rat-to-f64 r2)
+                  ((res/Err _e) x)
+                  ((res/Ok fv)
+                   (if (and (= q 0) neg) (f64* -1.0 0.0) fv)))))))))))
+
+  ;; Build a string of k ASCII '0' bytes.
+  (def- zero-pad ((k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (zero-pad (fx- k 1) (strbuf-push-byte! sb 48))))
+
+  ;; Format finite f64 x with exact places digits after '.' using IEEE-754 ties-to-even (Python f"{x:+.2f}" parity).
+  (def fmt-f64-fixed ((x f64) (places i64) (force-plus bool)) -> str
+    (if (not (core/f64-finite? x))
+      "NaN"
+      (let* ((neg (core/f64-neg-bit? x))
+             (ax (if neg (f64- 0.0 x) x)))
+        (match (rat/rat-from-f64 ax)
+          ((res/Err _e) "NaN")
+          ((res/Ok r)
+           (let* ((q (round-nonneg-rat r places))
+                  (sign (cond (neg "-") (force-plus "+") (t "")))
+                  (ds (str q)))
+             (if (fx<= places 0)
+               (cat sign ds)
+               (let* ((dl (len ds))
+                      (pad (if (fx<= dl places)
+                             (cat (zero-pad (fx+ (fx- places dl) 1) (strbuf-new (fx+ places 2))) ds)
+                             ds))
+                      (k (fx- (len pad) places)))
+                 (cat sign (sub pad 0 k) "." (sub pad k (len pad)))))))))))
+
+  ;; Strip redundant trailing fractional zeros from a decimal string, keeping at least one digit after '.'.
+  (def- trim-frac-zeros ((s str) (dot i64) (end i64)) -> str
+    (if (and (fx> end (fx+ dot 2)) (fx= (byte s (fx- end 1)) 48))
+      (trim-frac-zeros s dot (fx- end 1))
+      (sub s 0 end)))
+
+  ;; Format a rounded finite f64 cleanly for bullet reports (matching Python str(round(x, 3))).
+  (def fmt-f64-clean ((x f64) (max-places i64)) -> str
+    (let* ((s (fmt-f64-fixed x max-places nil))
+           (dot (bytes-find-byte s 0 46)))
+      (if (fx< dot 0) s (trim-frac-zeros s dot (len s)))))
+
+  ;; Format a finite f64 matching CPython str(float) shortest round-trip representation (e.g. 12.123456, 1e-05, 1e+16).
+  (def fmt-py-f64 ((x f64)) -> str
+    (if (not (core/f64-finite? x))
+      "nan"
+      (let* ((s (f64->str x))
+             (n (len s))
+             (e1 (bytes-find-byte s 0 101))
+             (e2 (if (fx>= e1 0) e1 (bytes-find-byte s 0 69))))
+        (if (fx< e2 0)
+          (if (fx< (bytes-find-byte s 0 46) 0) (cat s ".0") s)
+          (let* ((mant0 (sub s 0 e2))
+                 (ml (len mant0))
+                 (mant (if (and (fx>= ml 3) (fx= (byte mant0 (fx- ml 2)) 46) (fx= (byte mant0 (fx- ml 1)) 48))
+                         (sub mant0 0 (fx- ml 2))
+                         mant0))
+                 (exp0 (sub s (fx+ e2 1) n))
+                 (el (len exp0))
+                 (has-sign (and (fx> el 0) (or (fx= (byte exp0 0) 43) (fx= (byte exp0 0) 45))))
+                 (sign (if has-sign (sub exp0 0 1) "+"))
+                 (digs (if has-sign (sub exp0 1 el) exp0))
+                 (pdigs (if (fx= (len digs) 1) (cat "0" digs) digs)))
+            (cat mant "e" sign pdigs))))))
+
+  ;; ---- Metric Specs & Exact Validation Rules ----
+
+  ;; Direction map matching run_abba.py METRIC_HIGHER_IS_BETTER.
+  (def metric-higher-is-better? ((metric str)) -> bool
+    (or (equal metric "out_tok_s") (equal metric "qps")))
+
+  ;; Required startup metrics on every trial.
+  (def- required-startup-metrics () -> core/StrList
+    (list "models_200_ms" "first_token_ms"))
+
+  ;; Optional positive trial-level metrics validated whenever present.
+  (def- positive-trial-metrics () -> core/StrList
+    (list "final_rss_mb" "final_pss_mb" "final_vmhwm_mb" "peak_rss_mb" "peak_pss_mb" "peak_vmhwm_mb"))
+
+  ;; Required positive finite metrics for every workload.
+  (def- required-workload-metrics ((wname str)) -> core/StrList
+    (let ((base (list "wall_s" "out_tok_s" "ttft_p50_ms" "ttft_p99_ms"
+                      "tpot_p50_ms" "tpot_p99_ms" "peak_rss_mb" "peak_pss_mb" "peak_vmhwm_mb")))
+      (if (equal wname "W4")
+        (append base (list "qps" "chunk_tpot_p50_ms" "chunk_tpot_p99_ms"))
+        base)))
+
+  ;; All checked positive finite workload metrics whenever present.
+  (def- all-checked-workload-metrics () -> core/StrList
+    (list "wall_s" "qps" "exact_span_s" "offered_qps" "peak_vmhwm_mb"
+          "final_rss_mb" "final_pss_mb" "final_vmhwm_mb" "peak_rss_mb" "peak_pss_mb"
+          "out_tok_s" "ttft_p50_ms" "ttft_p99_ms" "tpot_p50_ms" "tpot_p99_ms"
+          "chunk_tpot_p50_ms" "chunk_tpot_p99_ms" "models_200_ms" "first_token_ms"))
+
+  ;; Safe repr for diagnostics (avoids printing huge BigInts).
+  (def- safe-repr ((v (? core/JVal))) -> str
+    (if (null v)
+      "None"
+      (match v
+        ((core/JNull) "None")
+        ((core/JBool b) (if b "True" "False"))
+        ((core/JInt n)
+         (if (or (> n 1000000000000000000) (< n -1000000000000000000))
+           "<int out of safe finite range>"
+           (str n)))
+        ((core/JFloat x)
+          (cond
+            ((core/f64-finite? x) (f64->str x))
+            ((not (f64= x x)) "nan")
+            ((f64> x 0.0) "inf")
+            (t "-inf")))
+        ((core/JStr s) (cat "'" s "'"))
+        (_ (core/jencode-compact v)))))
+
+  ;; True when JVal is a finite number (int with |v| <= 10^18, or finite f64; booleans are false).
+  (def is-valid-finite-num ((v (? core/JVal))) -> bool
+    (if (null v)
+      nil
+      (match v
+        ((core/JInt n) (and (>= n -1000000000000000000) (<= n 1000000000000000000)))
+        ((core/JFloat x) (core/f64-finite? x))
+        (_ nil))))
+
+  ;; True when JVal is a finite number strictly > 0.
+  (def is-valid-pos-finite ((v (? core/JVal))) -> bool
+    (if (null v)
+      nil
+      (match v
+        ((core/JInt n) (and (> n 0) (<= n 1000000000000000000)))
+        ((core/JFloat x) (and (core/f64-finite? x) (f64> x 0.0)))
+        (_ nil))))
+
+  ;; Validate JVal as an exact integer in [min-val, max-val] BEFORE arithmetic; returns exact int or nil.
+  (def is-valid-safe-int ((v (? core/JVal)) (min-val int) (max-val int)) -> (? int)
+    (if (null v)
+      nil
+      (match v
+        ((core/JInt n)
+         (if (and (>= n -1000000000000000000) (<= n 1000000000000000000) (>= n min-val) (<= n max-val))
+           n
+           nil))
+        ((core/JFloat x)
+         (if (and (core/f64-finite? x) (f64= (f64-floor x) x))
+           (match (rat/rat-from-f64 x)
+             ((res/Err _e) nil)
+             ((res/Ok r)
+              (let ((num (rat/rat-num r)) (den (rat/rat-den r)))
+                (if (and (= den 1) (>= num -1000000000000000000) (<= num 1000000000000000000)
+                         (>= num min-val) (<= num max-val))
+                  num
+                  nil))))
+           nil))
+        (_ nil))))
+
+  ;; Convert validated finite JVal to f64.
+  (def- jval-to-f64 ((v core/JVal)) -> (? f64)
+    (match v
+      ((core/JFloat x) (if (core/f64-finite? x) x nil))
+      ((core/JInt n)
+       (if (and (>= n -1000000000000000000) (<= n 1000000000000000000))
+         (match (rat/rat-to-f64 (rat/rat-from-int n)) ((res/Ok x) x) ((res/Err _e) nil))
+         nil))
+      (_ nil)))
+
+  ;; Convert positive finite JVal into exact positive Rat (zero float rounding drift).
+  (def- pos-jval-to-rat ((v (? core/JVal))) -> (? rat/Rat)
+    (if (null v)
+      nil
+      (match v
+        ((core/JInt n)
+         (if (and (> n 0) (<= n 1000000000000000000)) (rat/rat-from-int n) nil))
+        ((core/JFloat x)
+         (if (and (core/f64-finite? x) (f64> x 0.0))
+           (match (rat/rat-from-f64 x) ((res/Ok r) r) ((res/Err _e) nil))
+           nil))
+        (_ nil))))
+
+  ;; Corpus reference prompt-token mean as an exact rational. The corpus builder
+  ;; writes one shape, {"sum_tokens": s, "num_reqs": c}, so that's all this reads.
+  (def parse-ref-prompt-fraction ((exp-raw (? core/JVal))) -> (? rat/Rat)
+    (if (null exp-raw)
+      nil
+      (let ((sum-t (is-valid-safe-int (core/jobj-get exp-raw "sum_tokens") 1 1000000000000))
+            (cnt (is-valid-safe-int (core/jobj-get exp-raw "num_reqs") 1 1000000000)))
+        (if (and (not (null sum-t)) (not (null cnt)))
+          (match (rat/rat-make sum-t cnt) ((res/Ok r) r) ((res/Err _e) nil))
+          nil))))
+
+  ;; Compute exact trial prompt-token mean as BigInt Rat (zero float drift whenever total_prompt_tokens present).
+  (def extract-exact-prompt-mean ((wdata core/JVal)) -> (? rat/Rat)
+    (if (core/jobj-has? wdata "total_prompt_tokens")
+      (if (not (core/jobj-has? wdata "total_reqs"))
+        nil
+        (let ((tpt (is-valid-safe-int (core/jobj-get wdata "total_prompt_tokens") 1 1000000000000))
+              (tr (is-valid-safe-int (core/jobj-get wdata "total_reqs") 1 1000000000)))
+          (if (and (not (null tpt)) (not (null tr)))
+            (match (rat/rat-make tpt tr) ((res/Ok r) r) ((res/Err _e) nil))
+            nil)))
+      (pos-jval-to-rat (core/jobj-get wdata "avg_prompt_tokens"))))
+
+  ;; Recursive non-finite & huge-int scanner across an entire JVal tree (returns reversed reasons onto acc).
+  (def- scan-non-finite-list ((xs (list core/JVal)) (path str) (idx i64) (acc core/StrList)) -> core/StrList
+    (if (null xs)
+      acc
+      (scan-non-finite-list (cdr xs) path (fx+ idx 1)
+        (scan-non-finite-go (car xs) (cat path "[" (str idx) "]") acc))))
+
+  ;; Scan all key-value entries of a JObj recursively for non-finite floats or out-of-range integers.
+  (def- scan-non-finite-obj ((xs (list (pair str core/JVal))) (path str) (acc core/StrList)) -> core/StrList
+    (if (null xs)
+      acc
+      (let* ((p (car xs))
+             (sub-p (if (equal path "") (car p) (cat path "." (car p)))))
+        (scan-non-finite-obj (cdr xs) path (scan-non-finite-go (cdr p) sub-p acc)))))
+
+  ;; Recursive non-finite float and huge-integer scanner dispatching on JVal constructor.
+  (def- scan-non-finite-go ((obj core/JVal) (path str) (acc core/StrList)) -> core/StrList
+    (match obj
+      ((core/JNull) acc)
+      ((core/JBool _b) acc)
+      ((core/JStr _s) acc)
+      ((core/JInt n)
+       (if (or (> n 1000000000000000000) (< n -1000000000000000000))
+         (cons (cat path ": integer out of safe finite range") acc)
+         acc))
+      ((core/JFloat x)
+       (if (core/f64-finite? x)
+         acc
+         (cons (cat path "=" (safe-repr obj) " is non-finite (NaN/Inf)") acc)))
+      ((core/JArr xs) (scan-non-finite-list xs path 0 acc))
+      ((core/JObj xs) (scan-non-finite-obj xs path acc))))
+
+  ;; Scan JVal recursively for NaN, Inf, or |int| > 10^18.
+  (def scan-non-finite ((obj core/JVal) (path str)) -> core/StrList
+    (reverse (scan-non-finite-go obj path nil)))
+
+  ;; Append unique elements of src onto dst.
+  (def- append-uniq ((dst core/StrList) (src core/StrList)) -> core/StrList
+    (if (null src)
+      dst
+      (let ((x (car src)))
+        (append-uniq (if (core/str-in-list? x dst) dst (append dst (list x))) (cdr src)))))
+
+  ;; Validate required positive finite fields on JObj m.
+  (def- check-pos-fields ((m core/JVal) (pfx str) (fields core/StrList) (only-present bool)
+                          (skip core/StrList) (acc core/StrList)) -> core/StrList
+    (if (null fields)
+      acc
+      (let ((f (car fields)))
+        (if (or (core/str-in-list? f skip) (and only-present (not (core/jobj-has? m f))))
+          (check-pos-fields m pfx (cdr fields) only-present skip acc)
+          (let ((v (core/jobj-get m f)))
+            (if (is-valid-pos-finite v)
+              (check-pos-fields m pfx (cdr fields) only-present skip acc)
+              (check-pos-fields m pfx (cdr fields) only-present skip
+                (cons (cat pfx "." f "=" (safe-repr v) " is not finite > 0") acc))))))))
+
+  ;; Format exact Rat as 4-decimal fixed string for prompt parity diagnostics.
+  (def- rat-fmt4 ((r rat/Rat)) -> str
+    (match (rat/rat-to-f64 r)
+      ((res/Ok fv) (fmt-f64-fixed fv 4 nil))
+      ((res/Err _e) (rat/rat-to-str r))))
+
+  ;; Validate W3 prefix-cache equal-work gate (exact ceil(0.8 * 2048 * total_reqs) = (8192 * total_reqs + 4) / 5).
+  (def- validate-w3-gate ((trial core/JVal) (wdata core/JVal) (t-reqs (? int)) (acc core/StrList)) -> core/StrList
+    (let* ((p-ok (let ((v (core/jobj-get wdata "prime_ok")))
+                   (and (not (null v)) (match v ((core/JBool b) b) (_ nil)))))
+           (r1 (if p-ok
+                 acc
+                 (cons (cat "W3: prime request failed (" (core/jstr-or wdata "prime_err" "prime_ok!=True") ")") acc)))
+           (pct-v (or (core/jobj-get wdata "prime_completion_tokens") (core/JInt 0)))
+           (pct (is-valid-safe-int pct-v 1 1000000000))
+           (r2 (if (not (null pct))
+                 r1
+                 (cons (cat "W3: prime_completion_tokens=" (safe-repr pct-v) " is not a safe integer in [1, 10^9]") r1)))
+           (tc-v (or (core/jobj-get wdata "total_cached_tokens") (core/JInt 0)))
+           (tc (is-valid-safe-int tc-v 0 1000000000))
+           (r3 (if (not (null tc))
+                 r2
+                 (cons (cat "W3: total_cached_tokens=" (safe-repr tc-v) " is not a safe integer in [0, 10^9]") r2)))
+           (has-sc (core/jobj-has? wdata "server_cached_tokens"))
+           (sc-v (core/jobj-get wdata "server_cached_tokens"))
+           (sc (if has-sc (is-valid-safe-int sc-v 0 1000000000) 0))
+           (sc-ok (or (not has-sc) (not (null sc))))
+           (r4 (if sc-ok
+                 r3
+                 (cons (cat "W3: server_cached_tokens=" (safe-repr sc-v) " is not a safe integer in [0, 10^9]") r3))))
+      (if (and (not (null t-reqs)) (not (null tc)) sc-ok)
+        (let* ((sc-int (if (null sc) 0 sc))
+               (min-cached (/ (+ (* 8192 t-reqs) 4) 5))
+               (eng (core/jstr-or trial "engine" ""))
+               (eff (if (or (equal eng "vllm") (equal eng "sglang"))
+                      (if (> sc-int tc) sc-int tc)
+                      tc)))
+          (if (< eff min-cached)
+            (cons (cat "W3: insufficient prefix cache hits (effective_cached=" (str eff)
+                       " [total_cached_tokens=" (str tc) ", server_cached_tokens=" (str sc-int)
+                       "] < " (str min-cached) ")")
+                  r4)
+            r4))
+        r4)))
+
+  ;; Validate one workload entry inside a trial against all equal-work and finite-metric gates.
+  ;; Unconditionally requires the planned total_reqs when the corpus reference gives one, plus
+  ;; error_rate == 0, error_reqs == 0, exact_max_tok_reqs == total_reqs,
+  ;; and total_output_tokens == total_reqs * authoritative max_tokens (never allowing workload-local max_tokens
+  ;; to relax the requested CLI budget).
+  (def- validate-one-workload ((trial core/JVal) (wname str) (wmap core/JVal)
+                               (expected-prompt-avg (? (map str core/JVal)))
+                               (req-mt (? int)) (eff-max-tok (? int)) (acc core/StrList)) -> core/StrList
+    (let ((wopt (core/jobj-get wmap wname)))
+      (if (or (null wopt) (match wopt ((core/JObj _xs) nil) (_ t)))
+        (cons (cat wname ": missing workload data") acc)
+        (let* ((wdata wopt)
+               (req-f (required-workload-metrics wname))
+               (r1 (check-pos-fields wdata wname req-f nil nil acc))
+               (r2 (check-pos-fields wdata wname (all-checked-workload-metrics) t req-f r1))
+               ;; Unconditionally require total_reqs in [1, 10^9]
+               (t-reqs (is-valid-safe-int (core/jobj-get wdata "total_reqs") 1 1000000000))
+               (r3 (cond
+                     ((null t-reqs)
+                      (cons (cat wname ": total_reqs=" (safe-repr (core/jobj-get wdata "total_reqs"))
+                                 " is not a safe integer in [1, 10^9]") r2))
+                     ((and (not (null expected-prompt-avg)) (has expected-prompt-avg wname)
+                           (core/jobj-has? (get expected-prompt-avg wname) "num_reqs"))
+                      (let ((planned (is-valid-safe-int
+                                       (core/jobj-get (get expected-prompt-avg wname) "num_reqs")
+                                       1 1000000000)))
+                        (cond
+                          ((null planned)
+                           (cons (cat wname ": planned num_reqs is not a safe integer in [1, 10^9]") r2))
+                          ((not (= t-reqs planned))
+                           (cons (cat wname ": total_reqs=" (str t-reqs) " != planned " (str planned)) r2))
+                          (t r2))))
+                     (t r2)))
+               ;; Unconditionally require error_rate == 0.0
+               (r4 (let* ((has-er (core/jobj-has? wdata "error_rate"))
+                          (erv (core/jobj-get wdata "error_rate"))
+                          (er-ok (and has-er
+                                      (is-valid-finite-num erv)
+                                      (let ((fv (if (null erv) nil (jval-to-f64 erv))))
+                                        (and (not (null fv)) (f64= fv 0.0))))))
+                     (if er-ok
+                       r3
+                       (cons (cat wname ": error_rate=" (safe-repr erv) " err="
+                                  (safe-repr (core/jobj-get wdata "sample_err"))) r3))))
+               ;; Unconditionally require error_reqs == 0
+               (r5 (let* ((has-eq (core/jobj-has? wdata "error_reqs"))
+                          (eqv (core/jobj-get wdata "error_reqs")))
+                     (if (and has-eq (not (null (is-valid-safe-int eqv 0 0))))
+                       r4
+                       (cons (cat wname ": error_reqs=" (safe-repr eqv) " err="
+                                  (safe-repr (core/jobj-get wdata "sample_err"))) r4))))
+               ;; Unconditionally require exact_max_tok_reqs == total_reqs
+               (r6 (let* ((has-emr (core/jobj-has? wdata "exact_max_tok_reqs"))
+                          (emrv (core/jobj-get wdata "exact_max_tok_reqs"))
+                          (emr (if has-emr (is-valid-safe-int emrv 1 1000000000) nil)))
+                     (cond
+                       ((null emr)
+                        (cons (cat wname ": exact_max_tok_reqs=" (safe-repr emrv)
+                                   " is not a safe integer in [1, 10^9]") r5))
+                       ((and (not (null t-reqs)) (not (= emr t-reqs)))
+                        (cons (cat wname ": exact_max_tok_reqs=" (str emr) "/" (str t-reqs)) r5))
+                       (t r5))))
+               ;; Validate optional workload-local max_tokens, NEVER letting it override requested CLI req-mt
+               (wmt-res (if (core/jobj-has? wdata "max_tokens")
+                          (let* ((wmtv (core/jobj-get wdata "max_tokens"))
+                                 (wmt (is-valid-safe-int wmtv 1 1000000)))
+                            (cond
+                              ((null wmt)
+                               (cons req-mt
+                                     (cons (cat wname ": max_tokens=" (safe-repr wmtv)
+                                                " is not a safe integer in [1, 10^6]") r6)))
+                              ((and (not (null req-mt)) (not (= wmt req-mt)))
+                               (cons req-mt
+                                     (cons (cat wname ": max_tokens=" (str wmt)
+                                                " != requested " (str req-mt)) r6)))
+                              (t (cons (if (not (null req-mt)) req-mt wmt) r6))))
+                          (cons eff-max-tok r6)))
+               (budget-mt (car wmt-res))
+               (r7 (cdr wmt-res))
+               ;; Unconditionally require total_output_tokens == total_reqs * authoritative budget-mt
+               (r8 (let* ((tov (core/jobj-get wdata "total_output_tokens"))
+                          (tot-out (is-valid-safe-int tov 1 1000000000000000)))
+                     (cond
+                       ((null tot-out)
+                        (cons (cat wname ": total_output_tokens=" (safe-repr tov)
+                                   " is not a safe integer in [1, 10^15]") r7))
+                       ((and (not (null t-reqs)) (not (null budget-mt)))
+                        (let ((exp-out (* t-reqs budget-mt)))
+                          (if (not (= tot-out exp-out))
+                            (cons (cat wname ": total_output_tokens=" (str tot-out) " != " (str exp-out)) r7)
+                            r7)))
+                       (t r7))))
+               (r9 (if (and (core/jobj-has? wdata "avg_prompt_tokens")
+                            (not (is-valid-pos-finite (core/jobj-get wdata "avg_prompt_tokens"))))
+                     (cons (cat wname ".avg_prompt_tokens=" (safe-repr (core/jobj-get wdata "avg_prompt_tokens"))
+                                " is not finite > 0") r8)
+                     r8))
+               (exact-pt (extract-exact-prompt-mean wdata))
+               (r10 (cond
+                      ((null exact-pt)
+                       (cond
+                         ((core/jobj-has? wdata "total_prompt_tokens")
+                          (cons (cat wname ": invalid total_prompt_tokens="
+                                     (safe-repr (core/jobj-get wdata "total_prompt_tokens"))
+                                     " or total_reqs=" (safe-repr (core/jobj-get wdata "total_reqs"))) r9))
+                         ((not (core/jobj-has? wdata "avg_prompt_tokens"))
+                          (cons (cat wname ".avg_prompt_tokens=None is not finite > 0") r9))
+                         (t r9)))
+                      ((not (null expected-prompt-avg))
+                       (if (has expected-prompt-avg wname)
+                         (let* ((exp-raw (get expected-prompt-avg wname))
+                                (exp-frac (parse-ref-prompt-fraction exp-raw)))
+                           (if (null exp-frac)
+                             (cons (cat wname ": expected_prompt_avg=" (safe-repr exp-raw) " is not finite > 0") r9)
+                             (let ((diff (rat/rat-abs (rat/rat-sub exact-pt exp-frac))))
+                               (if (fx> (rat/rat-cmp diff (rat/rat-one)) 0)
+                                 (cons (cat wname ": avg_prompt_tokens=" (rat-fmt4 exact-pt)
+                                            " deviates from reference corpus " (rat-fmt4 exp-frac) " by > 1.0") r9)
+                                 r9))))
+                         r9))
+                      (t r9))))
+          (if (equal wname "W3")
+            (validate-w3-gate trial wdata t-reqs r10)
+            r10)))))
+
+  ;; Iterate over all workloads to validate inside one trial.
+  (def- validate-workloads-loop ((trial core/JVal) (wls core/StrList) (wmap core/JVal)
+                                 (exp-pt (? (map str core/JVal))) (req-mt (? int))
+                                 (eff-max (? int)) (acc core/StrList)) -> core/StrList
+    (if (null wls)
+      acc
+      (validate-workloads-loop trial (cdr wls) wmap exp-pt req-mt eff-max
+        (validate-one-workload trial (car wls) wmap exp-pt req-mt eff-max acc))))
+
+  ;; Strict per-trial validation BEFORE averaging or assigning any verdict (matching run_abba.py).
+  (def validate-trial-metrics-and-gates ((trial core/JVal) (workloads-run (? core/StrList))
+                                         (expected-prompt-avg (? (map str core/JVal)))
+                                         (max-tokens (? int))) -> core/StrList
+    (let* ((r0 (scan-non-finite-go trial "trial" nil))
+           (req-mt (if (null max-tokens) nil (is-valid-safe-int (core/JInt max-tokens) 1 1000000)))
+           (r1 (if (and (not (null max-tokens)) (null req-mt))
+                 (cons (cat "trial.max_tokens=" (safe-repr (core/JInt max-tokens))
+                            " is not a safe integer in [1, 10^6]") r0)
+                 r0))
+           (tmt-res
+             (cond
+               ((core/jobj-has? trial "max_tokens")
+                (let* ((tv (core/jobj-get trial "max_tokens"))
+                       (tmt (is-valid-safe-int tv 1 1000000)))
+                  (cond
+                    ((null tmt)
+                     (cons nil (cons (cat "trial.max_tokens=" (safe-repr tv)
+                                          " is not a safe integer in [1, 10^6]") r1)))
+                    ((and (not (null req-mt)) (not (= tmt req-mt)))
+                     (cons tmt (cons (cat "driver max_tokens=" (str tmt) " != requested " (str req-mt)) r1)))
+                    (t (cons tmt r1)))))
+               ((not (null req-mt))
+                (cons nil (cons (cat "driver max_tokens=None != requested " (str req-mt)) r1)))
+               (t (cons nil r1))))
+           (trial-mt (car tmt-res))
+           (r2 (cdr tmt-res))
+           (eff-mt (if (not (null req-mt)) req-mt trial-mt))
+           (r3 (check-pos-fields trial "startup" (required-startup-metrics) nil nil r2))
+           (r4 (check-pos-fields trial "trial" (positive-trial-metrics) t (required-startup-metrics) r3))
+           (wopt (core/jobj-get trial "workloads")))
+      (if (or (null wopt)
+              (match wopt
+                ((core/JObj xs) (null xs))
+                (_ t)))
+        (reverse (cons "no workloads recorded" r4))
+        (let* ((wkeys (core/jobj-keys wopt))
+               (wls (append-uniq (if (null workloads-run) nil workloads-run) wkeys)))
+          (reverse (validate-workloads-loop trial wls wopt expected-prompt-avg req-mt eff-mt r4))))))
+
+  ;; Extract string list from JArr of JStr.
+  (def- jarr-to-strs ((v (? core/JVal)) (acc core/StrList)) -> core/StrList
+    (if (null v)
+      nil
+      (match v
+        ((core/JArr xs) (jarr-strs-loop xs acc))
+        (_ nil))))
+
+  ;; Collect JStr items from a list of JVals into StrList.
+  (def- jarr-strs-loop ((xs (list core/JVal)) (acc core/StrList)) -> core/StrList
+    (if (null xs)
+      (reverse acc)
+      (match (car xs)
+        ((core/JStr s) (jarr-strs-loop (cdr xs) (cons s acc)))
+        (_ (jarr-strs-loop (cdr xs) acc)))))
+
+  ;; Pre-verdict validation across ALL trials; returns (pair any-disqualified updated-trials).
+  (def- validate-all-loop ((trials (list core/JVal)) (wls (? core/StrList))
+                           (exp-pt (? (map str core/JVal))) (max-tok (? int))
+                           (any-disq bool) (acc (list core/JVal))) -> (pair bool (list core/JVal))
+    (if (null trials)
+      (cons any-disq (reverse acc))
+      (let* ((tr (car trials))
+             (reasons (validate-trial-metrics-and-gates tr wls exp-pt max-tok))
+             (existing (jarr-to-strs (core/jobj-get tr "disqualified_reasons") nil))
+             (merged (append-uniq existing reasons))
+             (prev-disq (core/jbool-or tr "disqualified" nil))
+             (now-disq (or prev-disq (not (null reasons))))
+             (tr2 (if (not (null reasons))
+                    (core/jobj-put (core/jobj-put tr "disqualified_reasons" (core/strs-to-jarr merged nil))
+                                   "disqualified" (core/JBool t))
+                    tr)))
+        (validate-all-loop (cdr trials) wls exp-pt max-tok (or any-disq now-disq) (cons tr2 acc)))))
+
+  ;; Validate all trials, mutating disqualified/disqualified_reasons functionally on returned list.
+  (def validate-all-trial-metrics ((trials (list core/JVal)) (workloads-run (? core/StrList))
+                                   (expected-prompt-avg (? (map str core/JVal)))
+                                   (max-tokens (? int))) -> (pair bool (list core/JVal))
+    (validate-all-loop trials workloads-run expected-prompt-avg max-tokens nil nil))
+
+  ;; ---- Exact Paired Block-Difference Statistics (df = N - 1, 95% Student's t-CI) ----
+
+  ;; Lookup exact two-tailed 95% Student's t critical value t_{0.975, df} matching run_abba.py T_CRIT_95.
+  (def- t-crit-exact ((df i64)) -> (? f64)
+    (case df
+      (1 12.706204736432095)
+      (2 4.302652729911275)
+      (3 3.182446305284263)
+      (4 2.7764451051977987)
+      (5 2.5705818366147395)
+      (6 2.4469118487916806)
+      (7 2.3646242510102993)
+      (8 2.3060041350333704)
+      (9 2.2621571627409915)
+      (10 2.2281388519649385)
+      (14 2.1447866879169273)
+      (19 2.093024054408263)
+      (29 2.045229642132703)
+      (else nil)))
+
+  ;; Linear interpolation between adjacent T_CRIT_95 table knots.
+  (def- t-crit-interp ((df i64) (ks (list i64))) -> f64
+    (if (or (null ks) (null (cdr ks)))
+      1.96
+      (let ((lo (car ks)) (hi (car (cdr ks))))
+        (if (and (fx< lo df) (fx< df hi))
+          (let* ((vlo (or (t-crit-exact lo) 1.96))
+                 (vhi (or (t-crit-exact hi) 1.96))
+                 (frac (f64/ (f64 (fx- df lo)) (f64 (fx- hi lo)))))
+            (f64+ vlo (f64* frac (f64- vhi vlo))))
+          (t-crit-interp df (cdr ks))))))
+
+  ;; Exact two-tailed 95% Student's t critical value for df (exact table + interpolation + asymptotic).
+  (def get-t-crit-95 ((df i64)) -> f64
+    (let ((hit (t-crit-exact df)))
+      (cond
+        ((not (null hit)) hit)
+        ((fx> df 29) (f64+ 1.959963984540054 (f64/ 2.372 (f64 df))))
+        (t (t-crit-interp df (list 1 2 3 4 5 6 7 8 9 10 14 19 29))))))
+
+  ;; Disqualified CI JObj matching run_abba.py _disqualified_ci.
+  (def disqualified-ci ((n i64)) -> core/JVal
+    (core/JObj (list (cons "n" (core/JInt n))
+                     (cons "df" (core/JInt (if (fx> n 0) (fx- n 1) 0)))
+                     (cons "mean_pct" (core/JNull))
+                     (cons "sd_pct" (core/JNull))
+                     (cons "ci_low_pct" (core/JNull))
+                     (cons "ci_high_pct" (core/JNull))
+                     (cons "block_diffs_pct" (core/JArr nil))
+                     (cons "non_finite" (core/JBool t))
+                     (cons "status" (core/JStr "DISQUALIFIED")))))
+
+  ;; Absolute value of finite f64.
+  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Neumaier compensated sum over finite f64 list (matches CPython 3.12+ builtin sum for cancellation-heavy inputs).
+  (def- sum-finite-f64s ((xs (list f64)) (s f64) (c f64)) -> (? f64)
+    (if (null xs)
+      (let ((tot (f64+ s c)))
+        (if (core/f64-finite? tot) tot nil))
+      (let ((x (car xs)))
+        (if (not (core/f64-finite? x))
+          nil
+          (let* ((t1 (f64+ s x))
+                 (c1 (if (not (f64< (f64-abs s) (f64-abs x)))
+                       (f64+ c (f64+ (f64- s t1) x))
+                       (f64+ c (f64+ (f64- x t1) s)))))
+            (if (and (core/f64-finite? t1) (core/f64-finite? c1))
+              (sum-finite-f64s (cdr xs) t1 c1)
+              nil))))))
+
+  ;; Squared deviations around the mean, summed plainly as the Python loop did.
+  ;; Only the mean gets CPython's compensated sum, because sum() did that.
+  (def- sum-sq-dev ((xs (list f64)) (mean-d f64) (acc f64)) -> (? f64)
+    (if (null xs)
+      (if (core/f64-finite? acc) acc nil)
+      (let* ((delta (f64- (car xs) mean-d)) (sq (f64* delta delta)) (next (f64+ acc sq)))
+        (if (and (core/f64-finite? sq) (core/f64-finite? next))
+          (sum-sq-dev (cdr xs) mean-d next)
+          nil))))
+
+  ;; Round list of f64 values to 3 decimal places ties-to-even into JArr, returning nil if any non-finite.
+  (def- round3-jarr ((xs (list f64)) (acc (list core/JVal))) -> (? core/JVal)
+    (if (null xs)
+      (core/JArr (reverse acc))
+      (let ((rv (round-f64-ties-even (car xs) 3)))
+        (if (not (core/f64-finite? rv))
+          nil
+          (round3-jarr (cdr xs) (cons (core/JFloat rv) acc))))))
+
+  ;; Compute exact paired block-difference 95% Student's t-CI matching run_abba.py compute_paired_ci.
+  (def compute-paired-ci ((block-diffs (list f64)) (mean-a (? f64)) (mean-r (? f64)) (ratio (? f64))) -> core/JVal
+    (let* ((n (len block-diffs))
+           (extras-ok (and (or (null mean-a) (core/f64-finite? mean-a))
+                           (or (null mean-r) (core/f64-finite? mean-r))
+                           (or (null ratio) (core/f64-finite? ratio)))))
+      (cond
+        ((not extras-ok) (disqualified-ci n))
+        ((fx= n 0)
+         (core/JObj (list (cons "n" (core/JInt 0)) (cons "df" (core/JInt 0))
+                          (cons "mean_pct" (core/JFloat 0.0)) (cons "sd_pct" (core/JFloat 0.0))
+                          (cons "ci_low_pct" (core/JFloat 0.0)) (cons "ci_high_pct" (core/JFloat 0.0))
+                          (cons "block_diffs_pct" (core/JArr nil))
+                          (cons "non_finite" (core/JBool nil)) (cons "status" (core/JStr "OK")))))
+        (t
+         (let ((s (sum-finite-f64s block-diffs 0.0 0.0)))
+           (if (null s)
+             (disqualified-ci n)
+             (let ((mean-d (f64/ s (f64 n))))
+               (cond
+                 ((not (core/f64-finite? mean-d)) (disqualified-ci n))
+                 ((fx= n 1)
+                  (let ((mr (round-f64-ties-even mean-d 3))
+                        (da (round3-jarr block-diffs nil)))
+                    (if (or (not (core/f64-finite? mr)) (null da))
+                      (disqualified-ci 1)
+                      (core/JObj (list (cons "n" (core/JInt 1)) (cons "df" (core/JInt 0))
+                                       (cons "mean_pct" (core/JFloat mr)) (cons "sd_pct" (core/JFloat 0.0))
+                                       (cons "ci_low_pct" (core/JFloat mr)) (cons "ci_high_pct" (core/JFloat mr))
+                                       (cons "block_diffs_pct" da)
+                                       (cons "non_finite" (core/JBool nil)) (cons "status" (core/JStr "OK")))))))
+                 (t
+                  (let ((sq (sum-sq-dev block-diffs mean-d 0.0)))
+                    (if (null sq)
+                      (disqualified-ci n)
+                      (let ((var (f64/ sq (f64 (fx- n 1)))))
+                        (if (or (not (core/f64-finite? var)) (f64< var 0.0))
+                          (disqualified-ci n)
+                          (let* ((sd (f64sqrt var))
+                                 (tc (get-t-crit-95 (fx- n 1)))
+                                 (half (f64* tc (f64/ sd (f64sqrt (f64 n)))))
+                                 (lo (f64- mean-d half))
+                                 (hi (f64+ mean-d half))
+                                 (mr (round-f64-ties-even mean-d 3))
+                                 (sr (round-f64-ties-even sd 3))
+                                 (lor (round-f64-ties-even lo 3))
+                                 (hir (round-f64-ties-even hi 3))
+                                 (tcr (round-f64-ties-even tc 6))
+                                 (da (round3-jarr block-diffs nil)))
+                            (if (and (core/f64-finite? sd) (core/f64-finite? tc) (core/f64-finite? half)
+                                     (core/f64-finite? lo) (core/f64-finite? hi)
+                                     (core/f64-finite? mr) (core/f64-finite? sr)
+                                     (core/f64-finite? lor) (core/f64-finite? hir)
+                                     (core/f64-finite? tcr) (not (null da)))
+                              (core/JObj (list (cons "n" (core/JInt n))
+                                               (cons "df" (core/JInt (fx- n 1)))
+                                               (cons "t_crit_95" (core/JFloat tcr))
+                                               (cons "mean_pct" (core/JFloat mr))
+                                               (cons "sd_pct" (core/JFloat sr))
+                                               (cons "ci_low_pct" (core/JFloat lor))
+                                               (cons "ci_high_pct" (core/JFloat hir))
+                                               (cons "block_diffs_pct" da)
+                                               (cons "non_finite" (core/JBool nil))
+                                               (cons "status" (core/JStr "OK"))))
+                              (disqualified-ci n))))))))))))))))
+
+  ;; Replace "peak_" prefix with "final_" for fallback memory lookup when workloads map is empty.
+  (def- peak-to-final ((m str)) -> str
+    (if (and (fx>= (len m) 5) (string-eq-at m 0 "peak_"))
+      (cat "final_" (sub m 5 (len m)))
+      m))
+
+  ;; Scan all workloads in wmap for max of positive finite metric; returns nil if ANY workload is missing/bad.
+  (def- max-workload-metric ((entries (list (pair str core/JVal))) (metric str) (has-any bool) (best f64)) -> (? f64)
+    (if (null entries)
+      (if has-any best nil)
+      (let ((v (core/jobj-get (cdr (car entries)) metric)))
+        (if (not (is-valid-pos-finite v))
+          nil
+          (let ((fv (if (null v) nil (jval-to-f64 v))))
+            (if (null fv)
+              nil
+              (max-workload-metric (cdr entries) metric t (if (or (not has-any) (f64> fv best)) fv best))))))))
+
+  ;; Extract one positive finite metric value from a trial matching run_abba.py extract_trial_metric.
+  (def extract-trial-metric ((trial core/JVal) (scope str) (metric str)) -> (? f64)
+    (cond
+      ((equal scope "startup")
+       (let ((v (core/jobj-get trial metric)))
+         (if (is-valid-pos-finite v) (if (null v) nil (jval-to-f64 v)) nil)))
+      ((equal scope "memory")
+       (let ((wmap (core/jobj-get trial "workloads")))
+         (if (or (null wmap) (match wmap ((core/JObj xs) (null xs)) (_ t)))
+           (let ((v (core/jobj-get trial (peak-to-final metric))))
+             (if (is-valid-pos-finite v) (if (null v) nil (jval-to-f64 v)) nil))
+           (match wmap
+             ((core/JObj xs) (max-workload-metric xs metric nil 0.0))
+             (_ nil)))))
+      (t
+       (let* ((wmap (core/jobj-get trial "workloads"))
+              (w (if (null wmap) nil (core/jobj-get wmap scope)))
+              (v (if (null w) nil (core/jobj-get w metric))))
+         (if (is-valid-pos-finite v) (if (null v) nil (jval-to-f64 v)) nil)))))
+
+  ;; ---- Paired ABBA Block Analysis ----
+
+  ;; Complete result bundle from analyze-abba-blocks.
+  (struct AbbaAnalysis
+    (summary core/JVal)
+    (prompt-parity core/JVal)
+    (prompt-parity-ok bool)
+    (trials (list core/JVal))
+    (any-disqualified bool))
+
+  ;; ---- Trial Indexing ----
+
+  ;; Split a list into two halves for merge sort.
+  (def- split-halves ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs) (cons a b) (split-halves (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two ascending lists.
+  (def- merge-blocks ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx<= (car a) (car b)) (merge-blocks (cdr a) b (cons (car a) acc)))
+      (t (merge-blocks a (cdr b) (cons (car b) acc)))))
+
+  ;; Sort block ids in O(B log B). The CLI caps blocks, but this API doesn't.
+  (def- sort-blocks ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (split-halves xs nil nil)))
+        (merge-blocks (sort-blocks (car h)) (sort-blocks (cdr h)) nil))))
+
+  ;; Single-pass O(T) index bundle: distinct sorted blocks, (engine:block -> trials), and (engine -> trials).
+  (struct TrialIndex
+    (blocks (list i64))
+    (by-be (map str (list core/JVal)))
+    (by-eng (map str (list core/JVal))))
+
+  ;; Reverse every list value in a string-keyed trial bucket map in O(T).
+  (def- rev-buckets ((ks core/StrList) (m (map str (list core/JVal)))) -> (map str (list core/JVal))
+    (if (null ks)
+      m
+      (let ((k (car ks)))
+        (rev-buckets (cdr ks) (put m k (reverse (get m k)))))))
+
+  ;; Build TrialIndex in one O(T) pass over trials (eliminates quadratic rescanning across metrics/blocks).
+  (def- index-trials-loop ((trs (list core/JVal)) (seen-b (map i64 bool)) (bs (list i64))
+                           (by-be (map str (list core/JVal))) (by-eng (map str (list core/JVal)))) -> TrialIndex
+    (if (null trs)
+      (make-trialindex (sort-blocks bs)
+                       (rev-buckets (map-keys by-be) by-be)
+                       (rev-buckets (map-keys by-eng) by-eng))
+      (let* ((tr (car trs))
+             (bi (core/jint-or tr "block" 0))
+             (b64 (if (fixnump bi) bi 0))
+             (eng (core/jstr-or tr "engine" ""))
+             (bk (cell-key eng b64))
+             (has-b (has seen-b b64))
+             (seen-b2 (if has-b seen-b (put seen-b b64 t)))
+             (bs2 (if has-b bs (cons b64 bs)))
+             (by-be2 (put by-be bk (cons tr (map-get-or by-be bk nil))))
+             (by-eng2 (put by-eng eng (cons tr (map-get-or by-eng eng nil)))))
+        (index-trials-loop (cdr trs) seen-b2 bs2 by-be2 by-eng2))))
+
+  ;; Build TrialIndex from trials list in O(T + B log B).
+  (def- build-trial-index ((trials (list core/JVal))) -> TrialIndex
+    (index-trials-loop trials (map) nil (map) (map)))
+
+  ;; Sum a list of Rat values.
+  (def- rat-sum-list ((xs (list rat/Rat)) (acc rat/Rat)) -> rat/Rat
+    (if (null xs) acc (rat-sum-list (cdr xs) (rat/rat-add acc (car xs)))))
+
+  ;; Min and max of a non-empty list of Rat values.
+  (def- rat-minmax-loop ((xs (list rat/Rat)) (lo rat/Rat) (hi rat/Rat)) -> (pair rat/Rat rat/Rat)
+    (if (null xs)
+      (cons lo hi)
+      (let ((x (car xs)))
+        (rat-minmax-loop (cdr xs)
+          (if (fx< (rat/rat-cmp x lo) 0) x lo)
+          (if (fx> (rat/rat-cmp x hi) 0) x hi)))))
+
+  ;; Convert Rat to rounded f64 with exact ties-to-even at places digits.
+  (def- rat-round-f64 ((r rat/Rat) (places i64)) -> f64
+    (match (rat/rat-to-f64 r)
+      ((res/Ok fv) (round-f64-ties-even fv places))
+      ((res/Err _e) 0.0)))
+
+  ;; Collect exact Rat prompt means for one engine's indexed trial list on workload w.
+  (def- collect-eng-prompt-means ((eng-trials (list core/JVal)) (w str) (exp-ref (? rat/Rat))
+                                  (ok bool) (max-err rat/Rat) (pts (list rat/Rat)))
+    -> (tuple bool rat/Rat (list rat/Rat))
+    (if (null eng-trials)
+      (vec ok max-err (reverse pts))
+      (let* ((tr (car eng-trials))
+             (wmap (core/jobj-get tr "workloads")))
+        (if (and (not (null wmap)) (core/jobj-has? wmap w))
+          (let* ((wd (core/jobj-get wmap w))
+                 (fpt (if (null wd) nil (extract-exact-prompt-mean wd))))
+            (if (null fpt)
+              (collect-eng-prompt-means (cdr eng-trials) w exp-ref nil max-err pts)
+              (let* ((err (if (null exp-ref) (rat/rat-zero) (rat/rat-abs (rat/rat-sub fpt exp-ref))))
+                     (merr2 (if (fx> (rat/rat-cmp err max-err) 0) err max-err))
+                     (ok2 (and ok (or (null exp-ref) (fx<= (rat/rat-cmp err (rat/rat-one)) 0)))))
+                (collect-eng-prompt-means (cdr eng-trials) w exp-ref ok2 merr2 (cons fpt pts)))))
+          (collect-eng-prompt-means (cdr eng-trials) w exp-ref ok max-err pts)))))
+
+  ;; Compute exact prompt-token parity entry for one workload across all engines using O(1) engine index.
+  (def- check-workload-prompt-parity ((by-eng (map str (list core/JVal))) (engines core/StrList) (w str)
+                                      (exp-pt (? (map str core/JVal)))) -> (pair bool core/JVal)
+    (let* ((has-exp (if (not (null exp-pt)) (has exp-pt w) nil))
+           (exp-frac
+             (if (and (not (null exp-pt)) (has exp-pt w))
+               (parse-ref-prompt-fraction (get exp-pt w))
+               nil))
+           (ok0 (or (not has-exp) (not (null exp-frac)))))
+      (check-wl-engs-loop by-eng engines w exp-frac ok0 (rat/rat-zero) nil nil nil)))
+
+  ;; Fold all engines for one workload's prompt parity summary.
+  (def- check-wl-engs-loop ((by-eng (map str (list core/JVal))) (engs core/StrList) (w str) (exp-frac (? rat/Rat))
+                            (ok bool) (max-ref-err rat/Rat) (all-pts (list rat/Rat))
+                            (eng-means (list rat/Rat)) (per-eng (list (pair str core/JVal))))
+    -> (pair bool core/JVal)
+    (if (null engs)
+      (let* ((means-rev (reverse eng-means))
+             (has-means (not (null means-rev)))
+             (all-pos (and has-means (all-rats-pos? means-rev)))
+             (spread (if has-means
+                       (let ((mm (rat-minmax-loop (cdr means-rev) (car means-rev) (car means-rev))))
+                         (rat/rat-sub (cdr mm) (car mm)))
+                       (rat/rat-zero)))
+             (trial-spread (if (not (null all-pts))
+                             (let ((mm (rat-minmax-loop (cdr all-pts) (car all-pts) (car all-pts))))
+                               (rat/rat-sub (cdr mm) (car mm)))
+                             (rat/rat-zero)))
+             (ok-final (and ok all-pos (fx<= (rat/rat-cmp spread (rat/rat-one)) 0)))
+             (exp-jval (if (null exp-frac)
+                         (core/JNull)
+                         (match (rat/rat-to-f64 exp-frac)
+                           ((res/Ok fv) (core/JFloat fv))
+                           ((res/Err _e) (core/JNull))))))
+        (cons ok-final
+              (core/JObj (list (cons "avg_prompt_tokens_by_engine" (core/JObj (reverse per-eng)))
+                               (cons "expected_reference" exp-jval)
+                               (cons "max_ref_delta" (core/JFloat (rat-round-f64 max-ref-err 4)))
+                               (cons "max_trial_delta" (core/JFloat (rat-round-f64 trial-spread 4)))
+                               (cons "max_delta" (core/JFloat (rat-round-f64 spread 4)))))))
+      (let* ((e (car engs))
+             (er (collect-eng-prompt-means (map-get-or by-eng e nil) w exp-frac ok max-ref-err nil))
+             (ok1 (at er 0))
+             (merr1 (at er 1))
+             (pts (at er 2))
+             (mean-e (if (null pts)
+                       (rat/rat-zero)
+                       (match (rat/rat-div (rat-sum-list pts (rat/rat-zero)) (rat/rat-from-int (len pts)))
+                         ((res/Ok q) q)
+                         ((res/Err _e) (rat/rat-zero))))))
+        (check-wl-engs-loop by-eng (cdr engs) w exp-frac ok1 merr1
+                            (append pts all-pts)
+                            (cons mean-e eng-means)
+                            (cons (cons e (core/JFloat (rat-round-f64 mean-e 4))) per-eng)))))
+
+  ;; True when every Rat in xs is strictly > 0.
+  (def- all-rats-pos? ((xs (list rat/Rat))) -> bool
+    (cond ((null xs) t) ((fx<= (rat/rat-sign (car xs)) 0) nil) (t (all-rats-pos? (cdr xs)))))
+
+  ;; Compute prompt-token parity map across all executed workloads in O(W * T).
+  (def- build-prompt-parity-loop ((by-eng (map str (list core/JVal))) (engines core/StrList) (wls core/StrList)
+                                  (exp-pt (? (map str core/JVal))) (ok bool)
+                                  (acc (list (pair str core/JVal)))) -> (pair bool core/JVal)
+    (if (null wls)
+      (cons ok (core/JObj (reverse acc)))
+      (let ((r (check-workload-prompt-parity by-eng engines (car wls) exp-pt)))
+        (build-prompt-parity-loop by-eng engines (cdr wls) exp-pt (and ok (car r))
+                                  (cons (cons (car wls) (cdr r)) acc)))))
+
+  ;; Build ordered list of (pair scope metric) specs matching run_abba.py analyze_abba_blocks.
+  (def- build-metric-specs-wl ((wls core/StrList) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null wls)
+      (reverse acc)
+      (let* ((w (car wls))
+             (a1 (cons (cons w "tpot_p99_ms")
+                   (cons (cons w "tpot_p50_ms")
+                     (cons (cons w "ttft_p99_ms")
+                       (cons (cons w "ttft_p50_ms")
+                         (cons (cons w "out_tok_s") acc))))))
+             (a2 (if (equal w "W4")
+                   (cons (cons w "chunk_tpot_p99_ms") (cons (cons w "chunk_tpot_p50_ms") a1))
+                   a1)))
+        (build-metric-specs-wl (cdr wls) a2))))
+
+  ;; Build complete ordered list of startup, memory, and per-workload (scope . metric) specs.
+  (def- build-metric-specs ((wls core/StrList)) -> (list (pair str str))
+    (append (list (cons "startup" "models_200_ms")
+                  (cons "startup" "first_token_ms")
+                  (cons "memory" "peak_rss_mb")
+                  (cons "memory" "peak_pss_mb"))
+            (build-metric-specs-wl wls nil)))
+
+  ;; Extract and average metric over symmetric A-B-B-A occurrences in one (block, engine) cell.
+  ;; Returns #(ok mean-val any-disq-in-cell non-finite-hit).
+  (def- eval-cell-trials ((trs (list core/JVal)) (scope str) (metric str)
+                          (sum f64) (cnt i64) (bad bool) (disq bool)) -> (tuple bool f64 bool bool)
+    (if (null trs)
+      (if (or bad (fx= cnt 0))
+        (vec nil 0.0 (or bad disq) nil)
+        (let ((m (f64/ sum (f64 cnt))))
+          (if (core/f64-finite? m)
+            (vec t m disq nil)
+            (vec nil 0.0 t t))))
+      (let* ((tr (car trs))
+             (v (extract-trial-metric tr scope metric))
+             (td (core/jbool-or tr "disqualified" nil)))
+        (if (or (null v) (not (core/f64-finite? v)) (not (f64> v 0.0)))
+          (eval-cell-trials (cdr trs) scope metric sum cnt t (or disq td))
+          (eval-cell-trials (cdr trs) scope metric (f64+ sum v) (fx+ cnt 1) bad (or disq td))))))
+
+  ;; Per-block evaluated cell map for one (scope, metric): key "eng:block".
+  (struct MetricGrid
+    (vals (map str f64))
+    (disq (map str bool))
+    (any-bad bool)
+    (non-finite bool))
+
+  ;; Format unique map key "engine:block" for a (block, engine) trial bucket.
+  (def- cell-key ((e str) (b i64)) -> str (cat e ":" (str b)))
+
+  ;; Populate MetricGrid across all (block, engine) cells using O(1) pre-indexed by-be map.
+  (def- fill-grid-engs ((by-be (map str (list core/JVal))) (b i64) (engs core/StrList) (scope str) (metric str)
+                        (vm (map str f64)) (dm (map str bool)) (any-b bool) (nf bool)) -> MetricGrid
+    (if (null engs)
+      (make-metricgrid vm dm any-b nf)
+      (let* ((e (car engs))
+             (k (cell-key e b))
+             (trs (map-get-or by-be k nil)))
+        (if (null trs)
+          (fill-grid-engs by-be b (cdr engs) scope metric vm dm any-b nf)
+          (let* ((ev (eval-cell-trials trs scope metric 0.0 0 nil nil))
+                 (ok (at ev 0))
+                 (mv (at ev 1))
+                 (dq (at ev 2))
+                 (hit-nf (at ev 3))
+                 (vm2 (if ok (put vm k mv) vm))
+                 (dm2 (put dm k (or (not ok) dq))))
+            (fill-grid-engs by-be b (cdr engs) scope metric vm2 dm2 (or any-b (not ok)) (or nf hit-nf)))))))
+
+  ;; Populate MetricGrid over all blocks in linear O(B * E) time.
+  (def- fill-grid-blocks ((by-be (map str (list core/JVal))) (bs (list i64)) (engs core/StrList)
+                          (scope str) (metric str) (g MetricGrid)) -> MetricGrid
+    (if (null bs)
+      g
+      (let ((g2 (fill-grid-engs by-be (car bs) engs scope metric
+                                (metricgrid-vals g) (metricgrid-disq g)
+                                (metricgrid-any-bad g) (metricgrid-non-finite g))))
+        (fill-grid-blocks by-be (cdr bs) engs scope metric g2))))
+
+  ;; Compute overall mean across blocks for one engine. Returns #(has-val raw-mean jval-mean non-finite).
+  (def- engine-overall-mean ((e str) (bs (list i64)) (vm (map str f64)) (sum f64) (cnt i64))
+    -> (tuple bool f64 core/JVal bool)
+    (if (null bs)
+      (if (fx= cnt 0)
+        (vec nil 0.0 (core/JFloat 0.0) nil)
+        (let ((m (f64/ sum (f64 cnt))))
+          (if (core/f64-finite? m)
+            (vec t m (core/JFloat (round-f64-ties-even m 3)) nil)
+            (vec t (f64/ 0.0 0.0) (core/JNull) t))))
+      (let ((k (cell-key e (car bs))))
+        (if (has vm k)
+          (engine-overall-mean e (cdr bs) vm (f64+ sum (get vm k)) (fx+ cnt 1))
+          (engine-overall-mean e (cdr bs) vm sum cnt)))))
+
+  ;; Compute means map across all engines. Returns #(raw-map jval-entries non-finite).
+  (def- compute-engine-means ((engs core/StrList) (bs (list i64)) (vm (map str f64))
+                              (raw-m (map str (? f64))) (jents (list (pair str core/JVal))) (nf bool))
+    -> (tuple (map str (? f64)) (list (pair str core/JVal)) bool)
+    (if (null engs)
+      (vec raw-m (reverse jents) nf)
+      (let* ((e (car engs))
+             (r (engine-overall-mean e bs vm 0.0 0))
+             (rm (if (at r 3) nil (at r 1))))
+        (compute-engine-means (cdr engs) bs vm (put raw-m e rm) (cons (cons e (at r 2)) jents) (or nf (at r 3))))))
+
+  ;; Collect paired block percentage differences for alien vs rival rv.
+  ;; Returns #(diffs contrast-invalid contrast-non-finite).
+  (def- collect-rival-diffs ((rv str) (bs (list i64)) (g MetricGrid) (higher-better bool)
+                             (diffs (list f64)) (inv bool) (nf bool)) -> (tuple (list f64) bool bool)
+    (if (null bs)
+      (vec (reverse diffs) inv nf)
+      (let* ((b (car bs))
+             (ka (cell-key "alien" b))
+             (kr (cell-key rv b))
+             (vm (metricgrid-vals g))
+             (dm (metricgrid-disq g)))
+        (cond
+          ((or (not (has vm ka)) (not (has vm kr)))
+           (collect-rival-diffs rv (cdr bs) g higher-better diffs t nf))
+          ((or (map-get-or dm ka nil) (map-get-or dm kr nil))
+           (collect-rival-diffs rv (cdr bs) g higher-better diffs t nf))
+          (t
+           (let ((av (get vm ka)) (rv-val (get vm kr)))
+             (if (or (not (core/f64-finite? av)) (not (f64> av 0.0))
+                     (not (core/f64-finite? rv-val)) (not (f64> rv-val 0.0)))
+               (collect-rival-diffs rv (cdr bs) g higher-better diffs t t)
+               (let* ((bratio (f64/ av rv-val))
+                      (d (if higher-better
+                           (f64/ (f64* 100.0 (f64- av rv-val)) rv-val)
+                           (f64/ (f64* 100.0 (f64- rv-val av)) rv-val))))
+                 (if (or (not (core/f64-finite? bratio)) (not (core/f64-finite? d)))
+                   (collect-rival-diffs rv (cdr bs) g higher-better diffs t t)
+                   (collect-rival-diffs rv (cdr bs) g higher-better (cons d diffs) inv nf))))))))))
+
+  ;; Check whether a CI JObj is completely finite and non-disqualified.
+  (def- ci-finite-ok? ((ci core/JVal)) -> bool
+    (and (not (core/jbool-or ci "non_finite" nil))
+         (not (equal (core/jstr-or ci "status" "") "DISQUALIFIED"))
+         (is-valid-finite-num (core/jobj-get ci "ci_low_pct"))
+         (is-valid-finite-num (core/jobj-get ci "ci_high_pct"))
+         (is-valid-finite-num (core/jobj-get ci "mean_pct"))
+         (is-valid-finite-num (core/jobj-get ci "sd_pct"))))
+
+  ;; Evaluate contrasts across all rivals for one metric.
+  ;; Returns #(contrasts-entries win-all trailing-any invalid-any non-finite).
+  (def- eval-rivals-loop ((rivals core/StrList) (bs (list i64)) (nblocks i64) (g MetricGrid)
+                          (higher-better bool) (raw-m (map str (? f64)))
+                          (cents (list (pair str core/JVal)))
+                          (win-all bool) (trail-any bool) (inv-any bool) (nf bool))
+    -> (tuple (list (pair str core/JVal)) bool bool bool bool)
+    (if (null rivals)
+      (vec (reverse cents) win-all trail-any inv-any nf)
+      (let* ((rv (car rivals))
+             (ma (map-get-or raw-m "alien" nil))
+             (mr (map-get-or raw-m rv nil))
+             (base-nf (or (null ma) (null mr) (not (core/f64-finite? ma)) (not (core/f64-finite? mr))))
+             (ratio-res (if (and (not base-nf) (not (null ma)) (not (null mr)) (f64> ma 0.0) (f64> mr 0.0))
+                          (let ((q (f64/ ma mr)))
+                            (if (core/f64-finite? q) (cons q nil) (cons nil t)))
+                          (cons nil nil)))
+             (ov-ratio (car ratio-res))
+             (cnf0 (or base-nf (cdr ratio-res)))
+             (dr (collect-rival-diffs rv bs g higher-better nil nil cnf0))
+             (diffs (at dr 0))
+             (cinv (at dr 1))
+             (cnf (at dr 2))
+             (ci (if cnf (disqualified-ci (len diffs)) (compute-paired-ci diffs ma mr ov-ratio)))
+             (ci-ok (ci-finite-ok? ci))
+             (ci-n (core/jint-or ci "n" 0))
+             (cents2 (cons (cons (cat "alien_vs_" rv) ci) cents)))
+        (cond
+          ((or cnf (not ci-ok))
+           (eval-rivals-loop (cdr rivals) bs nblocks g higher-better raw-m cents2 nil trail-any inv-any t))
+          ((or cinv (< ci-n 2) (not (= ci-n nblocks)))
+           (eval-rivals-loop (cdr rivals) bs nblocks g higher-better raw-m cents2 nil trail-any t nf))
+          (t
+           (let* ((lo (core/jf64-or ci "ci_low_pct" 0.0))
+                  (hi (core/jf64-or ci "ci_high_pct" 0.0))
+                  (w2 (and win-all (core/f64-finite? lo) (core/f64-finite? hi) (f64> lo 0.0)))
+                  (t2 (or trail-any (and (core/f64-finite? hi) (f64< hi 0.0)))))
+             (eval-rivals-loop (cdr rivals) bs nblocks g higher-better raw-m cents2 w2 t2 inv-any nf)))))))
+
+  ;; Evaluate all (scope, metric) rows in linear O(M * B * E) time using pre-indexed by-be map.
+  ;; Returns #(summary-entries any-disq any-nf).
+  (def- eval-specs-loop ((specs (list (pair str str))) (by-be (map str (list core/JVal))) (bs (list i64))
+                         (engines core/StrList) (rivals core/StrList)
+                         (any-disq bool) (parity-ok bool) (any-nf bool)
+                         (acc (list (pair str core/JVal))))
+    -> (tuple (list (pair str core/JVal)) bool bool)
+    (if (null specs)
+      (vec (reverse acc) any-disq any-nf)
+      (let* ((sp (car specs))
+             (scope (car sp))
+             (metric (cdr sp))
+             (kname (cat scope "." metric))
+             (hb (metric-higher-is-better? metric))
+             (g (fill-grid-blocks by-be bs engines scope metric (make-metricgrid (map) (map) nil nil)))
+             (ad2 (or any-disq (metricgrid-any-bad g)))
+             (em (compute-engine-means engines bs (metricgrid-vals g) (map) nil (metricgrid-non-finite g)))
+             (raw-m (at em 0))
+             (jmeans (at em 1))
+             (nf1 (at em 2))
+             (nbs (len bs))
+             (inv0 (or (fx< nbs 2) (null rivals)))
+             (rr (eval-rivals-loop rivals bs nbs g hb raw-m nil t nil inv0 nf1))
+             (cents (at rr 0))
+             (win-all (at rr 1))
+             (trail-any (at rr 2))
+             (inv-any (at rr 3))
+             (nf2 (at rr 4))
+             (verdict (cond
+                        ((or ad2 (not parity-ok) nf2) "DISQUALIFIED")
+                        (inv-any "INVALID")
+                        (win-all "WIN_NO1")
+                        (trail-any "TRAILING")
+                        (t "TIE_OR_EQUIV")))
+             (entry (core/JObj (list (cons "scope" (core/JStr scope))
+                                     (cons "metric" (core/JStr metric))
+                                     (cons "higher_is_better" (core/JBool hb))
+                                     (cons "means" (core/JObj jmeans))
+                                     (cons "contrasts" (core/JObj cents))
+                                     (cons "verdict" (core/JStr verdict))))))
+        (eval-specs-loop (cdr specs) by-be bs engines rivals ad2 parity-ok (or any-nf nf2)
+                         (cons (cons kname entry) acc)))))
+
+  ;; Force every summary row verdict to "DISQUALIFIED" when any global disqualification triggered.
+  (def- force-disqualify-rows ((xs (list (pair str core/JVal))) (acc (list (pair str core/JVal))))
+    -> (list (pair str core/JVal))
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (force-disqualify-rows (cdr xs)
+          (cons (cons (car p) (core/jobj-put (cdr p) "verdict" (core/JStr "DISQUALIFIED"))) acc)))))
+
+  ;; Run full Gate B paired block-difference analysis matching run_abba.py analyze_abba_blocks in O(N).
+  (def analyze-abba-blocks ((trials (list core/JVal)) (rivals core/StrList) (workloads-run core/StrList)
+                            (expected-prompt-avg (? (map str core/JVal))) (max-tokens (? int))) -> AbbaAnalysis
+    (let* ((vr (validate-all-trial-metrics trials workloads-run expected-prompt-avg max-tokens))
+           (ad0 (car vr))
+           (trs (cdr vr))
+           (tidx (build-trial-index trs))
+           (blocks (trialindex-blocks tidx))
+           (by-be (trialindex-by-be tidx))
+           (by-eng (trialindex-by-eng tidx))
+           (engines (cons "alien" rivals))
+           (pr (build-prompt-parity-loop by-eng engines workloads-run expected-prompt-avg t nil))
+           (parity-ok (car pr))
+           (parity-jval (cdr pr))
+           (specs (build-metric-specs workloads-run))
+           (sr (eval-specs-loop specs by-be blocks engines rivals ad0 parity-ok nil nil))
+           (entries0 (at sr 0))
+           (ad1 (at sr 1))
+           (any-nf (at sr 2))
+           (global-disq (or ad1 (not parity-ok) any-nf))
+           (entries (if global-disq (force-disqualify-rows entries0 nil) entries0)))
+      (make-abbaanalysis (core/JObj entries) parity-jval parity-ok trs global-disq)))
+
+  ;; ---- Structured Report Builder & ASCII Bullet-List Formatter ----
+
+  ;; Count disqualified trials in list.
+  (def- count-disq-trials ((trs (list core/JVal)) (acc i64)) -> i64
+    (if (null trs) acc
+      (count-disq-trials (cdr trs) (if (core/jbool-or (car trs) "disqualified" nil) (fx+ acc 1) acc))))
+
+  ;; Convert expected_prompt_avg map entries into full-corpus report JObj maps (preserving all 7 workloads even for subsets).
+  (def- build-exp-avg-jobj ((wls core/StrList) (exp-pt (map str core/JVal))
+                            (avgs (list (pair str core/JVal))) (tots (list (pair str core/JVal))))
+    -> (pair core/JVal core/JVal)
+    (if (null wls)
+      (cons (core/JObj (reverse avgs)) (core/JObj (reverse tots)))
+      (let ((w (car wls)))
+        (if (not (has exp-pt w))
+          (build-exp-avg-jobj (cdr wls) exp-pt avgs tots)
+          (let* ((ent (get exp-pt w))
+                 (avg-v (or (core/jobj-get ent "ref_avg_prompt_tokens") (core/JFloat 0.0)))
+                 (st-v (or (core/jobj-get ent "sum_tokens") (core/JInt 0)))
+                 (nr-v (or (core/jobj-get ent "num_reqs") (core/JInt 0))))
+            (build-exp-avg-jobj (cdr wls) exp-pt
+              (cons (cons w avg-v) avgs)
+              (cons (cons w (core/JObj (list (cons "sum_tokens" st-v) (cons "num_reqs" nr-v)))) tots)))))))
+
+  ;; Build complete structured report JObj matching run_abba.py JSON schema (preserving all 7 full-corpus references).
+  (def build-full-report ((timestamp-utc str) (model-dir str) (blocks i64) (block-order core/StrList)
+                          (rivals core/StrList) (workloads core/StrList) (max-tokens i64)
+                          (poisson-qps f64) (prompts-sha str) (exp-pt (map str core/JVal))
+                          (alien-bin str) (alien-sha (? str)) (bench-bin str)
+                          (gpus (list core/GpuInfo)) (analysis AbbaAnalysis)) -> core/JVal
+    (let* ((trs (abbaanalysis-trials analysis))
+           (disq-cnt (count-disq-trials trs 0))
+           (exp-pair (build-exp-avg-jobj (core/all-workloads) exp-pt nil nil)))
+      (core/JObj
+        (list (cons "timestamp_utc" (core/JStr timestamp-utc))
+              (cons "model_dir" (core/JStr model-dir))
+              (cons "blocks" (core/JInt blocks))
+              (cons "block_order" (core/strs-to-jarr block-order nil))
+              (cons "rivals" (core/strs-to-jarr rivals nil))
+              (cons "workloads" (core/strs-to-jarr workloads nil))
+              (cons "max_tokens" (core/JInt max-tokens))
+              (cons "model_readiness_retry_ms" (core/JObj (list (cons "first_second" (core/JInt 2))
+                                                       (cons "after" (core/JInt 50)))))
+              (cons "poisson_qps" (core/JFloat poisson-qps))
+              (cons "prompts_sha256" (core/JStr prompts-sha))
+              (cons "expected_prompt_avg_tokens" (car exp-pair))
+              (cons "ref_prompt_totals" (cdr exp-pair))
+              (cons "alien_binary" (core/JStr alien-bin))
+              (cons "alien_binary_sha256" (if (null alien-sha) (core/JNull) (core/JStr alien-sha)))
+              (cons "bench_driver_bin" (core/JStr bench-bin))
+              (cons "gpus" (core/gpus-to-jval gpus))
+              (cons "disqualified_trials" (core/JInt disq-cnt))
+              (cons "prompt_parity_ok" (core/JBool (abbaanalysis-prompt-parity-ok analysis)))
+              (cons "prompt_token_parity" (abbaanalysis-prompt-parity analysis))
+              (cons "summary" (abbaanalysis-summary analysis))
+              (cons "trials" (core/JArr trs))))))
+
+  ;; Format a JVal numeric value cleanly for bullet display.
+  (def- fmt-report-val ((v core/JVal) (places i64)) -> str
+    (match v
+      ((core/JNull) "None")
+      ((core/JInt n) (str n))
+      ((core/JFloat x) (fmt-f64-clean x places))
+      ((core/JStr s) s)
+      ((core/JBool b) (if b "True" "False"))
+      (_ (core/jencode-compact v))))
+
+  ;; Format key=val pairs from JObj as comma-separated string.
+  (def- fmt-kv-entries ((xs (list (pair str core/JVal))) (places i64) (acc core/StrList)) -> str
+    (if (null xs)
+      (string-join (reverse acc) ", ")
+      (let ((p (car xs)))
+        (fmt-kv-entries (cdr xs) places (cons (cat (car p) "=" (fmt-report-val (cdr p) places)) acc)))))
+
+  ;; Format JArr of floats as "[a, b, c]".
+  (def- fmt-diffs-arr ((v (? core/JVal))) -> str
+    (if (null v)
+      "[]"
+      (match v
+        ((core/JArr xs) (cat "[" (fmt-diffs-items xs nil) "]"))
+        (_ "[]"))))
+
+  ;; Format block-diff numeric JVal items as comma-separated strings.
+  (def- fmt-diffs-items ((xs (list core/JVal)) (acc core/StrList)) -> str
+    (if (null xs)
+      (string-join (reverse acc) ", ")
+      (fmt-diffs-items (cdr xs) (cons (fmt-report-val (car xs) 3) acc))))
+
+  ;; Format prompt_token_parity bullet lines.
+  (def- fmt-parity-lines ((xs (list (pair str core/JVal))) (acc core/StrList)) -> core/StrList
+    (if (null xs)
+      acc
+      (let* ((p (car xs))
+             (w (car p))
+             (info (cdr p))
+             (by-e (core/jobj-get info "avg_prompt_tokens_by_engine"))
+             (per-e (if (null by-e) "" (match by-e ((core/JObj es) (fmt-kv-entries es 4 nil)) (_ ""))))
+             (md (or (core/jobj-get info "max_delta") (core/JFloat 0.0))))
+        (fmt-parity-lines (cdr xs)
+          (cons (cat "- " w ": " per-e " (max_delta=" (fmt-report-val md 4) ")") acc)))))
+
+  ;; Format contrasts bullets for one summary metric entry.
+  (def- fmt-contrast-lines ((xs (list (pair str core/JVal))) (acc core/StrList)) -> core/StrList
+    (if (null xs)
+      acc
+      (let* ((p (car xs))
+             (cname (car p))
+             (ci (cdr p))
+             (nf (core/jbool-or ci "non_finite" nil))
+             (mp (core/jobj-get ci "mean_pct"))
+             (lo (core/jobj-get ci "ci_low_pct"))
+             (hi (core/jobj-get ci "ci_high_pct"))
+             (df (core/jint-or ci "df" 0))
+             (is-bad (or nf (null mp) (null lo) (null hi)
+                         (match mp ((core/JNull) t) (_ nil))
+                         (match lo ((core/JNull) t) (_ nil))
+                         (match hi ((core/JNull) t) (_ nil)))))
+        (if is-bad
+          (fmt-contrast-lines (cdr xs)
+            (cons (cat "  - " cname ": DISQUALIFIED (non-finite statistic, df=" (str df) ")") acc))
+          (let ((mf (core/jf64-or ci "mean_pct" 0.0))
+                (lf (core/jf64-or ci "ci_low_pct" 0.0))
+                (hf (core/jf64-or ci "ci_high_pct" 0.0))
+                (bds (fmt-diffs-arr (core/jobj-get ci "block_diffs_pct"))))
+            (fmt-contrast-lines (cdr xs)
+              (cons (cat "  - " cname ": mean=" (fmt-f64-fixed mf 2 t) "%, 95% t-CI=["
+                         (fmt-f64-fixed lf 2 t) "%, " (fmt-f64-fixed hf 2 t) "%] (df="
+                         (str df) ", blocks=" bds ")")
+                    acc)))))))
+
+  ;; Format summary metric bullets.
+  (def- fmt-summary-lines ((xs (list (pair str core/JVal))) (acc core/StrList)) -> core/StrList
+    (if (null xs)
+      acc
+      (let* ((p (car xs))
+             (k (car p))
+             (entry (cdr p))
+             (verdict (core/jstr-or entry "verdict" "DISQUALIFIED"))
+             (means (core/jobj-get entry "means"))
+             (means-s (if (null means) "" (match means ((core/JObj ms) (fmt-kv-entries ms 3 nil)) (_ ""))))
+             (contrasts (core/jobj-get entry "contrasts"))
+             (a1 (cons (cat "  - Means: " means-s) (cons (cat "- " k " [" verdict "]:") acc)))
+             (a2 (if (null contrasts) a1 (match contrasts ((core/JObj cs) (fmt-contrast-lines cs a1)) (_ a1)))))
+        (fmt-summary-lines (cdr xs) a2))))
+
+  ;; Extract dynamic W4 prompt count from report ref_prompt_totals.W4.num_reqs (defaulting to 256 if absent).
+  (def- report-w4-n ((report core/JVal)) -> int
+    (let* ((rpt (core/jobj-get report "ref_prompt_totals"))
+           (w4 (if (null rpt) nil (core/jobj-get rpt "W4")))
+           (nr (if (null w4) 0 (core/jint-or w4 "num_reqs" 0))))
+      (if (> nr 0) nr 256)))
+
+  ;; Format pure-ASCII bullet-list benchmark report (ZERO em/en dashes, ZERO Markdown tables).
+  (def format-bullet-report ((report core/JVal)) -> str
+    (let* ((ts (core/jstr-or report "timestamp_utc" ""))
+           (mdir (core/jstr-or report "model_dir" ""))
+           (blocks (core/jint-or report "blocks" 0))
+           (df (if (> blocks 0) (- blocks 1) 0))
+           (rivals (jarr-to-strs (core/jobj-get report "rivals") nil))
+           (wls (jarr-to-strs (core/jobj-get report "workloads") nil))
+           (max-tok (core/jint-or report "max_tokens" 128))
+           (qps (core/jf64-or report "poisson_qps" 12.0))
+           (w4-n (report-w4-n report))
+           (psha (core/jstr-or report "prompts_sha256" ""))
+           (asha-v (core/jobj-get report "alien_binary_sha256"))
+           (asha (if (null asha-v) "None" (fmt-report-val asha-v 0)))
+           (disq (core/jint-or report "disqualified_trials" 0))
+           (ntrials (let ((tv (core/jobj-get report "trials")))
+                      (if (null tv) 0 (match tv ((core/JArr xs) (len xs)) (_ 0)))))
+           (head (reverse
+                   (list
+                     "# AlienServe-Scale Gate B Paired ABBA Benchmark Report"
+                     ""
+                     "## Run Configuration & Controls"
+                     (cat "- Timestamp UTC: " ts)
+                     (cat "- Model directory: " mdir)
+                     (cat "- Paired ABBA blocks: N=" (str blocks) " (df=" (str df) ", 95% Student-t CI)")
+                     (cat "- Engines compared: " (string-join (cons "alien" rivals) ", "))
+                     (cat "- Workloads executed: " (string-join wls ", "))
+                     (cat "- Max completion tokens: " (str max-tok) " (ignore_eos=true, strict 100% exact requirement)")
+                     "- Model-readiness retry sleep: 2 ms for the first second, then 50 ms; startup rows aren't comparable with older reports made with a different cadence"
+                     (cat "- W4 Poisson rate: " (fmt-py-f64 qps) " QPS (seed=42, N=" (str w4-n) ")")
+                     (cat "- Prompts SHA-256: " psha)
+                     (cat "- AlienServe-Scale binary SHA-256: " asha)
+                     (cat "- Disqualified trials: " (str disq) " / " (str ntrials))
+                     ""
+                     "## Equal-Work Prompt Token Parity")))
+           (ptp (core/jobj-get report "prompt_token_parity"))
+           (l1 (if (null ptp) head (match ptp ((core/JObj es) (fmt-parity-lines es head)) (_ head))))
+           (l2 (cons "## Paired Block-Difference Results (Positive % = Alien Wins)" (cons "" l1)))
+           (sum (core/jobj-get report "summary"))
+           (l3 (if (null sum) l2 (match sum ((core/JObj es) (fmt-summary-lines es l2)) (_ l2)))))
+      (cat (string-join (reverse (cons "" l3)) "\n")))))

@@ -213,6 +213,15 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   and trace parity, live C-ABI FFI ABBA with `0x5A` poisoning, shrunk `bench/ml/fsm/bench_all.py` worker
   integration, locked cwd ancestors, `0555` preflight, atomic `0644` publication, closed stdio, and
   `RLIMIT_FSIZE` / `/proc` guards.
+- **`make test-ml-serve-scale-abba`:** Runs the GPU-free suite for the pure-Alien Gate B paired ABBA
+  orchestrator ([`tests/ml/serve_scale/run_abba_test.aln`](../tests/ml/serve_scale/run_abba_test.aln)
+  and capability-free
+  [`tests/ml/serve_scale/run_abba_core_checks.aln`](../tests/ml/serve_scale/run_abba_core_checks.aln)).
+  The suite covers [`bench/ml/serve_scale/run_abba.aln`](../bench/ml/serve_scale/run_abba.aln), its pure
+  core/proto/stats modules, a full mock ABBA run, fresh and complete driver work, engine death, driver
+  progress and environment, path preflight, and SIGINT/SIGTERM cleanup. Reports record the model-readiness
+  retry sleep (2 ms for the first second, then 50 ms), and startup rows aren't comparable with
+  older reports made with a different cadence.
 - **`make test-ml-train`:** Runs the GPU-free AlienTrain-GPU and pinned async DMA host verification suites ([`ext/ml/Makefile`](../ext/ml/Makefile) `test-pinned-async-lt`, [`ext/ml/train/Makefile`](../ext/ml/train/Makefile) `c11-check` and `host-whitebox`, and [`ext/ml/train/test_pure_aln.aln`](../ext/ml/train/test_pure_aln.aln)).
 - **`make test-ml-diffusion-synth`:** Runs the GPU-free Pure-Alien synthetic H100/A100 diffusion A-B-B-A benchmark suite ([`tests/ml/diffusion/bench_h100_synthetic_test.aln`](../tests/ml/diffusion/bench_h100_synthetic_test.aln) and `--caps none` [`bench_h100_synthetic_core_checks.aln`](../tests/ml/diffusion/bench_h100_synthetic_core_checks.aln)), verifying exact BF16/F32/I32 safetensors headers, linear-time introselect/BFPRT median, exact MT19937 bootstrap intervals, strict `/proc/self/{limits,fdinfo}` and `RLIMIT_FSIZE` guards, closed-stdio handling, signal teardown, and atomic `0644` JSON publication.
 - **`make test-ml-dw-gpu`:** Runs the GPU-free AlienDW-GPU Pure-Alien PTX 7.8/8.5 and C-ABI v1 verification suite ([`ext/ml/dw_gpu/Makefile`](../ext/ml/dw_gpu/Makefile) `line-gate`, `c11-check`, `host-test`, `aln-test`, `aln-ffi-check`, and [`tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln`](../tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln)).

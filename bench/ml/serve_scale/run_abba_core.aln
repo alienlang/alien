@@ -1,0 +1,1552 @@
+;;; bench/ml/serve_scale/run_abba_core.aln -- Pure core for Gate B N=5 Paired ABBA orchestrator.
+;;;
+;;; It provides the JSON codec, CLI and path validation, engine launch builders, log
+;;; and metrics parsers, and the /proc/<pid>/stat parser.
+;;;
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/serve_scale --caps none --strict-types \
+;;;     -O2 --verify-ir --lib --file bench/ml/serve_scale/run_abba_core.aln --out-obj <out.o>
+
+(module run_abba_core
+  (import result :as res)
+  (import num.decimal :as dec)
+  (import json_scan :as jscan)
+  (export StrList EnvPair EnvList
+          JVal JNull JBool JInt JFloat JStr JArr JObj
+          jparse jparse-bench-json jencode-compact jencode-pretty jencode-py-default
+          jobj-has? jobj-get jobj-put jobj-del jobj-keys
+          jstr-or jint-or jf64-or jbool-or
+          f64-finite? f64-neg-bit?
+          all-workloads
+          CliConfig make-cliconfig
+          cliconfig-model cliconfig-blocks cliconfig-rivals cliconfig-workload cliconfig-workloads-run
+          cliconfig-poisson-qps cliconfig-max-tokens cliconfig-port cliconfig-bench-bin cliconfig-alien-bin
+          cliconfig-out-json cliconfig-out-report cliconfig-log-dir
+          cliconfig-vllm-bin cliconfig-sglang-python cliconfig-nvidia-smi-bin
+          cliconfig-w4-n cliconfig-idle-timeout-s cliconfig-ready-timeout-s
+          cliconfig-stop-grace-ms cliconfig-stop-settle-ms cliconfig-w3-log-settle-ms
+          CliArgs CliHelp CliBad CliRun
+          parse-args usage-text help-text
+          utf8-valid? utf8-sanitize utf8-truncate-bytes has-ctrl-byte? validate-path validate-model-path
+          path-dirname path-basename strip-ext default-report-path default-log-dir
+          strs-to-jarr str-in-list? scan-json-string hex-digit-val paths-collide?
+          EngineEnv make-engineenv
+          engineenv-alien-root engineenv-compiler engineenv-lib-dir
+          engineenv-cuda-home engineenv-vllm-bin engineenv-sglang-python engineenv-alien-bin
+          engineenv-bench-bin engineenv-path engineenv-ld-library-path
+          engineenv-ld-preload
+          EngineLaunch make-enginelaunch enginelaunch-argv enginelaunch-env enginelaunch-bin-path
+          build-engine-launch build-bench-cmd compute-block-order
+          max-metrics-bytes
+          parse-models-response
+          parse-vllm-prefix-cache-hits-text
+          parse-sglang-log-cached-tokens-slice
+          extract-log-audit-signals-text
+          GpuInfo make-gpuinfo gpuinfo-index gpuinfo-name gpuinfo-mem-used-mb gpuinfo-mem-total-mb gpuinfo-util-pct
+          parse-nvidia-smi-apps parse-nvidia-smi-gpus gpus-all-valid? first-bad-gpu gpus-idle? gpus-to-jval
+          ProcStat make-procstat procstat-pid procstat-start procstat-state
+          parse-proc-stat proc-dead?
+          trim-ascii ascii-lower split-lines-raw split-byte parse-u64-bounded parse-f64-strict)
+
+  (type StrList (list str))
+  (type EnvPair (pair str str))
+  (type EnvList (list EnvPair))
+
+  ;; ---- Common ASCII & String Utilities ----
+
+  ;; True when byte b is ASCII whitespace (SP, TAB, LF, VT, FF, CR).
+  (def- ascii-ws? ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Trim leading and trailing ASCII whitespace in s[lo..hi).
+  (def- trim-range ((s str) (lo i64) (hi i64)) -> str
+    (cond
+      ((fx>= lo hi) "")
+      ((ascii-ws? (byte s lo)) (trim-range s (fx+ lo 1) hi))
+      ((ascii-ws? (byte s (fx- hi 1))) (trim-range s lo (fx- hi 1)))
+      (t (sub s lo hi))))
+
+  ;; Return s without outer ASCII whitespace.
+  (def trim-ascii ((s str)) -> str
+    (trim-range s 0 (len s)))
+
+  ;; Lowercase ASCII A-Z bytes into sb in O(N).
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (ascii-lower-loop s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; Return an ASCII-lowercased copy of s.
+  (def ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Split s on single delimiter byte sep, keeping empty fields.
+  (def- split-byte-loop ((s str) (sep i64) (i i64) (n i64) (acc StrList)) -> StrList
+    (let ((p (bytes-find-byte s i sep)))
+      (if (fx< p 0)
+        (reverse (cons (sub s i n) acc))
+        (split-byte-loop s sep (fx+ p 1) n (cons (sub s i p) acc)))))
+
+  ;; Split s on delimiter byte sep in O(N).
+  (def split-byte ((s str) (sep i64)) -> StrList
+    (if (fx= (len s) 0) nil (split-byte-loop s sep 0 (len s) nil)))
+
+  ;; Find earliest CR (13) or LF (10) in s[i..n), or -1 if absent.
+  (def- find-line-break ((s str) (i i64)) -> i64
+    (let ((nl (bytes-find-byte s i 10))
+          (cr (bytes-find-byte s i 13)))
+      (cond
+        ((fx< nl 0) cr)
+        ((fx< cr 0) nl)
+        ((fx< cr nl) cr)
+        (t nl))))
+
+  ;; Split s into lines on CRLF, LF, or bare CR (matching Python str.splitlines()).
+  (def- split-lines-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((brk (find-line-break s i)))
+        (if (fx< brk 0)
+          (reverse (cons (sub s i n) acc))
+          (let ((nxt (if (and (fx= (byte s brk) 13)
+                              (fx< (fx+ brk 1) n)
+                              (fx= (byte s (fx+ brk 1)) 10))
+                       (fx+ brk 2)
+                       (fx+ brk 1))))
+            (split-lines-loop s nxt n (cons (sub s i brk) acc)))))))
+
+  ;; Split text into lines without newline terminators (handles CRLF, LF, and bare CR).
+  (def split-lines-raw ((s str)) -> StrList
+    (split-lines-loop s 0 (len s) nil))
+
+  ;; True when xs contains string x.
+  (def str-in-list? ((x str) (xs StrList)) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list? x (cdr xs)))))
+
+  ;; True when f64 x is finite (neither NaN nor +/-Inf).
+  (def f64-finite? ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; True when the IEEE-754 sign bit of f64 x is set (1).
+  (def f64-neg-bit? ((x f64)) -> bool
+    (not (u64= (u64-shr (f64->bits x) 63) 0)))
+
+  ;; Parse pure unsigned ASCII digits in [0, hi] without fixnum overflow.
+  (def- parse-u64-loop ((s str) (i i64) (n i64) (acc i64) (hi i64)) -> (res/Result i64 str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (res/Err (cat "invalid integer value: '" s "'"))
+          (let ((d (fx- c 48)))
+            (if (fx> acc (fx/ (fx- hi d) 10))
+              (res/Err (cat "integer out of range: '" s "'"))
+              (parse-u64-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) hi)))))))
+
+  ;; Parse pure unsigned decimal integer in [lo, hi].
+  (def parse-u64-bounded ((s str) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (if (fx= (len s) 0)
+      (res/Err (cat "expected integer in [" (str lo) ", " (str hi) "]"))
+      (match (parse-u64-loop s 0 (len s) 0 hi)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v)
+         (if (fx< v lo)
+           (res/Err (cat "value " (str v) " is below minimum " (str lo)))
+           (res/Ok v))))))
+
+  ;; Parse CLI integer in [lo, hi], accepting optional leading '+' (matching Python int("+5")).
+  (def- parse-cli-u64-bounded ((s str) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (res/Err (cat "expected integer in [" (str lo) ", " (str hi) "]")))
+        ((fx= (byte s 0) 43)
+         (if (fx<= n 1)
+           (res/Err (cat "invalid integer value: '" s "'"))
+           (parse-u64-bounded (sub s 1 n) lo hi)))
+        (t (parse-u64-bounded s lo hi)))))
+
+  ;; Parse a strict finite decimal float string via num.decimal (rejects NaN/Inf/underscores/garbage).
+  (def parse-f64-strict ((s str)) -> (res/Result f64 str)
+    (cond
+      ((fx= (len s) 0) (res/Err "empty float value"))
+      ((fx>= (bytes-find-byte s 0 95) 0) (res/Err (cat "invalid float value: '" s "'")))
+      ((not (equal (trim-ascii s) s)) (res/Err (cat "invalid float value: '" s "'")))
+      (t
+       (match (dec/dec-parse-exact (dec/dec-limits-default) s)
+         ((res/Err _e) (res/Err (cat "invalid float value: '" s "'")))
+         ((res/Ok d)
+          (let ((v (dec/dec-to-f64 d)))
+            (if (f64-finite? v)
+              (res/Ok v)
+              (res/Err (cat "non-finite float value: '" s "'")))))))))
+
+  ;; ---- Strict Typed RFC 8259 JSON ADT, Parser & Serializer ----
+
+  ;; Strictly-typed JSON value preserving exact BigInt integers vs IEEE-754 floats.
+  (data JVal
+    (JNull)
+    (JBool (val bool))
+    (JInt (val int))
+    (JFloat (val f64))
+    (JStr (val str))
+    (JArr (items (list JVal)))
+    (JObj (entries (list (pair str JVal)))))
+
+  ;; Lookup key in association list entries (last-wins matching JSON duplicate-key override).
+  (def- assoc-find-last ((k str) (xs (list (pair str JVal))) (best (? JVal))) -> (? JVal)
+    (if (null xs)
+      best
+      (let ((p (car xs)))
+        (assoc-find-last k (cdr xs) (if (equal (car p) k) (cdr p) best)))))
+
+  ;; True when JObj contains key k.
+  (def jobj-has? ((v JVal) (k str)) -> bool
+    (match v
+      ((JObj xs) (not (null (assoc-find-last k xs nil))))
+      (_ nil)))
+
+  ;; Return value for key k in JObj, or nil if absent or not a JObj.
+  (def jobj-get ((v JVal) (k str)) -> (? JVal)
+    (match v
+      ((JObj xs) (assoc-find-last k xs nil))
+      (_ nil)))
+
+  ;; Remove all entries with key k from xs.
+  (def- assoc-del-loop ((k str) (xs (list (pair str JVal))) (acc (list (pair str JVal)))) -> (list (pair str JVal))
+    (if (null xs)
+      (reverse acc)
+      (let ((p (car xs)))
+        (assoc-del-loop k (cdr xs) (if (equal (car p) k) acc (cons p acc))))))
+
+  ;; Replace or append key k -> val in JObj (preserving key order when updating in place).
+  (def- assoc-put-loop ((k str) (val JVal) (xs (list (pair str JVal))) (seen bool)
+                        (acc (list (pair str JVal)))) -> (list (pair str JVal))
+    (if (null xs)
+      (reverse (if seen acc (cons (cons k val) acc)))
+      (let ((p (car xs)))
+        (if (equal (car p) k)
+          (if seen
+            (assoc-put-loop k val (cdr xs) t acc)
+            (assoc-put-loop k val (cdr xs) t (cons (cons k val) acc)))
+          (assoc-put-loop k val (cdr xs) seen (cons p acc))))))
+
+  ;; Set key k to val in JObj v (wrapping non-objects as a singleton JObj).
+  (def jobj-put ((v JVal) (k str) (val JVal)) -> JVal
+    (match v
+      ((JObj xs) (JObj (assoc-put-loop k val xs nil nil)))
+      (_ (JObj (list (cons k val))))))
+
+  ;; Delete key k from JObj v.
+  (def jobj-del ((v JVal) (k str)) -> JVal
+    (match v
+      ((JObj xs) (JObj (assoc-del-loop k xs nil)))
+      (_ v)))
+
+  ;; Return deduplicated key list of JObj v in insertion order.
+  (def- jobj-keys-loop ((xs (list (pair str JVal))) (acc StrList)) -> StrList
+    (if (null xs)
+      (reverse acc)
+      (let ((k (car (car xs))))
+        (jobj-keys-loop (cdr xs) (if (str-in-list? k acc) acc (cons k acc))))))
+
+  ;; Return keys of JObj v.
+  (def jobj-keys ((v JVal)) -> StrList
+    (match v ((JObj xs) (jobj-keys-loop xs nil)) (_ nil)))
+
+  ;; Extract string field k from JObj v, or fallback fb.
+  (def jstr-or ((v JVal) (k str) (fb str)) -> str
+    (let ((hit (jobj-get v k)))
+      (if (null hit) fb (match hit ((JStr s) s) (_ fb)))))
+
+  ;; Extract exact integer field k from JObj v, or fallback fb.
+  (def jint-or ((v JVal) (k str) (fb int)) -> int
+    (let ((hit (jobj-get v k)))
+      (if (null hit) fb (match hit ((JInt n) n) (_ fb)))))
+
+  ;; Extract numeric field k as f64 from JObj v, or fallback fb.
+  (def jf64-or ((v JVal) (k str) (fb f64)) -> f64
+    (let ((hit (jobj-get v k)))
+      (if (null hit)
+        fb
+        (match hit
+          ((JFloat x) x)
+          ((JInt n) (if (fixnump n) (f64 n) fb))
+          (_ fb)))))
+
+  ;; Extract boolean field k from JObj v, or fallback fb.
+  (def jbool-or ((v JVal) (k str) (fb bool)) -> bool
+    (let ((hit (jobj-get v k)))
+      (if (null hit) fb (match hit ((JBool b) b) (_ fb)))))
+
+  ;; Encode one Unicode code point cp as UTF-8 bytes into sb.
+  (def- push-utf8-cp ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))
+                          (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
+                            (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))
+      (t
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
+                              (fxor 128 (fxand (fxshr cp 12) 63)))
+           (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))))
+
+  ;; Decode one hex nibble byte or -1.
+  (def hex-digit-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Parse 4 ASCII hex digits at s[i..i+4), returning code unit or -1.
+  (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let ((d0 (hex-digit-val (byte s i)))
+            (d1 (hex-digit-val (byte s (fx+ i 1))))
+            (d2 (hex-digit-val (byte s (fx+ i 2))))
+            (d3 (hex-digit-val (byte s (fx+ i 3)))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
+          -1
+          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+
+  ;; Skip RFC 8259 whitespace (SP, TAB, LF, CR).
+  (def- jskip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (jskip-ws s (fx+ i 1) n)
+          i))))
+
+  ;; Advance past plain unescaped JSON string bytes (validating >= 0x20, not '"' or '\\').
+  (def- jscan-plain ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92) (fx>= b 128)) i (jscan-plain s (fx+ i 1) n)))))
+
+  ;; Parse a JSON string starting after opening '"' at index i -> Result (pair str i64) str.
+  (def- jparse-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) str)
+    (if (fx>= i n)
+      (res/Err "json: unterminated string")
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
+          ((fx< b 32) (res/Err "json: unescaped control character in string"))
+          ((fx= b 92)
+           (if (fx>= (fx+ i 1) n)
+             (res/Err "json: trailing backslash in string")
+             (let ((e (byte s (fx+ i 1))))
+               (cond
+                 ((fx= e 34) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+                 ((fx= e 92) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+                 ((fx= e 47) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 47)))
+                 ((fx= e 98) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+                 ((fx= e 102) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+                 ((fx= e 110) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+                 ((fx= e 114) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+                 ((fx= e 116) (jparse-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+                 ((fx= e 117)
+                  (let ((cp (parse-hex4 s (fx+ i 2) n)))
+                    (cond
+                      ((fx< cp 0) (res/Err "json: invalid \\uXXXX escape"))
+                      ((and (fx>= cp 55296) (fx<= cp 56319))
+                       (if (and (fx<= (fx+ i 12) n) (fx= (byte s (fx+ i 6)) 92) (fx= (byte s (fx+ i 7)) 117))
+                         (let ((lo (parse-hex4 s (fx+ i 8) n)))
+                           (if (and (fx>= lo 56320) (fx<= lo 57343))
+                             (let ((full (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
+                               (jparse-str-loop s (fx+ i 12) n (push-utf8-cp sb full)))
+                             (res/Err "json: invalid low surrogate")))
+                         (res/Err "json: unpaired high surrogate")))
+                      ((and (fx>= cp 56320) (fx<= cp 57343)) (res/Err "json: unpaired low surrogate"))
+                      (t (jparse-str-loop s (fx+ i 6) n (push-utf8-cp sb cp))))))
+                 (t (res/Err "json: invalid escape sequence"))))))
+          ((fx>= b 128)
+           (let ((k (utf8-seq-len s i n)))
+             (if (fx<= k 0)
+               (res/Err "json: invalid UTF-8 in string")
+               (jparse-str-loop s (fx+ i k) n (strbuf-push-slice! sb s i (fx+ i k))))))
+          (t
+           (let ((j (jscan-plain s (fx+ i 1) n)))
+             (jparse-str-loop s j n (strbuf-push-slice! sb s i j))))))))
+
+  ;; Parse a JSON string after its opening quote, for the tokenizer scanner.
+  (def scan-json-string ((s str) (i i64) (n i64)) -> (res/Result (pair str i64) str)
+    (jparse-str-loop s i n (strbuf-new 16)))
+
+  ;; Scan end of RFC 8259 digits run starting at i.
+  (def- jscan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (jscan-digits s (fx+ i 1) n)
+      i))
+
+  ;; Parse exact decimal integer string s[i..end) into BigInt int.
+  (def- parse-bigint-digits ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end)
+      acc
+      (parse-bigint-digits s (fx+ i 1) end (+ (* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Parse RFC 8259 number starting at i -> Result (pair JVal i64) str.
+  (def- jparse-num ((s str) (i i64) (n i64)) -> (res/Result (pair JVal i64) str)
+    (let* ((neg (and (fx< i n) (fx= (byte s i) 45)))
+           (p0 (if neg (fx+ i 1) i)))
+      (if (or (fx>= p0 n) (fx< (byte s p0) 48) (fx> (byte s p0) 57))
+        (res/Err "json: invalid number")
+        (let ((p1 (if (fx= (byte s p0) 48)
+                    (if (and (fx< (fx+ p0 1) n) (fx>= (byte s (fx+ p0 1)) 48) (fx<= (byte s (fx+ p0 1)) 57))
+                      -1
+                      (fx+ p0 1))
+                    (jscan-digits s p0 n))))
+          (if (fx< p1 0)
+            (res/Err "json: leading zero in number")
+            (let* ((has-dot (and (fx< p1 n) (fx= (byte s p1) 46)))
+                   (p2 (if has-dot (jscan-digits s (fx+ p1 1) n) p1)))
+              (if (and has-dot (fx= p2 (fx+ p1 1)))
+                (res/Err "json: empty fraction in number")
+                (let* ((has-exp (and (fx< p2 n) (or (fx= (byte s p2) 101) (fx= (byte s p2) 69))))
+                       (e0 (if has-exp (fx+ p2 1) p2))
+                       (e1 (if (and has-exp (fx< e0 n) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45)))
+                             (fx+ e0 1)
+                             e0))
+                       (p3 (if has-exp (jscan-digits s e1 n) p2)))
+                  (cond
+                    ((and has-exp (fx= p3 e1))
+                     (res/Err "json: empty exponent in number"))
+                    ((and (not has-dot) (not has-exp))
+                     (if (fx> (fx- p1 p0) 4300)
+                       (res/Err "json: integer exceeds 4300-digit cap")
+                       (let ((mag (parse-bigint-digits s p0 p1 0)))
+                         (res/Ok (cons (JInt (if neg (- 0 mag) mag)) p3)))))
+                    (t
+                     (match (parse-f64-strict (sub s i p3))
+                       ((res/Err e) (res/Err (cat "json: " e)))
+                       ((res/Ok fv) (res/Ok (cons (JFloat fv) p3))))))))))))))
+
+  ;; Parse JSON array elements after '[' at index i.
+  (def- jparse-arr ((s str) (i i64) (n i64) (depth i64) (allow-nf bool) (acc (list JVal)))
+    -> (res/Result (pair JVal i64) str)
+    (let ((p (jskip-ws s i n)))
+      (cond
+        ((fx>= p n) (res/Err "json: unterminated array"))
+        ((fx= (byte s p) 93) (res/Ok (cons (JArr (reverse acc)) (fx+ p 1))))
+        (t
+         (match (jparse-val s p n depth allow-nf)
+           ((res/Err e) (res/Err e))
+           ((res/Ok vr)
+            (let ((p2 (jskip-ws s (cdr vr) n)))
+              (cond
+                ((fx>= p2 n) (res/Err "json: unterminated array"))
+                ((fx= (byte s p2) 93) (res/Ok (cons (JArr (reverse (cons (car vr) acc))) (fx+ p2 1))))
+                ((fx= (byte s p2) 44)
+                 (let ((p3 (jskip-ws s (fx+ p2 1) n)))
+                   (if (and (fx< p3 n) (fx= (byte s p3) 93))
+                     (res/Err "json: trailing comma in array")
+                     (jparse-arr s p3 n depth allow-nf (cons (car vr) acc)))))
+                (t (res/Err "json: expected ',' or ']' in array"))))))))))
+
+  ;; Parse JSON object entries after '{' at index i.
+  (def- jparse-obj ((s str) (i i64) (n i64) (depth i64) (allow-nf bool) (acc (list (pair str JVal))))
+    -> (res/Result (pair JVal i64) str)
+    (let ((p (jskip-ws s i n)))
+      (cond
+        ((fx>= p n) (res/Err "json: unterminated object"))
+        ((fx= (byte s p) 125) (res/Ok (cons (JObj (reverse acc)) (fx+ p 1))))
+        ((not (fx= (byte s p) 34)) (res/Err "json: expected string key in object"))
+        (t
+         (match (jparse-str-loop s (fx+ p 1) n (strbuf-new 32))
+           ((res/Err e) (res/Err e))
+           ((res/Ok kr)
+            (let ((p1 (jskip-ws s (cdr kr) n)))
+              (if (or (fx>= p1 n) (not (fx= (byte s p1) 58)))
+                (res/Err "json: expected ':' after object key")
+                (match (jparse-val s (jskip-ws s (fx+ p1 1) n) n depth allow-nf)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok vr)
+                   (let ((p2 (jskip-ws s (cdr vr) n))
+                         (acc2 (cons (cons (car kr) (car vr)) acc)))
+                     (cond
+                       ((fx>= p2 n) (res/Err "json: unterminated object"))
+                       ((fx= (byte s p2) 125) (res/Ok (cons (JObj (reverse acc2)) (fx+ p2 1))))
+                       ((fx= (byte s p2) 44)
+                        (let ((p3 (jskip-ws s (fx+ p2 1) n)))
+                          (if (and (fx< p3 n) (fx= (byte s p3) 125))
+                            (res/Err "json: trailing comma in object")
+                            (jparse-obj s p3 n depth allow-nf acc2))))
+                       (t (res/Err "json: expected ',' or '}' in object"))))))))))))))
+
+  ;; Parse one JSON value at index i with nesting depth cap 128 (optionally admitting bare NaN/Infinity for bench JSON).
+  (def- jparse-val ((s str) (i i64) (n i64) (depth i64) (allow-nf bool)) -> (res/Result (pair JVal i64) str)
+    (let ((p (jskip-ws s i n)))
+      (cond
+        ((fx> depth 128) (res/Err "json: nesting depth exceeds 128"))
+        ((fx>= p n) (res/Err "json: unexpected end of input"))
+        (t
+         (let ((b (byte s p)))
+           (cond
+             ((fx= b 34)
+              (match (jparse-str-loop s (fx+ p 1) n (strbuf-new 32))
+                ((res/Err e) (res/Err e))
+                ((res/Ok sr) (res/Ok (cons (JStr (car sr)) (cdr sr))))))
+             ((fx= b 91) (jparse-arr s (fx+ p 1) n (fx+ depth 1) allow-nf nil))
+             ((fx= b 123) (jparse-obj s (fx+ p 1) n (fx+ depth 1) allow-nf nil))
+             ((and (fx<= (fx+ p 4) n) (string-eq-at s p "true")) (res/Ok (cons (JBool t) (fx+ p 4))))
+             ((and (fx<= (fx+ p 5) n) (string-eq-at s p "false")) (res/Ok (cons (JBool nil) (fx+ p 5))))
+             ((and (fx<= (fx+ p 4) n) (string-eq-at s p "null")) (res/Ok (cons (JNull) (fx+ p 4))))
+             ((and allow-nf (fx<= (fx+ p 3) n) (string-eq-at s p "NaN"))
+              (res/Ok (cons (JFloat (f64/ 0.0 0.0)) (fx+ p 3))))
+             ((and allow-nf (fx<= (fx+ p 8) n) (string-eq-at s p "Infinity"))
+              (res/Ok (cons (JFloat (f64/ 1.0 0.0)) (fx+ p 8))))
+             ((and allow-nf (fx<= (fx+ p 9) n) (string-eq-at s p "-Infinity"))
+              (res/Ok (cons (JFloat (f64/ -1.0 0.0)) (fx+ p 9))))
+             ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57))) (jparse-num s p n))
+             (t (res/Err "json: unexpected token"))))))))
+
+  ;; Parse a complete strict RFC 8259 JSON document into JVal.
+  (def- jparse-go ((text str) (allow-nf bool)) -> (res/Result JVal str)
+    (let ((n (len text)))
+      (match (jparse-val text 0 n 0 allow-nf)
+        ((res/Err e) (res/Err e))
+        ((res/Ok r)
+         (if (fx= (jskip-ws text (cdr r) n) n)
+           (res/Ok (car r))
+           (res/Err "json: trailing tokens after value"))))))
+
+  ;; Parse a complete strict RFC 8259 JSON document into JVal.
+  (def jparse ((text str)) -> (res/Result JVal str) (jparse-go text nil))
+
+  ;; Parse bench_scale driver JSON permitting bare NaN/Infinity tokens so equal-work validation can write a disqualified report cleanly.
+  (def jparse-bench-json ((text str)) -> (res/Result JVal str) (jparse-go text t))
+
+  ;; Push lowercase hex nibble 0..15 onto sb.
+  (def- push-hex-nib ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! sb (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+
+  ;; Push 4 lowercase hex digits for a 16-bit code unit onto sb prefixed by \u.
+  (def- push-u4 ((sb !strbuf) (u i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u"))
+           ((s2 !strbuf) (push-hex-nib s1 (fxand (fxshr u 12) 15)))
+           ((s3 !strbuf) (push-hex-nib s2 (fxand (fxshr u 8) 15)))
+           ((s4 !strbuf) (push-hex-nib s3 (fxand (fxshr u 4) 15))))
+      (push-hex-nib s4 (fxand u 15))))
+
+  ;; Decode one valid UTF-8 code point starting at s[i..n), returning (pair cp next-i).
+  (def- decode-utf8-cp ((s str) (i i64) (n i64)) -> (pair i64 i64)
+    (let ((b0 (byte s i)))
+      (cond
+        ((fx< b0 128) (cons b0 (fx+ i 1)))
+        ((and (fx< b0 224) (fx<= (fx+ i 2) n))
+         (cons (fxor (fxshl (fxand b0 31) 6) (fxand (byte s (fx+ i 1)) 63)) (fx+ i 2)))
+        ((and (fx< b0 240) (fx<= (fx+ i 3) n))
+         (cons (fxor (fxshl (fxand b0 15) 12)
+                     (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6)
+                           (fxand (byte s (fx+ i 2)) 63)))
+               (fx+ i 3)))
+        ((fx<= (fx+ i 4) n)
+         (cons (fxor (fxshl (fxand b0 7) 18)
+                     (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
+                           (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6)
+                                 (fxand (byte s (fx+ i 3)) 63))))
+               (fx+ i 4)))
+        (t (cons 65533 (fx+ i 1))))))
+
+  ;; Push RFC 8259 escaped JSON string literal (ASCII-safe; non-ASCII UTF-8 preserved or escaped) into sb.
+  (def- jpush-str-loop ((sb !strbuf) (s str) (i i64) (n i64) (py bool)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 34)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (jpush-str-loop (strbuf-push-str! sb "\\\"") s (fx+ i 1) n py))
+          ((fx= b 92) (jpush-str-loop (strbuf-push-str! sb "\\\\") s (fx+ i 1) n py))
+          ((fx= b 8) (jpush-str-loop (strbuf-push-str! sb "\\b") s (fx+ i 1) n py))
+          ((fx= b 12) (jpush-str-loop (strbuf-push-str! sb "\\f") s (fx+ i 1) n py))
+          ((fx= b 10) (jpush-str-loop (strbuf-push-str! sb "\\n") s (fx+ i 1) n py))
+          ((fx= b 13) (jpush-str-loop (strbuf-push-str! sb "\\r") s (fx+ i 1) n py))
+          ((fx= b 9) (jpush-str-loop (strbuf-push-str! sb "\\t") s (fx+ i 1) n py))
+          ((or (fx< b 32) (and py (fx= b 127)))
+           (jpush-str-loop (push-u4 sb b) s (fx+ i 1) n py))
+          ((or (not py) (fx< b 127))
+           (jpush-str-loop (strbuf-push-byte! sb b) s (fx+ i 1) n py))
+          (t
+           (let* ((dc (decode-utf8-cp s i n)) (cp (car dc)) (nx (cdr dc)))
+             (if (fx<= cp 65535)
+               (jpush-str-loop (push-u4 sb cp) s nx n py)
+               (let ((u (fx- cp 65536)))
+                 (jpush-str-loop (push-u4 (push-u4 sb (fx+ 55296 (fxshr u 10)))
+                                          (fx+ 56320 (fxand u 1023))) s nx n py)))))))))
+
+  ;; Append k spaces onto sb.
+  (def- push-spaces ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-spaces (strbuf-push-byte! sb 32) (fx- k 1))))
+
+  ;; Encode finite f64 for JSON (guaranteed finite, never NaN/Inf).
+  (def- fmt-json-f64 ((x f64)) -> str
+    (if (not (f64-finite? x))
+      "null"
+      (let ((s (f64->str x)))
+        (if (and (fx< (bytes-find-byte s 0 46) 0)
+                 (fx< (bytes-find-byte s 0 101) 0)
+                 (fx< (bytes-find-byte s 0 69) 0))
+          (cat s ".0")
+          s))))
+
+  ;; Encode JArr items into sb (pretty when step > 0, Python separators when step is -1).
+  (def- jpush-arr ((sb !strbuf) (xs (list JVal)) (indent i64) (step i64) (first bool)) -> !strbuf
+    (if (null xs)
+      (if (and (fx> step 0) (not first))
+        (strbuf-push-byte! (push-spaces (strbuf-push-byte! sb 10) indent) 93)
+        (strbuf-push-byte! sb 93))
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb (if (fx< step 0) ", " ","))))
+             ((s2 !strbuf) (if (fx> step 0) (push-spaces (strbuf-push-byte! s1 10) (fx+ indent step)) s1))
+             ((s3 !strbuf) (jpush-val s2 (car xs) (fx+ indent step) step)))
+        (jpush-arr s3 (cdr xs) indent step nil))))
+
+  ;; Encode JObj entries into sb (pretty when step > 0, Python separators when step is -1).
+  (def- jpush-obj ((sb !strbuf) (xs (list (pair str JVal))) (indent i64) (step i64) (first bool)) -> !strbuf
+    (if (null xs)
+      (if (and (fx> step 0) (not first))
+        (strbuf-push-byte! (push-spaces (strbuf-push-byte! sb 10) indent) 125)
+        (strbuf-push-byte! sb 125))
+      (let* ((p (car xs))
+             (ks (utf8-sanitize (car p)))
+             ((s1 !strbuf) (if first sb (strbuf-push-str! sb (if (fx< step 0) ", " ","))))
+             ((s2 !strbuf) (if (fx> step 0) (push-spaces (strbuf-push-byte! s1 10) (fx+ indent step)) s1))
+             ((s3 !strbuf) (jpush-str-loop (strbuf-push-byte! s2 34) ks 0 (len ks) (fx< step 0)))
+             ((s4 !strbuf) (strbuf-push-str! s3 (if (fx= step 0) ":" ": ")))
+             ((s5 !strbuf) (jpush-val s4 (cdr p) (fx+ indent step) step)))
+        (jpush-obj s5 (cdr xs) indent step nil))))
+
+  ;; Encode JVal into sb with indent and per-level step (0 = compact, 2 = pretty, -1 = Python default).
+  (def- jpush-val ((sb !strbuf) (v JVal) (indent i64) (step i64)) -> !strbuf
+    (match v
+      ((JNull) (strbuf-push-str! sb "null"))
+      ((JBool b) (strbuf-push-str! sb (if b "true" "false")))
+      ((JInt n) (strbuf-push-str! sb (str n)))
+      ((JFloat x) (strbuf-push-str! sb (fmt-json-f64 x)))
+      ((JStr s)
+       (let ((cs (utf8-sanitize s)))
+         (jpush-str-loop (strbuf-push-byte! sb 34) cs 0 (len cs) (fx< step 0))))
+      ((JArr xs) (jpush-arr (strbuf-push-byte! sb 91) xs indent step t))
+      ((JObj xs) (jpush-obj (strbuf-push-byte! sb 123) xs indent step t))))
+
+  ;; Serialize JVal to compact RFC 8259 JSON.
+  (def jencode-compact ((v JVal)) -> str
+    (strbuf-to-str (jpush-val (strbuf-new 256) v 0 0)))
+
+  ;; Serialize JVal to 2-space indented RFC 8259 JSON.
+  (def jencode-pretty ((v JVal)) -> str
+    (strbuf-to-str (jpush-val (strbuf-new 512) v 0 2)))
+
+  ;; Serialize JVal identically to Python default json.dump (matching HEAD^:run_abba.py prompts_sha256).
+  (def jencode-py-default ((v JVal)) -> str
+    (strbuf-to-str (jpush-val (strbuf-new 256) v 0 -1)))
+
+  ;; ---- RFC 3629 UTF-8 & Path Validation ----
+
+  ;; Byte length of the valid UTF-8 sequence at s[i..n), or 0 when there isn't one.
+  (def- utf8-seq-len ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx>= (byte s i) 128)) (jscan/utf8-len s i n) 1))
+
+  ;; True when s is strictly valid RFC 3629 UTF-8.
+  (def utf8-valid? ((s str)) -> bool (jscan/valid-utf8-p s))
+
+  ;; Sanitize raw bytes into valid RFC 3629 UTF-8 replacing invalid byte sequences with U+FFFD.
+  (def- utf8-sanitize-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((k (utf8-seq-len s i n)))
+        (if (fx> k 0)
+          (utf8-sanitize-loop s (fx+ i k) n (strbuf-push-slice! sb s i (fx+ i k)))
+          (utf8-sanitize-loop s (fx+ i 1) n (push-utf8-cp sb 65533))))))
+
+  ;; Return valid RFC 3629 UTF-8 string (zero-copy fast path when already valid).
+  (def utf8-sanitize ((s str)) -> str
+    (if (utf8-valid? s) s (utf8-sanitize-loop s 0 (len s) (strbuf-new (len s)))))
+
+  ;; Find the largest UTF-8 codepoint boundary <= max-bytes in valid UTF-8 string s.
+  (def- utf8-trunc-idx ((s str) (i i64) (n i64) (max-bytes i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((k (utf8-seq-len s i n)))
+        (if (or (fx<= k 0) (fx> (fx+ i k) max-bytes))
+          i
+          (utf8-trunc-idx s (fx+ i k) n max-bytes)))))
+
+  ;; Sanitize s to valid RFC 3629 UTF-8 and truncate cleanly at a codepoint boundary <= max-bytes.
+  (def utf8-truncate-bytes ((s str) (max-bytes i64)) -> str
+    (let ((clean (utf8-sanitize s)))
+      (cond
+        ((fx<= max-bytes 0) "")
+        ((fx<= (len clean) max-bytes) clean)
+        (t (sub clean 0 (utf8-trunc-idx clean 0 (len clean) max-bytes))))))
+
+  ;; True when s[i..n) contains any ASCII control byte (< 0x20 or 0x7f).
+  (def- has-ctrl-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctrl-loop s (fx+ i 1) n)))))
+
+  ;; True when s contains any ASCII control byte (< 0x20 or 0x7f).
+  (def has-ctrl-byte? ((s str)) -> bool
+    (has-ctrl-loop s 0 (len s)))
+
+  ;; Index of last '/' in p, or -1 if absent.
+  (def- last-slash-loop ((p str) (i i64) (last i64)) -> i64
+    (let ((k (bytes-find-byte p i 47)))
+      (if (fx< k 0) last (last-slash-loop p (fx+ k 1) k))))
+
+  ;; Return basename component after the last '/'.
+  (def path-basename ((p str)) -> str
+    (let ((k (last-slash-loop p 0 -1)))
+      (if (fx< k 0) p (sub p (fx+ k 1) (len p)))))
+
+  ;; Return parent directory portion before the last '/', or "." if no '/'.
+  (def path-dirname ((p str)) -> str
+    (let ((k (last-slash-loop p 0 -1)))
+      (cond ((fx< k 0) ".") ((fx= k 0) "/") (t (sub p 0 k)))))
+
+  ;; Strip final filename extension matching Python os.path.splitext(p)[0].
+  (def- last-dot-from ((p str) (i i64) (n i64) (last i64)) -> i64
+    (let ((k (bytes-find-byte p i 46)))
+      (if (fx< k 0) last (last-dot-from p (fx+ k 1) n k))))
+
+  ;; Return path p without its final extension (ignoring leading dot in hidden basenames).
+  (def strip-ext ((p str)) -> str
+    (let* ((sl (last-slash-loop p 0 -1))
+           (bstart (fx+ sl 1))
+           (dot (last-dot-from p bstart (len p) -1)))
+      (if (fx<= dot bstart) p (sub p 0 dot))))
+
+  ;; Default markdown report path derived from out-json.
+  (def default-report-path ((out-json str)) -> str
+    (cat (strip-ext out-json) "_report.md"))
+
+  ;; Default log directory derived from out-json.
+  (def default-log-dir ((out-json str)) -> str
+    (let ((d (path-dirname out-json)))
+      (if (equal d "/") "/abba_logs" (cat d "/abba_logs"))))
+
+  ;; Validate a filesystem path before any I/O: rejects empty, control bytes (< 0x20 or 0x7f),
+  ;; invalid RFC 3629 UTF-8, trailing '/', and final '.' or '..'. Returns nil if valid or error message.
+  (def validate-path ((p str)) -> (? str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) "path must not be empty")
+        ((has-ctrl-byte? p) "path must not contain control bytes (< 0x20 or 0x7f)")
+        ((not (utf8-valid? p)) "path must be valid RFC 3629 UTF-8")
+        ((fx= (byte p (fx- n 1)) 47) "path must not end with '/'")
+        (t
+         (let ((leaf (path-basename p)))
+           (if (or (equal leaf "") (equal leaf ".") (equal leaf ".."))
+             "path must not end with '.' or '..'"
+             nil))))))
+
+  ;; Strip redundant trailing '/' characters while preserving "/".
+  (def- strip-trailing-slashes ((p str) (end i64)) -> str
+    (if (and (fx> end 1) (fx= (byte p (fx- end 1)) 47))
+      (strip-trailing-slashes p (fx- end 1))
+      (sub p 0 end)))
+
+  ;; Validate an input model directory path: allows benign trailing slashes (normalized away)
+  ;; while still rejecting empty, control bytes (< 0x20 or 0x7f), invalid UTF-8, and '.'/'..'.
+  (def validate-model-path ((p str)) -> (res/Result str str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) (res/Err "path must not be empty"))
+        ((has-ctrl-byte? p) (res/Err "path must not contain control bytes (< 0x20 or 0x7f)"))
+        ((not (utf8-valid? p)) (res/Err "path must be valid RFC 3629 UTF-8"))
+        (t
+         (let* ((norm (strip-trailing-slashes p n))
+                (leaf (path-basename norm)))
+           (if (or (equal leaf ".") (equal leaf ".."))
+             (res/Err "path must not end with '.' or '..'")
+             (res/Ok norm)))))))
+
+  ;; True when two paths are equal or one is an ancestor of the other. The CLI only
+  ;; catches plain spellings this way; preflight compares resolved paths, which is
+  ;; what catches relative and symlinked spellings of one file.
+  (def paths-collide? ((a str) (b str)) -> bool
+    (or (equal a b)
+        (string-eq-at b 0 (if (equal a "/") "/" (cat a "/")))
+        (string-eq-at a 0 (if (equal b "/") "/" (cat b "/")))))
+
+  ;; ---- CLI Configuration & Strict Pre-Help Parser ----
+
+  ;; Canonical ordered list of Gate B workloads matching run_abba.py.
+  (def all-workloads () -> StrList
+    (list "W1" "W2_c16" "W2_c64" "W2_c128" "W3" "W4" "W5_stoch"))
+
+  ;; Validated command-line configuration for run_abba.aln.
+  (struct CliConfig
+    (model str)
+    (blocks i64)
+    (rivals StrList)
+    (workload str)
+    (workloads-run StrList)
+    (poisson-qps f64)
+    (max-tokens i64)
+    (port i64)
+    (bench-bin str)
+    (alien-bin str)
+    (out-json str)
+    (out-report str)
+    (log-dir str)
+    (vllm-bin str)
+    (sglang-python str)
+    (nvidia-smi-bin str)
+    (w4-n i64)
+    (idle-timeout-s i64)
+    (ready-timeout-s i64)
+    (stop-grace-ms i64)
+    (stop-settle-ms i64)
+    (w3-log-settle-ms i64))
+
+  ;; Result of CLI parsing.
+  (data CliArgs
+    (CliHelp)
+    (CliBad (message str))
+    (CliRun (config CliConfig)))
+
+  ;; Default configuration matching run_abba.py defaults.
+  (def- default-cli-config () -> CliConfig
+    (make-cliconfig "" 5 (list "vllm" "sglang") "all" (all-workloads) 12.0 128 18200
+                    "" "" "" "" "" "" "" "" 256 45 420 15000 2000 150))
+
+  ;; Short usage line printed on CLI errors (exit 2).
+  (def usage-text () -> str
+    "usage: run_abba.aln [-h] --model DIR --out-json FILE [--blocks N] [--rivals LIST] [--workload SPEC] [--poisson-qps FLOAT] [--max-tokens N] [--port N] [--bench-bin PATH] [--alien-bin PATH] [--out-report FILE] [--log-dir DIR]")
+
+  ;; Full ASCII help text (zero em/en dashes, zero Markdown tables).
+  (def help-text () -> str
+    (string-join
+      (list
+        (usage-text)
+        ""
+        "Gate B N=5 Paired ABBA Benchmark Orchestrator & Statistics Runner for AlienServe-Scale."
+        ""
+        "required options:"
+        "  --model DIR              Model directory path containing tokenizer.json"
+        "  --out-json FILE          Atomic 0644 structured JSON report output path"
+        ""
+        "optional options:"
+        "  -h, --help               Show this help message and exit (all other options validated first)"
+        "  --blocks N               Number of paired ABBA blocks in [1, 1000] (default: 5, df=4)"
+        "  --rivals LIST            Comma-separated rivals: vllm, sglang, or vllm,sglang (default: vllm,sglang)"
+        "  --workload SPEC          all or comma-separated subset of W1,W2_c16,W2_c64,W2_c128,W3,W4,W5_stoch"
+        "  --poisson-qps FLOAT      W4 pinned Poisson arrival rate > 0.0 (default: 12.0)"
+        "  --max-tokens N           Exact completion tokens in [1, 1000000] (default: 128)"
+        "  --port N                 Loopback engine TCP port in [1, 65535] (default: 18200)"
+        "  --bench-bin PATH         Compiled bench_scale driver binary path"
+        "  --alien-bin PATH         AlienServe-Scale binary path"
+        "  --out-report FILE        Atomic 0644 ASCII bullet report output path"
+        "  --log-dir DIR            Directory for engine logs, bench JSON, and prompts_corpus.json"
+        "  --vllm-bin PATH          Override vLLM binary path (default: ALIEN_SERVE_VLLM_BIN)"
+        "  --sglang-python PATH     Override SGLang Python binary path (default: ALIEN_SERVE_SGLANG_PYTHON)"
+        "  --nvidia-smi-bin PATH    Override nvidia-smi binary path (default: ALIEN_SERVE_NVIDIA_SMI_BIN or PATH)"
+        "  --w4-n N                 W4 prompt count in [1, 4096] (default: 256)"
+        "  --idle-timeout-s N       GPU idle wait timeout seconds in [1, 3600] (default: 45)"
+        "  --ready-timeout-s N      Engine readiness timeout seconds in [1, 3600] (default: 420)"
+        "  --stop-grace-ms N        SIGTERM grace period ms in [0, 60000] (default: 15000)"
+        "  --stop-settle-ms N       Post-stop settle sleep ms in [0, 60000] (default: 2000)"
+        "  --w3-log-settle-ms N     SGLang W3 log flush wait ms in [0, 10000] (default: 150)")
+      "\n"))
+
+  ;; Map option name to slot id (0..20), 21 for help, or -1 for unknown.
+  (def- opt-slot ((name str)) -> i64
+    (cond
+      ((equal name "--model") 0)
+      ((equal name "--blocks") 1)
+      ((equal name "--rivals") 2)
+      ((equal name "--workload") 3)
+      ((equal name "--poisson-qps") 4)
+      ((equal name "--max-tokens") 5)
+      ((equal name "--port") 6)
+      ((equal name "--bench-bin") 7)
+      ((equal name "--alien-bin") 8)
+      ((equal name "--out-json") 9)
+      ((equal name "--out-report") 10)
+      ((equal name "--log-dir") 11)
+      ((equal name "--vllm-bin") 12)
+      ((equal name "--sglang-python") 13)
+      ((equal name "--nvidia-smi-bin") 14)
+      ((equal name "--w4-n") 15)
+      ((equal name "--idle-timeout-s") 16)
+      ((equal name "--ready-timeout-s") 17)
+      ((equal name "--stop-grace-ms") 18)
+      ((equal name "--stop-settle-ms") 19)
+      ((equal name "--w3-log-settle-ms") 20)
+      ((or (equal name "-h") (equal name "--help")) 21)
+      (t -1)))
+
+  ;; Canonical option name for diagnostics.
+  (def- opt-label ((slot i64)) -> str
+    (case slot
+      (0 "--model") (1 "--blocks") (2 "--rivals") (3 "--workload") (4 "--poisson-qps")
+      (5 "--max-tokens") (6 "--port") (7 "--bench-bin") (8 "--alien-bin") (9 "--out-json")
+      (10 "--out-report") (11 "--log-dir") (12 "--vllm-bin") (13 "--sglang-python")
+      (14 "--nvidia-smi-bin") (15 "--w4-n") (16 "--idle-timeout-s") (17 "--ready-timeout-s")
+      (18 "--stop-grace-ms") (19 "--stop-settle-ms") (20 "--w3-log-settle-ms")
+      (else "-h/--help")))
+
+  ;; Parse a comma-separated list of known names, without duplicates or an empty result.
+  (def- parse-names ((parts StrList) (opt str) (noun str) (known StrList) (empty-msg str)
+                     (acc StrList)) -> (res/Result StrList str)
+    (if (null parts)
+      (if (null acc) (res/Err empty-msg) (res/Ok (reverse acc)))
+      (let ((r (trim-ascii (car parts))))
+        (cond
+          ((equal r "") (parse-names (cdr parts) opt noun known empty-msg acc))
+          ((not (str-in-list? r known))
+           (res/Err (cat "argument " opt ": unsupported " noun " '" r "'")))
+          ((str-in-list? r acc) (res/Err (cat "argument " opt ": duplicate " noun " '" r "'")))
+          (t (parse-names (cdr parts) opt noun known empty-msg (cons r acc)))))))
+
+  ;; Validate path option value for CLI error reporting.
+  (def- check-cli-path ((opt str) (v str)) -> (res/Result str str)
+    (let ((err (validate-path v)))
+      (if (null err) (res/Ok v) (res/Err (cat "argument " opt ": " err)))))
+
+  ;; Update string slot in CliConfig.
+  (def- cfg-set-str ((c CliConfig) (slot i64) (v str)) -> CliConfig
+    (case slot
+      (0 (cliconfig-with-model c v)) (7 (cliconfig-with-bench-bin c v))
+      (8 (cliconfig-with-alien-bin c v)) (9 (cliconfig-with-out-json c v))
+      (10 (cliconfig-with-out-report c v)) (11 (cliconfig-with-log-dir c v))
+      (12 (cliconfig-with-vllm-bin c v)) (13 (cliconfig-with-sglang-python c v))
+      (else (cliconfig-with-nvidia-smi-bin c v))))
+
+  ;; Bounds of an integer option slot.
+  (def- int-slot-bounds ((slot i64)) -> (pair i64 i64)
+    (case slot
+      (1 (cons 1 1000)) (5 (cons 1 1000000)) (6 (cons 1 65535)) (15 (cons 1 4096))
+      (16 (cons 1 3600)) (17 (cons 1 3600)) (20 (cons 0 10000)) (else (cons 0 60000))))
+
+  ;; Update i64 slot in CliConfig.
+  (def- cfg-set-i64 ((c CliConfig) (slot i64) (v i64)) -> CliConfig
+    (case slot
+      (1 (cliconfig-with-blocks c v)) (5 (cliconfig-with-max-tokens c v))
+      (6 (cliconfig-with-port c v)) (15 (cliconfig-with-w4-n c v))
+      (16 (cliconfig-with-idle-timeout-s c v)) (17 (cliconfig-with-ready-timeout-s c v))
+      (18 (cliconfig-with-stop-grace-ms c v)) (19 (cliconfig-with-stop-settle-ms c v))
+      (else (cliconfig-with-w3-log-settle-ms c v))))
+
+  ;; Apply one validated option value onto CliConfig.
+  (def- apply-cli-opt ((c CliConfig) (slot i64) (val str)) -> (res/Result CliConfig str)
+    (let ((opt (opt-label slot)))
+      (cond
+        ((fx= slot 0)
+         (match (validate-model-path val)
+           ((res/Err e) (res/Err (cat "argument --model: " e)))
+           ((res/Ok p) (res/Ok (cfg-set-str c 0 p)))))
+        ((and (or (fx= slot 10) (fx= slot 11)) (equal val "")) (res/Ok (cfg-set-str c slot "")))
+        ((and (fx>= slot 7) (fx<= slot 14))
+         (match (check-cli-path opt val)
+           ((res/Err e) (res/Err e))
+           ((res/Ok p) (res/Ok (cfg-set-str c slot p)))))
+        ((fx= slot 2)
+         (if (or (has-ctrl-byte? val) (not (utf8-valid? val)))
+           (res/Err "argument --rivals: invalid text")
+           (match (parse-names (split-byte val 44) "--rivals" "rival" (list "vllm" "sglang")
+                          "argument --rivals: must specify at least one rival ('vllm' or 'sglang')" nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rs) (res/Ok (cliconfig-with-rivals c rs))))))
+        ((fx= slot 3)
+         (if (or (has-ctrl-byte? val) (not (utf8-valid? val)))
+           (res/Err "argument --workload: invalid text")
+           (let ((tw (trim-ascii val)))
+             (if (equal tw "all")
+               (res/Ok (cliconfig-with-workloads-run (cliconfig-with-workload c "all")
+                                                    (all-workloads)))
+               (match (parse-names (split-byte tw 44) "--workload" "workload" (all-workloads)
+                              "argument --workload: must specify 'all' or at least one workload" nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ws)
+                  (res/Ok (cliconfig-with-workloads-run (cliconfig-with-workload c tw) ws))))))))
+        ((fx= slot 4)
+         (match (parse-f64-strict val)
+           ((res/Err e) (res/Err (cat "argument --poisson-qps: " e)))
+           ((res/Ok qps)
+            (if (not (f64> qps 0.0))
+              (res/Err "argument --poisson-qps: must be finite > 0.0")
+              (res/Ok (cliconfig-with-poisson-qps c qps))))))
+        (t
+         (let ((b (int-slot-bounds slot)))
+           (match (parse-cli-u64-bounded val (car b) (cdr b))
+             ((res/Err e) (res/Err (cat "argument " opt ": " e)))
+             ((res/Ok v) (res/Ok (cfg-set-i64 c slot v)))))))))
+
+  ;; Finalize derived default paths and check lexical collisions across output paths.
+  (def- finalize-cli-config ((c CliConfig) (want-help bool)) -> CliArgs
+    (let* ((oj (cliconfig-out-json c))
+           (orep (if (and (equal (cliconfig-out-report c) "") (not (equal oj "")))
+                   (default-report-path oj)
+                   (cliconfig-out-report c)))
+           (ldir (if (and (equal (cliconfig-log-dir c) "") (not (equal oj "")))
+                   (default-log-dir oj)
+                   (cliconfig-log-dir c)))
+           (c2 (cfg-set-str (cfg-set-str c 10 orep) 11 ldir)))
+      (cond
+        ((and (not (equal oj "")) (not (equal orep "")) (paths-collide? oj orep))
+         (CliBad "--out-json and --out-report must not collide"))
+        ((and (not (equal oj "")) (not (equal ldir "")) (paths-collide? oj ldir))
+         (CliBad "--out-json must not collide with --log-dir"))
+        ((and (not (equal orep "")) (not (equal ldir "")) (paths-collide? orep ldir))
+         (CliBad "--out-report must not collide with --log-dir"))
+        (want-help (CliHelp))
+        ((equal (cliconfig-model c2) "") (CliBad "required argument --model was not provided"))
+        ((equal oj "") (CliBad "required argument --out-json was not provided"))
+        (t (CliRun c2)))))
+
+  ;; True when token starts with ASCII '-'.
+  (def- dash-leading? ((s str)) -> bool
+    (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+
+  ;; Recursive CLI parser: validates EVERY option and path BEFORE honoring -h/--help
+  ;; (repeated valid options use last-wins matching Python argparse, while any invalid occurrence fails immediately).
+  (def- parse-cli-loop ((xs StrList) (cfg CliConfig) (want-help bool)) -> CliArgs
+    (if (null xs)
+      (finalize-cli-config cfg want-help)
+      (let* ((tok (car xs))
+             (rest (cdr xs))
+             (eqi (bytes-find-byte tok 0 61))
+             (has-eq (fx>= eqi 0))
+             (name (if has-eq (sub tok 0 eqi) tok))
+             (slot (opt-slot name)))
+        (cond
+          ((fx< slot 0) (CliBad (cat "unrecognized argument: " tok)))
+          ((fx= slot 21)
+           (if has-eq
+             (CliBad (cat "argument " name ": does not take a value"))
+             (parse-cli-loop rest cfg t)))
+          (has-eq
+           (match (apply-cli-opt cfg slot (sub tok (fx+ eqi 1) (len tok)))
+             ((res/Ok cfg2) (parse-cli-loop rest cfg2 want-help))
+             ((res/Err e) (CliBad e))))
+          ((or (null rest) (dash-leading? (car rest)))
+           (CliBad (cat "argument " (opt-label slot) ": expected one argument")))
+          (t
+           (match (apply-cli-opt cfg slot (car rest))
+             ((res/Ok cfg2) (parse-cli-loop (cdr rest) cfg2 want-help))
+             ((res/Err e) (CliBad e))))))))
+
+  ;; Parse CLI arguments (excluding argv[0]), validating all options and paths before --help.
+  (def parse-args ((argv StrList)) -> CliArgs
+    (let ((xs (if (and (not (null argv)) (equal (car argv) "--")) (cdr argv) argv)))
+      (parse-cli-loop xs (default-cli-config) nil)))
+
+  ;; ---- Engine Launch, Bench Command & ABBA Schedule Builders ----
+
+  ;; Resolved host environment snapshot passed into pure command builders.
+  (struct EngineEnv
+    (alien-root str)
+    (compiler str)
+    (lib-dir str)
+    (cuda-home str)
+    (vllm-bin str)
+    (sglang-python str)
+    (alien-bin str)
+    (bench-bin str)
+    (path str)
+    (ld-library-path str)
+    (ld-preload str))
+
+  ;; Engine launch specification: argv, environment overrides, and optional binary path to SHA-256.
+  (struct EngineLaunch
+    (argv StrList)
+    (env EnvList)
+    (bin-path (? str)))
+
+  ;; Join non-empty colon-separated path elements without trailing empty separator.
+  (def- prepend-colon ((head str) (tail str)) -> str
+    (if (equal tail "") head (cat head ":" tail)))
+
+  ;; Build engine command line and environment overrides matching run_abba.py build_engine_launch.
+  (def build-engine-launch ((engine str) (model-dir str) (port i64) (eenv EngineEnv)
+                            (cublas-preload (? str))) -> (res/Result EngineLaunch str)
+    (let ((port-s (str port))
+          (cuda (engineenv-cuda-home eenv))
+          (base-path (engineenv-path eenv))
+          (base-ld (engineenv-ld-library-path eenv)))
+      (cond
+        ((equal engine "vllm")
+         (let* ((vbin (engineenv-vllm-bin eenv))
+                (vdir (path-dirname vbin))
+                (preload-env (if (or (null cublas-preload) (equal cublas-preload ""))
+                               nil
+                               (list (cons "LD_PRELOAD"
+                                           (trim-ascii (cat cublas-preload " " (engineenv-ld-preload eenv)))))))
+                (env (append
+                       (list (cons "NCCL_SHM_DISABLE" "0")
+                             (cons "NCCL_DEBUG" "INFO")
+                             (cons "CUDA_HOME" cuda)
+                             (cons "CPATH" (cat cuda "/include"))
+                             (cons "LIBRARY_PATH" (cat cuda "/lib64"))
+                             (cons "LD_LIBRARY_PATH" (prepend-colon (cat cuda "/lib64") base-ld))
+                             (cons "PATH" (prepend-colon (cat vdir ":" cuda "/bin") base-path)))
+                       preload-env)))
+           (res/Ok (make-enginelaunch
+                     (list vbin "serve" model-dir
+                           "--tensor-parallel-size" "2"
+                           "--gpu-memory-utilization" "0.90"
+                           "--max-model-len" "8192"
+                           "--max-num-seqs" "256"
+                           "--enable-prefix-caching"
+                           "--port" port-s)
+                     env nil))))
+        ((equal engine "sglang")
+         (let* ((spy (engineenv-sglang-python eenv))
+                (sdir (path-dirname spy))
+                (env (append
+                       (list (cons "CUDA_HOME" cuda)
+                             (cons "CPATH" (cat cuda "/include"))
+                             (cons "LIBRARY_PATH" (cat cuda "/lib64"))
+                             (cons "LD_LIBRARY_PATH" (prepend-colon (cat cuda "/lib64") base-ld))
+                             (cons "PATH" (prepend-colon (cat sdir ":" cuda "/bin") base-path))
+                             (cons "NCCL_SHM_DISABLE" "0")
+                             (cons "NCCL_DEBUG" "INFO")
+                             (cons "PYTHONUNBUFFERED" "1")))))
+           (res/Ok (make-enginelaunch
+                     (list spy "-m" "sglang.launch_server"
+                           "--model-path" model-dir
+                           "--tp" "2"
+                           "--mem-fraction-static" "0.90"
+                           "--context-length" "8192"
+                           "--max-running-requests" "256"
+                           "--port" port-s)
+                     env nil))))
+        ((equal engine "alien")
+         (let ((abin (engineenv-alien-bin eenv)))
+           (res/Ok (make-enginelaunch
+                     (list abin
+                           "--model" model-dir
+                           "--tp" "2"
+                           "--gpu-mem-util-milli" "900"
+                           "--max-model-len" "8192"
+                           "--max-num-seqs" "256"
+                           "--max-num-batched-tokens" "4096"
+                           "--port" port-s)
+                     nil
+                     abin))))
+        (t (res/Err (cat "Unknown engine: " engine))))))
+
+  ;; Build bench_scale driver invocation argv matching run_abba.py _build_bcmd.
+  (def build-bench-cmd ((bench-bin str) (port i64) (model-id str) (wl-name str)
+                        (prompts-path str) (max-tokens i64) (poisson-qps f64)
+                        (wl-warmup i64) (server-pid i64) (out-path str)) -> StrList
+    (list bench-bin "--"
+          "--host" "127.0.0.1"
+          "--port" (str port)
+          "--model-id" model-id
+          "--workload" wl-name
+          "--prompts-file" prompts-path
+          "--max-tokens" (str max-tokens)
+          "--poisson-qps" (fmt-json-f64 poisson-qps)
+          "--poisson-seed" "42"
+          "--warmup" (str wl-warmup)
+          "--server-pid" (str server-pid)
+          "--out-json" out-path))
+
+  ;; Compute mirrored ABBA schedule per block: half + reverse(half) where half = ["alien"] + rivals.
+  (def compute-block-order ((rivals StrList)) -> StrList
+    (let ((half (cons "alien" rivals)))
+      (append half (reverse half))))
+
+  ;; ---- Prometheus /metrics, SGLang Log, Audit & nvidia-smi Parsers ----
+
+  ;; Maximum accepted /metrics scrape size (2 MiB, matching run_abba.py MAX_METRICS_BYTES).
+  (def max-metrics-bytes () -> i64 2097152)
+
+  ;; Strictly validate /v1/models HTTP 200 JSON body matching run_abba.py wait_engine_ready.
+  ;; Rejects invalid JSON, non-object roots, non-array non-null data, and missing/empty/non-string data[0].id;
+  ;; accepts valid empty-list or absent/null data as "default".
+  (def parse-models-response ((body str)) -> (res/Result str str)
+    (match (jparse body)
+      ((res/Err e) (res/Err (cat "malformed /v1/models JSON: " e)))
+      ((res/Ok obj)
+       (match obj
+         ((JObj _xs)
+          (let ((dv (jobj-get obj "data")))
+            (if (null dv)
+              (res/Ok "default")
+              (match dv
+                ((JNull) (res/Ok "default"))
+                ((JBool b) (if b (res/Err "malformed /v1/models data field") (res/Ok "default")))
+                ((JArr xs)
+                 (if (null xs)
+                   (res/Ok "default")
+                   (match (car xs)
+                     ((JObj _m)
+                      (let ((iv (jobj-get (car xs) "id")))
+                        (if (null iv)
+                          (res/Err "malformed /v1/models data[0]: missing id")
+                          (match iv
+                            ((JStr id)
+                             (if (fx> (len id) 0)
+                               (res/Ok id)
+                               (res/Err "malformed /v1/models data[0].id: empty string")))
+                            (_ (res/Err "malformed /v1/models data[0].id: not a string"))))))
+                     (_ (res/Err "malformed /v1/models data[0]: not an object")))))
+                (_ (res/Err "malformed /v1/models data field"))))))
+         (_ (res/Err "malformed /v1/models JSON: root must be object"))))))
+
+  ;; Skip ASCII whitespace in s starting at i.
+  (def- skip-ws-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ascii-ws? (byte s i))) (skip-ws-at s (fx+ i 1) n) i))
+
+  ;; Scan end of non-whitespace token in s starting at i.
+  (def- scan-nonws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ascii-ws? (byte s i)))) (scan-nonws s (fx+ i 1) n) i))
+
+  ;; Parse one Prometheus sample line matching ^vllm:prefix_cache_hits_total(?:\{[^}]*\})?\s+(\S+)(?:\s+\S+)?$.
+  ;; Returns 'skip if non-matching, integer >= 0 if valid, or -1 if matching metric has malformed value.
+  (def- parse-vllm-line ((line str)) -> i64
+    (let ((pfx "vllm:prefix_cache_hits_total")
+          (n (len line)))
+      (if (or (fx= n 0) (fx= (byte line 0) 35) (fx< n 28) (not (string-eq-at line 0 pfx)))
+        -2
+        (let* ((p0 (if (and (fx< 28 n) (fx= (byte line 28) 123))
+                     (let ((rb (bytes-find-byte line 29 125)))
+                       (if (fx< rb 0) -1 (fx+ rb 1)))
+                     28)))
+          (if (or (fx< p0 0) (fx>= p0 n) (not (ascii-ws? (byte line p0))))
+            -2
+            (let* ((v0 (skip-ws-at line p0 n))
+                   (v1 (scan-nonws line v0 n))
+                   (t0 (skip-ws-at line v1 n))
+                   (t1 (if (fx< t0 n) (scan-nonws line t0 n) t0))
+                   (t2 (skip-ws-at line t1 n)))
+              (if (or (fx= v1 v0) (not (fx= t2 n)))
+                -2
+                (let ((raw-val (sub line v0 v1)))
+                  (if (or (fx>= (bytes-find-byte raw-val 0 95) 0) (fx> (len raw-val) 64))
+                    -1
+                    (match (dec/dec-parse-exact (dec/dec-limits-default) raw-val)
+                      ((res/Err _e) -1)
+                      ((res/Ok d)
+                       (if (or (dec/dec-lt d (dec/dec-zero)) (not (dec/dec-is-integer d)))
+                         -1
+                         (match (dec/dec-to-int (dec/dec-limits-default) d (dec/rnd-half-even))
+                           ((res/Err _e) -1)
+                           ((res/Ok iv)
+                            (if (or (< iv 0) (> iv 1000000000) (not (fixnump iv))) -1 iv)))))))))))))))
+
+  ;; Fold Prometheus /metrics lines summing exact non-negative integer vllm:prefix_cache_hits_total values.
+  (def- parse-vllm-lines ((lines StrList) (total i64) (found bool)) -> (? i64)
+    (if (null lines)
+      (if found total nil)
+      (let* ((ln (trim-ascii (car lines)))
+             (v (parse-vllm-line ln)))
+        (cond
+          ((fx= v -2) (parse-vllm-lines (cdr lines) total found))
+          ((fx< v 0) nil)
+          ((fx> (fx+ total v) 1000000000) nil)
+          (t (parse-vllm-lines (cdr lines) (fx+ total v) t))))))
+
+  ;; Parse Prometheus /metrics text and sum exact non-negative integer vllm:prefix_cache_hits_total values.
+  (def parse-vllm-prefix-cache-hits-text ((metrics-text str)) -> (? i64)
+    (parse-vllm-lines (split-lines-raw metrics-text) 0 nil))
+
+  ;; True when byte b is an ASCII word character [A-Za-z0-9_].
+  (def- word-byte? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)))
+
+  ;; True when substring pat occurs in s with word boundaries on both sides (\bpat\b).
+  (def- has-word-at? ((s str) (pat str) (from i64)) -> bool
+    (let ((p (string-find s pat from)))
+      (if (fx< p 0)
+        nil
+        (let* ((pl (len pat))
+               (end (fx+ p pl))
+               (left-ok (or (fx= p 0) (not (word-byte? (byte s (fx- p 1))))))
+               (right-ok (or (fx>= end (len s)) (not (word-byte? (byte s end))))))
+          (if (and left-ok right-ok) t (has-word-at? s pat (fx+ p 1)))))))
+
+  ;; Find first index of "Prefill batch\b" in s starting from pos, or -1.
+  (def- find-prefill-batch ((s str) (from i64)) -> i64
+    (let ((p (string-find s "Prefill batch" from)))
+      (if (fx< p 0)
+        -1
+        (let ((end (fx+ p 13)))
+          (if (or (fx>= end (len s)) (not (word-byte? (byte s end))))
+            end
+            (find-prefill-batch s (fx+ p 1)))))))
+
+  ;; Scan all #cached-token:\s*(\d+) matches starting at pos in line, tracking the LAST valid digits match
+  ;; (matching Python greedy regex Prefill batch\b.*#cached-token:\s*(\d+)): -2 none, -1 overflow, >= 0 value.
+  (def- find-last-cached-token ((line str) (pos i64) (n i64) (best i64)) -> i64
+    (let ((ct (string-find line "#cached-token:" pos)))
+      (if (fx< ct 0)
+        best
+        (let* ((d0 (skip-ws-at line (fx+ ct 14) n))
+               (d1 (jscan-digits line d0 n))
+               (dlen (fx- d1 d0)))
+          (cond
+            ((fx= dlen 0) (find-last-cached-token line (fx+ ct 14) n best))
+            ((fx> dlen 10) (find-last-cached-token line d1 n -1))
+            (t
+             (let ((next-best
+                     (match (parse-u64-bounded (sub line d0 d1) 0 1000000000)
+                       ((res/Err _e) -1)
+                       ((res/Ok v) v))))
+               (find-last-cached-token line d1 n next-best))))))))
+
+  ;; Extract LAST #cached-token:\s*(\d+) after Prefill batch on a TP0 line: -2 skip, -1 bad, >= 0 value.
+  (def- parse-sglang-line ((line str)) -> i64
+    (if (not (has-word-at? line "TP0" 0))
+      -2
+      (let ((pb (find-prefill-batch line 0)))
+        (if (fx< pb 0)
+          -2
+          (find-last-cached-token line pb (len line) -2)))))
+
+  ;; Stream-scan byte slice chunk summing TP0 Prefill batch #cached-token counts (splitting on \r\n, \n, and \r).
+  ;; Mirrors run_abba.py parse_sglang_log_cached_tokens partial-line boundary semantics.
+  (def- scan-sglang-slice-loop ((s str) (pos i64) (n i64) (skip-first bool) (drop-last bool) (total i64)) -> (? i64)
+    (if (fx>= pos n)
+      total
+      (let ((brk (find-line-break s pos)))
+        (cond
+          ((fx< brk 0)
+           (if (or skip-first drop-last)
+             total
+             (let ((v (parse-sglang-line (sub s pos n))))
+               (cond
+                 ((fx= v -2) total)
+                 ((or (fx< v 0) (fx> (fx+ total v) 1000000000)) nil)
+                 (t (fx+ total v))))))
+          (t
+           (let ((nxt (if (and (fx= (byte s brk) 13)
+                               (fx< (fx+ brk 1) n)
+                               (fx= (byte s (fx+ brk 1)) 10))
+                        (fx+ brk 2)
+                        (fx+ brk 1))))
+             (if skip-first
+               (scan-sglang-slice-loop s nxt n nil drop-last total)
+               (let ((v (parse-sglang-line (sub s pos brk))))
+                 (cond
+                   ((fx= v -2) (scan-sglang-slice-loop s nxt n nil drop-last total))
+                   ((or (fx< v 0) (fx> (fx+ total v) 1000000000)) nil)
+                   (t (scan-sglang-slice-loop s nxt n nil drop-last (fx+ total v))))))))))))
+
+  ;; Parse SGLang log byte slice [start_offset, end_offset) for TP0 Prefill batch cached tokens.
+  (def parse-sglang-log-cached-tokens-slice ((chunk str) (skip-first-partial bool) (drop-last-partial bool)) -> (? i64)
+    (scan-sglang-slice-loop chunk 0 (len chunk) skip-first-partial drop-last-partial 0))
+
+  ;; Push UTF-8 sanitized snippet truncated safely at a codepoint boundary (<= 220 bytes) onto rev-list when count < 5.
+  (def- push-audit ((xs StrList) (cnt i64) (s str)) -> (pair StrList i64)
+    (if (fx>= cnt 5)
+      (cons xs cnt)
+      (cons (cons (utf8-truncate-bytes s 220) xs) (fx+ cnt 1))))
+
+  ;; Convert string list into JArr of JStr.
+  (def strs-to-jarr ((xs StrList) (acc (list JVal))) -> JVal
+    (if (null xs) (JArr (reverse acc)) (strs-to-jarr (cdr xs) (cons (JStr (car xs)) acc))))
+
+  ;; Walk server log lines extracting collective, NCCL, KV cache, and quantization audit signals.
+  (def- audit-lines-loop ((lines StrList) (ca StrList) (nca i64) (nc StrList) (nnc i64)
+                          (kv StrList) (nkv i64) (qt StrList) (nqt i64)) -> JVal
+    (if (null lines)
+      (JObj (list (cons "custom_allreduce_lines" (strs-to-jarr (reverse ca) nil))
+                  (cons "nccl_lines" (strs-to-jarr (reverse nc) nil))
+                  (cons "kv_cache_lines" (strs-to-jarr (reverse kv) nil))
+                  (cons "quant_lines" (strs-to-jarr (reverse qt) nil))))
+      (let ((s (trim-ascii (car lines))))
+        (if (equal s "")
+          (audit-lines-loop (cdr lines) ca nca nc nnc kv nkv qt nqt)
+          (let* ((low (ascii-lower s))
+                 (r1 (if (or (fx>= (string-find low "customallreduce" 0) 0)
+                             (fx>= (string-find low "custom_all_reduce" 0) 0)
+                             (fx>= (string-find low "tp_transport" 0) 0))
+                       (push-audit ca nca s)
+                       (cons ca nca)))
+                 (r2 (if (and (fx>= (string-find low "nccl info" 0) 0)
+                              (or (fx>= (string-find low "using network" 0) 0)
+                                  (fx>= (string-find low "via p2p" 0) 0)
+                                  (fx>= (string-find low "via shm" 0) 0)
+                                  (fx>= (string-find low "channel" 0) 0)))
+                       (push-audit nc nnc s)
+                       (cons nc nnc)))
+                 (r3 (if (or (fx>= (string-find low "kv_blocks" 0) 0)
+                             (fx>= (string-find low "kv cache" 0) 0)
+                             (fx>= (string-find low "token_to_kv_pool" 0) 0)
+                             (fx>= (string-find low "# gpu blocks" 0) 0))
+                       (push-audit kv nkv s)
+                       (cons kv nkv)))
+                 (r4 (if (or (fx>= (string-find low "quant" 0) 0)
+                             (fx>= (string-find low "marlin" 0) 0)
+                             (fx>= (string-find low "awq" 0) 0))
+                       (push-audit qt nqt s)
+                       (cons qt nqt))))
+            (audit-lines-loop (cdr lines) (car r1) (cdr r1) (car r2) (cdr r2)
+                              (car r3) (cdr r3) (car r4) (cdr r4)))))))
+
+  ;; Extract collective backend, NCCL, KV cache, and quantization lines from server log text.
+  (def extract-log-audit-signals-text ((text str)) -> JVal
+    (audit-lines-loop (split-lines-raw text) nil 0 nil 0 nil 0 nil 0))
+
+  ;; Parsed GPU telemetry row from nvidia-smi CSV output.
+  (struct GpuInfo
+    (index i64)
+    (name str)
+    (mem-used-mb i64)
+    (mem-total-mb i64)
+    (util-pct i64))
+
+  ;; Collect non-empty compute app lines from nvidia-smi --query-compute-apps output.
+  (def- filter-nonempty-trim ((xs StrList) (acc StrList)) -> StrList
+    (if (null xs)
+      (reverse acc)
+      (let ((t1 (trim-ascii (car xs))))
+        (filter-nonempty-trim (cdr xs) (if (equal t1 "") acc (cons t1 acc))))))
+
+  ;; Parse nvidia-smi --query-compute-apps=pid,used_memory output.
+  (def parse-nvidia-smi-apps ((text str)) -> StrList
+    (filter-nonempty-trim (split-lines-raw text) nil))
+
+  ;; Parse one nvidia-smi GPU CSV row (index,name,memory.used,memory.total,utilization.gpu).
+  (def- parse-gpu-row ((line str)) -> (? GpuInfo)
+    (let ((parts (split-byte line 44)))
+      (if (fx< (len parts) 5)
+        nil
+        (let ((r-idx (parse-u64-bounded (trim-ascii (nth 0 parts)) 0 1024))
+              (name (utf8-sanitize (trim-ascii (nth 1 parts))))
+              (r-used (parse-u64-bounded (trim-ascii (nth 2 parts)) 0 10000000))
+              (r-tot (parse-u64-bounded (trim-ascii (nth 3 parts)) 0 10000000))
+              (r-util (parse-u64-bounded (trim-ascii (nth 4 parts)) 0 100)))
+          (match r-idx
+            ((res/Err _e) nil)
+            ((res/Ok idx)
+             (match r-used
+               ((res/Err _e) nil)
+               ((res/Ok used)
+                (match r-tot
+                  ((res/Err _e) nil)
+                  ((res/Ok tot)
+                   (match r-util
+                     ((res/Err _e) nil)
+                     ((res/Ok util) (make-gpuinfo idx name used tot util)))))))))))))
+
+  ;; Parse all GPU rows from nvidia-smi --query-gpu CSV output.
+  ;; Never drops unparseable non-empty rows (e.g. "[N/A]" util on busy GPU): emits a busy sentinel with index = -1.
+  (def- parse-gpus-loop ((lines StrList) (acc (list GpuInfo))) -> (list GpuInfo)
+    (if (null lines)
+      (reverse acc)
+      (let ((ln (trim-ascii (car lines))))
+        (if (equal ln "")
+          (parse-gpus-loop (cdr lines) acc)
+          (let ((g (parse-gpu-row ln)))
+            (parse-gpus-loop (cdr lines)
+              (cons (if (null g) (make-gpuinfo -1 (utf8-truncate-bytes ln 220) 10000000 0 100) g) acc)))))))
+
+  ;; Parse nvidia-smi --query-gpu CSV text into list of GpuInfo (unparseable rows carry sentinel index = -1).
+  (def parse-nvidia-smi-gpus ((text str)) -> (list GpuInfo)
+    (parse-gpus-loop (split-lines-raw text) nil))
+
+  ;; Return first unparseable sentinel GPU row (index < 0), or nil if every row parsed cleanly.
+  (def first-bad-gpu ((gpus (list GpuInfo))) -> (? GpuInfo)
+    (cond
+      ((null gpus) nil)
+      ((fx< (gpuinfo-index (car gpus)) 0) (car gpus))
+      (t (first-bad-gpu (cdr gpus)))))
+
+  ;; True when every parsed GPU row is valid (no sentinel index < 0).
+  (def gpus-all-valid? ((gpus (list GpuInfo))) -> bool
+    (null (first-bad-gpu gpus)))
+
+  ;; Check first k GPUs satisfy index >= 0, mem_used_mb <= max-mem, and util_pct <= 5.
+  (def- gpus-idle-k? ((gpus (list GpuInfo)) (k i64) (max-mem i64)) -> bool
+    (cond
+      ((or (fx<= k 0) (null gpus)) t)
+      (t
+       (let ((g (car gpus)))
+         (and (fx>= (gpuinfo-index g) 0)
+              (fx<= (gpuinfo-mem-used-mb g) max-mem)
+              (fx<= (gpuinfo-util-pct g) 5)
+              (gpus-idle-k? (cdr gpus) (fx- k 1) max-mem))))))
+
+  ;; True when no compute apps are running, at least one GPU row exists, every row parsed cleanly,
+  ;; and the first 2 GPUs are idle (mem <= max-idle-mem-mb and util <= 5%).
+  (def gpus-idle? ((apps StrList) (gpus (list GpuInfo)) (max-idle-mem-mb i64)) -> bool
+    (and (null apps)
+         (not (null gpus))
+         (gpus-all-valid? gpus)
+         (gpus-idle-k? gpus 2 max-idle-mem-mb)))
+
+  ;; Convert GpuInfo list to JArr matching run_abba.py JSON schema.
+  (def- gpus-jval-loop ((gs (list GpuInfo)) (acc (list JVal))) -> JVal
+    (if (null gs)
+      (JArr (reverse acc))
+      (let ((g (car gs)))
+        (gpus-jval-loop (cdr gs)
+          (cons (JObj (list (cons "index" (JInt (gpuinfo-index g)))
+                            (cons "name" (JStr (gpuinfo-name g)))
+                            (cons "mem_used_mb" (JInt (gpuinfo-mem-used-mb g)))
+                            (cons "mem_total_mb" (JInt (gpuinfo-mem-total-mb g)))
+                            (cons "util_pct" (JInt (gpuinfo-util-pct g)))))
+                acc)))))
+
+  ;; Convert GpuInfo list to JVal array.
+  (def gpus-to-jval ((gs (list GpuInfo))) -> JVal
+    (gpus-jval-loop gs nil))
+
+  ;; ---- /proc/<pid>/stat ----
+
+  ;; True when all bytes of s[i..end) are ASCII decimal digits '0'..'9'.
+  (def- all-dec? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57) (all-dec? s (fx+ i 1) end)))))
+
+  ;; Parsed /proc/<pid>/stat row with the start time that makes pid reuse visible.
+  (struct ProcStat
+    (pid i64)
+    (start int)
+    (state str))
+
+  ;; Index of last occurrence of byte b in s scanning backwards from i.
+  (def- last-byte-idx ((s str) (b i64) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) b)) i (last-byte-idx s b (fx- i 1))))
+
+  ;; Split s on ASCII whitespace dropping empty pieces.
+  (def- split-ws-loop ((s str) (i i64) (n i64) (acc StrList)) -> StrList
+    (let ((p (skip-ws-at s i n)))
+      (if (fx>= p n)
+        (reverse acc)
+        (let ((e (scan-nonws s p n)))
+          (split-ws-loop s e n (cons (sub s p e) acc))))))
+
+  ;; Parse /proc/<pid>/stat after the last ')' so comm names with spaces/parens work safely.
+  (def parse-proc-stat ((text str)) -> (? ProcStat)
+    (let ((close (last-byte-idx text 41 (fx- (len text) 1))))
+      (if (fx< close 0)
+        nil
+        (let ((head (split-ws-loop (sub text 0 close) 0 close nil))
+              (tail (split-ws-loop (sub text (fx+ close 1) (len text)) 0 (fx- (len text) (fx+ close 1)) nil)))
+          (if (or (null head) (fx< (len tail) 20))
+            nil
+            (let ((r-pid (parse-u64-bounded (car head) 1 4194304))
+                  (st-s (nth 0 tail))
+                  (start-s (nth 19 tail)))
+              (if (or (fx= (len start-s) 0) (not (all-dec? start-s 0 (len start-s))))
+                nil
+                (match r-pid
+                  ((res/Err _e) nil)
+                  ((res/Ok pid)
+                   (make-procstat pid (parse-bigint-digits start-s 0 (len start-s) 0) st-s))))))))))
+
+  ;; True when ProcStat represents a zombie or dead process.
+  (def proc-dead? ((ps ProcStat)) -> bool
+    (let ((s (procstat-state ps)))
+      (or (equal s "Z") (equal s "X") (equal s "x")))))
