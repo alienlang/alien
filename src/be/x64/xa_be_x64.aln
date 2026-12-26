@@ -52,7 +52,7 @@
 ;; Format a list of verification or checker error objects into one diagnostic string.
 (def xa-be-x64-join-errs (errs) (xa-be-x64-join-errs-loop errs ""))
 ;; Convert an ASCII code point for '0'-'9', 'a'-'f', or 'A'-'F' to 0..15, or -1.
-(def- xa-be-x64-hex-digit ((cc i64)) -> i64
+(def xa-be-x64-hex-digit ((cc i64)) -> i64
   (cond
     ((and (fx>= cc 48) (fx<= cc 57)) (fx- cc 48))
     ((and (fx>= cc 97) (fx<= cc 102)) (fx+ 10 (fx- cc 97)))

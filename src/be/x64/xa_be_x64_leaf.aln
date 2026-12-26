@@ -1775,9 +1775,10 @@
 
 ;; Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
 (def xa-md-bytes-loop (bs acc)
-  (if (null bs)
-    (bytes-concat (reverse acc))
-    (xa-md-bytes-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
+  (cond
+    ((stringp bs) (xa-be-x64-p3-hex-bytes bs 0 (len bs) nil))
+    ((null bs) (bytes-concat (reverse acc)))
+    (t (xa-md-bytes-loop (cdr bs) (cons (bytes-byte (car bs)) acc)))))
 
 ;; Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
 (def- xa-md-emit-bytes (acc bs) (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
@@ -1938,9 +1939,9 @@
          (a4 (xa-asm (xa-md-sse-shift (xa-asm a3 (paddd-xx 1 3) (add-ri 6 16) (sub-ri 10 1) (jcc "ne" 7)) 114 6 2 4)
                (paddd-xx 1 2)
                (pshufd-xxi 7 0 238) (paddd-xx 0 7) (pshufd-xxi 7 0 85) (paddd-xx 0 7)))
-         (a5 (xa-md-emit-bytes a4 '(102 65 15 126 192)))
+         (a5 (xa-md-emit-bytes a4 "66410f7ec0"))
          (a6 (xa-asm a5 (pshufd-xxi 7 1 238) (paddd-xx 1 7) (pshufd-xxi 7 1 85) (paddd-xx 1 7)))
-         (a7 (xa-md-emit-bytes a6 '(102 65 15 126 201))))
+         (a7 (xa-md-emit-bytes a6 "66410f7ec9")))
     (xa-asm a7
       (mov-rr 1 2) (mov-ri 11 65521)
       (mov-rr 0 8) (xor-rr 2 2) (div-r 11) (mov-rr 8 2)

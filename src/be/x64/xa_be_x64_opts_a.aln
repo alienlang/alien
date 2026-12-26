@@ -1052,8 +1052,8 @@
 (def- xa-be-x64-lv-rw-op (ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m safe-slot-min stk-cfg)
   (let ((hit
           (case op
-            ((10 28)
-             (xa-be-x64-lv-rw-test ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
+            ((10 28) (xa-be-x64-lv-rw-test ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
+            (22 (xa-be-x64-p3-fold-cmp-zero ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
             (140 (xa-be-x64-lv-rw-setcc ins rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
             ((38 40 135 42)
              (let ((r (nth 1 ins)))
@@ -1174,7 +1174,7 @@
            (op (car ins)))
       (cond
         ;; Control transfers, comparisons without a fold, and nonlocal stores cannot be retargeted or deleted.
-        ((or (case op ((5 6 7 8 9 13 17 21 22 51 59 60 71 142 150 191 267) t) (else nil))
+        ((or (case op ((5 6 7 8 9 13 17 21 51 59 60 71 142 150 191 267) t) (else nil))
              (and (fx= op 3) (or (not (fx= (cadr ins) 5)) (not (numberp (nth 2 ins))) (f64p (nth 2 ins)) (fx>= (nth 2 ins) 0))))
          (xa-be-x64-lv-rewrite-blk rem (xa-be-x64-lv-step ins live lbl-to-bid live-in-m call-arity-m ret-mask)
            (cons ins out) (cons live out-lives) lbl-to-bid live-in-m call-arity-m ret-mask safe-slot-min nz-r local-slot-m stk-cfg))
@@ -1216,9 +1216,9 @@
              (let ((op-hit (case op
                              ;; Neither move substitution nor the mask and RMW folds accept these followers.
                              (1 (case o0-op
-                                  ((1 4 5 6 7 8 9 15 16 19 21 51 59 60 150 163) nil)
+                                  ((4 5 6 7 8 9 15 16 19 21 51 59 60 150 163) nil)
                                   (else (xa-be-x64-lv-rw-op ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m safe-slot-min stk-cfg))))
-                             ((2 3 4 10 11 12 14 15 16 23 27 28 34 38 40 42 120 135 140 145 148 163 245 246 247 261)
+                             ((2 3 4 10 11 12 14 15 16 22 23 27 28 34 38 40 42 120 135 140 145 148 163 245 246 247 261)
                               (xa-be-x64-lv-rw-op ins op rem live o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m safe-slot-min stk-cfg))
                              (else nil))))
                (if (not (null op-hit))
@@ -1354,9 +1354,10 @@
              (list rem nlive (cons nins (cdr out)) (cons l0 (cdr out-lives)))))))
       (t
        (let ((f3 (xa-be-x64-p3-fold-mov-lea r s o0 o0-op l0)))
-         (if (not (null f3))
-           (list rem (xa-be-x64-lv-step f3 l0 lbl-to-bid live-in-m call-arity-m ret-mask) (cons f3 (cdr out)) (cons l0 (cdr out-lives)))
-           (xa-be-x64-lv-fold-mov-rmw-st r s rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)))))))
+         (cond
+           ((null f3) (xa-be-x64-lv-fold-mov-rmw-st r s rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
+           ((fx= (car f3) 148) (list (cons f3 rem) l0 (cdr out) (cdr out-lives)))
+           (t (list rem (xa-be-x64-lv-step f3 l0 lbl-to-bid live-in-m call-arity-m ret-mask) (cons f3 (cdr out)) (cons l0 (cdr out-lives))))))))))
 
 ;; Attempt to rewrite `o0` by substituting source `s` for `r` (when `r` is dead in `l0`, or `o0` overwrites `r`).
 (def- xa-be-x64-lv-rw-mov-subst (o0 o0-op r s r-dead-p)
@@ -1424,7 +1425,7 @@
                           (null (cdr lbls)) (xa-be-x64-peep-local-lbl-p (nth 1 (car lbls))))
                    (let ((v (get nz-m (nth 1 (car lbls))))) (if (null v) -1 v))
                    -1))
-           (bcam (if (and (fx= i 0) (pairp call-arity-m)) (cdr call-arity-m) call-arity-m))
+           (bcam (xa-be-x64-p3-lv-bcam i call-arity-m))
            (rw-insts (xa-be-x64-lv-rewrite-blk (vec-ref blk 2) live-out nil nil
                        lbl-to-bid live-in-m bcam ret-mask safe-slot-min nz-r local-slot-m stk-cfg))
            (a1 (xa-append-fast rw-insts acc))
@@ -1442,10 +1443,9 @@
            (lslots (if fast-p nil (xa-be-x64-lv-local-slots ir0 safe-slot-min)))
            (stk-cfg (if (and (null tmp-hi) (equal stk-allow 0)) nil (cons tmp-hi stk-allow)))
            (nhr-d (if fast-p 0 (xa-be-x64-p3-nhr-dead-mask ir0)))
-           (cam (if (fx= nhr-d 0) call-arity-m (cons nhr-d call-arity-m)))
-           (sp (xa-be-x64-lv-split ir0 ref0 cf 0 nil nil nil mv-ret-p nil (map)))
-           (blks-raw (nth 0 sp))
-           (lbl-to-bid (nth 1 sp))
+           (cam (xa-be-x64-p3-lv-cam nhr-d mv-ret-p call-arity-m))
+           (sp (xa-be-x64-lv-split ir0 ref0 cf 0 nil nil nil (xa-be-x64-p3-mv-bool mv-ret-p) nil (map)))
+           (blks-raw (nth 0 sp)) (lbl-to-bid (nth 1 sp))
            (ret-mask (cond ((nth 3 sp) 131071) ((nth 2 sp) 61759) (t 61497))))
       (cond
         ((null blks-raw) ir0)
@@ -1456,7 +1456,7 @@
                 (lop (if (pairp rev0) (car (car rev0)) -1))
                 (self-jmp (and (or (fx= lop 7) (fx= lop 8)) (has lbl-to-bid (nth 1 (car rev0))))))
            (if (not self-jmp)
-             (let ((rw0 (xa-be-x64-lv-rewrite-blk rev0 0 nil nil lbl-to-bid nil call-arity-m ret-mask safe-slot-min -1 lslots stk-cfg)))
+             (let ((rw0 (xa-be-x64-lv-rewrite-blk rev0 0 nil nil lbl-to-bid nil (xa-be-x64-p3-lv-cam 0 mv-ret-p call-arity-m) ret-mask safe-slot-min -1 lslots stk-cfg)))
                (xa-append-fast (vec-ref b0 1) rw0))
              (let* ((blks (xa-be-x64-lv-prep-blks-ls blks-raw lbl-to-bid cam ret-mask lslots nil))
                     (live-in-m (xa-be-x64-lv-solve blks 1)))
