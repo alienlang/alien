@@ -12,6 +12,14 @@
 (def- uw ((r (res/Result str str))) -> str
   (match r ((res/Ok v) v) ((res/Err e) (error (cat "unexpected Err: " e)))))
 
+;; Return true iff `Result str str` is `Err` with exact message `want`.
+(def- is-err-msg ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Return true iff `Result Blake3State str` is `Err` with exact message `want`.
+(def- is-err-st-msg ((r (res/Result b3/Blake3State str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
 ;; Return true iff `Result str str` is `Err`.
 (def- is-err ((r (res/Result str str))) -> bool
   (match r ((res/Ok _) nil) ((res/Err _) t)))
@@ -289,10 +297,66 @@
     (check (equal (c/hex-encode d) "b6e63ea68bed77d552fe9ed7d975123fad36ae1afc4d4708e3b5aa4cc58ac549")
            "4 MiB streaming BLAKE3 digest")))
 
+;; Hostile-input exact-error negative tests across all BLAKE3 one-shot, keyed, derive_key, streaming, and XOF APIs.
+(def- test-hostile-inputs () -> i64
+  (let* ((msg (make-pat 2049))
+         (key "whats the Elvish word for friend")
+         (k31 (sub key 0 31))
+         (k33 (cat key "x"))
+         (st (b3/blake3-update (b3/blake3-init) msg))
+         (root (b3/blake3-root-output st))
+         (mac (uw (b3/blake3-keyed key msg)))
+         (err-key "crypto_blake3: keyed hash requires a 32-byte key")
+         (err-off "crypto_blake3: XOF offset must be non-negative")
+         (err-len "crypto_blake3: XOF output length must be in 0..268435456 bytes")
+         ;; Empty-chunk interleaving at 0, 64, 1024, 2048 chunk boundaries must match one-shot.
+         (st-empty (b3/blake3-update
+                     (b3/blake3-update
+                       (b3/blake3-update
+                         (b3/blake3-update
+                           (b3/blake3-update
+                             (b3/blake3-update
+                               (b3/blake3-update
+                                 (b3/blake3-update (b3/blake3-init) "")
+                                 (sub msg 0 64))
+                               "")
+                             (sub msg 64 1024))
+                           "")
+                         (sub msg 1024 2048))
+                       "")
+                     (sub msg 2048 2049)))
+         (min-fixnum -1152921504606846976))
+    (fx+ (check (is-err-st-msg (b3/blake3-init-keyed "") err-key) "init-keyed rejects empty key")
+    (fx+ (check (is-err-st-msg (b3/blake3-init-keyed k31) err-key) "init-keyed rejects 31-byte key")
+    (fx+ (check (is-err-st-msg (b3/blake3-init-keyed k33) err-key) "init-keyed rejects 33-byte key")
+    (fx+ (check (is-err-msg (b3/blake3-keyed "" msg) err-key) "keyed rejects empty key")
+    (fx+ (check (is-err-msg (b3/blake3-keyed k31 msg) err-key) "keyed rejects 31-byte key")
+    (fx+ (check (is-err-msg (b3/blake3-keyed k33 msg) err-key) "keyed rejects 33-byte key")
+    (fx+ (check (is-err-msg (b3/blake3-keyed-xof k31 msg 32) err-key) "keyed-xof rejects 31-byte key")
+    (fx+ (check (is-err-msg (b3/blake3-keyed-xof k33 msg 0) err-key) "keyed-xof rejects 33-byte key before outlen=0")
+    (fx+ (check (not (b3/blake3-keyed-verify k31 msg mac)) "keyed-verify rejects 31-byte key")
+    (fx+ (check (not (b3/blake3-keyed-verify k33 msg mac)) "keyed-verify rejects 33-byte key")
+    (fx+ (check (not (b3/blake3-keyed-verify key msg (sub mac 0 31))) "keyed-verify rejects 31-byte tag")
+    (fx+ (check (not (b3/blake3-keyed-verify key msg (cat mac "x"))) "keyed-verify rejects 33-byte tag")
+    (fx+ (check (is-err-msg (b3/blake3-xof msg -1) err-len) "xof negative outlen exact err")
+    (fx+ (check (is-err-msg (b3/blake3-xof msg 268435457) err-len) "xof >256 MiB outlen exact err")
+    (fx+ (check (is-err-msg (b3/blake3-keyed-xof key msg 268435457) err-len) "keyed-xof >256 MiB exact err")
+    (fx+ (check (is-err-msg (b3/blake3-derive-key "ctx" msg -1) err-len) "derive-key negative outlen exact err")
+    (fx+ (check (is-err-msg (b3/blake3-finalize-xof st 268435457) err-len) "finalize-xof >256 MiB exact err")
+    (fx+ (check (is-err-msg (b3/blake3-finalize-xof-seek st -1 0) err-off) "finalize-xof-seek negative offset before outlen=0")
+    (fx+ (check (is-err-msg (b3/blake3-finalize-xof-seek st min-fixnum 32) err-off) "finalize-xof-seek min-fixnum offset")
+    (fx+ (check (is-err-msg (b3/blake3-finalize-xof-seek st 0 268435457) err-len) "finalize-xof-seek >256 MiB outlen")
+    (fx+ (check (is-err-msg (b3/blake3-output-read root -1 0) err-off) "output-read negative offset before outlen=0")
+    (fx+ (check (is-err-msg (b3/blake3-output-read root min-fixnum 32) err-off) "output-read min-fixnum offset")
+    (fx+ (check (is-err-msg (b3/blake3-output-read root 0 -1) err-len) "output-read negative outlen")
+    (fx+ (check (is-err-msg (b3/blake3-output-read root 0 268435457) err-len) "output-read >256 MiB outlen")
+         (check (c/ct-eq (b3/blake3-finalize st-empty) (b3/blake3 msg)) "empty chunks at 0/64/1024/2048 boundaries")))))))))))))))))))))))))))
+
 ;; Run all BLAKE3 unit, official KAT, streaming, XOF seek, redaction, and 4 MiB tests.
 (def main () -> str
   (let* ((n1 (test-official-kats))
          (n2 (test-streaming-all))
          (n3 (test-xof-keyed-bounds))
-         (n4 (test-stream-4m)))
-    (cat "ALL_TESTS_PASSED (crypto_blake3: " (str (fx+ n1 (fx+ n2 (fx+ n3 n4)))) " checks)")))
+         (n4 (test-stream-4m))
+         (n5 (test-hostile-inputs)))
+    (cat "ALL_TESTS_PASSED (crypto_blake3: " (str (fx+ n1 (fx+ n2 (fx+ n3 (fx+ n4 n5))))) " checks)")))

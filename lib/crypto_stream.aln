@@ -186,11 +186,14 @@
 
   ;; One-shot AES-256-CBC decryption with PKCS#7 unpadding (<= 256 MiB; unauthenticated, verify MAC before calling).
   (def aes256-cbc-decrypt-pkcs7 ((key str) (iv str) (ciphertext str)) -> (res/Result str str)
-    (if (fx< (len ciphertext) 16)
-      (res/Err "crypto_stream: PKCS#7 CBC ciphertext must be at least 16 bytes")
-      (match (aes256-cbc-decrypt-raw key iv ciphertext)
-        ((res/Err e) (res/Err e))
-        ((res/Ok padded) (pkcs7-unpad-ct padded)))))
+    (cond
+      ((not (fx= (len key) 32)) (res/Err "crypto_stream: AES-256 key must be 32 bytes"))
+      ((not (fx= (len iv) 16)) (res/Err "crypto_stream: AES-256-CBC IV must be 16 bytes"))
+      ((fx< (len ciphertext) 16) (res/Err "crypto_stream: PKCS#7 CBC ciphertext must be at least 16 bytes"))
+      (t
+       (match (aes256-cbc-decrypt-raw key iv ciphertext)
+         ((res/Err e) (res/Err e))
+         ((res/Ok padded) (pkcs7-unpad-ct padded))))))
 
   ;; Encode non-negative 64-bit integer x as 8 big-endian bytes.
   (def- u64-be ((x i64)) -> str
