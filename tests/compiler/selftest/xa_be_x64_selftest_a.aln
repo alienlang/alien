@@ -1728,7 +1728,8 @@
          (xa-be-x64-sta-has-exact-all rmw2 '((1 0 7) (31 0 -8) (32 0 1024))) (not (xa-be-x64-ir-has-exact-op-p rmw2 '(1 0 9)))
          (xa-be-x64-sta-has-exact-all rmw-ro '((1 6 9) (34 6 4) (22 2 6))) (not (xa-be-x64-ir-has-exact-op-p rmw-ro '(1 6 7)))
          (xa-be-x64-sta-has-exact-all ro-ld '((14 9 7 8) (2 0 9 16))) (not (xa-be-x64-ir-has-exact-op-p ro-ld '(1 9 8)))
-         (xa-be-x64-ir-has-exact-op-p rmw-rhs '(24 9 0))
+         (xa-be-x64-ir-has-exact-op-p rmw-rhs '(24 7 0))
+         (not (xa-be-x64-ir-has-exact-op-p rmw-rhs '(24 0 0)))
          (xa-be-x64-sta-has-exact-all lc-gap '((388 6 5 -16) (1 11 2) (76 "l" 11 10))) (not (xa-be-x64-ir-has-op-p lc-gap 2))
          (not (xa-be-x64-ir-has-op-p lc-badg 388))
          (xa-be-x64-ir-has-exact-op-p ut-a '(5 "ne" 1)) (not (xa-be-x64-ir-has-op-p ut-a 10)) (not (xa-be-x64-ir-has-op-p ut-a 28))
@@ -1825,6 +1826,149 @@
          (xa-be-x64-ir-has-exact-op-p cj-zn8 '(7 385)) (not (xa-be-x64-ir-has-exact-op-p cj-zn8 '(7 384)))
          (xa-be-x64-ir-has-exact-op-p cj-zsgn '(7 385)) (not (xa-be-x64-ir-has-exact-op-p cj-zsgn '(7 384))))))
 
+;; Wave-4R-E x86-64 selftests (part A): extended CRF (rt/rep/tail-jmp, R2-03 `rt_tail_guard` & pre-prologue trap),
+;; leading-copy RMW (incl. pinned `r12`/`r13` guard), imm-to-mem store (op 142), and sign-src test elision.
+(def- xa-be-x64-w4re-selftest-a ()
+  (let* ((crf-rt  (xa-be-x64-p3-crf-opt
+                    '((0 "rt_w4re_leaf") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3) (1 0 7) (22 0 6) (5 "e" ".Lslow")
+                      (2 3 5 -16) (1 4 5) (19 5) (21) (0 ".Lslow") (2 3 5 -16) (1 4 5) (19 5) (7 "rt_w4re_slow"))
+                    nil nil t t))
+         (crf-rep (xa-be-x64-p3-crf-opt
+                    '((0 "rt_w4re_rep") (18 5) (1 5 4) (20 0) (12 4 8) (54) (1 4 5) (19 5) (21))
+                    nil nil t t))
+         (crf-sys (xa-be-x64-p3-crf-opt
+                    '((0 "rt_w4re_sys") (18 5) (1 5 4) (20 0) (12 4 8) (53) (1 4 5) (19 5) (21))
+                    nil nil t t))
+         (crf-utj (xa-be-x64-p3-crf-opt
+                    '((0 "xfn_utj") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3) (1 3 7) (1 0 3)
+                      (2 3 5 -16) (1 4 5) (19 5) (7 "xfn_other"))
+                    nil nil nil t))
+         (crf-tg  (xa-be-x64-p3-crf-opt
+                    '((0 "xfn_tg") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3) (1 3 7) (1 0 3)
+                      (2 3 5 -16) (1 4 5) (19 5) (7 "rt_tail_guard"))
+                    nil t nil t))
+         (crf-pt1 (xa-be-x64-p3-crf-opt
+                    '((0 "xfn_pt1") (28 7 7) (5 "e" ".Lpt") (7 "rt_prim_oob")
+                      (0 ".Lpt") (18 5) (1 5 4) (20 0) (12 4 8) (1 0 7) (1 4 5) (19 5) (21))
+                    nil nil nil t))
+         (crf-pt2 (xa-be-x64-p3-crf-opt
+                    '((0 "rt_pt2") (28 7 7) (5 "e" ".Lpt") (7 "rt_prim_oob")
+                      (0 ".Lpt") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 3) (1 3 7) (9 "rt_foo") (1 0 3)
+                      (2 3 5 -16) (1 4 5) (19 5) (21))
+                    nil t t t))
+         (crf-p75 (xa-be-x64-p3-crf-opt
+                    '((0 "rt_p75") (18 5) (1 5 4) (20 0) (12 4 8) (75))
+                    nil t t t))
+         (mr-1    (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_mr1") (1 11 1) (31 11 524280) (3 7 16 11) (4 0 0) (21))
+                    (map) nil nil nil nil))
+         (mr-rt   (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_mrrt") (1 11 0) (31 11 255) (1 0 11) (21))
+                    (map) nil nil nil nil))
+         (mr-neg  (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_mrneg") (1 11 7) (31 11 255) (23 0 11) (23 0 7) (21))
+                    (map) nil nil nil nil))
+         (mr-r12  (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_mrr12") (1 11 12) (31 11 255) (23 0 11) (4 12 0) (21))
+                    (map) nil nil nil nil))
+         (mr-r13  (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_mrr13") (1 11 13) (31 11 255) (23 0 11) (4 13 0) (21))
+                    (map) nil nil nil nil))
+         (im-1    (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_im1") (4 11 42) (3 7 16 11) (4 0 1) (21))
+                    (map) nil nil nil nil))
+         (im-live (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_imlv") (4 11 42) (3 7 16 11) (1 0 11) (21))
+                    (map) nil nil nil nil))
+         (sg-1    (xa-be-x64-liveness-opt-r3
+                    '((0 "xfn_sg1") (25 2 10) (1 11 2) (35 11 63) (28 11 11) (5 "e" ".L1") (4 0 1) (21) (0 ".L1") (4 0 2) (21))
+                    (put (map) ".L1" t) nil nil nil nil)))
+    (and (not (null crf-rt)) (not (xa-be-x64-ir-has-exact-op-p crf-rt '(18 5))) (not (xa-be-x64-ir-has-exact-op-p crf-rt '(18 3)))
+         (xa-be-x64-ir-has-exact-op-p crf-rt '(7 "rt_w4re_slow"))
+         (not (null crf-rep)) (not (xa-be-x64-ir-has-exact-op-p crf-rep '(18 5))) (xa-be-x64-ir-has-exact-op-p crf-rep '(54))
+         (null crf-sys) (null crf-utj) (null crf-tg) (null crf-pt1) (null crf-pt2) (null crf-p75)
+         (xa-be-x64-ir-has-exact-op-p mr-1 '(31 1 524280)) (xa-be-x64-ir-has-exact-op-p mr-1 '(3 7 16 1))
+         (not (xa-be-x64-ir-has-exact-op-p mr-1 '(1 11 1)))
+         (xa-be-x64-ir-has-exact-op-p mr-rt '(31 0 255)) (not (xa-be-x64-ir-has-exact-op-p mr-rt '(1 11 0)))
+         (xa-be-x64-ir-has-exact-op-p mr-neg '(1 11 7))
+         (xa-be-x64-ir-has-exact-op-p mr-r12 '(1 11 12)) (xa-be-x64-ir-has-exact-op-p mr-r13 '(1 11 13))
+         (xa-be-x64-ir-has-exact-op-p im-1 '(142 7 16 42)) (not (xa-be-x64-ir-has-exact-op-p im-1 '(4 11 42)))
+         (not (xa-be-x64-ir-has-exact-op-p im-live '(142 7 16 42)))
+         (xa-be-x64-ir-has-exact-op-p sg-1 '(5 "ns" ".L1")) (not (xa-be-x64-ir-has-exact-op-p sg-1 '(28 2 2))))))
+
+;; Wave-4R-E x86-64 selftests (part B): const/u8/bool dedup (direct-zero, xdbg, clean u8/blm, ops 180/420),
+;; post-pp-r2 m32 load+mov (noreturn `rt_err_i64_r*` & call ABI masks), and frameless epi dedup (`pause` vs noreturn).
+(def- xa-be-x64-w4re-selftest-b ()
+  (let* ((cd-1    (xa-be-x64-p3-cfg-opt
+                    '((0 "xfn_cd1") (163 0 0) (12 11 15) (76 "b" 11 0) (163 0 0) (12 11 3) (76 "b" 11 0)
+                      (4 8 9223372036854775808) (163 9 9) (22 7 6) (140 "e" 9) (141 9) (31 9 1) (25 0 9) (21))
+                    nil))
+         (cd-dzc  (xa-be-x64-p3-cfg-opt '((0 "xfn_dzc") (163 6 6) (1 7 6) (163 7 7) (25 0 7) (21)) nil))
+         (cd-dzd  (xa-be-x64-p3-cfg-opt '((0 "xfn_dzd") (163 6 6) (0 "xdbg_1") (163 6 6) (25 0 6) (21)) nil))
+         (cd-u8a  (xa-be-x64-p3-cfg-opt '((0 "xfn_u8a") (31 9 15) (22 7 6) (140 "e" 9) (141 9) (1 0 9) (21)) nil))
+         (cd-u8b  (xa-be-x64-p3-cfg-opt '((0 "xfn_u8b") (141 9) (22 7 6) (140 "e" 9) (141 9) (1 0 9) (21)) nil))
+         (cd-u8c  (xa-be-x64-p3-cfg-opt '((0 "xfn_u8c") (38 9 7 0) (22 7 6) (140 "e" 9) (141 9) (1 0 9) (21)) nil))
+         (cd-u8d  (xa-be-x64-p3-cfg-opt '((0 "xfn_u8d") (40 9 7 6) (22 7 6) (140 "e" 9) (141 9) (1 0 9) (21)) nil))
+         (cd-u8k1 (xa-be-x64-p3-cfg-opt '((0 "xfn_u8k1") (4 9 1) (22 7 6) (140 "e" 9) (141 9) (1 0 9) (21)) nil))
+         (cd-b140 (xa-be-x64-p3-cfg-opt '((0 "xfn_b140") (22 7 6) (140 "e" 9) (141 9) (31 9 1) (25 0 9) (21)) nil))
+         (cd-b14k (xa-be-x64-p3-cfg-opt '((0 "xfn_b14k") (4 9 1) (22 7 6) (140 "e" 9) (141 9) (31 9 1) (25 0 9) (21)) nil))
+         (cd-cz   (xa-be-x64-p3-cfg-opt '((0 "xfn_cz") (163 6 6) (1 9 6) (22 7 6) (140 "e" 9) (141 9) (31 9 1) (25 0 9) (21)) nil))
+         (cd-2s   (xa-be-x64-p3-cfg-opt '((0 "xfn_2s") (163 9 9) (22 7 6) (140 "e" 9) (141 9) (22 7 6) (140 "ne" 9) (141 9) (1 0 9) (21)) nil))
+         (cd-bl   (xa-be-x64-p3-cfg-opt '((0 "xfn_bl") (31 9 1) (31 9 1) (25 0 9) (21)) nil))
+         (cd-180  (xa-be-x64-p3-cfg-opt '((0 "xfn_180") (4 11 42) (180 0 "xcm_0") (4 11 42) (1 0 11) (21)) nil))
+         (cd-420  (xa-be-x64-p3-cfg-opt '((0 "xfn_420") (4 11 42) (420 0 "xcm_0" 0) (4 11 42) (1 0 11) (21)) nil))
+         (mc-ir   '((0 "xfn_mc1") (120 11 7 0 27) (1 13 11) (22 15 6) (5 "ae" ".Loob") (120 10 7 9 83) (163 11 11) (21)
+                    (0 ".Loob") (9 "rt_prim_oob") (75)))
+         (mc-1    (xa-be-x64-p3-m32-walk mc-ir (xa-be-x64-pp-lbl-tails mc-ir (map)) 'sr1 nil nil nil))
+         (mc-r11i '((0 "xfn_mr11") (135 11 7 0) (1 8 11) (9 "rt_err_i64_r11") (75)))
+         (mc-r11  (xa-be-x64-p3-m32-walk mc-r11i (xa-be-x64-pp-lbl-tails mc-r11i (map)) 'sr1 nil nil nil))
+         (mc-r10i '((0 "xfn_mr10") (135 10 7 0) (1 8 10) (9 "rt_err_i64_r10") (75)))
+         (mc-r10  (xa-be-x64-p3-m32-walk mc-r10i (xa-be-x64-pp-lbl-tails mc-r10i (map)) 'sr1 nil nil nil))
+         (mc-r0i  '((0 "xfn_mr0") (135 0 7 0) (1 8 0) (9 "rt_err_i64_r0") (75)))
+         (mc-r0   (xa-be-x64-p3-m32-walk mc-r0i (xa-be-x64-pp-lbl-tails mc-r0i (map)) 'sr1 nil nil nil))
+         (mc-c10i '((0 "xfn_mc10") (135 10 7 0) (1 8 10) (9 "xfn_clo") (21)))
+         (mc-c10  (xa-be-x64-p3-m32-walk mc-c10i (xa-be-x64-pp-lbl-tails mc-c10i (map)) 'sr1 (put (map) "xfn_clo" 1) nil nil))
+         (mc-w64i '((0 "xfn_mw64") (135 6 8 0) (1 11 6) (9 "xfn_w") (21)))
+         (mc-w64  (xa-be-x64-p3-m32-walk mc-w64i (xa-be-x64-pp-lbl-tails mc-w64i (map)) 'sr1 (put (map) "xfn_w" 1) t nil))
+         (fe-1    (xa-be-x64-p3-dedup-fepi
+                    '((0 "xfn_fe1") (22 7 6) (5 "e" ".Lr1") (5 "g" ".Lr2") (11 4 8) (21)
+                      (0 ".Lr1") (11 4 8) (21) (51) (0 ".Lr2") (11 4 8) (21))))
+         (fe-at   (xa-be-x64-p3-dedup-fepi
+                    '((0 "xfn_fe2") (15 11 ".Lr2") (22 7 6) (5 "e" ".Lr1") (5 "g" ".Lr2") (11 4 8) (21)
+                      (0 ".Lr1") (11 4 8) (21) (0 ".Lr2") (11 4 8) (21))))
+         (fe-p75  (xa-be-x64-p3-dedup-fepi
+                    '((0 "xfn_fe3") (22 7 6) (5 "e" ".Lr1") (5 "g" ".Lr2") (11 4 8) (21)
+                      (0 ".Lr1") (11 4 8) (21) (0 ".Lspin") (75) (0 ".Lr2") (11 4 8) (21))))
+         (fe-nr   (xa-be-x64-p3-dedup-fepi
+                    '((0 "xfn_fe4") (22 7 6) (5 "e" ".Lr1") (5 "g" ".Lr2") (11 4 8) (21)
+                      (0 ".Lr1") (11 4 8) (21) (0 ".Loob") (9 "rt_prim_oob") (75) (0 ".Lr2") (11 4 8) (21)))))
+    (and (not (xa-be-x64-ir-has-exact-op-p cd-1 '(141 9))) (not (xa-be-x64-ir-has-exact-op-p cd-1 '(31 9 1)))
+         (xa-be-x64-ir-has-exact-op-p cd-1 '(4 8 9223372036854775808))
+         (xa-be-x64-ir-has-exact-op-p cd-dzc '(163 7 7))
+         (fx= (xa-be-x64-ir-count-op cd-dzd 163 0) 2)
+         (xa-be-x64-ir-has-exact-op-p cd-u8a '(141 9)) (fx= (xa-be-x64-ir-count-op cd-u8b 141 0) 2)
+         (xa-be-x64-ir-has-exact-op-p cd-u8c '(141 9)) (xa-be-x64-ir-has-exact-op-p cd-u8d '(141 9))
+         (xa-be-x64-ir-has-exact-op-p cd-u8k1 '(141 9))
+         (xa-be-x64-ir-has-exact-op-p cd-b140 '(141 9)) (xa-be-x64-ir-has-exact-op-p cd-b140 '(31 9 1))
+         (xa-be-x64-ir-has-exact-op-p cd-b14k '(141 9)) (xa-be-x64-ir-has-exact-op-p cd-b14k '(31 9 1))
+         (not (xa-be-x64-ir-has-exact-op-p cd-cz '(141 9))) (not (xa-be-x64-ir-has-exact-op-p cd-cz '(31 9 1)))
+         (fx= (xa-be-x64-ir-count-op cd-2s 141 0) 1)
+         (fx= (xa-be-x64-ir-count-op cd-bl 31 0) 2)
+         (fx= (xa-be-x64-ir-count-op cd-180 4 0) 2) (fx= (xa-be-x64-ir-count-op cd-420 4 0) 2)
+         (xa-be-x64-ir-has-exact-op-p mc-1 '(120 13 7 0 27)) (not (xa-be-x64-ir-has-exact-op-p mc-1 '(1 13 11)))
+         (xa-be-x64-ir-has-exact-op-p mc-r11 '(1 8 11)) (xa-be-x64-ir-has-exact-op-p mc-r10 '(1 8 10))
+         (xa-be-x64-ir-has-exact-op-p mc-r0 '(1 8 0)) (xa-be-x64-ir-has-exact-op-p mc-c10 '(1 8 10))
+         (xa-be-x64-ir-has-exact-op-p mc-w64 '(1 11 6))
+         (xa-be-x64-ir-has-exact-op-p fe-1 '(5 "g" ".Lr1")) (not (xa-be-x64-ir-has-exact-op-p fe-1 '(0 ".Lr2")))
+         (xa-be-x64-ir-has-exact-op-p fe-at '(0 ".Lr2"))
+         (xa-be-x64-ir-has-exact-op-p fe-p75 '(0 ".Lr2"))
+         (xa-be-x64-ir-has-exact-op-p fe-nr '(5 "g" ".Lr1")) (not (xa-be-x64-ir-has-exact-op-p fe-nr '(0 ".Lr2")))
+         (xa-be-x64-ir-has-exact-op-p fe-nr '(9 "rt_prim_oob")) (xa-be-x64-ir-has-exact-op-p fe-nr '(75)))))
+
+;; Wave-4R-E combined x86-64 backend selftest suite.
+(def xa-be-x64-w4re-selftest ()
+  (and (xa-be-x64-w4re-selftest-a) (xa-be-x64-w4re-selftest-b)))
+
 ;; Wave-4R-D combined x86-64 backend selftest suite.
 (def xa-be-x64-w4rd-selftest ()
   (cond
@@ -1837,6 +1981,7 @@
   (let* ((_ (if (xa-be-x64-w4pa-h2-selftest) t (error "x64 selftest: dst-1 owned fix fact failed")))
          (_ (if (xa-be-x64-w4rc-selftest) t (error "x64 selftest: w4rc exact-liveness folds failed")))
          (_ (if (xa-be-x64-w4rd-selftest) t (error "x64 selftest: w4rd backend opts failed")))
+         (_ (if (xa-be-x64-w4re-selftest) t (error "x64 selftest: w4re backend opts failed")))
          (_ (xa-be-x64-jtbl-mask-selftest)) (_ (xa-be-x64-lsr-sw2-selftest))
          (_ (xa-be-x64-sw-live-selftest)) (_ (xa-be-x64-backedge-scrub-selftest))
          (_ (xa-be-x64-stream-fusions-selftest)) (_ (xa-be-x64-stream-fusions-edge-selftest))
@@ -2090,5 +2235,44 @@
          (smir (xa-dump-air-mir-fns-loop funcs (map) dm (xa-cmod-set-o2 (xa-cmod-new) t) nil nil (cons "(\n" nil))))
     (xa-dump-air-a64-write out-path
       (list (xa-cat3 "(" (xa-be-x64-mir-dump-root) " \"air\"\nnil\n") sl "\n" smir ")\n"))
+    0))
+
+;; Repeat string `s` `n` times into a list (tail-recursive) for span-256 jump-table verifier regression metadata.
+(def- xa-be-x64-w4re-rep-str (s n acc)
+  (if (fx<= n 0) acc (xa-be-x64-w4re-rep-str s (fx- n 1) (cons s acc))))
+
+;; Run `xa-be-x64-p3-cfg-opt` on `xav-ubnd-step-inst` regression MIR functions (`141`/`31` guards + zero-init)
+;; and dump `(xa-air-mir-dump ...)` for end-to-end `alien-ir-verify --air-file --arch x86-64` verification.
+(def xa-be-x64-w4re-ubnd-mir-cli () (!io !fs-rw)
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (out-path (nth 0 args))
+         (ir1 (xa-be-x64-p3-cfg-opt
+                '((0 "xfn_w4re_ubnd_141") (18 5) (1 5 4) (20 0) (4 9 1) (22 7 6) (140 "e" 9) (141 9)
+                  (15 10 "xjtbl_w4re1") (44 11 10 9) (60 11)
+                  (0 "xjta_w4re1") (4 0 7) (1 4 5) (19 5) (21)) nil))
+         (ir2 (xa-be-x64-p3-cfg-opt
+                '((0 "xfn_w4re_ubnd_31") (18 5) (1 5 4) (20 0) (22 7 6) (140 "e" 9) (141 9) (31 9 1) (10 7 0)
+                  (15 10 "xjtbl_w4re2") (44 11 10 9) (60 11)
+                  (0 "xjta_w4re2") (4 0 7) (7 50) (0 "xjtd_w4re2") (4 0 15) (0 50) (1 4 5) (19 5) (21)) nil))
+         (ir3 (xa-be-x64-p3-cfg-opt
+                '((0 "xfn_w4re_ubnd_z0") (18 5) (1 5 4) (20 0) (163 9 9) (22 7 6) (140 "e" 9) (141 9) (31 9 1) (10 7 0)
+                  (15 10 "xjtbl_w4re3") (44 11 10 9) (60 11)
+                  (0 "xjta_w4re3") (4 0 7) (7 51) (0 "xjtd_w4re3") (4 0 15) (0 51) (1 4 5) (19 5) (21)) nil))
+         (_ (if (and (xa-be-x64-ir-has-exact-op-p ir1 '(141 9))
+                     (xa-be-x64-ir-has-exact-op-p ir2 '(141 9)) (xa-be-x64-ir-has-exact-op-p ir2 '(31 9 1))
+                     (not (xa-be-x64-ir-has-exact-op-p ir3 '(141 9))) (not (xa-be-x64-ir-has-exact-op-p ir3 '(31 9 1))))
+              t (error "xa-be-x64-w4re-ubnd-mir-cli: unexpected const-dedup MIR shape")))
+         (jt1 (list (cons "xjtbl_w4re1" (xa-be-x64-w4re-rep-str "xjta_w4re1" 256 nil))))
+         (jt2 '(("xjtbl_w4re2" "xjta_w4re2" "xjtd_w4re2")))
+         (jt3 '(("xjtbl_w4re3" "xjta_w4re3" "xjtd_w4re3")))
+         (mk (lambda (nm ir jt)
+               (xa-cat5 (xa-cat3 "(" (xa-ir-sexp-esc nm) " 0 80 t\n")
+                 (xa-ir-sexp-list ir) " " (xa-dump-air-mir-jtbls-sexp jt) ")\n"))))
+    (xa-dump-air-a64-write out-path
+      (list "(xa-air-mir-dump \"air\" nil nil (\n"
+            (funcall mk "xfn_w4re_ubnd_141" ir1 jt1)
+            (funcall mk "xfn_w4re_ubnd_31" ir2 jt2)
+            (funcall mk "xfn_w4re_ubnd_z0" ir3 jt3)
+            "))\n"))
     0))
 

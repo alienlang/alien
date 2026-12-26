@@ -1,0 +1,230 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4re_x64_opt_parity_test.aln -- Wave-4R-E x86-64 backend opt parity & verifier test:
+;;;   1. Verifies bit-exact parity across -O1, -O2, -O2 -g, -Os, and ALIEN_FORCE_NO_FMA3=1 on kernels exercising:
+;;;      - Extended CRF call-free runtime/user leaf compaction (map inserts, u8-vec copy, pre-prologue tail jumps)
+;;;      - Leading-copy RMW + RO-use coalescing, immediate-to-memory store folding (op 142), and sign-src test elision
+;;;      - Block-local const/u8/bool dedup (duplicate zero-xor, redundant movzx after setcc, redundant and 1)
+;;;      - Post-pp-r2 load+mov coalescing across SIB/traps, frameless epilogue dedup, and try/catch EH preservation
+;;;   2. Verifies alien-ir-verify on hosted x86-64, freestanding x86-64-none --strict-unpriv, and --lib C-ABI export.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck join-path run-cmd))
+
+;; Build hosted fixture program exercising all Wave-4R-E x86-64 backend optimizations and EH invariants.
+(def- fixture-src () -> str
+  ";; Exercise sign-bit test elision after `or`, leading-copy RMW + store, and const/u8/bool dedup.
+(def- sign-and-mask-loop ((a &i32-vec) (out i64-vec) (i i64) (n i64) (acc i64)) -> (values i64-vec i64)
+  (if (fx>= i n) (values out acc)
+    (let* ((x (i32-vec-ref a i))
+           (y (i32-vec-ref a (fxand (fx+ i 5) 31)))
+           (orv (fxor x y))
+           (neg-p (fx< orv 0))
+           (b0 (if (fx= x y) 1 0))
+           (b1 (if (fx< x 0) 1 0))
+           (b2 (fxand (fxor b0 b1) 1))
+           (lo (if (fx< (fx- x 15) 0) 0 (fx- x 15)))
+           (lo2 (if (fx< (fx- y 3) 0) 0 (fx- y 3)))
+           (packed (fx+ (fxshl (fxand (fxshr (fx+ x 1000) 4) 255) 8) (fxand (fx+ y 2000) 255)))
+           (o1 (i64-vec-set out i (if neg-p 42 packed))))
+      (sign-and-mask-loop a o1 (fx+ i 1) n (fx+ acc (fx+ b2 (fx+ lo (fx+ lo2 (if neg-p -7 packed)))))))))
+
+;; Exercise compacted call-free runtime map-insert leaves (`rt_w1d_fbip_map_put_root_ins`) and byte copies.
+(def- map-and-copy-check ((i i64) (n i64) (m any)) -> i64
+  (if (fx>= i n)
+    (let ((s0 (get m (cat \"k\" (str 7)))) (s1 (get m (cat \"k\" (str 23)))))
+      (fx+ (len m) (fx+ (if (numberp s0) s0 0) (if (numberp s1) s1 0))))
+    (map-and-copy-check (fx+ i 1) n (put m (cat \"k\" (str i)) (fx+ (fx* i 13) 5)))))
+
+;; Exercise multi-exit frameless leaf with repeated return paths (`dedup-fepi`) and try/catch EH safety.
+(def- multi-exit-leaf ((x i64) (y i64)) -> i64
+  (cond
+    ((fx= x 0) (fx+ y 1))
+    ((fx= x 1) (fx+ y 1))
+    ((fx= x 2) (fx+ y 2))
+    ((fx= x 3) (fx+ y 1))
+    ((fx= x 4) (fx+ y 2))
+    (t (fx+ x y))))
+
+(def- eh-check ((x i64)) -> i64 (!try)
+  (let ((r (xa-try (lambda () (if (fx< x 0) (error \"neg\") (multi-exit-leaf x 10))))))
+    (if (eq (at r 0) 'ok) (at r 1) 99)))
+
+(def- fill-a ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let ((x (cond ((fx= i 0) -2147483648) ((fx= i 1) -1) ((fx= i 2) 0)
+                   ((fx= i 3) 1) ((fx= i 4) 2147483647) (t (fx- (fx* i 19) 250)))))
+      (fill-a (i32-vec-set v i x) (fx+ i 1) n))))
+
+(def- sum-i64 ((v &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i64 v (fx+ i 1) n (fx+ acc (i64-vec-ref v i)))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (let* (((a !i32-vec) (fill-a (i32-vec-make 32 0) 0 32))
+         ((o0 !i64-vec) (i64-vec-make 32 0)))
+    (bind (o1 acc) (sign-and-mask-loop a o0 0 32 0)
+      (let* ((os (sum-i64 o1 0 32 0))
+             (mp (map-and-copy-check 0 32 (map)))
+             (eh (fx+ (eh-check -1) (fx+ (eh-check 0) (fx+ (eh-check 3) (eh-check 4))))))
+        (print (cat \"W4RE|acc=\" (str acc) \"|os=\" (str os) \"|mp=\" (str mp) \"|eh=\" (str eh)))
+        0))))
+")
+
+;; Freestanding x86-64-none fixture checking strict-unpriv compatibility for Wave-4R-E passes.
+(def- fs-src () -> str
+  "(def fs_leaf ((a i64) (b i64) (c i64)) -> i64
+  (let ((x i64 (if (< (bit-or a b) 0) 1 0)))
+    (if (= (bit-and x 1) 0) (return (+ a c)) (return (+ b c)))))
+")
+
+;; Shared-library C-ABI export fixture checking `--lib -O2 --verify-ir` with Wave-4R-E passes.
+(def- lib-src () -> str
+  "(def w4re_mix ((a i64) (b i64) (c i64)) -> i64
+  (let* ((o (fxor a b)) (s (if (fx< o 0) 1 0)))
+    (if (fx= (fxand s 1) 0) (fx+ a c) (fx+ b c))))
+(export-c \"w4re_mix\" w4re_mix ((a i64) (b i64) (c i64)) -> i64 :on-error -1)
+")
+
+;; Vet a candidate path or command name via `sh/abs-path` + `sh/safe-exe-p` (or `sh/which` for bare names).
+(def- vet-exe ((p str)) -> (? str) (!fs-ro !exec)
+  (let ((t0 (s/trim p)))
+    (cond
+      ((fx= (len t0) 0) nil)
+      ((or (fx= (byte t0 0) 47) (s/contains t0 "/"))
+       (let ((ap (sh/abs-path t0)))
+         (if (and (stringp ap) (sh/safe-exe-p ap)) ap nil)))
+      (t (let ((w (sh/which t0))) (if (and (stringp w) (sh/safe-exe-p w)) w nil))))))
+
+;; Resolve a vetted tool executable from trimmed env override (fail-closed), repo-relative fallback, or PATH.
+(def- resolve-tool ((env-k str) (rel str) (cmd str)) -> (? str) (!fs-ro !exec)
+  (let* ((ev0 (sh/getenv env-k))
+         (ev (if (stringp ev0) (s/trim ev0) "")))
+    (if (fx> (len ev) 0)
+      (vet-exe ev)
+      (let ((p0 (if (fx> (len rel) 0) (vet-exe rel) nil)))
+        (if (not (null p0)) p0 (vet-exe cmd))))))
+
+;; Resolve trimmed `ALIEN_SELFTEST_COMPILER` / `SELFTEST_COMPILER` fail-closed via `sh/abs-path` + `sh/safe-exe-p`;
+;; returns `(cons 'ok path)`, `(cons 'na "")` on non-Linux/non-x64 with no override, or `(cons 'err msg)`.
+(def- resolve-selftest-bin ((is-x64-linux bool)) -> (pair sym str) (!fs-ro !exec)
+  (let* ((ev1 (sh/getenv "ALIEN_SELFTEST_COMPILER"))
+         (ev2 (sh/getenv "SELFTEST_COMPILER"))
+         (ov1 (if (stringp ev1) (s/trim ev1) ""))
+         (ov2 (if (stringp ev2) (s/trim ev2) ""))
+         (ov (if (fx> (len ov1) 0) ov1 ov2)))
+    (cond
+      ((fx> (len ov) 0)
+       (let ((ap (sh/abs-path ov)))
+         (if (and (stringp ap) (sh/safe-exe-p ap))
+           (cons 'ok ap)
+           (cons 'err (cat "invalid selftest compiler override: " ov)))))
+      (is-x64-linux
+       (let ((ap (sh/abs-path "./build/alien-compiler-selftest")))
+         (if (and (stringp ap) (sh/safe-exe-p ap))
+           (cons 'ok ap)
+           (cons 'err "missing ./build/alien-compiler-selftest on x86-64 Linux"))))
+      (t (cons 'na "")))))
+
+;; Execute compiled binary with optional env override via vetted `env-exe`.
+(def- run-env ((env-exe str) (ev str) (bin str)) -> (pair bool str) (!io !exec)
+  (if (equal ev "") (run-cmd (list bin)) (run-cmd (list env-exe ev bin))))
+
+;; True when `uname -s` returned a recognized host OS name.
+(def- known-os-p ((v str)) -> bool
+  (or (equal v "Linux") (equal v "Darwin") (equal v "FreeBSD")
+      (equal v "OpenBSD") (equal v "NetBSD") (equal v "Windows_NT")))
+
+;; True when `uname -m` returned a recognized host CPU architecture name.
+(def- known-arch-p ((v str)) -> bool
+  (or (equal v "x86_64") (equal v "amd64") (equal v "aarch64")
+      (equal v "arm64") (equal v "riscv64") (equal v "i386") (equal v "i686")))
+
+;; Run Wave-4R-E golden-output parity (-O1/-O2/-O2 -g/-Os/NO_FMA3), IR-verify, freestanding --strict-unpriv, and --lib checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (resolve-tool "ALIEN" "./build/alien" "alien"))
+         (irv (resolve-tool "IRV" "./build/alien-ir-verify" "alien-ir-verify"))
+         (env-exe (resolve-tool "ENV" "" "env"))
+         (uname (resolve-tool "UNAME" "" "uname"))
+         (um (if (null uname) (cons nil "unknown") (run-cmd (list uname "-m"))))
+         (us (if (null uname) (cons nil "unknown") (run-cmd (list uname "-s"))))
+         (arch (if (car um) (s/trim (cdr um)) ""))
+         (os (if (car us) (s/trim (cdr us)) ""))
+         (host-ok (and (not (null uname)) (car um) (car us)
+                       (known-os-p os) (known-arch-p arch)))
+         (is-x64 (and host-ok (or (equal arch "x86_64") (equal arch "amd64"))))
+         (is-x64-linux (and is-x64 (equal os "Linux")))
+         (st-res (if host-ok (resolve-selftest-bin is-x64-linux) (cons 'err "unresolved host"))))
+    (cond
+      ((or (null alien) (null irv) (null env-exe))
+       (progn (print (cat "[FAIL] missing vetted tool: alien=" (str alien) " irv=" (str irv) " env=" (str env-exe))) 1))
+      ((not host-ok)
+       (progn
+         (print (cat "[FAIL] unresolved host OS/arch probe: uname=" (str uname) " os=" os " arch=" arch))
+         (print "w4re_x64_opt_parity_test: fails=1")
+         1))
+      (t
+       (sh/with-temp-dir "w4re-x64-"
+         (lambda (wd)
+           (let* ((src (join-path wd "fx.aln")) (_wr (write-file src (fixture-src)))
+                  (fss (join-path wd "fs.aln")) (_wf (write-file fss (fs-src)))
+                  (lbs (join-path wd "lb.aln")) (_wl (write-file lbs (lib-src)))
+                  (iv (run-cmd (list irv "--arch" "x86-64" "--file" src)))
+                  (fso (join-path wd "fs.o")) (fsm (join-path wd "fs.mir"))
+                  (cfs (run-cmd (list alien "--target" "x86-64-none" "-O2" "--file" fss "--out-obj" fso "--emit-mir" fsm "--verify-ir")))
+                  (ivf (if (car cfs) (run-cmd (list irv "--air-file" fsm "--strict-unpriv" "--arch" "x86-64")) (cons nil (cdr cfs))))
+                  (lbo (join-path wd "lb.o"))
+                  (clb (run-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-prefix" "w4re_" "--file" lbs "--out-obj" lbo "--verify-ir")))
+                  (st-fails
+                   (cond
+                     ((eq (car st-res) 'ok)
+                      (let* ((rs (run-cmd (list (cdr st-res) "--call" "xa-be-x64-w4re-selftest")))
+                             (ubm (join-path wd "ubnd.mir"))
+                             (gm (run-cmd (list (cdr st-res) "--call" "xa-be-x64-w4re-ubnd-mir-cli" "--" ubm)))
+                             (ivu (if (car gm) (run-cmd (list irv "--air-file" ubm "--arch" "x86-64")) (cons nil (cdr gm)))))
+                        (fx+ (ck (and (car rs) (equal (s/trim (cdr rs)) "t")) "xa-be-x64-w4re-selftest" (cdr rs))
+                             (ck (and (car gm) (car ivu)) "alien-ir-verify xav-ubnd-step-inst const-dedup regression" (cdr ivu)))))
+                     ((eq (car st-res) 'na)
+                      (progn (print (cat "[N/A] xa-be-x64-w4re-selftest: host is " os "/" arch " (no selftest compiler override)")) 0))
+                     (t (ck nil "selftest compiler resolution" (cdr st-res)))))
+                  (hosted-fails
+                   (if is-x64-linux
+                     (let* ((b1 (join-path wd "fx_o1")) (b2 (join-path wd "fx_o2"))
+                            (b2g (join-path wd "fx_o2g")) (bs (join-path wd "fx_os"))
+                            (b2nf (join-path wd "fx_o2nf"))
+                            (c1 (run-cmd (list alien "--target" "x86-64-linux" "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b1)))
+                            (c2 (run-cmd (list alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2)))
+                            (c2g (run-cmd (list alien "--target" "x86-64-linux" "-O2" "-g" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2g)))
+                            (cs (run-cmd (list alien "--target" "x86-64-linux" "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bs)))
+                            (c2nf (run-cmd (list env-exe "ALIEN_FORCE_NO_FMA3=1" alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2nf)))
+                            (r1 (if (car c1) (run-env env-exe "" b1) (cons nil "o1 fail")))
+                            (r2 (if (car c2) (run-env env-exe "" b2) (cons nil "o2 fail")))
+                            (r2g (if (car c2g) (run-env env-exe "" b2g) (cons nil "o2g fail")))
+                            (rs (if (car cs) (run-env env-exe "" bs) (cons nil "os fail")))
+                            (r2nf (if (car c2nf) (run-env env-exe "ALIEN_FORCE_NO_FMA3=1" b2nf) (cons nil "o2nf fail")))
+                            (g "W4RE|acc=4295272102|os=299533|mp=432|eh=133"))
+                       (fx+ (ck (and (car c1) (car r1) (equal (s/trim (cdr r1)) g)) "x86-64-linux -O1 --verify-ir == golden" (cdr r1))
+                            (fx+ (ck (and (car c2) (car r2) (equal (s/trim (cdr r2)) g)) "x86-64-linux -O2 == golden" (cdr r2))
+                                 (fx+ (ck (and (car c2g) (car r2g) (equal (s/trim (cdr r2g)) g)) "x86-64-linux -O2 -g == golden" (cdr r2g))
+                                      (fx+ (ck (and (car cs) (car rs) (equal (s/trim (cdr rs)) g)) "x86-64-linux -Os == golden" (cdr rs))
+                                           (ck (and (car c2nf) (car r2nf) (equal (s/trim (cdr r2nf)) g)) "x86-64-linux -O2 ALIEN_FORCE_NO_FMA3=1 == golden" (cdr r2nf)))))))
+                     (let* ((o1 (join-path wd "fx_o1.o")) (o2 (join-path wd "fx_o2.o"))
+                            (o2g (join-path wd "fx_o2g.o")) (oos (join-path wd "fx_os.o"))
+                            (o2nf (join-path wd "fx_o2nf.o"))
+                            (c1 (run-cmd (list alien "--target" "x86-64-linux" "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o1)))
+                            (c2 (run-cmd (list alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2)))
+                            (c2g (run-cmd (list alien "--target" "x86-64-linux" "-O2" "-g" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2g)))
+                            (cs (run-cmd (list alien "--target" "x86-64-linux" "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" oos)))
+                            (c2nf (run-cmd (list env-exe "ALIEN_FORCE_NO_FMA3=1" alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2nf)))
+                            (_na (print (cat "[N/A] x86-64-linux native execution: host is " os "/" arch " (cross-compile & --verify-ir verified)"))))
+                       (fx+ (ck (car c1) "x86-64-linux cross -O1 --verify-ir --out-obj" (cdr c1))
+                            (fx+ (ck (car c2) "x86-64-linux cross -O2 --verify-ir --out-obj" (cdr c2))
+                                 (fx+ (ck (car c2g) "x86-64-linux cross -O2 -g --verify-ir --out-obj" (cdr c2g))
+                                      (fx+ (ck (car cs) "x86-64-linux cross -Os --verify-ir --out-obj" (cdr cs))
+                                           (ck (car c2nf) "x86-64-linux cross -O2 ALIEN_FORCE_NO_FMA3=1 --verify-ir --out-obj" (cdr c2nf)))))))))
+                  (tot (fx+ st-fails
+                            (fx+ hosted-fails
+                                 (fx+ (ck (car iv) "alien-ir-verify x86-64" (cdr iv))
+                                      (fx+ (ck (car ivf) "alien-ir-verify --target x86-64-none --strict-unpriv fs_leaf" (cdr ivf))
+                                           (ck (car clb) "x86-64 --lib -O2 --verify-ir w4re_mix" (cdr clb))))))))
+             (print (cat "w4re_x64_opt_parity_test: fails=" (str tot)))
+             (if (fx= tot 0) 0 1))))))))
