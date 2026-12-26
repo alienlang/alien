@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 multicore pool, symbol-intern, and R5 media runtime hot paths across `src/air/rt/`
+  (`xa_air_rt_w2_par.aln`, `xa_air_rt_w2_par_pool.aln`, `xa_air_rt_w1_r5.aln`): tightened worker-pool trap checks,
+  long-symbol interning (`1.75x`), JPEG emit/decode (`4.00x`/`1.57x`), alpha splice (`2.30x`), PNG core (`1.70x`),
+  and multicore primitive transfers (`1.39x`) with `+0 B` `hello_darwin_a64` delta, `0` `.bss` growth, and `0`
+  x86-64 template drift; verified by `tests/multi_target/aarch64/a64_rt_par_r5_test.aln`, `xa-air-rt-selftest`,
+  `alien-ir-verify --arch aarch64`, and AArch64 TV binding (68/68 tamper kills).
 - Fixed AArch64 GC-safety Rule P1 violation in `rt_b_equal` (`src/air/rt/xa_air_rt_core.aln`): replaced the
   AArch64 `(tailcall "rt_w1x_eq_bytes_avx_val" (i64->ptr (+ wa 14)) (i64->ptr (+ wb 14)) la)` call (which passed
   live interior `ptr` values to a cross-group callee during standalone core-module AIR verification) with

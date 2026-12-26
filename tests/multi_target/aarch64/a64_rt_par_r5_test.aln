@@ -1,0 +1,457 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_rt_par_r5_test.aln -- Fail-closed parity gate for AArch64 par/wire & R5 NEON kernels.
+;;; Verifies exact assertions (immediate `(error ...)` on any mismatch) and x86-64 -O2 == AArch64 -O1 == -O2 --verify-ir
+;;; == -Os == GC64K parity + alien-ir-verify --arch aarch64 across:
+;;;   1) Multicore pool/xfer/copy: pmap, pmap-vec, pfold, par-run (outer L0 + nested L1), future/force, spawn/send/recv,
+;;;      trap-scan exact first-error index across edge counts and payload lengths (0,1,7,8,15,16,17,31,32,33,63,64,65,257,1025,20480);
+;;;   2) Long symbol interning (rt_w2p_intern_xlong, rt_w2p_intern_xlong_fold, rt_w2p_xlong_miss): 17..1025B lowercase,
+;;;      mixed-case, high-byte/boundary-byte (64/91/193/218/255), single-byte diffs, and 17..32B miss fast paths;
+;;;   3) R5 NEON runtime kernels: png_core flt=0..6, alpha_splice flt=12/4, media_ext copy flt=12/0, fdct8x8 + clone_i64v +
+;;;      fdct_chkq_sw (valid + negative controls at 0/256/-1/extremes), jpeg_emit_ext htab check, jpeg_enc_row_ext zz/nz/htab,
+;;;      jpeg_dec_ext 128-entry bo check, jpeg_prog_idct_red 4x4/2x2/1x1 DC-only & AC-nonzero, vp8_p0_row & vp8_ext validators.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_rt_par_r5_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck400 env-or join-path no-skip-strict-mode-p))
+
+;; Resolve QEMU_AARCH64 override first (failing closed if explicit override is not executable), else sh/find-qemu-aarch64.
+(def- resolve-qemu () -> (? str) (!fs-ro !exec)
+  (let ((qenv (sh/getenv "QEMU_AARCH64")))
+    (if (and (not (null qenv)) (fx> (len qenv) 0))
+      (let ((cand (if (fx>= (string-find qenv "/" 0) 0) qenv (sh/which qenv))))
+        (if (and (fx> (len cand) 0) (sh/safe-exe-p cand))
+          cand
+          (error (cat "QEMU_AARCH64 override is missing or not executable: " qenv))))
+      (sh/find-qemu-aarch64))))
+
+;; Corpus part 1: assert/checksum helpers and byte/string/u8-vec builders.
+(def- corpus-part-1 () -> str
+  (cat
+    "(def must ((ok bool) (msg str)) -> i64 (if ok 1 (error msg)))\n"
+    "(def mix-h ((h i64) (x i64)) -> i64 (fxand (fx+ (fx* h 1315423911) (fxxor x (fxshr h 7))) 2147483647))\n"
+    "(def u8-hash-lp ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h (u8-hash-lp v (fx+ i 1) n (mix-h h (u8-vec-ref v i)))))\n"
+    "(def u8-hash ((v u8-vec)) -> i64 (u8-hash-lp v 0 (u8-vec-len v) (u8-vec-len v)))\n"
+    "(def mk-u8-lp ((i i64) (n i64) (seed i64) (v u8-vec)) -> u8-vec\n"
+    "  (if (fx>= i n) v (mk-u8-lp (fx+ i 1) n seed (u8-vec-set v i (fxand (fx+ (fx* i 37) seed) 255)))))\n"
+    "(def mk-u8 ((n i64) (seed i64)) -> u8-vec (mk-u8-lp 0 n seed (u8-vec-make n 0)))\n"
+    "(def mk-str-lp ((sb !strbuf) (i i64) (n i64) (seed i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-lp (strbuf-push-byte! sb (fxand (fx+ (fx* i 29) seed) 255)) (fx+ i 1) n seed)))\n"
+    "(def mk-str ((n i64) (seed i64)) -> str (mk-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n seed))\n"
+    "(def mk-sym-str-lp ((sb !strbuf) (i i64) (n i64) (up bool) (seed i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (let* ((m (fxmod (fx+ i seed) 32))\n"
+    "           (b (cond\n"
+    "                ((fx< m 26) (fx+ (if (and up (fx= (fxand i 3) 0)) 65 97) m))\n"
+    "                ((fx= m 26) 64) ((fx= m 27) 91) ((fx= m 28) 95)\n"
+    "                ((fx= m 29) 193) ((fx= m 30) 218) (t 255))))\n"
+    "      (mk-sym-str-lp (strbuf-push-byte! sb b) (fx+ i 1) n up seed))))\n"
+    "(def mk-sym-str ((n i64) (up bool) (seed i64)) -> str\n"
+    "  (mk-sym-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n up seed))\n"
+    "(def flip-str ((s str) (pos i64)) -> str\n"
+    "  (let* ((n (len s)) (c (char-code-at s pos))\n"
+    "         (c2 (if (fx= c 97) 98 97)))\n"
+    "    (cat (sub s 0 pos) (bytes-byte c2) (sub s (fx+ pos 1) n))))\n"
+    "(def mk-ints-list ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx>= i n) (reverse acc) (mk-ints-list (fx+ i 1) n (cons i acc))))\n"
+    "(def mk-u8-vec-list ((xs (list i64)) (acc (list u8-vec))) -> (list u8-vec)\n"
+    "  (if (null xs) (reverse acc) (mk-u8-vec-list (cdr xs) (cons (mk-u8 (car xs) (fx+ (car xs) 11)) acc))))\n"))
+
+;; Corpus part 2: multicore pmap, pmap-vec, pfold, par-run (L0 + L1), future/force, spawn/send/recv, trap-scan.
+(def- corpus-part-2 () -> str
+  (cat
+    "(def xform-u8 ((v u8-vec)) -> u8-vec\n"
+    "  (let ((n (u8-vec-len v)))\n"
+    "    (if (fx= n 0) v (u8-vec-set v (fx- n 1) (fxxor (u8-vec-ref v (fx- n 1)) 85)))))\n"
+    "(def chk-pmap-u8-lp ((vs (vec u8-vec)) (lens (vec i64)) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (let* ((got (at vs i)) (el (at lens i)) (exp (xform-u8 (mk-u8 el (fx+ el 11))))\n"
+    "           (_ (must (equal got exp) (cat \"pmap-u8 idx=\" (str i)))))\n"
+    "      (chk-pmap-u8-lp vs lens (fx+ i 1) n (mix-h h (u8-hash got))))))\n"
+    "(def chk-pmap-list-lp ((xs (list i64)) (i i64) (h i64)) -> i64\n"
+    "  (if (null xs) h\n"
+    "    (let* ((g (car xs)) (e (fx+ (fx* i i) 3))\n"
+    "           (_ (must (fx= g e) (cat \"pmap-list idx=\" (str i)))))\n"
+    "      (chk-pmap-list-lp (cdr xs) (fx+ i 1) (mix-h h g)))))\n"
+    "(def chk-pmap-sz ((n i64)) -> i64\n"
+    "  (let* ((v (apply vec (mk-ints-list 0 n nil)))\n"
+    "         (out (pmap-vec (lambda ((x i64)) -> i64 (fx+ (fx* x 3) 1)) v))\n"
+    "         (_ (must (fx= (vec-len out) n) (cat \"pmap-sz-len \" (str n))))\n"
+    "         (lp (lambda (self (i i64) (acc i64)) -> i64\n"
+    "               (if (fx>= i n) acc\n"
+    "                 (let ((g (at out i)) (e (fx+ (fx* i 3) 1)))\n"
+    "                   (if (fx= g e) (self self (fx+ i 1) (mix-h acc g)) (error \"pmap-sz-val\")))))))\n"
+    "    (lp lp 0 n)))\n"
+    "(def chk-pmap-sz-lp ((xs (list i64)) (h i64)) -> i64\n"
+    "  (if (null xs) h (chk-pmap-sz-lp (cdr xs) (mix-h h (chk-pmap-sz (car xs))))))\n"
+    "(def chk-trap-at ((n i64) (bad i64)) -> i64 (!try)\n"
+    "  (let* ((v (apply vec (mk-ints-list 0 n nil)))\n"
+    "         (r (xa-try (lambda () (pmap-vec (lambda ((x i64)) -> i64\n"
+    "                                           (if (fx>= x bad) (error (cat \"trap-\" (str x))) (fx+ x 1))) v))))\n"
+    "         (exp (cat \"trap-\" (str bad))))\n"
+    "    (must (and (eq (at r 0) 'err) (equal (at r 1) exp)) (cat \"trap-idx \" (str bad)))))\n"
+    "(def l1-work ((base i64)) -> i64\n"
+    "  (par-let ((a (u8-hash (mk-u8 17 (fx+ base 1))))\n"
+    "            (b (u8-hash (mk-u8 33 (fx+ base 2))))\n"
+    "            (c (u8-hash (mk-u8 65 (fx+ base 3))))\n"
+    "            (d (u8-hash (mk-u8 129 (fx+ base 4))))\n"
+    "            (e (u8-hash (mk-u8 257 (fx+ base 5))))\n"
+    "            (f (u8-hash (mk-u8 15 (fx+ base 6))))\n"
+    "            (g (u8-hash (mk-u8 31 (fx+ base 7))))\n"
+    "            (h (u8-hash (mk-u8 63 (fx+ base 8))))\n"
+    "            (k (u8-hash (mk-u8 1 (fx+ base 9)))))\n"
+    "    (mix-h (mix-h (mix-h (mix-h a b) (mix-h c d)) (mix-h (mix-h e f) (mix-h g h))) k)))\n"
+    "(def test-par-l1 () -> i64\n"
+    "  (par-let ((r0 (l1-work 10)) (r1 (l1-work 20)) (r2 (l1-work 30)) (r3 (l1-work 40)))\n"
+    "    (mix-h (mix-h r0 r1) (mix-h r2 r3))))\n"
+    "(def actor-recv-lp ((me any) (cap-u8 u8-vec) (cap-str str) (h i64)) -> i64 (!actors)\n"
+    "  (let ((m (recv)))\n"
+    "    (if (eq m 'done)\n"
+    "      (progn (send me (vec h (u8-hash cap-u8) (len cap-str))) 0)\n"
+    "      (let ((u (at m 0)) (s (at m 1)))\n"
+    "        (actor-recv-lp me cap-u8 cap-str (mix-h (mix-h h (u8-hash u)) (len s)))))))\n"
+    "(def actor-send-lp ((worker any) (xs (list i64))) -> i64 (!actors)\n"
+    "  (if (null xs) (progn (send worker 'done) 0)\n"
+    "    (let ((n (car xs)))\n"
+    "      (send worker (vec (mk-u8 n (fx+ n 3)) (mk-str n (fx+ n 7))))\n"
+    "      (actor-send-lp worker (cdr xs)))))\n"
+    "(def test-actors-wire () -> i64 (!actors !dyn)\n"
+    "  (let* ((me (self))\n"
+    "         (cap-u8 (mk-u8 1025 91))\n"
+    "         (cap-str (mk-str 257 43))\n"
+    "         (lens '(0 1 7 8 15 16 17 31 32 33 63 64 65 257 1025))\n"
+    "         (worker (spawn (lambda () (actor-recv-lp me cap-u8 cap-str 17)) nil))\n"
+    "         (_s (actor-send-lp worker lens))\n"
+    "         (ans (recv))\n"
+    "         (_ok (must (and (fx= (at ans 1) (u8-hash cap-u8)) (fx= (at ans 2) 257)) \"actor-cap\")))\n"
+    "    (at ans 0)))\n"
+    "(def test-multicore () -> i64 (!actors !try !dyn)\n"
+    "  (let* ((lens '(0 1 7 8 15 16 17 31 32 33 63 64 65 257 1025 20480))\n"
+    "         (u8-in (apply vec (mk-u8-vec-list lens nil)))\n"
+    "         (u8-out (pmap-vec xform-u8 u8-in))\n"
+    "         (h0 (chk-pmap-u8-lp u8-out (apply vec lens) 0 (vec-len u8-out) 0))\n"
+    "         (pl (pmap (lambda ((x i64)) -> i64 (fx+ (fx* x x) 3)) (mk-ints-list 0 33 nil)))\n"
+    "         (h1 (chk-pmap-list-lp pl 0 h0))\n"
+    "         (h2 (chk-pmap-sz-lp '(0 1 7 8 15 16 17 31 32 33 63 64 65 130) h1))\n"
+    "         (pf1 (pfold (lambda ((x i64)) -> i64 (fx+ x 1)) (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) 0 (mk-ints-list 0 257 nil)))\n"
+    "         (pf2 (pfold (lambda ((x i64)) -> i64 x) (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) 0 (mk-u8 1025 19)))\n"
+    "         (_okp (must (fx= pf1 33153) \"pfold-list\"))\n"
+    "         (f1 (future (mk-u8 1025 77)))\n"
+    "         (f2 (future (u8-hash (mk-u8 257 31))))\n"
+    "         (fv1 (force f1)) (fv2 (force f2))\n"
+    "         (_okf (must (and (equal fv1 (mk-u8 1025 77)) (fx= fv2 (u8-hash (mk-u8 257 31)))) \"future\"))\n"
+    "         (t0 (chk-trap-at 17 0)) (t1 (chk-trap-at 17 7)) (t2 (chk-trap-at 17 8))\n"
+    "         (t3 (chk-trap-at 33 15)) (t4 (chk-trap-at 33 16)) (t5 (chk-trap-at 33 32))\n"
+    "         (_okt (must (fx= (fx+ t0 (fx+ t1 (fx+ t2 (fx+ t3 (fx+ t4 t5))))) 6) \"traps\"))\n"
+    "         (hl1 (test-par-l1))\n"
+    "         (ha (test-actors-wire)))\n"
+    "    (mix-h (mix-h (mix-h h2 pf2) hl1) ha)))\n"))
+
+;; Corpus part 3: long symbol interning in multicore mode (rt_w2p_intern_xlong, _fold, _xlong_miss).
+(def- corpus-part-3 () -> str
+  (cat
+    "(def sym-one-len ((n i64) (h i64)) -> i64\n"
+    "  (let* ((lo (mk-sym-str n nil (fx+ n 3)))\n"
+    "         (hi (mk-sym-str n t (fx+ n 3)))\n"
+    "         (s-lo (sym lo))\n"
+    "         (s-lo2 (sym (cat lo \"\")))\n"
+    "         (s-hi (sym hi))\n"
+    "         (d0 (sym (flip-str lo 0)))\n"
+    "         (dm (sym (flip-str lo (fxshr n 1))))\n"
+    "         (de (sym (flip-str lo (fx- n 1))))\n"
+    "         (d16 (if (fx> n 16) (sym (flip-str lo (fx- n 17))) d0))\n"
+    "         (s-up-fresh (sym (mk-sym-str n t (fx+ n 97))))\n"
+    "         (s-lo-fresh (sym (mk-sym-str n nil (fx+ n 97))))\n"
+    "         (_ (must (and (eq s-lo s-lo2) (eq s-lo s-hi) (eq s-up-fresh s-lo-fresh)\n"
+    "                       (not (eq s-lo d0)) (not (eq s-lo dm)) (not (eq s-lo de)) (not (eq s-lo d16)))\n"
+    "                  (cat \"sym-len \" (str n)))))\n"
+    "    (mix-h h n)))\n"
+    "(def sym-lens-lp ((xs (list i64)) (h i64)) -> i64\n"
+    "  (if (null xs) h (sym-lens-lp (cdr xs) (sym-one-len (car xs) h))))\n"
+    "(def test-syms () -> i64\n"
+    "  (sym-lens-lp '(17 18 24 25 31 32 33 47 48 49 63 64 65 95 96 127 128 129 257 512 1025) 13))\n"))
+
+;; Corpus part 4: R5 kernels (png_core flt=0..6, alpha_splice flt=12/4, media_ext flt=12/0, fdct8x8 + chkq).
+(def- corpus-part-4 () -> str
+  (cat
+    "(def png0-one ((n i64) (h i64)) -> i64\n"
+    "  (let* ((raw (mk-u8 n (fx+ n 5)))\n"
+    "         (prev (mk-u8 n (fx+ n 19)))\n"
+    "         (dst (u8-vec-make n 204))\n"
+    "         (o0 (u8-vec-png-unfilter-row 0 4 dst 0 raw 0 prev 0 n))\n"
+    "         (_ (must (equal o0 raw) (cat \"png0 len=\" (str n))))\n"
+    "         (o1 (u8-vec-png-unfilter-row 1 4 dst 0 raw 0 prev 0 n))\n"
+    "         (o2 (u8-vec-png-unfilter-row 2 4 dst 0 raw 0 prev 0 n))\n"
+    "         (o4 (u8-vec-png-unfilter-row 4 4 dst 0 raw 0 prev 0 n)))\n"
+    "    (mix-h (mix-h (mix-h h (u8-hash o1)) (u8-hash o2)) (u8-hash o4))))\n"
+    "(def png0-lp ((xs (list i64)) (h i64)) -> i64\n"
+    "  (if (null xs) h (png0-lp (cdr xs) (png0-one (car xs) h))))\n"
+    "(def chk-alpha-lp ((out u8-vec) (orig u8-vec) (alp u8-vec) (i i64) (n i64)) -> i64\n"
+    "  (if (fx>= i n) 1\n"
+    "    (let ((o (fxshl i 2)))\n"
+    "      (if (and (fx= (u8-vec-ref out o) (u8-vec-ref orig o))\n"
+    "               (fx= (u8-vec-ref out (fx+ o 1)) (u8-vec-ref orig (fx+ o 1)))\n"
+    "               (fx= (u8-vec-ref out (fx+ o 2)) (u8-vec-ref orig (fx+ o 2)))\n"
+    "               (fx= (u8-vec-ref out (fx+ o 3)) (u8-vec-ref alp i)))\n"
+    "        (chk-alpha-lp out orig alp (fx+ i 1) n)\n"
+    "        (error (cat \"alpha-mismatch i=\" (str i)))))))\n"
+    "(def alpha-one ((n i64) (h i64)) -> i64\n"
+    "  (let* ((orig (mk-u8 (fxshl n 2) (fx+ n 7)))\n"
+    "         (alp (mk-u8 n (fx+ n 29)))\n"
+    "         (dum (u8-vec-make 16 0))\n"
+    "         (out (u8-vec-png-unfilter-row 12 4 orig 0 alp 0 dum 0 n))\n"
+    "         (_ (chk-alpha-lp out orig alp 0 n)))\n"
+    "    (mix-h h (u8-hash out))))\n"
+    "(def alpha-lp ((xs (list i64)) (h i64)) -> i64\n"
+    "  (if (null xs) h (alpha-lp (cdr xs) (alpha-one (car xs) h))))\n"
+    "(def media-copy-one ((n i64) (h i64)) -> i64\n"
+    "  (let* ((raw (mk-u8 (fxshl n 2) (fx+ n 13)))\n"
+    "         (dst (u8-vec-make (fxshl n 2) 0))\n"
+    "         (dum (u8-vec-make 16 0))\n"
+    "         (out (u8-vec-png-unfilter-row 12 0 dst 0 raw 0 dum 0 n))\n"
+    "         (_ (must (equal out raw) (cat \"media-copy n=\" (str n)))))\n"
+    "    (mix-h h (u8-hash out))))\n"
+    "(def media-copy-lp ((xs (list i64)) (h i64)) -> i64\n"
+    "  (if (null xs) h (media-copy-lp (cdr xs) (media-copy-one (car xs) h))))\n"
+    "(def mk-qtab-lp ((i i64) (q i64-vec)) -> i64-vec\n"
+    "  (if (fx>= i 64) q\n"
+    "    (mk-qtab-lp (fx+ i 1) (i64-vec-set q i (cond ((fx= i 0) 1) ((fx= i 63) 255) (t (fx+ 1 (fxmod (fx* i 17) 255))))))))\n"
+    "(def i64-hash-lp ((v i64-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h (i64-hash-lp v (fx+ i 1) n (mix-h h (fxand (i64-vec-ref v i) 2147483647)))))\n"
+    "(def chk-fdct-bad ((ws i64-vec) (src u8-vec) (q i64-vec) (idx i64) (bad i64)) -> i64 (!try)\n"
+    "  (let* ((qb (i64-vec-set q idx bad))\n"
+    "         (r (xa-try (lambda () (i64-vec-jpeg-fdct8x8 ws 1 src 0 8 qb 0)))))\n"
+    "    (must (eq (at r 0) 'err) (cat \"fdct-bad \" (str idx) \"=\" (str bad)))))\n"
+    "(def test-fdct () -> i64 (!try)\n"
+    "  (let* ((ws (i64-vec-make 128 0))\n"
+    "         (src (mk-u8 64 53))\n"
+    "         (q (mk-qtab-lp 0 (i64-vec-make 64 16)))\n"
+    "         (o1 (i64-vec-jpeg-fdct8x8 ws 1 src 0 8 q 0))\n"
+    "         (o2 (i64-vec-jpeg-fdct8x8 ws 1 src 0 8 q 0))\n"
+    "         (_ (must (and (equal o1 o2) (fx= (i64-vec-ref ws 0) 0)) \"fdct-clone\"))\n"
+    "         (_b0 (chk-fdct-bad ws src q 0 0)) (_b1 (chk-fdct-bad ws src q 1 256))\n"
+    "         (_b2 (chk-fdct-bad ws src q 31 -1)) (_b3 (chk-fdct-bad ws src q 63 -1152921504606846976))\n"
+    "         (_b4 (chk-fdct-bad ws src q 62 1152921504606846975)))\n"
+    "    (i64-hash-lp o1 0 65 7)))\n"))
+
+;; Corpus part 5: R5 validators & progressive IDCT (flt=14, 15, 16, 19 modes 6/7/8, 20 modes 0/8) + main.
+(def- corpus-part-5 () -> str
+  (cat
+    "(def set-u32-le ((v u8-vec) (off i64) (w i64)) -> u8-vec\n"
+    "  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set v off (fxand w 255))\n"
+    "    (fx+ off 1) (fxand (fxshr w 8) 255))\n"
+    "    (fx+ off 2) (fxand (fxshr w 16) 255))\n"
+    "    (fx+ off 3) (fxand (fxshr w 24) 255)))\n"
+    "(def get-u32-le ((v u8-vec) (off i64)) -> i64\n"
+    "  (fxor (u8-vec-ref v off) (fxor (fxshl (u8-vec-ref v (fx+ off 1)) 8)\n"
+    "    (fxor (fxshl (u8-vec-ref v (fx+ off 2)) 16) (fxshl (u8-vec-ref v (fx+ off 3)) 24)))))\n"
+    "(def test-jemit () -> i64\n"
+    "  (let* ((d0 (set-u32-le (set-u32-le (u8-vec-make 256 0) 0 64) 4 256))\n"
+    "         (toks (set-u32-le (u8-vec-make 64 0) 0 1))\n"
+    "         ;; Valid htab: slot 0 = (hl=16, code=0xFFFF) = 0x0010FFFF, slot 1 = (hl=4, code=5) = 0x00040005\n"
+    "         (ht0 (set-u32-le (set-u32-le (u8-vec-make 4096 0) 0 1114111) 4 262149))\n"
+    "         (ok-out (u8-vec-png-unfilter-row 14 0 d0 0 toks 0 ht0 0 1))\n"
+    "         (bad1 (u8-vec-png-unfilter-row 14 0 d0 0 toks 0 (set-u32-le ht0 4092 1114112) 0 1))\n"
+    "         (bad2 (u8-vec-png-unfilter-row 14 0 d0 0 toks 0 (set-u32-le ht0 2044 2147483648) 0 1))\n"
+    "         (bad3 (u8-vec-png-unfilter-row 14 0 d0 0 toks 0 (set-u32-le ht0 0 4294967295) 0 1))\n"
+    "         (_ (must (and (fx= (get-u32-le ok-out 56) 1) (fx= (get-u32-le bad1 56) 0)\n"
+    "                       (fx= (get-u32-le bad2 56) 0) (fx= (get-u32-le bad3 56) 0)) \"jemit-val\")))\n"
+    "    (u8-hash ok-out)))\n"
+    "(def fill-jdec-tab ((p u8-vec) (i i64)) -> u8-vec\n"
+    "  (if (fx>= i 128) p (fill-jdec-tab (set-u32-le p (fx+ 16384 (fxshl i 2)) (fxor (fxshl 16 16) (fxshl (fxand i 63) 1))) (fx+ i 1))))\n"
+    "(def test-jdec-val () -> i64\n"
+    "  (let* ((d0 (u8-vec-make 1024 0))\n"
+    "         (raw \"0123456789abcdef\")\n"
+    "         (p0 (fill-jdec-tab (u8-vec-make 19456 0) 0))\n"
+    "         (ok-o (u8-vec-png-unfilter-row 16 0 d0 16 raw 16 p0 384 1))\n"
+    "         (b1 (u8-vec-png-unfilter-row 16 0 d0 16 raw 16 (set-u32-le p0 16384 128) 384 1))\n"
+    "         (b2 (u8-vec-png-unfilter-row 16 0 d0 16 raw 16 (set-u32-le p0 (fx+ 16384 508) 1) 384 1))\n"
+    "         (b3 (u8-vec-png-unfilter-row 16 0 d0 16 raw 16 (set-u32-le p0 (fx+ 16384 252) 65535) 384 1))\n"
+    "         (_ (must (and (fx= (u8-vec-ref b1 440) 0) (fx= (u8-vec-ref b2 440) 0) (fx= (u8-vec-ref b3 440) 0)) \"jdec-bad\")))\n"
+    "    (mix-h (u8-vec-ref ok-o 440) (u8-vec-ref ok-o 432))))\n"
+    "(def set-bytes-list ((v u8-vec) (off i64) (xs (list i64))) -> u8-vec\n"
+    "  (if (null xs) v (set-bytes-list (u8-vec-set v off (car xs)) (fx+ off 1) (cdr xs))))\n"
+    "(def mk-prog-prev () -> u8-vec\n"
+    "  (let* ((zz '(0 1 8 16 9 2 3 10 17 24 32 25 18 11 4 5 12 19 26 33 40 48 41 34 27 20 13 6 7 14 21 28\n"
+    "               35 42 49 56 57 50 43 36 29 22 15 23 30 37 44 51 58 59 52 45 38 31 39 46 53 60 61 54 47 55 62 63))\n"
+    "         (p0 (u8-vec-make 192 0))\n"
+    "         (lp (lambda (self (i i64) (p u8-vec)) -> u8-vec\n"
+    "               (if (fx>= i 64) p (self self (fx+ i 1) (u8-vec-set p (fxshl i 1) (fx+ 4 (fxmod i 12))))))))\n"
+    "    (set-bytes-list (lp lp 0 p0) 128 zz)))\n"
+    "(def mk-prog-coefs () -> u8-vec\n"
+    "  ;; 4 blocks (512B): blk0=DC-only, blk1=AC at byte 2 (qword 0), blk2=AC at byte 8 (qword 1), blk3=AC at byte 126 (qword 15)\n"
+    "  (let* ((c0 (u8-vec-make 512 0))\n"
+    "         (c1 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set c0 0 20) 128 20) 256 20) 384 20))\n"
+    "         (c2 (u8-vec-set (u8-vec-set (u8-vec-set c1 130 15) 264 15) 510 15)))\n"
+    "    c2))\n"
+    "(def test-prog-red () -> i64\n"
+    "  (let* ((prev (mk-prog-prev)) (coefs (mk-prog-coefs))\n"
+    "         (d4 (u8-vec-png-unfilter-row 19 6 (u8-vec-make 64 0) 4 coefs 0 prev 0 1))\n"
+    "         (d2 (u8-vec-png-unfilter-row 19 7 (u8-vec-make 16 0) 4 coefs 0 prev 0 1))\n"
+    "         (d1 (u8-vec-png-unfilter-row 19 8 (u8-vec-make 4 0) 4 coefs 0 prev 0 1)))\n"
+    "    (mix-h (mix-h (u8-hash d4) (u8-hash d2)) (u8-hash d1))))\n"
+    "(def fill-jenc-ac ((p u8-vec) (k i64)) -> u8-vec\n"
+    "  (if (fx>= k 512) p\n"
+    "    (let* ((nb (fxand k 15)) (tl (if (fx= nb 0) 2 (if (fx<= nb 10) nb 0))))\n"
+    "      (fill-jenc-ac (set-u32-le p (fx+ 14340 (fxshl k 3)) tl) (fx+ k 1)))))\n"
+    "(def fill-jenc-dc ((p u8-vec) (k i64)) -> u8-vec\n"
+    "  (if (fx>= k 32) p\n"
+    "    (let* ((cat (fxand k 15)) (tl (if (fx= cat 0) 2 (if (fx<= cat 11) cat 0))))\n"
+    "      (fill-jenc-dc (set-u32-le p (fx+ 1796 (fxshl k 3)) tl) (fx+ k 1)))))\n"
+    "(def test-jenc-val () -> i64\n"
+    "  ;; Exercise rt_w1r5_jpeg_enc_row_ext (flt=15 mode=0) zz/nz (<=63) and htab (hl<=16) validators\n"
+    "  (let* ((d0 (set-u32-le (set-u32-le (set-u32-le (set-u32-le (set-u32-le (u8-vec-make 4096 0) 0 64) 4 4096) 28 2048) 32 2048) 36 2048))\n"
+    "         (raw (u8-vec-make 64 128))\n"
+    "         (p0 (fill-jenc-dc (fill-jenc-ac (u8-vec-make 18432 0) 0) 0))\n"
+    "         (p1 (set-u32-le (u8-vec-set (u8-vec-set p0 1599 63) 1663 63) 2048 1114111))\n"
+    "         (o-ok (u8-vec-png-unfilter-row 15 0 d0 8 raw 0 p1 0 1))\n"
+    "         (b1 (u8-vec-png-unfilter-row 15 0 d0 8 raw 0 (u8-vec-set p1 1599 64) 0 1))\n"
+    "         (b2 (u8-vec-png-unfilter-row 15 0 d0 8 raw 0 (u8-vec-set p1 1600 128) 0 1))\n"
+    "         (b3 (u8-vec-png-unfilter-row 15 0 d0 8 raw 0 (u8-vec-set p1 1663 255) 0 1))\n"
+    "         (b4 (u8-vec-png-unfilter-row 15 0 d0 8 raw 0 (set-u32-le p1 (fx+ 2048 4092) 1114112) 0 1))\n"
+    "         (_ (must (and (fx= (get-u32-le o-ok 24) 0) (fx= (get-u32-le o-ok 56) 1) (fx= (get-u32-le o-ok 60) 1)\n"
+    "                       (fx= (get-u32-le b1 56) 0) (fx= (get-u32-le b2 56) 0)\n"
+    "                       (fx= (get-u32-le b3 56) 0) (fx= (get-u32-le b4 56) 0)\n"
+    "                       (fx= (get-u32-le b1 60) 0) (fx= (get-u32-le b2 60) 0)\n"
+    "                       (fx= (get-u32-le b3 60) 0) (fx= (get-u32-le b4 60) 0)) \"jenc-val\")))\n"
+    "    (u8-hash o-ok)))\n"
+    "(def test-vp8-val () -> i64\n"
+    "  ;; Exercise rt_w1r5_vp8_p0_row top_bmode (<=9) & rt_w1r5_vp8_ext mode=0 zz (<=15) / band33 (<=231) validators\n"
+    "  (let* ((p0-off 1600) (mbw 6) (dlen 2656)\n"
+    "         (d0 (u8-vec-make dlen 0))\n"
+    "         (d1 (set-u32-le (set-u32-le d0 (fx+ p0-off 16) 128) (fx+ p0-off 40) mbw))\n"
+    "         (raw \"0123456789abcdef0123456789abcdef\")\n"
+    "         (dum (u8-vec-make 16 0))\n"
+    "         (ok-o (u8-vec-png-unfilter-row 20 8 d1 p0-off raw 32 dum 0 0))\n"
+    "         (b1 (u8-vec-png-unfilter-row 20 8 (u8-vec-set d1 (fx+ (fx+ p0-off 984) 23) 10) p0-off raw 32 dum 0 0))\n"
+    "         (b2 (u8-vec-png-unfilter-row 20 8 (u8-vec-set d1 (fx+ p0-off 984) 255) p0-off raw 32 dum 0 0))\n"
+    "         (_ (must (and (fx> (u8-vec-ref ok-o (fx+ p0-off 56)) 0)\n"
+    "                       (fx= (u8-vec-ref b1 (fx+ p0-off 56)) 0) (fx= (u8-vec-ref b2 (fx+ p0-off 56)) 0)) \"vp8-p0-val\"))\n"
+    "         (v0 (set-u32-le (u8-vec-make 1408 0) 1168 128))\n"
+    "         (pt0 (u8-vec-set (u8-vec-set (u8-vec-make 1536 0) 1327 15) 1343 231))\n"
+    "         (vok (u8-vec-png-unfilter-row 20 0 v0 0 raw 32 pt0 0 1))\n"
+    "         (vb1 (u8-vec-png-unfilter-row 20 0 v0 0 raw 32 (u8-vec-set pt0 1327 16) 0 1))\n"
+    "         (vb2 (u8-vec-png-unfilter-row 20 0 v0 0 raw 32 (u8-vec-set pt0 1343 232) 0 1))\n"
+    "         (vb3 (u8-vec-png-unfilter-row 20 0 v0 0 raw 32 (u8-vec-set pt0 1328 255) 0 1))\n"
+    "         (_2 (must (and (fx= (u8-vec-ref vok 1208) 2)\n"
+    "                        (fx= (u8-vec-ref vb1 1208) 0) (fx= (u8-vec-ref vb2 1208) 0)\n"
+    "                        (fx= (u8-vec-ref vb3 1208) 0)) \"vp8-m0-val\")))\n"
+    "    (mix-h (u8-vec-ref ok-o (fx+ p0-off 56)) (u8-vec-ref vok 1208))))\n"
+    "(def test-r5 () -> i64 (!try)\n"
+    "  (let* ((lens '(0 1 7 8 15 16 17 31 32 33 63 64 65 257 1025))\n"
+    "         (h0 (png0-lp lens 11))\n"
+    "         (h1 (alpha-lp lens h0))\n"
+    "         (h2 (media-copy-lp '(0 1 7 8 15 16 17 33 65 257) h1))\n"
+    "         (h3 (test-fdct))\n"
+    "         (h4 (test-jemit))\n"
+    "         (h5 (test-jdec-val))\n"
+    "         (h6 (test-prog-red))\n"
+    "         (h7 (test-jenc-val))\n"
+    "         (h8 (test-vp8-val)))\n"
+    "    (mix-h (mix-h (mix-h h2 h3) (mix-h h4 h5)) (mix-h (mix-h h6 h7) h8))))\n"
+    "(def xa-cli-main () -> i64 (!io !actors !try !dyn)\n"
+    "  (let* ((r-mc (test-multicore))\n"
+    "         (r-sym (test-syms))\n"
+    "         (r-r5 (test-r5)))\n"
+    "    (print (cat \"mc=\" (str r-mc) \" sym=\" (str r-sym) \" r5=\" (str r-r5)))\n"
+    "    0))\n"))
+
+;; Compile `src` to `bin` with `flags`, then execute under ALIEN_POOL_MAX_WORKERS=4 with optional `runner` and `rargs`.
+(def- build-run-args ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))
+                      (rargs (list str))) -> (pair bool str) !exec
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+             (rr (sh/exec-env (list (cons "ALIEN_POOL_MAX_WORKERS" "4")) rcmd "")))
+        (if (fx= (vec-ref rr 0) 0)
+          (cons t (s/trim (vec-ref rr 1)))
+          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+
+;; Compile `src` to `bin` cleanly (must succeed with rc == 0), then verify execution fails with expected diagnostic `needle`.
+(def- check-neg-target ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))
+                        (label str) (needle str)) -> i64 (!io !exec)
+  (let* ((cr (sh/exec-cmd (append (list alien "--file" src "--bin" bin) flags) ""))
+         (f0 (ck400 (fx= (vec-ref cr 0) 0) (cat label " compiles cleanly") (cat (vec-ref cr 1) (vec-ref cr 2)))))
+    (if (fx> f0 0) f0
+      (let* ((rcmd (if (null runner) (list bin) (append runner (list bin))))
+             (rr (sh/exec-cmd rcmd ""))
+             (out (cat (vec-ref rr 1) (vec-ref rr 2))))
+        (ck400 (and (not (fx= (vec-ref rr 0) 0)) (fx>= (string-find out needle 0) 0))
+          (cat label " traps with \"" (cat needle "\"")) out)))))
+
+;; Real negative control: verify corrupted input compiles cleanly and traps at runtime with Index out of bounds on both targets.
+(def- check-negative-control ((alien str) (work str) (qemu (? str))) -> i64 (!io !exec !fs)
+  (let* ((nsrc (join-path work "neg_ctrl.aln"))
+         (_w (write-file nsrc
+               (cat "(def main () -> i64\n"
+                    "  (let ((q (i64-vec-set (i64-vec-make 64 16) 63 256)))\n"
+                    "    (i64-vec-ref (i64-vec-jpeg-fdct8x8 (i64-vec-make 128 0) 1 (u8-vec-make 64 0) 0 8 q 0) 0)))\n"
+                    "(main)\n")))
+         (f0 (check-neg-target alien nsrc (join-path work "neg_x64") (list "-O2") nil
+               "negative control x86-64 -O2" "Index out of bounds"))
+         (f1 (if (null qemu) 0
+               (check-neg-target alien nsrc (join-path work "neg_a64")
+                 (list "--target" "aarch64-linux" "-O2") (list qemu)
+                 "negative control aarch64 -O2" "Index out of bounds"))))
+    (fx+ f0 f1)))
+
+;; Main test suite driver: checks x86-64 -O2, AArch64 -O1, -O2 --verify-ir, -Os, GC64K, negative control, and alien-ir-verify.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (resolve-qemu))
+         (strict (no-skip-strict-mode-p))
+         (pool-env (sh/getenv "ALIEN_POOL_MAX_WORKERS")))
+    (if (and strict (equal pool-env "1"))
+      (progn
+        (ck400 nil "ALIEN_POOL_MAX_WORKERS=1 forbidden under strict mode (must exercise multi-worker pool)" "ALIEN_POOL_MAX_WORKERS=1")
+        (print "a64_rt_par_r5_test: FAIL (1 check(s))")
+        1)
+      (let* ((src (join-path work "a64_rt_par_r5_corpus.aln"))
+             (_w (write-file src (cat (corpus-part-1) (cat (corpus-part-2) (cat (corpus-part-3) (cat (corpus-part-4) (corpus-part-5)))))))
+             (rx (build-run-args alien src (join-path work "x64_o2") (list "-O2") nil nil))
+             (base (cdr rx))
+             (exp "mc=51383512 sym=1375840209 r5=928827406")
+             (f0 (ck400 (and (car rx) (equal base exp)) "x86-64 -O2 exact pinned baseline" base))
+             (qres (if (null qemu)
+                     (if strict
+                       (cons (ck400 nil "qemu-aarch64 required under strict no-skip mode" "qemu-aarch64 not found") 0)
+                       (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") (cons 0 1)))
+                     (let* ((a1 (build-run-args alien src (join-path work "a64_o1")
+                                  (list "--target" "aarch64-linux" "-O1") (list qemu) nil))
+                            (a2 (build-run-args alien src (join-path work "a64_o2")
+                                  (list "--target" "aarch64-linux" "-O2" "--verify-ir") (list qemu) nil))
+                            (as (build-run-args alien src (join-path work "a64_os")
+                                  (list "--target" "aarch64-linux" "-Os") (list qemu) nil))
+                            (ag (sh/exec-env (list (cons "ALIEN_POOL_MAX_WORKERS" "4"))
+                                  (list qemu (join-path work "a64_o2") "--gc-size" "65536") "")))
+                       (cons
+                         (fx+ (ck400 (and (car a1) (equal (cdr a1) exp)) "aarch64 -O1 == exact pinned x86-64 -O2" (cdr a1))
+                           (fx+ (ck400 (and (car a2) (equal (cdr a2) exp)) "aarch64 -O2 --verify-ir == exact pinned x86-64 -O2" (cdr a2))
+                             (fx+ (ck400 (and (car as) (equal (cdr as) exp)) "aarch64 -Os == exact pinned x86-64 -O2" (cdr as))
+                               (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) exp))
+                                 "aarch64 -O2 --gc-size 65536 == exact pinned x86-64 -O2" (vec-ref ag 1)))))
+                         0))))
+             (f1 (car qres))
+             (skips (cdr qres))
+             (fn (check-negative-control alien work qemu))
+             (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+             (f2 (ck400 (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64" (cat (vec-ref iv 1) (vec-ref iv 2))))
+             (tot (fx+ f0 (fx+ f1 (fx+ fn f2)))))
+        (cond
+          ((fx> tot 0) (print (cat "a64_rt_par_r5_test: FAIL (" (str tot) " check(s))")) 1)
+          ((fx> skips 0) (print (cat "a64_rt_par_r5_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+          (t (print (cat "a64_rt_par_r5_test: PASS (" base ")")) 0))))))
+
+;; Entry point: runs the suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-par-r5" (lambda ((wd str)) (run-suite wd))))))
