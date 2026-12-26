@@ -8,9 +8,9 @@
 (module bench_history_debt
   (export compute-workload-sha compute-metric-workload-shas
           compute-debt-bank compute-debt-bank-ex validate-append-debt-bank
-          synthesize-merge-reconciled find-recorded-frontier format-debt-bank-lines
-          classify-debt-bucket cohort-key-of active-cohort-map
-          validate-pg-record-fields validate-v2-report-fields validate-cb-provenance
+          synthesize-merge-reconciled build-superseded-cohort find-recorded-frontier format-debt-bank-lines
+          classify-debt-bucket norm-host-tag cohort-key-of active-cohort-map
+          validate-pg-record-fields validate-v2-report-fields validate-v2-record-opts validate-cb-provenance
           pg-strict-size-key-p pg-o01-stem-p pg-volatile-metric-p
           pg-metric-kind classify-finding-sev)
   (import sjson :as j)
@@ -41,9 +41,10 @@
   (type MergeRbDiff
     (tuple (? str) (map str f64) (map str f64) (map str bool) (map str f64) (map str f64)
            (list RebaseEv) i64 (map str bool) (map str bool)))
-  ;; Replay accumulator #(err cohorts by-commit auth-commits active-ck last-active-commit last-rec rl-err).
+  ;; Replay accumulator #(err cohorts by-commit auth-commits active-ck last-active-commit last-rec rl-err retired-cohorts active-sroot active-superseded).
   (type (ReplayAcc v)
-    (tuple (? str) (map str CohortState) (map str CohortState) (map str bool) str str (? (map str v)) (? str)))
+    (tuple (? str) (map str CohortState) (map str CohortState) (map str bool) str str (? (map str v)) (? str)
+           (map str CohortState) str (? (map str v))))
 
   ;; ===========================================================================
   ;; Pure string, sorting, JSON, and IEEE-754 math helpers
@@ -183,6 +184,10 @@
   ;; True iff s is a 40-char lowercase ASCII hexadecimal SHA string.
   (def- hex40-p ((s str)) -> bool
     (and (fx= (len s) 40) (lower-hex-loop s 0 40)))
+
+  ;; True iff s is a 64-char lowercase ASCII hexadecimal SHA-256 string.
+  (def- hex64-p ((s str)) -> bool
+    (and (fx= (len s) 64) (lower-hex-loop s 0 64)))
 
   ;; Tests whether an f64 value is finite (neither NaN nor +/-infinity).
   (def- f64-finite-p ((x f64)) -> bool
@@ -496,9 +501,9 @@
              (val (get fc k)))
         (cond
           ((equal k "host_profile")
-           (if (and (stringp val) (fx> (len (trim-ws val)) 0))
+           (if (and (stringp val) (fx> (len val) 0) (equal val (trim-ws val)))
              (validate-from-cohort-keys-loop fc (cdr ks))
-             "invalid from_cohort.host_profile (expected non-empty string)"))
+             "invalid from_cohort.host_profile (expected non-empty trimmed string)"))
           ((equal k "stage2_rss_mode")
            (if (and (stringp val) (valid-stage2-mode-p val))
              (validate-from-cohort-keys-loop fc (cdr ks))
@@ -519,11 +524,49 @@
       "invalid from_cohort (missing host_profile)"
       (validate-from-cohort-keys-loop fc (map-keys fc))))
 
+  ;; Validates every key/value pair inside superseded_cohort, rejecting unknown keys or wrong field types fail-closed.
+  (def- (validate-superseded-keys-loop v) ((sc (map str v)) (ks (list str))) -> (? str)
+    (if (null ks)
+      nil
+      (let* ((k (car ks))
+             (val (get sc k)))
+        (cond
+          ((equal k "cohort_key")
+           (if (and (stringp val) (fx> (len (trim-ws val)) 0))
+             (validate-superseded-keys-loop sc (cdr ks))
+             "invalid superseded_cohort.cohort_key (expected non-empty string)"))
+          ((equal k "last_commit")
+           (if (and (stringp val) (hex40-p val))
+             (validate-superseded-keys-loop sc (cdr ks))
+             "invalid superseded_cohort.last_commit (expected 40-hex SHA)"))
+          ((equal k "max_drift_pct")
+           (let ((fv (val->finite-f64 val)))
+             (if (and (f64p fv) (f64-ge fv 0.0))
+               (validate-superseded-keys-loop sc (cdr ks))
+               "invalid superseded_cohort.max_drift_pct (expected non-negative finite number)")))
+          ((or (equal k "pay_down_mode") (equal k "cap_breached"))
+           (if (j/json-bool-p val)
+             (validate-superseded-keys-loop sc (cdr ks))
+             (cat "invalid superseded_cohort." k " (expected boolean)")))
+          (t (cat "unknown field in superseded_cohort: " k))))))
+
+  ;; Validates a decoded superseded_cohort JSON object map requiring all 5 canonical disclosure fields.
+  (def- (validate-superseded-cohort v) ((sc (map str v))) -> (? str)
+    (cond
+      ((not (and (has sc "cohort_key") (has sc "last_commit") (has sc "max_drift_pct")
+                 (has sc "pay_down_mode") (has sc "cap_breached")))
+       "invalid superseded_cohort (missing required field)")
+      (t (validate-superseded-keys-loop sc (map-keys sc)))))
+
   ;; Validates optional Debt-Bank cohort/workload/schema-2 fields on a perf_guard JSONL record.
   ;; Returns nil when valid, or an error string on any violation.
   (def (validate-pg-record-fields v) ((rec v)) -> (? str)
     (cond
       ((not (mapp rec)) "record must be a JSON object")
+      ((and (has rec "host_profile")
+            (let ((hp (get rec "host_profile")))
+              (or (not (stringp hp)) (fx= (len hp) 0) (not (equal hp (trim-ws hp))))))
+       "invalid host_profile (expected non-empty trimmed string)")
       ((and (has rec "workload_sha")
             (let ((ws (get rec "workload_sha")))
               (or (not (stringp ws)) (fx= (len (trim-ws ws)) 0))))
@@ -544,7 +587,7 @@
       ((and (has rec "host_toolchain_sha")
             (let ((ht (get rec "host_toolchain_sha")))
               (or (not (stringp ht))
-                  (and (fx> (len ht) 0) (fx= (len (trim-ws ht)) 0)))))
+                  (not (equal ht (trim-ws ht))))))
        "invalid host_toolchain_sha")
       ((and (has rec "parent_shas")
             (or (not (vecp (get rec "parent_shas")))
@@ -564,6 +607,27 @@
        (if (not (mapp (get rec "from_cohort")))
          "invalid from_cohort (expected JSON object)"
          (validate-from-cohort (j/jget-map rec "from_cohort" (map)))))
+      ((and (has rec "values_kind")
+            (let ((vk (get rec "values_kind"))
+                  (src (j/jget-str rec "source" "")))
+              (or (not (stringp vk))
+                  (not (or (equal vk "measured") (equal vk "budget_ceiling")))
+                  (and (equal src "budgets_backfill") (not (equal vk "budget_ceiling")))
+                  (and (or (equal src "live_run") (equal src "cohort_bridge"))
+                       (not (equal vk "measured"))))))
+       "invalid values_kind (expected budget_ceiling for budgets_backfill or measured for live_run/cohort_bridge)")
+      ((and (has rec "cohort_series_root") (not (j/json-bool-p (get rec "cohort_series_root"))))
+       "invalid cohort_series_root (expected boolean)")
+      ((and (has rec "dirty") (not (j/json-bool-p (get rec "dirty"))))
+       "invalid dirty (expected boolean)")
+      ((and (has rec "debt_cap_waived") (not (j/json-bool-p (get rec "debt_cap_waived"))))
+       "invalid debt_cap_waived (expected boolean)")
+      ((and (has rec "superseded_cohort")
+            (or (not (mapp (get rec "superseded_cohort")))
+                (stringp (validate-superseded-cohort (j/jget-map rec "superseded_cohort" (map))))))
+       (if (not (mapp (get rec "superseded_cohort")))
+         "invalid superseded_cohort (expected JSON object)"
+         (validate-superseded-cohort (j/jget-map rec "superseded_cohort" (map)))))
       (t nil)))
 
   ;; Validates v2 rows[] entries for Debt-Bank positive/non-negative integrity fail-closed.
@@ -617,11 +681,65 @@
            "perf_guard report missing valid 40-hex git_sha provenance")
           ((and (has doc "git_dirty") (not (j/json-bool-p (get doc "git_dirty"))))
            "invalid git_dirty boolean")
+          ((and (has doc "values_kind") (not (equal (j/jget-str doc "values_kind" "") "measured")))
+           "v2 perf_guard report cannot declare non-measured values_kind")
           ((not (vecp (get doc "rows"))) "missing rows array")
           (t
            (let ((rows (j/jget-vec doc "rows" (vec)))
                  (s2-ok (j/jget-bool doc "stage2_rss_ratchet_ok" t)))
              (validate-v2-rows-loop rows 0 (len rows) s2-ok)))))))
+
+  ;; Compares a decoded JSON vector of parent_shas against exact git parent strings element-by-element.
+  (def- (vec-strs-eq-loop v) ((jv (vec v)) (sv (vec str)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((e (at jv i))) (and (stringp e) (equal e (at sv i))))
+       (vec-strs-eq-loop jv sv (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validates --record --perf-guard-json provenance against HEAD sha, git parents, --cohort-bridge, and --new-cohort-series.
+  (def (validate-v2-record-opts v) ((doc v) (sha str) (git-ps (vec str)) (pg-dirty bool)
+                                    (cohort-bridge bool) (new-series bool)) -> (? str)
+    (if (not (mapp doc))
+      "report must be a JSON object"
+      (let ((v0 (validate-v2-report-fields doc)))
+        (cond
+          ((stringp v0) v0)
+          ((not (equal (trim-ws (j/jget-str doc "git_sha" "")) sha))
+           (cat "git_sha (" (trim-ws (j/jget-str doc "git_sha" "")) ") does not match HEAD (" sha ")"))
+          ((and cohort-bridge (or pg-dirty (not (j/jget-bool doc "stage2_rss_ratchet_ok" t))))
+           "cohort_bridge requires clean report (git_dirty=false, clean bench/, stage2_rss_ratchet_ok!=false)")
+          ((and cohort-bridge (has doc "transitions") (mapp (get doc "transitions"))
+                (fx> (len (get doc "transitions")) 0))
+           "cohort_bridge forbids non-empty transitions")
+          ((and cohort-bridge (or (has doc "reconciled") (has doc "post_merge_snapshot")))
+           "cohort_bridge forbids reconciled/post_merge_snapshot")
+          ((and new-series (or pg-dirty (not (j/jget-bool doc "stage2_rss_ratchet_ok" t))))
+           "new-cohort-series requires clean report (git_dirty=false, clean bench/, stage2_rss_ratchet_ok!=false)")
+          ((and new-series (not (hex64-p (trim-ws (j/jget-str doc "host_toolchain_sha" "")))))
+           "new-cohort-series requires valid 64-hex host_toolchain_sha")
+          ((and (has doc "values_kind") (not (equal (j/jget-str doc "values_kind" "") "measured")))
+           "v2 perf_guard report cannot declare non-measured values_kind")
+          ((has doc "superseded_cohort")
+           "v2 perf_guard report forbids manual superseded_cohort")
+          ((and (not new-series) (has doc "cohort_series_root"))
+           "v2 perf_guard report forbids cohort_series_root without --new-cohort-series")
+          ((and new-series (has doc "cohort_series_root") (not (j/jget-bool doc "cohort_series_root" nil)))
+           "v2 perf_guard report cohort_series_root=false conflicts with --new-cohort-series")
+          ((and new-series
+                (or (and (has doc "transitions") (mapp (get doc "transitions")) (fx> (len (get doc "transitions")) 0))
+                    (has doc "reconciled") (has doc "post_merge_snapshot") (has doc "from_cohort")
+                    (and (has doc "parent_shas")
+                         (or (not (vecp (get doc "parent_shas")))
+                             (fx> (len (j/jget-vec doc "parent_shas" (vec))) 0)))))
+           "new-cohort-series forbids transitions, reconciled, post_merge_snapshot, from_cohort, and non-empty parent_shas")
+          ((and (not cohort-bridge) (not new-series) (has doc "parent_shas")
+                (or (not (vecp (get doc "parent_shas")))
+                    (let ((rps (j/jget-vec doc "parent_shas" (vec))))
+                      (or (not (fx= (len rps) (len git-ps)))
+                          (not (vec-strs-eq-loop rps git-ps 0 (len git-ps)))))))
+           "parent_shas in --perf-guard-json disagrees with git HEAD parents")
+          (t nil)))))
 
   ;; ===========================================================================
   ;; Overflow-safe log-ratio math (ln(cur) - ln(eff_best))
@@ -771,10 +889,24 @@
   ;; Cohort keys, per-metric workload_sha, transitions, snapshots, and hysteresis
   ;; ===========================================================================
 
-  ;; Builds canonical string key for the 4-tuple cohort (host_profile, stage2_rss_mode, pc_lib_os_rss_solo, host_toolchain_sha).
+  ;; Normalizes a raw host string into its canonical host_profile tag (shared by recorder and Debt-Bank cohort keys).
+  (def norm-host-tag ((raw str)) -> str
+    (cond
+      ((or (contains? raw "AMD EPYC-Genoa") (contains? raw "EPYC 9654")) "AMD EPYC-Genoa")
+      ((contains? raw "8339HC") "Intel Xeon 8339HC")
+      (t
+       (let ((i1 (string-find raw "|" 0)))
+         (if (fx< i1 0)
+           (let ((tr (trim-ws raw))) (if (fx> (len tr) 0) tr "unknown"))
+           (let* ((rest (sub raw (fx+ i1 1) (len raw)))
+                  (i2 (string-find rest "|" 0))
+                  (seg (trim-ws (if (fx< i2 0) rest (sub rest 0 i2)))))
+             (if (fx> (len seg) 0) seg "unknown")))))))
+
+  ;; Builds canonical string key for the 4-tuple cohort (canonical host_profile, stage2_rss_mode, pc_lib_os_rss_solo, host_toolchain_sha).
   (def (cohort-key-of v) ((m (map str v))) -> str
     (let ((solo (get m "pc_lib_os_rss_solo")))
-      (cat (j/jget-str m "host_profile" "unknown")
+      (cat (norm-host-tag (j/jget-str m "host_profile" "unknown"))
            "|" (j/jget-str m "stage2_rss_mode" "")
            "|" (if (or (j/jget-bool m "pc_lib_os_rss_solo" nil)
                        (and (fixnump solo) (fx= solo 1)))
@@ -1636,40 +1768,100 @@
                (t (reconcile-merge-snapshot rec default-wsha p1 p2 item-set ck)))))
           (t (vec "invalid parent_shas count (octopus merge >2 parents forbidden)" (empty-cohort-state ck) (map)))))))
 
+  ;; Evaluates #(any-pay-down any-cap-breached max-drift-pct) across all 5 buckets of CohortState st.
+  (def- eval-cohort-summary ((st CohortState) (log-cap f64)) -> (tuple bool bool f64)
+    (let* ((ms (at st 0))
+           (pdv (at st 1))
+           (mks (map-keys ms))
+           (w0 (scan-bucket-loop ms mks "o2_compile_time" nil "" 0.0 0.0 0.0))
+           (w1 (scan-bucket-loop ms mks "compiler_size" nil "" 0.0 0.0 0.0))
+           (w2 (scan-bucket-loop ms mks "o2_emitted_size" nil "" 0.0 0.0 0.0))
+           (w3 (scan-bucket-loop ms mks "peak_rss" nil "" 0.0 0.0 0.0))
+           (w4 (scan-bucket-loop ms mks "gc_alloc" nil "" 0.0 0.0 0.0))
+           (any-pd (or (at pdv 0) (at pdv 1) (at pdv 2) (at pdv 3) (at pdv 4)))
+           (any-br (or (and (at w0 0) (f64-ge (at w0 4) log-cap))
+                       (and (at w1 0) (f64-ge (at w1 4) log-cap))
+                       (and (at w2 0) (f64-ge (at w2 4) log-cap))
+                       (and (at w3 0) (f64-ge (at w3 4) log-cap))
+                       (and (at w4 0) (f64-ge (at w4 4) log-cap))))
+           (max-dp (f64-max (log-drift->pct (at w0 4))
+                     (f64-max (log-drift->pct (at w1 4))
+                       (f64-max (log-drift->pct (at w2 4))
+                         (f64-max (log-drift->pct (at w3 4)) (log-drift->pct (at w4 4))))))))
+      (vec any-pd any-br max-dp)))
+
+  ;; Verifies that rec's superseded_cohort matches the outgoing active cohort state (or is absent on empty ledger).
+  (def- (verify-superseded-cohort v) ((rec (map str v)) (active-ck str) (last-cm str)
+                                      (old-st (? CohortState)) (log-cap f64)) -> (? str)
+    (cond
+      ((fx= (len active-ck) 0)
+       (if (has rec "superseded_cohort")
+         "cohort_series_root forbids superseded_cohort on empty schema 2 ledger"
+         nil))
+      ((or (null old-st) (not (has rec "superseded_cohort")) (not (mapp (get rec "superseded_cohort"))))
+       "cohort_series_root requires superseded_cohort disclosure when retiring an active cohort")
+      (t
+       (let* ((sc (j/jget-map rec "superseded_cohort" (map)))
+              (sm (eval-cohort-summary old-st log-cap))
+              (md (val->finite-f64 (get sc "max_drift_pct"))))
+         (cond
+           ((not (equal (j/jget-str sc "cohort_key" "") active-ck))
+            "superseded_cohort.cohort_key does not match outgoing active cohort")
+           ((not (equal (j/jget-str sc "last_commit" "") last-cm))
+            "superseded_cohort.last_commit does not match outgoing last_active_commit")
+           ((not (equal (j/jget-bool sc "pay_down_mode" nil) (at sm 0)))
+            "superseded_cohort.pay_down_mode does not match outgoing active cohort")
+           ((not (equal (j/jget-bool sc "cap_breached" nil) (at sm 1)))
+            "superseded_cohort.cap_breached does not match outgoing active cohort")
+           ((or (null md) (f64> (f64-abs (f64- md (at sm 2))) 1.0e-6))
+            "superseded_cohort.max_drift_pct does not match outgoing active cohort")
+           (t nil))))))
+
+  ;; Enforces that any cohort_series_root retiring an existing active cohort carries an explicit persisted
+  ;; debt_cap_waived=true authorization (preventing unwaived boiling-frog or partial-root resets across chains of roots).
+  (def- (sroot-waiver-err v) ((rec (map str v)) (old-st (? CohortState))) -> (? str)
+    (if (or (null old-st) (j/jget-bool rec "debt_cap_waived" nil))
+      nil
+      "ESCALATE_DEBT_CAP: cohort_series_root retiring an active cohort requires explicit waiver (debt_cap_waived=true or --allow-over-cap)"))
+
   ;; Processes one eligible clean schema: 2 record (live_run or cohort_bridge) updating DAG/cohort state.
-  ;; Anchors cohort_bridge strictly on commit == last_active_commit with from_cohort == active_cohort.
+  ;; Anchors cohort_bridge strictly on commit == last_active_commit with from_cohort == active_cohort,
+  ;; forbids bridging back to any retired pre-series-root cohort, and preserves active-sroot across bridges.
   (def- (replay-one-record v) ((rec (map str v)) (cohorts (map str CohortState))
                                (by-commit (map str CohortState)) (auth-commits (map str bool))
                                (active-ck str) (last-cm str) (next-sid i64)
                                (log-enter f64) (log-exit f64)
-                               (allow-rl bool) (rl-err (? str))) -> (ReplayAcc v)
+                               (allow-rl bool) (rl-err (? str))
+                               (retired (map str CohortState)) (active-sroot str)
+                               (active-sup (? (map str v)))) -> (ReplayAcc v)
     (let* ((ferr (validate-pg-record-fields rec))
            (cmk (record-commit-key rec))
            (src (j/jget-str rec "source" "budgets_backfill"))
            (ck (cohort-key-of rec))
            (is-cb (equal src "cohort_bridge"))
-           (dup-key (if is-cb (cat "bridge|" cmk "|" ck) cmk)))
+           (is-sroot (and (not is-cb) (j/jget-bool rec "cohort_series_root" nil)))
+           (dup-key (if is-cb (cat "bridge|" cmk "|" ck) cmk))
+           (fail (lambda ((msg (? str))) -> (ReplayAcc v)
+                   (vec msg cohorts by-commit auth-commits active-ck last-cm nil rl-err retired active-sroot active-sup))))
       (cond
-        ((stringp ferr)
-         (vec ferr cohorts by-commit auth-commits active-ck last-cm nil rl-err))
-        ((fx= (len cmk) 0)
-         (vec "schema 2 Debt-Bank record missing commit SHA" cohorts by-commit auth-commits active-ck last-cm nil rl-err))
-        ((and (not is-cb) (fx> (len active-ck) 0) (not (equal ck active-ck)))
-         (vec (cat "unbridged cohort switch from " active-ck " to " ck " (requires source: cohort_bridge)")
-              cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+        ((stringp ferr) (funcall fail ferr))
+        ((fx= (len cmk) 0) (funcall fail "schema 2 Debt-Bank record missing commit SHA"))
+        ((and (not is-cb) (not is-sroot) (fx> (len active-ck) 0) (not (equal ck active-ck)))
+         (funcall fail (cat "unbridged cohort switch from " active-ck " to " ck " (requires source: cohort_bridge or --new-cohort-series)")))
+        ((and is-sroot (has cohorts ck))
+         (funcall fail (cat "cohort_series_root cannot reuse existing cohort " ck)))
         ((not (null (get auth-commits dup-key)))
-         (vec (cat "duplicate authoritative commit SHA in Debt-Bank ledger: " cmk)
-              cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+         (funcall fail (cat "duplicate authoritative commit SHA in Debt-Bank ledger: " cmk)))
         (t
          (let ((ex (extract-record-items rec)))
            (if (stringp (car ex))
-             (vec (car ex) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+             (funcall fail (car ex))
              (let* ((items (cdr ex))
                     (item-set (items-id-set-loop items (map)))
                     (tr (j/jget-map rec "transitions" (map)))
                     (terr (validate-transitions-keys-loop tr (map-keys tr) item-set)))
                (if (stringp terr)
-                 (vec terr cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                 (funcall fail terr)
                  (let ((default-wsha (trim-ws (j/jget-str rec "workload_sha" "legacy"))))
                    (cond
                      (is-cb
@@ -1678,34 +1870,40 @@
                              (old-st (if (fx> (len last-cm) 0) (get by-commit last-cm) nil)))
                         (cond
                           ((or (fx= (len active-ck) 0) (fx= (len last-cm) 0) (null old-st))
-                           (vec "cohort_bridge requires an existing active cohort"
-                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                           (funcall fail "cohort_bridge requires an existing active cohort"))
                           ((or (not has-fc) (not (equal (cohort-key-of fc) active-ck)))
-                           (vec "cohort_bridge from_cohort must match active cohort"
-                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                           (funcall fail "cohort_bridge from_cohort must match active cohort"))
                           ((equal ck active-ck)
-                           (vec "cohort_bridge must target a distinct cohort from active cohort"
-                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                           (funcall fail "cohort_bridge must target a distinct cohort from active cohort"))
+                          ((has retired ck)
+                           (funcall fail (cat "cohort_bridge cannot target retired pre-series-root cohort " ck)))
                           ((not (equal cmk last-cm))
-                           (vec "cohort_bridge commit must equal last_active_commit (same tree required)"
-                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                           (funcall fail "cohort_bridge commit must equal last_active_commit (same tree required)"))
                           (t
                            (let ((rb (step-bridge-items-loop items rec default-wsha (at old-st 0) allow-rl (map) rl-err)))
                              (if (stringp (at rb 0))
-                               (vec (at rb 0) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                               (funcall fail (at rb 0))
                                (let* ((nm (at rb 1))
                                       (cerr (check-bridge-complete-loop (map-keys (at old-st 0)) nm)))
                                  (if (stringp cerr)
-                                   (vec cerr cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                                   (funcall fail cerr)
                                    (let* ((npd (step-all-pay-down nm (at old-st 1) log-enter log-exit))
                                           (st1 (vec nm npd (at old-st 2) (at old-st 3) (at old-st 4)
                                                     (at old-st 5) (at old-st 6) ck next-sid (put (map) (str next-sid) t))))
                                      (vec nil (put cohorts ck st1) (put by-commit cmk st1)
-                                          (put auth-commits dup-key t) ck cmk rec (at rb 2)))))))))))
+                                          (put auth-commits dup-key t) ck cmk rec (at rb 2)
+                                          retired active-sroot active-sup))))))))))
                      (t
-                      (let ((r-st0 (resolve-live-start-state rec default-wsha ck by-commit item-set)))
+                      (let* ((old-act (if (fx> (len last-cm) 0) (get by-commit last-cm) nil))
+                             (sup-err (if is-sroot
+                                        (verify-superseded-cohort rec active-ck last-cm old-act (math/log 1.08))
+                                        nil))
+                             (r-st0 (cond
+                                      ((stringp sup-err) (vec sup-err (empty-cohort-state ck) (map)))
+                                      (is-sroot (vec nil (empty-cohort-state ck) (map)))
+                                      (t (resolve-live-start-state rec default-wsha ck by-commit item-set)))))
                         (if (stringp (at r-st0 0))
-                          (vec (at r-st0 0) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                          (funcall fail (at r-st0 0))
                           (let* ((st-s (at r-st0 1))
                                  (norm-migs (at r-st0 2))
                                  (pre-rb (at st-s 2))
@@ -1713,14 +1911,28 @@
                                                 (at st-s 5) (at st-s 6) rl-err))
                                  (r-it (step-live-items-loop items rec default-wsha tr pre-rb norm-migs allow-rl init-acc)))
                             (if (stringp (car r-it))
-                              (vec (car r-it) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                              (funcall fail (car r-it))
                               (let* ((acc1 (cdr r-it))
                                      (nm (at acc1 0))
-                                     (npd (step-all-pay-down nm (at st-s 1) log-enter log-exit))
-                                     (st1 (vec nm npd (at acc1 1) (at acc1 2) (at acc1 3)
-                                               (at acc1 4) (at acc1 5) ck next-sid (put (map) (str next-sid) t))))
-                                (vec nil (put cohorts ck st1) (put by-commit cmk st1)
-                                     (put auth-commits dup-key t) ck cmk rec (at acc1 6))))))))))))))))))
+                                     (w-err (if is-sroot (sroot-waiver-err rec old-act) nil)))
+                                (if (stringp w-err)
+                                  (funcall fail w-err)
+                                  (let* ((npd (step-all-pay-down nm (at st-s 1) log-enter log-exit))
+                                         (st1 (vec nm npd (at acc1 1) (at acc1 2) (at acc1 3)
+                                                   (at acc1 4) (at acc1 5) ck next-sid (put (map) (str next-sid) t)))
+                                         (ret1 (if is-sroot cohorts retired))
+                                         (sr1 (if is-sroot cmk active-sroot))
+                                         (sup1 (if is-sroot
+                                                 (if (has rec "superseded_cohort")
+                                                   (let ((sc0 (j/jget-map rec "superseded_cohort" (map))))
+                                                     (if (j/jget-bool rec "debt_cap_waived" nil)
+                                                       (tput "debt_cap_waived" (j/json-bool t) sc0)
+                                                       sc0))
+                                                   nil)
+                                                 active-sup)))
+                                    (vec nil (put cohorts ck st1) (put by-commit cmk st1)
+                                         (put auth-commits dup-key t) ck cmk rec (at acc1 6)
+                                         ret1 sr1 sup1)))))))))))))))))))
 
   ;; True iff record r is an eligible clean schema: 2 Debt-Bank record:
   ;; schema == 2, source in ("live_run", "cohort_bridge"), dirty != true, stage2_rss_ratchet_ok != false.
@@ -1869,46 +2081,89 @@
                           (vec nil (put by-commit cmk (cdr rm)) (put skip-cache ckey (cdr rm)) (fx+ next-sid 1))))))))))
             (t (vec "skipped octopus merge (>2 parents) forbidden" by-commit skip-cache next-sid)))))))
 
-  ;; Rejects forbidden provenance fields on any cohort_bridge row regardless of eligibility flags.
+  ;; Rejects forbidden provenance fields on any cohort_bridge or cohort_series_root row regardless of eligibility flags.
   (def (validate-cb-provenance v) ((rec (map str v))) -> (? str)
-    (cond
-      ((not (equal (j/jget-str rec "source" "budgets_backfill") "cohort_bridge"))
-       nil)
-      ((has rec "parent_shas") "cohort_bridge forbids parent_shas")
-      ((and (has rec "transitions")
-            (or (not (mapp (get rec "transitions")))
-                (fx> (len (j/jget-map rec "transitions" (map))) 0)))
-       "cohort_bridge forbids non-empty transitions")
-      ((or (has rec "reconciled") (has rec "post_merge_snapshot"))
-       "cohort_bridge forbids reconciled/post_merge_snapshot")
-      (t nil)))
+    (let ((src (j/jget-str rec "source" "budgets_backfill"))
+          (sc (get rec "schema"))
+          (has-sr (has rec "cohort_series_root"))
+          (is-sr (and (has rec "cohort_series_root") (j/json-bool-p (get rec "cohort_series_root"))
+                      (j/jget-bool rec "cohort_series_root" nil))))
+      (cond
+        ((and has-sr (not (j/json-bool-p (get rec "cohort_series_root"))))
+         "invalid cohort_series_root (expected boolean)")
+        ((and (has rec "dirty") (not (j/json-bool-p (get rec "dirty"))))
+         "invalid dirty (expected boolean)")
+        ((and (has rec "superseded_cohort") (not is-sr))
+         "superseded_cohort is only allowed on cohort_series_root rows")
+        ((and (has rec "debt_cap_waived") (not (equal src "live_run")))
+         "debt_cap_waived is only allowed on live_run rows")
+        ((equal src "cohort_bridge")
+         (cond
+           ((has rec "parent_shas") "cohort_bridge forbids parent_shas")
+           (has-sr "cohort_bridge forbids cohort_series_root")
+           ((and (has rec "transitions")
+                 (or (not (mapp (get rec "transitions")))
+                     (fx> (len (j/jget-map rec "transitions" (map))) 0)))
+            "cohort_bridge forbids non-empty transitions")
+           ((or (has rec "reconciled") (has rec "post_merge_snapshot"))
+            "cohort_bridge forbids reconciled/post_merge_snapshot")
+           (t nil)))
+        ((and has-sr (equal src "budgets_backfill"))
+         "budgets_backfill forbids cohort_series_root")
+        (is-sr
+         (cond
+           ((not (and (fixnump sc) (fx= sc 2)))
+            "cohort_series_root requires schema 2")
+           ((not (equal src "live_run"))
+            "cohort_series_root requires source: live_run")
+           ((or (j/jget-bool rec "dirty" nil) (not (j/jget-bool rec "stage2_rss_ratchet_ok" t)))
+            "cohort_series_root requires clean record (dirty!=true, stage2_rss_ratchet_ok!=false)")
+           ((not (equal (j/jget-str rec "values_kind" "") "measured"))
+            "cohort_series_root requires values_kind: measured")
+           ((not (hex64-p (j/jget-str rec "host_toolchain_sha" "")))
+            "cohort_series_root requires valid 64-hex host_toolchain_sha")
+           ((or (not (has rec "parent_shas")) (not (vecp (get rec "parent_shas")))
+                (fx> (len (j/jget-vec rec "parent_shas" (vec))) 0))
+            "cohort_series_root requires empty parent_shas[]")
+           ((and (has rec "transitions")
+                 (or (not (mapp (get rec "transitions")))
+                     (fx> (len (j/jget-map rec "transitions" (map))) 0)))
+            "cohort_series_root forbids non-empty transitions")
+           ((or (has rec "reconciled") (has rec "post_merge_snapshot") (has rec "from_cohort"))
+            "cohort_series_root forbids reconciled/post_merge_snapshot/from_cohort")
+           (t nil)))
+        (t nil))))
 
   ;; Replays all eligible clean schema: 2 records chronologically in O(input size), preserving DAG continuity across skipped rows.
-  ;; Enforces cohort_bridge provenance checks before skip-ineligible filtering so dirty/ratchet/schema=1 cannot hide forbidden fields.
+  ;; Enforces field and provenance checks before skip-ineligible filtering so budgets_backfill/dirty/ratchet/schema=1 cannot hide violations.
   (def- (replay-all-loop v) ((recs (list (map str v))) (cohorts (map str CohortState))
                              (by-commit (map str CohortState)) (auth-commits (map str bool))
                              (active-ck str) (last-auth-cm str) (last-rec (? (map str v)))
                              (skip-cache (map str CohortState)) (next-sid i64)
-                             (log-enter f64) (log-exit f64) (allow-rl bool) (rl-err (? str))) -> (ReplayAcc v)
+                             (log-enter f64) (log-exit f64) (allow-rl bool) (rl-err (? str))
+                             (retired (map str CohortState)) (active-sroot str)
+                             (active-sup (? (map str v)))) -> (ReplayAcc v)
     (if (null recs)
-      (vec nil cohorts by-commit auth-commits active-ck last-auth-cm last-rec rl-err)
+      (vec nil cohorts by-commit auth-commits active-ck last-auth-cm last-rec rl-err retired active-sroot active-sup)
       (let* ((r (car recs))
-             (cberr (validate-cb-provenance r)))
+             (ferr (validate-pg-record-fields r))
+             (cberr (if (stringp ferr) ferr (validate-cb-provenance r))))
         (cond
           ((stringp cberr)
-           (vec cberr cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err))
+           (vec cberr cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err retired active-sroot active-sup))
           ((not (eligible-debt-rec-p r))
            (let ((pt (register-skipped-passthrough r by-commit auth-commits last-auth-cm skip-cache next-sid)))
              (if (stringp (at pt 0))
-               (vec (at pt 0) cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err)
+               (vec (at pt 0) cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err retired active-sroot active-sup)
                (replay-all-loop (cdr recs) cohorts (at pt 1) auth-commits active-ck last-auth-cm last-rec
-                                (at pt 2) (at pt 3) log-enter log-exit allow-rl rl-err))))
+                                (at pt 2) (at pt 3) log-enter log-exit allow-rl rl-err retired active-sroot active-sup))))
           (t
            (let ((step (replay-one-record r cohorts by-commit auth-commits active-ck last-auth-cm next-sid
-                                          log-enter log-exit allow-rl rl-err)))
+                                          log-enter log-exit allow-rl rl-err retired active-sroot active-sup)))
              (if (null (at step 0))
                (replay-all-loop (cdr recs) (at step 1) (at step 2) (at step 3) (at step 4)
-                                (at step 5) (at step 6) skip-cache (fx+ next-sid 1) log-enter log-exit allow-rl (at step 7))
+                                (at step 5) (at step 6) skip-cache (fx+ next-sid 1) log-enter log-exit allow-rl
+                                (at step 7) (at step 8) (at step 9) (at step 10))
                step)))))))
 
   ;; ===========================================================================
@@ -1987,6 +2242,28 @@
         (tput "metrics" (map))
         (tput "buckets" bmap))))
 
+  ;; Builds the canonical superseded_cohort disclosure map for the current active cohort in ex-recs, or nil when none exists.
+  (def (build-superseded-cohort v) ((ex-recs (list (map str v)))) -> (? (map str v))
+    (let* ((log-cap (math/log 1.08))
+           (log-enter (math/log 1.06))
+           (log-exit (math/log 1.02))
+           (rep (replay-all-loop ex-recs (map) (map) (map) "" "" nil (map) 1
+                                 log-enter log-exit nil nil (map) "" nil)))
+      (if (stringp (at rep 0))
+        nil
+        (let* ((active-ck (at rep 4))
+               (last-cm (at rep 5))
+               (st (if (fx> (len last-cm) 0) (get (at rep 2) last-cm) nil)))
+          (if (or (fx= (len active-ck) 0) (fx= (len last-cm) 0) (null st))
+            nil
+            (let ((sm (eval-cohort-summary st log-cap)))
+              (->> (map)
+                (tput "cohort_key" active-ck)
+                (tput "last_commit" last-cm)
+                (tput "max_drift_pct" (at sm 2))
+                (tput "pay_down_mode" (j/json-bool (at sm 0)))
+                (tput "cap_breached" (j/json-bool (at sm 1))))))))))
+
   ;; Computes the shared 5-bucket hysteretic Debt-Bank (schema: 1) object over perf_guard.jsonl
   ;; records in O(N) time. When allow-rl-report is true (--report-only), historical zero_locked
   ;; red-line violations are surfaced inside .debt_bank rather than returning (err . msg);
@@ -1995,14 +2272,17 @@
     (let* ((log-cap (math/log 1.08))
            (log-enter (math/log 1.06))
            (log-exit (math/log 1.02))
-           (rep (replay-all-loop recs (map) (map) (map) "" "" nil (map) 1 log-enter log-exit allow-rl-report nil))
+           (rep (replay-all-loop recs (map) (map) (map) "" "" nil (map) 1
+                                 log-enter log-exit allow-rl-report nil (map) "" nil))
            (rerr (at rep 0)))
       (if (stringp rerr)
         (cons 'err (jnode rerr))
         (let* ((cohorts (at rep 1))
                (last-ck (at rep 4))
                (last-rec (at rep 6))
-               (rl-err (at rep 7)))
+               (rl-err (at rep 7))
+               (sroot-cm (at rep 9))
+               (sup-coh (at rep 10)))
           (if (null last-rec)
             (cons 'ok (jnode (build-fallback-debt-bank log-cap)))
             (let* ((st (or (get cohorts last-ck) (empty-cohort-state last-ck)))
@@ -2028,21 +2308,23 @@
                            (tput "peak_rss" (encode-bucket-map e3 log-cap))
                            (tput "gc_alloc" (encode-bucket-map e4 log-cap))))
                    (mmap (encode-metrics-loop mstate mks (map)))
-                   (base (->> (map)
-                           (tput "schema" 1)
-                           (tput "debt_source" "history_jsonl")
-                           (tput "host_profile" (j/jget-str last-rec "host_profile" "unknown"))
-                           (tput "stage2_rss_mode" (j/jget-str last-rec "stage2_rss_mode" ""))
-                           (tput "pc_lib_os_rss_solo" (j/json-bool (j/jget-bool last-rec "pc_lib_os_rss_solo" nil)))
-                           (tput "host_toolchain_sha" (j/jget-str last-rec "host_toolchain_sha" ""))
-                           (tput "cap_pct" 8.0)
-                           (tput "pay_down_enter_pct" 6.0)
-                           (tput "pay_down_exit_pct" 2.0)
-                           (tput "pay_down_mode" (j/json-bool any-pd))
-                           (tput "cap_breached" (j/json-bool any-br))
-                           (tput "max_drift_pct" max-dp)
-                           (tput "metrics" mmap)
-                           (tput "buckets" bmap)))
+                   (base0 (->> (map)
+                            (tput "schema" 1)
+                            (tput "debt_source" "history_jsonl")
+                            (tput "host_profile" (j/jget-str last-rec "host_profile" "unknown"))
+                            (tput "stage2_rss_mode" (j/jget-str last-rec "stage2_rss_mode" ""))
+                            (tput "pc_lib_os_rss_solo" (j/json-bool (j/jget-bool last-rec "pc_lib_os_rss_solo" nil)))
+                            (tput "host_toolchain_sha" (j/jget-str last-rec "host_toolchain_sha" ""))
+                            (tput "cap_pct" 8.0)
+                            (tput "pay_down_enter_pct" 6.0)
+                            (tput "pay_down_exit_pct" 2.0)
+                            (tput "pay_down_mode" (j/json-bool any-pd))
+                            (tput "cap_breached" (j/json-bool any-br))
+                            (tput "max_drift_pct" max-dp)
+                            (tput "metrics" mmap)
+                            (tput "buckets" bmap)))
+                   (base1 (if (fx> (len sroot-cm) 0) (tput "cohort_series_root" sroot-cm base0) base0))
+                   (base (if (mapp sup-coh) (tput "superseded_cohort" sup-coh base1) base1))
                    (final (if has-rl
                             (tput "error" rl-err (tput "red_line_violation" (j/json-bool t) base))
                             base)))
@@ -2074,15 +2356,15 @@
               (scan-cap-escalation-loop (cdr ks) cand-ms p1 p2 log-cap)))))))
 
   ;; Validates candidate append rows (cand-recs) onto ex-recs in a single O(input size) pass, checking both
-  ;; strict Debt-Bank integrity and exact parent-relative ESCALATE_DEBT_CAP
-  ;; (proj_drift >= ln(1.08) AND proj_drift > max_parent_pre_drift) unless allow-over-cap is true.
+  ;; strict Debt-Bank integrity (including persisted cohort_series_root retirement waivers) and exact parent-relative
+  ;; ESCALATE_DEBT_CAP (proj_drift >= ln(1.08) AND proj_drift > max_parent_pre_drift) unless allow-over-cap is true.
   (def (validate-append-debt-bank v) ((ex-recs (list (map str v))) (cand-recs (list (map str v)))
                                       (allow-over-cap bool)) -> (pair sym v)
     (let* ((log-cap (math/log 1.08))
            (log-enter (math/log 1.06))
            (log-exit (math/log 1.02))
            (rep (replay-all-loop (append ex-recs cand-recs) (map) (map) (map) "" "" nil (map) 1
-                                 log-enter log-exit nil nil))
+                                 log-enter log-exit nil nil (map) "" nil))
            (rerr (at rep 0)))
       (cond
         ((stringp rerr) (cons 'err (jnode rerr)))
@@ -2091,7 +2373,8 @@
          (let* ((by-cm (at rep 2))
                 (cand (car cand-recs)))
            (if (or (not (eligible-debt-rec-p cand))
-                   (equal (j/jget-str cand "source" "") "cohort_bridge"))
+                   (equal (j/jget-str cand "source" "") "cohort_bridge")
+                   (j/jget-bool cand "cohort_series_root" nil))
              (cons 'ok (jnode t))
              (let* ((cmk (record-commit-key cand))
                     (cst (get by-cm cmk))
@@ -2130,7 +2413,8 @@
   (def (synthesize-merge-reconciled v) ((ex-recs (list (map str v))) (p1-sha str) (p2-sha str)) -> (pair sym v)
     (let* ((log-enter (math/log 1.06))
            (log-exit (math/log 1.02))
-           (rep (replay-all-loop ex-recs (map) (map) (map) "" "" nil (map) 1 log-enter log-exit nil nil))
+           (rep (replay-all-loop ex-recs (map) (map) (map) "" "" nil (map) 1
+                                 log-enter log-exit nil nil (map) "" nil))
            (rerr (at rep 0)))
       (if (stringp rerr)
         (cons 'err (jnode rerr))
@@ -2290,6 +2574,12 @@
     (let* ((ds (j/jget-str db "debt_source" "fallback"))
            (hp (j/jget-str db "host_profile" ""))
            (s2m (j/jget-str db "stage2_rss_mode" ""))
+           (sr (j/jget-str db "cohort_series_root" ""))
+           (sr10 (if (fx>= (len sr) 10) (sub sr 0 10) sr))
+           (sc (j/jget-map db "superseded_cohort" (map)))
+           (has-sc (fx> (len sc) 0))
+           (sc-md (if has-sc (jget-f64 sc "max_drift_pct" 0.0) 0.0))
+           (sc-w (and has-sc (j/jget-bool sc "debt_cap_waived" nil)))
            (pd (j/jget-bool db "pay_down_mode" nil))
            (br (j/jget-bool db "cap_breached" nil))
            (rl (j/jget-bool db "red_line_violation" nil))
@@ -2299,6 +2589,8 @@
       (list (cat "Shared Debt-Bank (schema=1, source=" ds
                  ", host=" (if (fx> (len hp) 0) hp "(none)")
                  (if (fx> (len s2m) 0) (cat ", stage2_rss_mode=" s2m) "")
+                 (if (fx> (len sr10) 0) (cat ", series_root=" sr10) "")
+                 (if has-sc (cat ", superseded_max_drift=+" (fmt-f64-2 sc-md) "%" (if sc-w " (waived)" "")) "")
                  ", pay_down_mode=" (if pd "true" "false")
                  ", cap_breached=" (if br "true" "false")
                  (if rl (cat ", red_line_violation=true (" rerr ")") "")
