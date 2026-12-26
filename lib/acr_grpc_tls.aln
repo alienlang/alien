@@ -10,10 +10,11 @@
     GrpcTlsPost make-grpctlspost grpctlspost-parts grpctlspost-have grpctlspost-need
     tls-until tls-left tls-dir-live tls-dir-next tls-dir-rotate
     tls-record-write tls-write-update tls-record-read tls-ticket-ok
-    tr-watch tr-read tr-write-all tr-close
+    tr-watch tr-read tr-write-all tr-half-close tr-close
     GrpcTlsCtl GrpcTlsKeyUpdate GrpcTlsPeerUpdated tls-split)
   (import acr_net :as net)
   (import acr_h2 :as h2)
+  (import acr_h2_conn :as h2c)
   (import acr_tls :as tls)
   (import acr_tls_pqc :as tpq)
   (import acr_grpc_codec :as gc)
@@ -23,7 +24,6 @@
   (def (grpc-send m) ((to (pid m)) (msg m)) -> bool (!actors !try)
     (let ((r (xa-try (lambda () -> bool (progn (send to msg) t)))))
       (and (vecp r) (eq (at r 0) 'ok))))
-
 
   ;; A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence.
   (struct GrpcTlsDir (secret str) (key str) (iv str) (seq-hi i64) (seq-lo i64) (cipher i64) (key-slot i64) (sec-slot i64))
@@ -168,7 +168,6 @@
   ;; A bounded in-progress post-handshake message, with fragments held newest first.
   (struct GrpcTlsPost (parts (list str)) (have i64) (need i64))
 
-
   ;; ---------------------------------------------------------------------------
   ;; 7. Server Transport I/O (TCP or actor-backed transport)
   ;; ---------------------------------------------------------------------------
@@ -203,6 +202,21 @@
                          ((h2/H2TrWriteRes from wrote) :when (equal from writer) wrote)
                          ((:after tmo) nil))))
                 (and (not (null w)) (fx>= w (len data)))))))))
+
+  ;; Half-close tr for writing: 1 on TCP SHUT_WR or TLS close_notify+SHUT_WR, 0 if
+  ;; unsupported, -1 on transport failure.
+  (def tr-half-close ((tr h2/H2Transport)) -> i64 (!io !actors !try)
+    (match tr
+      ((h2/H2TcpTransport fd) (if (h2c/tcp-shutdown-wr fd) 1 -1))
+      ((h2/H2ActorTransport _r writer)
+       (let (((me (pid h2/H2TransportReply)) (self)))
+         (monitor writer)
+         (if (not (grpc-send writer (h2/H2TrHalfClose me)))
+           -1
+           (recv-match
+             ((h2/H2TrCloseRes from ok) :when (equal from writer) (if ok 1 0))
+             ((list 'down p _) :when (equal p writer) -1)
+             ((:after 1500) -1)))))))
 
   ;; Close the transport and report success only when its socket closure is confirmed.
   (def tr-close ((tr h2/H2Transport)) -> bool (!io !actors !try)
@@ -240,50 +254,86 @@
   ;; Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
   ;; KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
   (def- tls-write-data ((fd i64) (d GrpcTlsDir) (data str) (off i64) (until i64)) -> (? GrpcTlsDir) (!io !actors)
-    (if (fx= off (len data)) d
+    (if (fx= off (len data))
+      d
       (let* ((end (gc/imin (len data) (fx+ off 16384)))
              (owed (tls-write-owed fd d until))
              (ready (if (or (null owed) (not (tls-dir-tx-full owed))) owed
                       (let ((r (tls-write-update fd owed nil until)))
                         (if (null r) (progn (tls-dir-wipe! owed) nil) r)))))
-        (if (null ready) nil
-          (if (not (tls-record-write fd ready 23 (sub data off end) until))
-            (progn (tls-dir-wipe! ready) nil)
-            (let ((res (tls-write-data fd (tls-dir-next ready) data end until)))
-              (if (null res) (progn (tls-dir-wipe! ready) nil) res)))))))
+        (cond
+          ((null ready) nil)
+          ((not (tls-record-write fd ready 23 (sub data off end) until))
+           (progn (tls-dir-wipe! ready) nil))
+          (t
+           (let ((res (tls-write-data fd (tls-dir-next ready) data end until)))
+             (if (null res) (progn (tls-dir-wipe! ready) nil) res)))))))
 
-  ;; Serialize all writes and close_notify. A failed or partial record write closes the socket
-  ;; without attempting another encrypted record at that record number.
-  (def- tls-writer-loop ((fd i64) (d (? GrpcTlsDir)) (closed bool)) -> sym (!io !actors !try)
+  ;; Serialize all writes, half-close, and close_notify. st: 0=open, 1=half-closed (TX wiped,
+  ;; close_notify+SHUT_WR sent, fd open for reader), 2=fd closed ok, -1=fd close unconfirmed.
+  (def- tls-writer-loop ((fd i64) (d (? GrpcTlsDir)) (st i64)) -> sym (!io !actors !try)
     (let ((me (self)))
       (recv-match
         ((h2/H2TrWrite reply data ms)
-         (let* ((next (if (null d) nil (tls-write-data fd d data 0 (tls-until ms))))
-                (_w (if (and (not (null d)) (null next)) (tls-dir-wipe! d) nil))
-                (done (if (or (null d) (not (null next))) closed (net/acr-tcp-close fd))))
-           (if (grpc-send reply (h2/H2TrWriteRes me (if (null next) nil (len data))))
-             (tls-writer-loop fd next done)
-             (progn (if (null next) nil (progn (tls-dir-wipe! next) (net/acr-tcp-close fd))) 'reply-failed))))
+          (let* ((next (if (null d) nil (tls-write-data fd d data 0 (tls-until ms))))
+                 (_w (if (and (not (null d)) (null next)) (tls-dir-wipe! d) nil))
+                 (st1
+                   (cond
+                     ((or (null d) (not (null next))) st)
+                     ((net/acr-tcp-close fd) 2)
+                     (t -1))))
+            (if (grpc-send reply (h2/H2TrWriteRes me (if (null next) nil (len data))))
+              (tls-writer-loop fd next st1)
+              (progn
+                (if (null next) nil (progn (tls-dir-wipe! next) (net/acr-tcp-close fd)))
+                'reply-failed))))
         ((GrpcTlsKeyUpdate request)
-         (tls-writer-update fd d closed request))
+         (tls-writer-update fd d st request))
         ((GrpcTlsPeerUpdated)
-         (tls-writer-update fd d closed nil))
+         (tls-writer-update fd d st nil))
         ((h2/H2TrRead reply _ _)
          (grpc-send reply (h2/H2TrReadRes me nil))
-         (tls-writer-loop fd d closed))
+         (tls-writer-loop fd d st))
+        ((h2/H2TrHalfClose reply)
+          (cond
+            ((fx= st 1)
+             (grpc-send reply (h2/H2TrCloseRes me t))
+             (tls-writer-loop fd nil 1))
+            ((null d)
+             (grpc-send reply (h2/H2TrCloseRes me nil))
+             (tls-writer-loop fd nil st))
+            (t
+             (let* ((cn (tls-record-write fd d 21 (gc/u16-be 256) (tls-until 500)))
+                    (_w (tls-dir-wipe! d))
+                    (ok (and cn (h2c/tcp-shutdown-wr fd)))
+                    (st1
+                      (cond
+                        (ok 1)
+                        ((net/acr-tcp-close fd) 2)
+                        (t -1))))
+               (grpc-send reply (h2/H2TrCloseRes me ok))
+               (tls-writer-loop fd nil st1)))))
         ((h2/H2TrClose reply)
-         (let ((done (if (null d) closed
-                       (progn (tls-record-write fd d 21 (gc/u16-be 256) (tls-until 500)) (tls-dir-wipe! d) (net/acr-tcp-close fd)))))
+         (let ((done (cond
+                       ((fx= st 1) (net/acr-tcp-close fd) t)
+                       ((null d) (fx= st 2))
+                       (t
+                        (tls-record-write fd d 21 (gc/u16-be 256) (tls-until 500))
+                        (tls-dir-wipe! d)
+                        (net/acr-tcp-close fd)))))
            (grpc-send reply (h2/H2TrCloseRes me done))
            (if done 'closed (error "TLS socket close unconfirmed"))))
-        (_ (tls-writer-loop fd d closed)))))
+        (_ (tls-writer-loop fd d st)))))
 
-  ;; An explicit or peer-requested update follows the same failure-to-close rule as application writes.
-  (def- tls-writer-update ((fd i64) (d (? GrpcTlsDir)) (closed bool) (request bool)) -> sym (!io !actors !try)
-    (if (null d) (tls-writer-loop fd nil closed)
+  ;; An explicit or peer-requested update follows the same failure-to-close rule as writes.
+  (def- tls-writer-update ((fd i64) (d (? GrpcTlsDir)) (st i64) (request bool)) -> sym
+      (!io !actors !try)
+    (if (null d)
+      (tls-writer-loop fd nil st)
       (let ((next (tls-write-update fd d request (tls-until 1500))))
         (if (null next) (tls-dir-wipe! d) nil)
-        (tls-writer-loop fd next (if (null next) (net/acr-tcp-close fd) nil)))))
+        (tls-writer-loop fd next
+          (if (null next) (if (net/acr-tcp-close fd) 2 -1) 0)))))
 
   ;; Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
   ;; queues exactly one write notification for each update_requested, never for an unrequested update.
@@ -357,6 +407,9 @@
                (if (grpc-send reply (h2/H2TrReadRes me (sub data 0 take)))
                  (tls-reader-loop fd (at r 0) (sub data take n) (at r 2) client writer)
                  (progn (tls-dir-wipe! (at r 0)) 'reply-failed))))))
+        ((h2/H2TrHalfClose reply)
+         (grpc-send reply (h2/H2TrCloseRes me nil))
+         (tls-reader-loop fd d buf raw client writer))
         ((h2/H2TrClose reply) (tls-dir-wipe! d) (grpc-send reply (h2/H2TrCloseRes me t)) 'closed)
         ((h2/H2TrWrite reply _ _) (grpc-send reply (h2/H2TrWriteRes me nil)) (tls-reader-loop fd d buf raw client writer))
         (_ (tls-reader-loop fd d buf raw client writer)))))
@@ -365,7 +418,7 @@
   ;; terminates the unpublished writer, which cannot have received a write request yet.
   (def- tls-start-split ((fd i64) (out GrpcTlsDir) (in GrpcTlsDir) (raw str) (client bool))
       -> (? (pair h2/H2Transport (pid GrpcTlsCtl))) (!io !actors !try)
-    (let ((w (xa-try (lambda () (spawn (lambda () (tls-writer-loop fd out nil)) nil)))))
+    (let ((w (xa-try (lambda () (spawn (lambda () (tls-writer-loop fd out 0)) nil)))))
       (if (not (and (vecp w) (eq (at w 0) 'ok)))
         (progn (tls-dir-wipe! out) (tls-dir-wipe! in) (net/acr-tcp-close fd) nil)
         (let* (((w-ctl (pid GrpcTlsCtl)) (at w 1))
