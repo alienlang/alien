@@ -674,7 +674,7 @@
       ($x9 (rc (sys unlinkat -100 (+ (- (val->i64 path) 2) 16) 0)) (ret (if (== rc 0) (true) (nil)))))
     (parse-s "rt_b_sys_readdir" ((path val)) (val) nil
       "(routine\"rt_b_sys_readdir\"((path val))->(val)(call-void\"rt_w1s_chk_cap\"2)(call-void
-  \"rt_w1s_str_check_no_nul\"path)(impl(apple(tailcall\"rt_pal_dir_list\"(+(-(val->i64 path)2)16)))(portable
+  \"rt_w1s_str_check_no_nul\"path)(impl(apple(tailcall\"rt_pal_dir_list\"(+(-(val->i64 path)2)16)))(windows(let((r val(call\"rt_win_dir_list\"(+(val->i64 path)14)($x6(-(val->i64 path)2)8))))(ret(if(==(and(val->i64 r)7)0)(nil)r))))(portable
   ))($x8(oflags(if(==(arch-id)1)540672 589824)fd(sys openat -100(+(-(val->i64 path)2)16)oflags 0))($x14(< fd
   0)(nil))(let(($x2 tc(tc-load base)buf_i(ptr->i64(alloca 4096)))(acc val(nil)))($x45(+ tc 65520)0(+ fd 1))(
   while(== 1 1)($x9(nread(sys getdents64 fd buf_i 4096))(if(== nread -4)(continue))(if(<= nread 0)(break))(
@@ -766,7 +766,7 @@
     (routine "rt_b_sys_readdir_result" ((path val)) -> (val) (call-void "rt_w1s_chk_cap" 2)
       (if (!= (and (val->i64 path) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
       (if (!= (call "rt_w1s_str_has_nul" path) 0) (ret (fix-word (shl -22 3))))
-      (impl (wasm32 (ret (fix-word (shl -38 3)))) (windows (ret (fix-word (shl -38 3))))
+      (impl (wasm32 (ret (fix-word (shl -38 3)))) (windows (tailcall "rt_win_dir_list" (+ (val->i64 path) 14) (load i64 (i64->ptr (- (val->i64 path) 2)) 8)))
         (portable
           (let ((oflags i64 (if (== (arch-id) 0) 589824 540672))
                 (cpath i64 (+ (- (val->i64 path) 2) 16)) (cur_fd i64 -4))

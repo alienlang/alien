@@ -1,0 +1,400 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_fs_parity.aln
+;;; File, directory, and clock builtins that must behave alike on Linux and Win64. Built for both by
+;;; win64_fs_parity_test.aln. Every check names the value that Linux gives, so one passing output serves both.
+;;; Usage: <program> -- files <empty directory> <link directory> | std | heap | win <empty volume root> <read-only file>
+;;; The link directory holds a directory `real` with a file `keep` and a directory `in`, two read-only files `ro1`
+;;; and `ro2`, and the links `dang` (to the missing `nowhere`), `flink` (to real/keep), `dlink` and `jlink` (to real;
+;;; `jlink` is a junction on Windows), `deep` (to real/in), `dot` (to `foo./bar`, which the program creates), and the
+;;; hard link `hard` of real/keep.
+;;; A `[NOTE]` line confirms a group of checks that Wine cannot settle. The live Windows runner repeats those lines.
+;;; `std` closes its standard input. `win` checks what only Windows does.
+
+(import str :as s)
+
+;; Require `got` to equal `want`. A mismatch goes to standard error and is counted in `bad`, so that one run on a
+;; machine that is hard to reach reports every difference.
+(def- same ((bad int) (label str) (got any) (want any)) -> bool (!io !ffi)
+  (if (equal got want)
+    (progn (print (cat "ok " label)) t)
+    (progn (print-err (cat "win64_fs_parity FAIL: " label ": got " (format-sexp got) ", want " (format-sexp want)))
+      (ffi-write-i64 bad 0 (fx+ 1 (ffi-read-i64 bad 0)))
+      nil)))
+
+;; An error must reach the caller as an error.
+(def- raises ((bad int) (label str) (f any)) -> bool (!io !fs !ffi !try !dyn)
+  (same bad label (at (xa-try f) 0) 'err))
+
+;; Run one group of checks. An error ends only that group.
+(def- group ((bad int) (label str) (f any)) -> bool (!io !fs !ffi !try !dyn)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) t (same bad (cat label " ends with an error") (at r 1) nil))))
+
+;; A `[NOTE]` line when nothing failed since the count was `was`.
+(def- note ((bad int) (was i64) (text str)) -> bool (!io !ffi)
+  (if (fx= was (ffi-read-i64 bad 0)) (progn (print (cat "[NOTE] " text " passed")) t) nil))
+
+;; Exit status after the last group.
+(def- finish ((bad int) (mode str)) -> i64 (!io !ffi)
+  (let ((n (ffi-read-i64 bad 0)))
+    (if (fx= n 0) (progn (print (cat "PASS win64_fs_parity: " mode)) 0)
+      (progn (print-err (cat "win64_fs_parity: " (str n) " failed checks in " mode)) 1))))
+
+;; Every byte value, so newline or Ctrl-Z translation would show.
+(def- all-bytes ((i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc) (all-bytes (fx- i 1) (cons (bytes-byte i) acc))))
+
+;; A name with a two-byte and a four-byte character: the latter needs a UTF-16 surrogate pair.
+(def- wide-name () -> str
+  (bytes-concat (list "n-" (bytes-byte 195) (bytes-byte 165) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)
+                      (bytes-byte 128))))
+
+;; Create n empty files whose names have `pad` characters before their four digits.
+(def- fill ((dir str) (pad i64) (i i64) (n i64)) -> bool !fs
+  (or (fx>= i n)
+      (progn (write-file (cat dir "/" (s/repeat "f" pad) (str (fx+ 1000 i))) "")
+        (fill dir pad (fx+ i 1) n))))
+
+;; Unlink every entry of a listing.
+(def- drain ((dir str) (names (list str))) -> bool !fs
+  (or (null names)
+      (progn (sys-unlink (cat dir "/" (car names)))
+        (drain dir (cdr names)))))
+
+;; Contents: empty, binary, past 64 KiB, appended, and truncated by a shorter rewrite.
+(def- check-contents ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let* ((p (cat d "/data")) (bin (all-bytes 255 nil)) (big (s/repeat bin 4097)))
+    (write-file p "")
+    (same bad "empty file" (read-file p) "")
+    (write-file p big)
+    (same bad "large binary file" (equal (read-file p) big) t)
+    (append-file p "\r\n")
+    (same bad "append" (equal (read-file p) (cat big "\r\n")) t)
+    (write-file p "a\r\nb\n")
+    (same bad "shorter rewrite" (read-file p) "a\r\nb\n")
+    (append-file (cat d "/fresh") "x")
+    (same bad "append creates" (read-file (cat d "/fresh")) "x")
+    (bytes-write-file bin p 420)
+    (same bad "bytes-write-file" (equal (read-file p) bin) t)
+    (raises bad "read of an absent file" (lambda () (read-file (cat d "/none"))))
+    (raises bad "read of a directory" (lambda () (read-file d)))
+    (raises bad "write below an absent directory" (lambda () (write-file (cat d "/none/x") "x")))
+    (raises bad "embedded NUL" (lambda () (read-file (bytes-concat (list p (bytes-byte 0))))))
+    (same bad "cleanup" (list (sys-unlink p) (sys-unlink (cat d "/fresh")) (sys-unlink p)) (list t t nil))))
+
+;; Listings, including more names than one buffer holds, and the errors that sys-readdir hides.
+(def- check-listing ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let* ((sub (cat d "/" (wide-name))) (f (cat sub "/" (wide-name))))
+    (same bad "empty directory" (sys-readdir-result d) nil)
+    (same bad "mkdir" (list (sys-mkdir sub) (sys-mkdir sub)) (list t t))
+    (write-file f "x")
+    (same bad "sys-readdir" (sys-readdir sub) (list (wide-name)))
+    (same bad "sys-readdir-result" (sys-readdir-result (cat sub "/")) (list (wide-name)))
+    (same bad "listing errors" (list (sys-readdir-result (cat d "/none")) (sys-readdir-result f) (sys-readdir-result ""))
+      (list -2 -20 -2))
+    (same bad "listing below a file" (list (sys-readdir-result (cat f "/none")) (sys-readdir-result (cat f "/a/b")) (sys-readdir-result (cat d "/none/x")))
+      (list -20 -20 -2))
+    (same bad "listing through `..`" (list (sys-readdir-result (cat f "/..")) (sys-readdir-result (cat f "/../../a")) (sys-readdir-result (cat d "/none/..")) (sys-readdir-result (cat sub "/.././" (wide-name) "/../" (wide-name))))
+      (list -20 -20 -2 (list (wide-name))))
+    (same bad "deep missing directory" (list (sys-readdir-result (cat d (s/repeat "/a" 1500))) (sys-readdir-result (cat f (s/repeat "/a" 1500)))) (list -2 -20))
+    (same bad "listing NUL" (sys-readdir-result (bytes-concat (list d (bytes-byte 0)))) -22)
+    (write-file (cat sub "/.dot") "")
+    (sys-mkdir (cat sub "/dir"))
+    (same bad "every kind of entry" (list (len (sys-readdir sub)) (len (sys-readdir-result (cat sub "/"))) (pairp (member ".dot" (sys-readdir sub))) (pairp (member "dir" (sys-readdir sub))))
+      (list 3 3 t t))
+    (same bad "no wildcard in a path" (list (sys-readdir-result (cat d "/n*")) (sys-readdir (cat d "/n*"))) (list -2 nil))
+    (same bad "entry cleanup" (list (sys-unlink (cat sub "/.dot")) (fd-unlinkat -100 (cat sub "/dir") 512)) (list t 0))
+    (same bad "hidden listing error" (sys-readdir (cat d "/none")) nil)
+    (same bad "rmdir of a full directory" (fd-unlinkat -100 sub 512) -39)
+    (sys-unlink f)
+    (fill sub 196 0 700)
+    (let ((names (sys-readdir-result sub)))
+      (same bad "large listing" (list (len names) (len (car names))) (list 700 200))
+      (drain sub names))
+    (fill sub 1 0 5000)
+    (let ((names (sys-readdir sub)))
+      (same bad "many entries" (len names) 5000)
+      (drain sub names))
+    (same bad "rmdir" (list (fd-unlinkat -100 sub 512) (fd-unlinkat -100 sub 512)) (list 0 -2))))
+
+;; Renames with and without replacement, and exclusive creation.
+(def- check-rename ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let ((a (cat d "/a")) (b (cat d "/b")) (c (cat d "/c")))
+    (write-file a "A")
+    (write-file b "B")
+    (same bad "no-replace keeps the target" (list (sys-rename-noreplace a b) (read-file a) (read-file b)) (list -17 "A" "B"))
+    (same bad "no-replace moves" (list (sys-rename-noreplace a c) (sys-stat a) (read-file c)) (list 0 nil "A"))
+    (same bad "no-replace of an absent file" (sys-rename-noreplace a (cat d "/z")) -2)
+    (same bad "no-replace onto itself" (list (sys-rename-noreplace c c) (sys-rename-noreplace c (cat d "/.//c")) (sys-rename-noreplace a a) (sys-rename-noreplace d d) (sys-rename-noreplace d (cat d "/")) (sys-rename-noreplace c (cat b "/")))
+      (list -17 -17 -2 -17 -17 -17))
+    (same bad "no-replace changes case" (list (sys-rename-noreplace c (cat d "/C")) (sys-rename-noreplace (cat d "/C") c) (read-file c)) (list 0 0 "A"))
+    (same bad "rename replaces" (list (sys-rename c b) (read-file b) (sys-stat c)) (list t "A" nil))
+    (same bad "exclusive create of an existing file" (list (fd-open b 13 420) (fd-open b 29 420) (read-file b)) (list -17 -17 "A"))
+    (let ((fd (fd-open c 13 420)))
+      (same bad "exclusive create" (list (fx>= fd 0) (fd-write-append fd "new") (fd-close fd) (read-file c)) (list t 3 0 "new")))
+    (same bad "cleanup after renames" (list (sys-unlink b) (sys-unlink c)) (list t t))))
+
+;; The descriptor a call opened, closed again, as 0, or its error.
+(def- opens ((p str) (flags i64)) -> i64 !fs
+  (let ((fd (fd-open p flags 420)))
+    (if (fx< fd 0) fd (fd-close fd))))
+
+;; Create (`up` true) or remove the nested directories `n`, one level at a time.
+(def- nest ((d str) (i i64) (to i64) (up bool)) -> bool !fs
+  (cond
+    ((fx= i to) t)
+    (up
+     (and (sys-mkdir (cat d (s/repeat "/n" (fx+ i 1)))) (nest d (fx+ i 1) to up)))
+    (t
+     (and (fx= (fd-unlinkat -100 (cat d (s/repeat "/n" i)) 512) 0) (nest d (fx- i 1) to up)))))
+
+;; A trailing separator, `.` or `..` asks for a directory, and none of them may act on another name. Win32 drops
+;; `/.` and `name/..` from a path as text.
+(def- check-dots ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let* ((x (cat d "/x")) (f (cat d "/f")) (none (cat d "/none")) (far (cat d "/" (s/repeat "m" 250))))
+    (sys-mkdir x)
+    (sys-mkdir (cat x "/sub"))
+    (write-file f "F")
+    (same bad "rename of a file to a directory name" (list (sys-rename-noreplace f (cat none "/")) (sys-rename-noreplace f (cat far "/")) (sys-rename f (cat far "/")) (sys-rename-noreplace (cat f "/") none))
+      (list -20 -20 nil -20))
+    (same bad "rename of a directory to a directory name" (list (sys-rename-noreplace x (cat far "//")) (sys-rename-noreplace (cat far "/") x)) (list 0 0))
+    (same bad "rename by dots" (list (sys-rename-noreplace f (cat x "/.")) (sys-rename-noreplace f (cat x "/sub/..")) (sys-rename-noreplace (cat x "/.") none) (sys-rename-noreplace f (cat none "/.")) (sys-rename f (cat none "/..")))
+      (list -17 -17 -16 -2 nil))
+    (same bad "rmdir by dots" (list (fd-unlinkat -100 (cat x "/sub/.") 512) (fd-unlinkat -100 (cat x "/sub/./") 512) (fd-unlinkat -100 (cat x "/sub/..") 512) (fd-unlinkat -100 (cat x "/sub/none/..") 512) (fd-unlinkat -100 (cat f "/.") 512) (fd-unlinkat -100 (cat none "/.") 512) (fd-unlinkat -100 "." 512))
+      (list -22 -22 -39 -2 -20 -2 -22))
+    (same bad "unlink by dots" (list (fd-unlinkat -100 (cat x "/sub/.") 0) (fd-unlinkat -100 (cat x "/sub/..") 0) (fd-unlinkat -100 (cat f "/.") 0) (sys-unlink (cat none "/../f"))) (list -21 -21 -20 nil))
+    (same bad "directories survive" (list (sys-readdir-result (cat x "/.")) (sys-readdir-result (cat x "/sub/.")) (read-file f)) (list (list "sub") nil "F"))
+    (same bad "mkdir by dots" (list (sys-mkdir (cat none "/.")) (sys-mkdir (cat none "/../new")) (sys-stat none) (sys-stat (cat d "/new"))) (list nil nil nil nil))
+    (same bad "open by dots" (list (opens (cat none "/.") 5) (opens (cat f "/.") 0) (opens (cat f "/..") 0) (opens (cat none "/../f") 0) (opens (cat x "/../f") 0) (opens (cat x "/sub/../.././f") 0) (sys-stat none))
+      (list -2 -20 -20 -2 0 0 nil))
+    (same bad "stat by dots" (list (sys-stat (cat f "/.")) (sys-lstat (cat none "/..")) (nth 3 (sys-stat (cat x "/sub/.."))) (nth 3 (sys-stat (cat x "/.")))) (list nil nil t t))
+    (same bad "listing below a file by dots" (list (sys-readdir-result (cat f "/a/../..")) (sys-readdir-result (cat f "//..")) (sys-readdir-result (cat f "/.")) (sys-readdir-result (cat x "/sub/../.")))
+      (list -20 -20 -20 (list "sub")))
+    (same bad "calls below a file" (list (opens (cat f "/a") 0) (opens (cat f "/a/b") 5) (fd-fstatat -100 (cat f "/a") 0) (fd-unlinkat -100 (cat f "/a") 0) (fd-unlinkat -100 (cat f "/a") 512) (sys-rename-noreplace (cat f "/a") none) (sys-rename-noreplace x (cat f "/a")) (fd-renameat2 -100 (cat f "/a") -100 none 0) (fd-renameat2 -100 x -100 (cat f "/a") 0) (opens (cat none "/a") 5))
+      (list -20 -20 -20 -20 -20 -20 -20 -20 -20 -2))
+    (same bad "names of dots and spaces" (list (fd-unlinkat -100 (cat x "/...") 512) (fd-unlinkat -100 (cat x "/ ") 512) (fd-unlinkat -100 (cat x "/. ") 512) (fd-unlinkat -100 (cat x "/.. ") 512) (sys-rename-noreplace (cat x "/...") none) (sys-rename (cat x "/ ") none) (sys-readdir-result (cat x "/.../..")) (sys-stat (cat x "/. ")))
+      (list -2 -2 -2 -2 -2 nil -2 nil))
+    (same bad "many separators at the end" (list (sys-mkdir (cat none "/x" (s/repeat "/" (fx- 2045 (len none))))) (sys-mkdir (cat f "/x" (s/repeat "/" (fx- 517 (len f))))) (opens (cat f "/x" (s/repeat "/" (fx- 2045 (len f)))) 0) (sys-rename-noreplace (cat f "/x//") none) (fd-renameat2 -100 (cat f "/none/") -100 none 0))
+      (list nil nil -20 -20 -20))
+    (same bad "a separator after a file" (list (opens (cat f "/") 0) (sys-stat (cat f "/")) (sys-lstat (cat f "//")) (nth 3 (sys-lstat (cat x "//"))) (fx< (opens (cat none "/") 5) 0) (sys-stat none)) (list -20 nil nil t t nil))
+    (same bad "trailing dots and spaces" (list (fd-unlinkat -100 (cat x "./../f") 0) (fd-unlinkat -100 (cat x " /../f") 0) (fd-unlinkat -100 (cat f ".") 0) (fd-unlinkat -100 (cat f " ") 0) (fd-unlinkat -100 (cat x ".") 512) (fd-unlinkat -100 (cat x "/sub. .") 512))
+      (list -2 -2 -2 -2 -2 -2))
+    (same bad "other calls with trailing dots" (list (opens (cat f ".") 0) (opens (cat x "./../f") 2) (sys-stat (cat f "..")) (sys-lstat (cat x " ")) (sys-readdir-result (cat x ".")) (sys-readdir-result (cat x "./..")) (sys-rename-noreplace (cat f ".") none) (sys-rename (cat x "./../f") none))
+      (list -2 -2 nil nil -2 -2 -2 nil))
+    (same bad "stream names" (list (fd-unlinkat -100 (cat f "::$DATA") 0) (opens (cat f ":s") 0) (sys-stat (cat f "::$DATA")) (read-file f)) (list -2 -2 nil "F"))
+    (same bad "rename between kinds" (list (fd-renameat2 -100 x -100 f 0) (fd-renameat2 -100 f -100 x 0) (sys-rename x f) (read-file f) (sys-readdir-result x) (fd-renameat2 -100 x -100 x 0) (fd-renameat2 -100 x -100 (cat f "/") 0)) (list -20 -21 nil "F" (list "sub") 0 -20))
+    (let ((down (cat x (s/repeat "/n" 100))))
+      (same bad "down and up again" (list (nest x 0 100 t) (len (sys-readdir-result (cat down (s/repeat "/.." 100) "/sub/.."))) (opens (cat down (s/repeat "/.." 101) "/f") 0) (nest x 100 0 nil)) (list t 2 0 t)))
+    (same bad "many dots" (list (sys-readdir-result (cat x (s/repeat "/sub/.." 400))) (sys-readdir-result (cat x (s/repeat "/." 5) (s/repeat "/sub/./.." 100) "/"))) (list (list "sub") (list "sub")))
+    (same bad "dot cleanup" (list (fd-unlinkat -100 (cat x "/sub") 512) (fd-unlinkat -100 (cat x "/") 512) (sys-unlink f)) (list 0 0 t))))
+
+;; A file that lost its name still takes positional and sequential I/O. Wine keeps the name until the close.
+(def- check-unlinked ((bad int) (d str)) -> bool (!io !fs !ffi)
+  (let* ((was (ffi-read-i64 bad 0)) (p (cat d "/temp")) (fd (fd-open p 6 420)))
+    (fd-write-append fd "abcd")
+    (same bad "unlink of an open file" (sys-unlink p) t)
+    (same bad "positional I/O without a name" (list (fd-pwrite fd "XY" 1) (fd-pread fd 9 0) (fd-write-append fd "e") (fd-pread fd 9 2) (fd-size fd)) (list 2 "aXYd" 1 "Yde" 5))
+    (same bad "other calls without a name" (list (at (fd-fstat fd) 4) (fd-ftruncate fd 3) (fd-pread fd 9 0) (fd-fsync fd) (fd-pwrite fd "Z" 3)) (list 5 0 "aXY" 0 1))
+    (same bad "close without a name" (list (fd-close fd) (sys-stat p) (sys-readdir-result d)) (list 0 nil nil))
+    (write-file p "ab")
+    (let ((ap (fd-open p 33 0)) (ro (fd-open p 0 0)))
+      (same bad "unlink under two descriptors" (list (sys-unlink p) (fd-pwrite ap "c" 0) (fd-pread ro 9 0) (fd-pwrite ro "x" 0) (fd-close ap) (fd-pread ro 1 2) (fd-close ro) (sys-stat p)) (list t 1 "abc" -9 0 "c" 0 nil)))
+    (note bad was "unlinked open file: positional, sequential and append I/O, stat, truncate and flush")))
+
+;; Positional I/O leaves the shared offset alone; sizes, truncation, flushes, and stale descriptors.
+(def- check-fd ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let* ((p (cat d "/fd")) (fd (fd-open p 6 420)))
+    (same bad "fd-write-append" (fd-write-append fd "0123456789") 10)
+    (same bad "fd-pwrite" (list (fd-pwrite fd "AB" 4) (fd-pwrite fd "" 0) (fd-pwrite fd "x" -1)) (list 2 0 -22))
+    (same bad "fd-pread" (list (fd-pread fd 5 3) (fd-pread fd 100 8) (fd-pread fd 4 10) (fd-pread fd 4 1000)) (list "3AB67" "89" "" ""))
+    (same bad "shared offset" (list (fd-write-append fd "Z") (fd-size fd)) (list 1 11))
+    (same bad "fd-pread-u8" (u8-vec-len (fd-pread-u8 fd 64 1)) 10)
+    (let ((ap (fd-open p 33 0)) (ro (fd-open p 0 0)))
+      (same bad "positional access" (list (fd-pwrite ap "!" 0) (fd-pread fd 2 10) (fd-pwrite ro "x" 0) (fd-close ap) (fd-close ro)) (list 1 "Z!" -9 0 0))
+      (fd-ftruncate fd 11))
+    ;; Appending means nothing to a read-only descriptor.
+    (let ((ra (fd-open p 32 0)))
+      (same bad "read-only append" (list (fd-pwrite ra "x" 0) (fx< (fd-write-append ra "x") 0) (fd-pread ra 2 0) (fd-size ra) (fd-close ra)) (list -9 t "01" 11 0)))
+    (same bad "sparse write" (list (fd-pwrite fd "E" 13) (fd-pread fd 9 10)) (list 1 (bytes-concat (list "Z" (bytes-byte 0) (bytes-byte 0) "E"))))
+    (same bad "fd-ftruncate" (list (fd-ftruncate fd 4) (fd-size fd) (fd-ftruncate fd 6) (fd-pread fd 9 3) (fd-ftruncate fd -1))
+      (list 0 4 0 (bytes-concat (list "3" (bytes-byte 0) (bytes-byte 0))) -22))
+    (same bad "flush" (list (fd-fsync fd) (fd-fdatasync fd)) (list 0 0))
+    (let ((st (fd-fstat fd)) (at-p (fd-fstatat -100 p 0)))
+      (same bad "fd-fstat" (list (len st) (at st 3) (at st 4)) (list 6 33188 6))
+      (same bad "fd-fstatat" (list (equal (at st 1) (at at-p 1)) (equal (at st 5) (at at-p 5)) (at at-p 4)) (list t t 6)))
+    (same bad "fd-fstatat of an absent file" (fd-fstatat -100 (cat d "/none") 0) -2)
+    (same bad "close" (list (fd-close fd) (fd-close fd)) (list 0 -9))
+    (same bad "stale descriptor" (list (fd-fsync fd) (fd-fstat fd) (fd-ftruncate fd 0) (fd-pwrite fd "x" 0)) (list -9 -9 -9 -9))
+    (raises bad "stale fd-pread" (lambda () (fd-pread fd 1 0)))
+    (let ((ro (fd-open p 0 0)))
+      (same bad "flush of a read-only descriptor" (list (fd-fsync ro) (fd-fdatasync ro) (fd-close ro)) (list 0 0 0)))
+    (same bad "directory flush errors" (list (fd-fsync-dir (cat d "/none")) (fd-fsync-dir p)) (list -2 -20))
+    (same bad "fd cleanup" (sys-unlink p) t)))
+
+;; True when p itself is a link.
+(def- link-p ((p str)) -> bool !fs
+  (let ((st (sys-lstat p))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; Links are never followed by exclusive creation or removal. AT_REMOVEDIR refuses them.
+(def- check-dir-link ((bad int) (p str)) -> bool (!io !fs !ffi)
+  (if (not (link-p p))
+    (progn (print (cat "[SKIP] no link " p)) t)
+    (progn
+      (same bad "rmdir of a link" (list (fd-unlinkat -100 p 512) (fd-unlinkat -100 (cat p "/") 512) (link-p p)) (list -20 -20 t))
+      (same bad "unlink through a trailing slash" (list (fd-unlinkat -100 (cat p "/") 0) (sys-unlink (cat p "//")) (link-p p)) (list -20 nil t))
+      (same bad "unlink of a link" (list (fd-unlinkat -100 p 0) (sys-lstat p)) (list 0 nil)))))
+;; `..` after a link leaves the directory that the link names: `deep/..` is `real`, not the link directory.
+(def- check-foreign ((bad int) (l str)) -> bool (!io !fs !ffi !try !dyn)
+  (let* ((up (cat l "/deep/..")) (via (cat l "/dlink/in/../../real/in/../../deep/..")))
+    (write-file (cat l "/keep") "wrong")
+    (same bad "listing above a link" (list (len (sys-readdir-result up)) (len (sys-readdir-result via)) (sys-readdir-result (cat up "/in")) (sys-readdir-result (cat up "/nowhere"))) (list 2 2 nil -2))
+    (same bad "metadata above a link" (list (nth 3 (sys-lstat (cat l "/dlink/in/.."))) (nth 3 (sys-lstat (cat l "/dlink/in/./.."))) (at (fd-fstatat -100 (cat l "/dlink/in/..") 1) 3) (nth 3 (sys-lstat up))) (list t t 16877 t))
+    (same bad "directory onto a link" (list (sys-mkdir (cat l "/dir")) (fd-renameat2 -100 (cat l "/dir") -100 (cat l "/flink/") 0) (fd-renameat2 -100 (cat l "/dir") -100 (cat l "/dang") 0) (sys-rename (cat l "/dir") (cat l "/flink")) (link-p (cat l "/flink")) (link-p (cat l "/dang")) (fd-unlinkat -100 (cat l "/dir") 512)) (list t -20 -20 nil t t 0))
+    (same bad "twice above a link" (list (read-file (cat l "/deep/../../keep")) (read-file (cat l "/real/in/../../deep/../../keep"))) (list "wrong" "wrong"))
+    (same bad "read above a link" (list (read-file (cat up "/keep")) (read-file (cat via "/./keep")) (car (sys-stat (cat up "/keep"))) (opens (cat up "/keep") 0)) (list "keep" "keep" 4 0))
+    (write-file (cat up "/new") "N")
+    (same bad "write above a link" (list (read-file (cat l "/real/new")) (sys-stat (cat l "/new"))) (list "N" nil))
+    (same bad "rename above a link" (list (sys-rename-noreplace (cat up "/new") (cat up "/keep")) (sys-rename-noreplace (cat up "/new") (cat up "/new2")) (sys-rename (cat up "/new2") (cat up "/new")) (sys-stat (cat l "/new2"))) (list -17 0 t nil))
+    (same bad "removal above a link" (list (sys-unlink (cat up "/new")) (sys-mkdir (cat up "/dir")) (sys-stat (cat l "/dir")) (fd-unlinkat -100 (cat up "/dir") 512)) (list t t nil 0))
+    (same bad "a separator after a link" (list (fx< (opens (cat l "/dang/") 5) 0) (sys-stat (cat l "/nowhere")) (opens (cat l "/flink/") 0) (sys-stat (cat l "/flink/")) (nth 3 (sys-lstat (cat l "/dlink/")))) (list t nil -20 nil t))
+    (raises bad "write through a separator after a link" (lambda () (write-file (cat l "/flink/") "wrong")))
+    (same bad "`..` after a dangling link" (sys-readdir-result (cat l "/dang/..")) -2)
+    (same bad "nothing else changed" (list (read-file (cat l "/keep")) (sys-unlink (cat l "/keep")) (read-file (cat l "/real/keep"))) (list "wrong" t "keep"))))
+
+;; Create directory p by its exact name. Only a verbatim path keeps a trailing dot on Windows.
+(def- mkdir-exact ((p str)) -> bool !fs
+  (or (sys-mkdir p)
+      (let ((full (cat (if (fx= (at p 1) 58) "" (cat (sys-getcwd) "\\")) (s/replace-all p "/" "\\"))))
+        (sys-mkdir (cat "\\\\?\\" (s/replace-all full "\\.\\" "\\"))))))
+
+;; A link into `foo.`, a name that Win32 would shorten to `foo`. `..` after it must not reach the files of `foo`.
+(def- check-dotted ((bad int) (l str)) -> bool (!io !fs !ffi !try !dyn)
+  (let ((up (cat l "/dot/..")) (victim (cat l "/foo/victim")))
+    (sys-mkdir (cat l "/foo"))
+    (write-file victim "V")
+    (same bad "link to a dotted name" (list (mkdir-exact (cat l "/foo.")) (mkdir-exact (cat l "/foo./bar")) (nth 3 (sys-stat (cat l "/dot")))) (list t t t))
+    (same bad "calls above a dotted name" (list (fd-unlinkat -100 (cat up "/victim") 0) (opens (cat up "/victim") 2) (sys-rename-noreplace (cat up "/victim") (cat l "/moved")) (sys-stat (cat up "/victim"))) (list -2 -2 -2 nil))
+    (sys-mkdir (cat up "/made"))
+    (same bad "the shorter name is untouched" (list (sys-readdir-result (cat l "/foo")) (sys-stat (cat l "/moved"))) (list (list "victim") nil))))
+
+(def- check-links ((bad int) (l str)) -> bool (!io !fs !ffi !try !dyn)
+  (let ((dang (cat l "/dang")) (keep (cat l "/real/keep")) (hard (cat l "/hard")))
+    (if (null (sys-stat hard)) (print "[SKIP] no hard link")
+      (same bad "no-replace onto a hard link" (list (sys-rename-noreplace keep hard) (sys-rename-noreplace hard keep) (read-file keep)) (list -17 -17 "keep")))
+    (if (not (link-p (cat l "/dlink"))) nil
+      (same bad "no-replace through a linked directory" (list (sys-rename-noreplace keep (cat l "/dlink/keep")) (sys-rename-noreplace keep (cat l "/dlink/KEEP2")) (sys-rename-noreplace (cat l "/dlink/KEEP2") keep)) (list -17 0 0)))
+    (if (not (link-p (cat l "/deep"))) (print "[SKIP] no link to a nested directory") (check-foreign bad l))
+    (if (link-p (cat l "/dot")) (check-dotted bad l) (print "[SKIP] no link to a dotted name"))
+    (same bad "read-only files" (list (sys-rename-noreplace (cat l "/ro1") (cat l "/ro2")) (sys-rename (cat l "/ro1") (cat l "/ro2")) (sys-stat (cat l "/ro1")) (sys-unlink (cat l "/ro2")) (sys-stat (cat l "/ro2"))) (list -17 t nil t nil))
+    (check-dir-link bad (cat l "/dlink"))
+    (check-dir-link bad (cat l "/jlink"))
+    (if (not (link-p dang))
+      (print "[SKIP] no file links")
+      (progn
+        (same bad "exclusive create on a dangling link" (list (fd-open dang 13 420) (fd-open dang 29 420) (link-p dang) (sys-stat (cat l "/nowhere"))) (list -17 -17 t nil))
+        (same bad "listing of a dangling link" (sys-readdir-result dang) -2)
+        (same bad "listing below a file link" (sys-readdir-result (cat l "/flink/x")) -20)
+        (same bad "no-replace keeps a dangling link" (list (sys-rename-noreplace keep dang) (link-p dang)) (list -17 t))
+        (same bad "unlink of file links" (list (sys-unlink dang) (sys-unlink (cat l "/flink")) (sys-lstat dang)) (list t t nil))))
+    (same bad "link targets survive" (read-file keep) "keep")
+    (same bad "unlink of a directory" (list (fd-unlinkat -100 (cat l "/real") 0) (fd-unlinkat -100 (cat l "/real/") 0) (fd-unlinkat -100 keep 512) (fd-unlinkat -100 (cat keep "/") 0)) (list -21 -21 -20 -20))))
+
+;; Descriptor calls on a pipe, and on a closed standard input.
+(def- check-std ((bad int)) -> bool (!io !fs !ffi !try !dyn)
+  (progn
+    (same bad "flush of a pipe" (list (fd-fsync 1) (fd-fdatasync 1) (fd-ftruncate 1 0) (fd-pwrite 1 "x" 0)) (list -22 -22 -22 -29))
+    (same bad "closed standard input" (list (fd-close 0) (fd-fsync 0) (fd-fdatasync 0) (fd-pwrite 0 "x" 0) (fd-close 0)) (list 0 -9 -9 -9 -9))
+    (raises bad "read of a closed standard input" (lambda () (fd-pread 0 1 0)))))
+
+;; An empty volume root has no entries at all, a device name creates no file, and a file that may not be opened
+;; for writing cannot be flushed.
+(def- check-win ((bad int) (root str) (ro str)) -> bool (!io !fs !ffi !try !dyn)
+  (progn
+    (same bad "empty volume root" (list (nth 3 (sys-stat root)) (sys-readdir-result root)) (list t nil))
+    (same bad "verbatim volume root" (sys-readdir-result (cat "\\\\?\\" root)) nil)
+    (same bad "verbatim names that end in separators" (list (opens (cat "\\\\?\\" root "none\\" (s/repeat "a" 2032) "\\") 0) (sys-mkdir (cat "\\\\?\\" root "none\\" (s/repeat "a" 504) "\\"))) (list -2 nil))
+    (same bad "missing below the root" (sys-readdir-result (cat root "none")) -2)
+    (write-file (cat root "f") "x")
+    (same bad "volume root" (sys-readdir-result root) (list "f"))
+    (same bad "long path below a file" (list (sys-readdir-result (cat root "f\\" (s/repeat "a" 250))) (opens (cat root "f\\a\\" (s/repeat "a" 250)) 0)) (list -20 -20))
+    (same bad "cleared volume root" (list (sys-unlink (cat root "f")) (sys-readdir-result root)) (list t nil))
+    (same bad "exclusive create of a device" (list (fd-open "NUL" 13 420) (fd-open "nul" 29 420)) (list -22 -22))
+    (same bad "device write" (let ((fd (fd-open "NUL" 1 0))) (list (fd-write-append fd "xy") (fd-close fd))) (list 2 0))
+    (let ((fd (fd-open ro 0 0)))
+      (same bad "flush of a read-only file" (list (fd-fsync fd) (fd-fdatasync fd) (fd-pread fd 4 0) (fd-close fd)) (list -13 -13 "keep" 0)))
+    ;; Names that Win32 would change are refused, also for a new file, and `/` is no separator in a verbatim path.
+    (same bad "no such new name" (list (opens (cat root "n.") 5) (opens (cat root "n ") 13) (opens (cat root "n:s") 5) (sys-mkdir (cat root "n. ")) (sys-readdir-result root)) (list -2 -2 -2 nil nil))
+    (let ((raw (cat "\\\\?\\" root)))
+      (sys-mkdir (cat raw "d"))
+      (same bad "verbatim paths" (list (sys-readdir-result (cat raw "d\\")) (sys-readdir-result (cat raw "d")) (sys-readdir-result (cat raw "d/")) (fd-unlinkat -100 (cat raw "d\\..\\d") 512) (fd-unlinkat -100 (cat raw "d/.") 512) (fd-unlinkat -100 (cat raw "d") 512))
+        (list nil nil -2 -2 -2 0)))
+    ;; The next file may get the handle value of a closed standard descriptor.
+    (let ((_c (fd-close 0)) (fd (fd-open (cat root "s") 6 420)))
+      (fd-write-append fd "START")
+      (same bad "closed standard input stays closed" (list (fd-pwrite 0 "X" 0) (fd-write-append 0 "X") (fd-fstat 0) (fd-fsync 0) (fd-close 0) (at (xa-try (lambda () (fd-pread 0 1 0))) 0) (fd-pread fd 9 0) (fd-close fd) (sys-unlink (cat root "s")))
+        (list -9 -9 -9 -9 -9 'err "START" 0 t)))
+    (same bad "no-replace onto a bare prefix" (fx< (sys-rename-noreplace ro "\\\\?\\") 0) t)
+    (same bad "directory flush" (fd-fsync-dir root) -38)))
+
+;; Full paths of `n` to `last` characters, given that `d` has `base`: a directory, and a file beside it.
+(def- sweep ((bad int) (d str) (base i64) (n i64) (last i64) (good i64)) -> i64 (!io !fs !ffi !try)
+  (if (fx> n last) good
+    (let* ((p (cat d "/" (s/repeat "w" (fx- (fx- n base) 1)))) (q (cat (sub p 0 (fx- (len p) 1)) "v"))
+           (made (sys-mkdir p)) (dir (pairp (sys-stat p))) (gone (fd-unlinkat -100 p 512)) (w (xa-try (lambda () (write-file p "x"))))
+           (got (list made dir gone (at w 0) (sys-rename-noreplace p q) (sys-readdir-result d) (opens q 2) (sys-unlink q))))
+      (if (equal got (list t t 0 'ok 0 (list (sub q (fx+ (len d) 1) (len q))) 0 t)) nil
+        (same bad (cat "path of " (str n) " characters") got nil))
+      (sweep bad d base (fx+ n 1) last (fx+ good 1)))))
+
+;; Every path builtin past the 260-character Win32 limit, where a rename target and `..` also count.
+(def- check-long ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
+  (let* ((was (ffi-read-i64 bad 0)) (seg (s/repeat "s" 100)) (p1 (cat d "/" seg)) (p2 (cat p1 "/" seg)) (p3 (cat p2 "/" seg))
+         (a (cat p3 "/a")) (b (cat p3 "/../" seg "/./b")))
+    (same bad "long mkdir" (list (sys-mkdir p1) (sys-mkdir p2) (sys-mkdir p3)) (list t t t))
+    (write-file a "deep")
+    (same bad "long read and stat" (list (read-file a) (car (sys-stat a)) (car (sys-lstat a))) (list "deep" 4 4))
+    (same bad "long rename" (list (sys-rename a b) (sys-stat a) (read-file b)) (list t nil "deep"))
+    (same bad "long listing" (sys-readdir-result p3) (list "b"))
+    (same bad "long open" (let ((fd (fd-open b 0 0))) (list (fx>= fd 0) (fd-close fd))) (list t 0))
+    (same bad "long removal"
+      (list (sys-unlink b) (fd-unlinkat -100 p3 512) (fd-unlinkat -100 p2 512) (fd-unlinkat -100 p1 512)) (list t 0 0 0))
+    ;; Win32 stops at 248 characters for a new directory and at 260 for a file. Step over both.
+    (let ((base (len (sys-getcwd))) (sub (cat d "/" (s/repeat "b" 60))))
+      (sys-mkdir sub)
+      (same bad "lengths around the limits" (sweep bad sub (fx+ base (fx+ (len sub) 1)) 240 270 0) 31)
+      (same bad "end of the lengths" (fd-unlinkat -100 sub 512) 0))
+    (note bad was "long paths: full lengths 240 to 270 and past 300 characters")))
+
+;; Clocks agree with file times, and the working directory is absolute.
+(def- check-clock ((bad int) (d str)) -> bool (!io !fs !ffi)
+  (let* ((p (cat d "/t")) (cwd (sys-getcwd)) (t0 (sys-time-ns)) (_w (write-file p "")) (w (sys-wall-seconds)) (m (nth 1 (sys-stat p))))
+    (same bad "file time" (and (fx<= (fx- m 2) w) (fx<= w (fx+ m 2))) t)
+    (same bad "monotonic clock" (fx>= (sys-time-ns) t0) t)
+    (same bad "working directory" (or (fx= (at cwd 0) 47) (fx= (at cwd 1) 58)) t)
+    (same bad "clock cleanup" (list (sys-unlink p) (sys-readdir-result d)) (list t nil))))
+
+;; Hold more than 160 MB of live strings.
+(def- hold ((i i64) (acc (list str))) -> i64
+  (if (fx= i 0) (len acc) (hold (fx- i 1) (cons (s/repeat (str i) 200000) acc))))
+
+(def xa-cli-main () -> i64 (!io !fs !ffi !try !dyn)
+  (let ((av (cli-args)) (bad (ffi-alloc-buf 8)))
+    (ffi-write-i64 bad 0 0)
+    (cond
+      ((and (fx= (len av) 3) (equal (car av) "files"))
+       (let ((d (nth 1 av)))
+         (group bad "listing" (lambda () (check-listing bad d)))
+         (group bad "contents" (lambda () (check-contents bad d)))
+         (group bad "rename" (lambda () (check-rename bad d)))
+         (group bad "dots" (lambda () (check-dots bad d)))
+         (group bad "unlinked" (lambda () (check-unlinked bad d)))
+         (group bad "descriptors" (lambda () (check-fd bad d)))
+         (group bad "long paths" (lambda () (check-long bad d)))
+         (group bad "clock" (lambda () (check-clock bad d)))
+         (group bad "links" (lambda () (check-links bad (nth 2 av))))
+         (finish bad "files")))
+      ((equal av (list "heap")) (print (cat "PASS win64_fs_parity: heap " (str (hold 320 nil)))) 0)
+      ((equal av (list "std")) (group bad "std" (lambda () (check-std bad))) (finish bad "std"))
+      ((and (fx= (len av) 3) (equal (car av) "win"))
+       (group bad "win" (lambda () (check-win bad (nth 1 av) (nth 2 av))))
+       (finish bad "win"))
+      (t (error "win64_fs_parity: expected -- files <directory> <links>, std, heap, or win <root> <file>")))))

@@ -46,6 +46,25 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `tests/ml/llm/m14_spec_fast_kv_commit_test.aln`, and invalid-separator batch-ref coverage in
   `tests/ml/runtime_leaves/m18_w7_rt_daemon_fs_test.aln`.
 - Documented why the Web AudioWorklet code in [`ext/audio_rt/web/`](../ext/audio_rt/web/README.md) stays JavaScript
+- **Win64 file, environment, and clock parity:**
+  - `sys-readdir` returned `nil` for every directory in stock Win64 programs. It and `sys-readdir-result` now list the
+    directory.
+  - `sys-rename-noreplace`, exclusive `fd-open`, `fd-unlinkat` with `AT_REMOVEDIR`, `fd-fstat`, `fd-fstatat`,
+    `fd-pread`, `fd-pwrite`, `fd-ftruncate`, `fd-fsync`, and `fd-fdatasync` work instead of returning `-38`.
+  - Paths resolve `.`, `..`, and trailing separators as on Linux. Win32 folds them as text, so removals, renames, and
+    writes could act on another file when a component was missing or a link. Names that Win32 would change, such as
+    `file.` and `file::$DATA`, are refused. Renaming a directory onto a file no longer deletes the file.
+  - Exclusive creation never follows a link, removal acts on a link itself, and read-only files can be removed or
+    replaced. Positional I/O uses its own file object, so host threads of a library can mix it with sequential I/O on
+    one descriptor, and an append-only descriptor always appends.
+  - `fd-fsync` and `fd-fdatasync` return an error instead of `0` when Windows refuses the flush. `fd-fsync-dir`
+    reports `-38` instead of `-13`.
+  - A path whose full form passes the classic Win32 length limit gets a verbatim prefix. Sleeps and poll timeouts no
+    longer round down or wrap, `ALIEN_MAX_HEAP` applies, and more Win32 errors map to their POSIX codes.
+  - The Win64 ACR runtime gains `sys-readdir-result`, `sys-rename-noreplace`, `fd-fsync`, and exclusive
+    `fd-open`. Its stat calls now agree with stock ones on links, read-only directories, and files that refuse to open.
+  - [`win64_fs_parity_test.aln`](../tests/multi_target/platforms/win64_fs_parity_test.aln) requires the same output from
+    one program on Linux and Win64.
 - Self-tail loops now keep [`u64`](designs/compiler/alien-u64-design.md) parameters in raw 64-bit registers at any
   number of parameters and blocks, on every target and at `-Os`. Before, loops above 32 AIR blocks boxed high-bit values
   on every iteration unless the source masked them to 60 bits. The caller-buffer Inflate kernels drop those masks and run

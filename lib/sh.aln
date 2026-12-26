@@ -467,7 +467,7 @@
 
   ;; Return the process's physical current working directory via sys-getcwd (zero forks), or nil if CWD is unlinked/too long.
   (def cwd () -> (? str) !fs-ro
-    (let ((has-proc (not (null (sys-lstat "/proc/self/cwd")))))
+    (let* ((st (sys-lstat "/proc/self/cwd")) (has-proc (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))))
       (if has-proc
         (let ((rl (sys-readlink "/proc/self/cwd")))
           (if (or (null rl) (not (dir-p rl)))
@@ -476,8 +476,10 @@
               (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47))
                 out
                 nil))))
+        ;; Windows has no /proc: its paths start with a drive (`C:\`) or a share (`\\`).
         (let ((out (sys-getcwd)))
-          (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47))
+          (if (and (stringp out) (fx> (len out) 0)
+                   (or (fx= (at out 0) 47) (fx= (at out 0) 92) (and (fx> (len out) 2) (fx= (at out 1) 58))))
             out
             nil)))))
 

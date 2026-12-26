@@ -24,6 +24,7 @@
 (extern-c wal-open "CreateFileW" ((name c-ptr) (access u32) (share u32) (sa c-ptr) (disp u32) (flags u32) (template c-ptr)) -> i64)
 (extern-c wal-attrs "GetFileAttributesW" ((name c-ptr)) -> u32)
 (extern-c wal-mkdir "CreateDirectoryW" ((name c-ptr) (sa c-ptr)) -> i32)
+(extern-c wal-symlink "CreateSymbolicLinkW" ((name c-ptr) (target c-ptr) (flags u32)) -> i32)
 (extern-c wal-find "FindFirstFileW" ((pattern c-ptr) (data c-ptr)) -> i64)
 (extern-c wal-find-next "FindNextFileW" ((handle i64) (data c-ptr)) -> i32)
 (extern-c wal-find-close "FindClose" ((handle i64)) -> i32)
@@ -138,12 +139,37 @@
   (if (with-wide path (lambda ((w int)) (fx> (wal-mkdir w 0) 0))) path
     (error (cat "cannot create directory " path ", error " (str (wal-error))))))
 
+;; Link `name` in dir to `target`; flags are 1 for a directory plus 2 to allow it in developer mode. Without that
+;; right the child finds no link and reports a skip.
+(def- new-link ((dir str) (name str) (target str) (flags i64)) -> i64 !ffi
+  (with-wide (cat dir "/" name) (lambda ((w int)) (with-wide target (lambda ((v int)) (wal-symlink w v flags))))))
+
+;; An empty file with the read-only attribute.
+(def- new-read-only ((path str)) -> i64 !ffi
+  (with-wide path (lambda ((w int)) (wal-close (wal-open w 1073741824 0 0 1 1 0)))))
+
+;; The link directory described in pc_win64_fs_parity.aln, without its junction or hard link, and an empty
+;; `readonly` file. That and the files `ro1` and `ro2` have the read-only attribute, which refuses a writable HANDLE.
+(def- new-links ((dir str)) -> i64 (!fs !ffi)
+  (new-dir dir)
+  (new-dir (cat dir "/real"))
+  (write-file (cat dir "/real/keep") "keep")
+  (new-dir (cat dir "/real/in"))
+  (new-read-only (cat dir "/readonly"))
+  (new-read-only (cat dir "/ro1"))
+  (new-read-only (cat dir "/ro2"))
+  (new-link dir "deep" "real\\in" 3)
+  (new-link dir "dot" "foo.\\bar" 3)
+  (new-link dir "dang" "nowhere" 2)
+  (new-link dir "flink" "real\\keep" 2)
+  (new-link dir "dlink" "real" 3))
+
 ;; Collect names from an open search. cFileName starts at byte 44 of WIN32_FIND_DATAW.
 (def- find-rest ((h i64) (data int) (acc (list str))) -> (list str) !ffi
   (let ((names (cons (from-wide (ffi-ptr-add data 44) -1) acc)))
     (if (fx> (wal-find-next h data) 0) (find-rest h data names) names)))
 
-;; Executables directly inside dir. sys-readdir is not available on Windows.
+;; Executables directly inside dir, found by pattern.
 (def- exe-names ((dir str)) -> (list str) !ffi
   (with-wide (cat dir "/*.exe")
     (lambda ((w int))
@@ -677,13 +703,19 @@
 ;; Start of a long output, indented for the log.
 (def- excerpt ((label str) (text str)) -> str
   (if (equal text "") ""
-    (cat "\n  " label ": " (s/replace-all (if (fx> (len text) 2000) (cat (sub text 0 2000) " ...") text) "\n" "\n    "))))
+    (cat "\n  " label ": " (s/replace-all (if (fx> (len text) 6000) (cat (sub text 0 6000) " ...") text) "\n" "\n    "))))
 
 ;; Print skip lines under the case that reported them.
 (def- print-skips ((name str) (skips (list str)) (n i64)) -> i64 !io
   (if (null skips) n
     (progn (print (cat (car skips) " (" name ")"))
       (print-skips name (cdr skips) (fx+ n 1)))))
+
+;; Repeat the `[NOTE]` lines of a passing child.
+(def- print-notes ((name str) (lines (list str))) -> bool !io
+  (or (null lines)
+      (progn (if (s/starts-with (car lines) "[NOTE]") (print (cat (s/trim (car lines)) " (" name ")")) nil)
+        (print-notes name (cdr lines)))))
 
 ;;; Cases --------------------------------------------------------------------------------------------------
 
@@ -697,7 +729,8 @@
 (def- plain ((name str) (exe str) (args (list str)) (env (list (pair str str))) (ms i64) (out str)) -> LiveCase
   (make-LiveCase name exe args env ms 0 out "" 'plain 0))
 
-;; Waves 2, 4 and 5. In args, @dir is an empty directory, @release a path in it and @port the raw peer.
+;; Waves 2, 4 and 5. In args, @dir is an empty directory, @links one with links, @release a path in @dir and @port the raw peer.
+;; The stock file program also runs here, because Wine does not enforce the path length limit.
 (def- port-cases () -> (list LiveCase)
   (let* ((abi "win64_fiber_abi.exe") (waits "win64_wait_races.exe") (dirty "win64_dirty_cancel.exe") (net "win64_winsock_reactor.exe")
          (memory (lambda ((mode str) (env (list (pair str str)))) -> LiveCase
@@ -734,8 +767,9 @@
       (memory "send" (sched 2 0 64 0))
       (memory "refuse" (cons (cons "ALIEN_ACR_MAX_MBOX" "4") (sched 2 0 64 0)))
       (memory "kill" (sched 4 0 64 0))
-      (plain "dirty/files-w1" dirty '("files" "@dir") (sched 1 0 0 0) 90000 files-ok)
-      (plain "dirty/files-w4-budget1" dirty '("files" "@dir") (sched 4 1 64 0) 90000 files-ok)
+      (plain "dirty/files-w1" dirty '("files" "@dir" "@links") (sched 1 0 0 0) 90000 files-ok)
+      (plain "dirty/files-w4-budget1" dirty '("files" "@dir" "@links") (sched 4 1 64 0) 90000 files-ok)
+      (plain "stock/files" "win64_fs_parity.exe" '("files" "@dir" "@links") (sched 0 0 0 0) 90000 "ok empty directory\n*")
       (plain "dirty/cleanup-w1" dirty '("cleanup" "@dir") (sched 1 0 0 0) 60000
         "PASS win64_dirty_cancel: mode=cleanup kills=2 storm=32\n")
       (make-LiveCase "dirty/stdin-w1" dirty '("stdin")
@@ -840,15 +874,17 @@
       (fill-args (cdr args) dir port
         (cons (cond
                 ((equal a "@dir") (cat dir "/data"))
+                ((equal a "@links") (cat dir "/links"))
                 ((equal a "@release") (cat dir "/release.txt"))
                 ((equal a "@port") (str port))
                 (t a))
           acc)))))
 
 ;; Prepare the directory, settings and any raw peer, then run one child.
-(def- run-case ((c LiveCase) (exe str) (dir str)) -> LiveRun (!io !ffi)
+(def- run-case ((c LiveCase) (exe str) (dir str)) -> LiveRun (!io !fs !ffi)
   (new-dir dir)
   (new-dir (cat dir "/data"))
+  (new-links (cat dir "/links"))
   (apply-env (clean-env))
   (apply-env (LiveCase-env c))
   (let* ((mode (LiveCase-mode c)) (peer (if (eq mode 'peer) (peer-listen) (cons -1 0)))
@@ -882,6 +918,7 @@
        (vec 0 0 1))
       ((equal why "")
        (print (cat "[PASS] " info))
+       (print-notes (LiveCase-name c) (s/split-lines raw))
        (vec 1 0 (print-skips (LiveCase-name c) (cdr parts) 0)))
       (t
        (print (cat "[FAIL] " info ": " why (excerpt "stdout" out) (excerpt "stderr" (LiveRun-err r))))
@@ -889,7 +926,7 @@
 
 ;; Run the selected cases in order. A missing executable is a failure, a filtered case is a visible skip.
 (def- run-cases ((cs (list LiveCase)) (stage str) (root str) (only str) (need-cet bool) (i i64) (acc (tuple i64 i64 i64)))
-  -> (tuple i64 i64 i64) (!io !ffi)
+  -> (tuple i64 i64 i64) (!io !fs !ffi)
   (if (null cs) acc
     (let* ((c (car cs)) (name (LiveCase-name c)) (exe (cat stage "/" (LiveCase-exe c)))
            (got (cond
@@ -973,7 +1010,7 @@
     (t 9)))
 
 ;; One self-check: the verdict on a known child must be want, with the wildcards of a case.
-(def- self-case ((exe str) (root str) (i i64) (c LiveCase) (want str)) -> bool (!io !ffi)
+(def- self-case ((exe str) (root str) (i i64) (c LiveCase) (want str)) -> bool (!io !fs !ffi)
   (let* ((r (run-case c exe (cat root "/self-" (str i)))) (raw (LiveRun-out r))
          (text (if (eq (LiveCase-mode c) 'stall) (sub raw (fx+ (past-fill raw 0) 1) (len raw)) raw))
          (parts (split-skips (s/split-lines text) nil nil))
@@ -981,7 +1018,7 @@
     (check-that (cat "self-check " (LiveCase-name c) " gave '" why "', expected '" want "'") (matches want 0 why 0))))
 
 ;; Each way to fail must be caught, and a clean child accepted, before any result can be trusted.
-(def- self-check ((exe str) (root str)) -> i64 (!io !ffi)
+(def- self-check ((exe str) (root str)) -> i64 (!io !fs !ffi)
   (let* ((env (sched 3 0 0 0)) (tricky '("two words" "" "q\"q" "ends in \\" "a\\\"b"))
          (mk (lambda ((name str) (args (list str)) (ms i64) (out str) (mode sym) (cpu i64)) -> LiveCase
                (make-LiveCase name "" (cons "--child" args) env ms 0 out "" mode cpu))))
@@ -1016,7 +1053,7 @@
     (t (error (cat "win64_acr_live: unknown option " (car av))))))
 
 ;; Run the self-check, the directory scan and every case, then print totals.
-(def- run-suite ((stage str) (opts (pair str bool))) -> i64 (!io !ffi)
+(def- run-suite ((stage str) (opts (pair str bool))) -> i64 (!io !fs !ffi)
   (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path)) (cs (append (port-cases) (shared-cases))))
     (print-summary stage root)
     (self-check exe root)
@@ -1029,7 +1066,7 @@
       (if (and (fx= (at r 1) 0) (fx> (at r 0) 0)) 0 1))))
 
 ;; Dispatch between the suite and a self-check child.
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !fs !ffi)
   (let ((av (cli-args)))
     (cond
       ((null av) (error "win64_acr_live: expected -- <directory> [--only <text>] [--require-cet]"))

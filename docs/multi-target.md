@@ -1277,7 +1277,7 @@ All eleven `--wasm-*` flags (along with `--freestanding` and `--gc-max-heap`) ar
   pointer helper keeps that helper's parameter boxed for all callers and falls back safely to boxed `val`
   using a 32-slot (1,024-byte) per-call stack scratch area that fails closed with a trap if more than 32
   distinct `>= 2^60` boxed pointers are allocated in one call.
-- `--gc-max-heap <bytes>` / `ALIEN_MAX_HEAP=<bytes>`: Opt-in hard old-gen heap ceiling (`1..4294967296` bytes) for standalone native x86-64 and AArch64 ELF executables (not `--lib` shared libraries), baked in at compile time (`--gc-max-heap`) or overridden at runtime via `ALIEN_MAX_HEAP` (`ALIEN_MAX_HEAP=0` explicitly unlocks uncapped mode). Exceeding the cap raises a recoverable `Out of memory` error.
+- `--gc-max-heap <bytes>` / `ALIEN_MAX_HEAP=<bytes>`: Opt-in hard old-gen heap ceiling (`1..4294967296` bytes) for standalone native x86-64 and AArch64 ELF executables (not `--lib` shared libraries), baked in at compile time (`--gc-max-heap`) or overridden at runtime via `ALIEN_MAX_HEAP` (`ALIEN_MAX_HEAP=0` explicitly unlocks uncapped mode). Win64 programs honor `ALIEN_MAX_HEAP` too. Exceeding the cap raises a recoverable `Out of memory` error.
 
 ### WebAssembly Diagnostics, `xa-try`, and GC Telemetry Exports
 
