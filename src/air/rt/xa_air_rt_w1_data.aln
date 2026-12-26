@@ -1880,136 +1880,21 @@
 ;;; top; the other entries are (1e300, -1) sentinels) and ccap candidate pairs at b+4+2k forming a min-heap: the
 ;;; frontier of a best-first (graph ANN) search, or with ccap = 0 a bounded k-smallest selection.
 
-;; Maps f64 symbol `v` to its signed-orderable raw bit representation (NaN last).
-(def- xa-air-rt-w1d-f64-ord (v)
-  (xa-air-rt-tmpl-s1 '(select (f-ord $x0 $x0) (f64->bits $x0) 9223372036854775807) '$x0 v))
+;; Direct static lazy shells for beam-core and beam-merge (zero lazy-list allocation at shell construction).
+(def- xa-air-rt-w1d-beam-head-lazy ()
+  '(
+    (routine "rt_w1d_beam_chk" ((s val) (beam_v val)) -> (i64) (let ((ws i64 (val->i64 s)) (wb i64 (val->i64 beam_v))) (if (or (!= (and ws 7) 5) (!= (and (load i64 (i64->ptr ws) -5) 248) 56)) (progn (call-void "rt_err_not_f64v" ws) (ret 0))) (if (!= (and wb 7) 0) (progn (call-void "rt_err_not_num") (ret 0))) (let ((n i64 (load i64 (i64->ptr ws) 3)) (b i64 (sar wb 3))) (if (or (< b 0) (> b n) (> (+ b 4) n)) (progn (call-void "rt_prim_oob") (ret 0))) (let* ((sp ptr (i64->ptr (+ ws 11))) (kf f64 (loadx f64 sp b 8 0)) (cf f64 (loadx f64 sp b 8 8)) (af f64 (loadx f64 sp b 8 16)) (k i64 (f64->i64 kf)) (c i64 (f64->i64 cf)) (a i64 (f64->i64 af))) (if (or (!= (f64->bits (i64->f64 k)) (f64->bits kf)) (!= (f64->bits (i64->f64 c)) (f64->bits cf)) (!= (f64->bits (i64->f64 a)) (f64->bits af)) (< k 0) (< c 0) (< a 0) (> c a) (> k n) (> a n) (> (+ (+ b 4) (shl (+ k a) 1)) n)) (progn (call-void "rt_prim_oob") (ret 0))) (ret 1)))))
+    (routine "rt_w1d_pairs_reverse" ((h i64) (n i64)) -> nil (attrs noguard) (let ((hp ptr (i64->ptr h)) (i i64 0) (j i64 (- n 1))) (while (< i j) (let ((ka f64 (loadx f64 hp i 16 0)) (pa f64 (loadx f64 hp i 16 8))) (storex f64 hp i 16 0 (loadx f64 hp j 16 0)) (storex f64 hp i 16 8 (loadx f64 hp j 16 8)) (storex f64 hp j 16 0 ka) (storex f64 hp j 16 8 pa)) (set! i (+ i 1)) (set! j (- j 1))) (ret)))
+    (routine "rt_w1d_heap_down_max" ((h i64) (n i64) (i i64) (key f64) (pay f64) (e i64)) -> () (attrs noguard) (xa-lazy-rt w2p "(routine \"rt_w1d_heap_down_max\" ((h i64) (n i64) (i i64) (key f64) (pay f64) (e i64)) -> nil (attrs noguard) (let* ((pe i64 (+ h (shl n 4))) (dh i64 (- 16 h)) (pj i64 (+ h (shl i 4))) (pl i64 (+ (+ pj pj) dh)) (x f64 key) (y f64 pay) (left i64 e)) (while (>= left 0) (impl (aarch64-os (while (u< pl pe) (let ((pc i64 pl) (tie i64 0)) (if (< (+ pl 16) pe) (let ((ck f64 (load f64 (i64->ptr pl) 0)) (rk f64 (load f64 (i64->ptr pl) 16))) (set! tie (select (f< ck rk) 0 (select (f< rk ck) 0 1))) (set! pc (select (f< ck rk) (+ pl 16) pl)))) (let ((ck f64 (load f64 (i64->ptr pc) 0))) (if (and (== tie 0) (f< x ck)) (progn (store f64 (i64->ptr pj) 0 ck) (store f64 (i64->ptr pj) 8 (load f64 (i64->ptr pc) 8)) (set! pj pc) (set! pl (+ (+ pc pc) dh))) (set! pl (select (and (== tie 0) (f< ck x)) pe (- 0 pl)))))))) (aarch64 (while (u< pl pe) (let ((pc i64 pl) (ck f64 (load f64 (i64->ptr pl) 0)) (tie i64 0)) (if (< (+ pl 16) pe) (let ((rk f64 (load f64 (i64->ptr pl) 16))) (if (f< ck rk) (progn (set! pc (+ pl 16)) (set! ck rk)) (if (not (f< rk ck)) (set! tie 1))))) (if (and (== tie 0) (f< x ck)) (progn (store f64 (i64->ptr pj) 0 ck) (store f64 (i64->ptr pj) 8 (load f64 (i64->ptr pc) 8)) (set! pj pc) (set! pl (+ (+ pc pc) dh))) (set! pl (select (and (== tie 0) (f< ck x)) pe (- 0 pl))))))) (portable (while (u< pl pe) (let ((pc i64 pl) (tie i64 0)) (if (< (+ pl 16) pe) (let ((ck f64 (load f64 (i64->ptr pl) 0)) (rk f64 (load f64 (i64->ptr pl) 16))) (set! tie (select (f< ck rk) 0 (select (f< rk ck) 0 1))) (set! pc (select (f< ck rk) (+ pl 16) pl)))) (let ((ck f64 (load f64 (i64->ptr pc) 0))) (if (and (== tie 0) (f< x ck)) (progn (store f64 (i64->ptr pj) 0 ck) (store f64 (i64->ptr pj) 8 (load f64 (i64->ptr pc) 8)) (set! pj pc) (set! pl (+ (+ pc pc) dh))) (set! pl (select (and (== tie 0) (f< ck x)) pe (- 0 pl))))))))) (if (< pl 0) (set! pl (- 0 pl))) (while (< pl pe) (let ((pc i64 pl) (d i64 1)) (if (< (+ pl 16) pe) (let ((ck f64 (load f64 (i64->ptr pl) 0)) (rk f64 (load f64 (i64->ptr pl) 16))) (if (== (or (select (f< ck rk) 1 0) (select (f< rk ck) 1 0)) 0) (let ((ta i64 (select (f-ord ck ck) (f64->bits ck) 9223372036854775807)) (tb i64 (select (f-ord rk rk) (f64->bits rk) 9223372036854775807)) (cp f64 (load f64 (i64->ptr pl) 8)) (rp f64 (load f64 (i64->ptr pl) 24))) (set! ta (xor ta (shr (sar ta 63) 1))) (set! tb (xor tb (shr (sar tb 63) 1))) (set! d (select (== ta tb) 0 1)) (if (< ta tb) (set! d -1)) (if (== d 0) (progn (set! ta (select (f-ord cp cp) (f64->bits cp) 9223372036854775807)) (set! tb (select (f-ord rp rp) (f64->bits rp) 9223372036854775807)) (set! ta (xor ta (shr (sar ta 63) 1))) (set! tb (xor tb (shr (sar tb 63) 1))) (set! d (select (== ta tb) 0 1)) (if (< ta tb) (set! d -1)))) (if (== d 0) (progn (set! ta (f64->bits ck)) (set! tb (f64->bits rk)) (set! d (select (== ta tb) 0 1)) (if (< ta tb) (set! d -1)))) (if (and (== d 0) (< (f64->bits cp) (f64->bits rp))) (set! d -1)) (set! pc (select (< d 0) (+ pl 16) pl))) (set! pc (select (f< ck rk) (+ pl 16) pl))))) (let ((ck f64 (load f64 (i64->ptr pc) 0))) (set! d 1) (if (f< x ck) (set! d -1) (if (not (f< ck x)) (let ((ta i64 (select (f-ord x x) (f64->bits x) 9223372036854775807)) (tb i64 (select (f-ord ck ck) (f64->bits ck) 9223372036854775807)) (cp f64 (load f64 (i64->ptr pc) 8))) (set! ta (xor ta (shr (sar ta 63) 1))) (set! tb (xor tb (shr (sar tb 63) 1))) (set! d (select (== ta tb) 0 1)) (if (< ta tb) (set! d -1)) (if (== d 0) (progn (set! ta (select (f-ord y y) (f64->bits y) 9223372036854775807)) (set! tb (select (f-ord cp cp) (f64->bits cp) 9223372036854775807)) (set! ta (xor ta (shr (sar ta 63) 1))) (set! tb (xor tb (shr (sar tb 63) 1))) (set! d (select (== ta tb) 0 1)) (if (< ta tb) (set! d -1)))) (if (== d 0) (progn (set! ta (f64->bits x)) (set! tb (f64->bits ck)) (set! d (select (== ta tb) 0 1)) (if (< ta tb) (set! d -1)))) (if (and (== d 0) (< (f64->bits y) (f64->bits cp))) (set! d -1))))) (if (< d 0) (progn (store f64 (i64->ptr pj) 0 ck) (store f64 (i64->ptr pj) 8 (load f64 (i64->ptr pc) 8)) (set! pj pc) (set! pl (+ (+ pc pc) dh))) (set! pl pe))))) (store f64 (i64->ptr pj) 0 x) (store f64 (i64->ptr pj) 8 y) (set! left (- left 1)) (if (>= left 0) (progn (set! pe (- pe 16)) (set! pj (- 16 dh)) (set! x (load f64 (i64->ptr pe) 0)) (set! y (load f64 (i64->ptr pe) 8)) (store f64 (i64->ptr pe) 0 (load f64 (i64->ptr pj) 0)) (store f64 (i64->ptr pe) 8 (load f64 (i64->ptr pj) 8)) (set! pl (+ pj 16))))) (ret)))"))
+    (routine "rt_w1d_beam_merge_run" ((ws i64) (ko i64) (wi i64) (io i64) (cnt i64) (b i64) (wk i64)) -> nil (attrs noguard) (call-void "rt_w1d_beam_merge_core" ws (+ (+ ws 11) (shl ko 3)) (if (== (load i64 (i64->ptr wi) 3) 0) 0 (+ (+ wi 11) (shl io 2))) io cnt b wk) (ret))
+    (routine "rt_w1d_beam_merge_core" ((ws i64) (kp i64) (ip i64) (io i64) (cnt i64) (b i64) (wk i64)) -> () (attrs noguard) (xa-lazy-rt w2p "(routine \"rt_w1d_beam_merge_core\" ((ws i64) (kp i64) (ip i64) (io i64) (cnt i64) (b i64) (wk i64)) -> nil (attrs noguard) (let* ((sp ptr (i64->ptr (+ ws 11))) (k i64 (f64->i64 (loadx f64 sp b 8 0))) (cn i64 (f64->i64 (loadx f64 sp b 8 8))) (ccap i64 (f64->i64 (loadx f64 sp b 8 16))) (rn i64 (f64->i64 (loadx f64 sp b 8 24))) (rb i64 (+ (+ ws 11) (shl (+ b 4) 3))) (rp ptr (i64->ptr rb)) (cp ptr (i64->ptr (+ rb (shl k 4)))) (nk i64 (load i64 (i64->ptr wk) 3)) (i i64 0)) (if (or (< rn 0) (> rn k)) (set! rn k)) (if (<= k 0) (set! i cnt)) (while (< i cnt) (let ((kr f64 (loadx f64 (i64->ptr kp) i 8 0))) (if (or (< rn k) (f< kr (load f64 rp 0))) (let* ((key f64 (if (f== kr kr) kr (bits->f64 9218868437227405312))) (p i64 (if (== ip 0) (+ io i) (sext i64 (loadx i32 (i64->ptr ip) i 4 0)))) (pf f64 (i64->f64 p))) (if (< cn ccap) (let ((j i64 cn) (go i64 1)) (impl (aarch64-os (while (and (!= go 0) (> j 0)) (let ((pj i64 (shr (- j 1) 1))) (if (f> (loadx f64 cp pj 16 0) key) (progn (storex f64 cp j 16 0 (loadx f64 cp pj 16 0)) (storex f64 cp j 16 8 (loadx f64 cp pj 16 8)) (set! j pj)) (set! go 0))))) (aarch64 (while (and (!= go 0) (> j 0)) (let* ((pj i64 (shr (- j 1) 1)) (pk f64 (loadx f64 cp pj 16 0))) (if (f> pk key) (progn (storex f64 cp j 16 0 pk) (storex f64 cp j 16 8 (loadx f64 cp pj 16 8)) (set! j pj)) (set! go 0))))) (portable (while (and (!= go 0) (> j 0)) (let ((pj i64 (shr (- j 1) 1))) (if (f> (loadx f64 cp pj 16 0) key) (progn (storex f64 cp j 16 0 (loadx f64 cp pj 16 0)) (storex f64 cp j 16 8 (loadx f64 cp pj 16 8)) (set! j pj)) (set! go 0)))))) (storex f64 cp j 16 0 key) (storex f64 cp j 16 8 pf) (set! cn (+ cn 1)))) (if (or (== nk 0) (== (zext i64 (loadx i8 (i64->ptr (+ wk 11)) p 1 0)) 0)) (if (< rn k) (let ((j i64 rn) (go i64 1)) (impl (aarch64-os (while (and (!= go 0) (> j 0)) (let ((pj i64 (shr (- j 1) 1))) (if (f< (loadx f64 rp pj 16 0) key) (progn (storex f64 rp j 16 0 (loadx f64 rp pj 16 0)) (storex f64 rp j 16 8 (loadx f64 rp pj 16 8)) (set! j pj)) (set! go 0))))) (aarch64 (while (and (!= go 0) (> j 0)) (let* ((pj i64 (shr (- j 1) 1)) (pk f64 (loadx f64 rp pj 16 0))) (if (f< pk key) (progn (storex f64 rp j 16 0 pk) (storex f64 rp j 16 8 (loadx f64 rp pj 16 8)) (set! j pj)) (set! go 0))))) (portable (while (and (!= go 0) (> j 0)) (let ((pj i64 (shr (- j 1) 1))) (if (f< (loadx f64 rp pj 16 0) key) (progn (storex f64 rp j 16 0 (loadx f64 rp pj 16 0)) (storex f64 rp j 16 8 (loadx f64 rp pj 16 8)) (set! j pj)) (set! go 0)))))) (storex f64 rp j 16 0 key) (storex f64 rp j 16 8 pf) (set! rn (+ rn 1))) (let ((j i64 0) (go i64 1)) (impl (aarch64-os (while (!= go 0) (let ((l i64 (+ (shl j 1) 1))) (if (>= l k) (set! go 0) (let* ((c i64 (if (< (+ l 1) k) (select (f> (loadx f64 rp (+ l 1) 16 0) (loadx f64 rp l 16 0)) (+ l 1) l) l)) (ck f64 (loadx f64 rp c 16 0))) (if (f> ck key) (progn (storex f64 rp j 16 0 ck) (storex f64 rp j 16 8 (loadx f64 rp c 16 8)) (set! j c)) (set! go 0))))))) (aarch64 (while (!= go 0) (let ((l i64 (+ (shl j 1) 1))) (if (>= l k) (set! go 0) (let ((c i64 l) (ck f64 (loadx f64 rp l 16 0))) (if (< (+ l 1) k) (let ((rk f64 (loadx f64 rp (+ l 1) 16 0))) (if (f> rk ck) (progn (set! c (+ l 1)) (set! ck rk))))) (if (f> ck key) (progn (storex f64 rp j 16 0 ck) (storex f64 rp j 16 8 (loadx f64 rp c 16 8)) (set! j c)) (set! go 0))))))) (portable (while (!= go 0) (let ((l i64 (+ (shl j 1) 1))) (if (>= l k) (set! go 0) (let* ((c i64 (if (< (+ l 1) k) (select (f> (loadx f64 rp (+ l 1) 16 0) (loadx f64 rp l 16 0)) (+ l 1) l) l)) (ck f64 (loadx f64 rp c 16 0))) (if (f> ck key) (progn (storex f64 rp j 16 0 ck) (storex f64 rp j 16 8 (loadx f64 rp c 16 8)) (set! j c)) (set! go 0)))))))) (storex f64 rp j 16 0 key) (storex f64 rp j 16 8 pf))))))) (set! i (+ i 1))) (storex f64 sp b 8 8 (i64->f64 cn)) (storex f64 sp b 8 24 (i64->f64 rn)) (ret)))"))
+    (routine "rt_w1d_heap_down_min" ((h i64) (n i64) (i i64) (key f64) (pay f64)) -> () (attrs noguard) (xa-lazy-rt w2p "(routine \"rt_w1d_heap_down_min\" ((h i64) (n i64) (i i64) (key f64) (pay f64)) -> nil (attrs noguard) (let ((hp ptr (i64->ptr h)) (j i64 i) (go i64 1)) (impl (aarch64-os (while (!= go 0) (let ((l i64 (+ (shl j 1) 1))) (if (>= l n) (set! go 0) (let* ((c i64 (if (< (+ l 1) n) (select (f< (loadx f64 hp (+ l 1) 16 0) (loadx f64 hp l 16 0)) (+ l 1) l) l)) (ck f64 (loadx f64 hp c 16 0))) (if (f< ck key) (progn (storex f64 hp j 16 0 ck) (storex f64 hp j 16 8 (loadx f64 hp c 16 8)) (set! j c)) (set! go 0))))))) (aarch64 (while (!= go 0) (let ((l i64 (+ (shl j 1) 1))) (if (>= l n) (set! go 0) (let ((c i64 l) (ck f64 (loadx f64 hp l 16 0))) (if (< (+ l 1) n) (let ((rk f64 (loadx f64 hp (+ l 1) 16 0))) (if (f< rk ck) (progn (set! c (+ l 1)) (set! ck rk))))) (if (f< ck key) (progn (storex f64 hp j 16 0 ck) (storex f64 hp j 16 8 (loadx f64 hp c 16 8)) (set! j c)) (set! go 0))))))) (portable (while (!= go 0) (let ((l i64 (+ (shl j 1) 1))) (if (>= l n) (set! go 0) (let* ((c i64 (if (< (+ l 1) n) (select (f< (loadx f64 hp (+ l 1) 16 0) (loadx f64 hp l 16 0)) (+ l 1) l) l)) (ck f64 (loadx f64 hp c 16 0))) (if (f< ck key) (progn (storex f64 hp j 16 0 ck) (storex f64 hp j 16 8 (loadx f64 hp c 16 8)) (set! j c)) (set! go 0)))))))) (storex f64 hp j 16 0 key) (storex f64 hp j 16 8 pay) (ret)))"))))
 
-;; Builds the exact IEEE total-order tie-breaker on `(k1, p1)` vs `(k2, p2)` for `rt_w1d_heap_down_max`.
-(def- xa-air-rt-w1d-f64-pair-tie (k1 p1 k2 p2 extra-binds tail-forms)
-  (let ((cmp '((set! ta (xor ta (shr (sar ta 63) 1))) (set! tb (xor tb (shr (sar tb 63) 1)))
-               (set! d (select (== ta tb) 0 1)) (if (< ta tb) (set! d -1)))))
-    (xa-air-rt-tmpl-subst
-      '(let ((ta i64 $x0) (tb i64 $x1) ($@ $x2)) ($@ $x3) (if (== d 0) (progn . $x4))
-         (if (== d 0)
-           (progn (set! ta (f64->bits $x5)) (set! tb (f64->bits $x6)) (set! d (select (== ta tb) 0 1))
-             (if (< ta tb) (set! d -1))))
-         (if (and (== d 0) (< (f64->bits $x7) (f64->bits $x8))) (set! d -1)) ($@ $x9))
-      '($x0 $x1 $x2 $x3 $x4 $x5 $x6 $x7 $x8 $x9)
-      (list (xa-air-rt-w1d-f64-ord k1) (xa-air-rt-w1d-f64-ord k2) extra-binds cmp (xa-air-rt-tmpl-s2
-                               '((set! ta $x0) . $x1)
-                               '($x0 $x1)
-                               (xa-air-rt-w1d-f64-ord p1) (xa-air-rt-tmpl-s2
-                                 '((set! tb $x0) . $x1)
-                                 '($x0 $x1)
-                                 (xa-air-rt-w1d-f64-ord p2) cmp)) k1 k2 p1 p2 tail-forms))))
-
-;; Beam-block checks and the pair kernels (reversal and the result max-heap sift) shared by the beam builtins.
-(def- xa-air-rt-w1d-beam-core ()
-  (xa-air-rt-tmpl-s2
-    '((routine "rt_w1d_beam_chk" ((s val) (beam_v val)) -> (i64) (let ((ws i64 (val->i64 s)) (wb i64 (val->i64 beam_v))) (if (or (!= (and ws 7) 5) (!= (and (load i64 (i64->ptr ws) -5) 248) 56)) (progn (call-void "rt_err_not_f64v" ws) (ret 0))) (if (!= (and wb 7) 0) (progn (call-void "rt_err_not_num") (ret 0))) (let ((n i64 (load i64 (i64->ptr ws) 3)) (b i64 (sar wb 3))) (if (or (< b 0) (> b n) (> (+ b 4) n)) (progn (call-void "rt_prim_oob") (ret 0))) (let* ((sp ptr (i64->ptr (+ ws 11))) (kf f64 (loadx f64 sp b 8 0)) (cf f64 (loadx f64 sp b 8 8)) (af f64 (loadx f64 sp b 8 16)) (k i64 (f64->i64 kf)) (c i64 (f64->i64 cf)) (a i64 (f64->i64 af))) (if (or (!= (f64->bits (i64->f64 k)) (f64->bits kf)) (!= (f64->bits (i64->f64 c)) (f64->bits cf)) (!= (f64->bits (i64->f64 a)) (f64->bits af)) (< k 0) (< c 0) (< a 0) (> c a) (> k n) (> a n) (> (+ (+ b 4) (shl (+ k a) 1)) n)) (progn (call-void "rt_prim_oob") (ret 0))) (ret 1)))))
-       (routine "rt_w1d_pairs_reverse" ((h i64) (n i64)) -> () (attrs noguard)
-         (let ((hp ptr (i64->ptr h)) (i i64 0) (j i64 (- n 1)))
-           (while (< i j)
-             (let ((ka f64 (loadx f64 hp i 16 0)) (pa f64 (loadx f64 hp i 16 8)))
-               (storex f64 hp i 16 0 (loadx f64 hp j 16 0)) (storex f64 hp i 16 8 (loadx f64 hp j 16 8))
-               (storex f64 hp j 16 0 ka) (storex f64 hp j 16 8 pa))
-             (set! i (+ i 1)) (set! j (- j 1)))
-           (ret)))
-       (routine "rt_w1d_heap_down_max" ((h i64) (n i64) (i i64) (key f64) (pay f64) (e i64)) -> () (attrs noguard)
-         (let*
-           ((pe i64 (+ h (shl n 4))) (dh i64 (- 16 h)) (pj i64 (+ h (shl i 4))) (pl i64 (+ (+ pj pj) dh)) (x f64 key)
-             (y f64 pay) (left i64 e))
-           (while (>= left 0)
-             (while (u< pl pe)
-               (let ((pc i64 pl) (tie i64 0))
-                 (if (< (+ pl 16) pe)
-                   (let ((ck f64 (load f64 (i64->ptr pl) 0)) (rk f64 (load f64 (i64->ptr pl) 16)))
-                     (set! tie (select (f< ck rk) 0 (select (f< rk ck) 0 1)))
-                     (set! pc (select (f< ck rk) (+ pl 16) pl))))
-                 (let ((ck f64 (load f64 (i64->ptr pc) 0)))
-                   (if (and (== tie 0) (f< x ck))
-                     (progn (store f64 (i64->ptr pj) 0 ck) (store f64 (i64->ptr pj) 8 (load f64 (i64->ptr pc) 8)) (set! pj pc)
-                       (set! pl (+ (+ pc pc) dh)))
-                     (set! pl (select (and (== tie 0) (f< ck x)) pe (- 0 pl)))))))
-             (if (< pl 0) (set! pl (- 0 pl)))
-             (while (< pl pe)
-               (let ((pc i64 pl) (d i64 1))
-                 (if (< (+ pl 16) pe)
-                   (let ((ck f64 (load f64 (i64->ptr pl) 0)) (rk f64 (load f64 (i64->ptr pl) 16)))
-                     (if (== (or (select (f< ck rk) 1 0) (select (f< rk ck) 1 0)) 0) $x0 (set! pc (select (f< ck rk) (+ pl 16) pl)))))
-                 (let ((ck f64 (load f64 (i64->ptr pc) 0))) (set! d 1) (if (f< x ck) (set! d -1) (if (not (f< ck x)) $x1))
-                   (if (< d 0)
-                     (progn (store f64 (i64->ptr pj) 0 ck) (store f64 (i64->ptr pj) 8 (load f64 (i64->ptr pc) 8)) (set! pj pc)
-                       (set! pl (+ (+ pc pc) dh)))
-                     (set! pl pe)))))
-             (store f64 (i64->ptr pj) 0 x) (store f64 (i64->ptr pj) 8 y) (set! left (- left 1))
-             (if (>= left 0)
-               (progn (set! pe (- pe 16)) (set! pj (- 16 dh)) (set! x (load f64 (i64->ptr pe) 0))
-                 (set! y (load f64 (i64->ptr pe) 8)) (store f64 (i64->ptr pe) 0 (load f64 (i64->ptr pj) 0))
-                 (store f64 (i64->ptr pe) 8 (load f64 (i64->ptr pj) 8)) (set! pl (+ pj 16)))))
-           (ret))))
-    '($x0 $x1)
-    (xa-air-rt-w1d-f64-pair-tie 'ck 'cp 'rk 'rp
-                      '((cp f64 (load f64 (i64->ptr pl) 8)) (rp f64 (load f64 (i64->ptr pl) 24)))
-                      '((set! pc (select (< d 0) (+ pl 16) pl)))) (xa-air-rt-w1d-f64-pair-tie 'x 'y 'ck 'cp '((cp f64 (load f64 (i64->ptr pc) 8))) nil)))
-
-;; Builds a pair-heap sift-up insertion block for candidate min-heap (`cp`, `f>`, `cn`) or result max-heap (`rp`, `f<`, `rn`).
-(def- xa-air-rt-w1d-heap-sift-up (ptr-sym cmp-op cnt-sym)
-  (xa-air-rt-tmpl-s3
-    '(let ((j i64 $x0) (go i64 1))
-       (while (and (!= go 0) (> j 0))
-         (let ((pj i64 (shr (- j 1) 1)))
-           (if ($x1 (loadx f64 $x2 pj 16 0) key)
-             (progn (storex f64 $x2 j 16 0 (loadx f64 $x2 pj 16 0)) (storex f64 $x2 j 16 8 (loadx f64 $x2 pj 16 8))
-               (set! j pj))
-             (set! go 0))))
-       (storex f64 $x2 j 16 0 key) (storex f64 $x2 j 16 8 pf) (set! $x0 (+ $x0 1)))
-    '($x0 $x1 $x2)
-    cnt-sym cmp-op ptr-sym))
-
-;; Builds a pair-heap sift-down loop for result max-heap (`rp`, `f>`, `k`) or candidate min-heap (`hp`, `f<`, `n`).
-(def- xa-air-rt-w1d-heap-sift-down-loop (ptr-sym cmp-op lim-sym)
-  (xa-air-rt-tmpl-s3
-    '(while (!= go 0)
-       (let ((l i64 (+ (shl j 1) 1)))
-         (if (>= l $x0) (set! go 0)
-           (let*
-             ((c i64 (if (< (+ l 1) $x0) (select ($x1 (loadx f64 $x2 (+ l 1) 16 0) (loadx f64 $x2 l 16 0)) (+ l 1) l) l)) (ck f64 (loadx f64 $x2 c 16 0)))
-             (if ($x1 ck key) (progn (storex f64 $x2 j 16 0 ck) (storex f64 $x2 j 16 8 (loadx f64 $x2 c 16 8)) (set! j c))
-               (set! go 0))))))
-    '($x0 $x1 $x2)
-    lim-sym cmp-op ptr-sym))
-
-;; Beam merge kernels: keys and payloads into a beam block's result heap and candidate heap (min-heap sift).
-(def- xa-air-rt-w1d-beam-merge ()
-  (xa-air-rt-tmpl-s4
-    '((routine "rt_w1d_beam_merge_run" ((ws i64) (ko i64) (wi i64) (io i64) (cnt i64) (b i64) (wk i64)) -> () (attrs noguard) (call-void "rt_w1d_beam_merge_core" ws (+ (+ ws 11) (shl ko 3)) (if (== (load i64 (i64->ptr wi) 3) 0) 0 (+ (+ wi 11) (shl io 2))) io cnt b wk) (ret))
-       (routine "rt_w1d_beam_merge_core" ((ws i64) (kp i64) (ip i64) (io i64) (cnt i64) (b i64) (wk i64)) -> ()
-         (attrs noguard)
-         (let*
-           ((sp ptr (i64->ptr (+ ws 11))) (k i64 (f64->i64 (loadx f64 sp b 8 0)))
-             (cn i64 (f64->i64 (loadx f64 sp b 8 8))) (ccap i64 (f64->i64 (loadx f64 sp b 8 16)))
-             (rn i64 (f64->i64 (loadx f64 sp b 8 24))) (rb i64 (+ (+ ws 11) (shl (+ b 4) 3)))
-             (rp ptr (i64->ptr rb)) (cp ptr (i64->ptr (+ rb (shl k 4)))) (nk i64 (load i64 (i64->ptr wk) 3))
-             (i i64 0))
-           (if (or (< rn 0) (> rn k)) (set! rn k)) (if (<= k 0) (set! i cnt))
-           (while (< i cnt)
-             (let ((kr f64 (loadx f64 (i64->ptr kp) i 8 0)))
-               (if (or (< rn k) (f< kr (load f64 rp 0)))
-                 (let*
-                   ((key f64 (if (f== kr kr) kr (bits->f64 9218868437227405312)))
-                     (p i64 (if (== ip 0) (+ io i) (sext i64 (loadx i32 (i64->ptr ip) i 4 0))))
-                     (pf f64 (i64->f64 p)))
-                   (if (< cn ccap) $x0)
-                   (if (or (== nk 0) (== (zext i64 (loadx i8 (i64->ptr (+ wk 11)) p 1 0)) 0))
-                     (if (< rn k) $x1 (let ((j i64 0) (go i64 1)) $x2 (storex f64 rp j 16 0 key) (storex f64 rp j 16 8 pf)))))))
-             (set! i (+ i 1)))
-           (storex f64 sp b 8 8 (i64->f64 cn)) (storex f64 sp b 8 24 (i64->f64 rn)) (ret)))
-       (routine "rt_w1d_heap_down_min" ((h i64) (n i64) (i i64) (key f64) (pay f64)) -> () (attrs noguard)
-         (let ((hp ptr (i64->ptr h)) (j i64 i) (go i64 1)) $x3 (storex f64 hp j 16 0 key) (storex f64 hp j 16 8 pay)
-           (ret))))
-    '($x0 $x1 $x2 $x3)
-    (xa-air-rt-w1d-heap-sift-up 'cp 'f> 'cn) (xa-air-rt-w1d-heap-sift-up 'rp 'f< 'rn) (xa-air-rt-w1d-heap-sift-down-loop 'rp 'f> 'k) (xa-air-rt-w1d-heap-sift-down-loop 'hp 'f< 'n)))
+;; Eagerly expands any direct `(xa-lazy-rt w2p <str>)` beam shells while leaving plain routines untouched.
+(def- xa-air-rt-w1d-beam-head-expand (rs acc)
+  (if (null rs) (reverse acc)
+    (let* ((r (car rs)) (tail (cdr (cdr (cdr (cdr (cdr r)))))) (tag (if (and (pairp tail) (pairp (car tail)) (eq (car (car tail)) 'attrs)) (car (cdr tail)) (car tail))))
+      (xa-air-rt-w1d-beam-head-expand (cdr rs) (cons (if (and (pairp tag) (eq (car tag) 'xa-lazy-rt)) (xa-air-rt-parse-s-eval (nth 2 tag)) r) acc)))))
 
 ;; Beam-block argument checks and in-place runners.
 (def- xa-air-rt-w1d-beam-run ()
@@ -2060,13 +1945,16 @@
 
 ;; The f64 beam-block routine bundle with caller-supplied beam-run, beam-search, and code-scan groups (eager or lazy).
 (def- xa-air-rt-w1d-beam-with (br-rs bs-rs cs-rs lazy-p)
-  (let* ((rest0 (xa-air-rt-w1d-concat
+  (let* ((head1 (if lazy-p
+                  (xa-air-rt-w1d-beam-head-lazy)
+                  (xa-air-rt-w1d-beam-head-expand (xa-air-rt-w1d-beam-head-lazy) nil)))
+         (rest0 (xa-air-rt-w1d-concat
                   (list (xa-air-rt-w1d-beam-sort) (xa-air-rt-w1d-beam-pub) (xa-air-rt-w1d-beam-step))))
          (rest1 (if lazy-p
                   (xa-air-rt-w1n-lazy-list rest0 'w2p nil nil)
                   (xa-air-rt-w1n-expand-list rest0 nil (xa-air-rt-w1n-stmpl) nil))))
     (xa-air-rt-w1d-concat
-      (list (xa-air-rt-w1d-beam-core) (xa-air-rt-w1d-beam-merge) br-rs rest1 bs-rs cs-rs))))
+      (list head1 br-rs rest1 bs-rs cs-rs))))
 
 ;; Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 (def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs pvec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs poly-rs aead-rs tail-rs lazy-p)

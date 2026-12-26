@@ -287,7 +287,7 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(has m key)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`.
-- **[`del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L486):**
+- **[`del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L264):**
   - **Signature:** `(del m key)`
   - **Cap:** `pure`
   - **Supported Types & Behavior:** Functional HAMT key removal (in-place FBIP on `!map`).
@@ -302,15 +302,15 @@ These **12** 1-token defaults are statically specialized when operand types are 
 
 ### Pairs & Lists (`15`)
 
-- **[`cons`](../src/air/rt/xa_air_rt_core.aln#L691):**
+- **[`cons`](../src/air/rt/xa_air_rt_core.aln#L692):**
   - **Signature:** `(cons a d)`
   - **Cap:** `pure`
   - **Description:** Construct a pair `(a . d)`.
-- **[`car`](../src/air/rt/xa_air_rt_core.aln#L695):**
+- **[`car`](../src/air/rt/xa_air_rt_core.aln#L696):**
   - **Signature:** `(car p)`
   - **Cap:** `pure`
   - **Description:** First element of pair (`nil` -> `nil`).
-- **[`cdr`](../src/air/rt/xa_air_rt_core.aln#L698):**
+- **[`cdr`](../src/air/rt/xa_air_rt_core.aln#L699):**
   - **Signature:** `(cdr p)`
   - **Cap:** `pure`
   - **Description:** Rest of pair (`nil` -> `nil`).
@@ -330,27 +330,27 @@ These **12** 1-token defaults are statically specialized when operand types are 
   - **Signature:** `(cddr p)`
   - **Cap:** `pure`
   - **Description:** `(cdr (cdr p))`.
-- **[`list`](../src/air/rt/xa_air_rt_core.aln#L748):**
+- **[`list`](../src/air/rt/xa_air_rt_core.aln#L749):**
   - **Signature:** `(list x ...)`
   - **Cap:** `pure`
   - **Description:** Build a proper list from 0 or more elements (variadic; unbounded via `apply`).
-- **[`append`](../src/air/rt/xa_air_rt_core.aln#L758):**
+- **[`append`](../src/air/rt/xa_air_rt_core.aln#L759):**
   - **Signature:** `(append xs ...)`
   - **Cap:** `pure`
   - **Description:** Concatenate 0 or more lists (variadic; unbounded via `apply`).
-- **[`reverse`](../src/air/rt/xa_air_rt_core.aln#L740):**
+- **[`reverse`](../src/air/rt/xa_air_rt_core.aln#L741):**
   - **Signature:** `(reverse xs)`
   - **Cap:** `pure`
   - **Description:** Reverse a proper list (statically proven FBIP [`rt_fbip_reverse`](../src/xa_air_rt_w1_sys.aln#L157) in `-O2`).
-- **[`length`](../src/air/rt/xa_air_rt_core.aln#L701):**
+- **[`length`](../src/air/rt/xa_air_rt_core.aln#L702):**
   - **Signature:** `(length xs)`
   - **Cap:** `pure`
   - **Description:** Number of elements in a proper list.
-- **[`nth`](../src/air/rt/xa_air_rt_core.aln#L711):**
+- **[`nth`](../src/air/rt/xa_air_rt_core.aln#L712):**
   - **Signature:** `(nth i xs)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list `xs` (note argument order: index first).
-- **[`elt`](../src/air/rt/xa_air_rt_core.aln#L722):**
+- **[`elt`](../src/air/rt/xa_air_rt_core.aln#L723):**
   - **Signature:** `(elt xs i)`
   - **Cap:** `pure`
   - **Description:** 0-based `i`-th element of list/sequence `xs` (sequence first).
@@ -371,11 +371,11 @@ Integers use tagged 61-bit fixnums on the fast path and automatically promote to
   - **Signature:** `(+ x ...)`
   - **Cap:** `pure`
   - **Description:** Sum of 0+ integers (0 args -> `0`; unbounded via `apply`); also `f64` for 2+ `f64` args.
-- **[`-`](../src/air/rt/xa_air_rt_core.aln#L625):**
+- **[`-`](../src/air/rt/xa_air_rt_core.aln#L621):**
   - **Signature:** `(- x y ...)`
   - **Cap:** `pure`
   - **Description:** Unary negation `(- x)` (integers only) or left-associative difference (2+ integers or `f64`).
-- **[`*`](../src/air/rt/xa_air_rt_core.aln#L618):**
+- **[`*`](../src/air/rt/xa_air_rt_core.aln#L617):**
   - **Signature:** `(* x ...)`
   - **Cap:** `pure`
   - **Description:** Product of 0+ integers (0 args -> `1`; unbounded via `apply`); also `f64` for 2+ `f64` args.
@@ -503,7 +503,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(eq a b)`
   - **Cap:** `pure`
   - **Description:** Value equality for fixnums, symbols, `nil`, `t`; pointer identity (implementation-defined) on heap objects. See [Equality](language-guide.md#equality-eq-vs-equal).
-- **[`equal`](../src/air/rt/xa_air_rt_core.aln#L969):**
+- **[`equal`](../src/air/rt/xa_air_rt_core.aln#L970):**
   - **Signature:** `(equal a b)`
   - **Cap:** `pure`
   - **Description:** Deep structural equality across all types (IEEE-style on `f64` and `f64-vec`: `0.0 == -0.0`, `NaN != NaN`).
@@ -656,7 +656,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-get m key)`
   - **Cap:** `pure`
   - **Description:** HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error.
-- **[`map-put`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L251):**
+- **[`map-put`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L131):**
   - **Signature:** `(map-put m key val)`
   - **Cap:** `pure`
   - **Description:** Functional HAMT insert/update (in-place FBIP via `rt_fbip_map_put` on `(!map K V)` and `(!record ...)`). On a rigid `record`, `val` must satisfy the declared field type (unknown keys are rejected); on a literal record, functionally extends or replaces the field.
@@ -664,7 +664,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-has m key)`
   - **Cap:** `pure`
   - **Description:** HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). On a local record binder `r`, `(has r ':k)` narrows an optional key `:k` to required in the true branch.
-- **[`map-del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L486):**
+- **[`map-del`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L264):**
   - **Signature:** `(map-del m key)`
   - **Cap:** `pure`
   - **Description:** Functional HAMT key removal (explicit equivalent of `del`). Always lowers to persistent `rt_b_map_del` (no FBIP delete routine); on `(!record ...)` or `(!map K V)` it transfers ownership of the unique handle. On a rigid `record`, deleting a required or undeclared key is a static error while deleting an optional key preserves the record type.
@@ -672,19 +672,19 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
   - **Signature:** `(map-len m)`
   - **Cap:** `pure`
   - **Description:** Number of entries in HAMT map `m` (`i64` on records too; explicit equivalent of `len`).
-- **[`map-keys`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L595):**
+- **[`map-keys`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L343):**
   - **Signature:** `(map-keys m)`
   - **Cap:** `pure`
   - **Description:** Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1577); 4 fuel/key in sandbox). On a closed rigid `record`, typed as `(list (or ':k1 ...))` (usable in exhaustive `case`); on an open record, `(list any)`. See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order).
-- **[`map-fold`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L714):**
+- **[`map-fold`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L450):**
   - **Signature:** `(map-fold fn init m)`
   - **Cap:** `pure` (or `fn`'s effects)
   - **Description:** Unordered zero-allocation HAMT traversal calling `(fn acc k v)` from `init` (1 fuel/slot in sandbox; joins `init` and `fn` result types while preserving effect/newtype obligations). Traversal order is process-dependent (use [`map-keys`](language-guide.md#canonical-map-keys-order) for deterministic order); `alien-lean` and `alien-verify` fail closed on it.
-- **[`map-from-pairs`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L613):**
+- **[`map-from-pairs`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L361):**
   - **Signature:** `(map-from-pairs ps)`
   - **Cap:** `pure`
   - **Description:** Build a map from a list of `(k . v)` pairs (last duplicate key wins).
-- **[`map-merge`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L642):**
+- **[`map-merge`](../src/air/rt/xa_air_rt_w1_data_hamt_b.aln#L389):**
   - **Signature:** `(map-merge m1 m2)`
   - **Cap:** `pure`
   - **Description:** Merge two maps (right operand `m2` wins on key collisions). On two closed records, computes the merged field map (required `m2` keys override; optional `m2` keys join field types and remain required if required in `m1`).
@@ -2289,15 +2289,15 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
   - **Signature:** `(fxmulhi a b)`
   - **Cap:** `pure`
   - **Description:** High half of the exact product, `floor(a * b / 2^60)` (signed; a negative product rounds toward negative infinity), so `a * b = (fxmulhi a b) * 2^60 + (fxand (fx* a b) (2^60 - 1))`. Only `(fxmulhi -2^60 -2^60)` wraps, to `-2^60`. Lowered to one `imul` (x86-64) or `smulh` (AArch64) plus two ALU ops.
-- **[`i64-popcnt`](../src/air/rt/xa_air_rt_core.aln#L673):**
+- **[`i64-popcnt`](../src/air/rt/xa_air_rt_core.aln#L667):**
   - **Signature:** `(i64-popcnt x)`
   - **Cap:** `pure`
   - **Description:** 64-bit population count (`0..64`) of the two's-complement bit pattern of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to hardware `popcnt` (x86-64) or `cnt`/`addv` (AArch64).
-- **[`i64-ctz`](../src/air/rt/xa_air_rt_core.aln#L674):**
+- **[`i64-ctz`](../src/air/rt/xa_air_rt_core.aln#L668):**
   - **Signature:** `(i64-ctz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit trailing zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) on x86-64 to `tzcnt` inside BMI2 clones, a bare `bsf` when proven nonzero, or branch-free `bsf`+`cmov`, and to `rbit`+`clz` on AArch64.
-- **[`i64-clz`](../src/air/rt/xa_air_rt_core.aln#L675):**
+- **[`i64-clz`](../src/air/rt/xa_air_rt_core.aln#L669):**
   - **Signature:** `(i64-clz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit leading zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to branch-free `bsr`+`cmov`+`xor 63` (x86-64) and `clz` (AArch64).
