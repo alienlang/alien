@@ -364,11 +364,11 @@
         (q2-stripes-loop stripes 0 (pvec-len stripes) (pvec-empty) 0 0 key-c amt-c cap
                          (i64-vec-make cap 0) (s/dw-make-f64-vec cap 0.0)))))
 
-  ;; Build dictionary-code boolean LUT list for prefix matching on ChunkStrDict (0 PWF fallbacks!).
+  ;; @opt-hot Collect prefix matches by dictionary code for the ChunkStrDict lookup table.
   (def- dict-pfx-lut-rev ((dict (pvec str)) (pfx str) (i i64) (acc (list i64))) -> (list i64)
     (if (fx< i 0) acc (dict-pfx-lut-rev dict pfx (fx- i 1) (cons (if (s/dw-str-starts-with (pvec-ref dict i) pfx) 1 0) acc))))
 
-  ;; Build local-code -> canonical global-dict-id remap table for cross-stripe ChunkStrDict GROUP BY (0 PWF fallbacks!).
+  ;; @opt-hot Remap local codes to canonical IDs for cross-stripe ChunkStrDict GROUP BY.
   (def- dict-remap-loop ((dict (pvec str)) (i i64) (n i64) (rm-rev (list i64))
                          (gmap (map str i64)) (gdict (pvec str)) (pfx str)) -> (tuple i32-vec (map str i64) (pvec str))
     (if (fx>= i n) (ea-tup3 (i32-vec-from-list (reverse rm-rev)) gmap gdict pfx)
@@ -400,7 +400,7 @@
       ((fx< off full-b) (if (fx= (u8-vec-ref m off) 255) (mask-all-ones-lp m (fx+ off 1) full-b) nil))
       (t t)))
 
-  ;; Branchless Pass 1 for Q5 non-contiguous dictionary LUT (packs io=(i<<12)|out-i -> 0 LICM fallbacks!).
+  ;; @opt-hot Branchless Q5 dictionary LUT selection, with io=(i<<12)|out-i.
   (def- q5-sel-pass1 ((url-c i32-vec) (lut u8-vec) (io i64) (sel !i32-vec)) -> !i32-vec
     (let ((i (fxshr io 12)) (out-i (fxand io 4095)))
       (if (fx>= i (i32-vec-len url-c)) (i32-vec-set sel 2048 out-i)
@@ -591,6 +591,7 @@
 
   ;; Pure PTW-eligible single-call chunk-level Q9 Pass-1 leaf: branchlessly splits valid rows to sel[0..vf) and
   ;; null rows to sel[vb+1..2050) in 1 call/chunk (36x fewer calls, 0 rt_b_i64_vec_ref, 0 branch mispredicts!).
+  ;; @opt-hot
   (def- q9-sel-pass1-split ((sel !i32-vec) (uv i64-vec) (mbm i64-vec) (thresh i64)
                             (i i64) (nr i64) (wi i64) (wend i64) (mw i64) (vf i64) (vb i64)) -> !i32-vec
     (if (fx>= i wend)
@@ -606,7 +607,7 @@
         (q9-sel-pass1-split s2 uv mbm thresh (fx+ i 1) nr wi wend (fxshr mw 1)
                             (fx+ vf (fxand keep vbit)) (fx- vb (fxand keep (fxxor vbit 1)))))))
 
-  ;; Pure PTW-eligible branchless Q9 Pass-1 leaf when metric column has no NULL bitmap (1 store/row, 0 bare u64).
+  ;; @opt-hot Branchless first Q9 pass for a metric column without a NULL bitmap.
   (def- q9-sel-pass1-nn ((uv i64-vec) (thresh i64) (i i64) (nr i64) (vf i64) (sel !i32-vec)) -> !i32-vec
     (if (fx>= i nr)
       (i32-vec-set (i32-vec-set sel 2050 vf) 2051 2049)
@@ -614,25 +615,25 @@
              (keep (if (fixnump ku) ku 0)))
         (q9-sel-pass1-nn uv thresh (fx+ i 1) nr (fx+ vf keep) (i32-vec-set sel vf i)))))
 
-  ;; Pure PTW-eligible single-pass Q9 Pass-2 valid-row leaf for power-of-2 stride (0 imul, 0 branches, 0 rt_w1d_vec_writable!).
+  ;; @opt-hot Q9 valid-row pass with power-of-two stride and selection length in sel[2050].
   (def- q9-leaf-valid-sh ((rv i32-vec) (cv i32-vec) (mv f64-vec) (sh i64)
-                          (sel &i32-vec) (j i64) (m i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= j m)
+                          (sel &i32-vec) (j i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= j (i32-vec-ref sel 2050))
       acc
       (let* ((row (i32-vec-ref sel j))
              (p (fxshl (fx+ (fxshl (i32-vec-ref rv row) sh) (i32-vec-ref cv row)) 1))
              ((a1 !f64-vec) (f64-vec-set acc p (f64+ (f64-vec-ref acc p) 1.0)))
              ((a2 !f64-vec) (f64-vec-set a1 (fx+ p 1) (f64+ (f64-vec-ref a1 (fx+ p 1)) (f64-vec-ref mv row)))))
-        (q9-leaf-valid-sh rv cv mv sh sel (fx+ j 1) m a2))))
+        (q9-leaf-valid-sh rv cv mv sh sel (fx+ j 1) a2))))
 
-  ;; Pure PTW-eligible Q9 Pass-2 null-row leaf for power-of-2 stride (runs only on null qualifying rows sel[vb+1..2050)!).
-  (def- q9-leaf-null-sh ((rv i32-vec) (cv i32-vec) (sh i64) (sel &i32-vec) (j i64) (hi i64) (cn !i64-vec)) -> !i64-vec
-    (if (fx>= j hi)
+  ;; @opt-hot Q9 null-row pass for qualifying rows in sel[vb+1..2050) with power-of-two stride.
+  (def- q9-leaf-null-sh ((rv i32-vec) (cv i32-vec) (sh i64) (sel &i32-vec) (j i64) (cn !i64-vec)) -> !i64-vec
+    (if (fx>= j 2050)
       cn
       (let* ((row (i32-vec-ref sel j))
              (g (fx+ (fxshl (i32-vec-ref rv row) sh) (i32-vec-ref cv row)))
              (nv (u64-and (u64+ (i64-vec-ref cn g) 1) 1152921504606846975)))
-        (q9-leaf-null-sh rv cv sh sel (fx+ j 1) hi (i64-vec-set cn g (if (fixnump nv) nv 0))))))
+        (q9-leaf-null-sh rv cv sh sel (fx+ j 1) (i64-vec-set cn g (if (fixnump nv) nv 0))))))
 
   ;; Validate region/category keys on all qualifying rows of a general Q9 chunk.
   (def- q9-chunk-ok? ((uv i64-vec) (u-bm (? i64-vec)) (rv i32-vec) (r-bm (? i64-vec))
@@ -697,10 +698,9 @@
                             (let* (((sel1 !i32-vec) (if (null mbm)
                                                       (q9-sel-pass1-nn uv thresh 0 nr 0 sel)
                                                       (q9-sel-pass1-split sel uv mbm thresh 0 nr 0 0 0 0 2049)))
-                                   (vf (i32-vec-ref sel1 2050))
                                    (vb1 (fx+ (i32-vec-ref sel1 2051) 1))
-                                   ((acc1 !f64-vec) (q9-leaf-valid-sh rv cv mv sh sel1 0 vf acc))
-                                   ((cn1 !i64-vec) (if (fx>= vb1 2050) cn (q9-leaf-null-sh rv cv sh sel1 vb1 2050 cn))))
+                                   ((acc1 !f64-vec) (q9-leaf-valid-sh rv cv mv sh sel1 0 acc))
+                                   ((cn1 !i64-vec) (if (fx>= vb1 2050) cn (q9-leaf-null-sh rv cv sh sel1 vb1 cn))))
                               (q9-stripes-loop stripes si ns chs (fx+ ci 1) nc in-rng u-c r-c c-c m-c thresh stride sh max-r cap
                                                sel1 acc1 cn1)))
                            ((not (q9-chunk-ok? uv u-bm rv r-bm cv c-bm thresh stride max-r cap 0 nr))
@@ -1798,30 +1798,32 @@
 
   ;; Finalize one GenAggState into output DwVal (fails closed with DwErrOverflow if IntSum117 > domain!).
   (def- finalize-gen-agg ((op p/DwAggOp) (st GenAggState)) -> (res/Result s/DwVal s/DwErr)
-    (match op
-      (p/AggCountStar (res/Ok (match st ((GenCnt n) (s/DwValI64 n)) (_ (s/DwValI64 0)))))
-      (p/AggCount (res/Ok (match st ((GenCnt n) (s/DwValI64 n)) (_ (s/DwValI64 0)))))
-      (p/AggCountDistinct (res/Ok (match st ((GenDistinct m) (s/DwValI64 (len m))) (_ (s/DwValI64 0)))))
-      (p/AggSum
-       (match st
-         ((GenIntSum is) (let ((r (s/dw-isum-finalize is)))
-                           (cond ((null r) (res/Ok (s/DwValNull))) ((fixnump r) (res/Ok (s/DwValI64 r)))
-                                 (t (res/Err (s/DwErrOverflow "integer SUM exceeds 61-bit fixnum range"))))))
-         ((GenDecSum is sc) (let ((r (s/dw-isum-finalize is)))
-                              (cond ((null r) (res/Ok (s/DwValNull))) ((and (fixnump r) (s/dw-dec-valid-p r)) (res/Ok (s/DwValDec64 r sc)))
-                                    (t (res/Err (s/DwErrOverflow "Dec64 SUM exceeds symmetric domain"))))))
-         ((GenFltSum sn) (let ((r (s/dw-sn-finalize sn))) (res/Ok (if (null r) (s/DwValNull) (s/DwValF64 r)))))
-         (_ (res/Ok (s/DwValNull)))))
-      (p/AggAvg
-       (match st
-         ((GenIntSum is) (let ((r (s/dw-isum-finalize is)))
-                           (res/Ok (if (null r) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64 (s/intsum117-cnt is)))))))))
-         ((GenDecSum is sc) (let ((r (s/dw-isum-finalize is)))
-                              (res/Ok (if (null r) (s/DwValNull)
-                                        (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64* (f64 (s/intsum117-cnt is)) (f64 (s/dw-dec-scale-pow10 sc))))))))))
-         ((GenFltSum sn) (let ((r (s/dw-sn-avg sn))) (res/Ok (if (null r) (s/DwValNull) (s/DwValF64 r)))))
-         (_ (res/Ok (s/DwValNull)))))
-      (_ (res/Ok (match st ((GenMinMax b) (if (null b) (s/DwValNull) b)) (_ (s/DwValNull)))))))
+    (match st
+      ((GenCnt n) (res/Ok (s/DwValI64 n)))
+      ((GenDistinct m) (res/Ok (s/DwValI64 (len m))))
+      (_
+       (let ((avg (match op (p/AggAvg t) (_ nil))))
+         (match st
+           ((GenMinMax b) (res/Ok (if (null b) (s/DwValNull) b)))
+           ((GenFltSum sn)
+            (let ((r (if avg (s/dw-sn-avg sn) (s/dw-sn-finalize sn)))) (res/Ok (if (null r) (s/DwValNull) (s/DwValF64 r)))))
+           (_
+            (match st
+              ((GenIntSum is)
+               (let ((r (s/dw-isum-finalize is)))
+                 (cond
+                   ((null r) (res/Ok (s/DwValNull)))
+                   (avg (res/Ok (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64 (s/intsum117-cnt is)))))))
+                   ((fixnump r) (res/Ok (s/DwValI64 r)))
+                   (t (res/Err (s/DwErrOverflow "integer SUM exceeds 61-bit fixnum range"))))))
+              ((GenDecSum is sc)
+               (let ((r (s/dw-isum-finalize is)))
+                 (cond
+                   ((null r) (res/Ok (s/DwValNull)))
+                   (avg (res/Ok (s/DwValF64 (s/dw-f64-canon (f64/ (f64 r) (f64* (f64 (s/intsum117-cnt is)) (f64 (s/dw-dec-scale-pow10 sc))))))))
+                   ((and (fixnump r) (s/dw-dec-valid-p r)) (res/Ok (s/DwValDec64 r sc)))
+                   (t (res/Err (s/DwErrOverflow "Dec64 SUM exceeds symmetric domain"))))))
+              (_ (res/Ok (s/DwValNull))))))))))
 
   ;; Build canonical string key for group columns (NULL == NULL; F32 & F64 normalized identically to canonical F64!).
   (def- row-group-key ((row (pvec s/DwVal)) (gcs (pvec i64)) (i i64) (n i64) (acc (list str))) -> str
@@ -1861,12 +1863,12 @@
     (if (fx>= i n) acc (extract-group-vals row gcs (fx+ i 1) n (pvec-push acc (pvec-ref row (pvec-ref gcs i))))))
 
   ;; Finalize one group entry into a single output row (propagating DwErrOverflow cleanly).
-  (def- finalize-group-row ((gvals (pvec s/DwVal)) (aggs (pvec p/DwAggSpec)) (states (pvec GenAggState))
+  (def- finalize-group-row ((aggs (pvec p/DwAggSpec)) (states (pvec GenAggState))
                             (ai i64) (na i64) (acc (pvec s/DwVal))) -> (res/Result (pvec s/DwVal) s/DwErr)
     (if (fx>= ai na) (res/Ok acc)
       (match (finalize-gen-agg (p/dwaggspec-op (pvec-ref aggs ai)) (pvec-ref states ai))
         ((res/Err e) (res/Err e))
-        ((res/Ok v) (finalize-group-row gvals aggs states (fx+ ai 1) na (pvec-push acc v))))))
+        ((res/Ok v) (finalize-group-row aggs states (fx+ ai 1) na (pvec-push acc v))))))
 
   ;; Emit all finalized group rows in deterministic canonical map-keys order.
   (def- emit-groups-loop ((ks (list str)) (gmap (map str (pair (pvec s/DwVal) (pvec GenAggState))))
@@ -1874,7 +1876,7 @@
                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (if (null ks) (res/Ok (reverse acc))
       (let ((entry (map-get-or gmap (car ks) (cons (pvec-empty) (pvec-empty)))))
-        (match (finalize-group-row (car entry) aggs (cdr entry) 0 (pvec-len aggs) (car entry))
+        (match (finalize-group-row aggs (cdr entry) 0 (pvec-len aggs) (car entry))
           ((res/Err e) (res/Err e))
           ((res/Ok r) (emit-groups-loop (cdr ks) gmap aggs (cons r acc)))))))
 
@@ -1898,7 +1900,7 @@
     (cond
       ((and (null rows) (fx= (pvec-len gcs) 0))
        (let ((st0 (init-gen-aggs aggs 0 (pvec-len aggs) (pvec-empty))))
-         (match (finalize-group-row (pvec-empty) aggs st0 0 (pvec-len aggs) (pvec-empty))
+         (match (finalize-group-row aggs st0 0 (pvec-len aggs) (pvec-empty))
            ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (list r))))))
       ((and (not (null rows))
             (let ((nc (pvec-len (car rows))))

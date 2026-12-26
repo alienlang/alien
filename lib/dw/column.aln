@@ -100,7 +100,8 @@
            (nw (if ok (fxor w bit) (fxand w (fxxor 72057594037927935 bit)))))
       (i64-vec-set bm wi nw)))
 
-  ;; @opt-hot Count set bits in a 56-bit unsigned integer via SWAR bit-counting.
+  ;; Count set bits in a 56-bit unsigned integer via SWAR bit-counting.
+  ;; @opt-hot
   (def- popcnt56 ((x i64)) -> i64
     (let* ((a (fx- x (fxand (fxshr x 1) 24019198012642645)))
            (b (fx+ (fxand a 14411518807585587) (fxand (fxshr a 2) 14411518807585587)))
@@ -110,7 +111,8 @@
            (f (fx+ e (fxshr e 32))))
       (fxand f 63)))
 
-  ;; @opt-hot Sum set bits over words [wi..nw) of validity bitmap bm.
+  ;; Sum set bits over words [wi..nw) of validity bitmap bm.
+  ;; @opt-hot
   (def- valid-count-loop ((bm i64-vec) (wi i64) (nw i64) (acc i64)) -> i64
     (if (fx>= wi nw)
       acc
@@ -218,23 +220,48 @@
         (_ (s/DwValNull)))))
 
   ;; Populate offsets, prefix7, and byte chunks for ChunkStrView from a pvec of strings.
-  (def- build-str-view-loop ((ss (pvec str)) (i i64) (n i64) (off i64)
+  (def- build-str-view-loop ((ss (pvec str)) (valid (? i64-vec)) (i i64) (n i64) (off i64)
                              (offs !i64-vec) (pfx !i64-vec) (acc (list str))) -> DwColChunk
     (if (fx>= i n)
-      (ChunkStrView (i64-vec-set offs n off) (bytes-concat (reverse acc)) pfx nil)
+      (ChunkStrView (i64-vec-set offs n off) (bytes-concat (reverse acc)) pfx valid)
       (let* ((st (pvec-ref ss i))
              (sl (len st))
              ((offs1 !i64-vec) (i64-vec-set offs i off))
              ((pfx1 !i64-vec) (i64-vec-set pfx i (s/dw-str-prefix7 st))))
-        (build-str-view-loop ss (fx+ i 1) n (fx+ off sl) offs1 pfx1 (cons st acc)))))
+        (build-str-view-loop ss valid (fx+ i 1) n (fx+ off sl) offs1 pfx1 (cons st acc)))))
 
   ;; Construct a ChunkStrView from a pvec of strings and optional validity bitmap.
   (def dw-col-make-str-view ((ss (pvec str)) (valid (? i64-vec))) -> DwColChunk
-    (let* ((n (pvec-len ss))
-           (c (build-str-view-loop ss 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) nil)))
-      (match c
-        ((ChunkStrView offs bs pfx _) (ChunkStrView offs bs pfx valid))
-        (_ c))))
+    (let ((n (pvec-len ss)))
+      (build-str-view-loop ss valid 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) nil)))
+
+  ;; Keep the stores out of the row lookups: a pvec-ref between the loop entry
+  ;; and an inlined store invalidates the proven-writable ownership proof.
+  ;; The self-call only blocks inlining: a negative index stays negative and still traps.
+  ;; Write v into affine !i64-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-i64 ((out !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (fx< i -1) (put-i64 out -1 v) (i64-vec-set out i v)))
+
+  ;; Write a packed key or dictionary code.
+  ;; @opt-hot
+  (def- put-i32 ((out !i32-vec) (i i64) (v i64)) -> !i32-vec
+    (if (fx< i -1) (put-i32 out -1 v) (i32-vec-set out i v)))
+
+  ;; Write v into affine !f64-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-f64 ((out !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (if (fx< i -1) (put-f64 out -1 v) (f64-vec-set out i v)))
+
+  ;; Write v into affine !f32-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-f32 ((out !f32-vec) (i i64) (v f64)) -> !f32-vec
+    (if (fx< i -1) (put-f32 out -1 v) (f32-vec-set out i v)))
+
+  ;; Write v into affine !u8-vec out[i] without copying the output.
+  ;; @opt-hot
+  (def- put-u8 ((out !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (fx< i -1) (put-u8 out -1 v) (u8-vec-set out i v)))
 
   ;; Encode strings into a local bijective dictionary + i32 codes.
   (def- build-str-dict-loop ((ss (pvec str)) (valid (? i64-vec)) (i i64) (n i64)
@@ -298,7 +325,8 @@
     (idx i32-vec)
     (len i64))
 
-  ;; @opt-hot Fill identity selection vector [0..n).
+  ;; Fill identity selection vector [0..n).
+  ;; @opt-hot
   (def- sel-all-loop ((v !i32-vec) (i i64) (n i64)) -> i32-vec
     (if (fx>= i n)
       v
@@ -331,55 +359,46 @@
     (ZmIsNull)
     (ZmIsNotNull))
 
-  ;; Scan i64-vec [i..n) computing exact min, max, null count, and sort flags.
-  (def- zm-i64-loop ((d i64-vec) (val (? i64-vec)) (i i64) (n i64)
-                     (mn i64) (mx i64) (nn i64) (nc i64)
-                     (prev i64) (asc bool) (desc bool)) -> DwZoneMap
+  ;; A nullable zone may carry order flags only when it contains no NULL rows (1=ASC, 2=DESC, 4=ALL-NOT-NULL).
+  (defmacro zm-flg (nc asc desc)
+    `(if (fx= ,nc 0)
+       (fxor 4 (fxor (if ,asc 1 0) (if ,desc 2 0)))
+       0))
+
+  ;; For a still-ascending prefix the last element is its maximum (minimum for descending).
+  ;; Keep the full-width comparisons for i64 values outside the fixnum range.
+  (def- zm-i64 ((d i64-vec) (val (? i64-vec)) (i i64) (n i64)
+                (mn i64) (mx i64) (nc i64) (asc bool) (desc bool)) -> DwZoneMap
     (cond
-      ((fx>= i n)
-       (let* ((f0 (if (fx= nc 0) (ZM-FLAG-ALL-NOT-NULL) 0))
-              (f1 (if (and asc (fx= nc 0)) (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
-              (f2 (if (and desc (fx= nc 0)) (fxor f1 (ZM-FLAG-SORTED-DESC)) f1)))
-         (IntZone mn mx nn nc f2)))
-      ((not (dw-valid-get val i))
-       (zm-i64-loop d val (fx+ i 1) n mn mx nn (fx+ nc 1) prev nil nil))
+      ((fx>= i n) (IntZone mn mx (fx- n nc) nc (zm-flg nc asc desc)))
+      ((not (dw-valid-get val i)) (zm-i64 d val (fx+ i 1) n mn mx (fx+ nc 1) nil nil))
       (t
        (let ((x (i64-vec-ref d i)))
-         (if (fx= nn 0)
-           (zm-i64-loop d val (fx+ i 1) n x x 1 nc x asc desc)
-           (zm-i64-loop d val (fx+ i 1) n
-                        (if (< x mn) x mn) (if (> x mx) x mx)
-                        (fx+ nn 1) nc x
-                        (and asc (<= prev x)) (and desc (>= prev x))))))))
+         (if (fx= i nc)
+           (zm-i64 d val (fx+ i 1) n x x nc asc desc)
+           (zm-i64 d val (fx+ i 1) n (if (< x mn) x mn) (if (> x mx) x mx) nc
+                   (and asc (<= mx x)) (and desc (>= mn x))))))))
 
   ;; Build an IntZone over an i64-vec column chunk.
   (def dw-zone-build-i64 ((d i64-vec) (val (? i64-vec))) -> DwZoneMap
-    (zm-i64-loop d val 0 (i64-vec-len d) 0 0 0 0 0 t t))
+    (zm-i64 d val 0 (i64-vec-len d) 0 0 0 t t))
 
-  ;; Scan i32-vec [i..n) computing exact IntZone.
-  (def- zm-i32-loop ((d i32-vec) (val (? i64-vec)) (i i64) (n i64)
-                     (mn i64) (mx i64) (nn i64) (nc i64)
-                     (prev i64) (asc bool) (desc bool)) -> DwZoneMap
+  ;; As for i64, i == nc until the first non-null lane seeds both extrema.
+  (def- zm-i32 ((d i32-vec) (val (? i64-vec)) (i i64) (n i64)
+                (mn i64) (mx i64) (nc i64) (asc bool) (desc bool)) -> DwZoneMap
     (cond
-      ((fx>= i n)
-       (let* ((f0 (if (fx= nc 0) (ZM-FLAG-ALL-NOT-NULL) 0))
-              (f1 (if (and asc (fx= nc 0)) (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
-              (f2 (if (and desc (fx= nc 0)) (fxor f1 (ZM-FLAG-SORTED-DESC)) f1)))
-         (IntZone mn mx nn nc f2)))
-      ((not (dw-valid-get val i))
-       (zm-i32-loop d val (fx+ i 1) n mn mx nn (fx+ nc 1) prev nil nil))
+      ((fx>= i n) (IntZone mn mx (fx- n nc) nc (zm-flg nc asc desc)))
+      ((not (dw-valid-get val i)) (zm-i32 d val (fx+ i 1) n mn mx (fx+ nc 1) nil nil))
       (t
        (let ((x (i32-vec-ref d i)))
-         (if (fx= nn 0)
-           (zm-i32-loop d val (fx+ i 1) n x x 1 nc x asc desc)
-           (zm-i32-loop d val (fx+ i 1) n
-                        (if (fx< x mn) x mn) (if (fx> x mx) x mx)
-                        (fx+ nn 1) nc x
-                        (and asc (fx<= prev x)) (and desc (fx>= prev x))))))))
+         (if (fx= i nc)
+           (zm-i32 d val (fx+ i 1) n x x nc asc desc)
+           (zm-i32 d val (fx+ i 1) n (if (fx< x mn) x mn) (if (fx> x mx) x mx) nc
+                   (and asc (fx<= mx x)) (and desc (fx>= mn x))))))))
 
   ;; Build an IntZone over an i32-vec column chunk.
   (def dw-zone-build-i32 ((d i32-vec) (val (? i64-vec))) -> DwZoneMap
-    (zm-i32-loop d val 0 (i32-vec-len d) 0 0 0 0 0 t t))
+    (zm-i32 d val 0 (i32-vec-len d) 0 0 0 t t))
 
   ;; Scan f64-vec [i..n) computing total-order FltZone (tracking -0.0, +/-Inf, NaN).
   (def- zm-f64-loop ((d f64-vec) (val (? i64-vec)) (i i64) (n i64)
@@ -387,24 +406,21 @@
                      (flags i64) (seen bool) (prev f64) (asc bool) (desc bool)) -> DwZoneMap
     (cond
       ((fx>= i n)
-       (let* ((f0 (if (fx= nc 0) (fxor flags (ZM-FLAG-ALL-NOT-NULL)) flags))
-              (f1 (if (and asc (fx= nc 0)) (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
-              (f2 (if (and desc (fx= nc 0)) (fxor f1 (ZM-FLAG-SORTED-DESC)) f1)))
-         (FltZone mn mx fc nc nanc f2)))
+       (FltZone mn mx fc nc nanc (fxor flags (zm-flg nc asc desc))))
       ((not (dw-valid-get val i))
        (zm-f64-loop d val (fx+ i 1) n mn mx fc (fx+ nc 1) nanc flags seen prev nil nil))
       (t
        (let* ((raw (f64-vec-ref d i))
-              (nz (if (s/dw-f64-neg-zero-p raw) (ZM-FLAG-HAS-NEG-ZERO) 0))
+              (nz (if (s/dw-f64-neg-zero-p raw) 8 0))
               (cx (s/dw-f64-canon raw))
               (asc2 (if seen (and asc (fx<= (s/dw-f64-cmp-total prev cx) 0)) asc))
               (desc2 (if seen (and desc (fx>= (s/dw-f64-cmp-total prev cx) 0)) desc)))
          (cond
            ((s/dw-f64-nan-p cx)
             (zm-f64-loop d val (fx+ i 1) n mn mx fc nc (fx+ nanc 1)
-                         (fxor flags (ZM-FLAG-HAS-NAN)) t cx asc2 desc2))
+                         (fxor flags 64) t cx asc2 desc2))
            ((not (s/dw-f64-finite-p cx))
-            (let ((inf-f (if (f64> cx 0.0) (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))))
+            (let ((inf-f (if (f64> cx 0.0) 16 32)))
               (zm-f64-loop d val (fx+ i 1) n mn mx fc nc nanc
                            (fxor flags inf-f) t cx asc2 desc2)))
            (t
@@ -426,40 +442,33 @@
     (zm-f64-loop d val 0 (f64-vec-len d) 0.0 0.0 0 0 0 0 nil 0.0 t t))
 
   ;; Find rightmost index < pos in s where byte != 0xFF, or -1 if all bytes are 0xFF.
-  (def- find-non-ff-loop ((s str) (pos i64)) -> i64
+  (def- non-ff ((s str) (pos i64)) -> i64
     (cond
       ((fx< pos 0) -1)
       ((not (fx= (byte s pos) 255)) pos)
-      (t (find-non-ff-loop s (fx- pos 1)))))
+      (t (non-ff s (fx- pos 1)))))
 
-  ;; Compute sound 64-byte truncated upper bound >= s (Section 4.1); returns (has-max . bound).
-  (def- truncate-str-max ((st str)) -> (pair bool str)
-    (if (fx<= (len st) 64)
-      (cons t st)
-      (let* ((pfx (sub st 0 64))
-             (idx (find-non-ff-loop pfx 63)))
-        (if (fx< idx 0)
-          (cons nil "")
-          (cons t (cat (sub pfx 0 idx) (bytes-byte (fx+ (byte pfx idx) 1))))))))
-
-  ;; Compute sound 64-byte truncated lower bound <= s.
-  (def- truncate-str-min ((st str)) -> str
-    (if (fx<= (len st) 64) st (sub st 0 64)))
+  ;; Finalize a StrZone from exact bounds (mn, mx), counts (nn, nc), and sort flags (called once per chunk).
+  (def- zm-str ((mn str) (mx str) (nn i64) (nc i64) (asc bool) (desc bool)) -> DwZoneMap
+    (let* ((f2 (zm-flg nc asc desc))
+           (tmin (cond ((fx= nn 0) "") ((fx<= (len mn) 64) mn) (t (sub mn 0 64))))
+           (tmax-pr (cond
+                      ((fx= nn 0) (cons nil ""))
+                      ((fx<= (len mx) 64) (cons t mx))
+                      (t (let* ((pfx (sub mx 0 64)) (idx (non-ff pfx 63)))
+                           (if (fx< idx 0)
+                             (cons nil "")
+                             (cons t (cat (sub pfx 0 idx) (bytes-byte (fx+ (byte pfx idx) 1))))))))))
+      (StrZone (if (fx= nn 0) 0 (s/dw-str-prefix7 tmin))
+               (if (car tmax-pr) (s/dw-str-prefix7 (cdr tmax-pr)) 72057594037927935)
+               tmin (cdr tmax-pr) (car tmax-pr) nn nc f2)))
 
   ;; Scan string column chunk [i..n) computing exact u56 & 64B-capped StrZone.
   (def- zm-str-loop ((col DwColChunk) (val (? i64-vec)) (i i64) (n i64)
                      (mn str) (mx str) (nn i64) (nc i64)
                      (prev str) (asc bool) (desc bool)) -> DwZoneMap
     (cond
-      ((fx>= i n)
-       (let* ((f0 (if (fx= nc 0) (ZM-FLAG-ALL-NOT-NULL) 0))
-              (f1 (if (and asc (fx= nc 0)) (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
-              (f2 (if (and desc (fx= nc 0)) (fxor f1 (ZM-FLAG-SORTED-DESC)) f1))
-              (tmin (if (fx= nn 0) "" (truncate-str-min mn)))
-              (tmax-pr (if (fx= nn 0) (cons nil "") (truncate-str-max mx))))
-         (StrZone (if (fx= nn 0) 0 (s/dw-str-prefix7 tmin))
-                  (if (car tmax-pr) (s/dw-str-prefix7 (cdr tmax-pr)) 72057594037927935)
-                  tmin (cdr tmax-pr) (car tmax-pr) nn nc f2)))
+      ((fx>= i n) (zm-str mn mx nn nc asc desc))
       ((not (dw-valid-get val i))
        (zm-str-loop col val (fx+ i 1) n mn mx nn (fx+ nc 1) prev nil nil))
       (t
@@ -509,14 +518,7 @@
                         (mn str) (mn7 i64) (mx str) (mx7 i64) (prev str) (asc bool) (desc bool)) -> DwZoneMap
     (cond
       ((fx< (len bs) 0) (zm-str-view-nn offs bs pfx7v i n mn mn7 mx mx7 prev asc desc))
-      ((fx>= i n)
-       (let* ((f0 (ZM-FLAG-ALL-NOT-NULL))
-              (f1 (if asc (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
-              (f2 (if desc (fxor f1 (ZM-FLAG-SORTED-DESC)) f1))
-              (tmin (truncate-str-min mn)) (tmax-pr (truncate-str-max mx)))
-         (StrZone (s/dw-str-prefix7 tmin)
-                  (if (car tmax-pr) (s/dw-str-prefix7 (cdr tmax-pr)) 72057594037927935)
-                  tmin (cdr tmax-pr) (car tmax-pr) n 0 f2)))
+      ((fx>= i n) (zm-str mn mx n 0 asc desc))
       (t
        (let* ((p7u (u64-and (i64-vec-ref pfx7v i) 72057594037927935)) (p7 (if (fixnump p7u) p7u 0)))
          (if (and (not asc) (not desc) (fx> p7 mn7) (fx< p7 mx7))
@@ -535,24 +537,14 @@
     (match col
       ((ChunkStrDict codes dict val)
        (let ((n (i32-vec-len codes)) (dlen (pvec-len dict)))
-         (if (and (null val) (fx> n 0) (fx> dlen 0) (fx<= dlen 65536) (fx<= dlen (fxshl n 1)))
-           (let* ((c0 (i32-vec-ref codes 0)))
-             (if (or (fx< c0 0) (fx>= c0 dlen))
-               (zm-str-loop col val 0 n "" "" 0 0 "" t t)
-               (let* ((pr (zm-dict-scan codes dict dlen 1 n c0 t t (u8-vec-set (u8-vec-make dlen 0) c0 1)))
-                      (fl (cdr pr)))
-                 (if (fx= (fxand fl 1) 0)
-                   (zm-str-loop col val 0 n "" "" 0 0 "" t t)
-                   (let* ((mm (zm-dict-minmax dict (car pr) 0 dlen nil "" ""))
-                          (f0 (ZM-FLAG-ALL-NOT-NULL))
-                          (f1 (if (not (fx= (fxand fl 2) 0)) (fxor f0 (ZM-FLAG-SORTED-ASC)) f0))
-                          (f2 (if (not (fx= (fxand fl 4) 0)) (fxor f1 (ZM-FLAG-SORTED-DESC)) f1))
-                          (tmin (truncate-str-min (car mm)))
-                          (tmax-pr (truncate-str-max (cdr mm))))
-                     (StrZone (s/dw-str-prefix7 tmin)
-                              (if (car tmax-pr) (s/dw-str-prefix7 (cdr tmax-pr)) 72057594037927935)
-                              tmin (cdr tmax-pr) (car tmax-pr) n 0 f2))))))
-           (zm-str-loop col val 0 n "" "" 0 0 "" t t))))
+         (let* ((c0 (if (and (null val) (fx> n 0) (fx> dlen 0) (fx<= dlen 65536) (fx<= dlen (fxshl n 1)))
+                      (i32-vec-ref codes 0) -1))
+                (pr (if (or (fx< c0 0) (fx>= c0 dlen)) nil
+                      (zm-dict-scan codes dict dlen 1 n c0 t t (u8-vec-set (u8-vec-make dlen 0) c0 1)))))
+           (if (or (null pr) (fx= (fxand (cdr pr) 1) 0))
+             (zm-str-loop col val 0 n "" "" 0 0 "" t t)
+             (let ((fl (cdr pr)) (mm (zm-dict-minmax dict (car pr) 0 dlen nil "" "")))
+               (zm-str (car mm) (cdr mm) n 0 (not (fx= (fxand fl 2) 0)) (not (fx= (fxand fl 4) 0))))))))
       ((ChunkStrView offs bs pfx7v val)
        (let ((n (fx- (i64-vec-len offs) 1)))
          (if (and (null val) (fx> n 0) (fx= (i64-vec-len pfx7v) n))
@@ -571,9 +563,9 @@
       (fx< (fx- mx mn) lim)
       (and (fx< mx lim) (fx> mn (fx- 0 lim)) (fx< (fx- mx mn) lim))))
 
-  ;; True iff float zone flags fl record a possible +Inf or -Inf (finite-only min/max/counts then miss values).
+  ;; True iff float zone flags fl record a possible +Inf (16) or -Inf (32) (finite-only min/max/counts then miss values).
   (def dw-zone-flt-inf-p ((fl i64)) -> bool
-    (not (fx= (fxand fl (fxor (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))) 0)))
+    (not (fx= (fxand fl 48) 0)))
 
   ;; Build an appropriate DwZoneMap for any column chunk.
   (def dw-zone-build-col ((col DwColChunk)) -> DwZoneMap
@@ -598,7 +590,8 @@
   (def- f32-to-f64-list ((d f32-vec) (i i64) (acc (list f64))) -> (list f64)
     (if (fx< i 0) acc (f32-to-f64-list d (fx- i 1) (cons (f32-vec-ref d i) acc))))
 
-  ;; @opt-hot Copy u8-vec[i..n) into affine !i64-vec out.
+  ;; Copy u8-vec[i..n) into affine !i64-vec out.
+  ;; @opt-hot
   (def- u8-to-i64-vec ((d u8-vec) (out !i64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n) out (u8-to-i64-vec d (i64-vec-set out i (u8-vec-ref d i)) (fx+ i 1) n)))
 
@@ -608,185 +601,123 @@
       ((IntZone mn1 mx1 nn1 nc1 f1)
        (match b
          ((IntZone mn2 mx2 nn2 nc2 f2)
-          (cond
-            ((fx= nn1 0)
-             (let* ((ntot (fx+ nc1 nc2))
-                    (mask (if (fx= ntot 0) 255
-                            (fxxor 255 (fxor (ZM-FLAG-ALL-NOT-NULL) (fxor (ZM-FLAG-SORTED-ASC) (ZM-FLAG-SORTED-DESC)))))))
-               (IntZone mn2 mx2 nn2 ntot (fxand f2 mask))))
-            ((fx= nn2 0)
-             (let* ((ntot (fx+ nc1 nc2))
-                    (mask (if (fx= ntot 0) 255
-                            (fxxor 255 (fxor (ZM-FLAG-ALL-NOT-NULL) (fxor (ZM-FLAG-SORTED-ASC) (ZM-FLAG-SORTED-DESC)))))))
-               (IntZone mn1 mx1 nn1 ntot (fxand f1 mask))))
-            (t
-             (let* ((all-nn (and (fx= nc1 0) (fx= nc2 0)))
-                    (asc (and all-nn
-                              (not (fx= (fxand f1 (ZM-FLAG-SORTED-ASC)) 0))
-                              (not (fx= (fxand f2 (ZM-FLAG-SORTED-ASC)) 0))
-                              (<= mx1 mn2)))
-                    (desc (and all-nn
-                               (not (fx= (fxand f1 (ZM-FLAG-SORTED-DESC)) 0))
-                               (not (fx= (fxand f2 (ZM-FLAG-SORTED-DESC)) 0))
-                               (>= mn1 mx2)))
-                    (fl (fxor (if all-nn (ZM-FLAG-ALL-NOT-NULL) 0)
-                              (fxor (if asc (ZM-FLAG-SORTED-ASC) 0)
-                                    (if desc (ZM-FLAG-SORTED-DESC) 0)))))
-               (IntZone (if (< mn1 mn2) mn1 mn2) (if (> mx1 mx2) mx1 mx2)
-                        (fx+ nn1 nn2) (fx+ nc1 nc2) fl)))))
+          (let* ((ntot (fx+ nc1 nc2))
+                 (zmask (if (fx= ntot 0) 255 248)))
+            (cond
+              ((fx= nn1 0) (IntZone mn2 mx2 nn2 ntot (fxand f2 zmask)))
+              ((fx= nn2 0) (IntZone mn1 mx1 nn1 ntot (fxand f1 zmask)))
+              (t
+               (let* ((all-nn (fx= ntot 0))
+                      (both (fxand f1 f2))
+                      (asc (and all-nn (not (fx= (fxand both 1) 0)) (<= mx1 mn2)))
+                      (desc (and all-nn (not (fx= (fxand both 2) 0)) (>= mn1 mx2)))
+                      (fl (zm-flg ntot asc desc)))
+                 (IntZone (if (< mn1 mn2) mn1 mn2) (if (> mx1 mx2) mx1 mx2)
+                          (fx+ nn1 nn2) ntot fl))))))
          (_ a)))
       ((FltZone mn1 mx1 fc1 nc1 nanc1 f1)
        (match b
          ((FltZone mn2 mx2 fc2 nc2 nanc2 f2)
           (let* ((all-nn (and (fx= nc1 0) (fx= nc2 0)))
-                 (special-f (fxand (fxor f1 f2)
-                                   (fxor (ZM-FLAG-HAS-NEG-ZERO)
-                                         (fxor (ZM-FLAG-HAS-POS-INF)
-                                               (fxor (ZM-FLAG-HAS-NEG-INF) (ZM-FLAG-HAS-NAN))))))
+                 (special-f (fxand (fxor f1 f2) 120))
                  (mn (cond ((fx= fc1 0) mn2) ((fx= fc2 0) mn1) ((f64< mn1 mn2) mn1) (t mn2)))
                  (mx (cond ((fx= fc1 0) mx2) ((fx= fc2 0) mx1) ((f64> mx1 mx2) mx1) (t mx2)))
-                 (fl (fxor special-f (if all-nn (ZM-FLAG-ALL-NOT-NULL) 0))))
+                 (fl (fxor special-f (if all-nn 4 0))))
             (FltZone mn mx (fx+ fc1 fc2) (fx+ nc1 nc2) (fx+ nanc1 nanc2) fl)))
          (_ a)))
       ((StrZone _ _ mn1 mx1 hm1 nn1 nc1 _)
        (match b
          ((StrZone _ _ mn2 mx2 hm2 nn2 nc2 _)
           (let* ((ntot (fx+ nc1 nc2))
-                 (nmn (cond ((fx= nn1 0) mn2) ((fx= nn2 0) mn1) ((fx<= (s/dw-str-cmp mn1 mn2) 0) mn1) (t mn2)))
-                 (nhm (cond ((fx= nn1 0) hm2) ((fx= nn2 0) hm1) (t (and hm1 hm2))))
-                 (nmx (cond ((not nhm) "") ((fx= nn1 0) mx2) ((fx= nn2 0) mx1) ((fx>= (s/dw-str-cmp mx1 mx2) 0) mx1) (t mx2)))
-                 (fl (if (and (fx> nn1 0) (fx> nn2 0) (fx= ntot 0)) (ZM-FLAG-ALL-NOT-NULL) 0)))
+                 (nn (fx+ nn1 nn2))
+                 (e1 (fx= nn1 0))
+                 (e2 (fx= nn2 0))
+                 (nmn (cond (e1 mn2) (e2 mn1) ((fx<= (s/dw-str-cmp mn1 mn2) 0) mn1) (t mn2)))
+                 (nhm (cond (e1 hm2) (e2 hm1) (t (and hm1 hm2))))
+                 (nmx (cond ((not nhm) "") (e1 mx2) (e2 mx1) ((fx>= (s/dw-str-cmp mx1 mx2) 0) mx1) (t mx2)))
+                 (fl (if (and (not e1) (not e2) (fx= ntot 0)) 4 0)))
             (StrZone (s/dw-str-prefix7 nmn) (if nhm (s/dw-str-prefix7 nmx) 72057594037927935)
-                     nmn nmx nhm (fx+ nn1 nn2) ntot fl)))
+                     nmn nmx nhm nn ntot fl)))
          (_ a)))))
 
-  ;; Compute effective total-order [eff-min, eff-max] for FltZone (Section 4.1).
-  (def- flt-zone-eff-bounds ((mn f64) (mx f64) (fc i64) (nanc i64) (flags i64)) -> (pair f64 f64)
-    (let* ((has-ninf (not (fx= (fxand flags (ZM-FLAG-HAS-NEG-INF)) 0)))
-           (has-pinf (not (fx= (fxand flags (ZM-FLAG-HAS-POS-INF)) 0)))
-           (has-nan (fx> nanc 0))
-           (emin (cond (has-ninf (s/dw-f64-ninf))
-                       ((fx> fc 0) mn)
-                       (has-pinf (s/dw-f64-inf))
-                       (t (s/dw-f64-nan))))
-           (emax (cond (has-nan (s/dw-f64-nan))
-                       (has-pinf (s/dw-f64-inf))
-                       ((fx> fc 0) mx)
-                       (t (s/dw-f64-ninf)))))
-      (cons emin emax)))
-
-  ;; True iff v is an integer literal, the only kind an IntZone can compare exactly. Callers pass only literals of the
-  ;; column's own kind (exec_scan zone-literal): a BOOL column's IntZone holds 0/1, which dw-val-cmp never orders
-  ;; against integers by value.
-  (def- zone-int-lit-p ((v s/DwVal)) -> bool
-    (match v ((s/DwValI64 _) t) ((s/DwValI32 _) t) (_ nil)))
-
-  ;; True iff v is a float literal, the only kind a FltZone compares.
-  (def- zone-flt-lit-p ((v s/DwVal)) -> bool
-    (match v ((s/DwValF64 _) t) ((s/DwValF32 _) t) (_ nil)))
-
-  ;; True iff v is a string or bytes literal, the only kinds a StrZone compares. A StrZone serves STR and BYTES
-  ;; columns alike while dw-val-cmp orders every STR below every BYTES, so callers pass only the column's own kind.
-  (def- zone-str-lit-p ((v s/DwVal)) -> bool
-    (match v ((s/DwValStr _) t) ((s/DwValBytes _) t) (_ nil)))
-
-  ;; True iff BETWEEN bounds v1 and v2 are both STR or both BYTES literals, so one StrZone order can bound them.
-  (def- zone-str-same-kind-p ((v1 s/DwVal) (v2 s/DwVal)) -> bool
-    (match v1
-      ((s/DwValStr _) (match v2 ((s/DwValStr _) t) (_ nil)))
-      ((s/DwValBytes _) (match v2 ((s/DwValBytes _) t) (_ nil)))
-      (_ nil)))
+  ;; Evaluate non-BETWEEN zone-map comparison op from 3-way bounds comparisons c-lo=cmp(mn,k1) and c-hi=cmp(mx,k1).
+  (def- zm-cmp-op ((op DwZoneOp) (c-lo i64) (c-hi i64) (ne-prune bool)) -> bool
+    (match op
+      (ZmEq (and (fx<= c-lo 0) (fx>= c-hi 0)))
+      (ZmNe (if ne-prune (not (and (fx= c-lo 0) (fx= c-hi 0))) t))
+      (ZmLt (fx< c-lo 0))
+      (ZmLe (fx<= c-lo 0))
+      (ZmGt (fx> c-hi 0))
+      (ZmGe (fx>= c-hi 0))
+      (_ t)))
 
   ;; Sound zone-map predicate check: returns nil ONLY when stripe is PROVEN to have 0 matches.
   (def dw-zone-may-match ((zm DwZoneMap) (op DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
-    (match zm
-      ((IntZone mn mx nn nc _)
-       (match op
-         (ZmIsNull (fx> nc 0))
-         (ZmIsNotNull (fx> nn 0))
-         (_
-          (cond
-            ((fx= nn 0) nil)
-            ((or (s/dw-val-null-p v1) (and (match op (ZmBetween t) (_ nil)) (s/dw-val-null-p v2))) nil)
-            ;; Only integer literals live in the zone's domain (a Dec64 zone holds unscaled values and a float or
-            ;; string literal has no exact integer image), so any other literal keeps the stripe.
-            ((not (and (zone-int-lit-p v1) (or (not (match op (ZmBetween t) (_ nil))) (zone-int-lit-p v2)))) t)
-            (t
-             (let ((k1 (match v1 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ 0)))
-                   (k2 (match v2 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ 0))))
-               (match op
-                 (ZmEq (and (<= mn k1) (<= k1 mx)))
-                 (ZmNe (not (and (= mn k1) (= mx k1))))
-                 (ZmLt (< mn k1))
-                 (ZmLe (<= mn k1))
-                 (ZmGt (> mx k1))
-                 (ZmGe (>= mx k1))
-                 (ZmBetween (and (<= k1 k2) (<= mn k2) (>= mx k1)))
-                 (_ t))))))))
-      ((FltZone mn mx fc nc nanc flags)
-       (match op
-         (ZmIsNull (fx> nc 0))
-         (ZmIsNotNull (or (fx> fc 0) (fx> nanc 0)
-                          (not (fx= (fxand flags (fxor (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))) 0))))
-         (_
-          (let ((nonnull (or (fx> fc 0) (fx> nanc 0)
-                             (not (fx= (fxand flags (fxor (ZM-FLAG-HAS-POS-INF) (ZM-FLAG-HAS-NEG-INF))) 0)))))
-            (cond
-              ((or (not nonnull) (s/dw-val-null-p v1)) nil)
+    (let ((nc (match zm ((IntZone _ _ _ c _) c) ((FltZone _ _ _ c _ _) c) ((StrZone _ _ _ _ _ _ c _) c)))
+          (nonnull (match zm
+                     ((IntZone _ _ nn _ _) (fx> nn 0))
+                     ((FltZone _ _ fc _ nanc fl) (or (fx> fc 0) (fx> nanc 0) (dw-zone-flt-inf-p fl)))
+                     ((StrZone _ _ _ _ _ nn _ _) (fx> nn 0)))))
+      (cond
+        ((match op (ZmIsNull t) (_ nil)) (fx> nc 0))
+        ((match op (ZmIsNotNull t) (_ nil)) nonnull)
+        ((or (not nonnull) (s/dw-val-null-p v1)) nil)
+        (t
+         (let ((is-bet (match op (ZmBetween t) (_ nil)))
+               (n2 (s/dw-val-null-p v2)))
+           (match zm
+             ((IntZone mn mx _ _ _)
+              ;; Only integer literals live in the zone's domain (a Dec64 zone holds unscaled values and a float or
+              ;; string literal has no exact integer image), so any other literal keeps the stripe.
+              (let ((k1 (match v1 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ nil)))
+                    (k2 (if is-bet (match v2 ((s/DwValI64 x) x) ((s/DwValI32 x) x) (_ nil)) nil)))
+                (cond
+                  ((and is-bet n2) nil)
+                  ((null k1) t)
+                  ((not is-bet)
+                   (zm-cmp-op op (cond ((< mn k1) -1) ((> mn k1) 1) (t 0))
+                              (cond ((< mx k1) -1) ((> mx k1) 1) (t 0)) t))
+                  ((null k2) t)
+                  (t (and (<= k1 k2) (<= mn k2) (>= mx k1))))))
+             ((FltZone mn mx fc _ nanc flags)
               ;; A non-float literal has no image in the float zone here, so it never prunes.
-              ((not (and (zone-flt-lit-p v1)
-                         (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-flt-lit-p v2))))
-               t)
-              (t
-              (let* ((k1 (s/dw-f64-canon (match v1 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0))))
-                     (k2 (s/dw-f64-canon (match v2 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ 0.0))))
-                     (eb (flt-zone-eff-bounds mn mx fc nanc flags))
-                     (emin (car eb))
-                     (emax (cdr eb))
-                     (c-lo (s/dw-f64-cmp-total emin k1))
-                     (c-hi (s/dw-f64-cmp-total emax k1)))
-                (match op
-                  (ZmEq (and (fx<= c-lo 0) (fx>= c-hi 0)))
-                  (ZmNe (not (and (fx= c-lo 0) (fx= c-hi 0))))
-                  (ZmLt (fx< c-lo 0))
-                  (ZmLe (fx<= c-lo 0))
-                  (ZmGt (fx> c-hi 0))
-                  (ZmGe (fx>= c-hi 0))
-                  (ZmBetween
-                   (and (not (s/dw-val-null-p v2))
-                        (fx<= (s/dw-f64-cmp-total k1 k2) 0)
-                        (fx<= (s/dw-f64-cmp-total emin k2) 0)
-                        (fx>= c-hi 0)))
-                  (_ t)))))))))
-      ((StrZone _ _ mn mx hm nn nc _)
-       (match op
-         (ZmIsNull (fx> nc 0))
-         (ZmIsNotNull (fx> nn 0))
-         (_
-          (cond
-            ((or (fx= nn 0) (s/dw-val-null-p v1)) nil)
-            ;; A non-string literal has no image in the string zone, and STR/BYTES BETWEEN bounds share no order, so
-            ;; neither prunes.
-            ((not (and (zone-str-lit-p v1)
-                       (or (not (match op (ZmBetween t) (_ nil))) (s/dw-val-null-p v2) (zone-str-same-kind-p v1 v2))))
-             t)
-            (t
-            (let* ((k1 (match v1 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
-                   (k2 (match v2 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
-                   (c-lo (s/dw-str-cmp mn k1))
-                   (c-hi (if hm (s/dw-str-cmp mx k1) 1)))
-              (match op
-                (ZmEq (and (fx<= c-lo 0) (fx>= c-hi 0)))
-                (ZmNe t)
-                (ZmLt (fx< c-lo 0))
-                (ZmLe (fx<= c-lo 0))
-                (ZmGt (fx> c-hi 0))
-                (ZmGe (fx>= c-hi 0))
-                (ZmBetween (and (not (s/dw-val-null-p v2))
-                                (fx<= (s/dw-str-cmp k1 k2) 0)
-                                (fx<= (s/dw-str-cmp mn k2) 0)
-                                (fx>= c-hi 0)))
-                (_ t))))))))))
+              (let ((r1 (match v1 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ nil)))
+                    (r2 (if is-bet (match v2 ((s/DwValF64 x) x) ((s/DwValF32 x) x) (_ nil)) nil)))
+                (cond
+                  ((null r1) t)
+                  ((and is-bet n2) nil)
+                  ((and is-bet (null r2)) t)
+                  (t
+                   (let* ((k1 (s/dw-f64-canon r1))
+                          (has-ninf (not (fx= (fxand flags 32) 0)))
+                          (has-pinf (not (fx= (fxand flags 16) 0)))
+                          (emin (cond (has-ninf (s/dw-f64-ninf)) ((fx> fc 0) mn) (has-pinf (s/dw-f64-inf)) (t (s/dw-f64-nan))))
+                          (emax (cond ((fx> nanc 0) (s/dw-f64-nan)) (has-pinf (s/dw-f64-inf)) ((fx> fc 0) mx) (t (s/dw-f64-ninf))))
+                          (c-hi (s/dw-f64-cmp-total emax k1)))
+                     (if is-bet
+                       (let ((k2 (s/dw-f64-canon (if (null r2) 0.0 r2))))
+                         (and (fx<= (s/dw-f64-cmp-total k1 k2) 0) (fx<= (s/dw-f64-cmp-total emin k2) 0) (fx>= c-hi 0)))
+                       (zm-cmp-op op (s/dw-f64-cmp-total emin k1) c-hi t)))))))
+             ((StrZone _ _ mn mx hm _ _ _)
+              ;; A non-string literal has no image in the string zone, and STR/BYTES BETWEEN bounds share no order, so
+              ;; neither prunes.
+              (let ((k1 (match v1 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ nil)))
+                    (k2 (if is-bet
+                          (match v1
+                            ((s/DwValStr _) (match v2 ((s/DwValStr st) st) (_ nil)))
+                            ((s/DwValBytes _) (match v2 ((s/DwValBytes st) st) (_ nil)))
+                            (_ nil))
+                          nil)))
+                (cond
+                  ((null k1) t)
+                  ((and is-bet n2) nil)
+                  ((and is-bet (null k2)) t)
+                  (t
+                   (let ((c-hi (if hm (s/dw-str-cmp mx k1) 1)))
+                     (if is-bet
+                       (let ((s2 (if (null k2) "" k2)))
+                         (and (fx<= (s/dw-str-cmp k1 s2) 0) (fx<= (s/dw-str-cmp mn s2) 0) (fx>= c-hi 0)))
+                       (zm-cmp-op op (s/dw-str-cmp mn k1) c-hi nil)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Persisted 256-Bit Split-Block Bloom Filter (Section 3.1 Wire Contract)
@@ -802,14 +733,14 @@
     (let ((nb (cond ((fx< n-blocks 1) 1) ((fx> n-blocks 2048) 2048) (t n-blocks))))
       (make-dwsbbf nb (i64-vec-make (fxshl nb 3) 0))))
 
-  ;; Set all 8 lane bits in block b for u56 hash h into affine !i64-vec words.
-  (def- sbbf-set-lanes ((ws !i64-vec) (base i64) (h i64) (k i64)) -> i64-vec
-    (if (fx>= k 8)
+  ;; Set all 8 lane bits in block b for u56 hash h into affine !i64-vec words (fxuse-clean; lane k is (h >> 5k) & 31).
+  ;; @opt-hot
+  (def- sbbf-set-lanes ((ws !i64-vec) (idx i64) (h i64) (rem i64)) -> !i64-vec
+    (if (fx<= rem 0)
       ws
-      (let* ((lane (s/dw-sbbf-lane h k))
-             (idx (fx+ base k))
-             (nw (fxor (i64-vec-ref ws idx) (fxshl 1 lane))))
-        (sbbf-set-lanes (i64-vec-set ws idx nw) base h (fx+ k 1)))))
+      (let* ((bit (fxshl 1 (fxand h 31)))
+             (nw (fxor (i64-vec-ref ws idx) bit)))
+        (sbbf-set-lanes (i64-vec-set ws idx nw) (fx+ idx 1) (fxshr h 5) (fx- rem 1)))))
 
   ;; True iff DwSbbf has a valid 1..2048 block count and enough 32-bit lane words (seals forged-struct div-by-zero/OOB).
   (def- sbbf-valid-p ((bf DwSbbf)) -> bool
@@ -821,13 +752,13 @@
     (if (not (sbbf-valid-p bf))
       bf
       (let* ((nb (dwsbbf-n-blocks bf))
-             (b (s/dw-sbbf-block h nb))
-             (base (fxshl b 3))
+             (base (fxshl (fxmod (fxshr h 40) nb) 3))
              (ws (dwsbbf-words bf))
              ((nw !i64-vec) (copy-i64-vec ws (i64-vec-make (i64-vec-len ws) 0) 0 (i64-vec-len ws))))
-        (make-dwsbbf nb (sbbf-set-lanes nw base h 0)))))
+        (make-dwsbbf nb (sbbf-set-lanes nw base h 8)))))
 
   ;; Copy elements [i..n) of src into affine !i64-vec dst.
+  ;; @opt-hot
   (def- copy-i64-vec ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst (copy-i64-vec src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
 
@@ -854,7 +785,8 @@
       ""
       (_cu/pack-u32-span (dwsbbf-words bf) 0 (fxshl (dwsbbf-n-blocks bf) 3) nil)))
 
-  ;; @opt-hot Decode u32 LE lane words [i..n) from s into affine !i64-vec ws.
+  ;; Decode u32 LE lane words [i..n) from s into affine !i64-vec ws.
+  ;; @opt-hot
   (def- sbbf-dec-loop ((s str) (ws !i64-vec) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n)
       ws
@@ -871,36 +803,27 @@
                 (nw (fxshl nb 3)))
            (res/Ok (make-dwsbbf nb (sbbf-dec-loop bs (i64-vec-make nw 0) 0 nw))))))))
 
-  ;; Insert all non-null values from column chunk col into affine SBBF words ws.
-  (def- sbbf-insert-col-loop ((tbl i64-vec) (ty s/DwType) (col DwColChunk) (nb i64)
-                              (ws !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (cond
-      ((fx>= i n) ws)
-      ((not (dw-valid-get (dw-col-valid col) i))
-       (sbbf-insert-col-loop tbl ty col nb ws (fx+ i 1) n))
-      (t
-       (let* ((h (s/dw-sbbf-hash-val tbl ty (dw-col-val-at ty col i)))
-              (b (s/dw-sbbf-block h nb))
-              ((ws1 !i64-vec) (sbbf-set-lanes-mut ws (fxshl b 3) h 0)))
-         (sbbf-insert-col-loop tbl ty col nb ws1 (fx+ i 1) n)))))
-
-  ;; Set 8 lane bits in affine !i64-vec ws returning affine !i64-vec.
-  (def- sbbf-set-lanes-mut ((ws !i64-vec) (base i64) (h i64) (k i64)) -> !i64-vec
-    (if (fx>= k 8)
+  ;; Insert all non-null values from column chunk col[0..i] into affine SBBF words ws (bitwise OR is order-independent).
+  (def- sbbf-ins ((tbl i64-vec) (ty s/DwType) (col DwColChunk) (nb i64)
+                  (ws !i64-vec) (i i64)) -> !i64-vec
+    (if (fx< i 0)
       ws
-      (let* ((lane (s/dw-sbbf-lane h k))
-             (idx (fx+ base k))
-             (nw (fxor (i64-vec-ref ws idx) (fxshl 1 lane))))
-        (sbbf-set-lanes-mut (i64-vec-set ws idx nw) base h (fx+ k 1)))))
+      (sbbf-ins tbl ty col nb
+                (if (dw-valid-get (dw-col-valid col) i)
+                  (let ((h (s/dw-sbbf-hash-val tbl ty (dw-col-val-at ty col i))))
+                    (sbbf-set-lanes ws (fxshl (fxmod (fxshr h 40) nb) 3) h 8))
+                  ws)
+                (fx- i 1))))
 
-  ;; Insert all chunks [ci..nc) of column col-idx into affine SBBF words.
+  ;; Insert all chunks[0..ci] of column col-idx into affine SBBF words.
   (def- sbbf-build-chunks ((tbl i64-vec) (ty s/DwType) (chunks (pvec DwChunk)) (col-idx i64)
-                           (nb i64) (ws !i64-vec) (ci i64) (nc i64)) -> i64-vec
-    (if (fx>= ci nc)
+                           (nb i64) (ws !i64-vec) (ci i64)) -> i64-vec
+    (if (fx< ci 0)
       ws
-      (let* ((col (pvec-ref (dwchunk-cols (pvec-ref chunks ci)) col-idx))
-             ((ws1 !i64-vec) (sbbf-insert-col-loop tbl ty col nb ws 0 (dw-col-len col))))
-        (sbbf-build-chunks tbl ty chunks col-idx nb ws1 (fx+ ci 1) nc))))
+      (let ((col (pvec-ref (dwchunk-cols (pvec-ref chunks ci)) col-idx)))
+        (sbbf-build-chunks tbl ty chunks col-idx nb
+                           (sbbf-ins tbl ty col nb ws (fx- (dw-col-len col) 1))
+                           (fx- ci 1)))))
 
   ;; Build a persisted SBBF for column col-idx across chunks (nil for composite ML types).
   (def dw-sbbf-build-col ((tbl i64-vec) (ty s/DwType) (chunks (pvec DwChunk))
@@ -908,7 +831,7 @@
     (if (not (s/dw-type-sbbf-ok-p ty))
       nil
       (let* ((nb (cond ((fx< n-blocks 1) 1) ((fx> n-blocks 2048) 2048) (t n-blocks)))
-             (ws (sbbf-build-chunks tbl ty chunks col-idx nb (i64-vec-make (fxshl nb 3) 0) 0 (pvec-len chunks))))
+             (ws (sbbf-build-chunks tbl ty chunks col-idx nb (i64-vec-make (fxshl nb 3) 0) (fx- (pvec-len chunks) 1))))
         (make-dwsbbf nb ws))))
 
   ;; ---------------------------------------------------------------------------
@@ -978,43 +901,40 @@
   (def dw-table-from-stripes ((sc s/DwSchema) (stripes (pvec DwStripe))) -> DwTable
     (make-dwtable sc stripes (sum-stripe-rows stripes 0 (pvec-len stripes) 0) nil))
 
-  ;; Build one column chunk of type ty from row-major rows[start..end) at column col-idx, reusing stripe-level dict when present.
-  (def- build-col-from-rows ((ty s/DwType) (nullable bool) (rows (pvec (pvec s/DwVal)))
-                             (col-idx i64) (start i64) (n i64)
-                             (sdict (? (pair (pvec str) (map str i64))))) -> DwColChunk
-    (let* ((has-null (rows-col-has-null rows col-idx start 0 n))
-           (bm (if (and nullable has-null) (rows-col-bitmap rows col-idx start 0 n (i64-vec-make (dw-valid-words n) 0)) nil)))
-      (match ty
-        (s/DwI64 (ChunkI64 (rows-col-i64 rows col-idx start 0 n (i64-vec-make n 0)) bm))
-        (s/DwTsUs (ChunkI64 (rows-col-i64 rows col-idx start 0 n (i64-vec-make n 0)) bm))
-        ((s/DwDec64 _) (ChunkI64 (rows-col-i64 rows col-idx start 0 n (i64-vec-make n 0)) bm))
-        (s/DwI32 (ChunkI32 (rows-col-i32 rows col-idx start 0 n (i32-vec-make n 0)) bm))
-        (s/DwDate32 (ChunkI32 (rows-col-i32 rows col-idx start 0 n (i32-vec-make n 0)) bm))
-        (s/DwF64 (ChunkF64 (f64-vec-from-list (rows-col-f64-list rows col-idx start (fx- n 1) nil)) bm))
-        (s/DwF32 (ChunkF32 (rows-col-f32 rows col-idx start 0 n (f32-vec-make n 0.0)) bm))
-        (s/DwBool (ChunkBool (rows-col-bool rows col-idx start 0 n (u8-vec-make n 0)) bm))
-        (s/DwStrDict
-         (if (null sdict)
-           (dw-col-make-str-dict (rows-col-strs rows col-idx start 0 n (pvec-empty)) bm)
-           (encode-str-dict-with rows col-idx start 0 n bm (car sdict) (cdr sdict) (i32-vec-make n 0))))
-        (s/DwStrView (dw-col-make-str-view (rows-col-strs rows col-idx start 0 n (pvec-empty)) bm))
-        (s/DwBytes
-         (let ((sv (dw-col-make-str-view (rows-col-strs rows col-idx start 0 n (pvec-empty)) bm)))
-           (match sv ((ChunkStrView offs bs _ _) (ChunkBytes offs bs bm)) (_ sv))))
-        (_ (ChunkI64 (i64-vec-make n 0) bm)))))
+  ;; Clear the bit of NULL row i in a bitmap over n rows. A zero-length bm means all valid: the words are allocated at the
+  ;; first NULL only, with zero padding.
+  (def- clear-null ((bm !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx> (i64-vec-len bm) 0)
+      (dw-valid-set bm i nil)
+      (let* ((w (dw-valid-words n)) (r (fxmod n 56))
+             ((v !i64-vec) (i64-vec-make w 72057594037927935)))
+        (clear-null (if (fx= r 0) v (i64-vec-set v (fx- w 1) (fx- (fxshl 1 r) 1))) i n))))
 
-  ;; Encode chunk rows[start..start+n) against a prebuilt stripe-level bijective dictionary.
-  (def- encode-str-dict-with ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64)
-                              (valid (? i64-vec)) (dict (pvec str)) (seen (map str i64)) (codes !i32-vec)) -> DwColChunk
-    (cond
-      ((fx>= i n) (ChunkStrDict codes dict valid))
-      ((not (dw-valid-get valid i))
-       (encode-str-dict-with rows c start (fx+ i 1) n valid dict seen (i32-vec-set codes i 0)))
-      (t
-       (let* ((st (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
-                    ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ "")))
-              (cid (map-get-or seen st 0)))
-         (encode-str-dict-with rows c start (fx+ i 1) n valid dict seen (i32-vec-set codes i cid))))))
+  (defmacro validity (bm)
+    `(if (fx= (i64-vec-len ,bm) 0) nil ,bm))
+
+  ;; Coerce DwVal cell to string (DwValStr / DwValBytes -> payload, else "").
+  (def- val->str ((v s/DwVal)) -> str
+    (match v ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
+
+  ;; Build one column chunk of type ty from row-major rows[start..start+n) at column col-idx with lazy validity words.
+  (def- fill-col ((ty s/DwType) (nullable bool) (rows (pvec (pvec s/DwVal)))
+                  (col-idx i64) (start i64) (n i64)
+                  (sdict (? (pair (pvec str) (map str i64))))) -> DwColChunk
+    (let (((mask !i64-vec) (i64-vec-make 0 0)))
+      (cond
+        ((match ty (s/DwStrView t) (s/DwBytes t) (_ nil))
+         (fill-str (match ty (s/DwBytes t) (_ nil)) rows col-idx nullable start 0 n 0
+                   (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) nil mask))
+        ((or (not (null sdict)) (match ty (s/DwI32 t) (s/DwDate32 t) (_ nil)))
+         (let ((i0 (if (and nullable (not (null sdict)) (fx= (pvec-len (car sdict)) 0)) n 0)))
+           (fill-i32 rows col-idx nullable start i0 sdict (i32-vec-make n 0) mask)))
+        (t (match ty
+             (s/DwF64 (fill-f64 rows col-idx nullable start 0 (f64-vec-make n 0.0) mask))
+             (s/DwF32 (fill-f32 rows col-idx nullable start 0 (f32-vec-make n 0.0) mask))
+             (s/DwBool (fill-bool rows col-idx nullable start 0 (u8-vec-make n 0) mask))
+             (_ (let ((scalar (match ty (s/DwI64 t) (s/DwTsUs t) ((s/DwDec64 _) t) (_ nil))))
+                  (fill-i64 rows col-idx nullable scalar start 0 (i64-vec-make n 0) mask))))))))
 
   ;; Collect one stripe-level bijective string dictionary across rows[i..end) for a DwStrDict column.
   (def- build-stripe-dict-col ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (i i64) (end i64)
@@ -1024,97 +944,103 @@
       (let ((v (pvec-ref (pvec-ref rows i) c)))
         (if (and nullable (s/dw-val-null-p v))
           (build-stripe-dict-col rows c nullable (fx+ i 1) end dict seen)
-          (let ((st (match v ((s/DwValStr s0) s0) ((s/DwValBytes s0) s0) (_ ""))))
+          (let ((st (val->str v)))
             (if (map-has seen st)
               (build-stripe-dict-col rows c nullable (fx+ i 1) end dict seen)
               (let ((cid (pvec-len dict)))
                 (build-stripe-dict-col rows c nullable (fx+ i 1) end (pvec-push dict st) (map-put seen st cid)))))))))
 
-  ;; Precompute optional stripe-level dictionaries for every column [c..ncols) so all chunks in a stripe share one dict.
+  ;; Build the dictionary list backwards, then consume in schema order.
   (def- build-stripe-dicts ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (start i64) (end i64)
-                            (c i64) (ncols i64) (acc (pvec (? (pair (pvec str) (map str i64))))))
-                           -> (pvec (? (pair (pvec str) (map str i64))))
-    (if (fx>= c ncols)
-      acc
+                            (c i64) (acc (list (? (pair (pvec str) (map str i64))))))
+                           -> (list (? (pair (pvec str) (map str i64))))
+    (if (fx< c 0) acc
       (let* ((cd (pvec-ref (s/dwschema-cols sc) c))
              (sd (match (s/dwcoldef-type cd)
                    (s/DwStrDict (build-stripe-dict-col rows c (s/dwcoldef-nullable cd) start end (pvec-empty) (make-map)))
                    (_ nil))))
-        (build-stripe-dicts sc rows start end (fx+ c 1) ncols (pvec-push acc sd)))))
+        (build-stripe-dicts sc rows start end (fx- c 1) (cons sd acc)))))
 
-  ;; Check whether any row in [start..start+n) has DwValNull at col-idx.
-  (def- rows-col-has-null ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((s/dw-val-null-p (pvec-ref (pvec-ref rows (fx+ start i)) c)) t)
-      (t (rows-col-has-null rows c start (fx+ i 1) n))))
+  ;; Scalar integer columns accept numeric inputs; unsupported column types retain zero payloads.
+  (def- fill-i64 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (scalar bool) (start i64) (i i64)
+                  (out !i64-vec) (bm !i64-vec)) -> DwColChunk
+    (let ((n (i64-vec-len out)))
+      (if (fx>= i n)
+        (ChunkI64 out (validity bm))
+        (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c))
+               (x (match v ((s/DwValI64 y) y) ((s/DwValI32 y) y) ((s/DwValDec64 y _) y) (_ 0))))
+          (fill-i64 rows c nullable scalar start (fx+ i 1) (put-i64 out i (if scalar x 0))
+                    (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm))))))
 
-  ;; Populate validity bitmap for rows[start..start+n) at col-idx.
-  (def- rows-col-bitmap ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  ;; I32, date and stripe dictionary codes share one packed output loop.
+  (def- fill-i32 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
+                  (sd (? (pair (pvec str) (map str i64)))) (out !i32-vec) (bm !i64-vec)) -> DwColChunk
+    (let ((n (i32-vec-len out)))
+      (if (fx>= i n)
+        (if (null sd)
+          (ChunkI32 out (validity bm))
+          (ChunkStrDict out (car sd)
+            (if (and nullable (fx> n 0) (fx= (pvec-len (car sd)) 0)) (dw-valid-make-none n) (validity bm))))
+        (let ((v (pvec-ref (pvec-ref rows (fx+ start i)) c)))
+          (if (and nullable (s/dw-val-null-p v))
+            (fill-i32 rows c nullable start (fx+ i 1) sd out (clear-null bm i n))
+            (let ((x (if (null sd) (match v ((s/DwValI32 y) y) ((s/DwValI64 y) y) (_ 0))
+                       (map-get-or (cdr sd) (val->str v) 0))))
+              (fill-i32 rows c nullable start (fx+ i 1) sd (put-i32 out i x) bm)))))))
+
+  ;; Single-loop f64 chunk filler with lazy NULL bitmap.
+  (def- fill-f64 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
+                  (out !f64-vec) (bm !i64-vec)) -> DwColChunk
+    (let ((n (f64-vec-len out)))
+      (if (fx>= i n)
+        (ChunkF64 out (validity bm))
+        (let ((v (pvec-ref (pvec-ref rows (fx+ start i)) c)))
+          (if (and nullable (s/dw-val-null-p v))
+            (fill-f64 rows c nullable start (fx+ i 1) out (clear-null bm i n))
+            (let ((x (match v ((s/DwValF64 y) y) ((s/DwValF32 y) y) ((s/DwValI64 y) (f64 y)) ((s/DwValI32 y) (f64 y)) (_ 0.0))))
+              (fill-f64 rows c nullable start (fx+ i 1) (put-f64 out i x) bm)))))))
+
+  ;; Float and boolean columns share the same optional bitmap policy.
+  (def- fill-f32 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
+                  (out !f32-vec) (bm !i64-vec)) -> DwColChunk
+    (let ((n (f32-vec-len out)))
+      (if (fx>= i n) (ChunkF32 out (validity bm))
+        (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c))
+               (x (match v ((s/DwValF32 y) y) ((s/DwValF64 y) y) (_ 0.0))))
+          (fill-f32 rows c nullable start (fx+ i 1) (put-f32 out i x)
+                    (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm))))))
+
+  (def- fill-bool ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
+                   (out !u8-vec) (bm !i64-vec)) -> DwColChunk
+    (let ((n (u8-vec-len out)))
+      (if (fx>= i n) (ChunkBool out (validity bm))
+        (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c))
+               (x (match v ((s/DwValBool b) (if b 1 0)) (_ 0))))
+          (fill-bool rows c nullable start (fx+ i 1) (put-u8 out i x)
+                     (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm))))))
+
+  ;; Gather bytes directly into the final offsets and prefix buffers. No intermediate pvec of strings.
+  (def- fill-str ((is-bytes bool) (rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64)
+                  (i i64) (n i64) (off i64) (offs !i64-vec) (pfx !i64-vec) (acc (list str)) (bm !i64-vec)) -> DwColChunk
     (if (fx>= i n)
-      bm
-      (let ((ok (not (s/dw-val-null-p (pvec-ref (pvec-ref rows (fx+ start i)) c)))))
-        (rows-col-bitmap rows c start (fx+ i 1) n (dw-valid-set bm i ok)))))
-
-  ;; Populate i64-vec from rows[start..start+n) at col-idx.
-  (def- rows-col-i64 ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
-    (if (fx>= i n)
-      out
-      (let ((v (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
-                 ((s/DwValI64 x) x) ((s/DwValI32 x) x) ((s/DwValDec64 x _) x) (_ 0))))
-        (rows-col-i64 rows c start (fx+ i 1) n (i64-vec-set out i v)))))
-
-  ;; Populate i32-vec from rows[start..start+n) at col-idx.
-  (def- rows-col-i32 ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
-    (if (fx>= i n)
-      out
-      (let ((v (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
-                 ((s/DwValI32 x) x) ((s/DwValI64 x) x) (_ 0))))
-        (rows-col-i32 rows c start (fx+ i 1) n (i32-vec-set out i v)))))
-
-  ;; Build ordered f64 list from rows[start..start+i] backwards.
-  (def- rows-col-f64-list ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (let ((v (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
-                 ((s/DwValF64 x) x) ((s/DwValF32 x) x) ((s/DwValI64 x) (f64 x)) ((s/DwValI32 x) (f64 x)) (_ 0.0))))
-        (rows-col-f64-list rows c start (fx- i 1) (cons v acc)))))
-
-  ;; Populate f32-vec from rows[start..start+n) at col-idx.
-  (def- rows-col-f32 ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
-    (if (fx>= i n)
-      out
-      (let ((v (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
-                 ((s/DwValF32 x) x) ((s/DwValF64 x) x) (_ 0.0))))
-        (rows-col-f32 rows c start (fx+ i 1) n (f32-vec-set out i v)))))
-
-  ;; Populate u8-vec boolean column from rows[start..start+n) at col-idx.
-  (def- rows-col-bool ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let ((v (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
-                 ((s/DwValBool b) (if b 1 0)) (_ 0))))
-        (rows-col-bool rows c start (fx+ i 1) n (u8-vec-set out i v)))))
-
-  ;; Collect string values from rows[start..start+n) at col-idx into a pvec.
-  (def- rows-col-strs ((rows (pvec (pvec s/DwVal))) (c i64) (start i64) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
-    (if (fx>= i n)
-      acc
-      (let ((v (match (pvec-ref (pvec-ref rows (fx+ start i)) c)
-                 ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ ""))))
-        (rows-col-strs rows c start (fx+ i 1) n (pvec-push acc v)))))
+      (let ((os (i64-vec-set offs n off)) (bs (bytes-concat (reverse acc))) (valid (validity bm)))
+        (if is-bytes (ChunkBytes os bs valid) (ChunkStrView os bs pfx valid)))
+      (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c)) (st (val->str v)))
+        (fill-str is-bytes rows c nullable start (fx+ i 1) n (fx+ off (len st))
+                  (put-i64 offs i off) (put-i64 pfx i (s/dw-str-prefix7 st)) (cons st acc)
+                  (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm)))))
 
   ;; Build all columns [c..ncols) for a single chunk covering rows[start..start+n).
-  (def- build-chunk-cols ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (sdicts (pvec (? (pair (pvec str) (map str i64)))))
+  (def- build-chunk-cols ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (sdicts (list (? (pair (pvec str) (map str i64)))))
                           (start i64) (n i64) (c i64) (ncols i64) (acc (pvec DwColChunk))) -> DwChunk
     (if (fx>= c ncols)
       (make-dwchunk n acc)
       (let* ((cd (pvec-ref (s/dwschema-cols sc) c))
-             (col (build-col-from-rows (s/dwcoldef-type cd) (s/dwcoldef-nullable cd) rows c start n (pvec-ref sdicts c))))
-        (build-chunk-cols sc rows sdicts start n (fx+ c 1) ncols (pvec-push acc col)))))
+             (col (fill-col (s/dwcoldef-type cd) (s/dwcoldef-nullable cd) rows c start n (car sdicts))))
+        (build-chunk-cols sc rows (cdr sdicts) start n (fx+ c 1) ncols (pvec-push acc col)))))
 
   ;; Slice rows[pos..end) into 2,048-row chunks for one stripe sharing stripe-level dictionaries.
-  (def- build-stripe-chunks ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (sdicts (pvec (? (pair (pvec str) (map str i64)))))
+  (def- build-stripe-chunks ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (sdicts (list (? (pair (pvec str) (map str i64)))))
                              (pos i64) (end i64) (acc (pvec DwChunk))) -> (pvec DwChunk)
     (if (fx>= pos end)
       acc
@@ -1130,7 +1056,7 @@
       acc
       (let* ((rem (fx- total pos))
              (sn (if (fx> rem 65536) 65536 rem))
-             (sdicts (build-stripe-dicts sc rows pos (fx+ pos sn) 0 (s/dw-schema-col-count sc) (pvec-empty)))
+             (sdicts (build-stripe-dicts sc rows pos (fx+ pos sn) (fx- (s/dw-schema-col-count sc) 1) nil))
              (chs (build-stripe-chunks sc rows sdicts pos (fx+ pos sn) (pvec-empty)))
              (st (dw-stripe-from-chunks tbl sc chs n-bloom-blocks)))
         (build-stripes-loop tbl sc rows (fx+ pos sn) total n-bloom-blocks (pvec-push acc st)))))

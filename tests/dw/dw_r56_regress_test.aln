@@ -8,6 +8,7 @@
 (import dw.exec_scan :as es)
 (import dw.ref_eval :as re)
 (import dw.aql :as aql)
+(import dw.exec_agg :as ea)
 (import dw.aql_exec_agg :as av)
 (import dw.aql_exec_ext :as ext)
 (import dw.aql_exec_semi :as sj)
@@ -1087,6 +1088,188 @@
     (and (dw-reserved-words-ok) ddl-ok empty-plans-ok
          (dw-win-and-agg-guards-ok tabs s1) (dw-cte-guards-ok tabs s1))))
 
+;; Build 2*ng rows (g in 0..ng-1, nullable v) for partitioned COUNT(DISTINCT) regression checks.
+(def- cd-rows ((i i64) (ng i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i ng) acc
+    (let* ((v (if (fx= (fxmod i 3) 0) (s/DwValNull) (s/DwValI64 (fx+ 100 i))))
+           (r0 (pvec-push (pvec-push (pvec-empty) (s/DwValI64 i)) v))
+           (r1 (pvec-push (pvec-push (pvec-empty) (s/DwValI64 i)) (s/DwValI64 (fx+ 200 i)))))
+      (cd-rows (fx+ i 1) ng (pvec-push (pvec-push acc r0) r1)))))
+
+;; A nonpositive partition count is invalid even for part 0. In particular,
+;; hash mod -1 is always 0, so a missing range check would admit every group.
+(def- cd-mp-ok ((ng i64)) -> bool
+  (let* ((sc (th/schema-or-err "cd" (list (s/make-dwcoldef "g" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) t))))
+         (tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (cd-rows 0 ng (pvec-empty)) 0))
+         (pl0 (ext/dw-ext-plan-grp-cd tbl (pvec-push (pvec-empty) 0)
+                (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggCountDistinct) 1 nil "c"))))
+         (pl (if (null pl0) (error "cd plan") pl0))
+         (ch (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0))
+         (st (th/ok-or-err (ext/dw-ext-grp-cd-slice sc pl (pvec-push (pvec-empty) (cons ch nil)) 0 1)))
+         (neg (ext/dw-ext-grp-cd-finalize pl (ext/dw-ext-grp-cd-merge-part (list st) 0 -1)))
+         (none (ext/dw-ext-grp-cd-finalize pl (ext/dw-ext-grp-cd-merge-part (list st) 0 0)))
+         (oob (ext/dw-ext-grp-cd-finalize pl (ext/dw-ext-grp-cd-merge-part (list st) 1 1)))
+         (ok0 (ext/dw-ext-grp-cd-finalize pl (ext/dw-ext-grp-cd-merge-part (list st) 0 1))))
+    (and (null neg) (null none) (null oob) (fx= (length ok0) ng))))
+
+;; Differential check: vectorized projected ChunkF64 cells match scalar es/dw-eval-expr-row.
+(def- cast-ok ((rows (pvec (pvec s/DwVal))) (pcols (pvec c/DwColChunk))
+               (es (pvec p/DwExpr)) (r i64) (n i64)) -> bool
+  (if (fx>= r n) t
+    (let ((row (pvec-ref rows r)))
+      (and (equal (c/dw-col-val-at (s/DwF64) (pvec-ref pcols 0) r) (th/ok-or-err (es/dw-eval-expr-row (pvec-ref es 0) row)))
+           (equal (c/dw-col-val-at (s/DwF64) (pvec-ref pcols 1) r) (th/ok-or-err (es/dw-eval-expr-row (pvec-ref es 1) row)))
+           (equal (c/dw-col-val-at (s/DwF64) (pvec-ref pcols 2) r) (th/ok-or-err (es/dw-eval-expr-row (pvec-ref es 2) row)))
+           (cast-ok rows pcols es (fx+ r 1) n)))))
+
+;; Regression checks for nullable merge-part OOB partition, ExprCastF64 I32/I64 parity, and FixedF32/ListI64 0 coercion.
+(def- r3-regress () -> bool
+  (let* ((sb (s/dw-sbbf-make-table))
+         (cd-ok (and (cd-mp-ok 3) (cd-mp-ok 80)))
+         ;; ExprCastF64 over non-null I32 & I64: vectorized dw-ext-project-table vs scalar dw-eval-expr-row.
+         (psc (th/schema-or-err "cp" (list (s/make-dwcoldef "a" (s/DwI32) nil) (s/make-dwcoldef "b" (s/DwI64) nil))))
+         (prows (s/dw-pvec-from-list
+                  (list (s/dw-pvec-from-list (list (s/DwValI32 -7) (s/DwValI64 -9999999999)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 0) (s/DwValI64 123456789012)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 42) (s/DwValI64 7))))))
+         (ptbl (c/dw-build-table-from-rows sb psc prows 0))
+         (e0 (p/ExprCastF64 (p/ExprCol 0)))
+         (e1 (p/ExprCastF64 (p/ExprCol 1)))
+         (es (s/dw-pvec-from-list (list e0 e1 (p/ExprBin (p/BinMul) e0 e1))))
+         (pt (ext/dw-ext-project-table ptbl es (s/dw-pvec-from-list (list "a" "b" "m"))))
+         (ck (if (null pt) nil
+               (let ((pcols (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes pt) 0)) 0))))
+                 (cast-ok prows pcols es 0 3))))
+         ;; FixedF32 & ListI64 mistyped integer cells coerce to 0 while preserving nullable NULL bitmap.
+         (csc (th/schema-or-err "cc" (list (s/make-dwcoldef "a" (s/DwFixedF32 2) t)
+                                           (s/make-dwcoldef "b" (s/DwListI64) t)
+                                           (s/make-dwcoldef "c" (s/DwFixedF32 2) nil))))
+         (crows (s/dw-pvec-from-list
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 42) (s/DwValI32 7) (s/DwValI64 99)))
+                        (s/dw-pvec-from-list (list (s/DwValNull) (s/DwValNull) (s/DwValNull))))))
+         (ctbl (c/dw-build-table-from-rows sb csc crows 0))
+         (cch (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes ctbl) 0)) 0)))
+         (c0 (pvec-ref cch 0)) (c1 (pvec-ref cch 1)) (c2 (pvec-ref cch 2))
+         (comp-ok (and (fx= (c/dw-col-i64-at c0 0) 0) (fx= (c/dw-col-i64-at c1 0) 0) (fx= (c/dw-col-i64-at c2 0) 0)
+                       (c/dw-valid-get (c/dw-col-valid c0) 0) (not (c/dw-valid-get (c/dw-col-valid c0) 1))
+                       (c/dw-valid-get (c/dw-col-valid c1) 0) (not (c/dw-valid-get (c/dw-col-valid c1) 1))
+                       (null (c/dw-col-valid c2)))))
+    (and cd-ok ck comp-ok)))
+
+;; Integer cell i of a finalized row.
+(def- cell ((r (pvec s/DwVal)) (i i64)) -> i64 (match (pvec-ref r i) ((s/DwValI64 x) x) (_ -1000000)))
+
+;; Order-independent digest of (group, distinct count, CASE sum) rows.
+(def- cd-mix ((rows (list (pvec s/DwVal))) (a i64)) -> i64
+  (if (null rows) a
+    (let ((r (car rows)))
+      (cd-mix (cdr rows) (fx+ a (fx* (fx+ (cell r 0) 1) (fx+ (cell r 1) (fx* 1000 (cell r 2)))))))))
+
+;; Digest of partitions [i..n) of the merged states.
+(def- cd-parts ((pl ext/DwGrpCdPlan) (sts (list ext/DwGrpCdState)) (i i64) (n i64) (a i64)) -> i64
+  (if (fx>= i n) a (cd-parts pl sts (fx+ i 1) n (cd-mix (ext/dw-ext-grp-cd-finalize pl (ext/dw-ext-grp-cd-merge-part sts i n)) a))))
+
+;; Expected digest of ng <= 100 groups from cd-rows, where only the second value of a group reaches 200.
+(def- cd-want ((i i64) (ng i64) (cs i64) (a i64)) -> i64
+  (if (fx>= i ng) a
+    (cd-want (fx+ i 1) ng cs (fx+ a (fx* (fx+ i 1) (fx+ (if (fx= (fxmod i 3) 0) 1 2) (fx* 1000 cs)))))))
+
+;; Hashed COUNT(DISTINCT) with a CASE sum: one merge and every partitioning of three equal states agree.
+(def- cd-merge-ok ((ng i64)) -> bool
+  (let* ((sc (th/schema-or-err "cm" (list (s/make-dwcoldef "g" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) t))))
+         (tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (cd-rows 0 ng (pvec-empty)) 0))
+         (cs (p/ExprCase (p/PredCmp (p/CmpGe) (p/ExprCol 1) (p/ExprLit (s/DwValI64 200)))
+                         (p/ExprLit (s/DwValI64 5)) (p/ExprLit (s/DwValI64 0))))
+         (pl0 (ext/dw-ext-plan-grp-cd tbl (pvec-push (pvec-empty) 0)
+                (pvec-push (pvec-push (pvec-empty) (p/make-dwaggspec (p/AggCountDistinct) 1 nil "c"))
+                           (p/make-dwaggspec (p/AggSum) -1 cs "s"))))
+         (pl (if (null pl0) (error "cd case plan") pl0))
+         (ch (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0))
+         (st (th/ok-or-err (ext/dw-ext-grp-cd-slice sc pl (pvec-push (pvec-empty) (cons ch nil)) 0 1)))
+         (sts (list st st st))
+         (want (cd-want 0 ng 15 0)))
+    (and (fx= (cd-mix (ext/dw-ext-grp-cd-finalize pl (ext/dw-ext-grp-cd-merge sts)) 0) want)
+         (fx= (cd-parts pl sts 0 1 0) want) (fx= (cd-parts pl sts 0 2 0) want) (fx= (cd-parts pl sts 0 3 0) want)
+         (null (ext/dw-ext-grp-cd-finalize pl (ext/dw-ext-grp-cd-merge nil))))))
+
+;; One row per value.
+(def- one-col-rows ((vs (list s/DwVal))) -> (list (pvec s/DwVal))
+  (if (null vs) nil (cons (pvec-push (pvec-empty) (car vs)) (one-col-rows (cdr vs)))))
+
+;; True iff the aggregate over vs fails with an error containing want.
+(def- agg-err-ok ((op p/DwAggOp) (vs (list s/DwVal)) (want str)) -> bool (fx>= (string-find (agg-one op vs) want 0) 0))
+
+;; Result of one global aggregate over the values vs, or its error text.
+(def- agg-one ((op p/DwAggOp) (vs (list s/DwVal))) -> str
+  (match (ea/dw-exec-agg-general (one-col-rows vs) (pvec-empty)
+                                 (pvec-push (pvec-empty) (p/make-dwaggspec op 0 nil "x")))
+    ((res/Err er) (s/dw-err-msg er))
+    ((res/Ok rows)
+     (match (pvec-ref (car rows) 0)
+       (s/DwValNull "null")
+       ((s/DwValI64 x) (cat "i" (str x)))
+       ((s/DwValF64 x) (cat "f" (str x)))
+       ((s/DwValDec64 x sc) (cat "d" (str x) "/" (str sc)))
+       (_ "?")))))
+
+;; SUM and AVG share accumulators: results, integer to float promotion and each type error keep their exact text.
+(def- agg-num-ok () -> bool
+  (let* ((sum (p/AggSum)) (avg (p/AggAvg)) (i3 (s/DwValI64 3)) (j2 (s/DwValI32 2)) (f (s/DwValF64 0.5)) (nl (s/DwValNull))
+         (d (s/DwValDec64 125 2)) (d3 (s/DwValDec64 5 3)))
+    (and (equal (agg-one sum (list i3 nl j2)) "i5") (equal (agg-one avg (list i3 nl j2)) "f2.5")
+         (equal (agg-one sum (list i3 f j2)) "f5.5") (equal (agg-one sum (list f i3)) "f3.5")
+         (equal (agg-one sum (list d nl d)) "d250/2") (equal (agg-one avg (list d d)) "f1.25")
+         (equal (agg-one sum (list nl)) "null") (equal (agg-one avg nil) "null")
+         (equal (agg-one (p/AggMin) (list f nl)) "f0.5") (equal (agg-one (p/AggMax) (list j2 i3)) "i3")
+         (equal (agg-one (p/AggCount) (list nl i3)) "i1") (equal (agg-one (p/AggCountStar) (list nl i3)) "i2")
+         (equal (agg-one (p/AggCountDistinct) (list nl i3 i3 j2)) "i2")
+         (agg-err-ok sum (list d d3) "Dec64 scale mismatch in SUM")
+         (agg-err-ok avg (list d f) "cannot mix f64 into decimal AVG")
+         (agg-err-ok sum (list d (s/DwValF32 0.5)) "cannot mix f32 into decimal SUM")
+         (agg-err-ok avg (list f d) "cannot mix Dec64 and float in AVG")
+         (agg-err-ok sum (list i3 d) "incompatible SUM state for Dec64")
+         (agg-err-ok avg (list d i3) "incompatible AVG state for i64")
+         (agg-err-ok sum (list d j2) "incompatible SUM state for i32")
+         (agg-err-ok sum (list (s/DwValStr "x")) "SUM unsupported for non-numeric value"))))
+
+;; Regression checks for Q9 NULL-row boundaries, Bloom last-row insertion, and i32 zone non-strict sort flags.
+(def- r10-mutant-regress () -> bool
+  (let* ((btbl (s/dw-sbbf-make-table))
+         (sc (th/ok-or-err
+               (s/dw-make-schema "q9m"
+                 (s/dw-pvec-from-list
+                   (list (s/make-dwcoldef "u" (s/DwI64) nil) (s/make-dwcoldef "r" (s/DwI32) nil)
+                         (s/make-dwcoldef "c" (s/DwI32) nil) (s/make-dwcoldef "m" (s/DwF64) t)))
+                 (pvec-empty))))
+         (rows (s/dw-pvec-from-list
+                 (list (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValI32 0) (s/DwValI32 1) (s/DwValNull)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 20) (s/DwValI32 0) (s/DwValI32 2) (s/DwValNull)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 30) (s/DwValI32 0) (s/DwValI32 1) (s/DwValF64 5.0)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 -1) (s/DwValI32 0) (s/DwValI32 3) (s/DwValNull))))))
+         (tbl (c/dw-build-table-from-rows btbl sc rows 0))
+         (q9-ok (match (ea/dw-exec-q9-multi-nullable-group tbl 0 1 2 3 0 4 16)
+                  ((res/Ok tup)
+                   (let ((ca (at tup 0)) (cn (at tup 1)) (sm (at tup 2)))
+                     (and (fx= (i64-vec-ref ca 1) 2) (fx= (i64-vec-ref cn 1) 1) (f64= (f64-vec-ref sm 1) 5.0)
+                          (fx= (i64-vec-ref ca 2) 1) (fx= (i64-vec-ref cn 2) 0) (fx= (i64-vec-ref ca 3) 0))))
+                  ((res/Err _) nil)))
+         (bcol (c/ChunkI64 (i64-vec-from-list (list 101 202 303)) nil))
+         (bch (pvec-push (pvec-empty) (c/make-dwchunk 3 (pvec-push (pvec-empty) bcol))))
+         (bf (c/dw-sbbf-build-col btbl (s/DwI64) bch 0 128))
+         (bf-ok (and (not (null bf))
+                     (c/dw-sbbf-probe-u56 bf (s/dw-sbbf-hash-i64 btbl 101))
+                     (c/dw-sbbf-probe-u56 bf (s/dw-sbbf-hash-i64 btbl 303))
+                     (not (c/dw-sbbf-probe-u56 bf (s/dw-sbbf-hash-i64 btbl 999999)))))
+         (z-asc (c/dw-zone-build-i32 (i32-vec-from-list (list 1 2 2 3)) nil))
+         (z-desc (c/dw-zone-build-i32 (i32-vec-from-list (list 3 2 2 1)) nil))
+         (z-eq (c/dw-zone-build-i32 (i32-vec-from-list (list 2 2 2)) nil))
+         (z-uns (c/dw-zone-build-i32 (i32-vec-from-list (list 1 3 2)) nil))
+         (zm-ok (and (match z-asc ((c/IntZone mn mx nn nc fl) (and (fx= mn 1) (fx= mx 3) (fx= nn 4) (fx= nc 0) (fx= fl 5))) (_ nil))
+                     (match z-desc ((c/IntZone mn mx nn nc fl) (and (fx= mn 1) (fx= mx 3) (fx= nn 4) (fx= nc 0) (fx= fl 6))) (_ nil))
+                     (match z-eq ((c/IntZone mn mx nn nc fl) (and (fx= mn 2) (fx= mx 2) (fx= nn 3) (fx= nc 0) (fx= fl 7))) (_ nil))
+                     (match z-uns ((c/IntZone mn mx nn nc fl) (and (fx= mn 1) (fx= mx 3) (fx= nn 3) (fx= nc 0) (fx= fl 4))) (_ nil)))))
+    (and q9-ok bf-ok zm-ok)))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
   (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
@@ -1097,6 +1280,7 @@
            (sql-render-reserved-and-fail-closed-regress)
            (cd-and-semi-hardening-regress)
            (exec-helper-smoke) (p2-multijoin-regress)
-           (aql-wire-regress))
+           (aql-wire-regress) (r3-regress) (cd-merge-ok 3) (cd-merge-ok 90) (agg-num-ok)
+           (r10-mutant-regress))
     "DW_R56_OK ALL_TESTS_PASSED"
     "FAIL dw r56"))
