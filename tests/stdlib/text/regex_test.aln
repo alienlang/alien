@@ -630,18 +630,105 @@
         (let ((prefix "GET /api/v2/users"))
           (fg (cat prefix "/(\\d+)") (cat (th/rep-joined "GET /static/app.js HTTP/1.1\n" 30 "") prefix "/42 HTTP/1.1\n"))))))
 
-;; Direct hostile boundary checks for regex_dfa exported kernels (empty DFA, short mem, OOB pos, short pre).
+;; Checks every lane with UTF-8 delimiters and high bytes whose low seven bits alias ASCII digits.
+(def- t-range-lanes ((re rx/Regex) (lane i64) (tl th/Tally)) -> th/Tally
+  (if (fx>= lane 16) tl
+    (let* ((high (cat (bytes-byte 176) (bytes-byte 185) (bytes-byte 195) (bytes-byte 169)))
+           (pad (cat (th/rep-joined high 128 "") (th/rep-joined "/" lane "")))
+           (run (th/rep-joined "9" (fx+ 17 lane) ""))
+           (hay (cat pad run high "3")) (st (len pad)) (e (fx+ st (len run)))
+           (m (rx/regex-find-at re hay 256)) (m2 (rx/regex-find-at re hay (fx+ st 1)))
+           (label (cat "ASCII range lane " (str lane))))
+      (t-range-lanes re (fx+ lane 1)
+        (->> tl
+          (th/ckb label (and m (fx= (rx/regexmatch-start m) st) (fx= (rx/regexmatch-end m) e)))
+          (th/ckb (cat label " nonzero start") (and m2 (fx= (rx/regexmatch-start m2) (fx+ st 1)) (fx= (rx/regexmatch-end m2) e)))
+          (th/ckb (cat label " split") (equal (list pad high "") (rx/regex-split re hay)))
+          (th/ckb (cat label " full") (and (rx/regex-full-match-p re run) (not (rx/regex-full-match-p re (cat run ":"))))))))))
+
+;; Checks every lane with signed partner deltas, near-miss binary bytes and a hard logical end.
+(def- t-pair-lanes ((lane i64) (tl th/Tally)) -> th/Tally
+  (if (fx>= lane 16) tl
+    (let* ((ff (bytes-byte 255)) (nul (bytes-byte 0))
+           (decoys (th/rep-joined ff (fx+ 2 lane) ""))
+           (tail (th/rep-joined ff 20 ""))
+           (s (cat decoys nul tail)) (j (len decoys)) (n (len s))
+           (far-prefix (cat (th/rep-joined ff (fx+ 9 lane) "") (bytes-byte 1) (bytes-byte 128)))
+           (far (cat far-prefix nul tail)) (k (len far-prefix)) (nf (len far)))
+      (t-pair-lanes (fx+ lane 1)
+        (->> tl
+          (th/ckb "prefilter partner after candidate" (fx= (dfa/dfa-find-byte-pair s 0 n 255 0 1) (fx- j 1)))
+          (th/ckb "prefilter partner before candidate" (fx= (dfa/dfa-find-byte-pair s 0 n 255 0 -1) (fx+ j 1)))
+          (th/ckb "prefilter partner outside logical end" (fx= (dfa/dfa-find-byte-pair s 0 j 255 0 1) -1))
+          (th/ckb "prefilter partner past start" (fx= (dfa/dfa-find-byte-pair s j n 255 0 1) -1))
+          (th/ckb "prefilter far partner after near misses" (fx= (dfa/dfa-find-byte-pair far 0 nf 255 0 10) (fx- k 10)))
+          (th/ckb "prefilter far partner before candidate" (fx= (dfa/dfa-find-byte-pair far 0 nf 255 0 -10) (fx+ k 10))))))))
+
+;; Checks decoys at every spacing from 1 to 41 bytes, which moves the scan between its native and block loops.
+(def- t-pair-spacing ((gap i64) (tl th/Tally)) -> th/Tally
+  (if (fx> gap 40) tl
+    (let* ((decoys (th/rep-joined (cat "Q" (th/rep-joined "." gap "")) 12 "")) (k (len decoys))
+           (after (cat decoys "QX")) (before (cat decoys "XQ")))
+      (t-pair-spacing (fx+ gap 1)
+        (->> tl
+          (th/ckb "prefilter spaced decoys then partner after" (fx= (dfa/dfa-find-byte-pair after 0 (len after) 81 88 1) k))
+          (th/ckb "prefilter spaced decoys then partner before" (fx= (dfa/dfa-find-byte-pair before 0 (len before) 81 88 -1) (fx+ k 1)))
+          (th/ckb "prefilter spaced decoys miss" (fx= (dfa/dfa-find-byte-pair decoys 0 k 81 88 1) -1)))))))
+
+;; Checks hits just before, at and after the 4096-byte scan window edge, behind a gap or dense decoys.
+;; tests/run_pkg_test.aln runs decoy misses under a sandbox step limit that quadratic fuel would exceed.
+(def- t-pair-windows ((k i64) (tl th/Tally)) -> th/Tally
+  (if (fx> k 4114) tl
+    (let* ((gap (cat (th/rep-joined "." k "") "QX")) (dense (cat (th/rep-joined "Q" k "") "X")))
+      (t-pair-windows (fx+ k 1)
+        (->> tl
+          (th/ckb "prefilter hit after a long gap" (fx= (dfa/dfa-find-byte-pair gap 0 (len gap) 81 88 1) k))
+          (th/ckb "prefilter gap without a partner" (fx= (dfa/dfa-find-byte-pair gap 0 (fx+ k 1) 81 88 1) -1))
+          (th/ckb "prefilter hit after dense decoys" (fx= (dfa/dfa-find-byte-pair dense 0 (len dense) 81 88 1) (fx- k 1)))
+          (th/ckb "prefilter dense decoys miss" (fx= (dfa/dfa-find-byte-pair dense 0 k 81 88 1) -1)))))))
+
+;; Checks short and empty tails, range endpoints, anchoring and captures after many cached transitions.
+(def- t-wide-scans ((tl th/Tally)) -> th/Tally
+  (let* ((digits (re "[0-9]+")) (s (th/rep-joined "ab" 160 ""))
+         (hit (cat s "123\n")) (bad (cat s "123!")) (decoys (th/rep-joined "Q" 20000 "")))
+    (->> (t-pair-windows 4078 (t-pair-spacing 0 (t-pair-lanes 0 (t-range-lanes digits 0 tl))))
+      (th/ckb "dense decoys match-p miss" (not (mp "[xy]Q[xy]X" decoys)))
+      (th/ck "dense decoys then match" "20000,20004" (fg "[xy]Q[xy]X" (cat decoys "xQyX")))
+      (th/ckb "prefix alternation match-p hit" (mp "status=(WARN|ERR)" (cat s " status=OK status=ERR")))
+      (th/ckb "prefix alternation match-p rejects other suffix" (not (mp "status=(WARN|ERR)" (cat s " status=OK status=WAR"))))
+      (th/ckb "prefix alternation match-p miss without prefix" (not (mp "status=(WARN|ERR)" s)))
+      (th/ckb "empty class and partner searches" (and (not (rx/regex-match-p digits "")) (fx= (dfa/dfa-find-byte-pair "" 0 0 0 0 0) -1)))
+      (th/ck "short scalar tail with NUL" "1,3" (fg "[\\x00-\\x1f]+" (cat " " (bytes-byte 0) (bytes-byte 31) "!")))
+      (th/ck "ASCII endpoints and high byte" "1,3" (fg "[\\x00-\\x7f]+" (cat (bytes-byte 128) (bytes-byte 0) (bytes-byte 127) (bytes-byte 255))))
+      (th/ck "noncontiguous class fallback" "1,4" (fg "[a0-9]+" (cat (bytes-byte 255) "0a9A")))
+      (th/ckb "same-position partner" (fx= (dfa/dfa-find-byte-pair "xxxA" 0 4 65 65 0) 3))
+      (th/ckb "long early DFA acceptance before final newline" (mp "^(?:ab)+(\\d+)$" hit))
+      (th/ckb "long full DFA rejects final newline" (not (fm "^(?:ab)+(\\d+)$" hit)))
+      (th/ckb "long early DFA miss" (not (mp "^(?:ab)+(\\d+)$" bad)))
+      (th/ckb "prefiltered DFA keeps nonword left context" (mp "\\bfoo\\d+$" (cat s " foo123\n")))
+      (th/ckb "prefiltered DFA keeps word left context" (not (mp "\\bfoo\\d+$" (cat s "foo123\n"))))
+      (th/ckb "anchored DFA rejects late literal" (not (mp "^foo\\d+$" (cat s " foo123\n"))))
+      (th/ck "long cached DFA span and capture" "0,323 320,323" (fg "^(?:ab)+(\\d+)$" hit)))))
+
+;; Direct hostile boundary checks for regex_dfa exported kernels (empty DFA, short mem, OOB pos, start past a
+;; final newline, short pre).
 (def- t-dfa-hostile ((tl th/Tally)) -> th/Tally
   (let* ((empty-d (dfa/dfa-empty))
          (m0 (dfa/dfa-setup empty-d (i32-vec-make 0 0) 0 nil))
          (m1 (dfa/dfa-find empty-d "abc" (i32-vec-make 0 0) 0 nil))
          (m2 (dfa/dfa-match-start empty-d "abc" (i32-vec-make 0 0) 2 0))
+         (word-d (dfa/dfa-of (match (sx/compile-pattern "[a-z]+") ((r/Ok v) v) ((r/Err e) (error e)))))
          (k3 (dfa/dfa-find-kind3 "abc" "b" 98 "x" 0 3 1 -1 -1))
          (k3-oob (dfa/dfa-find-kind3 "abc" "b" 98 "" -1 99 0 -1 -1)))
     (->> tl
       (th/ck "dfa-setup short mem no-op" "0" (str (i32-vec-len m0)))
       (th/ck "dfa-find empty dfa/mem no-op" "0" (str (i32-vec-len m1)))
       (th/ck "dfa-match-start empty dfa/mem no-op" "0" (str (i32-vec-len m2)))
+      (th/ckb "dfa-yes-no empty dfa returns nil" (not (or (dfa/dfa-yes-no empty-d "abc" nil) (dfa/dfa-yes-no empty-d "abc" t))))
+      (th/ckb "dfa-yes-no empty dfa and subject returns nil" (not (or (dfa/dfa-yes-no empty-d "" nil) (dfa/dfa-yes-no empty-d "" t))))
+      (th/ckb "dfa-yes-no-from empty dfa returns nil" (not (dfa/dfa-yes-no-from empty-d "abc" 2 nil)))
+      (th/ckb "dfa-yes-no-from hit before a final newline" (dfa/dfa-yes-no-from word-d "abc\n" 2 nil))
+      (th/ckb "dfa-yes-no-from start past a final newline" (not (dfa/dfa-yes-no-from word-d "abc\n" 4 nil)))
       (th/ck "dfa-find-kind3 short pre returns -1" "-1" (str k3))
       (th/ck "dfa-find-kind3 OOB bounds returns -1" "-1" (str k3-oob)))))
 
@@ -667,6 +754,7 @@
          (th/ck "forged regex replace safe" "aaa" (rx/regex-replace frx "aaa" "b"))
          (th/ck "forged regex split safe" "1" (str (length (rx/regex-split frx "aaa")))))))))
 
+;; Runs every group and reports the check count, or the labels of the failed checks.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil)
               (t-literals)
@@ -689,6 +777,7 @@
               (t-wasm-stack)
               (t-speed-regress)
               (t-review-fallbacks)
+              (t-wide-scans)
               (t-dfa-hostile)
               (t-forged-regex))))
     (if (null (th/tally-fails tl))

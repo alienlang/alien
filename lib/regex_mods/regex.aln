@@ -31,7 +31,8 @@
   (struct AltSeq (alts (vec str)) (sep str) (sft i32-vec) (meta i64) (am i32-vec) (lut str))
   ;; Compiled pattern: source, (op, a, b) NFA program, 256-byte class tables, state and group counts, first-byte
   ;; prefilter, anchoring, literal prefix, fixed match length (-1 if variable), pure exact literal ("" if none),
-  ;; pure multi-literal alternation (#() if none), greedy single-class plus tag (-1 none, -2 \b\w+\b, >=0 ctab off),
+  ;; pure multi-literal alternation (#() if none), greedy single-class plus tag (-1 none, -2 \b\w+\b,
+  ;; 0..2^20-1 class table offset, >=2^20 packed ASCII range),
   ;; small 2..3-byte SIMD first-byte set, full PfSpec, fixed capture offsets, prefilter kind, optional one-pass DFA,
   ;; the DFA context, fixed-template checks, and optional AltSeq fast plan.
   (struct Regex (pattern str) (prog i64-vec) (ctab str) (nstates i64) (group-count i64) (pf str) (pf1 i64)
@@ -210,14 +211,6 @@
                 (not (and (fx= pos noempty) (fx= (at mem (fx+ (fx+ l (at mem 5)) (fx* i (at mem 4)))) pos))))
            (take-match mem l i))
           (t (step prog ctab s mem pos c l cl nl ncl (fx+ i 1) noempty sp gen))))))
-  ;; Finds first occurrence of byte b1 at or after from where s[j + d2] == b2 (for kind-2 partner checks).
-  (def- pf-find-b1-b2 ((s str) (from i64) (n i64) (b1 i64) (b2 i64) (d2 i64)) -> i64
-    (if (fx>= from n) -1
-      (let ((j (bytes-find-byte s from b1)))
-        (if (fx< j 0) -1
-          (let ((p2 (fx+ j d2)))
-            (if (and (fx< p2 n) (or (fx>= d2 0) (fx>= p2 0)) (fx= (byte s p2) b2)) j
-              (pf-find-b1-b2 s (fx+ j 1) n b1 b2 d2)))))))
   ;; Walks backward from k down to pos while s[k - 1] belongs to the 256-byte prefix charset table pre.
   (def- pf-back-prefix ((s str) (pre str) (k i64) (pos i64)) -> i64
     (if (and (fx> k pos) (fx= (byte pre (byte s (fx- k 1))) 1))
@@ -253,7 +246,7 @@
                 (if (fx>= need n) -1
                   (let* ((pl (sx/pfspec-lit pfs)) (b2 (sx/pfspec-b2 pfs))
                          (j (cond ((fx>= (len pl) 2) (string-find s pl need))
-                                  ((fx>= b2 0) (pf-find-b1-b2 s need n (sx/pfspec-b1 pfs) b2 (sx/pfspec-d2 pfs)))
+                                  ((fx>= b2 0) (dfa/dfa-find-byte-pair s need n (sx/pfspec-b1 pfs) b2 (sx/pfspec-d2 pfs)))
                                   (t (bytes-find-byte s need (sx/pfspec-b1 pfs))))))
                     (if (fx< j 0) -1 (let ((q0 (fx- j (sx/pfspec-max pfs)))) (if (fx> q0 pos) q0 pos)))))))
              ((and (fx= kind 3) (not idle))
@@ -671,13 +664,17 @@
   ;; True when ctab[off..off+256) is the exact ASCII word-byte class [A-Za-z0-9_].
   (def- word-table-p ((ctab str) (off i64) (b i64)) -> bool
     (cond ((fx>= b 256) t) ((fx= (byte ctab (fx+ off b)) (if (word-byte-p b) 1 0)) (word-table-p ctab off (fx+ b 1))) (t nil)))
-  ;; Detects greedy C+ (returns ctab offset >= 0) or \b\w+\b (returns -2) from compiled NFA bytecode, else -1.
+  ;; Encodes a greedy C+ class as its table offset or (1<<20)|(lo<<8)|hi for an exact ASCII range.
+  (def- cls-plus-plan ((ctab str) (off i64)) -> i64
+    (let* ((enc (ftmpl-cls-enc ctab off 0 0 -1 -1 0)) (lo (fxshr enc 8)) (hi (fx+ lo (fxand enc 255))))
+      (if (and (fx>= enc 0) (fx< hi 128)) (fxor 1048576 (fxor (fxshl lo 8) hi)) off)))
+  ;; Detects greedy C+ or \b\w+\b (tag -2) from compiled NFA bytecode, else -1.
   (def- detect-cls-plus ((code i64-vec) (ctab str) (m i64) (ng i64) (elit str)) -> i64
     (cond
       ((or (fx> ng 0) (fx> (len elit) 0)) -1)
       ((and (fx= m 5) (fx= (at code 0) 5) (fx= (at code 1) 0) (fx= (at code 3) 1) (fx= (at code 5) 2)
             (fx= (at code 6) 4) (fx= (at code 7) 1) (fx= (at code 8) 3) (fx= (at code 9) 5) (fx= (at code 10) 1)
-            (fx= (at code 12) 2)) (at code 4))
+            (fx= (at code 12) 2)) (cls-plus-plan ctab (at code 4)))
       ((and (fx= m 7) (fx= (at code 0) 5) (fx= (at code 1) 0) (fx= (at code 3) 6) (fx= (at code 4) 5)
             (fx= (at code 6) 1) (fx= (at code 8) 3) (fx= (at code 9) 4) (fx= (at code 10) 2) (fx= (at code 11) 4)
             (fx= (at code 12) 6) (fx= (at code 13) 5) (fx= (at code 15) 5) (fx= (at code 16) 1) (fx= (at code 18) 2)
@@ -686,8 +683,6 @@
   ;; First offset >= i in s[0..n) that is an ASCII word byte, or n (single LUT load per byte).
   (def- word-skip-out-l ((s str) (i i64) (n i64) (lut str)) -> i64
     (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) i) (t (word-skip-out-l s (fx+ i 1) n lut))))
-  ;; First offset >= i in s[0..n) that is an ASCII word byte, or n.
-  (def- word-skip-out ((s str) (i i64) (n i64)) -> i64 (word-skip-out-l s i n (word-lut)))
   ;; First offset >= i in s[0..n) that is NOT an ASCII word byte, or n, by one word-LUT load per byte.
   (def- word-skip-in-lut ((s str) (i i64) (n i64) (lut str)) -> i64
     (cond ((fx>= i n) n) ((fx= (byte lut (byte s i)) 1) (word-skip-in-lut s (fx+ i 1) n lut)) (t i)))
@@ -737,18 +732,51 @@
       ((fx>= i n) n)
       ((fx= (byte ctab (fx+ off (byte s i))) 1) (cls-skip-in ctab off s (fx+ i 1) n))
       (t i)))
-  ;; First match start >= pos for cls-plus tag cp (-2 = \b\w+\b, >= 0 = C+ at ctab[cp]), or n if none.
+  ;; Tests a byte against the encoded inclusive range using one unsigned-width comparison.
+  (defmacro in-range? (b lo hi)
+    `(fx<= (fxand (fx- ,b ,lo) 255) (fx- ,hi ,lo)))
+  ;; Gives one high bit per nonmember. Clearing high bits before adding prevents inter-lane carries.
+  (defmacro range-bad4 (s i above-lo above-hi)
+    `(let* ((rb-word# (bytes-u32-at ,s ,i)) (rb-low# (fxand rb-word# 2139062143)))
+       (fxand (fxor rb-word# (fxor (fxxor (fx+ rb-low# ,above-lo) -1) (fx+ rb-low# ,above-hi))) 2155905152)))
+  ;; Leaves the final partial block to exact scalar byte checks.
+  (def- range-tail ((s str) (i i64) (n i64) (ends i64) (inside bool)) -> i64
+    (cond ((fx>= i n) n)
+          ((eq (in-range? (byte s i) (fxshr ends 8) (fxand ends 255)) inside) i)
+          (t (range-tail s (fx+ i 1) n ends inside))))
+  ;; Tests eight lanes per iteration in two fixnum words, without boxing a 64-bit mask.
+  (def- range-skip-loop ((s str) (i i64) (n i64) (mode i64) (lo-add i64) (hi-add i64)) -> i64
+    (if (fx> (fx+ i 8) n) (range-tail s i n (fxand mode 65535) (fx>= mode 65536))
+      (let* ((flip (if (fx>= mode 65536) 2155905152 0))
+             (hit (fxxor (range-bad4 s i lo-add hi-add) flip)))
+        (if (fx> hit 0) (fx+ i (fxshr (i64-ctz hit) 3))
+          (let* ((p (fx+ i 4)) (hit2 (fxxor (range-bad4 s p lo-add hi-add) flip)))
+            (if (fx> hit2 0) (fx+ p (fxshr (i64-ctz hit2) 3))
+              (range-skip-loop s (fx+ i 8) n mode lo-add hi-add)))))))
+  ;; Finds the first byte with desired membership in a compiled ASCII range.
+  (def- range-skip ((s str) (i i64) (n i64) (cp i64) (inside bool)) -> i64
+    (let* ((ends (fxand cp 65535)) (lo (fxshr ends 8)) (hi (fxand ends 255)))
+      (cond ((fx>= i n) n)
+            ((eq (in-range? (byte s i) lo hi) inside) i)
+            ((fx> (fx+ i 8) n) (range-tail s (fx+ i 1) n ends inside))
+            (t (range-skip-loop s i n (fx+ ends (if inside 65536 0))
+                               (fx* (fx- 128 lo) 16843009) (fx* (fx- 127 hi) 16843009))))))
+  ;; First match start >= pos for a class-plus plan, or n if none.
   (def- cls-next-start ((ctab str) (cp i64) (s str) (pos i64) (n i64)) -> i64
-    (if (fx= cp -2)
-      (let* ((lut (word-lut))
-             (p0 (if (and (fx> pos 0) (fx< pos n) (fx= (byte lut (byte s (fx- pos 1))) 1))
-                   (word-skip-in-l s pos n lut)
-                   pos)))
-        (word-skip-out-l s p0 n lut))
-      (cls-skip-out ctab cp s pos n)))
-  ;; End of a cls-plus run starting at st < n.
+    (cond
+      ((fx= cp -2)
+       (let* ((lut (word-lut))
+              (p0 (if (and (fx> pos 0) (fx< pos n) (fx= (byte lut (byte s (fx- pos 1))) 1))
+                    (word-skip-in-l s pos n lut)
+                    pos)))
+         (word-skip-out-l s p0 n lut)))
+      ((fx>= cp 1048576) (range-skip s pos n cp t))
+      (t (cls-skip-out ctab cp s pos n))))
+  ;; End of a class-plus run beginning at a byte already known to belong to the class.
   (def- cls-run-end ((ctab str) (cp i64) (s str) (st i64) (n i64)) -> i64
-    (if (fx= cp -2) (word-skip-in-l s (fx+ st 1) n (word-lut)) (cls-skip-in ctab cp s (fx+ st 1) n)))
+    (cond ((fx= cp -2) (word-skip-in-l s (fx+ st 1) n (word-lut)))
+          ((fx>= cp 1048576) (range-skip s (fx+ st 1) n cp nil))
+          (t (cls-skip-in ctab cp s (fx+ st 1) n))))
   ;; Collects all maximal word runs for \b\w+\b in one tight leaf scan (preloads LUT once, inlines single-delimiter hop).
   (def- word-find-all ((s str) (pos i64) (n i64) (lut str) (acc (list RegexMatch))) -> (list RegexMatch)
     (let ((st (if (and (fx< pos n) (fx= (byte lut (byte s pos)) 1)) pos (word-skip-out-l s pos n lut))))
@@ -759,10 +787,16 @@
     (let ((st (cls-skip-out ctab off s pos n)))
       (if (fx>= st n) (reverse acc)
         (let ((e (cls-skip-in ctab off s (fx+ st 1) n))) (cls-find-all ctab off s (fx+ e 1) n (cons (mk-rm0 st e s) acc))))))
+  ;; Collects maximal ASCII range runs using checked SWAR scans and no DFA memory.
+  (def- range-find-all ((s str) (cp i64) (pos i64) (n i64) (acc (list RegexMatch))) -> (list RegexMatch)
+    (let ((st (range-skip s pos n cp t)))
+      (if (fx>= st n) (reverse acc)
+        (let ((e (range-skip s (fx+ st 1) n cp nil)))
+          (range-find-all s cp (fx+ e 1) n (cons (mk-rm0 st e s) acc))))))
   ;; Splits s on up to limit maximal cls-plus runs without DFA allocation.
   (def- cls-split-loop ((ctab str) (cp i64) (s str) (pos i64) (n i64) (limit i64) (last i64) (acc (list str))) -> (list str)
     (if (or (fx= limit 0) (fx>= pos n)) (reverse (cons (sub s last n) acc))
-      (let ((st (if (fx= cp -2) (word-skip-out s pos n) (cls-skip-out ctab cp s pos n))))
+      (let ((st (cls-next-start ctab cp s pos n)))
         (if (fx>= st n) (reverse (cons (sub s last n) acc))
           (let ((e (cls-run-end ctab cp s st n)))
             (cls-split-loop ctab cp s (fx+ e 1) n (fx- limit 1) e (cons (sub s last st) acc)))))))
@@ -1143,16 +1177,16 @@
         (if (and (fx< st 67108864) (fx<= mlen 254))
           (cons (fxor 1 (fxor (fxshl st 2) (fxor (fxshl mlen 28) (fxor (fxshl fl 36) (fxshl mlen 44))))) s)
           (vec st e (put (put (i64-vec-make 2 0) 0 (fx+ st fl)) 1 e) s)))))
-  ;; Finds first PfxAlt match >= pos in s (zero DFA/mem allocation; all hot fields hoisted in loop phis!).
-  (def- pfxalt-find-one ((s str) (alts (vec str)) (sep str) (flit str) (meta i64) (pos i64) (from i64)) -> (? RegexMatch)
+  ;; Finds the first prefix-alternation span; the predicate can use it without constructing a match object.
+  (def- pfxalt-span ((s str) (alts (vec str)) (sep str) (flit str) (meta i64) (pos i64) (from i64)) -> (values i64 i64)
     (let ((j (if (fx= (string-length sep) 0) -1 (string-find s sep from))))
-      (if (fx< j 0) nil
+      (if (fx< j 0) (values -1 -1)
         (let* ((mn (fxand meta 127)) (st (fx- j mn)) (fl (fxand (fxshr meta 7) 127)))
           (if (or (fx< st pos) (and (fx= (fxand (fxshr meta 15) 1) 0) (not (string-eq-at s st flit))))
-            (pfxalt-find-one s alts sep flit meta pos (fx+ j 1))
+            (pfxalt-span s alts sep flit meta pos (fx+ j 1))
             (let ((e (pfxalt-hit s alts 0 (vec-len alts) (fx+ st fl))))
-              (if (fx>= e 0) (pfxalt-mk st e fl (fxand (fxshr meta 14) 1) s)
-                (pfxalt-find-one s alts sep flit meta pos (fx+ j 1)))))))))
+              (if (fx>= e 0) (values st e)
+                (pfxalt-span s alts sep flit meta pos (fx+ j 1)))))))))
   ;; Direct zero-DFA SIMD find-all loop for PfxAlt patterns (LIT+(A0|...|Ak), 0..1 group, hoisted loop phis!).
   (def- pfxalt-find-all ((s str) (alts (vec str)) (sep str) (flit str) (meta i64) (pos i64) (from i64)
                          (acc (list RegexMatch))) -> (list RegexMatch)
@@ -1500,7 +1534,10 @@
           (pf (regex-pf re)) (pf1 (regex-pf1 re)) (cp (regex-cls-plus re)) (ctab (regex-ctab re)))
       (and (fx>= m 1) (fx<= m (fx+ (max-states) 1)) (fx>= ng 0) (fx<= ng (max-groups))
            (or (fx= (len pf) 0) (fx= (len pf) 256)) (fx>= pf1 -1) (fx<= pf1 255)
-           (or (fx= cp -1) (fx= cp -2) (and (fx>= cp 0) (fx<= (fx+ cp 256) (len ctab))))
+           (or (fx= cp -1) (fx= cp -2)
+               (and (fx>= cp 0) (fx< cp 1048576) (fx<= (fx+ cp 256) (len ctab)))
+               (and (fx>= cp 1048576) (fx< cp 1081344) (fx< (fxand cp 255) 128)
+                    (fx<= (fxand (fxshr cp 8) 127) (fxand cp 127))))
            (or (fx> (len elit) 0) (fx>= (len (regex-prog re)) (fx* 3 m))))))
   ;; Yes/no search of re over s: exact-literal, pure-alternation, and single-class-plus shortcuts, zero-alloc
   ;; generalized SIMD prefilter rejection, lazy DFA for long subjects, else compact zero-slot Pike VM.
@@ -1511,7 +1548,9 @@
           ((fx> (len elit) 0) (if full (equal s elit) (fx>= (lit-find s elit 0) 0)))
           ((fx> (len alts) 0) (if full (alt-full-match-p s alts 0 (len alts)) (alt-match-p s alts 0 (len alts))))
           ((not (fx= cp -1))
-           (if full (and (fx> n 0) (fx= (if (fx= cp -2) (word-skip-in s 0 n) (cls-skip-in (regex-ctab re) cp s 0 n)) n))
+           (if full (and (fx> n 0) (fx= (cond ((fx= cp -2) (word-skip-in s 0 n))
+                                             ((fx>= cp 1048576) (range-skip s 0 n cp nil))
+                                             (t (cls-skip-in (regex-ctab re) cp s 0 n))) n))
              (fx< (cls-next-start (regex-ctab re) cp s 0 n) n)))
           (full
            (cond ((not (full-match-possible-p re s n)) nil)
@@ -1520,10 +1559,11 @@
           (t (let ((asq (regex-altseq re)))
                (if (and (not (null asq)) (fx< (len (altseq-lut asq)) 256))
                  (let ((meta (altseq-meta asq)))
-                   (not (null (pfxalt-find-one s (altseq-alts asq) (altseq-sep asq) (altseq-lut asq) meta 0 (fxand meta 127)))))
+                   (bind ((_st i64) (e i64)) (pfxalt-span s (altseq-alts asq) (altseq-sep asq) (altseq-lut asq) meta 0 (fxand meta 127))
+                     (fx>= e 0)))
                  (let ((q (prefilter-pos re s 0 n)))
                    (cond ((fx< q 0) nil)
-                         ((fx>= n (dfa-min-input)) (dfa/dfa-yes-no (regex-dfa re) s nil))
+                         ((fx>= n (dfa-min-input)) (dfa/dfa-yes-no-from (regex-dfa re) s q nil))
                          (t (pike-yes-no re s n q nil)))))))))))
   ;; True when re matches somewhere in s.
   (def regex-match-p ((re Regex) (s str)) -> bool (yes-no re s nil))
@@ -1544,7 +1584,8 @@
                (if (fx>= st n) nil (mk-rm0 st (cls-run-end (regex-ctab re) cp s st n) s))))
             ((and (not (null asq)) (fx< (len (altseq-lut asq)) 256))
              (let ((meta (altseq-meta asq)))
-               (pfxalt-find-one s (altseq-alts asq) (altseq-sep asq) (altseq-lut asq) meta start (fx+ start (fxand meta 127)))))
+               (bind ((st i64) (e i64)) (pfxalt-span s (altseq-alts asq) (altseq-sep asq) (altseq-lut asq) meta start (fx+ start (fxand meta 127)))
+                 (if (fx< e 0) nil (pfxalt-mk st e (fxand (fxshr meta 7) 127) (fxand (fxshr meta 14) 1) s)))))
             (t (let ((q (prefilter-pos re s start n)))
                  (if (fx< q 0) nil
                    (let* ((k (slot-count re)) (sr (srch-for re s k)) ((mem !i32-vec) (srch-search sr (srch-mem sr) q -1)))
@@ -1561,6 +1602,7 @@
           ((fx> (len alts) 0)
            (let ((k (len alts))) (alt-find-all-loop s alts k (alt-init-posv s alts 0 0 k (i64-vec-make (fx+ k 2) -1)) 0 nil)))
           ((fx= cp -2) (word-find-all s 0 n (word-lut) nil))
+          ((fx>= cp 1048576) (range-find-all s cp 0 n nil))
           ((fx>= cp 0) (cls-find-all (regex-ctab re) cp s 0 n nil))
           ((not (null asq))
            (let ((meta (altseq-meta asq)) (lut (altseq-lut asq)))

@@ -32,7 +32,7 @@
 ;;;   regex regex suite and the differential corpus suite pinned to the previous engine's results
 ;;;         (tests/stdlib/text/regex_diff_test.aln) (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64,
 ;;;         [SKIP] without it), the ReDoS and DFA throughput wall-clock guards (tests/stdlib/text/regex_redos_test.aln,
-;;;         tests/stdlib/text/regex_perf_time.aln, --caps io) and the replace-all/escape heap bound
+;;;         tests/stdlib/text/regex_perf_time.aln, --caps io), the prefilter's sandbox fuel limit and the replace-all/escape heap bound
 ;;;         (tests/stdlib/text/regex_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB)
 ;;;   deflate  deflate zlib/DEFLATE/gzip suite (--strict-types --caps none; also aarch64-linux -O2 under
 ;;;         qemu-aarch64), a zero-caps compile check of deflate, compression ratios on real files passed with
@@ -1188,6 +1188,26 @@
   (run-a64-file repo-dir alien tmp-dir nil (cat "[SKIP] " label " aarch64 -O2: qemu-aarch64 not found")
     (cat label "_a64") (cat label " build aarch64 -O2") (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") file
     (cat label " aarch64 -O2 (qemu-aarch64)") "main" marker tally))
+
+;; Runs the regex byte-pair prefilter inside the sandbox over 64 KiB of adjacent decoys and 64 KiB of decoys 32 bytes
+;; apart. Linear fuel needs about 145,000 steps; charging the whole remaining subject at each decoy needs 3,056,000.
+;; The kernel is sliced out of the library source.
+(def- run-regex-fuel ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((lib (read-file (sh/path-join repo-dir "lib/regex_mods/regex_dfa.aln")))
+         (a (string-find lib "  ;; High bits mark exactly the zero bytes" 0))
+         (b (string-find lib "  ;; Finds sub-lit at or after from" 0))
+         (src (sh/path-join tmp-dir "regex_fuel.aln")) (flat (sh/path-join tmp-dir "regex_fuel_flat.aln"))
+         (_w (write-file src
+               (cat (if (and (fx>= a 0) (fx> b a)) (substring lib a b) "")
+                    "(def- dbl ((x str) (k i64)) -> str (if (fx<= k 0) x (dbl (cat x x) (fx- k 1))))\n"
+                    "(def scan () -> i64 (fx+ (dfa-find-byte-pair (dbl \"Q\" 16) 0 65536 81 88 1)\n"
+                    "  (dfa-find-byte-pair (dbl \"Q...............................\" 11) 0 65536 81 88 1)))\n")))
+         (built (run-marker-check repo-dir "regex prefilter sandbox fuel: expand macros"
+                  (list alien "--file" src "--expand-macros" "--out" flat) nil nil tally)))
+    (if (fx> (car built) (car tally))
+      (run-line-check repo-dir "regex prefilter sandbox fuel: 128 KiB of decoys within 320,000 steps"
+        (list alien "--jit-aln" flat "--sandbox" "--max-steps" "320000" "--run" "scan") nil "-2" built)
+      built)))
 
 ;; Checks one real file's round trips and level 6 compression ratio through an entry of tests/stdlib/codec/compression/deflate_test.aln.
 (def run-deflate-ratio (repo-dir alien label fn path tally) (!io !exec)
@@ -3864,6 +3884,7 @@
       (rat run-regex-a64 "regex" "tests/stdlib/text/regex_test.aln" "ALL_TESTS_PASSED")
       (ra run-modes "regex_diff --strict-types --caps none" "tests/stdlib/text/regex_diff_test.aln" strict "REGEX_DIFF_OK" all)
       (rat run-regex-a64 "regex_diff" "tests/stdlib/text/regex_diff_test.aln" "REGEX_DIFF_OK")
+      (rat run-regex-fuel)
       (ra run-modes "regex_redos --strict-types --caps io" "tests/stdlib/text/regex_redos_test.aln" ("--strict-types" "--caps" "io") "REDOS_OK" all)
       (ra run-modes "regex_perf --strict-types --caps io" "tests/stdlib/text/regex_perf_time.aln" ("--strict-types" "--caps" "io") "REGEX_PERF_OK" all)
       (rat run-peak-live-cases "regex_mem" "tests/stdlib/text/regex_mem_test.aln" strict
