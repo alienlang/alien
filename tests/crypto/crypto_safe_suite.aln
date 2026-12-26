@@ -427,6 +427,231 @@
           ((res/Err _) nil))
         "KEM secret to typed AEAD key"))))
 
+;; True when r is Err want.
+(def- err-is ((r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e) (equal e want))))
+
+;; Construct a forged AeadTx with arbitrary fields for hostile-input refusal testing.
+(def- make-forged-tx ((alg sym) (sl i64) (iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64)) -> cs/AeadTx
+  (vec '__struct_crypto_safe/aeadtx alg sl iv ctr limit vol vlimit nil))
+
+;; Construct a forged AeadRx with arbitrary fields for hostile-input refusal testing.
+(def- make-forged-rx ((alg sym) (sl i64) (iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64)) -> cs/AeadRx
+  (vec '__struct_crypto_safe/aeadrx alg sl iv ctr limit vol vlimit nil))
+
+;; True when an opaque AeadTx struct has its :closed field (slot 8) set.
+(def- aead-tx-closed-p ((x cs/AeadTx)) -> bool (if (at x 8) t nil))
+
+;; True when an opaque AeadRx struct has its :closed field (slot 8) set.
+(def- aead-rx-closed-p ((x cs/AeadRx)) -> bool (if (at x 8) t nil))
+
+;; Run one forged AeadTx case and assert exact error want, sticky closed flag, and deterministic SecretSlot wipe.
+(def- forged-tx-rejects ((alg sym) (iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64) (pre-wipe bool)
+                         (want str)) -> bool
+  (let* ((sl (secret-slot-from-bytes (rep 32 77)))
+         (_pw (if pre-wipe (secret-slot-wipe! sl) nil))
+         ((s cs/AeadStream) (map ':tx (make-forged-tx alg sl iv ctr limit vol vlimit) ':out (res/Ok "")))
+         ((s cs/AeadStream) (cs/aead-stream-seal! s "" "hello")))
+    (and (err-is (cs/aead-stream-out s) want)
+         (aead-tx-closed-p (get s ':tx))
+         (not (secret-slot-live-p sl)))))
+
+;; Run one forged AeadRx case on a REAL valid ciphertext ct and assert exact error want, sticky closed flag, and wipe.
+(def- forged-rx-rejects ((alg sym) (iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64) (pre-wipe bool)
+                         (ct str) (want str)) -> bool
+  (let* ((sl (secret-slot-from-bytes (rep 32 77)))
+         (_pw (if pre-wipe (secret-slot-wipe! sl) nil))
+         ((s cs/AeadOpenStream) (map ':rx (make-forged-rx alg sl iv ctr limit vol vlimit) ':out (res/Ok "")))
+         ((s cs/AeadOpenStream) (cs/aead-stream-open! s "" ct)))
+    (and (err-is (cs/aead-open-stream-out s) want)
+         (aead-rx-closed-p (get s ':rx))
+         (not (secret-slot-live-p sl)))))
+
+;; Positive-control helper: seal "hello" under a valid forged AeadTx baseline and wipe its slot cleanly.
+(def- forged-tx-accepts ((iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64)) -> (res/Result str str)
+  (let* ((sl (secret-slot-from-bytes (rep 32 77)))
+         ((s cs/AeadStream) (map ':tx (make-forged-tx 'aes-256-gcm sl iv ctr limit vol vlimit) ':out (res/Ok "")))
+         ((s cs/AeadStream) (cs/aead-stream-seal! s "" "hello"))
+         (out (cs/aead-stream-out s))
+         ((s cs/AeadStream) (cs/aead-stream-close! s)))
+    (if (and (aead-tx-closed-p (get s ':tx)) (not (secret-slot-live-p sl)))
+      out
+      (res/Err "cleanup failed"))))
+
+;; Positive-control helper: open a REAL valid ciphertext under a valid forged AeadRx baseline and wipe its slot cleanly.
+(def- forged-rx-accepts ((iv str) (ctr i64) (limit i64) (vol i64) (vlimit i64) (ct str)) -> bool
+  (let* ((sl (secret-slot-from-bytes (rep 32 77)))
+         ((s cs/AeadOpenStream) (map ':rx (make-forged-rx 'aes-256-gcm sl iv ctr limit vol vlimit) ':out (res/Ok "")))
+         ((s cs/AeadOpenStream) (cs/aead-stream-open! s "" ct))
+         (ok-pt (match (cs/aead-open-stream-out s) ((res/Ok pt) (equal pt "hello")) ((res/Err _) nil)))
+         ((s cs/AeadOpenStream) (cs/aead-open-stream-close! s)))
+    (and ok-pt (aead-rx-closed-p (get s ':rx)) (not (secret-slot-live-p sl)))))
+
+;; Forged closure-key constructors for hostile-input tests.
+(def- forge-bad-siv () -> cs/GcmSiv256Key (vec '__struct_crypto_safe/gcmsiv256key (lambda () -> str "short")))
+(def- forge-bad-ak () -> cs/Aead256Key (vec '__struct_crypto_safe/aead256key (lambda () -> str "short")))
+
+;; Live 16-byte wrong-size SecretSlot (exercising shared slot32-live-p via forged AeadTx/AeadRx; the four
+;; single-i64 slot-key structs are compiler-sealed unforgeable raw-i64 structs whose only public constructors
+;; allocate 32-byte slots, and all four share slot32-live-p) plus forged short GcmSiv256Key / Aead256Key checks.
+(def- wrong-size-slot-and-forged-key-checks ((tl Tally)) -> Tally
+  (let* ((sl16-tx (secret-slot-from-bytes "0123456789abcdef"))
+         (sl16-rx (secret-slot-from-bytes "0123456789abcdef"))
+         (iv12 (rep 12 5))
+         (ct0 (ok (forged-tx-accepts iv12 0 10 0 1000)))
+         ((tx16 cs/AeadStream) (map ':tx (make-forged-tx 'aes-256-gcm sl16-tx iv12 0 10 0 1000) ':out (res/Ok "")))
+         ((tx16 cs/AeadStream) (cs/aead-stream-seal! tx16 "" "hello"))
+         (tx16-ok (and (err-is (cs/aead-stream-out tx16) "crypto_safe: AEAD stream key slot is wiped or invalid")
+                       (aead-tx-closed-p (get tx16 ':tx))
+                       (not (secret-slot-live-p sl16-tx))))
+         ((rx16 cs/AeadOpenStream) (map ':rx (make-forged-rx 'aes-256-gcm sl16-rx iv12 0 10 0 1000) ':out (res/Ok "")))
+         ((rx16 cs/AeadOpenStream) (cs/aead-stream-open! rx16 "" ct0))
+         (rx16-ok (and (err-is (cs/aead-open-stream-out rx16) "crypto_safe: AEAD stream authentication failed")
+                       (aead-rx-closed-p (get rx16 ':rx))
+                       (not (secret-slot-live-p sl16-rx))))
+         ;; Forged short closure-backed GcmSiv256Key and Aead256Key.
+         (bad-siv (forge-bad-siv))
+         (bad-ak (forge-bad-ak))
+         ((bad-tx cs/AeadStream) (cs/aead-stream-new bad-ak 'aes-256-gcm 'client "ctx"))
+         ((bad-rx cs/AeadOpenStream) (cs/aead-open-stream-new bad-ak 'aes-256-gcm 'server "ctx")))
+    (->> (record tx16-ok "16B live slot rejected by forged AeadTx, closed and wiped" tl)
+      (record rx16-ok "16B live slot rejected by forged AeadRx on real ct, closed and wiped")
+      (record (err-is (cs/aes256-gcm-siv-seal bad-siv iv12 "aad" "pt") "crypto_safe: invalid key length")
+        "forged short GcmSiv256Key rejected by seal")
+      (record (err-is (cs/aes256-gcm-siv-open bad-siv iv12 "aad" (rep 20 0)) "crypto_safe: invalid key length")
+        "forged short GcmSiv256Key rejected by open")
+      (record (match (cs/derive-subkey bad-siv "d") ((res/Ok _) nil) ((res/Err e) (equal e "crypto_safe: invalid key length")))
+        "forged short GcmSiv256Key rejected by derive-subkey")
+      (record (match (cs/derive-subkey bad-ak "d") ((res/Ok _) nil) ((res/Err e) (equal e "crypto_safe: invalid key length")))
+        "forged short Aead256Key rejected by derive-subkey")
+      (record (err-is (cs/aead-stream-out bad-tx) "crypto_safe: invalid key length")
+        "forged short Aead256Key rejected by aead-stream-new")
+      (record (err-is (cs/aead-open-stream-out bad-rx) "crypto_safe: invalid key length")
+        "forged short Aead256Key rejected by aead-open-stream-new"))))
+
+;; Single-field-corrupted forged AeadTx and AeadRx table with matched positive baselines, real valid ciphertexts,
+;; and exact error assertions covering every refusal and aead-slot-call guard.
+(def- forged-stream-table-checks ((tl Tally)) -> Tally
+  (let* ((iv12 (rep 12 5))
+         (iv11 (rep 11 5))
+         (hard-m 16777216)
+         (hard-v 274877906944)
+         ;; Matched positive baselines: common (ctr=0,vol=0), hard-m-1 (ctr=hard-m-1,limit=hard-m+4), hard-v-5 (vol=hard-v-5,vlimit=hard-v+10).
+         (ct0 (ok (forged-tx-accepts iv12 0 10 0 1000)))
+         (ct-hm (ok (forged-tx-accepts iv12 (fx- hard-m 1) (fx+ hard-m 4) 0 1000)))
+         (ct-hv (ok (forged-tx-accepts iv12 0 10 (fx- hard-v 5) (fx+ hard-v 10))))
+         (e-alg "crypto_safe: unsupported AEAD algorithm")
+         (e-inv "crypto_safe: AEAD stream counter or volume state is invalid")
+         (e-msg "crypto_safe: AEAD stream message limit reached (rekey)")
+         (e-vol "crypto_safe: AEAD stream volume limit reached (rekey)")
+         (e-non "crypto_safe: AEAD stream nonce must be 12 bytes")
+         (e-sl "crypto_safe: AEAD stream key slot is wiped or invalid")
+         (e-auth "crypto_safe: AEAD stream authentication failed"))
+    (->> (record (forged-rx-accepts iv12 0 10 0 1000 ct0) "forged rx positive baseline (ctr=0,vol=0)" tl)
+      (record (forged-rx-accepts iv12 (fx- hard-m 1) (fx+ hard-m 4) 0 1000 ct-hm)
+        "forged rx positive baseline (ctr=hard-m-1, limit=hard-m+4)")
+      (record (forged-rx-accepts iv12 0 10 (fx- hard-v 5) (fx+ hard-v 10) ct-hv)
+        "forged rx positive baseline (vol=hard-v-5, vlimit=hard-v+10)")
+      (record (forged-tx-rejects 'bogus-alg iv12 0 10 0 1000 nil e-alg) "forged tx: bogus alg exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 -1 10 0 1000 nil e-inv) "forged tx: negative ctr exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 0 -1 0 1000 nil e-inv) "forged tx: negative limit exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 0 10 -1 1000 nil e-inv) "forged tx: negative vol exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 0 10 0 -1 nil e-inv) "forged tx: negative vlimit exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 0 10 100 50 nil e-inv) "forged tx: vol > vlimit exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 0 10 998 1000 nil e-vol) "forged tx: vol+n > vlimit exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 hard-m (fx+ hard-m 4) 0 1000 nil e-msg) "forged tx: ctr >= hard-m exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 0 10 (fx- hard-v 4) (fx+ hard-v 10) nil e-vol) "forged tx: vol+n > hard-v exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv11 0 10 0 1000 nil e-non) "forged tx: 11-byte iv exact")
+      (record (forged-tx-rejects 'aes-256-gcm iv12 0 10 0 1000 t e-sl) "forged tx: wiped slot exact")
+      (record (forged-rx-rejects 'bogus-alg iv12 0 10 0 1000 nil ct0 e-alg) "forged rx: bogus alg exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 -1 10 0 1000 nil ct0 e-inv) "forged rx: negative ctr exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 0 -1 0 1000 nil ct0 e-inv) "forged rx: negative limit exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 0 10 -1 1000 nil ct0 e-inv) "forged rx: negative vol exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 0 10 0 -1 nil ct0 e-inv) "forged rx: negative vlimit exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 0 10 100 50 nil ct0 e-inv) "forged rx: vol > vlimit exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 0 10 998 1000 nil ct0 e-vol) "forged rx: vol+n > vlimit exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 hard-m (fx+ hard-m 4) 0 1000 nil ct-hm e-msg) "forged rx: ctr >= hard-m exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 0 10 (fx- hard-v 4) (fx+ hard-v 10) nil ct-hv e-vol) "forged rx: vol+n > hard-v exact")
+      (record (forged-rx-rejects 'aes-256-gcm iv11 0 10 0 1000 nil ct0 e-auth) "forged rx: 11-byte iv on real ct")
+      (record (forged-rx-rejects 'aes-256-gcm iv12 0 10 0 1000 t ct0 e-auth) "forged rx: wiped slot on real ct"))))
+
+;; Hostile-input & SecretSlot lifecycle checks: wiped slots, forged stream counters/limits,
+;; short ciphertexts, idempotent close, negative limit clamping, and ML-DSA-65 ctx boundary (255 ok / 256 err).
+(def- hostile-slot-and-stream-checks ((tl Tally)) -> Tally
+  (let* ((k32 (rep 32 77))
+         (iv12 (rep 12 5))
+         ((sak cs/Aead256SlotKey) (match (cs/aead256-slot-key k32) ((res/Ok k) k) ((res/Err e) (error e))))
+         ((ssk cs/GcmSiv256SlotKey) (match (cs/gcm-siv256-slot-key k32) ((res/Ok k) k) ((res/Err e) (error e))))
+         ((hk cs/Hmac256SlotKey) (match (cs/hmac256-slot-key k32) ((res/Ok k) k) ((res/Err e) (error e))))
+         ((rs cs/RootSecretSlot) (match (cs/root-secret-slot k32) ((res/Ok k) k) ((res/Err e) (error e))))
+         ;; Positive controls before wipe.
+         (ct-ok (ok (cs/gcm-siv256-slot-seal ssk iv12 "aad" "ok-pt")))
+         (pt-ok (ok (cs/gcm-siv256-slot-open ssk iv12 "aad" ct-ok)))
+         (ak-sub (match (cs/aead256-slot-key-derive sak "d1") ((res/Ok k) k) ((res/Err e) (error e))))
+         (sk-sub (match (cs/gcm-siv256-slot-key-derive ssk "d1") ((res/Ok k) k) ((res/Err e) (error e))))
+         (_w-sub1 (cs/aead256-slot-key-wipe! ak-sub))
+         (_w-sub2 (cs/gcm-siv256-slot-key-wipe! sk-sub))
+         ;; Wipe all four parent keys.
+         (w-ak1 (cs/aead256-slot-key-wipe! sak))
+         (w-ak2 (cs/aead256-slot-key-wipe! sak))
+         (w-sk1 (cs/gcm-siv256-slot-key-wipe! ssk))
+         (w-sk2 (cs/gcm-siv256-slot-key-wipe! ssk))
+         (w-hk1 (cs/hmac256-slot-key-wipe! hk))
+         (w-rs1 (cs/root-secret-slot-wipe! rs))
+         ;; Streams created from wiped Aead256SlotKey must fail closed (no trap).
+         ((wtx cs/AeadStream) (cs/aead256-slot-stream-new sak 'aes-256-gcm 'client "ctx"))
+         (wtx-new-err (err-p (cs/aead-stream-out wtx)))
+         ((wtx cs/AeadStream) (cs/aead-stream-seal! wtx "" "x"))
+         (wtx-seal-err (err-p (cs/aead-stream-out wtx)))
+         ((wrx cs/AeadOpenStream) (cs/aead256-slot-open-stream-new sak 'aes-256-gcm 'server "ctx"))
+         (wrx-new-err (err-p (cs/aead-open-stream-out wrx)))
+         ((wrx cs/AeadOpenStream) (cs/aead-stream-open! wrx "" (rep 20 0)))
+         (wrx-open-err (err-p (cs/aead-open-stream-out wrx)))
+         ;; Negative limit clamping, early close idempotency, and short ciphertext open.
+         ((nlim cs/AeadStream) (cs/aead-stream-limit! (cs/aead-stream-new (ak k32) 'aes-256-gcm 'client "c") -5))
+         ((nlim cs/AeadStream) (cs/aead-stream-seal! nlim "" "x"))
+         ((cstream cs/AeadStream) (cs/aead-stream-close! (cs/aead-stream-close! (cs/aead-stream-new (ak k32) 'chacha20-poly1305 'client "c"))))
+         ((cstream cs/AeadStream) (cs/aead-stream-seal! cstream "" "x"))
+         ((shortrx cs/AeadOpenStream) (cs/aead-stream-open! (cs/aead-open-stream-new (ak k32) 'aes-256-gcm 'server "c") "" (rep 15 0)))
+         ;; ML-DSA-65 ctx boundary: 255 accepted, 256 rejected.
+         ((dsk cs/MlDsa65SignKey) (match (cs/mldsa65-sign-key (rep 32 6)) ((res/Ok k) k) ((res/Err e) (error e))))
+         (dvk (cs/mldsa65-verify-key-of dsk))
+         (ctx255 (rep 255 65))
+         (ctx256 (rep 256 65))
+         (sig255 (ok (cs/sign-mldsa65 dsk "m" ctx255 (rep 32 2))))
+         (w-hk-err (match (cs/hmac256-slot-key-derive hk "d") ((res/Ok _) nil) ((res/Err _) t)))
+         (w-hk-tag (match (cs/hmac256-slot-tag-slot hk "msg") ((res/Ok _) nil) ((res/Err _) t)))
+         (w-hk-ver (not (cs/hmac256-slot-verify hk "msg" (rep 32 1))))
+         (w-rs-err1 (match (cs/root-secret-derive-aead256 rs "d") ((res/Ok _) nil) ((res/Err _) t)))
+         (w-rs-err2 (match (cs/root-secret-derive-gcm-siv256 rs "d") ((res/Ok _) nil) ((res/Err _) t)))
+         (w-rs-err3 (match (cs/root-secret-derive-hmac256 rs "d") ((res/Ok _) nil) ((res/Err _) t))))
+    (->> (record (equal pt-ok "ok-pt") "slot positive control roundtrip" tl)
+      (record (and w-ak1 (not w-ak2) w-sk1 (not w-sk2) w-hk1 w-rs1) "slot wipe idempotent")
+      (record (not (cs/gcm-siv256-slot-key-live-p ssk)) "wiped gcm-siv slot not live")
+      (record (match (cs/aead256-slot-key-derive sak "d") ((res/Ok _) nil) ((res/Err _) t))
+        "wiped aead256 slot derive returns Err")
+      (record (match (cs/gcm-siv256-slot-key-derive ssk "d") ((res/Ok _) nil) ((res/Err _) t))
+        "wiped gcm-siv slot derive returns Err")
+      (record (err-is (cs/gcm-siv256-slot-seal ssk iv12 "aad" "x") "aes256-gcm-siv: GcmSiv256SlotKey is wiped or invalid")
+        "wiped gcm-siv slot seal returns wiped-slot Err")
+      (record (err-is (cs/gcm-siv256-slot-open ssk iv12 "aad" ct-ok) "aes256-gcm-siv: GcmSiv256SlotKey is wiped or invalid")
+        "wiped gcm-siv slot open with identical AAD returns wiped-slot Err")
+      (record (and wtx-new-err wtx-seal-err wrx-new-err wrx-open-err) "wiped slot stream fails closed")
+      (record (and (not (cs/key-ct-eq sak sak)) (not (cs/key-ct-eq ssk ssk))
+                   (not (cs/key-ct-eq hk hk)) (not (cs/key-ct-eq rs rs))
+                   w-hk-err w-hk-tag w-hk-ver w-rs-err1 w-rs-err2 w-rs-err3)
+        "wiped slot key-ct-eq, hmac, and root derive fail closed")
+      (record (err-p (cs/aead-stream-out nlim)) "negative limit clamps to 0")
+      (record (err-p (cs/aead-stream-out cstream)) "closed stream refuses seal")
+      (record (err-p (cs/aead-open-stream-out shortrx)) "short ciphertext rejected by stream open")
+      (record (cs/verify-mldsa65 dvk "m" ctx255 sig255) "mldsa65 accepts 255-byte ctx")
+      (record (err-p (cs/sign-mldsa65 dsk "m" ctx256 (rep 32 2))) "mldsa65 sign rejects 256-byte ctx")
+      (record (not (cs/verify-mldsa65 dvk "m" ctx256 sig255)) "mldsa65 verify rejects 256-byte ctx")
+      (wrong-size-slot-and-forged-key-checks)
+      (forged-stream-table-checks))))
+
 ;; ============================================================
 ;; 4. Entry points
 ;; ============================================================
@@ -437,7 +662,8 @@
          (tl (stream-roundtrip 'chacha20-poly1305 (stream-roundtrip 'aes-256-gcm tl)))
          (tl (stream-reject 'chacha20-poly1305 (stream-reject 'aes-256-gcm tl)))
          (tl (stream-final-limit 'chacha20-poly1305 (stream-final-limit 'aes-256-gcm tl)))
-         (tl (kem-checks (dsa-checks (ed-checks (kdf-checks (no-print-leak (stream-limits tl))))))))
+         (tl (hostile-slot-and-stream-checks
+               (kem-checks (dsa-checks (ed-checks (kdf-checks (no-print-leak (stream-limits tl)))))))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED crypto_safe n=" (str (tally-n tl)))
       (cat "FAIL: " (str (reverse (tally-fails tl)))))))

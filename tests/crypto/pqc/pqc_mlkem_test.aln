@@ -343,10 +343,16 @@
 (def- t-validate512 ((ek str) (dk str) (ct str) (tl Tally)) -> Tally
   (let* ((nc (cat (bytes-byte 255) (bytes-byte 15) (sub ek 2 800)))
          (m (pat-seq 32 100))
-         (ekey (res/ok-val (k/mlkem512-expand-ek ek)))
-         (dkey (res/ok-val (k/mlkem512-expand-dk dk)))
+         ((ekey k/EncapsKey) (res/ok-val (k/mlkem512-expand-ek ek)))
+         ((dkey k/DecapsKey) (res/ok-val (k/mlkem512-expand-dk dk)))
          (dk768 (k/kemkeys-dk (keys-or-die (k/mlkem768-keygen-seed (pat-seq 64 0)))))
-         (dkey768 (res/ok-val (k/mlkem768-expand-dk dk768))))
+         (dkey768 (res/ok-val (k/mlkem768-expand-dk dk768)))
+         ;; FIPS 203 Section 7.3 hostile dk: valid H(ek) over non-canonical embedded ek (coeff >= q), and non-canonical s-hat.
+         (dk-bad-ek (cat (sub dk 0 768) nc (s3/sha3-256 nc) (sub dk 1600 1632)))
+         (dk-bad-s (cat (bytes-byte 255) (bytes-byte 15) (sub dk 2 1632)))
+         ;; Forged expanded encapsulation keys with invalid rank or wrong vector lengths must return Err (never trap).
+         ((bad-ekey-k k/EncapsKey) (vec '__struct_crypto_mlkem/encapskey 5 ek (i64-vec-make 512 0) (i64-vec-make 1024 0) (pat 32 1)))
+         ((bad-ekey-v k/EncapsKey) (vec '__struct_crypto_mlkem/encapskey 2 ek (i64-vec-make 1 0) (i64-vec-make 1024 0) (pat 32 1))))
     (->> tl
       (ckb "512 check-ek ok" (k/mlkem512-check-ek ek))
       (ckb "512 check-ek rejects coeff >= q" (not (k/mlkem512-check-ek nc)))
@@ -359,6 +365,10 @@
       (ckb "512 decaps rejects long ct" (is-err (k/mlkem512-decaps dk (cat ct "x"))))
       (ckb "512 decaps rejects short dk" (is-err (k/mlkem512-decaps (sub dk 0 1631) ct)))
       (ckb "512 decaps rejects bad H(ek)" (is-err (k/mlkem512-decaps (flip dk 1580 2) ct)))
+      (ckb "512 decaps rejects embedded ek coeff >= q even with valid H(ek)" (is-err (k/mlkem512-decaps dk-bad-ek ct)))
+      (ckb "512 decaps rejects s-hat coeff >= q" (is-err (k/mlkem512-decaps dk-bad-s ct)))
+      (ckb "512 expand-dk rejects embedded ek coeff >= q" (dkey-err (k/mlkem512-expand-dk dk-bad-ek)))
+      (ckb "512 expand-dk rejects s-hat coeff >= q" (dkey-err (k/mlkem512-expand-dk dk-bad-s)))
       (ckb "512 seed rejects 63 bytes" (is-err (k/mlkem512-expand-seed (pat-seq 63 0))))
       (ckb "512 keygen rejects short d" (keygen-err (k/mlkem512-keygen-internal (pat-seq 31 0) (pat-seq 32 0))))
       (ckb "512 768-sized ct rejected" (is-err (k/mlkem512-decaps dk (pat 1088 1))))
@@ -368,6 +378,8 @@
       (ckb "512 expand-dk rejects short dk" (dkey-err (k/mlkem512-expand-dk (sub dk 0 1631))))
       (ckb "512 expand-dk rejects 768 dk" (dkey-err (k/mlkem512-expand-dk dk768)))
       (ckb "512 expand-dk rejects bad H(ek)" (dkey-err (k/mlkem512-expand-dk (flip dk 1580 2))))
+      (ckb "512 expanded encaps rejects forged rank" (enc-err (k/mlkem-encaps-expanded bad-ekey-k m)))
+      (ckb "512 expanded encaps rejects forged vec len" (enc-err (k/mlkem-encaps-expanded bad-ekey-v m)))
       (ckb "512 expanded encaps rejects short m" (enc-err (k/mlkem-encaps-expanded ekey (sub m 0 31))))
       (ckb "512 expanded decaps rejects short ct" (is-err (k/mlkem-decaps-expanded dkey (sub ct 0 767))))
       (ckb "512 expanded decaps rejects long ct" (is-err (k/mlkem-decaps-expanded dkey (cat ct "x"))))
@@ -418,7 +430,75 @@
       (ckb "768 decaps rejects bad H(ek)" (is-err (k/mlkem768-decaps (flip dk 2340 3) ct)))
       (ckb "768 seed rejects 63 bytes" (is-err (k/mlkem768-expand-seed (pat-seq 63 0))))
       (ckb "768 keygen rejects short d" (keygen-err (k/mlkem768-keygen-internal (pat-seq 31 0) (pat-seq 32 0))))
-      (ckb "768 1024-sized ct rejected" (is-err (k/mlkem768-decaps dk (pat 1568 1)))))))
+      (ckb "768 1024-sized ct rejected" (is-err (k/mlkem768-decaps dk (pat 1568 1))))
+      (t-expanded-hostile768 ek dk ct))))
+
+;; Read a str field (1-based) of an opaque EncapsKey for single-field mutation tests.
+(def- ek-str ((x k/EncapsKey) (i i64)) -> str
+  (let ((v (at x i))) (if (stringp v) v (error "expected str"))))
+
+;; Read an i64-vec field (1-based) of an opaque EncapsKey for single-field mutation tests.
+(def- ek-vec ((x k/EncapsKey) (i i64)) -> i64-vec
+  (let ((v (at x i))) (if (i64-vecp v) v (error "expected i64-vec"))))
+
+;; Read a str field (1-based) of an opaque DecapsKey for single-field mutation tests.
+(def- dk-str ((x k/DecapsKey) (i i64)) -> str
+  (let ((v (at x i))) (if (stringp v) v (error "expected str"))))
+
+;; Read an i64-vec field (1-based) of an opaque DecapsKey for single-field mutation tests.
+(def- dk-vec ((x k/DecapsKey) (i i64)) -> i64-vec
+  (let ((v (at x i))) (if (i64-vecp v) v (error "expected i64-vec"))))
+
+;; Construct a forged EncapsKey for single-field hostile-input tests.
+(def- forge-ekey ((k0 i64) (ek0 str) (tt0 i64-vec) (a0 i64-vec) (h0 str)) -> k/EncapsKey
+  (vec '__struct_crypto_mlkem/encapskey k0 ek0 tt0 a0 h0))
+
+;; Construct a forged DecapsKey for single-field hostile-input tests.
+(def- forge-dkey ((ekey0 k/EncapsKey) (s0 i64-vec) (z0 str)) -> k/DecapsKey
+  (vec '__struct_crypto_mlkem/decapskey ekey0 s0 z0))
+
+;; Single-field-corrupted ML-KEM-768 EncapsKey/DecapsKey validation and decaps-seed fast-fail ordering.
+(def- t-expanded-hostile768 ((ek str) (dk str) (ct str) (tl Tally)) -> Tally
+  (let* ((m (pat-seq 32 100))
+         ((ek-ok k/EncapsKey) (res/ok-val (k/mlkem768-expand-ek ek)))
+         ((dk-ok k/DecapsKey) (res/ok-val (k/mlkem768-expand-dk dk)))
+         (ek0 (ek-str ek-ok 2))
+         (tt0 (ek-vec ek-ok 3))
+         (a0 (ek-vec ek-ok 4))
+         (h0 (ek-str ek-ok 5))
+         (s0 (dk-vec dk-ok 2))
+         (z0 (dk-str dk-ok 3))
+         (z1 (i64-vec-make 1 0))
+         ;; 5 single-field EncapsKey corruptions starting from valid ek-ok, plus rank=5 with ML-KEM-1024 sizes
+         ;; (kills dropping valid-rank-p even though params-of falls back to ML-KEM-1024).
+         (ek-bad-k (forge-ekey 99 ek0 tt0 a0 h0))
+         (ek-bad-k5 (forge-ekey 5 (pat 1568 1) (i64-vec-make 1280 0) (i64-vec-make 6400 0) (pat 32 2)))
+         (ek-bad-ek (forge-ekey 3 (sub ek0 0 1183) tt0 a0 h0))
+         (ek-bad-tt (forge-ekey 3 ek0 z1 a0 h0))
+         (ek-bad-a (forge-ekey 3 ek0 tt0 z1 h0))
+         (ek-bad-h (forge-ekey 3 ek0 tt0 a0 (sub h0 0 31)))
+         ;; 3 single-field DecapsKey corruptions starting from valid dk-ok (including valid rank=3 with bad h
+         ;; so valid-ekey-p inside valid-dkey-p is directly killed).
+         (dk-bad-ekey (forge-dkey ek-bad-k s0 z0))
+         (dk-bad-ekey-h (forge-dkey ek-bad-h s0 z0))
+         (dk-bad-s (forge-dkey ek-ok z1 z0))
+         (dk-bad-z (forge-dkey ek-ok s0 (sub z0 0 31))))
+    (->> tl
+      (ckb "768 expanded encaps positive control" (not (enc-err (k/mlkem-encaps-expanded ek-ok m))))
+      (ckb "768 expanded decaps positive control" (not (is-err (k/mlkem-decaps-expanded dk-ok ct))))
+      (ckb "768 expanded encaps rejects bad k" (enc-err (k/mlkem-encaps-expanded ek-bad-k m)))
+      (ckb "768 expanded encaps rejects rank=5 with 1024-sized fields" (enc-err (k/mlkem-encaps-expanded ek-bad-k5 m)))
+      (ckb "768 expanded encaps rejects bad ek len" (enc-err (k/mlkem-encaps-expanded ek-bad-ek m)))
+      (ckb "768 expanded encaps rejects bad tt len" (enc-err (k/mlkem-encaps-expanded ek-bad-tt m)))
+      (ckb "768 expanded encaps rejects bad a len" (enc-err (k/mlkem-encaps-expanded ek-bad-a m)))
+      (ckb "768 expanded encaps rejects bad h len" (enc-err (k/mlkem-encaps-expanded ek-bad-h m)))
+      (ckb "768 expanded decaps rejects bad ekey rank" (is-err (k/mlkem-decaps-expanded dk-bad-ekey ct)))
+      (ckb "768 expanded decaps rejects bad ekey h len" (is-err (k/mlkem-decaps-expanded dk-bad-ekey-h ct)))
+      (ckb "768 expanded decaps rejects bad s len" (is-err (k/mlkem-decaps-expanded dk-bad-s ct)))
+      (ckb "768 expanded decaps rejects bad z len" (is-err (k/mlkem-decaps-expanded dk-bad-z ct)))
+      (ck "768 decaps-seed checks ct length before seed"
+          "ERR:mlkem: ciphertext has the wrong length"
+          (ok-str (k/mlkem768-decaps-seed "short" "badct"))))))
 
 ;; True when a keygen result is an Err.
 (def- keygen-err ((r (res/Result k/KemKeys str))) -> bool
