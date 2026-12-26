@@ -502,9 +502,26 @@
           ((res/Err msg) (res/Err msg))))
       (res/Err "mldsa: invalid parameter set or seed length")))
 
+  ;; True iff a SigningKey has a valid FIPS 204 parameter ID and matching field sizes.
+  (def- valid-signing-key-p ((sk SigningKey)) -> bool
+    (let ((id (signingkey-id sk)))
+      (and (valid-id id)
+           (let* ((p (params id))
+                  (k (params-k p))
+                  (l (params-l p))
+                  (kn (fxshl k 8))
+                  (ln (fxshl l 8)))
+             (and (fx= (len (signingkey-pk sk)) (fx+ 32 (fx* 320 k)))
+                  (fx= (len (signingkey-key sk)) 32)
+                  (fx= (len (signingkey-tr sk)) 64)
+                  (fx= (i64-vec-len (signingkey-a sk)) (fxshl (fx* k l) 8))
+                  (fx= (i64-vec-len (signingkey-s1 sk)) ln)
+                  (fx= (i64-vec-len (signingkey-s2 sk)) kn)
+                  (fx= (i64-vec-len (signingkey-t0 sk)) kn))))))
+
   ;; Hedged signing with a SigningKey (rnd: a fresh 32-byte CSPRNG draw); the same signature as mldsa-sign.
   (def mldsa-sign-expanded ((sk SigningKey) (msg str) (ctx str) (rnd str)) -> (res/Result str str)
-    (if (and (fx= (len rnd) 32) (fx<= (len ctx) 255))
+    (if (and (valid-signing-key-p sk) (fx= (len rnd) 32) (fx<= (len ctx) 255))
       (sign-with sk msg ctx rnd)
       (res/Err "mldsa: invalid signing inputs")))
 
@@ -595,19 +612,32 @@
             (res/Err "mldsa: z out of range")))
         (res/Err "mldsa: invalid signature size or parameter set"))))
 
+  ;; True iff a VerifyKey has a valid FIPS 204 parameter ID and matching field sizes.
+  (def- valid-verify-key-p ((vk VerifyKey)) -> bool
+    (let ((id (verifykey-id vk)))
+      (and (valid-id id)
+           (let* ((p (params id))
+                  (k (params-k p))
+                  (l (params-l p)))
+             (and (fx= (len (verifykey-pk vk)) (fx+ 32 (fx* 320 k)))
+                  (fx= (len (verifykey-tr vk)) 64)
+                  (fx= (i64-vec-len (verifykey-a vk)) (fxshl (fx* k l) 8))
+                  (fx= (i64-vec-len (verifykey-t1 vk)) (fxshl k 8)))))))
+
   ;; Verify a pure ML-DSA signature against a VerifyKey with strict lengths, framing and canonical hint encoding.
   (def mldsa-verify-expanded ((vk VerifyKey) (msg str) (ctx str) (sig str)) -> bool
-    (let* ((id (verifykey-id vk))
-           (p (params id)))
-      (and (fx<= (len ctx) 255)
-           (match (decode-signature id sig)
-             ((res/Err _) nil)
-             ((res/Ok s)
-              (let ((ch (decodedsignature-challenge s)))
-                (match (sample-in-ball-public (sha3/shake256 ch 520) (params-tau p))
-                  ((res/Err _) nil)
-                  ((res/Ok c) (verify-challenge vk (message-rep-tr (verifykey-tr vk) ctx msg) ch
-                                                (decodedsignature-z s) (decodedsignature-hints s) c p)))))))))
+    (if (not (and (valid-verify-key-p vk) (fx<= (len ctx) 255)))
+      nil
+      (let* ((id (verifykey-id vk))
+             (p (params id)))
+        (match (decode-signature id sig)
+          ((res/Err _) nil)
+          ((res/Ok s)
+           (let ((ch (decodedsignature-challenge s)))
+             (match (sample-in-ball-public (sha3/shake256 ch 520) (params-tau p))
+               ((res/Err _) nil)
+               ((res/Ok c) (verify-challenge vk (message-rep-tr (verifykey-tr vk) ctx msg) ch
+                                             (decodedsignature-z s) (decodedsignature-hints s) c p)))))))))
 
   ;; Verify a pure ML-DSA signature with strict lengths, framing and canonical hint encoding.
   (def mldsa-verify ((id i64) (pk str) (msg str) (ctx str) (sig str)) -> bool

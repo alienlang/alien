@@ -111,6 +111,8 @@
   (struct Aead256Key (k (fn () str)))
   ;; A 256-bit RFC 8452 AES-256-GCM-SIV key.
   (struct GcmSiv256Key (k (fn () str)))
+  ;; SecretSlot-backed keys (Aead256SlotKey, GcmSiv256SlotKey, Hmac256SlotKey, RootSecretSlot) wrap single-owner
+  ;; sequential handles: callers must synchronize concurrent use and wipe so a handle is never wiped mid-call.
   ;; A non-moving wipeable SecretSlot-backed 256-bit AEAD key (zero GC-heap secret copies).
   (struct Aead256SlotKey (slot i64))
   ;; A non-moving wipeable SecretSlot-backed 256-bit RFC 8452 AES-256-GCM-SIV key (zero GC-heap secret copies).
@@ -164,33 +166,35 @@
   (impl (SafeKey HybridKemPublicKey)
     (def key-ct-eq ((x HybridKemPublicKey) (y HybridKemPublicKey)) -> bool
       (c/ct-eq (hybridkempublickey-share x) (hybridkempublickey-share y))))
+  ;; True iff sl is a live 32-byte SecretSlot handle. SecretSlot handles are single-owner sequential values;
+  ;; callers must synchronize concurrent use and wipe because secret-slot-len traps on a concurrently wiped handle.
+  (def- slot32-live-p ((sl i64)) -> bool
+    (and (fx> sl 0) (secret-slot-live-p sl) (fx= (secret-slot-len sl) 32)))
+
   (impl (SafeKey Aead256SlotKey)
     (def key-ct-eq ((x Aead256SlotKey) (y Aead256SlotKey)) -> bool
-      (and (fx> (aead256slotkey-slot x) 0) (fx> (aead256slotkey-slot y) 0)
-           (secret-slot-live-p (aead256slotkey-slot x)) (secret-slot-live-p (aead256slotkey-slot y))
+      (and (slot32-live-p (aead256slotkey-slot x)) (slot32-live-p (aead256slotkey-slot y))
            (secret-slot-ct-eq (aead256slotkey-slot x) (aead256slotkey-slot y)))))
   (impl (SafeKey GcmSiv256SlotKey)
     (def key-ct-eq ((x GcmSiv256SlotKey) (y GcmSiv256SlotKey)) -> bool
-      (and (fx> (gcmsiv256slotkey-slot x) 0) (fx> (gcmsiv256slotkey-slot y) 0)
-           (secret-slot-live-p (gcmsiv256slotkey-slot x)) (secret-slot-live-p (gcmsiv256slotkey-slot y))
+      (and (slot32-live-p (gcmsiv256slotkey-slot x)) (slot32-live-p (gcmsiv256slotkey-slot y))
            (secret-slot-ct-eq (gcmsiv256slotkey-slot x) (gcmsiv256slotkey-slot y)))))
   (impl (SafeKey Hmac256SlotKey)
     (def key-ct-eq ((x Hmac256SlotKey) (y Hmac256SlotKey)) -> bool
-      (and (fx> (hmac256slotkey-slot x) 0) (fx> (hmac256slotkey-slot y) 0)
-           (secret-slot-live-p (hmac256slotkey-slot x)) (secret-slot-live-p (hmac256slotkey-slot y))
+      (and (slot32-live-p (hmac256slotkey-slot x)) (slot32-live-p (hmac256slotkey-slot y))
            (secret-slot-ct-eq (hmac256slotkey-slot x) (hmac256slotkey-slot y)))))
   (impl (SafeKey RootSecretSlot)
     (def key-ct-eq ((x RootSecretSlot) (y RootSecretSlot)) -> bool
-      (and (fx> (rootsecretslot-slot x) 0) (fx> (rootsecretslot-slot y) 0)
-           (secret-slot-live-p (rootsecretslot-slot x)) (secret-slot-live-p (rootsecretslot-slot y))
+      (and (slot32-live-p (rootsecretslot-slot x)) (slot32-live-p (rootsecretslot-slot y))
            (secret-slot-ct-eq (rootsecretslot-slot x) (rootsecretslot-slot y)))))
 
   ;; HKDF-SHA256 subkey of the same type: salt = version label, info = type tag || 0x00 || domain, so equal domains
-  ;; under different key types (or different domains) never collide. An empty domain is rejected.
+  ;; under different key types (or different domains) never collide. Bad key lengths and empty domains are rejected.
   (def- subkey-bytes ((k str) (tag str) (domain str)) -> (res/Result str str)
-    (if (fx= (len domain) 0)
-      (res/Err "crypto_safe: derive-subkey requires a non-empty domain label")
-      (res/Ok (hkdf (label) k (cat tag (bytes-byte 0) domain) 32))))
+    (cond
+      ((not (fx= (len k) 32)) (res/Err "crypto_safe: invalid key length"))
+      ((fx= (len domain) 0) (res/Err "crypto_safe: derive-subkey requires a non-empty domain label"))
+      (t (res/Ok (hkdf (label) k (cat tag (bytes-byte 0) domain) 32)))))
 
   ;; Mandatory domain-separated subkey derivation for symmetric keys.
   (trait (Subkey a) (derive-subkey ((k a) (domain str)) -> (res/Result a str)))
@@ -421,21 +425,25 @@
   ;; RFC 8452 AES-256-GCM-SIV seal: Ok (ct || 16-byte tag) via hardware-dispatched AES-NI/VAES + PCLMULQDQ/VPCLMULQDQ
   ;; (bit-identical portable fallback elsewhere). A repeated nonce reveals only whether two (aad, pt) pairs are equal.
   (def aes256-gcm-siv-seal ((key GcmSiv256Key) (nonce str) (aad str) (pt str)) -> (res/Result str str)
-    (cond
-      ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
-      ((fx> (len pt) (siv-max-pt)) (res/Err "aes256-gcm-siv: plaintext exceeds 64 MiB runtime output cap"))
-      ((fx> (len aad) (siv-max)) (res/Err "aes256-gcm-siv: AAD exceeds 2^36 bytes"))
-      (t (res/Ok (bytes-aes256-gcm-siv-seal (funcall (gcmsiv256key-k key)) nonce aad pt)))))
+    (let ((raw-key (funcall (gcmsiv256key-k key))))
+      (cond
+        ((not (fx= (len raw-key) 32)) (res/Err "crypto_safe: invalid key length"))
+        ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
+        ((fx> (len pt) (siv-max-pt)) (res/Err "aes256-gcm-siv: plaintext exceeds 64 MiB runtime output cap"))
+        ((fx> (len aad) (siv-max)) (res/Err "aes256-gcm-siv: AAD exceeds 2^36 bytes"))
+        (t (res/Ok (bytes-aes256-gcm-siv-seal raw-key nonce aad pt))))))
 
   ;; RFC 8452 AES-256-GCM-SIV open: decrypts into a private buffer, recomputes the tag and releases the plaintext
   ;; only when the constant-time tag comparison succeeds (Err otherwise, wiping the output buffer).
   (def aes256-gcm-siv-open ((key GcmSiv256Key) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
-    (let ((n (fx- (len ct-tag) 16)))
+    (let ((raw-key (funcall (gcmsiv256key-k key)))
+          (n (fx- (len ct-tag) 16)))
       (cond
+        ((not (fx= (len raw-key) 32)) (res/Err "crypto_safe: invalid key length"))
         ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
         ((fx< n 0) (res/Err "aes256-gcm-siv: ciphertext too short"))
         ((or (fx> n (siv-max)) (fx> (len aad) (siv-max))) (res/Err "aes256-gcm-siv: input exceeds 2^36 bytes"))
-        (t (let ((pt (bytes-aes256-gcm-siv-open (funcall (gcmsiv256key-k key)) nonce aad ct-tag)))
+        (t (let ((pt (bytes-aes256-gcm-siv-open raw-key nonce aad ct-tag)))
              (if (stringp pt)
                (res/Ok pt)
                (res/Err "aes256-gcm-siv: authentication failed")))))))
@@ -449,15 +457,21 @@
   ;; Derive a domain-separated child Aead256SlotKey directly SecretSlot -> SecretSlot (zero GC str secret).
   ;; Pre-hashes domain via SHA-256 so arbitrarily long domain labels never exceed the HKDF info cap.
   (def aead256-slot-key-derive ((k Aead256SlotKey) (domain str)) -> (res/Result Aead256SlotKey str)
-    (if (fx= (len domain) 0)
-      (res/Err "crypto_safe: derive-subkey requires a non-empty domain label")
-      (res/Ok (make-aead256slotkey
-                (secret-slot-hkdf-expand 1 (aead256slotkey-slot k)
-                  (cat (label) (bytes-byte 0) "aead256-slot" (bytes-byte 0) (sha256 domain)) 32)))))
+    (let ((sl (aead256slotkey-slot k)))
+      (cond
+        ((not (slot32-live-p sl))
+         (res/Err "crypto_safe: Aead256SlotKey is wiped or invalid"))
+        ((fx= (len domain) 0)
+         (res/Err "crypto_safe: derive-subkey requires a non-empty domain label"))
+        (t
+         (res/Ok (make-aead256slotkey
+                   (secret-slot-hkdf-expand 1 sl
+                     (cat (label) (bytes-byte 0) "aead256-slot" (bytes-byte 0) (sha256 domain)) 32)))))))
 
   ;; Deterministically zeroize (store-rel + fence) and release an Aead256SlotKey.
   (def aead256-slot-key-wipe! ((k Aead256SlotKey)) -> bool
-    (secret-slot-wipe! (aead256slotkey-slot k)))
+    (let ((sl (aead256slotkey-slot k)))
+      (if (and (fx> sl 0) (secret-slot-live-p sl)) (secret-slot-wipe! sl) nil)))
 
   ;; Wrap a 32-byte key into a non-moving wipeable SecretSlot-backed GcmSiv256SlotKey.
   (def gcm-siv256-slot-key ((b str)) -> (res/Result GcmSiv256SlotKey str)
@@ -468,37 +482,47 @@
   ;; Derive a domain-separated child GcmSiv256SlotKey directly SecretSlot -> SecretSlot (zero GC str secret).
   ;; Pre-hashes domain via SHA-256 so arbitrarily long domain labels never exceed the HKDF info cap.
   (def gcm-siv256-slot-key-derive ((k GcmSiv256SlotKey) (domain str)) -> (res/Result GcmSiv256SlotKey str)
-    (if (fx= (len domain) 0)
-      (res/Err "crypto_safe: derive-subkey requires a non-empty domain label")
-      (res/Ok (make-gcmsiv256slotkey
-                (secret-slot-hkdf-expand 1 (gcmsiv256slotkey-slot k)
-                  (cat (label) (bytes-byte 0) "gcm-siv256-slot" (bytes-byte 0) (sha256 domain)) 32)))))
+    (let ((sl (gcmsiv256slotkey-slot k)))
+      (cond
+        ((not (slot32-live-p sl))
+         (res/Err "crypto_safe: GcmSiv256SlotKey is wiped or invalid"))
+        ((fx= (len domain) 0)
+         (res/Err "crypto_safe: derive-subkey requires a non-empty domain label"))
+        (t
+         (res/Ok (make-gcmsiv256slotkey
+                   (secret-slot-hkdf-expand 1 sl
+                     (cat (label) (bytes-byte 0) "gcm-siv256-slot" (bytes-byte 0) (sha256 domain)) 32)))))))
 
   ;; Hardware-dispatched RFC 8452 AES-256-GCM-SIV seal reading the key directly from non-moving SecretSlot.
   (def gcm-siv256-slot-seal ((key GcmSiv256SlotKey) (nonce str) (aad str) (pt str)) -> (res/Result str str)
-    (cond
-      ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
-      ((fx> (len pt) (siv-max-pt)) (res/Err "aes256-gcm-siv: plaintext exceeds 64 MiB runtime output cap"))
-      ((fx> (len aad) (siv-max)) (res/Err "aes256-gcm-siv: AAD exceeds 2^36 bytes"))
-      (t (res/Ok (secret-slot-aead-seal 4 (gcmsiv256slotkey-slot key) nonce aad pt)))))
+    (let ((sl (gcmsiv256slotkey-slot key)))
+      (cond
+        ((not (slot32-live-p sl)) (res/Err "aes256-gcm-siv: GcmSiv256SlotKey is wiped or invalid"))
+        ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
+        ((fx> (len pt) (siv-max-pt)) (res/Err "aes256-gcm-siv: plaintext exceeds 64 MiB runtime output cap"))
+        ((fx> (len aad) (siv-max)) (res/Err "aes256-gcm-siv: AAD exceeds 2^36 bytes"))
+        (t (res/Ok (secret-slot-aead-seal 4 sl nonce aad pt))))))
 
   ;; Hardware-dispatched RFC 8452 AES-256-GCM-SIV open reading the key directly from non-moving SecretSlot.
   (def gcm-siv256-slot-open ((key GcmSiv256SlotKey) (nonce str) (aad str) (ct-tag str)) -> (res/Result str str)
-    (let ((n (fx- (len ct-tag) 16)))
+    (let ((sl (gcmsiv256slotkey-slot key))
+          (n (fx- (len ct-tag) 16)))
       (cond
+        ((not (slot32-live-p sl)) (res/Err "aes256-gcm-siv: GcmSiv256SlotKey is wiped or invalid"))
         ((not (fx= (len nonce) 12)) (res/Err "aes256-gcm-siv: nonce must be 12 bytes"))
         ((fx< n 0) (res/Err "aes256-gcm-siv: ciphertext too short"))
         ((or (fx> n (siv-max)) (fx> (len aad) (siv-max))) (res/Err "aes256-gcm-siv: input exceeds 2^36 bytes"))
-        (t (let ((pt (secret-slot-aead-open 4 (gcmsiv256slotkey-slot key) nonce aad ct-tag)))
+        (t (let ((pt (secret-slot-aead-open 4 sl nonce aad ct-tag)))
              (if (stringp pt) (res/Ok pt) (res/Err "aes256-gcm-siv: authentication failed")))))))
 
-  ;; True iff k's underlying SecretSlot has not been wiped.
+  ;; True iff k's underlying SecretSlot is live and 32 bytes.
   (def gcm-siv256-slot-key-live-p ((k GcmSiv256SlotKey)) -> bool
-    (and (fx> (gcmsiv256slotkey-slot k) 0) (secret-slot-live-p (gcmsiv256slotkey-slot k))))
+    (slot32-live-p (gcmsiv256slotkey-slot k)))
 
   ;; Deterministically zeroize (store-rel + fence) and release a GcmSiv256SlotKey.
   (def gcm-siv256-slot-key-wipe! ((k GcmSiv256SlotKey)) -> bool
-    (secret-slot-wipe! (gcmsiv256slotkey-slot k)))
+    (let ((sl (gcmsiv256slotkey-slot k)))
+      (if (and (fx> sl 0) (secret-slot-live-p sl)) (secret-slot-wipe! sl) nil)))
 
   ;; ==========================================================================
   ;; 5. Affine nonce-unique AEAD streams (SecretSlot-backed, wiped on close/final)
@@ -531,10 +555,14 @@
       ((eq role 'server) (if send "s2c" "c2s"))
       (t "")))
 
-  ;; 44 bytes of direction key || IV: HKDF-SHA256(label, key, "aead-stream" || alg || dir || context).
-  (def- dir-material ((key Aead256Key) (alg sym) (dir str) (context str)) -> str
-    (let ((z (bytes-byte 0)))
-      (hkdf (label) (funcall (aead256key-k key)) (cat "aead-stream" z (str alg) z dir z context) 44)))
+  ;; 44 bytes of direction key || IV: HKDF-SHA256(label, key, "aead-stream" || alg || dir || context),
+  ;; or Err if the key closure yields a non-32-byte key.
+  (def- dir-material ((key Aead256Key) (alg sym) (dir str) (context str)) -> (res/Result str str)
+    (let ((raw-key (funcall (aead256key-k key))))
+      (if (not (fx= (len raw-key) 32))
+        (res/Err "crypto_safe: invalid key length")
+        (let ((z (bytes-byte 0)))
+          (res/Ok (hkdf (label) raw-key (cat "aead-stream" z (str alg) z dir z context) 44))))))
 
   ;; True when alg and role are supported.
   (def- stream-ok ((alg sym) (role sym)) -> bool
@@ -543,47 +571,73 @@
   ;; A new sealing stream for role 'client or 'server under alg 'chacha20-poly1305 or 'aes-256-gcm, bound to
   ;; context. Direction key is stored in a non-moving SecretSlot and deterministically wiped on close/final.
   (def aead-stream-new ((key Aead256Key) (alg sym) (role sym) (context str)) -> AeadStream
-    (let* ((ok (stream-ok alg role))
-           (m (if ok (dir-material key alg (dir-label role t) context) ""))
-           (sl (if ok (secret-slot-from-bytes (sub m 0 32)) 0)))
-      (map ':tx (make-aeadtx alg sl (if ok (sub m 32 44) "") 0 (aead-stream-max-messages alg) 0 (max-volume alg)
-                             (not ok))
-           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+    (if (not (stream-ok alg role))
+      (map ':tx (make-aeadtx alg 0 "" 0 (aead-stream-max-messages alg) 0 (max-volume alg) t)
+           ':out (res/Err "crypto_safe: unsupported AEAD algorithm or role"))
+      (match (dir-material key alg (dir-label role t) context)
+        ((res/Err e)
+         (map ':tx (make-aeadtx alg 0 "" 0 (aead-stream-max-messages alg) 0 (max-volume alg) t)
+              ':out (res/Err e)))
+        ((res/Ok m)
+         (if (not (fx= (len m) 44))
+           (map ':tx (make-aeadtx alg 0 "" 0 (aead-stream-max-messages alg) 0 (max-volume alg) t)
+                ':out (res/Err "crypto_safe: invalid derived stream material length"))
+           (map ':tx (make-aeadtx alg (secret-slot-from-bytes (sub m 0 32)) (sub m 32 44) 0
+                                  (aead-stream-max-messages alg) 0 (max-volume alg) nil)
+                ':out (res/Ok "")))))))
 
   ;; The opening stream matching the peer's aead-stream-new for the same key, alg and context (the opposite role).
   (def aead-open-stream-new ((key Aead256Key) (alg sym) (role sym) (context str)) -> AeadOpenStream
-    (let* ((ok (stream-ok alg role))
-           (m (if ok (dir-material key alg (dir-label role nil) context) ""))
-           (sl (if ok (secret-slot-from-bytes (sub m 0 32)) 0)))
-      (map ':rx (make-aeadrx alg sl (if ok (sub m 32 44) "") 0 (aead-stream-max-messages alg) 0 (max-volume alg)
-                             (not ok))
-           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+    (if (not (stream-ok alg role))
+      (map ':rx (make-aeadrx alg 0 "" 0 (aead-stream-max-messages alg) 0 (max-volume alg) t)
+           ':out (res/Err "crypto_safe: unsupported AEAD algorithm or role"))
+      (match (dir-material key alg (dir-label role nil) context)
+        ((res/Err e)
+         (map ':rx (make-aeadrx alg 0 "" 0 (aead-stream-max-messages alg) 0 (max-volume alg) t)
+              ':out (res/Err e)))
+        ((res/Ok m)
+         (if (not (fx= (len m) 44))
+           (map ':rx (make-aeadrx alg 0 "" 0 (aead-stream-max-messages alg) 0 (max-volume alg) t)
+                ':out (res/Err "crypto_safe: invalid derived stream material length"))
+           (map ':rx (make-aeadrx alg (secret-slot-from-bytes (sub m 0 32)) (sub m 32 44) 0
+                                  (aead-stream-max-messages alg) 0 (max-volume alg) nil)
+                ':out (res/Ok "")))))))
 
   ;; Zero-GC-residue sealing stream deriving its 32-byte direction key and 12-byte IV directly from SecretSlot.
   (def aead256-slot-stream-new ((key Aead256SlotKey) (alg sym) (role sym) (context str)) -> AeadStream
-    (let* ((ok (stream-ok alg role))
+    (let* ((ksl (aead256slotkey-slot key))
+           (klive (slot32-live-p ksl))
+           (ok (and (stream-ok alg role) klive))
            (z (bytes-byte 0))
            (dir (dir-label role t))
            (ch (sha256 context))
            (kinfo (cat (label) z "aead-slot-key" z (str alg) z dir z ch))
            (ivinfo (cat (label) z "aead-slot-iv" z (str alg) z dir z ch))
-           (sl (if ok (secret-slot-hkdf-expand 1 (aead256slotkey-slot key) kinfo 32) 0))
-           (iv (if ok (secret-slot-hkdf-iv12 1 (aead256slotkey-slot key) ivinfo) "")))
+           (sl (if ok (secret-slot-hkdf-expand 1 ksl kinfo 32) 0))
+           (iv (if ok (secret-slot-hkdf-iv12 1 ksl ivinfo) ""))
+           (err (if (not (stream-ok alg role))
+                  "crypto_safe: unsupported AEAD algorithm or role"
+                  "crypto_safe: Aead256SlotKey is wiped or invalid")))
       (map ':tx (make-aeadtx alg sl iv 0 (aead-stream-max-messages alg) 0 (max-volume alg) (not ok))
-           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+           ':out (if ok (res/Ok "") (res/Err err)))))
 
   ;; Zero-GC-residue opening stream matching aead256-slot-stream-new.
   (def aead256-slot-open-stream-new ((key Aead256SlotKey) (alg sym) (role sym) (context str)) -> AeadOpenStream
-    (let* ((ok (stream-ok alg role))
+    (let* ((ksl (aead256slotkey-slot key))
+           (klive (slot32-live-p ksl))
+           (ok (and (stream-ok alg role) klive))
            (z (bytes-byte 0))
            (dir (dir-label role nil))
            (ch (sha256 context))
            (kinfo (cat (label) z "aead-slot-key" z (str alg) z dir z ch))
            (ivinfo (cat (label) z "aead-slot-iv" z (str alg) z dir z ch))
-           (sl (if ok (secret-slot-hkdf-expand 1 (aead256slotkey-slot key) kinfo 32) 0))
-           (iv (if ok (secret-slot-hkdf-iv12 1 (aead256slotkey-slot key) ivinfo) "")))
+           (sl (if ok (secret-slot-hkdf-expand 1 ksl kinfo 32) 0))
+           (iv (if ok (secret-slot-hkdf-iv12 1 ksl ivinfo) ""))
+           (err (if (not (stream-ok alg role))
+                  "crypto_safe: unsupported AEAD algorithm or role"
+                  "crypto_safe: Aead256SlotKey is wiped or invalid")))
       (map ':rx (make-aeadrx alg sl iv 0 (aead-stream-max-messages alg) 0 (max-volume alg) (not ok))
-           ':out (if ok (res/Ok "") (res/Err "crypto_safe: unsupported AEAD algorithm or role")))))
+           ':out (if ok (res/Ok "") (res/Err err)))))
 
   ;; Per-message nonce: IV XOR (0^3 || final-flag || BE64(counter)) (STREAM-style, so truncation is detected).
   (def- msg-nonce ((iv str) (ctr i64) (final bool)) -> str
@@ -591,11 +645,16 @@
 
   ;; One AEAD call reading the direction key directly from its non-moving SecretSlot.
   (def- aead-slot-call ((alg sym) (enc bool) (slot i64) (nonce str) (aad str) (data str)) -> (res/Result str str)
-    (let ((id (if (eq alg 'aes-256-gcm) 2 3)))
-      (if enc
-        (res/Ok (secret-slot-aead-seal id slot nonce aad data))
-        (let ((pt (secret-slot-aead-open id slot nonce aad data)))
-          (if (stringp pt) (res/Ok pt) (res/Err "crypto_safe: AEAD stream authentication failed"))))))
+    (cond
+      ((not (slot32-live-p slot)) (res/Err "crypto_safe: AEAD stream key slot is wiped or invalid"))
+      ((not (fx= (len nonce) 12)) (res/Err "crypto_safe: AEAD stream nonce must be 12 bytes"))
+      ((fx> (len aad) (siv-max)) (res/Err "crypto_safe: AEAD stream AAD exceeds 2^36 bytes"))
+      (t
+       (let ((id (if (eq alg 'aes-256-gcm) 2 3)))
+         (if enc
+           (res/Ok (secret-slot-aead-seal id slot nonce aad data))
+           (let ((pt (secret-slot-aead-open id slot nonce aad data)))
+             (if (stringp pt) (res/Ok pt) (res/Err "crypto_safe: AEAD stream authentication failed"))))))))
 
   ;; Wipe the sender slot (if live) and mark the sender state closed.
   (def- tx-close ((x AeadTx)) -> AeadTx
@@ -608,16 +667,24 @@
       (make-aeadrx (aeadrx-alg x) 0 "" (aeadrx-ctr x) (aeadrx-limit x) (aeadrx-vol x) (aeadrx-vlimit x) t)))
 
   ;; Refusal reason for the next message of a stream with the given fields, or "" when it may proceed.
-  (def- refusal ((closed bool) (ctr i64) (limit i64) (vol i64) (vlimit i64) (n i64)) -> str
-    (cond
-      (closed "crypto_safe: AEAD stream is closed")
-      ((fx>= ctr limit) "crypto_safe: AEAD stream message limit reached (rekey)")
-      ((fx> n (fx- vlimit vol)) "crypto_safe: AEAD stream volume limit reached (rekey)")
-      (t "")))
+  (def- refusal ((alg sym) (closed bool) (ctr i64) (limit i64) (vol i64) (vlimit i64) (n i64)) -> str
+    (let ((hard-m (aead-stream-max-messages alg))
+          (hard-v (max-volume alg)))
+      (cond
+        (closed "crypto_safe: AEAD stream is closed")
+        ((fx<= hard-m 0) "crypto_safe: unsupported AEAD algorithm")
+        ((or (fx< ctr 0) (fx< limit 0) (fx< vol 0) (fx< vlimit 0) (fx> vol vlimit) (fx> vol hard-v))
+         "crypto_safe: AEAD stream counter or volume state is invalid")
+        ((or (fx>= ctr limit) (fx>= ctr hard-m))
+         "crypto_safe: AEAD stream message limit reached (rekey)")
+        ((or (fx> n (fx- vlimit vol)) (fx> n (fx- hard-v vol)))
+         "crypto_safe: AEAD stream volume limit reached (rekey)")
+        (t ""))))
 
   ;; Seal with the sender state x: the next state and the result. Closing/final wipes the SecretSlot deterministically.
   (def- tx-step ((x AeadTx) (aad str) (pt str) (final bool)) -> (pair AeadTx (res/Result str str))
-    (let ((why (refusal (aeadtx-closed x) (aeadtx-ctr x) (aeadtx-limit x) (aeadtx-vol x) (aeadtx-vlimit x) (len pt))))
+    (let ((why (refusal (aeadtx-alg x) (aeadtx-closed x) (aeadtx-ctr x) (aeadtx-limit x)
+                        (aeadtx-vol x) (aeadtx-vlimit x) (len pt))))
       (cond
         ((fx> (len why) 0) (cons (tx-close x) (res/Err why)))
         ((fx> (len pt) (siv-max-pt))
@@ -630,12 +697,13 @@
             (let ((next (make-aeadtx (aeadtx-alg x) (aeadtx-slot x) (aeadtx-iv x) (fx+ (aeadtx-ctr x) 1)
                                      (aeadtx-limit x) (fx+ (aeadtx-vol x) (len pt)) (aeadtx-vlimit x) final)))
               (cons (if final (tx-close next) next) (res/Ok ct))))
-           ((res/Err e) (cons (if final (tx-close x) x) (res/Err e))))))))
+           ((res/Err e) (cons (tx-close x) (res/Err e))))))))
 
   ;; Open with the receiver state x: verify-before-release; enforces volume budget before opening and wipes on close/failure.
   (def- rx-step ((x AeadRx) (aad str) (ct str) (final bool)) -> (pair AeadRx (res/Result str str))
     (let* ((pt-len (if (fx>= (len ct) 16) (fx- (len ct) 16) 0))
-           (why (refusal (aeadrx-closed x) (aeadrx-ctr x) (aeadrx-limit x) (aeadrx-vol x) (aeadrx-vlimit x) pt-len)))
+           (why (refusal (aeadrx-alg x) (aeadrx-closed x) (aeadrx-ctr x) (aeadrx-limit x)
+                         (aeadrx-vol x) (aeadrx-vlimit x) pt-len)))
       (if (fx> (len why) 0)
         (cons (rx-close x) (res/Err why))
         (match (aead-slot-call (aeadrx-alg x) nil (aeadrx-slot x) (msg-nonce (aeadrx-iv x) (aeadrx-ctr x) final)
@@ -717,7 +785,7 @@
   (def hmac256-slot-key-derive ((k Hmac256SlotKey) (domain str)) -> (res/Result Hmac256SlotKey str)
     (let ((sl (hmac256slotkey-slot k)))
       (cond
-        ((or (fx<= sl 0) (not (secret-slot-live-p sl)))
+        ((not (slot32-live-p sl))
          (res/Err "crypto_safe: Hmac256SlotKey is wiped"))
         ((fx= (len domain) 0)
          (res/Err "crypto_safe: derive-subkey requires a non-empty domain label"))
@@ -729,14 +797,14 @@
   ;; Compute 32-byte HMAC-SHA256(k, msg) directly into a fresh SecretSlot handle (zero GC key or MAC copy).
   (def hmac256-slot-tag-slot ((k Hmac256SlotKey) (msg str)) -> (res/Result i64 str)
     (let ((sl (hmac256slotkey-slot k)))
-      (if (or (fx<= sl 0) (not (secret-slot-live-p sl)))
+      (if (not (slot32-live-p sl))
         (res/Err "crypto_safe: Hmac256SlotKey is wiped")
         (res/Ok (secret-slot-hmac-into 1 sl msg)))))
 
   ;; Verify a 32-byte HMAC-SHA256 tag in constant time directly inside SecretSlots (wiping scratch slots immediately).
   (def hmac256-slot-verify ((k Hmac256SlotKey) (msg str) (tag str)) -> bool
     (let ((sl (hmac256slotkey-slot k)))
-      (if (or (not (fx= (len tag) 32)) (fx<= sl 0) (not (secret-slot-live-p sl)))
+      (if (or (not (fx= (len tag) 32)) (not (slot32-live-p sl)))
         nil
         (let* ((mac-sl (secret-slot-hmac-into 1 sl msg))
                (tag-sl (secret-slot-from-bytes tag))
@@ -751,7 +819,7 @@
       (if (and (fx> sl 0) (secret-slot-live-p sl)) (secret-slot-wipe! sl) nil)))
 
   ;; Extract a 32..96-byte high-entropy secret via domain-separated HKDF-Extract into a uniform 32-byte
-  ;; non-moving wipeable RootSecretSlot PRK (prevents >64B HMAC key-hash collisions per RFC 5869 §2.2).
+  ;; non-moving wipeable RootSecretSlot PRK (prevents >64B HMAC key-hash collisions per RFC 5869 Section 2.2).
   (def root-secret-slot ((ikm str)) -> (res/Result RootSecretSlot str)
     (if (or (fx< (len ikm) 32) (fx> (len ikm) 96))
       (res/Err "crypto_safe: RootSecretSlot requires 32..96 bytes")
@@ -768,7 +836,7 @@
   (def- root-derive-slot ((rs RootSecretSlot) (tag str) (domain str)) -> (res/Result i64 str)
     (let ((sl (rootsecretslot-slot rs)))
       (cond
-        ((or (fx<= sl 0) (not (secret-slot-live-p sl))) (res/Err "crypto_safe: RootSecretSlot is wiped"))
+        ((not (slot32-live-p sl)) (res/Err "crypto_safe: RootSecretSlot is wiped"))
         ((fx= (len domain) 0) (res/Err "crypto_safe: root-secret derivation requires a non-empty domain"))
         (t
          (res/Ok (secret-slot-hkdf-expand 1 sl

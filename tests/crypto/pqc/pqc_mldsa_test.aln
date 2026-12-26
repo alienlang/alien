@@ -342,10 +342,105 @@
          (check-sign-vector xi pk sk "sign-wt0-1711"
                             "4f8106c9ee84e8e660a2fdb14f3b08c2bebb59af73114db7fd45c0b1a90dcf00"))))
 
+;; Read a str field (1-based) of an opaque SigningKey for single-field mutation tests.
+(def- sk-str ((x m/SigningKey) (i i64)) -> str
+  (let ((v (at x i))) (if (stringp v) v (error "expected str"))))
+
+;; Read an i64-vec field (1-based) of an opaque SigningKey for single-field mutation tests.
+(def- sk-vec ((x m/SigningKey) (i i64)) -> i64-vec
+  (let ((v (at x i))) (if (i64-vecp v) v (error "expected i64-vec"))))
+
+;; Read a str field (1-based) of an opaque VerifyKey for single-field mutation tests.
+(def- vk-str ((x m/VerifyKey) (i i64)) -> str
+  (let ((v (at x i))) (if (stringp v) v (error "expected str"))))
+
+;; Read an i64-vec field (1-based) of an opaque VerifyKey for single-field mutation tests.
+(def- vk-vec ((x m/VerifyKey) (i i64)) -> i64-vec
+  (let ((v (at x i))) (if (i64-vecp v) v (error "expected i64-vec"))))
+
+;; Construct a forged SigningKey for single-field hostile-input tests.
+(def- forge-sk ((id0 i64) (pk0 str) (key0 str) (tr0 str) (a0 i64-vec) (s10 i64-vec) (s20 i64-vec) (t00 i64-vec)) -> m/SigningKey
+  (vec '__struct_crypto_mldsa/signingkey id0 pk0 key0 tr0 a0 s10 s20 t00))
+
+;; Construct a forged VerifyKey for single-field hostile-input tests.
+(def- forge-vk ((id0 i64) (pk0 str) (tr0 str) (a0 i64-vec) (t10 i64-vec)) -> m/VerifyKey
+  (vec '__struct_crypto_mldsa/verifykey id0 pk0 tr0 a0 t10))
+
+;; Check single-field-corrupted ML-DSA-87 SigningKey & VerifyKey structs, bad IDs, and ctx 255/256 boundary.
+(def- check-hostile-expanded-and-ctx () -> bool
+  (let* ((xi87 (repeat-byte 32 87))
+         (rnd (repeat-byte 32 7))
+         (ctx255 (repeat-byte 255 9))
+         (ctx256 (repeat-byte 256 9))
+         (kp (keys (m/mldsa-keygen 87 xi87)))
+         (pk87 (m/keypair-pk kp))
+         (sk87 (match (m/mldsa-expand-sk 87 xi87) ((res/Ok v) v) ((res/Err e) (error e))))
+         (vk87 (match (m/mldsa-expand-pk 87 pk87) ((res/Ok v) v) ((res/Err e) (error e))))
+         (sig87 (sig (m/mldsa-sign-expanded sk87 "msg" ctx255 rnd)))
+         (key87 (sk-str sk87 3))
+         (tr87 (sk-str sk87 4))
+         (a87 (sk-vec sk87 5))
+         (s1-87 (sk-vec sk87 6))
+         (s2-87 (sk-vec sk87 7))
+         (t0-87 (sk-vec sk87 8))
+         (vtr87 (vk-str vk87 3))
+         (va87 (vk-vec vk87 4))
+         (vt1-87 (vk-vec vk87 5))
+         (pk-short (sub pk87 0 (fx- (len pk87) 1)))
+         (z1 (i64-vec-make 1 0))
+         ;; 8 single-field SigningKey corruptions from valid ML-DSA-87 sk87.
+         (sk-bad-id (forge-sk 99 pk87 key87 tr87 a87 s1-87 s2-87 t0-87))
+         (sk-bad-pk (forge-sk 87 pk-short key87 tr87 a87 s1-87 s2-87 t0-87))
+         (sk-bad-key (forge-sk 87 pk87 (sub key87 0 31) tr87 a87 s1-87 s2-87 t0-87))
+         (sk-bad-tr (forge-sk 87 pk87 key87 (sub tr87 0 63) a87 s1-87 s2-87 t0-87))
+         (sk-bad-a (forge-sk 87 pk87 key87 tr87 z1 s1-87 s2-87 t0-87))
+         (sk-bad-s1 (forge-sk 87 pk87 key87 tr87 a87 z1 s2-87 t0-87))
+         (sk-bad-s2 (forge-sk 87 pk87 key87 tr87 a87 s1-87 z1 t0-87))
+         (sk-bad-t0 (forge-sk 87 pk87 key87 tr87 a87 s1-87 s2-87 z1))
+         ;; 5 single-field VerifyKey corruptions from valid ML-DSA-87 vk87 (tested against real sig87 + ctx255),
+         ;; plus a 66-byte tr' = tr || 00 02 context-collision probe that kills dropping the tr length guard!
+         (ctx00 (cat (bytes-byte 0) (bytes-byte 0)))
+         (sig-ctx00 (sig (m/mldsa-sign-expanded sk87 "msg" ctx00 rnd)))
+         (vk-bad-id (forge-vk 99 pk87 vtr87 va87 vt1-87))
+         (vk-bad-pk (forge-vk 87 pk-short vtr87 va87 vt1-87))
+         (vk-bad-tr (forge-vk 87 pk87 (sub vtr87 0 63) va87 vt1-87))
+         (vk-bad-tr66 (forge-vk 87 pk87 (cat vtr87 (bytes-byte 0) (bytes-byte 2)) va87 vt1-87))
+         (vk-bad-a (forge-vk 87 pk87 vtr87 z1 vt1-87))
+         (vk-bad-t1 (forge-vk 87 pk87 vtr87 va87 z1))
+         (str-err (lambda ((r (res/Result str str))) -> bool (match r ((res/Ok _) nil) ((res/Err _) t)))))
+    (and (m/mldsa-verify 87 pk87 "msg" ctx255 sig87)
+         (m/mldsa-verify-expanded vk87 "msg" ctx255 sig87)
+         (m/mldsa-verify-expanded vk87 "msg" ctx00 sig-ctx00)
+         (not (m/mldsa-verify-expanded vk-bad-tr66 "msg" "" sig-ctx00))
+         (str-err (m/mldsa-sign 87 xi87 "msg" ctx256 rnd))
+         (str-err (m/mldsa-sign-expanded sk87 "msg" ctx256 rnd))
+         (str-err (m/mldsa-sign-expanded-deterministic sk87 "msg" ctx256))
+         (not (m/mldsa-verify 87 pk87 "msg" ctx256 sig87))
+         (not (m/mldsa-verify-expanded vk87 "msg" ctx256 sig87))
+         (str-err (m/mldsa-sign-expanded sk-bad-id "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded sk-bad-pk "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded sk-bad-key "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded sk-bad-tr "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded sk-bad-a "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded sk-bad-s1 "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded sk-bad-s2 "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded sk-bad-t0 "msg" ctx255 rnd))
+         (str-err (m/mldsa-sign-expanded-deterministic sk-bad-id "msg" ctx255))
+         (not (m/mldsa-verify-expanded vk-bad-id "msg" ctx255 sig87))
+         (not (m/mldsa-verify-expanded vk-bad-pk "msg" ctx255 sig87))
+         (not (m/mldsa-verify-expanded vk-bad-tr "msg" ctx255 sig87))
+         (not (m/mldsa-verify-expanded vk-bad-a "msg" ctx255 sig87))
+         (not (m/mldsa-verify-expanded vk-bad-t1 "msg" ctx255 sig87))
+         (match (m/mldsa-keygen 99 xi87) ((res/Ok _) nil) ((res/Err _) t))
+         (match (m/mldsa-expand-sk 99 xi87) ((res/Ok _) nil) ((res/Err _) t))
+         (match (m/mldsa-expand-pk 99 pk87) ((res/Ok _) nil) ((res/Err _) t))
+         (match (m/decode-signature 99 sig87) ((res/Ok _) nil) ((res/Err _) t)))))
+
 ;; Run functional regressions at each optimization/target configuration without capabilities.
 (def main () -> str
   (cond
     ((not (boundaries)) (error "ML-DSA boundary, sampler or hint regression"))
+    ((not (check-hostile-expanded-and-ctx)) (error "ML-DSA hostile expanded-key or ctx regression"))
     ((not (and (check-decode 44 1024 18 131072 78 32 80 4)
                (check-decode 65 1280 20 524288 196 48 55 6)
                (check-decode 87 1792 20 524288 120 64 75 8))) (error "ML-DSA signature decoder bounds"))
