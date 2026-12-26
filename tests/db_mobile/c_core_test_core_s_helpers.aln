@@ -16,6 +16,106 @@
   (export run-core-s-diff-check run-core-s-name-check run-core-s-walk-checks run-rpc-checks durable-mock durable-retries
           vec-export-probe vec-oom-prelude)
 
+  ;; Macro-time validators and unique substring patcher for fail-closed mutant tables.
+  (def- m-plist-p (xs) (cond ((null xs) t) ((pairp xs) (m-plist-p (cdr xs))) (t nil)))
+  (def- m-str (x) (if (stringp x) x (error "mut-table: expected string")))
+  (def- m-int (x) (if (fixnump x) x (error "mut-table: expected integer")))
+  (def- m-diag (mode suite e s)
+    (if (eq mode ':edge)
+      (cat "[FAIL] core_s " suite " edge " (str e))
+      (cat "[FAIL] core_s " suite " edge " (str e) " step " (str s))))
+  (def- m-patch (anchor old new)
+    (let* ((a (m-str anchor))
+           (o (m-str old))
+           (n (m-str new))
+           (i (string-find a o 0)))
+      (cond
+        ((or (= (len o) 0) (< i 0)) (error (cat "mut-table: patch target missing: " o)))
+        ((>= (string-find a o (+ i 1)) 0) (error (cat "mut-table: ambiguous patch target: " o)))
+        (t (cat (sub a 0 i) n (sub a (+ i (len o)) (len a)))))))
+
+  ;; Expand grouped replacement or :p patch variants under one shared anchor in linear time.
+  (def- m-mut-vars (mode suite anchor patch? vars acc)
+    (if (null vars)
+      acc
+      (let* ((v (car vars))
+             (k (if (and (pairp v) (m-plist-p v)) (len v) 0))
+             (step? (eq mode ':edge-step)))
+        (if (not (= k (+ (if step? 3 2) (if patch? 1 0))))
+          (error "mut-table: invalid variant arity")
+          (let* ((e (m-int (car v)))
+                 (t1 (cdr v))
+                 (s (if step? (m-int (car t1)) 0))
+                 (t2 (if step? (cdr t1) t1))
+                 (aft (if patch? (m-patch anchor (car t2) (car (cdr t2))) (m-str (car t2)))))
+            (m-mut-vars mode suite anchor patch? (cdr vars)
+              (cons (list 'vec anchor aft (m-diag mode suite e s)) acc)))))))
+
+  ;; Expand every row of a mutant table into (vec before after diag) literals; fail closed on bad tag/arity/type.
+  (def- m-mut-rows (mode suite rows acc)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows))
+             (k (if (and (pairp r) (m-plist-p r)) (len r) 0))
+             (h (if (> k 0) (car r) nil))
+             (t1 (if (> k 0) (cdr r) nil)))
+        (cond
+          ((and (eq h ':raw) (= k 4))
+           (let ((t2 (cdr t1)))
+             (m-mut-rows mode suite (cdr rows)
+               (cons (list 'vec (m-str (car t2)) (m-str (car (cdr t2))) (m-str (car t1))) acc))))
+          ((and (eq h ':p) (>= k 3) (stringp (car t1)))
+           (m-mut-rows mode suite (cdr rows) (m-mut-vars mode suite (car t1) t (cdr t1) acc)))
+          ((and (stringp h) (>= k 2))
+           (m-mut-rows mode suite (cdr rows) (m-mut-vars mode suite h nil t1 acc)))
+          ((and (eq mode ':edge) (= k 3))
+           (m-mut-rows mode suite (cdr rows)
+             (cons (list 'vec (m-str (car t1)) (m-str (car (cdr t1))) (m-diag mode suite (m-int h) 0)) acc)))
+          ((and (eq mode ':edge-step) (= k 4))
+           (let ((t2 (cdr t1)))
+             (m-mut-rows mode suite (cdr rows)
+               (cons (list 'vec (m-str (car t2)) (m-str (car (cdr t2)))
+                           (m-diag mode suite (m-int h) (m-int (car t1)))) acc))))
+          (t (error "mut-table: invalid row tag or arity"))))))
+
+  ;; Compile-time mutant table builder. Mode is :edge or :edge-step; rows are singletons, grouped anchors, :p, or :raw.
+  (defmacro mut-table (mode suite &rest rows)
+    (cond
+      ((not (or (eq mode ':edge) (eq mode ':edge-step))) (error "mut-table: unknown mode"))
+      ((not (and (stringp suite) (> (len suite) 0))) (error "mut-table: suite must be a non-empty string"))
+      ((or (null rows) (not (m-plist-p rows))) (error "mut-table: rows must be a non-empty proper list"))
+      (t (cons 'list (m-mut-rows mode suite rows nil)))))
+
+  ;; Emit the standard C-ABI walker bridge function forwarding one step from an ASan/UBSan-instrumented caller.
+  (def- walk-bridge-c ((c-fn str) (s-fn str)) -> str
+    (cat "/* C-ABI bridge: one " s-fn " step from an ASan/UBSan-instrumented caller. */\n"
+         "int64_t " c-fn "(int64_t *ws, int64_t rc, int64_t *rq);\n"
+         "int64_t " c-fn "(int64_t *ws, int64_t rc, int64_t *rq) { return " s-fn "(ws, rc, rq); }\n"))
+
+  ;; Emit a standalone C-ABI walker bridge shim file (used when the oracle lives in Pure Alien).
+  (def- walk-shim-c ((c-fn str) (s-fn str)) -> str
+    (cat "#include <stdint.h>\n#include \"adm_leaf_s.h\"\n" (walk-bridge-c c-fn s-fn)))
+
+  ;; Construct one walker driver spec {label, stem, suite path, shim, extra objs, pass banner, section, mutants}.
+  (def- walk-spec ((wd str) (lbl str) (stem str) (suite str) (shim str) (extra (? str)) (pass str) (sec str)
+                   (muts (list (vec str)))) -> (vec any)
+    (vec lbl stem (cat "tests/db_mobile/c_core/" suite) shim
+         (if (null extra) nil (list (sh/path-join wd extra)))
+         (cat "[PASS] adm_core_s " pass " differential") sec muts))
+
+  ;; Join workdir wd with each object filename in names in source order.
+  (def- wd-objs ((wd str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (sh/path-join wd (car names)) (wd-objs wd (cdr names)))))
+
+  ;; Write C driver source src to wd/<name>.c, build and run it via run-asan-drv, and print stdout on pass.
+  (def- run-c-drv ((root str) (wd str) (cc str) (name str) (src str) (objs (list str)) (args (list str)) (tag str))
+      -> i64 (!io !fs !fs-ro !exec)
+    (let* ((drv-c (sh/path-join wd (cat name ".c")))
+           (_w (write-file drv-c src))
+           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") name drv-c objs
+                              (sh/path-join wd name) args tag)))
+      (if (null out) 1 (progn (print out) 0))))
+
   ;; Build drv-c plus objs with strict C11 (ASan/UBSan when available), run it with args, and return its stdout when
   ;; it exits 0 printing tag, else print a diagnostic and return nil.
   (def- run-asan-drv ((cc str) (core-dir str) (label str) (drv-c str) (objs (list str)) (exe str) (args (list str))
@@ -134,26 +234,21 @@
          "  out[0] = e.n; out[1] = (int64_t)got;\n"
          "  return r;\n"
          "}\n"
-         "/* C-ABI bridge: one adm_s_load_walk step from an ASan/UBSan-instrumented caller. */\n"
-         "int64_t ldw_walk(int64_t *ws, int64_t rc, int64_t *rq);\n"
-         "int64_t ldw_walk(int64_t *ws, int64_t rc, int64_t *rq) { return adm_s_load_walk(ws, rc, rq); }\n"))
+         (walk-bridge-c "ldw_walk" "adm_s_load_walk")))
 
   ;; Section 7 mutants of adm_core_s.aln with the exact driver diagnostic line each must produce (exit status 1):
   ;; chunk size, BUSY fallback, stack cap, CAPACITY_EXCEEDED max raw, stack-buffer tail cap, and chunk-span validation.
   (def- core-s-load-mutants () -> (list (vec str))
-    (list (vec "(if (> (- tot off) 1048576) 1048576 (- tot off))" "(if (> (- tot off) 1048575) 1048575 (- tot off))"
-               "[FAIL] core_s load walk edge 6 step 8")
-          (vec "(if (or (= rc 0) (= rc -11) (= rc -20))" "(if (or (= rc 0) (= rc -11))"
-               "[FAIL] core_s load walk edge 5 step 3")
-          (vec "(if (u> fsz 4096) 2 1)" "(if (u> fsz 4095) 2 1)"
-               (cat "[FAIL] core_s load walk it=923 fk=1 sl=0 mm=0 sk=3 f=4096 xl=4096 mr=5000 ref=0/4096/3"
-                    " walk=0/4096/3"))
-          (vec "(if (u> (ptr-load-i64 ws 5) (ptr-load-i64 ws 3)) (return -6))\n            (ptr-put-i64! ws 7 1)"
-               "(ptr-put-i64! ws 7 1)" "[FAIL] core_s load walk edge 19 step 4")
-          (vec "(and (= bs 1) (u> got 4096))" "(and (= bs 1) (u> got 1048576))"
-               "[FAIL] core_s load walk edge 25 step 7")
-          (vec "(if (or (< off 0) (< tot 0) (< want 1)" "(if (or (< tot 0) (< want 1)"
-               "[FAIL] core_s load walk edge 29 step 8")))
+    (mut-table :edge-step "load walk"
+      (6 8 "(if (> (- tot off) 1048576) 1048576 (- tot off))" "(if (> (- tot off) 1048575) 1048575 (- tot off))")
+      (5 3 "(if (or (= rc 0) (= rc -11) (= rc -20))" "(if (or (= rc 0) (= rc -11))")
+      (:raw "[FAIL] core_s load walk it=923 fk=1 sl=0 mm=0 sk=3 f=4096 xl=4096 mr=5000 ref=0/4096/3 walk=0/4096/3"
+            "(if (u> fsz 4096) 2 1)"
+            "(if (u> fsz 4095) 2 1)")
+      (19 4 "(if (u> (ptr-load-i64 ws 5) (ptr-load-i64 ws 3)) (return -6))\n            (ptr-put-i64! ws 7 1)"
+        "(ptr-put-i64! ws 7 1)")
+      (25 7 "(and (= bs 1) (u> got 4096))" "(and (= bs 1) (u> got 1048576))")
+      (29 8 "(if (or (< off 0) (< tot 0) (< want 1)" "(if (or (< tot 0) (< want 1)")))
 
   ;; Thin C shim for the Wave 12H ckpt-persist check: the ASan/UBSan-instrumented adm_s_ckpt_persist_walk C-ABI bridge
   ;; and the independent reference transcription of the retired adm_core.c persist plan (ckpt_persist_unsealed_locked,
@@ -252,45 +347,29 @@
          "  out[0] = e.n;\n"
          "  return (st > 0) ? -1 : st;\n"
          "}\n"
-         "/* C-ABI bridge: one adm_s_ckpt_persist_walk step from an ASan/UBSan-instrumented caller. */\n"
-         "int64_t cpw_walk(int64_t *ws, int64_t rc, int64_t *rq);\n"
-         "int64_t cpw_walk(int64_t *ws, int64_t rc, int64_t *rq) { return adm_s_ckpt_persist_walk(ws, rc, rq); }\n"))
+         (walk-bridge-c "cpw_walk" "adm_s_ckpt_persist_walk")))
 
   ;; Section 8 mutants of adm_core_s.aln with the exact driver diagnostic line each must produce (exit status 1):
   ;; cancel BUSY, attach floor, sealed size cap, chunk span check, chunk rewind to the cancel check, stream offset
   ;; re-validation, the unsealed close flag, the sealed flush flag, the outstanding phase reachability check, the
   ;; first-chunk offset check, and the outstanding (pending) request re-validation.
   (def- core-s-persist-mutants () -> (list (vec str))
-    (list (vec "((= rc 1) -20)" "((= rc 1) 0)" "[FAIL] core_s ckpt persist edge 5 step 3")
-          (vec "(if (or (u< n 84) (u> n 67113060)) (return -6))" "(if (or (u< n 83) (u> n 67113060)) (return -6))"
-               "[FAIL] core_s ckpt persist edge 8 step 4")
-          (vec "(u> n 67371192)) (return -6)" "(u> n 67371193)) (return -6)"
-               "[FAIL] core_s ckpt persist edge 23 step 5")
-          (vec " (> off tot) (> n (- tot off))) (return -2)" " (> off tot)) (return -2)"
-               "[FAIL] core_s ckpt persist edge 31 step 8")
-          (vec "(ptr-put-i64! ws 0 (- ph 2))" "(ptr-put-i64! ws 0 (- ph 1))"
-               "[FAIL] core_s ckpt persist edge 25 step 17")
-          (vec "(!= d mx) (< b 0) (> b mx)" "(!= d mx) (> b mx)" "[FAIL] core_s ckpt persist edge 35 step 5")
-          (vec "(call-leaf adm_s_cp_req ws rq p 4 f 1 0 0 0)" "(call-leaf adm_s_cp_req ws rq p 4 f 0 0 0 0)"
-               "[FAIL] core_s ckpt persist edge 6 step 10")
-          (vec "(if (= o 5) (return (if (= (bit-and fl 2) 0) 0" "(if (= o 5) (return (if (= (bit-and fl 2) 2) 0"
-               "[FAIL] core_s ckpt persist edge 57 step 7")
-          (vec "(if (!= (call-leaf adm_s_cp_emit ws rq sealed ph) 1) (return -1))"
-               "(call-leaf adm_s_cp_emit ws rq sealed ph)" "[FAIL] core_s ckpt persist edge 46 step 3")
-          (vec "(if (= c -1) (return (if (= b 0) 1 0)))" "(if (= c -1) (return 1))"
-               "[FAIL] core_s ckpt persist edge 55 step 4")
-          (vec "(if (= (call-leaf adm_s_cp_req_ok ws rq) 0) (return -1))" "(call-leaf adm_s_cp_req_ok ws rq)"
-               "[FAIL] core_s ckpt persist edge 59 step 7")))
+    (mut-table :edge-step "ckpt persist"
+      (5 3 "((= rc 1) -20)" "((= rc 1) 0)")
+      (8 4 "(if (or (u< n 84) (u> n 67113060)) (return -6))" "(if (or (u< n 83) (u> n 67113060)) (return -6))")
+      (23 5 "(u> n 67371192)) (return -6)" "(u> n 67371193)) (return -6)")
+      (31 8 " (> off tot) (> n (- tot off))) (return -2)" " (> off tot)) (return -2)")
+      (25 17 "(ptr-put-i64! ws 0 (- ph 2))" "(ptr-put-i64! ws 0 (- ph 1))")
+      (35 5 "(!= d mx) (< b 0) (> b mx)" "(!= d mx) (> b mx)")
+      (6 10 "(call-leaf adm_s_cp_req ws rq p 4 f 1 0 0 0)" "(call-leaf adm_s_cp_req ws rq p 4 f 0 0 0 0)")
+      (57 7 "(if (= o 5) (return (if (= (bit-and fl 2) 0) 0" "(if (= o 5) (return (if (= (bit-and fl 2) 2) 0")
+      (46 3 "(if (!= (call-leaf adm_s_cp_emit ws rq sealed ph) 1) (return -1))" "(call-leaf adm_s_cp_emit ws rq sealed ph)")
+      (55 4 "(if (= c -1) (return (if (= b 0) 1 0)))" "(if (= c -1) (return 1))")
+      (59 7 "(if (= (call-leaf adm_s_cp_req_ok ws rq) 0) (return -1))" "(call-leaf adm_s_cp_req_ok ws rq)")))
 
   ;; Thin C shim for the Wave 12O rotate-walk check: only the ASan/UBSan-instrumented adm_s_rotate_walk C-ABI bridge.
   ;; The independent legacy oracle (a transcription of the retired adm_core.c rotation plan) lives in Pure Alien in
   ;; tests/db_mobile/c_core/c_core_rotate_walk_suite.aln, calling the real adm_s_rotate_err_is_fatal from adm_core_leaf_s.o.
-  (def- core-s-rotate-shim-src () -> str
-    (cat "#include <stdint.h>\n"
-         "#include \"adm_leaf_s.h\"\n"
-         "/* C-ABI bridge: one adm_s_rotate_walk step from an ASan/UBSan-instrumented caller. */\n"
-         "int64_t rtw_walk(int64_t *ws, int64_t rc, int64_t *rq);\n"
-         "int64_t rtw_walk(int64_t *ws, int64_t rc, int64_t *rq) { return adm_s_rotate_walk(ws, rc, rq); }\n"))
 
   ;; Section 9 mutants of adm_core_s.aln with the exact driver diagnostic line each must produce (exit status 1): the
   ;; fatal IO class, the mode 0 transport poison, the reply span bound, the mode 0 name copy length, the deferred
@@ -300,59 +379,39 @@
   ;; failure slot header progress check, the adopted-sequence and slot-header 2^60 bounds, the slot-header parse check,
   ;; the publish sequence and generation checks, the dirty entry slots, and the past-send -1 poison verdict.
   (def- core-s-rotate-mutants () -> (list (vec str))
-    (list (vec "(or (= st -16) (= st -7) (= st -13)" "(or (= st -7) (= st -13)"
-               "[FAIL] core_s rotate walk edge 13 step 5")
-          (vec "(ptr-put-i64! ws 10 1)\n  (return -13)" "(return -13)" "[FAIL] core_s rotate walk edge 14 step 6")
-          (vec "(> off (- bl n))) (return 0))" "(> off bl)) (return 0))" "[FAIL] core_s rotate walk edge 28 step 21")
-          (vec "(!= (ptr-load-i64 ws 8) (ptr-load-i64 ws 21))" "(!= 0 0)" "[FAIL] core_s rotate walk edge 19 step 27")
-          (vec "(if (= m 1) (return (call-leaf adm_s_rw_arm ws st g 2)))"
-               "(if (= m 1) (return (call-leaf adm_s_rw_arm ws st g 1)))" "[FAIL] core_s rotate walk edge 34 step 30")
-          (vec "(if (and (= (ptr-load-i64 ws 1) 0) (= (call-leaf adm_s_rw_fatal pst) 1)) (return pst))" ""
-               "[FAIL] core_s rotate walk edge 24 step 30")
-          (vec "(!= (ptr-load-i64 ws 9) 100)" "(!= (ptr-load-i64 ws 9) 99)" "[FAIL] core_s rotate walk edge 33 step 47")
-          (vec "(!= (ptr-load-i64 ws 24) 65536))\n    (return 0))" "(!= 0 0))\n    (return 0))"
-               "[FAIL] core_s rotate walk edge 54 step 22")
-          (vec "(if (!= (call-leaf adm_s_rw_emit ws rq ph) 1) (return -1))" "(call-leaf adm_s_rw_emit ws rq ph)"
-               "[FAIL] core_s rotate walk edge 50 step 4")
-          (vec "(if (or (< sq 1) (> sq 1152921504606846975)) (return -1))\n    (return 1)"
-               "(if (< sq 1) (return -1))\n    (return 1)" "[FAIL] core_s rotate walk edge 7 step 3")
-          (vec "(if (= (bit-and fl 2) 0) (return 0)))" "(if (= (bit-and fl 2) 2) (return 0)))"
-               "[FAIL] core_s rotate walk edge 10 step 32")
-          (vec "(ptr-load-i64 ws 25) (+ (ptr-load-i64 ws 4) 1))" "(ptr-load-i64 ws 25) (ptr-load-i64 ws 4))"
-               "[FAIL] core_s rotate walk edge 16 step 9")
-          (vec "(if (and (< m 2) (= pr 2))" "(if (= pr 2)" "[FAIL] core_s rotate walk edge 46 step 29")
-          (vec "(< m 0) (> m 2) (< fl 0)" "(and (= ph 0) (or (< m 0) (> m 2))) (< fl 0)"
-               "[FAIL] core_s rotate walk edge 56 step 13")
-          (vec "(< fl 0) (> fl 3) (> (ptr-load-i64 ws 11) 0)"
-               "(and (= ph 0) (or (< fl 0) (> fl 3))) (> (ptr-load-i64 ws 11) 0)"
-               "[FAIL] core_s rotate walk edge 57 step 26")
-          (vec "(if (or (>= (ptr-load-i64 ws 11) 0) (!= (ptr-load-i64 ws 19) 0)) (return -1))"
-               "(if (>= (ptr-load-i64 ws 11) 0) (return -1))" "[FAIL] core_s rotate walk edge 68 step 22")
-          (vec "(if (> rc 1152921504606846975) (return -1))" "" "[FAIL] core_s rotate walk edge 69 step 22")
-          (vec "(if (> (ptr-load-i64 ws 3) 1152921504606846975) (return -1))" ""
-               "[FAIL] core_s rotate walk edge 71 step 26")
-          (vec "(and (= m 1) (or (= pz 0) (!= fr 1))))\n      (return 0))" "(and (= m 1) (!= fr 1)))\n      (return 0))"
-               "[FAIL] core_s rotate walk edge 72 step 23")
-          (vec "(if (or (< sq 1) (> sq 1152921504606846975) (< g 1))" "(if (or (> sq 1152921504606846975) (< g 1))"
-               "[FAIL] core_s rotate walk edge 62 step 32")
-          (vec "(> sq 1152921504606846975) (< g 1))" "(> sq 1152921504606846975) (< g 0))"
-               "[FAIL] core_s rotate walk edge 61 step 30")
-          (vec "(!= (ptr-load-i64 ws 14) 0)" "(!= 0 0)" "[FAIL] core_s rotate walk edge 73 step 4")
-          (vec "(!= (ptr-load-i64 ws 18) 0)" "(!= 0 0)" "[FAIL] core_s rotate walk edge 75 step 4")
-          (vec "(ptr-put-i64! ws 10 (if (= m 1) 2 1))" "(ptr-put-i64! ws 10 0)"
-               "[FAIL] core_s rotate walk edge 20 step 32")
-          (vec "(or (> ph 2) (and (= ph 2) (>= rc 0)))" "(>= ph 2)" "[FAIL] core_s rotate walk edge 76 step 5")
-          (vec "(and (= k -1) (!= m 2)" "(and (= k -1)" "[FAIL] core_s rotate walk edge 78 step 17")))
+    (mut-table :edge-step "rotate walk"
+      (13 5 "(or (= st -16) (= st -7) (= st -13)" "(or (= st -7) (= st -13)")
+      (14 6 "(ptr-put-i64! ws 10 1)\n  (return -13)" "(return -13)")
+      (28 21 "(> off (- bl n))) (return 0))" "(> off bl)) (return 0))")
+      (19 27 "(!= (ptr-load-i64 ws 8) (ptr-load-i64 ws 21))" "(!= 0 0)")
+      (:p "(if (= m 1) (return (call-leaf adm_s_rw_arm ws st g 2)))" (34 30 "2" "1"))
+      (24 30 "(if (and (= (ptr-load-i64 ws 1) 0) (= (call-leaf adm_s_rw_fatal pst) 1)) (return pst))" "")
+      (33 47 "(!= (ptr-load-i64 ws 9) 100)" "(!= (ptr-load-i64 ws 9) 99)")
+      (54 22 "(!= (ptr-load-i64 ws 24) 65536))\n    (return 0))" "(!= 0 0))\n    (return 0))")
+      (50 4 "(if (!= (call-leaf adm_s_rw_emit ws rq ph) 1) (return -1))" "(call-leaf adm_s_rw_emit ws rq ph)")
+      (7 3 "(if (or (< sq 1) (> sq 1152921504606846975)) (return -1))\n    (return 1)"
+        "(if (< sq 1) (return -1))\n    (return 1)")
+      (10 32 "(if (= (bit-and fl 2) 0) (return 0)))" "(if (= (bit-and fl 2) 2) (return 0)))")
+      (16 9 "(ptr-load-i64 ws 25) (+ (ptr-load-i64 ws 4) 1))" "(ptr-load-i64 ws 25) (ptr-load-i64 ws 4))")
+      (46 29 "(if (and (< m 2) (= pr 2))" "(if (= pr 2)")
+      (56 13 "(< m 0) (> m 2) (< fl 0)" "(and (= ph 0) (or (< m 0) (> m 2))) (< fl 0)")
+      (57 26 "(< fl 0) (> fl 3) (> (ptr-load-i64 ws 11) 0)" "(and (= ph 0) (or (< fl 0) (> fl 3))) (> (ptr-load-i64 ws 11) 0)")
+      (68 22 "(if (or (>= (ptr-load-i64 ws 11) 0) (!= (ptr-load-i64 ws 19) 0)) (return -1))"
+        "(if (>= (ptr-load-i64 ws 11) 0) (return -1))")
+      (69 22 "(if (> rc 1152921504606846975) (return -1))" "")
+      (71 26 "(if (> (ptr-load-i64 ws 3) 1152921504606846975) (return -1))" "")
+      (72 23 "(and (= m 1) (or (= pz 0) (!= fr 1))))\n      (return 0))" "(and (= m 1) (!= fr 1)))\n      (return 0))")
+      (62 32 "(if (or (< sq 1) (> sq 1152921504606846975) (< g 1))" "(if (or (> sq 1152921504606846975) (< g 1))")
+      (61 30 "(> sq 1152921504606846975) (< g 1))" "(> sq 1152921504606846975) (< g 0))")
+      (73 4 "(!= (ptr-load-i64 ws 14) 0)" "(!= 0 0)")
+      (75 4 "(!= (ptr-load-i64 ws 18) 0)" "(!= 0 0)")
+      (20 32 "(ptr-put-i64! ws 10 (if (= m 1) 2 1))" "(ptr-put-i64! ws 10 0)")
+      (76 5 "(or (> ph 2) (and (= ph 2) (>= rc 0)))" "(>= ph 2)")
+      (78 17 "(and (= k -1) (!= m 2)" "(and (= k -1)")))
 
   ;; Thin C shim for the Wave 12V open-scan check: only the ASan/UBSan-instrumented adm_s_open_scan_walk C-ABI bridge.
   ;; The independent legacy oracle (a transcription of the retired adm_core.c open-phase scan) lives in Pure Alien in
   ;; tests/db_mobile/c_core/c_core_open_scan_suite.aln, calling the real adm_s_open_flow_plan from adm_store_leaf_s.o.
-  (def- core-s-scan-shim-src () -> str
-    (cat "#include <stdint.h>\n"
-         "#include \"adm_leaf_s.h\"\n"
-         "/* C-ABI bridge: one adm_s_open_scan_walk step from an ASan/UBSan-instrumented caller. */\n"
-         "int64_t osw_walk(int64_t *ws, int64_t rc, int64_t *rq);\n"
-         "int64_t osw_walk(int64_t *ws, int64_t rc, int64_t *rq) { return adm_s_open_scan_walk(ws, rc, rq); }\n"))
 
   ;; Section 10 mutants of adm_core_s.aln, part 1, with the exact driver diagnostic line each must produce (exit status
   ;; 1): the list retry bound and allocation failure, the directory count and framed length checks, the parse 0
@@ -360,106 +419,11 @@
   ;; bounds, the round limit raise, shrink, take, and next-round checks, the plaintext and sealed size bounds, the
   ;; 68-byte threshold, the fit stop, and the batch bytes, sizing index, frame index, header position, and frame
   ;; position checks.
-  (def- core-s-scan-mutants-a () -> (list (vec str))
-    (list (vec "(and (= rc -11) (< n 4))" "(and (= rc -11) (< n 5))" "[FAIL] core_s open scan edge 12 step 12")
-          (vec "(if (= rc 1) (return -11))" "" "[FAIL] core_s open scan edge 13 step 3")
-          (vec "(if (or (< fc 0) (> fc cap) (> (+ 44" "(if (or (< fc 0) (> (+ 44"
-               "[FAIL] core_s open scan edge 27 step 6")
-          (vec "(if (or (< pre 17) (> pre (+ 40 (* 68 fc)))) (return -1))" "(if (> pre (+ 40 (* 68 fc))) (return -1))"
-               "[FAIL] core_s open scan edge 30 step 7")
-          (vec "(if (or (< rc 0) (and (= ph 2) (< rc 17))) (return -11))" "(if (< rc 0) (return -11))"
-               "[FAIL] core_s open scan edge 23 step 5")
-          (vec "(if (= rc 0) (return -2))\n    (if (or (and (!= rc 1) (!= rc -2))"
-               "(if (= rc 0) (return -6))\n    (if (or (and (!= rc 1) (!= rc -2))"
-               "[FAIL] core_s open scan edge 32 step 15")
-          (vec "(if (> (ptr-load-i64 ws 20) (ptr-load-i64 ws 3))" "(if (< (ptr-load-i64 ws 20) (ptr-load-i64 ws 3))"
-               "[FAIL] core_s open scan edge 39 step 21")
-          (vec "(if (and (= (ptr-load-i64 ws 13) 0) (> ob 0)) (return 5))" "(if (> ob 0) (return 5))"
-               "[FAIL] core_s open scan edge 100 step 71")
-          (vec "(if (= pz -2) (return -11))" "" "[FAIL] core_s open scan edge 36 step 16")
-          (vec "(if (or (< sc 0) (> sc 4294967295)) (return -1))" "(if (< sc 0) (return -1))"
-               "[FAIL] core_s open scan edge 50 step 16")
-          (vec "(> (ptr-load-i64 ws 2) 16777196)) (return -11))" "(> (ptr-load-i64 ws 2) 16777197)) (return -11))"
-               "[FAIL] core_s open scan edge 48 step 15")
-          (vec "(set! mr (+ sc 2))" "(set! mr (+ sc 1))" "[FAIL] core_s open scan edge 52 step 18")
-          (vec "(u>= sc (ptr-load-i64 ws 15))" "(u> sc (ptr-load-i64 ws 15))" "[FAIL] core_s open scan edge 51 step 16")
-          (vec "(ptr-put-i64! ws 16 (if (< sc 32) sc 32))" "(ptr-put-i64! ws 16 (if (< sc 32) sc 31))"
-               "[FAIL] core_s open scan edge 53 step 17")
-          (vec "(if (or (u>= (+ r 1) mr) (u>= sc (ptr-load-i64 ws 15))) (return -6))"
-               "(if (u>= sc (ptr-load-i64 ws 15)) (return -6))"
-               "[FAIL] core_s open scan edge 110 step 18")
-          (vec "(if (!= sl 0) 28311552 16777216)" "(if (!= sl 0) 28311552 16777217)"
-               "[FAIL] core_s open scan edge 61 step 30")
-          (vec "(if (!= sl 0) 28311552 16777216)" "(if (!= sl 0) 28311553 16777216)"
-               "[FAIL] core_s open scan edge 63 step 30")
-          (vec "(u> fsz 16776192)) 68 (+ fsz 32)" "(u> fsz 16776193)) 68 (+ fsz 32)"
-               "[FAIL] core_s open scan edge 111 step 31")
-          (vec "(if (or (= ft 0) (u<= (+ bb wa) 16776192))" "(if (or (= ft 1) (u<= (+ bb wa) 16776192))"
-               "[FAIL] core_s open scan edge 66 step 32")
-          (vec "(< bb 256) (> bb 16777216) (< j 0))" "(< bb 255) (> bb 16777216) (< j 0))"
-               "[FAIL] core_s open scan edge 70 step 45")
-          (vec "(if (= p 8) (return (if (or (!= j ft) (>= j tk)) -1" "(if (= p 8) (return (if (>= j tk) -1"
-               "[FAIL] core_s open scan edge 69 step 30")
-          (vec "(if (or (< ft 1) (>= j ft)) (return -1))" "(if (< ft 1) (return -1))"
-               "[FAIL] core_s open scan edge 95 step 45")
-          (vec "(and (= ph 9) (!= rc 31))" "(and (= ph 9) (!= rc 32))" "[FAIL] core_s open scan edge 68 step 40")
-          (vec "(and (> ph 9) (<= rc pos))" "(and (> ph 9) (< rc pos))" "[FAIL] core_s open scan edge 90 step 47")
-          (vec "(and (= ph 15) (< rc 17))" "(and (= ph 15) (< rc 16))" "[FAIL] core_s open scan edge 97 step 64")
-          (vec "(if (= rc 0) (return -11))" "" "[FAIL] core_s open scan edge 92 step 50")))
-
   ;; Section 10 mutants, part 2: the trailer bound, refused registration, the last-suspect step, the scanned frame
   ;; bytes, the 36-byte unsealed header (consumed and re-checked), the header verdict range, the scan threshold, the
   ;; tail any / suspect / definitions checks, the final-load flag, finalize, and load advance, the flags range,
   ;; outstanding re-emission, entry definitions and dirty-slot checks (with the active log exemption), the round
   ;; state, reply position, and body bounds, round 0 obsolete names, and the required name cap at the outstanding copy.
-  (def- core-s-scan-mutants-b () -> (list (vec str))
-    (list (vec "(if (>= (+ j 1) (ptr-load-i64 ws 18)) (return 15))" "(if (> (+ j 1) (ptr-load-i64 ws 18)) (return 15))"
-               "[FAIL] core_s open scan edge 96 step 60")
-          (vec "((> got 16776192) (* 36 hk))" "((> got 16776192) (* 35 hk))" "[FAIL] core_s open scan edge 83 step 46")
-          (vec "(if (= (ptr-load-i64 ws 9) 36) 13 -6)" "(if (= (ptr-load-i64 ws 9) 36) 13 13)"
-               "[FAIL] core_s open scan edge 79 step 48")
-          (vec "(if (or (and (!= sl 0) (!= got 36)) (< hk 0) (> hk 1)) (return -1))"
-               "(if (or (< hk 0) (> hk 1)) (return -1))"
-               "[FAIL] core_s open scan edge 81 step 50")
-          (vec "(< hk 0) (> hk 1))" "(< hk 0))" "[FAIL] core_s open scan edge 87 step 43")
-          (vec "(<= got 16776192)) 0" "(<= got 16776191)) 0" "[FAIL] core_s open scan edge 88 step 37")
-          (vec "(and (= an 1) (= rn 0))" "(and (= an 1) (= rn -1))" "[FAIL] core_s open scan edge 112 step 16")
-          (vec "(if (or (!= (ptr-load-i64 ws 29) 1) (!= (ptr-load-i64 ws 26) 0) (< rn 0)"
-               "(if (or (!= (ptr-load-i64 ws 29) 1) (< rn 0)"
-               "[FAIL] core_s open scan edge 113 step 24")
-          (vec "(if (!= (ptr-load-i64 ws 30) (+ dl 16)) (return -1))" "" "[FAIL] core_s open scan edge 114 step 25")
-          (vec "(if (= (+ i 1) rn) 1 0)" "(if (= i rn) 1 0)" "[FAIL] core_s open scan edge 102 step 30")
-          (vec "(return (if (= an 0) 0 (call-leaf adm_s_os_req ws rq 20 15 0 0 0)))" "(return 0)"
-               "[FAIL] core_s open scan edge 102 step 33")
-          (vec "(< (+ (ptr-load-i64 ws 17) 1) (ptr-load-i64 ws 24))"
-               "(<= (+ (ptr-load-i64 ws 17) 1) (ptr-load-i64 ws 24))"
-               "[FAIL] core_s open scan edge 102 step 32")
-          (vec "(if (or (< ph 0) (> ph 33) (< fl 0) (> fl 15)) (return -1))"
-               "(if (or (< ph 0) (> ph 33) (< fl 0)) (return -1))"
-               "[FAIL] core_s open scan edge 5 step 2")
-          (vec "(if (!= (call-leaf adm_s_os_emit ws rq ph) 1) (return -1))" "(call-leaf adm_s_os_emit ws rq ph)"
-               "[FAIL] core_s open scan edge 30 step 7")
-          (vec "(if (or (and (= df 0) (!= dl 0)) (and (!= df 0) (< dl 1))) (return -1))"
-               "(if (and (= df 0) (!= dl 0)) (return -1))"
-               "[FAIL] core_s open scan edge 7 step 2")
-          (vec "(dl i64 (ptr-load-i64 ws 2)) (i i64 5) (al" "(dl i64 (ptr-load-i64 ws 2)) (i i64 6) (al"
-               "[FAIL] core_s open scan edge 10 step 3")
-          (vec "(< dl 1))) (return -1))\n    (while (< i 96)" "(< dl 1))) (return -1))\n    (while (< i 95)"
-               "[FAIL] core_s open scan edge 9 step 3")
-          (vec "(if (and (!= i 64) (!= (ptr-load-i64 ws i) 0)) (return -1))"
-               "(if (!= (ptr-load-i64 ws i) 0) (return -1))"
-               "[FAIL] core_s open scan edge 11 step 5")
-          (vec "(< ps 1) (> ps 4294967295)" "(> ps 4294967295)" "[FAIL] core_s open scan edge 59 step 16")
-          (vec "(< mr 17) (> mr 4294967297)" "(< mr 16) (> mr 4294967297)" "[FAIL] core_s open scan edge 58 step 16")
-          (vec "(< pos 0) (> pos bl))" "(< pos 0) (> pos (+ bl 1)))" "[FAIL] core_s open scan edge 40 step 17")
-          (vec "(or (< bl 0) (> bl 4194304) (< pos 0)" "(or (< bl 0) (< pos 0)"
-               "[FAIL] core_s open scan edge 42 step 18")
-          (vec "(if (or (!= r 0) (> n 32768)" "(if (or (> n 32768)" "[FAIL] core_s open scan edge 115 step 19")
-          (vec "(if (= p 6) (return (if (> n 512) -1" "(if (= p 6) (return (if (> n 513) -1"
-               "[FAIL] core_s open scan edge 116 step 21")
-          (vec "(if (= p 7) (ptr-load-i64 ws 16) cnt)" "(if (= p 7) (ptr-load-i64 ws 26) cnt)"
-               "[FAIL] core_s open scan edge 53 step 17")))
-
   ;; Section 10 mutants, part 3 (open-end): the suspect take source, the sealed 36-byte frame check, the finished-scan,
   ;; max log (exhaustion CORRUPT only at a fresh defer verdict, never on entry), max checkpoint id (2^60 - 1), and
   ;; active log (open-end and entry) checks, the next log, the defer verdict
@@ -468,95 +432,109 @@
   ;; writability, the next checkpoint, the rotation sequence, the deletion trigger, the obsolete count, the notice and
   ;; commit has more, the progress, mode, verdict, and has-more checks, the positive-status rejection, and the
   ;; nonce-to-send step.
-  (def- core-s-scan-mutants-c () -> (list (vec str))
-    (list (vec "(and (!= sl 0) (!= got 36))" "(and (!= sl 0) (!= got 35))" "[FAIL] core_s open scan edge 78 step 50")
-          (vec "(!= (ptr-load-i64 ws 26) 0) (< hm -1) (> hm 1)" "(< hm -1) (> hm 1)"
-               "[FAIL] core_s open scan edge 152 step 23")
-          (vec "((> (ptr-load-i64 ws 3) 1152921504606846974) 2)" "((> (ptr-load-i64 ws 3) 1152921504606846975) 2)"
-               "[FAIL] core_s open scan edge 153 step 23")
-          (vec "(if (!= f 1)\n" "(if (= f 0)\n" "[FAIL] core_s open scan edge 153 step 23")
-          (vec "(= (ptr-load-i64 ws 89) 0)) -6 -1)" "(= (ptr-load-i64 ws 89) 0)) -1 -1)"
-               "[FAIL] core_s open scan edge 170 step 21")
-          (vec "(if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1)" "(if (or (< v 1)"
-               "[FAIL] core_s open scan edge 175 step 41")
-          (vec "(if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1)"
-               "(if (or (= (call-leaf adm_s_os_fin_ok ws) 0) (< v 1)" "[FAIL] core_s open scan edge 175 step 41")
-          (vec "(> (ptr-load-i64 ws 4) 1152921504606846975)" "(> (ptr-load-i64 ws 4) 1152921504606846974)"
-               "[FAIL] core_s open scan edge 160 step 36")
-          (vec "(> (ptr-load-i64 ws 4) 1152921504606846975)" "(> (ptr-load-i64 ws 4) 1152921504606846976)"
-               "[FAIL] core_s open scan edge 161 step 36")
-          (vec "1152921504606846975) (< al 0) (> al (ptr-load-i64 ws 3)))" "1152921504606846975) (< al 0))"
-               "[FAIL] core_s open scan edge 162 step 36")
-          (vec "1152921504606846975) (< al 0) (> al (ptr-load-i64 ws 3)))"
-               "1152921504606846975) (> al (ptr-load-i64 ws 3)))" "[FAIL] core_s open scan edge 165 step 36")
-          (vec "(or (< al 0) (> al (ptr-load-i64 ws 3))) -1 1)" "(< al 0) -1 1)"
-               "[FAIL] core_s open scan edge 166 step 4")
-          (vec "(or (< al 0) (> al (ptr-load-i64 ws 3))" "(or (> al (ptr-load-i64 ws 3))"
-               "[FAIL] core_s open scan edge 167 step 4")
-          (vec "(> al (ptr-load-i64 ws 3))) -1 1)"
-               "(> al (ptr-load-i64 ws 3)) (> (ptr-load-i64 ws 3) 1152921504606846974)) -1 1)"
-               "[FAIL] core_s open scan edge 168 step 4")
-          (vec "(ns i64 (if (> ml 0) (+ ml 1) 2))" "(ns i64 (if (> ml 0) (+ ml 1) 1))"
-               "[FAIL] core_s open scan edge 156 step 17")
-          (vec "(if (or (< rc 0) (> rc 1)) (return -1))\n        (ptr-put-i64! ws 65"
-               "(if (< rc 0) (return -1))\n        (ptr-put-i64! ws 65"
-               "[FAIL] core_s open scan edge 117 step 22")
-          (vec "(if (and (= ph 22) (= rc -20)) (progn (ptr-put-i64! ws 65 2) (return 23)))" ""
-               "[FAIL] core_s open scan edge 120 step 23")
-          (vec "((= wr 0) 0)\n                (t (call-leaf adm_s_os_req ws rq 23 17 0 0 0))"
-               "(t (call-leaf adm_s_os_req ws rq 23 17 0 0 0))"
-               "[FAIL] core_s open scan edge 122 step 23")
-          (vec "(call-leaf adm_s_os_req ws rq 22 18 ns 1 0)" "(call-leaf adm_s_os_req ws rq 22 18 ns 0 0)"
-               "[FAIL] core_s open scan edge 119 step 25")
-          (vec "(if (= rc 0) (return -2))\n    (if (or (!= rc 1) (< w 0)"
-               "(if (= rc 0) (return -6))\n    (if (or (!= rc 1) (< w 0)"
-               "[FAIL] core_s open scan edge 126 step 26")
-          (vec "(< w 0) (> w 1)" "(< w 0)" "[FAIL] core_s open scan edge 127 step 26")
-          (vec "(> no (- bl nn))" "(> no bl)" "[FAIL] core_s open scan edge 128 step 27")
-          (vec "(> nn 63)" "(> nn 64)" "[FAIL] core_s open scan edge 129 step 27")
-          (vec "(ptr-put-i64! ws 83 (ptr-load-i64 ws 76))" "(ptr-put-i64! ws 83 (ptr-load-i64 ws 75))"
-               "[FAIL] core_s open scan edge 130 step 38")
-          (vec "(ptr-put-i64! ws 87 (if (= md 1) 1 0))" "(ptr-put-i64! ws 87 0)"
-               "[FAIL] core_s open scan edge 130 step 42")
-          (vec "(ptr-put-i64! ws 86 wr)" "(ptr-put-i64! ws 86 0)" "[FAIL] core_s open scan edge 130 step 41")
-          (vec "(if (= v 3) ns 0) as (if (= v 3) (+ ns 1) (+ as 1))"
-               "(if (= v 3) ns 0) as (if (= v 3) (+ ns 2) (+ as 1))"
-               "[FAIL] core_s open scan edge 133 step 39")
-          (vec "(as i64 (if (> (ptr-load-i64 ws 64) 0) (ptr-load-i64 ws 64) 1))" "(as i64 (ptr-load-i64 ws 64))"
-               "[FAIL] core_s open scan edge 134 step 38")
-          (vec "(if (and (!= (bit-and fl 8) 0) (= wr 0)) (return -8))" "" "[FAIL] core_s open scan edge 135 step 37")
-          (vec "(return (if (and (= wr 1) (= (ptr-load-i64 ws 76) 1)) 33 34))" "(return 34)"
-               "[FAIL] core_s open scan edge 136 step 39")
-          (vec "(let ((wr i64 (if (and (!= (bit-and fl 4) 0) (!= (ptr-load-i64 ws 67) 0)) 1 0)))"
-               "(let ((wr i64 (if (!= (bit-and fl 4) 0) 1 0)))"
-               "[FAIL] core_s open scan edge 138 step 39")
-          (vec "(and (!= (bit-and (ptr-load-i64 ws 1) 4) 0) (!= (ptr-load-i64 ws 67) 0))"
-               "(!= (bit-and (ptr-load-i64 ws 1) 4) 0)"
-               "[FAIL] core_s open scan edge 138 step 38")
-          (vec "(if (> mc 0) (+ mc 1) 1)" "(if (> mc 0) (+ mc 1) 0)" "[FAIL] core_s open scan edge 157 step 24")
-          (vec "(if (or (!= pg 2) (!= v 2) (< sq 1) (> sq 1152921504606846975))"
-               "(if (or (!= pg 2) (!= v 2) (> sq 1152921504606846975))"
-               "[FAIL] core_s open scan edge 140 step 36")
-          (vec "(or (> (ptr-load-i64 ws 66) 0) (= hm 1))" "(> (ptr-load-i64 ws 66) 0)"
-               "[FAIL] core_s open scan edge 144 step 39")
-          (vec "(if (and (= ph 29) (< (ptr-load-i64 ws 66) 0)) (return -1))" ""
-               "[FAIL] core_s open scan edge 146 step 39")
-          (vec "(ptr-put-i64! ws 88 (bit-or hm an))" "(ptr-put-i64! ws 88 an)"
-               "[FAIL] core_s open scan edge 144 step 42")
-          (vec "(if (!= ph 31) (ptr-put-i64! ws 88 hm))" "" "[FAIL] core_s open scan edge 158 step 38")
-          (vec "(if (or (!= pg 2) (!= v 2) (< sq 1)" "(if (or (!= v 2) (< sq 1)"
-               "[FAIL] core_s open scan edge 148 step 38")
-          (vec "(if (= p 29) (return (if (or (!= pg 3) (!= v 2)) -1" "(if (= p 29) (return (if (!= v 2) -1"
-               "[FAIL] core_s open scan edge 159 step 39")
-          (vec "(< md 0) (> md 2)) (return -1))" "(< md 0)) (return -1))" "[FAIL] core_s open scan edge 149 step 26")
-          (vec "(if (or (!= pg 2) (and (!= v 1) (!= v 3))) (return -1))" "(if (!= pg 2) (return -1))"
-               "[FAIL] core_s open scan edge 150 step 37")
-          (vec "(< v 1) (> v 3) (< hm 0) (> hm 1)) (return -1))" "(< v 1) (> v 3) (< hm 0)) (return -1))"
-               "[FAIL] core_s open scan edge 151 step 38")
-          (vec "(if (and (!= rc 0) (!= ph 27) (!= ph 30) (!= ph 32)) (return (call-leaf adm_s_os_st rc)))"
-               "(if (and (< rc 0) (!= ph 27) (!= ph 30) (!= ph 32)) (return (call-leaf adm_s_os_st rc)))"
-               "[FAIL] core_s open scan edge 125 step 23")
-          (vec "(if (= ph 23) (return 24))" "(if (= ph 23) (return 25))" "[FAIL] core_s open scan edge 121 step 25")))
+  (def- core-s-scan-mutants () -> (list (vec str))
+    (mut-table :edge-step "open scan"
+      (12 12 "(and (= rc -11) (< n 4))" "(and (= rc -11) (< n 5))")
+      (13 3 "(if (= rc 1) (return -11))" "")
+      (27 6 "(if (or (< fc 0) (> fc cap) (> (+ 44" "(if (or (< fc 0) (> (+ 44")
+      (30 7 "(if (or (< pre 17) (> pre (+ 40 (* 68 fc)))) (return -1))" "(if (> pre (+ 40 (* 68 fc))) (return -1))")
+      (23 5 "(if (or (< rc 0) (and (= ph 2) (< rc 17))) (return -11))" "(if (< rc 0) (return -11))")
+      (:p "(if (= rc 0) (return -2))\n    (if (or (and (!= rc 1) (!= rc -2))" (32 15 "return -2" "return -6"))
+      (39 21 "(if (> (ptr-load-i64 ws 20) (ptr-load-i64 ws 3))" "(if (< (ptr-load-i64 ws 20) (ptr-load-i64 ws 3))")
+      (100 71 "(if (and (= (ptr-load-i64 ws 13) 0) (> ob 0)) (return 5))" "(if (> ob 0) (return 5))")
+      (36 16 "(if (= pz -2) (return -11))" "")
+      (50 16 "(if (or (< sc 0) (> sc 4294967295)) (return -1))" "(if (< sc 0) (return -1))")
+      (48 15 "(> (ptr-load-i64 ws 2) 16777196)) (return -11))" "(> (ptr-load-i64 ws 2) 16777197)) (return -11))")
+      (52 18 "(set! mr (+ sc 2))" "(set! mr (+ sc 1))")
+      (51 16 "(u>= sc (ptr-load-i64 ws 15))" "(u> sc (ptr-load-i64 ws 15))")
+      (53 17 "(ptr-put-i64! ws 16 (if (< sc 32) sc 32))" "(ptr-put-i64! ws 16 (if (< sc 32) sc 31))")
+      (110 18 "(if (or (u>= (+ r 1) mr) (u>= sc (ptr-load-i64 ws 15))) (return -6))"
+        "(if (u>= sc (ptr-load-i64 ws 15)) (return -6))")
+      ("(if (!= sl 0) 28311552 16777216)" (61 30 "(if (!= sl 0) 28311552 16777217)") (63 30 "(if (!= sl 0) 28311553 16777216)"))
+      (111 31 "(u> fsz 16776192)) 68 (+ fsz 32)" "(u> fsz 16776193)) 68 (+ fsz 32)")
+      (66 32 "(if (or (= ft 0) (u<= (+ bb wa) 16776192))" "(if (or (= ft 1) (u<= (+ bb wa) 16776192))")
+      (70 45 "(< bb 256) (> bb 16777216) (< j 0))" "(< bb 255) (> bb 16777216) (< j 0))")
+      (69 30 "(if (= p 8) (return (if (or (!= j ft) (>= j tk)) -1" "(if (= p 8) (return (if (>= j tk) -1")
+      (95 45 "(if (or (< ft 1) (>= j ft)) (return -1))" "(if (< ft 1) (return -1))")
+      (68 40 "(and (= ph 9) (!= rc 31))" "(and (= ph 9) (!= rc 32))")
+      (90 47 "(and (> ph 9) (<= rc pos))" "(and (> ph 9) (< rc pos))")
+      (97 64 "(and (= ph 15) (< rc 17))" "(and (= ph 15) (< rc 16))")
+      (92 50 "(if (= rc 0) (return -11))" "")
+      (96 60 "(if (>= (+ j 1) (ptr-load-i64 ws 18)) (return 15))" "(if (> (+ j 1) (ptr-load-i64 ws 18)) (return 15))")
+      (83 46 "((> got 16776192) (* 36 hk))" "((> got 16776192) (* 35 hk))")
+      (79 48 "(if (= (ptr-load-i64 ws 9) 36) 13 -6)" "(if (= (ptr-load-i64 ws 9) 36) 13 13)")
+      (81 50 "(if (or (and (!= sl 0) (!= got 36)) (< hk 0) (> hk 1)) (return -1))" "(if (or (< hk 0) (> hk 1)) (return -1))")
+      (87 43 "(< hk 0) (> hk 1))" "(< hk 0))")
+      (88 37 "(<= got 16776192)) 0" "(<= got 16776191)) 0")
+      (112 16 "(and (= an 1) (= rn 0))" "(and (= an 1) (= rn -1))")
+      (:p "(if (or (!= (ptr-load-i64 ws 29) 1) (!= (ptr-load-i64 ws 26) 0) (< rn 0)" (113 24 " (!= (ptr-load-i64 ws 26) 0)" ""))
+      (114 25 "(if (!= (ptr-load-i64 ws 30) (+ dl 16)) (return -1))" "")
+      (102 30 "(if (= (+ i 1) rn) 1 0)" "(if (= i rn) 1 0)")
+      (102 33 "(return (if (= an 0) 0 (call-leaf adm_s_os_req ws rq 20 15 0 0 0)))" "(return 0)")
+      (102 32 "(< (+ (ptr-load-i64 ws 17) 1) (ptr-load-i64 ws 24))" "(<= (+ (ptr-load-i64 ws 17) 1) (ptr-load-i64 ws 24))")
+      (5 2 "(if (or (< ph 0) (> ph 33) (< fl 0) (> fl 15)) (return -1))" "(if (or (< ph 0) (> ph 33) (< fl 0)) (return -1))")
+      (30 7 "(if (!= (call-leaf adm_s_os_emit ws rq ph) 1) (return -1))" "(call-leaf adm_s_os_emit ws rq ph)")
+      (7 2 "(if (or (and (= df 0) (!= dl 0)) (and (!= df 0) (< dl 1))) (return -1))"
+        "(if (and (= df 0) (!= dl 0)) (return -1))")
+      (10 3 "(dl i64 (ptr-load-i64 ws 2)) (i i64 5) (al" "(dl i64 (ptr-load-i64 ws 2)) (i i64 6) (al")
+      (9 3 "(< dl 1))) (return -1))\n    (while (< i 96)" "(< dl 1))) (return -1))\n    (while (< i 95)")
+      (11 5 "(if (and (!= i 64) (!= (ptr-load-i64 ws i) 0)) (return -1))" "(if (!= (ptr-load-i64 ws i) 0) (return -1))")
+      (59 16 "(< ps 1) (> ps 4294967295)" "(> ps 4294967295)")
+      (58 16 "(< mr 17) (> mr 4294967297)" "(< mr 16) (> mr 4294967297)")
+      (40 17 "(< pos 0) (> pos bl))" "(< pos 0) (> pos (+ bl 1)))")
+      (42 18 "(or (< bl 0) (> bl 4194304) (< pos 0)" "(or (< bl 0) (< pos 0)")
+      (115 19 "(if (or (!= r 0) (> n 32768)" "(if (or (> n 32768)")
+      (116 21 "(if (= p 6) (return (if (> n 512) -1" "(if (= p 6) (return (if (> n 513) -1")
+      (53 17 "(if (= p 7) (ptr-load-i64 ws 16) cnt)" "(if (= p 7) (ptr-load-i64 ws 26) cnt)")
+      (78 50 "(and (!= sl 0) (!= got 36))" "(and (!= sl 0) (!= got 35))")
+      (152 23 "(!= (ptr-load-i64 ws 26) 0) (< hm -1) (> hm 1)" "(< hm -1) (> hm 1)")
+      (153 23 "((> (ptr-load-i64 ws 3) 1152921504606846974) 2)" "((> (ptr-load-i64 ws 3) 1152921504606846975) 2)")
+      (153 23 "(if (!= f 1)\n" "(if (= f 0)\n")
+      (170 21 "(= (ptr-load-i64 ws 89) 0)) -6 -1)" "(= (ptr-load-i64 ws 89) 0)) -1 -1)")
+      (175 41 "(if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1)" "(if (or (< v 1)")
+      (175 41 "(if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1)" "(if (or (= (call-leaf adm_s_os_fin_ok ws) 0) (< v 1)")
+      (160 36 "(> (ptr-load-i64 ws 4) 1152921504606846975)" "(> (ptr-load-i64 ws 4) 1152921504606846974)")
+      (161 36 "(> (ptr-load-i64 ws 4) 1152921504606846975)" "(> (ptr-load-i64 ws 4) 1152921504606846976)")
+      (162 36 "1152921504606846975) (< al 0) (> al (ptr-load-i64 ws 3)))" "1152921504606846975) (< al 0))")
+      (165 36 "1152921504606846975) (< al 0) (> al (ptr-load-i64 ws 3)))" "1152921504606846975) (> al (ptr-load-i64 ws 3)))")
+      (166 4 "(or (< al 0) (> al (ptr-load-i64 ws 3))) -1 1)" "(< al 0) -1 1)")
+      (167 4 "(or (< al 0) (> al (ptr-load-i64 ws 3))" "(or (> al (ptr-load-i64 ws 3))")
+      (168 4 "(> al (ptr-load-i64 ws 3))) -1 1)"
+        "(> al (ptr-load-i64 ws 3)) (> (ptr-load-i64 ws 3) 1152921504606846974)) -1 1)")
+      (156 17 "(ns i64 (if (> ml 0) (+ ml 1) 2))" "(ns i64 (if (> ml 0) (+ ml 1) 1))")
+      (:p "(if (or (< rc 0) (> rc 1)) (return -1))\n        (ptr-put-i64! ws 65" (117 22 "or (< rc 0) (> rc 1)" "< rc 0"))
+      (120 23 "(if (and (= ph 22) (= rc -20)) (progn (ptr-put-i64! ws 65 2) (return 23)))" "")
+      (122 23 "((= wr 0) 0)\n                (t (call-leaf adm_s_os_req ws rq 23 17 0 0 0))"
+        "(t (call-leaf adm_s_os_req ws rq 23 17 0 0 0))")
+      (119 25 "(call-leaf adm_s_os_req ws rq 22 18 ns 1 0)" "(call-leaf adm_s_os_req ws rq 22 18 ns 0 0)")
+      (:p "(if (= rc 0) (return -2))\n    (if (or (!= rc 1) (< w 0)" (126 26 "-2" "-6"))
+      (127 26 "(< w 0) (> w 1)" "(< w 0)")
+      (128 27 "(> no (- bl nn))" "(> no bl)")
+      (129 27 "(> nn 63)" "(> nn 64)")
+      (130 38 "(ptr-put-i64! ws 83 (ptr-load-i64 ws 76))" "(ptr-put-i64! ws 83 (ptr-load-i64 ws 75))")
+      (130 42 "(ptr-put-i64! ws 87 (if (= md 1) 1 0))" "(ptr-put-i64! ws 87 0)")
+      (130 41 "(ptr-put-i64! ws 86 wr)" "(ptr-put-i64! ws 86 0)")
+      (133 39 "(if (= v 3) ns 0) as (if (= v 3) (+ ns 1) (+ as 1))" "(if (= v 3) ns 0) as (if (= v 3) (+ ns 2) (+ as 1))")
+      (134 38 "(as i64 (if (> (ptr-load-i64 ws 64) 0) (ptr-load-i64 ws 64) 1))" "(as i64 (ptr-load-i64 ws 64))")
+      (135 37 "(if (and (!= (bit-and fl 8) 0) (= wr 0)) (return -8))" "")
+      (136 39 "(return (if (and (= wr 1) (= (ptr-load-i64 ws 76) 1)) 33 34))" "(return 34)")
+      (138 39 "(let ((wr i64 (if (and (!= (bit-and fl 4) 0) (!= (ptr-load-i64 ws 67) 0)) 1 0)))"
+        "(let ((wr i64 (if (!= (bit-and fl 4) 0) 1 0)))")
+      (138 38 "(and (!= (bit-and (ptr-load-i64 ws 1) 4) 0) (!= (ptr-load-i64 ws 67) 0))"
+        "(!= (bit-and (ptr-load-i64 ws 1) 4) 0)")
+      (157 24 "(if (> mc 0) (+ mc 1) 1)" "(if (> mc 0) (+ mc 1) 0)")
+      (:p "(if (or (!= pg 2) (!= v 2) (< sq 1) (> sq 1152921504606846975))" (140 36 " (< sq 1)" ""))
+      (144 39 "(or (> (ptr-load-i64 ws 66) 0) (= hm 1))" "(> (ptr-load-i64 ws 66) 0)")
+      (146 39 "(if (and (= ph 29) (< (ptr-load-i64 ws 66) 0)) (return -1))" "")
+      (144 42 "(ptr-put-i64! ws 88 (bit-or hm an))" "(ptr-put-i64! ws 88 an)")
+      (158 38 "(if (!= ph 31) (ptr-put-i64! ws 88 hm))" "")
+      (148 38 "(if (or (!= pg 2) (!= v 2) (< sq 1)" "(if (or (!= v 2) (< sq 1)")
+      (159 39 "(if (= p 29) (return (if (or (!= pg 3) (!= v 2)) -1" "(if (= p 29) (return (if (!= v 2) -1")
+      (149 26 "(< md 0) (> md 2)) (return -1))" "(< md 0)) (return -1))")
+      (150 37 "(if (or (!= pg 2) (and (!= v 1) (!= v 3))) (return -1))" "(if (!= pg 2) (return -1))")
+      (151 38 "(< v 1) (> v 3) (< hm 0) (> hm 1)) (return -1))" "(< v 1) (> v 3) (< hm 0)) (return -1))")
+      (:p "(if (and (!= rc 0) (!= ph 27) (!= ph 30) (!= ph 32)) (return (call-leaf adm_s_os_st rc)))" (125 23 "!= rc" "< rc"))
+      (121 25 "(if (= ph 23) (return 24))" "(if (= ph 23) (return 25))")))
 
   ;; Inject a short ADMR only for the selected request or a forced rotation refusal. Successful rotation, publish,
   ;; and the retried write still run through the real engine. Counters are read only after the worker replies.
@@ -638,7 +616,11 @@
 
   ;; Fail the heap buffer malloc, then admit an unrelated full-size request inside close() and staged unlink.
   ;; Both must succeed, so the failed reopen has to refund its reservation before either cleanup call.
-  (def- vec-oom-probe () -> str
+  ;; Missing or cross-SID retirement and impossible zero-shard counts must preserve the old token.
+  ;; For a malformed reopen, keep the new token for teardown or refund precisely the new heap hold.
+  ;; Drive the real direct R1 callback and parser with distinct rebuild counters, an explicit abort,
+  ;; a zero-shard heap receipt, and a malformed body carrying a valid CRC.
+  (def- vec-probes-a () -> str
     (cat "static AdmShell *oom_sh;\n"
          "static uint64_t oom_room;\n"
          "static int oom_cleanups, oom_denied;\n"
@@ -667,12 +649,44 @@
          "  int rc = vec_reopen_try_heap_locked(&a, 1048576);\n"
          "  oom_sh = NULL;\n"
          "  return rc == ADM_ERR_CAPACITY_EXCEEDED && oom_cleanups == 2 && !oom_denied && a.fd == -1 && !stage[0] &&\n"
-         "         adm_shell_reserved_bytes(sh) == base;\n}\n"))
-
-  ;; Drive the real direct R1 callback and parser with distinct rebuild counters, an explicit abort,
-  ;; a zero-shard heap receipt, and a malformed body carrying a valid CRC.
-  (def- vec-commit-probe () -> str
-    (cat "static bool check_heap_full(AdmDbHandle *h) {\n"
+         "         adm_shell_reserved_bytes(sh) == base;\n}\n"
+         "static bool check_bad_retirement(AdmShell *sh, int mode, int fault) {\n"
+         "  AdmMappedSegEntry rows[2] = {0};\n"
+         "  AdmDbHandle db = { .shell=sh, .mapped_segs=rows, .mapped_seg_cap=2 };\n"
+         "  atomic_init(&db.state, ADM_DB_LIVE);\n"
+         "  atomic_init(&db.mapped_seg_count, 0);\n"
+         "  uint8_t kind = ADM_MAP_KIND_VEC_IMPORT_EXTERNAL;\n"
+         "  if (!db_record_mapped_entry(&db, kind, \"imp-1\", NULL, 7, 256, 17)) return false;\n"
+         "  ExtVecArg a = { .db=&db, .sid=fault ? 8 : 7, .mode=mode, .out_slot_tok=mode ? 0 : 18, .map_kind=kind,\n"
+         "                  .imp_id=\"imp-2\", .file_size=256 };\n"
+         "  if (mock_r1_reopen_ok(1, NULL, 0, NULL, 0, a.rbuf, sizeof(a.rbuf)) != 48) return false;\n"
+         "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
+         "  size_t off = mode == 2 ? 27 : 44;\n"
+         "  if (mode == 2) {\n"
+         "    wr_u32le(a.rbuf + 17, 2);\n"
+         "    a.rbuf[21] = 2;\n"
+         "    a.rbuf[22] = 5;\n"
+         "  }\n"
+         "  size_t n = off + (fault == 1 ? 5 : 0) + 4;\n"
+         "  wr_u32le(a.rbuf + 8, (uint32_t)n);\n"
+         "  wr_u32le(a.rbuf + off - 4, fault == 1 ? 5 : 0);\n"
+         "  if (fault == 1) memcpy(a.rbuf + off, \"imp-1\", 5);\n"
+         "  if (fault >= 2) wr_i64le(a.rbuf + 31, 0);\n"
+         "  if (fault == 3) {\n"
+         "    if (admit_reserve(sh, 0, 99, 0, false) != ADM_OK) return false;\n"
+         "    a.out_slot_tok = 0;\n"
+         "    a.held = 99;\n"
+         "  }\n"
+         "  wr_u32le(a.rbuf + n - 4, adm_crc32c(a.rbuf, n - 4));\n"
+         "  int64_t live = -1, shards = -1, rv[4];\n"
+         "  return !vec_classify_admr_reply(sh, &a, (int64_t)n) &&\n"
+         "         adm_s_parse_vec_receipt(a.body.p, (int64_t)a.body.len, mode, rv) == 1 &&\n"
+         "         vec_commit_locked(&a, &live, &shards) == ADM_ERR_UNKNOWN_OUTCOME &&\n"
+         "         atomic_load(&db.state) == ADM_DB_POISONED && db.store_h.poisoned &&\n"
+         "         live == -1 && shards == -1 && adm_shell_reserved_bytes(sh) == base &&\n"
+         "         atomic_load(&db.mapped_seg_count) == (a.out_slot_tok ? 2u : 1u) &&\n"
+         "         rows[0].slot_tok == 17 && rows[1].slot_tok == a.out_slot_tok;\n}\n"
+         "static bool check_heap_full(AdmDbHandle *h) {\n"
          "  char stage[96] = {0};\n"
          "  ExtVecArg a = { .db=h, .sid=449, .file_size=256, .stage_name=stage, .fd=-1 };\n"
          "  return vec_reopen_try_heap_locked(&a, 1048576) == ADM_ERR_CAPACITY_EXCEEDED && !a.held;\n}\n"
@@ -711,49 +725,12 @@
          "  }\n"
          "  return check_bad_retirement(sh, 0, 2) && check_bad_retirement(sh, 0, 3);\n}\n"))
 
-  ;; Missing or cross-SID retirement and impossible zero-shard counts must preserve the old token.
-  ;; For a malformed reopen, keep the new token for teardown or refund precisely the new heap hold.
-  (def- vec-retire-probe () -> str
-    (cat "static bool check_bad_retirement(AdmShell *sh, int mode, int fault) {\n"
-         "  AdmMappedSegEntry rows[2] = {0};\n"
-         "  AdmDbHandle db = { .shell=sh, .mapped_segs=rows, .mapped_seg_cap=2 };\n"
-         "  atomic_init(&db.state, ADM_DB_LIVE);\n"
-         "  atomic_init(&db.mapped_seg_count, 0);\n"
-         "  uint8_t kind = ADM_MAP_KIND_VEC_IMPORT_EXTERNAL;\n"
-         "  if (!db_record_mapped_entry(&db, kind, \"imp-1\", NULL, 7, 256, 17)) return false;\n"
-         "  ExtVecArg a = { .db=&db, .sid=fault ? 8 : 7, .mode=mode, .out_slot_tok=mode ? 0 : 18, .map_kind=kind,\n"
-         "                  .imp_id=\"imp-2\", .file_size=256 };\n"
-         "  if (mock_r1_reopen_ok(1, NULL, 0, NULL, 0, a.rbuf, sizeof(a.rbuf)) != 48) return false;\n"
-         "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
-         "  size_t off = mode == 2 ? 27 : 44;\n"
-         "  if (mode == 2) {\n"
-         "    wr_u32le(a.rbuf + 17, 2);\n"
-         "    a.rbuf[21] = 2;\n"
-         "    a.rbuf[22] = 5;\n"
-         "  }\n"
-         "  size_t n = off + (fault == 1 ? 5 : 0) + 4;\n"
-         "  wr_u32le(a.rbuf + 8, (uint32_t)n);\n"
-         "  wr_u32le(a.rbuf + off - 4, fault == 1 ? 5 : 0);\n"
-         "  if (fault == 1) memcpy(a.rbuf + off, \"imp-1\", 5);\n"
-         "  if (fault >= 2) wr_i64le(a.rbuf + 31, 0);\n"
-         "  if (fault == 3) {\n"
-         "    if (admit_reserve(sh, 0, 99, 0, false) != ADM_OK) return false;\n"
-         "    a.out_slot_tok = 0;\n"
-         "    a.held = 99;\n"
-         "  }\n"
-         "  wr_u32le(a.rbuf + n - 4, adm_crc32c(a.rbuf, n - 4));\n"
-         "  int64_t live = -1, shards = -1, rv[4];\n"
-         "  return !vec_classify_admr_reply(sh, &a, (int64_t)n) &&\n"
-         "         adm_s_parse_vec_receipt(a.body.p, (int64_t)a.body.len, mode, rv) == 1 &&\n"
-         "         vec_commit_locked(&a, &live, &shards) == ADM_ERR_UNKNOWN_OUTCOME &&\n"
-         "         atomic_load(&db.state) == ADM_DB_POISONED && db.store_h.poisoned &&\n"
-         "         live == -1 && shards == -1 && adm_shell_reserved_bytes(sh) == base &&\n"
-         "         atomic_load(&db.mapped_seg_count) == (a.out_slot_tok ? 2u : 1u) &&\n"
-         "         rows[0].slot_tok == 17 && rows[1].slot_tok == a.out_slot_tok;\n}\n"))
-
   ;; Fail only VA reservation. Replacing the same SID via heap must leave exactly one hold and no mapping.
-  (def- vec-fallback-probe () -> str
-    (cat "static int va_attempts;\n"
+  ;; Inject short R1 replies into the 448-SID C-ABI fixture. Verify the actual cap and reservation
+  ;; on each dispatch, the one-retry limit, no commit on error and an exact refund after every outcome.
+  (def vec-export-probe () -> str
+    (cat (vec-probes-a)
+         "static int va_attempts;\n"
          "int32_t probe_va_reserve(uint64_t n, uint64_t *id) {\n"
          "  if (n == 256 && id) ++va_attempts;\n"
          "  return -1;\n}\n"
@@ -775,12 +752,7 @@
          "  return !rc && va_attempts == 1 && g_mock_reopen_calls == calls + 1 && live == 42 && shards == 1 &&\n"
          "         atomic_load(&h->mapped_seg_count) == 0 && atomic_load(&h->state) == ADM_DB_LIVE &&\n"
          "         h->vec_heap_count == 448 && h->vec_heap_retained_bytes == retained &&\n"
-         "         adm_shell_reserved_bytes(sh) == base;\n}\n"))
-
-  ;; Inject short R1 replies into the 448-SID C-ABI fixture. Verify the actual cap and reservation
-  ;; on each dispatch, the one-retry limit, no commit on error and an exact refund after every outcome.
-  (def vec-export-probe () -> str
-    (cat (vec-oom-probe) (vec-retire-probe) (vec-commit-probe) (vec-fallback-probe)
+         "         adm_shell_reserved_bytes(sh) == base;\n}\n"
          "static int exports, repeat_short;\n"
          "static int64_t export_probe(int64_t h, int64_t sid, void *dst, int64_t cap) {\n"
          "  if (h != 1 || sid != 2 || ++exports > 2 || cap != (exports == 1 ? 64 : 128)) return -1;\n"
@@ -814,123 +786,78 @@
          "  }\n"
          "  return check_reopen_oom(h, path);\n}\n"))
 
-  ;; Name the precise first failed oracle edge, including the matrix it belongs to.
-  (def- vec-mut ((kind str) (before str) (after str) (id i64)) -> (vec str)
-    (vec before after (cat "[FAIL] core_s vector " kind " edge " (str id))))
-
   ;; Pin every resource action and guard to its first failing receipt, including both output lanes.
-  (def- commit-mutants () -> (list (vec str))
-    (list (vec-mut "commit" "(if (> tok 0) 3 1)" "1" 1)
-          (vec-mut "commit" "(if (> held 0) 32 0)" "0" 2)
-          (vec-mut "commit" "(if (> tok 0) 3 1)" "(if (> tok 0) 2 1)" 1)
-          (vec-mut "commit" "(if (= b 0) 12 10)" "(if (= b 0) 12 8)" 5)
-          (vec-mut "commit" "(if (= b 0) 12 10)" "(if (= b 0) 8 10)" 6)
-          (vec-mut "commit" "(if (= b 0) 40 16)" "(if (= b 0) 40 8)" 7)
-          (vec-mut "commit" "(if (= b 0) 40 16)" "(if (= b 0) 8 16)" 8)
-          (vec-mut "commit" "(if (> n 0) 64 0)" "(if (> n 1) 64 0)" 6)
-          (vec-mut "commit" "(if (> n 0) 64 0)" "64" 5)
-          (vec-mut "commit" "(bit-or retire 8)" "retire" 9)
-          (vec-mut "commit" "(ptr-put-i64! rv 0 b)" "(ptr-put-i64! rv 0 a)" 9)
-          (vec-mut "commit" "(ptr-put-i64! rv 1 a)" "(ptr-put-i64! rv 1 b)" 9)
-          (vec-mut "commit" "(ptr-put-i64! rv 1 a)" "(ptr-put-i64! rv 2 a)" 9)
-          (vec-mut "commit" "(> b 1) (and (= b 0)" "(> b 2) (and (= b 0)" 11)
-          (vec-mut "commit" "(and (= b 0) (!= a 0))" "(and (= b 0) (< a 0))" 27)
-          (vec-mut "commit" "(and (= b 0) (!= a 0))" "(and (= b 0) (!= a 0) (> tok 0))" 28)
-          (vec-mut "commit" "(and (= tok 0) (= held 0))" "(< tok 0)" 12)
-          (vec-mut "commit" "(and (> tok 0) (> held 0))" "(< held 0)" 13)
-          (vec-mut "commit" "(> a 4294967295)" "(>= a 4294967295)" 9)
-          (vec-mut "commit" "(> a 4294967295)" "(> a 4294967296)" 14)
-          (vec-mut "commit" "(or (!= a 1) (!= b 0))" "(!= b 0)" 15)
-          (vec-mut "commit" "(or (!= a 1) (!= b 0))" "(!= a 1)" 16)
-          (vec-mut "commit" "(or (!= tok 0) (!= held 0))" "(!= held 0)" 17)
-          (vec-mut "commit" "(or (!= tok 0) (!= held 0))" "(!= tok 0)" 18)
-          (vec-mut "commit" "(u> mode 2)" "(u> mode 3)" 19)
-          (vec-mut "commit" "(u> mode 2)" "(> mode 2)" 20)
-          (vec-mut "commit" "(< tok 0) (< held 0)" "(< held 0)" 21)
-          (vec-mut "commit" "(< tok 0) (< held 0)" "(< tok 0)" 22)
-          (vec-mut "commit" "(< a 0) (< b 0) (u>= n 96)" "(< b 0) (u>= n 96)" 23)
-          (vec-mut "commit" "(< a 0) (< b 0) (u>= n 96)" "(< a 0) (u>= n 96)" 24)
-          (vec-mut "commit" "(u>= n 96)" "(>= n 96)" 25)
-          (vec-mut "commit" "(u>= n 96)" "(u> n 96)" 26)
-          (vec-mut "commit" "(u>= n 96)" "(u>= n 95)" 7)))
-
   ;; Exercise full-table fallback, replacement, stride and guards, then retry precedence and exact refunds.
-  (def- vec-mutants () -> (list (vec str))
-    (list (vec-mut "heap" "(< cnt cap) (return 0)" "(<= cnt cap) (return 0)" 1)
-          (vec-mut "heap" "(< cnt cap) (return 0)" "(< cnt cap) (return 1)" 2)
-          (vec-mut "heap" "(< cnt 448) (return (+ cnt 1))" "(< cnt 448) (return cnt)" 1)
-          (vec-mut "heap" "(< cnt 448) (return (+ cnt 1))" "(< cnt 447) (return (+ cnt 1))" 4)
-          (vec-mut "heap" "(= mapped 1) (return 0)" "(= mapped 0) (return 0)" 5)
-          (vec-mut "heap" "(= mapped 1) (return 0)" "(= mapped 1) (return -11)" 6)
-          (vec-mut "heap" "(< off (* cnt 16))" "(< off (* (- cnt 1) 16))" 7)
-          (vec-mut "heap" "(= (load-u64 rows off) sid)" "(= (load-u64 rows (+ off 8)) sid)" 7)
-          (vec-mut "heap" "(off i64 0))\n    (while (< off (* cnt 16))"
-                   "(off i64 16))\n    (while (< off (* cnt 16))" 8)
-          (vec-mut "heap" "(while (< off (* cnt 16))" "(while (<= off (* cnt 16))" 9)
-          (vec-mut "heap" "(< (len rows) (* cap 16))" "(< (len rows) (* cap 15))" 10)
-          (vec-mut "heap" "(and (> cap 0) (slice-null? rows))" "(< cap 0)" 11)
-          (vec-mut "heap" "(< cnt 0) (> cnt cap)" "(> cnt cap)" 12)
-          (vec-mut "heap" "(< cnt 0) (> cnt cap)" "(< cnt 0)" 13)
-          (vec-mut "heap" "(> cnt cap) (> cap 448)" "(> cnt cap) (> cap 449)" 14)
-          (vec-mut "heap" "(u> mapped 1)" "(u> mapped 2)" 15)
-          (vec-mut "heap" "(u> mapped 1)" "(> mapped 1)" 16)
-          (vec-mut "export" "(- need held) 0" "need 0" 1)
-          (vec-mut "export" "(- need held) 0" "(- need held) 1" 2)
-          (vec-mut "export" "(= attempt 1) (return -16)" "(= attempt 1) (return -11)" 3)
-          (vec-mut "export" "(< need 1) (> need 67108864)" "(< need 0) (> need 67108864)" 5)
-          (vec-mut "export" "(< need 1) (> need 67108864)" "(<= need 1) (> need 67108864)" 6)
-          (vec-mut "export" "(> need 67108864)" "(>= need 67108864)" 7)
-          (vec-mut "export" "(> need 67108864)" "(> need 67108865)" 8)
-          (vec-mut "export" "(<= cls 0) (return cls)" "(< cls 0) (return cls)" 9)
-          (vec-mut "export" "(<= cls 0) (return cls)" "(<= cls 0) (return 0)" 10)
-          (vec-mut "export" "(!= cls 1) (return -1)" "(> cls 2) (return -1)" 11)
-          (vec-mut "export" "(u> attempt 1)" "(u> attempt 2)" 12)
-          (vec-mut "export" "(u> attempt 1)" "(> attempt 1)" 13)
-          (vec-mut "export" "(< held 1)" "(< held 0)" 14)
-          (vec-mut "export" "(> held 67108864)" "(> held 67108865)" 15)
-          (vec-mut "export" "(ptr-null? extra) (< held 1)" "(< held 1)" 16)))
-
-  ;; Each mutation must fail its particular edge before the cross-product runs.
-  (def- durable-mut ((before str) (after str) (id i64)) -> (vec str)
-    (vec before after (cat "[FAIL] core_s durable edge " (str id))))
+  (def- vector-mutants () -> (list (vec str))
+    (append (mut-table :edge "vector commit"
+              ("(if (> tok 0) 3 1)" (1 "1") (1 "(if (> tok 0) 2 1)"))
+              (2 "(if (> held 0) 32 0)" "0")
+              ("(if (= b 0) 12 10)" (5 "(if (= b 0) 12 8)") (6 "(if (= b 0) 8 10)"))
+              ("(if (= b 0) 40 16)" (7 "(if (= b 0) 40 8)") (8 "(if (= b 0) 8 16)"))
+              ("(if (> n 0) 64 0)" (6 "(if (> n 1) 64 0)") (5 "64"))
+              (9 "(bit-or retire 8)" "retire")
+              (9 "(ptr-put-i64! rv 0 b)" "(ptr-put-i64! rv 0 a)")
+              ("(ptr-put-i64! rv 1 a)" (9 "(ptr-put-i64! rv 1 b)") (9 "(ptr-put-i64! rv 2 a)"))
+              (11 "(> b 1) (and (= b 0)" "(> b 2) (and (= b 0)")
+              ("(and (= b 0) (!= a 0))" (27 "(and (= b 0) (< a 0))") (28 "(and (= b 0) (!= a 0) (> tok 0))"))
+              (12 "(and (= tok 0) (= held 0))" "(< tok 0)")
+              (13 "(and (> tok 0) (> held 0))" "(< held 0)")
+              ("(> a 4294967295)" (9 "(>= a 4294967295)") (14 "(> a 4294967296)"))
+              ("(or (!= a 1) (!= b 0))" (15 "(!= b 0)") (16 "(!= a 1)"))
+              ("(or (!= tok 0) (!= held 0))" (17 "(!= held 0)") (18 "(!= tok 0)"))
+              ("(u> mode 2)" (19 "(u> mode 3)") (20 "(> mode 2)"))
+              ("(< tok 0) (< held 0)" (21 "(< held 0)") (22 "(< tok 0)"))
+              ("(< a 0) (< b 0) (u>= n 96)" (23 "(< b 0) (u>= n 96)") (24 "(< a 0) (u>= n 96)"))
+              ("(u>= n 96)" (25 "(>= n 96)") (26 "(u> n 96)") (7 "(u>= n 95)")))
+            (append (mut-table :edge "vector heap"
+                      ("(< cnt cap) (return 0)" (1 "(<= cnt cap) (return 0)") (2 "(< cnt cap) (return 1)"))
+                      ("(< cnt 448) (return (+ cnt 1))" (1 "(< cnt 448) (return cnt)") (4 "(< cnt 447) (return (+ cnt 1))"))
+                      ("(= mapped 1) (return 0)" (5 "(= mapped 0) (return 0)") (6 "(= mapped 1) (return -11)"))
+                      (7 "(< off (* cnt 16))" "(< off (* (- cnt 1) 16))")
+                      (7 "(= (load-u64 rows off) sid)" "(= (load-u64 rows (+ off 8)) sid)")
+                      (8 "(off i64 0))\n    (while (< off (* cnt 16))" "(off i64 16))\n    (while (< off (* cnt 16))")
+                      (9 "(while (< off (* cnt 16))" "(while (<= off (* cnt 16))")
+                      (10 "(< (len rows) (* cap 16))" "(< (len rows) (* cap 15))")
+                      (11 "(and (> cap 0) (slice-null? rows))" "(< cap 0)")
+                      ("(< cnt 0) (> cnt cap)" (12 "(> cnt cap)") (13 "(< cnt 0)"))
+                      (14 "(> cnt cap) (> cap 448)" "(> cnt cap) (> cap 449)")
+                      ("(u> mapped 1)" (15 "(u> mapped 2)") (16 "(> mapped 1)")))
+                    (mut-table :edge "vector export"
+                      ("(- need held) 0" (1 "need 0") (2 "(- need held) 1"))
+                      (3 "(= attempt 1) (return -16)" "(= attempt 1) (return -11)")
+                      ("(< need 1) (> need 67108864)" (5 "(< need 0) (> need 67108864)") (6 "(<= need 1) (> need 67108864)"))
+                      ("(> need 67108864)" (7 "(>= need 67108864)") (8 "(> need 67108865)"))
+                      ("(<= cls 0) (return cls)" (9 "(< cls 0) (return cls)") (10 "(<= cls 0) (return 0)"))
+                      (11 "(!= cls 1) (return -1)" "(> cls 2) (return -1)")
+                      ("(u> attempt 1)" (12 "(u> attempt 2)") (13 "(> attempt 1)"))
+                      (14 "(< held 1)" "(< held 0)")
+                      (15 "(> held 67108864)" "(> held 67108865)")
+                      (16 "(ptr-null? extra) (< held 1)" "(< held 1)")))))
 
   ;; Pin reply precedence, at-most-once rotation, error classes, parser shape, and checked span boundaries.
   (def- durable-mutants () -> (list (vec str))
-    (list (durable-mut "(= phase 0) (= rc 109)" "(= phase 0) (= rc 110)" 1)
-          (durable-mut "(and (= phase 0) (= rc 109))" "(= rc 109)" 2)
-          (durable-mut "(or (!= rc 0) (= op 52))" "(!= rc 0)" 4)
-          (durable-mut "((= op 0) 3)" "((= op 0) 4)" 5)
-          (durable-mut "((<= op 49) 4)" "((< op 49) 4)" 6)
-          (durable-mut "((<= op 49) 4)" "((<= op 50) 4)" 7)
-          (durable-mut "(or (!= rc 0) (= op 52))" "(or (= rc 109) (= op 52))" 8)
-          (durable-mut "(if (= rc 0) (return 2))\n      (return (if (= (call-leaf adm_s_rw_fatal rc)"
-                       "(if (= rc 0) (return 0))\n      (return (if (= (call-leaf adm_s_rw_fatal rc)" 9)
-          (durable-mut "(call-leaf adm_s_rw_fatal rc) 1) rc 0" "(call-leaf adm_s_rw_fatal rc) 1) rc rc" 10)
-          (durable-mut "(call-leaf adm_s_rw_fatal rc) 1) rc 0" "(call-leaf adm_s_rw_fatal rc) 1) 0 0" 11)
-          (durable-mut "(if (= rc 0) (return -2))\n  (return (call-leaf adm_s_durable_frame"
-                       "(if (= rc 0) (return 0))\n  (return (call-leaf adm_s_durable_frame" 12)
-          (durable-mut "(> off (- bl n)) (< flush 0)" "(>= off (- bl n)) (< flush 0)" 13)
-          (durable-mut "(<= lsn 0) (= n 0)" "(< lsn 0) (= n 0)" 14)
-          (durable-mut "(<= lsn 0) (= n 0)" "(= lsn 0) (= n 0)" 15)
-          (durable-mut "(or (<= lsn 0) (= n 0))" "(<= lsn 0)" 16)
-          (durable-mut "(> off (- bl n)) (< flush 0)" "(> off bl) (< flush 0)" 18)
-          (durable-mut "(< off 0) (> off (- bl n)) (< flush 0)" "(> off (- bl n)) (< flush 0)" 19)
-          (durable-mut "(< n 0) (< off 0) (> off (- bl n)) (< flush 0)" "(< off 0) (> off (- bl n)) (< flush 0)" 20)
-          (durable-mut "(< flush 0) (> flush 1)" "(< flush 0) (> flush 2)" 21)
-          (durable-mut "(< flush 0) (> flush 1)" "(> flush 1)" 22)
-          (durable-mut "(> bl 4194284)" "(>= bl 4194284)" 23)
-          (durable-mut "(> bl 4194284)" "(> bl 4194304)" 24)
-          (durable-mut "(< bl 1) (> bl 4194284)" "(< bl 0) (> bl 4194284)" 25)
-          (durable-mut "(!= phase 3) (= op 52)" "(!= phase 3)" 26)
-          (durable-mut "(< op 48) (> op 52)" "(< op 47) (> op 52)" 28)
-          (durable-mut "(< op 48) (> op 52)" "(< op 48) (> op 53)" 29)
-          (durable-mut "(!= phase 3) (= op 52)" "(< phase 3) (= op 52)" 30)
-          (durable-mut "(if (or (< rc 0) (> rc 4294967295))" "(if (> rc 4294967295)" 32)
-          (durable-mut "(if (or (< rc 0) (> rc 4294967295))" "(if (< rc 0)" 33)
-          (durable-mut "(> rc 0) (< rc -2147483648)" "(< rc -2147483648)" 35)
-          (durable-mut "(> rc 0) (< rc -2147483648)" "(> rc 0)" 36)
-          (durable-mut "(= op 52) (< rc 0) (> rc 1)" "(= op 52) (< rc 0)" 38)
-          (durable-mut "(= op 52) (< rc 0) (> rc 1)" "(= op 52) (> rc 1)" 39)))
+    (mut-table :edge "durable"
+      (1 "(= phase 0) (= rc 109)" "(= phase 0) (= rc 110)")
+      (2 "(and (= phase 0) (= rc 109))" "(= rc 109)")
+      ("(or (!= rc 0) (= op 52))" (4 "(!= rc 0)") (8 "(or (= rc 109) (= op 52))"))
+      (5 "((= op 0) 3)" "((= op 0) 4)")
+      ("((<= op 49) 4)" (6 "((< op 49) 4)") (7 "((<= op 50) 4)"))
+      (:p "(if (= rc 0) (return 2))\n      (return (if (= (call-leaf adm_s_rw_fatal rc)" (9 "2" "0"))
+      (:p "(call-leaf adm_s_rw_fatal rc) 1) rc 0" (10 "0" "rc") (11 "rc " "0 "))
+      (:p "(if (= rc 0) (return -2))\n  (return (call-leaf adm_s_durable_frame" (12 "-2" "0"))
+      ("(> off (- bl n)) (< flush 0)" (13 "(>= off (- bl n)) (< flush 0)") (18 "(> off bl) (< flush 0)"))
+      ("(<= lsn 0) (= n 0)" (14 "(< lsn 0) (= n 0)") (15 "(= lsn 0) (= n 0)"))
+      (16 "(or (<= lsn 0) (= n 0))" "(<= lsn 0)")
+      (19 "(< off 0) (> off (- bl n)) (< flush 0)" "(> off (- bl n)) (< flush 0)")
+      (20 "(< n 0) (< off 0) (> off (- bl n)) (< flush 0)" "(< off 0) (> off (- bl n)) (< flush 0)")
+      ("(< flush 0) (> flush 1)" (21 "(< flush 0) (> flush 2)") (22 "(> flush 1)"))
+      ("(> bl 4194284)" (23 "(>= bl 4194284)") (24 "(> bl 4194304)"))
+      (25 "(< bl 1) (> bl 4194284)" "(< bl 0) (> bl 4194284)")
+      ("(!= phase 3) (= op 52)" (26 "(!= phase 3)") (30 "(< phase 3) (= op 52)"))
+      ("(< op 48) (> op 52)" (28 "(< op 47) (> op 52)") (29 "(< op 48) (> op 53)"))
+      ("(if (or (< rc 0) (> rc 4294967295))" (32 "(if (> rc 4294967295)") (33 "(if (< rc 0)"))
+      ("(> rc 0) (< rc -2147483648)" (35 "(< rc -2147483648)") (36 "(> rc 0)"))
+      ("(= op 52) (< rc 0) (> rc 1)" (38 "(= op 52) (< rc 0)") (39 "(= op 52) (> rc 1)"))))
 
   ;; True iff some complete (untrimmed) LF-delimited line in lines equals want exactly.
   (def- has-line-p ((lines (list str)) (want str)) -> bool
@@ -1182,283 +1109,180 @@
   ;; Build and run the ckpt_persist_locked heap wipe white-box driver (ASan/UBSan when available) against the objects
   ;; c_core_test.aln already compiled into wd.
   (def- run-core-s-persist-wipe-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-           (drv-c (sh/path-join wd "core_s_persist_wipe_drv.c"))
-           (_w (write-file drv-c (core-s-persist-wipe-src)))
-           (objs (list "-DADM_NO_NATIVE_ENGINE" (sh/path-join core-dir "adm_store_posix.c")
-                       (sh/path-join wd "host_codec_native.o") (sh/path-join wd "adm_core_leaf_s.o")
-                       (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
-                       (sh/path-join wd "adm_core_s.o") "-pthread" "-lm"))
-           (exe (sh/path-join wd "core_s_persist_wipe_drv"))
-           (out (run-asan-drv cc core-dir "core_s_persist_wipe_drv" drv-c objs exe nil
-                              "[PASS] adm_core.c ckpt persist heap wipe")))
-      (if (null out) 1 (progn (print out) 0))))
-
-  ;; Pair each policy mutation with the exact first edge it must trip.
-  (def- rpc-mut ((before str) (after str) (id i64)) -> (vec str)
-    (vec before after (cat "[FAIL] core_s rpc edge " (str id))))
+    (let ((objs (append (list "-DADM_NO_NATIVE_ENGINE" (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
+                        (append (wd-objs wd (list "host_codec_native.o" "adm_core_leaf_s.o" "adm_store_leaf_s.o"
+                                                  "adm_store_posix_leaf_s.o" "adm_core_s.o"))
+                                (list "-pthread" "-lm")))))
+      (run-c-drv root wd cc "core_s_persist_wipe_drv" (core-s-persist-wipe-src) objs nil
+                 "[PASS] adm_core.c ckpt persist heap wipe")))
 
   ;; Exercise route masks, trap precedence, shutdown without reply and the three interruptible waits.
   (def- rpc-mutants () -> (list (vec str))
-    (list (rpc-mut "(u> phase 3)" "(> phase 3)" 1)
-          (rpc-mut "(u> phase 3)" "(u> phase 4)" 2)
-          (rpc-mut "(u> op 26)" "(> op 26)" 3)
-          (rpc-mut "(u> op 26)" "(u> op 27)" 4)
-          (rpc-mut "(> op 7) (< op 20)" "(> op 8) (< op 20)" 5)
-          (rpc-mut "(> op 7) (< op 20)" "(> op 7) (< op 19)" 6)
-          (rpc-mut "(< seal 0) (return -17)" "(< seal 0) (return -13)" 7)
-          (rpc-mut "(!= seal 0) (return -13)" "(!= seal 0) (return -14)" 8)
-          (rpc-mut "(and (!= op 0) (!= down 0))" "(!= down 0)" 9)
-          (rpc-mut "(or (!= trap 0) (and (!= op 0)" "(or (= trap 2) (and (!= op 0)" 10)
-          (rpc-mut "(and (!= op 0) (!= down 0))" "(and (!= op 1) (!= down 0))" 9)
-          (rpc-mut "(and (!= op 0) (!= down 0))" "(and (> op 1) (!= down 0))" 11)
-          (rpc-mut "(= op 21) (and (>= op 5)" "(= op 22) (and (>= op 5)" 13)
-          (rpc-mut "(and (>= op 5) (<= op 7))" "(and (> op 5) (<= op 7))" 14)
-          (rpc-mut "(and (>= op 5) (<= op 7))" "(and (>= op 5) (< op 7))" 15)
-          (rpc-mut "(>= op 22) (return -12)" "(> op 22) (return -12)" 16)
-          (rpc-mut "(= owner 0) (return -5)" "(= owner 0) (return -14)" 17)
-          (rpc-mut "(= op 20) (return 0))))" "(= op 19) (return 0))))" 18)
-          (rpc-mut "(or (!= down 0) (!= trap 0))" "(!= trap 0)" 19)
-          (rpc-mut "(or (!= down 0) (!= trap 0))" "(!= down 0)" 20)
-          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (= op 7) (= op 20))" 21)
-          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (= op 6) (= op 20))" 22)
-          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (= op 6) (= op 7))" 23)
-          (rpc-mut "(= phase 1) (or (= op 6)" "(<= phase 1) (or (= op 6)" 24)
-          (rpc-mut "(>= op 22) (return -12)" "(>= op 21) (return -12)" 25)
-          (rpc-mut "(u> op 26)" "(u>= op 26)" 26)
-          (rpc-mut "(or (= op 6) (= op 7) (= op 20))" "(or (<= 5 op) (= op 20))" 25)))
-
-  ;; Require the first divergent edge as well as exit 1, even for mutations in error handling.
-  (def- reply-mut ((before str) (after str) (id i64)) -> (vec str)
-    (vec before after (cat "[FAIL] core_s reply edge " (str id))))
+    (mut-table :edge "rpc"
+      ("(u> phase 3)" (1 "(> phase 3)") (2 "(u> phase 4)"))
+      ("(u> op 26)" (3 "(> op 26)") (4 "(u> op 27)") (26 "(u>= op 26)"))
+      ("(> op 7) (< op 20)" (5 "(> op 8) (< op 20)") (6 "(> op 7) (< op 19)"))
+      (7 "(< seal 0) (return -17)" "(< seal 0) (return -13)")
+      (8 "(!= seal 0) (return -13)" "(!= seal 0) (return -14)")
+      ("(and (!= op 0) (!= down 0))" (9 "(!= down 0)") (9 "(and (!= op 1) (!= down 0))") (11 "(and (> op 1) (!= down 0))"))
+      (10 "(or (!= trap 0) (and (!= op 0)" "(or (= trap 2) (and (!= op 0)")
+      (13 "(= op 21) (and (>= op 5)" "(= op 22) (and (>= op 5)")
+      ("(and (>= op 5) (<= op 7))" (14 "(and (> op 5) (<= op 7))") (15 "(and (>= op 5) (< op 7))"))
+      ("(>= op 22) (return -12)" (16 "(> op 22) (return -12)") (25 "(>= op 21) (return -12)"))
+      (17 "(= owner 0) (return -5)" "(= owner 0) (return -14)")
+      (18 "(= op 20) (return 0))))" "(= op 19) (return 0))))")
+      ("(or (!= down 0) (!= trap 0))" (19 "(!= trap 0)") (20 "(!= down 0)"))
+      (21 "(or (= op 6) (= op 7) (= op 20))" "(or (= op 7) (= op 20))")
+      (22 "(or (= op 6) (= op 7) (= op 20))" "(or (= op 6) (= op 20))")
+      (23 "(or (= op 6) (= op 7) (= op 20))" "(or (= op 6) (= op 7))")
+      (25 "(or (= op 6) (= op 7) (= op 20))" "(or (<= 5 op) (= op 20))")
+      (24 "(= phase 1) (or (= op 6)" "(<= phase 1) (or (= op 6)")))
 
   ;; Worker exits, admission precedence, retry limits, public lengths and recovery slot selection.
-  (def- reply-mutants () -> (list (vec str))
-    (list (reply-mut "(= shut 0) (return 1)" "(= shut 0) (return 0)" 1)
-          (reply-mut "(return (if (!= err 0) 1 0))" "(return 0)" 2)
-          (reply-mut "(return (if (!= err 0) 1 0))" "(return 1)" 7)
-          (reply-mut "(!= err 0) (= reply 0)" "(!= err 0) (= reply 1)" 3)
-          (reply-mut "(= rc 0) (!= err 0)" "(>= rc 0) (!= err 0)" 4)
-          (reply-mut "(!= err 0) (= reply 0)" "(= reply 0)" 5)
-          (reply-mut "(= reply 0)) 1 0" "(= reply 0)) 0 0" 6)
-          (reply-mut "(!= state 0) (return -13)" "(!= state 0) (return -12)" 8)
-          (reply-mut "(= started 0) (< eh 1)" "(< eh 1)" 9)
-          (reply-mut "(< eh 1) (= api 0)" "(< eh 0) (= api 0)" 10)
-          (reply-mut "(< eh 1) (= api 0)" "(< eh 1) (= api 2)" 11)
-          (reply-mut "(!= blocked 0) -1 0" "(!= blocked 0) 0 0" 12)
-          (reply-mut "(!= blocked 0) -1 0" "(!= blocked 0) -1 -1" 13)
-          (reply-mut "(= scratch 0) (return 4096)" "(= scratch 0) (return 8192)" 14)
-          (reply-mut "(> rc 8192)" "(> rc 8190)" 15)
-          (reply-mut "(> rc 8192)" "(> rc 8193)" 16)
-          (reply-mut "(<= rc 4194304)) rc 8192" "(< rc 4194304)) rc 8192" 17)
-          (reply-mut "(<= rc 4194304)) rc 8192" "(<= rc 4194305)) rc 8192" 18)
-          (reply-mut "(u> phase 3)" "(> phase 3)" 19)
-          (reply-mut "(u> phase 3)" "(u> phase 4)" 20)
-          (reply-mut "(= phase 2) (< rc -64)" "(= phase 2) (< rc -65)" 21)
-          (reply-mut "(= phase 2) (< rc -64)" "(= phase 2) (<= rc -64)" 22)
-          (reply-mut "(<= need 4194304) need -2" "(< need 4194304) need -2" 23)
-          (reply-mut "(<= need 4194304) need -2" "(<= need 4194305) need -2" 24)
-          (reply-mut "(= phase 2) (< rc -64)" "(>= phase 2) (< rc -64)" 25)
-          (reply-mut "(call-leaf adm_s_map_status 2 rc)))\n  (if (or (< rc 16)" "-16))\n  (if (or (< rc 16)" 26)
-          (reply-mut "(< rc 16) (> rc 4194304)" "(< rc 15) (> rc 4194304)" 27)
-          (reply-mut "(< rc 16) (> rc 4194304)" "(<= rc 16) (> rc 4194304)" 28)
-          (reply-mut "(!= scratch 0) (< rc 4096)" "(< rc 4096)" 28)
-          (reply-mut "(!= scratch 0) (< rc 4096)" "(!= scratch 0) (< rc 16)" 29)
-          (reply-mut "(< rc 4096)) 4096 rc" "(< rc 4095)) 4096 rc" 30)
-          (reply-mut "(< rc 4096)) 4096 rc" "(< rc 4098)) 4096 rc" 31)
-          (reply-mut "(< rc 16) (> rc 4194304)" "(< rc 16) (> rc 4194305)" 32)
-          (reply-mut "(u> rc cap) -2 0" "(u>= rc cap) -2 0" 33)
-          (reply-mut "(u> rc cap) -2 0" "(u> rc cap) 0 0" 34)
-          (reply-mut "(u> rc cap) -2 0" "(> rc cap) -2 0" 35)
-          (reply-mut "(ptr-null? out) (return -16)" "(ptr-null? out) (return -1)" 36)
-          (reply-mut "(>= got 0)" "(> got 0)" 37)
-          (reply-mut "(< got minlen)" "(< got 15)" 38)
-          (reply-mut "(< got minlen)" "(<= got minlen)" 39)
-          (reply-mut "(> got cap))) (return -2)" "(> got 17))) (return -2)" 40)
-          (reply-mut "(> minlen 0)" "(>= minlen 0)" 41)
-          (reply-mut "(< got cut)" "(<= got cut)" 42)
-          (reply-mut "(- (- 0 bias) got)" "(- 0 got)" 43)
-          (reply-mut "(>= need 1) (<= need 4194304)" "(>= need 1) (< need 4194304)" 44)
-          (reply-mut "(>= need 1) (<= need 4194304)" "(>= need 1) (<= need 4194305)" 45)
-          (reply-mut "(< got cut)" "(< got -64)" 46)
-          (reply-mut "(< got cut)" "(< got (- cut (if (= bias 0) -1 0)))" 47)
-          (reply-mut "(call-leaf adm_s_map_status 2 got)" "-16" 48)
-          (reply-mut "(>= need 1) (<= need 4194304)" "(>= need -1) (<= need 4194304)" 49)
-          (reply-mut "(return (if (!= err 0) 1 0))" "(return err)" 50)
-          (reply-mut "(return (if (!= err 0) 1 0))" "(return (if (> err 0) 1 0))" 51)
-          (reply-mut "(!= hint 0) (return 2)" "(= hint 0) (return 2)" 52)
-          (reply-mut "(= a 65536) (= b -1)" "(= a 65535) (= b -1)" 53)
-          (reply-mut "(= b 65536) (= a -1)" "(= b 65535) (= a -1)" 54)
-          (reply-mut "(= a 65536) (= b -1)" "(= a 65536) (<= b 0)" 55)
-          (reply-mut "(= b 65536) (= a -1)" "(= b 65536) (<= a 0)" 56)
-          (reply-mut "(= a 65536) (= b -1)" "(>= a 65535) (= b -1)" 57)
-          (reply-mut "(= b 65536) (= a -1)" "(>= b 65535) (= a -1)" 58)
-          (reply-mut "(or (< a 0) (< b 0)) (return -17)" "(< b 0) (return -17)" 59)
-          (reply-mut "(or (< a 0) (< b 0)) (return -17)" "(< a 0) (return -17)" 60)
-          (reply-mut "(u< hint 2)" "(u< hint 1)" 61)
-          (reply-mut "(u< hint 2) (return hint)" "(u< hint 2) (return 1)" 62)
-          (reply-mut "(= a b) (return 2)" "(= a b) (return 0)" 63)
-          (reply-mut "(> a b) 0 1" "(< a b) 0 1" 64)
-          (reply-mut "(> a b) 0 1" "(> a b) 0 0" 65)
-          (reply-mut "(or (= hint 0) (= hint -13))" "(= hint -13)" 67)
-          (reply-mut "(or (= hint 0) (= hint -13))" "(= hint 0)" 68)
-          (reply-mut "(or (= a 65536) (= b 65536))" "(= b 65536)" 69)
-          (reply-mut "(or (= a 65536) (= b 65536))" "(= a 65536)" 70)
-          (reply-mut "(= b 65536)) 2 hint" "(>= b 65535)) 2 hint" 71)
-          (reply-mut "(!= phase 2) (return -1)" "(= phase 4) (return -1)" 72)
-          (reply-mut "(= mode 4) gen 0" "(= mode 4) 0 0" 73)
-          (reply-mut "(= mode 4) -17 1" "(= mode 4) 0 1" 74)
-          (reply-mut "(!= mode 3)" "(= mode 1)" 73)
-          (reply-mut "(!= (call-leaf adm_s_pu32 buf 65532)" "(< (call-leaf adm_s_pu32 buf 65532)" 75)
-          (reply-mut "(u> gen 1152921504606846975)" "(u>= gen 1152921504606846975)" 77)
-          (reply-mut "(!= (call-leaf adm_s_pu32 buf 4) 1)" "" 81)
-          (reply-mut "(< gen 1)" "(< gen 0)" 82)))
-
   ;; Pin keyring and buffer reply semantics, public and post-commit capacities, and both sync directions.
-  (def- seal-mutants () -> (list (vec str))
-    (list (reply-mut "(= kind 11)" "(= kind 12)" 83)
-          (reply-mut "(= rc 0) 0 (call-leaf adm_s_map_status 3 rc)" "(>= rc 0) 0 (call-leaf adm_s_map_status 3 rc)" 84)
-          (reply-mut "(= rc 0) 0 (call-leaf adm_s_map_status 3 rc)" "(= rc 0) 0 -6" 85)
-          (reply-mut "(!= kind 10)" "(!= kind 12)" 86)
-          (reply-mut "(= rc 0) (and (!= kind 10)" "(< rc 0) (and (!= kind 10)" 87)
-          (reply-mut "(< rc 0) (return (call-leaf adm_s_map_status 3 rc))" "(< rc 0) (return -6)" 88)
-          (reply-mut "(!= kind 10) (> rc cap)" "(!= kind 10) (> rc (+ cap 1))" 89)
-          (reply-mut "(!= kind 10) (> rc cap)" "(!= kind 10) (>= rc cap)" 90)
-          (reply-mut "(and (= kind 0) (!= rc cap))" "(!= rc cap)" 86)
-          (reply-mut "(= kind 0) (!= rc cap)" "(= kind 1) (!= rc cap)" 92)
-          (reply-mut "(= kind 0) (!= rc cap)" "(= kind 0) (<= rc cap)" 93)
-          (reply-mut "(and (= dst 0) (!= cap 0))" "(and (= dst 0) (> cap 1))" 95)
-          (reply-mut "(and (= dst 0) (!= cap 0))" "(= dst 0)" 96)
-          (reply-mut "(and (= dst 0) (!= cap 0))" "(!= cap 0)" 97)
-          (reply-mut "-1 (+ n 24)" "-1 (+ n 23)" 96)
-          (reply-mut "(!= kind 8) (u> n 3669952)" "(!= kind 8) (u>= n 3669952)" 97)
-          (reply-mut "(!= kind 8) (u> n 3669952)" "(!= kind 8) (u> n 3669953)" 98)
-          (reply-mut "(= kind 9) (return (if" "(= kind 10) (return (if" 99)
-          (reply-mut "(u> n 3670016)" "(u>= n 3670016)" 99)
-          (reply-mut "(u> n 3670016)" "(u> n 3670017)" 100)
-          (reply-mut "(= n 0) (and (!= dir 1)" "(< n 0) (and (!= dir 1)" 101)
-          (reply-mut "(and (!= dir 1) (!= dir 2))" "(and (> dir 1) (!= dir 2))" 102)
-          (reply-mut "(and (!= dir 1) (!= dir 2))" "(and (!= dir 1) (< dir 2))" 103)
-          (reply-mut "(!= kind 8) (u> n 3669952)" "(> kind 8) (u> n 3669952)" 104)
-          (reply-mut "(if (= kind 0)\n" "(if (= kind 1)\n" 105)
-          (reply-mut "(= n 0) (return 0)" "(= n 0) (return 1)" 105)
-          (reply-mut "(u> n 3669952) (return -1)" "(u>= n 3669952) (return -1)" 106)
-          (reply-mut "(u> n 3669952) (return -1)" "(u> n 3669953) (return -1)" 107)
-          (reply-mut "(u< cap (+ n 64))" "(u<= cap (+ n 64))" 106)
-          (reply-mut "(u< cap (+ n 64))" "(u< cap (+ n 63))" 108)
-          (reply-mut "(u< cap (+ n 64))" "(< cap (+ n 64))" 109)
-          (reply-mut "(!= kind 8) (u> n 3669952)" "(!= kind 8) (> n 3669952)" 110)
-          (reply-mut "(u> n 3670016)" "(> n 3670016)" 111)
-          (reply-mut "(u> n 3669952) (return -1)" "(> n 3669952) (return -1)" 112)
-          (reply-mut "(!= pass 0)" "(= pass 0)" 113)
-          (reply-mut "(u> peer 16777168)" "(u>= peer 16777168)" 113)
-          (reply-mut "(+ peer 64)" "(+ peer 63)" 113)
-          (reply-mut "(u> peer 16777168)" "(u> peer 16777169)" 114)
-          (reply-mut "(u> peer 16777168)" "(> peer 16777168)" 115)
-          (reply-mut "(u> peer 16777154)" "(u>= peer 16777154)" 116)
-          (reply-mut "(u> peer 16777154)" "(u> peer 16777155)" 117)
-          (reply-mut "(u> raw (- 16777154 peer))" "(u> raw 16777154)" 118)
-          (reply-mut "(+ (+ 62 peer) raw)" "(+ 62 peer)" 119)
-          (reply-mut "(u> raw (- 16777154 peer))" "(> raw (- 16777154 peer))" 120)
-          (reply-mut "(u> peer 16777154)" "(> peer 16777154)" 121)
-          (reply-mut "(= dir 1) 2 1" "(= dir 1) 1 2" 122)
-          (reply-mut "(u> role 1)" "(u>= role 1)" 123)
-          (reply-mut "(u> inl 3670016)" "(u>= inl 3670016)" 123)
-          (reply-mut "(!= isp 0) 0 (+ role 1)" "(!= isp 0) 1 (+ role 1)" 124)
-          (reply-mut "(= isp 0) (or (u> role 1)" "(<= isp 1) (or (u> role 1)" 124)
-          (reply-mut "(u> role 1)" "(> role 1)" 125)
-          (reply-mut "(u> role 1)" "(u> role 2)" 126)
-          (reply-mut "(u< inl 1)" "(u< inl 0)" 127)
-          (reply-mut "(u> inl 3670016)" "(u> inl 3670017)" 128)
-          (reply-mut "(< v0 0) (< v1 0)" "(< v1 0)" 129)
-          (reply-mut "(< v0 0) (< v1 0)" "(< v0 0)" 130)
-          (reply-mut "(or (ptr-null? out) (< v0 0)" "(ptr-null? out) (return 0)) (if (or (< v0 0)" 131)))
+  (def- reply-mutants () -> (list (vec str))
+    (mut-table :edge "reply"
+      (1 "(= shut 0) (return 1)" "(= shut 0) (return 0)")
+      ("(return (if (!= err 0) 1 0))" (2 "(return 0)") (7 "(return 1)") (50 "(return err)") (51 "(return (if (> err 0) 1 0))"))
+      ("(!= err 0) (= reply 0)" (3 "(!= err 0) (= reply 1)") (5 "(= reply 0)"))
+      (4 "(= rc 0) (!= err 0)" "(>= rc 0) (!= err 0)")
+      (6 "(= reply 0)) 1 0" "(= reply 0)) 0 0")
+      (8 "(!= state 0) (return -13)" "(!= state 0) (return -12)")
+      (9 "(= started 0) (< eh 1)" "(< eh 1)")
+      ("(< eh 1) (= api 0)" (10 "(< eh 0) (= api 0)") (11 "(< eh 1) (= api 2)"))
+      ("(!= blocked 0) -1 0" (12 "(!= blocked 0) 0 0") (13 "(!= blocked 0) -1 -1"))
+      (14 "(= scratch 0) (return 4096)" "(= scratch 0) (return 8192)")
+      ("(> rc 8192)" (15 "(> rc 8190)") (16 "(> rc 8193)"))
+      ("(<= rc 4194304)) rc 8192" (17 "(< rc 4194304)) rc 8192") (18 "(<= rc 4194305)) rc 8192"))
+      ("(u> phase 3)" (19 "(> phase 3)") (20 "(u> phase 4)"))
+      ("(= phase 2) (< rc -64)" (21 "(= phase 2) (< rc -65)") (22 "(= phase 2) (<= rc -64)") (25 "(>= phase 2) (< rc -64)"))
+      ("(<= need 4194304) need -2" (23 "(< need 4194304) need -2") (24 "(<= need 4194305) need -2"))
+      (26 "(call-leaf adm_s_map_status 2 rc)))\n  (if (or (< rc 16)" "-16))\n  (if (or (< rc 16)")
+      (:p "(< rc 16) (> rc 4194304)" (27 "16" "15") (28 "<" "<=") (32 "4194304" "4194305"))
+      ("(!= scratch 0) (< rc 4096)" (28 "(< rc 4096)") (29 "(!= scratch 0) (< rc 16)"))
+      ("(< rc 4096)) 4096 rc" (30 "(< rc 4095)) 4096 rc") (31 "(< rc 4098)) 4096 rc"))
+      ("(u> rc cap) -2 0" (33 "(u>= rc cap) -2 0") (34 "(u> rc cap) 0 0") (35 "(> rc cap) -2 0"))
+      (36 "(ptr-null? out) (return -16)" "(ptr-null? out) (return -1)")
+      (37 "(>= got 0)" "(> got 0)")
+      ("(< got minlen)" (38 "(< got 15)") (39 "(<= got minlen)"))
+      (40 "(> got cap))) (return -2)" "(> got 17))) (return -2)")
+      (41 "(> minlen 0)" "(>= minlen 0)")
+      ("(< got cut)" (42 "(<= got cut)") (46 "(< got -64)") (47 "(< got (- cut (if (= bias 0) -1 0)))"))
+      (43 "(- (- 0 bias) got)" "(- 0 got)")
+      (:p "(>= need 1) (<= need 4194304)" (44 "<=" "<") (45 "4194304" "4194305") (49 " 1" " -1"))
+      (48 "(call-leaf adm_s_map_status 2 got)" "-16")
+      (52 "(!= hint 0) (return 2)" "(= hint 0) (return 2)")
+      ("(= a 65536) (= b -1)" (53 "(= a 65535) (= b -1)") (55 "(= a 65536) (<= b 0)") (57 "(>= a 65535) (= b -1)"))
+      ("(= b 65536) (= a -1)" (54 "(= b 65535) (= a -1)") (56 "(= b 65536) (<= a 0)") (58 "(>= b 65535) (= a -1)"))
+      ("(or (< a 0) (< b 0)) (return -17)" (59 "(< b 0) (return -17)") (60 "(< a 0) (return -17)"))
+      (61 "(u< hint 2)" "(u< hint 1)")
+      (62 "(u< hint 2) (return hint)" "(u< hint 2) (return 1)")
+      (63 "(= a b) (return 2)" "(= a b) (return 0)")
+      ("(> a b) 0 1" (64 "(< a b) 0 1") (65 "(> a b) 0 0"))
+      ("(or (= hint 0) (= hint -13))" (67 "(= hint -13)") (68 "(= hint 0)"))
+      ("(or (= a 65536) (= b 65536))" (69 "(= b 65536)") (70 "(= a 65536)"))
+      (71 "(= b 65536)) 2 hint" "(>= b 65535)) 2 hint")
+      (72 "(!= phase 2) (return -1)" "(= phase 4) (return -1)")
+      (73 "(= mode 4) gen 0" "(= mode 4) 0 0")
+      (74 "(= mode 4) -17 1" "(= mode 4) 0 1")
+      (73 "(!= mode 3)" "(= mode 1)")
+      (75 "(!= (call-leaf adm_s_pu32 buf 65532)" "(< (call-leaf adm_s_pu32 buf 65532)")
+      (77 "(u> gen 1152921504606846975)" "(u>= gen 1152921504606846975)")
+      (81 "(!= (call-leaf adm_s_pu32 buf 4) 1)" "")
+      (82 "(< gen 1)" "(< gen 0)")
+      (83 "(= kind 11)" "(= kind 12)")
+      ("(= rc 0) 0 (call-leaf adm_s_map_status 3 rc)" (84 "(>= rc 0) 0 (call-leaf adm_s_map_status 3 rc)") (85 "(= rc 0) 0 -6"))
+      (86 "(!= kind 10)" "(!= kind 12)")
+      (87 "(= rc 0) (and (!= kind 10)" "(< rc 0) (and (!= kind 10)")
+      (88 "(< rc 0) (return (call-leaf adm_s_map_status 3 rc))" "(< rc 0) (return -6)")
+      ("(!= kind 10) (> rc cap)" (89 "(!= kind 10) (> rc (+ cap 1))") (90 "(!= kind 10) (>= rc cap)"))
+      (86 "(and (= kind 0) (!= rc cap))" "(!= rc cap)")
+      ("(= kind 0) (!= rc cap)" (92 "(= kind 1) (!= rc cap)") (93 "(= kind 0) (<= rc cap)"))
+      ("(and (= dst 0) (!= cap 0))" (95 "(and (= dst 0) (> cap 1))") (96 "(= dst 0)") (97 "(!= cap 0)"))
+      (96 "-1 (+ n 24)" "-1 (+ n 23)")
+      (:p "(!= kind 8) (u> n 3669952)" (97 "u>" "u>=") (98 "3669952" "3669953") (104 "!=" ">") (110 "u>" ">"))
+      (99 "(= kind 9) (return (if" "(= kind 10) (return (if")
+      ("(u> n 3670016)" (99 "(u>= n 3670016)") (100 "(u> n 3670017)") (111 "(> n 3670016)"))
+      (101 "(= n 0) (and (!= dir 1)" "(< n 0) (and (!= dir 1)")
+      ("(and (!= dir 1) (!= dir 2))" (102 "(and (> dir 1) (!= dir 2))") (103 "(and (!= dir 1) (< dir 2))"))
+      (105 "(if (= kind 0)\n" "(if (= kind 1)\n")
+      (105 "(= n 0) (return 0)" "(= n 0) (return 1)")
+      (:p "(u> n 3669952) (return -1)" (106 "u>" "u>=") (107 "3669952" "3669953") (112 "u>" ">"))
+      ("(u< cap (+ n 64))" (106 "(u<= cap (+ n 64))") (108 "(u< cap (+ n 63))") (109 "(< cap (+ n 64))"))
+      (113 "(!= pass 0)" "(= pass 0)")
+      ("(u> peer 16777168)" (113 "(u>= peer 16777168)") (114 "(u> peer 16777169)") (115 "(> peer 16777168)"))
+      (113 "(+ peer 64)" "(+ peer 63)")
+      ("(u> peer 16777154)" (116 "(u>= peer 16777154)") (117 "(u> peer 16777155)") (121 "(> peer 16777154)"))
+      ("(u> raw (- 16777154 peer))" (118 "(u> raw 16777154)") (120 "(> raw (- 16777154 peer))"))
+      (119 "(+ (+ 62 peer) raw)" "(+ 62 peer)")
+      (122 "(= dir 1) 2 1" "(= dir 1) 1 2")
+      ("(u> role 1)" (123 "(u>= role 1)") (125 "(> role 1)") (126 "(u> role 2)"))
+      ("(u> inl 3670016)" (123 "(u>= inl 3670016)") (128 "(u> inl 3670017)"))
+      (124 "(!= isp 0) 0 (+ role 1)" "(!= isp 0) 1 (+ role 1)")
+      (124 "(= isp 0) (or (u> role 1)" "(<= isp 1) (or (u> role 1)")
+      (127 "(u< inl 1)" "(u< inl 0)")
+      ("(< v0 0) (< v1 0)" (129 "(< v1 0)") (130 "(< v0 0)"))
+      (131 "(or (ptr-null? out) (< v0 0)" "(ptr-null? out) (return 0)) (if (or (< v0 0)")))
+
+  ;; Execute each walker check spec in order, returning the first non-zero exit status (or 0 on full pass).
+  (def- run-walk-list ((root str) (wd str) (cc str) (tgt str) (specs (list (vec any)))) -> i64
+        (!io !fs !fs-ro !exec)
+    (if (null specs)
+      0
+      (let ((rc (run-core-s-walk-check root wd cc tgt (car specs))))
+        (if (fx= rc 0) (run-walk-list root wd cc tgt (cdr specs)) rc))))
 
   ;; The standalone RPC gate and the full core runner share both linked drivers and their mutants.
   (def run-rpc-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((rc (run-core-s-walk-check root wd cc tgt
-                                     (vec "rpc" "core_s_rpc" "tests/db_mobile/c_core/c_core_rpc_driver.aln"
-                                          "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
-                                          "[PASS] adm_core_s rpc differential" "Section 13" (rpc-mutants)))))
-      (if (fx= rc 0)
-        (run-core-s-walk-check root wd cc tgt
-                               (vec "reply" "core_s_reply" "tests/db_mobile/c_core/c_core_reply_driver.aln"
-                                    "#include \"adm_leaf_s.h\"\n#include \"adm_store_leaf_s.h\"\n" nil
-                                    "[PASS] adm_core_s reply differential" "reply"
-                                    (append (reply-mutants) (seal-mutants))
-                                    "adm_store_leaf_s.o" "lib/db_mobile/adm_store_leaf_s.aln"))
-        rc)))
+    (run-walk-list root wd cc tgt
+      (list (walk-spec wd "rpc" "core_s_rpc" "c_core_rpc_driver.aln"
+                       "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil "rpc" "Section 13" (rpc-mutants))
+            (vec "reply" "core_s_reply" "tests/db_mobile/c_core/c_core_reply_driver.aln"
+                 "#include \"adm_leaf_s.h\"\n#include \"adm_store_leaf_s.h\"\n" nil
+                 "[PASS] adm_core_s reply differential" "reply" (reply-mutants)
+                 "adm_store_leaf_s.o" "lib/db_mobile/adm_store_leaf_s.aln"))))
 
   ;; Run the core plans before the checkpoint heap wipe check.
   (def run-core-s-walk-checks ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((r (run-core-s-walk-check root wd cc tgt
-                                     (vec "load" "core_s_load" "tests/db_mobile/c_core/c_core_load_walk_suite.aln"
-                                          (core-s-load-shim-src) nil "[PASS] adm_core_s load-walk differential"
-                                          "Section 7" (core-s-load-mutants))))
-           (r2 (if (fx= r 0)
-                 (run-core-s-walk-check root wd cc tgt
-                                        (vec "ckpt persist" "core_s_persist"
-                                             "tests/db_mobile/c_core/c_core_ckpt_persist_suite.aln" (core-s-persist-shim-src)
-                                             (list (sh/path-join wd "adm_store_leaf_s.o"))
-                                             "[PASS] adm_core_s ckpt persist differential" "Section 8"
-                                             (core-s-persist-mutants)))
-                 r))
-           (r3 (if (fx= r2 0)
-                 (run-core-s-walk-check root wd cc tgt
-                                        (vec "rotate walk" "core_s_rotate"
-                                             "tests/db_mobile/c_core/c_core_rotate_walk_suite.aln" (core-s-rotate-shim-src)
-                                             (list (sh/path-join wd "adm_core_leaf_s.o"))
-                                             "[PASS] adm_core_s rotate walk differential" "Section 9"
-                                             (core-s-rotate-mutants)))
-                 r2))
-           (r4 (if (fx= r3 0)
-                 (run-core-s-walk-check root wd cc tgt
-                                        (vec "open scan" "core_s_scan" "tests/db_mobile/c_core/c_core_open_scan_suite.aln"
-                                             (core-s-scan-shim-src) (list (sh/path-join wd "adm_store_leaf_s.o"))
-                                             "[PASS] adm_core_s open scan differential" "Section 10"
-                                             (append (core-s-scan-mutants-a)
-                                                     (append (core-s-scan-mutants-b) (core-s-scan-mutants-c)))))
-                 r3))
-           (r5 (if (fx= r4 0)
-                 (run-core-s-walk-check root wd cc tgt
-                                        (vec "durable" "core_s_durable" "tests/db_mobile/c_core/c_core_durable_suite.aln"
-                                             (durable-shim) nil "[PASS] adm_core_s durable differential" "Section 11"
-                                             (durable-mutants)))
-                 r4))
-           (r6 (if (fx= r5 0)
-                 (run-core-s-walk-check root wd cc tgt
-                                        (vec "vector" "core_s_vector" "tests/db_mobile/c_core/c_core_vec_reserve_suite.aln"
-                                             "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
-                                             "[PASS] adm_core_s vector differential" "Section 12"
-                                             (append (commit-mutants) (vec-mutants))))
-                 r5))
-           (r7 (if (fx= r6 0) (run-rpc-checks root wd cc tgt) r6)))
-      (if (fx= r7 0) (run-core-s-persist-wipe-check root wd cc) r7)))
+    (let ((rc (run-walk-list root wd cc tgt
+                (list (walk-spec wd "load" "core_s_load" "c_core_load_walk_suite.aln" (core-s-load-shim-src) nil
+                                 "load-walk" "Section 7" (core-s-load-mutants))
+                      (walk-spec wd "ckpt persist" "core_s_persist" "c_core_ckpt_persist_suite.aln"
+                                 (core-s-persist-shim-src) "adm_store_leaf_s.o" "ckpt persist" "Section 8"
+                                 (core-s-persist-mutants))
+                      (walk-spec wd "rotate walk" "core_s_rotate" "c_core_rotate_walk_suite.aln"
+                                 (walk-shim-c "rtw_walk" "adm_s_rotate_walk") "adm_core_leaf_s.o" "rotate walk"
+                                 "Section 9" (core-s-rotate-mutants))
+                      (walk-spec wd "open scan" "core_s_scan" "c_core_open_scan_suite.aln"
+                                 (walk-shim-c "osw_walk" "adm_s_open_scan_walk") "adm_store_leaf_s.o" "open scan"
+                                 "Section 10" (core-s-scan-mutants))
+                      (walk-spec wd "durable" "core_s_durable" "c_core_durable_suite.aln" (durable-shim) nil
+                                 "durable" "Section 11" (durable-mutants))
+                      (walk-spec wd "vector" "core_s_vector" "c_core_vec_reserve_suite.aln"
+                                 "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil "vector"
+                                 "Section 12" (vector-mutants))))))
+      (if (not (fx= rc 0))
+        rc
+        (let ((r2 (run-rpc-checks root wd cc tgt)))
+          (if (fx= r2 0) (run-core-s-persist-wipe-check root wd cc) r2)))))
 
   ;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
   (def run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((drv-c (sh/path-join wd "core_s_diff_drv.c"))
-           (_w (write-file drv-c (cat (core-s-diff-src-a cshdr) (core-s-diff-src-b) (core-s-diff-src-c)
-                                      (core-s-diff-src-d) (core-s-diff-src-e2)
-                                      (core-s-diff-src-e) (core-s-diff-src-g) (core-s-diff-src-f))))
-           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") "core_s_diff_drv" drv-c
-                              (list (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                    (sh/path-join wd "adm_core_s.o"))
-                              (sh/path-join wd "core_s_diff_drv") (list wd) "[PASS] adm_core_s differential")))
-      (if (null out) 1 (progn (print out) 0))))
+    (run-c-drv root wd cc "core_s_diff_drv"
+               (cat (core-s-diff-src-1 cshdr) (core-s-diff-src-2) (core-s-diff-src-3))
+               (wd-objs wd (list "adm_core_leaf_s.o" "adm_store_leaf_s.o" "adm_core_s.o"))
+               (list wd) "[PASS] adm_core_s differential"))
 
   ;; Compile and run the Wave 11G ASan/UBSan C11 engine-name differential for adm_core_s.aln (links the host codec).
   (def run-core-s-name-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((drv-c (sh/path-join wd "core_s_name_drv.c"))
-           (_w (write-file drv-c (cat (core-s-name-src-a) (core-s-obs-src) (core-s-name-src-b))))
-           (out (run-asan-drv cc (sh/path-join root "ext/db_mobile/core") "core_s_name_drv" drv-c
-                              (list hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_core_s.o")
-                                    "-lpthread" "-lm")
-                              (sh/path-join wd "core_s_name_drv") nil "[PASS] adm_core_s engine-name differential")))
-      (if (null out) 1 (progn (print out) 0))))
+    (run-c-drv root wd cc "core_s_name_drv" (cat (core-s-name-src-1) (core-s-name-src-b))
+               (cons hc-obj (append (wd-objs wd (list "adm_core_leaf_s.o" "adm_core_s.o")) (list "-lpthread" "-lm")))
+               nil "[PASS] adm_core_s engine-name differential"))
 
   ;; Build part 1 of the C11 differential driver: shared pread/CRC32C helpers and the reference ADRS v2 batch loop.
-  (def- core-s-diff-src-a ((cshdr str)) -> str
+  ;; Build part 2: reference pre-Wave-10J C11 unsealed checkpoint readback and plaintext suspect-log scan bodies.
+  ;; Build part 3: Typed Alien-S walker paths mirroring the adm_core.c request executors (ckpt_rb_exec, scan loop).
+  (def- core-s-diff-src-1 ((cshdr str)) -> str
     (cat "#define _POSIX_C_SOURCE 200809L\n#include <errno.h>\n#include <stdbool.h>\n#include <stdint.h>\n"
          "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
          "#include \"" cshdr "\"\n#include \"adm_leaf_s.h\"\n"
@@ -1496,11 +1320,8 @@
          "static uint64_t g_rs = 88172645463325252ull;\n"
          "static uint64_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }\n"
          "static void w32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }\n"
-         "static void w64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }\n"))
-
-  ;; Build part 2: reference pre-Wave-10J C11 unsealed checkpoint readback and plaintext suspect-log scan bodies.
-  (def- core-s-diff-src-b () -> str
-    (cat "static bool ref_rb(int fd, int64_t kind, int64_t fmt, uint64_t el, uint32_t ec, uint8_t *c) {\n"
+         "static void w64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }\n"
+         "static bool ref_rb(int fd, int64_t kind, int64_t fmt, uint64_t el, uint32_t ec, uint8_t *c) {\n"
          "  struct stat st; uint8_t h[80]; uint64_t pl = 0u; int64_t nb = -1;\n"
          "  if (fstat(fd, &st) != 0) return false;\n"
          "  int64_t pv[5] = { 0, 1, (int64_t)el, S_ISREG(st.st_mode), (int64_t)st.st_size };\n"
@@ -1537,11 +1358,8 @@
          "    if (hc == (uint32_t)cd[2]) { if (left == 0u || (uint64_t)cd[1] > bud) return false;\n"
          "      left--; bud -= (uint64_t)cd[1];\n"
          "      if (crc_up(hc, buf + (size_t)cd[0] + 20u, (size_t)cd[1]) == (uint32_t)cd[3]) return false; }\n"
-         "    off = cd[0] + 1; }\n}\n"))
-
-  ;; Build part 3: Typed Alien-S walker paths mirroring the adm_core.c request executors (ckpt_rb_exec, scan loop).
-  (def- core-s-diff-src-c () -> str
-    (cat "static int g_adrs = 0;\n"
+         "    off = cd[0] + 1; }\n}\n"
+         "static int g_adrs = 0;\n"
          "static int64_t ex(int fd, const int64_t *rq, uint8_t *const *sl, int64_t *ws) {\n"
          "  static const int64_t cap[4] = { 80, 65536, 4116, 4 };\n"
          "  int64_t op = rq[0], s = rq[1], a = rq[2], n = rq[3];\n"
@@ -1583,7 +1401,9 @@
          "  return k == 0;\n}\n"))
 
   ;; Build part 4: synthetic ADRS v2 payload builder, ADMS v1/v2 file wrapper, and ADML suspect-log frame planter.
-  (def- core-s-diff-src-d () -> str
+  ;; Build part 5b: R2 fail-closed edges (negative lengths/cursors, u32 CRC candidates, CRC budget, block 1024).
+  ;; Build part 5: differential main over mutated ADMS files, planted suspect logs, and walker fail-closed edges.
+  (def- core-s-diff-src-2 () -> str
     (cat "static size_t build(uint8_t *f, size_t cap, int nt, const uint32_t *nrs) {\n"
          "  size_t sl = 14u + (size_t)(rnd() % 20u), ed = 24u + sl, er = ed + (size_t)nt * 24u, pos = er;\n"
          "  uint8_t *p = f + 80; memset(f, 0, cap);\n"
@@ -1615,46 +1435,8 @@
          "  w32(f, off, pl); w32(f, off + 4u, 1u + (uint32_t)(rnd() % 5u)); w64(f, off + 8u, 1u + rnd() % 1000u);\n"
          "  uint32_t hc = crc_up(crc_up(0u, f + 16u, 8u), f + off, 16u);\n"
          "  w32(f, off + 16u, hc ^ (bad == 1 ? 1u : 0u));\n"
-         "  w32(f, off + 20u + pl, crc_up(hc, f + off + 20u, pl) ^ (bad == 2 ? 4u : 0u));\n}\n"))
-
-  ;; Build part 5: differential main over mutated ADMS files, planted suspect logs, and walker fail-closed edges.
-  (def- core-s-diff-src-e () -> str
-    (cat "static int edges(uint8_t *f) {\n"
-         "  int64_t ws[48] = { 0 }, rq[7] = { 0 }; uint8_t ft[4116] = { 0 }, tl[4] = { 0 };\n"
-         "  if (adm_s_ckpt_rb_walk(NULL, 1, rq, ft, 4116, tl, 4) != -1) return 20;\n"
-         "  if (adm_s_ckpt_rb_walk(ws, 1, NULL, ft, 4116, tl, 4) != -1 || ws[32] != -1) return 21;\n"
-         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, NULL, 4116, tl, 4) != -1 || ws[32] != -1) return 22;\n"
-         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4115, tl, 4) != -1) return 23;\n"
-         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 3) != -1) return 24;\n"
-         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, NULL, 4) != -1) return 25;\n"
-         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, -1, tl, 4) != -1) return 26;\n"
-         "  int64_t bad_ph[6] = { 4, 11, 16, 99, -2, -1 };\n"
-         "  for (int i = 0; i < 6; i++) { ws[32] = bad_ph[i]; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1)\n"
-         "    return 27; }\n"
-         "  ws[32] = 3; if (adm_s_ckpt_rb_walk(ws, -5, rq, ft, 4116, tl, 4) != -1) return 28;\n"
-         "  ws[32] = 6; if (adm_s_ckpt_rb_walk(ws, INT64_C(4294967296), rq, ft, 4116, tl, 4) != -1) return 29;\n"
-         "  memset(ws, 0, sizeof(ws)); ws[35] = 200; ws[37] = 1; ws[38] = 199;\n"
-         "  if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1) return 30;\n"
-         "  memset(ws, 0, sizeof(ws)); ws[32] = 14; ws[0] = 7; ws[4] = -2;\n"
-         "  if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1 || ws[32] != -1) return 31;\n"
-         "  memset(ws, 0, sizeof(ws)); ws[32] = 2; ws[39] = 67108865;\n"
-         "  if (adm_s_ckpt_rb_walk(ws, 0, rq, ft, 4116, tl, 4) != -1) return 32;\n"
-         "  int64_t sw[12] = { 0 }, sq[4] = { 0 };\n"
-         "  if (adm_s_susp_log_walk(NULL, 0, sq) != -1) return 33;\n"
-         "  if (adm_s_susp_log_walk(sw, 0, NULL) != -1 || sw[2] != -1) return 34;\n"
-         "  sw[2] = 7; if (adm_s_susp_log_walk(sw, 0, sq) != -1) return 35;\n"
-         "  memset(sw, 0, sizeof(sw)); sw[0] = 100; sw[2] = 2; sw[8] = 90; sw[9] = 5;\n"
-         "  if (adm_s_susp_log_walk(sw, 1, sq) != -1) return 36;\n"
-         "  memset(sw, 0, sizeof(sw)); sw[0] = 100; sw[2] = 1;\n"
-         "  if (adm_s_susp_log_walk(sw, -1, sq) != -1) return 37;\n"
-         "  size_t n = 36u + 1100u * 24u; memset(f, 0, n);\n"
-         "  for (size_t i = 0; i < 1100u; i++) plant(f, n, 36u + i * 24u, 0u, 2);\n"
-         "  bool h1, h2; if (ref_sl(f, n, &h1) != false || new_sl(f, n, &h2) != false || h1 != h2) return 38;\n"
-         "  return edges2(ft);\n}\n"))
-
-  ;; Build part 5b: R2 fail-closed edges (negative lengths/cursors, u32 CRC candidates, CRC budget, block 1024).
-  (def- core-s-diff-src-e2 () -> str
-    (cat "static int64_t sl_at(int64_t *sw, int64_t n, int64_t ph, int64_t co, int64_t pl, int64_t hc, int64_t fc,\n"
+         "  w32(f, off + 20u + pl, crc_up(hc, f + off + 20u, pl) ^ (bad == 2 ? 4u : 0u));\n}\n"
+         "static int64_t sl_at(int64_t *sw, int64_t n, int64_t ph, int64_t co, int64_t pl, int64_t hc, int64_t fc,\n"
          "                     int64_t rc) {\n"
          "  int64_t sq[4] = { 0 }; memset(sw, 0, 12 * sizeof(int64_t));\n"
          "  sw[0] = n; sw[1] = 1000; sw[2] = ph; sw[4] = 5; sw[5] = 9; sw[8] = co; sw[9] = pl; sw[10] = hc; sw[11] = fc;\n"
@@ -1704,10 +1486,43 @@
          "    memset(ws, 0, sizeof(ws)); ws[43] = 65536; ws[44] = 32;\n"
          "    if (rb_at(ws, rq, ft, ph, 1) != 1 || rq[0] != 1 || rq[1] != 1 || rq[3] != 65536) return 63; }\n"
          "  memset(ws, 0, sizeof(ws)); ws[44] = 4116; ws[40] = 1024; if (rb_at(ws, rq, ft, 9, 1) != 1) return 64;\n"
-         "  return 0;\n}\n"))
+         "  return 0;\n}\n"
+         "static int edges(uint8_t *f) {\n"
+         "  int64_t ws[48] = { 0 }, rq[7] = { 0 }; uint8_t ft[4116] = { 0 }, tl[4] = { 0 };\n"
+         "  if (adm_s_ckpt_rb_walk(NULL, 1, rq, ft, 4116, tl, 4) != -1) return 20;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 1, NULL, ft, 4116, tl, 4) != -1 || ws[32] != -1) return 21;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, NULL, 4116, tl, 4) != -1 || ws[32] != -1) return 22;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4115, tl, 4) != -1) return 23;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 3) != -1) return 24;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, NULL, 4) != -1) return 25;\n"
+         "  ws[32] = 0; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, -1, tl, 4) != -1) return 26;\n"
+         "  int64_t bad_ph[6] = { 4, 11, 16, 99, -2, -1 };\n"
+         "  for (int i = 0; i < 6; i++) { ws[32] = bad_ph[i]; if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1)\n"
+         "    return 27; }\n"
+         "  ws[32] = 3; if (adm_s_ckpt_rb_walk(ws, -5, rq, ft, 4116, tl, 4) != -1) return 28;\n"
+         "  ws[32] = 6; if (adm_s_ckpt_rb_walk(ws, INT64_C(4294967296), rq, ft, 4116, tl, 4) != -1) return 29;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[35] = 200; ws[37] = 1; ws[38] = 199;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1) return 30;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[32] = 14; ws[0] = 7; ws[4] = -2;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 1, rq, ft, 4116, tl, 4) != -1 || ws[32] != -1) return 31;\n"
+         "  memset(ws, 0, sizeof(ws)); ws[32] = 2; ws[39] = 67108865;\n"
+         "  if (adm_s_ckpt_rb_walk(ws, 0, rq, ft, 4116, tl, 4) != -1) return 32;\n"
+         "  int64_t sw[12] = { 0 }, sq[4] = { 0 };\n"
+         "  if (adm_s_susp_log_walk(NULL, 0, sq) != -1) return 33;\n"
+         "  if (adm_s_susp_log_walk(sw, 0, NULL) != -1 || sw[2] != -1) return 34;\n"
+         "  sw[2] = 7; if (adm_s_susp_log_walk(sw, 0, sq) != -1) return 35;\n"
+         "  memset(sw, 0, sizeof(sw)); sw[0] = 100; sw[2] = 2; sw[8] = 90; sw[9] = 5;\n"
+         "  if (adm_s_susp_log_walk(sw, 1, sq) != -1) return 36;\n"
+         "  memset(sw, 0, sizeof(sw)); sw[0] = 100; sw[2] = 1;\n"
+         "  if (adm_s_susp_log_walk(sw, -1, sq) != -1) return 37;\n"
+         "  size_t n = 36u + 1100u * 24u; memset(f, 0, n);\n"
+         "  for (size_t i = 0; i < 1100u; i++) plant(f, n, 36u + i * 24u, 0u, 2);\n"
+         "  bool h1, h2; if (ref_sl(f, n, &h1) != false || new_sl(f, n, &h2) != false || h1 != h2) return 38;\n"
+         "  return edges2(ft);\n}\n"))
 
   ;; Build part 5c: 20,000-case adm_s_hc_adrs_io load/store differential and direct fail-closed io edges.
-  (def- core-s-diff-src-g () -> str
+  ;; Build part 6: differential main loops (900 ADMS readback cases + 3000 suspect-log scans) and the PASS banner.
+  (def- core-s-diff-src-3 () -> str
     (cat "static long g_hc_ok = 0;\n"
          "static int hc_io(uint8_t *f) {\n"
          "  for (int it = 0; it < 20000; it++) { uint8_t io[48]; int64_t v[6] = { 0 }, ab[4];\n"
@@ -1753,11 +1568,8 @@
          "      adm_s_hc_adrs_io(2, 0, NULL, 0, NULL, NULL) != 0) return 19;\n"
          "  for (size_t i = 0; i < sizeof(g); i++) if (g[i] != 165) return 16;\n"
          "  if (v[0] != 1 || v[1] != 2 || v[2] != 3 || v[3] != 4 || v[4] != 5 || v[5] != 6) return 17;\n"
-         "  (void)f; return 0;\n}\n"))
-
-  ;; Build part 6: differential main loops (900 ADMS readback cases + 3000 suspect-log scans) and the PASS banner.
-  (def- core-s-diff-src-f () -> str
-    (cat "int main(int argc, char **argv) {\n"
+         "  (void)f; return 0;\n}\n"
+         "int main(int argc, char **argv) {\n"
          "  if (argc < 2) return 2;\n  crc_init();\n"
          "  size_t cap = (size_t)3u << 20; uint8_t *f = malloc(cap), *c = malloc(65536u);\n"
          "  char path[4096]; snprintf(path, sizeof(path), \"%s/core_s_adms.bin\", argv[1]);\n"
@@ -1807,7 +1619,11 @@
 
   ;; Build part 1 of the Wave 11G C11 engine-name differential: biased name generator plus C-string and span parity
   ;; of adm_s_eng_name vs the GC host codec (adm_engine_file_name_valid, adm_hc_parse_seq_name) and adm_s_copy_cstr.
-  (def- core-s-name-src-a () -> str
+  ;; Build part 3: Wave 11M adm_s_obs_name differential. Mode 0 must match the pre-11M obsolete filter
+  ;; (adm_engine_file_name_valid && strcmp(name, active) != 0) over C strings with embedded NULs; mode 1 must match
+  ;; the pre-11M adm_s_rd_span_into + memcpy MvStr walk (C-string prefix, 64+ byte stop, malformed stop), keeping dst
+  ;; zero-padded on success and untouched (with io untouched on -1) otherwise.
+  (def- core-s-name-src-1 () -> str
     (cat "#define _POSIX_C_SOURCE 200809L\n"
          "#include <stdbool.h>\n"
          "#include <stdint.h>\n"
@@ -1869,6 +1685,76 @@
          "    if (g != (m == 0 ? rv : ((rv && rs > 0) ? rs : 0)) || strcmp(d, r) != 0) {\n"
          "      printf(\"[FAIL] core_s eng_name span mode %ld '%s' (%ld)\\n\", (long)m, r, (long)g); return 2; }\n"
          "    g_ok[2] += (m == 1 && g > 0); }\n"
+         "  return 0;\n"
+         "}\n"
+         "static long g_ob[6];\n"
+         "static int obs0(void) {\n"
+         "  char b[128], a[128];\n"
+         "  for (int it = 0; it < 200000; it++) {\n"
+         "    size_t p = gen(b); int k = (int)(rnd() % 4u); const char *act = a;\n"
+         "    memset(a, 0, sizeof(a));\n"
+         "    if (k == 0) memcpy(a, b, sizeof(a)); else if (k == 1) (void)gen(a); else if (k == 3) act = NULL;\n"
+         "    int64_t al = (act == NULL) ? 0 : (int64_t)(rnd() % 2u ? 64u : strlen(a));\n"
+         "    int64_t want = (adm_engine_file_name_valid(b) && (act == NULL || strcmp(b, act) != 0)) ? 1 : 0;\n"
+         "    int64_t got = adm_s_obs_name(0, (const uint8_t *)b, (int64_t)p, (const uint8_t *)act, al, NULL, 0, NULL);\n"
+         "    if (got != want) { printf(\"[FAIL] core_s obs_name mode 0 '%s' (%ld)\\n\", b, (long)got); return 30; }\n"
+         "    g_ob[0] += got; g_ob[1] += (act != NULL && adm_engine_file_name_valid(b) && strcmp(b, act) == 0); }\n"
+         "  return 0;\n"
+         "}\n"
+         "static int obs_step(const uint8_t *body, size_t bl, int64_t *pos) {\n"
+         "  char nm[64], rn[64]; int64_t sp[2] = { 0 }, want, io = *pos;\n"
+         "  int64_t np = adm_s_rd_span_into(body, (int64_t)bl, *pos, 5, sp, 0);\n"
+         "  memset(rn, 0, sizeof(rn)); memset(nm, 0x5a, sizeof(nm));\n"
+         "  if (np < 0) want = -1; else if (sp[1] >= 64) want = -2;\n"
+         "  else { memcpy(rn, body + sp[0], (size_t)sp[1]); want = (int64_t)strlen(rn); }\n"
+         "  int64_t got = adm_s_obs_name(1, body, (int64_t)bl, NULL, 0, (uint8_t *)nm, 64, &io);\n"
+         "  if (got != want || io != (want == -1 ? *pos : np)) return 31;\n"
+         "  for (int j = 0; j < 64; j++)\n"
+         "    if ((want < 0 && (uint8_t)nm[j] != 0x5au) || (want >= 0 && j >= want && nm[j] != 0)) return 32;\n"
+         "  if (want >= 0 && strcmp(nm, rn) != 0) return 33;\n"
+         "  g_ob[2] += (want > 0); g_ob[3] += (want >= 0 && want < sp[1]); g_ob[4] += (want == -2);\n"
+         "  g_ob[5] += (want == -1 && *pos < (int64_t)bl); *pos = np;\n"
+         "  return (want == -1) ? 1 : 0;\n"
+         "}\n"
+         "static int obs1(void) {\n"
+         "  uint8_t body[2048]; char b[128];\n"
+         "  for (int it = 0; it < 20000; it++) {\n"
+         "    size_t bl = 0; int cnt = 1 + (int)(rnd() % 12u);\n"
+         "    for (int k = 0; k < cnt && bl + 90u < sizeof(body); k++) {\n"
+         "      uint32_t n = (uint32_t)gen(b);\n"
+         "      if (rnd() % 9u == 0u) n = 60u + (uint32_t)(rnd() % 12u); else if (rnd() % 11u == 0u) n = 0u;\n"
+         "      body[bl] = 5u; memcpy(body + bl + 1u, &n, 4u); memcpy(body + bl + 5u, b, n); bl += 5u + n; }\n"
+         "    if (rnd() % 5u == 0u && bl > 0u) body[rnd() % bl] ^= (uint8_t)(1u << (rnd() % 8u));\n"
+         "    if (rnd() % 7u == 0u && bl > 0u) bl = (size_t)(rnd() % bl);\n"
+         "    int64_t pos = 0; int r = 0;\n"
+         "    for (int k = 0; k < cnt + 2 && r == 0; k++) r = obs_step(body, bl, &pos);\n"
+         "    if (r > 1) { printf(\"[FAIL] core_s obs_name mode 1 it=%d (%d)\\n\", it, r); return r; } }\n"
+         "  return 0;\n"
+         "}\n"
+         "static int obs_edges(void) {\n"
+         "  uint8_t body[16] = { 5, 3, 0, 0, 0, 'a', 'b', 'c' }, d[64]; int64_t io = 0;\n"
+         "  const uint8_t *ln = (const uint8_t *)\"log-7.adml\";\n"
+         "  char act[64] = \"log-7.adml\", act2[64] = \"log-70.adml\"; memset(d, 0xa5, sizeof(d));\n"
+         "  if (adm_s_obs_name(2, body, 8, NULL, 0, d, 64, &io) != -1 ||\n"
+         "      adm_s_obs_name(-1, body, 8, NULL, 0, d, 64, &io) != -1) return 40;\n"
+         "  if (adm_s_obs_name(1, NULL, 8, NULL, 0, d, 64, &io) != -1 ||\n"
+         "      adm_s_obs_name(1, body, 8, NULL, 0, NULL, 64, &io) != -1 ||\n"
+         "      adm_s_obs_name(1, body, 8, NULL, 0, d, 63, &io) != -1 ||\n"
+         "      adm_s_obs_name(1, body, 8, NULL, 0, d, 64, NULL) != -1) return 41;\n"
+         "  io = -1; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != -1) return 42;\n"
+         "  io = 4; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != 4) return 43;\n"
+         "  io = 0; if (adm_s_obs_name(1, body, 7, NULL, 0, d, 64, &io) != -1 || io != 0) return 44;\n"
+         "  if (adm_s_obs_name(1, body, -8, NULL, 0, d, 64, &io) != -1 || io != 0) return 45;\n"
+         "  for (int j = 0; j < 64; j++) if (d[j] != 0xa5) return 46;\n"
+         "  if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != 3 || io != 8 ||\n"
+         "      strcmp((char *)d, \"abc\") != 0) return 47;\n"
+         "  if (adm_s_obs_name(0, NULL, 10, NULL, 0, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, -1, NULL, 0, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, 10, NULL, 0, NULL, 0, NULL) != 1 ||\n"
+         "      adm_s_obs_name(0, ln, 10, ln, 10, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, 10, ln, -1, NULL, 0, NULL) != 1) return 48;\n"
+         "  if (adm_s_obs_name(0, ln, 10, (const uint8_t *)act, 64, NULL, 0, NULL) != 0 ||\n"
+         "      adm_s_obs_name(0, ln, 10, (const uint8_t *)act2, 64, NULL, 0, NULL) != 1) return 49;\n"
          "  return 0;\n"
          "}\n"))
 
@@ -1953,79 +1839,4 @@
          "  return 0;\n"
          "}\n"))
 
-  ;; Build part 3: Wave 11M adm_s_obs_name differential. Mode 0 must match the pre-11M obsolete filter
-  ;; (adm_engine_file_name_valid && strcmp(name, active) != 0) over C strings with embedded NULs; mode 1 must match
-  ;; the pre-11M adm_s_rd_span_into + memcpy MvStr walk (C-string prefix, 64+ byte stop, malformed stop), keeping dst
-  ;; zero-padded on success and untouched (with io untouched on -1) otherwise.
-  (def- core-s-obs-src () -> str
-    (cat "static long g_ob[6];\n"
-         "static int obs0(void) {\n"
-         "  char b[128], a[128];\n"
-         "  for (int it = 0; it < 200000; it++) {\n"
-         "    size_t p = gen(b); int k = (int)(rnd() % 4u); const char *act = a;\n"
-         "    memset(a, 0, sizeof(a));\n"
-         "    if (k == 0) memcpy(a, b, sizeof(a)); else if (k == 1) (void)gen(a); else if (k == 3) act = NULL;\n"
-         "    int64_t al = (act == NULL) ? 0 : (int64_t)(rnd() % 2u ? 64u : strlen(a));\n"
-         "    int64_t want = (adm_engine_file_name_valid(b) && (act == NULL || strcmp(b, act) != 0)) ? 1 : 0;\n"
-         "    int64_t got = adm_s_obs_name(0, (const uint8_t *)b, (int64_t)p, (const uint8_t *)act, al, NULL, 0, NULL);\n"
-         "    if (got != want) { printf(\"[FAIL] core_s obs_name mode 0 '%s' (%ld)\\n\", b, (long)got); return 30; }\n"
-         "    g_ob[0] += got; g_ob[1] += (act != NULL && adm_engine_file_name_valid(b) && strcmp(b, act) == 0); }\n"
-         "  return 0;\n"
-         "}\n"
-         "static int obs_step(const uint8_t *body, size_t bl, int64_t *pos) {\n"
-         "  char nm[64], rn[64]; int64_t sp[2] = { 0 }, want, io = *pos;\n"
-         "  int64_t np = adm_s_rd_span_into(body, (int64_t)bl, *pos, 5, sp, 0);\n"
-         "  memset(rn, 0, sizeof(rn)); memset(nm, 0x5a, sizeof(nm));\n"
-         "  if (np < 0) want = -1; else if (sp[1] >= 64) want = -2;\n"
-         "  else { memcpy(rn, body + sp[0], (size_t)sp[1]); want = (int64_t)strlen(rn); }\n"
-         "  int64_t got = adm_s_obs_name(1, body, (int64_t)bl, NULL, 0, (uint8_t *)nm, 64, &io);\n"
-         "  if (got != want || io != (want == -1 ? *pos : np)) return 31;\n"
-         "  for (int j = 0; j < 64; j++)\n"
-         "    if ((want < 0 && (uint8_t)nm[j] != 0x5au) || (want >= 0 && j >= want && nm[j] != 0)) return 32;\n"
-         "  if (want >= 0 && strcmp(nm, rn) != 0) return 33;\n"
-         "  g_ob[2] += (want > 0); g_ob[3] += (want >= 0 && want < sp[1]); g_ob[4] += (want == -2);\n"
-         "  g_ob[5] += (want == -1 && *pos < (int64_t)bl); *pos = np;\n"
-         "  return (want == -1) ? 1 : 0;\n"
-         "}\n"
-         "static int obs1(void) {\n"
-         "  uint8_t body[2048]; char b[128];\n"
-         "  for (int it = 0; it < 20000; it++) {\n"
-         "    size_t bl = 0; int cnt = 1 + (int)(rnd() % 12u);\n"
-         "    for (int k = 0; k < cnt && bl + 90u < sizeof(body); k++) {\n"
-         "      uint32_t n = (uint32_t)gen(b);\n"
-         "      if (rnd() % 9u == 0u) n = 60u + (uint32_t)(rnd() % 12u); else if (rnd() % 11u == 0u) n = 0u;\n"
-         "      body[bl] = 5u; memcpy(body + bl + 1u, &n, 4u); memcpy(body + bl + 5u, b, n); bl += 5u + n; }\n"
-         "    if (rnd() % 5u == 0u && bl > 0u) body[rnd() % bl] ^= (uint8_t)(1u << (rnd() % 8u));\n"
-         "    if (rnd() % 7u == 0u && bl > 0u) bl = (size_t)(rnd() % bl);\n"
-         "    int64_t pos = 0; int r = 0;\n"
-         "    for (int k = 0; k < cnt + 2 && r == 0; k++) r = obs_step(body, bl, &pos);\n"
-         "    if (r > 1) { printf(\"[FAIL] core_s obs_name mode 1 it=%d (%d)\\n\", it, r); return r; } }\n"
-         "  return 0;\n"
-         "}\n"
-         "static int obs_edges(void) {\n"
-         "  uint8_t body[16] = { 5, 3, 0, 0, 0, 'a', 'b', 'c' }, d[64]; int64_t io = 0;\n"
-         "  const uint8_t *ln = (const uint8_t *)\"log-7.adml\";\n"
-         "  char act[64] = \"log-7.adml\", act2[64] = \"log-70.adml\"; memset(d, 0xa5, sizeof(d));\n"
-         "  if (adm_s_obs_name(2, body, 8, NULL, 0, d, 64, &io) != -1 ||\n"
-         "      adm_s_obs_name(-1, body, 8, NULL, 0, d, 64, &io) != -1) return 40;\n"
-         "  if (adm_s_obs_name(1, NULL, 8, NULL, 0, d, 64, &io) != -1 ||\n"
-         "      adm_s_obs_name(1, body, 8, NULL, 0, NULL, 64, &io) != -1 ||\n"
-         "      adm_s_obs_name(1, body, 8, NULL, 0, d, 63, &io) != -1 ||\n"
-         "      adm_s_obs_name(1, body, 8, NULL, 0, d, 64, NULL) != -1) return 41;\n"
-         "  io = -1; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != -1) return 42;\n"
-         "  io = 4; if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != -1 || io != 4) return 43;\n"
-         "  io = 0; if (adm_s_obs_name(1, body, 7, NULL, 0, d, 64, &io) != -1 || io != 0) return 44;\n"
-         "  if (adm_s_obs_name(1, body, -8, NULL, 0, d, 64, &io) != -1 || io != 0) return 45;\n"
-         "  for (int j = 0; j < 64; j++) if (d[j] != 0xa5) return 46;\n"
-         "  if (adm_s_obs_name(1, body, 8, NULL, 0, d, 64, &io) != 3 || io != 8 ||\n"
-         "      strcmp((char *)d, \"abc\") != 0) return 47;\n"
-         "  if (adm_s_obs_name(0, NULL, 10, NULL, 0, NULL, 0, NULL) != 0 ||\n"
-         "      adm_s_obs_name(0, ln, -1, NULL, 0, NULL, 0, NULL) != 0 ||\n"
-         "      adm_s_obs_name(0, ln, 10, NULL, 0, NULL, 0, NULL) != 1 ||\n"
-         "      adm_s_obs_name(0, ln, 10, ln, 10, NULL, 0, NULL) != 0 ||\n"
-         "      adm_s_obs_name(0, ln, 10, ln, -1, NULL, 0, NULL) != 1) return 48;\n"
-         "  if (adm_s_obs_name(0, ln, 10, (const uint8_t *)act, 64, NULL, 0, NULL) != 0 ||\n"
-         "      adm_s_obs_name(0, ln, 10, (const uint8_t *)act2, 64, NULL, 0, NULL) != 1) return 49;\n"
-         "  return 0;\n"
-         "}\n"))
 )
