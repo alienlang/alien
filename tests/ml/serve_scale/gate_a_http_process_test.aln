@@ -1,0 +1,464 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/serve_scale/gate_a_http_process_test.aln -- The HTTP/SSE and process suites of
+;;; Gate A, against a mock server and mock subtests. No GPU, no model weights, no Python.
+;;;
+;;; The mock server answers the same environment variables the real one does, so the soak
+;;; really runs 64 concurrent streaming requests with mid-stream aborts and the fault suite
+;;; really watches a server poison itself and then die on its host deadline. Every check
+;;; also gets planted defects for its main guards, including stubborn descendants, cancellation, trickling bodies and lost
+;;; logs. Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib tests/ml/serve_scale/gate_a_http_process_test.aln
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; Raise with a label at the first failed check.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "gate_a_http_process_test: " label))))
+
+;; The context is #(tmp gate mock-server mock-child cc-p).
+(def- build ((tmp str) (name str) (file str) (acr bool)) -> str !exec
+  (let* ((out (cat tmp "/" name))
+         (cmd (append (list "timeout" "-k" "2" "300" "build/alien")
+                      (append (if acr (list "--acr") nil)
+                              (list "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve"
+                                    "--file" file "--bin" out))))
+         (r (sh/exec-cmd cmd "")))
+    (require (fx= (at r 0) 0) (cat "cannot build " file ": " (at r 1) (at r 2)))
+    out))
+
+;; True when cc can really build a shared object, which is what the launch audit needs.
+(def- cc-works-p ((tmp str)) -> bool (!fs !exec)
+  (progn
+    (write-file (cat tmp "/probe.c") "int gate_probe(void) { return 1; }\n")
+    (fx= (at (sh/exec-cmd (list "cc" "-shared" "-fPIC" "-O2" (cat tmp "/probe.c")
+                                "-ldl" "-lpthread" "-o" (cat tmp "/probe.so")) "") 0) 0)))
+
+;; A fresh models directory for one case.
+(def- models-for ((c any) (name str)) -> str !fs
+  (let ((dir (cat (at c 0) "/" name)))
+    (sh/mkdir-p (cat dir "/Qwen3-8B"))
+    dir))
+
+;; A free port pair, from the mock server.
+(def- free-port ((c any)) -> i64 !exec
+  (or (s/parse-int-strict (s/trim (at (sh/exec-cmd (list (at c 2)) "") 1))) 0))
+
+;; The JSON request for one operation.
+(def- cfg-for ((c any) (op str) (models str) (extra any)) -> any !exec
+  (merge (map "op" op
+                          "python" (at c 3)
+                          "oracle" "gate_a_oracle.py"
+                          "models_dir" models
+                          "bin" (at c 2)
+                          "so" "libalien_serve_cuda.so"
+                          "port" (free-port c)
+                          "tp_devices" ""
+                          "skip_sanitizer" (j/SJFalse)
+                          "sanitizer_log_dir" (cat models "/logs")
+                          "sanitizer_max_rss_gib" 64.0
+                          "sanitizer_tools" "memcheck,racecheck"
+                          "compute_sanitizer" (at c 3)
+                          "page_size" 4096
+                          "gpu_ccs" (map "0" (vec 8 0) "1" (vec 8 0))
+                          "sample_text" " Tokyo.")
+                     extra (map-keys extra)))
+;; Run one operation and return #(status stdout stderr result-or-nil).
+(def- run-op ((c any) (op str) (models str) (env (list any)) (extra any))
+             -> any (!io !fs-ro !exec !try)
+  (let ((r (sh/exec-env env (list "timeout" "-k" "2" "300" (at c 1))
+                        (cat (j/encode (cfg-for c op models extra)) "\n"))))
+    (vec (at r 0) (at r 1) (at r 2) (result-of (s/split-lines (at r 1)) nil))))
+
+;; A map with the keys of extra applied over it.
+(def- merge ((m any) (extra any) (keys (list str))) -> any
+  (if (null keys) m (merge (put m (car keys) (get extra (car keys))) extra (cdr keys))))
+
+;; The GATE_JSON result of a run, or nil.
+(def- result-of ((lines (list str)) (found any)) -> any
+  (if (null lines)
+    found
+    (result-of (cdr lines)
+               (if (s/starts-with (car lines) "GATE_JSON:")
+                 (cdr (j/decode (sub (car lines) 10 (len (car lines)))))
+                 found))))
+
+;; An operation that must pass, returning its result.
+(def- passes ((c any) (op str) (models str) (env (list any)) (extra any) (label str))
+             -> any (!io !fs-ro !exec !try)
+  (let ((r (run-op c op models env extra)))
+    (require (and (fx= (at r 0) 0) (not (null (at r 3))))
+             (cat label " failed with " (str (at r 0)) ": " (at r 1) (at r 2)))
+    r))
+
+;; An operation that must fail and say why. A result on a failed run is itself a failure.
+(def- fails ((c any) (op str) (models str) (env (list any)) (extra any)
+             (needle str) (label str)) -> bool (!io !fs-ro !exec !try)
+  (let ((r (run-op c op models env extra)))
+    (require (and (fx= (at r 0) 1) (null (at r 3)) (s/contains (at r 2) needle))
+             (cat label " should have failed with '" needle "', got " (str (at r 0))
+                  ": " (at r 1) (at r 2)))))
+
+;; One planted server fault, as an environment.
+(def- fault ((name str)) -> (list any)
+  (list (cons "GATE_MOCK_FAULT" name)))
+
+;; Read a file the mocks recorded.
+(def- recorded ((path str)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file path)))
+    ((res/Ok x) x)
+    ((res/Err _e) "")))
+
+;; True when the recorded child pid is gone or a zombie.
+(def- child-dead-p ((pidfile str)) -> bool (!fs-ro !try)
+  (let* ((pid (s/trim (recorded pidfile)))
+         (stat (recorded (cat "/proc/" pid "/stat"))))
+    (and (not (equal pid "")) (or (equal stat "") (s/contains stat ") Z ")))))
+
+;; ---- Cases ----
+
+;; SIGTERM at a chosen point must end in cleanup and a nonzero exit. A marker file
+;; says when to send it; without one, the test waits a second.
+(def- cancelled ((c any) (op str) (models str) (env (list any)) (extra any)
+                 (marker str) (pidfile str) (label str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cfg (cat models "/cfg.json")))
+    (write-file cfg (cat (j/encode (cfg-for c op models extra)) "\n"))
+    (let ((r (sh/exec-env env
+                          (list "/bin/sh" "-c"
+                                "\"$1\" < \"$2\" > \"$3\" 2>&1 & p=$!; if [ -n \"$4\" ]; then n=0; while [ ! -e \"$4\" ] && [ $n -lt 4000 ]; do sleep 0.005; n=$((n+1)); done; else sleep 1; fi; kill -TERM $p; wait $p; echo rc=$?"
+                                "_" (at c 1) cfg (cat models "/out") marker) "")))
+      (require (and (s/contains (at r 1) "rc=1") (child-dead-p pidfile))
+               (cat label ": " (at r 1) (recorded (cat models "/out")))))))
+;; Cancellation in a request, in startup polling and in the post-smoke settle.
+(def- check-cancellation ((c any)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((m (models-for c "cancel")))
+    (cancelled c "smoke_http" m (fault "slow") (map) "" (cat m "/Qwen3-8B/child.pid")
+               "cancellation in a slow request"))
+  (let ((m (models-for c "cancel-start")))
+    (cancelled c "smoke_http" m (fault "no_health") (map) (cat m "/Qwen3-8B/child.pid")
+               (cat m "/Qwen3-8B/child.pid") "cancellation during startup polling"))
+  (let ((m (models-for c "cancel-settle")))
+    (cancelled c "smoke_http" m (fault "settle_child") (map) (cat m "/Qwen3-8B/answered")
+               (cat m "/Qwen3-8B/child.pid") "cancellation after the last answer")))
+;; The live-server half of smoke, and the defects it must catch.
+(def- check-smoke ((c any)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((r (passes c "smoke_http" (models-for c "smoke") nil (map) "smoke"))
+         (v (at r 3)))
+    (require (s/contains (at r 1) "[PASS] Gate A smoke: Qwen3-8B TP=2 parity=0 bits, server ready=")
+             "smoke pass line")
+    (require (equal (get v "sample_text") " Tokyo.") "smoke sample text")
+    (require (f64> (num (get v "ready_ms")) 0.0) "smoke ready time")
+    (fails c "smoke_http" (models-for c "smoke-bad") (fault "bad_completion") (map)
+           "Bad completion" "smoke with an incoherent completion")
+    (fails c "smoke_http" (models-for c "smoke-exit") (fault "exit_early") (map)
+           "Server exited early rc=7" "smoke with a server that dies")
+    (fails c "smoke_http" (models-for c "smoke-metrics") (fault "bad_metrics") (map)
+           "Missing metric" "smoke without a required metric")
+    (fails c "smoke_http" (models-for c "smoke-died") (fault "die_after") (map)
+           "Server exited during the checks" "a server that dies after answering")
+    (fails c "smoke_http" (models-for c "smoke-exit0") (fault "exit0_after") (map)
+           "Server exited during the checks (rc=0)" "a clean exit still wasn't requested")
+    (let ((models (models-for c "smoke-child")))
+      (passes c "smoke_http" models (fault "stubborn_child") (map) "smoke with a stubborn child")
+      (require (child-dead-p (cat models "/Qwen3-8B/child.pid"))
+               "teardown killed the child that ignored SIGTERM"))
+    (let ((models (models-for c "exit-child")))
+      (fails c "smoke_http" models (fault "exit_child") (map)
+             "Server exited early" "a dead leader with a live child")
+      (require (child-dead-p (cat models "/Qwen3-8B/child.pid"))
+               "startup failure killed the surviving child"))
+    (fails c "smoke_http" (models-for c "smoke-nothttp") (fault "bad_status") (map)
+           "HTTP request to /v1/completions failed" "a NOTHTTP status line")
+    (let* ((models (models-for c "smoke-exit7")) (wrapper (cat models "/server.sh")))
+      (write-file wrapper "#!/bin/sh\ntrap 'exit 7' TERM\n\"$GATE_MOCK_BIN\" \"$@\" &\nwait $!\n")
+      (sh/exec-cmd (list "chmod" "+x" wrapper) "")
+      (fails c "smoke_http" models (list (cons "GATE_MOCK_BIN" (at c 2))) (map "bin" wrapper)
+             "Server exited during the checks (rc=7)" "a leader whose reaped status is its own"))
+    (check-cancellation c)))
+
+;; A JSON number as a float.
+(def- num ((v any)) -> f64
+  (if (fixnump v) (f64 v) v))
+
+;; The soak, including exactly what it sent at the edges of its prompt mix.
+(def- check-soak ((c any)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((models (models-for c "soak"))
+         (r (passes c "soak" models nil (map) "soak"))
+         (v (at r 3))
+         (first-req (cdr (j/decode (recorded (cat models "/Qwen3-8B/req-1000.json")))))
+         (abort-req (cdr (j/decode (recorded (cat models "/Qwen3-8B/req-1007.json")))))
+         (odd (cdr (j/decode (recorded (cat models "/Qwen3-8B/req-1001.json"))))))
+    (require (and (fx= (get v "ok_reqs") 56) (fx= (get v "aborted_reqs") 8)
+                  (fx= (get v "kv_total") 256) (fx= (get v "evictions") 7))
+             (cat "soak counts: " (j/encode v)))
+    (require (s/contains (at r 1) "ok=56/56 (100% HTTP 200), aborts=8") "soak pass line")
+    (require (and (fx= (len (sys-readdir (cat models "/Qwen3-8B"))) 65)
+                  (equal (recorded (cat models "/Qwen3-8B/reused")) "1"))
+             "the soak sent 64 requests and reused connections")
+    (require (and (s/starts-with (get first-req "prompt")
+                                 "[soak-0] Distributed tensor-parallel LLM serving")
+                  (fx= (get first-req "max_tokens") 32)
+                  (j/json-true-p (get first-req "stream")))
+             "soak request 0 shares the long prefix")
+    (require (fx= (get abort-req "max_tokens") 128) "an aborting request asks for 128 tokens")
+    (require (and (s/starts-with (get odd "prompt") "[soak-1] Unique context ")
+                  (f64= (num (get odd "temperature")) 0.7))
+             "soak request 1 is unique and stochastic")
+    (fails c "soak" (models-for c "soak-done") (fault "missing_done") (map)
+           "missing [DONE]" "soak without [DONE]")
+    (fails c "soak" (models-for c "soak-second") (fault "second_request") (map)
+           "missing [DONE]" "a server that breaks the second request of a connection")
+    (fails c "soak" (models-for c "soak-abort503") (fault "abort_503") (map)
+           "wasn't a valid HTTP 200" "a bodyless 503 can't count as an abort")
+    (fails c "soak" (models-for c "soak-abort-done") (fault "abort_complete") (map)
+           "wasn't cut off mid-stream" "a short complete chunked stream can't count as an abort")
+    (fails c "soak" (models-for c "soak-abort-cl") (fault "abort_cl") (map)
+           "wasn't cut off mid-stream" "a complete Content-Length body can't count as an abort")
+    (fails c "soak" (models-for c "soak-abort-bad-cl") (fault "abort_bad_cl") (map)
+           "invalid Content-Length" "a bad Content-Length can't pass for a missing one")
+    (fails c "soak" (models-for c "soak-abort-no-cl") (fault "abort_bad_cl_blank") (map)
+           "invalid Content-Length" "a blank Content-Length can't pass for a missing one")
+    (fails c "soak" (models-for c "soak-leak") (fault "kv_leak") (map)
+           "Leaked active_priv blocks" "soak with a leaked KV block")
+    (fails c "soak" (models-for c "soak-kv") (fault "kv_violation") (map)
+           "KV conservation violation" "soak with blocks missing")
+    (fails c "soak" (models-for c "soak-15") (fault "false15") (map)
+           "False -15" "soak with a false -15 in the server log")
+    (fails c "soak" (models-for c "soak-lost") (fault "lost_log") (map)
+           "False -15" "a lost log name can't hide a -15")
+    (fails c "soak" (models-for c "soak-wrap") (fault "kv_wrap") (map)
+           "KV counter out of range" "KV counters that wrap to 256")
+    (fails c "soak" (models-for c "soak-trunc") (fault "truncated_log") (map)
+           "False -15" "truncating the old log name can't hide a -15")
+    (fails c "soak" (models-for c "soak-zz") (fault "bad_chunk_crlf") (map)
+           "HTTP request to /v1/completions failed" "ZZ where a chunk CRLF belongs")
+    (let ((m (models-for c "soak-cancel")))
+      (cancelled c "soak" m (fault "soak_slow") (map) (cat m "/Qwen3-8B/req-1007.json")
+                 (cat m "/Qwen3-8B/child.pid") "cancellation during the soak"))
+    (let ((models (models-for c "soak-chunk-abort")))
+      (passes c "soak" models (fault "chunk_abort") (map) "chunked soak abort point")
+      (require (equal (recorded (cat models "/Qwen3-8B/aborted-early")) "")
+               "abort clients waited for decoded chunks, not framing"))
+    (let ((models (models-for c "soak-abort")))
+      (passes c "soak" models (fault "abort_probe") (map) "soak abort point")
+      (require (equal (recorded (cat models "/Qwen3-8B/aborted-early")) "")
+               "abort clients waited for two body events"))))
+
+;; Routing orchestration. The recorded environment is the point: each subtest must get
+;; its own forced transport and nothing left over from the one before it.
+(def- check-routing ((c any)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((models (models-for c "routing"))
+         (r (passes c "routing_perturb" models nil (map) "routing"))
+         (log (recorded (cat models "/subtests.log"))))
+    (require (s/contains (at r 1) "7 transport/schedule cells bit-exact under 500us jitter")
+             "routing pass line")
+    (require (and (s/contains log "routing_matrix jitter=500 no_p2p= ")
+                  (s/contains log "no_p2p jitter=250 no_p2p=1")
+                  (s/contains log "no_dma_qual jitter= no_p2p= no_dma=1")
+                  (s/contains log "bucket=48")
+                  (s/contains log "gen=2147483645")
+                  (s/contains log "gen=4294967293"))
+             (cat "routing subtest environments:\n" log))
+    (fails c "routing_perturb" (models-for c "routing-fail")
+           (list (cons "GATE_MOCK_SUBTEST_FAIL" "no_p2p")) (map)
+           "Subtest no_p2p failed: expected rc=0, got rc=3" "routing with a dead subtest")
+    (fails c "routing_perturb" (models-for c "routing-notok")
+           (list (cons "GATE_MOCK_SUBTEST_NOTOK" "routing_matrix")) (map)
+           "routing_matrix jitter failed" "routing with a subtest that reports failure")
+    (let ((cli (passes c "sampler_cli" (models-for c "cli") nil (map) "sampler CLI")))
+      (require (fx= (get (at cli 3) "cli_tp4_rc") 2) "the server rejects --tp 4 with 2"))
+    (let* ((one (passes c "subtest" (models-for c "one") nil
+                        (map "subtest" (map "name" "b24_min_bucket48_32b"
+                                            "env" (map "ALIEN_SERVE_TEST_MIN_BUCKET" "48")
+                                            "expect_rc" 0 "timeout_s" 30))
+                        "one isolated subtest"))
+           (v (at one 3)))
+      (require (and (fx= (get v "rc") 0) (j/json-true-p (get (get v "result") "ok")))
+               "an isolated subtest reports its result"))
+    (passes c "subtest" (models-for c "early-bad")
+            (list (cons "GATE_MOCK_EARLY_BAD" "1"))
+            (map "subtest" (map "name" "x" "env" (map) "expect_rc" 0 "timeout_s" 30))
+            "only the last SUBTEST_JSON counts")
+    (fails c "subtest" (models-for c "subtest-signal")
+           (list (cons "GATE_MOCK_SUBTEST_SIGNAL" "x"))
+           (map "subtest" (map "name" "x" "env" (map) "expect_rc" 0 "timeout_s" 30))
+           "got rc=-15" "a TERM-killed subtest reports -15")
+    (fails c "subtest" (models-for c "subtest-143")
+           (list (cons "GATE_MOCK_SUBTEST_EXIT143" "x"))
+           (map "subtest" (map "name" "x" "env" (map) "expect_rc" 0 "timeout_s" 30))
+           "got rc=143" "an ordinary exit 143 stays 143")
+    (fails c "sampler_cli" (models-for c "cli-ok") (fault "cli_ok") (map)
+           "Expected CLI --tp 4 exit code 2" "a server that accepts --tp 4")))
+
+;; Both fault halves, with the timing bounds checked on the reported numbers too.
+(def- check-fault ((c any)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((r (passes c "fault_injection" (models-for c "fault") nil (map) "fault injection"))
+         (v (at r 3))
+         (coll (get v "collective_timeout"))
+         (stall (get v "non_collective_stall")))
+    (require (and (fx= (get coll "sse_status") 200) (fx= (get coll "health_status") 503)
+                  (fx= (get coll "pre_header_status") 503)
+                  (fx= (get (get coll "cabi") "wrc") -300))
+             (cat "collective timeout result: " (j/encode v)))
+    (require (and (fx= (get stall "exit_code") 1)
+                  (not (f64< (num (get stall "exit_ms")) 1080.0))
+                  (f64< (num (get stall "exit_ms")) 1500.0))
+             (cat "stall timing: " (j/encode v)))
+    (fails c "fault_injection" (models-for c "fault-done") (fault "poison_done") (map)
+           "Poisoned SSE must NOT send [DONE]" "a poisoned stream that ends politely")
+    (fails c "fault_injection" (models-for c "fault-early") (fault "hang_early") (map)
+           "fired before host deadline + drain" "a stall that escalates too early")
+    (fails c "fault_injection" (models-for c "fault-trickle") (fault "trickle") (map)
+           "exceeded its total deadline" "a trickling collective response")))
+
+;; Sanitizer orchestration on both AWQ dispatches, plus the defects.
+(def- check-sanitizer ((c any)) -> bool (!io !fs !fs-ro !exec !try)
+  (fails c "sanitizer" (models-for c "san-missing") nil
+         (map "compute_sanitizer" "/nonexistent/compute-sanitizer")
+         "compute-sanitizer not found" "a sanitizer that is not there")
+  (let ((m (models-for c "san-cancel")))
+    (cancelled c "sanitizer" m (list (cons "GATE_MOCK_CS_FAULT" "cs_slow_child"))
+               (map "sanitizer_tools" "memcheck")
+               (cat m "/logs/sanitizer_memcheck.log.childpid")
+               (cat m "/logs/sanitizer_memcheck.log.childpid")
+               "cancellation during sanitizer polling"))
+  (if (not (at c 4))
+    (progn (print "[SKIP] gate_a_http_process sanitizer: cc cannot build a shared object") t)
+    (let* ((models (models-for c "san"))
+           (r (passes c "sanitizer" models nil (map) "sanitizer"))
+           (v (at r 3))
+           (cmd (recorded (cat models "/logs/sanitizer_racecheck_Qwen3-8B_k_rmsnorm.log.cmd")))
+           (log (recorded (cat models "/subtests.log"))))
+      (require (fx= (len (map-keys v)) 32)
+               (cat "sanitizer runs: " (str (len (map-keys v)))))
+      (require (and (has v "memcheck")
+                    (j/json-null-p (get (get v "memcheck") "matched_launches"))
+                    (fx= (get (get v "racecheck_Qwen3-8B_k_rmsnorm") "matched_launches") 3)
+                    (has v "racecheck_Qwen3-32B-AWQ_k_awq_dequant_to_bf16")
+                    (not (has v "racecheck_Qwen3-32B-AWQ_k_awq_hopper_wgmma_bn64_16")))
+               "the SM80 manifest, with launch counts")
+      (require (and (s/contains cmd "--kernel-name regex=^k_rmsnorm$")
+                    (s/contains cmd "--launch-count 6")
+                    (s/contains cmd "--error-exitcode 99"))
+               (cat "the racecheck command: " cmd))
+      (require (and (s/contains log "preload=spy") (s/contains log "threaded=1")
+                    (s/contains log "engines=tp1"))
+               (cat "the audit and sanitizer environments:\n" log))
+      (let* ((h (passes c "sanitizer" (models-for c "san-hopper") nil
+                        (map "sanitizer_tools" "racecheck"
+                             "gpu_ccs" (map "0" (vec 9 0) "1" (vec 9 0)))
+                        "Hopper sanitizer"))
+             (hv (at h 3)))
+        (require (and (has hv "racecheck_Qwen3-32B-AWQ_k_awq_hopper_wgmma_bn64_16")
+                      (not (has hv "racecheck_Qwen3-32B-AWQ_k_awq_dequant_to_bf16")))
+                 "the Hopper manifest when every rank is Hopper"))
+      (let* ((h (passes c "sanitizer" (models-for c "san-mixed")
+                        (list (cons "GATE_MOCK_CS_FAULT" "audit_sm80"))
+                        (map "sanitizer_tools" "racecheck"
+                             "gpu_ccs" (map "0" (vec 9 0) "1" (vec 9 0)))
+                        "Hopper ranks with an SM80 audit"))
+             (hv (at h 3)))
+        (require (has hv "racecheck_Qwen3-32B-AWQ_k_awq_dequant_to_bf16")
+                 "an audit with no Hopper launch keeps the SM80 manifest"))
+      (fails c "sanitizer" (models-for c "san-errors")
+             (list (cons "GATE_MOCK_CS_FAULT" "errors")) (map "sanitizer_tools" "memcheck")
+             "non-zero sanitizer findings" "memcheck errors")
+      (fails c "sanitizer" (models-for c "san-nosummary")
+             (list (cons "GATE_MOCK_CS_FAULT" "no_summary")) (map "sanitizer_tools" "memcheck")
+             "non-zero sanitizer findings" "a sanitizer log with no summary")
+      (fails c "sanitizer" (models-for c "san-rc99")
+             (list (cons "GATE_MOCK_CS_FAULT" "cs_rc99")) (map "sanitizer_tools" "memcheck")
+             "failed rc=99" "a sanitizer that exits 99")
+      (fails c "sanitizer" (models-for c "san-zero")
+             (list (cons "GATE_MOCK_CS_FAULT" "zero_kernels")) (map "sanitizer_tools" "racecheck")
+             "reported 0 matching kernels" "racecheck over no kernels")
+      (fails c "sanitizer" (models-for c "san-audit")
+             (list (cons "GATE_MOCK_CS_FAULT" "audit_missing_kernel"))
+             (map "sanitizer_tools" "racecheck")
+             "FAIL-CLOSED 0 matching CUDA kernel launches" "a kernel that never launched")
+      (fails c "sanitizer" (models-for c "san-rss")
+             (list (cons "GATE_MOCK_CS_FAULT" "slow"))
+             (map "sanitizer_tools" "memcheck" "sanitizer_max_rss_gib" 0.0001)
+             "aborted by watchdog" "a sanitizer child over its memory limit")
+      (fails c "sanitizer" (models-for c "san-covered")
+             (list (cons "GATE_MOCK_CS_FAULT" "no_covered")) (map "sanitizer_tools" "memcheck")
+             "failed rc=0" "a sanitizer result without coverage")
+      (fails c "sanitizer" (models-for c "san-huge")
+             (list (cons "GATE_MOCK_CS_FAULT" "huge_count")) (map "sanitizer_tools" "memcheck")
+             "non-zero sanitizer findings" "a count too large for a fixnum")
+      (let ((models (models-for c "san-child")))
+        (passes c "sanitizer" models (list (cons "GATE_MOCK_CS_FAULT" "cs_child"))
+                (map "sanitizer_tools" "memcheck") "sanitizer with a stubborn child")
+        (require (child-dead-p (cat models "/logs/sanitizer_memcheck.log.childpid"))
+                 "sanitizer teardown killed its surviving child")))))
+
+
+;; A skipped sanitizer needs no compiler, and a compiler failure belongs to the
+;; suites that needed it rather than stopping the whole report.
+(def- check-driver ((c any)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (not (sh/which "python3"))
+    (progn (print "[SKIP] gate_a_http_process driver: python3 not found") t)
+    (let* ((root (cat (at c 0) "/driver")) (stubs (cat root "/stubs")))
+      (sh/mkdir-p (cat root "/bench/ml/serve_scale"))
+      (sh/mkdir-p (cat stubs "/safetensors"))
+      (sh/exec-cmd (list "cp" "bench/ml/serve_scale/gate_a_oracle.py"
+                         (cat root "/bench/ml/serve_scale/gate_a_oracle.py")) "")
+      (sh/exec-cmd (list "cp" "bench/ml/_bench_common.py" (cat root "/bench/ml/_bench_common.py")) "")
+      (let ((stub "class _X:\n def __getattr__(self,n): return _X()\n def __call__(self,*a,**k): return _X()\nAutoModelForCausalLM=_X(); AutoTokenizer=_X(); __version__='stub'\n"))
+        (write-file (cat stubs "/torch.py") stub)
+        (write-file (cat stubs "/numpy.py") stub)
+        (write-file (cat stubs "/transformers.py") stub))
+      (write-file (cat stubs "/safetensors/__init__.py") "def safe_open(*a,**k): pass\n")
+      (write-file (cat stubs "/safetensors/torch.py") "def save_file(*a,**k): pass\n")
+      (let* ((run (lambda (suites out)
+                    (sh/exec-env (list (cons "PYTHONPATH" stubs) (cons "ALIEN_ROOT" "/nonexistent"))
+                                 (list "python3" (cat root "/bench/ml/serve_scale/gate_a_oracle.py")
+                                       "--suite" suites "--skip-sanitizer" "--keep-going"
+                                       "--out" out) "")))
+             (skip (run "sanitizer" (cat root "/skip.json")))
+             (mixed (run "sanitizer,soak" (cat root "/mixed.json"))))
+        (require (and (fx= (at skip 0) 0) (s/contains (recorded (cat root "/skip.json")) "\"skipped\":true"))
+                 (cat "skipped sanitizer without a compiler: " (at skip 1) (at skip 2)))
+        (require (and (fx= (at mixed 0) 1)
+                      (s/contains (recorded (cat root "/mixed.json")) "\"skipped\":true")
+                      (s/contains (recorded (cat root "/mixed.json")) "build/alien not found"))
+                 (cat "compiler failure recorded per suite: " (at mixed 1) (at mixed 2)))
+        (let* ((models (models-for c "driver-cancel"))
+               (r (sh/exec-env (list (cons "PYTHONPATH" stubs)
+                                     (cons "ALIEN_GATE_A_HTTP_BIN" (at c 1))
+                                     (cons "GATE_MOCK_FAULT" "soak_slow"))
+                               (list "/bin/sh" "-c"
+                                     "python3 \"$1\" --suite soak --models-dir \"$2\" --bin \"$3\" --so \"$3\" --port \"$4\" > \"$2/out\" 2>&1 & p=$!; n=0; while [ ! -e \"$2/Qwen3-8B/req-1007.json\" ] && [ $n -lt 4000 ]; do sleep 0.005; n=$((n+1)); done; kill -TERM $p; wait $p; echo rc=$?"
+                                     "_" (cat root "/bench/ml/serve_scale/gate_a_oracle.py") models
+                                     (at c 2) (str (free-port c))) "")))
+          (require (and (s/contains (at r 1) "rc=143")
+                        (child-dead-p (cat models "/Qwen3-8B/child.pid")))
+                   (cat "the Python driver forwards TERM and waits: " (at r 1)
+                        (recorded (cat models "/out")))))))))
+
+;; Entry. The suite needs /proc and setsid, which is where the real server runs too.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (and (sh/file-p "/proc/self/stat") (sh/which "setsid") (sh/which "timeout")))
+    (progn (print "[SKIP] gate_a_http_process_test: needs Linux with /proc, setsid and timeout") 0)
+    (let* ((tmp (or (sh/mktemp-dir "as_gate_test") (error "cannot create a test directory")))
+           (c (vec tmp
+                   (build tmp "gate" "bench/ml/serve_scale/gate_a_http_process.aln" t)
+                   (build tmp "mock_server" "tests/ml/serve_scale/gate_a_mock_server.aln" t)
+                   (build tmp "mock_child" "tests/ml/serve_scale/gate_a_mock_child.aln" nil)
+                   (cc-works-p tmp)))
+           (r (rio/try-result
+                (lambda () -> bool
+                  (check-smoke c)
+                  (check-soak c)
+                  (check-routing c)
+                  (check-fault c)
+                  (check-sanitizer c)
+                  (check-driver c)
+                  (fails c "nonsense" (models-for c "nonsense") nil (map)
+                         "unknown Gate A operation" "an operation nobody defined")))))
+      (sh/rm-rf tmp)
+      (match r
+        ((res/Ok _v) (print "gate_a_http_process_test: PASS") 0)
+        ((res/Err e) (print-err e) 1)))))

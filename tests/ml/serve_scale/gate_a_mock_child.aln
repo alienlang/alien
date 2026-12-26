@@ -1,0 +1,145 @@
+;;; tests/ml/serve_scale/gate_a_mock_child.aln -- Stand-ins for the oracle subtests and for
+;;; compute-sanitizer, for gate_a_http_process_test.aln.
+;;;
+;;; Called as the Python interpreter, it answers one --subtest the way gate_a_oracle.py
+;;; does, with a SUBTEST_JSON line, and it records the environment it was given so the test
+;;; can prove each subtest got its own forced transport. When the launch audit preloads
+;;; its spy, the mock writes the counts file the spy would have written. Called as
+;;; compute-sanitizer, it runs the command after its own flags and writes a sanitizer log.
+;;; GATE_MOCK_CS_FAULT and GATE_MOCK_SUBTEST_FAIL plant one defect at a time.
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; The value after a flag, or "".
+(def- opt ((args (list str)) (name str)) -> str
+  (cond ((or (null args) (null (cdr args))) "")
+        ((equal (car args) name) (cadr args))
+        (t (opt (cdr args) name))))
+
+;; An environment variable, or "".
+(def- env-or ((name str)) -> str !exec
+  (or (sh/getenv name) ""))
+
+;; Every kernel the real engine launches, for the launch audit.
+(def- kernels () -> (list str)
+  (list "k_add_multi_only" "k_add_multi_rmsnorm" "k_add_rmsnorm" "k_apply_block_deltas"
+        "k_awq_dequant_to_bf16" "k_awq_gemv_m1_hfma2_indep_2" "k_awq_gemv_m1_hfma2_indep_4"
+        "k_awq_gemv_m1_hfma2_sm90a_2" "k_awq_hopper_wgmma_bn128_128"
+        "k_awq_hopper_wgmma_bn128_128_sk" "k_awq_hopper_wgmma_bn64_16"
+        "k_awq_hopper_wgmma_bn64_32" "k_awq_hopper_wgmma_bn64_64" "k_awq_marlin_outer128_2"
+        "k_awq_marlin_outer128_bn64_1" "k_awq_marlin_outer128_bn64_3" "k_awq_marlin_v4_4blk"
+        "k_awq_marlin_v7_bn64_4" "k_bf16_gemv_tc_1_2" "k_bf16_gemv_tc_1_4" "k_bf16_gemv_tc_2_2"
+        "k_bf16_gemv_tc_64x64" "k_detect_shared_prefix" "k_embed_tokens"
+        "k_gather_final_rmsnorm_ro" "k_gqa_flash_decode_cascade" "k_gqa_flash_decode_reduce"
+        "k_gqa_flash_decode_splitk" "k_local_argmax_row" "k_marlin_splitk_reduce"
+        "k_paged_flash_prefill_gqa4" "k_paged_flash_prefill_gqa8" "k_qknorm_rope_kv_scatter"
+        "k_reduce_global_argmax" "k_rmsnorm" "k_sample_rows" "k_tp_ar_add_rmsnorm"
+        "k_tp_embed_tokens"))
+
+;; Launch counts, with a kernel dropped when the test plants that defect.
+(def- counts ((names (list str)) (fault str) (m any)) -> any
+  (if (null names)
+    m
+    (let ((k (car names)))
+      (counts (cdr names) fault
+              (if (or (and (equal fault "audit_missing_kernel") (equal k "k_rmsnorm"))
+                      (and (equal fault "audit_sm80")
+                           (or (s/starts-with k "k_awq_hopper_wgmma_")
+                               (s/starts-with k "k_awq_gemv_m1_hfma2_sm90a_"))))
+                m
+                (put m k 3))))))
+
+;; The result one subtest reports.
+(def- result-for ((name str)) -> any !exec
+  (cond ((equal name "routing_matrix")
+         (map "ok" (j/SJTrue) "cells" (vec "a" "b" "c" "d" "e" "f" "g")))
+        ((equal name "cabi_collective_timeout")
+         (map "ok" (j/SJTrue) "wrc" -300 "rc2" -301 "elapsed_ms" 410.5))
+        ((equal name "racecheck_step")
+         (map "ok" (j/SJTrue) "covered" (vec "P2PFused_B1") "model" (env-or "AS_RACECHECK_MODEL")))
+        ((equal name "sanitizer_step")
+         (if (equal (env-or "GATE_MOCK_CS_FAULT") "no_covered")
+           (map "ok" (j/SJTrue))
+           (map "ok" (j/SJTrue) "covered" (vec "P2PFused_B1" "HostFused_B1"))))
+        (t (map "ok" (j/SJTrue) "subtest" name))))
+
+;; Answer one oracle subtest.
+(def- subtest ((args (list str))) -> i64 (!io !fs !exec !try)
+  (let* ((name (opt args "--subtest"))
+         (fault (env-or "GATE_MOCK_CS_FAULT"))
+         (audit (env-or "AS_LAUNCH_AUDIT_OUT")))
+    (append-file (cat (opt args "--models-dir") "/subtests.log")
+                 (cat name
+                      " jitter=" (env-or "ALIEN_SERVE_TEST_JITTER_US")
+                      " no_p2p=" (env-or "ALIEN_SERVE_TEST_FORCE_NO_P2P")
+                      " no_dma=" (env-or "ALIEN_SERVE_TEST_FORCE_NO_DMA_QUAL")
+                      " bucket=" (env-or "ALIEN_SERVE_TEST_MIN_BUCKET")
+                      " gen=" (env-or "ALIEN_SERVE_TEST_SEED_LOGITS_GEN")
+                      " model=" (env-or "AS_RACECHECK_MODEL")
+                      " engines=" (env-or "AS_RACECHECK_ENGINES")
+                      " preload=" (if (s/contains (env-or "LD_PRELOAD") "_launch_spy.so") "spy" "")
+                      " threaded=" (env-or "ALIEN_SERVE_TEST_THREADED_GRAPH_LAUNCH")
+                      " port=" (opt args "--port") "\n"))
+    ;; The real spy is preloaded into this process and its destructor overwrites the
+    ;; counts file with the launches it saw, which is none. A short-lived watcher puts
+    ;; the mock counts back after this process exits; it holds the stderr pipe open, so
+    ;; the caller cannot read the file before the watcher has finished.
+    (if (and (not (equal audit "")) (not (equal fault "audit_no_file")))
+      (progn
+        (write-file (cat audit ".mock") (cat (j/encode (counts (kernels) fault (map))) "\n"))
+        (proc-spawn (list "/usr/bin/env" "-u" "LD_PRELOAD" "/bin/sh" "-c" "sleep 0.3; cp \"$1\" \"$2\"" "_" (cat audit ".mock") audit))))
+    (cond ((equal (env-or "GATE_MOCK_SUBTEST_EXIT143") name) 143)
+          ((equal (env-or "GATE_MOCK_SUBTEST_SIGNAL") name)
+           (sh/exec-cmd (list "/bin/sh" "-c" "kill -TERM $PPID") "") 0)
+          ((equal (env-or "GATE_MOCK_SUBTEST_FAIL") name)
+           (print-err (cat "mock subtest " name " blew up")) 3)
+          ((equal (env-or "GATE_MOCK_SUBTEST_NOTOK") name)
+           (print "SUBTEST_JSON:{\"ok\":false}") 0)
+          (t (print (cat "some engine noise\n"
+                         (if (equal (env-or "GATE_MOCK_EARLY_BAD") "1") "SUBTEST_JSON:{bad\n" "")
+                         "SUBTEST_JSON:" (j/encode (result-for name))))
+             0))))
+
+;; The command after compute-sanitizer's own flags.
+(def- after-flags ((args (list str))) -> (list str)
+  (cond ((null args) nil)
+        ((member (car args) (list "--tool" "--error-exitcode" "--log-file" "--print-limit"
+                                  "--racecheck-report" "--kernel-name" "--launch-count"))
+         (after-flags (cddr args)))
+        (t args)))
+
+;; Run as compute-sanitizer: run the command, pass its output through, write the log.
+(def- sanitizer ((args (list str))) -> i64 (!io !fs !exec)
+  (let* ((tool (opt args "--tool"))
+         (log (opt args "--log-file"))
+         (fault (env-or "GATE_MOCK_CS_FAULT"))
+         (r (progn (if (equal fault "cs_slow_child")
+                     (proc-spawn (list "/bin/sh" "-c" "trap \"\" TERM; echo $$ > \"$1\"; while :; do sleep 1; done"
+                                       "_" (cat log ".childpid"))))
+                   (if (member fault (list "slow" "cs_slow_child"))
+                     (sh/exec-cmd (list "sleep" (if (equal fault "slow") "3" "30")) ""))
+                   (sh/exec-cmd (after-flags args) ""))))
+    (if (equal fault "cs_child")
+      (proc-spawn (list "/bin/sh" "-c" "trap \"\" TERM; echo $$ > \"$1\"; while :; do sleep 1; done"
+                        "_" (cat log ".childpid"))))
+    (write-stdout (at r 1))
+    (append-file (cat log ".cmd") (cat (s/join-nonempty args " ") "\n"))
+    (write-file log
+                (cond ((equal fault "no_summary") "compute-sanitizer said nothing useful\n")
+                      ((equal fault "zero_kernels")
+                       "0 kernels were instrumented\nRACECHECK SUMMARY: 0 hazards (0 errors, 0 warnings)\n")
+                      ((equal fault "huge_count") "ERROR SUMMARY: 2305843009213693952 errors\n")
+                      ((equal fault "errors")
+                       (if (equal tool "racecheck")
+                         "RACECHECK SUMMARY: 2 hazards (0 errors, 0 warnings)\n"
+                         "ERROR SUMMARY: 1 errors\n"))
+                      ((equal tool "racecheck")
+                       "RACECHECK SUMMARY: 0 hazards (0 errors, 0 warnings)\n")
+                      (t "ERROR SUMMARY: 0 errors\n")))
+    (if (equal fault "cs_rc99") 99 (at r 0))))
+
+;; Entry.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (not (equal (opt args "--tool") "")) (sanitizer args) (subtest args))))

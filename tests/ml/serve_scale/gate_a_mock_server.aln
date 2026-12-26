@@ -1,0 +1,253 @@
+;;; tests/ml/serve_scale/gate_a_mock_server.aln -- A stand-in for the compiled AlienServe
+;;; server, for gate_a_http_process_test.aln. It needs no GPU and no model weights.
+;;;
+;;; The server behaves from the same environment variables the real one does, so the Gate A
+;;; fault suite can drive it without knowing it is a mock: ALIEN_SERVE_TEST_STALL_RANK1_MS
+;;; makes the first completion poison the engine, and ALIEN_SERVE_TEST_HANG_MS makes it print
+;;; the fatal drain line after the host deadline and exit 1. GATE_MOCK_FAULT plants one
+;;; defect at a time (missing_done, kv_leak, kv_violation, false15, bad_completion,
+;;; poison_done, hang_early, no_health, exit_early) so the test can prove each check bites.
+;;; Compile with --acr.
+(import acr_net :as net)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; Sleep.
+(def- nap ((ms i64)) -> bool !actors
+  (progn (recv-match ((:after ms) nil)) t))
+
+;; The value after a flag, or "".
+(def- opt ((args (list str)) (name str)) -> str
+  (cond ((or (null args) (null (cdr args))) "")
+        ((equal (car args) name) (cadr args))
+        (t (opt (cdr args) name))))
+
+;; True when a flag is present.
+(def- has-opt ((args (list str)) (name str)) -> bool
+  (not (null (member name args))))
+
+;; Read a request up to the end of its body.
+(def- read-request ((fd i64) (text str)) -> str !io
+  (let* ((end (string-find text "\r\n\r\n" 0))
+         (at-size (string-find (string-downcase text) "content-length: " 0))
+         (size (if (or (fx< end 0) (fx< at-size 0))
+                 0
+                 (or (s/parse-int-strict
+                       (s/trim (sub text (fx+ at-size 16) (string-find text "\r" at-size)))) 0))))
+    (if (and (fx>= end 0) (fx>= (len text) (fx+ (fx+ end 4) size)))
+      text
+      (let ((data (net/acr-tcp-read-opt fd 65536 10000)))
+        (if (or (null data) (equal data "")) text (read-request fd (cat text data)))))))
+
+;; An HTTP response around a body.
+(def- response ((status i64) (kind str) (body str)) -> str
+  (cat "HTTP/1.1 " (str status) " X\r\nContent-Type: " kind
+       "\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
+
+;; The mock is #(port model-dir fault mode).
+(def- state-file ((m any) (what str)) -> str
+  (cat (at m 1) "/" what "-" (str (at m 0))))
+
+;; True when a state file exists.
+(def- state-p ((m any) (what str)) -> bool !fs-ro
+  (sh/file-p (state-file m what)))
+
+;; The /health body.
+(def- health ((m any)) -> str !fs-ro
+  (j/encode (map "status" "ok" "tp_size" 2
+                 "poisoned" (if (state-p m "poison") (j/SJTrue) (j/SJFalse))
+                 "tp_transport" "p2p" "tp_graph_mode" 1 "mb_overlap" (j/SJTrue))))
+
+;; The /metrics body. The KV counters conserve 256 blocks unless a fault says otherwise.
+(def- metrics ((m any)) -> str !fs-ro
+  (let ((f (at m 2)))
+    (cat "alienserve_tp_size 2\n"
+         "alienserve_gpu_mem_bytes_total 160000000000\n"
+         (if (equal f "bad_metrics") "" "alienserve_tp_poisoned ") (if (state-p m "poison") "1" "0") "\n"
+         "alienserve_kv_blocks_total 256\n"
+         "alienserve_kv_blocks_free " (cond ((equal f "kv_leak") "199")
+                                            ((equal f "kv_violation") "190")
+                                            ((equal f "kv_wrap") "-1152921504606846976")
+                                            (t "200")) "\n"
+         "alienserve_kv_blocks_radix " (if (equal f "kv_wrap") "-1152921504606846720" "56") "\n"
+         "alienserve_kv_blocks_active_priv " (if (equal f "kv_leak") "1" "0") "\n"
+         "alienserve_kv_blocks_retired 0\n"
+         "alienserve_prefix_cache_evictions_total 7\n")))
+
+;; Record a completion body under its seed, so the test can check exactly what was sent.
+(def- record ((m any) (body str)) -> bool (!fs !try)
+  (let* ((d (j/decode body))
+         (seed (if (and (eq (car d) 'ok) (mapp (cdr d))) (get-or (cdr d) "seed" nil) nil)))
+    (if (null seed)
+      t
+      (progn (write-file (cat (at m 1) "/req-" (str seed) ".json") body) t))))
+
+;; Send text, ignoring a client that has already gone.
+(def- send-text ((fd i64) (text str)) -> bool !io
+  (progn (net/acr-tcp-write-opt fd text 10000) t))
+
+;; One byte every 250 ms, so only a total deadline can stop it.
+(def- trickle ((fd i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0) t (progn (nap 250) (send-text fd "x") (trickle fd (fx- n 1)))))
+
+;; A same-group child that ignores SIGTERM, recording its pid.
+(def- stubborn-child ((m any)) -> bool !exec
+  (progn (proc-spawn (list "/bin/sh" "-c"
+                           "trap \"\" TERM; echo $$ > \"$1\"; while :; do sleep 1; done"
+                           "_" (cat (at m 1) "/child.pid"))) t))
+
+;; A chunked stream whose size line arrives in two writes. An abort client that
+;; counts framing as body closes before the payload, which the probe records.
+(def- chunk-probe ((m any) (fd i64)) -> bool (!io !fs !actors)
+  (send-text fd "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+  (nap 20) (send-text fd "9") (nap 100) (send-text fd "\r\n") (nap 100)
+  (if (equal (net/acr-tcp-read-opt fd 1 10) "")
+    (write-file (cat (at m 1) "/aborted-early") "1"))
+  (send-text fd "data: a\n\n\r\n9\r\ndata: b\n\n\r\n")
+  (nap 80) (send-text fd "0\r\n\r\n"))
+;; A chunked stream with ZZ where the chunk CRLF belongs.
+(def- bad-chunk ((fd i64)) -> bool !io
+  (send-text fd "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n12\r\ndata: [DONE]\n\n1234ZZ0\r\n\r\n"))
+;; Answer one completion. Streaming answers arrive in two writes a hundred milliseconds
+;; apart, which gives an aborting client something real to close in the middle of.
+(def- completion ((m any) (fd i64) (body str) (n i64)) -> bool (!io !fs !actors !try)
+  (record m body)
+  (cond
+    ((state-p m "poison")
+     (send-text fd (response 503 "application/json" "{\"error\":\"poisoned\"}")))
+    ((equal (at m 2) "trickle")
+     (send-text fd "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 80\r\nConnection: close\r\n\r\n")
+     (trickle fd 80))
+    ((equal (at m 3) "stall")
+     (nap 200)
+     (write-file (state-file m "poison") "1")
+     (send-text fd (response 200 "text/event-stream"
+                             (cat "data: {\"error\":\"collective timeout\"}\n\n"
+                                  (if (equal (at m 2) "poison_done") "data: [DONE]\n\n" "")))))
+    ((equal (at m 3) "hang")
+     (nap (if (equal (at m 2) "hang_early") 200 1100))
+     (print "[AlienServe FATAL] GPU drain exceeded 500 ms; exiting")
+     (write-file (state-file m "exit") "1")
+     t)
+    ((and (equal (at m 2) "bad_chunk_crlf")
+          (or (s/contains body "\"stream\":true") (s/contains body "\"stream\": true")))
+     (bad-chunk fd))
+    ((and (equal (at m 2) "abort_503") (s/contains body "128"))
+     (send-text fd (response 503 "text/plain" "")))
+    ((and (equal (at m 2) "chunk_abort") (s/contains body "128"))
+     (chunk-probe m fd))
+    ((and (equal (at m 2) "abort_complete") (s/contains body "128"))
+     (send-text fd "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: a\n\n\r\n0\r\n\r\n"))
+    ((and (s/starts-with (at m 2) "abort_bad_cl") (s/contains body "128"))
+     (send-text fd (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                        (if (equal (at m 2) "abort_bad_cl") "-10" " ") "\r\n\r\ndata: a\n\n"))
+     (nap 50)
+     (send-text fd "data: b\n\n"))
+    ((and (equal (at m 2) "abort_cl") (s/contains body "128"))
+     (send-text fd (response 200 "text/event-stream" "data: a\n\ndata: [DONE]\n\n")))
+    ((or (s/contains body "\"stream\":true") (s/contains body "\"stream\": true"))
+     (let* ((first "data: {\"choices\":[{\"text\":\"tok\"}]}\n\n")
+            (second "data: {\"choices\":[{\"text\":\"en\"}]}\n\n")
+            (rest (if (or (equal (at m 2) "missing_done")
+                                (and (equal (at m 2) "second_request") (fx>= n 1))) "" "data: [DONE]\n\n"))
+            (head "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+            (aborting (s/contains body "128")))
+       (send-text fd head)
+       (nap (if (equal (at m 2) "soak_slow") 3000 20))
+       (send-text fd (cat "24\r\n" first "\r\n"))
+       (nap 100)
+       (if (and aborting (equal (at m 2) "abort_probe")
+                (equal (net/acr-tcp-read-opt fd 1 10) ""))
+         (write-file (cat (at m 1) "/aborted-early") "1"))
+       (send-text fd (cat "23\r\n" second "\r\n"))
+       (nap 80)
+       (send-text fd (cat (if (equal rest "") "" (cat "e\r\n" rest "\r\n")) "0\r\n\r\n"))))
+    (t
+     (if (equal (at m 2) "slow") (nap 5000))
+     (let* ((r (response 200 "application/json"
+                         (j/encode (map "choices" (vec (map "text"
+                           (if (equal (at m 2) "bad_completion") " Paris." " Tokyo.")))))))
+            (sent (send-text fd (if (equal (at m 2) "bad_status")
+                                  (cat "NOTHTTP" (sub r 8 (len r))) r))))
+       (write-file (cat (at m 1) "/answered") "1")
+       sent))))
+;; Answer one connection, keeping it for later requests like the real server.
+(def- handle ((m any) (fd i64) (n i64)) -> i64 (!io !fs !actors !try)
+  (let ((req (read-request fd "")))
+    (if (equal req "")
+      (progn (net/acr-tcp-close fd) 0)
+      (progn
+        (if (fx>= n 1) (write-file (cat (at m 1) "/reused") "1"))
+        (cond
+          ((s/starts-with req "GET /health ")
+           (if (equal (at m 2) "no_health")
+             (send-text fd (response 503 "application/json" "{\"poisoned\":false}"))
+             (send-text fd (response (if (state-p m "poison") 503 200) "application/json" (health m)))))
+          ((s/starts-with req "GET /metrics ")
+           (send-text fd (response 200 "text/plain" (metrics m))))
+          ((s/starts-with req "POST /v1/completions ")
+           (let ((at-body (string-find req "\r\n\r\n" 0)))
+             (completion m fd (if (fx< at-body 0) "" (sub req (fx+ at-body 4) (len req))) n)
+             (if (equal (at m 2) "die_after") (write-file (state-file m "exit") "1"))
+             (if (equal (at m 2) "exit0_after") (write-file (state-file m "exit0") "1"))))
+          (t (send-text fd (response 404 "text/plain" ""))))
+        (if (s/contains req "Connection: keep-alive")
+          (handle m fd (fx+ n 1))
+          (progn (net/acr-tcp-close fd) 0))))))
+;; Accept connections until the hang mode asks the process to die.
+(def- serve ((m any) (listener i64)) -> i64 (!io !fs !actors !try)
+  (cond ((state-p m "exit0") 0)
+        ((state-p m "exit") 1)
+        (t
+    (let ((fd (net/acr-tcp-accept-opt listener 50)))
+      (if (not (null fd)) (spawn handle (list m fd 0)))
+      (serve m listener)))))
+
+;; A free port whose neighbour is free too, because the fault suite uses both.
+(def- free-pair () -> i64 !io
+  (let ((l (net/acr-tcp-listen-opt 0)))
+    (if (null l)
+      0
+      (let* ((port (cdr l)) (next (net/acr-tcp-listen-opt (fx+ port 1))))
+        (net/acr-tcp-close (car l))
+        (if (null next)
+          (free-pair)
+          (progn (net/acr-tcp-close (car next)) port))))))
+
+;; Entry. The command line fails closed the way the real server's does.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (print (str (free-pair))) 0)
+      ((has-opt args "--selftest-broker") (print "[selftest-broker PASS]") 0)
+      ((and (equal (or (sh/getenv "GATE_MOCK_FAULT") "") "cli_ok") (has-opt args "--tp")) 0)
+      ((or (and (has-opt args "--tp") (not (in-list (opt args "--tp") (list "1" "2"))))
+           (and (has-opt args "--port") (null (s/parse-int-strict (opt args "--port"))))
+           (has-opt args "--max-batch"))
+       (print-err "bad command line") 2)
+      (t
+       (let* ((fault (or (sh/getenv "GATE_MOCK_FAULT") ""))
+              (mode (cond ((sh/getenv "ALIEN_SERVE_TEST_HANG_MS") "hang")
+                          ((sh/getenv "ALIEN_SERVE_TEST_STALL_RANK1_MS") "stall")
+                          (t "normal")))
+              (m (vec (or (s/parse-int-strict (opt args "--port")) 0) (opt args "--model") fault mode)))
+         (if (member fault (list "stubborn_child" "exit_child" "slow" "no_health" "soak_slow" "settle_child")) (stubborn-child m))
+         (if (member fault (list "exit_early" "exit_child"))
+           (progn (print-err "mock server cannot load its model") 7)
+           (progn
+             (if (member fault (list "false15" "lost_log" "truncated_log"))
+               (progn (print "shared prefix write rc=-15 on slot 3")
+                      (if (member fault (list "lost_log" "truncated_log"))
+                        (let* ((raw (or (sys-readlink "/proc/self/fd/1") ""))
+                               (gone (string-find raw " (deleted)" 0))
+                               (target (if (fx>= gone 0) (sub raw 0 gone) raw)))
+                          (if (equal fault "lost_log")
+                            (sys-unlink target)
+                            (write-file target ""))))))
+             (let ((l (net/acr-tcp-listen-opt (at m 0))))
+               (if (null l) 3 (serve m (car l)))))))))))
+
+;; True when x is in xs.
+(def- in-list ((x str) (xs (list str))) -> bool
+  (not (null (member x xs))))

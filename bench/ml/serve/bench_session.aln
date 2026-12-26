@@ -1,0 +1,486 @@
+;;; bench/ml/serve/bench_session.aln -- Session launch and cleanup shared by the serve
+;;; benchmark harness and the Gate A HTTP/process suites. The code moved here unchanged
+;;; from bench_harness.aln, apart from teardown honouring the grace its caller asks for
+;;; (the harness always asked for at most a second, so its behaviour is the same).
+;;; A command gets its own session and a unique environment tag. Cleanup kills the group,
+;;; session members, detached descendants and tagged processes, then verifies by scanning
+;;; /proc again, so a leader that exits first can't leave workers behind.
+
+(module bench_session
+  (export regular-p dir-p errno-str rand-hex strip-trail-nl check-signal! norm-rel-path self-pid join-path resolve-bin require-sys-bins read-proc-small scan-proc-stats-loop build-pid-tree pid-alive-p session-live-pids find-tagged-pids teardown-pgid proc-wait-bounded spawn-in-session tcp-write-all read-first-line-actor)
+  (import bench_harness_core :as core)
+  (import acr_net :as net)
+  (import crypto :as crypto)
+  (import result :as res)
+  (import result_io :as rio)
+
+  (type StrList (list str))
+
+  ;; Returns true iff POSIX mode bits denote a regular file (S_IFREG).
+  (def regular-p ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 32768))
+
+  ;; Returns true iff POSIX mode bits denote a directory (S_IFDIR).
+  (def dir-p ((mode i64)) -> bool
+    (fx= (fxand mode 61440) 16384))
+
+  ;; Formats a negative syscall return code as "errno N".
+  (def errno-str ((rc i64)) -> str
+    (cat "errno " (str (fx- 0 rc))))
+
+  ;; Generates `nbytes` random bytes encoded as 2*nbytes lowercase hex characters.
+  (def rand-hex ((nbytes i64)) -> str !fs-ro
+    (crypto/hex-encode (sys-random-bytes nbytes)))
+
+  ;; Strips trailing LF bytes from runtime error strings.
+  (def strip-trail-nl ((s str) (n i64)) -> str
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10))
+      (strip-trail-nl s (fx- n 1))
+      (sub s 0 n)))
+
+  ;; Polls armed SIGINT/SIGTERM non-blockingly and raises immediately so unwind-protect cleans up.
+  (def check-signal! ((where str)) -> bool !io
+    (let ((sig (net/acr-signal-wait 0)))
+      (if (null sig)
+        t
+        (error (cat "ERROR: interrupted by signal " (str sig) " during " where)))))
+
+  ;; Prefixes bare names (no '/') or dash-leading relative paths with "./" so python3 / exec
+  ;; never misinterprets a script or binary path as an option flag (e.g. "-c" or "-dir/h.py").
+  (def norm-rel-path ((path str)) -> str
+    (cond
+      ((fx= (len path) 0) path)
+      ((fx= (byte path 0) 47) path)
+      ((fx= (byte path 0) 45) (cat "./" path))
+      ((fx< (bytes-find-byte path 0 47) 0) (cat "./" path))
+      (t path)))
+
+
+  ;; Reads /proc/self/environ once and looks up key, or nil if absent/unreadable.
+  (def- env-get ((key str)) -> (? str) (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file "/proc/self/environ")))
+      ((res/Ok raw) (core/parse-environ-get raw key))
+      ((res/Err _e) nil)))
+
+  ;; Returns current process PID from /proc/self symlink, or -1 if unavailable.
+  (def self-pid () -> i64 (!fs-ro !try)
+    (match (rio/try-result (lambda () -> (? str) (sys-readlink "/proc/self")))
+      ((res/Ok p)
+       (if (null p) -1 (or (core/parse-strict-i64 p 1 4194304) -1)))
+      ((res/Err _e) -1)))
+
+  ;; True iff path resolves to an existing regular file with at least one execute bit and effective X_OK.
+  (def- executable-file-p ((path str)) -> bool (!fs-ro !try)
+    (if (or (fx= (len path) 0) (fx>= (bytes-find-byte path 0 0) 0))
+      nil
+      (match (rio/try-result (lambda () -> (? (list i64)) (sys-stat path)))
+        ((res/Err _e) nil)
+        ((res/Ok st)
+         (if (null st)
+           nil
+           (let ((mode (nth 2 st)))
+             (and (regular-p mode)
+                  (not (fx= (fxand mode 73) 0))
+                  (sys-eaccess-x path))))))))
+
+  ;; Joins dir and name with a single '/'.
+  (def join-path ((dir str) (name str)) -> str
+    (if (or (equal dir "") (fx= (byte dir (fx- (len dir) 1)) 47))
+      (cat dir name)
+      (cat dir "/" name)))
+
+  ;; Searches PATH directories for an executable regular file matching bare name.
+  (def- resolve-in-dirs ((dirs StrList) (name str)) -> (? str) (!fs-ro !try)
+    (if (null dirs)
+      nil
+      (let ((cand (join-path (car dirs) name)))
+        (if (executable-file-p cand)
+          cand
+          (resolve-in-dirs (cdr dirs) name)))))
+
+  ;; Resolves a binary path or bare command name using effective X_OK checks (zero shell).
+  (def resolve-bin ((name str)) -> (? str) (!fs-ro !try)
+    (cond
+      ((fx= (len name) 0) nil)
+      ((fx>= (bytes-find-byte name 0 47) 0)
+       (if (executable-file-p name) name nil))
+      (t
+       (let* ((penv (or (env-get "PATH") "/usr/bin:/bin:/usr/local/bin"))
+              (dirs (core/split-colon-paths penv)))
+         (resolve-in-dirs dirs name)))))
+
+  ;; Resolves a system utility (env/setsid/sh/kill) via PATH then standard /usr/bin, /bin fallbacks.
+  (def- resolve-sys-bin ((name str)) -> (? str) (!fs-ro !try)
+    (or (resolve-bin name)
+        (resolve-in-dirs (list "/usr/bin" "/bin" "/usr/local/bin") name)))
+
+  ;; Preflights all required POSIX utilities up front so missing `kill` (or env/setsid/sh) fails closed
+  ;; at startup instead of silently leaving teardown unable to terminate child processes.
+  (def require-sys-bins () -> (tuple str str str str) (!fs-ro !try)
+    (let ((env-bin (resolve-sys-bin "env"))
+          (setsid-bin (resolve-sys-bin "setsid"))
+          (sh-bin (resolve-sys-bin "sh"))
+          (kill-bin (resolve-sys-bin "kill")))
+      (if (or (null env-bin) (null setsid-bin) (null sh-bin) (null kill-bin))
+        (error "ERROR: required system utilities (env, setsid, sh, kill) not found on PATH or /usr/bin:/bin")
+        (vec env-bin setsid-bin sh-bin kill-bin))))
+
+  ;; True iff every byte in s is an ASCII digit.
+  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) (fx> n 0))
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Fast direct-syscall reader for small /proc/<pid>/stat and /proc/<pid>/statm pseudo-files (<= 4096 B),
+  ;; avoiding ACR dirty-IO pool queue hops across thousands of /proc entries.
+  (def read-proc-small ((path str)) -> (? str) (!fs !fs-ro !try)
+    (let ((fd (fd-open path 128 0)))
+      (if (fx< fd 0)
+        nil
+        (unwind-protect
+          (match (rio/try-result (lambda () -> str (fd-pread fd 4096 0)))
+            ((res/Ok s) s)
+            ((res/Err _e) nil))
+          (fd-close fd)))))
+
+  ;; Collects all parseable ProcStat records from /proc.
+  (def scan-proc-stats-loop ((names StrList) (acc (list core/ProcStat))) -> (list core/ProcStat) (!fs !fs-ro !try)
+    (if (null names)
+      acc
+      (let ((nm (car names)))
+        (if (all-digits-p nm 0 (len nm))
+          (let ((txt (read-proc-small (cat "/proc/" nm "/stat"))))
+            (if (null txt)
+              (scan-proc-stats-loop (cdr names) acc)
+              (let ((ps (core/parse-proc-stat txt)))
+                (scan-proc-stats-loop (cdr names) (if (null ps) acc (cons ps acc))))))
+          (scan-proc-stats-loop (cdr names) acc)))))
+
+  ;; Fixed-point expansion of live descendant PIDs rooted at `root-pid`.
+  (def- expand-tree-pass ((stats (list core/ProcStat)) (tree (map i64 bool)) (added bool))
+                         -> (pair (map i64 bool) bool)
+    (if (null stats)
+      (cons tree added)
+      (let* ((ps (car stats))
+             (pid (core/procstat-pid ps))
+             (ppid (core/procstat-ppid ps)))
+        (if (and (has tree ppid) (not (has tree pid)))
+          (expand-tree-pass (cdr stats) (put tree pid t) t)
+          (expand-tree-pass (cdr stats) tree added)))))
+
+  (def build-pid-tree ((stats (list core/ProcStat)) (tree (map i64 bool)) (depth i64)) -> (map i64 bool)
+    (if (fx<= depth 0)
+      tree
+      (let ((r (expand-tree-pass stats tree nil)))
+        (if (cdr r) (build-pid-tree stats (car r) (fx- depth 1)) (car r)))))
+
+  ;; True iff any task thread under /proc/<pid>/task is still alive (non-Z, non-X).
+  (def- task-live-loop ((dir str) (names StrList)) -> bool (!fs !fs-ro !try)
+    (if (null names)
+      nil
+      (let ((nm (car names)))
+        (if (all-digits-p nm 0 (len nm))
+          (let ((txt (read-proc-small (cat dir "/" nm "/stat"))))
+            (if (null txt)
+              (task-live-loop dir (cdr names))
+              (let ((ps (core/parse-proc-stat txt)))
+                (if (and (not (null ps))
+                         (not (fx= (core/procstat-state ps) 90))
+                         (not (fx= (core/procstat-state ps) 88)))
+                  t
+                  (task-live-loop dir (cdr names))))))
+          (task-live-loop dir (cdr names))))))
+
+  ;; True iff ProcStat represents a live process (including a zombie leader with live worker threads).
+  (def- procstat-live-p ((ps core/ProcStat)) -> bool (!fs !fs-ro !try)
+    (let ((st (core/procstat-state ps)))
+      (cond
+        ((and (not (fx= st 90)) (not (fx= st 88))) t)
+        (t
+         (let* ((tdir (cat "/proc/" (str (core/procstat-pid ps)) "/task"))
+                (ents (sys-readdir-result tdir)))
+           (if (fixnump ents) nil (task-live-loop tdir ents)))))))
+
+  ;; True iff pid is still alive (not dead and not a single-thread zombie 'Z'/'X').
+  (def pid-alive-p ((pid i64)) -> bool (!fs !fs-ro !try)
+    (if (fx<= pid 0)
+      nil
+      (let ((txt (read-proc-small (cat "/proc/" (str pid) "/stat"))))
+        (if (null txt)
+          nil
+          (let ((ps (core/parse-proc-stat txt)))
+            (and (not (null ps)) (procstat-live-p ps)))))))
+
+  ;; Fast native /proc/<pid>/stat scan returning all live PIDs (excluding self) in process group or session `pgid`.
+  ;; Works even when the server scrubbed its environment (`exec env -i ...`) or the session leader exited leaving workers.
+  (def- session-live-loop ((names StrList) (pgid i64) (my-pid i64) (acc (list i64))) -> (list i64) (!fs !fs-ro !try)
+    (if (null names)
+      acc
+      (let ((nm (car names)))
+        (if (all-digits-p nm 0 (len nm))
+          (let ((txt (read-proc-small (cat "/proc/" nm "/stat"))))
+            (if (null txt)
+              (session-live-loop (cdr names) pgid my-pid acc)
+              (let ((ps (core/parse-proc-stat txt)))
+                (if (and (not (null ps))
+                         (not (fx= (core/procstat-pid ps) my-pid))
+                         (or (fx= (core/procstat-pgrp ps) pgid)
+                             (fx= (core/procstat-sid ps) pgid))
+                         (procstat-live-p ps))
+                  (session-live-loop (cdr names) pgid my-pid (cons (core/procstat-pid ps) acc))
+                  (session-live-loop (cdr names) pgid my-pid acc)))))
+          (session-live-loop (cdr names) pgid my-pid acc)))))
+
+  (def session-live-pids ((pgid i64) (my-pid i64)) -> (list i64) (!fs !fs-ro !try)
+    (if (fx<= pgid 1)
+      nil
+      (let ((ents (sys-readdir-result "/proc")))
+        (if (fixnump ents) nil (session-live-loop ents pgid my-pid nil)))))
+
+  ;; Direct-syscall scan of /proc/<pid>/environ for `needle` (<= 1 MiB cap, 64 KiB chunks with overlap),
+  ;; bypassing ACR dirty-IO queue hops and avoiding exception overhead on EACCES root-owned PIDs.
+  (def- environ-scan-fd ((fd i64) (needle str) (nlen i64) (off i64) (carry str)) -> bool (!fs-ro !try)
+    (if (fx>= off 1048576)
+      nil
+      (match (rio/try-result (lambda () -> str (fd-pread fd 65536 off)))
+        ((res/Err _e) nil)
+        ((res/Ok chunk)
+          (let ((clen (len chunk)))
+            (if (fx= clen 0)
+              nil
+              (let ((hay (if (fx= (len carry) 0) chunk (cat carry chunk))))
+                (cond
+                  ((fx>= (string-find hay needle 0) 0) t)
+                  ((fx< clen 65536) nil)
+                  (t
+                   (let* ((hlen (len hay))
+                          (keep (if (fx> nlen 1) (fx- nlen 1) 0))
+                          (next-carry (if (fx<= hlen keep) hay (sub hay (fx- hlen keep) hlen))))
+                     (environ-scan-fd fd needle nlen (fx+ off clen) next-carry)))))))))))
+
+  (def- proc-environ-has-p ((path str) (needle str)) -> bool (!fs !fs-ro !try)
+    (let ((fd (fd-open path 128 0)))
+      (if (fx< fd 0)
+        nil
+        (unwind-protect
+          (environ-scan-fd fd needle (len needle) 0 "")
+          (fd-close fd)))))
+
+  ;; Fast direct-syscall tagged environ scan catching any descendant that called setsid or escaped PGID.
+  (def- find-tagged-pids-loop ((names StrList) (needle str) (skip-pid i64) (acc (list i64))) -> (list i64) (!fs !fs-ro !try)
+    (if (null names)
+      acc
+      (let ((nm (car names)))
+        (if (all-digits-p nm 0 (len nm))
+          (let ((p (or (core/parse-strict-i64 nm 1 4194304) -1)))
+            (cond
+              ((or (fx<= p 0) (fx= p skip-pid))
+               (find-tagged-pids-loop (cdr names) needle skip-pid acc))
+              ((proc-environ-has-p (cat "/proc/" nm "/environ") needle)
+               (find-tagged-pids-loop (cdr names) needle skip-pid (cons p acc)))
+              (t (find-tagged-pids-loop (cdr names) needle skip-pid acc))))
+          (find-tagged-pids-loop (cdr names) needle skip-pid acc)))))
+
+  (def find-tagged-pids ((needle str) (skip-pid i64)) -> (list i64) (!fs !fs-ro !try)
+    (if (equal needle "")
+      nil
+      (let ((entries (sys-readdir-result "/proc")))
+        (if (fixnump entries) nil (find-tagged-pids-loop entries needle skip-pid nil)))))
+
+  ;; Sends POSIX `kill -s <sig> -- <target>` (sig = "TERM" or "KILL") via direct exec.
+  (def- send-posix-kill ((kill-bin str) (sig str) (target str)) -> bool (!exec !try)
+    (rio/try-result (lambda () -> (list str) (sys-exec (list kill-bin "-s" sig "--" target) "")))
+    t)
+
+  (def- send-posix-kill-pids ((kill-bin str) (sig str) (pids (list i64))) -> bool (!exec !try)
+    (if (null pids)
+      t
+      (progn
+        (send-posix-kill kill-bin sig (str (car pids)))
+        (send-posix-kill-pids kill-bin sig (cdr pids)))))
+
+  ;; Inserts positive PIDs into a membership map for tree expansion.
+  (def- seed-pid-map ((pids (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null pids)
+      m
+      (let ((p (car pids)))
+        (seed-pid-map (cdr pids) (if (fx> p 1) (put m p t) m)))))
+
+  ;; Collects all live PIDs from `tree` (excluding `skip-pid`); when `detached-pgid > 0`, returns only
+  ;; descendants that escaped `detached-pgid` (e.g., called setsid/setpgid).
+  (def- collect-tree-pids ((stats (list core/ProcStat)) (tree (map i64 bool)) (skip-pid i64)
+                           (detached-pgid i64) (acc (list i64))) -> (list i64)
+    (if (null stats)
+      acc
+      (let* ((ps (car stats))
+             (p (core/procstat-pid ps))
+             (in-tree (and (has tree p) (not (fx= p skip-pid))))
+             (keep (if (fx> detached-pgid 0)
+                     (and in-tree
+                          (not (fx= (core/procstat-pgrp ps) detached-pgid))
+                          (not (fx= (core/procstat-sid ps) detached-pgid)))
+                     in-tree)))
+        (collect-tree-pids (cdr stats) tree skip-pid detached-pgid (if keep (cons p acc) acc)))))
+
+  ;; Finds live process-tree descendants of `seeds` (optionally filtered to those detached from `detached-pgid`).
+  (def- descendant-pids-of ((seeds (list i64)) (my-pid i64) (detached-pgid i64)) -> (list i64) (!fs !fs-ro !try)
+    (if (null seeds)
+      nil
+      (let ((ents (sys-readdir-result "/proc")))
+        (if (fixnump ents)
+          nil
+          (let* ((stats (scan-proc-stats-loop ents nil))
+                 (tree (build-pid-tree stats (seed-pid-map seeds (map)) 16)))
+            (collect-tree-pids stats tree my-pid detached-pgid nil))))))
+
+  ;; True iff any PID in `pids` is still alive (O(|pids|) direct /proc/<pid>/stat checks, not a full /proc scan).
+  (def- any-pid-alive-p ((pids (list i64))) -> bool (!fs !fs-ro !try)
+    (cond
+      ((null pids) nil)
+      ((pid-alive-p (car pids)) t)
+      (t (any-pid-alive-p (cdr pids)))))
+
+  ;; Monotonic-bounded grace wait: polls known `watched` PIDs directly in O(|watched|) until
+  ;; all exit, then verifies with one /proc session scan so newly forked session members are never missed.
+  (def- wait-session-gone ((pgid i64) (watched (list i64)) (my-pid i64) (deadline-ns i64)) -> bool (!io !fs !fs-ro !actors !try)
+    (let ((still-up (if (any-pid-alive-p watched)
+                      watched
+                      (session-live-pids pgid my-pid))))
+      (if (null still-up)
+        t
+        (let* ((now (net/acr-monotonic-ns))
+               (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+          (if (fx<= rem-ms 0)
+            nil
+            (let ((slp (if (fx< rem-ms 25) rem-ms 25)))
+              (recv-match ((:after slp) nil))
+              (wait-session-gone pgid still-up my-pid deadline-ns)))))))
+
+  ;; Runs proc-wait in an isolated actor with a hard timeout so even an env-scrubbed setsid stdout-holder
+  ;; or stuck child can never hang teardown indefinitely.
+  (def- proc-wait-actor ((parent (pid (pair sym (pair str i64)))) (wtag str) (h i64)) -> i64 (!exec !actors !try)
+    (let ((rc (match (rio/try-result (lambda () -> i64 (proc-wait h)))
+                ((res/Ok c) c)
+                ((res/Err _e) 1))))
+      (send parent (cons 'pw-done (cons wtag rc)))
+      0))
+
+  (def proc-wait-bounded ((h i64) (timeout-ms i64)) -> i64 (!io !fs-ro !exec !actors !try)
+    (let* ((wtag (rand-hex 8))
+           (me (self))
+           (_w (spawn proc-wait-actor (list me wtag h))))
+      (recv-match
+        ((cons 'pw-done (cons t0 rc)) :when (equal t0 wtag) rc)
+        ((:after timeout-ms) 1))))
+
+  ;; Single-pass /proc scan returning `(cons session-live-pids detached-descendant-pids)` for `pgid`.
+  (def- session-and-detached ((pgid i64) (my-pid i64)) -> (pair (list i64) (list i64)) (!fs !fs-ro !try)
+    (if (fx<= pgid 1)
+      (cons nil nil)
+      (let ((ents (sys-readdir-result "/proc")))
+        (if (fixnump ents)
+          (cons nil nil)
+          (let* ((stats (scan-proc-stats-loop ents nil))
+                 (live (collect-session-live stats pgid my-pid nil))
+                 (tree (build-pid-tree stats (seed-pid-map (cons pgid live) (map)) 16))
+                 (det (collect-tree-pids stats tree my-pid pgid nil)))
+            (cons live det))))))
+
+  (def- collect-session-live ((stats (list core/ProcStat)) (pgid i64) (my-pid i64) (acc (list i64)))
+                              -> (list i64) (!fs !fs-ro !try)
+    (if (null stats)
+      acc
+      (let ((ps (car stats)))
+        (if (and (not (fx= (core/procstat-pid ps) my-pid))
+                 (or (fx= (core/procstat-pgrp ps) pgid)
+                     (fx= (core/procstat-sid ps) pgid))
+                 (procstat-live-p ps))
+          (collect-session-live (cdr stats) pgid my-pid (cons (core/procstat-pid ps) acc))
+          (collect-session-live (cdr stats) pgid my-pid acc)))))
+
+  ;; Bulletproof POSIX session/PGID + setsid-descendant teardown:
+  ;;   1) If pgid > 1 and grace-ms > 0: snapshot detached descendants, send `kill -s TERM -- -<pgid>` +
+  ;;      session members, wait up to grace-ms, then `kill -s KILL -- -<pgid>` + remaining session/detached
+  ;;   2) If pgid > 1 and grace-ms == 0: send `kill -s KILL -- -<pgid>` immediately, then sweep remaining session/detached
+  ;;   3) ALWAYS sweep `(find-tagged-pids tag my-pid)` + their descendants AFTER group/session kill (even when
+  ;;      pgid > 1) so any descendant that called `setsid` and inherited stdout is killed immediately!
+  (def teardown-pgid ((kill-bin str) (pgid i64) (tag str) (my-pid i64) (grace-ms i64))
+                      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (if (fx> pgid 1)
+      (let ((pg-tgt (cat "-" (str pgid))))
+        (if (fx> grace-ms 0)
+          (let* ((sd0 (session-and-detached pgid my-pid))
+                 (live0 (car sd0))
+                 (detached0 (cdr sd0))
+                 (capped grace-ms)
+                 (deadline (fx+ (net/acr-monotonic-ns) (fx* capped 1000000))))
+            (send-posix-kill kill-bin "TERM" pg-tgt)
+            (send-posix-kill-pids kill-bin "TERM" live0)
+            (let ((gone (wait-session-gone pgid live0 my-pid deadline)))
+              (send-posix-kill kill-bin "KILL" pg-tgt)
+              (if (not (null detached0)) (send-posix-kill-pids kill-bin "KILL" detached0))
+              (if (not gone)
+                (let* ((sd1 (session-and-detached pgid my-pid))
+                       (rem0 (car sd1))
+                       (detached1 (cdr sd1)))
+                  (if (not (null rem0)) (send-posix-kill-pids kill-bin "KILL" rem0))
+                  (if (not (null detached1)) (send-posix-kill-pids kill-bin "KILL" detached1))))))
+          (progn
+            (send-posix-kill kill-bin "KILL" pg-tgt)
+            (let* ((sd1 (session-and-detached pgid my-pid))
+                   (rem0 (car sd1))
+                   (detached1 (cdr sd1)))
+              (if (not (null rem0)) (send-posix-kill-pids kill-bin "KILL" rem0))
+              (if (not (null detached1)) (send-posix-kill-pids kill-bin "KILL" detached1)))))))
+    (let ((tagged (find-tagged-pids tag my-pid)))
+      (if (not (null tagged))
+        (let ((ttree (descendant-pids-of tagged my-pid 0)))
+          (send-posix-kill-pids kill-bin "KILL" tagged)
+          (if (not (null ttree)) (send-posix-kill-pids kill-bin "KILL" ttree))
+          (let ((strag (find-tagged-pids tag my-pid)))
+            (if (not (null strag)) (send-posix-kill-pids kill-bin "KILL" strag))))))
+    t)
+
+  ;; Reads line 1 (exact setsid session leader PID printed before exec) with bounded timeout.
+  (def read-first-line-actor ((parent (pid (pair sym (pair str (? str))))) (tag-sym sym) (qtag str) (h i64))
+                              -> i64 (!exec !actors !try)
+    (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+      ((res/Ok ln) (send parent (cons tag-sym (cons qtag ln))) 0)
+      ((res/Err _e) (send parent (cons tag-sym (cons qtag nil))) 0)))
+
+  ;; Spawns `cmd-argv` inside a fresh setsid session, recording the exact setsid leader PGID/SID before exec.
+  ;; Uses `env -- <tag> setsid -- /bin/sh -c 'printf "%s\n" "$$"; [exec 2>&1;] exec "$@"' _ <cmd-argv...>`:
+  ;; 100% POSIX dash-safe (no `exec --`), normalizes cmd-argv[0], works under `exec env -i`, and optionally merges stderr.
+  (def spawn-in-session ((env-bin str) (setsid-bin str) (sh-bin str) (tag str) (merge-err bool)
+                          (cmd-argv StrList) (my-pid i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((script (if merge-err
+                     "printf '%s\\n' \"$$\"; exec 2>&1; exec \"$@\""
+                     "printf '%s\\n' \"$$\"; exec \"$@\""))
+           (safe-cmd (if (null cmd-argv) nil (cons (norm-rel-path (car cmd-argv)) (cdr cmd-argv))))
+           (argv (append (list env-bin "--" tag setsid-bin "--" sh-bin "-c" script "_") safe-cmd))
+           (h (proc-spawn argv))
+           (qtag (rand-hex 8))
+           (me (self))
+           (_rd (spawn read-first-line-actor (list me 'sp-pid qtag h)))
+           (ln-opt (recv-match
+                     ((cons 'sp-pid (cons t0 ln)) :when (equal t0 qtag) ln)
+                     ((:after 2000) nil)))
+           (parsed (if (null ln-opt) nil (core/parse-strict-i64 ln-opt 1 4194304)))
+           (pgid (if (not (null parsed)) parsed 0)))
+      (cons h pgid)))
+
+  ;; Writes all bytes of `wire` to non-blocking ACR TCP socket `fd` within monotonic `deadline-ns`.
+  (def tcp-write-all ((fd i64) (wire str) (off i64) (n i64) (deadline-ns i64)) -> bool !io
+    (if (fx>= off n)
+      t
+      (let* ((now (net/acr-monotonic-ns))
+             (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (let* ((slice (if (fx= off 0) wire (sub wire off n)))
+                 (nw (net/acr-tcp-write-opt fd slice rem-ms)))
+            (if (or (null nw) (fx<= nw 0))
+              nil
+              (tcp-write-all fd wire (fx+ off nw) n deadline-ns)))))))
+)

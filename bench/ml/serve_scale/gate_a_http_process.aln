@@ -1,0 +1,1250 @@
+;;; bench/ml/serve_scale/gate_a_http_process.aln -- HTTP/SSE and process suites of Gate A
+;;;
+;;; This program runs the part of AlienServe-Scale certification that needs no GPU library:
+;;; server lifecycle, soak, fault injection, compute-sanitizer orchestration and isolated
+;;; subtests. The ctypes suites and PyTorch reference stay in gate_a_oracle.py, which
+;;; compiles this program and calls it once per operation with one JSON object. A failed
+;;; check exits 1 with no GATE_JSON line, so the driver never sees a partial result.
+;;; Sockets need --acr; session launch and cleanup come from bench/ml/serve/bench_session.aln.
+;;; Cleanup has one honest limit: a child that starts a new session with an empty
+;;; environment can't be found afterwards, which was true of the Python suite too.
+(import acr_net :as net)
+(import acr_http_client :as hc)
+(import acr_http_parse :as hp)
+(import bench_harness_core :as core)
+(import bench_session :as sess)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+;; Raise msg unless ok holds.
+(def- check ((ok bool) (msg str)) -> bool (if ok t (error msg)))
+;; Milliseconds on the monotonic clock.
+(def- now-ms () -> f64 !io (f64/ (f64 (sys-time-ns)) 1000000.0))
+;; The one actor that owns armed signals, so no check can consume another's.
+(def- signal-watcher ((sig any)) -> i64 (!io !actors)
+  (recv-match ((cons 'sig? who) (let ((sig1 (or sig (net/acr-signal-wait 0))))
+                                   (send who (cons 'sig sig1)) (signal-watcher sig1)))
+              ((:after 50) (signal-watcher (or sig (net/acr-signal-wait 0))))))
+;; Raise when the watcher has seen a signal. Nil means cleanup, which must not stop.
+(def- check-cancelled ((w any)) -> bool !actors
+  (if (null w) t
+    (progn (send w (cons 'sig? (self)))
+           (let ((sig (recv-match ((cons 'sig x) x))))
+             (if (null sig) t (error (cat "interrupted by signal " (str sig))))))))
+;; Sleep, then turn cancellation into an error so cleanup still runs.
+(def- nap ((w any) (ms i64)) -> bool (!io !actors)
+  (progn (recv-match ((:after ms) nil)) (check-cancelled w)))
+;; String field of a JSON object, or "".
+(def- jstr ((m any) (k str)) -> str
+  (if (and (mapp m) (has m k) (stringp (get m k))) (get m k) ""))
+;; Integer field of a JSON object, or fb.
+(def- jint ((m any) (k str) (fb i64)) -> i64
+  (if (and (mapp m) (has m k) (fixnump (get m k))) (get m k) fb))
+;; Boolean field of a JSON object.
+(def- jbool ((m any) (k str)) -> bool
+  (and (mapp m) (has m k) (j/json-true-p (get m k))))
+;; A JSON number as a float.
+(def- jnum ((m any) (k str) (fb f64)) -> f64
+  (let ((v (get-or m k nil))) (cond ((null v) fb) ((fixnump v) (f64 v)) (t v))))
+;; Parse JSON text, or raise with what it was supposed to be.
+(def- json! ((text str) (what str)) -> any
+  (let ((d (j/decode text)))
+    (if (eq (car d) 'ok) (cdr d) (error (cat what " is not valid JSON: " text)))))
+;; The last n bytes of text.
+(def- tail ((text str) (n i64)) -> str
+  (if (fx<= (len text) n) text (sub text (fx- (len text) n) (len text))))
+;; Format like Python f"{x:.0f}".
+(def- fmt0 ((x f64)) -> str (str (int (core/round-decimals x 0))))
+;; Format like Python f"{x:.1f}".
+(def- fmt1 ((x f64)) -> str (s/fmt-f64-1 x))
+;; Read a file, or "" when a caller will fail on missing content itself.
+(def- read-or-empty ((path str)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file path)))
+    ((res/Ok x) x) ((res/Err _e) "")))
+;; Map a function over a list, in order.
+(def- map-list ((f any) (xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+;; Environment pairs with k set, replacing an earlier pair.
+(def- env-set ((env (list any)) (k str) (v str)) -> (list any)
+  (cons (cons k v)
+        (if (null env) nil
+          (let ((rest (env-set (cdr env) k v)))
+            (if (equal (car (car env)) k) (cdr rest) (cons (car env) (cdr rest)))))))
+;; The non-empty items of xs.
+(def- nonempty ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "") (nonempty (cdr xs)))
+        (t (cons (car xs) (nonempty (cdr xs))))))
+;; Split a comma list, dropping empty items.
+(def- split-csv ((text str)) -> (list str) (nonempty (s/split-char text 44)))
+;; Poll pred every ms until it holds or the deadline passes.
+(def- (wait-for !e) ((w any) (deadline f64) (ms i64) (pred (fn () bool !e)))
+                     -> bool (!io !actors !e)
+  (cond ((funcall pred) t)
+        ((not (f64< (now-ms) deadline)) nil)
+        (t (nap w ms) (wait-for w deadline ms pred))))
+;; Environment pairs as NAME=value. Only variables this program sets go this way.
+(def- env-args ((env (list any))) -> (list str)
+  (map-list (lambda (kv) (cat (car kv) "=" (cdr kv))) env nil))
+;; Pairs from a flat name/value list.
+(def- pairs ((xs (list str))) -> (list any)
+  (if (null xs) nil (cons (cons (car xs) (cadr xs)) (pairs (cddr xs)))))
+;; Wait for a launcher line in short slices, with a deadline and cancellation.
+(def- await-opened ((cfg any) (h i64) (deadline f64) (tag str)) -> bool (!io !actors !try)
+  (recv-match ((cons 'gate-opened (cons t0 line)) :when (equal t0 tag)
+               (check (and (stringp line) (equal (s/trim line) "opened"))
+                      "the session shell did not acknowledge the log"))
+              ((:after 50) (check-cancelled (get cfg "watcher"))
+                           (if (f64< (now-ms) deadline)
+                             (await-opened cfg h deadline tag)
+                             (error "the session shell stalled before opening the log")))))
+;; Start argv in its own tagged session. The child opens the log and waits while
+;; the gate unlinks the name, so the server only ever has the descriptor.
+(def- spawn-session ((cfg any) (argv (list str)) (env (list any)) (log str)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((bins (sess/require-sys-bins))
+         (my (sess/self-pid))
+         (fd (fd-open log 128 0))
+         (tag (cat "ALIEN_GATE_TAG=" (sess/rand-hex 12)))
+         (cmd (append (append (list (at bins 0) "--") (env-args env))
+                      (append (list (at bins 2) "-c"
+                                    "exec 3>&1 >\"$1\" 2>&1; echo opened >&3; IFS= read -r _go; exec 3>&-; shift; exec \"$@\"" "_" log) argv)))
+         (hp (if (fx< fd 0) (error (cat "cannot open log " log))
+               (sess/spawn-in-session (at bins 0) (at bins 1) (at bins 2) tag t cmd my)))
+         (r (rio/try-result
+              (lambda () -> bool
+                (check (fx> (cdr hp) 1)
+                       (cat "cannot start " (car argv) ": no pid from the session shell"))
+                (let* ((me (self)) (qtag (sess/rand-hex 8)))
+                  (spawn (lambda () (send me (cons 'gate-opened
+                                               (cons qtag (proc-read-line (car hp)))))) nil)
+                  (await-opened cfg (car hp) (f64+ (now-ms) 5000.0) qtag))
+                (check (sys-unlink log) (cat "cannot unlink log " log))
+                (proc-write (car hp) "go\n")
+                (proc-write (car hp) nil)
+                t))))
+    (match r
+      ((res/Ok _v) (vec (car hp) (cdr hp) tag fd log (at bins 3) my))
+      ((res/Err e) (sess/teardown-pgid (at bins 3) (cdr hp) tag my 0)
+                   (sess/proc-wait-bounded (car hp) 2000)
+                   (fd-close fd)
+                   (rio/try-result (lambda () -> bool (sys-unlink log)))
+                   (error e)))))
+;; True while the leader lives.
+(def- alive-p ((p any)) -> bool (!fs !fs-ro !try) (sess/pid-alive-p (at p 1)))
+;; Kill the group, session, detached and tagged descendants, then verify they're gone.
+(def- teardown ((p any) (grace-ms i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (sess/teardown-pgid (at p 5) (at p 1) (at p 2) (at p 6) grace-ms)
+  (check (wait-for nil (f64+ (now-ms) 5000.0) 20
+                   (lambda () (and (null (sess/session-live-pids (at p 1) (at p 6)))
+                                   (null (sess/find-tagged-pids (at p 2) (at p 6))))))
+         (cat "descendants of pid " (str (at p 1)) " are still running after teardown")))
+;; The leader's exit code if it has already ended, from its zombie status.
+;; This is the non-blocking wait, and it keeps a signal death negative while an
+;; ordinary exit 143 stays 143.
+(def- ended-rc ((p any)) -> any (!fs-ro !try)
+  (let ((stat (read-or-empty (cat "/proc/" (str (at p 1)) "/stat"))))
+    (if (not (s/contains stat ") Z ")) nil
+      (let* ((words (s/split-ws stat))
+             (status (or (s/parse-int-strict (car (reverse words))) 0))
+             (sig (fxand status 127)))
+        (if (and (fx> sig 0) (fx< sig 127)) (fx- 0 sig) (fxshr status 8))))))
+;; Reap the leader, keeping the exit kind its zombie status carried.
+(def- reap ((p any)) -> i64 (!fs-ro !exec !try)
+  (let ((raw (ended-rc p)))
+    (match (rio/try-result (lambda () -> i64 (proc-wait (at p 0))))
+      ((res/Ok rc) (if (null raw) rc raw)) ((res/Err _e) (if (null raw) -1 raw)))))
+;; Everything written to an open log handle. A failed read is an error, not an empty log.
+(def- read-log ((p any)) -> str (!fs !fs-ro !try)
+  (let* ((sz (fd-size (at p 3)))
+         (r (rio/try-result (lambda () -> str (fd-pread (at p 3) (fx+ sz 1) 0)))))
+    (match r
+      ((res/Ok x) (if (fx= (len x) sz) x (error "server log changed while being read")))
+      ((res/Err e) (error (cat "cannot read server log: " e))))))
+;; Tear a process down and return #(log rc ended-first), where ended-first is
+;; the exit code the non-blocking wait found before any signal was sent.
+(def- stop-process ((p any) (grace-ms i64)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let ((ended (ended-rc p)))
+    (teardown p grace-ms)
+    (let ((rc (reap p)) (out (read-log p)))
+      (fd-close (at p 3))
+      (rio/try-result (lambda () -> i64 (sys-unlink (at p 4))))
+      (vec out (if (null ended) rc ended) ended))))
+;; One socket read within the deadline, for the unframed abort path.
+(def- read-chunk ((fd i64) (deadline-ns i64)) -> str (!io !actors)
+  (let ((rem (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+    (if (fx<= rem 0) (error "HTTP request exceeded its total deadline")
+      (let ((chunk (net/acr-tcp-read-opt fd 16384 (if (fx< rem 100) rem 100))))
+        (if (null chunk) (read-chunk fd deadline-ns) chunk)))))
+;; Connect if needed and send one request. Returns #(fd deadline-ns).
+(def- http-open ((socket any) (port i64) (method str) (path str) (body str)
+                  (timeout-ms i64) (keep bool)) -> any !io
+  (let* ((deadline (fx+ (sys-time-ns) (fx* timeout-ms 1000000)))
+         (fd (if (null socket) (net/acr-tcp-connect-opt "127.0.0.1" port timeout-ms) socket)))
+    (if (null fd) (error (cat "no HTTP response for " method " " path " on port " (str port)))
+      (let ((wire (cat method " " path " HTTP/1.1\r\nHost: 127.0.0.1:" (str port)
+                       (if (equal body "") ""
+                         (cat "\r\nContent-Type: application/json\r\nContent-Length: " (str (len body))))
+                       "\r\nConnection: " (if keep "keep-alive" "close") "\r\n\r\n" body)))
+        (if (sess/tcp-write-all fd wire 0 (len wire) deadline) (vec fd deadline)
+          (progn (net/acr-tcp-close fd)
+                 (error (cat "HTTP request to " path " exceeded its total deadline"))))))))
+;; Run a blocking socket read in an actor that owns the socket. The body returns
+;; #(value keep-p), and the actor closes the socket unless the caller may reuse it.
+;; The caller can leave on cancellation while cleanup kills the server under the read.
+(def- (cancellable a !e) ((cfg any) (fd i64) (body (fn () a !e))) -> any (!io !fs-ro !actors !try !e)
+  (let* ((me (self))
+         (tag (sess/rand-hex 8))
+         (_ (spawn (lambda () (let ((r (rio/try-result (lambda () -> any (funcall body)))))
+                                 (if (not (match r ((res/Ok v) (at v 1)) ((res/Err _e) nil)))
+                                   (net/acr-tcp-close fd))
+                                 (send me (cons 'gate-read (cons tag r))))) nil))
+         (r (await-read cfg tag)))
+    (match r ((res/Ok v) (at v 0)) ((res/Err e) (error e)))))
+;; Wait for a reader actor in short slices, checking cancellation between them.
+(def- await-read ((cfg any) (tag str)) -> any (!io !actors !try)
+  (recv-match ((cons 'gate-read (cons t0 r)) :when (equal t0 tag) r)
+              ((:after 100) (let ((c (rio/try-result (lambda () -> bool
+                                                       (check-cancelled (get cfg "watcher"))))))
+                              (match c ((res/Ok _v) (await-read cfg tag))
+                                       ((res/Err e) (res/Err e)))))))
+;; One request as #(status body socket-or-nil) through the strict library reader,
+;; which owns framing and the absolute deadline. The socket survives only when
+;; the caller wanted keep-alive, the reader allows it, and no bytes are left over.
+(def- http-exchange ((cfg any) (socket any) (port i64) (method str) (path str)
+                      (body str) (timeout-ms i64) (keep bool)) -> any
+                     (!io !fs-ro !actors !try)
+  (let ((o (http-open socket port method path body timeout-ms keep)))
+    (cancellable cfg (at o 0)
+      (lambda ()
+        (let ((r (hc/read-http-response-ex (hp/DlFd (at o 0)) "" method
+                                           (at o 1) 65536 16777216)))
+          (if-some (resp (if (eq (hc/httpreadex-tag r) 'ok) (hc/httpreadex-resp r) nil))
+            (let ((reuse (and keep (hc/httprespex-keep-alive resp)
+                              (equal (hc/httpreadex-rest r) ""))))
+              (vec (vec (hc/httprespex-status resp) (hc/httprespex-body resp)
+                        (if reuse (at o 0) nil))
+                   reuse))
+            (error (cat "HTTP request to " path " failed: " (str (hc/httpreadex-tag r))
+                        " " (hc/httpreadex-why r)
+                        (if (eq (hc/httpreadex-tag r) 'timeout)
+                          " (exceeded its total deadline)" "")))))))))
+;; One request on a fresh connection, as (status . body).
+(def- http-req ((cfg any) (port i64) (method str) (path str) (body str) (timeout-ms i64)) -> any
+               (!io !fs-ro !actors !try)
+  (let ((r (http-exchange cfg nil port method path body timeout-ms nil)))
+    (cons (at r 0) (at r 1))))
+;; The JSON object a response body holds.
+(def- http-json ((r any) (what str)) -> any
+  (let ((v (json! (cdr r) what)))
+    (if (mapp v) v (error (cat what " did not return a JSON object: " (cdr r))))))
+;; Poll /health until the server answers 200, dies, or the deadline passes.
+(def- wait-healthy ((cfg any) (p any) (port i64) (t0 f64)) -> f64
+                   (!io !fs !fs-ro !exec !actors !try)
+  (cond ((not (alive-p p)) (error "gate-server-exited-early"))
+        ((not (f64< (now-ms) (f64+ t0 180000.0)))
+         (error (cat "Server failed to become healthy on port " (str port) " within 180s")))
+        (t (match (rio/try-result (lambda () -> any (http-req cfg port "GET" "/health" "" 1000)))
+             ((res/Ok h) (if (fx= (car h) 200) (f64- (now-ms) t0)
+                           (progn (nap (get cfg "watcher") 100) (wait-healthy cfg p port t0))))
+             ((res/Err e) (if (s/contains e "interrupted by signal")
+                            (error e)
+                            (progn (nap (get cfg "watcher") 100) (wait-healthy cfg p port t0))))))))
+;; Start the compiled server with the flags certification has always used.
+(def- start-server ((cfg any) (model str) (port i64) (extra (list str)) (env (list any))) -> any
+                   (!io !fs !fs-ro !exec !actors !try)
+  (let* ((log (or (sh/mktemp-file nil "as_gate_server") (error "cannot create a server log")))
+         (argv (append (list (jstr cfg "bin") "--model" model "--tp" "2" "--port" (str port)
+                             "--gpu-mem-util-milli" "880" "--max-num-seqs" "256"
+                             "--max-num-batched-tokens" "4096" "--max-model-len" "8192") extra))
+         (t0 (now-ms)) (p (spawn-session cfg argv env log))
+         (r (rio/try-result (lambda () -> f64 (wait-healthy cfg p port t0)))))
+    (match r ((res/Ok ready) (vec p ready cfg))
+             ((res/Err e) (let ((stopped (stop-process p (if (equal e "gate-server-exited-early") 0 8000))))
+                            (error (if (equal e "gate-server-exited-early")
+                                     (cat "Server exited early rc=" (str (at stopped 1)) ":\n"
+                                          (at stopped 0))
+                                     e)))))))
+;; Run body with a server and always tear the whole session down. Unless the suite
+;; expects death, the leader must still be alive before teardown and its reaped
+;; status must be the shutdown we asked for, not an exit of its own.
+(def- (with-server a !e) ((started any) (expect-alive bool) (body (fn (any f64) a !e)))
+                         -> any (!io !fs !fs-ro !exec !actors !try !e)
+  (let* ((p (at started 0)) (cfg (at started 2))
+         (r (rio/try-result (lambda () -> any
+                              (let ((v (funcall body p (at started 1))))
+                                (if expect-alive (nap (get cfg "watcher") 150) t) v))))
+         (was-alive (alive-p p)) (stopped (stop-process p 8000))
+         (log (at stopped 0)) (rc (at stopped 1)) (ended (at stopped 2)))
+    (nap nil 500)
+    (match r
+      ((res/Err e) (error e))
+      ((res/Ok v) (if (and expect-alive (or (not (null ended)) (not was-alive)
+                                            (not (member rc (list 0 -9 -15)))))
+                    (error (cat "Server exited during the checks (rc=" (str rc) "):\n"
+                                (tail log 2000)))
+                    (vec v log))))))
+;; The command for one oracle subtest. Sanitizer children get no --port, as before.
+(def- subtest-cmd ((cfg any) (name str) (with-port bool)) -> (list str)
+  (let* ((base (append (list (jstr cfg "python") (jstr cfg "oracle") "--subtest" name
+                             "--models-dir" (jstr cfg "models_dir") "--bin" (jstr cfg "bin")
+                             "--so" (jstr cfg "so"))
+                       (if with-port (list "--port" (str (jint cfg "port" 18180))) nil)))
+         (devs (jstr cfg "tp_devices")))
+    (if (equal devs "") base (append base (list "--tp-devices" devs)))))
+;; Only the last SUBTEST_JSON line counts, and only it is decoded.
+(def- subtest-json ((lines (list str)) (last any)) -> any
+  (cond ((null lines) (if (null last) nil
+                        (json! (sub last 13 (len last)) "SUBTEST_JSON")))
+        ((s/starts-with (car lines) "SUBTEST_JSON:") (subtest-json (cdr lines) (car lines)))
+        (t (subtest-json (cdr lines) last))))
+;; Run argv with env and an optional timeout in seconds, returning #(rc out err).
+;; sys-exec keeps the exit kind, so a signal death stays negative and an
+;; ordinary exit 143 stays 143. Only variables this program sets go by argv.
+(def- exec-raw ((timeout-s i64) (env (list any)) (argv (list str))) -> any !exec
+  (let* ((cmd (if (null env) argv
+                (append (append (list "/usr/bin/env" "--") (env-args env)) argv)))
+         (full (if (fx> timeout-s 0)
+                 (append (list "timeout" "-k" "2" "--" (str timeout-s)) cmd) cmd))
+         (r (sys-exec full "")))
+    (vec (car r) (cadr r) (nth 2 r))))
+;; Run a subtest in a clean child with exact environment variables.
+(def- run-subtest ((cfg any) (name str) (env (list any)) (expect-rc i64) (timeout-s i64)) -> any
+                  (!io !fs-ro !exec !actors)
+  (check-cancelled (get cfg "watcher"))
+  (check (fx> timeout-s 0) (cat "Subtest " name " needs a positive timeout"))
+  (let* ((t0 (now-ms))
+         (r (exec-raw timeout-s env (subtest-cmd cfg name t))))
+    (check (or (fx< expect-rc 0) (fx= (at r 0) expect-rc))
+           (cat "Subtest " name " failed: expected rc=" (str expect-rc) ", got rc=" (str (at r 0))
+                "\nSTDOUT:\n" (at r 1) "\nSTDERR:\n" (at r 2)))
+    (vec (at r 0) (f64- (now-ms) t0) (subtest-json (s/split-lines (at r 1)) nil)
+         (at r 1) (at r 2))))
+;; A subtest result that must say it passed.
+(def- ok-result ((r any) (what str)) -> any
+  (let ((res (at r 2)))
+    (check (and (mapp res) (jbool res "ok"))
+           (cat what " failed: " (if (null res) "None" (j/encode res))))
+    res))
+;; Check /health, /metrics and one greedy completion on a fresh TP=2 server.
+(def- op-smoke-http ((cfg any)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((port (jint cfg "port" 18180))
+         (started (start-server cfg (sess/join-path (jstr cfg "models_dir") "Qwen3-8B") port nil nil))
+         (done (with-server started t
+                 (lambda (_p ready-ms)
+                   (let* ((h (http-req cfg port "GET" "/health" "" 60000))
+                          (hdata (http-json h "/health")))
+                     (check (and (fx= (car h) 200) (fx= (jint hdata "tp_size" -1) 2)
+                                 (j/json-false-p (get-or hdata "poisoned" nil)))
+                            (cat "Bad /health: " (str (car h)) " " (cdr h)))
+                     (check (and (has hdata "tp_transport") (has hdata "tp_graph_mode")
+                                 (has hdata "mb_overlap"))
+                            (cat "Bad /health: " (str (car h)) " " (cdr h)))
+                     (let ((m (http-req cfg port "GET" "/metrics" "" 60000)))
+                       (check (fx= (car m) 200) (cat "Bad /metrics: " (str (car m))))
+                       (map-list (lambda (n) (check (s/contains (cdr m) n) (cat "Missing metric " n)))
+                                 (list "alienserve_tp_size" "alienserve_gpu_mem_bytes_total"
+                                       "alienserve_tp_poisoned") nil))
+                     (let* ((body (j/encode (map "prompt" "The capital of France is Paris, and the capital of Japan is"
+                                                 "max_tokens" 8 "temperature" 0.0)))
+                            (c (http-req cfg port "POST" "/v1/completions" body 60000))
+                            (cres (if (fx= (car c) 200) (http-json c "/v1/completions") (map)))
+                            (choices (get-or cres "choices" (vec)))
+                            (text (if (and (vecp choices) (fx> (len choices) 0))
+                                    (jstr (at choices 0) "text") "")))
+                       (check (and (fx= (car c) 200) (s/contains text "Tokyo"))
+                              (cat "Bad completion: " (str (car c)) " " (cdr c))))
+                     ready-ms))))
+         (ready (at done 0)))
+    (print (cat "[PASS] Gate A smoke: Qwen3-8B TP=2 parity=0 bits, server ready=" (fmt0 ready)
+                "ms, /health & /metrics OK"))
+    (map "ready_ms" (core/round-decimals ready 1) "sample_text" (jstr cfg "sample_text"))))
+;; The prompt for soak request i; every third request shares one long prefix.
+(def- soak-prompt ((i i64)) -> str
+  (let ((shared (s/trim (s/repeat "Distributed tensor-parallel LLM serving with zero-NCCL collectives and paged KV caching. " 60))))
+    (cat "[soak-" (str i) "] "
+         (if (fx= (fxmod i 3) 0)
+           shared
+           (s/repeat "Unique context " (fx* (fx+ (fxmod i 7) 1) 12)))
+         " Question " (str i) ": what is " (str i) " + 1?")))
+;; The streaming completion body for soak request i.
+(def- soak-body ((i i64) (abort-early bool)) -> str
+  (j/encode (map "prompt" (soak-prompt i)
+                 "max_tokens" (if abort-early 128 32) "temperature" (if (fx= (fxmod i 2) 0) 0.0 0.7)
+                 "top_p" 0.9 "top_k" 40 "seed" (fx+ 1000 i) "stream" (j/SJTrue))))
+;; The value of a hex chunk size, or -1.
+(def- hex-size ((x str) (i i64) (n i64) (seen bool)) -> i64
+  (if (fx>= i (len x)) (if seen n -1)
+    (let ((b (byte x i)))
+      (cond ((fx> n 1048576) -1)
+            ((and (fx>= b 48) (fx<= b 57)) (hex-size x (fx+ i 1) (fx+ (fx* n 16) (fx- b 48)) t))
+            ((and (fx>= b 97) (fx<= b 102)) (hex-size x (fx+ i 1) (fx+ (fx* n 16) (fx- b 87)) t))
+            ((and (fx>= b 65) (fx<= b 70)) (hex-size x (fx+ i 1) (fx+ (fx* n 16) (fx- b 55)) t))
+            ((or (fx= b 59) (fx= b 32)) (if seen n -1)) (t -1)))))
+;; A library read that must have worked.
+(def- dl! ((r any)) -> any
+  (if (eq (hp/dlres-tag r) 'ok) r
+    (error (cat "HTTP stream failed: " (str (hp/dlres-tag r)) " " (hp/dlres-data r)))))
+;; Decoded body reads so far as #(seen ended-p), up to two. The library reads
+;; a transfer chunk whole, so a chunk split over several writes counts as one
+;; read; framing alone never counts. ended-p says the response completed or
+;; broke -- last chunk, Content-Length reached, end of the connection, or bad
+;; framing -- before the client's second read.
+(def- body-events ((src any) (fd i64) (dl i64) (chunked bool) (left i64) (rest str) (seen i64)) -> any !io
+  (cond ((fx>= seen 2) (vec seen nil))
+        (chunked
+         (let ((line (hp/read-line-crlf-dl src rest 1024 dl)))
+           (if (not (eq (hp/dlres-tag line) 'ok)) (vec seen t)
+             (let ((sz (hex-size (hp/dlres-data line) 0 0 nil)))
+               (if (fx<= sz 0) (vec seen t)
+                 (let ((body (hp/read-exact-loop-dl (hp/dlres-src line)
+                                                    (hp/dlres-rest line) (fx+ sz 2) dl)))
+                   (if (and (eq (hp/dlres-tag body) 'ok)
+                            (string-eq-at (hp/dlres-data body) sz "\r\n"))
+                     (body-events (hp/dlres-src body) fd dl t left (hp/dlres-rest body)
+                                  (fx+ seen 1))
+                     (vec seen t))))))))
+        ((fx= left 0) (vec seen t))
+        ((not (equal rest ""))
+         (if (and (fx> left 0) (fx>= (len rest) left)) (vec (fx+ seen 1) t)
+           (body-events src fd dl nil (if (fx< left 0) left (fx- left (len rest)))
+                        "" (fx+ seen 1))))
+        (t (let ((chunk (read-chunk fd dl)))
+             (if (equal chunk "") (vec seen t)
+               (body-events src fd dl nil left chunk seen))))))
+;; Close a streaming request after its second body read, returning #(seen
+;; ended-p). An abort counts only on a 200 whose body had not ended by then,
+;; which is stricter than the Python suite: a bodyless 503, a stream that
+;; completes before the second read and a peer that closes first all fail
+;; here. Like the Python, it does not look at what is already buffered after
+;; the second read, so a fast server may have sent the rest by then. The
+;; request asks for close, because the client never reuses this socket.
+(def- abort-request ((cfg any) (socket any) (port i64) (i i64)) -> any (!io !fs-ro !actors !try)
+  (let ((o (http-open socket port "POST" "/v1/completions" (soak-body i t) 300000 nil)))
+    (cancellable cfg
+      (at o 0)
+      (lambda ()
+        (let* ((src (hp/DlFd (at o 0)))
+               (head (dl! (hp/read-header-range-dl src "" "\r\n\r\n" 65532 (at o 1))))
+               (blk (hp/dlres-data head))
+               (fc (string-find blk "\r\n" 0))
+               (sl (if (hp/http-head-framing-ok-p blk)
+                     (hp/parse-status-line (sub blk 0 (if (fx< fc 0) (len blk) fc)))
+                     (vec 'err "" 0 "")))
+               (hm (hp/http-parse-headers blk (if (fx< fc 0) (len blk) (fx+ fc 2)) (len blk))))
+          (check (and (eq (at sl 0) 'ok) (fx= (at sl 2) 200) (not (null hm)))
+                 "aborting soak request wasn't a valid HTTP 200")
+          (vec
+            (body-events (hp/dlres-src head)
+              (at o 0)
+              (at o 1)
+              (let ((te (if-some (m hm) (get-or m "transfer-encoding" "") "")))
+                (and (stringp te) (s/contains (string-downcase te) "chunked")))
+              (let ((cl (if-some (m hm) (get m "content-length") nil)))
+                (if (null cl) -1
+                  (let ((size (if (stringp cl) (hp/http-parse-nonneg-int cl) -1)))
+                    (check (fx>= size 0) "aborting soak request has an invalid Content-Length")
+                    size)))
+              (hp/dlres-rest head)
+              0)
+            nil))))))
+;; Run soak request i on the worker's socket and return #(#(i outcome message)
+;; socket-or-nil). Later requests reuse the connection, as the Python soak did,
+;; and an abort always closes it.
+(def- soak-request ((cfg any) (socket any) (port i64) (i i64)) -> any (!io !fs-ro !actors !try)
+  (if (fx= (fxmod i 8) 7)
+    (match (rio/try-result (lambda () -> any (abort-request cfg socket port i)))
+      ((res/Ok r) (vec (if (and (fx>= (at r 0) 2) (not (at r 1))) (vec i 'abort "")
+                         (vec i 'err (cat "aborting soak request wasn't cut off mid-stream: "
+                                          (str (at r 0))
+                                          " decoded body reads before the response completed or ended")))
+                       nil))
+      ((res/Err e) (vec (vec i 'err e) nil)))
+    (match (rio/try-result (lambda () -> any
+                             (http-exchange cfg socket port "POST" "/v1/completions"
+                                            (soak-body i nil) 300000 t)))
+      ((res/Err e) (vec (vec i 'err e) nil))
+      ((res/Ok r)
+       (let ((bad (cond ((not (fx= (at r 0) 200))
+                         (cat "Soak req " (str i) " HTTP " (str (at r 0))))
+                        ((not (s/contains (at r 1) "data: [DONE]"))
+                         (cat "Soak req " (str i) " missing [DONE]"))
+                        (t nil))))
+         (if (null bad)
+           (vec (vec i 'ok "") (at r 2))
+           (progn (if (not (null (at r 2))) (net/acr-tcp-close (at r 2)))
+                  (vec (vec i 'err bad) nil))))))))
+;; A soak worker, taking one request at a time from the coordinator and keeping
+;; its socket between requests whenever the strict reader allows reuse.
+(def- soak-worker ((cfg any) (parent any) (port i64) (socket any)) -> i64 (!io !fs-ro !actors !try)
+  (recv-match
+    ((cons 'job i) (let ((r (soak-request cfg socket port i)))
+                     (send parent (cons 'soak-done (cons (self) (at r 0))))
+                     (soak-worker cfg parent port (at r 1))))
+    ('soak-stop (if (not (null socket)) (net/acr-tcp-close socket)) 0)))
+;; Start n workers and hand each one its first request.
+(def- start-soak-workers ((cfg any) (parent any) (port i64) (n i64) (i i64) (acc (list any))) -> any (!io !fs-ro !actors !try)
+  (if (fx<= n 0)
+    (vec i acc)
+    (let ((w (spawn soak-worker (list cfg parent port nil))))
+      (send w (cons 'job i))
+      (start-soak-workers cfg parent port (fx- n 1) (fx+ i 1) (cons w acc)))))
+;; Collect results, dispatching the next request as each worker frees up.
+(def- soak-collect ((cfg any) (next i64) (in-flight i64) (failed bool) (acc (list any))) -> (list any) !actors
+  (if (fx<= in-flight 0)
+    acc
+    (recv-match
+      ((cons 'soak-done (cons w r))
+       (let ((bad (or failed (eq (at r 1) 'err))))
+         (if (and (fx< next 64) (not bad))
+           (progn (send w (cons 'job next))
+                  (soak-collect cfg (fx+ next 1) in-flight bad (cons r acc)))
+           (soak-collect cfg next (fx- in-flight 1) bad (cons r acc)))))
+      ((:after 100) (check-cancelled (get cfg "watcher"))
+                    (soak-collect cfg next in-flight failed acc)))))
+;; Stop the soak workers.
+(def- stop-workers ((ws (list any))) -> bool !actors
+  (if (null ws) t (progn (send (car ws) 'soak-stop) (stop-workers (cdr ws)))))
+;; The failure with the smallest request index, or nil when every request behaved.
+(def- first-soak-error ((rs (list any)) (best any)) -> any
+  (cond ((null rs) best)
+        ((and (eq (at (car rs) 1) 'err) (or (null best) (fx< (at (car rs) 0) (at best 0))))
+         (first-soak-error (cdr rs) (car rs)))
+        (t (first-soak-error (cdr rs) best))))
+;; How many results have an outcome.
+(def- count-outcome ((rs (list any)) (kind sym) (n i64)) -> i64
+  (if (null rs)
+    n
+    (count-outcome (cdr rs) kind (if (eq (at (car rs) 1) kind) (fx+ n 1) n))))
+;; The alienserve_ counters of /metrics text, rejecting a non-integer counter.
+(def- parse-metrics ((lines (list str)) (m any)) -> any
+  (if (null lines)
+    m
+    (let ((line (car lines)))
+      (if (not (s/starts-with line "alienserve_"))
+        (parse-metrics (cdr lines) m)
+        (let* ((words (s/split-ws line))
+               (v (if (fx>= (len words) 2) (s/parse-int-strict (cadr words)) nil)))
+          (if (null v)
+            (error (cat "malformed /metrics line: " line))
+            (parse-metrics (cdr lines) (put m (car words) v))))))))
+;; A metric that must be present.
+(def- metric ((m any) (k str)) -> i64
+  (if (has m k) (get m k) (error (cat "missing metric " k))))
+;; Soak the server with 64 mixed streaming requests at concurrency 32.
+(def- op-soak ((cfg any)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((port (jint cfg "port" 18180))
+         (started (start-server cfg (sess/join-path (jstr cfg "models_dir") "Qwen3-8B") port
+                                (list "--max-kv-blocks" "256") nil))
+         (done (with-server started t
+                 (lambda (_p ready-ms)
+                   (let* ((me (self))
+                          (w (start-soak-workers cfg me port 32 0 nil))
+                          (rs (soak-collect cfg (at w 0) 32 nil nil)))
+                     (stop-workers (at w 1))
+                     (let ((bad (first-soak-error rs nil)))
+                       (if (not (null bad)) (error (at bad 2)) t))
+                     ;; Give retired-slot and retired-unpin sweeps a brief beat to settle.
+                     (nap (get cfg "watcher") 500)
+                     (let* ((h (http-req cfg port "GET" "/health" "" 60000))
+                            (hdata (http-json h "/health")))
+                       (check (and (fx= (car h) 200) (j/json-false-p (get-or hdata "poisoned" nil)))
+                              (cat "Soak /health failed: " (str (car h)) " " (cdr h))))
+                     (let* ((mt (http-req cfg port "GET" "/metrics" "" 60000))
+                            (m (parse-metrics (s/split-lines (cdr mt)) (map))))
+                       (check (fx= (car mt) 200) (cat "Soak /metrics failed: " (str (car mt))))
+                       (map-list (lambda (k) (check (and (fx>= (metric m k) 0) (fx<= (metric m k) 256))
+                                                     (cat "KV counter out of range: " k)))
+                                 (list "alienserve_kv_blocks_total" "alienserve_kv_blocks_free"
+                                       "alienserve_kv_blocks_radix" "alienserve_kv_blocks_active_priv"
+                                       "alienserve_kv_blocks_retired") nil)
+                       (let ((cons-blocks (fx+ (fx+ (metric m "alienserve_kv_blocks_free")
+                                                    (metric m "alienserve_kv_blocks_radix"))
+                                               (fx+ (metric m "alienserve_kv_blocks_active_priv")
+                                                    (metric m "alienserve_kv_blocks_retired")))))
+                       (check (and (fx= cons-blocks (metric m "alienserve_kv_blocks_total"))
+                                   (fx= cons-blocks 256))
+                              (cat "KV conservation violation: " (j/encode m)))
+                       (check (fx= (metric m "alienserve_kv_blocks_active_priv") 0)
+                              (cat "Leaked active_priv blocks: " (j/encode m)))
+                       (check (fx= (metric m "alienserve_kv_blocks_retired") 0)
+                              (cat "Leaked retired blocks: " (j/encode m)))
+                       (check (fx= (jint m "alienserve_tp_poisoned" 0) 0)
+                              (cat "Unexpected poison during soak: " (j/encode m)))
+                       (vec ready-ms (count-outcome rs 'ok 0) (count-outcome rs 'abort 0) m)))))))
+         (v (at done 0))
+         (log (at done 1))
+         (m (at v 3)))
+    (check (and (not (s/contains log "rc=-15")) (not (s/contains log " -15")))
+           (cat "False -15 shared-prefix write error detected in server log!\n" (tail log 2000)))
+    (print (cat "[PASS] Gate A soak: ok=" (str (at v 1)) "/56 (100% HTTP 200), aborts=" (str (at v 2))
+                ", evictions=" (str (jint m "alienserve_prefix_cache_evictions_total" 0))
+                ", 256/256 KV conserved, 0 false -15, sanitizer={'see_suite': 'sanitizer'}"))
+    (map "ready_ms" (core/round-decimals (at v 0) 1)
+         "ok_reqs" (at v 1)
+         "aborted_reqs" (at v 2)
+         "evictions" (jint m "alienserve_prefix_cache_evictions_total" 0)
+         "kv_total" (metric m "alienserve_kv_blocks_total")
+         "sanitizer" (map "see_suite" "sanitizer"))))
+;; Run the routing subtests in their own children, each forcing its own transport.
+(def- op-routing ((cfg any)) -> any (!io !fs-ro !exec !actors)
+  (let* ((jitter (ok-result (run-subtest cfg "routing_matrix"
+                                         (pairs (list "ALIEN_SERVE_TEST_JITTER_US" "500")) 0 300)
+                            "routing_matrix jitter"))
+         (nop2p (ok-result (run-subtest cfg "no_p2p"
+                                        (pairs (list "ALIEN_SERVE_TEST_FORCE_NO_P2P" "1" "ALIEN_SERVE_TEST_JITTER_US" "250")) 0 300)
+                           "no_p2p subtest"))
+         (nodmaq (ok-result (run-subtest cfg "no_dma_qual"
+                                         (pairs (list "ALIEN_SERVE_TEST_FORCE_NO_DMA_QUAL" "1")) 0 300)
+                            "no_dma_qual subtest"))
+         (b24 (ok-result (run-subtest cfg "b24_min_bucket48_8b"
+                                      (pairs (list "ALIEN_SERVE_TEST_MIN_BUCKET" "48" "ALIEN_SERVE_TEST_JITTER_US" "500")) 0 300)
+                         "b24_min_bucket48_8b"))
+         (g31 (at (run-subtest cfg "logits_gen_boundary"
+                               (pairs (list "ALIEN_SERVE_TEST_SEED_LOGITS_GEN" (str (fx- 2147483648 3)))) 0 300) 2))
+         (g32 (at (run-subtest cfg "logits_gen_boundary"
+                               (pairs (list "ALIEN_SERVE_TEST_SEED_LOGITS_GEN" (str (fx- 4294967296 3)))) 0 300) 2))
+         (cells (get-or jitter "cells" nil)))
+    (check (and (mapp g31) (jbool g31 "ok") (mapp g32) (jbool g32 "ok"))
+           "logits_gen_boundary subtest failed")
+    (check (vecp cells) "routing_matrix did not report its cells")
+    (print (cat "[PASS] Gate A routing_perturb: " (str (len cells))
+                " transport/schedule cells bit-exact under 500us jitter, "
+                "no-P2P & no-DMA-qual fail-closed, B=24->48, M=33 dirty-pad, dup 1->2 logits, "
+                "2^31 & 2^32 gen crossings OK"))
+    (map "jitter_matrix" jitter "no_p2p" nop2p "no_dma_qual" nodmaq
+         "b24_bucket48_8b" b24 "gen_2p31" g31 "gen_2p32" g32)))
+;; One server command line that must exit 2.
+(def- bad-cli ((bin str) (label str) (args (list str))) -> any (!fs-ro !exec)
+  (let ((r (exec-raw 15 nil (append (list bin) args))))
+    (check (fx= (at r 0) 2) (cat "Expected CLI " label " exit code 2, got " (str (at r 0))
+                                  " (" (at r 1) " " (at r 2) ")")) r))
+;; The server's own command line must fail closed on bad flags.
+(def- op-sampler-cli ((cfg any)) -> any (!fs-ro !exec)
+  (let* ((bin (jstr cfg "bin")) (mdir (sess/join-path (jstr cfg "models_dir") "Qwen3-8B"))
+         (tp4 (bad-cli bin "--tp 4" (list "--model" mdir "--tp" "4"))))
+    (bad-cli bin "--port abc" (list "--model" mdir "--port" "abc"))
+    (bad-cli bin "--max-batch xyz" (list "--model" mdir "--max-batch" "xyz"))
+    (let ((broker (exec-raw 15 nil (list bin "--selftest-broker"))))
+      (check (and (fx= (at broker 0) 0) (s/contains (at broker 1) "[selftest-broker PASS]"))
+             (cat "Expected --selftest-broker PASS, got rc=" (str (at broker 0)) " out=" (at broker 1))))
+    (map "cli_tp4_rc" (at tp4 0))))
+;; Everything an open log has grown by since off, as #(text new-size).
+(def- log-since ((p any) (off i64)) -> any (!fs !fs-ro !try)
+  (match (rio/try-result (lambda () -> any
+                            (let* ((sz (fd-size (at p 3)))
+                                   (from (if (fx< sz off) 0 off)))
+                              (vec (fd-pread (at p 3) (fx+ (fx- sz from) 1) from) sz))))
+    ((res/Ok x) x) ((res/Err _e) (vec "" off))))
+;; Watch the whole server log from where the last read ended, keeping only a
+;; marker-sized overlap, and report when the fatal line first appeared.
+(def- fatal-watcher ((parent any) (log any) (marker str) (deadline f64) (off i64)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((r (log-since log off)))
+    (cond ((s/contains (at r 0) marker) (send parent (cons 'gate-fatal (now-ms))) 0)
+          ((not (f64< (now-ms) deadline)) (send parent (cons 'gate-fatal nil)) 0)
+          (t (nap nil 5)
+             (fatal-watcher parent log marker deadline
+                            (let ((next (fx- (at r 1) (fx- (len marker) 1))))
+                              (if (fx< next 0) 0 next)))))))
+;; The collective-timeout half, where a stalled rank must poison the engine.
+(def- fault-collective ((cfg any) (port i64) (mdir str)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((started (start-server cfg mdir port nil
+                                (pairs (list "ALIEN_SERVE_TP_TIMEOUT_MS" "200" "ALIEN_SERVE_TP_HOST_DEADLINE_MS" "1000" "ALIEN_SERVE_TEST_STALL_RANK1_MS" "400"))))
+         (done (with-server started t
+                 (lambda (p _ready)
+                   (let* ((t0 (now-ms))
+                          (body (j/encode (map "prompt" "Write a long essay about physics:"
+                                               "max_tokens" 64 "temperature" 0.0 "stream" (j/SJTrue))))
+                          (sse (http-req cfg port "POST" "/v1/completions" body 15000))
+                          (drain (f64- (now-ms) t0)))
+                     ;; Drain after the 200ms timeout must stay under 500ms, with jitter room.
+                     (check (f64< drain 900.0)
+                            (cat "Collective timeout drain too slow: " (fmt1 drain) "ms"))
+                     (check (alive-p p) "Server died instead of staying poisoned alive")
+                     (if (fx= (car sse) 200)
+                       (progn
+                         (check (s/contains (string-downcase (cdr sse)) "error")
+                                (cat "Active SSE missing terminal error frame: " (cdr sse)))
+                         (check (not (s/contains (cdr sse) "data: [DONE]"))
+                                (cat "Poisoned SSE must NOT send [DONE]: " (cdr sse))))
+                       (check (fx= (car sse) 503)
+                              (cat "Expected HTTP 200 (mid-stream error) or 503, got "
+                                   (str (car sse)) ": " (cdr sse))))
+                     (let* ((h (http-req cfg port "GET" "/health" "" 5000))
+                            (hdata (http-json h "/health")))
+                       (check (and (fx= (car h) 503) (j/json-true-p (get-or hdata "poisoned" nil)))
+                              (cat "Expected /health HTTP 503 poisoned=true, got "
+                                   (str (car h)) " " (cdr h)))
+                       (let ((pre (http-req cfg port "POST" "/v1/completions"
+                                            (j/encode (map "prompt" "Hello" "max_tokens" 8 "temperature" 0.0 "stream" (j/SJFalse)))
+                                            5000)))
+                         (check (fx= (car pre) 503)
+                                (cat "Expected pre-header HTTP 503 when poisoned, got "
+                                     (str (car pre)) " " (cdr pre)))
+                         (vec drain (car sse) (car h) (car pre)))))))))
+    (at done 0)))
+;; The non-collective stall half, bounded by the host deadline plus its drain.
+(def- fault-stall ((cfg any) (port i64) (mdir str)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((started (start-server cfg mdir port nil
+                                (pairs (list "ALIEN_SERVE_TP_TIMEOUT_MS" "200" "ALIEN_SERVE_TP_HOST_DEADLINE_MS" "600" "ALIEN_SERVE_TEST_HANG_MS" "3000"))))
+         (done (with-server started nil
+                 (lambda (p _ready)
+                   (let ((me (self)) (marker "[AlienServe FATAL] GPU drain exceeded 500 ms"))
+                     (spawn fatal-watcher (list me p marker (f64+ (now-ms) 10000.0) 0))
+                     (let* ((t0 (now-ms))
+                            (_req (rio/try-result
+                                    (lambda () -> any
+                                      (http-req cfg port "POST" "/v1/completions"
+                                                (j/encode (map "prompt" "Trigger hang"
+                                                               "max_tokens" 4 "temperature" 0.0))
+                                                3000))))
+                            (exited (wait-for (get cfg "watcher") (f64+ t0 5000.0) 5 (lambda () (not (alive-p p)))))
+                            (t-reap (now-ms))
+                            (rc (if exited (reap p) -1))
+                            (log (read-log p))
+                            (fatal (recv-match ((cons 'gate-fatal tt) tt) ((:after 2000) nil)))
+                            (reap-ms (f64- t-reap t0)))
+                       (check (and exited (not (fx= rc 0)))
+                              (cat "Non-collective GPU stall child did not exit non-zero (rc="
+                                   (if exited (str rc) "None") ", elapsed=" (fmt1 reap-ms) "ms)\n"
+                                   (tail log 4000)))
+                       (check (not (null fatal))
+                              (cat "Non-collective GPU stall: child exited WITHOUT the host-deadline "
+                                   "+ bounded-drain _exit(1) escalation\n" (tail log 4000)))
+                       (let ((exit-ms (f64- fatal t0)) (teardown (f64- t-reap fatal)))
+                         ;; Escalation comes from the host deadline (600 ms) plus the bounded
+                         ;; drain (500 ms), so it must never arrive earlier than that.
+                         (check (not (f64< exit-ms 1080.0))
+                                (cat "_exit(1) fired before host deadline + drain: " (fmt1 exit-ms) "ms"))
+                         (check (f64< exit-ms 1500.0)
+                                (cat "_exit(1) exceeded 1,500 ms bound: " (fmt1 exit-ms) "ms"))
+                         (check (f64< teardown 1000.0)
+                                (cat "Post-_exit(1) driver teardown/reap took " (fmt1 teardown) "ms"))
+                         (vec rc exit-ms reap-ms teardown))))))))
+    (at done 0)))
+;; Both fault halves, plus the direct C-ABI collective timeout in its own child.
+(def- op-fault ((cfg any)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((port (jint cfg "port" 18180))
+         (mdir (sess/join-path (jstr cfg "models_dir") "Qwen3-8B"))
+         (cabi (ok-result (run-subtest cfg "cabi_collective_timeout"
+                                       (pairs (list "ALIEN_SERVE_TP_TIMEOUT_MS" "200" "ALIEN_SERVE_TP_HOST_DEADLINE_MS" "1000" "ALIEN_SERVE_TEST_STALL_RANK1_MS" "400")) 0 300)
+                          "C-ABI collective timeout"))
+         (coll (fault-collective cfg port mdir))
+         (stall (fault-stall cfg (fx+ port 1) mdir)))
+    (print (cat "[PASS] Gate A fault_injection: (1) collective timeout drain=" (fmt0 (at coll 0))
+                "ms, /health=503 poisoned=true, pre-header=503, SSE err w/o [DONE]; "
+                "(2) non-collective stall _exit(" (str (at stall 0)) ") in " (fmt0 (at stall 1))
+                "ms (<1500ms), reaped at " (fmt0 (at stall 2)) "ms"))
+    (map "collective_timeout"
+         (map "cabi" cabi
+              "http_drain_ms" (core/round-decimals (at coll 0) 1)
+              "sse_status" (at coll 1)
+              "health_status" (at coll 2)
+              "pre_header_status" (at coll 3))
+         "non_collective_stall"
+         (map "exit_code" (at stall 0)
+              "exit_ms" (core/round-decimals (at stall 1) 1)
+              "reap_ms" (core/round-decimals (at stall 2) 1)
+              "driver_teardown_ms" (core/round-decimals (at stall 3) 1)))))
+;; Every live kernel that declares shared memory, plus the shared-reduction kernels.
+(def- racecheck-tp1-kernels () -> (list str)
+  (list "k_sample_rows" "k_embed_tokens" "k_add_rmsnorm" "k_detect_shared_prefix"
+        "k_gqa_flash_decode_cascade"))
+;; The BF16 shared-memory kernels, omitting the dead k_gather_final_rmsnorm.
+(def- racecheck-kernels-bf16 () -> (list str)
+  (list "k_paged_flash_prefill_gqa4"
+        "k_gqa_flash_decode_splitk" "k_gqa_flash_decode_cascade" "k_gqa_flash_decode_reduce"
+        "k_tp_ar_add_rmsnorm" "k_add_multi_rmsnorm" "k_add_multi_only" "k_add_rmsnorm" "k_rmsnorm"
+        "k_gather_final_rmsnorm_ro" "k_local_argmax_row" "k_reduce_global_argmax"
+        "k_sample_rows" "k_qknorm_rope_kv_scatter" "k_tp_embed_tokens" "k_embed_tokens"
+        "k_apply_block_deltas" "k_detect_shared_prefix"
+        "k_bf16_gemv_tc_1_4" "k_bf16_gemv_tc_1_2" "k_bf16_gemv_tc_2_2" "k_bf16_gemv_tc_64x64"))
+;; The AWQ shared-memory kernels on the SM80 dispatch.
+(def- racecheck-kernels-awq-sm80 () -> (list str)
+  (list "k_paged_flash_prefill_gqa8"
+        "k_awq_marlin_outer128_bn64_1" "k_awq_marlin_outer128_2"
+        "k_awq_marlin_outer128_bn64_3" "k_awq_marlin_v7_bn64_4"
+        "k_awq_marlin_v4_4blk" "k_awq_gemv_m1_hfma2_indep_4" "k_marlin_splitk_reduce"
+        "k_awq_dequant_to_bf16"))
+;; The AWQ shared-memory kernels on the Hopper dispatch.
+(def- racecheck-kernels-awq-sm90 () -> (list str)
+  (list "k_paged_flash_prefill_gqa8"
+        "k_awq_gemv_m1_hfma2_sm90a_2" "k_awq_gemv_m1_hfma2_indep_2"
+        "k_awq_hopper_wgmma_bn64_16" "k_awq_hopper_wgmma_bn64_32"
+        "k_awq_hopper_wgmma_bn64_64" "k_awq_hopper_wgmma_bn128_128"
+        "k_awq_hopper_wgmma_bn128_128_sk"
+        "k_marlin_splitk_reduce"))
+;; The device ids of a comma list, or nil when the driver named none.
+(def- parse-device-ids ((csv str)) -> any
+  (if (equal csv "")
+    nil
+    (map-list (lambda (x) (or (s/parse-int-strict (s/trim x))
+                              (error (cat "bad device id: " x))))
+              (split-csv csv) nil)))
+;; True when every rank is a strict Hopper part.
+(def- all-hopper-p ((cfg any) (devs (list any))) -> bool
+  (if (null devs)
+    t
+    (let ((cc (get-or (get-or cfg "gpu_ccs" (map)) (str (car devs)) nil)))
+      (and (vecp cc) (fx= (at cc 0) 9) (fx= (at cc 1) 0) (all-hopper-p cfg (cdr devs))))))
+;; True when an observed symbol proves the Hopper dispatch really ran.
+(def- hopper-observed-p ((syms (list str)) (counts any)) -> bool
+  (if (null syms)
+    nil
+    (let ((sym (car syms)))
+      (or (and (fx> (jint counts sym 0) 0)
+               (or (s/starts-with sym "k_awq_hopper_wgmma_")
+                   (s/starts-with sym "k_awq_gemv_m1_hfma2_sm90a_")))
+          (hopper-observed-p (cdr syms) counts)))))
+;; The AWQ manifest that matches production dispatch across all ranks.
+(def- racecheck-kernels-awq ((cfg any) (observed any)) -> (list str)
+  (let ((devs (or (parse-device-ids (jstr cfg "tp_devices")) (list 0 1))))
+    (cond ((or (null devs) (not (all-hopper-p cfg devs))) (racecheck-kernels-awq-sm80))
+          ((and (not (null observed))
+                (not (hopper-observed-p (map-keys observed) observed)))
+           (racecheck-kernels-awq-sm80))
+          (t (racecheck-kernels-awq-sm90)))))
+;; One launch-audit run. The spy must produce its counts file, or the audit proves nothing.
+(def- audit-one ((cfg any) (log-dir str) (spy-so str) (model str) (engine str))
+                -> any (!fs !fs-ro !exec !try)
+  (let* ((out-json (sess/join-path log-dir (cat "launch_audit_" model "_" engine ".json")))
+         (preload (or (sh/getenv "LD_PRELOAD") "")))
+    (rio/try-result (lambda () -> i64 (sys-unlink out-json)))
+    (let* ((env (list (cons "AS_RACECHECK_MODEL" model)
+                      (cons "AS_RACECHECK_ENGINES" engine)
+                      (cons "AS_LAUNCH_AUDIT_OUT" out-json)
+                      (cons "LD_PRELOAD" (if (equal preload "") spy-so (cat spy-so ":" preload)))))
+           (r (exec-raw 0 env (subtest-cmd cfg "racecheck_step" nil)))
+           (combined (cat (at r 1) "\n" (at r 2))))
+      (check (and (fx= (at r 0) 0) (not (s/contains combined "[launch_spy] FAIL-CLOSED")))
+             (cat "launch_audit(" model ", " engine ") FAIL-CLOSED rc=" (str (at r 0))
+                  "\nSTDOUT:\n" (tail (at r 1) 2000) "\nSTDERR:\n" (tail (at r 2) 2000)))
+      (check (sh/file-p out-json)
+             (cat "launch_audit(" model ", " engine ") FAIL-CLOSED: missing audit output " out-json))
+      (json! (read-file out-json) "the launch audit"))))
+;; Run the audit for each pair in sorted order, collecting counts by "model|engine".
+(def- audit-pairs ((cfg any) (log-dir str) (spy-so str) (pairs (list str)) (acc any))
+                  -> any (!fs !fs-ro !exec !try)
+  (if (null pairs)
+    acc
+    (let* ((key (car pairs))
+           (bar (string-find key "|" 0))
+           (counts (audit-one cfg log-dir spy-so (sub key 0 bar) (sub key (fx+ bar 1) (len key)))))
+      (audit-pairs cfg log-dir spy-so (cdr pairs) (put acc key counts)))))
+;; One fast unsanitized launch-count spy per unique model and engine pair.
+(def- audit-launches ((cfg any) (log-dir str) (pairs (list str))) -> any (!fs !fs-ro !exec !try)
+  (if (null pairs)
+    (map)
+    (let* ((spy-c (sess/join-path log-dir "_launch_spy.c"))
+           (spy-so (sess/join-path log-dir "_launch_spy.so")))
+      (write-file spy-c (launch-audit-spy-c))
+      (let ((r (sh/exec-cmd (list (or (sh/which "cc") "cc") "-shared" "-fPIC" "-O2" spy-c "-ldl" "-lpthread" "-o" spy-so) "")))
+        (check (fx= (at r 0) 0)
+               (cat "cannot build the launch audit spy (rc=" (str (at r 0)) "): " (at r 2))))
+      (audit-pairs cfg log-dir spy-so (s/sort-strings pairs) (map)))))
+;; Children by parent pid, built in one pass over /proc.
+(def- ppid-index ((stats (list any)) (m any)) -> any
+  (if (null stats) m
+    (let ((ps (car stats)))
+      (ppid-index (cdr stats)
+                  (put m (core/procstat-ppid ps)
+                       (cons (core/procstat-pid ps) (get-or m (core/procstat-ppid ps) nil)))))))
+;; Resident bytes of a pid and its descendants, walking the PPID index once.
+(def- rss-tree ((index any) (stack (list any)) (seen any) (page i64) (total i64)) -> i64
+                     (!fs !fs-ro !try)
+  (cond ((null stack) total)
+        ((has seen (car stack)) (rss-tree index (cdr stack) seen page total))
+        (t (let ((n (core/parse-proc-statm
+                      (or (sess/read-proc-small (cat "/proc/" (str (car stack)) "/statm")) "")
+                      page)))
+             (rss-tree index (append (get-or index (car stack) nil) (cdr stack))
+                       (put seen (car stack) t) page (fx+ total (or n 0)))))))
+;; Resident memory in GiB. racecheck once grew past 280 GiB in host RAM.
+(def- tree-rss-gib ((cfg any) (pid i64)) -> f64 (!fs !fs-ro !try)
+  (let ((entries (sys-readdir-result "/proc")))
+    (if (fixnump entries) 0.0
+      (f64/ (f64 (rss-tree (ppid-index (sess/scan-proc-stats-loop entries nil) (map))
+                           (list pid) (map) (jint cfg "page_size" 4096) 0))
+            1073741824.0))))
+;; Watch a sanitizer child, sampling host memory every two seconds.
+(def- sanitizer-watch ((cfg any) (p any) (t0 f64) (peak f64) (next-sample f64))
+                      -> any (!io !fs !fs-ro !exec !actors !try)
+  (if (not (alive-p p))
+    (vec peak "")
+    (progn
+      (nap (get cfg "watcher") 100)
+      (if (f64< (now-ms) next-sample)
+        (sanitizer-watch cfg p t0 peak next-sample)
+        (let* ((rss (tree-rss-gib cfg (at p 1)))
+               (peak1 (if (f64> rss peak) rss peak))
+               (limit (jnum cfg "sanitizer_max_rss_gib" 64.0))
+               (reason (cond ((f64> rss limit)
+                              (cat "host RSS " (fmt1 rss) " GiB > " (f64->str limit) " GiB"))
+                             ((f64> (f64- (now-ms) t0) 7200000.0) "timeout 7200 s")
+                             (t ""))))
+          (if (equal reason "")
+            (sanitizer-watch cfg p t0 peak1 (f64+ next-sample 2000.0))
+            (vec peak1 reason)))))))
+;; A run is #(tool model kernel engine), with empty strings for a whole-model tool.
+(def- kernel-runs ((kernels (list str)) (model str) (acc (list any))) -> (list any)
+  (if (null kernels)
+    (reverse acc)
+    (let ((k (car kernels)))
+      (kernel-runs (cdr kernels) model
+                   (cons (vec "racecheck" model k
+                              (if (member k (racecheck-tp1-kernels)) "tp1" "auto"))
+                         acc)))))
+;; The runs the tools ask for, in order, plus the audit pairs they need.
+(def- plan-runs ((tools (list str)) (runs (list any)) (pairs (list str)) (race bool)) -> any
+  (cond
+    ((null tools) (vec runs pairs race))
+    ((equal (car tools) "racecheck")
+     (plan-runs (cdr tools)
+                (append runs (kernel-runs (racecheck-kernels-bf16) "Qwen3-8B" nil))
+                (list "Qwen3-8B|auto" "Qwen3-8B|tp1" "Qwen3-32B-AWQ|auto")
+                t))
+    (t
+     (plan-runs (cdr tools) (append runs (list (vec (car tools) "" "" ""))) pairs race))))
+;; Lines of a sanitizer log that hold its summary.
+(def- summary-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((or (s/contains (car lines) "ERROR SUMMARY") (s/contains (car lines) "RACECHECK SUMMARY"))
+         (summary-lines (cdr lines) (cons (car lines) acc)))
+        (t (summary-lines (cdr lines) acc))))
+;; The end of the digit run at i, and whether any digit was nonzero.
+(def- digit-run ((x str) (i i64) (nonzero bool)) -> any
+  (if (and (fx< i (len x)) (fx>= (byte x i) 48) (fx<= (byte x i) 57))
+    (digit-run x (fx+ i 1) (or nonzero (not (fx= (byte x i) 48))))
+    (vec i nonzero)))
+;; True when x at i starts one of the sanitizer count words.
+(def- count-word-p ((x str) (i i64)) -> bool
+  (or (string-eq-at x i "error") (string-eq-at x i "hazard") (string-eq-at x i "warning")))
+;; Every "<n> errors/hazards/warnings" count in a summary line.
+(def- line-counts ((x str) (i i64) (acc (list any))) -> (list any)
+  (cond ((fx>= i (len x)) (reverse acc))
+        ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57))
+         (let* ((r (digit-run x i nil)) (j (at r 0)))
+           (if (and (fx< (fx+ j 1) (len x)) (fx= (byte x j) 32) (count-word-p x (fx+ j 1)))
+             (line-counts x j (cons (at r 1) acc))
+             (line-counts x j acc))))
+        (t (line-counts x (fx+ i 1) acc))))
+;; All counts in the summary lines.
+(def- summary-counts ((lines (list str)) (acc (list any))) -> (list any)
+  (if (null lines) acc (summary-counts (cdr lines) (append acc (line-counts (car lines) 0 nil)))))
+;; True when no count had a nonzero digit.
+(def- all-zero-p ((xs (list any))) -> bool
+  (or (null xs) (and (not (car xs)) (all-zero-p (cdr xs)))))
+;; A Python-style list of strings, for messages that used to print a Python list.
+(def- repr-lines ((xs (list str))) -> str
+  (cat "[" (s/join-nonempty (map-list (lambda (x) (cat "'" x "'")) xs nil) ", ") "]"))
+;; Run one sanitizer invocation and return #(env tag result).
+(def- sanitizer-one ((cfg any) (cs str) (log-dir str) (counts any) (env (list any)) (run any))
+                    -> any (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tool (at run 0)) (model (at run 1)) (kernel (at run 2)) (engine (at run 3))
+         (tag (if (equal model "") tool (cat tool "_" model "_" kernel)))
+         (log-path (sess/join-path log-dir (cat "sanitizer_" tag ".log")))
+         (syms (get-or counts (cat model "|" engine) (map)))
+         (matched (if (equal tool "racecheck") (jint syms kernel 0) nil))
+         (exact (cat "^" kernel "$")))
+    (if (equal tool "racecheck")
+      (check (fx> matched 0)
+             (cat tag ": FAIL-CLOSED 0 matching CUDA kernel launches for regex=" exact
+                   " under model=" model " engine=" engine "! Observed symbols: "
+                   (repr-lines (s/sort-strings (map-keys syms))))))
+    (let* ((env1 (if (equal tool "racecheck")
+                   (env-set (env-set env "AS_RACECHECK_MODEL" model) "AS_RACECHECK_ENGINES" engine)
+                   env))
+           (cmd0 (list cs "--tool" tool "--error-exitcode" "99" "--log-file" log-path
+                       "--print-limit" "1000"))
+           (cmd1 (if (equal tool "racecheck")
+                   (append cmd0 (list "--racecheck-report" "all" "--kernel-name" (cat "regex=" exact)
+                                      "--launch-count" "6"))
+                   cmd0))
+           (cmd (append cmd1 (subtest-cmd cfg (if (equal tool "racecheck")
+                                                "racecheck_step" "sanitizer_step") nil)))
+           (out (or (sh/mktemp-file nil "as_sanitizer_out") (error "cannot create a sanitizer output file")))
+           (t0 (now-ms))
+           (p (spawn-session cfg cmd env1 out))
+           (wr (rio/try-result (lambda () -> any
+                                 (sanitizer-watch cfg p t0 0.0 (f64+ t0 2000.0)))))
+           (stopped (stop-process p 0))
+           (watched (match wr ((res/Ok v) v) ((res/Err e) (error e))))
+           (stdout (at stopped 0)) (rc (at stopped 1))
+           (elapsed (f64/ (f64- (now-ms) t0) 1000.0)))
+      (check (equal (at watched 1) "")
+             (cat "compute-sanitizer " tag " aborted by watchdog: " (at watched 1)))
+      (write-file (cat log-path ".stdout") stdout)
+      (let* ((log (read-or-empty log-path))
+             (summary (summary-lines (s/split-lines log) nil))
+             (sub (subtest-json (s/split-lines stdout) nil))
+             (nums (summary-counts summary nil)))
+        (if (equal tool "racecheck")
+          (let ((low (string-downcase log)))
+            (check (and (not (s/contains low "no kernels were")) (not (s/contains low "0 kernels")))
+                   (cat tag ": compute-sanitizer reported 0 matching kernels:\n" (tail log 2000)))))
+        (check (and (fx= rc 0) (mapp sub) (jbool sub "ok") (vecp (get-or sub "covered" nil)))
+               (cat "compute-sanitizer --tool " tool " failed rc=" (str rc) ": "
+                    (repr-lines summary) "\n" (tail log 4000) "\n" (tail stdout 2000) "\n"))
+        (check (and (not (null summary)) (not (null nums)) (all-zero-p nums))
+               (cat tag ": non-zero sanitizer findings " (repr-lines summary)))
+        (vec env1 tag
+             (map "summary" (apply vec summary)
+                  "covered" (get sub "covered")
+                  "elapsed_s" (core/round-decimals elapsed 1)
+                  "peak_host_rss_gib" (core/round-decimals (at watched 0) 1)
+                  "log" log-path
+                  "matched_launches" (if (null matched) (j/SJNull) matched)))))))
+;; Run every planned invocation in order, keeping the report tags in run order.
+(def- sanitizer-runs ((cfg any) (cs str) (log-dir str) (counts any) (env (list any))
+                      (runs (list any)) (out any) (tags (list str)))
+                     -> any (!io !fs !fs-ro !exec !actors !try)
+  (if (null runs)
+    (vec out (reverse tags))
+    (let ((r (sanitizer-one cfg cs log-dir counts env (car runs))))
+      (sanitizer-runs cfg cs log-dir counts (at r 0) (cdr runs)
+                      (put out (at r 1) (at r 2)) (cons (at r 1) tags)))))
+;; The "[PASS] Gate A sanitizer" detail, one entry per run.
+(def- sanitizer-detail ((tags (list str)) (out any) (acc (list str))) -> str
+  (if (null tags)
+    (s/join-nonempty (reverse acc) ", ")
+    (sanitizer-detail (cdr tags) out
+                      (cons (cat (car tags) ": "
+                                 (repr-lines (let ((v (get (get out (car tags)) "summary")))
+                                               (map-list (lambda (i) (at v i))
+                                                         (indices 0 (len v) nil) nil))))
+                            acc))))
+;; The indices below n.
+(def- indices ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc) (indices (fx+ i 1) n (cons i acc))))
+;; memcheck and racecheck over every TP path.
+(def- op-sanitizer ((cfg any)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (let ((cs (jstr cfg "compute_sanitizer")))
+      (check (sh/file-p cs) (cat "compute-sanitizer not found at " cs))
+      (let* ((named (jstr cfg "sanitizer_log_dir"))
+             (log-dir (if (equal named "")
+                        (or (sh/mktemp-dir "as_sanitizer") (error "cannot create a sanitizer log directory"))
+                        named))
+             (_mk (sh/mkdir-p log-dir))
+             (plan (plan-runs (split-csv (jstr cfg "sanitizer_tools")) nil nil nil))
+             (counts (audit-launches cfg log-dir (at plan 1)))
+             (runs (if (at plan 2)
+                     (append (at plan 0)
+                             (kernel-runs (racecheck-kernels-awq cfg (get-or counts "Qwen3-32B-AWQ|auto" nil))
+                                          "Qwen3-32B-AWQ" nil))
+                     (at plan 0)))
+             (env (pairs (list "ALIEN_SERVE_TP_TIMEOUT_MS" "120000" "ALIEN_SERVE_TP_HOST_DEADLINE_MS" "600000" "ALIEN_SERVE_TEST_THREADED_GRAPH_LAUNCH" "1")))
+             (done (sanitizer-runs cfg cs log-dir counts env runs (map) nil)))
+        (print (cat "[PASS] Gate A sanitizer: " (sanitizer-detail (at done 1) (at done 0) nil)))
+        (at done 0))))
+;; The launch-audit interposer, byte for byte as it was in the Python suite. It has to stay
+;; C: it preloads into the engine's process and wraps cudaLaunchKernel and dlsym there,
+;; which is a platform boundary rather than logic this port can honestly claim.
+(def- launch-audit-spy-c-1 () -> str "
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct { char name[256]; unsigned long count; } Entry;
+static Entry g_entries[512];
+static int g_n = 0;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void record_sym_name(const char* sname) {
+    if (!sname) return;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_n; ++i) {
+        if (strcmp(g_entries[i].name, sname) == 0) {
+            g_entries[i].count++;
+            pthread_mutex_unlock(&g_mu);
+            return;
+        }
+    }
+    if (g_n < 512) {
+        strncpy(g_entries[g_n].name, sname, sizeof(g_entries[g_n].name) - 1);
+        g_entries[g_n].name[sizeof(g_entries[g_n].name) - 1] = '\\0';
+        g_entries[g_n].count = 1;
+        g_n++;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+typedef int (*launch_fn_t)(const void*, unsigned long long, unsigned int, unsigned long long, unsigned int, void**, size_t, void*);
+int cudaLaunchKernel(const void* func, unsigned long long g_xy, unsigned int g_z,
+                     unsigned long long b_xy, unsigned int b_z, void** args, size_t smem, void* stream) {
+    static void* real_next = NULL;
+    static void* real_cu12 = NULL;
+
+    Dl_info info;
+    int has_info = (dladdr(func, &info) != 0);
+    int is_alien = (has_info && info.dli_fname != NULL &&
+                    strstr(info.dli_fname, \"libalien_serve_cuda\") != NULL);
+
+    launch_fn_t fn = NULL;
+    if (is_alien) {
+        fn = (launch_fn_t)__atomic_load_n(&real_cu12, __ATOMIC_ACQUIRE);
+        if (!fn) {
+            void* h12 = dlopen(\"libcudart.so.12\", RTLD_LAZY | RTLD_NOLOAD);
+            void* sym = h12 ? dlsym(h12, \"cudaLaunchKernel\") : NULL;
+            if (!h12 || !sym) {
+                fprintf(stderr, \"[launch_spy] FAIL-CLOSED: failed to resolve cudaLaunchKernel from libcudart.so.12 for libalien_serve_cuda launch\\n\");
+                fflush(stderr);
+                _exit(98);
+            }
+            __atomic_store_n(&real_cu12, sym, __ATOMIC_RELEASE);
+            fn = (launch_fn_t)sym;
+        }
+    } else {
+        fn = (launch_fn_t)__atomic_load_n(&real_next, __ATOMIC_ACQUIRE);
+        if (!fn) {
+            void* sym = dlsym(RTLD_NEXT, \"cudaLaunchKernel\");
+            if (!sym) {
+                fprintf(stderr, \"[launch_spy] FAIL-CLOSED: failed to resolve cudaLaunchKernel via RTLD_NEXT\\n\");
+                fflush(stderr);
+                _exit(98);
+            }
+            __atomic_store_n(&real_next, sym, __ATOMIC_RELEASE);
+            fn = (launch_fn_t)sym;
+        }
+    }
+
+    int rc = fn(func, g_xy, g_z, b_xy, b_z, args, smem, stream);
+    if (rc == 0 && has_info && info.dli_sname != NULL) {
+        record_sym_name(info.dli_sname);
+    }
+    return rc;
+}
+
+typedef struct { void* fn; char name[128]; } CuFnMap;
+static CuFnMap g_cufns[512];
+static int g_ncufns = 0;
+")
+
+;; The second half of the interposer.
+(def- launch-audit-spy-c-2 () -> str "
+static void record_cufn(void* fn, const char* name) {
+    if (!fn || !name) return;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_ncufns; ++i) {
+        if (g_cufns[i].fn == fn) { pthread_mutex_unlock(&g_mu); return; }
+    }
+    if (g_ncufns < 512) {
+        g_cufns[g_ncufns].fn = fn;
+        strncpy(g_cufns[g_ncufns].name, name, sizeof(g_cufns[g_ncufns].name) - 1);
+        g_cufns[g_ncufns].name[sizeof(g_cufns[g_ncufns].name) - 1] = '\\0';
+        g_ncufns++;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void record_cufn_launch(void* fn) {
+    if (!fn) return;
+    pthread_mutex_lock(&g_mu);
+    const char* hit = NULL;
+    for (int i = 0; i < g_ncufns; ++i) {
+        if (g_cufns[i].fn == fn) { hit = g_cufns[i].name; break; }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (hit) record_sym_name(hit);
+}
+
+typedef int (*cu_lib_get_kern_t)(void**, void*, const char*);
+typedef int (*cu_launch_t)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void*, void**, void**);
+static cu_lib_get_kern_t g_real_lib_get_kern = NULL;
+static cu_launch_t g_real_cu_launch = NULL;
+
+static int spy_cuLibraryGetKernel(void** out, void* lib, const char* name) {
+    cu_lib_get_kern_t fn = __atomic_load_n(&g_real_lib_get_kern, __ATOMIC_ACQUIRE);
+    if (!fn) return 1;
+    int rc = fn(out, lib, name);
+    if (rc == 0 && out && *out && name) record_cufn(*out, name);
+    return rc;
+}
+
+static int spy_cuLaunchKernel(void* f, unsigned gx, unsigned gy, unsigned gz,
+                              unsigned bx, unsigned by, unsigned bz, unsigned sm,
+                              void* st, void** kp, void** ex) {
+    cu_launch_t fn = __atomic_load_n(&g_real_cu_launch, __ATOMIC_ACQUIRE);
+    if (!fn) return 1;
+    int rc = fn(f, gx, gy, gz, bx, by, bz, sm, st, kp, ex);
+    if (rc == 0) record_cufn_launch(f);
+    return rc;
+}
+
+typedef void* (*dlsym_fn_t)(void*, const char*);
+void* dlsym(void* handle, const char* symbol) {
+    static dlsym_fn_t real_dlsym = NULL;
+    dlsym_fn_t fn = __atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, \"dlsym\", \"GLIBC_2.2.5\");
+        if (!fn) fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, \"dlsym\", \"GLIBC_2.34\");
+        __atomic_store_n(&real_dlsym, fn, __ATOMIC_RELEASE);
+    }
+    void* p = fn ? fn(handle, symbol) : NULL;
+    if (p && symbol) {
+        if (strcmp(symbol, \"cuLibraryGetKernel\") == 0) {
+            __atomic_store_n(&g_real_lib_get_kern, (cu_lib_get_kern_t)p, __ATOMIC_RELEASE);
+            return (void*)spy_cuLibraryGetKernel;
+        }
+        if (strcmp(symbol, \"cuLaunchKernel\") == 0) {
+            __atomic_store_n(&g_real_cu_launch, (cu_launch_t)p, __ATOMIC_RELEASE);
+            return (void*)spy_cuLaunchKernel;
+        }
+    }
+    return p;
+}
+
+__attribute__((destructor)) static void dump_launches(void) {
+    const char* out_path = getenv(\"AS_LAUNCH_AUDIT_OUT\");
+    if (!out_path || !out_path[0]) return;
+    FILE* fp = fopen(out_path, \"w\");
+    if (!fp) return;
+    fprintf(fp, \"{\");
+    for (int i = 0; i < g_n; ++i) {
+        fprintf(fp, \"%s\\\"%s\\\":%lu\", (i > 0) ? \",\" : \"\", g_entries[i].name, g_entries[i].count);
+    }
+    fprintf(fp, \"}\\n\");
+    fclose(fp);
+}
+")
+
+;; The whole interposer.
+(def- launch-audit-spy-c () -> str (cat (launch-audit-spy-c-1) (launch-audit-spy-c-2)))
+
+;; One isolated subtest on the driver's behalf, for a suite that stays in Python.
+(def- op-subtest ((cfg any)) -> any (!io !fs-ro !exec !actors)
+  (let* ((spec (get-or cfg "subtest" (map)))
+         (env (map-list (lambda (k) (cons k (jstr (get-or spec "env" (map)) k))) (map-keys (get-or spec "env" (map))) nil))
+         (r (run-subtest cfg (jstr spec "name") env (jint spec "expect_rc" 0)
+                         (jint spec "timeout_s" 300))))
+    (map "rc" (at r 0) "elapsed_ms" (at r 1)
+         "result" (if (null (at r 2)) (j/SJNull) (at r 2))
+         "stdout" (at r 3) "stderr" (at r 4))))
+;; Run the operation the driver named.
+(def- dispatch ((cfg any)) -> any (!io !fs !fs-ro !exec !actors !try)
+  (net/acr-signal-arm)
+  (let* ((cfg (put cfg "watcher" (spawn signal-watcher (list nil))))
+         (op (jstr cfg "op"))
+         (v (cond ((equal op "smoke_http") (op-smoke-http cfg))
+          ((equal op "soak") (op-soak cfg))
+          ((equal op "routing_perturb") (op-routing cfg))
+          ((equal op "sampler_cli") (op-sampler-cli cfg))
+          ((equal op "fault_injection") (op-fault cfg))
+          ((equal op "sanitizer") (op-sanitizer cfg))
+          ((equal op "subtest") (op-subtest cfg))
+               (t (error (cat "unknown Gate A operation: " op))))))
+    (check-cancelled (get cfg "watcher"))
+    v))
+;; Read one JSON object, run it, and print its result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((line (read-line)))
+    (match (rio/try-result
+             (lambda () -> any
+               (if (null line)
+                 (error "gate_a_http_process: no JSON object on standard input")
+                 (dispatch (json! line "the Gate A request")))))
+      ((res/Ok v) (print (cat "GATE_JSON:" (j/encode v))) 0)
+      ((res/Err e) (print-err e) 1))))
