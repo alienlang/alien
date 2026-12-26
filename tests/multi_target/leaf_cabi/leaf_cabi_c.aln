@@ -610,28 +610,35 @@
     (lcc-ok-p (lcc-run (list gcc "-g" "-no-pie" "-o" exe ho (cat (lcc-fix) "/cs_x64.S") obj "-lm" "-pthread"))))
 
   ;; Test #12 odd-save arms (Sol R2-M4) on pc_odd.aln's framed Tier-2 odd_cs: x86-64 saves rbp, rbx and r12..r15 and is
-  ;; stepped live by gdb on both paths; AArch64 pairs its single callee-saved register with xzr (`stp x19, xzr` /
-  ;; `ldp x19, xzr`) and every PC of its fast range must match the frame simulation in both CFI sections.
+  ;; stepped live by gdb on both paths; AArch64 saves x19..x21, so its last pair still pairs a register with xzr
+  ;; (`stp x21, xzr` / `ldp x21, xzr`), and every PC of its fast range must match the frame simulation in both CFI sections.
   (def lcc-t12-odd (st tools arun alien dir) (!io !fs !fs-ro !exec)
     (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (od (nth 7 tools)) (src (cat (lcc-fix) "/pc_odd.aln"))
            (xo (cat dir "/odd_x64_g.o")) (ao (cat dir "/odd_a64_g.o")) (xg (cat dir "/odd_x64_glob.o"))
            (ho (cat dir "/host_odd.o")) (exe (cat dir "/host_odd"))
            (bx (lcc-build alien src "x86-64-linux" (append (lcc-strict) (list "-g")) xo)) (ba (lcc-build alien src "aarch64-linux" (append (lcc-strict) (list "-g")) ao))
            (rx (if bx (lcc-records arun xo) nil)) (ra (if ba (lcc-records arun ao) nil)) (x (lcc-rec rx "odd_cs")) (a (lcc-rec ra "odd_cs"))
-           (s1 (lcc-chk st "T12 pc_odd.aln odd_cs is a framed Tier-2 leaf on x86-64-linux (pushes rbx and r12..r15) and aarch64-linux (one stp x19, xzr pair)"
+           (adis (if a (lcc-dis od ao (nth 4 a) (nth 5 a)) ""))
+           (s1 (lcc-chk st "T12 pc_odd.aln odd_cs is a framed Tier-2 leaf on x86-64-linux (pushes rbx and r12..r15) and aarch64-linux (stp x19, x20 plus the odd stp x21, xzr pair)"
                  (and x a (fx= (nth 1 x) 2) (fx= (nth 1 a) 2) (fx= (lcc-count (lcc-dis od xo (nth 4 x) (nth 5 x)) "push" 0 0) 6)
-                      (fx= (lcc-count (lcc-dis od ao (nth 4 a) (nth 5 a)) "x19, xzr" 0 0) 3)))))
+                      (fx= (lcc-count adis "x19, x20, [x29" 0 0) 3) (fx= (lcc-count adis "x21, xzr, [x29" 0 0) 3)))))
       (if (not (and x a))
         s1
         (let* ((s2 (lcc-t12-cfi s1 od dir xo rx "x86-64")) (s3 (lcc-t12-cfi s2 od dir ao ra "aarch64"))
                (fr (lcc-cfi-split (s/split-lines (at (lcc-run (list "readelf" "--debug-dump=frames-interp" ao)) 1)) nil))
-               (ins (lcc-a64-insts (s/split-lines (lcc-dis od ao (nth 4 a) (nth 5 a))) nil))
-               (d (lcc-a64-pc-cfi (car fr) a ins)) (e (lcc-a64-pc-cfi (cdr fr) a ins))
-               (s4 (lcc-chk s3 (cat "T12 aarch64 odd_cs: at every PC of the fast range (" (str (len ins)) ": entry, pre-save, stp x19, xzr, body, ldp x19, xzr restore, "
-                                    "ret, bailout stub and b) the .debug_frame and .eh_frame rows match the frame simulation" (if d "" " [.debug_frame FAIL]") (if e "" " [.eh_frame FAIL]"))
+               (ins (lcc-a64-insts (s/split-lines adis) nil))
+               (req '("x19" "x20" "x21" "x29" "x30"))
+               (d (lcc-a64-pc-cfi (car fr) a ins req)) (e (lcc-a64-pc-cfi (cdr fr) a ins req))
+               (s4 (lcc-chk s3 (cat "T12 aarch64 odd_cs: at every PC of the fast range (" (str (len ins)) ": entry, pre-save, stp x19, x20 and x21, xzr, body, ldp restores, "
+                                    "ret, bailout stub and b) the .debug_frame and .eh_frame guard+fast rows track x19..x21/x29/ra and match the frame simulation"
+                                    (if d "" " [.debug_frame FAIL]") (if e "" " [.eh_frame FAIL]"))
                      (and d e (fx> (len ins) 20))))
-               (s5 (lcc-chk s4 "T12 aarch64 odd_cs: the frame simulation rejects the same .debug_frame rows doctored to a wrong x19 save slot (c-32 to c-24) or a wrong CFA (x29+16 to x29+24)"
-                     (and (not (lcc-a64-pc-cfi (lcc-doctor (car fr) "c-32" "c-24") a ins)) (not (lcc-a64-pc-cfi (lcc-doctor (car fr) "x29+16" "x29+24") a ins)))))
+               (s5 (lcc-chk s4 "T12 aarch64 odd_cs: the frame simulation rejects .debug_frame rows with wrong x19/x21 slots, omitted x21 in guard or fast FDE, or wrong CFA"
+                     (and (not (lcc-a64-pc-cfi (lcc-doctor (car fr) "c-32" "c-24") a ins req))
+                          (not (lcc-a64-pc-cfi (lcc-doctor (car fr) "c-48" "c-40") a ins req))
+                          (not (lcc-a64-pc-cfi (lcc-drop-fde-col (car fr) (nth 4 a) "x21") a ins req))
+                          (not (lcc-a64-pc-cfi (lcc-drop-fde-col (car fr) (nth 2 a) "x21") a ins req))
+                          (not (lcc-a64-pc-cfi (lcc-doctor (car fr) "x29+16" "x29+24") a ins req)))))
                (ok (and (lcc-globalize-a oc xo xg rx)
                         (lcc-build-host alien "x86-64-linux" "host_odd.aln" ho '("-g"))
                         (lcc-link-odd gcc ho xg exe))))
@@ -672,11 +679,41 @@
           (t (let ((v (string-to-number t0))) (if (numberp v) v 0)))))
 
   ;; True when, simulating ins from the fast entry (state #(a f m): sp = S0 - a, x29 = S0 - f or f = -1 while x29 is the
-  ;; caller's, m maps a tracked register to `(holds . slot)`), the resolved row at every reachable PC has CFA `sp+a` or
-  ;; `x29+f`, `s` only for registers still holding the caller's value and `c-N` only where [S0 - N] holds it.
-  (def lcc-a64-pc-cfi (rows r ins)
-    (let* ((fde (lcc-cfi-fde rows (nth 4 r))) (cols (if fde (car fde) nil)) (ts (lcc-a64-tracked cols)))
-      (and fde (pairp ts) (lcc-a64-sim ins (car fde) (nth 1 fde) ts (vec 0 -1 (lcc-a64-m0 ts (map))) (map) (fx+ (nth 4 r) (nth 5 r))))))
+  ;; caller's, m maps a tracked register to `(holds . slot)`), both the guard FDE and fast-body FDE carry every required
+  ;; register in `req`, guard rows stay at `sp+0` / `s`, and every reachable fast PC has CFA `sp+a` or `x29+f`, `s` only
+  ;; for registers still holding the caller's value and `c-N` only where [S0 - N] holds it.
+  (def lcc-a64-pc-cfi (rows r ins req)
+    (let* ((gfde (lcc-cfi-fde rows (nth 2 r))) (fde (lcc-cfi-fde rows (nth 4 r)))
+           (gts (if gfde (lcc-a64-tracked (car gfde)) nil))
+           (ts (if fde (lcc-a64-tracked (car fde)) nil)))
+      (and gfde fde (pairp (nth 1 gfde)) (pairp ts)
+           (lcc-a64-has-all gts req) (lcc-a64-has-all ts req)
+           (lcc-all-same (car gfde) (nth 1 gfde) (car gfde) "sp+0")
+           (lcc-a64-sim ins (car fde) (nth 1 fde) ts (vec 0 -1 (lcc-a64-m0 ts (map))) (map) (fx+ (nth 4 r) (nth 5 r))))))
+  ;; True when every required register name in `req` appears in tracked register list `ts`.
+  (def lcc-a64-has-all (ts req) (or (null req) (and (lcc-in (car req) ts) (lcc-a64-has-all ts (cdr req)))))
+  ;; Remove column `col` from the FDE starting at `pc` (header and body rows) for omitted-register negative controls.
+  (def lcc-drop-fde-col (rows pc col)
+    (cond
+      ((null rows) nil)
+      ((and (s/contains (car rows) " FDE ") (s/contains (car rows) (cat "pc=" (lcc-hex16 pc) "..")) (pairp (cdr rows)))
+       (let ((idx (lcc-tok-idx (s/split-ws (car (cdr rows))) col 0)))
+         (if (fx< idx 0)
+           rows
+           (cons (car rows) (cons (string-join (lcc-drop-nth (s/split-ws (car (cdr rows))) idx) " ")
+                                  (lcc-drop-fde-body (cdr (cdr rows)) idx))))))
+      (t (cons (car rows) (lcc-drop-fde-col (cdr rows) pc col)))))
+  ;; Drop token index `idx` from every body row of an FDE until the first blank, FDE, or CIE line.
+  (def lcc-drop-fde-body (rows idx)
+    (cond
+      ((or (null rows) (s/blank-p (car rows)) (s/contains (car rows) " FDE ") (s/contains (car rows) " CIE")) rows)
+      (t (cons (string-join (lcc-drop-nth (s/split-ws (car rows)) idx) " ") (lcc-drop-fde-body (cdr rows) idx)))))
+  ;; 0-based index of `want` in token list `xs`, or -1.
+  (def lcc-tok-idx (xs want k)
+    (cond ((null xs) -1) ((equal (car xs) want) k) (t (lcc-tok-idx (cdr xs) want (fx+ k 1)))))
+  ;; Return list `xs` without its `k`-th element.
+  (def lcc-drop-nth (xs k)
+    (cond ((null xs) nil) ((fx= k 0) (cdr xs)) (t (cons (car xs) (lcc-drop-nth (cdr xs) (fx- k 1))))))
   (def lcc-a64-tracked (cols) (cond ((null cols) nil) ((equal (car cols) "ra") (cons "x30" (lcc-a64-tracked (cdr cols)))) (t (cons (car cols) (lcc-a64-tracked (cdr cols))))))
   (def lcc-a64-m0 (ts m) (if (null ts) m (lcc-a64-m0 (cdr ts) (put m (car ts) (cons t nil)))))
   (def lcc-a64-col (nm) (if (equal nm "x30") "ra" nm))

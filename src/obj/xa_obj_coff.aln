@@ -2255,8 +2255,9 @@
     (let* ((sn (car syms)) (ex (get ext-set sn))
            (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
       (xa-fs-macho-fn-sig-insts (cdr syms) ext-set (put es sig 'sig) (cons (list 'macho-sig-b sig) acc)))))
-;; Inject per-atom Mach-O64 signature-check stubs inside EVERY calling leaf's own subsection (atom) so `ld64.lld -dead_strip`
-;; can never strip a signature check while keeping the calling leaf alive; leaves with zero extern calls pay +0 B.
+;; Inject per-leaf AArch64 signature-check stubs inside EVERY calling leaf, for Mach-O64 and ELF64 alike. Dead stripping
+;; therefore can't drop a check while keeping its leaf, and no linker can discard the branch as it can `R_AARCH64_NONE`.
+;; Leaves with zero extern calls pay +0 B.
 (def- xa-fs-macho-inject-loop (prepped ext-set es acc)
   (if (null prepped)
     (cons (reverse acc) es)
@@ -2347,14 +2348,12 @@
         ((and (fx= rt 23) (xa-fs-s3-x64-site-ok-p code rt off))
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
         (t (error "freestanding: x86-64 relocation site-opcode binding check failed"))))))
-;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on AArch64 traps (`CALL26`+`brk`), extern leaves (`CALL26`), ABI sigs (`NONE`), and `.rodata`.
+;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on AArch64 traps (`CALL26`+`brk`), extern leaves (`CALL26`), ABI sigs (`JUMP26`), and `.rodata`.
 (def xa-fs-a64-verify-relocs-ext (r4s code trap-sym ext-set)
   (if (null r4s)
     t
     (let* ((r (car r4s)) (off (nth 0 r)) (rt (nth 1 r)) (sym (nth 2 r)) (add (nth 3 r)))
       (cond
-        ((and (fx= rt 0) (fx= off 0) (fx= add 0) (mapp ext-set) (eq (get ext-set sym) 'sig))
-         (xa-fs-a64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
         ((and (fx= rt 283) (equal sym trap-sym) (fx= add 0) (fx>= off 0) (fx<= (fx+ off 8) (len code))
               (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))
               (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))

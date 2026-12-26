@@ -277,12 +277,15 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     never shadows `emit_sym` in `gdb`/`llvm-symbolizer`/`llvm-objdump` or `.dynsym` while linking cleanly
     across GNU `ld.bfd`, `gold`, and `lld` in static, `-fPIE -pie`, and `-shared -Wl,-z,defs` modes; `N_PEXT`
     `N_ALT_ENTRY` on Mach-O64). Every importing module referencing an `extern-leaf` emits a linker-enforced
-    dependency on that exact companion (`R_X86_64_NONE` / `R_AARCH64_NONE` on ELF64 with zero extra `.text`
-    bytes; per-caller-atom unreachable `brk #0` + `b` `ARM64_RELOC_BRANCH26` stub inside the calling leaf's own
-    subsection on Mach-O64 so `ld64.lld -dead_strip` cannot strip the check while keeping the call alive).
+    dependency on that exact companion (on AArch64, a per-calling-leaf unreachable `brk #0` + `b` stub
+    carrying `R_AARCH64_JUMP26` on ELF64 or `ARM64_RELOC_BRANCH26` on Mach-O64, which enforces mismatches
+    under both GNU `ld.bfd`/`gold` and `lld` including LLD 18 and `ld64.lld -dead_strip`; on x86-64 ELF64,
+    `R_X86_64_NONE` with zero extra `.text` bytes, which enforces mismatches under GNU `ld.bfd` while
+    LLD 18 discards `R_X86_64_NONE` -- x86-64 LLD enforcement is tracked as a follow-up).
     Mismatched declarations (such as `(slice u8 mut)` vs `(slice f32 mut)`) or definers compiled without
     `--emit-leaf-sigs` fail closed at link time with an undefined `xa_leafsig_*` reference across executables,
-    `-fPIE -pie`, `ar` static archives, Android NDK, and Mach-O `-dylib`; because the companion is hidden,
+    `-fPIE -pie`, `ar` static archives, Android NDK, and Mach-O `-dylib` on the enforcing linkers above;
+    because the companion is hidden,
     `extern-leaf` definers must be linked into the same static link unit or DSO (cross-DSO imports across
     separate `.so` files do not resolve the hidden companion), and when linking ELF shared libraries (`-shared`),
     pass `-Wl,-z,defs` (`--no-undefined`) because GNU ld and lld permit undefined symbols in DSOs by default.

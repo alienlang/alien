@@ -1218,12 +1218,14 @@
       ;; Test #13f: dedicated r15-only FSGSBASE-off strace arm (+ gs positive control).
       (w4b-strace-r15 s6 alien oc od gcc strace state dir obj-a obj-b)))
 
-  ;; -u pulls the libraries out of their archives, since the host names them only through dlsym. fill ("0" or "1") selects
-  ;; the leftovers under which both libraries initialize and shut down (w4b_host_util.aln arg-fill).
+  ;; -u pulls the libraries out of their archives, since the host names them only through dlsym. The shared arms also
+  ;; need --no-as-needed: Ubuntu's gcc defaults to --as-needed, and GNU ld won't keep a DT_NEEDED for a library whose
+  ;; only references come from -u, so dlsym would never see it. fill ("0" or "1") selects the leftovers under which
+  ;; both libraries initialize and shut down (w4b_host_util.aln arg-fill).
   (def w4b-mixed-run (st gcc host state libs fill dir tag label) (!io !fs-ro !exec)
     (let* ((exe (cat dir "/mix_" tag))
            (rl (w4b-link-host gcc exe host state
-                 (cons "-Wl,-u,a_alien_lib_init,-u,b_alien_lib_init" (append libs (list (cat "-Wl,-rpath," dir))))))
+                 (cons "-Wl,--no-as-needed,-u,a_alien_lib_init,-u,b_alien_lib_init" (append libs (list (cat "-Wl,-rpath," dir))))))
            (rx (if (w4b-ok-p rl) (w4b-run-cmd (list exe fill)) rl))
            (ok (and (w4b-ok-p rx) (s/contains (at rx 1) "W4B_MIXED_OK"))))
       (if (not ok) (print (cat "    " tag ": " (s/trim (w4b-out rx)))) nil)
