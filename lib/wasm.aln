@@ -193,8 +193,13 @@
   (def- import-globals ((ims (list WImport)) (acc (list WGlobal))) -> (list WGlobal)
     (if (null ims) (reverse acc)
       (import-globals (cdr ims) (cons (make-wglobal (wimport-vt (car ims)) (wimport-mut (car ims)) -1 t) acc))))
-  ;; Signature key of a function type, used to canonicalize structurally equal types.
-  (def- ftype-key ((ft FType)) -> str (cat (format-sexp (ftype-params ft)) "->" (format-sexp (ftype-results ft))))
+  ;; Pushes valtype list bytes into a strbuf for injective zero-format-sexp function-type canonicalization.
+  (def- sb-vts! ((sb !strbuf) (ts (list i64))) -> !strbuf
+    (if (null ts) sb (sb-vts! (strbuf-push-byte! sb (car ts)) (cdr ts))))
+
+  ;; Compact binary signature key of a function type (params bytes + NUL + results bytes; 100% injective since valtypes are 123..127).
+  (def- ftype-key ((ft FType)) -> str
+    (strbuf-to-str (sb-vts! (strbuf-push-byte! (sb-vts! (strbuf-new 8) (ftype-params ft)) 0) (ftype-results ft))))
 
   ;; Canonical type id of every type index (the first index with the same signature).
   (def- canon-types ((ts (list FType)) (i i64) (seen (map str i64)) (acc (list i64))) -> i64-vec
@@ -217,9 +222,9 @@
       (t "")))
 
   ;; Module under construction: first error and the reversed entries of each section (rank lives in a dec-loop register).
-  (struct Dm (err str) (types (list FType)) (imports (list WImport)) (funcs (list i64)) (nfuncs i64)
+  (struct Dm (err str) (types (list FType)) (imports (list WImport)) (funcs (list i64))
     (tables (list WLimits)) (mems (list WLimits)) (tags (list i64)) (globals (list WGlobal)) (exports (list WExport))
-    (start i64) (elems (list WElem)) (datacount i64) (codes (list WCode)) (ncodes i64) (datas (list WData))
+    (start i64) (elems (list WElem)) (datacount i64) (codes (list WCode)) (datas (list WData))
     (customs (list WCustom)))
 
   ;; Fast 1-byte LEB128 u32 reader (handles 99%+ of section headers/counts/indices inline without calling wasm_bin/rd-u32).
@@ -279,14 +284,14 @@
          (case id
            (1 (dec-types s cfg q end k nil dm))
            (2 (dec-imports s cfg q end k dm))
-           (3 (dec-funcs s q end k nil (dm-with-nfuncs dm k)))
+           (3 (dec-funcs s q end k nil dm))
            (4 (dec-tables s q end k nil dm))
            (5 (dec-mems s q end k nil dm))
            (13 (dec-tags s q end k nil dm))
            (6 (dec-globals s cfg q end k nil dm))
            (7 (dec-exports s cfg q end k nil dm))
            (9 (dec-elems s cfg q end k dm))
-           (10 (dec-codes s cfg q end k nil (dm-with-ncodes dm k)))
+           (10 (dec-codes s cfg q end k nil dm))
            (else (dec-datas s cfg q end k dm)))))))
 
   ;; Entry-count limit of a vector section.
@@ -504,7 +509,7 @@
   (def- dm-finish ((s str) (cfg WasmConfig) (dm Dm)) -> (r/Result WasmModule str)
     (cond
       ((fx> (len (dm-err dm)) 0) (r/Err (dm-err dm)))
-      ((not (fx= (dm-nfuncs dm) (dm-ncodes dm)))
+      ((not (fx= (length (dm-funcs dm)) (length (dm-codes dm))))
        (r/Err "wasm: malformed: function and code section have inconsistent lengths"))
       ((and (fx>= (dm-datacount dm) 0) (not (fx= (dm-datacount dm) (length (dm-datas dm)))))
        (r/Err "wasm: malformed: data count and data section have inconsistent lengths"))
@@ -515,13 +520,13 @@
               (mims (if (null ims) nil (imports-of ims 2 nil)))
               (gims (if (null ims) nil (imports-of ims 3 nil)))
               (xims (if (null ims) nil (imports-of ims 4 nil)))
-              (rfs (dm-funcs dm))
+              (rfs (dm-funcs dm)) (ei64 (i64-vec-make 0 0))
               (types (if (or (null (dm-types dm)) (null (cdr (dm-types dm)))) (dm-types dm) (reverse (dm-types dm)))))
          (r/Ok (make-wasmmodule s cfg (cond ((null types) (vec)) ((null (cdr types)) (vec (car types))) (t (apply vec types)))
-                 (if (or (null types) (null (cdr types))) (i64-vec-make (if (null types) 0 1) 0) (canon-types types 0 (map) nil))
+                 (cond ((null types) ei64) ((null (cdr types)) (i64-vec-make 1 0)) (t (canon-types types 0 (map) nil)))
                  (if (null ims) (vec) (apply vec ims))
                  (cond
-                   ((and (null fims) (null rfs)) (i64-vec-make 0 0))
+                   ((and (null fims) (null rfs)) ei64)
                    ((and (null fims) (null (cdr rfs))) (i64-vec-make 1 (car rfs)))
                    (t (i64-vec-from-list (if (null fims) (reverse rfs) (append (import-idxs fims nil) (reverse rfs))))))
                  (if (null fims) 0 (length fims))
@@ -530,7 +535,7 @@
                  (if (null mims) (rev-vec (dm-mems dm)) (apply vec (append (import-lims mims nil) (reverse (dm-mems dm)))))
                  (if (null mims) 0 (length mims))
                  (if (null gims) (rev-vec (dm-globals dm)) (apply vec (append (import-globals gims nil) (reverse (dm-globals dm)))))
-                 (if (and (null xims) (null (dm-tags dm))) (i64-vec-make 0 0)
+                 (if (and (null xims) (null (dm-tags dm))) ei64
                    (i64-vec-from-list (if (null xims) (reverse (dm-tags dm)) (append (import-idxs xims nil) (reverse (dm-tags dm))))))
                  (rev-vec (dm-exports dm)) (dm-start dm) (rev-vec (dm-elems dm))
                  (rev-vec (dm-datas dm)) (dm-datacount dm) (rev-vec (dm-codes dm))
@@ -558,7 +563,7 @@
         ((fx< n 8) (r/Err "wasm: malformed: unexpected end (binary version)"))
         ((not (fx= (bytes-u32-at bytes 4) 1)) (r/Err "wasm: malformed: unknown binary version"))
         (t (dm-finish bytes cfg
-             (dec-loop bytes cfg 8 n 0 (make-dm "" nil nil nil 0 nil nil nil nil nil -1 nil -1 nil 0 nil nil)))))))
+             (dec-loop bytes cfg 8 n 0 (make-dm "" nil nil nil nil nil nil nil nil -1 nil -1 nil nil nil)))))))
 
   ;; Module validation (everything except function bodies)
 
@@ -887,10 +892,10 @@
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st0# !i32-vec) ,st)
             ((st1# !i32-vec) (run-hot-bridge st0# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
        (run st1# ,(sym "px") code -1 sp# fp mem# msz fl# depth)))
-  ;; Continues after a scalar store in store-active mode (hot-mem-step!/hot-mem-ext!), exiting directly on ops 240, 244, 246..251, 253..254.
+  ;; Continues after a scalar/bulk store in store-active mode (hot-mem-step!/hot-mem-ext!), exiting directly on ops 240, 246..249, 251, 253..254.
   (defmacro store-at (pc sp mem fuel)
     `(let* ((pc0# ,pc) (nx# (cref code pc0#))
-            (pc# (if (or (fx= nx# 240) (fx= nx# 244) (and (fx>= nx# 246) (fx<= nx# 251)) (fx= nx# 253) (fx= nx# 254)) pc0# (fx- -2 pc0#)))
+            (pc# (if (or (fx= nx# 240) (and (fx>= nx# 246) (fx<= nx# 249)) (fx= nx# 251) (fx= nx# 253) (fx= nx# 254)) pc0# (fx- -2 pc0#)))
             (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
        (run st1 ,(sym "px") code pc# sp# fp1 mem# msz fl# depth1)))
 
@@ -1034,13 +1039,13 @@
             (218 (cond
                    ((or (fx> (fx+ s# n#) msz) (fx> (fx+ d# n#) msz)) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access"))
                    ((fx< f1 cost#) (trap st1 mem msz f1 "wasm: out of fuel"))
-                   (t (run-at-sm (fx+ pc1 1) st1 (fx- sp1 3) (copy-words-fast! mem d# s# n#) (fx- f1 cost#)))))
+                   (t (store-at (fx+ pc1 1) (fx- sp1 3) (copy-words-fast! mem d# s# n#) (fx- f1 cost#)))))
             (else (cond
                     ((fx> (fx+ d# n#) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access"))
                     ((fx< f1 cost#) (trap st1 mem msz f1 "wasm: out of fuel"))
-                    (t (run-at-sm (fx+ pc1 1) st1 (fx- sp1 3) (fill-mem mem d# (fxand s# 255) n#) (fx- f1 cost#))))))))))
+                    (t (store-at (fx+ pc1 1) (fx- sp1 3) (fill-mem mem d# (fxand s# 255) n#) (fx- f1 cost#))))))))))
 
-  ;; Strictly self-tail-recursive hot dispatch loop (code in %rbx, dmem = msz1 | (dleft<<30), zero fuel/f1 spills!).
+  ;; Strictly self-tail-recursive hot dispatch loop (preserves run-hot__pwf with st in %rdi and pc>>3 in %rbx).
   ;; Packing invariant: linear memory is capped at 8,191 pages (536,805,376 B in instantiate-checked / memory.grow),
   ;; so msz1 = msz + 1 stays in [0, 536,805,377] < 2^30 (never collides with bit 30), and dleft <= 536,870,911 < 2^29.
   (def- run-hot ((st !i32-vec) (code i32-vec) (frames i32-vec) (tab0 i32-vec) (pc i64) (sp i64) (fp i64)
@@ -1141,19 +1146,13 @@
           (66 (let ((hi (cref code (fx+ pc 2))) (lo (cref code (fx+ pc 1))))
                 (hot-at (fx+ pc 3) (sput-s (sput-s st (fx+ sp 1) hi) sp lo) (fx+ sp 2) f1)))
           (2 (hot-at (cref code (fx+ pc 1)) st sp f1))
-          (3 (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))) (tgt (cref code (fx+ pc 1))))
+          ((3 4)
+           (if (and (fx= op 4) (fx= (sref-s st (fx- sp 1)) 0)) (hot-at (fx+ pc 4) st (fx- sp 1) f1)
+             (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))) (tgt (cref code (fx+ pc 1))) (sp0 (if (fx= op 4) (fx- sp 1) sp)))
                (cond ((fx= keep 0) (hot-at tgt st dst f1))
-                     ((fx= keep 1) (hot-at tgt (sput-s st dst (sref-s st (fx- sp 1))) (fx+ dst 1) f1))
-                     ((fx= keep 2) (let ((hi (sref-s st (fx- sp 1))) (lo (sref-s st (fx- sp 2))))
-                                     (hot-at tgt (sput-s (sput-s st (fx+ dst 1) hi) dst lo) (fx+ dst 2) f1)))
-                     (t (hot-bounce!)))))
-          (4 (if (fx= (sref-s st (fx- sp 1)) 0) (hot-at (fx+ pc 4) st (fx- sp 1) f1)
-               (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))) (tgt (cref code (fx+ pc 1))))
-                 (cond ((fx= keep 0) (hot-at tgt st dst f1))
-                       ((fx= keep 1) (hot-at tgt (sput-s st dst (sref-s st (fx- sp 2))) (fx+ dst 1) f1))
-                       ((fx= keep 2) (let ((hi (sref-s st (fx- sp 2))) (lo (sref-s st (fx- sp 3))))
-                                       (hot-at tgt (sput-s (sput-s st (fx+ dst 1) hi) dst lo) (fx+ dst 2) f1)))
-                       (t (hot-bounce!))))))
+                     ((fx= keep 1) (hot-at tgt (sput-s st dst (sref-s st (fx- sp0 1))) (fx+ dst 1) f1))
+                     ((fx= keep 2) (hot-at tgt (sput-s (sput-s st (fx+ dst 1) (sref-s st (fx- sp0 1))) dst (sref-s st (fx- sp0 2))) (fx+ dst 2) f1))
+                     (t (hot-bounce!))))))
           (5 (hot-at (if (fx= (sref-s st (fx- sp 1)) 0) (fx+ pc 2) (cref code (fx+ pc 1))) st (fx- sp 1) f1))
           (6 (hot-at (if (fx= (sref-s st (fx- sp 1)) 0) (cref code (fx+ pc 1)) (fx+ pc 2)) st (fx- sp 1) f1))
           (7 (hot-br-table! code st pc sp fp f1 hot-at (hot-bounce!)))
@@ -1181,11 +1180,13 @@
           (183 (let* ((u (f64->bits (f64 (sref-s st (fx- sp 1))))) (rl0 (u64-and u 4294967295)) (rh0 (u64-shr u 32)))
                  (hot-at (fx+ pc 1) (sput (sput st sp (if (fixnump rh0) rh0 0)) (fx- sp 1) (if (fixnump rl0) rl0 0)) (fx+ sp 1) f1)))
           (178 (hot-at (fx+ pc 1) (sput st (fx- sp 1) (f64->f32-bits (f64 (sref-s st (fx- sp 1))))) sp f1))
-          ((81 82 83 84 85 86 87 88 89 90 124 125 126 128 130 131 132 133 134 135 136 137 138)
-           (hot-i64-op! st sp op f1 pc hot-at (hot-bounce!)))
+          ((124 125 126) (hot-i64-fast! st sp op f1 pc hot-at nil))
+          (133 (hot-at (fx+ pc 1) (sput-s (sput-s st (fx- sp 3) (fxxor (sref-s st (fx- sp 3)) (sref-s st (fx- sp 1))))
+                                          (fx- sp 4) (fxxor (sref-s st (fx- sp 4)) (sref-s st (fx- sp 2)))) (fx- sp 2) f1))
+          ((134 136) (hot-i64-fast! st sp op f1 pc hot-at t))
+          ((81 82 83 84 85 86 87 88 89 90 128 130 131 132 135 137 138) (hot-i64-op! st sp op f1 pc hot-at (hot-bounce!)))
           (167 (hot-at (fx+ pc 1) st (fx- sp 1) f1))
-          (172 (hot-at (fx+ pc 1) (sput-s st sp (if (fx< (sref-s st (fx- sp 1)) 0) -1 0)) (fx+ sp 1) f1))
-          (173 (hot-at (fx+ pc 1) (sput-s st sp 0) (fx+ sp 1) f1))
+          ((172 173) (hot-at (fx+ pc 1) (sput-s st sp (if (and (fx= op 172) (fx< (sref-s st (fx- sp 1)) 0)) -1 0)) (fx+ sp 1) f1))
           ((109 111 121 122 123 127 129 141 142 143 144 150 151 152 155 156 157 158 164 165 166 168 169 170 171 174 175 176 177 179 180 181 184 185 186 192 193 194 195 196 208 209 210 211 212 213 214 215)
            (hot-ext-ro! st sp op f1 pc hot-at (hot-bounce!)))
           (else (hot-bounce!))))))

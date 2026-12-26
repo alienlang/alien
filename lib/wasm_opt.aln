@@ -69,44 +69,49 @@
   (def- f32-alu? ((op i64)) -> bool (and (fx>= op 146) (fx<= op 149)))
   (def- f64-alu? ((op i64)) -> bool (and (fx>= op 160) (fx<= op 163)))
 
+  ;; Shared helper matching 200 (store-alu) and alu-form patterns after (32 ... (32|65) ...) in fuse-tag.
+  (def- fuse-32-alu ((code &i32-vec) (p i64) (end i64) (imm? bool)) -> i64
+    (cond
+      ((and (fx< (fx+ p 7) end) (alu? (i32-vec-ref code (fx+ p 4)))
+            (alu? (i32-vec-ref code (fx+ p 5))) (fx= (i32-vec-ref code (fx+ p 6)) 54)) 200)
+      ((and (fx< (fx+ p 4) end) (alu? (i32-vec-ref code (fx+ p 4))))
+       (let* ((alu (i32-vec-ref code (fx+ p 4)))
+              (post (if (fx< (fx+ p 5) end) (i32-vec-ref code (fx+ p 5)) 0))
+              (tee-next (if (and (fx= post 34) (fx< (fx+ p 7) end)) (i32-vec-ref code (fx+ p 7)) 0)))
+         (alu-form code imm? alu post tee-next p end)))
+      (t 0)))
+
   ;; Returns fused opcode tag for instruction at p (> 0 when fused, 0 when unchanged); borrows &i32-vec so fuse-loop keeps __pwf.
   (def- fuse-tag ((code &i32-vec) (p i64) (end i64) (op i64)) -> i64
     (let ((next (if (fx< (fx+ p 2) end) (i32-vec-ref code (fx+ p 2)) 0)))
       (case op
         (32
-         (cond
-           ((and (fx= next 32) (fx< (fx+ p 13) end)
-                 (fx= (i32-vec-ref code (fx+ p 4)) 65) (fx= (i32-vec-ref code (fx+ p 6)) 113)
-                 (fx= (i32-vec-ref code (fx+ p 7)) 178) (f32-alu? (i32-vec-ref code (fx+ p 8)))
-                 (fx= (i32-vec-ref code (fx+ p 9)) 65) (f32-alu? (i32-vec-ref code (fx+ p 11)))
-                 (fx= (i32-vec-ref code (fx+ p 12)) 33)) 22)
-           ((and (fx= next 69) (fx< (fx+ p 4) end) (simple-branch? (i32-vec-ref code (fx+ p 3)))) 21)
-           ((and (fx= next 32) (fx< (fx+ p 12) end)
-                 (fx= (i32-vec-ref code (fx+ p 4)) 106) (fx= (i32-vec-ref code (fx+ p 5)) 65)
-                 (fx= (i32-vec-ref code (fx+ p 7)) 119) (fx= (i32-vec-ref code (fx+ p 8)) 32)
-                 (fx= (i32-vec-ref code (fx+ p 10)) 115) (fx= (i32-vec-ref code (fx+ p 11)) 33)) 20)
-           ((and (fx= next 32) (fx< (fx+ p 11) end)
-                 (fx= (i32-vec-ref code (fx+ p 4)) 65) (fx= (i32-vec-ref code (fx+ p 6)) 116)
-                 (fx= (i32-vec-ref code (fx+ p 7)) 40) (alu? (i32-vec-ref code (fx+ p 9)))
-                 (fx= (i32-vec-ref code (fx+ p 10)) 33)) 199)
-           ((and (or (fx= next 32) (fx= next 65)) (fx< (fx+ p 7) end)
-                 (alu? (i32-vec-ref code (fx+ p 4))) (alu? (i32-vec-ref code (fx+ p 5)))
-                 (fx= (i32-vec-ref code (fx+ p 6)) 54)) 200)
-           ((and (fx= next 40) (fx< (fx+ p 3) end)) 229)
-           ((and (fx= next 10) (fx< (fx+ p 4) end) (fx= (i32-vec-ref code (fx+ p 3)) 1)) 247)
-           ((and (fx= next 2) (fx< (fx+ p 3) end)
-                 (let ((tgt (i32-vec-ref code (fx+ p 3))))
-                   (and (fx>= tgt 0) (fx< (fx+ tgt 2) end)
-                        (fx= (i32-vec-ref code tgt) 10) (fx= (i32-vec-ref code (fx+ tgt 1)) 1)))) 202)
-           ((and (fx= next 183) (fx< (fx+ p 3) end) (f64-alu? (i32-vec-ref code (fx+ p 3)))) 253)
-           ((and (or (fx= next 32) (fx= next 65)) (fx< (fx+ p 4) end) (alu? (i32-vec-ref code (fx+ p 4))))
-            (let* ((alu (i32-vec-ref code (fx+ p 4)))
-                   (post (if (fx< (fx+ p 5) end) (i32-vec-ref code (fx+ p 5)) 0))
-                   (tee-next (if (and (fx= post 34) (fx< (fx+ p 7) end)) (i32-vec-ref code (fx+ p 7)) 0)))
-              (alu-form code (fx= next 65) alu post tee-next p end)))
-           ((and (fx< (fx+ p 2) end) (alu? next))
-            (top-form code nil next (if (fx< (fx+ p 3) end) (i32-vec-ref code (fx+ p 3)) 0) p end))
-           (t 0)))
+         (case next
+           (32
+            (cond
+              ((and (fx< (fx+ p 13) end) (fx= (i32-vec-ref code (fx+ p 4)) 65) (fx= (i32-vec-ref code (fx+ p 6)) 113)
+                    (fx= (i32-vec-ref code (fx+ p 7)) 178) (f32-alu? (i32-vec-ref code (fx+ p 8)))
+                    (fx= (i32-vec-ref code (fx+ p 9)) 65) (f32-alu? (i32-vec-ref code (fx+ p 11)))
+                    (fx= (i32-vec-ref code (fx+ p 12)) 33)) 22)
+              ((and (fx< (fx+ p 12) end) (fx= (i32-vec-ref code (fx+ p 4)) 106) (fx= (i32-vec-ref code (fx+ p 5)) 65)
+                    (fx= (i32-vec-ref code (fx+ p 7)) 119) (fx= (i32-vec-ref code (fx+ p 8)) 32)
+                    (fx= (i32-vec-ref code (fx+ p 10)) 115) (fx= (i32-vec-ref code (fx+ p 11)) 33)) 20)
+              ((and (fx< (fx+ p 11) end) (fx= (i32-vec-ref code (fx+ p 4)) 65) (fx= (i32-vec-ref code (fx+ p 6)) 116)
+                    (fx= (i32-vec-ref code (fx+ p 7)) 40) (alu? (i32-vec-ref code (fx+ p 9)))
+                    (fx= (i32-vec-ref code (fx+ p 10)) 33)) 199)
+              (t (fuse-32-alu code p end nil))))
+           (65 (fuse-32-alu code p end t))
+           (69 (if (and (fx< (fx+ p 4) end) (simple-branch? (i32-vec-ref code (fx+ p 3)))) 21 0))
+           (40 (if (fx< (fx+ p 3) end) 229 0))
+           (10 (if (and (fx< (fx+ p 4) end) (fx= (i32-vec-ref code (fx+ p 3)) 1)) 247 0))
+           (2 (if (fx< (fx+ p 3) end)
+                (let ((tgt (i32-vec-ref code (fx+ p 3))))
+                  (if (and (fx>= tgt 0) (fx< (fx+ tgt 2) end)
+                           (fx= (i32-vec-ref code tgt) 10) (fx= (i32-vec-ref code (fx+ tgt 1)) 1)) 202 0))
+                0))
+           (183 (if (and (fx< (fx+ p 3) end) (f64-alu? (i32-vec-ref code (fx+ p 3)))) 253 0))
+           (else (if (and (fx< (fx+ p 2) end) (alu? next))
+                   (top-form code nil next (if (fx< (fx+ p 3) end) (i32-vec-ref code (fx+ p 3)) 0) p end) 0))))
         (65
          (cond
            ((and (fx= next 12) (fx< (fx+ p 4) end) (fx= (i32-vec-ref code (fx+ p 4)) 0)) 248)

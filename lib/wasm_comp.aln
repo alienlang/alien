@@ -17,10 +17,9 @@
     (ntypes i64) (nfuncs i64) (gvt i64-vec) (gmut i64-vec) (gslot i64-vec) (nmems i64) (ntables i64) (ntags i64)
     (ndatas i64) (hasdc bool) (hid i64) (tagslots i64-vec))
 
-  ;; Per-function compile context: body bytes and end, the local runs (first local index, value type and first slot
-  ;; of each run of locals declared together, so a body never costs one entry per declared local), local and slot
-  ;; counts, and results.
-  (struct Fx (s str) (end i64) (mv Mv) (lrs i64-vec) (lvt i64-vec) (loff i64-vec) (nlocals i64) (nls i64)
+  ;; Per-function compile context: body bytes and end, single-run valtype l0vt (>0 when 1 run, 0 when 0, -1 when >1) + local
+  ;; run vectors (shared z0 when nr <= 1 to skip 3 i64-vec allocs per function), local/slot counts, and results.
+  (struct Fx (s str) (end i64) (mv Mv) (l0vt i64) (lrs i64-vec) (lvt i64-vec) (loff i64-vec) (nlocals i64) (nls i64)
     (results (list i64)) (nres i64))
 
   ;; Control frame (kind 0 block, 1 loop, 2 if, 3 else, 4 try, 5 catch, 6 catch_all, 7 function): block type, heights,
@@ -89,9 +88,9 @@
   (def- pushv ((cs Cs) (t i64)) -> Cs
     (cs-stack cs (cons t (cs-vals cs)) (fx+ (cs-nvals cs) 1) (fx+ (cs-slots cs) (tslots t))))
 
-  ;; Pushes value types in order.
+  ;; Pushes value types in order (0/1-element fast paths avoid recursion overhead).
   (def- pushvs ((cs Cs) (ts (list i64))) -> Cs
-    (if (null ts) cs (pushvs (pushv cs (car ts)) (cdr ts))))
+    (cond ((null ts) cs) ((null (cdr ts)) (pushv cs (car ts))) (t (pushvs (pushv cs (car ts)) (cdr ts)))))
 
   ;; Type of the top operand (0 when the frame is unreachable and empty).
   (def- peekv ((cs Cs)) -> i64
@@ -111,9 +110,9 @@
   (def- popvs-rev ((cs Cs) (rts (list i64))) -> Cs
     (if (null rts) cs (popvs-rev (popv cs (car rts)) (cdr rts))))
 
-  ;; Pops value types given in stack order (deepest first).
+  ;; Pops value types given in stack order (deepest first; 0/1-element fast paths skip reverse allocation).
   (def- popvs ((cs Cs) (ts (list i64))) -> Cs
-    (popvs-rev cs (reverse ts)))
+    (cond ((null ts) cs) ((null (cdr ts)) (popv cs (car ts))) (t (popvs-rev cs (reverse ts)))))
 
   ;; Marks the rest of the current frame unreachable, dropping its operands.
   (def- set-unreach ((cs Cs)) -> Cs
@@ -595,11 +594,13 @@
       (cond
         ((fx< q 0) (cfail (cs-with-p cs p1) (rd-err q "local index" p1)))
         ((fx>= x (fx-nlocals fx)) (cfail (cs-with-p cs q) (cat "wasm: invalid: unknown local " (str x))))
-        (t (let* ((lrs (fx-lrs fx)) (nr (len lrs))
-                  (r (if (fx= nr 1) 0 (run-of lrs x 0 (fx- nr 1))))
-                  (vt (at (fx-lvt fx) r)) (ts (tslots vt))
+        (t (let* ((l0 (fx-l0vt fx)) (lrs (fx-lrs fx))
+                  (r (if (fx> l0 0) 0 (run-of lrs x 0 (fx- (len lrs) 1))))
+                  (vt (if (fx> l0 0) l0 (at (fx-lvt fx) r)))
+                  (ts (tslots vt))
                   (w (case ts (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
-                  (slot (fx+ (at (fx-loff fx) r) (fx* (fx- x (at lrs r)) ts)))
+                  (slot (if (fx> l0 0) (if (fx= ts 1) x (fx* x ts))
+                          (fx+ (at (fx-loff fx) r) (fx* (fx- x (at lrs r)) ts))))
                   (lv (live cs))
                   (cs1 (cs-with-p cs q))
                   (cs2 (case op (32 (pushv cs1 vt)) (33 (popv cs1 vt)) (else (pushv (popv cs1 vt) vt)))))
@@ -870,12 +871,13 @@
              ((and hot (fx>= op 32) (fx<= op 34) (fx< p1 end))
               (let ((x (byte s p1)))
                 (if (and (fx< x 128) (fx< x (fx-nlocals fx)))
-                  (let* ((lrs (fx-lrs fx)) (nr (i64-vec-len lrs))
-                         (r (if (fx= nr 1) 0 (run-of lrs x 0 (fx- nr 1))))
-                         (vt (fx+ (i64-vec-ref (fx-lvt fx) r) 0)) (ts (tslots vt))
+                  (let* ((l0 (fx-l0vt fx))
+                         (r (if (fx> l0 0) 0 (run-of (fx-lrs fx) x 0 (fx- (i64-vec-len (fx-lrs fx)) 1))))
+                         (vt (if (fx> l0 0) l0 (fx+ (i64-vec-ref (fx-lvt fx) r) 0)))
+                         (ts (if (fx= vt 127) 1 (tslots vt)))
                          (w (case ts (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
-                         (slot (if (fx= nr 1) (if (fx= ts 1) x (fx* x ts))
-                                 (fx+ (fx+ (i64-vec-ref (fx-loff fx) r) 0) (fx* (fx- x (fx+ (i64-vec-ref lrs r) 0)) ts))))
+                         (slot (if (fx> l0 0) (if (fx= ts 1) x (fx* x ts))
+                                 (fx+ (fx+ (i64-vec-ref (fx-loff fx) r) 0) (fx* (fx- x (fx+ (i64-vec-ref (fx-lrs fx) r) 0)) ts))))
                          (q (fx+ p1 1)))
                     (cond
                       ((fx= op 32)
@@ -894,6 +896,10 @@
              ((and hot (or (and (fx>= op 106) (fx<= op 120)) (and (fx>= op 70) (fx<= op 79)))
                    (fx>= (fx- nv lh) 2) (fx= (car vals) 127) (fx= (car (cdr vals)) 127))
               (c-loop fx cs p1 (cdr vals) (fx- nv 1) (fx- slots 1) maxs (cons op ws) (fx+ wn 1) lh))
+             ((and hot (fx>= op 124) (fx<= op 138) (fx>= (fx- nv lh) 2) (fx= (car vals) 126) (fx= (car (cdr vals)) 126))
+              (c-loop fx cs p1 (cdr vals) (fx- nv 1) (fx- slots 2) maxs (cons op ws) (fx+ wn 1) lh))
+             ((and hot (fx>= op 81) (fx<= op 90) (fx>= (fx- nv lh) 2) (fx= (car vals) 126) (fx= (car (cdr vals)) 126))
+              (c-loop fx cs p1 (cons 127 (cdr (cdr vals))) (fx- nv 1) (fx- slots 3) maxs (cons op ws) (fx+ wn 1) lh))
              ((and hot (fx>= op 69) (fx<= op 191))
               (bind ((a i64) (b i64) (rt i64)) (numsig op)
                 (let ((avail (fx- nv lh)) (noop (and (fx>= op 188) (fx<= op 191))))
@@ -990,13 +996,16 @@
   (def- cf-err ((ac Acc) (msg str)) -> (values FInfo Acc str) (values (make-finfo 0 0 0 0 0 0 0) ac msg))
 
   ;; Validates and compiles one function body; returns the info and the accumulator, or an error.
-  (def- compile-func ((mv Mv) (f i64) (ac Acc)) -> (values FInfo Acc str)
+  (def- compile-func ((mv Mv) (f i64) (ac Acc) (z0 i64-vec)) -> (values FInfo Acc str)
     (let* ((s (mv-bytes mv)) (ci (fx- f (mv-nfimp mv))) (cstart (at (mv-cstarts mv) ci)) (end (at (mv-cends mv) ci))
            (ti (at (mv-ftypes mv) f)) (params (at (mv-tparams mv) ti)) (results (at (mv-tresults mv) ti)))
       (bind ((k i64) (q i64)) (if (and (fx< cstart end) (fx= (byte s cstart) 0)) (values 0 (fx+ cstart 1)) (rd-u32 s cstart end))
         (let ((maxl (mv-max-locals mv)))
           (if (fx< q 0) (cf-err ac (rd-err q "local declaration count" cstart))
-            (bind ((prs (list i64)) (pts (list i64)) (pos (list i64)) (np2 i64) (pslots i64)) (param-runs params 0 0 nil nil nil)
+            (bind ((prs (list i64)) (pts (list i64)) (pos (list i64)) (np2 i64) (pslots i64))
+                  (cond ((null params) (values nil nil nil 0 0))
+                        ((null (cdr params)) (let ((t0 (car params))) (values (list 0) (list t0) (list 0) 1 (tslots t0))))
+                        (t (param-runs params 0 0 nil nil nil)))
               (if (fx> np2 maxl) (cf-err ac "wasm: malformed: too many locals")
                 (bind ((rs (list i64)) (ts (list i64)) (os (list i64)) (total i64) (nls i64) (q2 i64))
                       (if (fx= k 0) (values prs pts pos np2 pslots q)
@@ -1006,7 +1015,10 @@
                     ((fx< q2 0) (cf-err ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
                     ((and (mv-mvp mv) (has-v128 params)) (cf-err ac "wasm: invalid: v128 requires the SIMD extension"))
                     (t
-                     (let* ((fx (make-fx s end mv (rev-i64-vec rs) (rev-i64-vec ts) (rev-i64-vec os) total nls results (tl-slots results 0)))
+                     (let* ((l0vt (cond ((null ts) 0) ((null (cdr ts)) (car ts)) (t -1)))
+                            (fx (if (fx>= l0vt 0)
+                                  (make-fx s end mv l0vt z0 z0 z0 total nls results (tl-slots results 0))
+                                  (make-fx s end mv -1 (rev-i64-vec rs) (rev-i64-vec ts) (rev-i64-vec os) total nls results (tl-slots results 0))))
                             (entry (acc-pc ac)) (rfirst (acc-nreg ac)) (fr (make-ctrl 7 nil results 0 nil t 0 -1 -1 -1 -1 -1))
                             (cs0 (make-cs q2 "" nil 0 0 0 (list fr) nil 1 ac)) (wb0 (acc-code ac))
                             (cs (c-loop fx cs0 q2 nil 0 0 0 (wb-ws wb0) (fx- (wb-n wb0) (wb-base wb0)) 0)))
@@ -1072,13 +1084,13 @@
       (tag-slot-list tparams tags (fx+ i 1) (cons (tl-slots (at tparams (at tags i)) 0) acc))))
 
   ;; Compiles functions f..n-1, collecting their infos (newest first).
-  (def- compile-funcs ((mv Mv) (f i64) (n i64) (ac Acc) (infos (list FInfo))) -> (values (list FInfo) Acc str)
+  (def- compile-funcs ((mv Mv) (f i64) (n i64) (ac Acc) (infos (list FInfo)) (z0 i64-vec)) -> (values (list FInfo) Acc str)
     (if (fx>= f n)
       (values infos ac "")
-      (bind ((fi FInfo) (ac2 Acc) (e str)) (compile-func mv f ac)
+      (bind ((fi FInfo) (ac2 Acc) (e str)) (compile-func mv f ac z0)
         (if (fx> (len e) 0)
           (values nil ac2 (cat e " in function " (str f)))
-          (compile-funcs mv (fx+ f 1) n ac2 (cons fi infos))))))
+          (compile-funcs mv (fx+ f 1) n ac2 (cons fi infos) z0)))))
 
   ;; Writes the resolved label pcs of b (lab pc pairs) into an !i32-vec table, newest pair first.
   (def- fill-labs ((tab !i32-vec) (b Wb)) -> !i32-vec
@@ -1265,7 +1277,7 @@
                  (if (null gmuts) z0 (i64-vec-from-list gmuts))
                  (if (null gvts) z0 (i64-vec-from-list (slot-offsets gvts 0 nil)))
                  nmems ntables ntags ndatas (fx>= datacount 0) hid (if (fx= ntags 0) z0 (i64-vec-from-list tagsl)))))
-      (bind ((infos (list FInfo)) (ac Acc) (e str)) (compile-funcs mv nfimp nf (make-acc ewb ewb ewb 0 nil nil 0) nil)
+      (bind ((infos (list FInfo)) (ac Acc) (e str)) (compile-funcs mv nfimp nf (make-acc ewb ewb ewb 0 nil nil 0) nil z0)
         (if (fx> (len e) 0) (values e (i32-vec-make 0 0) (vec) 0 0 (map) nil)
           (finish-module-raw mv infos ac canon ftypes nf (if (null gvts) 0 (tl-slots gvts 0)) hid z0)))))
 
