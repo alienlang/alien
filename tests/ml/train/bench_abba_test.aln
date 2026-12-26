@@ -5,7 +5,7 @@
 ;;;     compiled and through alien-run. The results are formatted by format_dual_scorecard.aln
 ;;;   - failed, killed and retried runs, malformed results, unusable programs, GPU selection and bad command lines
 ;;;   - links, special files, unreadable directories, size limits and write errors at the results file and at stdout
-;;; Every failure must leave the old results and no temporary file. No GPU or Python is needed.
+;;; Every ABBA failure must leave the old results and no temporary file. No GPU is needed; the adapter check uses Python.
 ;;; Usage, from the root of the checkout:
 ;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/train --lib-dir tests/ml/train tests/ml/train/bench_abba_test.aln
 (import bench_abba_core :as core)
@@ -195,7 +195,7 @@
        "if [ -n \"${MOCK_SMI_HANG_PID:-}\" ]; then sleep 12 & echo \"$!\" >> \"$MOCK_SMI_HANG_PID\"; sleep 12; fi\n"
        "[ -z \"${MOCK_LOG:-}\" ] || echo \"S $*\" >> \"$MOCK_LOG\"\n"
        "case $1 in\n"
-       "  -i) echo \"$2, ${MOCK_GPU:-NVIDIA PG509-210, 8.0}, 580.126.09, 330.00, 54.44, 32, 210, 1512, 81920\";;\n"
+       "  -i) echo \"$2, ${MOCK_GPU:-NVIDIA PG509-210, 8.0}, 580.126.09, 330.00, 54.44, ${MOCK_TEMP:-32}, 210, 1512, 81920\";;\n"
        "  *) printf '%b' \"${MOCK_UUIDS:-GPU-aa\\n}\";;\n"
        "esac\n"))
 
@@ -212,6 +212,100 @@
     (write-program! (in-root c "bin/nvidia-smi") (smi-sh))
     (write-file (in-root c "ref.py") "")
     (reset! c)))
+
+;; Run the GPU specs command from outside the repository root.
+(def- gpu-spec ((c Ctx) (repo str) (args StrList)) -> Result !exec
+  (sh/exec-in-dir (in-root c "work") (ctx-env c)
+    (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") (cat repo "/bench/ml/train/gpu_specs.aln")) args) ""))
+
+;; Exercise the JSON adapter that the PyTorch references call, using the same fake nvidia-smi as ABBA.
+(def- check-gpu-spec-adapter ((c Ctx) (repo str)) -> bool (!fs !exec)
+  (let ((masked (setting c "CUDA_VISIBLE_DEVICES" ""))
+        (gpu (setting c "MOCK_GPU" "NVIDIA H100 PCIe, 9.0")))
+    (same "Torch GPU" (gpu-spec c repo (list "NVIDIA GB200" "10.0" "bb" "192.0" "")) 0
+      (cat "{\"gpu_name\":\"NVIDIA GB200\",\"gpu_uuid\":\"GPU-bb\",\"sm_arch\":\"sm_100a\",\"compute_cap\":\"10.0\",\"total_vram_gib\":192.0,"
+           "\"peak_bf16_tflops\":2500.0,\"peak_fp8_tflops\":5000.0}\n") "")
+    (same "SMI fallback" (gpu-spec gpu repo (list "unknown" "" "" "" "")) 0
+      (cat "{\"gpu_name\":\"NVIDIA H100 PCIe\",\"gpu_uuid\":\"GPU-aa\",\"sm_arch\":\"sm_90a\",\"compute_cap\":\"9.0\",\"total_vram_gib\":80.0,"
+           "\"peak_bf16_tflops\":756.5,\"peak_fp8_tflops\":1513.0}\n") "")
+    (same "Unknown GPU" (gpu-spec masked repo (list "NVIDIA V100" "7.0" "" "" "")) 0
+      (cat "{\"gpu_name\":\"NVIDIA V100\",\"gpu_uuid\":\"unknown\",\"sm_arch\":\"sm_70\",\"compute_cap\":\"7.0\",\"total_vram_gib\":null,"
+           "\"peak_bf16_tflops\":null,\"peak_fp8_tflops\":null}\n") "")
+    (same "Explicit peak" (gpu-spec c repo (list "unknown" "9.0" "GPU-bb" "" "500.125")) 0
+      (cat "{\"gpu_name\":\"NVIDIA PG509-210\",\"gpu_uuid\":\"GPU-bb\",\"sm_arch\":\"sm_90a\",\"compute_cap\":\"9.0\",\"total_vram_gib\":80.0,"
+           "\"peak_bf16_tflops\":500.125,\"peak_fp8_tflops\":1000.2}\n") "")
+    (require (equal (take-log! c) (cat (start-log) "S " (string-join (core/telemetry-query "GPU-bb") " ") "\n"))
+             "GPU spec adapter telemetry queries")))
+
+;; Run the real Python adapter, first with the real helper and then with no runner on PATH or under build/.
+(def- check-python-gpu-spec ((c Ctx) (repo str)) -> bool (!io !fs !exec)
+  (let ((python (sh/which "python3")))
+    (if (or (null python)
+            (not (fx= (at (sh/exec-cmd (list python "-I" "-B" "-c" "import json, math, pathlib, subprocess, types; import sys; assert sys.version_info >= (3, 10)") "") 0) 0)))
+      (progn (print "[SKIP] Python GPU specs: requires working Python 3.10+") t)
+      (let ((src (cat repo "/bench/ml/train")) (missing (in-root c "work/missing/bench/ml/train")))
+        (tool! (list "mkdir" "-p" "--" missing))
+        (tool! (list "cp" "--" (cat src "/gpu_specs.py") (cat missing "/gpu_specs.py")))
+        (same "Python GPU specs" (sh/exec-in-dir (in-root c "work") (ctx-env (setting c "MOCK_TEMP" "-5"))
+          (list "timeout" "-k" "2" "75" python "-I" "-B" "-c"
+            (cat "import contextlib, io, os, pathlib, sys, time\n"
+                 "from types import SimpleNamespace as NS\n"
+                 "sys.path.insert(0, sys.argv[1])\n"
+                 "import gpu_specs\n"
+                 "props = NS(uuid='MIG-test', total_memory=20 * 1024**3)\n"
+                 "cuda = NS(is_available=lambda: True, get_device_name=lambda i: 'NVIDIA H100 MIG',\n"
+                 "          get_device_capability=lambda i: (9, 0), get_device_properties=lambda i: props)\n"
+                 "sys.modules['torch'] = NS(cuda=cuda)\n"
+                 "def check(**want):\n"
+                 "    got = gpu_specs.detect_gpu_spec()\n"
+                 "    assert got == want, got\n"
+                 "check(gpu_name='NVIDIA H100 MIG', gpu_uuid='MIG-test', compute_cap='9.0', sm_arch='sm_90a',\n"
+                 "      total_vram_gib=20.0, peak_bf16_tflops=None, peak_fp8_tflops=None)\n"
+                 "path = os.environ['PATH']\n"
+                 "os.environ['PATH'] = sys.argv[3]\n"
+                 "sys.path[0] = sys.argv[2]\n"
+                 "del sys.modules['gpu_specs']\n"
+                 "import gpu_specs\n"
+                 "try:\n"
+                 "    gpu_specs.detect_gpu_spec()\n"
+                 "except FileNotFoundError:\n"
+                 "    pass\n"
+                 "else:\n"
+                 "    raise AssertionError('missing runner without override must fail')\n"
+                 "def fallback():\n"
+                 "    with contextlib.redirect_stderr(io.StringIO()) as err:\n"
+                 "        got = gpu_specs.detect_gpu_spec(peak_override=500.125)\n"
+                 "    assert got == dict(gpu_name='NVIDIA H100 MIG', gpu_uuid='MIG-test', compute_cap='9.0', sm_arch='sm_90a',\n"
+                 "                       total_vram_gib=20.0, peak_bf16_tflops=500.125, peak_fp8_tflops=1000.2), got\n"
+                 "    assert 'lookup failed' in err.getvalue(), err.getvalue()\n"
+                 "fallback()\n"
+                 "os.environ['PATH'] = path\n"
+                 "# A helper that prints no spec, then one whose child outlives a plain kill of the helper.\n"
+                 "runner = pathlib.Path(sys.argv[2]).parents[2] / 'build' / 'alien-run'\n"
+                 "runner.parent.mkdir()\n"
+                 "runner.write_text('#!/bin/sh\\necho null\\n')\n"
+                 "runner.chmod(0o755)\n"
+                 "fallback()\n"
+                 "pid = runner.with_name('pid')\n"
+                 "runner.write_text('#!/bin/sh\\nsleep 60 & echo $! > \"${0%/*}/pid\"\\nwait\\n')\n"
+                 "gpu_specs.HELPER_SECONDS = 1\n"
+                 "fallback()\n"
+                 "stat = pathlib.Path('/proc', pid.read_text().strip(), 'stat')\n"
+                 "for _ in range(100):\n"
+                 "    if not stat.exists() or stat.read_text().rsplit(') ', 1)[1][0] == 'Z':\n"
+                 "        break\n"
+                 "    time.sleep(0.02)\n"
+                 "else:\n"
+                 "    raise AssertionError('a child of the helper survived its timeout')\n"
+                 "sys.path[0] = sys.argv[1]\n"
+                 "del sys.modules['gpu_specs']\n"
+                 "import gpu_specs\n"
+                 "props.uuid = None\n"
+                 "check(gpu_name='NVIDIA H100 MIG', gpu_uuid='GPU-aa', compute_cap='9.0', sm_arch='sm_90a',\n"
+                 "      total_vram_gib=20.0, peak_bf16_tflops=None, peak_fp8_tflops=None)\n")
+            src missing (in-root c "empty")) "") 0 "" "")
+        (take-log! c)
+        t))))
 
 ;; ---- Expected logs ----
 
@@ -1150,7 +1244,7 @@
 (def- base-env ((root str)) -> EnvPairs
   (list (cons "LC_ALL" "C") (cons "ALIEN_SCRIPT_PATH" nil) (cons "CUDA_VISIBLE_DEVICES" nil) (cons "TMPDIR" (cat root "/tmp"))
         (cons "PATH" (cat root "/bin:/usr/bin:/bin")) (cons "MOCK_LOG" (cat root "/log")) (cons "MOCK_FAULT" nil) (cons "MOCK_JSON" nil)
-        (cons "MOCK_GPU" nil) (cons "MOCK_UUIDS" nil) (cons "MOCK_NVML" nil) (cons "MOCK_W2_TORCHAO" nil) (cons "MOCK_TIMEOUT_LOG" nil)
+        (cons "MOCK_GPU" nil) (cons "MOCK_TEMP" nil) (cons "MOCK_UUIDS" nil) (cons "MOCK_NVML" nil) (cons "MOCK_W2_TORCHAO" nil) (cons "MOCK_TIMEOUT_LOG" nil)
         (cons "MOCK_T0_LOG" nil) (cons "MOCK_SLEEP_PID" nil) (cons "MOCK_SLEEP_MARKER" nil)
         (cons "MOCK_SMI_SLEEP_PID" nil) (cons "MOCK_SMI_SEP_SLEEP_PID" nil) (cons "MOCK_SMI_HANG_PID" nil)
         (cons "ALIEN_SCRIPT_NO_CACHE" nil) (cons "ALIEN_SCRIPT_CACHE" (cat root "/cache"))))
@@ -1165,6 +1259,8 @@
          (script (make-ctx root (append (list (cat repo "/build/alien-run")) (append libs (list src))) (base-env root))))
     (tool! (append (list (cat repo "/build/alien")) (append libs (list "--strict-types" "-O2" "--verify-ir" "--file" src "--bin" elf))))
     (setup! c)
+    (check-gpu-spec-adapter c repo)
+    (check-python-gpu-spec c repo)
     (write-file victim "untouched")
     (tool! (list "chmod" "644" "--" victim))
     (check-default c repo)

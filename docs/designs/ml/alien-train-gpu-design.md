@@ -253,10 +253,14 @@ Hopper (`sm_90a`) FlashAttention-3 forward/backward kernels (Pure-Alien `lib/ptx
 - **Kernels (`92/92` kernel-arch builds at `0` stack / `0` spills):** six `sm_90a` entry points (`k_fa3_fwd_d64_sm90`, `k_fa3_fwd_d128_sm90`, `k_fa3_bwd_dkv_dq_d64_sm90`, `k_fa3_bwd_dkv_dq_d128_sm90`, `k_fa3_bwd_dkv_d64_sm90`, `k_fa3_bwd_dkv_d128_sm90`) plus cubin feature probe `k_fa3_sm90a_probe`, guarded by `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900) && defined(__CUDA_ARCH_FEAT_SM90_ALL)`.
   - Native `HGMMA.64x64x16.F32.BF16` (`D=64`, `2` CTA/SM) and full-width `HGMMA.64x128x16.F32.BF16` (`D=128` forward `P @ V` and backward `dV`/`dK` via `SWIZZLE_128B` half-tile `LBO`), PTX ISA 8.x `.pred` `scale-d` operands.
   - Also `fence.proxy.async.shared::cta` SMEM handoffs, warpgroup-scoped `barrier.sync 1/2, 128`, double-buffered `Q`/`dO` prefetch, back-to-back async WGMMA (`dV`/`dK` + `dQ`) on `D=64`, `red.relaxed.gpu.global.add.v2.f32` (`REDG.E.ADD.F32x2`), `__fmul_rn` score-scaling parity, `1024 B` SMEM alignment traps.
-  - `cudaGraphUpload` pre-uploads graphs. `bench/ml/train/gpu_specs.py` detects device 0 specs for the PyTorch scripts.
+  - `cudaGraphUpload` pre-uploads graphs. The PyTorch references read logical CUDA device 0 through Torch and call
+    [`gpu_specs.aln`](../../../bench/ml/train/gpu_specs.aln) for missing metadata and dense peaks. The helper needs
+    `alien-run`, `alien` and `alien-compiler` in the checkout's `build/`, or all three on `PATH`. Unknown GPUs have no inferred peak.
+    With `--peak-tflops`, the PyTorch training reference can use Torch metadata and the supplied BF16 peak if the helper fails.
   - Benchmark both arms with [`bench/ml/train/bench_abba.aln`](../../../bench/ml/train/bench_abba.aln), which writes the results JSON. Compile it to see progress:
     `build/alien --lib-dir lib --lib-dir bench/ml/train -O2 --file bench/ml/train/bench_abba.aln --bin bench_abba`, then `./bench_abba --help`.
-  - It finds device 0 with `nvidia-smi` and has the same table of peaks as `gpu_specs.py`. On a host with several GPUs, set `CUDA_VISIBLE_DEVICES` to a GPU UUID.
+  - It finds device 0 with `nvidia-smi` and shares the peak lookup in `bench_abba_core.aln` with the PyTorch references.
+    On a host with several GPUs, set `CUDA_VISIBLE_DEVICES` to a GPU UUID.
   - Medians and quartiles use linear-time selection. The 95% intervals use 2,000 bootstrap resamples from SplitMix64 with a fixed seed:
     of runs for one arm, and of whole blocks for the speedup. Intervals in results from the former Python runner used another generator.
   - Format certified results with `build/alien-run --lib-dir lib --lib-dir bench/ml/train bench/ml/train/format_dual_scorecard.aln --a100 bench/ml/train/results.json --h100 bench/ml/train/results_h100_fp8.json`.

@@ -1,0 +1,49 @@
+;;; Device metadata adapter for the PyTorch benchmarks. The lookup and nvidia-smi formats are shared with ABBA.
+(import bench_abba_core :as core)
+(import sh :as sh)
+
+;; Query the PATH-selected nvidia-smi, or return empty output on failure (including a 5 s timeout).
+(def- smi-output ((args core/StrList)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 5 nil (cons "/usr/bin/env" (cons "nvidia-smi" args)) "")))
+    (if (fx= (at r 0) 0) (at r 1) "")))
+
+;; Keep the UUID of Torch's logical device 0 when available; otherwise only query an unambiguous device.
+(def- selector ((uuid str)) -> (? str) (!fs-ro !exec)
+  (if (not (equal uuid ""))
+    uuid
+    (match (core/selector-of (sh/getenv "CUDA_VISIBLE_DEVICES"))
+      ((core/Uuid selected) selected)
+      ((core/OnlyGpu) (core/only-uuid (smi-output (core/uuid-query))))
+      ((core/NoGpu) nil))))
+
+;; Torch may return a bare UUID rather than the form accepted by nvidia-smi.
+(def- normalize-uuid ((uuid str)) -> str
+  (let ((low (string-downcase uuid)))
+    (cond ((or (equal low "") (equal low "unknown") (equal low "none")) "")
+          ((or (string-eq-at low 0 "gpu-") (string-eq-at low 0 "mig-")) uuid)
+          (t (cat "GPU-" uuid)))))
+
+;; Device metadata reports an empty capability or UUID as unknown.
+(def- known-text ((value str)) -> str
+  (if (equal value "") "unknown" value))
+
+;; Fill only missing identity fields from nvidia-smi. Torch's device order wins.
+(def- describe ((name str) (cap str) (uuid str) (vram (? f64)) (override (? f64))) -> core/Gpu (!fs-ro !exec)
+  (let* ((smi (if (or (equal name "unknown") (equal cap "") (equal uuid ""))
+                (let ((selected (selector uuid)))
+                  (if (null selected) nil (core/parse-smi (smi-output (core/telemetry-query selected)))))
+                nil)))
+    (core/describe-gpu (if (and (equal name "unknown") (not (null smi))) (core/smi-name smi) name)
+      (known-text (if (and (equal uuid "") (not (null smi))) (core/smi-uuid smi) uuid))
+      (known-text (if (and (equal cap "") (not (null smi))) (core/smi-capability smi) cap))
+      (if (and (null vram) (not (null smi))) (core/smi-vram smi) vram) override nil)))
+
+;; The reference passes empty strings for unavailable UUID, capability, VRAM and override.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (fx= (length args) 5)
+      (let ((vram (nth 3 args)) (override (nth 4 args)))
+        (print (core/gpu-spec-json (describe (nth 0 args) (nth 1 args) (normalize-uuid (nth 2 args))
+                                     (if (equal vram "") nil (f64 vram)) (if (equal override "") nil (f64 override)))))
+        0)
+      (progn (print-err "usage: gpu_specs.aln NAME COMPUTE_CAP UUID VRAM_GIB BF16_OVERRIDE") 2))))

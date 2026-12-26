@@ -454,6 +454,16 @@ def main():
     torch.cuda.synchronize()
     t_cold_s = (time.perf_counter() - (args.t0_monotonic if args.t0_monotonic > 0 else t_proc_start))
 
+    # Resolve required peaks before warmup, outside the cold-start and step timers.
+    from gpu_specs import detect_gpu_spec
+    gpu_spec = detect_gpu_spec(peak_override=args.peak_tflops)
+    if gpu_spec["peak_bf16_tflops"] is None:
+        raise RuntimeError("Unknown GPU BF16 peak TFLOPS; pass --peak-tflops explicitly")
+    peak_bf16_flops = float(gpu_spec["peak_bf16_tflops"]) * 1e12
+    peak_fp8_tflops = gpu_spec.get("peak_fp8_tflops")
+    if args.fp8 and peak_fp8_tflops is None:
+        raise RuntimeError("Unknown GPU FP8 dense peak TFLOPS for --fp8 1 run")
+
     # Warmup admission check (>= args.warmup steps, last 3 steps CV < 2%)
     recent = []
     warm_ok = False
@@ -508,17 +518,9 @@ def main():
     step_ms = (wall_s * 1000.0) / args.steps
     gpu_step_ms = gpu_ms_tot / args.steps
     tok_per_s = (M * args.steps) / wall_s
-    from gpu_specs import detect_gpu_spec
-    gpu_spec = detect_gpu_spec(peak_override=args.peak_tflops)
-    if gpu_spec["peak_bf16_tflops"] is None:
-        raise RuntimeError("Unknown GPU BF16 peak TFLOPS; pass --peak-tflops explicitly")
-    peak_bf16_flops = float(gpu_spec["peak_bf16_tflops"]) * 1e12
     useful_flops = compute_useful_flops(cfg)
     mfu_bf16_equiv_pct = 100.0 * (useful_flops / (step_ms * 1e-3)) / peak_bf16_flops
-    peak_fp8_tflops = gpu_spec.get("peak_fp8_tflops")
     if args.fp8:
-        if peak_fp8_tflops is None:
-            raise RuntimeError("Unknown GPU FP8 dense peak TFLOPS for --fp8 1 run")
         mfu_fp8_peak_pct = 100.0 * (useful_flops / (step_ms * 1e-3)) / (float(peak_fp8_tflops) * 1e12)
         mfu_pct = mfu_fp8_peak_pct
         mfu_peak_basis = "fp8_dense"
