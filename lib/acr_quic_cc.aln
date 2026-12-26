@@ -15,7 +15,9 @@
     cids-on-peer-new cids-pop-peer
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
     cubic-on-ack cubic-on-loss cubic-burst-cap
-    stream-sendable-delta stream-del-delta close-tx-drained)
+    stream-sendable-delta stream-del-delta close-tx-drained
+    cfg-max-streams-val cfg-max-dgram-val cfg-pack-dgram
+    sent-total3 pto-second-pop-p pto-probe-count ms-until-deadline)
   (import acr_quic_wire :as w)
 
   ;; ==========================================================================
@@ -376,4 +378,40 @@
   ;; streams (including FC-blocked streams) have all drained.
   (def (close-tx-drained f) ((q w/SidQ) (pend (list f)) (sent (w/SentTree f))
                              (sendable-n i64)) -> bool
-    (and (w/sidq-empty-p q) (null pend) (fx= (w/sn-count sent) 0) (fx<= sendable-n 0))))
+    (and (w/sidq-empty-p q) (null pend) (fx= (w/sn-count sent) 0) (fx<= sendable-n 0)))
+
+  ;; ==========================================================================
+  ;; 5. Config bit-packing, PTO probe counts, and timer sleep clamping
+  ;; ==========================================================================
+
+  ;; Unpacked peer stream limit from QuicConfig.max-streams (0..1073741823).
+  (def cfg-max-streams-val ((v i64)) -> i64
+    (cond
+      ((fx>= v 0) (w/imin 1073741823 v))
+      ((and (fx<= v -1288490188800) (fx>= v -1560146870271)) (fxand (fx- 0 v) 1073741823))
+      (t 0)))
+
+  ;; Configured maximum 1-RTT UDP datagram size (1200..1452; default 1200).
+  (def cfg-max-dgram-val ((v i64)) -> i64
+    (if (and (fx<= v -1288490188800) (fx>= v -1560146870271)) (fxshr (fx- 0 v) 30) 1200))
+
+  ;; Pack stream limit ms and clamped max-dgram (1200..1452) into QuicConfig.max-streams.
+  (def cfg-pack-dgram ((ms i64) (n i64)) -> i64
+    (fx- 0 (fxor ms (fxshl (w/imax 1200 (w/imin 1452 n)) 30))))
+
+  ;; Total in-flight packets across Initial, Handshake, and 1-RTT spaces.
+  (def (sent-total3 f) ((s0 (w/SentTree f)) (s1 (w/SentTree f)) (s2 (w/SentTree f))) -> i64
+    (fx+ (w/sn-count s0) (fx+ (w/sn-count s1) (w/sn-count s2))))
+
+  ;; True when one space popped a probe and >= 2 packets remain for a second PTO probe.
+  (def pto-second-pop-p ((n0 i64) (n1 i64)) -> bool
+    (and (fx= (fx- n0 n1) 1) (fx>= n1 2)))
+
+  ;; Probe packet credit (0..2) for a PTO expiry that popped (n0 - n1) packets.
+  (def pto-probe-count ((n0 i64) (n1 i64)) -> i64
+    (w/imin 2 (w/imax 0 (fx- n0 n1))))
+
+  ;; Milliseconds until deadline dl from now, clamped to [0, 60000] (60000 when dl < 0).
+  (def ms-until-deadline ((dl i64) (now i64)) -> i64
+    (if (fx< dl 0) 60000
+      (w/imax 0 (w/imin 60000 (fx/ (fx+ (fx- dl now) 999999) 1000000))))))
