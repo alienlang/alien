@@ -4,6 +4,7 @@
 ;;; Runs one warmup and one timed pass; prints `checksum=... verify=OK`, then `elapsed_us=...` for --parse-us.
 ;;; The original Wave-2 source was never checked in. Size and operation mix are inferred from its recorded peak RSS,
 ;;; instructions and time; other mixes fit about as well, so do not score this against recorded Rattle medians.
+;;; Usage: hashmap_u64. It takes no arguments, and any argument is an error.
 (import swiss_map :as sm)
 
 ;; Spread ordinal i over the signed 61-bit key range.
@@ -34,7 +35,7 @@
   (if (null (sys-argv)) 0 n))
 
 ;; Warm up once, time the second pass, and check both against the independently computed sum.
-(def xa-cli-main () -> i64 !io
+(def- run-timed () -> i64 !io
   (let* ((warm (run-pass (runtime-size 100000)))
          (t0 (sys-time-ns))
          (r (run-pass (runtime-size 100000)))
@@ -44,3 +45,12 @@
     (print (cat "checksum=" (str r) (if ok " verify=OK" " verify=FAIL")))
     (print (cat "elapsed_us=" (str us)))
     (if ok 0 1)))
+
+;; Take no arguments at all. That rejects every unknown flag, flag value, number and positional before a pass runs,
+;; just as the vec harnesses reject anything but their one optional word.
+(def xa-cli-main () -> i64 !io
+  (if (null (cdr (sys-argv)))
+    (run-timed)
+    (progn
+      (print "error: usage: hashmap_u64 (no arguments)")
+      1)))

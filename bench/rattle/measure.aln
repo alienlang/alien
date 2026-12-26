@@ -6,6 +6,9 @@
 ;;; Prints a single JSON line with median_ms, iqr_ms, min_ms, q1_ms, q3_ms, max_ms,
 ;;; perf counters (instructions, cycles, ipc, branches, branch_misses, l1d_misses, cache_misses),
 ;;; peak_rss_kib, raw_bytes, stripped_bytes, text_bytes, and stdout_first_line.
+;;; The runner fails closed and prints no JSON when any warmup, timed, perf stat or /usr/bin/time run exits non-zero.
+;;; A requested --parse-us key must appear in every timed run as KEY=<unsigned decimal microseconds>. A missing key
+;;; or a malformed value is an error, never a quiet fall back to wall time.
 
 (import sh :as sh)
 (import str :as s)
@@ -76,22 +79,33 @@
          (i (string-find t0 "\n" 0)))
     (if (fx< i 0) t0 (s/trim (sub t0 0 i)))))
 
-;; Parse KEY=<number> from stdout, returning microseconds as f64 or -1.0 if missing.
+;; True for the bytes that can separate KEY=value fields in benchmark stdout.
+(def- ws-byte? ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Find pat at the start of stdout or right after whitespace, so xKEY= cannot satisfy --parse-us KEY.
+(def- find-key ((out str) (pat str) (i i64)) -> i64
+  (let ((p0 (string-find out pat i)))
+    (cond
+      ((fx< p0 0) -1)
+      ((or (fx= p0 0) (ws-byte? (at out (fx- p0 1)))) p0)
+      (t (find-key out pat (fx+ p0 1))))))
+
+;; Return the end of the field value starting at i, which runs to whitespace or the end of stdout.
+(def- value-end ((out str) (i i64)) -> i64
+  (if (or (fx>= i (len out)) (ws-byte? (at out i))) i (value-end out (fx+ i 1))))
+
+;; Parse KEY=<unsigned decimal> from stdout. Missing keys and values such as "abc", "12x", "1.5", "-5" or "" all
+;; return -1.0, because the built-in int conversion would quietly read several of those as a plausible number.
 (def- parse-key-us ((out str) (key str)) -> f64
   (let* ((pat (cat key "="))
-         (p (string-find out pat 0)))
-    (if (fx< p 0)
+         (p0 (find-key out pat 0)))
+    (if (fx< p0 0)
       -1.0
-      (let* ((st (fx+ p (len pat)))
-             (sp (string-find out " " st))
-             (nl (string-find out "\n" st))
-             (en (cond
-                   ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
-                   ((fx>= sp 0) sp)
-                   ((fx>= nl 0) nl)
-                   (t (len out))))
-             (tok (s/trim (sub out st en))))
-        (f64 (int tok))))))
+      (let* ((st (fx+ p0 (len pat)))
+             (tok (sub out st (value-end out st)))
+             (v (if (fx<= (len tok) 18) (s/parse-uint tok) nil)))
+        (if (null v) -1.0 (f64 v))))))
 
 ;; Parse one CSV counter line from perf stat -x, output.
 (def- perf-find-event ((txt str) (ev str)) -> i64
@@ -192,47 +206,83 @@
         (sh/rm-rf tmp)
         (if (null sz) raw-sz sz)))))
 
+;; Return a child result only when it exited 0. Every run goes through here, so a benchmark that starts failing
+;; under perf stat or /usr/bin/time cannot slip through as a row with -1 telemetry.
+(def- checked-run ((what str) (r (vec any))) -> (vec any)
+  (if (fx= (at r 0) 0)
+    r
+    (error (cat what " failed rc=" (str (at r 0)) ": " (at r 2)))))
+
 ;; Run N warmups without recording.
 (def- run-warmups ((cmd (list str)) (w i64)) -> i64 (!io !exec)
   (if (fx<= w 0)
     0
-    (let ((r (sh/exec-cmd cmd "")))
-      (if (not (fx= (at r 0) 0))
-        (error (cat "warmup failed rc=" (str (at r 0)) ": " (at r 2)))
-        (run-warmups cmd (fx- w 1))))))
+    (progn
+      (checked-run "warmup" (sh/exec-cmd cmd ""))
+      (run-warmups cmd (fx- w 1)))))
 
-;; Run N timed iterations, returning (list samples-ms-list last-stdout).
+;; Run N timed iterations, returning (list samples-ms-list last-stdout). A --parse-us key that is missing or
+;; unparseable stops the measurement, since wall time includes startup and cannot join in-process samples.
 (def- run-timed-loop ((cmd (list str)) (n i64) (parse-us str) (acc (list f64)) (last-out str)) -> (list any) (!io !exec)
   (if (fx<= n 0)
     (list acc last-out)
     (let* ((t0 (sys-time-ns))
-           (r (sh/exec-cmd cmd ""))
-           (t1 (sys-time-ns)))
-      (if (not (fx= (at r 0) 0))
-        (error (cat "timed run failed rc=" (str (at r 0)) ": " (at r 2)))
-        (let* ((out (at r 1))
-               (ms (if (fx> (len parse-us) 0)
-                     (let ((u (parse-key-us out parse-us)))
-                       (if (not (f64< u 0.0)) (f64/ u 1000.0) (f64/ (f64 (fx- t1 t0)) 1000000.0)))
-                     (f64/ (f64 (fx- t1 t0)) 1000000.0))))
-          (run-timed-loop cmd (fx- n 1) parse-us (cons ms acc) out))))))
+           (r (checked-run "timed run" (sh/exec-cmd cmd "")))
+           (t1 (sys-time-ns))
+           (out (at r 1))
+           (ms (if (fx> (len parse-us) 0)
+                 (let ((u (parse-key-us out parse-us)))
+                   (if (f64< u 0.0)
+                     (error (cat "--parse-us " parse-us ": '" parse-us
+                                 "=<unsigned decimal microseconds>' is missing or unparseable in timed-run stdout"))
+                     (f64/ u 1000.0)))
+                 (f64/ (f64 (fx- t1 t0)) 1000000.0))))
+      (run-timed-loop cmd (fx- n 1) parse-us (cons ms acc) out))))
 
-;; Parse CLI arguments.
+;; Read a non-empty flag value, so --bin "" cannot quietly mean "size argv[0] instead".
+(def- cli-text ((flag str) (v str)) -> str
+  (if (fx> (len v) 0) v (error (cat "missing value for " flag))))
+
+;; Read a flag value as a decimal integer of at least lo. The built-in int conversion reads "abc" as 0 and "9x"
+;; as 9, which would turn a typo into a different measurement rather than an error.
+(def- cli-uint ((flag str) (v str) (lo i64)) -> i64
+  (let ((n (if (fx<= (len v) 18) (s/parse-uint v) nil)))
+    (if (or (null n) (fx< n lo))
+      (error (cat "invalid value for " flag ": '" v "' (expected a decimal integer >= " (str lo) ")"))
+      n)))
+
+;; True when every byte of a --parse-us key can occur in a KEY=value field name.
+(def- key-ok? ((k str) (i i64)) -> bool
+  (or (fx>= i (len k))
+      (and (not (fx= (at k i) 61)) (not (ws-byte? (at k i))) (key-ok? k (fx+ i 1)))))
+
+;; Read a --parse-us key, which must be a plain field name with no "=" or whitespace in it.
+(def- cli-key ((v str)) -> str
+  (if (and (fx> (len v) 0) (key-ok? v 0))
+    v
+    (error (cat "invalid value for --parse-us: '" v "' (expected a field name such as elapsed_us)"))))
+
+;; Take the value that belongs to a flag, or say which flag is missing one.
+(def- flag-value ((args (list str))) -> str
+  (if (pairp (cdr args)) (car (cdr args)) (error (cat "missing value for " (car args)))))
+
+;; Parse CLI arguments. Anything that is not a known flag before -- is an error, including a bare positional.
 (def- parse-cli ((args (list str)) (pin str) (w i64) (reps i64) (parse-us str) (bin str)) -> (list any)
   (cond
     ((null args) (error "missing -- CMD"))
-    ((equal (car args) "--") (list pin w reps parse-us bin (cdr args)))
-    ((and (equal (car args) "--pin") (pairp (cdr args)))
-     (parse-cli (cdr (cdr args)) (car (cdr args)) w reps parse-us bin))
-    ((and (equal (car args) "--warmup") (pairp (cdr args)))
-     (parse-cli (cdr (cdr args)) pin (int (car (cdr args))) reps parse-us bin))
-    ((and (equal (car args) "--reps") (pairp (cdr args)))
-     (parse-cli (cdr (cdr args)) pin w (int (car (cdr args))) parse-us bin))
-    ((and (equal (car args) "--parse-us") (pairp (cdr args)))
-     (parse-cli (cdr (cdr args)) pin w reps (car (cdr args)) bin))
-    ((and (equal (car args) "--bin") (pairp (cdr args)))
-     (parse-cli (cdr (cdr args)) pin w reps parse-us (car (cdr args))))
-    (t (error (cat "unknown arg: " (car args))))))
+    ((equal (car args) "--")
+     (if (null (cdr args)) (error "missing CMD after --") (list pin w reps parse-us bin (cdr args))))
+    ((equal (car args) "--pin")
+     (parse-cli (cdr (cdr args)) (cli-text "--pin" (flag-value args)) w reps parse-us bin))
+    ((equal (car args) "--warmup")
+     (parse-cli (cdr (cdr args)) pin (cli-uint "--warmup" (flag-value args) 0) reps parse-us bin))
+    ((equal (car args) "--reps")
+     (parse-cli (cdr (cdr args)) pin w (cli-uint "--reps" (flag-value args) 1) parse-us bin))
+    ((equal (car args) "--parse-us")
+     (parse-cli (cdr (cdr args)) pin w reps (cli-key (flag-value args)) bin))
+    ((equal (car args) "--bin")
+     (parse-cli (cdr (cdr args)) pin w reps parse-us (cli-text "--bin" (flag-value args))))
+    (t (error (cat "unknown arg: " (car args) " (expected --pin, --warmup, --reps, --parse-us, --bin or -- CMD)")))))
 
 ;; Entry point for pinned measurement + perf stat + RSS + binary size telemetry.
 (def xa-cli-main () -> i64 (!io !fs !exec)
@@ -261,7 +311,7 @@
                                     "--")
                               cmd))
            (perf-cmd (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin perf-base))) perf-base))
-           (pr (sh/exec-cmd perf-cmd ""))
+           (pr (checked-run "perf stat run" (sh/exec-cmd perf-cmd "")))
            (perr (at pr 2))
            (insns (perf-find-event perr "instructions"))
            (cycs (perf-find-event perr "cycles"))
@@ -272,7 +322,7 @@
            (ipc (if (and (fx> insns 0) (fx> cycs 0)) (f64/ (f64 insns) (f64 cycs)) 0.0))
            (time-base (append (list "/usr/bin/time" "-v") cmd))
            (time-cmd (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin time-base))) time-base))
-           (tr (sh/exec-cmd time-cmd ""))
+           (tr (checked-run "/usr/bin/time run" (sh/exec-cmd time-cmd "")))
            (rss (parse-rss-kib (at tr 2)))
            (raw-sz (let ((s0 (sh/file-size bin))) (if (null s0) -1 s0)))
            (str-sz (measure-stripped bin raw-sz))
