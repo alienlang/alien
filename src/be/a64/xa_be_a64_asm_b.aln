@@ -605,12 +605,10 @@
                (t 'unk))))
       (cond
         ((and (eq stat 't) (not (equal btgt tgt))
-              (or (not (eq kind 'cmp)) (not (xa-be-x64-peep-local-lbl-p btgt))
-                  (and (not (null flag-m)) (has flag-m btgt))))
+              (or (not (eq kind 'cmp)) (xa-be-a64-peep-flag-tgt-dead-p btgt flag-m)))
          btgt)
         ((and (eq stat 'f) (not (null fl)) (not (equal fl tgt))
-              (or (not (eq kind 'cmp)) (not (xa-be-x64-peep-local-lbl-p fl))
-                  (and (not (null flag-m)) (has flag-m fl))))
+              (or (not (eq kind 'cmp)) (xa-be-a64-peep-flag-tgt-dead-p fl flag-m)))
          fl)
         (t nil)))))
 
@@ -1293,8 +1291,7 @@
                       (cond
                         ((and (eq raw 'f) (xa-be-a64-peep-flags-dead-next-p (cdr r1) flag-m 16)) 'f)
                         ((and (eq raw 't)
-                              (let ((btgt (nth 2 (car r1))))
-                                (or (not (xa-be-x64-peep-local-lbl-p btgt)) (and (not (null flag-m)) (has flag-m btgt)))))
+                              (xa-be-a64-peep-flag-tgt-dead-p (nth 2 (car r1)) flag-m))
                          't)
                         (t 'unk)))
                     'unk))
@@ -1334,7 +1331,7 @@
                  (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt
                    (list ins r -1) mvclr-p edge-m (cons ins acc))))
               ((or (equal cc1 "cs") (equal cc1 "hs") (equal cc1 "ae"))
-               (if (or (not (xa-be-x64-peep-local-lbl-p tgt1)) (and (not (null flag-m)) (has flag-m tgt1)))
+               (if (xa-be-a64-peep-flag-tgt-dead-p tgt1 flag-m)
                  (xa-be-a64-peep-run-r6-u (xa-cl2 'b tgt1 (cdr r1)) cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt cmp-sig mvclr-p edge-m acc)
                  (xa-be-a64-peep-run-r6-u r1 cfg safe-slot-min fpd-env fpd1 copy-m and-m slot-m qslot-m ext-m kt
                    (list ins r -1) mvclr-p edge-m (cons ins acc))))
@@ -1365,7 +1362,7 @@
                     (let* ((taken (if (equal (nth 1 (car r1)) "ne") (not (fx= tv 0)) (fx= tv 0)))
                            (btgt (nth 2 (car r1))))
                       (cond
-                        ((and taken (or (not (xa-be-x64-peep-local-lbl-p btgt)) (and (not (null flag-m)) (has flag-m btgt)))) 't)
+                        ((and taken (xa-be-a64-peep-flag-tgt-dead-p btgt flag-m)) 't)
                         ((and (not taken) (xa-be-a64-peep-flags-dead-next-p (cdr r1) flag-m 16)) 'f)
                         (t 'unk)))))
                 'unk)))
@@ -2575,7 +2572,7 @@
            (b1-in (if (null b1-m) 0 (let ((v (get b1-m bid))) (if (null v) 0 v))))
            (next-fwd (if (and (nth 6 blk) (pairp (cdr blks))) (reverse (nth 1 (cadr blks))) nil))
            (tr (xa-be-a64-post-rw-blk-tail-ex (nth 1 blk) lout b1-in next-fwd flag-m (car cm-pair)))
-           (bo (xa-be-a64-post-blk-opt (reverse (cdr tr)) bid bv0 lbl-m lout v31-memo nil nil))
+           (bo (xa-be-a64-post-blk-opt-ex (reverse (cdr tr)) bid bv0 lbl-m lout flag-m next-fwd (nth 6 blk) v31-memo nil nil))
            (chg1 (or chg (car tr) (nth 0 bo)))
            (fwd (nth 1 bo))
            (v31-memo1 (nth 2 bo))
@@ -2685,9 +2682,9 @@
     ((eq (car (car xs)) 'lbl) nil)
     (t (xa-be-a64-post-near-shift-alu-p (cdr xs) (fx- fuel 1)))))
 
-;; Zero-alloc prescan for liveness-dependent post-RA rewrites (`cset`/`and-bm`/`ubfm`/`sbfm`,
+;; Zero-alloc prescan loop for liveness-dependent post-RA rewrites (`cset`/`and-bm`/`ubfm`/`sbfm`,
 ;; narrow-ld + `lsl #3`, or `add-i 16` + indexed mem).
-(def xa-be-a64-peep-has-post-live-p (xs)
+(def- xa-be-a64-peep-has-post-live-loop (xs)
   (cond
     ((or (null xs) (null (cdr xs))) nil)
     ((let ((i0 (car xs)) (i1 (cadr xs)))
@@ -2712,7 +2709,11 @@
            (and (eq (car i0) 'add-i) (equal (nth 1 i0) 16) (or (eq (car i1) 'sub-i) (eq (car i1) 'add-i)))
            (xa-be-a64-post-add16-pair-p i0 i1)))
      t)
-    (t (xa-be-a64-peep-has-post-live-p (cdr xs)))))
+    (t (xa-be-a64-peep-has-post-live-loop (cdr xs)))))
+
+;; Zero-alloc O(N) prescan for liveness-dependent post-RA rewrites including bit-branch/ext/stack candidates.
+(def xa-be-a64-peep-has-post-live-p (xs)
+  (or (xa-be-a64-peep-has-post-live-loop xs) (xa-be-a64-peep-opt-has-cand-p xs 0)))
 
 ;; True when `xs` contains at least one `(cset ...)` followed by `and-r`, `orr-r`, or `tst-r` (gate for cross-block `b1` solve).
 (def- xa-be-a64-post-has-cset-b1-p (xs)
@@ -2755,7 +2756,7 @@
 ;; narrow-load `lsl #3` unscaling, call-free loop `(add-i 16 base disp)` hoisting, and multi-array `(add-i 16 idx 11)` sharing.
 (def xa-be-a64-peep-post-live-ex (ir ref-m flag-m call-use-m)
   (if (xa-be-a64-post-unsafe-cfg-p ir t)
-    ir
+    (xa-be-a64-peep-opt-local-ir ir)
     (let* ((tc-m0 (xa-be-a64-post-tc-use-map ir (if (mapp call-use-m) call-use-m (map))))
            (tc-m (if (fx> (map-len tc-m0) 0) tc-m0 nil))
            (sp (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477827071 477626369 call-use-m t nil (map) nil))
@@ -2763,7 +2764,7 @@
            (lbl-m (nth 1 sp))
            (has-ladr (nth 2 sp)))
       (if has-ladr
-        ir
+        (xa-be-a64-peep-opt-local-ir ir)
         (let* ((lin (xa-be-a64-peep-live-solve rev-blks lbl-m (map) 477626369 tc-m 32))
                (fwd-blks (reverse rev-blks))
                (bv0 (xa-air-list-to-vec fwd-blks))

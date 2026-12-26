@@ -1381,7 +1381,7 @@
 (def- xa-be-a64-peep-pair-over-one (i0 m0 r1 sp-fsz)
   (let* ((mid (car r1)) (i2 (cadr r1)) (p (xa-be-a64-peep-try-pair-ldst-ex i0 i2 sp-fsz)))
     (cond
-      ((null p) nil)
+      ((not (xa-be-a64-peep-pair-gap-ok-p p (xa-be-a64-peep-pure-reg-mid-p mid))) nil)
       ((xa-be-a64-peep-mid-can-cross-p m0 mid) (cons (cddr r1) (list mid p)))
       ((xa-be-a64-peep-mid-can-cross-p (xa-be-a64-peep-mem-info i2) mid) (cons (cddr r1) (list p mid)))
       (t nil))))
@@ -1389,7 +1389,7 @@
 ;; Pair across two middle instructions without swapping the two middle instructions.
 (def- xa-be-a64-peep-pair-over-two (i0 m0 mid0 r2 sp-fsz)
   (let* ((mid1 (car r2)) (i3 (cadr r2)) (p (xa-be-a64-peep-try-pair-ldst-ex i0 i3 sp-fsz)))
-    (if (null p)
+    (if (not (xa-be-a64-peep-pair-gap-ok-p p (and (xa-be-a64-peep-pure-reg-mid-p mid0) (xa-be-a64-peep-pure-reg-mid-p mid1))))
       nil
       (let* ((sink0 (xa-be-a64-peep-mid-can-cross-p m0 mid0)) (m3 (xa-be-a64-peep-mem-info i3)))
         (cond
@@ -1402,7 +1402,9 @@
 ;; Pair across three middle instructions without reordering the middle instructions.
 (def- xa-be-a64-peep-pair-over-three (i0 m0 mid0 mid1 r3 sp-fsz)
   (let* ((mid2 (car r3)) (i4 (cadr r3)) (p (xa-be-a64-peep-try-pair-ldst-ex i0 i4 sp-fsz)))
-    (if (null p)
+    (if (not (xa-be-a64-peep-pair-gap-ok-p p
+               (and (xa-be-a64-peep-pure-reg-mid-p mid0) (xa-be-a64-peep-pure-reg-mid-p mid1)
+                    (xa-be-a64-peep-pure-reg-mid-p mid2))))
       nil
       (let* ((s0 (xa-be-a64-peep-mid-can-cross-p m0 mid0))
              (s1 (and s0 (xa-be-a64-peep-mid-can-cross-p m0 mid1)))
