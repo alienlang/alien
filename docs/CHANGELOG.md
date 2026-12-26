@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 R5/leaf peephole passes and private-frame reload forwarding across `src/be/a64/`
+  (`xa_be_a64_r5_leaf.aln`, `xa_be_a64_r5_leaf_b.aln`): added NZCV-safe redundant compare deduplication (properly
+  invalidating on `ccmp-i`/`msr-sysreg`), aliasing-safe store pairing and 8B-aligned FP reload forwarding (with
+  fail-closed `xa-be-a64-pp-priv-frame-ok-p` guarding `xzr`/`x16` tracking against escaping `x29`/`sp` and non-`x29`
+  stores), shrinking `hello_darwin_a64 -O2` by another `-68 B` text / `-64 B` file (`75,444 B` text / `104,680 B`
+  total, `0` `.bss` delta, `0` x86-64 template drift); verified by `tests/multi_target/aarch64/a64_r5_leaf_opt_test.aln`
+  (GNU and LLVM `objdump`, live `qemu-aarch64` escaping-`x29` alias tests, and `alien-ir-verify --arch aarch64`).
 - Optimized AArch64 instruction selection and terminator lowering across `src/be/a64/` (`xa_be_a64_isel_a.aln`,
   `xa_be_a64_isel_b.aln`, `xa_be_a64_term.aln`): added constant multiply strength reductions (`-2^k`, `2^k-1`,
   `(2^k+1)*2^s`), ALU identity and `(-1 - x) -> mvn` folding, unsigned `pow2`/`(2^k-1)` `tst-bm` and `tbz #63`

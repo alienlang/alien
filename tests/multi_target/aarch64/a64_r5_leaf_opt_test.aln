@@ -1,0 +1,393 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_r5_leaf_opt_test.aln -- Regression suite for AArch64 R5/post-RA peephole optimizations:
+;;;   1) Targeted positive & negative MIR pins: GPR/FP duplicate compare elimination (cmp/cmn/tst/fcmp),
+;;;      shifted movz/movn x16 immediate reuse, x16/x17/xzr frame reload forwarding (with stk16 guard),
+;;;      unaligned 4+ ldur/stur x/d/q pairing on any base, gap-1 pure-ALU & disjoint-load stp pairing
+;;;      (enforcing [x29, -32..8] GC header and [x28, <232] TCB fences), 128-bit NEON q-pair ldp/stp,
+;;;      cset+cbz -> bcond, cset+csel -> csinc/csel, multi-csel cset+cmp+csel fusion, mov-rr copy chains,
+;;;      and movz 0 -> xzr folding.
+;;;   2) End-to-end exact pinned checksum parity across x86-64 -O2 == AArch64 -O1 == AArch64 -O2 --verify-ir
+;;;      == AArch64 -Os == AArch64 GC64K under qemu-aarch64 (QEMU_AARCH64 override + fail-closed without QEMU).
+;;;   3) Pinned AArch64 disassembly proof (supporting both GNU objdump and llvm-objdump) confirming
+;;;      unaligned 4x ldur-d -> add+2x ldp-d, fcmp deduplication across fcsel/bcond, and cset/cmp folding.
+;;;   4) Negative control verifying out-of-bounds loop trap exits non-zero cleanly under qemu-aarch64.
+;;; Usage: [ALIEN=...] [COMPILER=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_r5_leaf_opt_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (disasm-fn-slice env-or find-a64-objdump find-qemu join-path no-skip-strict-mode-p))
+
+;; Fail immediately with diagnostic message when `ok` is false.
+(def- must ((ok bool) (msg str)) -> nil !try
+  (if ok nil (error (cat "FAIL: " msg))))
+
+;; True when `hay` contains `needle` (case-insensitive via lowercase normalization).
+(def- ci-has-p ((hay str) (needle str)) -> bool
+  (s/contains (string-downcase hay) (string-downcase needle)))
+
+;; Count non-overlapping occurrences of `needle` inside `hay` starting at `pos`.
+(def- ci-count-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (ci-count-loop hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Case-insensitive substring occurrence count (normalizes both GNU objdump and llvm-objdump output).
+(def- ci-count ((hay str) (needle str)) -> i64
+  (ci-count-loop (string-downcase hay) (string-downcase needle) 0 0))
+
+;; Run one compiler MIR helper `--call <fn> --args <sexp>` and return trimmed stdout.
+(def- comp-call ((comp str) (fn-name str) (args-sexp str)) -> str (!exec !try)
+  (let ((r (sh/exec-cmd (list comp "--call" fn-name "--args" args-sexp) "")))
+    (must (fx= (at r 0) 0) (cat "compiler --call " fn-name " failed: " (at r 2)))
+    (s/trim (at r 1))))
+
+;; Part 1A: Positive and negative MIR pins for dup-cmp, reuse-imm16, and fp reload forwarding.
+(def- check-mir-pins-a ((comp str)) -> nil (!io !exec !try)
+  (let* (;; GPR duplicate cmp across bcond dropped; clobbered operand kept
+         (c1 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (cmp-r 0 16) (bcond \"le\" \".L1\") (cmp-r 0 16) (bcond \"gt\" \".L2\") (lbl \".L1\") (lbl \".L2\") (ret)))"))
+         (c2 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (cmp-r 0 16) (add-i 0 0 1) (cmp-r 0 16) (ret)))"))
+         ;; FP duplicate fcmp-d across fcsel-d & bcond dropped; clobbered FP reg kept; referenced label kept
+         (c3 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (fcmp-d 5 2) (fcsel-d 3 0 16 \"mi\") (fcmp-d 5 2) (fcsel-d 0 16 0 \"mi\") (fcmp-d 3 5) (bcond \"mi\" \".L1\") (fcmp-d 3 5) (bcond \"ne\" \".L2\") (lbl \".L1\") (lbl \".L2\") (ret)))"))
+         (c4 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (fcmp-d 5 2) (fadd-d 5 5 1) (fcmp-d 5 2) (ret)))"))
+         (c5 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (fcmp-d 5 2) (bcond \"mi\" \".L1\") (lbl \".L1\") (fcmp-d 5 2) (ret)))"))
+         ;; C1 negatives: ccmp-i and msr-sysreg/msr-daifset overwrite NZCV (GPR and FP)
+         (c6 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (cmp-i 0 5) (ccmp-i 1 3 0 \"le\") (bcond \"gt\" \".L1\") (cmp-i 0 5) (bcond \"eq\" \".L2\") (lbl \".L1\") (lbl \".L2\") (ret)))"))
+         (c7 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (fcmp-d 5 2) (ccmp-i 1 3 0 \"mi\") (fcmp-d 5 2) (ret)))"))
+         (c8 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (cmp-i 0 5) (msr-sysreg 1 16904) (cmp-i 0 5) (msr-daifset 2) (cmp-i 0 5) (ret)))"))
+         (c9 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (fcmp-d 5 2) (msr-sysreg 1 16904) (fcmp-d 5 2) (msr-daifclr 2) (fcmp-d 5 2) (ret)))"))
+         ;; Shifted movz x16 reuse positive & movk negative
+         (i1 (comp-call comp "xa-be-a64-reuse-imm16"
+               "(((lbl \"f\") (movz 16 1024 1) (cmp-r 4 16) (bcond \"hi\" \".L1\") (add-r 2 2 4) (movz 16 1024 1) (lbl \".L1\") (ret)))"))
+         (i2 (comp-call comp "xa-be-a64-reuse-imm16"
+               "(((lbl \"f\") (movz 16 1024 1) (movk 16 1 2) (movz 16 1024 1) (ret)))"))
+         ;; x16/xzr frame reload forwarding positive, stk16 negative, and H4 unaligned overlap negatives
+         (f1 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (ldur-x 16 29 -48) (cbz 16 \".L1\") (ldur-x 16 29 -48) (ldur-x 0 29 -48) (stur-x 31 29 -64) (ldur-x 1 29 -64) (lbl \".L1\") (ret)) -128)"))
+         (f2 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (ldr-x 16 29 16) (stur-x 16 29 -48) (ldur-x 0 29 -48) (ret)) -128)"))
+         (f3 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (ldur-x 1 29 -47) (stur-x 2 29 -48) (ldur-x 3 29 -47) (ret)) -128)"))
+         (f4 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (stur-x 1 29 -48) (stur-x 2 29 -47) (ldur-x 3 29 -48) (ret)) -128)"))
+         ;; GPT H1 negatives: escaping x29 (x3 = fp - 48) invalidates cached xzr & x16 across non-x29 store; priv-fp positive keeps fwd
+         (f5 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (sub-i 3 29 48) (movz 2 42 0) (stur-x 31 29 -48) (stur-x 2 3 0) (ldur-x 0 29 -48) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) -80)"))
+         (f6 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (sub-i 3 29 48) (movz 16 5 0) (movz 2 42 0) (stur-x 16 29 -48) (stur-x 2 3 0) (ldur-x 0 29 -48) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) -80)"))
+         (f7 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (fmov-dx 0 29) (stur-x 31 29 -48) (stur-x 2 3 0) (ldur-x 0 29 -48) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) -80)"))
+         (f8 (comp-call comp "xa-be-a64-pp-fwd-fp-reloads"
+               "(((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 31 29 -48) (stur-x 2 0 16) (ldur-x 0 29 -48) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) -80)")))
+    (must (fx= (ci-count c1 "(cmp-r 0 16)") 1) (cat "dedup-cmp GPR positive failed: " c1))
+    (must (fx= (ci-count c2 "(cmp-r 0 16)") 2) (cat "dedup-cmp GPR clobber negative failed: " c2))
+    (must (and (fx= (ci-count c3 "(fcmp-d 5 2)") 1) (fx= (ci-count c3 "(fcmp-d 3 5)") 1))
+      (cat "dedup-cmp FP positive failed: " c3))
+    (must (fx= (ci-count c4 "(fcmp-d 5 2)") 2) (cat "dedup-cmp FP clobber negative failed: " c4))
+    (must (fx= (ci-count c5 "(fcmp-d 5 2)") 2) (cat "dedup-cmp FP ref-lbl negative failed: " c5))
+    (must (fx= (ci-count c6 "(cmp-i 0 5)") 2) (cat "dedup-cmp GPR across ccmp-i negative failed: " c6))
+    (must (fx= (ci-count c7 "(fcmp-d 5 2)") 2) (cat "dedup-cmp FP across ccmp-i negative failed: " c7))
+    (must (fx= (ci-count c8 "(cmp-i 0 5)") 3) (cat "dedup-cmp GPR across msr negative failed: " c8))
+    (must (fx= (ci-count c9 "(fcmp-d 5 2)") 3) (cat "dedup-cmp FP across msr negative failed: " c9))
+    (must (fx= (ci-count i1 "(movz 16 1024 1)") 1) (cat "reuse-imm16 shifted positive failed: " i1))
+    (must (fx= (ci-count i2 "(movz 16 1024 1)") 2) (cat "reuse-imm16 movk negative failed: " i2))
+    (must (and (fx= (ci-count f1 "(ldur-x 16 29 -48)") 1) (s/contains f1 "(mov-rr 0 16)") (s/contains f1 "(movz 1 0 0)"))
+      (cat "fwd-fp-reloads x16/xzr positive failed: " f1))
+    (must (s/contains f2 "(ldur-x 0 29 -48)") (cat "fwd-fp-reloads stk16 guard negative failed: " f2))
+    (must (s/contains f3 "(ldur-x 3 29 -47)") (cat "fwd-fp-reloads unaligned -47/-48 overlap negative failed: " f3))
+    (must (s/contains f4 "(ldur-x 3 29 -48)") (cat "fwd-fp-reloads unaligned store -47 invalidation negative failed: " f4))
+    (must (and (s/contains f5 "(ldur-x 0 29 -48)") (not (s/contains f5 "(movz 0 0 0)")))
+      (cat "fwd-fp-reloads escaping x29 xzr alias negative failed: " f5))
+    (must (and (s/contains f6 "(ldur-x 0 29 -48)") (not (s/contains f6 "(mov-rr 0 16)")))
+      (cat "fwd-fp-reloads escaping x29 x16 alias negative failed: " f6))
+    (must (s/contains f7 "(ldur-x 0 29 -48)") (cat "fwd-fp-reloads fmov-dx x29 escape negative failed: " f7))
+    (must (s/contains f8 "(movz 0 0 0)") (cat "fwd-fp-reloads priv-fp disjoint heap store positive failed: " f8))
+    (print "[PASS] Part 1A: MIR pins (dup-cmp GPR/FP + ccmp/msr, reuse-imm16, fwd-fp + alias/overlap negatives)")))
+
+;; Part 1B: Positive and negative MIR pins for unaligned 4+ pairing, gap-1 pairing, q-pair, cset, mov-chain, mov0.
+(def- check-mir-pins-b ((comp str)) -> nil (!io !exec !try)
+  (let* (;; Unaligned 4x ldur-d and stur-x on non-x16 base -> add-i 16 + 2x ldp/stp; ldur-x excluded
+         (u1 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (ldur-d 10 0 11) (ldur-d 11 0 19) (ldur-d 1 0 27) (ldur-d 12 0 35) (ret)) nil -128)"))
+         (u2 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stur-x 2 19 11) (stur-x 3 19 19) (stur-x 4 19 27) (stur-x 5 19 35) (ret)) nil -128)"))
+         ;; Negatives: ldur-x excluded (r0==base / [A-CSP]), live x16 on stur-x, fp-only skips pair-ir
+         (u3 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (ldur-x 0 0 11) (ldur-x 1 0 19) (ldur-x 2 0 27) (ldur-x 3 0 35) (ret)) nil -128)"))
+         (u4 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stur-x 2 19 11) (stur-x 3 19 19) (stur-x 4 19 27) (stur-x 5 19 35) (add-r 0 2 16) (ret)) nil -128)"))
+         (u5 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (ldur-x 1 0 0) (ldur-x 2 0 8) (ret)) t -128)"))
+         ;; Gap-1 pure ALU x16->x17 store pair, same-base non-overlapping frame load, cross-base/overlap/GC-header negatives
+         (g1 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stur-x 16 29 -48) (sub-r 16 27 25) (stur-x 16 29 -56) (movz 16 0 0) (movz 17 0 0) (ret)) nil -128)"))
+         (g2 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stur-x 1 29 -56) (ldur-x 2 29 -72) (stur-x 2 29 -48) (ret)) nil -128)"))
+         (g3 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stur-x 16 29 -16) (sub-r 16 27 25) (stur-x 16 29 -24) (movz 16 0 0) (movz 17 0 0) (ret)) nil -128)"))
+         (g4 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stur-x 1 3 0) (ldur-x 2 29 -56) (stur-x 2 3 8) (ret)) nil -128)"))
+         (g5 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stur-x 1 29 -56) (ldur-x 2 29 -52) (stur-x 2 29 -48) (ret)) nil -128)"))
+         ;; Negatives & positive for own-frame non-escape proof: escaping x29/sp refuses cross-base pairing; non-escaping pairs
+         (g6 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (sub-i 3 29 56) (stur-x 1 3 0) (ldur-x 2 29 -56) (stur-x 2 3 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil -80)"))
+         (g7 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (stur-x 1 0 48) (ldur-x 2 29 -48) (stur-x 2 0 56) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil -80)"))
+         ;; 128-bit NEON q-pair gap-1 & rel32-lbl reference tracking (both label operands prevent dedup across lbl)
+         (q1 (comp-call comp "xa-be-a64-pp-re-pair"
+               "(((lbl \"f\") (str-q 0 1 0) (add-i 2 2 1) (str-q 1 1 16) (ret)) nil -128)"))
+         (r1 (comp-call comp "xa-be-a64-pp-dedup-cmp"
+               "(((lbl \"f\") (cmp-i 0 5) (lbl \".Lfoo\") (cmp-i 0 5) (lbl \".Lbar\") (cmp-i 0 5) (rel32-lbl \".Lfoo\" \".Lbar\") (ret)))"))
+         ;; Post-RA cset+cbz -> bcond, mov-rr reverse/chain, movz 0 -> xzr stp/subs, and live negative
+         (p1 (comp-call comp "xa-be-a64-peep-post"
+               "(((lbl \"f\") (cmp-r 0 1) (cset 9 \"hi\") (cbz 9 \".L1\") (mov-rr 5 16) (mov-rr 16 5) (mov-rr 10 2) (mov-rr 0 10) (movz 16 0 0) (stp-off 16 16 29 -14) (movz 16 0 0) (subs-r 1 16 0) (movz 16 1 0) (lbl \".L1\") (ret)))"))
+         (p2 (comp-call comp "xa-be-a64-peep-post"
+               "(((lbl \"f\") (cmp-r 0 1) (cset 9 \"hi\") (cbz 9 \".L1\") (lbl \".L1\") (mov-rr 0 9) (ret)))"))
+         ;; Multi-csel & cset+csel -> csinc via xa-be-a64-pp-try-cset-gap
+         (s1 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 23 \"cs\") ((cmp-i 23 0) (csel 24 0 2 \"ne\") (csel 25 2 0 \"ne\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (s2 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 0 \"eq\") ((csel 0 0 1 \"eq\") (ret)) () () ((\".L0\" . t)) nil t nil)")))
+    (must (and (s/contains u1 "(add-i 16 0 11)") (s/contains u1 "(ldp-d-off 10 11 16 0)") (s/contains u1 "(ldp-d-off 1 12 16 2)"))
+      (cat "unaligned 4x ldur-d pair failed: " u1))
+    (must (and (s/contains u2 "(add-i 16 19 11)") (s/contains u2 "(stp-off 2 3 16 0)") (s/contains u2 "(stp-off 4 5 16 2)"))
+      (cat "unaligned 4x stur-x pair failed: " u2))
+    (must (not (s/contains u3 "(ldp-off")) (cat "unaligned 4x ldur-x exclusion negative failed: " u3))
+    (must (not (s/contains u4 "(stp-off")) (cat "unaligned 4x stur-x live-x16 negative failed: " u4))
+    (must (not (s/contains u5 "(ldp-off")) (cat "fp-only skips peep-opt-pair-ir negative failed: " u5))
+    (must (and (s/contains g1 "(sub-r 17 27 25)") (s/contains g1 "(stp-off 17 16 29 -7)"))
+      (cat "gap-1 pure ALU x16->x17 store pair failed: " g1))
+    (must (and (s/contains g2 "(ldur-x 2 29 -72)") (s/contains g2 "(stp-off 1 2 29 -7)"))
+      (cat "gap-1 same-base disjoint frame load store pair failed: " g2))
+    (must (not (s/contains g3 "(stp-off")) (cat "gap-1 GC-header [-24..-16] negative failed: " g3))
+    (must (not (s/contains g4 "(stp-off")) (cat "gap-1 cross-base x3/x29 no-prologue aliasing negative failed: " g4))
+    (must (not (s/contains g5 "(stp-off")) (cat "gap-1 same-base overlapping byte range negative failed: " g5))
+    (must (not (s/contains g6 "(stp-off")) (cat "gap-1 escaping sub-i x3,x29,#56 aliasing negative failed: " g6))
+    (must (s/contains g7 "(stp-off 1 2 0 6)") (cat "gap-1 proven non-escaping private frame positive failed: " g7))
+    (must (s/contains q1 "(stp-q-off 0 1 1 0)") (cat "NEON gap-1 q-pair failed: " q1))
+    (must (fx= (ci-count r1 "(cmp-i 0 5)") 3) (cat "pp-ref-lbls rel32-lbl dedup negative failed: " r1))
+    (must (and (s/contains p1 "(bcond \"ls\" \".L1\")") (not (s/contains p1 "(cset"))
+               (not (s/contains p1 "(mov-rr 16 5)")) (s/contains p1 "(mov-rr 0 2)")
+               (s/contains p1 "(stp-off 31 31 29 -14)") (s/contains p1 "(subs-r 1 31 0)"))
+      (cat "peep-post cset/mov/mov0 positive failed: " p1))
+    (must (s/contains p2 "(cset 9 \"hi\")") (cat "peep-post live cset negative failed: " p2))
+    (must (and (s/contains s1 "(csel 24 0 2 \"cs\")") (s/contains s1 "(csel 25 2 0 \"cs\")") (not (s/contains s1 "(cset")))
+      (cat "pp-try-cset-gap multi-csel failed: " s1))
+    (must (s/contains s2 "(csinc 0 1 31 \"ne\")") (cat "pp-try-cset-gap cset+csel -> csinc failed: " s2))
+    (print "[PASS] Part 1B: MIR pins (unaligned 4x, gap-1 aliasing, fp-only, rel32-lbl, q-pair, cset/mov/mov0)")))
+
+;; End-to-end Alien test corpus exercising all optimizations with deterministic pinned checksum.
+(def- e2e-fixture-src () -> str
+  (cat ";; Exercise unaligned 4-field f64-vec loads, fcmp dedup across fcsel & bcond (incl. NaN/-0.0/Inf).\n"
+       "(def fp4-kernel ((v f64-vec) (x f64) (y f64) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    acc\n"
+       "    (let* ((a (f64-vec-ref v 0))\n"
+       "           (b (f64-vec-ref v 1))\n"
+       "           (c (f64-vec-ref v 2))\n"
+       "           (d (f64-vec-ref v 3))\n"
+       "           (t1 (f64+ (f64- x a) (f64* b y)))\n"
+       "           (t2 (f64- (f64+ y c) (f64* d x)))\n"
+       "           (lo (if (f64< c d) t1 t2))\n"
+       "           (hi (if (f64< c d) t2 t1))\n"
+       "           (in-rng (if (and (or (f64< lo hi) (f64= lo hi)) (or (f64> hi (f64 -1000.0)) (f64= hi (f64 -1000.0)))) 17 29))\n"
+       "           (neg0-chk (if (or (f64< x y) (f64= x y)) 3 7))\n"
+       "           (k (fx+ in-rng (fx+ neg0-chk (fxand (int lo) 65535)))))\n"
+       "      (fp4-kernel v (f64+ x (f64 0.25)) (f64- y (f64 0.125)) (fx+ i 1) n (fx+ (fx* acc 31) k)))))\n\n"
+       ";; Exercise multi-csel, cset+cbz, movz 0 -> xzr, dup-cmp, and signed wraparound.\n"
+       "(def cset-cmp-kernel ((a i64) (b i64) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    acc\n"
+       "    (let* ((flag (fx< a b))\n"
+       "           (mx (if flag b a))\n"
+       "           (mn (if flag a b))\n"
+       "           (d0 (fx- mx mn))\n"
+       "           (neg-d (if (fx= (fxand i 3) 0) (fx- 0 d0) d0))\n"
+       "           (c1 (if (fx= a b) 1 (fxand i 7)))\n"
+       "           (c2 (if (and (fx>= a -500) (fx<= a 500)) 11 19))\n"
+       "           (step (fx+ neg-d (fx+ c1 c2))))\n"
+       "      (cset-cmp-kernel (fx- b (fx+ i 13)) (fx+ a (fxxor i 9)) (fx+ i 1) n\n"
+       "        (fxand (fx+ (fx* acc 131) step) 268435455)))))\n\n"
+       ";; Exercise high spill pressure, zero-store forwarding, and unaligned 4-element i64-vec access.\n"
+       "(def- spill-u4-loop ((iv i64-vec) (i i64) (n i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 (fx+ s6 (fx+ s7 (fx+ s8 s9)))))))))\n"
+       "    (let* ((v0 (i64-vec-ref iv 0))\n"
+       "           (v1 (i64-vec-ref iv 1))\n"
+       "           (v2 (i64-vec-ref iv 2))\n"
+       "           (v3 (i64-vec-ref iv 3))\n"
+       "           (m0 (fx+ v0 (fx- s9 s0)))\n"
+       "           (m1 (fx+ v1 (fx- s8 s1)))\n"
+       "           (m2 (fx+ v2 (fx- s7 s2)))\n"
+       "           (m3 (fx+ v3 (fx- s6 s3))))\n"
+       "      (spill-u4-loop iv (fx+ i 1) n (fxand (fx+ s1 m0) 1048575) (fxand (fx+ s2 m1) 1048575)\n"
+       "        (fxand (fx+ s3 m2) 1048575) (fxand (fx+ s4 m3) 1048575)\n"
+       "        (fxand (fx+ s5 i) 1048575) (fxand (fx+ s6 v0) 1048575)\n"
+       "        (fxand (fx+ s7 v1) 1048575) (fxand (fx+ s8 v2) 1048575)\n"
+       "        (fxand (fx+ s9 v3) 1048575) (fxand (fx+ s0 (fx+ m0 m1)) 1048575)))))\n"
+       "(def spill-u4-kernel ((iv i64-vec) (n i64)) -> i64 (spill-u4-loop iv 0 n 0 1 2 3 4 5 6 7 8 9))\n\n"
+       ";; Exercise call-free + cold-trap indexed loop base-offset hoisting.\n"
+       "(def- indexed-sum-step ((iv i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (indexed-sum-step iv (fx+ i 1) n (fx+ (fx* acc 3) (i64-vec-ref iv i)))))\n"
+       "(def indexed-sum-loop ((iv i64-vec) (n i64)) -> i64 (indexed-sum-step iv 0 n 0))\n\n"
+       ";; Exercise IEEE-754 edge cases (NaN, -0.0, +0.0, +Inf, -Inf) through fcmp dedup.\n"
+       "(def fp-edge-chk () -> i64\n"
+       "  (let* ((nan (bits->f64 9221120237041090560))\n"
+       "         (pz (bits->f64 0))\n"
+       "         (nz (bits->f64 9223372036854775808))\n"
+       "         (inf (f64/ (f64 1.0) (f64 0.0)))\n"
+       "         (ninf (f64/ (f64 -1.0) (f64 0.0)))\n"
+       "         (b0 (if (or (f64< nan (f64 1.0)) (f64= nan (f64 1.0))) 1 0))\n"
+       "         (b1 (if (or (f64> nan (f64 1.0)) (f64= nan (f64 1.0))) 2 0))\n"
+       "         (b2 (if (or (f64< pz nz) (f64= pz nz)) 4 0))\n"
+       "         (b3 (if (or (f64> nz pz) (f64= nz pz)) 8 0))\n"
+       "         (b4 (if (or (f64< ninf inf) (f64= ninf inf)) 16 0))\n"
+       "         (b5 (if (or (f64> ninf inf) (f64= ninf inf)) 32 0)))\n"
+       "    (fx+ b0 (fx+ b1 (fx+ b2 (fx+ b3 (fx+ b4 b5)))))))\n\n"
+       ";; Live E2E repro for ccmp-i NZCV clobber across short-circuit OR followed by eq check on first operand.\n"
+       "(def ga ((x i64)) -> i64 (fx+ x 100))\n"
+       "(def gb ((x i64)) -> i64 (fx+ x 200))\n"
+       "(def gc1 ((x i64)) -> i64 (fx+ x 300))\n"
+       "(def ccmp-repro ((a i64) (b i64)) -> i64\n"
+       "  (if (or (fx> a 5) (fx> b 3)) (ga 0) (if (fx= a 5) (gb 0) (gc1 0))))\n\n"
+       "(def main () -> list\n"
+       "  (let* ((fv (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 (f64 0.0)) 0 (f64 1.5)) 1 (f64 -2.25)) 2 (f64 3.75)) 3 (f64 4.125)))\n"
+       "         (iv (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 13) 1 29) 2 47) 3 83))\n"
+       "         (r1 (fp4-kernel fv (f64 -3.5) (f64 2.75) 0 40 0))\n"
+       "         (r2 (cset-cmp-kernel 17 -23 0 80 0))\n"
+       "         (r3 (spill-u4-kernel iv 64))\n"
+       "         (r4 (indexed-sum-loop iv 4))\n"
+       "         (r5 (fp-edge-chk))\n"
+       "         (r6 (list (ccmp-repro 5 1) (ccmp-repro 4 3) (ccmp-repro 4 1) (ccmp-repro 6 1) (ccmp-repro 4 4))))\n"
+       "    (list r1 r2 r3 r4 r5 r6)))\n"))
+
+;; Negative control fixture: triggers an out-of-bounds trap inside an indexed loop.
+(def- neg-trap-src () -> str
+  (cat "(def- neg-loop ((iv i64-vec) (i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i 8) acc (neg-loop iv (fx+ i 1) (fx+ acc (i64-vec-ref iv i)))))\n"
+       "(def main () -> i64 (neg-loop (i64-vec-make 4 7) 0 0))\n"))
+
+;; Compile `argv` and fail with stderr detail on non-zero exit.
+(def- must-build ((label str) (argv (list str))) -> nil (!exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (must (fx= (at r 0) 0) (cat label " failed (" (str (at r 0)) "): " (at r 1) " " (at r 2)))))
+
+;; Run compiled binary (optionally under `qemu`) and verify exit code 0 + exact stdout match.
+(def- run-parity ((label str) (cmd (list str)) (want str)) -> nil (!io !exec !try)
+  (let ((r (sh/exec-cmd cmd "")))
+    (must (fx= (at r 0) 0) (cat label " exited non-zero (" (str (at r 0)) "): " (at r 2)))
+    (let ((got (s/trim (at r 1))))
+      (must (equal got want) (cat label " mismatch: got=" got " want=" want))
+      (print (cat "[PASS] " label ": " got)))))
+
+;; Write `k` little-endian bytes of packed chunk `w` into `out` starting at offset `pos`.
+(def- unpack-chunk-bytes ((out !u8-vec) (pos i64) (w i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0) out (unpack-chunk-bytes (u8-vec-set out pos (fxand w 255)) (fx+ pos 1) (fxshr w 8) (fx- k 1))))
+
+;; Decode packed ELF chunks `(tot . chunks)` from `xa-be-a64-emit-elf` into a raw `u8-vec`.
+(def- unpack-elf-loop ((xs list) (out !u8-vec) (pos i64)) -> u8-vec
+  (if (null xs)
+    out
+    (let ((w (int (car xs))))
+      (if (fx< w 0)
+        (unpack-elf-loop (cdr xs) out (fx- pos w))
+        (let ((k (fxshr w 56)))
+          (unpack-elf-loop (cdr xs) (unpack-chunk-bytes out pos w k) (fx+ pos k)))))))
+
+;; Optimize MIR via `xa-be-a64-pp-fwd-fp-reloads`, emit a standalone AArch64 ELF64, execute on `qemu`, and assert exit code `want`.
+(def- run-mir-elf-rc ((label str) (comp str) (qemu str) (out-bin str) (mir-sexp str) (want i64)) -> nil (!io !fs !exec !try)
+  (let* ((opt (comp-call comp "xa-be-a64-pp-fwd-fp-reloads" (cat "(" mir-sexp " -80)")))
+         (pk-txt (comp-call comp "xa-be-a64-emit-elf" (cat "(" opt " () 0)")))
+         (pk (car (parse-lisp pk-txt)))
+         (tot (int (car pk)))
+         (buf (unpack-elf-loop (cdr pk) (u8-vec-make tot 0) 0)))
+    (write-file out-bin (bytes-from-tvec buf 0 tot))
+    (must (fx= (at (sh/exec-cmd (list "chmod" "0755" out-bin) "") 0) 0) (cat label " chmod failed"))
+    (let ((rr (sh/exec-cmd (list qemu out-bin) "")))
+      (must (fx= (at rr 0) want) (cat label " expected rc=" (str want) ", got rc=" (str (at rr 0))))
+      (print (cat "[PASS] " label " (qemu-aarch64 rc=" (str (at rr 0)) ")")))))
+
+;; Return disassembly slice for unboxed worker `<name.lambda0>` when present, else `<name>`.
+(def- disasm-fn-or-worker ((dtxt str) (name str)) -> str
+  (let ((w (disasm-fn-slice dtxt (cat name ".lambda0"))))
+    (if (fx> (len w) 0) w (disasm-fn-slice dtxt name))))
+
+;; Entry point running MIR pins, 5-mode E2E parity, pinned AArch64 disasm checks, and non-zero trap negative control.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (qemu (find-qemu))
+         (objd (find-a64-objdump))
+         (pinned "(-1115119285263710640 143180264 4827603 836 28 (200 300 300 100 100))"))
+    (check-mir-pins-a comp)
+    (check-mir-pins-b comp)
+    (if (null qemu)
+      (if (no-skip-strict-mode-p)
+        (error "FAIL: qemu-aarch64 not found (set QEMU_AARCH64 or PATH; ALIEN_NO_SKIP=1 forbids skipping)")
+        (progn
+          (print "[SKIP] a64_r5_leaf_opt_test E2E QEMU checks: qemu-aarch64 not found")
+          0))
+      (sh/with-temp-dir "a64-r5-leaf-opt"
+        (lambda (dir)
+          (let* ((src (join-path dir "r5_leaf_opt_e2e.aln"))
+                 (nsrc (join-path dir "r5_leaf_opt_neg.aln"))
+                 (bx64 (join-path dir "e2e_x64_o2"))
+                 (ba1 (join-path dir "e2e_a64_o1"))
+                 (ba2 (join-path dir "e2e_a64_o2"))
+                 (bas (join-path dir "e2e_a64_os"))
+                 (bneg (join-path dir "neg_a64_o2")))
+            (write-file src (e2e-fixture-src))
+            (write-file nsrc (neg-trap-src))
+            (must-build "build x86-64 -O2" (list alien "-O2" "--file" src "--bin" bx64))
+            (must-build "build aarch64 -O1" (list alien "--target" "aarch64-linux" "-O1" "--file" src "--bin" ba1))
+            (must-build "build aarch64 -O2 --verify-ir" (list alien "--target" "aarch64-linux" "-O2" "-g" "--verify-ir" "--file" src "--bin" ba2))
+            (must-build "build aarch64 -Os" (list alien "--target" "aarch64-linux" "-Os" "--file" src "--bin" bas))
+            (must-build "build negative trap aarch64 -O2" (list alien "--target" "aarch64-linux" "-O2" "--file" nsrc "--bin" bneg))
+            (run-parity "x86-64 -O2 pinned checksum" (list bx64 "--call" "main") pinned)
+            (run-parity "AArch64 -O1 == x86-64 -O2" (list qemu ba1 "--call" "main") pinned)
+            (run-parity "AArch64 -O2 --verify-ir == x86-64 -O2" (list qemu ba2 "--call" "main") pinned)
+            (run-parity "AArch64 -Os == x86-64 -O2" (list qemu bas "--call" "main") pinned)
+            (run-parity "AArch64 GC64K == x86-64 -O2" (list qemu ba2 "--gc-size" "65536" "--call" "main") pinned)
+            ;; Part 3: Pinned AArch64 disassembly proof (supports both GNU objdump and llvm-objdump)
+            (if (equal objd "")
+              (if (no-skip-strict-mode-p)
+                (error "FAIL: AArch64 objdump/llvm-objdump not found (ALIEN_NO_SKIP=1)")
+                (print "[SKIP] AArch64 disassembly checks: objdump/llvm-objdump not found"))
+              (let* ((dr (sh/exec-cmd (list objd "-d" ba2) ""))
+                     (dtxt (at dr 1))
+                     (d-fp4 (disasm-fn-or-worker dtxt "fp4-kernel"))
+                     (d-cset (disasm-fn-or-worker dtxt "cset-cmp-kernel"))
+                     (d-u4 (disasm-fn-or-worker dtxt "spill-u4-loop")))
+                (must (fx= (at dr 0) 0) (cat "objdump -d failed: " (at dr 2)))
+                (must (and (fx> (len d-fp4) 0) (ci-has-p d-fp4 "ldp") (ci-has-p d-fp4 "[x16]")
+                           (or (ci-has-p d-fp4 "[x16, #16]") (ci-has-p d-fp4 "[x16, #0x10]"))
+                           (ci-has-p d-fp4 "fcsel"))
+                  (cat "fp4-kernel missing unaligned 4x ldur-d -> ldp [x16]/fcsel:\n" d-fp4))
+                (must (and (fx>= (ci-count d-fp4 "fcsel") 2) (fx<= (ci-count d-fp4 "fcmp") 14))
+                  (cat "fp4-kernel fcmp dedup count regression:\n" d-fp4))
+                (must (and (fx> (len d-cset) 0) (fx>= (ci-count d-cset "csel") 4) (ci-has-p d-cset "madd"))
+                  (cat "cset-cmp-kernel missing csel/madd:\n" d-cset))
+                (must (and (fx> (len d-u4) 0) (ci-has-p d-u4 "ldp"))
+                  (cat "spill-u4-loop missing paired ldp:\n" d-u4))
+                (print "[PASS] Part 3: Pinned AArch64 disasm (unaligned 4x ldp [x16], fcsel + fcmp dedup, csel/madd)")))
+            ;; Part 4: Negative control exiting non-zero on OOB trap + live QEMU escaping-x29 FP reload alias checks
+            (let ((nr (sh/exec-cmd (list qemu bneg "--call" "main") "")))
+              (must (and (not (fx= (at nr 0) 0)) (fx< (at nr 0) 128))
+                (cat "negative OOB trap expected non-zero non-signal exit, got rc=" (str (at nr 0))))
+              (print (cat "[PASS] Part 4A: Negative control OOB trap exited cleanly non-zero (rc=" (str (at nr 0)) ")")))
+            (run-mir-elf-rc "Part 4B: escaping x29 xzr alias returns 42 (not 0)" comp qemu (join-path dir "fp_alias_xzr")
+              "((lbl \"_start\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (sub-i 3 29 48) (movz 2 42 0) (stur-x 31 29 -48) (stur-x 2 3 0) (ldur-x 0 29 -48) (mov-rr 31 29) (ldp-post 29 30 31 2) (movz 8 93 0) (svc 0))"
+              42)
+            (run-mir-elf-rc "Part 4C: escaping x29 x16 alias returns 42 (not 5)" comp qemu (join-path dir "fp_alias_x16")
+              "((lbl \"_start\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (sub-i 3 29 48) (movz 16 5 0) (movz 2 42 0) (stur-x 16 29 -48) (stur-x 2 3 0) (ldur-x 0 29 -48) (mov-rr 31 29) (ldp-post 29 30 31 2) (movz 8 93 0) (svc 0))"
+              42)
+            (print "PASS: a64_r5_leaf_opt_test")
+            0))))))
