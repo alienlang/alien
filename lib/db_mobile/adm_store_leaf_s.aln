@@ -164,6 +164,19 @@
       (return (if (and (!= p1 0) (or (= p0 0) (!= m1n 0))) 1 0))))
   (return -1))
 
+;; Winning manifest slot of a 944-byte AdmEdClass with at least one valid slot: 1 only when it is alone or newer.
+(def- adm_s_open_slot ((ed (slice u8))) -> i64
+  (if (= (at ed 888) 0) (return 0))
+  (if (= (at ed 857) 0) (return 1))
+  (return (if (u> (load-u64 ed 896) (load-u64 ed 864)) 1 0)))
+
+;; S7 access bits: 1 degraded (a durable mode without its class, or any quarantine), 2 writable, 4 refused because
+;; the caller (need) or an unstable edition cannot use a read-only handle.
+(def- adm_s_open_admit ((ro i64) (need i64) (unst i64) (mode i64) (cls i64) (probed i64) (quar i64)) -> i64
+  (let ((deg i64 (if (or (and (!= mode 0) (< probed cls)) (!= quar 0)) 1 0)))
+    (if (and (= ro 0) (= deg 0)) (return 2))
+    (return (if (or (!= need 0) (!= unst 0)) (bit-or deg 4) deg))))
+
 ;; Evaluate 944-byte AdmEdClass for S7/S8 open (mode 0: precheck+slot select, mode 1: finalize dur_degraded/writable).
 (def adm_s_open_ed_eval ((ed (slice u8)) (mode i64) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
   (if (ptr-null? out) (return -6))
@@ -179,9 +192,8 @@
           (if (and (!= (at ed 568) 0)
                    (or (!= cmc (load-u16 ed 576)) (!= chb (load-u64 ed 584)))) (return -6))
           (if (and (= s0v 0) (= s1v 0)) (return -6))
-          (let* ((g0 i64 (load-u64 ed 864)) (g1 i64 (load-u64 ed 896))
-                 (u1 i64 (if (and (!= s0v 0) (!= s1v 0)) (if (u> g1 g0) 1 0) (if (!= s1v 0) 1 0))))
-            (if (= u1 1)
+          (let ((g0 i64 (load-u64 ed 864)) (g1 i64 (load-u64 ed 896)))
+            (if (= (call-leaf adm_s_open_slot ed) 1)
               (let ((slhb i64 (load-u64 ed 912)))
                 (if (or (!= (load-u16 ed 904) cmc) (< slhb 1) (!= slhb chb)) (return -6))
                 (ptr-put-i64! out 0 g1))
@@ -194,12 +206,10 @@
   (if (= mode 1)
     (progn
       (if (ptr-null? vals) (return -6))
-      (let* ((cok i64 (if (or (= (ptr-load-i64 vals 3) 0) (>= (ptr-load-i64 vals 5) (ptr-load-i64 vals 4))) 1 0))
-             (deg i64 (if (or (= cok 0) (!= (ptr-load-i64 vals 6) 0)) 1 0))
-             (wr i64 (if (and (= (ptr-load-i64 vals 0) 0) (= deg 0)) 1 0)))
-        (ptr-put-i64! out 0 deg) (ptr-put-i64! out 1 wr)
-        (if (and (= wr 0) (or (!= (ptr-load-i64 vals 1) 0) (!= (ptr-load-i64 vals 2) 0))) (return -8))
-        (return 0))))
+      (let ((a i64 (call-leaf adm_s_open_admit (ptr-load-i64 vals 0) (ptr-load-i64 vals 1) (ptr-load-i64 vals 2)
+                              (ptr-load-i64 vals 3) (ptr-load-i64 vals 4) (ptr-load-i64 vals 5) (ptr-load-i64 vals 6))))
+        (ptr-put-i64! out 0 (bit-and a 1)) (ptr-put-i64! out 1 (bit-and (shr a 1) 1))
+        (return (if (> a 3) -8 0)))))
   (return -6))
 
 ;; Compute S9 destroy requirement for one 944-byte AdmEdClass at classes[base..); returns (need<<16)|(cls<<8)|mode.
@@ -1062,6 +1072,20 @@
         (return 0))))
   (return -1))
 
+;; Section 5.2 mutation bits: poisoned, read-only and prepared handles stop first. 1 durable mode, 2 creation barrier
+;; (no valid .stable, opened unstable, or generation below 2), 4 write .stable, 8 stale .write-failed, 16 sweep, 32 set.
+(def- adm_s_prepare_bits ((pois i64) (wr i64) (mp i64) (dm i64) (sv i64) (wu i64) (sg i64) (dwf i64) (gbg i64)) -> i64
+  (if (!= pois 0) (return -13))
+  (if (= wr 0) (return -9))
+  (if (!= mp 0) (return 0))
+  (let ((m i64 32))
+    (if (!= dm 0) (set! m (bit-or m 1)))
+    (if (or (= sv 0) (!= wu 0) (u< sg 2)) (set! m (bit-or m 2)))
+    (if (= sv 0) (set! m (bit-or m 4)))
+    (if (!= dwf 0) (set! m (bit-or m 8)))
+    (if (!= gbg 0) (set! m (bit-or m 16)))
+    (return m)))
+
 ;; Store policy & stat guards: mode 0=ev_of_use, 1=prepare_mut, 2=create_args, 3=mmap_stat, 4=vec_stage_stat, 5=fast_fd_pin, 6=errno_sub.
 (def adm_s_store_policy ((mode i64) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
   (if (ptr-null? vals) (return -1))
@@ -1077,19 +1101,9 @@
               (if (!= nev 0) (set! m (bit-or m 1)))))))
       (return m)))
   (if (= mode 1)
-    (let ((pois i64 (ptr-load-i64 vals 0)) (wr i64 (ptr-load-i64 vals 1)) (mp i64 (ptr-load-i64 vals 2))
-          (dm i64 (ptr-load-i64 vals 3)) (sv i64 (ptr-load-i64 vals 4)) (wu i64 (ptr-load-i64 vals 5))
-          (sg i64 (ptr-load-i64 vals 6)) (dwf i64 (ptr-load-i64 vals 7)) (gbg i64 (ptr-load-i64 vals 8)))
-      (if (!= pois 0) (return -13))
-      (if (= wr 0) (return -9))
-      (if (!= mp 0) (return 0))
-      (let ((m i64 32))
-        (if (!= dm 0) (set! m (bit-or m 1)))
-        (if (or (= sv 0) (!= wu 0) (u< sg 2)) (set! m (bit-or m 2)))
-        (if (= sv 0) (set! m (bit-or m 4)))
-        (if (!= dwf 0) (set! m (bit-or m 8)))
-        (if (!= gbg 0) (set! m (bit-or m 16)))
-        (return m))))
+    (return (call-leaf adm_s_prepare_bits (ptr-load-i64 vals 0) (ptr-load-i64 vals 1) (ptr-load-i64 vals 2)
+                       (ptr-load-i64 vals 3) (ptr-load-i64 vals 4) (ptr-load-i64 vals 5) (ptr-load-i64 vals 6)
+                       (ptr-load-i64 vals 7) (ptr-load-i64 vals 8))))
   (if (= mode 2)
     (let ((hf i64 (ptr-load-i64 vals 0)) (m0l i64 (ptr-load-i64 vals 1)) (dv i64 (ptr-load-i64 vals 2))
           (hb i64 (ptr-load-i64 vals 3)) (dm i64 (ptr-load-i64 vals 4)))
@@ -1199,3 +1213,110 @@
       (if (= sub 0) (return (if (and (= a b) (= (ptr-load-i64 vals 3) 2)) 0 -1)))
       (if (= sub 1) (return (if (and (>= a 1) (<= a b)) 0 -1)))))
   (return -1))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: Edition Protocols (S4 Create, Section 5.2 Prepare, S7/S9 Destroy) & S7 Handle Admission
+;; ---------------------------------------------------------------------------
+
+;; Durable edition protocols, one row per request: op, name argument, required flags, failure rule, quarantine op.
+;; Row order is the crash-ordering contract: every barrier precedes the record or unlink that depends on it.
+;; Ops: 1 step hook, 2 ancestry flush, 3 file flush, 4 / 5 / 6 edition / name / root dir flush, 7 unlink, 8 delete all
+;;   but the argument, 9 close and remove the edition dir, 10 new data file, 11 new marker, 12 class probe,
+;;   16 inherited intent check. Quarantine ops: 13 intent in memory, 14 data, 15 intent. Op 0 ends a protocol.
+;; Arguments index k_flow_names in adm_store_posix.c.
+;; Flags: 1 durable mode, 2 creation barrier due, 4 .stable missing, 8 preflight due, 64 .stable valid, 128 the last
+;;   unlink found an entry.
+;; Failure rules: 0 a negative status passes through, 1 nonzero is PERSIST_FAILED, 2 a negative status passes through
+;;   and a positive result (written but not flushed) is PERSIST_FAILED, 3 nonzero is DURABILITY_UNAVAILABLE. Only a
+;;   PERSIST_FAILED outcome runs the quarantine op first.
+(const-table ed_flow_rows (array u8 270)
+  (16 0 0 1 0                                     ; row 0, kind 0: check one inherited intent
+   0 0 0 0 0
+   7 6 0 0 0    4 14 129 1 0                      ; row 2, kind 1: replace .destroying with a fresh intent
+   11 6 0 2 15  4 15 1 1 15
+   0 0 0 0 0
+   12 0 9 3 0   16 0 9 1 0                        ; row 7, kind 3: preflight and barrier of a destruction
+   2 0 1 1 15   3 6 1 1 15   4 7 1 1 15   5 8 1 1 15   6 9 1 1 15
+   1 22 0 0 0                                     ; .destroying is durable: delete .created first, itself last
+   7 4 0 0 0    7 5 0 0 0    8 6 0 0 0    1 23 0 0 0
+   4 16 1 1 15  1 24 0 0 0
+   7 6 0 0 0    9 0 0 0 0    5 17 1 1 13
+   0 0 0 0 0
+   2 0 3 1 14   3 4 3 1 14   3 5 67 1 14          ; row 25, kind 4: creation barrier, then a missing .stable
+   4 7 3 1 14   5 8 3 1 14   6 9 3 1 14
+   1 21 0 0 0
+   7 5 4 0 0    4 12 133 1 0
+   11 5 4 2 14  4 13 5 1 14
+   0 0 0 0 0
+   10 0 0 2 0   10 1 0 2 0   10 2 0 2 0   10 3 0 2 0 ; row 37, kind 5: data files, .created, barrier, .stable
+   4 10 1 1 0   1 18 0 0 0
+   11 4 0 2 14  1 19 0 0 0
+   2 0 1 1 14   3 4 1 1 14   4 7 1 1 14   5 8 1 1 14   6 9 1 1 14
+   1 20 0 0 0
+   11 5 0 2 14  4 11 1 1 14
+   0 0 0 0 0))
+
+;; First row of each protocol kind; kind 2 (garbage removal in adm_sp_s_retire) has no protocol.
+(const-table ed_flow_start (array u8 6) (0 2 255 7 25 37))
+
+;; Next request of a durable edition protocol, given the result rc of request q (ignored on entry).
+;; A word holds op, argument, row and flags in bytes 0..3. Start with op 0, the kind as argument and the flags.
+;; Returns the next word (> 0), 0 when the protocol is complete, or the negative AdmStatus that ends it. A word that
+;; names no live row fails closed with BAD_ARG (-1).
+(def adm_s_ed_flow ((q i64) (rc i64)) -> i64
+  (if (u> q 4294967295) (return -1))
+  (let ((op i64 (bit-and q 255)) (row i64 (bit-and (shr q 16) 255)) (fl i64 (bit-and (shr q 24) 127)))
+    (if (= op 0)
+      (let ((k i64 (bit-and (shr q 8) 65535)))
+        (if (> k 5) (return -1))
+        (set! row (table-ref ed_flow_start k)))
+      (progn
+        (if (> row 53) (return -1))
+        (let* ((b i64 (* row 5)) (rule i64 (table-ref ed_flow_rows (+ b 3))) (quar i64 (table-ref ed_flow_rows (+ b 4))))
+          (if (= op quar) (return -7))
+          (if (!= op (table-ref ed_flow_rows b)) (return -1))
+          (if (and (!= rc 0) (= rule 3)) (return -8))
+          (if (and (< rc 0) (!= rule 1)) (return rc))
+          (if (and (!= rc 0) (!= rule 0))
+            (return (if (= quar 0) -7 (bit-or quar (bit-and q 4294901760)))))
+          (if (and (= op 7) (> rc 0)) (set! fl (bit-or fl 128)))
+          (set! row (+ row 1)))))
+    (while (<= row 53)
+      (let* ((b i64 (* row 5)) (need i64 (table-ref ed_flow_rows (+ b 2))))
+        (set! op (table-ref ed_flow_rows b))
+        (if (= op 0) (return 0))
+        (if (= (bit-and fl need) need)
+          (return (bit-or (bit-or op (shl (table-ref ed_flow_rows (+ b 1)) 8)) (bit-or (shl row 16) (shl fl 24))))))
+      (set! row (+ row 1)))
+    (return -1)))
+
+;; Section 5.2 plan over an AdmStoreHandle: 0 already prepared, a negative AdmStatus, or adm_s_ed_flow flags plus
+;; 8 drop a stale .write-failed, 16 sweep garbage editions and 32 always. Without a trusted open scan (a consumed
+;; engine listing or an armed fault) both cleanups run.
+(def adm_s_prepare_plan ((h (slice u8)) (armed i64)) -> i64
+  (if (or (slice-null? h) (< (len h) 4736)) (return -1))
+  (let ((scan i64 (if (and (= armed 0) (!= (at h 2586) 0)) 0 1)) (sv i64 (at h 403)))
+    (let ((m i64 (call-leaf adm_s_prepare_bits (at h 417) (at h 400) (at h 416) (at h 387) sv (at h 402)
+                            (load-u64 h 408) (bit-or scan (at h 2584)) (bit-or scan (at h 2585)))))
+      (return (if (and (> m 0) (!= sv 0)) (bit-or m 64) m)))))
+
+;; S7 admission of the edition ed (accepted by adm_s_open_ed_eval mode 0) into the AdmStoreHandle h. need is the
+;; caller's writable requirement, probed the durability class (0 without a durable mode) and quar any quarantine.
+;; Publishes identity, durability, budget, generation and stability, then degraded and writable. Returns 0, or
+;; DURABILITY_UNAVAILABLE (-8) when the caller or an unstable edition needs a writable handle.
+(def adm_s_open_adopt ((h (slice u8 mut)) (ed (slice u8)) (ro i64) (need i64) (probed i64) (quar i64)) -> i64
+  (if (or (slice-null? h) (slice-null? ed) (< (len h) 4736) (< (len ed) 944)) (return -6))
+  (slice-memcpy! h 370 ed 4 17)
+  (put-u16! h 387 (load-u16 ed 288))
+  (put-u64! h 392 (load-u64 ed 296))
+  (put! h 403 (at ed 568))
+  (put-u64! h 408 (load-u64 ed (if (= (call-leaf adm_s_open_slot ed) 1) 896 864)))
+  (put! h 456 (at ed 920))
+  (put-u64! h 464 (load-u64 ed 928))
+  (put-u64! h 472 (load-u64 ed 936))
+  (let* ((unst i64 (if (= (load-u32 ed 0) 4) 1 0))
+         (a i64 (call-leaf adm_s_open_admit ro need unst (at ed 288) (at ed 289) probed quar)))
+    (put! h 401 (bit-and a 1))
+    (put! h 400 (bit-and (shr a 1) 1))
+    (put! h 402 unst)
+    (return (if (> a 3) -8 0))))
