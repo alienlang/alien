@@ -2337,33 +2337,6 @@
 (def- xa-be-a64-compile-fn-with-tgt-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m ipra)
   (xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil ipra))
 
-;; Zero-alloc prescan checking for fallthrough `(b L)` / `(b-far L)` before `(lbl L)` or tagged internal `(svc 0 a64-svc0)`.
-(def- xa-be-a64-peep-has-ft-b-p (xs)
-  (if (null xs)
-    nil
-    (let ((ins (car xs)))
-      (if (or (and (eq (car ins) 'svc) (pairp (cdr (cdr ins))))
-              (and (or (eq (car ins) 'b) (eq (car ins) 'b-far))
-                   (xa-be-a64-peep-leading-lbl-p (cdr xs) (nth 1 ins))))
-        t
-        (xa-be-a64-peep-has-ft-b-p (cdr xs))))))
-
-;; Strip fallthrough `(b L)` / `(b-far L)` preceding `(lbl L)` and normalize tagged internal `(svc 0 a64-svc0)` -> `(svc 0)`.
-(def- xa-be-a64-peep-strip-ft-b-loop (xs acc)
-  (if (null xs)
-    (reverse acc)
-    (let ((ins (car xs)))
-      (cond
-        ((and (eq (car ins) 'svc) (pairp (cdr (cdr ins))))
-         (xa-be-a64-peep-strip-ft-b-loop (cdr xs) (cons (list 'svc (nth 1 ins)) acc)))
-        ((and (or (eq (car ins) 'b) (eq (car ins) 'b-far))
-              (xa-be-a64-peep-leading-lbl-p (cdr xs) (nth 1 ins)))
-         (xa-be-a64-peep-strip-ft-b-loop (cdr xs) acc))
-        (t (xa-be-a64-peep-strip-ft-b-loop (cdr xs) (cons ins acc)))))))
-
-(def- xa-be-a64-peep-strip-ft-b (xs)
-  (if (xa-be-a64-peep-has-ft-b-p xs) (xa-be-a64-peep-strip-ft-b-loop xs nil) xs))
-
 ;; Post-emission structural verification respecting trap-only frameless `ccsw` conversion (0-slot `[x29-8]` trap bridge).
 (def- xa-be-a64-chk-post-ccsw (ir-list fr ccsw-fl-p noguard-p check-p)
   (if (not check-p) (cons t nil)

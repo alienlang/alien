@@ -694,7 +694,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-closed-quiet-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (xa-be-a64-r2-spill-soundness-selftest) (xa-be-a64-selftest-lane6-review-ok) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-w7-selftest) (xa-be-a64-far-unconditional-selftest) (xa-be-a64-align-enc-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-closed-quiet-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-w4sc-selftest) (xa-be-a64-opt-codegen-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (xa-be-a64-ccsw-ec-clobber-selftest) (xa-be-a64-r2-spill-soundness-selftest) (xa-be-a64-selftest-lane6-review-ok) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
@@ -2287,3 +2287,267 @@
 ;; True when `ir` defines every label in `names` (left to right, stopping at the first miss).
 (def- xa-be-a64-st-all-lbl-def-p (ir names)
   (or (null names) (and (xa-be-a64-ir-has-lbl-def-p ir (car names)) (xa-be-a64-st-all-lbl-def-p ir (cdr names)))))
+
+;; Wave-4S-C positive unit controls: guarded prologue nil-init stp-off split + dead movz 7 drop, dead-in-place nil drop,
+;; copy16 Shapes A/B/C (incl. SP-relative + [x28,#512+]), symmetric gap1-store/st2imm on SP, cset+cmp0+csel/fcsel, and late br-invert.
+(def- xa-be-a64-w4sc-pos-selftest ()
+  (let* (;; P1: guarded prologue nil-init stp-off split drops dead movz 16,7 and collapses 7 stores to 3 aligned stp-off.
+         (p1 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_p1") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+                 (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96)
+                 (movz 16 11 0) (stp-off 19 16 29 -2) (stp-off 21 20 29 -4)
+                 (movz 16 7 0) (stp-off 16 22 29 -6) (stp-off 16 16 29 -8) (stp-off 6 16 29 -10)
+                 (stp-off 1 0 29 -7) (stp-off 3 2 29 -9)
+                 (bl "g") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil))
+         ;; P2: dead-in-place drop of (stp-off 16 16 29 -8) when overwriting reg was loaded by ldr-x from [x28, #512].
+         (p2 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80)
+                 (movz 16 7 0) (stp-off 16 16 29 -8) (ldr-x 22 28 512) (stp-off 22 0 29 -8)
+                 (bl "g") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil))
+         ;; P3: copy16 Shape A (4->2) cross-base [x29,-48/-56] -> [sp,#160/#168] with treg=17 and constant sp-fsz=256.
+         (p3 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_p3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 256)
+                 (ldur-x 17 29 -48) (str-x 17 31 160) (ldur-x 17 29 -56) (str-x 17 31 168)
+                 (bl "g") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil))
+         ;; P4: copy16 Shape B (4->3) [x29,-88/-96] -> non-pairable [x28,#520/#528] emits ldp-off + 2 str-x.
+         (p4 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_p4") (ldur-x 16 29 -88) (str-x 16 28 520) (ldur-x 16 29 -96) (str-x 16 28 528) (bl "g") (ret))
+               nil))
+         ;; P5: copy16 Shape C (4->3) non-adjacent [x28,#320/#344] -> adjacent [x29,-48/-56] emits 2 ldr-x + stp-off.
+         (p5 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_p5") (ldr-x 16 28 320) (stur-x 16 29 -48) (ldr-x 16 28 344) (stur-x 16 29 -56) (bl "g") (ret))
+               nil))
+         ;; P6: symmetric gap1-store-ex with treg=17 on SP (31) and disjoint [x29] load (sp-fsz=256).
+         (p6 (xa-be-a64-pair-gap1-store-ex
+               '((str-x 17 31 160) (ldur-x 17 29 -56) (str-x 17 31 168) (bl "g") (ret)) t t 256))
+         ;; P7: st2imm with treg=17 on SP (31) emits movz 16 + movz 17 + stp-off on SP.
+         (p7 (xa-be-a64-p3-pair-st2imm
+               '((movz 17 1 0) (str-x 17 31 16) (movz 17 2 0) (str-x 17 31 24) (bl "g") (ret)) t t 256))
+         ;; P8: cset + cmp-i #0 + neutral movz + 2 csel/fcsel fuses and drops both cset and cmp-i.
+         (p8 (xa-be-a64-peep-post
+               '((lbl "xfn_p8") (fcmp-d 0 1) (cset 9 "mi") (cmp-i 9 0) (movz 5 7 0)
+                 (csel 3 4 5 "ne") (fcsel-d 0 0 1 "eq") (mov-rr 0 3) (str-x 31 28 224) (ret))))
+         ;; P9: late local cond-br over b inversion in xa-be-a64-peep-strip-ft-b.
+         (p9 (xa-be-a64-peep-strip-ft-b
+               '((lbl "xfn_p9") (cmp-i 0 1) (bcond "eq" 10) (b 20) (lbl 10) (movz 0 1 0) (ret) (lbl 20) (movz 0 2 0) (ret))))
+         ;; P10: cset-cmp0-csel folds when csel kills r (`killed-r`) even if r is live after, and stops before a reader of r.
+         (p10 (xa-be-a64-peep-post
+                '((lbl "xfn_p10") (cmp-r 0 1) (cset 2 "lt") (cmp-i 2 0) (csel 2 4 5 "ne")
+                  (add-r 0 2 3) (str-x 31 28 224) (ret)))))
+    (and (xa-be-a64-ir-has-exact-op-p p1 '(stp-off 0 22 29 -6))
+         (xa-be-a64-ir-has-exact-op-p p1 '(stp-off 2 1 29 -8))
+         (xa-be-a64-ir-has-exact-op-p p1 '(stp-off 6 3 29 -10))
+         (not (xa-be-a64-ir-has-exact-op-p p1 '(movz 16 7 0)))
+         (not (xa-be-a64-ir-has-exact-op-p p2 '(stp-off 16 16 29 -8)))
+         (not (xa-be-a64-ir-has-exact-op-p p2 '(movz 16 7 0)))
+         (xa-be-a64-ir-has-exact-op-p p2 '(stp-off 22 0 29 -8))
+         (xa-be-a64-ir-has-exact-op-p p3 '(ldp-off 17 16 29 -7))
+         (xa-be-a64-ir-has-exact-op-p p3 '(stp-off 16 17 31 20))
+         (xa-be-a64-ir-has-exact-op-p p4 '(ldp-off 16 17 29 -12))
+         (xa-be-a64-ir-has-exact-op-p p4 '(str-x 17 28 520))
+         (xa-be-a64-ir-has-exact-op-p p4 '(str-x 16 28 528))
+         (xa-be-a64-ir-has-exact-op-p p5 '(ldr-x 17 28 320))
+         (xa-be-a64-ir-has-exact-op-p p5 '(ldr-x 16 28 344))
+         (xa-be-a64-ir-has-exact-op-p p5 '(stp-off 16 17 29 -7))
+         (not (null p6)) (equal (cdr p6) '((ldur-x 16 29 -56) (stp-off 17 16 31 20)))
+         (not (null p7)) (equal (cdr p7) '((movz 16 1 0) (movz 17 2 0) (stp-off 16 17 31 2)))
+         (not (xa-be-a64-ir-has-op-p p8 'cset))
+         (not (xa-be-a64-ir-has-op-p p8 'cmp-i))
+         (xa-be-a64-ir-has-exact-op-p p8 '(csel 3 4 5 "mi"))
+         (xa-be-a64-ir-has-exact-op-p p8 '(fcsel-d 0 0 1 "pl"))
+         (xa-be-a64-ir-has-exact-op-p p9 '(bcond "ne" 20))
+         (not (xa-be-a64-ir-has-op-p p9 'b))
+         (not (xa-be-a64-ir-has-op-p p10 'cset))
+         (not (xa-be-a64-ir-has-op-p p10 'cmp-i))
+         (xa-be-a64-ir-has-exact-op-p p10 '(csel 2 4 5 "lt")))))
+
+;; Wave-4S-C negative hazard controls: GC header protection, post-call scrub, stp-off OOR split, x29 escape,
+;; live nil movz, SP/FP overlap, dynamic SP, UE scratch, TC control/GC header Shape B, live r/flags/read-r cset-csel, ext-b.
+(def- xa-be-a64-w4sc-neg-selftest ()
+  (let* (;; N1: GC count header stp-off at q=-2 ([-16,-8]) must NEVER fold x0 into -16 ([A-CSP] invariant).
+         (n1 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_n1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (movz 16 3 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stp-off 17 17 29 -4)
+                 (stp-off 1 0 29 -3) (bl "rt_alloc") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil))
+         ;; N2: post-call [A-CSP] nil scrub after bl must NEVER be folded.
+         (n2 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_n2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+                 (bl "g") (movz 16 7 0) (stp-off 16 16 29 -6) (stur-x 0 29 -48)
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+               nil))
+         ;; N3: stp-off split whose remaining half is < -256 (-264) must NOT emit an out-of-range stur-x.
+         (n3 (xa-be-a64-p3-fold-dead-fp-init
+               '((lbl "xfn_n3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 288)
+                 (movz 16 7 0) (stp-off 16 22 29 -32) (stp-off 1 0 29 -33) (bl "g") (ret))
+               t t 288))
+         ;; N4: x29-derived address (sub-i 5 29 48) blocks prologue nil-init fold.
+         (n4 (xa-be-a64-p3-fold-dead-fp-init
+               '((lbl "xfn_n4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+                 (movz 16 7 0) (stp-off 16 22 29 -6) (sub-i 5 29 48) (stur-x 0 29 -48) (ret))
+               t t 64))
+         ;; N5: v-dup-gpr reading x16 keeps (movz 16 7 0) alive.
+         (n5 (xa-be-a64-p3-fold-dead-fp-init
+               '((lbl "xfn_n5") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96)
+                 (movz 16 7 0) (stp-off 16 22 29 -6) (v-dup-gpr d2 31 16) (stp-q-off 31 31 29 -5)
+                 (stur-x 0 29 -48) (bl "g") (ret))
+               t t 96))
+         ;; N6: copy16 SP/FP overlap (160 - 256 == -96 == s0) MUST be refused.
+         (n6 (xa-be-a64-p3-pair-copy16
+               '((ldur-x 17 29 -96) (str-x 17 31 160) (ldur-x 17 29 -88) (str-x 17 31 168) (bl "g") (ret)) t t 256))
+         ;; N7: dynamic SP (sub-i 31 31 16 in body -> sp-fsz=0) refuses cross-base (29, 31) copy16.
+         (n7 (xa-be-a64-p3-fixed-sp-frame-sz
+               '((lbl "xfn_n7") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 256)
+                 (sub-i 31 31 16) (add-i 31 31 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         ;; N8: upward-exposed x17 at target label refuses copy16 using x16.
+         (n8 (xa-be-a64-peep-pair-ldst
+               '((lbl "xfn_n8") (ldur-x 16 29 -48) (str-x 16 28 520) (ldur-x 16 29 -56) (str-x 16 28 528)
+                 (cbz 0 10) (ret) (lbl 10) (mov-rr 0 17) (ret))
+               nil))
+         ;; N9: cset + cmp-i #0 + csel refused when r is live after csel, read by csel, or flags are live after csel.
+         (n9a (xa-be-a64-peep-post
+                '((lbl "xfn_n9a") (cmp-r 0 1) (cset 2 "lt") (cmp-i 2 0) (csel 3 4 5 "ne") (add-r 0 3 2) (ret))))
+         (n9b (xa-be-a64-peep-post
+                '((lbl "xfn_n9b") (cmp-r 0 1) (cset 2 "lt") (cmp-i 2 0) (csel 0 2 5 "ne") (ret))))
+         (n9c (xa-be-a64-peep-post
+                '((lbl "xfn_n9c") (cmp-r 0 1) (cset 2 "lt") (cmp-i 2 0) (csel 3 4 5 "ne") (bcond "eq" 10)
+                  (mov-rr 0 3) (ret) (lbl 10) (movz 0 0 0) (ret))))
+         ;; N10: late cond-br over external b target MUST NOT invert (range safety).
+         (n10-in '((lbl "xfn_n10") (cmp-i 0 1) (bcond "eq" 10) (b "rt_err_type") (lbl 10) (ret)))
+         (n10 (xa-be-a64-peep-strip-ft-b n10-in)))
+    (and (xa-be-a64-ir-has-exact-op-p n1 '(stp-off 17 16 29 -2))
+         (xa-be-a64-ir-has-exact-op-p n2 '(stp-off 16 16 29 -6))
+         (xa-be-a64-ir-has-exact-op-p n3 '(stp-off 16 22 29 -32))
+         (xa-be-a64-ir-has-exact-op-p n4 '(stp-off 16 22 29 -6))
+         (xa-be-a64-ir-has-exact-op-p n5 '(movz 16 7 0))
+         (null n6)
+         (fx= n7 0)
+         (not (xa-be-a64-ir-has-op-p n8 'ldp-off))
+         (xa-be-a64-ir-has-op-p n9a 'cset)
+         (xa-be-a64-ir-has-op-p n9b 'cset)
+         (xa-be-a64-ir-has-op-p n9c 'cset)
+         (equal n10 n10-in))))
+
+;; Wave-4S-C R2 soundness controls: shrink-wrapped entry (N11), fail-closed SP/FP writes (N12), Linux svc flags (N13),
+;; both-lane GC-header & sp-fsz==0 guards (N14/N15), TC <232 Shapes B/C (N16), bcond al/nv (N17), true live-movz after fold (N18).
+(def- xa-be-a64-w4sc-neg-r2-selftest ()
+  (let* (;; N11: shrink-wrapped early-exit branch before stp-pre returns sp-fsz=0 and refuses fpinit fold.
+         (n11-in '((lbl "xfn_n11") (cbz 0 10) (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+                   (movz 16 7 0) (stp-off 16 22 29 -6) (stur-x 0 29 -48) (bl "g")
+                   (mov-rr 31 29) (ldp-post 29 30 31 2) (lbl 10) (ret)))
+         (n11-sz (xa-be-a64-p3-fixed-sp-frame-sz n11-in))
+         (n11-fp (xa-be-a64-p3-fold-dead-fp-init n11-in t t 0))
+         ;; N12: 256B frame + (sub-i 2 29 128); (and-bm 31 2 60 59) + copy16 [x29,-48/-40]->[sp,88/96] MUST NOT certify or pair.
+         (n12-in '((lbl "xfn_n12") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 256)
+                   (sub-i 2 29 128) (and-bm 31 2 60 59)
+                   (ldur-x 16 29 -48) (str-x 16 31 88) (ldur-x 16 29 -40) (str-x 16 31 96)
+                   (bl "g") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (n12-sz (xa-be-a64-p3-fixed-sp-frame-sz n12-in))
+         (n12-ir (xa-be-a64-peep-pair-ldst n12-in nil))
+         (n12-raw (xa-be-a64-p3-fixed-sp-frame-sz
+                    '((lbl "xfn_n12r") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+                      (raw-u32 3573751839) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         (n12-adr (xa-be-a64-p3-fixed-sp-frame-sz
+                    '((lbl "xfn_n12a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+                      (adr-str-x 0 16 "g_var") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         (n12-cas (xa-be-a64-p3-fixed-sp-frame-sz
+                    '((lbl "xfn_n12c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+                      (casal-x 29 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         ;; N13: Linux svc restores user NZCV flags; cmp; cset x9,mi; cmp x9,#0; csel; svc #0; b.mi L MUST NOT fold.
+         (n13a (xa-be-a64-peep-post
+                 '((lbl "xfn_n13a") (cmp-i 0 0) (cset 9 "mi") (cmp-i 9 0) (csel 3 4 5 "ne")
+                   (svc 0) (bcond "mi" 10) (mov-rr 0 3) (ret) (lbl 10) (movz 0 1 0) (ret))))
+         (n13b (xa-be-a64-peep-post
+                 '((lbl "xfn_n13b") (cmp-r 0 1) (cset 9 "mi") (cmp-i 9 0) (csel 3 4 5 "ne")
+                   (svc 0) (bcond "mi" 10) (mov-rr 0 3) (ret) (lbl 10) (movz 0 1 0) (ret))))
+         (n13c (xa-be-a64-peep-post
+                 '((lbl "xfn_n13c") (cmp-r 0 1) (cset 9 "mi") (cmp-i 9 0) (csel 3 4 5 "ne")
+                   (b 20) (lbl 10) (movz 0 1 0) (ret) (lbl 20) (svc 0) (bcond "mi" 10) (mov-rr 0 3) (ret))))
+         ;; N14: paired-store GC-header guard rejects BOTH lanes: [x29,-24..-8) and [sp,232..248) with sp-fsz=256.
+         (n14a (xa-be-a64-p3-pair-st-ok-p 29 -24 256))
+         (n14b (xa-be-a64-p3-pair-st-ok-p 31 232 256))
+         (n14c (xa-be-a64-p3-pair-copy16
+                 '((ldr-x 16 28 320) (stur-x 16 29 -24) (ldr-x 16 28 328) (stur-x 16 29 -16) (bl "g") (ret)) t t 256))
+         (n14d (xa-be-a64-p3-pair-st2imm
+                 '((movz 16 1 0) (stur-x 16 29 -24) (movz 16 2 0) (stur-x 16 29 -16) (bl "g") (ret)) t t 256))
+         ;; N15: db==31 (SP) rejected whenever sp-fsz <= 0 across pair-st-ok-p, copy16, st2imm, and gap1-store-ex.
+         (n15a (xa-be-a64-p3-pair-st-ok-p 31 16 0))
+         (n15b (xa-be-a64-p3-pair-copy16
+                 '((ldr-x 16 28 320) (str-x 16 31 16) (ldr-x 16 28 328) (str-x 16 31 24) (bl "g") (ret)) t t 0))
+         (n15c (xa-be-a64-p3-pair-st2imm
+                 '((movz 16 1 0) (str-x 16 31 16) (movz 16 2 0) (str-x 16 31 24) (bl "g") (ret)) t t 0))
+         (n15d (xa-be-a64-pair-gap1-store-ex
+                 '((str-x 16 31 16) (movz 16 2 0) (str-x 16 31 24) (bl "g") (ret)) t t 0))
+         ;; N16: [x28, < 232] TC control slots refused across copy16 Shapes B and C.
+         (n16b (xa-be-a64-p3-pair-copy16
+                 '((ldur-x 16 29 -48) (str-x 16 28 224) (ldur-x 16 29 -56) (str-x 16 28 240) (bl "g") (ret)) t t 256))
+         (n16c (xa-be-a64-p3-pair-copy16
+                 '((ldur-x 16 29 -48) (str-x 16 28 216) (ldur-x 16 29 -80) (str-x 16 28 224) (bl "g") (ret)) t t 256))
+         ;; N17: bcond "al" and "nv" MUST NOT invert in xa-be-a64-peep-strip-ft-b.
+         (n17a-in '((lbl "xfn_n17a") (bcond "al" 10) (b 20) (lbl 10) (movz 0 1 0) (ret) (lbl 20) (ret)))
+         (n17b-in '((lbl "xfn_n17b") (bcond "nv" 10) (b 20) (lbl 10) (movz 0 1 0) (ret) (lbl 20) (ret)))
+         ;; N18: true live (movz 16 7 0) after a successful fpinit fold (chg=t) MUST remain alive.
+         (n18 (xa-be-a64-p3-fold-dead-fp-init
+                '((lbl "xfn_n18") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96)
+                  (movz 16 7 0) (stp-off 16 22 29 -6) (stur-x 0 29 -48) (mov-rr 5 16) (bl "g") (ret))
+                t t 96))
+         ;; N19: global memory load (adr-ldr-x 17 "g") can alias [x0, #0] and MUST NOT hoist/pair in gap1-store.
+         (n19-in '((str-x 17 0 0) (adr-ldr-x 17 "g") (str-x 17 0 8) (ret)))
+         (n19a (xa-be-a64-pair-gap1-store-ex n19-in t t 0))
+         (n19b (xa-be-a64-peep-pair-ldst (cons '(lbl "xfn_n19") n19-in) nil))
+         ;; N20: end-to-end generic dispatcher and pp-gap1-safe MUST NOT bypass pair-st-ok-p for [x29,-24..-16] or SP with sp-fsz=0.
+         (n20a (xa-be-a64-peep-pair-ldst
+                 '((lbl "xfn_n20a") (stur-x 0 29 -24) (movz 5 1 0) (stur-x 1 29 -16) (ret)) nil))
+         (n20b (xa-be-a64-peep-pair-ldst
+                 '((lbl "xfn_n20b") (str-x 0 31 0) (str-x 1 31 8) (ret)) nil))
+         (n20c (xa-be-a64-pp-gap1-safe
+                 '((stur-x 0 29 -24) (ldr-x 1 2 0) (stur-x 1 29 -16)) -64))
+         ;; N21: non-"ls" bcond guard ("hi"), undersized large-frame guard, 4096+16 boundary, and no-prologue fixture MUST fail closed.
+         (n21a-in '((lbl "xfn_n21a") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "hi" "rt_sb_stack_err")
+                    (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64)
+                    (movz 16 7 0) (stp-off 16 22 29 -6) (stur-x 0 29 -48) (bl "g") (ret)))
+         (n21a-sz (xa-be-a64-p3-fixed-sp-frame-sz n21a-in))
+         (n21a-fp (xa-be-a64-p3-fold-dead-fp-init n21a-in t t 0))
+         (n21b-in '((lbl "xfn_n21b") (ldr-x 16 28 504) (cbz 16 ".Lsg") (movz 17 4096 0) (adds-r 16 16 17)
+                    (bcond "cs" "rt_sb_stack_err") (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err") (lbl ".Lsg")
+                    (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 2)
+                    (movz 16 7 0) (stp-off 16 22 29 -6) (stur-x 0 29 -48) (bl "g") (ret)))
+         (n21b-sz (xa-be-a64-p3-fixed-sp-frame-sz n21b-in))
+         (n21b-fp (xa-be-a64-p3-fold-dead-fp-init n21b-in t t 0))
+         (n21c-in '((lbl "xfn_n21c") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+                    (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1)
+                    (movz 16 7 0) (stp-off 16 22 29 -6) (stur-x 0 29 -48) (bl "g") (ret)))
+         (n21c-sz (xa-be-a64-p3-fixed-sp-frame-sz n21c-in))
+         (n21c-fp (xa-be-a64-p3-fold-dead-fp-init n21c-in t t 0))
+         (n21d-in '((lbl "xfn_n21d") (movz 16 7 0) (stp-off 16 16 29 -4) (stur-x 1 29 -32) (bl "g") (ret)))
+         (n21d-fp (xa-be-a64-p3-fold-dead-fp-init n21d-in t t 64)))
+    (and (fx= n11-sz 0) (equal n11-fp n11-in)
+         (fx= n12-sz 0) (not (xa-be-a64-ir-has-op-p n12-ir 'ldp-off)) (not (xa-be-a64-ir-has-op-p n12-ir 'stp-off))
+         (fx= n12-raw 0) (fx= n12-adr 0) (fx= n12-cas 0)
+         (xa-be-a64-ir-has-exact-op-p n13a '(cmp-i 9 0)) (xa-be-a64-ir-has-exact-op-p n13a '(csel 3 4 5 "ne"))
+         (xa-be-a64-ir-has-op-p n13b 'cset) (xa-be-a64-ir-has-exact-op-p n13b '(csel 3 4 5 "ne"))
+         (xa-be-a64-ir-has-op-p n13c 'cset) (xa-be-a64-ir-has-exact-op-p n13c '(csel 3 4 5 "ne"))
+         (null n14a) (null n14b) (null n14c) (null n14d)
+         (null n15a) (null n15b) (null n15c) (null n15d)
+         (null n16b) (null n16c)
+         (equal (xa-be-a64-peep-strip-ft-b n17a-in) n17a-in)
+         (equal (xa-be-a64-peep-strip-ft-b n17b-in) n17b-in)
+         (xa-be-a64-ir-has-exact-op-p n18 '(stp-off 0 22 29 -6))
+         (xa-be-a64-ir-has-exact-op-p n18 '(movz 16 7 0))
+         (null n19a) (not (xa-be-a64-ir-has-op-p n19b 'stp-off))
+         (not (xa-be-a64-ir-has-op-p n20a 'stp-off))
+         (not (xa-be-a64-ir-has-op-p n20b 'stp-off))
+         (null n20c)
+         (fx= n21a-sz 0) (equal n21a-fp n21a-in)
+         (fx= n21b-sz 0) (equal n21b-fp n21b-in)
+         (fx= n21c-sz 0) (equal n21c-fp n21c-in)
+         (equal n21d-fp n21d-in))))
+
+;; Combined Wave-4S-C AArch64 peephole unit selftest (positive + negative hazard controls).
+(def xa-be-a64-w4sc-selftest ()
+  (if (and (xa-be-a64-w4sc-pos-selftest) (xa-be-a64-w4sc-neg-selftest) (xa-be-a64-w4sc-neg-r2-selftest))
+    t
+    (error "a64 Wave-4S-C peephole selftest failed")))

@@ -1003,8 +1003,8 @@
                        (list 'bcond "eq" 20)
                        ;; movz 0 + stur-x -> stur-x 31 + stp-off 31/reg
                        (list 'movz 16 0 0)
-                       (list 'stur-x 16 29 -16)
-                       (list 'stur-x 6 29 -8)
+                       (list 'stur-x 16 29 -64)
+                       (list 'stur-x 6 29 -56)
                        ;; 1-apart non-interfering ldp pairing
                        (list 'ldur-x 14 29 -32)
                        (list 'add-i 0 4 1)
@@ -1039,7 +1039,7 @@
                 (not (xa-be-a64-ir-has-op-p r2-p 'and-bm))
                 (xa-be-a64-ir-has-exact-op-p r2-p (list 'sbfm 6 3 0 7))
                 (xa-be-a64-ir-has-exact-op-p r2-p (list 'cmp-r-lsl 6 4 3))
-                (xa-be-a64-ir-has-exact-op-p r2-p (list 'stp-off 31 6 29 -2))
+                (xa-be-a64-ir-has-exact-op-p r2-p (list 'stp-off 31 6 29 -8))
                 (xa-be-a64-ir-has-exact-op-p r2-p (list 'ldp-off 14 15 29 -4))
                 (xa-be-a64-ir-has-exact-op-p r2-p (list 'adr-ldr-x 16 "rt_val_t"))
                 (not (xa-be-a64-ir-has-op-p r2-haz 'stp-off)))))
@@ -2075,8 +2075,12 @@
        ;; ldp/stp pairing: positive/negative offsets, base-clobber negative test, same-dest negative test, simm7 edges
        (equal (xa-be-a64-peep-pair-ldst '((ldur-x 1 29 -16) (ldur-x 2 29 -8) (ret)) nil)
               '((ldp-off 1 2 29 -2) (ret)))
-       (equal (xa-be-a64-peep-pair-ldst '((str-d 0 31 16) (str-d 1 31 24) (ret)) nil)
-              '((stp-d-off 0 1 31 2) (ret)))
+       (equal (xa-be-a64-peep-pair-ldst
+                '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (str-d 0 31 16) (str-d 1 31 24)
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                nil)
+              '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (stp-d-off 0 1 31 2)
+                (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
        (equal (xa-be-a64-peep-pair-ldst '((ldr-x 0 0 0) (ldr-x 1 0 8) (ret)) nil)
               '((ldr-x 0 0 0) (ldr-x 1 0 8) (ret)))
        (equal (xa-be-a64-peep-pair-ldst '((ldr-x 1 0 0) (ldr-x 1 0 8) (ret)) nil)
@@ -2108,9 +2112,9 @@
              (xa-be-a64-parse-ir "((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"))
            (xa-be-a64-parse-ir "((cbz 0 10) (cbz 1 10) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0))"))
     (equal (xa-be-a64-peep-pair-ldst
-             (xa-be-a64-parse-ir "((lbl \"xfn_ep\") (stp-off 16 22 29 -6) (mov-rr 19 0) (stur-x 1 29 -48) (cbz 0 20) (str-x 31 28 224) (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl 20) (movz 0 7 0) (str-x 31 28 224) (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))")
+             (xa-be-a64-parse-ir "((lbl \"xfn_ep\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (stp-off 16 22 29 -6) (mov-rr 19 0) (stur-x 1 29 -48) (cbz 0 20) (str-x 31 28 224) (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl 20) (movz 0 7 0) (str-x 31 28 224) (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))")
              nil)
-           (xa-be-a64-parse-ir "((lbl \"xfn_ep\") (stp-off 1 22 29 -6) (mov-rr 19 0) (cbz 0 20) (lbl \".Ltm_xfn_ep_0\") (str-x 31 28 224) (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl 20) (movz 0 7 0) (b \".Ltm_xfn_ep_0\"))"))
+           (xa-be-a64-parse-ir "((lbl \"xfn_ep\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (stp-off 1 22 29 -6) (mov-rr 19 0) (cbz 0 20) (lbl \".Ltm_xfn_ep_0\") (str-x 31 28 224) (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl 20) (movz 0 7 0) (b \".Ltm_xfn_ep_0\"))"))
     (equal (xa-be-a64-peep-post
              (xa-be-a64-parse-ir "((ldursw-x 8 0 131) (ubfm 8 8 61 60) (cmn-i 8 56) (bcond \"eq\" 8) (movz 0 0 0) (str-x 31 28 224) (ret) (lbl 8) (movz 0 8 0) (str-x 31 28 224) (ret))"))
            (xa-be-a64-parse-ir "((ldursw-x 8 0 131) (cmn-i 8 7) (bcond \"eq\" 8) (movz 0 0 0) (str-x 31 28 224) (ret) (lbl 8) (movz 0 8 0) (str-x 31 28 224) (ret))"))
