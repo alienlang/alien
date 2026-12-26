@@ -153,6 +153,7 @@
       "tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln"
       "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln"
       "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln"
+      "tests/multi_target/aarch64/a64_rt_io_fd_test.aln"
       "tests/multi_target/aarch64/a64_rt_poly_io_test.aln"
       "tests/multi_target/aarch64/a64_rt_par_r5_test.aln"
       "tests/multi_target/aarch64/a64_rt_str_data_test.aln"
@@ -446,6 +447,25 @@
     (list
       (pkg-job "lib-zstd-test" (list "zstd"))
       (pkg-job "lib-lz4-test" (list "lz4"))))
+
+  ;; List the AArch64 multi-target runtime and codegen gates run inside xrt-mt-ml-jobs.
+  (def xrt-a64-mt-manifest () -> (list XrtLibJobSpec)
+    (list
+      (vec "a64-neon-autovec" "tests/multi_target/aarch64/a64_neon_autovec_test.aln" nil)
+      (vec "a64-neon-opt" "tests/multi_target/aarch64/a64_neon_opt_test.aln" nil)
+      (vec "a64-media-leaf-opt" "tests/multi_target/aarch64/a64_media_leaf_opt_test.aln" nil)
+      (vec "a64-scalar-codegen" "tests/multi_target/aarch64/a64_scalar_codegen_test.aln" nil)
+      (vec "a64-neon-runtime" "tests/multi_target/aarch64/a64_neon_runtime_test.aln" nil)
+      (vec "a64-rt-core-hamt" "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln" nil)
+      (vec "a64-rt-num-vec" "tests/multi_target/aarch64/a64_rt_num_vec_test.aln" nil)
+      (vec "a64-rt-num-big-bytes" "tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln" nil)
+      (vec "a64-rt-gc-hash" "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln" nil)
+      (vec "a64-rt-sys-gc" "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln" nil)
+      (vec "a64-rt-io-fd" "tests/multi_target/aarch64/a64_rt_io_fd_test.aln" nil)
+      (vec "a64-rt-poly-io" "tests/multi_target/aarch64/a64_rt_poly_io_test.aln" nil)
+      (vec "a64-rt-par-r5" "tests/multi_target/aarch64/a64_rt_par_r5_test.aln" nil)
+      (vec "a64-rt-str-data" "tests/multi_target/aarch64/a64_rt_str_data_test.aln" nil)
+      (vec "a64-rt-pal-lock-tcp" "tests/multi_target/aarch64/a64_rt_pal_lock_tcp_test.aln" nil)))
 
   ;; True iff `sys-lstat` of `p` succeeds with exact file-type mode bits `want` (16384 dir, 32768 regular file).
   (def xrt-lstat-kind-p (p want) (!fs-ro !try)

@@ -37,77 +37,17 @@
 
 ;; `rt_b_sys_exec` fd/fork form: destructures the 6 fds from p1/p2/p3, clones a child (or posix_spawns on macOS), runs the full child path inline, and after the child case closes the three inherited fds and hands off to `-parent-state-form`.
 (def- xa-air-rt-w1s-rt-b-sys-exec-fd-form ()
-  (list 'let* '((in_rd i64 (sext i64 (load i32 (i64->ptr p1) 0)))
-                (in_wr i64 (sext i64 (load i32 (i64->ptr p1) 4)))
-                (out_rd i64 (sext i64 (load i32 (i64->ptr p2) 0)))
-                (out_wr i64 (sext i64 (load i32 (i64->ptr p2) 4)))
-                (err_rd i64 (sext i64 (load i32 (i64->ptr p3) 0)))
-                (err_wr i64 (sext i64 (load i32 (i64->ptr p3) 4))) (pid i64 (sys clone 17 0 0 0 0)))
-    '(impl
-       (darwin
-         (set! pid (call "rt_pal_spawn_exec_search" (load i64 (i64->ptr av_buf) 0) av_buf
-                     (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0) in_rd out_wr err_wr))
-         (if (!= (call "rt_w1s_exec_fail_p" pid) 0)
-           (let* ((mb i64 (ptr->i64 (alloca 4608)))
-                  (ml i64 (call "rt_w1s_exec_fail_text" mb 4608 (load i64 (i64->ptr av_buf) 0))))
-             (sys-void close in_rd) (sys-void close in_wr)
-             (sys-void close out_rd) (sys-void close out_wr)
-             (sys-void close err_rd) (sys-void close err_wr)
-             (let* ((err_s val (call "rt_w1s_str_from_buf" mb ml))
-                    (l1 val (call "rt_b_cons" err_s (nil)))
-                    (l2 val (call "rt_b_cons" (data "rt_d_empty") l1)))
-               (ret (call "rt_b_cons" (fix-word (shl 127 3)) l2))))))
-       (portable))
-    '(if (< pid 0)
-      (progn (sys-void close in_rd) (sys-void close in_wr) (sys-void close out_rd) (sys-void close out_wr)
-        (sys-void close err_rd) (sys-void close err_wr) (call-void "rt_w1s_io_err") (ret (nil))))
-    '(if (== pid 0)
-      (let ((cmd0 i64 (load i64 (i64->ptr av_buf) 0))
-             (envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
-             (pbuf i64 (ptr->i64 (alloca 512))))
-        (call-void "rt_w1s_sig_dfl_child")
-        (if (== in_rd 0) (sys-void fcntl 0 2 0) (while (== (sys dup3 in_rd 0 0) -4) (set! in_rd in_rd)))
-        (if (== out_wr 1) (sys-void fcntl 1 2 0) (while (== (sys dup3 out_wr 1 0) -4) (set! out_wr out_wr)))
-        (if (== err_wr 2) (sys-void fcntl 2 2 0) (while (== (sys dup3 err_wr 2 0) -4) (set! err_wr err_wr)))
-        (call-void "rt_w1s_close_gt2" in_rd) (call-void "rt_w1s_close_gt2" in_wr)
-        (call-void "rt_w1s_close_gt2" out_rd) (call-void "rt_w1s_close_gt2" out_wr)
-        (call-void "rt_w1s_close_gt2" err_rd) (call-void "rt_w1s_close_gt2" err_wr)
-        (let ((has_slash i64 0) (clen i64 0))
-          (while (and (< clen 480) (!= (zext i64 (load i8 (i64->ptr cmd0) clen)) 0))
-            (if (== (zext i64 (load i8 (i64->ptr cmd0) clen)) 47) (set! has_slash 1)) (set! clen (+ clen 1)))
-          (if (!= has_slash 0) (sys-void execve cmd0 av_buf envp)
-            (if (> clen 0)
-              (progn (call-void "rt_w1s_exec_try_pfx" (data "rt_d_w1s_usrbin") cmd0 pbuf av_buf envp)
-                (call-void "rt_w1s_exec_try_pfx" (data "rt_d_w1s_bin") cmd0 pbuf av_buf envp)
-                (call-void "rt_w1s_exec_try_pfx" (data "rt_d_w1s_usrlocbin") cmd0 pbuf av_buf envp))))
-          (call-void "rt_write_cstr" 2 (data "rt_d_w1s_sexec_pre")) (call-void "rt_write_all" 2 cmd0 clen)
-          (if (!= has_slash 0) (call-void "rt_write_cstr" 2 (data "rt_d_w1s_sexec_post2"))
-             (call-void "rt_write_cstr" 2 (data "rt_d_w1s_sexec_post")))
-          (call-void "rt_write_cstr" 2 (data "rt_d_nl")) (sys-void exit_group 127))))
-    '(sys-void close in_rd)
-    '(sys-void close out_wr)
-    '(sys-void close err_wr)
+  (xa-air-rt-tmpl-s1
+    (car (xa-std-parse-lisp
+      "(let* ((in_rd i64 (sext i64 (load i32 (i64->ptr p1) 0))) (in_wr i64 (sext i64 (load i32 (i64->ptr p1) 4))) (out_rd i64 (sext i64 (load i32 (i64->ptr p2) 0))) (out_wr i64 (sext i64 (load i32 (i64->ptr p2) 4))) (err_rd i64 (sext i64 (load i32 (i64->ptr p3) 0))) (err_wr i64 (sext i64 (load i32 (i64->ptr p3) 4))) (pid i64 (sys clone 17 0 0 0 0))) (impl (darwin (set! pid (call \"rt_pal_spawn_exec_search\" (load i64 (i64->ptr av_buf) 0) av_buf (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0) in_rd out_wr err_wr)) (if (!= (call \"rt_w1s_exec_fail_p\" pid) 0) (let* ((mb i64 (ptr->i64 (alloca 4608))) (ml i64 (call \"rt_w1s_exec_fail_text\" mb 4608 (load i64 (i64->ptr av_buf) 0)))) (sys-void close in_rd) (sys-void close in_wr) (sys-void close out_rd) (sys-void close out_wr) (sys-void close err_rd) (sys-void close err_wr) (let* ((err_s val (call \"rt_w1s_str_from_buf\" mb ml)) (l1 val (call \"rt_b_cons\" err_s (nil))) (l2 val (call \"rt_b_cons\" (data \"rt_d_empty\") l1))) (ret (call \"rt_b_cons\" (fix-word (shl 127 3)) l2)))))) (portable)) (if (< pid 0) (progn (sys-void close in_rd) (sys-void close in_wr) (sys-void close out_rd) (sys-void close out_wr) (sys-void close err_rd) (sys-void close err_wr) (call-void \"rt_w1s_io_err\") (ret (nil)))) (if (== pid 0) (let ((cmd0 i64 (load i64 (i64->ptr av_buf) 0)) (envp i64 (load i64 (i64->ptr (sym-addr \"rt_cli_envp\")) 0)) (pbuf i64 (ptr->i64 (alloca 512)))) (call-void \"rt_w1s_sig_dfl_child\") (if (== in_rd 0) (sys-void fcntl 0 2 0) (while (== (sys dup3 in_rd 0 0) -4) (set! in_rd in_rd))) (if (== out_wr 1) (sys-void fcntl 1 2 0) (while (== (sys dup3 out_wr 1 0) -4) (set! out_wr out_wr))) (if (== err_wr 2) (sys-void fcntl 2 2 0) (while (== (sys dup3 err_wr 2 0) -4) (set! err_wr err_wr))) (call-void \"rt_w1s_close_gt2\" in_rd) (call-void \"rt_w1s_close_gt2\" in_wr) (call-void \"rt_w1s_close_gt2\" out_rd) (call-void \"rt_w1s_close_gt2\" out_wr) (call-void \"rt_w1s_close_gt2\" err_rd) (call-void \"rt_w1s_close_gt2\" err_wr) (let ((has_slash i64 0) (clen i64 0)) (while (and (< clen 480) (!= (zext i64 (load i8 (i64->ptr cmd0) clen)) 0)) (if (== (zext i64 (load i8 (i64->ptr cmd0) clen)) 47) (set! has_slash 1)) (set! clen (+ clen 1))) (if (!= has_slash 0) (sys-void execve cmd0 av_buf envp) (if (> clen 0) (progn (call-void \"rt_w1s_exec_try_pfx\" (data \"rt_d_w1s_usrbin\") cmd0 pbuf av_buf envp) (call-void \"rt_w1s_exec_try_pfx\" (data \"rt_d_w1s_bin\") cmd0 pbuf av_buf envp) (call-void \"rt_w1s_exec_try_pfx\" (data \"rt_d_w1s_usrlocbin\") cmd0 pbuf av_buf envp)))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_w1s_sexec_pre\")) (call-void \"rt_write_all\" 2 cmd0 clen) (if (!= has_slash 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_w1s_sexec_post2\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_w1s_sexec_post\"))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_nl\")) (sys-void exit_group 127)))) (sys-void close in_rd) (sys-void close out_wr) (sys-void close err_wr) $x0)"))
+    '$x0
     (xa-air-rt-w1s-rt-b-sys-exec-parent-state-form)))
 
 ;; `rt_b_sys_exec` parent-state form: binds parent-side state slots (stdin cursor, open flags, 2 KiB stack out/err buffers promoting lazily to mmap, grow_rc, pfd/wst), runs the poll pump, cleans leftover fds, handles grow_rc<0, reaps the child, and hands off to `-result-form`.
 (def- xa-air-rt-w1s-rt-b-sys-exec-parent-state-form ()
   (xa-air-rt-tmpl-s2
-    '(let*
-       ((sobj0 i64 (- (val->i64 stdin_str) 2)) (sin_len i64 (load i64 (i64->ptr sobj0) 8)) (sin_off i64 0)
-         (in_open i64 0) (out_open i64 1) (err_open i64 1) (out_buf i64 (ptr->i64 (alloca 2048)))
-         (out_used i64 0) (out_cap i64 2048) (err_buf i64 (ptr->i64 (alloca 2048))) (err_used i64 0)
-         (err_cap i64 2048) (grow_rc i64 0) (pfd i64 (ptr->i64 (alloca 24))) (wst i64 (ptr->i64 (alloca 8)))
-         (peek i64 (ptr->i64 (alloca 8))))
-       (if (> sin_len 0) (progn (sys-void fcntl in_wr 4 2048) (set! in_open 1)) (sys-void close in_wr))
-       $x0
-       (if (!= in_open 0) (sys-void close in_wr)) (if (!= out_open 0) (sys-void close out_rd))
-       (if (!= err_open 0) (sys-void close err_rd))
-       (if (< grow_rc 0)
-         (progn (sys-void kill pid 9) (while (== (sys wait4 pid wst 0 0) -4) (set! grow_rc grow_rc))
-           (if (> out_cap 2048) (sys-void munmap out_buf out_cap))
-           (if (> err_cap 2048) (sys-void munmap err_buf err_cap))
-           (if (== grow_rc -2) (call-void "rt_w1s_fatal_sb_mem") (call-void "rt_w1s_io_err")) (ret (nil))))
-       (store i64 (i64->ptr wst) 0 0) (while (== (sys wait4 pid wst 0 0) -4) (set! pid pid)) $x1)
+    (car (xa-std-parse-lisp
+      "(let* ((sobj0 i64 (- (val->i64 stdin_str) 2)) (sin_len i64 (load i64 (i64->ptr sobj0) 8)) (sin_off i64 0) (in_open i64 0) (out_open i64 1) (err_open i64 1) (out_buf i64 (ptr->i64 (alloca 2048))) (out_used i64 0) (out_cap i64 2048) (err_buf i64 (ptr->i64 (alloca 2048))) (err_used i64 0) (err_cap i64 2048) (grow_rc i64 0) (pfd i64 (ptr->i64 (alloca 24))) (wst i64 (ptr->i64 (alloca 8))) (peek i64 (ptr->i64 (alloca 8)))) (if (> sin_len 0) (progn (sys-void fcntl in_wr 4 2048) (set! in_open 1)) (sys-void close in_wr)) $x0 (if (!= in_open 0) (sys-void close in_wr)) (if (!= out_open 0) (sys-void close out_rd)) (if (!= err_open 0) (sys-void close err_rd)) (if (< grow_rc 0) (progn (sys-void kill pid 9) (while (== (sys wait4 pid wst 0 0) -4) (set! grow_rc grow_rc)) (if (> out_cap 2048) (sys-void munmap out_buf out_cap)) (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (if (== grow_rc -2) (call-void \"rt_w1s_fatal_sb_mem\") (call-void \"rt_w1s_io_err\")) (ret (nil)))) (store i64 (i64->ptr wst) 0 0) (while (== (sys wait4 pid wst 0 0) -4) (set! pid pid)) $x1)"))
     '($x0 $x1)
     (xa-air-rt-w1s-rt-b-sys-exec-poll-loop-form) (xa-air-rt-w1s-rt-b-sys-exec-result-form)))
 
@@ -165,62 +105,15 @@
 
 ;; `rt_b_sys_exec` poll-pump form: drains stdin into `in_wr`, reads stdout/stderr through `rt_w1s_grow_buf`-backed buffers.
 (def- xa-air-rt-w1s-rt-b-sys-exec-poll-loop-form ()
-  (xa-air-rt-tmpl-s2 '(while (!= (or out_open err_open in_open) 0)
-     (store i32 (i64->ptr pfd) 0 (trunc i32 (if (!= out_open 0) out_rd -1)))
-     (store i16 (i64->ptr pfd) 4 (trunc i16 (if (!= out_open 0) 1 0))) (store i16 (i64->ptr pfd) 6 (trunc i16 0))
-     (store i32 (i64->ptr pfd) 8 (trunc i32 (if (!= err_open 0) err_rd -1)))
-     (store i16 (i64->ptr pfd) 12 (trunc i16 (if (!= err_open 0) 1 0))) (store i16 (i64->ptr pfd) 14 (trunc i16 0))
-     (store i32 (i64->ptr pfd) 16 (trunc i32 (if (!= in_open 0) in_wr -1)))
-     (store i16 (i64->ptr pfd) 20 (trunc i16 (if (!= in_open 0) 4 0))) (store i16 (i64->ptr pfd) 22 (trunc i16 0))
-     (let ((prc i64 (sys ppoll pfd 3 0 0 8))) (if (== prc -4) (continue))
-       (if (< prc 0) (break))
-       (if (and (!= in_open 0) (!= (and (zext i64 (load i16 (i64->ptr pfd) 22)) 65535) 0))
-         (let ((rem_in i64 (- sin_len sin_off)))
-           (if (<= rem_in 0) (progn (sys-void close in_wr) (set! in_open 0))
-             (let ((wrc i64 (sys write in_wr (+ (- (val->i64 stdin_str) 2) 16 sin_off) rem_in)))
-               (if (and (!= wrc -4) (!= wrc -11))
-                 (if (<= wrc 0) (progn (sys-void close in_wr) (set! in_open 0))
-                   (progn (set! sin_off (+ sin_off wrc))
-                     (if (u>= sin_off sin_len) (progn (sys-void close in_wr) (set! in_open 0))))))))))
-       $__0
-       $__1)) '($__0 $__1) (xa-air-rt-w1s-exec-read-arm 'out_open 6 'out_rd 'out_buf 'out_used 'out_cap 'err_cap) (xa-air-rt-w1s-exec-read-arm 'err_open 14 'err_rd 'err_buf 'err_used 'err_cap 'out_cap)))
+  (xa-air-rt-tmpl-s2
+    (car (xa-std-parse-lisp
+      "(while (!= (or out_open err_open in_open) 0) (store i32 (i64->ptr pfd) 0 (trunc i32 (if (!= out_open 0) out_rd -1))) (store i16 (i64->ptr pfd) 4 (trunc i16 (if (!= out_open 0) 1 0))) (store i16 (i64->ptr pfd) 6 (trunc i16 0)) (store i32 (i64->ptr pfd) 8 (trunc i32 (if (!= err_open 0) err_rd -1))) (store i16 (i64->ptr pfd) 12 (trunc i16 (if (!= err_open 0) 1 0))) (store i16 (i64->ptr pfd) 14 (trunc i16 0)) (store i32 (i64->ptr pfd) 16 (trunc i32 (if (!= in_open 0) in_wr -1))) (store i16 (i64->ptr pfd) 20 (trunc i16 (if (!= in_open 0) 4 0))) (store i16 (i64->ptr pfd) 22 (trunc i16 0)) (let ((prc i64 (sys ppoll pfd 3 0 0 8))) (if (== prc -4) (continue)) (if (< prc 0) (break)) (if (and (!= in_open 0) (!= (and (zext i64 (load i16 (i64->ptr pfd) 22)) 65535) 0)) (let ((rem_in i64 (- sin_len sin_off))) (if (<= rem_in 0) (progn (sys-void close in_wr) (set! in_open 0)) (let ((wrc i64 (sys write in_wr (+ (- (val->i64 stdin_str) 2) 16 sin_off) rem_in))) (if (and (!= wrc -4) (!= wrc -11)) (if (<= wrc 0) (progn (sys-void close in_wr) (set! in_open 0)) (progn (set! sin_off (+ sin_off wrc)) (if (u>= sin_off sin_len) (progn (sys-void close in_wr) (set! in_open 0)))))))))) $__0 $__1))"))
+    '($__0 $__1) (xa-air-rt-w1s-exec-read-arm 'out_open 6 'out_rd 'out_buf 'out_used 'out_cap 'err_cap) (xa-air-rt-w1s-exec-read-arm 'err_open 14 'err_rd 'err_buf 'err_used 'err_cap 'out_cap)))
 
 ;; `rt_b_sys_exec` result form: decodes the wait4 status into (status, sig, code), enforces output-size/sandbox caps, publishes mmapped out/err buffers to the tc GC slots, and tail-cons-returns `(code out_s err_s)`.
 (def- xa-air-rt-w1s-rt-b-sys-exec-result-form ()
-  '(let* ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535))
-          (sig i64 (and status 127))
-          (code i64 (if (== sig 0) (and (shr status 8) 255) (- 0 sig))))
-    (if (or (u> out_used 536870880) (u> err_used 536870880))
-      (progn (if (> out_cap 2048) (sys-void munmap out_buf out_cap))
-        (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (call-void "rt_prim_oob") (ret (nil))))
-    (if (== (tc-load sandbox) 2)
-      (let* ((tc i64 (tc-load base))
-          (live_m i64 (+ (if (and (> out_used 0) (> out_cap 2048)) out_cap 0)
-                         (if (and (> err_used 0) (> err_cap 2048)) err_cap 0)))
-          (need i64 (+ out_used err_used 256 live_m))
-          (used_sb i64 (- (hp-get) (load i64 (i64->ptr (+ tc 408)) 0)))
-          (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
-        (if (or (u> used_sb mlft) (u> need (- mlft used_sb)))
-          (progn (if (> out_cap 2048) (sys-void munmap out_buf out_cap))
-            (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (call-void "rt_w1s_fatal_sb_mem")
-            (ret (nil))))))
-    (let ((tc i64 (tc-load base)))
-      (if (and (== out_used 0) (> out_cap 2048)) (progn (sys-void munmap out_buf out_cap) (set! out_cap 2048)))
-      (if (and (== err_used 0) (> err_cap 2048)) (progn (sys-void munmap err_buf err_cap) (set! err_cap 2048)))
-      (if (> out_cap 2048)
-        (progn (store i64 (i64->ptr (+ tc 88)) 0 out_buf) (store i64 (i64->ptr (+ tc 312)) 0 out_cap)))
-      (if (> err_cap 2048)
-        (progn (store i64 (i64->ptr (+ tc 65504)) 0 err_buf) (store i64 (i64->ptr (+ tc 65512)) 0 err_cap)))
-      (let ((out_s val (if (== out_used 0) (data "rt_d_empty") (call "rt_w1s_str_from_buf" out_buf out_used))))
-        (if (> out_cap 2048)
-          (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0)
-                 (sys-void munmap out_buf out_cap)))
-        (let ((err_s val (if (== err_used 0) (data "rt_d_empty") (call "rt_w1s_str_from_buf" err_buf err_used))))
-           (if (> err_cap 2048)
-             (progn (store i64 (i64->ptr (+ tc 65504)) 0 0) (store i64 (i64->ptr (+ tc 65512)) 0 0)
-                    (sys-void munmap err_buf err_cap)))
-           (let* ((l1 val (call "rt_b_cons" err_s (nil))) (l2 val (call "rt_b_cons" out_s l1)))
-             (tailcall "rt_b_cons" (fix-word (shl code 3)) l2)))))))
+  (car (xa-std-parse-lisp
+    "(let* ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535)) (sig i64 (and status 127)) (code i64 (if (== sig 0) (and (shr status 8) 255) (- 0 sig)))) (if (or (u> out_used 536870880) (u> err_used 536870880)) (progn (if (> out_cap 2048) (sys-void munmap out_buf out_cap)) (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (call-void \"rt_prim_oob\") (ret (nil)))) (if (== (tc-load sandbox) 2) (let* ((tc i64 (tc-load base)) (live_m i64 (+ (if (and (> out_used 0) (> out_cap 2048)) out_cap 0) (if (and (> err_used 0) (> err_cap 2048)) err_cap 0))) (need i64 (+ out_used err_used 256 live_m)) (used_sb i64 (- (hp-get) (load i64 (i64->ptr (+ tc 408)) 0))) (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0))) (if (or (u> used_sb mlft) (u> need (- mlft used_sb))) (progn (if (> out_cap 2048) (sys-void munmap out_buf out_cap)) (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (call-void \"rt_w1s_fatal_sb_mem\") (ret (nil)))))) (let ((tc i64 (tc-load base))) (if (and (== out_used 0) (> out_cap 2048)) (progn (sys-void munmap out_buf out_cap) (set! out_cap 2048))) (if (and (== err_used 0) (> err_cap 2048)) (progn (sys-void munmap err_buf err_cap) (set! err_cap 2048))) (if (> out_cap 2048) (progn (store i64 (i64->ptr (+ tc 88)) 0 out_buf) (store i64 (i64->ptr (+ tc 312)) 0 out_cap))) (if (> err_cap 2048) (progn (store i64 (i64->ptr (+ tc 65504)) 0 err_buf) (store i64 (i64->ptr (+ tc 65512)) 0 err_cap))) (let ((out_s val (if (== out_used 0) (data \"rt_d_empty\") (call \"rt_w1s_str_from_buf\" out_buf out_used)))) (if (> out_cap 2048) (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0) (sys-void munmap out_buf out_cap))) (let ((err_s val (if (== err_used 0) (data \"rt_d_empty\") (call \"rt_w1s_str_from_buf\" err_buf err_used)))) (if (> err_cap 2048) (progn (store i64 (i64->ptr (+ tc 65504)) 0 0) (store i64 (i64->ptr (+ tc 65512)) 0 0) (sys-void munmap err_buf err_cap))) (let* ((l1 val (call \"rt_b_cons\" err_s (nil))) (l2 val (call \"rt_b_cons\" out_s l1))) (tailcall \"rt_b_cons\" (fix-word (shl code 3)) l2))))))")))
 
 ;; Rebuilds the oversized `rt_b_sys_exec` routine form from its inline head and 2 same-shard body pieces; the result is `equal` to the original.
 (def- xa-air-rt-w1s-rt-b-sys-exec-form ()
@@ -246,10 +139,16 @@
       "(routine\"rt_w1s_str_check_no_nul\"((s val))->()(attrs noguard)(let((w i64(val->i64 s)))(if(!=(and w
   7)2)(progn(call-void\"rt_err_not_str\")(ret)))($x8(obj(- w 2)slen($x6 obj 8)base(+ obj 16)i 0)(impl(
   aarch64-os(progn))(aarch64(if(>= slen 16)(let((p ptr(i64->ptr base))(vz(vec i8 16)(vzero(vec i8 16))))(
-  while(<=(+ i 16)slen)(if(!=(vred min(veq(vload(vec i8 16)p i)vz))0)(progn(call-void\"rt_w1s_io_err\")(ret
-  )))($x23 i 16)))))(portable(progn)))(while(<=(+ i 8)slen)($x9(q($x6(+ base i)0))($x12(and(and(- q
-  72340172838076673)(xor q -1))-9187201950435737472)(progn(call-void\"rt_w1s_io_err\")(ret))))($x23 i 8))(
-  while(< i slen)($x13($x5(i64->ptr base)i)(progn(call-void\"rt_w1s_io_err\")(ret)))($x23 i 1)))))")
+  while(<=(+ i 64)slen)(let*((v0(vec i8 16)(vload(vec i8 16)p i))(v1(vec i8 16)(vload(vec i8 16)p(+ i 16)))
+  (v2(vec i8 16)(vload(vec i8 16)p(+ i 32)))(v3(vec i8 16)(vload(vec i8 16)p(+ i 48))))(if(!=(vred min(veq(
+  vumin(vumin v0 v1)(vumin v2 v3))vz))0)(progn(call-void\"rt_w1s_io_err\")(ret))))($x23 i 64))(if(<=(+ i 32)
+  slen)(progn(if(!=(vred min(veq(vumin(vload(vec i8 16)p i)(vload(vec i8 16)p(+ i 16)))vz))0)(progn(
+  call-void\"rt_w1s_io_err\")(ret)))($x23 i 32)))(if(<=(+ i 16)slen)(progn(if(!=(vred min(veq(vload(vec i8
+  16)p i)vz))0)(progn(call-void\"rt_w1s_io_err\")(ret)))($x23 i 16)))(if(< i slen)(if(!=(vred min(veq(vload(
+  vec i8 16)p(- slen 16))vz))0)(progn(call-void\"rt_w1s_io_err\")(ret))))(ret))))(portable(progn)))(while(<=(+ i 8)slen)($x9(q(
+  $x6(+ base i)0))($x12(and(and(- q 72340172838076673)(xor q -1))-9187201950435737472)(progn(call-void
+  \"rt_w1s_io_err\")(ret))))($x23 i 8))(while(< i slen)($x13($x5(i64->ptr base)i)(progn(call-void
+  \"rt_w1s_io_err\")(ret)))($x23 i 1)))))")
     (routine "rt_w1s_file_str_storage" ((sz i64)) i64
       (let ((p i64 (call "rt_w1s_pfree_large_alloc" sz)))
         (impl
@@ -269,8 +168,8 @@
     (parse-s "rt_w1s_str_from_buf" (($x7 buf n)) (val) nil
       "(routine\"rt_w1s_str_from_buf\"(($x7 buf n))->(val)($x14(<= n 0)(data\"rt_d_empty\"))(let((out val(if
   (u> n 67108864)(call\"rt_w1s_str_alloc_large\"n 0)(call\"rt_str_alloc\"n))))(impl(aarch64-os(memcpy(
-  i64->ptr(+(-(val->i64 out)2)16))(i64->ptr buf)n))(aarch64(call-void\"rt_w1f_u8_copy_avx\"(+(-(val->i64 out
-  )2)16)buf n))(portable(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr buf)n)))(ret out)))")
+  i64->ptr(+(-(val->i64 out)2)16))(i64->ptr buf)n))(aarch64(call-void\"rt_w1f_u8_copy_fast\"(+(-(val->i64
+  out)2)16)buf n))(portable(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr buf)n)))(ret out)))")
     (parse-s "rt_w1s_str_from_cstr" ((p i64)) (val) nil
       "(routine\"rt_w1s_str_from_cstr\"((p i64))->(val)(let((n i64 0))(impl(aarch64-os(while(!=($x5(i64->ptr
   p)n)0)($x23 n 1)))(aarch64(let*((a i64(and p -16))(off i64(and p 15))(vz(vec i8 16)(vzero(vec i8 16)))(m0
@@ -505,14 +404,22 @@
                (if (>= ofd 0) (store i64 sp 24 (or ofd 4294967296)))))))
       (call-void "rt_w1s_proc_unlock"))))
 
+;; AArch64 non-sandbox fast path for `rt_w1s_fd_read_line`: 4 KiB stack buffer (zero mmap/munmap for short lines)
+;; with seekable Linux `pread64` + NEON `\n` scan (`rt_w1x_find_byte_sse`) + exact `lseek`, falling back cleanly
+;; to stack-buffered 1-byte reads on pipes, sockets, ttys, or Darwin.
+(def- xa-air-rt-w1s-fd-read-line-a64-form ()
+  (car (xa-std-parse-lisp
+    "(if (!= (tc-load sandbox) 2) (let ((sbuf i64 (ptr->i64 (alloca 4096))) (buf i64 0) (cap i64 4096) (n i64 0) (got i64 0) (lim i64 0) (done_seek i64 0)) (set! buf sbuf) (impl (linux-kernel (let ((pos i64 (sys lseek fd 0 1))) (if (>= pos 0) (progn (set! done_seek 1) (while (== 1 1) (if (== n cap) (progn (if (u>= cap 16777216) (progn (sys-void lseek fd pos 0) (set! lim (call \"rt_w1s_rl_lookahead\" fd)) (break))) (let* ((ncap i64 (if (== cap 4096) 65536 (shl cap 1))) (nbuf i64 (call \"rt_w1s_mmap_anon\" ncap 0))) (if (<= nbuf 0) (progn (if (!= buf sbuf) (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0) (sys-void munmap buf cap))) (sys-void lseek fd pos 0) (call-void \"rt_w1s_io_err\") (ret (nil)))) (call-void \"rt_w1f_u8_copy_avx\" nbuf buf n) (store i64 (i64->ptr (+ tc 88)) 0 nbuf) (store i64 (i64->ptr (+ tc 312)) 0 ncap) (if (!= buf sbuf) (sys-void munmap buf cap)) (set! buf nbuf) (set! cap ncap)))) (let* ((rem i64 (- cap n)) (want i64 (if (u> rem 65536) 65536 rem)) (rc i64 (sys pread64 fd (+ buf n) want pos))) (if (== rc -4) (continue)) (if (== rc 0) (progn (if (!= got 0) (sys-void lseek fd pos 0)) (break))) (if (< rc 0) (if (and (== got 0) (== buf sbuf)) (progn (set! done_seek 0) (break)) (progn (sys-void lseek fd pos 0) (set! got 0) (break)))) (set! got 1) (let ((hit i64 (sar (val->i64 (call \"rt_w1x_find_byte_sse\" (i64->ptr buf) n (+ n rc) 10)) 3))) (if (>= hit 0) (progn (sys-void lseek fd (+ pos (+ (- hit n) 1)) 0) (set! n hit) (break))) (set! n (+ n rc)) (set! pos (+ pos rc))))))))) (portable (progn))) (if (== done_seek 0) (while (== 1 1) (if (== n cap) (progn (if (u>= cap 16777216) (progn (set! lim (call \"rt_w1s_rl_lookahead\" fd)) (break))) (let* ((ncap i64 (if (== cap 4096) 65536 (shl cap 1))) (nbuf i64 (call \"rt_w1s_mmap_anon\" ncap 0))) (if (<= nbuf 0) (progn (if (!= buf sbuf) (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0) (sys-void munmap buf cap))) (call-void \"rt_w1s_io_err\") (ret (nil)))) (call-void \"rt_w1f_u8_copy_avx\" nbuf buf n) (store i64 (i64->ptr (+ tc 88)) 0 nbuf) (store i64 (i64->ptr (+ tc 312)) 0 ncap) (if (!= buf sbuf) (sys-void munmap buf cap)) (set! buf nbuf) (set! cap ncap)))) (let ((rc i64 (sys read fd (+ buf n) 1))) (if (== rc -4) (continue)) (if (== rc 0) (break)) (if (< rc 0) (progn (set! got 0) (break))) (set! got 1) (if (== (zext i64 (load i8 (i64->ptr buf) n)) 10) (break)) (set! n (+ n 1))))) (if (== lim 3) (progn (if (!= buf sbuf) (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0) (sys-void munmap buf cap))) (call-void \"rt_w1s_rl_poison\" ctx) (call-void \"rt_fatal_str\" (data \"rt_d_w1s_rl_toolarge\")) (ret (nil)))) (if (== lim 4) (set! got 0)) (if (== got 0) (progn (if (!= buf sbuf) (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0) (sys-void munmap buf cap))) (ret (nil)))) (if (and (!= lim 2) (and (> n 0) (== (zext i64 (load i8 (i64->ptr buf) (- n 1))) 13))) (set! n (- n 1))) (let ((s val (call \"rt_w1s_str_from_buf\" buf n))) (if (!= buf sbuf) (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0) (sys-void munmap buf cap))) (ret s))))")))
+
 ;; Part 6 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 2 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-06 ()
   (let ((unmap-bc (xa-air-rt-w1s-tc-unmap 'buf 'cap nil)))
     (list
-      (xa-air-rt-tmpl-s3 '(routine "rt_w1s_fd_read_line" ((fd i64) (ctx i64)) -> (val)
+      (xa-air-rt-tmpl-subst '(routine "rt_w1s_fd_read_line" ((fd i64) (ctx i64)) -> (val)
                   (let ((tc i64 (tc-load base)))
                     (if (and (== ctx 0) (!= (load i64 (i64->ptr (sym-addr "rt_rl_stdin_poison")) 0) 0))
              (progn (call-void "rt_fatal_str" (data "rt_d_w1s_rl_toolarge")) (ret (nil))))
+                    (impl (aarch64-os (progn)) (aarch64 $__3) (portable (progn)))
                     $__0
                     (let ((buf i64 (call "rt_w1s_mmap_anon" 65536 0)))
                       (if (<= buf 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
@@ -545,8 +452,12 @@
                         (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
                    (if (or (u> used_sb mlft) (u> (+ cap (and (+ n 24) -8)) (- mlft used_sb)))
                      (progn ($@ $__2) (call-void "rt_sandbox_mem_err") (ret (nil))))))
-                        (let ((s val (call "rt_w1s_str_from_buf" buf n))) ($@ $__2) (ret s)))))) '($__0 $__1 $__2) (xa-air-rt-w1s-sb-mem-chk 65536 '(progn (call-void "rt_sandbox_mem_err") (ret (nil)))) (xa-air-rt-w1s-sb-mem-chk '(+ cap ncap)
-                          (xa-air-rt-tmpl-s1 '(progn ($@ $__0) (call-void "rt_sandbox_mem_err") (ret (nil))) '$__0 unmap-bc)) unmap-bc)
+                        (let ((s val (call "rt_w1s_str_from_buf" buf n))) ($@ $__2) (ret s)))))) '($__0 $__1 $__2 $__3)
+        (list (xa-air-rt-w1s-sb-mem-chk 65536 '(progn (call-void "rt_sandbox_mem_err") (ret (nil))))
+              (xa-air-rt-w1s-sb-mem-chk '(+ cap ncap)
+                (xa-air-rt-tmpl-s1 '(progn ($@ $__0) (call-void "rt_sandbox_mem_err") (ret (nil))) '$__0 unmap-bc))
+              unmap-bc
+              (xa-air-rt-w1s-fd-read-line-a64-form)))
       '(routine "rt_b_read_line" () -> (val) (call-void "rt_w1s_chk_cap" 1)
          (tailcall "rt_w1s_fd_read_line" 0 0)))))
 
@@ -580,7 +491,7 @@
                    (if (> slen 0)
                      (impl
                        (aarch64-os (memcpy (i64->ptr p) (i64->ptr (+ sobj 16)) slen))
-                       (aarch64 (call-void "rt_w1f_u8_copy_avx" p (+ sobj 16) slen))
+                       (aarch64 (call-void "rt_w1f_u8_copy_fast" p (+ sobj 16) slen))
                        (portable (memcpy (i64->ptr p) (i64->ptr (+ sobj 16)) slen))))
                    (set! p (+ p slen)))
                  (if (== (and el 7) 5)
@@ -691,7 +602,7 @@
                    (progn (store i64 pp (- totb 8) 0)
                      (impl
                        (aarch64-os (memcpy (i64->ptr (+ raw 16)) (i64->ptr sbuf) r))
-                       (aarch64 (call-void "rt_w1f_u8_copy_avx" (+ raw 16) sbuf r))
+                       (aarch64 (call-void "rt_w1f_u8_copy_fast" (+ raw 16) sbuf r))
                        (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr sbuf) r)))))
                  (ret (i64->val (or raw 5))))))
                     (let* ((sz i64 (and (+ max_n 4095) -4096)) (tc i64 (tc-load base))) $__0
@@ -780,13 +691,24 @@
           (aarch64
             (if (>= slen 16)
               (let ((p ptr (i64->ptr base)) (vz (vec i8 16) (vzero (vec i8 16))))
-                (while (<= (+ i 32) slen)
-                  (if (!= (vred min (veq (vumin (vload (vec i8 16) p i) (vload (vec i8 16) p (+ i 16))) vz)) 0) (ret 1))
-                  (set! i (+ i 32)))
+                (while (<= (+ i 64) slen)
+                  (let* ((v0 (vec i8 16) (vload (vec i8 16) p i))
+                         (v1 (vec i8 16) (vload (vec i8 16) p (+ i 16)))
+                         (v2 (vec i8 16) (vload (vec i8 16) p (+ i 32)))
+                         (v3 (vec i8 16) (vload (vec i8 16) p (+ i 48))))
+                    (if (!= (vred min (veq (vumin (vumin v0 v1) (vumin v2 v3)) vz)) 0) (ret 1)))
+                  (set! i (+ i 64)))
+                (if (<= (+ i 32) slen)
+                  (progn
+                    (if (!= (vred min (veq (vumin (vload (vec i8 16) p i) (vload (vec i8 16) p (+ i 16))) vz)) 0) (ret 1))
+                    (set! i (+ i 32))))
                 (if (<= (+ i 16) slen)
                   (progn
                     (if (!= (vred min (veq (vload (vec i8 16) p i) vz)) 0) (ret 1))
-                    (set! i (+ i 16)))))))
+                    (set! i (+ i 16))))
+                (if (< i slen)
+                  (if (!= (vred min (veq (vload (vec i8 16) p (- slen 16)) vz)) 0) (ret 1)))
+                (ret 0))))
           (portable (progn)))
         (while (<= (+ i 8) slen)
           (let ((q i64 (load i64 (i64->ptr (+ base i)) 0)))
@@ -1225,7 +1147,7 @@
   \"rt_w1s_ux_unlock\")(ret -1))(store i64 sp 24 2)(set! base(load i64 sp 8))(call-void\"rt_w1s_ux_unlock\")
   (let*((bp ptr(i64->ptr base))($x2 cur_req(zext i64(load-acq i32 bp 32))rs(zext i64(load-acq i32 bp 44))))(
   $x11(or(!=(and(zext i64(load-acq i32 bp 12))1)0)(u> cur_req 2147483647)(!= rs cur_req))(call-void
-  \"rt_w1s_shm_release\"idx 1)(ret -1))(if(> rlen 0)(impl(aarch64-os(memcpy(i64->ptr(+ base(and reqw 4294967295)))(i64->ptr(+ ro 16))rlen))(aarch64(call-void\"rt_w1f_u8_copy_avx\"(+ base(and reqw 4294967295))(+ ro 16)rlen))(portable(memcpy(i64->ptr(+ base(and reqw 4294967295)))(i64->ptr(+ ro 16))rlen))))(store-rel i32 bp 36(trunc i32 rlen))($x9(new_req(and(+ cur_req 1)2147483647))(store i64 sp
+  \"rt_w1s_shm_release\"idx 1)(ret -1))(if(> rlen 0)(impl(aarch64-os(memcpy(i64->ptr(+ base(and reqw 4294967295)))(i64->ptr(+ ro 16))rlen))(aarch64(call-void\"rt_w1f_u8_copy_fast\"(+ base(and reqw 4294967295))(+ ro 16)rlen))(portable(memcpy(i64->ptr(+ base(and reqw 4294967295)))(i64->ptr(+ ro 16))rlen))))(store-rel i32 bp 36(trunc i32 rlen))($x9(new_req(and(+ cur_req 1)2147483647))(store i64 sp
   56 new_req)(store-rel i32 bp 32(trunc i32 new_req))(fence)($x12(zext i64(load-acq i32 bp 40))(sys-void
   futex(+ base 32)1 1 0 0 0))(ret idx))))))))")
     (parse-s "rt_w1s_shm_call_wait" (($x7 idx spin_iters deadline_ns)) (i64) (attrs noguard)
@@ -1260,7 +1182,7 @@
   \"rt_str_alloc\"rlen)))(sp ptr(i64->ptr ent))(bp ptr(i64->ptr base)))(call-void\"rt_w1s_ux_lock\")($x11(or
   (!=(load i64 sp 0)hi)(!=(load i64 sp 24)0))(call-void\"rt_w1s_ux_unlock\")(ret(nil)))($x11(or(!=(zext i64(
   load-acq i32 bp 32))want)(!=(and(zext i64(load-acq i32 bp 44))2147483647)want))(call-void
-  \"rt_w1s_ux_unlock\")(ret(nil)))(store i64 sp 24 2)(call-void\"rt_w1s_ux_unlock\")(impl(aarch64-os(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr(+ base(and respw 4294967295)))rlen))(aarch64(call-void\"rt_w1f_u8_copy_avx\"(+(-(val->i64 out)2)16)(+ base(and respw 4294967295))rlen))(portable(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr(+ base(and respw 4294967295)))rlen)))(call-void\"rt_w1s_shm_release\"idx 0)(ret
+  \"rt_w1s_ux_unlock\")(ret(nil)))(store i64 sp 24 2)(call-void\"rt_w1s_ux_unlock\")(impl(aarch64-os(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr(+ base(and respw 4294967295)))rlen))(aarch64(call-void\"rt_w1f_u8_copy_fast\"(+(-(val->i64 out)2)16)(+ base(and respw 4294967295))rlen))(portable(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr(+ base(and respw 4294967295)))rlen)))(call-void\"rt_w1s_shm_release\"idx 0)(ret
   out))))")
     (parse-s "rt_b_shm_ring_call" ((h val) (req val) (timeout_ms val)) (val) nil
       "(routine\"rt_b_shm_ring_call\"((h val)(req val)(timeout_ms val))->(val)(let((idx i64(call
