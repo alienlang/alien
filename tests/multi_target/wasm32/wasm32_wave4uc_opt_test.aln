@@ -5,6 +5,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import mt_test_helpers :only (wasi-short-write-imports-js))
 
 ;; Discover `node` on PATH or vetted `$HOME/bin`, rejecting invalid non-empty `ALIEN_NODE` overrides hard.
 (def- find-node () -> (? str) (!io !fs-ro !exec)
@@ -579,7 +580,8 @@
        "if (mode === '--epi' && (epiR64.size === 0 || epiRetCall < 16)) { console.error('EPI AUDIT FAIL:', { epiR64: epiR64.size, epiRetCall }); process.exit(2); }\n"
        "const mod = new WebAssembly.Module(bytes);\n"
        "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
-       "const inst = new WebAssembly.Instance(mod, wasi.getImportObject());\n"
+       (wasi-short-write-imports-js)
+       "const inst = new WebAssembly.Instance(mod, imports);\n"
        "const rc = wasi.start(inst);\n"
        "const memBytes = inst.exports.memory.buffer.byteLength;\n"
        "if (mode !== '--epi' && mode !== '--epi-notc' && mode !== '--epi-o1' && !(memBytes > 268435456)) { console.error('MEM PAGES AUDIT FAIL byteLength=' + memBytes); process.exit(2); }\n"

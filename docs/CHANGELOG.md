@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity
   (`T1 == T2 == T3 == T4 == T8 == T16 == scalar`), exact sequential first-error order, wave-bounded per-worker

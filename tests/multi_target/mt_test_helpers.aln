@@ -25,7 +25,18 @@
     u16-le nul-cstr enc-u16 zero-bytes words-to-bytes a64-movz a64-movk a64-emit a64-bl a64-movz-masked a64-load-imm
     a64-assert-eq a64-start-s elf-find-sec count-und run-a64-nostdlib wasm-uleb missing-wasm-tools find-in-safe-dirs
     unmap-range live-bytes page-round android-bad-needles llvm-extra-dirs vk-kernel-names section-named
-    required-targets)
+    required-targets wasi-short-write-imports-js)
+
+  ;; Node 22.23.4 can crash in host GC inside the native fd_write callback with Wasm on stack.
+  ;; A JS import avoids that path; cap writes to keep it cold (Wave-4U prints one line in two writes).
+  (def wasi-short-write-imports-js () -> str
+    (cat "const imports = wasi.getImportObject();\n"
+         "const write = imports.wasi_snapshot_preview1.fd_write;\n"
+         "let writes = 0;\n"
+         "imports.wasi_snapshot_preview1.fd_write = (fd, iovs, len, nwritten) => {\n"
+         "  if (++writes > 16) throw new Error('short WASI fixture exceeded fd_write budget');\n"
+         "  return write(fd, iovs, len, nwritten);\n"
+         "};\n"))
 
   ;; ---- Environment, paths and tool discovery ----
 

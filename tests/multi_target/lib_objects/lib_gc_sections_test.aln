@@ -10,6 +10,8 @@
 ;;;      and explicit `ARM64_RELOC_BRANCH26` on every cross-atom `B`/`BL`
 ;;;   4. DWARF `-g` (`llvm-dwarfdump --verify No errors.`), Section 6.3 `qualify.aln --obj`, and fail-closed CLI guards.
 
+(import binfmt_wire :as wire)
+(import result :as r)
 (import sh :as sh)
 (import str :as s)
 (import opt_soundness_kit :only (compiler-call))
@@ -1164,31 +1166,116 @@
            (keep (or (null prev) (fx> (fx- hi lo) (fx- (cdr prev) (car prev))))))
       (dw-sp-bounds-map spv (fx+ i 1) n (if keep (put m nm (cons lo hi)) m)))))
 
-;; Single O(N) reverse pass over ascending `rv` (`(off . name)` pairs) tracking `(cur-off, next-gt-off)` so `N`
-;; equal-address aliases resolve their strictly greater upper bound in O(1) per entry (Sol NEW-MED-2).
-(def- macho-def-bounds-rev ((rv (vec any)) (i i64) (cur-off i64) (next-gt i64) (m any)) -> any
-  (if (fx< i 0) m
-    (let* ((p (at rv i)) (lo (car p))
-           (ng1 (if (and (fx>= cur-off 0) (fx< lo cur-off)) cur-off next-gt))
-           (m1 (if (has m (cdr p)) m (put m (cdr p) (cons lo ng1)))))
-      (macho-def-bounds-rev rv (fx- i 1) lo ng1 m1))))
+;; Read the attribute/form pairs of one fixture abbreviation, or nil on truncation.
+(def- dw-fixture-abbrev-attrs ((ab str) (p i64) (end i64) (acc any)) -> any
+  (if (fx> (fx+ p 2) end) nil
+    (let ((attr (byte ab p)) (form (byte ab (fx+ p 1))))
+      (cond ((and (fx= attr 0) (fx= form 0)) (cons (fx+ p 2) (reverse acc)))
+        ((or (fx= attr 0) (fx= form 0) (fx>= attr 128) (fx>= form 128)) nil)
+        (t (dw-fixture-abbrev-attrs ab (fx+ p 2) end (cons (cons attr form) acc)))))))
 
-;; Build `sym-name -> (lo . hi)` function bounds from sorted `__text` defs `rv` and `__text` size `tsz`.
-(def- macho-def-bounds ((rv (vec any)) (tsz i64)) -> any
-  (macho-def-bounds-rev rv (fx- (vec-len rv) 1) -1 tsz (map)))
+;; Index the fixture's single DWARF 4 abbreviation table by code.
+(def- dw-fixture-abbrevs ((ab str) (p i64) (end i64) (m any)) -> any
+  (if (fx>= p end) nil
+    (let ((code (byte ab p)))
+      (cond ((fx= code 0) (if (fx= (fx+ p 1) end) m nil))
+        ((or (fx>= code 128) (has m code) (fx> (fx+ p 3) end)) nil)
+        (t (let ((tag (byte ab (fx+ p 1))) (fields (dw-fixture-abbrev-attrs ab (fx+ p 3) end nil)))
+             (if (or (fx>= tag 128) (fx> (byte ab (fx+ p 2)) 1) (null fields)) nil
+               (dw-fixture-abbrevs ab (car fields) end (put m code (cons tag (cdr fields)))))))))))
 
-;; Compare every function's ordered logical-instruction branch target sequence between baseline and split Mach-O64.
-(def- macho-target-parity-ex ((base-b str) (gc-b str) (base-di str) (gc-di str)) -> (vec i64)
-  (let* ((sb (macho-sym-info base-b)) (sg (macho-sym-info gc-b))
-         (mb (at sb 2)) (mg (at sg 2))
-         (rmb (macho-b26-map base-b (at mb 2) 0 (at mb 3) (map)))
-         (rmg (macho-b26-map gc-b (at mg 2) 0 (at mg 3) (map)))
-         (rvb (at sb 1)) (rvg (at sg 1))
-         (spb (dw-parse-subprogs base-di)) (spg (dw-parse-subprogs gc-di))
-         (fbb (if (fx> (vec-len spb) 0) (dw-sp-bounds-map spb 0 (vec-len spb) (map)) (macho-def-bounds rvb (at mb 1))))
-         (fbg (if (fx> (vec-len spg) 0) (dw-sp-bounds-map spg 0 (vec-len spg) (map)) (macho-def-bounds rvg (at mg 1)))))
-    (macho-parity-loop (map-keys fbg) base-b gc-b (at mb 0) (at mg 0)
-      (at sb 0) (at sg 0) rmb rmg spb spg rvb rvg fbb fbg (map) (map) (map) 0 0)))
+;; Decode fixture forms inside the CU; the checked ULEB reader returns (value . next-offset).
+(def- dw-fixture-form ((b str) (p i64) (end i64) (form i64)) -> any
+  (let ((width (case form ((1 7) 8) (5 2) ((6 14 19 23) 4) ((11 12) 1) (else 0))))
+    (cond ((fx= form 25) (cons 1 p))
+      ((fx> width 0)
+           (if (fx<= (fx+ p width) end) (cons (rd-le b p (fx- width 1) 0) (fx+ p width)) nil))
+      ((or (fx= form 15) (fx= form 24))
+       (match (wire/read-uleb128-u32 b p end)
+         ((r/Err _) nil)
+         ((r/Ok v)
+          (if (fx= form 15) v
+            (let ((next (fx+ (car v) (cdr v))))
+              (if (fx<= next end) (cons 0 next) nil))))))
+      (t nil))))
+
+;; Walk a DIE's fields, keeping only `strp` name, address low_pc and offset high_pc for subprograms.
+(def- dw-fixture-die ((b str) (p i64) (end i64) (fields any) (sp bool) (abstract bool) (name i64) (lo i64) (size i64)) -> any
+  (if (null fields) (vec p abstract name lo size)
+    (let* ((field (car fields)) (attr (car field)) (form (cdr field)) (v (dw-fixture-form b p end form)))
+      (if (or (null v) (and sp (fx= attr 85))) nil
+        (dw-fixture-die b (cdr v) end (cdr fields) sp (or abstract (and sp (fx= attr 32)))
+          (if (and sp (fx= attr 3) (fx= form 14)) (car v) name)
+          (if (and sp (fx= attr 17) (fx= form 1)) (car v) lo)
+          (if (and sp (fx= attr 18) (fx= form 6)) (car v) size))))))
+
+;; Read the concrete subprogram spans from a CU. Mach-O fixture low PCs are section-relative addends.
+(def- dw-fixture-spans ((di str) (ds str) (ab any) (p i64) (end i64) (text-size i64) (acc any)) -> any
+  (if (fx= p end) acc
+    (let* ((code (byte di p)) (decl (get ab code)))
+      (cond ((fx= code 0) (dw-fixture-spans di ds ab (fx+ p 1) end text-size acc))
+        ((null decl) 'invalid)
+        (t (let* ((sp (fx= (car decl) 46))
+                  (die (dw-fixture-die di (fx+ p 1) end (cdr decl) sp nil -1 -1 -1)))
+             (cond ((null die) 'invalid)
+               ((or (not sp) (and (at die 1) (fx= (at die 3) -1) (fx= (at die 4) -1)))
+                (dw-fixture-spans di ds ab (at die 0) end text-size acc))
+               (t (let ((name (at die 2)) (lo (at die 3)) (size (at die 4)))
+                    (if (or (fx< name 0) (fx>= name (len ds)) (fx= (byte ds name) 0)
+                            (fx< lo 0) (fx<= size 0) (fx> lo (fx- text-size size))) 'invalid
+                      (dw-fixture-spans di ds ab (at die 0) end text-size
+                        (cons (cons lo (vec lo (fx+ lo size) (cstr ds name (len ds)))) acc))))))))))))
+
+;; Walk DWARF32 v4 CUs that use the fixture's 8-byte addresses and first abbreviation table.
+(def- dw-fixture-cus ((di str) (ds str) (ab any) (p i64) (end i64) (text-size i64) (acc any)) -> any
+  (cond ((fx= p end) acc)
+    ((or (fx> (fx+ p 11) end) (not (fx= (u16 di (fx+ p 4)) 4))
+         (not (fx= (u32 di (fx+ p 6)) 0)) (not (fx= (byte di (fx+ p 10)) 8))) 'invalid)
+    (t (let ((next (fx+ (fx+ p 4) (u32 di p))))
+         (if (or (fx<= next (fx+ p 11)) (fx> next end)) 'invalid
+           (let ((sp (dw-fixture-spans di ds ab (fx+ p 11) next text-size acc)))
+             (if (eq sp 'invalid) sp (dw-fixture-cus di ds ab next end text-size sp))))))))
+
+;; Read one bounded DWARF section from the compiled fixture, or "" if absent.
+(def- macho-fixture-dw-section ((b str) (name str)) -> str
+  (let* ((n (if (and (fx>= (len b) 104) (fx= (u32 b 0) 4277009103) (fx= (u32 b 32) 25)) (u32 b 96) 0))
+         (q (if (and (fx> n 0) (fx<= (fx+ 104 (fx* n 80)) (len b)))
+              (s8c-macho-find-sec b 104 0 n "__DWARF" name) -1)))
+    (if (fx< q 0) ""
+      (let ((off (u32 b (fx+ q 48))) (size (rd-u64 b (fx+ q 40))))
+        (if (or (fx<= size 0) (fx> off (fx- (len b) size))) "" (sub b off (fx+ off size)))))))
+
+;; Reject overlapping ranges, including low_pc addends that all collapse to zero after a relocation format change.
+(def- dw-fixture-disjoint-p ((spans any) (prev-end i64)) -> bool
+  (if (null spans) t
+    (let ((span (cdr (car spans))))
+      (and (fx>= (at span 0) prev-end) (dw-fixture-disjoint-p (cdr spans) (at span 1))))))
+
+;; Read fixture .debug_info spans (the library DWARF reader covers .debug_line, not DIEs).
+;; Mach-O symtab ranges are not interchangeable: l_xa_* names number layout-dependent labels.
+(def- macho-fixture-spans ((b str)) -> (vec any)
+  (let* ((di (macho-fixture-dw-section b "__debug_info"))
+         (ds (macho-fixture-dw-section b "__debug_str"))
+         (ab (macho-fixture-dw-section b "__debug_abbrev"))
+         (abbrevs (dw-fixture-abbrevs ab 0 (len ab) (map)))
+         (sp (if (null abbrevs) 'invalid (dw-fixture-cus di ds abbrevs 0 (len di) (s8c-macho-sec-size b "__TEXT" "__text") nil))))
+    (if (eq sp 'invalid) (vec)
+      (let ((sorted (macho-sort-pairs sp)))
+        (if (dw-fixture-disjoint-p sorted 0) (apply vec (dw-sp-vals sorted nil)) (vec))))))
+
+;; Compare exact branch sequences using the original DWARF spans, even when testing a mutated symbol table.
+(def- macho-target-parity-ex ((base-b str) (gc-b str) (spb (vec any)) (spg (vec any))) -> (vec i64)
+  ;; Both real fixtures have over 200 concrete subprograms, including the runtime.
+  (if (or (fx< (vec-len spb) 200) (fx< (vec-len spg) 200)) (vec 0 -1)
+    (let* ((sb (macho-sym-info base-b)) (sg (macho-sym-info gc-b))
+           (mb (at sb 2)) (mg (at sg 2))
+           (rmb (macho-b26-map base-b (at mb 2) 0 (at mb 3) (map)))
+           (rmg (macho-b26-map gc-b (at mg 2) 0 (at mg 3) (map)))
+           (rvb (at sb 1)) (rvg (at sg 1))
+           (fbb (dw-sp-bounds-map spb 0 (vec-len spb) (map)))
+           (fbg (dw-sp-bounds-map spg 0 (vec-len spg) (map))))
+      (macho-parity-loop (map-keys fbg) base-b gc-b (at mb 0) (at mg 0)
+        (at sb 0) (at sg 0) rmb rmg spb spg rvb rvg fbb fbg (map) (map) (map) 0 0))))
 
 ;; Memoize BOTH `macho-fn-b26-ids` per `(lo, hi)` span in `cb`/`cg` AND the comparison outcome `(ok . n_edges)` per
 ;; `(kb . kg)` span pair in `cmp` so `N` equal-address aliases over `E` branches run in strict O(N + E) (zero repeated
@@ -1439,19 +1526,19 @@
              (kg-b (if kok (read-file k-gc) ""))
              (ok-leaf-sc (and (fx> (len kg-b) 64) (elf-leaf-note-self-consistent-p kg-b (elf-secs kg-b))))
              (ib-b (read-ok ribg ios-bg)) (ig-b (read-file ios-g))
-             (ib-di (dd-out dd "--debug-info" ios-bg (rc-ok ribg))) (ig-di (dd-out dd "--debug-info" ios-g t))
-             (mp-ok (if (fx> (len ib-b) 64) (macho-target-parity-ex ib-b ig-b ib-di ig-di) (vec 0 9)))
+             (mp-ok (macho-target-parity-ex ib-b ig-b (macho-fixture-spans ib-b) (macho-fixture-spans ig-b)))
              (sb-b (read-ok rsb sb-o)) (sg-b (read-ok rsg sg-o))
-             (sb-di (dd-out dd "--debug-info" sb-o (rc-ok rsb))) (sg-di (dd-out dd "--debug-info" sg-o (rc-ok rsg)))
-             (mp-same-ok (if (and (fx> (len sb-b) 64) (fx> (len sg-b) 64)) (macho-target-parity-ex sb-b sg-b sb-di sg-di) (vec 0 9)))
+             (sb-sp (macho-fixture-spans sb-b)) (sg-sp (macho-fixture-spans sg-b))
+             (mp-same-ok (macho-target-parity-ex sb-b sg-b sb-sp sg-sp))
+             (mp-control (macho-target-parity-ex sg-b sg-b sg-sp sg-sp))
              (sg-swap (if (fx> (len sg-b) 64) (macho-swap-two-b26 sg-b "_same-a.lambda0" "_same-b.lambda1") ""))
              (sg-int (if (fx> (len sg-b) 64) (macho-mutate-internal-b26 sg-b) ""))
              (sg-alt (if (fx> (len sg-b) 64) (macho-mutate-b26-sym sg-b "_same-a.lambda0" nil) ""))
              (sg-shf (if (fx> (len sg-b) 64) (macho-mutate-b26-sym sg-b "_same-a.lambda0" t) ""))
-             (mp-swap (if (fx> (len sg-swap) 64) (macho-target-parity-ex sb-b sg-swap sb-di sg-di) (vec 0 0)))
-             (mp-int (if (fx> (len sg-int) 64) (macho-target-parity-ex sb-b sg-int sb-di sg-di) (vec 0 0)))
-             (mp-alt (if (fx> (len sg-alt) 64) (macho-target-parity-ex sb-b sg-alt sb-di sg-di) (vec 0 0)))
-             (mp-shf (if (fx> (len sg-shf) 64) (macho-target-parity-ex sb-b sg-shf sb-di sg-di) (vec 0 0)))
+             (mp-swap (if (fx> (len sg-swap) 64) (macho-target-parity-ex sg-b sg-swap sg-sp sg-sp) (vec 0 0)))
+             (mp-int (if (fx> (len sg-int) 64) (macho-target-parity-ex sg-b sg-int sg-sp sg-sp) (vec 0 0)))
+             (mp-alt (if (fx> (len sg-alt) 64) (macho-target-parity-ex sg-b sg-alt sg-sp sg-sp) (vec 0 0)))
+             (mp-shf (if (fx> (len sg-shf) 64) (macho-target-parity-ex sg-b sg-shf sg-sp sg-sp) (vec 0 0)))
              (er-mb (if (and (rc-ok rerb) (stringp dd)) (dw-parse-var-locs (dd-out dd "--debug-info" er-b t)) (map)))
              (er-mg (if (and (rc-ok rerg) (stringp dd)) (dw-parse-var-locs (dd-out dd "--debug-info" er-g t)) (map)))
              (er-loc-ok (when-dd dd (rc-ok rerb) (rc-ok rerg) (fx>= (map-len er-mb) 30) (dw-locs-eq-p er-mb er-mg)))
@@ -1469,12 +1556,17 @@
                    (ok-leaf-sc ".note.alien.leaf ALNLEAF1 records in split ELF64 are self-consistent (text_sec_idx names real .text.* matching .symtab)")
                    ((and (fx>= (at mp-ok 0) 20) (fx= (at mp-ok 1) 0)
                          (fx>= (at mp-same-ok 0) 10) (fx= (at mp-same-ok 1) 0)
+                         (fx>= (at mp-control 0) 10) (fx= (at mp-control 1) 0)
                          (fx> (len sg-swap) 64) (fx> (at mp-swap 1) 0)
                          (fx> (len sg-int) 64) (fx> (at mp-int 1) 0)
                          (fx> (len sg-alt) 64) (fx> (at mp-alt 1) 0)
                          (fx> (len sg-shf) 64) (fx> (at mp-shf 1) 0))
                     (cat "Mach-O64 BRANCH26 per-site offset+target identity matches baseline across " (str (at mp-ok 0)) " edges (0 bad; A<->B swap: " (str (at mp-swap 1)) ", internal l_xa: " (str (at mp-int 1)) ", alt-entry +8: " (str (at mp-alt 1)) ", site-shift +4: " (str (at mp-shf 1)) ")")
-                    (cat "ok=" (str mp-ok) " same-ok=" (str mp-same-ok) " swap=" (str mp-swap) " int=" (str mp-int) " alt=" (str mp-alt) " shf=" (str mp-shf)))
+                    (if (or (fx< (at mp-ok 1) 0) (fx< (at mp-same-ok 1) 0))
+                      (cat "unsupported or incomplete DWARF spans in "
+                        (if (fx< (at mp-ok 1) 0) "multi-export fixture" "same-prefix fixture"))
+                      (cat "ok=" (str mp-ok) " same-ok=" (str mp-same-ok) " control=" (str mp-control) " swap=" (str mp-swap)
+                        " int=" (str mp-int) " alt=" (str mp-alt) " shf=" (str mp-shf))))
                    ((when-dd dd (fx>= m-es 10))
                     (cat "Mach-O64 -g __debug_line splits sequences per primary atom (" (str m-es) " end_sequence markers)") (str m-es)))))
         (s8c-r4-synth-chk alien wd dd od env-p (s8c-r3-synth-chk wd dd f1))))))
