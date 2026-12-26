@@ -123,18 +123,16 @@
             ((s7# !f64-vec) (,op s6# ,adj (fx+ b# 6) x#)))
        (,op s7# ,adj (fx+ b# 7) x#)))
 
-  ;; 0-BCE 6-GP-param zero-spill 4-vertex (32-edge) scatter over contiguous degree-8 [u, end) into >=65536-lane out.
+  ;; 0-BCE 6-GP-param zero-spill 2-vertex (16-edge) scatter over contiguous degree-8 [u, end) into >=65536-lane out.
   (def- rank-deg8-fast-64k ((out !f64-vec) (scale f64) (adj i32-vec) (cur &f64-vec)
                             (u i64) (end i64) (delta i64)) -> !f64-vec
     (cond
       ((fx< (f64-vec-len out) 65536) (rank-deg8-fast out scale adj cur u end delta))
-      ((fx>= (fx+ u 3) end) (rank-deg8-fast out scale adj cur u end delta))
+      ((fx>= (fx+ u 1) end) (rank-deg8-fast out scale adj cur u end delta))
       (t (let* ((base (fx+ delta (fxshl u 3)))
-                ((o1 !f64-vec) (scatter8 scatter-at-64k out adj base (f64* scale (f64-vec-ref cur u))))
-                ((o2 !f64-vec) (scatter8 scatter-at-64k o1 adj (fx+ base 8) (f64* scale (f64-vec-ref cur (fx+ u 1)))))
-                ((o3 !f64-vec) (scatter8 scatter-at-64k o2 adj (fx+ base 16) (f64* scale (f64-vec-ref cur (fx+ u 2))))))
-           (rank-deg8-fast-64k (scatter8 scatter-at-64k o3 adj (fx+ base 24) (f64* scale (f64-vec-ref cur (fx+ u 3))))
-             scale adj cur (fx+ u 4) end delta)))))
+                ((o1 !f64-vec) (scatter8 scatter-at-64k out adj base (f64* scale (f64-vec-ref cur u)))))
+           (rank-deg8-fast-64k (scatter8 scatter-at-64k o1 adj (fx+ base 8) (f64* scale (f64-vec-ref cur (fx+ u 1))))
+             scale adj cur (fx+ u 2) end delta)))))
 
   ;; Copies the first n lanes of padded rank vector src into an exact length-n output f64-vec.
   (def- trim-f64-vec ((src f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -337,7 +335,7 @@
                       (t (pull-w-row init-v scl in-src in-w lo hi)))))
         (ppr-pull-strip in-off in-src in-w scl pref base unit v0 (fx+ v 1) v1 hi (f64-vec-set out (fx- v v0) y)))))
 
-  ;; Inline 1-edge local-tile scatter from packed i32 (u<<16)|v into L1d-resident strip out[v - v0] from >=65536-lane scale.
+  ;; Inline 1-edge local-tile scatter from packed i32 (u<<16)|v into exact-length L1d strip out[v - v0] from >=65536-lane scale.
   (defmacro tile-step-local (out scale edges p v0)
     `(let* ((e# (i32-vec-ref ,edges ,p))
             (v# (fx- (fxand e# 65535) ,v0))
@@ -366,20 +364,22 @@
     (if (fx>= i vlen) out
       (scaled-offset (f64-vec-set out i (f64* c (f64-vec-ref pref (fx+ v0 i)))) c pref v0 (fx+ i 1) vlen)))
 
-  ;; Builds exclusive tile offsets in both tile-off[0..nt] and scatter cursor cur[0..nt), then packs tedges.
+  ;; Builds exclusive tile offsets in both tile-off[0..nt] and 32-slot scatter cursor cur[0..nt), then packs tedges.
   (def- tile-prefix-pack! ((toff !i32-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec)
                            (i i64) (nt i64) (n i64) (acc i64)) -> (values i32-vec i32-vec)
     (if (fx>= i nt)
-      (values (i32-vec-set toff nt acc) (tile-pack-edges! (i32-vec-make (i32-vec-len adj) 0) cur off adj 0 n 0 0))
+      (values (i32-vec-set toff nt acc) (tile-pack-edges! (i32-vec-make (i32-vec-len adj) 0) cur off adj 0 n 0 0 0))
       (let ((c (i32-vec-ref toff i)))
         (tile-prefix-pack! (i32-vec-set toff i acc) (i32-vec-set cur i acc) off adj (fx+ i 1) nt n (fx+ acc c)))))
 
-  ;; Builds contiguous L1d-tiled packed edge array tedges[0..m) AND tile boundaries tile-off[0..nt] once before PageRank.
-  (def- build-tile-edges-with-off ((off &i32-vec) (adj &i32-vec) (n i64)) -> (values i32-vec i32-vec)
+  ;; Builds L1d-tiled edge array tedges[0..m) and tile-off[0..nt]; aborts early when max-tile > 0 and hottest tile > max-tile.
+  (def- build-tile-edges-with-off ((off &i32-vec) (adj &i32-vec) (n i64) (max-tile i64)) -> (values i32-vec i32-vec)
     (let* ((m (i32-vec-len adj))
            (nt (fx+ (fxshr (fx- n 1) 11) 1))
            ((cnt !i32-vec) (tile-count-edges! (i32-vec-make (fx+ nt 1) 0) adj 0 m)))
-      (tile-prefix-pack! cnt (i32-vec-make nt 0) off adj 0 nt n 0)))
+      (if (and (fx> max-tile 0) (fx> (max-i32-val cnt 0 nt 0) max-tile))
+        (values (i32-vec-make 0 0) (i32-vec-make 0 0))
+        (tile-prefix-pack! cnt (i32-vec-make 32 0) off adj 0 nt n 0))))
 
   ;; @opt-hot Copies f64-vec src[i..cnt) into dst[pos+i..pos+cnt) in a PWF loop.
   (def- copy-f64-into! ((dst !f64-vec) (src &f64-vec) (pos i64) (i i64) (cnt i64)) -> !f64-vec
@@ -398,18 +398,18 @@
       (let ((t0 (fxshr (i32-vec-ref adj p) 11)))
         (tile-count-edges! (i32-vec-set cnt t0 (fx+ (i32-vec-ref cnt t0) 1)) adj (fx+ p 1) m))))
 
-  ;; Stably partitions CSR edges (u -> v) into contiguous 2048-vertex L1d tiles packed as i32 (u<<16)|v (0-ULP CSR order!).
+  ;; Stably partitions CSR edges (u -> v) into contiguous 2048-vertex L1d tiles packed as signed i32 (u<<16)|v (0-ULP CSR order!).
   (def- tile-pack-edges! ((tedges !i32-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec)
-                          (u i64) (n i64) (p i64) (hi i64)) -> i32-vec
+                          (u i64) (n i64) (p i64) (hi i64) (u16s i64)) -> i32-vec
     (cond
       ((fx< p hi)
-       (let* ((v (i32-vec-ref adj p)) (t0 (fxshr v 11)) (pos (i32-vec-ref cur t0))
-              (raw (fxor (fxshl (fx- u 1) 16) v))
-              (pk (if (fx>= raw 2147483648) (fx- raw 4294967296) raw)))
-         (tile-pack-edges! (i32-vec-set tedges pos pk) (i32-vec-set cur t0 (fx+ pos 1))
-           off adj u n (fx+ p 1) hi)))
+       (let* ((v (i32-vec-ref adj p)) (t0 (fxand (fxshr v 11) 31)) (pos (i32-vec-ref cur t0)))
+         (tile-pack-edges! (i32-vec-set tedges pos (fxor u16s v)) (i32-vec-set cur t0 (fx+ pos 1))
+           off adj u n (fx+ p 1) hi u16s)))
       ((fx>= u n) tedges)
-      (t (tile-pack-edges! tedges cur off adj (fx+ u 1) n hi (i32-vec-ref off (fx+ u 1))))))
+      (t (let* ((u16 (fxshl u 16))
+                (us (if (fx>= u16 2147483648) (fx- u16 4294967296) u16)))
+           (tile-pack-edges! tedges cur off adj (fx+ u 1) n hi (i32-vec-ref off (fx+ u 1)) us)))))
 
   ;; 8-wide AVX-512 vmulpd + vdivpd precomputation of scale[u] = (alpha * cur[u]) / safe-d[u] (0-ULP bit-exact IEEE-754!).
   (def- fill-scale-div! ((out !f64-vec) (cur &f64-vec) (sd &f64-vec) (alpha f64) (i i64) (n i64)) -> !f64-vec
@@ -452,8 +452,7 @@
         (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx)
           (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0 0))))
 
-  ;; Executes one full PageRank step (parallel L1d-tiled push, parallel pull-CSR, or sequential tiled/deg8/weighted push).
-  ;; Executes one parallel PageRank step (parallel L1d-tiled push or parallel pull-CSR, delegating fallback to seq).
+  ;; Executes one parallel PageRank step (parallel 0-BCE L1d-tiled push or parallel pull-CSR, delegating fallback to seq).
   (def- rank-step-scatter-par ((ctx RankCtx) (n i64) (cur &f64-vec) (nxt !f64-vec) (scl f64-vec)) -> !f64-vec
     (let* ((dang (rankctx-dang ctx))
            (dm (dangling-b 0.0 0.0 dang cur 0 (len dang)))
@@ -679,34 +678,37 @@
                        (let* ((use-d8 (fx>= (fx- rhi rlo) 8))
                               (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
                               (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
-                              (use-tile (and pad64 (fx>= m 32768) (fx< (fxshl (fx- dhi dlo) 3) n)))
-                              (use-pull (and (not use-tile) (fx>= m 65536) (fx>= n 2048) (<= pull-cells mc)))
-                              (vlen (if (and pad64 (not use-pull)) 65600 n))
-                              ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
-                                                (scaled (f64-vec-make vlen 0.0) 1.0 p 0 n)))
-                              (safe-d (cond
-                                        ((or use-tile (and use-pull unit)) (build-safe-d-off! (f64-vec-make n 1.0) off 0 n))
-                                        (use-pull (build-safe-d-w! (f64-vec-make n 1.0) d 0 n))
-                                        (t (f64-vec-make 0 0.0)))))
+                              (try-tile (and pad64 (<= (fx+ m 64) mc)
+                                             (if use-d8 (and (fx>= n 24576) (fx>= m 65536)) (fx>= m 32768)))))
                          (bind ((toff i32-vec) (tedges i32-vec))
-                           (if use-tile (build-tile-edges-with-off off adj n) (values (i32-vec-make 0 0) (i32-vec-make 0 0)))
-                           (bind ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec))
-                             (if use-pull (build-in-csr off adj w n)
-                               (values (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
-                             (let* ((nb (if (fx>= m 524288) 16 8))
-                                    (nt (if use-tile (fx- (i32-vec-len toff) 1) 0))
-                                    (t-rgs0 (if (and use-tile (fx>= m 65536) (fx>= nt 8))
-                                              (make-nnz-ranges toff nt (if (fx< nb nt) nb nt)) (vec)))
-                                    (t-rgs (if (fx>= (len t-rgs0) 4) t-rgs0 (vec)))
-                                    (in-rgs (if use-pull (make-nnz-ranges in-off n nb) (vec)))
-                                    (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
-                                           dlo dhi ddelta tedges safe-d toff t-rgs in-off in-src in-w in-rgs)))
-                               (cond
-                                 ((or (fx> (len t-rgs) 0) (fx> (len in-rgs) 0))
-                                  (rank-iter-fast-par n ctx 1 cur (f64-vec-make vlen 0.0) nil))
-                                 ((fx>= n 64)
-                                  (rank-iter-fast-seq n ctx 1 cur (f64-vec-make vlen 0.0) nil))
-                                 (t (rank-iter n ctx 1 cur (f64-vec-make n 0.0))))))))))
+                           (if try-tile (build-tile-edges-with-off off adj n (if use-d8 (fx/ m 6) 0))
+                             (values (i32-vec-make 0 0) (i32-vec-make 0 0)))
+                           (let* ((use-tile (fx> (i32-vec-len toff) 1))
+                                  (use-pull (and (not use-tile) (fx>= m 65536) (fx>= n 2048) (<= pull-cells mc)))
+                                  (vlen (if (and pad64 (not use-pull)) 65600 n))
+                                  ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
+                                                    (scaled (f64-vec-make vlen 0.0) 1.0 p 0 n)))
+                                  (safe-d (cond
+                                            ((or use-tile (and use-pull unit)) (build-safe-d-off! (f64-vec-make n 1.0) off 0 n))
+                                            (use-pull (build-safe-d-w! (f64-vec-make n 1.0) d 0 n))
+                                            (t (f64-vec-make 0 0.0)))))
+                             (bind ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec))
+                               (if use-pull (build-in-csr off adj w n)
+                                 (values (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+                               (let* ((nb (if (fx>= m 524288) 16 8))
+                                      (nt (if use-tile (fx- (i32-vec-len toff) 1) 0))
+                                      (t-rgs0 (if (and use-tile (fx>= m 65536) (fx>= nt 8))
+                                                (make-nnz-ranges toff nt (if (fx< nb nt) nb nt)) (vec)))
+                                      (t-rgs (if (fx>= (len t-rgs0) 4) t-rgs0 (vec)))
+                                      (in-rgs (if use-pull (make-nnz-ranges in-off n nb) (vec)))
+                                      (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
+                                             dlo dhi ddelta tedges safe-d toff t-rgs in-off in-src in-w in-rgs)))
+                                 (cond
+                                   ((or (fx> (len t-rgs) 0) (fx> (len in-rgs) 0))
+                                    (rank-iter-fast-par n ctx 1 cur (f64-vec-make vlen 0.0) nil))
+                                   ((fx>= n 64)
+                                    (rank-iter-fast-seq n ctx 1 cur (f64-vec-make vlen 0.0) nil))
+                                   (t (rank-iter n ctx 1 cur (f64-vec-make n 0.0)))))))))))
                    (r/Err "graph: preferences have zero mass")))))))
 
   ;; Standard PageRank supplies uniform teleportation weights (pure sequential, zero pool linkage).
