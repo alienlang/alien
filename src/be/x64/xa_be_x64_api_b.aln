@@ -1799,7 +1799,7 @@
                              ((not (null pgo-lo)) pgo-lo)
                              (t (xa-be-x64-r3-latch-fallthrough (xa-be-x64-order-shallow-dag emit-ord0 blks air-l-fn) blks air-l-fn))))
              (leaf-plan (xa-be-leaf-c-abi-plan data-map))
-             (xcands (if (and (not (null td)) (xa-tgt-win64-abi-p td) (not (null (xa-be-leaf-ctx-of data-map)))) '(5 4 3 2 1 0) nil))
+             (xcands (if (and (not (null td)) (xa-tgt-win64-abi-p td) (or (xa-w64-td-p td) (not (null (xa-be-leaf-ctx-of data-map))))) '(5 4 3 2 1 0) nil))
              (fmode0 (if (not (null leaf-plan)) 'force-frame 'try-frameless))
              (fr00 (xa-be-x64-fr-with-xmm-cands (xa-be-x64-fr-with-scratch (xa-be-x64-build-frame-opts air-l-fn mfn ra-res vrep-m fmode0) target) xcands))
              (al0 (xa-be-remat-spilled-allocas ra-res fr00 air-l-fn mfn vmap target
@@ -1961,13 +1961,13 @@
              (dm (if no-rodata-p (put dm0 'xa-fs-no-rodata t) dm0))
              (td (if (and no-rodata-p (xa-cmod-mt-opts cmod)) (xa-cmod-target-desc cmod) nil))
              (funcs (xa-air-ipa-svnm-tag-fns-x64 (xa-air-mod-funcs air-l-mod) fn-lbl-map))
-             (target (xa-air-ra-target-x64))
+             (target (if (xa-w64-td-p td) (xa-air-ra-target-win64-fs) (xa-air-ra-target-x64)))
              (sv-m (xa-be-x64-compute-sv-lbls funcs fn-lbl-map))
              (o2-p (xa-cmod-o2-strict-p cmod))
              (nhr-ctx (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx-o2 funcs target o2-p))))
         (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) dm
           (xa-pgo-cmod-with-noguard cmod funcs) fast-ra-p check-p target
-          sv-m (xa-be-x64-compute-nogc-fns-o2 funcs o2-p) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx))
+          sv-m (xa-be-x64-compute-nogc-fns-o2 funcs o2-p) nhr-ctx (if (or fast-ra-p (xa-w64-td-p td)) nil (xa-be-x64-ipra-init funcs nhr-ctx))
           keep-call-trap-p td nil)))))
 ;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege, check, and `keep-call-trap-p` flags.
 (def- xa-be-x64-compile-mod-full-opts-ex (air-l-mod fn-lbl-map cmod fast-ra-p allow-priv-p verify-p check-p keep-call-trap-p)

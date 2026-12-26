@@ -1377,9 +1377,10 @@
 ;; Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
 ;; rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
 (def xa-be-x64-tier2-out-bytes (x)
-  (if (and (pairp x) (eq (car x) 'air-fn) (xa-air-w13b-ends-with-p (xa-air-fn-name x) "_rmv6"))
-    0
-    (xa-be-x64-tier2-out-bytes-tgt x (xa-air-ra-target-x64))))
+  (cond
+    ((and (pairp x) (eq (car x) 'air-fn) (xa-air-w13b-ends-with-p (xa-air-fn-name x) "_rmv6")) 0)
+    ((xa-w64-fn-p x) (xa-w64-out-bytes x))
+    (t (xa-be-x64-tier2-out-bytes-tgt x (xa-air-ra-target-x64)))))
 
 ;; True when x86-64 MIR list `xs` loads any incoming Tier-2 parameter from `[rbp + disp]` (`disp >= 16`).
 (def- xa-be-x64-ir-has-tier2-in-p (xs)
@@ -1404,7 +1405,7 @@
 (def xa-be-x64-tier2-in-p (x)
   (if (and (pairp x) (eq (car x) 'air-fn) (xa-air-w13b-ends-with-p (xa-air-fn-name x) "_rmv6"))
     nil
-    (xa-be-x64-tier2-in-p-tgt x (xa-air-ra-target-x64))))
+    (xa-be-x64-tier2-in-p-tgt x (if (xa-w64-fn-p x) (xa-air-ra-target-win64-fs) (xa-air-ra-target-x64)))))
 
 ;; Split entry parameters under a `raw-f64-v2` layout `lay` into `(reg-pairs extras has-extra-p t2-loads)`.
 (def- xa-be-x64-entry-split-v2 (params pos lay loc-map vmap live-m target reg-pairs extras t2-loads has-ex)
@@ -1438,19 +1439,20 @@
          (xa-be-x64-entry-split-v2 (cdr params) (fx+ pos 1) lay loc-map vmap live-m target
            reg-pairs extras t2-loads has-ex))))))
 
-;; Emit loads for incoming Tier-2 stack parameters from `[rbp + 16 + 8*j]` into their RA locations.
-(def xa-be-x64-load-tier2-params (t2-loads fr st)
+;; Emit loads for incoming Tier-2 stack parameters from `[rbp + base + 8*j]` into their RA locations (`base` is 16, or
+;; 48 on freestanding Win64, above the 32-byte home space).
+(def xa-be-x64-load-tier2-params (t2-loads fr base st)
   (if (null t2-loads)
     st
     (let* ((it (car t2-loads))
            (j (car it))
            (xloc (xa-be-x64-resolve-loc (cdr it) fr))
-           (disp (fx+ 16 (fx* 8 j)))
+           (disp (fx+ base (fx* 8 j)))
            (st1 (cond
                   ((eq (car xloc) 'xmm) (xa-be-x64-emit (list 95 (cdr xloc) 5 disp) st))
                   ((eq (car xloc) 'gpr) (xa-be-x64-emit (list 2 (cdr xloc) 5 disp) st))
                   (t (->> st (xa-be-x64-emit (list 2 11 5 disp)) (xa-be-x64-store-gpr xloc 11))))))
-      (xa-be-x64-load-tier2-params (cdr t2-loads) fr st1))))
+      (xa-be-x64-load-tier2-params (cdr t2-loads) fr base st1))))
 
 ;; Emit entry parameter copies for a `raw-f64-v2` function (Tier-1 XMM8..14 + Tier-2 `[rbp + 16 + 8*j]`).
 (def xa-be-x64-emit-entry-params-v2 (air-fn ra-res loc-map vmap fr target clo-self-vids st)
@@ -1469,7 +1471,7 @@
       (->> st
         (xa-be-x64-emit-parcopy-movs movs fr)
         (xa-be-x64-load-extra-params has-extra-p extras fr)
-        (xa-be-x64-load-tier2-params t2-loads fr)))))
+        (xa-be-x64-load-tier2-params t2-loads fr (if (xa-air-ra-tgt-win64-fs-p target) 48 16))))))
 
 ;; Split call arguments `args` under layout `lay` into `(reg-pairs imm-regs extras n-extra-qwords t2-stores)`.
 (def- xa-be-x64-split-call-args-lay (args pos lay vmap loc-map target reg-pairs imm-regs extras max-e t2-stores)
@@ -1500,14 +1502,15 @@
          (xa-be-x64-split-call-args-lay (cdr args) (fx+ pos 1) lay vmap loc-map target
            reg-pairs imm-regs extras max-e t2-stores))))))
 
-;; Store Tier-2 call arguments into `[rsp + 8*j]` using only scratch `r11` (before Tier-1/ABI register parcopy).
-(def- xa-be-x64-store-tier2-args (t2-stores loc-map vmap fr data-map st)
+;; Store Tier-2 call arguments into `[rsp + base + 8*j]` using only scratch `r11` (before Tier-1/ABI register parcopy);
+;; `base` is 0, or the 32-byte home space on freestanding Win64.
+(def- xa-be-x64-store-tier2-args (t2-stores base loc-map vmap fr data-map st)
   (if (null t2-stores)
     st
     (let* ((it (car t2-stores))
            (j (car it))
            (op (cdr it))
-           (disp (fx* 8 j))
+           (disp (fx+ base (fx* 8 j)))
            (var-p (eq (xa-air-v-op-tag op) 'var))
            (xloc (if var-p (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) nil))
            (st1 (cond
@@ -1519,7 +1522,7 @@
                    (->> st
                      (xa-be-x64-load-op-gpr op 11 loc-map vmap fr nil data-map)
                      (xa-be-x64-emit (list 3 4 disp 11)))))))
-      (xa-be-x64-store-tier2-args (cdr t2-stores) loc-map vmap fr data-map st1))))
+      (xa-be-x64-store-tier2-args (cdr t2-stores) base loc-map vmap fr data-map st1))))
 
 ;; Set up arguments for a direct call or tailcall carrying `(attr abi ...)`: extras -> Tier-2 `[rsp+8j]` -> parcopy.
 (def xa-be-x64-emit-abi-args-setup (ins args extra-pairs valtbl loc-map vmap fr data-map td is-tail-p st)
@@ -1537,7 +1540,7 @@
              (t2-stores (nth 4 sp))
              (st1 (->> st
                     (xa-be-x64-store-extra-call-args extras n-qwords loc-map vmap fr data-map)
-                    (xa-be-x64-store-tier2-args t2-stores loc-map vmap fr data-map)))
+                    (xa-be-x64-store-tier2-args t2-stores (if (xa-air-ra-tgt-win64-fs-p target) 32 0) loc-map vmap fr data-map)))
              (movs (if (null reg-pairs) nil (xa-be-x64-resolve-parcopy-fr reg-pairs fr))))
         (if (and (pairp movs) (eq (car movs) 'err))
           (error (cat "ABI call parcopy error: " (nth 1 movs)))

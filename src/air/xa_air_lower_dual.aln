@@ -1097,9 +1097,10 @@
     (t (xa-air-int-conv-atom-p conv tag))))
 ;; True when RA target `target` is AArch64.
 (def- xa-air-int-a64-p (target) (and (vecp target) (equal (xa-air-ra-tgt-name target) "aarch64")))
-;; True when RA target `target` is Windows x64 (`xmm0..xmm5` only).
+;; True when RA target `target` is hosted Windows x64 (`xmm0..xmm5` only); the freestanding Win64 target, which has its
+;; own positional layout, is not (see `xa-air-ra-tgt-win64-fs-p`).
 (def xa-air-int-win64-p (target)
-  (and (vecp target) (equal (xa-air-ra-tgt-name target) "x86-64")
+  (and (vecp target) (equal (xa-air-ra-tgt-name target) "x86-64") (not (xa-air-ra-tgt-win64-fs-p target))
        (fx<= (xa-list-len (xa-air-ra-tgt-fp target)) 6)))
 ;; True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout).
 (def- xa-air-int-has-simd-p (reps)
@@ -1198,6 +1199,16 @@
         (t
          (xa-air-int-arg-entries-fs-stack (cdr reps) target fcap gcap (fx+ gidx 1) fidx (fx+ t2idx 1)
            (cons (list 'tier2 t2idx) acc)))))))
+;; Freestanding Win64 positional entries: slot 0..3 takes `rcx/rdx/r8/r9` or `xmm0..xmm3`, slot N >= 4 is `(tier2 N-4)`.
+(def- xa-air-int-arg-entries-w64 (reps target pos acc)
+  (if (null reps)
+    (cons acc (if (fx> pos 4) (fx- pos 4) 0))
+    (let ((rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (car reps)))))
+      (xa-air-int-arg-entries-w64 (cdr reps) target (fx+ pos 1)
+        (cons (cond ((fx>= pos 4) (list 'tier2 (fx- pos 4)))
+                    ((or (eq rk 'fp) (eq rk 'simd)) (list 'fp (nth pos (xa-air-ra-tgt-fp target))))
+                    (t (list 'gpr pos)))
+              acc)))))
 ;; Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
 ;; `raw-f64-v2`, `raw-mv`, `fs-stack`, or a list of conventions). SIMD params or Win64 keep legacy argument layout.
 (def xa-air-int-arg-layout (target conv preps rreps)
@@ -1209,6 +1220,7 @@
          (fcap (if v2-p (xa-air-int-fp-v2-count target) (xa-air-int-fp-arg-count target)))
          (fret-cap (xa-air-int-fp-arg-count target))
          (ares (cond
+                 ((xa-air-ra-tgt-win64-fs-p target) (xa-air-int-arg-entries-w64 preps target 0 nil))
                  (fstk-p (xa-air-int-arg-entries-fs-stack preps target fcap (xa-air-int-gpr-arg-count target) 0 0 0 nil))
                  (v2-p (xa-air-int-arg-entries-v2 preps target fcap (xa-air-int-gpr-arg-count target) 0 0 0 0 nil))
                  (t (cons (xa-air-int-arg-entries preps target 0 0 0 nil) 0))))

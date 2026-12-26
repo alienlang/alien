@@ -1739,6 +1739,10 @@
                 (bytes-concat (list tdef rtype emit "(" pstr ");\n")))
           lines-acc)))))
 
+;; Compiler test for the hidden-visibility pragmas; a Windows COFF header (`hidden-p` = `w64`) also skips `clang-cl`,
+;; which has no ELF visibility.
+(def- xa-fs-p3-vis-if (hidden-p)
+  (if (eq hidden-p 'w64) "#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)\n" "#if defined(__GNUC__) || defined(__clang__)\n"))
 ;; Build `--emit-header` text supporting optional `--emit-struct-defs` language-guarded C99/C11/C++20 struct definitions.
 (def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p)
   (let* ((pub (xa-fs-pub-leaves-pub leaves))
@@ -1756,10 +1760,10 @@
                        nil))
          (all-fn-m (xa-fs-hdr-fn-set-pub pub macro-m))
          (vis-push (if hidden-p
-                     (list "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n")
+                     (list (cat (xa-fs-p3-vis-if hidden-p) "#pragma GCC visibility push(hidden)\n#endif\n\n"))
                      nil))
          (vis-pop (if hidden-p
-                    "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
+                    (cat "\n" (cat (xa-fs-p3-vis-if hidden-p) "#pragma GCC visibility pop\n#endif\n\n"))
                     "\n"))
          (proto-lines (xa-fs-p3-hdr-protos pub macro-m all-fn-m macro-m size-t-p a64-p nil)))
     (bytes-concat

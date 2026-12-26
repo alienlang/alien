@@ -686,7 +686,7 @@ The register allocator and frame builder implement R1-R4; the front end never th
   resets the GC save slots to `nil` after receiving its results. An `f64` loop variable that a cold slow
   path (such as a packed setter's FBIP fallback) crosses therefore stays in an XMM or D register instead of
   being spilled for its whole lifetime. Before allocation, the x86-64 RA also marks loop-exit call blocks
-  `cold` ([`xa-air-ra-xc-mark-exit-calls`](../src/air/xa_air_ra.aln#L1863)): a call block that no loop
+  `cold` ([`xa-air-ra-xc-mark-exit-calls`](../src/air/xa_air_ra.aln#L1872)): a call block that no loop
   contains, that every path from the entry reaches through a loop (so it runs at most once per invocation),
   and that reads a raw (`f64` or raw integer) value from outside the exit region after its first call has
   its calls turned into cold safepoints when such blocks hold at most two calls in all (blocks ending in
@@ -882,13 +882,13 @@ Instruction selection runs **before** register allocation and produces target MI
 - **Loop-weighted spill costs and eviction:** every operand, block parameter and edge-copy end of a vreg
   costs its block's weight ([`xa-air-ra-compute-weights-tgt`](../src/air/xa_air_ra_alloc.aln#L963)): 1 in a
   cold block, else `10^(min(d, 4) + 1)` at natural-loop nesting depth `d`
-  ([`xa-air-ra-loop-depths`](../src/air/xa_air_ra.aln#L1587); a loop with several latches counts once, and
+  ([`xa-air-ra-loop-depths`](../src/air/xa_air_ra.aln#L1596); a loop with several latches counts once, and
   an exit path laid out inside a loop counts not at all). When no candidate register is free, the scan first
   moves a lone blocking occupant to another register of its own pool that stays free for the occupant's
   whole life ([`xa-air-ra-lx-reloc-pick`](../src/air/xa_air_ra_live.aln#L2711), for example a `val` into a
   free root register). Failing that, it evicts the occupant with the lowest spill cost per register time it
   frees from the current position, provided that density is no higher than the interval's and its cost is at
-  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2495)); a fixed-register
+  most twice the interval's ([`xa-air-ra-evict-one-w`](../src/air/xa_air_ra.aln#L2504)); a fixed-register
   hint is only a preference and shields no occupant. Inside loops where the raws and the `val`s live across
   no call or safepoint outnumber the registers raws may use, a `val` takes the root registers first
   ([`xa-air-ra-raw-pressure-maxp`](../src/air/xa_air_ra_alloc.aln#L1251)), leaving the caller-saved
@@ -897,7 +897,7 @@ Instruction selection runs **before** register allocation and produces target MI
   sharing its register.
 - Block-parameter edges become parallel copies on MIR edges, resolved by a class-partitioned, cycle-safe
   resolver using the reserved temp. Edge-copy partner maps (`ein`/`eout`) guide coalescing
-  ([`xa-air-ra-lx-partner-pick`](../src/air/xa_air_ra.aln#L2098)): among the registers of already allocated
+  ([`xa-air-ra-lx-partner-pick`](../src/air/xa_air_ra.aln#L2107)): among the registers of already allocated
   partners that fit the interval (its candidate class, unclobbered at its crossed positions, free over its
   live ranges), the allocator prefers the one whose copies carry the largest total edge weight, each copy
   weighing its source block's spill weight (so a loop backedge outranks the preheader copy and a hot join
@@ -908,9 +908,9 @@ Instruction selection runs **before** register allocation and produces target MI
   in-place tag mask) prefers its source's register on both targets, AArch64 three-address ALU and float ops
   prefer their first, then second operand's register (soft hints, taken only when the interval fits there,
   that is when the operand dies at the update)
-  ([`xa-air-ra-a64-hint-kind`](../src/air/xa_air_ra.aln#L2138)), and on AArch64 (no two-address ties) an
+  ([`xa-air-ra-a64-hint-kind`](../src/air/xa_air_ra.aln#L2147)), and on AArch64 (no two-address ties) an
   edge-copy partner outranks those soft hints. When an interval's own hints fail, a lookahead hint
-  ([`xa-air-ra-lx-chain-partner-core`](../src/air/xa_air_ra.aln#L2436)) takes the register of the block parameter
+  ([`xa-air-ra-lx-chain-partner-core`](../src/air/xa_air_ra.aln#L2445)) takes the register of the block parameter
   that a value tied to it (transitively) is copied into. An interval live across a call or cold safepoint
   prefers a callee-saved edge-copy partner over a caller-saved tie (no save-plan traffic around the call),
   and a free register that would be a fresh callee-saved one gives way to a free callee-saved register
@@ -927,7 +927,7 @@ Instruction selection runs **before** register allocation and produces target MI
   sign-extended imm32 on x86-64, one `movz`/`movn` on AArch64) is cloned right before each of its uses when
   its value is live across a call or safepoint, so it takes no root register, GC slot or spill store.
   `f64` constants (`(l.bitcast (type f64) (i bits))`) that one register instruction rebuilds are
-  rematerialized too ([`xa-air-ra-remat-f64-p`](../src/air/xa_air_ra.aln#L2113)): `+0.0` on both targets
+  rematerialized too ([`xa-air-ra-remat-f64-p`](../src/air/xa_air_ra.aln#L2122)): `+0.0` on both targets
   (`pxor`, `movi`) and every AArch64 `fmov` 8-bit immediate; before allocation only on x86-64, which has no
   callee-saved FP register, while AArch64 keeps such a constant in a callee-saved FP register unless the
   scan spills it. If the linear scan still spills such a constant, the function is lowered once more with

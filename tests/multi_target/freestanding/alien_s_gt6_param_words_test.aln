@@ -13,9 +13,9 @@
 ;;;      with harness SP checks, static MIR 16-byte frame alignment checks, and ISR x12 preservation,
 ;;;      plus aarch64-linux.
 ;;;   4. Apple Mach-O64 (`aarch64-apple-none` & `aarch64-apple-ios --minos 15.0`) structural + 0 x18/0 x28 + MIR audit.
-;;;   5. Ordinary Alien `--lib` multi-param regression (non-Typed-Alien-S; `--alien-s` fails closed on Win64/Wasm32),
+;;;   5. Ordinary Alien `--lib` multi-param regression (non-Typed-Alien-S; `--alien-s` fails closed on Wasm32),
 ;;;      including live x86-64 C execution and live Node.js Wasm32 instantiation & call returning 471.
-;;;   6. Fail-closed negative checks & positive controls: 17 flattened words, Win64 & Wasm32 `--alien-s` rejection,
+;;;   6. Fail-closed negative checks & positive controls: 17 flattened words, Wasm32 `--alien-s` rejection,
 ;;;      forged-dump IR-verifier negatives pinning out-store validation, span-clean hazards, incoming bounds &
 ;;;      entry-copy reconstruction across direct FP, SP, and FP/SP-derived pointers (x86-64 & AArch64), outgoing
 ;;;      full/32-bit/frame-aliased overwrites, conditional & 8w fs-stack & missing-tier2-v1 tail branches,
@@ -535,7 +535,7 @@
         (gt6-check (cat tgt " " opt " Mach-O flat bin 0 x18 / 0 x28") (a64-scan-words-clean-p bb 0 (len bb))))
       t)))
 
-;; Test 3: Ordinary Alien `--lib` multi-param regression (non-Typed-Alien-S; `--alien-s` fails closed on Win64/Wasm32),
+;; Test 3: Ordinary Alien `--lib` multi-param regression (non-Typed-Alien-S; `--alien-s` fails closed on Wasm32),
 ;; including live x86-64 C execution and live Node.js Wasm32 instantiation & invocation returning 471.
 (def- test-ordinary-lib-regression ((alien str) (dir str)) -> bool (!io !fs !exec)
   (let* ((cc (or (sh/which "cc") "/usr/bin/cc"))
@@ -709,9 +709,9 @@
        "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"cal10\") (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack)) "
        "(layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 gpr 6) (7 i64 gpr 7) (8 i64 tier2 0) (9 i64 tier2 1)) 2 0 (entry-copy 5 6 (0 \"a8\" 5 0) (1 \"a9\" 5 1)) (calls))))\n"))
 
-;; Test 4a: Frontend fail-closed negatives (17 words, Win64 & Wasm32 --alien-s).
+;; Test 4a: Frontend fail-closed negatives (17 words, Wasm32 --alien-s) with the Win64 `--alien-s` 16-word positive.
 (def- test-neg-front ((alien str) (dir str) (mod-f str)) -> bool (!io !fs !exec)
-  (let ((f17a (cat dir "/neg17a.aln")) (f17b (cat dir "/neg17b.aln")) (f17c (cat dir "/neg17c.aln")))
+  (let ((f17a (cat dir "/neg17a.aln")) (f17b (cat dir "/neg17b.aln")) (f17c (cat dir "/neg17c.aln")) (f16 (cat dir "/w64-16.aln")))
     (write-file f17a "(def f17 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64)) -> i64 (return a0))\n")
     (write-file f17b "(def f17s ((a (slice u8)) (b (slice u8)) (c (slice u8)) (d (slice u8)) (e (slice u8)) (f (slice u8)) (g (slice u8)) (h (slice u8)) (k i64)) -> i64 (return k))\n")
     (write-file f17c "(def f17p ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (p (ptr u8))) -> i64 (return a0))\n")
@@ -721,8 +721,13 @@
       (list alien "--target" "aarch64-none" "--file" f17b "--out-obj" (cat dir "/n2.o")))
     (gt6-fail "reject 16 i64 + 1 ptr (17 words)" "exceeds 16"
       (list alien "--target" "x86-64-none" "--file" f17c "--out-obj" (cat dir "/n3.o")))
-    (gt6-fail "reject Win64 --alien-s (fail closed)" "--alien-s is not supported on target"
-      (list alien "--alien-s" "--target" "x86-64-windows" "--file" mod-f "--out-obj" (cat dir "/n4.obj")))
+    (gt6-fail "reject an interrupt leaf on Win64 --alien-s" "interrupt and FPU-transfer attributes are not supported"
+      (list alien "--alien-s" "--target" "x86-64-windows" "--file" mod-f "--out-obj" (cat dir "/n4a.obj")))
+    (write-file f16 (s/replace-all (read-file mod-f) "(attrs isr)" ""))
+    (gt6-ok "Win64 --alien-s accepts up to 16 words (--verify-ir)"
+      (list alien "--alien-s" "--target" "x86-64-windows" "--verify-ir" "--file" f16 "--out-obj" (cat dir "/n4.obj")))
+    (gt6-fail "reject 17 i64 words on Win64 --alien-s" "exceeds 16"
+      (list alien "--alien-s" "--target" "x86-64-windows" "--file" f17a "--out-obj" (cat dir "/n4b.obj")))
     (gt6-fail "reject Wasm32 --alien-s (fail closed)" "--alien-s is not supported on target"
       (list alien "--alien-s" "--target" "wasm32-unknown-unknown" "--file" mod-f "--out-obj" (cat dir "/n5.wasm")))
     t))

@@ -130,6 +130,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   sockets it answers a request as soon as its last byte arrives, without waiting for a newline. LSP positions clamp
   at the end of CRLF lines. `alien-test` runs the self-checks of Phase 0 on Windows, takes a drive or share path for
   `--work-dir`, and lists the other phases as skipped. `--version` finds its package however the program was started.
+- [Typed Alien-S](alien-s.md#windows-x64-objects) now compiles to Windows x64 objects with
+  `--alien-s --target x86-64-windows`. Leaves follow the Microsoft calling convention, carry unwind records, and can be
+  exported from a DLL. The IR verifier checks the machine code and the finished object. The tests compile and verify
+  the audio leaves and the shared shim leaves at every optimization level. They also run separate test leaves under Wine,
+  whose results match Linux.
 - **Web media SDK, many large pictures on one object:** a second 12 MP progressive JPEG or lossless WebP no longer stops
   `AlienMediaWasm` at the heap limit. A call that finds the heap full of earlier results runs again in a new instance,
   at most once per call. Twenty 12 MP pictures in a row equal the results of new objects, with linear memory flat and

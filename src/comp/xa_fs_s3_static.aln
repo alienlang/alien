@@ -417,7 +417,7 @@
 ;; `cfg` is the validated freestanding configuration vector; `leaves` the source leaf metadata.
 (def xa-fs-s3-prepare (forms cfg leaves)
   (let* ((td (vec-ref cfg 0)) (isa (vec-ref cfg 1)) (is-wasm (equal isa "wasm32"))
-         (okind (cond (is-wasm 'wasm) ((xa-tgt-apple-p td) 'macho) (t 'elf)))
+         (okind (cond (is-wasm 'wasm) ((xa-tgt-apple-p td) 'macho) ((xa-tgt-coff-p td) 'coff) (t 'elf)))
          (aapi (vec-ref cfg 32))
          (tsan-p (and (fx> (vec-len cfg) 42) (not (null (vec-ref cfg 42)))))
          (wasm-at-p (and (fx> (vec-len cfg) 43) (not (null (vec-ref cfg 43)))))
@@ -1141,8 +1141,9 @@
 
 ;; Seed `(mask . stack-ptr-p)` of the GPR argument words carrying a slice/pointer base, from leaf param specs `ps`
 ;; (`(name kind)`, kind a scalar type, `slice-ro`/`slice-mut`/`(slice ...)`, or `(ptr ...)`); `regs` are the unused
-;; argument registers and `stk` records a pointer word passed on the stack.
-(def- xa-fs-s3-sc-seeds (ps regs m stk)
+;; argument registers and `stk` records a pointer word passed on the stack. With `w64` (Win64 positional slots) an FP
+;; parameter also uses up one register.
+(def- xa-fs-s3-sc-seeds (ps regs m stk w64)
   (if (not (pairp ps))
     (cons m stk)
     (let* ((k (nth 1 (car ps)))
@@ -1151,10 +1152,10 @@
            (ptr-p (or sl-p (and (pairp k) (eq (car k) 'ptr))))
            (r (if (pairp regs) (car regs) -1)))
       (cond
-        (fp-p (xa-fs-s3-sc-seeds (cdr ps) regs m stk))
-        (ptr-p (xa-fs-s3-sc-seeds (cdr ps) (if (pairp regs) (if sl-p (cdr (cdr regs)) (cdr regs)) nil)
-                 (fxor m (if (xa-fs-s3-in-p m r) 0 (xa-fs-s3-rb r))) (or stk (fx< r 0))))
-        (t (xa-fs-s3-sc-seeds (cdr ps) (if (pairp regs) (cdr regs) nil) m stk))))))
+        (fp-p (xa-fs-s3-sc-seeds (cdr ps) (if (and w64 (pairp regs)) (cdr regs) regs) m stk w64))
+        (ptr-p (xa-fs-s3-sc-seeds (cdr ps) (if (pairp regs) (if (and sl-p (pairp (cdr regs))) (cdr (cdr regs)) (cdr regs)) nil)
+                 (fxor m (if (xa-fs-s3-in-p m r) 0 (xa-fs-s3-rb r))) (or stk (fx< r 0)) w64))
+        (t (xa-fs-s3-sc-seeds (cdr ps) (if (pairp regs) (cdr regs) nil) m stk w64))))))
 
 ;; Frame-slot key of base register `b` and displacement `d`.
 (def- xa-fs-s3-sc-key (b d) (cat (str b) ":" (str d)))
@@ -1162,7 +1163,8 @@
 ;; Add register `r` to mask `m` when `v` is true.
 (def- xa-fs-s3-sc-add (m r v) (if (and v (not (xa-fs-s3-in-p m r))) (fxor m (xa-fs-s3-rb r)) m))
 
-;; One x86-64 may-set step: `(cons mask slot-set)` after `ins` (`stk` admits incoming stack pointer arguments).
+;; One x86-64 may-set step: `(cons mask slot-set)` after `ins`. A true `stk` admits incoming stack pointer arguments at
+;; `[rbp + 16]` and above; a number is the first incoming `rsp` displacement of a Win64 frame.
 (def- xa-fs-s3-sc-x64 (ins m sm stk)
   (let* ((op (car ins)) (n (xa-list-len ins))
          (i1 (if (fx>= n 2) (nth 1 ins) -1)) (i2 (if (fx>= n 3) (nth 2 ins) -1)) (i3 (if (fx>= n 4) (nth 3 ins) -1)))
@@ -1175,7 +1177,7 @@
       (148 (cons (xa-fs-s3-sc-add m i1 (or (xa-fs-s3-in-p m i2) (xa-fs-s3-in-p m i3))) sm))
       ((76 145) (cons (xa-fs-s3-sc-add m i2 (xa-fs-s3-in-p m i3)) sm))
       (3 (cons m (if (and (or (equal i1 4) (equal i1 5)) (xa-fs-s3-in-p m i3)) (put sm (xa-fs-s3-sc-key i1 i2) t) sm)))
-      (2 (cons (xa-fs-s3-sc-add m i1 (or (has sm (xa-fs-s3-sc-key i2 i3)) (and stk (equal i2 5) (numberp i3) (fx>= i3 16)))) sm))
+      (2 (cons (xa-fs-s3-sc-add m i1 (or (has sm (xa-fs-s3-sc-key i2 i3)) (and stk (numberp i3) (if (numberp stk) (and (equal i2 4) (fx>= i3 stk)) (and (equal i2 5) (fx>= i3 16)))))) sm))
       ((4 9 11 12 31 32 33 34 35 36 59 0 5 6 7 8 10 13 18 19 20 21 22 28 51 60 75 39 41 43 45 136 142 144 188 190 248 389)
        (cons m sm))
       (else
@@ -1346,12 +1348,39 @@
 ;; Scrub mask of one leaf: may-set registers it writes, minus the GPR return lanes of `tys`, restricted to caller-saved GPRs.
 ;; The written set reads an FP destination as its number, so `d0` alone must not make the leaf clear an `x0` it never wrote.
 (def- xa-fs-s3-sc-mask (ir lf tys is-x64)
-  (let* ((sd (xa-fs-s3-sc-seeds (nth 2 lf) (xa-fs-s3-sc-argregs is-x64) 0 nil))
+  (let* ((sd (xa-fs-s3-sc-seeds (nth 2 lf) (xa-fs-s3-sc-argregs is-x64) 0 nil nil))
          (fx (xa-fs-s3-sc-fix ir is-x64 (car sd) (map) (cdr sd) 0))
          (cs (if is-x64 4039 262143))
          (rm (xa-fs-s3-sc-ret-mask tys is-x64))
          (m (fxand (fxand (car fx) (xa-fs-s3-sc-written ir is-x64 0)) (fxand cs (fx- -1 rm)))))
     (if (and (not is-x64) (xa-fs-s3-in-p m 0) (not (xa-fs-s3-sc-w0-p ir))) (fx- m 1) m)))
+
+;; Win64 leaves: `rcx/rdx/r8/r9` seeds, volatile mask 3847 (`rax rcx rdx r8..r11`) minus the declared return lanes, and
+;; the scrub placed before the canonical epilogue. `ps` holds canonical `(size . ir)` leaves; sizes are set later.
+(def xa-fs-s3-scrub-w64 (ps lfs ro-pack acc)
+  (cond
+    ((or (fx<= (xa-list-len ro-pack) 4) (and (null ps) (null lfs))) (xa-rev-prepend acc ps))
+    ((or (null ps) (null lfs)) (xa-fs-p3-leaf-count-err "static return scrub"))
+    (t
+     (let* ((ir (cdr (car ps))) (lf (car lfs)) (p (xa-w64-read-pro (cdr ir) 65472))
+           (sd (xa-fs-s3-sc-seeds (nth 2 lf) '(1 2 8 9) 0 nil t))
+           (fx (xa-fs-s3-sc-fix ir t (car sd) (map)
+                 (if (cdr sd) (fx+ (fx+ (vec-ref p 1) (fx* 8 (xa-list-len (vec-ref p 0)))) 40) nil) 0))
+           (rm (xa-fs-s3-sc-ret-mask (xa-fs-s3-sc-ret-tys lf) t))
+           (mask (fxand (fxand (car fx) (xa-fs-s3-sc-written ir t 0)) (fxand 3847 (fx- -1 rm)))))
+      (xa-fs-s3-scrub-w64 (cdr ps) (cdr lfs) ro-pack
+        (cons (if (fx= mask 0) (car ps) (cons 0 (xa-fs-s3-sc-w64-ins ir mask nil))) acc))))))
+;; Insert the scrub of `mask` ahead of every epilogue of canonical code `ir`.
+(def- xa-fs-s3-sc-w64-ins (ir mask acc)
+  (cond ((null ir) (reverse acc))
+        ((equal (car (car ir)) 21) (xa-fs-s3-sc-w64-ins (cdr ir) mask (cons (car ir) (xa-fs-s3-sc-w64-epi acc mask 0 nil))))
+        (t (xa-fs-s3-sc-w64-ins (cdr ir) mask (cons (car ir) acc)))))
+;; Walk back over the reversed epilogue in `acc` (pops, one `add rsp`, reloads of `xmm6..xmm15`), then scrub and replay it.
+(def- xa-fs-s3-sc-w64-epi (acc mask k tail)
+  (let* ((i (if (pairp acc) (car acc) '(0))) (op (car i)))
+    (if (or (and (fx= k 0) (fx= op 19)) (and (fx= k 0) (fx= op 11) (fx= (nth 1 i) 4)) (and (fx= k 1) (fx= op 81) (fx= (nth 2 i) 4) (fx>= (nth 1 i) 6)))
+      (xa-fs-s3-sc-w64-epi (cdr acc) mask (if (fx= op 19) 0 1) (cons i tail))
+      (xa-rev-prepend tail (xa-fs-s3-sc-emit mask t 0 acc)))))
 
 ;; Scrub every leaf of a static-bearing module before `ret` (returns `prepped` unchanged when the module has no statics).
 (def xa-fs-s3-scrub-rets (prepped leaves call-m is-x64 ro-pack)

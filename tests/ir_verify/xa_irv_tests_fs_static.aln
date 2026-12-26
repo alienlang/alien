@@ -714,12 +714,39 @@
       (list "sd-fp-x64-leak-rax" (xav-sd-x1 "(15 0 'xsd_c') (95 0 0 0) (21)" c) ok "caller-saved register 0")
       (list "sd-fp-x64-scrub-rax-pos" (xav-sd-x1 "(15 0 'xsd_c') (95 0 0 0) (163 0 0) (21)" c) ok ""))))
 
+;; A `lock cmpxchg` whose compare succeeds leaves `rax` unchanged, and an 8/16-bit `xadd`/`xchg` keeps the upper bits of its
+;; operand register, so a static address in that register survives, also in a private callee.
+(def- xav-sd-cases-rmw () -> list
+  (let* ((ok (xav-sd-ok)) (b (xav-sd-rb))
+         (one (lambda ((nm str) (op i64) (body str) (want str)) -> list (list (cat nm (str op)) (xav-sd-x1 body b) ok want)))
+         (two (lambda ((nm str) (op i64) (cal str) (body str) (want str)) -> list
+                (list (cat nm (str op)) (xav-sd-xm (list (list "c" "t" cal) (list "q" "t" (cat "(12 4 8) " body " (11 4 8) (21)"))) b) ok want)))
+         (arg "(15 7 'xsd_b') (4 6 16) (9 'xfn:c') (163 7 7)") (r0 "caller-saved register 0") (esc "static-derived pointer escapes to untracked memory"))
+    (append
+      (xav-list-fold (lambda ((a list) op) -> list
+          (let ((i (cat "(" (str op) " ")))
+            (append a (list
+              (one "sd-cas-keeps-rax-" op (cat "(15 0 'xsd_b') " i "7 0 6) (21)") r0)
+              (one "sd-cas-scrub-rax-pos-" op (cat "(15 0 'xsd_b') " i "7 0 6) (163 0 0) (21)") "")
+              (one "sd-cas-keeps-rax-copy-" op (cat "(15 0 'xsd_b') " i "7 0 6) (1 8 0) (163 0 0) (21)") "caller-saved register 8")
+              (one "sd-cas-over-frame-slot-" op (cat "(18 5) (1 5 4) (12 4 16) (14 1 5 -16) (3 5 -8 1) (163 1 1) (15 0 'xsd_b') " i "5 -8 6) (1 4 5) (19 5) (21)") r0)
+              (two "sd-cas-callee-arg-" op (cat "(1 0 7) " i "2 0 6) (21)") arg r0)
+              (two "sd-cas-callee-scrub-pos-" op (cat "(1 0 7) " i "2 0 6) (163 0 0) (21)") arg "")))))
+        nil '(74 147 445 446))
+      (xav-list-fold (lambda ((a list) op) -> list
+          (let ((i (cat "(" (str op) " ")))
+            (append a (list
+              (one "sd-subword-rmw-" op (cat "(15 0 'xsd_b') " i "7 0 0) (21)") esc)
+              (one "sd-subword-rmw-int-pos-" op (cat "(4 0 5) " i "7 0 0) (21)") "")
+              (two "sd-subword-rmw-callee-arg-" op (cat "(23 2 6) (1 0 7) " i "2 0 0) (21)") arg esc)))))
+        nil '(440 441 442 443)))))
+
 ;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
 (def- xav-sd-cases () -> list
   (append (xav-sd-cases-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
           (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
-          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-mv-scrub)))
+          (xav-sd-cases-modres) (xav-sd-cases-setcc) (xav-sd-cases-mv-scrub) (xav-sd-cases-rmw)))
 
 ;; Run every self-test case.
 (def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)

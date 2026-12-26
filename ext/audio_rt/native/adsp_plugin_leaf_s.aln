@@ -2,8 +2,8 @@
 ;;; for Windows WASAPI (`ext/audio_rt/windows/adsp_wasapi.c`), CLAP event decode, and the Apple AUv3
 ;;; render machine behind `ext/audio_rt/apple/adsp_auv3_render_c.c`. Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`
 ;;; (unboxed f64 leaves, zero libm) with zero heap, zero locks, zero UND symbols, and strict little-endian ABI assertions.
-;;; `--emit-header adsp_plugin_leaf_s.h` generates the only C declaration of these leaves; `_WIN32`, which has
-;;; no Typed Alien-S object yet, uses inline copies in the CLAP and WASAPI headers instead.
+;;; `--emit-header adsp_plugin_leaf_s.h` generates the only C declaration of these leaves; `_WIN32` uses
+;;; inline copies in the CLAP and WASAPI headers unless `ADSP_USE_WIN64_COFF_OBJ` is defined.
 
 ;; Count trailing zero bits in a 64-bit mask (returns 64 when x == 0).
 (def adsp_s_plg_ctz64 ((x i64)) -> i64

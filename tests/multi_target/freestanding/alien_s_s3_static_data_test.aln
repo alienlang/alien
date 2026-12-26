@@ -29,10 +29,17 @@
 ;;;      allowlist, undeclared symbols, table bounds, Mach-O load-command/section/relocation hardening) and verifier
 ;;;      timing benchmarks (800 compare arms in a loop, 16,000 statics).
 ;;;  10. Return scrub in static-bearing multi-value and FP-only leaves: exact live results at -O1/-O2/-Os on x86-64 and
-;;;      (under qemu) AArch64, and internal compiler errors for missing, unknown, or unpaired leaf return metadata.
+;;;      (under qemu) AArch64, and internal compiler errors for missing, unknown, or unpaired leaf return metadata. The
+;;;      same module runs as a Windows program under Wine in a private prefix, never the WINEPREFIX of the caller, whose
+;;;      server is stopped after each run and whose directory is kept when a run fails.
+;;; Missing optional tools print [SKIP] and end in PASSED-WITH-SKIPS, or fail with --no-skip or ALIEN_NO_SKIP=1. The
+;;; Windows run needs `x86_64-w64-mingw32-clang` (or ALIEN_WIN64_CC) and `wine` (or ALIEN_WINE), and ALIEN_REQUIRE_WINE=1
+;;; also makes them mandatory. Hosted CI sets CI=true and ALIEN_NO_SKIP=1 on machines without Windows tools, so there
+;;; ALIEN_NO_SKIP lets those two be skipped.
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (wine-run))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- s3-check ((label str) (ok bool)) -> bool !io
@@ -42,12 +49,20 @@
 (def- s3-bin ((env str) (rel str)) -> str (!fs-ro !exec)
   (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
-;; True when missing optional host tools must fail closed (ALIEN_NO_SKIP=1).
-(def- s3-no-skip-p () -> bool !exec (equal (sh/getenv "ALIEN_NO_SKIP") "1"))
+;; True when environment variable `n` is set, not empty and not "0".
+(def- s3-on ((n str)) -> bool !exec (let ((v (sh/getenv n))) (and (stringp v) (fx> (len v) 0) (not (equal v "0")))))
 
-;; Print a [SKIP] (or fail when ALIEN_NO_SKIP=1).
-(def- s3-skip ((msg str)) -> bool (!io !exec)
-  (if (s3-no-skip-p) (error (cat "[FAIL] missing optional tool under ALIEN_NO_SKIP=1: " msg)) (progn (print (cat "[SKIP] " msg)) t)))
+;; Whether a missing optional tool fails the suite. `windows` means that it is Wine or the MinGW clang: only for those
+;; does hosted CI (exactly CI=true) overrule ALIEN_NO_SKIP.
+(def- s3-strict ((windows bool)) -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv)))) (and windows (s3-on "ALIEN_REQUIRE_WINE"))
+      (and (s3-on "ALIEN_NO_SKIP") (not (and windows (equal (sh/getenv "CI") "true"))))))
+
+;; Print a [SKIP], or fail when skips are not allowed.
+(def- s3-skip ((msg str)) -> bool (!io !exec) (s3-skip-as nil msg))
+;; The same for a missing Windows tool when `windows` is true.
+(def- s3-skip-as ((windows bool) (msg str)) -> bool (!io !exec)
+  (if (s3-strict windows) (error (cat "[FAIL] missing optional tool may not be skipped: " msg)) (progn (print (cat "[SKIP] " msg)) t)))
 
 ;; Locate an optional tool from `env`, `PATH`, or a fallback path.
 (def- s3-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
@@ -1539,13 +1554,15 @@
     "  if (drive3_st(7, 5) != 12026) return 2;\n"
     "  if (drive2(7, buf, 16) != 8023) return 3;\n"
     "  if (drive2_st(7) != 8026) return 4;\n"
+    "#ifndef _WIN32\n"
     "  pair_t p = exp_mv(7, 5, buf, 16);\n"
     "  if (p.a != 17 || p.b != 27) return 5;\n"
+    "  p = exp_direct(7, 5, buf, 16);\n"
+    "  if (p.a != 17 || p.b != 23) return 9;\n"
+    "#endif\n"
     "  if (drive_mix_fp(7, 5, buf, 16) != 290) return 6;\n"
     "  if (drive_pair_fp(2, buf, 3) != 16) return 7;\n"
     "  if (read_fp0() != 1.5) return 8;\n"
-    "  p = exp_direct(7, 5, buf, 16);\n"
-    "  if (p.a != 17 || p.b != 23) return 9;\n"
     "  return 0;\n"
     "}\n"
     "#ifdef MV_RAW\n"
@@ -1616,6 +1633,60 @@
     (s3-mv-live-x64 cc wd csrc opt)
     (s3-mv-live-a64 clang lld qemu wd csrc opt)))
 
+;; The same module for Windows x64, whose public leaves return one value: its two exported pairs become private there.
+(def- s3-src-mv-win64 () -> str (s/replace-all (s3-src-mv-scrub) "(def exp_" "(def- exp_"))
+
+;; Compile and verify the multi-value static module for Windows at `opt`, check that `three` keeps its second result, and
+;; run it against the same driver under Wine with the private prefix of directory `wdir` (nil without the Windows tools).
+(def- s3-mv-win64-one ((alien str) (win-cc (? str)) (wine (? str)) (wdir (? str)) (wd str) (src str) (csrc str) (opt str)) -> bool (!io !fs !exec)
+  (let ((obj (cat wd "/mv_w64_" opt ".obj")) (mir (cat wd "/mv_w64_" opt ".mir")) (exe (cat wd "/mv_w64_" opt ".exe")) (nm (cat "mv-scrub x86-64-windows " opt)))
+    (s3-ok (cat nm " --verify-ir")
+      (list alien "--alien-s" "--target" "x86-64-windows" "--allow-static-mut" "--allow-fp-simd" opt "--verify-ir" "--file" src "--out-obj" obj "--emit-mir" mir))
+    (let ((three (s3-mv-leaf-ir (read-file mir) "(0 \"xfn:three_rd\")")))
+      (s3-check (cat nm ": xfn:three_rd keeps rdx if emitted")
+        (and (or (equal opt "-Os") (fx> (len three) 0)) (not (s/contains three "(163 2 2)")))))
+    (cond
+      ((or (null win-cc) (null wine) (null wdir)) (s3-skip-as t (cat nm " live run: x86_64-w64-mingw32-clang or wine not found")))
+      (t
+       (s3-ok (cat nm " link") (list win-cc "-O1" "-w" "-fuse-ld=lld" csrc obj "-o" exe))
+       (let ((r (wine-run wine wdir exe)))
+         (if (and (equal (at r 0) 0) (equal (at r 1) "MV-SCRUB-OK\n")) (s3-check (cat nm " exact live result") t)
+           (error (bytes-concat (list "[FAIL] " nm " live run, rc=" (str (at r 0)) ", Wine prefix kept in " wdir "\n" (str (at r 1)) (str (at r 2)))))))))))
+
+;; Run the Windows module at every level. All runs share one private Wine prefix in a directory of their own, which is
+;; removed only when every run passed. Returns nil when the live runs were skipped.
+(def- s3-mv-win64-suite ((alien str) (wd str) (csrc str)) -> bool (!io !fs !exec)
+  (let* ((src (s3-write wd "mv_win64.als" (s3-src-mv-win64))) (win-cc (s3-tool "ALIEN_WIN64_CC" "x86_64-w64-mingw32-clang" "")) (wine (s3-tool "ALIEN_WINE" "wine" ""))
+         (live (not (or (null win-cc) (null wine)))) (wdir (if live (or (sh/mktemp-dir "alien-s-s3-wine") (error "[FAIL] cannot create a directory for the private Wine prefix")) nil)))
+    (if (null wdir) nil (print (cat "Private Wine prefix, kept if a run fails: " wdir "/wineprefix")))
+    (s3-mv-win64-one alien win-cc wine wdir wd src csrc "-O1")
+    (s3-mv-win64-one alien win-cc wine wdir wd src csrc "-O2")
+    (s3-mv-win64-one alien win-cc wine wdir wd src csrc "-Os")
+    (if (null wdir) nil
+      (progn (s3-check "mv-scrub x86-64-windows runs used the private Wine prefix" (sh/dir-p (cat wdir "/wineprefix/drive_c")))
+             (s3-check "private Wine prefix removed after passing runs" (sh/rm-rf wdir))))))
+
+;; Regression test of that Wine runner without Wine. The scratch path goes through a link and "..", so its text without
+;; them names another directory. Stand-ins report the prefix, the input and the output they get: each run must use the
+;; private prefix, read nothing, not hold a pipe open, return the exit code and stop its server, also after a failure.
+(def- s3-wine-prefix-suite ((alien str) (wd str)) -> bool (!io !fs !exec)
+  (let* ((top (cat (or (sh/realpath wd) wd) "/pfx")) (dir (cat top "/link/../s")) (want (cat top "/real/s/wineprefix")) (bin (cat top "/bin")) (log (cat top "/log"))
+         (stop (bytes-concat (list "-k " want "\n-w " want "\n"))) (src (cat top "/t.aln")))
+    (s3-ok "Wine prefix test directories" (list "/bin/sh" "-c" "mkdir -p \"$1/real/sub\" \"$1/real/s\" \"$1/bin\" && ln -s real/sub \"$1/link\"" "sh" top))
+    (write-file (cat bin "/fakewine") "#!/bin/sh\necho \"ran $1 in $WINEPREFIX\"\nif read -r x; then echo input; fi\nif [ -p /dev/stdout ]; then echo pipe; fi\n[ \"$1\" = x.exe ] || exit 3\n")
+    (write-file (cat bin "/fakeserver") (bytes-concat (list "#!/bin/sh\necho \"$1 $WINEPREFIX\" >>\"" log "\"\n")))
+    (write-file src
+      (let ((run (lambda ((exe str)) -> str (bytes-concat (list "(print (wine-run \"" bin "/fakewine\" \"" dir "\" \"" exe "\"))")))))
+        (bytes-concat (list "(import mt_test_helpers :only (wine-run))\n(def main () (!io !fs-ro !exec) (progn " (run "x.exe") " " (run "bad.exe") " 0))\n"))))
+    (s3-ok "Wine prefix stand-ins" (list "chmod" "+x" (cat bin "/fakewine") (cat bin "/fakeserver")))
+    (let ((r (sys-exec (list "env" "WINESERVER=fakeserver" (bytes-concat (list "WINEPREFIX=" top "/caller")) (bytes-concat (list "PATH=" bin ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+                             alien "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "--file" src "--run" "main") "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) (bytes-concat (list "(0 \"ran x.exe in " want "\\n\"")))
+               (s/contains (at r 1) (bytes-concat (list "(3 \"ran bad.exe in " want "\\n\""))) (equal (read-file log) (cat stop stop))
+               (not (sh/exists-p (cat top "/s"))) (not (sh/exists-p (cat top "/caller"))))
+        (s3-check "Wine runs use the private prefix, never the caller's, and always stop their server" t)
+        (error (bytes-concat (list "[FAIL] private Wine prefix, rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))))
+
 ;; Call the production scrub on one synthetic AArch64 leaf `f(n i64, q slice)` that writes `x0` and `x1`. `lf-tail` is
 ;; the text after the first six leaf fields (the declared return type); `more` holds extra leaf records.
 (def- s3-scrub-argv ((comp str) (lf-tail str) (more str)) -> (list str)
@@ -1651,30 +1722,48 @@
     (s3-fail "scrub metadata: function without a leaf record is an internal error" (cat "internal compiler error: " cnt)
       (list comp "--call" "xa-fs-s3-scrub-rets" "--args" "(((4 (ret))) nil nil nil (0 0 0 0 0))"))
     ;; Frame elision runs first and must not shorten either list, or the scrub would see equal lengths.
+    ;; The Windows frame pass and scrub: the same declared lanes and the same errors.
+    (let ((win (lambda ((ps str) (lfs str)) -> (list str) (list comp "--call" "xa-fs-s3-scrub-w64" "--args" (cat "(" ps " " lfs " (0 0 0 0 0) nil)"))))
+          (leaf (lambda ((ty str)) -> str (cat "((\"f\" \"f\" ((\"n\" i64)) nil nil t" ty "))")))
+          (code "((0 (0 \"f\") (15 0 \"xsd_c\") (15 2 \"xsd_c\") (95 0 0 0) (21)))"))
+      (s3-check "scrub metadata: Windows f64 clears rax and rdx" (s/contains (s3-ok "Windows scrub call f64" (win code (leaf " f64"))) "(163 0 0) (163 2 2) (21)"))
+      (s3-check "scrub metadata: Windows (values i64 i64) keeps rax and rdx" (s/contains (s3-ok "Windows scrub call (values i64 i64)" (win code (leaf " (values i64 i64)"))) "(95 0 0 0) (21)"))
+      (s3-fail "scrub metadata: Windows leaf without a return type is an internal error" "missing return type for leaf f" (win code (leaf "")))
+      (s3-fail "scrub metadata: Windows function without a leaf record is an internal error" (cat "internal compiler error: " cnt) (win code "nil"))
+      (s3-fail "scrub metadata: Windows leaf record without a function is an internal error" (cat "internal compiler error: " cnt) (win "nil" (leaf " i64")))
+      (s3-fail "scrub metadata: Windows frame pass with a missing AIR function is an internal error" "Win64 frame pass: function and leaf record counts differ"
+        (list comp "--call" "xa-w64-canon-all" "--args" "(((1 (0 \"f\") (21))) nil nil)")))
     (elide "x86-64 frame elision" "leaf record" "xa-fs-p3-x64-elide-all" "(((1 (21))) nil nil)")
     (elide "x86-64 frame elision" "function" "xa-fs-p3-x64-elide-all" (cat "(nil (" rec ") nil)"))
     (elide "AArch64 frame elision" "leaf record" "xa-fs-p3-a64-elide-all" "(((4 (ret))) nil nil 4)")
     (elide "AArch64 frame elision" "function" "xa-fs-p3-a64-elide-all" (cat "(nil (" rec ") nil 4)"))))
 
-;; Section 6k: Static-bearing multi-value return scrub E2E (-O1/-O2/-Os on x86-64 and AArch64) + negative verifier kills.
+;; Section 6k: Static-bearing multi-value return scrub E2E (-O1/-O2/-Os on x86-64, AArch64 and Windows x64) + negative
+;; verifier kills. Returns nil when the live Windows runs were skipped.
 (def- s3-mv-scrub-suite ((alien str) (irv str) (cc (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str)) -> bool (!io !fs !exec)
   (let* ((src (s3-write wd "mv_scrub.als" (s3-src-mv-scrub)))
-         (csrc (s3-write wd "mv_scrub.c" (s3-c-mv-scrub))))
-    (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O1")
-    (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O2")
-    (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-Os")
+         (csrc (s3-write wd "mv_scrub.c" (s3-c-mv-scrub)))
+         (win (progn
+                (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O1")
+                (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-O2")
+                (s3-mv-scrub-one alien cc clang lld qemu wd src csrc "-Os")
+                (s3-mv-win64-suite alien wd csrc))))
     ;; Negative-control verifier kills on real emitted MIR: leaking static provenance in rdx (x64) / x1 (a64).
     (let* ((xm (read-file (cat wd "/mv_x64_-O2.mir")))
            (am (read-file (cat wd "/mv_a64_-O2.mir")))
+           (wbad (s3-write wd "mv_w64_leak_rdx.mir"
+                   (s/replace-all (read-file (cat wd "/mv_w64_-O2.mir")) "(0 \"xfn:three\")\n" "(0 \"xfn:three\")\n(4 0 1)\n(15 2 \"xsd_bias\")\n(21)\n")))
            (xbad (s3-write wd "mv_x64_leak_rdx.mir"
                    (s/replace-all xm "(0 \"xfn:three\")\n" "(0 \"xfn:three\")\n(15 2 \"xsd_bias\")\n(21)\n")))
            (abad (s3-write wd "mv_a64_leak_x1.mir"
                    (s/replace-all am "(lbl \"two_a64\")\n" "(lbl \"two_a64\")\n(adr-lbl 1 \"xsd_bias\")\n(ret)\n"))))
       (s3-irv "mv-scrub neg: x86-64 static leak via 2nd return lane rdx rejected"
         irv "x86-64-linux" xbad (list "--allow-static-mut" "--allow-fp-simd") "caller-saved register 2")
+      (s3-irv "mv-scrub neg: Windows static leak via 2nd return lane rdx rejected"
+        irv "x86-64-pc-windows-msvc" wbad (list "--allow-static-mut" "--allow-fp-simd") "volatile register 2")
       (s3-irv "mv-scrub neg: aarch64 static leak via 2nd return lane x1 rejected"
         irv "aarch64-linux" abad (list "--allow-static-mut" "--allow-fp-simd") "caller-saved register 1"))
-    t))
+    win))
 
 ;; Entrypoint: run every static storage suite inside a private temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -1708,8 +1797,10 @@
           (s3-r4-precision-suite alien wd)
           (s3-r6-widen-suite alien wd)
           (s3-r7-countdown-suite alien irv wd)
-          (s3-mv-scrub-suite alien irv cc clang lld qemu wd)
-          (s3-scrub-closed-suite comp)
-          (s3-bigo-suite alien irv wd)
-          (print "[PASS] Typed Alien-S module-level static storage: ALL CHECKS PASSED")
+          (s3-wine-prefix-suite alien wd)
+          (let ((win (s3-mv-scrub-suite alien irv cc clang lld qemu wd)))
+            (s3-scrub-closed-suite comp)
+            (s3-bigo-suite alien irv wd)
+            (print (if (and win (not (or (null clang) (null lld) (null qemu) (null node)))) "[PASS] Typed Alien-S module-level static storage: ALL CHECKS PASSED"
+                     "[PASS] Typed Alien-S module-level static storage: PASSED-WITH-SKIPS")))
           0)))))

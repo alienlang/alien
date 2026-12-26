@@ -2080,7 +2080,8 @@
               (values nil err-gr)
               (let* ((names (nth 0 gr))
                      (edges (nth 2 gr))
-                     (fb-m (nth 3 gr))
+                     ;; A Win64 dump is checked in bridged SysV form, so its policy carries the native frame bytes to charge.
+                     (fb-m (if (fx> (xav-list-len p3-pol) 3) (nth 3 p3-pol) (nth 3 gr)))
                      (fe-m (nth 4 gr))
                      (ext-m (nth 5 gr))
                      (sccs (xav-fs-p3-tarjan-loop names edges 0 (map) (map) nil (map) nil))

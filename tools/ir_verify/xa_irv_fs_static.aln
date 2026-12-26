@@ -1017,7 +1017,7 @@
            (xav-sd-fstore s0 c 8 (xav-sd-get s0 (car vals)) nil ctx))
          (xav-sd-fstore st c 8 (car vals) nil ctx)))
       (t (let ((r (xav-sd-fstore-vals st c w vals (or (fx= kind 2) (fx= kind 3)) ctx)))
-           (if (null (car r)) r (cons (xav-sd-fnote (xav-sd-set-all (car r) dsts (if (null res) ldv res)) c w nil) "")))))))
+           (if (null (car r)) r (cons (xav-sd-fnote (xav-sd-set-all (car r) dsts (xav-sd-join-res res ldv)) c w nil) "")))))))
 
 ;; Raw frame store of `vals` (pairs, partial widths, RMWs, immediates, FP/SIMD data) over bytes `[c, c + w)`.
 (def- xav-sd-fstore-vals ((st vec) c (w i64) vals (rmw-p bool) (ctx vec)) -> (pair any str)
@@ -1034,9 +1034,9 @@
     (cond
       ((and xmm-p (not (fx= kind 1)) (not (null res)))
        (cons nil (cat (xav-sd-where ctx) "FP/SIMD load through an unknown frame address with pointers spilled")))
-      ((fx= kind 0) (cons (xav-sd-flag (xav-sd-set-all st dsts (if (null res) ldv res)) 2) ""))
+      ((fx= kind 0) (cons (xav-sd-flag (xav-sd-set-all st dsts (xav-sd-join-res res ldv)) 2) ""))
       (t (let ((r (xav-sd-store-vals st vals ctx)))
-           (if (null (car r)) r (cons (xav-sd-flag (xav-sd-set-all (xav-sd-fclobber (car r) nil) dsts (if (null res) ldv res)) 6) "")))))))
+           (if (null (car r)) r (cons (xav-sd-flag (xav-sd-set-all (xav-sd-fclobber (car r) nil) dsts (xav-sd-join-res res ldv)) 6) "")))))))
 
 ;; Untracked memory access: stored values may not be static-derived, frame addresses escape, and once the frame has
 ;; escaped any untracked store may alias it.
@@ -1054,7 +1054,7 @@
 
 ;; x86-64 SIB memory operand `(base idx log2-scale disp width value-reg)` of an indexed opcode (value-reg -1 for
 ;; loads), or nil when `ins` is not an indexed memory access.
-(def- xav-sd-x64-sib ((ins list)) -> any
+(def xav-sd-x64-sib ((ins list)) -> any
   (let ((op (car ins)) (d4 (if (fx>= (xav-list-len ins) 5) (nth 4 ins) 0)))
     (case op
       (40 (list (nth 2 ins) (nth 3 ins) 0 d4 1 -1))
@@ -1245,8 +1245,10 @@
                         (if (or load-p xmm-p) nil (list vr)) (if (and load-p (not xmm-p)) (list (nth 1 ins)) nil)
                         (xav-sd-x64-load-v op) xmm-p nil ctx)))
                    ((and (fx>= k 1) (fx<= k 5))
-                    (let* ((f (xav-sd-x64-bd ins k))
-                           (ldv (if (fx= op 391) (xav-sd-taint-if (xav-sd-get st (nth 1 ins))) (xav-sd-x64-load-v op))))
+                    ;; `kr` may keep its old value: `or r32, [m]`, `rax` after a successful `cmpxchg`, or the upper bits of an
+                    ;; 8/16-bit `xadd`/`xchg` operand.
+                    (let* ((f (xav-sd-x64-bd ins k)) (kr (if (fx= op 391) (nth 1 ins) (xav-x64-rmw-keep-reg ins)))
+                           (ldv (if (fx>= kr 0) (xav-sd-taint-if (xav-sd-get st kr)) (xav-sd-x64-load-v op))))
                       (xav-sd-mem st b -1 1 d w (nth 0 f) (nth 1 f) (nth 2 f) ldv (nth 3 f) (xav-sd-x64-aok-p op) ctx)))
                    ((fx>= k 6) (if (xav-sd-mask-tp-p st rm 0) (cons nil (cat (xav-sd-where ctx) "unsupported indexed memory form through a tracked pointer")) (cons st "")))
                    (t (xav-sd-generic st rm wm xw ctx)))))
@@ -2558,10 +2560,36 @@
 (def xav-sd-audit ((form any) (sdf vec)) -> (pair any str)
   (let ((r (xav-sd-audit-ext form sdf nil))) (cons (at r 0) (at r 1))))
 
-;; Run the static + S3-8d profile audit and then the Tier-B dump verifier on the rewritten core form.
+;; Run the static + S3-8d profile audit and then the Tier-B dump verifier on the rewritten core form. A Win64 dump first
+;; passes the Win64 rules, and both passes then see its ABI bridge; the staged COFF object is checked against the original dump.
 (def xav-sd-verify-form (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64)
-  (let ((a (xav-sd-audit-ext form sdf (xav-rt-allow-priv-isa-p rt-tbls))))
-    (if (null (at a 0))
-      (values nil (at a 1) 0 0 0)
-      (let ((rt1 (append rt-tbls (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
-        (xav-verify-dump-form-bound-rt (at a 0) rt1 req-arch fs-target-p)))))
+  (if (or (xaw-form-p form) (xaw-target-p (at sdf 3)))
+    (xav-sd-verify-w64 form rt-tbls req-arch sdf)
+    (let ((a (xav-sd-audit-ext form sdf (xav-rt-allow-priv-isa-p rt-tbls))))
+      (if (null (at a 0))
+        (values nil (at a 1) 0 0 0)
+        (let ((rt1 (append rt-tbls (append (if (null (at a 2)) nil (list (cons 's38d-prof (at a 2)))) (if (null (at a 3)) nil (list (cons 's38d-src (at a 3))))))))
+          (xav-verify-dump-form-bound-rt (at a 0) rt1 req-arch fs-target-p))))))
+
+;; Win64 route of `xav-sd-verify-form`: target and dump mode must agree, `sdf` slots 8 and 9 hold the trap mode and the
+;; DLL export list.
+(def- xav-sd-verify-w64 (form (rt-tbls list) req-arch (sdf vec)) -> (values bool str i64 i64 i64)
+  (let* ((tm (if (fx> (vec-len sdf) 8) (at sdf 8) nil)) (exps (xaw-parse-exports (if (fx> (vec-len sdf) 9) (at sdf 9) nil))) (exts (xav-rt-ext-leaves rt-tbls))
+         (br (xav-rt-p3-br-policy rt-tbls)))
+    (cond
+      ((not (xaw-form-p form)) (values nil "MIR dump mode does not match the Windows --target (expected x64-win64-alien-s)" 0 0 0))
+      ((not (xaw-target-p (at sdf 3))) (values nil "x64-win64-alien-s MIR dump requires --target x86-64-pc-windows-msvc" 0 0 0))
+      ((not (at sdf 0)) (values nil "x64-win64-alien-s MIR dump requires --strict-unpriv" 0 0 0))
+      ((stringp exps) (values nil exps 0 0 0))
+      (t
+       (let ((w (xaw-verify form exts tm)))
+         (if (not (null (at w 0))) (values nil (cat "[x64-win64-alien-s MIR] " (at w 0)) 0 0 0)
+           (let* ((rt1 (append (xav-rt-with-ext-leaves rt-tbls (xaw-sysv-exts exts)) (list (list 'p3-br (nth 0 br) (nth 1 br) (nth 2 br) (at w 3)) (cons 'w64-objs (at w 4)))))
+                  (a (xav-sd-audit (at w 2) (vec t (at sdf 1) nil "x86-64-linux" nil nil nil nil))) (obj (at sdf 7)))
+             (if (null (car a)) (values nil (cdr a) 0 0 0)
+               (bind (ok msg af mf mi) (xav-verify-dump-form-bound-rt (car a) rt1 req-arch nil)
+                 (cond
+                   ((not ok) (values nil (cat "[win64 bridge] " msg) af mf mi))
+                   ((not (stringp obj)) (values t msg af mf mi))
+                   (t (let ((e (xwo-check obj form (at w 1) exts tm exps)))
+                        (if (null e) (values t msg af mf mi) (values nil (cat "staged COFF object: " e) af mf mi))))))))))))))

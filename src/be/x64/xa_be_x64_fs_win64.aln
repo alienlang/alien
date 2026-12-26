@@ -1,0 +1,571 @@
+;;; src/be/x64/xa_be_x64_fs_win64.aln -- Freestanding (Typed Alien-S) Win64 MS-ABI lowering for x86-64:
+;;;   1. target identity and ABI tags (every direct call carries an explicit positional `(abi ...)` clause);
+;;;   2. canonical constant-`rsp` frames: the total `rbp` -> `rsp` rewrite, fixed outgoing area, prologue, epilogue,
+;;;      page probes or `xa_fs_chkstk`, and one trap block inside each function;
+;;;   3. the compiler's own check of that shape, and unwind records read back from the final prologue.
+;;; Instruction selection keeps its virtual `rbp` form and treats `rsi`, `rdi` and `xmm6..xmm15` as call-clobbered
+;;; scratch, a superset of what a Win64 call destroys. The frame pass then saves every non-volatile register the final
+;;; code writes, whichever pass picked it. Design: docs/designs/compiler/alien-s-windows-coff.md. Stage-0, xa-w64-.
+
+;;; ============================================================================
+;;; 1. Target identity and ABI tags
+;;; ============================================================================
+
+;; Mark a Windows COFF descriptor as freestanding (impl-chain tag `fs-win64`); any other descriptor is unchanged.
+(def xa-w64-td (td)
+  (if (or (null td) (not (xa-tgt-coff-p td))) td
+    (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td) (cons "fs-win64" (nth 7 td)))))
+;; True for a descriptor marked by `xa-w64-td`.
+(def xa-w64-td-p (td) (and (not (null td)) (xa-tgt-impl-has-p (nth 7 td) "fs-win64")))
+;; True for an AIR function tagged by `xa-w64-tag-mod`.
+(def xa-w64-fn-p (x) (and (pairp x) (eq (car x) 'air-fn) (xa-air-v-has-attr-p (xa-air-fn-attrs x) "fs-win64")))
+;; Outgoing area of AIR function `x`: 16-byte rounded home space plus stack arguments, or 0 when it calls no leaf.
+(def xa-w64-out-bytes (x)
+  (let* ((blks (xa-air-fn-blocks x)) (nb (vec-len blks)))
+    (if (xa-w64-blks-call-p blks 0 nb)
+      (xa-air-int-tier2-bytes (fx+ 4 (xa-be-x64-tier2-max-blks blks 0 nb (xa-air-ra-target-win64-fs) 0)))
+      0)))
+;; True when any block of `blks[b..nb)` calls a leaf.
+(def- xa-w64-blks-call-p (blks b nb)
+  (cond ((fx>= b nb) nil)
+        ((let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-w64-insts-call-p iv 0 (vec-len iv))) t)
+        (t (xa-w64-blks-call-p blks (fx+ b 1) nb))))
+;; True when an instruction of `iv[i..n)` calls anything but the trap symbol (a trap needs no area in inline mode, and
+;; the frame pass adds one in external mode).
+(def- xa-w64-insts-call-p (iv i n)
+  (cond ((fx>= i n) nil)
+        ((let* ((x (vec-ref iv i)) (o (str (xa-air-inst-op x))))
+           (and (fx>= (len o) 4) (string-eq-at o 0 "call")
+                (not (equal (xa-air-v-callee-name (xa-air-inst-args x)) "rt_prim_oob")))) t)
+        (t (xa-w64-insts-call-p iv (fx+ i 1) n))))
+
+;; Flattened AIR parameter types of parsed leaf parameters `ps` (`(name kind ...)`): a slice is two `i64` words.
+(def- xa-w64-kind-reps (ps acc)
+  (if (null ps) (reverse acc)
+    (let ((k (nth 1 (car ps))))
+      (xa-w64-kind-reps (cdr ps)
+        (cond ((or (eq k 'f32) (eq k 'f64)) (cons (symbol-to-string k) acc))
+              ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice))) (cons "i64" (cons "i64" acc)))
+              (t (cons "i64" acc)))))))
+;; Map each module function to its `(convs param-types return-types)` call signature.
+(def- xa-w64-sig-fns (fns m)
+  (if (null fns) m
+    (let ((f (car fns)))
+      (xa-w64-sig-fns (cdr fns)
+        (put m (xa-air-fn-name f)
+          (list (if (xa-air-int-fn-raw-mv-p f) '(fs-stack raw-mv) '(fs-stack))
+                (reverse (xa-air-int-param-types (xa-air-fn-params f) nil)) (xa-air-fn-rets f)))))))
+;; Add the call signatures of `extern-leaf` entries `(raw link-sym params abi-words ret-type ngpr nfp)`.
+(def- xa-w64-sig-exts (exts m)
+  (if (null exts) m
+    (let* ((e (car exts)) (r (nth 4 e)))
+      (xa-w64-sig-exts (cdr exts)
+        (put m (nth 1 e) (list '(fs-stack) (xa-w64-kind-reps (nth 2 e) nil)
+                           (list (if (or (eq r 'f32) (eq r 'f64)) (symbol-to-string r) "i64"))))))))
+
+;; Reject a public leaf (`def`) that returns `(values ...)`: the two-word register convention is private to the module.
+(def xa-w64-chk-leaves (leaves)
+  (cond
+    ((null leaves) t)
+    ((and (not (nth 5 (car leaves))) (xa-fs-p3-values-ty-p (nth 6 (car leaves))))
+     (error (cat "freestanding Win64: public leaf " (nth 0 (car leaves)) " cannot return (values ...); use an out-pointer parameter")))
+    (t (xa-w64-chk-leaves (cdr leaves)))))
+;; Tag every function of `lmod` `fs-win64` and `fs-stack`, and give every direct leaf call a positional ABI clause.
+(def xa-w64-tag-mod (lmod exts)
+  (let* ((fns (xa-air-mod-funcs lmod)) (sm (xa-w64-sig-exts exts (xa-w64-sig-fns fns (map)))))
+    (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (xa-w64-tag-fns fns sm nil) (xa-air-mod-attrs lmod))))
+;; Rebuild each function with its tags; more than 16 flattened parameter slots fail closed.
+(def- xa-w64-tag-fns (fns sm acc)
+  (if (null fns) (reverse acc)
+    (let* ((f (car fns)) (at0 (xa-air-fn-attrs f)) (blks (xa-air-fn-blocks f)) (nm (xa-air-fn-name f))
+           (_cap (xa-w64-chk-fn nm at0 (nth 1 (get sm nm))))
+           (at1 (if (xa-air-v-has-attr-p at0 "fs-stack") at0 (cons '("fs-stack" t) at0))))
+      (xa-w64-tag-fns (cdr fns) sm
+        (cons (xa-air-mk-fn nm (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f) (xa-air-fn-caps f)
+                (xa-w64-tag-blks blks sm 0 (xa-air-v-nblks blks) nil)
+                (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (cons '("fs-win64" t) at1))
+              acc)))))
+;; Reject what phase W1 has no Win64 form for: interrupt and FPU-transfer leaves, more than 16 flattened positional slots,
+;; and the reserved helper name.
+(def- xa-w64-chk-fn (nm ats reps)
+  (cond
+    ((equal nm "xa_fs_chkstk") (error "freestanding Win64: leaf name xa_fs_chkstk is reserved"))
+    ((fx> (xa-list-len reps) 16) (error (cat "freestanding Win64: more than 16 flattened parameter slots in " nm)))
+    ((or (xa-air-v-has-attr-p ats "isr") (xa-air-v-has-attr-p ats "hw-isr") (xa-air-v-has-attr-p ats "hw-isr-err")
+         (xa-air-v-has-attr-p ats "fpu-state-transfer"))
+     (error (cat "freestanding Win64: interrupt and FPU-transfer attributes are not supported in " nm)))
+    (t t)))
+;; Rebuild each block with tagged calls.
+(def- xa-w64-tag-blks (bs sm i n acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((b (xa-air-v-blk-at bs i)) (iv (xa-air-blk-insts b)))
+      (xa-w64-tag-blks bs sm (fx+ i 1) n
+        (cons (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                (xa-w64-tag-insts iv sm 0 (xa-air-v-ninsts iv) nil) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
+;; Attach the callee's ABI clause to each `call.rt` that lacks one, and reject the FP-control forms.
+(def- xa-w64-tag-insts (iv sm i n acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((x (xa-air-v-inst-at iv i)) (as (xa-air-inst-args x)) (ka (xa-air-v-get-attr (xa-air-inst-attrs x) "isa"))
+           (_fe (if (and (pairp ka) (xa-fs-s3-fp-env-isa-p (cdr ka))) (error "freestanding Win64: fp-env-enter! and fp-env-leave! are not supported on Windows yet") t))
+           (sg (if (and (equal (str (xa-air-inst-op x)) "call.rt") (pairp as)) (get sm (xa-air-v-callee-name as)) nil))
+           (nx (if (or (null sg) (not (null (xa-air-int-abi-attr x)))) x
+                 (xa-air-mk-inst (xa-air-inst-dsts x) (xa-air-inst-op x) as (xa-air-inst-facts x) (xa-air-inst-src x)
+                   (cons (list "abi" (list (nth 0 sg) (cons 'params (nth 1 sg)) (cons 'rets (nth 2 sg))))
+                         (xa-air-inst-attrs x))))))
+      (xa-w64-tag-insts iv sm (fx+ i 1) n (cons nx acc)))))
+
+;;; ============================================================================
+;;; 2. Operand tables (an opcode missing from every table is an error)
+;;; ============================================================================
+
+;; `(base-index . displacement-index)` of the memory or `lea` operand of opcode `op`, or nil.
+(def- xa-w64-mem-ix (op)
+  (case op
+    ((2 14 38 81 95 97 114 135 143 245 261 388 391) '(2 . 3))
+    ((3 39 72 73 74 96 98 115 136 142 144 146 147 151 390 440 441 442 443 444 445 446) '(1 . 2))
+    ((40 42 44 120 187 196 197 210 246 247) '(2 . 4))
+    ((41 43 45 188 190 211 248 389) '(1 . 4))
+    ((148 287) '(2 . 5))
+    (else nil)))
+;; General-purpose operand positions of opcode `op`, the written one first (0 when it writes none), or nil if unknown.
+(def- xa-w64-gpr-ix (op)
+  (case op
+    ((0 5 6 7 8 9 20 21 48 51 52 75 182 186 191 267) '(0))
+    ((4 11 12 15 19 31 32 33 34 35 36 57 58 61 62 67 80 84 93 137 138 141 183 207 266 285 286) '(1))
+    ((1 2 14 23 24 25 26 27 29 30 37 38 56 69 77 78 135 139 143 163 189 245 261 279 280 281 282 283 284 288 391 405) '(1 2))
+    ((40 42 44 120 148 187 246 247 287) '(1 2 3))
+    ((10 13 18 63 64 65 66 96 98 115 142 151 238 390) '(0 1))
+    ((22 28 263 388 211) '(0 1 2))
+    ((3 39 136 144 74 147 445 446) '(0 1 3))
+    ((41 43 45 188 190 248 389) '(0 1 2 3))
+    ((72 73 146 440 441 442 443 444) '(3 1))
+    (76 '(2 3)) (140 '(2)) (145 '(2 3))
+    ((79 81 92 95 97 114) '(0 2))
+    ((196 197 210) '(0 2 3))
+    (else nil)))
+;; Operand positions of `ins`, with register-only FP/SIMD opcodes naming no general-purpose register. 476 and 477 (`stmxcsr`
+;; and `ldmxcsr`) are on the FP/SIMD list but have a memory operand that the frame pass does not rewrite.
+(def- xa-w64-gprs (ins)
+  (let ((g (xa-w64-gpr-ix (car ins))))
+    (cond ((not (null g)) g)
+          ((and (xa-fs-x64-op-fp-ok-p ins) (not (fx= (car ins) 476)) (not (fx= (car ins) 477))) '(0))
+          (t (error (cat "freestanding Win64: unsupported x86-64 opcode " (str (car ins))))))))
+;; Vector register written by `ins`, or -1.
+(def- xa-w64-xmm-wr (ins)
+  (case (car ins)
+    ((69 80 84 91 93 96 98 115 151 211 416) -1)
+    (else (if (xa-fs-x64-op-fp-ok-p ins) (nth 1 ins) -1))))
+;; True for the pushable non-volatile general-purpose registers `rbx rsi rdi r12..r15`.
+(def- xa-w64-nv-p (r) (or (fx= r 3) (fx= r 6) (fx= r 7) (and (fx>= r 12) (fx<= r 15))))
+;; Displacement of memory operand `mx` in `ins` (indexed forms omit a zero displacement).
+(def- xa-w64-disp (ins mx) (if (fx< (cdr mx) (xa-list-len ins)) (nth (cdr mx) ins) 0))
+;; `ins` with its memory base and displacement replaced (an omitted indexed displacement is appended when nonzero).
+(def- xa-w64-set-mem (ins mx b d)
+  (let ((r (xa-w64-set-ops ins (car mx) (cdr mx) b d 0 nil)))
+    (if (and (fx>= (cdr mx) (xa-list-len ins)) (not (fx= d 0))) (append r (list d)) r)))
+;; Copy `xs` replacing positions `bi` and `di`.
+(def- xa-w64-set-ops (xs bi di b d i acc)
+  (if (null xs) (reverse acc)
+    (xa-w64-set-ops (cdr xs) bi di b d (fx+ i 1) (cons (cond ((fx= i bi) b) ((fx= i di) d) (t (car xs))) acc))))
+;; The raw bytes of `ud2` as one MIR instruction.
+(def- xa-w64-ud2 () (list 48 (cat (bytes-byte 15) (bytes-byte 11))))
+
+;;; ============================================================================
+;;; 3. Canonical frame construction
+;;; ============================================================================
+;;; The walk below removes the backend frame and leaves three virtual bases: 5 (`rbp`, the 16-byte aligned frame top),
+;;; 16 (top of the scratch area that replaces mid-body `push`/`pop`/`sub rsp`), and 17 (the outgoing area). `(-1)` marks
+;;; each epilogue.
+
+;; Split a backend prologue off `ir`: `(list label frame-bytes saves body)`; `saves` maps `off -> reg` and frame-bytes is
+;; 0 for a frameless leaf.
+(def- xa-w64-split (ir)
+  (let* ((r (cdr ir)) (r2 (if (pairp r) (cdr r) nil)))
+    (if (and (pairp r2) (pairp (cdr r2)) (equal (car r) '(18 5)) (equal (car r2) '(1 5 4)) (fx= (car (nth 1 r2)) 20))
+      (let* ((r3 (cdr (cdr r2)))
+             (sub-p (and (pairp r3) (fx= (car (car r3)) 12) (fx= (nth 1 (car r3)) 4)))
+             (sv (xa-w64-take-saves (if sub-p (cdr r3) r3) (map))))
+        (list (car ir) (fx+ 8 (if sub-p (nth 2 (car r3)) 0)) (car sv) (cdr sv)))
+      (list (car ir) 0 (map) r))))
+;; Collect the leading `(3 5 off reg)` saves of the backend's own callee-saved registers (`rbx`, `r12..r15`).
+(def- xa-w64-take-saves (xs m)
+  (let ((i (if (pairp xs) (car xs) '(0))))
+    (if (and (fx= (car i) 3) (fx= (nth 1 i) 5) (fx< (nth 2 i) 0) (not (null (member (nth 3 i) '(3 12 13 14 15)))) (not (has m (nth 2 i)))
+             (map-fold (lambda (ok _o r) (and ok (not (fx= r (nth 3 i))))) t m))
+      (xa-w64-take-saves (cdr xs) (put m (nth 2 i) (nth 3 i)))
+      (cons m xs))))
+;; Drop the register restores in the straight-line tail of reversed code `acc` (the canonical pops replace them).
+(def- xa-w64-drop-rest (acc sv keep)
+  (let ((i (if (pairp acc) (car acc) '(0))))
+    (cond
+      ((or (fx= (car i) -1) (fx= (car i) 0) (and (fx>= (car i) 5) (fx<= (car i) 9)) (fx= (car i) 21)) (xa-rev-prepend keep acc))
+      ((and (fx= (car i) 2) (fx= (nth 2 i) 5) (equal (get sv (nth 3 i)) (nth 1 i))) (xa-w64-drop-rest (cdr acc) sv keep))
+      (t (xa-w64-drop-rest (cdr acc) sv (cons i keep))))))
+;; Fail on a construct the frame pass cannot express.
+(def- xa-w64-bad (nm what) (error (cat "freestanding Win64 frame: " what " in " nm)))
+;; Record scratch depth `d` at label `l`, or fail when two paths disagree.
+(def- xa-w64-at-lbl (lm l d nm)
+  (cond ((not (has lm l)) (put lm l d)) ((fx= (get lm l) d) lm) (t (xa-w64-bad nm "unbalanced mid-body stack use"))))
+
+;; Walk body `xs`. `cx` = `#(name frame-bytes out-bytes saves labels ext-trap-p trap-label)`, `d` the open scratch bytes,
+;; `mx` their maximum, `lm` the depth at each label. Returns `(cons code mx)`.
+(def- xa-w64-walk (xs cx d mx lm acc)
+  (if (null xs)
+    (cons (reverse acc) mx)
+    (let* ((i (car xs)) (op (car i)) (r (cdr xs)) (nm (vec-ref cx 0)) (mx (if (fx> d mx) d mx)))
+      (cond
+        ((fx= op 0)
+         (let ((d1 (if (and (pairp acc) (xa-w64-end-p (car acc))) (if (has lm (nth 1 i)) (get lm (nth 1 i)) 0) d)))
+           (xa-w64-walk r cx d1 mx (xa-w64-at-lbl lm (nth 1 i) d1 nm) (cons i acc))))
+        ((and (fx>= op 5) (fx<= op 9)) (xa-w64-walk-br xs cx d mx lm acc))
+        ((and (equal i '(18 5)) (pairp r) (equal (car r) '(1 5 4)))
+         (if (and (pairp (cdr r)) (equal (nth 1 r) '(9 "rt_prim_oob"))) (xa-w64-walk (cdr r) cx d mx lm acc)
+           (xa-w64-bad nm "nested rbp frame")))
+        ((equal i '(1 4 5))
+         (if (not (and (fx= d 0) (pairp r) (equal (car r) '(19 5)) (pairp (cdr r)))) (xa-w64-bad nm "irregular epilogue")
+           (xa-w64-walk-exit (cdr r) cx mx lm (xa-w64-drop-rest acc (vec-ref cx 3) nil))))
+        ((fx= op 21) (if (fx= d 0) (xa-w64-walk-exit xs cx mx lm acc) (xa-w64-bad nm "irregular epilogue")))
+        ((fx= op 18) (let ((e (fx+ d 8))) (xa-w64-walk r cx e mx lm (cons (list 3 16 (fx- 0 e) (nth 1 i)) acc))))
+        ((fx= op 20) (let ((e (fx+ d 8))) (xa-w64-walk r cx e mx lm (cons (list 142 16 (fx- 0 e) (nth 1 i)) acc))))
+        ((fx= op 19)
+         (if (fx< d 8) (xa-w64-bad nm "unbalanced pop") (xa-w64-walk r cx (fx- d 8) mx lm (cons (list 2 (nth 1 i) 16 (fx- 0 d)) acc))))
+        ((and (fx= op 12) (fx= (nth 1 i) 4)) (xa-w64-walk r cx (fx+ d (nth 2 i)) mx lm acc))
+        ((and (fx= op 11) (fx= (nth 1 i) 4))
+         (if (fx< d (nth 2 i)) (xa-w64-bad nm "unbalanced add rsp") (xa-w64-walk r cx (fx- d (nth 2 i)) mx lm acc)))
+        ((and (fx= op 1) (fx= (nth 2 i) 4)) (xa-w64-walk (cons (list 14 (nth 1 i) 4 0) r) cx d mx lm acc))
+        ((and (or (fx= op 1) (fx= op 4) (fx= op 93) (and (fx= op 2) (fx= (nth 2 i) 5) (fx>= (nth 3 i) 48))) (xa-w64-dead-p r (nth 1 i))) (xa-w64-walk r cx d mx lm acc))
+        (t (xa-w64-walk r cx d mx lm (cons (xa-w64-vbase i cx d) acc)))))))
+;; True when straight-line code `xs` overwrites register `g` before reading it, so a move, conversion or stack argument
+;; load into `g` can go.
+(def- xa-w64-dead-p (xs g)
+  (let* ((i (if (pairp xs) (car xs) '(21))) (op (car i)))
+    (cond
+      ((or (fx= op 0) (and (fx>= op 5) (fx<= op 9)) (fx= op 21) (fx= op 48) (fx= op 75)) nil)
+      ((and (or (fx= op 163) (fx= op 27)) (fx= (nth 1 i) g) (fx= (nth 2 i) g)) t)
+      ((xa-be-x64-leaf-reads-reg-p i g) nil)
+      (t (let ((w (car (xa-w64-gprs i)))) (if (and (fx> w 0) (fx= (nth w i) g)) t (xa-w64-dead-p (cdr xs) g)))))))
+;; True when `i` never falls through.
+(def- xa-w64-end-p (i) (let ((op (car i))) (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 48))))
+;; Walk one branch or call: local targets pass, trap branches go to the function's own trap block, and a sibling tail
+;; jump out of a frameless leaf becomes a call and a return.
+(def- xa-w64-walk-br (xs cx d mx lm acc)
+  (let* ((i (car xs)) (op (car i)) (r (cdr xs)) (nm (vec-ref cx 0)) (jcc (fx<= op 6)) (l (if jcc (nth 2 i) (nth 1 i))) (ext (vec-ref cx 5)))
+    (cond
+      ((equal l "rt_prim_oob")
+       (cond
+         (ext (if (and (fx= op 9) (pairp r) (equal (car r) '(75))) (xa-w64-walk (cdr r) cx d mx lm (cons '(75) (cons i acc)))
+                (xa-w64-bad nm "trap branch in an external trap mode")))
+         (jcc (xa-w64-walk r cx d mx lm (cons (list 5 (nth 1 i) (vec-ref cx 6)) acc)))
+         (t (xa-w64-walk (if (and (pairp r) (equal (car r) '(75))) (cdr r) r) cx d mx lm (cons (xa-w64-ud2) acc)))))
+      ((fx= op 9) (if (fx= d 0) (xa-w64-walk r cx d mx lm (cons i acc)) (xa-w64-bad nm "call with open mid-body stack")))
+      ((has (vec-ref cx 4) l) (xa-w64-walk r cx d mx (xa-w64-at-lbl lm l d nm) (cons i acc)))
+      ((and (not jcc) (stringp l) (fx= d 0)) (xa-w64-walk-exit xs cx mx lm acc))
+      (t (xa-w64-bad nm "branch out of the function")))))
+;; Emit the exit at the head of `xs`: `ret`, or a sibling tail jump turned into a call and a return.
+(def- xa-w64-walk-exit (xs cx mx lm acc)
+  (let* ((i (car xs)) (op (car i)))
+    (cond
+      ((fx= op 21) (xa-w64-walk (cdr xs) cx 0 mx lm (cons i (cons '(-1) acc))))
+      ((and (or (fx= op 7) (fx= op 8)) (stringp (nth 1 i)) (not (has (vec-ref cx 4) (nth 1 i))) (not (equal (nth 1 i) "rt_prim_oob")))
+       (xa-w64-walk (cdr xs) cx 0 mx lm (cons '(21) (cons '(-1) (cons (list 9 (nth 1 i)) acc)))))
+      (t (xa-w64-bad (vec-ref cx 0) "irregular epilogue")))))
+;; Replace an `rsp` memory base by its virtual base and reject every other use of `rsp` or `rbp`.
+(def- xa-w64-vbase (i cx d)
+  (let* ((mx (xa-w64-mem-ix (car i))) (b (if (null mx) -1 (nth (car mx) i))) (nm (vec-ref cx 0))
+         (_bare (xa-w64-chk-bare i (xa-w64-gprs i) (if (null mx) -1 (car mx)) nm)))
+    (if (not (fx= b 4)) i
+      (let ((k (xa-w64-disp i mx)))
+        (cond
+          ((fx< k 0) (xa-w64-bad nm "access below rsp"))
+          ((fx> d 0) (if (fx< k d) (xa-w64-set-mem i mx 16 (fx- k d)) (xa-w64-bad nm "access above the mid-body stack")))
+          ((fx< k (vec-ref cx 2)) (xa-w64-set-mem i mx 17 k))
+          (t (xa-w64-set-mem i mx 5 (fx- k (vec-ref cx 1)))))))))
+;; Reject `rsp` or `rbp` as an operand of `i` anywhere but memory-base position `mb`.
+(def- xa-w64-chk-bare (i ixs mb nm)
+  (cond
+    ((null ixs) t)
+    ((and (fx> (car ixs) 0) (not (fx= (car ixs) mb)) (let ((r (nth (car ixs) i))) (or (fx= r 4) (fx= r 5))))
+     (xa-w64-bad nm (cat "unsupported stack register operand " (format-sexp i))))
+    (t (xa-w64-chk-bare i (cdr ixs) mb nm))))
+
+;; Facts of walked code: `#(gpr-writes xmm-writes lowest-local highest-local-end address-taken-p call-p)`.
+(def- xa-w64-facts (xs gw xw lo hi ad cl nm)
+  (if (null xs)
+    (vec gw xw lo hi ad cl)
+    (let* ((i (car xs)) (op (car i)))
+      (if (fx= op -1) (xa-w64-facts (cdr xs) gw xw lo hi ad cl nm)
+        (let* ((w (car (xa-w64-gprs i))) (g (if (fx> w 0) (nth w i) -1)) (x (xa-w64-xmm-wr i))
+               (mx (xa-w64-mem-ix op)) (l5 (and (not (null mx)) (fx= (nth (car mx) i) 5))) (d (if l5 (xa-w64-disp i mx) 0))
+               (_in (if (and l5 (fx>= d 0) (fx< d 48)) (xa-w64-bad nm "access to the saved frame words") t))
+               (loc (and l5 (fx< d 0))))
+          (xa-w64-facts (cdr xs)
+            (if (and (fx>= g 0) (xa-w64-nv-p g)) (fxor gw (fxshl 1 g)) gw)
+            (if (fx>= x 6) (fxor xw (fxshl 1 x)) xw)
+            (if (and loc (fx< d lo)) d lo) (if (and loc (fx> (fx+ d 16) hi)) (fx+ d 16) hi)
+            (or ad (and loc (or (fx= op 14) (fx= (cdr mx) 4) (fx= (cdr mx) 5)))) (or cl (fx= op 9)) nm))))))
+;; Registers of mask `m` in ascending order.
+(def- xa-w64-regs (m) (xa-w64-regs-loop m 15 nil))
+;; Collect set bits of `m` from `r` down to 0.
+(def- xa-w64-regs-loop (m r acc)
+  (if (fx< r 0) acc (xa-w64-regs-loop m (fx- r 1) (if (fx= (fxand m (fxshl 1 r)) 0) acc (cons r acc)))))
+;; Round down / up to a multiple of 16.
+(def- xa-w64-dn16 (n) (fxand n -16))
+(def- xa-w64-up16 (n) (fxand (fx+ n 15) -16))
+
+;; Lay out the frame from facts `f`: `#(pushes xmms frame-sub out-bytes local-shift scratch-shift incoming-shift)`. Each
+;; shift turns a virtual displacement into an `rsp` displacement. Without an address-taken local the area shrinks to the
+;; slots really used; with one it keeps every byte below the backend's saved registers.
+(def- xa-w64-layout (f fb out0 nsv mx)
+  (let* ((ps (xa-w64-regs (vec-ref f 0))) (xm (xa-w64-regs (vec-ref f 1))) (np (xa-list-len ps))
+         (out (if (vec-ref f 5) (if (fx> out0 32) out0 32) 0))
+         (any (fx< (vec-ref f 2) 0)) (ad (vec-ref f 4))
+         (top (cond ((not any) 0) (ad (fx- 0 (xa-w64-dn16 (fx+ 8 (fx* 8 nsv))))) (t (xa-w64-up16 (vec-ref f 3)))))
+         (bot (xa-w64-dn16 (if (and any ad (fx< (fx- out0 fb) (vec-ref f 2))) (fx- out0 fb) (vec-ref f 2))))
+         (base (fx+ out (fx* 16 (xa-list-len xm)))) (loc (xa-w64-up16 (fx- (if (fx> top 0) 0 top) bot))) (scr (xa-w64-up16 mx))
+         (raw (fx+ base (fx+ loc scr)))
+         (fs (cond ((and (fx= raw 0) (fx= np 0)) 0) ((fx= (fxand np 1) 0) (fx+ raw 8)) (t raw))))
+    (vec ps xm fs out (fx- base bot) (fx+ base (fx+ loc scr)) (fx- (fx+ fs (fx* 8 np)) 8))))
+;; Rewrite virtual bases to `rsp` and expand each epilogue mark to `epi` (reversed).
+(def- xa-w64-final (xs fr epi acc)
+  (if (null xs) (reverse acc)
+    (let* ((i (car xs)) (mx (xa-w64-mem-ix (car i))) (b (if (null mx) -1 (nth (car mx) i))))
+      (xa-w64-final (cdr xs) fr epi
+        (cond
+          ((fx= (car i) -1) (append epi acc))
+          ((fx= b 17) (cons (xa-w64-set-mem i mx 4 (xa-w64-disp i mx)) acc))
+          ((fx= b 16) (cons (xa-w64-set-mem i mx 4 (fx+ (xa-w64-disp i mx) (vec-ref fr 5))) acc))
+          ((fx= b 5)
+           (let ((d (xa-w64-disp i mx))) (cons (xa-w64-set-mem i mx 4 (fx+ d (vec-ref fr (if (fx< d 0) 4 6)))) acc)))
+          (t (cons i acc)))))))
+
+;; Push (18) or pop (19) and XMM save (or reload, `ld`) instruction lists for the registers of a frame, onto `acc`.
+(def- xa-w64-pushes (ps op acc) (if (null ps) acc (xa-w64-pushes (cdr ps) op (cons (list op (car ps)) acc))))
+(def- xa-w64-xmms (xs d ld acc)
+  (if (null xs) acc
+    (xa-w64-xmms (cdr xs) (fx+ d 16) ld (cons (if ld (list 81 (car xs) 4 d) (list 151 4 d (car xs))) acc))))
+;; Op-182 page probes at -4096, -8192, ... with the last at exactly `-n`, onto reversed `acc`.
+(def- xa-w64-probes (k n acc)
+  (if (fx>= k n) (cons (list 182 (fx- 0 n)) acc) (xa-w64-probes (fx+ k 4096) n (cons (list 182 (fx- 0 k)) acc))))
+;; Encoded byte length of `xs`.
+(def- xa-w64-bytes (xs n) (if (null xs) n (xa-w64-bytes (cdr xs) (fx+ n (xa-inst-size-opts (car xs) n nil)))))
+;; Canonical prologue: pushes, then page probes (or `mov eax, n; call xa_fs_chkstk` once they would pass 255 bytes), one
+;; `sub rsp`, and ascending XMM saves.
+(def- xa-w64-prologue (ps xm fs out)
+  (let* ((pu (xa-w64-pushes ps 18 nil))
+         (tail (append (if (fx= fs 0) nil (list (list 12 4 fs))) (reverse (xa-w64-xmms xm out nil nil)))))
+    (if (fx< fs 4096) (xa-rev-prepend pu tail)
+      (let ((in (xa-rev-prepend (xa-w64-probes 4096 fs pu) tail)))
+        (cond
+          ((fx> fs 16777216) (error "freestanding Win64: stack frame exceeds 16777216 bytes"))
+          ((fx<= (xa-w64-bytes in 0) 255) in)
+          (t (xa-rev-prepend pu (cons (list 4 0 fs) (cons '(9 "xa_fs_chkstk") tail)))))))))
+;; Canonical epilogue of the same frame, reversed: XMM reloads, `add rsp`, pops in reverse push order.
+(def- xa-w64-epilogue-rev (ps xm fs out)
+  (let ((a (xa-w64-xmms xm out t nil)))
+    (xa-w64-pushes (reverse ps) 19 (if (fx= fs 0) a (cons (list 11 4 fs) a)))))
+
+;; Collect the labels of `xs`.
+(def- xa-w64-lbls (xs m) (if (null xs) m (xa-w64-lbls (cdr xs) (if (fx= (car (car xs)) 0) (put m (nth 1 (car xs)) t) m))))
+;; True when `xs` branches to label `l`.
+(def- xa-w64-uses-lbl-p (xs l)
+  (cond ((null xs) nil) ((and (fx= (car (car xs)) 5) (equal (nth 2 (car xs)) l)) t) (t (xa-w64-uses-lbl-p (cdr xs) l))))
+;; Turn one backend leaf `ir` into its canonical Win64 form; `out0` is the backend's outgoing area and
+;; `tl` the module-unique label of its trap block.
+(def xa-w64-canon (ir out0 ext-p tl)
+  (let* ((sp (xa-w64-split ir)) (nm (str (nth 1 (nth 0 sp)))) (fb (nth 1 sp))
+         (wk (xa-w64-walk (nth 3 sp) (vec nm fb out0 (nth 2 sp) (xa-w64-lbls ir (map)) ext-p tl) 0 0 (map) nil))
+         (f (xa-w64-facts (car wk) 0 0 0 (fx- 0 fb) nil nil nm))
+         (fr (xa-w64-layout f fb out0 (map-len (nth 2 sp)) (cdr wk)))
+         (ps (vec-ref fr 0)) (xm (vec-ref fr 1)) (fs (vec-ref fr 2)) (out (vec-ref fr 3))
+         (body (xa-w64-final (car wk) fr (xa-w64-epilogue-rev ps xm fs out) nil)))
+    (cons (nth 0 sp)
+      (append (xa-w64-prologue ps xm fs out)
+        (if (xa-w64-uses-lbl-p body tl) (append body (list (list 0 tl) (xa-w64-ud2))) body)))))
+;; Canonicalize every `(size . ir)` of `ps` against its tagged AIR function in `fns`; sizes are set later.
+(def xa-w64-canon-all (ps fns ext-p) (xa-w64-canon-loop ps fns ext-p (fx+ 1 (xa-w64-max-lbl ps 1000)) nil))
+(def- xa-w64-canon-loop (ps fns ext-p tl acc)
+  (if (or (null ps) (null fns)) (if (and (null ps) (null fns)) (reverse acc) (xa-fs-p3-leaf-count-err "Win64 frame pass"))
+    (xa-w64-canon-loop (cdr ps) (cdr fns) ext-p (fx+ tl 1) (cons (cons 0 (xa-w64-canon (cdr (car ps)) (xa-w64-out-bytes (car fns)) ext-p tl)) acc))))
+;; Largest numeric label of the module, at least `m`.
+(def- xa-w64-max-lbl (ps m) (if (null ps) m (xa-w64-max-lbl (cdr ps) (xa-be-x64-sp-max-lbl (cdr (car ps)) m))))
+;; Relax the branches of every leaf and record exact sizes.
+(def xa-w64-relax-all (ps acc)
+  (if (null ps) (reverse acc)
+    (let ((rel (xa-relax-code-chunk (cdr (car ps)) 0 0 nil))) (xa-w64-relax-all (cdr ps) (cons (cons (nth 0 rel) (nth 2 rel)) acc)))))
+
+;; The private stack-probe helper: `rax` holds the frame size, every register and `rax` itself survives, and no byte
+;; below the target page is read. Its branches stay `rel32`, so the body is always the same 65 bytes.
+(def- xa-w64-chkstk-ir ()
+  '((0 "xa_fs_chkstk") (12 4 16) (3 4 0 10) (3 4 8 11) (14 10 4 24) (1 11 10) (24 11 0) (0 1) (12 10 4096) (22 10 11)
+    (5 "be" 2) (388 10 10 0) (7 1) (0 2) (388 11 11 0) (2 10 4 0) (2 11 4 8) (11 4 16) (21)))
+;; True when any leaf of `ps` calls `xa_fs_chkstk`.
+(def xa-w64-chk-used-p (ps)
+  (cond ((null ps) nil) ((xa-w64-has-p (cdr (car ps)) '(9 "xa_fs_chkstk")) t) (t (xa-w64-chk-used-p (cdr ps)))))
+;; True when `xs` contains instruction `i`.
+(def- xa-w64-has-p (xs i) (cond ((null xs) nil) ((equal (car xs) i) t) (t (xa-w64-has-p (cdr xs) i))))
+;; Prepped entry and private leaf metadata of the helper.
+(def xa-w64-chk-prep () (cons (xa-w64-bytes (xa-w64-chkstk-ir) 0) (xa-w64-chkstk-ir)))
+(def xa-w64-chk-leaf () (list "xa_fs_chkstk" "xa_fs_chkstk" nil 0 nil t 'i64))
+
+;;; ============================================================================
+;;; 4. Compiler-side shape check and unwind records
+;;; ============================================================================
+
+;; Read a canonical prologue back from `xs` (after the label): `#(pushes frame-sub xmms out rest size ops chk-p)`. `ops`
+;; are ascending unwind operations `(kind end-offset ...)`; probes and the helper call only advance the offset.
+(def xa-w64-read-pro (xs xw) (xa-w64-read-pro-loop xs xw 0 (vec nil 0 nil -1 nil 0 nil nil) 0))
+;; `k` is the phase: 0 pushes, 1 probes, 2 after `sub rsp`.
+(def- xa-w64-read-pro-loop (xs xw pos s k)
+  (let* ((i (if (pairp xs) (car xs) '(21))) (op (car i)) (np (if (pairp xs) (fx+ pos (xa-inst-size-opts i pos nil)) pos)))
+    (cond
+      ((and (fx= k 0) (fx= op 18) (xa-w64-nv-p (nth 1 i)))
+       (xa-w64-read-pro-loop (cdr xs) xw np (xa-w64-pro-op (vec-set s 0 (cons (nth 1 i) (vec-ref s 0))) np (list 'push-nonvol np (nth 1 i))) 0))
+      ((and (fx<= k 1) (fx= op 182)) (xa-w64-read-pro-loop (cdr xs) xw np s 1))
+      ((and (fx= k 0) (fx= op 4) (pairp (cdr xs)) (equal (nth 1 xs) '(9 "xa_fs_chkstk")))
+       (xa-w64-read-pro-loop (cdr (cdr xs)) xw (fx+ np 5) (vec-set s 7 (nth 2 i)) 1))
+      ((and (fx<= k 1) (fx= op 12) (fx= (nth 1 i) 4))
+       (xa-w64-read-pro-loop (cdr xs) xw np (xa-w64-pro-op (vec-set s 1 (nth 2 i)) np (list 'alloc np (nth 2 i))) 2))
+      ((and (fx= k 2) (fx= op 151) (fx= (nth 1 i) 4) (fx>= (nth 3 i) 6) (not (fx= (fxand xw (fxshl 1 (nth 3 i))) 0))
+            (or (null (vec-ref s 2)) (fx> (nth 3 i) (car (vec-ref s 2)))))
+       (xa-w64-read-pro-loop (cdr xs) xw np
+         (xa-w64-pro-op (vec-set (if (null (vec-ref s 2)) (vec-set s 3 (nth 2 i)) s) 2 (cons (nth 3 i) (vec-ref s 2)))
+           np (list 'save-xmm128 np (nth 3 i) (nth 2 i))) 2))
+      (t (vec (reverse (vec-ref s 0)) (vec-ref s 1) (reverse (vec-ref s 2)) (vec-ref s 3) xs (vec-ref s 5) (reverse (vec-ref s 6)) (vec-ref s 7))))))
+;; Append unwind operation `o` ending at `np`.
+(def- xa-w64-pro-op (s np o) (vec-set (vec-set s 5 np) 6 (cons o (vec-ref s 6))))
+
+;; Masks of non-volatile registers written after the prologue, `(gpr . xmm)`, ignoring the epilogue reloads.
+(def- xa-w64-wr-masks (xs g x)
+  (if (null xs) (cons g x)
+    (let* ((i (car xs)) (w (car (xa-w64-gprs i))) (r (if (fx> w 0) (nth w i) -1)) (v (xa-w64-xmm-wr i)))
+      (xa-w64-wr-masks (cdr xs) (if (and (fx>= r 0) (xa-w64-nv-p r)) (fxor g (fxshl 1 r)) g) (if (fx>= v 6) (fxor x (fxshl 1 v)) x)))))
+;; The prologue of final code `xs`, whose saves stop at the XMM registers it writes.
+(def- xa-w64-pro-of (xs) (xa-w64-read-pro xs (cdr (xa-w64-wr-masks xs 0 0))))
+;; Fail the build on MIR that breaks the canonical shape.
+(def- xa-w64-aud (ok nm what) (if ok t (error (cat "freestanding Win64 MIR audit: " what " in " nm))))
+;; Check one final leaf: exact prologue, every write of a non-volatile register saved, exact epilogues, constant `rsp`, no
+;; `rbp`, no branch out of the function, no overwritten save slot, and aligned call sites with home space.
+(def- xa-w64-audit-fn (ir ext-p)
+  (let* ((nm (str (nth 1 (car ir)))) (wr (xa-w64-wr-masks (cdr ir) 0 0)) (p (xa-w64-read-pro (cdr ir) (cdr wr)))
+         (ps (vec-ref p 0)) (fs (vec-ref p 1)) (xm (vec-ref p 2)) (np (xa-list-len ps)) (out (if (null xm) 0 (vec-ref p 3)))
+         (tot (fx+ fs (fx* 8 np)))
+         (_sv (xa-w64-aud (and (equal ps (xa-w64-regs (car wr))) (equal xm (xa-w64-regs (cdr wr)))) nm "unsaved non-volatile register"))
+         (_pr (xa-w64-aud (equal (xa-w64-prologue ps xm fs out) (xa-w64-take (cdr ir) (vec-ref p 4) nil)) nm "non-canonical prologue"))
+         (_al (xa-w64-aud (or (fx= tot 0) (fx= (fxand (fx+ tot 8) 15) 0)) nm "misaligned frame")))
+    (xa-w64-audit-body (vec-ref p 4) (vec nm (xa-w64-epilogue-rev ps xm fs out) (xa-w64-lbls ir (map)) tot fs out (fx* 16 (xa-list-len xm)) ext-p) nil)))
+;; Elements of `xs` before tail `end`.
+(def- xa-w64-take (xs end acc) (if (or (null xs) (eq xs end)) (reverse acc) (xa-w64-take (cdr xs) end (cons (car xs) acc))))
+;; Check body instructions; `rv` holds the reversed code before the current one.
+(def- xa-w64-audit-body (xs cx rv)
+  (if (null xs) t
+    (let* ((i (car xs)) (op (car i)) (nm (vec-ref cx 0)) (epi (vec-ref cx 1)) (rest (cdr xs)))
+      (if (and (pairp epi) (xa-w64-epi-at-p xs (reverse epi)))
+        (xa-w64-audit-body (xa-w64-drop-n rest (xa-list-len epi)) cx nil)
+        (let* ((_x (cond
+                     ((fx= op 21) (xa-w64-aud (null epi) nm "return without the canonical epilogue"))
+                     ((and (fx>= op 5) (fx<= op 8)) (xa-w64-aud (has (vec-ref cx 2) (if (fx<= op 6) (nth 2 i) (nth 1 i))) nm "branch out of the function"))
+                     ((fx= op 9) (xa-w64-aud (and (fx> (vec-ref cx 4) 31) (not (equal (nth 1 i) "xa_fs_chkstk"))
+                                                  (or (not (equal (nth 1 i) "rt_prim_oob")) (and (vec-ref cx 7) (pairp rest) (equal (car rest) '(75))))) nm "bad call site"))
+                     ((fx= op 48) (xa-w64-aud (equal i (xa-w64-ud2)) nm "raw bytes"))
+                     ((or (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 182)) (xa-w64-aud nil nm "stack operation outside the prologue"))
+                     (t (xa-w64-audit-ops i cx)))))
+          (xa-w64-audit-body rest cx (cons i rv)))))))
+;; True when `xs` starts with epilogue `epi` followed by `ret`.
+(def- xa-w64-epi-at-p (xs epi)
+  (cond ((null xs) nil) ((null epi) (equal (car xs) '(21))) ((equal (car xs) (car epi)) (xa-w64-epi-at-p (cdr xs) (cdr epi))) (t nil)))
+;; Drop `n` elements.
+(def- xa-w64-drop-n (xs n) (if (fx<= n 0) xs (xa-w64-drop-n (cdr xs) (fx- n 1))))
+;; Check the operands of an ordinary body instruction.
+(def- xa-w64-audit-ops (i cx)
+  (let* ((mx (xa-w64-mem-ix (car i))) (nm (vec-ref cx 0)) (b (if (null mx) -1 (nth (car mx) i))) (_b (xa-w64-chk-bare i (xa-w64-gprs i) (if (null mx) -1 (car mx)) nm)))
+    (cond
+      ((fx= b 5) (xa-w64-aud nil nm "rbp operand"))
+      ((not (fx= b 4)) t)
+      (t (let ((d (xa-w64-disp i mx)))
+           (xa-w64-aud (and (fx>= d 0) (or (fx= (vec-ref cx 6) 0) (fx< d (vec-ref cx 5)) (fx>= d (fx+ (vec-ref cx 5) (vec-ref cx 6))))
+                            (or (fx< d (vec-ref cx 4)) (fx>= d (fx+ (vec-ref cx 3) 40))))
+             nm "access to a saved register, the return address or below rsp"))))))
+;; Audit every leaf and return the instruction lists the generic opcode audit still has to see (without page probes, the
+;; helper call and trap bytes, whose exact forms were checked here).
+(def xa-w64-audit-all (ps ext-p acc)
+  (if (null ps) (reverse acc)
+    (let ((_a (xa-w64-audit-fn (cdr (car ps)) ext-p)))
+      (xa-w64-audit-all (cdr ps) ext-p (cons (xa-w64-plain (cdr (car ps)) nil) acc)))))
+;; Drop op 182, op 48 and `call xa_fs_chkstk`; a dropped trap block becomes a self-jump so later code stays unreachable.
+(def- xa-w64-plain (xs acc)
+  (if (null xs) (reverse acc)
+    (let ((i (car xs)))
+      (xa-w64-plain (cdr xs)
+        (cond ((or (fx= (car i) 182) (equal i '(9 "xa_fs_chkstk"))) acc)
+              ((fx= (car i) 48) (cons '(75) acc))
+              (t (cons i acc)))))))
+
+;; Unwind records `(name start end prologue-size ops)` of layout entries `lay` with final code `ps`; a frameless leaf has
+;; none, because the unwinder then takes the return address from `[rsp]`.
+(def xa-w64-unwinds (ps lay acc)
+  (if (null ps) (reverse acc)
+    (let* ((e (car lay)) (ir (cdr (car ps))) (chk (equal (nth 0 e) "xa_fs_chkstk"))
+           (p (if chk nil (xa-w64-pro-of (cdr ir))))
+           (sz (if chk 4 (vec-ref p 5))) (ops (if chk '((alloc 4 16)) (vec-ref p 6))) (st (nth 3 e)))
+      (xa-w64-unwinds (cdr ps) (cdr lay) (if (null ops) acc (cons (list (nth 2 e) st (fx+ st (nth 4 e)) sz ops) acc))))))
+
+;;; ============================================================================
+;;; 5. MIR dump `(xa-air-mir-dump-v2 "x64-win64-alien-s" ...)`
+;;; ============================================================================
+
+;; Append the helper to `ps` when layout `lay` has its extra entry.
+(def xa-w64-with-chk (ps lay) (if (fx> (xa-list-len lay) (xa-list-len ps)) (append ps (list (xa-w64-chk-prep))) ps))
+;; `rsp`-relative `(offset slot-size declared-size)` stack objects of tagged function `fn` with final code `ir`. A slot is the
+;; declared size rounded up to 16 bytes.
+(def- xa-w64-objs (fn ir)
+  (let* ((al (xa-air-ra-scan-allocas fn)) (p (xa-w64-pro-of (cdr ir))) (ob (xa-w64-out-bytes fn)) (blks (xa-air-fn-blocks fn))
+         (out (cond ((not (xa-w64-calls-p (vec-ref p 4))) 0) ((fx> ob 32) ob) (t 32))) (base (fx+ out (fx* 16 (xa-list-len (vec-ref p 2))))))
+    (if (or (fx= (car al) 0) (not (xa-w64-addr-p (vec-ref p 4)))) nil
+      (xa-w64-obj-blks blks 0 (xa-air-v-nblks blks) (cdr al) base nil))))
+;; Collect the objects of blocks `blks[b..n)` in ascending order.
+(def- xa-w64-obj-blks (blks b n offs base acc)
+  (if (fx>= b n) acc
+    (let ((iv (xa-air-blk-insts (xa-air-v-blk-at blks b)))) (xa-w64-obj-blks blks (fx+ b 1) n offs base (xa-w64-obj-insts iv 0 (xa-air-v-ninsts iv) offs base acc)))))
+;; Add each `l.alloca` of `iv[i..n)`; clones of one buffer share its offset.
+(def- xa-w64-obj-insts (iv i n offs base acc)
+  (if (fx>= i n) acc
+    (let* ((x (xa-air-v-inst-at iv i)) (as (xa-air-inst-args x)) (ds (xa-air-inst-dsts x))
+           (sz (if (and (equal (str (xa-air-inst-op x)) "l.alloca") (pairp as) (pairp ds) (eq (xa-air-v-op-tag (car as)) 'imm-i)) (xa-air-v-op-arg1 (car as)) 0)))
+      (xa-w64-obj-insts iv (fx+ i 1) n offs base
+        (if (fx<= sz 0) acc (xa-w64-ins-obj (list (fx+ base (get offs (xa-air-v-dst-name (car ds)))) (xa-w64-up16 sz) sz) acc nil))))))
+;; True when `xs` calls anything; true when `xs` takes an `rsp`-based address.
+(def- xa-w64-calls-p (xs) (cond ((null xs) nil) ((fx= (car (car xs)) 9) t) (t (xa-w64-calls-p (cdr xs)))))
+(def- xa-w64-addr-p (xs)
+  (cond ((null xs) nil)
+        ((let ((mx (xa-w64-mem-ix (car (car xs))))) (and (not (null mx)) (fx= (nth (car mx) (car xs)) 4) (or (fx= (car (car xs)) 14) (fx> (cdr mx) 3)))) t)
+        (t (xa-w64-addr-p (cdr xs)))))
+;; Insert object `x` into ascending distinct list `ys` (a leaf has few stack buffers).
+(def- xa-w64-ins-obj (x ys pre)
+  (cond ((or (null ys) (fx< (car x) (car (car ys)))) (xa-rev-prepend pre (cons x ys))) ((fx= (car x) (car (car ys))) (xa-rev-prepend pre ys))
+        (t (xa-w64-ins-obj x (cdr ys) (cons (car ys) pre)))))
+;; Text of instruction list `xs`, keeping the two trap bytes that the shared serializer would reduce to a length.
+(def- xa-w64-ir-text (xs cur acc)
+  (cond
+    ((null xs) (bytes-concat (list "(\n" (bytes-concat (reverse (cons (xa-w64-ir-seg cur) acc))) ")")))
+    ((fx= (car (car xs)) 48) (xa-w64-ir-text (cdr xs) nil (cons (cat "(48 " (cat (xa-ir-sexp-esc (nth 1 (car xs))) ")\n")) (cons (xa-w64-ir-seg cur) acc))))
+    (t (xa-w64-ir-text (cdr xs) (cons (car xs) cur) acc))))
+;; Lines of the reversed run `cur`.
+(def- xa-w64-ir-seg (cur) (if (null cur) "" (let ((s (xa-ir-sexp-list (reverse cur)))) (sub s 2 (fx- (len s) 1)))))
+;; Text of the dump entries: `(name 0 stack-bytes t (ir) nil (ev 1 (win64-v1 (sym EMITTED PUBLIC) (sig TEXT) (objs ...)
+;; (rdata ...))))`; the first entry carries the module's `(label offset size)` read-only tables `ro`.
+(def- xa-w64-mir-ents (ps leaves fns ls ro acc)
+  (if (null ps) (bytes-concat (reverse acc))
+    (let* ((chk (null fns)) (ir0 (cdr (car ps))) (lf (car leaves)) (ir (if chk ir0 (xa-fs-mir-x64-relabel ir0 ls nil)))
+           (ev (if chk '(ev 1 (win64-v1 helper))
+                 (list 'ev 1 (list 'win64-v1 (list 'sym (nth 1 lf) (null (nth 5 lf))) (list 'sig (xa-fs-leaf-sig-str (nth 2 lf) (nth 6 lf)))
+                                   (cons 'objs (xa-w64-objs (car fns) ir0)) (cons 'rdata ro))))))
+      (xa-w64-mir-ents (cdr ps) (if chk nil (cdr leaves)) (if chk nil (cdr fns)) ls nil
+        (cons (bytes-concat (list "(" (xa-ir-sexp-esc (if chk "xa_fs_chkstk" (cat "xfn:" (nth 0 lf)))) " 0 " (str (xa-be-x64-p3-frame-bytes ir0)) " t\n"
+                                  (xa-w64-ir-text ir nil nil) " nil " (format-sexp ev) ")\n")) acc)))))
+;; `(label offset size)` of each `.rodata` definition `(label data offset size obj)`.
+(def- xa-w64-ro-spans (ds acc) (if (null ds) (reverse acc) (xa-w64-ro-spans (cdr ds) (cons (list (nth 0 (car ds)) (nth 2 (car ds)) (nth 3 (car ds))) acc))))
+;; Dump final Win64 MIR `ps` (with the helper last when used); `fns` are the module functions before ABI tagging, `exts`
+;; the parsed `extern-leaf` list and `ro` the `.rodata` definitions.
+(def xa-w64-mir (ps leaves fns exts ro)
+  (bytes-concat (list "(xa-air-mir-dump-v2 \"x64-win64-alien-s\" nil nil\n(\n"
+                      (xa-w64-mir-ents ps leaves (nth 3 (xa-w64-tag-mod (xa-air-mk-mod "" nil fns nil) exts)) (xa-air-sroa-defs-dsts leaves (map)) (xa-w64-ro-spans ro nil) nil) "))\n")))

@@ -32,7 +32,7 @@
     (print "                       aarch64-linux-android, aarch64-apple-darwin, arm64-apple-darwin, aarch64-apple-ios,")
     (print "                       arm64-apple-ios, aarch64-apple-ios-sim, arm64-apple-ios-sim) or freestanding (x86-64-none,")
     (print "                       x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf, aarch64-none,")
-    (print "                       arm64-none, aarch64-unknown-none, aarch64-none-elf, aarch64-apple-none, wasm32-none, wasm32-unknown-none)")
+    (print "                       arm64-none, aarch64-unknown-none, aarch64-none-elf, aarch64-apple-none, wasm32-none, wasm32-unknown-none), or x86-64-pc-windows-msvc")
     (print "  --minos <ver>       Apple deployment minimum version (<major>[.<minor>[.<patch>]], e.g. 16.0 or 17.0;")
     (print "                      requires an Apple AArch64 --target; aarch64-apple-ios needs --minos >= 17.0 for static CRC32)")
     (print "  --sdk-version <ver> Apple SDK version (<major>[.<minor>[.<patch>]], e.g. 17.0 or 18; requires an Apple AArch64 --target)")
@@ -47,6 +47,8 @@
     (print "  --allow-bounded-recursion With --strict-unpriv: permit certified closed bounded-recursion SCCs (1 <= N <= 64)")
     (print "  --max-stack-bytes <B>     With --strict-unpriv: whole-entry worst-case stack budget in bytes (default: 65536)")
     (print "  --allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]],...> With --strict-unpriv: allowlist external Typed Alien-S call-leaf targets")
+    (print "                      (Windows: SYM:win64:SLOTS:RET:DIGEST16, SLOTS i|s|d in order or - for none, RET i|s|d)")
+    (print "  --trap-mode <inline|extern|sym:NAME>, --export-dll <sym[:data],...>  Windows policy: trap form and exact DLL exports")
     (print "  --allow-crc32       With --strict-unpriv: permit static HW CRC32C (SSE4.2 / ARMv8.1 CRC32) on freestanding Alien-S dumps")
     (print "  --allow-static-mut  With --strict-unpriv: permit verified (sdata-table ...) .bss/.data static storage")
     (print "  --allow-tls         With --allow-static-mut: permit Local-Exec :tls statics on hosted ELF64 Linux/Android targets")
@@ -189,7 +191,7 @@
          (m (put m "tsan-atomics" nil))
          (m (put m "tls-model" nil))
          (m (put m "android-api" nil))
-         (m (put m "obj-file" nil))
+         (m (put (put (put m "obj-file" nil) "trap-mode" nil) "export-dll" nil))
          (m (put m "arch" "x86-64"))
          (m (put m "arch-explicit" nil))
          (m (put m "arch-val" nil))
@@ -231,6 +233,7 @@
          (equal s "aarch64-apple-ios") (equal s "arm64-apple-ios")
          (equal s "aarch64-apple-ios-sim") (equal s "arm64-apple-ios-sim"))
      (cons "aarch64" nil))
+    ((xaw-target-p s) (cons "x86-64" nil))
     ((or (equal s "x86-64-none") (equal s "x86_64-none") (equal s "x86_64-unknown-none")
          (equal s "x86-64-unknown-none") (equal s "x86_64-none-elf") (equal s "x86-64-none-elf"))
      (cons "x86-64" t))
@@ -292,13 +295,24 @@
 (def- xav-target-raw-syscall-p ((target any)) -> bool
   (if (not (stringp target)) nil
     (let ((td (xav-parse-target-triple target)))
-      (and (pairp td) (or (equal (car td) "x86-64")
+      (and (pairp td) (or (and (equal (car td) "x86-64") (not (xaw-target-p target)))
                           (not (null (member (xav-canon-a64-target target) '("aarch64-linux" "aarch64-linux-android" "aarch64-none")))))))))
+
+;; Win64-only policy rules: `--trap-mode`, `--export-dll` and ordered import signatures need a Windows target, and that
+;; target accepts neither count-only imports nor Linux/ELF permissions. Returns an error string or nil.
+(def- xav-w64-args-err ((cfg xai-cfg-map)) -> any
+  (let* ((w (xaw-target-p (get cfg "target-val"))) (em (get cfg "allow-extern-leaf")) (mixed (and (mapp em) (map-fold (lambda ((z any) _k x) -> any (or z (not (eq (vecp x) w)))) nil em))))
+    (cond ((and (not w) (or (get cfg "trap-mode") (get cfg "export-dll"))) "--trap-mode and --export-dll require --target x86-64-pc-windows-msvc")
+      (mixed (if w "--allow-extern-leaf needs SYM:win64:SLOTS:RET:DIGEST16 entries on a Windows --target" "SYM:win64:... --allow-extern-leaf entries require a Windows --target"))
+      ((not w) nil) ((or (get cfg "allow-tls") (get cfg "tls-model")) "--allow-tls is not supported on a Windows --target")
+      ((get cfg "tsan-atomics") "--tsan-atomics is not supported on a Windows --target") ((null (get cfg "air-file")) "a Windows --target requires --air-file")
+      (t (xaw-policy-err (get cfg "trap-mode") em)))))
 
 ;; Validate cross-flag CLI preconditions once all arguments are parsed.
 (def- xav-check-final-args ((cfg xai-cfg-map)) -> (pair bool any)
   (cond
     ((get cfg "help") (cons t cfg))
+    ((not (null (xav-w64-args-err cfg))) (cons nil (xav-w64-args-err cfg)))
     ((not (null (xwf-check-cfg cfg))) (cons nil (xwf-check-cfg cfg)))
     ((and (get cfg "allow-priv-isa") (not (get cfg "strict-unpriv")))
      (cons nil "--allow-priv-isa requires --strict-unpriv"))
@@ -421,7 +435,7 @@
         ((equal a "--allow-static-mut") (xav-parse-args-loop rem (put cfg "allow-static-mut" t)))
         ((equal a "--allow-tls") (xav-parse-args-loop rem (put cfg "allow-tls" t)))
         ((equal a "--tsan-atomics") (xav-parse-args-loop rem (put cfg "tsan-atomics" t)))
-        ((or (equal a "--tls-model") (equal a "--android-api") (equal a "--obj-file"))
+        ((or (equal a "--tls-model") (equal a "--android-api") (equal a "--obj-file") (equal a "--trap-mode") (equal a "--export-dll"))
          (xav-sd-parse-kv a rem cfg))
         ((equal a "--allow-bounded-recursion") (xav-parse-args-loop rem (put cfg "allow-bounded-recursion" t)))
         ((equal a "--max-stack-bytes") (xav-parse-max-stack-arg rem cfg))
@@ -447,7 +461,7 @@
         ((equal a "--target")
          (let ((tp (if (pairp rem) (xav-parse-target-triple (car rem)) nil)))
            (if (null tp)
-             (cons nil "invalid --target value (expected x86_64-linux, x86-64-linux, x86-64-linux-android, aarch64-linux, aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, x86-64-none, aarch64-none, aarch64-apple-none, or wasm32-none)")
+             (cons nil "invalid --target value (expected x86_64-linux, x86-64-linux, x86-64-linux-android, aarch64-linux, aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, x86-64-none, aarch64-none, aarch64-apple-none, x86-64-pc-windows-msvc, or wasm32-none)")
              (let ((tv (car rem))
                    (av (get cfg "arch-val")))
                (cond
@@ -1647,7 +1661,7 @@
                          (if (not (and (vecp ob) (eq (at ob 0) 'ok)))
                            (values nil (cat "object read error in " op ": " (str (at ob 1))) 0 0 0)
                            (xav-sd-verify-form (car forms) rt-tbls req-arch fs-target-p
-                             (vec (at sdf 0) (at sdf 1) (at sdf 2) (at sdf 3) (at sdf 4) (at sdf 5) (at sdf 6) (at ob 1))))))))))))))))
+                             (put sdf 7 (at ob 1))))))))))))))))
 
 ;; Build a D-deep nested `(module mN ...)` form in O(1) stack for `xav-mod-names` regression testing.
 (def- xav-nest-mod-form ((n i64) (inner any)) -> any
@@ -1794,7 +1808,7 @@
              (bind (ok msg af mf mi) (xav-verify-air-file-bound-rt ap rt-tbls req-arch fs-p
                                        (vec (not (null (get cfg "strict-unpriv"))) (not (null (get cfg "allow-static-mut")))
                                             (not (null (get cfg "allow-tls"))) (get cfg "target-val") fs-p
-                                            (get cfg "android-api") (get cfg "tls-model") (get cfg "obj-file")))
+                                            (get cfg "android-api") (get cfg "tls-model") (get cfg "obj-file") (get cfg "trap-mode") (get cfg "export-dll")))
                (if ok
                  (xav-finish nil t0 t (cat "air-file=" ap " air_fns=" (str af) " mir_fns=" (str mf) " mir_insts=" (str mi)))
                  (xav-finish nil t0 nil (cat ap ": " msg))))))
@@ -1949,6 +1963,11 @@
   (let* ((n (len tok)) (col (xav-ext-leaf-find-byte tok 0 n 58)))
     (cond
       ((fx= n 0) (cons nil "invalid --allow-extern-leaf: empty symbol entry"))
+      ((xaw-import-tok-p tok)
+       (let ((x (xaw-parse-import tok)))
+         (cond ((or (null x) (not (xav-ext-leaf-sym-ok-p (car x)))) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
+               ((and (has m (car x)) (not (equal (get m (car x)) (cdr x)))) (cons nil (cat "conflicting --allow-extern-leaf spec for: " (car x))))
+               (t (cons t (put m (car x) (cdr x)))))))
       ((fx>= col 0)
        (let* ((sym (sub tok 0 col))
               (col2 (xav-ext-leaf-find-byte tok (fx+ col 1) n 58))
@@ -1967,12 +1986,12 @@
                ((fx= nf -2) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
                ((and (fx>= col3 0) (fx< nf 0)) (cons nil (cat "invalid --allow-extern-leaf FP count (expected 0..8): " tok)))
                (t (let ((pv (xav-ext-val-pack ng fp-p nf)))
-                    (if (and (has m sym) (not (fx= (get m sym) pv)))
+                    (if (and (has m sym) (not (equal (get m sym) pv)))
                       (cons nil (cat "conflicting --allow-extern-leaf spec for: " sym))
                       (cons t (put m sym pv))))))))))
       ((not (xav-ext-leaf-sym-ok-p tok)) (cons nil (cat "invalid or reserved --allow-extern-leaf symbol: " tok)))
       (t (let ((pv (xav-ext-val-pack -1 nil -1)))
-           (if (and (has m tok) (not (fx= (get m tok) pv)))
+           (if (and (has m tok) (not (equal (get m tok) pv)))
              (cons nil (cat "conflicting --allow-extern-leaf entry for: " tok))
              (cons t (put m tok pv))))))))
 

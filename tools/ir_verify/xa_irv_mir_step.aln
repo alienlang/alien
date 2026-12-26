@@ -1138,6 +1138,7 @@
         ((fx= op 59)
          (cat fn-name "@" (str idx) ": R4 violation: heap-register-clobbering call <indirect> while r12/r13 borrowed"))
         ((and framed-nhr (stringp tgt) (or (xav-amir-rt-nhr-safe-p tgt strict-noalloc) (xav-tsan-sym-p tgt))) "")
+        ((and framed-nhr strict-p dump-no-tc (fx= op 9) (stringp tgt) (xav-rt-ext-leaf-p rt-tbls tgt)) "")
         ((and is-local-nogc (stringp tgt))
          (let ((ctk (get-or mir-nhr tgt 2)))
            (cond
@@ -2294,7 +2295,8 @@
 ;; with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 ;; (xav-cfe-en-p; only a reader's self transfers consult it).
 ;; Populate per-function cached slots `18..20` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`) and `25` (`rmv-ex`)
-;; Also preserve the raw-S summaries at slot 27 and the opt-in syscall dataflow policy at slot 29.
+;; Also preserve the raw-S summaries at slot 27, the opt-in syscall dataflow policy at slot 29 and the Win64 stack objects
+;; at slot 34.
 (def- xav-amir-fn-rt-tbls ((rt-tbls any) (fn-name str)) -> vec
   (let* ((mnhr (xav-rt-tbl rt-tbls 5 nil)) (in-nhr (and (not (null mnhr)) (has mnhr fn-name)))
          (rm (xav-rt-tbl rt-tbls 16 nil)) (in-rm (and (not (null rm)) (has rm fn-name)))
@@ -2303,13 +2305,13 @@
          (fxr (xav-rt-tbl rt-tbls 22 nil)) (rvm (xav-rt-tbl rt-tbls 23 nil)) (rmex-m (xav-rt-tbl rt-tbls 24 nil))
          (rmex (if (and (not (null rmex-m)) (has rmex-m fn-name)) (get rmex-m fn-name) 0))
          (fxp (xav-rt-tbl rt-tbls 26 nil)) (raws (xav-rt-tbl rt-tbls 27 nil)) (strp (xav-rt-tbl rt-tbls 28 nil)) (sysp (xav-rt-tbl rt-tbls 29 nil))
-         (apriv (xav-rt-allow-priv-isa-p rt-tbls)) (hws (xav-rt-tbl rt-tbls 31 nil)) (fxs (xav-rt-tbl rt-tbls 32 nil)) (extm (xav-rt-tbl rt-tbls 33 nil)))
+         (apriv (xav-rt-allow-priv-isa-p rt-tbls)) (hws (xav-rt-tbl rt-tbls 31 nil)) (fxs (xav-rt-tbl rt-tbls 32 nil)) (extm (xav-rt-tbl rt-tbls 33 nil)) (objm (xav-rt-w64-objs rt-tbls)))
     (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4) mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
-           (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14) t2m rm (at rt-tbls 17) in-nhr in-rm t2b (at rt-tbls 21) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm)
+           (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14) t2m rm (at rt-tbls 17) in-nhr in-rm t2b (at rt-tbls 21) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm objm)
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map)) (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr
            (xav-rt-tbl rt-tbls 6 nil) (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil) (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil)
-           (xav-rt-tbl rt-tbls 12 nil) mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil) in-nhr in-rm t2b (xav-rt-tbl rt-tbls 21 nil) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm))))
+           (xav-rt-tbl rt-tbls 12 nil) mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil) in-nhr in-rm t2b (xav-rt-tbl rt-tbls 21 nil) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm objm))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))
@@ -2594,7 +2596,7 @@
                                          (xav-t2-raw-mv-val-mask-map (nth 4 form) lmod)
                                          (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod) 0 fn-fxpar s-sum fn-strpar
                                          (if allow-sys (xav-amir-compute-sys-fns mir-fns) nil)
-                                         (xav-rt-allow-priv-isa-p rt-tbls) hw-set fx-callees (if raw-s-p ext-m nil))))
+                                         (xav-rt-allow-priv-isa-p rt-tbls) hw-set fx-callees (if raw-s-p ext-m nil) (xav-rt-w64-objs rt-tbls))))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))

@@ -2,7 +2,7 @@
 ;;; Audit the Win64 COFF compiler output and the PE32+ images linked from it.
 ;;; Run from the checkout root. COFF and DWARF checks require only the built Alien tools.
 ;;; Env, each tool a path or a bare name on PATH:
-;;;   ALIEN_WINE or WINE            runs the linked programs; WINEPREFIX (else a private prefix, stopped afterwards) and TMPDIR
+;;;   ALIEN_WINE or WINE            runs the linked programs in a private prefix, stopped afterwards, below TMPDIR
 ;;;   WIN64_LINK                    links a program as `$WIN64_LINK <obj> <exe>`, as in win64_fs_parity_test.aln
 ;;;   ALIEN_LLD_LINK or LLD_LINK    lld-link, for DLLs and, without WIN64_LINK, programs; WIN64_IMPORT_LIBS, else MinGW libraries
 ;;; DLLs need linker options. With WIN64_LINK but no usable lld-link they go through MinGW gcc, else through WIN64_LINK
@@ -1306,7 +1306,7 @@
         (if (= (at w 0) 0) t (error (cat "private Wine prefix did not stop: " server " " (s/trim (at w 2)))))))))
 
 ;; Keep the fixtures small while exercising a native import, ACR mailbox and C ABI export. Return the tally and the reason
-;; why its skips must fail. wine-run uses the caller's WINEPREFIX, which stays untouched, or else `wineprefix` in dir.
+;; why its skips must fail. wine-run always uses `wineprefix` in dir, so the caller's WINEPREFIX stays untouched.
 (def- run-audit ((dir str)) -> (pair (list i64) str) (!io !fs !fs-ro !exec !try)
   (let* ((rig (find-rig dir))
          (stock (sh/path-join dir "stock.aln"))

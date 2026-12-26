@@ -5,7 +5,7 @@
 ;;;      argument types, direct and `ar` links, C99/C++20 headers, live execution.
 ;;;   2. AArch64 (none/linux/android) at `-O1/-O2/-Os`: ELF64 audit, `ld.lld` links, live `qemu-aarch64` execution.
 ;;;   3. Apple Mach-O64 (none/darwin/ios): relocation and symbol-table audit, live `ld64.lld` link.
-;;;   4. Win64 COFF and `wasm32-none`: fail-closed `extern-leaf` rejection plus the hosted `--lib` `extern-c` regression.
+;;;   4. Win64 COFF `extern-leaf` companions, fail-closed `wasm32-none`, and the hosted `--lib` `extern-c` regression.
 ;;;   5. Compile-time, CLI and link-time negatives, then `alien-ir-verify --strict-unpriv` negatives and controls (5 to 12).
 
 (import sh :as sh)
@@ -841,11 +841,15 @@
               o-none-a o-none-a2 o-none-b "-o" (cat d "/libxmod_apple.dylib")))
       skips)))
 
-;; Suite 4: Win64 COFF (`x86-64-windows`) Relocation Verification + Fail-Closed `--alien-s`
+;; Suite 4: Win64 COFF (`x86-64-windows`) relocation and companion checks + fail-closed Wasm32 `--alien-s`
 (def- test-suite4-win64-coff ((alien str) (d str) (fb str)) -> bool (!io !fs !exec)
-  ;; Typed Alien-S fails closed on Win64 & hosted Wasm32, and `extern-leaf` fails closed on `wasm32-none`.
-  (xm-fail "reject --alien-s on x86-64-windows (fail closed)" "--alien-s is not supported on target"
-    (list alien "--alien-s" "--target" "x86-64-windows" "--file" fb "--out-obj" (cat d "/bad_win.obj")))
+  ;; Win64 imports carry `/INCLUDE:` companions; hosted Wasm32 `--alien-s` and `wasm32-none` `extern-leaf` fail closed.
+  (let ((wo (cat d "/mod_b_win.obj")))
+    (xm-ok "Win64 COFF --alien-s extern-leaf .obj emit"
+      (list alien "--alien-s" "--target" "x86-64-windows" "--allow-fp-simd" "--file" fb "--out-obj" wo))
+    (xm-check "Win64 COFF --alien-s importer companions" (s/contains (read-file wo) "/INCLUDE:xa_leafsig_moda_add2_")))
+  (xm-fail "reject count-only --allow-extern-leaf on Win64" "expected SYM:win64:SLOTS:RET:DIGEST16"
+    (list alien "--alien-s" "--target" "x86-64-windows" "--allow-fp-simd" "--file" fb "--allow-extern-leaf" "moda_add2:2" "--out-obj" (cat d "/bad_win.obj")))
   (xm-fail "reject --alien-s on wasm32 (fail closed)" "--alien-s is not supported on target"
     (list alien "--alien-s" "--target" "wasm32-unknown-unknown" "--file" fb "--out-obj" (cat d "/bad_w32.wasm")))
   (write-files! d

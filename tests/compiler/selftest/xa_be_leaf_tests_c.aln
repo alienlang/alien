@@ -770,7 +770,7 @@
          (cw64 (xa-ffi-classify-args p8f td-w64 0))
          (ca64 (xa-be-a64-classify-args p10i td-a64 0)) (cmac (xa-be-a64-classify-args p10i td-mac 0))
          (fr-t2 (put (xa-air-list-to-vec (xa-be-leaf-st-rep nil 29 nil)) 9 (put (map) 0 -24)))
-         (t2-ins (reverse (car (xa-be-x64-load-tier2-params (list (cons 4 '(raw-slot 0))) fr-t2 '(nil nil nil)))))
+         (t2-ins (reverse (car (xa-be-x64-load-tier2-params (list (cons 4 '(raw-slot 0))) fr-t2 16 '(nil nil nil)))))
          (t2-body (xa-air-list-to-vec (xa-blc-cat '((0 ".L0")) t2-ins '((28 7 7) (5 "e" ".Lb") (21)))))
          (t2-desc (list (list 48 "raw-f64" 8 (cons 'mem -24)))))
     (xa-blc-cat
