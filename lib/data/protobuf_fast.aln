@@ -108,36 +108,24 @@
   ;; Returns the per-message packed field metadata vector of a PbFastPlan.
   (def pbfastplan-fmeta ((p PbFastPlan)) -> (vec i64-vec) (pbplanfast-fmeta p))
   ;; True when two fast plans have identical schema-time field dispatch tables (pointer fast path first).
-  (def plan-same? ((a PbFastPlan) (b PbFastPlan)) -> bool
-    (or (eq a b) (and (equal (pbplanfast-by-name a) (pbplanfast-by-name b))
-                      (equal (pbplanfast-fmeta a) (pbplanfast-fmeta b)))))
+  (def plan-same? ((a PbFastPlan) (b PbFastPlan)) -> bool (or (eq a b) (and (equal (pbplanfast-by-name a) (pbplanfast-by-name b)) (equal (pbplanfast-fmeta a) (pbplanfast-fmeta b)))))
   ;; Compact unboxed preorder tape for a cleanly decoded canonical message (or sub-slice message).
   (struct PbTape (src str) (tv i64-vec) (tstart i64) (tlen i64) (plan PbFastPlan) (mid i64) (maxd i64))
   ;; Validating sub-slice constructor for PbTape (replaces raw make-pbtape export; fails closed on invalid bounds, overflow, or non-submessage slots).
   (def pb-tape-subslice ((tp PbTape) (idx i64) (nxt i64) (sub-mid i64) (smd i64)) -> (? PbTape)
-    (let* ((tv (pbtape-tv tp)) (tstart (pbtape-tstart tp)) (tlen (pbtape-tlen tp))
-           (pl (pbtape-plan tp)) (nm (len (pbplanfast-fmeta pl))))
-      (if (or (fx< tstart 0) (fx< tlen 2) (fx> tlen (i64-vec-len tv))
-              (fx< idx tstart) (fx> idx (fx- tlen 2))
-              (fx< sub-mid 0) (fx>= sub-mid nm) (fx< smd 0) (fx> smd (pbtape-maxd tp)))
-        nil
-        (let* ((w0 (i64-vec-ref tv idx)) (w1 (i64-vec-ref tv (fx+ idx 1)))
-               (end1 (fxand w1 67108863)) (d1 (fxshr w1 26)))
-          (if (or (fx< w0 0) (not (fx= (fxand w0 15) 0)) (not (fx= end1 nxt)) (not (fx= d1 smd))
-                  (fx< nxt (fx+ idx 2)) (fx> nxt tlen))
-            nil
+    (let* ((tv (pbtape-tv tp)) (tstart (pbtape-tstart tp)) (tlen (pbtape-tlen tp)) (pl (pbtape-plan tp)))
+      (if (or (fx< tstart 0) (fx< tlen 2) (fx> tlen (i64-vec-len tv)) (fx< idx tstart) (fx> idx (fx- tlen 2))
+              (fx< sub-mid 0) (fx>= sub-mid (len (pbplanfast-fmeta pl))) (fx< smd 0) (fx> smd (pbtape-maxd tp))) nil
+        (let ((w0 (i64-vec-ref tv idx)) (w1 (i64-vec-ref tv (fx+ idx 1))))
+          (if (or (fx< w0 0) (not (fx= (fxand w0 15) 0)) (not (fx= (fxand w1 67108863) nxt))
+                  (not (fx= (fxshr w1 26) smd)) (fx< nxt (fx+ idx 2)) (fx> nxt tlen)) nil
             (make-pbtape (pbtape-src tp) tv (fx+ idx 2) nxt pl sub-mid smd))))))
   ;; Packs schema field metadata into one unboxed i64 for O(1) tape dispatch (sub-mid >= 65535 uses 65535 bail sentinel).
   (def pack-field-meta ((kind i64) (lab i64) (ewt i64) (packed bool) (oneof i64) (sub-mid i64)) -> i64
-    (fxor kind
-      (fxor (fxshl lab 5)
-        (fxor (fxshl ewt 7)
-          (fxor (if packed 1024 0)
-            (fxor (if (fx>= oneof 0) 2048 0)
-              (fxshl (if (or (fx< sub-mid 0) (fx>= sub-mid 65535)) 65535 sub-mid) 12)))))))
+    (fxor kind (fxor (fxshl lab 5) (fxor (fxshl ewt 7) (fxor (if packed 1024 0)
+      (fxor (if (fx>= oneof 0) 2048 0) (fxshl (if (or (fx< sub-mid 0) (fx>= sub-mid 65535)) 65535 sub-mid) 12)))))))
   ;; Copies src[i..n) into a fresh unique !i64-vec when growing the protobuf tape.
-  (def- pb-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (pb-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
+  (def- pb-copy-i64 ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec (if (fx>= i n) dst (pb-copy-i64 src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
   ;; Compile-time 8-byte ASCII MSB broadcast 0x8080808080808080 (folds directly into u64 immediates, 0 runtime shift/or).
   (defmacro pb-msb8 () (* 128 72340172838076673))
   ;; Inline 0 or 8..24B ASCII tail short-circuit for UTF-8 loops (shared across 2B/3B/2x3B arms -> zero code dup).
@@ -328,6 +316,30 @@
          (if (u64= (u64-or h4 (u64-and (u64-and hl (u64-not h)) (u64-not nz))) 0)
            (fx+ csum (i64-popcnt h))
            -1)))))
+  ;; One 8B SWAR step for pack-u32-le32 (returns bad mask given word w, prev h, prev h2; binds h and h2 in caller via macro).
+  (defmacro pb-u32-step (w hp h2p m80 m7f)
+    `(let* ((__w ,w) (__h (u64-and __w ,m80)) (__hl (u64-or (u64-shl __h 8) (u64-shr ,hp 56)))
+            (__h2 (u64-and __h __hl)) (__h4 (u64-and __h2 (u64-or (u64-shl __h2 16) (u64-shr ,h2p 48))))
+            (__nz (u64-and (u64+ (u64-and __w ,m7f) ,m7f) ,m80)))
+       (values __h __h2 (u64-or __h4 (u64-and (u64-and __hl (u64-not __h)) (u64-not __nz))))))
+  ;; Straight-line zero-loop zero-BCE-prologue SWAR validator for 8..32B canonical <2^32 packed uint32 varints (1 popcnt!).
+  (def- pack-u32-le32 ((s str) (p i64) (end i64)) -> i64
+    (let ((ln (fx- end p)) (m80 (pb-msb8)) (m7f (pb-lo7f)))
+      (bind (h0 h20 b0) (pb-u32-step (bytes-u64-at s p) (u64-and 0 0) (u64-and 0 0) m80 m7f)
+        (cond
+          ((fx= ln 8) (if (u64= b0 0) (i64-popcnt h0) -1))
+          ((fx<= ln 16)
+           (bind (h1 _h21 b1) (pb-u32-step (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 16 ln) 3)) h0 h20 m80 m7f)
+             (if (u64= (u64-or b0 b1) 0) (i64-popcnt (u64-or h0 (u64-shr h1 1))) -1)))
+          (t (bind (h1 h21 b1) (pb-u32-step (bytes-u64-at s (fx+ p 8)) h0 h20 m80 m7f)
+               (let ((b01 (u64-or b0 b1)) (h01 (u64-or h0 (u64-shr h1 1))))
+                 (if (fx<= ln 24)
+                   (bind (h2 _h22 b2) (pb-u32-step (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 24 ln) 3)) h1 h21 m80 m7f)
+                     (if (u64= (u64-or b01 b2) 0) (i64-popcnt (u64-or h01 (u64-shr h2 2))) -1))
+                   (bind (h2 h22 b2) (pb-u32-step (bytes-u64-at s (fx+ p 16)) h1 h21 m80 m7f)
+                     (bind (h3 _h23 b3) (pb-u32-step (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 32 ln) 3)) h2 h22 m80 m7f)
+                       (if (u64= (u64-or (u64-or b01 b2) b3) 0)
+                         (i64-popcnt (u64-or h01 (u64-or (u64-shr h2 2) (u64-shr h3 3)))) -1)))))))))))
   ;; Scalar fallback validating canonical <2^32 packed uint32 varints (handles 5B varints, tight budgets, and exact error codes).
   (def- pack-u32-slow ((s str) (p i64) (end i64) (bud i64)) -> i64
     (cond
@@ -357,7 +369,7 @@
   (def- pack-u32-check ((s str) (p i64) (end i64) (bud i64)) -> i64
     (let ((ln (fx- end p)))
       (if (and (fx>= ln 8) (fx>= bud ln) (fx< (byte s (fx- end 1)) 128))
-        (let ((c (pack-u32-swar s p end 0 0)))
+        (let ((c (if (fx<= ln 32) (pack-u32-le32 s p end) (pack-u32-swar s p end 0 0))))
           (if (fx>= c 0) (fx- bud (fx- ln c)) (pack-u32-slow s p end bud)))
         (pack-u32-slow s p end bud))))
   ;; Read-only register-return 1..8 byte varint scalar decoder: (values next_p dsz w0 w1), next_p -99 for general-decoder fallback.
@@ -603,7 +615,7 @@
                           (let ((a (fx+ q 1)) (b (fx+ (fx+ q 1) lb0)))
                             (if (or (fx> b ep) (fx>= a 16777216)) (pb-leaf-done tv p ep ti bud fm)
                               (let ((bud2 (if (and (fx>= lb0 8) (fx>= b1 lb0) (fx< (byte s (fx- b 1)) 128))
-                                            (let ((c (pack-u32-swar s a b 0 0)))
+                                            (let ((c (if (fx<= lb0 32) (pack-u32-le32 s a b) (pack-u32-swar s a b 0 0))))
                                               (if (fx>= c 0) (fx- b1 (fx- lb0 c)) (pack-u32-slow s a b b1)))
                                             (pack-u32-slow s a b b1))))
                                 (if (fx>= bud2 0)
