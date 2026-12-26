@@ -1,0 +1,295 @@
+;;; Standalone Wave-7S PEM regressions: production-API 65,536-pair carry-free SWAR sweeps,
+;;; exact error-string & precedence parity, adversarial RFC 7468 cases, and >=64 KiB Wasm32 stack safety.
+(import pem :as pem)
+(import result :as r)
+
+;; Scalar oracle: true iff byte b is a valid RFC 7468 label byte [0x20..0x7E].
+(def- ref-label-ok? ((b i64)) -> bool
+  (and (fx>= b 32) (fx<= b 126)))
+
+;; Scalar oracle: true iff byte b is a label separator (' ' or '-').
+(def- ref-label-sep? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 45)))
+
+;; Scalar oracle: true iff byte b is a valid legacy header name byte [0x21..0x7E] \ {':'}.
+(def- ref-hname-ok? ((b i64)) -> bool
+  (and (fx>= b 33) (fx<= b 126) (not (fx= b 58))))
+
+;; Scalar oracle: true iff byte b is a valid legacy header value byte [0x20..0x7E] U {0x09}.
+(def- ref-htext-ok? ((b i64)) -> bool
+  (or (fx= b 9) (and (fx>= b 32) (fx<= b 126))))
+
+;; Assert exact Err string on a single-block decode result.
+(def- err-eq? ((res (r/Result pem/PemBlock str)) (want str)) -> bool
+  (match res ((r/Err e) (equal e want)) ((r/Ok _) nil)))
+
+;; Assert exact Err string on a multi-block decode result.
+(def- err-list-eq? ((res (r/Result (list pem/PemBlock) str)) (want str)) -> bool
+  (match res ((r/Err e) (equal e want)) ((r/Ok _) nil)))
+
+;; Build a deterministic byte pattern of length n into sb (strictly self-tail-recursive).
+(def- fill-pat ((sb !strbuf) (i i64) (n i64) (seed i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (fill-pat (strbuf-push-byte! sb (fxand (fx+ (fx* i 73) seed) 255)) (fx+ i 1) n seed)))
+
+;; Repeat byte b count times into sb (strictly self-tail-recursive).
+(def- rep-byte ((sb !strbuf) (b i64) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-byte (strbuf-push-byte! sb b) b (fx- k 1))))
+
+;; Repeat string s count times into sb (strictly self-tail-recursive).
+(def- rep-str ((sb !strbuf) (s str) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str (strbuf-push-str! sb s) s (fx- k 1))))
+
+;; Convert LF line endings to CRLF in one self-tail-recursive pass.
+(def- to-crlf ((sb !strbuf) (s str) (i i64) (n i64)) -> str
+  (let ((p (bytes-find-byte s i 10)))
+    (if (fx< p 0)
+      (strbuf-to-str (strbuf-push-slice! sb s i n))
+      (to-crlf (strbuf-push-u16! (strbuf-push-slice! sb s i p) 2573) s (fx+ p 1) n))))
+
+;; Build a 10-byte label "A" + b0 + b1 + "AAAAAAA" exercising production 8B SWAR lane carry in lib/pem.aln.
+(def- mk-pair-lbl ((b0 i64) (b1 i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 10))
+         ((s1 !strbuf) (strbuf-push-byte! s0 65))
+         ((s2 !strbuf) (strbuf-push-byte! s1 b0))
+         ((s3 !strbuf) (strbuf-push-byte! s2 b1)))
+    (strbuf-to-str (strbuf-push-str! s3 "AAAAAAA"))))
+
+;; Exhaustively verify production pem/pem-valid-label? over all 65,536 adjacent byte pairs (b0, b1).
+(def- swar-label-pairs-ok? ((b0 i64) (b1 i64)) -> bool
+  (cond
+    ((fx> b0 255) t)
+    ((fx> b1 255) (swar-label-pairs-ok? (fx+ b0 1) 0))
+    (t
+     (let ((want (and (ref-label-ok? b0) (ref-label-ok? b1)
+                      (not (and (ref-label-sep? b0) (ref-label-sep? b1)))))
+           (got (pem/pem-valid-label? (mk-pair-lbl b0 b1))))
+       (and (eq got want) (swar-label-pairs-ok? b0 (fx+ b1 1)))))))
+
+;; Verify production pem/pem-valid-label? over all 256 byte values at all 16 offsets 0..15.
+(def- swar-label-offsets-ok? ((off i64) (b i64)) -> bool
+  (cond
+    ((fx> off 15) t)
+    ((fx> b 255) (swar-label-offsets-ok? (fx+ off 1) 0))
+    (t
+     (let* ((pfx (rep-byte (strbuf-new (fx+ off 1)) 65 off))
+            (lbl (cat pfx (bytes-byte b) "B"))
+            (want (and (ref-label-ok? b) (not (and (fx= off 0) (ref-label-sep? b)))))
+            (got (pem/pem-valid-label? lbl)))
+       (and (eq got want) (swar-label-offsets-ok? off (fx+ b 1)))))))
+
+;; Verify production CRLF line-end-cr, header-name-ok?, and header-text-ok? SWAR across all 256 bytes at key offsets.
+(def- swar-hdr-eol-bytes-ok? ((offs (list i64)) (b i64)) -> bool
+  (cond
+    ((null offs) t)
+    ((fx> b 255) (swar-hdr-eol-bytes-ok? (cdr offs) 0))
+    (t
+     (let* ((off (car offs))
+            (pfx (rep-byte (strbuf-new (fx+ off 1)) 65 off))
+            (bs (bytes-byte b))
+            (prose (cat "# " pfx bs "Z\r\n-----BEGIN TEST-----\r\nQUJD\r\n-----END TEST-----\r\n"))
+            (ok-prose (match (pem/pem-decode-one prose "TEST")
+                        ((r/Ok blk) (equal (pem/pemblock-bytes blk) "ABC"))
+                        ((r/Err _) nil)))
+            (hname-txt (cat "-----BEGIN TEST-----\r\nX" pfx bs "K: v\r\n\r\nQUJD\r\n-----END TEST-----\r\n"))
+            (hname-res (pem/pem-decode-one hname-txt "TEST"))
+            (ok-hname (cond
+                        ((or (fx= b 10) (fx= b 13))
+                         (err-eq? hname-res "pem: blank line inside Base64 body"))
+                        ((fx= b 58)
+                         (match hname-res ((r/Ok blk) (equal (pem/pemblock-bytes blk) "ABC")) ((r/Err _) nil)))
+                        ((ref-hname-ok? b)
+                         (match hname-res ((r/Ok blk) (equal (pem/pemblock-bytes blk) "ABC")) ((r/Err _) nil)))
+                        (t (err-eq? hname-res "pem: invalid legacy header name"))))
+            (htext-txt (cat "-----BEGIN TEST-----\r\nKey: v" pfx bs "w\r\n\r\nQUJD\r\n-----END TEST-----\r\n"))
+            (htext-res (pem/pem-decode-one htext-txt "TEST"))
+            (ok-htext (cond
+                        ((or (fx= b 10) (fx= b 13))
+                         (err-eq? htext-res "pem: malformed legacy header line"))
+                        ((ref-htext-ok? b)
+                         (match htext-res ((r/Ok blk) (equal (pem/pemblock-bytes blk) "ABC")) ((r/Err _) nil)))
+                        (t (err-eq? htext-res "pem: invalid control byte in legacy header")))))
+       (and ok-prose ok-hname ok-htext (swar-hdr-eol-bytes-ok? offs (fx+ b 1)))))))
+
+;; Verify round-trip parity across lengths lo..hi for canonical LF, strict, and CRLF modes (3 cases per length).
+(def- roundtrip-lengths-ok? ((i i64) (hi i64)) -> bool
+  (if (fx> i hi)
+    t
+    (let* ((raw (fill-pat (strbuf-new i) 0 i (fx+ 17 i)))
+           (lbl (if (fx= (fxand i 1) 0) "CERTIFICATE" "PRIVATE KEY")))
+      (match (pem/pem-encode lbl raw)
+        ((r/Err _) nil)
+        ((r/Ok txt)
+         (let* ((ok-def (match (pem/pem-decode-one txt lbl) ((r/Ok b) (equal (pem/pemblock-bytes b) raw)) ((r/Err _) nil)))
+                (ok-st (if (fx= i 0)
+                         (err-eq? (pem/pem-decode-strict txt lbl) "pem: empty Base64 payload")
+                         (match (pem/pem-decode-strict txt lbl) ((r/Ok b) (equal (pem/pemblock-bytes b) raw)) ((r/Err _) nil))))
+                (crlf (to-crlf (strbuf-new (fx+ (len txt) 64)) txt 0 (len txt)))
+                (ok-cr (match (pem/pem-decode-one crlf lbl) ((r/Ok b) (equal (pem/pemblock-bytes b) raw)) ((r/Err _) nil))))
+           (and ok-def ok-st ok-cr (roundtrip-lengths-ok? (fx+ i 1) hi))))))))
+
+;; Verify pem-encode-opts + decode parity across column widths ws and lengths 0..hi.
+(def- widths-ok? ((ws (list i64)) (i i64) (hi i64)) -> bool
+  (cond
+    ((null ws) t)
+    ((fx> i hi) (widths-ok? (cdr ws) 0 hi))
+    (t
+     (let* ((w (car ws))
+            (raw (fill-pat (strbuf-new i) 0 i (fx+ w i))))
+       (match (pem/pem-encode-opts "OPENSSH PRIVATE KEY" raw w)
+         ((r/Err _) nil)
+         ((r/Ok txt)
+          (match (pem/pem-decode-one txt "OPENSSH PRIVATE KEY")
+            ((r/Ok b) (and (equal (pem/pemblock-bytes b) raw) (widths-ok? ws (fx+ i 1) hi)))
+            ((r/Err _) nil))))))))
+
+;; Build a multi-block PemBlock list of count blocks with varied labels and lengths.
+(def- mk-blocks ((i i64) (n i64) (acc (list pem/PemBlock))) -> (list pem/PemBlock)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((sz (fx+ 1 (fxmod (fx* i 37) 257)))
+           (lbl (if (fx= (fxand i 3) 0) "CERTIFICATE" (cat "BLOCK-" (str i))))
+           (raw (fill-pat (strbuf-new sz) 0 sz (fx+ 31 i))))
+      (mk-blocks (fx+ i 1) n (cons (pem/make-pemblock lbl raw nil) acc)))))
+
+;; Compare two decoded PemBlock lists for exact label and payload equality.
+(def- blocks-eq? ((a (list pem/PemBlock)) (b (list pem/PemBlock))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (equal (pem/pemblock-label (car a)) (pem/pemblock-label (car b)))
+            (equal (pem/pemblock-bytes (car a)) (pem/pemblock-bytes (car b)))
+            (blocks-eq? (cdr a) (cdr b))))))
+
+;; Verify exact predecessor error-string & precedence parity on all malformed-boundary, NUL, bare-CR, and padding cases.
+(def- exact-error-parity-ok? () -> bool
+  (let* ((c1a "-----BEGIN TEST-----\nQUJD\n-----END TEST-----extra\n")
+         (c1b "-----BEGIN TEST-----\nQUJD\n-----END OTHER-----\n")
+         (c1c "-----BEGIN TEST-----\nQUJD\n-----END OTHER-----\n-----END TEST-----\n")
+         (c1d-blank "-----BEGIN TEST-----\nQUJD\n\nQUJD\n")
+         (c1d-over "-----BEGIN TEST-----\nQUJDQUJDQUJD\n")
+         (lim4 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 4))
+         (c1e-lf (cat "-----BEGIN TEST-----\n -----" (rep-byte (strbuf-new 58) 65 58) "\n-----END TEST-----\n"))
+         (c1e-cr (cat "-----BEGIN TEST-----\r\n -----" (rep-byte (strbuf-new 58) 65 58) "\r\n-----END TEST-----\r\n"))
+         (nul-body (cat "-----BEGIN TEST-----\nQU" (bytes-byte 0) "D\n-----END TEST-----\n"))
+         (nul-lbl (cat "-----BEGIN TE" (bytes-byte 0) "ST-----\nQUJD\n-----END TEST-----\n"))
+         (nul-hname (cat "-----BEGIN TEST-----\nA" (bytes-byte 0) "B: val\n\nQUJD\n-----END TEST-----\n"))
+         (nul-hval (cat "-----BEGIN TEST-----\nKey: v" (bytes-byte 0) "l\n\nQUJD\n-----END TEST-----\n"))
+         (bare-cr "-----BEGIN TEST-----\rQUJD\r-----END TEST-----\r")
+         (bare-cr-body "-----BEGIN TEST-----\nQUJD\r-----END TEST-----\n")
+         (mid-pad-canon "-----BEGIN TEST-----\nAA==AAAA\n-----END TEST-----\n")
+         (mid-pad-split "-----BEGIN TEST-----\nAA==\nAAAA\n-----END TEST-----\n")
+         (bad-pad-bits "-----BEGIN TEST-----\nQ===\n-----END TEST-----\n")
+         (bad-pad-noncanon "-----BEGIN TEST-----\nQB==\n-----END TEST-----\n")
+         (trailing-ws "-----BEGIN TEST-----  \nQUJD \t\n-----END TEST----- \n")
+         (stray-end "prose\n-----END TEST-----\n")
+         (malformed-begin "prose\n-----BEGIN BAD--LABEL-----\nQUJD\n-----END BAD--LABEL-----\n")
+         (empty-blk "-----BEGIN TEST-----\n-----END TEST-----\n"))
+    (and
+      ;; 1a: trailing garbage on END line.
+      (err-eq? (pem/pem-decode-one c1a "TEST") "pem: trailing garbage on END boundary for TEST")
+      (err-eq? (pem/pem-decode-strict c1a "TEST") "pem: mismatched or nested boundary inside TEST")
+      ;; 1b: only END OTHER present (no matching END TEST).
+      (err-eq? (pem/pem-decode-one c1b "TEST") "pem: missing END boundary for TEST")
+      (err-eq? (pem/pem-decode-strict c1b "TEST") "pem: mismatched or nested boundary inside TEST")
+      ;; 1c: both END OTHER and END TEST present (OTHER first).
+      (err-eq? (pem/pem-decode-one c1c "TEST") "pem: mismatched or nested boundary inside block")
+      (err-eq? (pem/pem-decode-strict c1c "TEST") "pem: mismatched or nested boundary inside TEST")
+      ;; 1d: missing END takes precedence over blank line or max-block-bytes in default LF mode.
+      (err-eq? (pem/pem-decode-one c1d-blank "TEST") "pem: missing END boundary for TEST")
+      (err-eq? (pem/pem-decode-one-opts c1d-over "TEST" lim4) "pem: missing END boundary for TEST")
+      ;; 1e: 64-byte first line starting with whitespace then ----- and no colon.
+      (err-eq? (pem/pem-decode-one c1e-lf "TEST") "pem: invalid Base64 payload")
+      (err-eq? (pem/pem-decode-one c1e-cr "TEST") "pem: nested boundary inside legacy headers")
+      ;; Embedded NUL in Base64 body, label, header name, and header value.
+      (not (pem/pem-valid-label? (cat "TE" (bytes-byte 0) "ST")))
+      (err-eq? (pem/pem-decode-one nul-body "TEST") "pem: invalid Base64 payload")
+      (err-eq? (pem/pem-decode-one nul-lbl "TEST") "pem: malformed BEGIN boundary")
+      (err-eq? (pem/pem-decode-one nul-hname "TEST") "pem: invalid legacy header name")
+      (err-eq? (pem/pem-decode-one nul-hval "TEST") "pem: invalid control byte in legacy header")
+      ;; Bare CR under lenient (accepted) and strict (rejected with exact message).
+      (match (pem/pem-decode-one bare-cr "TEST") ((r/Ok b) (equal (pem/pemblock-bytes b) "ABC")) ((r/Err _) nil))
+      (err-eq? (pem/pem-decode-strict bare-cr "TEST") "pem: bare CR line ending rejected in strict mode")
+      (err-eq? (pem/pem-decode-strict bare-cr-body "TEST") "pem: bare CR line ending rejected in strict mode")
+      ;; Canonically padded interior quantum (zero discarded bits) + non-canonical padding.
+      (err-eq? (pem/pem-decode-one mid-pad-canon "TEST") "pem: invalid Base64 payload")
+      (err-eq? (pem/pem-decode-one mid-pad-split "TEST") "pem: invalid Base64 payload")
+      (err-eq? (pem/pem-decode-one bad-pad-bits "TEST") "pem: invalid Base64 payload")
+      (err-eq? (pem/pem-decode-one bad-pad-noncanon "TEST") "pem: invalid Base64 payload")
+      ;; Trailing whitespace, stray END, malformed BEGIN, empty block.
+      (match (pem/pem-decode-one trailing-ws "TEST") ((r/Ok b) (equal (pem/pemblock-bytes b) "ABC")) ((r/Err _) nil))
+      (err-eq? (pem/pem-decode-strict trailing-ws "TEST") "pem: malformed BEGIN boundary")
+      (err-list-eq? (pem/pem-decode-all stray-end) "pem: stray END boundary without BEGIN")
+      (err-list-eq? (pem/pem-decode-all malformed-begin) "pem: malformed BEGIN boundary")
+      (match (pem/pem-decode-one empty-blk "TEST") ((r/Ok b) (equal (pem/pemblock-bytes b) "")) ((r/Err _) nil))
+      (err-eq? (pem/pem-decode-strict empty-blk "TEST") "pem: empty Base64 payload"))))
+
+;; Verify adversarial boundary, prose, exact-limit, and multi-block bundle contracts.
+(def- adversarial-cases-ok? () -> bool
+  (let* ((r46 (fill-pat (strbuf-new 46) 0 46 3))
+         (r47 (fill-pat (strbuf-new 47) 0 47 5))
+         (r48 (fill-pat (strbuf-new 48) 0 48 7))
+         (r49 (fill-pat (strbuf-new 49) 0 49 11))
+         (p46 (match (pem/pem-encode "CERTIFICATE" r46) ((r/Ok s) s) ((r/Err _) "")))
+         (p47 (match (pem/pem-encode "CERTIFICATE" r47) ((r/Ok s) s) ((r/Err _) "")))
+         (p48 (match (pem/pem-encode "CERTIFICATE" r48) ((r/Ok s) s) ((r/Err _) "")))
+         (p49 (match (pem/pem-encode "CERTIFICATE" r49) ((r/Ok s) s) ((r/Err _) "")))
+         (p47-noeol (sub p47 0 (fx- (len p47) 1)))
+         (mid-dash (cat "note -----BEGIN FAKE-----\n-----not-a-boundary-----\n" p48))
+         (split-1 "-----BEGIN TEST-----\nY\nQ\n=\n=\n-----END TEST-----\n")
+         (lim47 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 47))
+         (lim46 (pem/pemlimits-with-max-block-bytes (pem/pem-default-limits) 46))
+         (blks64 (mk-blocks 0 64 nil)))
+    (and
+      (match (pem/pem-decode-strict p46 "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) r46)) ((r/Err _) nil))
+      (match (pem/pem-decode-strict p47 "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) r47)) ((r/Err _) nil))
+      (match (pem/pem-decode-strict p48 "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) r48)) ((r/Err _) nil))
+      (match (pem/pem-decode-strict p49 "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) r49)) ((r/Err _) nil))
+      (match (pem/pem-decode-strict p47-noeol "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) r47)) ((r/Err _) nil))
+      (match (pem/pem-decode-one-opts p47 "CERTIFICATE" lim47) ((r/Ok b) (equal (pem/pemblock-bytes b) r47)) ((r/Err _) nil))
+      (err-eq? (pem/pem-decode-one-opts p47 "CERTIFICATE" lim46) "pem: Base64 payload exceeds max-block-bytes")
+      (match (pem/pem-decode-one mid-dash "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) r48)) ((r/Err _) nil))
+      (match (pem/pem-decode-one split-1 "TEST") ((r/Ok b) (equal (pem/pemblock-bytes b) "a")) ((r/Err _) nil))
+      (match (pem/pem-encode-all nil) ((r/Ok s) (equal s "")) ((r/Err _) nil))
+      (match (pem/pem-encode-all blks64)
+        ((r/Err _) nil)
+        ((r/Ok txt)
+         (and (match (pem/pem-decode-all txt) ((r/Ok got) (blocks-eq? got blks64)) ((r/Err _) nil))
+              (match (pem/pem-decode-strict-all txt) ((r/Ok got) (blocks-eq? got blks64)) ((r/Err _) nil))))))))
+
+;; Verify O(1) stack safety on >=64 KiB single-block (65,536 B), >=64 KiB CRLF/UTF-8 prose (66,000 B), and 128-block bundles.
+(def- wasm-64k-ok? () -> bool
+  (let* ((raw64k (fill-pat (strbuf-new 65536) 0 65536 99))
+         (prose64k (rep-str (strbuf-new 66000)
+                     (cat "# UTF-8 prose " (bytes-byte 195) (bytes-byte 138) " line 0123456789abcdef\r\n") 1650))
+         (blks128 (mk-blocks 0 128 nil)))
+    (and
+      (fx>= (len raw64k) 65536)
+      (fx>= (len prose64k) 65536)
+      (match (pem/pem-encode "CERTIFICATE" raw64k)
+        ((r/Err _) nil)
+        ((r/Ok p64)
+         (and (match (pem/pem-decode-one p64 "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) raw64k)) ((r/Err _) nil))
+              (match (pem/pem-decode-strict p64 "CERTIFICATE") ((r/Ok b) (equal (pem/pemblock-bytes b) raw64k)) ((r/Err _) nil))
+              (match (pem/pem-decode-one (cat prose64k p64) "CERTIFICATE")
+                ((r/Ok b) (equal (pem/pemblock-bytes b) raw64k))
+                ((r/Err _) nil)))))
+      (match (pem/pem-encode-all blks128)
+        ((r/Err _) nil)
+        ((r/Ok txt)
+         (match (pem/pem-decode-strict-all txt) ((r/Ok got) (blocks-eq? got blks128)) ((r/Err _) nil)))))))
+
+;; Run all Wave-7S PEM regressions; raises on any failure and returns PEM_REGRESS_OK ALL_TESTS_PASSED on zero failures.
+(def main () -> str
+  (cond
+    ((not (swar-label-pairs-ok? 0 0)) (error "FAIL: swar-label-pairs-ok?"))
+    ((not (swar-label-offsets-ok? 0 0)) (error "FAIL: swar-label-offsets-ok?"))
+    ((not (swar-hdr-eol-bytes-ok? '(0 1 6 7 8 9 14 15) 0)) (error "FAIL: swar-hdr-eol-bytes-ok?"))
+    ((not (roundtrip-lengths-ok? 0 260)) (error "FAIL: roundtrip-lengths-ok? 0..260"))
+    ((not (roundtrip-lengths-ok? 1020 1035)) (error "FAIL: roundtrip-lengths-ok? 1020..1035"))
+    ((not (widths-ok? '(1 4 16 63 64 65 70 76 128 256) 0 40)) (error "FAIL: widths-ok?"))
+    ((not (exact-error-parity-ok?)) (error "FAIL: exact-error-parity-ok?"))
+    ((not (adversarial-cases-ok?)) (error "FAIL: adversarial-cases-ok?"))
+    ((not (wasm-64k-ok?)) (error "FAIL: wasm-64k-ok?"))
+    (t "PEM_REGRESS_OK ALL_TESTS_PASSED")))

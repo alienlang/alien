@@ -7,7 +7,7 @@
 
 (module pem
   (import result :as r)
-  (import crypto :as crypto)
+  (import base64 :only (base64-decode-pem-into! base64-encode-pem-into!))
   (export PemLimits make-pemlimits
           pemlimits-max-input-bytes pemlimits-max-blocks pemlimits-max-block-bytes
           pemlimits-max-label-len pemlimits-allow-prose pemlimits-strict-line-len
@@ -30,6 +30,41 @@
   ;; Hard ceiling on RFC 7468 label length in bytes.
   (def- hard-label-cap () -> i64 128)
 
+  ;; Broadcast byte b (0..255) across all 8 lanes of an unsigned 64-bit word.
+  (defmacro swar8-c (b) (* 72340172838076673 b))
+
+  ;; Carry-free 8B u64 SWAR: bit 7 set iff lane is outside [0x21..0x7E] \ {'-'}; non-ASCII safe.
+  (defmacro swar8-label-bad (w)
+    `(let* ((__w ,w) (__lo (u64-and __w (swar8-c 127))))
+       (u64-and (u64-or (u64-or __w (u64+ __lo (swar8-c 1)))
+                        (u64-or (u64-not (u64+ __lo (swar8-c 95)))
+                                (u64-not (u64+ (u64-xor __lo (swar8-c 45)) (swar8-c 127)))))
+                (swar8-c 128))))
+
+  ;; Carry-free 8B u64 SWAR: bit 7 set iff lane is LF (10) or CR (13); non-ASCII safe.
+  (defmacro swar8-eol-mask (w)
+    `(let* ((__w ,w) (__lo (u64-and __w (swar8-c 127))))
+       (u64-and (u64-and (u64-or (u64-not (u64+ (u64-xor __lo (swar8-c 10)) (swar8-c 127)))
+                                 (u64-not (u64+ (u64-xor __lo (swar8-c 13)) (swar8-c 127))))
+                         (u64-not __w))
+                (swar8-c 128))))
+
+  ;; Carry-free 8B u64 SWAR: bit 7 set iff lane is outside [0x21..0x7E] \ {':'}; non-ASCII safe.
+  (defmacro swar8-hdr-name-bad (w)
+    `(let* ((__w ,w) (__lo (u64-and __w (swar8-c 127))))
+       (u64-and (u64-or (u64-or __w (u64+ __lo (swar8-c 1)))
+                        (u64-or (u64-not (u64+ __lo (swar8-c 95)))
+                                (u64-not (u64+ (u64-xor __lo (swar8-c 58)) (swar8-c 127)))))
+                (swar8-c 128))))
+
+  ;; Carry-free 8B u64 SWAR: bit 7 set iff lane is outside [0x20..0x7E] U {0x09}; non-ASCII safe.
+  (defmacro swar8-hdr-text-bad (w)
+    `(let* ((__w ,w) (__lo (u64-and __w (swar8-c 127)))
+            (__lt32 (u64-not (u64+ __lo (swar8-c 96))))
+            (__neq9 (u64+ (u64-xor __lo (swar8-c 9)) (swar8-c 127))))
+       (u64-and (u64-or (u64-or __w (u64+ __lo (swar8-c 1))) (u64-and __lt32 __neq9))
+                (swar8-c 128))))
+
   ;; Resource and strictness limits enforced prior to allocation.
   (struct PemLimits
     (max-input-bytes i64)
@@ -49,7 +84,7 @@
   (def pem-default-limits () -> PemLimits
     (make-pemlimits 16777216 4096 4194304 128 t nil))
 
-  ;; Return strict RFC 7468 limits rejecting inter-block prose, enforcing 64-column Base64 lines, and rejecting bare CR (stricter than RFC 7468 s3, matching pem_checked).
+  ;; Return strict RFC 7468 limits rejecting inter-block prose, enforcing 64-column Base64 lines, and rejecting bare CR.
   (def pem-strict-limits () -> PemLimits
     (make-pemlimits 16777216 4096 4194304 128 nil t))
 
@@ -87,32 +122,47 @@
       (pemlimits-max-block-bytes lim) (pemlimits-max-label-len lim)
       (pemlimits-allow-prose lim) strict))
 
-  ;; Check RFC 7468 Section 2 label grammar: printable ASCII 0x21..0x7E with single interior '-' or ' '.
+  ;; Check RFC 7468 Section 2 label grammar via carry-free 8B u64 SWAR + scalar separator state.
   (def- label-scan? ((s str) (i i64) (n i64) (prev-sep bool)) -> bool
-    (if (fx>= i n)
-      (not prev-sep)
-      (let* ((b (byte s i))
-             (sep (or (fx= b 32) (fx= b 45))))
-        (and (fx>= b 32) (fx<= b 126)
-             (not (and prev-sep sep))
-             (label-scan? s (fx+ i 1) n sep)))))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((m (swar8-label-bad (bytes-u64-at s i))))
+         (if (u64= m 0)
+           (label-scan? s (fx+ i 8) n nil)
+           (let* ((k (fxshr (i64-ctz m) 3))
+                  (j (fx+ i k))
+                  (b (byte s j)))
+             (if (and (or (fx= b 32) (fx= b 45)) (not (and (fx= k 0) prev-sep)))
+               (label-scan? s (fx+ j 1) n t)
+               nil)))))
+      ((fx>= i n) (not prev-sep))
+      (t
+       (let* ((b (byte s i))
+              (sep (or (fx= b 32) (fx= b 45))))
+         (and (fx>= b 32) (fx<= b 126)
+              (not (and prev-sep sep))
+              (label-scan? s (fx+ i 1) n sep))))))
 
   ;; Return true when label satisfies the RFC 7468 label grammar and length ceiling.
   (def pem-valid-label? ((label str)) -> bool
-    (let ((n (len label)))
-      (and (fx>= n 1) (fx<= n (hard-label-cap)) (label-scan? label 0 n t))))
+    (if (eq label "CERTIFICATE")
+      t
+      (let ((n (len label)))
+        (and (fx>= n 1) (fx<= n (hard-label-cap)) (label-scan? label 0 n t)))))
 
   ;; Locate the end of the current physical line using SIMD memchr on LF-only inputs.
   (def- line-end-lf ((s str) (i i64) (n i64)) -> i64
     (let ((p (bytes-find-byte s i 10)))
       (if (fx< p 0) n p)))
 
-  ;; Locate the end of the current physical line when CR bytes are present in the input.
+  ;; Locate the end of the current physical line on CR-containing inputs via carry-free 8B u64 SWAR.
   (def- line-end-cr ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (if (or (fx= b 10) (fx= b 13)) i (line-end-cr s (fx+ i 1) n)))))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((m (swar8-eol-mask (bytes-u64-at s i))))
+         (if (u64= m 0) (line-end-cr s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz m) 3)))))
+      ((fx>= i n) n)
+      (t (let ((b (byte s i))) (if (or (fx= b 10) (fx= b 13)) i (line-end-cr s (fx+ i 1) n))))))
 
   ;; Locate the end of the current physical line (stopping before LF or CR).
   (def- line-end ((s str) (i i64) (n i64) (has-cr bool)) -> i64
@@ -138,7 +188,7 @@
   (def- blank-horiz? ((s str) (i i64) (end i64)) -> bool
     (fx= (rtrim-horiz s i end) i))
 
-  ;; Match a BEGIN encapsulation boundary on s[i..end), returning its validated label or nil.
+  ;; Match a BEGIN encapsulation boundary on s[i..end), interning "CERTIFICATE" zero-alloc.
   (def- parse-begin-line ((s str) (i i64) (end i64) (max-lbl i64) (strict bool)) -> (? str)
     (let* ((e (if strict end (rtrim-horiz s i end)))
            (line-len (fx- e i)))
@@ -148,10 +198,11 @@
         (let* ((lo (fx+ i 11))
                (hi (fx- e 5))
                (ll (fx- hi lo)))
-          (if (and (fx>= ll 1) (fx<= ll max-lbl) (fx<= ll (hard-label-cap)))
-            (let ((lbl (sub s lo hi)))
-              (if (label-scan? lbl 0 ll t) lbl nil))
-            nil))
+          (cond
+            ((or (fx< ll 1) (fx> ll max-lbl) (fx> ll (hard-label-cap))) nil)
+            ((and (fx= ll 11) (string-eq-at s lo "CERTIFICATE")) "CERTIFICATE")
+            ((label-scan? s lo hi t) (sub s lo hi))
+            (t nil)))
         nil)))
 
   ;; Check whether s[i..end) matches the expected END encapsulation boundary exactly.
@@ -159,12 +210,9 @@
     (let ((e (if strict end (rtrim-horiz s i end))))
       (and (fx= (fx- e i) (len ending)) (string-eq-at s i ending))))
 
-  ;; Find the first colon in s[i..end), or -1 if absent.
+  ;; Find the first colon in s[i..end) via SIMD bounded scan, or -1 if absent.
   (def- find-colon ((s str) (i i64) (end i64)) -> i64
-    (cond
-      ((fx>= i end) -1)
-      ((fx= (byte s i) 58) i)
-      (t (find-colon s (fx+ i 1) end))))
+    (if (fx>= i end) -1 (bytes-find-byte-in s i end 58)))
 
   ;; Trim leading horizontal whitespace inside s[i..end).
   (def- ltrim-horiz ((s str) (i i64) (end i64)) -> i64
@@ -178,21 +226,27 @@
     (and (fx< end n) (fx= (byte s end) 13)
          (or (fx>= (fx+ end 1) n) (not (fx= (byte s (fx+ end 1)) 10)))))
 
-  ;; Check that a legacy PEM header field name contains only printable non-whitespace ASCII (0x21..0x7E) excluding ':'.
+  ;; Check that a legacy PEM header name contains only [0x21..0x7E] \ {':'} via carry-free 8B u64 SWAR.
   (def- header-name-ok? ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b (byte s i)))
-        (and (fx>= b 33) (fx<= b 126) (not (fx= b 58))
-             (header-name-ok? s (fx+ i 1) end)))))
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (and (u64= (swar8-hdr-name-bad (bytes-u64-at s i)) 0)
+            (header-name-ok? s (fx+ i 8) end)))
+      ((fx>= i end) t)
+      (t (let ((b (byte s i)))
+           (and (fx>= b 33) (fx<= b 126) (not (fx= b 58))
+                (header-name-ok? s (fx+ i 1) end))))))
 
-  ;; Check that a legacy PEM header value contains only printable ASCII (0x20..0x7E) or HTAB (0x09).
+  ;; Check that a legacy PEM header value contains only [0x20..0x7E] U {0x09} via carry-free 8B u64 SWAR.
   (def- header-text-ok? ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b (byte s i)))
-        (and (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
-             (header-text-ok? s (fx+ i 1) end)))))
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (and (u64= (swar8-hdr-text-bad (bytes-u64-at s i)) 0)
+            (header-text-ok? s (fx+ i 8) end)))
+      ((fx>= i end) t)
+      (t (let ((b (byte s i)))
+           (and (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)))
+                (header-text-ok? s (fx+ i 1) end))))))
 
   ;; Parse optional RFC 1421 legacy headers (Key: Value lines terminated by one blank line) under strict wire-byte/line caps.
   (def- parse-headers ((s str) (i i64) (n i64) (left i64) (bytes-left i64) (has-cr bool) (strict-eol bool)
@@ -251,12 +305,53 @@
                     (t 1))))
         (fx- (fx* q 3) pad))))
 
-  ;; Result of a zero-allocation body preflight pass (body-end, offset after END line, normalized Base64 length).
-  (struct BodyPreflight (end-pos i64) (next-pos i64) (b64-len i64))
+  ;; Printable 128-byte inverse table for cold non-canonical Base64 fallback (valid v -> v+48, invalid -> 32).
+  (def- b64-dec128 () -> str
+    "                                           n   odefghijklm       0123456789:;<=>?@ABCDEFGHI      JKLMNOPQRSTUVWXYZ[\\]^_`abc     ")
+
+  ;; Look up one byte in the 128-byte inverse table, returning 0..63 or -16 on invalid/non-ASCII bytes.
+  (def- b64-val ((tbl str) (c i64)) -> i64
+    (if (fx< c 128) (fx- (byte tbl c) 48) -16))
+
+  ;; Append 3 decoded bytes from 4 validated sextets into out.
+  (def- b64-push3! ((out !strbuf) (a i64) (b i64) (c i64) (d i64)) -> !strbuf
+    (let* ((b0 (fxor (fxshl a 2) (fxshr b 4)))
+           (b1 (fxand (fxor (fxshl b 4) (fxshr c 2)) 255)))
+      (strbuf-push-byte! (strbuf-push-u16! out (fxor b0 (fxshl b1 8))) (fxand (fxor (fxshl c 6) d) 255))))
+
+  ;; Compact cold-path decoder for interior 4-byte quanta of non-canonical/CRLF Base64 bodies (zero Wasm32 LUT bloat).
+  (def- b64-dec-quanta! ((out !strbuf) (s str) (tbl str) (i i64) (end i64)) -> (? str)
+    (if (fx>= i end)
+      (let* ((x (byte s (fx+ end 2))) (y (byte s (fx+ end 3)))
+             (a (b64-val tbl (byte s end))) (b (b64-val tbl (byte s (fx+ end 1))))
+             (c (b64-val tbl x)) (d (b64-val tbl y)))
+        (cond
+          ((fx< (fxor a b) 0) nil)
+          ((fx= y 61)
+           (cond
+             ((fx= x 61) (if (fx= (fxand b 15) 0) (strbuf-to-str (strbuf-push-byte! out (fxor (fxshl a 2) (fxshr b 4)))) nil))
+             ((or (fx< c 0) (not (fx= (fxand c 3) 0))) nil)
+             (t (strbuf-to-str (strbuf-push-u16! out (fxor (fxor (fxshl a 2) (fxshr b 4))
+                                                            (fxshl (fxand (fxor (fxshl b 4) (fxshr c 2)) 255) 8)))))))
+          ((or (fx= x 61) (fx< (fxor c d) 0)) nil)
+          (t (strbuf-to-str (b64-push3! out a b c d)))))
+      (let ((w (bytes-u32-at s i)))
+        (if (not (fx= (fxand w 2155905152) 0))
+          nil
+          (let ((a (fx- (byte tbl (fxand w 255)) 48))
+                (b (fx- (byte tbl (fxand (fxshr w 8) 255)) 48))
+                (c (fx- (byte tbl (fxand (fxshr w 16) 255)) 48))
+                (d (fx- (byte tbl (fxshr w 24)) 48)))
+            (if (fx< (fxor (fxor a b) (fxor c d)) 0)
+              nil
+              (b64-dec-quanta! (b64-push3! out a b c d) s tbl (fx+ i 4) end)))))))
+
+  ;; Result of a zero-allocation body preflight pass (body-end, offset after END line, normalized Base64 length, decoded length).
+  (struct BodyPreflight (end-pos i64) (next-pos i64) (b64-len i64) (dec-len i64))
 
   ;; Zero-allocation preflight scan of a PEM body verifying boundaries, EOLs, line lengths, and exact decoded byte cap.
   (def- preflight-body ((s str) (i i64) (n i64) (label str) (ending str) (lim PemLimits)
-                        (max-b64 i64) (has-cr bool) (seen-short bool) (b64-len i64)
+                        (max-b64 i64) (has-cr bool) (lf-fast-err bool) (seen-short bool) (b64-len i64)
                         (b-prev i64) (b-last i64)) -> (r/Result BodyPreflight str)
     (if (fx>= i n)
       (r/Err (cat "pem: missing END boundary for " label))
@@ -268,14 +363,17 @@
           ((and has-cr strict-eol (bare-cr? s end n))
            (r/Err "pem: bare CR line ending rejected in strict mode"))
           ((match-end-line? s i end ending (not (pemlimits-allow-prose lim)))
-           (cond
-             ((and strict-ll (fx= b64-len 0)) (r/Err "pem: empty Base64 payload"))
-             ((not (fx= (fxand b64-len 3) 0)) (r/Err "pem: invalid Base64 payload"))
-             ((fx> (exact-decoded-len b64-len b-prev b-last) (pemlimits-max-block-bytes lim))
-              (r/Err "pem: Base64 payload exceeds max-block-bytes"))
-             (t (r/Ok (make-bodypreflight i next b64-len)))))
+           (let ((dlen (exact-decoded-len b64-len b-prev b-last)))
+             (cond
+               ((and strict-ll (fx= b64-len 0)) (r/Err "pem: empty Base64 payload"))
+               ((not (fx= (fxand b64-len 3) 0)) (r/Err "pem: invalid Base64 payload"))
+               ((fx> dlen (pemlimits-max-block-bytes lim))
+                (r/Err "pem: Base64 payload exceeds max-block-bytes"))
+               (t (r/Ok (make-bodypreflight i next b64-len dlen))))))
           ((and (fx< i end) (fx= (byte s i) 45))
-           (r/Err (cat "pem: mismatched or nested boundary inside " label)))
+           (r/Err (if lf-fast-err
+                    "pem: mismatched or nested boundary inside block"
+                    (cat "pem: mismatched or nested boundary inside " label))))
           (t
            (let* ((trimmed-end (if strict-ll end (rtrim-horiz s i end)))
                   (llen (fx- trimmed-end i)))
@@ -288,141 +386,151 @@
                (t
                 (let ((np (if (fx= llen 1) b-last (byte s (fx- trimmed-end 2))))
                       (nl (byte s (fx- trimmed-end 1))))
-                  (preflight-body s next n label ending lim max-b64 has-cr
+                  (preflight-body s next n label ending lim max-b64 has-cr lf-fast-err
                     (or seen-short (fx< llen 64)) (fx+ b64-len llen) np nl))))))))))
 
-  ;; Copy pre-validated Base64 lines inside s[i..end-pos) into acc.
-  (def- copy-body-lines ((s str) (i i64) (end-pos i64) (has-cr bool) (strict-ll bool) (acc !strbuf)) -> str
+  ;; Copy pre-validated Base64 lines inside s[i..end-pos) into acc (acc at param 0 for affine __pwf).
+  (def- copy-body-lines ((acc !strbuf) (s str) (i i64) (end-pos i64) (has-cr bool) (strict-ll bool)) -> str
     (if (fx>= i end-pos)
       (strbuf-to-str acc)
       (let* ((end (line-end s i end-pos has-cr))
              (next (after-eol s end end-pos))
              (te (if strict-ll end (rtrim-horiz s i end))))
-        (copy-body-lines s next end-pos has-cr strict-ll (strbuf-push-slice! acc s i te)))))
+        (copy-body-lines (strbuf-push-slice! acc s i te) s next end-pos has-cr strict-ll))))
 
   ;; Decode one PEM block body from s[i..n) after a zero-allocation exact-size preflight pass.
   (def- read-body ((s str) (i i64) (n i64) (label str) (ending str) (hdrs (list (pair str str)))
-                   (lim PemLimits) (max-b64 i64) (has-cr bool)) -> (r/Result (pair PemBlock i64) str)
-    (match (preflight-body s i n label ending lim max-b64 has-cr nil 0 0 0)
+                   (lim PemLimits) (max-b64 i64) (has-cr bool) (lf-fast-err bool)) -> (r/Result (pair PemBlock i64) str)
+    (match (preflight-body s i n label ending lim max-b64 has-cr lf-fast-err nil 0 0 0)
       ((r/Err e) (r/Err e))
       ((r/Ok pf)
        (let ((b64-len (bodypreflight-b64-len pf))
              (next (bodypreflight-next-pos pf)))
          (if (fx= b64-len 0)
            (r/Ok (cons (make-pemblock label "" hdrs) next))
-           (let ((b64 (copy-body-lines s i (bodypreflight-end-pos pf) has-cr
-                        (pemlimits-strict-line-len lim) (strbuf-new b64-len))))
-             (match (crypto/base64-decode b64)
-               ((r/Err _) (r/Err "pem: invalid Base64 payload"))
-               ((r/Ok raw)
-                (if (fx> (len raw) (pemlimits-max-block-bytes lim))
-                  (r/Err "pem: decoded block exceeds max-block-bytes")
-                  (r/Ok (cons (make-pemblock label raw hdrs) next)))))))))))
+           (let* ((b64 (copy-body-lines (strbuf-new b64-len) s i (bodypreflight-end-pos pf) has-cr
+                         (pemlimits-strict-line-len lim)))
+                  (raw (b64-dec-quanta! (strbuf-new (bodypreflight-dec-len pf)) b64 (b64-dec128) 0 (fx- b64-len 4))))
+             (cond
+               ((null raw) (r/Err "pem: invalid Base64 payload"))
+               ((fx> (len raw) (pemlimits-max-block-bytes lim))
+                (r/Err "pem: decoded block exceeds max-block-bytes"))
+               (t (r/Ok (cons (make-pemblock label raw hdrs) next))))))))))
 
-  ;; Zero-allocation preflight pass for LF-delimited Base64 lines inside s[i..end-pos), enforcing exact decoded byte cap.
-  (def- preflight-lf-b64 ((s str) (i i64) (end-pos i64) (max-b64 i64) (max-bytes i64)
-                          (b64-len i64) (b-prev i64) (b-last i64)) -> (r/Result i64 str)
-    (if (fx>= i end-pos)
-      (cond
-        ((not (fx= (fxand b64-len 3) 0)) (r/Err "pem: invalid Base64 payload"))
-        ((fx> (exact-decoded-len b64-len b-prev b-last) max-bytes)
-         (r/Err "pem: Base64 payload exceeds max-block-bytes"))
-        (t (r/Ok b64-len)))
-      (let* ((p (bytes-find-byte-in s i end-pos 10))
-             (eol (if (fx< p 0) end-pos p))
-             (te (rtrim-horiz s i eol))
-             (llen (fx- te i)))
+  ;; Cold LF fallback preserving exact predecessor error-string and precedence parity.
+  (def- read-body-lf-fallback ((s str) (i i64) (n i64) (label str) (ending str) (hdrs (list (pair str str)))
+                               (lim PemLimits) (max-b64 i64)) -> (r/Result (pair PemBlock i64) str)
+    (if (or (not (pemlimits-allow-prose lim)) (pemlimits-strict-line-len lim))
+      (read-body s i n label ending hdrs lim max-b64 nil nil)
+      (let ((ep (string-find s ending i)))
         (cond
-          ((fx<= llen 0) (r/Err "pem: blank line inside Base64 body"))
-          ((fx= (byte s i) 45) (r/Err "pem: mismatched or nested boundary inside block"))
-          ((fx> llen (fx- max-b64 b64-len)) (r/Err "pem: Base64 payload exceeds max-block-bytes"))
+          ((fx< ep 0) (r/Err (cat "pem: missing END boundary for " label)))
+          ((and (fx> ep i) (not (fx= (byte s (fx- ep 1)) 10)))
+           (read-body s i n label ending hdrs lim max-b64 nil nil))
           (t
-           (let ((np (if (fx= llen 1) b-last (byte s (fx- te 2))))
-                 (nl (byte s (fx- te 1)))
-                 (nxt (if (fx< eol end-pos) (fx+ eol 1) end-pos)))
-             (preflight-lf-b64 s nxt end-pos max-b64 max-bytes (fx+ b64-len llen) np nl)))))))
+           (let* ((eol (line-end-lf s ep n))
+                  (te (rtrim-horiz s ep eol)))
+             (if (not (fx= (fx- te ep) (len ending)))
+               (r/Err (cat "pem: trailing garbage on END boundary for " label))
+               (read-body s i n label ending hdrs lim max-b64 nil t))))))))
 
-  ;; Copy pre-validated LF-delimited Base64 lines inside s[i..end-pos) into acc.
-  (def- copy-lf-b64 ((s str) (i i64) (end-pos i64) (acc !strbuf)) -> str
-    (if (fx>= i end-pos)
-      (strbuf-to-str acc)
-      (let* ((p (bytes-find-byte-in s i end-pos 10))
-             (eol (if (fx< p 0) end-pos p))
-             (te (rtrim-horiz s i eol)))
-        (copy-lf-b64 s (if (fx< eol end-pos) (fx+ eol 1) end-pos) end-pos (strbuf-push-slice! acc s i te)))))
+  ;; Zero-copy LF canonical 64-col PEM body decoder (avoids normalized Base64 copy); falls back cleanly.
+  (def- read-body-lf-direct ((s str) (i i64) (n i64) (label str) (ending str) (hdrs (list (pair str str)))
+                             (lim PemLimits) (max-b64 i64)) -> (r/Result (pair PemBlock i64) str)
+    (let ((ep (bytes-find-byte s i 45)))
+      (if (or (fx< ep 0) (not (string-eq-at s ep ending)) (and (fx> ep i) (not (fx= (byte s (fx- ep 1)) 10))))
+        (read-body-lf-fallback s i n label ending hdrs lim max-b64)
+        (let* ((eol (line-end-lf s ep n))
+               (strict-end (not (pemlimits-allow-prose lim)))
+               (te (if strict-end eol (rtrim-horiz s ep eol)))
+               (span (fx- ep i)))
+          (if (or (not (fx= (fx- te ep) (len ending))) (fx<= span 0))
+            (read-body-lf-fallback s i n label ending hdrs lim max-b64)
+            (let* ((full (fx/ span 65))
+                   (rem (fx- span (fx* full 65))))
+              (if (or (fx= rem 0) (and (fx>= rem 5) (fx= (fxand (fx- rem 1) 3) 0)))
+                (let* ((b64-len (fx+ (fxshl full 6) (if (fx= rem 0) 0 (fx- rem 1))))
+                       (exact (exact-decoded-len b64-len (byte s (fx- ep 3)) (byte s (fx- ep 2)))))
+                  (if (fx<= exact (pemlimits-max-block-bytes lim))
+                    (let ((raw (base64-decode-pem-into! s i (strbuf-new exact))))
+                      (if (and (not (null raw)) (fx= (len raw) exact))
+                        (r/Ok (cons (make-pemblock label raw hdrs) (after-eol s eol n)))
+                        (read-body-lf-fallback s i n label ending hdrs lim max-b64)))
+                    (read-body-lf-fallback s i n label ending hdrs lim max-b64)))
+                (read-body-lf-fallback s i n label ending hdrs lim max-b64))))))))
 
-  ;; Fast-path PEM body decoder for LF-only non-strict blocks locating the exact END marker in one SIMD scan.
-  (def- read-body-lf-fast ((s str) (i i64) (n i64) (label str) (ending str) (hdrs (list (pair str str)))
-                           (lim PemLimits) (max-b64 i64)) -> (r/Result (pair PemBlock i64) str)
-    (let ((ep (string-find s ending i)))
-      (cond
-        ((fx< ep 0) (r/Err (cat "pem: missing END boundary for " label)))
-        ((and (fx> ep i) (not (fx= (byte s (fx- ep 1)) 10)))
-         (read-body s i n label ending hdrs lim max-b64 nil))
-        (t
-         (let* ((eol (line-end-lf s ep n))
-                (te (rtrim-horiz s ep eol)))
-           (if (not (fx= (fx- te ep) (len ending)))
-             (r/Err (cat "pem: trailing garbage on END boundary for " label))
-             (match (preflight-lf-b64 s i ep max-b64 (pemlimits-max-block-bytes lim) 0 0 0)
-               ((r/Err e) (r/Err e))
-               ((r/Ok b64-len)
-                (let ((next (after-eol s eol n)))
-                  (if (fx= b64-len 0)
-                    (r/Ok (cons (make-pemblock label "" hdrs) next))
-                    (let ((b64 (copy-lf-b64 s i ep (strbuf-new b64-len))))
-                      (match (crypto/base64-decode b64)
-                        ((r/Err _) (r/Err "pem: invalid Base64 payload"))
-                        ((r/Ok raw)
-                         (if (fx> (len raw) (pemlimits-max-block-bytes lim))
-                           (r/Err "pem: decoded block exceeds max-block-bytes")
-                           (r/Ok (cons (make-pemblock label raw hdrs) next))))))))))))))))
-
-  ;; Parse one block starting right after its BEGIN line.
+  ;; Parse one block starting right after its BEGIN line, bypassing header scan on plain Base64 first lines.
   (def- read-block-after-begin ((s str) (after-begin i64) (n i64) (label str)
                                 (lim PemLimits) (has-cr bool)) -> (r/Result (pair PemBlock i64) str)
     (let* ((ending (if (equal label "CERTIFICATE") "-----END CERTIFICATE-----" (cat "-----END " label "-----")))
            (max-b64 (max-b64-for-bytes (pemlimits-max-block-bytes lim)))
            (strict-eol (or (pemlimits-strict-line-len lim) (not (pemlimits-allow-prose lim))))
            (fast-lf (and (not has-cr) (not (pemlimits-strict-line-len lim)))))
-      (if (pemlimits-allow-prose lim)
-        (if (and fast-lf (fx<= (fx+ after-begin 65) n) (fx= (byte s (fx+ after-begin 64)) 10)
-                 (fx< (find-colon s after-begin (fx+ after-begin 64)) 0))
-          (read-body-lf-fast s after-begin n label ending nil lim max-b64)
-          (match (parse-headers s after-begin n 16 16384 has-cr strict-eol nil)
-            ((r/Err e) (r/Err e))
-            ((r/Ok hp)
-             (if fast-lf
-               (read-body-lf-fast s (car hp) n label ending (cdr hp) lim max-b64)
-               (read-body s (car hp) n label ending (cdr hp) lim max-b64 has-cr)))))
-        (read-body s after-begin n label ending nil lim max-b64 has-cr))))
+      (cond
+        ((pemlimits-allow-prose lim)
+         (if (or (and fast-lf (fx<= (fx+ after-begin 65) n) (fx= (byte s (fx+ after-begin 64)) 10)
+                      (fx< (find-colon s after-begin (fx+ after-begin 64)) 0))
+                 (and (not has-cr) (fx< after-begin n)
+                      (let ((b0 (byte s after-begin)))
+                        (and (not (fx= b0 32)) (not (fx= b0 9)) (not (fx= b0 45)) (not (fx= b0 10))))
+                      (let* ((eol0 (line-end-lf s after-begin n))
+                             (lim0 (if (fx< (fx+ after-begin 4097) eol0) (fx+ after-begin 4097) eol0)))
+                        (fx< (find-colon s after-begin lim0) 0))))
+           (read-body-lf-direct s after-begin n label ending nil lim max-b64)
+           (match (parse-headers s after-begin n 16 16384 has-cr strict-eol nil)
+             ((r/Err e) (r/Err e))
+             ((r/Ok hp)
+              (if has-cr
+                (read-body s (car hp) n label ending (cdr hp) lim max-b64 t nil)
+                (read-body-lf-direct s (car hp) n label ending (cdr hp) lim max-b64))))))
+        (has-cr (read-body s after-begin n label ending nil lim max-b64 t nil))
+        (t (read-body-lf-direct s after-begin n label ending nil lim max-b64)))))
 
   ;; Scan forward across optional prose or blank lines looking for the next BEGIN boundary.
   (def- scan-blocks ((s str) (i i64) (n i64) (lim PemLimits) (has-cr bool) (count i64)
                      (acc (list PemBlock))) -> (r/Result (list PemBlock) str)
     (if (fx>= i n)
       (if (null acc) (r/Err "pem: no PEM blocks found") (r/Ok (reverse acc)))
-      (let* ((end (line-end s i n has-cr))
-             (next (after-eol s end n))
-             (allow-prose (pemlimits-allow-prose lim))
-             (strict-eol (or (not allow-prose) (pemlimits-strict-line-len lim)))
-             (lbl (parse-begin-line s i end (pemlimits-max-label-len lim) (not allow-prose))))
-        (cond
-          ((and has-cr strict-eol (bare-cr? s end n))
-           (r/Err "pem: bare CR line ending rejected in strict mode"))
-          ((not (null lbl))
-           (if (fx>= count (pemlimits-max-blocks lim))
-             (r/Err "pem: block count exceeds max-blocks")
-             (match (read-block-after-begin s next n lbl lim has-cr)
-               ((r/Err e) (r/Err e))
-               ((r/Ok pair) (scan-blocks s (cdr pair) n lim has-cr (fx+ count 1) (cons (car pair) acc))))))
-          ((string-eq-at s i "-----BEGIN ")
-           (r/Err "pem: malformed BEGIN boundary"))
-          ((string-eq-at s i "-----END ")
-           (r/Err "pem: stray END boundary without BEGIN"))
-          ((or allow-prose (fx= i end))
-           (scan-blocks s next n lim has-cr count acc))
-          (t (r/Err "pem: unexpected text outside PEM block"))))))
+      (let* ((allow-prose (pemlimits-allow-prose lim))
+             (strict-eol (or (not allow-prose) (pemlimits-strict-line-len lim))))
+        (if (and allow-prose (not (and has-cr strict-eol)))
+          (let ((p (string-find s "-----" i)))
+            (if (fx< p 0)
+              (if (null acc) (r/Err "pem: no PEM blocks found") (r/Ok (reverse acc)))
+              (let ((at-sol (or (fx= p i)
+                                (let ((prev (byte s (fx- p 1))))
+                                  (or (fx= prev 10) (and has-cr (fx= prev 13)))))))
+                (if (not at-sol)
+                  (scan-blocks s (after-eol s (line-end s (fx+ p 5) n has-cr) n) n lim has-cr count acc)
+                  (let* ((end (line-end s p n has-cr))
+                         (next (after-eol s end n))
+                         (lbl (parse-begin-line s p end (pemlimits-max-label-len lim) nil)))
+                    (cond
+                      ((not (null lbl))
+                       (if (fx>= count (pemlimits-max-blocks lim))
+                         (r/Err "pem: block count exceeds max-blocks")
+                         (match (read-block-after-begin s next n lbl lim has-cr)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok pr) (scan-blocks s (cdr pr) n lim has-cr (fx+ count 1) (cons (car pr) acc))))))
+                      ((string-eq-at s p "-----BEGIN ") (r/Err "pem: malformed BEGIN boundary"))
+                      ((string-eq-at s p "-----END ") (r/Err "pem: stray END boundary without BEGIN"))
+                      (t (scan-blocks s next n lim has-cr count acc))))))))
+          (let* ((end (line-end s i n has-cr))
+                 (next (after-eol s end n))
+                 (lbl (parse-begin-line s i end (pemlimits-max-label-len lim) (not allow-prose))))
+            (cond
+              ((and has-cr strict-eol (bare-cr? s end n))
+               (r/Err "pem: bare CR line ending rejected in strict mode"))
+              ((not (null lbl))
+               (if (fx>= count (pemlimits-max-blocks lim))
+                 (r/Err "pem: block count exceeds max-blocks")
+                 (match (read-block-after-begin s next n lbl lim has-cr)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok pr) (scan-blocks s (cdr pr) n lim has-cr (fx+ count 1) (cons (car pr) acc))))))
+              ((string-eq-at s i "-----BEGIN ") (r/Err "pem: malformed BEGIN boundary"))
+              ((string-eq-at s i "-----END ") (r/Err "pem: stray END boundary without BEGIN"))
+              ((or allow-prose (fx= i end)) (scan-blocks s next n lim has-cr count acc))
+              (t (r/Err "pem: unexpected text outside PEM block"))))))))
 
   ;; Validate PemLimits before starting a decode pass.
   (def- limits-valid? ((lim PemLimits)) -> bool
@@ -447,7 +555,7 @@
   (def pem-decode-all ((text str)) -> (r/Result (list PemBlock) str)
     (pem-decode-all-opts text (pem-default-limits)))
 
-  ;; Decode all PEM blocks strictly, rejecting inter-block prose, non-64-column Base64 lines, and bare CR (stricter than RFC 7468 s3, matching pem_checked).
+  ;; Decode all PEM blocks strictly, rejecting inter-block prose, non-64-column Base64 lines, and bare CR.
   (def pem-decode-strict-all ((text str)) -> (r/Result (list PemBlock) str)
     (pem-decode-all-opts text (pem-strict-limits)))
 
@@ -467,18 +575,59 @@
   (def pem-decode-one ((text str) (expected-label str)) -> (r/Result PemBlock str)
     (pem-decode-one-opts text expected-label (pem-default-limits)))
 
-  ;; Decode exactly one strict RFC 7468 PEM block with zero outside prose, 64-column lines, and no bare CR (stricter than RFC 7468 s3, matching pem_checked).
+  ;; Decode exactly one strict RFC 7468 PEM block with zero outside prose, 64-column lines, and no bare CR.
   (def pem-decode-strict ((text str) (expected-label str)) -> (r/Result PemBlock str)
     (pem-decode-one-opts text expected-label (pem-strict-limits)))
 
-  ;; Wrap Base64 text into fixed-width lines terminated by LF into sb.
-  (def- wrap-b64 ((b64 str) (i i64) (n i64) (width i64) (sb !strbuf)) -> !strbuf
+  ;; Compact cold-path standard Base64 encoder for non-64 column widths (avoids pulling enc-lut-fill48 into Wasm32).
+  (def- b64-enc-compact! ((out !strbuf) (s str) (a str) (i i64) (n i64)) -> str
+    (let ((rem (fx- n i)))
+      (cond
+        ((fx>= rem 3)
+         (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2)))
+                (c0 (byte a (fxshr b0 2))) (c1 (byte a (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+                (c2 (byte a (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))) (c3 (byte a (fxand b2 63))))
+           (b64-enc-compact! (strbuf-push-u32! out (fxor (fxor c0 (fxshl c1 8)) (fxor (fxshl c2 16) (fxshl c3 24))))
+                             s a (fx+ i 3) n)))
+        ((fx= rem 0) (strbuf-to-str out))
+        (t
+         (let* ((b0 (byte s i)) (b1 (if (fx= rem 2) (byte s (fx+ i 1)) 0))
+                ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! out (byte a (fxshr b0 2)))
+                                                 (byte a (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (if (fx= rem 2) (byte a (fxshl (fxand b1 15) 2)) 61))))
+           (strbuf-to-str (strbuf-push-byte! s2 61)))))))
+
+  ;; Wrap Base64 text into fixed-width lines terminated by LF into sb (sb at param 0 for affine __pwf).
+  (def- wrap-b64 ((sb !strbuf) (b64 str) (i i64) (n i64) (width i64)) -> !strbuf
     (if (fx>= i n)
       sb
       (let* ((end (if (fx< (fx+ i width) n) (fx+ i width) n))
              ((s1 !strbuf) (strbuf-push-slice! sb b64 i end))
              ((s2 !strbuf) (strbuf-push-byte! s1 10)))
-        (wrap-b64 b64 end n width s2))))
+        (wrap-b64 s2 b64 end n width))))
+
+  ;; Compute exact serialized byte length of one PEM block with column width w.
+  (def- encoded-block-size ((label-len i64) (raw-len i64) (w i64)) -> i64
+    (let* ((bl (if (fx= raw-len 0) 0 (fx* 4 (fx/ (fx+ raw-len 2) 3))))
+           (lines (if (fx= bl 0) 0 (fx/ (fx+ bl (fx- w 1)) w))))
+      (fx+ (fx+ bl lines) (fx+ 32 (fx* 2 label-len)))))
+
+  ;; Append one pre-validated PEM block directly into sb (zero intermediate b64/header string copies for w == 64).
+  (def- encode-block-into! ((sb !strbuf) (label str) (raw str) (w i64)) -> !strbuf
+    (let* ((is-cert (or (eq label "CERTIFICATE") (equal label "CERTIFICATE")))
+           ((s1 !strbuf) (if is-cert
+                           (strbuf-push-str! sb "-----BEGIN CERTIFICATE-----\n")
+                           (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "-----BEGIN ") label) "-----\n")))
+           ((s2 !strbuf) (if (fx= w 64)
+                           (base64-encode-pem-into! raw s1)
+                           (let* ((n (len raw))
+                                  (bl (if (fx= n 0) 0 (fx* 4 (fx/ (fx+ n 2) 3))))
+                                  (enc (b64-enc-compact! (strbuf-new bl) raw
+                                         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" 0 n)))
+                             (wrap-b64 s1 enc 0 bl w)))))
+      (if is-cert
+        (strbuf-push-str! s2 "-----END CERTIFICATE-----\n")
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s2 "-----END ") label) "-----\n"))))
 
   ;; Encode one PEM block with explicit column width (typically 64 for RFC 7468 or 70 for OpenSSH).
   (def pem-encode-opts ((label str) (raw str) (line-width i64)) -> (r/Result str str)
@@ -488,34 +637,43 @@
         ((fx> w 256) (r/Err "pem: line width out of range"))
         ((fx> (len raw) 45000000) (r/Err "pem: payload exceeds encoding limit"))
         (t
-         (let* ((b64 (crypto/base64-encode raw))
-                (bl (len b64))
-                (lines (if (fx= bl 0) 0 (fx/ (fx+ bl (fx- w 1)) w)))
-                (total (fx+ (fx+ bl lines) (fx+ 32 (fx* 2 (len label))))))
+         (let ((total (encoded-block-size (len label) (len raw) w)))
            (if (fx> total (hard-byte-cap))
              (r/Err "pem: encoded PEM exceeds 64 MiB limit")
-             (let* (((sb0 !strbuf) (strbuf-new total))
-                    ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "-----BEGIN " label "-----\n")))
-                    ((sb2 !strbuf) (wrap-b64 b64 0 bl w sb1))
-                    ((sb3 !strbuf) (strbuf-push-str! sb2 (cat "-----END " label "-----\n"))))
-               (r/Ok (strbuf-to-str sb3)))))))))
+             (r/Ok (strbuf-to-str (encode-block-into! (strbuf-new total) label raw w)))))))))
 
   ;; Encode one PEM block in canonical RFC 7468 64-column Base64 format with LF line endings.
   (def pem-encode ((label str) (raw str)) -> (r/Result str str)
     (pem-encode-opts label raw 64))
 
-  ;; Encode a sequence of PEM blocks into a single concatenated PEM bundle string.
-  (def- encode-all-loop ((blocks (list PemBlock)) (acc (list str)) (total i64)) -> (r/Result str str)
+  ;; Validate all blocks in a bundle and compute exact concatenated PEM byte size prior to allocating.
+  (def- encode-all-size ((blocks (list PemBlock)) (total i64)) -> (r/Result i64 str)
     (if (null blocks)
-      (r/Ok (bytes-concat (reverse acc)))
+      (r/Ok total)
+      (let* ((blk (car blocks))
+             (lbl (pemblock-label blk))
+             (raw (pemblock-bytes blk)))
+        (cond
+          ((not (pem-valid-label? lbl)) (r/Err "pem: invalid PEM label"))
+          ((fx> (len raw) 45000000) (r/Err "pem: payload exceeds encoding limit"))
+          (t
+           (let ((sz (encoded-block-size (len lbl) (len raw) 64)))
+             (if (fx> sz (fx- (hard-byte-cap) total))
+               (r/Err "pem: encoded bundle exceeds 64 MiB limit")
+               (encode-all-size (cdr blocks) (fx+ total sz)))))))))
+
+  ;; Stream all pre-validated blocks directly into one exact-sized strbuf (zero per-block string allocs).
+  (def- encode-all-into! ((sb !strbuf) (blocks (list PemBlock))) -> !strbuf
+    (if (null blocks)
+      sb
       (let ((blk (car blocks)))
-        (match (pem-encode (pemblock-label blk) (pemblock-bytes blk))
-          ((r/Err e) (r/Err e))
-          ((r/Ok txt)
-           (if (fx> (len txt) (fx- (hard-byte-cap) total))
-             (r/Err "pem: encoded bundle exceeds 64 MiB limit")
-             (encode-all-loop (cdr blocks) (cons txt acc) (fx+ total (len txt)))))))))
+        (encode-all-into! (encode-block-into! sb (pemblock-label blk) (pemblock-bytes blk) 64) (cdr blocks)))))
 
   ;; Encode a list of PemBlock values into a canonical multi-block PEM bundle.
   (def pem-encode-all ((blocks (list PemBlock))) -> (r/Result str str)
-    (encode-all-loop blocks nil 0)))
+    (match (encode-all-size blocks 0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok total)
+       (if (fx= total 0)
+         (r/Ok "")
+         (r/Ok (strbuf-to-str (encode-all-into! (strbuf-new total) blocks))))))))
