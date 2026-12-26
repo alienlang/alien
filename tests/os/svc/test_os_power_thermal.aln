@@ -1,0 +1,365 @@
+;;; tests/os/svc/test_os_power_thermal.aln -- Comprehensive headless test suite for
+;;; lib/os/svc_mods/power_thermal.aln.
+;;; Exercises channel-independent battery SoC/UV/OV fail-closed safety, dual-fault monotonic
+;;; timestamp fence, 3.0 C thermal hysteresis throttling, idle progression & shutdown latch,
+;;; decoupled pt-sync-policy (locked + quarantined services), and per-instance SHA-256
+;;; broker-authenticated 28+4 wake-locks with window-bound budgets.
+
+(import os.power_thermal :as pt)
+
+;; Abort test suite on assertion failure with descriptive message.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_power_thermal FAIL: " msg))))
+
+;; Acquire n distinct app wake-locks across multiple apps to exercise the 28-slot app cap.
+(def- acquire-n-app-locks ((st pt/PowerThermalState) (i i64) (n i64) (now-ms i64)) -> pt/PowerThermalState
+  (if (>= i n)
+    st
+    (let* ((owner (cat "com.app." (str (/ i 4))))
+           (r (pt/pt-acquire-wakelock st owner (cat "t" (str i)) 10000 now-ms))
+           (_ (need (= (pt/ptresult-code r) (pt/PT-OK)) "app wake-lock acquire succeeds under cap")))
+      (acquire-n-app-locks (pt/ptresult-state r) (+ i 1) n now-ms))))
+
+;; Test thermal hysteresis, FPS/CPU/bg caps, auto low-power hysteresis, and pt-sync-policy.
+(def- test-thermal-and-policy () -> i64
+  (let* ((s0 (pt/pt-init))
+         (_ (need (and (= (pt/pt-fps-cap s0) 60)
+                       (= (pt/pt-cpu-freq-class s0) (pt/CPU-FREQ-MAX))
+                       (not (pt/pt-bg-jobs-suspended? s0))
+                       (pt/pt-device-locked? s0))
+                  "nominal initial state"))
+         ;; pt-sync-policy unlocks when unlocked and no critical services quarantined
+         (s1 (pt/pt-sync-policy s0 nil nil))
+         (_ (need (not (pt/pt-device-locked? s1)) "pt-sync-policy unlocks when clean"))
+         ;; Critical service quarantine (id 1=store, 2=net, 3=audio) keeps lock fence engaged
+         (s1q (pt/pt-sync-policy s1 nil (list 2)))
+         (_ (need (pt/pt-device-locked? s1q) "quarantined critical service engages lock fence"))
+         ;; Non-critical service id 99 does not engage critical quarantine mask (7)
+         (s1ok (pt/pt-sync-policy s1 nil (list 99)))
+         (_ (need (not (pt/pt-device-locked? s1ok)) "non-critical service id leaves unlocked"))
+         ;; Thermal rising & 3.0 C hysteresis band: 42 C -> WARM, 40 C stays WARM, 39 C -> NOMINAL
+         (r1 (pt/pt-update-telemetry s1 1000 8000 4000 42000 nil))
+         (st1 (pt/ptresult-state r1))
+         (_ (need (and (= (pt/ptresult-code r1) 0)
+                       (= (pt/powerthermalstate-thermal-zone st1) (pt/THERM-WARM))
+                       (= (pt/pt-fps-cap st1) 45)
+                       (= (pt/pt-cpu-freq-class st1) (pt/CPU-FREQ-HIGH)))
+                  "42 C enters THERM-WARM (45 Hz)"))
+         (r2 (pt/pt-update-telemetry st1 2000 8000 4000 40000 nil))
+         (st2 (pt/ptresult-state r2))
+         (_ (need (= (pt/powerthermalstate-thermal-zone st2) (pt/THERM-WARM))
+                  "40 C stays WARM inside 3 C hysteresis band"))
+         (r3 (pt/pt-update-telemetry st2 3000 8000 4000 39000 nil))
+         (st3 (pt/ptresult-state r3))
+         (_ (need (= (pt/powerthermalstate-thermal-zone st3) (pt/THERM-NOMINAL))
+                  "39 C exits back to THERM-NOMINAL"))
+         ;; 52 C -> HOT suspends bg jobs (30 Hz, CPU-MID)
+         (r4 (pt/pt-update-telemetry st3 4000 8000 4000 52000 nil))
+         (st4 (pt/ptresult-state r4))
+         (_ (need (and (= (pt/powerthermalstate-thermal-zone st4) (pt/THERM-HOT))
+                       (= (pt/pt-fps-cap st4) 30)
+                       (= (pt/pt-cpu-freq-class st4) (pt/CPU-FREQ-MID))
+                       (pt/pt-bg-jobs-suspended? st4))
+                  "52 C enters THERM-HOT and suspends bg jobs"))
+         ;; Auto low-power hysteresis: <= 1500 bp enters, 1800 bp stays on, 2000 bp exits
+         (r5 (pt/pt-update-telemetry st4 5000 1500 3700 35000 nil))
+         (st5 (pt/ptresult-state r5))
+         (r6 (pt/pt-update-telemetry st5 6000 1800 3750 35000 nil))
+         (st6 (pt/ptresult-state r6))
+         (r7 (pt/pt-update-telemetry st6 7000 2000 3800 35000 nil))
+         (st7 (pt/ptresult-state r7))
+         (_ (need (and (pt/pt-low-power-active? st5)
+                       (pt/pt-low-power-active? st6)
+                       (not (pt/pt-low-power-active? st7)))
+                  "auto low-power hysteresis 1500..2000 bp")))
+    9))
+
+;; Test channel-independent OV/UV/SoC/extreme-temp fail-closed safety & dual-fault timestamp fence.
+(def- test-channel-independent-safety () -> i64
+  (let* ((s0 (pt/pt-sync-policy (pt/pt-init) nil nil))
+         ;; Start charging safely at t=1000
+         (r0 (pt/pt-update-telemetry s0 1000 5000 4100 25000 t))
+         (st0 (pt/ptresult-state r0))
+         (_ (need (pt/pt-effective-charging? st0) "normal charging active"))
+         ;; Equal-timestamp duplicate sample is rejected as pure no-op
+         (rdup (pt/pt-update-telemetry st0 1000 100 3000 65000 nil))
+         (_ (need (and (= (pt/ptresult-code rdup) (pt/PT-ERR-REGRESSIVE-TS))
+                       (= (pt/powerthermalstate-crit-temp-streak (pt/ptresult-state rdup)) 0))
+                  "equal-timestamp duplicate rejected before touching streaks"))
+         ;; Cold charging (< 0 C) inhibits charging safely
+         (rcold (pt/pt-update-telemetry st0 2000 5000 4100 -5000 t))
+         (_ (need (and (pt/pt-cold-charging? (pt/ptresult-state rcold))
+                       (pt/pt-charging-inhibited? (pt/ptresult-state rcold))
+                       (not (pt/pt-effective-charging? (pt/ptresult-state rcold))))
+                  "cold charging inhibited below 0 C"))
+         ;; Overvoltage (> 4500 mV) with INVALID SOC (-1) STILL triggers OV channel independently!
+         (rov (pt/pt-update-telemetry st0 3000 -1 4700 30000 t))
+         (st-ov (pt/ptresult-state rov))
+         (_ (need (and (= (pt/ptresult-code rov) (pt/PT-ERR-BAD-SOC))
+                       (pt/pt-overvoltage-fault? st-ov)
+                       (= (pt/powerthermalstate-crit-ov-streak st-ov) 1)
+                       (not (pt/pt-effective-charging? st-ov)))
+                  "ov-channel? independent of bad SOC"))
+         ;; Dual-channel fault (0 mV ADC fault + under-range temp -50 C) inhibits charging AND advances
+         ;; monotonic timestamp fence so an older delayed sample at t=3500 cannot re-enable charging!
+         (rdual (pt/pt-update-telemetry st0 4000 5000 0 -50000 t))
+         (st-dual (pt/ptresult-state rdual))
+         (_ (need (and (= (pt/ptresult-code rdual) (pt/PT-ERR-SENSOR-FAULT))
+                       (not (pt/powerthermalstate-charging st-dual))
+                       (pt/powerthermalstate-sensor-fault-inhibit st-dual)
+                       (pt/pt-charging-inhibited? st-dual)
+                       (= (pt/powerthermalstate-last-batt-telemetry-ms st-dual) 4000)
+                       (= (pt/powerthermalstate-last-temp-telemetry-ms st-dual) 4000))
+                  "dual-fault inhibits charging, sets sensor-fault-inhibit, and advances fence"))
+         (rstale (pt/pt-update-telemetry st-dual 3500 5000 4100 25000 t))
+         (_ (need (= (pt/ptresult-code rstale) (pt/PT-ERR-REGRESSIVE-TS))
+                  "delayed sample older than dual-fault fence rejected"))
+         ;; 3 consecutive critical thermal samples latch PWR-CRITICAL-SHUTDOWN permanently
+         (c1 (pt/ptresult-state (pt/pt-update-telemetry st0 5000 5000 4000 63000 nil)))
+         (c2 (pt/ptresult-state (pt/pt-update-telemetry c1 6000 5000 4000 63000 nil)))
+         (c3 (pt/ptresult-state (pt/pt-update-telemetry c2 7000 5000 4000 63000 nil)))
+         (_ (need (and (= (pt/powerthermalstate-power-state c2) (pt/PWR-ACTIVE))
+                       (= (pt/powerthermalstate-power-state c3) (pt/PWR-CRITICAL-SHUTDOWN))
+                       (pt/pt-device-locked? c3))
+                  "3 consecutive critical samples latch PWR-CRITICAL-SHUTDOWN"))
+         ;; Latched shutdown rejects wake-up and state requests fail-closed
+         (rwake (pt/pt-on-user-activity c3 8000))
+         (_ (need (= (pt/ptresult-code rwake) (pt/PT-ERR-SHUTDOWN-LATCHED))
+                  "latched shutdown blocks wake"))
+         ;; Extreme temperature > 150 C latches emergency shutdown immediately
+         (rext (pt/pt-update-telemetry st0 5000 5000 4000 180000 nil))
+         (_ (need (and (= (pt/ptresult-code rext) (pt/PT-ERR-BAD-TEMP))
+                       (= (pt/powerthermalstate-power-state (pt/ptresult-state rext))
+                          (pt/PWR-CRITICAL-SHUTDOWN)))
+                  "temp > 150 C fails closed to emergency shutdown")))
+    9))
+
+;; Test per-instance SHA-256 broker wake-locks (28+4 caps), idle separation, budgets, and hashing.
+(def- test-broker-wakelocks-and-idle () -> i64
+  (let* (;; Weak entropy (< 16 bytes) or instance-id <= 0 rejected fail-closed
+         (bad-bi (pt/pt-init-with-broker "short" 1))
+         (_ (need (not (pt/ptbrokerinit-ok bad-bi)) "short entropy rejected"))
+         (bi1 (pt/pt-init-with-broker "0123456789abcdef-boot-entropy-A" 1))
+         (bi2 (pt/pt-init-with-broker "0123456789abcdef-boot-entropy-A" 2))
+         (_ (need (and (pt/ptbrokerinit-ok bi1) (pt/ptbrokerinit-ok bi2)) "valid broker init"))
+         (s0 (pt/pt-sync-policy (pt/ptbrokerinit-state bi1) nil nil))
+         (b1 (pt/ptbrokerinit-broker bi1))
+         (b2 (pt/ptbrokerinit-broker bi2))
+         ;; Cross-instance broker handle MUST be rejected!
+         (rx (pt/pt-acquire-system-wakelock s0 b2 "sys.alarm" "sync" 60000 1000))
+         (_ (need (= (pt/ptresult-code rx) (pt/PT-ERR-UNTRUSTED-SYSTEM))
+                  "cross-instance broker handle rejected"))
+         ;; Untrusted app cannot claim reserved sys.* prefix
+         (rsys (pt/pt-acquire-wakelock s0 "SYS.alarm" "spoof" 10000 1000))
+         (_ (need (= (pt/ptresult-code rsys) (pt/PT-ERR-UNTRUSTED-SYSTEM))
+                  "case-insensitive sys.* rejected for app wake-lock"))
+         ;; Fill all 28 app wake-lock slots -> 29th app rejected, while 4 reserved system slots succeed!
+         (s28 (acquire-n-app-locks s0 0 28 1000))
+         (r29 (pt/pt-acquire-wakelock s28 "com.extra" "x" 10000 1000))
+         (_ (need (= (pt/ptresult-code r29) (pt/PT-ERR-WAKELOCK-FULL))
+                  "29th app wake-lock rejected at APP-WAKELOCK-SLOT-CAP=28"))
+         (rs1 (pt/pt-acquire-system-wakelock s28 b1 "sys.alarm" "ring" 120000 1000))
+         (_ (need (and (= (pt/ptresult-code rs1) (pt/PT-OK))
+                       (= (pt/pt-wakelock-count (pt/ptresult-state rs1)) 29))
+                  "reserved system slot succeeds even when 28 app slots are full"))
+         ;; Idle separation: app wake-lock allows DIM(30s) and DOZE(60s) but blocks DEEP-SLEEP(120s)
+         (ra (pt/pt-acquire-wakelock s0 "com.music" "play" 200000 0))
+         (sa (pt/ptresult-state ra))
+         (aid (pt/ptresult-value ra))
+         (sa-doze (pt/ptresult-state (pt/pt-tick sa 65000)))
+         (sa-deep (pt/ptresult-state (pt/pt-tick sa-doze 130000)))
+         (_ (need (and (= (pt/powerthermalstate-power-state sa-doze) (pt/PWR-DOZE))
+                       (= (pt/powerthermalstate-power-state sa-deep) (pt/PWR-DOZE)))
+                  "app wake-lock allows DOZE but blocks DEEP-SLEEP"))
+         ;; Release at trusted timestamp refunds unused budget; reset bumps budget-epoch
+         (rel (pt/pt-release-wakelock-at sa aid "com.music" 10000))
+         (sa-rel (pt/ptresult-state rel))
+         (_ (need (and (= (pt/ptresult-code rel) 0)
+                       (= (pt/pt-app-wakelock-used-ms sa-rel "com.music") 10000))
+                  "release-at charges actual elapsed 10000 ms and refunds remainder"))
+         ;; No-time release charges full TTL (zero refund)
+         (ra2 (pt/pt-acquire-wakelock sa-rel "com.notime" "job" 50000 10000))
+         (rel2 (pt/pt-release-wakelock (pt/ptresult-state ra2) (pt/ptresult-value ra2) "com.notime"))
+         (_ (need (= (pt/pt-app-wakelock-used-ms (pt/ptresult-state rel2) "com.notime") 50000)
+                  "no-time release charges full reserved TTL fail-closed"))
+         ;; Deterministic 56-bit FNV-1a and 64-char SHA-256 hashes
+         (h1 (pt/power-thermal-hash sa-rel))
+         (d1 (pt/power-thermal-sha256 sa-rel))
+         (_ (need (and (> h1 0) (= (len d1) 64)
+                       (= (pt/power-thermal-hash sa-rel) h1)
+                       (equal (pt/power-thermal-sha256 sa-rel) d1))
+                  "deterministic FNV-1a and SHA-256 state hashes")))
+    10))
+
+;; Churn n distinct app wake-lock owners whose locks expire between batches (testing 65-owner churn).
+(def- churn-owners-loop ((st pt/PowerThermalState) (i i64) (n i64)) -> pt/PowerThermalState
+  (if (>= i n)
+    st
+    (let* ((ts (* (+ i 1) 2000))
+           (st-t (pt/ptresult-state (pt/pt-tick st ts)))
+           (owner (cat "com.churn." (str i)))
+           (r (pt/pt-acquire-wakelock st-t owner "w" 1000 ts))
+           (_ (need (= (pt/ptresult-code r) (pt/PT-OK))
+                    (cat "churn owner " (str i) " acquire must succeed"))))
+      (churn-owners-loop (pt/ptresult-state r) (+ i 1) n))))
+
+;; Verify all n churned owners com.churn.0..n-1 still hold exactly exp-ms usage.
+(def- check-churn-budgets ((st pt/PowerThermalState) (i i64) (n i64) (exp-ms i64)) -> bool
+  (if (>= i n)
+    t
+    (let* ((own (cat "com.churn." (str i)))
+           (_ (need (= (pt/pt-app-wakelock-used-ms st own) exp-ms)
+                    (cat "current-window budget preserved for " own))))
+      (check-churn-budgets st (+ i 1) n exp-ms))))
+
+;; Build a sorted list of WakeLockBudget entries com.slot.00..i with given used-ms & epoch.
+(def- build-slot-budgets ((i i64) (used-ms i64) (ep i64)
+                          (acc (list pt/WakeLockBudget))) -> (list pt/WakeLockBudget)
+  (if (< i 0)
+    acc
+    (let ((own (cat "com.slot." (if (< i 10) "0" "") (str i))))
+      (build-slot-budgets (- i 1) used-ms ep
+                          (cons (pt/make-WakeLockBudget own used-ms ep) acc)))))
+
+;; Construct an unlocked nominal PowerThermalState at budget-epoch ep with explicit locks & budgets.
+(def- make-budget-test-state ((ep i64) (locks (list pt/WakeLock))
+                              (budgets (list pt/WakeLockBudget))) -> pt/PowerThermalState
+  (pt/make-PowerThermalState (pt/PWR-ACTIVE) (pt/THERM-NOMINAL) 8000 4000 25000 nil nil nil nil nil
+                             0 0 0 0 1000 1000 1000 1000 1000 100 ep locks budgets 0 0))
+
+;; Test [GPT M2]: current-window usage (used-ms > 0) is NEVER evicted across 64+ owners,
+;; while stale-epoch and zero-usage idle entries ARE cleanly reclaimed!
+(def- test-budget-window-reclamation () -> i64
+  (let* ((s0 (pt/pt-sync-policy (pt/pt-init) nil nil))
+         ;; Fill all 64 budget slots with used-ms = 1000 in epoch 0, then expire all locks
+         (s64-raw (churn-owners-loop s0 0 64))
+         (s64 (pt/ptresult-state (pt/pt-tick s64-raw 200000)))
+         (_ (need (= (pt/pt-wakelock-count s64) 0) "all 64 locks expired (0 live)"))
+         ;; 65th distinct owner MUST fail closed with PT-ERR-WAKELOCK-FULL; ZERO usage dropped!
+         (r65 (pt/pt-acquire-wakelock s64 "com.churn.64" "w" 1000 200000))
+         (_ (need (and (= (pt/ptresult-code r65) (pt/PT-ERR-WAKELOCK-FULL))
+                       (check-churn-budgets (pt/ptresult-state r65) 0 64 1000))
+                  "65th owner fails closed when all 64 slots hold current-window used-ms > 0"))
+         ;; Existing owner com.churn.0 can still acquire within its remaining budget
+         (rex (pt/pt-acquire-wakelock s64 "com.churn.0" "again" 1000 200000))
+         (_ (need (and (= (pt/ptresult-code rex) (pt/PT-OK))
+                       (= (pt/pt-app-wakelock-used-ms (pt/ptresult-state rex) "com.churn.0") 2000))
+                  "existing owner acquires within cumulative budget"))
+         ;; Resetting budget window bumps epoch & reclaims table so 65th owner succeeds
+         (srst (pt/pt-reset-wakelock-budgets s64))
+         (r65-ok (pt/pt-acquire-wakelock srst "com.churn.64" "w" 1000 200000))
+         (_ (need (and (= (pt/ptresult-code r65-ok) (pt/PT-OK))
+                       (= (pt/pt-app-wakelock-used-ms (pt/ptresult-state r65-ok) "com.churn.64") 1000))
+                  "after pt-reset-wakelock-budgets 65th owner succeeds cleanly"))
+         ;; 63 current-epoch non-zero entries + 1 zero-usage idle entry -> zero-usage slot IS reclaimed
+         (b63 (build-slot-budgets 62 5000 2 nil))
+         (sz0 (make-budget-test-state 2 nil (cons (pt/make-WakeLockBudget "com.idle.zero" 0 2) b63)))
+         (rz (pt/pt-acquire-wakelock sz0 "com.new.a" "w" 1000 2000))
+         (sza (pt/ptresult-state rz))
+         (_ (need (and (= (pt/ptresult-code rz) (pt/PT-OK))
+                       (= (pt/pt-app-wakelock-used-ms sza "com.new.a") 1000)
+                       (= (pt/pt-app-wakelock-used-ms sza "com.slot.00") 5000)
+                       (= (pt/pt-app-wakelock-used-ms sza "com.slot.62") 5000))
+                  "zero-usage idle slot reclaimed without dropping current-window non-zero owners"))
+         ;; 63 current-epoch non-zero entries + 1 stale-epoch idle entry -> stale-epoch slot IS reclaimed
+         (sst0 (make-budget-test-state 2 nil (cons (pt/make-WakeLockBudget "com.old.epoch" 50000 1) b63)))
+         (_ (need (= (pt/pt-app-wakelock-used-ms sst0 "com.old.epoch") 0)
+                  "stale-epoch entry reports 0 used-ms in current window"))
+         (rst (pt/pt-acquire-wakelock sst0 "com.new.b" "w" 1000 2000))
+         (sst1 (pt/ptresult-state rst))
+         (_ (need (and (= (pt/ptresult-code rst) (pt/PT-OK))
+                       (= (pt/pt-app-wakelock-used-ms sst1 "com.new.b") 1000)
+                       (= (pt/pt-app-wakelock-used-ms sst1 "com.slot.00") 5000)
+                       (= (pt/pt-app-wakelock-used-ms sst1 "com.slot.62") 5000))
+                  "stale-epoch idle slot reclaimed without dropping current-window non-zero owners"))
+         ;; If stale-epoch / zero-usage owner still holds a LIVE lock, it MUST NOT be evicted
+         (live-wl (pt/make-WakeLock 50 "com.old.epoch" "held" nil 1000 50000 1))
+         (slive (make-budget-test-state 2 (list live-wl)
+                  (cons (pt/make-WakeLockBudget "com.old.epoch" 50000 1) b63)))
+         (rlive (pt/pt-acquire-wakelock slive "com.new.c" "w" 1000 2000))
+         (_ (need (= (pt/ptresult-code rlive) (pt/PT-ERR-WAKELOCK-FULL))
+                  "stale-epoch owner with live lock is not evicted")))
+    8))
+
+;; Test Round 1 regression fixes: UV with invalid SOC, latched shutdown charging inhibit,
+;; sensor-fault-inhibit flag + hash, and monotonic wakelock-now-ms on acquire.
+(def- test-round1-regressions () -> i64
+  (let* ((bi (pt/pt-init-with-broker "0123456789abcdef-r1-entropy-seed" 7))
+         (s0 (pt/pt-sync-policy (pt/ptbrokerinit-state bi) nil nil))
+         (b0 (pt/ptbrokerinit-broker bi))
+         ;; [GPT H1] 3 valid 3000 mV readings paired with invalid SOC (-1) MUST trigger UV shutdown!
+         (u1 (pt/pt-update-telemetry s0 1000 -1 3000 30000 nil))
+         (su1 (pt/ptresult-state u1))
+         (u2 (pt/pt-update-telemetry su1 2000 -1 3000 30000 nil))
+         (su2 (pt/ptresult-state u2))
+         (u3 (pt/pt-update-telemetry su2 3000 -1 3000 30000 nil))
+         (su3 (pt/ptresult-state u3))
+         (_ (need (and (= (pt/ptresult-code u1) (pt/PT-ERR-BAD-SOC))
+                       (= (pt/powerthermalstate-crit-uv-streak su1) 1)
+                       (= (pt/powerthermalstate-crit-uv-streak su2) 2)
+                       (= (pt/powerthermalstate-crit-uv-streak su3) 3)
+                       (= (pt/powerthermalstate-power-state su3) (pt/PWR-CRITICAL-SHUTDOWN)))
+                  "3 valid 3000 mV samples with invalid SOC latch critical UV shutdown"))
+         ;; [GPT H2] Cool nominal follow-up sample after latched shutdown MUST keep charging inhibited!
+         (rcool (pt/pt-update-telemetry su3 4000 8000 4000 25000 t))
+         (scool (pt/ptresult-state rcool))
+         (_ (need (and (= (pt/powerthermalstate-power-state scool) (pt/PWR-CRITICAL-SHUTDOWN))
+                       (pt/pt-charging-inhibited? scool)
+                       (not (pt/pt-effective-charging? scool))
+                       (not (pt/powerthermalstate-charging scool)))
+                  "latched shutdown keeps charging permanently inhibited on cool follow-up"))
+         ;; [Opus M2] Sensor faults (0 mV, -50 C, dual) set sensor-fault-inhibit in query & hash,
+         ;; and clear ONLY on a clean valid sample!
+         (snorm (pt/ptresult-state (pt/pt-update-telemetry s0 1000 6000 4000 25000 t)))
+         (r0mv (pt/pt-update-telemetry snorm 2000 6000 0 25000 t))
+         (s0mv (pt/ptresult-state r0mv))
+         (_ (need (and (= (pt/ptresult-code r0mv) (pt/PT-ERR-SENSOR-FAULT))
+                       (pt/powerthermalstate-sensor-fault-inhibit s0mv)
+                       (pt/pt-charging-inhibited? s0mv)
+                       (not (pt/pt-effective-charging? s0mv)))
+                  "0 mV sensor fault sets sensor-fault-inhibit and pt-charging-inhibited?"))
+         ;; Bad-SOC sample does NOT clear sensor-fault-inhibit
+         (rbad (pt/pt-update-telemetry s0mv 3000 -1 4000 25000 t))
+         (sbad (pt/ptresult-state rbad))
+         (_ (need (and (pt/powerthermalstate-sensor-fault-inhibit sbad)
+                       (pt/pt-charging-inhibited? sbad))
+                  "non-clean bad-SOC sample does not clear sensor-fault-inhibit"))
+         ;; Clean valid sample clears sensor-fault-inhibit and restores safe charging
+         (rclr (pt/pt-update-telemetry sbad 4000 6000 4000 25000 t))
+         (sclr (pt/ptresult-state rclr))
+         (_ (need (and (= (pt/ptresult-code rclr) (pt/PT-OK))
+                       (not (pt/powerthermalstate-sensor-fault-inhibit sclr))
+                       (not (pt/pt-charging-inhibited? sclr))
+                       (pt/pt-effective-charging? sclr)
+                       (not (= (pt/power-thermal-hash s0mv) (pt/power-thermal-hash sclr))))
+                  "clean valid sample clears sensor-fault-inhibit and updates canonical hash"))
+         ;; Under-range temp (-50 C) alone also sets sensor-fault-inhibit
+         (rtflt (pt/pt-update-telemetry sclr 5000 6000 4000 -50000 t))
+         (stflt (pt/ptresult-state rtflt))
+         (_ (need (and (= (pt/ptresult-code rtflt) (pt/PT-ERR-BAD-TEMP))
+                       (pt/powerthermalstate-sensor-fault-inhibit stflt)
+                       (pt/pt-charging-inhibited? stflt))
+                  "-50 C sensor fault sets sensor-fault-inhibit"))
+         ;; [GPT M1 + Opus L6] Monotonic wakelock-now-ms enforced on BOTH app & system acquire!
+         (wa1 (pt/pt-acquire-wakelock s0 "com.mono" "a" 10000 2000))
+         (swa1 (pt/ptresult-state wa1))
+         (wa-reg (pt/pt-acquire-wakelock swa1 "com.mono" "b" 10000 1000))
+         (ws-reg (pt/pt-acquire-system-wakelock swa1 b0 "sys.alarm" "s" 10000 1000))
+         (_ (need (and (= (pt/ptresult-code wa1) (pt/PT-OK))
+                       (= (pt/ptresult-code wa-reg) (pt/PT-ERR-REGRESSIVE-TS))
+                       (= (pt/ptresult-code ws-reg) (pt/PT-ERR-REGRESSIVE-TS)))
+                  "regressive timestamp 1000 after 2000 rejected on app & system acquire")))
+    8))
+
+;; Run all os.power_thermal tests and print canonical pass marker.
+(def main () -> i64 !io
+  (let* ((c1 (test-thermal-and-policy))
+         (c2 (test-channel-independent-safety))
+         (c3 (test-broker-wakelocks-and-idle))
+         (c4 (test-round1-regressions))
+         (c5 (test-budget-window-reclamation))
+         (tot (+ c1 (+ c2 (+ c3 (+ c4 c5))))))
+    (progn
+      (print (cat "OS_POWER_THERMAL_TESTS_PASSED checks=" (str tot)))
+      (print "ALL_TESTS_PASSED")
+      0)))

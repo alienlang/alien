@@ -1,0 +1,295 @@
+#!/usr/bin/env alien-run
+;;; tests/os/svc/run_os_svc_wasm_test.aln -- Zero-import Wasm32 (-O2) live execution, native-vs-Wasm32
+;;; hash parity, and --caps none verification for all 5 Wave U1 headless OS libraries in lib/os/svc_mods/:
+;;;   os.calendar, os.a11y, os.notifications, os.power_thermal, os.vt100.
+;;;
+;;; Verifies for every module:
+;;;   1. Native x86-64 `--caps none --check-only` succeeds.
+;;;   2. Wasm32 `--caps none --target wasm32-unknown-unknown --lib --check-only` succeeds.
+;;;   3. Live `-O2 --caps none --target wasm32-unknown-unknown --lib --out-obj` compiles both the
+;;;      standalone library and an `export-c` parity driver with valid Wasm 1.0 header & 0 imports.
+;;;   4. Executes the compiled driver natively (x86-64 -O2) AND instantiates + executes the zero-import
+;;;      Wasm32 -O2 binary live in Node.js, verifying exact runtime return values and native-vs-Wasm32
+;;;      state-hash / SHA-256 parity.
+
+(import sh :as sh)
+
+;; Abort test immediately with diagnostic when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "run_os_svc_wasm_test FAIL: " msg))))
+
+;; Locate a usable `node` executable on PATH, or return nil when absent.
+(def- find-node () -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v node 2>/dev/null || true") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
+      (let* ((s (at r 1))
+             (n (len s)))
+        (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s))
+      nil)))
+
+;; Trim trailing CR/LF whitespace from command stdout.
+(def- trim-line ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (trim-line (sub s 0 (fx- n 1)))
+      s)))
+
+;; Decode unsigned LEB128 u32 at byte i in b[0..end); returns (vec val next).
+(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
+  (if (or (fx>= i end) (fx> shift 28))
+    (vec -1 i)
+    (let* ((x (byte b i))
+           (v (fxor acc (fxshl (fxand x 127) shift))))
+      (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))
+
+;; Scan Wasm 1.0 sections starting at pos=8 and return the number of import sections (id=2).
+(def- count-import-secs ((b str) (pos i64) (imp-c i64)) -> i64
+  (if (fx>= pos (len b))
+    imp-c
+    (let* ((id (byte b pos))
+           (sz (leb-u32 b (fx+ pos 1) (len b) 0 0))
+           (n (at sz 0))
+           (body (at sz 1))
+           (_ (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated wasm section")))
+      (count-import-secs b (fx+ body n) (if (fx= id 2) (fx+ imp-c 1) imp-c)))))
+
+;; Verify Wasm 1.0 magic/version header and assert zero import sections (imports == 0).
+(def- verify-zero-import-wasm ((wasm-path str) (label str)) -> i64 (!fs-ro)
+  (let* ((b (read-file wasm-path))
+         (sz (len b))
+         (_ (need (and (fx>= sz 8)
+                       (fx= (byte b 0) 0) (fx= (byte b 1) 97)
+                       (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+                       (fx= (byte b 4) 1) (fx= (byte b 5) 0)
+                       (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+                  (cat label ": invalid wasm magic/version")))
+         (_ (need (fx= (count-import-secs b 8 0) 0)
+                  (cat label ": expected imports=0 (zero Wasm import section)"))))
+    sz))
+
+;; Run one command with ALIEN_POOL_MAX_WORKERS=1 ALIEN_PAR_WORKERS=1 and return stdout on exit 0.
+(def- exec-capture ((argv (list str)) (label str)) -> str (!io !exec)
+  (let* ((env (list (cons "ALIEN_POOL_MAX_WORKERS" "1") (cons "ALIEN_PAR_WORKERS" "1")))
+         (r (sh/exec-in-dir "." env argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "run_os_svc_wasm_test FAIL (" label "): rc=" (str (at r 0))
+                  " out=" (at r 1) " err=" (at r 2))))))
+
+;; Run one command with ALIEN_POOL_MAX_WORKERS=1 ALIEN_PAR_WORKERS=1 and assert exit 0.
+(def- exec-ok ((argv (list str)) (label str)) -> bool (!io !exec)
+  (progn (exec-capture argv label) t))
+
+;; Pure 56-bit FNV-1a helper snippet embedded into drivers to fold full 64-char SHA-256 digests into i64.
+(def- digest-mix-src () -> str
+  (cat "(def- mix56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))\n"
+       "    (let* ((b (byte s i))\n"
+       "           (x1 (fxand (fx* (fxxor h1 b) 16777619) 4294967295))\n"
+       "           (x2 (fxand (fx* (fxxor h2 (fx+ b 17)) 16777619) 4294967295)))\n"
+       "      (mix56-loop s (fx+ i 1) n x1 x2))))\n"
+       "(def- mix56 ((s str)) -> i64 (mix56-loop s 0 (len s) 2166136261 2463534242))\n"))
+
+;; Shared pure driver core source for each module (exposes smoke-val, hash-val, sha56-val).
+(def- driver-core-src ((name str)) -> str
+  (cond
+    ((equal name "calendar")
+     (cat "(import os.calendar :as cal)\n"
+          (digest-mix-src)
+          "(def- run-state () -> cal/ClockCalEngine\n"
+          "  (let* ((e0 (cal/engine-init (cal/datetime-to-epoch-ms 2026 3 8 6 55 0 0) 1000))\n"
+          "         (e1 (cal/alarm-add e0 7 0 (cal/MASK-EVERYDAY) \"A\"))\n"
+          "         (e2 (cal/event-add e1 \"M\" 2026 3 8 540 600 (cal/RECUR-DAILY) 0 nil 0 0 0 1)))\n"
+          "    (cal/engine-tick e2 (cal/datetime-to-epoch-ms 2026 3 8 7 0 0 0) 301000)))\n"
+          "(def u1-smoke () -> i64\n"
+          "  (let ((st (run-state)))\n"
+          "    (fx+ (cal/alarm-ringing-count st) (len (cal/clock-cal-state-sha256 st)))))\n"
+          "(def u1-hash () -> i64 (cal/clock-cal-state-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (cal/clock-cal-state-sha256 (run-state))))\n"))
+    ((equal name "a11y")
+     (cat "(import os.a11y :as a11y)\n"
+          (digest-mix-src)
+          "(def- run-digest () -> str\n"
+          "  (let* ((fe (fxor (a11y/FLAG-FOCUSABLE) (a11y/FLAG-ENABLED)))\n"
+          "         (ns (vec (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) \"R\" \"\" 0 0 800 600 0 0)\n"
+          "                  (a11y/make-A11yNode 2 1 (a11y/ROLE-BUTTON) \"OK\" \"\" 10 10 80 30 fe 1)))\n"
+          "         (t0 (a11y/a11y-build-tree ns 800 600 nil)))\n"
+          "    (if (null t0) \"\" (a11y/a11y-state-digest (a11y/a11y-focus-next t0)))))\n"
+          "(def u1-smoke () -> i64 (len (run-digest)))\n"
+          "(def u1-hash () -> i64 (mix56 (run-digest)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (cat \"SHA|\" (run-digest))))\n"))
+    ((equal name "notifications")
+     (cat "(import os.notifications :as n)\n"
+          (digest-mix-src)
+          "(def- run-state () -> n/NotifCenterState\n"
+          "  (let* ((s0 (n/notif-sync-policy (n/notif-init) nil nil nil))\n"
+          "         (s1 (n/notif-enqueue-on-channel s0 1 \"app\" \"msg\" \"Hi\" \"Body\" (n/PRIO-HIGH) 1000 t)))\n"
+          "    (n/notif-set-locked (n/notif-toggle-airplane s1) t)))\n"
+          "(def u1-smoke () -> i64\n"
+          "  (let ((st (run-state)))\n"
+          "    (fx+ (n/notif-active-count st) (len (n/notif-visible-sha256 st)))))\n"
+          "(def u1-hash () -> i64 (n/notif-visible-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (n/notif-visible-sha256 (run-state))))\n"))
+    ((equal name "power_thermal")
+     (cat "(import os.power_thermal :as pt)\n"
+          (digest-mix-src)
+          "(def- run-state () -> pt/PowerThermalState\n"
+          "  (let* ((bi (pt/pt-init-with-broker \"0123456789abcdef-wasm-entropy\" 1))\n"
+          "         (s0 (pt/pt-sync-policy (pt/ptbrokerinit-state bi) nil nil))\n"
+          "         (r1 (pt/pt-update-telemetry s0 1000 8000 4000 45000 nil))\n"
+          "         (r2 (pt/pt-acquire-wakelock (pt/ptresult-state r1) \"com.a\" \"t\" 5000 1000)))\n"
+          "    (pt/ptresult-state r2)))\n"
+          "(def u1-smoke () -> i64\n"
+          "  (let ((st (run-state)))\n"
+          "    (fx+ (pt/pt-fps-cap st) (len (pt/power-thermal-sha256 st)))))\n"
+          "(def u1-hash () -> i64 (pt/power-thermal-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (pt/power-thermal-sha256 (run-state))))\n"))
+    (t
+     (cat "(import os.vt100 :as vt)\n"
+          (digest-mix-src)
+          "(def- run-state () -> vt/Vt100State\n"
+          "  (let* ((s0 (vt/vt100-write-line (vt/vt100-init) \"Hello VT100\"))\n"
+          "         (s1 (vt/vt100-input-set s0 \"ls -la\"))\n"
+          "         (sub (vt/vt100-input-submit s1)))\n"
+          "    (vt/vtsubmitresult-state sub)))\n"
+          "(def u1-smoke () -> i64\n"
+          "  (let ((st (run-state)))\n"
+          "    (fx+ (vt/vt100-line-count st) (len (vt/vt100-state-digest st)))))\n"
+          "(def u1-hash () -> i64 (vt/vt100-state-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (vt/vt100-state-digest (run-state))))\n"))))
+
+;; Expected deterministic smoke value for each module's live Wasm32 + native driver.
+(def- expected-smoke ((name str)) -> i64
+  (cond
+    ((equal name "calendar") 65)
+    ((equal name "a11y") 64)
+    ((equal name "notifications") 65)
+    ((equal name "power_thermal") 109)
+    (t 66)))
+
+;; Pure --caps none Wasm32 export-c driver source for module name.
+(def- wasm-driver-src ((name str)) -> str
+  (cat (driver-core-src name)
+       "(export-c \"u1_smoke\" u1-smoke () -> i64)\n"
+       "(export-c \"u1_hash\" u1-hash () -> i64)\n"
+       "(export-c \"u1_sha56\" u1-sha56 () -> i64)\n"))
+
+;; Native x86-64 parity driver printing "PARITY:<smoke>:<hash>:<sha56>" for bit-exact comparison.
+(def- native-driver-src ((name str)) -> str
+  (cat (driver-core-src name)
+       "(def main () -> i64 !io\n"
+       "  (progn\n"
+       "    (print (cat \"PARITY:\" (str (u1-smoke)) \":\" (str (u1-hash)) \":\" (str (u1-sha56))))\n"
+       "    0))\n"))
+
+;; Node.js script instantiating a zero-import Wasm32 binary, asserting 0 imports, calling alien_lib_init
+;; if present, and printing "PARITY:<smoke>:<hash>:<sha56>".
+(def- node-runner-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "if (!WebAssembly.validate(bytes)) { console.error('invalid wasm'); process.exit(2); }\n"
+       "(async () => {\n"
+       "  const mod = await WebAssembly.compile(bytes);\n"
+       "  const imps = WebAssembly.Module.imports(mod);\n"
+       "  if (imps.length !== 0) { console.error('imports=' + imps.length); process.exit(3); }\n"
+       "  const inst = await WebAssembly.instantiate(mod, {});\n"
+       "  const e = inst.exports;\n"
+       "  if (typeof e.alien_lib_init === 'function') {\n"
+       "    const rc = Number(e.alien_lib_init());\n"
+       "    if (rc !== 0) { console.error('alien_lib_init rc=' + rc); process.exit(4); }\n"
+       "  }\n"
+       "  const sm = e.u1_smoke();\n"
+       "  const hs = e.u1_hash();\n"
+       "  const sh = e.u1_sha56();\n"
+       "  console.log('PARITY:' + sm.toString() + ':' + hs.toString() + ':' + sh.toString());\n"
+       "})().catch((err) => { console.error(err); process.exit(1); });\n"))
+
+;; Extract the PARITY:... line from stdout output.
+(def- find-parity-line-loop ((s str) (i i64) (n i64)) -> str
+  (cond
+    ((fx>= i n) "")
+    ((and (fx<= (fx+ i 7) n) (equal (sub s i (fx+ i 7)) "PARITY:"))
+     (let ((eol (find-eol s i n)))
+       (trim-line (sub s i eol))))
+    (t (find-parity-line-loop s (fx+ i 1) n))))
+
+;; Find next LF byte index at or after i in s[0..n).
+(def- find-eol ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 10) i)
+    (t (find-eol s (fx+ i 1) n))))
+
+;; Verify native check-only, wasm32 check-only, standalone lib wasm, live export-c wasm,
+;; and native-vs-Wasm32 Node.js execution + bit-exact hash/SHA-256 parity for one module.
+(def- check-one-module ((alien str) (node-bin (? str)) (runner-js str)
+                        (td str) (name str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat "lib/os/svc_mods/" name ".aln"))
+         (lib-wasm (cat td "/" name "_lib.wasm"))
+         (drv-src (cat td "/" name "_drv.aln"))
+         (nat-src (cat td "/" name "_nat.aln"))
+         (nat-bin (cat td "/" name "_nat_bin"))
+         (drv-wasm (cat td "/" name "_drv.wasm"))
+         (_1 (exec-ok (list alien "--lib-dir" "lib" "--caps" "none" "--check-only" "--file" src)
+                      (cat name " native --caps none")))
+         (_2 (exec-ok (list alien "--lib-dir" "lib" "--caps" "none" "--target" "wasm32-unknown-unknown"
+                            "--lib" "--check-only" "--file" src)
+                      (cat name " wasm32 --caps none")))
+         (_3 (exec-ok (list alien "-O2" "--lib-dir" "lib" "--caps" "none" "--target" "wasm32-unknown-unknown"
+                            "--lib" "--file" src "--out-obj" lib-wasm)
+                      (cat name " wasm32 --lib -O2")))
+         (lib-sz (verify-zero-import-wasm lib-wasm (cat name " lib")))
+         (_4 (need (sh/write-atomic drv-src (wasm-driver-src name) nil) (cat name ": write wasm driver")))
+         (_5 (exec-ok (list alien "-O2" "--lib-dir" "lib" "--caps" "none" "--target" "wasm32-unknown-unknown"
+                            "--lib" "--file" drv-src "--out-obj" drv-wasm)
+                      (cat name " wasm32 driver -O2")))
+         (drv-sz (verify-zero-import-wasm drv-wasm (cat name " driver")))
+         (_6 (need (sh/write-atomic nat-src (native-driver-src name) nil) (cat name ": write native driver")))
+         (_7 (exec-ok (list alien "-O2" "--lib-dir" "lib" "--file" nat-src "--bin" nat-bin)
+                      (cat name " native driver -O2")))
+         (nat-out (exec-capture (list nat-bin "--call" "main") (cat name " native run")))
+         (nat-par (find-parity-line-loop nat-out 0 (len nat-out)))
+         (exp-pfx (cat "PARITY:" (str (expected-smoke name)) ":"))
+         (_8 (need (and (fx>= (len nat-par) (len exp-pfx))
+                        (equal (sub nat-par 0 (len exp-pfx)) exp-pfx))
+                   (cat name ": unexpected native parity line: " nat-par))))
+    (if (null node-bin)
+      (progn
+        (print (cat "[SKIP] os." name " live wasm32 execution: node not found"))
+        t)
+      (let* ((wasm-out (exec-capture (list node-bin runner-js drv-wasm) (cat name " node wasm32 run")))
+             (wasm-par (find-parity-line-loop wasm-out 0 (len wasm-out)))
+             (_9 (need (equal nat-par wasm-par)
+                       (cat name ": native-vs-wasm32 parity mismatch: native=" nat-par
+                            " wasm32=" wasm-par))))
+        (progn
+          (print (cat "[PASS] os." name ": native+wasm32 --caps none ok; lib="
+                      (str lib-sz) " B, live=" (str drv-sz) " B (imports=0); Node.js " wasm-par))
+          t)))))
+
+;; Run all 5 module checks inside an isolated temporary directory and clean up.
+(def- run-all ((alien str) (node-bin (? str)) (runner-js str) (td str)
+               (mods (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null mods)
+    0
+    (progn
+      (check-one-module alien node-bin runner-js td (car mods))
+      (run-all alien node-bin runner-js td (cdr mods)))))
+
+;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all 5 modules.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (node-bin (find-node))
+         (td (sh/mktemp-dir "os-svc-wasm-"))
+         (_ (need (stringp td) "mktemp-dir failed"))
+         (runner-js (cat td "/run_wasm.js"))
+         (_js (need (sh/write-atomic runner-js (node-runner-js) nil) "write runner js failed"))
+         (mods (list "calendar" "a11y" "notifications" "power_thermal" "vt100"))
+         (r (xa-try (lambda () (run-all alien node-bin runner-js td mods))))
+         (_rm (sh/rm-rf td)))
+    (if (eq (at r 0) 'ok)
+      (if (null node-bin)
+        (progn (print "[SKIP] run_os_svc_wasm_test: node not found") 0)
+        (progn (print "OS_SVC_WASM_TESTS_PASSED") (print "ALL_TESTS_PASSED") 0))
+      (error (cat "run_os_svc_wasm_test: " (str (at r 1)))))))

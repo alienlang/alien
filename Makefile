@@ -4797,6 +4797,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	NODE_BIN=$$(command -v node 2>/dev/null || true); if [ -n "$$NODE_BIN" ]; then NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln && NODE_BIN="$$NODE_BIN" ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln && NODE_BIN="$$NODE_BIN" build/alien-run --lib-dir lib tests/web/desktop_media_v2_e2e.aln; else echo "[SKIP] tests/web/desktop_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_vault_e2e_test.aln: node not found"; echo "[SKIP] tests/web/desktop_media_v2_e2e.aln: node not found"; fi
 	build/alien-run --lib-dir lib --lib-dir examples/alien_os/desktop tests/os/desktop/run_os_desktop_ui_model_test.aln
 	build/alien-run --lib-dir lib tests/os/desktop/run_os_pkg_verify_wasm_test.aln
+	build/alien-run --lib-dir lib tests/os/svc/run_os_svc_wasm_test.aln
 	build/alien-run --lib-dir lib tests/os/fs/run_alienfs_desktop_sync_test.aln
 
 # Run the AlienOS /os/ Wasm32 interactive demo suite (pure properties, compiled wasm32-web E2E, Capstone V2/V2.1

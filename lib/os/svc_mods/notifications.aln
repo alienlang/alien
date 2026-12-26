@@ -1,0 +1,990 @@
+;;; lib/os/svc_mods/notifications.aln -- Pure-Alien headless OS notification queue,
+;;; priority/channel/DND/quiet-hours filtering, lock-screen redaction, and quick-settings
+;;; radio/airplane state machine.
+;;;
+;;; Manages up to 32 bounded active notifications with strictly increasing IDs, monotonic
+;;; non-negative timestamps, tombstone-free dismissal, sanitize-before-truncate ASCII and
+;;; UTF-8 bidi stripping, channel muting, overnight-safe quiet-hours filtering, fail-closed
+;;; lock/consent-modal interaction fencing via explicit booleans, lock-screen redaction
+;;; across all exported APIs, and quick-settings radio/airplane/brightness state transitions.
+;;;
+;;; 100% pure (--caps none): zero UI/raster rendering, zero I/O, filesystem, network, or FFI.
+
+(module os.notifications
+  (export
+    PRIO-LOW PRIO-NORMAL PRIO-HIGH PRIO-CRITICAL
+    NOTIF-MAX-ENTRIES NOTIF-MAX-MUTED-CHANNELS NOTIF-MAX-ID NOTIF-MAX-TS-MS
+    DEFAULT-CHANNEL REDACTED-APP-ID REDACTED-CHANNEL REDACTED-TITLE REDACTED-BODY
+    QS-WIFI QS-BLUETOOTH QS-AIRPLANE QS-DND QS-FLASHLIGHT QS-MUTE
+    Notification make-notification notification-p
+    notification-id notification-app-id notification-channel
+    notification-title notification-body notification-priority
+    notification-timestamp-ms notification-sensitive notification-dismissed
+    QuietHours make-quiethours quiethours-p
+    quiethours-enabled quiethours-start-min quiethours-end-min
+    QuickSettings make-quicksettings quicksettings-p
+    quicksettings-wifi quicksettings-bluetooth quicksettings-airplane
+    quicksettings-dnd quicksettings-flashlight quicksettings-mute quicksettings-brightness
+    NotifCenterState make-notifcenterstate notifcenterstate-p
+    notifcenterstate-notifications notifcenterstate-quick-settings
+    notifcenterstate-quiet-hours notifcenterstate-muted-channels
+    notifcenterstate-lock-screen-redact-sensitive notifcenterstate-locked
+    notifcenterstate-modal-open notifcenterstate-max-seen-id notifcenterstate-max-seen-ts
+    notif-sanitize-text step-pct-safe
+    qs-init qs-normalize qs-set-wifi qs-toggle-wifi qs-set-bluetooth qs-toggle-bluetooth
+    qs-set-airplane qs-toggle-airplane qs-set-dnd qs-toggle-dnd
+    qs-set-flashlight qs-toggle-flashlight qs-set-mute qs-toggle-mute
+    qs-set-brightness qs-step-brightness qs-toggle-tile
+    quiet-hours-init quiet-hours-make quiet-hours-active-at?
+    notif-init notif-interaction-allowed? notif-sync-policy
+    notif-set-locked notif-set-modal-open
+    notif-set-redact-sensitive notif-toggle-redact-sensitive
+    notif-set-quiet-hours notif-in-quiet-hours?
+    notif-mute-channel notif-unmute-channel notif-channel-muted?
+    notif-set-quick-settings notif-toggle-wifi notif-toggle-bluetooth notif-toggle-airplane
+    notif-toggle-dnd notif-toggle-flashlight notif-toggle-mute
+    notif-set-brightness notif-step-brightness
+    notif-enqueue-item notif-enqueue notif-enqueue-on-channel
+    notif-dismiss notif-clear-all
+    notif-active-list notif-list-by-channel notif-list-min-priority
+    notif-active-count notif-total-count
+    notif-should-banner? notif-should-banner-at?
+    notif-banner-candidate notif-banner-candidate-at
+    notif-redact-active? notif-display-app-id notif-display-channel
+    notif-display-title notif-display-body
+    notif-export-summary notif-visible-hash notif-visible-sha256
+    notif-state-summary notif-state-hash notif-state-sha256)
+
+  ;; Notification priority: low (silent, no banner popup).
+  (def PRIO-LOW () -> i64 0)
+
+  ;; Notification priority: normal (shows banner unless DND, quiet hours, or channel mute applies).
+  (def PRIO-NORMAL () -> i64 1)
+
+  ;; Notification priority: high (shows banner unless DND, quiet hours, or channel mute applies).
+  (def PRIO-HIGH () -> i64 2)
+
+  ;; Notification priority: critical (breaks through DND, quiet hours, and channel mute).
+  (def PRIO-CRITICAL () -> i64 3)
+
+  ;; Hard cap on retained active notifications to keep memory strictly bounded.
+  (def NOTIF-MAX-ENTRIES () -> i64 32)
+
+  ;; Hard cap on distinct muted channel identifiers tracked per state.
+  (def NOTIF-MAX-MUTED-CHANNELS () -> i64 32)
+
+  ;; Upper bound on accepted notification IDs (2^56 - 1) so extreme IDs cannot wedge future enqueues.
+  (def NOTIF-MAX-ID () -> i64 72057594037927935)
+
+  ;; Upper bound on accepted notification timestamps in ms (2^56 - 1) to prevent watermark wedging.
+  (def NOTIF-MAX-TS-MS () -> i64 72057594037927935)
+
+  ;; Canonical fallback channel name when a caller supplies an empty or unprintable channel.
+  (def DEFAULT-CHANNEL () -> str "default")
+
+  ;; Redacted app identifier shown while locked with redaction enabled for sensitive notifications.
+  (def REDACTED-APP-ID () -> str "protected")
+
+  ;; Redacted channel identifier shown while locked with redaction enabled for sensitive notifications.
+  (def REDACTED-CHANNEL () -> str "protected")
+
+  ;; Redacted title shown on lock screen for sensitive notifications when redaction is active.
+  (def REDACTED-TITLE () -> str "Protected notification")
+
+  ;; Redacted body placeholder required by the lock-screen security contract.
+  (def REDACTED-BODY () -> str "Sensitive notification hidden")
+
+  ;; Quick-Settings tile id: Wi-Fi radio toggle.
+  (def QS-WIFI () -> i64 1)
+
+  ;; Quick-Settings tile id: Bluetooth radio toggle.
+  (def QS-BLUETOOTH () -> i64 2)
+
+  ;; Quick-Settings tile id: Airplane mode toggle (cuts off Wi-Fi and Bluetooth).
+  (def QS-AIRPLANE () -> i64 3)
+
+  ;; Quick-Settings tile id: Do Not Disturb banner suppression toggle.
+  (def QS-DND () -> i64 4)
+
+  ;; Quick-Settings tile id: Flashlight toggle.
+  (def QS-FLASHLIGHT () -> i64 5)
+
+  ;; Quick-Settings tile id: Audio mute toggle.
+  (def QS-MUTE () -> i64 6)
+
+  ;; Single notification entry with channel tag, sensitivity flag, and dismissed status.
+  (struct Notification
+    (id i64)
+    (app-id str)
+    (channel str)
+    (title str)
+    (body str)
+    (priority i64)
+    (timestamp-ms i64)
+    (sensitive bool)
+    (dismissed bool))
+
+  ;; Daily quiet-hours window in local minutes-of-day (0..1439); supports overnight wrap-around.
+  (struct QuietHours
+    (enabled bool)
+    (start-min i64)
+    (end-min i64))
+
+  ;; Quick-Settings state for radios, DND, flashlight, audio mute, and brightness (0..100).
+  (struct QuickSettings
+    (wifi bool)
+    (bluetooth bool)
+    (airplane bool)
+    (dnd bool)
+    (flashlight bool)
+    (mute bool)
+    (brightness i64))
+
+  ;; Headless Notification Center & Quick-Settings state with fail-closed lock/modal fence,
+  ;; quiet-hours/channel filtering, and persistent monotonic ID/timestamp watermarks.
+  (struct NotifCenterState
+    (notifications (list Notification))
+    (quick-settings QuickSettings)
+    (quiet-hours QuietHours)
+    (muted-channels (list str))
+    (lock-screen-redact-sensitive bool)
+    (locked bool)
+    (modal-open bool)
+    (max-seen-id i64)
+    (max-seen-ts i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure hashing, clamping, sanitization, and list helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert nibble n (0..15) to lowercase ASCII hex byte.
+  (def- hex-nibble ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Tail-recursive encoder converting raw digest bytes s[i..n) into lowercase hex in sb.
+  (def- bytes-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nibble (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxand b 15)))))
+        (bytes-hex-loop s (fx+ i 1) n s2))))
+
+  ;; Compute 64-character lowercase SHA-256 hex digest of byte string s.
+  (def- sha256-hex ((s str)) -> str
+    (let ((d (sha256 s)))
+      (bytes-hex-loop d 0 (len d) (strbuf-new 64))))
+
+  ;; Tail-recursive dual-lane 56-bit FNV-1a mixer over string bytes s[i..n).
+  (def- str-fnv56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
+    (if (fx>= i n)
+      (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))
+      (let* ((b (byte s i))
+             (x1 (fxand (fx* (fxxor h1 b) 16777619) 4294967295))
+             (x2 (fxand (fx* (fxxor h2 (fx+ b 17)) 16777619) 4294967295)))
+        (str-fnv56-loop s (fx+ i 1) n x1 x2))))
+
+  ;; Compute a deterministic non-negative 56-bit dual-lane FNV-1a digest of byte string s.
+  (def- str-fnv1a-56 ((s str)) -> i64
+    (str-fnv56-loop s 0 (len s) 2166136261 2463534242))
+
+  ;; Clamp integer x to inclusive bounds [lo, hi].
+  (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
+
+  ;; Overflow-safe saturating step of a 0..100 percentage by signed delta (prevents 61-bit wrap).
+  (def step-pct-safe ((cur i64) (delta i64)) -> i64
+    (let ((c (clamp-i64 cur 0 100)))
+      (cond
+        ((fx>= delta 100) 100)
+        ((fx<= delta -100) 0)
+        (t (clamp-i64 (fx+ c delta) 0 100)))))
+
+  ;; True when a 3-byte UTF-8 sequence at i in s is a Unicode bidi override, isolate, or mark.
+  (def- bidi-seq-at? ((s str) (i i64) (n i64)) -> bool
+    (if (fx> (fx+ i 3) n)
+      nil
+      (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+        (and (fx= b0 226)
+             (or (and (fx= b1 128) (or (and (fx>= b2 170) (fx<= b2 174))
+                                       (fx= b2 142) (fx= b2 143)))
+                 (and (fx= b1 129) (fx>= b2 166) (fx<= b2 169)))))))
+
+  ;; Strip ASCII controls, DEL, UTF-8 bidi overrides, and non-ASCII bytes before bounding to max-len.
+  (def- sanitize-strip-loop ((s str) (i i64) (n i64) (kept i64) (max-len i64) (sb !strbuf)) -> str
+    (cond
+      ((or (fx>= i n) (fx>= kept max-len)) (strbuf-to-str sb))
+      ((bidi-seq-at? s i n) (sanitize-strip-loop s (fx+ i 3) n kept max-len sb))
+      (t
+       (let ((c (byte s i)))
+         (if (and (fx>= c 32) (fx<= c 126))
+           (sanitize-strip-loop s (fx+ i 1) n (fx+ kept 1) max-len (strbuf-push-byte! sb c))
+           (sanitize-strip-loop s (fx+ i 1) n kept max-len sb))))))
+
+  ;; Sanitize printable ASCII text by stripping controls/bidi/non-ASCII before truncating to max-len.
+  (def notif-sanitize-text ((s str) (max-len i64)) -> str
+    (if (fx<= max-len 0)
+      ""
+      (sanitize-strip-loop s 0 (len s) 0 max-len (strbuf-new max-len))))
+
+  ;; Sanitize a notification channel tag, defaulting to DEFAULT-CHANNEL when cleaned result is empty.
+  (def- clean-channel ((ch str)) -> str
+    (let ((c (notif-sanitize-text ch 24)))
+      (if (fx= (len c) 0) (DEFAULT-CHANNEL) c)))
+
+  ;; Length-prefix variable-length string s as "<len>:<s>" to prevent delimiter collisions.
+  (def- lp-str ((s str)) -> str
+    (cat (str (len s)) ":" s))
+
+  ;; Lexicographic ASCII byte comparison returning true iff a < b.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil)
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; True when string a precedes string b in canonical ASCII byte order.
+  (def- str-lt? ((a str) (b str)) -> bool
+    (str-lt-loop a b 0 (len a) (len b)))
+
+  ;; True when string x is present in string list xs.
+  (def- str-member? ((xs (list str)) (x str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (str-member? (cdr xs) x))))
+
+  ;; Insert string x into sorted deduplicated string list xs.
+  (def- str-insert-sorted ((xs (list str)) (x str)) -> (list str)
+    (cond
+      ((null xs) (list x))
+      ((equal (car xs) x) xs)
+      ((str-lt? x (car xs)) (cons x xs))
+      (t (cons (car xs) (str-insert-sorted (cdr xs) x)))))
+
+  ;; Remove string x from sorted string list xs.
+  (def- str-remove-sorted ((xs (list str)) (x str)) -> (list str)
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) (cdr xs))
+      (t (cons (car xs) (str-remove-sorted (cdr xs) x)))))
+
+  ;; Reverse a list of notifications using an accumulator.
+  (def- rev-notifs ((xs (list Notification)) (acc (list Notification))) -> (list Notification)
+    (if (null xs)
+      acc
+      (rev-notifs (cdr xs) (cons (car xs) acc))))
+
+  ;; Take at most n notifications from xs in original order (used for cap-32 FIFO eviction).
+  (def- take-notifs-loop ((xs (list Notification)) (n i64) (acc (list Notification))) -> (list Notification)
+    (if (or (null xs) (fx<= n 0))
+      (rev-notifs acc nil)
+      (take-notifs-loop (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Remove notifications matching id (or already marked dismissed) so dismissed entries never occupy slots.
+  (def- remove-notif-loop ((xs (list Notification)) (id i64) (acc (list Notification))) -> (list Notification)
+    (cond
+      ((null xs) (rev-notifs acc nil))
+      ((or (fx= (notification-id (car xs)) id) (notification-dismissed (car xs)))
+       (remove-notif-loop (cdr xs) id acc))
+      (t (remove-notif-loop (cdr xs) id (cons (car xs) acc)))))
+
+  ;; Filter non-dismissed notifications in original order (internal unredacted list).
+  (def- active-raw-loop ((xs (list Notification)) (acc (list Notification))) -> (list Notification)
+    (cond
+      ((null xs) (rev-notifs acc nil))
+      ((notification-dismissed (car xs)) (active-raw-loop (cdr xs) acc))
+      (t (active-raw-loop (cdr xs) (cons (car xs) acc)))))
+
+  ;; Return the priority badge string for a priority level.
+  (def- prio-label ((p i64)) -> str
+    (cond
+      ((fx>= p (PRIO-CRITICAL)) "CRIT")
+      ((fx= p (PRIO-HIGH)) "HIGH")
+      ((fx= p (PRIO-NORMAL)) "NORM")
+      (t "LOW")))
+
+  ;; Rebuild NotifCenterState preserving watermarks and unrelated fields cleanly.
+  (def- mk-st ((ns (list Notification)) (qs QuickSettings) (qh QuietHours) (muted (list str))
+               (redact bool) (locked bool) (modal bool) (mid i64) (mts i64)) -> NotifCenterState
+    (make-NotifCenterState ns qs qh muted redact locked modal mid mts))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Quick-Settings radio / airplane / brightness reducers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize QuickSettings with Wi-Fi enabled, Airplane/DND/Flashlight/Mute off, brightness 75.
+  (def qs-init () -> QuickSettings
+    (make-QuickSettings t nil nil nil nil nil 75))
+
+  ;; Normalize QuickSettings enforcing Airplane radio cutoff and strict 0..100 brightness clamping.
+  (def qs-normalize ((qs QuickSettings)) -> QuickSettings
+    (let ((air (quicksettings-airplane qs))
+          (br (clamp-i64 (quicksettings-brightness qs) 0 100)))
+      (make-QuickSettings (if air nil (quicksettings-wifi qs))
+                          (if air nil (quicksettings-bluetooth qs))
+                          air
+                          (quicksettings-dnd qs)
+                          (quicksettings-flashlight qs)
+                          (quicksettings-mute qs)
+                          br)))
+
+  ;; Set Wi-Fi radio state; stays off while Airplane mode is active to enforce radio cutoff.
+  (def qs-set-wifi ((qs QuickSettings) (on bool)) -> QuickSettings
+    (let ((w (if (quicksettings-airplane qs) nil on)))
+      (make-QuickSettings w (quicksettings-bluetooth qs) (quicksettings-airplane qs)
+                          (quicksettings-dnd qs) (quicksettings-flashlight qs)
+                          (quicksettings-mute qs) (quicksettings-brightness qs))))
+
+  ;; Toggle Wi-Fi radio state (suppressed while Airplane mode is active).
+  (def qs-toggle-wifi ((qs QuickSettings)) -> QuickSettings
+    (qs-set-wifi qs (not (quicksettings-wifi qs))))
+
+  ;; Set Bluetooth radio state; stays off while Airplane mode is active to enforce radio cutoff.
+  (def qs-set-bluetooth ((qs QuickSettings) (on bool)) -> QuickSettings
+    (let ((bt (if (quicksettings-airplane qs) nil on)))
+      (make-QuickSettings (quicksettings-wifi qs) bt (quicksettings-airplane qs)
+                          (quicksettings-dnd qs) (quicksettings-flashlight qs)
+                          (quicksettings-mute qs) (quicksettings-brightness qs))))
+
+  ;; Toggle Bluetooth radio state (suppressed while Airplane mode is active).
+  (def qs-toggle-bluetooth ((qs QuickSettings)) -> QuickSettings
+    (qs-set-bluetooth qs (not (quicksettings-bluetooth qs))))
+
+  ;; Set Airplane mode; enabling Airplane mode cleanly disables both Wi-Fi and Bluetooth radios.
+  (def qs-set-airplane ((qs QuickSettings) (on bool)) -> QuickSettings
+    (if on
+      (make-QuickSettings nil nil t (quicksettings-dnd qs) (quicksettings-flashlight qs)
+                          (quicksettings-mute qs) (quicksettings-brightness qs))
+      (make-QuickSettings (quicksettings-wifi qs) (quicksettings-bluetooth qs) nil
+                          (quicksettings-dnd qs) (quicksettings-flashlight qs)
+                          (quicksettings-mute qs) (quicksettings-brightness qs))))
+
+  ;; Toggle Airplane mode cleanly.
+  (def qs-toggle-airplane ((qs QuickSettings)) -> QuickSettings
+    (qs-set-airplane qs (not (quicksettings-airplane qs))))
+
+  ;; Set Do Not Disturb mode controlling non-critical banner suppression.
+  (def qs-set-dnd ((qs QuickSettings) (on bool)) -> QuickSettings
+    (make-QuickSettings (quicksettings-wifi qs) (quicksettings-bluetooth qs)
+                        (quicksettings-airplane qs) on (quicksettings-flashlight qs)
+                        (quicksettings-mute qs) (quicksettings-brightness qs)))
+
+  ;; Toggle Do Not Disturb mode.
+  (def qs-toggle-dnd ((qs QuickSettings)) -> QuickSettings
+    (qs-set-dnd qs (not (quicksettings-dnd qs))))
+
+  ;; Set flashlight state.
+  (def qs-set-flashlight ((qs QuickSettings) (on bool)) -> QuickSettings
+    (make-QuickSettings (quicksettings-wifi qs) (quicksettings-bluetooth qs)
+                        (quicksettings-airplane qs) (quicksettings-dnd qs) on
+                        (quicksettings-mute qs) (quicksettings-brightness qs)))
+
+  ;; Toggle flashlight state.
+  (def qs-toggle-flashlight ((qs QuickSettings)) -> QuickSettings
+    (qs-set-flashlight qs (not (quicksettings-flashlight qs))))
+
+  ;; Set audio mute state.
+  (def qs-set-mute ((qs QuickSettings) (on bool)) -> QuickSettings
+    (make-QuickSettings (quicksettings-wifi qs) (quicksettings-bluetooth qs)
+                        (quicksettings-airplane qs) (quicksettings-dnd qs)
+                        (quicksettings-flashlight qs) on (quicksettings-brightness qs)))
+
+  ;; Toggle audio mute state.
+  (def qs-toggle-mute ((qs QuickSettings)) -> QuickSettings
+    (qs-set-mute qs (not (quicksettings-mute qs))))
+
+  ;; Set display brightness clamped strictly to 0..100.
+  (def qs-set-brightness ((qs QuickSettings) (val i64)) -> QuickSettings
+    (make-QuickSettings (quicksettings-wifi qs) (quicksettings-bluetooth qs)
+                        (quicksettings-airplane qs) (quicksettings-dnd qs)
+                        (quicksettings-flashlight qs) (quicksettings-mute qs)
+                        (clamp-i64 val 0 100)))
+
+  ;; Adjust display brightness by signed delta using overflow-safe saturation into 0..100.
+  (def qs-step-brightness ((qs QuickSettings) (delta i64)) -> QuickSettings
+    (qs-set-brightness qs (step-pct-safe (quicksettings-brightness qs) delta)))
+
+  ;; Toggle one Quick-Settings tile by id (QS-WIFI..QS-MUTE).
+  (def qs-toggle-tile ((qs QuickSettings) (tile-id i64)) -> QuickSettings
+    (cond
+      ((fx= tile-id (QS-WIFI)) (qs-toggle-wifi qs))
+      ((fx= tile-id (QS-BLUETOOTH)) (qs-toggle-bluetooth qs))
+      ((fx= tile-id (QS-AIRPLANE)) (qs-toggle-airplane qs))
+      ((fx= tile-id (QS-DND)) (qs-toggle-dnd qs))
+      ((fx= tile-id (QS-FLASHLIGHT)) (qs-toggle-flashlight qs))
+      ((fx= tile-id (QS-MUTE)) (qs-toggle-mute qs))
+      (t qs)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Quiet hours schedule (supports daytime and overnight wrap-around windows)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize QuietHours disabled with default overnight window 22:00..07:00 (1320..420).
+  (def quiet-hours-init () -> QuietHours
+    (make-QuietHours nil 1320 420))
+
+  ;; Construct QuietHours clamping start-min and end-min to [0, 1439].
+  (def quiet-hours-make ((enabled bool) (start-min i64) (end-min i64)) -> QuietHours
+    (make-QuietHours enabled (clamp-i64 start-min 0 1439) (clamp-i64 end-min 0 1439)))
+
+  ;; True when local minute-of-day (0..1439) falls within enabled QuietHours window.
+  ;; Equal start-min and end-min covers the full 24-hour day when enabled.
+  (def quiet-hours-active-at? ((qh QuietHours) (minute-of-day i64)) -> bool
+    (if (or (not (quiethours-enabled qh)) (fx< minute-of-day 0) (fx>= minute-of-day 1440))
+      nil
+      (let ((s (quiethours-start-min qh))
+            (e (quiethours-end-min qh)))
+        (cond
+          ((fx= s e) t)
+          ((fx< s e) (and (fx>= minute-of-day s) (fx< minute-of-day e)))
+          (t (or (fx>= minute-of-day s) (fx< minute-of-day e)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Policy fence, Notification Center reducers, and lock-screen redaction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize Notification Center fail-closed: locked, redaction enabled, empty queue.
+  (def notif-init () -> NotifCenterState
+    (mk-st nil (qs-init) (quiet-hours-init) nil t t nil 0 -1))
+
+  ;; True when NotifCenterState permits mutating user interaction (unlocked and no consent modal open).
+  (def notif-interaction-allowed? ((st NotifCenterState)) -> bool
+    (and (not (notifcenterstate-locked st))
+         (not (notifcenterstate-modal-open st))))
+
+  ;; Synchronize lock, revocation-barrier, and consent-modal fence flags from explicit host booleans.
+  (def notif-sync-policy ((st NotifCenterState) (locked bool) (revocation-pending bool)
+                          (consent-modal-open bool)) -> NotifCenterState
+    (mk-st (notifcenterstate-notifications st)
+           (notifcenterstate-quick-settings st)
+           (notifcenterstate-quiet-hours st)
+           (notifcenterstate-muted-channels st)
+           (notifcenterstate-lock-screen-redact-sensitive st)
+           (or locked revocation-pending)
+           consent-modal-open
+           (notifcenterstate-max-seen-id st)
+           (notifcenterstate-max-seen-ts st)))
+
+  ;; Update lock state (when locked and redaction is on, sensitive content is strictly hidden).
+  (def notif-set-locked ((st NotifCenterState) (locked bool)) -> NotifCenterState
+    (mk-st (notifcenterstate-notifications st)
+           (notifcenterstate-quick-settings st)
+           (notifcenterstate-quiet-hours st)
+           (notifcenterstate-muted-channels st)
+           (notifcenterstate-lock-screen-redact-sensitive st)
+           locked
+           (notifcenterstate-modal-open st)
+           (notifcenterstate-max-seen-id st)
+           (notifcenterstate-max-seen-ts st)))
+
+  ;; Update consent-modal open fence (while true, user control mutations are blocked fail-closed).
+  (def notif-set-modal-open ((st NotifCenterState) (open? bool)) -> NotifCenterState
+    (mk-st (notifcenterstate-notifications st)
+           (notifcenterstate-quick-settings st)
+           (notifcenterstate-quiet-hours st)
+           (notifcenterstate-muted-channels st)
+           (notifcenterstate-lock-screen-redact-sensitive st)
+           (notifcenterstate-locked st)
+           open?
+           (notifcenterstate-max-seen-id st)
+           (notifcenterstate-max-seen-ts st)))
+
+  ;; Set lock-screen sensitive redaction (cannot be weakened t -> nil while locked or modal-open;
+  ;; hardening nil -> t is always allowed).
+  (def notif-set-redact-sensitive ((st NotifCenterState) (on bool)) -> NotifCenterState
+    (if (and (or (notifcenterstate-locked st) (notifcenterstate-modal-open st))
+             (notifcenterstate-lock-screen-redact-sensitive st)
+             (not on))
+      st
+      (mk-st (notifcenterstate-notifications st)
+             (notifcenterstate-quick-settings st)
+             (notifcenterstate-quiet-hours st)
+             (notifcenterstate-muted-channels st)
+             on
+             (notifcenterstate-locked st)
+             (notifcenterstate-modal-open st)
+             (notifcenterstate-max-seen-id st)
+             (notifcenterstate-max-seen-ts st))))
+
+  ;; Toggle lock-screen sensitive notification redaction preference (refuses t -> nil while locked).
+  (def notif-toggle-redact-sensitive ((st NotifCenterState)) -> NotifCenterState
+    (notif-set-redact-sensitive st (not (notifcenterstate-lock-screen-redact-sensitive st))))
+
+  ;; Configure quiet-hours schedule (clamped 0..1439); fail-closed if locked or modal-open.
+  (def notif-set-quiet-hours ((st NotifCenterState) (enabled bool)
+                              (start-min i64) (end-min i64)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (mk-st (notifcenterstate-notifications st)
+             (notifcenterstate-quick-settings st)
+             (quiet-hours-make enabled start-min end-min)
+             (notifcenterstate-muted-channels st)
+             (notifcenterstate-lock-screen-redact-sensitive st)
+             (notifcenterstate-locked st)
+             (notifcenterstate-modal-open st)
+             (notifcenterstate-max-seen-id st)
+             (notifcenterstate-max-seen-ts st))))
+
+  ;; True when minute-of-day (0..1439) falls within st's active quiet-hours window.
+  (def notif-in-quiet-hours? ((st NotifCenterState) (minute-of-day i64)) -> bool
+    (quiet-hours-active-at? (notifcenterstate-quiet-hours st) minute-of-day))
+
+  ;; Mute a notification channel (up to NOTIF-MAX-MUTED-CHANNELS); fail-closed if locked or modal-open.
+  (def notif-mute-channel ((st NotifCenterState) (channel str)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (let* ((ch (clean-channel channel))
+             (cur (notifcenterstate-muted-channels st)))
+        (if (or (str-member? cur ch) (fx>= (len cur) (NOTIF-MAX-MUTED-CHANNELS)))
+          st
+          (mk-st (notifcenterstate-notifications st)
+                 (notifcenterstate-quick-settings st)
+                 (notifcenterstate-quiet-hours st)
+                 (str-insert-sorted cur ch)
+                 (notifcenterstate-lock-screen-redact-sensitive st)
+                 (notifcenterstate-locked st)
+                 (notifcenterstate-modal-open st)
+                 (notifcenterstate-max-seen-id st)
+                 (notifcenterstate-max-seen-ts st))))))
+
+  ;; Unmute a previously muted notification channel; fail-closed if locked or modal-open.
+  (def notif-unmute-channel ((st NotifCenterState) (channel str)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (let ((ch (clean-channel channel)))
+        (mk-st (notifcenterstate-notifications st)
+               (notifcenterstate-quick-settings st)
+               (notifcenterstate-quiet-hours st)
+               (str-remove-sorted (notifcenterstate-muted-channels st) ch)
+               (notifcenterstate-lock-screen-redact-sensitive st)
+               (notifcenterstate-locked st)
+               (notifcenterstate-modal-open st)
+               (notifcenterstate-max-seen-id st)
+               (notifcenterstate-max-seen-ts st)))))
+
+  ;; Internal raw muted-channel lookup used by banner suppression regardless of lock state.
+  (def- channel-muted-raw? ((st NotifCenterState) (channel str)) -> bool
+    (str-member? (notifcenterstate-muted-channels st) (clean-channel channel)))
+
+  ;; True when lock-screen redaction policy is active (locked AND redact-sensitive enabled).
+  (def- lock-redaction-active? ((st NotifCenterState)) -> bool
+    (and (notifcenterstate-locked st)
+         (notifcenterstate-lock-screen-redact-sensitive st)))
+
+  ;; True when channel is currently muted in st; fails closed (nil) while locked + redacting
+  ;; so no muted-channel-name oracle exists on the lock screen.
+  (def notif-channel-muted? ((st NotifCenterState) (channel str)) -> bool
+    (if (lock-redaction-active? st)
+      nil
+      (channel-muted-raw? st channel)))
+
+  ;; Replace QuickSettings sub-state (enforcing airplane cutoff & 0..100 brightness); fail-closed if locked/modal.
+  (def notif-set-quick-settings ((st NotifCenterState) (qs QuickSettings)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (mk-st (notifcenterstate-notifications st)
+             (qs-normalize qs)
+             (notifcenterstate-quiet-hours st)
+             (notifcenterstate-muted-channels st)
+             (notifcenterstate-lock-screen-redact-sensitive st)
+             (notifcenterstate-locked st)
+             (notifcenterstate-modal-open st)
+             (notifcenterstate-max-seen-id st)
+             (notifcenterstate-max-seen-ts st))))
+
+  ;; Toggle Wi-Fi radio inside NotifCenterState (suppressed by Airplane mode; fail-closed if locked/modal).
+  (def notif-toggle-wifi ((st NotifCenterState)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-toggle-wifi (notifcenterstate-quick-settings st)))))
+
+  ;; Toggle Bluetooth radio inside NotifCenterState (suppressed by Airplane mode; fail-closed if locked/modal).
+  (def notif-toggle-bluetooth ((st NotifCenterState)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-toggle-bluetooth (notifcenterstate-quick-settings st)))))
+
+  ;; Toggle Airplane mode inside NotifCenterState (cuts Wi-Fi/BT; fail-closed if locked/modal).
+  (def notif-toggle-airplane ((st NotifCenterState)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-toggle-airplane (notifcenterstate-quick-settings st)))))
+
+  ;; Toggle Do Not Disturb banner suppression inside NotifCenterState (fail-closed if locked/modal).
+  (def notif-toggle-dnd ((st NotifCenterState)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-toggle-dnd (notifcenterstate-quick-settings st)))))
+
+  ;; Toggle Flashlight inside NotifCenterState (fail-closed if locked/modal).
+  (def notif-toggle-flashlight ((st NotifCenterState)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-toggle-flashlight (notifcenterstate-quick-settings st)))))
+
+  ;; Toggle audio mute inside NotifCenterState (fail-closed if locked/modal).
+  (def notif-toggle-mute ((st NotifCenterState)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-toggle-mute (notifcenterstate-quick-settings st)))))
+
+  ;; Set display brightness (clamped 0..100) inside NotifCenterState (fail-closed if locked/modal).
+  (def notif-set-brightness ((st NotifCenterState) (val i64)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-set-brightness (notifcenterstate-quick-settings st) val))))
+
+  ;; Step display brightness by signed delta (overflow-safe 0..100); fail-closed if locked/modal.
+  (def notif-step-brightness ((st NotifCenterState) (delta i64)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (notif-set-quick-settings st (qs-step-brightness (notifcenterstate-quick-settings st) delta))))
+
+  ;; Enqueue a Notification enforcing strictly increasing bounded IDs (<= 2^56 - 1), monotonic
+  ;; bounded non-negative timestamps (<= 2^56 - 1), sanitize-before-truncate text cleaning, and
+  ;; 32-entry FIFO eviction of active notifications.
+  (def notif-enqueue-item ((st NotifCenterState) (n Notification)) -> NotifCenterState
+    (let ((nid (notification-id n))
+          (nts (notification-timestamp-ms n)))
+      (if (or (notification-dismissed n)
+              (fx<= nid (notifcenterstate-max-seen-id st))
+              (fx> nid (NOTIF-MAX-ID))
+              (fx< nts 0)
+              (fx< nts (notifcenterstate-max-seen-ts st))
+              (fx> nts (NOTIF-MAX-TS-MS)))
+        st
+        (let* ((clamped-prio (clamp-i64 (notification-priority n) (PRIO-LOW) (PRIO-CRITICAL)))
+               (clean-n (make-Notification nid
+                                           (notif-sanitize-text (notification-app-id n) 24)
+                                           (clean-channel (notification-channel n))
+                                           (notif-sanitize-text (notification-title n) 64)
+                                           (notif-sanitize-text (notification-body n) 128)
+                                           clamped-prio
+                                           nts
+                                           (notification-sensitive n)
+                                           nil))
+               (live (active-raw-loop (notifcenterstate-notifications st) nil))
+               (next (take-notifs-loop (cons clean-n live) (NOTIF-MAX-ENTRIES) nil)))
+          (mk-st next
+                 (notifcenterstate-quick-settings st)
+                 (notifcenterstate-quiet-hours st)
+                 (notifcenterstate-muted-channels st)
+                 (notifcenterstate-lock-screen-redact-sensitive st)
+                 (notifcenterstate-locked st)
+                 (notifcenterstate-modal-open st)
+                 nid nts)))))
+
+  ;; Enqueue a new notification on an explicit channel, capped at 32 active entries.
+  (def notif-enqueue-on-channel ((st NotifCenterState) (id i64) (app-id str) (channel str)
+                                 (title str) (body str) (priority i64) (timestamp-ms i64)
+                                 (sensitive bool)) -> NotifCenterState
+    (notif-enqueue-item st (make-Notification id app-id channel title body priority timestamp-ms sensitive nil)))
+
+  ;; Enqueue a new notification on the default channel, capped at 32 active entries.
+  (def notif-enqueue ((st NotifCenterState) (id i64) (app-id str) (title str) (body str)
+                      (priority i64) (timestamp-ms i64) (sensitive bool)) -> NotifCenterState
+    (notif-enqueue-on-channel st id app-id (DEFAULT-CHANNEL) title body priority timestamp-ms sensitive))
+
+  ;; Dismiss notification with the given id, evicting it cleanly; fail-closed if locked or modal-open.
+  (def notif-dismiss ((st NotifCenterState) (id i64)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (mk-st (remove-notif-loop (notifcenterstate-notifications st) id nil)
+             (notifcenterstate-quick-settings st)
+             (notifcenterstate-quiet-hours st)
+             (notifcenterstate-muted-channels st)
+             (notifcenterstate-lock-screen-redact-sensitive st)
+             (notifcenterstate-locked st)
+             (notifcenterstate-modal-open st)
+             (notifcenterstate-max-seen-id st)
+             (notifcenterstate-max-seen-ts st))))
+
+  ;; Clear all notifications while preserving monotonic watermarks; fail-closed if locked or modal-open.
+  (def notif-clear-all ((st NotifCenterState)) -> NotifCenterState
+    (if (not (notif-interaction-allowed? st))
+      st
+      (mk-st nil
+             (notifcenterstate-quick-settings st)
+             (notifcenterstate-quiet-hours st)
+             (notifcenterstate-muted-channels st)
+             (notifcenterstate-lock-screen-redact-sensitive st)
+             (notifcenterstate-locked st)
+             (notifcenterstate-modal-open st)
+             (notifcenterstate-max-seen-id st)
+             (notifcenterstate-max-seen-ts st))))
+
+  ;; True when lock-screen redaction hides sensitive content (locked AND redact-sensitive is ON).
+  (def notif-redact-active? ((st NotifCenterState) (n Notification)) -> bool
+    (and (notifcenterstate-locked st)
+         (notifcenterstate-lock-screen-redact-sensitive st)
+         (notification-sensitive n)))
+
+  ;; Return the display-safe app-id of n; redacted while locked with redaction enabled.
+  (def notif-display-app-id ((st NotifCenterState) (n Notification)) -> str
+    (if (notif-redact-active? st n)
+      (REDACTED-APP-ID)
+      (notif-sanitize-text (notification-app-id n) 24)))
+
+  ;; Return the display-safe channel of n; strictly redacted while locked with redaction enabled.
+  (def notif-display-channel ((st NotifCenterState) (n Notification)) -> str
+    (if (notif-redact-active? st n)
+      (REDACTED-CHANNEL)
+      (clean-channel (notification-channel n))))
+
+  ;; Return the display-safe title of n; strictly redacted while locked with redaction enabled.
+  (def notif-display-title ((st NotifCenterState) (n Notification)) -> str
+    (if (notif-redact-active? st n)
+      (REDACTED-TITLE)
+      (notif-sanitize-text (notification-title n) 64)))
+
+  ;; Return the display-safe body of n; strictly returns REDACTED-BODY while locked + redact enabled.
+  (def notif-display-body ((st NotifCenterState) (n Notification)) -> str
+    (if (notif-redact-active? st n)
+      (REDACTED-BODY)
+      (notif-sanitize-text (notification-body n) 128)))
+
+  ;; Return a redaction-safe copy of notification n for exported APIs (including channel redaction).
+  (def- redact-notification ((st NotifCenterState) (n Notification)) -> Notification
+    (if (notif-redact-active? st n)
+      (make-Notification (notification-id n)
+                         (REDACTED-APP-ID)
+                         (REDACTED-CHANNEL)
+                         (REDACTED-TITLE)
+                         (REDACTED-BODY)
+                         (notification-priority n)
+                         (notification-timestamp-ms n)
+                         (notification-sensitive n)
+                         (notification-dismissed n))
+      (make-Notification (notification-id n)
+                         (notif-sanitize-text (notification-app-id n) 24)
+                         (clean-channel (notification-channel n))
+                         (notif-sanitize-text (notification-title n) 64)
+                         (notif-sanitize-text (notification-body n) 128)
+                         (notification-priority n)
+                         (notification-timestamp-ms n)
+                         (notification-sensitive n)
+                         (notification-dismissed n))))
+
+  ;; Map redact-notification over active notifications preserving order.
+  (def- redact-active-loop ((st NotifCenterState) (xs (list Notification))
+                            (acc (list Notification))) -> (list Notification)
+    (cond
+      ((null xs) (rev-notifs acc nil))
+      ((notification-dismissed (car xs)) (redact-active-loop st (cdr xs) acc))
+      (t (redact-active-loop st (cdr xs) (cons (redact-notification st (car xs)) acc)))))
+
+  ;; Return the ordered list of active notifications, strictly redacted while locked + redact=t.
+  (def notif-active-list ((st NotifCenterState)) -> (list Notification)
+    (redact-active-loop st (notifcenterstate-notifications st) nil))
+
+  ;; Filter active notifications belonging to channel; fails closed on redacted sensitive items
+  ;; while locked + redacting so raw sensitive channel names can never be probed.
+  (def- filter-channel-loop ((st NotifCenterState) (xs (list Notification)) (ch str)
+                             (acc (list Notification))) -> (list Notification)
+    (cond
+      ((null xs) (rev-notifs acc nil))
+      ((or (notification-dismissed (car xs))
+           (notif-redact-active? st (car xs))
+           (not (equal (notification-channel (car xs)) ch)))
+       (filter-channel-loop st (cdr xs) ch acc))
+      (t (filter-channel-loop st (cdr xs) ch (cons (redact-notification st (car xs)) acc)))))
+
+  ;; Return active notifications matching channel; fails closed (nil) while locked + redacting
+  ;; so no channel-name oracle exists on the lock screen (even for non-sensitive notifications).
+  (def notif-list-by-channel ((st NotifCenterState) (channel str)) -> (list Notification)
+    (if (lock-redaction-active? st)
+      nil
+      (filter-channel-loop st (notifcenterstate-notifications st) (clean-channel channel) nil)))
+
+  ;; Filter active notifications with priority >= min-prio (strictly redacted while locked + redact=t).
+  (def- filter-prio-loop ((st NotifCenterState) (xs (list Notification)) (min-prio i64)
+                          (acc (list Notification))) -> (list Notification)
+    (cond
+      ((null xs) (rev-notifs acc nil))
+      ((or (notification-dismissed (car xs))
+           (fx< (notification-priority (car xs)) min-prio))
+       (filter-prio-loop st (cdr xs) min-prio acc))
+      (t (filter-prio-loop st (cdr xs) min-prio (cons (redact-notification st (car xs)) acc)))))
+
+  ;; Return active notifications with priority >= min-prio, redacted when lock-screen redaction is active.
+  (def notif-list-min-priority ((st NotifCenterState) (min-prio i64)) -> (list Notification)
+    (filter-prio-loop st (notifcenterstate-notifications st) min-prio nil))
+
+  ;; Return the count of active (non-dismissed) notifications.
+  (def notif-active-count ((st NotifCenterState)) -> i64
+    (len (active-raw-loop (notifcenterstate-notifications st) nil)))
+
+  ;; Return the total retained notification count (at most 32).
+  (def notif-total-count ((st NotifCenterState)) -> i64
+    (len (notifcenterstate-notifications st)))
+
+  ;; Internal raw banner eligibility check under DND and channel mute rules (used only by banner selection).
+  (def- should-banner-raw? ((st NotifCenterState) (n Notification)) -> bool
+    (cond
+      ((notification-dismissed n) nil)
+      ((fx>= (notification-priority n) (PRIO-CRITICAL)) t)
+      ((quicksettings-dnd (notifcenterstate-quick-settings st)) nil)
+      ((channel-muted-raw? st (notification-channel n)) nil)
+      (t (fx>= (notification-priority n) (PRIO-NORMAL)))))
+
+  ;; Internal raw banner eligibility check at local minute-of-day (0..1439), respecting quiet hours.
+  (def- should-banner-at-raw? ((st NotifCenterState) (n Notification) (minute-of-day i64)) -> bool
+    (cond
+      ((notification-dismissed n) nil)
+      ((fx>= (notification-priority n) (PRIO-CRITICAL)) t)
+      ((notif-in-quiet-hours? st minute-of-day) nil)
+      (t (should-banner-raw? st n))))
+
+  ;; True when notification n is eligible to surface a banner popup; fails closed while lock redaction is active.
+  (def notif-should-banner? ((st NotifCenterState) (n Notification)) -> bool
+    (if (lock-redaction-active? st)
+      nil
+      (should-banner-raw? st n)))
+
+  ;; True when notification n is eligible to surface a banner at minute-of-day; fails closed under lock redaction.
+  (def notif-should-banner-at? ((st NotifCenterState) (n Notification) (minute-of-day i64)) -> bool
+    (if (lock-redaction-active? st)
+      nil
+      (should-banner-at-raw? st n minute-of-day)))
+
+  ;; Find the most recent active notification eligible for a banner popup.
+  (def- banner-loop ((st NotifCenterState) (xs (list Notification))) -> (? Notification)
+    (cond
+      ((null xs) nil)
+      ((should-banner-raw? st (car xs)) (redact-notification st (car xs)))
+      (t (banner-loop st (cdr xs)))))
+
+  ;; Find the most recent active notification eligible for a banner popup at minute-of-day.
+  (def- banner-at-loop ((st NotifCenterState) (xs (list Notification)) (minute-of-day i64)) -> (? Notification)
+    (cond
+      ((null xs) nil)
+      ((should-banner-at-raw? st (car xs) minute-of-day) (redact-notification st (car xs)))
+      (t (banner-at-loop st (cdr xs) minute-of-day))))
+
+  ;; Return the redacted top banner candidate notification, or nil when suppressed/none.
+  (def notif-banner-candidate ((st NotifCenterState)) -> (? Notification)
+    (banner-loop st (notifcenterstate-notifications st)))
+
+  ;; Return the redacted top banner candidate at local minute-of-day (0..1439), respecting quiet hours.
+  (def notif-banner-candidate-at ((st NotifCenterState) (minute-of-day i64)) -> (? Notification)
+    (banner-at-loop st (notifcenterstate-notifications st) minute-of-day))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Length-prefixed redaction-safe export summary & structural canonical hash
+  ;; ---------------------------------------------------------------------------
+
+  ;; Serialize QuickSettings flags and brightness into a fixed-format token.
+  (def- qs-canon-str ((qs QuickSettings)) -> str
+    (cat (if (quicksettings-wifi qs) "W" "-")
+         (if (quicksettings-bluetooth qs) "B" "-")
+         (if (quicksettings-airplane qs) "A" "-")
+         (if (quicksettings-dnd qs) "D" "-")
+         (if (quicksettings-flashlight qs) "F" "-")
+         (if (quicksettings-mute qs) "M" "-")
+         ":" (str (quicksettings-brightness qs))))
+
+  ;; Serialize QuietHours into a compact canonical token.
+  (def- qh-canon-str ((qh QuietHours)) -> str
+    (cat (if (quiethours-enabled qh) "1" "0") ":"
+         (str (quiethours-start-min qh)) "-" (str (quiethours-end-min qh))))
+
+  ;; Append length-prefixed muted channel names into sb.
+  (def- muted-canon-loop ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      sb
+      (muted-canon-loop (cdr xs) (strbuf-push-str! sb (cat (lp-str (car xs)) ",")))))
+
+  ;; Append length-prefixed redaction-safe summary entries without leaking sensitive fields or channels.
+  (def- export-summary-loop ((st NotifCenterState) (xs (list Notification)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((n (car xs))
+             (line (cat (str (notification-id n)) "|"
+                        (lp-str (notif-display-app-id st n)) "|"
+                        (lp-str (notif-display-channel st n)) "|"
+                        (lp-str (prio-label (notification-priority n))) "|"
+                        (lp-str (notif-display-title st n)) "|"
+                        (lp-str (notif-display-body st n)) "|"
+                        (str (notification-timestamp-ms n)) "|"
+                        (if (notification-sensitive n) "1" "0") ";")))
+        (export-summary-loop st (cdr xs) (strbuf-push-str! sb line)))))
+
+  ;; Export a length-prefixed deterministic summary string; NEVER leaks sensitive fields, channels,
+  ;; or muted channel names while locked with redaction active (emits muted count only).
+  (def notif-export-summary ((st NotifCenterState)) -> str
+    (let* ((qs (notifcenterstate-quick-settings st))
+           (qh (notifcenterstate-quiet-hours st))
+           (muted (notifcenterstate-muted-channels st))
+           (redact-lock? (and (notifcenterstate-locked st)
+                              (notifcenterstate-lock-screen-redact-sensitive st)))
+           (active (active-raw-loop (notifcenterstate-notifications st) nil))
+           (hdr (cat "NC-EXPORT-V4|locked=" (if (notifcenterstate-locked st) "1" "0")
+                     "|modal=" (if (notifcenterstate-modal-open st) "1" "0")
+                     "|redact=" (if (notifcenterstate-lock-screen-redact-sensitive st) "1" "0")
+                     "|qs=" (qs-canon-str qs)
+                     "|qh=" (qh-canon-str qh)))
+           ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 256) hdr))
+           ((sb1 !strbuf) (if redact-lock?
+                            (strbuf-push-str! sb0 (cat "|muted-cnt=" (str (len muted))))
+                            (strbuf-push-str!
+                              (muted-canon-loop muted (strbuf-push-str! sb0 "|muted=["))
+                              "]")))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (cat "|cnt=" (str (len active)) "|"))))
+      (export-summary-loop st active sb2)))
+
+  ;; Deterministic 56-bit FNV-1a hash over redaction-safe exported state (safe while locked).
+  (def notif-visible-hash ((st NotifCenterState)) -> i64
+    (str-fnv1a-56 (notif-export-summary st)))
+
+  ;; Deterministic 64-char SHA-256 hex digest over redaction-safe exported state (safe while locked).
+  (def notif-visible-sha256 ((st NotifCenterState)) -> str
+    (sha256-hex (notif-export-summary st)))
+
+  ;; Append length-prefixed structural canonical entries covering ALL raw Notification fields.
+  (def- state-summary-loop ((xs (list Notification)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((n (car xs))
+             (line (cat (str (notification-id n)) "|"
+                        (lp-str (notification-app-id n)) "|"
+                        (lp-str (notification-channel n)) "|"
+                        (lp-str (notification-title n)) "|"
+                        (lp-str (notification-body n)) "|"
+                        (str (notification-priority n)) "|"
+                        (str (notification-timestamp-ms n)) "|"
+                        (if (notification-sensitive n) "1" "0") "|"
+                        (if (notification-dismissed n) "1" "0") ";")))
+        (state-summary-loop (cdr xs) (strbuf-push-str! sb line)))))
+
+  ;; Build complete length-prefixed structural canonical summary over ALL NotifCenterState fields.
+  (def notif-state-summary ((st NotifCenterState)) -> str
+    (let* ((qs (notifcenterstate-quick-settings st))
+           (qh (notifcenterstate-quiet-hours st))
+           (ns (notifcenterstate-notifications st))
+           (hdr (cat "NC-STATE-V3|locked=" (if (notifcenterstate-locked st) "1" "0")
+                     "|modal=" (if (notifcenterstate-modal-open st) "1" "0")
+                     "|redact=" (if (notifcenterstate-lock-screen-redact-sensitive st) "1" "0")
+                     "|mid=" (str (notifcenterstate-max-seen-id st))
+                     "|mts=" (str (notifcenterstate-max-seen-ts st))
+                     "|qs=" (qs-canon-str qs)
+                     "|qh=" (qh-canon-str qh)
+                     "|muted=["))
+           ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 256) hdr))
+           ((sb1 !strbuf) (muted-canon-loop (notifcenterstate-muted-channels st) sb0))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (cat "]|n=" (str (len ns)) "|"))))
+      (state-summary-loop ns sb2)))
+
+  ;; Deterministic 56-bit structural canonical state hash over ALL NotifCenterState fields.
+  (def notif-state-hash ((st NotifCenterState)) -> i64
+    (str-fnv1a-56 (notif-state-summary st)))
+
+  ;; Deterministic 64-char SHA-256 hex digest over ALL NotifCenterState fields.
+  (def notif-state-sha256 ((st NotifCenterState)) -> str
+    (sha256-hex (notif-state-summary st))))
