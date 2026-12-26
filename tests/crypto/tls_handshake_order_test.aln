@@ -20,7 +20,7 @@
 ;;; checked.
 ;;; Legal messages that an endpoint does not support are not order errors. Section 5 reports them as unsupported features,
 ;;; and passes either way: a first HelloRetryRequest, CertificateRequest and 1-RTT NewSessionTicket for the QUIC clients,
-;;; and a first HelloRetryRequest with only a cookie and some positions of ChangeCipherSpec for the socket endpoints.
+;;; and a first HelloRetryRequest with only a cookie for the socket client.
 ;;;
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/tls_handshake_order_test.aln
 ;;; It rebuilds itself with --acr at -O1 and -O2 and runs the pure and socket parts of each binary.
@@ -943,10 +943,16 @@
 (def- next-msg ((e Ep) (r1 Raw) (s Stage)) -> str
   (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (our-secret e r1) (car (stage-allowed s))))
 
-;; Every odd record at stage s, from the i-th on.
+;; The compatibility ChangeCipherSpec.
+(def- our-ccs () -> str (plain 20 (bytes-byte 1)))
+
+;; Every odd record at stage s, from the i-th on, and last a second ChangeCipherSpec in a row: one before each message is
+;; dropped (tcp-ccs), more are not.
 (def- tcp-odd ((e Ep) (s Stage) (i i64) (n i64)) -> i64 (!io !fs-ro !actors)
   (let* ((r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s)))
-         (all (odd-records (our-secret e r1) (raw-seq r1) (next-msg e r1 s))) (it (nth i all))
+         (all (append (odd-records (our-secret e r1) (raw-seq r1) (next-msg e r1 s))
+                      (list (cons "two ChangeCipherSpecs in a row" (cons 'order (cat (our-ccs) (our-ccs)))))))
+         (it (nth i all))
          (m (fx+ n (refuse r1 (cdr (cdr it)) (hs-rx e (raw-tr r0) r1) (car (cdr it)) (ep-what e s (car it))))))
     (if (fx= (fx+ i 1) (len all)) m (tcp-odd e s (fx+ i 1) m))))
 
@@ -1086,6 +1092,28 @@
   (let* ((r1 (ep-open e)) (k (ep-pki e)) (ee (msg-of k nil "" "" 8)) (cert (msg-of k nil "" "" 11)))
     (refuse r1 (cat (raw-hs e r1 (cat ee (sub cert 0 3))) (our-ccs)) (hs-rx e (raw-tr r1) r1) 'order what)))
 
+;; Send without checking: an endpoint that refused an earlier record has closed.
+(def- raw-try ((fd i64) (buf str)) -> bool !io (progn (net/acr-tcp-write-opt fd buf 10000) t))
+
+;; raw-script with a ChangeCipherSpec before every message.
+(def- ccs-script ((e Ep) (r0 Raw) (ts (list i64))) -> Raw !io
+  (if (null ts) r0
+    (let* ((sec (our-secret e r0)) (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r0) sec (car ts))))
+      (raw-try (raw-fd r0) (cat (our-ccs) (seal sec (raw-seq r0) 22 m)))
+      (ccs-script e (make-raw (raw-fd r0) (cat (raw-tr r0) m) (raw-hk r0) (fx+ (raw-seq r0) 1)) (cdr ts)))))
+
+;; A ChangeCipherSpec before each of our messages after the first ClientHello is dropped, and the handshake completes: RFC
+;; 8446 Section 5 lets a peer send it at any time up to its Finished.
+(def- tcp-ccs ((e Ep) (ts (list i64)) (what str)) -> i64 (!io !fs-ro !actors)
+  (let* ((r0 (ep-open (if (ep-srv e) e (ep-as e 0)))) (fd (raw-fd r0)) (sh (msg-of (ep-pki e) nil "" "" 2)))
+    (if (ep-srv e) nil (raw-try fd (cat (our-ccs) (plain 22 sh))))
+    (let* ((r1 (if (ep-srv e) r0 (raw-keys fd (cat (raw-tr r0) sh) (cli-share (raw-tr r0)) "")))
+           (r2 (ccs-script e r1 ts)) (v (live-of e r2 (if (ep-srv e) (raw-tr r0) (raw-tr r2)))))
+      (raw-try fd (seal (live-ours v) 0 23 "hello"))
+      (let ((got (report-what (await what))))
+        (net/acr-tcp-close fd)
+        (ran (equal got "read hello") (cat what ": " got))))))
+
 ;; First byte of each message.
 (def- types-of ((ms (list str)) (acc (list i64))) -> (list i64)
   (if (null ms) (reverse acc) (types-of (cdr ms) (cons (byte (car ms) 0) acc))))
@@ -1180,6 +1208,8 @@
             (tcp-full e nil 3 "client: refusal with a full send buffer")
             (tcp-twice e done t "eof, then eof, wrote" "client: read after close_notify")
             (tcp-twice e done nil "read one, then read two, wrote" "client: read after data")
+            (tcp-ccs e done "client: ChangeCipherSpec before each message")
+            (tcp-first e1 (cat (our-ccs) (our-ccs)) 'order "client: two ChangeCipherSpecs before ServerHello")
             (tcp-sweep e1 (make-stage "before ServerHello" nil (list 2)) (known-types) 0)
             (tcp-stages e (cli-stages) 0)
             (tcp-stages e2 (psk-stages) 0)
@@ -1229,6 +1259,7 @@
             (tcp-full e t 3 "server: refusal with a full send buffer")
             (tcp-twice e done t "eof, then eof, wrote" "server: read after close_notify")
             (tcp-twice e done nil "read one, then read two, wrote" "server: read after data")
+            (tcp-ccs auth (list 11 15 20) "server: ChangeCipherSpec before each message")
             (tcp-sweep first (make-stage "before ClientHello" nil (list 1)) (known-types) 0)
             (tcp-sweep retry (make-stage "after HelloRetryRequest" nil (list 1)) (known-types) 0)
             (tcp-stages e (list (make-stage "without client authentication" nil (list 20))) 0)
@@ -1286,42 +1317,13 @@
     (limit "acr_quic_sansio client: CertificateRequest" (and (not (null p-cr)) (starts-with-msg (cdr (cdr p-cr)) 11)))
     (limit "acr_quic_sansio client: NewSessionTicket in 1-RTT" (not (null (qso-sent k (car p-fin) 2 nst))))))
 
-;; The compatibility ChangeCipherSpec.
-(def- our-ccs () -> str (plain 20 (bytes-byte 1)))
-
-;; Send without checking: an endpoint that refused an earlier record has closed.
-(def- raw-try ((fd i64) (buf str)) -> bool !io (progn (net/acr-tcp-write-opt fd buf 10000) t))
-
-;; raw-script with a ChangeCipherSpec before every message.
-(def- ccs-script ((e Ep) (r0 Raw) (ts (list i64))) -> Raw !io
-  (if (null ts) r0
-    (let* ((sec (our-secret e r0)) (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r0) sec (car ts))))
-      (raw-try (raw-fd r0) (cat (our-ccs) (seal sec (raw-seq r0) 22 m)))
-      (ccs-script e (make-raw (raw-fd r0) (cat (raw-tr r0) m) (raw-hk r0) (fx+ (raw-seq r0) 1)) (cdr ts)))))
-
-;; What the endpoint reads when a ChangeCipherSpec comes before each of our messages after the first ClientHello, which RFC
-;; 8446 Section 5 lets a peer send at any time up to its Finished: "read hello" when it drops them all.
-(def- tcp-ccs ((e Ep) (ts (list i64))) -> str (!io !fs-ro !actors)
-  (let* ((r0 (ep-open (if (ep-srv e) e (ep-as e 0)))) (fd (raw-fd r0)) (sh (msg-of (ep-pki e) nil "" "" 2)))
-    (if (ep-srv e) nil (raw-try fd (cat (our-ccs) (plain 22 sh))))
-    (let* ((r1 (if (ep-srv e) r0 (raw-keys fd (cat (raw-tr r0) sh) (cli-share (raw-tr r0)) "")))
-           (r2 (ccs-script e r1 ts)) (v (live-of e r2 (if (ep-srv e) (raw-tr r0) (raw-tr r2)))))
-      (raw-try fd (seal (live-ours v) 0 23 "hello"))
-      (let ((got (report-what (await "ChangeCipherSpec before each message"))))
-        (net/acr-tcp-close fd)
-        got))))
-
 ;; The socket client and a first HelloRetryRequest that only carries a cookie: it works when a second ClientHello
-;; follows. Then both socket endpoints and a ChangeCipherSpec before each message.
+;; follows.
 (def- tcp-limits ((k Pki)) -> bool (!io !fs-ro !actors)
   (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) (r0 (ep-open (make-ep k 0 (car lp) (cdr lp) nil "" "" 0)))
          (_s (raw-send (raw-fd r0) (plain 22 (mk-hrr)))) (rec (need (raw-frame (raw-fd r0)) "answer to HelloRetryRequest")))
     (net/acr-tcp-close (raw-fd r0))
     (await "cookie-only HelloRetryRequest")
-    (limit "acr_tls client: ChangeCipherSpec before each message"
-      (equal (tcp-ccs (make-ep k 1 (car lp) (cdr lp) nil "" "" 0) (list 8 11 15 20)) "read hello"))
-    (limit "acr_tls server: ChangeCipherSpec before each message"
-      (equal (tcp-ccs (make-ep k 13 (car lp) (cdr lp) nil "" "" 0) (list 11 15 20)) "read hello"))
     (net/acr-tcp-close (car lp))
     (limit "acr_tls client: first HelloRetryRequest with only a cookie"
       (and (fx> (len rec) 9) (fx= (byte rec 0) 22) (starts-with-msg (sub rec 5 (len rec)) 1)))))
@@ -1350,7 +1352,7 @@
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
 (def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5089 cases, QUIC 8238 cases,")
-(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 628 cases, server 511 cases")
+(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 639 cases, server 518 cases")
 
 ;; Run one built binary's part and require its marker.
 (def- run-part ((label str) (argv (list str)) (marker str)) -> bool (!io !exec)
