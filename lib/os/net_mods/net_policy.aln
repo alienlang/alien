@@ -1,113 +1,78 @@
-;;; lib/os/net_mods/net_policy.aln -- Pure-Alien Capability-Gated Network, Wi-Fi,
-;;; Cellular, Bluetooth, Firewall, SSRF, Active-Connection, Route-Binding,
-;;; Redirect-Lineage, and Airplane-Mode Policy Engine.
-;;;
-;;; Host-agnostic: decouples authority state via explicit NetAuthPolicy,
-;;; NetLiveGrant, and net-sync-policy arguments so desktop, mobile, and server
-;;; OS hosts share identical fail-closed network policy invariants. Composes the
-;;; Lean-verified numeric classifiers os-net-zone-v4, os-net-zone-v6,
-;;; os-net-port-ok, os-net-quota-admit (os.net_access) and os-wl-rfkill-clear-p
-;;; (os.net_wl_access) alongside browser.sec_url and os.power_thermal (string
-;;; literal parsers and live host/network routability are outside those numeric
-;;; proofs).
-;;;
-;;; Host broker contract: one-shot (grant-once) consumption is recorded in
-;;; NetPolicyState (blocking pure-state replay), cleared on NetAuthResult.policy,
-;;; and reported in (consumed-once, consumed-grant-id); the host broker MUST
-;;; commit consumption in its authority store BEFORE acting on the result and
-;;; MUST dial the exact vetted resolved-ip without re-resolving DNS.
-;;;
-;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
-;;; Compiles cleanly to native binary and zero-import Wasm32 with bit-identical hashes.
+;;; lib/os/net_mods/net_policy.aln -- Pure-Alien capability-gated network, Wi-Fi, Cellular,
+;;; Bluetooth, firewall, SSRF, active-connection, route-binding, redirect-lineage, and
+;;; Airplane-Mode policy engine (composing Lean-verified os.net_access and os.net_wl_access
+;;; alongside browser.sec_url and os.power_thermal).
+;;; Host broker contract: one-shot grant consumption is recorded in NetPolicyState, cleared on
+;;; NetAuthResult.policy, and reported in (consumed-once, consumed-grant-id); the broker MUST
+;;; commit consumption before acting and dial the exact vetted resolved-ip without re-resolving DNS.
+;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects (native + Wasm32).
 
 (module os.net_policy
   (export
-    WIFI-OFF WIFI-SCANNING WIFI-CONNECTED
-    CELL-OFF CELL-IDLE CELL-DATA-ACTIVE
-    BT-OFF BT-ON
-    ROUTE-NONE ROUTE-WIFI ROUTE-CELLULAR
-    DIR-OUTBOUND DIR-INBOUND
-    FW-DENY FW-ALLOW
+    WIFI-OFF WIFI-SCANNING WIFI-CONNECTED CELL-OFF CELL-IDLE CELL-DATA-ACTIVE BT-OFF BT-ON
+    ROUTE-NONE ROUTE-WIFI ROUTE-CELLULAR DIR-OUTBOUND DIR-INBOUND FW-DENY FW-ALLOW
     CAP-NET-NONE CAP-NET-FG CAP-NET-BG CAP-NET-METERED CAP-NET-ALL
-    MAX-NET-APPS MAX-ALLOWLIST-ENTRIES MAX-PORT-ALLOWLIST MAX-HOST-LEN
-    MAX-QUOTA-BYTES MAX-ID
-    MAX-ACTIVE-CONNS MAX-APP-CONNS MAX-FW-RULES MAX-TOMBSTONES MAX-REDIRECT-HOPS
-    MIN-PORT MAX-PORT
-    NET-ALLOW DENY-AIRPLANE-MODE DENY-NO-ROUTE DENY-UNKNOWN-APP
-    DENY-NO-FG-CAP DENY-NO-BG-CAP DENY-DOZE-BG DENY-LOW-POWER-BG
-    DENY-DATA-SAVER-BG DENY-METERED-CAP DENY-QUOTA-EXHAUSTED
+    MAX-NET-APPS MAX-ALLOWLIST-ENTRIES MAX-PORT-ALLOWLIST MAX-HOST-LEN MAX-QUOTA-BYTES MAX-ID
+    MAX-ACTIVE-CONNS MAX-APP-CONNS MAX-FW-RULES MAX-TOMBSTONES MAX-REDIRECT-HOPS MIN-PORT MAX-PORT
+    NET-ALLOW DENY-AIRPLANE-MODE DENY-NO-ROUTE DENY-UNKNOWN-APP DENY-NO-FG-CAP DENY-NO-BG-CAP
+    DENY-DOZE-BG DENY-LOW-POWER-BG DENY-DATA-SAVER-BG DENY-METERED-CAP DENY-QUOTA-EXHAUSTED
     DENY-BAD-ENDPOINT DENY-ENDPOINT-BLOCKED DENY-BAD-BYTES DENY-BAD-DIR
-    NET-ERR-INVALID-STATE NET-ERR-AIRPLANE-MODE NET-ERR-APP-TABLE-FULL
-    NET-ERR-BAD-APP-ID NET-ERR-BAD-CAP-MASK NET-ERR-BAD-QUOTA
-    NET-ERR-BAD-ALLOWLIST NET-ERR-APP-NOT-FOUND
+    NET-ERR-INVALID-STATE NET-ERR-AIRPLANE-MODE NET-ERR-APP-TABLE-FULL NET-ERR-BAD-APP-ID
+    NET-ERR-BAD-CAP-MASK NET-ERR-BAD-QUOTA NET-ERR-BAD-ALLOWLIST NET-ERR-APP-NOT-FOUND
     DENY-CRITICAL-SHUTDOWN DENY-THERMAL-BG DENY-AUTH-LOCKED DENY-AUTH-REVOKED
-    DENY-SVC-QUARANTINED DENY-NO-AUTH-GRANT DENY-NOT-FOREGROUND
-    DENY-SSRF-IP DENY-BAD-PORT DENY-PORT-BLOCKED DENY-TOO-MANY-REDIRECTS
-    DENY-FIREWALL DENY-CONN-LIMIT
-    NET-ERR-FW-FULL NET-ERR-FW-NOT-FOUND NET-ERR-CONN-NOT-FOUND
-    NET-ERR-BAD-PORT-LIST NET-ERR-TOMBSTONE-FULL NET-ERR-ID-EXHAUSTED
-    AppNetPolicy make-appnetpolicy appnetpolicy-p
-    appnetpolicy-app-id appnetpolicy-cap-mask appnetpolicy-quota-limit-bytes
-    appnetpolicy-quota-used-bytes appnetpolicy-sandboxed appnetpolicy-allowlist
-    appnetpolicy-port-allowlist
-    QuotaTombstone make-quotatombstone quotatombstone-p
-    quotatombstone-app-id quotatombstone-used-bytes
-    ActiveConn make-activeconn activeconn-p
-    activeconn-conn-id activeconn-app-id activeconn-endpoint activeconn-resolved-ip
-    activeconn-port activeconn-is-foreground activeconn-session-epoch activeconn-focus-epoch
-    activeconn-auth-barrier-gen activeconn-grant-id activeconn-once-bound
-    activeconn-conn-metered activeconn-route-kind
-    activeconn-redirect-hops activeconn-bytes-charged
-    FirewallRule make-firewallrule firewallrule-p
-    firewallrule-rule-id firewallrule-app-id firewallrule-host-pattern
-    firewallrule-port firewallrule-action
-    NetRequest make-netrequest netrequest-p
-    netrequest-app-id netrequest-direction netrequest-is-foreground
-    netrequest-req-metered netrequest-byte-count netrequest-endpoint
-    NetConnectReq make-netconnectreq netconnectreq-p
-    netconnectreq-app-id netconnectreq-direction netconnectreq-is-foreground
-    netconnectreq-req-metered netconnectreq-byte-count netconnectreq-endpoint
-    netconnectreq-port netconnectreq-resolved-ip netconnectreq-redirect-hop
-    NetPolicyState make-netpolicystate netpolicystate-p
-    netpolicystate-wifi-state netpolicystate-cell-state netpolicystate-bt-state
-    netpolicystate-airplane-hw netpolicystate-airplane-sw netpolicystate-wifi-metered
-    netpolicystate-doze-active netpolicystate-low-power-active netpolicystate-data-saver-active
+    DENY-SVC-QUARANTINED DENY-NO-AUTH-GRANT DENY-NOT-FOREGROUND DENY-SSRF-IP DENY-BAD-PORT
+    DENY-PORT-BLOCKED DENY-TOO-MANY-REDIRECTS DENY-FIREWALL DENY-CONN-LIMIT
+    NET-ERR-FW-FULL NET-ERR-FW-NOT-FOUND NET-ERR-CONN-NOT-FOUND NET-ERR-BAD-PORT-LIST
+    NET-ERR-TOMBSTONE-FULL NET-ERR-ID-EXHAUSTED
+    AppNetPolicy make-appnetpolicy appnetpolicy-p appnetpolicy-app-id appnetpolicy-cap-mask
+    appnetpolicy-quota-limit-bytes appnetpolicy-quota-used-bytes appnetpolicy-sandboxed
+    appnetpolicy-allowlist appnetpolicy-port-allowlist
+    QuotaTombstone make-quotatombstone quotatombstone-p quotatombstone-app-id quotatombstone-used-bytes
+    ActiveConn make-activeconn activeconn-p activeconn-conn-id activeconn-app-id activeconn-endpoint
+    activeconn-resolved-ip activeconn-port activeconn-is-foreground activeconn-session-epoch
+    activeconn-focus-epoch activeconn-auth-barrier-gen activeconn-grant-id activeconn-once-bound
+    activeconn-conn-metered activeconn-route-kind activeconn-redirect-hops activeconn-bytes-charged
+    FirewallRule make-firewallrule firewallrule-p firewallrule-rule-id firewallrule-app-id
+    firewallrule-host-pattern firewallrule-port firewallrule-action
+    NetRequest make-netrequest netrequest-p netrequest-app-id netrequest-direction
+    netrequest-is-foreground netrequest-req-metered netrequest-byte-count netrequest-endpoint
+    NetConnectReq make-netconnectreq netconnectreq-p netconnectreq-app-id netconnectreq-direction
+    netconnectreq-is-foreground netconnectreq-req-metered netconnectreq-byte-count
+    netconnectreq-endpoint netconnectreq-port netconnectreq-resolved-ip netconnectreq-redirect-hop
+    NetPolicyState make-netpolicystate netpolicystate-p netpolicystate-wifi-state
+    netpolicystate-cell-state netpolicystate-bt-state netpolicystate-airplane-hw
+    netpolicystate-airplane-sw netpolicystate-wifi-metered netpolicystate-doze-active
+    netpolicystate-low-power-active netpolicystate-data-saver-active
     netpolicystate-thermal-bg-suspended netpolicystate-critical-shutdown-active
     netpolicystate-auth-locked netpolicystate-auth-revocation-pending
-    netpolicystate-svc-net-quarantined
-    netpolicystate-apps netpolicystate-quota-tombstones netpolicystate-evicted-quota-floor
-    netpolicystate-active-conns netpolicystate-fw-rules
+    netpolicystate-svc-net-quarantined netpolicystate-apps netpolicystate-quota-tombstones
+    netpolicystate-evicted-quota-floor netpolicystate-active-conns netpolicystate-fw-rules
     netpolicystate-next-conn-id netpolicystate-next-fw-rule-id netpolicystate-torn-down-count
-    netpolicystate-allowed-count netpolicystate-denied-count
-    netpolicystate-last-barrier-gen netpolicystate-min-barrier-gen
-    netpolicystate-consumed-once-ids netpolicystate-consumed-once-floor
-    NetResult make-netresult netresult-p
-    netresult-state netresult-code netresult-allowed
-    NetLiveGrant make-netlivegrant netlivegrant-p
-    netlivegrant-app-id netlivegrant-grant-id netlivegrant-grant-once
-    NetAuthPolicy make-netauthpolicy netauthpolicy-p
-    netauthpolicy-locked netauthpolicy-revocation-pending netauthpolicy-svc-net-quarantined
-    netauthpolicy-foreground-app netauthpolicy-has-net-grant netauthpolicy-grant-app-id
-    netauthpolicy-grant-id netauthpolicy-grant-once netauthpolicy-focus-epoch
-    netauthpolicy-session-epoch netauthpolicy-barrier-gen
-    NetAuthResult make-netauthresult netauthresult-p
-    netauthresult-state netauthresult-ok netauthresult-code
-    netauthresult-conn-id netauthresult-bytes-charged
+    netpolicystate-allowed-count netpolicystate-denied-count netpolicystate-last-barrier-gen
+    netpolicystate-min-barrier-gen netpolicystate-consumed-once-ids netpolicystate-consumed-once-floor
+    NetResult make-netresult netresult-p netresult-state netresult-code netresult-allowed
+    NetLiveGrant make-netlivegrant netlivegrant-p netlivegrant-app-id netlivegrant-grant-id
+    netlivegrant-grant-once
+    NetAuthPolicy make-netauthpolicy netauthpolicy-p netauthpolicy-locked
+    netauthpolicy-revocation-pending netauthpolicy-svc-net-quarantined netauthpolicy-foreground-app
+    netauthpolicy-has-net-grant netauthpolicy-grant-app-id netauthpolicy-grant-id
+    netauthpolicy-grant-once netauthpolicy-focus-epoch netauthpolicy-session-epoch
+    netauthpolicy-barrier-gen
+    NetAuthResult make-netauthresult netauthresult-p netauthresult-state netauthresult-ok
+    netauthresult-code netauthresult-conn-id netauthresult-bytes-charged
     netauthresult-consumed-once netauthresult-consumed-grant-id netauthresult-policy
     net-init net-airplane-active? net-active-route net-has-data-route? net-transport-metered?
-    net-set-airplane-sw net-set-airplane-hw
-    net-set-wifi net-set-cellular net-set-bluetooth
+    net-set-airplane-sw net-set-airplane-hw net-set-wifi net-set-cellular net-set-bluetooth
     net-set-wifi-metered net-set-doze net-set-low-power net-set-data-saver
     net-sync-power-hints net-sync-policy net-sync-authority net-revoke-all-conns
     net-normalize-host net-normalize-pattern net-normalize-fw-deny-pattern
     net-host-allowed? net-ip-public? net-port-allowed?
-    net-app-count net-find-app net-register-app net-set-app-ports
-    net-remove-app net-reset-app-quota net-reset-billing
+    net-app-count net-find-app net-register-app net-set-app-ports net-remove-app
+    net-reset-app-quota net-reset-billing
     net-active-conn-count net-app-conn-count net-find-conn net-close-conn
     net-fw-rule-count net-add-fw-rule net-remove-fw-rule
     net-check-request net-check-connect net-eval-request net-eval-connect
-    net-evaluate-with-auth net-commit-with-auth
-    net-charge-conn net-redirect-conn
+    net-evaluate-with-auth net-commit-with-auth net-charge-conn net-redirect-conn
     net-policy-canon net-policy-hash net-policy-sha256)
 
   (import crypto :as cr)
@@ -115,278 +80,179 @@
   (import os.net_wl_access :as owl)
   (import browser.sec_url :as surl)
   (import os.power_thermal :as pt)
-  ;; Wi-Fi interface state 0: radio powered off.
+
+  ;; Compile-time macro helpers for fail-closed hygienic struct updaters.
+  (def- m-sym-in (fields kw)
+    (cond
+      ((null fields) nil)
+      ((eq kw (sym (cat ":" (str (car fields))))) t)
+      (t (m-sym-in (cdr fields) kw))))
+  (def- m-kv-check (kvs fields)
+    (cond
+      ((null kvs) t)
+      ((null (cdr kvs)) (error "struct-upd: odd keyword args"))
+      ((m-sym-in fields (car kvs)) (m-kv-check (cddr kvs) fields))
+      (t (error (cat "struct-upd: unknown field " (str (car kvs)))))))
+  (def- m-kv-get (kvs kw)
+    (cond
+      ((null kvs) nil)
+      ((eq (car kvs) kw) (cons t (cadr kvs)))
+      (t (m-kv-get (cddr kvs) kw))))
+  (def- m-struct-args (pfx fields kvs gs acc)
+    (if (null fields)
+      (reverse acc)
+      (let* ((f (car fields))
+             (hit (m-kv-get kvs (sym (cat ":" (str f)))))
+             (expr (if (null hit) (list (sym (cat pfx (str f))) gs) (cdr hit))))
+        (m-struct-args pfx (cdr fields) kvs gs (cons expr acc)))))
+  (def- m-struct-upd (ctor pfx fields src kvs gs)
+    (let ((_ok (m-kv-check kvs fields)))
+      (list 'let (list (list gs src)) (cons ctor (m-struct-args pfx fields kvs gs nil)))))
+  (defmacro upd-nps (st &rest kvs)
+    (m-struct-upd 'make-NetPolicyState "netpolicystate-"
+      '(wifi-state cell-state bt-state airplane-hw airplane-sw wifi-metered doze-active
+        low-power-active data-saver-active thermal-bg-suspended critical-shutdown-active
+        auth-locked auth-revocation-pending svc-net-quarantined apps quota-tombstones
+        evicted-quota-floor active-conns fw-rules next-conn-id next-fw-rule-id torn-down-count
+        allowed-count denied-count last-barrier-gen min-barrier-gen consumed-once-ids
+        consumed-once-floor)
+      st kvs `nps#))
+  (defmacro upd-app (a &rest kvs)
+    (m-struct-upd 'make-AppNetPolicy "appnetpolicy-"
+      '(app-id cap-mask quota-limit-bytes quota-used-bytes sandboxed allowlist port-allowlist)
+      a kvs `app#))
+  (defmacro upd-conn (c &rest kvs)
+    (m-struct-upd 'make-ActiveConn "activeconn-"
+      '(conn-id app-id endpoint resolved-ip port is-foreground session-epoch focus-epoch
+        auth-barrier-gen grant-id once-bound conn-metered route-kind redirect-hops bytes-charged)
+      c kvs `con#))
+
+  ;; Radio interface states, active route kinds, directions, firewall actions, and capability bits.
   (def WIFI-OFF () -> i64 0)
-  ;; Wi-Fi interface state 1: scanning for access points (no data route).
   (def WIFI-SCANNING () -> i64 1)
-  ;; Wi-Fi interface state 2: associated with active IP data route.
   (def WIFI-CONNECTED () -> i64 2)
-  ;; Cellular interface state 0: modem powered off.
   (def CELL-OFF () -> i64 0)
-  ;; Cellular interface state 1: registered idle (no packet data session).
   (def CELL-IDLE () -> i64 1)
-  ;; Cellular interface state 2: active metered packet data route.
   (def CELL-DATA-ACTIVE () -> i64 2)
-  ;; Bluetooth radio state 0: powered off.
   (def BT-OFF () -> i64 0)
-  ;; Bluetooth radio state 1: powered on.
   (def BT-ON () -> i64 1)
-  ;; Active data route kind 0: no data route available.
   (def ROUTE-NONE () -> i64 0)
-  ;; Active data route kind 1: Wi-Fi data route.
   (def ROUTE-WIFI () -> i64 1)
-  ;; Active data route kind 2: Cellular packet data route.
   (def ROUTE-CELLULAR () -> i64 2)
-  ;; Network request direction 1: outbound traffic initiated by an app.
   (def DIR-OUTBOUND () -> i64 1)
-  ;; Network request direction 2: inbound traffic delivered to an app.
   (def DIR-INBOUND () -> i64 2)
-  ;; Firewall rule action 0: explicitly deny matching traffic (wins ties fail-closed).
   (def FW-DENY () -> i64 0)
-  ;; Firewall rule action 1: explicitly permit matching traffic when strictly more specific than FW-DENY.
   (def FW-ALLOW () -> i64 1)
-  ;; Capability token bitmask 0: no network capability granted.
   (def CAP-NET-NONE () -> i64 0)
-  ;; Capability token bit 1: foreground network access permitted.
   (def CAP-NET-FG () -> i64 1)
-  ;; Capability token bit 2: background network access permitted.
   (def CAP-NET-BG () -> i64 2)
-  ;; Capability token bit 4: metered transport access permitted.
   (def CAP-NET-METERED () -> i64 4)
-  ;; Combined bitmask of all valid network capabilities (FG | BG | METERED).
   (def CAP-NET-ALL () -> i64 7)
-  ;; Maximum number of registered per-app network policies in the bounded table.
+  ;; Bounded table, hostname, quota (2^50 - 1), ID, redirect, and TCP/UDP port limits.
   (def MAX-NET-APPS () -> i64 64)
-  ;; Maximum number of unique normalized DNS allowlist patterns per sandboxed app.
   (def MAX-ALLOWLIST-ENTRIES () -> i64 32)
-  ;; Maximum number of explicit port allowlist entries per app.
   (def MAX-PORT-ALLOWLIST () -> i64 16)
-  ;; Maximum valid DNS hostname length per RFC 1035 (253 bytes).
   (def MAX-HOST-LEN () -> i64 253)
-  ;; Maximum safe byte quota and saturating counter ceiling (2^50 - 1, below 61-bit FX-MAX).
   (def MAX-QUOTA-BYTES () -> i64 1125899906842623)
-  ;; Fail-closed monotonic ceiling for connection and firewall rule IDs (2^50 - 1).
   (def MAX-ID () -> i64 1125899906842623)
-  ;; Global hard cap on concurrently tracked active network connections.
   (def MAX-ACTIVE-CONNS () -> i64 64)
-  ;; Per-app hard cap on concurrently tracked active network connections.
   (def MAX-APP-CONNS () -> i64 8)
-  ;; Hard cap on bounded firewall rules.
   (def MAX-FW-RULES () -> i64 64)
-  ;; Hard cap on tamper-proof usage tombstones retained across app removal until billing reset.
   (def MAX-TOMBSTONES () -> i64 128)
-  ;; Maximum allowed redirect hop count (0..5 inclusive).
   (def MAX-REDIRECT-HOPS () -> i64 5)
-  ;; Minimum valid TCP/UDP port number.
   (def MIN-PORT () -> i64 1)
-  ;; Maximum valid TCP/UDP port number.
   (def MAX-PORT () -> i64 65535)
-  ;; Decision code 0: request allowed and byte quota charged atomically.
+  ;; Decision codes (allow/deny) and control error codes.
   (def NET-ALLOW () -> i64 0)
-  ;; Decision code 1: hard denial because hardware or software Airplane Mode is active.
   (def DENY-AIRPLANE-MODE () -> i64 1)
-  ;; Decision code 2: denied because no data interface (Wi-Fi CONNECTED or Cell DATA-ACTIVE) is up.
   (def DENY-NO-ROUTE () -> i64 2)
-  ;; Decision code 3: fail-closed denial for an unregistered app id.
   (def DENY-UNKNOWN-APP () -> i64 3)
-  ;; Decision code 4: foreground request denied because app lacks CAP-NET-FG.
   (def DENY-NO-FG-CAP () -> i64 4)
-  ;; Decision code 5: background request denied because app lacks CAP-NET-BG.
   (def DENY-NO-BG-CAP () -> i64 5)
-  ;; Decision code 6: background request denied while Doze mode is active.
   (def DENY-DOZE-BG () -> i64 6)
-  ;; Decision code 7: background request denied while Low-Power mode is active.
   (def DENY-LOW-POWER-BG () -> i64 7)
-  ;; Decision code 8: background request denied while Data-Saver mode is active.
   (def DENY-DATA-SAVER-BG () -> i64 8)
-  ;; Decision code 9: metered request denied because app lacks CAP-NET-METERED.
   (def DENY-METERED-CAP () -> i64 9)
-  ;; Decision code 10: fail-closed denial because app byte quota is exhausted or insufficient.
   (def DENY-QUOTA-EXHAUSTED () -> i64 10)
-  ;; Decision code 11: denied because endpoint hostname failed strict DNS/SSRF validation.
   (def DENY-BAD-ENDPOINT () -> i64 11)
-  ;; Decision code 12: denied because sandboxed app endpoint is not permitted by its allowlist.
   (def DENY-ENDPOINT-BLOCKED () -> i64 12)
-  ;; Decision code 13: denied because requested byte count is <= 0 or exceeds MAX-QUOTA-BYTES.
   (def DENY-BAD-BYTES () -> i64 13)
-  ;; Decision code 14: denied because direction is neither DIR-OUTBOUND nor DIR-INBOUND.
   (def DENY-BAD-DIR () -> i64 14)
-  ;; Control error 15: invalid radio interface state or firewall action constant supplied.
   (def NET-ERR-INVALID-STATE () -> i64 15)
-  ;; Control error 16: cannot enable Wi-Fi, Cellular, or Bluetooth while Airplane Mode or shutdown is active.
   (def NET-ERR-AIRPLANE-MODE () -> i64 16)
-  ;; Control error 17: app network policy table is full (64 apps max).
   (def NET-ERR-APP-TABLE-FULL () -> i64 17)
-  ;; Control error 18: empty, oversized, non-printable-ASCII, or reserved "sys.*" app id rejected.
   (def NET-ERR-BAD-APP-ID () -> i64 18)
-  ;; Control error 19: capability bitmask outside [0, 7] rejected.
   (def NET-ERR-BAD-CAP-MASK () -> i64 19)
-  ;; Control error 20: quota limit outside [0, MAX-QUOTA-BYTES] rejected.
   (def NET-ERR-BAD-QUOTA () -> i64 20)
-  ;; Control error 21: allowlist exceeds 32 unique entries or contains a malformed/overbroad DNS pattern.
   (def NET-ERR-BAD-ALLOWLIST () -> i64 21)
-  ;; Control error 22: app id not present in network policy table.
   (def NET-ERR-APP-NOT-FOUND () -> i64 22)
-  ;; Decision code 23: all network traffic denied because PWR-CRITICAL-SHUTDOWN is active.
   (def DENY-CRITICAL-SHUTDOWN () -> i64 23)
-  ;; Decision code 24: background network traffic denied because thermal governor suspended bg jobs.
   (def DENY-THERMAL-BG () -> i64 24)
-  ;; Decision code 25: denied because live or latched host policy is locked.
   (def DENY-AUTH-LOCKED () -> i64 25)
-  ;; Decision code 26: denied because live or latched host policy has a pending/stale revocation barrier.
   (def DENY-AUTH-REVOKED () -> i64 26)
-  ;; Decision code 27: denied because network service is quarantined in live or latched host policy.
   (def DENY-SVC-QUARANTINED () -> i64 27)
-  ;; Decision code 28: denied because app lacks a live CAP-NETWORK grant in current epochs.
   (def DENY-NO-AUTH-GRANT () -> i64 28)
-  ;; Decision code 29: denied because caller claimed foreground for an app not in trusted foreground.
   (def DENY-NOT-FOREGROUND () -> i64 29)
-  ;; Decision code 30: denied because resolved IP is private, loopback, link-local, mapped, or non-public.
   (def DENY-SSRF-IP () -> i64 30)
-  ;; Decision code 31: denied because port is outside [1, 65535].
   (def DENY-BAD-PORT () -> i64 31)
-  ;; Decision code 32: denied because port is not permitted by standard policy or app port allowlist.
   (def DENY-PORT-BLOCKED () -> i64 32)
-  ;; Decision code 33: denied because redirect-hop is negative or exceeds MAX-REDIRECT-HOPS (5).
   (def DENY-TOO-MANY-REDIRECTS () -> i64 33)
-  ;; Decision code 34: denied by an active firewall deny rule.
   (def DENY-FIREWALL () -> i64 34)
-  ;; Decision code 35: denied because global (64) or per-app (8) active connection cap is reached.
   (def DENY-CONN-LIMIT () -> i64 35)
-  ;; Control error 36: bounded firewall rule table is full (64 rules max).
   (def NET-ERR-FW-FULL () -> i64 36)
-  ;; Control error 37: firewall rule id not found.
   (def NET-ERR-FW-NOT-FOUND () -> i64 37)
-  ;; Control error 38: active connection id not found or owned by another app.
   (def NET-ERR-CONN-NOT-FOUND () -> i64 38)
-  ;; Control error 39: port allowlist exceeds 16 entries or contains a port outside [1, 65535].
   (def NET-ERR-BAD-PORT-LIST () -> i64 39)
-  ;; Control error 40: retained for compatibility (net-remove-app evicts lowest-spent tombstone instead of blocking).
   (def NET-ERR-TOMBSTONE-FULL () -> i64 40)
-  ;; Control error 41: fail-closed rejection because next-conn-id or next-fw-rule-id reached MAX-ID ceiling.
   (def NET-ERR-ID-EXHAUSTED () -> i64 41)
+
   ;; Per-app capability policy, byte quota ledger, sorted DNS allowlist, and optional port allowlist.
   (struct AppNetPolicy
-    (app-id str)
-    (cap-mask i64)
-    (quota-limit-bytes i64)
-    (quota-used-bytes i64)
-    (sandboxed bool)
-    (allowlist (list str))
-    (port-allowlist (list i64)))
+    (app-id str) (cap-mask i64) (quota-limit-bytes i64) (quota-used-bytes i64)
+    (sandboxed bool) (allowlist (list str)) (port-allowlist (list i64)))
   ;; Usage tombstone retaining spent bytes across app removal until explicit billing reset.
-  (struct QuotaTombstone
-    (app-id str)
-    (used-bytes i64))
-  ;; Tracked live network connection bound to authority epochs, barrier-gen, grant/LIFE-ONCE, metering, route, and redirects.
+  (struct QuotaTombstone (app-id str) (used-bytes i64))
+  ;; Tracked live network connection bound to authority epochs, barrier-gen, grant/LIFE-ONCE, route, and redirects.
   (struct ActiveConn
-    (conn-id i64)
-    (app-id str)
-    (endpoint str)
-    (resolved-ip str)
-    (port i64)
-    (is-foreground bool)
-    (session-epoch i64)
-    (focus-epoch i64)
-    (auth-barrier-gen i64)
-    (grant-id i64)
-    (once-bound bool)
-    (conn-metered bool)
-    (route-kind i64)
-    (redirect-hops i64)
-    (bytes-charged i64))
+    (conn-id i64) (app-id str) (endpoint str) (resolved-ip str) (port i64) (is-foreground bool)
+    (session-epoch i64) (focus-epoch i64) (auth-barrier-gen i64) (grant-id i64) (once-bound bool)
+    (conn-metered bool) (route-kind i64) (redirect-hops i64) (bytes-charged i64))
   ;; Bounded firewall rule matching global ("*") or per-app traffic by normalized host pattern and port.
   (struct FirewallRule
-    (rule-id i64)
-    (app-id str)
-    (host-pattern str)
-    (port i64)
-    (action i64))
+    (rule-id i64) (app-id str) (host-pattern str) (port i64) (action i64))
   ;; Basic inbound or outbound network access request evaluated against NetPolicyState.
   (struct NetRequest
-    (app-id str)
-    (direction i64)
-    (is-foreground bool)
-    (req-metered bool)
-    (byte-count i64)
-    (endpoint str))
+    (app-id str) (direction i64) (is-foreground bool) (req-metered bool)
+    (byte-count i64) (endpoint str))
   ;; Full connection request carrying port, resolved IPv4/IPv6 literal, and redirect hop counter.
   (struct NetConnectReq
-    (app-id str)
-    (direction i64)
-    (is-foreground bool)
-    (req-metered bool)
-    (byte-count i64)
-    (endpoint str)
-    (port i64)
-    (resolved-ip str)
-    (redirect-hop i64))
+    (app-id str) (direction i64) (is-foreground bool) (req-metered bool) (byte-count i64)
+    (endpoint str) (port i64) (resolved-ip str) (redirect-hop i64))
   ;; Pure deterministic state of radio interfaces, kill-switches, latched authority fences, conns, firewall, and apps.
   (struct NetPolicyState
-    (wifi-state i64)
-    (cell-state i64)
-    (bt-state i64)
-    (airplane-hw bool)
-    (airplane-sw bool)
-    (wifi-metered bool)
-    (doze-active bool)
-    (low-power-active bool)
-    (data-saver-active bool)
-    (thermal-bg-suspended bool)
-    (critical-shutdown-active bool)
-    (auth-locked bool)
-    (auth-revocation-pending bool)
-    (svc-net-quarantined bool)
-    (apps (list AppNetPolicy))
-    (quota-tombstones (list QuotaTombstone))
-    (evicted-quota-floor i64)
-    (active-conns (list ActiveConn))
-    (fw-rules (list FirewallRule))
-    (next-conn-id i64)
-    (next-fw-rule-id i64)
-    (torn-down-count i64)
-    (allowed-count i64)
-    (denied-count i64)
-    (last-barrier-gen i64)
-    (min-barrier-gen i64)
-    (consumed-once-ids (list i64))
-    (consumed-once-floor i64))
+    (wifi-state i64) (cell-state i64) (bt-state i64) (airplane-hw bool) (airplane-sw bool)
+    (wifi-metered bool) (doze-active bool) (low-power-active bool) (data-saver-active bool)
+    (thermal-bg-suspended bool) (critical-shutdown-active bool) (auth-locked bool)
+    (auth-revocation-pending bool) (svc-net-quarantined bool) (apps (list AppNetPolicy))
+    (quota-tombstones (list QuotaTombstone)) (evicted-quota-floor i64)
+    (active-conns (list ActiveConn)) (fw-rules (list FirewallRule))
+    (next-conn-id i64) (next-fw-rule-id i64) (torn-down-count i64) (allowed-count i64)
+    (denied-count i64) (last-barrier-gen i64) (min-barrier-gen i64)
+    (consumed-once-ids (list i64)) (consumed-once-floor i64))
   ;; Structured return tuple from network control and legacy decision transitions.
-  (struct NetResult
-    (state NetPolicyState)
-    (code i64)
-    (allowed bool))
+  (struct NetResult (state NetPolicyState) (code i64) (allowed bool))
   ;; Live authority grant entry binding an app-id to its exact active grant-id and grant-once lifetime.
-  (struct NetLiveGrant
-    (app-id str)
-    (grant-id i64)
-    (grant-once bool))
-  ;; Host-agnostic authority context passed by any OS broker for network admission and streaming.
-  ;; grant-app-id binds the active grant strictly to one target app so one app's consent cannot cross apps.
+  (struct NetLiveGrant (app-id str) (grant-id i64) (grant-once bool))
+  ;; Host-agnostic authority context passed by any OS broker (grant-app-id scopes grant to one app).
   (struct NetAuthPolicy
-    (locked bool)
-    (revocation-pending bool)
-    (svc-net-quarantined bool)
-    (foreground-app str)
-    (has-net-grant bool)
-    (grant-app-id str)
-    (grant-id i64)
-    (grant-once bool)
-    (focus-epoch i64)
-    (session-epoch i64)
-    (barrier-gen i64))
+    (locked bool) (revocation-pending bool) (svc-net-quarantined bool) (foreground-app str)
+    (has-net-grant bool) (grant-app-id str) (grant-id i64) (grant-once bool)
+    (focus-epoch i64) (session-epoch i64) (barrier-gen i64))
   ;; Structured return tuple from authority-bound connection admission, byte charging, and redirects.
-  ;; One-shot consumption is cleared on policy and reported in (consumed-once, consumed-grant-id);
-  ;; the host broker MUST commit consumption before acting and dial the exact vetted resolved-ip.
   (struct NetAuthResult
-    (state NetPolicyState)
-    (ok bool)
-    (code i64)
-    (conn-id i64)
-    (bytes-charged i64)
-    (consumed-once bool)
-    (consumed-grant-id i64)
-    (policy NetAuthPolicy))
+    (state NetPolicyState) (ok bool) (code i64) (conn-id i64) (bytes-charged i64)
+    (consumed-once bool) (consumed-grant-id i64) (policy NetAuthPolicy))
+
   ;; Tail-recursive dual-lane 56-bit FNV-1a hash over bytes s[i..n).
   (def- str-fnv56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
     (if (fx>= i n)
@@ -396,36 +262,41 @@
              (x2 (fxand (fx* (fxxor h2 (fx+ b 17)) 16777619) 4294967295)))
         (str-fnv56-loop s (fx+ i 1) n x1 x2))))
   ;; Compute a deterministic non-negative 56-bit dual-lane FNV-1a digest of byte string s.
-  (def- str-fnv1a-56 ((s str)) -> i64
-    (str-fnv56-loop s 0 (len s) 2166136261 2463534242))
+  (def- str-fnv1a-56 ((s str)) -> i64 (str-fnv56-loop s 0 (len s) 2166136261 2463534242))
 
   ;; Saturating non-negative addition capped at MAX-QUOTA-BYTES (2^50 - 1) below 61-bit FX-MAX.
   (def- sat-add ((a i64) (b i64)) -> i64
     (let ((mx (MAX-QUOTA-BYTES)))
-      (cond
-        ((fx<= b 0) a)
-        ((fx>= a mx) mx)
-        ((fx> b (fx- mx a)) mx)
-        (t (fx+ a b)))))
+      (cond ((fx<= b 0) a) ((fx>= a mx) mx) ((fx> b (fx- mx a)) mx) (t (fx+ a b)))))
   ;; Return the larger of two i64 values.
-  (def- max-i64 ((a i64) (b i64)) -> i64
-    (if (fx> a b) a b))
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Generic tail-recursive list filter keeping elements matching pred in original order.
+  (def- (filter-loop a) ((xs (list a)) (pred (fn (a) bool !pure)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (reverse acc))
+      ((funcall pred (car xs)) (filter-loop (cdr xs) pred (cons (car xs) acc)))
+      (t (filter-loop (cdr xs) pred acc))))
+  ;; Keep elements of xs satisfying pred.
+  (def- (keep-if a) ((xs (list a)) (pred (fn (a) bool !pure))) -> (list a)
+    (filter-loop xs pred nil))
+  ;; Return first element of xs satisfying pred, or nil.
+  (def- (find-if a) ((xs (list a)) (pred (fn (a) bool !pure))) -> (? a)
+    (cond ((null xs) nil) ((funcall pred (car xs)) (car xs)) (t (find-if (cdr xs) pred))))
+  ;; True when any element of xs satisfies pred.
+  (def- (any-if? a) ((xs (list a)) (pred (fn (a) bool !pure))) -> bool
+    (not (null (find-if xs pred))))
+
   ;; Tail-recursive check verifying every byte in s is printable ASCII [32, 126].
   (def- printable-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((let ((c (byte s i))) (and (fx>= c 32) (fx<= c 126)))
-       (printable-loop s (fx+ i 1) n))
+      ((let ((c (byte s i))) (and (fx>= c 32) (fx<= c 126))) (printable-loop s (fx+ i 1) n))
       (t nil)))
-  ;; True when every byte of s is printable ASCII [32, 126].
-  (def- printable-ascii? ((s str)) -> bool
-    (printable-loop s 0 (len s)))
-  ;; True when app-id is non-empty, <= 128 bytes, strictly printable ASCII, and not in reserved "sys.*" namespace.
+  ;; True when app-id is non-empty, <= 128 bytes, printable ASCII, and not in reserved "sys.*" namespace.
   (def- valid-app-id? ((app-id str)) -> bool
-    (and (fx> (len app-id) 0)
-         (fx<= (len app-id) 128)
-         (printable-ascii? app-id)
-         (not (pt/pt-reserved-sys-prefix? app-id))))
+    (and (fx> (len app-id) 0) (fx<= (len app-id) 128)
+         (printable-loop app-id 0 (len app-id)) (not (pt/pt-reserved-sys-prefix? app-id))))
   ;; Lexicographic byte comparison returning true iff string a < string b.
   (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
     (cond
@@ -436,20 +307,13 @@
       ((fx> (byte a i) (byte b i)) nil)
       (t (str-lt-loop a b (fx+ i 1) na nb))))
   ;; True when string a precedes string b in canonical ASCII byte order.
-  (def- str-lt? ((a str) (b str)) -> bool
-    (str-lt-loop a b 0 (len a) (len b)))
+  (def- str-lt? ((a str) (b str)) -> bool (str-lt-loop a b 0 (len a) (len b)))
   ;; True when integer x occurs in integer list xs.
   (def- mem-i64? ((x i64) (xs (list i64))) -> bool
-    (cond
-      ((null xs) nil)
-      ((fx= x (car xs)) t)
-      (t (mem-i64? x (cdr xs)))))
+    (any-if? xs (lambda (v) (fx= x v))))
   ;; True when string s occurs in string list xs.
   (def- mem-str? ((s str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal s (car xs)) t)
-      (t (mem-str? s (cdr xs)))))
+    (any-if? xs (lambda (v) (equal s v))))
   ;; Insert string s into sorted list xs without duplicates.
   (def- insert-str-sorted-dedup ((xs (list str)) (s str)) -> (list str)
     (cond
@@ -464,6 +328,7 @@
       ((fx= x (car xs)) xs)
       ((fx< x (car xs)) (cons x xs))
       (t (cons (car xs) (insert-i64-sorted-dedup (cdr xs) x)))))
+
   ;; Construct an initial NetPolicyState with all radios OFF, Airplane Mode OFF, and empty tables.
   (def net-init () -> NetPolicyState
     (make-NetPolicyState 0 0 0 nil nil nil nil nil nil nil nil nil nil nil nil nil 0 nil nil
@@ -475,7 +340,6 @@
   (def- rf-radio-clear? ((st NetPolicyState)) -> bool
     (owl/os-wl-rfkill-clear-p (if (net-airplane-active? st) 1 0) 0 0
                               (if (netpolicystate-critical-shutdown-active st) 1 0)))
-
   ;; Return the active preferred data route: ROUTE-WIFI (1), ROUTE-CELLULAR (2), or ROUTE-NONE (0).
   (def net-active-route ((st NetPolicyState)) -> i64
     (cond
@@ -484,100 +348,53 @@
       ((fx= (netpolicystate-cell-state st) 2) 2)
       (t 0)))
   ;; True when Airplane Mode and shutdown are OFF and at least one data interface is up.
-  (def net-has-data-route? ((st NetPolicyState)) -> bool
-    (not (fx= (net-active-route st) 0)))
+  (def net-has-data-route? ((st NetPolicyState)) -> bool (not (fx= (net-active-route st) 0)))
   ;; True when the active preferred data transport is metered (metered Wi-Fi, or Cellular).
   (def net-transport-metered? ((st NetPolicyState)) -> bool
     (let ((rt (net-active-route st)))
-      (cond
-        ((fx= rt 1) (netpolicystate-wifi-metered st))
-        ((fx= rt 2) t)
-        (t nil))))
-  ;; Drop all background active connections, returning only foreground connections.
-  (def- keep-fg-conns ((xs (list ActiveConn)) (acc (list ActiveConn))) -> (list ActiveConn)
-    (cond
-      ((null xs) (reverse acc))
-      ((activeconn-is-foreground (car xs)) (keep-fg-conns (cdr xs) (cons (car xs) acc)))
-      (t (keep-fg-conns (cdr xs) acc))))
-  ;; Retain only active connections bound to the current route-kind (tears down stale route conns on fallback).
-  (def- keep-route-conns ((xs (list ActiveConn)) (cur-route i64) (acc (list ActiveConn))) -> (list ActiveConn)
-    (cond
-      ((null xs) (reverse acc))
-      ((fx= (activeconn-route-kind (car xs)) cur-route)
-       (keep-route-conns (cdr xs) cur-route (cons (car xs) acc)))
-      (t (keep-route-conns (cdr xs) cur-route acc))))
-  ;; Drop all active connections owned by app-id.
-  (def- drop-app-conns ((xs (list ActiveConn)) (app-id str) (acc (list ActiveConn))) -> (list ActiveConn)
-    (cond
-      ((null xs) (reverse acc))
-      ((equal (activeconn-app-id (car xs)) app-id) (drop-app-conns (cdr xs) app-id acc))
-      (t (drop-app-conns (cdr xs) app-id (cons (car xs) acc)))))
-  ;; Rebuild NetPolicyState replacing only active-conns and torn-down-count.
-  (def- with-conns ((st NetPolicyState) (conns (list ActiveConn)) (dropped i64)) -> NetPolicyState
-    (with-tables st (netpolicystate-apps st) (netpolicystate-quota-tombstones st)
-                 (netpolicystate-evicted-quota-floor st) conns (netpolicystate-next-conn-id st)
-                 (sat-add (netpolicystate-torn-down-count st) dropped)
-                 (netpolicystate-allowed-count st) (netpolicystate-denied-count st)))
+      (cond ((fx= rt 1) (netpolicystate-wifi-metered st)) ((fx= rt 2) t) (t nil))))
+
   ;; Replace active-conns with pruned list kept, recording dropped count if any were torn down.
   (def- apply-prune ((st NetPolicyState) (kept (list ActiveConn))) -> NetPolicyState
     (let ((dropped (fx- (len (netpolicystate-active-conns st)) (len kept))))
-      (if (fx= dropped 0) st (with-conns st kept dropped))))
+      (if (fx= dropped 0)
+        st
+        (upd-nps st :active-conns kept
+                    :torn-down-count (sat-add (netpolicystate-torn-down-count st) dropped)))))
   ;; Immediately tear down ALL active connections in st, recording the count in torn-down-count.
   (def- teardown-all-conns ((st NetPolicyState)) -> NetPolicyState
-    (let ((n (len (netpolicystate-active-conns st))))
-      (if (fx= n 0) st (with-conns st nil n))))
-  ;; Immediately tear down all background active connections in st.
-  (def- teardown-bg-conns ((st NetPolicyState)) -> NetPolicyState
-    (apply-prune st (keep-fg-conns (netpolicystate-active-conns st) nil)))
+    (apply-prune st nil))
   ;; Tear down active connections bound to a route that is no longer active (e.g., Wi-Fi -> Cellular fallback).
   (def- teardown-wrong-route-conns ((st NetPolicyState)) -> NetPolicyState
-    (let ((cur-route (net-active-route st)))
-      (if (fx= cur-route 0)
+    (let ((rt (net-active-route st)))
+      (if (fx= rt 0)
         (teardown-all-conns st)
-        (apply-prune st (keep-route-conns (netpolicystate-active-conns st) cur-route nil)))))
-  ;; Drop active connections requiring CAP-NET-METERED (via transport or conn-metered) when app lacks it.
-  (def- keep-metered-conns ((xs (list ActiveConn)) (apps (list AppNetPolicy)) (transport-met? bool)
-                            (acc (list ActiveConn))) -> (list ActiveConn)
-    (if (null xs)
-      (reverse acc)
-      (let* ((c (car xs))
-             (needs-met? (or transport-met? (activeconn-conn-metered c)))
-             (app (find-app-loop apps (activeconn-app-id c)))
-             (ok? (or (not needs-met?)
-                      (and (not (null app)) (not (fx= (fxand (appnetpolicy-cap-mask app) 4) 0))))))
-        (keep-metered-conns (cdr xs) apps transport-met? (if ok? (cons c acc) acc)))))
+        (apply-prune st (keep-if (netpolicystate-active-conns st)
+                                 (lambda (c) (fx= (activeconn-route-kind c) rt)))))))
   ;; Tear down active connections whose app lacks CAP-NET-METERED when route or conn-metered is metered.
   (def- teardown-unmetered-conns ((st NetPolicyState)) -> NetPolicyState
-    (apply-prune st (keep-metered-conns (netpolicystate-active-conns st)
-                                        (netpolicystate-apps st) (net-transport-metered? st) nil)))
-  ;; Rebuild NetPolicyState replacing only radio states and airplane flags, tearing down invalidated
-  ;; and wrong-route connections (including Wi-Fi -> Cellular fallback).
+    (let ((apps (netpolicystate-apps st))
+          (tmet (net-transport-metered? st)))
+      (apply-prune st
+        (keep-if (netpolicystate-active-conns st)
+          (lambda (c)
+            (or (not (or tmet (activeconn-conn-metered c)))
+                (let ((app (find-app-loop apps (activeconn-app-id c))))
+                  (and (not (null app))
+                       (not (fx= (fxand (appnetpolicy-cap-mask app) 4) 0))))))))))
+
+  ;; Rebuild NetPolicyState replacing radio states and airplane flags, tearing down invalidated conns.
   (def- with-radios ((st NetPolicyState) (w i64) (c i64) (b i64) (ahw bool) (asw bool)) -> NetPolicyState
-    (let* ((st1 (make-NetPolicyState
-                  w c b ahw asw
-                  (netpolicystate-wifi-metered st)
-                  (netpolicystate-doze-active st) (netpolicystate-low-power-active st)
-                  (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-                  (netpolicystate-critical-shutdown-active st)
-                  (netpolicystate-auth-locked st) (netpolicystate-auth-revocation-pending st)
-                  (netpolicystate-svc-net-quarantined st)
-                  (netpolicystate-apps st) (netpolicystate-quota-tombstones st)
-                  (netpolicystate-evicted-quota-floor st)
-                  (netpolicystate-active-conns st) (netpolicystate-fw-rules st)
-                  (netpolicystate-next-conn-id st) (netpolicystate-next-fw-rule-id st)
-                  (netpolicystate-torn-down-count st)
-                  (netpolicystate-allowed-count st) (netpolicystate-denied-count st)
-                  (netpolicystate-last-barrier-gen st) (netpolicystate-min-barrier-gen st)
-                  (netpolicystate-consumed-once-ids st) (netpolicystate-consumed-once-floor st)))
-           (st2 (teardown-wrong-route-conns st1)))
-      (teardown-unmetered-conns st2)))
+    (teardown-unmetered-conns
+      (teardown-wrong-route-conns
+        (upd-nps st :wifi-state w :cell-state c :bt-state b :airplane-hw ahw :airplane-sw asw))))
   ;; Apply updated hardware/software Airplane Mode flags, forcing all radios OFF when either is ON.
   (def- apply-airplane ((st NetPolicyState) (ahw bool) (asw bool)) -> NetPolicyState
     (let ((eff (or ahw asw)))
       (with-radios st (if eff 0 (netpolicystate-wifi-state st))
                    (if eff 0 (netpolicystate-cell-state st))
                    (if eff 0 (netpolicystate-bt-state st)) ahw asw)))
-  ;; Set software Airplane Mode; enabling forces all radios OFF and immediately tears down active connections.
+  ;; Set software Airplane Mode; enabling forces all radios OFF and tears down active connections.
   (def net-set-airplane-sw ((st NetPolicyState) (on bool)) -> NetPolicyState
     (apply-airplane st (netpolicystate-airplane-hw st) on))
   ;; Set hardware RF Airplane Mode kill-switch; enabling forces all radios OFF and tears down connections.
@@ -598,59 +415,40 @@
   ;; Transition Bluetooth state (OFF/ON); refuses ON while RF-kill or shutdown is active.
   (def net-set-bluetooth ((st NetPolicyState) (bstate i64)) -> NetResult
     (set-radio-checked st bstate 1 (netpolicystate-wifi-state st) (netpolicystate-cell-state st) bstate))
-  ;; Rebuild NetPolicyState replacing restriction flags and tearing down invalidated active connections.
-  (def- with-flags ((st NetPolicyState) (wm bool) (dz bool) (lp bool) (ds bool)
-                    (tbg bool) (shut bool)) -> NetPolicyState
-    (let* ((st1 (make-NetPolicyState
-                  (if shut 0 (netpolicystate-wifi-state st))
-                  (if shut 0 (netpolicystate-cell-state st))
-                  (if shut 0 (netpolicystate-bt-state st))
-                  (netpolicystate-airplane-hw st) (netpolicystate-airplane-sw st)
-                  wm dz lp ds tbg shut
-                  (netpolicystate-auth-locked st) (netpolicystate-auth-revocation-pending st)
-                  (netpolicystate-svc-net-quarantined st)
-                  (netpolicystate-apps st) (netpolicystate-quota-tombstones st)
-                  (netpolicystate-evicted-quota-floor st)
-                  (netpolicystate-active-conns st) (netpolicystate-fw-rules st)
-                  (netpolicystate-next-conn-id st) (netpolicystate-next-fw-rule-id st)
-                  (netpolicystate-torn-down-count st)
-                  (netpolicystate-allowed-count st) (netpolicystate-denied-count st)
-                  (netpolicystate-last-barrier-gen st) (netpolicystate-min-barrier-gen st)
-                  (netpolicystate-consumed-once-ids st) (netpolicystate-consumed-once-floor st)))
-           (st2 (cond
-                  (shut (teardown-all-conns st1))
-                  ((or dz lp ds tbg) (teardown-bg-conns st1))
-                  (t st1))))
-      (teardown-unmetered-conns st2)))
+
+  ;; Apply restriction flags on st, forcing radios OFF on shutdown and tearing down invalidated conns.
+  (def- finalize-flags ((st1 NetPolicyState)) -> NetPolicyState
+    (let* ((shut (netpolicystate-critical-shutdown-active st1))
+           (bg-off (or (netpolicystate-doze-active st1) (netpolicystate-low-power-active st1)
+                       (netpolicystate-data-saver-active st1) (netpolicystate-thermal-bg-suspended st1)))
+           (st2 (if shut (upd-nps st1 :wifi-state 0 :cell-state 0 :bt-state 0) st1))
+           (st3 (cond
+                  (shut (teardown-all-conns st2))
+                  (bg-off (apply-prune st2 (keep-if (netpolicystate-active-conns st2)
+                                                    (lambda (c) (activeconn-is-foreground c)))))
+                  (t st2))))
+      (teardown-unmetered-conns st3)))
   ;; Set whether the current Wi-Fi association is marked metered.
   (def net-set-wifi-metered ((st NetPolicyState) (metered bool)) -> NetPolicyState
-    (with-flags st metered (netpolicystate-doze-active st) (netpolicystate-low-power-active st)
-                (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-                (netpolicystate-critical-shutdown-active st)))
-  ;; Toggle Doze background-network restriction flag (tears down background active connections when ON).
+    (finalize-flags (upd-nps st :wifi-metered metered)))
+  ;; Toggle Doze background-network restriction flag (tears down background conns when ON).
   (def net-set-doze ((st NetPolicyState) (on bool)) -> NetPolicyState
-    (with-flags st (netpolicystate-wifi-metered st) on (netpolicystate-low-power-active st)
-                (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-                (netpolicystate-critical-shutdown-active st)))
-  ;; Toggle Low-Power background-network restriction flag (tears down background connections when ON).
+    (finalize-flags (upd-nps st :doze-active on)))
+  ;; Toggle Low-Power background-network restriction flag (tears down background conns when ON).
   (def net-set-low-power ((st NetPolicyState) (on bool)) -> NetPolicyState
-    (with-flags st (netpolicystate-wifi-metered st) (netpolicystate-doze-active st) on
-                (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-                (netpolicystate-critical-shutdown-active st)))
-  ;; Toggle Data-Saver background-network restriction flag (tears down background connections when ON).
+    (finalize-flags (upd-nps st :low-power-active on)))
+  ;; Toggle Data-Saver background-network restriction flag (tears down background conns when ON).
   (def net-set-data-saver ((st NetPolicyState) (on bool)) -> NetPolicyState
-    (with-flags st (netpolicystate-wifi-metered st) (netpolicystate-doze-active st)
-                (netpolicystate-low-power-active st) on (netpolicystate-thermal-bg-suspended st)
-                (netpolicystate-critical-shutdown-active st)))
-  ;; Synchronize Doze, Low-Power, thermal background suspension (THERM-HOT+), and PWR-CRITICAL-SHUTDOWN
-  ;; directly from a live PowerThermalState, tearing down affected active connections immediately.
+    (finalize-flags (upd-nps st :data-saver-active on)))
+  ;; Synchronize Doze, Low-Power, thermal bg suspension, and PWR-CRITICAL-SHUTDOWN from PowerThermalState.
   (def net-sync-power-hints ((st NetPolicyState) (pt-st pt/PowerThermalState)) -> NetPolicyState
-    (let ((doze-on (fx>= (pt/powerthermalstate-power-state pt-st) (pt/PWR-DOZE)))
-          (lp-on (pt/pt-low-power-active? pt-st))
-          (tbg-on (pt/pt-bg-jobs-suspended? pt-st))
-          (shut-on (fx= (pt/powerthermalstate-power-state pt-st) (pt/PWR-CRITICAL-SHUTDOWN))))
-      (with-flags st (netpolicystate-wifi-metered st) doze-on lp-on
-                  (netpolicystate-data-saver-active st) tbg-on shut-on)))
+    (finalize-flags
+      (upd-nps st
+        :doze-active (fx>= (pt/powerthermalstate-power-state pt-st) (pt/PWR-DOZE))
+        :low-power-active (pt/pt-low-power-active? pt-st)
+        :thermal-bg-suspended (pt/pt-bg-jobs-suspended? pt-st)
+        :critical-shutdown-active (fx= (pt/powerthermalstate-power-state pt-st) (pt/PWR-CRITICAL-SHUTDOWN)))))
+
   ;; True when barrier-gen regresses behind max(min-barrier-gen, last-barrier-gen).
   (def- barrier-stale? ((st NetPolicyState) (bgen i64)) -> bool
     (fx< bgen (max-i64 (netpolicystate-min-barrier-gen st) (netpolicystate-last-barrier-gen st))))
@@ -659,32 +457,13 @@
     (or (fx<= gid (netpolicystate-consumed-once-floor st))
         (mem-i64? gid (netpolicystate-consumed-once-ids st))))
   ;; Record consumed one-shot grant gid in bounded sorted list (max 64) with monotonic eviction floor.
-  (def- record-once-grant ((ids (list i64)) (fl i64) (gid i64)) -> (list any)
+  (def- record-once-grant ((ids (list i64)) (fl i64) (gid i64)) -> (tuple (list i64) i64)
     (if (or (fx<= gid fl) (mem-i64? gid ids))
-      (list ids fl)
+      (vec ids fl)
       (let ((ins (insert-i64-sorted-dedup ids gid)))
-        (if (fx<= (len ins) 64)
-          (list ins fl)
-          (list (cdr ins) (max-i64 fl (car ins)))))))
-  ;; Rebuild NetPolicyState replacing authority fence booleans and barrier-gen watermarks.
-  (def- with-fences ((st NetPolicyState) (lck bool) (rev bool) (qnet bool)
-                     (lbgen i64) (mbgen i64)) -> NetPolicyState
-    (make-NetPolicyState
-      (netpolicystate-wifi-state st) (netpolicystate-cell-state st)
-      (netpolicystate-bt-state st) (netpolicystate-airplane-hw st)
-      (netpolicystate-airplane-sw st) (netpolicystate-wifi-metered st)
-      (netpolicystate-doze-active st) (netpolicystate-low-power-active st)
-      (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-      (netpolicystate-critical-shutdown-active st) lck rev qnet
-      (netpolicystate-apps st) (netpolicystate-quota-tombstones st)
-      (netpolicystate-evicted-quota-floor st)
-      (netpolicystate-active-conns st) (netpolicystate-fw-rules st)
-      (netpolicystate-next-conn-id st) (netpolicystate-next-fw-rule-id st)
-      (netpolicystate-torn-down-count st)
-      (netpolicystate-allowed-count st) (netpolicystate-denied-count st)
-      lbgen mbgen (netpolicystate-consumed-once-ids st) (netpolicystate-consumed-once-floor st)))
-  ;; Single-pass check verifying ActiveConn c against live-grants (exact grant-id & grant-once match,
-  ;; rejecting ambiguous duplicate entries for c's app-id).
+        (if (fx<= (len ins) 64) (vec ins fl) (vec (cdr ins) (max-i64 fl (car ins)))))))
+
+  ;; Single-pass check verifying ActiveConn c against live-grants (exact grant-id & grant-once match).
   (def- conn-grant-loop ((xs (list NetLiveGrant)) (c ActiveConn) (seen i64) (matched bool)) -> bool
     (cond
       ((null xs) (if (fx= seen 0) (activeconn-once-bound c) (and (fx= seen 1) matched)))
@@ -694,14 +473,9 @@
                           (and (fx= (netlivegrant-grant-id g) (activeconn-grant-id c))
                                (equal (netlivegrant-grant-once g) (activeconn-once-bound c))))))
       (t (conn-grant-loop (cdr xs) c seen matched))))
-  ;; True iff ActiveConn c matches the exact live grant-id and grant-once lifetime in live-grants.
-  (def- conn-grant-valid? ((c ActiveConn) (live-grants (list NetLiveGrant))) -> bool
-    (and (fx> (activeconn-grant-id c) 0)
-         (conn-grant-loop live-grants c 0 nil)))
   ;; True iff ActiveConn c matches single-app NetAuthPolicy grant-app-id, grant-id, and grant-once.
   (def- conn-matches-auth? ((c ActiveConn) (auth NetAuthPolicy)) -> bool
-    (let ((gid (activeconn-grant-id c))
-          (aid (activeconn-app-id c)))
+    (let ((gid (activeconn-grant-id c)) (aid (activeconn-app-id c)))
       (cond
         ((fx<= gid 0) nil)
         ((netauthpolicy-has-net-grant auth)
@@ -714,39 +488,33 @@
                   (equal (netauthpolicy-grant-app-id auth) aid))
               (fx= (netauthpolicy-grant-id auth) 0)
               (not (netauthpolicy-grant-once auth)))))))
-  ;; Filter active connections against live epochs, barrier-gen, foreground app, and exact live-grants.
-  (def- prune-conns-with-policy ((xs (list ActiveConn)) (fg-app str) (fep i64) (sep i64)
-                                 (bgen i64) (live-grants (list NetLiveGrant))
-                                 (acc (list ActiveConn))) -> (list ActiveConn)
-    (if (null xs)
-      (reverse acc)
-      (let* ((c (car xs))
-             (aid (activeconn-app-id c))
-             (valid? (and (fx= (activeconn-session-epoch c) sep)
-                          (fx= (activeconn-focus-epoch c) fep)
-                          (fx= (activeconn-auth-barrier-gen c) bgen)
-                          (conn-grant-valid? c live-grants)
-                          (or (not (activeconn-is-foreground c))
-                              (equal fg-app aid)))))
-        (prune-conns-with-policy (cdr xs) fg-app fep sep bgen live-grants
-                                 (if valid? (cons c acc) acc)))))
+  ;; Shared fence latch + active connection pruning by epoch, barrier-gen, foreground, and grant predicate.
+  (def- sync-fences-and-prune ((st NetPolicyState) (lck bool) (rev-in bool) (qnet bool)
+                               (fg-app str) (fep i64) (sep i64) (bgen i64)
+                               (grant-ok-fn (fn (ActiveConn) bool !pure))) -> NetPolicyState
+    (let* ((eff-rev (or rev-in (barrier-stale? st bgen)))
+           (st-f (upd-nps st :auth-locked lck :auth-revocation-pending eff-rev
+                             :svc-net-quarantined qnet
+                             :last-barrier-gen (max-i64 (netpolicystate-last-barrier-gen st) bgen))))
+      (if (or lck eff-rev qnet)
+        (teardown-all-conns st-f)
+        (apply-prune st-f
+          (keep-if (netpolicystate-active-conns st-f)
+            (lambda (c)
+              (and (fx= (activeconn-session-epoch c) sep)
+                   (fx= (activeconn-focus-epoch c) fep)
+                   (fx= (activeconn-auth-barrier-gen c) bgen)
+                   (funcall grant-ok-fn c)
+                   (or (not (activeconn-is-foreground c))
+                       (equal fg-app (activeconn-app-id c))))))))))
   ;; Synchronize latched authority fences and active conns against explicit policy and live-grants.
-  ;; Tears down any active conn whose bound grant-id or grant-once lifetime mismatches live-grants,
-  ;; and keeps revocation latched whenever barrier-gen < max(min-barrier-gen, last-barrier-gen).
   (def net-sync-policy ((st NetPolicyState) (locked bool) (revocation-pending bool)
                         (svc-net-quarantined bool) (foreground-app str) (focus-epoch i64)
                         (session-epoch i64) (barrier-gen i64)
                         (live-grants (list NetLiveGrant))) -> NetPolicyState
-    (let* ((eff-rev (or revocation-pending (barrier-stale? st barrier-gen)))
-           (lb (max-i64 (netpolicystate-last-barrier-gen st) barrier-gen))
-           (st-fenced (with-fences st locked eff-rev svc-net-quarantined
-                                   lb (netpolicystate-min-barrier-gen st))))
-      (if (or locked eff-rev svc-net-quarantined)
-        (teardown-all-conns st-fenced)
-        (apply-prune st-fenced
-                     (prune-conns-with-policy (netpolicystate-active-conns st-fenced)
-                                              foreground-app focus-epoch session-epoch
-                                              barrier-gen live-grants nil)))))
+    (sync-fences-and-prune st locked revocation-pending svc-net-quarantined
+      foreground-app focus-epoch session-epoch barrier-gen
+      (lambda (c) (and (fx> (activeconn-grant-id c) 0) (conn-grant-loop live-grants c 0 nil)))))
   ;; Synchronize authority fence flags and active connections from a NetAuthPolicy struct.
   (def net-sync-authority ((st NetPolicyState) (auth NetAuthPolicy)
                            (live-grants (list NetLiveGrant))) -> NetPolicyState
@@ -754,145 +522,82 @@
                      (netauthpolicy-svc-net-quarantined auth) (netauthpolicy-foreground-app auth)
                      (netauthpolicy-focus-epoch auth) (netauthpolicy-session-epoch auth)
                      (netauthpolicy-barrier-gen auth) live-grants))
-  ;; Prune connections against a single-app NetAuthPolicy context (enforces exact grant-id,
-  ;; grant-app-id, and grant-once lifetime for target-app; global fences apply to all apps).
-  (def- prune-conns-for-app-ctx ((xs (list ActiveConn)) (auth NetAuthPolicy) (target-app str)
-                                 (acc (list ActiveConn))) -> (list ActiveConn)
-    (if (null xs)
-      (reverse acc)
-      (let* ((c (car xs))
-             (aid (activeconn-app-id c))
-             (grant-ok? (if (equal aid target-app)
-                          (conn-matches-auth? c auth)
-                          (fx> (activeconn-grant-id c) 0)))
-             (valid? (and (fx= (activeconn-session-epoch c) (netauthpolicy-session-epoch auth))
-                          (fx= (activeconn-focus-epoch c) (netauthpolicy-focus-epoch auth))
-                          (fx= (activeconn-auth-barrier-gen c) (netauthpolicy-barrier-gen auth))
-                          grant-ok?
-                          (or (not (activeconn-is-foreground c))
-                              (equal (netauthpolicy-foreground-app auth) aid)))))
-        (prune-conns-for-app-ctx (cdr xs) auth target-app (if valid? (cons c acc) acc)))))
   ;; Sync fences, barrier watermarks, and connections for a single-app authority operation.
   (def- sync-for-app-ctx ((st NetPolicyState) (auth NetAuthPolicy) (target-app str)) -> NetPolicyState
-    (let* ((lck (netauthpolicy-locked auth))
-           (bgen (netauthpolicy-barrier-gen auth))
-           (rev (or (netauthpolicy-revocation-pending auth) (barrier-stale? st bgen)))
-           (qnet (netauthpolicy-svc-net-quarantined auth))
-           (lb (max-i64 (netpolicystate-last-barrier-gen st) bgen))
-           (st-fenced (with-fences st lck rev qnet lb (netpolicystate-min-barrier-gen st))))
-      (if (or lck rev qnet)
-        (teardown-all-conns st-fenced)
-        (apply-prune st-fenced
-                     (prune-conns-for-app-ctx (netpolicystate-active-conns st-fenced)
-                                              auth target-app nil)))))
+    (sync-fences-and-prune st (netauthpolicy-locked auth) (netauthpolicy-revocation-pending auth)
+      (netauthpolicy-svc-net-quarantined auth) (netauthpolicy-foreground-app auth)
+      (netauthpolicy-focus-epoch auth) (netauthpolicy-session-epoch auth)
+      (netauthpolicy-barrier-gen auth)
+      (lambda (c)
+        (if (equal (activeconn-app-id c) target-app)
+          (conn-matches-auth? c auth)
+          (fx> (activeconn-grant-id c) 0)))))
   ;; Latch revocation-pending, raise min-barrier-gen past last-barrier-gen, and tear down all conns.
-  ;; Prevents any stale pre-revocation NetAuthPolicy from clearing the latch or opening new conns.
   (def net-revoke-all-conns ((st NetPolicyState)) -> NetAuthResult
     (let* ((lb (netpolicystate-last-barrier-gen st))
            (mb (max-i64 (netpolicystate-min-barrier-gen st) (fx+ lb 1)))
            (lck (netpolicystate-auth-locked st))
            (qnet (netpolicystate-svc-net-quarantined st))
-           (st1 (teardown-all-conns (with-fences st lck t qnet lb mb)))
-           (pol (make-NetAuthPolicy lck t qnet "" nil "" 0 nil 0 0 lb)))
-      (make-NetAuthResult st1 t 0 0 0 nil 0 pol)))
-  ;; True when ASCII byte c is a decimal digit.
-  (def- ascii-digit? ((c i64)) -> bool
-    (and (fx>= c 48) (fx<= c 57)))
-  ;; True when ASCII byte c is a valid hexadecimal digit (0-9, a-f, A-F).
+           (st1 (teardown-all-conns (upd-nps st :auth-revocation-pending t :min-barrier-gen mb))))
+      (make-NetAuthResult st1 t 0 0 0 nil 0 (make-NetAuthPolicy lck t qnet "" nil "" 0 nil 0 0 lb))))
+
+  ;; ASCII byte predicates and case conversion helpers.
+  (def- ascii-digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
   (def- ascii-hex? ((c i64)) -> bool
-    (or (ascii-digit? c)
-        (and (fx>= c 65) (fx<= c 70))
-        (and (fx>= c 97) (fx<= c 102))))
-  ;; Convert a single ASCII hex digit byte to its integer value 0..15.
+    (or (ascii-digit? c) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
   (def- hex-val ((c i64)) -> i64
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      (t (fx- c 87))))
-  ;; True when ASCII byte c is a valid DNS alphanumeric character.
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t (fx- c 87))))
   (def- dns-alnum? ((c i64)) -> bool
-    (or (ascii-digit? c)
-        (and (fx>= c 65) (fx<= c 90))
-        (and (fx>= c 97) (fx<= c 122))))
-  ;; Convert ASCII uppercase byte c to lowercase.
-  (def- ascii-lower ((c i64)) -> i64
-    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+    (or (ascii-digit? c) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+  (def- ascii-lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
   ;; Tail-recursive validator and lowercaser for an RFC 1035 DNS hostname.
   (def- norm-host-loop ((s str) (i i64) (n i64) (lbl-len i64) (prev i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      (if (or (fx= lbl-len 0) (fx= prev 45))
-        ""
-        (strbuf-to-str sb))
+      (if (or (fx= lbl-len 0) (fx= prev 45)) "" (strbuf-to-str sb))
       (let ((c (byte s i)))
         (cond
           ((fx= c 46)
-           (if (or (fx= lbl-len 0) (fx= prev 45))
-             ""
+           (if (or (fx= lbl-len 0) (fx= prev 45)) ""
              (norm-host-loop s (fx+ i 1) n 0 46 (strbuf-push-byte! sb 46))))
           ((fx= c 45)
-           (if (or (fx= lbl-len 0) (fx>= lbl-len 63))
-             ""
+           (if (or (fx= lbl-len 0) (fx>= lbl-len 63)) ""
              (norm-host-loop s (fx+ i 1) n (fx+ lbl-len 1) 45 (strbuf-push-byte! sb 45))))
           ((dns-alnum? c)
-           (if (fx>= lbl-len 63)
-             ""
+           (if (fx>= lbl-len 63) ""
              (let ((lo (ascii-lower c)))
                (norm-host-loop s (fx+ i 1) n (fx+ lbl-len 1) lo (strbuf-push-byte! sb lo)))))
           (t "")))))
   ;; Index of the last '.' byte in s, or -1 if absent.
   (def- last-dot-idx ((s str) (i i64) (n i64) (best i64)) -> i64
-    (if (fx>= i n)
-      best
-      (last-dot-idx s (fx+ i 1) n (if (fx= (byte s i) 46) i best))))
+    (if (fx>= i n) best (last-dot-idx s (fx+ i 1) n (if (fx= (byte s i) 46) i best))))
   ;; Count '.' bytes in s[i..n).
   (def- count-dots ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (count-dots s (fx+ i 1) n (if (fx= (byte s i) 46) (fx+ acc 1) acc))))
+    (if (fx>= i n) acc (count-dots s (fx+ i 1) n (if (fx= (byte s i) 46) (fx+ acc 1) acc))))
   ;; True when every byte of s[i..n) is an ASCII decimal digit.
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((ascii-digit? (byte s i)) (all-digits? s (fx+ i 1) n))
-      (t nil)))
-  ;; True when TLD label lbl is invalid (empty, length < 2, starts with digit, numeric, or 0x/partial-hex).
+    (cond ((fx>= i n) t) ((ascii-digit? (byte s i)) (all-digits? s (fx+ i 1) n)) (t nil)))
+  ;; True when TLD label lbl is invalid (length < 2, starts with digit, or all digits).
   (def- invalid-tld-label? ((lbl str)) -> bool
-    (let ((n (len lbl)))
-      (or (fx< n 2)
-          (ascii-digit? (byte lbl 0))
-          (all-digits? lbl 0 n))))
+    (let ((n (len lbl))) (or (fx< n 2) (ascii-digit? (byte lbl 0)) (all-digits? lbl 0 n))))
   ;; True when byte string s ends with exact suffix suf.
   (def- str-ends-loop ((s str) (suf str) (off i64) (i i64) (sn i64)) -> bool
     (cond
       ((fx>= i sn) t)
       ((not (fx= (byte s (fx+ off i)) (byte suf i))) nil)
       (t (str-ends-loop s suf off (fx+ i 1) sn))))
-  ;; True when s ends with suf.
   (def- str-ends-with? ((s str) (suf str)) -> bool
     (let ((n (len s)) (sn (len suf)))
-      (if (fx< n sn)
-        nil
-        (str-ends-loop s suf (fx- n sn) 0 sn))))
-  ;; Additional private/reserved DNS hostname suffixes blocked beyond upstream browser.sec_url
-  ;; (which already blocks localhost, *.localhost, *.localhost.localdomain, ip6-localhost,
-  ;; ip6-loopback, metadata.goog, and *.internal).
-  (def- private-host-suffixes () -> (list str)
-    (list (cat "." "local") (cat "." "localdomain") (cat "." "corp") (cat "." "intranet")
-          (cat "." "lan") (cat "." "arpa") (cat "." "home") (cat "." "private")
-          (cat "." "test") (cat "." "invalid") (cat "." "example")))
-  ;; True when host ends with any suffix in xs.
-  (def- ends-any-suffix? ((host str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((str-ends-with? host (car xs)) t)
-      (t (ends-any-suffix? host (cdr xs)))))
-  ;; True when normalized host is a reserved/local/private DNS name or cloud metadata endpoint (SSRF target),
-  ;; delegating loopback, numeric-IP, and cloud-metadata checks to upstream browser.sec_url.
+      (and (fx>= n sn) (str-ends-loop s suf (fx- n sn) 0 sn))))
+  ;; True when normalized host is a reserved/local/private DNS name or cloud metadata SSRF target.
   (def- private-hostname? ((host str)) -> bool
     (or (surl/sec-host-is-private? host)
-        (ends-any-suffix? host (private-host-suffixes))))
-  ;; Validate and normalize an ASCII public DNS hostname to lowercase; returns "" on invalid,
-  ;; single-label, digit-starting/numeric/hex/partial-hex IP-like (e.g. 127.1.0x), or private/local SSRF names.
+        (any-if? '(".local" ".localdomain" ".corp" ".intranet" ".lan" ".arpa"
+                   ".home" ".private" ".test" ".invalid" ".example")
+                 (lambda (suf) (str-ends-with? host suf)))))
+  ;; Validate and normalize an ASCII public DNS hostname to lowercase; returns "" on invalid/private names.
   (def net-normalize-host ((host str)) -> str
     (let ((n (len host)))
       (if (or (fx<= n 0) (fx> n 253))
@@ -904,33 +609,14 @@
               (if (or (fx< ldot 0)
                       (invalid-tld-label? (sub norm (fx+ ldot 1) (len norm)))
                       (private-hostname? norm))
-                ""
-                norm)))))))
-  ;; Multi-tenant hosting and public-suffix platform domains whose bare wildcards MUST be rejected.
-  (def- multi-tenant-suffixes () -> (list str)
-    '("github.io" "gitlab.io" "pages.dev" "netlify.app" "vercel.app"
-      "herokuapp.com" "amazonaws.com" "s3.amazonaws.com" "appspot.com"
-      "azurewebsites.net" "cloudfront.net" "workers.dev"
-      "web.app" "run.app" "a.run.app" "blogspot.com" "fly.dev" "uk.com"))
-  ;; True when normalized base is an Australian 3-label educational public suffix (<sub-au>.edu.au),
-  ;; e.g. nsw.edu.au, blocking *.nsw.edu.au while allowing deeper school subdomains (*.school.nsw.edu.au).
-  (def- au-public-suffix? ((base str)) -> bool
-    (and (str-ends-with? base ".edu.au")
-         (fx= (fx+ (count-dots base 0 (len base) 0) 1) 3)))
-  ;; True when normalized base is amazonaws.com or any subdomain thereof (e.g. s3.us-west-2.amazonaws.com),
-  ;; rejecting wildcards over shared AWS regional service namespaces.
-  (def- aws-public-suffix? ((base str)) -> bool
-    (or (equal base "amazonaws.com")
-        (str-ends-with? base ".amazonaws.com")))
+                "" norm)))))))
   ;; Split a normalized dot-separated DNS hostname into its list of labels.
   (def- split-dots-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
     (cond
       ((fx>= i n) (reverse (cons (sub s start n) acc)))
-      ((fx= (byte s i) 46)
-       (split-dots-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+      ((fx= (byte s i) 46) (split-dots-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
       (t (split-dots-loop s (fx+ i 1) start n acc))))
-  ;; True when normalized base matches a multi-label US public suffix whose wildcard must be blocked
-  ;; (fed.us/dni.us/isa.us/kids.us, k12.<st>.us, lib.<st>.us, cc.<st>.us, state.<st>.us, pvt.k12.<st>.us).
+  ;; True when normalized base matches a multi-label US public suffix whose wildcard must be blocked.
   (def- us-public-suffix? ((base str)) -> bool
     (if (not (str-ends-with? base ".us"))
       nil
@@ -944,15 +630,10 @@
                  (and (fx= (len p1) 2)
                       (mem-str? p0 '("k12" "lib" "cc" "state" "tec" "cog" "dst" "gen" "mus"))))))
           ((fx= cnt 4)
-           (let ((p0 (nth 0 parts)) (p1 (nth 1 parts)) (p2 (nth 2 parts)))
-             (and (equal p1 "k12")
-                  (fx= (len p2) 2)
-                  (mem-str? p0 '("pvt" "chtr" "paroch")))))
+           (and (equal (nth 1 parts) "k12") (fx= (len (nth 2 parts)) 2)
+                (mem-str? (nth 0 parts) '("pvt" "chtr" "paroch"))))
           (t nil)))))
-  ;; Validate and normalize a strict allowlist / FW-ALLOW pattern: exact public hostname or "*.suffix".
-  ;; Rejects bare TLDs ("*.com"), ALL 2-label ccTLD wildcards ("*.co.uk", "*.me.uk", "*.edu.au", etc.),
-  ;; US multi-label public suffixes ("*.k12.ca.us", "*.lib.ca.us", "*.pvt.k12.ca.us", "*.fed.us", etc.),
-  ;; and multi-tenant platforms ("*.github.io", etc.).
+  ;; Validate and normalize a strict allowlist / FW-ALLOW pattern: exact public host or safe "*.suffix".
   (def net-normalize-pattern ((pat str)) -> str
     (let ((n (len pat)))
       (if (and (fx>= n 4) (fx= (byte pat 0) 42) (fx= (byte pat 1) 46))
@@ -966,21 +647,22 @@
               (if (or (fx< lbls 2)
                       (and (fx= tld-len 2) (fx< lbls 3))
                       (us-public-suffix? base)
-                      (au-public-suffix? base)
-                      (aws-public-suffix? base)
-                      (mem-str? base (multi-tenant-suffixes)))
-                ""
-                (cat "*." base)))))
+                      (and (str-ends-with? base ".edu.au") (fx= lbls 3))
+                      (equal base "amazonaws.com")
+                      (str-ends-with? base ".amazonaws.com")
+                      (mem-str? base '("github.io" "gitlab.io" "pages.dev" "netlify.app" "vercel.app"
+                                       "herokuapp.com" "amazonaws.com" "s3.amazonaws.com" "appspot.com"
+                                       "azurewebsites.net" "cloudfront.net" "workers.dev"
+                                       "web.app" "run.app" "a.run.app" "blogspot.com" "fly.dev" "uk.com")))
+                "" (cat "*." base)))))
         (net-normalize-host pat))))
-  ;; Validate and normalize a broader FW-DENY host pattern ("*", exact host, or "*.suffix" including
-  ;; broad TLD/ccTLD/platform prefixes like "*.com" and "*.co.uk" while rejecting malformed DNS syntax).
+  ;; Validate and normalize a broader FW-DENY host pattern ("*", exact host, or "*.suffix").
   (def net-normalize-fw-deny-pattern ((pat str)) -> str
     (let ((n (len pat)))
       (cond
         ((equal pat "*") "*")
         ((and (fx>= n 4) (fx= (byte pat 0) 42) (fx= (byte pat 1) 46))
-         (let* ((raw (sub pat 2 n))
-                (rn (len raw)))
+         (let* ((raw (sub pat 2 n)) (rn (len raw)))
            (if (or (fx<= rn 0) (fx> rn 251))
              ""
              (let ((norm (norm-host-loop raw 0 rn 0 0 (strbuf-new rn))))
@@ -990,18 +672,7 @@
                         (tld (if (fx< ldot 0) norm (sub norm (fx+ ldot 1) (len norm)))))
                    (if (invalid-tld-label? tld) "" (cat "*." norm))))))))
         (t (net-normalize-host pat)))))
-  ;; True when normalized hostname host matches a single strict allowlist pattern pat.
-  (def- host-match-one? ((host str) (pat str)) -> bool
-    (let* ((npat (net-normalize-pattern pat))
-           (pn (len npat)))
-      (cond
-        ((fx= pn 0) nil)
-        ((equal host npat) t)
-        ((and (fx>= pn 4) (fx= (byte npat 0) 42) (fx= (byte npat 1) 46))
-         (let ((suf (sub npat 1 pn)))
-           (and (fx> (len host) (len suf)) (str-ends-with? host suf))))
-        (t nil))))
-  ;; True when normalized hostname host matches an already-normalized firewall pattern ("*", exact, or "*.suffix").
+  ;; True when normalized hostname host matches an already-normalized pattern ("*", exact, or "*.suffix").
   (def- fw-host-match? ((host str) (npat str)) -> bool
     (let ((pn (len npat)))
       (cond
@@ -1012,112 +683,86 @@
          (let ((suf (sub npat 1 pn)))
            (and (fx> (len host) (len suf)) (str-ends-with? host suf))))
         (t nil))))
-  ;; Tail-recursive check testing whether normalized host matches any entry in allowlist.
-  (def- host-allowed-loop ((host str) (pats (list str))) -> bool
-    (cond
-      ((null pats) nil)
-      ((host-match-one? host (car pats)) t)
-      (t (host-allowed-loop host (cdr pats)))))
-  ;; True when host (after strict normalization) is permitted by allowlist (each pattern normalized fail-closed).
+  ;; True when host (after strict normalization) is permitted by allowlist (fail-closed per pattern).
   (def net-host-allowed? ((host str) (allowlist (list str))) -> bool
     (let ((norm (net-normalize-host host)))
-      (if (fx= (len norm) 0)
-        nil
-        (host-allowed-loop norm allowlist))))
-  ;; Parse one strict canonical decimal IPv4 octet (0..255, NO leading zeros like "0177").
-  ;; Returns (list value next-pos) or (list -1 i) on error.
+      (and (fx> (len norm) 0)
+           (any-if? allowlist
+             (lambda (pat)
+               (let ((npat (net-normalize-pattern pat)))
+                 (and (fx> (len npat) 0) (fw-host-match? norm npat))))))))
+
+  ;; Parse one strict canonical decimal IPv4 octet (0..255, no leading zeros); returns (val next-pos).
   (def- read-strict-octet ((s str) (i i64) (n i64) (acc i64) (cnt i64)) -> (list i64)
     (cond
       ((and (fx< i n) (ascii-digit? (byte s i)))
        (let ((d (fx- (byte s i) 48)))
          (cond
-           ((fx>= cnt 3) (list -1 i))
-           ((and (fx= cnt 1) (fx= acc 0)) (list -1 i))
+           ((or (fx>= cnt 3) (and (fx= cnt 1) (fx= acc 0))) (list -1 i))
            (t (read-strict-octet s (fx+ i 1) n (fx+ (fx* acc 10) d) (fx+ cnt 1))))))
       ((or (fx= cnt 0) (fx> acc 255)) (list -1 i))
       (t (list acc i))))
-  ;; Classify canonical IPv4 quad (a,b,c,d) via the Lean-verified numeric classifier os-net-zone-v4
-  ;; (zone 3 = public unicast; excludes 0/8, 10/8, 100.64/10, 127/8, 168.63.129.16, 169.254/16,
-  ;; 172.16/12, 192.168/16, IANA special-purpose/TEST-NETs, and >= 224/4).
-  (def- ipv4-quad-public? ((a i64) (b i64) (c i64) (d i64)) -> bool
-    (fx= (ona/os-net-zone-v4 a b c d) 3))
-  ;; Strictly parse dotted-decimal IPv4 literal and classify its numeric quad via ipv4-quad-public?.
-  ;; (String parsing and live host routability are outside the Lean numeric classifier proof.)
+  ;; Parse 4 dotted-decimal IPv4 octets strictly into a 4-element list, or nil on error.
+  (def- parse-v4-loop ((s str) (i i64) (n i64) (k i64) (acc (list i64))) -> (list i64)
+    (let* ((r (read-strict-octet s i n 0 0)) (v (at r 0)) (p (at r 1)))
+      (cond
+        ((fx< v 0) nil)
+        ((fx= k 3) (if (fx= p n) (reverse (cons v acc)) nil))
+        ((or (fx>= p n) (not (fx= (byte s p) 46))) nil)
+        (t (parse-v4-loop s (fx+ p 1) n (fx+ k 1) (cons v acc))))))
+  ;; Strictly parse dotted-decimal IPv4 literal and classify via Lean-verified os-net-zone-v4.
   (def- ipv4-str-public? ((s str)) -> bool
-    (let* ((n (len s))
-           (r1 (read-strict-octet s 0 n 0 0)) (a (at r1 0)) (p1 (at r1 1)))
-      (if (or (fx< a 0) (fx>= p1 n) (not (fx= (byte s p1) 46)))
-        nil
-        (let* ((r2 (read-strict-octet s (fx+ p1 1) n 0 0)) (b (at r2 0)) (p2 (at r2 1)))
-          (if (or (fx< b 0) (fx>= p2 n) (not (fx= (byte s p2) 46)))
-            nil
-            (let* ((r3 (read-strict-octet s (fx+ p2 1) n 0 0)) (c (at r3 0)) (p3 (at r3 1)))
-              (if (or (fx< c 0) (fx>= p3 n) (not (fx= (byte s p3) 46)))
-                nil
-                (let* ((r4 (read-strict-octet s (fx+ p3 1) n 0 0)) (d (at r4 0)) (p4 (at r4 1)))
-                  (and (fx>= d 0) (fx= p4 n) (ipv4-quad-public? a b c d))))))))))
-  ;; Parse one 1..4 hex digit IPv6 16-bit group at i; returns (list val next-pos) or (list -1 i).
+    (let ((qs (parse-v4-loop s 0 (len s) 0 nil)))
+      (and (not (null qs))
+           (fx= (ona/os-net-zone-v4 (nth 0 qs) (nth 1 qs) (nth 2 qs) (nth 3 qs)) 3))))
+  ;; Parse one 1..4 hex digit IPv6 16-bit group at i; returns (val next-pos) or (-1 i).
   (def- read-v6-group ((s str) (i i64) (n i64) (acc i64) (cnt i64)) -> (list i64)
     (cond
       ((and (fx< i n) (ascii-hex? (byte s i)))
-       (if (fx>= cnt 4)
-         (list -1 i)
+       (if (fx>= cnt 4) (list -1 i)
          (read-v6-group s (fx+ i 1) n (fx+ (fxshl acc 4) (hex-val (byte s i))) (fx+ cnt 1))))
       ((fx= cnt 0) (list -1 i))
       (t (list acc i))))
   ;; Parse colon-separated IPv6 groups with at most one "::" compression.
-  ;; Returns (list left-groups right-groups has-dcolon-int) or nil on syntax error.
   (def- parse-v6-loop ((s str) (i i64) (n i64) (seen-dc bool)
-                       (left (list i64)) (right (list i64))) -> (? (list any))
+                       (left (list i64)) (right (list i64))) -> (? (tuple (list i64) (list i64) i64))
     (cond
-      ((fx>= i n) (list (reverse left) (reverse right) (if seen-dc 1 0)))
+      ((fx>= i n) (vec (reverse left) (reverse right) (if seen-dc 1 0)))
       ((fx= (byte s i) 58)
-       (if (or seen-dc (fx>= (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 58)))
+       (if (or seen-dc (fx>= (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 58))
+               (and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 58)))
          nil
-         (let ((nxt (fx+ i 2)))
-           (if (and (fx< nxt n) (fx= (byte s nxt) 58))
-             nil
-             (parse-v6-loop s nxt n t left right)))))
+         (parse-v6-loop s (fx+ i 2) n t left right)))
       (t
        (let* ((rg (read-v6-group s i n 0 0)) (val (at rg 0)) (p (at rg 1)))
          (if (fx< val 0)
            nil
-           (let ((left1 (if seen-dc left (cons val left)))
-                 (right1 (if seen-dc (cons val right) right)))
+           (let ((l1 (if seen-dc left (cons val left)))
+                 (r1 (if seen-dc (cons val right) right)))
              (cond
-               ((fx= p n) (list (reverse left1) (reverse right1) (if seen-dc 1 0)))
+               ((fx= p n) (vec (reverse l1) (reverse r1) (if seen-dc 1 0)))
                ((not (fx= (byte s p) 58)) nil)
                ((and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 58))
-                (if seen-dc
+                (if (or seen-dc (and (fx< (fx+ p 2) n) (fx= (byte s (fx+ p 2)) 58)))
                   nil
-                  (let ((nxt (fx+ p 2)))
-                    (if (and (fx< nxt n) (fx= (byte s nxt) 58))
-                      nil
-                      (parse-v6-loop s nxt n t left1 right1)))))
+                  (parse-v6-loop s (fx+ p 2) n t l1 r1)))
                ((fx>= (fx+ p 1) n) nil)
-               (t (parse-v6-loop s (fx+ p 1) n seen-dc left1 right1)))))))))
+               (t (parse-v6-loop s (fx+ p 1) n seen-dc l1 r1)))))))))
   ;; Build a list of k zero words for IPv6 "::" expansion.
   (def- zero-words ((k i64) (acc (list i64))) -> (list i64)
     (if (fx<= k 0) acc (zero-words (fx- k 1) (cons 0 acc))))
-  ;; Classify expanded 8-word IPv6 address via the Lean-verified numeric classifier os-net-zone-v6
-  ;; (zone 3) plus strict GUA-only filter (2000::/3 minus deprecated 6bone 3ffe::/16, ::ffff:0:0/96,
-  ;; and NAT64 64:ff9b::/96).
+  ;; Classify expanded 8-word IPv6 address via Lean-verified os-net-zone-v6 plus strict GUA-only filter.
   (def- ipv6-words-public? ((ws (list i64))) -> bool
-    (if (not (fx= (len ws) 8))
-      nil
-      (let ((w0 (nth 0 ws)) (w1 (nth 1 ws)) (w2 (nth 2 ws)) (w3 (nth 3 ws))
-            (w4 (nth 4 ws)) (w5 (nth 5 ws)) (w6 (nth 6 ws)) (w7 (nth 7 ws)))
-        (and (fx= (ona/os-net-zone-v6 w0 w1 w2 w3 w4 w5 w6 w7) 3)
-             (fx= (fxand w0 57344) 8192)
-             (not (fx= w0 16382))))))
+    (and (fx= (len ws) 8)
+         (let ((w0 (nth 0 ws)))
+           (and (fx= (ona/os-net-zone-v6 w0 (nth 1 ws) (nth 2 ws) (nth 3 ws)
+                                         (nth 4 ws) (nth 5 ws) (nth 6 ws) (nth 7 ws)) 3)
+                (fx= (fxand w0 57344) 8192)
+                (not (fx= w0 16382))))))
   ;; True when byte string s contains byte target.
   (def- has-byte? ((s str) (target i64) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (byte s i) target) t)
-      (t (has-byte? s target (fx+ i 1) n))))
+    (cond ((fx>= i n) nil) ((fx= (byte s i) target) t) (t (has-byte? s target (fx+ i 1) n))))
   ;; Strictly parse canonical IPv6 literal and classify its 8 numeric words via ipv6-words-public?.
-  ;; (String parsing and live host routability are outside the Lean numeric classifier proof.)
   (def- ipv6-str-public? ((s str)) -> bool
     (let ((n (len s)))
       (if (or (fx< n 2) (fx> n 39) (has-byte? s 46 0 n))
@@ -1125,45 +770,33 @@
         (let ((parsed (parse-v6-loop s 0 n nil nil nil)))
           (if (null parsed)
             nil
-            (let* ((left (at parsed 0))
-                   (right (at parsed 1))
-                   (has-dc (fx= (at parsed 2) 1))
-                   (ln (len left))
-                   (rn (len right))
-                   (tot (fx+ ln rn)))
+            (let* ((left (at parsed 0)) (right (at parsed 1))
+                   (has-dc (fx= (at parsed 2) 1)) (tot (fx+ (len left) (len right))))
               (cond
                 ((and (not has-dc) (fx= tot 8)) (ipv6-words-public? left))
                 ((and has-dc (fx<= tot 7))
                  (ipv6-words-public? (append left (append (zero-words (fx- 8 tot) nil) right))))
                 (t nil))))))))
-  ;; True iff resolved-ip parses as a strict canonical IPv4/IPv6 literal whose numeric address
-  ;; classifies as public unicast via Lean-verified os-net-zone-v4 / os-net-zone-v6.
+  ;; True iff ip parses as a strict canonical IPv4/IPv6 literal classified public unicast.
   (def net-ip-public? ((ip str)) -> bool
     (let ((n (len ip)))
-      (cond
-        ((or (fx= n 0) (fx> n 45)) nil)
-        ((has-byte? ip 58 0 n) (ipv6-str-public? ip))
-        (t (ipv4-str-public? ip)))))
-  ;; Default allowed standard network ports (HTTP 80, HTTPS 443, DoT 853).
-  (def- default-policy-ports () -> (list i64)
-    '(80 443 853))
-  ;; True when port is in [1, 65535] (via Lean-verified os-net-port-ok) and permitted by allowlist.
+      (cond ((or (fx= n 0) (fx> n 45)) nil)
+            ((has-byte? ip 58 0 n) (ipv6-str-public? ip))
+            (t (ipv4-str-public? ip)))))
+  ;; True when port is in [1, 65535] (os-net-port-ok) and permitted by allowlist (or default 80/443/853).
   (def net-port-allowed? ((port i64) (port-allowlist (list i64))) -> bool
     (and (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) port)
-         (mem-i64? port (if (null port-allowlist) (default-policy-ports) port-allowlist))))
+         (mem-i64? port (if (null port-allowlist) '(80 443 853) port-allowlist))))
+
   ;; Return the number of registered per-app policies in st.
-  (def net-app-count ((st NetPolicyState)) -> i64
-    (len (netpolicystate-apps st)))
+  (def net-app-count ((st NetPolicyState)) -> i64 (len (netpolicystate-apps st)))
   ;; Lookup an AppNetPolicy by app-id, returning nil if unregistered.
   (def- find-app-loop ((xs (list AppNetPolicy)) (app-id str)) -> (? AppNetPolicy)
-    (cond
-      ((null xs) nil)
-      ((equal (appnetpolicy-app-id (car xs)) app-id) (car xs))
-      (t (find-app-loop (cdr xs) app-id))))
+    (find-if xs (lambda (a) (equal (appnetpolicy-app-id a) app-id))))
   ;; Return the AppNetPolicy for app-id in st, or nil when absent.
   (def net-find-app ((st NetPolicyState) (app-id str)) -> (? AppNetPolicy)
     (find-app-loop (netpolicystate-apps st) app-id))
-  ;; Validate, normalize, sort, and deduplicate allowlist patterns (capped at 32 unique, 128 raw scan).
+  ;; Validate, normalize, sort, and deduplicate allowlist patterns (max 32 unique, 128 raw scan).
   (def- norm-allowlist-loop ((xs (list str)) (raw-cnt i64) (acc (list str))) -> (list str)
     (cond
       ((null xs) (if (fx> (len acc) 32) (list "!") acc))
@@ -1173,157 +806,90 @@
          (if (fx= (len p) 0)
            (list "!")
            (let ((acc1 (insert-str-sorted-dedup acc p)))
-             (if (fx> (len acc1) 32)
-               (list "!")
-               (norm-allowlist-loop (cdr xs) (fx+ raw-cnt 1) acc1))))))))
-  ;; True when norm-allowlist-loop returned its error sentinel ("!").
-  (def- allowlist-err? ((xs (list str))) -> bool
-    (and (not (null xs)) (equal (car xs) "!")))
-  ;; Validate, sort, and deduplicate a port allowlist (capped at 16 unique valid ports in [1, 65535]).
+             (if (fx> (len acc1) 32) (list "!") (norm-allowlist-loop (cdr xs) (fx+ raw-cnt 1) acc1))))))))
+  ;; Validate, sort, and deduplicate a port allowlist (max 16 unique valid ports in [1, 65535]).
   (def- norm-ports-loop ((xs (list i64)) (raw-cnt i64) (acc (list i64))) -> (list i64)
     (cond
       ((null xs) acc)
       ((fx>= raw-cnt 64) (list -1))
+      ((not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) (car xs))) (list -1))
       (t
-       (let ((p (car xs)))
-         (if (not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) p))
-           (list -1)
-           (let ((acc1 (insert-i64-sorted-dedup acc p)))
-             (if (fx> (len acc1) 16)
-               (list -1)
-               (norm-ports-loop (cdr xs) (fx+ raw-cnt 1) acc1))))))))
-  ;; True when norm-ports-loop returned its error sentinel (-1).
-  (def- ports-err? ((xs (list i64))) -> bool
-    (and (not (null xs)) (fx< (car xs) 0)))
+       (let ((acc1 (insert-i64-sorted-dedup acc (car xs))))
+         (if (fx> (len acc1) 16) (list -1) (norm-ports-loop (cdr xs) (fx+ raw-cnt 1) acc1))))))
+
   ;; Insert or replace an AppNetPolicy in canonical lexicographic order by app-id.
   (def- upsert-app-sorted ((xs (list AppNetPolicy)) (entry AppNetPolicy)) -> (list AppNetPolicy)
     (cond
       ((null xs) (list entry))
-      ((equal (appnetpolicy-app-id (car xs)) (appnetpolicy-app-id entry))
-       (cons entry (cdr xs)))
-      ((str-lt? (appnetpolicy-app-id entry) (appnetpolicy-app-id (car xs)))
-       (cons entry xs))
+      ((equal (appnetpolicy-app-id (car xs)) (appnetpolicy-app-id entry)) (cons entry (cdr xs)))
+      ((str-lt? (appnetpolicy-app-id entry) (appnetpolicy-app-id (car xs))) (cons entry xs))
       (t (cons (car xs) (upsert-app-sorted (cdr xs) entry)))))
-  ;; Remove app-id from app policy list, preserving sorted order.
-  (def- remove-app-loop ((xs (list AppNetPolicy)) (app-id str) (acc (list AppNetPolicy))) -> (list AppNetPolicy)
-    (cond
-      ((null xs) (reverse acc))
-      ((equal (appnetpolicy-app-id (car xs)) app-id) (remove-app-loop (cdr xs) app-id acc))
-      (t (remove-app-loop (cdr xs) app-id (cons (car xs) acc)))))
   ;; Lookup a QuotaTombstone by app-id, returning nil if absent.
   (def- find-tombstone ((xs (list QuotaTombstone)) (app-id str)) -> (? QuotaTombstone)
-    (cond
-      ((null xs) nil)
-      ((equal (quotatombstone-app-id (car xs)) app-id) (car xs))
-      (t (find-tombstone (cdr xs) app-id))))
+    (find-if xs (lambda (tb) (equal (quotatombstone-app-id tb) app-id))))
   ;; Upsert a QuotaTombstone sorted by app-id, keeping the maximum recorded usage.
   (def- upsert-tombstone-sorted ((xs (list QuotaTombstone)) (entry QuotaTombstone)) -> (list QuotaTombstone)
     (cond
       ((null xs) (list entry))
       ((equal (quotatombstone-app-id (car xs)) (quotatombstone-app-id entry))
-       (let ((prev (quotatombstone-used-bytes (car xs)))
-             (cur (quotatombstone-used-bytes entry)))
-         (cons (make-QuotaTombstone (quotatombstone-app-id entry) (if (fx> prev cur) prev cur))
-               (cdr xs))))
-      ((str-lt? (quotatombstone-app-id entry) (quotatombstone-app-id (car xs)))
-       (cons entry xs))
+       (cons (make-QuotaTombstone (quotatombstone-app-id entry)
+               (max-i64 (quotatombstone-used-bytes (car xs)) (quotatombstone-used-bytes entry)))
+             (cdr xs)))
+      ((str-lt? (quotatombstone-app-id entry) (quotatombstone-app-id (car xs))) (cons entry xs))
       (t (cons (car xs) (upsert-tombstone-sorted (cdr xs) entry)))))
   ;; Remove app-id from the quota tombstone list.
-  (def- remove-tombstone ((xs (list QuotaTombstone)) (app-id str)
-                          (acc (list QuotaTombstone))) -> (list QuotaTombstone)
-    (cond
-      ((null xs) (reverse acc))
-      ((equal (quotatombstone-app-id (car xs)) app-id) (remove-tombstone (cdr xs) app-id acc))
-      (t (remove-tombstone (cdr xs) app-id (cons (car xs) acc)))))
+  (def- remove-tombstone ((xs (list QuotaTombstone)) (app-id str)) -> (list QuotaTombstone)
+    (keep-if xs (lambda (tb) (not (equal (quotatombstone-app-id tb) app-id)))))
   ;; Locate the lowest-spent tombstone in non-empty xs (ties broken deterministically by first sorted app-id).
   (def- find-min-tomb-loop ((xs (list QuotaTombstone)) (best QuotaTombstone)) -> QuotaTombstone
     (if (null xs)
       best
       (let ((cur (car xs)))
         (find-min-tomb-loop (cdr xs)
-                            (if (fx< (quotatombstone-used-bytes cur) (quotatombstone-used-bytes best))
-                              cur best)))))
-  ;; Record a tombstone while preserving the 128-entry cap (retains top-128 highest-spent tombstones).
-  (def- record-tombstone-bounded ((tombs (list QuotaTombstone)) (app-id str) (used i64)) -> (list QuotaTombstone)
+          (if (fx< (quotatombstone-used-bytes cur) (quotatombstone-used-bytes best)) cur best)))))
+  ;; Record a tombstone under the 128-entry cap and return (vec next-tombs next-evicted-floor).
+  (def- record-tomb-and-floor ((tombs (list QuotaTombstone)) (cur-floor i64)
+                               (app-id str) (used i64)) -> (tuple (list QuotaTombstone) i64)
     (cond
-      ((fx<= used 0) tombs)
-      ((or (not (null (find-tombstone tombs app-id)))
-           (fx< (len tombs) (MAX-TOMBSTONES)))
-       (upsert-tombstone-sorted tombs (make-QuotaTombstone app-id used)))
+      ((fx<= used 0) (vec tombs cur-floor))
+      ((or (not (null (find-tombstone tombs app-id))) (fx< (len tombs) (MAX-TOMBSTONES)))
+       (vec (upsert-tombstone-sorted tombs (make-QuotaTombstone app-id used)) cur-floor))
       (t
-       (let ((lo (find-min-tomb-loop (cdr tombs) (car tombs))))
-         (if (fx> used (quotatombstone-used-bytes lo))
-           (upsert-tombstone-sorted (remove-tombstone tombs (quotatombstone-app-id lo) nil)
-                                    (make-QuotaTombstone app-id used))
-           tombs)))))
-  ;; Compute updated monotonic evicted-quota-floor whenever tombstone saturation drops any non-zero usage,
-  ;; guaranteeing no removed app can ever reset its spent quota to 0 by cycling 128 other apps.
-  (def- next-evicted-floor ((tombs (list QuotaTombstone)) (cur-floor i64)
-                            (app-id str) (used i64)) -> i64
-    (cond
-      ((fx<= used 0) cur-floor)
-      ((or (not (null (find-tombstone tombs app-id)))
-           (fx< (len tombs) (MAX-TOMBSTONES)))
-       cur-floor)
-      (t
-       (let ((lo-used (quotatombstone-used-bytes (find-min-tomb-loop (cdr tombs) (car tombs)))))
-         (max-i64 cur-floor (if (fx> used lo-used) lo-used used))))))
+       (let* ((lo (find-min-tomb-loop (cdr tombs) (car tombs)))
+              (lo-used (quotatombstone-used-bytes lo))
+              (fl1 (max-i64 cur-floor (if (fx> used lo-used) lo-used used)))
+              (t1 (if (fx> used lo-used)
+                    (upsert-tombstone-sorted (remove-tombstone tombs (quotatombstone-app-id lo))
+                                             (make-QuotaTombstone app-id used))
+                    tombs)))
+         (vec t1 fl1)))))
   ;; Zero quota-used-bytes across all registered apps during explicit billing rollover.
   (def- zero-all-app-quotas ((xs (list AppNetPolicy)) (acc (list AppNetPolicy))) -> (list AppNetPolicy)
-    (if (null xs)
-      (reverse acc)
-      (let ((a (car xs)))
-        (zero-all-app-quotas
-          (cdr xs)
-          (cons (make-AppNetPolicy (appnetpolicy-app-id a) (appnetpolicy-cap-mask a)
-                                   (appnetpolicy-quota-limit-bytes a) 0
-                                   (appnetpolicy-sandboxed a) (appnetpolicy-allowlist a)
-                                   (appnetpolicy-port-allowlist a))
-                acc)))))
-  ;; True when an active connection c violates the updated policy of its owning app (including conn-metered).
+    (if (null xs) (reverse acc)
+      (zero-all-app-quotas (cdr xs) (cons (upd-app (car xs) :quota-used-bytes 0) acc))))
+  ;; True when an active connection c violates the updated policy of its owning app.
   (def- conn-violates-policy? ((st NetPolicyState) (c ActiveConn) (app AppNetPolicy)) -> bool
     (let ((caps (appnetpolicy-cap-mask app))
           (lim (appnetpolicy-quota-limit-bytes app))
-          (used (appnetpolicy-quota-used-bytes app)))
-      (or (and (activeconn-is-foreground c) (fx= (fxand caps 1) 0))
-          (and (not (activeconn-is-foreground c)) (fx= (fxand caps 2) 0))
-          (and (not (activeconn-is-foreground c)) (netpolicystate-data-saver-active st))
+          (fg (activeconn-is-foreground c)))
+      (or (and fg (fx= (fxand caps 1) 0))
+          (and (not fg) (fx= (fxand caps 2) 0))
+          (and (not fg) (netpolicystate-data-saver-active st))
           (and (or (activeconn-conn-metered c) (net-transport-metered? st)) (fx= (fxand caps 4) 0))
           (fx<= lim 0)
-          (fx>= used lim)
+          (fx>= (appnetpolicy-quota-used-bytes app) lim)
           (and (appnetpolicy-sandboxed app)
                (not (net-host-allowed? (activeconn-endpoint c) (appnetpolicy-allowlist app))))
           (not (net-port-allowed? (activeconn-port c) (appnetpolicy-port-allowlist app))))))
   ;; Prune active connections of app that violate its newly tightened policy.
-  (def- prune-app-conns-loop ((st NetPolicyState) (xs (list ActiveConn)) (app AppNetPolicy)
-                              (acc (list ActiveConn))) -> (list ActiveConn)
-    (if (null xs)
-      (reverse acc)
-      (let ((c (car xs)))
-        (if (and (equal (activeconn-app-id c) (appnetpolicy-app-id app))
-                 (conn-violates-policy? st c app))
-          (prune-app-conns-loop st (cdr xs) app acc)
-          (prune-app-conns-loop st (cdr xs) app (cons c acc))))))
-  ;; Rebuild NetPolicyState replacing apps, tombstones, evicted floor, conns, next-conn-id, torn-down, and counters.
-  (def- with-tables ((st NetPolicyState) (apps (list AppNetPolicy)) (tombs (list QuotaTombstone))
-                     (efloor i64) (conns (list ActiveConn)) (ncid i64) (td i64)
-                     (alw i64) (den i64)) -> NetPolicyState
-    (make-NetPolicyState
-      (netpolicystate-wifi-state st) (netpolicystate-cell-state st) (netpolicystate-bt-state st)
-      (netpolicystate-airplane-hw st) (netpolicystate-airplane-sw st) (netpolicystate-wifi-metered st)
-      (netpolicystate-doze-active st) (netpolicystate-low-power-active st)
-      (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-      (netpolicystate-critical-shutdown-active st)
-      (netpolicystate-auth-locked st) (netpolicystate-auth-revocation-pending st)
-      (netpolicystate-svc-net-quarantined st)
-      apps tombs efloor conns (netpolicystate-fw-rules st)
-      ncid (netpolicystate-next-fw-rule-id st) td alw den
-      (netpolicystate-last-barrier-gen st) (netpolicystate-min-barrier-gen st)
-      (netpolicystate-consumed-once-ids st) (netpolicystate-consumed-once-floor st)))
+  (def- prune-for-app ((st NetPolicyState) (app AppNetPolicy)) -> NetPolicyState
+    (apply-prune st
+      (keep-if (netpolicystate-active-conns st)
+        (lambda (c)
+          (not (and (equal (activeconn-app-id c) (appnetpolicy-app-id app))
+                    (conn-violates-policy? st c app)))))))
 
   ;; Register or update a per-app network capability policy (capped at 64 apps).
-  ;; Rejects reserved "sys.*" app ids, preserves spent quota via tombstones AND monotonic evicted-quota-floor
-  ;; (so cycling 128 apps can never reset spent bytes to 0), and prunes violating active connections.
   (def net-register-app ((st NetPolicyState) (app-id str) (cap-mask i64) (quota-limit i64)
                          (sandboxed bool) (allowlist (list str))) -> NetResult
     (cond
@@ -1332,7 +898,7 @@
       ((or (fx< quota-limit 0) (fx> quota-limit (MAX-QUOTA-BYTES))) (make-NetResult st 20 nil))
       (t
        (let ((norm-al (norm-allowlist-loop allowlist 0 nil)))
-         (if (allowlist-err? norm-al)
+         (if (and (not (null norm-al)) (equal (car norm-al) "!"))
            (make-NetResult st 21 nil)
            (let ((existing (net-find-app st app-id)))
              (if (and (null existing) (fx>= (net-app-count st) 64))
@@ -1345,95 +911,57 @@
                               (t efloor)))
                       (ports (if (null existing) nil (appnetpolicy-port-allowlist existing)))
                       (entry (make-AppNetPolicy app-id cap-mask quota-limit used sandboxed norm-al ports))
-                      (apps1 (upsert-app-sorted (netpolicystate-apps st) entry))
-                      (tombs1 (if (null tomb)
-                                (netpolicystate-quota-tombstones st)
-                                (remove-tombstone (netpolicystate-quota-tombstones st) app-id nil)))
-                      (old-c (netpolicystate-active-conns st))
-                      (kept-c (prune-app-conns-loop st old-c entry nil))
-                      (dropped (fx- (len old-c) (len kept-c)))
-                      (st1 (with-tables st apps1 tombs1 efloor kept-c
-                                        (netpolicystate-next-conn-id st)
-                                        (sat-add (netpolicystate-torn-down-count st) dropped)
-                                        (netpolicystate-allowed-count st)
-                                        (netpolicystate-denied-count st))))
-                 (make-NetResult st1 0 t)))))))))
-  ;; Configure an explicit sorted, deduplicated port allowlist (<= 16 ports in [1, 65535]) for an app,
-  ;; immediately pruning any live connections of app-id whose port is no longer permitted.
+                      (st1 (upd-nps st
+                             :apps (upsert-app-sorted (netpolicystate-apps st) entry)
+                             :quota-tombstones (if (null tomb)
+                                                 (netpolicystate-quota-tombstones st)
+                                                 (remove-tombstone (netpolicystate-quota-tombstones st) app-id)))))
+                 (make-NetResult (prune-for-app st1 entry) 0 t)))))))))
+  ;; Configure an explicit sorted, deduplicated port allowlist (<= 16 ports in [1, 65535]) for an app.
   (def net-set-app-ports ((st NetPolicyState) (app-id str) (ports (list i64))) -> NetResult
     (let ((existing (net-find-app st app-id)))
       (if (null existing)
         (make-NetResult st 22 nil)
         (let ((norm-p (norm-ports-loop ports 0 nil)))
-          (if (ports-err? norm-p)
+          (if (and (not (null norm-p)) (fx< (car norm-p) 0))
             (make-NetResult st 39 nil)
-            (let* ((upd (make-AppNetPolicy
-                          (appnetpolicy-app-id existing) (appnetpolicy-cap-mask existing)
-                          (appnetpolicy-quota-limit-bytes existing) (appnetpolicy-quota-used-bytes existing)
-                          (appnetpolicy-sandboxed existing) (appnetpolicy-allowlist existing) norm-p))
-                   (apps1 (upsert-app-sorted (netpolicystate-apps st) upd))
-                   (old-c (netpolicystate-active-conns st))
-                   (kept-c (prune-app-conns-loop st old-c upd nil))
-                   (dropped (fx- (len old-c) (len kept-c)))
-                   (st1 (with-tables st apps1 (netpolicystate-quota-tombstones st)
-                                     (netpolicystate-evicted-quota-floor st) kept-c
-                                     (netpolicystate-next-conn-id st)
-                                     (sat-add (netpolicystate-torn-down-count st) dropped)
-                                     (netpolicystate-allowed-count st)
-                                     (netpolicystate-denied-count st))))
-              (make-NetResult st1 0 t)))))))
-  ;; Remove a registered app policy, ALWAYS succeeding even when the 128-entry tombstone ledger is full,
-  ;; latching any evicted non-zero usage into monotonic evicted-quota-floor and tearing down active conns.
+            (let* ((upd (upd-app existing :port-allowlist norm-p))
+                   (st1 (upd-nps st :apps (upsert-app-sorted (netpolicystate-apps st) upd))))
+              (make-NetResult (prune-for-app st1 upd) 0 t)))))))
+  ;; Remove a registered app policy, recording tombstones/evicted-quota-floor and tearing down its conns.
   (def net-remove-app ((st NetPolicyState) (app-id str)) -> NetResult
     (let ((existing (net-find-app st app-id)))
       (if (null existing)
         (make-NetResult st 22 nil)
-        (let* ((used (appnetpolicy-quota-used-bytes existing))
-               (old-tombs (netpolicystate-quota-tombstones st))
-               (apps1 (remove-app-loop (netpolicystate-apps st) app-id nil))
-               (tombs1 (record-tombstone-bounded old-tombs app-id used))
-               (efloor1 (next-evicted-floor old-tombs (netpolicystate-evicted-quota-floor st) app-id used))
-               (old-c (netpolicystate-active-conns st))
-               (kept-c (drop-app-conns old-c app-id nil))
-               (dropped (fx- (len old-c) (len kept-c)))
-               (st1 (with-tables st apps1 tombs1 efloor1 kept-c
-                                 (netpolicystate-next-conn-id st)
-                                 (sat-add (netpolicystate-torn-down-count st) dropped)
-                                 (netpolicystate-allowed-count st)
-                                 (netpolicystate-denied-count st))))
-          (make-NetResult st1 0 t)))))
-  ;; Privileged operator/admin single-app quota reset override: explicitly zeroes one registered app's
-  ;; accumulated byte usage and removes its tombstone. Automatic re-registration after app churn still
-  ;; enforces evicted-quota-floor until an explicit net-reset-billing rollover clears the floor.
+        (let* ((tf (record-tomb-and-floor (netpolicystate-quota-tombstones st)
+                     (netpolicystate-evicted-quota-floor st) app-id
+                     (appnetpolicy-quota-used-bytes existing)))
+               (st1 (upd-nps st
+                      :apps (keep-if (netpolicystate-apps st)
+                                     (lambda (a) (not (equal (appnetpolicy-app-id a) app-id))))
+                      :quota-tombstones (at tf 0)
+                      :evicted-quota-floor (at tf 1))))
+          (make-NetResult
+            (apply-prune st1 (keep-if (netpolicystate-active-conns st1)
+                                      (lambda (c) (not (equal (activeconn-app-id c) app-id)))))
+            0 t)))))
+  ;; Privileged single-app quota reset override: zeroes app byte usage and clears its tombstone.
   (def net-reset-app-quota ((st NetPolicyState) (app-id str)) -> NetResult
     (let ((existing (net-find-app st app-id)))
       (if (null existing)
         (make-NetResult st 22 nil)
-        (let* ((upd (make-AppNetPolicy
-                      (appnetpolicy-app-id existing) (appnetpolicy-cap-mask existing)
-                      (appnetpolicy-quota-limit-bytes existing) 0
-                      (appnetpolicy-sandboxed existing) (appnetpolicy-allowlist existing)
-                      (appnetpolicy-port-allowlist existing)))
-               (apps1 (upsert-app-sorted (netpolicystate-apps st) upd))
-               (tombs1 (remove-tombstone (netpolicystate-quota-tombstones st) app-id nil))
-               (st1 (with-tables st apps1 tombs1 (netpolicystate-evicted-quota-floor st)
-                                 (netpolicystate-active-conns st)
-                                 (netpolicystate-next-conn-id st)
-                                 (netpolicystate-torn-down-count st)
-                                 (netpolicystate-allowed-count st)
-                                 (netpolicystate-denied-count st))))
-          (make-NetResult st1 0 t)))))
+        (make-NetResult
+          (upd-nps st
+            :apps (upsert-app-sorted (netpolicystate-apps st) (upd-app existing :quota-used-bytes 0))
+            :quota-tombstones (remove-tombstone (netpolicystate-quota-tombstones st) app-id))
+          0 t))))
   ;; Explicit billing-cycle reset: zeroes quota-used-bytes for all apps, clears tombstones, and resets floor.
   (def net-reset-billing ((st NetPolicyState)) -> NetPolicyState
-    (with-tables st (zero-all-app-quotas (netpolicystate-apps st) nil) nil 0
-                 (netpolicystate-active-conns st)
-                 (netpolicystate-next-conn-id st)
-                 (netpolicystate-torn-down-count st)
-                 (netpolicystate-allowed-count st)
-                 (netpolicystate-denied-count st)))
+    (upd-nps st :apps (zero-all-app-quotas (netpolicystate-apps st) nil)
+                :quota-tombstones nil :evicted-quota-floor 0))
+
   ;; Return the total number of live active network connections tracked in st.
-  (def net-active-conn-count ((st NetPolicyState)) -> i64
-    (len (netpolicystate-active-conns st)))
+  (def net-active-conn-count ((st NetPolicyState)) -> i64 (len (netpolicystate-active-conns st)))
   ;; Count active connections owned by app-id.
   (def- count-app-conns-loop ((xs (list ActiveConn)) (app-id str) (n i64)) -> i64
     (cond
@@ -1445,10 +973,7 @@
     (count-app-conns-loop (netpolicystate-active-conns st) app-id 0))
   ;; Find an ActiveConn by conn-id, returning nil if absent.
   (def- find-conn-loop ((xs (list ActiveConn)) (cid i64)) -> (? ActiveConn)
-    (cond
-      ((null xs) nil)
-      ((fx= (activeconn-conn-id (car xs)) cid) (car xs))
-      (t (find-conn-loop (cdr xs) cid))))
+    (find-if xs (lambda (c) (fx= (activeconn-conn-id c) cid))))
   ;; Lookup an ActiveConn by conn-id in st, returning nil if absent.
   (def net-find-conn ((st NetPolicyState) (conn-id i64)) -> (? ActiveConn)
     (find-conn-loop (netpolicystate-active-conns st) conn-id))
@@ -1459,25 +984,20 @@
       ((fx= (activeconn-conn-id (car xs)) (activeconn-conn-id upd))
        (replace-conn-loop (cdr xs) upd (cons upd acc)))
       (t (replace-conn-loop (cdr xs) upd (cons (car xs) acc)))))
-  ;; Remove ActiveConn matching conn-id, preserving order.
-  (def- remove-conn-loop ((xs (list ActiveConn)) (cid i64) (acc (list ActiveConn))) -> (list ActiveConn)
-    (cond
-      ((null xs) (reverse acc))
-      ((fx= (activeconn-conn-id (car xs)) cid) (remove-conn-loop (cdr xs) cid acc))
-      (t (remove-conn-loop (cdr xs) cid (cons (car xs) acc)))))
   ;; Owner-checked explicit close of an active connection by conn-id.
   (def net-close-conn ((st NetPolicyState) (conn-id i64) (app-id str)) -> NetResult
-    (let ((c (find-conn-loop (netpolicystate-active-conns st) conn-id)))
+    (let ((c (net-find-conn st conn-id)))
       (if (or (null c) (not (equal (activeconn-app-id c) app-id)))
         (make-NetResult st 38 nil)
-        (let ((rem (remove-conn-loop (netpolicystate-active-conns st) conn-id nil)))
-          (make-NetResult (with-conns st rem 0) 0 t)))))
+        (make-NetResult
+          (upd-nps st :active-conns
+            (keep-if (netpolicystate-active-conns st)
+                     (lambda (x) (not (fx= (activeconn-conn-id x) conn-id)))))
+          0 t))))
+
   ;; Return the number of configured firewall rules in st.
-  (def net-fw-rule-count ((st NetPolicyState)) -> i64
-    (len (netpolicystate-fw-rules st)))
-  ;; Deterministic specificity score for firewall rule r:
-  ;; exact app > wildcard app > exact host > longer wildcard host > shorter wildcard host > "*",
-  ;; with exact port (> 0) acting strictly as a pure tie-breaker (host-score * 2 + port-tie).
+  (def net-fw-rule-count ((st NetPolicyState)) -> i64 (len (netpolicystate-fw-rules st)))
+  ;; Deterministic specificity score for firewall rule r (ties broken fail-closed in favor of FW-DENY).
   (def- fw-specificity ((r FirewallRule)) -> i64
     (let* ((app-s (if (equal (firewallrule-app-id r) "*") 0 100000))
            (pat (firewallrule-host-pattern r))
@@ -1487,51 +1007,32 @@
                      (t (fx+ 5000 (len pat)))))
            (port-s (if (fx= (firewallrule-port r) 0) 0 1)))
       (fx+ app-s (fx+ (fx* host-s 2) port-s))))
-  ;; Evaluate specificity-ordered firewall rules for (app-id, norm-host, port).
-  ;; A strictly more specific FW-ALLOW overrides a broader FW-DENY; equal specificity ties FAIL-CLOSED (DENY wins).
+  ;; Evaluate specificity-ordered firewall rules for (app-id, norm-host, port); equal ties fail-closed.
   (def- fw-denied-loop ((xs (list FirewallRule)) (app-id str) (norm-host str) (port i64)
                         (best-deny i64) (best-allow i64)) -> bool
     (if (null xs)
       (and (fx>= best-deny 0) (fx>= best-deny best-allow))
       (let* ((r (car xs))
-             (app-m (or (equal (firewallrule-app-id r) "*") (equal (firewallrule-app-id r) app-id)))
-             (host-m (fw-host-match? norm-host (firewallrule-host-pattern r)))
-             (port-m (or (fx= (firewallrule-port r) 0) (fx= (firewallrule-port r) port))))
-        (if (and app-m host-m port-m)
+             (hit (and (or (equal (firewallrule-app-id r) "*") (equal (firewallrule-app-id r) app-id))
+                       (fw-host-match? norm-host (firewallrule-host-pattern r))
+                       (or (fx= (firewallrule-port r) 0) (fx= (firewallrule-port r) port)))))
+        (if hit
           (let ((sc (fw-specificity r)))
             (if (fx= (firewallrule-action r) 0)
-              (fw-denied-loop (cdr xs) app-id norm-host port (if (fx> sc best-deny) sc best-deny) best-allow)
-              (fw-denied-loop (cdr xs) app-id norm-host port best-deny (if (fx> sc best-allow) sc best-allow))))
+              (fw-denied-loop (cdr xs) app-id norm-host port (max-i64 sc best-deny) best-allow)
+              (fw-denied-loop (cdr xs) app-id norm-host port best-deny (max-i64 sc best-allow))))
           (fw-denied-loop (cdr xs) app-id norm-host port best-deny best-allow)))))
   ;; True when firewall rules deny (app-id, norm-host, port).
   (def- fw-denied? ((rules (list FirewallRule)) (app-id str) (norm-host str) (port i64)) -> bool
     (fw-denied-loop rules app-id norm-host port -1 -1))
-  ;; Drop any active connections now denied by the firewall rules.
-  (def- prune-fw-conns ((xs (list ActiveConn)) (rules (list FirewallRule))
-                        (acc (list ActiveConn))) -> (list ActiveConn)
-    (if (null xs)
-      (reverse acc)
-      (let ((c (car xs)))
-        (if (fw-denied? rules (activeconn-app-id c) (activeconn-endpoint c) (activeconn-port c))
-          (prune-fw-conns (cdr xs) rules acc)
-          (prune-fw-conns (cdr xs) rules (cons c acc))))))
-  ;; Rebuild NetPolicyState replacing firewall rules, active connections, next-fw-rule-id, and torn-down-count.
-  (def- with-fw ((st NetPolicyState) (conns (list ActiveConn)) (rules (list FirewallRule))
-                 (next-rid i64) (dropped i64)) -> NetPolicyState
-    (make-NetPolicyState
-      (netpolicystate-wifi-state st) (netpolicystate-cell-state st) (netpolicystate-bt-state st)
-      (netpolicystate-airplane-hw st) (netpolicystate-airplane-sw st) (netpolicystate-wifi-metered st)
-      (netpolicystate-doze-active st) (netpolicystate-low-power-active st)
-      (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-      (netpolicystate-critical-shutdown-active st) (netpolicystate-auth-locked st)
-      (netpolicystate-auth-revocation-pending st) (netpolicystate-svc-net-quarantined st)
-      (netpolicystate-apps st) (netpolicystate-quota-tombstones st)
-      (netpolicystate-evicted-quota-floor st) conns rules (netpolicystate-next-conn-id st)
-      next-rid (sat-add (netpolicystate-torn-down-count st) dropped)
-      (netpolicystate-allowed-count st) (netpolicystate-denied-count st)
-      (netpolicystate-last-barrier-gen st) (netpolicystate-min-barrier-gen st)
-      (netpolicystate-consumed-once-ids st) (netpolicystate-consumed-once-floor st)))
-  ;; Add a bounded firewall rule (max 64 rules), rejecting ID exhaustion and pruning newly blocked active conns.
+  ;; Drop any active connections now denied by firewall rules on st.
+  (def- prune-fw-on ((st NetPolicyState)) -> NetPolicyState
+    (let ((rules (netpolicystate-fw-rules st)))
+      (apply-prune st
+        (keep-if (netpolicystate-active-conns st)
+          (lambda (c) (not (fw-denied? rules (activeconn-app-id c)
+                                       (activeconn-endpoint c) (activeconn-port c))))))))
+  ;; Add a bounded firewall rule (max 64 rules), rejecting ID exhaustion and pruning newly blocked conns.
   (def net-add-fw-rule ((st NetPolicyState) (app-id str) (host-pattern str)
                         (port i64) (action i64)) -> NetResult
     (cond
@@ -1542,53 +1043,36 @@
       ((fx>= (net-fw-rule-count st) 64) (make-NetResult st 36 nil))
       ((fx>= (netpolicystate-next-fw-rule-id st) (MAX-ID)) (make-NetResult st 41 nil))
       (t
-       (let ((norm-pat
-               (cond
-                 ((fx= action 0) (net-normalize-fw-deny-pattern host-pattern))
-                 ((equal host-pattern "*") "*")
-                 (t (net-normalize-pattern host-pattern)))))
+       (let ((norm-pat (cond ((fx= action 0) (net-normalize-fw-deny-pattern host-pattern))
+                             ((equal host-pattern "*") "*")
+                             (t (net-normalize-pattern host-pattern)))))
          (if (fx= (len norm-pat) 0)
            (make-NetResult st 21 nil)
            (let* ((rid (netpolicystate-next-fw-rule-id st))
-                  (rules1 (append (netpolicystate-fw-rules st)
-                                  (list (make-FirewallRule rid app-id norm-pat port action))))
-                  (old-c (netpolicystate-active-conns st))
-                  (kept-c (if (fx= action 0) (prune-fw-conns old-c rules1 nil) old-c))
-                  (dropped (fx- (len old-c) (len kept-c))))
-             (make-NetResult (with-fw st kept-c rules1 (fx+ rid 1) dropped) 0 t)))))))
-  ;; Remove firewall rule matching rule-id; returns unchanged list if absent.
-  (def- remove-fw-loop ((xs (list FirewallRule)) (rid i64) (acc (list FirewallRule))) -> (list FirewallRule)
-    (cond
-      ((null xs) (reverse acc))
-      ((fx= (firewallrule-rule-id (car xs)) rid) (remove-fw-loop (cdr xs) rid acc))
-      (t (remove-fw-loop (cdr xs) rid (cons (car xs) acc)))))
+                  (st1 (upd-nps st
+                         :fw-rules (append (netpolicystate-fw-rules st)
+                                           (list (make-FirewallRule rid app-id norm-pat port action)))
+                         :next-fw-rule-id (fx+ rid 1))))
+             (make-NetResult (if (fx= action 0) (prune-fw-on st1) st1) 0 t)))))))
   ;; Delete a firewall rule by rule-id and prune active connections if removing FW-ALLOW exposes FW-DENY.
   (def net-remove-fw-rule ((st NetPolicyState) (rule-id i64)) -> NetResult
     (let* ((old (netpolicystate-fw-rules st))
-           (rem (remove-fw-loop old rule-id nil)))
+           (rem (keep-if old (lambda (r) (not (fx= (firewallrule-rule-id r) rule-id))))))
       (if (fx= (len old) (len rem))
         (make-NetResult st 37 nil)
-        (let* ((old-c (netpolicystate-active-conns st))
-               (kept-c (prune-fw-conns old-c rem nil))
-               (dropped (fx- (len old-c) (len kept-c))))
-          (make-NetResult (with-fw st kept-c rem (netpolicystate-next-fw-rule-id st) dropped) 0 t)))))
+        (make-NetResult (prune-fw-on (upd-nps st :fw-rules rem)) 0 t))))
 
-  ;; Increment denied-count on st without mutating quotas or connections.
-  (def- bump-denied ((st NetPolicyState)) -> NetPolicyState
-    (with-tables st (netpolicystate-apps st) (netpolicystate-quota-tombstones st)
-                 (netpolicystate-evicted-quota-floor st)
-                 (netpolicystate-active-conns st) (netpolicystate-next-conn-id st)
-                 (netpolicystate-torn-down-count st) (netpolicystate-allowed-count st)
-                 (sat-add (netpolicystate-denied-count st) 1)))
+  ;; Construct a denied NetAuthResult incrementing denied-count without consuming grants or charging quota.
+  (def- deny-auth-res ((st NetPolicyState) (code i64) (auth NetAuthPolicy)) -> NetAuthResult
+    (make-NetAuthResult
+      (upd-nps st :denied-count (sat-add (netpolicystate-denied-count st) 1))
+      nil code 0 0 nil 0 auth))
   ;; Return NetAuthPolicy with one-shot grant fields cleared while preserving fences and epochs.
   (def- clear-once-policy ((auth NetAuthPolicy)) -> NetAuthPolicy
     (make-NetAuthPolicy (netauthpolicy-locked auth) (netauthpolicy-revocation-pending auth)
                         (netauthpolicy-svc-net-quarantined auth) (netauthpolicy-foreground-app auth)
                         nil "" 0 nil (netauthpolicy-focus-epoch auth)
                         (netauthpolicy-session-epoch auth) (netauthpolicy-barrier-gen auth)))
-  ;; Construct a denied NetAuthResult incrementing denied-count without consuming grants or charging quota.
-  (def- deny-auth-res ((st NetPolicyState) (code i64) (auth NetAuthPolicy)) -> NetAuthResult
-    (make-NetAuthResult (bump-denied st) nil code 0 0 nil 0 auth))
   ;; Evaluate operational RF-kill, shutdown, and authority/quarantine fences via os-wl-rfkill-clear-p.
   (def- rf-auth-fence-code ((st NetPolicyState) (locked bool) (rev-pend bool) (q-net bool)) -> i64
     (let ((rf-ok (owl/os-wl-rfkill-clear-p (if (net-airplane-active? st) 1 0) 0 (if q-net 1 0)
@@ -1597,25 +1081,20 @@
         ((and rf-ok (not locked) (not rev-pend)) 0)
         ((net-airplane-active? st) 1)
         ((netpolicystate-critical-shutdown-active st) 23)
-        (locked 25)
-        (rev-pend 26)
-        (q-net 27)
-        (t 1))))
+        (locked 25) (rev-pend 26) (q-net 27) (t 1))))
   ;; Check latched RF-kill, shutdown, and authority-fence flags for read-only evaluation paths.
   (def- latched-rf-auth-fence-code ((st NetPolicyState)) -> i64
-    (rf-auth-fence-code st
-                        (netpolicystate-auth-locked st)
+    (rf-auth-fence-code st (netpolicystate-auth-locked st)
                         (netpolicystate-auth-revocation-pending st)
                         (netpolicystate-svc-net-quarantined st)))
   ;; Check live NetAuthPolicy lock/revocation/quarantine fences alongside RF-kill, shutdown, and barrier floor.
   (def- live-rf-auth-fence-code ((st NetPolicyState) (auth NetAuthPolicy)) -> i64
-    (rf-auth-fence-code st
-                        (netauthpolicy-locked auth)
+    (rf-auth-fence-code st (netauthpolicy-locked auth)
                         (or (netauthpolicy-revocation-pending auth)
                             (barrier-stale? st (netauthpolicy-barrier-gen auth)))
                         (netauthpolicy-svc-net-quarantined auth)))
-  ;; Evaluate shared app capability, background restriction, metered, DNS, SSRF IP, port, firewall,
-  ;; sandbox allowlist, quota, connection cap, and ID exhaustion checks without mutating state.
+  ;; Evaluate shared app capability, bg restriction, metered, DNS, SSRF IP, port, firewall, allowlist,
+  ;; quota, connection cap, and ID exhaustion checks without mutating state.
   (def- eval-core-code ((st NetPolicyState) (app AppNetPolicy) (fg? bool) (req-metered bool)
                         (bytes i64) (endpoint str) (port i64) (resolved-ip str)
                         (check-conn? bool) (check-new-slot? bool)) -> i64
@@ -1637,233 +1116,168 @@
         ((and check-conn? (not (net-port-allowed? port (appnetpolicy-port-allowlist app)))) 32)
         ((fw-denied? (netpolicystate-fw-rules st) (appnetpolicy-app-id app) norm-host port) 34)
         ((and (appnetpolicy-sandboxed app)
-              (not (net-host-allowed? norm-host (appnetpolicy-allowlist app))))
-         12)
+              (not (net-host-allowed? norm-host (appnetpolicy-allowlist app)))) 12)
         ((or (fx<= limit 0) (not (ona/os-net-quota-admit used bytes limit))) 10)
         ((and check-new-slot? (fx>= (netpolicystate-next-conn-id st) (MAX-ID))) 41)
         ((and check-new-slot?
               (or (fx>= (net-active-conn-count st) 64)
-                  (fx>= (net-app-conn-count st (appnetpolicy-app-id app)) 8)))
-         35)
+                  (fx>= (net-app-conn-count st (appnetpolicy-app-id app)) 8))) 35)
         (t 0))))
-  ;; Private commit helper invoked ONLY by authority-verified net-commit-with-auth.
-  ;; Charges bytes, records one-shot grant consumption, and opens an ActiveConn bound to epochs/grant.
-  (def- commit-allow-state ((st NetPolicyState) (app AppNetPolicy) (bytes i64)
-                            (norm-host str) (resolved-ip str) (port i64) (fg? bool)
-                            (sep i64) (fep i64) (bgen i64) (gid i64) (once-b bool)
-                            (conn-met? bool) (hops i64)) -> NetPolicyState
-    (let* ((upd (make-AppNetPolicy
-                  (appnetpolicy-app-id app) (appnetpolicy-cap-mask app)
-                  (appnetpolicy-quota-limit-bytes app)
-                  (sat-add (appnetpolicy-quota-used-bytes app) bytes)
-                  (appnetpolicy-sandboxed app) (appnetpolicy-allowlist app)
-                  (appnetpolicy-port-allowlist app)))
-           (apps1 (upsert-app-sorted (netpolicystate-apps st) upd))
-           (cid (netpolicystate-next-conn-id st))
-           (rt (net-active-route st))
-           (conns1 (append (netpolicystate-active-conns st)
-                           (list (make-ActiveConn cid (appnetpolicy-app-id app)
-                                                  norm-host resolved-ip port fg? sep fep bgen
-                                                  gid once-b conn-met? rt hops bytes))))
-           (rec (if once-b
-                  (record-once-grant (netpolicystate-consumed-once-ids st)
-                                     (netpolicystate-consumed-once-floor st) gid)
-                  (list (netpolicystate-consumed-once-ids st)
-                        (netpolicystate-consumed-once-floor st)))))
-      (make-NetPolicyState
-        (netpolicystate-wifi-state st) (netpolicystate-cell-state st) (netpolicystate-bt-state st)
-        (netpolicystate-airplane-hw st) (netpolicystate-airplane-sw st) (netpolicystate-wifi-metered st)
-        (netpolicystate-doze-active st) (netpolicystate-low-power-active st)
-        (netpolicystate-data-saver-active st) (netpolicystate-thermal-bg-suspended st)
-        (netpolicystate-critical-shutdown-active st)
-        (netpolicystate-auth-locked st) (netpolicystate-auth-revocation-pending st)
-        (netpolicystate-svc-net-quarantined st)
-        apps1 (netpolicystate-quota-tombstones st) (netpolicystate-evicted-quota-floor st)
-        conns1 (netpolicystate-fw-rules st) (fx+ cid 1) (netpolicystate-next-fw-rule-id st)
-        (netpolicystate-torn-down-count st) (sat-add (netpolicystate-allowed-count st) 1)
-        (netpolicystate-denied-count st) (netpolicystate-last-barrier-gen st)
-        (netpolicystate-min-barrier-gen st) (at rec 0) (at rec 1))))
-  ;; Pure read-only policy evaluation of a NetRequest (NEVER mutates state, opens conns, or charges bytes).
+  ;; Shared pre-app validation for request/connect admission (fence, direction, bytes, optional hop/port, route).
+  (def- precheck-code ((st NetPolicyState) (fence i64) (dir i64) (bytes i64)
+                       (check-conn? bool) (hop i64) (port i64)) -> i64
+    (cond
+      ((not (fx= fence 0)) fence)
+      ((and (not (fx= dir 1)) (not (fx= dir 2))) 14)
+      ((or (fx<= bytes 0) (fx> bytes (MAX-QUOTA-BYTES))) 13)
+      ((and check-conn? (or (fx< hop 0) (fx> hop 5))) 33)
+      ((and check-conn? (not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) port))) 31)
+      ((not (net-has-data-route? st)) 2)
+      (t 0)))
+
+  ;; Pure read-only policy evaluation of a NetRequest (never mutates state or charges bytes).
   (def net-check-request ((st NetPolicyState) (req NetRequest)) -> NetResult
-    (let* ((dir (netrequest-direction req))
-           (bytes (netrequest-byte-count req))
-           (af (latched-rf-auth-fence-code st))
-           (code (cond
-                   ((not (fx= af 0)) af)
-                   ((and (not (fx= dir 1)) (not (fx= dir 2))) 14)
-                   ((or (fx<= bytes 0) (fx> bytes (MAX-QUOTA-BYTES))) 13)
-                   ((not (net-has-data-route? st)) 2)
-                   (t
-                    (let ((app (net-find-app st (netrequest-app-id req))))
-                      (if (null app)
-                        3
-                        (eval-core-code st app (netrequest-is-foreground req)
-                                        (netrequest-req-metered req) bytes
-                                        (netrequest-endpoint req) 0 "" nil nil)))))))
+    (let* ((pre (precheck-code st (latched-rf-auth-fence-code st)
+                               (netrequest-direction req) (netrequest-byte-count req) nil 0 0))
+           (code (if (not (fx= pre 0)) pre
+                   (let ((app (net-find-app st (netrequest-app-id req))))
+                     (if (null app) 3
+                       (eval-core-code st app (netrequest-is-foreground req)
+                                       (netrequest-req-metered req) (netrequest-byte-count req)
+                                       (netrequest-endpoint req) 0 "" nil nil))))))
       (make-NetResult st code (fx= code 0))))
-  ;; Pure read-only alias for net-check-request returning ok/code without mutating state.
-  (def net-eval-request ((st NetPolicyState) (req NetRequest)) -> NetResult
-    (net-check-request st req))
-  ;; Pure read-only policy evaluation of a NetConnectReq (NEVER mutates state, opens conns, or charges bytes).
+  ;; Pure read-only alias for net-check-request.
+  (def net-eval-request ((st NetPolicyState) (req NetRequest)) -> NetResult (net-check-request st req))
+  ;; Pure read-only policy evaluation of a NetConnectReq (never mutates state or opens conns).
   (def net-check-connect ((st NetPolicyState) (req NetConnectReq)) -> NetResult
-    (let* ((dir (netconnectreq-direction req))
-           (bytes (netconnectreq-byte-count req))
-           (port (netconnectreq-port req))
-           (hop (netconnectreq-redirect-hop req))
-           (af (latched-rf-auth-fence-code st))
-           (code (cond
-                   ((not (fx= af 0)) af)
-                   ((and (not (fx= dir 1)) (not (fx= dir 2))) 14)
-                   ((or (fx<= bytes 0) (fx> bytes (MAX-QUOTA-BYTES))) 13)
-                   ((or (fx< hop 0) (fx> hop 5)) 33)
-                   ((not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) port)) 31)
-                   ((not (net-has-data-route? st)) 2)
-                   (t
-                    (let ((app (net-find-app st (netconnectreq-app-id req))))
-                      (if (null app)
-                        3
-                        (eval-core-code st app (netconnectreq-is-foreground req)
-                                        (netconnectreq-req-metered req) bytes
-                                        (netconnectreq-endpoint req) port
-                                        (netconnectreq-resolved-ip req) t t)))))))
+    (let* ((pre (precheck-code st (latched-rf-auth-fence-code st)
+                               (netconnectreq-direction req) (netconnectreq-byte-count req) t
+                               (netconnectreq-redirect-hop req) (netconnectreq-port req)))
+           (code (if (not (fx= pre 0)) pre
+                   (let ((app (net-find-app st (netconnectreq-app-id req))))
+                     (if (null app) 3
+                       (eval-core-code st app (netconnectreq-is-foreground req)
+                                       (netconnectreq-req-metered req) (netconnectreq-byte-count req)
+                                       (netconnectreq-endpoint req) (netconnectreq-port req)
+                                       (netconnectreq-resolved-ip req) t t))))))
       (make-NetResult st code (fx= code 0))))
-  ;; Pure read-only alias for net-check-connect returning ok/code without mutating state.
-  (def net-eval-connect ((st NetPolicyState) (req NetConnectReq)) -> NetResult
-    (net-check-connect st req))
+  ;; Pure read-only alias for net-check-connect.
+  (def net-eval-connect ((st NetPolicyState) (req NetConnectReq)) -> NetResult (net-check-connect st req))
   ;; Compute decision code for a NetConnectReq bound to a live NetAuthPolicy (pure, no mutation).
   (def- eval-with-auth-code ((st NetPolicyState) (auth NetAuthPolicy) (req NetConnectReq)) -> i64
-    (let ((dir (netconnectreq-direction req))
-          (bytes (netconnectreq-byte-count req))
-          (port (netconnectreq-port req))
-          (hop (netconnectreq-redirect-hop req))
-          (aid (netconnectreq-app-id req))
-          (fence (live-rf-auth-fence-code st auth)))
-      (cond
-        ((not (fx= fence 0)) fence)
-        ((and (not (fx= dir 1)) (not (fx= dir 2))) 14)
-        ((or (fx<= bytes 0) (fx> bytes (MAX-QUOTA-BYTES))) 13)
-        ((or (fx< hop 0) (fx> hop 5)) 33)
-        ((not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) port)) 31)
-        ((not (net-has-data-route? st)) 2)
-        (t
-         (let ((app (net-find-app st aid)))
-           (cond
-             ((null app) 3)
-             ((or (not (netauthpolicy-has-net-grant auth))
-                  (not (equal (netauthpolicy-grant-app-id auth) aid))
-                  (fx<= (netauthpolicy-grant-id auth) 0)
-                  (and (netauthpolicy-grant-once auth)
-                       (once-grant-consumed? st (netauthpolicy-grant-id auth))))
-              28)
-             (t
-              (let ((trusted-fg (equal (netauthpolicy-foreground-app auth) aid)))
-                (if (and (netconnectreq-is-foreground req) (not trusted-fg))
-                  29
-                  (eval-core-code st app (and (netconnectreq-is-foreground req) trusted-fg)
-                                  (netconnectreq-req-metered req) bytes
-                                  (netconnectreq-endpoint req) port
-                                  (netconnectreq-resolved-ip req) t t))))))))))
+    (let ((pre (precheck-code st (live-rf-auth-fence-code st auth)
+                              (netconnectreq-direction req) (netconnectreq-byte-count req) t
+                              (netconnectreq-redirect-hop req) (netconnectreq-port req)))
+          (aid (netconnectreq-app-id req)))
+      (if (not (fx= pre 0))
+        pre
+        (let ((app (net-find-app st aid)))
+          (cond
+            ((null app) 3)
+            ((or (not (netauthpolicy-has-net-grant auth))
+                 (not (equal (netauthpolicy-grant-app-id auth) aid))
+                 (fx<= (netauthpolicy-grant-id auth) 0)
+                 (and (netauthpolicy-grant-once auth)
+                      (once-grant-consumed? st (netauthpolicy-grant-id auth)))) 28)
+            (t
+             (let ((trusted-fg (equal (netauthpolicy-foreground-app auth) aid)))
+               (if (and (netconnectreq-is-foreground req) (not trusted-fg))
+                 29
+                 (eval-core-code st app (and (netconnectreq-is-foreground req) trusted-fg)
+                                 (netconnectreq-req-metered req) (netconnectreq-byte-count req)
+                                 (netconnectreq-endpoint req) (netconnectreq-port req)
+                                 (netconnectreq-resolved-ip req) t t)))))))))
   ;; Pure dry-run evaluation of a NetConnectReq against NetPolicyState and live NetAuthPolicy.
   (def net-evaluate-with-auth ((st NetPolicyState) (auth NetAuthPolicy)
                                (req NetConnectReq)) -> NetResult
-    (let ((code (eval-with-auth-code st auth req)))
-      (make-NetResult st code (fx= code 0))))
-  ;; Production authority-bound connection admission: syncs authority fences/teardowns, verifies all
-  ;; policies (including grant-app-id and one-shot non-replay), records one-shot consumption in
-  ;; NetPolicyState, charges quota, clears consumed one-shot grant on returned policy, and reports it.
+    (let ((code (eval-with-auth-code st auth req))) (make-NetResult st code (fx= code 0))))
+  ;; Production authority-bound connection admission: syncs fences/teardowns, verifies all policies,
+  ;; records one-shot consumption in NetPolicyState, charges quota, and opens an ActiveConn.
   (def net-commit-with-auth ((st NetPolicyState) (auth NetAuthPolicy)
                              (req NetConnectReq)) -> NetAuthResult
     (let* ((aid (netconnectreq-app-id req))
-           (st-sync (sync-for-app-ctx st auth aid))
-           (code (eval-with-auth-code st-sync auth req)))
+           (st-s (sync-for-app-ctx st auth aid))
+           (code (eval-with-auth-code st-s auth req)))
       (if (not (fx= code 0))
-        (deny-auth-res st-sync code auth)
-        (let ((app (net-find-app st-sync aid)))
+        (deny-auth-res st-s code auth)
+        (let ((app (net-find-app st-s aid)))
           (if (null app)
-            (deny-auth-res st-sync 3 auth)
-            (let* ((fep (netauthpolicy-focus-epoch auth))
-                   (sep (netauthpolicy-session-epoch auth))
-                   (bgen (netauthpolicy-barrier-gen auth))
-                   (gid (netauthpolicy-grant-id auth))
+            (deny-auth-res st-s 3 auth)
+            (let* ((gid (netauthpolicy-grant-id auth))
                    (once? (netauthpolicy-grant-once auth))
-                   (trusted-fg (equal (netauthpolicy-foreground-app auth) aid))
-                   (fg? (and (netconnectreq-is-foreground req) trusted-fg))
-                   (conn-met? (or (netconnectreq-req-metered req) (net-transport-metered? st-sync)))
+                   (fg? (and (netconnectreq-is-foreground req)
+                             (equal (netauthpolicy-foreground-app auth) aid)))
+                   (conn-met? (or (netconnectreq-req-metered req) (net-transport-metered? st-s)))
                    (bytes (netconnectreq-byte-count req))
-                   (cid (netpolicystate-next-conn-id st-sync))
-                   (st1 (commit-allow-state st-sync app bytes
-                                            (net-normalize-host (netconnectreq-endpoint req))
-                                            (netconnectreq-resolved-ip req) (netconnectreq-port req)
-                                            fg? sep fep bgen gid once?
-                                            conn-met? (netconnectreq-redirect-hop req)))
-                   (out-pol (if once? (clear-once-policy auth) auth)))
-              (make-NetAuthResult st1 t 0 cid bytes once? (if once? gid 0) out-pol)))))))
-  ;; Shared commit helper for charging bytes on an existing ActiveConn (optionally updating redirect target).
-  (def- apply-conn-update ((st-sync NetPolicyState) (auth NetAuthPolicy) (app AppNetPolicy)
-                           (c ActiveConn) (ep str) (ip str) (port i64) (met? bool) (hops i64)
-                           (bytes i64)) -> NetAuthResult
-    (let* ((upd-app (make-AppNetPolicy
-                      (appnetpolicy-app-id app) (appnetpolicy-cap-mask app)
-                      (appnetpolicy-quota-limit-bytes app)
-                      (sat-add (appnetpolicy-quota-used-bytes app) bytes)
-                      (appnetpolicy-sandboxed app) (appnetpolicy-allowlist app)
-                      (appnetpolicy-port-allowlist app)))
-           (apps1 (upsert-app-sorted (netpolicystate-apps st-sync) upd-app))
-           (upd-c (make-ActiveConn
-                    (activeconn-conn-id c) (activeconn-app-id c) ep ip port
-                    (activeconn-is-foreground c) (activeconn-session-epoch c)
-                    (activeconn-focus-epoch c) (activeconn-auth-barrier-gen c)
-                    (activeconn-grant-id c) (activeconn-once-bound c) met?
-                    (activeconn-route-kind c) hops (sat-add (activeconn-bytes-charged c) bytes)))
-           (conns1 (replace-conn-loop (netpolicystate-active-conns st-sync) upd-c nil))
-           (st1 (with-tables st-sync apps1 (netpolicystate-quota-tombstones st-sync)
-                             (netpolicystate-evicted-quota-floor st-sync)
-                             conns1 (netpolicystate-next-conn-id st-sync)
-                             (netpolicystate-torn-down-count st-sync)
-                             (sat-add (netpolicystate-allowed-count st-sync) 1)
-                             (netpolicystate-denied-count st-sync))))
-      (make-NetAuthResult st1 t 0 (activeconn-conn-id c) bytes nil 0 auth)))
+                   (cid (netpolicystate-next-conn-id st-s))
+                   (upd (upd-app app :quota-used-bytes (sat-add (appnetpolicy-quota-used-bytes app) bytes)))
+                   (conn (make-ActiveConn cid aid (net-normalize-host (netconnectreq-endpoint req))
+                           (netconnectreq-resolved-ip req) (netconnectreq-port req) fg?
+                           (netauthpolicy-session-epoch auth) (netauthpolicy-focus-epoch auth)
+                           (netauthpolicy-barrier-gen auth) gid once? conn-met?
+                           (net-active-route st-s) (netconnectreq-redirect-hop req) bytes))
+                   (rec (if once?
+                          (record-once-grant (netpolicystate-consumed-once-ids st-s)
+                                             (netpolicystate-consumed-once-floor st-s) gid)
+                          (vec (netpolicystate-consumed-once-ids st-s)
+                               (netpolicystate-consumed-once-floor st-s))))
+                   (st1 (upd-nps st-s
+                          :apps (upsert-app-sorted (netpolicystate-apps st-s) upd)
+                          :active-conns (append (netpolicystate-active-conns st-s) (list conn))
+                          :next-conn-id (fx+ cid 1)
+                          :allowed-count (sat-add (netpolicystate-allowed-count st-s) 1)
+                          :consumed-once-ids (at rec 0)
+                          :consumed-once-floor (at rec 1))))
+              (make-NetAuthResult st1 t 0 cid bytes once? (if once? gid 0)
+                                  (if once? (clear-once-policy auth) auth))))))))
+
   ;; Shared implementation for charging bytes or following a redirect on an existing authorized conn.
   (def- update-existing-conn ((st NetPolicyState) (auth NetAuthPolicy) (conn-id i64)
                               (app-id str) (is-redir bool) (new-ep str) (new-port i64)
                               (new-ip str) (bytes i64)) -> NetAuthResult
-    (let* ((st-sync (sync-for-app-ctx st auth app-id))
-           (fence (live-rf-auth-fence-code st-sync auth)))
+    (let* ((st-s (sync-for-app-ctx st auth app-id))
+           (fence (live-rf-auth-fence-code st-s auth)))
       (cond
-        ((not (fx= fence 0)) (deny-auth-res st-sync fence auth))
-        ((or (fx<= bytes 0) (fx> bytes (MAX-QUOTA-BYTES))) (deny-auth-res st-sync 13 auth))
+        ((not (fx= fence 0)) (deny-auth-res st-s fence auth))
+        ((or (fx<= bytes 0) (fx> bytes (MAX-QUOTA-BYTES))) (deny-auth-res st-s 13 auth))
         ((and is-redir (not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) new-port)))
-         (deny-auth-res st-sync 31 auth))
-        ((not (net-has-data-route? st-sync)) (deny-auth-res st-sync 2 auth))
+         (deny-auth-res st-s 31 auth))
+        ((not (net-has-data-route? st-s)) (deny-auth-res st-s 2 auth))
         (t
-         (let ((c (find-conn-loop (netpolicystate-active-conns st-sync) conn-id)))
+         (let ((c (net-find-conn st-s conn-id)))
            (cond
-             ((or (null c) (not (equal (activeconn-app-id c) app-id))) (deny-auth-res st-sync 38 auth))
-             ((not (conn-matches-auth? c auth)) (deny-auth-res st-sync 28 auth))
-             ((not (fx= (activeconn-route-kind c) (net-active-route st-sync)))
-              (deny-auth-res st-sync 2 auth))
-             ((and (not is-redir)
-                   (not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) (activeconn-port c))))
-              (deny-auth-res st-sync 31 auth))
+             ((or (null c) (not (equal (activeconn-app-id c) app-id))) (deny-auth-res st-s 38 auth))
+             ((not (conn-matches-auth? c auth)) (deny-auth-res st-s 28 auth))
+             ((not (fx= (activeconn-route-kind c) (net-active-route st-s))) (deny-auth-res st-s 2 auth))
+             ((and (not is-redir) (not (ona/os-net-port-ok (MIN-PORT) (MAX-PORT) (activeconn-port c))))
+              (deny-auth-res st-s 31 auth))
              ((and is-redir (fx>= (activeconn-redirect-hops c) (MAX-REDIRECT-HOPS)))
-              (deny-auth-res st-sync 33 auth))
+              (deny-auth-res st-s 33 auth))
              (t
-              (let ((app (net-find-app st-sync app-id)))
+              (let ((app (net-find-app st-s app-id)))
                 (if (null app)
-                  (deny-auth-res st-sync 3 auth)
+                  (deny-auth-res st-s 3 auth)
                   (let* ((ep (if is-redir new-ep (activeconn-endpoint c)))
                          (pt (if is-redir new-port (activeconn-port c)))
                          (ip (if is-redir new-ip (activeconn-resolved-ip c)))
-                         (met? (or (activeconn-conn-metered c) (net-transport-metered? st-sync)))
-                         (code (eval-core-code st-sync app (activeconn-is-foreground c)
+                         (met? (or (activeconn-conn-metered c) (net-transport-metered? st-s)))
+                         (code (eval-core-code st-s app (activeconn-is-foreground c)
                                                met? bytes ep pt ip t nil)))
                     (if (not (fx= code 0))
-                      (deny-auth-res st-sync code auth)
-                      (apply-conn-update st-sync auth app c
-                                         (if is-redir (net-normalize-host ep) ep) ip pt met?
-                                         (if is-redir (fx+ (activeconn-redirect-hops c) 1)
-                                           (activeconn-redirect-hops c))
-                                         bytes))))))))))))
+                      (deny-auth-res st-s code auth)
+                      (let* ((upd-a (upd-app app :quota-used-bytes
+                                      (sat-add (appnetpolicy-quota-used-bytes app) bytes)))
+                             (upd-c (upd-conn c
+                                      :endpoint (if is-redir (net-normalize-host ep) ep)
+                                      :resolved-ip ip :port pt :conn-metered met?
+                                      :redirect-hops (if is-redir (fx+ (activeconn-redirect-hops c) 1)
+                                                       (activeconn-redirect-hops c))
+                                      :bytes-charged (sat-add (activeconn-bytes-charged c) bytes)))
+                             (st1 (upd-nps st-s
+                                    :apps (upsert-app-sorted (netpolicystate-apps st-s) upd-a)
+                                    :active-conns (replace-conn-loop (netpolicystate-active-conns st-s) upd-c nil)
+                                    :allowed-count (sat-add (netpolicystate-allowed-count st-s) 1))))
+                        (make-NetAuthResult st1 t 0 (activeconn-conn-id c) bytes nil 0 auth)))))))))))))
   ;; Charge additional stream bytes strictly against an existing authorized ActiveConn.
   (def net-charge-conn ((st NetPolicyState) (auth NetAuthPolicy)
                         (conn-id i64) (app-id str) (bytes i64)) -> NetAuthResult
@@ -1873,108 +1287,69 @@
                           (app-id str) (new-endpoint str) (new-port i64) (new-resolved-ip str)
                           (bytes i64)) -> NetAuthResult
     (update-existing-conn st auth parent-conn-id app-id t new-endpoint new-port new-resolved-ip bytes))
-  ;; Serialize sorted DNS allowlist into canonical length-prefixed form.
-  (def- allowlist-canon ((xs (list str)) (sb !strbuf)) -> str
+
+  ;; Generic canonical serializer joining formatted items into sb.
+  (def- (join-canon a) ((xs (list a)) (f (fn (a) str !pure)) (sb !strbuf)) -> str
     (if (null xs)
       (strbuf-to-str sb)
-      (let ((p (car xs)))
-        (allowlist-canon (cdr xs) (strbuf-push-str! sb (cat (str (len p)) ":" p ","))))))
-  ;; Serialize sorted port allowlist into canonical form.
-  (def- ports-canon ((xs (list i64)) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (ports-canon (cdr xs) (strbuf-push-str! sb (cat (str (car xs)) ",")))))
-  ;; Serialize sorted AppNetPolicy entries into canonical length-prefixed form.
-  (def- apps-canon ((xs (list AppNetPolicy)) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let* ((a (car xs))
-             (aid (appnetpolicy-app-id a))
-             (al (allowlist-canon (appnetpolicy-allowlist a) (strbuf-new 64)))
-             (pl (ports-canon (appnetpolicy-port-allowlist a) (strbuf-new 32)))
-             (entry (cat (str (len aid)) ":" aid ":"
-                         (str (appnetpolicy-cap-mask a)) ":"
-                         (str (appnetpolicy-quota-limit-bytes a)) ":"
-                         (str (appnetpolicy-quota-used-bytes a)) ":"
-                         (if (appnetpolicy-sandboxed a) "S" "U") ":"
-                         "[" al "]:(" pl ");")))
-        (apps-canon (cdr xs) (strbuf-push-str! sb entry)))))
-  ;; Serialize sorted QuotaTombstone entries into canonical length-prefixed form.
-  (def- tombs-canon ((xs (list QuotaTombstone)) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let* ((tb (car xs))
-             (aid (quotatombstone-app-id tb))
-             (entry (cat (str (len aid)) ":" aid ":" (str (quotatombstone-used-bytes tb)) ";")))
-        (tombs-canon (cdr xs) (strbuf-push-str! sb entry)))))
-  ;; Serialize ActiveConn entries (all 15 fields) into canonical length-prefixed form.
-  (def- conns-canon ((xs (list ActiveConn)) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let* ((c (car xs))
-             (aid (activeconn-app-id c))
-             (ep (activeconn-endpoint c))
-             (ip (activeconn-resolved-ip c))
-             (entry (cat (str (activeconn-conn-id c)) ":"
-                         (str (len aid)) ":" aid ":"
-                         (str (len ep)) ":" ep ":"
-                         (str (len ip)) ":" ip ":"
-                         (str (activeconn-port c)) ":"
-                         (if (activeconn-is-foreground c) "F" "B") ":"
-                         (str (activeconn-session-epoch c)) ":"
-                         (str (activeconn-focus-epoch c)) ":"
-                         (str (activeconn-auth-barrier-gen c)) ":"
-                         (str (activeconn-grant-id c)) ":"
-                         (if (activeconn-once-bound c) "O" "W") ":"
-                         (if (activeconn-conn-metered c) "M" "U") ":"
-                         (str (activeconn-route-kind c)) ":"
-                         (str (activeconn-redirect-hops c)) ":"
-                         (str (activeconn-bytes-charged c)) ";")))
-        (conns-canon (cdr xs) (strbuf-push-str! sb entry)))))
-  ;; Serialize FirewallRule entries into canonical length-prefixed form.
-  (def- fw-canon ((xs (list FirewallRule)) (sb !strbuf)) -> str
-    (if (null xs)
-      (strbuf-to-str sb)
-      (let* ((r (car xs))
-             (aid (firewallrule-app-id r))
-             (pat (firewallrule-host-pattern r))
-             (entry (cat (str (firewallrule-rule-id r)) ":"
-                         (str (len aid)) ":" aid ":"
-                         (str (len pat)) ":" pat ":"
-                         (str (firewallrule-port r)) ":"
-                         (str (firewallrule-action r)) ";")))
-        (fw-canon (cdr xs) (strbuf-push-str! sb entry)))))
+      (join-canon (cdr xs) f (strbuf-push-str! sb (funcall f (car xs))))))
+  ;; Format length-prefixed string token "<len>:<s>".
+  (def- lp ((s str)) -> str (cat (str (len s)) ":" s))
   ;; Encode boolean as "1|" or "0|" for canonical serialization.
-  (def- b01 ((b bool)) -> str
-    (if b "1|" "0|"))
+  (def- b01 ((b bool)) -> str (if b "1|" "0|"))
   ;; Build canonical serialization over EVERY NetPolicyState field and nested record.
   (def net-policy-canon ((st NetPolicyState)) -> str
-    (let ((astr (apps-canon (netpolicystate-apps st) (strbuf-new 256)))
-          (tstr (tombs-canon (netpolicystate-quota-tombstones st) (strbuf-new 128)))
-          (cstr (conns-canon (netpolicystate-active-conns st) (strbuf-new 128)))
-          (fstr (fw-canon (netpolicystate-fw-rules st) (strbuf-new 128)))
-          (ostr (ports-canon (netpolicystate-consumed-once-ids st) (strbuf-new 64))))
+    (let* ((astr (join-canon (netpolicystate-apps st)
+                   (lambda ((a AppNetPolicy)) -> str
+                     (cat (lp (appnetpolicy-app-id a)) ":"
+                          (str (appnetpolicy-cap-mask a)) ":"
+                          (str (appnetpolicy-quota-limit-bytes a)) ":"
+                          (str (appnetpolicy-quota-used-bytes a)) ":"
+                          (if (appnetpolicy-sandboxed a) "S" "U") ":["
+                          (join-canon (appnetpolicy-allowlist a) (lambda ((p str)) -> str (cat (lp p) ",")) (strbuf-new 64))
+                          "]:("
+                          (join-canon (appnetpolicy-port-allowlist a) (lambda ((x i64)) -> str (cat (str x) ",")) (strbuf-new 32))
+                          ");"))
+                   (strbuf-new 256)))
+           (tstr (join-canon (netpolicystate-quota-tombstones st)
+                   (lambda ((tb QuotaTombstone)) -> str (cat (lp (quotatombstone-app-id tb)) ":" (str (quotatombstone-used-bytes tb)) ";"))
+                   (strbuf-new 128)))
+           (cstr (join-canon (netpolicystate-active-conns st)
+                   (lambda ((c ActiveConn)) -> str
+                     (cat (str (activeconn-conn-id c)) ":" (lp (activeconn-app-id c)) ":"
+                          (lp (activeconn-endpoint c)) ":" (lp (activeconn-resolved-ip c)) ":"
+                          (str (activeconn-port c)) ":" (if (activeconn-is-foreground c) "F" "B") ":"
+                          (str (activeconn-session-epoch c)) ":" (str (activeconn-focus-epoch c)) ":"
+                          (str (activeconn-auth-barrier-gen c)) ":" (str (activeconn-grant-id c)) ":"
+                          (if (activeconn-once-bound c) "O" "W") ":"
+                          (if (activeconn-conn-metered c) "M" "U") ":"
+                          (str (activeconn-route-kind c)) ":" (str (activeconn-redirect-hops c)) ":"
+                          (str (activeconn-bytes-charged c)) ";"))
+                   (strbuf-new 128)))
+           (fstr (join-canon (netpolicystate-fw-rules st)
+                   (lambda ((r FirewallRule)) -> str
+                     (cat (str (firewallrule-rule-id r)) ":" (lp (firewallrule-app-id r)) ":"
+                          (lp (firewallrule-host-pattern r)) ":" (str (firewallrule-port r)) ":"
+                          (str (firewallrule-action r)) ";"))
+                   (strbuf-new 128)))
+           (ostr (join-canon (netpolicystate-consumed-once-ids st)
+                   (lambda ((x i64)) -> str (cat (str x) ",")) (strbuf-new 64))))
       (cat "MOBILEOS-NET-V4|"
            (str (netpolicystate-wifi-state st)) "|" (str (netpolicystate-cell-state st)) "|"
            (str (netpolicystate-bt-state st)) "|"
            (b01 (netpolicystate-airplane-hw st)) (b01 (netpolicystate-airplane-sw st))
            (b01 (netpolicystate-wifi-metered st)) (b01 (netpolicystate-doze-active st))
            (b01 (netpolicystate-low-power-active st)) (b01 (netpolicystate-data-saver-active st))
-           (b01 (netpolicystate-thermal-bg-suspended st))
-           (b01 (netpolicystate-critical-shutdown-active st))
-           (b01 (netpolicystate-auth-locked st))
-           (b01 (netpolicystate-auth-revocation-pending st))
+           (b01 (netpolicystate-thermal-bg-suspended st)) (b01 (netpolicystate-critical-shutdown-active st))
+           (b01 (netpolicystate-auth-locked st)) (b01 (netpolicystate-auth-revocation-pending st))
            (b01 (netpolicystate-svc-net-quarantined st))
-           (str (netpolicystate-evicted-quota-floor st)) "|"
-           (str (netpolicystate-next-conn-id st)) "|" (str (netpolicystate-next-fw-rule-id st)) "|"
-           (str (netpolicystate-torn-down-count st)) "|"
+           (str (netpolicystate-evicted-quota-floor st)) "|" (str (netpolicystate-next-conn-id st)) "|"
+           (str (netpolicystate-next-fw-rule-id st)) "|" (str (netpolicystate-torn-down-count st)) "|"
            (str (netpolicystate-allowed-count st)) "|" (str (netpolicystate-denied-count st)) "|"
            (str (netpolicystate-last-barrier-gen st)) "|" (str (netpolicystate-min-barrier-gen st)) "|"
            (str (netpolicystate-consumed-once-floor st)) "|(" ostr ")|"
            astr "|" tstr "|" cstr "|" fstr)))
   ;; Compute canonical 56-bit deterministic hash over EVERY NetPolicyState field and nested record.
-  (def net-policy-hash ((st NetPolicyState)) -> i64
-    (str-fnv1a-56 (net-policy-canon st)))
+  (def net-policy-hash ((st NetPolicyState)) -> i64 (str-fnv1a-56 (net-policy-canon st)))
   ;; Compute canonical 64-character SHA-256 hex digest over EVERY NetPolicyState field.
-  (def net-policy-sha256 ((st NetPolicyState)) -> str
-    (cr/sha256-hex (net-policy-canon st))))
+  (def net-policy-sha256 ((st NetPolicyState)) -> str (cr/sha256-hex (net-policy-canon st))))
