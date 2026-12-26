@@ -359,7 +359,7 @@
                   (let ((cm (make-dwcolmeta (ENC-DICT) (vec-ref res-p 2) col-u
                                             (pvec-ref (c/dwstripe-dict-modes st) ci)
                                             doff dlen dcrc (pvec-len dict) (vec-ref res-p 4))))
-                    (encode-stripe-cols tb sc st (fx+ ci 1) ncols (vec-ref res-p 1)
+                    (encode-stripe-cols tb sc st (fx+ ci 1) ncols (fx+ (vec-ref res-p 1) 0)
                                         req-codec (fx+ agg-uncomp col-u)
                                         (pvec-push cmetas cm) (vec-ref res-p 0) comp-fn))))))
           (let* ((res-p (encode-col-pages-loop tb chunks ci 0 nc cur-off
@@ -369,7 +369,7 @@
               (res/Err (s/DwErrValueTooLarge "column uncomp_len exceeds 16 MiB"))
               (let ((cm (make-dwcolmeta (ENC-PLAIN) (vec-ref res-p 2) col-u
                                         (c/DictLocal) 0 0 0 0 (vec-ref res-p 4))))
-                (encode-stripe-cols tb sc st (fx+ ci 1) ncols (vec-ref res-p 1)
+                (encode-stripe-cols tb sc st (fx+ ci 1) ncols (fx+ (vec-ref res-p 1) 0)
                                     req-codec (fx+ agg-uncomp col-u)
                                     (pvec-push cmetas cm) (vec-ref res-p 0) comp-fn))))))))
 
