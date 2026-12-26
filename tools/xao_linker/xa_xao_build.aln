@@ -2141,18 +2141,39 @@
 ;; pre-open path stat). With a memo, the snapshot `_pinsnap_<sha64>.bin` opened relative to the anchored store must carry
 ;; its recorded `dev:ino:size:mtime:mode:uid` (an owner-only 0500 executable in the EUID's 0700 store); a failed open
 ;; (`ENOENT`, `EACCES`, ...) or any mismatch is the typed integrity rejection (strict fails closed, default takes the raw
-;; route; never silently repaired). ONLY a memo miss materializes. Returns `#(exec-handle sha64 snap-fd err)`; the
-;; handle `/proc/self/fd/<snap-fd>` binds every execution to that verified inode (no writer can exist: `ETXTBSY`).
-(def xal-sc-pin-executable ((store-dir str) (secret str) (label str) (canon str) (cfd i64) (cfp str) (strict bool)) -> vec (!io !fs !exec !try)
+;; route; never silently repaired). On a memo miss, `ver-ir` materializes only into private scratch `bdir` (writing ZERO
+;; files to `store-dir`), while normal builds publish `_pinsnap_*` and `_pinfp_*` into `store-dir`. Returns
+;; `#(exec-handle sha64 snap-fd err)`; `/proc/self/fd/<snap-fd>` binds every execution to that verified inode.
+(def xal-sc-pin-executable ((store-dir str) (secret str) (label str) (canon str) (cfd i64) (cfp str) (strict bool) (ver-ir bool) (bdir any)) -> vec (!io !fs !exec !try)
   (let* ((mname (cat "_pinfp_" (xal-hash16-multi (list "pin-v4" label canon cfp)) ".fp"))
          (hit (xal-sc-read-entry secret store-dir mname)) (rej (xal-sc-reject strict mname hit))
          (memo (let ((m (xal-sc-ok-payload hit))) (if (and m (fx> (len m) 65) (fx= (at m 64) 10)) m nil)))
          (sfd (if memo (fd-open (xal-path-join store-dir (cat "_pinsnap_" (sub memo 0 64) ".bin")) 448 0) -1)))
-    (cond (rej (vec nil nil -1 rej)) ((null memo) (xal-sc-pin-materialize store-dir secret mname cfd strict))
+    (cond (rej (vec nil nil -1 rej))
+      ((null memo) (if ver-ir (xal-sc-pin-materialize-ro bdir cfd strict) (xal-sc-pin-materialize store-dir secret mname cfd strict)))
       ((and (fx>= sfd 0) (equal (xal-sc-fp (xal-sc-fstat sfd)) (sub memo 65 (len memo)))) (vec (cat "/proc/self/fd/" (str sfd)) (sub memo 0 64) sfd nil))
       (t (progn (if (fx>= sfd 0) (fd-close sfd) 0)
            (vec nil nil -1 (xal-sc-reject strict "_pinsnap_" (vec 'bad (if (fx< sfd 0) (cat "authenticated pinned compiler snapshot cannot be opened (errno " (str (fx- 0 sfd)) ")")
                                                             "pinned compiler snapshot modified after its authenticated memo")))))))))
+
+;; Read-only cold path (`--stdlib-cache-verify-ir`): materialize a private 0500 compiler snapshot inside scratch `bdir`
+;; (never writing `_pinsnap_*` or `_pinfp_*` into `store-dir`), verify its inode + SHA-256 through the opened exec fd.
+;; `xal-sc-ro-scratch-dir` has already proven `bdir` sits outside the store inode on a mount that executes, so neither a
+;; `TMPDIR` naming the store nor a `noexec` `TMPDIR` can reach this snapshot.
+(def- xal-sc-pin-materialize-ro ((bdir any) (cfd i64) (strict bool)) -> vec (!io !fs !exec !try)
+  (if (not (stringp bdir))
+    (vec nil nil -1 (xal-sc-fail strict "Cannot create private scratch dir for read-only compiler snapshot"))
+    (let* ((snap (xal-path-join bdir (cat "_pinsnap_ro_" (xal-sc-rand-tag) ".bin"))) (sz (fd-size cfd))
+           (out (if (fx< sz 0) -1 (fd-open snap (fxor 1 (fxor 4 (fxor 8 64))) 320)))
+           (dig (if (fx< out 0) nil (xal-sc-stream-loop cfd out 0 sz (xal-sc-sha-iv) "" sz)))
+           (wdi (xal-sc-di (xal-sc-fstat out))) (_c (if (fx>= out 0) (fd-close out) 0))
+           (sfd (if dig (fd-open snap 448 0) -1)) (sl (xal-sc-fstat sfd))
+           (ok (and sl (equal (xal-sc-di sl) wdi)
+                    (equal (xal-sc-stream-loop sfd -1 0 sz (xal-sc-sha-iv) "" sz) dig))))
+      (if ok
+        (vec (cat "/proc/self/fd/" (str sfd)) dig sfd nil)
+        (progn (if (fx>= sfd 0) (fd-close sfd) 0) (xa-try (lambda () (sys-unlink snap)))
+          (vec nil nil -1 (xal-sc-fail strict "Cannot materialize a verified read-only compiler snapshot in private scratch dir")))))))
 
 ;; Cold path (memo miss): stream ONE copy + SHA-256 of `cfd` into an owner-only 0500 temp file and publish it with the
 ;; atomic no-clobber `sys-rename-noreplace`, so an existing digest-named snapshot (published by a byte-identical compiler
@@ -2214,8 +2235,8 @@
 ;; Splice a top-level / module-body `(progn ...)` into the remaining forms (the frontend treats its body as top level).
 (def- xal-sc-splice (f rest) (if (pairp (cdr f)) (append (cdr f) rest) rest))
 ;; Scan one `(module ...)` body (splicing `progn`): qualified types, normalized impl traits, local-macro flag, exported
-;; macro names, and the head of every non-declaration form; a module-local macro head becomes the always-risky key
-;; `" mod/head"` (it may splice definitions or install exported macros no raw scan sees).
+;; macro names, and the head of every non-declaration form; a module-local macro head also contributes the qualified
+;; key `"mod/head"` (it may splice definitions or install exported macros no raw scan sees).
 (def- xal-sc-scan-mod-inner (forms mn def-types impl-traits has-mac mod-exps mod-macs hs)
   (if (not (pairp forms))
     (vec def-types impl-traits has-mac (xal-sc-exp-macs (map-keys mod-macs) mod-exps mn (map)) (xal-sc-mod-heads (map-keys hs) mod-macs mn (map)))
@@ -2234,7 +2255,7 @@
          (xal-sc-scan-mod-inner (cdr forms) mn def-types impl-traits has-mac mod-exps mod-macs hs))
         (t (xal-sc-scan-mod-inner (cdr forms) mn def-types impl-traits has-mac mod-exps mod-macs (put hs hd t)))))))
 (def- xal-sc-mod-heads ((ks xal-StrList) (mm xal-StrSet) (mn str) (acc xal-StrSet)) -> xal-StrSet
-  (if (null ks) acc (xal-sc-mod-heads (cdr ks) mm mn (put (if (has mm (car ks)) (put acc (cat " " mn "/" (car ks)) t) acc) (cat " " (car ks)) t))))
+  (if (null ks) acc (xal-sc-mod-heads (cdr ks) mm mn (put (if (has mm (car ks)) (put acc (cat mn "/" (car ks)) t) acc) (car ks) t))))
 (def- xal-sc-add-syms-to-set (xs m)
   (if (not (pairp xs)) m (xal-sc-add-syms-to-set (cdr xs) (if (symbolp (car xs)) (put m (xal-sc-sym-name (car xs)) t) m))))
 ;; Exported module macros as both bare and `mod/name` keys (macros visible to importers through the shared prelude).
@@ -2243,38 +2264,101 @@
         ((has exps (car ks)) (xal-sc-exp-macs (cdr ks) exps mn (put (put acc (car ks) t) (cat mn "/" (car ks)) t)))
         (t (xal-sc-exp-macs (cdr ks) exps mn acc))))
 
-;; Scan top-level forms into `#(vis-macs mod-names imports impl-traits def-types has-mac pub-mac top-defs top-macs has-top-code)`:
+;; Name of a `def`/`def-`/`defun`/`defun-local` header (`sym` or `(sym ...)`), else "".
+(def- xal-sc-def-name (hdr) -> str
+  (cond ((and (symbolp hdr) (not (null hdr))) (xal-sc-sym-name hdr))
+        ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (xal-sc-sym-name (car hdr)))
+        (t "")))
+
+;; Record top-level `def`/`def-` name in `tdefs`, never letting a later `"priv"` overwrite an existing public `t`.
+(def- xal-sc-put-tdef ((tdefs any) (dn str) (is-priv bool))
+  (cond ((fx<= (len dn) 0) tdefs)
+        ((and is-priv (eq (get tdefs dn) t)) tdefs)
+        (t (put tdefs dn (if is-priv "priv" t)))))
+
+;; True when `x` is a capability annotation symbol `!cap` (no module slash).
+(def- xal-sc-cap-sym-p (x) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((s (str x))) (and (fx> (len s) 1) (fx= (at s 0) 33) (fx< (string-find s "/" 0) 0)))))
+
+;; True when `xs` is a proper list of capability annotation symbols.
+(def- xal-sc-cap-list-p (xs) -> bool
+  (cond ((null xs) t) ((not (pairp xs)) nil) ((not (xal-sc-cap-sym-p (car xs))) nil) (t (xal-sc-cap-list-p (cdr xs)))))
+
+;; True when `def`/`defun` form `f` carries an explicit capability annotation matching `xa-split-defun-sig`,
+;; so `xa-xao-collect-rmap` and `xa-xao-index-unit-helpers` skip it completely.
+(def- xal-sc-def-has-cap-p (f) -> bool
+  (if (not (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))))
+    nil
+    (let* ((rest (cdr (cdr (cdr f))))
+           (hasret (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->")
+                        (pairp (cdr rest)) (pairp (cdr (cdr rest)))))
+           (after (if hasret (cdr (cdr rest)) rest)))
+      (and (pairp after) (pairp (cdr after))
+           (let ((c0 (car after)))
+             (or (xal-sc-cap-sym-p c0)
+                 (and (pairp c0) (xal-sc-cap-sym-p (car c0)) (xal-sc-cap-list-p (cdr c0)))))))))
+
+;; Strict allowlist, linear in parsed AST (O(N), zero prefix rescan): true iff top-level form `f` is provably inert
+;; to `xa-xao-macro-prelude`
+;; (`import`, well-formed `def-`/`defun-local`, or effectful entry `def`/`defun` named `xa-cli-main`/`main`).
+;; Fails closed on every other form (any pure public `def`/`defun`, `defmacro`, `module`, `struct`, `data`,
+;; `type`, `newtype`, `defstruct`, `deftype`, `trait`, `impl`, `progn`, malformed header, or unknown head).
+(def- xal-sc-form-pre-inert-p (f) -> bool
+  (if (not (and (pairp f) (xal-xif-proper-list-p f) (symbolp (car f)) (not (null (car f)))))
+    nil
+    (let ((hd (xal-sc-sym-name (car f))))
+      (cond
+        ((equal hd "import")
+         (and (pairp (cdr f)) (symbolp (nth 1 f)) (not (null (nth 1 f)))))
+        ((or (equal hd "def-") (equal hd "defun-local"))
+         (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
+              (let ((dn (xal-sc-def-name (nth 1 f))) (ps (nth 2 f)))
+                (and (fx> (len dn) 0) (fx< (string-find dn "/" 0) 0) (or (null ps) (pairp ps))))))
+        ((or (equal hd "def") (equal hd "defun"))
+         (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
+              (let ((dn (xal-sc-def-name (nth 1 f))) (ps (nth 2 f)))
+                (and (or (equal dn "xa-cli-main") (equal dn "main"))
+                     (or (null ps) (pairp ps))
+                     (xal-sc-def-has-cap-p f)))))
+        (t nil)))))
+(def- xal-sc-forms-pre-inert-p (forms) -> bool
+  (cond ((null forms) t)
+        ((not (pairp forms)) nil)
+        ((not (xal-sc-form-pre-inert-p (car forms))) nil)
+        (t (xal-sc-forms-pre-inert-p (cdr forms)))))
+
+;; Scan top-level forms into `#(vis-macs mod-names imports impl-traits def-types has-mac pub-mac top-defs top-macs has-top-code top-heads)`:
 ;; `vis-macs` holds un-modularized top-level macros plus exported module macros (module-private macros never escape their
 ;; module); `top-macs` holds strictly un-modularized top-level macros (which can capture symbols inside pure `(module ...)`
 ;; units that do not import them); `has-top-code` is true whenever any top-level form outside `(module ...)` appears;
 ;; `mod-names` lists EVERY declared `(module ...)` (top level or inside a top-level `progn`) in source order, so
-;; the dependency graph indexes each one to its unit; `top-defs` maps every top-level `def`/`def-`/`defun`/`defun-local`
-;; name to `t` or `"priv"` (private defs still override embedded stdlib names program-wide) and the head of every other
-;; top-level form as a `" <head>"` key.
-(def- xal-sc-scan-top-forms (forms vmacs mod-nm imps impl-tr def-ty has-mac pub-mac tdefs tmacs top-code)
+;; the dependency graph indexes each one to its unit; `top-defs` maps ONLY top-level `def`/`def-`/`defun`/`defun-local`
+;; names to `t` or `"priv"` (`"priv"` never overwrites `t`), while `top-heads` stores non-def declaration/invocation heads
+;; separately so quoted symbols starting with space can never collide with declaration markers.
+(def- xal-sc-scan-top-forms (forms vmacs mod-nm imps impl-tr def-ty has-mac pub-mac tdefs tmacs top-code theads)
   (if (not (pairp forms))
-    (vec vmacs (reverse mod-nm) (reverse imps) impl-tr def-ty has-mac pub-mac tdefs tmacs top-code)
+    (vec vmacs (reverse mod-nm) (reverse imps) impl-tr def-ty has-mac pub-mac tdefs tmacs top-code theads)
     (let* ((f (car forms)) (hd (if (pairp f) (xal-sc-sym-name (car f)) "")) (n1 (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil)))
       (cond
-        ((equal hd "progn") (xal-sc-scan-top-forms (xal-sc-splice f (cdr forms)) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac tdefs tmacs top-code))
+        ((equal hd "progn") (xal-sc-scan-top-forms (xal-sc-splice f (cdr forms)) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac tdefs tmacs top-code theads))
         ((and (equal hd "defmacro") (symbolp n1))
          (let ((mn (xal-sc-sym-name n1)))
-           (xal-sc-scan-top-forms (cdr forms) (put vmacs mn t) mod-nm imps impl-tr def-ty t t tdefs (put tmacs mn t) t)))
+           (xal-sc-scan-top-forms (cdr forms) (put vmacs mn t) mod-nm imps impl-tr def-ty t t tdefs (put tmacs mn t) t theads)))
         ((and (equal hd "import") (symbolp n1))
-         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm (cons (xal-sc-sym-name n1) imps) impl-tr def-ty has-mac pub-mac tdefs tmacs t))
+         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm (cons (xal-sc-sym-name n1) imps) impl-tr def-ty has-mac pub-mac tdefs tmacs t theads))
         ((and (equal hd "module") (symbolp n1))
          (let* ((mn (xal-sc-sym-name n1)) (inner (xal-sc-scan-mod-inner (cdr (cdr f)) mn def-ty impl-tr has-mac (map) (map) (map))))
            (xal-sc-scan-top-forms (cdr forms) (xal-sc-merge-set (at inner 3) vmacs) (cons mn mod-nm) (xal-sc-scan-mod-imports (cdr (cdr f)) imps)
-             (at inner 1) (at inner 0) (at inner 2) (or pub-mac (fx> (len (at inner 3)) 0)) (xal-sc-merge-set (at inner 4) tdefs) tmacs top-code)))
+             (at inner 1) (at inner 0) (at inner 2) (or pub-mac (fx> (len (at inner 3)) 0)) tdefs tmacs top-code (xal-sc-merge-set (at inner 4) theads))))
         ((or (equal hd "struct") (equal hd "data") (equal hd "type") (equal hd "newtype"))
-         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr (xal-sc-put-nz def-ty (xal-sc-head-name f nil)) has-mac pub-mac tdefs tmacs t))
+         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr (xal-sc-put-nz def-ty (xal-sc-head-name f nil)) has-mac pub-mac tdefs tmacs t theads))
         ((equal hd "impl")
-         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps (xal-sc-put-nz impl-tr (xal-sc-head-name f t)) def-ty has-mac pub-mac tdefs tmacs t))
+         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps (xal-sc-put-nz impl-tr (xal-sc-head-name f t)) def-ty has-mac pub-mac tdefs tmacs t theads))
         ((and (or (equal hd "def") (equal hd "def-") (equal hd "defun") (equal hd "defun-local")) (pairp (cdr f)))
-         (let ((dn (cond ((symbolp n1) (xal-sc-sym-name n1)) ((pairp n1) (xal-sc-sym-name (car n1))) (t ""))))
-           (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac
-             (if (fx> (len dn) 0) (put tdefs dn (if (or (equal hd "def-") (equal hd "defun-local")) "priv" t)) tdefs) tmacs t)))
-        (t (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac (if (fx> (len hd) 0) (put tdefs (cat " " hd) t) tdefs) tmacs t))))))
+         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac
+           (xal-sc-put-tdef tdefs (xal-sc-def-name n1) (or (equal hd "def-") (equal hd "defun-local"))) tmacs t theads))
+        (t (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac tdefs tmacs t (if (fx> (len hd) 0) (put theads hd t) theads)))))))
 
 ;; Imports of one `(module ...)` body, splicing a module-body `(progn ...)` exactly as `xal-sc-scan-mod-inner` does.
 (def- xal-sc-scan-mod-imports (forms imps)
@@ -2285,13 +2369,14 @@
             (t (xal-sc-scan-mod-imports (cdr forms) imps))))))
 
 ;; Parse one unit source into its Layer-2 summary
-;; `#(vis-macs mod-names imports impl-traits def-types has-local-mac raw-syms top-defs parse-ok pub-mac top-macs has-top-code)`.
+;; `#(vis-macs mod-names imports impl-traits def-types has-local-mac raw-syms top-defs parse-ok pub-mac top-macs has-top-code top-heads pre-inert)`.
 (def xal-sc-analyze-unit-src ((src str)) -> vec !try
   (let ((pr (xal-dup-parse src)))
     (if (not (car pr))
-      (vec (map) nil nil (map) (map) t (map) (map) nil t (map) t)
-      (let ((r (xal-sc-scan-top-forms (cdr pr) (map) nil nil (map) (map) nil nil (map) (map) nil)))
-        (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (xal-sc-collect-syms-loop (cdr pr) (map)) (at r 7) t (at r 6) (at r 8) (at r 9))))))
+      (vec (map) nil nil (map) (map) t (map) (map) nil t (map) t (map) nil)
+      (let ((r (xal-sc-scan-top-forms (cdr pr) (map) nil nil (map) (map) nil nil (map) (map) nil (map))))
+        (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (xal-sc-collect-syms-loop (cdr pr) (map))
+             (at r 7) t (at r 6) (at r 8) (at r 9) (at r 10) (xal-sc-forms-pre-inert-p (cdr pr)))))))
 
 ;; Merge all keys of `src` string set into `dst`.
 (def- xal-sc-merge-set-loop ((ks xal-StrList) (dst xal-StrSet)) -> xal-StrSet
@@ -2360,10 +2445,10 @@
 ;; `(defmacro fx+ ...)`), so producer independence is unprovable and the whole build takes the typed raw-source bypass.
 ;; Returns the risky unit set.
 (def xal-sc-gen-risk ((u-anals vec) (i i64) (n i64) (vm (map str i64)) (acc xal-IdxSet)) -> xal-IdxSet
-  (if (fx>= i n) acc (xal-sc-gen-risk u-anals (fx+ i 1) n vm (if (xal-sc-risky-heads-p (map-keys (at (at u-anals i) 7)) vm) (put acc i t) acc))))
+  (if (fx>= i n) acc (xal-sc-gen-risk u-anals (fx+ i 1) n vm (if (xal-sc-risky-heads-p (map-keys (at (at u-anals i) 12)) vm) (put acc i t) acc))))
 (def- xal-sc-risky-heads-p ((ks xal-StrList) (vm (map str i64))) -> bool
   (cond ((null ks) nil)
-        ((and (string-eq-at (car ks) 0 " ") (or (has vm (sub (car ks) 1 (len (car ks)))) (fx> (string-find (car ks) "/" 0) 0))) t)
+        ((or (has vm (car ks)) (fx> (string-find (car ks) "/" 0) 0)) t)
         (t (xal-sc-risky-heads-p (cdr ks) vm))))
 
 ;; True when any unit in `cord` carries top-level forms outside `(module ...)` (where an outside top-level `(import M)`

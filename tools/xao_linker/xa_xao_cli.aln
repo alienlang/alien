@@ -300,6 +300,8 @@
         "  \"dspans_kept\": " (str (at sc 11)) ",\n"
         "  \"dspans_total\": " (str (at sc 12)) ",\n"
         "  \"stdlib_l2_ops\": " (str (vec-get-or sc 13 0)) ",\n"
+        "  \"prelude_cache_hits\": " (str (vec-get-or sc 14 0)) ",\n"
+        "  \"prelude_cache_misses\": " (str (vec-get-or sc 15 0)) ",\n"
         "  \"rt_hit\": " (xal-json-bool (at st 11)) ",\n"
         "  \"stdlib_hit\": " (xal-json-bool (at st 12)) ",\n"
         "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
@@ -2810,7 +2812,7 @@
 ;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 (def xal-run-self-test-all ((comp str)) (!io !fs !exec !actors !try)
   (let ((rerr
-          (or (xal-st-reader-parity) (xal-st-name-escape) (xal-st-cache-checks) (xal-st-a64-tests) (xal-st-dbg-parity) (xal-st-cgroup-workers) (xal-st-comp-err-order) (xal-st-cli-hardening))))
+          (or (xal-st-reader-parity) (xal-st-name-escape) (xal-st-cache-checks) (xal-st-a64-tests) (xal-st-dbg-parity) (xal-st-cgroup-workers) (xal-st-comp-err-order) (xal-st-cli-hardening) (xal-st-pre-inert))))
     (progn
       (if (null (xal-rc-corpus-path))
         (print "[SKIP] reader-corpus: tests/tooling/reader_corpus.aln not found (run from the repo root)")

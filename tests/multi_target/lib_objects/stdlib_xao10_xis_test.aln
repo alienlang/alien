@@ -1917,6 +1917,230 @@
       (cat "dt=" (at (at dt 1) 1) " rt=" (at rt 2) " l2=" (str (jint jt "stdlib_units_layer2_bypass"))
            " dt0=" (at (at dt0 1) 1) " rt0=" (at rt0 2) " l20=" (str (jint jt0 "stdlib_units_layer2_bypass"))) f2)))
 
+;; Flip bit 0 of the byte at `len - 3` in every `pre_*.xmp` file under `st`, returning the count flipped.
+(def- flip-pre-xmp-loop ((ps (list str)) (cnt i64)) -> i64 !fs
+  (if (null ps)
+    cnt
+    (let ((p (car ps)))
+      (if (fx= (len p) 0)
+        (flip-pre-xmp-loop (cdr ps) cnt)
+        (let* ((raw (read-file p)) (n (len raw)) (idx (fx- n 3))
+               (mut (cat (sub raw 0 idx) (bytes-byte (fxxor (at raw idx) 1)) (sub raw (fx+ idx 1) n)))
+               (_w (bytes-write-file mut p 384)))
+          (flip-pre-xmp-loop (cdr ps) (fx+ cnt 1)))))))
+(def- flip-pre-xmp-bytes ((st str)) -> i64 (!fs !exec)
+  (let ((ls (sh/exec-cmd (list "/bin/sh" "-c" "ls -1 \"$1\"/pre_*.xmp 2>/dev/null || true" "_" st) "")))
+    (flip-pre-xmp-loop (s/split-lines (s/trim (at ls 1))) 0)))
+
+;; H12: Content-addressed HMAC-authenticated macro-prelude caching (`pre_<key>.xmp`):
+;; H12a: cold cache populates prelude cache; warm build (same file AND brand-new unseen user file) hits with 0 misses and
+;; emits a BYTE-IDENTICAL ELF; H12b: tampered `pre_*.xmp` (bit-flipped `b ^ 1`) fails closed under strict and falls back
+;; cleanly under default without overwriting; H12c: flag change (`-O2` -> `-O1`) and prelude source edit invalidate
+;; cleanly with 0 stale hits; H12d/H12e: strict allowlist rejects macro/struct/quoted-symbol/shadowing user files and
+;; `--stdlib-cache-verify-ir` writes zero files into a cold store.
+(def- test-h12-prelude-cache-ab ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ld (cat tmp "/h12_lib")) (st (cat tmp "/h12_store")) (st2 (cat tmp "/h12_store2")) (kd (cat tmp "/h12_key"))
+         (_m (and (mkdir700 ld) (mkdir700 st) (mkdir700 st2) (mkdir700 kd)))
+         (env (list (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")))
+         (ml (cat ld "/h12_mac.aln")) (u1 (cat tmp "/h12_u1.aln")) (u2 (cat tmp "/h12_u2.aln"))
+         (_w1 (write-txt ml "(module h12_mac (export add-k) (defmacro add-k (x) `(fx+ ,x 10)))\n"))
+         (_w2 (write-txt u1 "(import h12_mac :as m)\n(def xa-cli-main () -> i64 (!io) (print (str (m/add-k 5))) 0)\n"))
+         (_w3 (write-txt u2 "(import h12_mac :as m)\n(def- go ((v i64)) -> i64 (m/add-k v))\n(def xa-cli-main () -> i64 (!io) (print (str (go 32))) 0)\n"))
+         (e1c (cat tmp "/h12_u1c.elf")) (e1w (cat tmp "/h12_u1w.elf")) (e2w (cat tmp "/h12_u2w.elf")) (e2c (cat tmp "/h12_u2c.elf"))
+         (r1c (run-env env (list alien "--lib-dir" ld "--file" u1 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e1c)))
+         (r1w (run-env env (list alien "--lib-dir" ld "--file" u1 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e1w)))
+         (r2w (run-env env (list alien "--lib-dir" ld "--file" u2 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e2w)))
+         (r2c (run-env env (list alien "--lib-dir" ld "--file" u2 "-O2" "--stdlib-cache" st2 "--stdlib-cache-strict" "--json" "--bin" e2c)))
+         (j1c (parse-json-obj (at r1c 1))) (j1w (parse-json-obj (at r1w 1))) (j2w (parse-json-obj (at r2w 1)))
+         (o1w (if (fx= (at r1w 0) 0) (sh/exec-cmd (list e1w) "") (vec 1 "" "")))
+         (o2w (if (fx= (at r2w 0) 0) (sh/exec-cmd (list e2w) "") (vec 1 "" "")))
+         (f1 (chk-full-detail
+               (and (fx= (at r1c 0) 0) (fx= (at r1w 0) 0) (fx= (at r2w 0) 0) (fx= (at r2c 0) 0)
+                    (fx= (jint j1c "prelude_cache_hits") 0) (fx>= (jint j1c "prelude_cache_misses") 1)
+                    (fx= (jint j1w "prelude_cache_hits") 1) (fx= (jint j1w "prelude_cache_misses") 0) (fx= (jint j1w "stdlib_units_miss") 0)
+                    (fx= (jint j2w "prelude_cache_hits") 1) (fx= (jint j2w "prelude_cache_misses") 0) (fx= (jint j2w "stdlib_units_miss") 0)
+                    (equal (s/trim (at o1w 1)) "15") (equal (s/trim (at o2w 1)) "42")
+                    (equal (sha256-file e1c) (sha256-file e1w)) (equal (sha256-file e2w) (sha256-file e2c)))
+               "H12a: prelude cache populates cold, hits warm (same + unseen user file, 0 misses) & emits byte-identical ELF"
+               (cat "j1c=" (at r1c 1) " j1w=" (at r1w 1) " j2w=" (at r2w 1) " o1=" (at o1w 1) " o2=" (at o2w 1)) fail))
+         ;; H12b: Flip 1 payload byte (`b ^ 1`) of every cached `pre_*.xmp` -> strict fails closed, default takes raw route, no overwrite.
+         (nflip (flip-pre-xmp-bytes st))
+         (tsha1 (sh/exec-cmd (list "/bin/sh" "-c" "cat \"$1\"/pre_*.xmp | sha256sum" "_" st) ""))
+         (e2t (cat tmp "/h12_u2t.elf")) (e2d (cat tmp "/h12_u2d.elf"))
+         (rts (run-env env (list alien "--lib-dir" ld "--file" u2 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e2t)))
+         (rtd (run-env env (list alien "--lib-dir" ld "--file" u2 "-O2" "--stdlib-cache" st "--json" "--bin" e2t)))
+         (jtd (parse-json-obj (at rtd 1)))
+         (otd (if (fx= (at rtd 0) 0) (sh/exec-cmd (list e2t) "") (vec 1 "" "")))
+         (rdd (sh/exec-cmd (list alien "--lib-dir" ld "--file" u2 "-O2" "--bin" e2d) ""))
+         (tsha2 (sh/exec-cmd (list "/bin/sh" "-c" "cat \"$1\"/pre_*.xmp | sha256sum" "_" st) "")))
+    (chk-full-detail
+      (and (fx>= nflip 1) (not (fx= (at rts 0) 0)) (fx>= (string-find (cat (at rts 1) (at rts 2)) "integrity rejection" 0) 0)
+           (fx= (at rtd 0) 0) (fx>= (string-find (at rtd 2) "integrity rejection" 0) 0) (jfalse jtd "stdlib_cache_active")
+           (fx= (at rdd 0) 0) (equal (sha256-file e2t) (sha256-file e2d))
+           (equal (s/trim (at otd 1)) "42") (equal (at tsha1 1) (at tsha2 1)))
+      "H12b: tampered pre_*.xmp (b ^ 1) fails closed under strict; default takes raw route (ELF == direct) without overwriting"
+      (cat "nflip=" (str nflip) " rts=" (str (at rts 0)) " " (at rts 2) " rtd=" (str (at rtd 0)) " " (at rtd 2) " jtd=" (at rtd 1)) f1)))
+
+(def- test-h12-prelude-cache-cd ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ld (cat tmp "/h12c_lib")) (st (cat tmp "/h12c_store")) (kd (cat tmp "/h12c_key"))
+         (_m (and (mkdir700 ld) (mkdir700 st) (mkdir700 kd)))
+         (env (list (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")))
+         (ml (cat ld "/h12c_mac.aln")) (u1 (cat tmp "/h12c_u1.aln"))
+         (_w1 (write-txt ml "(module h12c_mac (export add-k) (defmacro add-k (x) `(fx+ ,x 10)))\n"))
+         (_w2 (write-txt u1 "(import h12c_mac :as m)\n(def xa-cli-main () -> i64 (!io) (print (str (m/add-k 5))) 0)\n"))
+         (r0 (run-env env (list alien "--lib-dir" ld "--file" u1 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" (cat tmp "/h12c_0.elf"))))
+         (rw (run-env env (list alien "--lib-dir" ld "--file" u1 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" (cat tmp "/h12c_w.elf"))))
+         ;; Flag change (-O2 -> -O1) must miss prelude cache cleanly.
+         (ro1 (run-env env (list alien "--lib-dir" ld "--file" u1 "-O1" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" (cat tmp "/h12c_o1.elf"))))
+         ;; Prelude source edit (+10 -> +100) must miss prelude cache cleanly and reflect new expansion (105).
+         (_w3 (write-txt ml "(module h12c_mac (export add-k) (defmacro add-k (x) `(fx+ ,x 100)))\n"))
+         (e100 (cat tmp "/h12c_100.elf"))
+         (rs (run-env env (list alien "--lib-dir" ld "--file" u1 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e100)))
+         (o100 (if (fx= (at rs 0) 0) (sh/exec-cmd (list e100) "") (vec 1 "" "")))
+         (jw (parse-json-obj (at rw 1))) (jo1 (parse-json-obj (at ro1 1))) (js (parse-json-obj (at rs 1)))
+         (f1 (chk-full-detail
+               (and (fx= (at r0 0) 0) (fx= (at rw 0) 0) (fx= (at ro1 0) 0) (fx= (at rs 0) 0)
+                    (fx= (jint jw "prelude_cache_hits") 1) (fx= (jint jw "prelude_cache_misses") 0)
+                    (fx= (jint jo1 "prelude_cache_hits") 0) (fx>= (jint jo1 "prelude_cache_misses") 1)
+                    (fx= (jint js "prelude_cache_hits") 0) (fx>= (jint js "prelude_cache_misses") 1)
+                    (equal (s/trim (at o100 1)) "105"))
+               "H12c: flag change (-O2 -> -O1) and prelude source edit invalidate prelude cache cleanly (0 stale hits)"
+               (cat "jw=" (at rw 1) " jo1=" (at ro1 1) " js=" (at rs 1) " o100=" (at o100 1)) fail))
+         ;; H12d: Non-inert user files defining a macro or struct are NOT trimmed to the stdlib prefix and match direct.
+         (ux (cat tmp "/h12c_umac.aln")) (us (cat tmp "/h12c_ustruct.aln"))
+         (_wd1 (write-txt ux "(import h12c_mac :as m)\n(defmacro my-val () 77)\n(def xa-cli-main () -> i64 (!io) (print (str (m/add-k (my-val)))) 0)\n"))
+         (ex1 (cat tmp "/h12d_1.elf")) (ex2 (cat tmp "/h12d_2.elf")) (ex3 (cat tmp "/h12d_3.elf"))
+         (rd1 (run-env env (list alien "--lib-dir" ld "--file" ux "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" ex1)))
+         (rd2 (run-env env (list alien "--lib-dir" ld "--file" ux "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" ex2)))
+         (ox2 (if (fx= (at rd2 0) 0) (sh/exec-cmd (list ex2) "") (vec 1 "" "")))
+         (_wd2 (write-txt ux "(import h12c_mac :as m)\n(defmacro my-val () 88)\n(def xa-cli-main () -> i64 (!io) (print (str (m/add-k (my-val)))) 0)\n"))
+         (rd3 (run-env env (list alien "--lib-dir" ld "--file" ux "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" ex3)))
+         (ox3 (if (fx= (at rd3 0) 0) (sh/exec-cmd (list ex3) "") (vec 1 "" "")))
+         (_ws1 (write-txt us "(import h12c_mac :as m)\n(struct H12Box (v i64))\n(def xa-cli-main () -> i64 (!io) (print (str (m/add-k (H12Box-v (make-H12Box 23))))) 0)\n"))
+         (es1 (cat tmp "/h12d_s1.elf")) (es2 (cat tmp "/h12d_s2.elf")) (esd (cat tmp "/h12d_sd.elf"))
+         (rs1 (run-env env (list alien "--lib-dir" ld "--file" us "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" es1)))
+         (rs2 (run-env env (list alien "--lib-dir" ld "--file" us "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" es2)))
+         (rsd (sh/exec-cmd (list alien "--lib-dir" ld "--file" us "-O2" "--bin" esd) ""))
+         (os1 (if (fx= (at rs1 0) 0) (sh/exec-cmd (list es1) "") (vec 1 "" "")))
+         (osd (if (fx= (at rsd 0) 0) (sh/exec-cmd (list esd) "") (vec 1 "" "")))
+         (jd1 (parse-json-obj (at rd1 1))) (jd2 (parse-json-obj (at rd2 1))) (jd3 (parse-json-obj (at rd3 1)))
+         (js1 (parse-json-obj (at rs1 1))) (js2 (parse-json-obj (at rs2 1))))
+    (chk-full-detail
+      (and (fx= (at rd1 0) 0) (fx= (at rd2 0) 0) (fx= (at rd3 0) 0) (fx= (at rs1 0) 0) (fx= (at rs2 0) 0) (fx= (at rsd 0) 0)
+           (fx= (jint jd1 "prelude_cache_hits") 0) (fx>= (jint jd1 "prelude_cache_misses") 1)
+           (fx= (jint jd2 "prelude_cache_hits") 1) (fx= (jint jd2 "prelude_cache_misses") 0) (equal (s/trim (at ox2 1)) "177")
+           (fx= (jint jd3 "prelude_cache_hits") 0) (fx>= (jint jd3 "prelude_cache_misses") 1) (equal (s/trim (at ox3 1)) "188")
+           (fx= (jint js1 "prelude_cache_hits") 0) (fx>= (jint js1 "prelude_cache_misses") 1)
+           (fx= (jint js2 "prelude_cache_hits") 1) (fx= (jint js2 "prelude_cache_misses") 0)
+           (equal (s/trim (at os1 1)) "123") (equal (s/trim (at os1 1)) (s/trim (at osd 1))))
+      "H12d: non-inert macro & struct user files are not trimmed (cold miss, warm hit, edit invalidates, direct parity)"
+      (cat "jd1=" (at rd1 1) " jd2=" (at rd2 1) " jd3=" (at rd3 1) " js1=" (at rs1 1) " os1=" (at os1 1) " osd=" (at osd 1)) f1)))
+
+;; H12e: Adversarial strict-allowlist regressions + cold-store read-only `--stdlib-cache-verify-ir`:
+;; (a) quoted public helper `| fixture-helper|` called by a sibling module macro -> prints 42 == direct;
+;; (b) `(def len (x) 1000)` shadowed under a private macro `(sym (cat "le" "n"))` -> prints 1005 == direct;
+;; (c) `--stdlib-cache-verify-ir` against an empty cold store (with established key) succeeds and writes ZERO files;
+;; (d) `TMPDIR` naming the store itself, or a symlink to it, still keeps the linker's scratch out of the store;
+;; (e) a `noexec` `TMPDIR` (`/dev/shm` where the host mounts it that way) falls back to an executable scratch dir.
+
+;; One cold `--stdlib-cache-verify-ir` command line for user file `u` against store `st`.
+(def- h12e-verify-cmd ((alien str) (u str) (st str) (elf str)) -> (list str)
+  (list alien "--lib-dir" "lib" "--file" u "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--stdlib-cache-verify-ir" "--json" "--bin" elf))
+
+;; Run `cmd` while a watcher polls store `st` and any directory inside it every 50 ms into `log`. A listing taken only
+;; afterwards can't prove where scratch lived, because the build removes its scratch directory either way; the snapshot
+;; lives for the whole cold compile, so the watcher reliably sees it when scratch lands in the store. The check looks
+;; for the linker's `xa_sc_build` / `_pinsnap` names rather than an empty log, because the CLI's own `.alien-build.*`
+;; manifest staging also follows `TMPDIR` and lives in `tools/alien_cli/`, outside the linker.
+(def- h12e-run-watched ((st str) (log str) (cmd (list str))) -> vec !exec
+  (sh/exec-cmd (append (list "/bin/sh" "-c"
+                             "st=$1; log=$2; shift 2; : > \"$log\"; ( while :; do ls -A \"$st\" >>\"$log\" 2>/dev/null; ls -A \"$st\"/*/ >>\"$log\" 2>/dev/null; sleep 0.05 2>/dev/null || sleep 1; done ) & wp=$!; \"$@\"; rc=$?; kill $wp 2>/dev/null; wait $wp 2>/dev/null; exit $rc"
+                             "_" st log) cmd) ""))
+
+;; True iff this host's `/dev/shm` exists, accepts a mode-0700 script, and then refuses to execute it (`noexec`).
+(def- h12e-shm-noexec-p () -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c"
+                              "d=$(mktemp -d -- /dev/shm/xa_h12e_shm.XXXXXX 2>/dev/null) || exit 2; { echo '#!/bin/sh'; echo 'exit 0'; } > \"$d/p\"; chmod 700 \"$d/p\"; \"$d/p\" 2>/dev/null; rc=$?; rm -rf -- \"$d\"; test $rc -ne 0"
+                              "_") "") 0) 0))
+
+;; H12e (d) and (e): the scratch directory holding the executable compiler snapshot (`_pinsnap_ro_*`) must sit outside
+;; the store and on a mount that executes, whatever `TMPDIR` says. Each case gets its own empty cold store, and the key
+;; file in `env` is already established before any of them runs.
+(def- test-h12e-ro-scratch ((alien str) (tmp str) (u str) (env (list str)) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((st1 (cat tmp "/h12e_tmpdir_store")) (st2 (cat tmp "/h12e_tmpdir_link_store")) (st3 (cat tmp "/h12e_tmpdir_shm_store"))
+         (lnk (cat tmp "/h12e_store_link")) (log1 (cat tmp "/h12e_watch1.log")) (log2 (cat tmp "/h12e_watch2.log"))
+         (_m (and (mkdir700 st1) (mkdir700 st2) (mkdir700 st3)))
+         (_l (sh/exec-cmd (list "/bin/ln" "-s" st2 lnk) ""))
+         (e1 (cat tmp "/h12e_ts.elf")) (e2 (cat tmp "/h12e_tl.elf")) (e3 (cat tmp "/h12e_shm.elf"))
+         (r1 (h12e-run-watched st1 log1 (cons "/usr/bin/env" (append (cons (cat "TMPDIR=" st1) env) (h12e-verify-cmd alien u st1 e1)))))
+         (r2 (h12e-run-watched st2 log2 (cons "/usr/bin/env" (append (cons (cat "TMPDIR=" lnk) env) (h12e-verify-cmd alien u st2 e2)))))
+         (shm-p (h12e-shm-noexec-p))
+         (r3 (if shm-p (run-env (cons "TMPDIR=/dev/shm" env) (h12e-verify-cmd alien u st3 e3)) (vec 0 "" "")))
+         (o1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list e1) "") (vec 1 "" "")))
+         (o2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list e2) "") (vec 1 "" "")))
+         (o3 (if (and shm-p (fx= (at r3 0) 0)) (sh/exec-cmd (list e3) "") (vec 1 "" "")))
+         (ls3 (sh/exec-cmd (list "/bin/sh" "-c" "ls -A \"$1\"" "_" st3) ""))
+         (w1 (read-file log1)) (w2 (read-file log2))
+         (f1 (chk-full-detail
+               (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                    (jbool (parse-json-obj (at r1 1)) "stdlib_cache_active") (jbool (parse-json-obj (at r2 1)) "stdlib_cache_active")
+                    (equal (s/trim (at o1 1)) "42") (equal (s/trim (at o2 1)) "42")
+                    (fx< (string-find w1 "xa_sc_build" 0) 0) (fx< (string-find w1 "_pinsnap" 0) 0)
+                    (fx< (string-find w2 "xa_sc_build" 0) 0) (fx< (string-find w2 "_pinsnap" 0) 0))
+               "H12e: TMPDIR=<store> and TMPDIR=<symlink to store> cold --stdlib-cache-verify-ir never create xa_sc_build/_pinsnap_ro in store"
+               (cat "r1=" (str (at r1 0)) " " (at r1 2) " r2=" (str (at r2 0)) " " (at r2 2)
+                    " watch1=[" w1 "] watch2=[" w2 "]") fail)))
+    (if (not shm-p)
+      (progn (print "[SKIP] H12e-noexec-tmpdir: /dev/shm is absent or not mounted noexec on this host") f1)
+      (chk-full-detail
+        (and (fx= (at r3 0) 0) (jbool (parse-json-obj (at r3 1)) "stdlib_cache_active")
+             (equal (s/trim (at o3 1)) "42") (fx= (len (s/trim (at ls3 1))) 0))
+        "H12e: TMPDIR=/dev/shm (noexec) cold --stdlib-cache-verify-ir falls back to executable scratch (42, 0 store writes)"
+        (cat "r3=" (str (at r3 0)) " " (at r3 1) (at r3 2) " o3=" (at o3 1) " ls3=[" (at ls3 1) "]") f1))))
+(def- test-h12-prelude-cache-adv ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ad (cat tmp "/h12e_app"))
+         (st (cat tmp "/h12e_store"))
+         (stro (cat tmp "/h12e_cold_ro"))
+         (kd (cat tmp "/h12e_key"))
+         (_m (and (mkdir700 ad) (mkdir700 st) (mkdir700 stro) (mkdir700 kd)))
+         (env (list (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")))
+         (_w1 (write-txt (cat ad "/s3_mac.aln") "(module s3_mac (export call-fix) (defmacro call-fix () (| fixture-helper|)))\n"))
+         (u3 (cat ad "/s3_u1.aln"))
+         (_w2 (write-txt u3 "(import macros :as mac)\n(import s3_mac :as m)\n(def | fixture-helper| () -> i64 42)\n(def xa-cli-main () -> i64 (!io) (print (str (m/call-fix))) 0)\n"))
+         (_w3 (write-txt (cat ad "/s2_mac.aln") "(module s2_mac (export val) (defmacro priv-add () (let ((f (sym (cat \"le\" \"n\")))) (list 'fx+ (list f \"hello\") 5))) (defmacro val () (priv-add)))\n"))
+         (u2 (cat ad "/s2_u1.aln"))
+         (_w4 (write-txt u2 "(import macros :as mac)\n(import s2_mac :as m)\n(def len (x) 1000)\n(def xa-cli-main () -> i64 (!io) (print (str (m/val))) 0)\n"))
+         (e3d (cat tmp "/h12e_3d.elf"))
+         (e3s (cat tmp "/h12e_3s.elf"))
+         (e2d (cat tmp "/h12e_2d.elf"))
+         (e2s (cat tmp "/h12e_2s.elf"))
+         (ero (cat tmp "/h12e_ro.elf"))
+         (r3d (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" u3 "-O2" "--bin" e3d) ""))
+         (r3s (run-env env (list alien "--lib-dir" "lib" "--file" u3 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e3s)))
+         (r2d (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" u2 "-O2" "--bin" e2d) ""))
+         (r2s (run-env env (list alien "--lib-dir" "lib" "--file" u2 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e2s)))
+         ;; Establish key via `r3s` above, then run `--stdlib-cache-verify-ir` against completely empty `stro`.
+         (rro (run-env env (list alien "--lib-dir" "lib" "--file" u3 "-O2" "--stdlib-cache" stro "--stdlib-cache-strict" "--stdlib-cache-verify-ir" "--json" "--bin" ero)))
+         (ro-ls (sh/exec-cmd (list "/bin/sh" "-c" "ls -A \"$1\"" "_" stro) ""))
+         (o3d (if (fx= (at r3d 0) 0) (sh/exec-cmd (list e3d) "") (vec 1 "" "")))
+         (o3s (if (fx= (at r3s 0) 0) (sh/exec-cmd (list e3s) "") (vec 1 "" "")))
+         (o2d (if (fx= (at r2d 0) 0) (sh/exec-cmd (list e2d) "") (vec 1 "" "")))
+         (o2s (if (fx= (at r2s 0) 0) (sh/exec-cmd (list e2s) "") (vec 1 "" "")))
+         (oro (if (fx= (at rro 0) 0) (sh/exec-cmd (list ero) "") (vec 1 "" "")))
+         (j3s (parse-json-obj (at r3s 1)))
+         (j2s (parse-json-obj (at r2s 1)))
+         (jro (parse-json-obj (at rro 1)))
+         (f1 (chk-full-detail
+     (and (fx= (at r3d 0) 0) (fx= (at r3s 0) 0) (fx= (at r2d 0) 0) (fx= (at r2s 0) 0) (fx= (at rro 0) 0)
+          (jbool j3s "stdlib_cache_active") (jbool j2s "stdlib_cache_active") (jbool jro "stdlib_cache_active")
+          (equal (s/trim (at o3d 1)) "42") (equal (s/trim (at o3s 1)) "42")
+          (equal (s/trim (at o2d 1)) "1005") (equal (s/trim (at o2s 1)) "1005")
+          (equal (s/trim (at oro 1)) "42") (fx= (len (s/trim (at ro-ls 1))) 0))
+     "H12e: quoted | fixture-helper| (42), shadowed (def len) under private macro (1005), & cold --stdlib-cache-verify-ir (0 writes)"
+     (cat "o3=" (at o3d 1) "/" (at o3s 1) " o2=" (at o2d 1) "/" (at o2s 1) " oro=" (at oro 1)
+          " ro_ls=[" (at ro-ls 1) "] r3s=" (at r3s 2) " r2s=" (at r2s 2) " rro=" (at rro 2)) fail)))
+    (test-h12e-ro-scratch alien tmp u3 env f1)))
+
 ;; A0: `alien-link --prebuild-stdlib` (`make stdlib-cache`) lists every import of its modules, so a first sjson + crypto
 ;; build finds each unit prebuilt. The cache key is a private file outside the store, never the caller's own key.
 (def- test-a0-prebuild ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
@@ -1991,7 +2215,8 @@
              (h5 (test-h5-jit-exact alien tmp h4))
              (h6 (test-h6-multi-module alien tmp h5))
              (h7 (test-h7-private-chain alien tmp h6))
-             (h8 (test-h11-mod-macro-scope alien tmp (test-h10b-dash-heavy tmp (test-h10-pfx-index tmp (test-h9-end-marker-field tmp (test-h8-lows alien tmp h7))))))
+             (h8 (test-h12-prelude-cache-adv alien tmp (test-h12-prelude-cache-cd alien tmp (test-h12-prelude-cache-ab alien tmp
+                   (test-h11-mod-macro-scope alien tmp (test-h10b-dash-heavy tmp (test-h10-pfx-index tmp (test-h9-end-marker-field tmp (test-h8-lows alien tmp h7)))))))))
              (_h5 (print "=== T3 Group E: Crafted Phase-1 Rejections Independent of Liveness ==="))
              (f22 (test-e2-phase1-plan tmp (test-e1-phase1-crafted tmp h8)))
              (_cl (sh/exec-cmd (list "/bin/rm" "-rf" tmp) "")))
