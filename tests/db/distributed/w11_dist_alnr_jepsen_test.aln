@@ -469,13 +469,14 @@
       (let* ((r (rpc/alnr-client-call fd op 99 body)) (_ (net/acr-tcp-close fd)))
         (if (or (null r) (fx= (len r) 0)) -1 (byte r 0))))))
 
-;; Encode a PREPARE / COMMIT_LA wire body with one or two writes.
+;; Encode a PREPARE / COMMIT_LA wire body with one write; prim is a group id, sent with tag 1.
 (def- prep-body-1 ((txid i64) (prim i64) (k i64) (ver i64) (val i64)) -> str
-  (cat (dn/dan-i61 txid) (dn/dan-i61 prim) (bytes-u32 1) (dn/dan-i61 k) (dn/dan-i61 ver) (dn/dan-i61 val)))
+  (cat (dn/dan-i61 txid) (dn/dan-i61 (dn/dan-prim-ref prim 1)) (bytes-u32 1) (dn/dan-i61 k)
+    (dn/dan-i61 ver) (dn/dan-i61 val)))
 
 ;; Encode a two-write PREPARE / COMMIT_LA wire body.
 (def- prep-body-2 ((txid i64) (prim i64) (k1 i64) (v1 i64) (val1 i64) (k2 i64) (v2 i64) (val2 i64)) -> str
-  (cat (dn/dan-i61 txid) (dn/dan-i61 prim) (bytes-u32 2)
+  (cat (dn/dan-i61 txid) (dn/dan-i61 (dn/dan-prim-ref prim 1)) (bytes-u32 2)
        (dn/dan-i61 k1) (dn/dan-i61 v1) (dn/dan-i61 val1)
        (dn/dan-i61 k2) (dn/dan-i61 v2) (dn/dan-i61 val2)))
 
@@ -499,9 +500,15 @@
     (check "2pc-h: TXSTATUS rejects wrapped alias txid" (fx= (raw-status p0 35 (dn/dan-i61 alias)) 2))
     (check "2pc-h: COMMIT rejects wrapped alias txid" (fx= (raw-status p0 33 (dn/dan-i61 alias)) 2))
     (check "2pc-h: ABORT rejects wrapped alias txid" (fx= (raw-status p0 34 (dn/dan-i61 alias)) 2))
-    (check "2pc-h: COMMIT rejects trailing bytes" (fx= (raw-status p0 33 (cat (dn/dan-i61 tx) (dn/dan-i61 0))) 2))
+    (check "2pc-h: COMMIT rejects trailing bytes"
+      (fx= (raw-status p0 33 (cat (dn/dan-i61 tx) (dn/dan-i61 1) (dn/dan-i61 0))) 2))
+    (check "2pc-h: COMMIT of another tag finds nothing"
+      (fx= (raw-status p0 33 (cat (dn/dan-i61 tx) (dn/dan-i61 0))) 1))
     (check "2pc-h: k0 still 100 after alias COMMIT" (equal (cdr (da/dist-alnr-get s3 k0)) (cons 100 1)))
-    (check "2pc-h: ABORT prepared tx=1001 succeeds" (fx= (raw-status p0 34 (dn/dan-i61 tx)) 0))
+    (check "2pc-h: 8B ABORT refuses live tagged prepare tx=1001"
+      (fx= (raw-status p0 34 (dn/dan-i61 tx)) 4))
+    (check "2pc-h: ABORT prepared tx=1001 tag=1 succeeds"
+      (fx= (raw-status p0 34 (cat (dn/dan-i61 tx) (dn/dan-i61 1))) 0))
     (check "2pc-h: late PREPARE after prepared ABORT rejected by tombstone"
       (fx= (raw-status p0 32 (prep-body-1 tx 0 k0 1 999)) 3))
     (check "2pc-h: late COMMIT_LA after prepared ABORT returns aborted"
@@ -527,24 +534,35 @@
       (check "2pc-h1: PREPARE tx=1007 stages on k2" (fx= (raw-status p0 32 b-pr1) 0))
       (check "2pc-h1: identical PREPARE tx=1007 retry is idempotent (0)" (fx= (raw-status p0 32 b-pr1) 0))
       (check "2pc-h1: reused tx=1007 PREPARE with different key/write rejected (2)" (fx= (raw-status p0 32 b-pr2) 2))
-      (check "2pc-h1: abort staged tx=1007 cleans up lock" (fx= (raw-status p0 34 (dn/dan-i61 1007)) 0))
+      (check "2pc-h1: abort staged tx=1007 tag=1 cleans up lock"
+        (fx= (raw-status p0 34 (cat (dn/dan-i61 1007) (dn/dan-i61 1))) 0))
       (check "2pc-h1: client id 0 rejected by dist-alnr-session"
         (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 0)))) ((res/Err _) t) (_ nil)))
       (check "2pc-h1: client id 2^22 rejected by dist-alnr-session"
         (match (res/from-try (xa-try (lambda () (da/dist-alnr-session (da/dancluster-seeds cl) t 4194304)))) ((res/Err _) t) (_ nil))))
-    ;; Secondary-participant (prim != gid) 2PC commit durability: idempotent COMMIT, no late-PREPARE double-credit, digest check.
+    ;; Secondary-participant (prim != gid) 2PC commit durability: 8B COMMIT refuses tagged
+    ;; prepares, 16B COMMIT is idempotent, and late PREPAREs cannot double-credit.
     (let ((sec-c (prep-body-1 1008 1 k2 -1 25))
-          (sec-bad (prep-body-1 1008 1 k2 -1 99)))
-      (check "2pc-sec: stage secondary PREPARE tx=1008 (+25 on k2)" (fx= (raw-status p0 32 sec-c) 0))
-      (check "2pc-sec: COMMIT secondary tx=1008 succeeds (0)" (fx= (raw-status p0 33 (dn/dan-i61 1008)) 0))
-      (check "2pc-sec: idempotent COMMIT retry on secondary returns 0" (fx= (raw-status p0 33 (dn/dan-i61 1008)) 0))
-      (check "2pc-sec: ABORT after COMMIT on secondary returns already-committed (3)" (fx= (raw-status p0 34 (dn/dan-i61 1008)) 3))
-      (check "2pc-sec: late PREPARE retry after secondary COMMIT refused without re-staging (3)"
+          (sec-bad (prep-body-1 1008 1 k2 -1 99))
+          (k1008 (cat (dn/dan-i61 1008) (dn/dan-i61 1))))
+      (check "2pc-sec: stage secondary PREPARE tx=1008 (+25 on k2)"
+        (fx= (raw-status p0 32 sec-c) 0))
+      (check "2pc-sec: 8B COMMIT refuses tagged secondary prepare tx=1008 (1)"
+        (fx= (raw-status p0 33 (dn/dan-i61 1008)) 1))
+      (check "2pc-sec: 16B COMMIT secondary tx=1008 tag=1 succeeds (0)"
+        (fx= (raw-status p0 33 k1008) 0))
+      (check "2pc-sec: idempotent 16B COMMIT retry on secondary returns 0"
+        (fx= (raw-status p0 33 k1008) 0))
+      (check "2pc-sec: 8B COMMIT on tagged committed tx=1008 returns 1"
+        (fx= (raw-status p0 33 (dn/dan-i61 1008)) 1))
+      (check "2pc-sec: ABORT after COMMIT on secondary returns already-committed (3)"
+        (fx= (raw-status p0 34 (dn/dan-i61 1008)) 3))
+      (check "2pc-sec: late PREPARE retry after secondary COMMIT refused (3)"
         (fx= (raw-status p0 32 sec-c) 3))
       (check "2pc-sec: late PREPARE with altered delta after secondary COMMIT refused (3)"
         (fx= (raw-status p0 32 sec-bad) 3))
       (check "2pc-sec: second COMMIT after late PREPARE does not double-credit k2"
-        (and (fx= (raw-status p0 33 (dn/dan-i61 1008)) 0)
+        (and (fx= (raw-status p0 33 k1008) 0)
              (equal (cdr (da/dist-alnr-get s3 k2)) (cons 125 2)))))
     s3))
 
