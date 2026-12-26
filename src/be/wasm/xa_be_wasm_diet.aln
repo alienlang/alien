@@ -761,7 +761,7 @@
 ;; scan in `rt_w1s_gc_scan_major_loop` (`fast-gc-p` enables inlined `-O2` scanning and mark
 ;; high-water tracking) with grow-in-place to-space, Jonkers compaction, and `xa-try` roots.
 (def- xa-be-wasm-diet-compact-gc-loops
-  (ctc-p try-p emb-p fast-gc-p uses-syms uses-arena uses-heap peak-p has-fs has-sr has-ug)
+  (ctc-p try-p emb-p fast-gc-p pin-gc-p uses-syms uses-arena uses-heap peak-p has-fs has-sr has-ug)
   (let* ((hi-roots
            (if ctc-p nil
              '((let ((seg i64 (tc-load ffi-saved-fp)))
@@ -785,7 +785,7 @@
                          (let ((hs i64 (+ (+ tc 72704) (shl hi 4))))
                            (call-void "rt_w1s_gc_scan_range_2gen" hs (+ hs 8) ns ne os oe to_slot is_maj)))
                        (set! hi (+ hi 1)))))))))
-         (cmp-rts (if emb-p (xa-be-wasm-diet-gc-compact-routines uses-syms uses-arena uses-heap peak-p ctc-p has-fs fast-gc-p) nil)))
+         (cmp-rts (if emb-p (xa-be-wasm-diet-gc-compact-routines uses-syms uses-arena uses-heap peak-p ctc-p has-fs fast-gc-p pin-gc-p) nil)))
     (xa-append-fast (xa-be-wasm-diet-gc-mem-helpers emb-p)
       (xa-append-fast cmp-rts
         (list
@@ -1134,8 +1134,9 @@
     (if uses-arena base (xa-be-wasm-diet-live-ovr noar-nc rt-set base))))
 
 ;; Compact Wasm32 2-gen `rt_gc_run` under `--wasm-compact` / `--wasm-embedded`: exact 2-gen minor promotion, major
-;; compaction (atomic grow-in-place + Jonkers in-place fallback under `emb-p`), staged nursery swap, weak-sym sweep, peak live tracking (`peak-p`), and adaptive nursery scaling.
-(def- xa-be-wasm-diet-compact-gc-run (emb-p adapt-p peak-p cmem-p max-b imp-p uses-syms uses-arena oom-surv-p)
+;; compaction (atomic grow-in-place + Jonkers in-place fallback under `emb-p`), staged nursery swap, weak-sym sweep,
+;; peak live tracking (`peak-p`), adaptive nursery scaling, and one-shot pure-minor low-pocket probe (`pin-gc-p`).
+(def- xa-be-wasm-diet-compact-gc-run (emb-p pin-gc-p adapt-p peak-p cmem-p max-b imp-p uses-syms uses-arena oom-surv-p)
   (let ((min-g (if emb-p 16384 65536))
         (al-op (car (xa-std-parse-lisp (if emb-p "(call \"rt_wasm_gc_alloc_raw\" isz 0)" "(sys mmap 0 isz 3 34 -1 0)"))))
         (init-o-fail (car (xa-std-parse-lisp (if emb-p "(progn)" "(progn (call-void \"rt_gc_oom\") (ret))"))))
@@ -1162,10 +1163,12 @@
                   "(let* ((lv i64 (- new_ob os)) (tl i64 (+ lv (load i64 (i64->ptr (+ tc 69992)) 0))) (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (tc-store gc-bytes-live lv) (if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl)))")
                 "(tc-store gc-bytes-live (- new_ob os))"))))
     (xa-air-rt-tmpl-p
-      "((routine \"rt_gc_run\" () -> () (attrs noguard wasm-unchecked) (let* ((tc i64 (tc-load base)) (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)) (sz0 i64 (tc-load nursery-size)) (nsz i64 (select (== sz0 0) (select (u> ne ns) (- ne ns) $mg) sz0)) (cur_hp i64 (hp-get)) (used_n i64 (select (u> cur_hp ns) (- cur_hp ns) 0)) (os i64 (tc-load old-start)) (oe i64 (tc-load old-end)) (ob i64 (tc-load old-bump)) (maj_req i64 (tc-load is-major))) (if (== os -1) (progn (call-void \"rt_gc_oom\") (ret))) (tc-store is-major 0) (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)) ($@ $pe) (if (and (== os 0) (!= ns 0) (== maj_req 0) ($@ $eg)) (let* ((isz i64 (select (u< nsz $mg) $mg nsz)) (m i64 $ao) (me i64 (+ m isz))) (if (<= m 0) $of (progn (tc-store old-start m) (tc-store old-bump m) (tc-store old-end me) ($@ $ss) (set! os m) (set! ob m) (set! oe me))))) ($@ $n0) (if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe)) (let ((nsz_cur i64 (select (u> ne ns) (- ne ns) 0))) (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne 0 0 (+ tc 56) 0 1) (let ((new_ob i64 (call \"rt_w1s_gc_scan_major_loop\" ob (tc-load old-bump) ns nsz_cur 0 0))) (tc-store old-bump new_ob) ($@ $s0) (tc-store remset-count 0) (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1)) ($@ $pm) ($@ $ma) (hp-set ns) (hl-set ne) ($@ $sa) (ret)))) ($@ $mb))))"
-      "$mg $pe $eg $ao $of $ss $n0 $s0 $pm $ma $sa $mb"
+      "((routine \"rt_gc_run\" () -> () (attrs noguard wasm-unchecked) (let* ((tc i64 (tc-load base)) (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)) (sz0 i64 (tc-load nursery-size)) (nsz i64 (select (== sz0 0) (select (u> ne ns) (- ne ns) $mg) sz0)) (cur_hp i64 (hp-get)) (used_n i64 (select (u> cur_hp ns) (- cur_hp ns) 0)) (os i64 (tc-load old-start)) (oe i64 (tc-load old-end)) (ob i64 (tc-load old-bump)) (maj_req i64 (tc-load is-major))) (if (== os -1) (progn (call-void \"rt_gc_oom\") (ret))) (tc-store is-major 0) (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)) ($@ $pe) (if (and (== os 0) (!= ns 0) (== maj_req 0) ($@ $eg)) (let* ((isz i64 (select (u< nsz $mg) $mg nsz)) (m i64 $ao) (me i64 (+ m isz))) (if (<= m 0) $of (progn (tc-store old-start m) (tc-store old-bump m) (tc-store old-end me) ($@ $ss) (set! os m) (set! ob m) (set! oe me))))) ($@ $n0) ($@ $pk) (if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe)) (let ((nsz_cur i64 (select (u> ne ns) (- ne ns) 0))) (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne 0 0 (+ tc 56) 0 1) (let ((new_ob i64 (call \"rt_w1s_gc_scan_major_loop\" ob (tc-load old-bump) ns nsz_cur 0 0))) (tc-store old-bump new_ob) ($@ $s0) (tc-store remset-count 0) (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1)) ($@ $pm) ($@ $ma) (hp-set ns) (hl-set ne) ($@ $sa) (ret)))) ($@ $mb))))"
+      "$mg $pe $eg $ao $of $ss $n0 $pk $s0 $pm $ma $sa $mb"
       (list min-g pe (if emb-p (xa-std-parse-lisp "(u<= nsz 65536)") nil) al-op init-o-fail
-            (if emb-p nil (xa-std-parse-lisp "(if (== (tc-load semi-size) 0) (tc-store semi-size isz))")) init-ns0 sw0 pm min-alt sa0
+            (if emb-p nil (xa-std-parse-lisp "(if (== (tc-load semi-size) 0) (tc-store semi-size isz))")) init-ns0
+            (if (and emb-p pin-gc-p) (xa-std-parse-lisp "(if (== (or maj_req (- (tc-load gc-minor-cnt) 128)) 0) (let ((sc ptr (i64->ptr (sym-addr \"rt_wasm_scratch_cells\")))) (if (and (== (or (load i64 sc 80) (load i64 sc 224)) 0) (u<= (tc-load gc-major-cnt) 4) (u<= nsz 16384) (u>= (- ob os) 1024) (+ (!= (call \"rt_wasm_umax\" ne oe) (load i64 (i64->ptr (sym-addr \"rt_wasm_mm_brk\")) 0)) (u< oe ns))) (progn (store i64 sc 224 9) (set! maj_req 1)))))") nil)
+            sw0 pm min-alt sa0
             (xa-be-wasm-diet-gc-major-body emb-p adapt-p peak-p cmem-p max-b imp-p uses-syms uses-arena oom-surv-p)))))
 
 ;; Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible.
@@ -1340,12 +1343,17 @@
                 (if (and uses-arena (null (get caps "uses-wasmsave"))) (cons '(routine "rt_w2p_wasm_arena_unwind" ((limit_ssp i64)) -> () (attrs noguard) (ret)) r1) r1)))
          (fast-gc-p (and o2-p (or (not (null (get caps "has-ptr"))) (not (null (get caps "has-map")))
                                   (not (null (get caps "has-slice"))) (not (null (get caps "has-ext-bytes"))) uses-syms uses-try)))
+         (pin-gc-p (and fast-gc-p
+                        (or (not (null (get caps "oom-survive")))
+                            (and (not (null vis))
+                                 (or (not (null (get vis "rt_ffi_alloc_buf"))) (not (null (get vis "rt_wasm_ffi_mmap_hi")))
+                                     (not (null (get vis "rt_ffi_secret_alloc"))) (not (null (get vis "rt_ffi_val_to_cstr_buf"))))))))
          (r0b0 (xa-append-fast
-                 (xa-be-wasm-diet-compact-gc-loops cmem-p uses-try emb-p fast-gc-p
+                 (xa-be-wasm-diet-compact-gc-loops cmem-p uses-try emb-p fast-gc-p pin-gc-p
                    dyn-syms uses-arena uses-heap peak-p has-fs has-sr
                    (or has-cug uses-syms has-big))
                  (xa-append-fast
-                   (xa-be-wasm-diet-compact-gc-run emb-p adapt-p peak-p cmem-p max-b imp-p
+                   (xa-be-wasm-diet-compact-gc-run emb-p pin-gc-p adapt-p peak-p cmem-p max-b imp-p
                      dyn-syms uses-arena oom-surv-p)
                    (xa-append-fast (at sbag 3)
                      (xa-append-fast (xa-be-wasm-diet-compact-vec-routines uses-arena (and emb-p o2-p))
