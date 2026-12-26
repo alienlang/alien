@@ -1873,7 +1873,8 @@
       (xrt-cmd-job "w4s-a64-base-disp-fold" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4s_a64_base_disp_fold_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4sb-a64-sprel-deep-slots" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sb_a64_sprel_deep_slots_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4sc-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sc_a64_peep_opt_test.aln" nil) env wd 180)
-      (xrt-cmd-job "w4sd-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "w4sd-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln" nil) env wd 180)
+      (xrt-cmd-job "a64-p3-sched-abi" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_p3_sched_abi_test.aln" nil) env wd 180))))
 
 ;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)

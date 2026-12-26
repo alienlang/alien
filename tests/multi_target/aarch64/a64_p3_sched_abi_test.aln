@@ -1,0 +1,341 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Verify AArch64 P3 `-O2` post-RA latency scheduling, unused callee-save elision,
+;;; O(N) intra-block spill/reload forwarding, frameless FP/SIMD leaf ABI,
+;;; sp/x29/LR/SIMD hazard safety, leaf C-ABI NEON preservation, and IRV/QEMU parity
+;;; across -O1, -O2, -O2 -g, -Os, and --gc-size 65536.
+;;; Usage: [ALIEN=...] ./tests/multi_target/aarch64/a64_p3_sched_abi_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or find-qemu join-path no-skip-strict-mode-p run-cmd))
+
+;; Record a PASS/FAIL/SKIP check into `(list pass fail skip)`; turns SKIP into FAIL under strict mode.
+(def- rec-chk ((st (list i64)) (tag str) (msg str) (strict bool)) -> (list i64) !io
+  (let ((eff (if (and strict (equal tag "SKIP")) "FAIL" tag)))
+    (print (cat "[" eff "] " msg))
+    (cond
+      ((equal eff "PASS") (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+      ((equal eff "SKIP") (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1)))
+      (t (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st))))))
+
+;; Check boolean predicate `ok` and record PASS or FAIL with detail.
+(def- chk ((st (list i64)) (ok bool) (label str) (detail str) (strict bool)) -> (list i64) !io
+  (if ok (rec-chk st "PASS" label strict) (rec-chk st "FAIL" (cat label ": " detail) strict)))
+
+;; Collect vetted `dir/name` hits across absolute PATH directories into `acc`.
+(def- path-hits-for ((dirs (list str)) (name str) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null dirs)
+    acc
+    (let ((d (car dirs)))
+      (if (and (fx> (len d) 0) (fx= (byte d 0) 47))
+        (let ((p (sh/path-join d name)))
+          (path-hits-for (cdr dirs) name
+            (if (and (null (member p acc)) (sh/file-p p) (sys-eaccess-x p) (sh/safe-exe-p p)) (cons p acc) acc)))
+        (path-hits-for (cdr dirs) name acc)))))
+
+;; Collect unique vetted disassembler paths across `names` and `PATH`.
+(def- objdump-cands ((names (list str)) (dirs (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null names)
+    (reverse acc)
+    (let* ((nm (car names)) (w (sh/which nm))
+           (a1 (if (and (stringp w) (fx> (len w) 0) (null (member w acc)) (sh/safe-exe-p w)) (cons w acc) acc)))
+      (objdump-cands (cdr names) dirs (path-hits-for dirs nm a1)))))
+
+;; Probe candidate paths `cands` for an AArch64-capable disassembler on `obj`, or "".
+(def- probe-a64-objdump ((cands (list str)) (obj str)) -> str (!fs-ro !exec)
+  (if (null cands) ""
+    (let* ((cand (car cands)) (r (run-cmd (list cand "-d" obj))))
+      (if (and (car r) (not (s/contains (cdr r) "UNKNOWN!"))
+               (or (s/contains (cdr r) "\tstp\t") (s/contains (cdr r) "\tldp\t")))
+        cand
+        (probe-a64-objdump (cdr cands) obj)))))
+
+;; Locate a vetted AArch64-capable disassembler (honoring optional `OBJDUMP` override).
+(def- find-a64-objdump ((obj str)) -> str (!fs-ro !exec)
+  (let* ((ov (sh/getenv "OBJDUMP")) (pe (sh/getenv "PATH"))
+         (dirs (if (and (stringp pe) (fx> (len pe) 0)) (s/split-char pe 58) nil)))
+    (if (and (stringp ov) (fx> (len ov) 0))
+      (if (sh/safe-exe-p ov) (probe-a64-objdump (list ov) obj) "")
+      (probe-a64-objdump (objdump-cands (list "llvm-objdump" "aarch64-linux-gnu-objdump" "objdump") dirs nil) obj))))
+
+;; True when disassembly line `ln` contains whole register token `tok`.
+(def- line-has-tok-p ((ln str) (tok str) (pos i64)) -> bool
+  (let ((idx (string-find ln tok pos)))
+    (if (fx< idx 0) nil
+      (let* ((end (fx+ idx (len tok)))
+             (b0 (if (fx> idx 0) (byte ln (fx- idx 1)) 32))
+             (b1 (if (fx< end (len ln)) (byte ln end) 32))
+             (ok0 (not (or (and (fx>= b0 48) (fx<= b0 57)) (and (fx>= b0 97) (fx<= b0 122)))))
+             (ok1 (not (or (and (fx>= b1 48) (fx<= b1 57)) (and (fx>= b1 97) (fx<= b1 122))))))
+        (if (and ok0 ok1) t (line-has-tok-p ln tok (fx+ idx 1)))))))
+
+;; True when any token in `toks` appears as a whole register token in `ln`.
+(def- any-tok-p ((ln str) (toks (list str))) -> bool
+  (cond ((null toks) nil) ((line-has-tok-p ln (car toks) 0) t) (t (any-tok-p ln (cdr toks)))))
+
+;; True when disassembly line `ln` is a frame save/restore (`stp`/`ldp`/`stur`/`ldur`/`str`/`ldr` off `x29` or `sp`).
+(def- frame-sr-line-p ((ln str)) -> bool
+  (and (or (s/contains ln "\tstp\t") (s/contains ln "\tldp\t")
+           (s/contains ln "\tstur\t") (s/contains ln "\tldur\t")
+           (s/contains ln "\tstr\t") (s/contains ln "\tldr\t"))
+       (or (s/contains ln "[x29") (s/contains ln "[sp"))))
+
+;; True when register tokens `toks` appear only in frame save/restore lines inside `body`.
+(def- cs-reg-unused-in-fn-p ((body (list str)) (toks (list str)) (saw-sr bool)) -> bool
+  (if (null body) saw-sr
+    (let ((ln (car body)))
+      (cond
+        ((not (any-tok-p ln toks)) (cs-reg-unused-in-fn-p (cdr body) toks saw-sr))
+        ((frame-sr-line-p ln) (cs-reg-unused-in-fn-p (cdr body) toks t))
+        (t nil)))))
+
+;; Count unused callee-saved GPRs (`x19..x25`) and FPRs (`d8..d15`) in one `<xfn_*>` function body.
+(def- count-unused-cs-fn ((body (list str)) (g i64) (f i64) (acc i64)) -> i64
+  (cond
+    ((fx<= g 25)
+     (let ((s (str g)))
+       (count-unused-cs-fn body (fx+ g 1) f
+         (fx+ acc (if (cs-reg-unused-in-fn-p body (list (cat "x" s) (cat "w" s)) nil) 1 0)))))
+    ((fx<= f 15)
+     (let ((s (str f)))
+       (count-unused-cs-fn body g (fx+ f 1)
+         (fx+ acc (if (cs-reg-unused-in-fn-p body (list (cat "d" s) (cat "s" s) (cat "q" s) (cat "v" s)) nil) 1 0)))))
+    (t acc)))
+
+;; True when any line in `body` contains substring `sub`.
+(def- lines-contain-p ((body (list str)) (sub str)) -> bool
+  (cond ((null body) nil) ((s/contains (car body) sub) t) (t (lines-contain-p (cdr body) sub))))
+
+;; Count instructions, unfolded `cset; cmp #0; csel/fcsel`, and FP arithmetic ops inside one `<xfn_*>` body.
+(def- scan-fn-metrics ((ls (list str)) (insns i64) (bad-cs i64) (fp-ops i64)) -> (list i64)
+  (if (null ls) (list insns bad-cs fp-ops)
+    (let* ((a (car ls))
+           (ni (if (s/contains a "\t") (fx+ insns 1) insns))
+           (nf (if (or (s/contains a "\tfmul\t") (s/contains a "\tfadd\t") (s/contains a "\tfsub\t")) (fx+ fp-ops 1) fp-ops))
+           (hit (and (s/contains a "\tcset\t") (pairp (cdr ls)) (pairp (cddr ls))
+                     (s/contains (cadr ls) "\tcmp\t") (s/contains (cadr ls) ", #0x0")
+                     (or (s/contains (car (cddr ls)) "\tcsel\t") (s/contains (car (cddr ls)) "\tfcsel\t")))))
+      (scan-fn-metrics (cdr ls) ni (if hit (fx+ bad-cs 1) bad-cs) nf))))
+
+;; Analyze `<xfn_*>` bodies returning `(list frameless-fp unused-cs bad-cs user-insns)`.
+(def- analyze-user-fns ((ls (list str)) (cur-user bool) (cur-rev (list str))
+                        (fl-fp i64) (ucs i64) (bcs i64) (uins i64)) -> (list i64)
+  (if (null ls)
+    (if (and cur-user (pairp cur-rev))
+      (let* ((body (reverse cur-rev)) (m (scan-fn-metrics body 0 0 0)) (u0 (count-unused-cs-fn body 19 8 0))
+             (is-fl-fp (and (fx>= (nth 2 m) 3) (not (lines-contain-p body "stp\tx29, x30")))))
+        (list (if is-fl-fp (fx+ fl-fp 1) fl-fp) (fx+ ucs u0) (fx+ bcs (nth 1 m)) (fx+ uins (nth 0 m))))
+      (list fl-fp ucs bcs uins))
+    (let* ((ln (car ls)) (is-hdr (s/contains ln ">:")))
+      (if is-hdr
+        (let* ((body (if (and cur-user (pairp cur-rev)) (reverse cur-rev) nil))
+               (m0 (if (pairp body) (scan-fn-metrics body 0 0 0) '(0 0 0)))
+               (fl1 (if (and (pairp body) (fx>= (nth 2 m0) 3) (not (lines-contain-p body "stp\tx29, x30"))) (fx+ fl-fp 1) fl-fp))
+               (ucs1 (if (pairp body) (fx+ ucs (count-unused-cs-fn body 19 8 0)) ucs)))
+          (analyze-user-fns (cdr ls) (s/contains ln "<xfn_") nil fl1 ucs1 (fx+ bcs (nth 1 m0)) (fx+ uins (nth 0 m0))))
+        (analyze-user-fns (cdr ls) cur-user (if cur-user (cons ln cur-rev) cur-rev) fl-fp ucs bcs uins)))))
+
+;; Slice disassembly lines between `start-pat` and `end-pat` for symbol-scoped inspection.
+(def- slice-sym-lines ((ls (list str)) (start-pat str) (end-pat str) (in bool) (acc (list str))) -> str
+  (if (null ls) (string-join (reverse acc) "\n")
+    (let ((ln (car ls)))
+      (cond
+        ((and in (s/contains ln end-pat)) (string-join (reverse acc) "\n"))
+        ((and (not in) (s/contains ln start-pat)) (slice-sym-lines (cdr ls) start-pat end-pat t (cons ln acc)))
+        (in (slice-sym-lines (cdr ls) start-pat end-pat t (cons ln acc)))
+        (t (slice-sym-lines (cdr ls) start-pat end-pat nil acc))))))
+
+;; Workload exercising frameless multi-FP tail-rec leaves, load-use & FP scheduling, GC64K parity, and branchless selects.
+(def- test-workload-src () -> str
+  (cat
+    "(def fp-leaf-rot ((n i64) (a f64) (b f64) (c f64) (d f64)) -> f64\n"
+    "  (if (fx<= n 0)\n"
+    "    (f64+ (f64+ a b) (f64+ c d))\n"
+    "    (fp-leaf-rot (fx- n 1) b c d (f64+ (f64* a 0.5) (f64- (f64* b 0.25) (f64* c 0.125))))))\n\n"
+    "(def particle-step ((px !f64-vec) (py !f64-vec) (pz !f64-vec) (i i64) (n i64) (dt f64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64-vec-ref px i)) (y (f64-vec-ref py i)) (z (f64-vec-ref pz i))\n"
+    "           (d2 (f64+ (f64+ (f64* x x) (f64* y y)) (f64+ (f64* z z) 1.0)))\n"
+    "           (inv (f64/ dt (f64* d2 (f64sqrt d2))))\n"
+    "           (nx (f64- x (f64* x inv))) (ny (f64- y (f64* y inv))) (nz (f64- z (f64* z inv)))\n"
+    "           ((px1 !f64-vec) (f64-vec-set px i nx)) ((py1 !f64-vec) (f64-vec-set py i ny))\n"
+    "           ((pz1 !f64-vec) (f64-vec-set pz i nz)))\n"
+    "      (particle-step px1 py1 pz1 (fx+ i 1) n dt (f64+ acc (f64+ nx (f64+ ny nz)))))))\n\n"
+    "(def bump-val ((x any)) -> any (if (fixnump x) (fx+ x 1) x))\n"
+    "(def gc-mix12 ((a0 any) (a1 any) (a2 any) (a3 any) (a4 any) (a5 any)\n"
+    "               (a6 any) (a7 any) (a8 any) (a9 any) (a10 any) (a11 any)) -> any\n"
+    "  (let* ((b0 (bump-val a0)) (b1 (bump-val a1)) (b2 (bump-val a2)) (b3 (bump-val a3))\n"
+    "         (b4 (bump-val a4)) (b5 (bump-val a5)) (b6 (bump-val a6)) (b7 (bump-val a7)))\n"
+    "    (if (and (fixnump a0) (fx<= a0 0))\n"
+    "      (cons b1 (cons b2 (cons b3 (cons a8 (cons a9 (cons a10 a11))))))\n"
+    "      (let ((r (gc-mix12 (if (fixnump a0) (fx- a0 1) 0) b2 b3 b4 b5 b6 b7 a8 a9 a10 a11 b0)))\n"
+    "        (cons b1 (cons a4 (cons a5 (cons a6 (cons a7 r)))))))))\n\n"
+    "(def sel-chain ((n i64) (x f64) (y f64) (acc f64)) -> f64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((c (f64< x y)) (hi (if c y x)) (lo (if c x y)) (k (if c 3 7)))\n"
+    "      (sel-chain (fx- n 1) (f64+ lo 0.25) (f64- hi 0.125) (f64+ acc (f64+ hi (f64 k)))))))\n\n"
+    "(def init-vec ((v !f64-vec) (i i64) (n i64) (bias f64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v (init-vec (f64-vec-set v i (f64+ bias (f64* (f64 i) 0.125))) (fx+ i 1) n bias)))\n\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((n 64)\n"
+    "         ((px !f64-vec) (init-vec (f64-vec-make n 0.0) 0 n 1.0))\n"
+    "         ((py !f64-vec) (init-vec (f64-vec-make n 0.0) 0 n 2.0))\n"
+    "         ((pz !f64-vec) (init-vec (f64-vec-make n 0.0) 0 n 3.0))\n"
+    "         (p-sum (particle-step px py pz 0 n 0.05 0.0))\n"
+    "         (r-rot (fp-leaf-rot 40 1.25 2.5 3.75 4.5))\n"
+    "         (r-sel (sel-chain 24 1.5 9.25 0.0))\n"
+    "         (xs (gc-mix12 3 1 2 3 4 5 6 7 8 9 10 11)))\n"
+    "    (print (cat (str (f64->bits p-sum)) \":\" (str (f64->bits r-rot)) \":\"\n"
+    "                (str (f64->bits r-sel)) \":\" (str (length xs)) \":\" (str (car xs))))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Run one direct MIR-level assertion via `comp --call <fn> --args <arg>`.
+(def- mir-call-chk ((st (list i64)) (comp str) (fn str) (label str) (ir-arg str) (want str) (strict bool)) -> (list i64) (!io !exec)
+  (let ((r (run-cmd (list comp "--call" fn "--args" ir-arg))))
+    (if (not (car r)) (chk st nil label (cdr r) strict)
+      (let ((got (s/trim (cdr r))))
+        (chk st (equal got want) label (cat "got=" got " want=" want) strict)))))
+
+;; Execute direct MIR-level unit & adversarial-review regression assertions.
+(def- run-mir-units ((st (list i64)) (comp str) (strict bool)) -> (list i64) (!io !exec)
+  (let* ((f "xa-be-a64-p3-post-ra-opt")
+         (s1 (mir-call-chk st comp f "MIR: load-use + FP scheduling + macro-fused cmp/bcond"
+               "(((lbl \"t_sched\") (ldur-d 0 16 8) (fsub-d 0 3 0) (ldur-d 1 16 16) (fsub-d 1 4 1) (cmp-i 5 64) (bcond \"lt\" 1) (ret)))"
+               "((lbl \"t_sched\") (ldur-d 0 16 8) (ldur-d 1 16 16) (fsub-d 0 3 0) (fsub-d 1 4 1) (cmp-i 5 64) (bcond \"lt\" 1) (ret))"
+               strict))
+         (s2 (mir-call-chk s1 comp f "MIR: unused callee-saved GPR (x23) & FP (d8) elision"
+               "(((lbl \"t_cs\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stp-off 23 31 29 -2) (stur-d 8 29 -24) (add-i 0 0 1) (ldur-x 23 29 -16) (ldur-d 8 29 -24) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+               "((lbl \"t_cs\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 31 29 -8) (add-i 0 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+               strict))
+         (s3 (mir-call-chk s2 comp f "MIR: cross-reg & same-reg frame reload forwarding"
+               "(((lbl \"t_fwd\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (stur-x 6 29 -24) (add-i 0 1 8) (ldur-x 2 29 -24) (ldur-x 6 29 -24) (add-r 0 0 2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+               "((lbl \"t_fwd\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (stur-x 6 29 -24) (add-i 0 1 8) (mov-rr 2 6) (add-r 0 0 2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+               strict))
+         (s4 (mir-call-chk s3 comp f "MIR: negative safety preserves counted GC header & root slot [x29, -16..-8]"
+               "(((lbl \"t_gc\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (movz 16 1 0) (stp-off 19 16 29 -2) (add-i 0 0 1) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+               "((lbl \"t_gc\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (movz 16 1 0) (stp-off 19 16 29 -2) (add-i 0 0 1) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+               strict))
+         (s5 (mir-call-chk s4 comp f "MIR: sp/x29 aliasing preserved when sp-fsz==0 (LL/SC atomic + [sp] load)"
+               "(((lbl \"t_sp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 256) (stur-x 31 29 -8) (ldaxr-x 1 0) (stlxr-x 2 1 0) (stur-x 14 29 -256) (ldr-x 24 31 0) (ldur-d 0 16 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+               "((lbl \"t_sp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 256) (stur-x 31 29 -8) (ldaxr-x 1 0) (stlxr-x 2 1 0) (stur-x 14 29 -256) (ldr-x 24 31 0) (ldur-d 0 16 8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+               strict))
+         (s6 (mir-call-chk s5 comp f "MIR: v-eor 3-op & v-fcvtn2-h vd-read hazards preserved"
+               "(((lbl \"t_simd\") (ldur-q 0 16 0) (v-eor 2 0 3) (ldur-q 4 16 16) (v-add d2 5 4 6) (v-fcvtn2-h 5 1) (ret)))"
+               "((lbl \"t_simd\") (ldur-q 0 16 0) (ldur-q 4 16 16) (v-eor 2 0 3) (v-add d2 5 4 6) (v-fcvtn2-h 5 1) (ret))"
+               strict))
+         (s7 (mir-call-chk s6 comp f "MIR: x30 (LR) dependencies preserved across mov-rr 15 30 / mov-rr 30 15"
+               "(((lbl \"t_lr\") (ldur-d 0 16 8) (mov-rr 15 30) (mov-rr 30 14) (fadd-d 0 0 1) (mov-rr 30 15) (ret)))"
+               "((lbl \"t_lr\") (ldur-d 0 16 8) (mov-rr 15 30) (mov-rr 30 14) (fadd-d 0 0 1) (mov-rr 30 15) (ret))"
+               strict))
+         (s8 (mir-call-chk s7 comp f "MIR: same-reg ldur-d kept for Q[127:64] zero-extension when v-* op present"
+               "(((lbl \"t_qhi\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (v-add d2 0 0 1) (stur-d 0 29 -24) (ldur-d 0 29 -24) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+               "((lbl \"t_qhi\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (v-add d2 0 0 1) (stur-d 0 29 -24) (ldur-d 0 29 -24) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+               strict))
+         (s9 (mir-call-chk s8 comp f "MIR: x29 stored as data (stur-x 29 29 -24) disables frame-slot forwarding"
+               "(((lbl \"t_x29st\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (stur-x 29 29 -24) (stur-x 5 29 -32) (ldur-x 1 29 -24) (str-x 6 1 -32) (ldur-x 2 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+               "((lbl \"t_x29st\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (stur-x 29 29 -24) (stur-x 5 29 -32) (ldur-x 1 29 -24) (str-x 6 1 -32) (ldur-x 2 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+               strict))
+         (s10 (mir-call-chk s9 comp f "MIR: x29 via FPR (fmov-dx 0 29) disables frame-slot forwarding"
+                "(((lbl \"t_x29fp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (fmov-dx 0 29) (stur-x 5 29 -32) (fmov-xd 1 0) (str-x 6 1 -32) (ldur-x 2 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+                "((lbl \"t_x29fp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (fmov-dx 0 29) (stur-x 5 29 -32) (fmov-xd 1 0) (str-x 6 1 -32) (ldur-x 2 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+                strict))
+         (s11 (mir-call-chk s10 comp f "MIR: v-dup-gpr writing callee-saved d8 keeps d8 save/restore"
+                "(((lbl \"t_vdupd8\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 31 29 -8) (stur-d 8 29 -24) (movz 16 42 0) (v-dup-gpr d2 8 16) (fmov-xd 0 8) (ldur-d 8 29 -24) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+                "((lbl \"t_vdupd8\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 31 29 -8) (stur-d 8 29 -24) (movz 16 42 0) (v-dup-gpr d2 8 16) (fmov-xd 0 8) (ldur-d 8 29 -24) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+                strict))
+         (s12 (mir-call-chk s11 comp f "MIR: opposite-bank ldp-off overlapping [x29, -32] keeps d8 save/restore"
+                "(((lbl \"t_opp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (stur-x 19 29 -24) (stur-d 8 29 -32) (ldp-off 1 19 29 -4) (add-r 0 1 19) (ldur-d 8 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))"
+                "((lbl \"t_opp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stur-x 31 29 -8) (stur-x 19 29 -24) (stur-d 8 29 -32) (ldp-off 1 19 29 -4) (add-r 0 1 19) (ldur-d 8 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))"
+                strict))
+         (s13 (mir-call-chk s12 comp f "MIR: v-dup-d + v-fcvtl stay adjacent for downstream fcvtl2 peephole"
+                "(((lbl \"t_fcvtl2\") (ldur-q 0 16 0) (v-dup-d 1 0 1) (v-fcvtl 2 1) (ldur-q 3 16 16) (ret)))"
+                "((lbl \"t_fcvtl2\") (ldur-q 0 16 0) (v-dup-d 1 0 1) (v-fcvtl 2 1) (ldur-q 3 16 16) (ret))"
+                strict)))
+    (mir-call-chk s13 comp "xa-be-a64-p3-fold-cset-cmp0-csel" "MIR: fold-cset-cmp0-csel rejects r==31 (XZR/SP)"
+      "(((cset 31 \"eq\") (cmp-i 31 0) (csel 0 1 2 \"ne\")) (0 0 0) ((ret)) ((0 . t)))"
+      "nil" strict)))
+
+;; Build one binary/object and assert compilation succeeded.
+(def- build-bin ((st (list i64)) (label str) (argv (list str)) (strict bool)) -> (list i64) (!io !exec)
+  (let ((r (run-cmd argv))) (chk st (car r) label (cdr r) strict)))
+
+;; Run one binary and verify exact stdout == `want`.
+(def- run-parity ((st (list i64)) (label str) (argv (list str)) (want str) (strict bool)) -> (list i64) (!io !exec)
+  (let ((r (run-cmd argv)))
+    (if (not (car r)) (chk st nil label (cdr r) strict)
+      (let ((got (s/trim (cdr r)))) (chk st (equal got want) label (cat "got=" got " want=" want) strict)))))
+
+;; Execute the complete AArch64 P3 scheduler, unused CS elision, reload forwarding, leaf C-ABI NEON, and ABI suite in `wd`.
+(def- run-suite ((alien str) (comp str) (irv str) (wd str) (strict bool)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (join-path wd "a64_p3_sched_abi_workload.aln"))
+         (_w (write-file src (test-workload-src)))
+         (host-bin (join-path wd "host_o2")) (o1-bin (join-path wd "a64_o1"))
+         (o2-bin (join-path wd "a64_o2")) (o2g-bin (join-path wd "a64_o2_g"))
+         (os-bin (join-path wd "a64_os")) (o2-obj (join-path wd "a64_o2.o"))
+         (pc-obj (join-path wd "pc_parity_a64_o2.o"))
+         (sm (run-mir-units '(0 0 0) comp strict))
+         (s0 (build-bin sm "build host x86-64 -O2 baseline" (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" host-bin) strict))
+         (s1 (build-bin s0 "build aarch64 -O1" (list alien "--target" "aarch64-linux" "-O1" "--lib-dir" "lib" "--file" src "--bin" o1-bin) strict))
+         (s2 (build-bin s1 "build aarch64 -O2 --verify-ir" (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" o2-bin) strict))
+         (s3 (build-bin s2 "build aarch64 -O2 -g" (list alien "--target" "aarch64-linux" "-O2" "-g" "--lib-dir" "lib" "--file" src "--bin" o2g-bin) strict))
+         (s4 (build-bin s3 "build aarch64 -Os --verify-ir" (list alien "--target" "aarch64-linux" "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" os-bin) strict))
+         (s5 (build-bin s4 "build aarch64 -O2 --out-obj" (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" "lib" "--file" src "--out-obj" o2-obj) strict))
+         (s5b (build-bin s5 "build leaf C-ABI pc_parity.aln aarch64 -O2 --lib"
+                (list alien "--target" "aarch64-linux" "-O2" "--lib" "--lib-dir" "lib"
+                      "--file" "tests/multi_target/fixtures/leaf_cabi/pc_parity.aln" "--out-obj" pc-obj) strict))
+         (o2-sz (if (sh/file-p o2-bin) (len (read-file o2-bin)) 0))
+         (os-sz (if (sh/file-p os-bin) (len (read-file os-bin)) 0))
+         (s6 (chk s5b (and (fx> os-sz 0) (fx<= os-sz o2-sz))
+               (cat "aarch64 -Os size (" (str os-sz) " B) <= -O2 (" (str o2-sz) " B)")
+               (cat "os=" (str os-sz) " o2=" (str o2-sz)) strict))
+         (s7 (if (and (sh/file-p irv) (sys-eaccess-x irv))
+               (let* ((r1 (run-cmd (list irv "--arch" "aarch64" "--compiler" comp "--file" src)))
+                      (sa (chk s6 (car r1) "alien-ir-verify --arch aarch64 workload (-O1/-O2)" (cdr r1) strict))
+                      (r2 (run-cmd (list irv "--arch" "aarch64" "--compiler" comp "--lib-dir" "lib" "--file" "lib/num/fft.aln"))))
+                 (chk sa (car r2) "alien-ir-verify --arch aarch64 lib/num/fft.aln (-O1/-O2)" (cdr r2) strict))
+               (rec-chk s6 "SKIP" "alien-ir-verify checks: alien-ir-verify not found" strict)))
+         (od (if (sh/file-p o2-obj) (find-a64-objdump o2-obj) ""))
+         (s8 (if (fx> (len od) 0)
+               (let ((r (run-cmd (list od "-d" o2-obj))) (rp (run-cmd (list od "-d" pc-obj))))
+                 (if (not (and (car r) (car rp)))
+                   (chk s7 nil "objdump -d a64_o2.o / pc_parity" (cat (cdr r) (cdr rp)) strict)
+                   (let* ((m (analyze-user-fns (s/split-lines (cdr r)) nil nil 0 0 0 0))
+                          (a-diff (slice-sym-lines (s/split-lines (cdr rp)) "<xa_lf_fast_p_vec_diff_be32>:" "<xa_lf_slow_p_vec_diff_be32>:" nil nil))
+                          (sa (chk s7 (fx>= (nth 0 m) 1) (cat "disasm: frameless multi-FP leaf ABI count=" (str (nth 0 m))) "expected >= 1" strict))
+                          (sb (chk sa (fx= (nth 1 m) 0) (cat "disasm: zero unused callee-saved GPR/FP saves (count=" (str (nth 1 m)) ")") "found unused cs" strict))
+                          (sc (chk sb (fx= (nth 2 m) 0) (cat "disasm: zero unfolded cset+cmp0+csel in <xfn_*> (insns=" (str (nth 3 m)) ")") "found bad cs" strict)))
+                     (chk sc (and (s/contains a-diff "rev32") (s/contains a-diff ".4s") (s/contains a-diff "q0"))
+                       "disasm: leaf C-ABI p_vec_diff_be32 preserves NEON q0 vectorization" a-diff strict))))
+               (rec-chk s7 "SKIP" "disasm checks: AArch64 objdump/llvm-objdump not found" strict)))
+         (hr (run-cmd (list host-bin))) (want (if (car hr) (s/trim (cdr hr)) ""))
+         (s9 (chk s8 (and (car hr) (s/contains want ":")) (cat "host x86-64 -O2 baseline out=" want) (cdr hr) strict))
+         (qemu (find-qemu))
+         (s10 (if (and (stringp qemu) (fx> (len qemu) 0) (sh/safe-exe-p qemu))
+                (let* ((q1 (run-parity s9 "qemu aarch64 -O1 == host" (list qemu o1-bin) want strict))
+                       (q2 (run-parity q1 "qemu aarch64 -O2 == host" (list qemu o2-bin) want strict))
+                       (q3 (run-parity q2 "qemu aarch64 -O2 -g == host" (list qemu o2g-bin) want strict))
+                       (q4 (run-parity q3 "qemu aarch64 -Os == host" (list qemu os-bin) want strict)))
+                  (run-parity q4 "qemu aarch64 -O2 --gc-size 65536 == host" (list qemu o2-bin "--gc-size" "65536") want strict))
+                (rec-chk s9 "SKIP" "qemu-aarch64 runtime parity (-O1/-O2/-O2 -g/-Os/GC64K): qemu-aarch64 not found" strict)))
+         (np (nth 0 s10)) (nf (nth 1 s10)) (ns (nth 2 s10)))
+    (cond
+      ((fx> nf 0) (print (cat "a64_p3_sched_abi_test: FAIL (" (str np) " passed, " (str nf) " failed, " (str ns) " skipped)")) 1)
+      ((fx> ns 0) (print (cat "a64_p3_sched_abi_test: PASSED-WITH-SKIPS (" (str np) " passed, " (str ns) " skipped)")) 0)
+      (t (print (cat "a64_p3_sched_abi_test: PASS (" (str np) " checks)")) 0))))
+
+;; Filter `--no-skip` flag from CLI args to extract optional explicit work-dir.
+(def- first-workdir ((args (list str))) -> (? str)
+  (cond ((null args) nil) ((equal (car args) "--no-skip") (first-workdir (cdr args))) (t (car args))))
+
+;; Entry point: run inside an isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (comp (env-or "COMPILER" "./build/alien-compiler"))
+         (irv (env-or "IRV" "./build/alien-ir-verify"))
+         (strict (no-skip-strict-mode-p))
+         (parent (first-workdir (cdr (sys-argv)))))
+    (if (stringp parent)
+      (progn (sh/mkdir-p parent)
+        (sh/with-temp-dir-in parent "a64-p3-sched-abi-" (lambda ((wd str)) (run-suite alien comp irv wd strict))))
+      (sh/with-temp-dir "a64-p3-sched-abi-" (lambda ((wd str)) (run-suite alien comp irv wd strict))))))
