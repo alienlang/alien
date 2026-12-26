@@ -14,6 +14,8 @@
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_http :as http)
+(import acr_http_tls_buf :as tbuf)
+(import acr_actor_helpers :only (sleep-ms))
 (import acr_test_helpers :only (now-ms))
 (import acr_pure_helpers :only (repeat-to))
 
@@ -226,6 +228,115 @@
                 " ms in 2048-byte records (limit 2.5x + 250 ms)")
       (linear-ok p))))
 
+;; Drip 1-byte records slowly to verify tls-gather-delim enforces one overall deadline (not per-chunk reset).
+(def- slow-drip-server ((lfd i64) (cert str) (seed str) (n i64)) -> bool (!io !fs-ro !actors)
+  (let ((conn (tls/acr-tls-accept lfd cert seed 5000)))
+    (if (null conn) nil
+      (let ((c1 (write-drip conn n)))
+        (if (null c1) nil (tls/acr-tls-close c1))))))
+
+;; Write n single-byte records spaced by 80 ms each, stopping early if the peer closes.
+(def- write-drip ((c (? tls/TLSConnection)) (n i64)) -> (? tls/TLSConnection) (!io !actors)
+  (if (or (null c) (fx<= n 0)) c
+    (progn (sleep-ms 80) (write-drip (tls/acr-tls-write c "a") (fx- n 1)))))
+
+;; Accept one TLS client and send a single payload record, then close.
+(def- single-rec-server ((lfd i64) (cert str) (seed str) (wire str)) -> bool (!io !fs-ro)
+  (let ((conn (tls/acr-tls-accept lfd cert seed 5000)))
+    (if (null conn) nil
+      (let ((c1 (tls/acr-tls-write conn wire)))
+        (if (null c1) nil (tls/acr-tls-close c1))))))
+
+;; Accept one TLS client and send each string in parts as its own record, then close.
+(def- parts-rec-server ((lfd i64) (cert str) (seed str) (parts (list str))) -> bool (!io !fs-ro)
+  (let ((conn (tls/acr-tls-accept lfd cert seed 5000)))
+    (if (null conn) nil
+      (let ((c1 (write-each conn parts)))
+        (if (null c1) nil (tls/acr-tls-close c1))))))
+
+;; Verify tls-chunk-deadline and tls-deadline-from saturation, 0-poll, and -1 infinite wait boundaries.
+(def- test-deadline-boundaries () -> bool !io
+  (let ((max-fx 1152921504606846975))
+    (check "tls-chunk-deadline -1 returns -1 (infinite)" (fx= (tbuf/tls-chunk-deadline -1) -1))
+    (check "tls-chunk-deadline 0 returns non-negative poll deadline" (fx>= (tbuf/tls-chunk-deadline 0) 0))
+    (check "tls-chunk-deadline positive returns non-negative deadline" (fx>= (tbuf/tls-chunk-deadline 5000) 0))
+    (check "tls-chunk-deadline huge timeout clamps cleanly" (fx>= (tbuf/tls-chunk-deadline 999999999999) 0))
+    (check "tls-deadline-from saturates at fixnum max (never wraps negative)"
+      (fx= (tbuf/tls-deadline-from max-fx 1) max-fx))
+    (check "tls-deadline-from saturates near fixnum max with 1000ms"
+      (fx= (tbuf/tls-deadline-from (fx- max-fx 500000000) 1000) max-fx))
+    (check "tls-deadline-from 0ms returns now unchanged" (fx= (tbuf/tls-deadline-from 1000 0) 1000))
+    (check "tls-deadline-from -1ms returns -1" (fx= (tbuf/tls-deadline-from 1000 -1) -1))))
+
+;; Verify exact cap boundaries for split delimiters (cap vs cap+1), total==cap without delim, and entry total>=cap.
+(def- test-cap-exact-boundaries ((lfd i64) (port i64) (pin str) (cert str) (seed str)) -> bool (!io !fs-ro !actors)
+  (let* ((_s1 (spawn (lambda () (parts-rec-server lfd cert seed (list "abc\r" "\n\r\n"))) nil))
+         (c1 (tls/acr-tls-connect-pinned "127.0.0.1" port pin 5000))
+         (g-eq (if (null c1) nil (tbuf/tls-gather-delim c1 nil 0 "" "\r\n\r\n" 7 2000))))
+    (check "split delimiter ending at exact byte cap returns 'ok"
+      (and (not (null g-eq)) (eq (at g-eq 0) 'ok) (fx= (at g-eq 3) 3) (equal (at g-eq 2) "abc\r\n\r\n")))
+    (if (null g-eq) nil (tls/acr-tls-close (at g-eq 1))))
+  (let* ((_s2 (spawn (lambda () (parts-rec-server lfd cert seed (list "abc\r" "\n\r\n"))) nil))
+         (c2 (tls/acr-tls-connect-pinned "127.0.0.1" port pin 5000))
+         (g-over (if (null c2) nil (tbuf/tls-gather-delim c2 nil 0 "" "\r\n\r\n" 6 2000))))
+    (check "split delimiter ending at byte cap+1 returns 'cap"
+      (and (not (null g-over)) (eq (at g-over 0) 'cap)))
+    (if (null g-over) nil (tls/acr-tls-close (at g-over 1))))
+  (let* ((_s3 (spawn (lambda () (parts-rec-server lfd cert seed (list "abcd" "ef"))) nil))
+         (c3 (tls/acr-tls-connect-pinned "127.0.0.1" port pin 5000))
+         (g-ent-eq (if (null c3) nil (tbuf/tls-gather-delim c3 nil 6 "" "\r\n\r\n" 6 1000)))
+         (g-ent-gt (if (null c3) nil (tbuf/tls-gather-delim c3 nil 8 "" "\r\n\r\n" 6 1000)))
+         (g-tot-eq (if (null c3) nil (tbuf/tls-gather-delim c3 nil 0 "" "\r\n\r\n" 6 2000))))
+    (check "entry total == cap fails closed without reading" (and (not (null g-ent-eq)) (eq (at g-ent-eq 0) 'cap)))
+    (check "entry total > cap fails closed without reading" (and (not (null g-ent-gt)) (eq (at g-ent-gt 0) 'cap)))
+    (check "exact total == cap with no delimiter returns 'cap" (and (not (null g-tot-eq)) (eq (at g-tot-eq 0) 'cap)))
+    (if (null g-tot-eq) nil (tls/acr-tls-close (at g-tot-eq 1)))))
+
+;; Verify tls-tail negative bounds, tls-gather-delim cap enforcement, invalid args, and overall deadline.
+(def- test-tls-buf-hardening ((pin str) (cert str) (seed str)) -> bool (!io !fs-ro !actors)
+  (test-deadline-boundaries)
+  (check "tls-tail positive control" (equal (tbuf/tls-tail "abcdef" 3) "def"))
+  (check "tls-tail n > len returns full string" (equal (tbuf/tls-tail "ab" 5) "ab"))
+  (check "tls-tail n = 0 returns empty" (equal (tbuf/tls-tail "abcdef" 0) ""))
+  (check "tls-tail negative n returns empty without crash" (equal (tbuf/tls-tail "abcdef" -1) ""))
+  (check "tls-tail large negative n returns empty" (equal (tbuf/tls-tail "abcdef" -999) ""))
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (check "tls-buf listener" nil)
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             (_s1 (spawn (lambda () (single-rec-server lfd cert seed (cat (repeat-to "x" 280) "\r\n\r\n"))) nil))
+             (c1 (tls/acr-tls-connect-pinned "127.0.0.1" port pin 5000)))
+        (if (null c1) (progn (net/acr-tcp-close lfd) (check "tls-buf connect 1" nil))
+          (let* ((g-zero (tbuf/tls-gather-delim c1 nil 0 "" "\r\n\r\n" 0 1000))
+                 (g-neg (tbuf/tls-gather-delim c1 nil 0 "" "\r\n\r\n" -5 1000))
+                 (g-ntot (tbuf/tls-gather-delim c1 nil -1 "" "\r\n\r\n" 100 1000))
+                 (g-edlm (tbuf/tls-gather-delim c1 nil 0 "" "" 100 1000))
+                 (g-btl (tbuf/tls-gather-delim c1 nil 2 "abcd" "\r\n\r\n" 100 1000))
+                 (g-ovf (tbuf/tls-gather-delim c1 nil 0 "" "\r\n\r\n" 100 2000)))
+            (check "tls-gather-delim cap=0 fails closed without reading" (eq (at g-zero 0) 'cap))
+            (check "tls-gather-delim negative cap fails closed" (eq (at g-neg 0) 'cap))
+            (check "tls-gather-delim negative total fails closed" (eq (at g-ntot 0) 'cap))
+            (check "tls-gather-delim empty delim fails closed" (eq (at g-edlm 0) 'cap))
+            (check "tls-gather-delim tail > total fails closed" (eq (at g-btl 0) 'cap))
+            (check "tls-gather-delim rejects oversized match in single record" (eq (at g-ovf 0) 'cap))
+            (tls/acr-tls-close (at g-ovf 1))
+            (test-cap-exact-boundaries lfd port pin cert seed)
+            (let* ((_s2 (spawn (lambda () (single-rec-server lfd cert seed (cat "HEAD\r\n\r\n" (repeat-to "b" 300)))) nil))
+                   (c2 (tls/acr-tls-connect-pinned "127.0.0.1" port pin 5000))
+                   (g-ok (if (null c2) nil (tbuf/tls-gather-delim c2 nil 0 "" "\r\n\r\n" 16 2000))))
+              (check "tls-gather-delim accepts delimiter within cap even with trailing body > cap"
+                (and (not (null g-ok)) (eq (at g-ok 0) 'ok) (fx= (at g-ok 3) 4)))
+              (if (null g-ok) nil (tls/acr-tls-close (at g-ok 1))))
+            (let* ((_s3 (spawn (lambda () (slow-drip-server lfd cert seed 20)) nil))
+                   (c3 (tls/acr-tls-connect-pinned "127.0.0.1" port pin 5000))
+                   (t0 (now-ms))
+                   (g-to (if (null c3) nil (tbuf/tls-gather-delim c3 nil 0 "" "\r\n\r\n" 100 200)))
+                   (dt (fx- (now-ms) t0)))
+              (check (cat "tls-gather-delim enforces one overall deadline against slow drip (" (str dt) " ms)")
+                (and (not (null g-to)) (eq (at g-to 0) 'timeout) (fx< dt 1200)))
+              (if (null g-to) nil (tls/acr-tls-close (at g-to 1))))
+            (net/acr-tcp-close lfd)))))))
+
 ;; Run every probe against HTTPS servers with :max-header-bytes 256 KiB, 256 and 4 MiB.
 (def- run-probes ((pin str) (cert str) (seed str)) -> i64 (!io !fs-ro !actors !dyn)
   (let* ((opts (map ':accept-poll-ms 50 ':read-timeout-ms 30000 ':max-header-bytes 262144))
@@ -236,6 +347,7 @@
          (gs (http/acr-https-serve-opts 0 echo-handler cert seed huge))
          (hp (http/acr-http-port hs))
          (lp (http/acr-http-port ls)))
+    (test-tls-buf-hardening pin cert seed)
     (test-one-byte-records hp pin)
     (test-odd-records hp pin (list 2 3 5 7))
     (test-chunked-trailers hp pin)
