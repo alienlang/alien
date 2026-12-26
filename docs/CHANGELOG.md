@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Optimized AArch64 Darwin Mach-O code size (`-2.0%..-3.1%` `-Os`), trampolines, and register allocator compile speed: added same-atom `ADRP+ADD`/`ADRP+LDR` -> `ADR`/`LDR-lit` + `NOP` Mach-O folding guarded against referenced `pc+4` targets (symbols, relocations, PC-relative branches, `ADR`, and unrelocated `ADRP`) while preserving `__ALIEN,__leaf` twin qualification; compacted Darwin `_main` and lifecycle trampolines (`-72 B`); replaced sparse RCS liveness maps with dense `!i64-vec` bitsets and 29-entry interference tables; and removed the redundant post-MIR AIR call-use rescan in IPRA enrichment (`tests/multi_target/aarch64/a64_macho_short_tramp_test.aln`).
+
 - Scaled `lib/vision/` multi-core `pmap-vec` pipelines across T=1, T=4, T=8, and T=16 while preserving bit-exact
   parity across `-O1`, `-O2`, `GC64K`, and all worker counts: added balanced power-of-two `choose-par-strips` (8
   strips below 524,288 px, 16 strips at >= 524,288 px; >= 2,097,152 px for grayscale nearest resize, while keeping

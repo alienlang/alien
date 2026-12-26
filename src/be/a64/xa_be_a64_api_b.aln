@@ -6,6 +6,18 @@
 ;;; 8. Public Compilation API (continued): Switch Tails, Module Compilation
 ;;; ============================================================================
 
+;; Single tail-recursive dense backward RCS liveness solver over flat `sv` updating `!i64-vec` `lv` in place.
+(def xa-be-a64-rcs-live-dense ((pos i64) (lim i64) (sv i64-vec) (lv !i64-vec) (nb i64) (iters i64) chg)
+  (if (fx>= pos lim)
+    (cond ((not chg) lv) ((fx<= iters 1) nil) (t (xa-be-a64-rcs-live-dense 0 lim sv lv nb (fx- iters 1) nil)))
+    (let* ((bid (i64-vec-ref sv pos)) (fb (i64-vec-ref sv (fx+ pos 3))) (tb (i64-vec-ref sv (fx+ pos 4)))
+           (m0 (i64-vec-ref sv (fx+ pos 5)))
+           (m1 (if (and (fx>= fb 0) (fx< fb nb)) (fxor m0 (i64-vec-ref lv fb)) m0))
+           (lout (if (and (fx>= tb 0) (fx< tb nb)) (fxor m1 (i64-vec-ref lv tb)) m1))
+           (nlin (fxor (fxand lout (i64-vec-ref sv (fx+ pos 2))) (i64-vec-ref sv (fx+ pos 1)))))
+      (if (fx= (i64-vec-ref lv bid) nlin)
+        (xa-be-a64-rcs-live-dense (fx+ pos 6) lim sv lv nb iters chg)
+        (xa-be-a64-rcs-live-dense (fx+ pos 6) lim sv (i64-vec-set lv bid nlin) nb iters t)))))
 ;; Straight-line proof that caller-saved GPR `r` (`0..7`) is overwritten before read at the start of `xs` (never crosses branches/calls/labels).
 (def- xa-be-a64-sw-reg-dead-body-p (xs r fuel)
   (if (or (null xs) (fx<= fuel 0))
@@ -701,7 +713,7 @@
       (let ((lin-m (xa-be-a64-rcs-live-solve rev-blks lbl-m (map) cs-mask call-use-m 12)))
         (if (null lin-m)
           nil
-          (let ((e0 (get lin-m 0)))
+          (let ((e0 (if (mapp lin-m) (get lin-m 0) (i64-vec-ref lin-m 0))))
             (if (not (fx= (fxand (if (null e0) 0 e0) cs-mask) 0))
               nil
               (xa-be-a64-ccsw-extract-bl-lives rev-blks lbl-m lin-m cs-mask cold-lbl-m call-use-m (map)))))))))
@@ -1703,40 +1715,11 @@
           (put acc k (cons u (fxor (fxor (get ipra-lbl-m k) 1) 196608)))
           acc)))))
 
-;; Scan instructions `insts[j..n)` in one AIR block and enrich `acc` with IPRA `(arg-use . clobber-def)` for any
-;; `call.rt`/`call`/`call.u` callee recorded in `ipra-lbl-m` (`O(insts_in_blk)`).
-(def- xa-be-a64-ipra-patch-cuse-insts (insts j n ipra-lbl-m acc)
-  (if (fx>= j n)
-    acc
-    (let* ((ins (xa-air-v-inst-at insts j))
-           (op (str (xa-air-inst-op ins))))
-      (xa-be-a64-ipra-patch-cuse-insts insts (fx+ j 1) n ipra-lbl-m
-        (if (or (equal op "call.rt") (equal op "call") (equal op "call.u"))
-          (let* ((args (xa-air-inst-args ins))
-                 (callee (if (pairp args) (xa-air-v-callee-name args) nil)))
-            (if (and (stringp callee) (has ipra-lbl-m callee) (not (has acc callee)))
-              (let* ((nargs (xa-list-len (cdr args)))
-                     (u (if (fx< nargs 8) (fx- (fxshl 1 nargs) 1) 255)))
-                (put acc callee (cons u (fxor (fxor (get ipra-lbl-m callee) 1) 196608))))
-              acc))
-          acc)))))
-
-;; Scan all AIR blocks `blks[i..n)` of one function to enrich `acc` with IPRA callees (`O(insts_in_fn)`).
-(def- xa-be-a64-ipra-patch-cuse-blks (blks i n ipra-lbl-m acc)
-  (if (fx>= i n)
-    acc
-    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
-      (xa-be-a64-ipra-patch-cuse-blks blks (fx+ i 1) n ipra-lbl-m
-        (xa-be-a64-ipra-patch-cuse-insts insts 0 (xa-air-v-ninsts insts) ipra-lbl-m acc)))))
-
-;; Return `call-use-m` enriched with exact IPRA clobber masks for downstream peephole/liveness passes in `O(|cuse| + |fn|)`.
-(def- xa-be-a64-ipra-patch-cuse (cuse ipra-lbl-m air-fn)
-  (if (or (null ipra-lbl-m) (fx= (map-len ipra-lbl-m) 0))
+;; Return `call-use-m` enriched with exact IPRA clobber masks for downstream peephole/liveness passes in `O(|cuse|)`.
+(def- xa-be-a64-ipra-patch-cuse (cuse ipra-lbl-m)
+  (if (or (null cuse) (null ipra-lbl-m) (fx= (map-len ipra-lbl-m) 0))
     cuse
-    (let* ((c0 (if (mapp cuse) (xa-be-a64-ipra-patch-cuse-loop (map-keys cuse) cuse ipra-lbl-m cuse) (map)))
-           (blks (xa-air-fn-blocks air-fn))
-           (c1 (xa-be-a64-ipra-patch-cuse-blks blks 0 (xa-air-v-nblks blks) ipra-lbl-m c0)))
-      (if (and (null cuse) (fx= (map-len c1) 0)) nil c1))))
+    (xa-be-a64-ipra-patch-cuse-loop (map-keys cuse) cuse ipra-lbl-m cuse)))
 
 ;; True when GPR `r` is dead at label `lbl` using `lbl-m` and `lin-m` (dense `i64-vec` or map) from AArch64 liveness.
 (def xa-be-a64-pp-dead-at-lbl-p (r lbl lbl-m lin-m)
@@ -2362,7 +2345,7 @@
          (bmap (nth 3 mir-res))
          (clo-self-vids (nth 4 mir-res))
          (fscan (nth 5 mir-res))
-         (call-use-m (xa-be-a64-ipra-patch-cuse (nth 6 mir-res) ipra-lbl-m air-l-fn))
+         (call-use-m (xa-be-a64-ipra-patch-cuse (nth 6 mir-res) ipra-lbl-m))
          (ra-res (nth 2 rm))
          (ra-chk (if check-p (xa-air-ra-check-result mfn target ra-res) (list t nil))))
     (if (null (nth 0 ra-chk))
@@ -2468,10 +2451,11 @@
              (ccsw-fl-p (and (not (eq ir-ccsw ir-trim)) (not (xa-be-a64-ir-uses-neg-fp-slot-p ir-ccsw))))
              (ir-list0 (if (or isr-p leaf-cabi-p (xa-be-a64-fr-frameless-p fr)) ir-pp
                          (xa-be-a64-compact-raw-frame-fn ir-pp air-l-fn no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m)))
-             (ir-dts0 (if (or isr-p leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)) ir-list0 (xa-be-a64-dedup-trap-stubs ir-list0)))
+             (dt-uns (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)))
+             (ir-dts0 (if (or isr-p dt-uns) ir-list0 (xa-be-a64-dedup-trap-stubs ir-list0)))
              (ir-dts (if (or isr-p (not (xa-be-a64-post-diet-p cmod1 air-l-fn))) ir-dts0
                        (xa-be-a64-post-diet-ex ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
-                         (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
+                         dt-uns
                          leaf-cabi-p safe-slot-min call-use-m raw-mv-p (and (xa-be-a64-fr-counted-p fr) (not ccsw-fl-p)) gc-floor)))
              (ir-list (if isr-p ir-dts (xa-be-a64-peep-strip-ft-b ir-dts)))
              (chk (xa-be-a64-chk-post-ccsw ir-list fr ccsw-fl-p noguard-p check-p))

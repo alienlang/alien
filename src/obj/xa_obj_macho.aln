@@ -352,13 +352,14 @@
                         s
                         (bytes-concat (xa-macho-close-tblk (cons (sub s 0 next-end) tblk) tdone)))))
       (list text-str2 nt1 trel-str))
-    (let* ((dr (xa-macho-drain-trels-ge rem-tr pos nil n-trel rblk rnblk rdone))
-           (rem-tr1 (nth 0 dr))
-           (has-trel (nth 1 dr))
-           (nt1 (nth 2 dr))
-           (rblk1 (nth 3 dr))
-           (rnblk1 (nth 4 dr))
-           (rdone1 (nth 5 dr))
+    (let* ((has-ge (and (pairp rem-tr) (fx>= (car (car rem-tr)) pos)))
+           (dr (if has-ge (xa-macho-drain-trels-ge rem-tr pos nil n-trel rblk rnblk rdone) nil))
+           (rem-tr1 (if has-ge (nth 0 dr) rem-tr))
+           (has-trel (if has-ge (nth 1 dr) nil))
+           (nt1 (if has-ge (nth 2 dr) n-trel))
+           (rblk1 (if has-ge (nth 3 dr) rblk))
+           (rnblk1 (if has-ge (nth 4 dr) rnblk))
+           (rdone1 (if has-ge (nth 5 dr) rdone))
            (ridx1 (xa-macho-dec-root-idx roots-vec ridx pos)))
       (if has-trel
         (xa-macho-stream-b26-back s (fx- pos 4) end rem-tr1 roots-vec ridx1 cands-vec off-sym
@@ -734,65 +735,89 @@
              (cons (nth 0 linfo) (nth 2 linfo)))))))
     (t (error (cat "xa-obj-macho-emit: invalid relocation sym-kind: " (str skind))))))
 
-;; Encode all .text relocations into Mach-O relocation_info pairs, validating ranges and alignments.
-(def- xa-macho-encode-trelocs (trelocs text-sz has-ro loc-map ext-map acc)
+;; Try to fold adjacent same-atom `__TEXT,__text` `ADRP+ADD` / `ADRP+LDR` into 1-insn `ADR` / `LDR-lit` + `NOP`
+;; (only when `pc+4` is neither a symbol nor a branch/reloc target and `|delta| <= 1 MiB` in one atom); returns word or -1.
+(def- xa-macho-try-fold-short (off r1 sname addend base-off text-str text-sz roots-vec need-b26 ban-m) -> i64
+  (let ((k1 (xa-obj-tr-kind r1)))
+    (if (not (and (fx= (xa-obj-tr-off r1) (fx+ off 4)) (fx<= (fx+ off 8) text-sz)
+                  (or (null ban-m) (not (has ban-m (fx+ off 4))))
+                  (eq (xa-obj-tr-skind r1) 'text) (equal (xa-obj-tr-sname r1) sname)
+                  (= (xa-obj-tr-addend r1) addend) (>= addend -8388608) (<= addend 8388607)
+                  (or (eq k1 'a64-add-lo12) (eq k1 'a64-ldst64-lo12))))
+      -1
+      (let* ((tgt (+ base-off addend)) (delta (- tgt off)))
+        (if (not (and (>= tgt 0) (< tgt text-sz) (>= delta -1048576) (< delta 1048576)
+                      (or (not need-b26) (fx= (xa-macho-i64v-floor roots-vec off) (xa-macho-i64v-floor roots-vec tgt)))))
+          -1
+          (let* ((w0 (xa-macho-u32-at text-str off)) (w1 (xa-macho-u32-at text-str (fx+ off 4))) (rd (fxand w0 31)))
+            (cond
+              ((or (fx> rd 30) (not (fx= w0 (fxor 2415919104 rd)))) -1)
+              ((and (eq k1 'a64-add-lo12) (fx= w1 (fxor 2432696320 (fxor (fxshl rd 5) rd))))
+               (fxor 268435456 (fxor (fxshl (fxand delta 3) 29) (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) rd))))
+              ((and (eq k1 'a64-ldst64-lo12) (fx= (fxand tgt 7) 0) (fx= (fxand delta 3) 0)
+                    (fx= w1 (fxor 4181721088 (fxor (fxshl rd 5) rd))))
+               (fxor 1476395008 (fxor (fxshl (fxand (fxshr delta 2) 524287) 5) rd)))
+              (t -1))))))))
+
+;; Apply strictly ascending `(off . word)` short-PC-relative patches to `text-str`, replacing `[off, off+8)` with `(word, NOP)`.
+(def- xa-macho-patch-short-text ((s str) (pos i64) pats acc)
+  (if (null pats)
+    (if (null acc) s (bytes-concat (reverse (cons (sub s pos (len s)) acc))))
+    (let* ((p (car pats)) (off (car p)))
+      (xa-macho-patch-short-text s (fx+ off 8) (cdr pats)
+        (cons (bytes-u32 3573751839) (cons (bytes-u32 (cdr p)) (cons (sub s pos off) acc)))))))
+
+;; Encode all .text relocations into Mach-O relocation_info pairs (folding same-atom `__text` `ADRP+ADD`/`LDR` to `ADR`/`LDR-lit`),
+;; returning `(descending-relocs . ascending-short-patches)`.
+(def- xa-macho-encode-trelocs (trelocs text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m acc spats)
   (if (null trelocs)
-    (xa-macho-sort-relocs-desc (reverse acc))
-    (let* ((r (car trelocs))
-           (off (xa-obj-tr-off r))
-           (kind (xa-obj-tr-kind r))
-           (skind (xa-obj-tr-skind r))
-           (sname (xa-obj-tr-sname r))
-           (addend (xa-obj-tr-addend r)))
+    (cons (xa-macho-sort-relocs-desc acc) (reverse spats))
+    (let* ((r (car trelocs)) (off (xa-obj-tr-off r)) (kind (xa-obj-tr-kind r))
+           (skind (xa-obj-tr-skind r)) (sname (xa-obj-tr-sname r)) (addend (xa-obj-tr-addend r)))
       (if (or (< off 0) (> (+ off 4) text-sz) (not (fx= (fxand off 3) 0)))
         (error (cat "xa-obj-macho-emit: invalid .text reloc offset " (str off) " for " (str sname)))
         (let* ((tgt (xa-macho-resolve-target skind sname has-ro loc-map ext-map))
-               (sidx (car tgt))
-               (base-off (cdr tgt)))
+               (sidx (car tgt)) (base-off (cdr tgt)))
           (cond
             ((or (eq kind 'a64-call26) (eq kind 'a64-jump26))
              (if (not (fx= addend 0))
                (error (cat "xa-obj-macho-emit: non-zero addend on branch26 for " (str sname)))
-               (let ((w1 (xa-macho-reloc-word1 sidx 1 2 1 2)))
-                 (xa-macho-encode-trelocs (cdr trelocs) text-sz has-ro loc-map ext-map
-                   (cons (cons off w1) acc)))))
+               (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m
+                 (cons (cons off (xa-macho-reloc-word1 sidx 1 2 1 2)) acc) spats)))
             ((eq kind 'a64-adrp)
-             (let* ((w-pg (xa-macho-reloc-word1 sidx 1 2 1 3))
-                    (acc1 (if (fx= addend 0)
-                            acc
-                            (let ((a24 (xa-macho-chk-addend24 addend sname)))
-                              (cons (cons off (xa-macho-reloc-word1 a24 0 2 0 10)) acc)))))
-               (xa-macho-encode-trelocs (cdr trelocs) text-sz has-ro loc-map ext-map
-                 (cons (cons off w-pg) acc1))))
+             (let ((fw (if (and (not (eq ban-m 'no-fold)) (eq skind 'text) (pairp (cdr trelocs))
+                                (or (null spats) (fx>= off (fx+ (car (car spats)) 8))))
+                         (xa-macho-try-fold-short off (cadr trelocs) sname addend base-off text-str text-sz roots-vec need-b26 ban-m)
+                         -1)))
+               (if (fx>= fw 0)
+                 (xa-macho-encode-trelocs (cddr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m
+                   acc (cons (cons off fw) spats))
+                 (let* ((acc1 (cons (cons off (xa-macho-reloc-word1 sidx 1 2 1 3)) acc))
+                        (acc2 (if (fx= addend 0) acc1
+                                (cons (cons off (xa-macho-reloc-word1 (xa-macho-chk-addend24 addend sname) 0 2 0 10)) acc1))))
+                   (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m acc2 spats)))))
             ((or (eq kind 'a64-add-lo12) (eq kind 'a64-ldst64-lo12)
-                 (eq kind 'a64-ldst32-lo12) (eq kind 'a64-ldst16-lo12)
-                 (eq kind 'a64-ldst8-lo12))
+                 (eq kind 'a64-ldst32-lo12) (eq kind 'a64-ldst16-lo12) (eq kind 'a64-ldst8-lo12))
              (let* ((eff-off (+ base-off addend))
                     (_al (cond
-                           ((eq kind 'a64-ldst64-lo12)
-                            (if (fx= (fxand eff-off 7) 0) t
-                              (error (cat "xa-obj-macho-emit: unaligned ldst64-lo12 for " (str sname)))))
-                           ((eq kind 'a64-ldst32-lo12)
-                            (if (fx= (fxand eff-off 3) 0) t
-                              (error (cat "xa-obj-macho-emit: unaligned ldst32-lo12 for " (str sname)))))
-                           ((eq kind 'a64-ldst16-lo12)
-                            (if (fx= (fxand eff-off 1) 0) t
-                              (error (cat "xa-obj-macho-emit: unaligned ldst16-lo12 for " (str sname)))))
+                           ((and (eq kind 'a64-ldst64-lo12) (not (fx= (fxand eff-off 7) 0)))
+                            (error (cat "xa-obj-macho-emit: unaligned ldst64-lo12 for " (str sname))))
+                           ((and (eq kind 'a64-ldst32-lo12) (not (fx= (fxand eff-off 3) 0)))
+                            (error (cat "xa-obj-macho-emit: unaligned ldst32-lo12 for " (str sname))))
+                           ((and (eq kind 'a64-ldst16-lo12) (not (fx= (fxand eff-off 1) 0)))
+                            (error (cat "xa-obj-macho-emit: unaligned ldst16-lo12 for " (str sname))))
                            (t t)))
-                    (w-lo (xa-macho-reloc-word1 sidx 0 2 1 4))
-                    (acc1 (if (fx= addend 0)
-                            acc
-                            (let ((a24 (xa-macho-chk-addend24 addend sname)))
-                              (cons (cons off (xa-macho-reloc-word1 a24 0 2 0 10)) acc)))))
-               (xa-macho-encode-trelocs (cdr trelocs) text-sz has-ro loc-map ext-map
-                 (cons (cons off w-lo) acc1))))
+                    (acc1 (cons (cons off (xa-macho-reloc-word1 sidx 0 2 1 4)) acc))
+                    (acc2 (if (fx= addend 0) acc1
+                            (cons (cons off (xa-macho-reloc-word1 (xa-macho-chk-addend24 addend sname) 0 2 0 10)) acc1))))
+               (xa-macho-encode-trelocs (cdr trelocs) text-str text-sz has-ro loc-map ext-map roots-vec need-b26 ban-m acc2 spats)))
             (t (error (cat "xa-obj-macho-emit: unsupported AArch64 text reloc kind: " (str kind))))))))))
 
 ;; Encode all .data 64-bit pointer relocations into ARM64_RELOC_UNSIGNED pairs and collect (off . addend) patches;
 ;; returns (ascending-patches . descending-relocs).
 (def- xa-macho-encode-drelocs (drelocs data-sz has-ro loc-map ext-map pm acc)
   (if (null drelocs)
-    (cons (reverse (xa-macho-sort-relocs-desc (reverse pm))) (xa-macho-sort-relocs-desc (reverse acc)))
+    (cons (reverse (xa-macho-sort-relocs-desc pm)) (xa-macho-sort-relocs-desc acc))
     (let* ((r (car drelocs))
            (off (xa-obj-dr-off r))
            (skind (xa-obj-dr-skind r))
@@ -1033,12 +1058,15 @@
          (all-syms (nth 6 sym-res))
          (n-extdef (fx- after-glob n-loc))
          (n-undef (fx- nsyms after-glob))
-         ;; Encode & validate relocations; stream cross-atom BRANCH26 synthesis & text patching directly into flat strings
-         (trel-base (xa-macho-encode-trelocs trelocs-in text-sz has-ro loc-map ext-map nil))
+         ;; Encode & validate relocations (folding same-atom __text ADRP+ADD/LDR -> ADR/LDR-lit when unreferenced and no __ALIEN,__leaf twin manifest)
+         (fold-ban (if (null leaf-str) (xa-be-a64-macho-fold-ban text-str text-sz locals-in globals-in trelocs-in drelocs-in loc-map) 'no-fold))
+         (trel-pr (xa-macho-encode-trelocs trelocs-in text-str text-sz has-ro loc-map ext-map roots-vec need-b26 fold-ban nil nil))
+         (trel-base (car trel-pr))
+         (text-str1 (if (null (cdr trel-pr)) text-str (xa-macho-patch-short-text text-str 0 (cdr trel-pr) nil)))
          (trel-res (if need-b26
-                     (xa-macho-stream-b26-back text-str (fx- text-sz 4) text-sz trel-base roots-vec (fx- rlen 1)
+                     (xa-macho-stream-b26-back text-str1 (fx- text-sz 4) text-sz trel-base roots-vec (fx- rlen 1)
                        cands-vec off-sym text-sz nil 0 nil 0 nil 0 nil)
-                     (list text-str (xa-list-len trel-base) (xa-macho-relocs-str-loop trel-base nil 0 nil))))
+                     (list text-str1 (xa-list-len trel-base) (xa-macho-relocs-str-loop trel-base nil 0 nil))))
          (text-str2 (nth 0 trel-res))
          (n-trel (nth 1 trel-res))
          (trel-str (nth 2 trel-res))
