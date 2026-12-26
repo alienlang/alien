@@ -155,17 +155,13 @@
   ;; True when x is exactly zero (0 is always a canonical fixnum).
   (def- int-zero-p ((x int)) -> bool (and (fixnump x) (fx= x 0)))
   ;; True when exponent e is a fixnum safely within [-10^18, 10^18] so e +/- nd/prec cannot overflow fixnum.
-  (def- exp-fx-p ((e int)) -> bool
-    (and (fixnump e) (fx>= e -1000000000000000000) (fx<= e 1000000000000000000)))
+  (def- exp-fx-p ((e int)) -> bool (and (fixnump e) (fx>= e -1000000000000000000) (fx<= e 1000000000000000000)))
   ;; True when exponent e is within [-5*10^17, 5*10^17] so ea + eb and ea - eb stay within 61-bit fixnum range.
-  (def- exp-safe-p ((e int)) -> bool
-    (and (fixnump e) (fx>= e -500000000000000000) (fx<= e 500000000000000000)))
+  (def- exp-safe-p ((e int)) -> bool (and (fixnump e) (fx>= e -500000000000000000) (fx<= e 500000000000000000)))
   ;; True when the exponent of a context lies safely inside fixnum bounds.
   (def- ctx-fx-p ((c DecCtx)) -> bool
     (let ((emin (decctx-emin c)) (emax (decctx-emax c)))
-      (and (fx<= (decctx-prec c) 1073741824)
-           (fixnump emin) (fx>= emin -1000000000000000000)
-           (fixnump emax) (fx<= emax 1000000000000000000))))
+      (and (fx<= (decctx-prec c) 1073741824) (fixnump emin) (fx>= emin -1000000000000000000) (fixnump emax) (fx<= emax 1000000000000000000))))
   ;; Fixnum Etiny for a ctx-fx-p context (guaranteed in [-10^18 - 2^30, 1]).
   (def- etiny-fx ((c DecCtx)) -> i64 (fx+ (fx- (ix (decctx-emin c)) (decctx-prec c)) 1))
   ;; Fixnum Etop for a ctx-fx-p context (guaranteed in [-2^30, 10^18]).
@@ -184,7 +180,6 @@
                 (if (>= k 32) (bytes-concat (reverse acc))
                   (self self (if (pairp rem) (cdr rem) nil) (+ k 1) (cons (bytes-u64 (if (pairp rem) (car rem) 0)) acc))))))
       (go go xs 0 nil)))
-  ;; --- Powers of ten and digit counts ---
   ;; 10^0 .. 10^330 as one constant vector.
   (def- p10tab () -> (vec int) (p10-table 330))
   ;; 10^0 .. 10^18 as a 256-byte padded LE u64 .rodata string (1-cycle zero-BCE bytes-u64-at, zero rt_b_vec_ref!).
@@ -193,16 +188,11 @@
   ;; Zero-BCE inline load of 10^k (0 <= k <= 18) from 256-byte .rodata string (zero rt_b_vec_ref!).
   (defmacro p10-at (k) `(u64-fx60 (bytes-u64-at (p10fix-bytes) (fxshl (fxand ,k 31) 3))))
   ;; 10^k for 0 <= k <= 18 as a fixnum via direct unboxed .rodata load (zero rt_b_vec_ref).
-  (def- p10fix ((k i64)) -> i64
-    (if (and (fx>= k 0) (fx<= k 18)) (p10-at k) 1))
-  ;; 10^k for k >= 0 (a table entry up to 10^330, squaring above); callers bound k by limits, and a negative k
-  ;; (never passed) yields 1 rather than reading outside the table.
+  (def- p10fix ((k i64)) -> i64 (if (and (fx>= k 0) (fx<= k 18)) (p10-at k) 1))
+  ;; 10^k for k >= 0 (table up to 10^330, squaring above; negative k yields 1).
   (def pow10 ((k i64)) -> int
-    (cond ((fx< k 0) 1)
-          ((fx<= k 18) (p10fix k))
-          ((fx<= k 330) (vec-ref (p10tab) k))
-          (t (let* ((h (pow10 (fxshr k 1))) (sq (* h h)))
-               (if (fx= (fxand k 1) 1) (* sq 10) sq)))))
+    (cond ((fx< k 0) 1) ((fx<= k 18) (p10fix k)) ((fx<= k 330) (vec-ref (p10tab) k))
+          (t (let* ((h (pow10 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 10) sq)))))
   ;; Inline branchless O(1) decimal digit count of non-negative fixnum c (0..10^18-1, used in add-signed).
   (defmacro nd-fix-m (c)
     `(let* ((c# (fxor ,c 1)) (g# (fxshr (fx* (fx- 64 (i64-clz c#)) 1233) 12)))
@@ -687,8 +677,9 @@
        (let* ((w4 (bytes-u32-at s i)) (d4 (fx- w4 808464432)))
          (if (fx= (fxand (fxor w4 (fxor d4 (fx+ w4 1179010630))) 2155905152) 0)
            (let* ((m4 (fxand (fxshr (fx* d4 2561) 8) 16711935))
-                  (v4 (fx+ (fx* (fxand m4 255) 100) (fxshr m4 16))))
-             (scan-dig-1 s (fx+ i 4) lim (fx+ (fx* acc 10000) v4)))
+                  (v4 (fx+ (fx* (fxand m4 255) 100) (fxshr m4 16)))
+                  (i4 (fx+ i 4)) (acc4 (fx+ (fx* acc 10000) v4)))
+             (if (fx= i4 lim) (values i4 acc4) (scan-dig-swar s i4 lim acc4)))
            (scan-dig-1 s i lim acc))))
       ((fx<= (fx+ i 2) lim)
        (let* ((w2 (bytes-u16-at s i)) (d0 (fx- (fxand w2 255) 48)) (d1 (fx- (fxshr w2 8) 48)))
@@ -700,9 +691,12 @@
                (values i2 acc2)))
            (scan-dig-1 s i lim acc))))
       (t (scan-dig-1 s i lim acc))))
-  ;; Fast leading-zero skipper for "0.000...digits" literals in dec-parse.
+  ;; Fast 4B-SWAR leading-zero skipper for "0.000...digits" literals in dec-parse.
   (def- skip-ascii-zeros ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-ascii-zeros s (fx+ i 1) n) i))
+    (cond
+      ((and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 808464432)) (skip-ascii-zeros s (fx+ i 4) n))
+      ((and (fx< i n) (fx= (byte s i) 48)) (skip-ascii-zeros s (fx+ i 1) n))
+      (t i)))
 
   ;; Single-function 6-arg register-only 2-limb digit scanner with 4-digit SWAR (handles leading zeros, >18 int digits, exponents).
   ;; Packs state word st = (sig << 16) | ((frac + 1) << 1) | seen (frac = -1 before '.', >= 0 after '.').
@@ -850,7 +844,14 @@
                               (bind ((hi i64) (lo i64)) (pack-2limb lo1 lo2 frac)
                                 (fix2-fast-fx ctx sgn hi lo (fx- 0 frac) tot)))
                              ((fx= (fxor (byte s j2) 32) 101)
-                              (parse-2limb-exp ctx s sgn lo1 p1 j2 n n1))
+                              (let* ((f2 (fx- j2 p1)) (t2 (fx+ n1 f2)))
+                                (if (fx<= t2 18)
+                                  (parse-exp-fx ctx s sgn (fx+ (fx* lo1 (p10-at f2)) lo2) j2 n f2 t2)
+                                  (bind ((ok bool) (ex i64)) (scan-exp-at s j2 n)
+                                    (if (and ok (fx>= ex -500000000000000000) (fx<= ex 500000000000000000))
+                                      (bind ((hi i64) (lo i64)) (pack-2limb lo1 lo2 f2)
+                                        (fix2-fast-fx ctx sgn hi lo (fx- ex f2) t2))
+                                      (dec-parse-slow ctx s))))))
                              (t (parse-2limb-gen ctx s sgn i0 n 0 0 0)))))
                         (t (parse-2limb-gen ctx s sgn i0 n 0 0 0)))))
                    ((fx= (fxor (byte s j1) 32) 101) (parse-exp-fx ctx s sgn lo1 j1 n 0 n1))
@@ -979,12 +980,11 @@
          ((fx= w# 4) (strbuf-push-u32! ,sb (pack-d4 lut# v#)))
          (t (let* ((a# (fxshr (fx* v# 10486) 20)) (b# (fx- v# (fx* a# 100))))
               (strbuf-push-u16! (strbuf-push-byte! ,sb (fx+ a# 48)) (bytes-u16-at lut# (fxshl (fxand b# 127) 1))))))))
-  ;; Macro: appends exact 8 zero-padded digits of v (0 <= v < 10^8) via straight-line u32+u32 pair (zero u64 box!).
+  ;; Macro: appends exact 8 zero-padded digits of v (0 <= v < 10^8) via single inline 64-bit store (halves cap checks!).
   (defmacro push-d8-m (sb lut v)
     `(let* ((v# ,v) (lut# ,lut)
-            (hi4# (fxshr (fx* v# 109951163) 40)) (lo4# (fx- v# (fx* hi4# 10000)))
-            (u0# (pack-d4 lut# hi4#)) (u1# (pack-d4 lut# lo4#)))
-       (strbuf-push-u32! (strbuf-push-u32! ,sb u0#) u1#)))
+            (hi4# (fxshr (fx* v# 109951163) 40)) (lo4# (fx- v# (fx* hi4# 10000))))
+       (strbuf-push-u64! ,sb (u64-or (pack-d4 lut# hi4#) (u64-shl (pack-d4 lut# lo4#) 32)))))
   ;; Macro: appends exact w (1..18) zero-padded digits of v via LUT (preserves local FBIP strbuf-to-str, zero push-i64!).
   (defmacro push-zp-m (sb lut v w)
     `(let ((v# ,v) (w# ,w) (lut# ,lut))
@@ -996,19 +996,14 @@
                    (let* ((q2# (div-1e8 nh#)) (m8# (fx- nh# (fx* q2# 100000000)))
                           ((s1# !strbuf) (push-d4-m ,sb lut# q2# (fx- wh# 8))))
                      (push-d8-m s1# lut# m8#))
-                   (bind ((t4# i64) (wt4# i64) (lo4# i64))
-                     (if (fx<= wh# 4) (values nh# wh# -1)
-                       (let ((hi4# (fxshr (fx* nh# 109951163) 40))) (values hi4# (fx- wh# 4) (fx- nh# (fx* hi4# 10000)))))
-                     (let (((s1# !strbuf) (push-d4-m ,sb lut# t4# wt4#)))
-                       (if (fx>= lo4# 0) (strbuf-push-u32! s1# (pack-d4 lut# lo4#)) s1#))))))
+                   (if (fx<= wh# 4) (push-d4-m ,sb lut# nh# wh#)
+                     (let* ((hi4# (fxshr (fx* nh# 109951163) 40)) (lo4# (fx- nh# (fx* hi4# 10000))))
+                       (strbuf-push-u32! (push-d4-m ,sb lut# hi4# (fx- wh# 4)) (pack-d4 lut# lo4#)))))))
            (if (fx>= l8# 0) (push-d8-m s2# lut# l8#) s2#)))))
-  ;; Zero-copy FBIP + zero-idiv LUT formatter for <=36-digit Dec with fixnum exponent (zero rt_b_vec_ref, zero u64 box!).
+  ;; Zero-copy FBIP + zero-idiv LUT formatter for <=36-digit Dec with fixnum exponent (8-digit u64 pushes!).
   (def- to-sci-2limb ((s i64) (hi i64) (lo i64) (e i64) (nd i64)) -> str
-    (let* ((left (fx+ e nd))
-           (plain (and (fx<= e 0) (fx> left -6)))
-           (dp (if plain left 1))
-           (nh (fx- nd 18))
-           (lut (dec-d2-lut))
+    (let* ((left (fx+ e nd)) (plain (and (fx<= e 0) (fx> left -6))) (dp (if plain left 1))
+           (nh (fx- nd 18)) (lut (dec-d2-lut))
            ((sb0 !strbuf) (strbuf-new (if plain (fx+ nd 9) (fx+ nd 24))))
            ((sb1 !strbuf) (if (fx= s 1) (strbuf-push-byte! sb0 45) sb0)))
       (bind ((p1 i64) (w1 i64) (has-dot bool) (p2 i64) (w2 i64) (hi-pre i64) (lo18 bool) (zpre i64))
@@ -1032,20 +1027,15 @@
                   (let (((s0 !strbuf) (strbuf-push-u16! sb1 11824)))
                     (if (fx> zpre 0) (strbuf-push-slice! s0 "000000000" 0 zpre) s0))
                   sb1))
-               ((sa2 !strbuf) (if (fx>= hi-pre 0) (strbuf-push-i64! sa hi-pre) sa))
+               ((sa2 !strbuf) (if (fx>= hi-pre 0) (push-zp-m sa lut hi-pre nh) sa))
                ((sb !strbuf) (push-zp-m sa2 lut p1 w1))
                ((sc !strbuf) (if has-dot (strbuf-push-byte! sb 46) sb))
                ((sd !strbuf) (if (fx> w2 0) (push-zp-m sc lut p2 w2) sc))
                ((se !strbuf)
                 (if lo18
                   (let* ((h10 (div-1e8 lo)) (l8 (fx- lo (fx* h10 100000000)))
-                         (d2 (div-1e8 h10)) (m8 (fx- h10 (fx* d2 100000000)))
-                         (mh4 (fxshr (fx* m8 109951163) 40)) (ml4 (fx- m8 (fx* mh4 10000)))
-                         (lh4 (fxshr (fx* l8 109951163) 40)) (ll4 (fx- l8 (fx* lh4 10000)))
-                         (w0 (bytes-u16-at lut (fxshl (fxand d2 127) 1)))
-                         (u1 (pack-d4 lut mh4)) (u2 (pack-d4 lut ml4))
-                         (u3 (pack-d4 lut lh4)) (u4 (pack-d4 lut ll4)))
-                    (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! sd w0) u1) u2) u3) u4))
+                         (d2 (div-1e8 h10)) (m8 (fx- h10 (fx* d2 100000000))))
+                    (push-d8-m (push-d8-m (strbuf-push-u16! sd (bytes-u16-at lut (fxshl (fxand d2 127) 1))) lut m8) lut l8))
                   sd))
                ((sf !strbuf)
                 (if plain se
@@ -1211,6 +1201,17 @@
         (t (add-2limb-big-fb ctx top ts oth os nz)))))
   ;; True when rnd is one of the 3 nearest-rounding modes (RHalfEven / RHalfUp / RHalfDown) for far-summand short-circuit.
   (defmacro rnd-nearest-p (rnd) `(match ,rnd ((RHalfEven) t) ((RHalfUp) t) ((RHalfDown) t) (_ nil)))
+  ;; Cold carry-out rounder for add-2limb-gt when shh >= plim (keeps hot add-2limb-gt frame compact).
+  (def- add-2limb-gt-carry ((ctx DecCtx) (ts i64) (shh i64) (sl i64) (te i64) (nz bool)) -> (r/Result Dec str)
+    (let* ((prec (decctx-prec ctx)) (qh2 (div-10 shh)) (rh2 (fx- shh (fx* qh2 10)))
+           (ql2a (div-10 sl)) (d0 (fx- sl (fx* ql2a 10)))
+           (ql2 (fx+ (fx* rh2 100000000000000000) ql2a))
+           (cmp2 (cond ((fx< d0 5) -1) ((fx> d0 5) 1) ((not nz) 0) (t 1))))
+      (if (and (or (not (fx= d0 0)) nz) (bump-2-fast (decctx-rnd ctx) ts ql2 cmp2))
+        (let ((ql3 (fx+ ql2 1)))
+          (if (fx= ql3 1000000000000000000) (r/Ok (mk-dec-2 ts (fx+ qh2 1) 0 (fx+ te 1) prec))
+            (r/Ok (mk-dec-2 ts qh2 ql3 (fx+ te 1) prec))))
+        (r/Ok (mk-dec-2 ts qh2 ql2 (fx+ te 1) prec)))))
   ;; Zero-swap base-10^18 add/sub for two nonzero <=35-digit Dec with (dec-ex top) > (dec-ex oth); handles ALL sh in 1..35 directly!
   (def- add-2limb-gt ((ctx DecCtx) (top Dec) (oth Dec) (flags i64)) -> (r/Result Dec str)
     (let* ((ts (fxand flags 1)) (os (fxand (fxshr flags 1) 1))
@@ -1256,14 +1257,7 @@
                      (let* ((sl1 (fx+ sl 1)) (cy2 (fx= sl1 1000000000000000000)) (sh1 (if cy2 (fx+ shh 1) shh)) (sl2 (if cy2 0 sl1)))
                        (if (fx= sh1 plim) (r/Ok (mk-dec-2 ts (div-10 sh1) 0 (fx+ te 1) prec)) (r/Ok (mk-dec-2 ts sh1 sl2 te prec))))
                      (r/Ok (mk-dec-2 ts shh sl te prec)))
-                   (let* ((qh2 (div-10 shh)) (rh2 (fx- shh (fx* qh2 10))) (ql2a (div-10 sl)) (d0 (fx- sl (fx* ql2a 10)))
-                          (ql2 (fx+ (fx* rh2 100000000000000000) ql2a))
-                          (cmp2 (cond ((fx< d0 5) -1) ((fx> d0 5) 1) ((not nz) 0) (t 1))))
-                     (if (and (or (not (fx= d0 0)) nz) (bump-2-fast (decctx-rnd ctx) ts ql2 cmp2))
-                       (let ((ql3 (fx+ ql2 1)))
-                         (if (fx= ql3 1000000000000000000) (r/Ok (mk-dec-2 ts (fx+ qh2 1) 0 (fx+ te 1) prec))
-                           (r/Ok (mk-dec-2 ts qh2 ql3 (fx+ te 1) prec))))
-                       (r/Ok (mk-dec-2 ts qh2 ql2 (fx+ te 1) prec))))))
+                   (add-2limb-gt-carry ctx ts shh sl te nz)))
                (let* ((rb (if nz 1 0)) (l0 (fx- (fx- tl ql) rb)) (bw (if (fx< l0 0) 1 0))
                       (dl (if (fx= bw 1) (fx+ l0 1000000000000000000) l0))
                       (dh (fx- (fx- th qh) bw)) (pmin (p10-at (fx- prec 19))))
@@ -1320,9 +1314,9 @@
                      ((fx= ts os)
                       (let ((d (fx+ (fx- t0 1000000000000000000) ol)))
                         (if (fx>= d 0) (values ts 1 d 19)
-                          (let ((s (fx+ d 1000000000000000000))) (values ts 0 s (nd-fix s))))))
-                     ((fx> t0 ol) (let ((d (fx- t0 ol))) (values ts 0 d (nd-fix d))))
-                     (t (let ((d (fx- ol t0))) (values os 0 d (nd-fix d)))))
+                          (let ((s (fx+ d 1000000000000000000))) (values ts 0 s (nd-fix-m s))))))
+                     ((fx> t0 ol) (let ((d (fx- t0 ol))) (values ts 0 d (nd-fix-m d))))
+                     (t (let ((d (fx- ol t0))) (values os 0 d (nd-fix-m d)))))
                    (fix2-fast-fx ctx rs rh rl oe rnd)))))
             ((fx= eaf ebf) (add-2limb-eq ctx a sa b sb eaf))
             (t
@@ -1371,6 +1365,11 @@
         ((and (fx= ha 0) (fx= hb 0) (fx<= (fx+ (d-nd a) (d-nd b)) 18))
          (let ((p (fx* (d-lo-fx a) (d-lo-fx b)))) (mk-dec-fx s p e (nd-fix p))))
         (t (let ((p (* (dec-coef a) (dec-coef b)))) (mk-dec-int s p e (nd-hint p (fx- (fx+ (d-nd a) (d-nd b)) 1))))))))
+  ;; Cold BigInt fallback for round-3limb-fast (keeps BigInt rt_mul2/rt_add2 off the hot stack frame).
+  (def- round-3limb-slow ((ctx DecCtx) (s i64) (p2 i64) (p1 i64) (p0 i64) (stk i64) (e i64) (nd i64)) -> (r/Result Dec str)
+    (let* ((p0s (if (and (fx= stk 1) (fx= (fx* (div-10 p0) 10) p0)) (fx+ p0 1) p0))
+           (big (+ (* (+ (* p2 1000000000000000000) p1) 1000000000000000000) p0s)))
+      (dec-fix-slow ctx s big e nd)))
   ;; 6-GP-arg single-pass rounder for 3-limb base-10^18 product (p2 > 0, p1, p0) + sticky bit stk (se = (e << 1) | s).
   (def- round-3limb-fast ((ctx DecCtx) (se i64) (p2 i64) (p1 i64) (p0 i64) (stk i64)) -> (r/Result Dec str)
     (let* ((s (fxand se 1)) (e (fxshr se 1)) (prec (decctx-prec ctx))
@@ -1405,9 +1404,7 @@
                 (r/Ok (mk-dec-2 s (div-10 h1) 0 (fx+ eo 1) prec))
                 (r/Ok (mk-dec-2 s h1 l2 eo prec))))
             (r/Ok (mk-dec-2 s qh ql eo prec))))
-        (let* ((p0s (if (and (fx= stk 1) (fx= (fx* (div-10 p0) 10) p0)) (fx+ p0 1) p0))
-               (big (+ (* (+ (* p2 1000000000000000000) p1) 1000000000000000000) p0s)))
-          (dec-fix-slow ctx s big e nd)))))
+        (round-3limb-slow ctx s p2 p1 p0 stk e nd))))
   ;; 6-GP-arg native u64-mulhi 2x2 base-10^18 multiply (only 1/2/4 hardware 128-bit muls instead of 16 base-10^9 muls!).
   (def- mul-2limb ((ctx DecCtx) (se i64) (ha i64) (la i64) (hb i64) (lb i64)) -> (r/Result Dec str)
     (let ((s (fxand se 1)) (e (fxshr se 1)))
@@ -1846,13 +1843,27 @@
             ((fx> (fx- (fx+ defx nd) efx) prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
             ((fx= defx efx) (r/Ok d))
             ((fx< defx efx)
-             (bind ((qh i64) (ql i64))
-               (if (fx< (fx+ nd defx) efx) (values 0 (if (bump-2-fast rnd s 0 -1) 1 0))
-                 (round-2limb rnd s hi dlo (fx- efx defx)))
-               (let* ((nq (if (fx= qh 0) (nd-fix ql) (fx+ 18 (nd-fix qh)))) (qadj (fx+ efx (fx- nq 1))))
-                 (cond ((fx> qadj emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
-                       ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
-                       (t (r/Ok (mk-dec-2 s qh ql efx nq)))))))
+             (let* ((drop (fx- efx defx)) (k0 (fx- nd drop)))
+               (if (and (fx= hi 0) (fx> k0 0))
+                 (let* ((p (p10-at drop)) (q (div-p10-17 dlo drop)) (rl (fx- dlo (fx* q p)))
+                        (q1 (if (fx= rl 0) q
+                              (let* ((h (fxshr p 1)) (cmp (cond ((fx< rl h) -1) ((fx= rl h) 0) (t 1))))
+                                (if (bump-2-fast rnd s q cmp) (fx+ q 1) q))))
+                        (nq (if (fx= q1 (p10-at k0)) (fx+ k0 1) k0)) (qadj (fx+ efx (fx- nq 1))))
+                   (cond ((fx> qadj emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+                         ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+                         (t (r/Ok (mk-dec-fx s q1 efx nq)))))
+                 (bind ((qh i64) (ql i64))
+                   (if (fx< k0 0) (values 0 (if (bump-2-fast rnd s 0 -1) 1 0))
+                     (round-2limb rnd s hi dlo drop))
+                   (let* ((nq (cond ((fx<= k0 0) 1)
+                                    ((fx< k0 18) (if (fx= ql (p10-at k0)) (fx+ k0 1) k0))
+                                    ((fx= k0 18) (if (fx> qh 0) 19 18))
+                                    (t (if (fx= qh (p10-at (fx- k0 18))) (fx+ k0 1) k0))))
+                          (qadj (fx+ efx (fx- nq 1))))
+                     (cond ((fx> qadj emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+                           ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+                           (t (r/Ok (mk-dec-2 s qh ql efx nq)))))))))
             (t
              (let ((sh (fx- defx efx)))
                (cond
@@ -1882,17 +1893,11 @@
     (quantize-to ctx d (dec-ex q) (decctx-rnd ctx)))
 
   ;; d at exponent e with an explicit rounding mode.
-  (def dec-quantize-exp ((ctx DecCtx) (d Dec) (e int) (rnd Rounding)) -> (r/Result Dec str)
-    (quantize-to ctx d e rnd))
-
+  (def dec-quantize-exp ((ctx DecCtx) (d Dec) (e int) (rnd Rounding)) -> (r/Result Dec str) (quantize-to ctx d e rnd))
   ;; d rounded to places digits after the point (exponent -places) with ctx's rounding.
-  (def dec-round-places ((ctx DecCtx) (d Dec) (places int)) -> (r/Result Dec str)
-    (quantize-to ctx d (- 0 places) (decctx-rnd ctx)))
-
+  (def dec-round-places ((ctx DecCtx) (d Dec) (places int)) -> (r/Result Dec str) (quantize-to ctx d (- 0 places) (decctx-rnd ctx)))
   ;; Python's to_integral_value: rounds to exponent 0 when the exponent is negative (no context limits).
-  (def dec-to-integral ((d Dec) (rnd Rounding)) -> Dec
-    (if (>= (dec-ex d) 0) d (rescale d 0 rnd)))
-
+  (def dec-to-integral ((d Dec) (rnd Rounding)) -> Dec (if (>= (dec-ex d) 0) d (rescale d 0 rnd)))
   ;; The exact integer value of d rounded with rnd; Err when it would exceed the digit limit.
   (def dec-to-int ((lim DecLimits) (d Dec) (rnd Rounding)) -> (r/Result int str)
     (cond
@@ -1923,12 +1928,8 @@
                    (if (fx= done 0) (r/Ok f) (r/Ok (mk-dec-2 (d-sgn f) qh2 ql2 (fx+ fe done) (fx- (d-nd f) done)))))))
               (t (dec-normalize-slow ctx f)))))
         (dec-normalize-slow ctx d))))
-
   ;; True when both values have the same exponent.
   (def dec-same-quantum ((a Dec) (b Dec)) -> bool (= (dec-ex a) (dec-ex b)))
-
-  ;; --- IEEE-754 conversion ---
-
   ;; The exact decimal value of a finite f64 (Python's Decimal(float)); Err for infinities and NaN.
   (def dec-from-f64 ((x f64)) -> (r/Result Dec str)
     (if (not (f64= (f64- x x) 0.0)) (r/Err "decimal: Special: Infinity and NaN are not representable")
@@ -1943,21 +1944,14 @@
             (r/Ok (if (fx>= e 0) (dec-make sgn (* m (pow2 e)) 0) (dec-make sgn (* m (pow5 (fx- 0 e))) e))))))))
   ;; 2^k by squaring (single shift for fixnum range k <= 59).
   (def- pow2 ((k i64)) -> int
-    (if (fx<= k 59) (fxshl 1 k)
-      (let* ((h (pow2 (fxshr k 1))) (sq (* h h)))
-        (if (fx= (fxand k 1) 1) (* sq 2) sq))))
+    (if (fx<= k 59) (fxshl 1 k) (let* ((h (pow2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
   ;; Fixnum 5^k for 0 <= k <= 25 via binary exponentiation (stops at k=1 to avoid squaring 5^16 > 2^60).
   (def- pow5-fix ((k i64) (base i64) (acc i64)) -> i64
-    (cond
-      ((fx<= k 0) acc)
-      ((fx= k 1) (fx* acc base))
-      (t (pow5-fix (fxshr k 1) (fx* base base) (if (fx= (fxand k 1) 1) (fx* acc base) acc)))))
+    (cond ((fx<= k 0) acc) ((fx= k 1) (fx* acc base))
+          (t (pow5-fix (fxshr k 1) (fx* base base) (if (fx= (fxand k 1) 1) (fx* acc base) acc)))))
   ;; 5^k by squaring (fixnum fast path for k <= 25).
   (def- pow5 ((k i64)) -> int
-    (if (fx<= k 25) (pow5-fix k 5 1)
-      (let* ((h (pow5 (fxshr k 1))) (sq (* h h)))
-        (if (fx= (fxand k 1) 1) (* sq 5) sq))))
-
+    (if (fx<= k 25) (pow5-fix k 5 1) (let* ((h (pow5 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 5) sq))))
   ;; The f64 nearest to d (correctly rounded through the decimal string; overflow gives an infinity).
   (def dec-to-f64 ((d Dec)) -> f64
     (cond

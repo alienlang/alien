@@ -203,6 +203,15 @@
                      ((__u1 !u8-vec) (u8-vec-set-u32 ,uv (fxand __p 511) (bswap32-fx __w32))))
                 (u8-vec-set __u1 (fxand __p0 511) (fxor 128 __hl)))
               (u8-huff-raw-fb! ,uv __p0 __s __n)))))))
+  ;; Inline zero-BCE 1-byte tail finish for u8-huff-val-fast! / u8-huff-name-fast! (skips wasted tail iteration).
+  (defmacro u8-huff-last1! (uv ppi s acc nb u0)
+    `(let* ((__bl0 (fxshr ,u0 8)) (__a1 (fxor (fxshl ,acc __bl0) (fxand ,u0 255))) (__nb1 (fx+ ,nb __bl0))
+            (__p0 (fxand (fxshr ,ppi 16) 511)) (__p (fxand ,ppi 511)))
+       (if (fx>= __nb1 32)
+         (let* ((__sh (fx- __nb1 32))
+                ((__u1 !u8-vec) (u8-vec-set-u32 ,uv __p (bswap32-fx (fxshr __a1 __sh)))))
+           (u8-huff-finish-in! __u1 __p0 (fx+ __p 4) ,s __a1 __sh))
+         (u8-huff-finish-in! ,uv __p0 __p ,s __a1 __nb1))))
   ;; Cold 1-byte checked Huffman encoder into 516B !u8-vec for >8-bit codes; rejects CTL/DEL (uv[p0]=255) and stays self-tail-recursive.
   (def- u8-huff-val-slow! ((uv !u8-vec) (ppi i64) (s str) (acc i64) (nb i64)) -> !u8-vec
     (let ((p (fxand ppi 65535)) (p0 (fxand (fxshr ppi 16) 65535)) (i (fxshr ppi 32)) (n (len s)))
@@ -277,12 +286,7 @@
           ((fx< i n)
            (let ((u0 (bytes-u16-at enc (fxshl (byte s i) 1))))
              (if (fx= (fxand u0 32768) 0)
-               (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
-                 (if (fx>= nb1 32)
-                   (let* ((sh (fx- nb1 32))
-                          ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 511) (bswap32-fx (fxshr a1 sh)))))
-                     (u8-huff-val-fast! u1 (fx+ ppi 4294967300) s a1 sh))
-                   (u8-huff-val-fast! uv (fx+ ppi 4294967296) s a1 nb1)))
+               (u8-huff-last1! uv ppi s acc nb u0)
                (u8-huff-val-slow! uv ppi s acc nb))))
           (t (u8-huff-finish-in! uv (fxand (fxshr ppi 16) 511) (fxand ppi 511) s acc nb))))))
   ;; Closed-world 5-arg zero-BCE pure-fx lowercase-tchar validate + 4B Huffman encode into 516B !u8-vec with single finish.
@@ -335,12 +339,7 @@
           ((fx< i n)
            (let ((u0 (bytes-u16-at enc (fxshl (byte s i) 1))))
              (if (fx= (fxand u0 32768) 0)
-               (let* ((bl0 (fxshr u0 8)) (a1 (fxor (fxshl acc bl0) (fxand u0 255))) (nb1 (fx+ nb bl0)))
-                 (if (fx>= nb1 32)
-                   (let* ((sh (fx- nb1 32))
-                          ((u1 !u8-vec) (u8-vec-set-u32 uv (fxand ppi 511) (bswap32-fx (fxshr a1 sh)))))
-                     (u8-huff-name-fast! u1 (fx+ ppi 4294967300) s a1 sh))
-                   (u8-huff-name-fast! uv (fx+ ppi 4294967296) s a1 nb1)))
+               (u8-huff-last1! uv ppi s acc nb u0)
                (u8-vec-set uv (fxand (fxshr ppi 16) 511) 255))))
           (t (u8-huff-finish-in! uv (fxand (fxshr ppi 16) 511) (fxand ppi 511) s acc nb))))))
   ;; Return packed 2-byte HPACK literal-without-indexing static-name prefix (u16 LE) via pure-fx u32 compares (preserves __pwf!).
@@ -841,17 +840,10 @@
                  (t (huff-dec-tail s pe buf nr sb)))))
             ((fx= pos end) (huff-eos-ret! sb buf nb (huff-dec-tail s pe buf nr sb)))
             (t (huff-dec-tail s pe buf nr sb)))))))
-  ;; Pre-load up to 7 bytes (56 bits, left-aligned) and dispatch straight into __pwf huff-dec-burst (reuses cleared sb).
-  (def- huff-decode-into! ((s str) (start i64) (end i64) (in-len i64) (bud i64) (sb !strbuf)) -> !strbuf
-    (let* ((mp (fx+ (fxshl in-len 1) 8))
-           (em (if (fx> bud mp) mp bud))
-           (rh (fxshl em 7))
-           (eh (fxshl end 28))
-           ((sb0 !strbuf) (strbuf-clear! sb)))
+  ;; Cold short-string (<7B) pre-loader into huff-dec-burst / huff-dec-tail (keeps hot >=7B inline macro tiny).
+  (def- huff-decode-short! ((s str) (start i64) (end i64) (in-len i64) (rh i64) (sb0 !strbuf)) -> !strbuf
+    (let ((eh (fxshl end 28)))
       (cond
-        ((fx>= in-len 7)
-         (let ((b56 (u64->i64 (u64-shr (u64-bswap (bytes-u56-at s start)) 8))))
-           (huff-dec-burst s (fxor (fx+ start 7) eh) (if (fixnump b56) b56 0) (fxor 56 rh) sb0)))
         ((fx= in-len 6)
          (huff-dec-burst s (fxor end eh)
                          (fxor (fxshl (bytes-u32be-at s start) 24) (fxshl (bytes-u16be-at s (fx+ start 4)) 8))
@@ -864,6 +856,15 @@
         ((fx= in-len 3)
          (huff-dec-burst s (fxor end eh) (fxshl (fxor (fxshl (bytes-u16be-at s start) 8) (byte s (fx+ start 2))) 32) (fxor 24 rh) sb0))
         (t (huff-dec-tail s (fxor start eh) 0 rh sb0)))))
+  ;; Inline >=7B fast-path pre-loader calling huff-dec-burst directly (eliminates 20 wrapper calls/request in fast-dec-loop!).
+  (defmacro huff-decode-into-m! (s start end in-len bud sb)
+    `(let* ((__s ,s) (__st ,start) (__en ,end) (__il ,in-len) (__bd ,bud)
+            (__mp (fx+ (fxshl __il 1) 8)) (__rh (fxshl (if (fx> __bd __mp) __mp __bd) 7))
+            ((__sb0 !strbuf) (strbuf-clear! ,sb)))
+       (if (fx>= __il 7)
+         (let ((__b56 (u64->i64 (u64-shr (u64-bswap (bytes-u56-at __s __st)) 8))))
+           (huff-dec-burst __s (fxor (fx+ __st 7) (fxshl __en 28)) (if (fixnump __b56) __b56 0) (fxor 56 __rh) __sb0))
+         (huff-decode-short! __s __st __en __il __rh __sb0))))
   ;; Closed-world RFC 7541 Huffman range decoder (clamps max-out to 2*in-len+8 so rem<<7 never wraps 61-bit fixnum).
   (def- huff-decode-range-inner ((s str) (start i64) (end i64) (max-out i64)) -> (? str)
     (cond
@@ -875,7 +876,7 @@
               (eff-max (if (fx> max-out max-poss) max-poss max-out))
               (est (fx+ (fx+ in-len (fxshr in-len 1)) 5))
               (cap (cond ((fx> est (fx+ eff-max 1)) (fx+ eff-max 1)) ((fx< est 16) 16) (t est)))
-              ((sb-out !strbuf) (huff-decode-into! s start end in-len eff-max (strbuf-new cap))))
+              ((sb-out !strbuf) (huff-decode-into-m! s start end in-len eff-max (strbuf-new cap))))
          (if (fx= (strbuf-len sb-out) 0) nil (strbuf-to-str sb-out))))))
 
   ;; Decode an RFC 7541 Huffman-encoded slice s[start..end) bounded by max-out bytes, returning nil on OOB or error.
@@ -904,7 +905,7 @@
       (2 "GET") (3 "POST") (4 "/") (5 "/index.html") (6 "http") (7 "https")
       (8 "200") (9 "204") (10 "206") (11 "304") (12 "400") (13 "404") (14 "500")
       (16 "gzip, deflate") (t "")))
-  ;; Closed-world static-only + literal-without-indexing HPACK block decoder reusing ONE !strbuf across all headers (O(1) stack, single copy).
+  ;; Closed-world static-only + literal-without-indexing HPACK block decoder reusing ONE !strbuf across all headers (self-tail-recursive -> full __pwf!).
   (def- fast-dec-loop ((block str) (pos i64) (n i64) (uc i64) (acc (list (pair str str))) (sb !strbuf)) -> (? (list (pair str str)))
     (if (fx>= pos n)
       (reverse acc)
@@ -934,7 +935,7 @@
                      (if (or (fx>= nl 127) (fx>= p3 n) (fx< nbud 0))
                        nil
                        (let* ((nh (not (fx= (fxand b1 128) 0)))
-                              ((sb1 !strbuf) (if (and nh (fx> nl 0)) (huff-decode-into! block p2 p3 nl nbud sb) sb))
+                              ((sb1 !strbuf) (if (and nh (fx> nl 0)) (huff-decode-into-m! block p2 p3 nl nbud sb) sb))
                               (nm (cond ((fx= nl 0) "") (nh (strbuf-to-str sb1)) (t (sub block p2 p3))))
                               (nlen (len nm)))
                          (if (or (fx> nlen nbud) (and nh (fx> nl 0) (fx= nlen 0)))
@@ -944,7 +945,7 @@
                              (if (or (fx>= v0 127) (fx> vp2 n) (fx< vbud 0))
                                nil
                                (let* ((vh (not (fx= (fxand bv 128) 0)))
-                                      ((sb2 !strbuf) (if (and vh (fx> v0 0)) (huff-decode-into! block vp1 vp2 v0 vbud sb1) sb1))
+                                      ((sb2 !strbuf) (if (and vh (fx> v0 0)) (huff-decode-into-m! block vp1 vp2 v0 vbud sb1) sb1))
                                       (vl (cond ((fx= v0 0) "") (vh (strbuf-to-str sb2)) (t (sub block vp1 vp2))))
                                       (vlen (len vl)))
                                  (if (or (fx> vlen vbud) (and vh (fx> v0 0) (fx= vlen 0)))
@@ -963,7 +964,7 @@
                      (if (or (fx>= v0 127) (fx> vp2 n) (fx< vbud 0))
                        nil
                        (let* ((vh (not (fx= (fxand bv 128) 0)))
-                              ((sb1 !strbuf) (if (and vh (fx> v0 0)) (huff-decode-into! block vp1 vp2 v0 vbud sb) sb))
+                              ((sb1 !strbuf) (if (and vh (fx> v0 0)) (huff-decode-into-m! block vp1 vp2 v0 vbud sb) sb))
                               (vl (cond ((fx= v0 0) "") (vh (strbuf-to-str sb1)) (t (sub block vp1 vp2))))
                               (vlen (len vl)))
                          (if (or (fx> vlen vbud) (and vh (fx> v0 0) (fx= vlen 0)))

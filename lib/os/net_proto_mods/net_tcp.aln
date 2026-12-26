@@ -265,59 +265,45 @@
                (a5 (if (fx<= (fx+ i4 2) end) (fx+ a4 (bytes-u16-at s i4)) a4))
                (i5 (if (fx<= (fx+ i4 2) end) (fx+ i4 2) i4)))
           (if (fx< i5 end) (fx+ a5 (byte s i5)) a5)))))
-  ;; Pure-i64 NOGC-leaf 128B (32x u32, 2-way 4-wide tree, zero u64/boxing/tag-check!) LE checksum loop.
+  ;; Pure-i64 NOGC-leaf zero-spill 64B (16x u32 sequential accum + hoisted end<=len) LE checksum loop (sum < 2^54 for <= 16 MiB).
   (def- csum-sum-le-u64-lp ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx<= (fx+ i 128) end)
-      (let ((a (fx+ (fx+ (csum-u32x4 s i) (csum-u32x4 s (fx+ i 16)))
-                    (fx+ (csum-u32x4 s (fx+ i 32)) (csum-u32x4 s (fx+ i 48)))))
-            (b (fx+ (fx+ (csum-u32x4 s (fx+ i 64)) (csum-u32x4 s (fx+ i 80)))
-                    (fx+ (csum-u32x4 s (fx+ i 96)) (csum-u32x4 s (fx+ i 112))))))
-        (csum-sum-le-u64-lp s (fx+ i 128) end (fx+ acc (fx+ a b))))
-      (csum-sum-le-tail s i end acc)))
-  ;; Accumulate little-endian 32-bit words over s[i..end) using pure-i64 128B strides (sum < 2^54 for <= 16 MiB).
-  (def- csum-sum-le-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (and (fx>= i 0) (fx<= end (len s)))
-      (csum-sum-le-u64-lp s i end acc)
-      acc))
+    (cond
+      ((or (fx< i 0) (fx> end (len s))) acc)
+      ((fx<= (fx+ i 64) end)
+       (let* ((a1 (fx+ acc (csum-u32x4 s i))) (a2 (fx+ a1 (csum-u32x4 s (fx+ i 16))))
+              (a3 (fx+ a2 (csum-u32x4 s (fx+ i 32)))))
+         (csum-sum-le-u64-lp s (fx+ i 64) end (fx+ a3 (csum-u32x4 s (fx+ i 48))))))
+      (t (csum-sum-le-tail s i end acc))))
   ;; Fold a < 2^58 little-endian one's-complement sum into a big-endian 16-bit sum (0..65535).
   (def- csum-le-to-be16 ((le i64)) -> i64
-    (let* ((s1 (fx+ (fxand le 4294967295) (fxshr le 32)))
-           (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
-           (s3 (fx+ (fxand s2 65535) (fxshr s2 16)))
-           (s4 (fx+ (fxand s3 65535) (fxshr s3 16))))
+    (let* ((s1 (fx+ (fxand le 4294967295) (fxshr le 32))) (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
+           (s3 (fx+ (fxand s2 65535) (fxshr s2 16))) (s4 (fx+ (fxand s3 65535) (fxshr s3 16))))
       (fxor (fxshl (fxand s4 255) 8) (fxshr s4 8))))
-  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) using 32B zero-bswap LE strides (chunked at 16 MiB).
+  ;; Accumulate big-endian 16-bit one's-complement sum over s[i..end) using 64B zero-bswap LE strides (chunked at 16 MiB).
   (def- csum-sum-range ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end)
-      acc
-      (let* ((rem (fx- end i))
-             (e1 (if (fx> rem 16777216) (fx+ i 16777216) end))
-             (be16 (csum-le-to-be16 (csum-sum-le-chunk s i e1 0))))
-        (csum-sum-range s e1 end (fx+ acc be16)))))
+    (if (fx>= i end) acc
+      (let* ((rem (fx- end i)) (e1 (if (fx> rem 16777216) (fx+ i 16777216) end)))
+        (csum-sum-range s e1 end (fx+ acc (csum-le-to-be16 (csum-sum-le-u64-lp s i e1 0)))))))
   ;; Fold one's-complement accumulator to 16-bit complement (exact for sums < 2^48, i.e., buffers up to ~8.5 GiB).
   (def- csum-fold16 ((acc i64)) -> i64
-    (let* ((s1 (fx+ (fxand acc 65535) (fxshr acc 16)))
-           (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
+    (let* ((s1 (fx+ (fxand acc 65535) (fxshr acc 16))) (s2 (fx+ (fxand s1 65535) (fxshr s1 16)))
            (s3 (fx+ (fxand s2 65535) (fxshr s2 16))))
       (fxand (fxxor s3 65535) 65535)))
   ;; Direct little-endian u32 sum of validated 4-byte IPv4 or 16-byte IPv6 src/dst addresses (zero range-loop overhead).
   (def- tcp-ip-le-sum ((family i64) (src-ip str) (dst-ip str)) -> i64
     (if (fx= family 4)
       (fx+ (bytes-u32-at src-ip 0) (bytes-u32-at dst-ip 0))
-      (fx+ (fx+ (fx+ (bytes-u32-at src-ip 12) (bytes-u32-at src-ip 8))
-                (fx+ (bytes-u32-at src-ip 4) (bytes-u32-at src-ip 0)))
-           (fx+ (fx+ (bytes-u32-at dst-ip 12) (bytes-u32-at dst-ip 8))
-                (fx+ (bytes-u32-at dst-ip 4) (bytes-u32-at dst-ip 0))))))
+      (fx+ (fx+ (fx+ (bytes-u32-at src-ip 12) (bytes-u32-at src-ip 8)) (fx+ (bytes-u32-at src-ip 4) (bytes-u32-at src-ip 0)))
+           (fx+ (fx+ (bytes-u32-at dst-ip 12) (bytes-u32-at dst-ip 8)) (fx+ (bytes-u32-at dst-ip 4) (bytes-u32-at dst-ip 0))))))
   ;; 6-GP-arg zero-TLS-spill IPv4/IPv6 pseudo-header + s[0..len) + extra BE16 sum in one LE chunk pass for len <= 16 MiB.
   (def- tcp-csum-fast ((family i64) (src-ip str) (dst-ip str) (tlen i64) (s str) (extra i64)) -> i64
-    (let ((slen (len s))
-          (ip-le (tcp-ip-le-sum family src-ip dst-ip))
+    (let ((slen (len s)) (ip-le (tcp-ip-le-sum family src-ip dst-ip))
           (pt (if (fx= family 4)
                 (fx+ (fx+ 6 (fxand tlen 65535)) extra)
                 (fx+ (fx+ 6 (fx+ (fxand (fxshr tlen 16) 65535) (fxand tlen 65535))) extra))))
       (csum-fold16
         (if (fx<= slen 16777216)
-          (fx+ pt (csum-le-to-be16 (csum-sum-le-chunk s 0 slen ip-le)))
+          (fx+ pt (csum-le-to-be16 (csum-sum-le-u64-lp s 0 slen ip-le)))
           (csum-sum-range s 0 slen (fx+ pt (csum-le-to-be16 ip-le)))))))
   ;; Compute TCP checksum over IPv4 pseudo-header + raw TCP segment bytes (zero copy, zero alloc; preserves 64 MiB cap).
   (def os-net-tcp-checksum-v4 ((src-ip str) (dst-ip str) (tcp-bytes str)) -> i64
@@ -334,23 +320,21 @@
         (tcp-csum-fast 6 src-ip dst-ip tlen tcp-bytes 0)
         (let ((pseudo (cat src-ip dst-ip (u32-be tlen) (b4 0 0 0 6) tcp-bytes)))
           (l2/l2l3-inet-checksum pseudo 0 (len pseudo))))))
-  ;; Parse TCP options (accepting only EOL=0, NOP=1, MSS kind=2 len=4; skipping others safely).
-  (def- parse-tcp-opts ((raw str) (pos i64) (end i64) (mss i64)) -> (res/Result i64 str)
+  ;; Zero-alloc TCP options parser (EOL=0, NOP=1, MSS kind=2 len=4): returns -1 (no MSS), 0..65535 (MSS), or -2 on ERR_NET_PROTO.
+  (def- parse-tcp-opts ((raw str) (pos i64) (end i64) (mss i64)) -> i64
     (if (fx>= pos end)
-      (res/Ok mss)
+      mss
       (let ((kind (byte raw pos)))
         (cond
-          ((fx= kind 0) (res/Ok mss))
+          ((fx= kind 0) mss)
           ((fx= kind 1) (parse-tcp-opts raw (fx+ pos 1) end mss))
-          ((fx>= (fx+ pos 1) end) (res/Err "ERR_NET_PROTO"))
+          ((fx>= (fx+ pos 1) end) -2)
           (t
            (let ((olen (byte raw (fx+ pos 1))))
              (cond
-               ((or (fx< olen 2) (fx> (fx+ pos olen) end)) (res/Err "ERR_NET_PROTO"))
+               ((or (fx< olen 2) (fx> (fx+ pos olen) end)) -2)
                ((fx= kind 2)
-                (if (not (fx= olen 4))
-                  (res/Err "ERR_NET_PROTO")
-                  (parse-tcp-opts raw (fx+ pos 4) end (rd-u16 raw (fx+ pos 2)))))
+                (if (not (fx= olen 4)) -2 (parse-tcp-opts raw (fx+ pos 4) end (rd-u16 raw (fx+ pos 2)))))
                (t (parse-tcp-opts raw (fx+ pos olen) end mss)))))))))
 
   ;; Parse and validate a raw TCP segment with IPv4 (family=4) or IPv6 (family=6) checksum.
@@ -375,19 +359,29 @@
              ((or (not (fx= (fxand flags (TCP-FLAG-URG)) 0)) (not (fx= urg 0))) (res/Err "ERR_NET_PROTO"))
              ((not (fx= (tcp-csum-fast family src-ip dst-ip rlen raw 0) 0)) (res/Err "ERR_NET_PROTO"))
              (t
-              (match (if (fx= hdr-len 20) (res/Ok -1) (parse-tcp-opts raw 20 hdr-len -1))
-                ((res/Err e) (res/Err e))
-                ((res/Ok mss-opt)
-                 (let ((w0 (rd-u32 raw 0)))
-                   (res/Ok (make-tcpsegment
-                             (fxshr w0 16) (fxand w0 65535) (rd-u32 raw 4) (rd-u32 raw 8)
-                             doff flags (fxand w3 65535) (fxshr w4 16) urg mss-opt
-                             (if (fx= hdr-len rlen) "" (sub raw hdr-len rlen))))))))))))))
+              (let ((mss-opt (if (fx= hdr-len 20) -1 (parse-tcp-opts raw 20 hdr-len -1))))
+                (if (fx= mss-opt -2)
+                  (res/Err "ERR_NET_PROTO")
+                  (let ((w0 (rd-u32 raw 0)))
+                    (res/Ok (make-tcpsegment
+                              (fxshr w0 16) (fxand w0 65535) (rd-u32 raw 4) (rd-u32 raw 8)
+                              doff flags (fxand w3 65535) (fxshr w4 16) urg mss-opt
+                              (if (fx= hdr-len rlen) "" (sub raw hdr-len rlen))))))))))))))
   ;; Inline pure-fixnum hardware bswap32 macro (zero call, zero redundant u64-or/u64-and).
   (defmacro bswap32-m (v)
     `(let ((bw# (u64->i64 (u64-shr (u64-bswap ,v) 32)))) (if (fixnump bw#) bw# 0)))
+  ;; Cold non-canonical-IP / >64MiB fallback for os-net-tcp-build-segment (keeps hot build frame tiny & spill-free!).
+  (def- build-segment-slow ((family i64) (src-ip str) (dst-ip str) (b0 i64) (b1 i64) (b2 i64)
+                            (b3 i64) (has-mss bool) (m16 i64) (payload str)) -> str
+    (let* (((hb0 !strbuf) (strbuf-new (if has-mss 24 20)))
+           ((hb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! hb0 (u64-or b0 (u64-shl b1 32))) (u64-or b2 (u64-shl b3 32))))
+           ((hb5 !strbuf) (strbuf-push-u32! hb2 0))
+           ((hb !strbuf) (if has-mss (strbuf-push-u32! hb5 (bswap32-m (fxor 33816576 m16))) hb5))
+           (raw0 (cat (strbuf-to-str hb) payload))
+           (csum (if (fx= family 4) (os-net-tcp-checksum-v4 src-ip dst-ip raw0) (os-net-tcp-checksum-v6 src-ip dst-ip raw0))))
+      (cat (sub raw0 0 16) (u16-be csum) (sub raw0 18 (len raw0)))))
 
-  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (coalesced 5-store u32 header + zero-copy freeze).
+  ;; Build a wire TCP segment with optional MSS option (when mss-opt > 0) and computed checksum (3-push u64+u64+u32 header + zero-copy freeze).
   (def os-net-tcp-build-segment ((family i64) (src-ip str) (dst-ip str)
                                  (src-port i64) (dst-port i64) (seq i64) (ack i64)
                                  (flags i64) (wnd i64) (mss-opt i64) (payload str)) -> str
@@ -410,15 +404,12 @@
         (let* ((csum (tcp-csum-fast family src-ip dst-ip tlen payload hsum))
                (b4 (fxor (fxand (fxshr csum 8) 255) (fxshl (fxand csum 255) 8)))
                ((sb0 !strbuf) (strbuf-new tlen))
-               ((sb5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb0 b0) b1) b2) b3) b4))
-               ((sb !strbuf) (if has-mss (strbuf-push-u32! sb5 (bswap32-m (fxor 33816576 m16))) sb5)))
-          (strbuf-to-str (if (fx> plen 0) (strbuf-push-str! sb payload) sb)))
-        (let* (((hb0 !strbuf) (strbuf-new hdr-len))
-               ((hb5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! hb0 b0) b1) b2) b3) 0))
-               ((hb !strbuf) (if has-mss (strbuf-push-u32! hb5 (bswap32-m (fxor 33816576 m16))) hb5))
-               (raw0 (cat (strbuf-to-str hb) payload))
-               (csum (if (fx= family 4) (os-net-tcp-checksum-v4 src-ip dst-ip raw0) (os-net-tcp-checksum-v6 src-ip dst-ip raw0))))
-          (cat (sub raw0 0 16) (u16-be csum) (sub raw0 18 (len raw0)))))))
+               ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb0 (u64-or b0 (u64-shl b1 32))) (u64-or b2 (u64-shl b3 32))))
+               ((sb5 !strbuf) (if has-mss
+                                (strbuf-push-u64! sb2 (u64-or b4 (u64-shl (bswap32-m (fxor 33816576 m16)) 32)))
+                                (strbuf-push-u32! sb2 b4))))
+          (strbuf-to-str (if (fx> plen 0) (strbuf-push-str! sb5 payload) sb5)))
+        (build-segment-slow family src-ip dst-ip b0 b1 b2 b3 has-mss m16 payload))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. TcpTwTable (Open-Reserved, Full 4-Tuple Keyed, Fence-Surviving)
@@ -1523,10 +1514,12 @@
          (maybe-challenge-ack c tbl now-ms ctrl-budget))
         (t
          ;; Post-close unread in-window DATA (including combined DATA+FIN) in FIN_WAIT_1/FIN_WAIT_2 -> RST+discard.
-         (let ((left-skip (if (ta/os-net-tcp-seq-lt (tcpsegment-seq seg) (tcpconn-rcv-nxt c))
-                            (ta/os-net-tcp-seq-diff (tcpsegment-seq seg) (tcpconn-rcv-nxt c))
-                            0)))
-         (if (and (fx< left-skip plen) (or (fx= st (ta/TCP-FIN-WAIT-1)) (fx= st (ta/TCP-FIN-WAIT-2))))
+         (if (and (or (fx= st (ta/TCP-FIN-WAIT-1)) (fx= st (ta/TCP-FIN-WAIT-2)))
+                  (fx> plen 0)
+                  (fx< (if (ta/os-net-tcp-seq-lt (tcpsegment-seq seg) (tcpconn-rcv-nxt c))
+                         (ta/os-net-tcp-seq-diff (tcpsegment-seq seg) (tcpconn-rcv-nxt c))
+                         0)
+                       plen))
            (post-close-rst-discard c tbl now-ms eff-lease-exp-ms ctrl-budget)
            (let ((rx-fast (and (fx> plen 0) (fx= st (ta/TCP-ESTABLISHED)) (not (tcpconn-peer-fin c))
                                (null (tcpconn-ooo-segs c))
@@ -1535,55 +1528,67 @@
                                (fx<= plen (fx- (tcpconn-rx-cap c) (tcpconn-rx-credit-used c))))))
              (bind ((c1 TcpConn) (fin-acked bool) (ack-cmds (list TcpOutCmd)) (rx-done bool))
                (process-sync-ack c seg now-ms rx-fast)
-               ;; Drop post-FIN data when peer-fin is already set (L2).
-               (let* ((can-rx (and (fx> plen 0) (fx= st (ta/TCP-ESTABLISHED)) (not (tcpconn-peer-fin c1))))
-                      (dr (if (and can-rx (not rx-done))
-                            (accept-rx-data c1 (tcpsegment-seq seg) (tcpsegment-payload seg))
-                            (cons c1 nil)))
-                      (c2 (car dr))
-                      (data-cmds (if rx-done
-                                   (list (TcpDeliverRx (tcpconn-tcp-id c1) (tcpconn-tcp-gen c1)
-                                                       (tcpsegment-payload seg) nil))
-                                   (cdr dr)))
-                      (fin-seq (ta/os-net-tcp-u32 (fx+ (tcpsegment-seq seg) plen)))
-                      (fin-inseq (and is-fin (not (tcpconn-peer-fin c2))
-                                      (fx= fin-seq (ta/os-net-tcp-u32 (tcpconn-rcv-nxt c2)))))
-                      (ooo-fin (and is-fin (not (tcpconn-peer-fin c2)) (not fin-inseq)
-                                    (or (fx= st (ta/TCP-ESTABLISHED))
-                                        (fx= st (ta/TCP-FIN-WAIT-1))
-                                        (fx= st (ta/TCP-FIN-WAIT-2)))))
-                      (data-ack (if (and (or can-rx ooo-fin) (not fin-inseq))
-                                  (let ((data-perm (ctrl-permit-for c2 ctrl-budget)))
-                                    (if (fx> data-perm 0)
-                                      (list (TcpEmitSeg (tcpconn-tcp-id c2) (tcpconn-tcp-gen c2)
-                                                        (tcpconn-ifc-epoch c2) (tcpconn-snd-nxt c2)
-                                                        (tcpconn-rcv-nxt c2) (TCP-FLAG-ACK)
-                                                        (tcpconn-rcv-wnd c2) 0 "" data-perm))
-                                      nil))
-                                  nil))
-                      (cmds1 (if (null ack-cmds)
-                               (cond ((null data-cmds) data-ack)
-                                     ((null data-ack) data-cmds)
-                                     ((null (cdr data-cmds)) (cons (car data-cmds) data-ack))
-                                     (t (append data-cmds data-ack)))
-                               (append ack-cmds (append data-cmds data-ack)))))
-                 (cond
-                   (fin-inseq (handle-inseq-fin c2 tbl fin-acked now-ms eff-lease-exp-ms ctrl-budget cmds1))
-                   (fin-acked
-                    (let ((nxt-st (ta/os-net-tcp-state-step st (ta/TCP-EV-ACK) 1)))
-                      (cond
-                        ((fx= nxt-st (ta/TCP-FIN-WAIT-2))
-                         (let ((c3 (conn-with-flags c2 nxt-st nil (sat-add-ms now-ms (TCP-FIN-WAIT-2-TIMEOUT-MS))
-                                                    nil (tcpconn-read-closed c2) (tcpconn-fin-queued c2)
-                                                    (tcpconn-fin-sent c2) (tcpconn-peer-fin c2)
-                                                    (tcpconn-caller-close-witness c2))))
-                           (make-tcpstepout c3 tbl cmds1 "")))
-                        ((fx= nxt-st (ta/TCP-TIME-WAIT))
-                         (finish-time-wait c2 tbl now-ms eff-lease-exp-ms cmds1 ""))
-                        ((fx= nxt-st (ta/TCP-CLOSED))
-                         (finish-closed c2 tbl cmds1 ""))
-                        (t (make-tcpstepout c2 tbl cmds1 "")))))
-                   (t (make-tcpstepout c2 tbl cmds1 ""))))))))))))
+               (if (and rx-done (not is-fin) (not fin-acked))
+                 (let* ((data-perm (ctrl-permit-for c1 ctrl-budget))
+                        (data-ack (if (fx> data-perm 0)
+                                    (list (TcpEmitSeg (tcpconn-tcp-id c1) (tcpconn-tcp-gen c1)
+                                                      (tcpconn-ifc-epoch c1) (tcpconn-snd-nxt c1)
+                                                      (tcpconn-rcv-nxt c1) (TCP-FLAG-ACK)
+                                                      (tcpconn-rcv-wnd c1) 0 "" data-perm))
+                                    nil))
+                        (deliv (TcpDeliverRx (tcpconn-tcp-id c1) (tcpconn-tcp-gen c1)
+                                             (tcpsegment-payload seg) nil))
+                        (cmds1 (if (null ack-cmds) (cons deliv data-ack) (append ack-cmds (cons deliv data-ack)))))
+                   (make-tcpstepout c1 tbl cmds1 ""))
+                 ;; General path: slow RX/OOO, FIN, or FIN-acked transitions.
+                 (let* ((can-rx (and (fx> plen 0) (fx= st (ta/TCP-ESTABLISHED)) (not (tcpconn-peer-fin c1))))
+                        (dr (if (and can-rx (not rx-done))
+                              (accept-rx-data c1 (tcpsegment-seq seg) (tcpsegment-payload seg))
+                              (cons c1 nil)))
+                        (c2 (car dr))
+                        (data-cmds (if rx-done
+                                     (list (TcpDeliverRx (tcpconn-tcp-id c1) (tcpconn-tcp-gen c1)
+                                                         (tcpsegment-payload seg) nil))
+                                     (cdr dr)))
+                        (fin-inseq (and is-fin (not (tcpconn-peer-fin c2))
+                                        (fx= (ta/os-net-tcp-u32 (fx+ (tcpsegment-seq seg) plen))
+                                             (ta/os-net-tcp-u32 (tcpconn-rcv-nxt c2)))))
+                        (ooo-fin (and is-fin (not (tcpconn-peer-fin c2)) (not fin-inseq)
+                                      (or (fx= st (ta/TCP-ESTABLISHED))
+                                          (fx= st (ta/TCP-FIN-WAIT-1))
+                                          (fx= st (ta/TCP-FIN-WAIT-2)))))
+                        (data-ack (if (and (or can-rx ooo-fin) (not fin-inseq))
+                                    (let ((data-perm (ctrl-permit-for c2 ctrl-budget)))
+                                      (if (fx> data-perm 0)
+                                        (list (TcpEmitSeg (tcpconn-tcp-id c2) (tcpconn-tcp-gen c2)
+                                                          (tcpconn-ifc-epoch c2) (tcpconn-snd-nxt c2)
+                                                          (tcpconn-rcv-nxt c2) (TCP-FLAG-ACK)
+                                                          (tcpconn-rcv-wnd c2) 0 "" data-perm))
+                                        nil))
+                                    nil))
+                        (cmds1 (if (null ack-cmds)
+                                 (cond ((null data-cmds) data-ack)
+                                       ((null data-ack) data-cmds)
+                                       ((null (cdr data-cmds)) (cons (car data-cmds) data-ack))
+                                       (t (append data-cmds data-ack)))
+                                 (append ack-cmds (append data-cmds data-ack)))))
+                   (cond
+                     (fin-inseq (handle-inseq-fin c2 tbl fin-acked now-ms eff-lease-exp-ms ctrl-budget cmds1))
+                     (fin-acked
+                      (let ((nxt-st (ta/os-net-tcp-state-step st (ta/TCP-EV-ACK) 1)))
+                        (cond
+                          ((fx= nxt-st (ta/TCP-FIN-WAIT-2))
+                           (let ((c3 (conn-with-flags c2 nxt-st nil (sat-add-ms now-ms (TCP-FIN-WAIT-2-TIMEOUT-MS))
+                                                      nil (tcpconn-read-closed c2) (tcpconn-fin-queued c2)
+                                                      (tcpconn-fin-sent c2) (tcpconn-peer-fin c2)
+                                                      (tcpconn-caller-close-witness c2))))
+                             (make-tcpstepout c3 tbl cmds1 "")))
+                          ((fx= nxt-st (ta/TCP-TIME-WAIT))
+                           (finish-time-wait c2 tbl now-ms eff-lease-exp-ms cmds1 ""))
+                          ((fx= nxt-st (ta/TCP-CLOSED))
+                           (finish-closed c2 tbl cmds1 ""))
+                          (t (make-tcpstepout c2 tbl cmds1 "")))))
+                     (t (make-tcpstepout c2 tbl cmds1 ""))))))))))))
 
   ;; Top-level inbound segment entrypoint for an active TcpConn.
   (def os-net-tcp-on-segment ((c TcpConn) (tbl TcpTwTable) (seg TcpSegment) (now-ms i64)
