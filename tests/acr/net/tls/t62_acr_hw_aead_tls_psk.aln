@@ -373,12 +373,166 @@
         (write-stdout "[OpenSSL 3.5.9 live PSK interop] AES-128-GCM + ChaCha20-Poly1305 bidirectional: PASS\n")
         t))))
 
+;; Assert that thunk raises an exact error message string.
+(def- assert-err ((lbl str) (want str) (thunk (fn () str))) -> bool (!io !try)
+  (let ((r (xa-try thunk)))
+    (assert-ok lbl (and (eq (at r 0) 'err) (equal (at r 1) want)))))
+
+;; Build a minimal ClientHello handshake message carrying the raw extensions block `exts`.
+(def- mk-raw-ch ((exts str)) -> str
+  (let* ((el (len exts))
+         (ch-body (cat (hex "0303") (make-buf 32) (hex "00000213010100")
+                       (bytes-byte (fxshr el 8)) (bytes-byte (fxand el 255)) exts))
+         (bl (len ch-body)))
+    (cat (bytes-byte 1) (bytes-byte (fxshr bl 16)) (bytes-byte (fxand (fxshr bl 8) 255))
+         (bytes-byte (fxand bl 255)) ch-body)))
+
+;; Hostile-input Wave 6 regressions for NST framing/extensions/bounds, server ticket seal/open, and client tickets.
+(def- test-psk-hostile-wave6-nst () -> bool (!io !try)
+  (let* ((rms32 (make-buf 32))
+         (rms48 (make-buf 48))
+         (tkey (acr_tls_psk/tls-psk-ticket-key-32 "wave6-psk-key"))
+         (nonce12 (make-buf 12))
+         ;; Valid NST with one well-formed extension (type 0x002a, len 4, body 4 bytes) as positive control.
+         (ext-body (hex "00000e100000000704616263640003746b740008002a000400000400"))
+         (ok-ext-nst (cat (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte (len ext-body)) ext-body))
+         ;; NST with duplicate extension type 0x002a (violates RFC 8446 Section 4.2).
+         (dup-ext-body (hex "00000e100000000704616263640003746b740010002a000400000400002a000400000400"))
+         (dup-ext-nst (cat (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte (len dup-ext-body)) dup-ext-body))
+         ;; NST with mismatched 24-bit handshake length (off by 1).
+         (bad-hdr-nst (cat (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte (fx- (len ext-body) 1)) ext-body))
+         ;; NST with truncated extensions (claims 8 bytes of extensions, 0 follow).
+         (trunc-ext-body (hex "00000e100000000704616263640003746b740008"))
+         (trunc-ext-nst (cat (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte (len trunc-ext-body)) trunc-ext-body))
+         ;; NST with trailing garbage byte after empty extensions.
+         (trail-body (hex "00000e100000000704616263640003746b740000ff"))
+         (trail-nst (cat (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte (len trail-body)) trail-body))
+         ;; NST with malformed inner extension framing (ext_len = 2, too short for 4-byte ext header).
+         (bad-inner-body (hex "00000e100000000704616263640003746b740002002a"))
+         (bad-inner-nst (cat (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte (len bad-inner-body)) bad-inner-body))
+         ;; Negative lifetime passed to tls-psk-build-nst must clamp to 0 on the wire, never wrap to u32 max.
+         (neg-nst (acr_tls_psk/tls-psk-build-nst -1 7 "nonce" "tkt"))
+         ;; Valid SHA-256 and SHA-384 server tickets as positive controls.
+         (stkt32 (acr_tls_psk/make-tlsserverticket 4865 1000 3600 9 rms32 "h2" ""))
+         (stkt48 (acr_tls_psk/make-tlsserverticket 4866 1000 3600 9 rms48 "h2" ""))
+         (blob32 (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12 stkt32))
+         (blob48 (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12 stkt48))
+         ;; Validly authenticated ATK1 blob carrying unsupported cipher 0x1304 (4868) for non-tautological open test.
+         (bad-c-pt (cat "ATK1" (hex "130400000000000003e800000e1000000009") rms32 (hex "000000000000")))
+         (bad-c-blob (cat nonce12 (bytes-chacha20-poly1305-seal tkey nonce12 "alien-tls13-ticket-v1" bad-c-pt)))
+         ;; Client ticket positive control + invalid-lifetime / invalid-cipher cases.
+         (ctkt-ok (acr_tls_psk/make-tlsclientticket 4865 1000 604800 1 rms32 "h2" "tkt" ""))
+         (ctkt-over (acr_tls_psk/make-tlsclientticket 4865 1000 604801 1 rms32 "h2" "tkt" ""))
+         (ctkt-zero (acr_tls_psk/make-tlsclientticket 4865 1000 0 1 rms32 "h2" "tkt" ""))
+         (ctkt-bad-suite (acr_tls_psk/make-tlsclientticket 4868 1000 3600 1 rms32 "h2" "tkt" ""))
+         (enc-ok (acr_tls_psk/tls-psk-encode-client-ticket ctkt-ok))
+         (enc-bad-suite (acr_tls_psk/tls-psk-encode-client-ticket ctkt-bad-suite)))
+    ;; NST positive controls + hostile rejections.
+    (assert-ok "w6 nst with valid ext parses" (not (null (acr_tls_psk/tls-psk-parse-nst ok-ext-nst rms32 4865 "h2" "" 1000))))
+    (assert-ok "w6 nst duplicate ext type rejected" (null (acr_tls_psk/tls-psk-parse-nst dup-ext-nst rms32 4865 "h2" "" 1000)))
+    (assert-ok "w6 nst bad handshake len rejected" (null (acr_tls_psk/tls-psk-parse-nst bad-hdr-nst rms32 4865 "h2" "" 1000)))
+    (assert-ok "w6 nst truncated ext rejected" (null (acr_tls_psk/tls-psk-parse-nst trunc-ext-nst rms32 4865 "h2" "" 1000)))
+    (assert-ok "w6 nst trailing garbage rejected" (null (acr_tls_psk/tls-psk-parse-nst trail-nst rms32 4865 "h2" "" 1000)))
+    (assert-ok "w6 nst malformed inner ext rejected" (null (acr_tls_psk/tls-psk-parse-nst bad-inner-nst rms32 4865 "h2" "" 1000)))
+    (assert-ok "w6 nst unknown cipher rejected" (null (acr_tls_psk/tls-psk-parse-nst ok-ext-nst rms32 4868 "h2" "" 1000)))
+    (assert-ok "w6 nst negative now-sec rejected" (null (acr_tls_psk/tls-psk-parse-nst ok-ext-nst rms32 4865 "h2" "" -1)))
+    (assert-ok "w6 build-nst negative life wire bytes 00000000" (equal (sub neg-nst 4 8) (hex "00000000")))
+    (assert-ok "w6 build-nst negative life rejected by parse" (null (acr_tls_psk/tls-psk-parse-nst neg-nst rms32 4865 "" "" 1000)))
+    (assert-err "w6 build-nst rejects nonce > 255B" "acr_tls_psk: NST nonce exceeds 255 bytes"
+      (lambda () (acr_tls_psk/tls-psk-build-nst 3600 1 (make-buf 256) "tkt")))
+    (assert-err "w6 build-nst rejects ticket > 65535B" "acr_tls_psk: NST ticket exceeds 65535 bytes"
+      (lambda () (acr_tls_psk/tls-psk-build-nst 3600 1 "nonce" (make-buf 65536))))
+    ;; Server ticket seal/open positive controls + exact error checks.
+    (assert-ok "w6 open server ticket 32B PSK" (not (null (acr_tls_psk/tls-psk-open-server-ticket tkey blob32 1005))))
+    (assert-ok "w6 open server ticket 48B PSK" (not (null (acr_tls_psk/tls-psk-open-server-ticket tkey blob48 1005))))
+    (assert-ok "w6 open rejects short ticket key" (null (acr_tls_psk/tls-psk-open-server-ticket "short" blob32 1005)))
+    (assert-ok "w6 open rejects unknown cipher in valid blob" (null (acr_tls_psk/tls-psk-open-server-ticket tkey bad-c-blob 1005)))
+    (assert-err "w6 seal rejects bad key len" "acr_tls_psk: ticket-key must be 32 bytes"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket "short" nonce12 stkt32)))
+    (assert-err "w6 seal rejects bad nonce len" "acr_tls_psk: nonce must be 12 bytes"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket tkey "short" stkt32)))
+    (assert-err "w6 seal rejects bad cipher" "acr_tls_psk: unsupported TLS 1.3 cipher suite"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12
+                   (acr_tls_psk/make-tlsserverticket 4868 1000 3600 9 rms32 "h2" ""))))
+    (assert-err "w6 seal rejects PSK len mismatch" "acr_tls_psk: PSK length must match cipher hash length"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12
+                   (acr_tls_psk/make-tlsserverticket 4866 1000 3600 9 rms32 "h2" ""))))
+    (assert-err "w6 seal rejects negative issued-at" "acr_tls_psk: issued-at must be non-negative"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12
+                   (acr_tls_psk/make-tlsserverticket 4865 -1 3600 9 rms32 "h2" ""))))
+    (assert-err "w6 seal rejects lifetime == 0" "acr_tls_psk: ticket lifetime out of range"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12
+                   (acr_tls_psk/make-tlsserverticket 4865 1000 0 9 rms32 "h2" ""))))
+    (assert-err "w6 seal rejects lifetime > 604800" "acr_tls_psk: ticket lifetime out of range"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12
+                   (acr_tls_psk/make-tlsserverticket 4865 1000 604801 9 rms32 "h2" ""))))
+    (assert-err "w6 seal rejects ALPN > 65535B" "acr_tls_psk: ALPN exceeds 65535 bytes"
+      (lambda () (acr_tls_psk/tls-psk-seal-server-ticket tkey nonce12
+                   (acr_tls_psk/make-tlsserverticket 4865 1000 3600 9 rms32 (make-buf 65536) ""))))
+    ;; Client ticket freshness & decode checks.
+    (assert-ok "w6 fresh-p accepts 604800 within window" (acr_tls_psk/tls-psk-client-fresh-p ctkt-ok 605799))
+    (assert-ok "w6 fresh-p rejects lifetime > 604800" (not (acr_tls_psk/tls-psk-client-fresh-p ctkt-over 1000)))
+    (assert-ok "w6 fresh-p rejects lifetime == 0" (not (acr_tls_psk/tls-psk-client-fresh-p ctkt-zero 1000)))
+    (assert-ok "w6 decode valid client ticket" (not (null (acr_tls_psk/tls-psk-decode-client-ticket enc-ok 1005))))
+    (assert-ok "w6 decode rejects unknown cipher" (null (acr_tls_psk/tls-psk-decode-client-ticket enc-bad-suite 1005)))
+    (assert-ok "w6 decode rejects trailing bytes" (null (acr_tls_psk/tls-psk-decode-client-ticket (cat enc-ok "x") 1005)))
+    t))
+
+;; Hostile-input Wave 6 regressions for ClientHello last-ext, parse-ch-ext, append-ch-ext, and select-identity.
+(def- test-psk-hostile-wave6-ch () -> bool !io
+  (let* ((rms32 (make-buf 32))
+         (tkey (acr_tls_psk/tls-psk-ticket-key-32 "wave6-psk-key"))
+         (ctkt-ok (acr_tls_psk/make-tlsclientticket 4865 1000 604800 1 rms32 "h2" "tkt" ""))
+         (ctkt-bad-suite (acr_tls_psk/make-tlsclientticket 4868 1000 3600 1 rms32 "h2" "tkt" ""))
+         (ctkt-bad-psk (acr_tls_psk/make-tlsclientticket 4866 1000 3600 1 rms32 "h2" "tkt" ""))
+         (ctkt-empty-id (acr_tls_psk/make-tlsclientticket 4865 1000 3600 1 rms32 "h2" "" ""))
+         (ctkt-big-id (acr_tls_psk/make-tlsclientticket 4865 1000 3600 1 rms32 "h2" (make-buf 65536) ""))
+         (ch0 (acr_tls_msg/tls-build-client-hello (make-buf 32) (list (cons 29 (make-buf 32))) "localhost" (list 4865) (list "h2")))
+         (ch-ok (psk-test-ch tkey rms32 999 1000))
+         (info-ok (acr_tls_msg/tls-ch-psk-info ch-ok))
+         (body-ok (cdr info-ok))
+         (cp-ok (acr_tls_psk/tls-psk-parse-ch-ext ch-ok body-ok))
+         (bad-type-ch (cat (bytes-byte 2) (sub ch-ok 1 (len ch-ok))))
+         (bad-len-ch (cat (sub ch-ok 0 3) (bytes-byte (fxxor (byte ch-ok 3) 1)) (sub ch-ok 4 (len ch-ok))))
+         (ch-trunc-ext (mk-raw-ch (hex "002a00080000")))
+         (ch-dup-ext (mk-raw-ch (hex "002a0000002a0000")))
+         (ch-has-41 (mk-raw-ch (hex "00290000")))
+         (ch-has-45 (mk-raw-ch (hex "002d0000"))))
+    (assert-ok "w6 last-ext rejects non-CH type" (not (acr_tls_psk/tls-psk-check-last-ext bad-type-ch)))
+    (assert-ok "w6 last-ext rejects mismatched hdr len" (not (acr_tls_psk/tls-psk-check-last-ext bad-len-ch)))
+    (assert-ok "w6 parse-ch-ext accepts valid tail" (not (null cp-ok)))
+    (assert-ok "w6 parse-ch-ext rejects short ch" (null (acr_tls_psk/tls-psk-parse-ch-ext "tiny" body-ok)))
+    (assert-ok "w6 parse-ch-ext rejects non-tail body" (null (acr_tls_psk/tls-psk-parse-ch-ext (cat ch-ok "x") body-ok)))
+    (assert-ok "w6 append-ch-ext positive control extends valid ch0"
+      (fx> (len (acr_tls_psk/tls-psk-append-ch-ext ch0 ctkt-ok 1000 "")) (len ch0)))
+    (assert-ok "w6 append-ch-ext safe on truncated ch" (equal (acr_tls_psk/tls-psk-append-ch-ext "short" ctkt-ok 1000 "") "short"))
+    (assert-ok "w6 append-ch-ext rejects unknown cipher" (equal (acr_tls_psk/tls-psk-append-ch-ext ch0 ctkt-bad-suite 1000 "") ch0))
+    (assert-ok "w6 append-ch-ext rejects PSK len mismatch" (equal (acr_tls_psk/tls-psk-append-ch-ext ch0 ctkt-bad-psk 1000 "") ch0))
+    (assert-ok "w6 append-ch-ext rejects empty identity" (equal (acr_tls_psk/tls-psk-append-ch-ext ch0 ctkt-empty-id 1000 "") ch0))
+    (assert-ok "w6 append-ch-ext rejects oversized identity" (equal (acr_tls_psk/tls-psk-append-ch-ext ch0 ctkt-big-id 1000 "") ch0))
+    (assert-ok "w6 append-ch-ext rejects truncated inner ext" (equal (acr_tls_psk/tls-psk-append-ch-ext ch-trunc-ext ctkt-ok 1000 "") ch-trunc-ext))
+    (assert-ok "w6 append-ch-ext rejects dup inner ext" (equal (acr_tls_psk/tls-psk-append-ch-ext ch-dup-ext ctkt-ok 1000 "") ch-dup-ext))
+    (assert-ok "w6 append-ch-ext rejects base CH with ext 41" (equal (acr_tls_psk/tls-psk-append-ch-ext ch-has-41 ctkt-ok 1000 "") ch-has-41))
+    (assert-ok "w6 append-ch-ext rejects base CH with ext 45" (equal (acr_tls_psk/tls-psk-append-ch-ext ch-has-45 ctkt-ok 1000 "") ch-has-45))
+    (assert-ok "w6 select rejects unknown cipher" (fx= (psk-test-select-suite ch-ok tkey 1000 4868) -9))
+    (assert-ok "w6 select rejects trunc-len > len ch"
+      (and (not (null cp-ok))
+           (null (acr_tls_psk/tls-psk-select-identity cp-ok (sub ch-ok 0 20) "" tkey 4865 "h2" nil 1000))))
+    t))
+
+;; Run all Wave 6 hostile-input PSK regressions.
+(def- test-psk-hostile-wave6 () -> bool (!io !try)
+  (test-psk-hostile-wave6-nst)
+  (test-psk-hostile-wave6-ch)
+  t)
+
 ;; Entrypoint running all Wave 10B AEAD and TLS 1.3 PSK resumption tests.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (test-aead-kats)
   (test-aead-lengths)
   (test-psk-unit-checks)
   (test-psk-binder-checks)
+  (test-psk-hostile-wave6)
   (test-alien-psk-suite "aes128gcm")
   (test-alien-psk-suite "chacha20")
   (bench-full-vs-psk)

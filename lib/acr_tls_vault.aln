@@ -38,7 +38,10 @@
   ;; acr-tls-server-cfg-opts with 'ticket-key taken from the vault (session tickets enabled under that key).
   (def acr-tls-server-cfg-vault ((cert-der str) (key str) (opts (map sym str)) (vault cs/SecretBuf))
     -> (? TLSServerCfg) (!io !fs-ro !ffi)
-    (acr-tls-server-cfg-opts cert-der key (put opts 'ticket-key (cs/secret-to-bytes vault))))
+    (cond
+      ((fx= (cs/secret-len vault) 0) (error "acr_tls_vault: ticket key vault must be nonempty"))
+      ((cs/secret-all-zero-p vault) (error "acr_tls_vault: ticket key vault must not be all-zero"))
+      (t (acr-tls-server-cfg-opts cert-der key (put opts 'ticket-key (cs/secret-to-bytes vault))))))
 
   ;; Move the connection's latest serialized resumption ticket into a SecretBuf; nil when none was received.
   (def acr-tls-ticket-vault-take ((conn TLSConnection)) -> (? cs/SecretBuf) (!ffi !fs-ro)
@@ -47,7 +50,9 @@
 
   ;; Client connect options with 'session-ticket set from a vaulted ticket (for acr-tls-connect-opts).
   (def acr-tls-ticket-vault-opts ((opts (map sym str)) (vault cs/SecretBuf)) -> (map sym str) !ffi
-    (put opts 'session-ticket (cs/secret-to-bytes vault)))
+    (if (fx= (cs/secret-len vault) 0)
+      (error "acr_tls_vault: ticket vault must be nonempty")
+      (put opts 'session-ticket (cs/secret-to-bytes vault))))
 
   ;; Wipe (DSE-immune ffi-zeroize!), audit and unmap a vaulted ticket key or ticket; returns t.
   (def acr-tls-scrub-ticket! ((vault cs/SecretBuf)) -> bool !ffi
@@ -61,27 +66,34 @@
   ;; 32-byte seed; the vault is retired (wiped, still mapped, rejected by live accessors) before the connect.
   (def acr-tls-connect-vault ((host str) (port i64) (sni str) (opts (map sym str)) (vault cs/SecretBuf))
     -> (? TLSConnection) (!io !fs-ro !ffi)
-    (let ((seed (cs/secret-to-bytes vault)))
-      (if (not (fx= (len seed) 32))
-        (error "acr_tls_vault: ephemeral seed vault must hold 32 bytes")
-        (let ((_r (cs/secret-retire! vault)))
-          (acr-tls-connect-opts host port sni (put opts 'ephemeral-seed seed))))))
+    (cond
+      ((not (fx= (cs/secret-len vault) 32)) (error "acr_tls_vault: ephemeral seed vault must hold 32 bytes"))
+      ((cs/secret-all-zero-p vault) (error "acr_tls_vault: ephemeral seed vault must not be all-zero"))
+      (t
+       (let* ((seed (cs/secret-to-bytes vault))
+              (_r (cs/secret-retire! vault)))
+         (acr-tls-connect-opts host port sni (put opts 'ephemeral-seed seed))))))
 
   ;; SecretBuf with the connection's client and server application traffic secrets and resumption secret
   ;; (c-secret || s-secret || res-secret, each Hash.length bytes) for key exporters; the handle is unchanged.
   (def acr-tls-secrets-vault ((conn TLSConnection)) -> cs/SecretBuf (!ffi !fs-ro)
-    (cs/secret-lock!
-      (cs/secret-from-bytes (acr-tls-session-secrets conn))))
+    (let ((raw (acr-tls-session-secrets conn)))
+      (if (fx= (len raw) 0)
+        (error "acr_tls_vault: connection has no live session secrets")
+        (cs/secret-lock! (cs/secret-from-bytes raw)))))
 
-  ;; Wipe, audit and unmap every vault in vs (live or retired), each exactly once.
-  (def- scrub-vaults ((vs (list cs/SecretBuf))) -> bool !ffi
-    (cond
-      ((null vs) t)
-      ((cs/secret-retired-p (car vs)) (let ((_u (cs/secret-unmap! (car vs)))) (scrub-vaults (cdr vs))))
-      (t (let ((_f (cs/secret-free! (car vs)))) (scrub-vaults (cdr vs))))))
+  ;; Wipe, audit and unmap every distinct vault in vs (live or retired), skipping duplicate handles.
+  (def- scrub-vaults ((vs (list cs/SecretBuf)) (seen (map i64 bool))) -> bool !ffi
+    (if (null vs) t
+      (let* ((v (car vs))
+             (a (cs/secret-addr v)))
+        (if (has seen a)
+          (scrub-vaults (cdr vs) seen)
+          (let ((_d (if (cs/secret-retired-p v) (cs/secret-unmap! v) (cs/secret-free! v))))
+            (scrub-vaults (cdr vs) (put seen a t)))))))
 
   ;; Handshake completion or close: scrub every vault in vs (ephemeral seeds, exported secrets, tickets), then
   ;; return the acr-tls-scrub copy of conn for the caller to rebind.
   (def acr-tls-scrub-conn! ((conn TLSConnection) (vs (list cs/SecretBuf))) -> TLSConnection !ffi
-    (let ((_v (scrub-vaults vs)))
+    (let ((_v (scrub-vaults vs (map))))
       (acr-tls-scrub conn))))

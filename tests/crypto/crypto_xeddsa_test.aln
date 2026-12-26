@@ -156,9 +156,97 @@
                                                                                                                   (fx+ (check (not (x/xeddsa-verify u0 "m" "short")) "verify rejects short sig")
                                                                                                                        (check (is-err (x/xed25519-sign sk0 "m" "short")) "typed sign rejects short nonce"))))))))))))))))))))))))))
 
+;; Return true iff `Result str str` is `Err` with exact message `want`.
+(def- is-err-msg ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Return true iff `Result XEd25519VerifyKey str` is `Err` with exact message `want`.
+(def- is-err-vk-msg ((r (res/Result x/XEd25519VerifyKey str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Return true iff `Result XEd25519SignKey str` is `Err` with exact message `want`.
+(def- is-err-sk-msg ((r (res/Result x/XEd25519SignKey str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+;; Add two 32-byte little-endian unsigned integers modulo 2^256 into `b`.
+(def- add-le32-loop ((b !strbuf) (x str) (y str) (i i64) (carry i64)) -> !strbuf
+  (if (fx>= i 32) b
+    (let ((s (fx+ (fx+ (byte x i) (byte y i)) carry)))
+      (add-le32-loop (strbuf-push-byte! b (fxand s 255)) x y (fx+ i 1) (fxshr s 8)))))
+
+;; Return the 32-byte little-endian sum (x + y) mod 2^256.
+(def- add-le32 ((x str) (y str)) -> str
+  (let* (((b !strbuf) (strbuf-new 32))
+         ((b !strbuf) (add-le32-loop b x y 0 0)))
+    (strbuf-to-str b)))
+
+;; Test exact error messages, u = p + 1, malleability s = s0 + L, and low-order/non-canonical R across raw and typed APIs.
+(def- test-adversarial-wave6 () -> i64
+  (let* ((k0 (c/sha256 "k-0"))
+         (z0 (c/sha512 "z-0"))
+         (u0 (uw (x/xeddsa-public-key k0)))
+         (sig0 (uw (x/xeddsa-sign k0 "wave6" z0)))
+         (sk0 (match (x/xed25519-sign-key k0) ((res/Ok v) v) ((res/Err e) (error e))))
+         (vk0 (x/xed25519-verify-key-of sk0))
+         (u-p-minus-1 (hex-unwrap "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (u-p-plus-1  (hex-unwrap "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (u-zero      (hex-unwrap "0000000000000000000000000000000000000000000000000000000000000000"))
+         (u-twist2    (hex-unwrap "0200000000000000000000000000000000000000000000000000000000000000"))
+         (ed-ord2     (hex-unwrap "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (ed-ord4     (hex-unwrap "0000000000000000000000000000000000000000000000000000000000000000"))
+         (ed-y-eq-p   (hex-unwrap "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (ed-neg-zero (hex-unwrap "0100000000000000000000000000000000000000000000000000000000000080"))
+         ;; Algebraically valid malleable scalar s_mal = s0 + L: [s_mal]B == R0 + [h]A, fails only s < L.
+         (l-le        (hex-unwrap "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (s-mal       (add-le32 (sub sig0 32 64) l-le))
+         (sig-s-mal   (cat (sub sig0 0 32) s-mal))
+         (s-l-plus-1  (hex-unwrap "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (s-max-255   (hex-unwrap "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (u31 (sub u0 0 31))
+         (u33 (cat u0 "x"))
+         (sig63 (sub sig0 0 63))
+         (sig65 (cat sig0 "x"))
+         (e-u-len "crypto_xeddsa: montgomery public key must be 32 bytes")
+         (e-u-can "crypto_xeddsa: non-canonical or singular montgomery u-coordinate")
+         (e-u-bad "crypto_xeddsa: invalid or small-order curve25519 public key")
+         (e-a-len "crypto_xeddsa: edwards public key must be 32 bytes")
+         (e-a-bad "crypto_xeddsa: invalid or small-order edwards25519 public key")
+         (e-k-len "crypto_xeddsa: private key must be 32 bytes")
+         (e-z-len "crypto_xeddsa: random nonce must be 64 bytes"))
+    (fx+ (check (and (x/xeddsa-verify u0 "wave6" sig0) (x/xed25519-verify vk0 "wave6" sig0))
+                "wave6 positive control valid sig passes raw and typed verify")
+         (fx+ (check (not (x/xeddsa-verify u0 "wave6" sig-s-mal)) "raw verify rejects malleable s0 + L")
+              (fx+ (check (not (x/xed25519-verify vk0 "wave6" sig-s-mal)) "typed verify rejects malleable s0 + L")
+                   (fx+ (check (is-err-msg (x/xeddsa-montgomery-to-edwards u31) e-u-len) "exact err: 31B u")
+                        (fx+ (check (is-err-msg (x/xeddsa-montgomery-to-edwards u33) e-u-len) "exact err: 33B u")
+                             (fx+ (check (is-err-msg (x/xeddsa-montgomery-to-edwards u-p-plus-1) e-u-can) "exact err: u = p + 1")
+                                  (fx+ (check (is-err-msg (x/xeddsa-montgomery-to-edwards u-p-minus-1) e-u-can) "exact err: u = p - 1")
+                                       (fx+ (check (is-err-msg (x/xeddsa-montgomery-to-edwards u-zero) e-u-bad) "exact err: u = 0")
+                                            (fx+ (check (is-err-msg (x/xeddsa-montgomery-to-edwards u-twist2) e-u-bad) "exact err: twist u = 2")
+                                                 (fx+ (check (is-err-msg (x/xeddsa-edwards-to-montgomery u31) e-a-len) "exact err: 31B A")
+                                                      (fx+ (check (is-err-msg (x/xeddsa-edwards-to-montgomery ed-ord2) e-a-bad) "exact err: ord2 A")
+                                                           (fx+ (check (is-err-vk-msg (x/xed25519-verify-key u-p-plus-1) e-u-can) "exact err vk: u = p + 1")
+                                                                (fx+ (check (is-err-vk-msg (x/xed25519-verify-key u-zero) e-u-bad) "exact err vk: u = 0")
+                                                                     (fx+ (check (is-err-sk-msg (x/xed25519-sign-key u31) e-k-len) "exact err sk: 31B key")
+                                                                          (fx+ (check (is-err-msg (x/xeddsa-edwards-public-key u33) e-k-len) "exact err ed-pub: 33B key")
+                                                                               (fx+ (check (is-err-msg (x/xeddsa-sign u31 "m" z0) e-k-len) "exact err sign: 31B key")
+                                                                                    (fx+ (check (is-err-msg (x/xeddsa-sign k0 "m" (sub z0 0 63)) e-z-len) "exact err sign: 63B nonce")
+                                                                                         (fx+ (check (is-err-msg (x/xed25519-sign sk0 "m" (cat z0 "x")) e-z-len) "exact err typed sign: 65B nonce")
+                                                                                              (fx+ (check (not (x/xeddsa-verify u-p-plus-1 "wave6" sig0)) "raw verify rejects u = p + 1")
+                                                                                                   (fx+ (check (not (x/xeddsa-verify u0 "wave6" (cat (sub sig0 0 32) s-l-plus-1))) "raw verify rejects s = L + 1")
+                                                                                                        (fx+ (check (not (x/xed25519-verify vk0 "wave6" (cat (sub sig0 0 32) s-max-255))) "typed verify rejects s = 2^255 - 1")
+                                                                                                             (fx+ (check (not (x/xed25519-verify vk0 "wave6" (cat ed-ord2 (sub sig0 32 64)))) "typed verify rejects ord2 R")
+                                                                                                                  (fx+ (check (not (x/xed25519-verify vk0 "wave6" (cat ed-ord4 (sub sig0 32 64)))) "typed verify rejects ord4 R")
+                                                                                                                       (fx+ (check (not (x/xed25519-verify vk0 "wave6" (cat ed-y-eq-p (sub sig0 32 64)))) "typed verify rejects y = p R")
+                                                                                                                            (fx+ (check (not (x/xed25519-verify vk0 "wave6" (cat ed-neg-zero (sub sig0 32 64)))) "typed verify rejects -0 R")
+                                                                                                                                 (fx+ (check (not (x/xed25519-verify vk0 "wave6" sig63)) "typed verify rejects 63B sig")
+                                                                                                                                      (fx+ (check (not (x/xed25519-verify vk0 "wave6" sig65)) "typed verify rejects 65B sig")
+                                                                                                                                           (check (and (not (x/xeddsa-verify u31 "wave6" sig0)) (not (x/xeddsa-verify u33 "wave6" sig0))) "raw verify rejects 31B/33B u"))))))))))))))))))))))))))))))
+
 ;; Run all Signal XEdDSA (XEd25519) unit, KAT, and adversarial tests.
 (def main () -> str
   (let* ((n1 (test-keys-loop 0 0 0))
          (n2 (test-basepoint-and-kat))
-         (n3 (test-adversarial)))
-    (cat "ALL_TESTS_PASSED (crypto_xeddsa: " (str (fx+ n1 (fx+ n2 n3))) " checks)")))
+         (n3 (test-adversarial))
+         (n4 (test-adversarial-wave6)))
+    (cat "ALL_TESTS_PASSED (crypto_xeddsa: " (str (fx+ (fx+ n1 n2) (fx+ n3 n4))) " checks)")))

@@ -678,9 +678,70 @@
 (def- strip-zeros ((h str) (i i64)) -> str
   (if (and (fx< i (fx- (len h) 1)) (fx= (byte h i) 48)) (strip-zeros h (fx+ i 1)) (sub h i (len h))))
 
+;; Assert that an xa-try result is an error with exact message string want.
+(def- check-err-pqc ((label str) (want str) (r (tuple sym str))) -> bool
+  (check label (and (eq (at r 0) 'err) (equal (at r 1) want))))
+
+;; Build a string of n copies of "a".
+(def- rep-a ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-a (fx- n 1) (cat acc "a"))))
+
+;; Hostile-input Wave 6 regressions for lib/acr_quic_pqc.aln: cipher/hash-length confusion, wrong-length KU vault,
+;; ALPN > 255 truncation, invalid ML-DSA level/seed, and duplicate-handle scrub deduplication.
+(def- test-quic-pqc-hostile-wave6 () -> i64 (!ffi !fs-ro !try)
+  (let* ((xi (sha256 "t64-w6-mldsa"))
+         (s32 (sha256 "t64-w6-s32"))
+         (s48 (h384 "t64-w6-s48"))
+         (v32 (qp/quic-secret-vault s32))
+         (v48 (qp/quic-secret-vault s48))
+         (v16 (cs/secret-random 16))
+         (v16-addr (cs/secret-addr v16))
+         (vdup (qp/quic-secret-vault (sha256 "t64-w6-dup")))
+         (vdup-addr (cs/secret-addr vdup))
+         (vret (qp/quic-secret-vault (sha256 "t64-w6-ret")))
+         (_ret (cs/secret-retire! vret))
+         (vret-addr (cs/secret-addr vret))
+         (e-len "acr_quic_pqc: 1-RTT traffic secret must be 32 or 48 bytes")
+         (e-suite "acr_quic_pqc: unsupported QUIC cipher suite")
+         (e-mismatch "acr_quic_pqc: secret length does not match cipher hash length"))
+    ;; Positive controls + hostile ML-DSA config inputs.
+    (check "w6 mldsa config rejects empty ALPN" (null (qp/quic-mldsa-server-config 44 xi "")))
+    (check "w6 mldsa config accepts h3 and 255B ALPN"
+      (and (not (null (qp/quic-mldsa-server-config 44 xi "h3")))
+           (not (null (qp/quic-mldsa-server-config 44 xi (rep-a 255 ""))))))
+    (check "w6 mldsa config rejects ALPN > 255B" (null (qp/quic-mldsa-server-config 44 xi (rep-a 256 ""))))
+    (check "w6 mldsa config rejects invalid level" (null (qp/quic-mldsa-server-config 99 xi "h3")))
+    (check "w6 mldsa config rejects short seed" (null (qp/quic-mldsa-server-config 44 "short" "h3")))
+    ;; Exact error checks on secret vault, KU, and packet-keys suite/hash binding.
+    (check-err-pqc "w6 secret-vault rejects 0B" e-len
+      (xa-try (lambda () (let ((_v (qp/quic-secret-vault ""))) ""))))
+    (check-err-pqc "w6 secret-vault rejects 16B" e-len
+      (xa-try (lambda () (let ((_v (qp/quic-secret-vault (sub s32 0 16)))) ""))))
+    (check-err-pqc "w6 ku-vault-next! rejects 16B SecretBuf" e-len
+      (xa-try (lambda () (let ((_v (qp/quic-ku-vault-next! v16))) ""))))
+    (check-err-pqc "w6 packet-keys rejects unsupported cipher" e-suite
+      (xa-try (lambda () (let ((_k (qp/quic-vault-packet-keys 4868 v32))) ""))))
+    (check-err-pqc "w6 packet-keys rejects 32B secret with AES-256-GCM-SHA384" e-mismatch
+      (xa-try (lambda () (let ((_k (qp/quic-vault-packet-keys (qc/cipher-aes-256-gcm) v32))) ""))))
+    (check-err-pqc "w6 packet-keys rejects 48B secret with AES-128-GCM-SHA256" e-mismatch
+      (xa-try (lambda () (let ((_k (qp/quic-vault-packet-keys (qc/cipher-aes-128-gcm) v48))) ""))))
+    (check-err-pqc "w6 packet-keys rejects 48B secret with ChaCha20-SHA256" e-mismatch
+      (xa-try (lambda () (let ((_k (qp/quic-vault-packet-keys (qc/cipher-chacha20-poly1305) v48))) ""))))
+    ;; Positive control: valid 32B secret with AES-128-GCM and ChaCha20 succeeds.
+    (check "w6 packet-keys accepts 32B secret with AES-128-GCM and ChaCha20"
+      (and (equal (qp/quic-vault-packet-keys (qc/cipher-aes-128-gcm) v32)
+                  (qc/quic-packet-keys (qc/cipher-aes-128-gcm) s32))
+           (equal (qp/quic-vault-packet-keys (qc/cipher-chacha20-poly1305) v32)
+                  (qc/quic-packet-keys (qc/cipher-chacha20-poly1305) s32))))
+    ;; Non-adjacent duplicate and retired-handle scrub deduplication.
+    (let ((ok (qp/quic-vault-scrub-all! (list vdup v32 vret v48 vdup v16 vret))))
+      (check "w6 vault-scrub-all! deduplicates non-adjacent and retired handles cleanly"
+        (and ok (not (mapped-p vdup-addr)) (not (mapped-p vret-addr)) (not (mapped-p v16-addr)))))
+    14))
+
 ;; Vault a SHA-384 handshake + 1-RTT secret set, run two vaulted key updates, check every previous phase is
 ;; unmapped and the key material matches, scrub the TLS ticket-key vault, and wipe everything at teardown.
-(def- test-secret-vaults () -> i64 (!ffi !fs-ro)
+(def- test-secret-vaults () -> i64 (!ffi !fs-ro !try)
   (let* ((th (h384 "t64-hello"))
          (hs (qw/hs-secrets (sha256 "t64-x25519-ss") th))
          (hv (list (qp/quic-secret-vault (nth 1 hs)) (qp/quic-secret-vault (nth 2 hs))))
@@ -703,7 +764,8 @@
          (tk (tv/acr-tls-ticket-vault-new))
          (tka (cs/secret-addr tk))
          (tk-ok (and (fx= (cs/secret-len tk) 32) (tv/acr-tls-scrub-ticket! tk) (not (mapped-p tka))))
-         (fr (qp/quic-vault-scrub-all! (cons v2 (cons c32n hv)))))
+         (fr (qp/quic-vault-scrub-all! (cons v2 (cons c32n hv))))
+         (w6 (test-quic-pqc-hostile-wave6)))
     (check "vaulted SHA-384 packet keys match" (equal keys0 (qc/quic-packet-keys (qc/cipher-aes-256-gcm) s0)))
     (check "key update #1 unmaps the phase-0 vault" gone0)
     (check "key update #2 unmaps the phase-1 vault" gone1)
@@ -713,7 +775,7 @@
     (check "TLS ticket-key vault scrubbed and unmapped" tk-ok)
     (check "teardown scrub unmaps handshake and 1-RTT vaults"
       (and fr (not (mapped-p a2)) (not (mapped-p (car hv-addrs))) (not (mapped-p (car (cdr hv-addrs))))))
-    8))
+    (fx+ 8 w6)))
 
 ;; ============================================================================
 ;; 8. Live ML-DSA / AES-256-GCM-SHA384 handshakes with key update
@@ -871,7 +933,7 @@
 
 ;; Entry point: the parent runs everything and the ALIEN_NO_HW_AEAD=1 child; the child (argument "nohw-child")
 ;; runs the offline checks plus one live pq-only handshake and prints its digest.
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec !ffi)
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec !ffi !try)
   (let* ((args (cli-args))
          (child (and (not (null args)) (equal (car args) "nohw-child")))
          (off (run-offline)))
