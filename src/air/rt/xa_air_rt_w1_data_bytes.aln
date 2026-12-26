@@ -345,6 +345,11 @@
         (set! bi (+ bi 1))))
     ;; id 39 (__V__) -> (and (vmask (vor (vgt __V__ vmn) (veq __V__ vmn))) (vmask (vor (vgt v...
     (39 (__V__) (and (vmask (vor (vgt __V__ vmn) (veq __V__ vmn))) (vmask (vor (vgt vmx __V__) (veq __V__ vmx)))))
+    ;; id 45: fold one 64-byte group of pre-multiplied lanes into the four XXH64 accumulators.
+    (45 (__O0__ __O1__ __O2__ __O3__ __O4__ __O5__ __O6__ __O7__)
+      ((-48 v1 __O0__ v2 __O1__ v3 __O2__ v4 __O3__ v1 __O4__ v2 __O5__ v3 __O6__ v4 __O7__)))
+    ;; id 46: multiply the next eight input lanes and stage them in the matching stack slot.
+    (46 (__O__) (vstore (vec i64 8) cur __O__ (vmul (vload (vec i64 8) q __O__) zp2)))
     ;; id 49 (__V__ __N__) -> (($x23 __V__ (* (load i64 q __N__) p2)) ($x9 (t (shr __V__ 33)) (set!...
     (49 (__V__ __N__)
       (($x23 __V__ (* (load i64 q __N__) p2)) ($x9 (t (shr __V__ 33)) (set! __V__ (* ($x28 __V__ 31 t) p1)))))
@@ -1593,20 +1598,25 @@
       "(routine\"rt_b_u8_vec_swizzle16\"((dst val)(doff val)(src val)(soff val)(mask val)(moff val))->(val)(attrs noguard)(tailcall\"rt_w1d_u8_swizzle16\"dst doff src soff mask moff 0))")
     (parse-s "rt_fbip_u8_vec_swizzle16" ((dst val) (doff val) (src val) (soff val) (mask val) (moff val)) (val) (attrs noguard)
       "(routine\"rt_fbip_u8_vec_swizzle16\"((dst val)(doff val)(src val)(soff val)(mask val)(moff val))->(val)(attrs noguard)(tailcall\"rt_w1d_u8_swizzle16\"dst doff src soff mask moff 1))")
+    ;; Pipeline four 64-byte groups on AVX-512; AVX2 keeps the two-buffer, single-group loop.
+    ;; One loop body also drains the remainder: gate every stage and later fold on the groups left.
     (parse-s "rt_w1x_xxh64_avx" ((p ptr) ($x7 n k p1 p2)) (i64) (attrs noguard)
       "(routine\"rt_w1x_xxh64_avx\"((p ptr)($x7 n k p1 p2))->(i64)(attrs noguard)(impl(windows(tailcall
   \"rt_w1d_xxh64_core\"p n k p1 p2))(x86-64(if(or(< n 128)(==($x6(sym-addr\"rt_has_avx2_fma\")0)0))(tailcall
-  \"rt_w1d_xxh64_core\"p n k p1 p2))(let*((raw ptr(alloca 192))(cur ptr(i64->ptr(and(+(ptr->i64 raw)63)-64)))
-  (nxt ptr(ptr+ cur 64))(q ptr p)($x2 v1($x40 k p1 p2)v2(+ k p2)v3 k v4(- k p1)c(shr n 6)h 0 m(and n 31)))(if
-  (!=($x6(sym-addr\"rt_has_avx512vl_dq\")0)0)(let((zp2(vec i64 8)(vbcast(vec i64 8)p2)))(vstore(vec i64 8)cur
-  0(vmul(vload(vec i64 8)q 0)zp2))(set! q(ptr+ q 64))($x24 c 1)(while(> c 0)(vstore(vec i64 8)nxt 0(vmul(
-  vload(vec i64 8)q 0)zp2))(-48 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56)(let((sw ptr cur))(set! cur nxt
-  )(set! nxt sw))(set! q(ptr+ q 64))($x24 c 1))(-48 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56))(let((yp2(
-  vec i64 4)(vbcast(vec i64 4)p2)))(vstore(vec i64 4)cur 0(vmul(vload(vec i64 4)q 0)yp2))(vstore(vec i64 4)
+  \"rt_w1d_xxh64_core\"p n k p1 p2))(let*((raw ptr(alloca 320))(cur ptr(i64->ptr(and(+(ptr->i64 raw)63)-64)))
+  (q ptr p)($x2 v1($x40 k p1 p2)v2(+ k p2)v3 k v4(- k p1)h 0 m(and n 31)c(shr n 6)))
+  (if(and(>= n 512)(!=($x6(sym-addr\"rt_has_avx512vl_dq\")0)0))
+  (let((zp2(vec i64 8)(vbcast(vec i64 8)p2)))(46 0)(46 64)(46 128)(46 192)(set! q(ptr+ q 256))
+  (while(> c 0)(-45 0 8 16 24 32 40 48 56)($x11(> c 4)(46 0))
+  ($x11(> c 1)(-45 64 72 80 88 96 104 112 120)($x11(> c 5)(46 64))
+  ($x11(> c 2)(-45 128 136 144 152 160 168 176 184)($x11(> c 6)(46 128))
+  ($x11(> c 3)(-45 192 200 208 216 224 232 240 248)($x11(> c 7)(46 192)))))
+  (set! q(ptr+ q 256))($x24 c 4))(set! q(ptr+ p(and n -64)))(vzeroupper))
+  (let*((nxt ptr(ptr+ cur 64))(yp2(vec i64 4)(vbcast(vec i64 4)p2)))(vstore(vec i64 4)cur 0(vmul(vload(vec i64 4)q 0)yp2))(vstore(vec i64 4)
   cur 32(vmul(vload(vec i64 4)q 32)yp2))(set! q(ptr+ q 64))($x24 c 1)(while(> c 0)(vstore(vec i64 4)nxt 0(
   vmul(vload(vec i64 4)q 0)yp2))(vstore(vec i64 4)nxt 32(vmul(vload(vec i64 4)q 32)yp2))(-48 v1 0 v2 8 v3 16
   v4 24 v1 32 v2 40 v3 48 v4 56)(let((sw ptr cur))(set! cur nxt)(set! nxt sw))(set! q(ptr+ q 64))($x24 c 1))(
-  -48 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56)))(vzeroupper)($x12(and n 32)(progn(-49 v1 0 v2 8 v3 16
+  -48 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56)(vzeroupper)))($x12(and n 32)(progn(-49 v1 0 v2 8 v3 16
   v4 24)(set! q(ptr+ q 32))))(set! h($x40(79 v1 1 63)(79 v2 7 57)(+(79 v3 12 52)(79 v4 18 46))))(-50 v1 v2 v3
   v4)($x23 h n)(while(>= m 8)($x9(w(*(load i64 q 0)p2))($x10 h(xor h(*(79 w 31 33)p1))h($x22(79 h 27 37)p1
   -8796714831421723037)))(set! q(ptr+ q 8))($x24 m 8))($x11(>= m 4)($x10 h(xor h(*($x29 q 0)p1))h($x22(79 h

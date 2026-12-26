@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- XXH64 on x86-64 pipelines four 64-byte groups on AVX-512 for inputs of at least 512 bytes. Interleaved medians on
+  one EPYC 9D64 (Zen 4) core rise 8.2% at 1 KiB, 12.6% at 4 KiB and 14.0% to 14.6% from 16 KiB to 4 MiB, which
+  brings AVX-512 level with the existing AVX2 loop on that CPU. Inputs of 256 to 511 bytes now use the AVX2 loop
+  (6% to 7% faster); AVX2-only and scalar dispatch are unchanged within 1%. One loop body also drains the remainder,
+  so the standalone `-O2` Zstd decoder grows 448 bytes of text and 0 bytes of file size, and `-Os` output is
+  byte-identical. The codec regression compares all three paths at stripe and tail boundaries.
+- `alien-ir-verify` now tracks an x86-64 immediate stack store without discarding CPU-feature evidence
+  in adjacent slots, while invalidating any evidence in the overwritten slot.
 - Linux skips redundant byte-vector zero fills on fresh slabs and untouched startup nursery spans without
   lowering the regular-thread large-object threshold. Exclusive large byte vectors can freeze short prefixes
   in place; parallel graph transfers charge the resulting strings by logical size. Tradeoff: sparse zero vectors
