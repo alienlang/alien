@@ -110,7 +110,7 @@ The same entry stubs and glue link twice: Alien-S blob (`smpnet-aos.elf`) and C 
 ## 8. Benchmark
 
 - **Pinning** (`SMP_NET_CPU_BASE`, default `16`): 1-vCPU guest / Linux server on `BASE`; device thread / `leaf_bench` on `BASE+1`; wire client / Linux client on `BASE+2`; 2- and 4-vCPU guests on `BASE..BASE+3`.
-- **Committed capture** ([`bench/alien_os/results/smp_net_results.json`](../../../bench/alien_os/results/smp_net_results.json), schema `alien-os-smp-net-bench/1`): CPUs 72..75 of a 192-CPU AMD EPYC-Genoa host (nested L2 KVM, Linux 6.16.1, loadavg `43.60 38.80 49.34` -> `29.77 35.59 46.79`).
+- **Committed captures** (schema `alien-os-smp-net-bench/1`, 192-CPU AMD EPYC-Genoa host, nested L2 KVM, Linux 6.16.1): the SVG chart ([`bench-os-smp-net.svg`](../../assets/charts/bench-os-smp-net.svg)) and Section 8 tables below record the CPUs 72..75 capture (loadavg `43.60 38.80 49.34` -> `29.77 35.59 46.79`); [`bench/alien_os/results/smp_net_results.json`](../../../bench/alien_os/results/smp_net_results.json) holds a subsequent CPUs 88..91 31-round capture on the same host.
 - **Method:** 31 rotated rounds of all 18 arms (2,000 round trips per latency arm, 16,000-frame throughput with 32 in flight, 20,000 leaf iterations, a 200 ms scheduler run, or 64 shootdowns); medians across rounds, paired ratios are medians of same-round Alien-S/C ratios.
 
 Reproduce into a scratch directory:
@@ -158,7 +158,7 @@ SMP_NET_CPU_BASE=72 taskset -c 72-75 build/alien-run --lib-dir lib bench/alien_o
 
 ### 8.5 Historical uncommitted capture on CPUs 24-27 (hardened C twin, VMM, and kernel)
 
-- A 31-round local capture (`SMP_NET_CPU_BASE=24`, 2,000 iterations) of the hardened C twin, VMM, stubs and glue (the committed JSON/SVG use CPUs 72..75): leaves 7/7 Alien-S wins at `0.923x` geomean (`0.817x` on 1,472 B echo to `0.987x` on 64 B echo; `sched_tick` `0.910x`).
+- A 31-round local capture (`SMP_NET_CPU_BASE=24`, 2,000 iterations) of the hardened C twin, VMM, stubs and glue (the committed SVG uses CPUs 72..75 and the committed JSON uses CPUs 88..91; see Section 8): leaves 7/7 Alien-S wins at `0.923x` geomean (`0.817x` on 1,472 B echo to `0.987x` on 64 B echo; `sched_tick` `0.910x`).
 - Guest vs C `-O3` paired `0.989x-1.010x` (nested-KVM noise floor; 2.14x and 4.37x scaling); vs Linux, 64 B echo **1.74x faster** than UDP loopback (18.97 us) and **1.42x** than blocking socketpair (15.48 us), throughput **1.74x** (346.5 vs 199.6 kpps).
 
 ## 9. Limits

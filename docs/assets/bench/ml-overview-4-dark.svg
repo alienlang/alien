@@ -5,73 +5,73 @@
   <rect x="2.0" y="2.0" width="382.0" height="682.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">ML Beyond LLMs vs Fastest Rival</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Geomean speedup, min-max range, (n) cells</text>
-  <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Amber tick = rival 1.0x | Higher is better</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Tick = rival 1.0x | Higher is better</text>
   <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#94a3b8">Real model checkpoints</text>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 diffusion* (6)</text>
   <text x="318.0" y="110.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.001x-1.07x</text>
   <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.03x</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="117.0" width="181.0" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="117.0" width="181.0" height="11.0" rx="4" fill="#38bdf8"/>
   <rect x="190.4" y="115.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="115.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="115.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="145.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 embeddings* (6)</text>
   <text x="318.0" y="145.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.19x-2.14x</text>
   <text x="370.0" y="145.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.57x</text>
   <rect x="16.0" y="152.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="152.0" width="277.9" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="152.0" width="277.9" height="11.0" rx="4" fill="#818cf8"/>
   <rect x="190.4" y="150.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="150.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="150.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <line x1="16.0" y1="168.0" x2="370.0" y2="168.0" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
   <text x="16.0" y="185.0" font-size="13.0" font-style="italic" fill="#94a3b8">Synthetic weights</text>
   <text x="16.0" y="207.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 diffusion* (6)</text>
   <text x="318.0" y="207.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.05x-1.22x</text>
   <text x="370.0" y="207.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.12x</text>
   <rect x="16.0" y="214.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="214.0" width="198.0" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="214.0" width="198.0" height="11.0" rx="4" fill="#38bdf8"/>
   <rect x="190.4" y="212.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="212.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="212.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="242.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 embed blocks (6)</text>
   <text x="318.0" y="242.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.08x-1.30x</text>
   <text x="370.0" y="242.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.14x</text>
   <rect x="16.0" y="249.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="249.0" width="201.3" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="249.0" width="201.3" height="11.0" rx="4" fill="#818cf8"/>
   <rect x="190.4" y="247.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="247.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="247.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="277.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 RecSys (5)</text>
   <text x="318.0" y="277.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.35x-2.13x</text>
   <text x="370.0" y="277.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.69x</text>
   <rect x="16.0" y="284.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="284.0" width="298.3" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="284.0" width="298.3" height="11.0" rx="4" fill="#4ade80"/>
   <rect x="190.4" y="282.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="282.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="282.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="312.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 vision-language (7)</text>
   <text x="318.0" y="312.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.04x-1.30x</text>
   <text x="370.0" y="312.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.14x</text>
   <rect x="16.0" y="319.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="319.0" width="201.8" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="319.0" width="201.8" height="11.0" rx="4" fill="#a78bfa"/>
   <rect x="190.4" y="317.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="317.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="317.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="347.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 vision-language (7)</text>
   <text x="318.0" y="347.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.02x-1.49x</text>
   <text x="370.0" y="347.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.18x</text>
   <rect x="16.0" y="354.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="354.0" width="207.6" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="354.0" width="207.6" height="11.0" rx="4" fill="#f472b6"/>
   <rect x="190.4" y="352.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="352.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="352.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="382.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 Whisper (4)</text>
   <text x="318.0" y="382.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.34x-3.97x</text>
   <text x="370.0" y="382.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">2.01x</text>
   <rect x="16.0" y="389.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="389.0" width="354.0" height="11.0" rx="4" fill="#2dd4bf"/>
   <rect x="190.4" y="387.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="387.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="387.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="417.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 Whisper (4)</text>
   <text x="318.0" y="417.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.32x-2.58x</text>
   <text x="370.0" y="417.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.69x</text>
   <rect x="16.0" y="424.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="424.0" width="298.5" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="424.0" width="298.5" height="11.0" rx="4" fill="#f59e0b"/>
   <rect x="190.4" y="422.0" width="4.0" height="15.0" fill="#161b22"/>
-  <rect x="191.4" y="422.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <rect x="191.4" y="422.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <text x="16.0" y="454.0" font-size="13.0" fill="#94a3b8">Rivals: torch.compile, PyTorch eager and CUDA</text>
   <text x="16.0" y="471.0" font-size="13.0" fill="#94a3b8">Graphs, vLLM, CTranslate2</text>
   <text x="16.0" y="488.0" font-size="13.0" fill="#94a3b8">* Pre-port CUDA C++ engine; refresh pending</text>

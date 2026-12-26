@@ -34,6 +34,6 @@
   <rect x="16.0" y="296.5" width="150.6" height="7.0" rx="3" fill="#0f766e"/>
   <rect x="16.0" y="305.5" width="354.0" height="7.0" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="305.5" width="354.0" height="7.0" rx="3" fill="#475569"/>
-  <rect x="16.0" y="618.0" width="354.0" height="36.0" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.9"/>
-  <text x="193.0" y="641.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#334155">Alien 0.43x-0.76x the libpng time</text>
+  <rect x="16.0" y="618.0" width="354.0" height="36.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="641.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien 0.43x-0.76x the libpng time</text>
 </svg>

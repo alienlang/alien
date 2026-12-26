@@ -18,7 +18,7 @@
 
   ;; Maps canonical light-mode benchmark SVG hex tokens to accessible GitHub Dark Mode colors.
   (def- dark-hex-map ()
-    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
       "#ffffff" "#0d1117")
       "#f6f8fa" "#161b22")
       "#d0d7de" "#30363d")
@@ -37,7 +37,8 @@
       "#d97706" "#fbbf24")
       "#16a34a" "#4ade80")
       "#be185d" "#f472b6")
-      "#4f46e5" "#818cf8"))
+      "#4f46e5" "#818cf8")
+      "#7c3aed" "#a78bfa"))
 
   ;; Tests whether byte b is an ASCII hexadecimal digit (0-9, a-f, A-F).
   (def- hex-byte-p (b)
@@ -452,7 +453,7 @@
            (a-disp (if both-ms (sub as 0 (fx- (len as) 3)) as))
            (plain (cat a-disp " vs " ps))
            (xml (cat "<tspan font-weight=\"700\" fill=\"" (arm-color "alien_pure") "\">" (xesc a-disp)
-                     "</tspan> vs <tspan font-weight=\"600\" fill=\"" (arm-color "rust_o0") "\">"
+                     "</tspan> vs <tspan font-weight=\"600\" fill=\"" (arm-color "ml_pytorch") "\">"
                      (xesc ps) "</tspan>")))
       (cons plain xml)))
 
@@ -527,7 +528,7 @@
                (acc3 (if (and (pos-f64-p pv) (pos-f64-p vmax))
                        (let ((pw (bsvg/exact-bar-width (f64* (f64/ pv vmax) 354.0) 354.0)))
                          (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty2) "\" width=\"" (fmt1 pw)
-                                    "\" height=\"7.5\" rx=\"3.5\" fill=\"" (arm-color "rust_o0") "\"/>")
+                                    "\" height=\"7.5\" rx=\"3.5\" fill=\"" (arm-color "ml_pytorch") "\"/>")
                                acc2))
                        acc2)))
           (cons (f64+ ty2 27.5) acc3)))))

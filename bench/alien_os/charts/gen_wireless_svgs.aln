@@ -62,15 +62,15 @@
 
 ;; Render one complete Light or Dark SVG chart from decoded wireless results JSON.
 (def- render-svg ((doc map) (dark bool)) -> str
-  (let* ((bg (if dark "#0d1117" "#f6f8fa"))
+  (let* ((bg (if dark "#161b22" "#f6f8fa"))
          (border (if dark "#30363d" "#d0d7de"))
-         (fg (if dark "#e6edf3" "#1f2328"))
-         (muted (if dark "#8b949e" "#57606a"))
+         (fg (if dark "#f0f6fc" "#1f2328"))
+         (muted (if dark "#94a3b8" "#57606a"))
          (track (if dark "#21262d" "#eaeef2"))
          (teal (if dark "#2dd4bf" "#0f766e"))
          (blue (if dark "#38bdf8" "#0284c7"))
-         (box-bg (if dark "#0f2e2b" "#ccfbf1"))
-         (box-bd (if dark "#115e59" "#5eead4"))
+         (box-bg (if dark "#0f3d3b" "#ccfbf1"))
+         (box-bd (if dark "#14b8a6" "#5eead4"))
          (dk (get doc "decision_kernel"))
          (co (get doc "codecs"))
          (r-wifi (as-f64 (get (find-row dk "os_wl_wifi_auth_ok_accept") "batch_mean_p50_ns")))

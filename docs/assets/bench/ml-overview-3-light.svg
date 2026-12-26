@@ -5,75 +5,75 @@
   <rect x="2.0" y="2.0" width="382.0" height="682.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">LLM Training: Speed, Startup, VRAM</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Geomean vs chunked-loss torch.compile</text>
-  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Amber tick = PyTorch 1.0x | Higher is better</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Tick = PyTorch 1.0x | Higher is better</text>
   <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#57606a">Training throughput, range, (n) cells | WIP</text>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#1f2328">A100 BF16 (5)</text>
   <text x="318.0" y="110.0" text-anchor="end" font-size="13.0" fill="#57606a">0.997x-1.08x</text>
   <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.04x</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="275.4" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="117.0" width="275.4" height="11.0" rx="4" fill="#4f46e5"/>
   <rect x="278.4" y="115.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="279.4" y="115.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="279.4" y="115.0" width="2.0" height="15.0" fill="#475569"/>
   <text x="16.0" y="145.0" font-size="14.5" font-weight="600" fill="#1f2328">H100 BF16 (5)</text>
   <text x="318.0" y="145.0" text-anchor="end" font-size="13.0" fill="#57606a">1.006x-1.10x</text>
   <text x="370.0" y="145.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.06x</text>
   <rect x="16.0" y="152.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="152.0" width="279.8" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="152.0" width="279.8" height="11.0" rx="4" fill="#0284c7"/>
   <rect x="278.4" y="150.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="279.4" y="150.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="279.4" y="150.0" width="2.0" height="15.0" fill="#475569"/>
   <text x="16.0" y="180.0" font-size="14.5" font-weight="600" fill="#1f2328">H100 FP8, torchao (5)</text>
   <text x="318.0" y="180.0" text-anchor="end" font-size="13.0" fill="#57606a">1.09x-1.20x</text>
   <text x="370.0" y="180.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.15x</text>
   <rect x="16.0" y="187.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="187.0" width="303.4" height="11.0" rx="4" fill="#0f766e"/>
   <rect x="278.4" y="185.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="279.4" y="185.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="279.4" y="185.0" width="2.0" height="15.0" fill="#475569"/>
   <line x1="16.0" y1="203.0" x2="370.0" y2="203.0" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,2"/>
   <text x="16.0" y="220.0" font-size="13.0" font-style="italic" fill="#57606a">Cold start, empty cache (own scale)</text>
   <text x="16.0" y="242.0" font-size="14.5" font-weight="600" fill="#1f2328">A100 BF16 (5)</text>
   <text x="318.0" y="242.0" text-anchor="end" font-size="13.0" fill="#57606a">12.6x-62.7x</text>
   <text x="370.0" y="242.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">36.4x</text>
   <rect x="16.0" y="249.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="249.0" width="169.5" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="249.0" width="169.5" height="11.0" rx="4" fill="#4f46e5"/>
   <rect x="18.7" y="247.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="19.7" y="247.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="19.7" y="247.0" width="2.0" height="15.0" fill="#475569"/>
   <text x="16.0" y="277.0" font-size="14.5" font-weight="600" fill="#1f2328">H100 BF16 (5)</text>
   <text x="318.0" y="277.0" text-anchor="end" font-size="13.0" fill="#57606a">12.5x-85.8x</text>
   <text x="370.0" y="277.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">40.4x</text>
   <rect x="16.0" y="284.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="284.0" width="188.2" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="284.0" width="188.2" height="11.0" rx="4" fill="#0284c7"/>
   <rect x="18.7" y="282.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="19.7" y="282.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="19.7" y="282.0" width="2.0" height="15.0" fill="#475569"/>
   <text x="16.0" y="312.0" font-size="14.5" font-weight="600" fill="#1f2328">H100 FP8, torchao (5)</text>
   <text x="318.0" y="312.0" text-anchor="end" font-size="13.0" fill="#57606a">18.2x-187x</text>
   <text x="370.0" y="312.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">76.0x</text>
   <rect x="16.0" y="319.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="319.0" width="354.0" height="11.0" rx="4" fill="#0f766e"/>
   <rect x="18.7" y="317.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="19.7" y="317.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="19.7" y="317.0" width="2.0" height="15.0" fill="#475569"/>
   <line x1="16.0" y1="335.0" x2="370.0" y2="335.0" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,2"/>
   <text x="16.0" y="352.0" font-size="13.0" font-style="italic" fill="#57606a">Reserved VRAM saving, PyTorch / Alien | WIP</text>
   <text x="16.0" y="374.0" font-size="14.5" font-weight="600" fill="#1f2328">A100 BF16 (5)</text>
   <text x="318.0" y="374.0" text-anchor="end" font-size="13.0" fill="#57606a">0.98x-1.68x</text>
   <text x="370.0" y="374.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.30x</text>
   <rect x="16.0" y="381.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="381.0" width="343.4" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="381.0" width="343.4" height="11.0" rx="4" fill="#4f46e5"/>
   <rect x="278.4" y="379.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="279.4" y="379.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="279.4" y="379.0" width="2.0" height="15.0" fill="#475569"/>
   <text x="16.0" y="409.0" font-size="14.5" font-weight="600" fill="#1f2328">H100 BF16 (5)</text>
   <text x="318.0" y="409.0" text-anchor="end" font-size="13.0" fill="#57606a">0.98x-1.68x</text>
   <text x="370.0" y="409.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.34x</text>
   <rect x="16.0" y="416.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="416.0" width="354.0" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="416.0" width="354.0" height="11.0" rx="4" fill="#0284c7"/>
   <rect x="278.4" y="414.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="279.4" y="414.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="279.4" y="414.0" width="2.0" height="15.0" fill="#475569"/>
   <text x="16.0" y="444.0" font-size="14.5" font-weight="600" fill="#1f2328">H100 FP8, torchao (5)</text>
   <text x="318.0" y="444.0" text-anchor="end" font-size="13.0" fill="#57606a">1.007x-1.15x</text>
   <text x="370.0" y="444.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.05x</text>
   <rect x="16.0" y="451.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="451.0" width="277.6" height="11.0" rx="4" fill="#0f766e"/>
   <rect x="278.4" y="449.0" width="4.0" height="15.0" fill="#f6f8fa"/>
-  <rect x="279.4" y="449.0" width="2.0" height="15.0" fill="#d97706"/>
+  <rect x="279.4" y="449.0" width="2.0" height="15.0" fill="#475569"/>
   <text x="16.0" y="481.0" font-size="13.0" fill="#57606a">Speed vs PyTorch&#39;s faster loss: A100 1.03x,</text>
   <text x="16.0" y="498.0" font-size="13.0" fill="#57606a">H100 1.04x, H100 FP8 1.13x</text>
   <text x="16.0" y="515.0" font-size="13.0" fill="#57606a">All 15 vs faster loss: 0.98x-1.19x (WIP)</text>

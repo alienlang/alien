@@ -21,7 +21,7 @@
     "#0f766e" "#2dd4bf")
     "#ccfbf1" "#0f3d3b")
     "#5eead4" "#14b8a6")
-    "#d97706" "#fbbf24")
+    "#b45309" "#f59e0b")
     "#ffffff" "#0d1117"))
 
 ;; Single-pass 7-byte #rrggbb token remapper from Light SVG to Dark SVG (100% tail-recursive).
@@ -88,11 +88,11 @@
       "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">" label "</text>\n"
       "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\"#57606a\">"
       "<tspan font-weight=\"700\" fill=\"#0f766e\">" (fmt-num a) "</tspan> vs "
-      "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-num b) " " unit "</tspan></text>\n"
+      "<tspan font-weight=\"600\" fill=\"#b45309\">" (fmt-num b) " " unit "</tspan></text>\n"
       "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
       "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
       "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"" wa "\" height=\"7.5\" rx=\"3.5\" fill=\"#0f766e\"/>\n"
-      "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" wb "\" height=\"7.5\" rx=\"3.5\" fill=\"#d97706\"/>\n")))
+      "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" wb "\" height=\"7.5\" rx=\"3.5\" fill=\"#b45309\"/>\n")))
 
 ;; Emit dual rows recursively (each row scaled by log1p when log-scale=t so 100x+ gaps remain visible).
 (def- emit-dual-rows ((rows (list any)) (mx f64) (y f64) (stride f64) (per-row-scale bool) (acc (list str))) -> str
@@ -114,11 +114,11 @@
                               "  <text x=\"16.0\" y=\"" ys "\" font-size=\"14.5\" font-weight=\"700\" fill=\"#1f2328\">" (at r 0) "</text>\n"
                               "  <text x=\"370.0\" y=\"" ys "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\"#57606a\">"
                               "<tspan font-weight=\"700\" fill=\"#0f766e\">" (fmt-num a) "</tspan> / "
-                              "<tspan font-weight=\"600\" fill=\"#d97706\">" (fmt-num b) " KiB</tspan></text>\n"
+                              "<tspan font-weight=\"600\" fill=\"#b45309\">" (fmt-num b) " KiB</tspan></text>\n"
                               "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
                               "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\"#eaeef2\"/>\n"
                               "  <rect x=\"16.0\" y=\"" yb1 "\" width=\"" (bar-w a mx) "\" height=\"7.5\" rx=\"3.5\" fill=\"#0f766e\"/>\n"
-                              "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" (bar-w b mx) "\" height=\"7.5\" rx=\"3.5\" fill=\"#d97706\"/>\n")
+                              "  <rect x=\"16.0\" y=\"" yb2 "\" width=\"" (bar-w b mx) "\" height=\"7.5\" rx=\"3.5\" fill=\"#b45309\"/>\n")
                             acc)))))
 
 ;; Wrap body SVG elements in a 386xH Light card with iPhone-13-readable font floors.

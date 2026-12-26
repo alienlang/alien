@@ -1,39 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 358 528" width="358" height="528">
-<rect width="358" height="528" rx="10" fill="#ffffff"/>
-<text x="12" y="26" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#1f2328">AlienVLM on H100-95GB (sm_90a)</text>
-<text x="12" y="46" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" fill="#59636e">Native WGMMA/TMA FA3 + FP8 GEMV &amp; BF16 E2E</text>
-<line x1="12" y1="58" x2="346" y2="58" stroke="#eaeef2" stroke-width="1"/>
-<text x="12" y="84" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">FA3 vs FA2 Latency S=2065 (ms)</text>
-<rect x="12" y="92" width="122" height="15" rx="3" fill="#1a7f37"/>
-<text x="141" y="104" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">FA3 0.182 (1.53x)</text>
-<rect x="12" y="115" width="186" height="15" rx="3" fill="#8c959f"/>
-<text x="205" y="127" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">FA2 0.278</text>
-<text x="12" y="156" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">FA3 Throughput (TFLOPS, higher)</text>
-<rect x="12" y="164" width="186" height="15" rx="3" fill="#1a7f37"/>
-<text x="205" y="176" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">S=2065 168.0</text>
-<rect x="12" y="187" width="166" height="15" rx="3" fill="#1a7f37"/>
-<text x="185" y="199" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">S=1399 150.1</text>
-<rect x="12" y="210" width="128" height="15" rx="3" fill="#0969da"/>
-<text x="147" y="222" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">S=1054 115.3</text>
-<text x="12" y="251" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">7B Decode GEMV Ceiling (tok/s)</text>
-<rect x="12" y="259" width="186" height="15" rx="3" fill="#1a7f37"/>
-<text x="205" y="271" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">FP8 kern 265.9</text>
-<rect x="12" y="282" width="111" height="15" rx="3" fill="#8c959f"/>
-<text x="130" y="294" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">BF16 kern 159.1</text>
-<text x="12" y="323" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">H100 E2E BF16 TTFT (ms)</text>
-<rect x="12" y="331" width="37" height="15" rx="3" fill="#1a7f37"/>
-<text x="56" y="343" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">W1 448: 17.0</text>
-<rect x="12" y="354" width="110" height="15" rx="3" fill="#0969da"/>
-<text x="129" y="366" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">W4 4x448: 50.4</text>
-<rect x="12" y="377" width="133" height="15" rx="3" fill="#0969da"/>
-<text x="152" y="389" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">W2 1024: 61.0</text>
-<rect x="12" y="400" width="186" height="15" rx="3" fill="#8c959f"/>
-<text x="205" y="412" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">W3 1024x1536: 85.0</text>
-<text x="12" y="441" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">H100 Vision Throughput (img/s)</text>
-<rect x="12" y="449" width="186" height="15" rx="3" fill="#1a7f37"/>
-<text x="205" y="461" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">SigLIP B=16 616.6</text>
-<rect x="12" y="472" width="98" height="15" rx="3" fill="#0969da"/>
-<text x="117" y="484" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">Qwen B=8 325.8</text>
-<rect x="12" y="495" width="93" height="15" rx="3" fill="#8c959f"/>
-<text x="112" y="507" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">SigLIP B=1 308.2</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 584" width="390" height="584" role="img" aria-label="AlienVLM on H100-95GB (sm_90a)">
+  <title>AlienVLM on H100-95GB (sm_90a)</title>
+  <desc>AlienVLM on H100-95GB (sm_90a): Native WGMMA/TMA FA3, FP8 GEMV, BF16 E2E TTFT, and vision throughput.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="580.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">AlienVLM on H100-95GB (sm_90a)</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Native WGMMA/TMA FA3 + FP8 GEMV &amp; BF16 E2E</text>
+  <line x1="16.0" y1="60.0" x2="370.0" y2="60.0" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="84.0" font-size="14.5" font-weight="700" fill="#1f2328">FA3 vs FA2 Latency S=2065 (ms)</text>
+  <rect x="16.0" y="92.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="92.0" width="128.3" height="14.0" rx="4" fill="#0f766e"/>
+  <text x="220.0" y="103.5" font-size="13.5" font-weight="700" fill="#0f766e">FA3 0.182 (1.53x)</text>
+  <rect x="16.0" y="114.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="114.0" width="196.0" height="14.0" rx="4" fill="#475569"/>
+  <text x="220.0" y="125.5" font-size="13.5" font-weight="600" fill="#57606a">FA2 0.278</text>
+  <text x="16.0" y="156.0" font-size="14.5" font-weight="700" fill="#1f2328">FA3 Throughput (TFLOPS, higher)</text>
+  <rect x="16.0" y="164.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="164.0" width="196.0" height="14.0" rx="4" fill="#0f766e"/>
+  <text x="220.0" y="175.5" font-size="13.5" font-weight="700" fill="#0f766e">S=2065 168.0</text>
+  <rect x="16.0" y="186.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="186.0" width="175.1" height="14.0" rx="4" fill="#0284c7"/>
+  <text x="220.0" y="197.5" font-size="13.5" font-weight="600" fill="#57606a">S=1399 150.1</text>
+  <rect x="16.0" y="208.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="208.0" width="134.5" height="14.0" rx="4" fill="#4f46e5"/>
+  <text x="220.0" y="219.5" font-size="13.5" font-weight="600" fill="#57606a">S=1054 115.3</text>
+  <text x="16.0" y="250.0" font-size="14.5" font-weight="700" fill="#1f2328">7B Decode GEMV Ceiling (tok/s)</text>
+  <rect x="16.0" y="258.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="258.0" width="196.0" height="14.0" rx="4" fill="#0f766e"/>
+  <text x="220.0" y="269.5" font-size="13.5" font-weight="700" fill="#0f766e">FP8 kern 265.9</text>
+  <rect x="16.0" y="280.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="280.0" width="117.3" height="14.0" rx="4" fill="#b45309"/>
+  <text x="220.0" y="291.5" font-size="13.5" font-weight="600" fill="#57606a">BF16 kern 159.1</text>
+  <text x="16.0" y="322.0" font-size="14.5" font-weight="700" fill="#1f2328">H100 E2E BF16 TTFT (ms)</text>
+  <rect x="16.0" y="330.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="330.0" width="39.2" height="14.0" rx="4" fill="#0f766e"/>
+  <text x="220.0" y="341.5" font-size="13.5" font-weight="700" fill="#0f766e">W1 448: 17.0</text>
+  <rect x="16.0" y="352.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="352.0" width="116.2" height="14.0" rx="4" fill="#0284c7"/>
+  <text x="220.0" y="363.5" font-size="13.5" font-weight="600" fill="#57606a">W4 4x448: 50.4</text>
+  <rect x="16.0" y="374.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="374.0" width="140.7" height="14.0" rx="4" fill="#4f46e5"/>
+  <text x="220.0" y="385.5" font-size="13.5" font-weight="600" fill="#57606a">W2 1024: 61.0</text>
+  <rect x="16.0" y="396.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="396.0" width="196.0" height="14.0" rx="4" fill="#7c3aed"/>
+  <text x="220.0" y="407.5" font-size="13.5" font-weight="600" fill="#57606a">W3 1024x1536: 85.0</text>
+  <text x="16.0" y="438.0" font-size="14.5" font-weight="700" fill="#1f2328">H100 Vision Throughput (img/s)</text>
+  <rect x="16.0" y="446.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="446.0" width="196.0" height="14.0" rx="4" fill="#0f766e"/>
+  <text x="220.0" y="457.5" font-size="13.5" font-weight="700" fill="#0f766e">SigLIP B=16 616.6</text>
+  <rect x="16.0" y="468.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="468.0" width="103.6" height="14.0" rx="4" fill="#0284c7"/>
+  <text x="220.0" y="479.5" font-size="13.5" font-weight="600" fill="#57606a">Qwen B=8 325.8</text>
+  <rect x="16.0" y="490.0" width="196.0" height="14.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="490.0" width="98.0" height="14.0" rx="4" fill="#475569"/>
+  <text x="220.0" y="501.5" font-size="13.5" font-weight="600" fill="#57606a">SigLIP B=1 308.2</text>
+  <rect x="16.0" y="520.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="539.0" text-anchor="middle" font-size="13.1" font-weight="700" fill="#0f766e">1.53x FA3 vs FA2 · 265.9 tok/s FP8 GEMV</text>
+  <text x="193.0" y="558.0" text-anchor="middle" font-size="13.1" font-weight="700" fill="#0f766e">616.6 img/s ViT · bench/ml/vlm/results.json</text>
 </svg>

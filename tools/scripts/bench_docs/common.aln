@@ -48,7 +48,7 @@
       ((equal ak "node") "#16a34a")
       ((equal ak "erlang") "#be185d")
       ((equal ak "python") "#4f46e5")
-      ((equal ak "ml_pytorch") "#d97706")
+      ((equal ak "ml_pytorch") "#b45309")
       ((equal ak "ml_q8") "#0284c7")
       ((equal ak "ml_q4") "#14b8a6")
       (t "#57606a")))

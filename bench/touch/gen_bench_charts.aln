@@ -21,6 +21,7 @@
   (title str)
   (sub str)
   (desc str)
+  (badge str)
   (rows (list BarRow)))
 
 (def- svg-esc-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -45,6 +46,22 @@
 
 (def- jget (obj k)
   (if (mapp obj) (get obj k) nil))
+
+(def- req-pos-f64 (v (lbl str)) -> f64
+  (let ((x (cond ((f64p v) v) ((fixnump v) (f64 v)) (t -1.0))))
+    (if (f64> x 0.0) x (error (cat "gen_bench_charts: missing/non-positive metric: " lbl)))))
+
+(def- f64-min ((a f64) (b f64)) -> f64
+  (if (f64< b a) b a))
+
+(def- f64-max ((a f64) (b f64)) -> f64
+  (if (f64> b a) b a))
+
+(def- vs-c11-tag ((al f64) (c11 f64) (ratio-p bool)) -> str
+  (cond
+    ((and ratio-p (f64< al c11)) (cat " (" (fmt-dec2 (jnum-x100 (f64/ c11 al))) "x C11)"))
+    ((f64< al c11) " (beats C11)")
+    (t "")))
 
 (def- jnum-x10 (v) -> i64
   (cond
@@ -72,10 +89,13 @@
 (def- bar-color ((accent str) (dark bool)) -> str
   (cond
     ((equal accent "teal") (if dark "#2dd4bf" "#0f766e"))
+    ((equal accent "sky") (if dark "#38bdf8" "#0284c7"))
     ((equal accent "indigo") (if dark "#818cf8" "#4f46e5"))
-    ((equal accent "amber") (if dark "#f59e0b" "#d97706"))
-    ((equal accent "rose") (if dark "#fb7185" "#e11d48"))
-    (t (if dark "#94a3b8" "#64748b"))))
+    ((equal accent "amber") (if dark "#f59e0b" "#b45309"))
+    ((equal accent "green") (if dark "#4ade80" "#16a34a"))
+    ((equal accent "rose") (if dark "#f472b6" "#be185d"))
+    ((equal accent "violet") (if dark "#a78bfa" "#7c3aed"))
+    (t (if dark "#94a3b8" "#475569"))))
 
 (def- render-rows ((rs (list BarRow)) (y i64) (dark bool) (acc str)) -> str
   (if (null rs)
@@ -108,14 +128,19 @@
 
 (def- render-card ((sp ChartSpec) (dark bool)) -> str
   (let* ((n (len (chartspec-rows sp)))
-         (h (+ 84 (* n 42)))
+         (by (+ 78 (* n 42)))
+         (h (+ by 52))
          (bg (if dark "#161b22" "#f6f8fa"))
          (bd (if dark "#30363d" "#d0d7de"))
          (fg (if dark "#f0f6fc" "#1f2328"))
          (subc (if dark "#94a3b8" "#57606a"))
+         (bbg (if dark "#0f3d3b" "#ccfbf1"))
+         (bst (if dark "#14b8a6" "#5eead4"))
+         (bfg (if dark "#2dd4bf" "#0f766e"))
          (title (svg-esc (chartspec-title sp)))
          (sub (svg-esc (chartspec-sub sp)))
-         (desc (svg-esc (chartspec-desc sp))))
+         (desc (svg-esc (chartspec-desc sp)))
+         (badge (svg-esc (chartspec-badge sp))))
     (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h)
          "\" width=\"390\" height=\"" (str h) "\" role=\"img\" aria-label=\"" title "\">\n"
          "  <title>" title "</title>\n"
@@ -126,6 +151,8 @@
          "  <text x=\"16.0\" y=\"30.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" fg "\">" title "</text>\n"
          "  <text x=\"16.0\" y=\"50.0\" font-size=\"13.0\" fill=\"" subc "\">" sub "</text>\n"
          (render-rows (chartspec-rows sp) 78 dark "")
+         "  <rect x=\"16.0\" y=\"" (str by) ".0\" width=\"354.0\" height=\"36.0\" rx=\"6\" fill=\"" bbg "\" stroke=\"" bst "\" stroke-width=\"0.9\"/>\n"
+         "  <text x=\"193.0\" y=\"" (str (+ by 23)) ".0\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\"" bfg "\">" badge "</text>\n"
          "</svg>\n")))
 
 (def- build-specs (doc) -> (list ChartSpec)
@@ -146,86 +173,114 @@
                "Live Device Hot Reload (ms)"
                "Diff reload vs native rebuild (lower wins)"
                "Live Android 15 and iPhone 17 Pro iOS 26.2 differential hot reload vs Native Android and SwiftUI."
+               (cat (fmt-dec1 and-x) "x vs Android Native · " (fmt-dec1 ios-x) "x vs SwiftUI")
                (list
                  (make-barrow "Android 15 Alien" (cat (fmt-dec2 and-rel) " ms (" (fmt-dec1 and-x) "x)") 40 "teal")
-                 (make-barrow "iOS Core Diff" (cat (fmt-dec2 ios-core) " ms (735 B)") 35 "teal")
+                 (make-barrow "iOS Core Diff" (cat (fmt-dec2 ios-core) " ms (735 B)") 35 "sky")
                  (make-barrow "iOS 26.2 Alien" (cat (fmt-dec2 ios-rel) " ms (" (fmt-dec1 ios-x) "x)") 55 "teal")
                  (make-barrow "iOS SwiftUI" (cat (fmt-dec1 ios-sw) " ms (reset)") (clamp-pct ios-sw and-nat) "amber")
                  (make-barrow "Android Native" (cat (fmt-dec1 and-nat) " ms (reset)") 1000 "rose"))))
          ;; Chart 2: Live 10K-Photo Feed Scroll & Gesture p50 (us, 16,667 us = 60 FPS)
-         (ig (jnum-x10 (jget ios "alien_touch_p50_us")))
-         (is (jnum-x10 (jget ios "alien_scroll_p50_us")))
-         (ag (jnum-x10 (jget and15 "alien_touch_p50_us")))
-         (as (jnum-x10 (jget and15 "alien_scroll_p50_us")))
+         (ig-f (req-pos-f64 (jget ios "alien_touch_p50_us") "ios.alien_touch_p50_us"))
+         (is-f (req-pos-f64 (jget ios "alien_scroll_p50_us") "ios.alien_scroll_p50_us"))
+         (ag-f (req-pos-f64 (jget and15 "alien_touch_p50_us") "and15.alien_touch_p50_us"))
+         (as-f (req-pos-f64 (jget and15 "alien_scroll_p50_us") "and15.alien_scroll_p50_us"))
+         (ig (jnum-x10 ig-f))
+         (is (jnum-x10 is-f))
+         (ag (jnum-x10 ag-f))
+         (as (jnum-x10 as-f))
+         (max-p50 (jnum-x10 (f64-max (f64-max ig-f is-f) (f64-max ag-f as-f))))
          (c2 (make-chartspec "touch-2"
                "Live 10K Feed Latency (us p50)"
                "iPhone 17 Pro & Android 15 vs 16.7 ms frame"
                "Live 60 FPS scroll and pinch/heart gesture p50 latency on iOS 26.2 and Android 15."
+               (cat "Max p50 " (fmt-dec1 max-p50) " us vs 16,667 us (60 FPS)")
                (list
                  (make-barrow "iOS Gesture p50" (cat (fmt-dec1 ig) " us") (clamp-pct ig 10000) "teal")
                  (make-barrow "iOS 10K Scroll" (cat (fmt-dec1 is) " us") (clamp-pct is 10000) "indigo")
-                 (make-barrow "Android Gesture" (cat (fmt-dec1 ag) " us") (clamp-pct ag 10000) "teal")
-                 (make-barrow "Android Scroll" (cat (fmt-dec1 as) " us") (clamp-pct as 10000) "indigo"))))
-         ;; Chart 3: Direct Native ARM64 AOT Milestone 7 (6/6 clean sweep vs Clang -O2 on Apple M1!)
-         (w1-m7 (jnum-x100 (jget (jget m7u "w1_flex500") "a64")))
-         (w1-c11 (jnum-x100 (jget (jget m7u "w1_flex500") "c11_o2")))
-         (w1-vm (jnum-x100 (jget (jget m7u "w1_flex500") "vm")))
-         (w2-m7 (jnum-x100 (jget (jget m7u "w2_diff1k") "a64")))
-         (w2-c11 (jnum-x100 (jget (jget m7u "w2_diff1k") "c11_o2")))
-         (ap-m7 (jnum-x100 (jget (jget m7u "alienpic_3screen") "a64")))
-         (ap-c11 (jnum-x100 (jget (jget m7u "alienpic_3screen") "c11_o2")))
+                 (make-barrow "Android Gesture" (cat (fmt-dec1 ag) " us") (clamp-pct ag 10000) "sky")
+                 (make-barrow "Android Scroll" (cat (fmt-dec1 as) " us") (clamp-pct as 10000) "violet"))))
+         ;; Chart 3: Direct Native ARM64 AOT Milestone 7 vs Clang -O2 on Apple M1
+         (cnt-m7-f (req-pos-f64 (jget (jget m7u "counter") "a64") "m7.counter.a64"))
+         (cnt-c11-f (req-pos-f64 (jget (jget m7u "counter") "c11_o2") "m7.counter.c11_o2"))
+         (w1-m7-f (req-pos-f64 (jget (jget m7u "w1_flex500") "a64") "m7.w1_flex500.a64"))
+         (w1-c11-f (req-pos-f64 (jget (jget m7u "w1_flex500") "c11_o2") "m7.w1_flex500.c11_o2"))
+         (w1-vm-f (req-pos-f64 (jget (jget m7u "w1_flex500") "vm") "m7.w1_flex500.vm"))
+         (w2-m7-f (req-pos-f64 (jget (jget m7u "w2_diff1k") "a64") "m7.w2_diff1k.a64"))
+         (w2-c11-f (req-pos-f64 (jget (jget m7u "w2_diff1k") "c11_o2") "m7.w2_diff1k.c11_o2"))
+         (w4-m7-f (req-pos-f64 (jget (jget m7u "w4_bump10k") "a64") "m7.w4_bump10k.a64"))
+         (w4-c11-f (req-pos-f64 (jget (jget m7u "w4_bump10k") "c11_o2") "m7.w4_bump10k.c11_o2"))
+         (w5-m7-f (req-pos-f64 (jget (jget m7u "w5_chat60") "a64") "m7.w5_chat60.a64"))
+         (w5-c11-f (req-pos-f64 (jget (jget m7u "w5_chat60") "c11_o2") "m7.w5_chat60.c11_o2"))
+         (ap-m7-f (req-pos-f64 (jget (jget m7u "alienpic_3screen") "a64") "m7.alienpic.a64"))
+         (ap-c11-f (req-pos-f64 (jget (jget m7u "alienpic_3screen") "c11_o2") "m7.alienpic.c11_o2"))
+         (w1-m7 (jnum-x100 w1-m7-f))
+         (w1-c11 (jnum-x100 w1-c11-f))
+         (w1-vm (jnum-x100 w1-vm-f))
+         (w2-m7 (jnum-x100 w2-m7-f))
+         (w2-c11 (jnum-x100 w2-c11-f))
+         (ap-m7 (jnum-x100 ap-m7-f))
+         (ap-c11 (jnum-x100 ap-c11-f))
+         (m7-wins (+ (if (f64< cnt-m7-f cnt-c11-f) 1 0)
+                     (+ (if (f64< w1-m7-f w1-c11-f) 1 0)
+                        (+ (if (f64< w2-m7-f w2-c11-f) 1 0)
+                           (+ (if (f64< w4-m7-f w4-c11-f) 1 0)
+                              (+ (if (f64< w5-m7-f w5-c11-f) 1 0)
+                                 (if (f64< ap-m7-f ap-c11-f) 1 0)))))))
          (c3 (make-chartspec "touch-3"
                "Direct ARM64 AOT M7 on M1 (us)"
-               "6/6 clean sweep vs Clang -O2 (zero clang)"
+               (cat (str m7-wins) "/6 vs Clang -O2 (zero clang)")
                "Live Apple Silicon M1 5-run median execution latency of zero-clang ARM64 M7 vs Clang C11 -O2."
+               (cat (str m7-wins) "/6 faster than Clang -O2 on Apple M1")
                (list
-                 (make-barrow "AlienPic ARM64 M7" (cat (fmt-dec2 ap-m7) " us (1.07x C11)") (clamp-pct ap-m7 ap-c11) "teal")
+                 (make-barrow "AlienPic ARM64 M7" (cat (fmt-dec2 ap-m7) " us" (vs-c11-tag ap-m7-f ap-c11-f t)) (clamp-pct ap-m7 ap-c11) "teal")
                  (make-barrow "AlienPic Clang -O2" (cat (fmt-dec2 ap-c11) " us") 1000 "slate")
-                 (make-barrow "W1 ARM64 M7" (cat (fmt-dec2 w1-m7) " us (beats C11)") (clamp-pct w1-m7 w1-vm) "teal")
+                 (make-barrow "W1 ARM64 M7" (cat (fmt-dec2 w1-m7) " us" (vs-c11-tag w1-m7-f w1-c11-f nil)) (clamp-pct w1-m7 w1-vm) "teal")
                  (make-barrow "W1 Clang -O2" (cat (fmt-dec2 w1-c11) " us") (clamp-pct w1-c11 w1-vm) "slate")
-                 (make-barrow "W2 ARM64 M7" (cat (fmt-dec2 w2-m7) " us (beats C11)") (clamp-pct w2-m7 w1-vm) "teal")
+                 (make-barrow "W2 ARM64 M7" (cat (fmt-dec2 w2-m7) " us" (vs-c11-tag w2-m7-f w2-c11-f nil)) (clamp-pct w2-m7 w1-vm) "teal")
                  (make-barrow "W2 Clang -O2" (cat (fmt-dec2 w2-c11) " us") (clamp-pct w2-c11 w1-vm) "slate"))))
-         ;; Chart 4: W1-W5 Engine Latency (best Alien arm #1 on 5/5 vs fastest V8 arm!)
-         (e1-a (let ((x (jnum-x10 (jget (jget (jget eng "w1") "alien-aot-release") "p50_us")))
-                     (y (jnum-x10 (jget (jget (jget eng "w1") "alien-native") "p50_us"))))
-                 (if (< y x) y x)))
-         (e1-j (let ((x (jnum-x10 (jget (jget (jget eng "w1") "js-boundary-v8-jit") "p50_us")))
-                     (y (jnum-x10 (jget (jget (jget eng "w1") "pure-js-v8-jit") "p50_us"))))
-                 (if (< y x) y x)))
-         (e2-a (let ((x (jnum-x10 (jget (jget (jget eng "w2") "alien-aot-release") "p50_us")))
-                     (y (jnum-x10 (jget (jget (jget eng "w2") "alien-native") "p50_us"))))
-                 (if (< y x) y x)))
-         (e2-j (let ((x (jnum-x10 (jget (jget (jget eng "w2") "js-boundary-v8-jit") "p50_us")))
-                     (y (jnum-x10 (jget (jget (jget eng "w2") "pure-js-v8-jit") "p50_us"))))
-                 (if (< y x) y x)))
-         (e3-a (let ((x (jnum-x100 (jget (jget (jget eng "w3") "alien-aot-release") "p50_us")))
-                     (y (jnum-x100 (jget (jget (jget eng "w3") "alien-native") "p50_us"))))
-                 (if (< y x) y x)))
-         (e3-p (let ((x (jnum-x100 (jget (jget (jget eng "w3") "js-boundary-v8-jit") "p50_us")))
-                     (y (jnum-x100 (jget (jget (jget eng "w3") "pure-js-v8-jit") "p50_us"))))
-                 (if (< y x) y x)))
-         (e4-a (let ((x (jnum-x100 (jget (jget (jget eng "w4") "alien-aot-release") "p50_us")))
-                     (y (jnum-x100 (jget (jget (jget eng "w4") "alien-native") "p50_us"))))
-                 (if (< y x) y x)))
-         (e4-p (let ((x (jnum-x100 (jget (jget (jget eng "w4") "js-boundary-v8-jit") "p50_us")))
-                     (y (jnum-x100 (jget (jget (jget eng "w4") "pure-js-v8-jit") "p50_us"))))
-                 (if (< y x) y x)))
-         (e5-a (let ((x (jnum-x10 (jget (jget (jget eng "w5") "alien-aot-release") "p50_us")))
-                     (y (jnum-x10 (jget (jget (jget eng "w5") "alien-native") "p50_us"))))
-                 (if (< y x) y x)))
-         (e5-p (let ((x (jnum-x10 (jget (jget (jget eng "w5") "js-boundary-v8-jit") "p50_us")))
-                     (y (jnum-x10 (jget (jget (jget eng "w5") "pure-js-v8-jit") "p50_us"))))
-                 (if (< y x) y x)))
+         ;; Chart 4: W1-W5 Engine Latency vs fastest V8 arm
+         (e1-af (f64-min (req-pos-f64 (jget (jget (jget eng "w1") "alien-aot-release") "p50_us") "w1.aot")
+                         (req-pos-f64 (jget (jget (jget eng "w1") "alien-native") "p50_us") "w1.nat")))
+         (e1-jf (f64-min (req-pos-f64 (jget (jget (jget eng "w1") "js-boundary-v8-jit") "p50_us") "w1.jsb")
+                         (req-pos-f64 (jget (jget (jget eng "w1") "pure-js-v8-jit") "p50_us") "w1.jsp")))
+         (e2-af (f64-min (req-pos-f64 (jget (jget (jget eng "w2") "alien-aot-release") "p50_us") "w2.aot")
+                         (req-pos-f64 (jget (jget (jget eng "w2") "alien-native") "p50_us") "w2.nat")))
+         (e2-jf (f64-min (req-pos-f64 (jget (jget (jget eng "w2") "js-boundary-v8-jit") "p50_us") "w2.jsb")
+                         (req-pos-f64 (jget (jget (jget eng "w2") "pure-js-v8-jit") "p50_us") "w2.jsp")))
+         (e3-af (f64-min (req-pos-f64 (jget (jget (jget eng "w3") "alien-aot-release") "p50_us") "w3.aot")
+                         (req-pos-f64 (jget (jget (jget eng "w3") "alien-native") "p50_us") "w3.nat")))
+         (e3-pf (f64-min (req-pos-f64 (jget (jget (jget eng "w3") "js-boundary-v8-jit") "p50_us") "w3.jsb")
+                         (req-pos-f64 (jget (jget (jget eng "w3") "pure-js-v8-jit") "p50_us") "w3.jsp")))
+         (e4-af (f64-min (req-pos-f64 (jget (jget (jget eng "w4") "alien-aot-release") "p50_us") "w4.aot")
+                         (req-pos-f64 (jget (jget (jget eng "w4") "alien-native") "p50_us") "w4.nat")))
+         (e4-pf (f64-min (req-pos-f64 (jget (jget (jget eng "w4") "js-boundary-v8-jit") "p50_us") "w4.jsb")
+                         (req-pos-f64 (jget (jget (jget eng "w4") "pure-js-v8-jit") "p50_us") "w4.jsp")))
+         (e5-af (f64-min (req-pos-f64 (jget (jget (jget eng "w5") "alien-aot-release") "p50_us") "w5.aot")
+                         (req-pos-f64 (jget (jget (jget eng "w5") "alien-native") "p50_us") "w5.nat")))
+         (e5-pf (f64-min (req-pos-f64 (jget (jget (jget eng "w5") "js-boundary-v8-jit") "p50_us") "w5.jsb")
+                         (req-pos-f64 (jget (jget (jget eng "w5") "pure-js-v8-jit") "p50_us") "w5.jsp")))
+         (e1-a (jnum-x10 e1-af)) (e1-j (jnum-x10 e1-jf))
+         (e2-a (jnum-x10 e2-af)) (e2-j (jnum-x10 e2-jf))
+         (e3-a (jnum-x100 e3-af)) (e3-p (jnum-x100 e3-pf))
+         (e4-a (jnum-x100 e4-af)) (e4-p (jnum-x100 e4-pf))
+         (e5-a (jnum-x10 e5-af)) (e5-p (jnum-x10 e5-pf))
+         (v8-wins (+ (if (f64< e1-af e1-jf) 1 0)
+                     (+ (if (f64< e2-af e2-jf) 1 0)
+                        (+ (if (f64< e3-af e3-pf) 1 0)
+                           (+ (if (f64< e4-af e4-pf) 1 0)
+                              (if (f64< e5-af e5-pf) 1 0))))))
          (c4 (make-chartspec "touch-4"
                "Engine W1-W5: AlienTouch vs V8"
-               "Best Alien arm #1 on 5/5 vs fastest V8 (p50 us)"
-               "Best AlienTouch engine arm #1 across W1-W5 workloads vs the fastest V8 JIT arm on each row."
+               (cat "Best Alien arm " (str v8-wins) "/5 vs fastest V8 (p50 us)")
+               "Best AlienTouch engine arm across W1-W5 workloads vs the fastest V8 JIT arm on each row."
+               (cat (str v8-wins) "/5 faster than fastest V8 JIT arm")
                (list
                  (make-barrow "W1 500-Node" (cat (fmt-dec1 e1-a) " vs " (fmt-dec1 e1-j) " us") (clamp-pct e1-a e1-j) "teal")
-                 (make-barrow "W2 1K-Diff" (cat (fmt-dec1 e2-a) " vs " (fmt-dec1 e2-j) " us") (clamp-pct e2-a e2-j) "teal")
-                 (make-barrow "W3 10K-Lazy" (cat (fmt-dec2 e3-a) " vs " (fmt-dec2 e3-p) " us") (clamp-pct e3-a e3-p) "teal")
-                 (make-barrow "W4 10K-Bump" (cat (fmt-dec2 e4-a) " vs " (fmt-dec2 e4-p) " us") (clamp-pct e4-a e4-p) "teal")
-                 (make-barrow "W5 60-Chat" (cat (fmt-dec1 e5-a) " vs " (fmt-dec1 e5-p) " us") (clamp-pct e5-a e5-p) "teal")))))
+                 (make-barrow "W2 1K-Diff" (cat (fmt-dec1 e2-a) " vs " (fmt-dec1 e2-j) " us") (clamp-pct e2-a e2-j) "sky")
+                 (make-barrow "W3 10K-Lazy" (cat (fmt-dec2 e3-a) " vs " (fmt-dec2 e3-p) " us") (clamp-pct e3-a e3-p) "indigo")
+                 (make-barrow "W4 10K-Bump" (cat (fmt-dec2 e4-a) " vs " (fmt-dec2 e4-p) " us") (clamp-pct e4-a e4-p) "violet")
+                 (make-barrow "W5 60-Chat" (cat (fmt-dec1 e5-a) " vs " (fmt-dec1 e5-p) " us") (clamp-pct e5-a e5-p) "green")))))
     (list c1 c2 c3 c4)))
 
 (def- emit-or-check ((sp ChartSpec) (out-dir str) (check-only bool)) -> i64 (!io !fs !fs-ro)

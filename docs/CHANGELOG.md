@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Unified benchmark chart visual design:** Standardized 170 light and dark benchmark SVGs and 18 `.aln` chart generators across ML overview, ML training, VLM, Rattle, AWFY, audio, embedded, OTel, media, touch, mobile DB, and OS onto the canonical card frame (`rx="10"`), track styling, Alien Teal accent, distinct canonical rival bar colors, and Teal callout footers while preserving all benchmark numbers.
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and
   AArch64, and `.aln` emitters build the `boot_x64` user entry, fault probes and `boot_probe` entry. Program headers

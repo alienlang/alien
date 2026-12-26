@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 336" width="390" height="336" role="img" aria-label="Direct ARM64 AOT M7 on M1 (us)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 382" width="390" height="382" role="img" aria-label="Direct ARM64 AOT M7 on M1 (us)">
   <title>Direct ARM64 AOT M7 on M1 (us)</title>
   <desc>Live Apple Silicon M1 5-run median execution latency of zero-clang ARM64 M7 vs Clang C11 -O2.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="332.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="2.0" y="2.0" width="382.0" height="378.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="30.0" font-size="16.5" font-weight="700" fill="#f0f6fc">Direct ARM64 AOT M7 on M1 (us)</text>
-  <text x="16.0" y="50.0" font-size="13.0" fill="#94a3b8">6/6 clean sweep vs Clang -O2 (zero clang)</text>
+  <text x="16.0" y="50.0" font-size="13.0" fill="#94a3b8">6/6 vs Clang -O2 (zero clang)</text>
   <text x="16.0" y="78.0" font-size="14.5" font-weight="700" fill="#f0f6fc">AlienPic ARM64 M7</text>
   <text x="370.0" y="78.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">13.96 us (1.07x C11)</text>
   <rect x="16.0" y="86.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
@@ -29,4 +29,6 @@
   <text x="370.0" y="288.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">76.59 us</text>
   <rect x="16.0" y="296.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="296.0" width="199.3" height="10.0" rx="4" fill="#94a3b8"/>
+  <rect x="16.0" y="330.0" width="354.0" height="36.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="193.0" y="353.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">6/6 faster than Clang -O2 on Apple M1</text>
 </svg>

@@ -13,7 +13,7 @@
   <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#94a3b8">C Codecs (jpeg/png/webp)</text>
   <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.43x</text>
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="134.0" width="40.7" height="11.0" rx="4" fill="#c084fc"/>
+  <rect x="16.0" y="134.0" width="40.7" height="11.0" rx="4" fill="#a78bfa"/>
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#94a3b8">C + CLI | 34 suites</text>
   <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2.20x</text>
   <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
@@ -25,7 +25,7 @@
   <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#94a3b8">OpenSSL 3.5 | 27 ops</text>
   <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.56x</text>
   <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="248.0" width="44.4" height="11.0" rx="4" fill="#fb7185"/>
+  <rect x="16.0" y="248.0" width="44.4" height="11.0" rx="4" fill="#f472b6"/>
   <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#94a3b8">Go (1.27) | 32 suites</text>
   <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">4.10x</text>
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
