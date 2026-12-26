@@ -5,9 +5,9 @@
 ;;;   fault-entry   uncaught error on main before any actor exists: status 1 and a diagnostic
 ;;;   fault-actors  the same error while CPU loops and parked actors are live
 ;;;   exit-actors   main returns 37 while the same actors are live
-;;; Nothing here can read MXCSR, the x87 control word, TIB bounds or the shadow stack. Those need
-;;; instrumented code, not a user program. This suite observes their effects: rounding, deep stacks after a
-;;; switch, and returns that must match their calls.
+;;; Nothing here can read MXCSR, the x87 control word, TIB bounds or the shadow stack. This program observes their
+;;; effects: rounding, deep stacks after a switch, and returns that must match their calls. The shadow and sentinel
+;;; builds of it (win64_acr_build.aln) check them directly.
 
 (import acr_supervisor :as sup)
 
@@ -182,8 +182,9 @@
 (def- plain-returns ((n i64)) -> i64
   (if (fx< n 2) n (fx+ (plain-returns (fx- n 1)) (plain-returns (fx- n 2)))))
 
-;; One full pass on one actor, reporting fixed counts to the parent.
+;; One full pass on one actor, reporting fixed counts to the parent. It starts once it is monitored.
 (def- abi-actor ((parent pid) (id i64)) (!actors !try)
+  (check "pass start" (equal (recv-timeout 20000) (cons 'ok 'go)))
   (let* ((me (self)) (peer (spawn echo-actor nil)) (log (spawn log-actor (list nil)))
          (rounds (sentinel-rounds me peer (fx* id 100003) 0 12))
          (depth (deep-frames me peer 400))
@@ -196,23 +197,29 @@
     (send parent (list 'abi-done id rounds depth vals))))
 
 ;; An error with cleanup on the actor's own stack must become one abnormal DOWN, not a process failure.
+;; Wait for the monitor first, or its notice could only say noproc.
 (def- crash-actor ((parent pid) (peer pid)) !actors
+  (check "crash start" (pairp (recv-timeout 20000)))
   (defer (send parent 'crash-cleaned))
   (raise-below (self) peer 30 "deliberate actor error"))
 
 ;; Start the crash and require its cleanup before its notice.
 (def- crash-check ((me pid)) -> bool !actors
-  (let* ((peer (spawn echo-actor nil)) (c (spawn crash-actor (list me peer))) (_m (monitor c))
+  (let* ((peer (spawn echo-actor nil)) (c (spawn crash-actor (list me peer))) (_m (monitor c)) (_g (send c 'go))
          (cleaned (recv-timeout 20000)) (down (recv-timeout 20000)) (extra (recv-timeout 50)))
     (send peer 'stop)
     (check "crash cleanup" (and (pairp cleaned) (eq (cdr cleaned) 'crash-cleaned)))
     (check "crash notice" (and (pairp down) (equal (cdr down) (list 'down c 'error))))
     (check "one crash notice" (null extra))))
 
-;; Spawn n independent passes. More actors than workers keeps every scheduler switching.
+;; Spawn n independent passes. More actors than workers keeps every scheduler switching. Windows can run the worker that
+;; a spawn wakes in place of main, for longer than a whole pass takes. Without the go, main would then monitor an actor
+;; that has already ended. With it, noproc can only mean that an actor was lost.
 (def- spawn-abi ((me pid) (i i64) (n i64)) -> bool (!actors !try)
   (if (fx>= i n) t
-    (progn (monitor (spawn abi-actor (list me i)))
+    (let ((p (spawn abi-actor (list me i))))
+      (monitor p)
+      (send p 'go)
       (spawn-abi me (fx+ i 1) n))))
 
 ;; Require one result and one normal DOWN per pass, and each id exactly once.

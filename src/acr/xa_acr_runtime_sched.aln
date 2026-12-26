@@ -1648,21 +1648,25 @@ noguard) (let* ((tc i64 (tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 1
 
 ;; Once control is back on the scheduler, serialize the park with mail, force and completion.
 ;; No direct slot or sticky hint can substitute for observing the active operation's done word.
+;; rt_acr_win_push_own_locked queues act on the calling scheduler under its lock. That scheduler picks next, so work of
+;; its own alone needs no thief. It returns one when the scheduler holds more: wake a sleeping peer after unlocking.
 (def- xa-acr-win-sched-park ()
   (xa-std-parse-lisp
-"(routine \"rt_acr_win_commit_park\" ((w i64) (act i64) (reason i64) (deadline i64)) -> () (attrs noguard)
-(let ((mlk i64 (+ act 64)) (ready i64 0)) (@spin mlk) (@spin w) (call-void \"rt_acr_timer_remove_locked\"
-w act) (@s act 128 0) (if (== reason 5) (progn (set! ready (call \"rt_acr_win_io_done_locked\" act)) (if (
-and (== ready 0) (> deadline 0)) (if (or (<= deadline (call \"rt_acr_now_ns\")) (== (call
-\"rt_acr_timer_insert_locked\" w act deadline) 0)) (set! ready 1) (@s act 128 deadline))) (if (== ready 0)
-(@sr act 16 5))) (if (== reason 1) (set! ready 1) (progn (if (or (!= (@l act 168) 0) (!= (@l act 224) 0) (
-!= (shr (@la act 152) 48) 0) (== (@la act 192) 2)) (set! ready 1)) (if (and (== ready 0) (> deadline 0)) (
-if (<= deadline (call \"rt_acr_now_ns\")) (progn (@s act 128 -1) (set! ready 1)) (if (== (call
-\"rt_acr_timer_insert_locked\" w act deadline) 0) (set! ready 1) (@s act 128 deadline)))) (if (== ready 0)
-(progn (@s act 120 (+ (@l act 120) 1)) (xchg i64 (i64->ptr act) 16 4) (if (!= (shr (@la act 152) 48) 0) (
-progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0) (set! ready 1)))))))) (@s w 88 0) (
-if (!= ready 0) (progn (@sr act 16 0) (call-void \"rt_acr_runq_push_locked\" w act))) (@unspin w) (@unspin
-mlk) (if (!= ready 0) (call-void \"rt_acr_wake_sleeping_peer\" w))))"))
+"(routine \"rt_acr_win_push_own_locked\" ((w i64) (act i64)) -> (i64) (attrs noguard) (@sr act 16 0) (
+call-void \"rt_acr_runq_push_locked\" w act) (let ((tc i64 (@l w 48))) (ret (if (and (== (@l w 152) 1) (>=
+(@la tc 127936) (@l tc 128000)) (== (@la tc 130304) 0)) 0 1)))) (routine \"rt_acr_win_commit_park\" ((w
+i64) (act i64) (reason i64) (deadline i64)) -> () (attrs noguard) (let ((mlk i64 (+ act 64)) (ready i64 0)
+) (@spin mlk) (@spin w) (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0) (if (== reason 5)
+(progn (set! ready (call \"rt_acr_win_io_done_locked\" act)) (if (and (== ready 0) (> deadline 0)) (if (or
+(<= deadline (call \"rt_acr_now_ns\")) (== (call \"rt_acr_timer_insert_locked\" w act deadline) 0)) (set!
+ready 1) (@s act 128 deadline))) (if (== ready 0) (@sr act 16 5))) (if (== reason 1) (set! ready 1) (progn
+(if (or (!= (@l act 168) 0) (!= (@l act 224) 0) (!= (shr (@la act 152) 48) 0) (== (@la act 192) 2)) (set!
+ready 1)) (if (and (== ready 0) (> deadline 0)) (if (<= deadline (call \"rt_acr_now_ns\")) (progn (@s act
+128 -1) (set! ready 1)) (if (== (call \"rt_acr_timer_insert_locked\" w act deadline) 0) (set! ready 1) (@s
+act 128 deadline)))) (if (== ready 0) (progn (@s act 120 (+ (@l act 120) 1)) (xchg i64 (i64->ptr act) 16 4
+) (if (!= (shr (@la act 152) 48) 0) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0)
+(set! ready 1)))))))) (@s w 88 0) (if (!= ready 0) (set! ready (call \"rt_acr_win_push_own_locked\" w act)
+)) (@unspin w) (@unspin mlk) (if (!= ready 0) (call-void \"rt_acr_wake_sleeping_peer\" w))))"))
 
 ;; Remove lookup and notify before waiting on stack borrows, never on descriptor pins. Keep the
 ;; terminal TC, reason, actor and scheduler links intact through the heap's checked DeleteFiber.
@@ -1708,14 +1712,15 @@ reason 1) (> reason 6)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (if (or (
 ;; force can win in between, so validate the same heap entry and park before claiming expiry.
 (def- xa-acr-win-sched-timers ()
   (xa-std-parse-lisp
-"(routine \"rt_acr_win_expire\" ((w i64)) -> (i64) (attrs noguard) (let ((fired i64 0)) (while (< fired 256
-) (@spin w) (let ((h i64 (@l w 24))) (if (or (== h 0) (== (@l h 0) 0)) (progn (@unspin w) (ret -1))) (let
-((dl i64 (@l h 16)) (act i64 (@l h 24))) (if (> dl (call \"rt_acr_now_ns\")) (progn (@unspin w) (ret dl)))
-(xadd i64 (i64->ptr act) 208 1) (@unspin w) (let ((mlk i64 (+ act 64))) (@spin mlk) (@spin w) (if (and (==
-(@la act 8) (@l w 72)) (or (== (@l act 16) 4) (== (@l act 16) 5)) (!= (@l act 144) 0) (== (@l act 128) dl)
-) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 (if (== (@l act 16) 4) -1 0)) (@sr
-act 16 0) (call-void \"rt_acr_runq_push_locked\" w act))) (@unspin w) (@unspin mlk)) (call-void
-\"rt_acr_desc_release\" act))) (set! fired (+ fired 1))) (ret 0)))"))
+"(routine \"rt_acr_win_expire\" ((w i64)) -> (i64) (attrs noguard) (let ((fired i64 0)) (while (< fired
+256) (@spin w) (let ((h i64 (@l w 24))) (if (or (== h 0) (== (@l h 0) 0)) (progn (@unspin w) (ret -1))) (
+let ((dl i64 (@l h 16)) (act i64 (@l h 24))) (if (> dl (call \"rt_acr_now_ns\")) (progn (@unspin w) (ret
+dl))) (xadd i64 (i64->ptr act) 208 1) (@unspin w) (let ((mlk i64 (+ act 64)) (more i64 0)) (@spin mlk) (
+@spin w) (if (and (== (@la act 8) (@l w 72)) (or (== (@l act 16) 4) (== (@l act 16) 5)) (!= (@l act 144) 0
+) (== (@l act 128) dl)) (progn (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 (if (== (@l
+act 16) 4) -1 0)) (set! more (call \"rt_acr_win_push_own_locked\" w act)))) (@unspin w) (@unspin mlk) (if
+(!= more 0) (call-void \"rt_acr_wake_sleeping_peer\" w))) (call-void \"rt_acr_desc_release\" act))) (set!
+fired (+ fired 1))) (ret 0)))"))
 
 ;; Rotate priority among the overflow FIFO, remote inbox and owner deque, even under a continuous
 ;; stream of preemptions. Pop from the top so newer local spawns cannot starve older ones.
@@ -2127,7 +2132,7 @@ call-void \"rt_acr_win_shutdown_begin\" status) (call-void \"rt_acr_win_diag_sta
          "rt_acr_ensure_sched:: "
          "rt_acr_win_number:iiiii:i rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i "
          "rt_acr_probe_pagesz::i rt_acr_vdso_init:: rt_acr_win_configure::i rt_acr_win_handback:ii: rt_acr_win_handback_exit:i: rt_acr_poll_slow:: "
-         "rt_acr_win_commit_park:iiii: rt_acr_reap_actor:iii: rt_acr_win_dispatch:ii: rt_acr_win_expire:i:i "
+         "rt_acr_win_push_own_locked:ii:i rt_acr_win_commit_park:iiii: rt_acr_reap_actor:iii: rt_acr_win_dispatch:ii: rt_acr_win_expire:i:i "
          "rt_acr_win_pick:ii:ii rt_acr_claim_worker_wake_ex:i:i rt_acr_signal_worker:ii: rt_acr_win_idle:i:i "
          "rt_acr_worker_entry:i: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_sim_release:: "
          "rt_acr_runq_push_locked:ii: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: "

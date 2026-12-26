@@ -2,8 +2,9 @@
 ;;; Usage: win64_wait_races.exe -- <workers>
 ;;;   <workers> repeats ALIEN_ACR_WORKERS. One worker selects the CPU-hog timing check, more require
 ;;;   measured parallel speedup. The runner also compares child CPU time with wall time.
-;;; Spurious returns, low-word rollover, clock failure, startup rollback and stop need fault injection inside
-;;; the runtime. A user program cannot force them, so the runner reports them as skipped.
+;;; A user program cannot force spurious returns, high-word sequence steps or the window before a wait. The spurious,
+;;; highword and race builds of this program do (win64_acr_build.aln). Failed clocks, threads and first entries have
+;;; their own program, win64_fault_paths.aln.
 
 (import acr_supervisor :as sup)
 
@@ -43,8 +44,13 @@
       (check (cat "wake " (str i) " of spread " (str spread)) (and (pairp r) (equal (cdr r) i)))
       (ask-loop me peer (fx+ i 1) n spread))))
 
+;; First step of a child from spawn-ids: wait until it is monitored.
+(def- await-go () -> bool !actors
+  (check "child start" (equal (recv-timeout 20000) (cons 'ok 'go))))
+
 ;; Sweep three delay ranges with one peer.
 (def- race-actor ((parent pid) (id i64) (n i64)) !actors
+  (await-go)
   (let* ((me (self)) (peer (spawn racer (list (fx+ id 1))))
          (a (ask-loop me peer 0 n 1)) (b (ask-loop me peer 0 n 60)) (c (ask-loop me peer 0 n 3000)))
     (send peer 'stop)
@@ -69,6 +75,7 @@
 
 ;; Run one producer against one deadline-bound consumer and report the delivered count.
 (def- edge-actor ((parent pid) (id i64) (n i64)) (!io !actors)
+  (await-go)
   (spawn edge-producer (list (self) 0 n))
   (send parent (list 'raced id (edge-consumer 0 n (sys-time-ns)))))
 
@@ -95,10 +102,13 @@
         (check "duplicate race report" (fx= (fxand mask bit) 0))
         (await-raced (fx- left 1) want (fxor mask bit))))))
 
-;; Start n monitored actors from a constructor that receives each id.
+;; Start n monitored actors from a constructor that receives each id. A child waits for its go, because Windows can run
+;; the worker that a spawn wakes in place of main until that child has ended. So noproc can only mean a lost actor.
 (def- (spawn-ids !e) ((i i64) (n i64) (start (fn (i64) pid !e))) -> bool (!actors !e)
   (if (fx>= i n) t
-    (progn (monitor (start i))
+    (let ((p (start i)))
+      (monitor p)
+      (send p 'go)
       (spawn-ids (fx+ i 1) n start))))
 
 ;; Eight pairs of request races and eight of deadline races.
@@ -162,6 +172,57 @@
   (let ((n (hog-samples 0 20)) (r (recv-timeout 120000)))
     (check "hog finished" (and (pairp r) (eq (nth 0 (cdr r)) 'hog-done)))
     n))
+
+;;; A timer beside a hog ----------------------------------------------------------------------------------
+
+;; Sleep, then keep the worker busy for n steps.
+(def- late-hog ((parent pid) (n i64)) !actors
+  (recv-timeout 100)
+  (send parent (list 'hogged (work n 1))))
+
+;; Sleep for ms and report how late this actor resumed. After 100 ms it expires together with the hog, after 110 ms
+;; inside the hog's first slice.
+(def- late-timer ((parent pid) (ms i64)) (!io !actors)
+  (let ((t0 (sys-time-ns)))
+    (recv-timeout ms)
+    (send parent (list 'late (fx- (ms-since t0) ms)))))
+
+;; Spawned from here, both start on this actor's worker.
+(def- late-pair ((parent pid) (n i64) (ms i64)) (!io !actors)
+  (spawn late-hog (list parent n))
+  (spawn late-timer (list parent ms)))
+
+;; The next report of a round, (late ms) or (hogged x).
+(def- late-report () -> list !actors
+  (let ((r (recv-timeout 60000)))
+    (check "late round" (pairp r))
+    (cdr r)))
+
+;; Lateness of one round, once its hog has ended as well. Both must report, in either order: a round without a
+;; lateness would count as fast.
+(def- late-round () -> i64 !actors
+  (let* ((a (late-report)) (b (late-report)) (a-late (eq (nth 0 a) 'late)))
+    (check (cat "one late and one hogged report: " (format-sexp (list a b)))
+      (and (eq (nth 0 (if a-late a b)) 'late) (eq (nth 0 (if a-late b a)) 'hogged)))
+    (nth 1 (if a-late a b))))
+
+;; Count rounds in which the timer was later than limit.
+(def- late-rounds ((me pid) (left i64) (ms i64) (limit i64) (slow i64)) -> i64 (!io !actors)
+  (if (fx<= left 0) slow
+    (progn (spawn late-pair (list me (fx* (late-steps) 3) ms))
+      (late-rounds me (fx- left 1) ms limit (if (fx> (late-round) limit) (fx+ slow 1) slow)))))
+
+;; Expiry on a busy worker has to wake a sleeping peer. Otherwise the ready actor waits for the hog's next slice: the
+;; first one if both expire together, or one more if it expires during a slice. The runner sets a budget of late-steps,
+;; which makes a slice long enough to tell. Most of five rounds decide, so that one descheduled thread does not.
+(def- late-steps () -> i64 100000000)
+(def- late-phase ((me pid)) -> i64 (!io !actors)
+  (let* ((t0 (sys-time-ns)) (_w (check "slice" (fx>= (work (late-steps) 1) 0))) (slice (ms-since t0))
+         (both (late-rounds me 5 100 (fx/ slice 2) 0)) (during (late-rounds me 5 110 (fx/ (fx* slice 3) 2) 0)))
+    (check (cat "timers that waited for a slice of " (str slice) " ms: " (str both) " of 5 expired with the hog, "
+             (str during) " of 5 during its slice")
+      (and (fx< both 3) (fx< during 3)))
+    10))
 
 ;;; Several workers ----------------------------------------------------------------------------------------
 
@@ -276,6 +337,9 @@
 ;; The worker count is an argument because the runtime does not expose it to user code.
 ;; Mode "print" exercises concurrent multi-argument line-atomic stdout under 1 worker.
 ;; Mode "print-big" exercises 4 concurrent actors writing 8 KiB lines through an anonymous pipe.
+;; Mode "wakes" runs the wake and timer checks alone. With ALIEN_ACR_WORK_STEAL=0 no peer can take over the actors of a
+;; worker that missed its wake, so a lost one leaves them stranded instead of only late.
+;; Mode "late-timer" needs at least two workers and ALIEN_ACR_BUDGET=100000000.
 (def xa-cli-main () -> i64 (!io !actors)
   (let* ((arg0 (list-head-or (cli-args) "0")) (me (self)))
     (cond
@@ -283,6 +347,16 @@
        (let ((n (print-phase me)))
          (check "mailbox empty at the end" (null (recv-timeout 0)))
          (print (cat "PASS win64_wait_races: mode=print lines=" (str n)))
+         0))
+      ((equal arg0 "wakes")
+       (let* ((races (wake-phase me)) (timers (timer-phase me)))
+         (check "mailbox empty at the end" (null (recv-timeout 0)))
+         (print (cat "PASS win64_wait_races: mode=wakes races=" (str races) " timers=" (str timers)))
+         0))
+      ((equal arg0 "late-timer")
+       (let ((n (late-phase me)))
+         (check "mailbox empty at the end" (null (recv-timeout 0)))
+         (print (cat "PASS win64_wait_races: mode=late-timer rounds=" (str n)))
          0))
       ((equal arg0 "print-big")
        (let ((n (big-print-phase me)))

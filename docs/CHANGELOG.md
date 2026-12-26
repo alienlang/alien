@@ -613,6 +613,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   also zeroed the second integer result of `(values ...)` functions (`rdx` on x86-64, `x1` on AArch64) at `-O1`, `-O2`
   and `-Os`. On AArch64, functions that return only `f32` or `f64` could also leave a static address in `x0`; they now
   clear it. Missing, unknown or unpaired return metadata is now an internal compiler error.
+- **Windows ACR scheduler and heap fixes:** A lone CPU-bound actor no longer wakes an idle worker after every time slice.
+  When timers expire together on one worker, it now wakes an idle one, so no actor waits behind another's whole slice.
+  A collection of an actor heap above 2 MiB now decommits its unused tail instead of asking `VirtualFree` to release an
+  interior address, which Windows refuses. The [Windows live suite](../tests/acr/win64/win64_acr_live.aln) gains builds
+  with a software shadow stack, fiber-switch sentinels, spurious and delayed waits, high-word sequence steps and failed
+  fibers, threads, first entries and clocks, plus controls that each detector must catch.
 - **Smaller compiler ELF data:** Pack compiler-host exports into 12-byte records and materialize unreferenced closures in a sparse, lock-free cache on x86-64 and AArch64.
 - Windows x64 ACR programs no longer lose 4 KiB of memory for each message over 4 KiB, or for each message that could not
   be encoded.

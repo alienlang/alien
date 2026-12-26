@@ -779,6 +779,12 @@ not a second scheduler. Require negative controls to fail. Any later proof must
    `win64_wait_races.aln` forces wake before handback, during park and after
    enqueue, spurious returns, low-word rollover, earlier timers, clock failure,
    startup rollback and stop. A lost wake or duplicate runnable must fail.
+   A test-only builder (`tests/acr/win64/win64_acr_build.aln --inject <name>`)
+   rewrites call targets in the verified units to add these faults, a software
+   shadow stack per TC and switch sentinels. `win64_fault_paths.aln` checks
+   first-entry, fiber, thread and clock failure, stack guards after errors and
+   the heap ledger. The software shadow stack covers compiled routines, not
+   runtime assembly, so it does not replace the strict hardware run.
 3. **Actors and ETS.** Run `t01_basic_ping_pong.aln`, `t02_cpu_hog_fairness.aln`,
    `t03_forced_budget1_stress.aln`, `t04_recv_match_timers.aln`,
    `t05_monitor_crash_isolation.aln`, `t06_first_class_bclos.aln`,

@@ -1,0 +1,238 @@
+;;; tests/acr/win64/win64_fault_paths.aln -- Failure, rollback and heap-ledger checks for the Windows ACR port.
+;;; Usage: win64_fault_paths.exe -- <mode>. All but heap and guard need the matching injected build (win64_acr_build.aln):
+;;;   entry   every fifth actor fiber fails its first stack validation, after its PID was published
+;;;   fiber   every fifth CreateFiberEx fails, before anything was published
+;;;   start   one native thread or its fiber conversion fails, so the first scheduler startup rolls back
+;;;   heap    actor heaps grow past 2 MiB, shrink and die, with large strings, arenas and growing remembered sets
+;;;   guard   the stack guard still works after caught errors, in cleanup and on native main
+
+(import acr_supervisor :as sup)
+
+;; Abort with a label that names the failed check.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "win64_fault_paths FAIL: " label))))
+
+;; Next message, or a failure that names the wait.
+(def- next ((label str)) -> any !actors
+  (let ((r (recv-timeout 20000)))
+    (check (cat label " timed out") (pairp r))
+    (cdr r)))
+
+;; Error text of a thunk that must raise.
+(def- error-of ((label str) (f (fn () any (!actors !try)))) -> str (!actors !try)
+  (let ((r (xa-try f)))
+    (check (cat label ": expected an error, got " (format-sexp r)) (eq (at r 0) 'err))
+    (at r 1)))
+
+;; Spawns and first entries --------------------------------------------------------------------------------
+
+;; Prove that the arguments arrived, then end normally. An unentered actor never gets here.
+(def- probe ((parent pid) (id i64) (xs (list i64)) (label str)) !actors
+  (send parent (list 'ran id (length xs) label)))
+
+;; Start n monitored probes with arguments that need the wire encoding. Count spawns that raised instead.
+(def- spawn-probes ((me pid) (i i64) (n i64) (refused i64)) -> i64 (!actors !try)
+  (if (fx>= i n) refused
+    (let ((r (xa-try (lambda () (monitor (spawn probe (list me i (list i 1 2 3) (cat "probe-" (str i)))))))))
+      (if (eq (at r 0) 'ok) (spawn-probes me (fx+ i 1) n refused)
+        (progn (check (cat "refused spawn: " (at r 1)) (equal (at r 1) "ACR actor spawn error\n"))
+          (spawn-probes me (fx+ i 1) n (fx+ refused 1)))))))
+
+;; One DOWN per started actor. A probe can end before its monitor exists, so its reason may be noproc. Returns the
+;; number of actors that never ran.
+(def- collect-probes ((downs i64) (ran i64) (normal i64) (failed i64)) -> i64 !actors
+  (if (fx<= downs 0)
+    (progn (check (cat "exits: ran " (str ran) " normal " (str normal) " failed " (str failed)) (fx<= normal ran))
+      (fx- (fx+ normal failed) ran))
+    (let ((m (next "probe")))
+      (cond
+        ((eq (nth 0 m) 'ran)
+         (check "probe arguments" (and (fx= (nth 2 m) 4) (equal (nth 3 m) (cat "probe-" (str (nth 1 m))))))
+         (collect-probes downs (fx+ ran 1) normal failed))
+        ((eq (nth 2 m) 'normal) (collect-probes (fx- downs 1) ran (fx+ normal 1) failed))
+        (t (check (cat "abnormal reason " (format-sexp m)) (or (eq (nth 2 m) 'error) (eq (nth 2 m) 'noproc)))
+           (collect-probes (fx- downs 1) ran normal (fx+ failed 1)))))))
+
+;; Force n futures, some of them twice. Returns how many raised; a value must be the right one.
+(def- start-futures ((i i64) (n i64) (acc (list any))) -> (list any) !actors
+  (if (fx>= i n) (reverse acc)
+    (start-futures (fx+ i 1) n (cons (future (list i (cat "future-" (str i)))) acc))))
+(def- force-all ((fs (list any)) (i i64) (failed i64)) -> i64 (!actors !try)
+  (if (null fs) failed
+    (let* ((f (car fs)) (a (xa-try (lambda () (force f)))) (b (xa-try (lambda () (force f)))))
+      (check (cat "repeated force " (format-sexp (list a b))) (equal a b))
+      (if (eq (at a 0) 'ok)
+        (progn (check "future value" (equal (at a 1) (list i (cat "future-" (str i))))) (force-all (cdr fs) (fx+ i 1) failed))
+        (progn (check (cat "future error " (at a 1)) (equal (at a 1) "future worker exited before completion\n"))
+          (force-all (cdr fs) (fx+ i 1) (fx+ failed 1)))))))
+
+;; Link to children that may never enter. Each must deliver exactly one EXIT to its trapping parent.
+(def- link-children ((i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n) n
+    (progn (sup/spawn-link (lambda () nil))
+      (link-children (fx+ i 1) n))))
+(def- count-exits ((left i64) (failed i64)) -> i64 !actors
+  (if (fx<= left 0) failed
+    (let ((m (next "linked exit")))
+      (check (cat "exit signal " (format-sexp m)) (eq (nth 0 m) 'exit))
+      (count-exits (fx- left 1) (if (eq (nth 2 m) 'normal) failed (fx+ failed 1))))))
+(def- linker ((parent pid) (n i64)) !actors
+  (check "linker start" (eq (next "linker start") 'go))
+  (sup/trap-exit t)
+  (send parent (list 'linked (count-exits (link-children 0 n) 0) (null (recv-timeout 20)))))
+
+;; A linker is itself an actor that can fail to enter. Retry until one runs.
+(def- linked-phase ((me pid) (tries i64)) -> i64 !actors
+  (check "no linker ever ran" (fx> tries 0))
+  (let ((p (spawn linker (list me 40))))
+    ;; A late monitor is legal. Without the handshake the linker would have reported and gone by now.
+    (check "linker waits for its monitor" (null (recv-timeout 100)))
+    (monitor p)
+    (send p 'go))
+  (let ((m (next "linker")))
+    (if (eq (nth 0 m) 'down) (linked-phase me (fx- tries 1))
+      (progn (check "one exit per child" (nth 2 m))
+        (check "linker ends normally" (eq (nth 2 (next "linker exit")) 'normal))
+        (nth 1 m)))))
+
+;; Every fifth first entry fails. No spawn may report that, and every observer must still hear exactly once.
+(def- entry-mode ((me pid)) -> str (!actors !try)
+  (let* ((refused (spawn-probes me 0 200 0)) (dead (collect-probes 200 0 0 0))
+         (lost (force-all (start-futures 0 100 nil) 0 0)) (exits (linked-phase me 20)))
+    (check "no synchronous failure" (fx= refused 0))
+    (check (cat "unentered actors " (str dead)) (fx= dead 40))
+    (check (cat "failed futures " (str lost)) (fx= lost 20))
+    (check (cat "abnormal exits " (str exits)) (fx= exits 8))
+    "dead=40 futures=20 exits=8"))
+
+;; Every fifth fiber is refused. The parent sees it at once, and a future falls back to its own thunk.
+(def- fiber-mode ((me pid)) -> str (!actors !try)
+  (let* ((refused (spawn-probes me 0 200 0)) (dead (collect-probes (fx- 200 refused) 0 0 0))
+         (lost (force-all (start-futures 0 100 nil) 0 0)))
+    (check (cat "refused spawns " (str refused)) (fx= refused 40))
+    (check "accepted actors all ran" (fx= dead 0))
+    (check "futures fall back" (fx= lost 0))
+    "refused=40 futures=0"))
+
+;; The failed startup must leave nothing behind that a second one trips over.
+(def- start-mode ((me pid)) -> str (!actors !try)
+  (let ((why (error-of "first spawn" (lambda () (spawn probe (list me 0 nil "never"))))))
+    (check (cat "startup error " why) (equal why "ACR scheduler initialization error\n"))
+    (check "no message from a failed start" (null (recv-timeout 20)))
+    (check "second startup" (fx= (spawn-probes me 0 50 0) 0))
+    (check "actors after a rollback" (fx= (collect-probes 50 0 0 0) 0))
+    "restarted=ok"))
+
+;; Heap ledger ---------------------------------------------------------------------------------------------
+
+;; A live list of n fresh triples, about 72 bytes each.
+(def- build ((n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (build (fx- n 1) (cons (list n (fx* n 3)) acc))))
+(def- sum-build ((xs (list any)) (acc i64)) -> i64
+  (if (null xs) acc (sum-build (cdr xs) (fx+ acc (fx+ (nth 0 (car xs)) (nth 1 (car xs)))))))
+(def- expected ((n i64)) -> i64 (fx* 2 (fx* n (fx+ n 1))))
+
+;; Garbage that forces collections without growing the live set.
+(def- churn ((n i64) (keep any)) -> any
+  (if (fx<= n 0) keep (progn (list n n n) (churn (fx- n 1) keep))))
+
+;; Doubling makes strings that must bypass a small nursery.
+(def- fill ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (fill (cat s s) n)))
+
+;; Old-to-young stores in bulk, so that the remembered set outgrows its base buffer.
+(def- store-all ((v !vec) (i i64) (n i64) (k i64)) -> !vec
+  (if (fx>= i n) v (store-all (vec-set v i (list i k)) (fx+ i 1) n k)))
+(def- check-all ((v (vec any)) (i i64) (n i64) (k i64)) -> bool
+  (or (fx>= i n) (and (equal (at v i) (list i k)) (check-all v (fx+ i 1) n k))))
+
+;; Grow past 2 MiB, where old spaces are no longer powers of two, then collect with the live set shrinking.
+(def- heap-rounds ((i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let* ((size (fx+ 20000 (fx* i 17000))) (big (build size nil)) (_c (churn 200000 nil)) (s (fill (cat "heap-" (str i)) 3000000)))
+      (check (cat "large live set " (str i)) (fx= (sum-build big 0) (expected size)))
+      (check "large string" (and (fx= (len s) 3000000) (equal (sub s 0 6) (sub (cat "heap-" (str i)) 0 6))))
+      (let ((small (build 500 nil)))
+        (churn 200000 nil)
+        (check "small live set" (fx= (sum-build small 0) (expected 500))))
+      (let* (((v0 !vec) (store-all (vec-make 6000 nil) 0 6000 0)) (_d (churn 60000 nil)) ((v1 !vec) (store-all v0 0 6000 i)) (_e (churn 60000 nil)))
+        (check "remembered stores" (check-all v1 0 6000 i)))
+      (heap-rounds (fx+ i 1) n))))
+(def- heap-actor ((parent pid) (id i64)) !actors
+  (send parent (list 'heap id (heap-rounds 0 6))))
+
+;; Die with a large heap still live, by an error and by a kill, so that teardown owns every reservation. The error waits
+;; for a go, or a late monitor could only say noproc.
+(def- heap-dier ((parent pid) (size i64) (how sym)) !actors
+  (let ((xs (build size nil)))
+    (send parent 'grown)
+    (recv)
+    (if (eq how 'crash) (error (cat "deliberate " (str (sum-build xs 0)))) nil)
+    (send parent (sum-build xs 0))))
+(def- dier-round ((me pid) (i i64) (n i64)) -> bool !actors
+  (or (fx>= i n)
+      (let* ((how (if (fx= (fxand i 1) 0) 'crash 'kill)) (p (spawn heap-dier (list me 60000 how))) (_m (monitor p)))
+        (check "heap grown" (eq (next "grown") 'grown))
+        (if (eq how 'kill) (sup/exit-actor p 'kill) (send p 'go))
+        (check "heap actor died" (equal (next "heap death") (list 'down p 'error)))
+        (dier-round me (fx+ i 1) n))))
+(def- spawn-heaps ((me pid) (i i64) (n i64)) -> bool !actors
+  (or (fx>= i n) (progn (spawn heap-actor (list me i)) (spawn-heaps me (fx+ i 1) n))))
+(def- await-heaps ((left i64) (mask i64)) -> i64 !actors
+  (if (fx<= left 0) mask
+    (let ((m (next "heap actor")))
+      (check (cat "heap report " (format-sexp m)) (and (eq (nth 0 m) 'heap) (fx= (nth 2 m) 6)))
+      (await-heaps (fx- left 1) (fxor mask (fxshl 1 (nth 1 m)))))))
+(def- heap-mode ((me pid)) -> str (!actors !try)
+  (spawn-heaps me 0 4)
+  (check "every heap actor" (fx= (await-heaps 4 0) 15))
+  (dier-round me 0 8)
+  (check "native main heap" (fx= (heap-rounds 0 3) 3))
+  "actors=4 deaths=8")
+
+;; Stack guard ---------------------------------------------------------------------------------------------
+
+;; Unbounded recursion that keeps a live value in every frame.
+(def- sink ((n i64)) -> i64 (fx+ (length (list n n)) (sink (fx+ n 1))))
+
+;; An error restores saved thread state. A guard limit lost on that path would run into unmapped memory here.
+(def- overflow-again ((i i64) (n i64)) -> i64 (!actors !try)
+  (if (fx>= i n) i
+    (progn
+      (check "plain error" (equal (error-of "raise" (lambda () (error "first"))) "first"))
+      (check "overflow is an error" (fx> (len (error-of "overflow" (lambda () (sink 0)))) 0))
+      (overflow-again (fx+ i 1) n))))
+
+;; Overflow inside cleanup supersedes the body's error and later cleanup still runs.
+(def- overflow-in-defer ((me pid)) -> i64 !actors
+  (defer (send me 'outer-cleanup))
+  (defer (sink 0))
+  (error "body"))
+(def- guard-actor ((parent pid)) (!actors !try)
+  (let* ((n (overflow-again 0 5)) (why (error-of "defer overflow" (lambda () (overflow-in-defer (self))))))
+    (check "outer cleanup ran" (eq (next "outer cleanup") 'outer-cleanup))
+    (check (cat "cleanup overflow supersedes, got " why) (not (equal why "body")))
+    (send parent (list 'guard (fx+ n (overflow-again 0 2))))))
+(def- guard-mode ((me pid)) -> str (!actors !try)
+  (spawn guard-actor (list me))
+  (spawn guard-actor (list me))
+  (check "first guard actor" (equal (next "guard") (list 'guard 7)))
+  (check "second guard actor" (equal (next "guard") (list 'guard 7)))
+  (check "guard on main" (fx= (overflow-again 0 3) 3))
+  ;; An uncaught overflow is one abnormal exit, not a process failure.
+  (let ((p (spawn (lambda () (progn (recv) (sink 0))) nil)))
+    (monitor p)
+    (send p 'go))
+  (check "uncaught overflow" (eq (nth 2 (next "overflow exit")) 'error))
+  "actors=2 overflows=ok")
+
+;; Select the mode. Unknown modes fail instead of passing an empty run.
+(def xa-cli-main () -> i64 (!io !actors !try)
+  (let* ((mode (list-head-or (cli-args) "")) (me (self))
+         (detail (cond
+                   ((equal mode "entry") (entry-mode me)) ((equal mode "fiber") (fiber-mode me)) ((equal mode "start") (start-mode me))
+                   ((equal mode "heap") (heap-mode me)) ((equal mode "guard") (guard-mode me))
+                   (t (error (cat "win64_fault_paths: unknown mode " mode))))))
+    (check "mailbox empty at the end" (null (recv-timeout 20)))
+    (print (cat "PASS win64_fault_paths: mode=" mode " " detail))
+    0))

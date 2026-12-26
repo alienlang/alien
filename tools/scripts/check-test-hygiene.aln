@@ -1772,15 +1772,23 @@
       (progn (print-err (cat "[FAIL] " rel ": missing, unreadable or not a regular file")) (fx+ fails 1))
       (let* ((lines (s/split-lines text))
              (cli-builds (yml-args lines "build/alien --acr --target x86-64-pc-windows-msvc " " --lib-dir lib --lib-dir tests/acr \\" nil))
+             (builder (yml-args lines "cat build/xa_compiler_all.aln " " > build/win64_acr_build_all.aln" nil))
+             (compiled (yml-args lines "--aln-file-arg " " --out-elf build/win64-acr-build" nil))
              (live (yml-args lines "--file " " --out-obj stage/win64_acr_live.obj" nil))
              (f1 (if (fx= (len cli-builds) 1)
                    fails
                    (progn
                      (print-err (cat "[FAIL] " rel ": must build Windows ACR objects exactly once via build/alien --acr --target x86-64-pc-windows-msvc"))
                      (fx+ fails 1))))
-             (f2 (check-acr-yml-role rel "live runner" live "win64_acr_live" disk f1))
+             (fb (check-acr-yml-role rel "instrumented-object builder" builder "win64_acr_build" disk f1))
+             (fc (if (equal compiled '("build/win64_acr_build_all.aln"))
+                   fb
+                   (progn
+                     (print-err (cat "[FAIL] " rel ": must compile build/win64_acr_build_all.aln into build/win64-acr-build exactly once"))
+                     (fx+ fb 1))))
+             (f2 (check-acr-yml-role rel "live runner" live "win64_acr_live" disk fc))
              (r (check-acr-yml-inputs rel (yml-sources lines nil nil) disk (make-map) f2))
-             (own (list "win64_acr_live"))
+             (own (list "win64_acr_build" "win64_acr_live"))
              (f3 (check-acr-yml-own-step rel own (at r 0) (at r 1)))
              (f4 (check-acr-yml-live rel lines text (yml-live-lines) f3)))
         (check-acr-wired win64 (list (at r 0) (acr-mark own "" "" (make-map))) (cat "not built by " rel) f4)))))
