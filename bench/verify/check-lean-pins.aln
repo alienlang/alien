@@ -10,6 +10,7 @@
 (import rv_mk_wiring :as mkw)
 (import ml_anchors.verify_ml_anchors :as anchors)
 (import ml_anchors.verify_ml_anchor_cases :as cases)
+(import devtools.mod_path :as mp)
 
 ;; Canonical pinned Lean 4 toolchain specification.
 (def- canonical-lean-toolchain () -> str
@@ -65,15 +66,19 @@
     (let ((nxt (sh/path-join cur (car segs))))
       (if (sh/symlink-p nxt) nil (no-symlink-components-p nxt (cdr segs))))))
 
+;; Why rel is not a canonical repo-relative path, or "".
+(def- path-form-error ((rel str)) -> str
+  (cond
+    ((or (fx= (len rel) 0) (has-nul-p rel 0 (len rel))) "empty or NUL-containing path")
+    ((s/starts-with rel "/") (cat "absolute paths are forbidden in .pins manifests: " rel))
+    ((has-bad-seg-p (s/split-char rel 47))
+     (cat "non-canonical path segment ('.', '..', '//', or trailing '/') is forbidden: " rel))
+    (t "")))
+
 ;; Validate canonical repo-relative path rel stays inside root-rp without ".", "..", "//", trailing "/", or symlinks.
 (def- safe-repo-path-rp ((root str) (root-rp (? str)) (rel str)) (!fs-ro !exec)
   (cond
-    ((or (fx= (len rel) 0) (has-nul-p rel 0 (len rel)))
-     (cons 'err "empty or NUL-containing path"))
-    ((s/starts-with rel "/")
-     (cons 'err (cat "absolute paths are forbidden in .pins manifests: " rel)))
-    ((has-bad-seg-p (s/split-char rel 47))
-     (cons 'err (cat "non-canonical path segment ('.', '..', '//', or trailing '/') is forbidden: " rel)))
+    ((not (equal (path-form-error rel) "")) (cons 'err (path-form-error rel)))
     ((null root-rp)
      (cons 'err "cannot resolve canonical repository root"))
     ((not (no-symlink-components-p root (s/split-char rel 47)))
@@ -94,6 +99,50 @@
 (def- safe-repo-path ((root str) (rel str)) (!fs-ro !exec)
   (safe-repo-path-rp root (sh/realpath root) rel))
 
+;; True iff a segment names a topic folder in any case, valid or not.
+(def- has-topic-seg-p ((segs (list str))) -> bool
+  (and (pairp segs) (or (s/ends-with (string-downcase (car segs)) "_mods") (has-topic-seg-p (cdr segs)))))
+
+;; Stored path of every module file of lib/ by its logical path.
+(def- build-lib-map ((ps (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null ps) m)
+    ((mp/alien-source-p (car ps)) (build-lib-map (cdr ps) (put m (cat "lib/" (mp/flat-path (car ps))) (cat "lib/" (car ps)))))
+    (t (build-lib-map (cdr ps) m))))
+
+;; The map above for root-rp, or the reason why lib/ does not hold one regular file per module. Read once per fcache.
+(def- load-lib-index ((root-rp str) (fcache (map str any))) (!fs-ro !try)
+  (if (has fcache "lib:index")
+    (vec (get fcache "lib:index") fcache)
+    (let* ((lib (sh/path-join root-rp "lib"))
+           (r (cond
+                ((sh/symlink-p lib) (cons 'err (cat "symlink path component is forbidden: " lib)))
+                ((not (sh/dir-p lib)) (cons 'ok (map)))
+                (t (let ((x (xa-try (lambda () (mp/library-files lib)))))
+                     (if (eq (at x 0) 'ok) (cons 'ok (build-lib-map (at x 1) (map))) (cons 'err (str (at x 1)))))))))
+      (vec r (put fcache "lib:index" r)))))
+
+;; Real path of the source file that a pin names, as #(status value fcache). A module of lib/ (.aln or .als) is named by its
+;; logical path and may be stored in a topic folder. Every other path is exact, and so is a script that the Makefile runs.
+(def- source-path ((root str) (root-rp (? str)) (rel str) (fcache (map str any))) (!fs-ro !exec !try)
+  (if (or (null root-rp) (not (equal (path-form-error rel) "")) (not (s/starts-with rel "lib/"))
+          (not (mp/alien-source-p (string-downcase rel))))
+    (let ((r (safe-repo-path-rp root root-rp rel))) (vec (car r) (cdr r) fcache))
+    (let* ((li (load-lib-index root-rp fcache)) (idx (at li 0)) (fc (at li 1)))
+      (cond
+        ((has-topic-seg-p (s/split-char rel 47))
+         (vec 'err (cat "pinned library path must use its logical path without topic folder: " rel) fc))
+        ((not (eq (car idx) 'ok)) (vec 'err (cdr idx) fc))
+        ((not (has (cdr idx) rel)) (vec 'err (cat "missing file inside repository root: " rel) fc))
+        (t (let ((r (safe-repo-path-rp root root-rp (get (cdr idx) rel)))) (vec (car r) (cdr r) fc)))))))
+
+;; Read regular file at abs-path fail-closed, returning ('ok . bytes) or ('err . msg).
+(def- safe-read-file ((abs-path str) (rel str)) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file abs-path)))))
+    (if (eq (at r 0) 'ok)
+      (cons 'ok (at r 1))
+      (cons 'err (cat "cannot read file " rel ": " (str (at r 1)))))))
+
 ;; Convert canonical absolute path inside root-rp to normalized repo-relative path.
 (def- canonical-rel ((root-rp (? str)) (abs-path str)) -> (? str) (!fs-ro !exec)
   (let ((file-rp (sh/realpath abs-path)))
@@ -104,15 +153,19 @@
       (t nil))))
 
 ;; Read and LF-normalize a repo-relative file once, caching content in fcache under key `raw:<rel>`.
-(def- read-cached ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+(def- read-cached ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec !try)
   (let ((k (cat "raw:" rel)))
     (if (has fcache k)
       (vec 'ok (get fcache k) fcache)
-      (let ((sp (safe-repo-path-rp root root-rp rel)))
-        (if (not (eq (car sp) 'ok))
-          (vec 'err (cdr sp) fcache)
-          (let ((norm (normalize-lf (read-file (cdr sp)))))
-            (vec 'ok norm (put fcache k norm))))))))
+      (let ((sp (source-path root root-rp rel fcache)))
+        (if (not (eq (at sp 0) 'ok))
+          sp
+          (let ((rd (safe-read-file (at sp 1) rel))
+                (fc2 (at sp 2)))
+            (if (not (eq (car rd) 'ok))
+              (vec 'err (cdr rd) fc2)
+              (let ((norm (normalize-lf (cdr rd))))
+                (vec 'ok norm (put fc2 k norm))))))))))
 
 ;; Return t iff byte c is an ASCII identifier byte [A-Za-z0-9_].
 (def- id-byte-p ((c i64)) -> bool
@@ -971,7 +1024,7 @@
                       (index-c-offsetof txt (fx+ rp 1) nxt-ln n depths gdepth file omap))))))))))))
 
 ;; Build and cache O(N) C symbol index #(const-map enum-map off-map) in fcache (blanks `#...` lines before enum/offsetof).
-(def- get-c-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+(def- get-c-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec !try)
   (let ((k (cat "cidx:" rel)))
     (if (has fcache k)
       (vec 'ok (get fcache k) fcache)
@@ -1019,10 +1072,10 @@
       hit)))
 
 ;; Extract literal integer or string body from one exact constant Alien form (`const`/`defconst` or 0-arg `def`/`def-`/`defun`/`defun-local`).
-(def- aln-form-val (form)
+(def- aln-form-val (form (als bool))
   (let* ((hd (car form))
          (n (if (proper-list-p form) (length form) 0))
-         (body (cond
+         (body0 (cond
                  ((and (or (eq hd 'const) (eq hd 'defconst)) (fx= n 3)) (car (cdr (cdr form))))
                  ((and (or (eq hd 'def) (eq hd 'def-) (eq hd 'defun) (eq hd 'defun-local))
                        (fx>= n 4) (null (car (cdr (cdr form)))))
@@ -1033,7 +1086,9 @@
                       ((and (fx= n 7) (eq (car r3) '->) (pairp (car (cdr (cdr r3)))))
                        (car (cdr (cdr (cdr r3)))))
                       (t 'invalid-body))))
-                 (t 'invalid-body))))
+                 (t 'invalid-body)))
+         ;; A Typed Alien-S leaf ends in (return N).
+         (body (if (and als (proper-list-p body0) (pairp body0) (eq (car body0) 'return) (fx= (length body0) 2)) (cadr body0) body0)))
     (cond
       ((eq body 'invalid-body) (cons 'err "non-constant Alien definition body"))
       ((and (numberp body) (not (f64p body))) (cons 'int body))
@@ -1054,11 +1109,11 @@
               (pairp (cdr f))
               (symbolp (car (cdr f))))
          (let ((nm (str (car (cdr f)))))
-           (index-aln-forms (cdr forms) file (put-sym-hit amap nm (aln-form-val f) file))))
+           (index-aln-forms (cdr forms) file (put-sym-hit amap nm (aln-form-val f (s/ends-with file ".als")) file))))
         (t (index-aln-forms (cdr forms) file amap))))))
 
 ;; Build and cache O(N) Alien symbol index in fcache.
-(def- get-aln-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+(def- get-aln-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec !try)
   (let ((k (cat "aidx:" rel)))
     (if (has fcache k)
       (vec 'ok (get fcache k) fcache)
@@ -1213,7 +1268,7 @@
       (index-lean-lines (cdr lines) st2 file lm2))))
 
 ;; Build and cache O(N) Lean symbol index in fcache.
-(def- get-lean-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+(def- get-lean-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec !try)
   (let ((k (cat "lidx:" rel)))
     (if (has fcache k)
       (vec 'ok (get fcache k) fcache)
@@ -1231,13 +1286,13 @@
     (cons 'err (cat file ": Lean symbol '" sym "' not found"))))
 
 ;; Extract implementation source symbol using cached O(N) per-file symbol index (forbids .lean as source!).
-(def- lookup-source-cached ((root str) (root-rp str) (rel str) (kind str) (sym str) (fcache (map str any))) (!fs-ro !exec)
+(def- lookup-source-cached ((root str) (root-rp str) (rel str) (kind str) (sym str) (fcache (map str any))) (!fs-ro !exec !try)
   (cond
     ((s/ends-with rel ".lean")
      (vec 'err (cat rel ": .lean files are forbidden as the source side of symbol pins (bind implementation .c/.h/.cu/.cuh/.aln -> .lean)") fcache))
-    ((s/ends-with rel ".aln")
+    ((mp/alien-source-p rel)
      (if (not (equal kind "const"))
-       (vec 'err (cat rel ": clause kind '" kind "' is only valid for C/C++ source files, not .aln") fcache)
+       (vec 'err (cat rel ": clause kind '" kind "' is only valid for C/C++ source files, not " (sub rel (fx- (len rel) 4) (len rel))) fcache)
        (let ((r (get-aln-index root root-rp rel fcache)))
          (if (not (eq (at r 0) 'ok))
            r
@@ -1341,7 +1396,7 @@
         (t nil)))
 
 ;; Verify exact marker framing, non-empty proof prefix, and SHA-256 of the normalized LF prefix.
-(def- check-prefix-sha256 ((root str) (root-rp str) (lean-rel str) (begin-m str) (end-m str) (want-sha str) (fcache (map str any))) (!fs-ro !exec)
+(def- check-prefix-sha256 ((root str) (root-rp str) (lean-rel str) (begin-m str) (end-m str) (want-sha str) (fcache (map str any))) (!fs-ro !exec !try)
   (let ((rd (read-cached root root-rp lean-rel fcache)))
     (if (not (eq (at rd 0) 'ok))
       (vec 'err (at rd 1) (at rd 2))
@@ -1435,7 +1490,7 @@
            (hex64-lower-p piece 0 (len piece)))))
 
 ;; Verify `(ml-mobile-pin ...)` manifest (toolchain, whole-file LF SHA-256, wired vector-harness, pinned/model constants).
-(def- verify-ml-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+(def- verify-ml-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec !try)
   (let ((pf (parse-mlm-fields fields (map))))
     (if (not (eq (car pf) 'ok))
       (vec 'err (cat pins-rel ": " (cdr pf)) fcache)
@@ -1712,7 +1767,7 @@
                   (t (verify-dbm-model-consts (cdr entries) lmap lean-rel (put seen nm want) (fx+ cnt 1)))))))))))))
 
 ;; Verify all 24 `(constants (key val) ...)` entries live against `lib/db_mobile/*.aln`; returns #(ok lvals-map count fcache).
-(def- verify-dbm-live-consts ((root str) (root-rp str) (entries any) (lvals (map str i64)) (cnt i64) (fcache (map str any))) (!fs-ro !exec)
+(def- verify-dbm-live-consts ((root str) (root-rp str) (entries any) (lvals (map str i64)) (cnt i64) (fcache (map str any))) (!fs-ro !exec !try)
   (cond
     ((null entries)
      (if (fx= cnt 24)
@@ -1739,7 +1794,7 @@
                   (t (verify-dbm-live-consts root root-rp (cdr entries) (put lvals k want) (fx+ cnt 1) (at r 2)))))))))))))
 
 ;; Verify `(db-mobile-pin ...)` manifest strictly on `bench/verify/db_mobile/DbMobileProofs.pins`.
-(def- verify-db-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+(def- verify-db-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec !try)
   (if (not (equal pins-rel "bench/verify/db_mobile/DbMobileProofs.pins"))
     (vec 'err (cat pins-rel ": db-mobile-pin is restricted to bench/verify/db_mobile/DbMobileProofs.pins") fcache)
     (let* ((pf (parse-dbm-fields fields (map)))
@@ -1805,7 +1860,7 @@
                                                 (vec 'ok (fx+ 3 (fx+ (at mc 2) (at lc 2))) (at lc 3))))))))))))))))))))))))))))
 
 ;; Verify legacy Wave 7 / Wave 8 `(w7-pin ...)` / `(w8-pin ...)` manifest against sibling .lean file.
-(def- verify-wave-pin ((root str) (root-rp str) (pins-rel str) (tag sym) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+(def- verify-wave-pin ((root str) (root-rp str) (pins-rel str) (tag sym) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec !try)
   (if (not (s/ends-with pins-rel ".pins"))
     (vec 'err (cat pins-rel ": Wave 7/8 manifest path must end with '.pins'") fcache)
     (let* ((lver (sexp-str-field fields 'lean-version))
@@ -1826,22 +1881,23 @@
                (if (eq (at pr 0) 'ok) (vec 'ok 2 (at pr 2)) (vec 'err (at pr 1) (at pr 2)))))))))))
 
 ;; Verify one symbol pin entry in O(1) via cached per-file symbol indexes (forbids .lean src & tautological pins).
-(def- verify-symbol-pin ((root str) (root-rp str) (entry (vec any)) (fcache (map str any))) (!fs-ro !exec)
+(def- verify-symbol-pin ((root str) (root-rp str) (entry (vec any)) (fcache (map str any))) (!fs-ro !exec !try)
   (let* ((kind (at entry 0))
          (src-rel (at entry 1))
          (src-sym (at entry 2))
          (lean-rel (at entry 3))
          (lean-sym (at entry 4))
          (opt-exp (at entry 5))
-         (sp-src (safe-repo-path-rp root root-rp src-rel))
+         (sp-src (source-path root root-rp src-rel fcache))
+         (fc1 (at sp-src 2))
          (sp-lean (safe-repo-path-rp root root-rp lean-rel)))
     (cond
-      ((not (eq (car sp-src) 'ok)) (vec 'err (cdr sp-src) fcache))
-      ((not (eq (car sp-lean) 'ok)) (vec 'err (cdr sp-lean) fcache))
-      ((or (equal src-rel lean-rel) (equal (cdr sp-src) (cdr sp-lean)))
-       (vec 'err (cat "tautological pin forbidden: source file '" src-rel "' cannot be the Lean proof file itself") fcache))
+      ((not (eq (at sp-src 0) 'ok)) (vec 'err (at sp-src 1) fc1))
+      ((not (eq (car sp-lean) 'ok)) (vec 'err (cdr sp-lean) fc1))
+      ((or (equal src-rel lean-rel) (equal (at sp-src 1) (cdr sp-lean)))
+       (vec 'err (cat "tautological pin forbidden: source file '" src-rel "' cannot be the Lean proof file itself") fc1))
       (t
-       (let ((r-src (lookup-source-cached root root-rp src-rel kind src-sym fcache)))
+       (let ((r-src (lookup-source-cached root root-rp src-rel kind src-sym fc1)))
          (if (not (eq (at r-src 0) 'ok))
            (vec 'err (at r-src 1) (at r-src 2))
            (let ((r-lean (get-lean-index root root-rp lean-rel (at r-src 2))))
@@ -1934,7 +1990,7 @@
         (vec segs (put fcache k segs))))))
 
 ;; Verify diff-harness is a dedicated wired `.aln`/`.lean` file (not self, not run_verify/Makefile) invoked by Makefile.
-(def- verify-diff-harness ((root str) (root-rp str) (dh-rel str) (def-lean str) (fcache (map str any))) (!fs-ro !exec)
+(def- verify-diff-harness ((root str) (root-rp str) (dh-rel str) (def-lean str) (fcache (map str any))) (!fs-ro !exec !try)
   (cond
     ((or (equal dh-rel "Makefile") (equal dh-rel "bench/verify/run_verify.aln"))
      (vec 'err (cat "diff-harness must be a dedicated harness, not " dh-rel) fcache))
@@ -1943,10 +1999,11 @@
     ((not (or (s/ends-with dh-rel ".aln") (s/ends-with dh-rel ".lean")))
      (vec 'err (cat "diff-harness must be a .aln or .lean file: " dh-rel) fcache))
     (t
-     (let ((sp (safe-repo-path-rp root root-rp dh-rel)))
-       (if (not (eq (car sp) 'ok))
-         (vec 'err (cdr sp) fcache)
-         (let* ((raw (normalize-lf (read-file (cdr sp))))
+     ;; The Makefile runs this file by its exact path, so it is not looked up like a module.
+     (let* ((sp (safe-repo-path-rp root root-rp dh-rel)) (rd (if (eq (car sp) 'ok) (safe-read-file (cdr sp) dh-rel) sp)))
+       (if (not (eq (car rd) 'ok))
+         (vec 'err (cdr rd) fcache)
+         (let* ((raw (normalize-lf (cdr rd)))
                 (is-lean (s/ends-with dh-rel ".lean"))
                 (body (if is-lean
                         (mask-lean-loop raw 0 (len raw) 0 0 0 nil)
@@ -2001,7 +2058,7 @@
       (if (eq (at r 0) 'ok) (vec 'ok tot (at r 2)) r))))
 
 ;; Verify each clause inside `(lean-pins ...)`, requiring >= 1 proof-binding clause for expect-lean.
-(def- verify-sexp-clauses ((root str) (root-rp str) (pins-rel str) (def-lean str) (expect-lean (? str)) (req-lean bool) (clauses (list any)) (tot i64) (subst i64) (bound-exp bool) (saw-ver bool) (fcache (map str any))) (!io !fs-ro !exec)
+(def- verify-sexp-clauses ((root str) (root-rp str) (pins-rel str) (def-lean str) (expect-lean (? str)) (req-lean bool) (clauses (list any)) (tot i64) (subst i64) (bound-exp bool) (saw-ver bool) (fcache (map str any))) (!io !fs-ro !exec !try)
   (if (null clauses)
     (cond
       ((fx= subst 0)
@@ -2038,13 +2095,17 @@
                (vec 'err (cat pins-rel ": (diff-harness \"path\") expects 1 string") fcache)))
             ((eq tag 'sha256)
              (if (and (fx= (length args) 2) (stringp (car args)) (stringp (car (cdr args))))
-               (let ((sp (safe-repo-path-rp root root-rp (car args))))
-                 (if (not (eq (car sp) 'ok))
-                   (vec 'err (cat pins-rel ": " (cdr sp)) fcache)
-                   (let ((got (crypto/sha256-hex (read-file (cdr sp)))))
-                     (if (equal got (car (cdr args)))
-                       (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean (cdr clauses) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver fcache)
-                       (vec 'err (cat pins-rel ": sha256 mismatch for " (car args) ": expected " (car (cdr args)) ", got " got) fcache)))))
+               (let ((sp (source-path root root-rp (car args) fcache)))
+                 (if (not (eq (at sp 0) 'ok))
+                   (vec 'err (cat pins-rel ": " (at sp 1)) (at sp 2))
+                   (let ((rd (safe-read-file (at sp 1) (car args)))
+                         (fc2 (at sp 2)))
+                     (if (not (eq (car rd) 'ok))
+                       (vec 'err (cat pins-rel ": " (cdr rd)) fc2)
+                       (let ((got (crypto/sha256-hex (cdr rd))))
+                         (if (equal got (car (cdr args)))
+                           (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean (cdr clauses) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver fc2)
+                           (vec 'err (cat pins-rel ": sha256 mismatch for " (car args) ": expected " (car (cdr args)) ", got " got) fc2)))))))
                (vec 'err (cat pins-rel ": (sha256 \"path\" \"hex\") expects 2 strings") fcache)))
             ((eq tag 'prefix-pin)
              (if (and (fx= (length args) 3) (stringp (car args))
@@ -2071,7 +2132,7 @@
             (t (vec 'err (cat pins-rel ": unknown (lean-pins ...) clause '" (str tag) "'") fcache))))))))
 
 ;; Verify line-oriented `key = value` `.pins` manifest clauses with O(N+K) indexing & proof-binding guard.
-(def- verify-kv-lines ((root str) (root-rp str) (pins-rel str) (def-lean str) (expect-lean (? str)) (req-lean bool) (lines (list str)) (tot i64) (subst i64) (bound-exp bool) (saw-ver bool) (fcache (map str any))) (!io !fs-ro !exec)
+(def- verify-kv-lines ((root str) (root-rp str) (pins-rel str) (def-lean str) (expect-lean (? str)) (req-lean bool) (lines (list str)) (tot i64) (subst i64) (bound-exp bool) (saw-ver bool) (fcache (map str any))) (!io !fs-ro !exec !try)
   (if (null lines)
     (cond
       ((fx= subst 0)
@@ -2109,13 +2170,17 @@
                   (let ((ts (s/split-ws val)))
                     (if (not (fx= (length ts) 2))
                       (vec 'err (cat pins-rel ": sha256 expects '<path> <hex>'") fcache)
-                      (let ((sp (safe-repo-path-rp root root-rp (car ts))))
-                        (if (not (eq (car sp) 'ok))
-                          (vec 'err (cat pins-rel ": " (cdr sp)) fcache)
-                          (let ((got (crypto/sha256-hex (read-file (cdr sp)))))
-                            (if (equal got (car (cdr ts)))
-                              (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver fcache)
-                              (vec 'err (cat pins-rel ": sha256 mismatch for " (car ts)) fcache))))))))
+                      (let ((sp (source-path root root-rp (car ts) fcache)))
+                        (if (not (eq (at sp 0) 'ok))
+                          (vec 'err (cat pins-rel ": " (at sp 1)) (at sp 2))
+                          (let ((rd (safe-read-file (at sp 1) (car ts)))
+                                (fc2 (at sp 2)))
+                            (if (not (eq (car rd) 'ok))
+                              (vec 'err (cat pins-rel ": " (cdr rd)) fc2)
+                              (let ((got (crypto/sha256-hex (cdr rd))))
+                                (if (equal got (car (cdr ts)))
+                                  (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver fc2)
+                                  (vec 'err (cat pins-rel ": sha256 mismatch for " (car ts)) fc2))))))))))
                  ((or (equal key "const") (equal key "struct-offset") (equal key "enum-tag"))
                   (let ((ts (s/split-ws val)))
                     (cond
@@ -2148,12 +2213,12 @@
         (t (s/starts-with ln "("))))))
 
 ;; Verify one `.pins` manifest inside root sharing cached indexes, wiring, and lean --version across calls.
-(def- verify-one-pins-cached ((root str) (root-rp str) (pins-arg str) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
-  (let ((sp (safe-repo-path-rp root root-rp pins-arg)))
-    (if (not (eq (car sp) 'ok))
-      (vec 'err (cat pins-arg ": " (cdr sp)) fcache)
+(def- verify-one-pins-cached ((root str) (root-rp str) (pins-arg str) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec !try)
+  (let* ((sp (safe-repo-path-rp root root-rp pins-arg)) (rd (if (eq (car sp) 'ok) (safe-read-file (cdr sp) pins-arg) sp)))
+    (if (not (eq (car rd) 'ok))
+      (vec 'err (cat pins-arg ": " (cdr rd)) fcache)
       (let* ((pins-rel (or (canonical-rel root-rp (cdr sp)) pins-arg))
-             (raw (read-file (cdr sp)))
+             (raw (cdr rd))
              (lines (s/split-lines (normalize-lf raw)))
              (def-lean (if (s/ends-with pins-rel ".pins")
                          (cat (sub pins-rel 0 (fx- (len pins-rel) 5)) ".lean")
@@ -2180,7 +2245,7 @@
           (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean lines 0 0 nil nil fcache))))))
 
 ;; Verify one `.pins` manifest standalone (used by self-tests).
-(def- verify-one-pins ((root str) (pins-arg str) (expect-lean (? str))) (!io !fs-ro !exec)
+(def- verify-one-pins ((root str) (pins-arg str) (expect-lean (? str))) (!io !fs-ro !exec !try)
   (let ((root-rp (sh/realpath root)))
     (if (null root-rp)
       (cons 'err (cat pins-arg ": cannot resolve repository root"))
@@ -2225,7 +2290,7 @@
     (s/sort-strings (append a b))))
 
 ;; Run verification over a list of `.pins` manifest paths, sharing root-rp + fcache (incl. lean --version!).
-(def- verify-pins-list ((root str) (root-rp str) (paths (list str)) (expect-lean (? str)) (req-lean bool) (fcache (map str any)) (fails i64)) -> i64 (!io !fs-ro !exec)
+(def- verify-pins-list ((root str) (root-rp str) (paths (list str)) (expect-lean (? str)) (req-lean bool) (fcache (map str any)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
   (if (null paths)
     fails
     (let* ((p (car paths))
@@ -2249,8 +2314,21 @@
                         ", got " (if is-ok "ok" (cat "err: " (cdr res)))))
         1))))
 
+;; Assert one self-test case fails with an error message containing want-sub and never "missing file inside repository root".
+(def- assert-selftest-refusal ((label str) (res any) (want-sub str)) -> i64 !io
+  (let* ((is-err (eq (car res) 'err))
+         (msg (if is-err (str (cdr res)) ""))
+         (ok (and is-err (s/contains msg want-sub)
+                  (not (s/contains msg "missing file inside repository root")))))
+    (if ok
+      (progn (print (cat "  [OK] " label)) 0)
+      (progn
+        (print-err (cat "  [FAIL] " label ": expected refusal containing '" want-sub
+                        "', got " (if is-err (cat "err: " msg) "ok")))
+        1))))
+
 ;; Run Round-4 C & Lean adversarial extractor self-tests inside temp directory tmp.
-(def- run-edge-selftests-r4 ((tmp str)) -> i64 (!io !fs !exec)
+(def- run-edge-selftests-r4 ((tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((_h4 (write-file (sh/path-join tmp "r4.h")
                 (cat "#ifndef R4_H\n#define R4_H\n"
                      "#define OK_EIGHT 8\n"
@@ -2333,7 +2411,7 @@
     f18))
 
 ;; Run Round-2 & Round-3 C/Lean adversarial extractor edge-case tests inside temp directory tmp.
-(def- run-edge-selftests ((tmp str)) -> i64 (!io !fs !exec)
+(def- run-edge-selftests ((tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((_gh (write-file (sh/path-join tmp "guarded.h")
                 (cat "/* real C header with include guard */\n"
                      "#ifndef GUARDED_H\n#define GUARDED_H\n"
@@ -2569,7 +2647,7 @@
     f12))
 
 ;; Run additional Round-23 negative regressions on `(db-mobile-pin ...)`, `defun` shadowing, and diff-harness wiring.
-(def- run-dbm-r23-selftests ((droot str) (lpfx str) (cblk str) (mblk str) (prel str) (lrel str)) -> i64 (!io !fs !exec)
+(def- run-dbm-r23-selftests ((droot str) (lpfx str) (cblk str) (mblk str) (prel str) (lrel str)) -> i64 (!io !fs !exec !try)
   (let* ((psha (crypto/sha256-hex lpfx))
          (p-ok (cat "(db-mobile-pin (lean-version \"4.36.0\") (prefix-sha256 \"" psha "\") " cblk " " mblk ")\n"))
          ;; 1. Unpinned `def` appended after `-- Axiom audits` rejected
@@ -2643,7 +2721,7 @@
     f15))
 
 ;; Run Round-25 closed-world allowlist regressions (`lean` flags, `--lib-dir`, `VAR=`, `mkdir`, and `0644` direct `.aln`).
-(def- run-r25-allowlist-selftests ((tmp str) (droot str) (prel str) (lrel str)) -> i64 (!io !fs !exec)
+(def- run-r25-allowlist-selftests ((tmp str) (droot str) (prel str) (lrel str)) -> i64 (!io !fs !exec !try)
   (let* ((vh (sh/path-join droot "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
          (dh ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\n")
          (dm ".PHONY: verify verify-demo\nverify: verify-demo\n")
@@ -2689,7 +2767,7 @@
     f11))
 
 ;; Run isolated positive and negative `(db-mobile-pin ...)` unit tests inside tmp/dbm.
-(def- run-dbm-pin-selftests ((tmp str)) -> i64 (!io !fs !exec)
+(def- run-dbm-pin-selftests ((tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((droot (sh/path-join tmp "dbm"))
          (_m1 (sh/mkdir-p (sh/path-join droot "lib/db_mobile")))
          (_m2 (sh/mkdir-p (sh/path-join droot "bench/verify/db_mobile")))
@@ -2771,7 +2849,7 @@
 
 ;; Rehash each fixture on disk. Only the intended diagnostic counts, never a stale pin or wiring error.
 (def- mlm-cases ((root str) (file str) (raw str) (model str) (xs (list (vec str))) (bad i64))
-  -> i64 (!io !fs !exec)
+  -> i64 (!io !fs !exec !try)
   (if (null xs) bad
     (let* ((x (car xs)) (why (at x 3)) (src (s/replace-all raw (at x 1) (at x 2)))
            (pins (cat "(ml-mobile-pin (lean-version \"4.36.0\") (lean-file \"" file "\")\n"
@@ -2787,7 +2865,7 @@
       (mlm-cases root file raw model (cdr xs) (fx+ bad err)))))
 
 ;; A clean rehash must pass first: a stale seal must not make a negative fixture pass vacuously.
-(def- mlm-fixtures ((repo str) (root str) (kind str) (xs (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- mlm-fixtures ((repo str) (root str) (kind str) (xs (list (vec str))) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((base (cat "bench/verify/ml_mobile/MlMobile" kind "Proofs")) (file (cat base ".lean"))
          (raw (normalize-lf (read-file (sh/path-join repo file))))
          (pins (read-file (sh/path-join repo (cat base ".pins")))) (i (string-find pins "(model-constants" 0))
@@ -2796,7 +2874,7 @@
       (mlm-cases root file raw (sub pins i (len pins)) (cons control xs) bad))))
 
 ;; Use the same real headers as the vector harness, but rehash and check them on disk.
-(def- run-mlm-anchor-selftests ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-mlm-anchor-selftests ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (sh/path-join tmp "mlm"))
          (found (find-repo-root (sh/dirname (or (sh/getenv "ALIEN_SCRIPT_PATH") "."))))
          (repo (str (or found (sh/cwd))))
@@ -2817,8 +2895,125 @@
          (d (mlm-fixtures repo root "Control" (cases/control) c)))
     (mlm-fixtures repo root "Vision" (cases/vision) d)))
 
+;; Test library topic-folder resolution in check-lean-pins (flat and moved layouts, fail-closed refusals, live sha256).
+(def- run-topic-folder-selftests ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((troot (sh/path-join tmp "tf"))
+         (lib-d (sh/path-join troot "lib"))
+         (touch-d (sh/path-join lib-d "touch"))
+         (aot-d (sh/path-join touch-d "aot_mods"))
+         (oth-d (sh/path-join touch-d "other_mods"))
+         (mark (sh/path-join lib-d "TOPIC-FOLDERS"))
+         (flat-f (sh/path-join touch-d "aot_native_common.aln"))
+         (moved-f (sh/path-join aot-d "aot_native_common.aln"))
+         (other-f (sh/path-join oth-d "aot_native_common.aln"))
+         (src "(module touch.aot_native_common (def am-bc-max-consts () -> i64 65536))\n")
+         (src-cmt (cat ";; comment\n" src))
+         (src-bad "(module touch.aot_native_common (def am-bc-max-consts () -> i64 65535))\n")
+         (src-sha (crypto/sha256-hex src))
+         (lrel "lib/touch/verify_touch_theorems.lean")
+         (prel "lib/touch/verify_touch_theorems.pins")
+         (krel "lib/touch/verify_touch_kv.pins")
+         (brel "lib/touch/bad_topic_path.pins")
+         (_d0 (sh/mkdir-p touch-d))
+         (_tc (write-file (sh/path-join troot "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
+         (_mk (write-file mark "alien-topic-folders 1\n"))
+         (_lf (write-file (sh/path-join troot lrel) "namespace AlienTouch\ndef AM_BC_MAX_CONSTS : Nat := 65536\nend AlienTouch\n"))
+         (_pf (write-file (sh/path-join troot prel)
+                (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"" lrel "\")\n"
+                     "  (const \"lib/touch/aot_native_common.aln\" \"am-bc-max-consts\" \"AlienTouch.AM_BC_MAX_CONSTS\" 65536)\n"
+                     "  (sha256 \"lib/touch/aot_native_common.aln\" \"" src-sha "\"))\n")))
+         (_kf (write-file (sh/path-join troot krel)
+                (cat "lean-version = 4.36.0\nlean-file = " lrel "\n"
+                     "const = lib/touch/aot_native_common.aln am-bc-max-consts AlienTouch.AM_BC_MAX_CONSTS\n"
+                     "sha256 = lib/touch/aot_native_common.aln " src-sha "\n")))
+         (_bf (write-file (sh/path-join troot brel)
+                (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"" lrel "\")\n"
+                     "  (const \"lib/touch/aot_mods/aot_native_common.aln\" \"am-bc-max-consts\" \"AlienTouch.AM_BC_MAX_CONSTS\" 65536))\n")))
+         (_w0 (write-file flat-f src))
+         (f0 (assert-selftest "topic positive: flat layout const + sha256 passes" (verify-one-pins troot prel lrel) t))
+         (_m1 (sh/mkdir-p aot-d)) (_w1 (write-file moved-f src)) (_u1 (sys-unlink flat-f))
+         (f1 (fx+ f0 (assert-selftest "topic positive: moved layout const + sha256 passes with unchanged logical path"
+                       (verify-one-pins troot prel lrel) t)))
+         (f2 (fx+ f1 (assert-selftest "topic positive: KV moved layout const + sha256 passes"
+                       (verify-one-pins troot krel lrel) t)))
+         (_w2 (write-file moved-f src-bad))
+         (f3 (fx+ f2 (assert-selftest-refusal "topic negative: moved + edited const fails with const mismatch"
+                       (verify-one-pins troot prel lrel) "const mismatch")))
+         (_w3 (write-file moved-f src-cmt))
+         (f4 (fx+ f3 (assert-selftest-refusal "topic negative: moved + edited comment fails sexp sha256 on moved file"
+                       (verify-one-pins troot prel lrel) "sha256 mismatch")))
+         (f5 (fx+ f4 (assert-selftest-refusal "topic negative: moved + edited comment fails KV sha256 on moved file"
+                       (verify-one-pins troot krel lrel) "sha256 mismatch")))
+         (_w4 (write-file moved-f src)) (_w5 (write-file flat-f src))
+         (f6 (fx+ f5 (assert-selftest-refusal "topic negative: second copy (flat + topic) refused, never missing"
+                       (verify-one-pins troot prel lrel) "two files hold one library module")))
+         (_u2 (sys-unlink flat-f)) (_m2 (sh/mkdir-p oth-d)) (_w6 (write-file other-f src))
+         (f7 (fx+ f6 (assert-selftest-refusal "topic negative: second copy (two topic folders) refused, never missing"
+                       (verify-one-pins troot prel lrel) "two files hold one library module")))
+         (_rmo (sh/rm-rf oth-d)) (_u3 (sys-unlink mark))
+         (f8 (fx+ f7 (assert-selftest-refusal "topic negative: missing TOPIC-FOLDERS marker refused, never missing"
+                       (verify-one-pins troot prel lrel) "without a TOPIC-FOLDERS marker")))
+         (_mkp (write-file (sh/path-join touch-d "TOPIC-FOLDERS") "alien-topic-folders 1\n"))
+         (f8b (fx+ f8 (assert-selftest-refusal "topic negative: package-level TOPIC-FOLDERS marker does not count"
+                        (verify-one-pins troot prel lrel) "without a TOPIC-FOLDERS marker")))
+         (_umkp (sys-unlink (sh/path-join touch-d "TOPIC-FOLDERS")))
+         (_w7 (write-file mark "alien-topic-folders 2\n")) (_u4 (sys-unlink moved-f)) (_w8 (write-file flat-f src))
+         (f9 (fx+ f8b (assert-selftest-refusal "topic negative: unsupported TOPIC-FOLDERS version refused even in flat layout"
+                       (verify-one-pins troot prel lrel) "unsupported topic folder marker")))
+         (_u5 (sys-unlink mark)) (_sl0 (sh/exec-cmd (list "ln" "-s" flat-f mark) ""))
+         (f10 (fx+ f9 (assert-selftest-refusal "topic negative: symlinked TOPIC-FOLDERS refused, never missing"
+                        (verify-one-pins troot prel lrel) "symlink")))
+         (_u6 (sys-unlink mark)) (_w9 (write-file mark "alien-topic-folders 1\n"))
+         (_rma (sh/rm-rf aot-d)) (_sl1 (sh/exec-cmd (list "ln" "-s" touch-d aot-d) "")) (_u7 (sys-unlink flat-f))
+         (f11 (fx+ f10 (assert-selftest-refusal "topic negative: symlinked topic folder refused, never missing"
+                         (verify-one-pins troot prel lrel) "cannot read directory")))
+         (_u8 (sys-unlink aot-d)) (_m3 (sh/mkdir-p aot-d))
+         (ext-f (sh/path-join troot "outside_mod.aln")) (_we (write-file ext-f src))
+         (_sl2 (sh/exec-cmd (list "ln" "-s" ext-f moved-f) ""))
+         (f12 (fx+ f11 (assert-selftest-refusal "topic negative: symlinked moved module refused, never missing"
+                         (verify-one-pins troot prel lrel) "symlink")))
+         (_u9 (sys-unlink moved-f)) (_w10 (write-file moved-f src))
+         (_w11 (write-file (sh/path-join touch-d "Aot_native_common.aln") src))
+         (f13 (fx+ f12 (assert-selftest-refusal "topic negative: uppercase module name refused, never missing"
+                         (verify-one-pins troot prel lrel) "lowercase name")))
+         (_u10 (sys-unlink (sh/path-join touch-d "Aot_native_common.aln")))
+         (f14 (fx+ f13 (assert-selftest-refusal "topic negative: topic-folder path in .pins rejected (must stay logical)"
+                         (verify-one-pins troot brel lrel) "logical path without topic folder"))))
+    (run-als-and-harness-selftests troot lrel src f14)))
+
+;; Typed Alien-S sources follow the rules above. A harness is a script: only its exact path counts.
+(def- run-als-and-harness-selftests ((root str) (lrel str) (src str) (f0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((d (sh/path-join root "lib/touch")) (als "(def leaf-max () -> i64 (return 65536))\n")
+         (at-p (lambda ((rel str)) -> str (sh/path-join root rel)))
+         (_w (progn (write-file (funcall at-p "lib/touch/als.pins")
+                      (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"" lrel "\")\n"
+                           "  (const \"lib/touch/leaf.als\" \"leaf-max\" \"AlienTouch.AM_BC_MAX_CONSTS\" 65536)\n"
+                           "  (sha256 \"lib/touch/leaf.als\" \"" (crypto/sha256-hex als) "\"))\n"))
+                    (write-file (sh/path-join d "leaf.als") als)))
+         (f1 (fx+ f0 (assert-selftest "als positive: flat .als const and sha256" (verify-one-pins root "lib/touch/als.pins" lrel) t)))
+         (_m (progn (sys-unlink (sh/path-join d "leaf.als")) (write-file (sh/path-join d "aot_mods/leaf.als") als)))
+         (f2 (fx+ f1 (assert-selftest "als positive: the same .als file in a topic folder" (verify-one-pins root "lib/touch/als.pins" lrel) t)))
+         (_e (write-file (sh/path-join d "aot_mods/leaf.als") (s/replace-all als "65536" "65535")))
+         (f3 (fx+ f2 (assert-selftest-refusal "als negative: moved and edited" (verify-one-pins root "lib/touch/als.pins" lrel) "mismatch")))
+         (_t (progn (write-file (sh/path-join d "aot_mods/leaf.als") als) (write-file (sh/path-join d "leaf.aln") als)))
+         (f4 (fx+ f3 (assert-selftest-refusal "als negative: leaf.aln beside a moved leaf.als" (verify-one-pins root "lib/touch/als.pins" lrel) "two files hold one library module")))
+         (_x (sys-unlink (sh/path-join d "aot_mods/leaf.als")))
+         (r5 (verify-one-pins root "lib/touch/als.pins" lrel))
+         (f5 (fx+ f4 (assert-selftest "als negative: a pin on leaf.als does not accept leaf.aln" r5 nil)))
+         (_h (progn (sys-unlink (sh/path-join d "leaf.aln"))
+                    (write-file (funcall at-p "Makefile") ".PHONY: verify verify-demo\nverify: verify-demo\nverify-demo:\n\tbuild/alien-run --lib-dir lib lib/touch/h.aln\n")
+                    (write-file (funcall at-p "lib/touch/h.pins")
+                      (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"" lrel "\") (diff-harness \"lib/touch/h.aln\")\n"
+                           "  (const \"lib/touch/aot_native_common.aln\" \"am-bc-max-consts\" \"AlienTouch.AM_BC_MAX_CONSTS\" 65536))\n"))
+                    (write-file (sh/path-join d "h.aln") (cat "(def xa-cli-main () -> i64 !fs-ro (if (equal (read-file \"" lrel "\") \"\") 1 0))\n"))))
+         (f6 (fx+ f5 (assert-selftest "harness positive: at the path the Makefile runs" (verify-one-pins root "lib/touch/h.pins" lrel) t)))
+         (_v (sys-rename (sh/path-join d "h.aln") (sh/path-join d "aot_mods/h.aln")))
+         (r7 (verify-one-pins root "lib/touch/h.pins" lrel)))
+    (fx+ f6 (assert-selftest "harness negative: moved to a topic folder, where the Makefile does not find it"
+              (if (s/contains (str (cdr r7)) "missing file inside repository root: lib/touch/h.aln") r7 (cons 'ok "wrong reason")) nil))))
+
 ;; Run built-in positive and negative tamper unit tests in an isolated temp directory.
-(def- run-self-test () -> i64 (!io !fs !fs-ro !exec)
+(def- run-self-test () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((tmp (sh/mktemp-dir "check_lean_pins_st")))
     (if (null tmp)
       (progn (print-err "[FAIL] check-lean-pins --self-test: failed to create temp dir") 1)
@@ -2889,10 +3084,11 @@
              (f11 (fx+ f10 (run-mk-r14-selftests tmp)))
              (f12 (fx+ f11 (run-dbm-pin-selftests tmp)))
              (f13 (fx+ f12 (fx+ (run-mlm-piece-selftests) (run-mlm-anchor-selftests tmp))))
+             (f14 (fx+ f13 (run-topic-folder-selftests tmp)))
              (_rm (sh/rm-rf tmp)))
-        (if (fx= f13 0)
-          (progn (print "[PASS] check-lean-pins --self-test: 183/183 checks passed") 0)
-          (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f13) " failure(s)")) 1))))))
+        (if (fx= f14 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 206/206 checks passed") 0)
+          (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f14) " failure(s)")) 1))))))
 
 ;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).
 (def- parse-cli ((args (list str)) (root (? str)) (exp-lean (? str)) (all-p bool) (st-p bool) (req-lean bool) (help-p bool) (paths (list str)))
@@ -2917,7 +3113,7 @@
         (t (parse-cli (cdr args) root exp-lean all-p st-p req-lean help-p (cons a paths)))))))
 
 ;; Main CLI entrypoint for check-lean-pins.aln.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cfg (parse-cli (cdr (sys-argv)) nil nil nil nil nil nil nil))
          (root-opt (at cfg 0))
          (exp-lean (at cfg 1))

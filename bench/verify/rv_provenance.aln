@@ -12,6 +12,7 @@
   (import rv_mk_wiring :as mkw)
   (import rv_proof_value :as pv)
   (import rv_harness :as rvh)
+  (import devtools.mod_path :as mp)
   (import rv_collateral :as rvc)
   (export check-provenance-file
           run-provenance-check
@@ -1398,7 +1399,8 @@
            (hd (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (pairp (car (at pr 1)))) (car (car (at pr 1))) nil)))
       (cond
         ((eq hd 'db-mobile-pin) (db-mobile-pin-deps))
-        ((or (eq hd 'lean-pins) (eq hd 'ml-mobile-pin)) (extract-sexp-pins-deps (cdr (car (at pr 1))) nil))
+        ((or (eq hd 'lean-pins) (eq hd 'ml-mobile-pin) (eq hd 'pure-aln-gpu-sm90a-pin))
+         (extract-sexp-pins-deps (cdr (car (at pr 1))) nil))
         (t (extract-kv-pins-deps (s/split-lines (norm-lf raw)) nil)))))
 
   ;; Extract all transitive source/harness paths referenced inside `.pins` manifests, caching parses in pcache.
@@ -1609,12 +1611,15 @@
                        (progn (print-err (cat "  [FAIL] modified " (cdr r)))
                               (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx ck2 (fx+ fails 1))))))))))))))
 
+  ;; Pins name a module of lib/ without its topic folder. A script such as a harness keeps its exact path.
+  (def- pinned-name ((p str)) -> str (if (s/starts-with p "lib/") (mp/flat-path p) p))
+
   ;; Collect deduplicated list of dependent tagged proofs affected by any path in changed-all (not already checked).
   (def- collect-affected-proofs ((changed-all (list str)) (rev (map str (list str))) (checked (map str bool)) (seen (map str bool)) (acc (list str))) -> (list str)
     (if (null changed-all)
       (s/sort-strings acc)
-      (let* ((ev (car changed-all))
-             (ps (if (has rev ev) (get rev ev) nil)))
+      (let* ((ev (car changed-all)) (name (pinned-name ev))
+             (ps (append (get-or rev ev nil) (if (equal name ev) nil (get-or rev name nil)))))
         (collect-affected-proofs-inner ps (cdr changed-all) rev checked seen acc))))
 
   ;; Inner helper accumulating unseen dependent proofs for one evidence path.
@@ -2668,6 +2673,18 @@
               (if (null head-reg) 1 (check-tracked-inventory new head-reg 0))))))
         (t 0))))
 
+  ;; A new file can leave a module of lib/ without exactly one valid file (a second copy, a bad name or a link), and then
+  ;; no pin can be checked, although no proof depends on the new path. A plain edit cannot do that and costs nothing here.
+  (def- ratchet-check-library ((snap str) (added (list str)) (chg-all (list str)) (fails i64)) -> i64 (!io !fs-ro !try)
+    (if (not (or (any-lib-path-p added) (member "lib/TOPIC-FOLDERS" chg-all)))
+      fails
+      (let ((r (xa-try (lambda () (mp/library-files (sh/path-join snap "lib"))))))
+        (if (eq (at r 0) 'ok) fails
+          (progn (print-err (cat "  [FAIL] library layout: " (str (at r 1)))) (fx+ fails 1))))))
+
+  (def- any-lib-path-p ((ps (list str))) -> bool
+    (and (pairp ps) (or (s/starts-with (car ps) "lib/") (any-lib-path-p (cdr ps)))))
+
   ;; Snapshot the staged index itself, never the working tree or an untracked overlay.
   (def- resolve-head (root ref) !exec
     (cond
@@ -2684,7 +2701,7 @@
       (sh/exec-cmd (append mid (list "--" "bench/verify" "lib")) "")))
 
   ;; CLI entry for `--provenance-ratchet <base-ref>` (with optional `--head <head-ref>` immutable snapshot).
-  (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec)
+  (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec !try)
     (let ((br (resolve-commit-sha root base-ref))
           (hr (resolve-head root head-ref)))
       (cond
@@ -2734,7 +2751,8 @@
                                (deps (if (any-global-wiring-changed-p chg-all (at ctx 3))
                                        (filter-unchecked all-tagged (at rc-res 1) nil)
                                        (collect-affected-proofs chg-all rev (at rc-res 1) (map) nil)))
-                               (f3 (ratchet-check-dependents snap deps ctx (at rc-res 0)))
+                               (f2 (ratchet-check-library snap (append (split-nul (at r-add 1)) unt-l) chg-all (at rc-res 0)))
+                               (f3 (ratchet-check-dependents snap deps ctx f2))
                                (f4 (ratchet-check-standalone-pins snap snap-rp pins-chg rev f3)))
                           (if (fx= f4 0)
                             (progn
