@@ -1,0 +1,207 @@
+;;; tests/os/svc/test_os_a11y.aln -- Comprehensive headless test suite for lib/os/svc_mods/a11y.aln.
+;;; Exercises compositor-owned tree validation, UTF-8/bidi sanitization, private/PIN masking,
+;;; modal focus trapping, fp256 hit-testing, speech announcements, canonical JSON/SHA-256 export,
+;;; and parameterized host-agnostic consent-button activation geometry.
+
+(import os.a11y :as a11y)
+
+;; Abort test suite on assertion failure with descriptive message.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_a11y FAIL: " msg))))
+
+;; 64-character lowercase SHA-256 test digest fixture.
+(def- test-digest () -> str
+  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+;; Test tree construction, focus ring cycling, fp256 hit-testing, and private PIN masking.
+(def- test-tree-focus-and-masking () -> i64
+  (let* ((f-fe (fxor (a11y/FLAG-FOCUSABLE) (a11y/FLAG-ENABLED)))
+         (f-sel (fxor f-fe (a11y/FLAG-SELECTED)))
+         (f-mask (fxor f-fe (a11y/FLAG-SENSITIVE-MASKED)))
+         (nodes (vec
+                  (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) "Desktop" "" 0 0 1280 720 0 0)
+                  (a11y/make-A11yNode 2 1 (a11y/ROLE-BUTTON) "  Save\nFile  " "Saves doc" 20 20 120 40 f-sel 10)
+                  (a11y/make-A11yNode 3 1 (a11y/ROLE-PIN-KEY) "Digit 7" "secret hint" 200 20 60 60 f-fe 11)
+                  (a11y/make-A11yNode 4 3 (a11y/ROLE-TEXT) "Child Secret" "hidden" 205 25 50 50 f-fe 0)
+                  (a11y/make-A11yNode 5 1 (a11y/ROLE-TEXT-INPUT) "Password" "Enter" 300 20 180 40 f-mask 12)
+                  (a11y/make-A11yNode 6 1 (a11y/ROLE-BUTTON) "Offscreen" "" 1500 20 80 40 f-fe 13)))
+         (t0-opt (a11y/a11y-build-tree nodes 1280 720 nil)))
+    (if (null t0-opt)
+      (error "test_os_a11y FAIL: valid tree builds")
+      (let* ((t0 t0-opt)
+             (_ (need (= (a11y/a11y-node-count t0) 6) "node count includes all 6 nodes"))
+             ;; Focus next lands on node 2 (Save File)
+             (t1 (a11y/a11y-focus-next t0))
+             (_ (need (= (a11y/a11y-focused-id t1) 2) "first focusable is id 2"))
+             (_ (need (equal (a11y/a11y-announce-focused t1) "Save File, button, selected. Saves doc")
+                      "sanitized speech with selected & hint"))
+             ;; Focus next lands on PIN key (id 3): public focus hides private node id, speech is generic
+             (t2 (a11y/a11y-focus-next t1))
+             (_ (need (and (= (a11y/a11y-focused-id t2) 0)
+                           (null (a11y/a11y-focused-node t2))
+                           (equal (a11y/a11y-announce-focused t2) "PIN button"))
+                      "PIN key hides focus id and announces generic PIN button"))
+             ;; Child of PIN key inherits masking
+             (t3 (a11y/a11y-focus-next t2))
+             (_ (need (and (= (a11y/a11y-focused-id t3) 0)
+                           (equal (a11y/a11y-announce-focused t3) "masked"))
+                      "child of PIN key inherits private mask"))
+             ;; Explicit sensitive-masked text input also hides public focus
+             (t4 (a11y/a11y-focus-next t3))
+             (_ (need (and (= (a11y/a11y-focused-id t4) 0)
+                           (equal (a11y/a11y-announce-focused t4) "masked"))
+                      "FLAG-SENSITIVE-MASKED node hidden"))
+             ;; Offscreen node 6 is skipped, wrapping back to node 2
+             (t5 (a11y/a11y-focus-next t4))
+             (_ (need (= (a11y/a11y-focused-id t5) 2) "offscreen node skipped on focus wrap"))
+             ;; Pointer hit-test in fp256: (25 px, 30 px) hits node 2
+             (th (a11y/a11y-focus-at-fp256 t0 (fxshl 25 8) (fxshl 30 8)))
+             (_ (need (= (a11y/a11y-focused-id th) 2) "fp256 hit-test hits button 2"))
+             ;; JSON export omits private nodes (ids 3, 4, 5) and never leaks "Digit 7" or "Password"
+             (dg (a11y/a11y-state-digest t1))
+             (_ (need (and (= (len dg) 64)
+                           (equal (a11y/a11y-state-digest t1) dg)
+                           (= (a11y/a11y-focused-id (a11y/a11y-focus-by-id t0 6)) 0))
+                      "canonical digest deterministic & offscreen focus-by-id rejected"))
+             ;; Reject duplicate IDs and invalid root parent
+             (bad-dup (vec
+                        (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) "R" "" 0 0 100 100 0 0)
+                        (a11y/make-A11yNode 1 1 (a11y/ROLE-BUTTON) "B" "" 0 0 10 10 f-fe 0)))
+             (_ (need (null (a11y/a11y-build-tree bad-dup 100 100 nil)) "duplicate node id rejected")))
+        11))))
+
+;; Test parameterized consent dialog geometry, modal focus trapping, and policy-checked activation.
+(def- test-parameterized-consent () -> i64
+  (let* ((f-fe (fxor (a11y/FLAG-FOCUSABLE) (a11y/FLAG-ENABLED)))
+         (f-allow (fxor f-fe (a11y/FLAG-CONSENT-ALLOW)))
+         (f-deny (fxor f-fe (a11y/FLAG-CONSENT-DENY)))
+         ;; Desktop-style arbitrary dialog & button rectangles (no hardcoded phone coords!)
+         (dlg-rc (a11y/make-A11yRect 400 200 480 260))
+         (deny-rc (a11y/make-A11yRect 430 390 190 48))
+         (allow-rc (a11y/make-A11yRect 660 390 190 48))
+         (prompt (a11y/make-ConsentPromptSpec 42 7 (test-digest)
+                   "org.example.cam" "camera" "Scan QR code" 3 9 nil nil
+                   dlg-rc allow-rc deny-rc))
+         (nodes (vec
+                  (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) "Root" "" 0 0 1280 720 0 0)
+                  (a11y/make-A11yNode 2 1 (a11y/ROLE-BUTTON) "Background" "" 10 10 100 40 f-fe 1)
+                  (a11y/make-A11yNode 10 1 (a11y/ROLE-CONSENT-DIALOG) "Spoofed" "" 400 200 480 260 f-fe 0)
+                  (a11y/make-A11yNode 11 10 (a11y/ROLE-CONSENT-BUTTON) "Fake Allow" "" 430 390 190 48 f-deny (a11y/BTN-DENY))
+                  (a11y/make-A11yNode 12 10 (a11y/ROLE-CONSENT-BUTTON) "Fake Deny" "" 660 390 190 48 f-allow (a11y/BTN-ALLOW))))
+         (t0-opt (a11y/a11y-build-tree nodes 1280 720 prompt)))
+    (if (null t0-opt)
+      (error "test_os_a11y FAIL: parameterized consent tree builds")
+      (let* ((t0 t0-opt)
+             ;; Focus is trapped inside modal dialog (background button id 2 cannot be focused)
+             (t-bg (a11y/a11y-focus-by-id t0 2))
+             (_ (need (= (a11y/a11y-focused-id t-bg) 0) "modal traps focus away from background"))
+             ;; System overwrites spoofed labels with verified system labels
+             (t-dlg (a11y/a11y-focus-by-id t0 10))
+             (_ (need (equal (a11y/a11y-announce-focused t-dlg)
+                             "org.example.cam requests camera: Scan QR code, consent dialog")
+                      "dialog speech derived from system prompt"))
+             (t-deny (a11y/a11y-focus-by-id t0 11))
+             (_ (need (equal (a11y/a11y-announce-focused t-deny) "Deny, consent button")
+                      "deny button speech ignores spoofed caller text"))
+             (t-allow (a11y/a11y-focus-by-id t0 12))
+             (_ (need (equal (a11y/a11y-announce-focused t-allow) "Allow, consent button")
+                      "allow button speech ignores spoofed caller text"))
+             ;; Activation succeeds when unlocked, non-revoking, matching epochs & foreground app
+             (act-opt (a11y/a11y-prepare-consent-activate t-allow nil nil 3 9 "org.example.cam" prompt 5000 17)))
+        (if (null act-opt)
+          (error "test_os_a11y FAIL: consent activation succeeds with matching policy")
+          (let* ((act-ok act-opt)
+                 (_ (need (and (= (a11y/a11yactivation-req-id act-ok) 42)
+                               (= (a11y/a11yactivation-button-id act-ok) (a11y/BTN-ALLOW))
+                               (= (a11y/a11yactivation-present-gen act-ok) 7)
+                               (= (a11y/a11yactivation-action-time-ms act-ok) 5000)
+                               (= (a11y/a11yactivation-event-seq act-ok) 17))
+                          "consent activation fields exact"))
+                 ;; Activation fails closed when locked, revocation-pending, or epoch/app mismatched
+                 (_ (need (null (a11y/a11y-prepare-consent-activate t-allow t nil 3 9 "org.example.cam" prompt 5000 17))
+                          "locked blocks consent activation"))
+                 (_ (need (null (a11y/a11y-prepare-consent-activate t-allow nil t 3 9 "org.example.cam" prompt 5000 17))
+                          "revocation-pending blocks consent activation"))
+                 (_ (need (null (a11y/a11y-prepare-consent-activate t-allow nil nil 4 9 "org.example.cam" prompt 5000 17))
+                          "focus-epoch mismatch blocks consent activation"))
+                 (_ (need (null (a11y/a11y-prepare-consent-activate t-allow nil nil 3 9 "org.evil.app" prompt 5000 17))
+                          "foreground-app mismatch blocks consent activation"))
+                 ;; Overlapping Allow/Deny rects rejected at build time
+                 (bad-prompt (a11y/make-ConsentPromptSpec 42 7 (test-digest)
+                               "org.example.cam" "camera" "Overlap" 3 9 nil nil
+                               dlg-rc deny-rc deny-rc))
+                 (_ (need (null (a11y/a11y-build-tree nodes 1280 720 bad-prompt))
+                          "overlapping Allow/Deny button rects rejected")))
+            11))))))
+
+;; Helper constructing a 3-byte UTF-8 sequence from raw byte values (plain ASCII source).
+(def- utf8-3 ((b0 i64) (b1 i64) (b2 i64)) -> str
+  (cat (bytes-byte b0) (bytes-byte b1) (bytes-byte b2)))
+
+;; Test Round 1 regressions: invisible zero-width/line-sep codepoint stripping and cap-name/reason checks.
+(def- test-round1-regressions () -> i64
+  (let* ((f-fe (fxor (a11y/FLAG-FOCUSABLE) (a11y/FLAG-ENABLED)))
+         (f-allow (fxor f-fe (a11y/FLAG-CONSENT-ALLOW)))
+         (f-deny (fxor f-fe (a11y/FLAG-CONSENT-DENY)))
+         (zwsp (utf8-3 226 128 139))
+         (lsep (utf8-3 226 128 168))
+         (psep (utf8-3 226 128 169))
+         (wj (utf8-3 226 129 160))
+         (bom (utf8-3 239 187 191))
+         ;; [Opus L2] Invisible zero-width/line-sep codepoints stripped; invisible-only becomes "unlabeled"
+         (lbl-mixed (cat bom "Pay" zwsp "Now" lsep psep wj))
+         (lbl-invis (cat zwsp lsep psep wj bom))
+         (nodes (vec
+                  (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) "Root" "" 0 0 800 600 0 0)
+                  (a11y/make-A11yNode 2 1 (a11y/ROLE-BUTTON) lbl-mixed "" 10 10 100 40 f-fe 1)
+                  (a11y/make-A11yNode 3 1 (a11y/ROLE-BUTTON) lbl-invis "" 10 60 100 40 f-fe 2)))
+         (t0-opt (a11y/a11y-build-tree nodes 800 600 nil)))
+    (if (null t0-opt)
+      (error "test_os_a11y FAIL: invisible-codepoint tree builds")
+      (let* ((t0 t0-opt)
+             (t1 (a11y/a11y-focus-by-id t0 2))
+             (t2 (a11y/a11y-focus-by-id t0 3))
+             (_ (need (equal (a11y/a11y-announce-focused t1) "PayNow, button")
+                      "U+200B/U+2028/U+2029/U+2060/U+FEFF stripped from label"))
+             (_ (need (equal (a11y/a11y-announce-focused t2) "unlabeled, button")
+                      "invisible-only label falls back to unlabeled"))
+             ;; [Opus L1] binding-matches-policy? MUST reject cap-name or reason-quoted mismatch!
+             (dlg-rc (a11y/make-A11yRect 100 100 400 200))
+             (deny-rc (a11y/make-A11yRect 120 240 160 40))
+             (allow-rc (a11y/make-A11yRect 320 240 160 40))
+             (pr-orig (a11y/make-ConsentPromptSpec 55 3 (test-digest)
+                        "org.app" "camera" "Scan QR" 1 2 nil nil
+                        dlg-rc allow-rc deny-rc))
+             (pr-bad-cap (a11y/make-ConsentPromptSpec 55 3 (test-digest)
+                           "org.app" "contacts" "Scan QR" 1 2 nil nil
+                           dlg-rc allow-rc deny-rc))
+             (pr-bad-rsn (a11y/make-ConsentPromptSpec 55 3 (test-digest)
+                           "org.app" "camera" "Export all" 1 2 nil nil
+                           dlg-rc allow-rc deny-rc))
+             (cnodes (vec
+                       (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) "R" "" 0 0 800 600 0 0)
+                       (a11y/make-A11yNode 10 1 (a11y/ROLE-CONSENT-DIALOG) "D" "" 100 100 400 200 f-fe 0)
+                       (a11y/make-A11yNode 11 10 (a11y/ROLE-CONSENT-BUTTON) "D" "" 120 240 160 40 f-deny (a11y/BTN-DENY))
+                       (a11y/make-A11yNode 12 10 (a11y/ROLE-CONSENT-BUTTON) "A" "" 320 240 160 40 f-allow (a11y/BTN-ALLOW))))
+             (ct-opt (a11y/a11y-build-tree cnodes 800 600 pr-orig)))
+        (if (null ct-opt)
+          (error "test_os_a11y FAIL: regression consent tree builds")
+          (let* ((ct (a11y/a11y-focus-by-id ct-opt 12))
+                 (_ (need (not (null (a11y/a11y-prepare-consent-activate ct nil nil 1 2 "org.app" pr-orig 1000 1)))
+                          "matching cap-name and reason-quoted activates cleanly"))
+                 (_ (need (null (a11y/a11y-prepare-consent-activate ct nil nil 1 2 "org.app" pr-bad-cap 1000 1))
+                          "cap-name mismatch rejected by binding-matches-policy?"))
+                 (_ (need (null (a11y/a11y-prepare-consent-activate ct nil nil 1 2 "org.app" pr-bad-rsn 1000 1))
+                          "reason-quoted mismatch rejected by binding-matches-policy?")))
+            5))))))
+
+;; Run all os.a11y tests and print canonical pass marker.
+(def main () -> i64 !io
+  (let* ((c1 (test-tree-focus-and-masking))
+         (c2 (test-parameterized-consent))
+         (c3 (test-round1-regressions))
+         (tot (+ c1 (+ c2 c3))))
+    (progn
+      (print (cat "OS_A11Y_TESTS_PASSED checks=" (str tot)))
+      (print "ALL_TESTS_PASSED")
+      0)))

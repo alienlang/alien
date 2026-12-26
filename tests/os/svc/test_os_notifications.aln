@@ -1,0 +1,196 @@
+;;; tests/os/svc/test_os_notifications.aln -- Comprehensive headless test suite for
+;;; lib/os/svc_mods/notifications.aln.
+;;; Exercises bounded queue & monotonic ID/timestamp watermarks, priority/channel/DND/quiet-hours
+;;; filtering, lock-screen redaction, fail-closed lock/consent fencing, quick-settings radio/airplane
+;;; state machine, and deterministic state hashing.
+
+(import os.notifications :as n)
+
+;; Abort test suite on assertion failure with descriptive message.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_notifications FAIL: " msg))))
+
+;; Enqueue k notifications with ids start..(start+k-1) for cap-32 FIFO testing.
+(def- enqueue-many ((st n/NotifCenterState) (id i64) (rem i64)) -> n/NotifCenterState
+  (if (<= rem 0)
+    st
+    (enqueue-many
+      (n/notif-enqueue-on-channel st id "app.bulk" "bulk" (cat "Msg " (str id)) "Body"
+                                  (n/PRIO-NORMAL) (* id 100) nil)
+      (+ id 1) (- rem 1))))
+
+;; Test fail-closed init, lock/consent policy fence, quick-settings radio/airplane rules, and brightness.
+(def- test-policy-and-quick-settings () -> i64
+  (let* ((s0 (n/notif-init))
+         (_ (need (and (n/notifcenterstate-locked s0)
+                       (n/notifcenterstate-lock-screen-redact-sensitive s0)
+                       (not (n/notif-interaction-allowed? s0)))
+                  "init is fail-closed locked with redaction on"))
+         ;; Mutations blocked while locked
+         (s0-try (n/notif-toggle-airplane (n/notif-set-redact-sensitive s0 nil)))
+         (_ (need (and (n/notifcenterstate-lock-screen-redact-sensitive s0-try)
+                       (not (n/quicksettings-airplane (n/notifcenterstate-quick-settings s0-try))))
+                  "locked blocks redaction weaken & quick-settings"))
+         ;; Unlock via notif-sync-policy(locked=nil, rev=nil, modal=nil)
+         (s1 (n/notif-sync-policy s0 nil nil nil))
+         (_ (need (n/notif-interaction-allowed? s1) "unlocked non-modal allows interaction"))
+         ;; Consent modal fence blocks interaction even when unlocked
+         (s-mod (n/notif-sync-policy s1 nil nil t))
+         (_ (need (not (n/notif-interaction-allowed? s-mod)) "consent modal blocks interaction"))
+         ;; Revocation barrier engages lock fence
+         (s-rev (n/notif-sync-policy s1 nil t nil))
+         (_ (need (n/notifcenterstate-locked s-rev) "revocation barrier engages lock"))
+         ;; Quick-settings: enable BT, then toggle Airplane -> cuts BOTH Wi-Fi and BT
+         (s2 (n/notif-toggle-bluetooth s1))
+         (qs2 (n/notifcenterstate-quick-settings s2))
+         (_ (need (and (n/quicksettings-wifi qs2) (n/quicksettings-bluetooth qs2)) "Wi-Fi + BT on"))
+         (s3 (n/notif-toggle-airplane s2))
+         (qs3 (n/notifcenterstate-quick-settings s3))
+         (_ (need (and (n/quicksettings-airplane qs3)
+                       (not (n/quicksettings-wifi qs3))
+                       (not (n/quicksettings-bluetooth qs3)))
+                  "airplane cuts Wi-Fi and BT"))
+         ;; Attempting to enable Wi-Fi/BT while Airplane is active stays off
+         (s4 (n/notif-toggle-bluetooth (n/notif-toggle-wifi s3)))
+         (qs4 (n/notifcenterstate-quick-settings s4))
+         (_ (need (and (not (n/quicksettings-wifi qs4)) (not (n/quicksettings-bluetooth qs4)))
+                  "radios stay suppressed under airplane"))
+         ;; Overflow-safe brightness clamping and stepping
+         (s5 (n/notif-step-brightness (n/notif-set-brightness s1 95) 5000000000))
+         (s6 (n/notif-step-brightness s5 -5000000000))
+         (_ (need (and (= (n/quicksettings-brightness (n/notifcenterstate-quick-settings s5)) 100)
+                       (= (n/quicksettings-brightness (n/notifcenterstate-quick-settings s6)) 0))
+                  "brightness saturates safely 0..100")))
+    9))
+
+;; Test priority/channel/DND/quiet-hours filtering, lock-screen redaction, cap-32 FIFO, and watermarks.
+(def- test-queue-filtering-and-redaction () -> i64
+  (let* ((s0 (n/notif-sync-policy (n/notif-init) nil nil nil))
+         (s1 (n/notif-enqueue-on-channel s0 1 "com.chat" "messages" "2FA Code" "Secret 994411"
+                                         (n/PRIO-HIGH) 1000 t))
+         (s2 (n/notif-enqueue-on-channel s1 2 "com.news" "promo" "Sale" "50% off"
+                                         (n/PRIO-NORMAL) 2000 nil))
+         ;; Reject duplicate/non-increasing ID and regressive timestamp
+         (s2-bad-id (n/notif-enqueue s2 2 "x" "t" "b" (n/PRIO-NORMAL) 3000 nil))
+         (s2-bad-ts (n/notif-enqueue s2 3 "x" "t" "b" (n/PRIO-NORMAL) 1999 nil))
+         (_ (need (and (= (n/notif-active-count s2-bad-id) 2)
+                       (= (n/notif-active-count s2-bad-ts) 2))
+                  "strict ID & monotonic timestamp enforced"))
+         ;; Mute "promo" channel -> top banner skips id 2 ("promo") and surfaces id 1 ("messages")
+         (s3 (n/notif-mute-channel s2 "promo"))
+         (_ (need (n/notif-channel-muted? s3 "promo") "promo channel muted"))
+         (bn3 (n/notif-banner-candidate s3))
+         (_ (need (and (not (null bn3)) (= (n/notification-id bn3) 1))
+                  "muted channel suppressed in banner candidate"))
+         ;; Enable overnight quiet hours 22:00..07:00 (1320..420)
+         (s4 (n/notif-set-quiet-hours s3 t 1320 420))
+         (_ (need (and (n/notif-in-quiet-hours? s4 1380)
+                       (n/notif-in-quiet-hours? s4 120)
+                       (not (n/notif-in-quiet-hours? s4 600)))
+                  "overnight quiet hours wrap-around"))
+         (_ (need (null (n/notif-banner-candidate-at s4 1380))
+                  "quiet hours suppress non-critical banner"))
+         (_ (need (not (null (n/notif-banner-candidate-at s4 600)))
+                  "daytime outside quiet hours allows banner"))
+         ;; Critical alert breaks through BOTH quiet hours, DND, and muted channel
+         (s5 (n/notif-enqueue-on-channel (n/notif-toggle-dnd s4) 3 "sys.alert" "promo"
+                                         "Thermal" "Emergency" (n/PRIO-CRITICAL) 3000 nil))
+         (bn5 (n/notif-banner-candidate-at s5 1380))
+         (_ (need (and (not (null bn5)) (= (n/notification-id bn5) 3))
+                  "PRIO-CRITICAL breaks through DND, quiet hours, and muted channel"))
+         ;; Relock -> sensitive notification id 1 is strictly redacted across list, export, and visible hash,
+         ;; and BOTH notif-list-by-channel (even for non-sensitive channels!) and notif-channel-muted?
+         ;; fail closed (nil) while locked + redacting so zero channel-name oracle exists!
+         (s6 (n/notif-set-locked s5 t))
+         (msg-list (n/notif-list-by-channel s6 "messages"))
+         (promo-list (n/notif-list-by-channel s6 "promo"))
+         (_ (need (and (null msg-list)
+                       (null promo-list)
+                       (not (n/notif-channel-muted? s6 "promo")))
+                  "locked+redacting notif-list-by-channel (sensitive & non-sensitive) and notif-channel-muted? fail closed"))
+         ;; Verify muted channel still suppresses non-critical banner while locked + redacting,
+         ;; and unlocking restores notif-channel-muted? and notif-list-by-channel cleanly
+         (s6-mute-only (n/notif-set-locked s3 t))
+         (bn6 (n/notif-banner-candidate s6-mute-only))
+         (_ (need (and (not (null bn6)) (= (n/notification-id bn6) 1)
+                       (equal (n/notification-channel bn6) (n/REDACTED-CHANNEL)))
+                  "muted non-critical channel stays suppressed in locked banner selection"))
+         (s6-unl (n/notif-set-locked s6 nil))
+         (_ (need (and (n/notif-channel-muted? s6-unl "promo")
+                       (= (len (n/notif-list-by-channel s6-unl "promo")) 2))
+                  "unlocking restores notif-channel-muted? and notif-list-by-channel"))
+         (act-list (n/notif-active-list s6))
+         (red-n (car (cdr (cdr act-list))))
+         (_ (need (and (= (len act-list) 3)
+                       (= (n/notification-id red-n) 1)
+                       (equal (n/notification-app-id red-n) (n/REDACTED-APP-ID))
+                       (equal (n/notification-channel red-n) (n/REDACTED-CHANNEL))
+                       (equal (n/notification-title red-n) (n/REDACTED-TITLE))
+                       (equal (n/notification-body red-n) (n/REDACTED-BODY)))
+                  "lock-screen redaction hides sensitive app/channel/title/body"))
+         ;; [GPT M2 + Opus M1] Two states differing ONLY by sensitive channel ("hiv-clinic-results" vs "billing")
+         ;; AND muted channel name MUST produce identical locked visible hash, SHA-256, and export summary!
+         (alt1 (n/notif-set-locked
+                 (n/notif-mute-channel
+                   (n/notif-enqueue-on-channel (n/notif-sync-policy (n/notif-init) nil nil nil)
+                     1 "bank.a" "hiv-clinic-results" "Secret A" "PIN 1111" (n/PRIO-HIGH) 1000 t)
+                   "hiv-clinic-results") t))
+         (alt2 (n/notif-set-locked
+                 (n/notif-mute-channel
+                   (n/notif-enqueue-on-channel (n/notif-sync-policy (n/notif-init) nil nil nil)
+                     1 "bank.b" "billing" "Secret B" "PIN 9999" (n/PRIO-HIGH) 1000 t)
+                   "billing") t))
+         (_ (need (and (= (n/notif-visible-hash alt1) (n/notif-visible-hash alt2))
+                       (equal (n/notif-visible-sha256 alt1) (n/notif-visible-sha256 alt2))
+                       (equal (n/notif-export-summary alt1) (n/notif-export-summary alt2))
+                       (null (n/notif-list-by-channel alt1 "hiv-clinic-results"))
+                       (null (n/notif-list-by-channel alt2 "billing"))
+                       (not (n/notif-channel-muted? alt1 "hiv-clinic-results"))
+                       (not (n/notif-channel-muted? alt2 "billing"))
+                       (not (equal (n/notif-state-sha256 alt1) (n/notif-state-sha256 alt2))))
+                  "locked visible hash, SHA-256, export summary, and channel/mute queries leak zero channels"))
+         ;; [Opus L4] Out-of-bounds ID or timestamp (> 2^56 - 1) rejected without wedging watermarks!
+         (s-oob-id (n/notif-enqueue s0 72057594037927936 "app.x" "T" "B" (n/PRIO-NORMAL) 100 nil))
+         (s-oob-ts (n/notif-enqueue s0 1 "app.x" "T" "B" (n/PRIO-NORMAL) 72057594037927936 nil))
+         (s-after (n/notif-enqueue (n/notif-enqueue s-oob-id 1 "app.ok" "T" "B" (n/PRIO-NORMAL) 100 nil)
+                                   2 "app.ok" "T2" "B2" (n/PRIO-NORMAL) 200 nil))
+         (_ (need (and (= (n/notif-active-count s-oob-id) 0)
+                       (= (n/notif-active-count s-oob-ts) 0)
+                       (= (n/notifcenterstate-max-seen-id s-oob-id) 0)
+                       (= (n/notifcenterstate-max-seen-ts s-oob-ts) -1)
+                       (= (n/notif-active-count s-after) 2))
+                  "max-int ID/timestamp rejected cleanly without wedging future notifications"))
+         ;; [GPT M3 R3] Exported notif-should-banner? and notif-should-banner-at? fail closed under lock redaction
+         (slk-m1 (n/notif-sync-policy (n/notif-mute-channel s0 "secret-ch") t nil nil))
+         (slk-m2 (n/notif-sync-policy (n/notif-mute-channel s0 "other-ch") t nil nil))
+         (probe-n (n/make-Notification 99 "app.probe" "secret-ch" "T" "B" (n/PRIO-NORMAL) 500 nil nil))
+         (sunlk-m1 (n/notif-sync-policy slk-m1 nil nil nil))
+         (sunlk-m2 (n/notif-sync-policy slk-m2 nil nil nil))
+         (_ (need (and (not (n/notif-should-banner? slk-m1 probe-n))
+                       (not (n/notif-should-banner? slk-m2 probe-n))
+                       (not (n/notif-should-banner-at? slk-m1 probe-n 600))
+                       (not (n/notif-should-banner-at? slk-m2 probe-n 600))
+                       (not (n/notif-should-banner? sunlk-m1 probe-n))
+                       (n/notif-should-banner? sunlk-m2 probe-n)
+                       (not (n/notif-should-banner-at? sunlk-m1 probe-n 600))
+                       (n/notif-should-banner-at? sunlk-m2 probe-n 600))
+                  "exported banner predicates fail closed under lock redaction with zero mute oracle"))
+         ;; Cap-32 FIFO eviction and tombstone-free dismiss preserving watermarks
+         (bulk (enqueue-many s0 10 40))
+         (_ (need (= (n/notif-active-count bulk) (n/NOTIF-MAX-ENTRIES)) "cap-32 FIFO"))
+         (cleared (n/notif-clear-all bulk))
+         (re-old (n/notif-enqueue cleared 49 "x" "t" "b" (n/PRIO-NORMAL) 99999 nil))
+         (_ (need (and (= (n/notif-active-count cleared) 0)
+                       (= (n/notif-active-count re-old) 0))
+                  "watermarks survive clear-all")))
+    14))
+
+;; Run all os.notifications tests and print canonical pass marker.
+(def main () -> i64 !io
+  (let* ((c1 (test-policy-and-quick-settings))
+         (c2 (test-queue-filtering-and-redaction))
+         (tot (+ c1 c2)))
+    (progn
+      (print (cat "OS_NOTIFICATIONS_TESTS_PASSED checks=" (str tot)))
+      (print "ALL_TESTS_PASSED")
+      0)))

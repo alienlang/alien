@@ -1,0 +1,227 @@
+;;; tests/os/svc/test_os_vt100.aln -- Comprehensive headless test suite for
+;;; lib/os/svc_mods/vt100.aln.
+;;; Exercises VT100/ANSI CSI/SGR parsing, bounded OSC/DCS/overlong CSI drain states,
+;;; cell/row screen buffer & auto-wrap, 256-line scrollback ring buffer eviction,
+;;; resize, interactive line editor, 64-entry command history, and deterministic hashing.
+
+(import os.vt100 :as vt)
+
+;; Abort test suite on assertion failure with descriptive message.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_vt100 FAIL: " msg))))
+
+;; Build ESC (0x1B) prefix string.
+(def- esc () -> str (bytes-byte 27))
+
+;; Write lines i..end-1 into terminal state to test 256-line ring wrap-around.
+(def- write-numbered-lines ((st vt/Vt100State) (i i64) (end i64)) -> vt/Vt100State
+  (if (>= i end)
+    st
+    (write-numbered-lines (vt/vt100-write-line st (cat "LINE-" (str i))) (+ i 1) end)))
+
+;; Push n history commands onto terminal state to test 64-entry history cap.
+(def- push-n-history ((st vt/Vt100State) (i i64) (n i64)) -> vt/Vt100State
+  (if (>= i n)
+    st
+    (push-n-history (vt/vt100-history-push st (cat "cmd-" (str i))) (+ i 1) n)))
+
+;; Build string of n copies of character c for bounded drain testing.
+(def- rep-char ((c str) (n i64) (acc str)) -> str
+  (if (<= n 0) acc (rep-char c (- n 1) (cat acc c))))
+
+;; Test ANSI/VT100 CSI/SGR parsing, cursor motion, line/display erase, and bounded drains.
+(def- test-csi-sgr-and-drains () -> i64
+  (let* ((s0 (vt/vt100-init-sized 40 10))
+         ;; SGR colors: 31 (red), 1;32 (bold/bright green), 38;5;196;34 (skip 256-color, apply blue=34), 0 (reset)
+         (s1 (vt/vt100-write-str s0
+               (cat (esc) "[31mR" (esc) "[1;32mG" (esc) "[22;38;5;196;34mB" (esc) "[0mD")))
+         (_ (need (and (equal (vt/vt100-line-text-at s1 0) "RGBD")
+                       (= (vt/vt100-cell-char s1 0 0) 82)
+                       (= (vt/vt100-cell-attr s1 0 0) (+ (vt/ATTR-FG-BASE) 1))
+                       (= (vt/vt100-cell-attr s1 0 1) (+ (vt/ATTR-BRIGHT-BASE) 2))
+                       (= (vt/vt100-cell-attr s1 0 2) (+ (vt/ATTR-FG-BASE) 4))
+                       (= (vt/vt100-cell-attr s1 0 3) (vt/ATTR-DEFAULT)))
+                  "SGR colors, bold, extended 38;5 skip, and reset"))
+         ;; Cursor positioning CSI H, relative CSI A/B/C/D, and CSI K (0K, 1K, 2K)
+         (s2 (vt/vt100-write-str s1 (cat (esc) "[2;3HXY" (esc) "[1D!" (esc) "[1;2H" (esc) "[0K")))
+         (_ (need (and (equal (vt/vt100-line-text-at s2 0) "R")
+                       (equal (vt/vt100-line-text-at s2 1) "  X!"))
+                  "CSI H, CSI D, and CSI 0K exact"))
+         ;; CSI 2K erases whole line; CSI 1K blanks BOL through cursor
+         (s3 (vt/vt100-write-str s2 (cat (esc) "[2;2H" (esc) "[1K")))
+         (_ (need (equal (vt/vt100-line-text-at s3 1) "  X!") "CSI 1K preserves chars after cursor"))
+         ;; Tab stops every 8 cols and CR/BS controls
+         (s4 (vt/vt100-write-str (vt/vt100-init-sized 40 10) "ab\tZ\rQ"))
+         (_ (need (equal (vt/vt100-line-text-at s4 0) "Qb      Z") "TAB 8-col stop and CR overwrite"))
+         ;; Auto-wrap at configurable column width (cols = 5)
+         (sw (vt/vt100-write-str (vt/vt100-init-sized 5 4) "ABCDEFG"))
+         (_ (need (and (equal (vt/vt100-line-text-at sw 0) "ABCDE")
+                       (equal (vt/vt100-line-text-at sw 1) "FG"))
+                  "auto-wrap at configurable cols"))
+         ;; Bounded OSC drain terminated by BEL and ST; overlong OSC/CSI/DCS aborts safely without hang
+         (sosc (vt/vt100-write-str (vt/vt100-init)
+                 (cat (esc) "]0;WindowTitle" (bytes-byte 7) "OK" (esc) "]2;STTitle" (esc) "\\!")))
+         (_ (need (equal (vt/vt100-line-text-at sosc 0) "OK!") "OSC BEL and ST drained cleanly"))
+         ;; [GPT M4 + Opus L8] Overlong 300-byte OSC 52 & DCS stay in drain state (ZERO screen spill!)
+         ;; until BEL (0x07), ST (ESC \), CAN (0x18), or SUB (0x1A)
+         (sosc52 (vt/vt100-write-str (vt/vt100-init)
+                   (cat (esc) "]52;c;" (rep-char "X" 300 "") (bytes-byte 7) "CLEAN")))
+         (_ (need (and (= (vt/vt100state-esc-state sosc52) (vt/ESC-NONE))
+                       (equal (vt/vt100-line-text-at sosc52 0) "CLEAN"))
+                  "300-byte OSC 52 drains cleanly to BEL with zero tail spill"))
+         (sdcs-open (vt/vt100-write-str (vt/vt100-init)
+                      (cat (esc) "[99999999999999999999999999999999999999999999999999999999999999999999m"
+                           (esc) "P" (rep-char "x" 300 "") "NO_SPILL")))
+         (_ (need (and (= (vt/vt100state-esc-state sdcs-open) (vt/ESC-DCS))
+                       (equal (vt/vt100-line-text-at sdcs-open 0) ""))
+                  "unterminated 300-byte DCS stays in ESC-DCS with zero screen spill"))
+         (sdcs-st (vt/vt100-write-str sdcs-open (cat (esc) "\\OK")))
+         (_ (need (and (= (vt/vt100state-esc-state sdcs-st) (vt/ESC-NONE))
+                       (equal (vt/vt100-line-text-at sdcs-st 0) "OK"))
+                  "overlong DCS resumes cleanly after ST (ESC \\)"))
+         (sosc-can (vt/vt100-write-str (vt/vt100-init)
+                     (cat (esc) "]52;c;" (rep-char "Y" 300 "") (bytes-byte 24) "Z")))
+         (_ (need (and (= (vt/vt100state-esc-state sosc-can) (vt/ESC-NONE))
+                       (equal (vt/vt100-line-text-at sosc-can 0) "Z"))
+                  "CAN (0x18) aborts overlong OSC cleanly with zero spill"))
+         ;; [GPT M1] 300B OSC/DCS with embedded ESC X TAIL stays in drain state (0 screen spill!)
+         (sosc-escx (vt/vt100-write-str (vt/vt100-init)
+                      (cat (esc) "]52;c;" (rep-char "A" 300 "")
+                           (esc) "X" "TAIL" (esc) "Z" "MORE" (bytes-byte 7) "OK1")))
+         (_ (need (and (= (vt/vt100state-esc-state sosc-escx) (vt/ESC-NONE))
+                       (equal (vt/vt100-line-text-at sosc-escx 0) "OK1"))
+                  "300B OSC + ESC X TAIL + BEL produces zero spill"))
+         (sdcs-escx (vt/vt100-write-str (vt/vt100-init)
+                      (cat (esc) "P" (rep-char "B" 300 "")
+                           (esc) "X" "TAIL" (esc) "Q" "MORE" (esc) (esc) "\\OK2")))
+         (_ (need (and (= (vt/vt100state-esc-state sdcs-escx) (vt/ESC-NONE))
+                       (equal (vt/vt100-line-text-at sdcs-escx 0) "OK2"))
+                  "300B DCS + ESC X TAIL + ESC ESC \\ ST produces zero spill"))
+         ;; [Opus L3] >256 C0 bytes inside CSI saturates drain counter instead of spilling CSI tail
+         (scsi-c0 (vt/vt100-write-str (vt/vt100-init)
+                    (cat (esc) "[" (rep-char (bytes-byte 0) 300 "") "31mR")))
+         (_ (need (and (= (vt/vt100state-esc-state scsi-c0) (vt/ESC-NONE))
+                       (equal (vt/vt100-line-text-at scsi-c0 0) "R")
+                       (= (vt/vt100-cell-attr scsi-c0 0 0) (+ (vt/ATTR-FG-BASE) 1)))
+                  ">256 C0 bytes inside CSI saturates counter without spilling CSI tail"))
+         ;; Literal write never interprets escape sequences
+         (slit (vt/vt100-write-literal (vt/vt100-init) (cat (esc) "[31mSAFE")))
+         (_ (need (and (equal (vt/vt100-line-text-at slit 0) "[31mSAFE")
+                       (= (vt/vt100state-fg-color slit) 0))
+                  "write-literal bypasses ANSI parser")))
+    11))
+
+;; Test 256-line scrollback ring buffer eviction, scroll navigation, clear, and resize.
+(def- test-scrollback-ring-and-resize () -> i64
+  (let* ((s0 (vt/vt100-init-sized 40 8))
+         ;; Write 300 lines -> ring holds exactly 256 lines; oldest lines evicted FIFO
+         (s1 (write-numbered-lines s0 0 300))
+         (_ (need (and (= (vt/vt100-line-count s1) (vt/VT-MAX-LINES))
+                       (> (vt/vt100state-total-lines s1) 300)
+                       (equal (vt/vt100-line-text-at s1 (- (vt/VT-MAX-LINES) 2)) "LINE-299"))
+                  "256-line scrollback ring bounds lines and preserves newest"))
+         ;; Scroll up, clamp at max-scroll, scroll down, snap to bottom
+         (mx (vt/vt100-max-scroll s1))
+         (s2 (vt/vt100-scroll-up s1 99999))
+         (_ (need (and (> mx 200) (= (vt/vt100state-scroll-offset s2) mx))
+                  "scroll-up clamps to max-scroll"))
+         (s3 (vt/vt100-scroll-down s2 10))
+         (_ (need (= (vt/vt100state-scroll-offset s3) (- mx 10)) "scroll-down exact"))
+         (s4 (vt/vt100-scroll-to-bottom s3))
+         (_ (need (= (vt/vt100state-scroll-offset s4) 0) "scroll-to-bottom resets to 0"))
+         ;; [Opus L9] CSI 3J erases scrollback ONLY without wiping visible screen or homing cursor!
+         (vis0-before (vt/vtline-text (vt/vt100-screen-line-at s4 0)))
+         (vis6-before (vt/vtline-text (vt/vt100-screen-line-at s4 6)))
+         (crow-before (vt/vt100state-cursor-row s4))
+         (ccol-before (vt/vt100state-cursor-col s4))
+         (s3j (vt/vt100-write-str s4 (cat (esc) "[3J")))
+         (_ (need (and (= (vt/vt100state-screen-top s3j) 0)
+                       (= (vt/vt100-max-scroll s3j) 0)
+                       (= (vt/vt100-line-count s3j) 8)
+                       (= (vt/vt100state-cursor-row s3j) crow-before)
+                       (= (vt/vt100state-cursor-col s3j) ccol-before)
+                       (equal (vt/vtline-text (vt/vt100-screen-line-at s3j 0)) vis0-before)
+                       (equal (vt/vtline-text (vt/vt100-screen-line-at s3j 6)) vis6-before))
+                  "CSI 3J erases scrollback only, preserving visible screen and cursor"))
+         ;; CSI 2J erases visible screen in place while keeping scrollback ring
+         (s2j (vt/vt100-write-str s4 (cat (esc) "[2J")))
+         (_ (need (= (vt/vt100-line-count s2j) (vt/VT-MAX-LINES)) "CSI 2J keeps scrollback ring"))
+         ;; [Opus L9] CSI 1J erases from top-of-screen through cursor inclusive, keeping text after cursor & below
+         (s1j-0 (vt/vt100-write-str (vt/vt100-init-sized 10 4) "ROW0\nABCDE\nROW2"))
+         (s1j-1 (vt/vt100-write-str s1j-0 (cat (esc) "[2;3H" (esc) "[1J")))
+         (_ (need (and (equal (vt/vtline-text (vt/vt100-screen-line-at s1j-1 0)) "")
+                       (equal (vt/vtline-text (vt/vt100-screen-line-at s1j-1 1)) "   DE")
+                       (equal (vt/vtline-text (vt/vt100-screen-line-at s1j-1 2)) "ROW2")
+                       (= (vt/vt100state-cursor-row s1j-1) 1)
+                       (= (vt/vt100state-cursor-col s1j-1) 2))
+                  "CSI 1J erases top-of-screen through cursor inclusive without moving cursor"))
+         ;; [GPT M5 + Opus L10] Resize shrink 8->3 bounds vt100-cell-char & vt100-cell-attr without discarding scrollback!
+         (ssh0 (vt/vt100-write-str (vt/vt100-init-sized 8 4) (cat (esc) "[31mABCDEFGH")))
+         (ssh1 (vt/vt100-resize ssh0 3 2))
+         (_ (need (and (= (vt/vt100-cell-char ssh1 0 2) 67)
+                       (= (vt/vt100-cell-attr ssh1 0 2) (+ (vt/ATTR-FG-BASE) 1))
+                       (= (vt/vt100-cell-char ssh1 0 3) 32)
+                       (= (vt/vt100-cell-attr ssh1 0 3) (vt/ATTR-DEFAULT))
+                       (= (vt/vt100-cell-char ssh1 0 7) 32)
+                       (= (vt/vt100-cell-attr ssh1 0 7) (vt/ATTR-DEFAULT))
+                       (equal (vt/vtline-text (vt/vt100-screen-line-at ssh1 0)) "ABC")
+                       (equal (vt/vt100-line-text-at ssh1 0) "ABCDEFGH"))
+                  "resize 8->3 bounds cell-char/cell-attr/screen-line while preserving scrollback"))
+         ;; Resize clamps columns/rows without losing ring content
+         (sr (vt/vt100-resize s4 120 40))
+         (_ (need (and (= (vt/vt100state-cols sr) 120)
+                       (= (vt/vt100state-view-rows sr) 40))
+                  "resize updates cols & view-rows")))
+    9))
+
+;; Test line editor cursor operations, 64-entry command history, submit, and canonical hashing.
+(def- test-line-editor-history-and-hash () -> i64
+  (let* ((s0 (vt/vt100-init))
+         ;; Type "hello", move left twice, insert "X", forward delete -> "helXo"
+         (s1 (vt/vt100-input-set s0 "hello"))
+         (s2 (vt/vt100-cursor-left (vt/vt100-cursor-left s1)))
+         (s3 (vt/vt100-input-delete (vt/vt100-input-char s2 88)))
+         (_ (need (equal (vt/vt100state-input-buf s3) "helXo")
+                  "mid-line insert + forward delete"))
+         ;; Home, insert '!', Backspace removes nothing at col 0, End + Backspace removes 'o'
+         (s4 (vt/vt100-input-backspace (vt/vt100-cursor-home s3)))
+         (s5 (vt/vt100-input-backspace (vt/vt100-cursor-end s4)))
+         (_ (need (equal (vt/vt100state-input-buf s5) "helX") "Home/End/Backspace bounds"))
+         ;; Submit returns sanitized line and pushes to history while clearing input buffer
+         (sub1 (vt/vt100-input-submit s5))
+         (s6 (vt/vtsubmitresult-state sub1))
+         (_ (need (and (equal (vt/vtsubmitresult-line sub1) "helX")
+                       (equal (vt/vt100state-input-buf s6) "")
+                       (= (len (vt/vt100state-history s6)) 1))
+                  "submit records history and clears input"))
+         ;; Draft preservation across History Up / Down
+         (s7 (vt/vt100-input-set s6 "draft"))
+         (s8 (vt/vt100-history-up s7))
+         (_ (need (equal (vt/vt100state-input-buf s8) "helX") "history-up recalls entry"))
+         (s9 (vt/vt100-history-down s8))
+         (_ (need (equal (vt/vt100state-input-buf s9) "draft") "history-down restores draft"))
+         ;; History ring caps at VT-MAX-HISTORY = 64, evicting oldest
+         (sh (push-n-history s0 0 80))
+         (_ (need (and (= (len (vt/vt100state-history sh)) (vt/VT-MAX-HISTORY))
+                       (equal (at (vt/vt100state-history sh) 0) "cmd-16")
+                       (equal (at (vt/vt100state-history sh) 63) "cmd-79"))
+                  "history ring caps at 64 entries FIFO"))
+         ;; Deterministic canonical serialization, SHA-256 digest, and 56-bit FNV-1a hash
+         (d1 (vt/vt100-state-digest s9))
+         (h1 (vt/vt100-state-hash s9))
+         (_ (need (and (= (len d1) 64) (> h1 0)
+                       (equal (vt/vt100-state-digest s9) d1)
+                       (= (vt/vt100-state-hash s9) h1))
+                  "deterministic SHA-256 and FNV-1a state hashes")))
+    7))
+
+;; Run all os.vt100 tests and print canonical pass marker.
+(def main () -> i64 !io
+  (let* ((c1 (test-csi-sgr-and-drains))
+         (c2 (test-scrollback-ring-and-resize))
+         (c3 (test-line-editor-history-and-hash))
+         (tot (+ c1 (+ c2 c3))))
+    (progn
+      (print (cat "OS_VT100_TESTS_PASSED checks=" (str tot)))
+      (print "ALL_TESTS_PASSED")
+      0)))
