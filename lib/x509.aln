@@ -116,6 +116,54 @@
          (let ((u (xcrypto/bytes->uint (sub s vs ve))))
            (if (<= u 0) (r/Err "x509: zero DER INTEGER where positive required") (r/Ok u)))))))
 
+  ;; Decode a strictly positive primitive universal DER INTEGER TLV into an exact integer.
+  (def- decode-pos-int-tlv ((s str) (tlv Tlv)) -> (r/Result int str)
+    (if (not (tlv-is? tlv 0 nil 2))
+      (r/Err "x509: expected primitive universal DER INTEGER")
+      (decode-pos-int s (tlv-val-start tlv) (tlv-val-end tlv))))
+
+  ;; Check unsigned lexicographic byte ordering a <= b for canonical DER SET OF element sorting.
+  (def- der-bytes-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      (t
+       (let ((ba (byte a i)) (bb (byte b i)))
+         (cond
+           ((fx< ba bb) t)
+           ((fx> ba bb) nil)
+           (t (der-bytes-le-loop a b (fx+ i 1) na nb)))))))
+
+  ;; Return t iff byte string a is lexicographically <= b (unsigned byte order).
+  (def- der-bytes-le? ((a str) (b str)) -> bool
+    (der-bytes-le-loop a b 0 (len a) (len b)))
+
+  ;; Recursively validate well-formed DER TLVs in s[p..end) with bounded depth and optional DER SET ordering.
+  (def- validate-der-elems ((s str) (p i64) (end i64) (depth i64) (left i64)
+                            (check-set-order bool) (prev (? str))) -> (r/Result bool str)
+    (cond
+      ((fx= p end) (r/Ok t))
+      ((fx<= left 0) (r/Err "x509: DER attribute element count exceeds limit"))
+      (t
+       (match (read-tlv s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok tlv)
+          (if (and (fx= (tlv-class tlv) 0) (fx= (tlv-tag tlv) 0))
+            (r/Err "x509: BER end-of-contents tag not allowed in DER")
+            (let ((cur (if check-set-order (sub s (tlv-tlv-start tlv) (tlv-next tlv)) nil)))
+              (cond
+                ((and check-set-order (not (null prev)) (not (null cur)) (not (der-bytes-le? prev cur)))
+                 (r/Err "x509: non-canonical DER SET element ordering"))
+                ((tlv-constructed tlv)
+                 (if (fx<= depth 0)
+                   (r/Err "x509: DER attribute nesting depth exceeds limit")
+                   (match (validate-der-elems s (tlv-val-start tlv) (tlv-val-end tlv)
+                            (fx- depth 1) 64 (tlv-is? tlv 0 t 17) nil)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _) (validate-der-elems s (tlv-next tlv) end depth (fx- left 1) check-set-order cur)))))
+                (t
+                 (validate-der-elems s (tlv-next tlv) end depth (fx- left 1) check-set-order cur))))))))))
+
   ;; Format a DER serial INTEGER as canonical lowercase hex matching OpenSSL (stripping DER 0x00 sign pad).
   (def- format-serial-hex ((raw str)) -> str
     (let ((n (len raw)))
@@ -951,6 +999,176 @@
                                  ((r/Err e) (r/Err e))
                                  ((r/Ok _) (r/Ok (PrivEcdsaP256 priv32 pub)))))))))))))))))))))
 
+  ;; Check n against small primes: 1 if equal to a small prime, 0 if divisible, -1 if coprime to all.
+  (def- mr-small-prime-check ((n int) (ps (list i64))) -> i64
+    (if (null ps)
+      -1
+      (let ((p (car ps)))
+        (cond
+          ((= n p) 1)
+          ((= (mod n p) 0) 0)
+          (t (mr-small-prime-check n (cdr ps)))))))
+
+  ;; Factor out powers of two from d, returning (odd-d . shift-count).
+  (def- mr-split-twos ((d int) (s i64)) -> (pair int i64)
+    (if (= (mod d 2) 0)
+      (mr-split-twos (/ d 2) (fx+ s 1))
+      (cons d s)))
+
+  ;; Perform up to rem modular squarings in Miller-Rabin, returning t if n-1 is reached.
+  (def- mr-square-loop ((x int) (rem i64) (n int) (nm1 int)) -> bool
+    (if (fx<= rem 0)
+      nil
+      (let ((nx (mod (* x x) n)))
+        (cond
+          ((= nx nm1) t)
+          ((= nx 1) nil)
+          (t (mr-square-loop nx (fx- rem 1) n nm1))))))
+
+  ;; Split non-negative integer d into big-endian 30-bit fixnum limbs for fast left-to-right exponentiation.
+  (def- mr-limbs ((d int) (acc (list i64))) -> (list i64)
+    (if (= d 0)
+      acc
+      (mr-limbs (/ d 1073741824) (cons (f64->int (f64 (mod d 1073741824))) acc))))
+
+  ;; Process bits [bit..0] of one 30-bit exponent limb w for left-to-right small-base modular exponentiation.
+  (def- mr-pow-limb ((a i64) (w i64) (bit i64) (n int) (acc int)) -> int
+    (if (fx< bit 0)
+      acc
+      (let* ((sq (if (= acc 1) 1 (mod (* acc acc) n)))
+             (next (if (fx= (fxand (fxshr w bit) 1) 1)
+                     (if (fx= a 2)
+                       (let ((dbl (+ sq sq))) (if (>= dbl n) (- dbl n) dbl))
+                       (mod (* sq a) n))
+                     sq)))
+        (mr-pow-limb a w (fx- bit 1) n next))))
+
+  ;; Compute (a^d) mod n via left-to-right squaring over pre-extracted 30-bit limbs of d.
+  (def- mr-pow-limbs ((a i64) (limbs (list i64)) (n int) (acc int)) -> int
+    (if (null limbs)
+      acc
+      (mr-pow-limbs a (cdr limbs) n (mr-pow-limb a (car limbs) 29 n acc))))
+
+  ;; Verify all Miller-Rabin witness bases pass for odd n > 2 with n-1 = d * 2^s.
+  (def- mr-bases-ok? ((n int) (nm1 int) (limbs (list i64)) (s i64) (bases (list i64))) -> bool
+    (if (null bases)
+      t
+      (let ((a (car bases)))
+        (if (>= a n)
+          (mr-bases-ok? n nm1 limbs s (cdr bases))
+          (let ((x (mr-pow-limbs a limbs n 1)))
+            (if (or (= x 1) (= x nm1) (mr-square-loop x (fx- s 1) n nm1))
+              (mr-bases-ok? n nm1 limbs s (cdr bases))
+              nil))))))
+
+  ;; Compute 2^k as an arbitrary-precision integer via binary exponentiation.
+  (def- int-pow2 ((k i64) (base int) (acc int)) -> int
+    (if (fx<= k 0)
+      acc
+      (int-pow2 (fxshr k 1) (* base base) (if (fx= (fxand k 1) 1) (* acc base) acc))))
+
+  ;; Compute floor(sqrt(n)) via monotonically decreasing Newton iteration from x >= sqrt(n).
+  (def- int-isqrt-loop ((n int) (x int)) -> int
+    (let ((y (/ (+ x (/ n x)) 2)))
+      (if (>= y x) x (int-isqrt-loop n y))))
+
+  ;; Compute the Jacobi symbol (a / n) for non-negative a and odd n > 0.
+  (def- jacobi-pos ((a int) (n int) (res i64)) -> i64
+    (let ((a1 (mod a n)))
+      (cond
+        ((= a1 0) (if (= n 1) res 0))
+        ((= (mod a1 2) 0)
+         (let ((m8 (mod n 8)))
+           (jacobi-pos (/ a1 2) n (if (or (= m8 3) (= m8 5)) (fx- 0 res) res))))
+        (t
+         (let ((flip (and (= (mod a1 4) 3) (= (mod n 4) 3))))
+           (jacobi-pos n a1 (if flip (fx- 0 res) res)))))))
+
+  ;; Find first Selfridge D in 5, -7, 9, -11, ... with Jacobi (D/n) == -1; return 0 if composite.
+  (def- selfridge-d ((n int) (abs-d i64) (neg bool)) -> i64
+    (let* ((s0 (if (and neg (= (mod n 4) 3)) -1 1))
+           (j (jacobi-pos abs-d n s0)))
+      (cond
+        ((fx= j -1) (if neg (fx- 0 abs-d) abs-d))
+        ((fx= j 0) (if (< abs-d n) 0 (selfridge-d n (fx+ abs-d 2) (not neg))))
+        (t (selfridge-d n (fx+ abs-d 2) (not neg))))))
+
+  ;; Compute (x / 2) mod n for 0 <= x < 2*n and odd n.
+  (def- lucas-div2 ((x int) (n int)) -> int
+    (let ((h (if (= (mod x 2) 0) (/ x 2) (/ (+ x n) 2))))
+      (if (>= h n) (- h n) h)))
+
+  ;; Perform up to rem Lucas V-doubling steps, returning t if V == 0 (mod n) is reached.
+  (def- lucas-v-loop ((v int) (qk int) (rem i64) (n int)) -> bool
+    (if (fx<= rem 0)
+      nil
+      (let* ((nv (mod (+ (* v v) (- (+ n n) (+ qk qk))) n))
+             (nqk (if (= qk 1) 1 (mod (* qk qk) n))))
+        (if (= nv 0) t (lucas-v-loop nv nqk (fx- rem 1) n)))))
+
+  ;; State triple (U_k, V_k, Q^k) mod n for binary strong Lucas probable-prime chain.
+  (struct LucasState (u int) (v int) (qk int))
+
+  ;; Process bits [bit..0] of one 30-bit limb w of odd d in the P=1 Lucas chain mod n.
+  (def- lucas-limb ((w i64) (bit i64) (d-val i64) (q-val i64) (n int) (st LucasState)) -> LucasState
+    (if (fx< bit 0)
+      st
+      (let* ((u (lucasstate-u st)) (v (lucasstate-v st)) (qk (lucasstate-qk st))
+             (idle (and (= u 0) (= v 2) (= qk 1)))
+             (u2 (if idle 0 (mod (* u v) n)))
+             (v2 (if idle 2 (mod (+ (* v v) (- (+ n n) (+ qk qk))) n)))
+             (qk2 (if (or idle (= qk 1)) 1 (mod (* qk qk) n))))
+        (if (fx= (fxand (fxshr w bit) 1) 0)
+          (lucas-limb w (fx- bit 1) d-val q-val n (make-lucasstate u2 v2 qk2))
+          (let* ((abs-d (if (fx< d-val 0) (fx- 0 d-val) d-val))
+                 (abs-q (if (fx< q-val 0) (fx- 0 q-val) q-val))
+                 (du0 (mod (* u2 abs-d) n))
+                 (du (if (and (fx< d-val 0) (not (= du0 0))) (- n du0) du0))
+                 (u1 (lucas-div2 (+ u2 v2) n))
+                 (v1 (lucas-div2 (+ du v2) n))
+                 (qk0 (mod (* qk2 abs-q) n))
+                 (qk1 (if (and (fx< q-val 0) (not (= qk0 0))) (- n qk0) qk0)))
+            (lucas-limb w (fx- bit 1) d-val q-val n (make-lucasstate u1 v1 qk1)))))))
+
+  ;; Run the binary Lucas chain over pre-extracted 30-bit big-endian limbs of d.
+  (def- lucas-limbs ((limbs (list i64)) (d-val i64) (q-val i64) (n int) (st LucasState)) -> LucasState
+    (if (null limbs)
+      st
+      (lucas-limbs (cdr limbs) d-val q-val n (lucas-limb (car limbs) 29 d-val q-val n st))))
+
+  ;; Run Selfridge strong Lucas probable-prime test on odd non-square n > 2.
+  (def- strong-lucas? ((n int)) -> bool
+    (let ((d-val (selfridge-d n 5 nil)))
+      (if (fx= d-val 0)
+        nil
+        (let* ((q-val (fx/ (fx- 1 d-val) 4))
+               (ds (mr-split-twos (+ n 1) 0))
+               (st (lucas-limbs (mr-limbs (car ds) nil) d-val q-val n (make-lucasstate 0 2 1))))
+          (or (= (lucasstate-u st) 0)
+              (= (lucasstate-v st) 0)
+              (lucas-v-loop (lucasstate-v st) (lucasstate-qk st) (fx- (cdr ds) 1) n))))))
+
+  ;; Primality check for PKCS#1 RSA factors: deterministic <= 64-bit (12-base MR), Baillie-PSW above 64 bits.
+  (def- rsa-prime? ((n int)) -> bool
+    (if (<= n 1)
+      nil
+      (let ((sp (mr-small-prime-check n (list 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97))))
+        (cond
+          ((fx= sp 1) t)
+          ((fx= sp 0) nil)
+          ((< n 10201) t)
+          (t
+           (let* ((nm1 (- n 1))
+                  (ds (mr-split-twos nm1 0))
+                  (limbs (mr-limbs (car ds) nil))
+                  (bits (xcrypto/int-bit-len n)))
+             (if (fx<= bits 64)
+               (mr-bases-ok? n nm1 limbs (cdr ds) (list 2 3 5 7 11 13 17 19 23 29 31 37))
+               (and (mr-bases-ok? n nm1 limbs (cdr ds) (list 2))
+                    (let ((r (int-isqrt-loop n (int-pow2 (fxshr (fx+ bits 1) 1) 2 1))))
+                      (not (= (* r r) n)))
+                    (strong-lucas? n)))))))))
+
   ;; Parse a PKCS#1 RSAPrivateKey SEQUENCE { version, n, e, d, p, q, dP, dQ, qInv } with exact bounds and p*q == n.
   (def- parse-pkcs1-rsa ((der str)) -> (r/Result X509PrivateKey str)
     (match (read-exact-tlv der 0 (len der))
@@ -968,7 +1186,7 @@
                 (match (read-tlv der (tlv-next vtlv) ce)
                   ((r/Err e) (r/Err e))
                   ((r/Ok nt)
-                   (match (decode-pos-int der (tlv-val-start nt) (tlv-val-end nt))
+                   (match (decode-pos-int-tlv der nt)
                      ((r/Err e) (r/Err e))
                      ((r/Ok n)
                       (let ((bits (xcrypto/int-bit-len n)))
@@ -977,7 +1195,7 @@
                           (match (read-tlv der (tlv-next nt) ce)
                             ((r/Err e) (r/Err e))
                             ((r/Ok et)
-                             (match (decode-pos-int der (tlv-val-start et) (tlv-val-end et))
+                             (match (decode-pos-int-tlv der et)
                                ((r/Err e) (r/Err e))
                                ((r/Ok e)
                                 (if (or (not (xcrypto/rsa-public-exponent-ok? e)) (>= e n))
@@ -985,46 +1203,107 @@
                                   (match (read-tlv der (tlv-next et) ce)
                                     ((r/Err e) (r/Err e))
                                     ((r/Ok dt)
-                                     (match (decode-pos-int der (tlv-val-start dt) (tlv-val-end dt))
+                                     (match (decode-pos-int-tlv der dt)
                                        ((r/Err e) (r/Err e))
                                        ((r/Ok d)
                                         (match (read-tlv der (tlv-next dt) ce)
                                           ((r/Err e) (r/Err e))
                                           ((r/Ok pt)
-                                           (match (decode-pos-int der (tlv-val-start pt) (tlv-val-end pt))
+                                           (match (decode-pos-int-tlv der pt)
                                              ((r/Err e) (r/Err e))
                                              ((r/Ok p)
                                               (match (read-tlv der (tlv-next pt) ce)
                                                 ((r/Err e) (r/Err e))
                                                 ((r/Ok qt)
-                                                 (match (decode-pos-int der (tlv-val-start qt) (tlv-val-end qt))
+                                                 (match (decode-pos-int-tlv der qt)
                                                    ((r/Err e) (r/Err e))
                                                    ((r/Ok q)
-                                                    (if (not (= (* p q) n))
-                                                      (r/Err "x509: PKCS#1 RSA primes do not multiply to modulus")
-                                                      (parse-pkcs1-crt-tail der (tlv-next qt) ce n e d p q bits)))))))))))))))))))))))))))))))))
+                                                    (cond
+                                                      ((or (<= p 1) (<= q 1))
+                                                       (r/Err "x509: PKCS#1 RSA primes must be > 1"))
+                                                      ((= p q)
+                                                       (r/Err "x509: PKCS#1 RSA primes must be distinct"))
+                                                      ((>= d n)
+                                                       (r/Err "x509: PKCS#1 RSA private exponent must be < modulus"))
+                                                      ((not (= (* p q) n))
+                                                       (r/Err "x509: PKCS#1 RSA primes do not multiply to modulus"))
+                                                      ((or (not (= (mod (* e d) (- p 1)) 1))
+                                                           (not (= (mod (* e d) (- q 1)) 1)))
+                                                       (r/Err "x509: PKCS#1 RSA private exponent does not match e, p, q"))
+                                                      (t (parse-pkcs1-crt-tail der (tlv-next qt) ce n e d p q bits))))))))))))))))))))))))))))))))))
 
-  ;; Validate the remaining PKCS#1 CRT integers { dP, dQ, qInv } through exact end ce.
+  ;; Validate PKCS#1 CRT integers { dP, dQ, qInv } through exact end ce before running primality on p and q.
   (def- parse-pkcs1-crt-tail ((der str) (pos i64) (ce i64) (n int) (e int) (d int) (p int) (q int) (bits i64))
                              -> (r/Result X509PrivateKey str)
     (match (read-tlv der pos ce)
       ((r/Err err) (r/Err err))
       ((r/Ok dpt)
-       (match (decode-pos-int der (tlv-val-start dpt) (tlv-val-end dpt))
+       (match (decode-pos-int-tlv der dpt)
          ((r/Err err) (r/Err err))
-         ((r/Ok _dp)
+         ((r/Ok dp)
           (match (read-tlv der (tlv-next dpt) ce)
             ((r/Err err) (r/Err err))
             ((r/Ok dqt)
-             (match (decode-pos-int der (tlv-val-start dqt) (tlv-val-end dqt))
+             (match (decode-pos-int-tlv der dqt)
                ((r/Err err) (r/Err err))
-               ((r/Ok _dq)
+               ((r/Ok dq)
                 (match (read-exact-tlv der (tlv-next dqt) ce)
                   ((r/Err err) (r/Err err))
                   ((r/Ok qit)
-                   (match (decode-pos-int der (tlv-val-start qit) (tlv-val-end qit))
+                   (match (decode-pos-int-tlv der qit)
                      ((r/Err err) (r/Err err))
-                     ((r/Ok _qi) (r/Ok (PrivRsa n e d p q bits)))))))))))))))
+                     ((r/Ok qi)
+                      (cond
+                        ((not (and (< qi p) (= dp (mod d (- p 1))) (= dq (mod d (- q 1))) (= (mod (* q qi) p) 1)))
+                         (r/Err "x509: PKCS#1 RSA CRT parameters inconsistent with p, q, d"))
+                        ((or (not (rsa-prime? p)) (not (rsa-prime? q)))
+                         (r/Err "x509: PKCS#1 RSA factors must be prime"))
+                        (t (r/Ok (PrivRsa n e d p q bits)))))))))))))))))
+
+  ;; Encode canonical PKCS#1 RSAPublicKey DER SEQUENCE { INTEGER n, INTEGER e } for PKCS#8 v1 [1] publicKey binding.
+  (def- rsa-pubkey-der ((n int) (e int)) -> (r/Result str str)
+    (match (der-nonneg-int n)
+      ((r/Err err) (r/Err err))
+      ((r/Ok nt)
+       (match (der-nonneg-int e)
+         ((r/Err err) (r/Err err))
+         ((r/Ok et) (r/Ok (der-seq (list nt et))))))))
+
+  ;; Validate PKCS#8 [0] Attributes (DER SET OF SEQUENCE { OID, non-empty SET OF ANY }).
+  (def- validate-pkcs8-attrs ((s str) (p i64) (end i64) (left i64) (prev (? str))) -> (r/Result bool str)
+    (cond
+      ((fx= p end) (r/Ok t))
+      ((fx<= left 0) (r/Err "x509: PKCS#8 attribute count exceeds limit"))
+      (t
+       (match (read-tlv s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok attr)
+          (let ((cur (sub s (tlv-tlv-start attr) (tlv-next attr))))
+            (cond
+              ((not (tlv-is? attr 0 t 16))
+               (r/Err "x509: PKCS#8 Attribute must be SEQUENCE"))
+              ((and (not (null prev)) (not (der-bytes-le? prev cur)))
+               (r/Err "x509: non-canonical DER SET ordering in PKCS#8 attributes"))
+              (t
+               (match (read-tlv s (tlv-val-start attr) (tlv-val-end attr))
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok oid-tlv)
+                  (match (decode-oid-tlv s oid-tlv)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok _oid)
+                     (match (read-exact-tlv s (tlv-next oid-tlv) (tlv-val-end attr))
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok set-tlv)
+                        (cond
+                          ((not (tlv-is? set-tlv 0 t 17))
+                           (r/Err "x509: PKCS#8 Attribute values must be SET"))
+                          ((fx= (tlv-val-start set-tlv) (tlv-val-end set-tlv))
+                           (r/Err "x509: PKCS#8 Attribute values SET must not be empty"))
+                          (t
+                           (match (validate-der-elems s (tlv-val-start set-tlv) (tlv-val-end set-tlv) 16 64 t nil)
+                             ((r/Err e) (r/Err e))
+                             ((r/Ok _)
+                              (validate-pkcs8-attrs s (tlv-next attr) end (fx- left 1) cur)))))))))))))))))))
 
   ;; Check optional PKCS#8 [0] attributes and v1-only [1] publicKey BIT STRING up to exact end ce.
   (def- check-pkcs8-tail ((der str) (pos i64) (ce i64) (ver i64) (expect-pub (? str))) -> (r/Result bool str)
@@ -1035,7 +1314,9 @@
         ((r/Ok t1)
          (cond
            ((tlv-is? t1 2 t 0)
-            (check-pkcs8-pub-only der (tlv-next t1) ce ver expect-pub))
+            (match (validate-pkcs8-attrs der (tlv-val-start t1) (tlv-val-end t1) 64 nil)
+              ((r/Err e) (r/Err e))
+              ((r/Ok _) (check-pkcs8-pub-only der (tlv-next t1) ce ver expect-pub))))
            (t (check-pkcs8-pub-only der pos ce ver expect-pub)))))))
 
   ;; Check optional v1-only [1] publicKey BIT STRING (must match expect-pub when non-nil) and forbid trailing bytes.
@@ -1122,9 +1403,15 @@
                                       (match (parse-pkcs1-rsa kraw)
                                         ((r/Err e) (r/Err e))
                                         ((r/Ok k)
-                                         (match (check-pkcs8-tail der tail ce ver nil)
-                                           ((r/Err e) (r/Err e))
-                                           ((r/Ok _) (r/Ok k)))))))
+                                         (match k
+                                           ((PrivRsa n e _d _p _q _bits)
+                                            (match (rsa-pubkey-der n e)
+                                              ((r/Err err) (r/Err err))
+                                              ((r/Ok ep)
+                                               (match (check-pkcs8-tail der tail ce ver ep)
+                                                 ((r/Err err) (r/Err err))
+                                                 ((r/Ok _) (r/Ok k))))))
+                                           (_ (r/Err "x509: unexpected RSA key variant")))))))
                                    ((fx> (pqc/mldsa-oid->level oid) 0)
                                     (match (pqc/mldsa-pkcs8-decode der)
                                       ((r/Err e) (r/Err e))
@@ -1159,9 +1446,9 @@
     (sig-bytes str)
     (raw-der str))
 
-  ;; Scan PKCS#10 attributes [0] looking for PKCS#9 extensionRequest (OID 1.2.840.113549.1.9.14).
+  ;; Scan PKCS#10 attributes [0] looking for PKCS#9 extensionRequest (OID 1.2.840.113549.1.9.14), rejecting duplicates and empty SETs.
   (def- parse-csr-attrs ((s str) (p i64) (end i64) (left i64) (lim xext/X509Limits)
-                         (exts xext/X509Extensions)) -> (r/Result xext/X509Extensions str)
+                         (seen-ext-req bool) (exts xext/X509Extensions)) -> (r/Result xext/X509Extensions str)
     (cond
       ((fx= p end) (r/Ok exts))
       ((fx<= left 0) (r/Err "x509: CSR attribute count exceeds limit"))
@@ -1183,13 +1470,20 @@
                          (cond
                            ((not (tlv-is? set-tlv 0 t 17))
                             (r/Err "x509: CSR Attribute values must be SET"))
+                           ((fx= (tlv-val-start set-tlv) (tlv-val-end set-tlv))
+                            (r/Err "x509: CSR Attribute values SET must not be empty"))
                            ((equal oid "1.2.840.113549.1.9.14")
-                            (match (xext/parse-extensions-der s (tlv-val-start set-tlv) (tlv-val-end set-tlv) lim t)
-                              ((r/Err e) (r/Err e))
-                              ((r/Ok parsed-exts)
-                               (parse-csr-attrs s (tlv-next attr) end (fx- left 1) lim parsed-exts))))
+                            (if seen-ext-req
+                              (r/Err "x509: duplicate CSR extensionRequest attribute")
+                              (match (xext/parse-extensions-der s (tlv-val-start set-tlv) (tlv-val-end set-tlv) lim t)
+                                ((r/Err e) (r/Err e))
+                                ((r/Ok parsed-exts)
+                                 (parse-csr-attrs s (tlv-next attr) end (fx- left 1) lim t parsed-exts)))))
                            (t
-                            (parse-csr-attrs s (tlv-next attr) end (fx- left 1) lim exts)))))))))))))))
+                            (match (validate-der-elems s (tlv-val-start set-tlv) (tlv-val-end set-tlv) 16 64 t nil)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok _)
+                               (parse-csr-attrs s (tlv-next attr) end (fx- left 1) lim seen-ext-req exts)))))))))))))))))
 
   ;; Parse a DER-encoded RFC 2986 PKCS#10 CertificationRequest.
   (def csr-parse-der ((der str)) -> (r/Result X509Csr str)
@@ -1233,7 +1527,7 @@
                                           (if (not (tlv-is? attrs-tlv 2 t 0))
                                             (r/Err "x509: CSR attributes must be context [0] constructed")
                                             (match (parse-csr-attrs der (tlv-val-start attrs-tlv)
-                                                     (tlv-val-end attrs-tlv) 64 lim (xext/x509-empty-extensions))
+                                                     (tlv-val-end attrs-tlv) 64 lim nil (xext/x509-empty-extensions))
                                               ((r/Err e) (r/Err e))
                                               ((r/Ok exts)
                                                (match (read-tlv der (tlv-next cri) ce)
