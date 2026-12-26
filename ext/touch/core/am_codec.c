@@ -65,16 +65,10 @@ _Static_assert(AM_MAGIC_AMEV == 1447382337U && AM_MAGIC_AMEF == 1178946881U && A
                "am_core_leaf_s codec constants");
 #endif
 
-/* AMEV v1 decoder and per-record validation. */
-static bool amev_kind_has_str(uint8_t kind) {
-    return kind == AM_EV_TEXT_CHANGE || kind == AM_EV_EFFECT_RESULT ||
-           kind == AM_EV_DEEP_LINK || kind == AM_EV_NATIVE_EVENT;
-}
-
 /* Hidden am_codec_leaf_s.aln ABI, checked against --emit-header on every target. */
 #pragma GCC visibility push(hidden)
 int64_t am_codec_s_scan(const uint8_t *s_base, int64_t s_len, int64_t limit, int64_t mode);
-int64_t am_codec_s_event(const uint8_t *r_base, int64_t r_len, const uint8_t *s_base, int64_t s_len, int64_t profile);
+int64_t am_codec_s_event(const uint8_t *w_base, int64_t w_len, uint8_t *r_base, int64_t r_len, int64_t profile, int64_t text);
 #pragma GCC visibility pop
 
 enum { AM_CODEC_SCAN_ID, AM_CODEC_SCAN_ROUTE, AM_CODEC_SCAN_NUL };
@@ -99,10 +93,11 @@ _Static_assert(AM_EV_VIEWPORT == 1 && AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 &&
                AM_NATIVE_EVENT_STR_MAX == 4096 && AM_LIFECYCLE_FOREGROUND == 0 && AM_LIFECYCLE_THEME_DARK == 4 &&
                AM_MAX_LAZY_TOTAL == 16777216U && AM_LAZY_ITEM_H_MAX == 65536 &&
                AM_SCALE_Q4_MIN == 16 && AM_SCALE_Q4_MAX == 128 && AM_Q4_COORD_MIN == -536870912 &&
-               AM_Q4_COORD_MAX == 536870911 && AM_OK == 0 && AM_ERR_INVALID == -1, "AMEV/core leaf constants drift");
+               AM_Q4_COORD_MAX == 536870911 && AM_I_MOB_MAX == (INT64_C(1) << 58) - 1 && AM_I_MOB_MIN == -(INT64_C(1) << 58) &&
+               AM_OK == 0 && AM_ERR_INVALID == -1, "AMEV/core leaf constants drift");
 
 bool am_deep_link_route_valid(const uint8_t *s, uint32_t len) {
-    return am_codec_s_scan(s, len, 0, AM_CODEC_SCAN_ROUTE) != 0;
+    return am_codec_s_scan(s, len, 2048, AM_CODEC_SCAN_ROUTE) != 0;
 }
 
 bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len) {
@@ -113,6 +108,13 @@ bool am_bytes_have_nul(const uint8_t *s, uint32_t len) {
     return am_codec_s_scan(s, len, 0, AM_CODEC_SCAN_NUL) != 0;
 }
 
+/* One shared copy natively: inlining it costs bytes and, with Clang -Os, speed. Wasm already shares one am_utf8_valid. */
+#ifdef __wasm__
+#define text_status(s, len) (am_utf8_valid(s, len) ? AM_OK : AM_ERR_UTF8)
+#else
+static int text_status(const uint8_t *s, size_t len) { return am_utf8_valid(s, len) ? AM_OK : AM_ERR_UTF8; }
+#endif
+
 int am_eff_native_validate_payload(const uint8_t *s, uint32_t len) {
     if (s == NULL || len == 0U) return AM_ERR_INVALID;
     uint32_t lf = len;
@@ -121,15 +123,7 @@ int am_eff_native_validate_payload(const uint8_t *s, uint32_t len) {
     uint32_t blen = len - lf - 1U;
     const uint8_t *body = s + lf + 1U;
     if (blen > AM_NATIVE_EFF_BODY_MAX || am_bytes_have_nul(body, blen)) return AM_ERR_INVALID;
-    return am_utf8_valid(body, blen) ? AM_OK : AM_ERR_UTF8;
-}
-
-static int amev_validate_rec(uint32_t profile, const AmEvRec *r) {
-    if (!am_profile_event_admitted(profile, (uint32_t)r->kind) || !am_i_mob_in_range(r->arg0))
-        return AM_ERR_INVALID;
-    if (r->str_len != 0U && !amev_kind_has_str(r->kind)) return AM_ERR_INVALID;
-    if (!am_utf8_valid(r->str, r->str_len)) return AM_ERR_UTF8;
-    return (int)am_codec_s_event((const uint8_t *)r, offsetof(AmEvRec, str), r->str, r->str_len, profile);
+    return text_status(body, blen);
 }
 
 int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmEvHdr *hdr,
@@ -151,28 +145,19 @@ int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmE
         (hdr->event_count != 0U && recs == NULL)) {
         return AM_ERR_INVALID;
     }
-    size_t pos = AM_AMEV_HDR_SIZE;
+    const uint8_t *p = buf + AM_AMEV_HDR_SIZE, *end = buf + len;
     for (uint32_t i = 0; i < hdr->event_count; ++i) {
-        if (len - pos < AM_AMEV_REC_HDR_SIZE) return AM_ERR_INVALID;
-        const uint8_t *p = buf + pos;
-        AmEvRec *r = &recs[i];
-        r->kind = p[0];
-        if (p[1] != 0U) return AM_ERR_INVALID;
-        /* Only the pinned, unpadded span from str_len through arg4 matches the wire byte for byte. */
-        am_memmove((uint8_t *)r + offsetof(AmEvRec, str_len), p + 2,
-                   offsetof(AmEvRec, arg1_u) - offsetof(AmEvRec, str_len));
-        r->arg1_u = (uint32_t)r->arg1;
-        r->arg3_u = (uint32_t)r->arg3;
-        r->arg4_u = (uint32_t)r->arg4;
-        r->aux_seq = wire_rd_u32(p + 40);
-        pos += AM_AMEV_REC_HDR_SIZE;
-        if (len - pos < (size_t)r->str_len) return AM_ERR_INVALID;
-        r->str = buf + pos;
-        pos += r->str_len;
-        int rc = amev_validate_rec(profile, r);
-        if (rc != AM_OK) return rc;
+        const uint8_t *s = (const uint8_t *)((uintptr_t)p + AM_AMEV_REC_HDR_SIZE);
+        uint32_t rc = (uint32_t)am_codec_s_event(p, end - p, (uint8_t *)&recs[i], sizeof *recs, profile,
+                                                 (int64_t)(uintptr_t)s);
+        uint32_t n = rc & 0xFFFFU;
+        if (n != 0U && text_status(s, n) != AM_OK) return AM_ERR_UTF8;
+        /* DEEP_LINK text is a route and NATIVE_EVENT text has no NUL. Looking after UTF-8 keeps its early exit. */
+        if (rc != n || (p[0] == AM_EV_DEEP_LINK ? !am_deep_link_route_valid(s, n)
+                        : p[0] == AM_EV_NATIVE_EVENT && n != 0U && am_bytes_have_nul(s, n))) return AM_ERR_INVALID;
+        p = s + n;
     }
-    return pos == len ? AM_OK : AM_ERR_INVALID;
+    return p == end ? AM_OK : AM_ERR_INVALID;
 }
 
 int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
@@ -507,10 +492,17 @@ _Static_assert(SD_NIL == 0U && SD_BOOL == 1U && SD_I59 == 2U && SD_UTF8 == 3U &&
 _Static_assert(_Generic(&am_core_s_sd_expr, ptrdiff_t (*)(const uint8_t *, size_t, size_t, size_t): 1, default: 0),
                "am_core_s_sd_expr abi");
 
-/* Validation and indexing share the same named-type prefix walk. */
-__attribute__((noinline)) static int sd_named_prefix(const uint8_t *d, uint32_t len,
-                                                      uint16_t tc, uint32_t *types, bool strict) {
-    uint32_t pos = 2U;
+/* Checks a descriptor and returns the root's offset, storing the named types' offsets in an array from arena. A
+ * strict walk reports a bad descriptor before a full arena, so it checks the rest without that array. After an
+ * error the array may hold offsets that nothing reads, and the State callers restore the arena's used mark. */
+__attribute__((noinline)) static int sd_walk(AmArena *arena, const uint8_t *d, uint32_t len,
+                                             uint32_t **out_types, bool strict) {
+    if (d == NULL || len < 3U || len > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;
+    uint32_t tc = wire_rd_u16(d), pos = 2U;
+    if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;
+    uint32_t *types = tc != 0U ? am_arena_alloc_raw(arena, sizeof(*types) * tc) : NULL;
+    bool oom = tc != 0U && types == NULL;
+    if (oom && !strict) return AM_ERR_OOM;
     for (uint32_t i = 0; i < tc; ++i) {
         if (pos >= len) return AM_ERR_VERIFY;
         if (types != NULL) types[i] = pos;
@@ -538,15 +530,15 @@ __attribute__((noinline)) static int sd_named_prefix(const uint8_t *d, uint32_t 
             }
         }
     }
+    if (strict ? am_core_s_sd_expr(d, len, pos, tc) != (ptrdiff_t)len : pos >= len) return AM_ERR_VERIFY;
+    if (oom) return AM_ERR_OOM;
+    if (out_types != NULL) *out_types = types;
     return (int)pos;
 }
 
 int am_schema_check(const uint8_t *desc, uint32_t len) {
-    if (desc == NULL || len < 3U || len > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;
-    uint16_t tc = wire_rd_u16(desc);
-    if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;
-    int pos = sd_named_prefix(desc, len, tc, NULL, true);
-    return pos >= 0 && am_core_s_sd_expr(desc, len, (size_t)pos, tc) == (ptrdiff_t)len ? AM_OK : AM_ERR_VERIFY;
+    int rc = sd_walk(NULL, desc, len, NULL, true);
+    return rc >= 0 || rc == AM_ERR_OOM ? AM_OK : AM_ERR_VERIFY; /* Without an arena, named types end in OOM. */
 }
 
 uint64_t am_schema_hash(const uint8_t *desc, uint32_t len) {
@@ -570,13 +562,6 @@ typedef struct {
     uint32_t       in_len;
     uint32_t       in_pos;
 } SdWalk;
-
-static int sd_index(SdWalk *w) {
-    w->type_count = am_rd_u16(w->d);
-    w->types = w->type_count ? am_arena_alloc_raw(w->ctx->arena, sizeof(*w->types) * w->type_count) : NULL;
-    if (w->type_count != 0U && w->types == NULL) return AM_ERR_OOM;
-    return sd_named_prefix(w->d, w->len, (uint16_t)w->type_count, w->types, true);
-}
 
 static uint32_t sd_skip_name(const uint8_t *d, uint32_t pos) {
     return pos + 2U + am_rd_u16(d + pos);
@@ -696,8 +681,9 @@ static int sd_begin(SdWalk *w, AmExecCtx *ctx, const uint8_t *desc, uint32_t des
     w->ctx = ctx;
     w->d = desc;
     w->len = desc_len;
-    if (am_schema_check(desc, desc_len) != AM_OK) return AM_ERR_VERIFY;
-    return sd_index(w);
+    int root = sd_walk(ctx->arena, desc, desc_len, &w->types, true);
+    if (root >= 0) w->type_count = wire_rd_u16(desc);
+    return root;
 }
 
 #ifndef ALIEN_TOUCH_RELEASE
@@ -706,16 +692,9 @@ int am_sd_index(AmExecCtx *ctx, const uint8_t *desc, uint32_t desc_len,
                 uint32_t **out_types, uint32_t *out_type_count) {
     if (ctx == NULL || ctx->arena == NULL || desc == NULL ||
         out_types == NULL || out_type_count == NULL) return AM_ERR_INVALID;
-    if (desc_len < 3U || desc_len > AM_SCHEMA_MAX_BYTES) return AM_ERR_VERIFY;
-    uint16_t tc = am_rd_u16(desc);
-    if (tc > AM_USER_TYPE_ID_MAX) return AM_ERR_VERIFY;
-    uint32_t *types = tc ? am_arena_alloc_raw(ctx->arena, sizeof(*types) * tc) : NULL;
-    if (tc != 0U && types == NULL) return AM_ERR_OOM;
-    int pos = sd_named_prefix(desc, desc_len, tc, types, false);
-    if ((uint32_t)pos >= desc_len) return AM_ERR_VERIFY;
-    *out_types = types;
-    *out_type_count = tc;
-    return pos;
+    int root = sd_walk(ctx->arena, desc, desc_len, out_types, false);
+    if (root >= 0) *out_type_count = wire_rd_u16(desc);
+    return root;
 }
 #endif
 
