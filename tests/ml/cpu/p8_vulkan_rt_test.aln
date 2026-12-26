@@ -3,6 +3,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml.runtime :as rt)
 (import ml.metal_rt :as mtl)
 
@@ -160,9 +161,10 @@
          (no-icd (list (cons "VK_DRIVER_FILES" missing) (cons "VK_ICD_FILENAMES" missing)
                    (cons "ALIEN_ML_DEVICE_ID" ""))))
     (run! 300 (list make-bin "-j2" "ml-runtime" (cat "CC=" cc) (cat "ML_RT_BUILD=" dir) (cat "ML_RT_CFLAGS=" flags)) nil)
-    (run! 60 (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I."
-                         "tests/ml/fixtures/p8_vulkan_ffi_driver.c" "-o" probe)
-                (if linux (list "-ldl") nil)) nil)
+    (run! 120 (list "build/alien-run" "--lib-dir" "lib" "tests/ml/fixtures/rt_ffi_abi_check.aln" cc) nil)
+    (run! 60 (list "build/alien" "--target" (ch/host-target) "-O2" "--strict-types" "--verify-ir" "--lib-dir" "lib"
+                "--file" "tests/ml/fixtures/p8_vulkan_ffi_driver.aln" "--out-obj" (cat probe ".o")) nil)
+    (run! 60 (append (list cc (cat probe ".o") "-o" probe) (if linux (list "-ldl" "-lm") nil)) nil)
     (let ((bad-device (timed 20 (list exe "--device" "vulkan:99") nil)))
       (check! "invalid Vulkan ordinal fails closed before READY"
         (and (fx= (at bad-device 0) 1)

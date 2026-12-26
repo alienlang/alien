@@ -537,6 +537,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   wins on Grace Neoverse-V2 and Apple M4 Pro and zero x86-64/Wasm32 diff; also propagated IPRA `call-use-m`
   clobber masks through post-RA liveness and recorded IPRA leaves under both entry IR labels and AIR names
   (fixing a pre-existing `call.rt` IPRA clobber-mask drop that could clobber live `x12..x15` across leaf calls).
+- Replaced three C test hosts of the [in-process ML runtime](ml-internals.md) with pure Alien: the fork, `dlclose` and
+  SIGBUS lifecycle harness (its pthread bodies now run Alien code, its signal handlers are Typed Alien-S), the CPU fuzz
+  launcher and the Vulkan FFI smoke driver. The first and last guard every buffer and out-parameter they lend to the runtime, so a
+  write past it fails on hosts without ASan or Valgrind too; one Alien table supplies the C signatures, struct offsets and
+  constants and is compiled against the public header; and a probe checks that the 13 entry points the first host
+  calls preserve the x86-64 callee-saved registers.
 - Ported the [gpt-oss Harmony BPE tokenizer](../bench/ml/llm/gpt_oss_tokenize.aln) from Python to pure Alien with a
   `--caps none` full-Unicode `o200k_base` core, `O(N log N)` batch-rank BPE merge engine, closed-stdio pinning,
   `RLIMIT_FSIZE`-guarded I/O, and atomic `0644` output publication.

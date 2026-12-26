@@ -1,0 +1,137 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/fixtures/rt_ffi_abi_check.aln -- Compile-only check of rt_ffi_abi.aln against the C headers.
+;;;
+;;;   build/alien-run --lib-dir lib tests/ml/fixtures/rt_ffi_abi_check.aln <cc> ...
+;;;
+;;; Turns every table row into one _Static_assert and pipes the result to each <cc> -fsyntax-only -Werror. The public header is
+;;; included first, so it must also compile on its own. Negative controls then change one row at a time, as a header
+;;; change would, and each must fail to compile with the changed row named in the diagnostics.
+
+(import sh :as sh)
+(import str :as s)
+(import rt_ffi_abi :only (abi-table))
+
+;; f of every element of xs, joined with sep.
+(def- join-map ((f (fn (any) str)) (xs (list any)) (sep str)) -> str (string-join (each f xs) sep))
+(def- each ((f (fn (any) str)) (xs (list any))) -> (list str) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+;; C spelling of a table type.
+(def- c-type ((x any)) -> str
+  (cond
+    ((not (pairp x)) (or (cdr (or (assoc x '((i32 . "int32_t") (i64 . "int64_t") (u32 . "uint32_t") (u64 . "uint64_t") (f32 . "float")
+                                             (f64 . "double") (state . "RtFfiState")
+                                             (dl . "RtDLManagedTensor")))
+                                  '(nil))) (str x)))
+    ((eq (car x) '*) (cat (c-type (nth 1 x)) " *"))
+    ((eq (car x) '*c) (cat "const " (c-type (nth 1 x)) " *"))
+    ((eq (car x) 'fn) (cat (c-type (nth 1 x)) " (*)(" (if (null (cddr x)) "void" (join-map c-type (cddr x) ", ")) ")"))
+    (t (join-map c-type x " "))))
+
+;; The conditions a row may have. A misspelled one would be false on every host and silently drop its row.
+(def- known-condition? ((c any)) -> bool
+  (if (member c '("__GLIBC__" "__linux__" "__APPLE__" "__linux__ && __x86_64__" "__linux__ && __aarch64__")) t nil))
+
+;; Names of the field or constant rows xs whose condition is unknown.
+(def- misspelled ((xs (list any))) -> (list any)
+  (cond ((null xs) nil)
+        ((or (null (nth 1 (car xs))) (known-condition? (nth 1 (car xs)))) (misspelled (cdr xs)))
+        (t (cons (car (car xs)) (misspelled (cdr xs))))))
+
+;; One assertion named after its row, compiled only #if when-def (nil: always).
+(def- assertion ((when-def any) (name any) (expr str)) -> str
+  (let ((line (cat "_Static_assert(" expr ", \"row " (str name) "\");\n")))
+    (if (null when-def) line (cat "#if " when-def "\n" line "#endif\n"))))
+
+;; True in C iff expr has exactly the type x.
+(def- has-type ((expr str) (x any)) -> str (cat "_Generic(" expr ", " (c-type x) ": 1, default: 0)"))
+
+;; The assertions of a function row, a field row and a constant row.
+(def- fn-line ((r any)) -> str
+  (assertion nil (car r) (has-type (cat "&alien_ml_ffi_" (car r)) (cons 'fn (cdr r)))))
+(def- field-line ((r any)) -> str
+  (let ((ty (c-type (nth 2 r))) (m (car r)))
+    (assertion (nth 1 r) m
+               (cat "offsetof(" ty ", " m ") == " (str (nth 3 r)) " && " (has-type (cat "((" ty " *)0)->" m) (nth 4 r))))))
+(def- const-line ((r any)) -> str
+  (assertion (nth 1 r) (car r) (cat "(" (car r) (if (null (cddr (cdr r))) ") == " ") <= ") (str (nth 2 r)))))
+
+;; The translation unit for a table. The first header must need no other.
+(def- source ((tb any)) -> str
+  (cat (join-map (lambda ((h any)) -> str (cat "#include " (str h) "\n"))
+                 '("\"rt_ffi_api.h\"" "<dlfcn.h>" "<errno.h>" "<pthread.h>" "<signal.h>" "<sys/mman.h>" "<sys/utsname.h>" "<unistd.h>") "")
+       "#if __linux__\n#include <sys/syscall.h>\n#include <ucontext.h>\n#endif\n"
+       (join-map fn-line (nth 0 tb) "") (join-map field-line (nth 1 tb) "") (join-map const-line (nth 2 tb) "")))
+
+;; Compiles the table's source with cc; returns #(status stdout stderr).
+(def- compile-table ((cc str) (tb any)) -> any !exec
+  (sh/exec-cmd (list cc "-std=c11" "-D_GNU_SOURCE" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-fsyntax-only" "-x" "c" "-") (source tb)))
+
+;; Rows xs with the row that has new's name replaced by new.
+(def- replace-row ((new any) (xs (list any))) -> (list any)
+  (cond ((null xs) (error (cat "rt_ffi_abi_check: no row " (str (car new)))))
+        ((equal (car (car xs)) (car new)) (cons new (cdr xs)))
+        (t (cons (car xs) (replace-row new (cdr xs))))))
+
+;; Rows xs with the value of every constant row named name replaced, under each of its conditions.
+(def- replace-values ((name str) (value any) (xs (list any))) -> (list any)
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (cons (if (equal (car x) name) (list name (nth 1 x) value) x) (replace-values name value (cdr xs))))))
+
+;; Drifted rows (list-index . row): a parameter's width, an added parameter, a pointee's width, a result's width; a field's
+;; offset, width and type; a status code and a device type. Index 3 changes every row of a platform constant.
+(def- drifts () -> (list any)
+  '((0 "upload" i32 (* state) i64 (*c void) i64 (* u64))
+    (0 "download_f32_as_f64" i32 (* state) u64 (* f64) i64 (* i64) u32)
+    (0 "download" i32 (* state) u64 (* void) u64 (* u32))
+    (0 "session_id" u32 (* state))
+    (1 "dl_tensor.ndim" nil dl 20 i32)
+    (1 "dl_tensor.shape" nil dl 24 (* i32))
+    (1 "dl_tensor.device.device_type" nil dl 8 i64)
+    (2 "RT_FFI_E_OVERFLOW" nil -5)
+    (2 "RT_FFI_DEVICE_CPU" nil 0)
+    (3 "RTLD_NOW | RTLD_LOCAL" nil 99)))
+
+;; Table tb with drift d applied.
+(def- drifted ((tb any) (d any)) -> any
+  (let ((k (car d)) (new (cdr d)))
+    (list (if (fx= k 0) (replace-row new (nth 0 tb)) (nth 0 tb))
+          (if (fx= k 1) (replace-row new (nth 1 tb)) (nth 1 tb))
+          (cond
+            ((fx= k 2) (replace-row new (nth 2 tb)))
+            ((fx= k 3) (replace-values (car new) (nth 2 new) (nth 2 tb)))
+            (t (nth 2 tb))))))
+
+;; Number of drifts that cc accepts or rejects for another reason.
+(def- missed ((cc str) (tb any) (ds (list any)) (n i64)) -> i64 (!io !exec)
+  (if (null ds)
+    n
+    (let* ((r (compile-table cc (drifted tb (car ds)))) (name (cat "row " (str (nth 1 (car ds)))))
+           (ok (and (not (fx= (at r 0) 0)) (s/contains (at r 2) name))))
+      (if ok nil (print (cat "[FAIL] " cc " accepts a drifted " name "\n" (at r 2))))
+      (missed cc tb (cdr ds) (if ok n (fx+ n 1))))))
+
+;; Checks every compiler; returns the number of failures.
+(def- check-all ((ccs (list str)) (tb any) (bad i64)) -> i64 (!io !exec)
+  (if (null ccs)
+    bad
+    (let* ((cc (car ccs)) (r (compile-table cc tb)) (ok (fx= (at r 0) 0)) (m (if ok (missed cc tb (drifts) 0) (len (drifts)))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien ABI table matches ext/ml/rt_ffi_api.h (" cc ")" (if ok "" (cat "\n" (at r 2)))))
+      (print (cat (if (fx= m 0) "[PASS] " "[FAIL] ") (str (fx- (len (drifts)) m)) "/" (str (len (drifts))) " drifted rows are rejected (" cc ")"))
+      (check-all (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
+
+;; Checks that every condition of the table is known, and that a misspelled one, as in the control row, is noticed.
+(def- check-conditions ((tb any)) -> i64 !io
+  (let* ((bad (misspelled (append (nth 1 tb) (nth 2 tb)))) (ok (and (null bad) (equal (misspelled '(("SIGBUS" "__linux___" 7))) '("SIGBUS")))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "every platform condition is known" (if (null bad) "" (cat ", but not that of " (str bad)))))
+    (if ok 0 1)))
+
+;; Entry: exits 0 iff the conditions are known and every compiler accepts the table and rejects every drift.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((ccs (cdr (sys-argv))))
+    (cond
+      ((null ccs)
+       (progn (print-err "usage: rt_ffi_abi_check.aln <cc> ...") 2))
+      ((fx= (check-all ccs (abi-table) (check-conditions (abi-table))) 0) 0)
+      (t 1))))

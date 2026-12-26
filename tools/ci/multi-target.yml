@@ -1555,8 +1555,10 @@ jobs:
           rc=0
           grep -q '^READY' <<< "$output" || rc=$?
           if [ "$rc" -eq 0 ]; then exit 1; elif [ "$rc" -ne 1 ]; then exit 1; fi
-          clang -std=c11 -Wall -Wextra -Werror -I. tests/ml/fixtures/p8_vulkan_ffi_driver.c \
-            -o ext/ml/build/p8-vulkan-ffi-smoke
+          build/alien-run --lib-dir lib tests/ml/fixtures/rt_ffi_abi_check.aln clang
+          build/alien --target aarch64-apple-darwin -O2 --strict-types --verify-ir --lib-dir lib \
+            --file tests/ml/fixtures/p8_vulkan_ffi_driver.aln --out-obj ext/ml/build/p8-vulkan-ffi-smoke.o
+          clang ext/ml/build/p8-vulkan-ffi-smoke.o -o ext/ml/build/p8-vulkan-ffi-smoke
           ALIEN_ML_DEVICE_ID= ext/ml/build/p8-vulkan-ffi-smoke \
             "$PWD/ext/ml/build/libalien_ml_rt.so" auto-without-vulkan
 

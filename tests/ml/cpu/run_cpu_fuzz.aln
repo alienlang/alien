@@ -105,26 +105,21 @@
      (print (cat "=== Building libalien_ml_rt.so across ISA/sanitizer modes (jobs=" (str jobs) ") ==="))
      (check-lib-results! (sh/run-parallel jobs specs)))))
 
-;; Compiles the platform-only C11 shim (tests/ml/cpu_fuzz_harness.c) and links Alien C-ABI + Typed Alien-S objects.
-(def- link-mode! ((tag str) (cc str) (shim-flags (list str)) (repo str) (scratch str) (cabi-o str) (leaf-o str))
+;; Links the Alien host, C-ABI and Typed Alien-S objects against one library build.
+(def- link-mode! ((tag str) (cc str) (link-flags (list str)) (repo str) (scratch str) (cabi-o str) (leaf-o str))
     -> bool (!io !fs-ro !exec !try)
   (let* ((so (sh/path-join scratch (cat "lib_" tag ".so")))
-         (shim-c (sh/path-join repo "tests/ml/cpu_fuzz_harness.c"))
-         (shim-o (sh/path-join scratch (cat "shim_" tag ".o")))
          (bin (sh/path-join scratch (cat "harness_" tag))))
-    (if (or (not (sh/file-p so)) (not (sh/file-p shim-c)))
+    (if (not (sh/file-p so))
       nil
       (progn
         (print (cat "=== Building harness (" tag ") ==="))
-        (let* ((sc-cmd (append (list cc)
-                               (append shim-flags
-                                       (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-c" shim-c "-o" shim-o))))
-               (lk-cmd (append (list cc)
-                               (append shim-flags
-                                       (list cabi-o leaf-o shim-o so (cat "-Wl,-rpath," scratch)
-                                             "-o" bin "-pthread" "-ldl" "-lm")))))
-          (and (ch/run-step! (cat "compile shim " tag) sc-cmd)
-               (ch/run-step! (cat "link harness " tag) lk-cmd)))))))
+        (ch/run-step! (cat "link harness " tag)
+                      (append (list cc)
+                              (append link-flags
+                                      (list "-Wl,--defsym=main=cpu_fuzz_host_main" (sh/path-join scratch "cpu_fuzz_host.o")
+                                            cabi-o leaf-o so (cat "-Wl,-rpath," scratch)
+                                            "-o" bin "-pthread" "-ldl" "-lm"))))))))
 
 ;; Checks the complete sweep count; sanitizer modes omit only the SIGSEGV control case.
 (def- results-complete? ((out str) (tag str)) -> bool
@@ -227,9 +222,10 @@
                                     repo scratch w2f))))))
     (append s1 (append s2 (append s3 (append s4 s5))))))
 
-;; Compiles the Typed Alien-S leaf objects and Pure-Alien C-ABI library object.
+;; Compiles the Typed Alien-S leaf objects, the Pure-Alien C-ABI library object and its host object.
 (def- compile-alien-objs! ((alien str) (repo str) (scratch str)) -> bool (!io !exec !try)
   (let* ((lib-dir (sh/path-join repo "lib"))
+         (fixtures (sh/path-join repo "tests/ml/fixtures"))
          (target (ch/host-target))
          (leaf-s (sh/path-join repo "tests/ml/cpu_fuzz_leaf_s.aln"))
          (cabi (sh/path-join repo "tests/ml/cpu_fuzz_cabi_test.aln"))
@@ -249,8 +245,19 @@
                        (list alien "--alien-s" "--hidden" "-O2" "--verify-ir"
                              "--file" leaf-s "--out-obj" leaf-o))
          (ch/run-step! "compile cpu_fuzz_cabi_test.aln (--lib)"
-                       (list alien "-O2" "--lib" "--lib-dir" lib-dir
-                             "--file" cabi "--out-obj" cabi-o)))))
+                       (list alien "-O2" "--lib" "--lib-dir" lib-dir "--lib-dir" fixtures
+                             "--file" cabi "--out-obj" cabi-o))
+         (ch/run-step! "compile cpu_fuzz_host.aln (--lib)"
+                       (list alien "-O2" "--lib" "--lib-tc=r15" "--lib-prefix" "h_" "--strict-types" "--verify-ir" "--lib-dir" lib-dir
+                             "--file" (sh/path-join repo "tests/ml/cpu_fuzz_host.aln")
+                             "--out-obj" (sh/path-join scratch "cpu_fuzz_host.o"))))))
+
+;; Compiles the ABI table of the C-ABI library against the C headers.
+(def- check-abi! ((alien str) (repo str) (gcc str)) -> bool (!io !exec)
+  (let ((r (sh/exec-in-dir repo nil (list (sh/path-join (sh/dirname alien) "alien-run") "--lib-dir" "lib"
+                                      "tests/ml/fixtures/rt_ffi_abi_check.aln" gcc) "")))
+    (print (s/trim (cat (at r 1) (at r 2))))
+    (fx= (at r 0) 0)))
 
 ;; Links one mode if selected and compiler is present.
 (def- maybe-link! ((want str) (tag str) (cc (? str)) (flags (list str)) (repo str) (scratch str)
@@ -282,7 +289,7 @@
 (def- run-all-modes! ((repo str) (gcc str) (san-cc (? str)) (san-name str) (alien str)
                       (threads str) (jobs i64) (want str) (scratch str))
     -> bool (!io !fs !fs-ro !exec !actors !try)
-  (if (not (compile-alien-objs! alien repo scratch))
+  (if (not (and (check-abi! alien repo gcc) (compile-alien-objs! alien repo scratch)))
     nil
     (let* ((leaf-o (sh/path-join scratch "cpu_fuzz_leaf_s.o"))
            (cabi-o (sh/path-join scratch "cpu_fuzz_cabi_test.o"))
