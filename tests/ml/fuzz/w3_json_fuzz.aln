@@ -1,0 +1,36 @@
+;;; tests/ml/fuzz/w3_json_fuzz.aln -- libFuzzer harness for the strict RFC 8259 parser and UTF-8 decoder of w3_json_strict.aln,
+;;; which w3_ipc_line_fuzz.aln uses as its JSON oracle.
+
+(import w3_fuzz_kit :as k)
+(import w3_json_strict :as wj)
+
+;; Lower-case hex digit of n.
+(def- hex-ch ((n i64)) -> str (bytes-byte (if (fx< n 10) (fx+ 48 n) (fx+ 87 n))))
+
+;; raw[i..n) as the inside of a strict JSON string, with \ufffd for every invalid UTF-8 byte.
+(def- encode ((raw str) (i i64) (n i64) (chunks (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse chunks) "")
+    (let ((c (byte raw i)) (l (wj/wj-utf8-len raw i n)))
+      (cond
+        ((or (fx= c 34) (fx= c 92)) (encode raw (fx+ i 1) n (cons (cat "\\" (bytes-byte c)) chunks)))
+        ((fx< c 32) (encode raw (fx+ i 1) n (cons (cat "\\u00" (hex-ch (fxshr c 4)) (hex-ch (fxand c 15))) chunks)))
+        ((fx= l 0) (encode raw (fx+ i 1) n (cons "\\ufffd" chunks)))
+        (t (encode raw (fx+ i l) n (cons (sub raw i (fx+ i l)) chunks)))))))
+
+;; Parses raw in both modes, then as a string literal, which must parse and, when raw is valid UTF-8, give raw back.
+(def- check ((raw str)) -> i64 (!io !ffi)
+  (wj/wj-parse raw nil)
+  (wj/wj-parse raw t)
+  (let* ((enc (cat "\"" (encode raw 0 (len raw) nil) "\"")) (rt (wj/wj-parse enc nil)))
+    (cond
+      ((or (not (at rt 0)) (not (eq (wj/wj-tag (at rt 1)) 'str))) (k/fail "encoded string does not parse" enc))
+      ((and (wj/wj-utf8-valid raw) (not (equal (wj/wj-str (at rt 1)) raw))) (k/fail "encoded string does not round-trip" enc))
+      (t 0))))
+
+(export-c "LLVMFuzzerInitialize" fuzz-init ((argc c-ptr) (argv c-ptr)) -> i32 :on-error 1)
+(def fuzz-init ((argc int) (argv int)) -> i64 (!io !ffi !fs-ro !try) (k/guard (lambda () (progn (wj/wj-selftest) 0))))
+
+(export-c "LLVMFuzzerTestOneInput" fuzz-one ((data c-ptr) (size i64)) -> i32 :on-error 1)
+(def fuzz-one ((data int) (size i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx> size 65536) 0 (k/guard (lambda () (check (if (fx> size 0) (ffi-read-str data size) ""))))))

@@ -17,9 +17,9 @@
 ;;;    never a raise or an image the loader refuses, for every refused entry set (uint64_t shape prefix overflow before
 ;;;    a 0 dim, more than 1048576 tensors, malformed entries, images over the 64 MiB string cap), and st-encoded-size
 ;;;    predicts every image length exactly, up to an image of exactly 64 MiB.
-;;; 3. tests/ml/fuzz/*.c: every harness and the mock driver compile with strict C11, and each fuzzer runs a
-;;;    deterministic seeded smoke pass under ASan+UBSan through an embedded libFuzzer-compatible driver (no libFuzzer
-;;;    runtime needed). The IPC harness also drives a SAFETENSORS_* script (save, reopen, info, list, and a shape
+;;; 3. tests/ml/fuzz: w3_ipc_line_fuzz.c (the daemon's C ABI for the Alien harnesses) and the mock driver compile with strict C11,
+;;;    and each fuzzer runs a deterministic seeded smoke pass under ASan+UBSan through an embedded libFuzzer-compatible
+;;;    driver (no libFuzzer runtime needed). The IPC harness also drives a SAFETENSORS_* script (save, reopen, info, list, and a shape
 ;;;    whose element count overflows before a trailing 0 dim) through its real dispatch path and checks every reply.
 ;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are probed), and
 ;;; M14_W34_FUZZ_RUNS scales the smoke passes. Missing tools print "[SKIP] <check>: <tool> not found" and are counted
@@ -87,81 +87,60 @@
 
 ;; The fuzz harness stems under tests/ml/fuzz/.
 (def- fuzzers () -> (list str)
-  (list "w3_prof_json_fuzz" "w3_path_guard_fuzz" "w3_num_parse_fuzz" "w3_ipc_line_fuzz" "w5h_stream_tag_fuzz"))
+  (list "w3_json_fuzz" "w3_path_guard_fuzz" "w3_num_parse_fuzz" "w3_ipc_line_fuzz" "w5h_stream_tag_fuzz"))
 
-;; Strict C11 compile-only jobs for every fuzz source plus the mock driver extension.
-(def- strict-fuzz-jobs ((cc str) (names (list str)) (tmp str)) -> (list any) (!fs !fs-ro !exec)
-  (if (null names)
-    nil
-    (cons (job (cat "strict C11 " (car names) ".c")
-               (append (cons cc (strict-flags))
-                       (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
-                             "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
-                             "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
-                             "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
-                             "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
-                             "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
-                             "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
-                             "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
-                             "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
-                             "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
-                             "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES"
-                             "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
-                             "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES"
-                             "-c" (cat "tests/ml/fuzz/" (car names) ".c") "-o" (sh/path-join tmp (cat (car names) ".o")))))
-          (strict-fuzz-jobs cc (cdr names) tmp))))
+;; Compile jobs for w3_ipc_line_fuzz.c, which every harness but w3_json_fuzz links: strict C11, and ASan+UBSan when san exists.
+(def- rt-jobs ((cc str) (san str) (tmp str) (w2f (list str))) -> (list any) (!fs !fs-ro !exec)
+  (let ((base (append (strict-flags) (append (def-flags w2f nil) (list "-c" "tests/ml/fuzz/w3_ipc_line_fuzz.c" "-o")))))
+    (cons (job "strict C11 w3_ipc_line_fuzz.c" (cons cc (append base (list (sh/path-join tmp "w3_rt_vg.o")))))
+          (if (equal san "") nil
+            (list (job "ASan+UBSan w3_ipc_line_fuzz.c" (cons san (append (asan-flags) (append base (list (sh/path-join tmp "w3_rt_asan.o")))))))))))
 
-;; Builds Pure-Alien --lib --out-obj objects for every fuzz harness plus w3_mock_cuda_ext.
+;; Builds a Pure-Alien --lib --out-obj object for every fuzz harness.
 (def- aln-fuzz-jobs ((alien str) (names (list str)) (tmp str)) -> (list any) (!fs !fs-ro !exec)
   (if (null names)
     nil
     (let ((nm (car names)))
       (cons (job (cat "alien --lib " nm ".aln")
-                 (list alien "--lib" "--lib-prefix" (cat nm "_") "--lib-dir" "lib" "-O2"
+                 (list alien "--lib" "--lib-prefix" (cat nm "_") "--lib-dir" "lib" "-O2" "--verify-ir"
                        "--file" (cat "tests/ml/fuzz/" nm ".aln") "--out-obj" (sh/path-join tmp (cat nm "_aln.o"))))
             (aln-fuzz-jobs alien (cdr names) tmp)))))
 
-;; ASan+UBSan link jobs: each fuzzer (.c shim + Pure-Alien .o) with driver, plus mock CUDA driver (.c + .o) and mock cuBLAS.
-(def- san-fuzz-jobs ((san str) (names (list str)) (drv str) (tmp str) (w2f (list str))) -> (list any) (!fs !fs-ro !exec)
+;; Mock CUDA driver and mock cuBLAS of one flavor ("asan" or "vg"), built with cc and flags into <tmp>/<flavor>.
+(def- mock-jobs ((flavor str) (cc str) (flags (list str)) (tmp str)) -> (list any) (!fs !fs-ro !exec !try)
+  (let* ((dir (sh/path-join tmp flavor)) (_m (sh/mkdir-p dir)))
+    (list (job (cat flavor " mock CUDA driver")
+               (append (list "build/alien-run" "--lib-dir" "lib" "tests/ml/fuzz/build_mock_cuda.aln" "--driver"
+                             "tests/ml/fuzz/w3_mock_cuda_ext.aln" "--out" (sh/path-join dir "libw3cuda.so") "--cc" cc "-O1" "-g")
+                       flags))
+          (job (cat flavor " mock cuBLAS")
+               (append (cons cc flags)
+                       (list "-shared" "-fPIC" "-O1" "-g" "-w" "-Iext/ml" "ext/ml/mock_libcublas.c"
+                             (sh/path-join tmp "mock_libcublas_fs.o") "-o" (sh/path-join dir "libw3cublas.so")))))))
+
+;; Link jobs of one flavor: each harness object with w3_ipc_line_fuzz.c's, the driver and the runtime's leaves, as <tmp>/<name>_<flavor>.
+(def- link-jobs ((flavor str) (cc str) (flags (list str)) (names (list str)) (drv str) (tmp str) (w2-objs (list str)))
+  -> (list any) (!fs !fs-ro !exec)
   (if (null names)
-    (list (job "ASan mock CUDA driver" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-Wall" "-Wextra"
-                                             "-Werror" "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
-                                             (sh/path-join tmp "w3_mock_cuda_ext_aln.o")
-                                             (sh/path-join tmp "mock_libcuda_fs.o")
-                                             "-o" (sh/path-join tmp "libw3cuda.so") "-lm" "-lpthread"))
-          (job "ASan mock cuBLAS" (list san "-shared" "-fPIC" "-O1" "-g" "-fsanitize=address" "-w" "-Iext/ml"
-                                        "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")
-                                        "-o" (sh/path-join tmp "libw3cublas.so"))))
-    (cons (job (cat "ASan+UBSan " (car names))
-               (append (cons san (append (asan-flags) (strict-flags)))
-                       (append (list (cat "tests/ml/fuzz/" (car names) ".c")
-                                     (sh/path-join tmp (cat (car names) "_aln.o")) drv)
-                               (append w2f (list "-o" (sh/path-join tmp (car names)) "-ldl" "-lm")))))
-          (san-fuzz-jobs san (cdr names) drv tmp w2f))))
+    nil
+    (cons (job (cat flavor " link " (car names))
+               (append (cons cc flags)
+                       (append (strict-flags)
+                               (append (list (sh/path-join tmp (cat (car names) "_aln.o")) drv)
+                                       (append (if (equal (car names) "w3_json_fuzz") nil
+                                                 (cons (sh/path-join tmp (cat "w3_rt_" flavor ".o")) w2-objs))
+                                               (list "-o" (sh/path-join tmp (cat (car names) "_" flavor)) "-ldl" "-lm"))))))
+          (link-jobs flavor cc flags (cdr names) drv tmp w2-objs))))
+
+;; Keeps the -D flags of w2-leaf-flags for compile-only invocations.
+(def- def-flags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (def-flags (cdr xs) (if (s/starts-with (car xs) "-D") (cons (car xs) acc) acc))))
 
 ;; Keeps non--D leaf object paths from w2-leaf-flags for link-only invocations.
 (def- obj-only-flags ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs)
     (reverse acc)
     (obj-only-flags (cdr xs) (if (s/starts-with (car xs) "-D") acc (cons (car xs) acc)))))
-
-;; Fast link jobs reusing already-compiled <name>.o + <name>_aln.o for Valgrind Memcheck.
-(def- vg-link-jobs ((cc str) (names (list str)) (drv str) (tmp str) (w2-objs (list str))) -> (list any) (!fs !fs-ro !exec)
-  (if (null names)
-    (list (job "Valgrind mock CUDA driver" (list cc "-shared" "-fPIC" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
-                                                 "-Iext/ml" "tests/ml/fuzz/w3_mock_cuda_ext.c"
-                                                 (sh/path-join tmp "w3_mock_cuda_ext_aln.o")
-                                                 (sh/path-join tmp "mock_libcuda_fs.o")
-                                                 "-o" (sh/path-join tmp "libw3cuda_vg.so") "-lm" "-lpthread"))
-          (job "Valgrind mock cuBLAS" (list cc "-shared" "-fPIC" "-O1" "-g" "-w" "-Iext/ml"
-                                            "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")
-                                            "-o" (sh/path-join tmp "libw3cublas_vg.so"))))
-    (cons (job (cat "Valgrind link " (car names))
-               (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
-                             (sh/path-join tmp (cat (car names) ".o"))
-                             (sh/path-join tmp (cat (car names) "_aln.o")) drv)
-                       (append w2-objs (list "-o" (sh/path-join tmp (cat (car names) "_vg")) "-ldl" "-lm" "-lpthread"))))
-          (vg-link-jobs cc (cdr names) drv tmp w2-objs))))
 
 ;; Valgrind Memcheck smoke job for one migrated fuzzer (fail-closed on any Memcheck error or definite/indirect leak).
 (def- vg-fuzz-job ((vg str) (name str) (tmp str)) -> any (!fs !fs-ro !exec !try)
@@ -172,8 +151,8 @@
          (maxlen (if ipc "512" "256"))
          (env (list (cons "W3PG_SANDBOX" sb) (cons "W3IPC_SANDBOX" sb)
                     (cons "W3IPC_POISON_LOG" (sh/path-join sb "poison.log"))
-                    (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "libw3cuda_vg.so"))
-                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "libw3cublas_vg.so")))))
+                    (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "vg/libw3cuda.so"))
+                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "vg/libw3cublas.so")))))
     (vec (cat "valgrind " name)
          (append (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
                        "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
@@ -528,8 +507,8 @@
 
 ;; Seed inputs (fuzzer . bytes) that steer each harness past its input decoding.
 (def- seeds () -> (list (pair str str))
-  (list (cons "w3_prof_json_fuzz" "{\"a\":[1,2.5e3,\"x\\u00e9\"],\"b\":null}")
-        (cons "w3_prof_json_fuzz" (cat "\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\""))
+  (list (cons "w3_json_fuzz" "{\"a\":[1,2.5e3,\"x\\u00e9\"],\"b\":null}")
+        (cons "w3_json_fuzz" (cat "\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\""))
         (cons "w3_path_guard_fuzz" "sess/sub/../file")
         (cons "w3_path_guard_fuzz" "/tmp//./x/../y")
         (cons "w3_num_parse_fuzz" (cat (bytes-byte 0) "18446744073709551616"))
@@ -539,7 +518,7 @@
         (cons "w3_ipc_line_fuzz" "FILL f32 4 2.0\nFREE @15\nSTATS\n")
         (cons "w3_ipc_line_fuzz" "PROF_BEGIN\nCOPY @0 @12\nPROF_REPORT\nSAFETENSORS_OPEN %S/../x\n")
         (cons "w3_ipc_line_fuzz" (wire-script))
-        (cons "w5h_stream_tag_fuzz" (s/repeat (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)) 40))))
+        (cons "w5h_stream_tag_fuzz" (s/repeat (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)) 400))))
 
 ;; Writes the seeds for one fuzzer into dir and returns their paths.
 (def- seed-files ((name str) (dir str) (xs (list (pair str str))) (i i64) (acc (list str))) -> (list str) (!fs !try)
@@ -561,16 +540,16 @@
                     (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")
                     (cons "W3PG_SANDBOX" sb) (cons "W3IPC_SANDBOX" sb)
                     (cons "W3IPC_POISON_LOG" (sh/path-join sb "poison.log"))
-                    (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "libw3cuda.so"))
-                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "libw3cublas.so")))))
-    (vec name (append (list (sh/path-join tmp name) (str n) (str maxlen)) (seed-files name tmp (seeds) 0 nil))
+                    (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "asan/libw3cuda.so"))
+                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "asan/libw3cublas.so")))))
+    (vec name (append (list (sh/path-join tmp (cat name "_asan")) (str n) (str maxlen)) (seed-files name tmp (seeds) 0 nil))
          env nil 1800)))
 
 ;; Builds the smoke jobs for every fuzzer binary that linked.
 (def- fuzz-jobs ((names (list str)) (tmp str) (runs i64)) -> (list any) (!fs !fs-ro !exec !try)
   (cond
     ((null names) nil)
-    ((sh/file-p (sh/path-join tmp (car names))) (cons (fuzz-job (car names) tmp runs) (fuzz-jobs (cdr names) tmp runs)))
+    ((sh/file-p (sh/path-join tmp (cat (car names) "_asan"))) (cons (fuzz-job (car names) tmp runs) (fuzz-jobs (cdr names) tmp runs)))
     (t (fuzz-jobs (cdr names) tmp runs))))
 
 ;; Prints one smoke result; it passes iff the driver exits 0 after printing DRIVER_OK.
@@ -623,15 +602,15 @@
 ;; Drives the SAFETENSORS_* verbs through the ASan+UBSan IPC harness's real dispatch path (they once all failed
 ;; with ERR_PARSE: the tokens were passed shifted) and checks every reply.
 (def- wire-check ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((exe (sh/path-join tmp "w3_ipc_line_fuzz"))
+  (let* ((exe (sh/path-join tmp "w3_ipc_line_fuzz_asan"))
          (seed (sh/path-join tmp "wire_seed"))
          (sb (sh/path-join tmp "fz_wire"))
          (_m (sh/mkdir-p sb))
          (_w (write-file seed (wire-script)))
          (env (list (cons "ASAN_OPTIONS" "protect_shadow_gap=0:detect_leaks=0:halt_on_error=1:abort_on_error=1")
                     (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1") (cons "W3IPC_DEBUG" "1")
-                    (cons "W3IPC_SANDBOX" sb) (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "libw3cuda.so"))
-                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "libw3cublas.so"))))
+                    (cons "W3IPC_SANDBOX" sb) (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "asan/libw3cuda.so"))
+                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "asan/libw3cublas.so"))))
          (r (sh/exec-timeout 600 env (list exe "0" "0" seed) ""))
          (got (wire-replies (s/split-lines (at r 2)) nil))
          (want (wire-expect))
@@ -640,6 +619,31 @@
     (fx+ (verdict (and (fx= (at r 0) 0) (fx= (length tail) n))
                   (cat "IPC SAFETENSORS script runs (rc " (str (at r 0)) ", " (str (length got)) " replies)"))
          (wire-match tail want 1 0))))
+
+;; Runs shell commands and then a fuzzer in their place, so that $$ is the fuzzer's pid and names its sandbox. The harness must abort
+;; and say why; returns the failure count.
+(def- expect-abort ((tmp str) (fuzzer str) (args str) (setup str) (why str) (label str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sb (sh/path-join tmp "fz_abort"))
+         (_m (sh/mkdir-p sb))
+         (env (list (cons "ASAN_OPTIONS" "protect_shadow_gap=0:detect_leaks=0:halt_on_error=1:abort_on_error=1") (cons "SB" sb)
+                    (cons "W3PG_SANDBOX" sb) (cons "W3IPC_SANDBOX" sb) (cons "W3IPC_MOCK_CUDA" (sh/path-join tmp "asan/libw3cuda.so"))
+                    (cons "W3IPC_MOCK_CUBLAS" (sh/path-join tmp "asan/libw3cublas.so"))))
+         (r (sh/exec-timeout 120 env (list "/bin/sh" "-c" (cat "set -e; ulimit -c 0; mkdir -p $SB/$$ $SB/outside; " setup "; exec "
+                                                               (sh/path-join tmp (cat fuzzer "_asan")) " " args)) ""))
+         (good (and (not (fx= (at r 0) 0)) (s/contains (at r 2) (cat "FUZZ FAILURE: " why)))))
+    (if good nil (relay-lines "  [stderr] " (s/split-lines (at r 2))))
+    (verdict good (cat "fuzz harness aborts: " label " (rc " (str (at r 0)) ")"))))
+
+;; Faults of the harness's surroundings that must not pass as a clean run: a session path that is not a directory of its own, and
+;; replies that the harness cannot keep because every file write fails.
+(def- abort-checks ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((ipc "$SB/$$/alien-ml-$(id -u)-$$-fuzz"))
+    (total (list (expect-abort tmp "w3_ipc_line_fuzz" "1 64" (cat "ln -s $SB/outside " ipc) "session directory" "IPC session path is a symlink")
+                 (expect-abort tmp "w3_ipc_line_fuzz" "1 64" (cat ": > " ipc) "session directory" "IPC session path is a file")
+                 (expect-abort tmp "w3_path_guard_fuzz" "1 64" "ln -s $SB/outside $SB/$$/sess" "session directory" "path-guard session path is a symlink")
+                 (expect-abort tmp "w3_path_guard_fuzz" "1 64" ": > $SB/$$/sess" "session directory" "path-guard session path is a file")
+                 (expect-abort tmp "w3_ipc_line_fuzz" "1 64" "trap '' XFSZ; ulimit -f 0" "keep the replies" "replies cannot be written"))
+           0)))
 
 ;; Prints a [SKIP] line when tool is missing and returns the number of skipped checks.
 (def- skip-if ((missing bool) (what str) (tool str) (n i64)) -> i64 !io
@@ -684,25 +688,21 @@
          (dsrc (sh/path-join tmp "m14_w34_driver.c"))
          (_h (write-file hsrc (cat (harness-src-1) (harness-src-2) (harness-src-3) (harness-src-4))))
          (_d (write-file dsrc (driver-src-1)))
-         (all-f (append (fuzzers) (list "w3_mock_cuda_ext")))
          (cb-job (if (and (equal san "") (null vg))
                    nil
                    (list (job "freestanding mock_libcublas_fs.o"
                               (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                    "--alien" alien "--out-dir" tmp "--leaf" "mock_libcublas_fs"))
-                         (job "freestanding mock_libcuda_fs.o"
-                              (list alien-run "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                    "--alien" alien "--out-dir" tmp "--leaf" "mock_libcuda_fs")))))
-         (aln-rs (sh/run-parallel 2 (append (aln-fuzz-jobs alien all-f tmp) cb-job)))
-         (aln-fails (total (build-verdicts aln-rs nil) 0))
+                                    "--alien" alien "--out-dir" tmp "--leaf" "mock_libcublas_fs")))))
+         (aln-rs (sh/run-parallel 2 (append (aln-fuzz-jobs alien (fuzzers) tmp) cb-job)))
          (w2f (rb/w2-leaf-flags "." tmp))
-         (jobs (append (harness-jobs cc san tsan hsrc tmp w2f)
-                       (append (strict-fuzz-jobs cc all-f tmp)
-                               (if (equal san "") nil (san-fuzz-jobs san (fuzzers) dsrc tmp w2f)))))
-         (rs (sh/run-parallel 2 jobs))
-         (w2-objs (obj-only-flags w2f nil))
-         (vg-rs (if (null vg) nil (sh/run-parallel 2 (vg-link-jobs cc (fuzzers) dsrc tmp w2-objs)))))
-    (fx+ aln-fails (fx+ (total (build-verdicts rs nil) 0) (total (build-verdicts vg-rs nil) 0)))))
+         (rs (sh/run-parallel 2 (append (harness-jobs cc san tsan hsrc tmp w2f)
+                                        (append (rt-jobs cc san tmp w2f)
+                                                (append (if (equal san "") nil (mock-jobs "asan" san (list "-fsanitize=address") tmp))
+                                                        (if (null vg) nil (mock-jobs "vg" cc nil tmp)))))))
+         (objs (obj-only-flags w2f nil))
+         (ls (sh/run-parallel 2 (append (if (equal san "") nil (link-jobs "asan" san (asan-flags) (fuzzers) dsrc tmp objs))
+                                        (if (null vg) nil (link-jobs "vg" cc nil (fuzzers) dsrc tmp objs))))))
+    (fx+ (total (build-verdicts aln-rs nil) 0) (fx+ (total (build-verdicts rs nil) 0) (total (build-verdicts ls nil) 0)))))
 
 ;; Builds everything, runs the path-guard, safetensors, Valgrind and fuzz smoke checks, and fails on any failure.
 (def xa-cli-main () -> any (!io !fs !fs-ro !exec !actors !try)
@@ -717,7 +717,7 @@
          (vg (sh/which "valgrind"))
          (ln (sh/which "ln"))
          (skips (total (list (skip-if (equal san "") "ASan+UBSan harness, safetensors, fuzz smoke and IPC wire"
-                                      "sanitizer-capable compiler (set ALIEN_ML_SAN_CC)" 9)
+                                      "sanitizer-capable compiler (set ALIEN_ML_SAN_CC)" 10)
                              (skip-if (equal tsan "") "TSan path-guard harness" "TSan-capable compiler" 2)
                              (skip-if (null vg) "Valgrind Memcheck migrated fuzzers" "valgrind" 5)
                              (skip-if (null ln) "safetensors symlinked-file rejection" "ln" 1))
@@ -728,11 +728,12 @@
          (stf (st-all tmp ln))
          (fz (if (equal san "") 0 (total (fuzz-verdicts (sh/run-parallel 2 (fuzz-jobs (fuzzers) tmp (fuzz-runs))) nil) 0)))
          (vgf (if (null vg) 0 (total (fuzz-verdicts (sh/run-parallel 2 (vg-fuzz-jobs vg (fuzzers) tmp)) nil) 0)))
-         (wire (if (sh/file-p (sh/path-join tmp "w3_ipc_line_fuzz")) (wire-check tmp) 0))
-         (fails (fx+ pure (fx+ builds (fx+ pg (fx+ stf (fx+ fz (fx+ vgf wire))))))))
+         (wire (if (sh/file-p (sh/path-join tmp "w3_ipc_line_fuzz_asan")) (wire-check tmp) 0))
+         (aborts (if (sh/file-p (sh/path-join tmp "w3_ipc_line_fuzz_asan")) (abort-checks tmp) 0))
+         (fails (fx+ pure (fx+ builds (fx+ pg (fx+ stf (fx+ fz (fx+ vgf (fx+ wire aborts)))))))))
     (print (cat "[SUMMARY] failures: pure=" (str pure) " builds=" (str builds) " path-guard=" (str pg)
                 " safetensors=" (str stf) " fuzz-smoke=" (str fz) " valgrind=" (str vgf)
-                " ipc-wire=" (str wire) ", checks skipped=" (str skips)
+                " ipc-wire=" (str wire) " harness-aborts=" (str aborts) ", checks skipped=" (str skips)
                 (if (equal san "") ", SKIP sanitizers" "") " (cc " cc ", san " (if (equal san "") "-" san)
                 ", tsan " (if (equal tsan "") "-" tsan) ")"))
     (check (cat (str fails) " check(s) failed; artifacts kept in " tmp) (fx= fails 0))

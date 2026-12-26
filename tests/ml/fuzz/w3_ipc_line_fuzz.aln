@@ -2,47 +2,95 @@
 ;;; libFuzzer harness with placeholder expansion, sandbox filter, and strict JSON oracle.
 
 (import str :as s)
+(import w3_fuzz_kit :as k)
 (import w3_json_strict :as wj)
 
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-abort "abort" () -> void)
-(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
-(extern-c c-setenv "setenv" ((k c-str) (v c-str) (ow i32)) -> i32)
-(extern-c c-unsetenv "unsetenv" ((k c-str)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-socketpair "socketpair" ((domain i32) (type i32) (proto i32) (fds c-ptr)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+(extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+(extern-c c-memfd "memfd_create" ((name c-str) (flags u32)) -> i32)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-pread "pread" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c c-open "open" ((p c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-thread "pthread_create" ((th c-ptr) (attr c-ptr) (fn (c-fn ((a c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)
+(extern-c c-mutex-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+(extern-c c-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+(extern-c c-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
 
-(extern-c w3i-rx-take "w3i_rx_take" ((lo c-ptr)) -> c-ptr)
-(extern-c w3i-setup "w3i_setup" ((mc c-str) (mb c-str) (sb c-str) (sess c-str)) -> i32)
-(extern-c w3i-session-open "w3i_session_open" () -> i32)
-(extern-c w3i-session-close "w3i_session_close" () -> void)
-(extern-c w3i-dispatch-line "w3i_dispatch_line" ((line c-ptr)) -> i32)
+(extern-c words "w3_words" () -> c-ptr)
+(extern-c w3-reset "w3_reset" () -> void)
+(extern-c w3-bind "w3_bind" ((sess c-str) (cache c-ptr)) -> i32)
+(extern-c w3i-start "w3i_start" ((msg c-ptr) (cap u64)) -> i32)
+(extern-c w3i-handle-line "w3i_handle_line" ((fd i32) (line c-ptr)) -> i32)
+(extern-c w3i-send-err "w3i_send_err" ((fd i32) (code c-str) (msg c-str)) -> void)
 (extern-c w3i-poisoned "w3i_poisoned" () -> i32)
-(extern-c w3i-uid "w3i_uid" () -> i32)
-(extern-c w3i-pid "w3i_pid" () -> i32)
-(extern-c w3i-mkdir "w3i_mkdir" ((p c-str)) -> i32)
-(extern-c w3i-realpath "w3i_realpath" ((p c-str) (o c-ptr)) -> i32)
-(extern-c w3i-has-prof "w3i_has_prof" () -> i32)
-(extern-c w3i-final-prof "w3i_final_prof" ((kind i32) (lo c-ptr)) -> c-ptr)
-(extern-c w3i-append-log "w3i_append_log" ((path c-str) (msg c-str)) -> void)
-(extern-c w3i-read-file "w3i_read_file" ((path c-str) (lo c-ptr)) -> c-ptr)
+(extern-c w3i-stop "w3i_stop" () -> void)
 
-(def- rd-cstr ((p int) (lim i64)) -> str !ffi
-  (if (= p 0) "" (let ((v (ffi-read-cstr p lim))) (if (stringp v) v ""))))
+(def- die! ((what str) (ctx str)) -> i64 (!io !ffi) (k/fail what ctx))
 
-(def- getenv-str ((k str)) -> (? str) !ffi
-  (let ((p (c-getenv k))) (if (= p 0) nil (rd-cstr p 8192))))
+;; ---- The wire: a socketpair whose far end a thread empties, since handle_line blocks when it is full. Everything received goes
+;; to a memfd. Block (words+0): +0 near fd, +4 far fd, +8 memfd, +16 mutex, +80 pollfd, +88 thread id, +96 64 KiB buffer. ----
 
-(def- die! ((what str) (ctx str)) -> i64 (!io !ffi)
-  (print-err (cat "W3_IPC_LINE_FUZZ FAILURE: " what))
-  (if (fx> (len ctx) 0)
-    (print-err (cat "context (" (str (len ctx)) " bytes): " (sub ctx 0 (if (fx> (len ctx) 400) 400 (len ctx)))))
+;; The calling thread's errno is EINTR (4), and is EAGAIN (11).
+(def- interrupted? () -> bool !ffi (fx= (ffi-read-i32 (c-errno) 0) 4))
+(def- would-block? () -> bool !ffi (fx= (ffi-read-i32 (c-errno) 0) 11))
+
+;; Writes the n bytes at p to fd, in as many calls as it takes; false when one fails.
+(def- write-all ((fd i64) (p int) (n int)) -> bool !ffi
+  (if (= n 0)
+    t
+    (let ((done (c-write fd p n)))
+      (cond
+        ((> done 0) (write-all fd (+ p done) (- n done)))
+        ((and (< done 0) (interrupted?)) (write-all fd p n))
+        (t nil)))))
+
+;; Moves what the far end holds to the memfd; false when bytes were lost or the near end is closed. The caller has the lock.
+(def- drain-wire ((w int)) -> bool !ffi
+  (let ((n (c-recv (ffi-read-i32 w 4) (+ w 96) 65536 64)))
+    (cond
+      ((> n 0) (and (write-all (ffi-read-i32 w 8) (+ w 96) n) (drain-wire w)))
+      ((= n 0) nil)
+      ((interrupted?) (drain-wire w))
+      (t (would-block?)))))
+
+;; Drains the wire, and aborts when that fails: a lost reply would look like a line without one, which the checks accept.
+(def- keep-replies ((w int)) -> bool (!io !ffi) (if (drain-wire w) t (progn (die! "keep the replies" "") nil)))
+
+;; Thread body: empties the far end whenever it has data, for as long as the process lives.
+(def rx-main ((w int)) -> int (!io !ffi)
+  (if (fx> (c-poll (+ w 80) 1 1000) 0)
+    (progn (c-lock (+ w 16)) (keep-replies w) (c-unlock (+ w 16)))
     nil)
-  (c-abort) 1)
+  (rx-main w))
 
-(def- realpath-str ((p str)) -> (? str) !ffi
-  (let* ((buf (c-calloc 4128 1)) (ok (w3i-realpath p buf))
-         (sv (if (fx= ok 1) (rd-cstr buf 4096) "")))
-    (c-free buf) (if (fx= ok 1) sv nil)))
+;; Opens the wire: AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC.
+(def- open-wire () -> i64 (!io !ffi)
+  (let ((w (k/zbuf 65632)))
+    (ffi-write-ptr (words) 0 w)
+    (ffi-write-i32 w 8 (c-memfd "w3ipc-replies" 1))
+    (if (and (fx>= (ffi-read-i32 w 8) 0) (fx= (c-socketpair 1 524289 0 w) 0) (fx= (c-mutex-init (+ w 16) 0) 0)) 0 (die! "open the wire" ""))
+    (ffi-write-i32 w 80 (ffi-read-i32 w 4))
+    (ffi-write-u16 w 84 1)
+    (if (fx= (c-thread (+ w 88) 0 (ffi-callback rx-main ((w c-ptr)) -> c-ptr) w) 0) 0 (die! "start the reader thread" ""))))
+
+;; Takes every reply byte received so far.
+(def- take-replies () -> str (!io !ffi)
+  (let ((w (ffi-read-ptr (words) 0)))
+    (c-lock (+ w 16))
+    (let* ((_k (keep-replies w)) (fd (ffi-read-i32 w 8)) (n (c-lseek fd 0 1)) (buf (k/zbuf n))
+           (r (if (and (= (c-pread fd buf n 0) n) (fx= (c-ftruncate fd 0) 0) (= (c-lseek fd 0 0) 0))
+                (if (fx> n 0) (ffi-read-str buf n) "")
+                (progn (die! "read the replies back" "") ""))))
+      (c-unlock (+ w 16))
+      (k/free buf)
+      r)))
 
 (def- dirname-of ((p str)) -> str
   (let ((parts (s/split-str p "/")))
@@ -50,53 +98,68 @@
       (let ((d (string-join (reverse (cdr (reverse parts))) "/")))
         (if (fx= (len d) 0) "/" d)))))
 
-;; Initializes mock CUDA/cuBLAS libs, sandbox, session dir, and JSON oracle selftest.
-(export-c "aln_w3ipc_init" w3ipc-init ((argv0 c-str)) -> i32 :on-error 1)
-(def w3ipc-init ((argv0 str)) -> i64 (!io !ffi)
+;; Points the runtime at the mock libraries by their real paths, the only ones that w3_ipc_line_fuzz.c lets it load; without a mock
+;; cuBLAS it gets none. Keeps the CUDA driver's reset hook in words+8.
+(def- use-mocks ((cuda str) (blas str)) -> i64 (!io !ffi)
+  (let* ((cu (or (k/realpath-str cuda) "")) (bl (k/realpath-str blas)) (lib (if (equal cu "") 0 (c-dlopen cu 2))))
+    (if (= lib 0) (die! "load the mock CUDA driver" cuda) 0)
+    (ffi-write-ptr (words) 8 (c-dlsym lib "w3_mock_reset"))
+    (if (= (ffi-read-ptr (words) 8) 0) (die! "mock CUDA driver without w3_mock_reset" cu) 0)
+    (k/setenv "ALIEN_ML_CUDA_LIB" cu)
+    (if (stringp bl)
+      (k/setenv "ALIEN_ML_CUBLAS_LIB" bl)
+      (progn (k/unsetenv "ALIEN_ML_CUBLAS_LIB") (k/setenv "ALIEN_ML_NO_CUBLAS" "1")))
+    0))
+
+;; Initializes the mock libraries, the sandbox, the wire and the JSON oracle.
+(def- init-harness ((argv0 str)) -> i64 (!io !ffi)
   (let* ((ed (dirname-of argv0))
-         (mc0 (getenv-str "W3IPC_MOCK_CUDA"))
-         (mb0 (getenv-str "W3IPC_MOCK_CUBLAS"))
-         (mc (if (stringp mc0) mc0 (cat ed "/libw3cuda.so")))
-         (mb (if (stringp mb0) mb0 (cat ed "/libw3cublas.so")))
-         (sb0 (getenv-str "W3IPC_SANDBOX"))
-         (sbase (if (and (stringp sb0) (fx> (len sb0) 0) (fx= (byte sb0 0) 47)) sb0 "/tmp/w3ipc-sandbox"))
-         (_m1 (if (fx= (w3i-mkdir sbase) 0) (die! "mkdir sandbox base" sbase) 0))
-         (sbp (cat sbase "/" (str (w3i-pid))))
-         (_m2 (if (fx= (w3i-mkdir sbp) 0) (die! "mkdir sandbox pid" sbp) 0))
-         (sbr (realpath-str sbp))
-         (_r0 (if (not (stringp sbr)) (die! "realpath sandbox" sbp) 0))
-         (sb (str sbr))
-         (sess (cat sb "/alien-ml-" (str (w3i-uid)) "-" (str (w3i-pid)) "-fuzz")))
-    (c-setenv "W3IPC_SB_REAL" sb 1)
-    (c-setenv "W3IPC_SESS_REAL" sess 1)
-    (c-setenv "XDG_CACHE_HOME" (cat sb "/xdg") 1)
-    (c-setenv "TMPDIR" sb 1)
-    (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
-    (c-setenv "ALIEN_ML_MOCK_NUM_GPUS" "2" 1)
-    (c-unsetenv "ALIEN_ML_PATH_ROOTS")
-    (c-unsetenv "ALIEN_ML_ALLOW_UNSAFE_PATHS")
-    (c-unsetenv "ALIEN_ML_NCCL_LIB")
-    (if (fx= (w3i-setup mc mb sb sess) 0) (die! "w3i_setup failed" mc) 0)
+         (sb0 (or (k/getenv-str "W3IPC_SANDBOX") ""))
+         (sbase (if (s/starts-with sb0 "/") sb0 "/tmp/w3ipc-sandbox"))
+         (sbp (cat sbase "/" (str (k/pid))))
+         (_m (if (and (k/mkdir sbase) (k/mkdir sbp)) 0 (die! "mkdir sandbox" sbp)))
+         (sb (or (k/realpath-str sbp) "")))
+    (if (equal sb "") (die! "realpath sandbox" sbp) 0)
+    (k/setenv "W3IPC_SB_REAL" sb)
+    (k/setenv "W3IPC_SESS_REAL" (cat sb "/alien-ml-" (str (k/uid)) "-" (str (k/pid)) "-fuzz"))
+    (k/setenv "XDG_CACHE_HOME" (cat sb "/xdg"))
+    (k/setenv "TMPDIR" sb)
+    (k/setenv "ALIEN_ML_ALLOW_MOCK" "1")
+    (k/setenv "ALIEN_ML_MOCK_NUM_GPUS" "2")
+    (k/unsetenv "ALIEN_ML_PATH_ROOTS")
+    (k/unsetenv "ALIEN_ML_ALLOW_UNSAFE_PATHS")
+    (k/unsetenv "ALIEN_ML_NCCL_LIB")
+    (use-mocks (or (k/getenv-str "W3IPC_MOCK_CUDA") (cat ed "/libw3cuda.so")) (or (k/getenv-str "W3IPC_MOCK_CUBLAS") (cat ed "/libw3cublas.so")))
+    (open-wire)
     (wj/wj-selftest)
     0))
 
-;; Takes all pending reply bytes from the socketpair rx thread.
-(def- rx-take-str () -> str !ffi
-  (let* ((lp (c-calloc 1 8))
-         (bp (w3i-rx-take lp))
-         (n (ffi-read-i64 lp 0))
-         (s-v (if (and (not (= bp 0)) (fx> n 0)) (ffi-read-str bp n) "")))
-    (c-free lp) (c-free bp) s-v))
+(export-c "LLVMFuzzerInitialize" fuzz-init ((argc c-ptr) (argv c-ptr)) -> i32 :on-error 1)
+(def fuzz-init ((argc int) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (k/guard (lambda () (init-harness (k/rd-cstr (ffi-read-ptr (ffi-read-ptr argv 0) 0) 4096)))))
 
-;; Sends one line through w3i_dispatch_line and returns (alive . reply-bytes).
-(def- dispatch-and-take ((line str)) -> (pair bool str) !ffi
-  (let* ((n (len line))
-         (buf (c-calloc (fx+ n 1) 1)))
-    (if (fx> n 0) (ffi-write-bytes buf n line) 0)
-    (let* ((alive (not (fx= (w3i-dispatch-line buf) 0)))
-           (r (rx-take-str)))
-      (c-free buf)
-      (cons alive r))))
+;; Starts a session on the mock driver in session directory sess, and ends it.
+(def- open-session ((sess str)) -> i64 (!io !ffi)
+  (w3-reset)
+  (let ((msg (k/zbuf 256)))
+    (if (fx= (w3i-start msg 256) 1) 0 (die! "session start failed" (k/rd-cstr msg 256)))
+    (k/free msg)
+    (if (and (k/mkdir sess) (fx= (w3-bind sess 0) 1)) 0 (die! "session directory" sess))))
+(def- close-session () -> i64 (!io !ffi)
+  (w3i-stop)
+  (call-c-fn (c-fn () -> void) (ffi-read-ptr (words) 8))
+  (take-replies)
+  0)
+
+;; Sends one line through handle_line and returns (alive . reply-bytes). A line with a CR gets the refusal of the daemon's
+;; line reader, which like every error ends an active capture.
+(def- dispatch-and-take ((line str)) -> (pair bool str) (!io !ffi)
+  (let* ((fd (ffi-read-i32 (ffi-read-ptr (words) 0) 0)) (buf (k/cstr line))
+         (alive (if (s/contains line "\r")
+                  (progn (w3i-send-err fd "ERR_PARSE" "CR not allowed") t)
+                  (fx= (w3i-handle-line fd buf) 1))))
+    (k/free buf)
+    (cons alive (take-replies))))
 
 ;; Parses first decimal integer token from payload after leading spaces.
 (def- skip-sp ((s-v str) (i i64) (n i64)) -> i64
@@ -259,7 +322,7 @@
         (check-reply-bytes r (fx+ i 1) e)))))
 
 ;; Validates every newline-terminated OK/ERR reply line and returns the last OK line's first number.
-(def- check-replies ((r str) (p i64) (n i64) (verb str) (path-arg str) (sess str) (lval int)) -> int (!io !ffi)
+(def- check-replies ((r str) (p i64) (n i64) (verb str) (path-arg str) (sess str) (lval int)) -> int (!io !ffi !fs-ro)
   (if (fx>= p n) lval
     (let ((e (string-find r "\n" p)))
       (if (fx< e 0) (progn (die! "reply not newline-terminated" r) 0)
@@ -275,15 +338,8 @@
                                     (first-number pl))
                                   lval)))
                        (if (and (equal verb "PROF_EXPORT_CHROME") (fx> (len path-arg) 0))
-                         (let* ((full (if (fx= (byte path-arg 0) 47) path-arg (cat sess "/" path-arg)))
-                                (lp (c-calloc 1 8))
-                                (dp (w3i-read-file full lp))
-                                (dl (ffi-read-i64 lp 0)))
-                           (c-free lp)
-                           (if (= dp 0) (die! "PROF_EXPORT_CHROME file missing" full) 0)
-                           (let ((doc (if (fx> dl 0) (ffi-read-str dp dl) "")))
-                             (c-free dp)
-                             (check-json-doc doc "PROF_EXPORT_CHROME file")))
+                         (let ((full (if (fx= (byte path-arg 0) 47) path-arg (cat sess "/" path-arg))))
+                           (check-json-doc (read-file full) "PROF_EXPORT_CHROME file"))
                          0)
                        v1)
                      lval)))
@@ -301,9 +357,15 @@
     ((fx= (ffi-read-u8 data pos) 10) pos)
     (t (find-nl data (fx+ pos 1) sz))))
 
+;; Appends msg to file path (O_WRONLY | O_CREAT | O_APPEND), best effort.
+(def- append-log ((path str) (msg str)) -> bool (!io !ffi)
+  (let ((fd (c-open path 1089 420)) (p (k/cstr msg)))
+    (if (fx>= fd 0) (progn (c-write fd p (len msg)) (c-close fd)) nil)
+    (k/free p)))
+
 ;; Processes up to 48 newline-separated wire lines from fuzz input.
 (def- fuzz-lines ((data int) (pos i64) (sz i64) (nlines i64) (pool (vec int)) (stale int)
-                  (recent (list int)) (sess str) (sb str) (dbg bool) (plog (? str))) -> i64 (!io !ffi)
+                  (recent (list int)) (sess str) (sb str) (dbg bool) (plog (? str))) -> i64 (!io !ffi !fs-ro)
   (if (or (fx>= pos sz) (fx>= nlines 48) (not (fx= (w3i-poisoned) 0))) 0
     (let* ((nl (find-nl data pos sz))
            (ln0 (fx- nl pos))
@@ -327,41 +389,26 @@
                    (rec2 (list lval (nth 0 recent) (nth 1 recent) (nth 2 recent)
                                (nth 3 recent) (nth 4 recent) (nth 5 recent) (nth 6 recent))))
               (if dbg
-                (print-err (cat ">> " (sub line 0 (if (fx> (len line) 400) 400 (len line)))
-                                "\n<< " (sub r 0 (if (fx> (len r) 2000) 2000 (len r)))))
+                (print-err (cat ">> " (k/clip line 400)
+                                "\n<< " (k/clip r 2000)))
                 nil)
               (if (not (fx= (w3i-poisoned) 0))
                 (progn
-                  (if (stringp (getenv-str "W3IPC_ABORT_ON_POISON")) (die! "session poisoned by" line) 0)
-                  (if (stringp plog)
-                    (w3i-append-log plog (cat "POISON verb=" verb " line="
-                                              (sub line 0 (if (fx> (len line) 300) 300 (len line))) "\n"))
-                    0))
+                  (if (stringp (k/getenv-str "W3IPC_ABORT_ON_POISON")) (die! "session poisoned by" line) 0)
+                  (if (stringp plog) (append-log plog (cat "POISON verb=" verb " line=" (k/clip line 300) "\n")) nil))
                 0)
               (if alive
                 (fuzz-lines data nxt-pos sz nl2 pool stale rec2 sess sb dbg plog)
                 0))))))))
 
-(export-c "aln_w3ipc_fuzz_one" w3ipc-fuzz-one ((data c-ptr) (size i64)) -> i32 :on-error 1)
-(def w3ipc-fuzz-one ((data int) (size i64)) -> i64 (!io !ffi)
-  (if (fx= (w3i-session-open) 0) (die! "session_open failed" "") 0)
-  (let* ((sb (let ((v (getenv-str "W3IPC_SB_REAL"))) (if (stringp v) v "/tmp")))
-         (sess (let ((v (getenv-str "W3IPC_SESS_REAL"))) (if (stringp v) v "/tmp")))
-         (dbg (stringp (getenv-str "W3IPC_DEBUG")))
-         (plog (getenv-str "W3IPC_POISON_LOG"))
-         (ps (init-pool))
-         (profiled (fx= (fxand size 1) 0)))
-    (if (and profiled (not (fx= (w3i-has-prof) 0)))
-      (dispatch-and-take "V1 1 PROF_ENABLE 1")
-      (cons t ""))
-    (fuzz-lines data 0 size 0 (car ps) (cdr ps) (list 0 0 0 0 0 0 0 0) sess sb dbg plog)
-    (if (and profiled (not (fx= (w3i-has-prof) 0)))
-      (let* ((lp (c-calloc 1 8))
-             (rp (w3i-final-prof 0 lp)) (rl (ffi-read-i64 lp 0)))
-        (if (not (= rp 0)) (progn (check-json-doc (ffi-read-str rp rl) "final PROF_REPORT") (c-free rp)) 0)
-        (let* ((tp (w3i-final-prof 1 lp)) (tl (ffi-read-i64 lp 0)))
-          (if (not (= tp 0)) (progn (check-json-doc (ffi-read-str tp tl) "final Chrome trace") (c-free tp)) 0))
-        (c-free lp))
-      0)
-    (w3i-session-close)
-    0))
+;; Runs one input as a session of its own.
+(def- fuzz-input ((data int) (size i64)) -> i64 (!io !ffi !fs-ro)
+  (let* ((sb (or (k/getenv-str "W3IPC_SB_REAL") "/tmp")) (sess (or (k/getenv-str "W3IPC_SESS_REAL") "/tmp"))
+         (_o (open-session sess)) (ps (init-pool)))
+    (fuzz-lines data 0 size 0 (car ps) (cdr ps) (list 0 0 0 0 0 0 0 0) sess sb (stringp (k/getenv-str "W3IPC_DEBUG"))
+                (k/getenv-str "W3IPC_POISON_LOG"))
+    (close-session)))
+
+(export-c "LLVMFuzzerTestOneInput" fuzz-one ((data c-ptr) (size i64)) -> i32 :on-error 1)
+(def fuzz-one ((data int) (size i64)) -> i64 (!io !ffi !fs-ro !try)
+  (if (fx> size 65536) 0 (k/guard (lambda () (fuzz-input data size)))))

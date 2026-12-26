@@ -1,20 +1,29 @@
 # libFuzzer harnesses for the alien-ml-rt Wave 3 host parsers
 
-Each harness does `#define main alien_runtime_main` and `#include "../../../ext/ml/alien_ml_rt.c"`, so it calls the
-daemon's static functions directly. Nothing here is linked into the daemon.
+The harnesses are Alien `--lib` objects that export the libFuzzer entry points. They call the daemon's static functions through
+one C file, `w3_ipc_line_fuzz.c`, which includes `ext/ml/alien_ml_rt.c` and asserts the struct layouts that the harnesses read. Nothing here
+is linked into the daemon. `w3_fuzz_kit.aln` holds their shared helpers and turns an Alien error into the `abort()` that
+libFuzzer reports.
 
-- **`w3_prof_json_fuzz.c`:**
-  - **Target:** `rt_cuda_profile.h`: PROF_MARK validation (`rt_prof_valid_text`, `rt_prof_utf8`, < 128 bytes), raw `rt_prof_begin` names (verb, kernel and extension-op names, cut at 128 bytes), `rt_prof_begin_op` / `_compute` / graph / copy samples, fake CUDA events with fuzzed timings (NaN, Inf, negative, subnormal) and failures, the 8192-sample ring, `rt_prof_report`, `rt_prof_trace`
-  - **Oracle:** strict RFC 8259 parser (`w3_json_strict.aln`) on every report (also after the wire's control-byte scrub) and trace; structure, counts, finite numbers, byte-exact name round trip; `rt_prof_utf8` checked differentially against the parser's UTF-8 decoder; no CUDA event leak
-- **`w3_ipc_line_fuzz.c`:**
-  - **Target:** whole V1 lines through the real `handle_line`, in process, on the mock driver (`w3_mock_cuda_ext.c`): BATCH_INLINE/BATCH_RUN with W2/XFORM/FLASH/LT bridge ops (`rt_w2_bridge_prescan`, `rt_w2_bridge_exec`), SAFETENSORS_* wire verbs, the path guard, jagged/moe/kv_quant/lora/dcn/pretrain/llama3/interact parsers, PROF_*
-  - **Oracle:** ASan/UBSan; every reply is one OK/ERR line without raw control bytes; every PROF_REPORT reply, PROF_EXPORT_CHROME file and final profile is strict JSON (no lenient mode: every name is wire-reachable); poisoned sessions are logged
-- **`w3_path_guard_fuzz.c`:**
+- **`w3_json_fuzz.aln`:**
+  - **Target:** `w3_json_strict.aln`, the strict RFC 8259 parser and UTF-8 decoder that `w3_ipc_line_fuzz` uses as an oracle
+  - **Oracle:** any input, encoded as a JSON string, must parse and give valid UTF-8 back unchanged
+- **`w3_ipc_line_fuzz.aln`:**
+  - **Target:** whole V1 lines through the real `handle_line`, in process, on the mock driver (`w3_mock_cuda_ext.aln`): BATCH_INLINE/BATCH_RUN with W2/XFORM/FLASH/LT bridge ops, SAFETENSORS_* wire verbs, the path guard, jagged/moe/kv_quant/lora/dcn/pretrain/llama3/interact parsers
+  - **Oracle:** ASan/UBSan; every reply is one OK/ERR line without raw control bytes; a PROF_REPORT reply or PROF_EXPORT_CHROME file, should the daemon gain a profiler, is strict JSON; poisoned sessions are logged
+- **`w3_path_guard_fuzz.aln`:**
   - **Target:** `rt_path_guard.h` `rt_pg_resolve` / `rt_pg_create_tmp` / `rt_pg_commit_tmp` with hostile paths (`//`, `/./`, trailing `/`, `..`, > NAME_MAX, >= PATH_MAX, control bytes, dot-files, reserved names) and hostile `TMPDIR` / `ALIEN_ML_PATH_ROOTS` (odd separators, relative, `..`, `/`, overlong)
   - **Oracle:** independent reference model: the parent fd is the lexical parent under the longest allowed root (no symlink followed, never outside the root), no foreign session dir, no write into a cache dir / dot-file / reserved name, no fd leak
-- **`w3_num_parse_fuzz.c`:**
-  - **Target:** `rt_parse_u64/i64/int/hex_u64`, `rt_fast_u64/int`, `rt_parse_scalar_val`, `rt_w2_split_ref`, `stio_spec`, `rt_jag_parse_f`, `rt_jag_opts`, `rt_optim_parse_f64`
+- **`w3_num_parse_fuzz.aln`:**
+  - **Target:** `rt_parse_u64/i64/int/hex_u64`, `rt_parse_scalar_val`, `stio_spec`, `rt_jag_parse_f`, `rt_jag_opts`, `rt_optim_parse_f64`
   - **Oracle:** differential against strict reference grammars
+- **`w5h_stream_tag_fuzz.aln`:**
+  - **Target:** `rt_streams_park` / `rt_streams_free_parked` of `rt_cuda_streams.h`
+  - **Oracle:** a drain hands exactly the parked pointers to `cuMemFree`, in order
+
+`build_mock_cuda.aln` builds a mock `libcuda.so` from an Alien driver over `ext/ml/mock_libcuda.c`: here `w3_mock_cuda_ext.aln`,
+and `../fixtures/m13_cr8_r89_defer_cuda.aln` for the RecSys ordering tests. It renames every entry point of the base mock that the
+driver exports to `mock_base_<name>`; `mock_cuda_base.c` opens up the base mock's static functions.
 
 The mock driver extension zero-fills device memory, accepts every live stream, provides capture/graph/event/priority
 symbols, and caps "device" allocations (256 MiB each, 1 GiB live) so fuzzed sizes behave like a full GPU. Kernels
@@ -23,12 +32,7 @@ never run, so device-side bugs need the real daemon (compute-sanitizer). `w3_ipc
 NCCL library is touched), and does not dispatch `DIST_*`, `SHM_*`, `KERNEL_LOAD c11` or lines whose absolute paths
 leave its sandbox.
 
-Each harness guards the parts of its target that the current tree lacks (`#ifdef` on the target header's include
-guard): without `rt_cuda_profile.h`, `w3_prof_json_fuzz` fuzzes the strict JSON parser and UTF-8 oracle on their own;
-`rt_safetensors.h` is compiled in but its `SAFETENSORS_*` verbs only reach `handle_line` once the daemon dispatches
-them; `w5h_stream_tag_fuzz` falls back to the `rt_cuda_streams.h` park/drain bookkeeping when the tagged pool is absent.
-
-`tests/ml/cpu/m14_w34_safety_safetensors_test.aln` builds every harness with strict C11 and runs a deterministic,
+`tests/ml/cpu/m14_w34_safety_safetensors_test.aln` builds `w3_ipc_line_fuzz.c` with strict C11 and every harness, and runs a deterministic,
 seeded smoke pass of each under ASan+UBSan through a small libFuzzer-compatible driver, so no libFuzzer runtime is
 needed for the regression gate.
 
@@ -39,14 +43,15 @@ CL=${CL:-clang}   # any clang with libFuzzer + ASan/UBSan (e.g. clang 17+)
 F="-std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -pthread"
 O=/tmp/w3fuzz; mkdir -p $O
 LEAVES=$(./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --batch-w2 all --repo . --out-dir $O --cache)
-for h in w3_prof_json_fuzz w3_path_guard_fuzz w3_num_parse_fuzz w3_ipc_line_fuzz w5h_stream_tag_fuzz; do
+$CL $F -c tests/ml/fuzz/w3_ipc_line_fuzz.c $(printf '%s\n' $LEAVES | grep '^-D') -o $O/w3_rt.o
+for h in w3_json_fuzz w3_path_guard_fuzz w3_num_parse_fuzz w3_ipc_line_fuzz w5h_stream_tag_fuzz; do
   ./build/alien --lib --lib-prefix "${h}_" --lib-dir lib -O2 --file tests/ml/fuzz/$h.aln --out-obj $O/${h}_aln.o
-  $CL $F tests/ml/fuzz/$h.c $O/${h}_aln.o $LEAVES -o $O/$h -lm -ldl
+  RT="$O/w3_rt.o $(printf '%s\n' $LEAVES | grep -v '^-D')"; [ $h != w3_json_fuzz ] || RT=   # the JSON oracle needs no runtime
+  $CL -g -fsanitize=fuzzer,address,undefined $O/${h}_aln.o $RT -o $O/$h -lm -ldl -pthread
 done
 # mock driver + mock cuBLAS for w3_ipc_line_fuzz (found next to the binary, or via W3IPC_MOCK_CUDA / W3IPC_MOCK_CUBLAS)
-./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir $O --leaf mock_libcuda_fs
-./build/alien --lib --lib-prefix w3_mock_cuda_ext_ --lib-dir lib -O2 --file tests/ml/fuzz/w3_mock_cuda_ext.aln --out-obj $O/w3_mock_cuda_ext_aln.o
-$CL -shared -fPIC -O1 -g -fsanitize=address -I ext/ml tests/ml/fuzz/w3_mock_cuda_ext.c $O/w3_mock_cuda_ext_aln.o $O/mock_libcuda_fs.o -o $O/libw3cuda.so -lm -lpthread
+./build/alien-run --lib-dir lib tests/ml/fuzz/build_mock_cuda.aln --driver tests/ml/fuzz/w3_mock_cuda_ext.aln \
+  --out $O/libw3cuda.so --cc $CL -O1 -g -fsanitize=address
 ./build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --out-dir $O --leaf mock_libcublas_fs
 $CL -shared -fPIC -O1 -g -fsanitize=address -w -I ext/ml ext/ml/mock_libcublas.c $O/mock_libcublas_fs.o -o $O/libw3cublas.so
 ```
@@ -56,8 +61,8 @@ $CL -shared -fPIC -O1 -g -fsanitize=address -w -I ext/ml ext/ml/mock_libcublas.c
 ```
 export ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0:halt_on_error=1:abort_on_error=1
 export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
-mkdir -p $O/{prof,pg,num,ipc}/{corpus,crashes}
-$O/w3_prof_json_fuzz -fork=3 -max_total_time=900 -max_len=4096 -artifact_prefix=$O/prof/crashes/ $O/prof/corpus
+mkdir -p $O/{json,pg,num,ipc}/{corpus,crashes}
+$O/w3_json_fuzz -fork=3 -max_total_time=900 -max_len=4096 -artifact_prefix=$O/json/crashes/ $O/json/corpus
 W3PG_SANDBOX=$O/pg/sandbox $O/w3_path_guard_fuzz -fork=2 -max_total_time=900 -max_len=2048 \
   -artifact_prefix=$O/pg/crashes/ $O/pg/corpus
 $O/w3_num_parse_fuzz -max_total_time=900 -artifact_prefix=$O/num/crashes/ $O/num/corpus
@@ -65,6 +70,8 @@ W3IPC_SANDBOX=$O/ipc/sb W3IPC_POISON_LOG=$O/ipc/poison.log \
   $O/w3_ipc_line_fuzz -fork=6 -timeout=30 -rss_limit_mb=4096 -max_len=8192 -max_total_time=1800 \
   -artifact_prefix=$O/ipc/crashes/ $O/ipc/corpus
 ```
+
+`w3_path_guard_fuzz` and `w3_ipc_line_fuzz` work in `<sandbox>/<pid>`, so that `-fork` jobs do not share files.
 
 `w3_ipc_line_fuzz` input: `'\n'`-separated lines; a line without `V1 ` gets `V1 <n> ` prepended. Placeholders:
 `@0`..`@14` are pool tensors (f32[1], f32[64], f32[4096], bf16[256], f16[256], i32[64], i64[64], u8[512], u32[256],
