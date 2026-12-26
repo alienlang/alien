@@ -1,0 +1,455 @@
+;;; tools/alien_cli/xa_cli_batch.aln -- `alien --batch <manifest> [--jobs N]`: compile many programs in one bounded pool.
+;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_verify.aln).
+;;; Each `src TAB out` line is an ordinary single-file `alien` child, so every output is byte-identical to a sequential
+;;; build with the same flags. The summed compiler threads of all running children never exceed `--jobs`.
+;;; Publication assumes one writer per output: each existing output is compared with its preflight snapshot and then
+;;; replaced by an atomic rename. Linux has no compare-and-rename, so a write that lands between those two adjacent
+;;; system calls is overwritten. Outputs that were absent use RENAME_NOREPLACE, which has no such window.
+
+;; Option keys accepted with `--batch`; anything else fails before any write.
+(def- xac-batch-allowed-key-p ((k str)) -> bool
+  (or (equal k "batch") (equal k "jobs") (equal k "o0") (equal k "o1-set") (equal k "o2") (equal k "opt-size")
+      (equal k "lib-dir") (equal k "strict-types") (equal k "no-typecheck") (equal k "caps") (equal k "no-macro-cache")
+      (equal k "gc-size") (equal k "gc-max-heap")))
+
+;; Append `--lib-dir <root>` pairs in CLI order onto a reversed argv.
+(def- xac-batch-push-lib-dirs ((dirs xac-StrList) (rev xac-StrList)) -> xac-StrList
+  (if (null dirs) rev (xac-batch-push-lib-dirs (cdr dirs) (xac-push-opt-kv rev "--lib-dir" (car dirs)))))
+
+;; Rebuild the child flags from parsed options so aliases and repeated flags reach every child in one canonical form.
+(def- xac-batch-child-flags ((opts xac-Opts)) -> xac-StrList
+  (let* ((lvl (cond ((get opts "opt-size") "-Os") ((get opts "o2") "-O2") ((get opts "o0") "-O0") (t "-O1")))
+         (r1 (xac-batch-push-lib-dirs (xac-lib-dirs opts) (list lvl)))
+         (r2 (xac-push-opt-flag r1 "--strict-types" (get opts "strict-types")))
+         (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
+         (r4 (xac-push-opt-kv r3 "--caps" (get opts "caps")))
+         (r5 (xac-push-opt-flag r4 "--no-macro-cache" (get opts "no-macro-cache")))
+         (r6 (xac-push-opt-kv r5 "--gc-size" (get opts "gc-size"))))
+    (reverse (xac-push-opt-kv r6 "--gc-max-heap" (get opts "gc-max-heap")))))
+
+;; Thread budget: `--jobs N` in 1..256, or min(available CPUs, 8). Returns `(cons t n)` or `(cons nil message)`.
+(def- xac-batch-jobs ((opts xac-Opts)) -> (xac-Result any) !exec
+  (let ((raw (get opts "jobs")))
+    (if (null raw)
+      (let ((n (xac-parse-uint (xac-trim (nth 1 (sys-exec (list "nproc") ""))))))
+        (cons t (cond ((or (null n) (< n 1)) 1) ((> n 8) 8) (t n))))
+      (let ((n (xac-parse-uint raw)))
+        (if (or (null n) (< n 1) (> n 256))
+          (cons nil (cat "--jobs expects an integer from 1 to 256, got: " raw))
+          (cons t n))))))
+
+;; Per-child thread cap inherited from ALIEN_POOL_MAX_WORKERS (it only lowers a share): 256 when unset, 1 when invalid.
+(def- xac-batch-inherited-cap () -> i64 (!fs-ro !exec !try)
+  (let ((v (xac-getenv "ALIEN_POOL_MAX_WORKERS")))
+    (if (or (null v) (equal v ""))
+      256
+      (let ((n (xac-parse-uint v)))
+        (cond ((or (null n) (< n 1)) 1) ((> n 256) 256) (t n))))))
+
+;; Guided thread share of one job: its part of the queued source bytes, floored so later jobs still get a thread, within
+;; 1..min(free, 8). Requires `free >= 1`; the last queued job may take everything that is free.
+(def xac-batch-share ((free i64) (w i64) (queued i64)) -> i64
+  (let ((raw (if (fx> queued 0) (fx/ (fx* free w) queued) 1))
+        (cap (if (fx< free 8) free 8)))
+    (cond ((fx< raw 1) 1) ((fx> raw cap) cap) (t raw))))
+
+;; True when `p` names an Alien source, which a batch must never overwrite (another job may import it).
+(def- xac-batch-source-name-p ((p str)) -> bool
+  (or (xac-str-ends-with-p p ".aln") (xac-str-ends-with-p p ".als") (xac-str-ends-with-p p ".alh")))
+
+;; True when an `fd-fstatat` result describes a regular file.
+(def- xac-batch-regular-st-p ((st any)) -> bool
+  (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
+
+;; True when an `fd-fstatat` result describes a directory.
+(def- xac-batch-dir-st-p ((st any)) -> bool
+  (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)))
+
+;; File identity `dev:ino` of an `fd-fstatat` result.
+(def- xac-batch-ino-key ((st any)) -> str
+  (cat (str (at st 0)) ":" (str (at st 1))))
+
+;; Snapshot of an output: nil when absent, `#(#(dev ino uid mode size mtime-ns) sha256)` for a regular file whose metadata
+;; is the same before and after hashing, or 'unreadable.
+(def- xac-batch-out-state ((out str)) -> any (!fs-ro !try)
+  (let ((st (fd-fstatat -100 out 1)))
+    (cond
+      ((equal st -2) nil)
+      ((not (xac-batch-regular-st-p st)) 'unreadable)
+      (t
+       (let* ((rd (xac-try-read-file out))
+              (sum (if (car rd) (sha256 (cdr rd)) nil)))
+         (if (and (not (null sum)) (equal (fd-fstatat -100 out 1) st)) (vec st sum) 'unreadable))))))
+
+;; Library roots no output may enter: the explicit `--lib-dir` roots, or a packaged `<prefix>/lib` when none were given.
+(def- xac-batch-lib-roots ((opts xac-Opts) (self-dir str)) -> xac-StrList (!fs-ro !try)
+  (let ((dirs (xac-lib-dirs opts)))
+    (if (not (null dirs))
+      dirs
+      (let ((prefix (xac-package-prefix self-dir)))
+        (if (null prefix) nil (list (xac-path-join prefix "lib")))))))
+
+;; First library root containing canonical path `p`, or nil; the root directory contains every absolute path.
+(def- xac-batch-in-lib-root ((p str) (dirs xac-StrList)) -> any (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let ((root (or (xac-realpath (car dirs)) (car dirs))))
+      (if (or (equal p root) (xac-starts-with-p p (if (equal root "/") root (cat root "/"))))
+        (car dirs)
+        (xac-batch-in-lib-root p (cdr dirs))))))
+
+;; Destination identity `dev:ino/name` of a canonical output path from its parent directory, or nil when that is not a
+;; directory. Two spellings of one directory entry (such as a bind mount) share it.
+(def- xac-batch-dest-key ((cout str)) -> any !fs-ro
+  (let ((st (fd-fstatat -100 (xac-dirname cout) 0)))
+    (if (xac-batch-dir-st-p st)
+      (cat (xac-batch-ino-key st) (sub cout (xac-last-slash cout (fx- (len cout) 1)) (len cout)))
+      nil)))
+
+;; Validate one manifest line into `(cons t #(idx src out bytes state canonical-out src-ino dest-key))`, or an error. The
+;; original parent is stat'ed before any `..` is normalized away, so `missing/../keep` fails like a single build.
+(def- xac-batch-parse-line ((line str) (idx i64) (lno i64) (opts xac-Opts) (roots xac-StrList) (compiler str)) -> (xac-Result any) (!fs-ro !exec !try)
+  (let* ((tab (string-find line "\t" 0))
+         (where (cat "batch manifest line " (str lno) ": ")))
+    (if (or (fx< tab 1) (fx= tab (fx- (len line) 1)) (fx>= (string-find line "\t" (fx+ tab 1)) 0))
+      (cons nil (cat where "expected <source>TAB<output>"))
+      (let* ((src (sub line 0 tab))
+             (out (sub line (fx+ tab 1) (len line)))
+             (sst (fd-fstatat -100 src 0))
+             (pst (fd-fstatat -100 (xac-dirname out) 0))
+             (cout (if (xac-batch-dir-st-p pst) (xac-realpath-missing out) nil))
+             (oerr (xac-validate-out-path (put opts "file" src) "batch output" out compiler))
+             (dkey (if (stringp cout) (xac-batch-dest-key cout) nil))
+             (root (if (stringp cout) (xac-batch-in-lib-root cout roots) nil)))
+        (cond
+          ((xac-has-bad-path-ctrl-p src) (cons nil (cat where "source path contains control characters")))
+          ((not (xac-str-ends-with-p src ".aln")) (cons nil (cat where "source must be a .aln file: " src)))
+          ((not (xac-batch-regular-st-p sst)) (cons nil (cat where "input file not found: " src)))
+          ((fx= (at out -1) 47) (cons nil (cat where "output path must not end with /: " out)))
+          ((not (null oerr)) (cons nil (cat where oerr)))
+          ((not (xac-batch-dir-st-p pst)) (cons nil (cat where "output directory not found: " (xac-dirname out))))
+          ((or (null cout) (xac-has-bad-path-ctrl-p cout)) (cons nil (cat where "cannot resolve output path: " out)))
+          ((or (xac-batch-source-name-p out) (xac-batch-source-name-p cout))
+           (cons nil (cat where "output must not be an Alien source file: " out)))
+          ((null dkey) (cons nil (cat where "output directory not found: " (xac-dirname out))))
+          ((not (null root)) (cons nil (cat where "output is inside --lib-dir " root ": " out)))
+          (t
+           (let ((state (xac-batch-out-state cout)))
+             (if (eq state 'unreadable)
+               (cons nil (cat where "cannot read existing output: " out))
+               (cons t (vec idx src out (at sst 4) state cout (xac-batch-ino-key sst) dkey))))))))))
+
+;; Parse every non-empty, non-`#` manifest line in order, rejecting outputs that repeat a canonical path or directory entry.
+(def- xac-batch-parse-loop ((text str) (pos i64) (lno i64) (idx i64) (outs xac-StrSet) (opts xac-Opts) (roots xac-StrList) (compiler str) (acc (list any)))
+    -> (xac-Result any) (!fs-ro !exec !try)
+  (if (fx>= pos (len text))
+    (cons t (reverse acc))
+    (let* ((nl (string-find text "\n" pos))
+           (end (if (fx< nl 0) (len text) nl))
+           (line (sub text pos end)))
+      (if (or (fx= (len line) 0) (fx= (at line 0) 35))
+        (xac-batch-parse-loop text (fx+ end 1) (fx+ lno 1) idx outs opts roots compiler acc)
+        (let ((r (xac-batch-parse-line line idx lno opts roots compiler)))
+          (cond
+            ((null (car r)) r)
+            ((or (has outs (at (cdr r) 5)) (has outs (at (cdr r) 7)))
+             (cons nil (cat "batch manifest line " (str lno) ": duplicate output: " (at (cdr r) 2))))
+            (t (xac-batch-parse-loop text (fx+ end 1) (fx+ lno 1) (fx+ idx 1)
+                 (put (put outs (at (cdr r) 5) t) (at (cdr r) 7) t) opts roots compiler (cons (cdr r) acc)))))))))
+
+;; Map the file identity of every batch source to a label for alias errors.
+(def- xac-batch-src-inos ((jobs (list any)) (acc (map str str))) -> (map str str)
+  (if (null jobs) acc (xac-batch-src-inos (cdr jobs) (put acc (at (car jobs) 6) "a batch input"))))
+
+;; Add the identities of existing `(path . label)` files to `acc`.
+(def- xac-batch-path-inos ((ps (list any)) (acc (map str str))) -> (map str str) !fs-ro
+  (if (null ps)
+    acc
+    (let ((st (fd-fstatat -100 (car (car ps)) 0)))
+      (xac-batch-path-inos (cdr ps) (if (vecp st) (put acc (xac-batch-ino-key st) (cdr (car ps))) acc)))))
+
+;; Error for the first existing output that is, by path or hard link, one of the `inos` files, or nil.
+(def- xac-batch-alias-err ((jobs (list any)) (inos (map str str))) -> any
+  (if (null jobs)
+    nil
+    (let* ((job (car jobs))
+           (key (if (null (at job 4)) "" (xac-batch-ino-key (at (at job 4) 0)))))
+      (if (has inos key)
+        (cat "batch output is the same file as " (get inos key) ": " (at job 2))
+        (xac-batch-alias-err (cdr jobs) inos)))))
+
+;; Send one record to the supervisor; nil when it is gone.
+(def- xac-batch-send ((h any) (rec str)) -> bool (!exec !try)
+  (eq (at (xa-try (lambda () (proc-write h rec))) 0) 'ok))
+
+;; True when `p` is a real directory this process owns, with mode exactly 0700.
+(def- xac-batch-private-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstatat -100 p 1)) (me (xac-proc-euid)))
+    (and (vecp st) (not (null me)) (equal (str (at st 2)) me) (fx= (at st 3) 16832))))
+
+;; Create the private staging directory `p`; nil on success. A umask or set-group-ID parent can change the mode mkdir gives.
+(def- xac-batch-mkstage ((p str)) -> any (!fs !exec !try)
+  (if (or (xac-batch-private-dir-p p)
+          (let ((_ (sys-exec (list "chmod" "--" "00700" p) ""))) (xac-batch-private-dir-p p))
+          (let ((_ (sys-exec (list "chmod" "--" "0700" p) ""))) (xac-batch-private-dir-p p)))
+    nil
+    (cat "failed to make the staging directory private: " p)))
+
+;; Create one staging directory beside the outputs of each distinct directory, telling the supervisor its name first so
+;; no moment exists in which a killed driver leaves one behind. Returns `#(message-or-nil dirs)`: directory to stage.
+(def- xac-batch-stages ((h any) (jobs (list any)) (dirs (map str str))) -> (vec any) (!fs !exec !try)
+  (if (null jobs)
+    (vec nil dirs)
+    (let ((d (xac-dirname (at (car jobs) 5))))
+      (if (has dirs d)
+        (xac-batch-stages h (cdr jobs) dirs)
+        (let* ((id (xac-read-proc-uuid))
+               (p (xac-path-join d (cat ".alien-build." (or id "")))))
+          (cond
+            ((null id) (vec "cannot choose a staging directory name" dirs))
+            ((not (xac-batch-send h (cat "S " p "\n"))) (vec "the batch supervisor failed" dirs))
+            ((not (equal (fd-mkdirat -100 p 448) 0)) (vec (cat "cannot create a staging directory in " d) dirs))
+            (t (let ((merr (xac-batch-mkstage p)))
+                 (if (null merr)
+                   (xac-batch-stages h (cdr jobs) (put dirs d p))
+                   (vec merr (put dirs d p)))))))))))
+
+;; Staged path prefix of a job; `.bin`, `.out` and `.err` are appended.
+(def- xac-batch-prefix ((job any) (dirs (map str str))) -> str
+  (cat (get dirs (xac-dirname (at job 5))) "/" (str (at job 0))))
+
+;; Create the private FIFO in the first staging directory and wait for the supervisor to switch to it; nil on success.
+;; The handshake keeps dispatch bytes out of flight while the supervisor changes its input.
+(def- xac-batch-pool ((h any) (jobs (list any)) (dirs (map str str))) -> any (!exec !try)
+  (let* ((fifo (cat (get dirs (xac-dirname (at (car jobs) 5))) "/pool"))
+         (mk (xa-try (lambda () (sys-exec (list "mkfifo" "-m" "600" "--" fifo) ""))))
+         (ok (and (eq (at mk 0) 'ok) (fx= (nth 0 (at mk 1)) 0) (xac-batch-send h (cat "F " fifo "\n"))))
+         (rr (if ok (xa-try (lambda () (proc-read-line h))) nil)))
+    (if (and ok (eq (at rr 0) 'ok) (equal (at rr 1) "POOL")) nil "cannot create the batch supervisor pipe (needs mkfifo)")))
+
+;; Argv that runs `script` in `/bin/sh` without inherited shell options (an exported `SHELLOPTS=errexit` would end the
+;; script early), exported Bash functions (`BASH_FUNC_kill%%` and friends, which a Bash `/bin/sh` would honor) or
+;; `ALIEN_STDLIB_CACHE`, whose linker workers are outside the `--jobs` budget. Every batch shell script goes through here.
+(def- xac-batch-sh-argv ((script str) (args xac-StrList)) -> xac-StrList
+  (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "ALIEN_STDLIB_CACHE" "/bin/sh" "-c"
+            (cat "unset -f kill echo printf read sleep wait rmd '[' test zap 2>/dev/null; " script) "_") args))
+
+;; Shell function `rmd tries`: remove each directory named on stdin and print the ones that remain. Retries let processes
+;; that were just killed finish exiting.
+(def- xac-batch-rmd-sh () -> str
+  "rmd() { while IFS= read -r d; do n=1; until /bin/rm -rf -- \"$d\" 2>/dev/null; do [ $n -lt $1 ] || { printf '%s\\n' \"$d\"; break; }; n=$((n+1)); sleep 1; done; done; }; ")
+
+;; Shell function `zap sig`: signal every other process in the supervisor's group, found in `/proc/*/stat` after the last
+;; `) ` so a command name with spaces cannot shift the fields. The supervisor cannot signal its whole group with
+;; `kill -KILL -- "-$$"`, because that would kill the supervisor before it could reap children or remove staging.
+(def- xac-batch-zap-sh () -> str
+  "zap() { z=$1; for s in /proc/[0-9]*/stat; do IFS= read -r l <\"$s\" 2>/dev/null || continue; q=${l%% *}; set -- ${l##*) }; if [ \"$3\" = $$ ] && [ \"$q\" != $$ ]; then kill -\"$z\" \"$q\" 2>/dev/null; fi; done; }; ")
+
+;; Supervisor script, run as the leader of its own process group and the only process holding the driver's stdout. It
+;; prints `READY pid`, records each `S <staging>` in its own numbered variable, then on `F <fifo>` starts a relay that
+;; copies driver lines into that FIFO and reads only the FIFO itself. Workers close the driver pipes and report `R idx rc`
+;; on the FIFO, where a report may land between the `J`, `A` and `B` lines of a job; the supervisor reaps each worker
+;; before forwarding its report, and answers `Q` with `ALL_OK pid`. Its death therefore gives the driver EOF at once,
+;; even after the last job was dispatched. `X` (the relay saw the driver die) or end of input without `DONE` makes it
+;; end every other group member, reap them and remove the staging directories.
+(def- xac-batch-sh () -> str
+  (cat (xac-batch-rmd-sh) (xac-batch-zap-sh)
+       "set +eu; exe=$1; shift; nd=0; ok=; j=; a=; kill -0 -- \"-$$\" 2>/dev/null || exit 1; exec 3<&0; echo \"READY $$\"; "
+       "while IFS= read -r c <&3; do case $c in "
+       "\"S \"*) nd=$((nd+1)); d=${c#S }; eval \"d$nd=\\$d\";; "
+       "\"F \"*) exec 3<>\"${c#F }\"; "
+       "( while IFS= read -r l; do printf '%s\\n' \"$l\" >&3 || break; done; echo X >&3 ) <&0 >&- & echo POOL;; "
+       "\"R \"*) r=${c#R }; i=${r%% *}; case $i in *[!0-9]*|'') break;; esac; eval \"wait \\${w$i:-0}\" 2>/dev/null; echo \"$r\";; "
+       "\"J \"*) j=${c#J };; \"A \"*) a=${c#A };; "
+       "\"B \"*) p=${c#B }; "
+       "( if ALIEN_POOL_MAX_WORKERS=${j#* } \"$exe\" \"$@\" --file \"$a\" --out-elf \"$p.bin\" </dev/null >\"$p.out\" 2>\"$p.err\" 3>&-; "
+       "then rc=0; else rc=$?; fi; echo \"R ${j%% *} $rc\" >&3 ) </dev/null >&- & eval \"w${j%% *}=\\$!\";; "
+       "Q) echo \"ALL_OK $$\";; DONE) ok=1; break;; *) break;; esac; done; [ -z \"$ok\" ] || exit 0; "
+       "exec 2>/dev/null; trap '' TERM; kill -TERM -- \"-$$\"; sleep 1; zap KILL; wait; "
+       "i=0; while [ $i -lt $nd ]; do i=$((i+1)); eval \"d=\\$d$i\"; printf '%s\\n' \"$d\"; done | rmd 5 >/dev/null"))
+
+;; Order jobs by source size, largest first, then manifest order.
+(def- xac-batch-cmp ((a any) (b any)) -> i64
+  (if (fx= (at a 3) (at b 3)) (fx- (at a 0) (at b 0)) (fx- (at b 3) (at a 3))))
+
+;; Sum of queued source bytes.
+(def- xac-batch-weight ((jobs (list any)) (acc i64)) -> i64
+  (if (null jobs) acc (xac-batch-weight (cdr jobs) (fx+ acc (at (car jobs) 3)))))
+
+;; Start queued jobs while threads are free, otherwise wait for one completion; returns `idx -> exit status`, which misses
+;; jobs only if the supervisor died early.
+(def- xac-batch-run-loop ((h any) (queue (list any)) (queued i64) (free i64) (live i64) (cap i64) (dirs (map str str))
+                          (ks (map i64 i64)) (res (map i64 i64))) -> (map i64 i64) (!exec !try)
+  (cond
+    ((and (not (null queue)) (fx> free 0))
+     (let* ((job (car queue))
+            (k (xac-batch-share free (at job 3) queued))
+            (kc (if (fx< cap k) cap k)))
+       (if (xac-batch-send h (cat "J " (str (at job 0)) " " (str kc) "\nA " (at job 1) "\nB " (xac-batch-prefix job dirs) "\n"))
+         (xac-batch-run-loop h (cdr queue) (fx- queued (at job 3)) (fx- free kc) (fx+ live 1) cap dirs
+           (put ks (at job 0) kc) res)
+         res)))
+    ((fx= live 0) res)
+    (t
+     (let* ((line (proc-read-line h))
+            (sp (if (null line) -1 (string-find line " " 0)))
+            (idx (if (fx< sp 1) nil (xac-parse-uint (sub line 0 sp))))
+            (rc (if (null idx) nil (xac-parse-uint (sub line (fx+ sp 1) (len line))))))
+       (if (or (null rc) (not (has ks idx)) (has res idx))
+         res
+         (xac-batch-run-loop h queue queued (fx+ free (get ks idx)) (fx- live 1) cap dirs ks (put res idx rc)))))))
+
+;; Start the supervisor in its own session, so a terminal interrupt reaches only the driver, and check that it leads its
+;; process group. Returns `(cons t (cons handle pgid))` or `(cons nil message)`.
+(def- xac-batch-start ((exe str) (flags xac-StrList)) -> (xac-Result any) (!exec !try)
+  (let* ((sr (xa-try (lambda () (proc-spawn (cons "setsid" (xac-batch-sh-argv (xac-batch-sh) (cons exe flags)))))))
+         (rr (if (eq (at sr 0) 'ok) (xa-try (lambda () (proc-read-line (at sr 1)))) sr))
+         (line (if (and (eq (at rr 0) 'ok) (stringp (at rr 1))) (at rr 1) ""))
+         (pid (if (xac-starts-with-p line "READY ") (xac-parse-uint (sub line 6 (len line))) nil)))
+    (cond
+      ((not (null pid)) (cons t (cons (at sr 1) pid)))
+      (t
+       (if (eq (at sr 0) 'ok) (xa-try (lambda () (proc-wait (at sr 1)))) nil)
+       (cons nil "cannot start the batch supervisor (needs setsid, env and /bin/sh)")))))
+
+;; True when the supervisor itself acknowledges the finished pool. Workers never hold this pipe, and each one was reaped
+;; before its report was forwarded, so a dead supervisor gives EOF here instead of `ALL_OK`.
+(def- xac-batch-ack ((h any) (pgid i64)) -> bool (!exec !try)
+  (and (xac-batch-send h "Q\n")
+       (let ((rr (xa-try (lambda () (proc-read-line h)))))
+         (and (eq (at rr 0) 'ok) (equal (at rr 1) (cat "ALL_OK " (str pgid)))))))
+
+;; Run every staged job and return `(cons t statuses)` only after the supervisor acknowledges them. If it failed, kill its
+;; process group (it is not reaped yet, so the group id cannot have been reused) and return `(cons nil message)`: a running
+;; child may still read outputs, and nothing may publish.
+(def- xac-batch-run ((h any) (pgid i64) (jobs (list any)) (budget i64) (dirs (map str str))) -> (xac-Result any) (!fs-ro !exec !try)
+  (let* ((cap (xac-batch-inherited-cap))
+         (queue (xac-on-merge-sort jobs xac-batch-cmp))
+         (rr (xa-try (lambda () (xac-batch-run-loop h queue (xac-batch-weight jobs 0) budget 0 cap dirs (map) (map))))))
+    (if (and (eq (at rr 0) 'ok) (fx= (length (map-keys (at rr 1))) (length jobs)) (xac-batch-ack h pgid))
+      (cons t (at rr 1))
+      (progn
+        (sys-exec (xac-batch-sh-argv "kill -KILL -- \"-$1\" 2>/dev/null" (list (str pgid))) "")
+        (cons nil "the batch supervisor failed")))))
+
+;; Newline-terminated staging directory names.
+(def- xac-batch-stage-lines ((ds xac-StrList) (dirs (map str str)) (acc xac-StrList)) -> str
+  (if (null ds) (bytes-concat acc) (xac-batch-stage-lines (cdr ds) dirs (cons (cat (get dirs (car ds)) "\n") acc))))
+
+;; Remove every staging directory, then release the supervisor: until `DONE` it would finish the removal if this process
+;; died. Returns nil, or an error naming what remains.
+(def- xac-batch-cleanup ((h any) (dirs (map str str)) (tries i64)) -> any (!exec !try)
+  (let* ((ds (xac-batch-stage-lines (map-keys dirs) dirs nil))
+         (r (xa-try (lambda () (sys-exec (xac-batch-sh-argv (cat (xac-batch-rmd-sh) "rmd $1") (list (str tries))) ds))))
+         (rc (if (eq (at r 0) 'ok) (nth 0 (at r 1)) -1))
+         (left (if (fx= rc 0) (xac-trim (nth 1 (at r 1))) (xac-trim ds)))
+         (_d (xac-batch-send h "DONE\n"))
+         (_w (xa-try (lambda () (proc-wait h)))))
+    (if (equal left "") nil (cat "could not remove staging directory: " left))))
+
+;; Replace every occurrence of non-empty `from` in `s` with `to`.
+(def- xac-batch-replace ((s str) (from str) (to str) (pos i64) (acc xac-StrList)) -> str
+  (let ((i (string-find s from pos)))
+    (if (fx< i 0)
+      (bytes-concat (reverse (cons (sub s pos (len s)) acc)))
+      (xac-batch-replace s from to (fx+ i (len from)) (cons to (cons (sub s pos i) acc))))))
+
+;; Read a child log with the staged path shown as the requested output.
+(def- xac-batch-log ((pfx str) (ext str) (out str)) -> str (!fs-ro !try)
+  (let ((r (xac-try-read-file (cat pfx ext))))
+    (if (car r) (xac-batch-replace (cdr r) (cat pfx ".bin") out 0 nil) "")))
+
+;; Publish one finished binary if its output still matches the preflight snapshot, re-read immediately before the rename;
+;; nil on success, else a message.
+(def- xac-batch-publish ((job any) (pfx str)) -> any (!fs !try)
+  (let* ((out (at job 2))
+         (cout (at job 5))
+         (want (at job 4))
+         (staged (cat pfx ".bin")))
+    (cond
+      ((not (equal (xac-batch-out-state cout) want)) (cat "output changed since preflight, not replaced: " out))
+      ((null want)
+       (let ((r (xa-try (lambda () (sys-rename-noreplace staged cout)))))
+         (cond
+           ((and (eq (at r 0) 'ok) (equal (at r 1) 0)) nil)
+           ((eq (at r 0) 'ok) (cat "could not publish output (errno " (str (fx- 0 (at r 1))) "): " out))
+           (t (cat "could not publish output: " out)))))
+      (t
+       (let ((r (xa-try (lambda () (sys-rename staged cout)))))
+         (if (and (eq (at r 0) 'ok) (at r 1)) nil (cat "could not publish output: " out)))))))
+
+;; After the barrier, publish and replay logs in manifest order; returns the number of failed jobs.
+(def- xac-batch-finish ((jobs (list any)) (res (map i64 i64)) (dirs (map str str)) (bad i64)) -> i64 (!io !fs !try)
+  (if (null jobs)
+    bad
+    (let* ((job (car jobs))
+           (pfx (xac-batch-prefix job dirs))
+           (rc (get res (at job 0)))
+           (perr (if (fx= rc 0) (xac-batch-publish job pfx) (cat "compile failed (exit " (str rc) "): " (at job 1)))))
+      (xac-write-stderr (xac-batch-log pfx ".err" (at job 2)))
+      (if (null perr)
+        (xac-write-stdout (xac-batch-log pfx ".out" (at job 2)))
+        (xac-write-stderr (cat "xa_cli: error: " perr "\n")))
+      (xac-batch-finish (cdr jobs) res dirs (if (null perr) bad (fx+ bad 1))))))
+
+;; Read, validate and alias-check the whole manifest before anything is written. Besides the sources, no output may be the
+;; manifest, the running `alien` or its compiler.
+(def- xac-batch-preflight ((opts xac-Opts) (man str) (exe str) (self-dir str) (compiler str)) -> (xac-Result any) (!fs-ro !exec !try)
+  (let ((rd (xac-try-read-file man)))
+    (if (null (car rd))
+      rd
+      (let ((pr (xac-batch-parse-loop (cdr rd) 0 1 0 (map) opts (xac-batch-lib-roots opts self-dir) compiler nil)))
+        (cond
+          ((null (car pr)) pr)
+          ((null (cdr pr)) (cons nil (cat "batch manifest has no jobs: " man)))
+          (t (let* ((self "the running alien executable")
+                    (inos (xac-batch-path-inos
+                            (list (cons man "the batch manifest") (cons compiler "the compiler") (cons exe self) (cons "/proc/self/exe" self))
+                            (xac-batch-src-inos (cdr pr) (map))))
+                    (aerr (xac-batch-alias-err (cdr pr) inos)))
+               (if (null aerr) pr (cons nil aerr)))))))))
+
+;; Report the batch result after cleanup; exit status 0 only when every job published and no staging is left.
+(def- xac-batch-report ((opts xac-Opts) (err any) (cerr any) (n i64) (bad i64) (budget i64) (t0 i64)) -> i64 (!io !fs)
+  (if (null cerr) nil (xac-write-stderr (cat "xa_cli: error: " cerr "\n")))
+  (if (null err) nil (xac-err-opts opts "batch" err 1 t0))
+  (print (cat "Batch: " (str (fx- n bad)) "/" (str n) " built in " (xac-format-ms (- (sys-time-ns) t0)) " ms (jobs=" (str budget) ")"))
+  (if (and (null cerr) (null err) (fx= bad 0)) 0 1))
+
+;; Stage, run and publish validated jobs. Every step returns its failure as a value or is trapped, so the cleanup always
+;; runs; if this process is killed instead, the supervisor cleans up.
+(def- xac-batch-exec ((opts xac-Opts) (exe str) (jobs (list any)) (budget i64) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let ((sup (xac-batch-start exe (xac-batch-child-flags opts))))
+    (if (null (car sup))
+      (xac-err-opts opts "batch" (cdr sup) 1 t0)
+      (let* ((h (car (cdr sup)))
+             (n (length jobs))
+             (sr (xac-batch-stages h jobs (map)))
+             (dirs (at sr 1))
+             (serr (if (null (at sr 0)) (xac-batch-pool h jobs dirs) (at sr 0)))
+             (rr (if (null serr) (xac-batch-run h (cdr (cdr sup)) jobs budget dirs) (cons nil serr)))
+             (fr (if (car rr) (xa-try (lambda () (xac-batch-finish jobs (cdr rr) dirs 0))) (vec 'ok n)))
+             (cerr (xac-batch-cleanup h dirs (if (car rr) 1 5)))
+             (done (eq (at fr 0) 'ok))
+             (err (cond ((null (car rr)) (cdr rr)) (done nil) (t (cat "publication failed: " (str (at fr 1)))))))
+        (xac-batch-report opts err cerr n (if done (at fr 1) n) budget t0)))))
+
+;; Handle `--batch <manifest>`: reject unsupported hosts and flags, preflight the manifest, then compile within the thread
+;; budget. Children follow the host of this binary, and only x86-64 Linux ELF output is supported.
+(def xac-do-batch ((opts xac-Opts) (exe str) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((badk (xac-find-bad-opt-key (map-keys opts) opts xac-batch-allowed-key-p))
+         (lib-err (xac-validate-lib-dir opts)))
+    (cond
+      ((not (null badk))
+       (xac-err-opts opts "batch" (cat "--batch cannot be combined with " (xac-flag-for-key opts badk)) 1 t0))
+      ((and (get opts "strict-types") (get opts "no-typecheck"))
+       (xac-err-opts opts "batch" "--strict-types cannot be combined with --no-typecheck" 1 t0))
+      ((not (fx= (car (xac-jit-inspect-bin exe)) 62))
+       (xac-err-opts opts "batch" "--batch needs an x86-64 Linux host" 1 t0))
+      ((not (null lib-err)) (xac-err-opts opts "batch" lib-err 1 t0))
+      (t
+       (xac-let-ok-with (e (xac-err-opts opts "batch" e 1 t0))
+         ((budget (xac-batch-jobs opts))
+          (compiler (xac-resolve-compiler opts self-dir))
+          (jobs (xac-batch-preflight opts (get opts "batch") exe self-dir compiler)))
+         (xac-batch-exec opts exe jobs budget t0))))))

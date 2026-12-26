@@ -1730,6 +1730,29 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   marks [Typed Alien-S](alien-s.md#source-files-aln-and-als) and implies `--alien-s` with `--out-obj`, `--out-bin` or
   `--lean`; every other mode treats the two extensions alike.
 - **`--aln-manifest <path>`:** Manifest file listing `.aln` sources to compile, instead of `--file`.
+- **`--batch <path>`:** Compile many programs in one bounded pool (x86-64 Linux ELF). Each line of `<path>` is
+  `source.aln`, one TAB, then the output path; blank lines and lines starting with `#` are skipped.
+  - **Same outputs:** every job is an ordinary single-file `alien` build with the same flags, so each binary is
+    byte-identical to building it alone, at any `--jobs` value.
+  - **`--jobs <N>`:** Total compiler threads across all running children, `1` to `256` (default: available CPUs, at
+    most `8`). Larger sources start first and get a larger share. An inherited `ALIEN_POOL_MAX_WORKERS` only lowers it.
+  - **Accepted flags:** `-O0`, `-O1`, `-O2`, `-Os`, `--lib-dir`, `--strict-types`, `--no-typecheck`, `--caps`,
+    `--no-macro-cache`, `--gc-size` and `--gc-max-heap`. Any other flag is an error.
+    `ALIEN_STDLIB_CACHE` is ignored, because its linker threads would not count toward `--jobs`.
+  - **Checked first:** a malformed line, missing source, duplicate output, symlinked output, or output inside a
+    `--lib-dir` root is rejected before anything is written. So is an output that is, by path or hard link, a source, the
+    manifest, the running `alien` or its compiler.
+  - **Publication:** nothing is published until every compile has finished. Each output is then compared with its state
+    before the batch (inode, size, mode, modification time and SHA-256) and replaced by an atomic rename. A failed job, or
+    an output that something else changed meanwhile, keeps its current file; the other jobs still publish and the exit
+    status is `1`.
+  - **One writer per output:** Linux cannot compare and rename in one step, so a write to an existing output that lands
+    between the comparison and the rename is lost. Outputs that did not exist before the batch are never overwritten.
+  - **Interruption:** if `alien` is killed, a supervisor process ends the running compiles, including any that are
+    stopped or ignoring `SIGTERM`, and removes the `.alien-build.*` staging directories beside the outputs. Workers report
+    only to the supervisor, which reaps each one before forwarding its result and must acknowledge the finished pool before
+    anything publishes, so a killed supervisor fails the batch instead of letting it publish. A staging directory that
+    cannot be removed is reported and makes the exit status `1`. The pool needs `/bin/sh`, `env`, `setsid` and `mkfifo`.
 - **`--assemble [dir]`:** Writes all compiler modules from `<dir>` to `<dir>/xa_compiler_all.aln` (`dir`
   defaults to `.`), in the same order and byte format as `make assemble`. Use `make assemble` inside the
   repository root to produce `build/xa_compiler_all.aln` (do not run `build/alien --assemble src` in the

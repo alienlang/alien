@@ -113,6 +113,19 @@ Pinned 1-core `perf record -e instructions:u --call-graph fp` (`alien-compiler`,
   - Thread budget `J = --jobs N` (`1..256`, default `min(cpus, 8)`): `k_i = min(8, J, max(1, ceil(J * w_i / W)))`, `k_i = 1` when `w_i = 0` or `W = 0`, keeping `sum(k_i) <= J`.
   - Fail-closed preflight (zero writes on rejection) resolves input symlink chains (`realpath`, `lstat`, `readlink`, `(dev, ino)`), records expected output presence/absence + SHA-256, and rejects malformed lines, duplicate outputs, `.aln` outputs, `--lib-dir` collisions, and input-output aliases.
   - Driver-owned private `0700` `.alien-batch.XXXXXX` stage dir beside `<out>`; after a post-exit barrier and preflight-state check, publication runs in manifest order (`sys-rename` for present outputs, `sys-rename-noreplace` / `RENAME_NOREPLACE` for absent ones); failed jobs re-check post-barrier; staging dirs are removed on all paths; diagnostics replay in manifest order.
+  - **Implementation record** (where it differs from the plan above):
+    - **Shares** are guided instead of the static `k_i`: each start takes `min(8, free, max(1, floor(free * w_i / queued bytes)))`,
+      which keeps `sum(k_i) <= J` and leaves threads for queued jobs (AWFY at `J = 8`: `2.0 s` measured, versus `2.9 s`
+      modeled for the static rule).
+    - **Flags:** children get `--out-elf <stage>`, the canonical allowlisted flags and `ALIEN_POOL_MAX_WORKERS=<k_i>`, with
+      `ALIEN_STDLIB_CACHE`, `SHELLOPTS` and `BASHOPTS` removed. `--batch-mem-limit` is not implemented.
+    - **Staging** directories are named `.alien-build.<uuid>`, the prefix of single builds. The supervisor learns each name
+      before it is created, leads its own process group, and ends the group and removes staging if its input closes without `DONE`.
+      Workers report only on a private FIFO in a staging directory; the supervisor reaps and forwards each result itself and
+      acknowledges the finished pool before publication, so the driver can never mistake worker output for supervisor liveness.
+    - **Snapshots** are `(dev, ino, uid, mode, size, mtime-ns)` from `fd-fstatat` plus SHA-256, compared again right before each
+      rename. Present outputs assume a single writer, since Linux has no compare-and-rename. Destinations are unique by
+      canonical path and by `(parent dev, parent ino, name)`; the manifest, the running `alien` and the compiler are protected inputs.
   - Wave 4b (separate review): persistent `--batch-worker` replacing process-global flag reads across 15 reader files with a `compile-opts` record.
 
 ## 4. Module Plan, LOC Watchlist, Ownership, and Budget Projection

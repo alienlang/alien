@@ -91,6 +91,7 @@
         "tools/alien_cli/xa_cli_compile_b.aln"
         "tools/alien_cli/xa_cli_bundle.aln"
         "tools/alien_cli/xa_cli_verify.aln"
+        "tools/alien_cli/xa_cli_batch.aln"
         "tools/xa_cli.aln"))
 
 ;; Assemble CLI modules into out-path with a guaranteed trailing newline.

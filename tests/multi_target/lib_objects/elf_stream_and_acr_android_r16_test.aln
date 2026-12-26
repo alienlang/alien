@@ -305,6 +305,7 @@
                      (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_verify.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_batch.aln") "\n"
                      (read-file "tools/xa_cli.aln")))
            (_w (write-file out src)))
       out)))
