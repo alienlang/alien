@@ -966,6 +966,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   least 256 cells are shared across shards, small quotes unpack from a packed image instead of 12,000 startup `cons`
   calls, and quote slots hold link-time addresses. Compiles materialize about 20% fewer quoted cells. Large user programs
   with many cross-shard shared or small quotes can also reduce `.bss` and startup `.text`.
+- Tightened the buffer-bounds validation of a FLUX image verb in the CUDA runtime. Image generation in `lib/ml` is not
+  affected.
 - Exact image diffs in [`lib/devtools_mods/image_qa.aln`](../lib/devtools_mods/image_qa.aln) no longer allocate for
   every pixel. For two 4096x4096 RGBA8 images on x86-64 at the default `-O1`, with alpha excluded and threshold 0, the
   median time fell from 217 to 7.6 ms with one changed pixel and from 533 to 96 ms with every pixel changed to random
