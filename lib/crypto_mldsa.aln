@@ -461,9 +461,46 @@
             ((res/Ok c) (finish-attempt st nonce y w z tmp h ch c))
             ((res/Err msg) (res/Err msg)))))))
 
-  ;; FIPS 204 pure-mode message representative mu = H(tr || 0 || |ctx| || ctx || msg, 64) for tr = H(pk, 64).
+  ;; Append n zero bytes to sb.
+  (def- repeat-zero ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (repeat-zero (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Append bytes i..200 of the 200-byte Keccak state st to sb, XORing the 136-byte block s[off..) into its rate part.
+  (def- xor-rate ((sb !strbuf) (st str) (s str) (off i64) (i i64)) -> !strbuf
+    (if (fx>= i 200)
+      sb
+      (let ((w (bytes-u32-at st i)))
+        (xor-rate (strbuf-push-u32! sb (if (fx< i 136) (fxxor w (bytes-u32-at s (fx+ off i))) w)) st s off (fx+ i 4)))))
+
+  ;; Absorb every whole 136-byte block of s from off into the SHAKE256 state st.
+  (def- absorb-blocks ((st str) (s str) (off i64)) -> str
+    (if (fx> (fx+ off 136) (len s))
+      st
+      (absorb-blocks (bytes-keccak-f1600 (strbuf-to-str (xor-rate (strbuf-new 200) st s off 0))) s (fx+ off 136))))
+
+  ;; Append padding bytes i..136 of a final SHAKE256 block holding rem message bytes: 0x1F first, 0x80 into the last.
+  (def- pad-block ((sb !strbuf) (rem i64) (i i64)) -> !strbuf
+    (if (fx>= i 136)
+      sb
+      (pad-block (strbuf-push-byte! sb (fxxor (if (fx= i rem) 31 0) (if (fx= i 135) 128 0))) rem (fx+ i 1))))
+
+  ;; SHAKE256(head || msg, 64) absorbed block by block, for a message of at least 136 bytes that cannot be joined to
+  ;; head within the 64 MiB `cat` ceiling. The first block or blocks take head plus the message bytes that complete them.
+  (def- shake256-long ((head str) (msg str)) -> str
+    (let* ((take (fx- 135 (fxmod (fx+ (len head) 135) 136)))
+           (st0 (strbuf-to-str (repeat-zero (strbuf-new 200) 200)))
+           (st1 (absorb-blocks (absorb-blocks st0 (cat head (sub msg 0 take)) 0) msg take))
+           (rem (fxmod (fx- (len msg) take) 136))
+           ((sb !strbuf) (strbuf-push-slice! (strbuf-new 136) msg (fx- (len msg) rem) (len msg))))
+      (sub (absorb-blocks st1 (strbuf-to-str (pad-block sb rem rem)) 0) 0 64)))
+
+  ;; FIPS 204 pure-mode message representative mu = H(tr || 0 || |ctx| || ctx || msg, 64) for tr = H(pk, 64). The
+  ;; standard sets no message length limit, so input past the 64 MiB `cat` ceiling is absorbed in blocks instead.
   (def- message-rep-tr ((tr str) (ctx str) (msg str)) -> str
-    (sha3/shake256 (cat tr (bytes-byte 0) (bytes-byte (len ctx)) ctx msg) 64))
+    (let ((head (cat tr (bytes-byte 0) (bytes-byte (len ctx)) ctx)))
+      (if (fx<= (len msg) (fx- 67108864 (len head)))
+        (sha3/shake256 (cat head msg) 64)
+        (shake256-long head msg))))
 
   ;; A pre-expanded signing key from mldsa-expand-sk: parameter set, pk, K, tr = H(pk, 64) and the NTT-domain A, s1,
   ;; s2 and t0. Only this module constructs one, so a SigningKey always matches the seed it came from.

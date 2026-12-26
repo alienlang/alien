@@ -342,6 +342,30 @@
          (check-sign-vector xi pk sk "sign-wt0-1711"
                             "4f8106c9ee84e8e660a2fdb14f3b08c2bebb59af73114db7fd45c0b1a90dcf00"))))
 
+;; Append message bytes i..n0 with byte i = low 8 bits of i ^ (i >> 8) ^ (i >> 16), so misplaced blocks change the hash.
+(def- position-bytes ((s !strbuf) (i i64) (n0 i64)) -> str
+  (if (fx>= i n0)
+    (strbuf-to-str s)
+    (position-bytes (strbuf-push-byte! s (fxand 255 (fxxor i (fxxor (fxshr i 8) (fxshr i 16))))) (fx+ i 1) n0)))
+
+;; Check one deterministic ML-DSA-44 signature over an n0-byte message against its pinned OpenSSL SHA-256 and verify it.
+(def- check-large-vector ((sk m/SigningKey) (vk m/VerifyKey) (n0 i64) (ctx str) (want-sha256 str)) -> bool
+  (let* ((msg (position-bytes (strbuf-new n0) 0 n0))
+         (s (sig (m/mldsa-sign-expanded-deterministic sk msg ctx))))
+    (and (equal (c/hex-encode (c/sha256 s)) want-sha256)
+         (m/mldsa-verify-expanded vk msg ctx s))))
+
+;; Regression: FIPS 204 has no message length limit, but framing tr || 0 || |ctx| || ctx || msg past the 64 MiB `cat`
+;; ceiling used to raise. Covers the first oversized input and SHAKE256 tails of 73, 135 and 0 bytes (OpenSSL pins).
+(def- check-large-messages () -> bool
+  (let* ((xi (repeat-byte 32 44))
+         (sk (match (m/mldsa-expand-sk 44 xi) ((res/Ok v) v) ((res/Err e) (error e))))
+         (vk (match (m/mldsa-expand-pk 44 (m/signingkey-pk sk)) ((res/Ok v) v) ((res/Err e) (error e)))))
+    (and (check-large-vector sk vk 67108799 "" "41f8c8daeb625bce26963b3668110d514012e8b6c1c60a4e4dd3f623b9aa61b4")
+         (check-large-vector sk vk 67108861 "" "caf2d0b30b6fa571a7d575b1de254fa457d200c40c5894601d339d2537350e05")
+         (check-large-vector sk vk 67108607 (repeat-byte 255 9)
+                             "11e05d870d4681d37ef7e1a7156f20e79edc9d35665744f198df71b84fe7b80f"))))
+
 ;; Read a str field (1-based) of an opaque SigningKey for single-field mutation tests.
 (def- sk-str ((x m/SigningKey) (i i64)) -> str
   (let ((v (at x i))) (if (stringp v) v (error "expected str"))))
@@ -449,6 +473,7 @@
                (check-sig-norm-boundaries 87 1792 20 524288 120 64 "ctx87")))
      (error "ML-DSA signature coeff-0 norm rejection"))
     ((not (check-sign-coeff0-vectors)) (error "ML-DSA signing coeff-0 norm rejection"))
+    ((not (check-large-messages)) (error "ML-DSA messages past the 64 MiB concatenation limit"))
     ((not (and (check-reject-mask 95232 131072 78 80)
                (check-reject-mask 261888 524288 196 55)
                (check-reject-mask 261888 524288 120 75))) (error "ML-DSA signing reject mask"))
