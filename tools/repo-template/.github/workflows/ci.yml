@@ -1,0 +1,77 @@
+# Starter CI workflow: checks out alienlang/alien at pinned ALIEN_REV, installs
+# immutable trusted hooks, and runs make check + make test.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    name: Check and Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure refs/remotes/origin/main exists
+        run: git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+
+      - name: Read pinned ALIEN_REV
+        id: alien-rev
+        run: |
+          REV="$(tr -d ' \t\r\n' < ALIEN_REV)"
+          case "$REV" in
+            *[!0-9a-fA-F]*|"") echo "Invalid ALIEN_REV: $REV" >&2; exit 1 ;;
+          esac
+          if [ "${#REV}" -ne 40 ]; then
+            echo "ALIEN_REV must be a 40-hex commit SHA: $REV" >&2
+            exit 1
+          fi
+          echo "sha=$REV" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout alienlang/alien at pinned ALIEN_REV
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ steps.alien-rev.outputs.sha }}
+          path: _alien
+          persist-credentials: false
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential
+
+      - name: Build pinned Alien toolchain
+        working-directory: _alien
+        run: |
+          make bootstrap
+          NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
+
+      - name: Install trusted hooks and run checks and tests
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          CHECK_TARGET="HEAD"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ]; then
+            CHECK_TARGET="$PR_HEAD_SHA"
+          fi
+          make ALIEN_DIR="$PWD/_alien" install-hooks
+          make ALIEN_DIR="$PWD/_alien" CHECK_HEAD="$CHECK_TARGET" check
+          make ALIEN_DIR="$PWD/_alien" CHECK_HEAD="$CHECK_TARGET" test

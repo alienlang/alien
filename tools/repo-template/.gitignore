@@ -1,0 +1,15 @@
+build/
+_alien/
+.build_cache/
+*.o
+*.xao
+*.xaoa
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.tmp
+*.log
+.DS_Store
