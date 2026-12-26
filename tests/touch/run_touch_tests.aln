@@ -540,6 +540,7 @@
       "tests/touch/run_touch_tests.aln"
       "tests/touch/touch_native_support.aln"
       "tests/touch/test_touch_cli.aln"
+      "tests/touch/test_touch_dev_push_web.aln"
       "tests/touch/unit/test_phase0_contracts.aln"
       "tests/touch/unit/test_phase1_diff_fuzz.aln"
       "tests/touch/unit/test_wave1a_alien.aln"
