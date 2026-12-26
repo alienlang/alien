@@ -226,7 +226,7 @@
     "  struct RtCublasLt *lt = st->cublaslt; if (!lt || !lt->handle) return false;"
     "  RtLtOp op = NULL; RtLtLayout la = NULL, lb = NULL, lc = NULL, ld = NULL;"
     "  int32_t tr_t = CUBLAS_OP_T, tr_n = CUBLAS_OP_N, bdt = (int32_t)CUDA_R_16BF;"
-    "  uint32_t epi = rt_fp8_to_lt_epilogue(RT_FP8_EPI_GELU_BIAS); int8_t fa = 1; const void *d16 = (const void *)(uintptr_t)256;"
+    "  uint32_t epi = (uint32_t)(fp8_as_epi_info(RT_FP8_EPI_GELU_BIAS) & 65535); int8_t fa = 1; const void *d16 = (const void *)(uintptr_t)256;"
     "  bool ok = lt->op_create(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&"
     "    LT_SET(op, RT_LT_DESC_TRANSA, tr_t) && LT_SET(op, RT_LT_DESC_TRANSB, tr_n) && LT_SET(op, RT_LT_DESC_EPILOGUE, epi) &&"
     "    LT_SET(op, RT_FP8_DESC_FAST_ACCUM, fa) && LT_SET(op, RT_LT_DESC_BIAS_POINTER, d16) && LT_SET(op, RT_FP8_DESC_BIAS_DATA_TYPE, bdt) &&"
