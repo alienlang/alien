@@ -15,7 +15,7 @@
           rsa-max-public-exponent rsa-max-modulus-bits rsa-public-exponent-ok? rsa-verify-work-units
           rsa-verify-pkcs1v15 rsa-verify-pss rsa-verify-pss-min
           p256-public-key p256-scalar-ok? p256-sign-digest p256-sign p256-verify-digest p256-verify
-          ecdsa-verify-curve ecdsa-verify-digest
+          ecdsa-verify-curve ecdsa-verify-digest ecdsa-validate-public-key
           ecdsa-sig-encode-der ecdsa-sig-decode-der
           ed25519-verify-msg)
 
@@ -254,6 +254,7 @@
         ((not (rsa-public-exponent-ok? e)) (r/Err "x509_crypto: invalid RSA public exponent"))
         ((fx< bits floor-bits) (r/Err "x509_crypto: RSA modulus below minimum bit size"))
         ((fx> bits (rsa-max-modulus-bits)) (r/Err "x509_crypto: RSA modulus exceeds 16384-bit limit"))
+        ((= (mod n 2) 0) (r/Err "x509_crypto: RSA modulus must be odd"))
         ((>= e n) (r/Err "x509_crypto: invalid RSA public exponent"))
         ((not (fx= (len sig) k)) (r/Err "x509_crypto: RSA signature length mismatch"))
         (t (r/Ok k)))))
@@ -324,9 +325,9 @@
               (s (bytes->uint sig)))
          (cond
            ((or (fx< hlen 0) (fx< mlen 0)) (r/Err "x509_crypto: unsupported RSA-PSS hash algorithm"))
-           ((and exact? (fx< salt-len 0)) (r/Err "x509_crypto: negative RSA-PSS salt length"))
+           ((fx< salt-len 0) (r/Err "x509_crypto: negative RSA-PSS salt length"))
            ((>= s n) (r/Ok nil))
-           ((fx< em-len (fx+ hlen (fx+ (if (fx> salt-len 0) salt-len 0) 2))) (r/Ok nil))
+           ((or (fx< em-len (fx+ hlen 2)) (fx> salt-len (fx- em-len (fx+ hlen 2)))) (r/Ok nil))
            (t
             (match (hash-digest hash-alg msg)
               ((r/Err err) (r/Err err))
@@ -371,7 +372,7 @@
   ;; Verify an RSA-PSS signature requiring salt length >= min-salt-len (RFC 4055 X.509 semantics).
   (def rsa-verify-pss-min ((n int) (e int) (hash-alg sym) (mgf-hash sym) (min-salt-len i64)
                            (msg str) (sig str) (min-bits i64)) -> (r/Result bool str)
-    (rsa-verify-pss-core n e hash-alg mgf-hash (if (fx< min-salt-len 0) 0 min-salt-len) nil msg sig min-bits))
+    (rsa-verify-pss-core n e hash-alg mgf-hash min-salt-len nil msg sig min-bits))
 
   ;; 4. ECDSA P-256 (secp256r1) via crypto_p256 (constant-time comb signing, wNAF verification)
 
@@ -549,6 +550,23 @@
                        (let* ((zinv (mod-inv (bigjac-z pt) p))
                               (ax (mod (* (bigjac-x pt) (mod (* zinv zinv) p)) p)))
                          (r/Ok (= (mod ax n) r-val)))))))))))))))
+
+  ;; Validate that pub-sec1 is a canonical, non-infinity, on-curve SEC1 point for 'p256, 'p384, or 'p521.
+  (def ecdsa-validate-public-key ((curve sym) (pub-sec1 str)) -> (r/Result bool str)
+    (cond
+      ((eq curve 'p256)
+       (match (p256/p256-verify-key pub-sec1)
+         ((r/Err err) (r/Err err))
+         ((r/Ok _) (r/Ok t))))
+      ((eq curve 'p384)
+       (match (big-decode-point (curve-p384) pub-sec1)
+         ((r/Err err) (r/Err err))
+         ((r/Ok _) (r/Ok t))))
+      ((eq curve 'p521)
+       (match (big-decode-point (curve-p521) pub-sec1)
+         ((r/Err err) (r/Err err))
+         ((r/Ok _) (r/Ok t))))
+      (t (r/Err (cat "x509_crypto: unsupported ECDSA curve: " (str curve))))))
 
   ;; Verify an ECDSA signature over an already-computed digest for curve 'p256, 'p384, or 'p521.
   (def ecdsa-verify-digest ((curve sym) (pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
