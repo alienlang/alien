@@ -532,8 +532,8 @@
 
 ;; Every status from st to 619 over HTTP/2: no answer to HEAD has a body, one that only declares a length or keeps the
 ;; one of GET has that length unless the status has no body, and GET gets no such answer. A status that is not final
-;; becomes 500. That is checked with GET only: today the server's own 500 to HEAD brings its text along, and the client
-;; gives up that stream. Whether it should is an open question.
+;; becomes 500. That is checked with GET only here: head_error_test.aln has the server's own errors to HEAD, which have
+;; the fields of GET and no body.
 (def- all-h2-heads ((c h2/H2Client) (st i64)) -> bool !actors
   (or (fx= st 620)
       (progn

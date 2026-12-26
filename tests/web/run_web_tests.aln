@@ -67,7 +67,7 @@
   (list "server/w8_compress_acr_test.aln" "server/w8_compress_acr_test.aln -O1"))
 
 ;; Number of suites of each mode. Change it together with the lists below: a suite that disappears by mistake stops the run.
-(def- suite-count ((full bool)) -> i64 (if full 110 102))
+(def- suite-count ((full bool)) -> i64 (if full 112 104))
 
 ;; Files that run in more than one variant: what a variant adds to the name of its suite, and the files that have it. The
 ;; number of suites stays the same when one variant takes the place of another, so the variants are listed here by name.
@@ -80,6 +80,7 @@
                     "fuzz/fuzz_w8_hostile_test" "pure/w7_cache_ratelimit_pure_test" "pure/h1_engine_test"
                     "gates/w7_static_gates_test" "gates/w8_verify_neg_test" "server/web_life_test"
                     "server/w7_compress_acr_test" "server/w8_compress_acr_test" "w75_transport_rfc_test"
+                    "server/head_error_test"
                     "server/w8_pool_ex_acr_test" "server/w8_client_acr_test" "server/w7_cache_ratelimit_acr_test"
                     "fuzz/fuzz_w7_adversarial_test"))
         (cons " gc64k"
@@ -194,7 +195,7 @@
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/profile_web_test.aln")
              nil 600)
         ;; Actors of lib/web that are not public, built from copies of their modules with a longer export list.
-        (script "module_copy_test.aln" "PASS module_copy_test: 20 runs"
+        (script "module_copy_test.aln" "PASS module_copy_test: 24 runs"
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/module_copy_test.aln")
              nil 900)
         ;; OIDC request-secret comparisons and dev-reload session-id minting, functional cases plus the static
@@ -221,6 +222,8 @@
         (aln-job-opt root "server/w8_compress_acr_test" "-O1" (list "--acr") "main" "PASS w8_compress_acr_test" nil 180)
         (acr-job root "w75_transport_rfc_test" "main" "PASS w75_transport_rfc_test")
         (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
+        (aln-job root "server/head_error_test" (list "--acr") "main" "PASS head_error_test" nil 180)
+        (aln-job-opt root "server/head_error_test" "-O1" (list "--acr") "main" "PASS head_error_test" nil 180)
         (acr-job root "server/w8_pool_ex_acr_test" "main" "PASS w8_pool_ex_acr_test")
         ;; Real-browser AlienLive checks; prints [SKIP] w8_browser_test: headless browser not found when none is on PATH.
         (aln-job root "server/w8_browser_test" nil "main" "PASS w8_browser_test" nil 120)
@@ -328,7 +331,7 @@
 ;; Seconds that the slow suites need for their build, or as one command, and then for their run, measured with four workers.
 ;; They only decide the order in each phase and the shards. Other suites count as 4 and 1.
 (def- timings () -> (list (tuple str i64 i64))
-  (list (vec "module_copy_test.aln" 160 0) (vec "gates/w7_static_gates_test.aln" 160 0)
+  (list (vec "module_copy_test.aln" 240 0) (vec "gates/w7_static_gates_test.aln" 160 0)
         (vec "gates/w7_static_gates_test.aln -O1" 53 0) (vec "bench_w7_wasm_test.aln" 107 0)
         (vec "profile_web_test.aln" 81 0) (vec "bench_playground_runner_test.aln" 50 0)
         (vec "gates/web_oidc_token_ct_test.aln" 52 0) (vec "gates/deploy_oss_playground_test.aln" 13 0)
@@ -340,6 +343,7 @@
         (vec "pure/w8_brotli_pure_test.aln" 8 0) (vec "pure/w8_brotli_pure_test.aln gc64k" 8 0)
         (vec "server/acr_web_test.aln" 25 85)
         (vec "w75_transport_rfc_test.aln" 24 20) (vec "w75_transport_rfc_test.aln -O1" 8 20)
+        (vec "server/head_error_test.aln" 25 33) (vec "server/head_error_test.aln -O1" 6 33)
         (vec "server/dst_chaos_test.aln" 15 20) (vec "server/data_perf_test.aln" 3 19)
         (vec "server/w8_client_acr_test.aln" 13 16) (vec "server/w8_client_acr_test.aln -O1" 6 16)
         (vec "server/h3_server_test.aln" 17 15) (vec "server/w8_pool_ex_acr_test.aln" 11 14)

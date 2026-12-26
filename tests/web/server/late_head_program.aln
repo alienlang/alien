@@ -1,0 +1,120 @@
+;;; tests/web/server/late_head_program.aln -- 408 for a head that does not end in time, asked for with GET and with HEAD
+;;; Built by tests/web/module_copy_test.aln with copies of web.server and mvc.app in which the time of a
+;;; head is over as soon as a part of it was read. So no clock decides: the server reads the part, looks at the time and
+;;; refuses. HEAD gets the fields of GET without the body, and a method that is not HEAD gets the body.
+
+(import acr_net :as net)
+(import mvc.app :as app)
+(import mvc.controller :as ctl)
+(import mvc.router :as rt)
+(import mvc.types :as mvc)
+(import result :as res)
+(import web.server :as srv)
+(import web.types :as wt)
+(import head_error_helpers :only (make-peer chk need ask-peer fields-len same-fields))
+
+;; What is behind n good answers to requests by method m in w. The body of each is hello.
+(def- behind ((w str) (m str) (n i64)) -> str
+  (if (fx<= n 0) w
+    (let* ((e (fields-len w)) (b (if (equal m "HEAD") "" "hello")) (z (fx+ e (len b))))
+      (chk (cat "late head: a good answer in front of " w) (and (string-eq-at w 0 "HTTP/1.1 200 ") (string-eq-at w e b)))
+      (behind (sub w z (len w)) m (fx- n 1)))))
+
+;; A request without its method and the empty line at its end. mvc.app answers only to its own address.
+(def- start ((port i64)) -> str (cat " /plain HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\n"))
+
+;; n good requests by method m in one piece.
+(def- good ((port i64) (m str) (n i64)) -> str (if (fx<= n 0) "" (cat m (start port) "\r\n" (good port m (fx- n 1)))))
+
+;; The beginning of a request, sent by go, is refused with 408: with the same fields for HEAD and no body.
+(def- late ((name str) (port i64) (go (fn (str) str (!io !fs-ro !actors)))) -> bool (!io !fs-ro !actors)
+  (let* ((part (start port)) (g (funcall go (cat "GET" part))) (h (funcall go (cat "HEAD" part)))
+         (x (funcall go (cat "HEADER" part))))
+    (chk (cat name " 408 GET:" g " HEAD:" h " HEADER:" x) (and (same-fields g h 408) (equal x g)))))
+
+;; Read one good answer with a body of b bytes.
+(def- one-good ((fd i64) (b i64) (acc str)) -> str !io
+  (let ((n (fields-len acc)))
+    (if (and (fx> n 3) (fx>= (len acc) (fx+ n b))) acc
+      (let ((d (need (cat "late head: no good answer " acc) (net/acr-tcp-read-opt fd 4096 20000))))
+        (if (equal d "") (error (cat "late head FAIL: the connection ended behind " acc)) (one-good fd b (cat acc d)))))))
+
+;; Read to the end of the connection.
+(def- rest ((fd i64) (acc str)) -> str !io
+  (let ((d (need (cat "late head: no end behind " acc) (net/acr-tcp-read-opt fd 4096 20000))))
+    (if (equal d "") acc (rest fd (cat acc d)))))
+
+;; The answer to part when it is sent behind the last of n good answers to method m.
+(def- step-by-step ((port i64) (m str) (n i64) (part str)) -> str !io
+  (let ((fd (need "connect" (net/acr-tcp-connect-opt "127.0.0.1" port 20000))))
+    (steps fd port m n)
+    (net/acr-tcp-write-opt fd part 20000)
+    (let ((w (rest fd ""))) (net/acr-tcp-close fd) w)))
+(def- steps ((fd i64) (port i64) (m str) (n i64)) -> bool !io
+  (or (fx<= n 0)
+      (progn (net/acr-tcp-write-opt fd (good port m 1) 20000)
+             (chk "late head: one good answer" (equal (behind (one-good fd (if (equal m "HEAD") 0 5) "") m 1) ""))
+             (steps fd port m (fx- n 1)))))
+
+;; The refusal alone and behind 1 to 4 good answers.
+(def- each-step ((name str) (port i64) (m str) (n i64)) -> bool (!io !fs-ro !actors)
+  (or (fx> n 4)
+      (progn (late (cat name " behind " (str n)) port (lambda ((p str)) -> str (step-by-step port m n p)))
+             (each-step name port m (fx+ n 1)))))
+
+;; The refusal of a head whose beginning came in one piece with 1 to 4 good requests in front of it.
+(def- each-piped ((name str) (pin str) (port i64) (n i64)) -> bool (!io !fs-ro !actors)
+  (or (fx> n 4)
+      (progn (late (cat name " piped behind " (str n)) port
+               (lambda ((p str)) -> str (behind (ask-peer (make-peer port nil pin) (cat (good port "GET" n) p)) "GET" n)))
+             (each-piped name pin port (fx+ n 1)))))
+
+;; The refusal of a head whose beginning came in one piece with a good GET in front of it, after n good answers were read.
+(def- each-third ((name str) (port i64) (n i64)) -> bool (!io !fs-ro !actors)
+  (or (fx> n 4)
+      (progn (late (cat name " with a GET in front, behind " (str n)) port
+               (lambda ((p str)) -> str (behind (step-by-step port "GET" n (cat (good port "GET" 1) p)) "GET" 1)))
+             (each-third name port (fx+ n 1)))))
+
+;; The good answer of both web servers.
+(def- hello ((_q wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "hello"))
+
+;; web.server. Behind a HEAD it waits in the general loop, which refuses. Behind a GET it waits in a loop for repeated
+;; requests, which refuses nothing: it hands what it has read to the general loop, and that one reads once more before it
+;; looks at the time. So that way is not run here.
+(def- test-plain () -> bool (!io !fs-ro !actors)
+  (match (srv/web-server-start-opts 0 (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (hello q e))
+           (srv/make-webserveropts 1 100 20000 20000 20000 1000 (wt/default-socket-budget) (map)))
+    ((res/Err e) (error e))
+    ((res/Ok s) (each-step "H1" (srv/web-server-port s) "HEAD" 0) (srv/web-server-stop s) t)))
+
+;; An app with one page.
+(ctl/defcontroller LateCtrl ((svc app/MvcServices))
+  (:action plain ((_ctx mvc/MvcCtx)) -> mvc/MvcResp (mvc/mvc-resp-of (wt/resp-text 200 "hello"))))
+(rt/defroutes late-routes ((svc app/MvcServices))
+  (:get "/plain" (LateCtrl plain) :as plain))
+(app/defapp LateApp
+  (:params ((p i64)))
+  (:port p)
+  (:dev-ephemeral-secret t)
+  (:routes late-routes late-routes-dispatch))
+
+;; mvc.app refuses in four places. conn-loop has the first two requests of a connection, and what came with them:
+;; each-step up to 1, and each-piped. ka-fresh-body has the later ones: each-step from 2. drain-pipelined has what came in
+;; one piece with a later one: each-third from 2. held-batch-go has a request that begins within 1 ms of the answer to the
+;; third or a later one: each-step from 3 may come in time or not, so a run can miss that place.
+(def- test-mvc () -> bool (!io !actors !try !fs-ro !fs)
+  (match (LateApp 0)
+    ((res/Err e) (error e))
+    ((res/Ok h)
+     (each-step "MVC" (app/mvc-app-port h) "GET" 0)
+     (each-piped "MVC" "" (app/mvc-app-port h) 1)
+     (each-third "MVC" (app/mvc-app-port h) 1)
+     (app/mvc-drain-stop h 1000)
+     t)))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (test-plain)
+  (test-mvc)
+  42)

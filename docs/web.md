@@ -846,7 +846,7 @@ Each slot carries one call at a time under the same timeout, size cap and i61 ch
 
 [`web.ws`](../lib/web/ws.aln) is a pure codec with no effect tags; the socket loop belongs to your actor. It includes RFC 3174 SHA-1 and Base64 (`ws-sha1`, `ws-base64`, `ws-base64-decode`) for `ws-accept-key`.
 
-- **Upgrade:** `ws-upgrade-validate` checks a `WebReq` against a mandatory, fail-closed Origin allowlist and returns the accept key or a `WebErr`. Serialize the answer with `ws-upgrade-response-bytes` (canonical `101 Switching Protocols`) or `ws-upgrade-error-response-bytes`.
+- **Upgrade:** `ws-upgrade-validate` checks a `WebReq` against a mandatory, fail-closed Origin allowlist and returns the accept key or a `WebErr`. Serialize the answer with `ws-upgrade-response-bytes` (canonical `101 Switching Protocols`) or `ws-upgrade-refusal-bytes`, which leaves out the body when the refused request is a `HEAD` (RFC 9110 section 9.3.2); `ws-upgrade-error-response-bytes` always writes it.
 - **Frames:** `ws-encode-frame` writes unmasked server frames with 7-, 16- and 64-bit lengths (control payloads capped at 125 bytes); `ws-encode-masked-frame` writes client frames.
   - `ws-decode-frame` takes a buffer, a require-mask flag and a size cap and returns `WsFrame`, `WsNeedMore` or `WsErr`; `ws-encode-close-payload` builds Close bodies.
 - **Messages:** thread a `WsFragment` from `ws-fragment-new` through `ws-fragment-step` (or use `ws-decode-message-frame`) to enforce continuation order and a message size cap; control frames may interleave.

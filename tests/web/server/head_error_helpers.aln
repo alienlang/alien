@@ -1,0 +1,109 @@
+;;; Requests that a server refuses, sent with GET and with HEAD, for head_error_test.aln and head_error_acr_test.aln.
+(module head_error_helpers
+  (export Peer make-peer chk need rep ask h1 ask-peer fields-len full same-fields each-refused in-step no-body endless late-end)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import web.types :as wt)
+
+  ;; Fail with the name of the case.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "head_error FAIL: " label))))
+
+  ;; Require a live resource before the next step.
+  (def (need v) ((label str) (val (? v))) -> v
+    (if (null val) (error (cat "head_error FAIL: " label)) val))
+
+  ;; A request without its method: target and the fields behind Host.
+  (def ask ((path str) (more str)) -> str (cat " " path " HTTP/1.1\r\nHost: localhost\r\n" more "\r\n"))
+
+  ;; s repeated n times.
+  (def rep ((s str) (n i64)) -> str
+    (if (fx<= n 0) "" (let ((h (rep s (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" s)))))
+
+  ;; Read until the server ends the connection, bounding memory. An end is "" here; a server that stays silent for 8 s or
+  ;; cuts the connection gives nil, and fails.
+  (def- read-all ((fd i64) (acc str)) -> str !io
+    (if (fx> (len acc) 65536) (error "oversized test response")
+      (let ((chunk (need (cat "no end of the connection behind " acc) (net/acr-tcp-read-opt fd 4096 8000))))
+        (if (equal chunk "") acc (read-all fd (cat acc chunk))))))
+
+  ;; Send the pieces ps with a pause between them.
+  (def- write-pieces ((fd i64) (ps (list str))) -> bool (!io !actors)
+    (or (null ps)
+        (progn (net/acr-tcp-write-opt fd (car ps) 2000)
+               (if (null (cdr ps)) nil (recv-match ((:after 60) nil)))
+               (write-pieces fd (cdr ps)))))
+
+  ;; The whole reply to the pieces ps on a fresh connection, which the server has to end.
+  (def h1 ((port i64) (ps (list str))) -> str (!io !actors)
+    (let ((fd (need "connect" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+      (write-pieces fd ps)
+      (let ((out (read-all fd ""))) (net/acr-tcp-close fd) out)))
+
+  ;; Where a request goes: a port, whether it is cut in two pieces inside its method, and the key of the server for TLS.
+  (struct Peer (port i64) (cut bool) (pin str))
+
+  ;; Read TLS records until the server says goodbye, bounding memory. Silence and a cut connection give nil, and fail.
+  (def- tls-all ((c tls/TLSConnection) (acc str)) -> str !io
+    (if (fx> (len acc) 65536) (error "oversized test response")
+      (let* ((rd (need (cat "no end of TLS behind " acc) (tls/acr-tls-read c 8000))) (d (cdr rd)))
+        (if (stringp d) (tls-all (car rd) (cat acc d)) (progn (tls/acr-tls-close (car rd)) acc)))))
+
+  ;; Send the pieces ps with a pause between them over TLS.
+  (def- tls-pieces ((c tls/TLSConnection) (ps (list str))) -> tls/TLSConnection (!io !actors)
+    (if (null ps) c
+      (let ((c1 (need "tls write" (tls/acr-tls-write c (car ps)))))
+        (if (null (cdr ps)) nil (recv-match ((:after 60) nil)))
+        (tls-pieces c1 (cdr ps)))))
+
+  ;; The whole reply of p to the pieces ps.
+  (def- ask-pieces ((p Peer) (ps (list str))) -> str (!io !fs-ro !actors)
+    (if (equal (peer-pin p) "") (h1 (peer-port p) ps)
+      (tls-all (tls-pieces (need "tls" (tls/acr-tls-connect-opts "127.0.0.1" (peer-port p) "localhost"
+                                         (map 'pin (peer-pin p) 'alpn "http/1.1"))) ps) "")))
+
+  ;; The whole reply of p to the request w.
+  (def ask-peer ((p Peer) (w str)) -> str (!io !fs-ro !actors)
+    (ask-pieces p (if (peer-cut p) (list (sub w 0 2) (sub w 2 (len w))) (list w))))
+
+  ;; Length of the status line and fields of w with the empty line, or 3 when w has no end of them.
+  (def fields-len ((w str)) -> i64 (fx+ (string-find w "\r\n\r\n" 0) 4))
+
+  ;; True when g is a closing answer with status st and a body.
+  (def full ((g str) (st i64)) -> bool
+    (and (string-eq-at g 0 (cat "HTTP/1.1 " (str st) " ")) (fx> (len g) (fields-len g)) (fx> (fields-len g) 3)
+         (fx>= (string-find (wt/ascii-lower g) "\r\nconnection: close\r\n" 0) 0)))
+
+  ;; True when g is an answer to GET with status st and a body, and h its answer to HEAD: the fields of g and no more.
+  (def same-fields ((g str) (h str) (st i64)) -> bool (and (full g st) (equal h (sub g 0 (fields-len g)))))
+
+  ;; Ask p for each case with GET and with HEAD.
+  (def each-refused ((name str) (p Peer) (cs (list (pair i64 str)))) -> bool (!io !fs-ro !actors)
+    (or (null cs)
+        (let* ((c (car cs)) (g (ask-peer p (cat "GET" (cdr c)))) (h (ask-peer p (cat "HEAD" (cdr c)))))
+          (chk (cat name " " (str (car c)) (sub (cdr c) 0 (if (fx< (len (cdr c)) 60) (len (cdr c)) 60)) " GET:" g " HEAD:" h)
+            (same-fields g h (car c)))
+          (each-refused name p (cdr cs)))))
+
+  ;; A refused request bad, without its method, behind a good one for /plain on one connection, once as a HEAD behind a GET
+  ;; and once as a GET behind a HEAD: the first answer is whole, and the second is the one that bad gets alone.
+  (def in-step ((name str) (p Peer) (bad str)) -> bool (!io !fs-ro !actors)
+    (let* ((good (ask "/plain" "")) (h (ask-peer p (cat "HEAD" bad))) (g (ask-peer p (cat "GET" bad)))
+           (gh (ask-peer p (cat "GET" good "HEAD" bad))) (hg (ask-peer p (cat "HEAD" good "GET" bad)))
+           (n (fields-len gh)) (m (fields-len hg)))
+      (chk (cat name " in step, GET then HEAD:" gh " HEAD then GET:" hg)
+        (and (string-eq-at gh 0 "HTTP/1.1 200 ") (string-eq-at gh n "hello") (string-eq-at hg 0 "HTTP/1.1 200 ")
+             (equal (sub gh (fx+ n 5) (len gh)) h) (equal (sub hg m (len hg)) g)
+             (fx> (len g) (fields-len g)) (equal h (sub g 0 (fields-len g)))))))
+
+  ;; Fields of a request by method, up to n bytes, without their end.
+  (def endless ((method str) (n i64)) -> str
+    (let ((w (cat method " /plain HTTP/1.1\r\nHost: localhost\r\nx-a: "))) (cat w (rep "a" (fx- n (len w))))))
+
+  ;; Fields of n bytes with their end, whose first bytes come alone: the end arrives in one read with the byte at n.
+  (def late-end ((method str) (n i64)) -> (list str)
+    (let ((w (cat (endless method n) "\r\n\r\n"))) (list (sub w 0 100) (sub w 100 (len w)))))
+
+  ;; HEAD where only GET may open a WebSocket: the refusal of GET for the same reason has the same fields but another text.
+  (def no-body ((label str) (w str) (st i64)) -> bool
+    (chk (cat label " " w) (and (string-eq-at w 0 (cat "HTTP/1.1 " (str st) " ")) (fx> (fields-len w) 3) (fx= (fields-len w) (len w))))))

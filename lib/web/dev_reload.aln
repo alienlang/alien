@@ -391,7 +391,7 @@
                            (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "")))
                 (match (dev-reload-upgrade-validate req port)
                   ((res/Err e)
-                   (let ((wire (ws/ws-upgrade-error-response-bytes e)))
+                   (let ((wire (ws/ws-upgrade-refusal-bytes req e)))
                      (dev-write-all-tcp fd wire 0 (len wire) 2000)))
                   ((res/Ok accept-key)
                    (let ((resp101 (dev-reload-upgrade-response-bytes accept-key))

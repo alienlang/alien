@@ -92,29 +92,29 @@
         (if (or (null w) (fx<= w 0)) nil (write-all-loop fd data (fx+ off w) n timeout-ms)))))
   ;; Incremental O(N) header reader: scans only 3-byte overlap tail + new chunk, concatenating ONCE at delimiter.
   (def- read-head-chunks ((fd i64) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
-    -> (res/Result (pair str i64) i64) !io
-    (if (fx>= tot max-bytes) (h1/h1-err 431 tail)
+    -> (res/Result (pair str i64) h1/Refusal) !io
+    (if (fx>= tot max-bytes) (res/Err (h1/refuse-chunks 431 chunks))
       (let ((rem-ms (fx/ (fx- dl-ns (__acr_rt_monotonic_ns 0)) 1000000)))
-        (if (fx<= rem-ms 0) (h1/h1-err 408 tail)
+        (if (fx<= rem-ms 0) (res/Err (h1/refuse-chunks 408 chunks))
           (let ((chunk (__acr_rt_tcp_read fd 4096 rem-ms)))
-            (if (or (not (stringp chunk)) (fx= (len chunk) 0)) (h1/h1-err 0 tail)
+            (if (or (not (stringp chunk)) (fx= (len chunk) 0)) (res/Err (h1/make-refusal 0 nil))
               (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk))) (phit (string-find probe "\r\n\r\n" 0))
                      (chunks1 (cons chunk chunks)) (tot1 (fx+ tot (len chunk))))
                 (if (fx>= phit 0)
                   (let ((full (bytes-concat (reverse chunks1))) (hend (fx+ (fx- tot (len tail)) phit)))
-                    (if (fx> hend max-bytes) (h1/h1-err 431 tail) (res/Ok (cons full hend))))
+                    (if (fx> hend max-bytes) (res/Err (h1/refuse-chunks 431 chunks1)) (res/Ok (cons full hend))))
                   (read-head-chunks fd chunks1 (h1/next-overlap-tail tail chunk) tot1 max-bytes dl-ns)))))))))
   ;; Fast-path header read: 1-read zero-copy when whole head arrives in 1 packet, O(N) chunked otherwise (non-acyclic).
   (def- read-head-fast ((fd i64) (buf str) (max-bytes i64) (first-tmo i64) (hdr-tmo i64) (idle-p bool))
-    -> (res/Result (pair str i64) i64) !io
+    -> (res/Result (pair str i64) h1/Refusal) !io
     (if (fx< (len buf) 0) (read-head-fast fd buf max-bytes first-tmo hdr-tmo idle-p)
       (let ((hit0 (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
-        (if (fx>= hit0 0) (if (fx> hit0 max-bytes) (h1/h1-err 431 buf) (res/Ok (cons buf hit0)))
+        (if (fx>= hit0 0) (if (fx> hit0 max-bytes) (res/Err (h1/refuse-chunks 431 (list buf))) (res/Ok (cons buf hit0)))
           (let* ((pre-dl (if idle-p 0 (fx+ (__acr_rt_monotonic_ns 0) (fx* hdr-tmo 1000000))))
                  (chunk (__acr_rt_tcp_read fd 4096 first-tmo)))
-            (if (or (not (stringp chunk)) (fx= (len chunk) 0)) (h1/h1-err 0 buf)
+            (if (or (not (stringp chunk)) (fx= (len chunk) 0)) (res/Err (h1/make-refusal 0 nil))
               (let* ((next-buf (if (fx= (len buf) 0) chunk (cat buf chunk))) (hit1 (string-find next-buf "\r\n\r\n" 0)))
-                (if (fx>= hit1 0) (if (fx> hit1 max-bytes) (h1/h1-err 431 buf) (res/Ok (cons next-buf hit1)))
+                (if (fx>= hit1 0) (if (fx> hit1 max-bytes) (res/Err (h1/refuse-chunks 431 (list next-buf))) (res/Ok (cons next-buf hit1)))
                   (let ((dl-ns (if idle-p (fx+ (__acr_rt_monotonic_ns 0) (fx* hdr-tmo 1000000)) pre-dl)))
                     (read-head-chunks fd (list next-buf) (h1/next-overlap-tail "" next-buf) (len next-buf) max-bytes dl-ns))))))))))
   ;; Parse leading ASCII decimal digits in s[i..n) into an i64.
@@ -149,10 +149,11 @@
           (let* ((want (fx- target-len tot)) (chunk (__acr_rt_tcp_read fd (if (fx> want 4096) 4096 want) rem-ms)))
             (if (or (not (stringp chunk)) (fx= (len chunk) 0)) (h1/h1-err 400 (car chunks))
               (read-exact-body-chunks fd (cons chunk chunks) (fx+ tot (len chunk)) target-len deadline-ns)))))))
-  ;; Emit a minimal fail-closed error response and close the connection (non-acyclic cold path).
-  (def- write-err-close ((fd i64) (st i64) (msg str)) -> bool !io
-    (if (fx< (len msg) 0) (write-err-close fd st msg)
-      (let ((wire (h1/build-err-wire st msg))) (write-all-loop fd wire 0 (len wire) 5000))))
+  ;; Emit a minimal fail-closed error response, without its body for a HEAD, and close the connection (non-acyclic cold
+  ;; path).
+  (def- write-err-close ((fd i64) (st i64) (msg str) (head bool)) -> bool !io
+    (if (fx< (len msg) 0) (write-err-close fd st msg head)
+      (let ((wire (h1/err-wire-for st msg head))) (write-all-loop fd wire 0 (len wire) 5000))))
   ;; Emit a startup-manifest VerifiedAsset over TCP through the runtime sendfile after validating all headers.
   (def- send-asset-h1 ((fd i64) (resp wt/WebResp) (asset wt/VerifiedAsset) (is-head bool) (ka bool) (timeout-ms i64)
                        (h11 bool)) -> bool (!io !fs-ro)
@@ -160,7 +161,7 @@
                      (wt/resp-with-header resp "content-type" (wt/verifiedasset-content-type asset))
                      "etag" (wt/verifiedasset-etag asset))))
       (match (wt/validate-asset-resp-headers r-asset asset)
-        ((res/Err _) (write-err-close fd 500 "Internal Server Error") nil)
+        ((res/Err _) (write-err-close fd 500 "Internal Server Error" is-head) nil)
         ((res/Ok _)
          (let* ((st (wt/webresp-status r-asset)) (bodyless (wt/resp-status-bodyless-p st))
                 (sz (wt/verifiedasset-size asset))
@@ -181,8 +182,8 @@
   (def- reset-http! ((sb !strbuf)) -> !strbuf
     (let ((n (strbuf-len sb))) (cond ((fx= n 0) sb) ((fx>= n 8192) (strbuf-new 512)) (t (strbuf-clear! sb)))))
   ;; Flush prior queued replies when a request or handler fails, write status st, then close.
-  (def- fail-http ((fd i64) (sb !strbuf) (tmo i64) (st i64)) -> bool !io
-    (if (and (flush-http fd (strbuf-to-str sb) tmo) (fx> st 0)) (write-err-close fd st (wt/http-status-reason st)) nil)
+  (def- fail-http ((fd i64) (sb !strbuf) (tmo i64) (st i64) (head bool)) -> bool !io
+    (if (and (flush-http fd (strbuf-to-str sb) tmo) (fx> st 0)) (write-err-close fd st (wt/http-status-reason st) head) nil)
     nil)
   ;; Join head and body into one write while below join-max; otherwise send as two writes to avoid old-gen copies.
   (def- send-body-h1 ((fd i64) (head str) (body str) (tmo i64) (join-max i64)) -> bool !io
@@ -230,7 +231,7 @@
     (let ((tmo (webserveropts-body-timeout-ms opts)))
       (if (flush-http fd (strbuf-to-str sb) tmo)
         (let ((a (get (webserveropts-assets opts) aid)))
-          (cond ((null a) (write-err-close fd 404 "Asset Not Found") nil)
+          (cond ((null a) (write-err-close fd 404 "Asset Not Found" head) nil)
                 ((send-asset-h1 fd resp a head ka tmo h11)
                  (conn-loop fd raw next (fx+ handled 1) wall-off-s opts handler (reset-http! sb) rb hc))
                 (t nil)))
@@ -242,7 +243,7 @@
                                (hc h1/HdrCache)) -> bool (!io !fs-ro !e)
     (let ((tmo (webserveropts-body-timeout-ms opts)) (h1 (fx+ handled 1)) (done (fx>= next (len raw))))
       (match (h1/web-serialize-h1-response resp head ka)
-        ((res/Err _) (fail-http fd sb tmo 500))
+        ((res/Err _) (fail-http fd sb tmo 500 head))
         ((res/Ok wire)
          (let (((out !strbuf) (strbuf-push-str! (strbuf-push-str! sb (if h11 (h1/web-serialize-h1-early-hints resp) "")) wire)))
            (and (flush-http fd (strbuf-to-str out) tmo) ka
@@ -255,7 +256,7 @@
     (let ((hc1 (h1/resp-hdr-cache resp hc)) (tmo (webserveropts-body-timeout-ms opts))
           (h1 (fx+ handled 1)) (sdoc (h1/stream-doc resp)))
       (cond
-        ((null hc1) (fail-http fd sb tmo 500))
+        ((null hc1) (fail-http fd sb tmo 500 head))
         ((and (fx> (len (h1/hdrcache-hints hc1)) 0) h11 (not (flush-http fd (h1/hdrcache-hints hc1) tmo))) nil)
         ((not (null sdoc))
          (stream-html sdoc 0 (html/safehtml-part-count sdoc) (h1/stream-cut (h1/hdrcache-join-max hc1)) nil 0 sb rb
@@ -528,20 +529,20 @@
     (match opts
       ((WebServerOpts _ _ _ _ tmo max-body _ _)
        (match (h1/parse-h1-at raw off hend (h1/hdrcache-hm0 hc) (h1/hdrcache-hm1 hc))
-         ((res/Err st) (fail-http fd sb tmo st))
+         ((res/Err st) (fail-http fd sb tmo st (h1/head-line-p raw off)))
          ((res/Ok hd)
           (match hd
             ((h1/H1Head _ _ _ _ _ _ cl _ chunked _ exp100 body-start)
              (let ((next (fx+ body-start cl)) (hc (h1/hc-note-hdr-block hc raw off hend hd)))
                (cond
-                 (chunked (fail-http fd sb tmo 411))
-                 ((fx> cl max-body) (fail-http fd sb tmo 413))
+                 (chunked (fail-http fd sb tmo 411 (h1/head-line-p raw off)))
+                 ((fx> cl max-body) (fail-http fd sb tmo 413 (h1/head-line-p raw off)))
                  ((and (fx> (strbuf-len sb) 0) (not (flush-http fd (strbuf-to-str sb) tmo))) nil)
                  ((fx<= next (len raw)) (respond-http fd raw off next hd handled wall-off-s opts handler (reset-http! sb) rb hc))
                  ((and exp100 (not (write-all-loop fd "HTTP/1.1 100 Continue\r\n\r\n" 0 25 5000))) nil)
                  (t
                   (match (read-exact-body-chunks fd (list raw) (len raw) next (fx+ (__acr_rt_monotonic_ns 0) (fx* tmo 1000000)))
-                    ((res/Err st) (write-err-close fd st (wt/http-status-reason st)) nil)
+                    ((res/Err st) (write-err-close fd st (wt/http-status-reason st) (h1/head-line-p raw off)) nil)
                     ((res/Ok full) (respond-http fd full off next hd handled wall-off-s opts handler (reset-http! sb) rb hc)))))))))))))
   ;; Drain complete request heads by cursor, flushing and compacting carry only when another read is needed.
   (def- (conn-loop !e) ((fd i64) (buf str) (off i64) (handled i64) (wall-off-s i64) (opts WebServerOpts)
@@ -552,14 +553,17 @@
         ((WebServerOpts _ _ hdr-tmo idle-tmo tmo _ _ _)
          (cond
            ((fx>= hit off)
-            (if (fx> (fx- hit off) max-head) (fail-http fd sb tmo 431)
+            (if (fx> (fx- hit off) max-head) (fail-http fd sb tmo 431 (h1/head-line-p buf off))
               (handle-http-head fd buf off (fx+ hit 0) handled wall-off-s opts handler sb rb hc)))
            ((and (fx> (strbuf-len sb) 0) (not (flush-http fd (strbuf-to-str sb) tmo))) nil)
            (t
             (let* ((carry (cond ((fx= off n) "") ((fx= off 0) buf) (t (sub buf off n))))
                    (idle-p (and (fx> handled 0) (fx= (len carry) 0))) (rd-tmo (if idle-p idle-tmo hdr-tmo)))
               (match (read-head-fast fd carry max-head rd-tmo hdr-tmo idle-p)
-                ((res/Err st) (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st)) nil) nil)
+                ((res/Err e)
+                 (let ((st (h1/refusal-status e)))
+                   (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st) (h1/refusal-head e)) nil))
+                 nil)
                 ((res/Ok hp) (handle-http-head fd (car hp) 0 (fx+ (cdr hp) 0) handled wall-off-s opts handler (reset-http! sb) rb hc))))))))))
   ;; Reap pending worker 'down messages without blocking, closing FDs and maintaining O(1) active count.
   (def- drain-downs-cnt ((am (map (pid sym) i64)) (cnt i64) (host str)) -> (pair (map (pid sym) i64) i64) (!io !actors)
