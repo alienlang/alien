@@ -3,8 +3,8 @@
 ;;;   Layer 1 (20,000+ checks): Independent Pure-Alien Operational DPDA Bitmask Oracle
 ;;;                             (every bit of fill_bitmask + fill_bitmask_u32, cold vs warm Delta Cache, sp == D).
 ;;;   Layer 2 (55,000+ checks): Independent Source-Language Oracles
-;;;                             (lib/jsonschema Draft 2020-12 + fail-closed -4, RFC 3629 UTF-8 split tokens,
-;;;                              lib/regex full-match standalone regex & SQL EBNF).
+;;;                             (lib/document_mods/jsonschema Draft 2020-12 + fail-closed -4, RFC 3629 UTF-8 split tokens,
+;;;                              lib/regex_mods/regex full-match standalone regex & SQL EBNF).
 ;;;   Layer 3 (30,000+ checks): Speculative Draft-Tree (N=0..256, dirty buffers, exact mask parity),
 ;;;                             >4,500-token Ring-Buffer Wraparound + Horizon Rollback (-7),
 ;;;                             C-ABI Adversarial Fuzz (odd u32 vocabs V=1,33,50257 with guard bytes,
@@ -376,7 +376,7 @@
                        (strbuf-push-str! sb (pvec-ref (U/vocabinfo-tokens vi) pick))
                        checks1 rng1)))))
 
-  ;; Runs `max-ep` constrained decoding episodes for one JSON Schema against lib/jsonschema oracle.
+  ;; Runs `max-ep` constrained decoding episodes for one JSON Schema against lib/document_mods/jsonschema oracle.
   (def- l2b-schema-loop ((vi U/VocabInfo) (mp int) (mask int) (oracle js/JsSchema) (label str)
                          (ep i64) (max-ep i64) (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
     (if (fx>= ep max-ep)
@@ -429,7 +429,7 @@
              (s-ok (pvec-ref valid-xs (rng-mod rng1 (pvec-len valid-xs))))
              (rng2 (rng-next rng1))
              (s-bad (pvec-ref invalid-xs (rng-mod rng2 (pvec-len invalid-xs)))))
-        ;; Valid UTF-8 sequence inside JSON string must succeed + validate with lib/unicode
+        ;; Valid UTF-8 sequence inside JSON string must succeed + validate with lib/unicode_mods/unicode
         (A/assert-eq-i64 "L2C reset ok" (A/fsm-matcher-reset mp) 0)
         (A/assert-eq-i64 "L2C open quote" (A/fsm-accept-tok mp 34) 0)
         (let ((fed (feed-valid-bytes mp s-ok 0 (len s-ok))))
@@ -446,13 +446,13 @@
             0)
           (l2c-utf8-loop mp eos-id valid-xs invalid-xs (fx+ iter 1) max-iter (fx+ checks (fx+ fed 3)) rng2)))))
 
-  ;; Compiles independent lib/regex oracle, aborting on compile error.
+  ;; Compiles independent lib/regex_mods/regex oracle, aborting on compile error.
   (def- compile-rx-oracle ((pat str)) -> rx/Regex !io
     (match (rx/regex-compile pat)
       ((res/Ok r) r)
-      ((res/Err e) (error (cat "lib/regex compile failed for " pat ": " e)))))
+      ((res/Err e) (error (cat "lib/regex_mods/regex compile failed for " pat ": " e)))))
 
-  ;; Runs one Layer 2D constrained regex/SQL episode validated against independent lib/regex oracle.
+  ;; Runs one Layer 2D constrained regex/SQL episode validated against independent lib/regex_mods/regex oracle.
   (def- l2d-episode ((vi U/VocabInfo) (mp int) (mask int) (re rx/Regex) (max-steps i64)
                      (eos-thresh i64) (eos-pct i64) (step i64) (sb !strbuf)
                      (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
@@ -533,7 +533,7 @@
       (A/assert-reject-syntax vp 1 "\\u0041" 0 "L2D bad \\u")
       12))
 
-  ;; Compiles standalone regex `pat` and runs 400 constrained decoding episodes against lib/regex oracle.
+  ;; Compiles standalone regex `pat` and runs 400 constrained decoding episodes against lib/regex_mods/regex oracle.
   (def- l2d-run-regex-pat ((vi U/VocabInfo) (mp int) (msz i64) (mask int) (pat str)
                            (checks i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
     (let* ((vp (U/vocabinfo-vp vi))

@@ -719,7 +719,7 @@ build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 # Use the normal import resolver and include the CLI's transitive library inputs in the cache key.
 MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/devtools/mod_path.aln lib/result.aln lib/sh.aln lib/str.aln \
 	lib/mvc/schema.aln lib/mvc/core.aln lib/mvc/changeset.aln lib/db/types.aln \
-	lib/json.aln lib/json_scan.aln lib/regex.aln lib/regex_syntax.aln lib/regex_dfa.aln \
+	lib/json.aln lib/json_scan.aln lib/regex_mods/regex.aln lib/regex_mods/regex_syntax.aln lib/regex_mods/regex_dfa.aln \
 	lib/touch/fe_builtins.aln lib/touch/fe_sexpr.aln lib/touch/codec.aln lib/touch/proto_ids.aln
 build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-mvc,$(MVC_CLI_SRCS) build/alien Makefile,\

@@ -1,6 +1,6 @@
 # PDF Writer & Reader Benchmark (`pdf`)
 
-Compares pure-Alien PDF generation and parsing (`lib/pdf*.aln`) against Python `fpdf2` and `pypdf` on a 200-page document across 7 repetitions (`results.json`).
+Compares pure-Alien PDF generation and parsing (`lib/document_mods/pdf*.aln`) against Python `fpdf2` and `pypdf` on a 200-page document across 7 repetitions (`results.json`).
 
 ## Run
 

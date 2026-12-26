@@ -1,4 +1,4 @@
-;;; tests/stdlib/text/regex_perf_time.aln -- Wall-clock throughput guard for lib/regex.aln (run with --strict-types --caps io)
+;;; tests/stdlib/text/regex_perf_time.aln -- Wall-clock throughput guard for lib/regex_mods/regex.aln (run with --strict-types --caps io)
 ;;;
 ;;; Times the DFA search paths on multi-megabyte subjects and requires each case to finish under its limit (the best of
 ;;; 5 runs, each limit at least 4x the slowest time measured across -O1, -O2 and GC64K, so a loaded host does not fail

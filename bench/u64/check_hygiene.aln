@@ -10,7 +10,7 @@
 ;;;      hosts and IPs, and URL or email domains outside the allowlist.
 ;;;   4. The kernel string in bench/u64/results.json and the algorithm provenance in bench/u64/README.md.
 ;;; $OSS_HYGIENE_DENYLIST may name a file, kept outside the repository, of extra case-insensitive patterns, one
-;;; per line (# starts a comment). They use lib/regex syntax; one that does not compile fails the gate.
+;;; per line (# starts a comment). They use lib/regex_mods/regex syntax; one that does not compile fails the gate.
 ;;; Hits and errors go to stderr. The last stdout line is always IP_HITS=<N>, and the exit status is nonzero unless
 ;;; N is 0. A gate that cannot finish (bad base_ref or denylist, failed step 1 or 2) reports N = 1.
 
@@ -41,7 +41,7 @@
 (def- algorithms () -> (list str)
   (list "SplitMix64" "TwangMix64" "MurmurHash64A" "xxHash64"))
 
-;; Compile a check, stopping on a pattern that lib/regex rejects.
+;; Compile a check, stopping on a pattern that lib/regex_mods/regex rejects.
 (def- rule ((pattern str) (finding str)) -> Rule
   (match (re/regex-compile pattern)
     ((r/Ok x) (make-rule x finding))

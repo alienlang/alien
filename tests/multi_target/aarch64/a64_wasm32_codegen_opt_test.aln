@@ -341,8 +341,8 @@
                       (cat (vec-ref r 1) (vec-ref r 2))))))
          ;; 4. Wasm32 -O2 --verify-ir on stdlib unicode.aln (ptw_hd -5 offset regression guard)
          (uc (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasip1" "--verify-ir" "--caps" "none" "--lib-dir" "lib"
-                                "--file" "lib/unicode.aln" "--out-obj" (join-path work "unicode_lib.wasm")) ""))
-         (f-uc (ck400 (fx= (vec-ref uc 0) 0) "wasm32 -O2 --verify-ir lib/unicode.aln" (cat (vec-ref uc 1) (vec-ref uc 2))))
+                                "--file" "lib/unicode_mods/unicode.aln" "--out-obj" (join-path work "unicode_lib.wasm")) ""))
+         (f-uc (ck400 (fx= (vec-ref uc 0) 0) "wasm32 -O2 --verify-ir lib/unicode_mods/unicode.aln" (cat (vec-ref uc 1) (vec-ref uc 2))))
          ;; 5. AArch64 -O1/-O2/GC64K parity + alien-ir-verify --arch aarch64
          (a2-bin (join-path work "a64_o2"))
          (f-a64 (if (null qemu)

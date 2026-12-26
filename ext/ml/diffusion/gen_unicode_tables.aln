@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
-;;; ext/ml/diffusion/gen_unicode_tables.aln -- Generate ext/ml/diffusion/diff_unicode_tables.aln from lib/unicode.aln (UCD 16.0.0)
+;;; ext/ml/diffusion/gen_unicode_tables.aln -- Generate ext/ml/diffusion/diff_unicode_tables.aln from lib/unicode_mods/unicode.aln (UCD 16.0.0)
 ;;;
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib ext/ml/diffusion/gen_unicode_tables.aln [--out <path>] [--check] [--allow-unicode-version]
 ;;;
-;;; Reuses Alien's pure UCD 16.0.0 tables (`lib/unicode.aln` and its `unicode_data_*` shards)
+;;; Reuses Alien's pure UCD 16.0.0 tables (`lib/unicode_mods/unicode.aln` and its `unicode_data_*` shards)
 ;;; across all 1,114,112 scalar values (U+0000..U+10FFFF) to emit sorted binary-searched tables for:
 ;;;   - Unicode General Categories: \p{L}, \p{N}, and exact Unicode White_Space (\s)
 ;;;   - Full UAX #29 Extended Grapheme Cluster Boundary Machine (GB3-GB13, official UCD 16.0.0)
@@ -1037,7 +1037,7 @@
            (parse-args (cdr (cdr args)) (cadr args) check-p allow-ver)))
         (t (list nil nil out-path check-p allow-ver (cat "unknown argument '" a "'")))))))
 
-;; CLI entry point: generates diff_unicode_tables.aln from lib/unicode.aln (UCD 16.0.0) and writes or verifies it.
+;; CLI entry point: generates diff_unicode_tables.aln from lib/unicode_mods/unicode.aln (UCD 16.0.0) and writes or verifies it.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((parsed (parse-args (cdr (sys-argv)) (default-out-path) nil nil))
          (ok (nth 0 parsed))

@@ -61,7 +61,7 @@
 
 ## 7. Phase 3: Tier-2 Bounded Legacy Web Engine
 
-- **7.1 Zero-Duplication Reuse of `html5` & `css_selector`:** `lib/html5*.aln` and `lib/css_selector.aln` reused under `--caps none`.
+- **7.1 Zero-Duplication Reuse of `html5` & `css_selector`:** `lib/document_mods/html5*.aln` and `lib/document_mods/css_selector.aln` reused under `--caps none`.
 - **7.2 CSS Stylesheet Parser & Cascade (`css_parse.aln`, `css_cascade.aln`):** bounded parser, specificity, computed-style cascade feeding the Q4 layout/paint pipeline.
 - **7.3 Legacy Security Boundary, ES Subset VM & Mediated DOM (`js_parse.aln`, `js_vm.aln`, `js_dom.aln`):** legacy pages are Tier 2 `SCOPED_ORIGIN` (Tier 0 `PURE_STATIC` in Safe Reader Mode); sinks mediated: `<script src>` (same-origin HTTPS + fuel-bounded VM), `<form action>` (submit gesture + `sec-url-parse` + mixed-content check), `<meta http-equiv="refresh">` (blocked), `<base href>` (same-origin only).
 
@@ -96,7 +96,7 @@ Landed across Phases 0-3 and V15-V18 on `main` (current capabilities and benchma
 
 ## 11. AlienBrowser V16 Design Addendum (`?v=16.0`)
 
-- **11.1 Track 1: Diet Wave 6 (Sub-512 KiB Cold Wasm32) & Import Isolation:** removed over 1.0 MB of cold transitive source from `alien_browser_web.wasm`: `BitmapAsset` moved to `lib/browser/bitmap_types.aln`, `raster_scan`/`raster_path` imported instead of umbrella `raster` (codecs stay in lazy `alien_browser_media.wasm`), `lib/unicode_data_prop.aln` imported directly in `sec_url.aln`.
+- **11.1 Track 1: Diet Wave 6 (Sub-512 KiB Cold Wasm32) & Import Isolation:** removed over 1.0 MB of cold transitive source from `alien_browser_web.wasm`: `BitmapAsset` moved to `lib/browser/bitmap_types.aln`, `raster_scan`/`raster_path` imported instead of umbrella `raster` (codecs stay in lazy `alien_browser_media.wasm`), `lib/unicode_mods/unicode_data_prop.aln` imported directly in `sec_url.aln`.
 - **11.2 Track 2: CSS V16 (`lib/browser/web_v16.aln` + `lib/browser/web_v16_fx.aln`):**
   - **11.2.1 Unified Presented-Frame Coverage Model (Paint, Hit-Test, Scroll & Section 10.2 Occlusion):** one CSS-space Q16 transform + `<= 16`-entry clip chain, exact raw-determinant inverse (`M_inv_exact`), conservative forward-corner AABBs, discrete rounded-rect mask, atomic pixel + stream-op (`MAX-STREAM-OPS = 65,536`) reservation before any pixel or hit marker.
   - **11.2.2 2D CSS Grid & Explicit Placement:** `grid-template-{columns,rows}` (`px`, `%`, `fr`, `auto`, `minmax`, `repeat`, `auto-fit`/`auto-fill` with empty-track collapse), `grid-{column,row}` spans, gaps; `#66 sec-css-grid-v16-ok` bounds (`cols <= 64`, `rows <= 256`, `cols * rows <= 2,048`, `<= 4,096` probes).

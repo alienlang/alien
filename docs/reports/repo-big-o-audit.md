@@ -337,7 +337,7 @@ confirmed SAFE (NOT bugs):
   js_dom_v14.aln:173 (base case only, non-recursive).
 - lib/web/view.aln:257 (batch-steps): explicitly capped at <= 91 values per flush.
 - lib/store/sqlite_record.aln:248 (fields-vec): compile-time macro for k in 1..8.
-- lib/html5_dom.aln:673 (merge-sort) & lib/query/sketch.aln:652 (list-sort):
+- lib/document_mods/html5_dom.aln:673 (merge-sort) & lib/query/sketch.aln:652 (list-sort):
   Genuine O(N log N) merge-sort implementations themselves (not sort-in-loop).
 - lib/db/jsonb.aln:1214 (rebuild-path-frames): single-path bottom-up update
   bounded by JSON nesting depth, not an unbounded loop over all keys.

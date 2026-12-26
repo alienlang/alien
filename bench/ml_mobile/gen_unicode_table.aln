@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml_mobile/gen_unicode_table.aln -- Pure Alien generator for lib/ml_mobile/tok_unicode.aln
-;;; from Alien's pinned Unicode 16.0.0 General Category tables (lib/unicode.aln).
+;;; from Alien's pinned Unicode 16.0.0 General Category tables (lib/unicode_mods/unicode.aln).
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/ml_mobile/gen_unicode_table.aln --write lib/ml_mobile/tok_unicode.aln
@@ -130,7 +130,7 @@
              (ver (uc/unicode-version)))
         (if (not (equal ver (pinned-unicode-version)))
           (progn
-            (print-err (cat "[FAIL] unicode version mismatch: lib/unicode has " ver
+            (print-err (cat "[FAIL] unicode version mismatch: lib/unicode_mods/unicode has " ver
                             ", pinned is " (pinned-unicode-version)))
             1)
           (let* ((rs (scan-ranges 0 0 0 nil))

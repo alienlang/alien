@@ -928,7 +928,7 @@
          (ron (sh/exec-cmd (list "build/alien" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
                                  "--opt-notes-fn" "scan-heavy-ro,single-write-heavy-ro,single-write-leaf-ro,outer-writer" "--file" sf) ""))
          (rh5 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
-                                 "--opt-notes-fn" "html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang" "--file" "lib/html5.aln") ""))
+                                 "--opt-notes-fn" "html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang" "--file" "lib/document_mods/html5.aln") ""))
          (df-sf (jp dir "deflate_ptw_pin.aln"))
          (df-air (jp dir "deflate_ptw_pin.airl"))
          (_wd (write-file df-sf "(import deflate :as z)\n(def main () -> i64 (len (z/zlib-compress-level \"hello world hello world\" 6)))\n"))

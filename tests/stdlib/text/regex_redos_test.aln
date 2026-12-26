@@ -1,4 +1,4 @@
-;;; tests/stdlib/text/regex_redos_test.aln -- Wall-clock ReDoS guard for lib/regex.aln (run with --strict-types --caps io)
+;;; tests/stdlib/text/regex_redos_test.aln -- Wall-clock ReDoS guard for lib/regex_mods/regex.aln (run with --strict-types --caps io)
 ;;;
 ;;; Times the classic catastrophic-backtracking patterns ((a+)+b, (a|aa)+b, (a*)*b, a?^30 a^30 and friends) on
 ;;; 5000-byte inputs, where a backtracking engine needs exponential time, and requires each to finish in under

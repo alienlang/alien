@@ -1,4 +1,4 @@
-;;; tests/stdlib/text/regex_test.aln -- Pure regression suite for lib/regex.aln (run with --strict-types --caps none)
+;;; tests/stdlib/text/regex_test.aln -- Pure regression suite for lib/regex_mods/regex.aln (run with --strict-types --caps none)
 ;;;
 ;;; Covers every construct (literals, escapes, classes, anchors, alternation, groups, greedy and lazy repeats,
 ;;; inline flags), Perl/Python leftmost-first capture semantics including empty loop iterations, zero-length match

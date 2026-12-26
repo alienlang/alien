@@ -304,7 +304,7 @@
                "check_pre_push --staged rejects lookalike docs/agent-roles-x/ subfolder" f6)))
     f7))
 
-;; Round-3 hardening tests: os_unified_extract tamper, unguarded check-foo-extraction.aln, fast lib/toml.aln
+;; Round-3 hardening tests: os_unified_extract tamper, unguarded check-foo-extraction.aln, fast unrelated library file
 ;; skip (< 1.5s), and --verify-affected-lean axiom rejection before lean execution.
 (def- run-round3-hardening-checks ((wt str) (base-sha str) (runner str)
                                    (no-lean-env (list (pair str (? str)))) (fails i64))
@@ -331,15 +331,15 @@
          (r-cs (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (f2 (chk (rejected-with-p r-cs "check-foo-extraction.aln")
                "check_pre_push --staged fails closed on unguarded check-foo-extraction.aln" f1))
-         ;; 3. Unrelated lib/toml.aln edit skips full detached worktree via --has-triggers (rc=3) + check_pre_push passes
+         ;; 3. Unrelated edit of lib/result_io.aln (a file outside topic folders, where every path is a trigger) skips full detached worktree via --has-triggers (rc=3) + check_pre_push passes
          (_r3 (git-in wt (list "reset" "--hard" "-q" base-sha)))
-         (tm-p (sh/path-join wt "lib/toml.aln"))
+         (tm-p (sh/path-join wt "lib/result_io.aln"))
          (_wtm (write-file tm-p (cat (sh/read-file-or tm-p "") ";; harmless test comment\n")))
-         (_stm (git-in wt (list "add" "lib/toml.aln")))
-         (r-ht (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--has-triggers" "--files" "lib/toml.aln")))
+         (_stm (git-in wt (list "add" "lib/result_io.aln")))
+         (r-ht (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--has-triggers" "--files" "lib/result_io.aln")))
          (r-tm (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (f3 (chk (and (fx= (at r-ht 0) 3) (fx= (at r-tm 0) 0))
-               "unrelated lib/toml.aln returns --has-triggers rc=3 (skips detached worktree) and check_pre_push --staged passes" f2))
+               "unrelated lib/result_io.aln returns --has-triggers rc=3 (skips detached worktree) and check_pre_push --staged passes" f2))
          ;; 4. --verify-affected-lean rejects injected `axiom` via --scan-lean-file BEFORE invoking lean (even with --lean /bin/true)
          (_r4 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (u64-p (sh/path-join wt "bench/u64/U64AluProofs.lean"))

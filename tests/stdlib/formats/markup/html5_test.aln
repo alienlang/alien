@@ -1,5 +1,5 @@
 ;;; tests/stdlib/formats/markup/html5_test.aln -- Pure conformance suite for the WHATWG HTML5 parser, serializer, DOM API, CSS
-;;; selector engine and allowlist sanitizer (lib/html5*.aln and lib/css_selector*.aln).
+;;; selector engine and allowlist sanitizer (lib/document_mods/html5*.aln and lib/document_mods/css_selector*.aln).
 ;;;
 ;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K and aarch64-linux (qemu-aarch64). Expected tree
 ;;; serializations, fragment results, document modes and selector matches come from independent implementations

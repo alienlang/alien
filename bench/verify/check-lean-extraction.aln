@@ -2444,7 +2444,7 @@
   (let* ((mf (full-manifest))
          (sel-wire (select-entries root mf (list "lib/wasm_checked.aln") nil))
          (sel-codec (select-entries root mf (list "lib/codec_emit.aln") nil))
-         (sel-none (select-entries root mf (list "docs/cli-and-tooling.md" "lib/toml.aln") nil))
+         (sel-none (select-entries root mf (list "docs/cli-and-tooling.md" "lib/document_mods/toml.aln") nil))
          (sel-glob (select-entries root mf (list "tools/lean/prelude/xa_lean_prelude.aln") nil))
          (sel-tr-ext (select-entries root mf (list "tools/lean/prelude/xa_lean_prelude.aln") t))
          (sel-br (select-entries root mf (list "lib/browser/dom.aln") nil))

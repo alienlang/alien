@@ -1,5 +1,5 @@
 ;;; tests/stdlib/checked/pdf_checked_test.aln -- ISO 32000 PDF 1.0-2.0 Checked Codec
-;;; Classic Framing Validator, Canonical Minimal PDF 1.4 Encoder, lib/pdf_write + lib/pdf_read
+;;; Classic Framing Validator, Canonical Minimal PDF 1.4 Encoder, lib/document_mods/pdf_write + lib/document_mods/pdf_read
 ;;; Bidirectional Interop, Zero-Alloc Reuse & Multi-Target Test Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
@@ -19,7 +19,7 @@
 (def- str-to-u8 ((s str)) -> u8-vec
   (str-to-u8-loop s (fx- (len s) 1) (u8-vec-make (len s) 0)))
 
-;; Convert u8-vec[pos..end) to binary string for lib/pdf_read.aln interop.
+;; Convert u8-vec[pos..end) to binary string for lib/document_mods/pdf_read.aln interop.
 (def- u8-to-str-loop ((buf u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
   (if (fx>= i end)
     (strbuf-to-str sb)
@@ -320,7 +320,7 @@
       (fx= (val-str act-js1 0) (len act-js1))
       (fx= (val-str safe-tok 14) (len safe-tok)))))
 
-;; Test encoder canaries (0xAA-filled non-zero wp, untouched on -1/-12) & bidirectional lib/pdf_read + lib/pdf_write interop.
+;; Test encoder canaries (0xAA-filled non-zero wp, untouched on -1/-12) & bidirectional lib/document_mods/pdf_read + lib/document_mods/pdf_write interop.
 (def- test-encoder-and-interop () -> bool
   (let* ((sz (pc/pdf-encode-minimal-size))
          ;; -1 and -12 checks leave 0xAA buffer completely untouched
@@ -344,12 +344,12 @@
                        (fx= (i64-vec-ref m 7) 1)
                        (fx= (i64-vec-ref m 8) 4)
                        (fx= (i64-vec-ref m 9) 14)))
-         ;; Round-trip minimal PDF through lib/pdf_read.aln (open-strict + page-count == 1)
+         ;; Round-trip minimal PDF through lib/document_mods/pdf_read.aln (open-strict + page-count == 1)
          (min-str (u8-to-str buf 17 (fx+ 17 sz)))
          (rd-min-ok (match (rd/open-strict min-str (po/default-limits))
                       ((res/Ok doc) (match (rd/page-count doc) ((res/Ok c) (fx= c 1)) ((res/Err _) nil)))
                       ((res/Err _) nil)))
-         ;; Bidirectional interop: generate real 2-page PDF with lib/pdf_write.aln, validate with pdf_checked (flags=14)
+         ;; Bidirectional interop: generate real 2-page PDF with lib/document_mods/pdf_write.aln, validate with pdf_checked (flags=14)
          (pw-res (pw/render
                    (->> (pw/new-writer)
                         (pw/set-info "Title" "Checked Interop")
@@ -666,7 +666,7 @@
       (fx= (val-str prev-junk 6) -5)
       (fx= (val-str prev-junk 14) -5))))
 
-;; Helpers to build large multi-KB real lib/pdf_write Flate-compressed PDFs (> 4 KB and > 16 KB)
+;; Helpers to build large multi-KB real lib/document_mods/pdf_write Flate-compressed PDFs (> 4 KB and > 16 KB)
 ;; without active content or /URI links so they must validate cleanly under flags 4/14/16/30.
 (def- write-flate-lines-loop ((p i64) (i i64) (n i64) (w pw/Writer)) -> pw/Writer
   (if (fx>= i n)
@@ -769,7 +769,7 @@
     (patch-bytes-at b7 (fx+ stream-off slen) tail)))
 
 ;; Compressed streams, malformed name prefixes and indirect trailer integers:
-;; - Real multi-KB (> 4 KB and > 16 KB) lib/pdf_write Flate-compressed PDFs pass under flags=14 & flags=16
+;; - Real multi-KB (> 4 KB and > 16 KB) lib/document_mods/pdf_write Flate-compressed PDFs pass under flags=14 & flags=16
 ;; - Synthetic 16 KB binary stream packed with /#00, /foo#zz, /#/benign passes under flags=4/14/16/30
 ;; - Negative malformed-# active/URI regressions: /JS#zz, /J#53#00, /URI#00, /x#/JS, /x#00/URI, /#/JS, /x#2/JS -> -10
 ;; - Direct-integer requirement: /Size 4 0 R (spaces, tabs/newlines, comments, end-of-dict) and
