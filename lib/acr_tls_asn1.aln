@@ -296,6 +296,8 @@
                (or eku-any (eku-has-oid ekus (xext/oid-eku-client-auth))))))))))
 
   ;; Opt-in strict X.509 certificate parser pre-validating ITU-T X.690 DER via Lean-verified asn1_checked.
+  ;; The pre-check covers the outer DER only. Extension values inside their OCTET STRINGs follow lib/x509_ext.aln, so
+  ;; untrimmed KeyUsage bits are accepted here; x509/x509-parse-strict rejects them.
   (def x509-parse-certificate-strict ((der str)) -> (? X509Certificate)
     (if (not (der-checked-ok der)) nil (x509-parse-certificate der)))
 
