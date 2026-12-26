@@ -5224,7 +5224,9 @@
                           "compiler/eval_test.aln" "compiler/sched_test.aln" "compiler/c11_test.aln" "compiler/lower_test.aln" "dsp/voice_alloc_test.aln" "compiler/manifest_test.aln" "compiler/wasm_test.aln"
                           "compiler/wasm_audit_test.aln" "compiler/w2_nodes_test.aln" "compiler/xfade_feedback_test.aln" "compiler/a64_enc_test.aln" "compiler/a64_test.aln" "compiler/a64_audit_test.aln"
                           "dsp/spectral_test.aln" "dsp/vad_test.aln" "dsp/ns_test.aln" "dsp/voice2_test.aln" "opt_p21_test.aln" "compiler/x64_enc_test.aln"
-                          "compiler/x64_audit_test.aln" "rnn_vad_test.aln"))))
+                          "compiler/x64_audit_test.aln" "rnn_vad_test.aln" "dsp/rnn_vad_ref_test.aln" "dsp/rnnoise_ref_test.aln" "dsp/voice_ref_test.aln" "dsp/spatial_ref_test.aln"
+                          "dsp/synth_ref_test.aln" "dsp/opus_frame_test.aln" "dsp/range_coder_test.aln" "compiler/regpool_test.aln" "compiler/gemv_ref_test.aln"
+                          "compiler/x64_coff_ref_test.aln"))))
     (sec "cose_checked" '((rat run-checked-codec "cose_checked" "tests/stdlib/net/cose_checked_test.aln" "COSE_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "multipart_checked" '((rat run-checked-codec "multipart_checked" "tests/stdlib/net/multipart_checked_test.aln"
                                  "MULTIPART_CHECKED_OK ALL_TESTS_PASSED")))

@@ -639,6 +639,37 @@
            (e (chk (and a-ok (fx= st1 1) (= cm1 0) nz (fx= st64 0)) "W1 cycle in-place + data64 reject")))
       (if (fx= e 0) (w1-cycle-loop p bl br cm (fx+ cyc 1)) 1))))
 
+;; Input frame i: a fixed zigzag with no short period.
+(def- fill-zigzag ((l int) (r int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-f32 l (fx* i 4) (f64- (f64/ (f64 (fxmod (fx* i 37) 101)) 101.0) 0.5))
+           (ffi-write-f32 r (fx* i 4) (f64- (f64/ (f64 (fxmod (fx* i 53) 103)) 103.0) 0.5))
+           (fill-zigzag l r (fx+ i 1) n))))
+(def- chan-at ((m int) (k i64)) -> int !ffi (ffi-ptr-add m (fx* k 1024)))
+;; Frames in which two stereo buffers have the same bits.
+(def- same-frames ((a int) (b int) (c int) (d int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc
+    (same-frames a b c d (fx+ i 1) n
+      (if (and (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 c (fx* i 4))) (fx= (ffi-read-u32 b (fx* i 4)) (ffi-read-u32 d (fx* i 4)))) (fx+ acc 1) acc))))
+;; Processes consecutive calls of the given sizes from frame i on, all in one activation.
+(def- calls ((p int) (sizes (list i64)) (i i64) (il int) (ir int) (ol int) (or-b int)) -> bool !ffi
+  (or (null sizes)
+      (let* ((n (car sizes)) (from (lambda ((b int)) -> int (+ b (fx* i 4)))))
+        (and (fx= (b-clap-proc-audio p n (funcall from il) (funcall from ir) (funcall from ol) (funcall from or-b) (ffi-null-ptr) 0) 1)
+             (calls p (cdr sizes) (fx+ i n) il ir ol or-b)))))
+(def- filtered ((p int) (sizes (list i64)) (il int) (ir int) (ol int) (or-b int)) -> bool !ffi
+  (let* ((a (b-clap-act p 48000.0 1 512)) (ok (calls p sizes 0 il ir ol or-b))) (b-clap-deact p) (and (fx= a 1) ok)))
+;; The kernel takes 128 frames at most, so the plugin cuts a longer call. It sounds the same as calls that need no cut.
+(def- w1-blocks ((p int)) -> i64 (!io !ffi)
+  (let ((m (c-calloc 2048 4)))
+    (if (= m 0) (chk nil "W1 blocks alloc")
+      (let* ((il (chan-at m 0)) (ir (chan-at m 1)) (l (chan-at m 2)) (r (chan-at m 3)) (l2 (chan-at m 4)) (r2 (chan-at m 5))
+             (_ (fill-zigzag il ir 0 256)) (short (filtered p (list 100 100 56) il ir l r)) (last (stereo-energy l r 200 256 0.0))
+             (long (filtered p (list 256) il ir l2 r2)) (n1 (same-frames l r l2 r2 0 256 0))
+             (_ (ffi-memset l2 0 2048)) (odd (filtered p (list 27 229) il ir l2 r2)) (n2 (same-frames l r l2 r2 0 256 0)))
+        (c-free m)
+        (chk (and short long odd (f64> last 0.01) (fx= n1 256) (fx= n2 256)) (cat "W1 long call in blocks: " (str n1) " and " (str n2) " of 256 frames"))))))
+
 ;; Verify W3 parameter slots 0..5 map to IDs 128..133.
 (def- check-w3-slots ((p int) (cp int) (idp int) (s i64)) -> bool !ffi
   (if (fx>= s 6)
@@ -683,7 +714,7 @@
              (p1 (b-clap-create h id0))
              (e1 (chk (and (equal id0 "org.alien.audio_rt.w1_biquad8") (not (= p1 0))
                            (fx= (b-clap-act p1 nan-v 1 512) 0) (fx= (b-clap-act p1 0.1 1 512) 0)) "W1 create + bad SR reject"))
-             (e2 (if (fx= e1 0) (w1-cycle-loop p1 bl br cm-p 0) 1))
+             (e2 (if (fx= e1 0) (fx+ (w1-cycle-loop p1 bl br cm-p 0) (w1-blocks p1)) 1))
              (_ (if (not (= p1 0)) (b-clap-destroy p1) 0))
              ;; W5 freeverb
              (id2 (b-clap-desc-id h 2))
@@ -743,6 +774,13 @@
                             (s3-4 (b-clap-proc-evs p3 bl br 0 0 0 0 0 0.0 0))
                             (e7 (chk (and (fx= s3-3 1) (= pm3 1) (fx= s3-4 1)
                                           (= (c-clap-pend-mask p3) 0) (= (c-clap-act-mask p3) 0)) "W3 Note Off @300 + drain"))
+                            ;; A Note Off past the 2,048 events that are looked at: every voice is let go, whatever the note
+                            (s3-5 (b-clap-proc-evs p3 bl br 1 1 0 100 60 0.9 0))
+                            (s3-6 (b-clap-proc-evs p3 bl br 4 2048 1 999 72 0.0 129))
+                            (pm-cap (c-clap-pend-mask p3))
+                            (s3-7 (b-clap-proc-evs p3 bl br 0 0 0 0 0 0.0 0))
+                            (e7b (chk (and (fx= s3-5 1) (fx= s3-6 1) (= pm-cap 1) (fx= s3-7 1)
+                                           (= (c-clap-pend-mask p3) 0) (= (c-clap-act-mask p3) 0)) "W3 Note Off past the scan limit"))
                             ;; Call 5: 64 voices + 10,000-event burst + 4 monotonic drain steps
                             (p64-ok (push-64-voices p3 bl br 0))
                             (am64 (c-clap-act-mask p3))
@@ -759,11 +797,33 @@
                             (race-st (b-clap-pause-race p3))
                             (_ (b-clap-destroy p3))
                             (e9 (chk (and (fx= snan 1) fin-ok (= am-rst 0) (= pm-rst 0) (fx= race-st 0)) "W3 NaN vel + reset + pause race")))
-                       (fx+ e4 (fx+ (fx+ e5 e6) (fx+ e7 (fx+ e8 e9)))))))))
+                       (fx+ e4 (fx+ (fx+ e5 e6) (fx+ (fx+ e7 e7b) (fx+ e8 e9)))))))))
              (_ (b-clap-close h))
              (fails (fx+ (fx+ e1 e2) (fx+ e3 w3-fails))))
         (c-free ir) (c-free il) (c-free br) (c-free bl) (c-free dv-p) (c-free cm-p) (c-free id-p) (c-free cnt-p)
         fails))))
+
+;; Runs n blocks without events. l and r end up with the last one.
+(def- run-blocks ((p int) (n i64) (l int) (r int)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (b-clap-proc-evs p l r 0 0 0 0 0 0.0 0) 1) (run-blocks p (fx- n 1) l r))))
+;; Slots 0 and 1 are the pitches of the first two voices. Both voices start, and both pitches change n blocks later, or, when the queue refuses
+;; events for these n blocks, before them. Three more blocks follow.
+(def- pitches ((p int) (a f64) (b f64)) -> bool !ffi (and (fx= (c-clap-set-off p 0 a) 1) (fx= (c-clap-set-off p 1 b) 1)))
+(def- two-voices ((p int) (n i64) (refuse bool) (l int) (r int)) -> bool !ffi
+  (let* ((low (pitches p 0.01 0.01)) (on (and (fx= (b-clap-act p 48000.0 1 128) 1) (fx= (b-clap-proc-evs p l r 5 2 0 1 60 0.8 0) 1)))
+         (_ (b-set-fail-rp (if refuse 1 0))) (early (if refuse (pitches p 0.05 0.07) t)) (held (run-blocks p n l r)) (_ (b-set-fail-rp 0))
+         (late (if refuse t (pitches p 0.05 0.07))) (after (run-blocks p 3 l r)))
+    (b-clap-deact p)
+    (and low on early held late after)))
+;; Parameters set while the queue refuses events are kept, and take effect when it takes them again.
+(def- slots64-held ((p int)) -> i64 (!io !ffi)
+  (let ((m (c-calloc 1024 4)))
+    (if (= m 0) (chk nil "slots64 held alloc")
+      (let* ((l (chan-at m 0)) (r (chan-at m 1)) (l2 (chan-at m 2)) (r2 (chan-at m 3))
+             (late1 (two-voices p 1 nil l r)) (kept1 (two-voices p 1 t l2 r2)) (loud (stereo-energy l r 0 128 0.0)) (n1 (same-frames l r l2 r2 0 128 0))
+             (late2 (two-voices p 2 nil l r)) (kept2 (two-voices p 2 t l2 r2)) (n2 (same-frames l r l2 r2 0 128 0)))
+        (c-free m)
+        (chk (and late1 kept1 late2 kept2 (f64> loud 0.0001) (fx= n1 128) (fx= n2 128)) (cat "parameters kept through a full queue: " (str n1) " and " (str n2) " of 128 frames, energy " (str loud)))))))
 
 ;; Test B: Param slots 32..63 + forced ring_push_n error preserving mask + hostile streams.
 (def- test-clap-slots64-on ((dm int)) -> i64 (!io !ffi)
@@ -801,8 +861,10 @@
                  (g32b (b-clap-pget p 32 dv-p)) (v32b (ffi-read-f64 dv-p 0))
                  (e4 (chk (and (fx= hs0 0) (fx= hl0 0) (fx= hs1 0) (fx= hl1 0)
                                (fx= g32b 1) (f64-near v32b 0.11)) "hostile streams fail closed"))
-                 (_ (b-clap-deact p)) (_ (b-clap-destroy p))
-                 (fails (fx+ (fx+ e1 e2) (fx+ e3 e4))))
+                 (_ (b-clap-deact p))
+                 (e5 (slots64-held p))
+                 (_ (b-clap-destroy p))
+                 (fails (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) e5))))
             (c-free or-b) (c-free ol) (c-free dv-p)
             fails))))))
 

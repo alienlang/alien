@@ -1,0 +1,169 @@
+;;; tests/audio_rt/dsp/synth_ref_test.aln -- Synthesizer and effect nodes and MPE voice stamps against references
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/synth_ref_test.aln --run main -O2 --caps none --strict-types
+;;; Every reference is written from the equations of the node, with whole signals in memory in place of the rings:
+;;; 1. A wavetable voice over a random table reads two neighbours inside one frame, and mixes the frames on both sides of the morph position.
+;;; 2. Grains that run past their ring of 16,384 frames, over a sum of sines.
+;;; 3. The ladder with its loop solved to the end, from states at the edges of their range. No state leaves [-4, 4].
+;;; 4. The tape stage as two convolutions with the 31 listed taps, around the waveshaper at the double rate, and its 15 frames of delay.
+;;; 5. The shimmer delay with full feedback on a loud input. No feedback sample exceeds 0.92.
+;;; 6. MPE voice stamps count up to 2^50 without a reset, and a release only ends the voice that it was stamped for.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import ml.math_pure :as mp)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_synth_p3 :as syn)
+(import audio_rt.nodes_fx_p3 :as fx)
+(import audio_rt.midi_ump :as mu)
+(import audio_rt_ref_helpers :only (poke lcg noise-list f64v region start run-block out-chan near-abs))
+(import audio_rt_test_helpers :only (first-fail rep-f fabs))
+
+;; Parameter id gets the value v, for each pair in ps.
+(def- setp ((p sc/Program) (st sc/SchedState) (ps (list (pair i64 f64)))) -> sc/SchedState (if (null ps) st (setp p (cdr (sc/sched-param-set p st (car (car ps)) (cdr (car ps)))) (cdr ps))))
+;; Numbers i..i+n-1 of x.
+(def- part ((x f64-vec) (i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64-vec-ref x i) (part x (fx+ i 1) (fx- n 1)))))
+;; Runs whole blocks of 128 frames of the inputs and collects both outputs, first left then right.
+(def- collect ((p sc/Program) (st sc/SchedState) (xs (list f64-vec)) (k i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= k n) out
+    (let ((o (run-block p st (parts xs (fx* 128 k)) 128)))
+      (collect p (sc/schedout-state o) xs (fx+ k 1) n (put-all (car (cdr (sc/schedout-outs o))) (fx+ (fx* 128 n) (fx* 128 k)) (put-all (car (sc/schedout-outs o)) (fx* 128 k) out))))))
+(def- parts ((xs (list f64-vec)) (i i64)) -> (list (list f64)) (if (null xs) nil (cons (part (car xs) i 128) (parts (cdr xs) i))))
+(def- put-all ((xs (list f64)) (i i64) (out !f64-vec)) -> !f64-vec (if (null xs) out (put-all (cdr xs) (fx+ i 1) (f64-vec-set out i (car xs)))))
+;; Largest distance of two signals from frame i up.
+(def- gap ((x f64-vec) (y f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (f64-vec-len x)) acc (let ((d (fabs (f64- (f64-vec-ref x i) (f64-vec-ref y i))))) (gap x y (fx+ i 1) (if (f64< d acc) acc d)))))
+;; x at i, or 0 before its start.
+(def- at0 ((x f64-vec) (i i64)) -> f64 (if (fx< i 0) 0.0 (f64-vec-ref x i)))
+
+;; ---- 1. Wavetable ----
+
+;; Sound of frame i for a voice that moves by 11/1024 of a period: entry j of table frame f and its right neighbour, by the fraction.
+(def- read-frame ((tb f64-vec) (f i64) (i i64)) -> f64
+  (let* ((q (fxmod (fx* 11 i) 1024)) (j (fx/ q 4)) (fr (f64/ (f64 (fxmod q 4)) 4.0)) (a (f64-vec-ref tb (fx+ (fx* 256 f) j))) (b (f64-vec-ref tb (fx+ (fx* 256 f) (fxmod (fx+ j 1) 256))))) (f64+ a (f64* fr (f64- b a)))))
+(def- wave-ok ((out f64-vec) (scale f64) (tb f64-vec) (f i64) (m f64) (i i64)) -> bool
+  (or (fx>= i 384)
+    (let* ((a (read-frame tb f i)) (b (read-frame tb (if (fx= f 7) 7 (fx+ f 1)) i))) (and (near-abs (f64-vec-ref out i) (f64* scale (f64+ a (f64* m (f64- b a)))) 0.000003) (wave-ok out scale tb f m (fx+ i 1))))))
+;; Voice v alone, at morph position f + m. A table of ones gives the level of the voice.
+(def- wave ((v i64) (f i64) (m f64)) -> bool
+  (let* ((p (syn/wt-synth-program (fx= (fxand v 1) 0))) (st (setp p (start p 48000) (list (cons v 0.0107421875) (cons (fx+ 8 v) 1.0) (cons 16 (f64+ (f64 f) m)) (cons 17 1.0) (cons 19 1.0)))) (tb (car (noise-list 2048 0.9 (fx+ 40 v) nil)))
+         (one (collect p (cdr (sc/sched-table-set p st 0 (rep-f 2048 1.0 nil))) nil 0 1 (f64-vec-make 256 0.0))) (out (collect p (cdr (sc/sched-table-set p st 0 tb)) nil 0 3 (f64-vec-make 768 0.0))))
+    (and (f64> (f64-vec-ref one 0) 0.01) (wave-ok out (f64-vec-ref one 0) (f64v tb) f m 0))))
+(def- t-wave () -> bool (and (wave 0 0 0.0) (wave 3 2 0.5) (wave 4 6 0.75) (wave 6 7 0.0) (wave 7 3 0.25) (wave 1 5 0.9)))
+
+;; ---- 2. Grains ----
+
+;; Input frame i: three sines, slow enough that neighbours in the ring are close.
+(def- hum ((i i64)) -> f64 (let ((x (f64 i))) (f64+ (f64* 0.5 (mp/sin (f64* 0.0123 x))) (f64+ (f64* 0.3 (mp/sin (f64* 0.0311 x))) (f64* 0.2 (mp/sin (f64* 0.0043 x)))))))
+(def- hums ((i i64) (n i64) (out !f64-vec)) -> f64-vec (if (fx>= i n) out (hums (fx+ i 1) n (f64-vec-set out i (hum i)))))
+;; What stands at place q of the ring once frame i is written.
+(def- ring ((x f64-vec) (i i64) (q i64)) -> f64 (at0 x (fx- i (fxmod (fx+ 32768 (fx- (fxmod i 16384) (fxmod q 16384))) 16384))))
+;; Grain born at frame b, at age a: 64 frames back, then forward by 3/2 per frame, under a Hann window over its 1024 frames.
+(def- grain ((x f64-vec) (b i64) (a i64)) -> f64
+  (let* ((h (fx+ (fx* 2 (fx+ 16384 (fx- (fxmod b 16384) 64))) (fx* 3 a))) (q (fx/ h 2)) (fr (if (fx= (fxand h 1) 1) 0.5 0.0)) (s0 (ring x (fx+ b a) q)) (s1 (ring x (fx+ b a) (fx+ q 1))))
+    (f64* (f64+ s0 (f64* fr (f64- s1 s0))) (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.283185307179586 (f64 a)) 1024.0)))))))
+;; Grains start every 257 frames. The sum of both sides does not depend on where they are panned.
+(def- cloud ((x f64-vec) (i i64) (b i64) (acc f64)) -> f64 (if (or (fx< b 0) (fx>= (fx- i b) 1024)) acc (cloud x i (fx- b 257) (f64+ acc (grain x b (fx- i b))))))
+(def- cloud-ok ((out f64-vec) (x f64-vec) (n i64) (i i64)) -> bool
+  (or (fx>= i n) (and (near-abs (f64+ (f64-vec-ref out i) (f64-vec-ref out (fx+ n i))) (f64* 0.5 (cloud x i (fx* 257 (fx/ i 257)) 0.0)) 0.0002) (cloud-ok out x n (fx+ i 1)))))
+(def- t-grains () -> bool
+  (let* ((p (syn/granular-program t)) (n 17920) (x (hums 0 n (f64-vec-make n 0.0))) (st (setp p (start p 48000) (list (cons 0 4.0) (cons 1 1024.0) (cons 2 1.5) (cons 3 0.0) (cons 4 1.0)))))
+    (cloud-ok (collect p st (list x x) 0 140 (f64-vec-make 35840 0.0)) x n 0)))
+
+;; ---- 3. Ladder ----
+
+(def- clamp ((x f64) (m f64)) -> f64 (cond ((f64> x m) m) ((f64< x (f64- 0.0 m)) (f64- 0.0 m)) (t x)))
+;; The rational tanh of the nodes: z (27 + z^2) / (27 + 9 z^2) on [-3, 3].
+(def- soft ((x f64)) -> f64 (let* ((z (clamp x 3.0)) (q (f64* z z))) (f64/ (f64* z (f64+ 27.0 q)) (f64+ 27.0 (f64* 9.0 q)))))
+;; Input u of the first stage: the root of u + k (G^4 soft(u) + s) = x, by halving. The left side rises with u.
+(def- root ((k f64) (g4 f64) (s f64) (x f64) (a f64) (b f64) (n i64)) -> f64
+  (let ((u (f64* 0.5 (f64+ a b))))
+    (cond
+      ((fx= n 0) u)
+      ((f64< (f64+ u (f64* k (f64+ (f64* g4 (soft u)) s))) x)
+       (root k g4 s x u b (fx- n 1)))
+      (t (root k g4 s x a u (fx- n 1))))))
+;; Next states and output of one frame. s holds the four states, and the output comes fifth.
+(def- ladder-step ((s f64-vec) (g f64) (k f64) (x f64)) -> f64-vec
+  (let* ((s0 (f64-vec-ref s 0)) (s1 (f64-vec-ref s 1)) (s2 (f64-vec-ref s 2)) (s3 (f64-vec-ref s 3)) (sum (f64* (f64- 1.0 g) (f64+ s3 (f64* g (f64+ s2 (f64* g (f64+ s1 (f64* g s0)))))))) (u (root k (f64* (f64* g g) (f64* g g)) sum x -3.0 3.0 40)))
+    (stages s g 0 (soft u) (f64-vec-make 5 0.0))))
+(def- stages ((s f64-vec) (g f64) (i i64) (in f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 4) (f64-vec-set out 4 in)
+    (let* ((v (f64* g (f64- in (f64-vec-ref s i)))) (y (clamp (f64+ v (f64-vec-ref s i)) 4.0))) (stages s g (fx+ i 1) y (f64-vec-set out i (clamp (f64+ y v) 4.0))))))
+;; Frame by frame, from the shipped state each time, so that errors do not add up. Returns the largest one.
+(def- ladder-run ((p sc/Program) (st sc/SchedState) (g f64) (k f64) (xs (list f64)) (worst f64)) -> f64
+  (if (null xs) worst
+    (let* ((z (region st "zdf_st")) (r (ladder-step (f64v (list (f64-vec-ref z 1) (f64-vec-ref z 5) (f64-vec-ref z 9) (f64-vec-ref z 13))) g k (car xs))) (o (run-block p st (list (list 0.0) (list (car xs))) 1)) (z1 (region (sc/schedout-state o) "zdf_st"))
+           (d (gap (f64v (list (f64-vec-ref z1 1) (f64-vec-ref z1 5) (f64-vec-ref z1 9) (f64-vec-ref z1 13) (f64-vec-ref (out-chan o 1) 0))) r 0 worst)))
+      (if (f64> (gap z1 (f64-vec-make 16 0.0) 0 0.0) 4.0) 100.0 (ladder-run p (sc/schedout-state o) g k (cdr xs) d)))))
+;; Cutoff and resonance, with states at both ends and beyond, and input of the given size.
+(def- ladder ((hz f64) (k f64) (size f64) (sts (list f64)) (tol f64)) -> bool
+  (let* ((p (fx/zdf-ladder-program t)) (w (f64/ (f64* 3.141592653589793 hz) 48000.0)) (tn (f64/ (mp/sin w) (mp/cos w))) (st (setp p (start p 48000) (list (cons 0 hz) (cons 1 k) (cons 2 1.0) (cons 3 1.0)))))
+    (f64< (ladder-run p (pokes st 1 sts) (f64/ tn (f64+ 1.0 tn)) k (car (noise-list 60 size 17 nil)) 0.0) tol)))
+(def- pokes ((st sc/SchedState) (i i64) (xs (list f64))) -> sc/SchedState (if (null xs) st (pokes (poke st "zdf_st" i (list (car xs))) (fx+ i 4) (cdr xs))))
+(def- t-ladder () -> bool
+  (and (ladder 1200.0 1.5 1.0 (list 0.0 0.0 0.0 0.0) 0.00001) (ladder 300.0 1.0 1.0 (list 4.0 -4.0 3.5 -3.5) 0.00001) (ladder 9000.0 3.85 2.5 (list 0.5 -0.5 0.25 0.125) 0.00001) (ladder 18000.0 0.0 3.9 (list 4.0 -4.0 4.0 -4.0) 0.00001) (ladder 18000.0 0.5 3.9 (list -4.0 4.0 -4.0 4.0) 0.00001)))
+
+;; ---- 4. Tape ----
+
+;; Sum of h[j] x[m - j] at the double rate. up reads the input there, which is 0 between frames.
+(def- fir ((h f64-vec) (up bool) (x f64-vec) (m i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j 31) acc
+    (let ((i (fx- m j))) (fir h up x m (fx+ j 1) (f64+ acc (f64* (f64-vec-ref h j) (if up (if (fx= (fxand i 1) 0) (at0 x (fx/ (if (fx< i 0) -2 i) 2)) 0.0) (at0 x i))))))))
+;; Shaped signal at the double rate: drive 3, bias 0.2, level at rest removed. Before the start it is at rest.
+(def- shaped ((h f64-vec) (x f64-vec) (m i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= m n) out (shaped h x (fx+ m 1) n (f64-vec-set out m (f64- (soft (f64+ 0.2 (f64* 3.0 (f64* 2.0 (fir h t x m 0 0.0))))) (soft 0.2))))))
+;; Down to the single rate, through the DC blocker y' = v' - v + 0.995 y, and mixed 3 to 1 with the input 15 frames back.
+(def- tape-ok ((h f64-vec) (x f64-vec) (w f64-vec) (out f64-vec) (i i64) (v f64) (y f64)) -> bool
+  (or (fx>= i 384)
+    (let* ((v1 (fir h nil w (fx* 2 i) 0 0.0)) (y1 (f64+ (f64- v1 v) (f64* 0.995 y))))
+      (and (near-abs (f64-vec-ref out (fx+ 384 i)) (f64+ (f64* 0.75 y1) (f64* 0.25 (at0 x (fx- i 15)))) 0.00002) (tape-ok h x w out (fx+ i 1) v1 y1)))))
+(def- t-tape ((fused bool)) -> bool
+  (let* ((p (fx/tape-sat-program fused)) (x (f64v (car (noise-list 384 1.2 23 nil)))) (h (f64v (fx/tape-sat-hb31-coeffs))) (st (setp p (start p 48000) (list (cons 0 3.0) (cons 1 0.2) (cons 2 0.75) (cons 3 1.0)))))
+    (and (fx= (sc/program-latency p) 15) (tape-ok h x (shaped h x 0 768 (f64-vec-make 768 0.0)) (collect p st (list (f64v (rep-f 384 0.0 nil)) x) 0 3 (f64-vec-make 768 0.0)) 0 0.0 0.0))))
+
+;; ---- 5. Shimmer ----
+
+;; All signals of both sides in one map, by signal number and frame: 0 delay line, 1 tap, 2 to 5 inside the allpass sections. Side 1 adds 8.
+(type Sig (map i64 f64))
+(def- sig ((m Sig) (k i64) (i i64)) -> f64 (if (fx< i 0) 0.0 (or (get m (fx+ (fx* 8192 k) i)) 0.0)))
+(def- keep ((m Sig) (k i64) (i i64) (x f64)) -> Sig (put m (fx+ (fx* 8192 k) i) x))
+;; An octave up: two readers of the tap signal that run towards the present and restart every 1024 frames, half a turn apart. Their Hann
+;; weights add up to 1 and change every four frames.
+(def- octave ((m Sig) (c i64) (i i64)) -> f64
+  (let* ((a (fxmod i 1024)) (b (fxmod (fx+ a 512) 1024)) (w (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.283185307179586 (f64 (fx/ a 4))) 256.0))))))
+    (f64+ (f64* w (sig m (fx+ c 1) (fx- i (fx- 1024 a)))) (f64* (f64- 1.0 w) (sig m (fx+ c 1) (fx- i (fx- 1024 b)))))))
+;; Allpass sections with gain 1/2 from signal k up: y = b - x/2 goes on, x + y/2 into the line. Returns the sound and the signals.
+(def- allpass ((m Sig) (k i64) (i i64) (ds (list i64)) (x f64)) -> (pair f64 Sig)
+  (if (null ds) (cons x m) (let ((y (f64- (sig m k (fx- i (car ds))) (f64* 0.5 x)))) (allpass (keep m k i (f64+ x (f64* 0.5 y))) (fx+ k 1) i (cdr ds) y))))
+;; Wet sound of the side with signals from c, whose tap is d frames back: 45 parts of the diffused octave and 55 of the tap.
+(def- wet ((m Sig) (c i64) (i i64) (d i64) (ds (list i64))) -> (pair f64 Sig)
+  (let* ((tap (sig m c (fx- i d))) (m1 (keep m (fx+ c 1) i tap)) (r (allpass m1 (fx+ c 2) i ds (octave m1 c i)))) (cons (f64+ (f64* 0.45 (car r)) (f64* 0.55 tap)) (cdr r))))
+;; Each line gets its input and 0.92 times the limited sound of the other side. The output is half wet and half dry. hot counts feedback
+;; close to its bound.
+(def- shimmer-ok ((m Sig) (x f64-vec) (out f64-vec) (n i64) (i i64) (hot i64)) -> i64
+  (if (fx>= i n) hot
+    (let* ((l (wet m 0 i 1500 (list 211 317 439 563))) (r (wet (cdr l) 8 i 1125 (list 227 331 457 577))) (xi (f64-vec-ref x i)) (fl (f64* 0.92 (soft (car r)))) (fr (f64* 0.92 (soft (car l)))))
+      (if (and (near-abs (f64-vec-ref out i) (f64* 0.5 (f64+ (car l) xi)) 0.0005) (near-abs (f64-vec-ref out (fx+ n i)) (f64* 0.5 (car r)) 0.0005))
+        (shimmer-ok (keep (keep (cdr r) 0 i (f64+ xi fl)) 8 i fr) x out n (fx+ i 1) (if (f64> (fabs fr) 0.9) (fx+ hot 1) hot)) -1))))
+;; The knob for feedback is set to 5 behind the parameter's own limits.
+(def- t-shimmer () -> bool
+  (let* ((p (fx/shimmer-delay-program t)) (n 5120) (x (f64v (car (noise-list n 3.9 77 nil))))
+         (st (poke (setp p (start p 48000) (list (cons 0 240.0) (cons 1 0.125) (cons 3 0.45) (cons 4 0.5) (cons 5 0.75))) "g_params" 2 (list 5.0))))
+    (fx> (shimmer-ok (map) x (collect p st (list x (f64v (rep-f n 0.0 nil))) 0 40 (f64-vec-make 10240 0.0)) n 0 0) 100)))
+
+;; ---- 6. Voice stamps ----
+
+;; Two voices whose slots and clock stand at the given numbers.
+(def- voices ((gen i64) (clock i64)) -> mu/MpeAlloc
+  (let ((s (mu/make-mpeslot nil 0 0 -1 0.0 gen 0 0.0 0.0 0.0)) (z (rep-f 16 0.0 nil))) (mu/make-mpealloc (list s s) 2 clock 15 0 z z z 0)))
+;; A note on these voices gets the stamp want, with resets so far. A release with the stamp before it does nothing, one with its own ends it.
+(def- stamped ((gen i64) (clock i64) (want i64) (resets i64)) -> bool
+  (let* ((r (mu/mpe-note-on (voices gen clock) 0 1 64 1.0)) (st (car r)) (cmd (nth (fx- (len (cdr r)) 1) (cdr r))))
+    (match cmd
+      ((mu/VoiceTrigger i g _ _ _ _ _)
+       (and (fx= g want) (fx= (mu/mpealloc-rollovers st) resets) (fx= (len (cdr r)) (fx+ 1 resets)) (null (cdr (mu/mpe-apply-release st (mu/VoiceRelease i (fx- g 1))))) (cdr (mu/mpe-apply-release st (mu/VoiceRelease i g)))))
+      (_ nil))))
+(def- t-stamps () -> bool
+  (let ((top 1125899906842624)) (and (stamped 7 3 8 0) (stamped (fx- top 1) 3 top 0) (stamped 7 (fx- top 1) 8 0) (stamped top 3 1 1) (stamped 7 top 1 1))))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64 (first-fail (list (t-wave) (t-grains) (t-ladder) (and (t-tape t) (t-tape nil)) (t-shimmer) (t-stamps)) 1))

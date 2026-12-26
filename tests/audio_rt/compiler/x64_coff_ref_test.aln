@@ -1,0 +1,129 @@
+;;; tests/audio_rt/compiler/x64_coff_ref_test.aln -- Verdicts of the Windows object auditor at the edges of its rules
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/compiler/x64_coff_ref_test.aln --run main -O2 --caps none --strict-types
+;;; Each case writes a short instruction sequence over a span of a real function in an emitted object and asks for one complaint. Every rule has
+;;; the last sequence it accepts next to the first one it refuses, so a rule that is one off, or missing, changes an answer.
+;;; 1. Stores and addresses against the slab: the 264-byte header, the end of the slab, a pointer that moved.
+;;; 2. Flags: a parity branch needs a float compare before it, with nothing in between.
+;;; 3. Signed division behind its guards for zero and for the smallest number over -1.
+;;; 4. Unwind table relocations, by type and by count, and jumps into the prologue.
+;;; 5. The emitter refuses a stack frame over 4080 bytes.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import result :as res)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+(import audio_rt.fft_common :as fc)
+(import audio_rt.layout :as lay)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.x64_dec :as dec)
+(import audio_rt.x64_obj_coff_dec :as cd)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.x64_audit :as au)
+(import audio_rt_test_helpers :only (first-fail))
+
+;; An object, its decoded form, and the span of one function to write over: offset in the code and size.
+(struct Site (bs str) (obj cd/CoffDecObj) (insns (list dec/DecInsn)) (at i64) (size i64))
+
+(def- bytes ((xs (list i64)) (sb !strbuf)) -> str (if (null xs) (strbuf-to-str sb) (bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+;; The four bytes of a 32-bit number.
+(def- w32 ((v i64)) -> (list i64) (list (fxand v 255) (fxand (fxshr v 8) 255) (fxand (fxshr v 16) 255) (fxand (fxshr v 24) 255)))
+(def- nops ((n i64)) -> (list i64) (if (fx<= n 0) nil (cons 144 (nops (fx- n 1)))))
+(def- cat-all ((xss (list (list i64)))) -> (list i64) (if (null xss) nil (append (car xss) (cat-all (cdr xss)))))
+(def- put-at ((bs str) (off i64) (rep str)) -> str (cat (sub bs 0 off) (cat rep (sub bs (fx+ off (len rep)) (len bs)))))
+
+(def- the-obj ((bs str)) -> cd/CoffDecObj (match (cd/decode-x64-coff bs) ((res/Ok o) o) ((res/Err m) (error m))))
+(def- the-insns ((o cd/CoffDecObj) (lo i64) (hi i64)) -> (list dec/DecInsn) (match (dec/decode-span (cd/coffdecobj-text o) lo hi (dec/MODE-DIRECT)) ((res/Ok i) i) ((res/Err m) (error m))))
+(def- the-coff ((p sc/Program)) -> str (match (ex64/emit-x64-coff p) ((res/Ok b) b) ((res/Err m) (error m))))
+(def- sym-at ((ss (list cd/CoffDecSym)) (nm str)) -> i64 (cond ((null ss) (error nm)) ((equal (cd/coffdecsym-name (car ss)) nm) (cd/coffdecsym-val (car ss))) (t (sym-at (cdr ss) nm))))
+(def- end-of ((rs (list cd/CoffPdataRec)) (lo i64)) -> i64 (cond ((null rs) (error "no unwind record")) ((fx= (cd/coffpdatarec-begin (car rs)) lo) (cd/coffpdatarec-end (car rs))) (t (end-of (cdr rs) lo))))
+;; Bytes of instructions i on that hold no return and no address relative to the instruction, once there are need of them, else -1.
+(def- clean ((insns (list dec/DecInsn)) (need i64) (acc i64)) -> i64
+  (cond ((fx>= acc need) acc) ((null insns) -1)
+        ((or (fx= (dec/decinsn-op (car insns)) (dec/OP-RET)) (and (dec/decinsn-has-mem (car insns)) (fx= (dec/decinsn-mem-base (car insns)) -2))) -1)
+        (t (clean (cdr insns) need (fx+ acc (dec/decinsn-len (car insns)))))))
+(def- drop ((xs (list dec/DecInsn)) (n i64)) -> (list dec/DecInsn) (if (or (null xs) (fx= n 0)) xs (drop (cdr xs) (fx- n 1))))
+(def- find-span ((insns (list dec/DecInsn)) (need i64)) -> (pair i64 i64)
+  (if (null insns) (error "no span") (let ((n (clean insns need 0))) (if (fx> n 0) (cons (dec/decinsn-off (car insns)) n) (find-span (cdr insns) need)))))
+;; A site of at least need bytes in the function with the given suffix, after skip instructions.
+(def- site ((p sc/Program) (sfx str) (skip i64) (need i64)) -> Site
+  (let* ((bs (the-coff p)) (o (the-obj bs)) (lo (sym-at (cd/coffdecobj-syms o) (cat (ir/kernel-name (sc/program-kernel p)) sfx))) (insns (the-insns o lo (end-of (cd/coffdecobj-pdata-recs o) lo))) (sp (find-span (drop insns skip) need)))
+    (make-Site bs o insns (car sp) (cdr sp))))
+(def- section ((ss (list cd/CoffDecSec)) (nm str)) -> cd/CoffDecSec (cond ((null ss) (error nm)) ((equal (cd/coffdecsec-name (car ss)) nm) (car ss)) (t (section (cdr ss) nm))))
+(def- says ((errs (list str)) (msg str)) -> bool (and (not (null errs)) (or (fx>= (string-find (car errs) msg 0) 0) (says (cdr errs) msg))))
+;; Is the complaint raised about code written at the site?
+(def- raised ((p sc/Program) (st Site) (msg str) (code (list i64))) -> bool
+  (if (fx> (len code) (Site-size st)) (error "code too long for its site")
+    (says (au/audit-x64-coff p (put-at (Site-bs st) (fx+ (cd/coffdecsec-raw-ptr (section (cd/coffdecobj-secs (Site-obj st)) ".text")) (Site-at st)) (bytes (append code (nops (fx- (Site-size st) (len code)))) (strbuf-new 64)))) msg)))
+
+;; ---- 1. Slab ----
+
+;; lea rcx,[rbx+d], lea rcx,[rbx+rax+d], mov [rbx+d],eax, mov [rcx+d],eax and add rcx,d.
+(def- lea ((d i64)) -> (list i64) (append (list 72 141 139) (w32 d)))
+(def- lea-ix ((d i64)) -> (list i64) (append (list 72 141 140 3) (w32 d)))
+(def- sto-rbx ((d i64)) -> (list i64) (append (list 137 131) (w32 d)))
+(def- sto-rcx ((d i64)) -> (list i64) (append (list 137 129) (w32 d)))
+(def- add-rcx ((d i64)) -> (list i64) (append (list 72 129 193) (w32 d)))
+(def- slab-of ((p sc/Program) (sfx str)) -> bool
+  (let* ((st (site p sfx 12 21)) (n (lay/layout-slab-bytes (sc/program-layout p))) (no (lambda ((msg str) (code (list i64))) -> bool (raised p st msg code))))
+    (and (not (funcall no "[rbx]" (sto-rbx 264))) (funcall no "forbidden header store" (sto-rbx 260)) (funcall no "forbidden header store" (sto-rbx 263)) (not (funcall no "[rbx]" (sto-rbx (fx- n 4)))) (funcall no "out-of-slab [rbx] store" (sto-rbx (fx- n 3))) (funcall no "out-of-slab [rbx] store" (sto-rbx -4))
+         (not (funcall no "lea [rbx]" (lea 264))) (funcall no "header/oob lea [rbx]" (lea 263)) (not (funcall no "lea [rbx]" (lea (fx- n 1)))) (funcall no "header/oob lea [rbx]" (lea n)) (funcall no "header/oob lea [rbx]" (lea-ix 264))
+         (not (funcall no "store" (append (lea 264) (sto-rcx (fx- n 268))))) (funcall no "out-of-bounds slab-pointer store" (append (lea 264) (sto-rcx (fx- n 267)))) (funcall no "out-of-bounds slab-pointer store" (append (lea 264) (sto-rcx -4)))
+         (not (funcall no "store" (cat-all (list (lea 272) (add-rcx -8) (sto-rcx 0))))) (funcall no "unauthorized base-reg store" (cat-all (list (lea 272) (add-rcx -9) (sto-rcx 9))))
+         (not (funcall no "store" (cat-all (list (lea 264) (add-rcx (fx- n 268)) (sto-rcx 0))))) (funcall no "out-of-bounds slab-pointer store" (cat-all (list (lea 264) (add-rcx (fx- n 267)) (sto-rcx 0)))) (funcall no "unauthorized base-reg store" (cat-all (list (lea 264) (add-rcx (fx- n 264)) (sto-rcx 0)))))))
+
+;; ---- 2. Flags ----
+
+;; vucomiss xmm0,xmm0; cmp ecx,0; add ecx,1; jmp and jp over n bytes.
+(def- fcmp () -> (list i64) (list 197 248 46 192))
+(def- icmp () -> (list i64) (list 131 249 0))
+(def- bump () -> (list i64) (list 131 193 1))
+(def- jump ((n i64)) -> (list i64) (cons 233 (w32 n)))
+(def- jp ((n i64)) -> (list i64) (append (list 15 138) (w32 n)))
+(def- ja ((n i64)) -> (list i64) (append (list 15 135) (w32 n)))
+(def- t-flags ((p sc/Program)) -> bool
+  (let* ((st (site p "_process" 32 21)) (bad (lambda ((codes (list (list i64)))) -> bool (raised p st "EFLAGS clobbered" (cat-all codes)))))
+    (and (not (funcall bad (list (fcmp) (jp 0)))) (not (funcall bad (list (icmp) (ja 0)))) (not (funcall bad (list (fcmp) (list 144) (ja 0)))) (funcall bad (list (icmp) (jp 0))) (funcall bad (list (fcmp) (icmp) (jp 0))) (funcall bad (list (fcmp) (bump) (jp 0))) (funcall bad (list (icmp) (bump) (ja 0)))
+         (funcall bad (list (fcmp) (jump 6) (jp 0))) (funcall bad (list (jump 4) (fcmp) (jp 0))))))
+
+;; ---- 3. Signed division ----
+
+;; test a,b; je z; cmp ecx,m1; jne n; cmp eax,min; je q; cdq; idiv ecx. The branches skip z, n and q bytes from 30 bytes of code: 24 to the end from
+;; the first, 12 to the sign extension from the second, 3 to the end from the third.
+(def- division ((ab i64) (z i64) (m1 i64) (n i64) (lo i64) (q i64)) -> (list i64)
+  (cat-all (list (list 133 ab) (list 15 132) (w32 z) (list 131 249 (fxand m1 255)) (list 15 133) (w32 n) (list 129 248) (w32 lo) (list 15 132) (w32 q) (list 153 247 249))))
+(def- t-idiv ((p sc/Program)) -> bool
+  (let* ((st (site p "_process" 32 44)) (bad (lambda ((code (list i64))) -> bool (raised p st "idiv missing" code))) (min -2147483648))
+    (and (not (funcall bad (division 201 24 -1 12 min 3))) (funcall bad (division 201 24 -2 12 min 3)) (funcall bad (division 201 24 1 12 min 3)) (funcall bad (division 201 24 -1 12 -2147483647 3)) (funcall bad (division 201 24 -1 12 -1 3))
+         (funcall bad (division 210 24 -1 12 min 3)) (funcall bad (division 201 22 -1 12 min 3)) (funcall bad (division 201 21 -1 12 min 3)) (funcall bad (division 201 -8 -1 12 min 3)) (funcall bad (division 201 24 -1 13 min 3)) (funcall bad (division 201 24 -1 12 min 1)) (funcall bad (division 201 24 -1 12 min 0))
+         ;; A jump from outside to the division, past every guard.
+         (funcall bad (append (jump 30) (division 201 24 -1 12 min 3))) (not (funcall bad (append (jump 0) (division 201 24 -1 12 min 3)))))))
+
+;; ---- 4. Unwind table and prologue ----
+
+(def- t-pdata ((p sc/Program)) -> bool
+  (let* ((bs (the-coff p)) (o (the-obj bs)) (rel (fx+ 100 24)) (at (u32-at bs rel)) (pd (says-after p bs o)))
+    (and (fx> at 0) (equal (sub bs 100 106) ".pdata") (fx= (byte bs 132) 27) (not (funcall pd (fx+ at 8) 3 ".pdata reloc")) (funcall pd (fx+ at 8) 2 "forbidden .pdata reloc type 2") (funcall pd (fx+ at 8) 4 "forbidden .pdata reloc type 4") (funcall pd (fx+ at 268) 1 "forbidden .pdata reloc type 1")
+         (not (funcall pd 132 27 "relocation count")) (funcall pd 132 26 "relocation count mismatch"))))
+(def- u32-at ((bs str) (i i64)) -> i64 (fx+ (byte bs i) (fx+ (fxshl (byte bs (fx+ i 1)) 8) (fx+ (fxshl (byte bs (fx+ i 2)) 16) (fxshl (byte bs (fx+ i 3)) 24)))))
+(def- says-after ((p sc/Program) (bs str) (o cd/CoffDecObj)) -> (fn (i64 i64 str) bool) (lambda ((off i64) (b i64) (msg str)) -> bool (says (au/audit-x64-coff p (put-at bs off (bytes (list b) (strbuf-new 1)))) msg)))
+;; A jump back to instruction i of the function is a way into the prologue for i below 25.
+(def- t-prologue ((p sc/Program)) -> bool
+  (let* ((st (site p "_process" 32 21)) (into (lambda ((i i64)) -> bool (raised p st "enters Win64 prologue" (jump (fx- (dec/decinsn-off (nth i (Site-insns st))) (fx+ (Site-at st) 5)))))))
+    (and (funcall into 0) (funcall into 8) (funcall into 9) (funcall into 18) (funcall into 24) (not (funcall into 25)))))
+
+;; ---- 5. Frame size ----
+
+;; A program that holds n numbers at once.
+(def- lets ((i i64) (n i64)) -> (list ir/Stmt) (if (fx= i n) nil (cons (ir/SLet (cat "v" (str i)) (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (fc/kf32 (f64 i)))) (lets (fx+ i 1) n))))
+(def- total ((i i64) (n i64) (e ir/Expr)) -> ir/Expr (if (fx= i n) e (total (fx+ i 1) n (ir/XFBin (ir/FMul) (ir/TF32) e (ir/XVar (cat "v" (str i)))))))
+(def- wide ((n i64)) -> sc/Program
+  (sc/program-build (ir/make-kernel "wide" 128 1 1 (list 48000) 6 16 8 t 134217728 nil (list (ir/make-step "wide" (ir/SKFrame) 1 1 (append (lets 0 n) (list (ir/SOut 0 (total 1 n (ir/XVar "v0"))))))))
+    0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+;; 0 when the program is emitted, 1 when its frame is refused, else 2. Windows and ELF objects share the limit.
+(def- verdict ((r (res/Result str str))) -> i64 (match r ((res/Ok _) 0) ((res/Err m) (if (fx>= (string-find m "emit_x64: stack frame" 0) 0) 1 2))))
+(def- frame ((n i64)) -> i64 (let* ((p (wide n)) (a (verdict (ex64/emit-x64-coff p))) (b (verdict (ex64/emit-x64-elf p)))) (if (fx= a b) a 2)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (let ((p (kw1/w1-gain-mix t)) (q (kw1/w1-biquad8 t)))
+    (first-fail (list (and (slab-of p "_ring_push_n") (slab-of p "_table_set")) (t-flags p) (t-idiv q) (and (t-pdata p) (t-prologue p)) (and (fx= (frame 60) 0) (fx= (frame 300) 1))) 1)))

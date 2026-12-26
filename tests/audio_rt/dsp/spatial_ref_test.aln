@@ -1,0 +1,165 @@
+;;; tests/audio_rt/dsp/spatial_ref_test.aln -- Binaural filter, phase vocoder and multiband compressor against scalar f64 references
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/spatial_ref_test.aln --run main -O2 --caps none --strict-types
+;;; 1. The binaural filter with 1, 2 and 4 partitions and four directions of random impulse responses: plain convolution with the response
+;;;    of the direction asked for, and the linear blend during the block in which the direction changes.
+;;; 2. The phase vocoder at ratio 1: the overlap-add gives the input back 1024 frames later, a click in the middle of the window has a real
+;;;    spectrum, and the move between dry and shifted sound takes 1024 frames in either direction, sample by sample.
+;;; 3. The spectral core on spectra made for it: frequency of every bin from its phase advance, the peak nearest to each bin, and the peak
+;;;    that wins a target, with equal distances and equal energies going to the lower bin.
+;;; 4. The three bands of the compressor are as late as the program says.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import result :as res)
+(import ml.math_pure :as mp)
+(import audio_rt.ir :as ir)
+(import audio_rt.fft_common :as fc)
+(import audio_rt.sched :as sc)
+(import audio_rt.hrtf_synth :as hs)
+(import audio_rt.nodes_spatial :as nsp)
+(import audio_rt.nodes_studio :as nst)
+(import audio_rt_ref_helpers :only (lcg noise-list f64v region start run-block out-chan near-abs memory-safe))
+(import audio_rt_test_helpers :only (first-fail rep-f))
+
+;; ---- 1. Binaural filter ----
+
+;; Four directions of random responses of n taps: (left . right) for each.
+(def- responses ((k i64) (n i64) (s i64)) -> (list (pair f64-vec f64-vec))
+  (if (fx= k 0) nil (let* ((l (noise-list n 0.1 s nil)) (r (noise-list n 0.1 (cdr l) nil))) (cons (cons (f64v (car l)) (f64v (car r))) (responses (fx- k 1) n (cdr r))))))
+;; Sum of h[j] x[t - j].
+(def- conv ((h f64-vec) (x f64-vec) (t0 i64) (j i64) (acc f64)) -> f64
+  (if (or (fx>= j (f64-vec-len h)) (fx< (fx- t0 j) 0)) acc (conv h x t0 (fx+ j 1) (f64+ acc (f64* (f64-vec-ref h j) (f64-vec-ref x (fx- t0 j)))))))
+;; Frame i of block k is the old direction's sound plus i/128 of the way to the new one's.
+(def- blend-ok ((out f64-vec) (h0 f64-vec) (h1 f64-vec) (x f64-vec) (t0 i64) (i i64)) -> bool
+  (or (fx>= i 128)
+    (let ((y0 (conv h0 x (fx+ t0 i) 0 0.0)) (y1 (conv h1 x (fx+ t0 i) 0 0.0)))
+      (and (near-abs (f64-vec-ref out i) (f64+ y0 (f64* (f64/ (f64 i) 128.0) (f64- y1 y0))) 0.00002) (blend-ok out h0 h1 x t0 (fx+ i 1))))))
+(def- block-of ((x f64-vec) (i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64-vec-ref x i) (block-of x (fx+ i 1) (fx- n 1)))))
+;; Runs blocks k..10. The sound of a block comes out with the next one.
+(def- hrtf-run ((p sc/Program) (st sc/SchedState) (hs (list (pair f64-vec f64-vec))) (x f64-vec) (dirs (list i64)) (k i64)) -> bool
+  (or (fx>= k 10)
+    (let* ((o (run-block p (cdr (sc/sched-param-set p st 0 (f64 (nth k dirs)))) (list (block-of x (fx* 128 k) 128)) 128))
+           (h0 (nth (if (fx< k 2) 0 (nth (fx- k 2) dirs)) hs)) (h1 (nth (if (fx< k 1) 0 (nth (fx- k 1) dirs)) hs)) (t0 (fx* 128 (fx- k 1))))
+      (and (or (fx= k 0) (and (blend-ok (out-chan o 0) (car h0) (car h1) x t0 0) (blend-ok (out-chan o 1) (cdr h0) (cdr h1) x t0 0)))
+           (hrtf-run p (sc/schedout-state o) hs x dirs (fx+ k 1))))))
+(def- hrtf ((parts i64) (fused bool)) -> bool
+  (let ((hs (responses 4 (fx* 128 parts) (fx+ 9 parts))) (p (nsp/binaural-hrtf-program 48000 4 parts fused)))
+    (match (hs/pack-hrtf-atlas-pairs hs 48000 48000 parts)
+      ((res/Err e) (error e))
+      ((res/Ok atlas) (and (memory-safe p) (hrtf-run p (cdr (sc/sched-table-set p (start p 48000) 0 atlas)) hs (f64v (car (noise-list 1280 0.5 3 nil))) (list 0 0 3 3 1 2 2 3 0 0) 0))))))
+
+;; ---- 2. Dry and shifted sound ----
+
+;; Every number of v from i up is within tol of c.
+(def- flat ((v f64-vec) (i i64) (n i64) (c f64) (tol f64)) -> bool (or (fx>= i n) (and (near-abs (f64-vec-ref v i) c tol) (flat v (fx+ i 1) n c tol))))
+(def- same ((v f64-vec) (w f64-vec) (n i64) (tol f64)) -> bool (or (fx= n 0) (and (near-abs (f64-vec-ref v (fx- n 1)) (f64-vec-ref w (fx- n 1)) tol) (same v w (fx- n 1) tol))))
+;; The output moves one step of 1/1024 per frame from pos towards 1024 or 0, and is exact at both ends.
+(def- mix-ok ((out f64-vec) (dry f64-vec) (wet f64-vec) (pos i64) (up bool) (i i64)) -> bool
+  (or (fx>= i 256)
+    (let* ((q
+             (cond
+               (up (if (fx< pos 1024) (fx+ pos 1) 1024))
+               ((fx> pos 0) (fx- pos 1))
+               (t 0)))
+           (d (f64-vec-ref dry i))
+           (w (f64-vec-ref wet i)))
+      (and (cond ((fx= q 1024) (f64= (f64-vec-ref out i) d)) ((fx= q 0) (f64= (f64-vec-ref out i) w)) (t (near-abs (f64-vec-ref out i) (f64+ w (f64* (f64/ (f64 q) 1024.0) (f64- d w))) 0.000001)))
+           (mix-ok out dry wet q up (fx+ i 1))))))
+(def- clip ((x i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x 1024) 1024) (t x)))
+;; Hops with ratio 1 where ups has a 1 and 1.5 where it has a 0. pos is the mix before the hop, and full counts hops at ratio 1 in a row.
+(def- hops ((p sc/Program) (st sc/SchedState) (chans i64) (c i64) (ups (list i64)) (pos i64) (full i64) (s i64)) -> bool
+  (or (null ups)
+    (let* ((up (fx= (car ups) 1)) (a (noise-list 256 0.5 s nil)) (b (noise-list 256 0.5 (cdr a) nil)) (n (str c))
+           (st1 (sc/schedout-state (run-block p (cdr (sc/sched-param-set p st 0 (if up 1.0 1.5))) (if (fx= chans 1) (list (car a)) (list (car a) (car b))) 256)))
+           (dry (region st1 (cat "in_" n))) (wet (region st1 (cat "ola_out_" n))) (q (clip (if up (fx+ pos 256) (fx- pos 256)))))
+      (and (mix-ok (region st1 (cat "out_" n)) dry wet pos up 0) (f64= (f64-vec-ref (region st1 "pv_ctrl") 1) (f64 q)) (or (not up) (fx< full 4) (same dry wet 256 0.000005))
+           (hops p st1 chans c (cdr ups) q (if up (fx+ full 1) 0) (cdr b))))))
+;; A click at the middle of the window has the same real number in every bin.
+(def- click-ok ((p sc/Program)) -> bool
+  (let* ((z (rep-f 256 0.0 nil)) (st1 (sc/schedout-state (run-block p (start p 48000) (list (cons 1.0 (rep-f 255 0.0 nil))) 256))) (st2 (sc/schedout-state (run-block p st1 (list z) 256))))
+    (and (flat (region st2 "an_re_0") 0 513 1.0 0.00001) (flat (region st2 "an_im_0") 0 513 0.0 0.00001))))
+(def- t-hops () -> bool
+  (let ((m (nsp/pitch-shift-program 48000 1 t)) (s (nsp/pitch-shift-program 48000 2 nil)) (ups (list 0 0 1 1 1 1 1 1 0 0 1 0 0 0 0)))
+    (and (click-ok m) (hops m (start m 48000) 1 0 ups 0 0 5) (hops s (start s 48000) 2 1 ups 0 0 7) (hops s (start s 48000) 2 0 (list 1 1 1 1 1) 1024 0 8))))
+
+;; ---- 3. Spectral core ----
+
+;; A program that takes a spectrum of 513 bins, real parts on input 0 and imaginary parts on input 1, and runs the shipped core on it.
+(def- core-program ((ratio f64)) -> sc/Program
+  (let* ((f32 (ir/TF32)) (k (ir/IVar "i"))
+         (body (append (list (ir/SLet "pv_rat" f32 (fc/kf32 ratio)) (ir/SLet "pv_rm1" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "pv_rat") (fc/kf32 1.0)))
+                             (ir/SLet "pv_is_uni" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar "pv_rm1")) (fc/kf32 1.0e-6)))
+                             (ir/SFor "i" 1024 (list (ir/SStore f32 "an_re_0" k (fc/safe-f (ir/XBlockIn 0 k))) (ir/SStore f32 "an_im_0" k (fc/safe-f (ir/XBlockIn 1 k))))))
+                       (nsp/emit-pv-spectral-core 1 t)))
+         (regs (append (nsp/pv-const-regions) (append (nsp/pv-state-regions 1) (nsp/pv-scratch-regions 1)))))
+    (sc/program-build (ir/make-kernel "pv_core_test" 1024 2 1 (list 48000) 6 16 8 t 134217728 regs (list (ir/make-step "pv" (ir/SKBlock 1024) 2 0 body) (ir/make-step "pv" (ir/SKFrame) 0 1 (list (ir/SOut 0 (fc/kf32 0.0))))))
+      0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)) nil) (list (sc/WireOut 1 0)) nil (nsp/pv-const-inits) nil)))
+;; Spectrum with the given magnitudes and phases for bins 0.., zero from bin 513.
+(def- polar ((mags f64-vec) (phs f64-vec) (im bool) (i i64)) -> (list f64)
+  (cond ((fx>= i 1024) nil) ((fx>= i 513) (cons 0.0 (polar mags phs im (fx+ i 1)))) (t (cons (f64* (f64-vec-ref mags i) (if im (mp/sin (f64-vec-ref phs i)) (mp/cos (f64-vec-ref phs i)))) (polar mags phs im (fx+ i 1))))))
+(def- two-pi () -> f64 6.283185307179586)
+(def- wrap ((x f64)) -> f64 (cond ((f64> x 3.141592653589793) (wrap (f64- x (two-pi)))) ((f64< x -3.141592653589793) (wrap (f64+ x (two-pi)))) (t x)))
+;; Frequency of bin k in radians per frame, from its phase in two frames 256 apart.
+(def- freq ((p0 f64-vec) (p1 f64-vec) (k i64)) -> f64
+  (let ((w (f64/ (f64* (two-pi) (f64 k)) 1024.0))) (f64+ w (f64/ (wrap (f64- (f64- (f64-vec-ref p1 k) (f64-vec-ref p0 k)) (wrap (f64* (f64* 0.25 (two-pi)) (f64 (fxand k 3)))))) 256.0))))
+;; Half a turn either way is the same phase, and the two readings are 1/163 apart.
+(def- freqs-ok ((tf f64-vec) (p0 f64-vec) (p1 f64-vec) (k i64)) -> bool
+  (or (fx>= k 513) (let ((d (f64- (f64-vec-ref tf k) (freq p0 p1 k)))) (and (or (near-abs d 0.0 0.000002) (near-abs d 0.02454369 0.000002) (near-abs d -0.02454369 0.000002)) (freqs-ok tf p0 p1 (fx+ k 1))))))
+;; A bin of 1..511 is a peak when it is above the one below it and not below the one above it.
+(def- peak-p ((en f64-vec) (k i64)) -> bool (and (fx>= k 1) (fx<= k 511) (f64> (f64-vec-ref en k) 1.0e-12) (f64> (f64-vec-ref en k) (f64-vec-ref en (fx- k 1))) (not (f64< (f64-vec-ref en k) (f64-vec-ref en (fx+ k 1))))))
+;; Nearest peak to bin k at distance d or more. The lower one comes first.
+(def- nearest ((en f64-vec) (k i64) (d i64)) -> i64 (cond ((fx> d 512) -1) ((peak-p en (fx- k d)) (fx- k d)) ((peak-p en (fx+ k d)) (fx+ k d)) (t (nearest en k (fx+ d 1)))))
+(def- owners-ok ((en f64-vec) (cur f64-vec) (k i64) (ties i64)) -> i64
+  (if (fx>= k 512) ties
+    (let ((n (nearest en k 0)))
+      (if (f64= (f64-vec-ref cur k) (f64 n)) (owners-ok en cur (fx+ k 1) (if (and (fx> n 0) (fx< n k) (peak-p en (fx+ k (fx- k n)))) (fx+ ties 1) ties)) -1))))
+;; Bin that peak p moves to at the ratio, by its measured frequency, rounded half away from zero.
+(def- target ((tf f64-vec) (p i64) (ratio f64)) -> i64
+  (let* ((x (f64* (f64/ (f64* (f64-vec-ref tf p) 1024.0) (two-pi)) (f64- ratio 1.0))) (r (if (f64< x 0.0) (fx- 0 (trunc-pos (f64+ (f64- 0.0 x) 0.5))) (trunc-pos (f64+ x 0.5))))) (fx+ p r)))
+(def- trunc-pos ((x f64)) -> i64 (f64->int x))
+;; Winner of target q among peaks p..: the most energy, and the first of equals.
+(def- winner ((en f64-vec) (tf f64-vec) (ratio f64) (q i64) (p i64) (best i64)) -> i64
+  (cond ((fx> p 511) best)
+        ((and (peak-p en p) (f64> (f64-vec-ref tf p) 0.0) (f64< (f64* ratio (f64-vec-ref tf p)) (f64- 3.141592653589793 (f64/ (two-pi) 1024.0))) (fx= (target tf p ratio) q) (or (fx< best 0) (f64> (f64-vec-ref en p) (f64-vec-ref en best)))) (winner en tf ratio q (fx+ p 1) p))
+        (t (winner en tf ratio q (fx+ p 1) best))))
+(def- winners-ok ((en f64-vec) (tf f64-vec) (best f64-vec) (ratio f64) (q i64)) -> bool
+  (or (fx>= q 512) (and (f64= (f64-vec-ref best q) (f64 (winner en tf ratio q 1 -1))) (winners-ok en tf best ratio (fx+ q 1)))))
+;; Two frames of a spectrum. Returns the state after the second.
+(def- core-run ((p sc/Program) (mags f64-vec) (p0 f64-vec) (p1 f64-vec)) -> sc/SchedState
+  (let ((st1 (sc/schedout-state (run-block p (start p 48000) (list (polar mags p0 nil 0) (polar mags p0 t 0)) 1024))))
+    (sc/schedout-state (run-block p st1 (list (polar mags p1 nil 0) (polar mags p1 t 0)) 1024))))
+;; Random spectra. Peaks with a middle bin between them must occur.
+(def- core-noise ((ratio f64) (s i64)) -> bool
+  (let* ((m (noise-list 513 1.0 s nil)) (a (noise-list 513 3.1 (cdr m) nil)) (b (noise-list 513 3.1 (cdr a) nil)) (st (core-run (core-program ratio) (f64v (car m)) (f64v (car a)) (f64v (car b)))) (en (region st "en")) (tf (region st "tf_0")))
+    (and (freqs-ok tf (f64v (shift-neg (car m) (car a))) (f64v (shift-neg (car m) (car b))) 0) (fx> (owners-ok en (region st "cur_pk") 1 0) 20) (winners-ok en tf (region st "best_pk") ratio 1))))
+;; A negative magnitude is a turn of half a circle.
+(def- shift-neg ((ms (list f64)) (ps (list f64))) -> (list f64) (if (null ms) nil (cons (if (f64< (car ms) 0.0) (wrap (f64+ (car ps) 3.141592653589793)) (car ps)) (shift-neg (cdr ms) (cdr ps)))))
+;; Phase steps for peaks 10 and 12 that send both to bin 22 at ratio 2, with magnitudes x and y. Returns the winner.
+(def- duel ((x f64) (y f64)) -> f64
+  (let* ((z (rep-f 513 0.0 nil)) (mags (f64-vec-set (f64-vec-set (f64v z) 10 x) 12 y)) (p1 (f64-vec-set (f64-vec-set (f64v z) 10 (wrap (f64+ 3.141592653589793 2.9))) 12 -2.9)))
+    (f64-vec-ref (region (core-run (core-program 2.0) mags (f64v z) p1) "best_pk") 22)))
+(def- t-core () -> bool
+  (and (core-noise 1.5 21) (core-noise 0.5 33) (core-noise 0.75 34) (core-noise 2.0 90) (f64= (duel 1.0 1.0) 10.0) (f64= (duel 1.0 0.9) 10.0) (f64= (duel 0.9 1.0) 12.0)))
+
+;; ---- 4. Latency ----
+
+(def- first-sound ((v f64-vec) (i i64)) -> i64 (cond ((fx>= i (f64-vec-len v)) -1) ((near-abs (f64-vec-ref v i) 0.0 1.0e-7) (first-sound v (fx+ i 1))) (t i)))
+;; Band b at full gain and the other two at 0.1: nothing comes out before frame 32. A quiet click is below every threshold.
+(def- bands ((sr i64) (b i64)) -> bool
+  (or (fx> b 2)
+    (let* ((p (nst/multiband-comp3-program sr t)) (st0 (start p sr)) (st1 (sets p st0 b 0)) (o (run-block p st1 (list (cons 0.0005 (rep-f 127 0.0 nil)) (cons 0.0005 (rep-f 127 0.0 nil))) 128)))
+      (and (fx= (sc/program-latency p) 32) (fx= (first-sound (out-chan o 0) 0) 32) (fx= (first-sound (out-chan o 1) 0) 32) (bands sr (fx+ b 1))))))
+;; Ratio 1 everywhere, make-up gain 1 for band b, or for all with b = 3, and 0.1 for the others.
+(def- sets ((p sc/Program) (st sc/SchedState) (b i64) (i i64)) -> sc/SchedState
+  (if (fx> i 2) st (sets p (cdr (sc/sched-param-set p (cdr (sc/sched-param-set p st (fx+ (fx* 5 i) 1) 1.0)) (fx+ (fx* 5 i) 4) (if (or (fx= i b) (fx= b 3)) 1.0 0.1))) b (fx+ i 1))))
+
+;; A steady 250 Hz tone sits half in the low band and half in the middle one. It keeps its level only when both are equally late.
+(def- tone ((i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64* 0.2 (mp/sin (f64* 0.032724923474893676 (f64 i)))) (tone (fx+ i 1) (fx- n 1)))))
+(def- power ((v f64-vec) (i i64) (acc f64)) -> f64 (if (fx>= i (f64-vec-len v)) acc (power v (fx+ i 1) (f64+ acc (f64* (f64-vec-ref v i) (f64-vec-ref v i))))))
+;; Blocks of 96 frames, half a period. The sum of squares over the last four is 0.2^2 / 2 * 384.
+(def- level ((p sc/Program) (st sc/SchedState) (k i64) (acc f64)) -> f64
+  (if (fx= k 90) acc (let* ((x (tone (fx* 96 k) 96)) (o (run-block p st (list x x) 96))) (level p (sc/schedout-state o) (fx+ k 1) (if (fx>= k 86) (power (out-chan o 1) 0 acc) acc)))))
+(def- t-tone () -> bool (let ((p (nst/multiband-comp3-program 48000 t))) (near-abs (level p (sets p (start p 48000) 3 0) 0 0.0) 7.68 0.002)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (first-fail (list (and (hrtf 1 t) (hrtf 2 nil) (hrtf 4 t)) (t-hops) (t-core) (and (bands 48000 0) (bands 44100 0) (t-tone))) 1))

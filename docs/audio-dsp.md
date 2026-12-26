@@ -259,10 +259,10 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
 ## Running Tests and Verification
 
 ```bash
-# Pure dependency-light audio_rt suites (28 suites, --strict-types --caps none -O2)
+# Pure dependency-light audio_rt suites (38 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (58 suites: 28 pure and 30 effectful + 251-theorem Lean 4 gate; pass --fast to skip long parity runs)
+# Full audio_rt runner (70 suites: 38 pure and 32 effectful + 251-theorem Lean 4 gate; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)

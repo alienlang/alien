@@ -1,0 +1,65 @@
+;;; tests/audio_rt/native_plan_driver.aln -- The planning steps of the native shims against whole-number references
+;;; Built and run by tests/audio_rt/native_plan_ref_test.aln, which links it with the compiled Alien-S leaves. The references use unbounded
+;;; integers, so a sum that wraps or saturates in 64 bits shows. main returns 0, else the 1-based index of the first failing group.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-fifo-init "adsp_s_fifo_init" ((f c-ptr) (n u64) (buf u64) (cap u64) (ch u64)) -> i32)
+(extern-c c-fifo-plan "adsp_s_fifo_plan" ((f c-ptr) (n u64) (wr u64) (rd u64) (nf-pop u64) (out c-ptr)) -> i32)
+(extern-c c-dup-plan "adsp_s_sh_aa_dup_plan" ((lo-hi u64) (fill u64) (frames u64) (last u64)) -> u64)
+(extern-c c-clamp "adsp_s_plg_au_clamp_time" ((base u64) (off u64) (chunk u64) (ev u64)) -> u64)
+(extern-c c-end "adsp_s_plg_au_chunk_end" ((base u64) (off u64) (chunk u64)) -> u64)
+
+(def- word () -> int 18446744073709551616)
+(def- u32s () -> int 4294967296)
+(def- u ((x int)) -> int (mod x (word)))
+(def- lower ((a int) (b int)) -> int (if (< a b) a b))
+
+;; ---- 1. Queue indexes ----
+
+;; Moves n frames in or out of a queue of cap frames that has taken in w and given out r since the start. Indexes are w and r mod 2^32.
+(def- plan-ok ((f int) (out int) (cap int) (w int) (r int) (n int) (pop int)) -> bool !ffi
+  (let* ((take (lower n (if (= pop 1) (- w r) (- cap (- w r))))) (at (if (= pop 1) r w)) (rc (c-fifo-plan f 384 (mod w (u32s)) (mod r (u32s)) (+ n (* pop (u32s))) out)))
+    (if (= take 0) (fx= rc 0)
+      (let* ((start (mod at cap)) (one (lower take (- cap start))))
+        (and (fx= rc 1) (= (u (ffi-read-ptr out 0)) (+ take (* (u32s) (mod (+ at take) (u32s))))) (= (ffi-read-ptr out 8) (* 2 start)) (= (ffi-read-ptr out 16) (* 2 one)) (= (ffi-read-ptr out 24) (* 2 (- take one))))))))
+(def- plans ((f int) (out int) (end int) (r int) (used int) (n int)) -> bool !ffi
+  (cond ((> n 9) (if (= used 8) (or (>= r end) (plans f out end (+ r 1) 0 1)) (plans f out end r (+ used 1) 1)))
+        (t (and (plan-ok f out 8 (+ r used) r n 0) (plan-ok f out 8 (+ r used) r n 1) (plans f out end r used (+ n 1))))))
+(def- t-queue () -> bool !ffi
+  (let ((f (c-calloc 1 384)) (out (c-calloc 4 8))) (and (fx= (c-fifo-init f 384 4096 8 2) 0) (plans f out (+ (u32s) 9) (- (u32s) 9) 0 1) (plans f out 17 0 0 1))))
+
+;; ---- 2. Capture drift ----
+
+;; One callback over a queue of fill frames. Every output frame is new or one repeat, no drop starves the block, a repeat needs a frame that
+;; came before and one still to come, and each correction happens as soon as its limit is passed.
+(def- drift-ok ((lo int) (hi int) (fill int) (n int) (last int)) -> bool !ffi
+  (let* ((p (c-dup-plan (+ lo (* (u32s) hi)) fill n last)) (drop (mod p 2)) (rep (mod (/ p 2) 2)) (want (/ p (u32s))) (left (- fill drop)) (low (and (> lo 0) (> left 0) (< left lo))))
+    (and (= (+ want rep) n) (= (mod p (u32s)) (+ drop (* 2 rep)))
+         (if (= drop 1) (and (> hi 0) (> fill hi) (>= left n)) (or (= hi 0) (<= fill hi) (<= fill n)))
+         (if (= rep 1) (and low (= last 1) (> n 0)) (or (not low) (= last 0) (= n 0))))))
+(def- drifts ((i int)) -> bool !ffi
+  (or (= i 7500) (and (drift-ok (mod i 5) (let ((h (mod (/ i 5) 5))) (if (= h 0) 0 (+ h 3))) (mod (/ i 25) 10) (mod (/ i 250) 15) (/ i 3750)) (drifts (+ i 1)))))
+
+;; ---- 3. Host clock ----
+
+;; First and last frame of a block of n that starts off after base, both held at the largest number.
+(def- top () -> int 9223372036854775807)
+(def- first-of ((base int) (off int)) -> int (lower (+ base off) (top)))
+(def- last-of ((base int) (off int) (n int)) -> int (lower (+ (first-of base off) (if (> n 1) (- n 1) 0)) (top)))
+;; Place of time ev in the block: before it is 0, at its last frame or after is n - 1.
+(def- place ((base int) (off int) (n int) (ev int)) -> int
+  (let ((a (first-of base off))) (cond ((or (<= n 1) (<= ev a)) 0) ((>= ev (last-of base off n)) (- n 1)) (t (- ev a)))))
+(def- clock-ok ((base int) (off int) (n int) (evs (list int))) -> bool !ffi
+  (or (null evs) (and (= (u (c-clamp (u base) off n (u (car evs)))) (place base off n (car evs))) (clock-ok base off n (cdr evs)))))
+(def- blocks ((base int) (offs (list int)) (ns (list int)) (all (list int))) -> bool !ffi
+  (cond ((null offs) t) ((null ns) (blocks base (cdr offs) all all))
+        (t (let* ((off (car offs)) (n (car ns)) (a (first-of base off)) (z (last-of base off n)))
+             (and (= (u (c-end (u base) off n)) (u z))
+                  (clock-ok base off n (list (- 0 (+ (top) 1)) (- 0 (top)) (- (lower a (- (top) 1)) 0) (lower (+ a 1) (top)) (lower (+ a 5) (top)) (- z 1) z (lower (+ z 1) (top)) (top) 0))
+                  (blocks base offs (cdr ns) all))))))
+(def- t-clock ((bases (list int))) -> bool !ffi
+  (or (null bases) (and (blocks (car bases) (list 0 1 64 4294967295) (list 0 1 2 64 128 4294967295) (list 0 1 2 64 128 4294967295)) (t-clock (cdr bases)))))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64 (!io !ffi)
+  (let ((rc (cond ((not (t-queue)) 1) ((not (drifts 0)) 2) ((not (t-clock (list 0 1000 -1000 (- (top) 100) (- (top) 64) (- (top) 1) (top) (- 1 (top)) (- 0 (+ (top) 1))))) 3) (t 0)))) (print rc) rc))

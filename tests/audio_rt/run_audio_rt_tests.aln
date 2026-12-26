@@ -35,7 +35,8 @@
         "dsp/voice_alloc_test.aln" "compiler/manifest_test.aln" "compiler/wasm_test.aln" "compiler/wasm_audit_test.aln" "compiler/w2_nodes_test.aln"
         "compiler/xfade_feedback_test.aln" "compiler/a64_enc_test.aln" "compiler/a64_test.aln" "compiler/a64_audit_test.aln" "dsp/spectral_test.aln"
         "dsp/vad_test.aln" "dsp/ns_test.aln" "dsp/voice2_test.aln" "opt_p21_test.aln" "compiler/x64_enc_test.aln" "compiler/x64_audit_test.aln"
-        "rnn_vad_test.aln"))
+        "rnn_vad_test.aln" "dsp/rnn_vad_ref_test.aln" "dsp/rnnoise_ref_test.aln" "dsp/voice_ref_test.aln" "dsp/spatial_ref_test.aln" "dsp/synth_ref_test.aln"
+        "dsp/opus_frame_test.aln" "dsp/range_coder_test.aln" "compiler/regpool_test.aln" "compiler/gemv_ref_test.aln" "compiler/x64_coff_ref_test.aln"))
 
 ;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
 (def- effect-suites () -> (list str)
@@ -44,7 +45,8 @@
         "native_shim_test.aln" "native_leaf_s_test.aln" "platform_cert_test.aln" "dsp/spectral_oracle_test.aln" "dsp/vad_parity_test.aln"
         "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "duplex_shim_test.aln" "compiler/fuzz_ir_test.aln"
         "studio/spatial_studio_test.aln" "compiler/x64_oracle_test.aln" "dsp/rnn_vad_parity_test.aln" "studio/studio_test.aln" "studio/cross_pillar_test.aln"
-        "studio/synth_p3_test.aln" "compiler/x64_coff_test.aln" "plugin_shim_test.aln" "opus_test.aln" "dsp/opus_parity_test.aln" "dsp/rnnoise_test.aln" "dsp/rnnoise_parity_test.aln"))
+        "studio/synth_p3_test.aln" "compiler/x64_coff_test.aln" "plugin_shim_test.aln" "opus_test.aln" "dsp/opus_parity_test.aln" "dsp/rnnoise_test.aln" "dsp/rnnoise_parity_test.aln"
+        "native_plan_ref_test.aln" "event_mirror_ref_test.aln"))
 
 ;; Heavy toolchain / million-quantum / upstream-comparator parity suites skipped only under `--fast`.
 (def- heavy-suites () -> (list str)

@@ -505,9 +505,12 @@
                         (_ (b-aa-acct acct a13))
                         (e3 (chk (and (fx= (b-aa-mock-get mi 1) 3) (= (ffi-read-u64 a13 56) 384)) "aa overread clamp 3 calls / 384 disc"))
                         (e4 (chk (aa-cb-loop ctx spk 0 64) "aa 64 callbacks"))
+                        ;; An input that gives one frame per call and never runs dry: the drain stops after 16 reads, plus one read for the block
+                        (_ (b-aa-mock-set mi 7 1)) (c0 (b-aa-mock-get mi 1)) (_ (b-aa-mock-set mi 4 1))
+                        (e5 (chk (and (fx= (b-aa-cb-rt ctx spk 128) 0) (fx= (fx- (b-aa-mock-get mi 1) c0) 17)) "aa drain stops after 16 reads"))
                         (_ (if (not (= rth 0)) (b-acct-stop rth) nil))
                         (_ (c-aa-destroy ctx)))
-                   (fx+ e0 (fx+ e2 (fx+ e3 e4)))))))))
+                   (fx+ e0 (fx+ e2 (fx+ e3 (fx+ e4 e5))))))))))
     (if (not (= slab 0)) (b-slab-free 0 slab ml) nil)
     (c-free spk) (c-free a13) (c-free acct) (c-free ctx) (c-free bad) (c-free mi)
     (c-free uf) (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
