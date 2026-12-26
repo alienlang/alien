@@ -509,86 +509,21 @@
            ((o1 !u8-vec) (u8-vec-make nc 0)))
       (if (fx> olen 0) (u8-vec-copy o1 0 out 0 olen) o1)))
 
-  ;; Doubles already-filled periodic prefix out[o..o+made) until out[o..o+k) is filled (used only for small k < 32).
+  ;; Doubles already-filled periodic prefix out[o..o+made) until out[o..o+k) is filled (used for all 1 < dist < k).
   (def- double-from-o! ((out !u8-vec) (o i64) (made i64) (k i64)) -> !u8-vec
     (if (fx>= made k) out
       (let* ((rem (fx- k made)) (take (if (fx< rem made) rem made))
              ((o1 !u8-vec) (u8-vec-copy out (fx+ o made) out o take)))
         (double-from-o! o1 o (fx+ made take) k))))
 
-  ;; Copies k backref bytes in flat !u8-vec out from (o - dist) to o (safe for dist < k; dist 2..15 uses periodic preamble).
+  ;; Copies k backref bytes in flat !u8-vec out from (o - dist) to o (safe for dist < k and dist == 1).
   (def- copy-flat-match! ((out !u8-vec) (o i64) (dist i64) (k i64)) -> !u8-vec
     (cond
       ((fx<= k 0) out)
       ((fx= dist 1) (u8-vec-fill out o k (u8-vec-ref out (fx- o 1))))
       ((fx>= dist k) (u8-vec-copy out o out (fx- o dist) k))
-      ((or (fx< k 48) (fx>= dist 16))
-       (let (((o1 !u8-vec) (u8-vec-copy out o out (fx- o dist) dist)))
-         (double-from-o! o1 o dist k)))
-      (t
-       (let* ((s0 (fx- o dist))
-              (m (cond ((fx= dist 2) 32) ((fx= dist 3) 36) ((fx= dist 4) 32)
-                       ((fx= dist 5) 40) ((fx= dist 6) 36) ((fx= dist 7) 42)
-                       ((fx= dist 8) 32) ((fx<= dist 12) (fxshl dist 2)) (t (fx+ dist (fxshl dist 1)))))
-              ((v1 !u8-vec)
-               (cond
-                 ((or (fx= dist 2) (fx= dist 4))
-                  (let* ((v4 (if (fx= dist 2) (let ((v (u8-vec-u16-at out s0))) (fxor v (fxshl v 16))) (u8-vec-u32-at out s0)))
-                         ((a1 !u8-vec) (u8-vec-set-u32 out o v4))
-                         ((a2 !u8-vec) (u8-vec-set-u32 a1 (fx+ o 4) v4))
-                         ((a3 !u8-vec) (u8-vec-set-u32 a2 (fx+ o 8) v4))
-                         ((a4 !u8-vec) (u8-vec-set-u32 a3 (fx+ o 12) v4)))
-                    (u8-vec-copy a4 (fx+ o 16) a4 o 16)))
-                 ((fx= dist 3)
-                  (let* ((w (fxand (u8-vec-u32-at out s0) 16777215)) (w6 (fxor w (fxshl w 24)))
-                         ((a1 !u8-vec) (u8-vec-set-u56 out o w6))
-                         ((a2 !u8-vec) (u8-vec-set-u56 a1 (fx+ o 6) w6))
-                         ((a3 !u8-vec) (u8-vec-set-u56 a2 (fx+ o 12) w6))
-                         ((a4 !u8-vec) (u8-vec-copy a3 (fx+ o 18) a3 o 16)))
-                    (u8-vec-copy a4 (fx+ o 32) a4 (fx+ o 14) 4)))
-                 ((fx<= dist 7)
-                  (let* ((w (u8-vec-u56-at out s0))
-                         ((a1 !u8-vec) (u8-vec-set-u56 out o w))
-                         ((a2 !u8-vec) (u8-vec-set-u56 a1 (fx+ o dist) w))
-                         ((a3 !u8-vec) (u8-vec-set-u56 a2 (fx+ o (fxshl dist 1)) w)))
-                    (cond
-                      ((fx= dist 7)
-                       (let (((a4 !u8-vec) (u8-vec-copy a3 (fx+ o 21) a3 o 16)))
-                         (u8-vec-copy a4 (fx+ o 34) a4 (fx+ o 13) 8)))
-                      ((fx= dist 6)
-                       (let (((a4 !u8-vec) (u8-vec-copy a3 (fx+ o 18) a3 o 16)))
-                         (u8-vec-copy a4 (fx+ o 32) a4 (fx+ o 14) 4)))
-                      (t
-                       (let* (((a4 !u8-vec) (u8-vec-set-u56 a3 (fx+ o 15) w))
-                              ((a5 !u8-vec) (u8-vec-copy a4 (fx+ o 20) a4 o 16)))
-                         (u8-vec-copy a5 (fx+ o 36) a5 (fx+ o 16) 4))))))
-                 ((fx= dist 8)
-                  (let* (((a1 !u8-vec) (u8-vec-copy out o out s0 8))
-                         ((a2 !u8-vec) (u8-vec-copy a1 (fx+ o 8) a1 s0 8))
-                         ((a3 !u8-vec) (u8-vec-copy a2 (fx+ o 16) a2 s0 8)))
-                    (u8-vec-copy a3 (fx+ o 24) a3 s0 8)))
-                 (t
-                  (let* ((s1 (fx- o 8)) (d2 (fxshl dist 1)) (d3 (fx+ d2 dist))
-                         ((a1 !u8-vec) (u8-vec-copy out o out s0 8))
-                         ((a2 !u8-vec) (u8-vec-copy a1 (fx- (fx+ o dist) 8) a1 s1 8))
-                         ((a3 !u8-vec) (u8-vec-copy a2 (fx+ o dist) a2 s0 8))
-                         ((a4 !u8-vec) (u8-vec-copy a3 (fx- (fx+ o d2) 8) a3 s1 8))
-                         ((a5 !u8-vec) (u8-vec-copy a4 (fx+ o d2) a4 s0 8))
-                         ((a6 !u8-vec) (u8-vec-copy a5 (fx- (fx+ o d3) 8) a5 s1 8)))
-                    (if (fx<= dist 12)
-                      (let (((a7 !u8-vec) (u8-vec-copy a6 (fx+ o d3) a6 s0 8)))
-                        (u8-vec-copy a7 (fx- (fx+ o (fxshl dist 2)) 8) a7 s1 8))
-                      a6)))))
-              (r1 (fx- k m)) (t1 (if (fx< r1 m) r1 m))
-              ((v2 !u8-vec) (if (fx> t1 0) (u8-vec-copy v1 (fx+ o m) v1 o t1) v1))
-              (m2 (fxshl m 1)) (r2 (fx- k m2)) (t2 (if (fx< r2 m2) r2 m2))
-              ((v3 !u8-vec) (if (fx> t2 0) (u8-vec-copy v2 (fx+ o m2) v2 o t2) v2))
-              (m4 (fxshl m 2)) (r3 (fx- k m4)) (t3 (if (fx< r3 m4) r3 m4)))
-         (if (fx> t3 0)
-           (let (((v4 !u8-vec) (u8-vec-copy v3 (fx+ o m4) v3 o t3))
-                 (m8 (fxshl m 3)))
-             (if (fx< m8 k) (double-from-o! v4 o m8 k) v4))
-           v3)))))
+      (t (let (((o1 !u8-vec) (u8-vec-copy out o out (fx- o dist) dist)))
+           (double-from-o! o1 o dist k)))))
 
   ;; Saves block-exit state [pos:u32, bc:u32, bb:i64, olen:u32, st:u32] at out[ocap..ocap+24) (6 u32 stores vs 10).
   (def- save-blk-st! ((out !u8-vec) (pos i64) (bb i64) (bc i64) (olen i64) (st i64)) -> !u8-vec

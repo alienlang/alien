@@ -861,6 +861,38 @@
                             (fxand (fxshr bits pbits) (fx- (fxshl 1 (fxand e00 15)) 1))))
       e00))
 
+  ;; Finalizes a coalesced dist==1 RLE run with one bulk u8-vec-fill and saves block cursor state.
+  (def- rle1-done! ((out !u8-vec) (olen0 i64) (olen i64) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx< olen0 1) out
+      (let ((bv (u8-vec-ref out (fx- olen0 1))))
+        (save-blk-st! (u8-vec-fill out olen0 (fx- olen olen0) bv) pos
+                      (fxand bb (fxshr 1152921504606846975 (fx- 60 bc))) bc olen 0))))
+
+  ;; Coalesces consecutive primary dist==1 RLE matches into one bulk u8-vec-fill (zero changes to fast hot loops!).
+  ;; lims packs end8(0..26) | cap-lim(27..53); olen-p packs olen0(0..26) | olen(27..53).
+  (def- rle1-run! ((src str) (tab &i32-vec) (out !u8-vec) (lims i64) (pos i64) (bb i64) (bc i64) (olen-p i64)) -> !u8-vec
+    (let ((end8 (fxand lims 134217727)) (cap-lim (fxshr lims 27))
+          (olen0 (fxand olen-p 134217727)) (olen (fxshr olen-p 27)))
+      (if (or (fx< (i32-vec-len tab) 7168) (fx< pos 0) (fx> pos end8) (fx> end8 (fx- (len src) 8)))
+        (rle1-done! out olen0 olen pos bb bc)
+        (let* ((w (u64-or (u64 bb) (u64-shl (bytes-u64-at src pos) (u64 bc))))
+               (k (fxshr (fx- 60 bc) 3))
+               (p1 (fx+ pos k)) (c1 (fx+ bc (fxshl k 3)))
+               (m0 (fx= (fxand (fxshr (i32-vec-ref tab 7133) 2) 3) 0))
+               (er (i32-vec-ref tab (fxand (u64-fx w 4095) (if m0 4095 1023))))
+               (eu (if m0 (if (fx< er 0) (fx+ er 2147483648) 0) er)))
+          (if (and (fx>= eu 1879048192) (fx< eu 2013265920))
+            (let* ((ll (fxand eu 15)) (eb (fxand (fxshr eu 4) 15)) (lu (fx+ ll eb))
+                   (ln (fx+ (fxand (fxshr eu 8) 511) (u64-fx (u64-bzhi (u64-shr w (u64 ll)) (u64 eb)) 31)))
+                   (w1 (u64-shr w (u64 lu)))
+                   (de (i32-vec-ref tab (fx+ 5120 (u64-fx w1 1023))))
+                   (dtot (fxand de 15)) (tot (fx+ lu dtot)))
+              (if (and (fx= (fxand de -16) 256) (fx<= tot c1) (fx<= (fx+ olen ln) cap-lim))
+                (rle1-run! src tab out lims p1 (u64-fx (u64-shr w1 (u64 dtot)) 1152921504606846975)
+                           (fx- c1 tot) (fxor olen0 (fxshl (fx+ olen ln) 27)))
+                (rle1-done! out olen0 olen pos bb bc)))
+            (rle1-done! out olen0 olen pos bb bc))))))
+
   ;; Grows out if needed, emits overlap-safe match copy, and saves next tail-step! cursor.
   (def- tail-emit-m! ((out !u8-vec) (olen i64) (ocap i64) (grow-lim i64) (dist i64) (ln i64)
                       (p i64) (b i64) (c i64) (nb i64)) -> !u8-vec
@@ -922,6 +954,10 @@
                    (cond
                      ((fx> err 0) (save-blk-st! out p2 b2 c2 olen err))
                      ((and stop-cap (fx> (fx+ olen ln) ocap)) (save-blk-st! out p1 b1 c1 olen 32))
+                     ((and (fx= dist 1) (not m3) (fx<= p2 (fx- end 8)) (fx<= (fx+ olen ln) ocap)
+                           (fx< end 134217728) (fx< ocap 134217728))
+                      (rle1-run! src tab out (fxor (fx- end 8) (fxshl (imin ocap lim) 27))
+                                 p2 (fxshr b2 dtot) (fx- c2 dtot) (fxor olen (fxshl (fx+ olen ln) 27))))
                      (t (tail-emit-m! out olen ocap grow-lim dist ln p2 b2 c2 dtot)))))))))
         ((and (fx>= e0 2046820352) (fx< e0 2080374784))
          (let ((l (fxand e0 15)))

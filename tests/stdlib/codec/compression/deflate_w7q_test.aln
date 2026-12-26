@@ -1,0 +1,410 @@
+;;; tests/stdlib/codec/compression/deflate_w7q_test.aln -- Wave-7Q inflate & compress hot-path regression suite
+;;; Covers rle1-run! coalesced dist==1 RLE inflate (Mode 0/1, C1 literal-pair aliasing, RLE-to-checked-refill
+;;; handoff, exact error tags, -into! and -into-ctx! APIs), compacted copy-flat-match! (dist 1..16 overlaps),
+;;; windowed >256 KiB remainders, unified bc0 chain-search/l6-search-leaf/l6-search-slow EOF 274B boundary,
+;;; and 0-BCE scan-chunk-bin!/tj-ext-shared/search-h3 golden bit-identity parity across L4/L5/L6/L9.
+
+(import deflate :as z)
+(import result :as r)
+
+;; Test tally holding failed test labels and passed count.
+(defstruct Tally
+  (fails (list str))
+  (count i64))
+
+;; Records one boolean check into tally tl.
+(def- check ((label str) (ok bool) (tl Tally)) -> Tally
+  (if ok
+    (make-tally (tally-fails tl) (fx+ (tally-count tl) 1))
+    (make-tally (cons label (tally-fails tl)) (tally-count tl))))
+
+;; Returns true when result res is Ok and equals expected string exp.
+(def- ok-is ((res (r/Result str str)) (exp str)) -> bool
+  (match res
+    ((r/Ok s) (equal s exp))
+    ((r/Err _) nil)))
+
+;; Returns true when result res is Err with exact message exp-msg.
+(def- err-is ((res (r/Result str str)) (exp-msg str)) -> bool
+  (match res
+    ((r/Ok _) nil)
+    ((r/Err m) (equal m exp-msg))))
+
+;; Returns true when result res is Err with message matching either m1 or m2.
+(def- err-is2 ((res (r/Result str str)) (m1 str) (m2 str)) -> bool
+  (match res
+    ((r/Ok _) nil)
+    ((r/Err m) (or (equal m m1) (equal m m2)))))
+
+;; Returns true when -into! output buf succeeded and equals expected string exp.
+(def- into-ok-is ((buf !u8-vec) (exp str)) -> bool
+  (let ((n (z/deflate-into-len buf)))
+    (and (fx= n (len exp)) (equal (bytes-from-tvec buf 0 n) exp))))
+
+;; Returns true when -into! output buf failed with exact code exp-code and exact message exp-msg.
+(def- into-err-is ((buf !u8-vec) (exp-code i64) (exp-msg str)) -> bool
+  (and (fx= (z/deflate-into-len buf) exp-code)
+       (equal (z/deflate-into-err buf) exp-msg)))
+
+;; Returns true when compressed stream c has exact expected length and CRC-32 digest.
+(def- golden-is ((c str) (exp-len i64) (exp-crc i64)) -> bool
+  (and (fx= (len c) exp-len) (fx= (z/crc32 c) exp-crc)))
+
+;; Decodes one ASCII hex digit to 0..15.
+(def- hex-nib ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t (fx- b 55))))
+
+;; Decodes an even-length hex string hx into raw bytes.
+(def- hex-dec-go ((hx str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (fxor (fxshl (hex-nib (byte hx i)) 4) (hex-nib (byte hx (fx+ i 1))))))
+      (hex-dec-go hx (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Decodes hex string hx into raw bytes.
+(def- hex-dec ((hx str)) -> str
+  (hex-dec-go hx 0 (len hx) (strbuf-new (fxshr (len hx) 1))))
+
+;; Repeats string s k times via tail-recursive builder.
+(def- rep-go ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-go s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Repeats string s k times.
+(def- rep ((s str) (k i64)) -> str
+  (rep-go s k (strbuf-new (fx* (len s) (if (fx> k 0) k 1)))))
+
+;; Generates n deterministic pseudo-random bytes from LCG seed.
+(def- prng ((n i64) (i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (prng n (fx+ i 1) nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255))))))
+
+;; Generates a binary/high-entropy payload exercising L6 DP scan-chunk-bin!, tj-ext-shared, and search-h3.
+(def- dp-bin ((n i64) (i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((nx (fxand (fx+ (fx* st 1664525) 1013904223) 2147483647))
+           (c (fxand i 31)))
+      (if (fx< c 8)
+        (dp-bin n (fx+ i 1) nx (strbuf-push-byte! sb (fx+ 128 c)))
+        (dp-bin n (fx+ i 1) nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255)))))))
+
+;; Builds alternating multi-byte RLE runs separated by literals and short periodic patterns (hits Mode 0 & Mode 1 rle1-run!).
+(def- mixed-rle ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (let* ((b (fxand (fx* k 37) 255))
+           ((s1 !strbuf) (strbuf-push-str! sb (rep (bytes-byte b) 1024)))
+           ((s2 !strbuf) (strbuf-push-str! s1 "xyz123"))
+           ((s3 !strbuf) (strbuf-push-str! s2 (rep (cat (bytes-byte (fxand (fx+ b 1) 255))
+                                                        (bytes-byte (fxand (fx+ b 2) 255))
+                                                        (bytes-byte (fxand (fx+ b 3) 255))) 80))))
+      (mixed-rle (fx- k 1) s3))))
+
+;; Generates the >32 KiB C1 regression plaintext: 33,000 'A's + Mode 0 block with 'p'..'w' (0x70..0x77) pairs after dist==1 runs.
+(def- c1-plain-go ((i i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i 1500) (strbuf-to-str sb)
+    (let* ((chars "abpqrstuvw")
+           (nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (c (byte chars (fxmod (fxshr nx 16) 10)))
+           ((s1 !strbuf) (strbuf-push-byte! sb c)))
+      (if (fx= (fxmod i 30) 15)
+        (let* ((ch (byte chars (fx+ (fxmod (fx/ i 30) 8) 2)))
+               ((s2 !strbuf) (strbuf-push-str! s1 (cat (rep "a" 21) (bytes-byte ch) (rep "b" 21) (bytes-byte ch)))))
+          (c1-plain-go (fx+ i 1) nx s2))
+        (c1-plain-go (fx+ i 1) nx s1)))))
+
+;; Returns the 36,700-byte C1 regression plaintext matching both Z_RLE and Z_DEFAULT_STRATEGY zlib fixtures.
+(def- c1-plain () -> str
+  (cat (rep "A" 33000) (c1-plain-go 0 12345 (strbuf-new 4096))))
+
+;; Z_RLE zlib fixture (916 B) with >32 KiB prior output + Mode 0 'p'..'w' literal pairs after dist==1 runs.
+(def- c1-zlib-rle () -> str
+  (hex-dec
+    (cat "7801ecc18100000000c320b6fb4b0de4d500000000000000000000000000000000000000000000000000000000000000801b"
+         "010000ffff6dc1070100300c0230ada0801e8afd195872e7f350a0729ec38ff8a31297c3e5aad98565ab6aa31a59f829fed4"
+         "a8d835310e984e7970eddb1c60fc347f9a9b95e742dc9c9adbc1a68fda357e863f93567712b2a4d31dfb7a4b59888d9fe5cf"
+         "9688be6bb0360da866b2e0b6d7c28ff9e319cb994da98ddd9aeb684c6cede1e7f8730de3186adb8972326f840374859ff027"
+         "7565cc7065af1cc249a16e3a5efc883f6a63d437979166c6735982ad4d2f7e8a3fd54066f6905eb8b15dd795f43513fc347f"
+         "dacd6ef9d8a9dcd69ebaeb0e0d8df033fc99e808a166fbec728fccdddb9359f859feece9944e8797ad9d910ab73d4717f163"
+         "fed8f0e95ad1b1bc35893c714f9f829fe3cfdda8368d91b7788b9e655d4cd3839ff02733ec58daeb6c49e5891b4d6b12fc88"
+         "3f522338c77bda41055c052e77faf053fca989b069d8dc52599b23dceb51073fcd9f5eef5eb726eed95be67654d55b67e267"
+         "f833ebb1331ba4338cd93b4c750b27fc2c7ff6ce51424c2f617a6542b6a46afc983f06ab077d57ca0cb4dcbb91bc13183fc7"
+         "9fa3e944bbd0a8949d146f36a9bee027fc49dddca2ba6bb76f0a647cb0dbecc58ff82389967aeac296d577e1d4e536b5f829"
+         "fe9465d756f326be6e3aa5d5d02a073fcd9f9e9a6decc15b9c55cd004d18748c9fe1cfcc1ab855653887bd59e0a2e59c859f"
+         "e5cff2ced81c1bbc94035f152ea4aff063fe384735a0b9e1a8c6b2a656e05d357e8e3fb73c06d5357b51400cabafbd553bf8"
+         "097f3218573c3ddd9581b18d3aafc75efc883fd2985d175475504e52bd11bd3b8d9fe24fa15239042575adce25c4b5a9ade0"
+         "a7f9d3dad2ecb1ac9b80b2d2b4116f053fc39f190cc8ad111b737b5dd9f55d482d7e963f9b72ce2536abbbaef64a13dc5d14"
+         "fc983f4617aed9470957339eda65b708113fc79feb2edcf54add83b69234a737832dfc843f39abc7d00eed29079e768fbdd6"
+         "e047fc110ead73657baa35d79da22c754cfc147f6aecaa6b0a9adcf4367634b77b0be1a7f9d38524d406cb3aac368074e981"
+         "063fc39fd9b64447e6bab3f152d5b33367e267f9b3c68c715975942b20959671a10b3fe68faf5c2e5ef9bcd3e289c56dcb14"
+         "be8e3f575bd268f65433a7e619085bdb67fc843f39b86f63159d1b4fb9624df374831ff147d5d5599eeebc7b56df940a351b"
+         "113fc59f726995a9d572fd0096749cb5")))
+
+;; Z_DEFAULT_STRATEGY zlib fixture (1201 B) with >32 KiB prior output + Mode 0 'p'..'w' literal pairs after dist==1 runs.
+(def- c1-zlib-def () -> str
+  (hex-dec
+    (cat "7801ecd08100000000c320b6f94b1de4855061c0800103060c183060c0800103060c183060c0800103060c183060c0800103"
+         "060c183060c0800103060c183060c0800103060c183060c0800103060c183060c0800103060c183060c0800103060c183060"
+         "c0800103060c183060c0800103060c183060c0800103060c183060c0800103060c183060c0800103060c183060c080010306"
+         "0c183060c0800103060cbc0c0c0000ffff95974b9263310804cf2a4ec05fd777eaad6161793ada8e1e63542405eeaeae103d"
+         "a297277da6a3321d359594e027d5c5eda4b89ae5550b2d9d021d9b0209ffdf0810b70e09845fab38edd579795d63241f23b9"
+         "e44de51e574e479357fa3d79bd4533e74831468aebea7eef1531d5d66ef1f634bd79547ccc29c748bc478e77fb11c4e19de8"
+         "134421b5ca45a71a23554469ddc86bea75322ddaaf46c949cbb9763d462219b4968b2a5ef7527b2de9d0a7bfb68db74389e1"
+         "5c6bab1360a055fc203c01ed5853c7ca31d2c213570a75ca764335b82bcf520e5421db1c69e109916f048abcf7959f746bb7"
+         "0b062ef78e392d3c1564bb16c5bf76fba90c15d67dfc28724d67e3495b8e1e8bf4aeb2729a44329b8825b3e20b4fc0a8d779"
+         "08fa58066ad9e9f468299329a5b3f054a708e67ac9cd0a9c40a168430fe723c6480b4fb0f3c1cda5d2a4f378a458df121e31"
+         "465a780225c0514dd0a675142f20a1e3524a7a63a48527f5734f1714b6661cbbb41cb77ada43c21869e129ae3e133945c58c"
+         "8c009262966701ec9cd3c253162587a84f648a2f40857486b3346d3c9d85273ebb3e2f00f21b82d29efc32829f9ec9dc7842"
+         "23c5e8705eda8d7ad1c6a05a14416d76ba85271ccee3791d36197194d1d090011381eed3e530a1e940b23c5f4acc167930dd"
+         "b86085f371c19e155f78c288c011592ce9bcb02368d594d29f62634e1b4f0a83ea01d6785261553c79af985336475a78c2c5"
+         "cbd29c1b918bc3368e9e1ac4b79a6fb7f014cf4f0e4ef7da2ef28d9643af20363167c5179ee28dc7260230b1072462f39a12"
+         "f06a99520b4fd2cd70a2439878cd2ca7f46d381405e2c9a8f8c213316862106872e26ee8a661c9b6026233990b4f294c3b28"
+         "402eee84139c8055768c6463f9cf9f4e94dd0a3c929112284d0168deaf1f670a369e18dccc12d2324c049d1edcac4f3460c6"
+         "7cbb8527bc8de984dbe19770ae5da6e782185c627bd3597852fc0d8998060a9b6c85c5a8912aa26d91369e4ed06acc94b72d"
+         "d1826f00b382bd9e61eb985262819c0e97287653b628a76408c6102649ac9d58cb945a783a6ca9ac006f1bc424e9958226d6"
+         "566743e3df74169ec883cff744efe778a8c47621182844e4ccf8e24f349747e195743fe9bc6e096702b34d01fb9412a94ee7"
+         "2d6ffe4a7f59058c1183b1609a549019b5cc9685273edcd898f85a80ce2c72cf6282806f5d618799cec2939db742332f29ae"
+         "e12aefd9619fbea8b6dc6ee1894555690d161449067802a4309e82fd679b9c0b4f6f5d65fbe58b02cbf37d8e44f760e8cfa1"
+         "6aaeddc213ab2f0fe117fd1f50d42af6f67a929c65dae61d7dcacefb5aef59f8fbe282879e3767deba3809ce1fa7830d9433"
+         "90982488d58ff067571a44a4a5c7480b4fb8253abfb771bb7c9c323e5935f1504c6a8cb4f044f3b2793de76623a81f96749c"
+         "b5")))
+
+;; Verifies every truncation prefix [lo..hi) of raw stream c returns exact EOF error on both string and -into! APIs.
+(def- trunc-raw-err? ((c str) (lo i64) (hi i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((let ((p (sub c 0 lo)))
+       (and (err-is (z/deflate-decompress-limit p 2097152) "deflate: unexpected end of stream")
+            (into-err-is (z/deflate-decompress-into! p (u8-vec-make 0 0) 2097152) -4 "deflate: unexpected end of stream")))
+     (trunc-raw-err? c (fx+ lo 1) hi))
+    (t nil)))
+
+;; Verifies every truncation prefix [lo..hi) of zlib stream c returns exact truncation error on both string and -into! APIs.
+(def- trunc-zlib-err? ((c str) (lo i64) (hi i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((let* ((p (sub c 0 lo))
+            ((b !u8-vec) (z/zlib-decompress-into! p (u8-vec-make 0 0) 2097152))
+            (bn (z/deflate-into-len b))
+            (bm (z/deflate-into-err b)))
+       (and (err-is2 (z/zlib-decompress-limit p 2097152)
+                     "deflate: unexpected end of stream" "zlib: truncated adler-32 trailer")
+            (or (and (fx= bn -4) (equal bm "deflate: unexpected end of stream"))
+                (and (fx= bn -22) (equal bm "zlib: truncated adler-32 trailer")))))
+     (trunc-zlib-err? c (fx+ lo 1) hi))
+    (t nil)))
+
+;; Sweeps overlapping repeat periods dist = d..16 with length > 258 across raw/zlib L1/L6/L9 (copy-flat-match! & copy-overlap!).
+(def- overlap-dist-ok? ((d i64)) -> bool
+  (if (fx> d 16) t
+    (let* ((pat (prng d 0 (fx+ 100 d) (strbuf-new d)))
+           (p (cat "HDR" (rep pat (fx+ (fx/ 600 d) 2)) "END"))
+           (c6 (z/deflate-compress-level p 6))
+           (cz6 (z/zlib-compress-level p 6)))
+      (if (and (ok-is (z/deflate-decompress (z/deflate-compress-level p 1)) p)
+               (ok-is (z/deflate-decompress c6) p)
+               (into-ok-is (z/deflate-decompress-into! c6 (u8-vec-make 0 0) 65536) p)
+               (ok-is (z/deflate-decompress (z/deflate-compress-level p 9)) p)
+               (ok-is (z/zlib-decompress cz6) p)
+               (into-ok-is (z/zlib-decompress-into! cz6 (u8-vec-make 0 0) 65536) p))
+        (overlap-dist-ok? (fx+ d 1))
+        nil))))
+
+;; Sweeps lengths around the 274B l6-search-slow / chain-search handoff boundary [lo..hi] across L4/L6/L9.
+(def- eof274-sweep-ok? ((src str) (k i64) (hi i64)) -> bool
+  (if (fx> k hi) t
+    (let ((s (sub src 0 k)))
+      (if (and (ok-is (z/deflate-decompress (z/deflate-compress-level s 4)) s)
+               (ok-is (z/deflate-decompress (z/deflate-compress-level s 6)) s)
+               (ok-is (z/deflate-decompress (z/deflate-compress-level s 9)) s)
+               (ok-is (z/zlib-decompress (z/zlib-compress-level s 9)) s))
+        (eof274-sweep-ok? src (fx+ k 1) hi)
+        nil))))
+
+;; Sweeps windowed >256 KiB decompress output remainders 262144 + [r..33].
+(def- push-sb-rem-ok? ((base str) (r i64)) -> bool
+  (if (fx> r 33) t
+    (let* ((p (cat base (prng r 0 (fx+ 500 r) (strbuf-new r))))
+           (cz (z/zlib-compress-level p 6))
+           (cg (z/gzip-compress-level p 6)))
+      (if (and (ok-is (z/zlib-decompress-limit cz 524288) p)
+               (into-ok-is (z/zlib-decompress-into! cz (u8-vec-make 0 0) 524288) p)
+               (ok-is (z/gzip-decompress-limit cg 524288) p))
+        (push-sb-rem-ok? base (fx+ r 1))
+        nil))))
+
+;; Verifies tight output-limit enforcement for RLE-1 streams with exact error tags on both string and -into! APIs.
+(def- rle-limits-ok? ((p str) (c-raw str) (c-z str)) -> bool
+  (let ((n (len p))
+        (lim-msg "deflate: output exceeds limit")
+        (cx (z/deflate-fixed-ctx)))
+    (and (ok-is (z/deflate-decompress-limit c-raw n) p)
+         (into-ok-is (z/deflate-decompress-into! c-raw (u8-vec-make 0 0) n) p)
+         (into-ok-is (z/deflate-decompress-into-ctx! c-raw 0 (len c-raw) (u8-vec-make 0 0) n cx) p)
+         (err-is (z/deflate-decompress-limit c-raw (fx- n 1)) lim-msg)
+         (into-err-is (z/deflate-decompress-into! c-raw (u8-vec-make 0 0) (fx- n 1)) -1 lim-msg)
+         (err-is (z/deflate-decompress-limit c-raw (fx- n 258)) lim-msg)
+         (into-err-is (z/deflate-decompress-into! c-raw (u8-vec-make 0 0) (fx- n 258)) -1 lim-msg)
+         (err-is (z/deflate-decompress-limit c-raw 1000) lim-msg)
+         (into-err-is (z/deflate-decompress-into! c-raw (u8-vec-make 0 0) 1000) -1 lim-msg)
+         (err-is (z/deflate-decompress-limit c-raw 1) lim-msg)
+         (into-err-is (z/deflate-decompress-into! c-raw (u8-vec-make 0 0) 1) -1 lim-msg)
+         (ok-is (z/zlib-decompress-limit c-z n) p)
+         (into-ok-is (z/zlib-decompress-into! c-z (u8-vec-make 0 0) n) p)
+         (into-ok-is (z/zlib-decompress-into-ctx! c-z (u8-vec-make 0 0) n cx) p)
+         (err-is (z/zlib-decompress-limit c-z (fx- n 1)) lim-msg)
+         (into-err-is (z/zlib-decompress-into! c-z (u8-vec-make 0 0) (fx- n 1)) -1 lim-msg)
+         (err-is (z/zlib-decompress-limit c-z 4096) lim-msg)
+         (into-err-is (z/zlib-decompress-into! c-z (u8-vec-make 0 0) 4096) -1 lim-msg))))
+
+;; Verifies C1 Mode 0 literal-pair aliasing regression across all four -into! / -into-ctx! APIs and string APIs.
+(def- c1-fixture-ok? ((cz str) (plain str)) -> bool
+  (let ((cr (sub cz 2 (fx- (len cz) 4)))
+        (cx (z/deflate-fixed-ctx)))
+    (and (into-ok-is (z/zlib-decompress-into! cz (u8-vec-make 0 0) 1048576) plain)
+         (into-ok-is (z/zlib-decompress-into-ctx! cz (u8-vec-make 0 0) 1048576 cx) plain)
+         (into-ok-is (z/deflate-decompress-into! cr (u8-vec-make 0 0) 1048576) plain)
+         (into-ok-is (z/deflate-decompress-into-ctx! cr 0 (len cr) (u8-vec-make 0 0) 1048576 cx) plain)
+         (ok-is (z/zlib-decompress cz) plain)
+         (ok-is (z/deflate-decompress cr) plain))))
+
+;; Verifies RLE-to-checked-refill handoff: >512 B compressed block (bypassing dyn-small?), distinct literal
+;; tails after each RLE run (encoded as real literals, not backreferences), and exact max-out = (len p) so
+;; the checked tail-step! path stays active for the final <264 bytes after rle1-run! / rle1-done! exits.
+(def- rle-handoff-ok? () -> bool
+  (let* ((tail1 "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()")
+         (tail2 "ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210)(*&^%$#@!~")
+         (tail3 (prng 192 0 77777 (strbuf-new 192)))
+         (p (cat (prng 2048 0 12345 (strbuf-new 2048))
+                 (rep "Z" 4096) tail1
+                 (rep "Y" 2048) tail2
+                 (rep "X" 1024) tail3))
+         (n (len p))
+         (cr (z/deflate-compress-level p 6))
+         (cz (z/zlib-compress-level p 6))
+         (cx (z/deflate-fixed-ctx)))
+    (and (fx> (len cr) 512)
+         (into-ok-is (z/deflate-decompress-into! cr (u8-vec-make 0 0) n) p)
+         (into-ok-is (z/deflate-decompress-into-ctx! cr 0 (len cr) (u8-vec-make 0 0) n cx) p)
+         (into-ok-is (z/zlib-decompress-into! cz (u8-vec-make 0 0) n) p)
+         (into-ok-is (z/zlib-decompress-into-ctx! cz (u8-vec-make 0 0) n cx) p)
+         (ok-is (z/deflate-decompress cr) p)
+         (ok-is (z/zlib-decompress cz) p))))
+
+;; Verifies exact error tags when invalid-block-type, invalid-distance, truncation, and output-limit compete.
+(def- exact-err-tags-ok? () -> bool
+  (let* (;; BTYPE=11 (reserved/invalid block type): byte 0x07 = bfinal=1, btype=3.
+         (bad-btype (bytes-byte 7))
+         ;; Fixed Huffman block with dist=1 at olen=0 (invalid distance too far back):
+         ;; bfinal=1(1), btype=01(2), sym 257=len 3 (7b: 0000001), dist code 0=dist 1 (5b: 00000), EOB 256 (7b: 0000000).
+         ;; Bits LSB->MSB: 1, 1,0, 0,0,0,0,0,0,1, 0,0,0,0,0, 0,0,0,0,0,0,0 -> 0x03, 0x02, 0x00.
+         (bad-dist (cat (bytes-byte 3) (bytes-byte 2) (bytes-byte 0)))
+         ;; Truncated right after RLE start vs output-limit 0 on non-empty stream.
+         (rle-raw (z/deflate-compress-level (rep "Q" 1024) 6))
+         (rle-trunc (sub rle-raw 0 (fx- (len rle-raw) 1))))
+    (and (err-is (z/deflate-decompress bad-btype) "deflate: invalid block type")
+         (into-err-is (z/deflate-decompress-into! bad-btype (u8-vec-make 0 0) 1024) -5 "deflate: invalid block type")
+         (err-is (z/deflate-decompress bad-dist) "deflate: invalid distance too far back")
+         (into-err-is (z/deflate-decompress-into! bad-dist (u8-vec-make 0 0) 1024) -9 "deflate: invalid distance too far back")
+         (err-is (z/deflate-decompress-limit rle-trunc 1024) "deflate: unexpected end of stream")
+         (into-err-is (z/deflate-decompress-into! rle-trunc (u8-vec-make 0 0) 1024) -4 "deflate: unexpected end of stream")
+         (err-is (z/deflate-decompress-limit rle-trunc 0) "deflate: output exceeds limit")
+         (into-err-is (z/deflate-decompress-into! rle-trunc (u8-vec-make 0 0) 0) -1 "deflate: output exceeds limit"))))
+
+;; Runs all Wave-7Q regression and adversarial checks and returns final Tally.
+(def- run-all () -> Tally
+  (let* ((t0 (make-tally nil 0))
+         (cx (z/deflate-fixed-ctx))
+         ;; 1. Large RLE-1 zeros & non-zero runs (Mode 1 rle1-run! coalescing + -into! + windowed >256 KiB).
+         (z300k (rep (bytes-byte 0) 300000))
+         (cz-raw (z/deflate-compress-level z300k 6))
+         (cz-z (z/zlib-compress-level z300k 6))
+         (cz-g (z/gzip-compress-level z300k 6))
+         (t1 (check "rle-z300k-raw" (ok-is (z/deflate-decompress-limit cz-raw 300000) z300k) t0))
+         (t2 (check "rle-z300k-zlib" (ok-is (z/zlib-decompress-limit cz-z 300000) z300k) t1))
+         (t3 (check "rle-z300k-gzip" (ok-is (z/gzip-decompress-limit cz-g 300000) z300k) t2))
+         (t4 (check "rle-z300k-limits" (rle-limits-ok? z300k cz-raw cz-z) t3))
+         (t5 (check "rle-z300k-trunc-raw"
+                    (trunc-raw-err? cz-raw (if (fx> (len cz-raw) 40) (fx- (len cz-raw) 40) 0) (len cz-raw)) t4))
+         (t6 (check "rle-z300k-trunc-zlib"
+                    (trunc-zlib-err? cz-z (if (fx> (len cz-z) 40) (fx- (len cz-z) 40) 0) (len cz-z)) t5))
+         ;; 2. Opus C1 regression: >32 KiB + Mode 0 'p'..'w' literal pairs after dist==1 runs (Z_RLE & default strategy).
+         (c1p (c1-plain))
+         (t7 (check "c1-mode0-litpair-rle" (c1-fixture-ok? (c1-zlib-rle) c1p) t6))
+         (t8 (check "c1-mode0-litpair-default" (c1-fixture-ok? (c1-zlib-def) c1p) t7))
+         ;; 3. RLE-to-checked-refill handoff + exact error tags.
+         (t9 (check "rle-checked-refill-handoff" (rle-handoff-ok?) t8))
+         (t10 (check "exact-err-tags" (exact-err-tags-ok?) t9))
+         ;; 4. Alternating RLE-1 + literals + short-dist overlaps via string & -into! APIs.
+         (mrle (mixed-rle 32 (strbuf-new 49152)))
+         (cmr-z1 (z/zlib-compress-level mrle 1))
+         (cmr-z6 (z/zlib-compress-level mrle 6))
+         (cmr-z9 (z/zlib-compress-level mrle 9))
+         (t11 (check "mixed-rle-L1"
+                     (and (ok-is (z/zlib-decompress cmr-z1) mrle)
+                          (into-ok-is (z/zlib-decompress-into! cmr-z1 (u8-vec-make 0 0) 131072) mrle)) t10))
+         (t12 (check "mixed-rle-L6"
+                     (and (ok-is (z/zlib-decompress cmr-z6) mrle)
+                          (into-ok-is (z/zlib-decompress-into-ctx! cmr-z6 (u8-vec-make 0 0) 131072 cx) mrle)) t11))
+         (t13 (check "mixed-rle-L9"
+                     (and (ok-is (z/zlib-decompress cmr-z9) mrle)
+                          (into-ok-is (z/zlib-decompress-into! cmr-z9 (u8-vec-make 0 0) 131072) mrle)) t12))
+         (cmr (z/deflate-compress-level mrle 6))
+         (t14 (check "mixed-rle-trunc"
+                     (trunc-raw-err? cmr (if (fx> (len cmr) 40) (fx- (len cmr) 40) 0) (len cmr)) t13))
+         ;; 5. Overlapping short-distance sweep dist = 1..16 (copy-flat-match! & copy-overlap!).
+         (t15 (check "overlap-dist-1..16" (overlap-dist-ok? 1) t14))
+         ;; 6. Windowed >256 KiB remainder sweep at 256 KiB + 0..33.
+         (t16 (check "windowed-rem-0..33" (push-sb-rem-ok? (rep (bytes-byte 65) 262144) 0) t15))
+         ;; 7. Dense JSON-like & multi-head L4/L5/L6/L9 with golden bit-identity lengths & CRC-32 hashes.
+         (jrow "{\"id\":12345,\"name\":\"alpha-beta-gamma\",\"tags\":[\"fast\",\"pure\",\"alien\"],\"ok\":true}\n")
+         (jdoc (rep jrow 600))
+         (cj4 (z/zlib-compress-level jdoc 4))
+         (cj5 (z/zlib-compress-level jdoc 5))
+         (cj6 (z/zlib-compress-level jdoc 6))
+         (cj9 (z/zlib-compress-level jdoc 9))
+         (t17 (check "dense-json-L4-golden"
+                     (and (golden-is cj4 382 3716935341) (ok-is (z/zlib-decompress cj4) jdoc)) t16))
+         (t18 (check "dense-json-L5-golden"
+                     (and (golden-is cj5 382 3716935341) (ok-is (z/zlib-decompress cj5) jdoc)) t17))
+         (t19 (check "dense-json-L6-golden"
+                     (and (golden-is cj6 382 2387678911) (ok-is (z/zlib-decompress cj6) jdoc)) t18))
+         (t20 (check "dense-json-L9-golden"
+                     (and (golden-is cj9 261 1613179527) (ok-is (z/zlib-decompress cj9) jdoc)) t19))
+         ;; 8. EOF 274-byte boundary sweep crossing chain-search <-> l6-search-slow.
+         (eof-src (rep "abcd1234efgh5678abcd1234ijkl9012" 12))
+         (t21 (check "eof-274-boundary-sweep" (eof274-sweep-ok? eof-src 260 320) t20))
+         ;; 9. High-entropy random + mixed L9 & L6 DP binary with golden bit-identity lengths & CRC-32 hashes.
+         (rnd (prng 70000 0 987654321 (strbuf-new 70000)))
+         (crnd9 (z/zlib-compress-level rnd 9))
+         (t22 (check "rand-70k-L9-golden"
+                     (and (golden-is crnd9 70031 1368167208) (ok-is (z/zlib-decompress crnd9) rnd)) t21))
+         (dbin (dp-bin 49155 0 135792468 (strbuf-new 49155)))
+         (cdb6 (z/zlib-compress-level dbin 6))
+         (cdb9 (z/zlib-compress-level dbin 9))
+         (t23 (check "dp-bin-odd-L6-golden"
+                     (and (golden-is cdb6 39502 2817540770) (ok-is (z/zlib-decompress cdb6) dbin)) t22))
+         (t24 (check "dp-bin-odd-L9-golden"
+                     (and (golden-is cdb9 39446 2348941538) (ok-is (z/zlib-decompress cdb9) dbin)) t23))
+         ;; 10. 32768B window boundary across L6 DP and L9 multi-head with golden bit-identity hashes.
+         (win32 (cat "W7Q_HEAD_MARKER_0123456789" (prng 32742 0 424242 (strbuf-new 32742)) "W7Q_HEAD_MARKER_0123456789"))
+         (cw6 (z/zlib-compress-level win32 6))
+         (cw9 (z/zlib-compress-level win32 9))
+         (t25 (check "win32k-L6-golden"
+                     (and (golden-is cw6 32805 1048932849) (ok-is (z/zlib-decompress cw6) win32)) t24))
+         (t26 (check "win32k-L9-golden"
+                     (and (golden-is cw9 32812 1389331079) (ok-is (z/zlib-decompress cw9) win32)) t25)))
+    t26))
+
+;; Formats failed test labels into a space-separated string.
+(def- fmt-fails ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (fmt-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc " " (car xs))))))
+
+;; Entrypoint returning ALL_TESTS_PASSED on success or failing check labels (100% pure, --caps none).
+(def main () -> str
+  (let* ((res (run-all))
+         (fs (tally-fails res)))
+    (if (null fs)
+      (cat "ALL_TESTS_PASSED " (str (tally-count res)))
+      (cat "FAIL: " (fmt-fails (reverse fs) "")))))

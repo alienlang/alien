@@ -3810,6 +3810,8 @@
     (sec "deflate" '((rat run-pdf-compiles ("deflate"))
       (ra run-modes "deflate --strict-types --caps none" "tests/stdlib/codec/compression/deflate_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "deflate_w7o --strict-types --caps none" "tests/stdlib/codec/compression/deflate_w7o_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-modes "deflate_w7q --strict-types --caps none" "tests/stdlib/codec/compression/deflate_w7q_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-wasm32-compact "deflate_w7q" "tests/stdlib/codec/compression/deflate_w7q_test.aln")
       (rat run-pdf-compiles ("deflate_stream"))
       (ra run-modes "deflate_stream --strict-types --caps none" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-peak-live-cases-rt "deflate_stream bounded copy-volume (32k 1B stored + interleaved)" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict
