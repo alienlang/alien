@@ -62,6 +62,24 @@
       (let ((di (fx+ dst-off j)))
         (f32v-add-scaled-row src src-off dst-off scale (fx+ j 1) d
           (f32-vec-set dst di (f64+ (f32-vec-ref dst di) (f32-round (f64* (f32-vec-ref src (fx+ src-off j)) scale))))))))
+  ;; Batched 4-row unweighted f32 accumulation into dst[dst-off+j] in exact left-to-right binary32 order (4x less dst traffic, 0 ULP).
+  (def- f32v-add4-row ((src f32-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (dst-off i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d) dst
+      (let* ((di (fx+ dst-off j))
+             (s0 (f32-round (f64+ (f32-vec-ref dst di) (f32-vec-ref src (fx+ o0 j)))))
+             (s1 (f32-round (f64+ s0 (f32-vec-ref src (fx+ o1 j)))))
+             (s2 (f32-round (f64+ s1 (f32-vec-ref src (fx+ o2 j))))))
+        (f32v-add4-row src o0 o1 o2 o3 dst-off (fx+ j 1) d (f32-vec-set dst di (f64+ s2 (f32-vec-ref src (fx+ o3 j))))))))
+  ;; Batched 4-row scaled f32 accumulation into dst[dst-off+j] in exact left-to-right binary32 order (4x less dst traffic, 0 ULP).
+  (def- f32v-add4-scaled-row ((src f32-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (w0 f64) (w1 f64) (w2 f64) (w3 f64)
+                              (dst-off i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d) dst
+      (let* ((di (fx+ dst-off j))
+             (s0 (f32-round (f64+ (f32-vec-ref dst di) (f32-round (f64* (f32-vec-ref src (fx+ o0 j)) w0)))))
+             (s1 (f32-round (f64+ s0 (f32-round (f64* (f32-vec-ref src (fx+ o1 j)) w1)))))
+             (s2 (f32-round (f64+ s1 (f32-round (f64* (f32-vec-ref src (fx+ o2 j)) w2))))))
+        (f32v-add4-scaled-row src o0 o1 o2 o3 w0 w1 w2 w3 dst-off (fx+ j 1) d
+          (f32-vec-set dst di (f64+ s2 (f32-round (f64* (f32-vec-ref src (fx+ o3 j)) w3))))))))
   ;; Scales !f32-vec dst[dst-off+j] by scale in place for j in [0, d) (8-wide AVX2 v8f32, bit-exact).
   (def- f32v-scale-row ((dst-off i64) (scale f64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j d) dst
@@ -69,16 +87,26 @@
   ;; Copies f32-vec src[src-off..src-off+d) into !f32-vec dst[dst-off..dst-off+d) (ascending BCE loop).
   (def- f32v-copy-row ((src f32-vec) (src-off i64) (dst-off i64) (j i64) (d i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j d) dst (f32v-copy-row src src-off dst-off (fx+ j 1) d (f32-vec-set dst (fx+ dst-off j) (f32-vec-ref src (fx+ src-off j))))))
-  ;; Loops entries k in [s0, s1) for one bag of f32/half embedding-bag (fwd or bwd) into flat !f32-vec dst.
+  ;; Loops entries k in [s0, s1) for one bag of f32/half embedding-bag (4-row batched SIMD unweighted fwd, 1-row scaled/bwd).
   (def- eb-bag-f32v ((bwd-p bool) (pv f32-vec) (vpv any) (wpv any) (v i64) (d i64) (b-off i64)
                      (k i64) (s1 i64) (msc f64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= k s1) dst
-      (let ((r (pure-buf-ref vpv k)))
-        (if (or (not (fixnump r)) (fx< r 0) (fx>= r v))
-          (error (if bwd-p "ml-eval-pure: embedding-bag-bwd value index out of bounds" "ml-eval-pure: embedding-bag value index out of bounds"))
-          (let* ((sc (if (null wpv) msc (f32-round (to-f64 (pure-buf-ref wpv k))))) (r-off (fx* r d))
-                 ((dst1 !f32-vec) (if bwd-p (f32v-add-scaled-row pv b-off r-off sc 0 d dst) (f32v-add-scaled-row pv r-off b-off sc 0 d dst))))
-            (eb-bag-f32v bwd-p pv vpv wpv v d b-off (fx+ k 1) s1 msc dst1))))))
+    (cond
+      ((and (not bwd-p) (null wpv) (fx<= (fx+ k 4) s1))
+       (let ((r0 (pure-buf-ref vpv k)) (r1 (pure-buf-ref vpv (fx+ k 1)))
+             (r2 (pure-buf-ref vpv (fx+ k 2))) (r3 (pure-buf-ref vpv (fx+ k 3))))
+         (if (and (fixnump r0) (fx>= r0 0) (fx< r0 v) (fixnump r1) (fx>= r1 0) (fx< r1 v)
+                  (fixnump r2) (fx>= r2 0) (fx< r2 v) (fixnump r3) (fx>= r3 0) (fx< r3 v))
+           (eb-bag-f32v nil pv vpv nil v d b-off (fx+ k 4) s1 msc
+             (f32v-add4-row pv (fx* r0 d) (fx* r1 d) (fx* r2 d) (fx* r3 d) b-off 0 d dst))
+           (error "ml-eval-pure: embedding-bag value index out of bounds"))))
+      ((fx< k s1)
+       (let ((r (pure-buf-ref vpv k)))
+         (if (or (not (fixnump r)) (fx< r 0) (fx>= r v))
+           (error (if bwd-p "ml-eval-pure: embedding-bag-bwd value index out of bounds" "ml-eval-pure: embedding-bag value index out of bounds"))
+           (let* ((sc (if (null wpv) msc (f32-round (to-f64 (pure-buf-ref wpv k))))) (r-off (fx* r d))
+                  ((dst1 !f32-vec) (if bwd-p (f32v-add-scaled-row pv b-off r-off sc 0 d dst) (f32v-add-scaled-row pv r-off b-off sc 0 d dst))))
+             (eb-bag-f32v bwd-p pv vpv wpv v d b-off (fx+ k 1) s1 msc dst1)))))
+      (t dst)))
   ;; Loops bags b in [0, bsz) for f32/half embedding-bag (fwd or bwd) into flat !f32-vec dst.
   (def- eb-bags-f32v ((bwd-p bool) (pv f32-vec) (vpv any) (opv any) (wpv any) (v i64) (b i64) (bsz i64)
                       (d i64) (mode i64) (dst !f32-vec)) -> f32-vec
@@ -421,18 +449,14 @@
       (let* ((idx (fx+ dst-off k))
              (nv (f64+ (f64-vec-ref dst idx) (f64* alpha (f64-vec-ref src (fx+ src-off k))))))
         (hstu-axpy-f64v src src-off alpha dst-off (fx+ k 1) d (f64-vec-set dst idx nv)))))
-  ;; Computes 4 Q.K dot products for p in [q-off..end) into tmp[0..3] (4-wide AVX2 lv3, 2x fewer Q loads).
-  (def- hstu-dot4-f64v ((qv f64-vec) (kv f64-vec) (p i64) (end i64)
-                       (d0 i64) (d1 i64) (d2 i64) (d3 i64)
-                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (tmp !f64-vec)) -> !f64-vec
-    (if (fx>= p end)
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set tmp 0 s0) 1 s1) 2 s2) 3 s3)
+  ;; Computes 4 Q.K dot products for p in [q-off..end) into tmp[0..3] (4-wide AVX2 lv3, 0 bailouts).
+  (def- hstu-dot4-f64v ((qv f64-vec) (kv f64-vec) (p i64) (end i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64)
+                        (s0 f64) (s1 f64) (s2 f64) (s3 f64) (tmp !f64-vec)) -> !f64-vec
+    (if (fx>= p end) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set tmp 0 s0) 1 s1) 2 s2) 3 s3)
       (let ((q0 (f64-vec-ref qv p)))
         (hstu-dot4-f64v qv kv (fx+ p 1) end d0 d1 d2 d3
-                        (f64+ s0 (f64* q0 (f64-vec-ref kv (fx+ p d0))))
-                        (f64+ s1 (f64* q0 (f64-vec-ref kv (fx+ p d1))))
-                        (f64+ s2 (f64* q0 (f64-vec-ref kv (fx+ p d2))))
-                        (f64+ s3 (f64* q0 (f64-vec-ref kv (fx+ p d3)))) tmp))))
+                        (f64+ s0 (f64* q0 (f64-vec-ref kv (fx+ p d0)))) (f64+ s1 (f64* q0 (f64-vec-ref kv (fx+ p d1))))
+                        (f64+ s2 (f64* q0 (f64-vec-ref kv (fx+ p d2)))) (f64+ s3 (f64* q0 (f64-vec-ref kv (fx+ p d3)))) tmp))))
   ;; Accumulates a0*src[s0+k] + a1*src[s1+k] + a2*src[s2+k] + a3*src[s3+k] in exact left-to-right order (8-wide AVX-512 / 4-wide AVX2).
   (def- hstu-axpy4-f64v ((src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
                          (a0 f64) (a1 f64) (a2 f64) (a3 f64) (dst-off i64)
@@ -462,42 +486,33 @@
         (hstu-bwd-dkv-f64v qv dov q-off dk-off dv-off ds w (fx+ k 1) d
                            (f64-vec-set (f64-vec-set dst dki nk) dvi nv)))))
   ;; Computes one HSTU forward attention weight from raw dot product and optional bias.
-  (def- hstu-fwd-weight ((dot f64) (bv any) (b-row-off i64) (i i64) (j i64) (max-s i64)
-                         (scale f64) (nscale f64)) -> f64
-    (let* ((s0v (f64* dot scale))
-           (s1v (if (f64-vecp bv) (f64+ s0v (f64-vec-ref bv (eval-hstu-bias-idx b-row-off i j max-s))) s0v)))
+  (def- hstu-fwd-weight ((dot f64) (bv any) (b-row-off i64) (i i64) (j i64) (max-s i64) (scale f64) (nscale f64)) -> f64
+    (let* ((s0v (f64* dot scale)) (s1v (if (f64-vecp bv) (f64+ s0v (f64-vec-ref bv (eval-hstu-bias-idx b-row-off i j max-s))) s0v)))
       (f64* (eval-hstu-silu-impl s1v "") nscale)))
-  ;; Inner key loop j in [0, j-end) for pure HSTU forward (4-key lv3 AVX2 dot + 4-key 8-wide AVX-512 axpy).
-  (def- hstu-fwd-j-f64v ((qv f64-vec) (kv f64-vec) (vv f64-vec) (bv any)
-                         (q-off i64) (k-off i64) (k-stride i64) (d i64)
-                         (i i64) (j i64) (j-end i64) (max-s i64) (b-row-off i64)
-                         (scale f64) (nscale f64) (tmp !f64-vec) (dst !f64-vec)) -> !f64-vec
+  ;; Fallback key loop j in [0, j-end) for pure HSTU forward when lb < 8, lb > cap-s, or d < 8 (4-key lv3 AVX2 dot + 4-key axpy).
+  (def- hstu-fwd-j-f64v ((qv f64-vec) (kv f64-vec) (vv f64-vec) (bv any) (q-off i64) (k-off i64) (k-stride i64) (d i64)
+                         (i i64) (j i64) (j-end i64) (max-s i64) (b-row-off i64) (scale f64) (nscale f64) (tmp !f64-vec) (dst !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) j-end)
        (let* ((k1 (fx+ k-off k-stride)) (k2 (fx+ k1 k-stride)) (k3 (fx+ k2 k-stride))
-              ((t1 !f64-vec) (hstu-dot4-f64v qv kv q-off (fx+ q-off d)
-                                             (fx- k-off q-off) (fx- k1 q-off) (fx- k2 q-off) (fx- k3 q-off)
-                                             0.0 0.0 0.0 0.0 tmp))
+              ((t1 !f64-vec) (hstu-dot4-f64v qv kv q-off (fx+ q-off d) (fx- k-off q-off) (fx- k1 q-off) (fx- k2 q-off) (fx- k3 q-off) 0.0 0.0 0.0 0.0 tmp))
               (w0 (hstu-fwd-weight (f64-vec-ref t1 0) bv b-row-off i j max-s scale nscale))
               (w1 (hstu-fwd-weight (f64-vec-ref t1 1) bv b-row-off i (fx+ j 1) max-s scale nscale))
               (w2 (hstu-fwd-weight (f64-vec-ref t1 2) bv b-row-off i (fx+ j 2) max-s scale nscale))
               (w3 (hstu-fwd-weight (f64-vec-ref t1 3) bv b-row-off i (fx+ j 3) max-s scale nscale))
               ((dst1 !f64-vec) (hstu-axpy4-f64v vv k-off k1 k2 k3 w0 w1 w2 w3 q-off 0 d dst)))
-         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k3 k-stride) k-stride d
-                          i (fx+ j 4) j-end max-s b-row-off scale nscale t1 dst1)))
+         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k3 k-stride) k-stride d i (fx+ j 4) j-end max-s b-row-off scale nscale t1 dst1)))
       ((fx<= (fx+ j 2) j-end)
        (let* ((k1 (fx+ k-off k-stride))
               ((t1 !f64-vec) (hstu-dot2-f64v qv kv qv kv q-off (fx+ q-off d) (fx- k-off q-off) (fx- k1 q-off) 0.0 0.0 tmp))
               (w0 (hstu-fwd-weight (f64-vec-ref t1 0) bv b-row-off i j max-s scale nscale))
               (w1 (hstu-fwd-weight (f64-vec-ref t1 1) bv b-row-off i (fx+ j 1) max-s scale nscale))
               ((dst1 !f64-vec) (hstu-axpy2-f64v vv k-off k1 w0 w1 q-off 0 d dst)))
-         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k1 k-stride) k-stride d
-                          i (fx+ j 2) j-end max-s b-row-off scale nscale t1 dst1)))
+         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k1 k-stride) k-stride d i (fx+ j 2) j-end max-s b-row-off scale nscale t1 dst1)))
       ((fx< j j-end)
        (let* ((w (hstu-fwd-weight (hstu-dot-f64v qv q-off kv k-off 0 d 0.0) bv b-row-off i j max-s scale nscale))
               ((dst1 !f64-vec) (hstu-axpy-f64v vv k-off w q-off 0 d dst)))
-         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k-off k-stride) k-stride d
-                          i (fx+ j 1) j-end max-s b-row-off scale nscale tmp dst1)))
+         (hstu-fwd-j-f64v qv kv vv bv q-off (fx+ k-off k-stride) k-stride d i (fx+ j 1) j-end max-s b-row-off scale nscale tmp dst1)))
       (t dst)))
   ;; Inner key loop j in [0, j-end) for pure HSTU backward: 2-acc lv3 dot2 + fused dk/dv AVX2 axpy.
   (def- hstu-bwd-j-f64v ((dov f64-vec) (qv f64-vec) (kv f64-vec) (vv f64-vec) (bv any)
@@ -541,20 +556,20 @@
          (hstu-tr-k-row kv kb (fx+ k2 (fxshl lb 1)) (fx+ p 4) d lb (f64-vec-set t3 (fx+ k2 lb) (f64-vec-ref kv (fx+ s 3))))))
       ((fx< p d) (hstu-tr-k-row kv kb (fx+ ko lb) (fx+ p 1) d lb (f64-vec-set kt ko (f64-vec-ref kv (fx+ kb p)))))
       (t kt)))
-  (def- hstu-tr-k-head ((kv f64-vec) (k-off i64) (k-stride i64) (j i64) (lb i64) (d i64) (kt !f64-vec)) -> !f64-vec
+  (def- hstu-tr-k-head ((kv f64-vec) (k-off i64) (k-stride i64) (j i64) (lb i64) (d i64) (dst0 i64) (kt !f64-vec)) -> !f64-vec
     (if (fx>= j lb) kt
-      (hstu-tr-k-head kv (fx+ k-off k-stride) k-stride (fx+ j 1) lb d (hstu-tr-k-row kv k-off j 0 d lb kt))))
-  ;; Exact 8-wide AVX-512 Q[q-off..+d) @ Kt[0..d, 0..j-end) into sbuf[0..j-end) (0-ULP sequential k order).
-  (def- hstu-qk-row-v ((qv f64-vec) (kt &f64-vec) (q-off i64) (p i64) (d i64) (lb i64) (j-end i64) (sbuf !f64-vec)) -> !f64-vec
+      (hstu-tr-k-head kv (fx+ k-off k-stride) k-stride (fx+ j 1) lb d dst0 (hstu-tr-k-row kv k-off (fx+ dst0 j) 0 d lb kt))))
+  ;; Exact 8-wide AVX-512 Q[q-off..+d) @ Kt[k-off0..+d*lb) into sbuf[so..so+j-end) (0-ULP sequential k order).
+  (def- hstu-qk-row-v ((qv f64-vec) (kt &f64-vec) (k-off0 i64) (q-off i64) (so i64) (p i64) (d i64) (lb i64) (j-end i64) (sbuf !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ p 4) d)
-       (let* ((k0 (fx* p lb)) (k1 (fx+ k0 lb)) (k2 (fx+ k1 lb)) (qp (fx+ q-off p)))
-         (hstu-qk-row-v qv kt q-off (fx+ p 4) d lb j-end
+       (let* ((k0 (fx+ k-off0 (fx* p lb))) (k1 (fx+ k0 lb)) (k2 (fx+ k1 lb)) (qp (fx+ q-off p)))
+         (hstu-qk-row-v qv kt k-off0 q-off so (fx+ p 4) d lb j-end
            (hstu-axpy4-f64v kt k0 k1 k2 (fx+ k2 lb) (f64-vec-ref qv qp) (f64-vec-ref qv (fx+ qp 1))
-                            (f64-vec-ref qv (fx+ qp 2)) (f64-vec-ref qv (fx+ qp 3)) 0 0 j-end sbuf))))
+                            (f64-vec-ref qv (fx+ qp 2)) (f64-vec-ref qv (fx+ qp 3)) so 0 j-end sbuf))))
       ((fx< p d)
-       (hstu-qk-row-v qv kt q-off (fx+ p 1) d lb j-end
-         (hstu-axpy-f64v kt (fx* p lb) (f64-vec-ref qv (fx+ q-off p)) 0 0 j-end sbuf)))
+       (hstu-qk-row-v qv kt k-off0 q-off so (fx+ p 1) d lb j-end
+         (hstu-axpy-f64v kt (fx+ k-off0 (fx* p lb)) (f64-vec-ref qv (fx+ q-off p)) so 0 j-end sbuf)))
       (t sbuf)))
   ;; Scales sbuf[0..j-end) (+ Toeplitz bias bv[b-off - j] or dense 4D bias bv[b-off + j]) and writes -|s| into sbuf[lb..lb+j-end) (0 ULP).
   (def- hstu-prep-nb-v ((sbuf !f64-vec) (lb i64) (scale f64) (j i64) (j-end i64)) -> !f64-vec
@@ -576,34 +591,72 @@
              (p0 (if (not (f64< s 0.0)) (f64/ s den) (f64* s (f64/ e den))))
              (p1 (if (f64< s -87.0) 0.0 p0)) (p2 (if (f64> s 87.0) s p1)) (sv (if (f64= s s) p2 s)))
         (hstu-silu-fin-v smw off nscale (fx+ j 1) tc (f64-vec-set sbuf idx (f64* sv nscale))))))
-  ;; Accumulates precomputed weights wv[0..j-end) @ V[k-off + j*k-stride] via 8-wide AVX-512 hstu-axpy4-f64v.
-  (def- hstu-pv-row-v ((wv &f64-vec) (vv f64-vec) (k-off i64) (k-stride i64) (q-off i64) (d i64)
+  ;; Vectorized bit-exact HSTU backward SiLU weights: ds_sc -> dbuf[0..), ds_raw -> dbuf[512..), w -> dbuf[1024..) (8-wide AVX-512, 0 ULP).
+  (def- hstu-bwd-silu-v ((smw &f64-vec) (off i64) (scale f64) (nscale f64) (j i64) (tc i64) (sbuf &f64-vec) (dbuf !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) dbuf
+      (let* ((idx (fx+ off j)) (s (f64-vec-ref sbuf idx)) (e (f64-vec-ref smw (fx+ 1056 j)))
+             (dw (f64-vec-ref dbuf idx)) (den (f64+ 1.0 e)) (inv (f64/ 1.0 den))
+             (neg (f64< s 0.0)) (nan (not (f64= s s)))
+             (sv0 (if (not neg) (f64/ s den) (f64* s (f64/ e den))))
+             (sv1 (if (f64< s -87.0) 0.0 sv0)) (sv2 (if (f64> s 87.0) s sv1)) (sv (if nan s sv2))
+             (sg0 (if (not neg) (f64* inv (f64+ 1.0 (f64* s (f64* e inv)))) (f64* (f64* e inv) (f64+ 1.0 (f64* s inv)))))
+             (sg1 (if (f64< s -87.0) 0.0 sg0)) (sg2 (if (f64> s 87.0) 1.0 sg1)) (sg (if nan s sg2))
+             (ds-raw (f64* (f64* dw nscale) sg))
+             ((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dbuf idx (f64* ds-raw scale)) (fx+ 512 idx) ds-raw) (fx+ 1024 idx) (f64* sv nscale))))
+        (hstu-bwd-silu-v smw off scale nscale (fx+ j 1) tc sbuf d1))))
+  ;; Copies one query row's weights from dbuf[0..j-end) (ds_sc) & dbuf[1024..1024+j-end) (w) transposed into wmat[j*lb + i] & wmat[4096 + j*lb + i].
+  (def- hstu-bwd-save-wd ((dbuf &f64-vec) (i i64) (j i64) (j-end i64) (lb i64) (wmat !f64-vec)) -> !f64-vec
+    (if (fx>= j j-end) wmat
+      (let ((p (fx+ (fx* j lb) i)))
+        (hstu-bwd-save-wd dbuf i (fx+ j 1) j-end lb (f64-vec-set (f64-vec-set wmat p (f64-vec-ref dbuf j)) (fx+ 4096 p) (f64-vec-ref dbuf (fx+ 1024 j)))))))
+  ;; Accumulates d_bias for query i over j in [0..j-end) from dbuf[512..512+j-end).
+  (def- hstu-bwd-dbias ((dbuf &f64-vec) (n-qkv i64) (i i64) (j i64) (j-end i64) (max-s i64) (b-row-off i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j j-end) dst
+      (let ((bi (fx+ (fx* 3 n-qkv) (eval-hstu-bias-idx b-row-off i j max-s))))
+        (hstu-bwd-dbias dbuf n-qkv i (fx+ j 1) j-end max-s b-row-off (f64-vec-set dst bi (f64+ (f64-vec-ref dst bi) (f64-vec-ref dbuf (fx+ 512 j))))))))
+  ;; Batched 4-key 8-wide AVX-512 dK & dV finish across j in [0..lb) from transposed wmat (exact ascending i order, 0 ULP!).
+  (def- hstu-bwd-dkv-mat ((wmat &f64-vec) (qv f64-vec) (dov f64-vec) (k0 i64) (k-stride i64) (d i64) (n-qkv i64)
+                          (j i64) (lb i64) (causal-p bool) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j lb) dst
+      (let* ((i0 (if causal-p j 0)) (k-off (fx+ k0 (fx* j k-stride))) (q0 (fx+ k0 (fx* i0 k-stride))) (jb (fx* j lb))
+             ((d1 !f64-vec) (hstu-pv-row-v wmat jb qv q0 k-stride (fx+ n-qkv k-off) d i0 lb dst))
+             ((d2 !f64-vec) (hstu-pv-row-v wmat (fx+ 4096 jb) dov q0 k-stride (fx+ (fxshl n-qkv 1) k-off) d i0 lb d1)))
+        (hstu-bwd-dkv-mat wmat qv dov k0 k-stride d n-qkv (fx+ j 1) lb causal-p d2))))
+  ;; Accumulates precomputed weights wv[woff..woff+j-end) @ V[k-off + j*k-stride] via 8-wide AVX-512 hstu-axpy4-f64v.
+  (def- hstu-pv-row-v ((wv &f64-vec) (woff i64) (vv f64-vec) (k-off i64) (k-stride i64) (q-off i64) (d i64)
                        (j i64) (j-end i64) (dst !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) j-end)
-       (let* ((k1 (fx+ k-off k-stride)) (k2 (fx+ k1 k-stride)) (k3 (fx+ k2 k-stride)))
-         (hstu-pv-row-v wv vv (fx+ k3 k-stride) k-stride q-off d (fx+ j 4) j-end
-           (hstu-axpy4-f64v vv k-off k1 k2 k3 (f64-vec-ref wv j) (f64-vec-ref wv (fx+ j 1))
-                            (f64-vec-ref wv (fx+ j 2)) (f64-vec-ref wv (fx+ j 3)) q-off 0 d dst))))
+       (let* ((k1 (fx+ k-off k-stride)) (k2 (fx+ k1 k-stride)) (k3 (fx+ k2 k-stride)) (wj (fx+ woff j)))
+         (hstu-pv-row-v wv woff vv (fx+ k3 k-stride) k-stride q-off d (fx+ j 4) j-end
+           (hstu-axpy4-f64v vv k-off k1 k2 k3 (f64-vec-ref wv wj) (f64-vec-ref wv (fx+ wj 1))
+                            (f64-vec-ref wv (fx+ wj 2)) (f64-vec-ref wv (fx+ wj 3)) q-off 0 d dst))))
       ((fx<= (fx+ j 2) j-end)
-       (let ((k1 (fx+ k-off k-stride)))
-         (hstu-pv-row-v wv vv (fx+ k1 k-stride) k-stride q-off d (fx+ j 2) j-end
-           (hstu-axpy2-f64v vv k-off k1 (f64-vec-ref wv j) (f64-vec-ref wv (fx+ j 1)) q-off 0 d dst))))
+       (let ((k1 (fx+ k-off k-stride)) (wj (fx+ woff j)))
+         (hstu-pv-row-v wv woff vv (fx+ k1 k-stride) k-stride q-off d (fx+ j 2) j-end
+           (hstu-axpy2-f64v vv k-off k1 (f64-vec-ref wv wj) (f64-vec-ref wv (fx+ wj 1)) q-off 0 d dst))))
       ((fx< j j-end)
-       (hstu-pv-row-v wv vv (fx+ k-off k-stride) k-stride q-off d (fx+ j 1) j-end
-         (hstu-axpy-f64v vv k-off (f64-vec-ref wv j) q-off 0 d dst)))
+       (hstu-pv-row-v wv woff vv (fx+ k-off k-stride) k-stride q-off d (fx+ j 1) j-end
+         (hstu-axpy-f64v vv k-off (f64-vec-ref wv (fx+ woff j)) q-off 0 d dst)))
       (t dst)))
-  ;; Unified (b, h, i) loop for pure HSTU forward and backward over pre-validated offsets (reuses single kt/sbuf/smw across all heads, 0 per-head alloc!).
+  ;; Fallback dK/dV loop when lb > 64 (reads ds_sc=dbuf[j], ds_raw=dbuf[512+j], w=dbuf[1024+j]).
+  (def- hstu-bwd-dkv-loop ((dbuf &f64-vec) (qv f64-vec) (dov f64-vec) (q-off i64) (k-off i64) (k-stride i64)
+                           (d i64) (n-qkv i64) (j i64) (j-end i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j j-end) dst
+      (let* ((ds-sc (f64-vec-ref dbuf j)) (w (f64-vec-ref dbuf (fx+ 1024 j)))
+             ((d1 !f64-vec) (hstu-bwd-dkv-f64v qv dov q-off (fx+ n-qkv k-off) (fx+ (fxshl n-qkv 1) k-off) ds-sc w 0 d dst)))
+        (hstu-bwd-dkv-loop dbuf qv dov q-off (fx+ k-off k-stride) k-stride d n-qkv (fx+ j 1) j-end d1))))
+  ;; Unified (b, h, i) loop for pure HSTU forward and backward over pre-validated offsets (reuses single kt/sbuf/dbuf/wmat/smw across all heads!).
   (def- hstu-bhi-f64v ((dov any) (qv f64-vec) (kv f64-vec) (vv f64-vec) (opv any) (bv any)
                       (b i64) (bsz i64) (h i64) (nh i64) (d i64) (n-qkv i64) (cap-s i64)
                       (i i64) (lb i64) (off i64) (k0 i64) (q-off i64) (b-row-off i64) (nscale f64)
                       (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
-                      (causal-p bool) (kt !f64-vec) (sbuf !f64-vec) (smw !f64-vec) (tmp !f64-vec) (dst !f64-vec)) -> !f64-vec
+                      (causal-p bool) (kt !f64-vec) (sbuf !f64-vec) (dbuf !f64-vec) (wmat !f64-vec) (smw !f64-vec) (tmp !f64-vec) (dst !f64-vec)) -> !f64-vec
     (cond
       ((fx>= b bsz) dst)
       ((fx>= h nh)
        (hstu-bhi-f64v dov qv kv vv opv bv (fx+ b 1) bsz 0 nh d n-qkv cap-s 0 -1 -2 0 0 0 0.0
-                      max-s bias-h scale norm-mode causal-p kt sbuf smw tmp dst))
+                      max-s bias-h scale norm-mode causal-p kt sbuf dbuf wmat smw tmp dst))
       ((fx< lb 0)
        (let* ((s0 (pure-buf-ref opv b))
               (nlb (fx- (pure-buf-ref opv (fx+ b 1)) s0))
@@ -611,35 +664,50 @@
               (nsc (eval-hstu-norm-scale nlb max-s norm-mode))
               (bro (if (null bv) 0 (eval-hstu-bias-row-off bias-h b h nh max-s (fx- (fx* 2 max-s) 1))))
               (nk0 (fx* (fx+ (fx* s0 nh) h) d)))
-         (if (and (not (f64-vecp dov)) (fx>= nlb 8) (fx<= nlb cap-s) (fx>= d 8))
-           (let (((kt1 !f64-vec) (hstu-tr-k-head kv nk0 (fx* nh d) 0 nlb d kt)))
+         (if (and (fx>= nlb 8) (fx<= nlb cap-s) (fx>= d 8))
+           (let* (((kt1 !f64-vec) (hstu-tr-k-head kv nk0 (fx* nh d) 0 nlb d 0 kt))
+                  ((kt2 !f64-vec) (if (f64-vecp dov) (hstu-tr-k-head vv nk0 (fx* nh d) 0 nlb d (fx* d cap-s) kt1) kt1)))
              (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s 0 nlb -1 nk0 nk0 bro nsc
-                            max-s bias-h scale norm-mode causal-p kt1 sbuf smw tmp dst))
+                            max-s bias-h scale norm-mode causal-p kt2 sbuf dbuf wmat smw tmp dst))
            (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s 0 nlb -2 nk0 nk0 bro nsc
-                          max-s bias-h scale norm-mode causal-p kt sbuf smw tmp dst))))
+                          max-s bias-h scale norm-mode causal-p kt sbuf dbuf wmat smw tmp dst))))
       ((fx>= i lb)
-       (hstu-bhi-f64v dov qv kv vv opv bv b bsz (fx+ h 1) nh d n-qkv cap-s 0 -1 -2 0 0 0 0.0
-                      max-s bias-h scale norm-mode causal-p kt sbuf smw tmp dst))
+       (let (((dst1 !f64-vec) (if (and (f64-vecp dov) (fx>= off -1) (fx<= lb 64))
+                                (hstu-bwd-dkv-mat wmat qv dov k0 (fx* nh d) d n-qkv 0 lb causal-p dst) dst)))
+         (hstu-bhi-f64v dov qv kv vv opv bv b bsz (fx+ h 1) nh d n-qkv cap-s 0 -1 -2 0 0 0 0.0
+                        max-s bias-h scale norm-mode causal-p kt sbuf dbuf wmat smw tmp dst1)))
       ((fx= off -1)
        (let* ((j-end (if causal-p (fx+ i 1) lb))
-              ((s0 !f64-vec) (hstu-qk-row-v qv kt q-off 0 d lb j-end (f64v-zero sbuf 0 j-end)))
+              ((s0 !f64-vec) (hstu-qk-row-v qv kt 0 q-off 0 0 d lb j-end (f64v-zero sbuf 0 j-end)))
+              ((d0 !f64-vec) (if (f64-vecp dov) (hstu-qk-row-v dov kt (fx* d cap-s) q-off 0 0 d lb j-end (f64v-zero dbuf 0 j-end)) dbuf))
               ((s1 !f64-vec) (cond
                                ((not (f64-vecp bv)) (hstu-prep-nb-v s0 lb scale 0 j-end))
                                ((fx< b-row-off 0) (hstu-prep-bd-v s0 lb bv (fx+ (fx- (fx- 0 b-row-off) 1) (fx* i max-s)) scale 0 j-end))
                                (t (hstu-prep-b-v s0 lb bv (fx+ b-row-off (fx+ (fx- max-s 1) i)) scale 0 j-end)))))
          (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s i lb 0 k0 q-off b-row-off nscale
-                        max-s bias-h scale norm-mode causal-p kt s1 smw tmp dst)))
+                        max-s bias-h scale norm-mode causal-p kt s1 d0 wmat smw tmp dst)))
       ((fx>= off 0)
        (let ((j-end (if causal-p (fx+ i 1) lb)) (k-stride (fx* nh d)))
          (if (fx>= off j-end)
-           (let (((dst1 !f64-vec) (hstu-pv-row-v sbuf vv k0 k-stride q-off d 0 j-end dst)))
-             (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s (fx+ i 1) lb -1 k0 (fx+ q-off k-stride) b-row-off nscale
-                            max-s bias-h scale norm-mode causal-p kt sbuf smw tmp dst1))
+           (if (f64-vecp dov)
+             (let* (((d0 !f64-vec) (hstu-pv-row-v dbuf 0 kv k0 k-stride q-off d 0 j-end dst))
+                    ((d1 !f64-vec) (if (f64-vecp bv) (hstu-bwd-dbias dbuf n-qkv i 0 j-end max-s b-row-off d0) d0))
+                    ((wm1 !f64-vec) (if (fx<= lb 64) (hstu-bwd-save-wd dbuf i 0 j-end lb wmat) wmat))
+                    ((d2 !f64-vec) (if (fx<= lb 64) d1 (hstu-bwd-dkv-loop dbuf qv dov q-off k0 k-stride d n-qkv 0 j-end d1))))
+               (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s (fx+ i 1) lb -1 k0 (fx+ q-off k-stride) b-row-off nscale
+                              max-s bias-h scale norm-mode causal-p kt sbuf dbuf wm1 smw tmp d2))
+             (let (((dst1 !f64-vec) (hstu-pv-row-v sbuf 0 vv k0 k-stride q-off d 0 j-end dst)))
+               (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s (fx+ i 1) lb -1 k0 (fx+ q-off k-stride) b-row-off nscale
+                              max-s bias-h scale norm-mode causal-p kt sbuf dbuf wmat smw tmp dst1)))
            (let* ((rem (fx- j-end off)) (tc (if (fx> rem 256) 256 rem))
-                  ((w1 !f64-vec) (mp/exp-chunk-w sbuf (fx+ lb off) tc smw))
-                  ((s1 !f64-vec) (hstu-silu-fin-v w1 off nscale 0 tc sbuf)))
-             (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s i lb (fx+ off tc) k0 q-off b-row-off nscale
-                            max-s bias-h scale norm-mode causal-p kt s1 w1 tmp dst)))))
+                  ((w1 !f64-vec) (mp/exp-chunk-w sbuf (fx+ lb off) tc smw)))
+             (if (f64-vecp dov)
+               (let (((db1 !f64-vec) (hstu-bwd-silu-v w1 off scale nscale 0 tc sbuf dbuf)))
+                 (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s i lb (fx+ off tc) k0 q-off b-row-off nscale
+                                max-s bias-h scale norm-mode causal-p kt sbuf db1 wmat w1 tmp dst))
+               (let (((s1 !f64-vec) (hstu-silu-fin-v w1 off nscale 0 tc sbuf)))
+                 (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s i lb (fx+ off tc) k0 q-off b-row-off nscale
+                                max-s bias-h scale norm-mode causal-p kt s1 dbuf wmat w1 tmp dst)))))))
       (t
        (let* ((k-stride (fx* nh d))
               (j-end (if causal-p (fx+ i 1) lb))
@@ -650,50 +718,40 @@
                  (hstu-fwd-j-f64v qv kv vv bv q-off k0 k-stride d i 0 j-end
                                   max-s b-row-off scale nscale tmp dst))))
          (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s (fx+ i 1) lb -2 k0 (fx+ q-off k-stride) b-row-off nscale
-                        max-s bias-h scale norm-mode causal-p kt sbuf smw (f64-vec-make 4 0.0) dst1)))))
-  ;; Validates seq_offsets endpoints (when check-ends) and all spans before packing Q/K/V/dO/bias.
-  (def- hstu-chk-off ((opv any) (b i64) (bsz i64) (total-l i64) (max-s i64)
-                      (has-bias bool) (check-ends bool) (tag str)) -> bool
+                        max-s bias-h scale norm-mode causal-p kt sbuf dbuf wmat smw (f64-vec-make 4 0.0) dst1)))))
+  ;; Validates seq_offsets endpoints (when check-ends) and all spans before packing, returning longest actual span in [b..bsz).
+  (def- hstu-chk-off ((opv any) (b i64) (bsz i64) (total-l i64) (max-s i64) (has-bias bool) (check-ends bool) (best i64) (tag str)) -> i64
     (let ((err (cond
-                 ((and check-ends (let ((o0 (pure-buf-ref opv 0))) (or (not (fixnump o0)) (not (fx= o0 0)))))
-                  " seq_offsets must start at 0")
-                 ((and check-ends (let ((on (pure-buf-ref opv bsz))) (or (not (fixnump on)) (not (fx= on total-l)))))
-                  " seq_offsets must end at total_L")
+                 ((and check-ends (let ((o0 (pure-buf-ref opv 0))) (or (not (fixnump o0)) (not (fx= o0 0))))) " seq_offsets must start at 0")
+                 ((and check-ends (let ((on (pure-buf-ref opv bsz))) (or (not (fixnump on)) (not (fx= on total-l))))) " seq_offsets must end at total_L")
                  ((fx>= b bsz) nil)
-                 (t
-                  (let ((s0 (pure-buf-ref opv b)) (s1 (pure-buf-ref opv (fx+ b 1))))
-                    (cond
-                      ((or (not (fixnump s0)) (not (fixnump s1)) (fx< s0 0) (fx< s1 s0) (fx> s1 total-l))
-                       " seq_offsets out of bounds")
-                      ((and has-bias (fx> (fx- s1 s0) max-s)) " sequence length exceeds max_S")
-                      (t nil)))))))
-      (cond
-        ((not (null err)) (error (cat "ml-eval-pure: " tag err)))
-        ((fx>= b bsz) t)
-        (t (hstu-chk-off opv (fx+ b 1) bsz total-l max-s has-bias nil tag)))))
+                 (t (let ((s0 (pure-buf-ref opv b)) (s1 (pure-buf-ref opv (fx+ b 1))))
+                      (cond ((or (not (fixnump s0)) (not (fixnump s1)) (fx< s0 0) (fx< s1 s0) (fx> s1 total-l)) " seq_offsets out of bounds")
+                            ((and has-bias (fx> (fx- s1 s0) max-s)) " sequence length exceeds max_S") (t nil)))))))
+      (cond ((not (null err)) (error (cat "ml-eval-pure: " tag err)))
+            ((fx>= b bsz) best)
+            (t (let ((sp (fx- (pure-buf-ref opv (fx+ b 1)) (pure-buf-ref opv b))))
+                 (hstu-chk-off opv (fx+ b 1) bsz total-l max-s has-bias nil (if (fx> sp best) sp best) tag))))))
   ;; Non-acyclic unified HSTU forward/backward runner: validates offsets first, returns flat f32-vec when out-f32 is t.
-  (def- hstu-run ((dopv any) (qpv any) (kpv any) (vpv any) (opv any) (bpv any)
-                  (b i64) (bsz i64) (h i64) (nh i64) (d i64) (total-l i64) (n-qkv i64)
-                  (max-s i64) (bias-h i64) (scale f64) (norm-mode i64)
-                  (causal-p bool) (dst any) (n-out i64) (round-f32 bool) (out-f32 bool) (tag str)) -> any
+  (def- hstu-run ((dopv any) (qpv any) (kpv any) (vpv any) (opv any) (bpv any) (b i64) (bsz i64) (h i64) (nh i64) (d i64) (total-l i64) (n-qkv i64)
+                  (max-s i64) (bias-h i64) (scale f64) (norm-mode i64) (causal-p bool) (dst any) (n-out i64) (round-f32 bool) (out-f32 bool) (tag str)) -> any
     (if (fx< (len tag) 0)
       (hstu-run dopv qpv kpv vpv opv bpv b bsz h nh d total-l n-qkv max-s bias-h scale norm-mode causal-p dst n-out round-f32 out-f32 tag)
-      (let* ((_v (hstu-chk-off opv b bsz total-l max-s (not (null bpv)) (null dst)
-                               (if (null dopv) "hstu-attn-fwd" "hstu-attn-bwd")))
-             (dov (if (null dopv) nil (pvec->f64-vec dopv)))
-             (qv (pvec->f64-vec qpv))
-             (kv (pvec->f64-vec kpv))
-             (vv (pvec->f64-vec vpv))
-             (bv (if (null bpv) nil (pvec->f64-vec bpv)))
-             ((init !f64-vec) (if (null dst) (f64-vec-make n-out 0.0) (pvec->f64-vec dst)))
-             (use-v (and (null dopv) (fx>= d 8) (fx<= d 4096)))
-             (cap0 (if (and (fx>= max-s 8) (fx<= max-s 512)) max-s 512))
+      (let* ((mspan (hstu-chk-off opv b bsz total-l max-s (not (null bpv)) (null dst) 0 (if (null dopv) "hstu-attn-fwd" "hstu-attn-bwd")))
+             (dov (if (null dopv) nil (pvec->f64-vec dopv))) (qv (pvec->f64-vec qpv)) (kv (pvec->f64-vec kpv)) (vv (pvec->f64-vec vpv))
+             (bv (if (null bpv) nil (pvec->f64-vec bpv))) ((init !f64-vec) (if (null dst) (f64-vec-make n-out 0.0) (pvec->f64-vec dst)))
+             (min-s (if (null dopv) 8 16))
+             (use-v (and (fx>= d 8) (fx<= d 4096) (fx>= mspan min-s)))
+             (cap0 (if (fx<= mspan 512) mspan 512))
              (cap1 (if use-v (let ((lim (fx/ 32768 d))) (if (fx< lim cap0) lim cap0)) 0))
-             (cap-s (if (fx>= cap1 8) cap1 0))
+             (cap-s (if (fx>= cap1 min-s) cap1 0))
+             (bwd-v (and (fx> cap-s 0) (not (null dopv))))
              (out1 (hstu-bhi-f64v dov qv kv vv opv bv b bsz h nh d n-qkv cap-s 0 -1 -2 0 0 0 0.0
                                   max-s bias-h scale norm-mode causal-p
-                                  (f64-vec-make (if (fx> cap-s 0) (fx* d cap-s) 1) 0.0)
+                                  (f64-vec-make (if (fx> cap-s 0) (fx* (if bwd-v 2 1) (fx* d cap-s)) 1) 0.0)
                                   (f64-vec-make (if (fx> cap-s 0) (fxshl cap-s 1) 1) 0.0)
+                                  (f64-vec-make (if bwd-v 1536 1) 0.0)
+                                  (f64-vec-make (if bwd-v 8192 1) 0.0)
                                   (f64-vec-make (if (fx> cap-s 0) 1584 1) 0.0)
                                   (f64-vec-make 4 0.0) init)))
         (if out-f32
@@ -804,110 +862,186 @@
          (di-fwd-batch-f32v dv sv (fx+ b 1) bsz -1 0 t-cnt d out-dim use-mt mt acc (f32-vec-set dst out-off dot))))))
   ;; Non-acyclic DLRM dot-interaction forward evaluator returning flat f32-vec [B, D + T*(T+1)/2].
   (def- eval-dot-interact-fwd-pv ((dpv any) (spv any) (bsz i64) (t-cnt i64) (d i64)) -> any
-    (if (and (f32-vecp dpv) (fx< (f32-vec-len dpv) 0))
-      (eval-dot-interact-fwd-pv dpv spv bsz t-cnt d)
-      (let* ((m (fx+ t-cnt 1))
-             (pairs (fx/ (fx* t-cnt m) 2))
-             (out-dim (fx+ d pairs))
-             (total (fx* bsz out-dim))
-             (use-mt (and (fx>= t-cnt 8) (fx<= t-cnt 64) (fx>= d 4) (fx<= t-cnt (fx/ 33554432 d)))))
+    (if (and (f32-vecp dpv) (fx< (f32-vec-len dpv) 0)) (eval-dot-interact-fwd-pv dpv spv bsz t-cnt d)
+      (let* ((m (fx+ t-cnt 1)) (out-dim (fx+ d (fx/ (fx* t-cnt m) 2))) (use-mt (and (fx>= t-cnt 8) (fx<= t-cnt 64) (fx>= d 4) (fx<= t-cnt (fx/ 33554432 d)))))
         (di-fwd-batch-f32v (pure-buf->f32-vec dpv) (pure-buf->f32-vec spv) 0 bsz -1 0 t-cnt d out-dim use-mt
-          (f32-vec-make (if use-mt (fx* t-cnt d) 1) 0.0) (f32-vec-make (if use-mt 128 1) 0.0) (f32-vec-make total 0.0)))))
-  ;; Iterates strictly upper-triangular pairs (r < c) for batch b in dot-interact backward into !f32-vec out.
+          (f32-vec-make (if use-mt (fx* t-cnt d) 1) 0.0) (f32-vec-make (if use-mt 128 1) 0.0) (f32-vec-make (fx* bsz out-dim) 0.0)))))
+  ;; Fills symmetric (m x m) gradient matrix gsym from upper-triangular dov[g0..] (0 diagonal, 0 ULP).
+  (def- di-bwd-fill-g ((dov f32-vec) (g0 i64) (r i64) (c i64) (p i64) (m i64) (gsym !f32-vec)) -> !f32-vec
+    (cond ((fx>= r (fx- m 1)) gsym) ((fx>= c m) (di-bwd-fill-g dov g0 (fx+ r 1) (fx+ r 2) p m gsym))
+          (t (let ((g (f32-vec-ref dov (fx+ g0 p)))) (di-bwd-fill-g dov g0 r (fx+ c 1) (fx+ p 1) m (f32-vec-set (f32-vec-set gsym (fx+ (fx* r m) c) g) (fx+ (fx* c m) r) g))))))
+  ;; Accumulates sv[sbase + (j-1)*d] * gsym[gr + j] for j in [j..jend) into out[dst-off..] in 4-key SIMD batches (exact ascending order).
+  (def- di-bwd-span-f32v ((sv f32-vec) (gsym &f32-vec) (sbase i64) (gr i64) (dst-off i64) (j i64) (jend i64) (d i64) (out !f32-vec)) -> !f32-vec
+    (cond ((fx<= (fx+ j 4) jend)
+           (let* ((o0 (fx+ sbase (fx* (fx- j 1) d))) (o1 (fx+ o0 d)) (o2 (fx+ o1 d)) (gj (fx+ gr j)))
+             (di-bwd-span-f32v sv gsym sbase gr dst-off (fx+ j 4) jend d
+               (f32v-add4-scaled-row sv o0 o1 o2 (fx+ o2 d) (f32-vec-ref gsym gj) (f32-vec-ref gsym (fx+ gj 1)) (f32-vec-ref gsym (fx+ gj 2)) (f32-vec-ref gsym (fx+ gj 3)) dst-off 0 d out))))
+          ((fx< j jend) (di-bwd-span-f32v sv gsym sbase gr dst-off (fx+ j 1) jend d (f32v-add-scaled-row sv (fx+ sbase (fx* (fx- j 1) d)) dst-off (f32-vec-ref gsym (fx+ gr j)) 0 d out)))
+          (t out)))
+  ;; Dedicated 2-row x 4-K-step AVX2 microkernel for di-bwd (v*a operand order matches HEAD NaN payloads bit-for-bit, 0 ULP).
+  (def- di-bwd-k2x4 ((mt &f32-vec) (k0 i64) (k1 i64) (k2 i64) (k3 i64)
+                     (a00 f64) (a01 f64) (a02 f64) (a03 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64)
+                     (c i64) (n i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= c n) acc
+      (let* ((v0 (f32-vec-ref mt (fx+ k0 c))) (v1 (f32-vec-ref mt (fx+ k1 c))) (v2 (f32-vec-ref mt (fx+ k2 c))) (v3 (f32-vec-ref mt (fx+ k3 c))) (c1 (fx+ c 64))
+             (r0 (f64+ (f32-round (f64+ (f32-round (f64+ (f32-round (f64+ (f32-vec-ref acc c) (f32-round (f64* v0 a00)))) (f32-round (f64* v1 a01)))) (f32-round (f64* v2 a02)))) (f32-round (f64* v3 a03))))
+             (r1 (f64+ (f32-round (f64+ (f32-round (f64+ (f32-round (f64+ (f32-vec-ref acc c1) (f32-round (f64* v0 a10)))) (f32-round (f64* v1 a11)))) (f32-round (f64* v2 a12)))) (f32-round (f64* v3 a13)))))
+        (di-bwd-k2x4 mt k0 k1 k2 k3 a00 a01 a02 a03 a10 a11 a12 a13 (fx+ c 1) n (f32-vec-set (f32-vec-set acc c r0) c1 r1)))))
+  ;; Dedicated 2-row x 1-K-step AVX2 microkernel for di-bwd (v*a operand order preserves exact NaN payload bits).
+  (def- di-bwd-k2x1 ((mt &f32-vec) (k0 i64) (a0 f64) (a1 f64) (c i64) (n i64) (acc !f32-vec)) -> !f32-vec
+    (if (fx>= c n) acc
+      (let* ((v0 (f32-vec-ref mt (fx+ k0 c))) (c1 (fx+ c 64))
+             (r0 (f64+ (f32-vec-ref acc c) (f32-round (f64* v0 a0))))
+             (r1 (f64+ (f32-vec-ref acc c1) (f32-round (f64* v0 a1)))))
+        (di-bwd-k2x1 mt k0 a0 a1 (fx+ c 1) n (f32-vec-set (f32-vec-set acc c r0) c1 r1)))))
+  ;; Accumulates sv[sbase + (j-1)*d] into 2 L1d acc rows (0, 64) via AVX2 di-bwd-k2x4 / di-bwd-k2x1 (1.00 mem/FMA, 0 ULP).
+  (def- di-bwd-span2-64 ((sv f32-vec) (gsym &f32-vec) (sbase i64) (gr0 i64) (gr1 i64) (j i64) (jend i64) (d i64) (acc !f32-vec)) -> !f32-vec
+    (cond ((fx<= (fx+ j 4) jend)
+           (let* ((o0 (fx+ sbase (fx* (fx- j 1) d))) (o1 (fx+ o0 d)) (o2 (fx+ o1 d)) (g0 (fx+ gr0 j)) (g1 (fx+ gr1 j)))
+             (di-bwd-span2-64 sv gsym sbase gr0 gr1 (fx+ j 4) jend d
+               (di-bwd-k2x4 sv o0 o1 o2 (fx+ o2 d) (f32-vec-ref gsym g0) (f32-vec-ref gsym (fx+ g0 1)) (f32-vec-ref gsym (fx+ g0 2)) (f32-vec-ref gsym (fx+ g0 3))
+                 (f32-vec-ref gsym g1) (f32-vec-ref gsym (fx+ g1 1)) (f32-vec-ref gsym (fx+ g1 2)) (f32-vec-ref gsym (fx+ g1 3)) 0 d acc))))
+          ((fx< j jend) (di-bwd-span2-64 sv gsym sbase gr0 gr1 (fx+ j 1) jend d (di-bwd-k2x1 sv (fx+ sbase (fx* (fx- j 1) d)) (f32-vec-ref gsym (fx+ gr0 j)) (f32-vec-ref gsym (fx+ gr1 j)) 0 d acc)))
+          (t acc)))
+  ;; Loops over batch items [0, bsz) & k in [0..m) reusing one L1d gsym & acc(128) + AVX2 di-bwd-k2x4 (0 per-batch alloc, 0 ULP).
+  (def- di-bwd-batch-f32v ((dov f32-vec) (dv f32-vec) (sv f32-vec) (b i64) (bsz i64) (k i64) (t-cnt i64) (d i64)
+                           (out-dim i64) (ndense i64) (gsym !f32-vec) (acc !f32-vec) (out !f32-vec)) -> f32-vec
+    (let ((m (fx+ t-cnt 1)))
+      (cond
+        ((fx>= b bsz) out)
+        ((fx< k 0)
+         (let* ((dobase (fx* b out-dim)) (dbase (fx* b d))
+                ((o1 !f32-vec) (f32v-copy-row dov dobase dbase 0 d out))
+                ((g1 !f32-vec) (di-bwd-fill-g dov (fx+ dobase d) 0 1 0 m gsym))
+                ((o2 !f32-vec) (di-bwd-span-f32v sv g1 (fx* (fx* b t-cnt) d) 0 dbase 1 m d o1)))
+           (di-bwd-batch-f32v dov dv sv b bsz 1 t-cnt d out-dim ndense g1 acc o2)))
+        ((fx>= k m) (di-bwd-batch-f32v dov dv sv (fx+ b 1) bsz -1 t-cnt d out-dim ndense gsym acc out))
+        ((and (fx<= d 64) (fx<= (fx+ k 2) m))
+         (let* ((dbase (fx* b d)) (sbase (fx* (fx* b t-cnt) d))
+                (gr0 (fx* k m)) (gr1 (fx+ gr0 m)) (k0-src (fx+ sbase (fx* (fx- k 1) d))) (k1-src (fx+ k0-src d))
+                (d0 (fx+ ndense k0-src)) (d1 (fx+ ndense k1-src))
+                ((a0 !f32-vec) (di-bwd-k2x1 dv dbase (f32-vec-ref gsym gr0) (f32-vec-ref gsym gr1) 0 d (di-zero2-64 acc 0 d)))
+                ((a1 !f32-vec) (di-bwd-span2-64 sv gsym sbase gr0 gr1 1 k d a0))
+                ((a2 !f32-vec) (f32v-add-scaled-row sv k0-src 64 (f32-vec-ref gsym (fx+ gr1 k)) 0 d a1))
+                ((a3 !f32-vec) (f32v-add-scaled-row sv k1-src 0 (f32-vec-ref gsym (fx+ gr0 (fx+ k 1))) 0 d a2))
+                ((a4 !f32-vec) (di-bwd-span2-64 sv gsym sbase gr0 gr1 (fx+ k 2) m d a3))
+                ((o1 !f32-vec) (di-copy-tri a4 0 d0 0 d out))
+                ((o2 !f32-vec) (di-copy-tri a4 64 d1 0 d o1)))
+           (di-bwd-batch-f32v dov dv sv b bsz (fx+ k 2) t-cnt d out-dim ndense gsym a4 o2)))
+        (t (let* ((dbase (fx* b d)) (sbase (fx* (fx* b t-cnt) d))
+                  (gr (fx* k m)) (k-dst (fx+ ndense (fx+ sbase (fx* (fx- k 1) d))))
+                  ((o1 !f32-vec) (f32v-add-scaled-row dv dbase k-dst (f32-vec-ref gsym gr) 0 d out))
+                  ((o2 !f32-vec) (di-bwd-span-f32v sv gsym sbase gr k-dst 1 k d o1))
+                  ((o3 !f32-vec) (di-bwd-span-f32v sv gsym sbase gr k-dst (fx+ k 1) m d o2)))
+             (di-bwd-batch-f32v dov dv sv b bsz (fx+ k 1) t-cnt d out-dim ndense gsym acc o3))))))
+  ;; Direct upper-triangular backward pairs (r < c) avoiding gsym/acc setup for small T.
   (def- di-bwd-pairs-f32v ((dov f32-vec) (dv f32-vec) (sv f32-vec) (dobase i64) (dbase i64) (sbase i64)
                            (ndense i64) (r i64) (c i64) (p i64) (m i64) (d i64) (out !f32-vec)) -> !f32-vec
     (cond
       ((fx>= r (fx- m 1)) out)
       ((fx>= c m) (di-bwd-pairs-f32v dov dv sv dobase dbase sbase ndense (fx+ r 1) (fx+ r 2) p m d out))
-      (t
-       (let* ((g (f32-vec-ref dov (fx+ (fx+ dobase d) p)))
-              (c-src (fx+ sbase (fx* (fx- c 1) d)))
-              (c-dst (fx+ ndense c-src))
-              ((o1 !f32-vec) (if (fx= r 0)
-                               (let (((t0 !f32-vec) (f32v-add-scaled-row sv c-src dbase g 0 d out)))
-                                 (f32v-add-scaled-row dv dbase c-dst g 0 d t0))
-                               (let* ((r-src (fx+ sbase (fx* (fx- r 1) d)))
-                                      ((t0 !f32-vec) (f32v-add-scaled-row sv c-src (fx+ ndense r-src) g 0 d out)))
-                                 (f32v-add-scaled-row sv r-src c-dst g 0 d t0)))))
-         (di-bwd-pairs-f32v dov dv sv dobase dbase sbase ndense r (fx+ c 1) (fx+ p 1) m d o1)))))
-  ;; Loops over batch items [0, bsz) for pure dot-interact backward into flat !f32-vec out.
-  (def- di-bwd-batch-f32v ((dov f32-vec) (dv f32-vec) (sv f32-vec) (b i64) (bsz i64) (t-cnt i64) (d i64)
-                           (out-dim i64) (ndense i64) (out !f32-vec)) -> f32-vec
+      (t (let* ((g (f32-vec-ref dov (fx+ (fx+ dobase d) p))) (c-src (fx+ sbase (fx* (fx- c 1) d))) (c-dst (fx+ ndense c-src))
+                ((o1 !f32-vec) (if (fx= r 0)
+                                 (f32v-add-scaled-row dv dbase c-dst g 0 d (f32v-add-scaled-row sv c-src dbase g 0 d out))
+                                 (let ((r-src (fx+ sbase (fx* (fx- r 1) d))))
+                                   (f32v-add-scaled-row sv r-src c-dst g 0 d (f32v-add-scaled-row sv c-src (fx+ ndense r-src) g 0 d out))))))
+           (di-bwd-pairs-f32v dov dv sv dobase dbase sbase ndense r (fx+ c 1) (fx+ p 1) m d o1)))))
+  ;; Batch loop for direct upper-triangular dot-interaction backward on small T.
+  (def- di-bwd-small-f32v ((dov f32-vec) (dv f32-vec) (sv f32-vec) (b i64) (bsz i64) (t-cnt i64) (d i64) (out-dim i64) (ndense i64) (out !f32-vec)) -> f32-vec
     (if (fx>= b bsz) out
-      (let* ((dobase (fx* b out-dim))
-             (dbase (fx* b d))
-             (sbase (fx* (fx* b t-cnt) d))
-             ((o1 !f32-vec) (f32v-copy-row dov dobase dbase 0 d out))
-             ((o2 !f32-vec) (di-bwd-pairs-f32v dov dv sv dobase dbase sbase ndense 0 1 0 (fx+ t-cnt 1) d o1)))
-        (di-bwd-batch-f32v dov dv sv (fx+ b 1) bsz t-cnt d out-dim ndense o2))))
+      (let* ((dobase (fx* b out-dim)) (dbase (fx* b d)) (sbase (fx* (fx* b t-cnt) d))
+             ((o1 !f32-vec) (f32v-copy-row dov dobase dbase 0 d out)))
+        (di-bwd-small-f32v dov dv sv (fx+ b 1) bsz t-cnt d out-dim ndense (di-bwd-pairs-f32v dov dv sv dobase dbase sbase ndense 0 1 0 (fx+ t-cnt 1) d o1)))))
   ;; Non-acyclic DLRM dot-interaction backward evaluator returning flat f32-vec [d_dense | d_sparse].
   (def- eval-dot-interact-bwd-pv ((dopv any) (dpv any) (spv any) (bsz i64) (t-cnt i64) (d i64)) -> any
     (if (and (f32-vecp dpv) (fx< (f32-vec-len dpv) 0))
       (eval-dot-interact-bwd-pv dopv dpv spv bsz t-cnt d)
-      (let* ((fx-max 1152921504606846975)
-             (m (fx+ t-cnt 1))
-             (half-a (if (fx= (fxand t-cnt 1) 1) t-cnt (fx/ t-cnt 2)))
-             (half-b (if (fx= (fxand t-cnt 1) 1) (fx/ m 2) m))
-             (p (if (or (fx< t-cnt 0) (fx< d 0) (fx< bsz 0) (fx>= t-cnt fx-max)
-                        (and (fx> half-b 0) (fx> half-a (fx/ fx-max half-b))))
-                  (error "ml-eval-pure: dot-interact-bwd dimensions overflow 61-bit fixnum")
-                  (fx* half-a half-b)))
-             (out-dim (if (fx> d (fx- fx-max p))
-                        (error "ml-eval-pure: dot-interact-bwd out-dim overflows 61-bit fixnum")
-                        (fx+ d p)))
-             (ndense (fx* bsz d))
-             (total (if (or (fx= bsz 0) (fx= d 0)) 0 (fx* (fx* bsz m) d))))
-        (di-bwd-batch-f32v (pure-buf->f32-vec dopv) (pure-buf->f32-vec dpv) (pure-buf->f32-vec spv)
-                           0 bsz t-cnt d out-dim ndense (f32-vec-make total 0.0)))))
-  ;; Accumulates entries k in [s0, s1) for one TBE bag (k-outer, contiguous row inner via 8-wide AVX2 f32v-add-scaled-row).
-  (def- tbe-bag-k-f32v ((wv f32-vec) (ixpv any) (pswpv any) (row-base i64) (out-off i64)
-                        (k i64) (s1 i64) (d i64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= k s1) dst
-      (let* ((row (fx+ row-base (pure-buf-ref ixpv k)))
-             (sc (if (null pswpv) 1.0 (f32-round (to-f64 (pure-buf-ref pswpv k))))))
-        (tbe-bag-k-f32v wv ixpv pswpv row-base out-off (fx+ k 1) s1 d
-                        (f32v-add-scaled-row wv (fx* row d) out-off sc 0 d dst)))))
-  ;; Iterates output bags (b, t) in [0, total-bags) for pure TBE forward into flat !f32-vec dst.
-  (def- tbe-fwd-bags-f32v ((wv f32-vec) (ropv any) (ixpv any) (bopv any) (pswpv any)
-                           (out-idx i64) (total-bags i64) (bsz i64) (t-cnt i64) (d i64)
-                           (mode-code i64) (dst !f32-vec)) -> f32-vec
-    (if (fx>= out-idx total-bags) dst
-      (let* ((b (fx/ out-idx t-cnt))
-             (t-idx (fxmod out-idx t-cnt))
-             (tb-idx (fx+ (fx* t-idx bsz) b))
-             (s0 (pure-buf-ref bopv tb-idx))
-             (s1 (pure-buf-ref bopv (fx+ tb-idx 1)))
-             (row-base (pure-buf-ref ropv t-idx))
-             (out-off (fx* out-idx d))
-             ((dst1 !f32-vec) (tbe-bag-k-f32v wv ixpv pswpv row-base out-off s0 s1 d dst))
-             (cnt (fx- s1 s0))
-             ((dst2 !f32-vec) (if (and (fx= mode-code 1) (fx> cnt 1))
-                                (f32v-scale-row out-off (f32-round (f64/ 1.0 (f64 cnt))) 0 d dst1)
-                                dst1)))
-        (tbe-fwd-bags-f32v wv ropv ixpv bopv pswpv (fx+ out-idx 1) total-bags bsz t-cnt d mode-code dst2))))
+      (let* ((fx-max 1152921504606846975) (m (fx+ t-cnt 1))
+             (half-a (if (fx= (fxand t-cnt 1) 1) t-cnt (fx/ t-cnt 2))) (half-b (if (fx= (fxand t-cnt 1) 1) (fx/ m 2) m))
+             (p (if (or (fx< t-cnt 0) (fx< d 0) (fx< bsz 0) (fx>= t-cnt fx-max) (and (fx> half-b 0) (fx> half-a (fx/ fx-max half-b))))
+                  (error "ml-eval-pure: dot-interact-bwd dimensions overflow 61-bit fixnum") (fx* half-a half-b)))
+             (out-dim (if (fx> d (fx- fx-max p)) (error "ml-eval-pure: dot-interact-bwd out-dim overflows 61-bit fixnum") (fx+ d p)))
+             (ndense (fx* bsz d)) (total (if (or (fx= bsz 0) (fx= d 0)) 0 (fx* (fx* bsz m) d)))
+             (dov (pure-buf->f32-vec dopv)) (dv (pure-buf->f32-vec dpv)) (sv (pure-buf->f32-vec spv)) ((out0 !f32-vec) (f32-vec-make total 0.0)))
+        (if (or (fx<= t-cnt 7) (fx> t-cnt 1024) (and (fx> d 64) (fx<= t-cnt 8)) (and (fx= d 1) (fx<= t-cnt 16)))
+          (di-bwd-small-f32v dov dv sv 0 bsz t-cnt d out-dim ndense out0)
+          (di-bwd-batch-f32v dov dv sv 0 bsz -1 t-cnt d out-dim ndense (f32-vec-make (if (fx> bsz 0) (fx* m m) 1) 0.0)
+                             (f32-vec-make (if (and (fx> bsz 0) (fx<= d 64)) 128 1) 0.0) out0)))))
+  ;; Accumulates entries k in [s0, s1) for one TBE bag using pre-validated flat i32-vec global offsets (4-row batched SIMD, 0 pvec-ref!).
+  (def- tbe-bag-k-f32v ((wv f32-vec) (grows i32-vec) (pswv any) (out-off i64) (k i64) (s1 i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (cond
+      ((fx<= (fx+ k 4) s1)
+       (let* ((o0 (i32-vec-ref grows k)) (o1 (i32-vec-ref grows (fx+ k 1)))
+              (o2 (i32-vec-ref grows (fx+ k 2))) (o3 (i32-vec-ref grows (fx+ k 3)))
+              ((dst1 !f32-vec)
+               (if (null pswv) (f32v-add4-row wv o0 o1 o2 o3 out-off 0 d dst)
+                 (f32v-add4-scaled-row wv o0 o1 o2 o3 (f32-vec-ref pswv k) (f32-vec-ref pswv (fx+ k 1))
+                   (f32-vec-ref pswv (fx+ k 2)) (f32-vec-ref pswv (fx+ k 3)) out-off 0 d dst))))
+         (tbe-bag-k-f32v wv grows pswv out-off (fx+ k 4) s1 d dst1)))
+      ((fx< k s1)
+       (tbe-bag-k-f32v wv grows pswv out-off (fx+ k 1) s1 d
+         (f32v-add-scaled-row wv (i32-vec-ref grows k) out-off (if (null pswv) 1.0 (f32-vec-ref pswv k)) 0 d dst)))
+      (t dst)))
+  ;; Iterates output bags (b, t) in table-outer order using pre-validated i32-vec bos & grows (0 fx/ or pvec-ref!).
+  (def- tbe-fwd-bags-f32v ((wv f32-vec) (grows i32-vec) (bos i32-vec) (pswv any)
+                           (t-idx i64) (b i64) (bsz i64) (t-cnt i64) (d i64) (mode-code i64) (dst !f32-vec)) -> f32-vec
+    (cond
+      ((fx>= t-idx t-cnt) dst)
+      ((fx>= b bsz) (tbe-fwd-bags-f32v wv grows bos pswv (fx+ t-idx 1) 0 bsz t-cnt d mode-code dst))
+      (t (let* ((tb-idx (fx+ (fx* t-idx bsz) b)) (s0 (i32-vec-ref bos tb-idx)) (s1 (i32-vec-ref bos (fx+ tb-idx 1)))
+                (out-off (fx* (fx+ (fx* b t-cnt) t-idx) d))
+                ((dst1 !f32-vec) (tbe-bag-k-f32v wv grows pswv out-off s0 s1 d dst))
+                (cnt (fx- s1 s0))
+                ((dst2 !f32-vec) (if (and (fx= mode-code 1) (fx> cnt 1))
+                                   (f32v-scale-row out-off (f32-round (f64/ 1.0 (f64 cnt))) 0 d dst1) dst1)))
+           (tbe-fwd-bags-f32v wv grows bos pswv t-idx (fx+ b 1) bsz t-cnt d mode-code dst2)))))
   ;; Validates monotonic offsets in [1, n] with optional upper bound max-v (>= 0), returning final offset.
   (def- tbe-chk-mono ((pv any) (i i64) (n i64) (prev i64) (max-v i64) (msg str)) -> i64
-    (if (fx> i n)
-      prev
+    (if (fx> i n) prev
       (let ((cur (pure-buf-ref pv i)))
-        (if (or (not (fixnump cur)) (fx< cur prev) (and (fx>= max-v 0) (fx> cur max-v)))
-          (error msg)
+        (if (or (not (fixnump cur)) (fx< cur prev) (and (fx>= max-v 0) (fx> cur max-v))) (error msg)
           (tbe-chk-mono pv (fx+ i 1) n cur max-v msg)))))
-  ;; Validates every table's active index slice against its local row count [0, V_t).
-  (def- tbe-chk-ix ((ropv any) (ixpv any) (bopv any) (t-idx i64) (t-cnt i64) (bsz i64)
-                    (k i64) (seg-end i64) (local-v i64)) -> bool
+  ;; Non-acyclic affine i32-vec / f32-vec setters so pvec-reading packers avoid PWF proof_killed bailouts.
+  (def- i32v-set-at ((dst !i32-vec) (i i64) (v i64) (tag str)) -> !i32-vec
+    (if (fx< (len tag) 0) (i32v-set-at dst i v tag) (i32-vec-set dst i v)))
+  (def- f32v-set-at ((dst !f32-vec) (i i64) (v f64) (tag str)) -> !f32-vec
+    (if (fx< (len tag) 0) (f32v-set-at dst i v tag) (f32-vec-set dst i v)))
+  ;; Copies pre-validated bag_offsets[1..tb] into 0-based !i32-vec bos (shifted by -b0; full-width tbe-chk-mono runs first).
+  (def- tbe-pack-bo ((pv any) (i i64) (n i64) (b0 i64) (bos !i32-vec)) -> i32-vec
+    (if (fx> i n) bos (tbe-pack-bo pv (fx+ i 1) n b0 (i32v-set-at bos i (fx- (pure-buf-ref pv i) b0) ""))))
+  ;; Converts ONLY the active slice pswpv[b0 .. b0+act) into a flat f32-vec (never touches unreferenced slots).
+  (def- tbe-pack-psw ((pswpv any) (b0 i64) (k i64) (act i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= k act) dst
+      (tbe-pack-psw pswpv b0 (fx+ k 1) act (f32v-set-at dst k (f32-round (to-f64 (pure-buf-ref pswpv (fx+ b0 k)))) ""))))
+  ;; Streaming f32-vec TBE bag accumulator for huge active slices (>33.5M) or >2^31-1 tables (preserves f32-vec return & D=0 psw validation).
+  (def- tbe-bag-k-stream ((wv f32-vec) (ixpv any) (pswpv any) (rb i64) (out-off i64) (k i64) (s1 i64) (d i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= k s1) dst
+      (let ((row (fx+ rb (pure-buf-ref ixpv k))) (sc (if (null pswpv) 1.0 (f32-round (to-f64 (pure-buf-ref pswpv k))))))
+        (tbe-bag-k-stream wv ixpv pswpv rb out-off (fx+ k 1) s1 d (f32v-add-scaled-row wv (fx* row d) out-off sc 0 d dst)))))
+  ;; Streaming f32-vec TBE outer bag loop when i32-vec packing budget is exceeded (matches HEAD speed, representation & errors).
+  (def- tbe-fwd-bags-stream ((wv f32-vec) (ropv any) (ixpv any) (bopv any) (pswpv any) (oi i64) (tb i64) (bsz i64) (t-cnt i64) (d i64) (mc i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= oi tb) dst
+      (let* ((b (fx/ oi t-cnt)) (ti (fxmod oi t-cnt)) (tbi (fx+ (fx* ti bsz) b))
+             (s0 (pure-buf-ref bopv tbi)) (s1 (pure-buf-ref bopv (fx+ tbi 1))) (oo (fx* oi d))
+             ((d1 !f32-vec) (tbe-bag-k-stream wv ixpv pswpv (pure-buf-ref ropv ti) oo s0 s1 d dst)) (cnt (fx- s1 s0)))
+        (tbe-fwd-bags-stream wv ropv ixpv bopv pswpv (fx+ oi 1) tb bsz t-cnt d mc
+          (if (and (fx= mc 1) (fx> cnt 1)) (f32v-scale-row oo (f32-round (f64/ 1.0 (f64 cnt))) 0 d d1) d1)))))
+  ;; Validates every table's active index slice against [0, V_t) and packs (row_base + idx) * d into 0-based grows[0..act) when pack-p is t.
+  (def- tbe-pack-ix ((ropv any) (ixpv any) (bopv any) (bos i32-vec) (b0 i64) (pack-p bool) (pv-p bool) (t-idx i64) (t-cnt i64) (bsz i64) (d i64)
+                     (k i64) (seg-end i64) (local-v i64) (rb i64) (grows !i32-vec)) -> i32-vec
     (cond
       ((fx< k seg-end)
-       (let ((idx (pure-buf-ref ixpv k)))
+       (let ((idx (if pv-p (pvec-ref ixpv (fx+ b0 k)) (pure-buf-ref ixpv (fx+ b0 k)))))
          (if (or (not (fixnump idx)) (fx< idx 0) (fx>= idx local-v))
            (error "ml-eval-pure: tbe-fwd index out of table bounds")
-           (tbe-chk-ix ropv ixpv bopv t-idx t-cnt bsz (fx+ k 1) seg-end local-v))))
-      ((fx>= t-idx t-cnt) t)
-      (t
-       (let* ((lv (fx- (pure-buf-ref ropv (fx+ t-idx 1)) (pure-buf-ref ropv t-idx)))
-              (s0 (pure-buf-ref bopv (fx* t-idx bsz)))
-              (s1 (pure-buf-ref bopv (fx* (fx+ t-idx 1) bsz))))
-         (tbe-chk-ix ropv ixpv bopv (fx+ t-idx 1) t-cnt bsz s0 s1 lv)))))
+           (tbe-pack-ix ropv ixpv bopv bos b0 pack-p pv-p t-idx t-cnt bsz d (fx+ k 1) seg-end local-v rb
+             (if pack-p (i32v-set-at grows k (fx* (fx+ rb idx) d) "") grows)))))
+      ((fx>= t-idx t-cnt) grows)
+      (t (let* ((rb0 (pure-buf-ref ropv t-idx)) (lv (fx- (pure-buf-ref ropv (fx+ t-idx 1)) rb0))
+                (o0 (fx* t-idx bsz)) (o1 (fx* (fx+ t-idx 1) bsz))
+                (s0 (if pack-p (i32-vec-ref bos o0) (pure-buf-ref bopv o0)))
+                (s1 (if pack-p (i32-vec-ref bos o1) (pure-buf-ref bopv o1))))
+           (tbe-pack-ix ropv ixpv bopv bos b0 pack-p pv-p (fx+ t-idx 1) t-cnt bsz d s0 s1 lv rb0 grows)))))
   ;; Accumulates column j of one TBE bag directly from polymorphic wpv without copying the table (O(lookups), bit-exact).
   (def- tbe-bag-col-pbuf ((wpv any) (ixpv any) (pswpv any) (row-base i64) (k i64) (s1 i64)
                           (j i64) (d i64) (acc f64)) -> f64
@@ -947,34 +1081,30 @@
              (ix-len (pure-buf-len ixpv))
              (w-len (pure-buf-len wpv)))
         (cond
-          ((or (fx< bsz 0) (fx< t-cnt 0) (fx< d 0)
-               (and (not (fx= mode-code 0)) (not (fx= mode-code 1))))
-           (error "ml-eval-pure: tbe-fwd invalid dimensions or mode"))
-          ((and (not (null pswpv)) (fx< (pure-buf-len pswpv) ix-len))
-           (error "ml-eval-pure: tbe-fwd per_sample_weights shorter than indices"))
-          ((fx< ro-len (fx+ t-cnt 1))
-           (error "ml-eval-pure: tbe-fwd table_row_offsets shorter than T+1"))
-          ((or (fx< bo-len 1)
-               (and (fx> t-cnt 0) (fx> bsz (fx/ (fx- bo-len 1) t-cnt))))
-           (error "ml-eval-pure: tbe-fwd bag_offsets shorter than T*B+1"))
-          ((let ((r0 (pure-buf-ref ropv 0))) (or (not (fixnump r0)) (not (fx= r0 0))))
-           (error "ml-eval-pure: tbe-fwd table_row_offsets[0] must be 0"))
+          ((or (fx< bsz 0) (fx< t-cnt 0) (fx< d 0) (and (not (fx= mode-code 0)) (not (fx= mode-code 1)))) (error "ml-eval-pure: tbe-fwd invalid dimensions or mode"))
+          ((and (not (null pswpv)) (fx< (pure-buf-len pswpv) ix-len)) (error "ml-eval-pure: tbe-fwd per_sample_weights shorter than indices"))
+          ((fx< ro-len (fx+ t-cnt 1)) (error "ml-eval-pure: tbe-fwd table_row_offsets shorter than T+1"))
+          ((or (fx< bo-len 1) (and (fx> t-cnt 0) (fx> bsz (fx/ (fx- bo-len 1) t-cnt)))) (error "ml-eval-pure: tbe-fwd bag_offsets shorter than T*B+1"))
+          ((let ((r0 (pure-buf-ref ropv 0))) (or (not (fixnump r0)) (not (fx= r0 0)))) (error "ml-eval-pure: tbe-fwd table_row_offsets[0] must be 0"))
           (t
-           (let* ((tb (fx* t-cnt bsz))
-                  (total-rows (tbe-chk-mono ropv 1 t-cnt 0 -1 "ml-eval-pure: tbe-fwd table_row_offsets not monotonic"))
-                  (b0 (pure-buf-ref bopv 0)))
+           (let* ((tb (fx* t-cnt bsz)) (total-rows (tbe-chk-mono ropv 1 t-cnt 0 -1 "ml-eval-pure: tbe-fwd table_row_offsets not monotonic")) (b0 (pure-buf-ref bopv 0)))
              (cond
-               ((or (not (fixnump b0)) (fx< b0 0) (fx> b0 ix-len))
-                (error "ml-eval-pure: tbe-fwd bag_offsets[0] out of range"))
-               ((and (fx> d 0) (fx> total-rows (fx/ w-len d)))
-                (error "ml-eval-pure: tbe-fwd weights shorter than total_rows * D"))
+               ((or (not (fixnump b0)) (fx< b0 0) (fx> b0 ix-len)) (error "ml-eval-pure: tbe-fwd bag_offsets[0] out of range"))
+               ((and (fx> d 0) (fx> total-rows (fx/ w-len d))) (error "ml-eval-pure: tbe-fwd weights shorter than total_rows * D"))
                (t
-                (tbe-chk-mono bopv 1 tb b0 ix-len "ml-eval-pure: tbe-fwd bag_offsets non-monotonic or out of range")
-                (tbe-chk-ix ropv ixpv bopv 0 t-cnt bsz 0 0 0)
-                (if (and (f32-vecp wpv) (fx<= (fx* tb d) 33554432))
-                  (tbe-fwd-bags-f32v wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code
-                                     (f32-vec-make (fx* tb d) 0.0))
-                  (tbe-fwd-bags-pbuf wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (empty-pv "")))))))))))
+                (let* ((b-end (tbe-chk-mono bopv 1 tb b0 ix-len "ml-eval-pure: tbe-fwd bag_offsets non-monotonic or out of range"))
+                       (act (fx- b-end b0)))
+                  (cond
+                    ((and (f32-vecp wpv) (fx<= (fx* tb d) 33554432) (fx<= (fx+ tb 1) 33554432) (fx<= act 33554432) (fx<= w-len 2147483647))
+                     (let* ((bos (tbe-pack-bo bopv 1 tb b0 (i32-vec-make (fx+ tb 1) 0)))
+                            (grows (tbe-pack-ix ropv ixpv bopv bos b0 t (pvecp ixpv) 0 t-cnt bsz d 0 0 0 0 (i32-vec-make act 0)))
+                            (pswv (cond ((null pswpv) nil) ((and (f32-vecp pswpv) (fx= b0 0)) pswpv) (t (tbe-pack-psw pswpv b0 0 act (f32-vec-make act 0.0))))))
+                       (tbe-fwd-bags-f32v wpv grows bos pswv 0 0 bsz t-cnt d mode-code (f32-vec-make (fx* tb d) 0.0))))
+                    ((and (f32-vecp wpv) (fx<= (fx* tb d) 33554432))
+                     (let ((_x (tbe-pack-ix ropv ixpv bopv (i32-vec-make 1 0) 0 nil (pvecp ixpv) 0 t-cnt bsz d 0 0 0 0 (i32-vec-make 1 0))))
+                       (tbe-fwd-bags-stream wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (f32-vec-make (fx* tb d) 0.0))))
+                    (t (let ((_x (tbe-pack-ix ropv ixpv bopv (i32-vec-make 1 0) 0 nil (pvecp ixpv) 0 t-cnt bsz d 0 0 0 0 (i32-vec-make 1 0))))
+                         (tbe-fwd-bags-pbuf wpv ropv ixpv bopv pswpv 0 tb bsz t-cnt d mode-code (empty-pv ""))))))))))))))
   ;; Sums one row of length d starting at base in flat f32-vec xv (canonical BCE loop, zero pwf clone).
   (def- ln-row-sum-f32v ((xv f32-vec) (base i64) (j i64) (d i64) (acc f64)) -> f64
     (if (fx>= j d) acc (ln-row-sum-f32v xv base (fx+ j 1) d (f64+ acc (f32-vec-ref xv (fx+ base j))))))
@@ -1016,49 +1146,29 @@
         (rms-sq4-lv3 xv (fx+ j 1) end d d2 d3
                      (f64+ s0 (f64* x0 x0)) (f64+ s1 (f64* x1 x1))
                      (f64+ s2 (f64* x2 x2)) (f64+ s3 (f64* x3 x3)) tmp))))
-  ;; Writes 2 LayerNorm rows (b0, b0+d) x 4 cols per iter using pre-widened f64 w64/b64 (0 XMM spills, 0 w/b cvtss2sd).
-  (def- ln-col2-u2 ((xv f32-vec) (w64 f64-vec) (b64 f64-vec) (b0 i64) (j i64) (d i64)
-                    (m0 f64) (m1 f64) (i0 f64) (i1 f64) (dst !f32-vec)) -> !f32-vec
-    (cond
-      ((fx<= (fx+ j 4) d)
-       (let* ((k0 (fx+ b0 j)) (k1 (fx+ k0 d))
-              (w0 (f64-vec-ref w64 j)) (c0 (f64-vec-ref b64 j)) (w1 (f64-vec-ref w64 (fx+ j 1))) (c1 (f64-vec-ref b64 (fx+ j 1)))
-              (w2 (f64-vec-ref w64 (fx+ j 2))) (c2 (f64-vec-ref b64 (fx+ j 2))) (w3 (f64-vec-ref w64 (fx+ j 3))) (c3 (f64-vec-ref b64 (fx+ j 3)))
-              ((d1 !f32-vec) (f32-vec-set (f32-vec-set dst k0 (f64+ (f64* (f64* (f64- (f32-vec-ref xv k0) m0) i0) w0) c0))
-                                          (fx+ k0 1) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k0 1)) m0) i0) w1) c1)))
-              ((d2 !f32-vec) (f32-vec-set (f32-vec-set d1 (fx+ k0 2) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k0 2)) m0) i0) w2) c2))
-                                          (fx+ k0 3) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k0 3)) m0) i0) w3) c3)))
-              ((d3 !f32-vec) (f32-vec-set (f32-vec-set d2 k1 (f64+ (f64* (f64* (f64- (f32-vec-ref xv k1) m1) i1) w0) c0))
-                                          (fx+ k1 1) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k1 1)) m1) i1) w1) c1))))
-         (ln-col2-u2 xv w64 b64 b0 (fx+ j 4) d m0 m1 i0 i1
-                     (f32-vec-set (f32-vec-set d3 (fx+ k1 2) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k1 2)) m1) i1) w2) c2))
-                                  (fx+ k1 3) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k1 3)) m1) i1) w3) c3)))))
-      ((fx< j d)
-       (let* ((wj (f64-vec-ref w64 j)) (bj (f64-vec-ref b64 j)) (k0 (fx+ b0 j))
-              ((d1 !f32-vec) (f32-vec-set dst k0 (f64+ (f64* (f64* (f64- (f32-vec-ref xv k0) m0) i0) wj) bj))))
-         (ln-col2-u2 xv w64 b64 b0 (fx+ j 1) d m0 m1 i0 i1
-                     (f32-vec-set d1 (fx+ k0 d) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k0 d)) m1) i1) wj) bj)))))
-      (t dst)))
+  ;; Single-latch 2x-unrolled 2-row LayerNorm writer (0 XMM spills, half Wasm32 codegen, reuses ln-col1-u4 for odd tail!).
+  (def- ln-col2-u2 ((xv f32-vec) (w64 f64-vec) (b64 f64-vec) (b0 i64) (j i64) (d2 i64) (d i64) (m0 f64) (m1 f64) (i0 f64) (i1 f64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d2) (if (fx< j d) (ln-col1-u4 xv w64 b64 (fx+ b0 d) j d m1 i1 nil (ln-col1-u4 xv w64 b64 b0 j d m0 i0 nil dst)) dst)
+      (let* ((k0 (fx+ b0 j)) (k1 (fx+ k0 d))
+             (w0 (f64-vec-ref w64 j)) (c0 (f64-vec-ref b64 j)) (w1 (f64-vec-ref w64 (fx+ j 1))) (c1 (f64-vec-ref b64 (fx+ j 1)))
+             ((d1 !f32-vec) (f32-vec-set (f32-vec-set dst k0 (f64+ (f64* (f64* (f64- (f32-vec-ref xv k0) m0) i0) w0) c0))
+                                         (fx+ k0 1) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k0 1)) m0) i0) w1) c1))))
+        (ln-col2-u2 xv w64 b64 b0 (fx+ j 2) d2 d m0 m1 i0 i1
+          (f32-vec-set (f32-vec-set d1 k1 (f64+ (f64* (f64* (f64- (f32-vec-ref xv k1) m1) i1) w0) c0))
+                       (fx+ k1 1) (f64+ (f64* (f64* (f64- (f32-vec-ref xv (fx+ k1 1)) m1) i1) w1) c1))))))
+  ;; Single-latch 2x-unrolled 2-row RMSNorm writer (0 XMM spills, half Wasm32 codegen, reuses ln-col1-u4 for odd tail!).
+  (def- rms-col2-u2 ((xv f32-vec) (w64 f64-vec) (b0 i64) (j i64) (d2 i64) (d i64) (i0 f64) (i1 f64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j d2) (if (fx< j d) (ln-col1-u4 xv w64 w64 (fx+ b0 d) j d 0.0 i1 t (ln-col1-u4 xv w64 w64 b0 j d 0.0 i0 t dst)) dst)
+      (let* ((k0 (fx+ b0 j)) (k1 (fx+ k0 d)) (w0 (f64-vec-ref w64 j)) (w1 (f64-vec-ref w64 (fx+ j 1)))
+             ((d1 !f32-vec) (f32-vec-set (f32-vec-set dst k0 (f64* (f64* (f32-vec-ref xv k0) i0) w0)) (fx+ k0 1) (f64* (f64* (f32-vec-ref xv (fx+ k0 1)) i0) w1))))
+        (rms-col2-u2 xv w64 b0 (fx+ j 2) d2 d i0 i1
+          (f32-vec-set (f32-vec-set d1 k1 (f64* (f64* (f32-vec-ref xv k1) i1) w0)) (fx+ k1 1) (f64* (f64* (f32-vec-ref xv (fx+ k1 1)) i1) w1))))))
   ;; Writes 1 LayerNorm/RMSNorm tail row using pre-widened f64 w64/b64.
   (def- ln-col1-u4 ((xv f32-vec) (w64 f64-vec) (b64 f64-vec) (b0 i64) (j i64) (d i64) (mu f64) (inv f64) (rms-p bool) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j d) dst
       (let* ((k0 (fx+ b0 j)) (wj (f64-vec-ref w64 j))
              (y (if rms-p (f64* (f64* (f32-vec-ref xv k0) inv) wj) (f64+ (f64* (f64* (f64- (f32-vec-ref xv k0) mu) inv) wj) (f64-vec-ref b64 j)))))
         (ln-col1-u4 xv w64 b64 b0 (fx+ j 1) d mu inv rms-p (f32-vec-set dst k0 y)))))
-  ;; Writes 2 RMSNorm rows (b0, b0+d) x 4 cols per iter using pre-widened f64 w64 (6 GPRs -> 0 TLS, 0 w cvtss2sd).
-  (def- rms-col2-u2 ((xv f32-vec) (w64 f64-vec) (b0 i64) (j i64) (d i64) (i0 f64) (i1 f64) (dst !f32-vec)) -> !f32-vec
-    (cond
-      ((fx<= (fx+ j 4) d)
-       (let* ((k0 (fx+ b0 j)) (k1 (fx+ k0 d))
-              (w0 (f64-vec-ref w64 j)) (w1 (f64-vec-ref w64 (fx+ j 1))) (w2 (f64-vec-ref w64 (fx+ j 2))) (w3 (f64-vec-ref w64 (fx+ j 3)))
-              ((d1 !f32-vec) (f32-vec-set (f32-vec-set dst k0 (f64* (f64* (f32-vec-ref xv k0) i0) w0)) (fx+ k0 1) (f64* (f64* (f32-vec-ref xv (fx+ k0 1)) i0) w1)))
-              ((d2 !f32-vec) (f32-vec-set (f32-vec-set d1 (fx+ k0 2) (f64* (f64* (f32-vec-ref xv (fx+ k0 2)) i0) w2)) (fx+ k0 3) (f64* (f64* (f32-vec-ref xv (fx+ k0 3)) i0) w3)))
-              ((d3 !f32-vec) (f32-vec-set (f32-vec-set d2 k1 (f64* (f64* (f32-vec-ref xv k1) i1) w0)) (fx+ k1 1) (f64* (f64* (f32-vec-ref xv (fx+ k1 1)) i1) w1))))
-         (rms-col2-u2 xv w64 b0 (fx+ j 4) d i0 i1 (f32-vec-set (f32-vec-set d3 (fx+ k1 2) (f64* (f64* (f32-vec-ref xv (fx+ k1 2)) i1) w2)) (fx+ k1 3) (f64* (f64* (f32-vec-ref xv (fx+ k1 3)) i1) w3)))))
-      ((fx< j d)
-       (let* ((wj (f64-vec-ref w64 j)) (k0 (fx+ b0 j)) ((d1 !f32-vec) (f32-vec-set dst k0 (f64* (f64* (f32-vec-ref xv k0) i0) wj))))
-         (rms-col2-u2 xv w64 b0 (fx+ j 1) d i0 i1 (f32-vec-set d1 (fx+ k0 d) (f64* (f64* (f32-vec-ref xv (fx+ k0 d)) i1) wj)))))
-      (t dst)))
   ;; Shared 4-row LayerNorm / RMSNorm stats computer writing inv[0..3] and mu[4..7] into tmp (4-wide AVX2 lv3).
   (def- ln-stats4-f32v ((xv f32-vec) (b0 i64) (d i64) (eps f64) (rms-p bool) (tmp !f64-vec)) -> !f64-vec
     (let* ((d2 (fxshl d 1)) (d3 (fx+ d2 d)) (b1 (fx+ b0 d)) (df (f64 d))
@@ -1077,20 +1187,18 @@
            (i2 (if rms-p (mp/rsqrt v2) (f64/ 1.0 (f64sqrt v2))))
            (i3 (if rms-p (mp/rsqrt v3) (f64/ 1.0 (f64sqrt v3)))))
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set t2 0 i0) 1 i1) 2 i2) 3 i3)))
-  ;; Unified LayerNorm & RMSNorm row loop over flat f32-vecs with pre-widened f64 w64/b64.
+  ;; Unified LayerNorm & RMSNorm row loop over flat f32-vecs with single-latch 2-row writers.
   (def- norm-fwd-rows-f32v ((xv f32-vec) (w64 f64-vec) (b64 f64-vec) (r i64) (m i64) (d i64) (eps f64)
                             (rms-p bool) (tmp !f64-vec) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx>= r m) dst)
       ((fx<= (fx+ r 4) m)
-       (let* ((b0 (fx* r d)) (b2 (fx+ b0 (fxshl d 1)))
+       (let* ((b0 (fx* r d)) (b2 (fx+ b0 (fxshl d 1))) (d2 (fxand d -2))
               ((t1 !f64-vec) (ln-stats4-f32v xv b0 d eps rms-p tmp))
               (i0 (f64-vec-ref t1 0)) (i1 (f64-vec-ref t1 1)) (i2 (f64-vec-ref t1 2)) (i3 (f64-vec-ref t1 3))
               (m0 (f64-vec-ref t1 4)) (m1 (f64-vec-ref t1 5)) (m2 (f64-vec-ref t1 6)) (m3 (f64-vec-ref t1 7))
-              ((d1 !f32-vec) (if rms-p (rms-col2-u2 xv w64 b0 0 d i0 i1 dst)
-                               (ln-col2-u2 xv w64 b64 b0 0 d m0 m1 i0 i1 dst)))
-              ((dst2 !f32-vec) (if rms-p (rms-col2-u2 xv w64 b2 0 d i2 i3 d1)
-                                 (ln-col2-u2 xv w64 b64 b2 0 d m2 m3 i2 i3 d1))))
+              ((d1 !f32-vec) (if rms-p (rms-col2-u2 xv w64 b0 0 d2 d i0 i1 dst) (ln-col2-u2 xv w64 b64 b0 0 d2 d m0 m1 i0 i1 dst)))
+              ((dst2 !f32-vec) (if rms-p (rms-col2-u2 xv w64 b2 0 d2 d i2 i3 d1) (ln-col2-u2 xv w64 b64 b2 0 d2 d m2 m3 i2 i3 d1))))
          (norm-fwd-rows-f32v xv w64 b64 (fx+ r 4) m d eps rms-p t1 dst2)))
       (t
        (let* ((base (fx* r d)) (df (f64 d))
@@ -1697,102 +1805,63 @@
             (else (mp/unary-f64v-into (unary-mp-id op) v n d)))))))
   ;; Evaluates validated pure-fusion specs (softmax-fwd / rmsnorm-fwd) returning flat f32-vec with bit-exact semantics.
   (def eval-pure-fused-op ((verb sym) (pvs (list any)) (args (list any))) -> any
-    (let ((m (car args))
-          (d (cadr args)))
-      (cond
-        ((or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0))
-        ((eq verb 'softmax-fwd)
-         (let ((xv (pure-buf->f32-vec (car pvs))))
-           (sm-rows-f32v xv 0 m d (not (sm-has-nan-f32v xv 0 (f32-vec-len xv))) (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) (f32-vec-make (fx* m d) 0.0))))
-        ((eq verb 'rmsnorm-fwd)
-         (norm-fwd-go (car pvs) (cadr pvs) nil 0 m d (car (cddr args)) t nil ""))
-        (t (error "ml-eval-pure: unsupported pure-fused op")))))
+    (let ((m (car args)) (d (cadr args)))
+      (cond ((or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0))
+            ((eq verb 'softmax-fwd)
+             (let ((xv (pure-buf->f32-vec (car pvs))))
+               (sm-rows-f32v xv 0 m d (not (sm-has-nan-f32v xv 0 (f32-vec-len xv))) (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) (f32-vec-make (fx* m d) 0.0))))
+            ((eq verb 'rmsnorm-fwd) (norm-fwd-go (car pvs) (cadr pvs) nil 0 m d (car (cddr args)) t nil ""))
+            (t (error "ml-eval-pure: unsupported pure-fused op")))))
   ;; Non-acyclic unified node evaluator for ops/t-jagged-to-padded (pad-p=t) and ops/t-padded-to-jagged (pad-p=nil).
   (def- eval-jp-node ((pad-p bool) (pvs (list any)) (shapes (list (list i64))) (attrs any) (dt sym) (tag str)) -> any
-    (if (fx< (len tag) 0)
-      (eval-jp-node pad-p pvs shapes attrs dt tag)
+    (if (fx< (len tag) 0) (eval-jp-node pad-p pvs shapes attrs dt tag)
       (let* ((sh (car shapes)) (opv (cadr pvs)))
         (if pad-p
-          (let* ((bsz (fx- (sh/shape-numel (cadr shapes)) 1))
-                 (ml (car attrs)) (pv-raw (cadr attrs))
+          (let* ((bsz (fx- (sh/shape-numel (cadr shapes)) 1)) (ml (car attrs)) (pv-raw (cadr attrs))
                  (pv (if (float-dtype-p dt) (eval-cast-flt dt (to-f64 pv-raw)) (int (to-f64 pv-raw))))
-                 (init (fill-pvec-loop (fx* (fx* bsz ml) (cadr sh)) pv (empty-pv "")))
-                 (_o (eval-check-first-offset opv (car sh) "jagged-to-padded")))
+                 (init (fill-pvec-loop (fx* (fx* bsz ml) (cadr sh)) pv (empty-pv ""))) (_o (eval-check-first-offset opv (car sh) "jagged-to-padded")))
             (eval-jp-loop t (car pvs) opv 0 bsz ml (cadr sh) (car sh) init))
           (let* ((bsz (car sh)) (ml (cadr sh)) (d (car (cddr sh))) (l (car attrs))
-                 (init (fill-pvec-loop (fx* l d) (if (float-dtype-p dt) 0.0 0) (empty-pv "")))
-                 (_o (eval-check-first-offset opv l "padded-to-jagged")))
+                 (init (fill-pvec-loop (fx* l d) (if (float-dtype-p dt) 0.0 0) (empty-pv ""))) (_o (eval-check-first-offset opv l "padded-to-jagged")))
             (eval-jp-loop nil (car pvs) opv 0 bsz ml d l init))))))
   ;; Non-acyclic list element accessor matching exact base semantics: i=0 -> car, i=1 -> cadr, i=-4 -> optional 5th elem (tbe psw), else -> built-in at (nil on dotted tails).
-  (def- k-at ((xs any) (i i64)) -> any
-    (cond
-      ((fx= i 0) (car xs))
-      ((fx= i 1) (cadr xs))
-      ((fx= i -4) (if (pairp (cddr (cddr xs))) (k-at xs 4) nil))
-      (t (at xs i))))
+  (def- k-at ((xs any) (i i64)) -> any (cond ((fx= i 0) (car xs)) ((fx= i 1) (cadr xs)) ((fx= i -4) (if (pairp (cddr (cddr xs))) (k-at xs 4) nil)) (t (at xs i))))
   ;; Typed i64 attr-arity guard matching eval-tbe-fwd-pv's exact Type error on dotted/short attrs without pulling TBE kernels.
   (def- check-tbe-raw-attrs ((bsz i64) (t-cnt i64) (d i64) (mode-code i64)) -> any
-    (if (fx< (fx+ bsz (fx+ t-cnt (fx+ d mode-code))) -999999) nil
-      (error "ml-eval-pure: unsupported raw tbe-fwd node")))
-  ;; Opt-in LayerNorm forward kernel dispatched by verb from ml.ops.
+    (if (fx< (fx+ bsz (fx+ t-cnt (fx+ d mode-code))) -999999) nil (error "ml-eval-pure: unsupported raw tbe-fwd node")))
+  ;; Opt-in LayerNorm forward/backward kernels dispatched by verb from ml.ops.
   (def eval-ln-fwd ((pvs (list any)) (args (list any))) -> any
-    (let ((m (car args)) (d (cadr args)))
-      (if (or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0)
-        (eval-ln-fwd-rows (car pvs) (cadr pvs) (if (pairp (cddr pvs)) (at pvs 2) nil) 0 m d (to-f64 (at args 2)) nil))))
-  ;; Opt-in LayerNorm backward kernel dispatched by verb from ml.ops.
-  (def eval-ln-bwd ((pvs (list any)) (args (list any))) -> any
-    (eval-ln-bwd-rows (car pvs) (cadr pvs) (at pvs 2) 0 (car args) (cadr args) (at args 2) (to-f64 (at args 3)) (at args 4) nil))
+    (let ((m (car args)) (d (cadr args))) (if (or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0) (eval-ln-fwd-rows (car pvs) (cadr pvs) (if (pairp (cddr pvs)) (at pvs 2) nil) 0 m d (to-f64 (at args 2)) nil))))
+  (def eval-ln-bwd ((pvs (list any)) (args (list any))) -> any (eval-ln-bwd-rows (car pvs) (cadr pvs) (at pvs 2) 0 (car args) (cadr args) (at args 2) (to-f64 (at args 3)) (at args 4) nil))
   ;; Shared opt-in EmbeddingBag forward/backward kernel core.
   (def- eval-eb-core ((bwd-p bool) (pvs (list any)) (args (list any))) -> any
     (let* ((dt (car args)) (v (cadr args)) (bsz (at args 2)) (d (at args 3)) (mode (at args 4))
-           (wpv (if (pairp (cdr (cddr pvs))) (at pvs 3) nil))
-           (tag (if bwd-p "embedding-bag-bwd" "embedding-bag")))
-      (if (and (not (null wpv)) (not (fx= mode 0)))
-        (error (cat "ml-eval-pure: " tag " weighted mode only supports sum"))
-        (let* ((p0 (car pvs)) (vpv (cadr pvs)) (opv (at pvs 2))
-               (half-p (or (eq dt 'f16) (eq dt 'bf16)))
-               (n-out (fx* (if bwd-p v bsz) d))
-               (_o (eval-check-first-offset opv (pure-buf-len vpv) tag)))
+           (wpv (if (pairp (cdr (cddr pvs))) (at pvs 3) nil)) (tag (if bwd-p "embedding-bag-bwd" "embedding-bag")))
+      (if (and (not (null wpv)) (not (fx= mode 0))) (error (cat "ml-eval-pure: " tag " weighted mode only supports sum"))
+        (let* ((p0 (car pvs)) (vpv (cadr pvs)) (opv (at pvs 2)) (half-p (or (eq dt 'f16) (eq dt 'bf16)))
+               (n-out (fx* (if bwd-p v bsz) d)) (_o (eval-check-first-offset opv (pure-buf-len vpv) tag)))
           (if (and (or (eq dt 'f32) half-p) (or bwd-p (f32-vecp p0)) (fx<= n-out 33554432))
             (let ((acc (eb-bags-f32v bwd-p (if (f32-vecp p0) p0 (pure-buf->f32-vec p0)) vpv opv wpv v 0 bsz d mode (f32-vec-make n-out 0.0))))
               (if half-p (eval-round-pvec-loop dt acc 0 n-out (empty-pv "")) acc))
-            (let* ((init (fill-pvec-loop n-out 0.0 (empty-pv "")))
-                   (acc-dt (if half-p 'f32 dt))
-                   (acc (if bwd-p
-                          (eval-eb-bwd-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init)
-                          (eval-eb-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init))))
+            (let* ((init (fill-pvec-loop n-out 0.0 (empty-pv ""))) (acc-dt (if half-p 'f32 dt))
+                   (acc (if bwd-p (eval-eb-bwd-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init) (eval-eb-bags-loop p0 vpv opv wpv v 0 bsz d mode acc-dt init))))
               (if half-p (eval-round-pvec-loop dt acc 0 n-out (empty-pv "")) acc)))))))
-  ;; Opt-in EmbeddingBag forward kernel dispatched by verb from ml.ops.
+  ;; Opt-in EmbeddingBag, HSTU, Dot-Interaction, and TBE forward/backward kernels dispatched by verb from ml.ops.
   (def eval-eb-fwd ((pvs (list any)) (args (list any))) -> any (eval-eb-core nil pvs args))
-  ;; Opt-in EmbeddingBag backward kernel dispatched by verb from ml.ops.
   (def eval-eb-bwd ((pvs (list any)) (args (list any))) -> any (eval-eb-core t pvs args))
-  ;; Shared opt-in HSTU attention forward/backward kernel core.
   (def- eval-hstu-core ((bwd-p bool) (pvs (list any)) (args (list any))) -> any
-    (let* ((total-l (car args)) (nh (cadr args)) (d (at args 2)) (bsz (at args 3))
-           (scale (to-f64 (at args 4))) (norm-mode (at args 5)) (causal-p (at args 6))
-           (max-s (at args 7)) (bias-h (at args 8))
-           (off-i (if bwd-p 4 3)) (opv (at pvs off-i))
-           (bpv (if (fx> (length pvs) (fx+ off-i 1)) (at pvs (fx+ off-i 1)) nil))
-           (n-qkv (fx* (fx* total-l nh) d))
-           (total-out (if bwd-p (fx+ (fx* 3 n-qkv) (if (null bpv) 0 (eval-hstu-bias-numel bias-h bsz nh max-s))) n-qkv)))
-      (hstu-run (if bwd-p (car pvs) nil)
-                (at pvs (if bwd-p 1 0)) (at pvs (if bwd-p 2 1)) (at pvs (if bwd-p 3 2))
-                opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h scale norm-mode causal-p
-                nil total-out t (fx<= total-out 33554432) "")))
-  ;; Opt-in HSTU forward kernel dispatched by verb from ml.ops.
+    (let* ((total-l (car args)) (nh (cadr args)) (d (at args 2)) (bsz (at args 3)) (scale (to-f64 (at args 4)))
+           (norm-mode (at args 5)) (causal-p (at args 6)) (max-s (at args 7)) (bias-h (at args 8))
+           (off-i (if bwd-p 4 3)) (opv (at pvs off-i)) (bpv (if (fx> (length pvs) (fx+ off-i 1)) (at pvs (fx+ off-i 1)) nil))
+           (n-qkv (fx* (fx* total-l nh) d)) (total-out (if bwd-p (fx+ (fx* 3 n-qkv) (if (null bpv) 0 (eval-hstu-bias-numel bias-h bsz nh max-s))) n-qkv)))
+      (hstu-run (if bwd-p (car pvs) nil) (at pvs (if bwd-p 1 0)) (at pvs (if bwd-p 2 1)) (at pvs (if bwd-p 3 2))
+                opv bpv 0 bsz 0 nh d total-l n-qkv max-s bias-h scale norm-mode causal-p nil total-out t (fx<= total-out 33554432) "")))
   (def eval-hstu-fwd ((pvs (list any)) (args (list any))) -> any (eval-hstu-core nil pvs args))
-  ;; Opt-in HSTU backward kernel dispatched by verb from ml.ops.
   (def eval-hstu-bwd ((pvs (list any)) (args (list any))) -> any (eval-hstu-core t pvs args))
-  ;; Opt-in dot-interaction forward kernel dispatched by verb from ml.ops.
-  (def eval-di-fwd ((pvs (list any)) (args (list any))) -> any
-    (eval-dot-interact-fwd-pv (car pvs) (cadr pvs) (car args) (cadr args) (at args 2)))
-  ;; Opt-in dot-interaction backward kernel dispatched by verb from ml.ops.
-  (def eval-di-bwd ((pvs (list any)) (args (list any))) -> any
-    (eval-dot-interact-bwd-pv (car pvs) (cadr pvs) (at pvs 2) (car args) (cadr args) (at args 2)))
-  ;; Opt-in TBE forward kernel dispatched by verb from ml.ops.
+  (def eval-di-fwd ((pvs (list any)) (args (list any))) -> any (eval-dot-interact-fwd-pv (car pvs) (cadr pvs) (car args) (cadr args) (at args 2)))
+  (def eval-di-bwd ((pvs (list any)) (args (list any))) -> any (eval-dot-interact-bwd-pv (car pvs) (cadr pvs) (at pvs 2) (car args) (cadr args) (at args 2)))
   (def eval-tbe-fwd ((pvs (list any)) (args (list any))) -> any
-    (let ((psw (k-at pvs -4)))
-      (eval-tbe-fwd-pv (car pvs) (cadr pvs) (at pvs 2) (at pvs 3) psw (car args) (cadr args) (at args 2) (at args 3))))
+    (eval-tbe-fwd-pv (car pvs) (cadr pvs) (at pvs 2) (at pvs 3) (k-at pvs -4) (car args) (cadr args) (at args 2) (at args 3)))
   ;; Non-acyclic op-name dispatcher for remaining reference ops (heavy fused ops dispatch via opt-in kernels, preserving exact malformed-attrs & dotted-tail validation parity for raw make-op-tensor-raw nodes).
   (def eval-fused-op-node ((op sym) (pvs (list any)) (shapes (list (list i64))) (dtypes (list sym))
                            (attrs any) (dt sym) (tag str)) -> any
