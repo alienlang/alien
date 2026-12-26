@@ -103,8 +103,8 @@
                ((fx< (byte s stop) 128) stop)
                (t (scan-plain-full s stop sn)))))))))
 
-  ;; Strictly bounded loop for scan-plain on sub-slices s[i..hi) where hi < len(s): uses hardware SIMD only on exact
-  ;; 16-byte-multiple spans >=32B [i..hi16) <= hi and inline 16B/8B u64 SWAR/scalar for <32B tails, never reading >= hi.
+  ;; Strictly bounded loop for scan-plain on sub-slices s[i..hi) where hi < len(s): uses hardware SIMD on exact
+  ;; 16-byte-multiple spans >=32B [i..hi16) <= hi and inline 8B u64 SWAR/scalar for <32B tails, never reading >= hi.
   (def- scan-plain-slice ((s str) (i i64) (hi i64)) -> i64
     (if (fx>= i hi)
       hi
@@ -121,15 +121,6 @@
                ((fx>= stop hi16) (if (fx>= hi16 hi) hi (scan-plain-slice s hi16 hi)))
                ((fx< (byte s stop) 128) stop)
                (t (scan-plain-slice s stop hi)))))
-          ((fx<= (fx+ i 16) hi)
-           (let* ((m0 (swar-bad-u64 (bytes-u64-at s i)))
-                  (m1 (swar-bad-u64 (bytes-u64-at s (fx+ i 8)))))
-             (if (u64= (u64-or m0 m1) 0)
-               (scan-plain-slice s (fx+ i 16) hi)
-               (let ((j (if (not (u64= m0 0))
-                          (fx+ i (fxshr (i64-ctz m0) 3))
-                          (fx+ (fx+ i 8) (fxshr (i64-ctz m1) 3)))))
-                 (if (fx< (byte s j) 128) j (scan-plain-slice s j hi))))))
           ((fx<= (fx+ i 8) hi)
            (let ((m0 (swar-bad-u64 (bytes-u64-at s i))))
              (if (u64= m0 0)
@@ -235,11 +226,27 @@
     (let ((n (len s)))
       (if (fx< n 16) (valid-utf8-range-impl s 0 n) (fx= (scan-utf8-full s 0 n) n))))
 
-  ;; Emits fractional digits of r using descending power-of-10 divisor dv, stopping once remainder hits 0.
-  (def- push-frac6! ((out !strbuf) (r i64) (dv i64)) -> !strbuf
-    (let* ((d (fx/ r dv)) (rem (fx- r (fx* d dv)))
-           ((o1 !strbuf) (strbuf-push-byte! out (fx+ 48 d))))
-      (if (or (fx= rem 0) (fx= dv 1)) o1 (push-frac6! o1 rem (fx/ dv 10)))))
+  ;; Emits '.' followed by 1..5 trimmed fractional digits for d5=0 tails using pre-packed w4 (0 idiv, 1-2 word pushes).
+  (def- push-frac-tail! ((out !strbuf) (w4 i64) (d3 i64) (d4 i64)) -> !strbuf
+    (cond
+      ((not (fx= d4 0)) (strbuf-push-u16! (strbuf-push-u32! out w4) (fxor 12336 (fxor d3 (fxshl d4 8)))))
+      ((not (fx= d3 0)) (strbuf-push-byte! (strbuf-push-u32! out w4) (fx+ 48 d3)))
+      ((not (fx= (fxshr w4 24) 48)) (strbuf-push-u32! out w4))
+      ((not (fx= (fxand (fxshr w4 16) 255) 48))
+       (strbuf-push-byte! (strbuf-push-u16! out (fxand w4 65535)) (fxand (fxshr w4 16) 255)))
+      (t (strbuf-push-u16! out (fxand w4 65535)))))
+
+  ;; Emits '.' followed by 1..6 trimmed fractional digits of r in 1..999999 with 0 idiv (1-push u56 for 6-digit tail).
+  (def- push-frac6! ((out !strbuf) (r i64)) -> !strbuf
+    (let* ((hi (fxshr (fx* r 274877907) 38)) (lo (fx- r (fx* hi 1000)))
+           (d0 (fxshr (fx* hi 656) 16)) (h2 (fx- hi (fx* d0 100)))
+           (d1 (fxshr (fx* h2 205) 11)) (d2 (fx- h2 (fx* d1 10)))
+           (d3 (fxshr (fx* lo 656) 16)) (l2 (fx- lo (fx* d3 100)))
+           (d4 (fxshr (fx* l2 205) 11)) (d5 (fx- l2 (fx* d4 10)))
+           (w4 (fxor 808464430 (fxor (fxshl d0 8) (fxor (fxshl d1 16) (fxshl d2 24))))))
+      (if (not (fx= d5 0))
+        (strbuf-push-u56! out (fxor w4 (fxshl (fxor 3158064 (fxor d3 (fxor (fxshl d4 8) (fxshl d5 16)))) 32)))
+        (push-frac-tail! out w4 d3 d4))))
 
   ;; Zero-allocation exact fixed-point f64 JSON emitter for 1..2-decimal values in [0.01,1e6) and 1..6-decimal values
   ;; in [0.01,1000); uses exact reciprocal multiplies (0 hardware idiv) and verifies exact binary64 roundtrip.
@@ -263,7 +270,7 @@
                  (if (and (fx>= c6 10000) (f64= (f64/ (f64 c6) 1000000.0) ax))
                    (let* ((q (fxshr (fx* c6 1125899907) 50)) (r (fx- c6 (fx* q 1000000)))
                           ((o1 !strbuf) (strbuf-push-i64! (if neg (strbuf-push-byte! out 45) out) q)))
-                     (if (fx= r 0) (strbuf-push-u16! o1 12334) (push-frac6! (strbuf-push-byte! o1 46) r 100000)))
+                     (if (fx= r 0) (strbuf-push-u16! o1 12334) (push-frac6! o1 r)))
                    (strbuf-push-str! out (f64->str x)))))
               (t (strbuf-push-str! out (f64->str x)))))
           (strbuf-push-str! out (f64->str x))))))
