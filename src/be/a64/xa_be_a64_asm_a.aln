@@ -2982,14 +2982,3 @@
            (list 'stp-off (if (equal r1 r) tmp r1) (if (equal r2 r) tmp r2) b (nth 4 i1))
            nil)))
       (t nil))))
-
-;; Collect consecutive 8B-aligned `[x28, #base + 8*k]` extra-arg stores (`base >= 512`), returning `(cons regs tail)`.
-(def xa-be-a64-peep-opt-tc512-run (xs (base i64) (next-off i64) regs)
-  (if (or (null xs) (fx> (fx- next-off base) 496))
-    (cons (reverse regs) xs)
-    (let ((ins (car xs)))
-      (if (and (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x))
-               (equal (nth 2 ins) 28) (equal (nth 3 ins) next-off)
-               (numberp (nth 1 ins)) (not (fx= (nth 1 ins) 17)))
-        (xa-be-a64-peep-opt-tc512-run (cdr xs) base (fx+ next-off 8) (cons (nth 1 ins) regs))
-        (cons (reverse regs) xs)))))
