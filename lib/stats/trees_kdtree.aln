@@ -3,7 +3,8 @@
   (import result :as res)
   (import stats.num :as n)
   (import stats.trees_num :as tnum)
-  (export KDTree Neighbors neighbors-indices neighbors-distance2 kdtree-build kdtree-knn kdtree-radius)
+  (export KDTree Neighbors neighbors-indices neighbors-distance2 kdtree-build kdtree-knn kdtree-radius
+    kdtree-build-par kdtree-knn-batch kdtree-knn-batch-par kdtree-radius-batch kdtree-radius-batch-par)
 
   ;; Stores packed coordinates (local-SoA per leaf when soa=t, else row-major), row count, and hierarchical tight boxes.
   ;; For dim==8 with boxes, boxes holds 16*nslots box bounds followed by nslots cached internal split thresholds.
@@ -524,4 +525,689 @@
                   (tnum/valid-coordinates? q)))
       (res/Err "kdtree-radius: invalid query shape, coordinates or radius")
       (let ((hits (radius-visit tree q 0 (kdtree-rows tree) 0 radius (n/square radius) (cons nil nil))))
-        (res/Ok (make-neighbors (i32-vec-from-list (car hits)) (f64-vec-from-list (cdr hits))))))))
+        (res/Ok (make-neighbors (i32-vec-from-list (car hits)) (f64-vec-from-list (cdr hits)))))))
+
+  ;; Builds boxed integer vector #(base base+1 ... base+m-1) for pmap-vec task dispatch.
+  (def- kd-iota ((out (!vec i64)) (base i64) (i i64) (m i64)) -> (vec i64)
+    (if (fx>= i m) out (kd-iota (put out i (fx+ base i)) base (fx+ i 1) m)))
+
+  ;; Builds task vector #(base .. base+m-1) padded to 4 with -1 when 2 <= m < 4 so pmap-vec never collapses to serial.
+  (def- kd-iota-pad ((out (!vec i64)) (base i64) (i i64) (m i64) (tot i64)) -> (vec i64)
+    (if (fx>= i tot) out
+      (kd-iota-pad (put out i (if (fx< i m) (fx+ base i) -1)) base (fx+ i 1) m tot)))
+
+  ;; Copies src[soff..soff+m) into dst[doff..doff+m) for i32-vec slices.
+  (def- copy-i32-slice ((dst !i32-vec) (src &i32-vec) (doff i64) (soff i64) (i i64) (m i64)) -> !i32-vec
+    (if (fx>= i m) dst
+      (copy-i32-slice (i32-vec-set dst (fx+ doff i) (i32-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) m)))
+
+  ;; Extracts all dim columns in parallel waves of <= 120 via flat f64-vec pmap-vec leaves.
+  (def- build-cols-par-wave ((out (!vec f64-vec)) (x f64-vec) (rows i64) (dim i64) (j0 i64)) -> (vec f64-vec)
+    (let ((rem (fx- dim j0)))
+      (if (fx<= rem 0) out
+        (let* ((m (if (fx> rem 120) 120 rem))
+               (tot (if (and (fx>= m 2) (fx< m 4)) 4 m))
+               (js (kd-iota-pad (vec-make tot -1) j0 0 m tot))
+               (wave (pmap-vec
+                       (lambda ((j i64)) -> f64-vec
+                         (if (fx< j 0) (f64-vec-make 0 0.0)
+                           (extract-col (f64-vec-make rows 0.0) x j dim 0 rows)))
+                       js)))
+          (build-cols-par-wave (store-f64-wave out wave j0 0 m) x rows dim (fx+ j0 m))))))
+
+  ;; Writes wave f64-vec items into out[j0..j0+m).
+  (def- store-f64-wave ((out (!vec f64-vec)) (wave (vec f64-vec)) (j0 i64) (i i64) (m i64)) -> (!vec f64-vec)
+    (if (fx>= i m) out (store-f64-wave (put out (fx+ j0 i) (vec-ref wave i)) wave j0 (fx+ i 1) m)))
+
+  ;; Copies subrange order[lo..hi) into a fresh scratch i32-vec of length (hi - lo) + 1 and partitions at its median.
+  (def- split-subrange ((order i32-vec) (col f64-vec) (lo i64) (hi i64)) -> i32-vec
+    (let* ((m (fx- hi lo)) (mid (fxshr m 1))
+           ((sub !i32-vec) (copy-i32-slice (i32-vec-make (fx+ m 1) 0) order 0 lo 0 m)))
+      (select-index sub col 0 m mid (fx* 4 m))))
+
+  ;; Copies subrange order[lo..hi) into a fresh i32-vec and runs full sequential lay-out down to leaves.
+  (def- layout-subrange ((order i32-vec) (cols (vec f64-vec)) (dim i64) (lcap i64) (axis i64)
+                         (lo i64) (hi i64)) -> i32-vec
+    (let* ((m (fx- hi lo))
+           ((sub !i32-vec) (copy-i32-slice (i32-vec-make (fx+ m 1) 0) order 0 lo 0 m)))
+      (lay-out sub cols dim lcap axis 0 m)))
+
+  ;; Computes the 2^d leaf subranges [lo, hi) at depth d (in exact left-to-right tree order) for [0, rows).
+  (def- level-ranges ((lo i64) (hi i64) (d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx<= d 0) (cons (cons lo hi) acc)
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (level-ranges lo mid (fx- d 1) (level-ranges (fx+ mid 1) hi (fx- d 1) acc)))))
+
+  ;; Writes partitioned subranges back into order[lo..hi) for each (lo . hi) in rgs.
+  (def- scatter-subranges ((order !i32-vec) (parts (vec i32-vec)) (rgs (vec (pair i64 i64)))
+                           (i i64) (n0 i64)) -> !i32-vec
+    (if (fx>= i n0) order
+      (let* ((rg (vec-ref rgs i)) (lo (car rg)) (hi (cdr rg)) (m (fx- hi lo)))
+        (scatter-subranges (copy-i32-slice order (vec-ref parts i) lo 0 0 m) parts rgs (fx+ i 1) n0))))
+
+  ;; Runs parallel top-down KD-tree partitioning: levels 0..1 serial, levels 2..3 via 4/8-way pmap-vec,
+  ;; and depth-4..leaves via one 16-way pmap-vec (100% bit-exact with lay-out).
+  (def- layout-par ((order !i32-vec) (cols (vec f64-vec)) (rows i64) (dim i64) (lcap i64)) -> i32-vec
+    (let* ((a0 0) (a1 (fxmod 1 dim)) (a2 (fxmod 2 dim)) (a3 (fxmod 3 dim)) (a4 (fxmod 4 dim))
+           (m0 (fxshr rows 1))
+           ((v0 !i32-vec) (select-index order (at cols a0) 0 rows m0 (fx* 4 rows)))
+           (ml (fxshr m0 1)) (mr (fx+ (fx+ m0 1) (fxshr (fx- rows (fx+ m0 1)) 1)))
+           ((v1 !i32-vec) (select-index v0 (at cols a1) 0 m0 ml (fx* 4 m0)))
+           (v2 (select-index v1 (at cols a1) (fx+ m0 1) rows mr (fx* 4 (fx- rows (fx+ m0 1)))))
+           (r2 (apply vec (level-ranges 0 rows 2 nil)))
+           (c2 (at cols a2))
+           (p2 (pmap-vec (lambda ((rg (pair i64 i64))) -> i32-vec (split-subrange v2 c2 (car rg) (cdr rg))) r2))
+           ((v3 !i32-vec) (scatter-subranges (i32-vec-make (fx+ rows 1) 0) p2 r2 0 4))
+           ;; Restore the 3 medians from levels 0..1 that sit between the 4 level-2 subranges.
+           (v3b (i32-vec-set (i32-vec-set (i32-vec-set v3 m0 (i32-vec-ref v2 m0))
+                               ml (i32-vec-ref v2 ml)) mr (i32-vec-ref v2 mr)))
+           (r3 (apply vec (level-ranges 0 rows 3 nil)))
+           (c3 (at cols a3))
+           (p3 (pmap-vec (lambda ((rg (pair i64 i64))) -> i32-vec (split-subrange v3b c3 (car rg) (cdr rg))) r3))
+           (v4 (scatter-subranges (copy-i32-slice (i32-vec-make (fx+ rows 1) 0) v3b 0 0 0 rows) p3 r3 0 8))
+           (r4 (apply vec (level-ranges 0 rows 4 nil)))
+           (p4 (pmap-vec (lambda ((rg (pair i64 i64))) -> i32-vec
+                           (layout-subrange v4 cols dim lcap a4 (car rg) (cdr rg))) r4)))
+      (scatter-subranges (copy-i32-slice (i32-vec-make (fx+ rows 1) 0) v4 0 0 0 rows) p4 r4 0 16)))
+
+  ;; Packs an 8-D local-SoA subtree [lo, hi) relative to base0 = lo into a local f64-vec of (hi-lo)*8 doubles.
+  (def- pack-sub-soa-8 ((v !f64-vec) (cols (vec f64-vec)) (x f64-vec) (ids i32-vec)
+                        (base0 i64) (lo i64) (hi i64)) -> !f64-vec
+    (let ((m (fx- hi lo)))
+      (if (fx<= m 64)
+        (pack-sub-leaf-soa-8 v cols ids lo (fx- lo base0) m 0)
+        (let* ((mid (fx+ lo (fxshr m 1)))
+               ((w1 !f64-vec) (copy-row-n v x (fxshl (i32-vec-ref ids mid) 3) (fxshl (fx- mid base0) 3) 0 8))
+               ((w2 !f64-vec) (pack-sub-soa-8 w1 cols x ids base0 lo mid)))
+          (pack-sub-soa-8 w2 cols x ids base0 (fx+ mid 1) hi)))))
+
+  ;; Packs one 8-D leaf [lo, lo+m) into local-SoA buffer v[rel*8 .. (rel+m)*8).
+  (def- pack-sub-leaf-soa-8 ((v !f64-vec) (cols (vec f64-vec)) (ids i32-vec)
+                             (lo i64) (rel i64) (m i64) (j i64)) -> !f64-vec
+    (if (fx= j 8) v
+      (pack-sub-leaf-soa-8 (pack-dim-soa v (at cols j) ids lo (fx+ (fxshl rel 3) (fx* j m)) 0 m)
+        cols ids lo rel m (fx+ j 1))))
+
+  ;; Packs general-dimension rows [lo, hi) into a fresh flat f64-vec of (hi-lo)*dim doubles.
+  (def- pack-sub-gen ((v !f64-vec) (x f64-vec) (ids i32-vec) (dim i64) (lo i64) (i i64) (hi i64)) -> f64-vec
+    (if (fx>= i hi) v
+      (pack-sub-gen (copy-row-n v x (fx* (i32-vec-ref ids i) dim) (fx* (fx- i lo) dim) 0 dim)
+        x ids dim lo (fx+ i 1) hi)))
+
+  ;; Copies the 15 internal median rows at depths 0..3 into packed[mid*dim..].
+  (def- copy-top-medians ((v !f64-vec) (x f64-vec) (ids i32-vec) (dim i64) (lo i64) (hi i64) (d i64)) -> !f64-vec
+    (if (fx<= d 0) v
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             ((w0 !f64-vec) (copy-row-n v x (fx* (i32-vec-ref ids mid) dim) (fx* mid dim) 0 dim))
+             ((w1 !f64-vec) (copy-top-medians w0 x ids dim lo mid (fx- d 1))))
+        (copy-top-medians w1 x ids dim (fx+ mid 1) hi (fx- d 1)))))
+
+  ;; Scatters 16 packed subtree f64-vec chunks into full packed points vector at [lo*dim..hi*dim).
+  (def- scatter-packed-subtrees ((dst !f64-vec) (parts (vec f64-vec)) (rgs (vec (pair i64 i64)))
+                                 (dim i64) (i i64) (n0 i64)) -> f64-vec
+    (if (fx>= i n0) dst
+      (let* ((rg (vec-ref rgs i)) (lo (car rg)) (ch (vec-ref parts i)) (m (f64-vec-len ch)))
+        (scatter-packed-subtrees (copy-row-n dst ch 0 (fx* lo dim) 0 m) parts rgs dim (fx+ i 1) n0))))
+
+  ;; Parallel pmap-vec KD-tree builder (100% bit-exact KDTree with kdtree-build across T=1/4/8/16).
+  (def kdtree-build-par ((x f64-vec) (rows i64) (dim i64)) -> (res/Result KDTree str)
+    (cond
+      ((not (and (n/matrix-shape? x rows dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
+       (res/Err "kdtree-build: invalid shape or coordinates"))
+      ((fx< rows 2048) (kdtree-build x rows dim))
+      (t
+       (let* ((soa (fx= dim 8)) (lcap (if soa 64 12))
+              (cols (if (fx>= dim 4)
+                      (build-cols-par-wave (vec-make dim (f64-vec-make 0 0.0)) x rows dim 0)
+                      (build-cols (vec-make dim (f64-vec-make 0 0.0)) x rows dim 0)))
+              (order (layout-par (identity (i32-vec-make (fx+ rows 1) 0) 0 rows) cols rows dim lcap))
+              (r4 (apply vec (level-ranges 0 rows 4 nil)))
+              (pparts (pmap-vec
+                        (lambda ((rg (pair i64 i64))) -> f64-vec
+                          (let ((lo (car rg)) (hi (cdr rg)))
+                            (if soa
+                              (pack-sub-soa-8 (f64-vec-make (fxshl (fx- hi lo) 3) 0.0) cols x order lo lo hi)
+                              (pack-sub-gen (f64-vec-make (fx* (fx- hi lo) dim) 0.0) x order dim lo lo hi))))
+                        r4))
+              ((p0 !f64-vec) (copy-top-medians (f64-vec-make (f64-vec-len x) 0.0) x order dim 0 rows 4))
+              (packed (scatter-packed-subtrees p0 pparts r4 dim 0 16))
+              (use-b (fx<= dim 16))
+              (nslots (if use-b (box-slots rows lcap 2) 0))
+              (boxes (if use-b
+                       (fill-boxes (f64-vec-make (if soa (fx* 17 nslots) (fx* (fxshl dim 1) nslots)) 0.0)
+                         packed dim 0 rows 1 0 (fxshl nslots 4) soa)
+                       (f64-vec-make 0 0.0))))
+         (res/Ok (make-kdtree packed order rows dim boxes soa))))))
+
+  ;; Resets the first n0 lanes of reusable heap buffer h0 to +inf in place.
+  (def- reset-heap! ((h !f64-vec) (i i64) (n0 i64) (inf f64)) -> !f64-vec
+    (if (fx>= i n0) h (reset-heap! (f64-vec-set h i inf) (fx+ i 1) n0 inf)))
+
+  ;; Writes ascending (id, dist2) from heap into flat out[base..base+2*k) and continues knn-chunk-flat reusing heap.
+  (def- unpack-into-flat! ((heap !f64-vec) (out !f64-vec) (base i64) (i i64) (j i64) (dist f64) (id f64)
+                           (tree KDTree) (queries f64-vec) (lo i64) (q i64) (hi i64) (dim i64) (k i64)) -> f64-vec
+    (cond
+      ((fx< i 0)
+       (let* ((d0 (f64-vec-ref heap 0)) (id0 (f64-vec-ref heap 1))
+              (o (fx+ base (fxshl j 1)))
+              ((out1 !f64-vec) (f64-vec-set (f64-vec-set out o id0) (fx+ o 1) d0)))
+         (if (fx= j 0)
+           (knn-chunk-flat out1 heap tree queries lo (fx+ q 1) hi dim k)
+           (let* ((off (fxshl j 1)) (ld (f64-vec-ref heap off)) (li (f64-vec-ref heap (fx+ off 1))))
+             (unpack-into-flat! heap out1 base 0 j ld li tree queries lo q hi dim k)))))
+      (t
+       (let* ((a (fx+ (fxshl i 1) 1)) (b (fx+ a 1)) (p (fxshl i 1)))
+         (if (fx>= a j)
+           (unpack-into-flat! (f64-vec-set (f64-vec-set heap p dist) (fx+ p 1) id) out base -1 (fx- j 1) 0.0 0.0
+             tree queries lo q hi dim k)
+           (let* ((ao (fxshl a 1)) (bo (fxshl b 1))
+                  (ad (f64-vec-ref heap ao)) (ai (f64-vec-ref heap (fx+ ao 1)))
+                  (bd (if (fx< b j) (f64-vec-ref heap bo) ad)) (bi (if (fx< b j) (f64-vec-ref heap (fx+ bo 1)) ai))
+                  (right (worse-pair bd bi ad ai)) (child (if right b a))
+                  (d (if right bd ad)) (ix (if right bi ai)))
+             (if (worse-pair d ix dist id)
+               (unpack-into-flat! (f64-vec-set (f64-vec-set heap p d) (fx+ p 1) ix) out base child j dist id
+                 tree queries lo q hi dim k)
+               (unpack-into-flat! (f64-vec-set (f64-vec-set heap p dist) (fx+ p 1) id) out base -1 (fx- j 1) 0.0 0.0
+                 tree queries lo q hi dim k))))))))
+
+  ;; Copies query row qidx from flat queries into reusable qbuf[0..dim).
+  (def- load-query! ((qbuf !f64-vec) (queries f64-vec) (qoff i64) (j i64) (dim i64)) -> !f64-vec
+    (if (fx>= j dim) qbuf (load-query! (f64-vec-set qbuf j (f64-vec-ref queries (fx+ qoff j))) queries qoff (fx+ j 1) dim)))
+
+  ;; Runs exact k-NN for queries [lo..hi) reusing one heap buffer across all queries, writing packed (id, dist2).
+  (def- knn-chunk-flat ((out !f64-vec) (h0 !f64-vec) (tree KDTree) (queries f64-vec)
+                       (lo i64) (q i64) (hi i64) (dim i64) (k i64)) -> f64-vec
+    (if (fx>= q hi) out
+      (let* ((size (kdtree-rows tree)) (pts (kdtree-points tree)) (ord (kdtree-order tree))
+             (boxes (kdtree-boxes tree)) (soa (kdtree-soa tree)) (inf (f64/ 1.0 0.0))
+             (qb (load-query! (f64-vec-make dim 0.0) queries (fx* q dim) 0 dim))
+             (hlen (fxshl k 1))
+             ((hr !f64-vec) (reset-heap! h0 0 hlen inf))
+             ((heap !f64-vec)
+              (if soa
+                (let ((sbase (fxshl (fx/ (f64-vec-len boxes) 17) 4)))
+                  (if (fx<= size 64)
+                    (knn-bucket-soa-8 hr pts ord qb 0 (fxor (fxshl k 24) size))
+                    (knn-visit-8 hr tree qb size (fxor (fxshl 1 24) k) sbase)))
+                (knn-visit hr pts ord qb boxes 1 0 size 0 0 dim k 0.0))))
+        (unpack-into-flat! heap out (fx* (fx- q lo) hlen) -1 (fx- k 1) 0.0 0.0 tree queries lo q hi dim k))))
+
+  ;; Unpacks one query's k (id, dist2) pairs from flat[base..base+2*k) into Neighbors.
+  (def- unpack-one-nb ((flat &f64-vec) (base i64) (j i64) (k i64) (ids !i32-vec) (ds !f64-vec)) -> Neighbors
+    (if (fx>= j k) (make-neighbors ids ds)
+      (let ((o (fx+ base (fxshl j 1))))
+        (unpack-one-nb flat base (fx+ j 1) k
+          (i32-vec-set ids j (f64->int (f64-vec-ref flat o)))
+          (f64-vec-set ds j (f64-vec-ref flat (fx+ o 1)))))))
+
+  ;; Unpacks worker flat f64-vec chunks into final (vec Neighbors) starting at out[off..].
+  (def- unpack-knn-chunks ((parts (vec f64-vec)) (w i64) (nw i64) (q i64) (k i64) (off i64)
+                           (out (!vec Neighbors))) -> (!vec Neighbors)
+    (if (fx>= w nw) out
+      (let* ((flat (vec-ref parts w)) (rstr (fxshl k 1)) (m (fx/ (f64-vec-len flat) rstr)))
+        (if (fx>= q m)
+          (unpack-knn-chunks parts (fx+ w 1) nw 0 k (fx+ off m) out)
+          (let ((nb (unpack-one-nb flat (fx* q rstr) 0 k (i32-vec-make k 0) (n/fresh-f64 k))))
+            (unpack-knn-chunks parts w nw (fx+ q 1) k off (put out (fx+ off q) nb)))))))
+
+  ;; Validates batch query arguments in exact deterministic first-error order.
+  (def- check-batch-queries ((queries f64-vec) (nq i64) (dim i64)) -> (? str)
+    (let ((qlen (f64-vec-len queries)))
+      (cond
+        ((fx< nq 0) "kdtree-batch: negative query count")
+        ((fx= nq 0) (if (fx= qlen 0) nil "kdtree-batch: queries length mismatch"))
+        ((or (not (fx= (fxmod qlen dim) 0)) (not (fx= (fx/ qlen dim) nq)))
+         "kdtree-batch: queries length mismatch")
+        ((not (tnum/valid-coordinates? queries)) "kdtree-batch: invalid query coordinates")
+        (t nil))))
+
+  ;; Executes validated k-NN batch serially into (vec Neighbors).
+  (def- knn-batch-seq-loop ((out (!vec Neighbors)) (tree KDTree)
+                            (queries f64-vec) (q i64) (nq i64) (dim i64) (k i64)) -> (vec Neighbors)
+    (if (fx>= q nq) out
+      (let* ((size (kdtree-rows tree)) (pts (kdtree-points tree)) (ord (kdtree-order tree))
+             (boxes (kdtree-boxes tree)) (soa (kdtree-soa tree)) (inf (f64/ 1.0 0.0))
+             (qb (load-query! (f64-vec-make dim 0.0) queries (fx* q dim) 0 dim))
+             ((hr !f64-vec) (f64-vec-make (if soa (fx+ (fxshl k 1) 64) (fxshl k 1)) inf))
+             ((heap !f64-vec)
+              (if soa
+                (let ((sbase (fxshl (fx/ (f64-vec-len boxes) 17) 4)))
+                  (if (fx<= size 64)
+                    (knn-bucket-soa-8 hr pts ord qb 0 (fxor (fxshl k 24) size))
+                    (knn-visit-8 hr tree qb size (fxor (fxshl 1 24) k) sbase)))
+                (knn-visit hr pts ord qb boxes 1 0 size 0 0 dim k 0.0)))
+             (nb (unpack heap (i32-vec-make k 0) (n/fresh-f64 k) -1 (fx- k 1) 0.0 0.0)))
+        (knn-batch-seq-loop (put out q nb) tree queries (fx+ q 1) nq dim k))))
+
+  ;; Runs parallel k-NN batch in waves capped at <= 32 MiB flat scratch RSS (output + worker heaps).
+  (def- knn-batch-waves ((out (!vec Neighbors)) (tree KDTree) (queries f64-vec)
+                         (q0 i64) (nq i64) (dim i64) (k i64) (wave-q i64)) -> (vec Neighbors)
+    (if (fx>= q0 nq)
+      out
+      (let* ((rem (fx- nq q0))
+             (wn (if (fx> rem wave-q) wave-q rem))
+             (soa (kdtree-soa tree))
+             (rstr (fxshl k 1))
+             (hsz (if soa (fx+ rstr 64) rstr))
+             (k0 (fx/ (fx+ wn 7) 8))
+             (max-w (fx/ 2097152 hsz))
+             (nc0 (cond ((fx> k0 32) 32) ((fx< k0 4) 4) (t k0)))
+             (nc1 (if (fx> nc0 wn) wn nc0))
+             (nc2 (if (fx> max-w 0) (if (fx> nc1 max-w) max-w nc1) 1))
+             (nc (if (fx< nc2 1) 1 nc2))
+             (tot (if (and (fx>= nc 2) (fx< nc 4)) 4 nc))
+             (tids (kd-iota-pad (vec-make tot -1) 0 0 nc tot))
+             (parts (pmap-vec
+                      (lambda ((c i64)) -> f64-vec
+                        (if (fx< c 0)
+                          (f64-vec-make 0 0.0)
+                          (let* ((lo (fx+ q0 (fx/ (fx* c wn) nc)))
+                                 (hi (fx+ q0 (fx/ (fx* (fx+ c 1) wn) nc)))
+                                 (m (fx- hi lo)))
+                            (knn-chunk-flat (f64-vec-make (fx* m rstr) 0.0)
+                              (f64-vec-make hsz (f64/ 1.0 0.0))
+                              tree queries lo lo hi dim k))))
+                      tids)))
+        (knn-batch-waves (unpack-knn-chunks parts 0 nc 0 k q0 out) tree queries (fx+ q0 wn) nq dim k wave-q))))
+
+  ;; Sequential exact batch k-NN over nq row-major queries (bit-exact with repeated kdtree-knn).
+  (def kdtree-knn-batch ((tree KDTree) (queries f64-vec) (nq i64) (k i64)) -> (res/Result (vec Neighbors) str)
+    (let ((size (kdtree-rows tree))
+          (dim (kdtree-dimensions tree)))
+      (if (or (fx<= k 0) (fx> k size))
+        (res/Err "kdtree-knn-batch: invalid k")
+        (let ((err (check-batch-queries queries nq dim)))
+          (cond
+            ((not (null err)) (res/Err err))
+            ((fx= nq 0) (res/Ok (vec)))
+            (t
+             (let ((empty-nb (make-neighbors (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
+               (res/Ok (knn-batch-seq-loop (vec-make nq empty-nb) tree queries 0 nq dim k)))))))))
+
+  ;; Parallel pmap-vec batch k-NN with flat f64-vec leaf handoff (100% bit-exact with kdtree-knn-batch).
+  (def kdtree-knn-batch-par ((tree KDTree) (queries f64-vec) (nq i64) (k i64)) -> (res/Result (vec Neighbors) str)
+    (let ((size (kdtree-rows tree))
+          (dim (kdtree-dimensions tree)))
+      (if (or (fx<= k 0) (fx> k size))
+        (res/Err "kdtree-knn-batch: invalid k")
+        (let ((err (check-batch-queries queries nq dim)))
+          (cond
+            ((not (null err)) (res/Err err))
+            ((fx= nq 0) (res/Ok (vec)))
+            ((fx< nq 16) (kdtree-knn-batch tree queries nq k))
+            (t (let* ((rstr (fxshl k 1))
+                      ;; Cap flat handoff payload to <= 16 MiB (2,097,152 doubles) + <= 16 MiB worker heaps.
+                      (wave-q (fx/ 2097152 rstr)))
+                 (if (fx<= wave-q 1)
+                   (kdtree-knn-batch tree queries nq k)
+                   (let ((empty-nb (make-neighbors (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
+                     (res/Ok (knn-batch-waves (vec-make nq empty-nb) tree queries 0 nq dim k wave-q)))))))))))
+
+  ;; Copies flat hit buffer prefix src[0..used) into dst[0..used).
+  (def- copy-flat-hits ((dst !f64-vec) (src &f64-vec) (i i64) (used i64)) -> !f64-vec
+    (if (fx>= i used) dst (copy-flat-hits (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) used)))
+
+  ;; Copies buf[1..used) into an exact-sized flat f64-vec leaf (zero trailing slack across pmap-vec handoff).
+  (def- trim-flat-hits ((dst !f64-vec) (src &f64-vec) (i i64) (n0 i64)) -> f64-vec
+    (if (fx>= i n0) dst (trim-flat-hits (f64-vec-set dst i (f64-vec-ref src (fx+ i 1))) src (fx+ i 1) n0)))
+
+  ;; Appends one (id, d) pair into capped flat buffer; sets buf[0] = -1.0 without growing past max-len.
+  (def- push-flat-hit-capped ((buf !f64-vec) (id i64) (d f64) (max-len i64)) -> !f64-vec
+    (let ((used (f64->int (f64-vec-ref buf 0))))
+      (if (fx< used 0) buf
+        (let ((need (fx+ used 2)))
+          (if (fx> need max-len)
+            (f64-vec-set buf 0 -1.0)
+            (let* ((cap (f64-vec-len buf))
+                   ((b1 !f64-vec)
+                    (if (fx<= need cap) buf
+                      (let* ((d0 (fxshl cap 1))
+                             (d1 (if (fx< d0 need) need d0))
+                             (ncap (if (fx> d1 max-len) max-len d1)))
+                        (copy-flat-hits (f64-vec-make ncap 0.0) buf 0 used)))))
+              (f64-vec-set (f64-vec-set (f64-vec-set b1 used (f64 id)) (fx+ used 1) d) 0 (f64 need))))))))
+
+  ;; Reserves a 1-slot count header in capped flat buffer; sets buf[0] = -1.0 if exceeding max-len.
+  (def- push-flat-hdr-capped ((buf !f64-vec) (max-len i64)) -> !f64-vec
+    (let ((used (f64->int (f64-vec-ref buf 0))))
+      (if (fx< used 0) buf
+        (let ((need (fx+ used 1)))
+          (if (fx> need max-len)
+            (f64-vec-set buf 0 -1.0)
+            (let* ((cap (f64-vec-len buf))
+                   ((b1 !f64-vec)
+                    (if (fx<= need cap) buf
+                      (let* ((d0 (fxshl cap 1))
+                             (d1 (if (fx< d0 need) need d0))
+                             (ncap (if (fx> d1 max-len) max-len d1)))
+                        (copy-flat-hits (f64-vec-make ncap 0.0) buf 0 used)))))
+              (f64-vec-set (f64-vec-set b1 used 0.0) 0 (f64 need))))))))
+
+  ;; Tests one candidate under hard cap max-len, short-circuiting immediately once overflow is flagged.
+  (def- radius-add-capped ((x f64-vec) (q f64-vec) (off i64) (dstep i64) (dim i64)
+                           (r f64) (r2 f64) (id i64) (buf !f64-vec) (max-len i64)) -> !f64-vec
+    (if (fx< (f64->int (f64-vec-ref buf 0)) 0) buf
+      (let ((d (dist2-strided x off dstep q 0 dim 0.0)))
+        (if (if (f64< r 1e-150) (within-tiny? x off dstep q r 0 dim 0.0) (not (f64> d r2)))
+          (push-flat-hit-capped buf id d max-len) buf))))
+
+  ;; Walks a leaf under hard cap max-len, aborting immediately on overflow.
+  (def- radius-bucket-capped ((x f64-vec) (order i32-vec) (q f64-vec) (dim i64) (lo i64) (i i64) (hi i64)
+                              (soa bool) (r f64) (r2 f64) (buf !f64-vec) (max-len i64)) -> !f64-vec
+    (if (or (fx= i hi) (fx< (f64->int (f64-vec-ref buf 0)) 0)) buf
+      (let ((off (if soa (fx+ (fxshl lo 3) (fx- i lo)) (fx* i dim)))
+            (dstep (if soa (fx- hi lo) 1)))
+        (radius-bucket-capped x order q dim lo (fx+ i 1) hi soa r r2
+          (radius-add-capped x q off dstep dim r r2 (i32-vec-ref order i) buf max-len) max-len))))
+
+  ;; Collects closed-radius hits under hard cap max-len, unwinding immediately if cap is exceeded.
+  (def- radius-visit-capped ((tree KDTree) (q f64-vec) (lo i64) (hi i64) (axis i64)
+                             (r f64) (r2 f64) (buf !f64-vec) (max-len i64)) -> !f64-vec
+    (if (fx< (f64->int (f64-vec-ref buf 0)) 0) buf
+      (let ((soa (kdtree-soa tree)))
+        (if (fx<= (fx- hi lo) (if soa 64 12))
+          (radius-bucket-capped (kdtree-points tree) (kdtree-order tree) q (kdtree-dimensions tree)
+            lo lo hi soa r r2 buf max-len)
+          (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (x (kdtree-points tree)) (dim (kdtree-dimensions tree))
+                 (off (fx* mid dim)) (gap (f64- (f64-vec-ref q axis) (f64-vec-ref x (fx+ off axis))))
+                 (right (not (f64< gap 0.0))) (j (fx+ axis 1)) (next (if (fx= j dim) 0 j))
+                 ((a !f64-vec) (radius-add-capped x q off 1 dim r r2 (i32-vec-ref (kdtree-order tree) mid) buf max-len))
+                 ((near !f64-vec) (if right (radius-visit-capped tree q (fx+ mid 1) hi next r r2 a max-len)
+                                    (radius-visit-capped tree q lo mid next r r2 a max-len))))
+            (cond ((or (f64> (n/abs gap) r) (fx< (f64->int (f64-vec-ref near 0)) 0)) near)
+              (right (radius-visit-capped tree q lo mid next r r2 near max-len))
+              (t (radius-visit-capped tree q (fx+ mid 1) hi next r r2 near max-len))))))))
+
+  ;; Runs speculative capped radius chunk [q..hi); returns #(-1.0) immediately if hits exceed max-len.
+  (def- radius-chunk-capped ((buf !f64-vec) (tree KDTree) (queries f64-vec) (q i64) (hi i64)
+                             (dim i64) (radius f64) (r2 f64) (max-len i64)) -> f64-vec
+    (let ((used (f64->int (f64-vec-ref buf 0))))
+      (cond
+        ((fx< used 0) (f64-vec-make 1 -1.0))
+        ((fx>= q hi) (trim-flat-hits (f64-vec-make (fx- used 1) 0.0) buf 0 (fx- used 1)))
+        (t
+         (let* ((qb (load-query! (f64-vec-make dim 0.0) queries (fx* q dim) 0 dim))
+                ((b1 !f64-vec) (push-flat-hdr-capped buf max-len))
+                ((b2 !f64-vec) (radius-visit-capped tree qb 0 (kdtree-rows tree) 0 radius r2 b1 max-len))
+                (end (f64->int (f64-vec-ref b2 0))))
+           (if (fx< end 0)
+             (f64-vec-make 1 -1.0)
+             (let ((cnt (fxshr (fx- end (fx+ used 1)) 1)))
+               (radius-chunk-capped (f64-vec-set b2 used (f64 cnt)) tree queries (fx+ q 1) hi dim radius r2 max-len))))))))
+
+  ;; Zero-alloc exact hit test for count-only pass.
+  (def- radius-count-one ((x f64-vec) (q f64-vec) (off i64) (dstep i64) (dim i64)
+                          (r f64) (r2 f64) (cnt i64)) -> i64
+    (let ((d (dist2-strided x off dstep q 0 dim 0.0)))
+      (if (if (f64< r 1e-150) (within-tiny? x off dstep q r 0 dim 0.0) (not (f64> d r2)))
+        (fx+ cnt 1) cnt)))
+
+  ;; Zero-alloc leaf hit counter for exact wave sizing.
+  (def- radius-count-bucket ((x f64-vec) (q f64-vec) (dim i64) (lo i64) (i i64) (hi i64)
+                             (soa bool) (r f64) (r2 f64) (cnt i64)) -> i64
+    (if (fx= i hi) cnt
+      (let ((off (if soa (fx+ (fxshl lo 3) (fx- i lo)) (fx* i dim)))
+            (dstep (if soa (fx- hi lo) 1)))
+        (radius-count-bucket x q dim lo (fx+ i 1) hi soa r r2
+          (radius-count-one x q off dstep dim r r2 cnt)))))
+
+  ;; Zero-alloc KD-tree hit counter returning exact closed-radius hit count for one query.
+  (def- radius-count-visit ((tree KDTree) (q f64-vec) (lo i64) (hi i64) (axis i64)
+                            (r f64) (r2 f64) (cnt i64)) -> i64
+    (let ((soa (kdtree-soa tree)))
+      (if (fx<= (fx- hi lo) (if soa 64 12))
+        (radius-count-bucket (kdtree-points tree) q (kdtree-dimensions tree) lo lo hi soa r r2 cnt)
+        (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (x (kdtree-points tree)) (dim (kdtree-dimensions tree))
+               (off (fx* mid dim)) (gap (f64- (f64-vec-ref q axis) (f64-vec-ref x (fx+ off axis))))
+               (right (not (f64< gap 0.0))) (j (fx+ axis 1)) (next (if (fx= j dim) 0 j))
+               (a (radius-count-one x q off 1 dim r r2 cnt))
+               (near (if right (radius-count-visit tree q (fx+ mid 1) hi next r r2 a)
+                       (radius-count-visit tree q lo mid next r r2 a))))
+          (cond ((f64> (n/abs gap) r) near)
+            (right (radius-count-visit tree q lo mid next r r2 near))
+            (t (radius-count-visit tree q (fx+ mid 1) hi next r r2 near)))))))
+
+  ;; Counts exact closed-radius hits for queries [q..hi) into a local i32-vec (zero hit-pair allocation).
+  (def- radius-count-chunk ((out !i32-vec) (tree KDTree) (queries f64-vec) (lo i64) (q i64) (hi i64)
+                            (dim i64) (radius f64) (r2 f64)) -> i32-vec
+    (if (fx>= q hi) out
+      (let* ((qb (load-query! (f64-vec-make dim 0.0) queries (fx* q dim) 0 dim))
+             (cnt (radius-count-visit tree qb 0 (kdtree-rows tree) 0 radius r2 0)))
+        (radius-count-chunk (i32-vec-set out (fx- q lo) cnt) tree queries lo (fx+ q 1) hi dim radius r2))))
+
+  ;; Concatenates flat i32-vec count chunks into one i32-vec of length wn.
+  (def- concat-i32-chunks ((dst !i32-vec) (parts (vec i32-vec)) (w i64) (nc i64) (off i64)) -> i32-vec
+    (if (fx>= w nc) dst
+      (let* ((ch (vec-ref parts w)) (m (i32-vec-len ch)))
+        (concat-i32-chunks (copy-i32-slice dst ch off 0 0 m) parts (fx+ w 1) nc (fx+ off m)))))
+
+  ;; Runs parallel zero-alloc count-only pass over wave queries [q0..q0+wn), returning exact hit counts.
+  (def- radius-count-wave-par ((tree KDTree) (queries f64-vec) (q0 i64) (wn i64)
+                               (dim i64) (radius f64) (r2 f64)) -> i32-vec
+    (let* ((nc0 (if (fx> wn 16) 16 wn))
+           (nc (if (fx< nc0 1) 1 nc0))
+           (tot (if (and (fx>= nc 2) (fx< nc 4)) 4 nc))
+           (tids (kd-iota-pad (vec-make tot -1) 0 0 nc tot))
+           (parts (pmap-vec
+                    (lambda ((c i64)) -> i32-vec
+                      (if (fx< c 0)
+                        (i32-vec-make 0 0)
+                        (let* ((lo (fx+ q0 (fx/ (fx* c wn) nc)))
+                               (hi (fx+ q0 (fx/ (fx* (fx+ c 1) wn) nc))))
+                          (radius-count-chunk (i32-vec-make (fx- hi lo) 0) tree queries lo lo hi dim radius r2))))
+                    tids)))
+      (concat-i32-chunks (i32-vec-make wn 0) parts 0 nc 0)))
+
+  ;; Finds largest sub-wave end s1 in (s0..wn] whose cumulative hit count fits inside pair-budget.
+  (def- next-subwave-end ((counts i32-vec) (s0 i64) (i i64) (wn i64) (acc i64) (budget i64)) -> i64
+    (if (fx>= i wn) i
+      (let* ((c (i32-vec-ref counts i)) (na (fx+ acc c)))
+        (if (and (fx> i s0) (fx> na budget)) i
+          (next-subwave-end counts s0 (fx+ i 1) wn na budget)))))
+
+  ;; Pushes one (lo, hi, axis) frame onto iterative KD traversal stack stk at sp.
+  (def- push-kd-frame ((stk !i32-vec) (sp i64) (lo i64) (hi i64) (axis i64)) -> !i32-vec
+    (i32-vec-set (i32-vec-set (i32-vec-set stk sp lo) (fx+ sp 1) hi) (fx+ sp 2) axis))
+
+  ;; Zero-copy self-tail iterative exact radius filler writing hits directly in reverse order into final (ids, ds)
+  ;; pre-sized to exact cnt (0 intermediate flat buffers, 0 cons cells, 0 unpack copy, 100% bit-exact with radius-visit!).
+  (def- radius-fill-exact ((ids !i32-vec) (ds !f64-vec) (stk !i32-vec) (sp i64) (pos i64)
+                           (tree KDTree) (q f64-vec) (r f64) (r2 f64) (lcap i64)
+                           (lo i64) (hi i64) (i i64)) -> Neighbors
+    (cond
+      ((fx>= i 0)
+       (if (fx= i hi)
+         (radius-fill-exact ids ds stk sp pos tree q r r2 lcap 0 0 -1)
+         (let* ((soa (kdtree-soa tree)) (dim (kdtree-dimensions tree)) (x (kdtree-points tree))
+                (off (if soa (fx+ (fxshl lo 3) (fx- i lo)) (fx* i dim)))
+                (dstep (if soa (fx- hi lo) 1))
+                (d (dist2-strided x off dstep q 0 dim 0.0))
+                (hit (if (f64< r 1e-150) (within-tiny? x off dstep q r 0 dim 0.0) (not (f64> d r2)))))
+           (if hit
+             (radius-fill-exact (i32-vec-set ids pos (i32-vec-ref (kdtree-order tree) i))
+               (f64-vec-set ds pos d) stk sp (fx- pos 1) tree q r r2 lcap lo hi (fx+ i 1))
+             (radius-fill-exact ids ds stk sp pos tree q r r2 lcap lo hi (fx+ i 1))))))
+      ((fx<= sp 0) (make-neighbors ids ds))
+      (t
+       (let* ((nsp (fx- sp 3))
+              (nlo (i32-vec-ref stk nsp)) (nhi (i32-vec-ref stk (fx+ nsp 1))) (axis (i32-vec-ref stk (fx+ nsp 2))))
+         (if (fx<= (fx- nhi nlo) lcap)
+           (radius-fill-exact ids ds stk nsp pos tree q r r2 lcap nlo nhi nlo)
+           (let* ((mid (fx+ nlo (fxshr (fx- nhi nlo) 1))) (x (kdtree-points tree)) (dim (kdtree-dimensions tree))
+                  (off (fx* mid dim)) (gap (f64- (f64-vec-ref q axis) (f64-vec-ref x (fx+ off axis))))
+                  (right (not (f64< gap 0.0))) (j (fx+ axis 1)) (next (if (fx= j dim) 0 j))
+                  (d (dist2-strided x off 1 q 0 dim 0.0))
+                  (hit (if (f64< r 1e-150) (within-tiny? x off 1 q r 0 dim 0.0) (not (f64> d r2))))
+                  ((ids1 !i32-vec) (if hit (i32-vec-set ids pos (i32-vec-ref (kdtree-order tree) mid)) ids))
+                  ((ds1 !f64-vec) (if hit (f64-vec-set ds pos d) ds))
+                  (npos (if hit (fx- pos 1) pos))
+                  (near-lo (if right (fx+ mid 1) nlo)) (near-hi (if right nhi mid))
+                  (far-lo (if right nlo (fx+ mid 1))) (far-hi (if right mid nhi)))
+             (if (f64> (n/abs gap) r)
+               (radius-fill-exact ids1 ds1 (push-kd-frame stk nsp near-lo near-hi next) (fx+ nsp 3) npos
+                 tree q r r2 lcap 0 0 -1)
+               (let (((s1 !i32-vec) (push-kd-frame stk nsp far-lo far-hi next)))
+                 (radius-fill-exact ids1 ds1 (push-kd-frame s1 (fx+ nsp 3) near-lo near-hi next) (fx+ nsp 6) npos
+                   tree q r r2 lcap 0 0 -1)))))))))
+
+  ;; Builds exact Neighbors for queries [q..hi) directly using precomputed exact counts[q - q0] (zero flat-buf copy!).
+  (def- radius-chunk-nb-exact ((out (!vec Neighbors)) (stk !i32-vec) (tree KDTree) (queries f64-vec)
+                               (counts i32-vec) (q0 i64) (lo i64) (q i64) (hi i64)
+                               (dim i64) (radius f64) (r2 f64) (lcap i64)) -> (vec Neighbors)
+    (if (fx>= q hi) out
+      (let* ((cnt (i32-vec-ref counts (fx- q q0)))
+             (nb (if (fx= cnt 0)
+                   (make-neighbors (i32-vec-make 0 0) (f64-vec-make 0 0.0))
+                   (let* ((qb (load-query! (f64-vec-make dim 0.0) queries (fx* q dim) 0 dim))
+                          ((s0 !i32-vec) (push-kd-frame stk 0 0 (kdtree-rows tree) 0)))
+                     (radius-fill-exact (i32-vec-make cnt 0) (n/fresh-f64 cnt) s0 3 (fx- cnt 1)
+                       tree qb radius r2 lcap 0 0 -1)))))
+        (radius-chunk-nb-exact (put out (fx- q lo) nb) (i32-vec-make 256 0) tree queries counts q0 lo (fx+ q 1) hi
+          dim radius r2 lcap))))
+
+  ;; Installs one worker's exact (vec Neighbors) chunk into out[off..] and continues install-nb-parts.
+  (def- install-nb-chunk ((out (!vec Neighbors)) (ch (vec Neighbors)) (j i64) (m i64) (off i64)) -> (!vec Neighbors)
+    (if (fx>= j m) out (install-nb-chunk (put out (fx+ off j) (vec-ref ch j)) ch (fx+ j 1) m off)))
+
+  ;; Installs all nc worker (vec Neighbors) chunks into out[off..] (O(wn) pointer stores, zero data copy).
+  (def- install-nb-parts ((out (!vec Neighbors)) (parts (vec (vec Neighbors))) (w i64) (nc i64) (off i64)) -> (!vec Neighbors)
+    (if (fx>= w nc) out
+      (let* ((ch (vec-ref parts w)) (m (len ch)))
+        (install-nb-parts (install-nb-chunk out ch 0 m off) parts (fx+ w 1) nc (fx+ off m)))))
+
+  ;; Returns true if any speculative worker chunk hit the hard cap and returned the #(-1.0) sentinel.
+  (def- any-radius-overflow? ((parts (vec f64-vec)) (w i64) (nc i64)) -> bool
+    (if (fx>= w nc) nil
+      (let ((p (vec-ref parts w)))
+        (if (and (fx= (f64-vec-len p) 1) (f64< (f64-vec-ref p 0) 0.0))
+          t
+          (any-radius-overflow? parts (fx+ w 1) nc)))))
+
+  ;; Unpacks cnt (id, dist2) pairs from flat[base..base+2*cnt) in reverse traversal order (bit-exact with radius-visit).
+  (def- unpack-one-nb-rev ((flat &f64-vec) (base i64) (j i64) (cnt i64) (ids !i32-vec) (ds !f64-vec)) -> Neighbors
+    (if (fx>= j cnt) (make-neighbors ids ds)
+      (let ((o (fx+ base (fxshl (fx- (fx- cnt 1) j) 1))))
+        (unpack-one-nb-rev flat base (fx+ j 1) cnt
+          (i32-vec-set ids j (f64->int (f64-vec-ref flat o)))
+          (f64-vec-set ds j (f64-vec-ref flat (fx+ o 1)))))))
+
+  ;; Unpacks packed query results from flat[pos..flen) into out[off..] and continues unpack-parts-into.
+  (def- unpack-flat-into ((parts (vec f64-vec)) (w i64) (nc i64) (start-pos i64)
+                          (flat &f64-vec) (pos i64) (flen i64) (off i64) (out (!vec Neighbors))) -> (!vec Neighbors)
+    (if (fx>= pos flen) (unpack-parts-into parts (fx+ w 1) nc start-pos off out)
+      (let* ((cnt (f64->int (f64-vec-ref flat pos)))
+             (nb (unpack-one-nb-rev flat (fx+ pos 1) 0 cnt (i32-vec-make cnt 0) (n/fresh-f64 cnt))))
+        (unpack-flat-into parts w nc start-pos flat (fx+ (fx+ pos 1) (fxshl cnt 1)) flen (fx+ off 1) (put out off nb)))))
+
+  ;; Unpacks all nc worker chunks starting at slot start-pos into out[off..].
+  (def- unpack-parts-into ((parts (vec f64-vec)) (w i64) (nc i64) (start-pos i64) (off i64)
+                           (out (!vec Neighbors))) -> (!vec Neighbors)
+    (if (fx>= w nc) out
+      (let ((flat (vec-ref parts w)))
+        (unpack-flat-into parts w nc start-pos flat start-pos (f64-vec-len flat) off out))))
+
+  ;; Packs count-bounded sub-waves over [s0..wn) directly into exact final Neighbors (zero flat-buf LOS, >= 4 tasks).
+  (def- radius-dense-subwaves ((out (!vec Neighbors)) (tree KDTree) (queries f64-vec) (counts i32-vec)
+                               (q0 i64) (s0 i64) (wn i64) (dim i64) (radius f64) (r2 f64)) -> (!vec Neighbors)
+    (if (fx>= s0 wn) out
+      (let* ((s1 (next-subwave-end counts s0 s0 wn 0 1310720))
+             (sm (fx- s1 s0))
+             (lcap (if (kdtree-soa tree) 64 12)))
+        (if (fx= sm 1)
+          (let* ((q (fx+ q0 s0))
+                 (cnt (i32-vec-ref counts s0))
+                 (nb (if (fx= cnt 0)
+                       (make-neighbors (i32-vec-make 0 0) (f64-vec-make 0 0.0))
+                       (let* ((qb (load-query! (f64-vec-make dim 0.0) queries (fx* q dim) 0 dim))
+                              ((s0v !i32-vec) (push-kd-frame (i32-vec-make 256 0) 0 0 (kdtree-rows tree) 0)))
+                         (radius-fill-exact (i32-vec-make cnt 0) (n/fresh-f64 cnt) s0v 3 (fx- cnt 1)
+                           tree qb radius r2 lcap 0 0 -1)))))
+            (radius-dense-subwaves (put out q nb) tree queries counts q0 s1 wn dim radius r2))
+          (let* ((nc (if (fx> sm 16) 16 sm))
+                 (tot (if (fx< nc 4) 4 nc))
+                 (tids (kd-iota-pad (vec-make tot -1) 0 0 nc tot))
+                 (empty-nb (make-neighbors (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+                 (parts (pmap-vec
+                          (lambda ((c i64)) -> (vec Neighbors)
+                            (if (fx< c 0)
+                              (vec)
+                              (let* ((rlo (fx+ q0 (fx+ s0 (fx/ (fx* c sm) nc))))
+                                     (rhi (fx+ q0 (fx+ s0 (fx/ (fx* (fx+ c 1) sm) nc)))))
+                                (radius-chunk-nb-exact (vec-make (fx- rhi rlo) empty-nb)
+                                  (i32-vec-make 256 0) tree queries counts q0 rlo rlo rhi dim radius r2 lcap))))
+                          tids))
+                 ((out1 (!vec Neighbors)) (install-nb-parts out parts 0 nc (fx+ q0 s0))))
+            (radius-dense-subwaves out1 tree queries counts q0 s1 wn dim radius r2))))))
+
+  ;; Runs parallel radius batch in cap-guarded waves: 1-pass on sparse waves (hard-capped <= 8 MiB, never trusting
+  ;; earlier misses!), switching automatically to exact zero-alloc count-only + pre-alloc sub-waves on dense waves.
+  (def- radius-batch-waves ((out (!vec Neighbors)) (tree KDTree) (queries f64-vec)
+                            (q0 i64) (nq i64) (dim i64) (radius f64) (r2 f64) (dense-hint bool)) -> (vec Neighbors)
+    (if (fx>= q0 nq) out
+      (let* ((rem (fx- nq q0))
+             (wn (if (fx> rem 512) 512 rem)))
+        (if dense-hint
+          (let* ((counts (radius-count-wave-par tree queries q0 wn dim radius r2))
+                 ((out1 (!vec Neighbors)) (radius-dense-subwaves out tree queries counts q0 0 wn dim radius r2)))
+            (radius-batch-waves out1 tree queries (fx+ q0 wn) nq dim radius r2 t))
+          (let* ((k0 (fx/ (fx+ wn 7) 8))
+                 (nc0 (cond ((fx> k0 32) 32) ((fx< k0 4) 4) (t k0)))
+                 (nc (if (fx> nc0 wn) wn nc0))
+                 (tot (if (and (fx>= nc 2) (fx< nc 4)) 4 nc))
+                 (tids (kd-iota-pad (vec-make tot -1) 0 0 nc tot))
+                 (max-pairs (let ((p0 (fx/ 262144 nc))) (if (fx< p0 256) 256 p0)))
+                 (max-len (fx+ 1 (fx+ (fx+ (fx/ wn nc) 2) (fxshl max-pairs 1))))
+                 (parts (pmap-vec
+                          (lambda ((c i64)) -> f64-vec
+                            (if (fx< c 0)
+                              (f64-vec-make 0 0.0)
+                              (let* ((lo (fx+ q0 (fx/ (fx* c wn) nc)))
+                                     (hi (fx+ q0 (fx/ (fx* (fx+ c 1) wn) nc)))
+                                     (init-cap (if (fx< max-len 65) max-len 65))
+                                     ((b0 !f64-vec) (f64-vec-set (f64-vec-make init-cap 0.0) 0 1.0)))
+                                (radius-chunk-capped b0 tree queries lo hi dim radius r2 max-len))))
+                          tids)))
+            (if (any-radius-overflow? parts 0 nc)
+              (let* ((counts (radius-count-wave-par tree queries q0 wn dim radius r2))
+                     ((out1 (!vec Neighbors)) (radius-dense-subwaves out tree queries counts q0 0 wn dim radius r2)))
+                (radius-batch-waves out1 tree queries (fx+ q0 wn) nq dim radius r2 t))
+              (let (((out1 (!vec Neighbors)) (unpack-parts-into parts 0 nc 0 q0 out)))
+                (radius-batch-waves out1 tree queries (fx+ q0 wn) nq dim radius r2 nil))))))))
+
+  ;; Sequential batch radius search over nq row-major queries (bit-exact with repeated kdtree-radius).
+  (def- radius-batch-seq-loop ((out (!vec Neighbors)) (tree KDTree) (queries f64-vec)
+                               (q i64) (nq i64) (dim i64) (radius f64) (r2 f64)) -> (vec Neighbors)
+    (if (fx>= q nq) out
+      (let* ((qb (load-query! (f64-vec-make dim 0.0) queries (fx* q dim) 0 dim))
+             (hits (radius-visit tree qb 0 (kdtree-rows tree) 0 radius r2 (cons nil nil)))
+             (nb (make-neighbors (i32-vec-from-list (car hits)) (f64-vec-from-list (cdr hits)))))
+        (radius-batch-seq-loop (put out q nb) tree queries (fx+ q 1) nq dim radius r2))))
+
+  ;; Sequential exact batch radius search over nq row-major queries.
+  (def kdtree-radius-batch ((tree KDTree) (queries f64-vec) (nq i64) (radius f64)) -> (res/Result (vec Neighbors) str)
+    (let ((dim (kdtree-dimensions tree)))
+      (if (not (and (n/finite? radius) (not (f64< radius 0.0))))
+        (res/Err "kdtree-radius-batch: invalid radius")
+        (let ((err (check-batch-queries queries nq dim)))
+          (cond
+            ((not (null err)) (res/Err err))
+            ((fx= nq 0) (res/Ok (vec)))
+            (t
+             (let ((empty-nb (make-neighbors (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
+               (res/Ok (radius-batch-seq-loop (vec-make nq empty-nb)
+                         tree queries 0 nq dim radius (n/square radius))))))))))
+
+  ;; Parallel pmap-vec batch radius search with cap-guarded 1-pass + exact count-only wave sizing (<= 24 MiB scratch).
+  (def kdtree-radius-batch-par ((tree KDTree) (queries f64-vec) (nq i64) (radius f64)) -> (res/Result (vec Neighbors) str)
+    (let ((dim (kdtree-dimensions tree)))
+      (if (not (and (n/finite? radius) (not (f64< radius 0.0))))
+        (res/Err "kdtree-radius-batch: invalid radius")
+        (let ((err (check-batch-queries queries nq dim)))
+          (cond
+            ((not (null err)) (res/Err err))
+            ((fx= nq 0) (res/Ok (vec)))
+            ((fx< nq 16) (kdtree-radius-batch tree queries nq radius))
+            (t
+             (let ((empty-nb (make-neighbors (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
+               (res/Ok (radius-batch-waves (vec-make nq empty-nb) tree queries 0 nq dim radius (n/square radius) nil))))))))))

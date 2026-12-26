@@ -5,7 +5,8 @@
   (export GBDTOptions make-gbdtoptions gbdtoptions-trees gbdtoptions-depth gbdtoptions-leaves
     gbdtoptions-min-leaf gbdtoptions-rate gbdtoptions-lambda2 gbdtoptions-gamma
     BuiltTree builttree-splits builttree-values builttree-cfeats builttree-cvals builttree-cdepth
-    build-tree build-tree-reg build-tree-bin boost-reg-all tree-score)
+    build-tree build-tree-reg build-tree-bin boost-reg-all tree-score
+    hist-build-reg-par boost-reg-all-par build-tree-bin-par)
 
   ;; Controls boosting work, split eligibility and Newton-step regularization.
   (struct GBDTOptions (trees i64) (depth i64) (leaves i64) (min-leaf i64) (rate f64) (lambda2 f64) (gamma f64))
@@ -54,7 +55,7 @@
       (let ((d (f64- (f64-vec-ref v (fx+ p i)) (f64-vec-ref v (fx+ s i)))))
         (sub-pool! (f64-vec-set v (fx+ p i) d) p s (fx+ i 1) n0))))
 
-  ;; Sums 4 dense regression gradients in exact left-to-right row order from bank offset in ids (borrows grad).
+  ;; @opt-hot Sums 4 dense regression gradients in exact left-to-right row order from bank offset in ids (borrows grad).
   (def- totals-reg ((ids &i32-vec) (grad &f64-vec) (i i64) (hi i64) (g f64)) -> f64
     (cond
       ((fx<= (fx+ i 4) hi)
@@ -66,7 +67,7 @@
       ((fx= i hi) g)
       (t (totals-reg ids grad (fx+ i 1) hi (f64+ g (f64-vec-ref grad (i32-vec-ref ids i)))))))
 
-  ;; Sums 4 contiguous regression gradients at the root without reading ids (borrows grad).
+  ;; @opt-hot Sums 4 contiguous regression gradients at the root without reading ids (borrows grad).
   (def- totals-reg-root ((grad &f64-vec) (i i64) (hi i64) (g f64)) -> f64
     (cond
       ((fx<= (fx+ i 4) hi)
@@ -148,7 +149,7 @@
         (hist-reg-root-col! v fcol grad (fx* j rows) (fx+ hbase (fxshl j 9)) 0)
         fcol grad hbase (fx+ j 1) dim rows)))
 
-  ;; 6-GPR zero-spill L1-resident (32 KB, 1 cache line/bin) lower-8-feature AoS pass with hoisted vbase BCE.
+  ;; @opt-hot 6-GPR zero-spill L1-resident (32 KB, 1 cache line/bin) lower-8-feature AoS pass with hoisted vbase BCE.
   (def- hist-reg-lo8! ((v !f64-vec) (bs u8-vec) (ids &i32-vec) (grad &f64-vec) (vbase i64) (i i64) (hi i64)
                        (one f64)) -> !f64-vec
     (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 4096))) v
@@ -156,7 +157,7 @@
              ((v0 !f64-vec) (hreg-aos-four bs off 0 vbase g one v)))
         (hist-reg-lo8! (hreg-aos-four bs off 4 (fx+ vbase 2048) g one v0) bs ids grad vbase (fx+ i 1) hi one))))
 
-  ;; 6-GPR zero-spill L1-resident (32 KB, 1 cache line/bin) upper-8-feature AoS pass with hoisted vbase BCE.
+  ;; @opt-hot 6-GPR zero-spill L1-resident (32 KB, 1 cache line/bin) upper-8-feature AoS pass with hoisted vbase BCE.
   (def- hist-reg-hi8! ((v !f64-vec) (bs u8-vec) (ids &i32-vec) (grad &f64-vec) (vbase i64) (i i64) (hi i64)
                        (one f64)) -> !f64-vec
     (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 4096))) v
@@ -270,7 +271,7 @@
     `(let ((_rkq (if (f64> ,gap 0.0) (f64/ ,gap ,s) 0.0)))
        (if (f64> _rkq 1e-290) (f64- (f64* _rkq 0.999998) ,cdiv) -1.0)))
 
-  ;; Zero-alloc 7-param (4 GPR + 3 XMM -> ZERO TLS spills!) branch-free-on-empty-bins algebraic screen (exits on first hit).
+  ;; @opt-hot Zero-alloc 7-param (4 GPR + 3 XMM -> ZERO TLS spills!) branch-free-on-empty-bins algebraic screen (exits on first hit).
   (def- screen-reg-aos? ((v &f64-vec) (cfg &f64-vec) (base i64) (b i64) (gl f64) (c f64) (ke f64)) -> bool
     (if (or (fx< base 0) (fx< (f64-vec-len v) (fx+ base 512)) (fx>= b 255)) nil
       (let* ((o (fx+ base (fxshl b 1)))
@@ -283,7 +284,7 @@
                (if (f64> (f64* t0 t0) (f64* (f64* nd (f64- (f64-vec-ref cfg 8) nd)) ke)) t
                  (screen-reg-aos? v cfg base (fx+ b 1) ng nc ke))))))))
 
-  ;; Zero-TLS-spill (5 GPRs, 8 XMMs!) exact AoS regression scan fallback invoked only for the ~1-2 winning features/node.
+  ;; @opt-hot Zero-TLS-spill (5 GPRs, 8 XMMs!) exact AoS regression scan fallback invoked only for the ~1-2 winning features/node.
   (def- scan-reg-exact-soa ((v &f64-vec) (cfg &f64-vec) (base i64) (b i64) (best-b i64)
                             (gl f64) (cnt f64) (best f64) (k-eff f64) (s f64) (mu f64)
                             (lam f64) (maxc f64)) -> i64
@@ -545,18 +546,18 @@
       (let ((boff (if (fx= bank 2) rows 0)))
         (fill-leaf-delta delta ids (fx+ boff lo) (fx+ boff hi) w))))
 
-  ;; Computes dense 1-lane regression gradients raw[i] - y[i] in place into reusable grad (!f64-vec, 8-wide ZMM).
+  ;; @opt-hot Computes dense 1-lane regression gradients raw[i] - y[i] in place into reusable grad (!f64-vec, 8-wide ZMM).
   (def- fill-grad-reg! ((grad !f64-vec) (y f64-vec) (raw &f64-vec) (i i64) (size i64)) -> !f64-vec
     (if (fx>= i size) grad
       (fill-grad-reg! (f64-vec-set grad i (f64- (f64-vec-ref raw i) (f64-vec-ref y i))) y raw (fx+ i 1) size)))
 
-  ;; Updates raw[i] += rate * delta[i] in place (8-wide ZMM, zero per-round alloc).
+  ;; @opt-hot Updates raw[i] += rate * delta[i] in place (8-wide ZMM, zero per-round alloc).
   (def- upd-raw-reg! ((raw !f64-vec) (delta &f64-vec) (rate f64) (i i64) (size i64)) -> !f64-vec
     (if (fx>= i size) raw
       (upd-raw-reg! (f64-vec-set raw i (f64+ (f64-vec-ref raw i) (f64* rate (f64-vec-ref delta i))))
         delta rate (fx+ i 1) size)))
 
-  ;; Reduces squared-error trial loss 4-wide in exact left-to-right order (borrows raw and delta).
+  ;; @opt-hot Reduces squared-error trial loss 4-wide in exact left-to-right order (borrows raw and delta).
   (def- trial-mse-reg ((y f64-vec) (raw &f64-vec) (delta &f64-vec) (rate f64) (i i64) (size i64) (sum f64)) -> f64
     (cond
       ((fx<= (fx+ i 4) size)
@@ -874,4 +875,852 @@
     (let ((nodes (fxshr (f64-vec-len tree) 2)) (xlen (f64-vec-len x)))
       (if (or (fx<= nodes 0) (fx< i 0) (fx>= i nodes) (fx< row-base 0) (fx> row-base xlen))
         0.0
-        (tree-score-loop tree x row-base i (f64 nodes) (f64 (fx- xlen row-base)) nodes)))))
+        (tree-score-loop tree x row-base i (f64 nodes) (f64 (fx- xlen row-base)) nodes))))
+
+  ;; Builds boxed integer vector #(0 1 ... n-1) padded to 4 with -1 when 2 <= n < 4 so pmap-vec stays parallel.
+  (def- hist-iota-pad ((out (!vec i64)) (i i64) (n0 i64) (tot i64)) -> (vec i64)
+    (if (fx>= i tot) out
+      (hist-iota-pad (put out i (if (fx< i n0) i -1)) (fx+ i 1) n0 tot)))
+
+  ;; Copies src[0..m) into dst[off..off+m) for f64-vec slices.
+  (def- copy-f64-range ((dst !f64-vec) (src &f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) dst
+      (copy-f64-range (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; Copies src[soff..soff+m) into dst[doff..doff+m) for i32-vec slices.
+  (def- copy-i32-range ((dst !i32-vec) (src &i32-vec) (doff i64) (soff i64) (i i64) (m i64)) -> !i32-vec
+    (if (fx>= i m) dst
+      (copy-i32-range (i32-vec-set dst (fx+ doff i) (i32-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) m)))
+
+  ;; Initializes root AoS histogram slice for features [j0..j1) from precomputed rcnt[j0*256..j1*256).
+  (def- init-root-slice! ((v !f64-vec) (rcnt &f64-vec) (cbase i64) (k i64) (nb i64)) -> !f64-vec
+    (if (fx>= k nb) v
+      (let ((o (fxshl k 1)))
+        (init-root-slice! (f64-vec-set (f64-vec-set v o 0.0) (fx+ o 1) (f64-vec-ref rcnt (fx+ cbase k)))
+          rcnt cbase (fx+ k 1) nb))))
+
+  ;; Fills root gradient-only AoS histograms for features [j..j1) into local buffer v[(j-j0)*512..].
+  (def- fill-root-feat-chunk! ((v !f64-vec) (fcol u8-vec) (grad f64-vec) (rows i64) (j0 i64) (j i64) (j1 i64)) -> f64-vec
+    (if (fx>= j j1) v
+      (fill-root-feat-chunk!
+        (hist-reg-root-col! v fcol grad (fx* j rows) (fxshl (fx- j j0) 9) 0)
+        fcol grad rows j0 (fx+ j 1) j1)))
+
+  ;; Accumulates one feature column j of a non-root node ids[i..hi) into v[vbase..vbase+512) in exact row order.
+  (def- hist-reg-node-col! ((v !f64-vec) (fcol u8-vec) (ids &i32-vec) (grad &f64-vec)
+                            (fbase i64) (vbase i64) (i i64) (hi i64) (one f64)) -> !f64-vec
+    (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 512))) v
+      (let* ((r (i32-vec-ref ids i))
+             (b (fxand (u8-vec-ref fcol (fx+ fbase r)) 255))
+             (k (fx+ vbase (fxshl b 1)))
+             (ng (f64+ (f64-vec-ref v k) (f64-vec-ref grad r)))
+             (nc (f64+ (f64-vec-ref v (fx+ k 1)) one))
+             ((w !f64-vec) (f64-vec-set v (fx+ k 1) nc)))
+        (hist-reg-node-col! (f64-vec-set w k ng) fcol ids grad fbase vbase (fx+ i 1) hi one))))
+
+  ;; 4-feature row-major AoS histogram fill for dim=16 feature chunk [j0..j0+4) (4x fewer ids/grad loads!).
+  (def- hist-reg-4f! ((v !f64-vec) (bs u8-vec) (ids &i32-vec) (grad &f64-vec)
+                      (j0 i64) (vbase i64) (i i64) (hi i64) (one f64)) -> !f64-vec
+    (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 2048))) v
+      (let* ((r (i32-vec-ref ids i)) (off (fxshl r 4)) (g (f64-vec-ref grad r)))
+        (hist-reg-4f! (hreg-aos-four bs off j0 vbase g one v) bs ids grad j0 vbase (fx+ i 1) hi one))))
+
+  ;; Fills non-root AoS histograms for features [j..j1) into local buffer v[(j-j0)*512..].
+  (def- fill-node-feat-chunk! ((v !f64-vec) (fcol u8-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec)
+                               (rows i64) (dim i64) (lo i64) (hi i64) (j0 i64) (j i64) (j1 i64)) -> f64-vec
+    (cond
+      ((fx>= j j1) v)
+      ((and (fx= dim 16) (fx<= (fx+ j 4) j1))
+       (fill-node-feat-chunk!
+         (hist-reg-4f! v bs ids grad j (fxshl (fx- j j0) 9) lo hi 1.0)
+         fcol bs ids grad rows dim lo hi j0 (fx+ j 4) j1))
+      (t (fill-node-feat-chunk!
+           (hist-reg-node-col! v fcol ids grad (fx* j rows) (fxshl (fx- j j0) 9) lo hi 1.0)
+           fcol bs ids grad rows dim lo hi j0 (fx+ j 1) j1))))
+
+  ;; Concatenates flat f64-vec histogram feature chunks into out[0..dim*512).
+  (def- concat-hist-chunks ((out !f64-vec) (parts (vec f64-vec)) (w i64) (nc i64) (off i64)) -> f64-vec
+    (if (fx>= w nc) out
+      (let* ((ch (vec-ref parts w)) (m (f64-vec-len ch)))
+        (concat-hist-chunks (copy-f64-range out ch off 0 m) parts (fx+ w 1) nc (fx+ off m)))))
+
+  ;; Feature-parallel exact AoS regression histogram builder (100% bit-exact with fill-reg-slot!).
+  (def hist-build-reg-par ((bins b/Bins) (grad f64-vec) (ids i32-vec) (lo i64) (hi i64)
+                           (rows i64) (dim i64) (rcnt f64-vec) (is-root bool)) -> f64-vec
+    (let* ((fcol (b/bins-ids bins))
+           (bs (b/bins-row-ids bins))
+           (hsz (fxshl dim 9))
+           (sz (if is-root rows (fx- hi lo)))
+           (min-work (if is-root 131072 163840)))
+      (if (or (fx< dim 4) (fx< (fx* sz dim) min-work))
+        (cond
+          (is-root
+           (hist-reg-root-cols! (init-root-slot! (f64-vec-make hsz 0.0) rcnt 0 0 (fxshl dim 8))
+             fcol grad 0 0 dim rows))
+          ((fx= dim 16)
+           (let* (((v1 !f64-vec) (hist-reg-lo8! (f64-vec-make hsz 0.0) bs ids grad 0 lo hi 1.0)))
+             (hist-reg-hi8! v1 bs ids grad 4096 lo hi 1.0)))
+          (t
+           (hist-reg-gen (f64-vec-make hsz 0.0) bs ids grad 0 dim lo hi 1.0)))
+        (let* ((nc
+                 (cond
+                   (is-root (if (fx< dim 16) dim 16))
+                   ((fx= dim 16) 4)
+                   ((fx< dim 16) dim)
+                   (t 16)))
+               (tids (hist-iota-pad (vec-make nc -1) 0 nc nc))
+               (parts (pmap-vec
+                        (lambda ((c i64)) -> f64-vec
+                          (let* ((j0 (fx/ (fx* c dim) nc)) (j1 (fx/ (fx* (fx+ c 1) dim) nc)) (dc (fx- j1 j0)))
+                            (if is-root
+                              (let (((v0 !f64-vec) (init-root-slice! (f64-vec-make (fxshl dc 9) 0.0)
+                                                    rcnt (fxshl j0 8) 0 (fxshl dc 8))))
+                                (fill-root-feat-chunk! v0 fcol grad rows j0 j0 j1))
+                              (fill-node-feat-chunk! (f64-vec-make (fxshl dc 9) 0.0)
+                                fcol bs ids grad rows dim lo hi j0 j0 j1))))
+                        tids)))
+          (concat-hist-chunks (f64-vec-make hsz 0.0) parts 0 nc 0)))))
+
+  ;; Subtracts histogram child from parent into a fresh f64-vec of length hsz (single-latch ZMM).
+  (def- sub-hist-fresh ((out !f64-vec) (par &f64-vec) (ch &f64-vec) (i i64) (hsz i64)) -> f64-vec
+    (if (fx>= i hsz) out
+      (sub-hist-fresh (f64-vec-set out i (f64- (f64-vec-ref par i) (f64-vec-ref ch i))) par ch (fx+ i 1) hsz)))
+
+  ;; Top-level parallel tree ADT for depths 0..3; depth-4 subtrees hold independently grown BuiltTrees + local deltas.
+  (data ParNode
+    (PLeaf (w f64) (ids i32-vec) (is-root bool))
+    (PSub (bt BuiltTree) (ids i32-vec) (sdelta f64-vec))
+    (PFork (feat i64) (th f64) (left ParNode) (right ParNode) (nsz i64)))
+
+  ;; Returns preorder node count of a ParNode subtree.
+  (def- pnode-size ((pn ParNode)) -> i64
+    (match pn
+      ((PLeaf _ _ _) 1)
+      ((PSub bt _ _) (i32-vec-len (builttree-splits bt)))
+      ((PFork _ _ _ _ s) s)))
+
+  ;; Splits ids[lo..hi) into (part, a) where left = part[0..a) and right = part[a..size), zero extra slice copies!
+  (def- partition-node-slice ((fcol u8-vec) (ids i32-vec) (lo i64) (hi i64) (is-root bool) (rows i64)
+                              (feat i64) (bin i64) (a i64)) -> i32-vec
+    (let ((base (fx* feat rows)) (size (fx- hi lo)))
+      (if is-root
+        (divide-root-ws (i32-vec-make size 0) fcol 0 a (fxor (fxshl base 34) (fxor (fxshl size 8) bin)))
+        (divide-bin (i32-vec-make size 0) fcol ids lo a (fxor (fxshl base 32) (fxor (fxshl hi 8) bin))))))
+
+  ;; Bundles one live node slice [lo..hi) inside ids for top-level parallel expansion.
+  (struct LevelNode (ids i32-vec) (lo i64) (hi i64) (is-root bool) (hist f64-vec) (approx i64) (g f64) (drem i64))
+
+  ;; Scans a node's histogram (rebuilding via hist-build-reg-par if subtracted histogram fails certified?), returning Cut.
+  (def- scan-level-node ((ctx Train) (grad f64-vec) (ln LevelNode)) -> (pair Cut f64-vec)
+    (let* ((ids (levelnode-ids ln)) (lo (levelnode-lo ln)) (hi (levelnode-hi ln))
+           (is-root (levelnode-is-root ln)) (rows (train-rows ctx)) (dim (train-dim ctx))
+           (size (fx- hi lo)) (opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
+           (g (levelnode-g ln)) (h (f64 size)) (approx (levelnode-approx ln))
+           ((cfg !f64-vec) (fill-scan-cfg! (f64-vec-make 10 0.0) ctx size g h)) (b0 (f64-vec-ref cfg 3))
+           (fast-ok (and (f64< (f64+ h lam) 1e60) (f64< (n/abs g) 1e60)
+                      (f64< (f64* (f64 rows) (train-max-grad ctx)) 1e60)))
+           (hist0 (levelnode-hist ln))
+           (best0 (scan-reg-all hist0 cfg 0 dim 0 (make-cut b0 -1 -1 0 b0) (fx> approx 0) fast-ok)))
+      (if (certified? ctx best0 approx)
+        (cons best0 hist0)
+        (let* ((hist1 (hist-build-reg-par (train-bins ctx) grad ids lo hi rows dim (train-rcnt ctx) is-root))
+               (best1 (scan-reg-all hist1 cfg 0 dim 0 (make-cut b0 -1 -1 0 b0) nil fast-ok)))
+          (cons best1 hist1)))))
+
+  ;; Zero-alloc self-tail subtree grower on local indices lidx in [0..m) mapped to global row sub-ids[lidx].
+  ;; Writes exact leaf weights directly into sdelta[lidx] -> 100% bit-exact with grow-reg-iter!
+  (def- sub-totals-reg ((lids &i32-vec) (sub-ids &i32-vec) (grad &f64-vec) (i i64) (hi i64) (g f64)) -> f64
+    (if (fx>= i hi) g
+      (sub-totals-reg lids sub-ids grad (fx+ i 1) hi (f64+ g (f64-vec-ref grad (i32-vec-ref sub-ids (i32-vec-ref lids i)))))))
+
+  ;; L1-resident lower-8-feature AoS pass over local indices lids[i..hi) mapped via sub-ids (dim=16 fast path).
+  (def- sub-hist-lo8! ((v !f64-vec) (bs u8-vec) (lids &i32-vec) (sub-ids &i32-vec) (grad &f64-vec)
+                       (vbase i64) (i i64) (hi i64) (one f64)) -> !f64-vec
+    (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 4096))) v
+      (let* ((r (i32-vec-ref sub-ids (i32-vec-ref lids i))) (off (fxshl r 4)) (g (f64-vec-ref grad r))
+             ((v0 !f64-vec) (hreg-aos-four bs off 0 vbase g one v)))
+        (sub-hist-lo8! (hreg-aos-four bs off 4 (fx+ vbase 2048) g one v0) bs lids sub-ids grad vbase (fx+ i 1) hi one))))
+
+  ;; L1-resident upper-8-feature AoS pass over local indices lids[i..hi) mapped via sub-ids (dim=16 fast path).
+  (def- sub-hist-hi8! ((v !f64-vec) (bs u8-vec) (lids &i32-vec) (sub-ids &i32-vec) (grad &f64-vec)
+                       (vbase i64) (i i64) (hi i64) (one f64)) -> !f64-vec
+    (if (or (fx>= i hi) (fx< vbase 0) (fx< (f64-vec-len v) (fx+ vbase 4096))) v
+      (let* ((r (i32-vec-ref sub-ids (i32-vec-ref lids i))) (off (fxshl r 4)) (g (f64-vec-ref grad r))
+             ((v0 !f64-vec) (hreg-aos-four bs off 8 vbase g one v)))
+        (sub-hist-hi8! (hreg-aos-four bs off 12 (fx+ vbase 2048) g one v0) bs lids sub-ids grad vbase (fx+ i 1) hi one))))
+
+  ;; Fills local subtree AoS histogram slot at hbase using global rows sub-ids[lids[i..hi)].
+  (def- sub-fill-slot! ((hpool !f64-vec) (bs u8-vec) (lids &i32-vec) (sub-ids &i32-vec) (grad &f64-vec)
+                        (dim i64) (lo i64) (hi i64) (hbase i64)) -> !f64-vec
+    (let (((v0 !f64-vec) (zero-f64-range! hpool hbase 0 (fxshl dim 9))))
+      (if (fx= dim 16)
+        (let (((v1 !f64-vec) (sub-hist-lo8! v0 bs lids sub-ids grad hbase lo hi 1.0)))
+          (sub-hist-hi8! v1 bs lids sub-ids grad (fx+ hbase 4096) lo hi 1.0))
+        (sub-hist-rows v0 bs lids sub-ids grad hbase dim lo hi 1.0))))
+
+  ;; Accumulates row-major AoS histograms for local indices lids[i..hi).
+  (def- sub-hist-rows ((v !f64-vec) (bs u8-vec) (lids &i32-vec) (sub-ids &i32-vec) (grad &f64-vec)
+                       (hbase i64) (dim i64) (i i64) (hi i64) (one f64)) -> !f64-vec
+    (if (fx>= i hi) v
+      (let ((r (i32-vec-ref sub-ids (i32-vec-ref lids i))))
+        (sub-hist-rows (hist-reg-feats v bs (fx* r dim) 0 dim hbase (f64-vec-ref grad r) one)
+          bs lids sub-ids grad hbase dim (fx+ i 1) hi one))))
+
+  ;; Partitions local indices lids[i..hi) into destination bank positions (a, b0) by global bin <= cut_bin.
+  (def- sub-divide-ws ((lids !i32-vec) (sub-ids &i32-vec) (fcol u8-vec) (i i64) (hi i64)
+                       (a i64) (b0 i64) (base i64) (bin i64)) -> !i32-vec
+    (if (fx>= i hi) lids
+      (let* ((li (i32-vec-ref lids i)) (r (i32-vec-ref sub-ids li))
+             (gl (fx<= (u8-vec-ref fcol (fx+ base r)) bin)))
+        (sub-divide-ws (i32-vec-set lids (if gl a b0) li) sub-ids fcol (fx+ i 1) hi
+          (if gl (fx+ a 1) a) (if gl b0 (fx+ b0 1)) base bin))))
+
+  ;; Computes exact left/right gradient sums for a LeafPair over local indices lids[i..hi).
+  (def- sub-split-totals ((fcol u8-vec) (lids &i32-vec) (sub-ids &i32-vec) (grad &f64-vec)
+                          (base i64) (bin i64) (i i64) (hi i64) (gl f64) (gr f64)) -> (values f64 f64)
+    (if (fx>= i hi) (values gl gr)
+      (let* ((r (i32-vec-ref sub-ids (i32-vec-ref lids i))) (gv (f64-vec-ref grad r))
+             (go-l (fx<= (u8-vec-ref fcol (fx+ base r)) bin)))
+        (sub-split-totals fcol lids sub-ids grad base bin (fx+ i 1) hi
+          (f64+ gl (if go-l gv 0.0)) (f64+ gr (if go-l 0.0 gv))))))
+
+  ;; Packs i32 splits into out[off..off+sz) as f64.
+  (def- pack-sub-sp-at ((out !f64-vec) (sp &i32-vec) (off i64) (i i64) (sz i64)) -> !f64-vec
+    (if (fx>= i sz) out (pack-sub-sp-at (f64-vec-set out (fx+ off i) (f64 (i32-vec-ref sp i))) sp off (fx+ i 1) sz)))
+
+  ;; Self-tail regression subtree grower over local indices [0..m): returns compact ([nid, splits, vals], bbins).
+  (def- grow-sub-iter ((ctx Train) (hpool !f64-vec) (lids !i32-vec) (bbins !u8-vec)
+                       (cfg !f64-vec) (splits !i32-vec) (vals !f64-vec) (sp i64) (nid i64) (rem-l i64) (m i64)
+                       (sub-ids i32-vec) (grad f64-vec)) -> (pair f64-vec u8-vec)
+    (if (fx<= sp 0)
+      (let* (((o0 !f64-vec) (f64-vec-set (f64-vec-make (fx+ 1 (fxshl nid 1)) 0.0) 0 (f64 nid)))
+             ((o1 !f64-vec) (pack-sub-sp-at o0 splits 1 0 nid)))
+        (cons (copy-f64-range o1 vals (fx+ 1 nid) 0 nid) bbins))
+      (let* ((rows (train-rows ctx)) (dim (train-dim ctx)) (hsz (fxshl dim 9)) (nsp (fx- sp 1))
+             (foff (fx+ (fxshl m 1) (fx* nsp 10)))
+             (lo (i32-vec-ref lids foff)) (hi (i32-vec-ref lids (fx+ foff 1)))
+             (depth (i32-vec-ref lids (fx+ foff 2))) (bank (i32-vec-ref lids (fx+ foff 3)))
+             (hslot (i32-vec-ref lids (fx+ foff 4))) (fslot (i32-vec-ref lids (fx+ foff 5)))
+             (approx (i32-vec-ref lids (fx+ foff 6))) (pnid (i32-vec-ref lids (fx+ foff 7)))
+             ((s0 !i32-vec) (patch-right splits pnid nid))
+             (size (fx- hi lo)) (avail (fx- rem-l nsp)) (opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
+             (boff (if (fx= bank 2) m 0)) (alo (fx+ boff lo)) (ahi (fx+ boff hi))
+             (g (sub-totals-reg lids sub-ids grad alo ahi 0.0)))
+        (if (or (fx= depth 0) (fx<= avail 1) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
+          (let* ((d (f64+ (f64 size) lam)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0)))
+            (grow-sub-iter ctx hpool lids bbins cfg
+              (i32-vec-set s0 nid -1) (f64-vec-set vals nid w) nsp (fx+ nid 1) (fx- rem-l 1) m sub-ids grad))
+          (let* ((h (f64 size)) ((cfg1 !f64-vec) (fill-scan-cfg! cfg ctx size g h)) (b0 (f64-vec-ref cfg1 3))
+                 (fast-ok (and (f64< (f64+ h lam) 1e60) (f64< (n/abs g) 1e60)
+                            (f64< (f64* (f64 rows) (train-max-grad ctx)) 1e60)))
+                 (cur-slot (if (fx< hslot 0) fslot hslot)) (nfree (if (fx< hslot 0) (fx+ fslot 1) fslot))
+                 (hbase (fx* cur-slot hsz)) (bs-row (b/bins-row-ids (train-bins ctx)))
+                 ((hp1 !f64-vec) (if (fx< hslot 0)
+                                   (sub-fill-slot! hpool bs-row lids sub-ids grad dim alo ahi hbase) hpool))
+                 (best0 (scan-reg-all hp1 cfg1 hbase dim 0 (make-cut b0 -1 -1 0 b0) (fx> approx 0) fast-ok)))
+            (cond
+              ((not (certified? ctx best0 approx))
+               (let* (((hp2 !f64-vec) (sub-fill-slot! hp1 bs-row lids sub-ids grad dim alo ahi hbase))
+                      ((lids1 !i32-vec) (push-frame lids foff lo hi depth bank cur-slot nfree 0 -1 0 0)))
+                 (grow-sub-iter ctx hp2 lids1 bbins cfg1 s0 vals sp nid rem-l m sub-ids grad)))
+              ((fx< (cut-feature best0) 0)
+               (let* ((d (f64+ h lam)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0)))
+                 (grow-sub-iter ctx hp1 lids bbins cfg1
+                   (i32-vec-set s0 nid -1) (f64-vec-set vals nid w) nsp (fx+ nid 1) (fx- rem-l 1) m sub-ids grad)))
+              (t
+               (let* ((f (cut-feature best0)) (bin (cut-bin best0)) (a (cut-left-size best0)) (b (fx- size a))
+                      (bins (train-bins ctx)) (base (fx* f rows)) (fcol (b/bins-ids bins))
+                      (th (f64-vec-ref (b/bins-thresholds bins) (fx+ (fx* f 255) bin)))
+                      ((bb1 !u8-vec) (u8-vec-set bbins nid bin)))
+                 (if (or (fx= depth 1) (fx<= avail 2))
+                   (bind ((gl f64) (gr f64)) (sub-split-totals fcol lids sub-ids grad base bin alo ahi 0.0 0.0)
+                     (let* ((dl (f64+ (f64 a) lam)) (dr (f64+ (f64 b) lam))
+                            (wl (if (f64> dl 0.0) (f64/ (f64- 0.0 gl) dl) 0.0))
+                            (wr (if (f64> dr 0.0) (f64/ (f64- 0.0 gr) dr) 0.0))
+                            ((s1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s0 nid (fx+ f (fxshl (fx+ nid 2) 12)))
+                                                          (fx+ nid 1) -1) (fx+ nid 2) -1))
+                            ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set vals nid th) (fx+ nid 1) wl) (fx+ nid 2) wr)))
+                       (grow-sub-iter ctx hp1 lids bb1 cfg1 s1 v1 nsp (fx+ nid 3) (fx- rem-l 2) m sub-ids grad)))
+                   (let* ((nbank (if (fx= bank 1) 2 1)) (dboff (if (fx= nbank 2) m 0)) (mid (fx+ lo a))
+                          ((lids1 !i32-vec) (sub-divide-ws lids sub-ids fcol alo ahi (fx+ dboff lo) (fx+ dboff mid) base bin))
+                          ((s1 !i32-vec) (i32-vec-set s0 nid f)) ((v1 !f64-vec) (f64-vec-set vals nid th))
+                          (ndepth (fx- depth 1))
+                          (paired (and (fx> depth 1) (fx> avail 2) (fx>= size 128)
+                                       (f64> (train-sum-error ctx) 0.0) (fx< (fx+ nfree 1) (fx/ (f64-vec-len hp1) hsz)))))
+                     (if paired
+                       (if (fx<= a b)
+                         (let* ((sbase (fx* nfree hsz))
+                                ((hp2 !f64-vec) (sub-fill-slot! hp1 bs-row lids1 sub-ids grad dim (fx+ dboff lo) (fx+ dboff mid) sbase))
+                                ((hp3 !f64-vec) (sub-pool! hp2 hbase sbase 0 hsz))
+                                ((lids2 !i32-vec) (push-frame lids1 foff mid hi ndepth nbank cur-slot nfree (fx+ approx 1) nid 0 0))
+                                ((lids3 !i32-vec) (push-frame lids2 (fx+ foff 10) lo mid ndepth nbank nfree (fx+ nfree 1) 0 -1 0 0)))
+                           (grow-sub-iter ctx hp3 lids3 bb1 cfg1 s1 v1 (fx+ nsp 2) (fx+ nid 1) rem-l m sub-ids grad))
+                         (let* ((sbase (fx* nfree hsz))
+                                ((hp2 !f64-vec) (sub-fill-slot! hp1 bs-row lids1 sub-ids grad dim (fx+ dboff mid) (fx+ dboff hi) sbase))
+                                ((hp3 !f64-vec) (sub-pool! hp2 hbase sbase 0 hsz))
+                                ((lids2 !i32-vec) (push-frame lids1 foff mid hi ndepth nbank nfree (fx+ nfree 1) 0 nid 0 0))
+                                ((lids3 !i32-vec) (push-frame lids2 (fx+ foff 10) lo mid ndepth nbank cur-slot (fx+ nfree 1) (fx+ approx 1) -1 0 0)))
+                           (grow-sub-iter ctx hp3 lids3 bb1 cfg1 s1 v1 (fx+ nsp 2) (fx+ nid 1) rem-l m sub-ids grad)))
+                       (let* (((lids2 !i32-vec) (push-frame lids1 foff mid hi ndepth nbank -1 fslot 0 nid 0 0))
+                              ((lids3 !i32-vec) (push-frame lids2 (fx+ foff 10) lo mid ndepth nbank -1 fslot 0 -1 0 0)))
+                         (grow-sub-iter ctx hp1 lids3 bb1 cfg1 s1 v1 (fx+ nsp 2) (fx+ nid 1) rem-l m sub-ids grad)))))))))))))
+
+  ;; Initializes local indices 0..m-1 in an affine i32-vec buffer.
+  (def- sub-init-lids ((a !i32-vec) (i i64) (r i64)) -> !i32-vec
+    (if (fx>= i r) a (sub-init-lids (i32-vec-set a i i) (fx+ i 1) r)))
+
+  ;; Bundles one pending depth-3/4 subtree job (ids slice [lo..hi) plus optional precomputed histogram).
+  (struct SubJob (ids i32-vec) (lo i64) (hi i64) (hist f64-vec) (approx i64))
+
+  ;; Runs independent local subtree growth on SubJob, returning only tiny ([nid, splits, vals], bbins) metadata.
+  (def- run-sub-reg-flat ((ctx Train) (grad f64-vec) (job SubJob) (drem i64) (lmax i64) (wave-w i64))
+      -> (pair f64-vec u8-vec)
+    (let* ((src-ids (subjob-ids job)) (lo0 (subjob-lo job)) (hi0 (subjob-hi job)) (m (fx- hi0 lo0))
+           (sub-ids (if (and (fx= lo0 0) (fx= hi0 (i32-vec-len src-ids))) src-ids
+                      (copy-i32-range (i32-vec-make m 0) src-ids 0 lo0 0 m)))
+           (dim (train-dim ctx)) (hsz (fxshl dim 9))
+           (dcap (if (fx< drem 20) (fxshl 1 drem) lmax))
+           (lcap0 (if (fx< lmax dcap) lmax dcap))
+           (lcap (if (fx< lcap0 m) lcap0 m))
+           (max-n (fx+ (fxshl lcap 1) 4))
+           (want-s (if (fx> drem 1) drem 1))
+           (ww (if (fx< wave-w 1) 1 wave-w))
+           (cap-s0 (fx/ 2097152 (fx* ww hsz)))
+           (cap-s (if (fx< cap-s0 1) 1 cap-s0))
+           (slots (if (fx< want-s cap-s) want-s cap-s))
+           (h0 (subjob-hist job)) (has-h (fx= (f64-vec-len h0) hsz))
+           ((hp0 !f64-vec) (let (((hp !f64-vec) (f64-vec-make (fx* slots hsz) 0.0)))
+                             (if has-h (copy-f64-range hp h0 0 0 hsz) hp)))
+           ((lids0 !i32-vec) (sub-init-lids (i32-vec-make (fx+ (fxshl m 1) 256) 0) 0 m))
+           ((lids1 !i32-vec) (push-frame lids0 (fxshl m 1) 0 m drem 1 (if has-h 0 -1) (if has-h 1 0)
+                               (if has-h (subjob-approx job) 0) -1 0 0)))
+      (grow-sub-iter ctx hp0 lids1 (u8-vec-make max-n 0)
+        (f64-vec-make 10 0.0) (i32-vec-make max-n 0) (f64-vec-make max-n 0.0)
+        1 0 lmax m sub-ids grad)))
+
+  ;; Unpacks i32 splits from flat leaf[off..off+sz).
+  (def- unpack-sub-sp-at ((dst !i32-vec) (flat &f64-vec) (off i64) (i i64) (sz i64)) -> i32-vec
+    (if (fx>= i sz) dst
+      (unpack-sub-sp-at (i32-vec-set dst i (f64->int (f64-vec-ref flat (fx+ off i)))) flat off (fx+ i 1) sz)))
+
+  ;; Unpacks f64 values from flat leaf[off..off+m).
+  (def- unpack-sub-f64 ((dst !f64-vec) (flat &f64-vec) (off i64) (i i64) (m i64)) -> f64-vec
+    (if (fx>= i m) dst (unpack-sub-f64 (f64-vec-set dst i (f64-vec-ref flat (fx+ off i))) flat off (fx+ i 1) m)))
+
+  ;; Copies a subtree's preorder splits into dst[off..], rebasing right-child indices by +off.
+  (def- copy-sub-splits ((dst !i32-vec) (src i32-vec) (off i64) (i i64) (sz i64)) -> !i32-vec
+    (if (fx>= i sz) dst
+      (let* ((sp (i32-vec-ref src i))
+             (nsp (if (fx< sp 0) -1 (fx+ (fxand sp 4095) (fxshl (fx+ (fxshr sp 12) off) 12)))))
+        (copy-sub-splits (i32-vec-set dst (fx+ off i) nsp) src off (fx+ i 1) sz))))
+
+  ;; Collects all pending PSub row-id vectors in left-to-right tree order for binary-loss subtree wave.
+  (def- collect-pending-subs ((pn ParNode) (acc (list i32-vec))) -> (list i32-vec)
+    (match pn
+      ((PLeaf _ _ _) acc)
+      ((PSub _ ids _) (cons ids acc))
+      ((PFork _ _ l r _) (collect-pending-subs l (collect-pending-subs r acc)))))
+
+  ;; Packs ParNode preorder splits into dst[i..].
+  (def- pack-pnode-splits ((dst !i32-vec) (pn ParNode) (i i64)) -> !i32-vec
+    (match pn
+      ((PLeaf _ _ _) (i32-vec-set dst i -1))
+      ((PSub bt _ _) (let ((sp (builttree-splits bt))) (copy-sub-splits dst sp i 0 (i32-vec-len sp))))
+      ((PFork f _ l r _)
+       (let* ((li (fx+ i 1)) (ri (fx+ li (pnode-size l))))
+         (pack-pnode-splits (pack-pnode-splits (i32-vec-set dst i (fx+ f (fxshl ri 12))) l li) r ri)))))
+
+  ;; Packs ParNode preorder values into dst[i..].
+  (def- pack-pnode-vals ((dst !f64-vec) (pn ParNode) (i i64)) -> !f64-vec
+    (match pn
+      ((PLeaf w _ _) (f64-vec-set dst i w))
+      ((PSub bt _ _) (let ((vl (builttree-values bt))) (copy-f64-range dst vl i 0 (f64-vec-len vl))))
+      ((PFork _ th l r _)
+       (let* ((li (fx+ i 1)) (ri (fx+ li (pnode-size l))))
+         (pack-pnode-vals (pack-pnode-vals (f64-vec-set dst i th) l li) r ri)))))
+
+  ;; Populates complete-tree cfeats from preorder (splits, vals) starting at node i into heap slot.
+  (def- fill-cf-from-pre ((cf !i32-vec) (splits i32-vec) (i i64) (slot i64) (rem i64)) -> !i32-vec
+    (if (fx<= rem 0) cf
+      (let ((sp (i32-vec-ref splits i)))
+        (if (fx< sp 0) cf
+          (let ((ls (fx+ (fxshl slot 1) 1)))
+            (fill-cf-from-pre (fill-cf-from-pre (i32-vec-set cf slot (fxand sp 4095))
+                                splits (fx+ i 1) ls (fx- rem 1))
+              splits (fxshr sp 12) (fx+ ls 1) (fx- rem 1)))))))
+
+  ;; Populates complete-tree cvals from preorder (splits, vals) starting at node i into heap slot.
+  (def- fill-cv-from-pre ((cv !f64-vec) (splits i32-vec) (vals f64-vec) (i i64) (slot i64) (rem i64)) -> !f64-vec
+    (let ((sp (i32-vec-ref splits i)) (v (f64-vec-ref vals i)))
+      (if (fx< sp 0) (pad-cvals cv slot rem v)
+        (let ((ls (fx+ (fxshl slot 1) 1)))
+          (fill-cv-from-pre (fill-cv-from-pre (f64-vec-set cv slot v) splits vals (fx+ i 1) ls (fx- rem 1))
+            splits vals (fxshr sp 12) (fx+ ls 1) (fx- rem 1))))))
+
+  ;; Top-level parallel tree ADT holding slice bounds and exact bin cuts for zero-copy top partitioning.
+  (data ParNode2
+    (PLeaf2 (w f64) (ids i32-vec) (lo i64) (hi i64) (is-root bool))
+    (PSub2 (bt BuiltTree) (job SubJob) (bbins u8-vec))
+    (PFork2 (feat i64) (bin i64) (th f64) (left ParNode2) (right ParNode2) (nsz i64)))
+
+  ;; Returns preorder node count of a ParNode2 subtree.
+  (def- pnode2-size ((pn ParNode2)) -> i64
+    (match pn
+      ((PLeaf2 _ _ _ _ _) 1)
+      ((PSub2 bt _ _) (i32-vec-len (builttree-splits bt)))
+      ((PFork2 _ _ _ _ _ s) s)))
+
+  ;; Replaces pending PSub2 placeholders in left-to-right order with pre-unpacked compact (BuiltTree, bbins) pairs.
+  (def- splice-reg-bts ((pn ParNode2) (bts (vec (pair BuiltTree u8-vec))) (idx i64)) -> (pair ParNode2 i64)
+    (match pn
+      ((PLeaf2 _ _ _ _ _) (cons pn idx))
+      ((PSub2 _ job _)
+       (let ((p (vec-ref bts idx)))
+         (cons (PSub2 (car p) job (cdr p)) (fx+ idx 1))))
+      ((PFork2 f bin th l r _)
+       (let* ((pl (splice-reg-bts l bts idx))
+              (pr (splice-reg-bts r bts (cdr pl)))
+              (nl (car pl)) (nr (car pr)))
+         (cons (PFork2 f bin th nl nr (fx+ 1 (fx+ (pnode2-size nl) (pnode2-size nr)))) (cdr pr))))))
+
+  ;; Collects all pending SubJob items in left-to-right tree order for one parallel subtree wave.
+  (def- collect-pending-jobs ((pn ParNode2) (acc (list SubJob))) -> (list SubJob)
+    (match pn
+      ((PLeaf2 _ _ _ _ _) acc)
+      ((PSub2 _ job _) (cons job acc))
+      ((PFork2 _ _ _ l r _) (collect-pending-jobs l (collect-pending-jobs r acc)))))
+
+  ;; Packs ParNode2 preorder splits into dst[i..].
+  (def- pack-pnode2-splits ((dst !i32-vec) (pn ParNode2) (i i64)) -> !i32-vec
+    (match pn
+      ((PLeaf2 _ _ _ _ _) (i32-vec-set dst i -1))
+      ((PSub2 bt _ _) (let ((sp (builttree-splits bt))) (copy-sub-splits dst sp i 0 (i32-vec-len sp))))
+      ((PFork2 f _ _ l r _)
+       (let* ((li (fx+ i 1)) (ri (fx+ li (pnode2-size l))))
+         (pack-pnode2-splits (pack-pnode2-splits (i32-vec-set dst i (fx+ f (fxshl ri 12))) l li) r ri)))))
+
+  ;; Packs ParNode2 preorder values into dst[i..].
+  (def- pack-pnode2-vals ((dst !f64-vec) (pn ParNode2) (i i64)) -> !f64-vec
+    (match pn
+      ((PLeaf2 w _ _ _ _) (f64-vec-set dst i w))
+      ((PSub2 bt _ _) (let ((vl (builttree-values bt))) (copy-f64-range dst vl i 0 (f64-vec-len vl))))
+      ((PFork2 _ _ th l r _)
+       (let* ((li (fx+ i 1)) (ri (fx+ li (pnode2-size l))))
+         (pack-pnode2-vals (pack-pnode2-vals (f64-vec-set dst i th) l li) r ri)))))
+
+  ;; Copies m bytes from src[0..m) into dst[doff..doff+m).
+  (def- copy-u8-range ((dst !u8-vec) (src u8-vec) (doff i64) (i i64) (m i64)) -> !u8-vec
+    (if (fx>= i m) dst (copy-u8-range (u8-vec-set dst (fx+ doff i) (u8-vec-ref src i)) src doff (fx+ i 1) m)))
+
+  ;; Packs ParNode2 preorder bin cuts into dst[i..].
+  (def- pack-pnode2-bbins ((dst !u8-vec) (pn ParNode2) (i i64)) -> !u8-vec
+    (match pn
+      ((PLeaf2 _ _ _ _ _) dst)
+      ((PSub2 bt _ sb) (copy-u8-range dst sb i 0 (i32-vec-len (builttree-splits bt))))
+      ((PFork2 _ bin _ l r _)
+       (let* ((li (fx+ i 1)) (ri (fx+ li (pnode2-size l))))
+         (pack-pnode2-bbins (pack-pnode2-bbins (u8-vec-set dst i bin) l li) r ri)))))
+
+  ;; Populates complete-tree bin cuts cb from preorder (splits, bbins) starting at node i into heap slot.
+  (def- fill-cb-from-pre ((cb !u8-vec) (splits i32-vec) (bbins u8-vec) (i i64) (slot i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0) cb
+      (let ((sp (i32-vec-ref splits i)))
+        (if (fx< sp 0) cb
+          (let ((ls (fx+ (fxshl slot 1) 1)))
+            (fill-cb-from-pre (fill-cb-from-pre (u8-vec-set cb slot (u8-vec-ref bbins i))
+                                splits bbins (fx+ i 1) ls (fx- rem 1))
+              splits bbins (fxshr sp 12) (fx+ ls 1) (fx- rem 1)))))))
+
+  ;; Advances one branchless complete-tree bin step on row offset roff.
+  (defmacro cbin-step (rids roff cf cb s)
+    `(fx+ (fxshl ,s 1) (if (fx<= (u8-vec-ref ,rids (fx+ ,roff (i32-vec-ref ,cf ,s))) (u8-vec-ref ,cb ,s)) 1 2)))
+
+  ;; Fills reusable delta[0..rows) branchlessly for depth-6 complete bin tree (2-wide ILP, zero calls).
+  (def- fill-delta-c6! ((delta !f64-vec) (rids &u8-vec) (cf &i32-vec) (cb &u8-vec) (cv &f64-vec)
+                        (r i64) (roff i64) (rows i64) (dim i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ r 2) rows)
+       (let* ((r2 (fx+ roff dim))
+              (a0 (if (fx<= (u8-vec-ref rids (fx+ roff (i32-vec-ref cf 0))) (u8-vec-ref cb 0)) 1 2))
+              (b0 (if (fx<= (u8-vec-ref rids (fx+ r2 (i32-vec-ref cf 0))) (u8-vec-ref cb 0)) 1 2))
+              (a1 (cbin-step rids roff cf cb a0)) (b1 (cbin-step rids r2 cf cb b0))
+              (a2 (cbin-step rids roff cf cb a1)) (b2 (cbin-step rids r2 cf cb b1))
+              (a3 (cbin-step rids roff cf cb a2)) (b3 (cbin-step rids r2 cf cb b2))
+              (a4 (cbin-step rids roff cf cb a3)) (b4 (cbin-step rids r2 cf cb b3))
+              (a5 (cbin-step rids roff cf cb a4)) (b5 (cbin-step rids r2 cf cb b4))
+              ((d0 !f64-vec) (f64-vec-set delta r (f64-vec-ref cv a5))))
+         (fill-delta-c6! (f64-vec-set d0 (fx+ r 1) (f64-vec-ref cv b5))
+           rids cf cb cv (fx+ r 2) (fx+ r2 dim) rows dim)))
+      ((fx>= r rows) delta)
+      (t
+       (let* ((a0 (if (fx<= (u8-vec-ref rids (fx+ roff (i32-vec-ref cf 0))) (u8-vec-ref cb 0)) 1 2))
+              (a1 (cbin-step rids roff cf cb a0)) (a2 (cbin-step rids roff cf cb a1))
+              (a3 (cbin-step rids roff cf cb a2)) (a4 (cbin-step rids roff cf cb a3))
+              (a5 (cbin-step rids roff cf cb a4)))
+         (fill-delta-c6! (f64-vec-set delta r (f64-vec-ref cv a5))
+           rids cf cb cv (fx+ r 1) (fx+ roff dim) rows dim)))))
+
+  ;; Walks preorder (splits, bbins, vals) on row-major u8 bin IDs for one row and returns exact leaf weight.
+  (def- score-bins-row ((rids &u8-vec) (roff i64) (splits &i32-vec) (bbins &u8-vec) (vals &f64-vec) (nd i64)) -> f64
+    (let ((sp (i32-vec-ref splits nd)))
+      (if (fx< sp 0)
+        (f64-vec-ref vals nd)
+        (score-bins-row rids roff splits bbins vals
+          (if (fx<= (u8-vec-ref rids (fx+ roff (fxand sp 4095))) (u8-vec-ref bbins nd))
+            (fx+ nd 1) (fxshr sp 12))))))
+
+  ;; Fills reusable delta[0..rows) sequentially from row-major bin IDs and packed tree (splits, bbins, vals).
+  (def- fill-delta-from-bins! ((delta !f64-vec) (rids &u8-vec) (splits &i32-vec) (bbins &u8-vec)
+                               (vals &f64-vec) (r i64) (roff i64) (rows i64) (dim i64)) -> !f64-vec
+    (if (fx>= r rows) delta
+      (fill-delta-from-bins!
+        (f64-vec-set delta r (score-bins-row rids roff splits bbins vals 0))
+        rids splits bbins vals (fx+ r 1) (fx+ roff dim) rows dim)))
+
+  ;; Splits a node at depth < split-d via zero-copy slice partitioning + exact subtraction (passing depth-split-d hists!).
+  (def- expand-top-node2 ((ctx Train) (grad f64-vec) (ln LevelNode) (split-d i64) (cur-d i64)) -> ParNode2
+    (let* ((ids (levelnode-ids ln)) (lo (levelnode-lo ln)) (hi (levelnode-hi ln))
+           (is-root (levelnode-is-root ln)) (rows (train-rows ctx)) (dim (train-dim ctx))
+           (size (fx- hi lo)) (opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
+           (drem (levelnode-drem ln)) (g (levelnode-g ln)))
+      (if (or (fx= drem 0) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
+        (let ((d (f64+ (f64 size) lam))) (PLeaf2 (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0) ids lo hi is-root))
+        (let* ((sc (scan-level-node ctx grad ln)) (best (car sc)) (par-hist (cdr sc)))
+          (if (fx< (cut-feature best) 0)
+            (let ((d (f64+ (f64 size) lam))) (PLeaf2 (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0) ids lo hi is-root))
+            (let* ((f (cut-feature best)) (bin (cut-bin best)) (a (cut-left-size best)) (b (fx- size a))
+                   (bins (train-bins ctx)) (th (f64-vec-ref (b/bins-thresholds bins) (fx+ (fx* f 255) bin)))
+                   (part (partition-node-slice (b/bins-ids bins) ids lo hi is-root rows f bin a))
+                   (ndrem (fx- drem 1)) (nd (fx+ cur-d 1)) (hsz (fxshl dim 9)) (ap (levelnode-approx ln))
+                   (paired (and (fx>= size 128) (f64> (train-sum-error ctx) 0.0)))
+                   (ebt (make-builttree (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) -1)))
+              (if (fx>= nd split-d)
+                (PFork2 f bin th (PSub2 ebt (make-subjob part 0 a (f64-vec-make 0 0.0) 0) (u8-vec-make 0 0))
+                  (PSub2 ebt (make-subjob part a size (f64-vec-make 0 0.0) 0) (u8-vec-make 0 0)) 0)
+                (let ((gl (totals-reg part grad 0 a 0.0)) (gr (totals-reg part grad a size 0.0)))
+                  (if paired
+                    (if (fx<= a b)
+                      (let* ((lh (hist-build-reg-par bins grad part 0 a rows dim (train-rcnt ctx) nil))
+                             (rh (sub-hist-fresh (f64-vec-make hsz 0.0) par-hist lh 0 hsz))
+                             (lnode (expand-top-node2 ctx grad (make-levelnode part 0 a nil lh 0 gl ndrem) split-d nd))
+                             (rnode (expand-top-node2 ctx grad (make-levelnode part a size nil rh (fx+ ap 1) gr ndrem) split-d nd)))
+                        (PFork2 f bin th lnode rnode (fx+ 1 (fx+ (pnode2-size lnode) (pnode2-size rnode)))))
+                      (let* ((rh (hist-build-reg-par bins grad part a size rows dim (train-rcnt ctx) nil))
+                             (lh (sub-hist-fresh (f64-vec-make hsz 0.0) par-hist rh 0 hsz))
+                             (lnode (expand-top-node2 ctx grad (make-levelnode part 0 a nil lh (fx+ ap 1) gl ndrem) split-d nd))
+                             (rnode (expand-top-node2 ctx grad (make-levelnode part a size nil rh 0 gr ndrem) split-d nd)))
+                        (PFork2 f bin th lnode rnode (fx+ 1 (fx+ (pnode2-size lnode) (pnode2-size rnode))))))
+                    (let* ((lh (hist-build-reg-par bins grad part 0 a rows dim (train-rcnt ctx) nil))
+                           (rh (hist-build-reg-par bins grad part a size rows dim (train-rcnt ctx) nil))
+                           (lnode (expand-top-node2 ctx grad (make-levelnode part 0 a nil lh 0 gl ndrem) split-d nd))
+                           (rnode (expand-top-node2 ctx grad (make-levelnode part a size nil rh 0 gr ndrem) split-d nd)))
+                      (PFork2 f bin th lnode rnode (fx+ 1 (fx+ (pnode2-size lnode) (pnode2-size rnode))))))))))))))
+
+  ;; Unpacks each wave's compact (BuiltTree, bbins) metadata into bts[base..base+m).
+  (def- absorb-reg-wave ((bts (!vec (pair BuiltTree u8-vec))) (wave (vec (pair f64-vec u8-vec)))
+                         (base i64) (i i64) (m i64)) -> (!vec (pair BuiltTree u8-vec))
+    (if (fx>= i m) bts
+      (let* ((res (vec-ref wave i)) (flat (car res)) (sb (cdr res))
+             (sz (f64->int (f64-vec-ref flat 0)))
+             (sp (unpack-sub-sp-at (i32-vec-make sz 0) flat 1 0 sz))
+             (vl (unpack-sub-f64 (f64-vec-make sz 0.0) flat (fx+ 1 sz) 0 sz))
+             (bt (make-builttree sp vl (i32-vec-make 0 0) (f64-vec-make 0 0.0) -1)))
+        (absorb-reg-wave (put bts (fx+ base i) (cons bt sb)) wave base (fx+ i 1) m))))
+
+  ;; Runs regression subtree jobs in bounded waves (>= 4 padded tasks) and returns compact (BuiltTree, bbins) pairs.
+  (def- run-sub-reg-waves ((bts (!vec (pair BuiltTree u8-vec))) (ctx Train) (grad f64-vec) (jobs (vec SubJob))
+                           (drem i64) (lmax i64) (i i64) (njobs i64) (wave-w i64))
+      -> (vec (pair BuiltTree u8-vec))
+    (if (fx>= i njobs) bts
+      (let* ((rem (fx- njobs i))
+             (wn (if (fx> rem wave-w) wave-w rem))
+             (tot (if (and (fx>= wn 2) (fx< wn 4)) 4 wn))
+             (tids (hist-iota-pad (vec-make tot -1) 0 wn tot))
+             (wave (pmap-vec
+                     (lambda ((k i64)) -> (pair f64-vec u8-vec)
+                       (if (fx< k 0)
+                         (cons (f64-vec-make 0 0.0) (u8-vec-make 0 0))
+                         (run-sub-reg-flat ctx grad (vec-ref jobs (fx+ i k)) drem lmax wn)))
+                     tids)))
+        (run-sub-reg-waves (absorb-reg-wave bts wave i 0 wn) ctx grad jobs drem lmax (fx+ i wn) njobs wave-w))))
+
+  ;; Builds one parallel regression tree and its preorder bin cuts (run inside with-arena so gvec/part reclaim in O(1)).
+  (def- build-one-reg-tree-par ((y f64-vec) (raw &f64-vec) (bins b/Bins) (rcnt f64-vec)
+                                (rows i64) (dim i64) (opts GBDTOptions)) -> (pair BuiltTree u8-vec)
+    (let* ((gvec (fill-grad-reg! (f64-vec-make rows 0.0) y raw 0 rows))
+           (ctx (make-reg-ctx bins rcnt gvec rows dim opts))
+           (dmax (gbdtoptions-depth opts)) (lmax (gbdtoptions-leaves opts))
+           (split-d (if (and (fx>= dmax 5) (fx>= rows 32768)) 4 3))
+           (g0 (totals-reg-root gvec 0 rows 0.0))
+           (rhist (hist-build-reg-par bins gvec (i32-vec-make 0 0) 0 rows rows dim rcnt t))
+           (top (expand-top-node2 ctx gvec (make-levelnode (i32-vec-make 0 0) 0 rows t rhist 0 g0 dmax) split-d 0))
+           (jobs (apply vec (collect-pending-jobs top nil)))
+           (njobs (len jobs))
+           (drem (fx- dmax split-d))
+           (hsz (fxshl dim 9))
+           (ww0 (fx/ 524288 hsz))
+           (wave-w (cond ((fx< ww0 4) 4) ((fx> ww0 16) 16) (t ww0)))
+           (ebt (cons (make-builttree (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) -1)
+                  (u8-vec-make 0 0)))
+           (bts (run-sub-reg-waves (vec-make njobs ebt) ctx gvec jobs drem lmax 0 njobs wave-w))
+           (pad-d (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1)) (use-c (fx> pad-d 0))
+           (full (car (splice-reg-bts top bts 0)))
+           (sz (pnode2-size full))
+           (splits (pack-pnode2-splits (i32-vec-make sz 0) full 0))
+           (vals (pack-pnode2-vals (f64-vec-make sz 0.0) full 0))
+           (bbins (pack-pnode2-bbins (u8-vec-make sz 0) full 0))
+           (cf (if use-c (fill-cf-from-pre (i32-vec-make (fxshl 1 pad-d) 0) splits 0 0 pad-d) (i32-vec-make 0 0)))
+           (cv (if use-c (fill-cv-from-pre (f64-vec-make (fxshl 1 (fx+ pad-d 1)) 0.0) splits vals 0 0 pad-d)
+                 (f64-vec-make 0 0.0)))
+           (cb (if (fx= pad-d 6) (fill-cb-from-pre (u8-vec-make 64 0) splits bbins 0 0 6) bbins)))
+      (cons (make-builttree splits vals cf cv pad-d) cb)))
+
+  ;; Loops parallel regression boosting rounds with per-round with-arena reclamation and in-place raw/delta reuse.
+  (def- boost-reg-par-loop ((raw !f64-vec) (delta !f64-vec) (y f64-vec) (bins b/Bins)
+                            (rcnt f64-vec) (rows i64) (dim i64) (opts GBDTOptions) (left i64)
+                            (acc-ts (list (pair BuiltTree f64))) (acc-ls (list f64)))
+      -> (pair (list (pair BuiltTree f64)) (list f64))
+    (if (fx<= left 0) (cons acc-ts acc-ls)
+      (let* ((built (with-arena (build-one-reg-tree-par y raw bins rcnt rows dim opts)))
+             (bt (car built)) (cb (cdr built))
+             ((d1 !f64-vec) (if (fx= (builttree-cdepth bt) 6)
+                              (fill-delta-c6! delta (b/bins-row-ids bins)
+                                (builttree-cfeats bt) cb (builttree-cvals bt) 0 0 rows dim)
+                              (fill-delta-from-bins! delta (b/bins-row-ids bins)
+                                (builttree-splits bt) cb (builttree-values bt) 0 0 rows dim)))
+             (p (shrink-reg-ws y raw d1 (gbdtoptions-rate opts) (car acc-ls) 24 (f64 rows)))
+             (rate (car p)))
+        (if (f64= rate 0.0)
+          (cons acc-ts acc-ls)
+          (boost-reg-par-loop (upd-raw-reg! raw d1 rate 0 rows) d1 y bins rcnt
+            rows dim opts (fx- left 1) (cons (cons bt rate) acc-ts) (cons (cdr p) acc-ls))))))
+
+  ;; Parallel regression GBDT ensemble builder (100% bit-exact with boost-reg-all; wave-bounded scratch, >= 4 tasks/wave).
+  (def boost-reg-all-par ((raw !f64-vec) (y f64-vec) (bins b/Bins) (rows i64) (dim i64)
+                          (opts GBDTOptions) (ntrees i64) (loss0 f64))
+      -> (pair (list (pair BuiltTree f64)) (list f64))
+    (let* ((dmax (gbdtoptions-depth opts)) (lmax (gbdtoptions-leaves opts))
+           (full-budget (and (fx>= dmax 4) (fx<= dmax 16) (fx>= lmax (fxshl 1 dmax)))))
+      (if (or (fx<= ntrees 0) (fx< rows 4096) (fx< dim 4) (fx> dim 256) (not full-budget))
+        (boost-reg-all raw y bins rows dim opts ntrees loss0)
+        (let ((rcnt (build-root-counts (f64-vec-make (fxshl dim 8) 0.0) (b/bins-ids bins) 0 dim rows)))
+          (boost-reg-par-loop raw (f64-vec-make rows 0.0) y bins rcnt rows dim opts ntrees nil (list loss0))))))
+
+  ;; Accumulates one feature column j of binary-loss [g, h, count] histogram into v[vbase..vbase+768) in row order.
+  (def- hist-bin-node-col! ((v !f64-vec) (fcol u8-vec) (ids i32-vec) (gh f64-vec)
+                            (fbase i64) (vbase i64) (i i64) (hi i64) (one f64)) -> !f64-vec
+    (if (fx>= i hi) v
+      (let* ((r (i32-vec-ref ids i)) (j (fxshl r 1))
+             (b (fxand (u8-vec-ref fcol (fx+ fbase r)) 255))
+             (k (fx+ vbase (fx* 3 b)))
+             (ng (f64+ (f64-vec-ref v k) (f64-vec-ref gh j)))
+             (nh (f64+ (f64-vec-ref v (fx+ k 1)) (f64-vec-ref gh (fx+ j 1))))
+             (nc (f64+ (f64-vec-ref v (fx+ k 2)) one))
+             ((w !f64-vec) (f64-vec-set (f64-vec-set v k ng) (fx+ k 1) nh)))
+        (hist-bin-node-col! (f64-vec-set w (fx+ k 2) nc) fcol ids gh fbase vbase (fx+ i 1) hi one))))
+
+  ;; Fills binary-loss histograms for features [j..j1) into local flat f64-vec of (j1-j0)*768 doubles.
+  (def- fill-bin-feat-chunk! ((v !f64-vec) (fcol u8-vec) (ids i32-vec) (gh f64-vec)
+                              (rows i64) (lo i64) (hi i64) (j0 i64) (j i64) (j1 i64)) -> f64-vec
+    (if (fx>= j j1) v
+      (fill-bin-feat-chunk!
+        (hist-bin-node-col! v fcol ids gh (fx* j rows) (fx* (fx- j j0) 768) lo hi 1.0)
+        fcol ids gh rows lo hi j0 (fx+ j 1) j1)))
+
+  ;; Feature-parallel binary-loss histogram builder (100% bit-exact with hist-bin-gen).
+  (def- hist-build-bin-par ((ctx Train) (ids i32-vec) (lo i64) (hi i64)) -> f64-vec
+    (let* ((dim (train-dim ctx)) (rows (train-rows ctx)) (sz (fx- hi lo)) (bins (train-bins ctx)))
+      (if (or (fx< dim 4) (fx< (fx* sz dim) 131072))
+        (hist-bin-gen (f64-vec-make (fx* dim 768) 0.0) (b/bins-row-ids bins) ids (train-gh ctx) dim lo hi 1.0)
+        (let* ((nc (if (fx< dim 16) dim 16)) (fcol (b/bins-ids bins)) (gh (train-gh ctx))
+               (tids (hist-iota-pad (vec-make nc -1) 0 nc nc))
+               (parts (pmap-vec
+                        (lambda ((c i64)) -> f64-vec
+                          (let* ((j0 (fx/ (fx* c dim) nc)) (j1 (fx/ (fx* (fx+ c 1) dim) nc)))
+                            (fill-bin-feat-chunk! (f64-vec-make (fx* (fx- j1 j0) 768) 0.0)
+                              fcol ids gh rows lo hi j0 j0 j1)))
+                        tids)))
+          (concat-hist-chunks (f64-vec-make (fx* dim 768) 0.0) parts 0 nc 0)))))
+
+  ;; Grows top levels of binary-loss tree, collecting depth-3 (8) or depth-4 (16) subtrees for one parallel wave.
+  (def- expand-bin-top ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (cur-d i64) (split-d i64)) -> ParNode
+    (let* ((size (fx- hi lo)) (opts (train-opts ctx)) (lam (gbdtoptions-lambda2 opts))
+           (tot (totals-bin ids (train-gh ctx) lo hi 0.0 0.0)) (g (car tot)) (h (cdr tot))
+           (d (f64+ h lam)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0)))
+      (if (or (fx= depth 0) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
+        (PLeaf w (copy-i32-range (i32-vec-make size 0) ids 0 lo 0 size) nil)
+        (let* (((cfg !f64-vec) (fill-scan-cfg! (f64-vec-make 10 0.0) ctx size g h))
+               (hist (hist-build-bin-par ctx ids lo hi))
+               (best (scan-bin-all hist cfg (train-dim ctx) 0 (make-cut 0.0 -1 -1 0 0.0))))
+          (if (fx< (cut-feature best) 0)
+            (PLeaf w (copy-i32-range (i32-vec-make size 0) ids 0 lo 0 size) nil)
+            (let* ((f (cut-feature best)) (bin (cut-bin best)) (a (cut-left-size best))
+                   (bins (train-bins ctx)) (base (fx* f (train-rows ctx)))
+                   (th (f64-vec-ref (b/bins-thresholds bins) (fx+ (fx* f 255) bin)))
+                   (part (divide-bin (i32-vec-make size 0) (b/bins-ids bins) ids lo a
+                           (fxor (fxshl base 32) (fxor (fxshl hi 8) bin))))
+                   (nd (fx+ cur-d 1)))
+              (if (fx>= nd split-d)
+                (let ((ebt (make-builttree (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) -1))
+                      (lids (copy-i32-range (i32-vec-make a 0) part 0 0 0 a))
+                      (rids (copy-i32-range (i32-vec-make (fx- size a) 0) part 0 a 0 (fx- size a))))
+                  (PFork f th (PSub ebt lids (f64-vec-make 0 0.0)) (PSub ebt rids (f64-vec-make 0 0.0)) 0))
+                (let ((l (expand-bin-top ctx part 0 a (fx- depth 1) nd split-d))
+                      (r (expand-bin-top ctx part a size (fx- depth 1) nd split-d)))
+                  (PFork f th l r (fx+ 1 (fx+ (pnode-size l) (pnode-size r))))))))))))
+
+  ;; Writes (row_id, weight) pairs for leaf slice ids[i..hi) into flat leaf out using out[0] as write cursor.
+  (def- fill-bin-leaf-rw! ((out !f64-vec) (ids i32-vec) (i i64) (hi i64) (w f64) (pos i64)) -> !f64-vec
+    (if (fx>= i hi) (f64-vec-set out 0 (f64 pos))
+      (fill-bin-leaf-rw!
+        (f64-vec-set (f64-vec-set out pos (f64 (i32-vec-ref ids i))) (fx+ pos 1) w)
+        ids (fx+ i 1) hi w (fx+ pos 2))))
+
+  ;; Walks binary subtree writing (row_id, weight) pairs directly into flat leaf out (cursor stored in out[0]).
+  (def- fill-bin-tree-rw! ((out !f64-vec) (x Node)) -> !f64-vec
+    (match x
+      ((Leaf w ids lo hi)
+       (let ((pos (f64->int (f64-vec-ref out 0))))
+         (fill-bin-leaf-rw! out ids lo hi w pos)))
+      ((Fork _ _ l r _ _) (fill-bin-tree-rw! (fill-bin-tree-rw! out l) r))))
+
+  ;; Self-tail preorder walk writing compact (row_id:i32, leaf_nid:u8) pairs (5 B/row, 3.2x smaller than f64 rw!).
+  (def- fill-bin-iu8-loop ((rids !i32-vec) (lids !u8-vec) (pos i64) (stk (list (pair Node i64))))
+      -> (pair i32-vec u8-vec)
+    (if (null stk) (cons rids lids)
+      (let* ((top (car stk)) (nd (car top)) (nid (cdr top)) (rest (cdr stk)))
+        (match nd
+          ((Leaf _ ids lo hi)
+           (let ((cnt (fx- hi lo)))
+             (fill-bin-iu8-copy rids lids ids lo hi pos nid rest (fx+ pos cnt))))
+          ((Fork _ _ l r _ _)
+           (let ((li (fx+ nid 1)) (ri (fx+ (fx+ nid 1) (nodes l))))
+             (fill-bin-iu8-loop rids lids pos (cons (cons l li) (cons (cons r ri) rest)))))))))
+
+  ;; Leaf-copy continuation keeping rids and lids affine through fill-bin-iu8-loop.
+  (def- fill-bin-iu8-copy ((rids !i32-vec) (lids !u8-vec) (ids i32-vec) (i i64) (hi i64)
+                           (pos i64) (nid i64) (rest (list (pair Node i64))) (next-pos i64))
+      -> (pair i32-vec u8-vec)
+    (if (fx>= i hi) (fill-bin-iu8-loop rids lids next-pos rest)
+      (fill-bin-iu8-copy (i32-vec-set rids pos (i32-vec-ref ids i)) (u8-vec-set lids pos nid)
+        ids (fx+ i 1) hi (fx+ pos 1) nid rest next-pos)))
+
+  ;; Runs one independent binary-loss subtree; uses compact 5 B/row (rids, lids) when sz <= 255 (zero LOS bloat!).
+  (def- run-sub-bin-job ((ctx Train) (sub-ids i32-vec) (drem i64) (lmax i64))
+      -> (pair BuiltTree (pair f64-vec (pair i32-vec u8-vec)))
+    (let* ((m (i32-vec-len sub-ids))
+           (root (grow-bin ctx sub-ids 0 m drem lmax))
+           (sz (nodes root))
+           (sp (pack-bin-splits (i32-vec-make sz 0) root 0))
+           (vl (pack-bin-vals (f64-vec-make sz 0.0) root 0))
+           (bt (make-builttree sp vl (i32-vec-make 0 0) (f64-vec-make 0 0.0) -1)))
+      (if (fx<= sz 255)
+        (let ((iu (fill-bin-iu8-loop (i32-vec-make m 0) (u8-vec-make m 0) 0 (list (cons root 0)))))
+          (cons bt (cons (f64-vec-make 0 0.0) iu)))
+        (let* (((o0 !f64-vec) (f64-vec-set (f64-vec-make (fx+ 1 (fxshl m 1)) 0.0) 0 1.0))
+               ((o1 !f64-vec) (fill-bin-tree-rw! o0 root)))
+          (cons bt (cons o1 (cons (i32-vec-make 0 0) (u8-vec-make 0 0))))))))
+
+  ;; Scatters compact (rids:i32-vec, lids:u8-vec) via leaf weights vl into global delta[rids[i]].
+  (def- scatter-bin-iu8 ((delta !f64-vec) (rids &i32-vec) (lids &u8-vec) (vl &f64-vec) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) delta
+      (scatter-bin-iu8 (f64-vec-set delta (i32-vec-ref rids i) (f64-vec-ref vl (u8-vec-ref lids i)))
+        rids lids vl (fx+ i 1) m)))
+
+  ;; Absorbs one binary subtree wave, storing compact BuiltTrees and scattering predictions directly into delta.
+  (def- absorb-bin-wave ((bts (!vec BuiltTree)) (delta !f64-vec)
+                         (wave (vec (pair BuiltTree (pair f64-vec (pair i32-vec u8-vec))))) (base i64)
+                         (i i64) (m i64) (ctx Train) (subs (vec i32-vec)) (drem i64) (lmax i64)
+                         (next-i i64) (nsubs i64) (bwave i64)) -> (pair (vec BuiltTree) f64-vec)
+    (if (fx>= i m) (run-sub-bin-waves bts delta ctx subs drem lmax next-i nsubs bwave)
+      (let* ((res (vec-ref wave i)) (bt (car res)) (pay (cdr res))
+             (rw (car pay)) (iu (cdr pay)) (rids (car iu)) (lids (cdr iu))
+             (nm (i32-vec-len rids))
+             ((d1 !f64-vec)
+              (if (fx> nm 0)
+                (scatter-bin-iu8 delta rids lids (builttree-values bt) 0 nm)
+                (scatter-rw-pairs delta rw 1 0 (fxshr (fx- (f64-vec-len rw) 1) 1)))))
+        (absorb-bin-wave (put bts (fx+ base i) bt) d1 wave base (fx+ i 1) m ctx subs drem lmax next-i nsubs bwave))))
+
+  ;; Runs binary subtree jobs in bounded waves (>= 4 padded tasks), scattering each wave's deltas immediately.
+  (def- run-sub-bin-waves ((bts (!vec BuiltTree)) (delta !f64-vec) (ctx Train) (subs (vec i32-vec))
+                           (drem i64) (lmax i64) (i i64) (nsubs i64) (wave-w i64)) -> (pair (vec BuiltTree) f64-vec)
+    (if (fx>= i nsubs) (cons bts delta)
+      (let* ((rem (fx- nsubs i))
+             (wn (if (fx> rem wave-w) wave-w rem))
+             (tot (if (and (fx>= wn 2) (fx< wn 4)) 4 wn))
+             (tids (hist-iota-pad (vec-make tot -1) 0 wn tot))
+             (ebt (make-builttree (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) -1))
+             (wave (pmap-vec
+                     (lambda ((k i64)) -> (pair BuiltTree (pair f64-vec (pair i32-vec u8-vec)))
+                       (if (fx< k 0)
+                         (cons ebt (cons (f64-vec-make 0 0.0) (cons (i32-vec-make 0 0) (u8-vec-make 0 0))))
+                         (run-sub-bin-job ctx (vec-ref subs (fx+ i k)) drem lmax)))
+                     tids)))
+        (absorb-bin-wave bts delta wave i 0 wn ctx subs drem lmax (fx+ i wn) nsubs wave-w))))
+
+  ;; Scatters (row_id, weight) pairs from flat[off..off+2*m) directly into global delta[row_id].
+  (def- scatter-rw-pairs ((delta !f64-vec) (flat &f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) delta
+      (let ((p (fx+ off (fxshl i 1))))
+        (scatter-rw-pairs (f64-vec-set delta (f64->int (f64-vec-ref flat p)) (f64-vec-ref flat (fx+ p 1)))
+          flat off (fx+ i 1) m))))
+
+  ;; Writes any top-level PLeaf predictions into delta (subtrees are scattered directly per wave).
+  (def- fill-top-leaves-delta ((delta !f64-vec) (pn ParNode) (rows i64)) -> !f64-vec
+    (match pn
+      ((PLeaf w ids is-root)
+       (if is-root (fill-root-delta delta 0 rows w) (fill-leaf-delta delta ids 0 (i32-vec-len ids) w)))
+      ((PSub _ _ _) delta)
+      ((PFork _ _ l r _) (fill-top-leaves-delta (fill-top-leaves-delta delta l rows) r rows))))
+
+  ;; Splices pre-unpacked binary subtree BuiltTrees into ParNode.
+  (def- splice-bin-bts ((pn ParNode) (bts (vec BuiltTree)) (idx i64)) -> (pair ParNode i64)
+    (match pn
+      ((PLeaf _ _ _) (cons pn idx))
+      ((PSub _ ids _) (cons (PSub (vec-ref bts idx) ids (f64-vec-make 0 0.0)) (fx+ idx 1)))
+      ((PFork f th l r _)
+       (let* ((pl (splice-bin-bts l bts idx))
+              (pr (splice-bin-bts r bts (cdr pl)))
+              (nl (car pl)) (nr (car pr)))
+         (cons (PFork f th nl nr (fx+ 1 (fx+ (pnode-size nl) (pnode-size nr)))) (cdr pr))))))
+
+  ;; Parallel binary-loss tree builder (top feature-par + bounded subtree waves; 100% bit-exact with build-tree-bin).
+  (def build-tree-bin-par ((bins b/Bins) (gh f64-vec) (root-ids i32-vec) (rows i64) (dim i64)
+                           (opts GBDTOptions) (delta !f64-vec)) -> (pair BuiltTree f64-vec)
+    (let* ((dmax (gbdtoptions-depth opts))
+           (lmax (gbdtoptions-leaves opts))
+           (full-budget (and (fx>= dmax 4) (fx<= dmax 16) (fx>= lmax (fxshl 1 dmax)))))
+      (if (or (fx< rows 2048) (fx< dim 4) (fx> dim 256) (not full-budget))
+        (build-tree-bin bins gh root-ids rows dim opts delta)
+        (let* ((ctx (make-train bins gh rows dim opts t 0.0 0.0 (f64-vec-make 0 0.0)))
+               (pad-d (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1))
+               (use-c (fx> pad-d 0))
+               (split-d (if (fx>= dmax 5) 4 3))
+               (top (expand-bin-top ctx root-ids 0 rows dmax 0 split-d))
+               (subs (apply vec (collect-pending-subs top nil)))
+               (nsubs (len subs))
+               (drem (fx- dmax split-d))
+               (bhsz (fx* dim 768))
+               (bww-h (fx/ 2097152 bhsz))
+               (bww-r (if (fx> rows 0) (fx/ (fx* 524288 (if (fx> nsubs 0) nsubs 1)) rows) 16))
+               (bww0 (if (fx< bww-h bww-r) bww-h bww-r))
+               (bwave
+                 (cond
+                   ((fx< bww0 4) 4)
+                   ((fx> bww0 16) 16)
+                   (t bww0)))
+               (ebt (make-builttree (i32-vec-make 0 0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) -1))
+               ((d0 !f64-vec) (fill-top-leaves-delta delta top rows))
+               (res (if (fx= nsubs 0) (cons (vec) d0)
+                      (run-sub-bin-waves (vec-make nsubs ebt) d0 ctx subs drem lmax 0 nsubs bwave)))
+               (bts (car res))
+               (d1 (cdr res))
+               (full (car (splice-bin-bts top bts 0)))
+               (sz (pnode-size full))
+               (splits (pack-pnode-splits (i32-vec-make sz 0) full 0))
+               (vals (pack-pnode-vals (f64-vec-make sz 0.0) full 0))
+               (cf (if use-c (fill-cf-from-pre (i32-vec-make (fxshl 1 pad-d) 0) splits 0 0 pad-d) (i32-vec-make 0 0)))
+               (cv (if use-c (fill-cv-from-pre (f64-vec-make (fxshl 1 (fx+ pad-d 1)) 0.0) splits vals 0 0 pad-d)
+                     (f64-vec-make 0 0.0))))
+          (cons (make-builttree splits vals cf cv pad-d) d1))))))

@@ -1,6 +1,6 @@
 ;;; Quantile histogram bins for dense, finite, row-major training data.
 (module stats.trees_bins
-  (export Bins bins-thresholds bins-ids bins-row-ids bin-matrix)
+  (export Bins bins-thresholds bins-ids bins-row-ids bin-matrix bin-matrix-par)
 
   ;; Keeps 255 ordered cuts per feature, feature-major bin IDs (L1-hot for splits), and row-major IDs (for histograms).
   (struct Bins (thresholds f64-vec) (ids u8-vec) (row-ids u8-vec))
@@ -283,4 +283,232 @@
 
   ;; Transforms a validated matrix into at most 256 ordinal bins per feature.
   (def bin-matrix ((x f64-vec) (rows i64) (dim i64)) -> Bins
-    (bin-columns x rows dim 0 (f64-vec-make (fx* dim 255) 0.0) (u8-vec-make (f64-vec-len x) 0))))
+    (bin-columns x rows dim 0 (f64-vec-make (fx* dim 255) 0.0) (u8-vec-make (f64-vec-len x) 0)))
+
+  ;; Builds boxed integer vector #(0 1 ... n-1) padded to 4 with -1 when 2 <= n < 4 so pmap-vec stays parallel.
+  (def- bin-iota-pad ((out (!vec i64)) (i i64) (n0 i64) (tot i64)) -> (vec i64)
+    (if (fx>= i tot) out
+      (bin-iota-pad (put out i (if (fx< i n0) i -1)) (fx+ i 1) n0 tot)))
+
+  ;; Strided 4-wide [min, max] directly over column j of row-major x (4x MLP, zero col copy for rows >= 400k).
+  (def- col-minmax-strided ((x f64-vec) (off i64) (dim i64) (i i64) (rows i64) (lo f64) (hi f64)) -> (pair f64 f64)
+    (cond
+      ((fx<= (fx+ i 4) rows)
+       (let* ((o1 (fx+ off dim)) (o2 (fx+ o1 dim)) (o3 (fx+ o2 dim))
+              (v0 (f64-vec-ref x off)) (v1 (f64-vec-ref x o1)) (v2 (f64-vec-ref x o2)) (v3 (f64-vec-ref x o3))
+              (lo0 (if (f64< v0 lo) v0 lo)) (hi0 (if (f64> v0 hi) v0 hi))
+              (lo1 (if (f64< v1 lo0) v1 lo0)) (hi1 (if (f64> v1 hi0) v1 hi0))
+              (lo2 (if (f64< v2 lo1) v2 lo1)) (hi2 (if (f64> v2 hi1) v2 hi1))
+              (lo3 (if (f64< v3 lo2) v3 lo2)) (hi3 (if (f64> v3 hi2) v3 hi2)))
+         (col-minmax-strided x (fx+ o3 dim) dim (fx+ i 4) rows lo3 hi3)))
+      ((fx= i rows) (cons lo hi))
+      (t (let ((v (f64-vec-ref x off)))
+           (col-minmax-strided x (fx+ off dim) dim (fx+ i 1) rows (if (f64< v lo) v lo) (if (f64> v hi) v hi))))))
+
+  ;; Strided 4-wide linear-interpolation bucket counts directly over column j of row-major x.
+  (def- bucket-count-strided ((cnt !i32-vec) (x f64-vec) (off i64) (dim i64) (i i64) (rows i64)
+                              (xmin f64) (scale f64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) rows)
+       (let* ((o1 (fx+ off dim)) (o2 (fx+ o1 dim)) (o3 (fx+ o2 dim))
+              (v0 (f64* (f64- (f64-vec-ref x off) xmin) scale))
+              (v1 (f64* (f64- (f64-vec-ref x o1) xmin) scale))
+              (v2 (f64* (f64- (f64-vec-ref x o2) xmin) scale))
+              (v3 (f64* (f64- (f64-vec-ref x o3) xmin) scale))
+              (b0 (cond ((not (f64< v0 255.0)) 255) ((not (f64> v0 0.0)) 0) (t (f64->int v0))))
+              (b1 (cond ((not (f64< v1 255.0)) 255) ((not (f64> v1 0.0)) 0) (t (f64->int v1))))
+              (b2 (cond ((not (f64< v2 255.0)) 255) ((not (f64> v2 0.0)) 0) (t (f64->int v2))))
+              (b3 (cond ((not (f64< v3 255.0)) 255) ((not (f64> v3 0.0)) 0) (t (f64->int v3))))
+              ((c0 !i32-vec) (i32-vec-set cnt b0 (fx+ (i32-vec-ref cnt b0) 1)))
+              ((c1 !i32-vec) (i32-vec-set c0 b1 (fx+ (i32-vec-ref c0 b1) 1)))
+              ((c2 !i32-vec) (i32-vec-set c1 b2 (fx+ (i32-vec-ref c1 b2) 1))))
+         (bucket-count-strided (i32-vec-set c2 b3 (fx+ (i32-vec-ref c2 b3) 1))
+           x (fx+ o3 dim) dim (fx+ i 4) rows xmin scale)))
+      ((fx= i rows) cnt)
+      (t (let* ((v (f64* (f64- (f64-vec-ref x off) xmin) scale))
+                (b (cond ((not (f64< v 255.0)) 255) ((not (f64> v 0.0)) 0) (t (f64->int v)))))
+           (bucket-count-strided (i32-vec-set cnt b (fx+ (i32-vec-ref cnt b) 1))
+             x (fx+ off dim) dim (fx+ i 1) rows xmin scale)))))
+
+  ;; Strided 2-wide bucket scatter directly from column j of row-major x into qs[0..rows).
+  (def- bucket-scatter-strided ((qs !f64-vec) (boff !i32-vec) (x f64-vec) (off i64) (dim i64) (i i64) (rows i64)
+                                (xmin f64) (scale f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 2) rows)
+       (let* ((x0 (f64-vec-ref x off)) (x1 (f64-vec-ref x (fx+ off dim)))
+              (v0 (f64* (f64- x0 xmin) scale)) (v1 (f64* (f64- x1 xmin) scale))
+              (b0 (cond ((not (f64< v0 255.0)) 255) ((not (f64> v0 0.0)) 0) (t (f64->int v0))))
+              (b1 (cond ((not (f64< v1 255.0)) 255) ((not (f64> v1 0.0)) 0) (t (f64->int v1))))
+              (p0 (i32-vec-ref boff b0))
+              ((o0 !i32-vec) (i32-vec-set boff b0 (fx+ p0 1)))
+              (p1 (i32-vec-ref o0 b1))
+              ((o1 !i32-vec) (i32-vec-set o0 b1 (fx+ p1 1)))
+              ((q0 !f64-vec) (f64-vec-set qs p0 x0)))
+         (bucket-scatter-strided (f64-vec-set q0 p1 x1) o1 x (fx+ off (fxshl dim 1)) dim (fx+ i 2) rows xmin scale)))
+      ((fx= i rows) qs)
+      (t (let* ((xv (f64-vec-ref x off))
+                (v (f64* (f64- xv xmin) scale))
+                (b (cond ((not (f64< v 255.0)) 255) ((not (f64> v 0.0)) 0) (t (f64->int v))))
+                (pos (i32-vec-ref boff b))
+                ((o1 !i32-vec) (i32-vec-set boff b (fx+ pos 1))))
+           (bucket-scatter-strided (f64-vec-set qs pos xv) o1 x (fx+ off dim) dim (fx+ i 1) rows xmin scale)))))
+
+  ;; Strided 2-wide encoder reading column j directly from row-major x without a separate col buffer.
+  (def- encode-col-strided ((v !u8-vec) (x f64-vec) (xoff i64) (dim i64) (cs f64-vec) (c127 f64)
+                            (i i64) (rows i64) (off i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ i 2) rows)
+       (let* ((x0 (f64-vec-ref x xoff)) (x1 (f64-vec-ref x (fx+ xoff dim)))
+              (r0 (locate-255 cs c127 x0)) (r1 (locate-255 cs c127 x1))
+              ((w0 !u8-vec) (u8-vec-set v (fx+ off i) r0)))
+         (encode-col-strided (u8-vec-set w0 (fx+ off (fx+ i 1)) r1)
+           x (fx+ xoff (fxshl dim 1)) dim cs c127 (fx+ i 2) rows off)))
+      ((fx= i rows) v)
+      (t (encode-col-strided (u8-vec-set v (fx+ off i) (locate-255 cs c127 (f64-vec-ref x xoff)))
+           x (fx+ xoff dim) dim cs c127 (fx+ i 1) rows off))))
+
+  ;; Extracts the 255 quantile-rank values directly from strided column j (preserves signed-zero bit parity).
+  (def- collect-cuts-strided ((loc !f64-vec) (x f64-vec) (col i64) (dim i64) (rows i64) (q i64)) -> f64-vec
+    (if (fx= q 256) loc
+      (collect-cuts-strided
+        (f64-vec-set loc (fx- q 1) (f64-vec-ref x (fx+ (fx* (qrank q rows) dim) col)))
+        x col dim rows (fx+ q 1))))
+
+  ;; Extracts, quantiles, and encodes features [j..j1) into local (cuts, col-ids) buffers relative to j0.
+  (def- bin-col-chunk ((x f64-vec) (rows i64) (dim i64) (j0 i64) (j i64) (j1 i64)
+                       (cuts !f64-vec) (ids !u8-vec)) -> (pair f64-vec u8-vec)
+    (cond
+      ((fx>= j j1) (cons cuts ids))
+      ((fx>= rows 400000)
+       (let* ((x0 (f64-vec-ref x j))
+              (mm (col-minmax-strided x (fx+ j dim) dim 1 rows x0 x0))
+              (xmin (car mm)) (xmax (cdr mm)) (span (f64- xmax xmin))
+              (scale (if (and (f64> span 0.0) (f64= (f64- span span) 0.0)) (f64/ 255.0 span) 0.0))
+              (cs (cond
+                    ((f64= xmin xmax) (collect-cuts-strided (f64-vec-make 255 0.0) x j dim rows 1))
+                    ((and (f64> scale 0.0) (f64= (f64- scale scale) 0.0))
+                     (let* ((cnt (bucket-count-strided (i32-vec-make 256 0) x j dim 0 rows xmin scale))
+                            ((boff !i32-vec) (bucket-prefix (i32-vec-make 256 0) cnt 0 0))
+                            ((qs !f64-vec) (bucket-scatter-strided (f64-vec-make (fx+ rows 1) 0.0) boff x j dim 0 rows xmin scale))
+                            (rs (refine-buckets qs cnt 0 0 1 rows)))
+                       (collect-cuts (f64-vec-make 255 0.0) rs rows 1)))
+                    (t (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
+                              (rs (part-quantiles (copy-f64 (f64-vec-make (fx+ rows 1) 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows))))
+                         (collect-cuts (f64-vec-make 255 0.0) rs rows 1)))))
+              (rel (fx- j j0))
+              ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* rel 255)))
+              ((ids1 !u8-vec) (encode-col-strided ids x j dim cs (f64-vec-ref cs 127) 0 rows (fx* rel rows))))
+         (bin-col-chunk x rows dim j0 (fx+ j 1) j1 cuts1 ids1)))
+      (t
+       (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
+              (qs (select-quantiles col rows))
+              (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
+              (rel (fx- j j0))
+              ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* rel 255)))
+              ((ids1 !u8-vec) (encode-col ids col cs (f64-vec-ref cs 127) 0 rows (fx* rel rows))))
+         (bin-col-chunk x rows dim j0 (fx+ j 1) j1 cuts1 ids1)))))
+
+  ;; Copies src[0..m) into dst[off..off+m) for f64-vec slices.
+  (def- copy-f64-at ((dst !f64-vec) (src &f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) dst (copy-f64-at (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; Copies src[0..m) into dst[off..off+m) for u8-vec slices.
+  (def- copy-u8-at ((dst !u8-vec) (src &u8-vec) (off i64) (i i64) (m i64)) -> !u8-vec
+    (if (fx>= i m) dst (copy-u8-at (u8-vec-set dst (fx+ off i) (u8-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; Transposes row strip [r0..r1) of 16-feature column-major bins into a local row-major u8-vec leaf.
+  (def- transpose-16-strip ((v !u8-vec) (cols u8-vec) (r0 i64) (i i64) (r1 i64) (rows i64)) -> u8-vec
+    (if (fx>= i r1) v
+      (let* ((d (fxshl (fx- i r0) 4))
+             ((w0 !u8-vec) (tr-four cols i rows 0 d v))
+             ((w1 !u8-vec) (tr-four cols i rows 4 (fx+ d 4) w0))
+             ((w2 !u8-vec) (tr-four cols i rows 8 (fx+ d 8) w1))
+             ((w3 !u8-vec) (tr-four cols i rows 12 (fx+ d 12) w2)))
+        (transpose-16-strip w3 cols r0 (fx+ i 1) r1 rows))))
+
+  ;; Transposes row strip [r0..r1) of arbitrary-dimension column-major bins into a local row-major u8-vec leaf.
+  (def- transpose-gen-strip ((v !u8-vec) (cols u8-vec) (rows i64) (dim i64) (i i64) (r1 i64) (j i64) (dst i64)) -> u8-vec
+    (cond ((fx>= i r1) v)
+      ((fx= j dim) (transpose-gen-strip v cols rows dim (fx+ i 1) r1 0 dst))
+      ((fx<= (fx+ j 4) dim) (transpose-gen-strip (tr-four cols i rows j dst v) cols rows dim i r1 (fx+ j 4) (fx+ dst 4)))
+      (t (transpose-gen-strip (u8-vec-set v dst (u8-vec-ref cols (fx+ (fx* j rows) i)))
+           cols rows dim i r1 (fx+ j 1) (fx+ dst 1)))))
+
+  ;; Copies flat u8-vec row strips into dst starting at byte offset off.
+  (def- copy-u8-strips ((dst !u8-vec) (parts (vec u8-vec)) (w i64) (nc i64) (off i64)) -> !u8-vec
+    (if (fx>= w nc) dst
+      (let* ((ch (vec-ref parts w)) (m (u8-vec-len ch)))
+        (copy-u8-strips (copy-u8-at dst ch off 0 m) parts (fx+ w 1) nc (fx+ off m)))))
+
+  ;; Copies wave (cuts . col-ids) pairs into global cuts/cols and continues bin-cols-waves.
+  (def- copy-bin-wave ((cuts !f64-vec) (cols !u8-vec) (parts (vec (pair f64-vec u8-vec)))
+                       (w i64) (nw i64) (coff i64) (ioff i64)
+                       (x f64-vec) (rows i64) (dim i64) (jend i64) (wave-w i64)) -> (pair f64-vec u8-vec)
+    (if (fx>= w nw) (bin-cols-waves cuts cols x rows dim jend wave-w)
+      (let* ((p (vec-ref parts w)) (cc (car p)) (ci (cdr p))
+             (cm (f64-vec-len cc)) (im (u8-vec-len ci)))
+        (copy-bin-wave (copy-f64-at cuts cc coff 0 cm) (copy-u8-at cols ci ioff 0 im)
+          parts (fx+ w 1) nw (fx+ coff cm) (fx+ ioff im) x rows dim jend wave-w))))
+
+  ;; Runs parallel column binning in bounded waves with >= 4 tasks per wave so pmap-vec never collapses to serial.
+  (def- bin-cols-waves ((cuts !f64-vec) (cols !u8-vec) (x f64-vec) (rows i64) (dim i64)
+                        (j i64) (wave-w i64)) -> (pair f64-vec u8-vec)
+    (if (fx>= j dim) (cons cuts cols)
+      (let* ((rem (fx- dim j))
+             (span (if (fx< rem wave-w) rem wave-w))
+             (nc span)
+             (jend (fx+ j span))
+             (tot (if (and (fx>= nc 2) (fx< nc 4)) 4 nc))
+             (tids (bin-iota-pad (vec-make tot -1) 0 nc tot))
+             (parts (pmap-vec
+                      (lambda ((c i64)) -> (pair f64-vec u8-vec)
+                        (if (fx< c 0)
+                          (cons (f64-vec-make 0 0.0) (u8-vec-make 0 0))
+                          (let ((a (fx+ j c)))
+                            (bin-col-chunk x rows dim a a (fx+ a 1) (f64-vec-make 255 0.0)
+                              (u8-vec-make rows 0)))))
+                      tids)))
+        (copy-bin-wave cuts cols parts 0 nc (fx* j 255) (fx* j rows) x rows dim jend wave-w))))
+
+  ;; Runs parallel row-major transpose in bounded waves so strip scratch stays <= 16 MiB.
+  (def- transpose-waves ((dst !u8-vec) (cols u8-vec) (rows i64) (dim i64) (r0 i64) (wave-r i64)) -> u8-vec
+    (if (fx>= r0 rows) dst
+      (let* ((rem (fx- rows r0))
+             (wn (if (fx> rem wave-r) wave-r rem)))
+        (if (fx< wn 4)
+          (let* ((m (fx* wn dim))
+                 (ch (if (fx= dim 16)
+                       (transpose-16-strip (u8-vec-make m 0) cols r0 r0 (fx+ r0 wn) rows)
+                       (transpose-gen-strip (u8-vec-make m 0) cols rows dim r0 (fx+ r0 wn) 0 0))))
+            (transpose-waves (copy-u8-at dst ch (fx* r0 dim) 0 m) cols rows dim (fx+ r0 wn) wave-r))
+          (let* ((tc (if (fx< wn 16) wn 16))
+                 (tt (bin-iota-pad (vec-make tc -1) 0 tc tc))
+                 (sp (pmap-vec
+                       (lambda ((c i64)) -> u8-vec
+                         (let* ((a (fx+ r0 (fx/ (fx* c wn) tc)))
+                                (b (fx+ r0 (fx/ (fx* (fx+ c 1) wn) tc)))
+                                (m (fx* (fx- b a) dim)))
+                           (if (fx= dim 16)
+                             (transpose-16-strip (u8-vec-make m 0) cols a a b rows)
+                             (transpose-gen-strip (u8-vec-make m 0) cols rows dim a b 0 0))))
+                       tt)))
+            (transpose-waves (copy-u8-strips dst sp 0 tc (fx* r0 dim)) cols rows dim (fx+ r0 wn) wave-r))))))
+
+  ;; Parallel pmap-vec quantile binner + parallel row-major transpose (bit-exact with bin-matrix, >= 4 tasks/wave).
+  (def bin-matrix-par ((x f64-vec) (rows i64) (dim i64)) -> Bins
+    (if (or (fx< dim 4) (fx< (fx* rows dim) 32768))
+      (bin-matrix x rows dim)
+      (let* ((ww0 (fx/ 4194304 rows))
+             (ww1 (cond ((fx< ww0 4) 4) ((fx> ww0 16) 16) (t ww0)))
+             (wave-w (if (and (fx= dim 16) (fx> ww1 8) (fx< ww1 16)) 8 ww1))
+             (cc (bin-cols-waves (f64-vec-make (fx* dim 255) 0.0) (u8-vec-make (f64-vec-len x) 0)
+                   x rows dim 0 wave-w))
+             (cuts (car cc))
+             (cols (cdr cc))
+             (rids (if (fx< rows 2048)
+                     (if (fx= dim 16) (transpose-16 (u8-vec-make (f64-vec-len x) 0) cols 0 rows)
+                       (transpose-gen (u8-vec-make (f64-vec-len x) 0) cols rows dim 0 0 0))
+                     (let* ((wr0 (fx/ 4194304 dim))
+                            (wave-r (if (fx< wr0 2048) 2048 wr0)))
+                       (transpose-waves (u8-vec-make (f64-vec-len x) 0) cols rows dim 0 wave-r)))))
+        (make-bins cuts cols rids)))))

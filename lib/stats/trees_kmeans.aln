@@ -4,7 +4,7 @@
   (import stats.num :as n)
   (import stats.trees_num :as tnum)
   (export KMeans kmeans-centers kmeans-labels kmeans-inertia kmeans-dimensions kmeans-iterations
-    kmeans-fit kmeans-fit-fixed kmeans-predict)
+    kmeans-fit kmeans-fit-fixed kmeans-predict kmeans-fit-par kmeans-fit-fixed-par kmeans-predict-par)
 
   ;; Stores row-major centers, the final training assignment, and the number of Lloyd updates applied.
   (struct KMeans (centers f64-vec) (labels i32-vec) (inertia f64) (dimensions i64) (iterations i64))
@@ -29,7 +29,7 @@
     (fxmod (fx* seed 48271) 2147483647))
 
   ;; Copies n0 doubles from src[soff..] into dst[doff..] (param 0 enables __pwf).
-  (def- copy-slice ((dst !f64-vec) (src f64-vec) (doff i64) (soff i64) (i i64) (n0 i64)) -> !f64-vec
+  (def- copy-slice ((dst !f64-vec) (src &f64-vec) (doff i64) (soff i64) (i i64) (n0 i64)) -> !f64-vec
     (if (fx>= i n0) dst
       (copy-slice (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) n0)))
 
@@ -621,4 +621,528 @@
     (let* ((dim (kmeans-dimensions model)) (flat (kmeans-centers model)) (k (fx/ (f64-vec-len flat) dim)))
       (if (and (n/matrix-shape? x rows dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x))
         (res/Ok (car (all-assign x flat rows dim k (i32-vec-make rows 0) parallel)))
-        (res/Err "kmeans-predict: invalid shape or coordinates")))))
+        (res/Err "kmeans-predict: invalid shape or coordinates"))))
+
+  ;; Builds boxed integer vector #(0 1 ... n-1) for fixed-width pmap-vec task dispatch.
+  (def- km-iota ((out (!vec i64)) (i i64) (n0 i64)) -> (vec i64)
+    (if (fx>= i n0) out (km-iota (put out i i) (fx+ i 1) n0)))
+
+  ;; Builds task vector #(0 1 ... n-1) padded to 4 with -1 when 2 <= n < 4 so pmap-vec never collapses to serial.
+  (def- km-iota-pad ((out (!vec i64)) (i i64) (n0 i64) (tot i64)) -> (vec i64)
+    (if (fx>= i tot) out
+      (km-iota-pad (put out i (if (fx< i n0) i -1)) (fx+ i 1) n0 tot)))
+
+  ;; Assigns rows [i..hi) returning only labels into flat ids[0..hi-lo) (no loss boxing).
+  (def- assign-ids-only ((ids !i32-vec) (x f64-vec) (cs f64-vec) (sep f64-vec) (dim i64) (k i64)
+                         (i i64) (lo i64) (hi i64)) -> i32-vec
+    (if (fx>= i hi) ids
+      (let* ((xo (fx* i dim))
+             (d (dist2-flat x xo cs 0 0 dim 0.0))
+             (lim (f64* d 4.001)))
+        (if (f64< lim (f64-vec-ref sep k))
+          (assign-ids-only (i32-vec-set ids (fx- i lo) 0) x cs sep dim k (fx+ i 1) lo hi)
+          (bind ((bid i64) (_bd f64)) (closest x xo cs sep dim 0 k 0 0 d lim)
+            (assign-ids-only (i32-vec-set ids (fx- i lo) bid) x cs sep dim k (fx+ i 1) lo hi))))))
+
+  ;; Concatenates flat i32-vec chunk results into out[0..rows).
+  (def- concat-i32-chunks ((out !i32-vec) (parts (vec i32-vec)) (w i64) (nw i64) (off i64)) -> i32-vec
+    (if (fx>= w nw) out
+      (let* ((ch (vec-ref parts w)) (m (i32-vec-len ch)))
+        (concat-i32-chunks (copy-ids out ch 0 off m) parts (fx+ w 1) nw (fx+ off m)))))
+
+  ;; Parallel flat-leaf k-means prediction via pmap-vec (100% bit-exact with kmeans-predict).
+  (def kmeans-predict-par ((model KMeans) (x f64-vec) (rows i64)) -> (res/Result i32-vec str)
+    (let* ((dim (kmeans-dimensions model))
+           (flat (kmeans-centers model))
+           (k (fx/ (f64-vec-len flat) dim)))
+      (if (not (and (n/matrix-shape? x rows dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
+        (res/Err "kmeans-predict: invalid shape or coordinates")
+        (let* ((sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) flat dim k 0 0 (f64/ 1.0 0.0)))
+               (sep (car sp)))
+          (if (fx< rows 2048)
+            (res/Ok (assign-ids-only (i32-vec-make rows 0) x flat sep dim k 0 0 rows))
+            (let* ((k0 (fx/ (fx+ rows 255) 256))
+                   (nc
+                     (cond
+                       ((fx> k0 32) 32)
+                       ((fx< k0 4) 4)
+                       (t k0)))
+                   (tids (km-iota (vec-make nc 0) 0 nc))
+                   (parts (pmap-vec
+                            (lambda ((c i64)) -> i32-vec
+                              (let ((lo (fx/ (fx* c rows) nc)) (hi (fx/ (fx* (fx+ c 1) rows) nc)))
+                                (assign-ids-only (i32-vec-make (fx- hi lo) 0) x flat sep dim k lo lo hi)))
+                            tids)))
+              (res/Ok (concat-i32-chunks (i32-vec-make rows 0) parts 0 nc 0))))))))
+
+  ;; Extracts feature columns [j0..j1) from row-major x into a flat SoA chunk of (j1 - j0)*rows doubles.
+  (def- transpose-cols-chunk ((dst !f64-vec) (x f64-vec) (rows i64) (dim i64) (j0 i64) (j i64) (j1 i64)) -> f64-vec
+    (cond
+      ((fx>= j j1) dst)
+      ((fx<= (fx+ j 8) j1)
+       (transpose-cols-chunk (transpose-8cols dst x rows dim (fx* (fx- j j0) rows) j rows) x rows dim j0 (fx+ j 8) j1))
+      (t (transpose-cols-chunk (transpose-1col-off dst x rows dim j (fx* (fx- j j0) rows) 0) x rows dim j0 (fx+ j 1) j1))))
+
+  ;; Transposes column j of x into dst[dbase..dbase+rows).
+  (def- transpose-1col-off ((dst !f64-vec) (x f64-vec) (rows i64) (dim i64) (j i64) (dbase i64) (i i64)) -> !f64-vec
+    (if (fx>= i rows) dst
+      (transpose-1col-off (f64-vec-set dst (fx+ dbase i) (f64-vec-ref x (fx+ (fx* i dim) j)))
+        x rows dim j dbase (fx+ i 1))))
+
+  ;; Copies wave chunks [0..wcnt) into dst starting at offset off.
+  (def- copy-wave-chunks ((dst !f64-vec) (parts (vec f64-vec)) (i i64) (wcnt i64) (off i64)) -> !f64-vec
+    (if (fx>= i wcnt) dst
+      (let* ((ch (vec-ref parts i)) (m (f64-vec-len ch)))
+        (copy-wave-chunks (copy-slice dst ch off 0 0 m) parts (fx+ i 1) wcnt (fx+ off m)))))
+
+  ;; Runs parallel SoA transpose in waves (>= 4 padded tasks) so transient worker scratch stays bounded.
+  (def- transpose-soa-waves ((dst !f64-vec) (x f64-vec) (rows i64) (dim i64)
+                             (j i64) (wave-cols i64)) -> f64-vec
+    (if (fx>= j dim) dst
+      (let* ((jend (if (fx< (fx+ j wave-cols) dim) (fx+ j wave-cols) dim))
+             (span (fx- jend j))
+             (nc (if (fx< span 16) span 16))
+             (tot (if (and (fx>= nc 2) (fx< nc 4)) 4 nc))
+             (tids (km-iota-pad (vec-make tot -1) 0 nc tot))
+             (parts (pmap-vec
+                      (lambda ((c i64)) -> f64-vec
+                        (if (fx< c 0)
+                          (f64-vec-make 0 0.0)
+                          (let ((a (fx+ j (fx/ (fx* c span) nc))) (b (fx+ j (fx/ (fx* (fx+ c 1) span) nc))))
+                            (transpose-cols-chunk (f64-vec-make (fx* (fx- b a) rows) 0.0) x rows dim a a b))))
+                      tids)))
+        (transpose-soa-waves (copy-wave-chunks dst parts 0 nc (fx* j rows)) x rows dim jend wave-cols))))
+
+  ;; Parallel SoA transpose across disjoint column chunks (bit-exact with transpose-soa, >= 4 tasks/wave).
+  (def- transpose-soa-par ((x f64-vec) (rows i64) (dim i64)) -> f64-vec
+    (if (or (fx< dim 4) (fx< (fx* rows dim) 65536))
+      (transpose-soa (f64-vec-make (f64-vec-len x) 0.0) x rows dim 0)
+      (let* ((wc0 (fx/ 4194304 rows))
+             (wc (if (fx< wc0 4) 4 wc0)))
+        (transpose-soa-waves (f64-vec-make (f64-vec-len x) 0.0) x rows dim 0 wc))))
+
+  ;; Computes exact squared Euclidean distances from cs[coff..coff+dim) for rows [lo..hi) using L1D-tiled ZMM SoA.
+  (def- soa-dist-slice! ((out !f64-vec) (tmp !f64-vec) (xt f64-vec) (cs f64-vec) (coff i64)
+                         (rows i64) (dim i64) (lo i64) (cur i64) (hi i64)) -> f64-vec
+    (if (fx>= cur hi) out
+      (let* ((rem (fx- hi cur)) (n0 (if (fx> rem 2048) 2048 rem))
+             ((t1 !f64-vec) (soa-dist-dims! tmp xt cs coff rows dim cur n0 0)))
+        (soa-dist-slice! (copy-slice out t1 (fx- cur lo) 0 0 n0) t1 xt cs coff rows dim lo (fx+ cur n0) hi))))
+
+  ;; Merges 16 flat distance chunks into (d1, d2, sids) in exact row order, then steps to next seed.
+  (def- seed-merge-chunks ((parts (vec f64-vec)) (w i64) (nc i64) (rows i64) (step i64)
+                           (d1 !f64-vec) (d2 !f64-vec) (sids !i32-vec)
+                           (x f64-vec) (xt f64-vec) (dim i64) (k i64) (cs !f64-vec) (seed i64)) -> Seeded
+    (if (fx>= w nc)
+      (if (fx= (fx+ step 1) k)
+        (make-seeded cs sids d1 d2)
+        (let* ((total (f64-vec-sum d1)) (rng (random-next seed)) (nstep (fx+ step 1))
+               (nid (if (f64> total 0.0)
+                      (weighted-seed d1 rows 0 (f64* total (f64/ (f64 rng) 2147483647.0)) 0)
+                      (fxmod nstep rows))))
+          (seed-centers-par x xt rows dim k cs d1 d2 sids nid rng nstep)))
+      (let* ((lo (fx/ (fx* w rows) nc)) (t1 (vec-ref parts w)) (n0 (f64-vec-len t1)))
+        (if (fx= step 0)
+          (seed-merge-chunks parts (fx+ w 1) nc rows step (seed-copy-d1! d1 t1 lo 0 n0) d2 sids
+            x xt dim k cs seed)
+          (let* (((s1 !i32-vec) (seed-merge-sids! sids d1 t1 lo 0 n0 step))
+                 ((b2 !f64-vec) (seed-merge-d2-zmm! d2 d1 t1 lo 0 n0))
+                 ((b1 !f64-vec) (seed-merge-d1-zmm! d1 t1 lo 0 n0)))
+            (seed-merge-chunks parts (fx+ w 1) nc rows step b1 b2 s1 x xt dim k cs seed))))))
+
+  ;; Parallel k-means++ seeding computing ZMM SoA distances across 16 flat f64-vec worker chunks (bit-exact).
+  (def- seed-centers-par ((x f64-vec) (xt f64-vec) (rows i64) (dim i64) (k i64)
+                          (cs !f64-vec) (d1 !f64-vec) (d2 !f64-vec) (sids !i32-vec)
+                          (id i64) (seed i64) (step i64)) -> Seeded
+    (let* ((coff (fx* step dim)) (xoff (fx* id dim))
+           ((cs1 !f64-vec) (copy-slice cs x coff xoff 0 dim))
+           (cvec (copy-slice (f64-vec-make dim 0.0) x 0 xoff 0 dim))
+           (nc 16) (tids (km-iota (vec-make nc 0) 0 nc))
+           (parts (pmap-vec
+                    (lambda ((c i64)) -> f64-vec
+                      (let* ((lo (fx/ (fx* c rows) nc)) (hi (fx/ (fx* (fx+ c 1) rows) nc))
+                             (m (fx- hi lo)) (tn (if (fx< m 2048) m 2048)))
+                        (soa-dist-slice! (f64-vec-make m 0.0) (f64-vec-make tn 0.0) xt cvec 0 rows dim lo lo hi)))
+                    tids)))
+      (seed-merge-chunks parts 0 nc rows step d1 d2 sids x xt dim k cs1 seed)))
+
+  ;; Sums column j of SoA xt[base..base+rows) into sums[0..k) in exact ascending row order 0..rows-1.
+  (def- sum-soa-col ((sums !f64-vec) (xt f64-vec) (ids i32-vec) (base i64) (i i64) (rows i64)) -> !f64-vec
+    (if (fx>= i rows) sums
+      (let ((c (i32-vec-ref ids i)))
+        (sum-soa-col (f64-vec-set sums c (f64+ (f64-vec-ref sums c) (f64-vec-ref xt (fx+ base i))))
+          xt ids base (fx+ i 1) rows))))
+
+  ;; Normalizes k sums for feature j into out[c*cols + (j - j0)] (preserving old-cs for empty clusters).
+  (def- norm-soa-col ((out !f64-vec) (sums &f64-vec) (cnt i32-vec) (old-cs f64-vec)
+                      (dim i64) (j i64) (j0 i64) (cols i64) (c i64) (k i64)) -> !f64-vec
+    (if (fx>= c k) out
+      (let* ((n0 (i32-vec-ref cnt c))
+             (val (if (fx= n0 0) (f64-vec-ref old-cs (fx+ (fx* c dim) j))
+                    (f64/ (f64-vec-ref sums c) (f64 n0)))))
+        (norm-soa-col (f64-vec-set out (fx+ (fx* c cols) (fx- j j0)) val)
+          sums cnt old-cs dim j j0 cols (fx+ c 1) k))))
+
+  ;; Computes exact centroids for features [j0..j1) in ascending row order into a flat k*(j1-j0) f64-vec.
+  (def- centers-feat-chunk ((out !f64-vec) (xt f64-vec) (ids i32-vec) (cnt i32-vec) (old-cs f64-vec)
+                            (rows i64) (dim i64) (k i64) (j0 i64) (j i64) (j1 i64)) -> f64-vec
+    (if (fx>= j j1) out
+      (let* ((sums (sum-soa-col (f64-vec-make k 0.0) xt ids (fx* j rows) 0 rows))
+             ((o1 !f64-vec) (norm-soa-col out sums cnt old-cs dim j j0 (fx- j1 j0) 0 k)))
+        (centers-feat-chunk o1 xt ids cnt old-cs rows dim k j0 (fx+ j 1) j1))))
+
+  ;; Scatters one feature chunk ch[k * cols] into row-major ncs[k * dim] at column offset j0.
+  (def- scatter-center-chunk ((ncs !f64-vec) (ch f64-vec) (dim i64) (j0 i64) (cols i64) (c i64) (k i64)) -> !f64-vec
+    (if (fx>= c k) ncs
+      (scatter-center-chunk (copy-slice ncs ch (fx+ (fx* c dim) j0) (fx* c cols) 0 cols)
+        ch dim j0 cols (fx+ c 1) k)))
+
+  ;; Unpacks all nc feature chunks into row-major ncs[k * dim].
+  (def- unpack-center-chunks ((ncs !f64-vec) (parts (vec f64-vec)) (w i64) (nc i64) (dim i64) (k i64)) -> f64-vec
+    (if (fx>= w nc) ncs
+      (let* ((j0 (fx/ (fx* w dim) nc)) (j1 (fx/ (fx* (fx+ w 1) dim) nc)))
+        (unpack-center-chunks (scatter-center-chunk ncs (vec-ref parts w) dim j0 (fx- j1 j0) 0 k)
+          parts (fx+ w 1) nc dim k))))
+
+  ;; Reorders one column of xt[sbase..sbase+rows) by cluster permutation ord into dst[dbase..dbase+rows).
+  (def- reorder-col-off ((dst !f64-vec) (xt f64-vec) (ord i32-vec) (dbase i64) (sbase i64) (i i64) (rows i64)) -> !f64-vec
+    (if (fx>= i rows) dst
+      (reorder-col-off (f64-vec-set dst (fx+ dbase i) (f64-vec-ref xt (fx+ sbase (i32-vec-ref ord i))))
+        xt ord dbase sbase (fx+ i 1) rows)))
+
+  ;; Reorders feature columns [j0..j1) of xt by ord into a flat (j1-j0)*rows chunk.
+  (def- reorder-cols-chunk ((dst !f64-vec) (xt f64-vec) (ord i32-vec) (rows i64) (j0 i64) (j i64) (j1 i64)) -> f64-vec
+    (if (fx>= j j1) dst
+      (reorder-cols-chunk (reorder-col-off dst xt ord (fx* (fx- j j0) rows) (fx* j rows) 0 rows)
+        xt ord rows j0 (fx+ j 1) j1)))
+
+  ;; Builds cluster-ordered SoA cxt in bounded column waves (>= 4 padded tasks; transient scratch <= 32 MiB,
+  ;; cached cxt matches sequential recompute-centers with zero per-iteration regathering).
+  (def- build-cxt-par-waves ((dst !f64-vec) (xt f64-vec) (ord i32-vec) (rows i64) (dim i64)
+                             (j i64) (wave-cols i64)) -> f64-vec
+    (if (fx>= j dim) dst
+      (let* ((jend (if (fx< (fx+ j wave-cols) dim) (fx+ j wave-cols) dim))
+             (span (fx- jend j))
+             (nc (if (fx< span 16) span 16))
+             (tot (if (and (fx>= nc 2) (fx< nc 4)) 4 nc))
+             (tids (km-iota-pad (vec-make tot -1) 0 nc tot))
+             (parts (pmap-vec
+                      (lambda ((c i64)) -> f64-vec
+                        (if (fx< c 0)
+                          (f64-vec-make 0 0.0)
+                          (let ((a (fx+ j (fx/ (fx* c span) nc))) (b (fx+ j (fx/ (fx* (fx+ c 1) span) nc))))
+                            (reorder-cols-chunk (f64-vec-make (fx* (fx- b a) rows) 0.0) xt ord rows a a b))))
+                      tids)))
+        (build-cxt-par-waves (copy-wave-chunks dst parts 0 nc (fx* j rows)) xt ord rows dim jend wave-cols))))
+
+  ;; Builds cluster-ordered SoA cxt in bounded parallel waves for all sizes (matches sequential cxt bit-for-bit).
+  (def- build-cxt-par ((xt f64-vec) (ord i32-vec) (rows i64) (dim i64)) -> f64-vec
+    (let* ((wc0 (fx/ 2097152 rows))
+           (wc (cond ((fx< wc0 4) 4) ((fx> wc0 16) 16) (t wc0))))
+      (build-cxt-par-waves (f64-vec-make (f64-vec-len xt) 0.0) xt ord rows dim 0 wc)))
+
+  ;; Computes exact 8-wide ZMM centroids for one column in src[base..base+rows) across clusters 0..k-1.
+  (def- sum-cxt-col-chunk ((out !f64-vec) (src &f64-vec) (starts i32-vec) (old-cs f64-vec)
+                           (base i64) (dim i64) (j i64) (j0 i64) (cols i64) (k i64) (c i64)) -> !f64-vec
+    (if (fx>= c k) out
+      (let* ((lo (i32-vec-ref starts c)) (hi (i32-vec-ref starts (fx+ c 1))) (cnt (fx- hi lo))
+             (val (if (fx= cnt 0) (f64-vec-ref old-cs (fx+ (fx* c dim) j))
+                    (let ((s0 (fx+ base lo)) (e0 (fx+ base hi)))
+                      (f64/ (sum-range-zmm src s0 (fx- e0 7) e0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) (f64 cnt))))))
+        (sum-cxt-col-chunk (f64-vec-set out (fx+ (fx* c cols) (fx- j j0)) val)
+          src starts old-cs base dim j j0 cols k (fx+ c 1)))))
+
+  ;; Computes exact 8-wide ZMM centroids for features [j0..j1) from cached cluster-ordered cxt.
+  (def- centers-cxt-chunk ((out !f64-vec) (cxt f64-vec) (starts i32-vec) (old-cs f64-vec)
+                           (rows i64) (dim i64) (k i64) (j0 i64) (j i64) (j1 i64)) -> f64-vec
+    (if (fx>= j j1) out
+      (centers-cxt-chunk (sum-cxt-col-chunk out cxt starts old-cs (fx* j rows) dim j j0 (fx- j1 j0) k 0)
+        cxt starts old-cs rows dim k j0 (fx+ j 1) j1)))
+
+  ;; Feature-parallel centroid update matching sequential recompute-centers bit-for-bit in both
+  ;; changed (row-order sum-all-flat) and stationary (cluster-ordered 8-wide ZMM sum-range-zmm) paths.
+  (def- recompute-centers-par ((x f64-vec) (xt f64-vec) (ids i32-vec) (old-cs f64-vec)
+                               (dim i64) (k i64) (rows i64) (prev-cxt f64-vec) (prev-starts i32-vec)
+                               (prev-ord i32-vec) (changed bool)) -> (pair Update i32-vec)
+    (if (and (not changed) (fx> (f64-vec-len xt) 0))
+      (let* ((have-cxt (fx= (f64-vec-len prev-cxt) (f64-vec-len xt)))
+             (have-st (fx= (i32-vec-len prev-starts) (fx+ k 1)))
+             (starts (if have-st prev-starts
+                       (prefix-starts (i32-vec-make (fx+ k 1) 0) (count-clusters (i32-vec-make k 0) ids 0 rows) 0 k 0)))
+             (ord
+               (cond
+                 ((and have-st (fx= (i32-vec-len prev-ord) rows)) prev-ord)
+                 (have-cxt prev-ord)
+                 (t
+                  (scatter-rows (i32-vec-make rows 0) (clone-i32 (i32-vec-make k 0) starts 0 k) ids 0 rows))))
+             (cxt (if have-cxt prev-cxt (build-cxt-par xt ord rows dim)))
+             (nc (if (fx< dim 16) dim 16))
+             (tids (km-iota (vec-make nc 0) 0 nc))
+             (parts (pmap-vec
+                      (lambda ((c i64)) -> f64-vec
+                        (let ((j0 (fx/ (fx* c dim) nc)) (j1 (fx/ (fx* (fx+ c 1) dim) nc)))
+                          (centers-cxt-chunk (f64-vec-make (fx* k (fx- j1 j0)) 0.0) cxt starts old-cs
+                            rows dim k j0 j0 j1)))
+                      tids))
+             (ncs (unpack-center-chunks (f64-vec-make (fx* k dim) 0.0) parts 0 nc dim k)))
+        (cons (finish-drifts ncs old-cs dim k (f64-vec-make k 0.0) cxt starts) ord))
+      (let ((cnt (count-clusters (i32-vec-make k 0) ids 0 rows)))
+        (if (or (fx< dim 4) (fx= (f64-vec-len xt) 0) (fx< (fx* rows dim) 32768))
+          (let ((ncs (norm-centers (sum-all-flat (f64-vec-make (fx* k dim) 0.0) x ids rows dim 0) cnt old-cs dim k 0)))
+            (cons (finish-drifts ncs old-cs dim k (f64-vec-make k 0.0) (f64-vec-make 0 0.0) (i32-vec-make 0 0))
+              (i32-vec-make 0 0)))
+          (let* ((nc (if (fx< dim 16) dim 16))
+                 (tids (km-iota (vec-make nc 0) 0 nc))
+                 (parts (pmap-vec
+                          (lambda ((c i64)) -> f64-vec
+                            (let ((j0 (fx/ (fx* c dim) nc)) (j1 (fx/ (fx* (fx+ c 1) dim) nc)))
+                              (centers-feat-chunk (f64-vec-make (fx* k (fx- j1 j0)) 0.0) xt ids cnt old-cs
+                                rows dim k j0 j0 j1)))
+                          tids))
+                 (ncs (unpack-center-chunks (f64-vec-make (fx* k dim) 0.0) parts 0 nc dim k)))
+            (cons (finish-drifts ncs old-cs dim k (f64-vec-make k 0.0) (f64-vec-make 0 0.0) (i32-vec-make 0 0))
+              (i32-vec-make 0 0)))))))
+
+  ;; Runs exact Hamerly bound tightening and reassignment over rows [lo..hi) into one flat f64-vec leaf
+  ;; of length 3*m + 1: [u0, l0, ..., u_{m-1}, l_{m-1}, id0, ..., id_{m-1}, changed_flag].
+  (def- hamerly-chunk-go ((out !f64-vec) (x f64-vec) (cs f64-vec) (hs HState) (bl f64-vec) (ids i32-vec)
+                          (dim i64) (k i64) (lo i64) (i i64) (hi i64) (m i64) (chg bool)) -> f64-vec
+    (if (fx>= i hi)
+      (f64-vec-set out (fx* 3 m) (if chg 1.0 0.0))
+      (let* ((a (i32-vec-ref ids i)) (sh (f64-vec-ref (hstate-shalf hs) a))
+             (goff (fxshl i 1)) (loc (fx- i lo)) (loff (fxshl loc 1)) (id-slot (fx+ (fxshl m 1) loc))
+             (u1 (f64+ (f64-vec-ref bl goff) (f64-vec-ref (hstate-drift hs) a)))
+             (l1 (f64- (f64-vec-ref bl (fx+ goff 1)) (if (fx= a (hstate-arg1 hs)) (hstate-d2 hs) (hstate-d1 hs))))
+             (mm (if (f64> l1 sh) l1 sh)))
+        (if (f64< (f64+ (f64* u1 1.0001) 1e-12) mm)
+          (hamerly-chunk-go (f64-vec-set (f64-vec-set (f64-vec-set out loff u1) (fx+ loff 1) l1) id-slot (f64 a))
+            x cs hs bl ids dim k lo (fx+ i 1) hi m chg)
+          (let* ((xo (fx* i dim)) (d (dist2-flat x xo cs (fx* a dim) 0 dim 0.0)) (u (f64sqrt d)))
+            (if (f64< (f64+ (f64* u 1.0001) 1e-12) mm)
+              (let* ((lb-s (f64- (f64* 2.0 sh) (f64* u 1.0001))) (l2 (if (f64> l1 lb-s) l1 lb-s)))
+                (hamerly-chunk-go (f64-vec-set (f64-vec-set (f64-vec-set out loff u) (fx+ loff 1) l2) id-slot (f64 a))
+                  x cs hs bl ids dim k lo (fx+ i 1) hi m chg))
+              (let* ((inf (f64/ 1.0 0.0))
+                     ((o1 !f64-vec)
+                      (closest-two-into! out x xo cs (hstate-sep hs) dim 0 k a (fx* a (fx+ k 1))
+                        loff id-slot d (f64* d 4.001) inf inf))
+                     (nid (f64->int (f64-vec-ref o1 id-slot))))
+                (hamerly-chunk-go o1 x cs hs bl ids dim k lo (fx+ i 1) hi m (or chg (not (fx= nid a)))))))))))
+
+  ;; Copies integer labels from packed flat f64 chunk ch[2*m..3*m) into ids[lo..lo+m).
+  (def- unpack-chunk-ids ((ids !i32-vec) (ch &f64-vec) (src i64) (lo i64) (j i64) (m i64)) -> !i32-vec
+    (if (fx>= j m) ids
+      (unpack-chunk-ids (i32-vec-set ids (fx+ lo j) (f64->int (f64-vec-ref ch (fx+ src j)))) ch src lo (fx+ j 1) m)))
+
+  ;; Unpacks flat Hamerly chunks into global bl and ids and continues parallel Hamerly-Lloyd.
+  (def- unpack-hamerly-chunks ((parts (vec f64-vec)) (w i64) (nc i64) (rows i64)
+                               (bl !f64-vec) (ids !i32-vec) (chg bool)
+                               (x f64-vec) (xt f64-vec) (cs f64-vec) (cxt f64-vec) (starts i32-vec) (ord i32-vec)
+                               (dim i64) (k i64) (left i64) (done i64) (early bool)) -> KMeans
+    (if (fx>= w nc)
+      (hamerly-lloyd-par-step x xt cs ids bl cxt starts ord dim k rows left done early chg)
+      (let* ((lo (fx/ (fx* w rows) nc)) (hi (fx/ (fx* (fx+ w 1) rows) nc)) (m (fx- hi lo))
+             (ch (vec-ref parts w))
+             (cflag (f64> (f64-vec-ref ch (fx* 3 m)) 0.5))
+             ((bl1 !f64-vec) (copy-slice bl ch (fxshl lo 1) 0 0 (fxshl m 1)))
+             ((ids1 !i32-vec) (unpack-chunk-ids ids ch (fxshl m 1) lo 0 m)))
+        (unpack-hamerly-chunks parts (fx+ w 1) nc rows bl1 ids1 (or chg cflag)
+          x xt cs cxt starts ord dim k left done early))))
+
+  ;; Computes exact squared distance from each row i in [lo..hi) to its assigned center cs[ids[i]].
+  (def- row-dist2-chunk ((out !f64-vec) (x f64-vec) (cs f64-vec) (ids i32-vec) (dim i64) (lo i64) (i i64) (hi i64)) -> f64-vec
+    (if (fx>= i hi) out
+      (let ((d (dist2-flat x (fx* i dim) cs (fx* (i32-vec-ref ids i) dim) 0 dim 0.0)))
+        (row-dist2-chunk (f64-vec-set out (fx- i lo) d) x cs ids dim lo (fx+ i 1) hi))))
+
+  ;; Sums a flat f64-vec in exact left-to-right row order (bit-exact with sequential assign-tile loss).
+  (def- sum-exact-lr ((v &f64-vec) (i i64) (n0 i64) (acc f64)) -> f64
+    (if (fx>= i n0) acc (sum-exact-lr v (fx+ i 1) n0 (f64+ acc (f64-vec-ref v i)))))
+
+  ;; Reduces chunked per-row squared distances in exact ascending row order 0..rows-1.
+  (def- sum-chunks-exact ((parts (vec f64-vec)) (w i64) (nc i64) (acc f64)) -> f64
+    (if (fx>= w nc) acc
+      (let ((ch (vec-ref parts w)))
+        (sum-chunks-exact parts (fx+ w 1) nc (sum-exact-lr ch 0 (f64-vec-len ch) acc)))))
+
+  ;; Computes final assignment + exact left-to-right inertia across 16 flat f64-vec chunks (bit-exact with sequential).
+  (def- assign-final-par ((x f64-vec) (cs f64-vec) (ids i32-vec) (sep f64-vec) (rows i64) (dim i64) (k i64))
+      -> Assignment
+    (let* ((nc 16) (tids (km-iota (vec-make nc 0) 0 nc))
+           (parts (pmap-vec
+                    (lambda ((c i64)) -> f64-vec
+                      (let* ((lo (fx/ (fx* c rows) nc)) (hi (fx/ (fx* (fx+ c 1) rows) nc)) (m (fx- hi lo)))
+                        (assign-final-chunk (f64-vec-make (fxshl m 1) 0.0) x cs sep dim k ids lo lo hi m)))
+                    tids)))
+      (unpack-final-par parts 0 nc rows (i32-vec-make rows 0) 0.0)))
+
+  ;; Assigns rows [lo..hi) writing (id as f64) at [0..m) and dist2 at [m..2m) into one flat f64-vec leaf.
+  (def- assign-final-chunk ((out !f64-vec) (x f64-vec) (cs f64-vec) (sep f64-vec) (dim i64) (k i64) (prev i32-vec)
+                            (i i64) (lo i64) (hi i64) (m i64)) -> f64-vec
+    (if (fx>= i hi) out
+      (let* ((xo (fx* i dim)) (id (i32-vec-ref prev i))
+             (d (dist2-flat x xo cs (fx* id dim) 0 dim 0.0))
+             (ro (fx* id (fx+ k 1))) (lim (f64* d 4.001)) (loc (fx- i lo)))
+        (if (f64< lim (f64-vec-ref sep (fx+ ro k)))
+          (assign-final-chunk (f64-vec-set (f64-vec-set out loc (f64 id)) (fx+ m loc) d)
+            x cs sep dim k prev (fx+ i 1) lo hi m)
+          (bind ((bid i64) (bd f64)) (closest x xo cs sep dim 0 k id ro d lim)
+            (assign-final-chunk (f64-vec-set (f64-vec-set out loc (f64 bid)) (fx+ m loc) bd)
+              x cs sep dim k prev (fx+ i 1) lo hi m))))))
+
+  ;; Unpacks final labels and accumulates exact left-to-right inertia across chunks.
+  (def- unpack-final-par ((parts (vec f64-vec)) (w i64) (nc i64) (rows i64) (ids !i32-vec) (loss f64)) -> Assignment
+    (if (fx>= w nc) (cons ids loss)
+      (let* ((lo (fx/ (fx* w rows) nc)) (hi (fx/ (fx* (fx+ w 1) rows) nc)) (m (fx- hi lo))
+             (ch (vec-ref parts w))
+             ((ids1 !i32-vec) (unpack-chunk-ids ids ch 0 lo 0 m))
+             (nloss (sum-exact-lr ch m (fxshl m 1) loss)))
+        (unpack-final-par parts (fx+ w 1) nc rows ids1 nloss))))
+
+  ;; Computes exact left-to-right inertia when labels are already certified stationary via 16 parallel chunks.
+  (def- inertia-par-exact ((x f64-vec) (cs f64-vec) (ids i32-vec) (rows i64) (dim i64)) -> f64
+    (let* ((nc 16) (tids (km-iota (vec-make nc 0) 0 nc))
+           (parts (pmap-vec
+                    (lambda ((c i64)) -> f64-vec
+                      (let ((lo (fx/ (fx* c rows) nc)) (hi (fx/ (fx* (fx+ c 1) rows) nc)))
+                        (row-dist2-chunk (f64-vec-make (fx- hi lo) 0.0) x cs ids dim lo lo hi)))
+                    tids)))
+      (sum-chunks-exact parts 0 nc 0.0)))
+
+  ;; Counts total 2048-row cluster blocks across clusters 0..k-1 for exact inertia-from-cxt parallelization.
+  (def- count-cxt-blocks ((starts i32-vec) (c i64) (k i64) (acc i64)) -> i64
+    (if (fx>= c k) acc
+      (let ((cnt (fx- (i32-vec-ref starts (fx+ c 1)) (i32-vec-ref starts c))))
+        (count-cxt-blocks starts (fx+ c 1) k (fx+ acc (if (fx= cnt 0) 0 (fx/ (fx+ cnt 2047) 2048)))))))
+
+  ;; Fills flat descriptor array blk[3*b .. 3*b+2] = (cluster c, start cur, len n0) in exact inertia-from-cxt order.
+  (def- fill-cxt-blocks ((blk !i32-vec) (starts i32-vec) (c i64) (k i64) (cur i64) (b i64)) -> i32-vec
+    (if (fx>= c k) blk
+      (let* ((clo (i32-vec-ref starts c)) (chi (i32-vec-ref starts (fx+ c 1)))
+             (pos (if (fx< cur clo) clo cur)))
+        (if (fx>= pos chi)
+          (fill-cxt-blocks blk starts (fx+ c 1) k chi b)
+          (let* ((n0 (if (fx< (fx+ pos 2048) chi) 2048 (fx- chi pos)))
+                 (o (fx* b 3)))
+            (fill-cxt-blocks
+              (i32-vec-set (i32-vec-set (i32-vec-set blk o c) (fx+ o 1) pos) (fx+ o 2) n0)
+              starts c k (fx+ pos n0) (fx+ b 1)))))))
+
+  ;; Computes exact per-block ZMM inertia sums for block indices [b0..b1) into a flat f64-vec.
+  (def- inertia-cxt-blocks-go ((out !f64-vec) (tmp !f64-vec) (blk i32-vec) (cxt f64-vec) (cs f64-vec)
+                               (rows i64) (dim i64) (b0 i64) (b i64) (b1 i64)) -> f64-vec
+    (if (fx>= b b1) out
+      (let* ((o (fx* b 3)) (c (i32-vec-ref blk o)) (cur (i32-vec-ref blk (fx+ o 1))) (n0 (i32-vec-ref blk (fx+ o 2)))
+             ((t1 !f64-vec) (soa-dist-dims! tmp cxt cs (fx* c dim) rows dim cur n0 0))
+             (s (sum-range-zmm t1 0 (fx- n0 7) n0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+        (inertia-cxt-blocks-go (f64-vec-set out (fx- b b0) s) t1 blk cxt cs rows dim b0 (fx+ b 1) b1))))
+
+  ;; Parallel exact inertia matching sequential inertia-from-cxt bit-for-bit across all k clusters.
+  (def- inertia-from-cxt-par ((cxt f64-vec) (starts i32-vec) (cs f64-vec)
+                               (rows i64) (dim i64) (k i64)) -> f64
+    (let ((nb (count-cxt-blocks starts 0 k 0)))
+      (if (fx= nb 0) 0.0
+        (let* ((blk (fill-cxt-blocks (i32-vec-make (fx* nb 3) 0) starts 0 k 0 0))
+               (nc (if (fx< nb 16) nb 16))
+               (tot (if (and (fx>= nc 2) (fx< nc 4)) 4 nc))
+               (tids (km-iota-pad (vec-make tot -1) 0 nc tot))
+               (parts (pmap-vec
+                        (lambda ((w i64)) -> f64-vec
+                          (if (fx< w 0)
+                            (f64-vec-make 0 0.0)
+                            (let ((b0 (fx/ (fx* w nb) nc)) (b1 (fx/ (fx* (fx+ w 1) nb) nc)))
+                              (inertia-cxt-blocks-go (f64-vec-make (fx- b1 b0) 0.0) (f64-vec-make 2048 0.0)
+                                blk cxt cs rows dim b0 b0 b1))))
+                        tids)))
+          (sum-chunks-exact parts 0 nc 0.0)))))
+
+  ;; Executes one parallel Hamerly-Lloyd iteration (genuine centroid recomputation on every iteration + Hamerly).
+  (def- hamerly-lloyd-par-step ((x f64-vec) (xt f64-vec) (cs f64-vec) (ids i32-vec) (bl f64-vec)
+                                (cxt f64-vec) (starts i32-vec) (ord i32-vec)
+                                (dim i64) (k i64) (rows i64) (left i64) (done i64) (early bool) (changed bool)) -> KMeans
+    (if (and early (fx> done 0) (not changed))
+      (let* ((sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) cs dim k 0 0 (f64/ 1.0 0.0)))
+             (a (assign-final-par x cs ids (car sp) rows dim k)))
+        (make-kmeans cs (car a) (cdr a) dim done))
+      (let* ((has-cxt (and (not changed) (fx> (f64-vec-len xt) 0)))
+             (up-pair (recompute-centers-par x xt ids cs dim k rows cxt starts ord changed))
+             (up (car up-pair)) (nord (cdr up-pair))
+             (ncs (update-centers up)) (ncxt (update-cxt up)) (nstarts (update-starts up))
+             (nleft (fx- left 1))
+             (ndone (fx+ done 1))
+             (sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) ncs dim k 0 0 (f64/ 1.0 0.0))))
+        (cond
+          ((fx= nleft 0)
+           (if (and (f64= (update-d1 up) 0.0) (fx= (hamerly-zero-scan bl ids (cdr sp) 0 rows) rows))
+             (if has-cxt
+               (make-kmeans ncs ids (inertia-from-cxt-par ncxt nstarts ncs rows dim k) dim ndone)
+               (make-kmeans ncs ids (inertia-par-exact x ncs ids rows dim) dim ndone))
+             (let ((a (assign-final-par x ncs ids (car sp) rows dim k)))
+               (make-kmeans ncs (car a) (cdr a) dim ndone))))
+          ((and (f64= (update-d1 up) 0.0) (fx= (hamerly-zero-scan bl ids (cdr sp) 0 rows) rows))
+           (hamerly-lloyd-par-step x xt ncs ids bl ncxt nstarts nord dim k rows nleft ndone early nil))
+          (t
+           (let* ((nhs (make-hstate (car sp) (cdr sp) (update-drift up) (update-d1 up) (update-d2 up) (update-arg1 up)))
+                  (nc (if (fx>= rows 16384) 64 16)) (tids (km-iota (vec-make nc 0) 0 nc))
+                  (parts (pmap-vec
+                           (lambda ((c i64)) -> f64-vec
+                             (let* ((lo (fx/ (fx* c rows) nc)) (hi (fx/ (fx* (fx+ c 1) rows) nc)) (m (fx- hi lo)))
+                               (hamerly-chunk-go (f64-vec-make (fx+ (fx* 3 m) 1) 0.0)
+                                 x ncs nhs bl ids dim k lo lo hi m nil)))
+                           tids)))
+             (unpack-hamerly-chunks parts 0 nc rows (f64-vec-make (fx+ (fxshl rows 1) 1) 0.0)
+               (i32-vec-make rows 0) nil x xt ncs ncxt nstarts nord dim k nleft ndone early)))))))
+
+  ;; Initializes Hamerly bounds to (u = +Inf, l = -Inf) so dim < 4 first pass evaluates all k centers.
+  (def- init-bl-inf ((bl !f64-vec) (i i64) (rows i64) (pinf f64) (ninf f64)) -> f64-vec
+    (if (fx>= i rows) bl
+      (let ((off (fxshl i 1)))
+        (init-bl-inf (f64-vec-set (f64-vec-set bl off pinf) (fx+ off 1) ninf)
+          (fx+ i 1) rows pinf ninf))))
+
+  ;; Shared parallel k-means++ driver (parallel SoA transpose + seeding + Hamerly-Lloyd + centroids; bit-exact).
+  (def- fit-par-core ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64) (early bool)) -> (res/Result KMeans str)
+    (cond
+      ((not (and (n/matrix-shape? x rows dim) (fx> k 0) (fx<= k rows) (fx<= k 1024)
+                 (fx> iters 0) (fx<= iters 10000) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
+       (res/Err "kmeans: invalid dimensions, cluster count, iterations or coordinates"))
+      ((or (fx< rows 4096) (fx< (fx* rows dim) 32768))
+       (fit x rows dim k iters seed nil early))
+      (t
+       (let* ((use-soa (fx>= dim 4))
+              (xt (if use-soa (transpose-soa-par x rows dim) (f64-vec-make 0 0.0)))
+              (rng (random-next (fx+ 1 (fxmod (fxand seed 2147483647) 2147483646))))
+              (sd (if use-soa
+                    (seed-centers-par x xt rows dim k (f64-vec-make (fx* k dim) 0.0)
+                      (f64-vec-make rows 0.0) (f64-vec-make rows (f64/ 1.0 0.0))
+                      (i32-vec-make rows 0) (fxmod rng rows) rng 0)
+                    (seed-centers x xt rows dim k (f64-vec-make (fx* k dim) 0.0)
+                      (f64-vec-make rows 0.0) (f64-vec-make 0 0.0) (f64-vec-make rows 0.0)
+                      (i32-vec-make rows 0) (fxmod rng rows) rng 0)))
+              (cs (seeded-centers sd)) (hint (seeded-ids sd))
+              (ef (f64-vec-make 0 0.0)) (ei (i32-vec-make 0 0)))
+         (if use-soa
+           (let (((bl !f64-vec) (hamerly-bl-from-d12 (f64-vec-make (fx+ (fxshl rows 1) 1) 0.0)
+                                  (seeded-d1 sd) (seeded-d2 sd) 0 rows (fx= k 1))))
+             (res/Ok (hamerly-lloyd-par-step x xt cs hint bl ef ei ei dim k rows iters 0 early t)))
+           (let* ((sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) cs dim k 0 0 (f64/ 1.0 0.0)))
+                  (nhs (make-hstate (car sp) (cdr sp) (f64-vec-make k 0.0) 0.0 0.0 -1))
+                  (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+                  (bl0 (init-bl-inf (f64-vec-make (fx+ (fxshl rows 1) 1) 0.0) 0 rows pinf ninf))
+                  (nc 16) (tids (km-iota (vec-make nc 0) 0 nc))
+                  (parts (pmap-vec
+                           (lambda ((c i64)) -> f64-vec
+                             (let* ((lo (fx/ (fx* c rows) nc)) (hi (fx/ (fx* (fx+ c 1) rows) nc)) (m (fx- hi lo)))
+                               (hamerly-chunk-go (f64-vec-make (fx+ (fx* 3 m) 1) 0.0)
+                                 x cs nhs bl0 hint dim k lo lo hi m nil)))
+                           tids)))
+             (res/Ok (unpack-hamerly-chunks parts 0 nc rows (f64-vec-make (fx+ (fxshl rows 1) 1) 0.0)
+                       (i32-vec-make rows 0) t x xt cs ef ei ei dim k iters 0 early))))))))
+
+  ;; Parallel pmap-vec k-means++ with early stopping (bit-exact with kmeans-fit ... nil across T=1/4/8/16).
+  (def kmeans-fit-par ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64)) -> (res/Result KMeans str)
+    (fit-par-core x rows dim k iters seed t))
+
+  ;; Parallel pmap-vec fixed-iteration k-means++ (bit-exact with kmeans-fit-fixed ... nil across T=1/4/8/16).
+  (def kmeans-fit-fixed-par ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64)) -> (res/Result KMeans str)
+    (fit-par-core x rows dim k iters seed nil)))

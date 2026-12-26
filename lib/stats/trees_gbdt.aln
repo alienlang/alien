@@ -6,7 +6,8 @@
   (import stats.trees_num :as tnum)
   (import stats.trees_bins :as bins)
   (import stats.trees_hist :as hist)
-  (export GBDT gbdt-train-loss gbdt-tree-count gbdt-fit-reg gbdt-fit-bin gbdt-predict gbdt-predict-raw)
+  (export GBDT gbdt-train-loss gbdt-tree-count gbdt-fit-reg gbdt-fit-bin gbdt-predict gbdt-predict-raw
+    gbdt-fit-reg-par gbdt-fit-bin-par gbdt-predict-par gbdt-predict-raw-par)
 
   ;; Stores pre-scaled preorder tables and optional padded complete-tree tables (cdepth in 1..6).
   (struct Tree (split i32-vec) (value f64-vec) (cfeats i32-vec) (cvals f64-vec) (cdepth i64))
@@ -315,7 +316,7 @@
              ((v1 !f64-vec) (score-tile-d6 v ts x i r1 dim)))
         (predict-d6 v1 ts x dim r1 size))))
 
-  ;; Unified zero-spill inner loop scoring one L1-hot row across all depth-4 or depth-5 trees (compact Wasm32).
+  ;; @opt-hot Unified zero-spill inner loop scoring one L1-hot row across all depth-4 or depth-5 trees (compact Wasm32).
   (def- eval-row-d45 ((cf i32-vec) (cv f64-vec) (x f64-vec) (off i64) (fb i64) (acc f64) (d5 bool)) -> f64
     (if (fx= fb (i32-vec-len cf)) acc
       (let* ((vb (fxshl fb 1))
@@ -325,12 +326,12 @@
              (leaf (if d5 (fstep cf cv x off fb vb a4) a4)))
         (eval-row-d45 cf cv x off (fx+ fb (if d5 32 16)) (f64+ acc (f64-vec-ref cv (fx+ vb leaf))) d5))))
 
-  ;; Scores every row once across all depth-5 trees (param 0 enables __pwf).
+  ;; @opt-hot Scores every row once across all depth-5 trees (param 0 enables __pwf).
   (def- predict-d5 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
     (if (fx= i size) v
       (predict-d5 (f64-vec-set v i (eval-row-d45 cf cv x (fx* i dim) 0 bias t)) cf cv x dim bias (fx+ i 1) size)))
 
-  ;; Scores every row once across all depth-4 trees (param 0 enables __pwf).
+  ;; @opt-hot Scores every row once across all depth-4 trees (param 0 enables __pwf).
   (def- predict-d4 ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec) (dim i64) (bias f64) (i i64) (size i64)) -> !f64-vec
     (if (fx= i size) v
       (predict-d4 (f64-vec-set v i (eval-row-d45 cf cv x (fx* i dim) 0 bias nil)) cf cv x dim bias (fx+ i 1) size)))
@@ -342,7 +343,7 @@
         ((f64> (f64-vec-ref x (fx+ off (fxand code 4095))) v) (leaf-score splits vals x off (fxshr code 12)))
         (t (leaf-score splits vals x off (fx+ i 1))))))
 
-  ;; Scores all rows through one general preorder tree (param 0 v enables __pwf).
+  ;; @opt-hot Scores all rows through one general preorder tree (param 0 v enables __pwf).
   (def- add-tree-gen ((v !f64-vec) (splits i32-vec) (vals f64-vec) (x f64-vec)
                       (off i64) (i i64) (size i64) (dim i64)) -> !f64-vec
     (if (fx= i size) v
@@ -355,7 +356,7 @@
       (let ((tree (car trees)))
         (score-trees (add-tree-gen v (tree-split tree) (tree-value tree) x 0 0 size dim) (cdr trees) x size dim))))
 
-  ;; Converts raw log odds in place when the caller wants probabilities.
+  ;; @opt-hot Converts raw log odds in place when the caller wants probabilities.
   (def- probabilities ((v !f64-vec) (i i64) (size i64)) -> f64-vec
     (if (fx= i size) v
       (let ((p (sigmoid (f64-vec-ref v i))))
@@ -382,4 +383,165 @@
 
   ;; Predicts regression values or positive-label probabilities, according to the fitted objective.
   (def gbdt-predict ((model GBDT) (x f64-vec) (size i64)) -> (res/Result f64-vec str)
-    (predict model x size (gbdt-binary model))))
+    (predict model x size (gbdt-binary model)))
+
+  ;; Builds boxed integer vector #(0 1 ... n-1) for pmap-vec dispatch.
+  (def- gbdt-iota ((out (!vec i64)) (i i64) (n0 i64)) -> (vec i64)
+    (if (fx>= i n0) out (gbdt-iota (put out i i) (fx+ i 1) n0)))
+
+  ;; Fits one binary-loss tree per round using parallel build-tree-bin-par.
+  (def- boost-bin-par ((raw !f64-vec) (y f64-vec) (bs bins/Bins) (root-ids i32-vec) (bias f64) (dim i64)
+                       (opts hist/GBDTOptions) (left i64) (trees (list Tree)) (losses (list f64))) -> GBDT
+    (if (fx= left 0) (finish trees bias dim t losses)
+      (let* ((size (f64-vec-len y))
+             (gh (grad-bin (f64-vec-make (fx* size 2) 0.0) y raw 0 size))
+             (built (hist/build-tree-bin-par bs gh root-ids size dim opts (f64-vec-make size 0.0)))
+             (bt (car built)) (d (cdr built))
+             (p (shrink y raw d (hist/gbdtoptions-rate opts) t (car losses) 24 (f64 size)))
+             (rate (car p)))
+        (if (f64= rate 0.0) (finish trees bias dim t losses)
+          (boost-bin-par (update-raw raw d rate 0 size) y bs root-ids bias dim opts (fx- left 1)
+            (cons (accept-tree bt rate) trees) (cons (cdr p) losses))))))
+
+  ;; Shared validated parallel GBDT fitting driver using bin-matrix-par + boost-reg-all-par / boost-bin-par.
+  (def- fit-par ((x f64-vec) (y f64-vec) (size i64) (dim i64) (o hist/GBDTOptions) (binary bool))
+      -> (res/Result GBDT str)
+    (if (not (and (n/matrix-shape? x size dim) (fx<= (f64-vec-len x) 16000000) (fx<= dim 4096)
+                  (fx= size (f64-vec-len y)) (tnum/valid-coordinates? x)
+                  (if binary (labels? y 0 size) (tnum/valid-coordinates? y)) (options? o size)))
+      (res/Err "gbdt-fit: invalid data shape, responses or options")
+      (match (y-mean y)
+        ((res/Err e) (res/Err e))
+        ((res/Ok mu)
+         (let* ((p (if binary (n/max-f 1e-12 (n/min-f (f64- 1.0 1e-12) mu)) mu))
+                (bias (if binary (math/log (f64/ p (f64- 1.0 p))) p))
+                ((raw !f64-vec) (f64-vec-make size bias))
+                (loss0 (f64/ (baseline-loss y bias binary 0 size 0.0) (f64 size))))
+           (if (n/finite? loss0)
+             (let ((bs (bins/bin-matrix-par x size dim)))
+               (if binary
+                 (let ((rids (make-root-ids (i32-vec-make size 0) 0 size)))
+                   (res/Ok (boost-bin-par raw y bs rids bias dim o (hist/gbdtoptions-trees o) nil (list loss0))))
+                 (let ((res (hist/boost-reg-all-par raw y bs size dim o (hist/gbdtoptions-trees o) loss0)))
+                   (res/Ok (finish (accept-reg-list (car res) nil) bias dim nil (cdr res))))))
+             (res/Err "gbdt-fit: non-finite baseline loss")))))))
+
+  ;; Parallel pmap-vec squared-error regression GBDT fit (100% bit-exact with gbdt-fit-reg).
+  (def gbdt-fit-reg-par ((x f64-vec) (y f64-vec) (size i64) (dim i64) (o hist/GBDTOptions)) -> (res/Result GBDT str)
+    (fit-par x y size dim o nil))
+
+  ;; Parallel pmap-vec binary log-loss GBDT fit (100% bit-exact with gbdt-fit-bin).
+  (def gbdt-fit-bin-par ((x f64-vec) (y f64-vec) (size i64) (dim i64) (o hist/GBDTOptions)) -> (res/Result GBDT str)
+    (fit-par x y size dim o t))
+
+  ;; Zero-copy depth-6 scorer for dim=16 reading x directly at row offset r0 into out[0..end).
+  (def- score-tree-d6-16-off ((out !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec)
+                              (r0 i64) (i i64) (end i64) (f012 i64) (th0 f64) (t1 f64) (t2 f64)) -> !f64-vec
+    (cond
+      ((or (fx< (i32-vec-len cf) 64) (fx< (f64-vec-len cv) 128) (fx< (f64-vec-len out) end)
+           (fx< (f64-vec-len x) (fxshl (fx+ r0 end) 4)) (fx>= i end)) out)
+      ((fx<= (fx+ i 4) end)
+       (let* ((o0 (fxshl (fx+ r0 i) 4)) (o1 (fx+ o0 16)) (o2 (fx+ o0 32)) (o3 (fx+ o0 48))
+              (a2 (l01-pack x o0 f012 th0 t1 t2)) (b2 (l01-pack x o1 f012 th0 t1 t2))
+              (c2 (l01-pack x o2 f012 th0 t1 t2)) (d2 (l01-pack x o3 f012 th0 t1 t2))
+              (a3 (fstep0-16 cf cv x o0 a2)) (b3 (fstep0-16 cf cv x o1 b2))
+              (c3 (fstep0-16 cf cv x o2 c2)) (d3 (fstep0-16 cf cv x o3 d2))
+              (a4 (fstep0-16 cf cv x o0 a3)) (b4 (fstep0-16 cf cv x o1 b3))
+              (c4 (fstep0-16 cf cv x o2 c3)) (d4 (fstep0-16 cf cv x o3 d3))
+              (a5 (fstep0-16 cf cv x o0 a4)) (b5 (fstep0-16 cf cv x o1 b4))
+              (c5 (fstep0-16 cf cv x o2 c4)) (d5 (fstep0-16 cf cv x o3 d4))
+              (a6 (fstep0-16 cf cv x o0 a5)) (b6 (fstep0-16 cf cv x o1 b5))
+              (c6 (fstep0-16 cf cv x o2 c5)) (d6 (fstep0-16 cf cv x o3 d5))
+              ((w0 !f64-vec) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref cv (fxand a6 127)))))
+              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64+ (f64-vec-ref w0 (fx+ i 1)) (f64-vec-ref cv (fxand b6 127)))))
+              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64+ (f64-vec-ref w1 (fx+ i 2)) (f64-vec-ref cv (fxand c6 127))))))
+         (score-tree-d6-16-off (f64-vec-set w2 (fx+ i 3) (f64+ (f64-vec-ref w2 (fx+ i 3)) (f64-vec-ref cv (fxand d6 127))))
+           cf cv x r0 (fx+ i 4) end f012 th0 t1 t2)))
+      (t (score-tree-d6-own out cf cv x (fxshl (fx+ r0 i) 4) i end 16 (fxand f012 255) th0))))
+
+  ;; Scores all depth-6 trees in exact fit order over L1-hot tile out[t0..t1) reading x at row offset r0.
+  (def- score-tile-d6-off ((out !f64-vec) (ts (list Tree)) (x f64-vec) (r0 i64) (t0 i64) (t1 i64) (dim i64)) -> !f64-vec
+    (if (null ts) out
+      (let* ((tr (car ts)) (cf (tree-cfeats tr)) (cv (tree-cvals tr))
+             ((o1 !f64-vec)
+              (if (and (fx= dim 16) (fx< (fx+ r0 t1) 16777216))
+                (let ((f012 (fxor (fxshl (fxand (i32-vec-ref cf 2) 15) 16)
+                              (fxor (fxshl (fxand (i32-vec-ref cf 1) 15) 8)
+                                (fxand (i32-vec-ref cf 0) 15)))))
+                  (score-tree-d6-16-off out cf cv x r0 t0 t1 f012
+                    (f64-vec-ref cv 0) (f64-vec-ref cv 1) (f64-vec-ref cv 2)))
+                (score-tree-d6-own out cf cv x (fx* (fx+ r0 t0) dim) t0 t1 dim
+                  (i32-vec-ref cf 0) (f64-vec-ref cv 0)))))
+        (score-tile-d6-off o1 (cdr ts) x r0 t0 t1 dim))))
+
+  ;; Zero-copy depth-6 strip scorer reading x[r0..r0+m) directly in 128-row L1 tiles.
+  (def- predict-d6-off ((v !f64-vec) (ts (list Tree)) (x f64-vec) (r0 i64) (dim i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) v
+      (let* ((t1 (if (fx< (fx+ i 128) m) (fx+ i 128) m))
+             ((v1 !f64-vec) (score-tile-d6-off v ts x r0 i t1 dim)))
+        (predict-d6-off v1 ts x r0 dim t1 m))))
+
+  ;; Zero-copy depth-4/5 strip scorer reading x[r0..r0+m) directly without copying x.
+  (def- predict-d45-off ((v !f64-vec) (cf i32-vec) (cv f64-vec) (x f64-vec)
+                         (r0 i64) (dim i64) (bias f64) (i i64) (m i64) (d5 bool)) -> !f64-vec
+    (if (fx= i m) v
+      (predict-d45-off (f64-vec-set v i (eval-row-d45 cf cv x (fx* (fx+ r0 i) dim) 0 bias d5))
+        cf cv x r0 dim bias (fx+ i 1) m d5)))
+
+  ;; Zero-copy general-depth strip scorer reading x[r0..r0+m) directly without copying x.
+  (def- score-trees-off ((v !f64-vec) (trees (list Tree)) (x f64-vec) (off0 i64) (m i64) (dim i64)) -> !f64-vec
+    (if (null trees) v
+      (let ((tree (car trees)))
+        (score-trees-off (add-tree-gen v (tree-split tree) (tree-value tree) x off0 0 m dim)
+          (cdr trees) x off0 m dim))))
+
+  ;; Scores rows [r0..r1) directly from x at offset r0 into a fresh flat f64-vec leaf (zero x copy!).
+  (def- predict-strip ((model GBDT) (x f64-vec) (r0 i64) (r1 i64) (dim i64) (prob bool)) -> f64-vec
+    (let* ((m (fx- r1 r0)) (ed (gbdt-edepth model)) (bias (gbdt-bias model))
+           ((raw !f64-vec)
+            (cond
+              ((fx= ed 6) (predict-d6-off (f64-vec-make m bias) (gbdt-trees model) x r0 dim 0 m))
+              ((fx= ed 5) (predict-d45-off (f64-vec-make m 0.0) (gbdt-efeats model) (gbdt-evals model) x r0 dim bias 0 m t))
+              ((fx= ed 4) (predict-d45-off (f64-vec-make m 0.0) (gbdt-efeats model) (gbdt-evals model) x r0 dim bias 0 m nil))
+              (t (score-trees-off (f64-vec-make m bias) (gbdt-trees model) x (fx* r0 dim) m dim)))))
+      (if prob (probabilities raw 0 m) raw)))
+
+  ;; Copies flat f64-vec strip src[0..m) into dst[off..off+m).
+  (def- copy-pred-strip ((dst !f64-vec) (src &f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) dst (copy-pred-strip (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; Concatenates worker flat f64-vec prediction strips into out[0..size).
+  (def- concat-pred-strips ((dst !f64-vec) (parts (vec f64-vec)) (w i64) (nc i64) (off i64)) -> f64-vec
+    (if (fx>= w nc) dst
+      (let* ((ch (vec-ref parts w)) (m (f64-vec-len ch)))
+        (concat-pred-strips (copy-pred-strip dst ch off 0 m) parts (fx+ w 1) nc (fx+ off m)))))
+
+  ;; Parallel pmap-vec batch GBDT prediction driver (100% bit-exact with predict).
+  (def- predict-par ((model GBDT) (x f64-vec) (size i64) (prob bool)) -> (res/Result f64-vec str)
+    (let ((dim (gbdt-dimensions model)))
+      (cond
+        ((not (and (n/matrix-shape? x size dim) (fx<= (f64-vec-len x) 16000000) (tnum/valid-coordinates? x)))
+         (res/Err "gbdt-predict: invalid shape or coordinates"))
+        ((fx< size 1024) (predict model x size prob))
+        (t
+         (let* ((k0 (fx/ (fx+ size 255) 256))
+                (nc
+                  (cond
+                    ((fx> k0 32) 32)
+                    ((fx< k0 4) 4)
+                    (t k0)))
+                (tids (gbdt-iota (vec-make nc 0) 0 nc))
+                (parts (pmap-vec
+                         (lambda ((c i64)) -> f64-vec
+                           (predict-strip model x (fx/ (fx* c size) nc) (fx/ (fx* (fx+ c 1) size) nc) dim prob))
+                         tids))
+                (p (concat-pred-strips (f64-vec-make size 0.0) parts 0 nc 0)))
+           (if (n/finite-vector? p) (res/Ok p) (res/Err "gbdt-predict: numerical overflow")))))))
+
+  ;; Parallel pmap-vec raw regression or binary log-odds prediction (bit-exact with gbdt-predict-raw).
+  (def gbdt-predict-raw-par ((model GBDT) (x f64-vec) (size i64)) -> (res/Result f64-vec str)
+    (predict-par model x size nil))
+
+  ;; Parallel pmap-vec regression or binary probability prediction (bit-exact with gbdt-predict).
+  (def gbdt-predict-par ((model GBDT) (x f64-vec) (size i64)) -> (res/Result f64-vec str)
+    (predict-par model x size (gbdt-binary model))))

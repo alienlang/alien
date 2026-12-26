@@ -6,7 +6,7 @@
   (import stats.dist :as d)
   (import ml.math_pure :as m)
   (export Test test-statistic test-pvalue test-df welch-t-test student-t-test paired-t-test
-    chi-square-gof chi-square-independence mann-whitney-u ks-2sample)
+    chi-square-gof chi-square-independence mann-whitney-u ks-2sample mann-whitney-u-par ks-2sample-par)
 
   ;; Uses df=0 for tests that do not have degrees of freedom.
   (struct Test (statistic f64) (pvalue f64) (df f64))
@@ -281,6 +281,51 @@
                     (n/finite-vector? a) (n/finite-vector? b)))
         (res/Err "KS: need nonempty finite samples within size limits")
         (let* ((ps (pool-sorted a b))
+               (gap (ks-distance-idx (car ps) (cdr ps) 0 (fx+ i j) i j 0 0 0))
+               (prod (fx* i j)) (stat (f64/ (f64 gap) (f64 prod))))
+          (cond
+            ((fx= gap 0) (outcome 0.0 1.0 0.0))
+            ((fx<= prod 4000000)
+             (let* ((lo (if (fx< i j) i j)) (hi (if (fx< i j) j i)) ((v !f64-vec) (n/fresh-f64 (fx+ lo 1))))
+               (outcome stat (ks-dp v hi lo gap) 0.0)))
+            (t (let* ((s (f64sqrt (f64/ (f64 prod) (f64 (fx+ i j)))))
+                      (z (f64* stat (f64+ (f64+ s 0.12) (f64/ 0.11 s)))))
+                 (outcome stat (if (f64< z 1.0) (ks-theta z 1 0.0) (ks-tail z 1 1.0 0.0)) 0.0))))))))
+
+  ;; Packs a and b into one flat f64-vec and sorts pooled indices via 16-way pmap-vec sort-indices-par.
+  (def- pool-sorted-par ((a f64-vec) (b f64-vec)) -> (pair f64-vec i32-vec)
+    (let* ((na (f64-vec-len a)) (nb (f64-vec-len b))
+           (pool (copy-f64-at b 0 nb na (copy-f64-at a 0 na 0 (n/fresh-f64 (fx+ na nb))))))
+      (cons pool (s/sort-indices-par pool))))
+
+  ;; Parallel Mann-Whitney U test using 16-way sort-indices-par (100% bit-exact with mann-whitney-u).
+  (def mann-whitney-u-par ((a f64-vec) (b f64-vec)) -> (res/Result Test str)
+    (let ((i (f64-vec-len a)) (j (f64-vec-len b)))
+      (if (not (and (fx> i 0) (fx> j 0) (fx<= i (fx- 33554432 j)) (n/finite-vector? a) (n/finite-vector? b)))
+        (res/Err "Mann-Whitney: need nonempty finite samples within pooled size limit")
+        (let* ((tot (f64 (fx+ i j))) (prod (f64* (f64 i) (f64 j)))
+               (ps (pool-sorted-par a b))
+               (rank (u-ranks-idx (car ps) (cdr ps) 0 (fx+ i j) i 0 0.0 0.0))
+               (u (car rank)) (tie (cdr rank)) (tail (n/min-f u (f64- prod u))))
+          (cond
+            ((and (f64= tie 0.0) (or (fx<= i 8) (fx<= j 8))
+                  (not (f64> (f64* prod (f64+ tail 1.0)) 1000000.0)))
+             (let* ((k (f64->int tail)) (size (fx* (fx+ j 1) (fx+ k 1)))
+                    ((v !f64-vec) (n/fresh-f64 size)))
+               (outcome u (f64* 2.0 (u-dp (ones v (fx- size 1)) 1 1 i j k)) 0.0)))
+            (t (let ((var (f64* (f64/ prod 12.0)
+                            (f64- (f64+ tot 1.0) (f64/ tie (f64* tot (f64- tot 1.0)))))))
+                 (if (not (f64> var 0.0)) (outcome u 1.0 0.0)
+                   (outcome u (f64* 2.0 (d/normal-tail
+                     (f64/ (n/max-f 0.0 (f64- (f64- (f64* 0.5 prod) tail) 0.5)) (f64sqrt var)))) 0.0)))))))))
+
+  ;; Parallel two-sample KS test using 16-way sort-indices-par (100% bit-exact with ks-2sample).
+  (def ks-2sample-par ((a f64-vec) (b f64-vec)) -> (res/Result Test str)
+    (let* ((i (f64-vec-len a)) (j (f64-vec-len b)))
+      (if (not (and (fx> i 0) (fx> j 0) (fx<= i (fx- 33554432 j))
+                    (n/finite-vector? a) (n/finite-vector? b)))
+        (res/Err "KS: need nonempty finite samples within size limits")
+        (let* ((ps (pool-sorted-par a b))
                (gap (ks-distance-idx (car ps) (cdr ps) 0 (fx+ i j) i j 0 0 0))
                (prod (fx* i j)) (stat (f64/ (f64 gap) (f64 prod))))
           (cond

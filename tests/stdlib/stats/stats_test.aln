@@ -1,6 +1,7 @@
 ;;; Numerical pins from Python math, NumPy, and SciPy, plus optimizer and rejection tests.
 (import result :as res)
 (import stats.core :as s)
+(import stats.sample :as samp)
 (import num.optim :as o)
 (import stats.num :as n)
 
@@ -302,6 +303,170 @@
           (res/err-p (s/merge-moments (forge-put m 2 (f64/ 0.0 0.0)) m))
           (res/ok-p (s/merge-moments m m))))))
 
+;; Bit-exact equality for f64 values (including sign of zero).
+(def- bits-eq? ((a f64) (b f64)) -> bool (equal (f64->bits a) (f64->bits b)))
+
+;; Bit-exact equality for f64-vec pairs.
+(def- fvec-eq? ((a f64-vec) (b f64-vec) (i i64) (n0 i64)) -> bool
+  (or (fx>= i n0) (and (bits-eq? (f64-vec-ref a i) (f64-vec-ref b i)) (fvec-eq? a b (fx+ i 1) n0))))
+
+;; Exact equality for i32-vec pairs.
+(def- ivec-eq? ((a i32-vec) (b i32-vec) (i i64) (n0 i64)) -> bool
+  (or (fx>= i n0) (and (fx= (i32-vec-ref a i) (i32-vec-ref b i)) (ivec-eq? a b (fx+ i 1) n0))))
+
+;; Generates a deterministic f64-vec with ties and negative values for parallel parity testing.
+(def- par-gen-vec ((v !f64-vec) (i i64) (n0 i64) (s i64) (ties bool)) -> f64-vec
+  (if (fx>= i n0) v
+    (let* ((p (fxmod (fx* s 48271) 2147483647))
+           (q (if ties (fxmod p 64) (fxand p 65535)))
+           (x (f64/ (f64 (fx- q (if ties 32 32768))) (if ties 16.0 32768.0))))
+      (par-gen-vec (f64-vec-set v i x) (fx+ i 1) n0 p ties))))
+
+;; Exact error-message equality check for two Result values (enforces identical first-error order).
+(def- (same-err? a) ((r1 (res/Result a str)) (r2 (res/Result a str))) -> bool
+  (match r1
+    ((res/Err e1) (match r2 ((res/Err e2) (equal e1 e2)) ((res/Ok _) nil)))
+    ((res/Ok _) nil)))
+
+;; Exercises all stats.core parallel thresholds, edge cases, error ordering, and nested pmap-vec parity.
+(def- par-core-suite? () -> bool
+  (let* ((n1 9000)
+         (xs (par-gen-vec (n/fresh-f64 n1) 0 n1 12345 t))
+         (ys (par-gen-vec (n/fresh-f64 n1) 0 n1 67891 t))
+         (si-s (samp/sort-indices xs)) (si-p (samp/sort-indices-par xs))
+         (sp-s (unwrap (s/spearman xs ys))) (sp-p (unwrap (s/spearman-par xs ys)))
+         (a5 (par-gen-vec (n/fresh-f64 4500) 0 4500 11111 t))
+         (b5 (par-gen-vec (n/fresh-f64 4500) 0 4500 22222 t))
+         (mw-s (unwrap (s/mann-whitney-u a5 b5))) (mw-p (unwrap (s/mann-whitney-u-par a5 b5)))
+         (ks-s (unwrap (s/ks-2sample a5 b5))) (ks-p (unwrap (s/ks-2sample-par a5 b5)))
+         (xb (par-gen-vec (n/fresh-f64 256) 0 256 33333 nil))
+         (bt-s (unwrap (s/bootstrap-mean xb 256 77))) (bt-p (unwrap (s/bootstrap-mean-par xb 256 77)))
+         (xh (f64-vec-scale xb 1e200))
+         (bth-s (unwrap (s/bootstrap-mean xh 32 77))) (bth-p (unwrap (s/bootstrap-mean-par xh 32 77)))
+         (xm (par-gen-vec (n/fresh-f64 (fx* 512 16)) 0 (fx* 512 16) 44444 nil))
+         (pm-s (unwrap (s/pearson-matrix xm 512 16))) (pm-p (unwrap (s/pearson-matrix-par xm 512 16)))
+         (xo (par-gen-vec (n/fresh-f64 (fx* 4100 16)) 0 (fx* 4100 16) 55555 nil))
+         (yo (f64-vec-scale (par-gen-vec (n/fresh-f64 4100) 0 4100 99999 nil) -1.0))
+         (os (unwrap (s/ols xo yo 4100 16))) (op (unwrap (s/ols-par xo yo 4100 16)))
+         (rs (unwrap (s/ridge xo yo 4100 16 2.5))) (rp (unwrap (s/ridge-par xo yo 4100 16 2.5)))
+         (xo-h (f64-vec-scale xo 1e200)) (yo-h (f64-vec-scale yo 1e200))
+         (oh-s (unwrap (s/ols xo-h yo-h 4100 16))) (oh-p (unwrap (s/ols-par xo-h yo-h 4100 16)))
+         ;; Edge cases, NaN/Inf, singleton, empty, and dual-error order parity.
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (emp (f64-vec-make 0 0.0)) (one (f64-vec-make 1 1.0))
+         (badv (f64-vec-from-list (list 1.0 nan 3.0)))
+         (bad-pm (f64-vec-from-list (list 1.0 5.0 2.0 5.0 3.0 5.0)))
+         (errs-ok
+           (and (same-err? (s/spearman emp emp) (s/spearman-par emp emp))
+                (same-err? (s/spearman one one) (s/spearman-par one one))
+                (same-err? (s/spearman badv badv) (s/spearman-par badv badv))
+                (same-err? (s/mann-whitney-u emp one) (s/mann-whitney-u-par emp one))
+                (same-err? (s/ks-2sample badv (f64-vec-make 3 inf)) (s/ks-2sample-par badv (f64-vec-make 3 inf)))
+                (same-err? (s/bootstrap-mean emp 0 1) (s/bootstrap-mean-par emp 0 1))
+                (same-err? (s/bootstrap-mean xb 0 1) (s/bootstrap-mean-par xb 0 1))
+                (same-err? (s/bootstrap-mean xb 2000000 1) (s/bootstrap-mean-par xb 2000000 1))
+                (same-err? (s/bootstrap-mean badv 32 1) (s/bootstrap-mean-par badv 32 1))
+                (same-err? (s/pearson-matrix bad-pm 3 2) (s/pearson-matrix-par bad-pm 3 2))
+                (same-err? (s/ols bad-pm one 3 2) (s/ols-par bad-pm one 3 2))
+                (same-err? (s/ridge xo yo 4100 16 -1.0) (s/ridge-par xo yo 4100 16 -1.0))))
+         ;; Distinct per-slot nested pmap-vec parity check.
+         (nest (pmap-vec
+                 (lambda ((k i64)) -> f64
+                   (let* ((u (par-gen-vec (n/fresh-f64 1024) 0 1024 (fx+ 500 (fx* k 37)) t))
+                          (v (par-gen-vec (n/fresh-f64 1024) 0 1024 (fx+ 900 (fx* k 53)) t))
+                          (b (unwrap (s/bootstrap-mean-par u 64 (fx+ 10 k)))))
+                     (f64+ (unwrap (s/spearman-par u v)) (f64-vec-ref b 0))))
+                 (vec 0 1 2 3)))
+         (nest-ok
+           (and (not (bits-eq? (vec-ref nest 0) (vec-ref nest 1)))
+                (bits-eq? (vec-ref nest 0)
+                  (let* ((u (par-gen-vec (n/fresh-f64 1024) 0 1024 500 t))
+                         (v (par-gen-vec (n/fresh-f64 1024) 0 1024 900 t)))
+                    (f64+ (unwrap (s/spearman u v)) (f64-vec-ref (unwrap (s/bootstrap-mean u 64 10)) 0)))))))
+    (and (ivec-eq? si-s si-p 0 n1)
+         (bits-eq? sp-s sp-p)
+         (bits-eq? (s/test-statistic mw-s) (s/test-statistic mw-p))
+         (bits-eq? (s/test-pvalue mw-s) (s/test-pvalue mw-p))
+         (bits-eq? (s/test-statistic ks-s) (s/test-statistic ks-p))
+         (bits-eq? (s/test-pvalue ks-s) (s/test-pvalue ks-p))
+         (fvec-eq? bt-s bt-p 0 256)
+         (fvec-eq? bth-s bth-p 0 32)
+         (fvec-eq? pm-s pm-p 0 256)
+         (bits-eq? (s/linearmodel-intercept os) (s/linearmodel-intercept op))
+         (fvec-eq? (s/linearmodel-coefficients os) (s/linearmodel-coefficients op) 0 16)
+         (bits-eq? (s/linearmodel-intercept rs) (s/linearmodel-intercept rp))
+         (fvec-eq? (s/linearmodel-coefficients rs) (s/linearmodel-coefficients rp) 0 16)
+         (bits-eq? (s/linearmodel-intercept oh-s) (s/linearmodel-intercept oh-p))
+         (fvec-eq? (s/linearmodel-coefficients oh-s) (s/linearmodel-coefficients oh-p) 0 16)
+         errs-ok nest-ok)))
+
+;; Copies row-major x[rows x cols] into a fresh f64-vec overwriting column c with constant v.
+(def- with-col-const ((x f64-vec) (out !f64-vec) (rows i64) (cols i64) (c i64) (v f64) (i i64) (n0 i64)) -> f64-vec
+  (if (fx>= i n0) out
+    (let ((val (if (fx= (fxmod i cols) c) v (f64-vec-ref x i))))
+      (with-col-const x (f64-vec-set out i val) rows cols c v (fx+ i 1) n0))))
+
+;; Copies row-major x[rows x cols] into a fresh f64-vec replacing column dst with column src (rank deficient).
+(def- with-col-dup ((x f64-vec) (out !f64-vec) (rows i64) (cols i64) (src i64) (dst i64) (i i64) (n0 i64)) -> f64-vec
+  (if (fx>= i n0) out
+    (let* ((col (fxmod i cols))
+           (val (if (fx= col dst) (f64-vec-ref x (fx+ (fx- i col) src)) (f64-vec-ref x i))))
+      (with-col-dup x (f64-vec-set out i val) rows cols src dst (fx+ i 1) n0))))
+
+;; Checks per-replicate bootstrap extreme-range outlier preservation (at least one tiny replicate and one huge replicate).
+(def- boot-outlier-check ((v f64-vec) (i i64) (n0 i64) (tiny i64) (huge i64)) -> bool
+  (if (fx>= i n0) (and (fx> tiny 0) (fx> huge 0))
+    (let ((x (f64-vec-ref v i)))
+      (and (n/finite? x) (f64> x 0.0)
+           (boot-outlier-check v (fx+ i 1) n0
+             (if (and (f64> x 0.5e-100) (f64< x 2.0e-100)) (fx+ tiny 1) tiny)
+             (if (f64> x 1e305) (fx+ huge 1) huge))))))
+
+;; Counts how many adjacent bootstrap replicate means differ (verifies independent SplitMix64 streams).
+(def- count-distinct-adj ((v f64-vec) (i i64) (n0 i64) (acc i64)) -> i64
+  (if (fx>= i n0) acc
+    (count-distinct-adj v (fx+ i 1) n0
+      (if (bits-eq? (f64-vec-ref v i) (f64-vec-ref v (fx- i 1))) acc (fx+ acc 1)))))
+
+;; Deep R2 parity & mutant-killing tests for stats.core parallel kernels (bootstrap scaling/SplitMix64, spearman 512..8192,
+;; singular ols-par normal & scaled, pearson-matrix-par constant columns & multi-row work-split boundaries).
+(def- par-core-deep? () -> bool
+  (let* (;; 1. Bootstrap outlier per-replicate scaling: 127 lanes of 1e-100 + 1 lane of 1e308.
+         (xout (f64-vec-set (f64-vec-make 128 1e-100) 127 1e308))
+         (bo-s (unwrap (s/bootstrap-mean xout 256 42)))
+         (bo-p (unwrap (s/bootstrap-mean-par xout 256 42)))
+         ;; Independent SplitMix64 streams with negative seed on distinct values.
+         (xind (par-gen-vec (n/fresh-f64 256) 0 256 77777 nil))
+         (bi-s (unwrap (s/bootstrap-mean xind 256 -42)))
+         (bi-p (unwrap (s/bootstrap-mean-par xind 256 -42)))
+         (boot-ok (and (fvec-eq? bo-s bo-p 0 256)
+                       (boot-outlier-check bo-p 0 256 0 0)
+                       (fvec-eq? bi-s bi-p 0 256)
+                       (fx> (count-distinct-adj bi-p 1 256 0) 200)))
+         ;; 2. Spearman par-let range [512, 8192).
+         (u1 (par-gen-vec (n/fresh-f64 1024) 0 1024 31337 t))
+         (v1 (par-gen-vec (n/fresh-f64 1024) 0 1024 41443 t))
+         (sp-mid-ok (bits-eq? (unwrap (s/spearman u1 v1)) (unwrap (s/spearman-par u1 v1))))
+         ;; 3. ols-par singular design (normal scale + extreme 1e200 scaled path).
+         (xbase (par-gen-vec (n/fresh-f64 (fx* 4100 16)) 0 (fx* 4100 16) 81818 nil))
+         (xsing (with-col-dup xbase (n/fresh-f64 (fx* 4100 16)) 4100 16 0 15 0 (fx* 4100 16)))
+         (ysing (par-gen-vec (n/fresh-f64 4100) 0 4100 91919 nil))
+         (xsing-h (f64-vec-scale xsing 1e200))
+         (ysing-h (f64-vec-scale ysing 1e200))
+         (sing-ok (and (same-err? (s/ols xsing ysing 4100 16) (s/ols-par xsing ysing 4100 16))
+                       (same-err? (s/ols xsing-h ysing-h 4100 16) (s/ols-par xsing-h ysing-h 4100 16))))
+         ;; 4. pearson-matrix-par multi-row split boundaries (512 x 24, 512 x 32) + high constant column rejection.
+         (xm24 (par-gen-vec (n/fresh-f64 (fx* 512 24)) 0 (fx* 512 24) 24242 nil))
+         (pm24-s (unwrap (s/pearson-matrix xm24 512 24)))
+         (pm24-p (unwrap (s/pearson-matrix-par xm24 512 24)))
+         (xm32 (par-gen-vec (n/fresh-f64 (fx* 512 32)) 0 (fx* 512 32) 32323 nil))
+         (pm32-s (unwrap (s/pearson-matrix xm32 512 32)))
+         (pm32-p (unwrap (s/pearson-matrix-par xm32 512 32)))
+         (xm-bad (with-col-const xm24 (n/fresh-f64 (fx* 512 24)) 512 24 19 7.0 0 (fx* 512 24)))
+         (pm-ok (and (fvec-eq? pm24-s pm24-p 0 (fx* 24 24))
+                     (fvec-eq? pm32-s pm32-p 0 (fx* 32 32))
+                     (same-err? (s/pearson-matrix xm-bad 512 24) (s/pearson-matrix-par xm-bad 512 24)))))
+    (and boot-ok sp-mid-ok sing-ok pm-ok)))
+
 ;; Runs the strict zero-capabilities statistics and optimizer checks.
 (def main () -> str
   (let ((x (f64-vec-from-list (list 1.0 4.0 2.0 1.0 8.0 3.0 0.0 7.0)))
@@ -315,4 +480,6 @@
       ((not (dist-accuracy-regress?)) (error "distribution accuracy regressions"))
       ((not (extreme-scale-regress?)) (error "extreme scale regressions"))
       ((not (forged-moments-regress?)) (error "forged moments regressions"))
+      ((not (par-core-suite?)) (error "parallel stats.core suite"))
+      ((not (par-core-deep?)) (error "parallel stats.core deep parity suite"))
       (t "ALL_TESTS_PASSED"))))
