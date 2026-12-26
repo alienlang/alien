@@ -1,0 +1,9 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/jni_leaf/jni_leaf_s_1_test.aln -- Shard 1 of 8 of jni_leaf_s_suite.aln: one slice of the leaf mutants, chosen by catalog index.
+;;; The directory runner runs the shards beside each other, with its own process groups and deadlines.
+;;; Running jni_leaf_s_suite.aln without --shard still does the whole suite in order.
+
+(import jni_leaf_s_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec) (w/run-shard 1))

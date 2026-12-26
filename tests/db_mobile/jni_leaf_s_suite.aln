@@ -1,14 +1,144 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/jni_leaf_s_test.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
+;;; tests/db_mobile/jni_leaf_s_suite.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
 ;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
 ;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N, 12P,
 ;;; 12X, 13G, 13M, 13O, 13V, 18AA).
+;;;
+;;; Run without arguments this is the whole suite, in order. The wired jni_leaf/jni_leaf_s_<k>_test.aln suites
+;;; each ask for one --shard k/8 instead, which lets the directory runner put the shards beside each
+;;; other and keeps every process, deadline and exit status under the runner that already handles them.
 
 (import sh :as sh)
 (import str :as s)
 (import jni_leaf_s_fixtures :as jf)
 (import jni_mutants :as mutants)
+
+;; Which shard this process is, as (k . n). Shard 0 of 1 means the whole suite, which is what
+;; running this file without --shard does. Shard 0 owns the targets, disassembly, C99 headers, real shared
+;; library, version script and JVM. The last shard owns the unit run, sanitizers and Valgrind. The
+;; shards between them divide the mutants by index, so catalog groups with different failure points
+;; spread across shards instead of landing on one. Nothing here runs in parallel: the directory
+;; runner already owns process groups, deadlines and failure reports, and it runs the shard suites
+;; beside each other.
+(type Shard (pair i64 i64))
+
+;; How many shards the wired suites use.
+(def- shard-count () -> i64 8)
+
+;; What a shard does, for its verdict line: "all", "so", "mutants" or "unit".
+(def- shard-kind ((sh Shard)) -> str
+  (cond ((fx= (cdr sh) 1) "all")
+        ((fx= (car sh) 0) "so")
+        ((fx= (car sh) (fx- (cdr sh) 1)) "unit")
+        (t "mutants")))
+
+;; The shard that owns mutant i of n shards. One shard owns everything, which is direct mode.
+(def- mutant-shard ((i i64) (n i64)) -> i64 (if (fx= n 1) 0 (fx+ 1 (fxmod i (fx- n 2)))))
+
+;; Every named leg with the shard that owns it. Setup a shard repeats for itself, such as compiling
+;; the host leaves or the unit object, isn't a leg and isn't reported as one.
+(def- leg-shards ((n i64)) -> (list (pair str i64))
+  (list (cons "targets" 0) (cons "disasm" 0) (cons "c99" 0) (cons "so" 0) (cons "version-script" 0)
+        (cons "jvm" 0) (cons "unit" (fx- n 1)) (cons "asan" (fx- n 1)) (cons "valgrind" (fx- n 1))))
+
+;; The shard in the table that owns a leg, or -1 for a name the table doesn't have.
+(def- leg-owner ((legs (list (pair str i64))) (name str)) -> i64
+  (cond ((null legs) -1)
+        ((equal (car (car legs)) name) (cdr (car legs)))
+        (t (leg-owner (cdr legs) name))))
+
+;; Legs of shard k, in table order.
+(def- shard-legs ((legs (list (pair str i64))) (k i64)) -> (list str)
+  (cond ((null legs) nil)
+        ((fx= (cdr (car legs)) k) (cons (car (car legs)) (shard-legs (cdr legs) k)))
+        (t (shard-legs (cdr legs) k))))
+
+;; Mutant work items of shard k, in catalog order.
+(def- shard-mutant-items ((k i64) (n i64) (i i64) (total i64)) -> (list str)
+  (cond ((fx>= i total) nil)
+        ((fx= (mutant-shard i n) k)
+         (cons (cat "mutant:" (str i)) (shard-mutant-items k n (fx+ i 1) total)))
+        (t (shard-mutant-items k n (fx+ i 1) total))))
+
+;; The ordered work of shard k of n. This list is the only plan: the executor below walks exactly it,
+;; and the coverage check compares this same function across shards, so a checked plan that isn't the
+;; running plan can't exist here.
+(def- work-items ((k i64) (n i64)) -> (list str)
+  (append (shard-legs (leg-shards n) k) (shard-mutant-items k n 0 (len (mutants/leaf-cases)))))
+
+;; Mutant items 0 through total-1, for the pinned expectation.
+(def- mutant-items ((i i64) (total i64)) -> (list str)
+  (if (fx>= i total) nil (cons (cat "mutant:" (str i)) (mutant-items (fx+ i 1) total))))
+
+;; Everything the suite must do, pinned independently of the assignment above. Renaming or dropping a
+;; leg in the table, or growing the mutant catalog without saying so here, fails the coverage check.
+(def- expected-items () -> (list str)
+  (append (list "targets" "disasm" "c99" "so" "version-script" "jvm" "unit" "asan" "valgrind")
+          (mutant-items 0 224)))
+
+;; Count how often each item appears.
+(def- count-items ((xs (list str)) (acc (map str i64))) -> (map str i64)
+  (if (null xs) acc (count-items (cdr xs) (put acc (car xs) (fx+ (get-or acc (car xs) 0) 1)))))
+
+;; True when counts holds every expected item exactly once and nothing else.
+(def- exact-items-p ((counts (map str i64)) (xs (list str))) -> bool
+  (cond ((null xs) (fx= (len counts) (len (expected-items))))
+        ((fx= (get-or counts (car xs) 0) 1) (exact-items-p counts (cdr xs)))
+        (t nil)))
+
+;; Every work item the shards claim between them, shard by shard.
+(def- claimed-items ((k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= k n) acc (claimed-items (fx+ k 1) n (append acc (work-items k n)))))
+
+;; True when no mutant sits on a leg shard. The executor would run it there, but the leg shards already
+;; carry the engine build and Valgrind, so that assignment isn't the design and shouldn't pass quietly.
+(def- mutants-placed-p ((xs (list str)) (k i64) (n i64)) -> bool
+  (or (null xs) (fx= n 1)
+      (and (or (not (s/starts-with (car xs) "mutant:"))
+               (and (fx> k 0) (fx< k (fx- n 1))))
+           (mutants-placed-p (cdr xs) k n))))
+
+;; True when every shard's mutants are placed as designed.
+(def- placement-ok-p ((k i64) (n i64)) -> bool
+  (or (fx>= k n) (and (mutants-placed-p (work-items k n) k n) (placement-ok-p (fx+ k 1) n))))
+
+;; True when legs that share one build stay together, on a real shard.
+(def- bundle-ok-p ((n i64) (names (list str))) -> bool
+  (and (fx>= (leg-owner (leg-shards n) (car names)) 0) (fx< (leg-owner (leg-shards n) (car names)) n)
+       (or (null (cdr names))
+           (and (fx= (leg-owner (leg-shards n) (car names)) (leg-owner (leg-shards n) (cadr names)))
+                (bundle-ok-p n (cdr names))))))
+
+;; True when n shards together do exactly the pinned work, once each.
+(def- coverage-ok-p ((n i64)) -> bool
+  (and (exact-items-p (count-items (claimed-items 0 n nil) (make-map)) (expected-items))
+       (placement-ok-p 0 n)
+       (bundle-ok-p n (list "targets" "disasm" "c99" "so" "version-script" "jvm"))
+       (bundle-ok-p n (list "unit" "asan" "valgrind"))))
+
+;; Prove the shards cover the suite exactly once, for this shard count and for the wired one. Direct
+;; mode doesn't need the wrapper folder, because the runner checks that folder from outside it.
+(def- check-shard-coverage ((n i64)) -> i64 !io
+  (if (and (fx= (len (mutants/leaf-cases)) 224)
+           (equal (work-items 0 1) (expected-items))
+           (coverage-ok-p n)
+           (coverage-ok-p (shard-count)))
+    0
+    (progn (print-err "[FAIL] jni_leaf_s_test: the shards don't cover the pinned legs and 224 mutants exactly once") -1)))
+
+;; Parse --shard k/n, or nil without the option. Anything else is an error rather than a quiet full run.
+(def- parse-shard ((args (list str))) -> (? Shard)
+  (cond
+    ((null args) (cons 0 1))
+    ((and (fx= (len args) 2) (equal (car args) "--shard"))
+     (let ((parts (s/split-str (cadr args) "/")))
+       (if (not (fx= (len parts) 2))
+         nil
+         (let* ((k (if (equal (car parts) "0") 0 (s/parse-pos-int (car parts))))
+                (n (s/parse-pos-int (cadr parts))))
+           (if (and (not (null k)) (not (null n)) (< n 1000) (< k n) (or (> n 2) (= n 1))) (cons k n) nil)))))
+    (t nil)))
 
 ;; Walk upward from `dir` looking for `lib/db_mobile/adm_jni_leaf_s.aln`.
 (def- find-root-up ((dir (? str))) -> (? str) !fs-ro
@@ -248,8 +378,8 @@
                (progn (print-err "[FAIL] ld.lld accepted an undefined JNI_OnLoad version-script entry") -1))
               (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 34 JNI exports only)") 0)))))))))
 
-;; Build real libaliendb_mobile.so without --version-script, audit 0 JUMP_SLOT & 0 dynsym, and run -Xcheck:jni JVM when JDK is present.
-(def- run-real-so-and-jvm ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64
+;; Build real libaliendb_mobile.so without --version-script and audit 0 JUMP_SLOT & 0 dynsym.
+(def- build-real-so ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64
   (!io !fs !fs-ro !exec)
   (let* ((jdk (find-jdk))
          (sinc (sh/path-join wd "scratch_jni"))
@@ -310,21 +440,25 @@
                r7)))
     (if (not (fx= (at r8 0) 0))
       (progn (print-err (cat "[FAIL] real libaliendb_mobile.so build:\n" (at r8 1) (at r8 2))) -1)
-      (let* ((re (find-tool "readelf"))
-             (vrc (if (null re)
-                    (progn (print "[SKIP] jni_leaf_s_test (.so visibility): readelf not found") 1)
-                    (let ((vr (verify-so-visibility re so "libaliendb_mobile.so")))
-                      (if (fx= vr 0) (print "[OK] jni_leaf_s_test (real -shared -fPIC .so: 0 JUMP_SLOT & 0 exported adm_jni_s_*)") 0)
-                      vr)))
-             (vsc (if (fx< vrc 0) -1 (check-version-script-link
-                                      root wd (list eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o shleaf-o sp-o co-o jn-o))))
-             (lrc (if (fx< vsc 0) -1 (fx+ vrc vsc))))
-        (cond
-          ((fx< lrc 0) -1)
-          ((null jdk)
-           (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): javac/java/jni.h not found") (fx+ lrc 1)))
-          (t (let ((jrc (run-jvm-e2e wd (at jdk 0) (at jdk 1))))
-               (if (fx< jrc 0) -1 (fx+ lrc jrc)))))))))
+      (let ((re (find-tool "readelf")))
+        (if (null re)
+          (progn (print "[SKIP] jni_leaf_s_test (.so visibility): readelf not found") 1)
+          (let ((vr (verify-so-visibility re so "libaliendb_mobile.so")))
+            (if (fx= vr 0) (print "[OK] jni_leaf_s_test (real -shared -fPIC .so: 0 JUMP_SLOT & 0 exported adm_jni_s_*)") 0)
+            vr))))))
+
+;; The objects build-real-so left in the work directory, in link order.
+(def- so-objects ((wd str) (jleaf-o str) (shleaf-o str)) -> (list str)
+  (list (sh/path-join wd "eng.o") (sh/path-join wd "hc.o") (sh/path-join wd "cleaf.o")
+        (sh/path-join wd "sleaf.o") (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "core_s.o")
+        jleaf-o shleaf-o (sh/path-join wd "sp.o") (sh/path-join wd "core.o") (sh/path-join wd "jni.o")))
+
+;; Run the live -Xcheck:jni JVM classes, or skip them when there's no JDK.
+(def- run-jvm-leg ((wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((jdk (find-jdk)))
+    (if (null jdk)
+      (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): javac/java/jni.h not found") 1)
+      (run-jvm-e2e wd (at jdk 0) (at jdk 1)))))
 
 ;; Unit test C source part 1: header parity, legacy argument oracles, UTF-8, and bridge idents.
 (def- unit-c-part1 ((emit-hdr str) (emit-hdr2 str)) -> str
@@ -823,10 +957,15 @@
 (def- unit-c-part7-edges () -> str
   (cat
     "/* Print the failing step of a scripted handle-table scenario; returns ok. */\n"
-    "static int tab_ok(int step, int ok, int64_t got) {\n"
+    "static int tab_ok_print(int step, int ok, int64_t got) {\n"
     "  if (!ok) fprintf(stderr, \"TABLE step=%d got=%lld\\n\", step, (long long)got);\n"
     "  return ok;\n"
     "}\n"
+    "/* Evaluate the check, and the slot op in it, before got. C leaves the order of function arguments\n"
+    "   unspecified, so got used to read io[1] before the op wrote it on some compilers: the saturated\n"
+    "   owner mutants at step 9 printed the stale 7 from step 7 instead of the 0 the op had just stored. */\n"
+    "static int g_tab_ok;\n"
+    "#define tab_ok(step, ok, got) (g_tab_ok = (ok), tab_ok_print((step), g_tab_ok, (got)))\n"
     "/* Fail-closed entry: short tables, invalid ops and missing outputs return 0 for ops 1 and 3, else -1. */\n"
     "static int test_slot_edges(void) {\n"
     "  static const LeafTab zero;\n"
@@ -1743,159 +1882,306 @@
           (line-match-p (cdr lines) want digits)))))
 
 ;; Relink one mutated leaf with its unmodified peer. Require the raw check ID, complete failure line and diagnostic.
-(def- run-leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (unit-o str) (objs (vec str))
-                        (leaves (vec str)) (ms (list (vec str))) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
-  (if (null ms)
-    0
-    (let* ((m (car ms))
-           (stem (cat wd "/mut_" (str idx)))
-           (code (at m 2))
-           (lib (and (fx> (len m) 4) (equal (at m 4) "lib")))
-           (txt (read-file (at leaves (if lib 0 1))))
-           (msrc (cat stem ".aln"))
-           (mobj (cat stem ".o"))
-           (mbin stem)
-           (mut (s/replace-all txt (at m 0) (at m 1)))
-           (_ (write-file msrc mut))
-           (rc (if (equal mut txt)
-                 (list 1 "" (cat "mutant pattern not found: " (at m 0)))
-                 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" msrc
-                                    "--out-obj" mobj) "")))
-           (rl (if (fx= (at rc 0) 0)
-                 (sh/exec-cmd (list cc unit-o (at objs (if lib 1 0)) mobj "-o" mbin) "")
-                 rc))
-           (rr (if (fx= (at rl 0) 0) (sys-exec (list mbin) "") (list -1 "" (at rl 2))))
-           (lines (s/split-char (at rr 2) "\n")))
-      (if (and (fx> (at rr 0) 0) (or (fx< (at rr 0) 124) (fx> (at rr 0) 127))
-               (equal (str (at rr 0)) code) (line-match-p lines (cat "UNIT FAIL " code " line ") t)
-               (or (equal (at m 3) "") (line-match-p lines (at m 3) nil)))
-        (progn
-          (print (cat "[OK] jni_leaf_s_test mutant killed: `"
-                      (s/replace-all (if (equal (at m 1) "") (cat "delete " (at m 0)) (at m 1)) "\n" " ") "` -> exit "
-                      code))
-          (run-leaf-mutants alien cc htgt wd unit-o objs leaves (cdr ms) (fx+ idx 1)))
-        (progn
-          (print-err (cat "[FAIL] jni_leaf_s_test mutant `" (at m 1) "` expected exit " code " + UNIT FAIL " code
-                          " + " (at m 3)
-                          ", got exit " (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
-          -1)))))
+(def- run-one-mutant ((ctx (map str str)) (m (vec str)) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wd (get ctx "wd")) (cc (get ctx "cc")) (htgt (get ctx "htgt"))
+         (stem (cat wd "/mut_" (str idx)))
+         (code (at m 2))
+         (lib (and (fx> (len m) 4) (equal (at m 4) "lib")))
+         (leaves (vec (get ctx "src") (get ctx "src2")))
+         (objs (vec (get ctx "obj") (get ctx "obj2")))
+         (txt (read-file (at leaves (if lib 0 1))))
+         (msrc (cat stem ".aln"))
+         (mobj (cat stem ".o"))
+         (mbin stem)
+         (mut (s/replace-all txt (at m 0) (at m 1)))
+         (_ (write-file msrc mut))
+         (rc (if (equal mut txt)
+               (list 1 "" (cat "mutant pattern not found: " (at m 0)))
+               (sh/exec-cmd (list (get ctx "alien") "--alien-s" "--hidden" "--target" htgt "-O2" "--file" msrc
+                                  "--out-obj" mobj) "")))
+         (rl (if (fx= (at rc 0) 0)
+               (sh/exec-cmd (list cc (get ctx "unit-o") (at objs (if lib 1 0)) mobj "-o" mbin) "")
+               rc))
+         (rr (if (fx= (at rl 0) 0) (sys-exec (list mbin) "") (list -1 "" (at rl 2))))
+         (lines (s/split-char (at rr 2) "\n")))
+    (if (and (fx> (at rr 0) 0) (or (fx< (at rr 0) 124) (fx> (at rr 0) 127))
+             (equal (str (at rr 0)) code) (line-match-p lines (cat "UNIT FAIL " code " line ") t)
+             (or (equal (at m 3) "") (line-match-p lines (at m 3) nil)))
+      (progn
+        (print (cat "[OK] jni_leaf_s_test mutant killed: `"
+                    (s/replace-all (if (equal (at m 1) "") (cat "delete " (at m 0)) (at m 1)) "\n" " ") "` -> exit "
+                    code))
+        0)
+      (progn
+        (print-err (cat "[FAIL] jni_leaf_s_test mutant `" (at m 1) "` expected exit " code " + UNIT FAIL " code
+                        " + " (at m 3)
+                        ", got exit " (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+        -1))))
 
-;; Run C99/C11 header parity, real .so + JVM -Xcheck:jni, and O2 + ASan/UBSan + Valgrind unit runs.
-(def- run-host-checks ((root str) (wd str) (hdr str) (hdr2 str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((htgt (host-target)))
-    (if (equal htgt "")
-      (progn (print "[SKIP] jni_leaf_s_test (host C11 checks): unsupported host target") 1)
-      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
-        (let* ((inc-core (sh/path-join root "ext/db_mobile/core"))
-               (inc-and (sh/path-join root "ext/db_mobile/android"))
-               (obj (sh/path-join wd (cat "adm_jni_leaf_s_" htgt ".o")))
-               (obj2 (sh/path-join wd (cat "adm_jni_shell_leaf_s_" htgt ".o")))
-               (c99-1 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"
-                                         hdr) ""))
-               (c99 (if (fx= (at c99-1 0) 0)
-                      (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"
-                                         hdr2) "")
-                      c99-1))
-               (r-jvm (if (fx= (at c99 0) 0) (run-real-so-and-jvm root wd cc htgt obj obj2) -1))
-               (src (sh/path-join wd "adm_jni_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part4)
-                                       (unit-bytes-post) (unit-c-part5)
-                                       (unit-c-part7-utf8) (unit-c-part7-slot) (unit-c-part7-edges)
-                                       (unit-c-part7-exhaust) (unit-c-part7-null) (unit-c-part8-jstr)
-                                       (unit-cleanup) (unit-c-part2))))
-               (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
-               ;; One -O2 unit object serves this run and every mutant, which only relinks it.
-               (unit-o (sh/path-join wd "adm_jni_leaf_unit.o"))
-               (u-o2 (if (fx>= r-jvm 0)
-                       (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                          (cat "-I" inc-core) (cat "-I" inc-and) "-c" src "-o" unit-o) "")
-                       (list 1 "" "")))
-               (c-o2 (if (fx= (at u-o2 0) 0) (sh/exec-cmd (list cc unit-o obj obj2 "-o" b-o2) "") u-o2))
-               (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
-               (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
-               (pin (sh/getenv "ALIEN_ML_SAN_CC"))
-               (san-cc (if (or (null pin) (equal pin "")) cc (or (sh/which pin) pin)))
-               (r-san
-                 (if (fx= (at e-o2 0) 0)
-                   (cond
-                     ((and (sh/exec-p san-cc) (probe-san san-cc wd san-fl))
-                      (let* ((b-s (sh/path-join wd "adm_jni_leaf_unit_asan"))
-                             (cs (sh/exec-cmd (append (list san-cc "-std=c11" "-O2" "-Wall" "-Wextra"
-                                                            "-Werror" "-Wpedantic"
-                                                            (cat "-I" inc-core) (cat "-I" inc-and))
-                                                      (append san-fl (list src obj obj2 "-o" b-s))) "")))
-                        (if (fx= (at cs 0) 0)
-                          (let ((es (sh/exec-cmd (list b-s) "")))
-                            (if (fx= (at es 0) 0)
-                              (progn (print "[OK] jni_leaf_s_test (ASan + UBSan)") 0)
-                              (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
-                          (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1))))
-                     ((and pin (not (equal pin "")))
-                      (progn (print-err (cat "[FAIL] ASan+UBSan probe: ALIEN_ML_SAN_CC=" pin)) -1))
-                     (t
-                      (progn (print "[SKIP] jni_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1)))
-                   -1))
-               (r-vg (if (fx>= r-san 0)
-                       (if-some (vg (find-tool "valgrind"))
-                         (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
-                           (if (fx= (at ev 0) 0)
-                             (progn (print "[OK] jni_leaf_s_test (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
-                             (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
-                         (progn (print "[SKIP] jni_leaf_s_test (Valgrind): valgrind not found") 1))
-                       -1))
-               (r-mut (if (fx>= r-vg 0)
-                        (run-leaf-mutants (sh/path-join root "build/alien") cc htgt wd unit-o (vec obj obj2)
-                                          (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
-                                               (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
-                                          (mutants/leaf-cases) 0)
-                        -1)))
-          (cond
-            ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
-            ((fx< r-jvm 0) -1)
-            ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
-            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-mut 0)) -1)
-            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-jvm (fx+ r-san r-vg))))))
-        (progn (print "[SKIP] jni_leaf_s_test (host C11 checks): no C compiler found") 1)))))
+;; Compile one host leaf and its header, for a shard that doesn't own the target audit.
+(def- setup-host-leaf ((alien str) (src str) (stem str) (wd str) (hdr str) (htgt str)) -> any !exec
+  (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                     "--emit-header" hdr "--file" src
+                     "--out-obj" (sh/path-join wd (cat stem "_" htgt ".o"))) ""))
 
-;; Entry point: verify 4 ELF64 targets, AArch64 disasm, C99/C11 header parity, real .so + JVM, ASan/UBSan, Valgrind.
+;; Compile the two host leaves and their headers. This is setup rather than a leg, so it prints nothing
+;; unless it fails, and the audit itself stays in shard 0.
+(def- setup-host-leaves ((ctx (map str str))) -> i64 (!io !exec)
+  (let* ((a (setup-host-leaf (get ctx "alien") (get ctx "src") "adm_jni_leaf_s" (get ctx "wd") (get ctx "hdr") (get ctx "htgt")))
+         (b (if (fx= (at a 0) 0)
+              (setup-host-leaf (get ctx "alien") (get ctx "src2") "adm_jni_shell_leaf_s" (get ctx "wd") (get ctx "hdr2") (get ctx "htgt")) a)))
+    (if (fx= (at b 0) 0) 0
+      (progn (print-err (cat "[FAIL] jni_leaf_s_test host leaf setup:\n" (at b 1) (at b 2))) -1))))
+
+;; One item's result: code, whether it was skipped outright, skip count, new state and unit output.
+(def- item-result ((code i64) (skipped bool) (skips i64) (state (map str i64)) (unit-out str)) -> (vec any)
+  (vec code skipped skips state unit-out))
+
+;; Make sure the host leaves exist, compiling them when this shard didn't run the target audit.
+(def- ensure-leaves ((ctx (map str str)) (state (map str i64))) -> (pair i64 (map str i64)) (!io !exec)
+  (if (fx= (get-or state "leaves" 0) 1)
+    (cons 0 state)
+    (let ((rc (setup-host-leaves ctx))) (cons rc (if (fx< rc 0) state (put state "leaves" 1))))))
+
+;; Write the unit driver and compile its -O2 object once. The clean run and every mutant relink it.
+(def- ensure-unit-o ((ctx (map str str)) (state (map str i64))) -> (pair i64 (map str i64))
+    (!io !fs !exec)
+  (if (fx= (get-or state "unit-o" 0) 1)
+    (cons 0 state)
+    (let* ((hdr (get ctx "hdr")) (hdr2 (get ctx "hdr2"))
+           (_ (write-file (get ctx "unit-src")
+                          (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part4)
+                               (unit-bytes-post) (unit-c-part5)
+                               (unit-c-part7-utf8) (unit-c-part7-slot) (unit-c-part7-edges)
+                               (unit-c-part7-exhaust) (unit-c-part7-null) (unit-c-part8-jstr)
+                               (unit-cleanup) (unit-c-part2))))
+           (r (sh/exec-cmd (list (get ctx "cc") "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                 (get ctx "inc-core") (get ctx "inc-and") "-c" (get ctx "unit-src")
+                                 "-o" (get ctx "unit-o")) "")))
+      (if (fx= (at r 0) 0)
+        (cons 0 (put state "unit-o" 1))
+        (progn (print-err (cat "[FAIL] unit O2:\n" (at r 1) (at r 2))) (cons -1 state))))))
+
+;; Link the clean unit driver once, for the unit and Valgrind legs.
+(def- ensure-unit-bin ((ctx (map str str)) (state (map str i64))) -> (pair i64 (map str i64))
+    (!io !fs !exec)
+  (let ((ready (ensure-unit-o ctx state)))
+    (cond ((fx< (car ready) 0) ready)
+          ((fx= (get-or (cdr ready) "unit-bin" 0) 1) ready)
+          (t (let ((r (sh/exec-cmd (list (get ctx "cc") (get ctx "unit-o") (get ctx "obj") (get ctx "obj2")
+                                         "-o" (get ctx "unit-bin")) "")))
+               (if (fx= (at r 0) 0)
+                 (cons 0 (put (cdr ready) "unit-bin" 1))
+                 (progn (print-err (cat "[FAIL] unit O2:\n" (at r 1) (at r 2))) (cons -1 (cdr ready)))))))))
+
+;; Audit both leaves on all four targets.
+(def- run-targets-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
+    (!io !fs-ro !exec)
+  (let* ((nm (find-tool "nm"))
+         (_ (if (null nm) (print "[SKIP] jni_leaf_s_test (ELF 0 UND): nm not found") 0))
+         (specs (list (vec "x86-64-linux" nil 62)
+                      (vec "aarch64-linux" nil 183)
+                      (vec "aarch64-linux-android" (list "--android-api" "28") 183)
+                      (vec "x86-64-linux-android" (list "--android-api" "28") 62)))
+         (a (run-target-specs (get ctx "alien") (get ctx "src") "adm_jni_leaf_s" (get ctx "wd") (get ctx "hdr") nm specs t 0))
+         (b (if (fx>= a 0)
+              (run-target-specs (get ctx "alien") (get ctx "src2") "adm_jni_shell_leaf_s" (get ctx "wd") (get ctx "hdr2") nm specs t a)
+              -1)))
+    (item-result (if (fx< b 0) -1 0) nil (if (fx< b 0) 0 b) (put state "leaves" 1) unit-out)))
+
+;; Turn a leg code of -1 fail, 0 ran or 1 skipped into an item result.
+(def- leg-result ((code i64) (state (map str i64)) (unit-out str)) -> (vec any)
+  (item-result (if (fx< code 0) -1 0) (fx= code 1) (if (fx> code 0) code 0) state unit-out))
+
+;; Check both emitted headers as C99.
+(def- run-c99-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any) (!io !exec)
+  (let* ((one (sh/exec-cmd (list (get ctx "cc") "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                 "-fsyntax-only" "-x" "c" (get ctx "hdr")) ""))
+         (r (if (fx= (at one 0) 0)
+              (sh/exec-cmd (list (get ctx "cc") "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                 "-fsyntax-only" "-x" "c" (get ctx "hdr2")) "")
+              one)))
+    (if (fx= (at r 0) 0)
+      (item-result 0 nil 0 state unit-out)
+      (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at r 2))) (item-result -1 nil 0 state unit-out)))))
+
+;; Run the clean unit driver, keeping its verdict line for the end of the suite.
+(def- run-unit-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
+    (!io !fs !exec)
+  (let ((ready (ensure-unit-bin ctx state)))
+    (if (fx< (car ready) 0)
+      (item-result -1 nil 0 (cdr ready) unit-out)
+      (let ((r (sh/exec-cmd (list (get ctx "unit-bin")) "")))
+        (if (fx= (at r 0) 0)
+          (item-result 0 nil 0 (cdr ready) (s/trim (at r 1)))
+          (progn (print-err (cat "[FAIL] unit O2:\n" (at r 1) (at r 2)))
+                 (item-result -1 nil 0 (cdr ready) unit-out)))))))
+
+;; Build and run the sanitizer driver, or skip it when the runtime isn't usable.
+(def- run-asan-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
+    (!io !fs !exec)
+  (let ((ready (ensure-unit-o ctx state)))
+    (if (fx< (car ready) 0)
+      (item-result -1 nil 0 (cdr ready) unit-out)
+      (let* ((st (cdr ready)) (wd (get ctx "wd"))
+             (flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+             (pin (sh/getenv "ALIEN_ML_SAN_CC"))
+             (san-cc (if (or (null pin) (equal pin "")) (get ctx "cc") (or (sh/which pin) pin))))
+        (cond
+          ((and (sh/exec-p san-cc) (probe-san san-cc wd flags))
+           (let* ((bin (sh/path-join wd "adm_jni_leaf_unit_asan"))
+                  (cs (sh/exec-cmd (append (list san-cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                                 (get ctx "inc-core") (get ctx "inc-and"))
+                                           (append flags (list (get ctx "unit-src") (get ctx "obj") (get ctx "obj2") "-o" bin))) "")))
+             (cond ((not (fx= (at cs 0) 0))
+                    (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) (item-result -1 nil 0 st unit-out)))
+                   (t (let ((es (sh/exec-cmd (list bin) "")))
+                        (if (fx= (at es 0) 0)
+                          (progn (print "[OK] jni_leaf_s_test (ASan + UBSan)") (item-result 0 nil 0 st unit-out))
+                          (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2)))
+                                 (item-result -1 nil 0 st unit-out))))))))
+          ((and pin (not (equal pin "")))
+           (progn (print-err (cat "[FAIL] ASan+UBSan probe: ALIEN_ML_SAN_CC=" pin)) (item-result -1 nil 0 st unit-out)))
+          (t (progn (print "[SKIP] jni_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable")
+                    (item-result 0 t 1 st unit-out))))))))
+
+;; Run Valgrind without an inherited debuginfod server, or skip it when Valgrind is missing.
+(def- run-valgrind-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
+    (!io !fs !exec)
+  (let ((ready (ensure-unit-bin ctx state)))
+    (if (fx< (car ready) 0)
+      (item-result -1 nil 0 (cdr ready) unit-out)
+      (if-some (vg (find-tool "valgrind"))
+        ;; DEBUGINFOD_URLS is dropped here: an inherited server that a container can't reach makes
+        ;; debuginfod-find wait minutes for debug info this check never needs.
+        (let ((ev (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil))
+                               (list vg "--error-exitcode=99" "--leak-check=full" "-q" (get ctx "unit-bin")) "")))
+          (if (fx= (at ev 0) 0)
+            (progn (print "[OK] jni_leaf_s_test (Valgrind Memcheck: 0 errors, 0 leaks)")
+                   (item-result 0 nil 0 (cdr ready) unit-out))
+            (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2)))
+                   (item-result -1 nil 0 (cdr ready) unit-out))))
+        (progn (print "[SKIP] jni_leaf_s_test (Valgrind): valgrind not found")
+               (item-result 0 t 1 (cdr ready) unit-out))))))
+
+;; Run one non-mutant item by name. An unknown name fails, since the plan and executor must agree.
+(def- run-leg-item ((ctx (map str str)) (name str) (state (map str i64)) (unit-out str)) -> (vec any)
+    (!io !fs !fs-ro !exec)
+  (cond
+    ((equal name "targets") (run-targets-leg ctx state unit-out))
+    ((equal name "disasm") (leg-result (audit-a64-disasm (get ctx "wd")) state unit-out))
+    (t (let ((ready (ensure-leaves ctx state)))
+         (if (fx< (car ready) 0)
+           (item-result -1 nil 0 (cdr ready) unit-out)
+           (let ((st (cdr ready)))
+             (cond
+               ((equal name "c99") (run-c99-leg ctx st unit-out))
+               ((equal name "so")
+                (leg-result (build-real-so (get ctx "root") (get ctx "wd") (get ctx "cc") (get ctx "htgt")
+                                           (get ctx "obj") (get ctx "obj2")) st unit-out))
+               ((equal name "version-script")
+                (leg-result (check-version-script-link (get ctx "root") (get ctx "wd")
+                                                       (so-objects (get ctx "wd") (get ctx "obj") (get ctx "obj2"))) st unit-out))
+               ((equal name "jvm") (leg-result (run-jvm-leg (get ctx "wd")) st unit-out))
+               ((equal name "unit") (run-unit-leg ctx st unit-out))
+               ((equal name "asan") (run-asan-leg ctx st unit-out))
+               ((equal name "valgrind") (run-valgrind-leg ctx st unit-out))
+               (t (progn (print-err (cat "[FAIL] jni_leaf_s_test: unknown work item " name))
+                         (item-result -1 nil 0 st unit-out))))))))))
+
+;; Advance the mutant catalog to index idx, returning the remaining catalog and its first index.
+(def- catalog-to ((ms (list (vec str))) (at-idx i64) (idx i64)) -> (pair (list (vec str)) i64)
+  (if (or (null ms) (fx>= at-idx idx)) (cons ms at-idx) (catalog-to (cdr ms) (fx+ at-idx 1) idx)))
+
+;; Names from "name=ran" or "name=skipped" records, checking the outcome as it goes.
+(def- record-names ((xs (list str))) -> (list str)
+  (if (null xs) nil
+    (let ((p (s/split-str (car xs) "=")))
+      (if (and (fx= (len p) 2) (or (equal (cadr p) "ran") (equal (cadr p) "skipped")))
+        (cons (car p) (record-names (cdr xs)))
+        (cons "" (record-names (cdr xs)))))))
+
+;; Walk exactly the shard's work list, stopping at the first failure as main did. Each finished item
+;; records its name and whether it ran or was skipped, and the caller compares those records with the list.
+(def- execute-items ((ctx (map str str)) (items (list str)) (state (map str i64)) (skips i64)
+                     (records (list str)) (unit-out str) (ms (list (vec str))) (at-idx i64)) -> (vec any)
+    (!io !fs !fs-ro !exec)
+  (if (null items)
+    (vec 0 skips (reverse records) unit-out)
+    (let* ((name (car items))
+           (mutant? (s/starts-with name "mutant:"))
+           (idx (if mutant? (or (if (equal name "mutant:0") 0 (s/parse-pos-int (sub name 7 (len name)))) -1) -1))
+           (cat-pos (if mutant? (catalog-to ms at-idx idx) (cons ms at-idx)))
+           (host? (or mutant? (not (or (equal name "targets") (equal name "disasm")))))
+           (unavailable (and host? (or (equal (get ctx "htgt") "") (equal (get ctx "cc") ""))))
+           (r (cond
+                (unavailable
+                 (progn
+                   (if (fx= (get-or state "host-skip" 0) 0)
+                     (print (if (equal (get ctx "htgt") "")
+                              "[SKIP] jni_leaf_s_test (host C11 checks): unsupported host target"
+                              "[SKIP] jni_leaf_s_test (host C11 checks): no C compiler found")) 0)
+                   (item-result 0 t (if (fx= (get-or state "host-skip" 0) 0) 1 0)
+                                (put state "host-skip" 1) unit-out)))
+                (mutant?
+                 (if (or (fx< idx 0) (null (car cat-pos)) (not (fx= (cdr cat-pos) idx)))
+                   (progn (print-err (cat "[FAIL] jni_leaf_s_test: unknown work item " name))
+                          (item-result -1 nil 0 state unit-out))
+                   (let* ((leaves (ensure-leaves ctx state))
+                          (ready (if (fx< (car leaves) 0) leaves (ensure-unit-o ctx (cdr leaves)))))
+                     (if (fx< (car ready) 0)
+                       (item-result -1 nil 0 (cdr ready) unit-out)
+                       (item-result (run-one-mutant ctx (car (car cat-pos)) idx) nil 0 (cdr ready) unit-out)))))
+                (t (run-leg-item ctx name state unit-out)))))
+      (if (fx< (at r 0) 0)
+        (vec -1 skips (reverse records) unit-out)
+        (execute-items ctx (cdr items) (at r 3) (fx+ skips (at r 2))
+                       (cons (cat name "=" (if (at r 1) "skipped" "ran")) records) (at r 4)
+                       (if (and mutant? (not unavailable)) (cdr (car cat-pos)) (car cat-pos))
+                       (if (and mutant? (not unavailable)) (fx+ (cdr cat-pos) 1) (cdr cat-pos)))))))
+
+;; Paths and tools every item shares, by name.
+(def- suite-ctx ((root str) (wd str) (htgt str) (cc str)) -> (map str str)
+  (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map) "root" root) "wd" wd) "htgt" htgt) "cc" cc) "alien" (sh/path-join root "build/alien")) "src" (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")) "src2" (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln")) "hdr" (sh/path-join wd "adm_jni_leaf_s_emit.h")) "hdr2" (sh/path-join wd "adm_jni_shell_leaf_s_emit.h")) "obj" (sh/path-join wd (cat "adm_jni_leaf_s_" htgt ".o"))) "obj2" (sh/path-join wd (cat "adm_jni_shell_leaf_s_" htgt ".o"))) "unit-src" (sh/path-join wd "adm_jni_leaf_unit.c")) "unit-o" (sh/path-join wd "adm_jni_leaf_unit.o")) "unit-bin" (sh/path-join wd "adm_jni_leaf_unit_o2")) "inc-core" (cat "-I" (sh/path-join root "ext/db_mobile/core"))) "inc-and" (cat "-I" (sh/path-join root "ext/db_mobile/android"))))
+
+;; Entry point: run this shard's work list and compare what ran with that list.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (root (or (if (null script) nil (find-root-up (sh/dirname script))) (find-root-up (sh/cwd)))))
-    (if (null root)
-      (progn (print-err "[FAIL] jni_leaf_s_test: run from the Alien checkout") (print 1) 1)
-      (let* ((alien (sh/path-join root "build/alien"))
-             (ir-verify (sh/path-join root "build/alien-ir-verify"))
-             (src (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
-             (src2 (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
-             (nm (find-tool "nm"))
-             (specs (list (vec "x86-64-linux" nil 62)
-                          (vec "aarch64-linux" nil 183)
-                          (vec "aarch64-linux-android" (list "--android-api" "28") 183)
-                          (vec "x86-64-linux-android" (list "--android-api" "28") 62))))
-        (cond
-          ((not (sh/exec-p alien))
-           (progn (print-err (cat "[FAIL] jni_leaf_s_test: " alien " not found (run make build/alien first)")) (print 1) 1))
-          ((not (sh/exec-p ir-verify))
-           (progn (print-err (cat "[FAIL] jni_leaf_s_test: " ir-verify " not found (run make build/alien-ir-verify first)")) (print 1) 1))
-          (t
-           (if (null nm) (print "[SKIP] jni_leaf_s_test (ELF 0 UND): nm not found"))
-           (sh/with-temp-dir "adm-jni-leaf-s"
-             (lambda ((tmp str)) -> i64
-               (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-                      (hdr (sh/path-join wd "adm_jni_leaf_s_emit.h"))
-                      (hdr2 (sh/path-join wd "adm_jni_shell_leaf_s_emit.h"))
-                      (s1a (run-target-specs alien src "adm_jni_leaf_s" wd hdr nm specs t 0))
-                      (s1 (if (fx>= s1a 0)
-                            (run-target-specs alien src2 "adm_jni_shell_leaf_s" wd hdr2 nm specs t s1a)
-                            -1))
-                      (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
-                      (s3 (if (fx>= s2 0) (run-host-checks root wd hdr hdr2) -1)))
-                 (cond
-                   ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) (progn (print 1) 1))
-                   ((fx= (fx+ s1 (fx+ s2 s3)) 0)
-                    (progn
-                      (print "[PASS] jni_leaf_s_test (4 ELF64 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, -Xcheck:jni JVM, ASan/UBSan + Valgrind)")
-                      (print 0) 0))
-                   (t (progn
-                        (print "[PASS-WITH-SKIPS] jni_leaf_s_test (4 ELF64 targets verified; see [SKIP] lines above)")
-                        (print 0) 0))))))))))))
+         (root (or (if (null script) nil (find-root-up (sh/dirname script))) (find-root-up (sh/cwd))))
+         (sh (parse-shard (cdr (sys-argv)))))
+    (cond
+      ((null sh)
+       (progn (print-err "[FAIL] jni_leaf_s_test: usage: jni_leaf_s_suite.aln [--shard k/n] with 0 <= k < n, n = 1 or n >= 3") (print 1) 1))
+      ((null root)
+       (progn (print-err "[FAIL] jni_leaf_s_test: run from the Alien checkout") (print 1) 1))
+      ((not (sh/exec-p (sh/path-join root "build/alien")))
+       (progn (print-err (cat "[FAIL] jni_leaf_s_test: " (sh/path-join root "build/alien") " not found (run make build/alien first)")) (print 1) 1))
+      ((not (sh/exec-p (sh/path-join root "build/alien-ir-verify")))
+       (progn (print-err (cat "[FAIL] jni_leaf_s_test: " (sh/path-join root "build/alien-ir-verify") " not found (run make build/alien-ir-verify first)")) (print 1) 1))
+      ((fx< (check-shard-coverage (cdr sh)) 0) (progn (print 1) 1))
+      (t
+       (sh/with-temp-dir "adm-jni-leaf-s"
+         (lambda ((tmp str)) -> i64
+           (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+                  (htgt (host-target))
+                  (cc (or (find-tool "clang") (find-tool "gcc")))
+                  (ctx (suite-ctx root wd htgt (or cc "")))
+                  (items (work-items (car sh) (cdr sh)))
+                  (r (execute-items ctx items (make-map) 0 nil "" (mutants/leaf-cases) 0))
+                  (kind (shard-kind sh))
+                  (label (if (equal kind "all") "" (cat " shard " (str (car sh)) "/" (str (cdr sh))))))
+             (cond
+               ((fx< (at r 0) 0) (progn (print 1) 1))
+               ((not (equal (record-names (at r 2)) items))
+                (progn (print-err "[FAIL] jni_leaf_s_test: what ran isn't this shard's work list") (print 1) 1))
+               (t
+                (if (not (equal (at r 3) "")) (print (at r 3)) 0)
+                (print (cond ((and (equal kind "all") (fx= (at r 1) 0))
+                              "[PASS] jni_leaf_s_test (4 ELF64 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, -Xcheck:jni JVM, ASan/UBSan + Valgrind)")
+                             ((equal kind "all")
+                              "[PASS-WITH-SKIPS] jni_leaf_s_test (4 ELF64 targets verified; see [SKIP] lines above)")
+                             ((fx= (at r 1) 0) (cat "[PASS] jni_leaf_s_test" label " (" kind ")"))
+                             (t (cat "[PASS-WITH-SKIPS] jni_leaf_s_test" label " (" kind "; see [SKIP] lines above)"))))
+                (print (cat "[SHARD] jni_leaf_s_test " (str (car sh)) "/" (str (cdr sh))
+                            " items=" (str (len items))))
+                (print 0) 0)))))))))

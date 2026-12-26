@@ -38,7 +38,7 @@
   (import str :as s)
   (import testkit :as tk)
   (export suite-script-p suite-flags-ok-p suite-check-output wasm-check-output suite-skip-lines suite-summary-line
-          dispatch-self-check-p run-suite-dir run-wasm-suite-dir)
+          dispatch-self-check-p run-suite-dir run-suite-dir-results run-wasm-suite-dir)
 
   ;; How suites run: natively, or as wasm32 programs under Node `node`, WASI loader `mjs`, and wrapper script `wrap`.
   (struct Mode (wasm bool) (node str) (mjs str) (wrap str))
@@ -434,6 +434,12 @@
   ;; dir against root, and both are resolved physically; a path that does not resolve fails the run.
   (def run-suite-dir ((root str) (dir str) (raw-label str) (filt str) (jobs i64) (flags (list str))) -> i64
       (!io !fs !fs-ro !exec !actors !try)
+    (car (run-mode root dir raw-label filt jobs flags nil)))
+
+  ;; Like run-suite-dir, but also return each child's (name stdout), for a caller that must check
+  ;; what a child actually did. The list is empty when nothing ran, including an explicit skip.
+  (def run-suite-dir-results ((root str) (dir str) (raw-label str) (filt str) (jobs i64) (flags (list str)))
+      -> (pair i64 (list (vec str))) (!io !fs !fs-ro !exec !actors !try)
     (run-mode root dir raw-label filt jobs flags nil))
 
   ;; Run the non-shebang suites of root/dir whose names contain filt again as wasm32 programs under Node's WASI, with
@@ -441,10 +447,15 @@
   ;; explicit skip).
   (def run-wasm-suite-dir ((root str) (dir str) (raw-label str) (filt str) (jobs i64) (flags (list str))) -> i64
       (!io !fs !fs-ro !exec !actors !try)
-    (run-mode root dir raw-label filt jobs flags t))
+    (car (run-mode root dir raw-label filt jobs flags t)))
+
+  ;; Each result as (name stdout).
+  (def- result-outputs ((rs (list SuiteResult))) -> (list (vec str))
+    (if (null rs) nil (cons (vec (at (car rs) 0) (at (car rs) 2)) (result-outputs (cdr rs)))))
 
   ;; Shared entry of both modes: validate the arguments and paths, then run the suites found.
-  (def- run-mode ((root str) (dir str) (raw-label str) (filt str) (jobs i64) (flags (list str)) (wasm? bool)) -> i64
+  (def- run-mode ((root str) (dir str) (raw-label str) (filt str) (jobs i64) (flags (list str)) (wasm? bool))
+      -> (pair i64 (list (vec str)))
       (!io !fs !fs-ro !exec !actors !try)
     (let* ((label (printable raw-label))
            (aroot (physical root))
@@ -453,13 +464,13 @@
                    (t (strip-slashes dir))))
            (adir (if (null aroot) nil (physical (if (s/starts-with disp "/") disp (sh/path-join aroot disp))))))
       (cond
-        ((not (dispatch-self-check-p)) (progn (print-err (cat "[FAIL] " label ": suite dispatch self-check failed")) 1))
-        ((or (fx< jobs 1) (fx> jobs 16)) (progn (print-err (cat "[FAIL] " label ": --jobs must be 1..16")) 2))
-        ((not (suite-flags-ok-p flags)) (progn (print-err (cat "[FAIL] " label ": compiler flags not allowed")) 2))
+        ((not (dispatch-self-check-p)) (progn (print-err (cat "[FAIL] " label ": suite dispatch self-check failed")) (cons 1 nil)))
+        ((or (fx< jobs 1) (fx> jobs 16)) (progn (print-err (cat "[FAIL] " label ": --jobs must be 1..16")) (cons 2 nil)))
+        ((not (suite-flags-ok-p flags)) (progn (print-err (cat "[FAIL] " label ": compiler flags not allowed")) (cons 2 nil)))
         ((or (null aroot) (not (sh/dir-p aroot)))
-         (progn (print-err (cat "[FAIL] " label ": cannot resolve the root " (printable root))) 1))
+         (progn (print-err (cat "[FAIL] " label ": cannot resolve the root " (printable root))) (cons 1 nil)))
         ((or (null adir) (not (sh/dir-p adir)))
-         (progn (print-err (cat "[FAIL] " label ": no such directory: " (printable disp))) 1))
+         (progn (print-err (cat "[FAIL] " label ": no such directory: " (printable disp))) (cons 1 nil)))
         (t (run-found aroot adir disp label (collect-files (sys-readdir adir) filt nil) jobs flags wasm?)))))
 
   ;; The WASI loader the wasm mode runs under Node: instantiate the module, run it, fail closed on any nonzero or
@@ -503,7 +514,7 @@
   ;; Run the discovered suite files of dir (shown as disp), each in its own temporary directory; in wasm mode only the
   ;; non-shebang ones, under the Node executable found on the trusted system paths.
   (def- run-found ((root str) (dir str) (disp str) (label str) (found (list str)) (jobs i64) (flags (list str))
-                   (wasm? bool)) -> i64
+                   (wasm? bool)) -> (pair i64 (list (vec str)))
       (!io !fs !fs-ro !exec !actors !try)
     (let* ((bad (unreadable dir found))
            (files (if (and wasm? (null bad)) (pure-suites dir found nil) found))
@@ -513,23 +524,23 @@
                       (probe-node (or timeout-exe "") (or node ""))
                       0)))
       (cond
-        ((null found) (progn (print-err (cat "[FAIL] " label ": no matching suites in " (shown disp ""))) 1))
+        ((null found) (progn (print-err (cat "[FAIL] " label ": no matching suites in " (shown disp ""))) (cons 1 nil)))
         ((not (null bad))
-         (progn (print-err (cat "[FAIL] " label ": not a readable regular file: " (shown disp bad))) 1))
-        ((null files) (progn (print (cat label ": no non-shebang suites to run")) 0))
+         (progn (print-err (cat "[FAIL] " label ": not a readable regular file: " (shown disp bad))) (cons 1 nil)))
+        ((null files) (progn (print (cat label ": no non-shebang suites to run")) (cons 0 nil)))
         ((null timeout-exe)
-         (progn (print (cat "[SKIP] " label ": timeout not found (" (str (len files)) " suites not run)")) 0))
+         (progn (print (cat "[SKIP] " label ": timeout not found (" (str (len files)) " suites not run)")) (cons 0 nil)))
         ((and wasm? (null node))
-         (progn (print (cat "[SKIP] " label ": node not found (" (str (len files)) " suites not run)")) 0))
+         (progn (print (cat "[SKIP] " label ": node not found (" (str (len files)) " suites not run)")) (cons 0 nil)))
         ((and wasm? (fx= node-rc 2))
          (progn (print (cat "[SKIP] " label ": node >= 20 with node:wasi required (" (str (len files))
                             " suites not run)"))
-                0))
+                (cons 0 nil)))
         ((and wasm? (not (fx= node-rc 0)))
-         (progn (print-err (cat "[FAIL] " label ": node probe failed (exit " (str node-rc) ")")) 1))
+         (progn (print-err (cat "[FAIL] " label ": node probe failed (exit " (str node-rc) ")")) (cons 1 nil)))
         (t
          (sh/with-temp-dir "alien-suites"
-           (lambda ((tmp-dir str)) -> i64
+           (lambda ((tmp-dir str)) -> (pair i64 (list (vec str)))
              (let* ((start (sys-time-ns))
                     (tmp (physical tmp-dir))
                     (mjs (if (null tmp) "" (sh/path-join tmp "wasi-loader.mjs")))
@@ -543,11 +554,13 @@
                                 (cons nil "")))
                     (job-list (car jobs-res)))
                (cond
-                 ((null tmp) (progn (print-err (cat "[FAIL] " label ": cannot create a job directory")) 1))
-                 ((not loader-ok) (progn (print-err (cat "[FAIL] " label ": cannot write WASI loader")) 1))
-                 ((not wrap-ok) (progn (print-err (cat "[FAIL] " label ": cannot write wasm wrapper script")) 1))
-                 ((null job-list) (progn (print-err (cat "[FAIL] " label ": " (cdr jobs-res))) 1))
+                 ((null tmp) (progn (print-err (cat "[FAIL] " label ": cannot create a job directory")) (cons 1 nil)))
+                 ((not loader-ok) (progn (print-err (cat "[FAIL] " label ": cannot write WASI loader")) (cons 1 nil)))
+                 ((not wrap-ok) (progn (print-err (cat "[FAIL] " label ": cannot write wasm wrapper script")) (cons 1 nil)))
+                 ((null job-list) (progn (print-err (cat "[FAIL] " label ": " (cdr jobs-res))) (cons 1 nil)))
                  (t (let* ((_ (print (cat label ": running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
-                           (tally (report disp (sh/run-parallel jobs job-list) wasm? 0 0 0)))
+                           (results (sh/run-parallel jobs job-list))
+                           (tally (report disp results wasm? 0 0 0)))
                       (print (suite-summary-line label tally (fx/ (fx- (sys-time-ns) start) 1000000)))
-                      (if (fx= (at tally 1) 0) 0 1))))))))))))
+                      (cons (if (fx= (at tally 1) 0) 0 1)
+                            (result-outputs results)))))))))))))
