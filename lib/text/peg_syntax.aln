@@ -201,18 +201,48 @@
   (def default-parse-opts () -> PegParseOpts
     (make-pegparseopts (default-peg-limits) "" t 'leaf t))
 
-  ;; Tail-recursively scans s[0..lim) to compute 1-based (line . col) for byte offset lim.
+  ;; ---------------------------------------------------------------------------
+  ;; Carry-free 8B u64 SWAR primitives (0 cross-lane carry across all 2^64 words)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Carry-free lane-exact 8-byte zero-byte detector given hoisted c7f=0x7f..7f: bit 7 set iff byte k == 0.
+  (defmacro swar-zero8 (w c7f)
+    `(let ((sz# ,w))
+       (u64-not (u64-or (u64+ (u64-and sz# ,c7f) ,c7f) (u64-or sz# ,c7f)))))
+
+  ;; Converts a non-zero lane-7 SWAR mask into its first matching byte offset (0..7) safely in 57-bit fixnum range.
+  (defmacro swar-first-lane (m)
+    `(fxshr (i64-ctz (u64->i64 (u64-shr ,m 7))) 3))
+
+  ;; Tail-recursively scans s[i..lim) via carry-free 8B SWAR to compute 1-based (line . col).
   (def- line-col-loop ((s str) (i i64) (lim i64) (ln i64) (col i64)) -> (pair i64 i64)
-    (if (fx>= i lim)
-      (cons ln col)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 10) (line-col-loop s (fx+ i 1) lim (fx+ ln 1) 1))
-          ((fx= b 13)
-           (if (and (fx< (fx+ i 1) lim) (fx= (byte s (fx+ i 1)) 10))
-             (line-col-loop s (fx+ i 2) lim (fx+ ln 1) 1)
-             (line-col-loop s (fx+ i 1) lim (fx+ ln 1) 1)))
-          (t (line-col-loop s (fx+ i 1) lim ln (fx+ col 1)))))))
+    (cond
+      ((fx<= 8 (fx- lim i))
+       (let* ((w (bytes-u64-at s i))
+              (c7f 9187201950435737471)
+              (m10 (swar-zero8 (u64-xor w 723401728380766730) c7f))
+              (m13 (swar-zero8 (u64-xor w 940422246894996749) c7f))
+              (m (u64-or m10 m13)))
+         (cond
+           ((u64= m 0) (line-col-loop s (fx+ i 8) lim ln (fx+ col 8)))
+           ((u64= m13 0)
+            (let* ((m7 (u64->i64 (u64-shr m10 7)))
+                   (cnt (i64-popcnt m7))
+                   (last (fxshr (fx- 63 (i64-clz m7)) 3)))
+              (line-col-loop s (fx+ i 8) lim (fx+ ln cnt) (fx- 8 last))))
+           (t
+            (let* ((j (fx+ i (swar-first-lane m)))
+                   (step (if (and (fx= (byte s j) 13) (fx< (fx+ j 1) lim) (fx= (byte s (fx+ j 1)) 10)) 2 1)))
+              (line-col-loop s (fx+ j step) lim (fx+ ln 1) 1))))))
+      ((fx< i lim)
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 10) (line-col-loop s (fx+ i 1) lim (fx+ ln 1) 1))
+           ((fx= b 13)
+            (let ((step (if (and (fx< (fx+ i 1) lim) (fx= (byte s (fx+ i 1)) 10)) 2 1)))
+              (line-col-loop s (fx+ i step) lim (fx+ ln 1) 1)))
+           (t (line-col-loop s (fx+ i 1) lim ln (fx+ col 1))))))
+      (t (cons ln col))))
 
   ;; Converts a byte offset in s into 1-based (line . col), clamping out-of-range offsets.
   (def offset-line-col ((s str) (off i64)) -> (pair i64 i64)
@@ -224,33 +254,64 @@
     (let ((lc (offset-line-col s pos)))
       (cat "peg syntax error at line " (str (car lc)) ", col " (str (cdr lc)) ": " msg)))
 
+  ;; Appends one human-readable escaped byte label directly into sb without intermediate string allocation.
+  (def- push-byte-label! ((sb !strbuf) (b i64)) -> !strbuf
+    (case b
+      (9 (strbuf-push-str! sb "\\t"))
+      (10 (strbuf-push-str! sb "\\n"))
+      (13 (strbuf-push-str! sb "\\r"))
+      (0 (strbuf-push-str! sb "\\0"))
+      (92 (strbuf-push-str! sb "\\\\"))
+      (39 (strbuf-push-str! sb "\\'"))
+      (else
+       (if (and (fx>= b 32) (fx<= b 126))
+         (strbuf-push-byte! sb b)
+         (strbuf-push-byte!
+           (strbuf-push-byte! (strbuf-push-str! sb "\\x") (_cu/hex-nib (fxand (fxshr b 4) 15)))
+           (_cu/hex-nib (fxand b 15)))))))
+
   ;; Formats a single byte for human-readable error labels and character class descriptions.
   (def format-byte-label ((b i64)) -> str
+    (if (and (fx>= b 32) (fx<= b 126) (not (fx= b 39)) (not (fx= b 92)))
+      (bytes-byte b)
+      (strbuf-to-str (push-byte-label! (strbuf-new 4) b))))
+
+  ;; Scans forward across clean printable ASCII bytes in [32..126] excluding '"' and '\' via carry-free 8B SWAR.
+  (def- scan-fmt-clean ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx= b 9) "\\t")
-      ((fx= b 10) "\\n")
-      ((fx= b 13) "\\r")
-      ((fx= b 0) "\\0")
-      ((fx= b 92) "\\\\")
-      ((fx= b 39) "\\'")
-      ((and (fx>= b 32) (fx<= b 126)) (bytes-byte b))
-      (t (cat "\\x" (_cu/hex-nibble (fxshr b 4)) (_cu/hex-nibble b)))))
+      ((fx<= 8 (fx- n i))
+       (let* ((w (bytes-u64-at s i))
+              (c7f 9187201950435737471)
+              (lo7 (u64-and w c7f))
+              (lt32 (u64-not (u64+ lo7 6944656592455360608)))
+              (eq127 (u64+ lo7 72340172838076673))
+              (qorbs (u64-or (swar-zero8 (u64-xor w 2459565876494606882) c7f)
+                       (swar-zero8 (u64-xor w 6655295901103053916) c7f)))
+              (bad (u64-and (u64-or (u64-or w lt32) (u64-or eq127 qorbs)) (u64-not c7f))))
+         (if (u64= bad 0) (scan-fmt-clean s (fx+ i 8) n) (fx+ i (swar-first-lane bad)))))
+      ((fx< i n)
+       (let ((b (byte s i)))
+         (if (and (fx>= b 32) (fx<= b 126) (not (fx= b 34)) (not (fx= b 92)))
+           (scan-fmt-clean s (fx+ i 1) n)
+           i)))
+      (t n)))
 
-  ;; Escapes bytes s[i..n) inside double quotes for human-readable error labels ("..." marks a clipped literal).
+  ;; Escapes bytes s[i..n) inside double quotes via bulk clean-run slicing ("..." marks a clipped literal).
   (def- fmt-lit-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str (strbuf-push-byte! (if (fx< n (len s)) (strbuf-push-str! sb "...") sb) 34))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) (fmt-lit-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((fx= b 39) (fmt-lit-loop s (fx+ i 1) n (strbuf-push-byte! sb 39)))
-          (t (fmt-lit-loop s (fx+ i 1) n (strbuf-push-str! sb (format-byte-label b))))))))
+    (let* ((j (scan-fmt-clean s i n))
+           ((s1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+      (if (fx>= j n)
+        (strbuf-to-str (strbuf-push-byte! (if (fx< n (len s)) (strbuf-push-str! s1 "...") s1) 34))
+        (let* ((b (byte s j))
+               ((s2 !strbuf) (if (fx= b 34) (strbuf-push-str! s1 "\\\"") (push-byte-label! s1 b))))
+          (fmt-lit-loop s (fx+ j 1) n s2)))))
 
-  ;; Renders literal s as a safely escaped quoted token label with no raw control or NUL bytes. Only its first 64 bytes
-  ;; are shown, so a programmatic literal of any length yields a label of at most 263 bytes.
+  ;; Renders literal s as a safely escaped quoted token label (clipped to 64 bytes, max 263 bytes output).
   (def format-lit-label ((s str)) -> str
-    (let ((n (min-i64 (len s) 64)))
-      (fmt-lit-loop s 0 n (strbuf-push-byte! (strbuf-new (fx+ (fx* 4 n) 8)) 34))))
+    (let* ((slen (len s)) (n (min-i64 slen 64)))
+      (if (and (fx= n slen) (fx= (scan-fmt-clean s 0 n) n))
+        (cat "\"" s "\"")
+        (fmt-lit-loop s 0 n (strbuf-push-byte! (strbuf-new (fx+ n 16)) 34)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 256-bit byte-set helpers (8 signed i32 lanes)
@@ -269,77 +330,77 @@
     (and (fx>= b 0) (fx<= b 255) (fx>= (i32-vec-len bs) 8)
          (not (fx= (fxand (i32-vec-ref bs (fxshr b 5)) (fxshl 1 (fxand b 31))) 0))))
 
+  ;; Returns a fresh unique copy of byte set bs preserving its full length (>= 8 words).
+  (def- bset-clone ((bs i32-vec)) -> !i32-vec
+    (let ((n (i32-vec-len bs)))
+      (copy-i32-at bs (i32-vec-make n 0) 0 0 n)))
+
+  ;; Sets valid byte b (0..255) in-place inside !i32-vec bs (length >= 8).
+  (def- bset-add! ((bs !i32-vec) (b i64)) -> !i32-vec
+    (let* ((w (fxshr b 5))
+           (bit (fxand b 31))
+           (mask (if (fx= bit 31) -2147483648 (fxshl 1 bit))))
+      (i32-vec-set bs w (fxor (i32-vec-ref bs w) mask))))
+
   ;; Returns a copy/updated byte set with byte b set (unchanged on short bs or out-of-range b).
   (def bset-add ((bs i32-vec) (b i64)) -> i32-vec
     (if (or (fx< b 0) (fx> b 255) (fx< (i32-vec-len bs) 8))
       bs
-      (let* ((w (fxshr b 5))
-             (bit (fxand b 31))
-             (mask (if (fx= bit 31) -2147483648 (fxshl 1 bit)))
-             (old (i32-vec-ref bs w)))
-        (i32-vec-set bs w (fxor old mask)))))
+      (bset-add! (bset-clone bs) b)))
 
   ;; Singleton 256-bit byte set containing only byte b (empty on out-of-range b).
   (def bset-single ((b i64)) -> i32-vec
-    (bset-add (bset-empty) b))
+    (let (((e !i32-vec) (bset-empty)))
+      (if (or (fx< b 0) (fx> b 255)) e (bset-add! e b))))
 
-  ;; Inner range loop adding valid bytes [lo, hi] (0 <= lo, hi <= 255) into a validated 8-word bs.
-  (def- bset-add-range-go ((bs i32-vec) (lo i64) (hi i64)) -> i32-vec
-    (if (fx> lo hi)
+  ;; Sets inclusive byte range [lo, hi] word-at-a-time in-place across words w..w1 (at most 8 writes).
+  (def- bset-add-range-words! ((bs !i32-vec) (w i64) (w1 i64) (lo i64) (hi i64)) -> !i32-vec
+    (if (fx> w w1)
       bs
-      (bset-add-range-go (bset-add bs lo) (fx+ lo 1) hi)))
+      (let* ((b0 (if (fx= w (fxshr lo 5)) (fxand lo 31) 0))
+             (b1 (if (fx= w w1) (fxand hi 31) 31))
+             (um (fx- (fxshl 1 (fx+ b1 1)) (fxshl 1 b0)))
+             (sm (if (fx>= um 2147483648) (fx- um 4294967296) um)))
+        (bset-add-range-words! (i32-vec-set bs w (fxor (i32-vec-ref bs w) sm)) (fx+ w 1) w1 lo hi))))
 
   ;; Adds every byte in inclusive range [lo, hi] clipped to [0, 255] to bs (unchanged on short bs).
   (def bset-add-range ((bs i32-vec) (lo i64) (hi i64)) -> i32-vec
-    (let ((c-lo (if (fx< lo 0) 0 lo))
-          (c-hi (if (fx> hi 255) 255 hi)))
+    (let ((c-lo (max-i64 lo 0))
+          (c-hi (min-i64 hi 255)))
       (if (or (fx< (i32-vec-len bs) 8) (fx> c-lo c-hi))
         bs
-        (bset-add-range-go bs c-lo c-hi))))
+        (bset-add-range-words! (bset-clone bs) (fxshr c-lo 5) (fxshr c-hi 5) c-lo c-hi))))
 
-  ;; Copies 8 words of src into fresh unique dst, bitwise-complementing each word.
-  (def- bset-neg-loop ((src i32-vec) (dst !i32-vec) (w i64)) -> i32-vec
+  ;; Bitwise-complements words w..7 of unique !i32-vec bs in-place.
+  (def- bset-neg! ((bs !i32-vec) (w i64)) -> !i32-vec
     (if (fx>= w 8)
-      dst
-      (bset-neg-loop src (i32-vec-set dst w (fxxor (i32-vec-ref src w) -1)) (fx+ w 1))))
+      bs
+      (bset-neg! (i32-vec-set bs w (fxxor (i32-vec-ref bs w) -1)) (fx+ w 1))))
 
   ;; Complement of 256-bit byte set bs over bytes 0..255 (full set on short bs).
   (def bset-negate ((bs i32-vec)) -> i32-vec
-    (if (fx< (i32-vec-len bs) 8) (bset-all) (bset-neg-loop bs (i32-vec-make 8 0) 0)))
-
-  ;; Bitwise ORs 8 words of a and b into fresh unique dst from index w.
-  (def- bset-union-loop ((a i32-vec) (b i32-vec) (dst !i32-vec) (w i64)) -> i32-vec
-    (if (fx>= w 8)
-      dst
-      (bset-union-loop a b (i32-vec-set dst w (fxor (i32-vec-ref a w) (i32-vec-ref b w))) (fx+ w 1))))
+    (if (fx< (i32-vec-len bs) 8) (bset-all) (bset-neg! (copy-i32-at bs (i32-vec-make 8 0) 0 0 8) 0)))
 
   ;; Union of two 256-bit byte sets (empty set if either input is short).
   (def bset-union ((a i32-vec) (b i32-vec)) -> i32-vec
     (if (or (fx< (i32-vec-len a) 8) (fx< (i32-vec-len b) 8))
       (bset-empty)
-      (bset-union-loop a b (i32-vec-make 8 0) 0)))
+      (bset-or-slice (bset-or-slice (bset-empty) a 0 0) b 0 0)))
 
-  ;; True iff every word in bs[w..7] is zero.
-  (def- bset-empty-loop ((bs i32-vec) (w i64)) -> bool
+  ;; True iff every word in bs[w..7] equals want.
+  (def- bset-all-eq? ((bs i32-vec) (want i64) (w i64)) -> bool
     (cond
       ((fx>= w 8) t)
-      ((not (fx= (i32-vec-ref bs w) 0)) nil)
-      (t (bset-empty-loop bs (fx+ w 1)))))
+      ((not (fx= (i32-vec-ref bs w) want)) nil)
+      (t (bset-all-eq? bs want (fx+ w 1)))))
 
   ;; True iff bs contains zero bytes (true on short bs).
   (def bset-empty? ((bs i32-vec)) -> bool
-    (if (fx< (i32-vec-len bs) 8) t (bset-empty-loop bs 0)))
-
-  ;; True iff every word in bs[w..7] is -1 (all 32 bits set).
-  (def- bset-all-loop ((bs i32-vec) (w i64)) -> bool
-    (cond
-      ((fx>= w 8) t)
-      ((not (fx= (i32-vec-ref bs w) -1)) nil)
-      (t (bset-all-loop bs (fx+ w 1)))))
+    (if (fx< (i32-vec-len bs) 8) t (bset-all-eq? bs 0 0)))
 
   ;; True iff bs contains all 256 bytes (nil on short bs).
   (def bset-all? ((bs i32-vec)) -> bool
-    (if (fx< (i32-vec-len bs) 8) nil (bset-all-loop bs 0)))
+    (if (fx< (i32-vec-len bs) 8) nil (bset-all-eq? bs -1 0)))
 
   ;; True iff a and b share no set bits across words w..7.
   (def- bset-disjoint-loop ((a i32-vec) (b i32-vec) (w i64)) -> bool
@@ -352,13 +413,15 @@
   (def bset-disjoint? ((a i32-vec) (b i32-vec)) -> bool
     (if (or (fx< (i32-vec-len a) 8) (fx< (i32-vec-len b) 8)) t (bset-disjoint-loop a b 0)))
 
-  ;; Scans bytes 0..255 to determine if bs contains exactly one byte, returning it or -1.
-  (def- bset-single-loop ((bs i32-vec) (b i64) (found i64)) -> i64
-    (cond
-      ((fx>= b 256) found)
-      ((not (bset-has? bs b)) (bset-single-loop bs (fx+ b 1) found))
-      ((fx>= found 0) -1)
-      (t (bset-single-loop bs (fx+ b 1) b))))
+  ;; Scans 8 words via power-of-two + i64-ctz to find the sole set byte, or -1 if empty or >= 2 bits.
+  (def- bset-single-loop ((bs i32-vec) (w i64) (found i64)) -> i64
+    (if (fx>= w 8)
+      found
+      (let ((v (fxand (i32-vec-ref bs w) 4294967295)))
+        (cond
+          ((fx= v 0) (bset-single-loop bs (fx+ w 1) found))
+          ((or (fx>= found 0) (not (fx= (fxand v (fx- v 1)) 0))) -1)
+          (t (bset-single-loop bs (fx+ w 1) (fxor (fxshl w 5) (i64-ctz v))))))))
 
   ;; Returns the sole byte 0..255 if bs is a singleton set, else -1.
   (def bset-singleton-byte ((bs i32-vec)) -> i64
@@ -378,18 +441,17 @@
   (def- bset-run-end ((bs i32-vec) (b i64)) -> i64
     (if (and (fx< b 256) (bset-has? bs b)) (bset-run-end bs (fx+ b 1)) b))
 
-  ;; Formats contiguous byte runs of bs into bracket notation inside sb.
+  ;; Formats contiguous byte runs of bs into bracket notation directly inside sb (zero temp strings).
   (def- bset-fmt-loop ((bs i32-vec) (b i64) (shown i64) (sb !strbuf)) -> str
     (cond
-      ((fx>= b 256) (strbuf-to-str (strbuf-push-str! sb "]")))
+      ((fx>= b 256) (strbuf-to-str (strbuf-push-byte! sb 93)))
       ((not (bset-has? bs b)) (bset-fmt-loop bs (fx+ b 1) shown sb))
       ((fx>= shown 6) (strbuf-to-str (strbuf-push-str! sb "...]")))
       (t
        (let* ((e (fx- (bset-run-end bs b) 1))
-              (piece (if (fx= e b)
-                       (format-byte-label b)
-                       (cat (format-byte-label b) "-" (format-byte-label e)))))
-         (bset-fmt-loop bs (fx+ e 1) (fx+ shown 1) (strbuf-push-str! sb piece))))))
+              ((s1 !strbuf) (push-byte-label! sb b))
+              ((s2 !strbuf) (if (fx= e b) s1 (push-byte-label! (strbuf-push-byte! s1 45) e))))
+         (bset-fmt-loop bs (fx+ e 1) (fx+ shown 1) s2)))))
 
   ;; Renders a compact human-readable description of byte set bs for error messages.
   (def bset-format ((bs i32-vec)) -> str
@@ -397,38 +459,51 @@
       (cond
         ((fx>= sb 0) (cat "'" (format-byte-label sb) "'"))
         ((bset-all? bs) "any character")
-        (t (bset-fmt-loop bs 0 0 (strbuf-push-str! (strbuf-new 32) "["))))))
+        (t (bset-fmt-loop bs 0 0 (strbuf-push-byte! (strbuf-new 32) 91))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Ford 2004 PEG grammar lexer & recursive-descent parser
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff byte b is a valid identifier continuation character [A-Za-z0-9_].
-  (def- ident-cont? ((b i64)) -> bool
-    (or (_cu/id-start? b) (and (fx>= b 48) (fx<= b 57))))
-
-  ;; Scans to end of a # line comment.
+  ;; Scans to end of a # line comment via carry-free 8B SWAR LF/CR detection.
   (def- skip-comment ((s str) (i i64) (n i64)) -> i64
     (cond
+      ((fx<= 8 (fx- n i))
+       (let* ((w (bytes-u64-at s i))
+              (c7f 9187201950435737471)
+              (m (u64-or (swar-zero8 (u64-xor w 723401728380766730) c7f)
+                   (swar-zero8 (u64-xor w 940422246894996749) c7f))))
+         (if (u64= m 0) (skip-comment s (fx+ i 8) n) (fx+ i (fx+ (swar-first-lane m) 1)))))
       ((fx>= i n) i)
       ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) (fx+ i 1))
       (t (skip-comment s (fx+ i 1) n))))
 
-  ;; Skips whitespace (space, tab, CR, LF) and # comments.
+  ;; Skips whitespace (space, tab, CR, LF) via SIMD bytes-skip-ws and # comments via 8B SWAR.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ i 1) n))
-          ((fx= b 35) (skip-ws s (skip-comment s (fx+ i 1) n) n))
-          (t i)))))
+    (let ((j (bytes-skip-ws s i)))
+      (cond
+        ((fx>= j n) n)
+        ((fx= (byte s j) 35) (skip-ws s (skip-comment s (fx+ j 1) n) n))
+        (t j))))
 
-  ;; Advances past an identifier starting at i.
+  ;; Advances past an identifier [A-Za-z0-9_]* starting at i via carry-free 8B SWAR (UTF-8 high-byte safe).
   (def- scan-ident-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ident-cont? (byte s i)))
-      (scan-ident-end s (fx+ i 1) n)
-      i))
+    (cond
+      ((fx<= 8 (fx- n i))
+       (let* ((w (bytes-u64-at s i))
+              (c7f 9187201950435737471)
+              (lo7 (u64-and w c7f))
+              (lc (u64-or lo7 2314885530818453536))
+              (dig (u64-and (u64+ lo7 5787213827046133840) (u64-not (u64+ lo7 5063812098665367110))))
+              (ltr (u64-and (u64+ lc 2242545357980376863) (u64-not (u64+ lc 361700864190383365))))
+              (und (swar-zero8 (u64-xor w 6872316419617283935) c7f))
+              (ok (u64-or (u64-and (u64-not w) (u64-or dig ltr)) und))
+              (bad (u64-and (u64-not ok) (u64-not c7f))))
+         (if (u64= bad 0) (scan-ident-end s (fx+ i 8) n) (fx+ i (swar-first-lane bad)))))
+      ((fx< i n)
+       (let ((b (byte s i)))
+         (if (or (_cu/id-start? b) (and (fx>= b 48) (fx<= b 57))) (scan-ident-end s (fx+ i 1) n) i)))
+      (t i)))
 
   ;; True iff s at i starts a new rule header `Ident Spacing <-`.
   (def- looking-at-rule-lhs? ((s str) (i i64) (n i64)) -> bool
@@ -444,44 +519,64 @@
   (def- decode-escape ((s str) (i i64) (n i64)) -> EscRes
     (if (fx>= i n)
       (EscErr (syntax-err s i "unterminated escape sequence"))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 110) (EscOk 10 (fx+ i 1)))
-          ((fx= b 114) (EscOk 13 (fx+ i 1)))
-          ((fx= b 116) (EscOk 9 (fx+ i 1)))
-          ((fx= b 48) (EscOk 0 (fx+ i 1)))
-          ((fx= b 39) (EscOk 39 (fx+ i 1)))
-          ((fx= b 34) (EscOk 34 (fx+ i 1)))
-          ((fx= b 92) (EscOk 92 (fx+ i 1)))
-          ((fx= b 91) (EscOk 91 (fx+ i 1)))
-          ((fx= b 93) (EscOk 93 (fx+ i 1)))
-          ((fx= b 45) (EscOk 45 (fx+ i 1)))
-          ((fx= b 120)
+      (let ((b (byte s i)) (i1 (fx+ i 1)))
+        (case b
+          (110 (EscOk 10 i1))
+          (114 (EscOk 13 i1))
+          (116 (EscOk 9 i1))
+          (48 (EscOk 0 i1))
+          ((34 39 45 91 92 93) (EscOk b i1))
+          (120
            (if (fx> (fx+ i 3) n)
              (EscErr (syntax-err s i "incomplete \\xHH escape"))
-             (let ((h1 (_cu/hex-val (byte s (fx+ i 1))))
+             (let ((h1 (_cu/hex-val (byte s i1)))
                    (h2 (_cu/hex-val (byte s (fx+ i 2)))))
                (if (or (fx< h1 0) (fx< h2 0))
                  (EscErr (syntax-err s i "invalid hex digit in \\xHH escape"))
                  (EscOk (fxor (fxshl h1 4) h2) (fx+ i 3))))))
-          (t (EscErr (syntax-err s i (cat "unknown escape \\" (format-byte-label b)))))))))
+          (else (EscErr (syntax-err s i (cat "unknown escape \\" (format-byte-label b)))))))))
 
-  ;; Reads a single- or double-quoted string literal starting right after its opening quote.
-  (def- parse-lit-loop ((s str) (i i64) (n i64) (q i64) (sb !strbuf) (nodes i64)) -> Pr
-    (if (fx>= i n)
-      (PrErr (syntax-err s i "unterminated string literal"))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b q)
-           (let ((txt (strbuf-to-str sb)))
-             (PrOk (if (fx= (len txt) 0) (PEmpty) (PLit txt)) (skip-ws s (fx+ i 1) n) (fx+ nodes 1))))
-          ((or (fx= b 10) (fx= b 13))
-           (PrErr (syntax-err s i "unterminated string literal before newline")))
-          ((fx= b 92)
-           (match (decode-escape s (fx+ i 1) n)
-             ((EscOk ch nxt) (parse-lit-loop s nxt n q (strbuf-push-byte! sb ch) nodes))
-             ((EscErr msg) (PrErr msg))))
-          (t (parse-lit-loop s (fx+ i 1) n q (strbuf-push-byte! sb b) nodes))))))
+  ;; Scans forward in a quoted literal until quote q, backslash, LF, or CR via carry-free 8B SWAR.
+  (def- scan-lit-stop ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx<= 8 (fx- n i))
+       (let* ((w (bytes-u64-at s i))
+              (c7f 9187201950435737471)
+              (qs (if (fx= q 39) 2821266740684990247 2459565876494606882))
+              (m (u64-or
+                   (u64-or (swar-zero8 (u64-xor w qs) c7f) (swar-zero8 (u64-xor w 6655295901103053916) c7f))
+                   (u64-or (swar-zero8 (u64-xor w 723401728380766730) c7f) (swar-zero8 (u64-xor w 940422246894996749) c7f)))))
+         (if (u64= m 0) (scan-lit-stop s (fx+ i 8) n q) (fx+ i (swar-first-lane m)))))
+      ((fx< i n)
+       (let ((b (byte s i)))
+         (if (or (fx= b q) (fx= b 92) (fx= b 10) (fx= b 13)) i (scan-lit-stop s (fx+ i 1) n q))))
+      (t n)))
+
+  ;; Reads the escaped remainder of a quoted string literal via bulk clean-run slicing into sb.
+  (def- parse-lit-esc ((s str) (i i64) (n i64) (q i64) (sb !strbuf) (nodes i64)) -> Pr
+    (let* ((j (scan-lit-stop s i n q))
+           ((s1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+      (cond
+        ((and (fx< j n) (fx= (byte s j) q))
+         (let ((txt (strbuf-to-str s1)))
+           (PrOk (if (fx= (len txt) 0) (PEmpty) (PLit txt)) (skip-ws s (fx+ j 1) n) (fx+ nodes 1))))
+        ((and (fx< j n) (fx= (byte s j) 92))
+         (match (decode-escape s (fx+ j 1) n)
+           ((EscOk ch nxt) (parse-lit-esc s nxt n q (strbuf-push-byte! s1 ch) nodes))
+           ((EscErr msg) (PrErr msg))))
+        (t (PrErr (syntax-err s j (if (fx>= j n) "unterminated string literal" "unterminated string literal before newline")))))))
+
+  ;; Reads a single- or double-quoted string literal with zero-strbuf fast path for unescaped literals.
+  (def- parse-lit ((s str) (start i64) (n i64) (q i64) (nodes i64)) -> Pr
+    (let ((j (scan-lit-stop s start n q)))
+      (cond
+        ((and (fx< j n) (fx= (byte s j) q))
+         (PrOk (if (fx= j start) (PEmpty) (PLit (sub s start j))) (skip-ws s (fx+ j 1) n) (fx+ nodes 1)))
+        ((and (fx< j n) (fx= (byte s j) 92))
+         (let* (((s0 !strbuf) (strbuf-new (fx+ (fx- j start) 16)))
+                ((s1 !strbuf) (if (fx> j start) (strbuf-push-slice! s0 s start j) s0)))
+           (parse-lit-esc s j n q s1 nodes)))
+        (t (PrErr (syntax-err s j (if (fx>= j n) "unterminated string literal" "unterminated string literal before newline")))))))
 
   ;; Reads one character atom inside a [...] character class.
   (def- read-class-atom ((s str) (i i64) (n i64)) -> EscRes
@@ -492,25 +587,19 @@
           (decode-escape s (fx+ i 1) n)
           (EscOk b (fx+ i 1))))))
 
-  ;; Reads character class ranges until closing `]` (or end-of-string when stop-rbrack is nil).
-  (def- parse-class-loop ((s str) (i i64) (n i64) (bs i32-vec) (cnt i64) (neg bool)
+  ;; Reads character class ranges in-place into unique !i32-vec bs until closing `]` or end-of-string.
+  (def- parse-class-loop ((s str) (i i64) (n i64) (bs !i32-vec) (cnt i64) (neg bool)
                           (stop-rbrack bool) (raw-start i64) (nodes i64)) -> Pr
     (cond
-      ((and (not stop-rbrack) (fx>= i n))
-       (if (fx= cnt 0)
-         (PrErr "peg: empty character class")
-         (let ((fin (if neg (bset-negate bs) bs)))
-           (if (bset-empty? fin)
-             (PrErr "peg: empty character class")
-             (PrOk (PClass fin (if (fx> (len s) (max-name-bytes)) (bset-format fin) (cat "[" s "]"))) i (fx+ nodes 1))))))
-      ((fx>= i n) (PrErr (syntax-err s i "unterminated character class")))
-      ((and stop-rbrack (fx= (byte s i) 93))
-       (if (fx= cnt 0)
-         (PrErr (syntax-err s i "empty character class"))
-         (let ((fin (if neg (bset-negate bs) bs)))
-           (if (bset-empty? fin)
-             (PrErr (syntax-err s i "empty character class"))
-             (PrOk (PClass fin (sub s raw-start (fx+ i 1))) (skip-ws s (fx+ i 1) n) (fx+ nodes 1))))))
+      ((and stop-rbrack (fx>= i n)) (PrErr (syntax-err s i "unterminated character class")))
+      ((or (fx>= i n) (and stop-rbrack (fx= (byte s i) 93)))
+       (let* ((fin (if (and (fx> cnt 0) neg) (bset-neg! bs 0) bs))
+              (empty (or (fx= cnt 0) (bset-empty? fin))))
+         (cond
+           ((and empty stop-rbrack) (PrErr (syntax-err s i "empty character class")))
+           (empty (PrErr "peg: empty character class"))
+           (stop-rbrack (PrOk (PClass fin (sub s raw-start (fx+ i 1))) (skip-ws s (fx+ i 1) n) (fx+ nodes 1)))
+           (t (PrOk (PClass fin (if (fx> (len s) (max-name-bytes)) (bset-format fin) (cat "[" s "]"))) i (fx+ nodes 1))))))
       (t
        (match (read-class-atom s i n)
          ((EscErr msg) (PrErr msg))
@@ -523,8 +612,9 @@
               ((EscOk hi k)
                (if (fx> lo hi)
                  (PrErr (syntax-err s j "reversed character class range"))
-                 (parse-class-loop s k n (bset-add-range bs lo hi) (fx+ cnt 1) neg stop-rbrack raw-start nodes))))
-            (parse-class-loop s j n (bset-add bs lo) (fx+ cnt 1) neg stop-rbrack raw-start nodes)))))))
+                 (parse-class-loop s k n (bset-add-range-words! bs (fxshr lo 5) (fxshr hi 5) lo hi)
+                   (fx+ cnt 1) neg stop-rbrack raw-start nodes))))
+            (parse-class-loop s j n (bset-add! bs lo) (fx+ cnt 1) neg stop-rbrack raw-start nodes)))))))
 
   ;; Parses a character class specification string (without brackets) for programmatic p-class.
   (def parse-class-spec ((spec str)) -> (r/Result PegExpr str)
@@ -539,13 +629,10 @@
 
   ;; Explicit continuation frame for O(1)-stack PEG grammar parsing on Wasm32 --wasm-compact.
   (data ExprK
-    (EKAnd)
-    (EKNot)
-    (EKSeq (acc (list PegExpr)))
-    (EKChoice (acc (list PegExpr)))
+    (EKPrefix (is-and bool))
+    (EKGroup (is-choice bool) (acc (list PegExpr)))
     (EKParen)
-    (EKBrace)
-    (EKNamed (name str)))
+    (EKCap (name str) (close i64)))
 
   ;; Parses a leaf PEG primary (cut, any, literal, class, or rule reference) starting at i.
   (def- parse-leaf ((s str) (i i64) (n i64) (nodes i64)) -> Pr
@@ -553,7 +640,7 @@
       (cond
         ((fx= b 94) (PrOk (PCut) (skip-ws s (fx+ i 1) n) (fx+ nodes 1)))
         ((fx= b 46) (PrOk (PAny) (skip-ws s (fx+ i 1) n) (fx+ nodes 1)))
-        ((or (fx= b 39) (fx= b 34)) (parse-lit-loop s (fx+ i 1) n b (strbuf-new 16) nodes))
+        ((or (fx= b 39) (fx= b 34)) (parse-lit s (fx+ i 1) n b nodes))
         ((fx= b 91)
          (let* ((neg (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 94)))
                 (st (if neg (fx+ i 2) (fx+ i 1))))
@@ -596,7 +683,7 @@
       ((fx= mode 0)
        (if (seq-stop? s i n)
          (PrErr (syntax-err s i "expected expression"))
-         (parse-expr-vm s i n depth nodes max-nodes 1 cur (cons (EKSeq nil) (cons (EKChoice nil) stk)))))
+         (parse-expr-vm s i n depth nodes max-nodes 1 cur (cons (EKGroup nil nil) (cons (EKGroup t nil) stk)))))
       ((fx= mode 1)
        (cond
          ((fx> depth 128) (PrErr (syntax-err s i "grammar nesting depth exceeds limit (128)")))
@@ -605,10 +692,9 @@
          (t
           (let ((b (byte s i)))
             (cond
-              ((fx= b 38)
-               (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx+ depth 1) (fx+ nodes 1) max-nodes 1 cur (cons (EKAnd) stk)))
-              ((fx= b 33)
-               (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx+ depth 1) (fx+ nodes 1) max-nodes 1 cur (cons (EKNot) stk)))
+              ((or (fx= b 38) (fx= b 33))
+               (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx+ depth 1) (fx+ nodes 1) max-nodes 1 cur
+                 (cons (EKPrefix (fx= b 38)) stk)))
               ((fx= b 40)
                (let ((i1 (skip-ws s (fx+ i 1) n)))
                  (if (and (fx< i1 n) (fx= (byte s i1) 41))
@@ -624,9 +710,9 @@
                      (if (or (fx>= k n) (not (fx= (byte s k) 58)))
                        (PrErr (syntax-err s k "expected ':' after capture name"))
                        (parse-expr-vm s (skip-ws s (fx+ k 1) n) n (fx+ depth 1) nodes max-nodes 0 cur
-                         (cons (EKNamed cname) stk)))))))
+                         (cons (EKCap cname 62) stk)))))))
               ((fx= b 123)
-               (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx+ depth 1) nodes max-nodes 0 cur (cons (EKBrace) stk)))
+               (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx+ depth 1) nodes max-nodes 0 cur (cons (EKCap "" 125) stk)))
               (t
                (match (parse-leaf s i n nodes)
                  ((PrErr msg) (PrErr msg))
@@ -639,49 +725,35 @@
       (t
        (let ((rest (cdr stk)))
          (match (car stk)
-           ((EKAnd) (parse-expr-vm s i n (fx- depth 1) nodes max-nodes 3 (PAnd cur) rest))
-           ((EKNot) (parse-expr-vm s i n (fx- depth 1) nodes max-nodes 3 (PNot cur) rest))
-           ((EKSeq acc)
+           ((EKPrefix is-and)
+            (parse-expr-vm s i n (fx- depth 1) nodes max-nodes 3 (if is-and (PAnd cur) (PNot cur)) rest))
+           ((EKGroup is-choice acc)
             (let ((acc1 (cons cur acc)))
-              (if (seq-stop? s i n)
-                (let ((xs (reverse acc1)))
-                  (cond
-                    ((null (cdr xs)) (parse-expr-vm s i n depth nodes max-nodes 3 (car xs) rest))
-                    ((fx>= nodes max-nodes) (PrErr "peg: grammar exceeds max-expr-nodes limit"))
-                    (t (parse-expr-vm s i n depth (fx+ nodes 1) max-nodes 3 (PSeq xs) rest))))
-                (parse-expr-vm s i n depth nodes max-nodes 1 cur (cons (EKSeq acc1) rest)))))
-           ((EKChoice acc)
-            (let ((acc1 (cons cur acc)))
-              (if (and (fx< i n) (fx= (byte s i) 47))
-                (let ((ni (skip-ws s (fx+ i 1) n)))
-                  (if (seq-stop? s ni n)
-                    (PrErr (syntax-err s ni "expected expression"))
-                    (parse-expr-vm s ni n depth nodes max-nodes 1 cur (cons (EKSeq nil) (cons (EKChoice acc1) rest)))))
-                (let ((xs (reverse acc1)))
-                  (cond
-                    ((null (cdr xs)) (parse-expr-vm s i n depth nodes max-nodes 3 (car xs) rest))
-                    ((fx>= nodes max-nodes) (PrErr "peg: grammar exceeds max-expr-nodes limit"))
-                    (t (parse-expr-vm s i n depth (fx+ nodes 1) max-nodes 3 (PChoice xs) rest)))))))
+              (cond
+                ((and (not is-choice) (not (seq-stop? s i n)))
+                 (parse-expr-vm s i n depth nodes max-nodes 1 cur (cons (EKGroup nil acc1) rest)))
+                ((and is-choice (fx< i n) (fx= (byte s i) 47))
+                 (let ((ni (skip-ws s (fx+ i 1) n)))
+                   (if (seq-stop? s ni n)
+                     (PrErr (syntax-err s ni "expected expression"))
+                     (parse-expr-vm s ni n depth nodes max-nodes 1 cur
+                       (cons (EKGroup nil nil) (cons (EKGroup t acc1) rest))))))
+                (t
+                 (let* ((xs (reverse acc1)) (multi (pairp (cdr xs))))
+                   (if (and multi (fx>= nodes max-nodes))
+                     (PrErr "peg: grammar exceeds max-expr-nodes limit")
+                     (parse-expr-vm s i n depth (if multi (fx+ nodes 1) nodes) max-nodes 3
+                       (if multi (if is-choice (PChoice xs) (PSeq xs)) (car xs)) rest)))))))
            ((EKParen)
             (if (or (fx>= i n) (not (fx= (byte s i) 41)))
               (PrErr (syntax-err s i "expected ')' to close group"))
               (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx- depth 1) nodes max-nodes 2 cur rest)))
-           ((EKBrace)
+           ((EKCap cname close)
             (cond
-              ((or (fx>= i n) (not (fx= (byte s i) 125)))
-               (PrErr (syntax-err s i "expected '}' to close capture")))
-              ((fx>= nodes max-nodes) (PrErr "peg: grammar exceeds max-expr-nodes limit"))
-              (t (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx- depth 1) (fx+ nodes 1) max-nodes 2 (PCap "" cur) rest))))
-           ((EKNamed cname)
-            (cond
-              ((or (fx>= i n) (not (fx= (byte s i) 62)))
-               (PrErr (syntax-err s i "expected '>' to close named capture")))
+              ((or (fx>= i n) (not (fx= (byte s i) close)))
+               (PrErr (syntax-err s i (if (fx= close 125) "expected '}' to close capture" "expected '>' to close named capture"))))
               ((fx>= nodes max-nodes) (PrErr "peg: grammar exceeds max-expr-nodes limit"))
               (t (parse-expr-vm s (skip-ws s (fx+ i 1) n) n (fx- depth 1) (fx+ nodes 1) max-nodes 2 (PCap cname cur) rest)))))))))
-
-  ;; Parses an ordered Choice `Seq ('/' Seq)*` in O(1) call stack.
-  (def- parse-choice ((s str) (i i64) (n i64) (depth i64) (nodes i64) (max-nodes i64)) -> Pr
-    (parse-expr-vm s i n depth nodes max-nodes 0 (PEmpty) nil))
 
   ;; Parses all top-level `Name <- Expr` rules in s until EOF under rule and node limits.
   (def- parse-rules-loop ((s str) (i i64) (n i64) (lim PegLimits) (rcnt i64) (nodes i64)
@@ -702,7 +774,7 @@
          (if (not (and (fx< (fx+ k 1) n) (fx= (byte s k) 60) (fx= (byte s (fx+ k 1)) 45)))
            (r/Err (syntax-err s k (cat "expected '<-' after rule name '" (clip-quote rname) "'")))
            (let ((body-i (skip-ws s (fx+ k 2) n)))
-             (match (parse-choice s body-i n 0 nodes (peglimits-max-expr-nodes lim))
+             (match (parse-expr-vm s body-i n 0 nodes (peglimits-max-expr-nodes lim) 0 (PEmpty) nil)
                ((PrErr msg) (r/Err msg))
                ((PrOk expr p2 nd2)
                 (parse-rules-loop s p2 n lim (fx+ rcnt 1) nd2 (cons (make-pegrule rname expr) acc))))))))))
@@ -719,53 +791,39 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Continuation frame for O(1)-stack nullability checks on Wasm32 --wasm-compact.
-  (data NulK (NKAll (xs (list PegExpr))) (NKAny (xs (list PegExpr))))
+  (data NulK (NK (is-all bool) (xs (list PegExpr))))
 
   ;; Evaluates nullability over explicit continuation stack stk in strictly O(1) call stack.
   (def- nullable-work ((has-res bool) (res bool) (e PegExpr) (stk (list NulK))
-                       (nul i32-vec) (rmap (map str i64))) -> bool
+                       (nul &i32-vec) (rmap (map str i64))) -> bool
     (if has-res
       (if (null stk)
         res
         (let ((rest (cdr stk)))
           (match (car stk)
-            ((NKAll xs)
-             (cond ((not res) (nullable-work t nil e rest nul rmap))
-                   ((null xs) (nullable-work t t e rest nul rmap))
-                   (t (nullable-work nil nil (car xs) (cons (NKAll (cdr xs)) rest) nul rmap))))
-            ((NKAny xs)
-             (cond (res (nullable-work t t e rest nul rmap))
-                   ((null xs) (nullable-work t nil e rest nul rmap))
-                   (t (nullable-work nil nil (car xs) (cons (NKAny (cdr xs)) rest) nul rmap)))))))
+            ((NK is-all xs)
+             (cond
+               ((eq res (not is-all)) (nullable-work t res e rest nul rmap))
+               ((null xs) (nullable-work t is-all e rest nul rmap))
+               (t (nullable-work nil nil (car xs) (cons (NK is-all (cdr xs)) rest) nul rmap)))))))
       (match e
-        ((PEmpty) (nullable-work t t e stk nul rmap))
-        ((PCut) (nullable-work t t e stk nul rmap))
         ((PAny) (nullable-work t nil e stk nul rmap))
-        ((PLit s) (nullable-work t (fx= (len s) 0) e stk nul rmap))
         ((PClass _ _) (nullable-work t nil e stk nul rmap))
-        ((PAnd _) (nullable-work t t e stk nul rmap))
-        ((PNot _) (nullable-work t t e stk nul rmap))
-        ((PStar _) (nullable-work t t e stk nul rmap))
-        ((POpt _) (nullable-work t t e stk nul rmap))
+        ((PLit s) (nullable-work t (fx= (len s) 0) e stk nul rmap))
         ((PPlus x) (nullable-work nil nil x stk nul rmap))
         ((PCap _ x) (nullable-work nil nil x stk nul rmap))
         ((PSeq xs) (if (null xs) (nullable-work t t e stk nul rmap)
-                     (nullable-work nil nil (car xs) (cons (NKAll (cdr xs)) stk) nul rmap)))
+                     (nullable-work nil nil (car xs) (cons (NK t (cdr xs)) stk) nul rmap)))
         ((PChoice xs) (if (null xs) (nullable-work t nil e stk nul rmap)
-                        (nullable-work nil nil (car xs) (cons (NKAny (cdr xs)) stk) nul rmap)))
+                        (nullable-work nil nil (car xs) (cons (NK nil (cdr xs)) stk) nul rmap)))
         ((PRef nm)
          (let ((idx (map-get-or rmap nm -1)))
-           (nullable-work t (and (fx>= idx 0) (not (fx= (i32-vec-ref nul idx) 0))) e stk nul rmap))))))
+           (nullable-work t (and (fx>= idx 0) (not (fx= (i32-vec-ref nul idx) 0))) e stk nul rmap)))
+        (_ (nullable-work t t e stk nul rmap)))))
 
   ;; Conservative nullability predicate for expression e given rule nullability vector nul (O(1) stack).
   (def expr-nullable? ((e PegExpr) (nul i32-vec) (rmap (map str i64))) -> bool
     (nullable-work nil nil e nil nul rmap))
-
-  ;; Extracts the 8-word FIRST set of rule idx from flat table fsets into unique dst.
-  (def- rule-first-slice ((fsets i32-vec) (idx i64) (w i64) (dst !i32-vec)) -> i32-vec
-    (if (fx>= w 8)
-      dst
-      (rule-first-slice fsets idx (fx+ w 1) (i32-vec-set dst w (i32-vec-ref fsets (fx+ (fxshl idx 3) w))))))
 
   ;; Pushes sequence prefix elements up to and including the first non-nullable item onto wl.
   (def- push-seq-prefix ((xs (list PegExpr)) (nul i32-vec) (rmap (map str i64)) (wl (list PegExpr))) -> (list PegExpr)
@@ -776,52 +834,64 @@
           (push-seq-prefix (cdr xs) nul rmap (cons h wl))
           (cons h wl)))))
 
-  ;; Iterative O(1)-stack FIRST-set union over worklist wl.
-  (def- first-work ((wl (list PegExpr)) (nul i32-vec) (fsets i32-vec) (rmap (map str i64)) (acc i32-vec)) -> i32-vec
+  ;; Iterative O(1)-stack FIRST-set union accumulating in-place into unique !i32-vec acc.
+  (def- first-work ((wl (list PegExpr)) (nul i32-vec) (fsets i32-vec) (rmap (map str i64))
+                    (allow-empty? bool) (acc !i32-vec)) -> i32-vec
     (if (null wl)
       acc
-      (let ((rest (cdr wl)))
-        (match (car wl)
+      (let ((e (car wl)) (rest (cdr wl)))
+        (match e
           ((PAny) (bset-all))
-          ((PLit s) (first-work rest nul fsets rmap (if (fx= (len s) 0) acc (bset-add acc (byte s 0)))))
-          ((PClass bits _) (first-work rest nul fsets rmap (bset-union acc bits)))
-          ((PStar x) (first-work (cons x rest) nul fsets rmap acc))
-          ((PPlus x) (first-work (cons x rest) nul fsets rmap acc))
-          ((POpt x) (first-work (cons x rest) nul fsets rmap acc))
-          ((PCap _ x) (first-work (cons x rest) nul fsets rmap acc))
-          ((PSeq xs) (first-work (push-seq-prefix xs nul rmap rest) nul fsets rmap acc))
-          ((PChoice xs) (first-work (push-exprs-wl xs rest) nul fsets rmap acc))
+          ((PLit s) (first-work rest nul fsets rmap allow-empty? (if (fx= (len s) 0) acc (bset-add! acc (byte s 0)))))
+          ((PClass bits _)
+           (first-work rest nul fsets rmap allow-empty?
+             (if (fx< (i32-vec-len bits) 8) (bset-empty) (bset-or-slice acc bits 0 0))))
+          ((PSeq xs) (first-work (push-seq-prefix xs nul rmap rest) nul fsets rmap allow-empty? acc))
+          ((PAnd _) (first-work rest nul fsets rmap allow-empty? acc))
+          ((PNot _) (first-work rest nul fsets rmap allow-empty? acc))
           ((PRef nm)
-           (let ((idx (map-get-or rmap nm -1)))
-             (first-work rest nul fsets rmap
-               (if (fx>= idx 0) (bset-union acc (rule-first-slice fsets idx 0 (i32-vec-make 8 0))) acc))))
-          (_ (first-work rest nul fsets rmap acc))))))
+           (let ((idx (map-get-or rmap nm -1))
+                 (flen (i32-vec-len fsets)))
+             (first-work rest nul fsets rmap allow-empty?
+               (if (or (fx< idx 0) (and allow-empty? (fx= flen 0)))
+                 acc
+                 (bset-or-slice acc fsets (if (fx< idx (fxshr flen 3)) (fxshl idx 3) flen) 0)))))
+          (_ (first-work (expr-push-kids e rest) nul fsets rmap allow-empty? acc))))))
 
   ;; Sound superset of bytes that can begin a non-empty match of expression e (O(1) stack).
   (def expr-first-set ((e PegExpr) (nul i32-vec) (fsets i32-vec) (rmap (map str i64))) -> i32-vec
-    (first-work (list e) nul fsets rmap (bset-empty)))
+    (first-work (list e) nul fsets rmap nil (bset-empty)))
 
   ;; Prepends elements of xs onto worklist wl (order does not affect size or tag-presence scans).
   (def- push-exprs-wl ((xs (list PegExpr)) (wl (list PegExpr))) -> (list PegExpr)
     (if (null xs) wl (push-exprs-wl (cdr xs) (cons (car xs) wl))))
 
+  ;; Pushes all immediate child expressions of e onto worklist wl in O(1) stack.
+  (def- expr-push-kids ((e PegExpr) (wl (list PegExpr))) -> (list PegExpr)
+    (match e
+      ((PSeq xs) (push-exprs-wl xs wl))
+      ((PChoice xs) (push-exprs-wl xs wl))
+      ((PStar x) (cons x wl))
+      ((PPlus x) (cons x wl))
+      ((POpt x) (cons x wl))
+      ((PAnd x) (cons x wl))
+      ((PNot x) (cons x wl))
+      ((PCap _ x) (cons x wl))
+      (_ wl)))
+
   ;; Iterative O(1)-stack worklist check for node kind tag (0=PCut, 1=PRef, 2=PCap, 3=PChoice).
   (def- expr-has-tag-wl? ((wl (list PegExpr)) (tag i64)) -> bool
     (if (null wl)
       nil
-      (let ((rest (cdr wl)))
-        (match (car wl)
-          ((PCut) (if (fx= tag 0) t (expr-has-tag-wl? rest tag)))
-          ((PRef _) (if (fx= tag 1) t (expr-has-tag-wl? rest tag)))
-          ((PCap _ x) (if (fx= tag 2) t (expr-has-tag-wl? (cons x rest) tag)))
-          ((PChoice xs) (if (fx= tag 3) t (expr-has-tag-wl? (push-exprs-wl xs rest) tag)))
-          ((PSeq xs) (expr-has-tag-wl? (push-exprs-wl xs rest) tag))
-          ((PStar x) (expr-has-tag-wl? (cons x rest) tag))
-          ((PPlus x) (expr-has-tag-wl? (cons x rest) tag))
-          ((POpt x) (expr-has-tag-wl? (cons x rest) tag))
-          ((PAnd x) (expr-has-tag-wl? (cons x rest) tag))
-          ((PNot x) (expr-has-tag-wl? (cons x rest) tag))
-          (_ (expr-has-tag-wl? rest tag))))))
+      (let* ((e (car wl))
+             (rest (cdr wl))
+             (hit (match e
+                    ((PCut) (fx= tag 0))
+                    ((PRef _) (fx= tag 1))
+                    ((PCap _ _) (fx= tag 2))
+                    ((PChoice _) (fx= tag 3))
+                    (_ nil))))
+        (if hit t (expr-has-tag-wl? (expr-push-kids e rest) tag)))))
 
   ;; True iff e contains a Cut (`^`) operator.
   (def expr-has-cut? ((e PegExpr)) -> bool (expr-has-tag-wl? (list e) 0))
@@ -837,19 +907,7 @@
 
   ;; Iterative O(1)-stack node counter over PegExpr worklist wl.
   (def- expr-size-wl ((wl (list PegExpr)) (acc i64)) -> i64
-    (if (null wl)
-      acc
-      (let ((rest (cdr wl)) (a1 (fx+ acc 1)))
-        (match (car wl)
-          ((PSeq xs) (expr-size-wl (push-exprs-wl xs rest) a1))
-          ((PChoice xs) (expr-size-wl (push-exprs-wl xs rest) a1))
-          ((PStar x) (expr-size-wl (cons x rest) a1))
-          ((PPlus x) (expr-size-wl (cons x rest) a1))
-          ((POpt x) (expr-size-wl (cons x rest) a1))
-          ((PAnd x) (expr-size-wl (cons x rest) a1))
-          ((PNot x) (expr-size-wl (cons x rest) a1))
-          ((PCap _ x) (expr-size-wl (cons x rest) a1))
-          (_ (expr-size-wl rest a1))))))
+    (if (null wl) acc (expr-size-wl (expr-push-kids (car wl) (cdr wl)) (fx+ acc 1))))
 
   ;; Total number of PegExpr nodes in expression tree e (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def expr-size ((e PegExpr)) -> i64
@@ -898,97 +956,74 @@
                 (if (has rmap nm)
                   (check-expr-wl rest rmap c1 max-n has-cap)
                   (r/Err (cat "peg: undefined rule '" (clip-quote nm) "'"))))
-               ((PSeq xs) (check-expr-wl (push-dep-rev (reverse xs) d1 rest) rmap c1 max-n has-cap))
                ((PChoice xs)
                 (if (null xs)
                   (r/Err "peg: empty choice expression")
-                  (check-expr-wl (push-dep-rev (reverse xs) d1 rest) rmap c1 max-n has-cap)))
-               ((PStar x) (check-expr-wl (cons (cons x d1) rest) rmap c1 max-n has-cap))
-               ((PPlus x) (check-expr-wl (cons (cons x d1) rest) rmap c1 max-n has-cap))
-               ((POpt x) (check-expr-wl (cons (cons x d1) rest) rmap c1 max-n has-cap))
-               ((PAnd x) (check-expr-wl (cons (cons x d1) rest) rmap c1 max-n has-cap))
-               ((PNot x) (check-expr-wl (cons (cons x d1) rest) rmap c1 max-n has-cap))
+                  (check-expr-wl (push-dep-rev (push-exprs-wl xs nil) d1 rest) rmap c1 max-n has-cap)))
                ((PCap nm x)
                 (if (fx> (len nm) (max-name-bytes))
                   (r/Err (cat "peg: capture name '" (clip-quote nm) "' exceeds 256 bytes"))
                   (check-expr-wl (cons (cons x d1) rest) rmap c1 max-n t)))
-               (_ (check-expr-wl rest rmap c1 max-n has-cap)))))))))
-
-  ;; Validates expression AST depth, node budget, non-empty classes, and defined rule references (O(1) stack).
-  (def- check-expr ((e PegExpr) (rmap (map str i64)) (depth i64) (cnt i64)
-                    (max-n i64) (has-cap bool)) -> (r/Result (pair i64 bool) str)
-    (check-expr-wl (list (cons e depth)) rmap cnt max-n has-cap))
+               (_ (check-expr-wl (push-dep-rev (expr-push-kids e nil) d1 rest) rmap c1 max-n has-cap)))))))))
 
   ;; Validates every rule's expression AST sequentially under shared node budget.
   (def- check-all-rules ((rules (vec PegRule)) (i i64) (n i64) (rmap (map str i64))
                          (cnt i64) (max-n i64) (has-cap bool)) -> (r/Result bool str)
     (if (fx>= i n)
       (r/Ok has-cap)
-      (match (check-expr (pegrule-expr (vec-ref rules i)) rmap 0 cnt max-n has-cap)
+      (match (check-expr-wl (list (cons (pegrule-expr (vec-ref rules i)) 0)) rmap cnt max-n has-cap)
         ((r/Err m) (r/Err m))
         ((r/Ok st) (check-all-rules rules (fx+ i 1) n rmap (car st) max-n (cdr st))))))
 
-  ;; Copies src[i..n) into fresh unique dst in O(n).
-  (def- copy-i32-vec ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n) dst (copy-i32-vec src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+  ;; Copies src[i..n) into unique dst[base+i..base+n) in O(n).
+  (def- copy-i32-at ((src i32-vec) (dst !i32-vec) (base i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32-at src (i32-vec-set dst (fx+ base i) (i32-vec-ref src i)) base (fx+ i 1) n)))
 
   ;; Sets dst[idx] = 1 for every rule index in newly in-place.
-  (def- mark-nul-list ((newly (list i64)) (dst !i32-vec)) -> i32-vec
+  (def- mark-nul-list ((newly (list i64)) (dst !i32-vec)) -> !i32-vec
     (if (null newly) dst (mark-nul-list (cdr newly) (i32-vec-set dst (car newly) 1))))
 
   ;; One sweep of the monotone least-fixed-point nullability solver, collecting newly nullable rule indices.
   (def- nul-sweep ((rules (vec PegRule)) (i i64) (n i64) (rmap (map str i64))
-                   (nul i32-vec) (newly (list i64))) -> (list i64)
+                   (nul &i32-vec) (newly (list i64))) -> (list i64)
     (cond
       ((fx>= i n) newly)
       ((not (fx= (i32-vec-ref nul i) 0))
        (nul-sweep rules (fx+ i 1) n rmap nul newly))
-      ((expr-nullable? (pegrule-expr (vec-ref rules i)) nul rmap)
+      ((nullable-work nil nil (pegrule-expr (vec-ref rules i)) nil nul rmap)
        (nul-sweep rules (fx+ i 1) n rmap nul (cons i newly)))
       (t (nul-sweep rules (fx+ i 1) n rmap nul newly))))
 
-  ;; Iterates nullability sweeps until convergence (at most n passes, at most one copy per sweep).
+  ;; Iterates nullability sweeps in-place until convergence (at most n passes, zero per-sweep copies).
   (def- compute-nullable ((rules (vec PegRule)) (n i64) (rmap (map str i64))
-                          (nul i32-vec) (iters i64)) -> i32-vec
+                          (nul !i32-vec) (iters i64)) -> i32-vec
     (if (fx> iters n)
       nul
       (let ((newly (nul-sweep rules 0 n rmap nul nil)))
         (if (null newly)
           nul
-          (compute-nullable rules n rmap (mark-nul-list newly (copy-i32-vec nul (i32-vec-make n 0) 0 n)) (fx+ iters 1))))))
+          (compute-nullable rules n rmap (mark-nul-list newly nul) (fx+ iters 1))))))
 
   ;; Iterative O(1)-stack nullable-loop check over worklist wl.
   (def- check-loops-wl ((wl (list PegExpr)) (rname str) (nul i32-vec) (rmap (map str i64))) -> (? str)
     (if (null wl)
       nil
-      (let ((rest (cdr wl)))
-        (match (car wl)
-          ((PStar x)
-           (if (expr-nullable? x nul rmap)
-             (cat "peg: nullable infinite loop in rule '" rname "'")
-             (check-loops-wl (cons x rest) rname nul rmap)))
-          ((PPlus x)
-           (if (expr-nullable? x nul rmap)
-             (cat "peg: nullable infinite loop in rule '" rname "'")
-             (check-loops-wl (cons x rest) rname nul rmap)))
-          ((PSeq xs) (check-loops-wl (push-exprs-wl (reverse xs) rest) rname nul rmap))
-          ((PChoice xs) (check-loops-wl (push-exprs-wl (reverse xs) rest) rname nul rmap))
-          ((POpt x) (check-loops-wl (cons x rest) rname nul rmap))
-          ((PAnd x) (check-loops-wl (cons x rest) rname nul rmap))
-          ((PNot x) (check-loops-wl (cons x rest) rname nul rmap))
-          ((PCap _ x) (check-loops-wl (cons x rest) rname nul rmap))
-          (_ (check-loops-wl rest rname nul rmap))))))
-
-  ;; Rejects any PStar or PPlus whose body is statically nullable (O(1) stack).
-  (def- check-loops ((e PegExpr) (rname str) (nul i32-vec) (rmap (map str i64))) -> (? str)
-    (check-loops-wl (list e) rname nul rmap))
+      (let* ((e (car wl))
+             (rest (cdr wl))
+             (bad (match e
+                    ((PStar x) (expr-nullable? x nul rmap))
+                    ((PPlus x) (expr-nullable? x nul rmap))
+                    (_ nil))))
+        (if bad
+          (cat "peg: nullable infinite loop in rule '" rname "'")
+          (check-loops-wl (expr-push-kids e rest) rname nul rmap)))))
 
   ;; Checks every rule body for nullable infinite loops.
   (def- check-all-loops ((rules (vec PegRule)) (i i64) (n i64) (nul i32-vec) (rmap (map str i64))) -> (? str)
     (if (fx>= i n)
       nil
       (let* ((rl (vec-ref rules i))
-             (err (check-loops (pegrule-expr rl) (pegrule-name rl) nul rmap)))
+             (err (check-loops-wl (list (pegrule-expr rl)) (pegrule-name rl) nul rmap)))
         (if (not (null err)) err (check-all-loops rules (fx+ i 1) n nul rmap)))))
 
   ;; Iterative O(1)-stack collection of rule indices callable at offset 0 of expressions in wl.
@@ -996,33 +1031,23 @@
                        (include-la bool) (acc (list i64))) -> (list i64)
     (if (null wl)
       acc
-      (let ((rest (cdr wl)))
-        (match (car wl)
+      (let ((e (car wl)) (rest (cdr wl)))
+        (match e
           ((PRef nm)
            (let ((idx (map-get-or rmap nm -1)))
              (left-calls-wl rest nul rmap include-la (if (fx>= idx 0) (cons idx acc) acc))))
           ((PSeq xs) (left-calls-wl (push-seq-prefix xs nul rmap rest) nul rmap include-la acc))
-          ((PChoice xs) (left-calls-wl (push-exprs-wl xs rest) nul rmap include-la acc))
-          ((PStar x) (left-calls-wl (cons x rest) nul rmap include-la acc))
-          ((PPlus x) (left-calls-wl (cons x rest) nul rmap include-la acc))
-          ((POpt x) (left-calls-wl (cons x rest) nul rmap include-la acc))
           ((PAnd x) (left-calls-wl (if include-la (cons x rest) rest) nul rmap include-la acc))
           ((PNot x) (left-calls-wl (if include-la (cons x rest) rest) nul rmap include-la acc))
-          ((PCap _ x) (left-calls-wl (cons x rest) nul rmap include-la acc))
-          (_ (left-calls-wl rest nul rmap include-la acc))))))
+          (_ (left-calls-wl (expr-push-kids e rest) nul rmap include-la acc))))))
 
-  ;; Collects rule indices callable at offset 0 of expression e (include-la=t for LR graph, nil for FIRST graph).
-  (def- expr-left-calls ((e PegExpr) (nul i32-vec) (rmap (map str i64))
-                         (include-la bool) (acc (list i64))) -> (list i64)
-    (left-calls-wl (list e) nul rmap include-la acc))
-
-  ;; Builds call-graph adjacency vector (include-la=t for LR left-call graph, nil for FIRST-set dependency graph).
+  ;; Builds call-graph adjacency vector in-place (include-la=t for LR graph, nil for FIRST graph).
   (def- build-left-adj ((rules (vec PegRule)) (i i64) (n i64) (nul i32-vec) (rmap (map str i64))
-                        (include-la bool) (acc (list (list i64)))) -> (vec (list i64))
+                        (include-la bool) (out (!vec (list i64)))) -> (vec (list i64))
     (if (fx>= i n)
-      (apply vec (reverse acc))
-      (let ((es (expr-left-calls (pegrule-expr (vec-ref rules i)) nul rmap include-la nil)))
-        (build-left-adj rules (fx+ i 1) n nul rmap include-la (cons es acc)))))
+      out
+      (let ((es (left-calls-wl (list (pegrule-expr (vec-ref rules i))) nul rmap include-la nil)))
+        (build-left-adj rules (fx+ i 1) n nul rmap include-la (vec-set out i es)))))
 
   ;; Pops Tarjan stack through root u, returning (comp, rest-tstk).
   (def- tarjan-pop-comp ((u i64) (tstk (list i64)) (comp (list i64))) -> (values (list i64) (list i64))
@@ -1082,11 +1107,11 @@
                     (i32-vec-set low v t1)
                     (i32-vec-set onstk v 1)
                     (cons v tstk) t1 sccs)))
-               ((not (fx= (i32-vec-ref onstk v) 0))
-                (let ((lu (i32-vec-ref low u)))
-                  (tarjan-dfs adj n next-root dfs1 disc (if (fx< dv lu) (i32-vec-set low u dv) low)
-                    onstk tstk timer sccs)))
-               (t (tarjan-dfs adj n next-root dfs1 disc low onstk tstk timer sccs)))))))))
+               (t
+                (let* ((lu (i32-vec-ref low u))
+                       ((low2 !i32-vec) (if (and (not (fx= (i32-vec-ref onstk v) 0)) (fx< dv lu))
+                                          (i32-vec-set low u dv) low)))
+                  (tarjan-dfs adj n next-root dfs1 disc low2 onstk tstk timer sccs))))))))))
 
   ;; Computes all SCCs of graph adj (size n) in exact reverse topological order (sinks first).
   (def- tarjan-sccs ((adj (vec (list i64))) (n i64)) -> (list (list i64))
@@ -1108,10 +1133,6 @@
           (assign-lr-sccs (cdr sccs) adj (fx+ sid 1) (mark-scc-nodes comp sid lr))
           (assign-lr-sccs (cdr sccs) adj sid lr)))))
 
-  ;; Copies 8-word set src into unique fsets[base..base+7] in-place.
-  (def- write-bset8 ((fsets !i32-vec) (base i64) (src i32-vec) (w i64)) -> !i32-vec
-    (if (fx>= w 8) fsets (write-bset8 (i32-vec-set fsets (fx+ base w) (i32-vec-ref src w)) base src (fx+ w 1))))
-
   ;; ORs 8-word slice fsets[src-base..+7] into unique accumulator bset dst in-place.
   (def- bset-or-slice ((dst !i32-vec) (fsets &i32-vec) (src-base i64) (w i64)) -> !i32-vec
     (if (fx>= w 8)
@@ -1124,8 +1145,8 @@
                           (empty-f i32-vec) (fsets !i32-vec)) -> !i32-vec
     (if (fx>= i n)
       fsets
-      (let ((lf (expr-first-set (pegrule-expr (vec-ref rules i)) nul empty-f rmap)))
-        (seed-local-first rules (fx+ i 1) n nul rmap empty-f (write-bset8 fsets (fxshl i 3) lf 0)))))
+      (let ((lf (first-work (list (pegrule-expr (vec-ref rules i))) nul empty-f rmap t (bset-empty))))
+        (seed-local-first rules (fx+ i 1) n nul rmap empty-f (copy-i32-at lf fsets (fxshl i 3) 0 8)))))
 
   ;; Unions fsets[v] over all neighbor indices v in nbrs into unique acc.
   (def- union-nbr-first ((nbrs (list i64)) (fsets &i32-vec) (acc !i32-vec)) -> !i32-vec
@@ -1142,14 +1163,14 @@
 
   ;; Writes unified 8-word set uni to every rule u in SCC comp in-place.
   (def- write-scc-first ((comp (list i64)) (uni i32-vec) (fsets !i32-vec)) -> !i32-vec
-    (if (null comp) fsets (write-scc-first (cdr comp) uni (write-bset8 fsets (fxshl (car comp) 3) uni 0))))
+    (if (null comp) fsets (write-scc-first (cdr comp) uni (copy-i32-at uni fsets (fxshl (car comp) 3) 0 8))))
 
   ;; Propagates exact FIRST sets across all SCCs in reverse topological order in one O(V+E) pass in-place.
   (def- propagate-first-sccs ((sccs (list (list i64))) (adj (vec (list i64))) (fsets !i32-vec)) -> i32-vec
     (if (null sccs)
       fsets
       (let* ((comp (car sccs))
-             (uni (union-scc-first comp adj fsets (i32-vec-make 8 0))))
+             (uni (union-scc-first comp adj fsets (bset-empty))))
         (propagate-first-sccs (cdr sccs) adj (write-scc-first comp uni fsets)))))
 
   ;; Validates parsed or programmatic PegRules and runs nullability, loop, Tarjan LR-SCC, and exact 1-pass FIRST analyses.
@@ -1171,12 +1192,11 @@
                        (lerr (check-all-loops rules 0 nr nul rmap)))
                   (if (not (null lerr))
                     (r/Err lerr)
-                    (let* ((left-adj (build-left-adj rules 0 nr nul rmap t nil))
+                    (let* ((left-adj (build-left-adj rules 0 nr nul rmap t (vec-make nr nil)))
                            (lr-sccs (tarjan-sccs left-adj nr))
                            (lr (assign-lr-sccs lr-sccs left-adj 1 (i32-vec-make nr 0)))
-                           (first-adj (build-left-adj rules 0 nr nul rmap nil nil))
+                           (first-adj (build-left-adj rules 0 nr nul rmap nil (vec-make nr nil)))
                            (first-sccs (tarjan-sccs first-adj nr))
-                           (empty-f (i32-vec-make (fxshl nr 3) 0))
-                           ((f0 !i32-vec) (seed-local-first rules 0 nr nul rmap empty-f (i32-vec-make (fxshl nr 3) 0)))
+                           ((f0 !i32-vec) (seed-local-first rules 0 nr nul rmap (i32-vec-make 0 0) (i32-vec-make (fxshl nr 3) 0)))
                            (fsets (propagate-first-sccs first-sccs first-adj f0)))
                       (r/Ok (make-validatedgrammar rules rmap sidx nul lr fsets has-cap))))))))))))))

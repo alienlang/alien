@@ -299,7 +299,7 @@
       "tests/stdlib/media/ecc_qr_test.aln" "tests/stdlib/media/ecc_qr_edge_test.aln"
       "tests/stdlib/text/rope_crdt_regress_test.aln"
       "tests/stdlib/net/h2_ws_test.aln" "tests/stdlib/net/h2_ws_hostile_test.aln" "tests/stdlib/net/h2_ws_regress_test.aln"
-      "tests/stdlib/text/peg_test.aln" "tests/stdlib/text/peg_hostile_test.aln"
+      "tests/stdlib/text/peg_test.aln" "tests/stdlib/text/peg_syntax_w8k_test.aln" "tests/stdlib/text/peg_hostile_test.aln"
       "tests/stdlib/math/scicomp_test.aln" "tests/stdlib/math/scicomp_oracle_test.aln" "tests/stdlib/math/scicomp_fuzz_test.aln"
       "tests/stdlib/math/scicomp_regress_test.aln"
       "tests/stdlib/media/vision_test.aln" "tests/stdlib/media/vision_regress_test.aln"

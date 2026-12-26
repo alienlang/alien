@@ -5025,6 +5025,10 @@
       (ra run-opt-fallback-dual "text.peg_vm (7 @opt-hot)" "lib/text/peg_vm.aln")
       (ra run-modes "peg --strict-types --caps none" "tests/stdlib/text/peg_test.aln" strict "ALL_TESTS_PASSED digest=1573908768876304" all)
       (rat run-pure-a64 "peg" "tests/stdlib/text/peg_test.aln")
+      (ra run-modes "peg_syntax_w8k --strict-types --caps none" "tests/stdlib/text/peg_syntax_w8k_test.aln" strict
+        "PEG_SYNTAX_W8K_OK cases=10812 sha256=6fa66514f19e89ad9a182f6b3dc725099576b05568cb64d71cb91a7deca433c8 ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "peg_syntax_w8k" "tests/stdlib/text/peg_syntax_w8k_test.aln")
+      (rat run-pure-wasm32-compact "peg_syntax_w8k" "tests/stdlib/text/peg_syntax_w8k_test.aln")
       (ra run-modes "peg_opt_regress --strict-types --caps none" "tests/stdlib/text/peg_opt_regress_test.aln" strict
         "PEG_OPT_REGRESS_OK ALL_TESTS_PASSED" all)
       (rat run-peg-opt-regress)
