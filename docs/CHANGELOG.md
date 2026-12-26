@@ -259,6 +259,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Web dev push test in Alien:** An ACR driver relays, frames and checks the AMDV v2 web client session; its JavaScript keeps only the browser stand-ins, and every host call is now compared exactly.
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
+- **Touch browser bridge:** Turn admission, output records, buffer planning, lazy memory regions and sticky headers of the Wasm bridge are now Typed Alien-S in `ext/touch/web/am_wasm_exports_s.als`, and the AOT core exports its runtime calls directly instead of through 22 C wrappers. Same exports, no larger engine, and sticky-header lookups run 2.4x to 11x faster.
+- Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity
   (`T1 == T2 == T3 == T4 == T8 == T16 == scalar`), exact sequential first-error order, wave-bounded per-worker
   `with-arena` reclamation and per-worker slice handoff (no full-batch vector capture in `pmap-vec` closures;

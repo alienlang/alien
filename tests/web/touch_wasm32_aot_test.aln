@@ -311,6 +311,17 @@
              (root (b/run-steps (list node-bin) "." (ops/build-aot-steps art-dir (cdr cmds-dec)) "touch_wasm32_aot"))
              (out-vec (j/jget-vec root "out" (vec))) (core-set (jvec-to-set (j/jget-vec root "coreExports" (vec)) 0 (map))))
         (h/chk (j/jget-bool root "coreValid" nil) "alien_touch_core.wasm must validate")
+        ;; An empty descriptor fails verification (-22); each out-of-range meta reply is rejected before that (-1).
+        (h/chk-eq-s (str (j/jget-vec root "regs" (vec)))
+                    "#(\"-22,0,0\" \"-1,0,0\" \"-1,0,0\" \"-1,0,0\" \"-1,0,0\" \"-1,0,0\")" "register_aot meta bounds")
+        (h/chk (and (fx= (j/jget-int root "cbReg" -9) 0) (fx= (j/jget-int root "cbStatus" -9) 2)) "callback app reaches a patch")
+        ;; State and token are checked before the busy instance: only the pending token reaches the core, which reports
+        ;; BUSY (-21) in a cleared record. Every other call keeps the record.
+        (h/chk-eq-s (str (j/jget-vec root "cbLog" (vec)))
+                    (cat "#(\"init/2 abort -1 kept\" \"init/2 commit -1 kept\" \"render_row/2 abort -1 kept\" \"render_row/2 commit -1 kept\""
+                         " \"render_row/3 abort -1 kept\" \"render_row/3 abort -21 ebffffff" (s/repeat "0" 56) "\""
+                         " \"render_row/3 abort -21 kept\" \"render_row/3 commit -1 kept\" \"view/2 abort -1 kept\" \"view/2 commit -1 kept\")")
+                    "commit and abort inside app callbacks")
         (verify-proto-consts (j/jget-map root "proto" (map)))
         (chk-pair-parity (at out-vec 0) "counter" 2 2 "" nil)
         (chk-pair-parity (at out-vec 1) "w1_flex500" 2 2 "" nil)

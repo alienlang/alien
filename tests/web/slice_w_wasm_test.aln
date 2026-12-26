@@ -154,8 +154,8 @@
   (let ((s (find-section buf id)))
     (cat (sub buf 0 (at s 0)) (cat (bytes-byte id) (cat (enc-uleb (len body)) (cat body (sub buf (at s 2) (len buf))))))))
 
-;; Cap Wasm memory section max pages equal to min pages (forces OOM on grow).
-(def- limit-memory ((buf str)) -> str
+;; Cap the Wasm memory maximum at `pages`, or at the minimum when `pages` is 0 (forces OOM on grow).
+(def- limit-memory ((buf str) (pages i64)) -> str
   (let* ((s (find-section buf 5))
          (first (at s 1))
          (rm (read-uleb buf (fx+ first 2)))
@@ -163,7 +163,7 @@
     (chk-eq-i (byte buf first) 1 "memory count 1")
     (chk-eq-i (byte buf (fx+ first 1)) 0 "memory flags 0")
     (chk (fx< minp 128) "min pages < 128")
-    (cat (sub buf 0 (at s 0)) (cat (bytes-of (list 5 4 1 1 minp minp)) (sub buf (at s 2) (len buf))))))
+    (cat (sub buf 0 (at s 0)) (cat (bytes-of (list 5 4 1 1 minp (if (fx= pages 0) minp pages))) (sub buf (at s 2) (len buf))))))
 
 ;; Find export entry by name in Export section (id 7), returning (vec idx idx-at idx-end).
 (def- find-export-loop ((buf str) (p i64) (cnt i64) (name str)) -> (vec i64)
@@ -917,6 +917,10 @@
 
 ;; Verify one mutated Wasm binary validates in V8 yet fails build_wasm.aln audit with problem substring.
 (def- expect-audit-rejection ((node-bin str) (tmp str) (bytes str) (problem str)) -> bool (!fs !fs-ro !exec)
+  (expect-build-rejection node-bin tmp "--release" bytes problem))
+
+;; The same for one build mode of build_wasm.aln.
+(def- expect-build-rejection ((node-bin str) (tmp str) (mode str) (bytes str) (problem str)) -> bool (!fs !fs-ro !exec)
   (let* ((inp (cat tmp "/rejected.wasm"))
          (fake-ld (cat tmp "/test-linker"))
          (dest (cat tmp "/reject-output")))
@@ -929,7 +933,7 @@
     (sh/chmod 448 fake-ld)
     (sh/rm-rf dest)
     (let ((rr (sh/exec-env (list (cons "ALIEN_WASM_LD" fake-ld))
-                (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" "--release" "--out-dir" dest) "")))
+                (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" mode "--out-dir" dest) "")))
       (chk (not (fx= (at rr 0) 0)) (cat "audit must reject: " problem))
       (chk (s/contains (at rr 2) problem) (cat "audit stderr missing '" problem "': " (at rr 2)))
       (chk (not (sh/exists-p dest)) "reject-output must not exist"))))
@@ -980,6 +984,50 @@
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id early-ret) "stack restore bypassed by early exit")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id fall-th) "control or side effect after stack restore")
     (expect-audit-rejection node-bin tmp (replace-section bytes 7 wrong-sig) "wrong export signature: am_wasm_commit")))
+
+;; Runtime calls that the AOT core must export, listed apart from the table that build_wasm.aln links and checks.
+(def- aot-rt-names () -> (list str)
+  (list "const_str_reserve" "const_str" "str_cat" "str_eq" "str_from_int" "str_byte_len" "str_codepoints" "str_slice"
+        "mk_pair" "car" "cdr" "mk_vec" "vec_get" "vec_len" "vec_set" "vec_push" "vec_slice" "mk_struct" "struct_get"
+        "struct_tag_of" "mk_vnode" "mk_effect" "freeze"))
+
+;; Exact sorted exports of the AOT core, memory included.
+(def- aot-export-names () -> (list str)
+  (s/sort-strings
+    (cons "memory"
+      (append (s/split-char (cat "am_rt_" (string-join (aot-rt-names) " am_rt_")) 32)
+        (prefix-exports (list "init" "destroy" "turn_state" "instance_gen" "out_ptr" "buf_ptr" "buf_cap" "step"
+                              "provide_measures" "commit" "abort" "emit_recovery_reset" "read_effects" "ack_effects"
+                              "committed_view_epoch" "committed_code_epoch" "committed_frame_seq" "rodata_base"
+                              "rodata_cap" "argstack_base" "register_aot") nil)))))
+
+;; Drop one function export from Wasm bytes.
+(def- drop-export ((buf str) (name str)) -> str
+  (let* ((s (find-section buf 7)) (n (read-uleb buf (at s 1))) (e (export-entry buf name))
+         (start (fx- (at e 1) (fx+ (len name) 2))))
+    (chk (fx< (len name) 128) "one-byte name length")
+    (replace-section buf 7 (cat (enc-uleb (fx- (car n) 1)) (sub buf (cdr n) start) (sub buf (at e 2) (at s 2))))))
+
+;; Replace the kind byte and index of one export.
+(def- repoint-export ((buf str) (name str) (kind i64) (idx i64)) -> str
+  (let ((s (find-section buf 7)) (e (export-entry buf name)))
+    (replace-section buf 7 (cat (sub buf (at s 1) (fx- (at e 1) 1)) (bytes-byte kind) (enc-uleb idx) (sub buf (at e 2) (at s 2))))))
+
+;; Pin the AOT core's exports and require the build to refuse a missing one, a wrong argument width (the i64 effect kind
+;; of the core function behind am_rt_mk_effect), a wrong result type and a wrong kind.
+(def- check-aot-gate ((node-bin str) (tmp str)) -> bool (!fs !fs-ro !exec)
+  (let* ((path (cat tmp "/alien_touch_core.wasm"))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" "--aot-core" "--out-dir" tmp) ""))
+         (_ (chk-eq-i (at r 0) 0 (cat "AOT core build failed: " (at r 2))))
+         (core (read-file path)) (fn (lambda ((name str)) -> i64 (at (export-entry core name) 0)))
+         (meta (at (run-shim node-bin (list (cat "{\"op\":\"meta\",\"path\":" (j/encode path) "}"))) 0)))
+    (check-exports (j/jget-vec meta "exps" (vec)) (aot-export-names) 0)
+    (expect-build-rejection node-bin tmp "--aot-core" (drop-export core "am_rt_vec_slice") "export allowlist mismatch")
+    (expect-build-rejection node-bin tmp "--aot-core" (repoint-export core "am_rt_mk_effect" 0 (funcall fn "am_rt_mk_pair"))
+                            "wrong export signature: am_rt_mk_effect")
+    (expect-build-rejection node-bin tmp "--aot-core" (repoint-export core "am_rt_struct_tag_of" 0 (funcall fn "am_rt_car"))
+                            "wrong export signature: am_rt_struct_tag_of")
+    (expect-build-rejection node-bin tmp "--aot-core" (repoint-export core "am_rt_car" 3 0) "unexpected export: am_rt_car")))
 
 ;; True when any search dir in clang --print-search-dirs contains an executable wasm-ld.
 (def- has-bundled-wasm-ld ((ccs (list str))) -> bool (!fs-ro !exec)
@@ -1200,14 +1248,182 @@
                (_ (exercise-profile-events node-bin wpath counter 2))
                (_ (exercise-profile-events node-bin wpath counter 1))
                (lim-p (cat tmp (if dev "/lim_dev.wasm" "/lim_rel.wasm")))
-               (_ (write-file lim-p (limit-memory bytes)))
+               (_ (write-file lim-p (limit-memory bytes 0)))
                (_ (exercise-lifecycle-depth-effects node-bin wpath lim-p effects edge tree257 vm257 dev))
-               (_ (exercise-anim-ambs-varlist node-bin wpath)))
+               (_ (exercise-anim-ambs-varlist node-bin wpath))
+               (_ (exercise-bridge node-bin tmp wpath bytes counter effects dev)))
           (if dev
             (exercise-tape node-bin wpath counter dbl trap-bc)
-            (progn (check-audit-rejections node-bin tmp bytes) (check-bundled-toolchain tmp)))
+            (progn (check-audit-rejections node-bin tmp bytes) (check-aot-gate node-bin tmp) (check-bundled-toolchain tmp)))
           (print (s/trim log))
           first)))))
+
+;; Run (cmd . want) pairs: "" checks nothing, "rc:N" wants status N, "rej:N" wants it with an untouched snapshot,
+;; "out:N" wants an empty record with status N, and any other string is a sticky-header result `status:id:offset`.
+(def- run-table ((node-bin str) (label str) (rows (list (pair str str)))) -> (vec any) !exec
+  (let ((res (run-shim node-bin (row-cmds rows nil))))
+    (check-table rows res 0 label)
+    res))
+
+;; The commands of `run-table` rows.
+(def- row-cmds ((rows (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc) (row-cmds (cdr rows) (cons (car (car rows)) acc))))
+
+;; Check each row of `run-table` against its result.
+(def- check-table ((rows (list (pair str str))) (res (vec any)) (i i64) (label str)) -> bool
+  (if (null rows) t
+    (let* ((want (cdr (car rows))) (r (at res i)) (what (cat label " row " (str i))))
+      (cond
+        ((equal want "") t)
+        ((s/starts-with want "rej:") (chk-rej r (int (sub want 4 (len want))) what))
+        ((s/starts-with want "rc:") (chk-eq-i (j/jget-int r "rc" -999) (int (sub want 3 (len want))) what))
+        ((s/starts-with want "out:") (chk-empty-out (j/jget-map r "out" (map)) (int (sub want 4 (len want))) what))
+        (t (chk-eq-s (cat (str (j/jget-int r "status" -999)) ":" (j/jget-str r "id" "") ":" (j/jget-str r "yOffsetQ4" ""))
+                     want what)))
+      (check-table (cdr rows) res (fx+ i 1) label))))
+
+;; JSON objects of (vec id top height) sections.
+(def- sections-json ((hs (list (vec i64))) (acc (list str))) -> str
+  (if (null hs) (string-join (reverse acc) ",")
+    (let ((h (car hs)))
+      (sections-json (cdr hs) (cons (cat "{\"id\":" (str (at h 0)) ",\"top\":" (j/encode (cat (str (at h 1)) "n"))
+                                         ",\"height\":" (str (at h 2)) "}") acc)))))
+
+;; A sticky-header query over (vec id top height) sections at scroll position y.
+(def- c-sticky ((y i64) (hs (list (vec i64)))) -> str
+  (cat "{\"op\":\"vl\",\"fn\":\"sticky\",\"y\":" (j/encode (cat (str y) "n")) ",\"hs\":[" (sections-json hs nil) "]}"))
+
+;; Sticky headers at every bound of the scroll, top, height and count checks, and with a next header past the first.
+(def- sticky-rows () -> (list (pair str str))
+  (let ((lim 70368744177664))
+    (list
+      (cons (c-sticky (fx- 0 lim) (list (vec 7 (fx- 0 lim) 5))) "1:7n:0n")
+      (cons (c-sticky lim (list (vec 7 lim 1000000000))) "1:7n:0n")
+      (cons (c-sticky (fx- -1 lim) (list (vec 7 0 5))) "-1::")
+      (cons (c-sticky (fx+ lim 1) (list (vec 7 0 5))) "-1::")
+      (cons (c-sticky 0 (list (vec 7 (fx+ lim 1) 5))) "-1::")
+      (cons (c-sticky 0 (list (vec 7 (fx- -1 lim) 5))) "-1::")
+      (cons (c-sticky 0 (list (vec 7 0 -1))) "-1::")
+      (cons (c-sticky 0 (list (vec 7 0 1000000001))) "-1::")
+      (cons (c-sticky 0 nil) "0::")
+      (cons (c-sticky 50 (list (vec 7 100 5))) "0::")
+      (cons (c-sticky 50 (list (vec 4294967299 0 80) (vec 8 100 80) (vec 9 200 80))) "1:4294967299n:-30n")
+      (cons (c-stage 1 (s/repeat (bytes-byte 0) 6168)) "")
+      (cons (c-call "prim_sticky_header" (vec 256 "0n") nil) "rc:1")
+      (cons (c-call "prim_sticky_header" (vec 257 "0n") nil) "rc:-1")
+      (cons (c-call "prim_sticky_header" (vec (BAD-U32) "0n") nil) "rc:-1"))))
+
+;; Rejections against an empty output record, so that a gate which lets a bad call reach the core is seen to write it.
+(def- gate-rows ((wasm-path str) (counter str) (dev bool)) -> (list (pair str str))
+  (let* ((n (len counter)) (big (BAD-U32)) (state "{\"op\":\"state\"}")
+         (ev-vp (make-amev 1 0 0 0 1 0 0 0 0 "")) (ambs (make-ambs-chunk 1 9 9 0 1 (make-ambp 1 9 9)))
+         (turn (list (cons (c-stage 1 ev-vp) "") (cons (c-call "step" (vec (len ev-vp)) nil) "rc:1"))))
+    (append
+      (list (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
+            (cons (c-call "init" (vec 0 0 0) nil) "rc:0")
+            (cons (c-stage 0 counter) "") (cons (c-call "load_bytecode" (vec n) nil) "rc:0") (cons state "out:0")
+            (cons (c-call "emit_recovery_reset" (vec) t) "rej:-1")
+            (cons (c-call "step" (vec "$CAP1_1") t) "rej:-1")
+            (cons (c-stage 1 ambs) "")
+            (cons (c-call "ambs_admit_direct" (vec "$CAP1_1") t) "rej:-1")
+            (cons (c-call "ambs_feed" (vec 0) t) "rej:-1")
+            (cons (c-call "ambs_feed" (vec "$CAP1_1") t) "rej:-1")
+            (cons (c-call "ambs_feed" (vec (len ambs)) nil) "rc:0")
+            (cons (c-call "anim_start_spring" (vec 1 23 1 0 0 100 300 26) nil) "rc:65536")
+            (cons (c-call "anim_cancel" (vec 0) nil) "rc:0") (cons (c-call "anim_cancel" (vec 65536) nil) "rc:1"))
+      (append
+        turn
+        (append
+          (list (cons (c-stage 2 (cat "AMMR" (s/repeat (bytes-byte 0) 20))) "")
+                (cons (c-call "provide_measures" (vec "$TOK_FLIP" 24) t) "rej:-1")
+                (cons "{\"op\":\"measure_reply\",\"save\":true}" "")
+                (cons (c-call "provide_measures" (vec "$TOK" 24) nil) "rc:-1") (cons state "out:-1")
+                (cons (c-call "abort" (vec "$TOK" 1) nil) "rc:0") (cons state "out:0"))
+          (if (not dev) nil
+            (list (cons (c-stage 1 (cat counter (make-identity-amdp counter nil))) "")
+                  (cons (c-call "apply_delta" (vec 0 84) t) "rej:-1")
+                  (cons (c-call "apply_delta" (vec n 0) t) "rej:-1")
+                  (cons (c-call "apply_delta" (vec 1 big) t) "rej:-1")
+                  (cons (c-call "apply_delta" (vec "$CAP1_1" 1) t) "rej:-1")
+                  (cons (c-call "tape_replay_reload" (vec n 0) t) "rej:-1"))))))))
+
+;; Dev tape without a checkpoint: starting it over unacknowledged effects fails and leaves nothing to replay. A turn that
+;; was aborted is not recorded by the commit of a later recovery turn, nor is a turn that commits after a failed start
+;; or after the tape stops.
+(def- tape-rows ((wasm-path str) (eff-bc str)) -> (list (pair str str))
+  (let ((n (len eff-bc)) (vp (make-amev 1 0 0 0 1 0 0 0 0 "")) (pop (make-amev 7 1 1 0 1 0 0 0 1 ""))
+        (vp2 (make-amev 1 1 2 0 1 0 0 0 0 "")))
+    (list (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
+          (cons (c-call "init" (vec 0 2 1) nil) "rc:0")
+          (cons (c-stage 0 eff-bc) "") (cons (c-call "load_bytecode" (vec n) nil) "rc:0")
+          (cons (c-stage 1 vp) "") (cons (c-call "step" (vec (len vp)) nil) "rc:2")
+          (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+          (cons (c-stage 1 pop) "") (cons (c-call "step" (vec (len pop)) nil) "rc:2")
+          (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+          (cons (c-call "tape_start" (vec) nil) "rc:-17") (cons (c-call "tape_replay_reload" (vec n 0) t) "rej:-17")
+          (cons (c-call "ack_effects" (vec) nil) "rc:0")
+          (cons "{\"op\":\"state\"}" "out:0")
+          (cons (c-call "tape_replay_reload" (vec n 0) t) "rej:-1")
+          (cons (c-stage 1 vp2) "") (cons (c-call "step" (vec (len vp2)) nil) "rc:2")
+          (cons (c-call "commit" (vec "$TOK") nil) "rc:0") (cons (c-call "tape_count" (vec) nil) "rc:0")
+          (cons (c-call "tape_start" (vec) nil) "rc:0")
+          (cons (c-call "tape_replay_reload" (vec "$CAP0_1" 0) t) "rej:-1")
+          (cons (c-stage 1 vp2) "") (cons (c-call "step" (vec (len vp2)) nil) "rc:2")
+          (cons (c-call "abort" (vec "$TOK" 1) nil) "rc:0")
+          (cons (c-call "emit_recovery_reset" (vec) nil) "rc:2") (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+          (cons (c-call "tape_count" (vec) nil) "rc:0")
+          (cons (c-stage 1 vp2) "") (cons (c-call "step" (vec (len vp2)) nil) "rc:2")
+          (cons (c-call "tape_stop" (vec) nil) "rc:0") (cons (c-call "commit" (vec "$TOK") nil) "rc:0")
+          (cons (c-call "tape_count" (vec) nil) "rc:0"))))
+
+;; Page-capped modules: a failed init leaves only its status, a failed region reports OOM, and a region kept from a
+;; smaller tier survives a failed growth of a larger one but is never handed out inside its slab.
+(def- region-rows ((p30 str) (p-large str) (ambs str)) -> (list (pair str str))
+  (let ((inst (lambda ((p str)) -> (pair str str) (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode p) "}") "")))
+        (init (lambda ((tier i64)) -> str (c-call "init" (vec 0 0 tier) nil)))
+        (vl (c-call "varlist_init" (vec 10 1600) nil)) (state "{\"op\":\"state\"}"))
+    (list
+      (funcall inst p30) (cons (funcall init 2) "rc:-7") (cons state "out:-7")
+      (cons (funcall init 0) "rc:0") (cons state "out:0")
+      (funcall inst p-large)
+      (cons (funcall init 0) "rc:0") (cons vl "rc:0") (cons (c-call "destroy" (vec) nil) "")
+      (cons (funcall init 2) "rc:0") (cons vl "rc:-7")
+      (cons (c-stage 1 ambs) "") (cons (c-call "ambs_feed" (vec (len ambs)) nil) "rc:-7")
+      (cons state "out:-7")
+      (cons (c-call "destroy" (vec) nil) "")
+      (cons (funcall init 0) "rc:0") (cons vl "rc:0"))))
+
+;; Exercise the bridge kernels of am_wasm_exports_s.als and their C boundary: buffer plan, admission, lazily grown
+;; regions and sticky headers.
+(def- exercise-bridge ((node-bin str) (tmp str) (wasm-path str) (bytes str) (counter str) (eff-bc str)
+                         (dev bool)) -> bool (!fs !exec)
+  (let* ((mode (if dev "dev" "release")) (p30 (cat tmp "/cap30_" mode ".wasm")) (p-large (cat tmp "/cap_" mode ".wasm"))
+         (_ (write-file p30 (limit-memory bytes 30)))
+         (_ (write-file p-large (limit-memory bytes (if dev 116 110))))
+         (plan (run-table node-bin "buffer plan"
+                 (list (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
+                       (cons (c-call "init" (vec 0 0 0) nil) "rc:0") (cons "{\"op\":\"state\"}" "out:0"))))
+         (ps (j/jget-vec (at plan 2) "ptrs" (vec))) (cs (j/jget-vec (at plan 2) "caps" (vec))))
+    (chk-eq-i (fx+ (at ps 0) (at cs 0)) (at ps 1) "events follow bytecode")
+    (chk-eq-i (fx+ (at ps 1) (at cs 1)) (at ps 2) "measures follow events")
+    (chk-eq-i (fx+ (at ps 2) (at cs 2)) (j/jget-int (at plan 2) "mem" 0) "measures end the tier")
+    (chk-eq-i (at cs 2) 6168 "measure capacity")
+    (let* ((vp (make-amev 1 0 0 0 2147483649 0 0 0 0 ""))
+           (r (run-table node-bin "high environment generation"
+                (list (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
+                      (cons (c-call "init" (vec 0 2 1) nil) "rc:0")
+                      (cons (c-stage 0 eff-bc) "") (cons (c-call "load_bytecode" (vec (len eff-bc)) nil) "rc:0")
+                      (cons (c-stage 1 vp) "") (cons (c-call "step" (vec (len vp)) nil) "rc:2") (cons "{\"op\":\"state\"}" ""))))
+           (o (j/jget-map (at r 6) "out" (map))))
+      (chk-eq-i (j/jget-int o "meta0" 0) 2147483649 "patch meta0 is the environment generation")
+      (chk-eq-i (j/jget-int o "meta1" 0) 1 "patch meta1 is the code epoch"))
+    (run-table node-bin "gate" (gate-rows wasm-path counter dev))
+    (if dev (run-table node-bin "tape" (tape-rows wasm-path eff-bc)) plan)
+    (run-table node-bin "sticky"
+      (cons (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
+            (cons (cons (c-call "init" (vec 0 0 0) nil) "rc:0") (sticky-rows))))
+    (run-table node-bin "regions" (region-rows p30 p-large (make-ambs-chunk 1 9 9 0 1 (make-ambp 1 9 9))))
+    t))
 
 ;; CLI entry point: runs release + dev Wasm ABI, audit, toolchain, and LP64 C11 parity checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

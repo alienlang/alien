@@ -144,7 +144,7 @@ All host APIs enforce the existing AlienTouch single-UI-thread confinement contr
 - **Slab & binary budgets:**
   - `_Static_assert(sizeof(AmLayoutStyle) == 60)` and `_Static_assert(sizeof(AmTNode) == 144)`.
   - `AM_SLAB_WIDGET` stays unchanged (`629,056 B` AOT-only / `<= 1 MiB` dev).
-  - **Wasm32 budgets:** Release `.wasm` code+data stays `<= 48 KiB` gzipped (64 KiB BSS contributes `0 B` to `.wasm` file size and `+1` linear memory page at runtime), and the linked recursion stack witness remains exact at **`12,704 B`**.
+  - **Wasm32 budgets:** Release `.wasm` code+data stays `<= 48 KiB` gzipped (64 KiB BSS contributes `0 B` to `.wasm` file size and `+1` linear memory page at runtime), and the build audit keeps the linked worst-case stack within its **`196,608 B`** limit.
   - `ext/touch/web/build_wasm.aln` SHA-256 `bound-sources` updated for `am_layout.c`, `am_vm.c`, and added `am_layout_v2.c` / `am_ambp_stream.c`.
   - Zero dev/hot-reload/tape symbols under `-DALIEN_TOUCH_RELEASE` and zero VM symbols under `-DALIEN_TOUCH_AOT_ONLY`.
 - **Non-core host integration tests (per `docs/design-review.md`):**
