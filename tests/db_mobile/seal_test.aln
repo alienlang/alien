@@ -826,7 +826,90 @@
          (no-key-p be6b good-b slot-16) (no-key-p be6b good-b box-16) (no-key-p be6b good-b gone)
          (fx= (err-code (sl/seal-log-header stale 2 11 (seq-bytes 33 24))) 19))))
 
-;; Run all 12 test groups; returns 0 if all pass, else 1-based failing group index.
+;; Count live SecretSlots created after marker lo and before marker hi (both slot ids, id = generation << 12 | index).
+(def- live-slots-loop ((gen i64) (hi-gen i64) (idx i64) (n i64)) -> i64
+  (cond ((fx>= gen hi-gen) n)
+        ((fx>= idx 4096) (live-slots-loop (fx+ gen 1) hi-gen 0 n))
+        (t (live-slots-loop gen hi-gen (fx+ idx 1)
+                            (if (secret-slot-live-p (fxxor (fxshl gen 12) idx)) (fx+ n 1) n)))))
+
+;; Live SecretSlots created strictly between marker slots lo and hi.
+(def- live-slots-between ((lo i64) (hi i64)) -> i64
+  (live-slots-loop (fx+ (fxshr lo 12) 1) (fxshr hi 12) 0 0))
+
+;; Build a ring on be from handles made by mk through one constructor (pre? selects the prechecked one). True iff it gives
+;; error code want (0 = Ok) and leaves exactly live SecretSlots, counting the inputs and everything derived from them.
+(def- ring-inputs-p ((be sl/SealBackend) (pre? bool) (mk (fn () (pair (? sl/SealKey) (? sl/SealKey)))) (want i64)
+                     (live i64)) -> bool
+  (let* ((did (seq-bytes 16 32))
+         (lo (secret-slot-from-bytes "marker"))
+         (ks (mk))
+         (r (if pre? (sl/seal-keyring-new-from-keys-prechecked be 1 did (car ks) 42 (cdr ks))
+                     (sl/seal-keyring-new-from-keys be 1 did (car ks) 42 (cdr ks))))
+         (hi (secret-slot-from-bytes "marker"))
+         (ok (and (fx= (err-code r) want) (fx= (live-slots-between lo hi) live)))
+         (_r (match r ((res/Ok kr) (sl/sealkeyring-wiped (sl/seal-keyring-wipe! kr))) ((res/Err _) nil)))
+         (none (fx= (live-slots-between lo hi) 0))
+         (_lo (secret-slot-wipe! lo))
+         (_hi (secret-slot-wipe! hi)))
+    (and ok none)))
+
+;; Every unusable handle in each key position gives SealBadKey (3), one handle in both positions gives
+;; SealKeySeparationViolation (2), and neither raises nor leaves a slot live. n-role is the slots a good ring holds. An
+;; all-zero key gives SealBadKey from the checked constructor; the prechecked one leaves that check to its caller.
+(def- bad-inputs-p ((be sl/SealBackend) (pre? bool) (foreign (fn () sl/SealKey)) (n-role i64)) -> bool
+  (let* ((good (lambda ((start i64)) -> sl/SealKey ((sl/sealbackend-from-bytes be) (seq-bytes start 32))))
+         (slot (lambda ((n i64)) -> sl/SealKey
+                 (sl/make-sealkey (secret-slot-from-bytes (seq-bytes 1 n)) (lambda () -> str ""))))
+         (wiped (lambda () -> sl/SealKey (let* ((k (slot 32)) (_w (secret-slot-wipe! (sl/sealkey-id k)))) k)))
+         (zero (lambda () -> sl/SealKey ((sl/sealbackend-from-bytes be) (zeros 32))))
+         (n-zero (lambda ((n i64)) -> i64 (if (and pre? (fx> n-role 0)) n 0)))
+         (z-code (if pre? 0 3))
+         (each (lambda ((bad (fn () sl/SealKey))) -> bool
+                 (and (ring-inputs-p be pre? (lambda () (cons (bad) nil)) 3 0)
+                      (ring-inputs-p be pre? (lambda () (cons nil (bad))) 3 0)
+                      (ring-inputs-p be pre? (lambda () (cons (bad) (good 90))) 3 0)
+                      (ring-inputs-p be pre? (lambda () (cons (good 50) (bad))) 3 0)))))
+    (and (ring-inputs-p be pre? (lambda () (cons (good 50) (good 90))) 0 n-role)
+         (each foreign) (each sl/seal-key-empty) (each wiped) (each (lambda () -> sl/SealKey (slot 16)))
+         (ring-inputs-p be pre? (lambda () (cons (zero) nil)) z-code (n-zero 3))
+         (ring-inputs-p be pre? (lambda () (cons nil (zero))) z-code (n-zero 1))
+         (ring-inputs-p be pre? (lambda () (cons (zero) (good 90))) z-code (n-zero 4))
+         (ring-inputs-p be pre? (lambda () (cons (good 50) (zero))) z-code (n-zero 4))
+         (ring-inputs-p be pre? (lambda () (let ((k (good 50))) (cons k k))) 2 0)
+         (ring-inputs-p be pre? (lambda () (cons (good 50) (good 50))) 2 0))))
+
+;; Handle carrying both a live 32-byte SecretSlot (all-zero when zero? is set) and a box.
+(def- mixed-key ((zero? bool) (box-len i64)) -> sl/SealKey
+  (let ((box (seq-bytes 120 box-len)))
+    (sl/make-sealkey (secret-slot-from-bytes (if zero? (zeros 32) (seq-bytes 1 32))) (lambda () -> str box))))
+
+;; Handles with both a slot and a box, in each key position. Checks must look at the key that derivation uses: a slot
+;; backend rejects an all-zero slot whatever the box holds and otherwise uses and wipes the slot, and the boxed backend
+;; rejects the handle and still wipes its slot. The prechecked constructor leaves the zero check to its caller.
+(def- mixed-inputs-p ((be sl/SealBackend) (pre? bool) (slots? bool)) -> bool
+  (let* ((good (lambda ((start i64)) -> sl/SealKey ((sl/sealbackend-from-bytes be) (seq-bytes start 32))))
+         (each (lambda ((zero? bool) (box-len i64)) -> bool
+                 (let* ((ok? (and slots? (or pre? (not zero?))))
+                        (want (if ok? 0 3)))
+                   (and (ring-inputs-p be pre? (lambda () (cons (mixed-key zero? box-len) nil)) want (if ok? 3 0))
+                        (ring-inputs-p be pre? (lambda () (cons nil (mixed-key zero? box-len))) want (if ok? 1 0))
+                        (ring-inputs-p be pre? (lambda () (cons (mixed-key zero? box-len) (good 90))) want (if ok? 4 0))
+                        (ring-inputs-p be pre? (lambda () (cons (good 50) (mixed-key zero? box-len))) want (if ok? 4 0)))))))
+    (and (each t 1) (each t 32) (each nil 1) (each nil 32))))
+
+;; Both constructors that take key handles, on both Wasm backends.
+(def- g13-ring-inputs () -> bool
+  (let* ((be6a (skw/seal-backend-wasm))
+         (be6b (skw/seal-backend-wasm-6b))
+         (boxed (lambda () -> sl/SealKey ((sl/sealbackend-from-bytes be6a) (seq-bytes 1 32))))
+         (slotted (lambda () -> sl/SealKey ((sl/sealbackend-from-bytes be6b) (seq-bytes 1 32)))))
+    (and (bad-inputs-p be6a nil slotted 0) (bad-inputs-p be6a t slotted 0)
+         (bad-inputs-p be6b nil boxed 4) (bad-inputs-p be6b t boxed 4)
+         (mixed-inputs-p be6a nil nil) (mixed-inputs-p be6a t nil)
+         (mixed-inputs-p be6b nil t) (mixed-inputs-p be6b t t))))
+
+;; Run all 13 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-errors-hooks)) 1)
@@ -841,4 +924,5 @@
     ((not (g10-edge-log-salt-sync)) 10)
     ((not (g11-rekey-and-wasm6b)) 11)
     ((not (g12-key-handles)) 12)
+    ((not (g13-ring-inputs)) 13)
     (t 0)))

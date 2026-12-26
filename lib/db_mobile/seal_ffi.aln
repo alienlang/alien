@@ -5,7 +5,8 @@
 ;;; via `ffi-read-str` before importing derived PRKs into non-moving wipeable SecretSlots (the caller wipes
 ;;; its own C/Swift/Kotlin buffers; derived PRKs and ephemeral per-object keys live in SecretSlots and are
 ;;; wiped on close). Under Wasm32 Option 6A, key wipe is logical inside the Wasm heap and physical key
-;;; erasure requires terminating the dedicated Worker on close/trap.
+;;; erasure requires ending the Worker. The default Worker is shared and outlives a close, so use a dedicated Worker
+;;; (dedicatedWorker: true) or call disposeSharedWorker().
 (module db_mobile.seal_ffi
   (export
     SEAL-FFI-ERR-BAD-HANDLE SEAL-FFI-ERR-SPAN SEAL-FFI-ERR-RANGE SEAL-FFI-ERR-FULL

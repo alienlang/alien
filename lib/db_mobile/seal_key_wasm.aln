@@ -5,7 +5,8 @@
 ;;; by seal-keyring-wipe!.
 ;;; Browser threat model. Protects: sealed files at rest in OPFS or a copied profile, against anyone without the key,
 ;;; including changes to their contents. Catches manifest rollback only if the host passes a min_generation floor kept
-;;; where it cannot be rolled back together with the files.
+;;; where it cannot be rolled back together with the files. Does not detect removal of the newest log frames past the
+;;; last LSN the manifest requires, because that looks like a torn write.
 ;;; Does not protect: against script running in the same origin, a malicious extension, or a debugger, all of which can
 ;;; read Wasm linear memory or call the exports while a ring is open. The caller supplies the key, so sealing is only as
 ;;; strong as where the page keeps it.
@@ -19,7 +20,7 @@
 
   (import db_mobile.seal :as sl)
 
-  ;; Wrap 32 key bytes behind a closure so printing a SealKey never exposes key material.
+  ;; Wrap 32 key bytes behind a closure so printing a SealKey never exposes key material. Boxed handles always have id 1.
   (def- wrap-key ((raw str)) -> sl/SealKey
     (sl/make-sealkey 1 (lambda () -> str raw)))
 
@@ -28,10 +29,11 @@
   (def- wasm-from-bytes ((raw str)) -> sl/SealKey
     (if (fx= (len raw) 32) (wrap-key raw) (sl/seal-key-empty)))
 
-  ;; True iff k is a boxed handle holding exactly 32 key bytes. A wipe does not change this under Option 6A, so
-  ;; liveness after a wipe is tracked on SealKeyRing.wiped.
+  ;; True iff k is a boxed handle (id 1) holding exactly 32 key bytes. Any other id names a SecretSlot, which this
+  ;; backend would never wipe. A wipe does not change the result under Option 6A, so liveness after a wipe is tracked on
+  ;; SealKeyRing.wiped.
   (def- wasm-live-p ((k sl/SealKey)) -> bool
-    (and (fx> (sl/sealkey-id k) 0) (fx= (len (funcall (sl/sealkey-box k))) 32)))
+    (and (fx= (sl/sealkey-id k) 1) (fx= (len (funcall (sl/sealkey-box k))) 32)))
 
   ;; Read the 32 key bytes behind k. A SecretSlot or empty handle carries an empty box; without this check HKDF would
   ;; run under the empty HMAC key and derive every PRK from public data alone.
