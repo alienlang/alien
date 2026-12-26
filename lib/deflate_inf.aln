@@ -591,8 +591,13 @@
            (fast-exit! out (fx- (fxshl pos1 3) (fx- bc1 (fxand e0 15))) olen 2))
           (t (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0))))))
 
+  ;; Inline 2-step overlap-safe copy of width w (4 or 8) for Mode 2 short-dist matches.
+  (defmacro dup-w! (out olen so w)
+    `(let (((__o !u8-vec) (u8-vec-copy ,out ,olen ,out ,so ,w)))
+       (u8-vec-copy __o (fx+ ,olen ,w) __o (fx+ ,so ,w) ,w)))
+
   ;; Mode 2 (short-dist blocks, 10-bit [0..1024)): 0-BCE speculative 8/9-bit parallel dual-lookup with unboxed i64 bc.
-  ;; Invariant bc >= 23 keeps e0/e1, e2/e3, e4/e5 parallel while plain i64 bc drops u64-fx masks and the e5-8 stack spill.
+  ;; Invariant bc >= 19 covers e1-9 (9+10b); fast exits reconstruct unread bits from absolute cursor (pos1*8 - bc1).
   (def- fused-loop-short! ((src str) (pos i64) (end16 i64) (bb i64) (bc i64) (out !u8-vec) (olen i64) (ocap i64)
                            (tab &i32-vec)) -> !u8-vec
     (if (or (fx< (i32-vec-len tab) 7168) (fx< pos 0) (fx> pos end16) (fx< olen 4) (fx> olen ocap))
@@ -686,9 +691,35 @@
                     (fused-loop-short! src pos1 end16 wn bn (u8-vec-copy out olen out so 4) ol1 ocap tab))
                    ((and (fx>= dist 8) (fx<= ln 8))
                     (fused-loop-short! src pos1 end16 wn bn (u8-vec-copy out olen out so 8) ol1 ocap tab))
-                   ((and (fx>= dist 32) (fx<= ln 32))
+                   ((and (fx>= dist ln) (fx<= ln 32))
                     (fused-loop-short! src pos1 end16 wn bn (u8-vec-copy out olen out so 32) ol1 ocap tab))
+                   ((and (fx>= dist 4) (fx<= ln 8))
+                    (fused-loop-short! src pos1 end16 wn bn (dup-w! out olen so 4) ol1 ocap tab))
+                   ((and (fx>= dist 8) (fx<= ln 16))
+                    (fused-loop-short! src pos1 end16 wn bn (dup-w! out olen so 8) ol1 ocap tab))
                    (t (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0)))))))
+          ((fx< e0 2013265920)
+           (let* ((ll (fxand e0 15)) (eb (fxand (fxshr e0 4) 15)) (lu (fx+ ll eb))
+                  (ln (fx+ (fxand (fxshr e0 8) 511) (u64-fx (u64-bzhi (u64-shr w0 (u64 ll)) (u64 eb)) 31)))
+                  (w1 (u64-shr w0 (u64 lu)))
+                  (de (i32-vec-ref tab (fx+ 5120 (u64-fx w1 1023)))))
+             (if (and (fx> de 0) (fx< de 2013265920))
+               (let* ((dl (fxand de 15)) (dex (fxand (fxshr de 4) 15)) (dtot (fx+ dl dex))
+                      (dist (fx+ (fxand (fxshr de 8) 32767)
+                                 (u64-fx (u64-bzhi (u64-shr w1 (u64 dl)) (u64 dex)) 8191)))
+                      (so (fx- olen dist)) (bn (fx- bc1 (fx+ lu dtot))))
+                 (if (or (fx<= dist 0) (fx< so 0) (fx> so ocap) (fx< bn 19))
+                   (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0)
+                   (let ((wn (u64-fx (u64-shr w1 (u64 dtot)) 1152921504606846975)) (ol1 (fx+ olen ln)))
+                     (cond
+                       ((and (fx>= dist ln) (fx<= ln 32))
+                        (fused-loop-short! src pos1 end16 wn bn (u8-vec-copy out olen out so 32) ol1 ocap tab))
+                       ((and (fx>= dist 8) (fx<= ln 16))
+                        (fused-loop-short! src pos1 end16 wn bn (dup-w! out olen so 8) ol1 ocap tab))
+                       ((and (fx>= dist 4) (fx<= ln 8))
+                        (fused-loop-short! src pos1 end16 wn bn (dup-w! out olen so 4) ol1 ocap tab))
+                       (t (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0))))))
+               (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0))))
           ((and (fx>= e0 2046820352) (fx< e0 2080374784))
            (fast-exit! out (fx- (fxshl pos1 3) (fx- bc1 (fxand e0 15))) olen 2))
           (t (fast-exit! out (fx- (fxshl pos1 3) bc1) olen 0))))))

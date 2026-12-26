@@ -4,7 +4,8 @@
 (module deflate_enc_ext
   (export repeat-hits enc-multi-run enc-multi-run-u8! enc-multi-run-str
           enc-dense-l6-run enc-dense-l6-str
-          enc-2way-run enc-2way-run-u8! enc-2way-run-str enc-filt-run)
+          enc-2way-run enc-2way-run-u8! enc-2way-run-str enc-filt-run
+          h5-ins-ok? h5-ins-rle1-probe!)
 
   (import deflate_huff :as h)
 
@@ -406,13 +407,51 @@
     (if (fx>= j e) w
       (h5-ins-go! s (h5-ins-1! w (bytes-u64-at s j) j) (fx+ j 1) e)))
 
+  ;; 0-BCE 4x sequential prev5 filler for RLE-1 matches (pd == 1): zero string loads, zero hash multiplies!
+  (def- h5-rle1-prev! ((w !i32-vec) (j i64) (e i64)) -> !i32-vec
+    (cond
+      ((or (fx< (i32-vec-len w) 53760) (fx>= j e)) w)
+      ((fx<= (fx+ j 4) e)
+       (let* ((j1 (fx+ j 1)) (j2 (fx+ j 2)) (j3 (fx+ j 3))
+              ((w1 !i32-vec) (i32-vec-set (i32-vec-set w (fx+ 20992 (fxand j 32767)) j)
+                                          (fx+ 20992 (fxand j1 32767)) j1))
+              ((w2 !i32-vec) (i32-vec-set (i32-vec-set w1 (fx+ 20992 (fxand j2 32767)) j2)
+                                          (fx+ 20992 (fxand j3 32767)) j3)))
+         (h5-rle1-prev! w2 (fx+ j 4) e)))
+      (t (h5-rle1-prev! (i32-vec-set w (fx+ 20992 (fxand j 32767)) j) (fx+ j 1) e))))
+
+  ;; True when [j..e) must skip interior insertion (small workspace, invalid/empty range, or >= 512 MiB cutoff).
+  (defmacro h5-ins-skip? (wlen slen j e)
+    `(or (fx< ,wlen 143872) (fx< ,j 0) (fx>= ,j ,e) (fx>= ,e 536870900) (fx> ,e (fx- ,slen 7))))
+
+  ;; Exported guard predicate sharing h5-ins-skip? for boundary unit tests without allocating 512 MiB.
+  (def h5-ins-ok? ((wlen i64) (slen i64) (j i64) (e i64)) -> bool
+    (not (h5-ins-skip? wlen slen j e)))
+
+  ;; 100%-exact RLE-1 interior inserter over [j..e) when s[j-1..nx) are all identical byte b (hashes once, tail via h5-ins).
+  (def- h5-ins-rle1! ((s str) (w !i32-vec) (j i64) (nx i64) (e i64)) -> !i32-vec
+    (let ((er (h/imin e (fx- nx 4))))
+      (if (or (h5-ins-skip? (i32-vec-len w) (len s) j e) (fx>= j er) (fx>= er 536870900) (fx> er (fx- (len s) 7)))
+        (h5-ins s w j e)
+        (let* ((w64 (bytes-u64-at s j))
+               (h5 (h5-of w64)) (o5 (i32-vec-ref w h5))
+               (h4 (h4-14u w64)) (h3 (h3-13u w64 135680))
+               ((w1 !i32-vec) (i32-vec-set w (fx+ 20992 (fxand j 32767)) o5))
+               ((w2 !i32-vec) (h5-rle1-prev! w1 (fx+ j 1) er))
+               ((w3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set w2 h5 er) h4 er) h3 er)))
+          (h5-ins s w3 er e)))))
+
   ;; Inserts interior positions [j..e) into h5+prev5, h4, and h3 hash tables (NOGC fast path).
   (def- h5-ins ((s str) (w !i32-vec) (j i64) (e i64)) -> !i32-vec
-    (if (or (fx< (i32-vec-len w) 143872) (fx< j 0) (fx>= j e) (fx>= e 536870900) (fx> e (fx- (len s) 7)))
+    (if (h5-ins-skip? (i32-vec-len w) (len s) j e)
       w
       (h5-ins-go! s w j e)))
 
-  ;; Scans one multi-head (5-byte chain + 3x-MLP 4/3-byte) lazy block into w[4608..20991] (0-BCE).
+  ;; Test-only exported entry point running private h5-ins-rle1! (mode=1) or h5-ins (mode=0) on w (DCE'd from prod binaries).
+  (def h5-ins-rle1-probe! ((s str) (w !i32-vec) (j i64) (nx i64) (e i64) (use-rle bool)) -> !i32-vec
+    (if use-rle (h5-ins-rle1! s w j nx e) (h5-ins s w j e)))
+
+  ;; Scans one multi-head (5-byte chain + deferred 4/3-byte) lazy block into w[4608..20991] (0-BCE, zero h4/h3 spills).
   (def- scan-multi ((s str) (w !i32-vec) (i i64) (ns i64) (pend i64) (cfg i64)) -> !i32-vec
     (let* ((n (len s)) (lim (fx- n 53)))
       (if (or (fx< (i32-vec-len w) 143872) (fx< ns 0) (fx>= ns 16384) (fx< i 0) (fx> i lim))
@@ -422,35 +461,45 @@
                (w64 (bytes-u64-at s i))
                (k (u64-fx w64 4294967295))
                (h5 (h5-of w64)) (o5 (i32-vec-ref w h5))
-               (h4 (h4-14u w64)) (o4 (if (fx< pl 4) (i32-vec-ref w h4) 0))
-               (h3 (h3-13u w64 135680)) (o3 (if (fx< pl 3) (i32-vec-ref w h3) 0))
                (lazy-lim (fxand cfg 511))
                (nice (fxand (fxshr cfg 10) 511))
-               (ch0 (fxshr cfg 25))
-               (ch (if (fx>= pl (fxand (fxshr cfg 19) 63)) (fxshr ch0 2) ch0))
                (base (if (fx> pl 4) pl 4))
                (live5 (and (fx> o5 0) (fx<= (fx- i (fx- o5 1)) 32768)
                            (fx< pl (if (fx< lazy-lim 24) 24 lazy-lim)) (fx<= (fx+ i (fx+ base 1)) n)))
                (b5
                  (if (not live5) 0
-                   (let ((bc0 (fxor 65535 (fxor (fxshl base 16) (fxor (fxshl nice 25) (fxshl ch 34)))))
-                         (t32-a (if (fx= base 4) (u64-fx (u64-shr w64 8) 4294967295) (bytes-u32-at s (fx+ i (fx- base 3))))))
+                   (let* ((ch0 (fxshr cfg 25))
+                          (ch (if (fx>= pl (fxand (fxshr cfg 19) 63)) (fxshr ch0 2) ch0))
+                          (bc0 (fxor 65535 (fxor (fxshl base 16) (fxor (fxshl nice 25) (fxshl ch 34)))))
+                          (t32-a (if (fx= base 4) (u64-fx (u64-shr w64 8) 4294967295) (bytes-u32-at s (fx+ i (fx- base 3))))))
                      (cond
                        ((fx<= nice 52) (l6-search-leaf s w o5 i bc0 t32-a))
                        ((and (fx= base 4) (fx< i 536870912) (fx<= (fx+ i 274) n))
-                        (chain-search s w o5 (fxor i (fxshl 1 38)) t32-a bc0))
+                        (if (fx= (bytes-u32-at s o5) t32-a)
+                          (chain-search s w o5 (fxor i (fxshl 1 38)) t32-a bc0)
+                          (let ((c2 (i32-vec-ref w (fx+ 20992 (fxand (fx- o5 1) 32767))))
+                                (min-c (h/imax 1 (fx- i 32767))))
+                            (if (or (fx<= ch 1) (fx< c2 min-c)) 0
+                              (chain-search s w c2 (fxor i (fxshl 1 38)) t32-a (fx- bc0 17179869184))))))
                        (t (l6-search-tail32 s w o5 i bc0 t32-a))))))
                (bd5 (fxand b5 65535))
                (bl5a (if (and (fx> bd5 0) (fx< bd5 65535)) (fxshr b5 16) 0))
                (bl5 (if (and (fx= bl5a 52) (fx<= nice 52)) (h/match-len s (fx- i bd5) i 52 (h/imin (fx- n i) 258)) bl5a))
-               (d4 (if (and (fx= bl5 0) (fx> o4 0))
-                     (let* ((p4 (fx- o4 1)) (d (fx- i p4)))
-                       (if (and (u64< (u64- (u64 d) 1) 32768) (fx= (bytes-u32-at s p4) k)) d 0))
+               (h4 (h4-14u w64)) (h3 (h3-13u w64 135680))
+               (d4 (if (and (fx= bl5 0) (fx< pl 4))
+                     (let ((o4 (i32-vec-ref w h4)))
+                       (if (fx> o4 0)
+                         (let* ((p4 (fx- o4 1)) (d (fx- i p4)))
+                           (if (and (u64< (u64- (u64 d) 1) 32768) (fx= (bytes-u32-at s p4) k)) d 0))
+                         0))
                      0))
-               (d3 (if (and (fx= bl5 0) (fx> o3 0))
-                     (let* ((p3 (fx- o3 1)) (d (fx- i p3)))
-                       (if (and (u64< (u64- (u64 d) 1) 4096)
-                                (fx= (fxand (fxxor k (bytes-u32-at s p3)) 16777215) 0)) d 0))
+               (d3 (if (and (fx= bl5 0) (fx< pl 3))
+                     (let ((o3 (i32-vec-ref w h3)))
+                       (if (fx> o3 0)
+                         (let* ((p3 (fx- o3 1)) (d (fx- i p3)))
+                           (if (and (u64< (u64- (u64 d) 1) 4096)
+                                    (fx= (fxand (fxxor k (bytes-u32-at s p3)) 16777215) 0)) d 0))
+                         0))
                      0))
                (use3 (and (fx= bl5 0) (fx> d3 0) (or (fx= d4 0) (fx>= (fxshr (fx- d4 1) 6) (h/imax 4 (fx- d3 1))))))
                (bl (cond ((fx> bl5 0) bl5) (use3 3) ((fx> d4 0) 4) (t 0)))
@@ -463,9 +512,12 @@
                   (or (fx<= bl pl) (and (fx= pl 3) (fx= bl 4) (fx>= (fxshr (fx- bd 1) 6) (h/imax 4 (fx- pd 1))))))
              (let* ((nx (fx+ i (fx- pl 1))) (e (h/imin nx (fx+ lim 1)))
                     ((w3 !i32-vec)
-                     (if (and (fx<= lazy-lim 16) (fx> pl 32))
-                       (h5-ins s (h5-ins s w2 (fx+ i 1) (h/imin e (fx+ i 12))) (fx- nx 2) e)
-                       (h5-ins s w2 (fx+ i 1) e))))
+                     (cond
+                       ((and (fx<= lazy-lim 16) (fx> pl 32))
+                        (h5-ins s (h5-ins s w2 (fx+ i 1) (h/imin e (fx+ i 12))) (fx- nx 2) e))
+                       ((and (fx= pd 1) (fx>= pl 12))
+                        (h5-ins-rle1! s w2 (fx+ i 1) nx e))
+                       (t (h5-ins s w2 (fx+ i 1) e)))))
                (scan-multi s (i32-vec-set w3 (fx+ 4608 ns) (near-match-tok pl pd)) nx (fx+ ns 1) 0 cfg)))
             ((fx>= pl 3) (scan-multi s (i32-vec-set w2 (fx+ 4608 ns) (lit-tok (byte s (fx- i 1)))) (fx+ i 1) (fx+ ns 1) (fxor (fxshl bl 16) bd) cfg))
             ((and (fx<= nice 52) (fx>= bl 52))
