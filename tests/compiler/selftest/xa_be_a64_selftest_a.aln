@@ -3028,3 +3028,151 @@
          (equal (xa-be-a64-sp-rel-deep-slots-max n15b-in 4608) n15b-in)
          (equal (xa-be-a64-sp-rel-deep-slots-max n15c-in 4608) n15c-in)
          (equal (xa-be-a64-sp-rel-deep-slots-max n16-in 4608) n16-in))))
+
+;; Build a synthetic framed AArch64 function containing a compact `-Os` `l.memcpy` loop using length register `r`.
+(def- xa-be-a64-st-mk-mcp-fn (nm r)
+  (list (list 'lbl nm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+        (list 'cmp-i r 0) '(bcond "le" 104) '(movz 3 0 0) (list 'subs-i 2 r 8) '(bcond "lo" 102)
+        '(lbl 101) '(ldr-rx 16 1 3 0) '(str-rx 16 0 3 0) '(add-i 3 3 8) '(subs-i 2 2 8) '(bcond "cs" 101)
+        '(lbl 102) '(adds-i 2 2 8) '(bcond "eq" 104)
+        '(lbl 103) '(ldr-rb 16 1 3 0) '(str-rb 16 0 3 0) '(add-i 3 3 1) '(subs-i 2 2 1) '(bcond "ne" 103)
+        '(lbl 104) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+
+;; Build a synthetic framed AArch64 function containing a compact `-Os` `l.memcpy` loop using string labels `.L_<pfx>_*`.
+(def- xa-be-a64-st-mk-mcp-str-fn (nm pfx)
+  (let ((l8 (cat ".L_" (cat pfx "_8")))
+        (lt (cat ".L_" (cat pfx "_t")))
+        (ltl (cat ".L_" (cat pfx "_tl")))
+        (ldn (cat ".L_" (cat pfx "_dn"))))
+    (list (list 'lbl nm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+          '(cmp-i 2 0) (list 'bcond "le" ldn) '(movz 3 0 0) '(subs-i 2 2 8) (list 'bcond "lo" lt)
+          (list 'lbl l8) '(ldr-rx 16 1 3 0) '(str-rx 16 0 3 0) '(add-i 3 3 8) '(subs-i 2 2 8) (list 'bcond "cs" l8)
+          (list 'lbl lt) '(adds-i 2 2 8) (list 'bcond "eq" ldn)
+          (list 'lbl ltl) '(ldr-rb 16 1 3 0) '(str-rb 16 0 3 0) '(add-i 3 3 1) '(subs-i 2 2 1) (list 'bcond "ne" ltl)
+          (list 'lbl ldn) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+
+;; Build 3 synthetic AArch64 functions ending in a 4-insn tail-call epilogue branching to `tgt`.
+(def- xa-be-a64-st-mk-tce3 (tgt)
+  (let ((mk (lambda (nm)
+              (list (list 'lbl nm) '(ldp-off 20 19 29 -3) '(ldp-off 22 21 29 -5)
+                    '(mov-rr 31 29) '(ldp-post 29 30 31 2) (list 'b tgt)))))
+    (list (mk "t1") (mk "t2") (mk "t3"))))
+
+;; Measure `xa-be-a64-outline-tce-pair` scaling on 2,000 vs 6,000 mid-body string labels in one IR (verifying O(N)).
+(def- xa-be-a64-st-mk-tce-lbls ((i i64) acc)
+  (if (fx<= i 0)
+    (cons '(lbl "xfn_big") (cons '(nop) acc))
+    (xa-be-a64-st-mk-tce-lbls (fx- i 1) (cons (list 'lbl (cat "xfn_s_" (str i))) (cons '(nop) acc)))))
+
+;; Pin Round-4/5 Lane-6 review fixes: secondary entry labels (`tce-sec-lbl-bad`), secondary backward-branch
+;; (`tce-sec-backbr-bad`), fail-closed unindexed targets (`tce-undef-bad`), cross-function `.L` branch LR check
+;; (`mcp-xfunc-dotl-bad`), and `adrp-lbl` ref indexing (`mcp-adrp-ok`).
+(def- xa-be-a64-selftest-lane6-r4-ok () -> bool
+  (let* ((tce-sec-lbl-bad
+           (null (nth 2 (xa-be-a64-outline-tce-pair
+                          (cons '((lbl "xfn_primary") (movz 15 0 0) (ret)
+                                  (lbl "xfn_alias") (add-r 0 0 15) (ret))
+                                (xa-be-a64-st-mk-tce3 "xfn_alias"))
+                          nil (map) "__xa_a64_tce_"))))
+         (tce-sec-backbr-bad
+           (null (nth 2 (xa-be-a64-outline-tce-pair
+                          (cons '((lbl "xfn_f") (movz 15 0 0) (lbl 10) (add-r 0 0 15) (ret)
+                                  (lbl "xfn_back_alias") (b 10))
+                                (xa-be-a64-st-mk-tce3 "xfn_back_alias"))
+                          nil (map) "__xa_a64_tce_"))))
+         (tce-undef-bad (null (nth 2 (xa-be-a64-outline-tce-pair (xa-be-a64-st-mk-tce3 "xfn_undef") nil (map) "__xa_a64_tce_"))))
+         (tce-big-ok (null (nth 2 (xa-be-a64-outline-tce-pair (list (xa-be-a64-st-mk-tce-lbls 2000 '((ret)))) nil (map) "__t_"))))
+         (m-dotl (list '(lbl "m_dotl") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                       '(cmp-i 2 0) '(bcond "le" 104) '(movz 3 0 0) '(subs-i 2 2 8) '(bcond "lo" 102)
+                       '(lbl 101) '(ldr-rx 16 1 3 0) '(str-rx 16 0 3 0) '(add-i 3 3 8) '(subs-i 2 2 8) '(bcond "cs" 101)
+                       '(lbl 102) '(adds-i 2 2 8) '(bcond "eq" 104)
+                       '(lbl 103) '(ldr-rb 16 1 3 0) '(str-rb 16 0 3 0) '(add-i 3 3 1) '(subs-i 2 2 1) '(bcond "ne" 103)
+                       '(lbl 104) '(b ".Lshared")))
+         (mcp-dotl-res (xa-be-a64-outline-mcp-pair
+                         (list m-dotl (xa-be-a64-st-mk-mcp-fn "m9" 2) (xa-be-a64-st-mk-mcp-fn "m10" 2))
+                         (list '((lbl ".Lshared") (ret))) (map) "st4_"))
+         (mcp-xfunc-dotl-bad (and (pairp (nth 2 mcp-dotl-res)) (equal (car (nth 0 mcp-dotl-res)) m-dotl)))
+         (m-s2 (xa-be-a64-st-mk-mcp-str-fn "m_s2" "copy2"))
+         (mcp-adrp-res (xa-be-a64-outline-mcp-pair
+                         (list m-s2 (xa-be-a64-st-mk-mcp-fn "m11" 2) (xa-be-a64-st-mk-mcp-fn "m12" 2))
+                         (list '((lbl "m_adrp_ref") (adrp-lbl 0 ".L_copy2_8") (ret))) (map) "st5_"))
+         (mcp-adrp-ok (and (pairp (nth 2 mcp-adrp-res)) (equal (car (nth 0 mcp-adrp-res)) m-s2))))
+    (and tce-sec-lbl-bad tce-sec-backbr-bad tce-undef-bad tce-big-ok mcp-xfunc-dotl-bad mcp-adrp-ok)))
+
+;; Run `xa-be-a64-outline-tce-pair` on one synthetic IR with `n` mid-body string labels (for empirical O(N) scaling check).
+(def xa-be-a64-selftest-tce-scale ((n i64)) -> bool
+  (null (nth 2 (xa-be-a64-outline-tce-pair (list (xa-be-a64-st-mk-tce-lbls n '((ret)))) nil (map) "__t_"))))
+
+;; Pin Lane-6 adversarial review fixes: `bcond`/`bcond-far` `"al"`/`"nv"` short encoding, `(cmp-sp 16 0)` liveness +
+;; prologue safety, `-Os` `l.memcpy` `r != 2` rejection vs `r == 2` accept, exact `zeros`/`qs-chk` code-upper bound,
+;; tail-call `x15` allowlist, and short-reloc 8B alignment + `0..7` addend checks.
+(def xa-be-a64-selftest-lane6-review-ok () -> bool (!try)
+  (let* ((sst-al (xa-be-a64-p3-stream-add-fn-ir-short
+                   '((lbl "f_al") (bcond "al" "ext_al") (bcond-far "al" "ext_al") (bcond-far "nv" "ext_al") (ret))
+                   0 (xa-be-a64-stream-new 0 nil)))
+         (al-rels (nth 3 sst-al))
+         (al-ok (and (fx= (nth 0 sst-al) 16) (fx= (nth 4 sst-al) 4) (fx= (xa-list-len al-rels) 3)
+                     (eq (nth 0 (nth 0 al-rels)) 'b26) (fx= (nth 3 (nth 0 al-rels)) 335544320)
+                     (eq (nth 0 (nth 1 al-rels)) 'b26) (fx= (nth 3 (nth 1 al-rels)) 335544320)
+                     (eq (nth 0 (nth 2 al-rels)) 'b26) (fx= (nth 3 (nth 2 al-rels)) 335544320)))
+         (ud-csp (xa-be-a64-peep-live-ud '(cmp-sp 16 0) 0 0 nil))
+         (csp-pro-bad (null (nth 2 (xa-be-a64-outline-prologues-pair
+                                     (xa-be-a64-st-mk-pro3 t nil '((cmp-sp 16 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                                     nil (map) "__xa_a64_pro_"))))
+         (csp-ok (and (not (fx= (fxand ud-csp 65536) 0)) (not (fx= (fxand ud-csp 1) 0)) csp-pro-bad))
+         (mcp-bad (null (nth 2 (xa-be-a64-outline-mcp-pair
+                                 (list (xa-be-a64-st-mk-mcp-fn "m1" 24) (xa-be-a64-st-mk-mcp-fn "m2" 24))
+                                 nil (map) "st_"))))
+         (mcp-good (pairp (nth 2 (xa-be-a64-outline-mcp-pair
+                                   (list (xa-be-a64-st-mk-mcp-fn "m3" 2) (xa-be-a64-st-mk-mcp-fn "m4" 2))
+                                   nil (map) "st_"))))
+         (m-ext (let ((base (xa-be-a64-st-mk-mcp-fn "m_ext" 2)))
+                  (cons (car base) (cons (cadr base) (cons (nth 2 base) (cons '(cbnz 4 102) (cdr (cddr base))))))))
+         (mcp-ext-res (xa-be-a64-outline-mcp-pair
+                        (list m-ext (xa-be-a64-st-mk-mcp-fn "m5" 2) (xa-be-a64-st-mk-mcp-fn "m6" 2))
+                        nil (map) "st2_"))
+         (m-ext-rw (car (nth 0 mcp-ext-res)))
+         (mcp-ext-ok (and (pairp (nth 2 mcp-ext-res))
+                          (equal m-ext-rw m-ext)
+                          (eq (at (xa-try (lambda ()
+                                            (xa-be-a64-p3-stream-add-fn-ir-short m-ext-rw 0 (xa-be-a64-stream-new 0 nil))))
+                                  0)
+                              'ok)))
+         (m-s1 (xa-be-a64-st-mk-mcp-str-fn "m_s1" "copy1"))
+         (m-sref '((lbl "m_sref") (adr-lbl 0 ".L_copy1_t") (ret)))
+         (mcp-xstr-res (xa-be-a64-outline-mcp-pair
+                         (list m-s1 (xa-be-a64-st-mk-mcp-fn "m7" 2) (xa-be-a64-st-mk-mcp-fn "m8" 2))
+                         (list m-sref) (map) "st3_"))
+         (m-s1-rw (car (nth 0 mcp-xstr-res)))
+         (sst-x0 (xa-be-a64-p3-stream-add-fn-ir-short m-s1-rw 0 (xa-be-a64-stream-new 0 nil)))
+         (sst-x1 (xa-be-a64-p3-stream-add-fn-ir-short m-sref 0 sst-x0))
+         (mcp-xstr-ok (and (pairp (nth 2 mcp-xstr-res))
+                           (equal m-s1-rw m-s1)
+                           (has (nth 1 sst-x1) ".L_copy1_t")))
+         (z-up (xa-be-a64-p3-ir-code-upper '((lbl "fz") (qs-chk "xq_0") (zeros 1048576) (ret)) 0))
+         (z-ok (fx>= z-up 1048592))
+         (tce-unk-bad (null (nth 2 (xa-be-a64-outline-tce-pair (xa-be-a64-st-mk-tce3 "ext_custom_asm") nil (map) "__xa_a64_tce_"))))
+         (tce-x15-bad (null (nth 2 (xa-be-a64-outline-tce-pair
+                                     (cons '((lbl "xfn_reads_x15") (add-r 0 0 15) (ret))
+                                           (xa-be-a64-st-mk-tce3 "xfn_reads_x15"))
+                                     nil (map) "__xa_a64_tce_"))))
+         (tce-fwd-bad (null (nth 2 (xa-be-a64-outline-tce-pair
+                                     (cons '((lbl "xfn_fwd_x15") (b "xfn_reads_x15"))
+                                           (cons '((lbl "xfn_reads_x15") (add-r 0 0 15) (ret))
+                                                 (xa-be-a64-st-mk-tce3 "xfn_fwd_x15")))
+                                     nil (map) "__xa_a64_tce_"))))
+         (tce-skip-bad (null (nth 2 (xa-be-a64-outline-tce-pair
+                                      (cons '((lbl "xfn_helper") (movz 0 42 0) (ret))
+                                            (xa-be-a64-st-mk-tce3 "xfn_helper"))
+                                      nil (put (map) "xfn_helper" t) "__xa_a64_tce_"))))
+         (tce-std-ok (pairp (nth 2 (xa-be-a64-outline-tce-pair
+                                     (cons '((lbl "xfn_helper") (movz 0 42 0) (ret))
+                                           (xa-be-a64-st-mk-tce3 "xfn_helper"))
+                                     nil (map) "__xa_a64_tce_"))))
+         (tbl-rel (put (put (map) "d_al8" (cons 4194312 nil)) "d_al4" (cons 4194308 nil)))
+         (ldr-good (numberp (xa-be-a64-p3-ldr19-word 0 "d_al8" 4194304 tbl-rel)))
+         (ldr-bad (eq (at (xa-try (lambda () (xa-be-a64-p3-ldr19-word 0 "d_al4" 4194304 tbl-rel))) 0) 'err))
+         (add-good (numberp (xa-be-a64-p3-resolve-short-rel 'adr21-add "d_al8" (cons 0 2) 4194304 tbl-rel (map))))
+         (add-bad-al (eq (at (xa-try (lambda () (xa-be-a64-p3-resolve-short-rel 'adr21-add "d_al4" (cons 0 2) 4194304 tbl-rel (map)))) 0) 'err))
+         (add-bad-ov (eq (at (xa-try (lambda () (xa-be-a64-p3-resolve-short-rel 'adr21-add "d_al8" (cons 0 8) 4194304 tbl-rel (map)))) 0) 'err)))
+    (and al-ok csp-ok mcp-bad mcp-good mcp-ext-ok mcp-xstr-ok z-ok tce-unk-bad tce-x15-bad tce-fwd-bad tce-skip-bad tce-std-ok ldr-good ldr-bad add-good add-bad-al add-bad-ov (xa-be-a64-selftest-lane6-r4-ok))))

@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Reduced AArch64 `-Os`/`-O2` binary sizes and compile-time instructions via single-pass prologue register-safety
+  bitmasking, frequency-ordered peephole predicates, expanded Tier-2 prologue/tail-call/`-Os` memcpy outlining,
+  and static ELF `ADR`/`LDR-lit`/short-branch relaxation, shrinking `deltablue_os_a64` by 5.01% (`61,960 -> 58,856 B`),
+  `mini_os_a64` by 4.66% (`203,224 -> 193,752 B`), `bounce_os_a64` by 4.24% (`52,792 -> 50,552 B`),
+  `bench/perf_guard/browser_rt.aln` `-Os` by 3.51% (`484,280 -> 467,288 B`), and `browser_os_a64` by 2.44%
+  (`1,446,312 -> 1,410,984 B`) while cutting `perf stat -e instructions:u` compile instructions by 0.16% to 1.30%
+  on `mini_os_a64`, `browser_rt`, and `hello_darwin_a64` `-O2` (near-neutral on small `-Os` targets) with
+  byte-identical x86-64/Wasm32 output.
+
 - Moved the [ABBA benchmark of AlienVLM against PyTorch](ml-vlm.md#abba-benchmark-against-pytorch) orchestration from
   Python to Alien (`run_a100_abba.aln` + capability-free `run_a100_abba_core.aln`) and shrunk `run_a100_abba.py` in
   place to the thin PyTorch/Transformers rival probe invoked by default (with `--py-bin`/`--pt-script` or `--pt-bin`
