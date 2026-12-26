@@ -1618,7 +1618,7 @@
                  (res/Ok (vec vnode2 sinfo jobs))))))))))
 
   ;; Render, admit and lay out LazyList rows [idx, end-idx) in order, row idx keyed by its index at window-relative
-  ;; y_q4. lay_lists builds and fills every row before lay_rows lays any out, so a row's render or construction
+  ;; y_q4. lay_lists builds and fills every row before the row passes lay any out, so a row's render or construction
   ;; error (tree-admit-err) or lay_fill error (fill-err below the list's depth: a nested LAZY_LIST / AM_VIEW_NATIVE
   ;; or a node deeper than AM_MAX_TREE_DEPTH, INVALID) outranks an earlier row's layout error: the first layout
   ;; error (lerr) only stops laying out later rows, which are still rendered, admitted and filled.
@@ -1864,7 +1864,7 @@
   ;; The error the C core reports for admitted roots (each (root width height), main tree first) whose layout under
   ;; ctx failed with e: lay_subtrees lays every root out before lay_lists windows any list and builds and fills its
   ;; rows, list by list in node index order, so a layout error anywhere comes first, then the first list's or row's
-  ;; window, construction or fill error; else e is a row layout error (lay_rows). Runs only after a failure.
+  ;; window, construction or fill error; else e is a row layout error (second lay_subtrees). Runs only after a failure.
   (def view-layout-err ((roots (list (tuple ui/VNode i64 i64))) (ctx LayoutCtx) (e i64)) -> i64
     (match (defer-layout roots ctx nil)
       ((res/Err le) le)

@@ -106,65 +106,23 @@
   (return (call-leaf flex-cap (ptr-load-i64 items off)
                      (ptr-load-i64 items (+ off 1)) (ptr-load-i64 items (+ off 2)))))
 
-;; Greedily consume one line of validated Q4 items. The first always fits, even
-;; when oversized. Subsequent sums are bounded by three Q4 maxima before the break.
-(def am_layout_s_line ((items (ptr i64)) (n i64) (inner i64) (gap i64)) -> i64
-  (if (or (u>= (- n 1) 0xffffffff) (ptr-null? items)) (return 0))
-  (let ((used i64 (call-leaf flex-basis items 0)) (i i64 1))
-    (while (< i n)
-      (set! used (+ (+ used gap) (call-leaf flex-basis items (shl i 2))))
-      (if (> used inner) (break))
-      (set! i (+ i 1)))
-    (return i)))
-
-;; Sign-extend a Q4 field from the C record before doing any arithmetic.
-(def- signed-q4 ((word i64)) -> i64
-  (return (sar (shl word 32) 32)))
-
 ;; Style words 0..9 are width/height, min/max pairs and TRBL padding; vn_parse_style keeps them in
-;; [0, 2^29-1], except auto width/height (-1). Intrinsic mode returns base/size or -2 overflow.
+;; [0, 2^29-1], except auto width/height (-1). Returns the unclamped intrinsic size << 32 | the clamped one, or -2 on
+;; overflow. `inner` and `align` are unused: the reviewed lay_intrinsic code still passes -1 and 0.
 (def am_layout_s_size ((style (ptr u32)) (height i64) (content i64) (inner i64) (align i64)) -> i64
   (let* ((base i64 (if (= height 0) (ptr-load-u32 style 0) (ptr-load-u32 style 1)))
          (mn i64 (if (= height 0) (ptr-load-u32 style 2) (ptr-load-u32 style 4)))
          (mx i64 (if (= height 0) (ptr-load-u32 style 3) (ptr-load-u32 style 5))))
-    ;; Bit 31 is the C sign bit: a negative word is auto, and its value is replaced below.
+    ;; Bit 31 is the C sign bit: a negative word is auto.
     (if (!= (shr base 31) 0)
-      (if (< inner 0)
-        (let ((a i64 (if (= height 0) (ptr-load-u32 style 9) (ptr-load-u32 style 6)))
-              (b i64 (if (= height 0) (ptr-load-u32 style 7) (ptr-load-u32 style 8))))
-          (set! base (+ content (+ a b))))
-        (set! base (if (or (= align 3) (< inner content)) inner content))))
+      (let ((a i64 (if (= height 0) (ptr-load-u32 style 9) (ptr-load-u32 style 6)))
+            (b i64 (if (= height 0) (ptr-load-u32 style 7) (ptr-load-u32 style 8))))
+        (set! base (+ content (+ a b)))))
     ;; Inline flex-cap on this per-node path; the minimum still wins over a lower maximum.
     (let* ((top i64 (if (< base mx) base mx))
            (size i64 (if (> top mn) top mn)))
-      (if (>= inner 0) (return size))
       (if (u> base 536870911) (return -2))
       (return (bit-or (shl base 32) (bit-and size 0xffffffff))))))
-
-;; Center rounds negative odd slack down. An axis already positioned by flex or scroll has zero slack.
-(def- cross-shift ((align i64) (slack i64)) -> i64
-  (return (cond ((= align 1) (sar slack 1)) ((= align 2) slack) (else 0))))
-
-;; Commit AmTNode.x/y together only if both final coordinates are in the signed Q4 envelope.
-(def am_layout_s_position ((node (ptr u32 mut)) (align i64) (x i64) (y i64) (dx i64) (dy i64)) -> i64
-  (let ((px i64 (+ x (call-leaf cross-shift align dx))) (py i64 (+ y (call-leaf cross-shift align dy))))
-    (if (or (u> (+ px 536870912) 1073741823) (u> (+ py 536870912) 1073741823)) (return -2))
-    ;; Checked u32 stores require the bit pattern, not a sign-extended negative coordinate.
-    (ptr-put-u32! node 11 (bit-and px 0xffffffff))
-    (ptr-put-u32! node 12 (bit-and py 0xffffffff)))
-  (return 0))
-
-;; Reflect each child in the parent after placement, clipping to a nonnegative Q4 origin.
-;; The validated tree supplies n consecutive 144-byte nodes starting at the first child.
-(def am_layout_s_mirror ((nodes (ptr u32 mut)) (n i64) (width i64)) -> i64
-  (if (or (u> n 0xffffffff) (ptr-null? nodes)) (return -1))
-  (let ((i i64 11) (end i64 (* n 36)))
-    (while (< i end)
-      (let ((x i64 (call-leaf signed-q4 (ptr-load-u32 nodes i)))
-            (w i64 (call-leaf signed-q4 (ptr-load-u32 nodes (+ i 2)))))
-        (ptr-put-u32! nodes i (call-leaf flex-cap (- (- width x) w) 0 536870911)))
-      (set! i (+ i 36))))
-  (return 0))
 
 ;; Scroll extents include padding even for empty lists. Check logical and scaled limits in order.
 (def am_layout_s_scroll ((top i64) (bottom i64) (extent i64) (scale i64)) -> i64
@@ -319,6 +277,232 @@
           (ptr-put-i64! sizes j (call-leaf flex-basis items off))
           (ptr-put-u8! flags j 1))
         (set! k (+ k 1)))))
+  (return 0))
+
+;; One node's record during a layout run, from am_layout.c. Offsets follow the target's pointer width.
+(struct-layout LAux
+  (vn c-ptr) (bw i32) (iw i32) (bh i32) (ih i32) (text0_w i32) (text0_h i32) (text1_w i32) (text1_h i32)
+  (wrap_line u16))
+
+;; The next four kernels visit n sibling nodes, a u32 count. `node` and `aux` are the slab offsets of the first one's
+;; AmTNode and LAux, and each kind of record is consecutive. `base` is the slab's address. LAux.vn points at an
+;; AmVNodeObj in the same slab, at least 144 bytes before its end, whose style starts at byte 64. A kernel returns -1
+;; when it reaches a record outside the slab.
+
+;; Resolve the main axis of a stack line by line. Store each child's size, line and offset, the last as its x or y.
+;; `mode` is 1 for a column, plus 2 or more to wrap. `sizes` to `flags` hold n entries each and `tmp`, which is also in
+;; the slab, holds n flex items. Every node is checked before the first line is charged. Also returns resolver errors.
+(def am_layout_s_flex ((slab (slice u8 mut)) (base i64) (node i64) (aux i64) (n i64) (tmp (ptr i64))
+                       (sizes (ptr i64 mut)) (pos (ptr i64 mut)) (indices (ptr u32 mut)) (flags (ptr u8 mut))
+                       (work (ptr i64 mut)) (inner i64) (gap i64) (justify i64) (mode i64)) -> i64
+  (if (or (< (len slab) 144) (< node 0) (> node (- (len slab) (* n 144))))
+    (return -1))
+  (let* ((column i64 (bit-and mode 1)) (q i64 (+ node (* 4 column))) (a i64 aux) (left i64 n) (line i64 0))
+    (while (> left 0)
+      (let ((k i64 0)
+            (used i64 0)
+            (b i64 a)
+            (item i64 (- (ptr-addr tmp) base)))
+        (while (< k left)
+          (if (or (u> b (- (len slab) (sizeof LAux))) (u> item (- (len slab) 32))) (return -1))
+          (let ((vn i64 (- (field-get LAux vn slab b) base)))
+            (if (u> vn (- (len slab) 144)) (return -1))
+            (let ((base-size i64 (load-u32 slab (+ vn 116))) (factors i64 (load-u64 slab (+ vn 108)))
+                  (bounds i64 (if (= column 0) (load-u64 slab (+ vn 72)) (load-u64 slab (+ vn 80)))))
+              ;; Bit 31 is the C sign bit: an auto basis takes the intrinsic size.
+              (if (!= (shr base-size 31) 0)
+                (set! base-size (if (= column 0) (load-u32 slab (+ b (offsetof LAux bw)))
+                                  (load-u32 slab (+ b (offsetof LAux bh))))))
+              (put-u64! slab item base-size)
+              (put-u64! slab (+ item 8) (bit-and bounds 0xffffffff))
+              (put-u64! slab (+ item 16) (shr bounds 32))
+              (put-u64! slab (+ item 24) factors)))
+          ;; Greedily fill one line. Its first item always fits, even when oversized.
+          (if (> mode 1)
+            (progn
+              (set! used (+ used (call-leaf flex-basis tmp (* 4 k))))
+              (if (and (> used inner) (> k 0)) (break))
+              (set! used (+ used gap))))
+          (set! item (+ item 32))
+          (set! b (+ b (sizeof LAux)))
+          (set! k (+ k 1)))
+        (let ((rc i64 (call-leaf am_layout_s_flex_resolve tmp k inner (* gap (- k 1)) sizes flags indices work)))
+          (if (!= rc 0) (return rc)))
+        (if (!= justify 0) (call-leaf am_layout_s_flex_positions sizes k inner gap justify pos))
+        (set! left (- left k))
+        (set! b 0)
+        (set! used 0)
+        (while (< b k)
+          ;; These records passed above. The guard only proves the writes in bounds, including the column's shifted q.
+          (if (or (u> q (- (len slab) 140)) (u> a (- (len slab) (sizeof LAux)))) (return -1))
+          ;; Resolved sizes lie between two style bounds, so running offsets from the start cannot overflow.
+          (let ((size i64 (ptr-load-i64 sizes b)) (at i64 used))
+            (put-u32! slab (+ q 52) (bit-and size 0xffffffff))
+            (if (!= justify 0) (set! at (ptr-load-i64 pos b)))
+            (set! used (+ used (+ size gap)))
+            ;; Saturate past the coordinate limit, so that am_layout_s_place still sees the overflow.
+            (put-u32! slab (+ q 44) (if (u> at 0x3fffffff) 0x3fffffff at)))
+          ;; am_layout.c clears the records, so a single line is already 0.
+          (if (> mode 1) (put-u16! slab (+ a (offsetof LAux wrap_line)) (bit-and line 0xffff)))
+          (set! q (+ q 144))
+          (set! a (+ a (sizeof LAux)))
+          (set! b (+ b 1))))
+      (set! line (+ line 1))))
+  (return 0))
+
+;; Set the widths of the children of any node but a row: fixed, stretched to `inner`, or fitted to it. `align` applies
+;; to a child whose own alignment is 255.
+(def am_layout_s_widths ((slab (slice u8 mut)) (base i64) (node i64) (aux i64) (n i64) (inner i64) (align i64)) -> i64
+  (if (< (len slab) 144) (return -1))
+  (let ((left i64 n) (q i64 node) (a i64 aux))
+    (while (> left 0)
+      (if (or (u> q (- (len slab) 144)) (u> a (- (len slab) (sizeof LAux)))) (return -1))
+      (let ((vn i64 (- (field-get LAux vn slab a) base)))
+        (if (u> vn (- (len slab) 144)) (return -1))
+        (let ((own i64 (at slab (+ vn 122))) (v i64 (load-u32 slab (+ vn 64))))
+          (if (!= (shr v 31) 0)
+            (progn
+              (set! v (load-u32 slab (+ a (offsetof LAux iw))))
+              (if (or (< inner v) (= (if (= own 255) align own) 3)) (set! v inner))))
+          (put-u32! slab (+ q 52)
+            (bit-and (call-leaf flex-cap v (load-u32 slab (+ vn 72)) (load-u32 slab (+ vn 76))) 0xffffffff))))
+      (set! q (+ q 144))
+      (set! a (+ a (sizeof LAux)))
+      (set! left (- left 1))))
+  (return 0))
+
+;; Find the cross-axis extents of wrapped lines and place the lines in `inner`. `tmp` gets the three arrays of
+;; am_layout_s_place_lines, and `bits` is AmLayoutStyle.layout_flags.
+(def am_layout_s_lines ((slab (slice u8)) (node i64) (aux i64) (n i64) (tmp (ptr i64 mut)) (lines i64) (column i64)
+                        (inner i64) (gap i64) (bits i64)) -> i64
+  (if (or (< (len slab) 144) (u>= (- lines 1) n)) (return -1))
+  (let ((i i64 0) (q i64 node) (a i64 aux))
+    (while (< i lines)
+      (ptr-put-i64! tmp i 0)
+      (set! i (+ i 1)))
+    (set! i n)
+    (while (> i 0)
+      (if (or (u> q (- (len slab) 144)) (u> a (- (len slab) (sizeof LAux)))) (return -1))
+      (let ((line i64 (load-u16 slab (+ a (offsetof LAux wrap_line))))
+            (size i64 (if (= column 0) (load-u32 slab (+ a (offsetof LAux ih))) (load-u32 slab (+ q 52)))))
+        (if (u>= line lines) (return -1))
+        (if (> size (ptr-load-i64 tmp line)) (ptr-put-i64! tmp line size)))
+      (set! q (+ q 144))
+      (set! a (+ a (sizeof LAux)))
+      (set! i (- i 1)))
+    (return (call-leaf am_layout_s_place_lines (bit-and (shr bits 2) 7) (bit-and bits 3) inner gap tmp lines))))
+
+;; Give the children of a node of `kind`, with style `parent`, their heights and places in w by h. Stacks have their
+;; main sizes and offsets from am_layout_s_flex, and with nonzero `lines` their lines from am_layout_s_lines. A
+;; nonnegative `rtl` is the parent's width: mirror each placed child in it, clipping to a nonnegative x.
+;; Returns n, or the first child outside the signed Q4 envelope.
+(def am_layout_s_place ((slab (slice u8 mut)) (base i64) (node i64) (aux i64) (n i64) (tmp (ptr i64)) (kind i64)
+                        (parent (ptr u32)) (w i64) (h i64) (lines i64) (rtl i64)) -> i64
+  (if (< (len slab) 144) (return -1))
+  (let ((c i64 0) (q i64 node) (a i64 aux) (top i64 (ptr-load-u32 parent 6)) (left i64 (ptr-load-u32 parent 9))
+        (align i64 (bit-and (ptr-load-u32 parent 14) 255)) (full i64 (if (= kind 1) w h)))
+    (while (< c n)
+      (if (or (u> q (- (len slab) 144)) (u> a (- (len slab) (sizeof LAux)))) (return -1))
+      (let ((vn i64 (- (field-get LAux vn slab a) base))
+            (ch i64 (load-u32 slab (+ a (offsetof LAux ih))))
+            (cross i64 full) (off i64 0) (x i64 left) (y i64 top) (dx i64 0) (dy i64 0))
+        (if (u> vn (- (len slab) 144)) (return -1))
+        (if (!= lines 0)
+          (let ((line i64 (load-u16 slab (+ a (offsetof LAux wrap_line)))))
+            (if (u>= line lines) (return -1))
+            (set! off (ptr-load-i64 tmp (+ lines line)))
+            (set! cross (ptr-load-i64 tmp (+ (* 2 lines) line)))))
+        (let ((al i64 (at slab (+ vn 122))))
+          (if (= al 255) (set! al align))
+          (if (= kind 1)
+            (progn
+              (set! ch (load-u32 slab (+ q 56)))
+              (set! x (+ x off))
+              (set! dx (- cross (load-u32 slab (+ q 52))))
+              (set! y (+ y (load-u32 slab (+ q 48)))))
+            (progn
+              ;; A scroll view keeps the intrinsic heights. Others fit or stretch them to the cross axis.
+              (if (!= kind 8)
+                (let ((v i64 (load-u32 slab (+ vn 68))))
+                  (if (!= (shr v 31) 0) (set! v (if (or (< cross ch) (= al 3)) cross ch)))
+                  (set! ch (call-leaf flex-cap v (load-u32 slab (+ vn 80)) (load-u32 slab (+ vn 84))))
+                  (set! y (+ y off))
+                  (set! dy (- cross ch))))
+              (if (= kind 2)
+                (set! x (+ x (load-u32 slab (+ q 44))))
+                (set! dx (- w (load-u32 slab (+ q 52)))))))
+          ;; Only center (1) and end (2) move a child. Center rounds negative odd slack down.
+          (if (u< (- al 1) 2)
+            (progn (set! x (+ x (sar dx (- 2 al)))) (set! y (+ y (sar dy (- 2 al))))))
+          (put-u32! slab (+ q 56) (bit-and ch 0xffffffff))
+          (if (or (u> (+ x 536870912) 1073741823) (u> (+ y 536870912) 1073741823)) (return c))
+          (if (>= rtl 0) (set! x (call-leaf flex-cap (- (- rtl x) (load-u32 slab (+ q 52))) 0 536870911)))
+          ;; Checked u32 stores require the bit pattern, not a sign-extended negative coordinate.
+          (put-u32! slab (+ q 44) (bit-and x 0xffffffff))
+          (put-u32! slab (+ q 48) (bit-and y 0xffffffff)))
+        (if (= kind 8)
+          (progn
+            (set! top (+ (+ top ch) (ptr-load-u32 parent 10)))
+            (if (and (> top 536870911) (< (+ c 1) n)) (return c)))))
+      (set! q (+ q 144))
+      (set! a (+ a (sizeof LAux)))
+      (set! c (+ c 1))))
+  (return n))
+
+;; A fixed-height list's state and its window, from am_runtime.h.
+(struct-layout AmLazyIn
+  (total u32) (item_h i32) (viewport_h i32) (scale i32) (base_ov u16) (max_ov u16) (velocity i32)
+  (eff i64) (old_max i64) (old_seq u32) (seq u32) (target i64))
+(struct-layout AmLazyOut
+  (max_scroll i64) (scroll i64) (seq u32) (bumped u8) (jumped u8)
+  (vis_first u32) (vis_end u32) (first u32) (end u32) (content_h i64) (origin i64))
+
+;; Window a fixed-height list (TOUCH 4.2 steps 1-4): take a newer jump or keep the offset, clamp it, then add overscan
+;; by velocity within the row budget. The C caller checks total, item_h and scale. Returns -11 when the visible rows of
+;; some offset would exceed the budget.
+(def am_layout_s_window ((in (slice u8)) (o (slice u8 mut))) -> i64
+  (if (or (< (len in) (sizeof AmLazyIn)) (< (len o) (sizeof AmLazyOut))) (return -1))
+  (let ((i i64 0))
+    (while (<= i 48)
+      (put-u64! o i 0)
+      (set! i (+ i 8))))
+  (let ((total i64 (field-get AmLazyIn total in 0)) (ih i64 (field-get AmLazyIn item_h in 0))
+        (vh i64 (field-get AmLazyIn viewport_h in 0)) (seq i64 (field-get AmLazyIn old_seq in 0))
+        (eff i64 (field-get AmLazyIn eff in 0)) (bumped i64 0))
+    (if (< vh 0) (set! vh 0))
+    (let* ((content i64 (* total ih)) (limit i64 (if (> content vh) (- content vh) 0)))
+      (if (> (field-get AmLazyIn seq in 0) seq)
+        (progn
+          (set! seq (field-get AmLazyIn seq in 0))
+          (set! eff (field-get AmLazyIn target in 0))
+          ;; Both flag bytes.
+          (set! bumped 257)))
+      (let ((at i64 (call-leaf flex-cap eff 0 limit)))
+        (if (and (= bumped 0) (or (< at eff) (< limit (field-get AmLazyIn old_max in 0)))) (set! bumped 1))
+        (field-put! AmLazyOut max_scroll o 0 limit)
+        (field-put! AmLazyOut scroll o 0 at)
+        (field-put! AmLazyOut seq o 0 seq)
+        (put-u16! o (offsetof AmLazyOut bumped) bumped)
+        (field-put! AmLazyOut content_h o 0 content)
+        (if (or (= total 0) (= vh 0)) (return 0))
+        (let* ((first i64 (udiv at ih)) (end i64 (udiv (+ (+ at vh) (- ih 1)) ih)) (worst i64 (+ (udiv (- vh 1) ih) 2))
+               (spare i64 (udiv (udiv 536870912 (field-get AmLazyIn scale in 0)) ih))
+               (vel i64 (field-get AmLazyIn velocity in 0)) (most i64 (field-get AmLazyIn max_ov in 0)))
+          (if (> end total) (set! end total))
+          (if (> spare 256) (set! spare 256))
+          (if (> (if (> worst total) total worst) spare) (return -11))
+          (set! spare (- spare (- end first)))
+          (set! vel (shr (if (< vel 0) (- 0 vel) vel) 8))
+          (let* ((over i64 (+ (field-get AmLazyIn base_ov in 0) (if (< vel most) vel most))) (half i64 (shr spare 1))
+                 (up i64 (if (< over first) over first)) (down i64 (if (< over (- total end)) over (- total end))))
+            ;; Rows above get at most half of what the visible rows leave.
+            (if (< half up) (set! up half))
+            (if (< (- spare up) down) (set! down (- spare up)))
+            (field-put! AmLazyOut vis_first o 0 first)
+            (field-put! AmLazyOut vis_end o 0 end)
+            (field-put! AmLazyOut first o 0 (- first up))
+            (field-put! AmLazyOut end o 0 (+ end down))
+            (field-put! AmLazyOut origin o 0 (* (- first up) ih)))))))
   (return 0))
 
 ;; Variable-height lists (am_layout_v2.c). The C boundary clamps n heights to [16, 65536] and passes the Fenwick tree

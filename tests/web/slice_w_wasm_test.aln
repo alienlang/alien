@@ -941,8 +941,8 @@
 ;; Both layout rows have four distinct digests. Reverse only the later row so the first pins the
 ;; toolchain: every digest still matches individually but no Clang column matches the module.
 (def- check-mixed-columns ((tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
-  (let* ((name (if (fx> (debug-function-id bytes "lay_assign_h") (debug-function-id bytes "lay_intrinsic"))
-                 "lay_assign_h" "lay_intrinsic"))
+  (let* ((name (if (fx> (debug-function-id bytes "lay_fill") (debug-function-id bytes "lay_intrinsic"))
+                 "lay_fill" "lay_intrinsic"))
          (src (read-file "ext/touch/web/build_wasm.aln"))
          (main (string-find src "(def xa-cli-main " 0))
          (script (cat tmp "/mixed-columns.aln"))

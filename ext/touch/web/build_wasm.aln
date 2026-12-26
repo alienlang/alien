@@ -441,17 +441,7 @@
 ;; Functions with the same linked shape in Dev and release, added to the mode's own.
 (def- linked-witnesses ((dev bool)) -> (map str (list str))
   (map-merge (mode-witnesses dev)
-    (map "lay_assign_h"
-         (list "c34a6cf2d983fa6131ddceb67e3385755b08f766cc1ef46b8da0c66615cf2971"
-               "e303245c5ef53ba7115ba3da9fa84d17acfda9bc975c7755fd47dfbd6cb1241e"
-               "1bb1434681b87a0fc9cfa4577243a5ccf09e203cc02908bbd82a88ef50377c6a"
-               "03c12023c7beba0ec54fea7b657a91450005d04e8f2c0518e87a3cbf3d8bba7a")
-         "lay_assign_w"
-         (list "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
-               "ca70246765afc2a766a6136adc85fd00f56d44b7241b33407986ba86d06d566c"
-               "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8"
-               "4e8b4aff80e86497d20efa7fd427558c30a600d133752cbc2ace617957230cd8")
-         "lay_intrinsic"
+    (map "lay_intrinsic"
          (list "69b1185d4d0b554354748adeed0acaf01265651bcb58bbbf8606c6dcf58b113a"
                "e42fb1af631f1dc1fc6eb1dddc5cabcdd49282888ed210ef62cab1ecda2c1a4a"
                "b388c85e8134e033890b6b23c120690de7d7b54f7888dd0a1f1ae2787466ca13"
@@ -513,7 +503,7 @@
     ((includes name '("conf_val" "enc_val" "dec_direct" "dec_generic")) 66)
     ((equal name "val_eq_rec") 258)
     ;; Both measurement rounds descend only to validated children, never into one another.
-    ((includes name '("lay_fill" "lay_intrinsic" "lay_assign_w" "lay_assign_h")) 258)
+    ((includes name '("lay_fill" "lay_intrinsic")) 258)
     ;; Keyed matching is iterative; only the two guarded visit orders recurse.
     ((includes name '("rec_preorder_from" "rec_postorder_from")) 260)
     (t (error (cat "wasm audit: unaudited recursive edge: " name)))))
@@ -524,7 +514,7 @@
 ;; State migration in am_reload.c is not recursive: its leaf keeps an explicit stack
 ;; that stops at 64 levels.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "dd1352dfdd883eccd3b54dd0e6695627d9a298fd7ec20f41c1cee2153bea06a5")
+  (list (tuple "am_layout.c" "32aa2ecd4776896e7786ac0297d1786c7af49693ffea0d4d9b22a969018f459d")
         (tuple "am_reconcile.c" "96d0e74ee775075c5114467a252bc2d2f170d9509239d09eea131dae17aa1fd1")
         (tuple "am_vm.c" "14f19cbc0a12f56431dbf029e5ffc092a24d0c4f17a18dcd603aa44f59781572")
         (tuple "am_codec.c" "494b9dcd95604ea216321b4c2392aacd125891179923b4250272608f0c98824b")

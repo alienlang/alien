@@ -6,7 +6,7 @@
 ;;; main tree and checks and fills each entry: depth past AM_MAX_TREE_DEPTH with roots at depth 1 INVALID, the
 ;;; aggregate NATIVE_CONFIG past 64 KiB OOM, a bad entry INVALID, a repeated screen id DUP_KEY), then lays every root
 ;;; out (lay_subtrees), then windows each lazy list and renders, builds and fills its rows, list by list in node index
-;;; order (lay_lists), and lays rows out last (lay_rows). The first error of the earliest phase wins. The pure engine
+;;; order (lay_lists), and lays out rows last (lay_subtrees). The first error of the earliest phase wins. The pure engine
 ;;; (the native_alien leg of the native_alien == am_vm == aot_c11 contract) checked no style (R57-3), mounted a
 ;;; 257-level view or failed it with AM_ERR_STACK (R57-1), admitted screens and checked the screen count only around
 ;;; laying out the main tree, charged NATIVE_CONFIG and screen entries after every layout pass (R57-2), and handled
@@ -16,9 +16,10 @@
 ;;; 20..24 the R58 MED-1 shapes, 25..29 the R58 HIGH-2 handler-0 binds (dropped, never an OP_BIND_EVENT, also over
 ;;; incremental frames) and LOW-1 (an app-set SCROLL_CONTENT_H is INVALID), 30..39 the 256-level cap including lazy
 ;;; rows, 40..55 lay_build_roots' order and fill before layout, 56..77 vn_parse_style's ranges, and 78..83 the
-;;; lay_subtrees / lay_lists / lay_rows order. Every case replays the view of tests/touch/test_r60_view_order_regress.c
-;;; through app-step (case 27, three frames, through layout-tree and reconcile-trees-profile like the R79 replay) and
-;;; must reproduce the C engine's status and AMBP hex (a patch over 256 bytes as "#<bytes>:<FNV-1a 32>") byte for byte.
+;;; lay_subtrees / lay_lists / row lay_subtrees order. Every case replays the view of
+;;; tests/touch/c11/test_r60_view_order_regress_c.aln through app-step (case 27, three frames, through layout-tree and
+;;; reconcile-trees-profile like the R79 replay) and must reproduce the C engine's status and AMBP hex (a patch over
+;;; 256 bytes as "#<bytes>:<FNV-1a 32>") byte for byte.
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
 (import touch.app :as app)
@@ -296,7 +297,7 @@
                  (res/None)))
 
 ;; Cases 78..83 (lay_subtrees lays out every root before lay_lists windows any list and renders its rows, list by list
-;; in node index order, and lay_rows lays rows out only after every list's rows are built and filled).
+;; in node index order, and lays rows out only after every list's rows are built and filled).
 (def- case-lists ((c i64)) -> (pair ui/VNode (list ui/PresentEntry))
   (let ((over (list (scr 0 10 (p/AM-PRES-NAV) "t" 7))))
     (cond

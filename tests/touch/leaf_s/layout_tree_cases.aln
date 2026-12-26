@@ -1,0 +1,335 @@
+;;; Lay out random view trees with the whole C core around am_layout_leaf_s.aln: stacks, wrapping, RTL, overlays, scroll
+;;; views, texts measured in rounds, screens and lazy lists, with extreme sizes, small work budgets and small slabs, and
+;;; fixed views at the scratch limit and at overflows that a work limit precedes.
+;;; Each family hashes every status, remaining work, trap and measurement request, and after a success the staged tree
+;;; and patch. The pinned digests come from the recursive C passes that the leaf replaced (am_layout.c of 2b87c48d31)
+;;; run by this same driver. test_layout_leaf_s.aln builds, links and mutates it.
+;;; One family uses scratch arenas that are often too small. The replaced C also counted the scratch that ancestors
+;;; held, so that family's pin comes from the same C with each stack limited to 53 bytes per child, as in the leaf. The
+;;; two C versions differ only in views that ran out of memory.
+;;; Usage: layout_tree_cases [dump]. Exits with 10 plus the number of the first family that differs.
+
+(import touch_ffi_core :as fc)
+(import touch_vnode_helper :as vh)
+
+;; Slots of the shared test state: generator, sticky error cell, family, unique ids and the case's row seed.
+(def- rng () -> int !ffi (fc/c-slot-get-u64 2))
+(def- errs () -> int !ffi (fc/c-slot-get-u64 3))
+(def- family () -> i64 !ffi (fc/c-slot-get 4))
+(def- seed () -> i64 !ffi (fc/c-slot-get 6))
+
+;; Seed both halves of the generator.
+(def- reseed! ((a i64) (b i64)) -> i64 !ffi
+  (fc/wr-u32! (rng) 0 (fxor 1 (fxand (fx* a 40503) 1048575)))
+  (fc/wr-u32! (rng) 4 (fxand (fx* b 69069) 4294967295)))
+
+;; Next draw below n.
+(def- draw ((n i64)) -> i64 !ffi (fc/rng-rand-u32 (rng) n))
+
+;; A length: usually small, sometimes past the viewport, and near the coordinate limit in family 1.
+(def- dim () -> i64 !ffi
+  (cond ((not (= (family) 1)) (if (= (draw 5) 0) (draw 40000) (draw 900)))
+        ((= (draw 6) 0) (- 536870911 (draw 3)))
+        ((= (draw 8) 0) (+ 268435455 (draw 5)))
+        (t (draw 900))))
+
+;; `a` once in n draws, else `b`.
+(def- pick ((n i64) (a i64) (b i64)) -> i64 !ffi (if (= (draw n) 0) a b))
+
+;; Store fixnums as AmVals from index i on.
+(def- fill! ((p int) (i i64) (xs (list i64))) -> int !ffi
+  (if (null xs) p
+    (progn (ffi-write-u64 p (* 8 i) (fc/val-from-i59 (car xs))) (fill! p (+ i 1) (cdr xs)))))
+
+;; Build an AmVal vec of fixnums.
+(def- ints ((ctx int) (xs (list i64))) -> int (!io !ffi)
+  (let* ((p (fc/xalloc (* 8 (len xs)))) (v (vh/t-mk-vec ctx (fill! p 0 xs) (len xs) (errs))))
+    (fc/xfree p)
+    v))
+
+;; Random padding or gap.
+(def- space ((n i64)) -> i64 !ffi
+  (cond
+    ((= (draw 2) 0) 0)
+    ((and (= (family) 1) (= (draw 9) 0)) (dim))
+    (t (draw n))))
+
+;; Random style in AmLayoutStyle field order; one in five is nil.
+(def- style ((ctx int)) -> int (!io !ffi)
+  (if (= (draw 5) 0) (fc/k-nil)
+    (let* ((w (pick 3 (dim) -1)) (h (pick 3 (dim) -1)) (mnw (pick 4 (dim) 0)) (mxw (pick 4 (dim) 536870911))
+           (mnh (pick 4 (dim) 0)) (mxh (pick 4 (dim) 536870911)) (pt (space 100)) (pr (space 100)) (pb (space 100))
+           (pl (space 100)) (gap (space 60)) (grow (pick 2 (draw 4) (pick 3 (draw 4097) 0)))
+           (shrink (pick 2 (draw 4097) 1))
+           (basis (pick 3 (dim) -1)) (items (draw 4)) (just (draw 6)) (self (pick 2 (draw 4) 255)) (wrap (draw 3))
+           (lines (draw 6)) (rtl (draw 2)))
+      (ints ctx (list w h mnw mxw mnh mxh pt pr pb pl gap grow shrink basis items just self
+                      (pick 3 0 (+ wrap (+ (* 4 lines) (* 32 rtl)))))))))
+
+;; A string of up to 29 letters from a three-letter alphabet.
+(def- letters ((n i64) (acc str)) -> str !ffi
+  (if (= n 0) acc (letters (- n 1) (cat acc (at (vec "a" "b" " ") (draw 3))))))
+
+;; Append one property to p and return the new count.
+(def- prop! ((ctx int) (p int) (i i64) (id i64) (v int)) -> i64 (!io !ffi)
+  (ffi-write-u64 p (* 8 i) (vh/t-mk-pair ctx (fc/val-from-i59 id) v (errs)))
+  (+ i 1))
+
+;; Properties: text and its font for text views, and an unrelated one.
+(def- props ((ctx int) (kind i64)) -> int (!io !ffi)
+  (let* ((p (fc/xalloc 40)) (text (and (>= kind 4) (<= kind 6)))
+         (a (if text (prop! ctx p 0 100 (vh/t-mk-str ctx (letters (draw 30) "") (errs))) 0))
+         (b (if (and text (= (draw 2) 0)) (prop! ctx p a 3 (fc/val-from-i59 (+ 160 (* 64 (draw 3))))) a))
+         (c (if (= kind 6) (prop! ctx p b 16 (fc/val-from-i59 (fc/c-slot-inc 5))) b))
+         (n (if (= (draw 3) 0) (prop! ctx p c 1 (fc/val-from-i59 (+ 1 (draw 99)))) c))
+         (v (if (= n 0) (fc/k-nil) (vh/t-mk-vec ctx p n (errs)))))
+    (fc/xfree p)
+    v))
+
+;; Kinds by weight: overlays, columns, rows, scroll views, texts and leaves. Slot 8 also admits lazy lists.
+(def- kind-of ((depth i64)) -> i64 !ffi
+  (if (and (= (fc/c-slot-get 8) 1) (= (draw 3) 0)) 9
+  (let ((k (at (vec 0 1 1 1 2 2 2 3 8 4 4 5 6 7 10 11) (draw 16))))
+    (if (and (<= depth 0) (or (<= k 3) (and (= k 8) (= (draw 2) 0)))) (pick 2 4 11) k))))
+
+;; Store n random children from index i on.
+(def- kids! ((ctx int) (p int) (i i64) (n i64) (depth i64)) -> i64 (!io !ffi)
+  (if (= i n) n
+    (progn (ffi-write-u64 p (* 8 i) (node ctx (kind-of (- depth 1)) (- (- depth 1) (draw 2))))
+           (kids! ctx p (+ i 1) n depth))))
+
+;; List state: id, rows, row height, overscan and jump.
+(def- list-extra ((ctx int)) -> int (!io !ffi)
+  (ints ctx (list (fc/c-slot-inc 5) (pick 5 0 (draw 300)) (+ 16 (draw 3000)) (draw 5) (draw 5) (draw 100000) (draw 3))))
+
+;; A random view of `kind` with at most `depth` levels below it.
+(def- node ((ctx int) (kind i64) (depth i64)) -> int (!io !ffi)
+  (let* ((a (fc/xalloc 56)) (box (or (<= kind 3) (= kind 8)))
+         (n (if (and box (> depth 0)) (pick 12 (draw 40) (draw 7)) 0)) (p (fc/xalloc 320)))
+    (ffi-write-u64 a 0 (fc/val-from-i59 kind))
+    (ffi-write-u64 a 8 (fc/val-from-i59 (draw 1000)))
+    (ffi-write-u64 a 16 (props ctx kind))
+    (ffi-write-u64 a 24 (fc/k-nil))
+    (ffi-write-u64 a 40 (style ctx))
+    (kids! ctx p 0 n depth)
+    (ffi-write-u64 a 32 (if (= n 0) (fc/k-nil) (vh/t-mk-vec ctx p n (errs))))
+    (ffi-write-u64 a 48 (if (= kind 9) (list-extra ctx) (fc/k-nil)))
+    (let ((v (if (= (fc/rd-i32 (errs) 0) 0) (fc/c-rt-mk-vnode ctx a 7 (errs)) (fc/k-nil))))
+      (fc/xfree p) (fc/xfree a)
+      v)))
+
+;; Screens 1..n after the main view: id, presentation kind, title and root.
+(def- screens! ((ctx int) (p int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (> i n) n
+    (let ((q (fc/xalloc 32)))
+      (fill! q 0 (list i (+ 1 (draw 3))))
+      (ffi-write-u64 q 16 (vh/t-mk-str ctx "title" (errs)))
+      (ffi-write-u64 q 24 (node ctx (kind-of 2) 2))
+      (ffi-write-u64 p (* 8 i) (vh/t-mk-vec ctx q 4 (errs)))
+      (fc/xfree q)
+      (screens! ctx p (+ i 1) n))))
+
+;; view(): one root, or in one case of four a main view and up to three screens. Family 2 leaves little work.
+(def- cb-view ((ctx int) (st int) (out int)) -> i64 (!io !ffi)
+  (fc/c-slot-set 8 (if (= (family) 3) 1 0))
+  (let* ((p (fc/xalloc 32)) (depth (cond ((= (family) 3) 2) ((= (family) 4) 9) (t 4)))
+         (main (node ctx (kind-of depth) depth)))
+    (ffi-write-u64 p 0 main)
+    (ffi-write-u64 out 0 (if (> (draw 4) 0) main (vh/t-mk-vec ctx p (+ 1 (screens! ctx p 1 (draw 4))) (errs))))
+    (fc/xfree p)
+    (if (= (family) 2) (fc/c-app-set (fc/c-slot-get-u64 7) 6 (draw 3000)) 0)
+    (fc/rd-i32 (errs) 0)))
+
+;; render-row(): the row depends only on the case, list and index, because each measurement round renders it again.
+(def- cb-row ((ctx int) (st int) (lid i64) (idx i64) (out int)) -> i64 (!io !ffi)
+  (fc/c-slot-set 8 0)
+  (reseed! (+ (seed) (* 7 lid)) (+ 1 idx))
+  (ffi-write-u64 out 0 (node ctx (kind-of 2) (draw 3)))
+  (fc/rd-i32 (errs) 0))
+
+;; Fold one word into a digest below 2^31 - 1.
+(def- fold ((h i64) (v int)) -> i64 (mod (+ (* h 1000003) (mod (+ v 18446744073709551616) 4294967291)) 2147483647))
+
+;; Fold n bytes in 32-bit words, then the rest bytewise.
+(def- fold-bytes ((h i64) (p int) (i i64) (n i64)) -> i64 !ffi
+  (cond ((>= i n) h)
+        ((> (+ i 4) n) (fold-bytes (fold h (fc/rd-u8 p i)) p (+ i 1) n))
+        (t (fold-bytes (fold h (fc/rd-u32 p i)) p (+ i 4) n))))
+
+;; Answer measurement rounds, folding each request batch.
+(def- pump ((app int) (patch int) (mq int) (rc i64) (h i64)) -> (pair i64 i64) (!io !ffi)
+  (if (not (= rc 1)) (cons rc h)
+    (let ((h2 (fold-bytes h (ffi-read-ptr mq 16) 0 (fc/rd-u32 mq 24))))
+      (pump app patch mq (fc/measure-cell app patch mq t) h2))))
+
+;; Copy n words.
+(def- copy! ((to int) (from int) (i i64) (n i64)) -> int !ffi
+  (if (= i n) to (progn (fc/wr-u32! to (* 4 i) (fc/rd-u32 from (* 4 i))) (copy! to from (+ i 1) n))))
+
+;; A slab configuration for 20 to 169 nodes with little scratch beyond their records and the request table.
+(def- low-config () -> int (!io !ffi)
+  (let ((cfg (copy! (fc/xalloc 128) (fc/c-slab-preset (draw 2)) 0 17)) (nodes (+ 20 (draw 150))))
+    (fc/wr-u32! cfg 12 (+ 2048 (+ (* 48 nodes) (draw (pick 3 4000 700)))))
+    (fc/wr-u32! cfg 24 (+ 64 (* 144 nodes)))
+    cfg))
+
+;; A fresh app of a random slab tier, or with little scratch in family 6. Family 7 needs a profile with side insets.
+(def- case-app ((slab int) (size int) (f i64)) -> int (!io !ffi)
+  (let ((prof (if (= f 7) (+ 1 (draw 2)) (* 2 (draw 2)))))
+    (if (not (= f 6)) (fc/c-am-init-cfg-prof prof 0 slab size (fc/c-slab-preset (draw 3)))
+      (let* ((cfg (low-config)) (app (fc/c-am-init-cfg-prof prof 0 slab size cfg)))
+        (fc/xfree cfg)
+        app))))
+
+;; update(): keep the state, without effects.
+(def- cb-update ((ctx int) (st int) (ev int) (out int)) -> i64 (!io !ffi)
+  (ffi-write-u64 out 0 (vh/t-mk-pair ctx st (fc/k-nil) (errs)))
+  (fc/rd-i32 (errs) 0))
+
+;; Start a turn with random insets on every side and a keyboard, as a host does.
+(def- start-insets ((app int) (patch int) (mq int)) -> i64 (!io !ffi)
+  (let ((e (fc/ev-new 256)))
+    (fc/ev-begin! e 0 0 0)
+    (fc/ev-viewport! e (+ 16 (draw 113)) (pick 2 (dim) 6240) (pick 2 (dim) 13504) 1)
+    (fc/ev-insets! e (draw 700) (draw 700) (pick 2 (draw 9000) 0) 1)
+    (let ((rc (fc/c-am-step app (fc/ev-buf e) (fc/ev-len e) patch mq)))
+      (fc/ev-free e)
+      rc)))
+
+;; Start a turn at the first layout.
+(def- start-view ((app int) (patch int) (mq int) (f i64)) -> i64 (!io !ffi)
+  (fc/c-app-set app 18 (draw 800))
+  (fc/c-app-set app 19 (draw 600))
+  (fc/require! (= (fc/c-am-turn-begin app 0) 0) "turn")
+  (fc/c-app-set app 9 (pick 2 (dim) 6240))
+  (fc/c-app-set app 10 (pick 2 (dim) 13504))
+  (fc/c-app-set app 11 (+ 16 (draw 113)))
+  (fc/c-app-set app 12 1)
+  (if (and (= f 3) (= (draw 2) 0)) (fc/c-app-stage-scroll app 1 (draw 200000) (- (draw 8000) 4000) 1) 0)
+  (fc/c-am-turn-view-pipe app (fc/k-nil) 1 patch mq))
+
+;; Lay out one case in a fresh app and fold what it did.
+(def- run-case ((vt int) (slab int) (size int) (patch int) (mq int) (f i64) (k i64) (h i64)) -> i64 (!io !ffi)
+  (fc/c-slot-set 4 f) (fc/c-slot-set 5 0) (fc/c-slot-set 6 k)
+  (reseed! (+ k 1) (+ f 1))
+  (fc/wr-i32! (errs) 0 0)
+  (let ((app (case-app slab size f)))
+    (fc/require! (and (not (= app 0)) (= (fc/c-am-reg-aot app vt) 0)) "app")
+    (fc/c-slot-set-u64 7 app)
+    (let* ((r (pump app patch mq (if (= f 7) (start-insets app patch mq) (start-view app patch mq f)) h)) (rc (car r))
+           (h1 (fold (fold (fold (cdr r) rc) (fc/c-app-get app 47)) (fc/c-app-get app 45))))
+      (if (not (= rc 2)) (progn (fc/c-am-destroy app) h1)
+        (let* ((tree (fc/c-app-ptr app (- 1 (fc/c-app-get app 10))))
+               (h2 (fold-bytes h1 tree 64 (+ 64 (* 144 (fc/rd-u32 tree 4)))))
+               (h3 (fold-bytes h2 (ffi-read-ptr patch 16) 0 (fc/rd-u32 patch 24))))
+          (fc/c-am-destroy app)
+          h3)))))
+
+;; Digest of cases k to n - 1 of family f.
+(def- run-family ((vt int) (slab int) (size int) (patch int) (mq int) (f i64) (k i64) (n i64) (h i64)) -> i64 (!io !ffi)
+  (if (= k n) h (run-family vt slab size patch mq f (+ k 1) n (run-case vt slab size patch mq f k h))))
+
+;; A plain view: kind, style and children.
+(def- plain ((ctx int) (kind i64) (st (vec i64)) (kids (list int))) -> int (!io !ffi)
+  (vh/t-mk-vnode ctx (errs) kind 1 st nil nil nil kids (fc/k-nil)))
+
+;; n spacers of 7 by 7.
+(def- spacers ((ctx int) (n i64)) -> (list int) (!io !ffi)
+  (if (= n 0) nil (cons (plain ctx 11 (vh/sty-wh 7 7) nil) (spacers ctx (- n 1)))))
+
+;; Views at a limit: a row of eight (0), a row (1) or scroll view (2) whose last child is out of range while the column
+;; in it still needs work, an empty scroll view with too much padding (3), a column with a text (4) or a spacer (5),
+;; and an overlay (6) or scroll view (7) of seven.
+(def- limit-view ((ctx int) (which i64)) -> int (!io !ffi)
+  (let ((box (vh/sty-wh 100 100)) (rigid (put (vh/sty-wh 5 5) 12 0)) (big 536870911))
+    (cond ((= which 0) (plain ctx 2 box (spacers ctx 8)))
+          ((= which 3) (plain ctx 8 (put (put box 6 big) 8 5) nil))
+          ((= which 4) (plain ctx 1 box (list (plain ctx 4 (vh/sty-wh -1 -1) nil))))
+          ((= which 5) (plain ctx 1 box (spacers ctx 1)))
+          ((>= which 6) (plain ctx (if (= which 6) 0 8) box (spacers ctx 7)))
+          (t (let ((kids (list (plain ctx 0 rigid nil) (plain ctx 1 rigid (spacers ctx 3)))))
+               (if (= which 1) (plain ctx 2 (put box 9 big) kids) (plain ctx 8 (put box 8 big) kids)))))))
+
+;; Lay out limit view `which` with `spare` bytes of scratch beyond nine node records and the request table.
+(def- limit-app ((slab int) (size int) (which i64) (spare i64)) -> int (!io !ffi)
+  (let ((cfg (copy! (fc/xalloc 128) (fc/c-slab-preset 0) 0 17)))
+    (fc/wr-u32! cfg 12 (+ 2480 spare))
+    (fc/wr-u32! cfg 24 1360)
+    (let ((app (fc/c-am-init-cfg 0 slab size cfg)))
+      (fc/require! (and (not (= app 0)) (= (fc/c-am-turn-begin app 0) 0)) "limit app")
+      (fc/c-app-set app 11 16)
+      (fc/c-app-set-u64 app 1 (limit-view (fc/c-app-ptr app 3) which))
+      (fc/require! (= (fc/rd-i32 (errs) 0) 0) "limit view")
+      (fc/c-app-set app 26 (fc/c-app-get app 35))
+      (fc/xfree cfg)
+      app)))
+
+;; Status with `work` units.
+(def- limit-run ((app int) (work i64)) -> i64 !ffi
+  (fc/c-app-set app 7 0)
+  (fc/c-app-set app 28 work)
+  (fc/c-am-layout-run app))
+
+;; The least budget that gets past the work limit, which is where the overflow is reported.
+(def- least-work ((app int) (work i64)) -> i64 !ffi
+  (if (= (limit-run app work) -5) (least-work app (+ work 1)) work))
+
+;; Cache a single-line width of 500 for an empty text in the default font.
+(def- cache-text ((app int)) -> i64 (!io !ffi)
+  (let ((k (fc/xalloc 32)))
+    (fc/wr-u16! k 2 400)
+    (fc/wr-i32! k 8 224)
+    (fc/wr-i32! k 12 536870911)
+    (ffi-write-ptr k 16 k)
+    (let ((rc (fc/c-am-mcache-insert app k 500 280)))
+      (fc/xfree k)
+      rc)))
+
+;; Only rows need scratch for widths, and only columns for heights. With 8 bytes of it, a column's second measurement
+;; round and a work limit before the heights both come before the memory error, and overlays and scroll views fit.
+(def- run-columns ((slab int) (size int) (h i64)) -> i64 (!io !ffi)
+  (let* ((text (limit-app slab size 4 8)) (_ (fc/require! (= (cache-text text) 0) "cache"))
+         (round (limit-run text 999))
+         (box (limit-app slab size 5 8)) (short (limit-run box 4)) (trap (fc/c-app-get box 45))
+         (full (limit-run box 999))
+         (over (limit-run (limit-app slab size 6 8) 999)) (view (limit-run (limit-app slab size 7 8) 999)))
+    (fold (fold (fold (fold (fold (fold h round) short) trap) full) over) view)))
+
+;; Fold the statuses at both sides of the scratch limit, and where each overflow surfaces.
+(def- run-limits ((slab int) (size int)) -> i64 (!io !ffi)
+  (fc/wr-i32! (errs) 0 0)
+  (let* ((fits (limit-run (limit-app slab size 0 424) 999)) (full (limit-run (limit-app slab size 0 416) 999))
+         (row (limit-app slab size 1 1000)) (a (least-work row 0)) (ra (limit-run row a))
+         (view (limit-app slab size 2 1000)) (b (least-work view 0)) (rb (limit-run view b))
+         (empty (limit-run (limit-app slab size 3 1000) 999)))
+    (run-columns slab size (fold (fold (fold (fold (fold (fold (fold 7 fits) full) a) ra) b) rb) empty))))
+
+;; Digests of the recursive C passes, by family: five of random views, the limits, views with little scratch and views
+;; with insets.
+(def- pins () -> (vec i64) (vec 1604305555 1852424027 1831460308 380299125 76665472 1981239025 270055207 639834755))
+
+;; Run each family against its pin, or print all digests.
+(def- run-all ((vt int) (slab int) (size int) (patch int) (mq int) (f i64) (dump bool)) -> i64 (!io !ffi)
+  (if (= f (len (pins))) (progn (print "ok") 0)
+    (let ((h (if (= f 5) (run-limits slab size) (run-family vt slab size patch mq f 0 600 7))))
+      (cond (dump (print (str h)) (run-all vt slab size patch mq (+ f 1) dump))
+            ((= h (at (pins) f)) (run-all vt slab size patch mq (+ f 1) dump))
+            (t (print (cat "family " (str f) " differs: " (str h))) (+ 10 f))))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((vt (fc/xalloc 72)) (desc (fc/alloc-u8-list (list 0 0 0))) (size (fc/c-am-req-bytes)) (slab
+               (fc/c-malloc size)))
+    (fc/require! (not (= slab 0)) "slab")
+    (fc/c-slot-set-u64 2 (fc/xalloc 8))
+    (fc/c-slot-set-u64 3 (fc/xalloc 4))
+    (fc/wr-u32! vt 0 1)
+    (ffi-write-u64 vt 8 (fc/c-am-schema-hash desc 3))
+    (ffi-write-ptr vt 16 desc)
+    (fc/wr-u32! vt 24 3)
+    (ffi-write-ptr vt 32 (ffi-callback vh/cb-init-nil ((ctx c-ptr) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 40 (ffi-callback cb-update ((ctx c-ptr) (st u64) (ev u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 48 (ffi-callback cb-view ((ctx c-ptr) (st u64) (out c-ptr)) -> i32))
+    (ffi-write-ptr vt 56 (ffi-callback cb-row ((ctx c-ptr) (st u64) (lid i64) (idx i64) (out c-ptr)) -> i32))
+    (let* ((patch (fc/xalloc 72)) (mq (fc/xalloc 32)) (rc (run-all vt slab size patch mq 0 (= (len (sys-argv)) 2))))
+      (fc/xfree mq) (fc/xfree patch) (fc/xfree (errs)) (fc/xfree (rng)) (fc/xfree vt) (fc/xfree desc) (fc/c-free slab)
+      rc)))

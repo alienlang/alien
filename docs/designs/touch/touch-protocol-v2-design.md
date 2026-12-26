@@ -55,12 +55,12 @@ All coordinates remain exact `q4` signed 32-bit integers (`1/16 pt`) bounded by 
 1. **Fast path (`layout_flags == 0`):** zero behavioral change from v1 (0 extra work, 0 extra scratch, byte-exact existing `AMBP` output across all existing apps and tests).
 2. **Multi-line `flex-wrap` (`flex_wrap != AM_FLEX_NOWRAP`) - Zero Stale-Height Two-Pass Ordering:**
    - **`AM_VIEW_HSTACK` with wrap (horizontal lines against `inner_w`):**
-     - **Pass 1 (`lay_assign_w`) - Finalize wrapped line widths & persist line boundaries BEFORE height measurement:** `W` (hence `inner_w = max(0, W - pad_left - pad_right)`) and every child's clamped main basis/intrinsic width + `flex_grow`/`flex_shrink` are already known in Pass 1.
-       Pass 1 greedily partitions children into lines against `inner_w` (using original unclamped bases) and runs `am_flex_resolve` per line to determine each child's **exact final width `cw`** (storing `c->w = cw` and invoking `lay_assign_w(child, cw)`).
+     - **Pass 1 (`lay_assign` for widths) - Finalize wrapped line widths & persist line boundaries BEFORE height measurement:** `W` (hence `inner_w = max(0, W - pad_left - pad_right)`) and every child's clamped main basis/intrinsic width + `flex_grow`/`flex_shrink` are already known in Pass 1.
+       Pass 1 greedily partitions children into lines against `inner_w` (using original unclamped bases) and runs `am_flex_resolve` per line to determine each child's **exact final width `cw`** (storing `c->w = cw` and later visiting the child).
        It persists each child's Pass-1 line index (`L->aux[c].wrap_line`) and the parent's line count (`L->aux[idx].wrap_line_count`) in the per-turn `Lay.aux` array.
-     - **Pass 2 (`lay_intrinsic_h` & `lay_assign_h`) - Reuse persisted Pass-1 line boundaries:** Neither `lay_intrinsic_h` nor `lay_assign_h` ever re-partitions children by their shrunk `c->w` (preventing e.g. `[120, 30]` shrunk to `[70, 30]` from merging onto one line).
+     - **Pass 2 (`lay_intrinsic` & `lay_assign` for heights) - Reuse persisted Pass-1 line boundaries:** Neither of them ever re-partitions children by their shrunk `c->w` (preventing e.g. `[120, 30]` shrunk to `[70, 30]` from merging onto one line).
        Both stages iterate the exact persisted Pass-1 line ranges `(wrap_line == 0 .. wrap_line_count - 1)`, computing each line's cross height (`max(c->h)`), per-line `justify-content` `x` offsets via `am_flex_positions` on the finalized `c->w`, and `align-content` (`START`, `CENTER`, `END`, `SPACE_BETWEEN`, `SPACE_AROUND`, `STRETCH`) `y` offsets + `WRAP_REVERSE` cross-axis ordering.
-       For `auto`-height `HSTACK`, `lay_intrinsic_h` returns exact `sum(line_h) + (nlines - 1) * gap + pad_top + pad_bot`.
+       For `auto`-height `HSTACK`, `lay_intrinsic` returns exact `sum(line_h) + (nlines - 1) * gap + pad_top + pad_bot`.
    - **`AM_VIEW_VSTACK` with wrap (vertical columns against `inner_h`):**
      - **Deterministic constraint rule (no chicken-and-egg, no width mutation in Pass 2):** A `VSTACK` wraps into multiple vertical columns **only when its height is explicitly constrained** (`s->h_q4 >= 0`, so `inner_h = max(0, H - pad_top - pad_bot)` is fixed in Pass 2).
      - When `s->h_q4 < 0` (`auto` height), `VSTACK` deterministically degrades to single-column `AM_FLEX_NOWRAP`.
@@ -73,7 +73,7 @@ All coordinates remain exact `q4` signed 32-bit integers (`1/16 pt`) bounded by 
    - **Zero-line and single-line boundary safety:** `n == 0` emits `0` lines and `0` cross extent; `SPACE_BETWEEN` with `nlines <= 1` places line 0 at `0` without dividing by `(nlines - 1)`; `SPACE_AROUND` with `nlines == 0` returns immediately without dividing by `nlines`.
 3. **Single-Pass Horizontal RTL Mirroring (`dir == AM_DIR_RTL`) - Zero Double-Swap:**
    - Children are always laid out in **logical coordinates** first using `pad_start = s->pad_left_q4` and `pad_end = s->pad_right_q4`, so a start-aligned child begins at `x_log = pad_start`.
-   - Once at the end of `lay_assign_h` for `HSTACK`, `VSTACK`, `BOX`, or `ZSTACK`, every child's final `x_log` is mirrored once across outer container width `W` and clamped:
+   - Once, when `lay_assign` places the children of an `HSTACK`, `VSTACK`, `BOX`, or `ZSTACK`, every child's final `x_log` is mirrored once across outer container width `W` and clamped:
      ```
      raw_x = (int64_t)W - (int64_t)x_log - (int64_t)child.w
      x_rtl = clamp(raw_x, 0, AM_Q4_COORD_MAX)

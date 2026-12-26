@@ -1079,6 +1079,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `<= 64 MiB` boundaries (`43,663 x 7 * 7 x 128` and `60k x 70k` deg=8 rejected to `ns=1`), `> 75%` dominant-row
     fallback, all-strip STFT power, all-row DCT-II, and long-kernel `nb >= 8` OLA coverage verified across `-O1`,
     `-O2`, `GC64K`, AArch64 QEMU, and `ALIEN_POOL_MAX_WORKERS=1,4,8,16`.
+- Moved [AlienTouch](touch.md) flex sizing, child placement and list windows from C to Typed Alien-S, with 183 fewer lines in `am_layout.c`, smaller engines on every target, and no recursion in the width and height passes.
 - Moved the [AlienTouch](touch.md) hot-reload State migration from C to freestanding Typed Alien-S. The recursion is now
   an explicit 64-level stack, and `ext/touch/core/am_reload.c` loses 234 lines. Migrating large lists and structs is up to
   43% faster natively. The dev web engine grows by 7 KB (3.2 KB gzipped); release builds are byte-identical. A pure-Alien
