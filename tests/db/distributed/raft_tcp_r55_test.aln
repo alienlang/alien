@@ -218,10 +218,10 @@
 ;; whose first ack covers only entry 1, so the read must wait a second round for the term-start no-op to
 ;; commit; then node 0 must refuse client Puts that could never apply.
 (def- run-leader-phase ((p0 i64) (pk-stale i64)) -> bool (!io !actors)
-  (let* ((inj (call p0 (rtcp/AEReq 10 1 0 0 0 0 (put-recs 10 1 2 nil))))
-         (inj-ok (chk "A0 inject 2 term-10 entries from crashed leader 1" (ae-resp-p inj t 2)))
-         (led (chk "A1 node 0 wins term > 10 with only the lagging fake follower's vote"
-                   (wait-leader p0 10 (fx+ (net/acr-monotonic-ns) 8000000000))))
+  (let* ((inj (call p0 (rtcp/AEReq 100 1 0 0 0 0 (put-recs 100 1 2 nil))))
+         (inj-ok (chk "A0 inject 2 term-100 entries from crashed leader 1" (ae-resp-p inj t 2)))
+         (led (chk "A1 node 0 wins term > 100 with only the lagging fake follower's vote"
+                   (wait-leader p0 100 (fx+ (net/acr-monotonic-ns) 8000000000))))
          (g (if (and inj-ok led) (lin-get p0 pk-stale) (cons -1 -1)))
          (a2 (chk (cat "A2 linearizable read waits for the term-start commit (status=" (str (car g))
                        " val=" (str (cdr g)) ", want 0/" (str (fx* pk-stale 10)) ")")
@@ -261,7 +261,7 @@
 ;; Scenario D on a fresh, empty node: AppendEntries naming an absent prev entry with prev_term -1 must be
 ;; rejected without advancing commit_idx.
 (def- run-empty-follower-phase ((p0 i64)) -> bool (!io !actors)
-  (let* ((far (call p0 (rtcp/AEReq 40 1 999 -1 999 0 nil)))
+  (let* ((far (call p0 (rtcp/AEReq 100 1 999 -1 999 0 nil)))
          (s0 (status p0)))
     (chk (cat "D1 empty follower rejects AppendEntries(prev=999, prev_term=-1, leader_commit=999) ("
               (status-text s0) ")")
@@ -307,37 +307,37 @@
 ;;   F3. Snapshot at index sidx with a conflicting term must discard the follower's trailing minority-fork log
 ;;       (Raft Figure 13 Step 7), preventing a later AppendEntries from committing stale fork entries.
 (def- run-snapshot-safety-phase ((p0 i64)) -> bool (!io !actors)
-  (let* ((f0 (chk "F0 follower commits 4 term-50 entries"
-                  (and (ae-resp-p (call p0 (rtcp/AEReq 50 1 0 0 4 0 (put-recs 50 1 4 nil))) t 4)
+  (let* ((f0 (chk "F0 follower commits 4 term-100 entries"
+                  (and (ae-resp-p (call p0 (rtcp/AEReq 100 1 0 0 4 0 (put-recs 100 1 4 nil))) t 4)
                        (status-at-p (status p0) 4 4))))
          (r1 (enc-row 1 (vec (dbt/DbInt 1) (dbt/DbText "r1") (dbt/DbInt 10))))
          (r2 (enc-row 2 (vec (dbt/DbInt 2) (dbt/DbText "r2") (dbt/DbInt 20))))
          (stale-rs (list r1 r2))
-         (sr1 (call p0 (rtcp/SnapReq 50 1 2 50 1 (rtcp/raft-tcp-snap-rows-crc stale-rs) stale-rs)))
+         (sr1 (call p0 (rtcp/SnapReq 1000 1 2 100 1 (rtcp/raft-tcp-snap-rows-crc stale-rs) stale-rs)))
          (s1 (status p0))
          (f1 (chk (cat "F1 stale SnapReq(sidx=2 < commit=4) keeps all 4 committed rows (" (status-text s1) ")")
                   (and (snap-resp-p sr1 t 4) (status-at-p s1 4 4))))
          (bad-rs (list "not-a-valid-dbrow"))
-         (sr2 (call p0 (rtcp/SnapReq 50 1 10 50 2 (rtcp/raft-tcp-snap-rows-crc bad-rs) bad-rs)))
+         (sr2 (call p0 (rtcp/SnapReq 2000 1 10 100 2 (rtcp/raft-tcp-snap-rows-crc bad-rs) bad-rs)))
          (s2 (status p0))
          (f2 (chk (cat "F2 undecodable snapshot row fails closed without advancing commit (" (status-text s2) ")")
                   (and (snap-resp-p sr2 nil 0) (status-at-p s2 4 4))))
-         (fork-ok (ae-resp-p (call p0 (rtcp/AEReq 50 1 4 50 4 0 (put-recs 50 5 6 nil))) t 6))
+         (fork-ok (ae-resp-p (call p0 (rtcp/AEReq 3000 1 4 100 4 0 (put-recs 100 5 6 nil))) t 6))
          (r100 (enc-row 100 (vec (dbt/DbInt 100) (dbt/DbText "snap") (dbt/DbInt 1000))))
          (snap-rs (list r100))
-         (sr3 (call p0 (rtcp/SnapReq 60 2 5 60 3 (rtcp/raft-tcp-snap-rows-crc snap-rs) snap-rs)))
+         (sr3 (call p0 (rtcp/SnapReq 4000 2 5 4000 3 (rtcp/raft-tcp-snap-rows-crc snap-rs) snap-rs)))
          (s3 (status p0))
-         (probe (call p0 (rtcp/AEReq 60 2 6 50 6 4 nil)))
+         (probe (call p0 (rtcp/AEReq 5000 2 6 100 6 4 nil)))
          (s4 (status p0))
-         (f3 (chk (cat "F3 conflicting SnapReq(sidx=5, stm=60) discards stale fork entry 6 (" (status-text s4) ")")
+         (f3 (chk (cat "F3 conflicting SnapReq(sidx=5, stm=4000) discards stale fork entry 6 (" (status-text s4) ")")
                   (and fork-ok (snap-resp-p sr3 t 5) (status-at-p s3 5 1)
                        (ae-resp-p probe nil -1) (status-at-p s4 5 1))))
-         (sr4 (call p0 (rtcp/SnapReq 60 2 10 0 5 (rtcp/raft-tcp-snap-rows-crc snap-rs) snap-rs)))
+         (sr4 (call p0 (rtcp/SnapReq 6000 2 10 0 5 (rtcp/raft-tcp-snap-rows-crc snap-rs) snap-rs)))
          (s5 (status p0))
          (bad-ae (call p0 (rtcp/AEReq 9000 2 5 9999 5 6 nil)))
          (s6 (status p0))
          (f4 (chk (cat "F4 zero-term SnapReq(sidx=10, stm=0) and bad-ptm AEReq(ptm>tm) rejected without adopting term (" (status-text s6) ")")
-                  (and (snap-resp-p sr4 nil -1) (status-at-p s5 5 1)
+                  (and (snap-resp-p sr4 nil -1) (fx< (term-of s5) 6000) (status-at-p s5 5 1)
                        (ae-resp-p bad-ae nil -1) (fx= (term-of s6) (term-of s5)) (status-at-p s6 5 1)))))
     (and f0 f1 f2 f3 f4)))
 
@@ -356,15 +356,15 @@
 ;; Phase 5 (H2 + M6): torn-tail truncation survives 2 restarts with O_APPEND writes, and corrupt raft_meta.bin fails closed.
 (def- run-recovery-hardening-phase ((exe str) (p0 i64) (pstr str) (dir str) (cp0 ChildProc)) -> bool (!io !fs !exec !try !actors)
   (let* ((ndir (cat dir "/node_0"))
-         (e1 (rtcp/make-raftlogrec 10 1 (rtcp/RAFT-OP-PUT) 1 101 (enc-row 101 (vec (dbt/DbInt 101) (dbt/DbText "k101") (dbt/DbInt 1001)))))
-         (e2 (rtcp/make-raftlogrec 10 2 (rtcp/RAFT-OP-PUT) 1 102 (enc-row 102 (vec (dbt/DbInt 102) (dbt/DbText "k102") (dbt/DbInt 2002)))))
-         (r1 (call p0 (rtcp/AEReq 10 2 0 0 1 1 (list e1))))
+         (e1 (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 101 (enc-row 101 (vec (dbt/DbInt 101) (dbt/DbText "k101") (dbt/DbInt 1001)))))
+         (e2 (rtcp/make-raftlogrec 1000 2 (rtcp/RAFT-OP-PUT) 1 102 (enc-row 102 (vec (dbt/DbInt 102) (dbt/DbText "k102") (dbt/DbInt 2002)))))
+         (r1 (call p0 (rtcp/AEReq 100 2 0 0 1 1 (list e1))))
          (s1 (status p0))
          (_k0 (kill-node cp0))
          (torn (append-raw (cat ndir "/raft_log.bin") "TORN123"))
          (cp1 (spawn-node exe 0 pstr dir))
          (s2 (if (null cp1) nil (status p0)))
-         (r2 (if (null cp1) nil (call p0 (rtcp/AEReq 10 2 1 10 2 1 (list e2)))))
+         (r2 (if (null cp1) nil (call p0 (rtcp/AEReq 1000 2 1 100 2 1 (list e2)))))
          (s3 (if (null cp1) nil (status p0)))
          (_k1 (kill-node cp1))
          (cp2 (spawn-node exe 0 pstr dir))
@@ -376,7 +376,7 @@
                           (ae-resp-p r2 t 2) (status-at-p s3 2 2)
                           (not (null cp2)) (status-at-p s4 2 2))))
          ;; Appending a CRC-valid gapped entry (index 10^9) + torn tail must stop cleanly without hanging.
-         (gap-pay (bytes-concat (list (match (dbt/enc-i61 10) ((res/Ok b) b) ((res/Err _) ""))
+         (gap-pay (bytes-concat (list (match (dbt/enc-i61 1000) ((res/Ok b) b) ((res/Err _) ""))
                                       (match (dbt/enc-i61 1000000000) ((res/Ok b) b) ((res/Err _) ""))
                                       (bytes-byte 0)
                                       (match (dbt/enc-i61 0) ((res/Ok b) b) ((res/Err _) ""))
@@ -413,11 +413,11 @@
 ;; advance applied-idx, must reply RAFT-ST-ERR (never OK) to pending client writes, and must preserve the node's
 ;; DiskDb handle cleanly without crashing or partially applying later writes.
 (def- run-apply-error-phase ((p0 i64)) -> bool (!io !actors)
-  (let* ((bad-rec (rtcp/make-raftlogrec 10 1 (rtcp/RAFT-OP-PUT) 1 99 "corrupt-row-bytes"))
-         (inj (call p0 (rtcp/AEReq 10 1 0 0 0 0 (list bad-rec))))
+  (let* ((bad-rec (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 99 "corrupt-row-bytes"))
+         (inj (call p0 (rtcp/AEReq 100 1 0 0 0 0 (list bad-rec))))
          (m0 (chk "M4-0 inject uncommitted corrupt PUT entry at index 1" (ae-resp-p inj t 1)))
          (m1 (chk "M4-1 node 0 wins election via fake follower"
-                  (wait-leader p0 10 (fx+ (net/acr-monotonic-ns) 8000000000))))
+                  (wait-leader p0 100 (fx+ (net/acr-monotonic-ns) 8000000000))))
          (good1 (enc-row 900 (vec (dbt/DbInt 900) (dbt/DbText "r900") (dbt/DbInt 9000))))
          (rc1 (raw-put-status p0 900 good1))
          (m2 (chk (cat "M4-2 valid ClientPut fails closed with RAFT-ST-ERR when prior committed entry fails apply (status="
@@ -440,12 +440,12 @@
 ;; DiskDb handle (rows=1, local-get(800)=OK) while failing closed on entry 2 and subsequent ClientPut(900).
 (def- run-midbatch-apply-phase ((p0 i64)) -> bool (!io !actors)
   (let* ((good0 (enc-row 800 (vec (dbt/DbInt 800) (dbt/DbText "r800") (dbt/DbInt 8000))))
-         (good-rec (rtcp/make-raftlogrec 10 1 (rtcp/RAFT-OP-PUT) 1 800 good0))
-         (bad-rec (rtcp/make-raftlogrec 10 2 (rtcp/RAFT-OP-PUT) 1 99 "corrupt-row-bytes"))
-         (inj (call p0 (rtcp/AEReq 10 1 0 0 0 0 (list good-rec bad-rec))))
+         (good-rec (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 800 good0))
+         (bad-rec (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 99 "corrupt-row-bytes"))
+         (inj (call p0 (rtcp/AEReq 100 1 0 0 0 0 (list good-rec bad-rec))))
          (mb0 (chk "MB-0 inject [valid PUT pk 800 @1, corrupt PUT @2] uncommitted" (ae-resp-p inj t 2)))
          (mb1 (chk "MB-1 node 0 wins election via fake follower"
-                   (wait-leader p0 10 (fx+ (net/acr-monotonic-ns) 8000000000))))
+                   (wait-leader p0 100 (fx+ (net/acr-monotonic-ns) 8000000000))))
          (good1 (enc-row 900 (vec (dbt/DbInt 900) (dbt/DbText "r900") (dbt/DbInt 9000))))
          (rc1 (raw-put-status p0 900 good1))
          (mb2 (chk (cat "MB-2 ClientPut(900) fails closed with RAFT-ST-ERR after mid-batch corrupt @2 (status="
@@ -461,37 +461,58 @@
                    (fx= (local-get-status p0 900) (rtcp/RAFT-ST-NOT-FOUND)))))
     (and mb0 mb1 mb2 mb3 mb4 mb5)))
 
+;; Verify a malformed RequestVote is rejected without mutating the node's term: immediately sends a valid
+;; AppendEntries heartbeat at t-lead to freshly reset the follower's ~250-450 ms election timer, captures
+;; t-before, sends the malformed RVReq, and fails immediately (zero retries) if resp.term or status.term != t-before.
+(def- check-malformed-rv ((p0 i64) (mk-req (fn (i64) rtcp/RaftTcpRpc))) -> bool (!io !actors)
+  (let ((cur (term-of (status p0))))
+    (if (fx< cur 0)
+      nil
+      (let* ((t-lead (fx+ cur 10))
+             (hb (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/AEReq t-lead 1 0 0 0 0 nil) 2000))
+             (hb-ok (match hb
+                      ((res/Ok (rtcp/AEResp htm ok _ _ _)) (and ok (fx= htm t-lead)))
+                      (_ nil)))
+             (t-before (if hb-ok (term-of (status p0)) -1)))
+        (if (or (not hb-ok) (not (fx= t-before t-lead)))
+          nil
+          (let* ((t-req (fx+ t-before 1000))
+                 (r (rtcp/raft-tcp-client-call "127.0.0.1" p0 (mk-req t-req) 2000)))
+            (match r
+              ((res/Ok (rtcp/RVResp tm gr _))
+               (and (not gr) (fx= tm t-before) (fx= (term-of (status p0)) t-before)))
+              (_ nil))))))))
+
 ;; Scenario R8: adversarial bounds on RequestVote, InstallSnapshot, and AppendEntries over live TCP.
-;; Verifies negative cid cannot alias voted-for = -1 to double-vote, invalid RVReq fields are refused,
-;; and SnapReq/AEReq at 2^60 - 1 fail closed immediately without hanging the node actor.
+;; Verifies negative cid cannot alias voted-for = -1 to double-vote, invalid RVReq fields are refused
+;; without mutating term, and SnapReq/AEReq at 2^60 - 1 fail closed immediately without hanging the node actor.
 (def- run-adversarial-bounds-phase ((p0 i64)) -> bool (!io !actors)
   (let* ((big 1152921504606846975)
          (crc0 (rtcp/raft-tcp-snap-rows-crc nil))
-         (rv-neg (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/RVReq 5 -1 0 0) 2000)
-                   ((res/Ok (rtcp/RVResp tm gr _)) (and (not gr) (fx= tm 0)))
-                   (_ nil)))
-         (rv-bad-log (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/RVReq 5 2 1 6) 2000)
-                       ((res/Ok (rtcp/RVResp tm gr _)) (and (not gr) (fx= tm 0)))
-                       (_ nil)))
-         (rv-ok (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/RVReq 5 2 0 0) 2000)
-                  ((res/Ok (rtcp/RVResp tm gr _)) (and gr (fx= tm 5)))
+         (rv-neg (check-malformed-rv p0 (lambda ((tm i64)) -> rtcp/RaftTcpRpc (rtcp/RVReq tm -1 0 0))))
+         (rv-bad-log (check-malformed-rv p0 (lambda ((tm i64)) -> rtcp/RaftTcpRpc (rtcp/RVReq tm 2 1 (fx+ tm 1)))))
+         (t0 (term-of (status p0)))
+         (t-vote (fx+ (if (fx>= t0 0) t0 0) 1000))
+         (t-big (fx+ t-vote 1000))
+         (rv-ok (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/RVReq t-vote 2 0 0) 2000)
+                  ((res/Ok (rtcp/RVResp tm gr _)) (and gr (fx= tm t-vote)))
                   (_ nil)))
-         (rv-dup (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/RVReq 5 3 0 0) 2000)
-                   ((res/Ok (rtcp/RVResp tm gr _)) (and (not gr) (fx= tm 5)))
+         (rv-dup (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/RVReq t-vote 3 0 0) 2000)
+                   ((res/Ok (rtcp/RVResp tm gr _)) (and (not gr) (fx= tm t-vote)))
                    (_ nil)))
-         (snap-big (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/SnapReq 6 1 big 6 1 crc0 nil) 2000)
-                     ((res/Ok (rtcp/SnapResp tm ok _ _ _)) (and (not ok) (fx= tm 5)))
+         (snap-big (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/SnapReq t-big 1 big t-big 1 crc0 nil) 2000)
+                     ((res/Ok (rtcp/SnapResp tm ok _ _ _)) (and (not ok) (fx= tm t-vote)))
                      (_ nil)))
-         (ae-big (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/AEReq 6 1 big 6 big 1 nil) 2000)
-                   ((res/Ok (rtcp/AEResp tm ok _ _ _)) (and (not ok) (fx= tm 5)))
+         (ae-big (match (rtcp/raft-tcp-client-call "127.0.0.1" p0 (rtcp/AEReq t-big 1 big t-big big 1 nil) 2000)
+                   ((res/Ok (rtcp/AEResp tm ok _ _ _)) (and (not ok) (fx= tm t-vote)))
                    (_ nil)))
          (st-ok (match (rtcp/raft-tcp-client-status "127.0.0.1" p0 2000)
-                  ((res/Ok st) (and (fx= (rtcp/rafttcpnodestatus-term st) 5)
+                  ((res/Ok st) (and (fx= (rtcp/rafttcpnodestatus-term st) t-vote)
                                     (fx= (rtcp/rafttcpnodestatus-commit-idx st) 0)))
                   (_ nil)))
          (bad-rec-ok (match (rtcp/raft-tcp-decode-rpc
                               (rtcp/raft-tcp-encode-rpc
-                                (rtcp/AEReq 5 1 0 0 0 0 (list (rtcp/make-raftlogrec 5 0 0 0 0 "")))))
+                                (rtcp/AEReq t-vote 1 0 0 0 0 (list (rtcp/make-raftlogrec t-vote 0 0 0 0 "")))))
                        ((res/Err _) t)
                        (_ nil)))
          (wrap-term 384307168202282326)
@@ -503,10 +524,10 @@
                     (_ nil)))
          (c1 (chk "R8-1 RVReq(cid=-1) rejected without mutating term or vote" rv-neg))
          (c2 (chk "R8-2 RVReq(ltm > tm) rejected without mutating term" rv-bad-log))
-         (c3 (chk "R8-3 valid RVReq(cid=2, term=5) granted once and cid=3 denied" (and rv-ok rv-dup)))
+         (c3 (chk (cat "R8-3 valid RVReq(cid=2, term=" (str t-vote) ") granted once and cid=3 denied") (and rv-ok rv-dup)))
          (c4 (chk "R8-4 SnapReq(sidx=2^60-1) fails closed immediately without hanging" snap-big))
          (c5 (chk "R8-5 AEReq(pidx=2^60-1) fails closed immediately" ae-big))
-         (c6 (chk "R8-6 node remains responsive with intact term=5 commit=0" st-ok))
+         (c6 (chk (cat "R8-6 node remains responsive with intact term=" (str t-vote) " commit=0") st-ok))
          (c7 (chk "R8-7 decode-rpc rejects invalid log record index 0" bad-rec-ok))
          (c8 (chk "R8-8 huge term >= 2^60/3 avoids 61-bit election-timeout wrap" (and rv-wrap st-wrap))))
     (and c1 c2 c3 c4 c5 c6 c7 c8)))
@@ -526,7 +547,7 @@
   (let* ((pstr (cat (str (vec-ref ports 0)) "," (str (vec-ref ports 1)) "," (str (vec-ref ports 2))))
          (need-fake (or (fx= phase 0) (fx= phase 6) (fx= phase 7)))
          (lf (if need-fake (net/acr-tcp-listen-opt (vec-ref ports 2)) nil))
-         (fst (if (fx= phase 0) (make-fakest 2 10 1 0 1) (make-fakest 2 10 0 0 -1)))
+         (fst (if (fx= phase 0) (make-fakest 2 100 1 0 1) (make-fakest 2 100 0 0 -1)))
          (fake (if (null lf) nil (spawn fake-peer-loop (list (car lf) fst (self)))))
          (cp (if (and need-fake (null fake)) nil (spawn-node exe 0 pstr dir)))
          (rc (cond

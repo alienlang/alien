@@ -927,8 +927,8 @@
          (rg64 (if (fx= (at cgc 0) 0) (sh/exec-cmd (list gc-bin "--gc-size" "65536" "--call" "main") "") (list 1 "" "build fail")))
          (ron (sh/exec-cmd (list "build/alien" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
                                  "--opt-notes-fn" "scan-heavy-ro,single-write-heavy-ro,single-write-leaf-ro,outer-writer" "--file" sf) ""))
-         (rh5 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--check-only" "--no-shake" "--fail-on-opt-fallback" "--json"
-                                 "--opt-notes-fn" "html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang" "--file" "lib/document_mods/html5.aln") ""))
+         (rh5 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--check-only" "--fail-on-opt-fallback" "--json"
+                                 "--opt-notes-fn" "html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang" "--file" "tests/stdlib/formats/markup/html5_test.aln") ""))
          (df-sf (jp dir "deflate_ptw_pin.aln"))
          (df-air (jp dir "deflate_ptw_pin.airl"))
          (_wd (write-file df-sf "(import deflate :as z)\n(def main () -> i64 (len (z/zlib-compress-level \"hello world hello world\" 6)))\n"))
@@ -968,7 +968,11 @@
                  "PTW GC64K parity: outer-writer -> mid-wrap -> inner-small-heavy exact match under --gc-size 65536"
                  (cat (at cgc 2) (at rg0 1) (at rg64 1))))
          (f5 (ck (and (fx= (at ron 0) 0) (s/contains (at ron 1) "\"bailout_count\":0")
-                      (fx= (at rh5 0) 0) (s/contains (at rh5 1) "\"bailout_count\":0"))
+                      (fx= (at rh5 0) 0) (s/contains (at rh5 1) "\"bailout_count\":0")
+                      (s/contains (at rh5 1) "\"target_bailout_count\":0")
+                      (s/contains (at rh5 1) "\"html5/fp-loop\"")
+                      (s/contains (at rh5 1) "\"html5/fp-attrs-clean\"")
+                      (s/contains (at rh5 1) "\"html5/fp-bang\""))
                "PTW witness --fail-on-opt-fallback -> 0 bailouts (fixture + html5 fp-loop/fp-attrs-clean/fp-bang)"
                (cat (at ron 1) (at ron 2) (at rh5 1) (at rh5 2))))
          (f6 (ck (and (fx= (at cdf 0) 0)

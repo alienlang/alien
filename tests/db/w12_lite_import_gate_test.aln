@@ -428,6 +428,113 @@
          (fx= (byte bs 16) 1)
          (fx= (byte bs 18) 183))))
 
+;; Return the first line of s (trimmed of trailing whitespace), or "(empty stderr)" if blank.
+(def- first-line ((s str)) -> str
+  (let* ((nl (string-find s "\n" 0))
+         (line (rtrim (if (fx>= nl 0) (sub s 0 nl) s))))
+    (if (equal line "") "(empty stderr)" line)))
+
+;; True when needle occurs in line followed by end-of-string, ASCII whitespace, or ':'.
+(def- contains-bounded-loop ((line str) (needle str) (pos i64)) -> bool
+  (let ((idx (string-find line needle pos)))
+    (if (fx< idx 0)
+      nil
+      (let ((end (fx+ idx (len needle))))
+        (if (or (fx>= end (len line))
+                (ws-byte-p (byte line end))
+                (fx= (byte line end) 58))
+          t
+          (contains-bounded-loop line needle (fx+ idx 1)))))))
+
+;; True when byte b is a valid left boundary for a header/CRT/libc filename token.
+(def- path-tok-left-p ((b i64)) -> bool
+  (or (fx= b 47) (fx= b 34) (fx= b 60) (fx= b 39) (fx= b 58) (fx= b 32) (fx= b 9)))
+
+;; True when byte b is a valid right boundary for a header/CRT/libc filename token.
+(def- path-tok-right-p ((b i64)) -> bool
+  (or (fx= b 58) (fx= b 34) (fx= b 62) (fx= b 39) (fx= b 32) (fx= b 9)))
+
+;; True when filename/header token tok occurs in line with exact left and right boundaries.
+(def- contains-path-tok-loop ((line str) (tok str) (pos i64)) -> bool
+  (let ((idx (string-find line tok pos)))
+    (if (fx< idx 0)
+      nil
+      (let ((end (fx+ idx (len tok))))
+        (if (and (or (fx= idx 0) (path-tok-left-p (byte line (fx- idx 1))))
+                 (or (fx>= end (len line)) (path-tok-right-p (byte line end))))
+          t
+          (contains-path-tok-loop line tok (fx+ idx 1)))))))
+
+;; True when a single stderr line clearly indicates missing AArch64 target libc or headers.
+(def- missing-arm-libc-line-p ((line str)) -> bool
+  (let ((no-such (contains-p line "No such file or directory")))
+    (or (and no-such
+             (or (contains-path-tok-loop line "stdint.h" 0)
+                 (contains-path-tok-loop line "sys/types.h" 0)
+                 (contains-path-tok-loop line "gnu/stubs-64.h" 0)
+                 (contains-path-tok-loop line "gnu/stubs-32.h" 0)
+                 (contains-path-tok-loop line "gnu/stubs.h" 0)))
+        (and (or no-such (contains-p line "cannot find "))
+             (or (contains-path-tok-loop line "crt1.o" 0)
+                 (contains-path-tok-loop line "crti.o" 0)
+                 (contains-path-tok-loop line "crtn.o" 0)
+                 (contains-path-tok-loop line "libc.a" 0)
+                 (contains-path-tok-loop line "libc.so" 0)
+                 (contains-path-tok-loop line "libc.so.6" 0)))
+        (contains-bounded-loop line "cannot find -lc" 0)
+        (contains-bounded-loop line "cannot find -lm" 0)
+        (contains-bounded-loop line "cannot find -lpthread" 0))))
+
+;; True when any line in ls matches a missing AArch64 target libc or header diagnostic.
+(def- missing-arm-libc-lines-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((missing-arm-libc-line-p (car ls)) t)
+    (t (missing-arm-libc-lines-p (cdr ls)))))
+
+;; Return true when cross-GCC stderr clearly indicates missing AArch64 target libc or headers.
+(def- missing-arm-libc-err-p ((err str)) -> bool
+  (missing-arm-libc-lines-p (split-lines-loop err 0 0 (len err) nil)))
+
+;; Unit regressions verifying missing-arm-libc-err-p rejects unrelated/near-match errors and matches exact missing-libc lines.
+(def- test-arm-libc-err-classifier () -> i64 !io
+  (let* ((neg1 (not (missing-arm-libc-err-p "stdint.h: Permission denied")))
+         (neg2 (not (missing-arm-libc-err-p "libc.so: file format not recognized")))
+         (neg3 (not (missing-arm-libc-err-p "cannot find -lcrypto")))
+         (neg4 (not (missing-arm-libc-err-p "cannot execute cc1: No such file or directory")))
+         (neg5 (not (missing-arm-libc-err-p "stdint.h: Permission denied\nother.h: No such file or directory")))
+         (neg6 (not (missing-arm-libc-err-p "mystdint.h: No such file or directory")))
+         (neg7 (not (missing-arm-libc-err-p "ld: cannot find /tmp/not-libc.so.backup: No such file or directory")))
+         (neg8 (not (missing-arm-libc-err-p "gnu/stubs-custom.txt: No such file or directory")))
+         (pos1 (missing-arm-libc-err-p "stdint.h: No such file or directory"))
+         (pos2 (missing-arm-libc-err-p "cannot find crt1.o: No such file or directory"))
+         (pos3 (missing-arm-libc-err-p "cannot find -lc\n"))
+         (pos4 (missing-arm-libc-err-p "gnu/stubs-64.h: No such file or directory"))
+         (pos5 (missing-arm-libc-err-p "cannot find -lm: No such file or directory"))
+         (pos6 (missing-arm-libc-err-p "cannot find -lpthread"))
+         (pos7 (missing-arm-libc-err-p "ld: cannot find /usr/aarch64-linux-gnu/lib/libc.so.6: No such file or directory"))
+         (neg-ok (and neg1 neg2 neg3 neg4 neg5 neg6 neg7 neg8))
+         (pos-ok (and pos1 pos2 pos3 pos4 pos5 pos6 pos7))
+         (_ (print (cat (if neg-ok "  [PASS] " "  [FAIL] ")
+                        "unit-regression: missing-arm-libc-err-p rejects permission/format/-lcrypto/cc1/cross-line/near-match errors")))
+         (_ (print (cat (if pos-ok "  [PASS] " "  [FAIL] ")
+                        "unit-regression: missing-arm-libc-err-p matches exact missing header/crt/libc/flag errors"))))
+    (fx+ (if neg-ok 0 1) (if pos-ok 0 1))))
+
+;; Probe whether cross-GCC can compile and link a minimal C11 program against AArch64 target libc.
+;; Returns (cons 0 "") on success, (cons 1 first-stderr-line) ONLY when stderr clearly indicates missing
+;; AArch64 target libc/headers, or (cons 2 first-stderr-line) on any other compiler/environment failure.
+(def- arm-cc-has-libc-p ((arm-cc str) (tmp str)) -> (pair i64 str) (!fs !exec)
+  (let* ((pc (cat tmp "/a64_libc_probe.c"))
+         (pb (cat tmp "/a64_libc_probe"))
+         (_ (write-file pc "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\nint main(void) { return 0; }\n"))
+         (r (sys-exec (list arm-cc "-std=c11" pc "-pthread" "-lm" "-o" pb) ""))
+         (err (at r 2)))
+    (cond
+      ((fx= (at r 0) 0) (cons 0 ""))
+      ((missing-arm-libc-err-p err) (cons 1 (first-line err)))
+      (t (cons 2 (first-line err))))))
+
 ;; Compile and verify lib/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux, returning fail count.
 (def- test-embed-lite-c ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((obj-x64 (cat tmp "/embed_lite_c_x64.o"))
@@ -468,20 +575,31 @@
                     (progn
                       (print "  [SKIP] embed_lite_c aarch64-linux QEMU C11 harness: aarch64-linux-gnu-gcc or qemu-aarch64 not found")
                       f1)
-                    (let ((la (sys-exec (list arm-cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                              c-path obj-arm "-pthread" "-lm" "-o" bin-arm) "")))
-                      (if (not (fx= (at la 0) 0))
-                        (progn (print (cat "  [FAIL] link embed_lite_c aarch64-linux C11 harness: " (at la 2))) (fx+ f1 1))
-                        (let* ((sr (sys-exec (list "sh" "-c"
-                                                   "for d in \"$(\"$1\" -print-sysroot 2>/dev/null || true)\" /usr/aarch64-linux-gnu; do if [ -n \"$d\" ] && [ -e \"$d/lib/ld-linux-aarch64.so.1\" ]; then printf '%s' \"$d\"; break; fi; done"
-                                                   "_" arm-cc)
-                                             ""))
-                               (ldp (at sr 1))
-                               (qargv (if (not (equal ldp "")) (list qemu "-L" ldp bin-arm) (list qemu bin-arm)))
-                               (ra (sys-exec qargv "")))
-                          (if (and (fx= (at ra 0) 0) (contains-p (at ra 1) "EMBED_LITE_C_OK"))
-                            (progn (print "  [PASS] embed_lite_c aarch64-linux QEMU C11 harness") f1)
-                            (progn (print (cat "  [FAIL] run embed_lite_c aarch64-linux QEMU C11 harness: " (at ra 2))) (fx+ f1 1)))))))))
+                    (let ((probe (arm-cc-has-libc-p arm-cc tmp)))
+                      (cond
+                        ((fx= (car probe) 1)
+                         (progn
+                           (print (cat "  [SKIP] embed_lite_c aarch64-linux QEMU C11 harness: aarch64-linux-gnu-gcc lacks AArch64 target libc (" (cdr probe) ")"))
+                           f1))
+                        ((not (fx= (car probe) 0))
+                         (progn
+                           (print (cat "  [FAIL] embed_lite_c aarch64-linux C11 libc probe failed: " (cdr probe)))
+                           (fx+ f1 1)))
+                        (t
+                         (let ((la (sys-exec (list arm-cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                                   c-path obj-arm "-pthread" "-lm" "-o" bin-arm) "")))
+                           (if (not (fx= (at la 0) 0))
+                             (progn (print (cat "  [FAIL] link embed_lite_c aarch64-linux C11 harness: " (at la 2))) (fx+ f1 1))
+                             (let* ((sr (sys-exec (list "sh" "-c"
+                                                        "for d in \"$(\"$1\" -print-sysroot 2>/dev/null || true)\" /usr/aarch64-linux-gnu; do if [ -n \"$d\" ] && [ -e \"$d/lib/ld-linux-aarch64.so.1\" ]; then printf '%s' \"$d\"; break; fi; done"
+                                                        "_" arm-cc)
+                                                  ""))
+                                    (ldp (at sr 1))
+                                    (qargv (if (not (equal ldp "")) (list qemu "-L" ldp bin-arm) (list qemu bin-arm)))
+                                    (ra (sys-exec qargv "")))
+                               (if (and (fx= (at ra 0) 0) (contains-p (at ra 1) "EMBED_LITE_C_OK"))
+                                 (progn (print "  [PASS] embed_lite_c aarch64-linux QEMU C11 harness") f1)
+                                 (progn (print (cat "  [FAIL] run embed_lite_c aarch64-linux QEMU C11 harness: " (at ra 2))) (fx+ f1 1))))))))))))
          f2)))))
 
 ;; Module files among the entries of lib/db/, topic folders included.
@@ -495,7 +613,8 @@
          (g (build-graph-loop paths (map)))
          (cores (core-lite-modules))
          (_ (print "=== Wave 12-0 Import-Graph Gate Unit Regressions ==="))
-         (f-unit (test-gate-unit-regressions cores))
+         (f-unit (fx+ (test-gate-unit-regressions cores)
+                      (test-arm-libc-err-classifier)))
          (_ (print (cat "=== Wave 12-0 Strict Allowlist Import-Graph Gate (" (str (len paths)) " modules in lib/db/) ===")))
          (f-gate (check-core-modules g cores cores 0))
          (mk (sys-exec (list "mktemp" "-d" "/tmp/w12_lite_gate.XXXXXX") ""))

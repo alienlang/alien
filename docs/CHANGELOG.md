@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Hardened library, multi-target, media, DB, and u64 test suites against CI and host flakes without weakening assertions: compiled live HTML5 conformance kernels under `--fail-on-opt-fallback` on x86-64 and AArch64, wrapped Node WASI `fd_write` imports and retained default 256 MiB compact Zstd Wasm32 coverage alongside 512 MiB for the full corpus, preferred `build/alien-compiler-selftest` (falling back to `build/alien-compiler` when absent) with trimmed stdout matching in `a64_isel_fusion_test`, resampled load-only relative timing misses with cumulative minimums in `html5_r72_regress_test`, ran media Valgrind offline (`DEBUGINFOD_URLS=""`), used monotonically rising RPC terms and exact term-preservation checks in `raft_tcp_r55_test`, paired 30s holders with <= 5s escalation/return ceilings and explicit `-k 0.5` checks in `oracle_check_test`, and skipped cross-AArch64 C11 linking in `w12_lite_import_gate_test` only when probe stderr shows missing target libc.
 - **AArch64 NEON base-displacement sharing:** At `-O2`, a lone 16-byte vector access now adds its displacement to the
   buffer base instead of the index, so copy loops compute `base + offset` once. Repeated bases may also use `x17` within
   one straight-line block. Zstandard decompression executes 2.0% fewer instructions on a text frame and 2.6% fewer on

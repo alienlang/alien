@@ -1583,9 +1583,10 @@
     (if (null vg)
       (progn (print "[SKIP] sdk_c valgrind: valgrind not found") (list 0 1))
       (let ((pre (list vg "-q" "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
-                       "--errors-for-leak-kinds=definite,indirect,possible")))
-        (list (+ (sdk-c-run-modes pre nil (sh/path-join wdir "sdk_c_p0") "valgrind_p0" all-m 0)
-                 (sdk-c-run-modes pre nil (sh/path-join wdir "sdk_c_p1") "valgrind_p1" all-m 0))
+                       "--errors-for-leak-kinds=definite,indirect,possible"))
+            (env (list (cons "DEBUGINFOD_URLS" ""))))
+        (list (+ (sdk-c-run-modes pre env (sh/path-join wdir "sdk_c_p0") "valgrind_p0" all-m 0)
+                 (sdk-c-run-modes pre env (sh/path-join wdir "sdk_c_p1") "valgrind_p1" all-m 0))
               0)))))
 
 ;; Build the standalone and packaged leaf variants, and the C header amm_core.c includes, with the mobile builds' checks.

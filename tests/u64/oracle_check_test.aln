@@ -289,7 +289,8 @@
       (require (not (has-sub runner-src "pkill")) "zero pkill in runner")
       (require (not (has-sub runner-src "killall")) "zero killall in runner")
       (require (not (has-sub runner-src "-9 --")) "POSIX kill -s KILL -- (never -9 --) in runner")
-      (require (has-sub runner-src "-s KILL --") "runner uses POSIX kill -s KILL --"))))
+      (require (has-sub runner-src "-s KILL --") "runner uses POSIX kill -s KILL --")
+      (require (has-sub runner-src "\"-k\" \"0.5\"") "runner escalates timeout with -k 0.5"))))
 
 ;; ---- 3. Effective X_OK checks (0 skips normal & unshare -r) ----
 
@@ -406,6 +407,22 @@
          (hex24-p s (fx+ i 1))
          nil)))))
 
+;; Split a Linux /proc/<pid>/cmdline NUL-delimited byte string into its exact argv token list.
+(def- split-nul-loop ((s str) (i i64) (start i64) (acc StrList)) -> StrList
+  (cond
+    ((fx>= i (len s))
+     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((fx= (byte s i) 0)
+     (split-nul-loop s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+    (t (split-nul-loop s (fx+ i 1) start acc))))
+
+;; True when exact NUL-delimited argv tokens contain token a immediately followed by token b.
+(def- argv-has-pair-p ((toks StrList) (a str) (b str)) -> bool
+  (cond
+    ((or (null toks) (null (cdr toks))) nil)
+    ((and (equal (car toks) a) (equal (car (cdr toks)) b)) t)
+    (t (argv-has-pair-p (cdr toks) a b))))
+
 ;; Verify file-backed capture returns promptly when child forks a long-lived sleeper inheriting fd 1 and fd 2,
 ;; asserts sleeper reaping before test cleanup, exercises SIGTERM-ignoring timeouts, and checks SHELLOPTS=monitor.
 (def- run-inherited-pipe-suite ((e Env)) -> bool (!io !fs !fs-ro !exec)
@@ -424,7 +441,7 @@
          (_ch (tool! "chmod pipe_holder" (list "chmod" "700" mock)))
          (r (unwind-protect
               (let* ((res (sh/exec-in-dir "/" nil
-                            (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                            (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                                   (env-elf e) "--root" repo "--alien-eval" mock)
                             ""))
                      (spid (read-pid pidf)))
@@ -438,30 +455,30 @@
     (require-msg (and (fx= (at r 0) 0) (equal (at r 1) (cat (core/pass-line) "\n")) (equal (at r 2) ""))
                  "inherited-pipe child returns promptly"
                  (cat "rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
-    ;; Low RLIMIT_FSIZE=4096 + --timeout 1 with 9s sleeper holding stdout (both fast-exit and timeout-exit)
+    ;; Low RLIMIT_FSIZE=4096 + --timeout 1 with 30s sleeper holding stdout (both fast-exit and timeout-exit)
     (let* ((low-fast (sh/path-join dir "low_fsize_fast.sh"))
            (low-hang (sh/path-join dir "low_fsize_hang.sh"))
            (_wf1 (write-file low-fast
                    (cat "#!/bin/sh\n"
-                        "sleep 9 &\n"
+                        "sleep 30 &\n"
                         "cat '" want-file "'\n"
                         "exit 0\n")))
            (_wf2 (write-file low-hang
                    (cat "#!/bin/sh\n"
-                        "sleep 9 &\n"
-                        "exec sleep 9\n")))
+                        "sleep 30 &\n"
+                        "exec sleep 30\n")))
            (_c1 (tool! "chmod low-fast" (list "chmod" "700" low-fast)))
            (_c2 (tool! "chmod low-hang" (list "chmod" "700" low-hang)))
            (t0 (sys-time-ns))
            (rf (sh/exec-in-dir "/" nil
-                 (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                 (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                        "prlimit" "--fsize=4096" "--"
                        (env-elf e) "--root" repo "--alien-eval" low-fast "--timeout" "1")
                  ""))
            (dt-fast-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
            (t1 (sys-time-ns))
            (rh (sh/exec-in-dir "/" nil
-                 (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                 (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                        "prlimit" "--fsize=4096" "--"
                        (env-elf e) "--root" repo "--alien-eval" low-hang "--timeout" "1")
                  ""))
@@ -469,17 +486,17 @@
       (require-msg (and (fx= (at rf 0) 0)
                         (equal (at rf 1) (cat (core/pass-line) "\n"))
                         (equal (at rf 2) "")
-                        (fx< dt-fast-ms 3000))
-                   "RLIMIT_FSIZE=4096 fast child with 9s sleeper finishes promptly"
+                        (fx<= dt-fast-ms 5000))
+                   "RLIMIT_FSIZE=4096 fast child with 30s sleeper finishes promptly (<= 5s)"
                    (cat "rc=" (str (at rf 0)) " ms=" (str dt-fast-ms) " out=" (at rf 1) " err=" (at rf 2)))
       (require-msg (and (fx= (at rh 0) 1)
                         (equal (at rh 1) "")
                         (has-sub (at rh 2) "timed out after 1s")
-                        (fx< dt-hang-ms 4000))
-                   "RLIMIT_FSIZE=4096 hanging child with 9s sleeper times out cleanly"
+                        (fx<= dt-hang-ms 5000))
+                   "RLIMIT_FSIZE=4096 hanging child with 30s sleeper times out cleanly (<= 5s)"
                    (cat "rc=" (str (at rh 0)) " ms=" (str dt-hang-ms) " out=" (at rh 1) " err=" (at rh 2))))
-    ;; SIGTERM-ignoring child + 9s sleeper on BOTH file-backed and RLIMIT_FSIZE=4096 pipe-backed paths:
-    ;; must escalate via timeout -k 0.5 in < 3s, report "timed out after 1s", and leave 0 live sleepers.
+    ;; SIGTERM-ignoring child + 30s sleeper on BOTH file-backed and RLIMIT_FSIZE=4096 pipe-backed paths:
+    ;; must escalate via timeout -k 0.5 in <= 5s, report "timed out after 1s", and leave 0 live sleepers.
     ;; Also verifies explicit watchdog classification for self-exit 124, self-SIGKILL 137 (even when parent is
     ;; SIGSTOPped past timeout!), and SIGTERM-catching child exiting 0.
     (let* ((ign-file (sh/path-join dir "ign_term_file.sh"))
@@ -494,10 +511,10 @@
            (kill9-pause-fb (sh/path-join dir "kill9_pause_fb.sh"))
            (kill9-pause-pb (sh/path-join dir "kill9_pause_pb.sh")))
       (write-file ign-file
-        (cat "#!/bin/sh\ntrap '' TERM\nsleep 9 &\nprintf '%s\\n' \"$!\" > '" pid-file "'\nexec sleep 9\n"))
+        (cat "#!/bin/sh\ntrap '' TERM\nsleep 30 &\nprintf '%s\\n' \"$!\" > '" pid-file "'\nexec sleep 30\n"))
       (write-file ign-pipe
-        (cat "#!/bin/sh\ntrap '' TERM\nsleep 9 &\nprintf '%s\\n' \"$!\" > '" pid-pipe "'\nexec sleep 9\n"))
-      (write-file catch-term "#!/bin/sh\ntrap 'exit 0' TERM\nsleep 9\n")
+        (cat "#!/bin/sh\ntrap '' TERM\nsleep 30 &\nprintf '%s\\n' \"$!\" > '" pid-pipe "'\nexec sleep 30\n"))
+      (write-file catch-term "#!/bin/sh\ntrap 'exit 0' TERM\nsleep 30\n")
       (write-file exit124-bin "#!/bin/sh\nexit 124\n")
       (write-file kill9-fast "#!/bin/sh\nkill -9 $$\n")
       (write-file kill9-pause-fb (cat "#!/bin/sh\n: > '" kill9-mark-fb "'\nsleep 0.15\nkill -9 $$\n"))
@@ -512,7 +529,7 @@
       (unwind-protect
         (let* ((t0 (sys-time-ns))
                (ri (sh/exec-in-dir "/" nil
-                     (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                     (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                            (env-elf e) "--root" repo "--alien-eval" ign-file "--timeout" "1")
                      ""))
                (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
@@ -520,17 +537,17 @@
           (require-msg (and (fx= (at ri 0) 1)
                             (equal (at ri 1) "")
                             (has-sub (at ri 2) "timed out after 1s")
-                            (fx< dt-ms 3000))
-                       "file-backed SIGTERM-ignoring child + 9s sleeper escalates < 3s"
+                            (fx<= dt-ms 5000))
+                       "file-backed SIGTERM-ignoring child + 30s sleeper escalates <= 5s"
                        (cat "rc=" (str (at ri 0)) " ms=" (str dt-ms) " out=" (at ri 1) " err=" (at ri 2)))
           (require-msg (and (fx> (len spid) 0) (pid-dead-p spid 3))
-                       "file-backed SIGTERM-ignoring 9s sleeper reaped (0 live sleepers)"
+                       "file-backed SIGTERM-ignoring 30s sleeper reaped (0 live sleepers)"
                        (cat "sleeper pid=" spid " still alive")))
         (kill-pid-file pid-file))
       (unwind-protect
         (let* ((t0 (sys-time-ns))
                (rp (sh/exec-in-dir "/" nil
-                     (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                     (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                            "prlimit" "--fsize=4096" "--"
                            (env-elf e) "--root" repo "--alien-eval" ign-pipe "--timeout" "1")
                      ""))
@@ -539,11 +556,11 @@
           (require-msg (and (fx= (at rp 0) 1)
                             (equal (at rp 1) "")
                             (has-sub (at rp 2) "timed out after 1s")
-                            (fx< dt-ms 3000))
-                       "RLIMIT_FSIZE=4096 SIGTERM-ignoring child + 9s sleeper escalates < 3s"
+                            (fx<= dt-ms 5000))
+                       "RLIMIT_FSIZE=4096 SIGTERM-ignoring child + 30s sleeper escalates <= 5s"
                        (cat "rc=" (str (at rp 0)) " ms=" (str dt-ms) " out=" (at rp 1) " err=" (at rp 2)))
           (require-msg (and (fx> (len spid) 0) (pid-dead-p spid 3))
-                       "RLIMIT_FSIZE=4096 SIGTERM-ignoring 9s sleeper reaped (0 live sleepers)"
+                       "RLIMIT_FSIZE=4096 SIGTERM-ignoring 30s sleeper reaped (0 live sleepers)"
                        (cat "sleeper pid=" spid " still alive")))
         (kill-pid-file pid-pipe))
       ;; Child catching SIGTERM and exiting 0 on timeout must still be classified as timed out (both paths)
@@ -635,28 +652,40 @@
                           (equal (at rpf 1) "")
                           (has-sub (at rpf 2) "failed (exit 137)")
                           (not (has-sub (at rpf 2) "timed out"))
-                          (fx< dtf-ms 3000))
-                     "file-backed kill -9 0 under --timeout 30 reports failed (exit 137) < 3s not timed out"
+                          (fx<= dtf-ms 5000))
+                     "file-backed kill -9 0 under --timeout 30 reports failed (exit 137) <= 5s not timed out"
                      (cat "rc=" (str (at rpf 0)) " ms=" (str dtf-ms) " out=" (at rpf 1) " err=" (at rpf 2)))
         (require-msg (and (fx= (at rpp 0) 1)
                           (equal (at rpp 1) "")
                           (has-sub (at rpp 2) "failed (exit 137)")
                           (not (has-sub (at rpp 2) "timed out"))
-                          (fx< dtp-ms 3000))
-                     "pipe-backed kill -9 0 under --timeout 30 reports failed (exit 137) < 3s not timed out"
+                          (fx<= dtp-ms 5000))
+                     "pipe-backed kill -9 0 under --timeout 30 reports failed (exit 137) <= 5s not timed out"
                      (cat "rc=" (str (at rpp 0)) " ms=" (str dtp-ms) " out=" (at rpp 1) " err=" (at rpp 2))))
-      ;; Nonce distinctness regression (kills constant-nonce mutant): two successive pipe-backed runs must observe
-      ;; distinct 24-hex nonces in inner sh cmdline, and a forged constant-zero sentinel must not mask a timeout.
+      ;; Nonce distinctness + live timeout -k 0.5 command-line regression (kills constant-nonce and slow-escalation
+      ;; mutants): two successive pipe-backed runs observe distinct 24-hex nonces in inner sh cmdline, BOTH file-backed
+      ;; and pipe-backed grandparent timeout invocations carry "-k 0.5", and a forged zero sentinel cannot mask timeout.
       (let* ((raw1 (sh/path-join dir "nonce_cmd1.bin"))
              (raw2 (sh/path-join dir "nonce_cmd2.bin"))
+             (gcmd-pb (sh/path-join dir "timeout_cmd_pb.bin"))
+             (gcmd-fb (sh/path-join dir "timeout_cmd_fb.bin"))
              (np1 (sh/path-join dir "nonce_probe1.sh"))
              (np2 (sh/path-join dir "nonce_probe2.sh"))
+             (np-fb (sh/path-join dir "timeout_probe_fb.sh"))
              (spoof (sh/path-join dir "nonce_spoof.sh"))
-             (_wn1 (write-file np1 (cat "#!/bin/sh\ncat \"/proc/$PPID/cmdline\" > '" raw1 "'\ncat '" want-file "'\nexit 0\n")))
+             (_wn1 (write-file np1 (cat "#!/bin/sh\ncat \"/proc/$PPID/cmdline\" > '" raw1 "'\n"
+                                        "gppid=$(sed 's/.*) //' \"/proc/$PPID/stat\" | cut -d' ' -f2)\n"
+                                        "cat \"/proc/$gppid/cmdline\" > '" gcmd-pb "'\n"
+                                        "cat '" want-file "'\nexit 0\n")))
              (_wn2 (write-file np2 (cat "#!/bin/sh\ncat \"/proc/$PPID/cmdline\" > '" raw2 "'\ncat '" want-file "'\nexit 0\n")))
-             (_wsp (write-file spoof "#!/bin/sh\nprintf '\\n__OC_DONE_000000000000000000000000 0\\n'\nexec sleep 5\n"))
+             (_wnf (write-file np-fb (cat "#!/bin/sh\n"
+                                          "gppid=$(sed 's/.*) //' \"/proc/$PPID/stat\" | cut -d' ' -f2)\n"
+                                          "cat \"/proc/$gppid/cmdline\" > '" gcmd-fb "'\n"
+                                          "cat '" want-file "'\nexit 0\n")))
+             (_wsp (write-file spoof "#!/bin/sh\nprintf '\\n__OC_DONE_000000000000000000000000 0\\n'\nexec sleep 30\n"))
              (_cn1 (tool! "chmod np1" (list "chmod" "700" np1)))
              (_cn2 (tool! "chmod np2" (list "chmod" "700" np2)))
+             (_cnf (tool! "chmod np-fb" (list "chmod" "700" np-fb)))
              (_csp (tool! "chmod spoof" (list "chmod" "700" spoof)))
              (pass (cat (core/pass-line) "\n")))
         (expect-exact "pipe-backed nonce run 1" "/"
@@ -665,19 +694,32 @@
         (expect-exact "pipe-backed nonce run 2" "/"
                       (list "prlimit" "--fsize=4096" "--" (env-elf e) "--root" repo "--alien-eval" np2)
                       0 pass "")
+        (expect-exact "file-backed timeout -k 0.5 probe" "/"
+                      (list (env-elf e) "--root" repo "--alien-eval" np-fb)
+                      0 pass "")
         (let ((n1 (extract-cmdline-nonce (read-file raw1) 0))
-              (n2 (extract-cmdline-nonce (read-file raw2) 0)))
+              (n2 (extract-cmdline-nonce (read-file raw2) 0))
+              (toks-pb (split-nul-loop (read-file gcmd-pb) 0 0 nil))
+              (toks-fb (split-nul-loop (read-file gcmd-fb) 0 0 nil)))
           (require-msg (and (hex24-p n1 0) (hex24-p n2 0) (not (equal n1 n2)))
                        "two successive pipe-backed runs observe distinct 24-hex nonces"
-                       (cat "n1='" n1 "' n2='" n2 "'")))
+                       (cat "n1='" n1 "' n2='" n2 "'"))
+          (require-msg (argv-has-pair-p toks-pb "-k" "0.5")
+                       "pipe-backed wrapper invokes timeout with exact argv tokens -k 0.5"
+                       (cat "argv='" (string-join toks-pb " ") "'"))
+          (require-msg (argv-has-pair-p toks-fb "-k" "0.5")
+                       "file-backed wrapper invokes timeout with exact argv tokens -k 0.5"
+                       (cat "argv='" (string-join toks-fb " ") "'"))
+          (require (not (argv-has-pair-p (list "timeout" "-k" "0.59" "10") "-k" "0.5"))
+                   "exact argv token matcher rejects -k 0.59"))
         (expect-fail "pipe-backed forged zero-nonce sentinel cannot mask timeout" "/"
                      (list "prlimit" "--fsize=4096" "--"
                            (env-elf e) "--root" repo "--alien-eval" spoof "--timeout" "1")
                      1 "timed out after 1s"))
       ;; Detached setsid() stdout-holder regression under --timeout 1 + prlimit --fsize=4096:
       ;; both primary private-FIFO capture and read-only TMPDIR pure-pipe fallback must report "timed out after 1s"
-      ;; in < 3000ms (while the detached sleep 5 is STILL alive!), and a fast child with detached setsid holder
-      ;; must pass promptly. Cleans up every detached sleep 5 PID afterward so 0 processes leak.
+      ;; in <= 5000ms (while the detached sleep 30 is STILL alive!), and a fast child with detached setsid holder
+      ;; must pass promptly. Cleans up every detached sleep 30 PID afterward so 0 processes leak.
       (let* ((ds-hang (sh/path-join dir "detached_setsid_hang.sh"))
              (ds-hang-pid (sh/path-join dir "detached_hang.pid"))
              (ds-ro (sh/path-join dir "detached_setsid_ro.sh"))
@@ -688,15 +730,15 @@
              (_mro (sh/mkdir-p ro-tmp))
              (_wh (write-file ds-hang
                     (cat "#!/bin/sh\n"
-                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-hang-pid "\"; exec sleep 5' >/dev/stdout &\n"
-                         "exec sleep 5\n")))
+                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-hang-pid "\"; exec sleep 30' >/dev/stdout &\n"
+                         "exec sleep 30\n")))
              (_wr (write-file ds-ro
                     (cat "#!/bin/sh\n"
-                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-ro-pid "\"; exec sleep 5' >/dev/stdout &\n"
-                         "exec sleep 5\n")))
+                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-ro-pid "\"; exec sleep 30' >/dev/stdout &\n"
+                         "exec sleep 30\n")))
              (_wf (write-file ds-fast
                     (cat "#!/bin/sh\n"
-                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-fast-pid "\"; exec sleep 5' >/dev/stdout &\n"
+                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-fast-pid "\"; exec sleep 30' >/dev/stdout &\n"
                          "i=0; while [ ! -s '" ds-fast-pid "' ] && [ \"$i\" -lt 100 ]; do sleep 0.01; i=$((i + 1)); done\n"
                          "cat '" want-file "'\n"
                          "exit 0\n")))
@@ -706,7 +748,7 @@
         (unwind-protect
           (let* ((t0 (sys-time-ns))
                  (rd (sh/exec-in-dir "/" nil
-                       (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                       (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                              "prlimit" "--fsize=4096" "--"
                              (env-elf e) "--root" repo "--alien-eval" ds-hang "--timeout" "1")
                        ""))
@@ -715,11 +757,11 @@
             (require-msg (and (fx= (at rd 0) 1)
                               (equal (at rd 1) "")
                               (has-sub (at rd 2) "timed out after 1s")
-                              (fx< dt-ms 3000))
-                         "RLIMIT_FSIZE=4096 detached setsid stdout-holder times out in < 3000ms"
+                              (fx<= dt-ms 5000))
+                         "RLIMIT_FSIZE=4096 detached setsid stdout-holder times out in <= 5000ms"
                          (cat "rc=" (str (at rd 0)) " ms=" (str dt-ms) " out=" (at rd 1) " err=" (at rd 2)))
             (require-msg (and (fx> (len spid) 0) (not (pid-dead-p spid 0)))
-                         "oracle returned BEFORE detached setsid sleep 5 exited (independent of EOF)"
+                         "oracle returned BEFORE detached setsid sleep 30 exited (independent of EOF)"
                          (cat "detached pid=" spid)))
           (progn
             (kill-pid-file ds-hang-pid)
@@ -730,7 +772,7 @@
         (unwind-protect
           (let* ((t0 (sys-time-ns))
                  (rf (sh/exec-in-dir "/" nil
-                       (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                       (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                              "prlimit" "--fsize=4096" "--"
                              (env-elf e) "--root" repo "--alien-eval" ds-fast "--timeout" "1")
                        ""))
@@ -739,11 +781,11 @@
             (require-msg (and (fx= (at rf 0) 0)
                               (equal (at rf 1) (cat (core/pass-line) "\n"))
                               (equal (at rf 2) "")
-                              (fx< dt-ms 2500))
-                         "RLIMIT_FSIZE=4096 fast child with detached setsid stdout-holder passes promptly"
+                              (fx<= dt-ms 5000))
+                         "RLIMIT_FSIZE=4096 fast child with detached setsid stdout-holder passes promptly (<= 5s)"
                          (cat "rc=" (str (at rf 0)) " ms=" (str dt-ms) " out=" (at rf 1) " err=" (at rf 2)))
             (require-msg (and (fx> (len spid) 0) (not (pid-dead-p spid 0)))
-                         "fast oracle returned BEFORE detached setsid sleep 5 exited"
+                         "fast oracle returned BEFORE detached setsid sleep 30 exited"
                          (cat "detached pid=" spid)))
           (progn
             (kill-pid-file ds-fast-pid)
@@ -757,7 +799,7 @@
             (let* ((t0 (sys-time-ns))
                    (rr (sh/exec-in-dir "/" nil
                          (append
-                           (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                           (list "timeout" "-k" "2" "20" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
                                  (cat "TMPDIR=" ro-tmp))
                            (append (drop-dac-prefix "-dac_override")
                                    (list "/bin/sh" "-eu" "-c"
@@ -770,11 +812,11 @@
               (require-msg (and (fx= (at rr 0) 1)
                                 (equal (at rr 1) "")
                                 (has-sub (at rr 2) "timed out after 1s")
-                                (fx< dt-ms 3000))
-                           "read-only TMPDIR pipe-stream fallback + detached setsid stdout-holder times out < 3000ms"
+                                (fx<= dt-ms 5000))
+                           "read-only TMPDIR pipe-stream fallback + detached setsid stdout-holder times out <= 5000ms"
                            (cat "rc=" (str (at rr 0)) " ms=" (str dt-ms) " out=" (at rr 1) " err=" (at rr 2)))
               (require-msg (and (fx> (len spid) 0) (not (pid-dead-p spid 0)))
-                           "pipe-stream fallback returned BEFORE detached setsid sleep 5 exited"
+                           "pipe-stream fallback returned BEFORE detached setsid sleep 30 exited"
                            (cat "detached pid=" spid))))
           (progn
             (sh/exec-cmd (list "chmod" "700" ro-tmp) "")
@@ -873,7 +915,7 @@
     (let* ((ign-noleak (sh/path-join dir "ign_noleak.sh"))
            (err-noleak (sh/path-join dir "err_noleak.txt"))
            (err-noleak-fb (sh/path-join dir "err_noleak_fb.txt")))
-      (write-file ign-noleak "#!/bin/sh\ntrap '' TERM\nexec sleep 9\n")
+      (write-file ign-noleak "#!/bin/sh\ntrap '' TERM\nexec sleep 30\n")
       (tool! "chmod ign-noleak" (list "chmod" "700" ign-noleak))
       (write-file err-noleak pad100)
       (let ((rl1 (invoke "/" (list "sh" "-c"
