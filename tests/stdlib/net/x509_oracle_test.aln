@@ -4,7 +4,7 @@
 ;;;   1. ALL real Root CA certificates in the system CA bundle (/etc/ssl/certs/ca-bundle.crt or
 ;;;      ca-certificates.crt) against /usr/bin/openssl x509 on SHA-256 fingerprint, serial hex,
 ;;;      Subject/Issuer DN, NotBefore/NotAfter exact UTC timestamps, Key Algorithm/bits,
-;;;      BasicConstraints (CA + pathlen), and self-signature parity vs openssl verify -check_ss_sig.
+;;;      BasicConstraints (CA), the exact KeyUsage bits, and self-signature parity vs openssl verify -check_ss_sig.
 ;;;   2. Fresh OpenSSL-generated 3-level Ed25519, ECDSA P-256, RSA-2048 PKCS#1 v1.5, and
 ;;;      RSA-2048 RSA-PSS chains, PKCS#8 keys, PKCS#10 CSRs, plus 7 negative security chains.
 ;;;   3. Alien-built X.509 v3 Ed25519/P-256 chains verified cleanly by openssl verify.
@@ -214,6 +214,31 @@
       (write-file (sh/path-join dir (cat "ca_" (str idx) ".pem")) pem-s)
       (write-ca-pems (cdr certs) dir (fx+ idx 1)))))
 
+;; KeyUsage bit for one name as printed by openssl x509 -text, or a large value that no mask can match when unknown.
+(def- ku-name-bit ((name str)) -> i64
+  (cond
+    ((equal name "Digital Signature") (xext/ku-digital-signature))
+    ((equal name "Non Repudiation") (xext/ku-content-commitment))
+    ((equal name "Key Encipherment") (xext/ku-key-encipherment))
+    ((equal name "Data Encipherment") (xext/ku-data-encipherment))
+    ((equal name "Key Agreement") (xext/ku-key-agreement))
+    ((equal name "Certificate Sign") (xext/ku-key-cert-sign))
+    ((equal name "CRL Sign") (xext/ku-crl-sign))
+    ((equal name "Encipher Only") (xext/ku-encipher-only))
+    ((equal name "Decipher Only") (xext/ku-decipher-only))
+    (t 1048576)))
+
+;; Sum the KeyUsage bits of OpenSSL's comma-separated names.
+(def- ku-names-mask ((names (list str)) (acc i64)) -> i64
+  (if (null names) acc (ku-names-mask (cdr names) (fx+ acc (ku-name-bit (s/trim (car names)))))))
+
+;; KeyUsage mask from the line after "X509v3 Key Usage:" in OpenSSL -text output, or -1 when the extension is absent.
+(def- openssl-ku-mask ((lines (list str))) -> i64
+  (cond
+    ((or (null lines) (null (cdr lines))) -1)
+    ((s/starts-with (s/trim (car lines)) "X509v3 Key Usage:") (ku-names-mask (s/split-str (s/trim (car (cdr lines))) ",") 0))
+    (t (openssl-ku-mask (cdr lines)))))
+
 ;; Verify one system CA certificate against its captured OpenSSL record block.
 (def- check-one-ca ((c xext/X509Cert) (rec str) (idx i64) (fails (list str))) -> (list str)
   (let* ((lines (s/split-lines rec))
@@ -227,6 +252,9 @@
          (pk-ossl (openssl-pk-tag rec))
          (bc (xext/x509extensions-basic-constraints (xext/x509cert-extensions c)))
          (ca-ossl (s/contains rec "CA:TRUE"))
+         (exts (xext/x509cert-extensions c))
+         (ku-alien (if (xext/x509extensions-has-key-usage? exts) (xext/x509extensions-key-usage-bits exts) -1))
+         (ku-ossl (openssl-ku-mask lines))
          (ss-alien (match (x509/x509-verify-self-signed c) ((r/Ok v) (if v "OK" "FAIL")) ((r/Err _) "FAIL")))
          (tag (cat "ca[" (str idx) "]")))
     (->> fails
@@ -239,6 +267,7 @@
       (chk (equal (alien-pk-tag (xext/x509cert-spki c)) pk-ossl)
         (cat tag ": pk alg mismatch (" (alien-pk-tag (xext/x509cert-spki c)) " vs " pk-ossl ")"))
       (chk (eq (xext/basicconstraints-ca? bc) ca-ossl) (cat tag ": BasicConstraints CA mismatch"))
+      (chk (fx= ku-alien ku-ossl) (cat tag ": KeyUsage mismatch (" (str ku-alien) " vs " (str ku-ossl) ")"))
       (chk (equal ss-alien ss-ossl) (cat tag ": self-signature mismatch (" ss-alien " vs " ss-ossl ")")))))
 
 ;; Compare every parsed system CA cert with its corresponding OpenSSL output record.
