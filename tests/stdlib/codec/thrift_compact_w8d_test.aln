@@ -1,0 +1,384 @@
+;;; tests/stdlib/codec/thrift_compact_w8d_test.aln -- Wave-8D carry-free SWAR, wide-read varint, bounds,
+;;; O(N) encoder fallback, Wasm32-compact O(1)-stack, and 1,280-case SHA-256 differential parity suite
+;;; for data.thrift_compact (--strict-types --caps none).
+(import data.thrift_compact :as c)
+(import data.columnar_wire :as w)
+(import result :as r)
+
+;; Converts a 4-bit nibble into a lowercase ASCII hex byte.
+(def- hex-dig ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Encodes raw bytes b[i..n) into lowercase hex inside sb.
+(def- bytes-hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (byte b i)))
+      (bytes-hex-loop b (fx+ i 1) n
+        (strbuf-push-byte! (strbuf-push-byte! sb (hex-dig (fxshr v 4))) (hex-dig (fxand v 15)))))))
+
+;; Returns lowercase hexadecimal encoding of raw bytes b.
+(def- to-hex ((b str)) -> str
+  (bytes-hex-loop b 0 (len b) (strbuf-new (fxshl (len b) 1))))
+
+;; Deterministic 31-bit LCG for reproducible differential test cases.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Builds a byte string from a list of byte values via affine strbuf.
+(def- bs-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bs-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Converts a list of byte values 0..255 into a byte string.
+(def- bs ((xs (list i64))) -> str
+  (bs-loop xs (strbuf-new (len xs))))
+
+;; Appends n copies of byte b into sb and freezes to a string.
+(def- rep-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Returns an n-byte string filled with byte b.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (rep-byte-loop b n (strbuf-new n)))
+
+;; Appends one decode result (canonical re-encoded Ok wire or exact Err string) onto sb for SHA-256 parity.
+(def- push-res! ((sb !strbuf) (res (r/Result c/Compact str))) -> !strbuf
+  (match res
+    ((r/Err e) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "E:") e) 10))
+    ((r/Ok v)
+     (match (c/encode v)
+       ((r/Ok wbytes) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "O:") wbytes) 10))
+       ((r/Err e2) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "X:") e2) 10))))))
+
+;; Builds a length-n bool-element payload with bad-b placed at bad-at (or all valid 0/1/2 if bad-at < 0).
+(def- mk-bool-bytes ((i i64) (n i64) (bad-at i64) (bad-b i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (if (fx= i bad-at) bad-b (fxmod i 3))))
+      (mk-bool-bytes (fx+ i 1) n bad-at bad-b (strbuf-push-byte! sb b)))))
+
+;; Builds n deterministic arbitrary bytes from LCG seed.
+(def- mk-i8-bytes ((i i64) (n i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-i8-bytes (fx+ i 1) n (lcg seed) (strbuf-push-byte! sb (fxand (fxshr seed 8) 255)))))
+
+;; Builds n unsigned LEB128 varints mixing 1-byte and multi-byte values up to max-u.
+(def- mk-var-bytes ((i i64) (n i64) (seed i64) (max-u i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((s1 (lcg seed))
+           (u (if (fx= (fxand i 7) 0) (fxmod s1 max-u) (fxand s1 127))))
+      (mk-var-bytes (fx+ i 1) n s1 max-u (strbuf-push-str! sb (w/uvar u))))))
+
+;; Wraps raw Seq body bytes inside a field-1 list<etag> struct wire body.
+(def- mk-seq-wire ((etag i64) (n i64) (body str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ (len body) 12)))
+         ((s1 !strbuf) (strbuf-push-byte! sb 25))
+         ((s2 !strbuf) (if (fx< n 15)
+                         (strbuf-push-byte! s1 (fxor (fxshl n 4) etag))
+                         (strbuf-push-str! (strbuf-push-byte! s1 (fxor 240 etag)) (w/uvar n)))))
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! s2 body) 0))))
+
+;; Builds n pseudo-random bytes for fuzz decoding parity.
+(def- mk-rand-wire ((seed i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let ((s1 (lcg seed)))
+      (mk-rand-wire s1 (fx- n 1) (strbuf-push-byte! sb (fxand (fxshr s1 10) 255))))))
+
+;; Builds a list of n deterministic Flag items.
+(def- mk-flag-list ((i i64) (n i64) (s i64) (acc (list c/Compact))) -> (list c/Compact)
+  (if (fx>= i n) (reverse acc)
+    (let ((s1 (lcg s))) (mk-flag-list (fx+ i 1) n s1 (cons (c/Flag (fx= (fxand s1 1) 1)) acc)))))
+
+;; Builds a list of n deterministic i32 Number items mixing 1-byte and multi-byte ZigZag values.
+(def- mk-i32-list ((i i64) (n i64) (s i64) (acc (list c/Compact))) -> (list c/Compact)
+  (if (fx>= i n) (reverse acc)
+    (let* ((s1 (lcg s)) (v (if (fx= (fxand i 3) 0) (fx- (fxand s1 127) 64) (fx- (fxand s1 262143) 131072))))
+      (mk-i32-list (fx+ i 1) n s1 (cons (c/Number 5 v) acc)))))
+
+;; Builds a list of n deterministic i64 Number items including INT64_MIN/INT64_MAX BigInts.
+(def- mk-i64-list ((i i64) (n i64) (s i64) (acc (list c/Compact))) -> (list c/Compact)
+  (if (fx>= i n) (reverse acc)
+    (let* ((s1 (lcg s))
+           (v (cond ((fx= (fxand i 7) 0) -9223372036854775808)
+                    ((fx= (fxand i 7) 1) 9223372036854775807)
+                    ((fx= (fxand i 3) 0) (fx- (fxand s1 63) 32))
+                    (t (fx- (fx* s1 4099) 100000000)))))
+      (mk-i64-list (fx+ i 1) n s1 (cons (c/Number 6 v) acc)))))
+
+;; Builds a list of n deterministic Binary items of lengths 0..16.
+(def- mk-bin-list ((i i64) (n i64) (s i64) (acc (list c/Compact))) -> (list c/Compact)
+  (if (fx>= i n) (reverse acc)
+    (let ((s1 (lcg s)))
+      (mk-bin-list (fx+ i 1) n s1 (cons (c/Binary (mk-i8-bytes 0 (fxmod s1 17) s1 (strbuf-new 16))) acc)))))
+
+;; Builds a list of n deterministic (Binary . i64) Assoc entries.
+(def- mk-assoc-list ((i i64) (n i64) (s i64) (acc (list (pair c/Compact c/Compact)))) -> (list (pair c/Compact c/Compact))
+  (if (fx>= i n) (reverse acc)
+    (let ((s1 (lcg s)))
+      (mk-assoc-list (fx+ i 1) n s1
+        (cons (cons (c/Binary (cat "k" (str i))) (c/Number 6 (fx- (fx* s1 13) 10000))) acc)))))
+
+;; Builds one deterministic structured Compact value for differential parity case index k.
+(def- mk-case-val ((k i64)) -> c/Compact
+  (let* ((s1 (lcg (fx+ (fx* k 7919) 17))) (s2 (lcg s1)) (s3 (lcg s2)) (mode (fxmod k 8)))
+    (cond
+      ((fx= mode 0)
+       (c/Fields (put (put (put (put (map) 1 (c/Flag (fx= (fxand s1 1) 0)))
+                                     2 (c/Number 3 (fx- (fxand s2 255) 128)))
+                                3 (c/Number 4 (fx- (fxand s3 65535) 32768)))
+                           4 (c/Number 5 (fx- (fxand s1 1048575) 524288)))))
+      ((fx= mode 1)
+       (let ((id1 (fx- (fxmod s1 60000) 30000)) (id2 (fx- (fxmod s2 60000) 30000)))
+         (c/Fields (put (put (map) id1 (c/Number 6 (fx- (fx* s3 1021) 500000000)))
+                        (if (fx= id1 id2) (if (fx= id2 32767) -32768 (fx+ id2 1)) id2)
+                        (c/Binary (mk-i8-bytes 0 (fxmod s1 33) s2 (strbuf-new 32)))))))
+      ((fx= mode 2) (c/Fields (put (map) 1 (c/Seq 9 1 (mk-flag-list 0 (fxmod k 35) s1 nil)))))
+      ((fx= mode 3) (c/Fields (put (map) 1 (c/Seq 10 5 (mk-i32-list 0 (fxmod k 35) s1 nil)))))
+      ((fx= mode 4) (c/Fields (put (map) 1 (c/Seq 9 6 (mk-i64-list 0 (fxmod k 25) s1 nil)))))
+      ((fx= mode 5) (c/Fields (put (map) 1 (c/Seq 9 8 (mk-bin-list 0 (fxmod k 20) s1 nil)))))
+      ((fx= mode 6) (c/Fields (put (map) 1 (c/Assoc 8 6 (mk-assoc-list 0 (fxmod k 18) s1 nil)))))
+      (t (let ((sub (c/Fields (put (put (map) 1 (c/DoubleBits (bytes-u64 (+ 4614256656552045848 k))))
+                                   2 (c/Uuid (mk-i8-bytes 0 16 s1 (strbuf-new 16)))))))
+           (c/Fields (put (put (map) 1 sub) 17 (c/Seq 9 12 (list sub (c/Fields (map)))))))))))
+
+;; Runs 512 roundtrip encode+decode differential parity cases into sb.
+(def- run-rt ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (match (c/encode (mk-case-val i))
+      ((r/Ok wbytes) (run-rt (fx+ i 1) n (push-res! sb (c/decode wbytes))))
+      ((r/Err e) (run-rt (fx+ i 1) n (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "CE:") e) 10))))))
+
+;; Runs 256 bool-element SWAR lane/value parity cases into sb.
+(def- run-bool-swar ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((lenb (fx+ 1 (fxmod i 25))) (pos (fxmod (fx* i 7) lenb))
+           (wire (mk-seq-wire 1 lenb (mk-bool-bytes 0 lenb pos i (strbuf-new lenb)))))
+      (run-bool-swar (fx+ i 1) n (push-res! sb (c/decode wire))))))
+
+;; Runs 256 varint/i8 sequence SWAR parity cases into sb.
+(def- run-var-swar ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((cnt (fxmod i 34))
+           (etag (cond ((fx= (fxand i 3) 0) 3) ((fx= (fxand i 3) 1) 4) ((fx= (fxand i 3) 2) 5) (t 6)))
+           (body (if (fx= etag 3) (mk-i8-bytes 0 cnt (fx+ i 99) (strbuf-new cnt))
+                   (mk-var-bytes 0 cnt (fx+ i 99) (if (fx= etag 4) 65536 10000000) (strbuf-new (fx* cnt 4)))))
+           (wire (mk-seq-wire etag cnt body)))
+      (run-var-swar (fx+ i 1) n (push-res! sb (c/decode wire))))))
+
+;; Runs 256 fuzzed raw-byte parity cases into sb.
+(def- run-fuzz ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((raw (mk-rand-wire (fx+ (fx* i 104729) 31) (fxmod i 32) (strbuf-new 32))))
+      (run-fuzz (fx+ i 1) n (push-res! sb (c/decode raw))))))
+
+;; Verifies exact 1,280-case SHA-256 differential parity vs unmodified baseline fe25b0e7f721.
+(def- parity-1280? () -> bool
+  (let* (((sb0 !strbuf) (strbuf-new 65536))
+         ((sb1 !strbuf) (run-rt 0 512 sb0))
+         ((sb2 !strbuf) (run-bool-swar 0 256 sb1))
+         ((sb3 !strbuf) (run-var-swar 0 256 sb2))
+         ((sb4 !strbuf) (run-fuzz 0 256 sb3))
+         (hex (to-hex (sha256 (strbuf-to-str sb4)))))
+    (equal hex "d1fef4d3133e5d23de203c23163259201359443c118e5c52549a5ff9a47a091c")))
+
+;; Verifies every byte value 0..255 at every lane 0..7 of an 8B/16B/tail bool Seq (carry-free SWAR check).
+(def- swar-bool-lane-val? ((lane i64) (b i64)) -> bool
+  (cond
+    ((fx>= lane 8) t)
+    ((fx>= b 256) (swar-bool-lane-val? (fx+ lane 1) 0))
+    (t (let* ((w16 (mk-seq-wire 1 16 (mk-bool-bytes 0 16 (fx+ 8 lane) b (strbuf-new 16))))
+              (ok (fx<= b 2))
+              (res (c/decode w16)))
+         (if (if ok (r/ok-p res) (r/err-p res))
+           (swar-bool-lane-val? lane (fx+ b 1))
+           nil)))))
+
+;; Verifies adjacent carry-boundary byte pairs across all 8 lanes in 16-byte bool Seqs.
+(def- swar-bool-pairs? ((lane i64)) -> bool
+  (if (fx>= lane 7) t
+    (let* ((mk (lambda ((a i64) (b i64)) -> str
+                 (let (((sb !strbuf) (strbuf-new 16)))
+                   (mk-seq-wire 1 16 (mk-pair-buf 0 16 lane a b sb)))))
+           (ok (and (r/ok-p (c/decode (mk 2 2)))
+                    (r/ok-p (c/decode (mk 0 1)))
+                    (r/err-p (c/decode (mk 2 3)))
+                    (r/err-p (c/decode (mk 3 0)))
+                    (r/err-p (c/decode (mk 127 0)))
+                    (r/err-p (c/decode (mk 128 0)))
+                    (r/err-p (c/decode (mk 255 0)))
+                    (r/err-p (c/decode (mk 2 128))))))
+      (if ok (swar-bool-pairs? (fx+ lane 1)) nil))))
+
+;; Helper filling a 16-byte buffer with 1s except bytes a at pos and b at pos+1.
+(def- mk-pair-buf ((i i64) (n i64) (pos i64) (a i64) (b i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (cond ((fx= i pos) a) ((fx= i (fx+ pos 1)) b) (t 1))))
+      (mk-pair-buf (fx+ i 1) n pos a b (strbuf-push-byte! sb v)))))
+
+;; Verifies ascii7 SWAR 1-byte varint Seq + multi-byte lane fallback at every lane 0..7 for tags 4, 5, 6.
+(def- swar-varint-lanes? ((lane i64)) -> bool
+  (if (fx>= lane 8) t
+    (let* ((pre (rep-byte 4 lane))
+           (post (rep-byte 6 (fx- 15 lane)))
+           (good-body (cat pre (bs (list 128 1)) post))
+           (bad-body (cat pre (bs (list 128 128 128 128 16)) post))
+           (w-i16 (mk-seq-wire 4 16 good-body))
+           (w-i32 (mk-seq-wire 5 16 good-body))
+           (w-i64 (mk-seq-wire 6 16 good-body))
+           (w-bad32 (mk-seq-wire 5 16 bad-body)))
+      (if (and (r/ok-p (c/decode w-i16)) (r/ok-p (c/decode w-i32))
+               (r/ok-p (c/decode w-i64)) (r/err-p (c/decode w-bad32)))
+        (swar-varint-lanes? (fx+ lane 1))
+        nil))))
+
+;; Checks wide-read 1..5 byte u32/signed varints, 6..10 byte overlong i64 forms, and 10th-byte=2 / 11-byte rejections.
+(def- varint-boundaries? () -> bool
+  (let* ((vals6 (list 0 -1 1 63 -64 64 -65 8191 -8192 8192 -8193 1048575 -1048576
+                      134217727 -134217728 2147483647 -2147483648
+                      576460752303423487 -576460752303423487 576460752303423488 -576460752303423488
+                      9223372036854775807 -9223372036854775808))
+         (v6-ok (check-i64-list vals6))
+         (overlong2 (c/decode (bs (list 21 128 0 0))))
+         (i16-max-ok (c/decode (bs (list 20 254 255 3 0))))
+         (i16-min-ok (c/decode (bs (list 20 255 255 3 0))))
+         (i16-ovf (c/decode (bs (list 20 128 128 4 0))))
+         (i16-4b (c/decode (bs (list 20 128 128 128 0 0))))
+         (i32-ovf (c/decode (bs (list 21 128 128 128 128 16 0))))
+         (i64-b10-1 (c/decode (bs (list 22 255 255 255 255 255 255 255 255 255 1 0))))
+         (i64-b10-2a (c/decode (bs (list 22 128 128 128 128 128 128 128 128 128 2 0))))
+         (i64-b10-2b (c/decode (bs (list 22 255 255 255 255 255 255 255 255 255 2 0))))
+         (i64-11b-a (c/decode (bs (list 22 128 128 128 128 128 128 128 128 128 128 0 0))))
+         (i64-11b-b (c/decode (bs (list 22 255 255 255 255 255 255 255 255 255 129 0 0))))
+         (ol6 (c/decode (bs (list 22 129 128 128 128 128 0 0))))
+         (ol7 (c/decode (bs (list 22 130 128 128 128 128 128 0 0))))
+         (ol8 (c/decode (bs (list 22 128 128 128 128 128 128 128 0 0))))
+         (ol9 (c/decode (bs (list 22 132 128 128 128 128 128 128 128 0 0))))
+         (ol10 (c/decode (bs (list 22 134 128 128 128 128 128 128 128 128 0 0))))
+         (tail-2b (c/decode (bs (list 21 128 1 0))))
+         (tail-trunc (c/decode (bs (list 21 128 128)))))
+    (and v6-ok
+         (match overlong2 ((r/Ok v) (equal (c/number-field v 1 5) 0)) (_ nil))
+         (match i16-max-ok ((r/Ok v) (equal (c/number-field v 1 4) 32767)) (_ nil))
+         (match i16-min-ok ((r/Ok v) (equal (c/number-field v 1 4) -32768)) (_ nil))
+         (r/err-p i16-ovf) (r/err-p i16-4b) (r/err-p i32-ovf)
+         (match i64-b10-1 ((r/Ok v) (equal (c/number-field v 1 6) -9223372036854775808)) (_ nil))
+         (r/err-p i64-b10-2a) (r/err-p i64-b10-2b) (r/err-p i64-11b-a) (r/err-p i64-11b-b)
+         (match ol6 ((r/Ok v) (equal (c/number-field v 1 6) -1)) (_ nil))
+         (match ol7 ((r/Ok v) (equal (c/number-field v 1 6) 1)) (_ nil))
+         (match ol8 ((r/Ok v) (equal (c/number-field v 1 6) 0)) (_ nil))
+         (match ol9 ((r/Ok v) (equal (c/number-field v 1 6) 2)) (_ nil))
+         (match ol10 ((r/Ok v) (equal (c/number-field v 1 6) 3)) (_ nil))
+         (match tail-2b ((r/Ok v) (equal (c/number-field v 1 5) 64)) (_ nil))
+         (r/err-p tail-trunc))))
+
+;; Round-trips every i64 value in xs as a single-field struct (tight tail) and padded struct (wide read).
+(def- check-i64-list ((xs (list int))) -> bool
+  (if (null xs) t
+    (let* ((n (car xs))
+           (s1 (c/Fields (put (map) 1 (c/Number 6 n))))
+           (s2 (c/Fields (put (put (map) 1 (c/Number 6 n)) 2 (c/Binary "pad-wide-load"))))
+           (ok1 (match (c/encode s1) ((r/Ok w1) (match (c/decode w1) ((r/Ok g1) (equal s1 g1)) (_ nil))) (_ nil)))
+           (ok2 (match (c/encode s2) ((r/Ok w2) (match (c/decode w2) ((r/Ok g2) (equal s2 g2)) (_ nil))) (_ nil))))
+      (if (and ok1 ok2) (check-i64-list (cdr xs)) nil))))
+
+;; Checks wrap-free decode-prefix bounds, fixed-width Seq overflow guards, exact depth & fuel boundaries.
+(def- bounds-and-limits? () -> bool
+  (let* ((valid (bs (list 99 99 21 4 0 88 88)))
+         (big-fx 1152921504606846975)
+         (neg-fx -1152921504606846976)
+         (dbl-trunc (mk-seq-wire 7 3 (rep-byte 0 23)))
+         (uuid-trunc (mk-seq-wire 13 2 (rep-byte 0 31)))
+         (dbl-ok (mk-seq-wire 7 3 (rep-byte 65 24)))
+         (uuid-ok (mk-seq-wire 13 2 (rep-byte 66 32)))
+         (seq-fuel-wire (mk-seq-wire 1 5 (rep-byte 1 5)))
+         (map-fuel-wire (bs (list 27 3 85 2 4 6 8 10 12 0)))
+         (d63-empty-seq (cat (rep-byte 28 63) (bs (list 25 1)) (rep-byte 0 64)))
+         (d63-nonempty-seq (cat (rep-byte 28 63) (bs (list 25 17 1)) (rep-byte 0 64)))
+         (d63-empty-map (cat (rep-byte 28 63) (bs (list 27 0)) (rep-byte 0 64)))
+         (d63-nonempty-map (cat (rep-byte 28 63) (bs (list 27 1 17 1 1)) (rep-byte 0 64))))
+    (and (r/err-p (c/decode-prefix valid -1 5 10))
+         (r/err-p (c/decode-prefix valid 0 -1 10))
+         (r/err-p (c/decode-prefix valid 5 2 10))
+         (r/err-p (c/decode-prefix valid 2 2 10))
+         (r/err-p (c/decode-prefix valid 2 8 10))
+         (r/err-p (c/decode-prefix valid 2 5 0))
+         (r/err-p (c/decode-prefix valid 2 5 -5))
+         (r/err-p (c/decode-prefix valid big-fx 5 10))
+         (r/err-p (c/decode-prefix valid neg-fx 5 10))
+         (r/err-p (c/decode-prefix valid 0 big-fx 10))
+         (r/err-p (c/decode-prefix valid neg-fx big-fx 10))
+         (match (c/decode-prefix valid 2 7 10)
+           ((r/Ok p) (and (fx= (car p) 5) (equal (c/number-field (cdr p) 1 5) 2)))
+           (_ nil))
+         (r/err-p (c/decode dbl-trunc)) (r/err-p (c/decode uuid-trunc))
+         (r/ok-p (c/decode dbl-ok)) (r/ok-p (c/decode uuid-ok))
+         (r/ok-p (c/decode-prefix seq-fuel-wire 0 (len seq-fuel-wire) 6))
+         (r/err-p (c/decode-prefix seq-fuel-wire 0 (len seq-fuel-wire) 5))
+         (r/ok-p (c/decode-prefix map-fuel-wire 0 (len map-fuel-wire) 7))
+         (r/err-p (c/decode-prefix map-fuel-wire 0 (len map-fuel-wire) 6))
+         (r/ok-p (c/decode d63-empty-seq)) (r/err-p (c/decode d63-nonempty-seq))
+         (r/ok-p (c/decode d63-empty-map)) (r/err-p (c/decode d63-nonempty-map)))))
+
+;; Builds a list of n small Binary elements followed by tail-el to test O(N) tail-poisoned Seq fallback.
+(def- mk-tail-bins ((n i64) (tail-el c/Compact) (acc (list c/Compact))) -> (list c/Compact)
+  (if (fx<= n 0) (reverse (cons tail-el acc))
+    (mk-tail-bins (fx- n 1) tail-el (cons (c/Binary "small") acc))))
+
+;; Builds an Assoc list of n small (Binary . Binary) entries followed by tail-kv to test O(N) fallback.
+(def- mk-tail-assoc ((n i64) (tail-kv (pair c/Compact c/Compact)) (acc (list (pair c/Compact c/Compact))))
+    -> (list (pair c/Compact c/Compact))
+  (if (fx<= n 0) (reverse (cons tail-kv acc))
+    (mk-tail-assoc (fx- n 1) tail-kv (cons (cons (c/Binary "k") (c/Binary "v")) acc))))
+
+;; Builds a wide unsorted n-field struct exercising unified heap-sort across small and large widths.
+(def- mk-wide ((i i64) (n i64) (m (map i64 c/Compact))) -> c/Compact
+  (if (fx>= i n) (c/Fields m)
+    (mk-wide (fx+ i 1) n (put m (fx- (fx* (fxmod (fx* i 41) n) 7) 200) (c/Number 6 (fx* i -13))))))
+
+;; Builds exact canonical ascending wire bytes for (mk-wide 0 120 (map)) (41*41 = 1 mod 120, delta = +7).
+(def- mk-wide120-wire ((j i64) (sb !strbuf)) -> str
+  (if (fx>= j 120) (strbuf-to-str (strbuf-push-byte! sb 0))
+    (let* ((id (fx- (fx* j 7) 200))
+           (i (fxmod (fx* j 41) 120))
+           ((s1 !strbuf) (if (fx= j 0)
+                           (strbuf-push-str! (strbuf-push-byte! sb 6) (w/zz-uvar id))
+                           (strbuf-push-byte! sb 118))))
+      (mk-wide120-wire (fx+ j 1) (strbuf-push-str! s1 (w/zz-uvar (fx* i -13)))))))
+
+;; Builds a list of n short Binary elements ("ab") tail-recursively to test >= 16,377-elem bulk Seq encoding.
+(def- mk-short-bins ((n i64) (acc (list c/Compact))) -> (list c/Compact)
+  (if (fx<= n 0) acc (mk-short-bins (fx- n 1) (cons (c/Binary "ab") acc))))
+
+;; Builds an Assoc list of n short (Binary . Binary) entries tail-recursively to test >= 8,189-entry bulk Assoc encoding.
+(def- mk-short-assoc ((n i64) (acc (list (pair c/Compact c/Compact)))) -> (list (pair c/Compact c/Compact))
+  (if (fx<= n 0) acc (mk-short-assoc (fx- n 1) (cons (cons (c/Binary "k") (c/Binary "v")) acc))))
+
+;; Verifies O(N) tail-poisoned fallback, exact canonical wide-120 wire bytes, bulk 17k Seq / 8.5k Assoc, and dense Seq 9 8.
+(def- encoder-adversarial-and-stack? () -> bool
+  (let* ((big4k (rep-byte 90 4096))
+         (s-tail (c/Fields (put (map) 1 (c/Seq 9 8 (mk-tail-bins 500 (c/Binary big4k) nil)))))
+         (m-tail (c/Fields (put (map) 1 (c/Assoc 8 8 (mk-tail-assoc 300 (cons (c/Binary "last") (c/Binary big4k)) nil)))))
+         (lvl2 (c/Fields (put (map) 1 (c/Fields (put (map) 1 (c/Fields (put (map) 1 (c/Number 5 777))))))))
+         (wide120 (mk-wide 0 120 (map)))
+         (exp-wide120 (mk-wide120-wire 0 (strbuf-new 512)))
+         (wide120-wire-ok (match (c/encode wide120) ((r/Ok wb) (equal wb exp-wide120)) (_ nil)))
+         (seq17k (c/Fields (put (map) 1 (c/Seq 9 8 (mk-short-bins 17000 nil)))))
+         (map8500 (c/Fields (put (map) 1 (c/Assoc 8 8 (mk-short-assoc 8500 nil)))))
+         (dense-s98 (c/Fields (put (put (map) 1 (c/Seq 9 8 (list (c/Binary "col_a") (c/Binary "col_b"))))
+                                   2 (c/Seq 9 8 (mk-short-bins 20 nil)))))
+         (rt (lambda ((v c/Compact)) -> bool
+               (match (c/encode v)
+                 ((r/Ok wbytes) (match (c/decode wbytes) ((r/Ok got) (equal v got)) (_ nil)))
+                 (_ nil)))))
+    (and (rt s-tail) (rt m-tail) (rt lvl2) wide120-wire-ok (rt wide120)
+         (rt seq17k) (rt map8500) (rt dense-s98))))
+
+;; Runs all Wave-8D regression, SWAR, bounds, adversarial, and differential parity checks.
+(def main () -> str
+  (cond
+    ((not (parity-1280?)) "FAIL: 1280-case SHA-256 differential parity vs fe25b0e7f721")
+    ((not (swar-bool-lane-val? 0 0)) "FAIL: 8B SWAR bool lane/value matrix")
+    ((not (swar-bool-pairs? 0)) "FAIL: 8B SWAR bool carry-boundary pairs")
+    ((not (swar-varint-lanes? 0)) "FAIL: 8B SWAR varint lane fallback")
+    ((not (varint-boundaries?)) "FAIL: wide-read varint and ZigZag boundaries")
+    ((not (bounds-and-limits?)) "FAIL: wrap-free prefix bounds, fixed-seq guards, depth/fuel limits")
+    ((not (encoder-adversarial-and-stack?)) "FAIL: O(N) tail-poisoned fallback, nested bailout, wide heap-sort")
+    (t "ALL_TESTS_PASSED")))

@@ -4348,12 +4348,17 @@
       (ra run-unicode-python)
       (ra run-modes "unicode 1 MiB throughput and hostile-input gates" "tests/stdlib/text/unicode_scale_test.aln" ("--strict-types" "--caps" "io")
         "UNICODE_SCALE_OK" (o2))))
-    ;; Section thrift: zero-caps compile check of thrift_compact, then its suite in every mode and on AArch64.
+    ;; Section thrift: zero-caps compile check of thrift_compact, its suite and Wave-8D SWAR/parity suite
+    ;; in every mode, on AArch64, and on Wasm32 compact/no-tail-call.
     (sec "thrift" '((r run-marker-check "thrift_compact compiles with --caps none --strict-types -O2"
                       (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/data/thrift_compact.aln" "--bin"
                         (tmp "thrift_core")) nil nil)
       (ra run-modes "thrift_compact --strict-types --caps none" "tests/stdlib/codec/thrift_compact_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "thrift_compact" "tests/stdlib/codec/thrift_compact_test.aln")))
+      (rat run-pure-a64 "thrift_compact" "tests/stdlib/codec/thrift_compact_test.aln")
+      (rat run-pure-wasm32-compact "thrift_compact" "tests/stdlib/codec/thrift_compact_test.aln")
+      (ra run-modes "thrift_compact_w8d --strict-types --caps none" "tests/stdlib/codec/thrift_compact_w8d_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "thrift_compact_w8d" "tests/stdlib/codec/thrift_compact_w8d_test.aln")
+      (rat run-pure-wasm32-compact "thrift_compact_w8d" "tests/stdlib/codec/thrift_compact_w8d_test.aln")))
     ;; Section snappy: zero-caps compile check of snappy, its suite (fixtures read with fs-ro) in every mode and
     ;; on AArch64, pure Wave-7W regression suite (native + Wasm32 compact no-tail-call), and snappy_checked.
     (sec "snappy" '((rat run-pdf-compiles ("compress.snappy"))
