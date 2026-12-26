@@ -773,6 +773,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   stays byte-identical, libpng warnings now fail fixture building, and the build checks every lowered C declaration
   against the pinned headers in both the scored and sanitized flavors.
 - The native-codegen oracle and the ARM64 struct/vector parity driver now run in Pure Alien on the shared Touch ABI table, with byte-identical ATOB traces and a small freestanding C kernel left for startup and syscalls. Benchmark size, link-time and runtime rows now use app-only hosts and turn drivers of equal scope in every language, rather than the oracle or a generated parity main. Their next published numbers will therefore be smaller because the method changed, not because the app code improved.
+- **Fixed: correct weight group addressing in the W4 GEMM kernels.** For every group of 128 columns, `l3_w4_gemm_m16`,
+  `m32`, `m64`, `m64_fast` and `sk_m64_fast` read weight group 0 of the next 8 rows and scale 0 of the next row.
+  - Wrong since `1591ee2ebb` (2026-12-21), in every launch of these kernels: `L3_W4_GEMM` and the Llama-3 tensor-parallel
+    engine (`LLAMA3_INIT`) with 4-bit weights for 2 or more rows and for one row with 2 or more splits, the engine with
+    option `bi` for every shape, and `SV_W4_GEMM` wherever it falls back to them, also for one row.
+  - Not affected: `l3_w4_gemv_m1`, `l3_w4_dequant`, `W4T_GEMV` and the kernels of `SV_W4_GEMM` itself.
+  - A new CPU test runs the emitted PTX of the kernels for 1 to 64 rows and compares it with the exact product.
 - The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
   every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
   per warm block and no size change for decompress-only programs. Repeat tables commit only after a block

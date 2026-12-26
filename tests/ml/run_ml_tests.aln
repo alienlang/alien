@@ -1843,6 +1843,9 @@
     (run-marker-check repo-dir "WGMMA standalone PTX byte parity"
       (list alien "-O1" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
             "--file" "tests/ml/gpu/wgmma_parity_test.aln" "--run" "xa-cli-main") nil "WGMMA_PTX_PARITY_OK")
+    (run-marker-check repo-dir "W4 GEMM PTX against the plain product"
+      (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "tests/ml/gpu"
+            "--file" "tests/ml/gpu/m18_w4_gemm_ptx_exec_test.aln" "--run" "xa-cli-main") nil "M18_W4_GEMM_PTX_EXEC_ALL_PASSED")
     (run-marker-check repo-dir "WGMMA descriptors and FP8 gather bijection"
       (list "build/alien-run" "--cli" alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
             "tests/ml/gpu/wgmma_live_test.aln" "--cpu-only")
