@@ -1381,7 +1381,8 @@
            (sp (xa-be-x64-lv-split ir ref-m nil 0 nil nil nil (not no-mv-ret-p) nil (map)))
            (blks-raw (nth 0 sp)) (lbl-to-bid (nth 1 sp))
            (ret-mask (cond ((xa-be-x64-lv-has-lcall-p ir nil nil) 131071) ((nth 2 sp) 61759) ((eq no-mv-ret-p 'sr1) 61497) (t 61501)))
-           (blks (if (null blks-raw) nil (xa-be-x64-lv-prep-blks blks-raw lbl-to-bid nil ret-mask nil)))
+           (nhr-d (xa-be-x64-p3-nhr-dead-mask ir))
+           (blks (if (null blks-raw) nil (xa-be-x64-lv-prep-blks blks-raw lbl-to-bid (if (fx= nhr-d 0) nil (cons nhr-d nil)) ret-mask nil)))
            (live-in-m (if (null blks) nil (xa-be-x64-lv-solve blks (vec-len blks)))))
       (if (null live-in-m) nil (list lbl-to-bid live-in-m ret-mask -1)))))
 

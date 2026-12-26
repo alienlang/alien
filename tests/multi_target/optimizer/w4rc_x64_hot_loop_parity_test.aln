@@ -1,0 +1,221 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4rc_x64_hot_loop_parity_test.aln -- Wave-4R-C x86-64 hot-loop parity & codegen test:
+;;;   1. Verifies bit-exact parity across -O1, -O2, -O2 -g, -Os, and ALIEN_FORCE_NO_FMA3=1 on kernels exercising:
+;;;      - Memory-operand compare folding (op 388: direct, gap-1 pure op, and swapped signed/unsigned comparisons)
+;;;      - 3-address lea & chained lea/addi folding with overflow-checked arithmetic (jo preservation near fixnum limits)
+;;;      - Producer-copy-compare coalescing & full-CC logic-op zero-test elision (signed <, <=, >, >= with sign bits)
+;;;      - Runtime dynamic shift-by-0 zero-check preservation (shl/shr/sar by 0 leaves flags unchanged)
+;;;      - NHR i32-vec hot loop + live catchable i32-range/OOB trap recovery via xa-try followed by heap allocation
+;;;   2. Verifies non-vacuous x86-64 -O2 -g codegen via objdump (op 388 cmp-rm and SIB lea folding) + alien-ir-verify.
+;;;   3. Discovers all external binaries strictly via sh/which + sh/safe-exe-p (never hardcoded paths).
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck join-path run-cmd))
+
+;; Build fixture program exercising all 5 Wave-4R-C x86-64 backend optimizations and negative edge cases.
+(def- fixture-src () -> str
+  ";; Fill i64 vector with signed, unsigned-edge, and boundary values.
+(def- fill-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (let ((x (cond ((fx= i 0) 0) ((fx= i 1) -1) ((fx= i 2) 1)
+                   ((fx= i 3) 1152921504606846975)
+                   ((fx= i 4) -1152921504606846976)
+                   (t (fx- (fx* i 131) 500)))))
+      (fill-i64 (i64-vec-set v i x) (fx+ i 1) n))))
+
+;; Bounds-checked vector compare loop exercising op 388 (cmp reg, [base+disp]) direct, gap-1, and swapped compares.
+(def cmp-mem-loop ((a &i64-vec) (b &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((x (i64-vec-ref a i))
+           (y (i64-vec-ref b i))
+           (d0 (if (fx< x y) 1 (if (fx> x y) 2 3)))
+           (d1 (if (fx<= y x) 5 (if (fx>= y x) 7 11)))
+           (d2 (if (fx= x y) 13 17)))
+      (cmp-mem-loop a b (fx+ i 1) n (fx+ acc (fx+ (fx* d0 19) (fx+ (fx* d1 23) d2)))))))
+
+;; 3-address lea & chained lea/addi arithmetic plus overflow-checked boxed + near fixnum bounds (jo preservation).
+(def lea-ovf-loop ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((x (i64-vec-ref a i))
+           (j (if (fx> i 0) (fx- i 1) 0))
+           (y (i64-vec-ref a j))
+           (s1 (fx+ (fxshl i 1) (fx+ x 16)))
+           (s2 (fx+ (fx- y 1) (fxshl j 3)))
+           (m (fxand (fxxor s1 s2) 65535)))
+      (lea-ovf-loop a (fx+ i 1) n (fx+ acc m)))))
+
+;; Checked generic arithmetic near 61-bit fixnum ceiling to prove jo overflow flags are never clobbered by lea.
+(def ovf-check-sum () -> str
+  (let* ((hi 1152921504606846975)
+         (lo -1152921504606846976)
+         (p1 (+ hi 1))
+         (p2 (+ hi hi))
+         (m1 (- lo 1))
+         (m2 (- lo hi)))
+    (cat (str p1) \",\" (str p2) \",\" (str m1) \",\" (str m2))))
+
+;; Logic-op full-CC zero-test kernel (and/or/xor feeding <, <=, >, >=) + dynamic shift-by-0 zero checks.
+(def logic-shift-loop ((a &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((x (i64-vec-ref a i))
+           (y (i64-vec-ref a (fxand (fx+ i 3) 31)))
+           (l1 (fxand x y))
+           (l2 (fxor x y))
+           (l3 (fxxor x y))
+           (c1 (if (fx> l1 0) 3 (if (fx< l1 0) 5 7)))
+           (c2 (if (fx>= l2 0) 11 13))
+           (c3 (if (fx<= l3 0) 17 19))
+           (sh (fxand i 3))
+           (sv (fxshl x sh))
+           (c4 (if (fx= sv 0) 29 (if (fx< sv 0) 31 37))))
+      (logic-shift-loop a (fx+ i 1) n (fx+ acc (fx+ c1 (fx+ c2 (fx+ c3 c4))))))))
+
+;; NHR i32-vec hot update loop with range/bounds traps (exercises NHR r12/r13 trap deadness).
+(def nhr-i32-step ((v !i32-vec) (i i64) (n i64) (bias i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let* ((cur (i32-vec-ref v i))
+           (nxt (fx+ (fx+ cur (fx* i 7)) bias)))
+      (nhr-i32-step (i32-vec-set v i nxt) (fx+ i 1) n bias))))
+
+;; Sum i32-vec elements into an i64 checksum.
+(def- sum-i32 ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i32 v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+;; Trigger and catch an NHR i32 range trap and an OOB trap via xa-try, then allocate heap lists to verify nursery recovery.
+(def nhr-trap-recover () -> str (!try)
+  (let* (((v0 !i32-vec) (i32-vec-make 16 0))
+         ((v1 !i32-vec) (nhr-i32-step v0 0 16 5))
+         (s1 (sum-i32 v1 0 16 0))
+         (r-rng (xa-try (lambda () (let (((vt !i32-vec) (i32-vec-make 8 0))) (nhr-i32-step vt 0 8 3000000000)))))
+         (r-oob (xa-try (lambda () (let (((vt !i32-vec) (i32-vec-make 4 0))) (nhr-i32-step vt 0 8 1)))))
+         ;; Force post-catch heap allocations to verify rt_restore_heap_regs restored r12/r13 cleanly.
+         (e1 (if (eq (vec-ref r-rng 0) 'ok) 0 1))
+         (e2 (if (eq (vec-ref r-oob 0) 'ok) 0 1))
+         (xs (list 10 20 30)))
+    (cat (str s1) \",\" (str e1) \",\" (str e2) \",\" (str (len xs)))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (let* (((a !i64-vec) (fill-i64 (i64-vec-make 32 0) 0 32))
+         ((b !i64-vec) (fill-i64 (i64-vec-make 32 0) 0 32))
+         ((b1 !i64-vec) (i64-vec-set b 0 9))
+         ((b2 !i64-vec) (i64-vec-set b1 3 -17))
+         (r-cmp (cmp-mem-loop a b2 0 32 0))
+         (r-lea (lea-ovf-loop a 0 32 0))
+         (r-ovf (ovf-check-sum))
+         (r-log (logic-shift-loop a 0 32 0))
+         (r-nhr (nhr-trap-recover)))
+    (print (cat \"W4RC|cmp=\" (str r-cmp) \"|lea=\" (str r-lea) \"|ovf=\" r-ovf \"|log=\" (str r-log) \"|nhr=\" r-nhr))
+    0))
+")
+
+;; Vet a candidate path or command name via sh/safe-exe-p and sh/which (never trusting raw paths).
+(def- vet-exe ((p str) (cwd str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((fx= (len p) 0) nil)
+    ((fx= (byte p 0) 47) (if (sh/safe-exe-p p) p nil))
+    ((s/contains p "/")
+     (let* ((rel (if (and (fx>= (len p) 2) (string-eq-at p 0 "./")) (sub p 2 (len p)) p))
+            (abs (join-path cwd rel)))
+       (if (sh/safe-exe-p abs) abs nil)))
+    (t (let ((w (sh/which p))) (if (and (stringp w) (sh/safe-exe-p w)) w nil)))))
+
+;; Resolve a vetted tool executable from env override, repo-relative fallback, or PATH via sh/which + sh/safe-exe-p.
+(def- resolve-tool ((env-k str) (rel str) (cmd str) (cwd str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv env-k)))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (vet-exe ev cwd)
+      (let ((p0 (if (fx> (len rel) 0) (vet-exe rel cwd) nil)))
+        (if (not (null p0)) p0 (vet-exe cmd cwd))))))
+
+;; Build freestanding 7-word `fs-stack` compare fixture (verifies `[rbp+16]` stays op 2 under `--strict-unpriv`).
+(def- fs-stack-cmp7-src () -> str
+  "(def cmp7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
+  (if (< a g) (return (+ b c)) (return (+ d (+ e f)))))
+")
+
+;; Execute compiled binary with optional env override via vetted `env-exe`.
+(def- run-env ((env-exe str) (ev str) (bin str)) -> (pair bool str) (!io !exec)
+  (if (equal ev "") (run-cmd (list bin)) (run-cmd (list env-exe ev bin))))
+
+;; Slice the disassembly of one named function `<name>:` from `objdump -d` output.
+(def- fn-disasm ((dis str) (name str)) -> str
+  (let* ((hdr (cat "<" name ">:"))
+         (p0 (string-find dis hdr 0)))
+    (if (fx< p0 0) ""
+      (let* ((p1 (string-find dis "\n\n" p0))
+             (end (if (fx< p1 0) (len dis) p1)))
+        (sub dis p0 end)))))
+
+;; Count lines matching `op-tok` and substring `sub1` (and optional `sub2`) inside objdump text `txt`.
+(def- count-insn-match ((txt str) (op-tok str) (sub1 str) (sub2 str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n) acc
+    (let* ((nl0 (string-find txt "\n" pos))
+           (nl (if (fx< nl0 0) n nl0))
+           (cur (sub txt pos nl))
+           (hit (and (s/contains cur op-tok) (s/contains cur sub1) (or (equal sub2 "") (s/contains cur sub2)))))
+      (count-insn-match txt op-tok sub1 sub2 (fx+ nl 1) n (if hit (fx+ acc 1) acc)))))
+
+;; Verify non-vacuous x86-64 -O2 -g codegen strictly inside `cmp-mem-loop` (op 388 cmp-mem)
+;; and `lea-ovf-loop` (SIB lea with index), requiring both function slices to be non-empty.
+(def- check-disasm ((alien str) (objdump str) (src str) (wd str)) -> i64 (!io !exec)
+  (let* ((o2g (join-path wd "fx_o2g.o"))
+         (c2g (run-cmd (list alien "-O2" "-g" "--lib-dir" "lib" "--file" src "--out-obj" o2g)))
+         (od (if (car c2g) (run-cmd (list objdump "-d" "--no-show-raw-insn" o2g)) (cons nil "o2g obj fail")))
+         (dis (if (car od) (cdr od) ""))
+         (dcmp (fn-disasm dis "cmp-mem-loop"))
+         (dlea (fn-disasm dis "lea-ovf-loop"))
+         (ncmp (count-insn-match dcmp "\tcmp" "(" "" 0 (len dcmp) 0))
+         (nlea (count-insn-match dlea "\tlea" "(" "," 0 (len dlea) 0)))
+    (fx+ (ck (and (car c2g) (car od) (fx> (len dcmp) 0) (fx> ncmp 0))
+             "x86-64 -O2 -g cmp-mem-loop emits fused memory-operand cmp (op 388)"
+             (cat "cmp_mem=" (str ncmp) " dcmp_len=" (str (len dcmp))))
+         (ck (and (fx> (len dlea) 0) (fx> nlea 0))
+             "x86-64 -O2 -g lea-ovf-loop emits 3-address SIB lea"
+             (cat "lea_sib=" (str nlea) " dlea_len=" (str (len dlea)))))))
+
+;; Run full Wave-4R-C parity, ALIEN_FORCE_NO_FMA3=1, -O2 -g, -Os, IR-verify, fs-stack --strict-unpriv, and disasm checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((cwd0 (sh/cwd)) (cwd (if (stringp cwd0) cwd0 "."))
+         (alien (resolve-tool "ALIEN" "./build/alien" "alien" cwd))
+         (irv (resolve-tool "IRV" "./build/alien-ir-verify" "alien-ir-verify" cwd))
+         (objdump (resolve-tool "OBJDUMP" "" "objdump" cwd))
+         (env-exe (resolve-tool "ENV" "" "env" cwd)))
+    (if (or (null alien) (null irv) (null objdump) (null env-exe))
+      (progn (print (cat "[FAIL] invalid or missing vetted tool: alien=" (str alien) " irv=" (str irv)
+                         " objdump=" (str objdump) " env=" (str env-exe))) 1)
+      (sh/with-temp-dir "w4rc-x64-"
+        (lambda (wd)
+          (let* ((src (join-path wd "fx.aln")) (_wr (write-file src (fixture-src)))
+                 (fs7 (join-path wd "fs7.aln")) (_wf (write-file fs7 (fs-stack-cmp7-src)))
+                 (b1 (join-path wd "fx_o1")) (b2 (join-path wd "fx_o2"))
+                 (b2g (join-path wd "fx_o2g")) (bs (join-path wd "fx_os"))
+                 (b2nf (join-path wd "fx_o2nf"))
+                 (c1 (run-cmd (list alien "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b1)))
+                 (c2 (run-cmd (list alien "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2)))
+                 (c2g (run-cmd (list alien "-O2" "-g" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2g)))
+                 (cs (run-cmd (list alien "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bs)))
+                 (c2nf (run-cmd (list env-exe "ALIEN_FORCE_NO_FMA3=1" alien "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2nf)))
+                 (r1 (if (car c1) (run-env env-exe "" b1) (cons nil "o1 fail"))) (ref (cdr r1))
+                 (r2 (if (car c2) (run-env env-exe "" b2) (cons nil "o2 fail")))
+                 (r2g (if (car c2g) (run-env env-exe "" b2g) (cons nil "o2g fail")))
+                 (rs (if (car cs) (run-env env-exe "" bs) (cons nil "os fail")))
+                 (r2nf (if (car c2nf) (run-env env-exe "ALIEN_FORCE_NO_FMA3=1" b2nf) (cons nil "o2nf fail")))
+                 (iv (run-cmd (list irv "--arch" "x86-64" "--file" src)))
+                 (fs7o (join-path wd "fs7.o")) (fs7m (join-path wd "fs7.mir"))
+                 (cfs7 (run-cmd (list alien "--target" "x86-64-none" "-O2" "--file" fs7 "--out-obj" fs7o "--emit-mir" fs7m "--verify-ir")))
+                 (iv7 (if (car cfs7) (run-cmd (list irv "--air-file" fs7m "--strict-unpriv" "--arch" "x86-64")) (cons nil (cdr cfs7))))
+                 (fd (check-disasm alien objdump src wd))
+                 (tot (fx+ fd
+                           (fx+ (ck (and (car c1) (car r1) (s/contains ref "W4RC|")
+                                         (s/contains ref "|ovf=1152921504606846976,2305843009213693950,-1152921504606846977,-2305843009213693951|")
+                                         (s/contains ref "|nhr=920,1,1,3"))
+                                    "x86-64 -O1 --verify-ir baseline + overflow + NHR trap catch recovery" (cdr r1))
+                                (fx+ (ck (and (car c2) (car r2) (equal (cdr r2) ref)) "x86-64 -O2 == -O1" (cdr r2))
+                                     (fx+ (ck (and (car c2g) (car r2g) (equal (cdr r2g) ref)) "x86-64 -O2 -g == -O1" (cdr r2g))
+                                          (fx+ (ck (and (car cs) (car rs) (equal (cdr rs) ref)) "x86-64 -Os == -O1" (cdr rs))
+                                               (fx+ (ck (and (car c2nf) (car r2nf) (equal (cdr r2nf) ref)) "x86-64 -O2 ALIEN_FORCE_NO_FMA3=1 == -O1" (cdr r2nf))
+                                                    (fx+ (ck (car iv) "alien-ir-verify x86-64" (cdr iv))
+                                                         (ck (car iv7) "alien-ir-verify --target x86_64-none --strict-unpriv fs-stack cmp7" (cdr iv7)))))))))))
+            (print (cat "w4rc_x64_hot_loop_parity_test: fails=" (str tot)))
+            (if (fx= tot 0) 0 1)))))))
