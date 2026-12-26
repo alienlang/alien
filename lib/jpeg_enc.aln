@@ -1761,23 +1761,25 @@
   ;; Parallel single-image and wave-bounded batch JPEG encoder (pmap-vec, bit-exact)
   ;; ---------------------------------------------------------------------------
 
-  ;; Shared body applying up to 3 DC boundary patches at patches[base..base+6) while emitting tokens via emit-fn.
-  (defmacro emit-patched-m (self emit-fn buf end-tok patches base pi cur htab hu8 out)
-    `(cond
-       ((or (fx>= ,cur ,end-tok) (not (fx= (u8-vec-u32-at ,out 24) 0))) ,out)
-       ((fx>= ,pi 3) (,emit-fn ,buf ,cur ,end-tok ,htab ,hu8 ,out))
-       (t (let ((pp (i64-vec-ref ,patches (fx+ ,base (fxshl ,pi 1)))) (pt (i64-vec-ref ,patches (fx+ ,base (fx+ (fxshl ,pi 1) 1)))))
-            (if (or (fx< pp ,cur) (fx>= pp ,end-tok)) (,self ,buf ,end-tok ,patches ,base (fx+ ,pi 1) ,cur ,htab ,hu8 ,out)
-              (,self ,buf ,end-tok ,patches ,base (fx+ ,pi 1) (fx+ pp 1) ,htab ,hu8
-                (emit-tok-safe! (if (fx> pp ,cur) (,emit-fn ,buf ,cur pp ,htab ,hu8 ,out) ,out) ,htab pt)))))))
-
   ;; Emits u8-vec R5 strip tb[1040..end-tok) applying up to 3 DC boundary patches.
   (def- emit-u8-patched! ((tb u8-vec) (end-tok i64) (patches i64-vec) (base i64) (pi i64) (cur i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
-    (emit-patched-m emit-u8-patched! emit-tok-u8-r5! tb end-tok patches base pi cur htab hu8 out))
+    (cond
+      ((or (fx>= cur end-tok) (not (fx= (u8-vec-u32-at out 24) 0))) out)
+      ((fx>= pi 3) (emit-tok-u8-r5! tb cur end-tok htab hu8 out))
+      (t (let ((pp (i64-vec-ref patches (fx+ base (fxshl pi 1)))) (pt (i64-vec-ref patches (fx+ base (fx+ (fxshl pi 1) 1)))))
+           (if (or (fx< pp cur) (fx>= pp end-tok)) (emit-u8-patched! tb end-tok patches base (fx+ pi 1) cur htab hu8 out)
+             (emit-u8-patched! tb end-tok patches base (fx+ pi 1) (fx+ pp 1) htab hu8
+               (emit-tok-safe! (if (fx> pp cur) (emit-tok-u8-r5! tb cur pp htab hu8 out) out) htab pt)))))))
 
   ;; Emits portable i32-vec strip toks[16..end-tok) applying up to 3 DC boundary patches.
   (def- emit-i32-patched! ((toks i32-vec) (end-tok i64) (patches i64-vec) (base i64) (pi i64) (cur i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
-    (emit-patched-m emit-i32-patched! emit-tok-range-r5! toks end-tok patches base pi cur htab hu8 out))
+    (cond
+      ((or (fx>= cur end-tok) (not (fx= (u8-vec-u32-at out 24) 0))) out)
+      ((fx>= pi 3) (emit-tok-range-r5! toks cur end-tok htab hu8 out))
+      (t (let ((pp (i64-vec-ref patches (fx+ base (fxshl pi 1)))) (pt (i64-vec-ref patches (fx+ base (fx+ (fxshl pi 1) 1)))))
+           (if (or (fx< pp cur) (fx>= pp end-tok)) (emit-i32-patched! toks end-tok patches base (fx+ pi 1) cur htab hu8 out)
+             (emit-i32-patched! toks end-tok patches base (fx+ pi 1) (fx+ pp 1) htab hu8
+               (emit-tok-safe! (if (fx> pp cur) (emit-tok-range-r5! toks cur pp htab hu8 out) out) htab pt)))))))
 
   ;; Emits all nk portable i32-vec strips into affine out with zero strip cloning.
   (def- emit-i32-strips-all! ((strips (vec (pair i32-vec i64-vec))) (patches i64-vec) (k i64) (nk i64) (htab i32-vec) (hu8 u8-vec) (out !u8-vec)) -> !u8-vec
