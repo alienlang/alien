@@ -4884,6 +4884,11 @@
       (ra run-modes "h2_ws_fastpath http2_frame prefetch/windowed/HEADERS-prio differential & edge tests" "tests/stdlib/net/h2_ws_fastpath_test.aln"
         strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "h2_ws_fastpath" "tests/stdlib/net/h2_ws_fastpath_test.aln")
+      (ra run-modes "http2_swar_parity 65536-pair SWAR + CI-eq oracle + H1 reset-consume + 1075-case full-fidelity parity digest"
+        "tests/core/http2_swar_parity_test.aln"
+        strict "ALL_TESTS_PASSED digest=24daca87884f9d02810cf25620dc5e5da38fad5d4469392ece871b0ab3ca392b" all)
+      (rat run-pure-a64 "http2_swar_parity" "tests/core/http2_swar_parity_test.aln")
+      (rat run-pure-wasm32-compact "http2_swar_parity" "tests/core/http2_swar_parity_test.aln")
       (r run-marker-check "h2_ws driver -O2 --fail-on-opt-fallback (7 H2 hot kernels)"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback" "--opt-notes-fn"
           "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http.http2_frame/h2-prefetch-span,http.http2_frame/h2-prefetch-loop,http.http2_frame/h2-prefetch-tail"

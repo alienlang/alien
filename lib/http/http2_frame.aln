@@ -320,7 +320,7 @@
 
   ;; SETTINGS frame with the ACK flag.
   (def h2-encode-settings-ack () -> str
-    (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 9) 67108864) 1) 0)))
+    (strbuf-to-str (h2-push-header-into (strbuf-new 9) 0 4 1 0)))
 
   ;; PUSH_PROMISE frame.
   (def h2-encode-push-promise ((sid i64) (promised i64) (block str) (end-headers bool)) -> str
@@ -349,10 +349,7 @@
 
   ;; WINDOW_UPDATE frame.
   (def h2-encode-window-update ((sid i64) (inc i64)) -> str
-    (let* (((s1 !strbuf) (strbuf-push-u32! (strbuf-new 13) 134479872))
-           ((s2 !strbuf) (strbuf-push-byte! s1 0))
-           ((s3 !strbuf) (strbuf-push-u32! s2 (be32-word (fxand sid 2147483647)))))
-      (strbuf-to-str (strbuf-push-u32! s3 (be32-word (fxand inc 2147483647))))))
+    (strbuf-to-str (h2-push-window-update-into (strbuf-new 13) sid inc)))
 
   ;; CONTINUATION frame.
   (def h2-encode-continuation ((sid i64) (block str) (end-headers bool)) -> str

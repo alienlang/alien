@@ -1,0 +1,553 @@
+;;; tests/core/http2_swar_parity_test.aln -- Exhaustive SWAR pair/CI-eq checks and full-fidelity HTTP/2 parity suite
+;;; Verifies 65,536-pair 16B/8B/4B SWAR classifiers, reachable ASCII CI-eq oracle matrix, H1 reset-tombstone consume
+;;; regression, and a 1,075-case + full-wire/event/state SHA-256 parity digest pinned against baseline aa3b079914a.
+
+(import http.hpack :as hp)
+(import http.http2_fields :as fv)
+(import http.http2_frame :as fr)
+(import http.http2 :as h2)
+(import result :as r)
+
+;; Independent scalar oracle for RFC 9110 lowercase tchar (no uppercase A..Z).
+(def- oracle-name-byte? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
+      (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+      (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+;; Independent scalar oracle for RFC 9110 field-value octet (HTAB, 0x20..0x7E, 0x80..0xFF).
+(def- oracle-val-byte? ((b i64)) -> bool
+  (and (not (fx= b 127)) (or (fx>= b 32) (fx= b 9))))
+
+;; Independent scalar oracle for non-blank field-value octet (VCHAR 0x21..0x7E or obs-text 0x80..0xFF).
+(def- oracle-vchar-byte? ((b i64)) -> bool
+  (and (fx> b 32) (not (fx= b 127))))
+
+;; Independent scalar oracle for RFC 3986 reg-name byte accepted in Host (no '%', no '[').
+(def- oracle-reg-host-byte? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)
+      (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39)
+      (fx= b 40) (fx= b 41) (fx= b 42) (fx= b 43)
+      (fx= b 44) (fx= b 59) (fx= b 61)))
+
+;; Independent scalar ASCII lowercase fold (only ASCII A..Z fold to a..z; all other octets unchanged).
+(def- oracle-ascii-fold ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; Independent scalar ASCII case-insensitive string equality oracle.
+(def- oracle-ascii-ci-eq? ((a str) (b str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (oracle-ascii-fold (byte a i)) (oracle-ascii-fold (byte b i)))
+     (oracle-ascii-ci-eq? a b (fx+ i 1) n))
+    (t nil)))
+
+;; Builds prefix + byte(b0) + byte(b1) + suffix in one strbuf without intermediate allocations.
+(def- pair-str ((pre str) (b0 i64) (b1 i64) (suf str)) -> str
+  (let* ((n (fx+ (fx+ (len pre) (len suf)) 2))
+         ((s0 !strbuf) (strbuf-new n))
+         ((s1 !strbuf) (if (fx= (len pre) 0) s0 (strbuf-push-str! s0 pre)))
+         ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 b0) b1)))
+    (strbuf-to-str (if (fx= (len suf) 0) s2 (strbuf-push-str! s2 suf)))))
+
+;; Builds prefix + byte(b) + suffix in one strbuf.
+(def- one-str ((pre str) (b i64) (suf str)) -> str
+  (let* ((n (fx+ (fx+ (len pre) (len suf)) 1))
+         ((s0 !strbuf) (strbuf-new n))
+         ((s1 !strbuf) (if (fx= (len pre) 0) s0 (strbuf-push-str! s0 pre)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 b)))
+    (strbuf-to-str (if (fx= (len suf) 0) s2 (strbuf-push-str! s2 suf)))))
+
+;; Exhaustively verifies all 65,536 pairs (b0, b1) through fv/h2-field-name-valid at 18B, 8B, and 4B..7B (u32) layouts.
+(def- check-name-pairs ((b0 i64) (b1 i64) (ok0 bool) (fails i64)) -> i64
+  (cond
+    ((fx>= b0 256) fails)
+    ((fx>= b1 256) (check-name-pairs (fx+ b0 1) 0 (oracle-name-byte? (fx+ b0 1)) fails))
+    (t (let* ((exp (and ok0 (oracle-name-byte? b1)))
+              (s1 (pair-str "x-hdr-" b0 b1 "-tail-name"))
+              (s2 (pair-str "abc" b0 b1 "def"))
+              (s3 (pair-str "a" b0 b1 "b"))
+              (s4 (pair-str "a" b0 b1 "bc"))
+              (s5 (pair-str "ab" b0 b1 "cd"))
+              (s6 (pair-str "ab" b0 b1 "cde"))
+              (bad (if (and (eq (fv/h2-field-name-valid s1) exp)
+                            (eq (fv/h2-field-name-valid s2) exp)
+                            (eq (fv/h2-field-name-valid s3) exp)
+                            (eq (fv/h2-field-name-valid s4) exp)
+                            (eq (fv/h2-field-name-valid s5) exp)
+                            (eq (fv/h2-field-name-valid s6) exp))
+                     0 1)))
+         (check-name-pairs b0 (fx+ b1 1) ok0 (fx+ fails bad))))))
+
+;; Exhaustively verifies all 65,536 pairs (b0, b1) through fv/h2-field-value-valid at 18B, 8B, and 4B..7B (u32) layouts.
+(def- check-val-pairs ((b0 i64) (b1 i64) (ok0 bool) (fails i64)) -> i64
+  (cond
+    ((fx>= b0 256) fails)
+    ((fx>= b1 256) (check-val-pairs (fx+ b0 1) 0 (oracle-val-byte? (fx+ b0 1)) fails))
+    (t (let* ((exp (and ok0 (oracle-val-byte? b1)))
+              (s1 (pair-str "val-0123" b0 b1 "456789!*"))
+              (s2 (pair-str "ab" b0 b1 "cdef"))
+              (s3 (pair-str "a" b0 b1 "b"))
+              (s4 (pair-str "a" b0 b1 "bc"))
+              (s5 (pair-str "ab" b0 b1 "cd"))
+              (s6 (pair-str "ab" b0 b1 "cde"))
+              (bad (if (and (eq (fv/h2-field-value-valid s1) exp)
+                            (eq (fv/h2-field-value-valid s2) exp)
+                            (eq (fv/h2-field-value-valid s3) exp)
+                            (eq (fv/h2-field-value-valid s4) exp)
+                            (eq (fv/h2-field-value-valid s5) exp)
+                            (eq (fv/h2-field-value-valid s6) exp))
+                     0 1)))
+         (check-val-pairs b0 (fx+ b1 1) ok0 (fx+ fails bad))))))
+
+;; Exhaustively verifies all 65,536 pairs (b0, b1) through vchar-loop via :path at 27B (16B/8B) and 4B..7B (u32) layouts.
+(def- check-vchar-pairs ((b0 i64) (b1 i64) (ok0 bool) (m hp/HpackField) (sc hp/HpackField) (au hp/HpackField)
+                         (fails i64)) -> i64
+  (cond
+    ((fx>= b0 256) fails)
+    ((fx>= b1 256) (check-vchar-pairs (fx+ b0 1) 0 (oracle-vchar-byte? (fx+ b0 1)) m sc au fails))
+    (t (let* ((exp (and ok0 (oracle-vchar-byte? b1)))
+              (p1 (pair-str "/api/v2/p" b0 b1 "0123456789abcdef"))
+              (p2 (pair-str "/" b0 b1 "a"))
+              (p3 (pair-str "/a" b0 b1 "b"))
+              (p4 (pair-str "/a" b0 b1 "bc"))
+              (p5 (pair-str "/ab" b0 b1 "cd")))
+         (bind ((e1 str) (_m1 str) (_c1 i64)) (fv/h2-validate-request (list m sc au (hp/hpack-field ":path" p1)) nil)
+           (bind ((e2 str) (_m2 str) (_c2 i64)) (fv/h2-validate-request (list m sc au (hp/hpack-field ":path" p2)) nil)
+             (bind ((e3 str) (_m3 str) (_c3 i64)) (fv/h2-validate-request (list m sc au (hp/hpack-field ":path" p3)) nil)
+               (bind ((e4 str) (_m4 str) (_c4 i64)) (fv/h2-validate-request (list m sc au (hp/hpack-field ":path" p4)) nil)
+                 (bind ((e5 str) (_m5 str) (_c5 i64)) (fv/h2-validate-request (list m sc au (hp/hpack-field ":path" p5)) nil)
+                   (let ((bad (if (and (eq (fx= (len e1) 0) exp)
+                                       (eq (fx= (len e2) 0) exp)
+                                       (eq (fx= (len e3) 0) exp)
+                                       (eq (fx= (len e4) 0) exp)
+                                       (eq (fx= (len e5) 0) exp))
+                                0 1)))
+                     (check-vchar-pairs b0 (fx+ b1 1) ok0 m sc au (fx+ fails bad))))))))))))
+
+;; Builds a length-n ASCII 'a' string with byte b placed at index pos.
+(def- fill-at ((sb !strbuf) (i i64) (n i64) (pos i64) (b i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (fill-at (strbuf-push-byte! sb (if (fx= i pos) b 97)) (fx+ i 1) n pos b)))
+
+;; Verifies every single byte 0..255 across all lengths 1..25 (incl. n=16) and every lane offset in name/val/vchar APIs.
+(def- check-len-pos ((b i64) (pos i64) (n i64) (m hp/HpackField) (sc hp/HpackField) (au hp/HpackField)
+                     (fails i64)) -> i64
+  (cond
+    ((fx>= n 26) fails)
+    ((fx>= pos n) (check-len-pos b 0 (fx+ n 1) m sc au fails))
+    ((fx>= b 256) (check-len-pos 0 (fx+ pos 1) n m sc au fails))
+    (t (let* (((sb !strbuf) (strbuf-new n))
+              (s (fill-at sb 0 n pos b))
+              (en (oracle-name-byte? b))
+              (ev (if (or (fx= pos 0) (fx= pos (fx- n 1))) (oracle-vchar-byte? b) (oracle-val-byte? b)))
+              (bad1 (if (eq (fv/h2-field-name-valid s) en) 0 1))
+              (bad2 (if (eq (fv/h2-field-value-valid s) ev) 0 1))
+              (pstr (cat "/" s)))
+         (bind ((err str) (_meth str) (_cl i64)) (fv/h2-validate-request (list m sc au (hp/hpack-field ":path" pstr)) nil)
+           (let ((bad3 (if (eq (fx= (len err) 0) (oracle-vchar-byte? b)) 0 1)))
+             (check-len-pos (fx+ b 1) pos n m sc au (fx+ fails (fx+ bad1 (fx+ bad2 bad3))))))))))
+
+;; Checks one reachable (host, :authority) pair through fv/h2-validate-request against oracle-ascii-ci-eq?.
+(def- ci-one-ok? ((m hp/HpackField) (sc hp/HpackField) (pa hp/HpackField) (h str) (a str)) -> bool
+  (let ((exp (and (fx= (len h) (len a)) (oracle-ascii-ci-eq? h a 0 (len h)))))
+    (bind ((err str) (_meth str) (_cl i64))
+          (fv/h2-validate-request (list m sc (hp/hpack-field ":authority" a) pa (hp/hpack-field "host" h)) nil)
+      (if exp (fx= (len err) 0) (equal err "host field differs from :authority")))))
+
+;; Exhaustively verifies reachable host vs :authority CI-eq across all reg-host-bytes x all vchar/obs-text bytes at 5B, 8B, 13B.
+(def- check-ci-matrix ((b0 i64) (b1 i64) (m hp/HpackField) (sc hp/HpackField) (pa hp/HpackField) (fails i64)) -> i64
+  (cond
+    ((fx>= b0 128) fails)
+    ((not (oracle-reg-host-byte? b0)) (check-ci-matrix (fx+ b0 1) 0 m sc pa fails))
+    ((fx>= b1 256) (check-ci-matrix (fx+ b0 1) 0 m sc pa fails))
+    ((not (oracle-vchar-byte? b1)) (check-ci-matrix b0 (fx+ b1 1) m sc pa fails))
+    (t (let* ((ok5 (ci-one-ok? m sc pa (one-str "a" b0 "bcd") (one-str "a" b1 "bcd")))
+              (ok8 (ci-one-ok? m sc pa (one-str "0123456" b0 "") (one-str "0123456" b1 "")))
+              (ok13 (ci-one-ok? m sc pa (one-str "ab" b0 "cd.example") (one-str "ab" b1 "cd.example")))
+              (bad (if (and ok5 ok8 ok13) 0 1)))
+         (check-ci-matrix b0 (fx+ b1 1) m sc pa (fx+ fails bad))))))
+
+;; Appends one length-tagged record to the parity transcript !strbuf.
+(def- rec-line ((sb !strbuf) (tag str) (val str)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb tag) 61))
+         ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 (str (len val))) 58)))
+    (strbuf-push-byte! (strbuf-push-str! s2 val) 10)))
+
+;; Records one h2-validate-request outcome (Ok method/cl or exact Err string) into sb.
+(def- rec-req ((sb !strbuf) (id i64) (fs (list hp/HpackField)) (proto bool)) -> !strbuf
+  (bind ((err str) (m str) (cl i64)) (fv/h2-validate-request fs proto)
+    (rec-line sb (cat "req:" (str id))
+              (if (fx= (len err) 0) (cat "OK|" m "|" (str cl)) (cat "ERR|" err)))))
+
+;; Records one h2-validate-response outcome into sb.
+(def- rec-resp ((sb !strbuf) (id i64) (fs (list hp/HpackField))) -> !strbuf
+  (bind ((err str) (st i64) (cl i64)) (fv/h2-validate-response fs)
+    (rec-line sb (cat "resp:" (str id))
+              (if (fx= (len err) 0) (cat "OK|" (str st) "|" (str cl)) (cat "ERR|" err)))))
+
+;; Records one h2-validate-trailers and h2-validate-fields outcome into sb.
+(def- rec-reg ((sb !strbuf) (id i64) (fs (list hp/HpackField))) -> !strbuf
+  (let* ((e1 (fv/h2-validate-trailers fs))
+         (e2 (fv/h2-validate-fields fs))
+         ((s1 !strbuf) (rec-line sb (cat "tr:" (str id)) (if (fx= (len e1) 0) "OK" (cat "ERR|" e1)))))
+    (rec-line s1 (cat "fl:" (str id)) (if (fx= (len e2) 0) "OK" (cat "ERR|" e2)))))
+
+;; Runs 1,024 single-byte request parity cases (256 x 4) across name, value, :path, and host/:authority.
+(def- run-byte-parity ((b i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= b 256)
+    sb
+    (let* ((ch (bytes-byte b))
+           (nm (cat "x-hdr-" ch "-end"))
+           (val (cat "val-01234567" ch "89abcdef"))
+           (path (cat "/p01234567" ch "89abcdef"))
+           (host (cat "host-0123" ch "4567.com"))
+           (m (hp/hpack-field ":method" "GET"))
+           (sc (hp/hpack-field ":scheme" "https"))
+           (au (hp/hpack-field ":authority" "example.com"))
+           (pa (hp/hpack-field ":path" "/"))
+           ((s1 !strbuf) (rec-req sb (fx+ b 0) (list m sc au pa (hp/hpack-field nm "ok")) nil))
+           ((s2 !strbuf) (rec-req s1 (fx+ b 256) (list m sc au pa (hp/hpack-field "x-test-val" val)) nil))
+           ((s3 !strbuf) (rec-req s2 (fx+ b 512) (list m sc au (hp/hpack-field ":path" path)) nil))
+           ((s4 !strbuf) (rec-req s3 (fx+ b 768) (list m sc (hp/hpack-field ":authority" host) pa (hp/hpack-field "host" host)) nil)))
+      (run-byte-parity (fx+ b 1) s4))))
+
+;; Runs 51 structured edge, precedence, reachable bit-5/bit-7 CI-eq, CONNECT, scheme, and framing parity cases.
+(def- run-edge-parity ((sb !strbuf)) -> !strbuf
+  (let* ((m-get (hp/hpack-field ":method" "GET"))
+         (m-post (hp/hpack-field ":method" "POST"))
+         (m-opt (hp/hpack-field ":method" "OPTIONS"))
+         (m-conn (hp/hpack-field ":method" "CONNECT"))
+         (s-https (hp/hpack-field ":scheme" "https"))
+         (s-http (hp/hpack-field ":scheme" "http"))
+         (s-HTTP (hp/hpack-field ":scheme" "HTTP"))
+         (s-HTTPS (hp/hpack-field ":scheme" "HtTpS"))
+         (s-cust (hp/hpack-field ":scheme" "custom"))
+         (au1 (hp/hpack-field ":authority" "api-01.example.com:8443"))
+         (pa1 (hp/hpack-field ":path" "/v1/items"))
+         (b-c1 (bytes-byte 193))
+         (b-e1 (bytes-byte 225))
+         ;; Valid requests & CI host/authority agreement across lengths 4..40 (9 cases)
+         ((s1 !strbuf) (rec-req sb 1001 (list m-get s-https au1 pa1 (hp/hpack-field "host" "API-01.EXAMPLE.COM:8443")) nil))
+         ((s2 !strbuf) (rec-req s1 1002 (list m-get s-HTTP (hp/hpack-field ":authority" "a.io") pa1 (hp/hpack-field "host" "A.IO")) nil))
+         ((s3 !strbuf) (rec-req s2 1003 (list m-get s-HTTPS (hp/hpack-field ":authority" "ab.cd:80") pa1 (hp/hpack-field "host" "AB.CD:80")) nil))
+         ((s4 !strbuf) (rec-req s3 1004 (list m-opt s-http au1 (hp/hpack-field ":path" "*")) nil))
+         ((s5 !strbuf) (rec-req s4 1005 (list m-conn au1 (hp/hpack-field "host" "API-01.EXAMPLE.COM:8443")) nil))
+         ((s6 !strbuf) (rec-req s5 1006 (list m-conn (hp/hpack-field ":authority" "example.com") (hp/hpack-field "host" "EXAMPLE.COM")) nil))
+         ((s7 !strbuf) (rec-req s6 1007 (list m-conn s-https au1 pa1 (hp/hpack-field ":protocol" "websocket")) t))
+         ((s8 !strbuf) (rec-req s7 1008 (list m-conn s-https au1 pa1 (hp/hpack-field ":protocol" "websocket")) nil))
+         ((s9 !strbuf) (rec-req s8 1009 (list m-get (hp/hpack-field ":scheme" "custom+v1.2-a") (hp/hpack-field ":authority" "foo@bar") pa1) nil))
+         ;; Error precedence: userinfo vs whitespace vs invalid host vs mismatch vs pseudo-after-regular (9 cases)
+         ((s10 !strbuf) (rec-req s9 1010 (list m-get s-https (hp/hpack-field ":authority" "u@example.com") pa1 (hp/hpack-field "host" "example.com")) nil))
+         ((s11 !strbuf) (rec-req s10 1011 (list m-get s-https au1 pa1 (hp/hpack-field "host" "bad host")) nil))
+         ((s12 !strbuf) (rec-req s11 1012 (list m-get s-https au1 pa1 (hp/hpack-field "host" "u@bad host")) nil))
+         ((s13 !strbuf) (rec-req s12 1013 (list m-get s-https au1 pa1 (hp/hpack-field "host" "u@example.com")) nil))
+         ((s14 !strbuf) (rec-req s13 1014 (list m-get s-https au1 pa1 (hp/hpack-field "host" "example.com:99999")) nil))
+         ((s15 !strbuf) (rec-req s14 1015 (list m-get s-https au1 pa1 (hp/hpack-field "host" "other.example.com:8443")) nil))
+         ((s16 !strbuf) (rec-req s15 1016 (list m-get s-https au1 pa1 (hp/hpack-field "x-ok" "1") (hp/hpack-field ":path" "/x")) nil))
+         ((s17 !strbuf) (rec-req s16 1017 (list m-get s-https au1 pa1 (hp/hpack-field "X-Bad" "1")) nil))
+         ((s18 !strbuf) (rec-req s17 1018 (list m-get s-https au1 pa1 (hp/hpack-field "" "1")) nil))
+         ;; Reachable bit-5 non-letter traps & high-bit obs-text pairs on >=8B custom-scheme authorities (9 cases)
+         ((s19 !strbuf) (rec-req s18 1019 (list m-get s-cust (hp/hpack-field ":authority" "ab^cd.example") pa1 (hp/hpack-field "host" "ab~cd.example")) nil))
+         ((s20 !strbuf) (rec-req s19 1020 (list m-get s-cust (hp/hpack-field ":authority" "0123456^") pa1 (hp/hpack-field "host" "0123456~")) nil))
+         ((s21 !strbuf) (rec-req s20 1021 (list m-get s-cust (hp/hpack-field ":authority" "0123456[") pa1 (hp/hpack-field "host" "0123456;")) nil))
+         ((s22 !strbuf) (rec-req s21 1022 (list m-get s-cust (hp/hpack-field ":authority" "0123456]") pa1 (hp/hpack-field "host" "0123456=")) nil))
+         ((s23 !strbuf) (rec-req s22 1023 (list m-get s-https (hp/hpack-field ":authority" "sub01234.example.com") pa1 (hp/hpack-field "host" "subP1234.example.com")) nil))
+         ((s24 !strbuf) (rec-req s23 1024 (list m-get s-cust (hp/hpack-field ":authority" (cat "ab" b-c1 "cd.example")) pa1 (hp/hpack-field "host" "abAcd.example")) nil))
+         ((s25 !strbuf) (rec-req s24 1025 (list m-get s-cust (hp/hpack-field ":authority" (cat "ab" b-e1 "cd.example")) pa1 (hp/hpack-field "host" "abacd.example")) nil))
+         ((s26 !strbuf) (rec-req s25 1026 (list m-get s-cust (hp/hpack-field ":authority" (cat "0123456" b-c1)) pa1 (hp/hpack-field "host" "0123456A")) nil))
+         ((s27 !strbuf) (rec-req s26 1027 (list m-get s-cust (hp/hpack-field ":authority" (cat "0123456" b-e1)) pa1 (hp/hpack-field "host" "0123456a")) nil))
+         ;; Connection-specific & framing headers (lengths 2, 4, 7, 10, 14, 16, 17) (10 cases)
+         ((s28 !strbuf) (rec-req s27 1028 (list m-post s-https au1 pa1 (hp/hpack-field "te" "trailers") (hp/hpack-field "content-length" "42")) nil))
+         ((s29 !strbuf) (rec-req s28 1029 (list m-post s-https au1 pa1 (hp/hpack-field "te" "gzip")) nil))
+         ((s30 !strbuf) (rec-req s29 1030 (list m-post s-https au1 pa1 (hp/hpack-field "upgrade" "h2c")) nil))
+         ((s31 !strbuf) (rec-req s30 1031 (list m-post s-https au1 pa1 (hp/hpack-field "connection" "keep-alive")) nil))
+         ((s32 !strbuf) (rec-req s31 1032 (list m-post s-https au1 pa1 (hp/hpack-field "keep-alive" "timeout=5")) nil))
+         ((s33 !strbuf) (rec-req s32 1033 (list m-post s-https au1 pa1 (hp/hpack-field "proxy-connection" "keep-alive")) nil))
+         ((s34 !strbuf) (rec-req s33 1034 (list m-post s-https au1 pa1 (hp/hpack-field "transfer-encoding" "chunked")) nil))
+         ((s35 !strbuf) (rec-req s34 1035 (list m-post s-https au1 pa1 (hp/hpack-field "content-length" "10") (hp/hpack-field "content-length" "20")) nil))
+         ((s36 !strbuf) (rec-req s35 1036 (list m-post s-https au1 pa1 (hp/hpack-field "content-length" "10") (hp/hpack-field "content-length" "10")) nil))
+         ((s37 !strbuf) (rec-req s36 1037 (list m-post s-https au1 pa1 (hp/hpack-field "content-length" "12x")) nil))
+         ;; Responses (4 cases), trailers & hand-built regular fields (5 x 2 = 10 cases)
+         ((s38 !strbuf) (rec-resp s37 1038 (list (hp/hpack-field ":status" "200") (hp/hpack-field "content-type" "text/plain") (hp/hpack-field "content-length" "5"))))
+         ((s39 !strbuf) (rec-resp s38 1039 (list (hp/hpack-field ":status" "101"))))
+         ((s40 !strbuf) (rec-resp s39 1040 (list (hp/hpack-field ":status" "204") (hp/hpack-field "content-length" "0"))))
+         ((s41 !strbuf) (rec-resp s40 1041 (list (hp/hpack-field ":status" "200") (hp/hpack-field "te" "trailers"))))
+         ((s42 !strbuf) (rec-reg s41 1042 (list (hp/hpack-field "x-checksum-sha256" "deadbeef01234567") (hp/hpack-field "grpc-status" "0"))))
+         ((s43 !strbuf) (rec-reg s42 1043 (list (hp/hpack-field "host" "example.com"))))
+         ((s44 !strbuf) (rec-reg s43 1044 (list (hp/hpack-field "content-length" "12"))))
+         ((s45 !strbuf) (rec-reg s44 1045 (list (hp/hpack-field "te" "trailers"))))
+         ((s46 !strbuf) (rec-reg s45 1046 (list (hp/hpack-field ":status" "200")))))
+    s46))
+
+;; Appends full length-prefixed field names, values, and HPACK representations into sb.
+(def- rec-fields ((sb !strbuf) (fs (list hp/HpackField))) -> !strbuf
+  (if (null fs)
+    sb
+    (let* ((f (car fs))
+           (nm (hp/hpackfield-name f))
+           (v (hp/hpackfield-value f))
+           (rep (str (hp/hpackfield-rep f)))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (str (len nm))) 58) nm) 61))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! s1 (str (len v))) 58) v) 44))
+           ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-str! s2 rep) 59)))
+      (rec-fields s3 (cdr fs)))))
+
+;; Appends full H2Settings values into sb.
+(def- rec-settings ((sb !strbuf) (s h2/H2Settings)) -> !strbuf
+  (rec-line sb "set"
+            (cat (str (h2/h2settings-header-table-size s)) ","
+                 (str (h2/h2settings-enable-push s)) ","
+                 (str (h2/h2settings-max-concurrent-streams s)) ","
+                 (str (h2/h2settings-initial-window-size s)) ","
+                 (str (h2/h2settings-max-frame-size s)) ","
+                 (str (h2/h2settings-max-header-list-size s)) ","
+                 (str (h2/h2settings-enable-connect-protocol s)))))
+
+;; Appends full-fidelity H2Events (full field names/values, full DATA payloads, full settings, exact error scope/code/msg).
+(def- rec-events ((sb !strbuf) (evs (list h2/H2Event))) -> !strbuf
+  (if (null evs)
+    sb
+    (let (((s1 !strbuf)
+            (match (car evs)
+              ((h2/EvHeaders sid fs es)
+               (strbuf-push-byte! (rec-fields (rec-line sb "ev" (cat "H:" (str sid) ":" (if es "1" "0"))) fs) 10))
+              ((h2/EvTrailers sid fs)
+               (strbuf-push-byte! (rec-fields (rec-line sb "ev" (cat "T:" (str sid))) fs) 10))
+              ((h2/EvData sid d es)
+               (rec-line (rec-line sb "ev" (cat "D:" (str sid) ":" (if es "1" "0"))) "data" d))
+              ((h2/EvPushPromise sid p fs)
+               (strbuf-push-byte! (rec-fields (rec-line sb "ev" (cat "PP:" (str sid) ":" (str p))) fs) 10))
+              ((h2/EvPriority sid d w x) (rec-line sb "ev" (cat "PR:" (str sid) ":" (str d) ":" (str w) ":" (if x "1" "0"))))
+              ((h2/EvReset sid c) (rec-line sb "ev" (cat "RS:" (str sid) ":" (str c))))
+              ((h2/EvSettings st) (rec-settings (rec-line sb "ev" "S") st))
+              ((h2/EvSettingsAck) (rec-line sb "ev" "SA"))
+              ((h2/EvPing d) (rec-line sb "ev" (cat "P:" d)))
+              ((h2/EvPingAck d) (rec-line sb "ev" (cat "PA:" d)))
+              ((h2/EvGoaway l c d) (rec-line sb "ev" (cat "G:" (str l) ":" (str c) ":" d)))
+              ((h2/EvWindowUpdate sid inc) (rec-line sb "ev" (cat "W:" (str sid) ":" (str inc))))
+              ((h2/EvStreamError sid c m) (rec-line sb "ev" (cat "SE:" (str sid) ":" (str c) ":" m)))
+              ((h2/EvConnError c m) (rec-line sb "ev" (cat "CE:" (str c) ":" m))))))
+      (rec-events s1 (cdr evs)))))
+
+;; Appends full public connection state, stream-sid state/windows, and effective local/remote settings into sb.
+(def- rec-conn-state ((sb !strbuf) (tag str) (c h2/H2Conn) (sid i64)) -> !strbuf
+  (let* (((s1 !strbuf)
+           (rec-line sb tag
+                     (cat (if (h2/h2-conn-closed c) "1" "0") ","
+                          (str (h2/h2-conn-buffered c)) ","
+                          (str (h2/h2-conn-open-streams c)) ","
+                          (str (h2/h2-conn-last-peer-stream c)) ","
+                          (str (h2/h2-next-stream-id c)) ","
+                          (str (h2/h2-conn-send-window c)) ","
+                          (str (h2/h2-conn-recv-window c)) ","
+                          (str (h2/h2-stream-state c sid)) ","
+                          (str (h2/h2-send-window c sid)) ","
+                          (str (h2/h2-recv-window c sid)))))
+         ((s2 !strbuf) (rec-settings s1 (h2/h2-conn-local-settings c))))
+    (rec-settings s2 (h2/h2-conn-remote-settings c))))
+
+;; Unwraps a Result or fails immediately with a clear error message.
+(def- (must a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Repeats s k times into sb.
+(def- rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Counts parsed HTTP/2 frames in wire[off..end) and asserts all parse cleanly.
+(def- count-frames ((wire str) (off i64) (end i64) (n i64)) -> i64
+  (if (fx>= off end)
+    n
+    (match (fr/h2-frame-parse wire off 16384)
+      ((fr/H2Got _f nxt) (count-frames wire nxt end (fx+ n 1)))
+      (_ (error "count-frames: malformed frame in serialized wire")))))
+
+;; Checks that wire starts with a split HEADERS (END_HEADERS=nil) followed by CONTINUATION (>=2 frames).
+(def- assert-split-headers ((wire str)) -> bool
+  (let ((nf (count-frames wire 0 (len wire) 0)))
+    (if (fx< nf 2)
+      (error (cat "expected >=2 frames for split HEADERS, got " (str nf)))
+      (match (fr/h2-frame-parse wire 0 16384)
+        ((fr/H2Got f0 nxt)
+         (if (or (not (fr/fheaders-p f0)) (fr/fheaders-end-headers f0))
+           (error "first frame of split HEADERS must be HEADERS with END_HEADERS=nil")
+           (match (fr/h2-frame-parse wire nxt 16384)
+             ((fr/H2Got f1 _nxt2)
+              (if (fr/fcontinuation-p f1) t (error "second frame of split HEADERS must be CONTINUATION")))
+             (_ (error "missing second frame in split HEADERS")))))
+        (_ (error "failed to parse first frame of split HEADERS"))))))
+
+;; Exercises H2Conn end-to-end: genuine >=2-frame HEADERS+CONTINUATION, fed padded DATA, active-stream manual consume,
+;; trailers, SETTINGS/ACK, WINDOW_UPDATE, PING, error precedence, and full wire/event/state hashing.
+(def- run-conn-parity ((sb !strbuf)) -> !strbuf
+  (let* ((s0 (h2/h2settings-with-max-frame-size (h2/h2-settings-default) 16384))
+         (lim-auto (h2/h2-limits-default))
+         (lim-man (h2/h2limits-with-auto-window lim-auto nil))
+         (req (list (hp/hpack-field ":method" "POST")
+                    (hp/hpack-field ":scheme" "https")
+                    (hp/hpack-field ":authority" "edge-01.example.com:443")
+                    (hp/hpack-field ":path" "/v2/upload")
+                    (hp/hpack-field "host" "EDGE-01.EXAMPLE.COM:443")
+                    (hp/hpack-field "content-type" "application/octet-stream")
+                    (hp/hpack-field "content-length" "20000")))
+         (resp (list (hp/hpack-field ":status" "200") (hp/hpack-field "x-served-by" "alien-h2")))
+         (trs (list (hp/hpack-field "x-digest" "0123456789abcdef")))
+         (big-body (rep-str "0123456789abcdef" 1250 (strbuf-new 20000)))
+         ;; Every byte in ~|^{ has >=11-bit HPACK Huffman code, forcing raw literal encoding (>16,384 B -> >=2 frames).
+         (big-hdr-val (rep-str "~|^{~|^{~|^{~|^{" 1250 (strbuf-new 20000)))
+         (big-req (list (hp/hpack-field ":method" "GET") (hp/hpack-field ":scheme" "https")
+                        (hp/hpack-field ":authority" "edge-01.example.com:443") (hp/hpack-field ":path" "/big")
+                        (hp/hpack-field "x-huge-header" big-hdr-val))))
+    (bind ((srv0 h2/H2Conn) (srv-hi str)) (h2/h2-conn-new t s0 lim-auto)
+      (bind ((cli0 h2/H2Conn) (cli-hi str)) (h2/h2-conn-new nil s0 lim-man)
+        (bind ((srv1 h2/H2Conn) (e1 (list h2/H2Event)) (r1 str)) (h2/h2-conn-feed srv0 cli-hi)
+          (bind ((cli1 h2/H2Conn) (e2 (list h2/H2Event)) (r2 str)) (h2/h2-conn-feed cli0 (cat srv-hi r1))
+            (bind ((srv2 h2/H2Conn) (e3 (list h2/H2Event)) (r3 str)) (h2/h2-conn-feed srv1 r2)
+              (let* ((sh1 (must (h2/h2-send-headers cli1 1 req nil)))
+                     (sd1 (must (h2/h2-send-data (car sh1) 1 big-body nil)))
+                     (st1 (must (h2/h2-send-headers (car sd1) 1 trs t)))
+                     (sh3 (must (h2/h2-send-headers (car st1) 3 big-req t)))
+                     (_ok-split (assert-split-headers (cdr sh3)))
+                     (wp (h2/h2-send-ping (car sh3) "abcdefgh"))
+                     (wire (cat (cdr sh1) (cdr sd1) (cdr st1) (cdr sh3) wp)))
+                (bind ((srv3 h2/H2Conn) (e4 (list h2/H2Event)) (r4 str)) (h2/h2-conn-feed srv2 wire)
+                  (let* ((sr1 (must (h2/h2-send-headers srv3 1 resp nil)))
+                         ;; Feed genuine padded DATA on ACTIVE stream 1 (END_STREAM=nil), then manual consume while open.
+                         (srd-a (must (h2/h2-send-data (car sr1) 1 (rep-str "0123456789abcdef" 2063 (strbuf-new 33008)) nil)))
+                         (pad-mid (fr/h2-encode-data-padded 1 "padded-active!" nil 7))
+                         (pad-end (fr/h2-encode-data-padded 1 "fin" t 5))
+                         (enc-check (cat (fr/h2-encode-settings-ack) (fr/h2-encode-window-update 1 4096))))
+                    (bind ((cli2 h2/H2Conn) (e5a (list h2/H2Event)) (r5a str))
+                          (h2/h2-conn-feed (car sh3) (cat r4 (cdr sr1) (cdr srd-a) pad-mid))
+                      (let* ((_act-chk (if (fx= (h2/h2-stream-state cli2 1) (h2/h2-state-half-closed-local))
+                                         t (error "stream 1 must remain active before manual consume")))
+                             (cons-p (h2/h2-conn-consume cli2 1 33022))
+                             (_wu-chk (if (fx= (count-frames (cdr cons-p) 0 (len (cdr cons-p)) 0) 2)
+                                        t (error "active-stream manual consume must emit both conn and stream WINDOW_UPDATE"))))
+                        (bind ((cli3 h2/H2Conn) (e5b (list h2/H2Event)) (r5b str))
+                              (h2/h2-conn-feed (car cons-p) pad-end)
+                          ;; Error path: DATA exceeding content-length on stream 5
+                          (let* ((sh5 (must (h2/h2-send-headers cli3 5
+                                             (list (hp/hpack-field ":method" "POST") (hp/hpack-field ":scheme" "https")
+                                                   (hp/hpack-field ":authority" "a.example") (hp/hpack-field ":path" "/")
+                                                   (hp/hpack-field "content-length" "2")) nil)))
+                                 (sd5 (must (h2/h2-send-data (car sh5) 5 "1234" t))))
+                            (bind ((srv4 h2/H2Conn) (e6 (list h2/H2Event)) (r6 str))
+                                  (h2/h2-conn-feed (car srd-a) (cat (cdr sh5) (cdr sd5)))
+                              (let* (((s1 !strbuf) (rec-line (rec-line sb "srv-hi" srv-hi) "cli-hi" cli-hi))
+                                     ((s2 !strbuf) (rec-events (rec-events (rec-events s1 e1) e2) e3))
+                                     ((s3 !strbuf) (rec-line (rec-line (rec-line s2 "r1" r1) "r2" r2) "r3" r3))
+                                     ((s4 !strbuf) (rec-events (rec-line s3 "wire" wire) e4))
+                                     ((s5 !strbuf) (rec-line (rec-line s4 "r4" r4) "sr1-wire" (cat (cdr sr1) (cdr srd-a) pad-mid pad-end)))
+                                     ((s6 !strbuf) (rec-events (rec-line (rec-events s5 e5a) "r5a" r5a) e5b))
+                                     ((s7 !strbuf) (rec-line (rec-line (rec-line s6 "cons" (cdr cons-p)) "r5b" r5b) "enc" enc-check))
+                                     ((s8 !strbuf) (rec-events (rec-line (rec-line (rec-line s7 "sh5" (cdr sh5)) "sd5" (cdr sd5)) "r6" r6) e6))
+                                     ((s9 !strbuf) (rec-conn-state (rec-conn-state s8 "cli2" cli2 1) "cli3" cli3 1)))
+                                (rec-conn-state (rec-conn-state s9 "srv3" srv3 3) "srv4" srv4 5)))))))))))))))))
+
+;; H1 regression: h2-send-rst-stream -> h2-conn-consume on delivered DATA must preserve tombstone across late DATA,
+;; late HEADERS, and client-side racing PUSH_PROMISE, keeping connection open with exact window credit and zero GOAWAY.
+(def- run-reset-tombstone-regression ((sb !strbuf)) -> !strbuf
+  (let* ((s-cli (h2/h2settings-with-enable-push (h2/h2-settings-default) 1))
+         (s-srv (h2/h2-settings-default))
+         (lim-auto (h2/h2-limits-default))
+         (lim-man (h2/h2limits-with-auto-window lim-auto nil))
+         (req (list (hp/hpack-field ":method" "POST") (hp/hpack-field ":scheme" "https")
+                    (hp/hpack-field ":authority" "push.example.com") (hp/hpack-field ":path" "/stream")))
+         (resp (list (hp/hpack-field ":status" "200")))
+         (push-req (list (hp/hpack-field ":method" "GET") (hp/hpack-field ":scheme" "https")
+                         (hp/hpack-field ":authority" "push.example.com") (hp/hpack-field ":path" "/asset.js")))
+         (trs (list (hp/hpack-field "x-late-trailer" "ignored")))
+         (chunk1 (rep-str "0123456789abcdef" 2048 (strbuf-new 32768)))
+         (chunk2 (sub (rep-str "fedcba9876543210" 2048 (strbuf-new 32768)) 0 32767)))
+    (bind ((srv0 h2/H2Conn) (srv-hi str)) (h2/h2-conn-new t s-srv lim-auto)
+      (bind ((cli0 h2/H2Conn) (cli-hi str)) (h2/h2-conn-new nil s-cli lim-man)
+        (bind ((srv1 h2/H2Conn) (_e1 (list h2/H2Event)) (r1 str)) (h2/h2-conn-feed srv0 cli-hi)
+          (bind ((cli1 h2/H2Conn) (_e2 (list h2/H2Event)) (r2 str)) (h2/h2-conn-feed cli0 (cat srv-hi r1))
+            (bind ((srv2 h2/H2Conn) (_e3 (list h2/H2Event)) (_r3 str)) (h2/h2-conn-feed srv1 r2)
+              (let* ((sh1 (must (h2/h2-send-headers cli1 1 req nil))))
+                (bind ((srv3 h2/H2Conn) (_e4 (list h2/H2Event)) (_r4 str)) (h2/h2-conn-feed srv2 (cdr sh1))
+                  (let* ((sr1 (must (h2/h2-send-headers srv3 1 resp nil)))
+                         (sd1 (must (h2/h2-send-data (car sr1) 1 chunk1 nil)))
+                         ;; Server sends in-flight late DATA, racing PUSH_PROMISE, and late trailers before seeing RST.
+                         (sd2 (must (h2/h2-send-data (car sd1) 1 chunk2 nil)))
+                         (spp (must (h2/h2-send-push-promise (car sd2) 1 2 push-req)))
+                         (strl (must (h2/h2-send-headers (car spp) 1 trs t))))
+                    (bind ((cli2 h2/H2Conn) (ec1 (list h2/H2Event)) (rc1 str))
+                          (h2/h2-conn-feed (car sh1) (cat (cdr sr1) (cdr sd1)))
+                      (let* ((_w1 (if (fx= (h2/h2-conn-recv-window cli2) 32767)
+                                    t (error "H1 test: expected conn recv window 32767 after 32768B DATA")))
+                             (rst (h2/h2-send-rst-stream cli2 1 8))
+                             (cons-r (h2/h2-conn-consume (car rst) 1 32768))
+                             (_w2 (if (and (equal (cdr cons-r) (fr/h2-encode-window-update 0 32768))
+                                           (fx= (h2/h2-conn-recv-window (car cons-r)) 65535))
+                                    t (error "H1 test: h2-conn-consume on reset stream failed window credit"))))
+                        (bind ((cli3 h2/H2Conn) (el-d (list h2/H2Event)) (rl-d str))
+                              (h2/h2-conn-feed (car cons-r) (cdr sd2))
+                          (let ((_ok-d (if (and (not (h2/h2-conn-closed cli3))
+                                                (null el-d)
+                                                (equal rl-d (fr/h2-encode-window-update 0 32767))
+                                                (fx= (h2/h2-conn-recv-window cli3) 65535))
+                                         t (error "H1 regression: late DATA after reset+consume closed conn or lost credit"))))
+                            (bind ((cli4 h2/H2Conn) (el-p (list h2/H2Event)) (rl-p str))
+                                  (h2/h2-conn-feed cli3 (cdr spp))
+                              (let ((_ok-p (if (and (not (h2/h2-conn-closed cli4))
+                                                    (pairp el-p) (null (cdr el-p))
+                                                    (h2/evstreamerror-p (car el-p))
+                                                    (fx= (h2/evstreamerror-stream (car el-p)) 2)
+                                                    (fx= (h2/evstreamerror-code (car el-p)) 8)
+                                                    (equal rl-p (fr/h2-encode-rst-stream 2 8)))
+                                             t (error "H1 regression: racing PUSH_PROMISE after reset+consume failed"))))
+                                (bind ((cli5 h2/H2Conn) (el-h (list h2/H2Event)) (rl-h str))
+                                      (h2/h2-conn-feed cli4 (cdr strl))
+                                  (let* ((_ok-h (if (and (not (h2/h2-conn-closed cli5)) (null el-h) (fx= (len rl-h) 0))
+                                                  t (error "H1 regression: late HEADERS after reset+consume failed")))
+                                         ((s1 !strbuf) (rec-line (rec-events sb ec1) "h1-rc1" rc1))
+                                         ((s2 !strbuf) (rec-line (rec-line s1 "h1-rst" (cdr rst)) "h1-cons" (cdr cons-r)))
+                                         ((s3 !strbuf) (rec-line (rec-events s2 el-d) "h1-rld" rl-d))
+                                         ((s4 !strbuf) (rec-line (rec-events s3 el-p) "h1-rlp" rl-p))
+                                         ((s5 !strbuf) (rec-line (rec-events s4 el-h) "h1-rlh" rl-h)))
+                                    (rec-conn-state (rec-conn-state s5 "h1-cli3" cli3 1) "h1-cli5" cli5 1)))))))))))))))))))
+
+;; Lowercase hex encoding of raw bytes s[i..n) into sb.
+(def- to-hex ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (to-hex s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Runs all exhaustive SWAR/CI-eq oracle checks, H1 regression, and the 1,075-case + full-wire/state parity digest.
+(def main () -> str
+  (let* ((m (hp/hpack-field ":method" "GET"))
+         (sc (hp/hpack-field ":scheme" "https"))
+         (sc-cust (hp/hpack-field ":scheme" "custom"))
+         (au (hp/hpack-field ":authority" "example.com"))
+         (pa (hp/hpack-field ":path" "/"))
+         (f-name (check-name-pairs 0 0 (oracle-name-byte? 0) 0))
+         (f-val (check-val-pairs 0 0 (oracle-val-byte? 0) 0))
+         (f-vc (check-vchar-pairs 0 0 (oracle-vchar-byte? 0) m sc au 0))
+         (f-lp (check-len-pos 0 0 1 m sc au 0))
+         (f-ci (check-ci-matrix 0 0 m sc-cust pa 0)))
+    (cond
+      ((fx> f-name 0) (cat "FAIL: name 65536-pair mismatches=" (str f-name)))
+      ((fx> f-val 0) (cat "FAIL: val 65536-pair mismatches=" (str f-val)))
+      ((fx> f-vc 0) (cat "FAIL: vchar 65536-pair mismatches=" (str f-vc)))
+      ((fx> f-lp 0) (cat "FAIL: len-pos mismatches=" (str f-lp)))
+      ((fx> f-ci 0) (cat "FAIL: ci-eq matrix mismatches=" (str f-ci)))
+      (t (let* (((s0 !strbuf) (strbuf-new 262144))
+                ((s1 !strbuf) (run-byte-parity 0 s0))
+                ((s2 !strbuf) (run-edge-parity s1))
+                ((s3 !strbuf) (run-conn-parity s2))
+                ((s4 !strbuf) (run-reset-tombstone-regression s3))
+                (raw (sha256 (strbuf-to-str s4)))
+                (dig (to-hex raw 0 (len raw) (strbuf-new 64)))
+                (want "24daca87884f9d02810cf25620dc5e5da38fad5d4469392ece871b0ab3ca392b"))
+           (if (equal dig want)
+             (cat "ALL_TESTS_PASSED digest=" dig)
+             (cat "FAIL: parity digest mismatch got=" dig " want=" want)))))))
