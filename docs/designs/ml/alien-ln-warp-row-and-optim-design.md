@@ -20,7 +20,7 @@ Parts 2 and 4 are designs for review; they require GPU hosts (A100 `sm_80`, H100
 - SwishLayerNorm used the 128-thread kernels for every width, including `cols < 64`.
 - Large-batch narrow rows (for example `B = 8192..16384` sequences of 64-wide features, about one million rows) turn these per-row barriers into the dominant cost.
 
-### 1.2 Kernel design (`lib/ml/plan_swish_ln.aln`, section 4b)
+### 1.2 Kernel design (`lib/ml/plan_mods/plan_swish_ln.aln`, section 4b)
 
 - One warp owns one row; a 128-thread CTA holds 4 rows (`row = 4 * ctaid.x + warp`). Lane `l` owns columns `l` and `l + 32`, so `1 <= cols <= 64` (odd widths included) needs no loop. Both `wr-prologue` and Stage 1 guard `live` with `(> width 0)` as well as `(<= width 64)` so `cols == 0` performs zero writes and leaves `stats` untouched.
 - Statistics: fixed-order f64 reduction for the row mean, then a two-pass f64 variance, each folded with a 5-step `shfl.sync.bfly` butterfly. Because every butterfly step adds a commutative pair, all 32 lanes end with the bitwise-identical total, so no broadcast is needed and results are deterministic. Zero `bar.sync`, zero shared memory.
@@ -45,7 +45,7 @@ Parts 2 and 4 are designs for review; they require GPU hosts (A100 `sm_80`, H100
 - `ptx_interp`: supports 2-register brace pack (`mov.b64 r64, {lo, hi}`) and unpack (`mov.b64 {lo, hi}, r64`) with strict 32-bit/64-bit register-kind and arity validation, enabling direct `ptx_interp == simt_sim` execution parity on 64-bit shuffles and warp-per-row PTX.
   Raw `f64` and `f32` bit extraction is NaN-payload-preserving on raw register and memory inputs (not `0f...` source literals parsed by `ptx_parse.aln`; `cvt.f64.f32` canonicalizes tagged `.f32` NaNs to quiet `f64` NaN `0x7FF8000000000000`).
 
-### 1.4 Wiring (`lib/ml/exec_rt.aln` and `lib/ml/plan_swish_ln.aln`)
+### 1.4 Wiring (`lib/ml/exec_rt.aln` and `lib/ml/plan_mods/plan_swish_ln.aln`)
 
 - Default-on gate: warp-per-row dispatch in `exec_rt` is graduated to default-on (unset, empty `""`, or `"1"` enables; opt-out values `"0"`, `"off"`, `"false"`, and `"no"` are exact lowercase strings matching `ALIEN_ML_FUSE`'s `fz/fz-env-flag-on-p` convention). The flag is read once per batch/plan from the already-loaded environment snapshot in `ml-run-lowered!` and `cuda-lower-plan-dag!` and cached in `LowerState` (`lowerstate-ln-warp-row`).
 - When enabled (default):
@@ -106,7 +106,7 @@ Parts 2 and 4 are designs for review; they require GPU hosts (A100 `sm_80`, H100
 - Touchpoints and budget plan (zero net `.c` or `.h` growth):
   - Typed Alien-S `ext/ml/kernels/rt_cublaslt_leaves.aln`: epilogue name parse (`"bgrada"` to 512), bias-output flag, bias length selection (`M` for 512) in slot validation and CGRAPH scratch layout, and the transpose-scratch rule (512 needs transposed staging when `ta` is set, symmetric to 256 with `tb`).
   - Port the matching `is_bgrad` / length-check / alias-check C helpers in `rt_cublaslt.h` and `rt_cuda_plan_ops.h` into `rt_cublaslt_leaves.aln` in the same change so header LOC stays net-zero or shrinks while wiring the 512 enum value.
-  - `lib/ml/cuda_ops_mods/cuda_cublaslt.aln`: `lt-gemm-bgrada!` wrapper; `lib/ml/plan_dcn_fuse.aln`: match `sum(A, 1)` siblings of a matmul the same way `sum(B, 0)` is matched for `bgradb`.
+  - `lib/ml/cuda_ops_mods/cuda_cublaslt.aln`: `lt-gemm-bgrada!` wrapper; `lib/ml/plan_mods/plan_dcn_fuse.aln`: match `sum(A, 1)` siblings of a matmul the same way `sum(B, 0)` is matched for `bgradb`.
 - Verification: host-side unit tests of the leaf (name parse, lengths, scratch layout) on any machine; numerical parity against a column/row-sum reference plus a separate GEMM on A100 and H100 (f32, bf16, f16; all four `ta`/`tb` combinations; `M` not a multiple of the Lt alignment).
 
 ## 3. Multi-tensor Muon (`POP_MUON_GNS_MULTI`, plan verb `MUON_GNS_MULTI_STEP`) design

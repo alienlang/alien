@@ -249,7 +249,7 @@ Across Llama-3.2 `1B` and `3B` at `8` and `16` threads on a shared 192-vCPU AMD 
   - `3B 8T BF16`: **90.0** vs `38.2` oneDNN (**2.35x**) / `38.1 tok/s` compile (**2.36x**).
   - `3B 16T INT8`: **139.4** vs `94.1 tok/s` (**1.48x**).
   - `3B 16T BF16`: **114.9** vs `56.3` oneDNN (**2.04x**) / `48.8 tok/s` compile (**2.36x**).
-- **Lossless CPU speculative decoding on synthetic Llama-3.2-shaped weights (`k=4`, `exact_parity=true`, cold KV reset, 5 steady-state warmups, median of 5 interleaved reps vs shared single-call persistent-pool FP32 ref `k_draft=0` via [`lib/ml/spec_fast.aln`](../lib/ml/spec_fast.aln))**:
+- **Lossless CPU speculative decoding on synthetic Llama-3.2-shaped weights (`k=4`, `exact_parity=true`, cold KV reset, 5 steady-state warmups, median of 5 interleaved reps vs shared single-call persistent-pool FP32 ref `k_draft=0` via [`lib/ml/serve_mods/spec_fast.aln`](../lib/ml/serve_mods/spec_fast.aln))**:
   - `1B 16T ggml_q8_0 -> fp32`:
     - Speedup: **1.24x** (`299.8` vs `372.7 ms`).
     - Acceptance: `11/13` draft tokens.
@@ -282,7 +282,7 @@ Across Llama-3.2 `1B` and `3B` at `8` and `16` threads on a shared 192-vCPU AMD 
 
 Additional verified CPU microkernel, compiler, and RecSys capabilities:
 
-- **Portable Audio, Vision & Attention CPU Ops ([`ext/ml/rt_cpu_pr1_ops.h`](../ext/ml/rt_cpu_pr1_ops.h), [`lib/ml/ops_cpu_fuse.aln`](../lib/ml/ops_cpu_fuse.aln), [`bench/ml/results/results_cpu_pr1_ops.json`](../bench/ml/results/results_cpu_pr1_ops.json))**:
+- **Portable Audio, Vision & Attention CPU Ops ([`ext/ml/rt_cpu_pr1_ops.h`](../ext/ml/rt_cpu_pr1_ops.h), [`lib/ml/plan_mods/ops_cpu_fuse.aln`](../lib/ml/plan_mods/ops_cpu_fuse.aln), [`bench/ml/results/results_cpu_pr1_ops.json`](../bench/ml/results/results_cpu_pr1_ops.json))**:
   - Compute kernels (`t-istft`, `t-conv1d`, `t-conv2d`, `t-conv-transpose2d`, `t-sdpa` with causal/bias support, and `t-rope-interleaved`) dispatch AVX-512 via runtime CPUID on portable builds.
   - `t-pad-1d` and `t-pad-2d` use multi-threaded `memcpy`, fill, and reflect loops, and `.safetensors` snapshot loading uses parallel `pread(2)` I/O.
   - Alien beats PyTorch CPU across all 23 matched 8-thread EPYC-Genoa cells (`1.04x` to `12.97x` faster).
@@ -294,7 +294,7 @@ Additional verified CPU microkernel, compiler, and RecSys capabilities:
   - Pad, RoPE, and `.safetensors` snapshot loads match reference outputs with `0.0` elementwise error.
 - **AVX2/F16C Mixed-Precision & Decode Kernels (`ext/ml/rt_ops.h`)**:
   - Cuts latency by `-88.3%` on FP16 GEMM, `-74.3%` on BF16 GEMM, `-76.6%` on FP32 decode projection, and `-93.9%` on scalar broadcast while preserving exhaustive bit-exact `f16`/`bf16` parity.
-- **Compiler & Tokenizer Optimizations**: `-57.4%` BPE encoding latency via merge-rank edge caching ([`lib/ml/bpe.aln`](../lib/ml/bpe.aln)) and `-21.5%` FlashAttention-2 forward time via clipped tile bounds ([`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln)).
+- **Compiler & Tokenizer Optimizations**: `-57.4%` BPE encoding latency via merge-rank edge caching ([`lib/ml/bpe.aln`](../lib/ml/bpe.aln)) and `-21.5%` FlashAttention-2 forward time via clipped tile bounds ([`lib/ml/plan_mods/flash_attn.aln`](../lib/ml/plan_mods/flash_attn.aln)).
 - **RecSys & DLRM Stack ([`lib/ml/recsys.aln`](../lib/ml/recsys.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln), [`tests/ml/recsys/m9_recsys_dlrm_test.aln`](../tests/ml/recsys/m9_recsys_dlrm_test.aln))**:
   - Variable-length jagged `EmbeddingBag` / `EmbeddingBagCollection` with reverse-mode AD, numerically stable `BCEWithLogitsLoss`, Normalized Entropy (NE), and Low-Rank DCN.
   - `RowWiseAdagrad`, `Adagrad`, coupled-L2 `Adam`, DLRM, Two-Tower ESR, and a verified Alien-S-GPU `EmbeddingBag` PTX kernel.
@@ -343,7 +343,7 @@ The examples in this guide come from six runnable scripts in [`examples/ml/guide
 
 # Render low-level GPU kernels & verifiers as idiomatic C++20
 ./build/alien-render --lang cpp --file examples/ml/guide/guide_03_custom_kernel.aln
-./build/alien-render --lang cpp --file lib/ml/flash_attn.aln
+./build/alien-render --lang cpp --file lib/ml/plan_mods/flash_attn.aln
 ```
 
 `auto` keeps this quickstart usable on a CPU-only host. In the example outputs below, the compiler's build line and the native runner's printed return value (`0` for the daemon-backed scripts) are omitted.
@@ -359,9 +359,9 @@ Pure modules (autograd, layers, optimizer math, kernel parser/verifier, SIMT sim
 
 ## Streaming Parquet and Arrow IPC on CPU
 
-Use [`ml.parquet_rt`](../lib/ml/parquet_rt.aln) to open an immutable,
+Use [`ml.parquet_rt`](../lib/ml/train_mods/parquet_rt.aln) to open an immutable,
 regular file with `columnar-open!`. Build a plan with
-[`ml.parquet`](../lib/ml/parquet.aln)'s `columnar-plan` against the
+[`ml.parquet`](../lib/ml/train_mods/parquet.aln)'s `columnar-plan` against the
 returned schema. A plan can combine raw numeric tensors, a packed f32 dense
 matrix with optional FeatPrep transforms, and i64 CSR bags with optional
 modulo or hashing. Outputs are daemon-backed and require no Python or
@@ -371,7 +371,7 @@ Call `columnar-read-batch!` with an absolute row cursor. Advance by the returned
 row count, not the requested size: physical groups and Parquet's 65,536-row
 ceiling can produce a short batch. A zero-row batch is EOF. Release
 batches with `columnar-free-batch!` or in a daemon epoch, then close the reader
-with `columnar-close!`. [`ml.trainer`](../lib/ml/trainer.aln)'s
+with `columnar-close!`. [`ml.trainer`](../lib/ml/train_mods/trainer.aln)'s
 `columnar-dataloader-open` wraps this sequence for train/eval and resumes from
 the checkpoint's absolute row cursor without converting to ALNDATA1.
 
@@ -464,7 +464,7 @@ The bet behind Alien-ML is practical: removing stack boundaries and catching str
   - Static typing, shape and finiteness contracts, pure functional autodiff (`value-and-grad`), `:donate` linearity checks, and explicit effect boundaries (`!pure` vs. `ml-run!`) surface structural bugs locally before spending GPU cycles.
 - **Disconnected quality and systems budgets**:
   - Production models are **quality-per-millisecond** and **quality-per-gigabyte** problems (reducing log-loss, normalized entropy, or perplexity inside fixed serving latency and memory limits).
-  - Keeping feature prep, model topology, quantization ([`ml.fp8`](../lib/ml/fp8.aln), `ml.quant`), and GPU kernels (`defkernel`, `deftile`) in one inspectable AST supports joint co-optimization.
+  - Keeping feature prep, model topology, quantization ([`ml.fp8`](../lib/ml/train_mods/fp8.aln), `ml.quant`), and GPU kernels (`defkernel`, `deftile`) in one inspectable AST supports joint co-optimization.
   - Teams can trade an expensive dense block for a cheaper fused interaction, quantized table, or sequence kernel while measuring model quality and serving latency in the same codebase.
 - **Noisy attribution for small quality deltas**:
   - Improving mature models often hinges on reliably detecting small shifts (fractions of a percent in log-loss, normalized entropy, or calibration error).
@@ -834,7 +834,7 @@ Distributed training failures rarely look like clean exceptions; they look like 
 - **Unbounded hang on dead peer**:
   - Every socket `poll()` and collective wait carries a bounded `timeout-ms`; peer drops or timeouts fail closed (`ERR_DIST_TIMEOUT` / `ERR_DIST_PEER_CLOSED`) and invalidate the process group (`ERR_DIST_GROUP_ABORTED`) for clean checkpoint restart.
 - **Non-deterministic reduction order across ranks**:
-  - PyTree maps traverse keys in **canonical lexicographic order**, unused parameters contribute deterministic zero tensors, and effect-typed collectives (`!ml-dist`) thread explicit `(pg-id, seq-num, dist-token, phase)` edges that `graph.aln` and [`fuse.aln`](../lib/ml/fuse.aln) never CSE, reorder, or dead-code prune.
+  - PyTree maps traverse keys in **canonical lexicographic order**, unused parameters contribute deterministic zero tensors, and effect-typed collectives (`!ml-dist`) thread explicit `(pg-id, seq-num, dist-token, phase)` edges that `graph.aln` and [`fuse.aln`](../lib/ml/plan_mods/fuse.aln) never CSE, reorder, or dead-code prune.
 - **Local-user traffic injection on shared hosts**:
   - Daemon-owned TCP rings verify `(pg-id, rank, auth-token)` on every peer connection (`ERR_DIST_AUTH` on mismatch); local RPC runs over a `0600` `AF_UNIX` socket inside a `0700` `flock`-guarded session directory.
 - **Memory leaks or half-updated state on partial failure**:
@@ -952,21 +952,21 @@ Beyond DDP, ZeRO-1, and 1D TP, [`lib/ml/dist.aln`](../lib/ml/dist.aln) provides 
 
 Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end mixed-precision training, Tensor Core GEMM, FlashAttention-2, staged kernel macros, and static PyTree linear donation verification:
 
-- **Pure Mixed Precision ([`lib/ml/mixed_precision.aln`](../lib/ml/mixed_precision.aln))**:
+- **Pure Mixed Precision ([`lib/ml/train_mods/mixed_precision.aln`](../lib/ml/train_mods/mixed_precision.aln))**:
   - `make-bf16-policy` and `make-f16-policy` wrap linear and attention projections (`autocast-linear`, `autocast-causal-sdpa`, `autocast-causal-mha`, `autocast-swiglu`, `autocast-transformer-block`, `autocast-minigpt-forward`, `autocast-minigpt-loss`) in `bf16` or `f16`.
   - Keeps `RMSNorm`, `Softmax`, residual accumulations, `CrossEntropy`, and optimizer master weights in `f32`.
   - Dynamic loss scaling (`grad-scaler-init`, `grad-scaler-scale-loss`, `grad-scaler-unscale-grads`, `grad-scaler-has-nonfinite-p`, `grad-scaler-update`) and `mp-adamw-step` handle underflow/overflow purely without global state.
   - On CUDA, mixed-precision GEMMs dispatch through `cublasGemmEx` (`CUDA_R_16BF` / `CUDA_R_16F` inputs with `CUBLAS_COMPUTE_32F` accumulation).
-- **Native 16-bit `CAST`, paired-`u32` fused PTX kernels, and full-model BF16 RecSys graphs ([`ext/ml/rt_cuda_cast.h`](../ext/ml/rt_cuda_cast.h), [`lib/ml/bf16_lower.aln`](../lib/ml/bf16_lower.aln), [`lib/ml/bf16_fuse.aln`](../lib/ml/bf16_fuse.aln))**:
+- **Native 16-bit `CAST`, paired-`u32` fused PTX kernels, and full-model BF16 RecSys graphs ([`ext/ml/rt_cuda_cast.h`](../ext/ml/rt_cuda_cast.h), [`lib/ml/plan_mods/bf16_lower.aln`](../lib/ml/plan_mods/bf16_lower.aln), [`lib/ml/plan_mods/bf16_fuse.aln`](../lib/ml/plan_mods/bf16_fuse.aln))**:
   - `CAST` between `f32`, `bf16` and `f16` runs vectorized 128-bit PTX kernels on CUDA in eager batches, `PLAN_RUN` and CUDA Graph replays, bit-identical to the CPU runtime (round to nearest even, subnormals, overflow to Inf, NaN quieted with its payload kept). `ALIEN_ML_CUDA_CAST=0` restores the scalar fallback kernels for A/B checks.
   - `ml-plan-compile!` and `ml-compile-fast` lower standalone graph casts (`t-to-bf16`, `t-to-f16`, `t-to-f32`) to that verb, fold 16-bit transposes into cuBLAS GEMM / BMM flags, and differentiate every cast (`d cast(x) = cast(dy)`).
-  - **Paired-`u32` native 16-bit fused PTX (`lib/ml/bf16_fuse.aln`)**:
+  - **Paired-`u32` native 16-bit fused PTX (`lib/ml/plan_mods/bf16_fuse.aln`)**:
     - When a fused elementwise group produces any `bf16` or `f16` output, `cuda_fuse_lower` emits a paired-`u32` Alien-S-GPU kernel processing two elements per thread on a `ceil(N / 2)` launch grid.
     - Uses one coalesced `u32` load/store for contiguous 16-bit buffers, `f32` register compute with `cvt.rn.{bf16,f16}.f32` rounding, safe odd-length tails, and `plan-half-view` for 16-bit strided transposes/slices inside `PLAN_RUN` and CUDA Graphs. Standalone `t-cast` stays unfused on native `CAST` to preserve exact NaN payloads.
-  - **Quad kernels and wired RecSys kernels ([`lib/ml/cuda_ops_mods/cuda_fuse_vec.aln`](../lib/ml/cuda_ops_mods/cuda_fuse_vec.aln), [`lib/ml/plan_recsys_wire.aln`](../lib/ml/plan_recsys_wire.aln))**:
+  - **Quad kernels and wired RecSys kernels ([`lib/ml/cuda_ops_mods/cuda_fuse_vec.aln`](../lib/ml/cuda_ops_mods/cuda_fuse_vec.aln), [`lib/ml/plan_mods/plan_recsys_wire.aln`](../lib/ml/plan_mods/plan_recsys_wire.aln))**:
     - When a fused group's buffers are all `f32` / `bf16` / `f16` (at least one 16-bit) and both element count and innermost dim are multiples of 4, a quad kernel replaces the paired-`u32` kernel (one `u64` word per 4 halves, bit-identical results).
     - CUDA lowering also runs concats, single-tensor tiled graph outputs, and `f32` LayerNorm as one launch each; see [ML.md section 6.3](designs/ml/ml-architecture-design.md#63-static-graph-capture--sound-kernel-fusion-graphaln-fusealn).
-  - **Precision modes (`lib/ml/bf16_lower.aln`)**: `dlrm-forward` (16-bit TBE table), `mtml-forward` (MMoE), and `session-forward` (self-attention session ranker) accept a precision switch for inference and training:
+  - **Precision modes (`lib/ml/plan_mods/bf16_lower.aln`)**: `dlrm-forward` (16-bit TBE table), `mtml-forward` (MMoE), and `session-forward` (self-attention session ranker) accept a precision switch for inference and training:
     - `'f32`: plain FP32 graph.
     - `'bf16` / `'f16` (aliases of `'bf16-pure` / `'f16-pure`): pure 16-bit hidden activations with fused paired-`u32` bias/activation epilogues (accepting either `f32` or 16-bit biases), batched stacked-weight MMoE (`mtml-forward-batched`), and fast f32 LayerNorm plus transpose-folded 16-bit attention.
     - `'bf16-legacy` / `'f16-legacy`: per-layer `f32` autocast round-trip policy (kept for A/B comparison).
@@ -978,7 +978,7 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
     - Pure (`--caps none`, zero `!dyn`) `sm_80+` PTX kernels for fused gate-softmax + weighted expert combine fwd/bwd (`dE` with optional ReLU + `d_b_exp`, `dG` with optional `d_b_gate`), compiled into CUDA-Graph-capturable plans via `mtml-fused-plan-compile!`.
     - Also fuses single-launch multi-task BCE fwd+bwd, 3D bias+ReLU, tower-1 GEMV fwd/bwd, and 2D dReLU+colsum.
     - For 16-bit inference (`train = nil`), pass pre-cast 16-bit weight matrices, `a.x`, and `LT_GEMM` biases (`bottom.{0,1}.b`, `experts.b`, `gates.b`) plus `f32` tower biases (`towers.0.b`, `towers.1.b`).
-    - For training (`train = t`), pass `f32` master inputs and pair unscaled `f16` runs with dynamic loss scaling (`grad-scaler-*` in `lib/ml/mixed_precision.aln`) to avoid subnormal underflow on intermediate gradients.
+    - For training (`train = t`), pass `f32` master inputs and pair unscaled `f16` runs with dynamic loss scaling (`grad-scaler-*` in `lib/ml/train_mods/mixed_precision.aln`) to avoid subnormal underflow on intermediate gradients.
   - **Fused TensorCore DCN-V2 cross-layer GEMMs ([`lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln`](../lib/ml/cuda_rank_mods/cuda_dcn_tc_gemm.aln))**:
     - Pure (`--caps none`, zero `!dyn`) `sm_80` `mma.sync.m16n8k16` + 3-stage `cp.async.cg` + `ldmatrix` 128x128x32 GEMMs with fused DCN-V2 cross epilogues, backward prep, odd-shape scalar fallbacks, and CUDA-Graph plan compilation via `dcn-tc-plan-compile!`.
     - See [ML.md section 6.3](designs/ml/ml-architecture-design.md#63-static-graph-capture--sound-kernel-fusion-graphaln-fusealn).
@@ -992,20 +992,20 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
       verify bit-exact CAST, paired-`u32` fused kernels, fused MMoE and TensorCore DCN-V2 PTX kernels, and
       full-model parity.
     - Benchmarks: [`bench/ml/cr/bench_cr9_bf16_fullmodel.aln`](../bench/ml/cr/bench_cr9_bf16_fullmodel.aln) and [`bench/ml/cr/bench_cr10_bf16_pure_fusion.aln`](../bench/ml/cr/bench_cr10_bf16_pure_fusion.aln) compare BF16 against FP32 and legacy autocast.
-- **FlashAttention-2 and Tensor Core `mma.sync` / `cp.async` (`lib/ml/flash_attn.aln`)**:
+- **FlashAttention-2 and Tensor Core `mma.sync` / `cp.async` (`lib/ml/plan_mods/flash_attn.aln`)**:
   - `flash-attn-fwd-kernel` emits a tiled online-softmax FlashAttention-2 forward kernel (`O` and log-sum-exp `L` in `O(N)` memory, supporting causal and non-causal masks).
   - `flash-attn-bwd-kernel` emits the matching tiled recomputation backward kernel (`dQ`, `dK`, `dV` in `O(N)` memory).
   - `mma-bf16-gemm-kernel` emits a `16x8x16` BF16 Tensor Core GEMM (`D = A * B + C`) using `cp.async` global-to-shared staging and `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
 - **Staged Kernel Macros & AIR-to-PTX Bridge ([`lib/ml/defkernel.aln`](../lib/ml/defkernel.aln), [`lib/ml/ptx_mods/air_ptx.aln`](../lib/ml/ptx_mods/air_ptx.aln))**:
   - `defkernel`, `defkernel-checked`, and `defkernel-ptx` eliminate quoted AST boilerplate by validating kernel headers at macro-expansion time and compiling directly through `gpu_fe`, `gpu_verify`, and `ptx_emit`.
   - `air-routine->gir` and `air-routine->ptx` lower Typed Alien-S / AIR-L `(routine ...)` forms with `(par-for (i start end) ...)` grid-stride loops directly into verified `GirKernel` IR and PTX 7.0/7.8 (`sm_80`/`sm_90`).
-- **Static Nested-PyTree Donation Verification ([`lib/ml/pytree_uniq.aln`](../lib/ml/pytree_uniq.aln))**:
+- **Static Nested-PyTree Donation Verification ([`lib/ml/plan_mods/pytree_uniq.aln`](../lib/ml/plan_mods/pytree_uniq.aln))**:
   - Deterministic `pytree-flatten` / `pytree-unflatten` plus `plan-pytree-donation` and the staged `(with-donated-pytree ...)` macro statically and dynamically reject `ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, and `ERR_USE_AFTER_DONATE` before any buffer is overwritten.
 
-Here are verbatim C++20 functions from [`lib/ml/flash_attn.aln`](../lib/ml/flash_attn.aln) rendered via `./build/alien-render --lang cpp --file lib/ml/flash_attn.aln` (the entire 1,335-line rendered file passes `g++ -std=c++20 -fsyntax-only` cleanly):
+Here are verbatim C++20 functions from [`lib/ml/plan_mods/flash_attn.aln`](../lib/ml/plan_mods/flash_attn.aln) rendered via `./build/alien-render --lang cpp --file lib/ml/plan_mods/flash_attn.aln` (the entire 1,335-line rendered file passes `g++ -std=c++20 -fsyntax-only` cleanly):
 
 ```cpp
-// Rendered directly via: ./build/alien-render --lang cpp --file lib/ml/flash_attn.aln
+// Rendered directly via: ./build/alien-render --lang cpp --file lib/ml/plan_mods/flash_attn.aln
 // (C++20 runtime header preamble & full kernel bodies omitted; functions below are verbatim)
 
 /// Computes ceiling division ceil(a / b) for positive integers a, b.
@@ -1038,12 +1038,12 @@ Alien-ML provides zero-Python HuggingFace model loading, tokenization, increment
 - **Byte-Level BPE (`lib/ml/bpe.aln`)**:
   - 100% pure (`--caps none`) GPT-2-style byte-level BPE with 256 raw byte tokens and reserved special-token IDs (callers insert them: `bpe-encode` encodes special spellings as ordinary bytes).
   - Includes an incremental `O(N log N)` heap trainer that never merges across `<|endoftext|>` (`bpe-train`), an `O(N log N)` rank-bucket encoder matching the reference loop exactly (`bpe-encode`), and lossless UTF-8 decoding (`bpe-decode`).
-- **HuggingFace GPT-2 ([`lib/ml/hf_gpt2.aln`](../lib/ml/hf_gpt2.aln), `examples/ml/gpt2_lora_demo.aln`)**:
+- **HuggingFace GPT-2 ([`lib/ml/models_mods/hf_gpt2.aln`](../lib/ml/models_mods/hf_gpt2.aln), `examples/ml/gpt2_lora_demo.aln`)**:
   - Canonical HF `.safetensors` load/save with automatic `Conv1D [in, out]` vs `Linear [out, in]` weight handling, full-sequence causal forward/loss (`gpt2-forward`, `gpt2-loss`), and incremental KV-cached generation (`gpt2-prefill`, `gpt2-decode-step`, `gpt2-generate`).
-- **HuggingFace Llama-3 / Qwen ([`lib/ml/hf_llama.aln`](../lib/ml/hf_llama.aln), [`tests/ml/llm/m8_llama_test.aln`](../tests/ml/llm/m8_llama_test.aln))**:
+- **HuggingFace Llama-3 / Qwen ([`lib/ml/models_mods/hf_llama.aln`](../lib/ml/models_mods/hf_llama.aln), [`tests/ml/llm/m8_llama_test.aln`](../tests/ml/llm/m8_llama_test.aln))**:
   - Pre-norm `RMSNorm`, Rotary Position Embeddings (RoPE) with `pos_offset`, Grouped-Query Attention (`llama-repeat-kv` + causal mask), SwiGLU MLP (`llama-swiglu`), and `llama-default-lora-config`.
   - Pre-allocated incremental KV-cache (`llama-kvcache-init`, `llama-prefill`, `llama-decode-step`, `llama-generate`) verified to **`0.0` parity** against full-sequence recompute.
-- **Pure LoRA Adapters ([`lib/ml/lora.aln`](../lib/ml/lora.aln))**:
+- **Pure LoRA Adapters ([`lib/ml/train_mods/lora.aln`](../lib/ml/train_mods/lora.aln))**:
   - Zero-perturbation initialization (scaled Gaussian `A`, exact zero `B`) and lazy effective-parameter construction (`lora-apply-params`) so `autograd` differentiates only adapters while base weights stay frozen.
   - Zero-overhead merging (`lora-merge-into-base`) verified to **`0.0` merge diff** against unmerged adapter forward passes.
 - **Pure Alien Benchmark Runner ([`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln))**: Executable Alien (`#!/usr/bin/env alien-run`) orchestrator for the ML benchmark suite (`gemm_f32_256`, `minigpt_step_small`, `fused_rmsnorm_gelu_block`, `gpt2_kv_decode`, `cold_compile_plan`), replacing legacy shell orchestration.
@@ -1112,10 +1112,10 @@ Alien-ML loads llama.cpp's GGUF files directly and keeps their exact block-quant
   - `QGEMM` quantizes activation rows to Q8_0 like llama.cpp's x86 path, runs exact int32 block dots (AVX-512F+VNNI `vpdpbusd`, AVX2, or scalar), and sums `isum * (d_w * d_a)` in order.
   - All ISA tiers, thread counts, and M sizes are bit-identical ([`tests/ml/cpu/m14_qdecode_ggml_test.aln`](../tests/ml/cpu/m14_qdecode_ggml_test.aln), [`tests/ml/llm/serving/m14_qdecode_isa_subset_test.aln`](../tests/ml/llm/serving/m14_qdecode_isa_subset_test.aln) across 5 ISA-subset builds plus GCC/Clang `-ffp-contract=fast`).
   - Zero-rounding fp16 scales quantize to exact zero; overflow scales and NaN/Inf inputs reject without FP traps; [`tests/ml/m14_qdecode_hardening_test.aln`](../tests/ml/m14_qdecode_hardening_test.aln) checks `INT64_MAX` extents, QGEMM scratch under ASan/UBSan/LSan/FP traps, and 50,000 hostile GGUF mutations.
-- **Loader ([`lib/ml/gguf.aln`](../lib/ml/gguf.aln))**:
+- **Loader ([`lib/ml/serve_mods/gguf.aln`](../lib/ml/serve_mods/gguf.aln))**:
   - `gguf-open-rt` parses headers via daemon `FILE_READ`, and `gguf-load-llama!` streams tensors directly into daemon slots (`Q8_0`/`Q4_0` stay quantized, including tied embeddings via `QGATHER`; `F32`/`F16`/`BF16` become f32).
   - Undoes llama.cpp's Q/K RoPE row permutation at pack time and applies Llama 3 `rope_freqs.weight` scaling.
-- **Generation ([`lib/ml/static_gen.aln`](../lib/ml/static_gen.aln))**: `static-gen-init!` captures a static decode plan, `static-gen-prefill!` runs the prompt as one ragged batch, and `static-gen-generate!` decodes inside the daemon with `PLAN_DECODE_GREEDY` (no client round trip between tokens).
+- **Generation ([`lib/ml/plan_mods/static_gen.aln`](../lib/ml/plan_mods/static_gen.aln))**: `static-gen-init!` captures a static decode plan, `static-gen-prefill!` runs the prompt as one ragged batch, and `static-gen-generate!` decodes inside the daemon with `PLAN_DECODE_GREEDY` (no client round trip between tokens).
 
 ```lisp
 (import ml.gguf :as gg)
@@ -1248,14 +1248,14 @@ Per-rep rates, loads, CPU lists and token ids of this run: [`bench/ml/results/re
 **`ml.infer`** unifies formally verified LLM serving and online post-training in a single binary with zero Python and zero serialization between training and serving (full design spec: [`docs/designs/ml/ml-infer.md`](designs/ml/ml-infer.md)):
 
 - **Zero-Serialization Shared-Slot Live Train <-> Serve**:
-  - Trainer (`autograd`/`optim`/`lora`) and inference engine ([`lib/ml/infer_engine.aln`](../lib/ml/infer_engine.aln), [`lib/ml/infer_model.aln`](../lib/ml/infer_model.aln)) share root-epoch-pinned (`EPOCH_KEEP`) tensor handles via generation-stamped `WeightSnapshot` and `AdapterSnapshot` descriptors.
+  - Trainer (`autograd`/`optim`/`lora`) and inference engine ([`lib/ml/serve_mods/infer_engine.aln`](../lib/ml/serve_mods/infer_engine.aln), [`lib/ml/serve_mods/infer_model.aln`](../lib/ml/serve_mods/infer_model.aln)) share root-epoch-pinned (`EPOCH_KEEP`) tensor handles via generation-stamped `WeightSnapshot` and `AdapterSnapshot` descriptors.
   - Runs over POSIX SHM SPSC Ring IPC ([`ext/ml/rt_shm.h`](../ext/ml/rt_shm.h)), eliminating `.safetensors` disk round-trips and mid-stream weight tearing.
 - **Formally Verified PagedAttention & Quantized Decode**:
-  - Pure `--caps none` 2-phase block table + leaf-only LRU radix prefix cache ([`lib/ml/kv_pager.aln`](../lib/ml/kv_pager.aln)) and `q8_0` / `q8_vnni` (`vpdpbusd`) / `q4_g32/64/128` quantized GEMM ([`lib/ml/quant.aln`](../lib/ml/quant.aln)).
-  - Ragged `PAGED_ATTN`, lossless speculative decoding ([`lib/ml/spec_decode.aln`](../lib/ml/spec_decode.aln)), and certified `deftile` PTX kernels (`tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`).
+  - Pure `--caps none` 2-phase block table + leaf-only LRU radix prefix cache ([`lib/ml/serve_mods/kv_pager.aln`](../lib/ml/serve_mods/kv_pager.aln)) and `q8_0` / `q8_vnni` (`vpdpbusd`) / `q4_g32/64/128` quantized GEMM ([`lib/ml/quant.aln`](../lib/ml/quant.aln)).
+  - Ragged `PAGED_ATTN`, lossless speculative decoding ([`lib/ml/serve_mods/spec_decode.aln`](../lib/ml/serve_mods/spec_decode.aln)), and certified `deftile` PTX kernels (`tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`).
 - **Multi-Tenant Zero-Copy LoRA Hot-Swapping & Closed-Loop Online RLVR/GRPO**:
   - Single-binary prefill-once + `infer-fork-rollouts!` copy-on-write rollouts, pure `--caps none` deterministic grading, and GRPO with differentiable Schulman `k3` KL against the frozen base policy (`adapter = nil`).
-  - Live in-memory `infer-publish-lora!` and OpenAI-compatible SSE serving ([`lib/ml/infer_openai.aln`](../lib/ml/infer_openai.aln), [`examples/ml/serve_llm.aln`](../examples/ml/serve_llm.aln)).
+  - Live in-memory `infer-publish-lora!` and OpenAI-compatible SSE serving ([`lib/ml/serve_mods/infer_openai.aln`](../lib/ml/serve_mods/infer_openai.aln), [`examples/ml/serve_llm.aln`](../examples/ml/serve_llm.aln)).
 - **35 Lean 4 machine-checked Serving Theorems**:
   - [`lib/ml/gpu_mods/verify_paged_kv.aln`](../lib/ml/gpu_mods/verify_paged_kv.aln) (18 theorems) and [`lib/ml/gpu_mods/verify_infer.aln`](../lib/ml/gpu_mods/verify_infer.aln) (17 theorems).
   - Part of the **625 Lean 4 machine-checked theorem** corpus (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled in `bench/verify/ml/*.lean`).
@@ -1335,7 +1335,7 @@ export PATH="$PWD/build:$PATH"
 
 Measured head-to-head on 8x A100 80 GB over PCIe (no NVLink) against vLLM 0.34, SGLang 1.0, and llama.cpp (CUDA, layer split):
 
-- **Share-twin chunked prefill ([`ext/ml/rt_cuda_llama3_tp4_turbo.h`](../ext/ml/rt_cuda_llama3_tp4_turbo.h), [`lib/ml/llama3_70b_tp4.aln`](../lib/ml/llama3_70b_tp4.aln))**:
+- **Share-twin chunked prefill ([`ext/ml/rt_cuda_llama3_tp4_turbo.h`](../ext/ml/rt_cuda_llama3_tp4_turbo.h), [`lib/ml/models_mods/llama3_70b_tp4.aln`](../lib/ml/models_mods/llama3_70b_tp4.aln))**:
   - `LLAMA3_INIT` option `share` opens a second engine over the parked engine's weights, norms, and paged KV pools (`LLAMA3_AUX_SWAP` swaps active and parked engines; only device pointers are borrowed while the lender retains ownership).
   - A `spec=R,share` twin (`R` up to 64) prefills `R` prompt positions per step via `LLAMA3_SPEC_FILL n p t_0 .. t_{R-1}`, then `B=1` decode continues via `LLAMA3_RESUME start tok` on the same KV pool without copying (`l3-aux-swap!`, `l3-spec-prefill!`, `l3-resume!`, bench `--pf 64`).
   - Llama-3.3-70B `TP=8` TTFT: **814 ms** at 512 tokens and **13.9 s** at 8,536 tokens (all six real-prompt answers unchanged).
@@ -1345,7 +1345,7 @@ Measured head-to-head on 8x A100 80 GB over PCIe (no NVLink) against vLLM 0.34, 
 - **Host-reduced eager all-reduce ([`ext/ml/rt_dist_hostred.h`](../ext/ml/rt_dist_hostred.h), opt-in `ALIEN_ML_DIST_HOSTRED_BYTES=<min bytes>`)**:
   - CPUs sum rank contributions in rank-order `f32` (bit-identical to the captured two-shot path) across NUMA-local pipelined chunks so each GPU transfers `S` up + `S` down instead of `~1.9 S`.
   - 8 ranks, eager `bf16`: `16 MiB` in **4.95 ms** (vs NCCL SHM `6.30 ms`, sockets `7.21 ms`); `32 MiB` in **9.25 ms** (vs `12.28 ms` / `13.34 ms`). Below `~8 MiB` NCCL SHM matches it, so set `8388608` as the threshold.
-- **Qwen3-MoE `tcmoe` ([`lib/ml/qwen3_tp8.aln`](../lib/ml/qwen3_tp8.aln), `q8-engine-new-tc!`)**:
+- **Qwen3-MoE `tcmoe` ([`lib/ml/models_mods/qwen3_tp8.aln`](../lib/ml/models_mods/qwen3_tp8.aln), `q8-engine-new-tc!`)**:
   - Zero-repack tensor-core grouped 4-bit kernels (`DSTC_MOE_GU` / `DSTC_MOE_DN`) for `B >= 6` decode and prefill, benchmarked with distinct start tokens (`q8-bench-preseed-ex!`, `--seed distinct`).
   - Qwen3-235B-A22B throughput: **687 tok/s** at `B=32` and **814 tok/s** at `B=64`.
 - **Verification & benchmarks**: [`tests/ml/llm/multi_gpu/m11_llama3_twin_test.aln`](../tests/ml/llm/multi_gpu/m11_llama3_twin_test.aln) and [`bench/ml/w7/bench_allreduce_hostred_8gpu.aln`](../bench/ml/w7/bench_allreduce_hostred_8gpu.aln).

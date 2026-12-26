@@ -1,6 +1,6 @@
 ;;; tests/ml/llm/m15_model_detect_and_size_test.aln -- Model auto-detector and alien-ml-rt size ratchet tests
 ;;;
-;;; Host-only (no GPU, no real weights): drives lib/ml/model_detect.aln with synthetic config.json texts and
+;;; Host-only (no GPU, no real weights): drives lib/ml/serve_mods/model_detect.aln with synthetic config.json texts and
 ;;; (name . bytes) file lists for every supported family and format, checks exact shard counts, weight bytes,
 ;;; parameter estimates, TP and engine recommendations, every fail-closed res/Err path, and the directory
 ;;; entry point on a temp model dir. Then runs tools/scripts/check-ml-rt-size.aln --check on the repo (must

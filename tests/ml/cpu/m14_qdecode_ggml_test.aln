@@ -1,6 +1,6 @@
 ;;; tests/ml/cpu/m14_qdecode_ggml_test.aln -- GGUF block-quantized (Q8_0 / Q4_0) inference regression suite
 ;;;
-;;; Verifies ext/ml/rt_qdecode.h, ext/ml/rt_qdecode_loop.h, lib/ml/gguf.aln and lib/ml/static_gen.aln
+;;; Verifies ext/ml/rt_qdecode.h, ext/ml/rt_qdecode_loop.h, lib/ml/serve_mods/gguf.aln and lib/ml/plan_mods/static_gen.aln
 ;;; (plus decode-sized PAGED_ATTN, which splits across KV heads, staying identical across thread counts):
 ;;;   1. QD_QUANTIZE emits exactly llama.cpp's reference GGUF blocks (quantize_row_q8_0_ref / q4_0_ref),
 ;;;      recomputed here in pure Alien (all-zero, outlier, and tie-heavy blocks included).

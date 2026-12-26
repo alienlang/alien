@@ -32,9 +32,9 @@
 
 ;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 69 ;; @opt-hot Batch 4 kernels.
 (def- opt-hot-specs () -> (list any)
-  (list (vec "lib/ml/cpu_emit.aln"
+  (list (vec "lib/ml/plan_mods/cpu_emit.aln"
              (list "ml.cpu_emit/all-ident-chars-p" "ml.cpu_emit/hex8" "ml.cpu_emit/sanitize-loop") t)
-        (vec "lib/ml/cpu_lower.aln"
+        (vec "lib/ml/plan_mods/cpu_lower.aln"
              (list "ml.cpu_lower/cpu-collect-refs" "ml.cpu_lower/cpu-memo-put-pairs"
                    "ml.cpu_lower/fused-fast-ok-p" "ml.cpu_lower/leading-rows" "ml.cpu_lower/ref-reg-digits") t)
         (vec "lib/ml/triton.aln" (list "ml.triton/compare-tile-f32-loop") t)
@@ -68,15 +68,15 @@
              (list "ml.recsys_serve_cli/no-ctl-path-loop" "ml.recsys_serve_cli/queued-to-reqs"
                    "ml.recsys_serve_cli/scale-splits")
              t)
-        (vec "lib/ml/llama3_serve.aln"
+        (vec "lib/ml/models_mods/llama3_serve.aln"
              (list "ml.llama3_serve/all-idle" "ml.llama3_serve/block-table-go" "ml.llama3_serve/same-len")
              t)
-        (vec "lib/ml/tp4_oai_server.aln"
+        (vec "lib/ml/models_mods/tp4_oai_server.aln"
              (list "ml.tp4_oai_server/earliest-stop" "ml.tp4_oai_server/gather-pf"
                    "ml.tp4_oai_server/pv-slice-go" "ml.tp4_oai_server/scatter-pf!"
                    "ml.tp4_oai_server/toks-in-vocab-p" "ml.tp4_oai_server/utf8-floor")
              nil)
-        (vec "lib/ml/tp4_awq_engine.aln"
+        (vec "lib/ml/models_mods/tp4_awq_engine.aln"
              (list "ml.tp4_awq_engine/compile-rev-chunks" "ml.tp4_awq_engine/pad0-go"
                    "ml.tp4_awq_engine/pure-decode-p" "ml.tp4_awq_engine/rev-onto"
                    "ml.tp4_awq_engine/segs-ntoks" "ml.tp4_awq_engine/split-rev")
@@ -728,7 +728,7 @@
        "               (f64= (car qi) 0.0) (not (f64= (cdr qi) (cdr qi))))\n"
        "        (progn (print \"M47_PRIV_OK\") 0) (error \"M47_Q_EDGE_FAIL\"))))"))
 
-;; Probe body testing live def- collect-rrs inside lib/ml/tp4_awq_engine.aln.
+;; Probe body testing live def- collect-rrs inside lib/ml/models_mods/tp4_awq_engine.aln.
 (def- awq-rrs-probe-body () -> str
   (cat "  (def- _m47-dups ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
        "    (if (fx>= i n) (reverse acc) (_m47-dups (fx+ i 1) n (cons (fx* 2 (fx+ 6 (fxmod i 64))) acc))))\n"
@@ -761,7 +761,7 @@
              (_w1 (write-file p-oai (oai-cli-probe-src)))
              (_w2 (write-file p-q (splice-priv-probe "lib/ml/recsys_core_mods/recsys_quant_overarch.aln" "ml.recsys_quant_overarch"
                                                      "m47-q-probe" (rqo-quantiles-probe-body))))
-             (_w3 (write-file p-r (splice-priv-probe "lib/ml/tp4_awq_engine.aln" "ml.tp4_awq_engine"
+             (_w3 (write-file p-r (splice-priv-probe "lib/ml/models_mods/tp4_awq_engine.aln" "ml.tp4_awq_engine"
                                                      "m47-rrs-probe" (awq-rrs-probe-body))))
              (jobs (list (vec "oai-o2" (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" p-oai "--run" "main") nil nil 240)
                          (vec "oai-o1" (list "./build/alien" "-O1" "--gc-size" "65536" "--lib-dir" "lib" "--file" p-oai "--run" "main") nil nil 240)

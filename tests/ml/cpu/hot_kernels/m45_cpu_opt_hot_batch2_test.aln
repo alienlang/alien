@@ -50,32 +50,32 @@
                    "ml.ops/shape-broadcasts-into-eq" "ml.ops/shape-has-zero-p"
                    "ml.ops/singleton-shape" "ml.ops/zero-strides")
              t)
-        (vec "lib/ml/fuse.aln"
+        (vec "lib/ml/plan_mods/fuse.aln"
              (list "ml.fuse/add-consumers-loop" "ml.fuse/cpu-hex-push"
                    "ml.fuse/list-i64-eq" "ml.fuse/mem-i64" "ml.fuse/prod-i64-loop")
              t)
-        (vec "lib/ml/fuse_rt.aln"
+        (vec "lib/ml/plan_mods/fuse_rt.aln"
              (list "ml.fuse_rt/i64-mem2-p" "ml.fuse_rt/tbe-hset-cap"
                    "ml.fuse_rt/tbe-hset-has-loop" "ml.fuse_rt/tbe-hset-put-loop!"
                    "ml.fuse_rt/tbe-mark-wh-loop" "ml.fuse_rt/tbe-omit-mask"
                    "ml.fuse_rt/tbe-split-wire-hset" "ml.fuse_rt/tbe-split-wire-sorted"
                    "ml.fuse_rt/tbe-wpos-mask" "ml.fuse_rt/tbe-wpos-scan")
              nil)
-        (vec "lib/ml/infer_engine.aln"
+        (vec "lib/ml/serve_mods/infer_engine.aln"
              (list "ml.infer_engine/rev" "ml.infer_engine/take-any-loop"
                    "ml.infer_engine/take-split-loop")
              nil)
         (vec "lib/ml/exec_rt.aln"
              (list "ml.exec_rt/cuda-hstu-toeplitz-idx" "ml.exec_rt/uniform-offsets-loop")
              nil)
-        (vec "lib/ml/trainer.aln"
+        (vec "lib/ml/train_mods/trainer.aln"
              (list "ml.trainer/iota-i64-vec-loop" "ml.trainer/total-batches-loop")
              nil)
-        (vec "lib/ml/alien_quant.aln"
+        (vec "lib/ml/train_mods/alien_quant.aln"
              (list "ml.alien_quant/agg-metrics" "ml.alien_quant/check-seq-lens-loop"
                    "ml.alien_quant/sum-f32-vec")
              t)
-        (vec "lib/ml/kv_pager.aln"
+        (vec "lib/ml/serve_mods/kv_pager.aln"
              (list "ml.kv_pager/emit-slot-run" "ml.kv_pager/hash120-mix-ints-ab"
                    "ml.kv_pager/lru-heap-build" "ml.kv_pager/lru-heap-sift-down"
                    "ml.kv_pager/same-segment-p")
@@ -640,10 +640,10 @@
          (_mk (chk "mkdir probe ml dir" (sh/mkdir-p ml-dir)))
          (rt-src (read-file "lib/ml/runtime.aln"))
          (rt-patched (s/replace-all rt-src "rt-hstu-attn-bwd)" "rt-hstu-attn-bwd make-rtsession)"))
-         (frt-src (read-file "lib/ml/fuse_rt.aln"))
+         (frt-src (read-file "lib/ml/plan_mods/fuse_rt.aln"))
          (frt-patched (s/replace-all frt-src "ml-plan-info)"
                         "ml-plan-info make-execstate plan-wire-ops tbe-hset-cap validate-all-tbe-entries-idx validate-tbe-uniq-idx check-multi-tbe-meta-aliasing tbe-mark-wh-loop tbe-wpos-scan tbe-run-inputs)"))
-         (eng-src (read-file "lib/ml/infer_engine.aln"))
+         (eng-src (read-file "lib/ml/serve_mods/infer_engine.aln"))
          (eng-patched (s/replace-all eng-src "infer-spec-generate!)"
                         "infer-spec-generate! make-inferenginerep inferenginerep-with-pager eng-with-pcur eng-with-reqs eng-reqs eng-grev build-batch-tokens batch-skips-logits-p sample-batch-row! decode-token preempt-and-retry! admit-waiting-reqs)"))
          (probe-path (sh/path-join tdir "probe.aln")))

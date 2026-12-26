@@ -2,7 +2,7 @@
 ;;; Run after tests/ml/ffi/dw_stream_ffi_test.aln has generated its nonempty shard; build with --link-exe and
 ;;; --link-lib alien_ml_rt (make test-dw-stream) and pass the shard path as the only argument. File and cancellation
 ;;; descriptors must not accumulate across sessions, and a forked child must not drive the parent's streams.
-;;; The RtFfiDwConfig / RtFfiDwBatch layouts are the public ext/ml/rt_ffi_api.h ones that lib/ml/data_ffi.aln uses.
+;;; The RtFfiDwConfig / RtFfiDwBatch layouts are the public ext/ml/rt_ffi_api.h ones that lib/ml/train_mods/data_ffi.aln uses.
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)

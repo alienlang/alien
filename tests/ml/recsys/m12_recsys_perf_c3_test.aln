@@ -276,7 +276,7 @@
     (let ((srcs (recsys-serve-sources (list "lib/ml/recsys_serve_mods/recsys_serve.aln") (map) nil)))
       (assert-true "recsys_serve.aln is among the scanned sources" (has-str-p srcs "lib/ml/recsys_serve_mods/recsys_serve.aln"))
       (assert-true "recsys_serve helper sub-modules are scanned" (fx> (assert-no-dyn srcs 0) 1)))
-    (assert-no-dyn (list "lib/ml/serve_pool.aln") 0)
+    (assert-no-dyn (list "lib/ml/serve_mods/serve_pool.aln") 0)
     (print (cat "[PASS] Gate 0: recsys_serve + serve_pool compile and run under --caps none --no-shake with 0 !dyn"
                 " (recsys_serve*.aln incl. helper sub-modules)"))
     t))

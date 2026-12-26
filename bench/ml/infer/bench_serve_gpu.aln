@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/infer/bench_serve_gpu.aln -- Interleaved A100 benchmark of GPU RecSys Serving v3 (lib/ml/serve_gpu.aln)
+;;; bench/ml/infer/bench_serve_gpu.aln -- Interleaved A100 benchmark of GPU RecSys Serving v3 (lib/ml/serve_mods/serve_gpu.aln)
 ;;; against PyTorch CUDA eager and torch.compile (mode="reduce-overhead").
 ;;;
 ;;; Workloads (identical bundles and requests, written once by bench/ml/infer/bench_serve_gpu_ref_pt.py):

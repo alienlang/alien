@@ -57,7 +57,7 @@
 
 ;; Verifies ml.plan_dcn_fuse and ml.cuda_dcn_fused pass --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((s1 (read-file "lib/ml/plan_dcn_fuse.aln"))
+  (let* ((s1 (read-file "lib/ml/plan_mods/plan_dcn_fuse.aln"))
          (s2 (read-file "lib/ml/cuda_rank_mods/cuda_dcn_fused.aln"))
          (probe (cat "(import ml.plan_dcn_fuse :as pdf)\n"
                      "(import ml.cuda_dcn_fused :as dcn)\n"

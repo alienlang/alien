@@ -584,7 +584,7 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Suite 3: Hostile .safetensors Parser Fuzzer (lib/ml/ckpt.aln)
+;; Suite 3: Hostile .safetensors Parser Fuzzer (lib/ml/train_mods/ckpt.aln)
 ;; ---------------------------------------------------------------------------
 
 ;; Writes a hostile .safetensors payload to tmpdir, loads via ckpt/safetensors-load, and asserts err.

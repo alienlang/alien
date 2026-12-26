@@ -58,11 +58,11 @@
                    "ml.eval_recsys/stream-gather-loop" "ml.eval_recsys/stream-prefix-loop"
                    "ml.eval_recsys/stream-scatter-loop")
              t)
-        (vec "lib/ml/gguf.aln"
+        (vec "lib/ml/serve_mods/gguf.aln"
              (list "ml.gguf/check-spans-disjoint" "ml.gguf/dims-numel" "ml.gguf/enc-dims!"
                    "ml.gguf/path-bytes-safe-p" "ml.gguf/perm-rows-fill" "ml.gguf/push-zeros!")
              nil)
-        (vec "lib/ml/parquet.aln" (list "ml.parquet/len-le-p" "ml.parquet/prep-args!") t)
+        (vec "lib/ml/train_mods/parquet.aln" (list "ml.parquet/len-le-p" "ml.parquet/prep-args!") t)
         (vec "lib/ml/quant.aln"
              (list "ml.quant/mode-compatible-p" "ml.quant/quant-packed-extents" "ml.quant/quant-run-mode")
              t)

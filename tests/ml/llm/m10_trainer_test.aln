@@ -1,8 +1,8 @@
 ;;; tests/ml/llm/m10_trainer_test.aln -- End-to-end verification suite for the production training pipeline
-;;; (lib/ml/trainer_core.aln + lib/ml/trainer.aln).
+;;; (lib/ml/train_mods/trainer_core.aln + lib/ml/train_mods/trainer.aln).
 ;;;
 ;;; Verifies:
-;;;   T1: --caps none purity probe on lib/ml/trainer_core.aln
+;;;   T1: --caps none purity probe on lib/ml/train_mods/trainer_core.aln
 ;;;   T2: All 5 LR schedulers, GradAccumState (accum=4 == full batch < 1e-5), EarlyStopState, manifests
 ;;;   T3: Multi-shard ALNDATA1 dataset (dense + jagged) + async double-buffered AlnDataLoader + seek
 ;;;   T4: Mixed-precision 'bf16 & 'fp16 training + synthetic Inf-grad injection (skip, scale/2, recover) + compiled plan
@@ -69,7 +69,7 @@
   (assert-allclose-loop label xs ys tol 0))
 
 ;; ---------------------------------------------------------------------------
-;; T1: Pure --caps none probe on lib/ml/trainer_core.aln
+;; T1: Pure --caps none probe on lib/ml/train_mods/trainer_core.aln
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles and executes a minimal --caps none probe importing ml.trainer_core.
@@ -96,7 +96,7 @@
                     t))))
          (_rm (sh/rm-rf tmpdir)))
     (if (eq (at res 0) 'ok)
-      (progn (print "  [OK] T1 --caps none purity probe on lib/ml/trainer_core.aln") t)
+      (progn (print "  [OK] T1 --caps none purity probe on lib/ml/train_mods/trainer_core.aln") t)
       (error (cat "T1 failed: " (str (at res 1)))))))
 
 ;; ---------------------------------------------------------------------------

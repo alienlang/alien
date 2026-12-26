@@ -38,9 +38,9 @@
 
 ## 2. Architectural Overview
 
-- `examples/ml/serve_llm.aln` (`--acr`, `acr_http`; `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/adapters` (gated), `/health`) -> Coordinator Actor (Submit/Cancel/Publish) -> `lib/ml/infer_openai.aln` codec (Section 3.5.3).
-- `lib/ml/infer_engine.aln` (Section 3.5): revision-grouped scheduler, ragged prefill + decode, Llama/GPT-2 adapter, snapshots; fed live weights by `examples/ml/rlvr_loop_demo.aln` (Section 3.6).
-- Engine dependencies: `lib/ml/kv_pager.aln` (Section 3.2), `lib/ml/sampling.aln` (Section 3.3), `lib/ml/spec_decode.aln` (Section 3.4), all over the runtime layer `lib/ml/quant.aln` + `lib/ml/triton.aln` (`deftile` Q4/Q8/paged PTX) + `ext/ml/rt_ops.h` / `alien_ml_rt` (Section 3.1).
+- `examples/ml/serve_llm.aln` (`--acr`, `acr_http`; `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/adapters` (gated), `/health`) -> Coordinator Actor (Submit/Cancel/Publish) -> `lib/ml/serve_mods/infer_openai.aln` codec (Section 3.5.3).
+- `lib/ml/serve_mods/infer_engine.aln` (Section 3.5): revision-grouped scheduler, ragged prefill + decode, Llama/GPT-2 adapter, snapshots; fed live weights by `examples/ml/rlvr_loop_demo.aln` (Section 3.6).
+- Engine dependencies: `lib/ml/serve_mods/kv_pager.aln` (Section 3.2), `lib/ml/sampling.aln` (Section 3.3), `lib/ml/serve_mods/spec_decode.aln` (Section 3.4), all over the runtime layer `lib/ml/quant.aln` + `lib/ml/triton.aln` (`deftile` Q4/Q8/paged PTX) + `ext/ml/rt_ops.h` / `alien_ml_rt` (Section 3.1).
 
 ## 3. Core Subsystem Designs
 
@@ -119,7 +119,7 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
 
 ### 3.2 Formally Verified PagedKV, `pager-fork-seq`, Leaf-Only Radix Cache & Formal Proofs (`kv_pager.aln`, `verify_paged_kv.aln`, `verify_infer.aln`)
 
-**Logical state (`KvPagerState` in `lib/ml/kv_pager.aln`, `--caps none`, `0 !dyn`)**:
+**Logical state (`KvPagerState` in `lib/ml/serve_mods/kv_pager.aln`, `--caps none`, `0 !dyn`)**:
 
 - `cfg`: `PagedKvConfig(num_blocks, block_size, max_blocks_per_seq)`; `tick`: `i64` monotonic LRU clock.
 - `free_list`: `(list i64)` strictly distinct block IDs in `[0, num_blocks - 1]` with `seq_refs == 0 && radix_ref == 0`.
@@ -256,7 +256,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
 
 #### 3.5.3 OpenAI-Subset Codec (`infer_openai.aln`) & ACR Coordinator Server (`examples/ml/serve_llm.aln`)
 
-- **`lib/ml/infer_openai.aln`** (`--caps none`, `0 !dyn`) supports (rejecting unsupported fields like `n > 1` or `logprobs` with a structured `400` JSON error):
+- **`lib/ml/serve_mods/infer_openai.aln`** (`--caps none`, `0 !dyn`) supports (rejecting unsupported fields like `n > 1` or `logprobs` with a structured `400` JSON error):
   - `POST /v1/chat/completions` (`model`, `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `stop`, `seed`, `stream`, `stream_options.include_usage`, `response_format: {type: "json_object"}`, optional `adapter_id`); `POST /v1/completions` (`model`, `prompt`, same sampling/stream fields); `GET /v1/models`, `GET /health`.
   - `POST /v1/adapters`: disabled by default; enabled ONLY with `--allow-adapter-api --adapter-dir <dir>`, rejecting `..` and symlink/absolute escapes outside `<dir>`, and validating all tensor shapes before publishing.
   - **Stop-string trailing byte buffer**: holds up to `max_stop_bytes - 1` trailing UTF-8 bytes (never splitting a multi-byte sequence) before emitting SSE deltas, so multi-token stop strings never leak partially; matched stop text is stripped while `completion_tokens` counts all generated tokens.
@@ -286,9 +286,9 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
 
 - **Wave 1 (3 parallel agents, zero cross-dependencies)**:
   - **M9-A (`wt-m9-rt-quant`)**: `ext/ml/rt_common.h`, `ext/ml/rt_ops.h`, `ext/ml/alien_ml_rt.c`, `lib/ml/runtime.aln`, `lib/ml/quant.aln`, `lib/ml/triton.aln` (add `tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`), `tests/ml/cpu/m9_quant_paged_test.aln`.
-  - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/kv_pager.aln`, `lib/ml/gpu_mods/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/gpu_mods/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/core/m9_formal_infer_test.aln`.
-  - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/spec_decode.aln` (decoupled `ModelStepper` callback), `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
-- **Wave 2 (after Wave 1 merges to `origin/main`)**: **M9-D (`wt-m9-engine-serve`)**: `lib/ml/infer_engine.aln`, `lib/ml/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/llm/serving/m9_serve_e2e_test.aln`.
+  - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/serve_mods/kv_pager.aln`, `lib/ml/gpu_mods/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/gpu_mods/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/core/m9_formal_infer_test.aln`.
+  - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/serve_mods/spec_decode.aln` (decoupled `ModelStepper` callback), `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
+- **Wave 2 (after Wave 1 merges to `origin/main`)**: **M9-D (`wt-m9-engine-serve`)**: `lib/ml/serve_mods/infer_engine.aln`, `lib/ml/serve_mods/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/llm/serving/m9_serve_e2e_test.aln`.
 - **Wave 3 (after M9-D merges to `origin/main`)**: **M9-E (`wt-m9-rlvr-bench`)**: `examples/ml/rlvr_loop_demo.aln`, `bench/ml/bench_infer.aln`, `tests/ml/llm/m9_rlvr_e2e_test.aln`, `tests/ml/run_ml_tests.aln` (wire `m9` + extend `verify` JSON cert to 7 formal modules, `>= 157` Lean 4 `0 sorry` theorems).
 
 ## 5. Verification Gates & Measurable Acceptance Criteria
@@ -333,7 +333,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
 (def quant-free-weight! ((sess RtSession) (qw QuantWeight)) -> (pair sym any) (!io !fs !net !try))
 ```
 
-### A.3 `lib/ml/kv_pager.aln` (M9-B -> M9-D, M9-E)
+### A.3 `lib/ml/serve_mods/kv_pager.aln` (M9-B -> M9-D, M9-E)
 
 ```lisp
 (struct CacheNamespace (weight-ver i64) (adapter-id str) (adapter-ver i64) (quant-mode sym))
@@ -353,7 +353,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
 (def pager-check-invariants ((st KvPagerState)) -> (pair sym any))
 ```
 
-### A.4 `lib/ml/sampling.aln` & `lib/ml/spec_decode.aln` (M9-C -> M9-D, M9-E)
+### A.4 `lib/ml/sampling.aln` & `lib/ml/serve_mods/spec_decode.aln` (M9-C -> M9-D, M9-E)
 
 ```lisp
 (struct SamplingConfig (temperature f64) (top-k i64) (top-p f64) (min-p f64) (rep-penalty f64) (freq-penalty f64) (pres-penalty f64) (seed i64) (eos-ids (list i64)) (stop-strings (list str)))
@@ -372,7 +372,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
                                 (gram (? GrammarState)) (k-draft i64) (max-new i64)) -> (pair sym any) !e)
 ```
 
-### A.5 `lib/ml/infer_model.aln` & `lib/ml/infer_engine.aln` (M9-D -> M9-E)
+### A.5 `lib/ml/serve_mods/infer_model.aln` & `lib/ml/serve_mods/infer_engine.aln` (M9-D -> M9-E)
 
 ```lisp
 (struct InferModelConfig (arch sym) (n-layers i64) (n-heads i64) (n-kv-heads i64) (d-model i64) (head-dim i64) (d-ff i64) (vocab-size i64) (max-seq-len i64) (norm-eps f64) (rope-theta f64) (bos-id i64) (eos-ids (list i64)) (tie-embeddings bool))

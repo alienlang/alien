@@ -69,7 +69,7 @@
                    "ml.gpu_bank_check/seen-word-p" "ml.gpu_bank_check/sync-map-if"
                    "ml.gpu_bank_check/sync-map-loop" "ml.gpu_bank_check/sync-map-simple")
              nil)
-        (vec "lib/ml/ckpt.aln"
+        (vec "lib/ml/train_mods/ckpt.aln"
              (list "ml.ckpt/hash-f32-span" "ml.ckpt/hash-f64-span" "ml.ckpt/pack-f32-pvec"
                    "ml.ckpt/pack-f64-pvec" "ml.ckpt/pack-i64-pvec"
                    "ml.ckpt/unpack-f32-vals" "ml.ckpt/unpack-f64-vals")

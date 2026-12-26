@@ -525,7 +525,7 @@ The mock driver in `ext/ml/mock_libcuda.c` models these rules (recorded nodes, r
 
 ### Compiled sparse updates (`ml-compile-fast-tbe!`)
 
-On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to compile a graph and append one in-place, round-to-nearest `TBE_BWD_ADAGRAD` update:
+On CUDA, [`ml.fuse_rt`](../lib/ml/plan_mods/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to compile a graph and append one in-place, round-to-nearest `TBE_BWD_ADAGRAD` update:
 
 - A `TbeUpdate` from [`ml.cuda_fuse_recsys`](../lib/ml/cuda_recsys_mods/cuda_fuse_recsys.aln) names the pooled-gradient output and sparse metadata inputs by zero-based position, plus optimizer scalars and pooling mode.
 - Pass the resident table and `f32` accumulator handles at compile time, and pass resident inputs (including the original table tensor in its input position) on each `ml-exec-compiled!` call; neither state handle may be aliased, replaced, or donated.
@@ -533,7 +533,7 @@ On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to
 
 ### Weight-only FP8 for RecSys (`ml.fp8`)
 
-[`ml.fp8`](../lib/ml/fp8.aln) packs an FP32 table or projection into E4M3FN bytes `[rows, cols]` plus one FP32 scale per row (`rows * (cols + 4)` bytes, approaching 4× smaller than FP32 and 2× smaller than BF16):
+[`ml.fp8`](../lib/ml/train_mods/fp8.aln) packs an FP32 table or projection into E4M3FN bytes `[rows, cols]` plus one FP32 scale per row (`rows * (cols + 4)` bytes, approaching 4× smaller than FP32 and 2× smaller than BF16):
 
 - **APIs & wire token**: call `fp8/rt-pack` once, then `fp8/rt-tbe-fwd` (sum or mean pooling) or `fp8/rt-qgemm` (`A[M,K] @ W[N,K]^T`, FP32/BF16 activations -> FP32 output); `fp8/qgemm-plan-line` and `fp8/tbe-plan-line` emit `PLAN_CREATE` ops. Wire token: `fp8` (aliases `e4m3`, `e4m3fn`).
 - **Numerics**: rounds ties to even, preserves signed zero and NaN, and saturates to ±448 (including infinities). By default, all devices dequantize weights and accumulate in FP32 without converting activations to FP8 (CPU and portable CUDA can differ in reduction order).
@@ -948,7 +948,7 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
   - *Capabilities*: Automatic CUDA pointwise/view fusion, in-place buffer aliasing, activation checkpointing, multi-stream overlap, monotonic/safe CUDA Graph lifecycle, 64-bit grid-stride HBM2e kernels, 32k handle slots, and 4 GiB chunked streaming upload/download.
 - **RecSys v2, Flash-HSTU, CPU TBE & 4-GPU NCCL**:
   - *C11 headers*: `rt_cuda_recsys.h`, `rt_cuda_recsys_v2.h` (25 kernels), `rt_nccl_p2p.h`, `rt_tbe_ops.h`, `rt_hstu_ops.h`
-  - *Alien*: [`cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_v2.aln), [`dist_4gpu.aln`](../lib/ml/dist_4gpu.aln), [`recsys_sharded_4gpu.aln`](../lib/ml/recsys_core_mods/recsys_sharded_4gpu.aln), [`tbe.aln`](../lib/ml/recsys_core_mods/tbe.aln), [`flash_hstu.aln`](../lib/ml/recsys_core_mods/flash_hstu.aln)
+  - *Alien*: [`cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_v2.aln), [`dist_4gpu.aln`](../lib/ml/train_mods/dist_4gpu.aln), [`recsys_sharded_4gpu.aln`](../lib/ml/recsys_core_mods/recsys_sharded_4gpu.aln), [`tbe.aln`](../lib/ml/recsys_core_mods/tbe.aln), [`flash_hstu.aln`](../lib/ml/recsys_core_mods/flash_hstu.aln)
   - *Capabilities*: Mixed-precision BF16/F16 RecSys v2, deterministic TBE backward (`SET_DETERMINISTIC`), 4-GPU NCCL P2P / 1F1B / AllToAll sharded DLRM, jagged Flash-HSTU, and CPU INT8/INT4 quantized TBE + bucketed DDP.
 
 ### Measured NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
@@ -1090,7 +1090,7 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
     p50 [`1,869 -> 2,848 ms`], ITL p99/p99.9 [`97.3/97.8 -> 109.9/112.2 ms`], and E2EL
     [`10,421 -> 10,687 ms`] to win TTFT p99 and TPOT p50, with `--pf-mode aged-srpf` still selectable;
     SGLang leads only `C=32` raw ITL p99 at `75.35 ms` [`0.69x`]).
-- **TP4 OpenAI server API & launcher ([`lib/ml/tp4_oai_server.aln`](../lib/ml/tp4_oai_server.aln), [`tools/scripts/alien-ml-serve.aln`](../tools/scripts/alien-ml-serve.aln)):**
+- **TP4 OpenAI server API & launcher ([`lib/ml/models_mods/tp4_oai_server.aln`](../lib/ml/models_mods/tp4_oai_server.aln), [`tools/scripts/alien-ml-serve.aln`](../tools/scripts/alien-ml-serve.aln)):**
   - `stop` strings (up to `64`) are enforced on the host for streaming and non-streaming requests: nothing after the stop is emitted, the request finishes with `finish_reason: "stop"`, and its KV blocks are released at once.
   - `max_completion_tokens` is accepted and preferred over `max_tokens`, and chat `message.content` accepts OpenAI text-part arrays (non-text parts are rejected with HTTP `400`).
   - Under KV pressure the scheduler preempts the newest running request (LIFO, recompute on requeue with its generated tokens kept), so `max-seqs * max-ctx > nblocks * 16` deployments never stall; a single request larger than the whole pool finishes with `"length"`.
@@ -1311,7 +1311,7 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` CPU inference), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
   - **LLM serving, PagedAttention & multi-GPU scale serving (17)**:
     - `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `tp4_qwen3_engine.aln`, `serve_gpu.aln`, `serve_gpu_pack.aln`, `serve_plan_fuse.aln`, `serve_pool.aln`, `serve_quant.aln`.
-    - Model auto-detection: [`model_detect.aln`](../lib/ml/model_detect.aln) maps a HuggingFace or local
+    - Model auto-detection: [`model_detect.aln`](../lib/ml/serve_mods/model_detect.aln) maps a HuggingFace or local
       model directory to its family, weight format, exact shard set and bytes, minimum TP degree and
       matching serving engine, failing closed with `res/Err` (tested by
       [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln),

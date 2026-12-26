@@ -895,7 +895,7 @@
       (if (fx> n-cse n-vg)
         (print (cat "  [NOTE] Gate 5: erl/cse-outputs leaves tag-leaf wrapped forward ops unmerged (raw="
                     (str n-raw) " cse=" (str n-cse) " vg=" (str n-vg)
-                    "); unwrap 'tag-leaf in lib/ml/exec_rt_lower.aln cse-node to reach exact " (str n-vg) "\n"))
+                    "); unwrap 'tag-leaf in lib/ml/plan_mods/exec_rt_lower.aln cse-node to reach exact " (str n-vg) "\n"))
         (assert-eq "erl/cse-outputs matches value-and-grad exactly" n-vg n-cse))
       (assert-f32-bit-exact "cse loss exact"
                             (list-to-f32 (ok! "dl cl" (xrt/ml-to-host-list! cpu-sess (at oc 0))))

@@ -1046,7 +1046,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 
 **DELETE** (1,536 lines). Anchor: `refCount_pos_mem` at line 741.
 
-- Target: `lib/ml/tp4_oai_server.aln`.
+- Target: `lib/ml/models_mods/tp4_oai_server.aln`.
 - Existing check: `tests/ml/llm/multi_gpu/m15_tp4_oai_hardening_test.aln`.
 - Abort and KV ownership cases exist. Generate admit, preempt, cancel and resume histories against a page
   ledger; require no duplicate owner, restored credits and unchanged surviving tokens.
@@ -1057,7 +1057,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 
 **DELETE** (566 lines). Anchor: `spec_loop_eq_seq_decode` at line 295.
 
-- Target: `lib/ml/spec_decode.aln`.
+- Target: `lib/ml/serve_mods/spec_decode.aln`.
 - Existing check: `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
 - Sampling cases exist. Enumerate short finite proposal/target distributions with zero masses, ties and every
   acceptance cutoff; compare exact output frequencies to target mass and greedy output to serial decoding.
@@ -1126,7 +1126,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 
 - Target: `ext/ml/serve/as_plan_leaves.aln`.
 - Existing check: `tests/ml/llm/m40_serve_cuda_pure_aln_test.aln`.
-- Checkpoints and memory guards are adjacent. For shipped TP partitioning in `lib/ml/tp4_awq_engine.aln`,
+- Checkpoints and memory guards are adjacent. For shipped TP partitioning in `lib/ml/models_mods/tp4_awq_engine.aln`,
   reconstruct full rows from rank slices, compare byte totals with an independent layout and reject
   indivisible shapes. Do not infer multi-rank support from single-rank validation.
 - References: `verify-ml`; `docs/designs/compiler/lean-provenance-audit.md:179`;

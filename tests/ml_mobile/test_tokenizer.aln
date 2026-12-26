@@ -7,7 +7,7 @@
 ;;;   1. Pinned Unicode table generator freshness (bench/ml_mobile/gen_unicode_table.aln --check).
 ;;;   2. Pre-tokenizer piece-split expectations for Families 1 (Llama 3), 2 (Qwen2/3) and 3 (SmolLM2),
 ;;;      including contractions, digit splitting (1..3 vs 1), whitespace/newlines, multi-script UTF-8,
-;;;      and invalid UTF-8 bytes, plus ASCII parity with lib/ml/llama3_tokenizer.aln.
+;;;      and invalid UTF-8 bytes, plus ASCII parity with lib/ml/models_mods/llama3_tokenizer.aln.
 ;;;   3. Bit-exact parity between C ampk_tokenize and pure Alien lib/ml_mobile/ref_tok.aln across:
 ;;;      - Family 1/2/3 full 831-range Unicode tables, leftmost-first BPE tie-breaking ("aaa"),
 ;;;      - Special-token trie longest-match, overlapping prefixes ("<|" vs "<|a|>" on "<|z|>"),
@@ -185,7 +185,7 @@
         (progn (print-err (cat "[FAIL] tokenizer expectation: " (at c 0)))
                (fx+ 1 (check-exp-loop (cdr cs))))))))
 
-;; ASCII parity check against lib/ml/llama3_tokenizer.aln (Section 7.8: ASCII text only).
+;; ASCII parity check against lib/ml/models_mods/llama3_tokenizer.aln (Section 7.8: ASCII text only).
 ;; Builds a matching RefTok from l3tok-make-synthetic's exact token table (256 bytes + 5 specials)
 ;; and asserts identical token-id sequences on ASCII inputs.
 (def- check-l3-ascii-parity ((r1 rt/RefTok)) -> i64 !io
@@ -196,8 +196,8 @@
                         "<|begin_of_text|>Hi there!<|eot_id|>"))
          (ok (and (not (null r1)) (l3-parity-loop l3t r-l3 samples))))
     (if ok
-      (progn (print "[PASS] tokenizer ASCII parity with lib/ml/llama3_tokenizer.aln") 0)
-      (progn (print-err "[FAIL] tokenizer ASCII parity with lib/ml/llama3_tokenizer.aln") 1))))
+      (progn (print "[PASS] tokenizer ASCII parity with lib/ml/models_mods/llama3_tokenizer.aln") 0)
+      (progn (print-err "[FAIL] tokenizer ASCII parity with lib/ml/models_mods/llama3_tokenizer.aln") 1))))
 
 ;; Extract (bytes . is-special) vocab list from l3tok-make-synthetic.
 (def- l3-vocab-list ((l3t any) (i i64) (n i64) (acc (list (pair str bool)))) -> (list (pair str bool))
@@ -207,7 +207,7 @@
           (s (l3/l3tok-decode-id l3t i)))
       (l3-vocab-list l3t (fx+ i 1) n (cons (cons s sp) acc)))))
 
-;; Check each ASCII sample produces identical token IDs on both lib/ml/llama3_tokenizer and ref_tok.
+;; Check each ASCII sample produces identical token IDs on both lib/ml/models_mods/llama3_tokenizer and ref_tok.
 (def- l3-parity-loop ((l3t any) (r-l3 rt/RefTok) (ss (list str))) -> bool
   (if (null ss)
     t

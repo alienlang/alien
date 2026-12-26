@@ -2,7 +2,7 @@
 ;;; RecSys E2E Pipeline verification test.
 ;;;
 ;;; Verifies:
-;;;   1. Pure --caps none --no-shake probe on lib/ml/soak_chaos.aln
+;;;   1. Pure --caps none --no-shake probe on lib/ml/train_mods/soak_chaos.aln
 ;;;   2. Closed-loop RecSys E2E pipeline: synthetic Parquet/ALNDATA1 ingest -> DLRM/TBE/HSTU
 ;;;      training steps -> .safetensors checkpoint export + SHA-256 verification + bit-exact
 ;;;      weights resume -> Serving v2 hot-reload and inference parity
@@ -63,7 +63,7 @@
     (assert-true (cat "caps-none compile failed: " (at cr 2)) (fx= (at cr 0) 0))
     (let ((rr (sh/exec-timeout 15 nil (list probe-bin) "")))
       (assert-true (cat "caps-none run failed: " (at rr 2)) (fx= (at rr 0) 0))
-      (print "  [PASS] pure --caps none --no-shake probe on lib/ml/soak_chaos.aln")
+      (print "  [PASS] pure --caps none --no-shake probe on lib/ml/train_mods/soak_chaos.aln")
       t)))
 
 ;; Runs all CR4-W3 gates inside a guaranteed temp-dir and daemon-reap boundary.

@@ -84,7 +84,7 @@
 
 ;; Compiles and runs a --caps none program exercising the pure ANN references.
 (def test-caps-none! (tmpdir) (!io !fs !fs-ro !exec)
-  (print "[Gate 1] --caps none probe of lib/ml/ann.aln...")
+  (print "[Gate 1] --caps none probe of lib/ml/train_mods/ann.aln...")
   (let* ((src (sh/path-join tmpdir "ann_caps_probe.aln"))
          (bin (sh/path-join tmpdir "ann_caps_probe"))
          (code (cat "(import ml.ann :as ann)\n"

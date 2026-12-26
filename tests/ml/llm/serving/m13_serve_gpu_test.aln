@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/llm
-;;; tests/ml/llm/serving/m13_serve_gpu_test.aln -- GPU RecSys Serving v3 (lib/ml/serve_gpu.aln) gates.
+;;; tests/ml/llm/serving/m13_serve_gpu_test.aln -- GPU RecSys Serving v3 (lib/ml/serve_mods/serve_gpu.aln) gates.
 ;;;
 ;;;   0. Pure: bucket routing, fused-CSR packing (wire == parsed bytes, shifted offsets, empty padded bags),
 ;;;      HSTU jagged packing, plan legalization (CONCAT2 / REDUCE_AXIS / row broadcast / TBE_QUANT_FWD),
@@ -375,7 +375,7 @@
          (bf (sg/f32-raw-to-bf16 raw)))
     (check "bf16 matches bin_codec RNE" (bf16-match-p xs bf 0))
     (check "plan info" (equal (sg/parse-plan-info "ops=9 cgraph=1 replays=12 captures=1 arena_bytes=0") (cons 1 12)))
-    (check "zero !dyn in serve_gpu.aln code" (no-dyn-p (strx/split-lines (read-file "lib/ml/serve_gpu.aln"))))
+    (check "zero !dyn in serve_gpu.aln code" (no-dyn-p (strx/split-lines (read-file "lib/ml/serve_mods/serve_gpu.aln"))))
     (print "  [PASS] bf16 RNE, PLAN_INFO parsing, zero !dyn")
     t))
 
