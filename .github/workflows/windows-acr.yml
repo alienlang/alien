@@ -2,6 +2,7 @@
 #
 # cross-build  bootstraps the toolchain and emits every test as COFF at -O1 and -O2 through the public
 #              `build/alien --acr --target x86-64-pc-windows-msvc` CLI, plus the runner and a file test as stock Windows programs.
+#              A separate test-only builder (tests/acr/win64/win64_acr_build.aln) emits the instrumented objects.
 # native       links with the Windows SDK and runs win64_acr_live.exe, for both optimization levels and both
 #              supported link recipes: link.exe without a CRT, and lld-link with the static console CRT.
 #
@@ -37,16 +38,23 @@ jobs:
           cc -O3 -std=c11 -Wall -Wextra -o build/stage0_vm tools/bootstrap/stage0_vm.c -lm
           build/stage0_vm --bootstrap build/xa_compiler_all.aln build/alien-compiler
           make NO_CACHE=1 COMPILER=build/alien-compiler build/alien
+      - name: Build the instrumented-object builder
+        run: |
+          set -euo pipefail
+          cat build/xa_compiler_all.aln tests/acr/win64/win64_acr_build.aln > build/win64_acr_build_all.aln
+          build/alien-compiler --call xa-compile-air-m4b-elf-packed \
+            --aln-file-arg build/win64_acr_build_all.aln --out-elf build/win64-acr-build
       - name: Emit COFF objects via public CLI
         run: |
           set -euo pipefail
-          mkdir -p stage/o1 stage/o2
+          mkdir -p stage/o1 stage/o2 build/expanded
           # Full literal paths: check-test-hygiene.aln fails when one of them does not exist.
           sources=(
             tests/acr/win64/win64_fiber_abi.aln
             tests/acr/win64/win64_wait_races.aln
             tests/acr/win64/win64_dirty_cancel.aln
             tests/acr/win64/win64_msg_memory.aln
+            tests/acr/win64/win64_fault_paths.aln
             tests/acr/win64/win64_winsock_reactor.aln
             tests/acr/t01_basic_ping_pong.aln
             tests/acr/t02_cpu_hog_fairness.aln
@@ -67,6 +75,22 @@ jobs:
             for opt in 1 2; do
               build/alien --acr --target x86-64-pc-windows-msvc "-O$opt" --gc-size 65536 --lib-dir lib --lib-dir tests/acr \
                 --file "$src" --out-obj "stage/o$opt/$name.obj"
+            done
+          done
+          # The same programs with one fault or detector inside the runtime: see win64_acr_build.aln.
+          injected=(
+            win64_fiber_abi:{shadow,sentinel,spurious,race,highword,shadow-control,sentinel-control}
+            win64_wait_races:{spurious,race,highword}
+            win64_fault_paths:{shadow,release,entry,fiber,thread,convert,clock}
+          )
+          for item in "${injected[@]}"; do
+            name=${item%%:*} fault=${item#*:}
+            # The builder takes one file, so resolve imports first.
+            build/alien --lib-dir lib --lib-dir tests/acr --expand-macros \
+              --file "tests/acr/win64/$name.aln" --out "build/expanded/$name.aln"
+            for opt in 1 2; do
+              build/win64-acr-build --call xa-acr-win64-inject-build -- --inject "$fault" \
+                --file "build/expanded/$name.aln" --out-obj "stage/o$opt/$name-$fault.obj" "-O$opt"
             done
           done
           build/alien --target win64 --lib-dir lib --lib-dir tests/acr \

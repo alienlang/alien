@@ -277,8 +277,9 @@
     (sys-unlink keep)
     (if (equal all "") n (error all))))
 
-;; Run them on one actor. A monitor notice carries no message, so forward the text of a failure.
+;; Run them on one actor, once it is monitored. A monitor notice carries no message, so forward the text of a failure.
 (def- file-actor ((parent pid) (dir str) (links (? str))) (!io !fs !actors !try !dyn)
+  (check "file actor start" (equal (recv-timeout 20000) (cons 'ok 'go)))
   (let ((r (xa-try (lambda () (file-checks dir links)))))
     (send parent (list (if (eq (at r 0) 'ok) 'filed 'failed) (at r 1)))))
 
@@ -303,7 +304,7 @@
 ;; File work and pings share one scheduler. A blocking call on it would leave the ping count low.
 (def- run-files ((dir str) (links (? str))) -> i64 (!io !fs !actors !try !dyn)
   (let* ((me (self)) (peer (spawn pong nil)) (ping (spawn ping-until (list me peer 0)))
-         (worker (spawn file-actor (list me dir links))) (_m (monitor worker)) (done (next "file checks" 120000)))
+         (worker (spawn file-actor (list me dir links))) (_m (monitor worker)) (_g (send worker 'go)) (done (next "file checks" 120000)))
     (check (cat "file checks: " (format-sexp done)) (equal done (list 'filed 5)))
     (check "file actor exit" (equal (next "file actor" 5000) (list 'down worker 'normal)))
     (spawn-writers me dir 0 24)

@@ -215,6 +215,9 @@
     (xa-acr-win-patch base "rt_b_error" "rt_w2s_error_uncaught" '("rt_w2s_error_join_fatal"))
     (xa-acr-win-rewrite-req base "rt_w1s_old_map_to"
       '(((call "rt_w1s_mmap_or_drain" sz) . (call "rt_acr_win_old_map" sz))))
+    (xa-acr-win-rewrite-req base "rt_w1s_old_trim"
+      '(((sys-void munmap (+ new_old keep) (- new_sz keep)) .
+          (call-void "rt_acr_win_decommit" (+ new_old keep) (- new_sz keep)))))
     (xa-acr-win-rewrite-req base "rt_w1s_fut_drain_final"
       '(((sys-void munmap m bytes) . (call-void "rt_w2p_xf_blk_release" m bytes))
         ((sys-void munmap blk bsz) . (call-void "rt_w2p_xf_blk_release" blk bsz))))

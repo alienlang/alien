@@ -1190,8 +1190,6 @@ ret)) (let ((own i64 (+ tc 130816))) (if (!= (@l (+ tc 122888) 0) act) (progn (c
              (copy i64 (call "rt_w2p_cap_copy_one" root ns hp os ob young memo bump dst)))
         (if (or (== copy -1) (== copy -3)) (ret copy))
         (while (u< scan (@l bump 0)) ,(xa-acr-win-heap-capture-scan)) (ret copy)))
-    (routine "rt_acr_win_decommit" ((p i64) (n i64)) -> (i64) (attrs noguard)
-      (ret (zext i64 (trunc i32 (call-ext-raw "VirtualFree" 0 p n 16384)))))
     (routine "rt_acr_win_copy_capture" ((fn val) (dst i64)) -> (val i64) (attrs noguard)
       (let* ((root i64 (val->i64 fn)) (obj i64 (- root 4)) (own i64 (+ dst 130816))
              (ns i64 (tc-load nursery-start)) (hp i64 (hp-get)) (os i64 (tc-load old-start))
@@ -1211,9 +1209,7 @@ ret)) (let ((own i64 (+ tc 130816))) (if (!= (@l (+ tc 122888) 0) act) (progn (c
               (if (or (== copy -1) (== copy -3)) (ret (nil) copy))
               (let* ((end i64 (@l bump 0)) (keep i64 (and (+ (- end base) 4095) -4096)))
                 (if (< keep 4096) (set! keep 4096))
-                (if (and (u< keep bytes)
-                         (== (call "rt_acr_win_decommit" (+ base keep) (- bytes keep)) 0))
-                  (call-void "rt_pal_exit" 125))
+                (if (u< keep bytes) (call-void "rt_acr_win_decommit" (+ base keep) (- bytes keep)))
                 (@s dst 40 base) (@s dst 48 (+ base keep)) (@s dst 56 end)
                 (ret (i64->val copy) 0)))))))))
 
@@ -1289,11 +1285,14 @@ if (== mem 0) 0 1))))")))
 
 ;; An old space must enter the ledger however the stock allocator came to map it: rt_acr_old_free
 ;; rejects any other base. Native main has no ledger and keeps the plain reservation.
+;; rt_acr_win_decommit gives back a page-aligned tail. Only its base can release a reservation, so the range stays owned.
 (def- xa-acr-win-heap-old-map ()
   (xa-acr-rt-core-expand
     (xa-std-parse-lisp
-"(routine \"rt_acr_win_old_map\" ((sz i64)) -> (i64) (attrs noguard) (let* ((tc i64 (tc-load base)) (own
-i64 (+ tc 130816)) (off i64 80) (bytes i64 (and (+ sz 4095) -4096))) (if (!= (@l own 0) tc) (ret (call
+"(routine \"rt_acr_win_decommit\" ((p i64) (n i64)) -> () (attrs noguard) (if (== (trunc i32 (call-ext-raw
+\"VirtualFree\" 0 p n 16384)) (trunc i32 0)) (call-void \"rt_pal_exit\" 125))) (routine
+\"rt_acr_win_old_map\" ((sz i64)) -> (i64) (attrs noguard) (let* ((tc i64 (tc-load base)) (own i64 (+ tc
+130816)) (off i64 80) (bytes i64 (and (+ sz 4095) -4096))) (if (!= (@l own 0) tc) (ret (call
 \"rt_pal_mmap_anon_raw\" sz))) (if (or (<= sz 0) (<= bytes 0)) (ret 0)) (while (< off 128) (if (== (@l (+
 own off) 0) 0) (let ((p i64 (call \"rt_pal_mmap_anon_raw\" bytes))) (if (<= p 0) (ret 0)) (@s (+ own off)
 0 p) (@s (+ own off) 8 bytes) (ret p))) (set! off (+ off 16))) (ret 0)))")))
@@ -1392,7 +1391,7 @@ cap_hint 4119) -4096)) (m i64 0) (k i64 1)) (if (== bytes 4096) (progn (@spin lk
     (cat "rt_acr_win_reserve:ii:i rt_acr_win_release:i: rt_acr_win_free_tc:i: rt_acr_win_alloc_tc::i "
       "rt_acr_init_tc:iii: rt_acr_alloc_actor_region:ii:i rt_acr_win_charge:i:i rt_acr_win_refund:i: "
       "rt_acr_win_launch:i:i rt_acr_win_rollback_launch:ii: rt_acr_free_actor_region:i: rt_acr_old_alloc:i:i rt_acr_old_free:iii: "
-      "rt_acr_win_decommit:ii:i rt_acr_win_capture_graph:iiii:i rt_acr_win_copy_capture:vi:vi "
+      "rt_acr_win_capture_graph:iiii:i rt_acr_win_copy_capture:vi:vi "
       "rt_acr_win_nursery_target:iiii:i rt_acr_win_can_swap:ii:i rt_acr_win_swap_nursery:ii: "
       "rt_acr_nursery_grow:iiii:i rt_acr_nursery_unspill:: "
       "rt_acr_win_gc_grow:iiii:i rt_acr_win_adopt_nursery:ii: rt_acr_gc_run:: rt_acr_win_gc_run::")))

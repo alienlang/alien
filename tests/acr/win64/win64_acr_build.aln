@@ -1,0 +1,256 @@
+;;; tests/acr/win64/win64_acr_build.aln -- Builder of instrumented objects for the native Windows ACR live suite.
+;;; Ordinary objects come from the public CLI, `alien --acr --target x86-64-pc-windows-msvc`. This builder adds one fault or
+;;; detector to the runtime of a program, and cannot build one without.
+;;; Not a program: append it to build/xa_compiler_all.aln and compile the pair with build/alien-compiler.
+;;; No release tool links this file, so no command line or environment setting can reach these faults.
+;;;
+;;; `--inject <name>` as the first two arguments rewrites the verified code units after lowering, then encodes them with
+;;; the production COFF writer. Only call targets change: every fault enters through the instructions that ship.
+;;; To add a fault, list it here and give it a clause in xa-wai-units. One that needs other runtime source also selects its
+;;; manifest in xa-acr-win64-inject-build.
+;;;   shadow    software shadow stack per TC. Each routine must return, by its own ret, to the caller that called it
+;;;   sentinel  distinct GPR, XMM, MXCSR and x87 control values around each fiber switch, plus the TIB stack bounds
+;;;   spurious  half of all address waits return at once, the rest after at most 2 ms
+;;;   race      a 1 ms pause between the last predicate check and every other address wait, and before every other wake
+;;;   highword  every worker and main-mailbox sequence step changes only bits 32 and up
+;;;   release   any VirtualFree that Windows refuses, such as one of an interior or already released address
+;;;   entry     every fifth actor fiber fails its first stack validation
+;;;   fiber     every fifth CreateFiberEx fails
+;;;   thread    the third CreateThread fails, once
+;;;   convert   the second ConvertThreadToFiberEx fails, once
+;;;   clock     QueryPerformanceFrequency fails
+;;;   shadow-control, sentinel-control   the same detectors on a runtime that abandons a frame, or that restores the wrong
+;;;             MXCSR after a switch. They must stop the process, or a clean run of the others proves nothing
+;;; Detector exits: 196 abandoned or altered return address, 201 GPR, 202 FP control, 203 XMM, 204 TIB, 205 refused release.
+
+;; End the process with a detector status. The caller's frame no longer matters.
+(def- xa-wai-die (lbl code acc)
+  (xa-asm acc (label lbl) (and-ri 4 -16) (sub-ri 4 32) (mov-ri 1 code) (call "ExitProcess") (jmp lbl)))
+
+;; Map calls, tail jumps and code addresses of `from` to `to` in one instruction list.
+(def- xa-wai-retarget (xs from to acc)
+  (if (null xs) (reverse acc)
+    (let ((ins (car xs)))
+      (xa-wai-retarget (cdr xs) from to
+        (cons (if (and (or (eq (car ins) 9) (eq (car ins) 7)) (equal (cadr ins) from)) (list (car ins) to) ins) acc)))))
+
+;; Apply (from to unit) rules to every unit; a nil unit applies everywhere. Each rule must change something.
+(def- xa-wai-rules (us rules)
+  (if (null rules) us
+    (let* ((r (car rules)) (next (xa-wai-rule us (car r) (cadr r) (nth 2 r) nil)))
+      (if (equal next us) (error (cat "win64-acr-build: nothing calls " (car r)))
+        (xa-wai-rules next (cdr rules))))))
+(def- xa-wai-rule (us from to only acc)
+  (if (null us) (reverse acc)
+    (let ((u (car us)))
+      (xa-wai-rule (cdr us) from to only
+        (cons (if (or (null only) (equal (at u 0) only)) (vec-set u 2 (xa-wai-retarget (at u 2) from to nil)) u) acc)))))
+
+;;; Software shadow stack: TC+131000 points past the newest (entry rsp, return address) pair of this TC. An entry that
+;;; is lower than a later return or call belongs to a frame that was abandoned, which hardware would reject.
+
+;; Record the return address at a routine entry. A tail transfer re-enters with the same slot and address.
+(def- xa-wai-shadow-enter (acc)
+  (xa-asm acc
+    (label "wai_enter") (lea-rm 4 4 -40) (mov-mr 4 0 0) (mov-mr 4 8 1) (mov-mr 4 16 2)
+    (mov-rrip 0 "wai_on") (test-rr 0 0) (jcc "e" ".Lwai_e_out")
+    (mov-rm 0 15 131000) (test-rr 0 0) (jcc "e" ".Lwai_e_new") (label ".Lwai_e_go") (lea-rm 2 4 48) (mov-rm 1 2 0)
+    (cmp-rm 2 0 -16) (jcc "a" "wai_bad") (jcc "ne" ".Lwai_e_push") (cmp-rm 1 0 -8) (jcc "ne" "wai_bad") (jmp ".Lwai_e_out")
+    (label ".Lwai_e_push") (mov-mr 0 0 2) (mov-mr 0 8 1) (add-ri 0 16) (mov-mr 15 131000 0)
+    (label ".Lwai_e_out") (mov-rm 0 4 0) (mov-rm 1 4 8) (mov-rm 2 4 16) (lea-rm 4 4 40) (ret)
+    ;; First call on this TC. Keep every register the routine may receive an argument in.
+    (label ".Lwai_e_new") (mov-rr 2 4) (and-ri 4 -16) (sub-ri 4 640) (mov-mr 4 600 2) (mov-mr 4 608 8) (mov-mr 4 616 9)
+    (mov-mr 4 624 10) (mov-mr 4 632 11) (lea-rm 11 4 64) (fxsave64-m 11)
+    (mov-ri 1 0) (mov-ri 2 4194304) (mov-ri 8 12288) (mov-ri 9 4) (call "VirtualAlloc") (test-rr 0 0) (jcc "e" "wai_bad")
+    (mov-mi64 0 0 -1) (add-ri 0 16) (mov-mr 15 131000 0) (lea-rm 11 4 64) (fxrstor64-m 11)
+    (mov-rm 8 4 608) (mov-rm 9 4 616) (mov-rm 10 4 624) (mov-rm 11 4 632) (mov-rm 4 4 600) (jmp ".Lwai_e_go")))
+
+;; Check a return, or a transfer out of the routine, against the newest pair. Preserve results and flags.
+(def- xa-wai-shadow-leave (acc)
+  (xa-asm acc
+    (label "wai_leave") (lea-rm 4 4 -40) (mov-mr 4 0 0) (mov-mr 4 8 1) (mov-mr 4 16 2) (ascii (bytes-byte 156)) (pop 0) (mov-mr 4 24 0)
+    (mov-rrip 0 "wai_on") (test-rr 0 0) (jcc "e" ".Lwai_l_out")
+    (mov-rm 0 15 131000) (test-rr 0 0) (jcc "e" ".Lwai_l_out") (lea-rm 2 4 48) (mov-rm 1 2 0)
+    (cmp-rm 2 0 -16) (jcc "a" "wai_bad") (jcc "ne" ".Lwai_l_out") (cmp-rm 1 0 -8) (jcc "ne" "wai_bad")
+    (sub-ri 0 16) (mov-mr 15 131000 0)
+    (label ".Lwai_l_out") (mov-rm 0 4 24) (push 0) (ascii (bytes-byte 157))
+    (mov-rm 0 4 0) (mov-rm 1 4 8) (mov-rm 2 4 16) (lea-rm 4 4 40) (ret)
+    ;; Leave a recorded routine without its ret, as a saved-context jump would.
+    (label "wai_abandon") (call "wai_enter") (pop 11) (jmp-r 11)
+    (xa-wai-die "wai_bad" 196)))
+
+;; Instrument one routine: record at each global label, check before each ret and each transfer out of the unit.
+(def- xa-wai-shadow-ir (xs own n cold acc)
+  (if (null xs) (xa-rev-prepend acc (reverse cold))
+    (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)))
+      (cond
+        ((and (eq op 0) (xa-acr-esc-global-p (cadr ins)))
+         (xa-wai-shadow-ir rest own n cold (cons '(9 "wai_enter") (cons ins acc))))
+        ((or (eq op 21) (eq op 60) (and (or (eq op 7) (eq op 8)) (not (has own (cadr ins)))))
+         (xa-wai-shadow-ir rest own n cold (cons ins (cons '(9 "wai_leave") acc))))
+        ((and (or (eq op 5) (eq op 6)) (not (has own (nth 2 ins))))
+         (let ((l (cat ".Lwai_" (get own 'unit) "_" (str n))))
+           (xa-wai-shadow-ir rest own (+ n 1) (cons (list 7 (nth 2 ins)) (cons '(9 "wai_leave") (cons (list 0 l) cold)))
+             (cons (list 5 (cadr ins) l) acc))))
+        (t (xa-wai-shadow-ir rest own n cold (cons ins acc)))))))
+
+;; Compiled routines only. Assembly shares tails between routines, but it cannot hide a frame it abandons.
+(def- xa-wai-shadow-units (us acc)
+  (if (null us) (reverse acc)
+    (let* ((u (car us)) (nm (at u 0)))
+      (xa-wai-shadow-units (cdr us)
+        (cons (cond ((equal nm "main") (vec-set u 2 (xa-wai-shadow-on (at u 2) nil)))
+                    ((eq (at u 1) 'flat) u)
+                    (t (vec-set u 2 (xa-wai-shadow-ir (at u 2) (put (xa-acr-esc-labels (at u 2) "" (map)) 'unit nm) 0 nil nil))))
+          acc)))))
+;; Native main has a TC, and every other thread starts with one, once initializers run.
+(def- xa-wai-shadow-on (xs acc)
+  (if (null xs) (reverse acc)
+    (xa-wai-shadow-on (cdr xs)
+      (cons (car xs) (if (equal (car xs) '(9 "xa_init_program")) (xa-asm acc (mov-ri 11 1) (mov-ripr "wai_on" 11)) acc)))))
+
+;;; Switch sentinels. Frame: original FP image 0, sentinel image 512, image after the switch 1024, StackBase 1536.
+
+;; Fill the sixteen XMM slots of the sentinel image, or compare them with the image after the switch.
+(def- xa-wai-xmm-fill (i acc) (if (= i 32) acc (xa-wai-xmm-fill (+ i 1) (xa-asm acc (lea-rm 11 4 (+ 1 (* i 257))) (mov-mr 4 (+ 672 (* i 8)) 11)))))
+(def- xa-wai-xmm-check (i acc)
+  (if (= i 32) acc
+    (xa-wai-xmm-check (+ i 1) (xa-asm acc (mov-rm 11 4 (+ 672 (* i 8))) (cmp-rm 11 4 (+ 1184 (* i 8))) (jcc "ne" "wai_bad_xmm")))))
+;; Load gs:[off], a TIB field, into rax.
+(def- xa-wai-tib-rax (off acc) (xa-asm acc (ascii (bytes-concat (list (bytes-byte 101) (bytes-byte 72) (bytes-byte 139) (bytes-byte 4) (bytes-byte 37) (bytes-u32 off))))))
+
+;; Replace rt_acr_ctx_switch(rdi, rsi, rdx) for every caller. Each switch picks new rounding modes, so a value that
+;; leaks from the other context never matches by accident.
+(def- xa-wai-sentinel (acc)
+  (let* ((a (xa-asm acc
+              (label "wai_switch") (push 3) (push 5) (push 12) (push 13) (push 14) (sub-ri 4 1600)
+              (mov-rr 11 4) (fxsave64-m 11) (lea-rm 11 4 512) (fxsave64-m 11)
+              (mov-ri 0 1) (lea-rip 11 "wai_n") (lock-xadd-mr 11 0 0) (and-ri 0 3) (mov-rr 1 0) (shl-ri 0 10) (or-ri 0 639)
+              (mov-mr32 4 512 0) (xor-ri 1 3) (shl-ri 1 13) (or-ri 1 8064) (mov-mr32 4 536 1) (xa-wai-xmm-fill 0)
+              (lea-rm 11 4 512) (fxrstor64-m 11) (xa-wai-tib-rax 8) (mov-mr 4 1536 0)
+              (lea-rm 3 4 3) (lea-rm 5 4 5) (lea-rm 12 4 7) (lea-rm 13 4 9) (lea-rm 14 4 11) (call "rt_acr_ctx_switch")
+              (lea-rm 11 4 3) (cmp-rr 3 11) (jcc "ne" "wai_bad_gpr") (lea-rm 11 4 5) (cmp-rr 5 11) (jcc "ne" "wai_bad_gpr")
+              (lea-rm 11 4 7) (cmp-rr 12 11) (jcc "ne" "wai_bad_gpr") (lea-rm 11 4 9) (cmp-rr 13 11) (jcc "ne" "wai_bad_gpr")
+              (lea-rm 11 4 11) (cmp-rr 14 11) (jcc "ne" "wai_bad_gpr") (cmp-rm 15 15 0) (jcc "ne" "wai_bad_gpr")
+              (lea-rm 11 4 1024) (fxsave64-m 11) (mov-rm32 11 4 512) (mov-rm32 0 4 1024) (cmp-rr 0 11) (jcc "ne" "wai_bad_fp")
+              (mov-rm32 11 4 536) (mov-rm32 0 4 1048) (cmp-rr 0 11) (jcc "ne" "wai_bad_fp") (xa-wai-xmm-check 0)
+              (xa-wai-tib-rax 8) (cmp-rm 0 4 1536) (jcc "ne" "wai_bad_tib") (cmp-rr 4 0) (jcc "ae" "wai_bad_tib")
+              (xa-wai-tib-rax 16) (cmp-rr 4 0) (jcc "b" "wai_bad_tib")
+              (mov-rr 11 4) (fxrstor64-m 11) (add-ri 4 1600) (pop 14) (pop 13) (pop 12) (pop 5) (pop 3) (ret)
+              ;; Windows gives a new fiber the ABI's control words, Wine those of its scheduler. Install the former.
+              (label "wai_entry") (sub-ri 4 552) (lea-rm 11 4 16) (fxsave64-m 11)
+              (mov-ri 0 639) (mov-mr32 4 16 0) (mov-ri 0 8064) (mov-mr32 4 40 0) (fxrstor64-m 11)
+              (xa-wai-tib-rax 8) (cmp-rr 4 0) (jcc "ae" "wai_bad_tib") (xa-wai-tib-rax 16) (cmp-rr 4 0) (jcc "b" "wai_bad_tib")
+              (add-ri 4 552) (jmp "rt_acr_actor_entry"))))
+    (->> a (xa-wai-die "wai_bad_gpr" 201) (xa-wai-die "wai_bad_fp" 202) (xa-wai-die "wai_bad_xmm" 203) (xa-wai-die "wai_bad_tib" 204))))
+
+;;; Faulty imports. Each keeps the Win64 ABI of the function it stands for.
+
+;; Fail call number `nth` counting from zero, or every call congruent to it modulo `every`, with a zero result.
+(def- xa-wai-fail (lbl import nth every acc)
+  (let* ((go (cat ".L" lbl "_go")) (a (xa-asm acc (label lbl) (mov-ri 0 1) (lea-rip 10 "wai_n") (lock-xadd-mr 10 0 0))))
+    (xa-asm (if every (xa-asm a (mov-rr 11 2) (xor-rr32 2 2) (mov-ri 10 every) (div-r 10) (mov-rr 0 2) (mov-rr 2 11)) a)
+      (cmp-ri 0 nth) (jcc "ne" go) (xor-rr32 0 0) (ret) (label go) (jmp import))))
+
+;; A wait that wakes for no reason. Clamped waits also report success, as any woken wait does.
+(def- xa-wai-spurious (acc)
+  (xa-asm acc
+    (label "wai_wait") (mov-ri 0 1) (lea-rip 10 "wai_n") (lock-xadd-mr 10 0 0) (test-ri 0 1) (jcc "ne" ".Lwai_w_nap") (mov-ri 0 1) (ret)
+    (label ".Lwai_w_nap") (cmp-ri 9 2) (jcc "a" ".Lwai_w_clamp") (jmp "WaitOnAddress")
+    (label ".Lwai_w_clamp") (sub-ri 4 40) (mov-ri 9 2) (call "WaitOnAddress") (mov-ri 0 1) (add-ri 4 40) (ret)))
+
+;; Stop at the first release or decommit that fails. The runtime itself ignores some of those results.
+(def- xa-wai-release (acc)
+  (xa-asm acc
+    (label "wai_free") (sub-ri 4 40) (call "VirtualFree") (mov-rr32 0 0) (test-rr 0 0) (jcc "e" "wai_bad_free") (add-ri 4 40) (ret)
+    (xa-wai-die "wai_bad_free" 205)))
+
+;; Pause for a millisecond before every other call of `import`, with its arguments saved. For a wait that is exactly the
+;; window in which a wake without a changed word would be lost. Yield until the performance counter says so: a timed wait
+;; lasts up to a whole 15.6 ms system tick on Windows, which adds up to more than a minute over the thousands of waits in
+;; win64_wait_races. Frame: arguments 32 to 63, counter 64, end of the pause 72.
+(def- xa-wai-pause (lbl import acc)
+  (let ((go (cat ".L" lbl "_go")) (spin (cat ".L" lbl "_spin")))
+    (xa-asm acc
+      (label lbl) (sub-ri 4 88) (mov-mr 4 32 1) (mov-mr 4 40 2) (mov-mr 4 48 8) (mov-mr 4 56 9)
+      (mov-ri 0 1) (lea-rip 10 "wai_n") (lock-xadd-mr 10 0 0) (test-ri 0 1) (jcc "ne" go)
+      (lea-rm 1 4 64) (call "QueryPerformanceFrequency") (mov-rm 0 4 64) (xor-rr32 2 2) (mov-ri 10 1000) (div-r 10) (mov-mr 4 72 0)
+      (lea-rm 1 4 64) (call "QueryPerformanceCounter") (mov-rm 0 4 64) (mov-rm 10 4 72) (add-rr 0 10) (mov-mr 4 72 0)
+      (label spin) (call "SwitchToThread") (lea-rm 1 4 64) (call "QueryPerformanceCounter") (mov-rm 0 4 64) (cmp-rm 0 4 72) (jcc "b" spin)
+      (label go) (mov-rm 1 4 32) (mov-rm 2 4 40) (mov-rm 8 4 48) (mov-rm 9 4 56) (add-ri 4 88) (jmp import))))
+
+;; Scale the step of the locked add whose address was formed at displacement `off`, so that it carries only into the
+;; high word. `r` is the register that holds this address, or nil.
+(def- xa-wai-high-ir (xs off r acc)
+  (if (null xs) (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (eq op 14) (eq (nth 3 ins) off)) (xa-wai-high-ir (cdr xs) off (cadr ins) (cons ins acc)))
+        ((and (eq op 72) (eq (cadr ins) r)) (xa-wai-high-ir (cdr xs) off nil (cons ins (cons (list 34 (nth 3 ins) 32) acc))))
+        (t (xa-wai-high-ir (cdr xs) off r (cons ins acc)))))))
+(def- xa-wai-high (us name off acc)
+  (cond ((null us) (error (cat "win64-acr-build: missing unit " name)))
+        ((equal (at (car us) 0) name)
+         (let* ((u (car us)) (ir (xa-wai-high-ir (at u 2) off nil nil)))
+           (if (equal ir (at u 2)) (error (cat "win64-acr-build: no sequence step in " name)) (xa-rev-prepend acc (cons (vec-set u 2 ir) (cdr us))))))
+        (t (xa-wai-high (cdr us) name off (cons (car us) acc)))))
+
+;; Break the property that a detector watches: abandon one frame before each park, or flip the rounding mode in the image
+;; that a resumed context restores. Dropping that restore would not do: Windows switches the control words of a fiber by
+;; itself, so only the volatile XMM registers would differ there, while Wine leaves the other context's MXCSR.
+(def- xa-wai-misrestored (xs acc)
+  (cond ((null xs) (error "win64-acr-build: no FP restore after SwitchToFiber"))
+        ((and (eq (car (car xs)) 436) (pairp acc) (pairp (cdr acc)) (equal (cadr acc) '(9 "SwitchToFiber")))
+         (xa-rev-prepend (xa-asm acc (mov-rm32 0 11 24) (xor-ri 0 24576) (mov-mr32 11 24 0)) xs))
+        (t (xa-wai-misrestored (cdr xs) (cons (car xs) acc)))))
+(def- xa-wai-break (us name acc)
+  (if (null us) (reverse acc)
+    (let ((u (car us)))
+      (xa-wai-break (cdr us) name
+        (cons (cond ((not (equal (at u 0) name)) u)
+                    ((equal name "asm") (vec-set u 2 (xa-wai-misrestored (at u 2) nil)))
+                    (t (vec-set u 2 (cons (car (at u 2)) (cons '(9 "wai_abandon") (cdr (at u 2)))))))
+          acc)))))
+
+;; Returns the rewritten units, with the stubs of `name` as one more unit.
+(def- xa-wai-units (us name)
+  (let ((add (lambda (xs ir) (xa-append-fast xs (list (vec "wai" 'flat (xa-norm-insts (reverse ir))))))))
+    (cond
+      ((equal name "shadow-control") (xa-wai-units (xa-wai-break us "rt_acr_win_handback" nil) "shadow"))
+      ((equal name "sentinel-control") (xa-wai-units (xa-wai-break us "asm" nil) "sentinel"))
+      ((equal name "shadow") (add (xa-wai-shadow-units us nil) (xa-wai-shadow-leave (xa-wai-shadow-enter nil))))
+      ((equal name "sentinel")
+       (add (xa-wai-rules us '(("rt_acr_ctx_switch" "wai_switch" nil) ("rt_acr_actor_entry" "wai_entry" "asm"))) (xa-wai-sentinel nil)))
+      ((equal name "spurious") (add (xa-wai-rules us '(("WaitOnAddress" "wai_wait" nil))) (xa-wai-spurious nil)))
+      ((equal name "race")
+       (add (xa-wai-rules us '(("WaitOnAddress" "wai_wait" nil) ("WakeByAddressSingle" "wai_wake1" nil) ("WakeByAddressAll" "wai_wake" nil)))
+         (->> nil (xa-wai-pause "wai_wait" "WaitOnAddress") (xa-wai-pause "wai_wake1" "WakeByAddressSingle") (xa-wai-pause "wai_wake" "WakeByAddressAll"))))
+      ((equal name "highword") (xa-wai-high (xa-wai-high us "rt_acr_claim_worker_wake_ex" 32 nil) "rt_acr_deliver_msg" 152 nil))
+      ((equal name "release") (add (xa-wai-rules us '(("VirtualFree" "wai_free" nil))) (xa-wai-release nil)))
+      ((equal name "entry") (add (xa-wai-rules us '(("VirtualQuery" "wai_fail" "asm"))) (xa-wai-fail "wai_fail" "VirtualQuery" 3 5 nil)))
+      ((equal name "fiber") (add (xa-wai-rules us '(("CreateFiberEx" "wai_fail" "asm"))) (xa-wai-fail "wai_fail" "CreateFiberEx" 3 5 nil)))
+      ((equal name "thread") (add (xa-wai-rules us '(("CreateThread" "wai_fail" nil))) (xa-wai-fail "wai_fail" "CreateThread" 2 nil nil)))
+      ((equal name "convert") (add (xa-wai-rules us '(("ConvertThreadToFiberEx" "wai_fail" "asm"))) (xa-wai-fail "wai_fail" "ConvertThreadToFiberEx" 1 nil nil)))
+      ((equal name "clock") (add (xa-wai-rules us '(("QueryPerformanceFrequency" "wai_fail" nil))) (xa-wai-fail "wai_fail" "QueryPerformanceFrequency" 0 nil nil)))
+      (t (error (cat "win64-acr-build: unknown injection " name))))))
+
+;; Compile one source with manifest `man` like xa-acr-compile-win64-obj, with an injection between verification and
+;; encoding.
+(def- xa-wai-compile (forms o2 man name) (!jit !io !try)
+  (let* ((td (xa-tgt-lookup "win64"))
+         (r (xa-acr-win64-units forms td o2 65536 "off" nil man (xa-acr-win-fiber-ir)))
+         (lk (car r)))
+    (xa-acr-coff-finish td
+      (cons (xa-wai-units (car lk) name) (cons (xa-append-fast (cadr lk) '((50) (0 "wai_on") (46 0) (0 "wai_n") (46 0))) (cddr lk)))
+      (cadr r) (xa-acr-coff-imports) nil (nth 2 r))))
+
+;; Compile one import-expanded source with the full Windows manifest and the injection named on the command line.
+(def xa-acr-win64-inject-build () (!io !fs !try !jit)
+  (let* ((av (xa-cli-sys-argv-after-dd)) (inj (if (and (pairp av) (equal (car av) "--inject")) (cadr av) nil))
+         (opts (xa-obj-cli-parse (if inj (cddr av) av) (map)))
+         (file (get opts "file")) (out (get opts "out-obj")))
+    (if (and (stringp inj) (stringp file) (stringp out)) t
+      (error "win64-acr-build: expected -- --inject <name> --file <path.aln> --out-obj <path.obj> [-O2]"))
+    (xa-acr-obj-write-outputs opts out
+      (xa-wai-compile (xa-obj-read-forms-loop (list file) nil) (get opts "o2") (xa-acr-win-full-manifest) inj))
+    0))

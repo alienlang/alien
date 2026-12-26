@@ -902,6 +902,10 @@
         "PASS win64_wait_races: workers=8 races=16 timers=4 hog_samples=0 shares=24\n")
       (plain "wait-races/w20" waits '("20") (sched 20 0 64 0) 120000
         "PASS win64_wait_races: workers=20 races=16 timers=4 hog_samples=0 shares=24\n")
+      (plain "wait-races/late-timer-w2" waits '("late-timer") (sched 2 100000000 0 0) 60000
+        "PASS win64_wait_races: mode=late-timer rounds=10\n")
+      (plain "wait-races/late-timer-w8" waits '("late-timer") (sched 8 100000000 0 0) 60000
+        "PASS win64_wait_races: mode=late-timer rounds=10\n")
       (make-LiveCase "wait-races/print-w1" waits '("print") (sched 1 0 0 0) 60000 0
         "PASS win64_wait_races: mode=print lines=60\n" "" 'print-atom 0)
       (make-LiveCase "wait-races/print-big-w4" waits '("print-big") (sched 4 0 0 0) 60000 0
@@ -978,13 +982,41 @@
       (plain "t27/w2" "t27_large_frame_stack_guard.exe" nil (cons (cons "ALIEN_ACR_STACK_KB" "64") (sched 2 0 0 0)) 60000
         "PASS t27_large_frame_stack_guard: rec=error d_small=# d_big=# delta=# sibling=ok\n"))))
 
+;; Programs rebuilt with one fault or detector inside the runtime (see win64_acr_build.aln). Each control must be caught.
+(def- injected-cases () -> (list LiveCase)
+  (let* ((abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
+         (abi (lambda ((name str) (workers i64)) -> LiveCase
+                (plain (cat "inject/fiber-abi-" name) (cat "win64_fiber_abi-" name ".exe") '("run") (sched workers 1 64 0) 60000 abi-ok)))
+         (waits (lambda ((name str) (workers i64) (hogs str)) -> LiveCase
+                  (plain (cat "inject/wait-races-" name "-w" (str workers)) (cat "win64_wait_races-" name ".exe") (list (str workers)) (sched workers 0 0 0) 120000
+                    (cat "PASS win64_wait_races: workers=" (str workers) " races=16 timers=4 hog_samples=" hogs " shares=24\n"))))
+         (paths (lambda ((name str) (exe str) (mode str) (detail str)) -> LiveCase
+                  (plain (cat "fault-paths/" name) (cat "win64_fault_paths" exe ".exe") (list mode) (sched 4 0 0 0) 60000
+                    (cat "PASS win64_fault_paths: mode=" mode " " detail "\n"))))
+         (heap-ok "actors=4 deaths=8") (guard-ok "actors=2 overflows=ok"))
+    (list
+      (abi "shadow" 2) (abi "sentinel" 2) (abi "spurious" 2) (abi "race" 2) (abi "highword" 2)
+      (make-LiveCase "inject/control-shadow" "win64_fiber_abi-shadow-control.exe" '("run") (sched 2 1 64 0) 60000 196 "" "" 'plain 0)
+      (make-LiveCase "inject/control-sentinel" "win64_fiber_abi-sentinel-control.exe" '("run") (sched 2 1 64 0) 60000 202 "" "" 'plain 0)
+      (waits "spurious" 1 "20") (waits "race" 1 "20") (waits "highword" 2 "0")
+      ;; Each needless wake costs a millisecond here, so a hog that wakes idle peers on every slice loses its speedup.
+      (waits "race" 8 "0")
+      ;; Stealing would hide a lost wake: a peer that wakes for other work picks up the stranded actor.
+      (plain "inject/wakes-race-no-steal-w8" "win64_wait_races-race.exe" '("wakes") (cons (cons "ALIEN_ACR_WORK_STEAL" "0") (sched 8 0 0 0)) 120000
+        "PASS win64_wait_races: mode=wakes races=16 timers=4\n")
+      (paths "heap" "" "heap" heap-ok) (paths "heap-release" "-release" "heap" heap-ok)
+      (paths "guard" "" "guard" guard-ok) (paths "guard-shadow" "-shadow" "guard" guard-ok)
+      (paths "entry" "-entry" "entry" "dead=40 futures=20 exits=8") (paths "fiber" "-fiber" "fiber" "refused=40 futures=0")
+      (paths "thread" "-thread" "start" "restarted=ok") (paths "convert" "-convert" "start" "restarted=ok")
+      ;; Without a clock native main ends before any Alien code, so it has nothing to print.
+      (make-LiveCase "fault-paths/clock" "win64_fault_paths-clock.exe" '("heap") (sched 4 0 0 0) 10000 1 "" "" 'plain 0))))
+
 ;; Required by the design but not provided by this suite. Listed on every run, so that a green summary
 ;; cannot be read as evidence for them.
 (def- open-evidence () -> (list str)
-  '("fault injection for failed first entry, clock failure, startup rollback, low-word rollover and spurious wakes"
+  '("hardware shadow stacks, unless strict-cet ran: the software one checks compiled routines, not runtime assembly"
     "fault injection for stale reactor tokens, delayed borrows, WSAENETRESET and provisional socket results"
     "fault injection for dirty pool growth failure, saturated metadata lane and late completion after a detach"
-    "direct MXCSR, x87, TIB bounds and shadow-stack sentinels, which need instrumented bridges"
     "idle CPU and per-process handle baselines"
     "t44 linear sends: the suite calls sys-exec"
     "t33 ETS/WSS suite: Windows ACR does not cover all TLS and WebSocket paths"
@@ -1447,7 +1479,8 @@
   ;; them Windows holds a child that faulted while it reports the fault, and a crash on the way out reaches the
   ;; log as a child that printed its result and then did not exit, with the status that named the fault lost.
   (wal-error-mode 32771)
-  (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path)) (cs (append (port-cases) (shared-cases)))
+  (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path))
+         (cs (append (port-cases) (append (injected-cases) (shared-cases))))
          (expected (length cs)))
     (print-summary stage root)
     (self-check exe root)
