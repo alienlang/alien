@@ -587,9 +587,12 @@
       (drop-tree! run (run-dir run))
       (drop-tree! run (run-work run))))
 
-  ;; True when the control file with the longest name can be written. It stays empty, which names no server.
+  ;; True when the control file with the longest name (lead.status.new) can be written and removed.
   (def- control-files-p ((run Run)) -> bool (!fs !try)
-    (match (rio/try-result (lambda () -> bool (write-control! (pid-path run) ""))) ((res/Ok ok) ok) ((res/Err _e) nil)))
+    (let ((probe (lead-path run "status")))
+      (match (rio/try-result (lambda () -> bool (and (write-control! probe "") (sys-unlink probe))))
+        ((res/Ok ok) ok)
+        ((res/Err _e) nil))))
 
   ;; Create the directories of a run, or none of them: when an inner one or the longest file name fails, for example because
   ;; the path is too long, what was created is removed again. An existing directory is an error, so nothing in it is ever

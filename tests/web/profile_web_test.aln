@@ -881,16 +881,30 @@
   (let ((left (fx- (fx- n (len dir)) 1)) (name (noise 128)))
     (if (fx<= left 200) (cat dir "/" (sub (cat name name) 0 left)) (deep-path (cat dir "/" name) n))))
 
+;; Pick lengths around Linux's 4095-byte pathname limit. Use this process as a proxy for the runner's tag width, and
+;; bracket the inner directory boundaries so a PID or start tick gaining a digit does not erase stage coverage.
+(def- long-path-lengths () -> (list i64) !fs-ro
+  (let* ((max-path 4095)
+         (work-suffix (len "/alien-web-profile.0123456789abcdef"))
+         (run-suffix (len (cat "/run." (own-pid) "." (own-start))))
+         (run-limit (fx- (fx- max-path work-suffix) run-suffix))
+         (work-limit (fx- max-path work-suffix)))
+    (list (fx- run-limit 9) (fx- run-limit 5) (fx- run-limit 2) run-limit
+          (fx- work-limit 2) (fx+ work-limit 3) (fx+ work-limit 10))))
+
 ;; TMPDIR close to PATH_MAX: the outer directory of a run fits, but an inner one or a file does not.
-(def- check-long-path ((e Env) (n i64) (fails i64)) -> i64 (!io !fs !exec !try !actors)
-  (if (fx> n 4070)
+(def- check-long-path ((e Env) (ns (list i64)) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (null ns)
     fails
-    (let* ((dir (scenario e (cat "deep " (str n)))) (deep (deep-path (cat dir "/tmp") n)))
+    (let* ((n (car ns)) (dir (scenario e (cat "deep " (str n)))) (deep (deep-path (cat dir "/tmp") n)))
       (map-dirs (list deep))
-      (let ((r (run-in e dir (env-co e) (cons (cat "TMPDIR=" deep) (stat-only)) (list "w1"))))
-        (check-long-path e (fx+ n 7)
-          (chk (and (fx= (len deep) n) (sh/dir-p deep) (fx= (at r 0) 1) (null (entries deep)) (null (users-of (sys-readdir "/proc") dir nil)))
-            (cat "a TMPDIR of " (str n) " bytes fails the run and stays empty") fails))))))
+      (let* ((r (run-in e dir (env-co e) (cons (cat "TMPDIR=" deep) (stat-only)) (list "w1")))
+             (ok (and (fx= (len deep) n) (sh/dir-p deep) (fx= (at r 0) 1)
+                      (has-text (at r 2) (cat "ERROR: cannot create a directory in " deep))
+                      (null (entries deep)) (null (users-of (sys-readdir "/proc") dir nil)))))
+        (if ok nil (print (cat "    status " (str (at r 0)) ", left: " (format-sexp (entries deep)) "\n" (at r 1) (at r 2))))
+        (check-long-path e (cdr ns)
+          (chk ok (cat "a TMPDIR of " (str n) " bytes fails the run and stays empty") fails))))))
 
 ;; True when both lists hold the same names, each once.
 (def- same-names ((xs StrList) (ys StrList)) -> bool
@@ -1154,7 +1168,7 @@
     (check-work-dir e)
     (check-locked e)
     (check-long-log e)
-    (check-long-path e 4028)
+    (check-long-path e (long-path-lengths))
     (check-tracers e)
     (check-kills e)
     (check-recycled e innocent)
