@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/web_sdk_runner_test.aln -- Live Node Wasm32 + OPFS SDK conformance test runner
 ;;; Compiles profile_core.wasm, profile_search.wasm, and profile_full.wasm into a temp directory using the
-;;; shipped Web flags and runs `build/alien-run --lib-dir lib tests/db_mobile/web_sdk/web_sdk_suite.aln <wasm-dir>`.
+;;; shipped Web flags and runs `build/alien-run --lib-dir lib tests/db_mobile/web_sdk/web_sdk_suite.aln <wasm-dir>`,
+;;; then web_sdk_key_wipe_suite.aln the same way.
 ;;; Prints [SKIP] and 0 when `node` is unavailable or DB_MOBILE_NO_WASM=1; prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
@@ -25,17 +26,22 @@
       0
       (progn (print-err (cat "[FAIL] web_sdk_runner_test build_wasm: " (cat (at r 1) (at r 2)))) 1))))
 
-;; Run tests/db_mobile/web_sdk/web_sdk_suite.aln under the specified JS/Wasm runtime (Node or Bun).
-(def- run-web-sdk-suite ((root str) (rt str) (label str) (wd str)) -> i64 (!io !exec !try)
+;; Run one suite of tests/db_mobile/web_sdk under the specified JS/Wasm runtime (Node or Bun).
+(def- run-web-sdk-suite ((root str) (rt str) (label str) (wd str) (suite str)) -> i64 (!io !exec !try)
   (let* ((alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
-         (test-aln (sh/path-join root "tests/db_mobile/web_sdk/web_sdk_suite.aln"))
+         (test-aln (sh/path-join root (cat "tests/db_mobile/web_sdk/" suite)))
          (r (sh/exec-in-dir root (list (cons "NODE_BIN" rt)) (list alien-run "--lib-dir" lib-dir test-aln wd) "")))
     (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
     (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] web_sdk_suite.aln"))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "[PASS] " suite)))
       0
-      (progn (print-err (cat "[FAIL] web_sdk_runner_test: " label " Web SDK suite failed")) 1))))
+      (progn (print-err (cat "[FAIL] web_sdk_runner_test: " label " " suite " failed")) 1))))
+
+;; Run the SDK conformance suite, then the seal key wipe suite, stopping at the first failure.
+(def- run-web-sdk-suites ((root str) (rt str) (label str) (wd str)) -> i64 (!io !exec !try)
+  (let ((rc (run-web-sdk-suite root rt label wd "web_sdk_suite.aln")))
+    (if (fx= rc 0) (run-web-sdk-suite root rt label wd "web_sdk_key_wipe_suite.aln") rc)))
 
 ;; Probe for a trusted system Bun binary (JavaScriptCore engine) via sys-which only.
 (def- find-bun () -> (? str) (!fs-ro !exec)
@@ -67,13 +73,13 @@
                   ((not (fx= rc1 0)) rc1)
                   ((null node)
                    (progn (print "[SKIP] web_sdk node(V8): node not found") 0))
-                  (t (run-web-sdk-suite root node "Node(V8)" wd))))
+                  (t (run-web-sdk-suites root node "Node(V8)" wd))))
               (rc3
                 (cond
                   ((not (fx= rc2 0)) rc2)
                   ((null bun)
                    (progn (print "[SKIP] web_sdk bun(JSC): bun not found") 0))
-                  (t (run-web-sdk-suite root bun "Bun(JSC)" wd)))))
+                  (t (run-web-sdk-suites root bun "Bun(JSC)" wd)))))
          (if (null (find-headless-browser))
            (print "[SKIP] web_sdk browser-kill conformance: headless Chromium/WebKit not found")
            0)

@@ -122,13 +122,12 @@ export class WasmSealBridge {
   }
   get trapped() { return this._trapped; }
   _checkLive() { if (this._disposed || this._trapped || !this._exports) throw dbErr('handle-poisoned', 'seal gone'); }
-  _poisonAbi(msg, discardOnly = false) {
-    this._trapped = true;
-    if (discardOnly) { this._disposed = true; this._instance = this._exports = null; } else this.dispose();
+  _poisonAbi(msg) {
+    this._trapped = true; this.dispose();
     return dbErr('protocol-error', msg, 0, { trapped: true });
   }
   _call(ctx, args) {
-    try { return apply(this._exports[ctx], this._exports, args); } catch {
+    this._checkLive(); try { return apply(this._exports[ctx], this._exports, args); } catch {
       this._trapped = true; this.dispose(); throw dbErr('handle-poisoned', `${ctx}: trap`, null, { trapped: true });
     }
   }
@@ -143,10 +142,7 @@ export class WasmSealBridge {
     try {
       C.assertDisjointPair(e, newPtr, nextCap, oldPtr, cap, 'sealGrow(old)');
       C.assertDisjointPair(e, newPtr, nextCap, otherPtr, otherCap, 'sealGrow(other)');
-    } catch (err) {
-      // On overlap or OOB allocation, discard faulty core without wiping or freeing aliased spans.
-      throw this._poisonAbi(C.errStr(err), true);
-    }
+    } catch (err) { throw this._poisonAbi(C.errStr(err)); }
     zeroSpan(e, oldPtr, cap); this._call('alien_wasm_free', [oldPtr, cap]);
     if (isOut) { this._outPtr = newPtr; this._outCap = nextCap; } else { this._inPtr = newPtr; this._inCap = nextCap; }
   }
@@ -161,7 +157,7 @@ export class WasmSealBridge {
     const ctx = `adm_seal_${fn}`;
     let inLen = 0, dirty = 0;
     try {
-      this._checkLive(); this._growBuf(true, outCap ?? 0);
+      this._checkLive(); for (let i = 0; i < pre.length;) C.assertU60(pre[i++], ctx); this._growBuf(true, outCap ?? 0);
       const len = spanLen(req), extra = header?.length > 2 ? header[2] : null;
       if (header) this._growBuf(false, len + 540 + (extra ? spanLen(extra, 65536) : 0));
       const dst = () => (this._checkLive(), new Uint8Array(this._exports.memory.buffer, this._inPtr, this._inCap));
@@ -199,7 +195,7 @@ export class WasmSealBridge {
     const { dbId, dekAtRest, groupId = 0n, dekSync = null } = cfg ?? {};
     const gid = sealU60(groupId), p = this._inPtr, ctx = 'adm_seal_keyring_open', sync = dekSync != null;
     try {
-      this._writeIn(dbId, 0, true);
+      this._checkLive(); this._writeIn(dbId, 0, true);
       this._writeIn(dekAtRest, 32, true);
       if (sync) this._writeIn(dekSync, 64, true);
       const h = this._call(ctx, [p, 32n, p + 32, 32n, gid, sync ? p + 64 : 0, sync ? 32n : 0n]);
@@ -208,7 +204,7 @@ export class WasmSealBridge {
     } finally { zeroSpan(this._exports, p, this._inCap, 96); }
   }
   closeKeyring(kr) {
-    if (!this._disposed && this._exports && kr >= 1n) try { this._exports.adm_seal_keyring_close(kr); } catch {}
+    if (!this._disposed) try { if (C.assertU60(kr)) this._call('adm_seal_keyring_close', [kr]); } catch {}
   }
   sealManifest(kr, slot, ms24, ls) {
     const n = Array.isArray(ls) ? ls.length : -1; // One read; no numeric setter.
@@ -258,5 +254,9 @@ export class WasmSealBridge {
   openSync(kr, dir, env) {
     return this._packS('sync_open', [kr, sealU60(dir)], env, spanLen(env, 3670016));
   }
-  dispose() { disposePair(this, this._inPtr, this._inCap, this._outPtr, this._outCap); }
+  // Wipe all memory in JS; repeat to retry.
+  dispose() {
+    const e = this._exports; this._disposed = true;
+    if (e) try { new Uint8Array(e.memory.buffer).fill(0); this._instance = this._exports = null; } catch {}
+  }
 }
