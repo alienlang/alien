@@ -440,8 +440,44 @@
   (if (fx= a 0) (if (equal acc "") "0" acc)
     (addr-hex (fxshr a 4) (cat (sub "0123456789abcdef" (fxand a 15) (fx+ (fxand a 15) 1)) acc))))
 
+;; Assert that an xa-try result is an error with exact message string want.
+(def- check-err ((label str) (want str) (r (tuple sym str))) -> bool !io
+  (check label (and (eq (at r 0) 'err) (equal (at r 1) want))))
+
+;; Hostile-input Wave 6 regressions for lib/acr_tls_vault.aln: empty/all-zero vaults, scrubbed connections,
+;; wrong ephemeral seed length, and duplicate-handle deduplication in acr-tls-scrub-conn!.
+(def- test-vault-hostile-wave6 ((leaf (pair str str)) (port i64) (opts (map sym str)) (sc tls/TLSConnection))
+  -> bool (!io !fs-ro !ffi !try)
+  (let* ((v0 (cs/secret-new 0))
+         (vz (cs/secret-new 32))
+         (v16 (cs/secret-random 16))
+         (v16-addr (cs/secret-addr v16))
+         (vd (tv/acr-tls-ticket-vault-new))
+         (vd-addr (cs/secret-addr vd))
+         (vret (cs/secret-random 32))
+         (_ret (cs/secret-retire! vret))
+         (vret-addr (cs/secret-addr vret)))
+    (check-err "w6 ticket-vault-from rejects empty" "acr_tls_vault: ticket key must be nonempty"
+      (xa-try (lambda () (let ((_v (tv/acr-tls-ticket-vault-from ""))) ""))))
+    (check-err "w6 server-cfg-vault rejects empty vault" "acr_tls_vault: ticket key vault must be nonempty"
+      (xa-try (lambda () (let ((_c (tv/acr-tls-server-cfg-vault (car leaf) (cdr leaf) (map) v0))) ""))))
+    (check-err "w6 server-cfg-vault rejects all-zero vault" "acr_tls_vault: ticket key vault must not be all-zero"
+      (xa-try (lambda () (let ((_c (tv/acr-tls-server-cfg-vault (car leaf) (cdr leaf) (map) vz))) ""))))
+    (check-err "w6 ticket-vault-opts rejects empty vault" "acr_tls_vault: ticket vault must be nonempty"
+      (xa-try (lambda () (let ((_o (tv/acr-tls-ticket-vault-opts (map) v0))) ""))))
+    (check-err "w6 connect-vault rejects 16-byte seed" "acr_tls_vault: ephemeral seed vault must hold 32 bytes"
+      (xa-try (lambda () (let ((_c (tv/acr-tls-connect-vault "127.0.0.1" port "localhost" opts v16))) ""))))
+    (check-err "w6 connect-vault rejects all-zero seed" "acr_tls_vault: ephemeral seed vault must not be all-zero"
+      (xa-try (lambda () (let ((_c (tv/acr-tls-connect-vault "127.0.0.1" port "localhost" opts vz))) ""))))
+    (check-err "w6 secrets-vault rejects scrubbed conn" "acr_tls_vault: connection has no live session secrets"
+      (xa-try (lambda () (let ((_s (tv/acr-tls-secrets-vault sc))) ""))))
+    (let ((_sc2 (tv/acr-tls-scrub-conn! sc (list vd v0 vret vz vd v16 vret))))
+      (check "w6 scrub-conn! deduplicates non-adjacent and retired vault handles cleanly"
+        (and (not (mapped-p vd-addr)) (not (mapped-p vret-addr)) (not (mapped-p v16-addr)))))
+    t))
+
 ;; Vaulted ephemeral seed, vaulted session secrets and acr-tls-scrub-conn! against an AES-256 + ML-DSA-65 server.
-(def- test-secret-vault () -> bool (!io !fs-ro !actors !ffi)
+(def- test-secret-vault () -> bool (!io !fs-ro !actors !ffi !try)
   (let* ((leaf (mldsa-cert 65 "localhost" (sha256 "t63-vault-server")))
          (cfg (need "vault cfg" (tls/acr-tls-server-cfg-opts (car leaf) (cdr leaf)
                                   (map 'key-kind "mldsa65" 'cipher-pref "aes256gcm" 'ticket-key "t63-vault-ticket-key"))))
@@ -462,6 +498,7 @@
          (_cl (tls/acr-tls-close (car r1)))
          (sc (tv/acr-tls-scrub-conn! (car r1) (list ev sv)))
          (gone (and (not (mapped-p ev-addr)) (not (mapped-p sv-addr))))
+         (_w6 (test-vault-hostile-wave6 leaf port opts sc))
          (plain (client-rt port opts nil))
          (tags (finish-echo (car lr))))
     (check "malformed 'ephemeral-seed refused before connecting" (null bad))
@@ -476,7 +513,7 @@
     t))
 
 ;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !ffi)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !ffi !try)
   (print "[Self-check: SHA-384, HMAC-SHA384, AES-256-GCM, KeyUpdate, ML-DSA schemes]")
   (check "acr-tls-self-check" (tls/acr-tls-self-check))
   (print "[TLS_AES_256_GCM_SHA384]")
