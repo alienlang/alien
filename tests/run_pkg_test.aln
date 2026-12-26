@@ -4675,6 +4675,9 @@
       (ra run-opt-fallback-dual "bpe (9 @opt-hot)" "lib/bpe_mods/bpe.aln")
       (ra run-modes "bpe --strict-types --caps none" "tests/stdlib/text/bpe_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bpe" "tests/stdlib/text/bpe_test.aln")
+      (ra run-modes "bpe_pretok_w7z --strict-types --caps none" "tests/stdlib/text/bpe_pretok_w7z_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "bpe_pretok_w7z" "tests/stdlib/text/bpe_pretok_w7z_test.aln")
+      (rat run-pure-wasm32-compact "bpe_pretok_w7z" "tests/stdlib/text/bpe_pretok_w7z_test.aln")
       (ra run-modes "bpe shared-prefix and WordPiece scale" "tests/stdlib/text/bpe_scale_test.aln" ("--strict-types" "--caps" "io") "BPE_SCALE_OK" (o2))
       (rat run-bpe-oracle)))
     ;; Section audio: zero-caps strict compile of the codec modules, the pure suite in every mode and on AArch64, the hostile

@@ -1,0 +1,319 @@
+;;; tests/stdlib/text/bpe_pretok_w7z_test.aln -- Wave-7Z carry-free SWAR, GPT-2 bijection, pretokenizer, and Wasm32 O(1)-stack tests for bpe_pretok
+;;;
+;;; 100% pure (`--caps none --strict-types`). Exhaustively verifies all 65,536 byte pairs (0..255 x 0..255), all 8 SWAR
+;;; lanes, all 2-byte UTF-8 boundary codes (0xC0..0xC8 x 0..255), exact error strings, contractions, whitespace/Unicode
+;;; splits across Gpt2/Cl100k/O200k/Raw, extreme fixnum bounds, and 16 KiB O(1)-stack execution under --wasm-no-tail-call.
+
+(import bpe_pretok :as pre)
+(import result :as res)
+
+;; Running tally of executed checks and failed check names.
+(struct Tally (count i64) (fails (list str)))
+
+;; Records the outcome of one boolean check under label name.
+(def- check ((name str) (ok bool) (t0 Tally)) -> Tally
+  (make-tally (fx+ (tally-count t0) 1) (if ok (tally-fails t0) (cons name (tally-fails t0)))))
+
+;; Independent scalar GPT-2 identity-byte predicate matching the original specification.
+(def- ref-id? ((b i64)) -> bool
+  (or (and (fx>= b 33) (fx<= b 126)) (and (fx>= b 161) (fx<= b 172)) (and (fx>= b 174) (fx<= b 255))))
+
+;; Independent scalar GPT-2 byte-to-codepoint oracle for one octet 0..255.
+(def- ref-map-cp ((b i64)) -> i64
+  (cond ((ref-id? b) b) ((fx<= b 32) (fx+ b 256)) ((fx<= b 160) (fx+ b 162)) (t 323)))
+
+;; Appends UTF-8 bytes of scalar cp (0..323) into out for independent reference verification.
+(def- ref-push-cp ((out !strbuf) (cp i64)) -> !strbuf
+  (if (fx< cp 128)
+    (strbuf-push-byte! out cp)
+    (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63)))))
+
+;; Independent scalar bytes-to-gpt2-unicode reference encoder over s[i..n).
+(def- ref-b2u ((out !strbuf) (s str) (i i64) (n i64)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (ref-b2u (ref-push-cp out (ref-map-cp (byte s i))) s (fx+ i 1) n)))
+
+;; Independent scalar GPT-2 codepoint-to-byte oracle, or -1 if outside the 256-codepoint alphabet.
+(def- ref-unmap-cp ((cp i64)) -> i64
+  (cond ((ref-id? cp) cp) ((and (fx>= cp 256) (fx<= cp 288)) (fx- cp 256))
+        ((and (fx>= cp 289) (fx<= cp 322)) (fx- cp 162)) ((fx= cp 323) 173) (t -1)))
+
+;; Extracts Ok string or returns empty sentinel on unexpected Err.
+(def- ok-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err _) "")))
+
+;; True iff r is Ok and equals want.
+(def- ok-eq? ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok v) (equal v want)) ((res/Err _) nil)))
+
+;; True iff r is Ok and returns the exact same string object (zero-copy pointer identity).
+(def- ok-same? ((r (res/Result str str)) (want str)) -> bool
+  (match r ((res/Ok v) (eq v want)) ((res/Err _) nil)))
+
+;; True iff r is Err with the exact expected message.
+(def- err-eq? ((r (res/Result str str)) (msg str)) -> bool
+  (match r ((res/Err e) (equal e msg)) ((res/Ok _) nil)))
+
+;; Builds a 512-byte row containing all 256 adjacent byte pairs (b0, 0)..(b0, 255).
+(def- build-pair-row ((b0 i64) (b1 i64) (sb !strbuf)) -> str
+  (if (fx>= b1 256) (strbuf-to-str sb)
+    (build-pair-row b0 (fx+ b1 1) (strbuf-push-byte! (strbuf-push-byte! sb b0) b1))))
+
+;; Exhaustively verifies all 65,536 byte pairs (even & odd alignment) through bytes-to-gpt2-unicode and gpt2-unicode-to-bytes.
+(def- check-all-65536-pairs ((b0 i64)) -> bool
+  (if (fx>= b0 256) t
+    (let* ((raw (build-pair-row b0 0 (strbuf-new 512)))
+           (exp (ref-b2u (strbuf-new 1024) raw 0 512))
+           (got (pre/bytes-to-gpt2-unicode raw))
+           (raw1 (cat "a" raw))
+           (exp1 (ref-b2u (strbuf-new 1026) raw1 0 513))
+           (got1 (pre/bytes-to-gpt2-unicode raw1)))
+      (if (and (ok-eq? got exp)
+               (ok-eq? got1 exp1)
+               (ok-eq? (pre/gpt2-unicode-to-bytes exp) raw)
+               (ok-eq? (pre/gpt2-unicode-to-bytes exp1) raw1))
+        (check-all-65536-pairs (fx+ b0 1))
+        nil))))
+
+;; Exhaustively verifies all 2-byte sequences (c0, c1) for c0 in [192..200], c1 in [0..255] against the scalar oracle.
+(def- check-utf8-2b-grid ((c0 i64) (c1 i64)) -> bool
+  (cond
+    ((fx> c0 200) t)
+    ((fx>= c1 256) (check-utf8-2b-grid (fx+ c0 1) 0))
+    (t (let* ((s (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) c0) c1)))
+              (valid-utf8 (and (fx>= c0 194) (fx= (fxand c1 192) 128)))
+              (cp (if valid-utf8 (fxor (fxshl (fxand c0 31) 6) (fxand c1 63)) -1))
+              (want-b (if (fx>= cp 0) (ref-unmap-cp cp) -1))
+              (got (pre/gpt2-unicode-to-bytes s))
+              (ok (if (fx>= want-b 0)
+                    (ok-eq? got (bytes-byte want-b))
+                    (err-eq? got "bpe: invalid GPT-2 byte alphabet"))))
+         (if ok (check-utf8-2b-grid c0 (fx+ c1 1)) nil)))))
+
+;; Builds a printable ASCII string of length n cycling bytes 33..126.
+(def- make-vis ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (make-vis (fx+ i 1) n (strbuf-push-byte! sb (fx+ 33 (fxmod i 94))))))
+
+;; Verifies zero-copy printable ASCII [33..126] (including eq pointer identity) across all lengths 0..33.
+(def- check-vis-lengths ((n i64)) -> bool
+  (if (fx> n 33) t
+    (let ((s (make-vis 0 n (strbuf-new n))))
+      (if (and (ok-same? (pre/bytes-to-gpt2-unicode s) s)
+               (ok-same? (pre/gpt2-unicode-to-bytes s) s))
+        (check-vis-lengths (fx+ n 1))
+        nil))))
+
+;; Replaces byte at pos in base (len 16) with b.
+(def- splice-byte ((base str) (pos i64) (b i64)) -> str
+  (cat (sub base 0 pos) (bytes-byte b) (sub base (fx+ pos 1) (len base))))
+
+;; Tests a single non-vis byte b at every lane position 0..15 in a 16-byte printable string.
+(def- check-nonvis-lanes ((base str) (bs (list i64)) (pos i64)) -> bool
+  (cond
+    ((null bs) t)
+    ((fx>= pos 16) (check-nonvis-lanes base (cdr bs) 0))
+    (t (let* ((b (car bs))
+              (s (splice-byte base pos b))
+              (exp (ref-b2u (strbuf-new 32) s 0 16))
+              (u2b-bad (pre/gpt2-unicode-to-bytes s)))
+         (if (and (ok-eq? (pre/bytes-to-gpt2-unicode s) exp)
+                  (ok-eq? (pre/gpt2-unicode-to-bytes exp) s)
+                  (err-eq? u2b-bad "bpe: invalid GPT-2 byte alphabet"))
+           (check-nonvis-lanes base bs (fx+ pos 1))
+           nil)))))
+
+;; Tests a single non-letter byte at every lane position 0..15 inside a 16-byte ASCII letter run.
+(def- check-letter-lanes ((base str) (bs (list i64)) (pos i64)) -> bool
+  (cond
+    ((null bs) t)
+    ((fx>= pos 16) (check-letter-lanes base (cdr bs) 0))
+    (t (let* ((b (car bs))
+              (s (splice-byte base pos b))
+              (got (pre/cl100k-letters s 16 0)))
+         (if (fx= got pos) (check-letter-lanes base bs (fx+ pos 1)) nil)))))
+
+;; Tests valid non-ASCII UTF-8 letters (e-acute U+00E9) at every SWAR lane 0..7 followed by ASCII letters and '!'.
+(def- check-utf8-letter-lanes ((base str) (pos i64)) -> bool
+  (if (fx>= pos 8) t
+    (let* ((ea (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 195) 169)))
+           (s (cat (sub base 0 pos) ea (sub base pos 15) "!"))
+           (got (pre/cl100k-letters s 18 0)))
+      (if (fx= got 17) (check-utf8-letter-lanes base (fx+ pos 1)) nil))))
+
+;; Tests invalid 1-byte ASCII bytes (0..32 and 127) and truncated/oversized UTF-8 sequences in gpt2-unicode-to-bytes.
+(def- check-u2b-invalid-ascii ((b i64)) -> bool
+  (cond
+    ((fx>= b 128) t)
+    ((and (fx>= b 33) (fx<= b 126)) (check-u2b-invalid-ascii (fx+ b 1)))
+    (t (let* ((bad1 (bytes-byte b))
+              (bad-mid (cat "abcd" bad1 "efgh"))
+              (ok (and (err-eq? (pre/gpt2-unicode-to-bytes bad1) "bpe: invalid GPT-2 byte alphabet")
+                       (err-eq? (pre/gpt2-unicode-to-bytes bad-mid) "bpe: invalid GPT-2 byte alphabet"))))
+         (if ok (check-u2b-invalid-ascii (fx+ b 1)) nil)))))
+
+;; Verifies malformed, truncated, adjacent-invalid, and multi-byte UTF-8 rejection in gpt2-unicode-to-bytes.
+(def- check-u2b-malformed ((t0 Tally)) -> Tally
+  (let* ((err "bpe: invalid GPT-2 byte alphabet")
+         (gsp (ok-str (pre/bytes-to-gpt2-unicode " ")))
+         (bad-ad (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 173)))
+         (bad-c5 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 197) 132)))
+         (e3 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 228) 184) 173)))
+         (e4 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 240) 159) 153) 130)))
+         (t1 (check "u2b-trunc-c2" (err-eq? (pre/gpt2-unicode-to-bytes (bytes-byte 194)) err) t0))
+         (t2 (check "u2b-trunc-c4" (err-eq? (pre/gpt2-unicode-to-bytes (cat "abcde" (bytes-byte 196))) err) t1))
+         (t3 (check "u2b-trunc-after-2b" (err-eq? (pre/gpt2-unicode-to-bytes (cat gsp (bytes-byte 195))) err) t2))
+         (t4 (check "u2b-valid-then-bad-4b" (err-eq? (pre/gpt2-unicode-to-bytes (cat gsp bad-ad)) err) t3))
+         (t5 (check "u2b-bad-then-valid-4b" (err-eq? (pre/gpt2-unicode-to-bytes (cat bad-c5 gsp)) err) t4))
+         (t6 (check "u2b-3byte-cjk" (err-eq? (pre/gpt2-unicode-to-bytes (cat "hi" e3 "ok")) err) t5))
+         (t7 (check "u2b-4byte-emoji" (err-eq? (pre/gpt2-unicode-to-bytes (cat gsp e4)) err) t6)))
+    (check "u2b-lone-cont" (err-eq? (pre/gpt2-unicode-to-bytes (bytes-byte 128)) err) t7)))
+
+;; Extracts substrings for a list of half-open byte spans.
+(def- slices ((s str) (xs (list (pair i64 i64))) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((p (car xs))) (slices s (cdr xs) (cons (sub s (car p) (cdr p)) acc)))))
+
+;; Verifies that spans form a valid contiguous partition of [0..len(s)) and reconstruct s identically.
+(def- partition-ok? ((s str) (xs (list (pair i64 i64))) (pos i64)) -> bool
+  (if (null xs) (fx= pos (len s))
+    (let* ((p (car xs)) (a (car p)) (b (cdr p)))
+      (and (fx= a pos) (fx> b a) (fx<= b (len s)) (partition-ok? s (cdr xs) b)))))
+
+;; Checks contraction suffixes, case folding, U+017F long-s, and near-misses across Gpt2, Cl100k, and O200k.
+(def- check-contractions ((t0 Tally)) -> Tally
+  (let* ((longs (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 39) 197) 191)))
+         (s1 "I'm don't it's we're they've you'll he'd")
+         (s2 "DON'T IT'S WE'RE THEY'VE YOU'LL HE'D")
+         (s3 (cat "a" longs " b'x c'r d'v e'l f'"))
+         (t1 (check "gpt2-lower-contr"
+               (equal (slices s1 (pre/pretokenize (pre/Gpt2) s1) nil)
+                      (list "I" "'m" " don" "'t" " it" "'s" " we" "'re" " they" "'ve" " you" "'ll" " he" "'d")) t0))
+         (t2 (check "gpt2-upper-contr"
+               (equal (slices s2 (pre/pretokenize (pre/Gpt2) s2) nil)
+                      (list "DON" "'" "T" " IT" "'" "S" " WE" "'" "RE" " THEY" "'" "VE" " YOU" "'" "LL" " HE" "'" "D")) t1))
+         (t3 (check "cl100k-upper-contr"
+               (equal (slices s2 (pre/pretokenize (pre/Cl100k) s2) nil)
+                      (list "DON" "'T" " IT" "'S" " WE" "'RE" " THEY" "'VE" " YOU" "'LL" " HE" "'D")) t2))
+         (t4 (check "o200k-upper-contr"
+               (equal (slices s2 (pre/pretokenize (pre/O200k) s2) nil)
+                      (list "DON'T" " IT'S" " WE'RE" " THEY'VE" " YOU'LL" " HE'D")) t3))
+         (t5 (check "cl100k-longs-near"
+               (equal (slices s3 (pre/pretokenize (pre/Cl100k) s3) nil)
+                      (list "a" longs " b" "'x" " c" "'r" " d" "'v" " e" "'l" " f" "'")) t4)))
+    (check "o200k-longs-near"
+      (equal (slices s3 (pre/pretokenize (pre/O200k) s3) nil)
+             (list (cat "a" longs) " b" "'x" " c" "'r" " d" "'v" " e" "'l" " f" "'")) t5)))
+
+;; Checks whitespace backtracking, 4+ space runs, newlines, UTF-8 spaces, mixed Unicode digits, and o200k splits.
+(def- check-spaces-and-o200k ((t0 Tally)) -> Tally
+  (let* ((nbsp (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 160)))
+         (nel (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 133)))
+         (d2 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 217) 162)))
+         (s1 "        foo   \r\n   bar     ")
+         (s2 "HTTPServer MAX_SIZE Hello World 1234567 !/\r\n")
+         (s3 (cat "  " nbsp "  " nel "  x"))
+         (s3-exp (list (cat "  " nbsp "  " nel " ") " x"))
+         (snum1 (cat "1" d2 "34"))
+         (snum2 (cat d2 "123"))
+         (t1 (check "gpt2-spaces"
+               (equal (slices s1 (pre/pretokenize (pre/Gpt2) s1) nil)
+                      (list "       " " foo" "   \r\n  " " bar" "     ")) t0))
+         (t2 (check "cl100k-spaces"
+               (equal (slices s1 (pre/pretokenize (pre/Cl100k) s1) nil)
+                      (list "       " " foo" "   \r\n" "  " " bar" "     ")) t1))
+         (t3 (check "o200k-spaces"
+               (equal (slices s1 (pre/pretokenize (pre/O200k) s1) nil)
+                      (list "       " " foo" "   \r\n" "  " " bar" "     ")) t2))
+         (t4 (check "o200k-caps-nums-slash"
+               (equal (slices s2 (pre/pretokenize (pre/O200k) s2) nil)
+                      (list "HTTPServer" " MAX" "_SIZE" " Hello" " World" " " "123" "456" "7" " !/\r\n")) t3))
+         (t5 (check "utf8-ws-cl100k" (equal (slices s3 (pre/pretokenize (pre/Cl100k) s3) nil) s3-exp) t4))
+         (t6 (check "utf8-ws-o200k" (equal (slices s3 (pre/pretokenize (pre/O200k) s3) nil) s3-exp) t5))
+         (t7 (check "mixed-num-cap-cl100k"
+               (and (equal (slices snum1 (pre/pretokenize (pre/Cl100k) snum1) nil) (list (cat "1" d2 "3") "4"))
+                    (equal (slices snum2 (pre/pretokenize (pre/Cl100k) snum2) nil) (list (cat d2 "12") "3"))) t6))
+         (t8 (check "mixed-num-cap-o200k"
+               (and (equal (slices snum1 (pre/pretokenize (pre/O200k) snum1) nil) (list (cat "1" d2 "3") "4"))
+                    (equal (slices snum2 (pre/pretokenize (pre/O200k) snum2) nil) (list (cat d2 "12") "3"))) t7))
+         (t9 (check "mixed-num-unbounded-gpt2"
+               (equal (slices snum1 (pre/pretokenize (pre/Gpt2) snum1) nil) (list snum1)) t8)))
+    (check "raw-pattern"
+      (and (equal (pre/pretokenize (pre/Raw) "") nil)
+           (equal (pre/pretokenize (pre/Raw) s1) (list (cons 0 (len s1))))) t9)))
+
+;; Checks wrap-free OOB / extreme fixnum bounds on next-piece, cl100k-next, and cl100k-letters.
+(def- check-next-piece-bounds ((t0 Tally)) -> Tally
+  (let* ((s "hello world") (n (len s))
+         (lo -1152921504606846976) (hi 1152921504606846975)
+         (t1 (check "np-neg-i" (fx= (pre/next-piece (pre/Cl100k) s -1 n) -1) t0))
+         (t2 (check "np-neg-n" (fx= (pre/next-piece (pre/Cl100k) s 0 -1) -1) t1))
+         (t3 (check "np-i-gt-n" (fx= (pre/next-piece (pre/O200k) s 5 4) -1) t2))
+         (t4 (check "np-n-gt-len" (fx= (pre/next-piece (pre/Gpt2) s 0 (fx+ n 1)) -1) t3))
+         (t5 (check "np-min-fx" (fx= (pre/next-piece (pre/Cl100k) s lo n) -1) t4))
+         (t6 (check "np-max-fx" (fx= (pre/next-piece (pre/Cl100k) s 0 hi) -1) t5))
+         (t7 (check "np-eof" (fx= (pre/next-piece (pre/Cl100k) s n n) n) t6))
+         (t8 (check "cl-next-bounds"
+               (and (fx= (pre/cl100k-next "'t" -1 0) 0)
+                    (fx= (pre/cl100k-next s n -1) -1)
+                    (fx= (pre/cl100k-next s 2 5) 5)
+                    (fx= (pre/cl100k-next s 999 0) 0)
+                    (fx= (pre/cl100k-next s n n) n)
+                    (fx= (pre/cl100k-next s lo hi) hi)
+                    (fx= (pre/cl100k-next s hi lo) lo)) t7))
+         (t9 (check "cl-letters-bounds"
+               (and (fx= (pre/cl100k-letters "!aaaaaa" 8 0) 0)
+                    (fx= (pre/cl100k-letters s -1 0) 0)
+                    (fx= (pre/cl100k-letters s n -1) -1)
+                    (fx= (pre/cl100k-letters s 2 5) 5)
+                    (fx= (pre/cl100k-letters s 999 0) 0)
+                    (fx= (pre/cl100k-letters s n n) n)
+                    (fx= (pre/cl100k-letters s lo hi) hi)
+                    (fx= (pre/cl100k-letters s hi lo) lo)) t8)))
+    (check "np-cl100k-next-match" (fx= (pre/cl100k-next s n 0) (pre/next-piece (pre/Cl100k) s 0 n)) t9)))
+
+;; Repeats chunk k times into a pre-sized strbuf.
+(def- rep-str ((chunk str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str chunk (fx- k 1) (strbuf-push-str! sb chunk))))
+
+;; Exercises 16 KiB inputs across codec and all 4 pretokenizer patterns (O(1) stack under --wasm-no-tail-call).
+(def- check-16k-o1-stack ((t0 Tally)) -> Tally
+  (let* ((vis16k (make-vis 0 16384 (strbuf-new 16384)))
+         (prose16k (rep-str "Hello World! Don't stop 12345        foo_bar\r\n" 360 (strbuf-new 16600)))
+         (bin16k (rep-str (build-pair-row 0 0 (strbuf-new 512)) 32 (strbuf-new 16384)))
+         (sp16k (rep-str "                " 1024 (strbuf-new 16384)))
+         (let16k (rep-str "AbCdEfGhIjKlMnOp" 1024 (strbuf-new 16384)))
+         (u-prose (ok-str (pre/bytes-to-gpt2-unicode prose16k)))
+         (u-bin (ok-str (pre/bytes-to-gpt2-unicode bin16k)))
+         (t1 (check "16k-vis-zc" (and (ok-same? (pre/bytes-to-gpt2-unicode vis16k) vis16k)
+                                      (ok-same? (pre/gpt2-unicode-to-bytes vis16k) vis16k)) t0))
+         (t2 (check "16k-prose-rt" (ok-eq? (pre/gpt2-unicode-to-bytes u-prose) prose16k) t1))
+         (t3 (check "16k-bin-rt" (ok-eq? (pre/gpt2-unicode-to-bytes u-bin) bin16k) t2))
+         (t4 (check "16k-pretok-gpt2" (partition-ok? prose16k (pre/pretokenize (pre/Gpt2) prose16k) 0) t3))
+         (t5 (check "16k-pretok-cl100k" (partition-ok? prose16k (pre/pretokenize (pre/Cl100k) prose16k) 0) t4))
+         (t6 (check "16k-pretok-o200k" (partition-ok? prose16k (pre/pretokenize (pre/O200k) prose16k) 0) t5))
+         (t7 (check "16k-pretok-raw"
+               (equal (pre/pretokenize (pre/Raw) prose16k) (list (cons 0 (len prose16k)))) t6))
+         (t8 (check "16k-spaces" (fx= (pre/next-piece (pre/Cl100k) sp16k 0 16384) 16384) t7)))
+    (check "16k-letters" (fx= (pre/cl100k-letters let16k 16384 0) 16384) t8)))
+
+;; Runs all Wave-7Z bpe_pretok verification suites and returns ALL_TESTS_PASSED on 0 failures.
+(def main () -> str
+  (let* ((t0 (make-tally 0 nil))
+         (t1 (check "all-65536-byte-pairs" (check-all-65536-pairs 0) t0))
+         (t2 (check "utf8-2b-grid-c0-c8" (check-utf8-2b-grid 192 0) t1))
+         (t3 (check "vis-lengths-0-33" (check-vis-lengths 0) t2))
+         (t4 (check "nonvis-all-16-lanes"
+               (check-nonvis-lanes "0123456789ABCDEF" (list 0 1 9 10 13 31 32 127 128 160 173 192 255) 0) t3))
+         (t5 (check "letter-all-16-lanes"
+               (check-letter-lanes "AbCdEfGhIjKlMnOp" (list 0 32 48 64 91 96 123 127 128 255) 0) t4))
+         (t5b (check "utf8-letter-lanes-0-7" (check-utf8-letter-lanes "AbCdEfGhIjKlMnOp" 0) t5))
+         (t6 (check "u2b-invalid-ascii-0-127" (check-u2b-invalid-ascii 0) t5b))
+         (t7 (check-u2b-malformed t6))
+         (t8 (check-contractions t7))
+         (t9 (check-spaces-and-o200k t8))
+         (t10 (check-next-piece-bounds t9))
+         (t11 (check-16k-o1-stack t10)))
+    (if (null (tally-fails t11))
+      (cat "bpe_pretok_w7z: " (str (tally-count t11)) " checks PASS\nALL_TESTS_PASSED")
+      (error (cat "bpe_pretok_w7z FAILED: " (car (tally-fails t11)))))))

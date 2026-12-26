@@ -213,6 +213,7 @@
       "tests/core/prop_test.aln" "tests/tooling/prop_cli_test.aln"
       "tests/stdlib/text/regex_test.aln" "tests/stdlib/text/regex_redos_test.aln" "tests/stdlib/text/regex_diff_test.aln"
       "tests/stdlib/text/regex_perf_time.aln"
+      "tests/stdlib/text/bpe_pretok_w7z_test.aln"
       "tests/stdlib/codec/compression/deflate_test.aln" "tests/stdlib/codec/compression/deflate_stream_test.aln" "tests/stdlib/codec/compression/deflate_bomb_time.aln"
       "tests/stdlib/codec/zstd_test.aln" "tests/stdlib/codec/lz4_test.aln" "tests/stdlib/codec/compression/compression_scale_test.aln"
       "tests/stdlib/codec/compression/compression_mutations_test.aln"
