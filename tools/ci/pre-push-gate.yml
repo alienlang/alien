@@ -54,6 +54,8 @@ jobs:
       # --pr makes the directory density check judge the merge of this PR into its base, and fail when that merge has
       # conflicts. A stale PR could otherwise pass here and still push a directory past 50 files.
       - name: Run trusted Pure-Alien gate against PR git object range
+        env:
+          ALIEN_ALLOWED_AUTHOR_EMAILS: ${{ vars.ALIEN_ALLOWED_AUTHOR_EMAILS }}
         run: |
           ./build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
           ./build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln \

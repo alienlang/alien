@@ -18,7 +18,11 @@
 (def- child-env ((run str) (fmt str)) -> (list any)
   (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil)
         (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
-        (cons "GIT_NO_REPLACE_OBJECTS" nil) (cons "GIT_GRAFT_FILE" nil)        (cons "ALIEN_DIR_DENSITY_PR" "1") (cons "ALIEN_DIR_DENSITY_REVERT" nil) (cons "ALIEN_TRUSTED_RUN" run) (cons "ALIEN_TRUSTED_FMT" fmt)))
+        (cons "GIT_NO_REPLACE_OBJECTS" nil) (cons "GIT_GRAFT_FILE" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
+        (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_AUTHOR_DATE" nil)
+        (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil) (cons "GIT_COMMITTER_DATE" nil)
+        (cons "ALIEN_ALLOWED_AUTHOR_EMAILS" nil) (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil) (cons "ALIEN_EXTRA_IP_TOKENS" nil)
+        (cons "ALIEN_DIR_DENSITY_PR" "1") (cons "ALIEN_DIR_DENSITY_REVERT" nil) (cons "ALIEN_TRUSTED_RUN" run) (cons "ALIEN_TRUSTED_FMT" fmt)))
 
 ;; Command of a case. Normally the gate with its arguments. `("hook" BASE)` feeds the real pre-push hook one update of main,
 ;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, and `("same" ARG...)` compares the
@@ -51,7 +55,7 @@
 ;; m0 has unformatted a/x.aln and a/y.aln, full/ with 50 files and big/ with 60, plus the library, scripts and budget that
 ;; the gate reads. `old` is the same tree without the helpers, as an earlier main would be. m1 splits big/.
 (def- history ((root str)) -> str
-  (cat "g init -q -b work .; g config user.name T; g config user.email t@open.example; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
+  (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
        "cp '" root "/lib/devtools/ci_coverage.aln' '" root "/lib/devtools/mod_path.aln' lib/devtools/; "
        "mkdir -p bench/perf_guard tools/scripts/perf_guard; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
        "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; "

@@ -40,18 +40,27 @@
            (r (sh/exec-cmd (list "ln" "-sf" src dst) "")))
       (if (fx= (at r 0) 0) (link-wt-bins root wt (cdr bins)) nil))))
 
-;; Run a git command with hooks disabled inside dir.
+;; Clean Git/email-guard env baseline isolating scratch fixtures from host Git config, repo selectors, identity/dates, and ALIEN_* policy vars.
+(def- clean-env () -> (list (pair str (? str)))
+  (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
+        (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_COMMON_DIR" nil)
+        (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil) (cons "GIT_PREFIX" nil)
+        (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_AUTHOR_DATE" nil)
+        (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil) (cons "GIT_COMMITTER_DATE" nil)
+        (cons "EMAIL" nil) (cons "ALIEN_ALLOWED_AUTHOR_EMAILS" nil) (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil) (cons "ALIEN_EXTRA_IP_TOKENS" nil)))
+
+;; Run a git command with hooks disabled and isolated host Git config/identity env inside dir.
 (def- git-in ((dir str) (args (list str))) -> (vec any) (!io !fs-ro !exec !try)
-  (sh/exec-in-dir dir nil (append (list "git" "-c" "core.hooksPath=/dev/null") args) ""))
+  (sh/exec-in-dir dir (clean-env) (append (list "git" "-c" "core.hooksPath=/dev/null") args) ""))
 
 ;; Commit the staged index inside dir as "Alien Test <email>" with message msg (hooks disabled).
 (def- git-commit ((dir str) (email str) (msg str)) -> (vec any) (!io !fs-ro !exec !try)
   (git-in dir (list "-c" "user.name=Alien Test" "-c" (cat "user.email=" email) "commit" "-q" "-m" msg)))
 
-;; Run `runner --lib-dir lib-dir sc args...` inside dir under env, returning #(rc stdout stderr).
+;; Run `runner --lib-dir lib-dir sc args...` inside dir under clean-env plus explicit overrides env, returning #(rc stdout stderr).
 (def- gate-run ((dir str) (env (list (pair str (? str)))) (runner str) (lib-dir str) (sc str) (args (list str)))
   -> (vec any) (!fs-ro !exec !try)
-  (sh/exec-in-dir dir env (append (list runner "--lib-dir" lib-dir sc) args) ""))
+  (sh/exec-in-dir dir (append (clean-env) env) (append (list runner "--lib-dir" lib-dir sc) args) ""))
 
 ;; Run gate script sc on worktree wt in --trusted-mode (trusted scripts read from root) with extra args.
 (def- trusted-gate-run ((wt str) (env (list (pair str (? str)))) (runner str) (lib-dir str) (sc str) (root str)
@@ -93,7 +102,7 @@
          (rd (git-in wt (list "diff" "--cached" "--quiet")))
          (_gc (if (fx= (at rd 0) 0)
                 (vec 0 "" "")
-                (git-commit wt "test@alien.invalid" "test: seed lean extraction gate baseline")))
+                (git-commit wt "1+test@users.noreply.github.com" "test: seed lean extraction gate baseline")))
          (rh (git-in wt (list "rev-parse" "HEAD"))))
     (if (fx= (at rh 0) 0) (s/trim (at rh 1)) "")))
 
@@ -226,7 +235,7 @@
          (f3 (chk (rejected-with-p r-a2 "Lean extraction-drift check failed")
                "check_pre_push --staged fails closed on staged extraction drift" f2))
          ;; Commit mutation, then restore CLEAN working tree unstaged to prove --changed-from validates HEAD snapshot!
-         (_ca (git-commit wt "test@alien.invalid" "test: tamper wasm_checked"))
+         (_ca (git-commit wt "1+test@users.noreply.github.com" "test: tamper wasm_checked"))
          (_clean2 (write-file wpath worig))
          (r-sn2 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--changed-from" base-sha)))
          (f4 (chk (rejected-with-p r-sn2 "wire-checked")
@@ -481,7 +490,7 @@
          (_mkd (sh/mkdir-p (sh/path-join wt "tmp_d2f_dir")))
          (_wdf1 (write-file (sh/path-join wt "tmp_d2f_dir/sub.txt") "hello\n"))
          (_ad1 (git-in wt (list "add" "tmp_d2f_dir/sub.txt")))
-         (_cm1 (git-commit wt "test@alien.invalid" "test: seed dir for dir->file"))
+         (_cm1 (git-commit wt "1+test@users.noreply.github.com" "test: seed dir for dir->file"))
          (_rmd (git-in wt (list "rm" "-q" "tmp_d2f_dir/sub.txt")))
          (_wdf2 (write-file (sh/path-join wt "tmp_d2f_dir") "now a file\n"))
          (_ad2 (git-in wt (list "add" "tmp_d2f_dir")))
@@ -658,7 +667,7 @@
          (_mk1 (sh/mkdir-p d1))
          (_w1 (write-file (sh/path-join d1 "Plain.lean") "-- hand written\n"))
          (_a1 (git-in wt (list "add" "bench/verify/symdir_lean/Plain.lean")))
-         (_c1 (git-commit wt "t@alien.invalid" "test: add tracked plain lean"))
+         (_c1 (git-commit wt "1+test@users.noreply.github.com" "test: add tracked plain lean"))
          (_rm1 (sh/rm-rf d1))
          (_ld1 (sh/exec-cmd (list "ln" "-s" ext-d d1) ""))
          (r4 (manifest-audit wt no-lean-env runner lib-dir ext-sc))
@@ -674,7 +683,7 @@
          (_w2 (write-file (sh/path-join d2 "check-sym-extraction.aln")
                 "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
          (_a2 (git-in wt (list "add" "bench/verify/symdir_sc/check-sym-extraction.aln")))
-         (_c2 (git-commit wt "t@alien.invalid" "test: add tracked script"))
+         (_c2 (git-commit wt "1+test@users.noreply.github.com" "test: add tracked script"))
          (_rm2 (sh/rm-rf d2))
          (_ld2 (sh/exec-cmd (list "ln" "-s" ext-s d2) ""))
          (r5 (manifest-audit wt no-lean-env runner lib-dir ext-sc))
@@ -704,7 +713,7 @@
          (del1 (sh/path-join wt "bench/verify/DeletedTmpExtracted.lean"))
          (_w1 (write-file del1 "-- placeholder\n"))
          (_a1 (git-in wt (list "add" "bench/verify/DeletedTmpExtracted.lean")))
-         (_c1 (git-commit wt "t@alien.invalid" "test: add tracked extracted lean"))
+         (_c1 (git-commit wt "1+test@users.noreply.github.com" "test: add tracked extracted lean"))
          (r1a (manifest-audit wt no-lean-env runner lib-dir ext-sc))
          (f1a (chk (rejected-with-p r1a "uncovered mechanically-extracted Lean file")
                 "tracked uncovered *Extracted.lean fails --check-manifest" fails))
@@ -717,7 +726,7 @@
          (del2 (sh/path-join wt "bench/verify/check-deleted-extraction.aln"))
          (_w2 (write-file del2 "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
          (_a2 (git-in wt (list "add" "bench/verify/check-deleted-extraction.aln")))
-         (_c2 (git-commit wt "t@alien.invalid" "test: add tracked check script"))
+         (_c2 (git-commit wt "1+test@users.noreply.github.com" "test: add tracked check script"))
          (r2a (manifest-audit wt no-lean-env runner lib-dir ext-sc))
          (f2a (chk (rejected-with-p r2a "uncovered extraction check script")
                 "tracked uncovered check*extraction.aln fails --check-manifest" f1))
@@ -730,7 +739,7 @@
          (low1 (sh/path-join wt "bench/verify/lowerextracted.lean"))
          (_w3 (write-file low1 "-- placeholder\n"))
          (_a3 (git-in wt (list "add" "bench/verify/lowerextracted.lean")))
-         (_c3 (git-commit wt "t@alien.invalid" "test: add tracked lowercase extracted"))
+         (_c3 (git-commit wt "1+test@users.noreply.github.com" "test: add tracked lowercase extracted"))
          (r3 (manifest-audit wt no-lean-env runner lib-dir ext-sc))
          (_r3 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (f3 (chk (rejected-with-p r3 "bench/verify/lowerextracted.lean")
@@ -739,7 +748,7 @@
          (gen1 (sh/path-join wt "bench/verify/gen_header_uncovered.lean"))
          (_w4 (write-file gen1 "-- Generated by alien-lean\n"))
          (_a4 (git-in wt (list "add" "bench/verify/gen_header_uncovered.lean")))
-         (_c4 (git-commit wt "t@alien.invalid" "test: add tracked generated-header lean"))
+         (_c4 (git-commit wt "1+test@users.noreply.github.com" "test: add tracked generated-header lean"))
          (r4 (manifest-audit wt no-lean-env runner lib-dir ext-sc))
          (_r4 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (f4 (chk (rejected-with-p r4 "bench/verify/gen_header_uncovered.lean")
@@ -777,7 +786,7 @@
          (_rmdg (sh/exec-cmd (list "rm" "-f" "--" (sh/path-join wt dg-rel)) ""))
          ;; (2) Deep tracked .lean with mid-ancestor (depth 8) replaced by symlink
          (_adp (git-in wt (list "add" dp-rel)))
-         (_cdp (git-commit wt "t@alien.invalid" "test: add deep tracked plain lean"))
+         (_cdp (git-commit wt "1+test@users.noreply.github.com" "test: add deep tracked plain lean"))
          (d8-abs (sh/path-join wt (build-deep-dir "bench/verify/deep16" 8)))
          (_rm8 (sh/rm-rf d8-abs))
          (_l8 (sh/exec-cmd (list "ln" "-s" ext-d d8-abs) ""))
@@ -802,7 +811,7 @@
          (_wu2 (write-file (sh/path-join wt "build/UntrackedExtracted.lean") "-- g\n"))
          (_wu3 (write-file (sh/path-join wt ".alien-cache/UntrackedExtracted.lean") "-- g\n"))
          (_ap (git-in wt (list "add" "-f" p-bc p-bd p-ac)))
-         (_cp (git-commit wt "t@alien.invalid" "test: add pruned-dir tracked lean"))
+         (_cp (git-commit wt "1+test@users.noreply.github.com" "test: add pruned-dir tracked lean"))
          (r4p (manifest-audit wt no-lean-env runner lib-dir ext-sc))
          (f4p (chk (fx= (at r4p 0) 0)
                 "plain tracked .lean and untracked extracted under pruned dirs pass audit"
@@ -845,7 +854,7 @@
          (_wbc (write-file (sh/path-join wt b-chk)
                  "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
          (_ab (git-in wt (list "add" "-f" b-ext b-chk)))
-         (_cb (git-commit wt "t@alien.invalid" "test: tracked uncovered under build"))
+         (_cb (git-commit wt "1+test@users.noreply.github.com" "test: tracked uncovered under build"))
          (r4u (manifest-audit wt no-lean-env runner lib-dir ext-sc))
          (o4u (combined-out r4u))
          (_r4u (git-in wt (list "reset" "--hard" "-q" base-sha)))
@@ -894,7 +903,7 @@
          (_mkz (sh/mkdir-p dz))
          (_wz (write-file (sh/path-join dz "Plain.lean") "-- hand written\n"))
          (_az (git-in wt (list "add" "z/Plain.lean")))
-         (_cz (git-commit wt "t@alien.invalid" "test: 1-char top dir"))
+         (_cz (git-commit wt "1+test@users.noreply.github.com" "test: 1-char top dir"))
          (_rmz (sh/rm-rf dz))
          (_lz (sh/exec-cmd (list "ln" "-s" ext-d dz) ""))
          (r1 (manifest-audit wt no-lean-env runner lib-dir ext-sc))
@@ -939,7 +948,7 @@
          (_mku2 (sh/mkdir-p (sh/path-join unr2 "locked")))
          (_wpu (write-file (sh/path-join unr2 "Plain.lean") "-- plain\n"))
          (_apu (git-in wt (list "add" "-f" "build/unr_p/Plain.lean")))
-         (_cpu (git-commit wt "t@alien.invalid" "test: pruned unreadable"))
+         (_cpu (git-commit wt "1+test@users.noreply.github.com" "test: pruned unreadable"))
          (r5b (audit-with-unreadable-dir (sh/path-join unr2 "locked") wt runner lib-dir
                  ext-sc no-lean-env))
          (_rmu2 (sh/rm-rf unr2))
@@ -1000,7 +1009,7 @@
          (_mkw (sh/mkdir-p (sh/path-join wt2 "build/wt_sym")))
          (_ww (write-file (sh/path-join wt2 p-wt) "-- hand written\n"))
          (_aw2 (git-in wt2 (list "add" "-f" p-wt)))
-         (_cw2 (git-commit wt2 "t@alien.invalid" "test: worktree tracked lean"))
+         (_cw2 (git-commit wt2 "1+test@users.noreply.github.com" "test: worktree tracked lean"))
          (_rmw (sh/rm-rf (sh/path-join wt2 "build/wt_sym")))
          (_lw (sh/exec-cmd (list "ln" "-s" ext-d (sh/path-join wt2 "build/wt_sym")) ""))
          (r1 (manifest-audit wt2 no-lean-env runner lib-dir ext-sc))
@@ -1040,7 +1049,7 @@
          (_mk (sh/mkdir-p dabs))
          (_wf (write-file (sh/path-join dabs "Plain.lean") "-- hand written\n"))
          (_ga (git-in wt (list "add" "-f" frel)))
-         (_gc (git-commit wt "t@alien.invalid" (cat "test: " label)))
+         (_gc (git-commit wt "1+test@users.noreply.github.com" (cat "test: " label)))
          (rok (manifest-audit wt no-lean-env runner lib-dir ext-sc))
          (_rm (sh/rm-rf dabs))
          (_ln (sh/exec-cmd (list "ln" "-s" ext-d dabs) ""))
@@ -1072,7 +1081,7 @@
          (_wb (write-file (sh/path-join wt b-sc)
                 "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
          (_ab (git-in wt (list "add" "-f" b-sc)))
-         (_cb (git-commit wt "t@alien.invalid" "test: pruned script symlink"))
+         (_cb (git-commit wt "1+test@users.noreply.github.com" "test: pruned script symlink"))
          (_rmb (sh/rm-rf (sh/path-join wt "build/sym_sc")))
          (_lb (sh/exec-cmd (list "ln" "-s" ext-d (sh/path-join wt "build/sym_sc")) ""))
          (r1 (manifest-audit wt no-lean-env runner lib-dir ext-sc))
@@ -1115,7 +1124,7 @@
          (_wus (write-file (sh/path-join wt us)
                  "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
          (_au (git-in wt (list "add" ul us)))
-         (_cu (git-commit wt "t@alien.invalid" "test: multi-error retention"))
+         (_cu (git-commit wt "1+test@users.noreply.github.com" "test: multi-error retention"))
          (_dup (write-file (sh/path-join wt "tools/scripts/check-lean-extraction.aln")
                  (sh/read-file-or ext-sc "")))
          (sl-a (sh/path-join wt "bench/verify/SymAfterUncov.lean"))
@@ -1153,7 +1162,7 @@
          (_wmf (write-file mf-wt (add-registration (read-file mf-wt)
                  (cat "(script-entry \"defer\" \"" ds "\" nil (list \"" dl "\") nil nil \"\")"))))
          (_ad (git-in wt (list "add" dl ds "bench/verify/check-lean-extraction.aln")))
-         (_cd (git-commit wt "t@alien.invalid" "test: defer + symlink"))
+         (_cd (git-commit wt "1+test@users.noreply.github.com" "test: defer + symlink"))
          (sdl (sh/path-join wt "bench/verify/SymAfterDefer.lean"))
          (sds (sh/path-join wt "bench/verify/check-after-defer-extraction.aln"))
          (_lsdl (sh/exec-cmd (list "ln" "-s" "/nonexistent_d" sdl) ""))
@@ -1192,7 +1201,7 @@
          (_mk1 (sh/mkdir-p (sh/path-join wt "build/dang_bd")))
          (_w1 (write-file (sh/path-join wt p-dg) "-- hand written\n"))
          (_a1 (git-in wt (list "add" "-f" p-dg)))
-         (_c1 (git-commit wt "t@alien.invalid" "test: dangling pruned build dir"))
+         (_c1 (git-commit wt "1+test@users.noreply.github.com" "test: dangling pruned build dir"))
          (_rmb (sh/rm-rf b-bak))
          (tr1 (xa-try
                 (lambda ()
@@ -1236,7 +1245,7 @@
                          (_wp2 (write-file (sh/path-join wt px2) "-- hand written\n"))
                          (_wp3 (write-file (sh/path-join wt px3) "-- hand written\n"))
                          (_ax (git-in wt (list "add" "-f" px1 px2 px3)))
-                         (_cx (git-commit wt "t@alien.invalid" "test: near-miss pruned top prefixes"))
+                         (_cx (git-commit wt "1+test@users.noreply.github.com" "test: near-miss pruned top prefixes"))
                          (rb (manifest-audit wt no-lean-env runner lib-dir ext-sc)))
                     (vec ra rb)))))
          (_ch2 (sh/exec-cmd (list "chmod" "700" lb lbc lac) ""))
@@ -1676,7 +1685,7 @@
 
 ;; Move every file that the bench/verify split moves to the other one of its two folders in wt.
 (def- flip-layout ((wt str)) -> any (!io !fs-ro !exec !try)
-  (sh/exec-in-dir wt nil (list "/bin/sh" "-c"
+  (sh/exec-in-dir wt (clean-env) (list "/bin/sh" "-c"
     (cat "set -eu; cd bench/verify; mkdir -p neg contracts os/net os/ui; "
          "flip() { new=$1 old=$2; shift 2; from=$old to=$new; if [ -e contracts/contracts_demo.lean ]; then from=$new to=$old; fi; "
          "for p; do for f in $from/$p.lean; do git mv \"$f\" $to/; done; done; }; "
@@ -1808,13 +1817,13 @@
          ;; run_verify.aln stays and needs this module as well.
          (_cp1 (write-file (sh/path-join wt "tools/scripts/rv_layout.aln") (read-file (sh/path-join wt "bench/verify/rv_layout.aln"))))
          (_cp1b (git-in wt (list "add" "tools/scripts/rv_layout.aln")))
-         (_c1 (git-commit wt "test@alien.invalid" "test: pre-move trusted-ref layout"))
+         (_c1 (git-commit wt "1+test@users.noreply.github.com" "test: pre-move trusted-ref layout"))
          (pre-sha (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
          (_mv2 (git-in wt (list "mv" "tools/scripts/check-lean-extraction.aln" "bench/verify/check-lean-extraction.aln")))
          (_mv2b (git-in wt (list "mv" "tools/scripts/lean_extract_manifest_ast.aln"
                                  "bench/verify/lean_extract_manifest_ast.aln")))
          (_mv2c (git-in wt (list "rm" "-q" "tools/scripts/rv_layout.aln")))
-         (_c2 (git-commit wt "test@alien.invalid" "test: move check-lean-extraction to bench/verify"))
+         (_c2 (git-commit wt "1+test@users.noreply.github.com" "test: move check-lean-extraction to bench/verify"))
          (r-tr (gate-run wt no-lean-env runner lib-dir pp-sc
                  (list "--base" pre-sha "--head" "HEAD" "--trusted-ref" pre-sha "--skip-review-trailer")))
          (f2 (chk (fx= (at r-tr 0) 0)
@@ -1891,7 +1900,7 @@
 (def- suite-commit-check ((wt str) (base str) (env (list (pair str (? str)))) (label str) (expected str) (fails i64))
   -> i64 (!io !fs-ro !exec !try)
   (let* ((add (git-in wt (list "add" "-A" "--" "bench/verify")))
-         (commit (git-commit wt "test@alien.invalid" (cat "test: " label)))
+         (commit (git-commit wt "1+test@users.noreply.github.com" (cat "test: " label)))
          (r (gate-run wt env (sh/path-join wt "build/alien-run") (sh/path-join wt "lib")
               (sh/path-join wt "tools/scripts/check_pre_push.aln")
               (list "--base" base "--head" "HEAD" "--trusted-ref" base "--skip-review-trailer")))
@@ -2263,7 +2272,7 @@
 ;; Commit the files of wt after `edits`, (path text) pairs where nil deletes the path, on top of commit `on`.
 (def- layout-commit ((wt str) (on str) (edits (list (pair str (? str))))) -> str (!io !fs !fs-ro !exec !try)
   (let* ((_c (git-in wt (list "clean" "-q" "-f" "-d" "lib"))) (_r (git-in wt (list "reset" "--hard" "-q" on)))
-         (_e (apply-edits wt edits)) (_a (git-in wt (list "add" "-A" "."))) (_k (git-commit wt "test@alien.invalid" "test: library layout")))
+         (_e (apply-edits wt edits)) (_a (git-in wt (list "add" "-A" "."))) (_k (git-commit wt "1+test@users.noreply.github.com" "test: library layout")))
     (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1))))
 
 (def- apply-edits ((wt str) (edits (list (pair str (? str))))) -> bool (!fs !exec)
@@ -2423,11 +2432,13 @@
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_mk (sh/mkdir-p td))
          (wt (sh/path-join td "wt"))
-         (rc (sh/exec-in-dir root nil
+         (rc (sh/exec-in-dir root (clean-env)
                (list "git" "-c" "core.hooksPath=/dev/null" "clone" "--shared" "--quiet" root wt) "")))
     (if (not (fx= (at rc 0) 0))
       (chk nil (cat "failed to create isolated shared clone for " grp ": " (s/trim (at rc 2))) 0)
       (let* ((_mkb (sh/mkdir-p (sh/path-join wt "build")))
+             (_un (git-in wt (list "config" "user.name" "Alien Test")))
+             (_ue (git-in wt (list "config" "user.email" "1+test@users.noreply.github.com")))
              (lok (link-wt-bins root wt (list "alien-compiler" "alien" "alien-run" "alien-fmt" "alien-lean")))
              (base-sha (if lok (seed-wt-baseline root wt) ""))
              (f0 (chk (and lok (fx> (len base-sha) 0)) (cat "isolated temp git clone (" grp ") & baseline SHA ready") 0))

@@ -13,14 +13,17 @@
 
 ;; Environment that hides the user's git setup and any enclosing repository from the scratch repository.
 (def- git-env () -> (list (pair str (? str)))
-  (list (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+  (list (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_COMMON_DIR" nil)
+        (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil) (cons "GIT_CONFIG_GLOBAL" "/dev/null")
         (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_PREFIX" nil) (cons "GIT_CONFIG_NOSYSTEM" "1")
-        (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil)
+        (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_AUTHOR_DATE" nil)
+        (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil) (cons "GIT_COMMITTER_DATE" nil)
+        (cons "ALIEN_ALLOWED_AUTHOR_EMAILS" nil) (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil) (cons "ALIEN_EXTRA_IP_TOKENS" nil)
         (cons "EMAIL" nil)))
 
 ;; Runs git in `td`, raising when it fails.
 (def- git-ok ((td str) (args (list str))) -> str !exec
-  (let ((r (sh/exec-in-dir td (git-env) (append (list "git" "-c" "core.hooksPath=/dev/null" "-c" "user.name=Test Dev" "-c" "user.email=dev@open.example") args) "")))
+  (let ((r (sh/exec-in-dir td (git-env) (append (list "git" "-c" "core.hooksPath=/dev/null" "-c" "user.name=Test Dev" "-c" "user.email=1+dev@users.noreply.github.com") args) "")))
     (if (fx= (at r 0) 0) (at r 1) (error (cat "fixture git failed: " (at r 2))))))
 
 ;; Writes `txt` to `rel` under `td`, creating its directory.
@@ -52,7 +55,7 @@
                    (wr td "bench/awfy/a.aln" ";; a\n") (wr td "bench/rattle/r.aln" ";; r\n") (wr td "bench/zstd/z.c" "/* z */\n")))
          (_i (git-ok td (list "init" "-q")))
          (_un (git-ok td (list "config" "user.name" "Test Dev")))
-         (_ue (git-ok td (list "config" "user.email" "dev@open.example")))
+         (_ue (git-ok td (list "config" "user.email" "1+dev@users.noreply.github.com")))
          (_a (git-ok td (list "add" "-A"))))
     (git-ok td (list "commit" "-q" "-m" "seed"))))
 
@@ -255,7 +258,7 @@
                    (wr td "tests/browser/check_browser_extraction.aln" ";; stub\n")))
          (_i (git-ok td (list "init" "-q")))
          (_un (git-ok td (list "config" "user.name" "Test Dev")))
-         (_ue (git-ok td (list "config" "user.email" "dev@open.example"))))
+         (_ue (git-ok td (list "config" "user.email" "1+dev@users.noreply.github.com"))))
     (commit-all td "seed trusted hook repo")))
 
 ;; Verifies one protected path requires unanimous 3-LLM review (fails with 1-LLM, passes with 3-LLM).

@@ -18,9 +18,13 @@
 
   ;; Environment of every child: no user configuration, and nothing inherited that points at another repository.
   (def- clean-env ((extra (list any))) -> (list any)
-    (append (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil)
-                  (cons "GIT_WORK_TREE" nil) (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_OBJECT_DIRECTORY" nil)
-                  (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil) (cons "ALIEN_DIR_DENSITY_PR" nil) (cons "ALIEN_DIR_DENSITY_REVERT" nil))
+    (append (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
+                  (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil)
+                  (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
+                  (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_AUTHOR_DATE" nil)
+                  (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil) (cons "GIT_COMMITTER_DATE" nil)
+                  (cons "ALIEN_ALLOWED_AUTHOR_EMAILS" nil) (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil) (cons "ALIEN_EXTRA_IP_TOKENS" nil)
+                  (cons "ALIEN_DIR_DENSITY_PR" nil) (cons "ALIEN_DIR_DENSITY_REVERT" nil))
             extra))
 
   ;; Run one setup script in the repository. Returns "" or its error output.
@@ -59,7 +63,7 @@
   ;; History: m0 has full (50), near (49), big (60), and "sp ace" (50). m1 on main splits big into big/t,
   ;; leaving 20, and edits one file it moves. m2 on main then edits a moved file, as later work would.
   (def- history () -> str
-    (cat "g init -q -b work .; g config user.name T; g config user.email t@open.example; "
+    (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; "
          "mk full 50 f; mk near 49 f; mk big 60 f; mk 'sp ace' 50 f; echo r > root; ci m0; g tag m0; "
          "mkdir big/t; i=21; while [ $i -le 60 ]; do g mv big/f$i big/t/f$i; i=$((i+1)); done; ci m1; g tag m1; "
          "printf 'later work\\n' >> big/t/f30; ci m2; g tag m2; "

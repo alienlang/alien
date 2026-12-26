@@ -200,6 +200,7 @@ jobs:
         env:
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
+          ALIEN_ALLOWED_AUTHOR_EMAILS: ${{ vars.ALIEN_ALLOWED_AUTHOR_EMAILS }}
         run: |
           set -euo pipefail
           # Post-push audit on main (trusted-toolchain PR enforcement lives in tools/ci/pre-push-gate.yml).
@@ -588,6 +589,7 @@ jobs:
         env:
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
+          ALIEN_ALLOWED_AUTHOR_EMAILS: ${{ vars.ALIEN_ALLOWED_AUTHOR_EMAILS }}
         run: |
           set -euo pipefail
           # Post-push audit on main using HEAD's verified build/{alien-run,alien-fmt} against BEFORE_SHA's
