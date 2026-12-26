@@ -1614,7 +1614,8 @@ tc-load old-start)ob(tc-load old-bump))($x14(not(or(and(!= ns 0)(u>= obj ns)(u<=
 )b)tok(call\"rt_w2p_msg_alloc\"(+ 40(+ h tl)))os(tc-load old-start)pinned(if(and(!= os 0)(u>= obj os)(u<=(
 + obj totb)(tc-load old-bump))(==(and(tc-load old-alt-start)1)0))0 1))($x14(== tok 0)0)($x9(pg -1)(impl(
 x86-64(if(==(call\"rt_acr_pagesz\")4096)($x12(call\"rt_acr_mv_pin_ok\"pinned)(set! pg(call
-\"rt_acr_sys_mremap\"a len len 5 0)))))(portable(set! pg -1)))(if(or(<= pg 0)(u> pg -4096)(!=(and pg 4095)
+\"rt_acr_sys_mremap\"a len len 5 0)))))(apple(set! pg -1))(portable($x8(psz(call\"rt_acr_pagesz\"))(if(and(> psz 0)(==(and(or a len)(- psz 1))0))($x12(call\"rt_acr_mv_pin_ok\"pinned)(progn(set! pg(call
+\"rt_acr_sys_mremap\"a len len 5 0))(if(and(> pg 0)(u<= pg -4096)(==(and pg(- psz 1))0))(sys-void mprotect a len 3))))))))(if(or(<= pg 0)(u> pg -4096)(!=(and pg 4095)
 0))(progn(set! pg(sys mmap 0 len 3 34 -1 0))($x11(or(<= pg 0)(u> pg -4096))(call-void\"rt_w2p_msg_free\"
 tok)(ret 0))(memcpy(i64->ptr pg)(i64->ptr a)len)(call-void\"rt_acr_madvise_inward\"a b))(if(and(!= os 0)(
 u>= obj os)(u<=(+ obj totb)(tc-load old-bump)))($x45(+(tc-load base)184)0 1)))(memcpy(i64->ptr(+ tok 64))(
