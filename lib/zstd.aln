@@ -723,6 +723,7 @@
                (c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
                (k (fx+ cbase (fxand i 63))))
           (cond
+            ((fx= c 0) (prep-lg9-disj fscr cfg cb-lo cb-hi (fx+ i 1) ar top szr tab))
             ((or (fx< c -1) (fx> c 512)) (i64-vec-set tab (fx+ cbase 63) -1))
             ((fx= c -1)
              (let* ((o7 (fxshl (fxand (fxshr cfg 28) 3) 8))
@@ -745,6 +746,7 @@
                (c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
                (k (fx+ 1216 (fxand i 31))))
           (cond
+            ((fx= c 0) (prep-off-lg8-disj fscr cfg (fx+ i 1) ar top szr tab))
             ((or (fx< c -1) (fx> c 256)) (i64-vec-set tab 1279 -1))
             ((fx= c -1)
              (let* ((v (u64-fx (bytes-u64-at (f/fse-sym-code-1280-tab) (fxshl (fxand (fx+ 128 i) 255) 3)) 576460752303423487))
@@ -795,6 +797,7 @@
                (c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
                (k (fx+ cbase (fxand i 63))))
           (cond
+            ((fx= c 0) (prep-lg-small-disj fscr cfg (fx+ i 1) ar top szr tab))
             ((or (fx< c -1) (fx> c sz)) (i64-vec-set tab (fx+ cbase 63) -1))
             ((fx= c -1)
              (let* ((loff (fxshl (fxand (fxshr cfg 30) 3) 6))
@@ -992,6 +995,7 @@
                (c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
                (k (fx+ 768 (fxand i 31))))
           (cond
+            ((fx= c 0) (prep-off-lg8-hi fscr cfg (fx+ i 1) ar top tab))
             ((or (fx< c -1) (fx> c 256))
              (i64-vec-set tab 799 (f/fse-hi-stamp-m (i64-vec-ref tab 799))))
             ((fx= c -1)

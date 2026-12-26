@@ -335,9 +335,11 @@
         (u8-x2-one-exit out (fxand cur 1073741823) p0))))
 
   ;; Single-stream u64 1-symbol loop writing 5 bytes per reload directly into out !u8-vec (zero build-tab2, 0-BCE IPA inner loop).
+  ;; Exact safe bit floor `max(63, p8 + 5*depth - 57)` keeps `cur1 >= 8 >= 0` and `cur_after >= p8`, draining up to 54 extra tail bits in 5-sym PWF!
   (def- u8-x1-one ((s str) (end i64) (floor64 i64) (cur i64) (tab (&i32-vec 2048)) (sh i64) (depth i64) (mask i64)
                    (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
-    (let ((lim5 (fx- limit 5)) (floor7 (fx- floor64 57)) (cur57 (fx- cur 57)) (slim64 (fxshl (fx- (len s) 8) 3)))
+    (let* ((lim5 (fx- limit 5)) (f0 (fx- (fx+ (fx- floor64 64) (fx* depth 5)) 57))
+           (floor7 (if (fx< f0 63) 63 f0)) (cur57 (fx- cur 57)) (slim64 (fxshl (fx- (len s) 8) 3)))
       (if (or (fx< pos 0) (fx< lim5 0) (fx> pos lim5) (fx> lim5 134217722)
               (fx< floor7 63) (fx> floor7 1073741823) (fx< cur 64) (fx< cur57 floor7) (fx< cur57 0)
               (fx> cur57 slim64) (fx>= cur 1073741824) (fx< sh 53) (fx> sh 63)
@@ -553,6 +555,7 @@
                ((fx< md 0) 0)
                (has-x2 (fxshr md 6))
                (d9? (b/min-size (fxshr ma 6) (fx+ 1 (fxshr (fx* md 1213) 16))))
+               ((fx>= sh 56) (b/min-size (fxshr ma 6) (fx+ 1 (fxshr (fx* md (cond ((fx>= sh 60) 3276) ((fx>= sh 58) 2184) (t 1638))) 16))))
                (t (quad4-x1-nb md ma sh))))
            (n (b/min-size no nb)))
       (if (fx>= n 1)
@@ -581,8 +584,9 @@
            (end-off (fx+ lbase total))
            (ac (fxor a (fxshl c 28))) (de (fxor d (fxshl e 28)))
            (ed (fxor end (fxshl depth 28))) (ll (fxor left (fxshl last 25)))
-           (ac64 (fxor (fx+ (fxshl a 3) 7) (fxshl (fx+ (fxshl c 3) 7) 30)))
-           (de64 (fxor (fx+ (fxshl d 3) 7) (fxshl (fx+ (fxshl e 3) 7) 30)))
+           (fl-off (if (or has-x2 (fx< a 15)) 7 (fx- (if (fx= depth 9) 54 (fx* depth 5)) 57)))
+           (ac64 (fxor (fx+ (fxshl a 3) fl-off) (fxshl (fx+ (fxshl c 3) fl-off) 30)))
+           (de64 (fxor (fx+ (fxshl d 3) fl-off) (fxshl (fx+ (fxshl e 3) fl-off) 30)))
            (oa0 lbase) (oc0 (fx+ lbase left))
            (od0 (fx+ lbase (fxshl left 1))) (oe0 (fx+ lbase (fx* left 3)))
            (oac0 (fxor oa0 (fxshl oc0 27)))
@@ -653,24 +657,35 @@
          (let ((t2# (huff-tab2 tr#)))
            (four-streams-raw ,s ,p ,end (huff-depth tr#) (not (null t2#)) tab# (if (null t2#) tab# t2#) ,n ,lbase ,buf0)))))
 
-  ;; Zero-allocation 2x-unrolled 16B/iter PWF leaf raw copy from `s[q..q+left)` into `dst[dpos..dpos+left)` (0 B/iter steady state).
+  ;; Single-branch counted 32B/iter (`4 x u64`) PWF bulk copy `s[q..q+32*n)` -> `dst[dpos..dpos+32*n)` (unboxed `q/dpos/n`, 0 allocs).
+  (def- raw-to-u8-32 ((s str) (n i64) (q i64) (dpos i64) (dst !u8-vec)) -> !u8-vec
+    (let* ((w0 (bytes-u64-at s q)) (w1 (bytes-u64-at s (fx+ q 8)))
+           (w2 (bytes-u64-at s (fx+ q 16))) (w3 (bytes-u64-at s (fx+ q 24)))
+           ((d1 !u8-vec) (u8-vec-set-u64 dst dpos w0))
+           ((d2 !u8-vec) (u8-vec-set-u64 d1 (fx+ dpos 8) w1))
+           ((d3 !u8-vec) (u8-vec-set-u64 d2 (fx+ dpos 16) w2))
+           ((d4 !u8-vec) (u8-vec-set-u64 d3 (fx+ dpos 24) w3))
+           (n1 (fx- n 1)))
+      (if (fx> n1 0) (raw-to-u8-32 s n1 (fx+ q 32) (fx+ dpos 32) d4) d4)))
+
+  ;; Zero-allocation 32B/iter counted bulk copy + byte tail from `s[q..q+left)` into `dst[dpos..dpos+left)` (0 B/iter steady state).
   (def raw-to-u8 ((s str) (q i64) (dpos i64) (left i64) (dst !u8-vec)) -> !u8-vec
     (cond
-      ((fx>= left 16)
-       (let (((d1 !u8-vec) (u8-vec-set-u64 dst dpos (bytes-u64-at s q))))
-         (raw-to-u8 s (fx+ q 16) (fx+ dpos 16) (fx- left 16) (u8-vec-set-u64 d1 (fx+ dpos 8) (bytes-u64-at s (fx+ q 8))))))
-      ((fx>= left 8) (raw-to-u8 s (fx+ q 8) (fx+ dpos 8) (fx- left 8) (u8-vec-set-u64 dst dpos (bytes-u64-at s q))))
+      ((fx>= left 32)
+       (let* ((n (fxshr left 5)) (n32 (fxshl n 5)))
+         (raw-to-u8 s (fx+ q n32) (fx+ dpos n32) (fx- left n32) (raw-to-u8-32 s n q dpos dst))))
       ((fx> left 0) (raw-to-u8 s (fx+ q 1) (fx+ dpos 1) (fx- left 1) (u8-vec-set dst dpos (byte s q))))
       (t dst)))
 
   ;; Adaptive X3/X2 table gate shared across stateless & workspace paths: skips wasteful `build-tab2` on high-entropy streams.
-  (def- huff-want-x2? ((depth i64) (n i64) (k i64) (fmt i64) (r i64) (min-n i64)) -> bool
-    (and (fx>= n min-n)
-         (or (fx= fmt 0)
-             (and (cond ((fx< depth 9) t)
-                        ((fx= depth 9) (and (fx>= n (if (fx> min-n 2048) 8192 2048)) (fx<= (fxshl k 3) (fx* n 5))))
-                        (t (fx<= (fxshl k 3) (fx* n 6))))
-                  (fx< r 134217720)))))
+  (defmacro huff-want-x2? (depth n k fmt r min-n)
+    `(let ((d# ,depth) (n# ,n) (mn# ,min-n))
+       (and (fx>= n# mn#)
+            (or (fx= ,fmt 0)
+                (and (cond ((fx< d# 9) t)
+                           ((fx= d# 9) (and (fx>= n# (if (fx> mn# 2048) 8192 2048)) (fx<= (fxshl ,k 3) (fx* n# 5))))
+                           (t (fx<= (fxshl ,k 3) (fx* n# 6))))
+                     (fx< ,r 134217720))))))
 
   ;; Parses literal header and (if kind == 2) Huffman tree + adaptive X2 tab2 warmup without touching the literal buffer.
   ;; Returns (err, kind, fmt, data-start, next-pos, lit-len, tree); negative next-pos signals max-out limit exceeded.
