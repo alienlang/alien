@@ -1,6 +1,6 @@
 ;; regress: modes=o1,noa64
 ;; Frontend soundness regressions for:
-;; (1) shadowed ADT match field accessors (`xa-gtyp-eval-mfld` / `xa-typ-mfld-call` / `xa-fncap-eff-tracked-p`)
+;; (1) shadowed ADT match field accessors (`xa-gtyp-eval-mfld` / `xa-typ-mfld-ty` / `xa-fncap-eff-tracked-p`)
 ;;     across newtype, `!pure` effect contract, function, scalar, `if-match`, and module-qualified ADTs;
 ;; (2) signed 62..64-bit integer literals (`"i64b"`) rejecting non-numeric targets under `--strict-types` and
 ;;     nominal newtypes in both modes while preserving `i64-vec` / `int` / `num` compatibility;

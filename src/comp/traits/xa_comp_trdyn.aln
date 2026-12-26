@@ -1379,7 +1379,7 @@
 ;; single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
 ;; definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
 ;; of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
-;; (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
+;; (`" ?xctor:<C>"`, `xa-xif-put-xctor`).
 (def- xa-trdyn-null-ok-p (rhs ct dt env state)
   (let ((tname (if (and (pairp dt) (equal (car dt) "g") (pairp (cdr dt)) (stringp (nth 1 dt))) (nth 1 dt) nil)))
     (and tname (pairp rhs) (symbolp (car rhs)) (not (null (car rhs))) (null (cdr rhs))
@@ -1390,9 +1390,20 @@
           (xa-trdyn-null-xctor-p (str (car rhs)) tname (vec-ref state 3))
           (xa-trdyn-null-ctor-p frec tname (vec-ref state 3)))))))
 
+;; Tests whether `hn`, declared to return `rawret`, is a sibling's proven constructor of the ADT `rawret` names
+;; (`xa-xif-put-xctor`) that no definition of this module replaces: it has no record here, or a body-less extern one.
+(def xa-xctor-p (hn rawret state)
+  (let ((frec (xa-sb-get-val hn (vec-ref state 1))) (st0 (vec-ref state 3)))
+    (if (or (and (not (null frec)) (not (null (nth 3 frec)))) (null (pairp rawret)))
+      nil
+      (let ((k (xa-sb-get-val (cat " ?xctor:" (string-downcase hn)) st0)))
+        (and (not (null k))
+          (equal (xa-sb-get-val (cat "datatag:" (str (if (pairp k) (car k) k))) st0)
+            (cat "struct:" (string-downcase (str (car rawret))))))))))
+
 ;; Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
 (def- xa-trdyn-null-xctor-p (nm tname st0)
-  (let ((k (xa-sb-get-val (cat " ?xnull:" (string-downcase nm)) st0)))
+  (let ((k (xa-sb-get-val (cat " ?xctor:" (string-downcase nm)) st0)))
     (and (numberp k) (equal (xa-sb-get-val (cat "datatag:" (str k)) st0) (cat "struct:" tname)))))
 
 ;; Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.

@@ -210,6 +210,13 @@
 (def- stage-source ((path str) (text str)) -> str (!fs !try)
   (if (sh/write-atomic path text 384) path (error (cat "Could not write " path))))
 
+;; True when the listing `out` names a cached object of every unit in `units` (`<unit>_<hash>.xao2`).
+(def- has-objects ((out str) (units (list str))) -> bool
+  (cond
+    ((null units) t)
+    ((s/contains out (cat "/" (car units) "_")) (has-objects out (cdr units)))
+    (t nil)))
+
 ;; Run the same aliased module graph through the whole-program compiler and the actual XAO linker.
 (def- run-smoke ((env runner) (dir str) (find str) (failed i64)) -> i64 (!io !fs !exec !try)
   (let* ((path (stage-source (sh/path-join dir "smoke.aln") (smoke-source)))
@@ -218,10 +225,12 @@
          (next (report "multi-module aliased imports" (success-42 whole) whole failed))
          (cache (sh/path-join dir "xao"))
          (vars (list (cons "ALIEN_XAO_KEY_FILE" (sh/path-join dir "xao.key"))))
-         (xao (alien env vars (append (list "--xao-cache" cache "--workers" "1") entry)))
-         ;; The CLI bundles aliased imports into a user unit before emitting the XAO object.
-         (objects (timed env nil (list find cache "-type" "f" "-name" "_bundle_*.xao2" "-print" "-quit")))
-         (built (and (fx= (at objects 0) 0) (not (equal (at objects 1) ""))))
+         ;; Cold: every module and the stdlib compile to objects of their own, over a minute of CPU.
+         (xao (alien-timeout env vars 600 (append (list "--xao-cache" cache "--workers" "4") entry)))
+         ;; Each module compiles to its own object: a fallback to one bundled unit would leave a lone `_bundle_*`.
+         (objects (timed env nil (list find cache "-type" "f" "-name" "*.xao2" "-print")))
+         (built (and (fx= (at objects 0) 0) (not (s/contains (at objects 1) "/_bundle_"))
+                     (has-objects (at objects 1) (list "smoke" "html" "core" "schema" "view" "router" "controller" "result"))))
          (linked (s/contains (cat (at xao 1) (at xao 2)) "backend=xao")))
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
 

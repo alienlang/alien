@@ -4690,7 +4690,7 @@ A call through a handler read out of an effect-carrying value, such as `(funcall
 - **Generic bodies are re-checked per claiming instantiation**:
   - When a direct call, `funcall`/`apply` of a generic reference, or `let`-polymorphic alias binds a returning type parameter to a claiming type, the body is re-checked with that parameter treated as claiming (blocking `(def (sneak A) ((x A) (y any)) -> A y)`).
   - Generics without a declared return type treat parameters mentioned in their inferred return type (or all parameters if unknown) as returning, and nested `let`-polymorphic lambdas re-record each use with its own variables.
-  - Separately compiled `.xao` generics have no body to re-check and fail closed (`generic <name> is defined in a separately compiled unit ...`); build those units together or keep the parameter in argument positions only.
+  - Separately compiled `.xao` generics have no body to re-check and fail closed (`generic <name> is defined in a separately compiled unit ...`); build those units together or keep the parameter in argument positions only. A compiler-generated generic ADT constructor is exempt, since its producer publishes a proof that its body only stores its parameters; a user function or an override with the same name and type never is.
 - **Function joins only take arguments both branches accept**:
   - The joined type of `(if c f1 f2)` meets the parameter types of `f1` and `f2` (`(pair A B)` meets `(list E)` only when `A` fits `E` and `B` fits `(list E)`).
   - When no argument suits both, the gradual join falls back to bare `fn` (checked by callees' runtime guards) and `--strict-types` rejects the join.

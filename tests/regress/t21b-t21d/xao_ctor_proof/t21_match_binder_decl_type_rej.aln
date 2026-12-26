@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,noa64
+;; A `match` binder reads the field itself, so its type is the one the `data` declaration gives, even when a user
+;; definition replaces the generated accessor `Okk-val` with another result type.
+(data (Res ok err) (Okk (val ok)) (Errr (err err)))
+
+;; Replaces the generated accessor; no `match` calls it.
+(def (Okk-val ok err) ((x (Res ok err))) -> str "zz")
+
+;; Returned an `a` as a `str` when the binder took the replacement's result type.
+(def (f a) ((r (Res a str))) -> str (match r ((Okk b) b) ((Errr _) "e")))
+
+;; Read the length of the integer 7.
+(def main () -> i64 (len (f (Okk 7))))

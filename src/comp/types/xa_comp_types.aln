@@ -732,23 +732,36 @@
 (def- xa-typ-eval-mty-marker (args env kstk state)
   (if (xa-mty-legacy-inner-p args) (xa-typ-eval (nth 1 args) env kstk state) (xa-typ-cont 0 kstk state)))
 
-;; Legacy-pass view of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): the accessor call `(acc v)`
-;; whose type the binder takes when `v` is statically the variant's monomorphic ADT (ignoring lexical shadowing of
-;; `acc`, since runtime projection lowers directly to `__xa_b_vec-ref`), else nil.
-(def- xa-typ-mfld-call (args env)
+;; Canonical legacy mono field type of slot `i` (0-based) of exact variant `vname` in `data:` variant list `vm`, else 0.
+(def- xa-typ-mfld-vtype (vname i vm)
+  (cond
+    ((or (null vm) (fx< i 0)) 0)
+    ((and (pairp (car vm)) (equal (car (car vm)) vname))
+     (let ((t0 (xa-nth-safe i (nth 3 (car vm))))) (if (null t0) 0 t0)))
+    (t (xa-typ-mfld-vtype vname i (cdr vm)))))
+
+;; Legacy-pass static type of an ADT `match` field-read marker (see `xa-gtyp-mfld-spec`): returns `(t . ty)` from the
+;; marker's instantiated hint or the `data:` declaration's canonical field type for `(tname, vname, idx)`, `(nil . acc)`
+;; only when neither `data:` nor ` ?typmeta:` exists, or nil when `v` is not statically `struct:<tname>`.
+(def- xa-typ-mfld-ty (args env state)
   (let* ((spec (xa-gtyp-mfld-spec args))
          (rhs (if (null spec) nil (nth 1 args)))
          (vs (if (and (pairp rhs) (pairp (cdr rhs)) (symbolp (nth 1 rhs)) (not (null (nth 1 rhs)))) (nth 1 rhs) nil))
          (vh (if (null vs) nil (xa-avl-get (str vs) env))))
-    (if (and (not (null vh)) (equal (cdr vh) (cat "struct:" (nth 1 spec)))) (list (car spec) vs) nil)))
-
-;; Legacy type of a generic ADT `match` field binder from the marker's instantiated raw-type hint (see
-;; `xa-mac-mfld-hint`), when the matched value is statically that ADT and the accessor is unshadowed; else nil.
-(def- xa-typ-mfld-hint (args env state)
-  (let* ((spec (xa-gtyp-mfld-spec args))
-         (call (if (and (pairp spec) (pairp (cdr (cdr spec)))) (xa-typ-mfld-call args env) nil))
-         (ty (if (null call) 0 (xa-norm-type-in (nth 2 spec) (nth 2 state) t nil t))))
-    (if (equal ty 0) nil ty)))
+    (if (or (null vh) (not (equal (cdr vh) (cat "struct:" (nth 1 spec)))))
+      nil
+      (let* ((stypes (nth 2 state))
+             (tname (nth 1 spec))
+             (vname (nth 2 spec))
+             (hty (if (pairp (cdr (cdr (cdr spec)))) (xa-norm-type-in (nth 3 spec) stypes t nil t) 0)))
+        (if (not (equal hty 0))
+          (cons t hty)
+          (let ((dh (xa-sb-get-val (cat "data:" tname) stypes))
+                (tm (xa-sb-get-val (cat " ?typmeta:" tname) stypes)))
+            (cond
+              ((and dh (numberp (xa-nth-safe 2 rhs))) (cons t (xa-typ-mfld-vtype vname (- (nth 2 rhs) 1) (nth 1 dh))))
+              ((or dh tm) (cons t 0))
+              (t (cons nil (str (car spec)))))))))))
 
 ;; Core explicit-stack gradual type inferencer computing the static type of an expression under `env` and `state`.
 (def xa-typ-eval (expr env kstk state)
@@ -823,8 +836,12 @@
                    (cond
                      ((xa-mty-marker-spec args) (xa-typ-eval-mty-marker args env kstk state))
                      ((xa-trdyn-mspec args) (xa-typ-cont 0 kstk state))
-                     ((xa-typ-mfld-hint args env state) (xa-typ-cont (xa-typ-mfld-hint args env state) kstk state))
-                     ((xa-typ-mfld-call args env) (xa-typ-eval-fn-ret (str (car (xa-typ-mfld-call args env))) kstk state))
+                     ((xa-gtyp-mfld-spec args)
+                      (let ((mr (xa-typ-mfld-ty args env state)))
+                        (cond
+                          ((null mr) (xa-typ-eval (nth 1 args) env kstk state))
+                          ((car mr) (xa-typ-cont (cdr mr) kstk state))
+                          (t (xa-typ-eval-fn-ret (cdr mr) kstk state)))))
                      ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
                       (xa-typ-eval (nth 1 (nth 2 args)) env kstk state))
                      ((pairp (cdr args))

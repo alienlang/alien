@@ -606,6 +606,8 @@
            (frec (if (null funs) nil (get funs hn))))
       (cond
         ((and (null bound) (null nbound)) dyn)
+        ;; A sibling's proven constructor only stores its parameters, so its body casts nothing.
+        ((xa-xctor-p hn (cdr ghit) state) dyn)
         ((or (null frec) (null (nth 3 frec)))
          (error
            (cat (xa-cat5 "Capability error in " (vec-ref state 0) ": generic " hn " is defined in a separately compiled unit, so its body cannot be re-checked for the ") "effect-carrying instantiation of its type parameters; compile the units together")))

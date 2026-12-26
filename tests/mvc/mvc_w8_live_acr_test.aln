@@ -238,9 +238,13 @@
          (fd (if (fx= (http/httpreply-status gr) 200) (http/http-open c "GET" (cat "/mvc/stream?grant=" g "&channel=" ch) (list (cons "Sec-Fetch-Site" "same-origin")) "") nil)))
     (if (null fd) nil (let ((head (http/http-read-until fd "\r\n\r\n" 3000))) (if (string-eq-at head 0 "HTTP/1.1 200 ") fd (progn (net/acr-tcp-close fd) nil))))))
 
-;; SSE bytes read until they contain needle (at most n reads of up to 3 s).
+;; SSE bytes read until they contain needle: at most n reads of up to 3 s, an empty one costing an eighth of the rest
+;; too, so a large n does not wait long for a stream that stopped.
 (def- read-until-has ((fd i64) (acc str) (needle str) (n i64)) -> str !io
-  (if (or (has-p acc needle) (fx<= n 0)) acc (read-until-has fd (cat acc (http/http-read-until fd "\n\n" 3000)) needle (fx- n 1))))
+  (if (or (has-p acc needle) (fx<= n 0))
+    acc
+    (let ((x (http/http-read-until fd "\n\n" 3000)))
+      (read-until-has fd (cat acc x) needle (fx- (fx- n 1) (if (equal x "") (fx/ n 8) 0))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. The H1 live probe (BootCell, live-ns, registry, mount, grant, SSE, event, guard, tenant, 64-op batch)
@@ -270,7 +274,8 @@
     (chk "mount behind the cell" (and (fx= (http/httpreply-status pg) 200) (equal base "/w/_live/boardlive") (lc/live-hex16-p inst)))
     (if (null fd) (chk "probe SSE attach" nil)
       (let* ((e1 (event c base inst (aid 1) 1 "add" (list (cons "title" "first")) nil)) (f1 (read-until-has fd "" "first" 4))
-             (e2 (event c base inst (aid 2) 2 "bulk" (list (cons "n" "64")) nil)) (f2 (read-until-has fd "" "\"seq\":65" 30)))
+             ;; A read may return a single frame, so the 64 frames need at least 64 reads.
+             (e2 (event c base inst (aid 2) 2 "bulk" (list (cons "n" "64")) nil)) (f2 (read-until-has fd "" "\"seq\":65" 80)))
         (net/acr-tcp-close fd)
         (chk "probe event 200" (and (fx= (http/httpreply-status e1) 200) (equal (http/httpreply-body e1) "{\"ev\":1,\"seq\":1}")))
         (chk "probe live-patch frame from the socket" (and (has-p f1 "event: live-patch\n") (has-p f1 "first")))

@@ -1190,7 +1190,7 @@
     (xa-nt-collect-bodies forms (xa-nt-collect-bases forms st1))))
 
 ;; Extracts the ordered list of field name symbols from a struct or variant field-spec list.
-(def- xa-mac-struct-fnames (fields acc)
+(def xa-mac-struct-fnames (fields acc)
   (if (null fields)
     (reverse acc)
     (xa-mac-struct-fnames (cdr fields) (cons (xa-mac-field-name (car fields)) acc))))

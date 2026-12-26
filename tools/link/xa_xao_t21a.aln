@@ -167,7 +167,9 @@
            (let ((f (car (at r 1))))
              (cond
                ((and (equal h "__xa_struct_meta") (fx>= (xal-list-len f) 6))
-                (xal-t21a-type-needs-t21-p (list (nth 5 f)) nt-names 0))
+                ;; Slot 5 is a list of field types: each is its own type, or a bare first `i64-vec` would read as a
+                ;; compound-length head over the next field.
+                (xal-t21a-type-needs-t21-p (if (pairp (nth 5 f)) (nth 5 f) nil) nt-names 0))
                ((and (equal h "__xa_data_meta") (fx>= (xal-list-len f) 7))
                 (xal-t21a-type-needs-t21-p (list (nth 6 f)) nt-names 0))
                ((and (equal h "__xa_type_meta") (fx>= (xal-list-len f) 5))
@@ -584,9 +586,27 @@
        "Self-test failed: t21a phase-2 refine gate missed signature mentioning sibling newtype")
       (t nil))))
 
+;; Checks which `__xa_struct_meta` field lists need the `t21` marker: a packed vector before a list-typed field is two
+;; plain types, while a compound length or a newtype needs it in any slot.
+(def- xal-t21a-st-fields () -> (? str)
+  (let* ((nts (put (map) "userid" t))
+         (need (lambda ((fields str)) -> bool
+                 (xal-t21a-meta-needs-t21-p (cat "(__xa_struct_meta \"p\" 2 (0 0) 0 " fields " nil)") nts))))
+    (cond
+      ((or (funcall need "(i64-vec (list i64))") (funcall need "(f64-vec (vec i64) str)") (funcall need "nil")
+           (funcall need "(vec i64 (list i64))") (funcall need "((i64-vec 4) i64)"))
+       "Self-test failed: t21a read a struct's field list as one type")
+      ((not (and (funcall need "((i64-vec (+ n 1)) i64)") (funcall need "(i64 (vec i64 (+ n 1)))")
+                 (funcall need "(i64-vec (list (u8-vec (+ n 1))))")))
+       "Self-test failed: t21a missed a compound length in a struct field")
+      ((not (and (funcall need "(userid (list i64))") (funcall need "(i64-vec (list userid))") (funcall need "(i64 &userid)")))
+       "Self-test failed: t21a missed a newtype in a struct field")
+      (t nil))))
+
 ;; Runs all Wave-T21 Pillar A linker self-tests, returning the first failure message or nil.
 (def xal-run-self-test-t21a () -> (? str) !try
   (or (xal-t21a-st-records)
+      (xal-t21a-st-fields)
       (xal-t21a-st-dups)
       (xal-t21a-st-producers)
       (xal-t21a-st-grouping)))

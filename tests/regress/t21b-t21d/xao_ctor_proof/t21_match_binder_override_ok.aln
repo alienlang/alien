@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; User accessor overrides with `!io` effects, effect parameters, or wrong return types must not pollute pure `match`
+;; binders or break legacy builtin checks such as `(car v)` on a `(list a)` field. A valid `match` on an ADT whose
+;; type parameter is implicit in the function header must also pass, since the legacy pass normalizes the binder
+;; hint with every declared type parameter allowed.
+
+(data NBox (MkNBox (n i64)))
+
+;; Effectful override on a non-generic ADT accessor; pure `match` must ignore it.
+(def (MkNBox-n !e) ((x NBox)) -> i64 !io (progn (print "side effect") 0))
+
+(data (EBox !e) (MkEBox (n i64) (cb (fn () i64 !e))))
+
+;; Effectful override on an effect-parametric ADT accessor; pure `match` must ignore it.
+(def (MkEBox-n !e) ((x (EBox !e))) -> i64 !io (progn (print "side effect") 0))
+
+;; Pure `match` on `NBox` must not inherit `!io` from the overridden accessor.
+(def pure-nbox ((b NBox)) -> i64
+  (match b ((MkNBox n) (fx+ n 1))))
+
+;; Pure `match` on `(EBox !pure)` must not inherit `!io` from the overridden accessor.
+(def pure-ebox ((b (EBox !pure))) -> i64
+  (match b ((MkEBox n cb) (fx+ n (funcall cb)))))
+
+(data (LBox a) (MkLBox (val (list a))))
+
+;; Wrong-typed override on a `(list a)` accessor; legacy `(car v)` check must still see `(list a)`.
+(def (MkLBox-val a) ((x (LBox a))) -> i64 0)
+
+;; Generic `match` binder `v` must keep declared `(list a)` in both legacy (`xa-typ-chk-bi-args`) and generic passes.
+(def (head-generic a) ((b (LBox a))) -> a
+  (match b ((MkLBox v) (car v))))
+
+;; Monomorphic `match` binder `v` must also keep `(list i64)`.
+(def head-mono ((b (LBox i64))) -> i64
+  (match b ((MkLBox v) (car v))))
+
+(data (Opt a) (Som (v (list a))) Non)
+
+;; Implicit `a` (no `(cnt a)` header): the legacy pass must accept the `(list a)` binder hint for `(len xs)`.
+(def cnt ((o (Opt a))) -> i64 (match o ((Som xs) (len xs)) ((Non) 0)))
+
+;; Exercise every pure `match` binder above and sum their results.
+(def main () -> i64
+  (let* ((a (pure-nbox (MkNBox 10)))
+         (b (pure-ebox (MkEBox 12 (lambda () -> i64 8))))
+         (c (head-generic (MkLBox (list 5 6))))
+         (d (head-mono (MkLBox (list 7 8))))
+         (e (cnt (Som (list 1 2 3))))
+         (f (cnt (Som (list "x" "y"))))
+         (g (cnt (Non))))
+    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) g))))

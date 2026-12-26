@@ -257,7 +257,7 @@
 
 ;; One try each minute with 5 at once. The stored time is d = 2^k + e milliseconds from now, for all k that fit. A try
 ;; is charged one minute when the stored time then ends within 5 minutes of now. Anything later is refused, also where
-;; a product of it would not fit a machine word.
+;; a product of it would not fit a machine word, and so is a negative stored time (before 1970), which no clock wrote.
 (def- all-locks ((g rl/GcraParams) (k i64) (e i64)) -> bool
   (cond
     ((fx= k 60) t)
@@ -266,8 +266,8 @@
               (one (lambda ((d i64)) -> bool
                      (let ((end (fx+ (if (fx> d 0) d 0) 60000)))
                        (match (mf/lockout-charge g (fx+ now d) now)
-                         ((mf/LkCharge x) (and (fx<= end 300000) (fx= x (fx+ now end))))
-                         ((mf/LkDeny s) (and (fx> end 300000) (fx>= s 1))))))))
+                         ((mf/LkCharge x) (and (fx>= (fx+ now d) 0) (fx<= end 300000) (fx= x (fx+ now end))))
+                         ((mf/LkDeny s) (and (or (fx< (fx+ now d) 0) (fx> end 300000)) (fx>= s 1))))))))
          (check (cat "a stored time " (str d) " ms after now") (or (fx> d (fx- 1152921504606846975 now)) (one d)))
          (check (cat "a stored time " (str d) " ms before now") (one (fx- 0 d)))
          (all-locks g k (fx+ e 1))))))

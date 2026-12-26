@@ -452,7 +452,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
 - **`--no-typecheck` (`cflags` slot 6) & `--strict-types` (`cflags` slot 8)**:
   - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L446) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
-    rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L1002)), `XIF1` type merges, static
+    rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L1019)), `XIF1` type merges, static
     typechecking ([`xa-typ-chk-defuns`](../src/comp/types/xa_comp_types_chk.aln#L1429), the `xa-gtyp-*` checker,
     and the `-O2` type precheck), and the `-O2` `f64` dual-entry signature table
     ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1593)); it also turns off closed-world
@@ -1403,8 +1403,18 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   `XIF1` from a separately compiled `.xao` unit has no body in the importing unit, so such an instantiation
   is a compile error (`generic <name> is defined in a separately compiled unit ...`) rather than an
   unchecked cast; parameters met only in argument positions, and every non-claiming instantiation, are
-  unaffected. Whole-program builds re-check normally, and `alien --file --xao-cache` (which compiles
-  imported modules as separate units) automatically falls back to a bundled whole-program build when a
+  unaffected. The one exemption is a generic ADT constructor the compiler generated: its body only stores its
+  parameters behind the variant tag, so the producer keeps `(__xa_vec_lit <tag>)` as the body of its interface stub
+  ([`xa-xif-ctor-body`](../src/xa_comp_mod_iface.aln#L1029)) and an importer records the name as a proven constructor
+  ([`xa-xif-put-xctor`](../src/xa_comp_mod_iface.aln#L1435)) when that tag belongs to the ADT the stub
+  returns. The proof comes from the producer alone and is never inferred from a signature: a user function or an
+  override of a constructor, whatever its name and type, publishes no proof and stays refused, and a build with
+  `--check-contracts` trusts none. A constructor of an effect-parameterized ADT takes the `keep-cap` branch of
+  [`xa-xif-sig-line-pair`](../src/xa_comp_mod_iface.aln#L984) instead, because its stub has to carry the capability
+  spec, so it publishes no proof either and a claiming instantiation of it still fails closed. A `match` binder
+  never calls the field's accessor, so it takes the field type the
+  `data` declaration gives, even when a module keeps the accessor private or a definition replaces it. Whole-program builds
+  re-check normally, and `alien --file --xao-cache` (which compiles imported modules as separate units) automatically falls back to a bundled whole-program build when a
   claiming cross-unit generic instantiation is encountered.
 - **`!dyn` dynamic calls bypass parameter effect contracts**: a `!dyn` function may dynamically call a 0-capability function that trusts a `(Router !pure)` parameter on an `(Router !io)` it received as `any`. The effect is attributed to the `!dyn` caller, which could call the handler directly, and no value with a forged static type escapes it (see [Effect Erasure & the `!dyn` Trust Boundary](verification-and-security.md#effect-erasure--the-dyn-trust-boundary)).
 - **A local or user-defined `map` does not shadow the `(map k v ...)` constructor in compiled code**: the macro rewriter expands an even-argument `(map ...)` call into the HAMT constructor before name resolution, so `(let ((map f)) (map 1 2))` or a top-level `(def map ...)` builds a map in native code while `alien-eval` calls the binding. First-class uses (`(funcall map ...)`, `(apply map ...)`, passing `map`) agree on every backend.
