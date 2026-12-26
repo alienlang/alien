@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The ML runtime's `guard` and `dlopen` suites now check what a `fork()` child does with inherited locks, counts, tables and
+  registries, and which libraries stay mapped after `dlclose`. They catch 31 planted faults that they missed before.
 - Extended the clean-room Lean 4.36.0 x86-64 translation validation model to 108 Tier-1 opcodes by adding
   `cmpRM64` (`0x3B` reg-mem 64-bit compare across all 7 disp0/disp8/disp32/SIB/REX forms, with non-equal,
   equality, and nonzero-displacement semantic theorems plus positive/negative mutants) and upgraded

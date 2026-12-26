@@ -123,8 +123,8 @@
                               " holds the SIGBUS guard lock (status " (str st) ")")))))
 
   ;; Two threads raise SIGBUS through the guard while 400 children leave through exit(0) (rt_sigbus_fini). A child that inherits a
-  ;; handler in flight must neither hang nor crash. The reset of that count in the child is not checked here: without it, exit only
-  ;; gives up after 25 ms.
+  ;; handler in flight must neither hang nor crash. guard-fork-depth! checks the reset of that count: without it, exit only waits
+  ;; 25 ms longer.
   (def guard-fork-sigbus! () -> any (!io !ffi)
     (let* ((saved (host-act! "bus_count" 0 nil)) (st (ffi-create "cpu" 1)))
       (check! (and (not (= st 0)) (sigbus-init?)) "fork-sigbus: install rt_sigbus_handler over returning host handler")

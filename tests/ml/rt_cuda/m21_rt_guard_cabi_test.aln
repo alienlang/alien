@@ -3,6 +3,7 @@
 ;;; self-test that used to live in that file:
 ;;;   1. SIGBUS chaining, races, one-shot / asynchronous signals and fork() children   (m21_rt_guard_sigbus.aln)
 ;;;   2. safetensors, PathGuard, file quota, checkpoint writers and the scratch cap      (m21_rt_guard_files.aln)
+;;;   3. what a fork() child does with the locks, counts and tables it inherits           (m21_rt_guard_fork.aln)
 ;;; Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 whitebox shim. It never spawns an Alien actor, so every
 ;;; fork() child starts from this one thread plus the C threads a check starts itself.
 
@@ -11,6 +12,7 @@
 (import m21_rt_guard_kit)
 (import m21_rt_guard_sigbus)
 (import m21_rt_guard_files)
+(import m21_rt_guard_fork)
 
 (extern-c x-abi "alien_ml_ffi_abi_version" () -> u32)
 
@@ -25,12 +27,12 @@
 ;; Labels of the checks that run everywhere, in order.
 (def- serial-checks () -> (list str)
   (list "abi" "sigbus chaining" "safetensors" "host mask" "fork contexts" "scratch cap" "install failure" "chain reuse"
-        "displaced handler" "quota"))
+        "displaced handler" "quota" "fork with a lock held" "fork with a handler in flight" "fork forgets sessions" "fork drops registries"))
 
 ;; Labels of the checks that queue signals, spin threads against each other or fork while threads run, in order.
 (def- concurrent-checks () -> (list str)
   (list "install race" "one-shot handler" "async signals" "fork under the guard lock" "fork inside a call" "fork with checkpoint state"
-        "fork during checkpoint writes" "fork during SIGBUS traffic"))
+        "fork during checkpoint writes" "fork during SIGBUS traffic" "fork with a busy checkpoint writer"))
 
 ;; Runs the check labeled nm; path is a safetensors file.
 (def- run-check! ((nm str) (path str)) -> any (!io !ffi)
@@ -45,6 +47,10 @@
     ((equal nm "chain reuse") (guard-chain-reuse!))
     ((equal nm "displaced handler") (guard-displaced!))
     ((equal nm "quota") (guard-quota!))
+    ((equal nm "fork with a lock held") (guard-fork-held!))
+    ((equal nm "fork with a handler in flight") (guard-fork-depth!))
+    ((equal nm "fork forgets sessions") (guard-fork-forget!))
+    ((equal nm "fork drops registries") (guard-fork-drop!))
     ((equal nm "install race") (guard-race!))
     ((equal nm "one-shot handler") (guard-resethand!))
     ((equal nm "async signals") (guard-async!))
@@ -53,6 +59,7 @@
     ((equal nm "fork with checkpoint state") (guard-fork-ckpt!))
     ((equal nm "fork during checkpoint writes") (guard-fork-ackpt!))
     ((equal nm "fork during SIGBUS traffic") (guard-fork-sigbus!))
+    ((equal nm "fork with a busy checkpoint writer") (guard-fork-busy!))
     (t (check! nil (cat "no check is labeled " nm)))))
 
 ;; Why check nm cannot run here, or "". Valgrind hosts none of the concurrent ones: it aborts on a queued SIGBUS, starves one of two spinning
