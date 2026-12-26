@@ -2395,17 +2395,17 @@
       nil
       (let ((op2 (car r)))
         (cond
-          ((fx= op2 70) (list (cdr r) 'eqz (cons 69 (cdr sk))))
+          ((or (fx= op2 70) (fx= op2 77)) (list (cdr r) 'eqz (cons 69 (cdr sk))))
           ((or (fx= op2 106) (fx= op2 107) (fx= op2 114) (fx= op2 115) (fx= op2 116) (fx= op2 117) (fx= op2 118) (fx= op2 26))
            (list (cdr r) nil (cdr sk)))
-          ((fx= op2 71)
+          ((or (fx= op2 71) (fx= op2 75))
            (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr r) (cdr sk)))
                   (r2 (car sk2)))
              (if (and (pairp r2) (not (pairp (car r2))) (or (fx= (car r2) 13) (fx= (car r2) 4)))
                (list r2 nil (cdr sk2))
                nil)))
           (t nil))))))
-;; Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`, `i64.ne` (+ `i32.eqz`/`if..else`), identity binop, or `drop`.
+;; Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`/`i64.le_u`, `i64.ne`/`i64.gt_u` (+ `i32.eqz`/`if..else`), identity binop, or `drop`.
 (def- xa-be-wasm-peep-i64z (rest acc)
   (let* ((sk (xa-obj-wasm-pp-skip-dbg rest acc))
          (r (car sk)))
@@ -2413,10 +2413,10 @@
       nil
       (let ((op2 (car r)))
         (cond
-          ((fx= op2 81) (list (cdr r) 'bool (cons 80 (cdr sk))))
+          ((or (fx= op2 81) (fx= op2 88)) (list (cdr r) 'bool (cons 80 (cdr sk))))
           ((or (fx= op2 124) (fx= op2 125) (fx= op2 132) (fx= op2 133) (fx= op2 134) (fx= op2 135) (fx= op2 136) (fx= op2 26))
            (list (cdr r) nil (cdr sk)))
-          ((fx= op2 82)
+          ((or (fx= op2 82) (fx= op2 86))
            (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr r) (cdr sk)))
                   (r2 (car sk2)))
              (cond
@@ -2507,7 +2507,9 @@
                   (xa-be-wasm-peep-i32z (cdr rest) acc))
                  ((and (fx= op 65) (pairp rest) (not (pairp (car rest)))
                        (or (and (fx= (car rest) 1) (xa-be-wasm-peep-bool-p prev-op)) (fx= (car rest) 127)))
-                  (xa-be-wasm-peep-and-id 113 (if (fx= (car rest) 1) prev-op nil) (cdr rest) acc))
+                  (or (xa-be-wasm-peep-and-id 113 (if (fx= (car rest) 1) prev-op nil) (cdr rest) acc)
+                      (xa-be-wasm-p3-peep-const-ext 65 rest prev-op acc)))
+                 ((fx= op 65) (xa-be-wasm-p3-peep-const-ext 65 rest prev-op acc))
                  ((and (fx= op 66) (pairp rest) (not (pairp (car rest))) (fx= (car rest) 0))
                   (let ((m0 (xa-be-wasm-peep-i64z (cdr rest) acc)))
                     (if (not (null m0)) m0 (xa-be-wasm-peep-i64-const rest acc))))
@@ -2516,7 +2518,10 @@
                     (if (not (null m0)) m0 (xa-be-wasm-peep-i64-const rest acc))))
                  ((fx= op 66)
                   (let ((m0 (xa-be-wasm-peep-i64and-ne0 rest acc)))
-                    (if (not (null m0)) (list (car m0) nil (cdr m0)) (xa-be-wasm-peep-i64-const rest acc))))
+                    (if (not (null m0))
+                      (list (car m0) nil (cdr m0))
+                      (or (xa-be-wasm-peep-i64-const rest acc)
+                          (xa-be-wasm-p3-peep-const-ext 66 rest prev-op acc)))))
                  ((fx= op 167) (xa-be-wasm-peep-wrap-ext rest acc))
                  ((or (fx= op 172) (fx= op 173))
                   (let ((m0 (xa-be-wasm-peep-ext-z rest acc)))
@@ -2555,7 +2560,7 @@
               ((not (null pd))
                (xa-be-wasm-peep-bytes (car pd) nil cstk (cdr pd)))
               ((and (fx= (xa-obj-wasm-pp-shape op) 1) (fx< (car rest) 128))
-               (xa-be-wasm-peep-bytes (cdr rest) nil cstk (cons (car rest) (cons op acc))))
+               (xa-be-wasm-peep-bytes (cdr rest) (if (and (fx= op 35) (fx= (car rest) (xa-be-wasm-g-ssp))) 'gssp nil) cstk (cons (car rest) (cons op acc))))
               (t
                (let ((cp (xa-obj-wasm-pp-copy-imm op rest (cons op acc))))
                  (xa-be-wasm-peep-bytes (car cp) nil cstk (cdr cp)))))))
@@ -2576,13 +2581,14 @@
               (t (let ((cp (xa-obj-wasm-pp-copy-imm op rest (cons op acc))))
                    (xa-be-wasm-peep-bytes (car cp) npv cstk2 (cdr cp))))))))))))
 
-;; Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body.
+;; Run sound post-lowering bytecode peepholes, common-suffix hoisting, jump threading, and dead-void-block stripping on a resolved Wasm body.
 (def xa-be-wasm-peep-opt (body np)
   (let* ((b0 (xa-be-wasm-peep-copy-fwd body np))
          (cnt (xa-be-wasm-peep-count b0 (map) (map) (map)))
-         (b1 (xa-be-wasm-hoist-blk-suf (xa-be-wasm-peep-dead-rw b0 np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil)))
-         (b2 (xa-be-wasm-peep-bytes b1 nil nil nil)))
-    (xa-be-wasm-peep-dead-blocks b2)))
+         (b1 (xa-be-wasm-hoist-blk-suf (xa-be-wasm-peep-dead-rw b0 np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil))))
+    (->> (xa-be-wasm-peep-bytes b1 nil nil nil)
+      xa-be-wasm-peep-dead-blocks
+      xa-be-wasm-p3-jt-and-strip)))
 ;; Lattice meet of two definite-assignment sets (`'top` = unreachable, 60-bit fixnum bitset when `nloc <= 60`, else map `v -> t`).
 (def- xa-be-wasm-clr-inter (m1 m2)
   (cond
@@ -2815,8 +2821,9 @@
          (res1 (if (and (stringp fnm) (string-eq-at fnm 0 "__wasm_")) res0
                  (xa-be-wasm-peep-stub-loads res0 stub-m outl-p)))
          (rw (xa-obj-wasm-pp-body-rw-o res1 np (nth 3 r) (nth 2 r) trap-fn o2-p))
-         (cp (xa-be-wasm-color-locals-map (car rw) np (nth 1 r) (nth 3 r)))
-         (crev (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m compact-p))
+         (cp (xa-be-wasm-color-locals-map (xa-be-wasm-p3-precolor-tee-if (car rw) np) np (nth 1 r) (nth 3 r)))
+         (crev0 (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m (xa-obj-wasm-len (nth 2 r))))
+         (crev (reverse (xa-be-wasm-p3-jt-and-strip (reverse crev0))))
          (cmap (cdr cp))
          (lr (xa-be-wasm-relocal-freq crev np (nth 3 r)))
          (nspec (if (pairp (cdr (cdr (cdr (cdr (cdr r)))))) (nth 5 r) nil))

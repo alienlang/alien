@@ -1,0 +1,383 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/wasm32/wasm32_wave4u_opt_test.aln -- Positive and negative unit + E2E WASI/native parity
+;;; regression suite for Wave-4U Wasm32 bytecode and hot-loop optimizations:
+;;;   1. Post-coloring copy-to-tee fusion (`lget/const/gget; lset; same` -> `...; ltee`)
+;;;   2. Short-circuit result-`if` const-1 branch fusion (`if i32/i64; const 1; else B; end; eqz; br_if`)
+;;;      with `rethrow` and `delegate` escape soundness checks
+;;;   3. Pre-coloring `tee; set; get` / `tee; tee` before `if 64` elimination (Sub-case A trap-verified + Sub-case B)
+;;;      with pre-write `c` read and post-`c`-write `b` access soundness checks
+;;;   4. O(N) void-block jump threading (`block 64 ... end; br L` -> direct branch + dead `br` removal + multi-byte bt guard)
+;;;   5. Stack-height-verified trailing `return` elision (`-O2`, `-Os`, `--wasm-compact`)
+;;;   6. Unsigned 0/1 compare-to-`eqz` folds (with signed `i64.le_s` negative test) and SLEB `add`/`sub` sign-flip
+;;;      (preserving `global.get g-ssp` sequences for `xa-be-wasm-patch-nat`).
+
+(import sh :as sh)
+(import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (report))
+
+;; Discover an executable on PATH or vetted `$HOME/bin` without hardcoded user paths.
+(def- find-runtime ((name str)) -> (? str) (!io !fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (sh/safe-exe-p w)) w (safe-home-exe (list (cat "bin/" name))))))
+
+;; Vet a repo-relative build binary (`build/...`) through `sh/abs-path` + `sh/safe-exe-p`.
+(def- vet-build-exe ((rel str)) -> str (!fs-ro !exec)
+  (let ((ap (sh/abs-path rel)))
+    (if (and (stringp ap) (sh/safe-exe-p ap))
+      ap
+      (error (cat "Wave-4U executable failed sh/safe-exe-p: " rel)))))
+
+;; Run a compiler `--call` unit assertion against expected sexp output; fail loudly with diff on mismatch.
+(def- assert-call ((comp str) (fn-nm str) (args-sexp str) (want str) (label str)) -> i64 !exec
+  (let* ((r (sh/exec-cmd (list comp "--call" fn-nm "--args" args-sexp) ""))
+         (rc (at r 0))
+         (got (s/trim (at r 1))))
+    (if (and (fx= rc 0) (equal got want))
+      0
+      (error (cat "Wave-4U unit FAIL [" label "]: rc=" (str rc) " want=" want " got=" got " err=" (at r 2))))))
+
+;; Positive and negative unit checks for post-coloring copy-to-tee, short-circuit `if`, EH guards, and trailing `return`.
+(def- run-pcp-unit-tests ((comp str)) -> i64 !exec
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((124 (loc 32 0) (loc 33 1) (loc 32 0)) 1 nil 1)"
+    "(124 (loc 34 1) (loc 32 0))" "dup-get-basic")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((124 (loc 32 0) (loc 33 2) (loc 32 0) (loc 33 1) (loc 32 0)) 1 nil 1)"
+    "(124 (loc 34 2) (loc 34 1) (loc 32 0))" "dup-get-chain")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((124 (loc 32 2) (loc 33 1) (loc 32 0)) 1 nil 1)"
+    "(124 (loc 32 2) (loc 33 1) (loc 32 0))" "dup-get-neg-diff-local")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((124 7 66 (loc 33 1) 7 66) 1 nil 1)"
+    "(124 (loc 34 1) 7 66)" "dup-const-i64")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((124 8 66 (loc 33 1) 7 66) 1 nil 1)"
+    "(124 8 66 (loc 33 1) 7 66)" "dup-const-neg-diff-val")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((124 3 35 (loc 33 1) 3 35) 1 nil 1)"
+    "(124 (loc 34 1) 3 35)" "dup-gget")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((124 4 35 (loc 33 1) 3 35) 1 nil 1)"
+    "(124 4 35 (loc 33 1) 3 35)" "dup-gget-neg-diff-idx")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((15 (loc 32 0)) 1 nil 1)"
+    "((loc 32 0))" "trailing-ret-exact-1")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((15 (loc 32 0)) 1 nil 0)"
+    "(15 (loc 32 0))" "trailing-ret-void-extra-val-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((15 42 65 99 66) 1 nil 1)"
+    "(15 42 65 99 66)" "trailing-ret-extra-stack-val-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((15 0 0 0 0 0 0 0 68) 1 nil 1)"
+    "(15 0 0 0 0 0 0 0 68)" "trailing-ret-f64-const-0f-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((15 15 0 0 0 0 0 0 0 68) 1 nil 1)"
+    "(15 0 0 0 0 0 0 0 68)" "trailing-ret-f64-const-0f-plus-ret-pos")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((15 0 0 0 67) 1 nil 1)"
+    "(15 0 0 0 67)" "trailing-ret-f32-const-0f-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((15 65) 1 nil 1)"
+    "(15 65)" "trailing-ret-i32-const-15-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 15 (loc 32 0) 64 4 (loc 32 0)) 1 nil 1)"
+    "(11 15 (loc 32 0) 64 4 (loc 32 0))" "nontrailing-ret-in-if-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 11 1 13 69 0 65 64 4 69 (loc 32 0) 64 2)" "if-i32-c1-eqz-brif")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 80 11 (call 16 4) (loc 32 0) 5 1 66 126 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 11 1 13 80 (call 16 4) (loc 32 0) 64 4 69 (loc 32 0) 64 2)" "if-i64-c1-eqz-brif")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 80 11 (call 16 4) (loc 32 0) 5 1 66 126 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 0 13 69 80 (call 16 4) (loc 32 0) 0 13 (loc 32 0) 64 2)" "if-i64-c1-ne0-brif")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 5 0 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 0 13 69 11 0 65 5 0 65 127 4 (loc 32 0) 64 2)" "if-i32-c0-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 0 13 1 65 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 0 13 69 11 0 65 0 13 1 65 5 1 65 127 4 (loc 32 0) 64 2)" "if-i32-esc-br-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 0 9 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 0 13 69 11 0 65 0 9 5 1 65 127 4 (loc 32 0) 64 2)" "if-i32-rethrow0-d0-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 11 1 9 0 7 64 6 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 0 13 69 11 0 65 11 1 9 0 7 64 6 5 1 65 127 4 (loc 32 0) 64 2)" "if-i32-rethrow1-d1-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 11 0 9 0 7 64 6 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 11 1 13 69 0 65 11 0 9 0 7 64 6 64 4 69 (loc 32 0) 64 2)" "if-i32-rethrow0-d1-pos")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 0 24 64 6 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 0 13 69 11 0 65 0 24 64 6 5 1 65 127 4 (loc 32 0) 64 2)" "if-i32-delegate0-d1-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 11 0 7 0 24 64 6 64 6 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0)"
+    "(11 11 1 13 69 0 65 11 0 7 0 24 64 6 64 6 64 4 69 (loc 32 0) 64 2)" "if-i32-delegate0-d2-pos")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((11 0 13 69 11 0 65 5 1 65 127 4 (loc 32 0) 126 2) 1 nil 0)"
+    "(11 0 13 69 11 0 65 5 1 65 127 4 (loc 32 0) 126 2)" "if-i32-nonvoid-tgt-neg")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((88 0 66 (loc 32 0)) 1 nil 1)"
+    "(80 (loc 32 0))" "pcp-i64-leu-0")
+  (assert-call comp "xa-be-wasm-pcp-ext"
+    "((87 0 66 (loc 32 0)) 1 nil 1)"
+    "(87 0 66 (loc 32 0))" "pcp-i64-les-0-neg"))
+
+;; Positive and negative unit checks for pre-coloring `tee; set; get` / `tee; tee` before `if 64`.
+(def- run-precolor-unit-tests ((comp str)) -> i64 !exec
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((0 (call 16 9) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 3) 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2) 2)"
+    "(0 (call 16 9) 11 11 1 13 90 (loc 32 1) (loc 34 2) 124 (loc 32 1) (loc 32 2) 64 4 90 (loc 32 1) (loc 34 2) 64 2)"
+    "precolor-subcase-a-full")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((0 (call 16 9) 11 11 (loc 33 2) 134 3 66 (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 3) 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2) 2)"
+    "(0 (call 16 9) 11 11 (loc 33 2) 134 3 66 (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 2) 64 4 90 (loc 32 1) (loc 34 2) 64 2)"
+    "precolor-subcase-b-shl")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((11 (loc 33 2) (loc 32 4) 64 4 83 0 66 (loc 32 3) (loc 33 2) (loc 34 3)) 2)"
+    "(11 (loc 33 2) (loc 32 4) 64 4 83 0 66 (loc 34 2))"
+    "precolor-neg-unwritten-c-subcase-b")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((11 (loc 33 2) (loc 32 4) 26 (loc 34 4) 124 (loc 32 3) (loc 32 4) 64 4 83 0 66 (loc 32 3) (loc 33 2) (loc 34 3)) 2)"
+    "(11 (loc 33 2) (loc 32 4) 26 (loc 34 4) 124 (loc 32 2) (loc 32 4) 64 4 83 0 66 (loc 34 2))"
+    "precolor-neg-loop-carried-c")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((11 (loc 33 2) (loc 32 4) (loc 33 3) 8 66 (loc 33 4) 7 66 64 4 83 0 66 (loc 32 3) (loc 33 2) (loc 34 3)) 2)"
+    "(11 (loc 33 2) (loc 32 4) (loc 33 3) 8 66 (loc 33 4) 7 66 64 4 83 0 66 (loc 34 2))"
+    "precolor-neg-write-b-after-c")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "(((loc 32 3) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 3) 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2) 2)"
+    "((loc 32 3) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 3) 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2)"
+    "precolor-neg-live-outside")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "(((loc 32 2) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 3) 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2) 2)"
+    "((loc 32 2) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 2) 64 4 90 (loc 32 1) (loc 34 2) 64 2)"
+    "precolor-neg-nontrap-target-only-subcase-b")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((11 0 (call 16 9) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 3) 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2 64 6) 2)"
+    "(11 0 (call 16 9) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 2) 64 4 90 (loc 32 1) (loc 34 2) 64 2 64 6)"
+    "precolor-neg-enclosing-try-only-subcase-b")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((0 (call 16 9) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 3) 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 3) 2)"
+    "(0 (call 16 9) 11 11 (loc 33 2) (loc 32 4) 1 13 90 (loc 32 1) (loc 34 4) 124 (loc 32 1) (loc 32 2) 64 4 90 (loc 32 1) (loc 34 2) 64 3)"
+    "precolor-neg-loop-target-only-subcase-b")
+  (assert-call comp "xa-be-wasm-p3-precolor-tee-if"
+    "((11 11 (loc 33 4) (loc 32 3) (loc 33 2) 5 66 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2) 2)"
+    "(11 11 (loc 33 4) (loc 32 3) (loc 33 2) 5 66 64 4 90 (loc 32 1) (loc 32 3) (loc 33 2) (loc 34 3) 64 2)"
+    "precolor-neg-read-b-after-write-a"))
+
+;; Positive and negative unit checks for jump-threading, multi-byte block types, unsigned 0/1 compares, and SLEB sign-flip.
+(def- run-peep-unit-tests ((comp str)) -> i64 !exec
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((2 64 2 64 2 64 32 0 13 1 32 0 13 0 18 32 11 12 1 11 65 0 11) 1)"
+    "(2 64 2 64 32 0 13 0 32 0 13 1 18 32 11 65 0 11)" "jump-thread-and-strip")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((2 64 2 64 32 0 13 0 18 32 11 12 0 65 0 11) 1)"
+    "(2 64 32 0 13 0 18 32 12 0 65 0 11)" "jump-thread-keeps-br-before-code")
+  (assert-call comp "xa-be-wasm-p3-jump-thread"
+    "((2 64 2 64 2 64 32 0 13 0 11 12 0 11 12 0 11))"
+    "(2 64 2 64 2 64 32 0 13 2 11 12 1 11 12 0 11)" "jump-thread-3-level-chain")
+  (assert-call comp "xa-be-wasm-p3-jump-thread"
+    "((2 64 65 1 2 64 15 11 12 0 11))"
+    "(2 64 65 1 2 64 15 11 12 0 11)" "jump-thread-standalone-keeps-br")
+  (assert-call comp "xa-be-wasm-p3-jump-thread"
+    "((2 128 11 2 64 32 0 13 0 11 12 0 11))"
+    "(2 128 11 2 64 32 0 13 0 11 12 0 11)" "jump-thread-multibyte-bt-neg")
+  (assert-call comp "xa-be-wasm-peep-dead-blocks"
+    "((2 128 11 2 64 32 0 13 0 11 12 0 11))"
+    "(2 128 11 2 64 32 0 13 0 11 12 0 11)" "dead-blocks-multibyte-bt-neg")
+  (assert-call comp "xa-be-wasm-peep-dead-blocks"
+    "((2 64 2 64 2 64 32 0 14 1 2 0 11 11 11 11))"
+    "(2 64 2 64 32 0 14 1 1 0 11 11 11)" "dead-blocks-brt-nested")
+  (assert-call comp "xa-be-wasm-p3-jump-thread"
+    "((6 64 2 64 32 0 13 0 15 11 12 0 11 11))"
+    "(6 64 2 64 32 0 13 0 15 11 12 0 11 11)" "jump-thread-try-neg")
+  (assert-call comp "xa-be-wasm-p3-jump-thread"
+    "((2 126 2 64 32 0 13 0 11 12 0 11))"
+    "(2 126 2 64 32 0 13 0 11 12 0 11)" "jump-thread-nonvoid-tgt-neg")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 66 0 88 11) 1)"
+    "(32 0 80 11)" "i64-leu-0")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 66 0 87 11) 1)"
+    "(32 0 66 0 87 11)" "i64-les-0-signed-neg")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 65 0 77 11) 1)"
+    "(32 0 69 11)" "i32-leu-0")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 66 1 84 11) 1)"
+    "(32 0 80 11)" "i64-ltu-1")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 66 1 90 11) 1)"
+    "(32 0 80 69 11)" "i64-geu-1")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 66 192 0 124 11) 1)"
+    "(32 0 66 64 125 11)" "i64-add-64-sleb-flip")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 66 192 0 125 11) 1)"
+    "(32 0 66 64 124 11)" "i64-sub-64-sleb-flip")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((35 3 66 192 0 125 11) 1)"
+    "(35 3 66 192 0 125 11)" "i64-gssp-noflip-neg")
+  (assert-call comp "xa-be-wasm-peep-opt"
+    "((32 0 66 63 124 11) 1)"
+    "(32 0 66 63 124 11)" "i64-add-63-noflip-neg"))
+
+;; End-to-end fixture exercising negative-index vector normalization, Sub-case A witness patterns
+;; (`a = x; if (x < 0) a = c` and `C = 7; B = 8`), `xa-try` OOB trap handling, signed `<= 0` edge cases, and `+64`/`+8192`.
+(def- e2e-fixture-src () -> str
+  (string-join
+    (list
+      "(def- churn ((n i64) (acc any)) -> any"
+      "  (if (fx<= n 0) acc (churn (fx- n 1) (cons n acc))))"
+      "(def- signed-cmp-sum ((x i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx> x n) acc"
+      "    (let ((b (if (fx<= x 0) 1 0))"
+      "          (u (if (u64<= (u64 x) (u64 0)) 10 0))"
+      "          (lt1 (if (u64< (u64 x) (u64 1)) 100 0))"
+      "          (ge1 (if (u64>= (u64 x) (u64 1)) 1000 0)))"
+      "      (signed-cmp-sum (fx+ x 1) n (fx+ acc (fx+ b (fx+ u (fx+ lt1 ge1))))))))"
+      "(def- sleb-arith ((x i64) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((y (fx+ (fxxor x i) 8))"
+      "           (z (fx+ (fxxor y 3) 1024)))"
+      "      (sleb-arith (fx- z 1023) (fx+ i 1) n (fx+ acc y)))))"
+      "(def- sleb-boundary ((x i64) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((y (fx+ (fxand (fxxor x i) 16383) 8))"
+      "           (z (fx+ (fxand (fxxor y 3) 16383) 1024)))"
+      "      (sleb-boundary (fxxor z 1) (fx+ i 1) n (fx+ acc (fx+ y z))))))"
+      "(def- f64-const-0f ((k i64)) -> f64"
+      "  (if (fx> k 0) (f64-const-0f (fx- k 1)) 1.9656826079092814e-236))"
+      "(def- witness-unwritten-c ((x i64) (c i64)) -> i64"
+      "  (let ((a x))"
+      "    (if (fx< x 0) c a)))"
+      "(def- witness-loop-c ((i i64) (n i64) (c i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((x (fx- i 3))"
+      "           (c2 (if (fx< x 0) (fx+ c (fx* x 5)) c))"
+      "           (a (if (fx< x 0) c2 x)))"
+      "      (witness-loop-c (fx+ i 1) n c2 (fx+ acc (fx+ a c2))))))"
+      "(def- witness-c7-b8 ((x i64)) -> i64"
+      "  (let* ((c (if (fx< x 0) 7 x))"
+      "         (b (if (fx< x 0) 8 x)))"
+      "    (fx+ (fx* c 100) b)))"
+      "(def- neg-idx-sum ((v i64-vec) (i i64) (n i64) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let ((a (i64-vec-ref v (fx- 0 (fx+ i 1))))"
+      "          (b (i64-vec-ref v i)))"
+      "      (neg-idx-sum v (fx+ i 1) n (fx+ acc (fx+ a b))))))"
+      "(def- mutate-vec ((v !i64-vec) (i i64) (n i64)) -> i64-vec"
+      "  (if (fx>= i n) v"
+      "    (let* ((k (fx- i n))"
+      "           (cur (i64-vec-ref v k))"
+      "           ((v !i64-vec) (i64-vec-set v k (fx+ cur (fx+ i 64)))))"
+      "      (mutate-vec v (fx+ i 1) n))))"
+      "(def- bad-neg-idx ((v i64-vec) (idx i64)) -> i64 (i64-vec-ref v idx))"
+      "(def xa-cli-main () -> i64 (!io !try)"
+      "  (let* ((n (fx+ 16 (len (cli-args))))"
+      "         (s1 (signed-cmp-sum -5 5 0))"
+      "         (s2 (sleb-arith (fx- 0 n) 0 n 0))"
+      "         (s2b (sleb-boundary (fx- 0 n) 0 n 0))"
+      "         (f0f (if (> (f64-const-0f (len (cli-args))) 0.0) 1 0))"
+      "         (w1 (fx+ (witness-unwritten-c -4 99) (witness-unwritten-c 5 99)))"
+      "         (w2 (witness-loop-c 0 8 11 0))"
+      "         (w3 (fx+ (witness-c7-b8 -3) (witness-c7-b8 4)))"
+      "         ((v0 !i64-vec) (i64-vec-make 16 3))"
+      "         (v1 (mutate-vec v0 0 16))"
+      "         (_g (churn 2000 nil))"
+      "         (s3 (neg-idx-sum v1 0 16 0))"
+      "         (e1 (let ((r (xa-try (lambda () (bad-neg-idx v1 -17))))) (if (null (vec-ref r 0)) 1 0)))"
+      "         (e2 (let ((r (xa-try (lambda () (bad-neg-idx v1 16))))) (if (null (vec-ref r 0)) 1 0))))"
+      "    (print (cat \"W4U:\" (str s1) \":\" (str s2) \":\" (str s2b) \":\" (str f0f) \":\" (str w1) \":\" (str w2) \":\" (str w3) \":\" (str s3) \":\" (str e1) \":\" (str e2)))"
+      "    0))")
+    "\n"))
+
+;; Node WASI runner validating, executing, and auditing Wasm Code Section (id 10) func bodies for Wave-4U rewrites.
+(def- wasi-runner-js () -> str
+  (cat "import fs from 'node:fs';\nimport { WASI } from 'node:wasi';\n"
+       "const bytes = fs.readFileSync(process.argv[2]);\n"
+       "function readUleb(buf, p) { let v = 0, sh = 0; while (true) { const b = buf[p++]; v |= (b & 0x7f) << sh; if ((b & 0x80) === 0) return [v >>> 0, p]; sh += 7; } }\n"
+       "if (process.argv[3] === '--audit') {\n"
+       "  let p = 8, hasSleb64 = false, hasSleb8192 = false, hasF64_0f = false;\n"
+       "  while (p < bytes.length) {\n"
+       "    const id = bytes[p++]; const [sz, s0] = readUleb(bytes, p); p = s0 + sz;\n"
+       "    if (id === 10) {\n"
+       "      const [nf, fp0] = readUleb(bytes, s0); let fp = fp0;\n"
+       "      for (let f = 0; f < nf; f++) {\n"
+       "        const [bsz, b0] = readUleb(bytes, fp); const bend = b0 + bsz; fp = bend;\n"
+       "        const [nl, lp0] = readUleb(bytes, b0); let ip = lp0;\n"
+       "        for (let l = 0; l < nl; l++) { const [, lp1] = readUleb(bytes, ip); ip = lp1 + 1; }\n"
+       "        for (let i = ip; i < bend; i++) {\n"
+       "          if (i + 2 < bend && bytes[i] === 0x42 && bytes[i + 1] === 0x40 && (bytes[i + 2] === 0x7c || bytes[i + 2] === 0x7d)) hasSleb64 = true;\n"
+       "          if (i + 3 < bend && bytes[i] === 0x42 && bytes[i + 1] === 0x80 && bytes[i + 2] === 0x40 && (bytes[i + 3] === 0x7c || bytes[i + 3] === 0x7d)) hasSleb8192 = true;\n"
+       "          if (i + 8 < bend && bytes[i] === 0x44 && bytes[i+1]===0 && bytes[i+2]===0 && bytes[i+3]===0 && bytes[i+4]===0 && bytes[i+5]===0 && bytes[i+6]===0 && bytes[i+7]===0 && bytes[i+8]===0x0f) hasF64_0f = true;\n"
+       "        }\n"
+       "      }\n"
+       "    }\n"
+       "  }\n"
+       "  if (!hasSleb64 || !hasSleb8192 || (process.argv[4] === '--f64-0f' && !hasF64_0f)) { console.error('AUDIT FAIL:', { hasSleb64, hasSleb8192, hasF64_0f }); process.exit(2); }\n"
+       "}\n"
+       "const mod = new WebAssembly.Module(bytes);\n"
+       "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
+       "const rc = wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject()));\n"
+       "process.exit(rc);\n"))
+
+;; Compile and run `src` under one Wasm32 mode, returning `""` on exact parity with `native-out` or an error message.
+(def- check-wasm-mode ((alien str) (node str) (runner str) (src str) (out str) (flags (list str)) (native-out str) (audit bool) (chk-f64 bool) (label str)) -> str !exec
+  (let* ((cmd (append (list alien "--target" "wasm32-wasi" "--lib-dir" "lib") flags (list "--file" src "--out-obj" out)))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (at cr 0) 0))
+      (cat "Wave-4U compile FAIL [" label "]: " (at cr 1) (at cr 2))
+      (let* ((rcmd (cond ((and audit chk-f64) (list node "--no-warnings" runner out "--audit" "--f64-0f"))
+                         (audit (list node "--no-warnings" runner out "--audit"))
+                         (t (list node "--no-warnings" runner out))))
+             (rr (sh/exec-cmd rcmd ""))
+             (got (s/trim (at rr 1))))
+        (if (and (fx= (at rr 0) 0) (equal got native-out))
+          ""
+          (cat "Wave-4U run FAIL [" label "]: rc=" (str (at rr 0)) " want=" native-out " got=" got " err=" (at rr 2)))))))
+
+;; Execute all 4 Wasm32 modes inside temp dir `dir`, returning `(cons ok-p msg)` so caller ALWAYS cleans up `dir`.
+(def- run-e2e-in-dir ((dir str) (alien str) (node str)) -> (pair bool str) (!io !fs !exec)
+  (let* ((src (cat dir "/fixture.aln"))
+         (nat (cat dir "/fixture_nat"))
+         (js (cat dir "/run.mjs")))
+    (write-file src (e2e-fixture-src))
+    (write-file js (wasi-runner-js))
+    (let ((cn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" nat) "")))
+      (if (not (fx= (at cn 0) 0))
+        (cons nil (cat "native compile failed: " (at cn 1) (at cn 2)))
+        (let* ((rn (sh/exec-cmd (list nat) ""))
+               (nat-out (s/trim (at rn 1))))
+          (if (not (and (fx= (at rn 0) 0) (string-eq-at nat-out 0 "W4U:")))
+            (cons nil (cat "native run failed: " nat-out " " (at rn 2)))
+            (let ((e1 (check-wasm-mode alien node js src (cat dir "/o2.wasm") (list "-O2") nat-out t t "O2")))
+              (if (not (equal e1 ""))
+                (cons nil e1)
+                (let ((e2 (check-wasm-mode alien node js src (cat dir "/os.wasm") (list "-Os") nat-out t nil "Os")))
+                  (if (not (equal e2 ""))
+                    (cons nil e2)
+                    (let ((e3 (check-wasm-mode alien node js src (cat dir "/cmp.wasm") (list "-Os" "--wasm-compact") nat-out t nil "compact")))
+                      (if (not (equal e3 ""))
+                        (cons nil e3)
+                        (let ((e4 (check-wasm-mode alien node js src (cat dir "/noeh.wasm") (list "-O2" "--wasm-no-eh") nat-out t t "no-eh")))
+                          (if (not (equal e4 ""))
+                            (cons nil e4)
+                            (cons t (cat "all unit + 4-mode WASI/native parity + code-section audit passed: " nat-out))))))))))))))))
+
+;; Run all Wave-4U unit and E2E Wasm32/native parity checks with guaranteed temp-dir cleanup.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((comp (vet-build-exe "build/alien-compiler"))
+         (alien (vet-build-exe "build/alien"))
+         (node (find-runtime "node")))
+    (run-pcp-unit-tests comp)
+    (run-precolor-unit-tests comp)
+    (run-peep-unit-tests comp)
+    (if (not (stringp node))
+      (report t "wasm32_wave4u_opt_test" "unit checks passed (node unavailable for WASI E2E)")
+      (let ((res (sh/with-temp-dir "alien-w4u-" (lambda ((dir str)) (run-e2e-in-dir dir alien node)))))
+        (if (car res)
+          (report t "wasm32_wave4u_opt_test" (cdr res))
+          (error (cdr res)))))))
