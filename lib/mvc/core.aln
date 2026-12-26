@@ -81,9 +81,16 @@
           (put m k (if (null old) (list v) (cons v old)))
           (fx+ cnt 1)
           (if (and (pairp old) (null (cdr old))) (cons k dups) dups)))))
-  ;; RawParams from (key . value) pairs in order.
+  ;; RawParams from (key . value) pairs in order (skips empty-map get on 1st pair and map get on 2nd distinct key).
   (def rawparams-from-pairs ((ps (list (pair str str)))) -> RawParams
-    (rawparams-from-pairs-loop ps (map) 0 nil))
+    (if (null ps) (make-rawparams (map) 0)
+      (let* ((kv0 (car ps)) (k0 (car kv0)) (v0 (cdr kv0)) (r1 (cdr ps))
+             ((m0 (!map str (list str))) (put (map) k0 (list v0))))
+        (if (null r1) (make-rawparams m0 1)
+          (let* ((kv1 (car r1)) (k1 (car kv1)) (v1 (cdr kv1)))
+            (if (equal k1 k0)
+              (rawparams-from-pairs-loop (cdr r1) (put m0 k0 (cons v1 (list v0))) 2 (list k0))
+              (rawparams-from-pairs-loop (cdr r1) (put m0 k1 (list v1)) 2 nil)))))))
   ;; Keys in canonical (bytewise) order.
   (def rawparams-keys ((rp RawParams)) -> (list str) (map-keys (rawparams-values rp)))
   ;; Fail-closed scalar access: Ok nil when absent, Ok v for exactly one value, Err 'ambiguous-key for several.
@@ -101,8 +108,7 @@
 
   ;; Permitted scalar value of k, or dflt when absent.
   (def permitted-get-or ((p PermittedParams) (k str) (dflt str)) -> str
-    (let ((v (get (permittedparams-values p) k)))
-      (if (null v) dflt v)))
+    (let ((v (get (permittedparams-values p) k))) (if (stringp v) v dflt)))
 
   ;; Single-pass strict ASCII decimal parser for s[i..n) (1..18 digits); returns >= 0 value or -1 on any non-digit.
   (def- digits-parse ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -112,36 +118,33 @@
 
   ;; Strict decimal i64: optional "-", then 1..18 digits (no "+", spaces, "-0" or leading-zero padding beyond "0").
   (def parse-i64-strict ((s str)) -> (? i64)
-    (let* ((n (len s))
-           (neg (and (fx> n 0) (fx= (byte s 0) 45)))
-           (i (if neg 1 0))
-           (nd (fx- n i)))
-      (if (and (fx>= nd 1) (fx<= nd 18)
-               (or (and (not neg) (fx= nd 1)) (not (fx= (byte s i) 48))))
-        (let ((v (digits-parse s i n 0)))
-          (cond
-            ((fx< v 0) nil)
-            (neg (fx- 0 v))
-            (t v)))
-        nil)))
-
+    (let* ((n (len s)) (neg (and (fx> n 0) (fx= (byte s 0) 45))) (i (if neg 1 0)) (nd (fx- n i)))
+      (cond
+        ((or (fx< nd 1) (fx> nd 18)) nil)
+        ((fx= nd 1)
+         (let ((d (fx- (byte s i) 48)))
+           (if (and (fx>= d 0) (fx<= d 9)) (if neg (if (fx= d 0) nil (fx- 0 d)) d) nil)))
+        ((fx= (byte s i) 48) nil)
+        (t (let ((v (digits-parse s i n 0))) (cond ((fx< v 0) nil) (neg (fx- 0 v)) (t v)))))))
   ;; Permitted i64: Ok nil when absent, Ok v when strictly decimal, Err 'bad-int otherwise.
   (def permitted-get-i64 ((p PermittedParams) (k str)) -> (res/Result (? i64) ParamErr)
     (let ((v (permitted-get p k)))
-      (if (null v)
-        (res/Ok nil)
+      (if (null v) (res/Ok nil)
         (let ((n (parse-i64-strict v)))
           (if (null n) (res/Err (make-paramerr 'bad-int k "is not a valid integer")) (res/Ok n))))))
-
-  ;; Permitted bool: "true"/"1"/"on" and "false"/"0"/"off"/"" (HTML checkbox forms), dflt when absent, Err
-  ;; 'bad-bool otherwise.
+  ;; Permitted bool: "true"/"1"/"on" and "false"/"0"/"off"/"" (HTML checkbox forms), dflt when absent, Err 'bad-bool otherwise.
   (def permitted-get-bool ((p PermittedParams) (k str) (dflt bool)) -> (res/Result bool ParamErr)
     (let ((v (permitted-get p k)))
-      (cond
-        ((null v) (res/Ok dflt))
-        ((or (equal v "true") (equal v "1") (equal v "on")) (res/Ok t))
-        ((or (equal v "false") (equal v "0") (equal v "off") (equal v "")) (res/Ok nil))
-        (t (res/Err (make-paramerr 'bad-bool k "is not a valid boolean"))))))
+      (if (null v) (res/Ok dflt)
+        (let ((bad (lambda () -> (res/Result bool ParamErr) (res/Err (make-paramerr 'bad-bool k "is not a valid boolean")))))
+          (case (len v)
+            (0 (res/Ok nil))
+            (1 (let ((b (byte v 0))) (cond ((fx= b 49) (res/Ok t)) ((fx= b 48) (res/Ok nil)) (t (funcall bad)))))
+            (2 (if (fx= (bytes-u16-at v 0) 28271) (res/Ok t) (funcall bad)))
+            (3 (if (and (fx= (bytes-u16-at v 0) 26223) (fx= (byte v 2) 102)) (res/Ok nil) (funcall bad)))
+            (4 (if (fx= (bytes-u32-at v 0) 1702195828) (res/Ok t) (funcall bad)))
+            (5 (if (and (fx= (bytes-u32-at v 0) 1936482662) (fx= (byte v 4) 101)) (res/Ok nil) (funcall bad)))
+            (else (funcall bad)))))))
 
   ;; Permitted multi-value list of k (nil when absent).
   (def permitted-get-multi ((p PermittedParams) (k str)) -> (list str)

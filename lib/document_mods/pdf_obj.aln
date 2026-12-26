@@ -66,12 +66,16 @@
   (def delim? ((b i64)) -> bool (and (fx>= b 0) (fx< b 256) (fx= (byte (classes) b) 100)))
   ;; Regular characters: neither whitespace nor delimiter.
   (def regular? ((b i64)) -> bool (and (fx>= b 0) (fx< b 256) (fx= (byte (classes) b) 114)))
+  ;; Exact first-hit 8-byte SWAR zero-lane detector (borrow-safe for swar8-hit across all 256 byte values).
+  (defmacro hz8 (w c)
+    `(let ((x# (u64-xor ,w (scan/swar8-u64 ,c))))
+       (u64-and (u64- x# (scan/swar8-u64 1)) (u64-not x#))))
   ;; Skips a comment body up to (not past) the end-of-line byte using strictly bounded 8-byte u64 SWAR (O(1) stack).
   (def- skip-comment ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
        (let* ((w (bytes-u64-at s i))
-              (spec (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 13))))
+              (spec (u64-and (u64-or (hz8 w 10) (hz8 w 13)) (scan/swar8-u64 128))))
          (if (u64= spec (u64-or 0 0)) (skip-comment s (fx+ i 8) n) (fx+ i (scan/swar8-hit spec)))))
       ((fx>= i n) n)
       ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) i)
@@ -248,13 +252,76 @@
           (name-decode s (fx+ i 3) j
                        (strbuf-push-byte! sb (fx+ (fx* 16 (hex-val (byte s (fx+ i 1)))) (hex-val (byte s (fx+ i 2))))))
           (name-decode s (fx+ i 1) j (strbuf-push-byte! sb c))))))
-  ;; Unchecked name parser for validated 0 <= i <= n <= (len s).
+  ;; Exact IEEE-754 binary64 powers of 10^0..10^15 for single-pass decimal parsing.
+  (def- pow10-f64 ((k i64)) -> f64
+    (case k ((0) 1.0) ((1) 10.0) ((2) 100.0) ((3) 1000.0) ((4) 10000.0) ((5) 100000.0) ((6) 1000000.0) ((7) 10000000.0)
+      ((8) 100000000.0) ((9) 1000000000.0) ((10) 10000000000.0) ((11) 100000000000.0) ((12) 1000000000000.0)
+      ((13) 10000000000000.0) ((14) 100000000000000.0) (else 1000000000000000.0)))
+  ;; Cold fallback for >15-digit or malformed number tokens starting at i.
+  (def- parse-num-fallback ((s str) (i i64) (n i64)) -> (values Obj i64)
+    (let ((j (scan-reg-raw s i n))) (values (parse-num-raw s i j) j)))
+  ;; Zero-spill 6-arg single-pass fractional tail starting right after '.': meta packs fdigs(0..4)|neg(5)|has-dig(6)|signed(7).
+  (def- parse-frac-scan ((s str) (i i64) (p i64) (n i64) (val i64) (meta i64)) -> (values Obj i64)
+    (if (fx>= p n)
+      (if (fx= (fxand meta 64) 0) (values (PReal 0.0) p)
+        (let ((fv (f64/ (f64 val) (pow10-f64 (fxand meta 31)))))
+          (values (PReal (if (fx= (fxand meta 32) 0) fv (f64- 0.0 fv))) p)))
+      (let* ((c (byte s p)) (d (fx- c 48)))
+        (cond
+          ((and (fx>= d 0) (fx<= d 9))
+           (if (fx< (fx- p (fx+ i (fxshr meta 7))) 15)
+             (parse-frac-scan s i (fx+ p 1) n (fx+ (fx* val 10) d) (fxor (fx+ meta 1) 64))
+             (parse-num-fallback s i n)))
+          ((not (fx= (byte (classes) c) 114))
+           (if (fx= (fxand meta 64) 0) (values (PReal 0.0) p)
+             (let ((fv (f64/ (f64 val) (pow10-f64 (fxand meta 31)))))
+               (values (PReal (if (fx= (fxand meta 32) 0) fv (f64- 0.0 fv))) p))))
+          (t (parse-num-fallback s i n))))))
+  ;; Zero-spill 6-arg single-pass number scanner: flags packs neg(0)|signed(1)|allow-ref(2); avoids double scan-reg-raw pass.
+  (def- parse-num-scan ((s str) (i i64) (p i64) (n i64) (val i64) (flags i64)) -> (values Obj i64)
+    (let ((k (fx+ i (fxand (fxshr flags 1) 1))))
+      (if (fx>= p n)
+        (if (fx> p k) (values (PInt (if (fx= (fxand flags 1) 1) (fx- val) val)) p) (values (PInt 0) p))
+        (let* ((c (byte s p)) (d (fx- c 48)))
+          (cond
+            ((and (fx>= d 0) (fx<= d 9))
+             (if (fx< (fx- p k) 15)
+               (parse-num-scan s i (fx+ p 1) n (fx+ (fx* val 10) d) flags)
+               (parse-num-fallback s i n)))
+            ((fx= c 46)
+             (if (fx< (fx- p k) 15)
+               (parse-frac-scan s i (fx+ p 1) n val
+                 (fxor (if (fx> p k) 64 0) (fxor (if (fx= (fxand flags 1) 1) 32 0) (if (fx> k i) 128 0))))
+               (parse-num-fallback s i n)))
+            ((not (fx= (byte (classes) c) 114))
+             (cond
+               ((fx<= p k) (values (PInt 0) p))
+               ((and (fx>= flags 4) (fx= k i) (fx<= (fx- p i) 10)) (maybe-ref s p n val nil))
+               (t (values (PInt (if (fx= (fxand flags 1) 1) (fx- val) val)) p))))
+            (t (parse-num-fallback s i n)))))))
+  ;; Single-pass entry for a token at i known to begin with digit, '+', '-', or '.'.
+  (def- parse-num-at ((s str) (i i64) (n i64) (c i64) (allow-ref bool)) -> (values Obj i64)
+    (let ((ar (if allow-ref 4 0)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-num-scan s i (fx+ i 1) n (fx- c 48) ar))
+        ((fx= c 45) (parse-num-scan s i (fx+ i 1) n 0 (fxor ar 3)))
+        ((fx= c 43) (parse-num-scan s i (fx+ i 1) n 0 (fxor ar 2)))
+        (t (parse-frac-scan s i (fx+ i 1) n 0 0)))))
+  ;; Unchecked name parser for validated 0 <= i <= n <= (len s); inline 1..3-byte plain fast path skips bytes-find-byte-in.
   (def- parse-name-raw ((s str) (i i64) (n i64)) -> (values Obj i64)
     (if (fx>= i n) (values (PName "") n)
-      (let ((j (scan-reg-raw s i n)))
-        (if (fx< (bytes-find-byte-in s i j 35) 0)
-          (values (PName (sub s i j)) j)
-          (values (PName (name-decode s i j (strbuf-new (fx- j i)))) j)))))
+      (let ((b0 (byte s i)))
+        (cond
+          ((not (fx= (byte (classes) b0) 114)) (values (PName "") i))
+          ((and (not (fx= b0 35)) (or (fx>= (fx+ i 1) n) (not (fx= (byte (classes) (byte s (fx+ i 1))) 114))))
+           (values (PName (sub s i (fx+ i 1))) (fx+ i 1)))
+          ((and (not (fx= b0 35)) (not (fx= (byte s (fx+ i 1)) 35))
+                (or (fx>= (fx+ i 2) n) (not (fx= (byte (classes) (byte s (fx+ i 2))) 114))))
+           (values (PName (sub s i (fx+ i 2))) (fx+ i 2)))
+          (t (let ((j (scan-reg-raw s i n)))
+               (if (fx< (bytes-find-byte-in s i j 35) 0)
+                 (values (PName (sub s i j)) j)
+                 (values (PName (name-decode s i j (strbuf-new (fx- j i)))) j))))))))
   ;; Parses a name whose body starts at i (just after the slash), clamping bounds to [0, len s].
   (def parse-name-at ((s str) (i i64) (n i64)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
@@ -269,7 +336,7 @@
     (cond
       ((fx<= (fx+ i 8) n)
        (let* ((w (bytes-u64-at s i))
-              (spec (u64-or (u64-or (scan/swar8-eq w 92) (scan/swar8-eq w 40)) (u64-or (scan/swar8-eq w 41) (scan/swar8-eq w 13)))))
+              (spec (u64-and (u64-or (u64-or (hz8 w 92) (hz8 w 40)) (u64-or (hz8 w 41) (hz8 w 13))) (scan/swar8-u64 128))))
          (if (u64= spec (u64-or 0 0)) (lit-plain-end s (fx+ i 8) n) (fx+ i (scan/swar8-hit spec)))))
       ((fx>= i n) n)
       (t (let ((c (byte s i)))
@@ -359,11 +426,6 @@
               (if (and (fx< p w) (fx= (byte s p) 82) (or (fx= (fx+ p 1) n) (not (regular? (byte s (fx+ p 1))))))
                 (values (PRef num g) (fx+ p 1))
                 (values (PInt num) j))))))))
-  ;; True when s[p..j) consists solely of ASCII decimal digits (rejecting malformed or overflowed reference numbers).
-  (def- ref-num-digits? ((s str) (p i64) (j i64)) -> bool
-    (if (fx>= p j) t
-      (let ((b (byte s p)))
-        (and (fx>= b 48) (fx<= b 57) (ref-num-digits? s (fx+ p 1) j)))))
   ;; Returns an interned POp for frequent 1-2 byte PDF content-stream operators, avoiding (sub s i j) heap allocations.
   (def- intern-op ((s str) (i i64) (j i64)) -> Obj
     (let ((ln (fx- j i)))
@@ -381,28 +443,20 @@
            ((17492) (POp "TD")) ((28484) (POp "Do")) ((29543) (POp "gs")) ((10836) (POp "T*"))
            ((25428) (POp "Tc")) (else (POp (sub s i j)))))
         (t (POp (sub s i j))))))
-  ;; Parses a bare token: number (possibly "N G R" when allow-ref holds), true/false/null, or a keyword (POp).
+  ;; Parses a bare token: number (single-pass via parse-num-at), true/false/null, or a keyword (POp).
   (def- parse-atom-mode ((s str) (i i64) (n i64) (allow-ref bool)) -> (values Obj i64)
-    (let ((j (scan-reg-raw s i n)))
-      (if (fx= j i)
-        (values (PErr "pdf: unexpected delimiter") i)
-        (let ((c (byte s i)) (ln (fx- j i)))
-          (cond
-            ((and (not allow-ref) (fx= ln 1) (fx>= c 48) (fx<= c 57)) (values (PInt (fx- c 48)) j))
-            ((or (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46))
-             (let ((o (parse-num-raw s i j)))
-               (if allow-ref
-                 (match o
-                   ((PInt v)
-                    (if (and (fx>= v 0) (fx<= ln 10) (ref-num-digits? s i j))
-                      (maybe-ref s j n v nil)
-                      (values o j)))
-                   (_ (values o j)))
-                 (values o j))))
-            ((and (fx= ln 4) (string-eq-at s i "true")) (values (PBool t) j))
-            ((and (fx= ln 5) (string-eq-at s i "false")) (values (PBool nil) j))
-            ((and (fx= ln 4) (string-eq-at s i "null")) (values (PNull) j))
-            (t (values (intern-op s i j) j)))))))
+    (let ((c (byte s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 43) (fx= c 46))
+        (parse-num-at s i n c allow-ref)
+        (let ((j (scan-reg-raw s i n)))
+          (if (fx= j i)
+            (values (PErr "pdf: unexpected delimiter") i)
+            (let ((ln (fx- j i)))
+              (cond
+                ((and (fx= ln 4) (string-eq-at s i "true")) (values (PBool t) j))
+                ((and (fx= ln 5) (string-eq-at s i "false")) (values (PBool nil) j))
+                ((and (fx= ln 4) (string-eq-at s i "null")) (values (PNull) j))
+                (t (values (intern-op s i j) j)))))))))
   ;; True for objects that may not appear as array elements or dictionary values.
   (def- bad-member? ((o Obj)) -> bool (match o ((POp _) t) ((PErr _) t) (_ nil)))
   ;; Per-object container element cap derived from limits-max-objects (clamped to 4096..262144).
@@ -476,22 +530,24 @@
   ;; Parses one content-stream object at i without indirect-reference lookahead (ISO 32000-1 7.8.2).
   (def parse-content-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64)
     (parse-value-mode s i n depth lim nil))
-  ;; Shared top-level value parser parameterized by allow-ref (guards negative i and clamps n to len s).
+  ;; Shared top-level value parser parameterized by allow-ref (guards negative i, clamps n, and avoids double byte load).
   (def- parse-value-mode ((s str) (i i64) (n i64) (depth i64) (lim Limits) (allow-ref bool)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
-      (if (fx< i 0)
-        (values (PErr "pdf: invalid offset") 0)
-        (let ((p (skip-ws-raw s i lim-n)))
+      (if (fx< i 0) (values (PErr "pdf: invalid offset") 0)
+        (let ((p (if (and (fx< i lim-n) (let ((b0 (byte s i))) (and (fx> b0 32) (not (fx= b0 37))))) i (skip-ws-raw s i lim-n))))
           (if (fx>= p lim-n) (values (PErr "pdf: unexpected end of data") lim-n)
-            (case (byte s p)
-              ((47) (parse-name-raw s (fx+ p 1) lim-n))
-              ((40) (parse-lit-raw s (fx+ p 1) lim-n))
-              ((60) (if (and (fx< (fx+ p 1) lim-n) (fx= (byte s (fx+ p 1)) 60))
-                      (parse-val-loop s p lim-n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull) allow-ref)
-                      (parse-hex-at s (fx+ p 1) lim-n)))
-              ((91) (parse-val-loop s p lim-n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull) allow-ref))
-              ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") p))
-              (else (parse-atom-mode s p lim-n allow-ref))))))))
+            (let ((b (byte s p)))
+              (cond
+                ((or (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 43) (fx= b 46)) (parse-num-at s p lim-n b allow-ref))
+                ((fx= b 47) (parse-name-raw s (fx+ p 1) lim-n))
+                ((fx= b 40) (parse-lit-raw s (fx+ p 1) lim-n))
+                ((fx= b 60)
+                 (if (and (fx< (fx+ p 1) lim-n) (fx= (byte s (fx+ p 1)) 60))
+                   (parse-val-loop s p lim-n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull) allow-ref)
+                   (parse-hex-at s (fx+ p 1) lim-n)))
+                ((fx= b 91) (parse-val-loop s p lim-n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull) allow-ref))
+                ((or (fx= b 41) (fx= b 62) (fx= b 93) (fx= b 123) (fx= b 125)) (values (PErr "pdf: unexpected delimiter") p))
+                (t (parse-atom-mode s p lim-n allow-ref)))))))))
   ;; Parses exactly one object from a whole string (trailing whitespace and comments allowed).
   (def parse-object ((s str)) -> (r/Result Obj str)
     (bind ((o Obj) (p i64)) (parse-value s 0 (len s) 0 (default-limits))
@@ -559,18 +615,32 @@
           (t (kv-del-loop (cdr kv) key (cons (car kv) acc)))))
 
   ;; Serializer
-  ;; Appends "." plus 1..4 fractional decimal digits of fp (1..9999) without trailing zeros (zero hardware idiv).
+  ;; 256-byte decimal digit pair table ("00".."99" + 56B pad) so masked (fxand idx 254) elides bounds checks.
+  (defmacro dec-pairs ()
+    "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849505152535455565758596061626364656667686970717273747576777879808182838485868788899091929394959697989900000000000000000000000000000000000000000000000000000000")
+  ;; Appends "." plus 1..4 fractional decimal digits of fp (1..9999) without trailing zeros (DEC-PAIRS, zero hardware idiv).
   (def- push-frac4! ((sb !strbuf) (fp i64)) -> !strbuf
-    (let* ((h (fxshr (fx* fp 5243) 19)) (l (fx- fp (fx* h 100)))
-           (d0 (fxshr (fx* h 205) 11)) (d1 (fx- h (fx* d0 10))))
+    (let* ((h (fxshr (fx* fp 5243) 19)) (l (fx- fp (fx* h 100))) (p0 (bytes-u16-at (dec-pairs) (fxand (fxshl h 1) 254))))
       (if (fx= l 0)
-        (if (fx= d1 0)
-          (strbuf-push-u16! sb (fxor 46 (fxshl (fx+ 48 d0) 8)))
-          (strbuf-push-byte! (strbuf-push-u16! sb (fxor 46 (fxshl (fx+ 48 d0) 8))) (fx+ 48 d1)))
-        (let* ((d2 (fxshr (fx* l 205) 11)) (d3 (fx- l (fx* d2 10)))
-               ((s1 !strbuf) (strbuf-push-u32! sb (fxor (fxor 46 (fxshl (fx+ 48 d0) 8))
-                                                        (fxor (fxshl (fx+ 48 d1) 16) (fxshl (fx+ 48 d2) 24))))))
-          (if (fx= d3 0) s1 (strbuf-push-byte! s1 (fx+ 48 d3)))))))
+        (if (fx= (fxshr p0 8) 48)
+          (strbuf-push-u16! sb (fxor 46 (fxshl (fxand p0 255) 8)))
+          (strbuf-push-byte! (strbuf-push-u16! sb (fxor 46 (fxshl (fxand p0 255) 8))) (fxshr p0 8)))
+        (let* ((p1 (bytes-u16-at (dec-pairs) (fxand (fxshl l 1) 254)))
+               ((s1 !strbuf) (strbuf-push-u32! sb (fxor 46 (fxor (fxshl p0 8) (fxshl (fxand p1 255) 24))))))
+          (if (fx= (fxshr p1 8) 48) s1 (strbuf-push-byte! s1 (fxshr p1 8)))))))
+  ;; Appends non-negative integer ip directly into sb (inline 1..4 digits via DEC-PAIRS, avoiding rt_fbip_strbuf_push_i64).
+  (def- push-uint-fast! ((sb !strbuf) (ip i64)) -> !strbuf
+    (cond
+      ((fx< ip 10) (strbuf-push-byte! sb (fx+ 48 ip)))
+      ((fx< ip 100) (strbuf-push-u16! sb (bytes-u16-at (dec-pairs) (fxand (fxshl ip 1) 254))))
+      ((fx< ip 1000)
+       (let* ((hi (fxshr (fx* ip 5243) 19)) (lo (fx- ip (fx* hi 100))))
+         (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (dec-pairs) (fxand (fxshl lo 1) 254)))))
+      ((fx< ip 10000)
+       (let* ((hi (fxshr (fx* ip 5243) 19)) (lo (fx- ip (fx* hi 100))))
+         (strbuf-push-u32! sb (fxor (bytes-u16-at (dec-pairs) (fxand (fxshl hi 1) 254))
+                                    (fxshl (bytes-u16-at (dec-pairs) (fxand (fxshl lo 1) 254)) 16)))))
+      (t (strbuf-push-i64! sb ip))))
   ;; Appends a real formatted with at most 4 decimals and no exponent ("0" for NaN/infinities, "-0" folded to "0").
   (def fmt-real-into! ((sb !strbuf) (x f64)) -> !strbuf
     (cond
@@ -582,11 +652,11 @@
              (let* ((ip (if (fx< q 400000000) (fxshr (fx* q 109951163) 40) (fx/ q 10000)))
                     (fp (fx- q (fx* ip 10000)))
                     ((s1 !strbuf) (if neg (strbuf-push-byte! sb 45) sb))
-                    ((s2 !strbuf) (strbuf-push-i64! s1 ip)))
+                    ((s2 !strbuf) (push-uint-fast! s1 ip)))
                (if (fx= fp 0) s2 (push-frac4! s2 fp))))))))
   ;; Formats a real with at most 4 decimals and no exponent ("0" for NaN and infinities, "-0" folded to "0").
   (def fmt-real ((x f64)) -> str
-    (strbuf-to-str (fmt-real-into! (strbuf-new 24) x)))
+    (cond ((f64= x 0.0) "0") ((f64= x 1.0) "1") (t (strbuf-to-str (fmt-real-into! (strbuf-new 24) x)))))
   ;; Formats an object's number: integers as-is, reals through fmt-real.
   (def fmt-num ((o Obj)) -> str (match o ((PInt v) (str v)) ((PReal v) (fmt-real v)) (_ "0")))
   ;; True when a name byte must be written as #XX.
@@ -600,14 +670,14 @@
           (name-into (strbuf-push-byte! sb b) s (fx+ i 1))))))
   ;; The escaped form of a name, including the leading slash.
   (def escape-name ((s str)) -> str (strbuf-to-str (name-into (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 47) s 0)))
-  ;; End of the run of bytes at or after i that need no escape (anything >= 32 except '(', ')', '\\'; bytes 128..255 stay plain). Uses strictly bounded 8-byte u64 SWAR (borrow/carry-free across all 256 byte values; O(1) stack).
+  ;; End of the run of bytes at or after i that need no escape (anything >= 32 except '(', ')', '\\'; bytes 128..255 stay plain). Uses strictly bounded 8-byte u64 SWAR (O(1) stack).
   (def- plain-end ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
        (let* ((w (bytes-u64-at s i))
               (h (scan/swar8-u64 128))
               (lt32 (u64-and (u64-and (u64-not (u64- (u64-or w h) (scan/swar8-u64 32))) (u64-not w)) h))
-              (spec (u64-or lt32 (u64-or (scan/swar8-eq w 40) (u64-or (scan/swar8-eq w 41) (scan/swar8-eq w 92))))))
+              (spec (u64-or lt32 (u64-and (u64-or (hz8 w 40) (u64-or (hz8 w 41) (hz8 w 92))) h))))
          (if (u64= spec (u64-or 0 0)) (plain-end s (fx+ i 8) n) (fx+ i (scan/swar8-hit spec)))))
       ((and (fx< i n) (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 40)) (not (fx= b 41)) (not (fx= b 92)))))
        (plain-end s (fx+ i 1) n))
@@ -624,11 +694,12 @@
       (else (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 92) (fx+ 48 (fxshr b 6))) (fx+ 48 (fxand (fxshr b 3) 7)))
                                (fx+ 48 (fxand b 7))))))
   ;; Writes literal-string bytes, copying runs that need no escape in one slice; bytes 128..255 stay raw.
-  (def- lit-into ((sb !strbuf) (s str) (i i64)) -> !strbuf
-    (let* ((n (len s)) (j (plain-end s i n)))
-      (cond ((fx>= i n) sb)
-            ((fx> j i) (lit-into (strbuf-push-slice! sb s i j) s j))
-            (t (lit-into (esc-byte sb (byte s i)) s (fx+ i 1))))))
+  (def- lit-into ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((j (plain-end s i n)))
+        (cond ((fx>= j n) (strbuf-push-slice! sb s i j))
+              ((fx> j i) (lit-into (esc-byte (strbuf-push-slice! sb s i j) (byte s j)) s (fx+ j 1) n))
+              (t (lit-into (esc-byte sb (byte s i)) s (fx+ i 1) n))))))
   ;; Bytes escape-literal writes for byte b: 1 for bytes that need no escape, 2 for letter and backslash escapes, 4 for octal ones (the cases of plain-end and esc-byte).
   (def literal-byte-len ((b i64)) -> i64
     (cond ((or (fx= b 40) (fx= b 41) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9) (fx= b 8) (fx= b 12)) 2)
@@ -657,9 +728,14 @@
                             (fxshl (i64-popcnt (u64-shr ctl2 7)) 1))))))
          (lit-len-cap-loop s (fx+ i 8) n (fx+ acc add) cap)))
       (t (lit-len-cap-loop s (fx+ i 1) n (fx+ acc (literal-byte-len (byte s i))) cap))))
-  ;; Appends the escaped literal-string form "(...)" directly into sb.
+  ;; Appends the escaped literal-string form "(...)" directly into sb (single-pass fast path for plain strings).
   (def escape-literal-into! ((sb !strbuf) (s str)) -> !strbuf
-    (strbuf-push-byte! (lit-into (strbuf-push-byte! sb 40) s 0) 41))
+    (let* ((n (len s)) (j (plain-end s 0 n)))
+      (if (fx>= j n)
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 40) s) 41)
+        (let (((s0 !strbuf) (strbuf-push-byte! sb 40)))
+          (strbuf-push-byte! (if (fx> j 0) (lit-into (esc-byte (strbuf-push-slice! s0 s 0 j) (byte s j)) s (fx+ j 1) n)
+                               (lit-into (esc-byte s0 (byte s 0)) s 1 n)) 41)))))
   ;; The literal-string form "(...)" of a byte string.
   (def escape-literal ((s str)) -> str
     (if (fx= (plain-end s 0 (len s)) (len s)) (cat "(" s ")")
@@ -699,7 +775,7 @@
              ((PInt v) (ser-loop (strbuf-push-i64! sb v) rest))
              ((PReal v) (ser-loop (fmt-real-into! sb v) rest))
              ((PName v) (ser-loop (name-into (strbuf-push-byte! sb 47) v 0) rest))
-             ((PStr v) (ser-loop (strbuf-push-byte! (lit-into (strbuf-push-byte! sb 40) v 0) 41) rest))
+             ((PStr v) (ser-loop (escape-literal-into! sb v) rest))
              ((PArr xs) (ser-loop (strbuf-push-byte! sb 91) (cons (SArr xs 0) rest)))
              ((PDict kv) (ser-loop (strbuf-push-str! sb "<<") (cons (SDict kv) rest)))
              ((PRef num gen) (ser-loop (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! sb num) 32) gen) " R") rest))
