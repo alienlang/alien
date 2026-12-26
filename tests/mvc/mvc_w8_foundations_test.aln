@@ -587,6 +587,57 @@
     (ms/stream-broker-stop b)
     t))
 
+;; Mint grant n for (uid, ep, sid) at after with expiry 1700000060, as of now-u, and say whether it was accepted.
+(def- mint-as ((lane ms/StreamLiveLane) (n i64) (uid i64) (ep i64) (sid str) (after i64) (now-u i64)) -> bool (!io !actors !try)
+  (msl/stream-grant-mint-live lane (grant n uid ep sid (live-ch) after) "t1" 0 now-u (fx+ 1000 n) (dl2)))
+
+;; Register, end, or mint grant n for, the record of session sid on ch.
+(def- rec-new ((lane ms/StreamLiveLane) (cs i64) (ch str) (sid str)) -> bool (!io !actors !try)
+  (eq (msl/stream-live-register lane cs ch (ms/make-streamliverecord "m1" sid "0123456789abcdef" 7 "t1" 1 0 'active) (dl2)) 'ok))
+(def- rec-end ((lane ms/StreamLiveLane) (cs i64) (ch str)) -> bool (!io !actors !try)
+  (eq (msl/stream-live-tombstone lane cs ch "0123456789abcdef" (dl2)) 'quiesced))
+(def- rec-mint ((lane ms/StreamLiveLane) (n i64) (ch str)) -> bool (!io !actors !try)
+  (msl/stream-grant-mint-live lane (grant n 7 1 "sid-live" ch 0) "t1" 0 1700000000 (fx+ 100 n) (dl2)))
+
+;; A lane for one record with one subscriber, so with at most 4 grants. The grants of a record end with it: they do not
+;; use up the 4 of the next record of that user, and none of them opens a channel of the same name for another session.
+(def- test-retired-grants () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16)) (ch (live-ch)) (next "lv:m1:0123456789abcdef:dddddddddddddddddddddddd")
+         (_e (must "enable" (msl/stream-broker-enable-live-ns! b (ms/make-streambrokeropts t 72 262144 33554432 1 1 72 524288 33554432 1000 1024 256))))
+         (l (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: no lane") l))))
+    (chk "four grants" (and (rec-new l 1 ch "sid-live") (rec-mint l 61 ch) (rec-mint l 62 ch) (rec-mint l 63 ch) (rec-mint l 64 ch)))
+    (chk "and no fifth" (not (rec-mint l 65 ch)))
+    (chk "the next record has its own" (and (rec-end l 2 ch) (rec-new l 3 next "sid-live") (rec-mint l 66 next)))
+    (chk "the first channel again, for another session" (and (rec-end l 4 next) (rec-new l 5 ch "sid-other")))
+    (chk "an old grant does not open it" (not (att-ok-p (att b 61 7 1 "sid-live" ch (spawn-coll 61 nil)))))
+    (ms/stream-broker-stop b)
+    t))
+
+;; A grant is minted only for the user, session and login epoch of the record and before it expires. A record that
+;; starts at sequence 5 goes on with 6, also when the lane has no channel for it. A subscriber may have 524,288 bytes
+;; that it has not taken: more is one resync, and returning more than was sent buys nothing.
+(def- test-lane-bounds () -> bool (!io !actors !fs-ro !try)
+  (let* ((b (ms/stream-broker-start 4 16)) (ch (live-ch))
+         (_e (must "enable" (msl/stream-broker-enable-live-ns! b (ms/make-streambrokeropts t 72 262144 33554432 4 1024 72 524288 33554432 1000 1024 256))))
+         (lane (let ((l (ms/stream-broker-live-lane b))) (if (null l) (error "FAIL: no lane") l)))
+         (reg (msl/stream-live-register lane 1 ch (ms/make-streamliverecord "m1" "sid-live" "0123456789abcdef" 7 "t1" 1 5 'active) (dl2))))
+    (chk "bounds fixture" (eq reg 'ok))
+    (chk "a grant for another session, user or epoch is refused"
+      (not (or (mint-as lane 51 7 1 "sid-other" 5 1700000000) (mint-as lane 52 8 1 "sid-live" 5 1700000000) (mint-as lane 53 7 2 "sid-live" 5 1700000000))))
+    (chk "a grant is good until it expires" (and (mint-as lane 54 7 1 "sid-live" 5 1700000060) (not (mint-as lane 55 7 1 "sid-live" 5 1700000061))))
+    (let* ((a (att b 54 7 1 "sid-live" ch (spawn-coll 51 nil))) (id (match a ((res/Ok i) i) ((res/Err _) -1)))
+           (p1 (msl/stream-publish-live lane ch (list (op-at ch 6)) 60 (dl2))) (e1 (drain-evs 51 "")))
+      (chk "a record goes on at its own sequence" (and (att-ok-p a) (eq p1 'applied) (equal e1 "op:6")))
+      (send lane (ms/StreamLiveCredit id 1 100000000))
+      (let* ((three (lambda ((n i64)) -> sym
+                      (msl/stream-publish-live lane ch (list (big-op ch n 65000) (big-op ch (fx+ n 1) 65000) (big-op ch (fx+ n 2) 65000)) (fx+ 60 n) (dl2))))
+             (p2 (three 7)) (e2 (drain-evs 51 "")) (p3 (three 10)) (e3 (drain-evs 51 "")) (p4 (three 13)) (e4 (drain-evs 51 "")))
+        (chk "390,000 bytes fit" (and (eq p2 'applied) (equal e2 "op:7 op:8 op:9") (eq p3 'applied) (equal e3 "op:10 op:11 op:12")))
+        (chk "195,000 more do not, whatever was returned before" (and (eq p4 'applied) (equal e4 "resync:15"))))
+      (chk "a batch has at most 64 ops" (eq (msl/stream-publish-live lane ch (ops-range ch 16 80 nil) 90 (dl2)) 'dropped)))
+    (ms/stream-broker-stop b)
+    t))
+
 ;; ALIEN_ACR_MAX_MBOX is matched only at a NUL-delimited entry start (first match wins); a malformed value fails closed.
 (def- test-env-mbox () -> bool
   (let ((z (bytes-byte 0)) (f (lambda ((s str)) -> i64 (msl/stream-live-env-max-mbox s))))
@@ -1248,6 +1299,8 @@
   (test-env-mbox)
   (test-lane)
   (test-lane-qbytes)
+  (test-lane-bounds)
+  (test-retired-grants)
   (test-lane-revoked-prune)
   (test-r2-lane)
   (test-r3-aggregate-ring-cap)

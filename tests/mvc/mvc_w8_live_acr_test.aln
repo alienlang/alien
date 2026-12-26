@@ -12,7 +12,9 @@
 ;;; no resync; a request fence that timed out, a 65th joiner and their keys fenced again afterwards (no permanent
 ;;; 503); every data call refused 503 while draining; a crashed bound session retired on reload; and
 ;;; live-registry-start validated against the broker's actual live-ns options; a revoked-epoch reserve joined to a
-;;; retiring current-epoch entry canceled by revoke-uid.
+;;; retiring current-epoch entry canceled by revoke-uid. The two limits for visitors without a login, each on its own,
+;;; results of older sessions and closed calls, a logout that answers a waiting request at once, and an ingress lane
+;;; whose core takes no command by itself.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_live_acr_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_w8_live_acr_test.aln --run main
@@ -1056,6 +1058,144 @@
     (ms/stream-broker-stop brk)
     t))
 
+;; Bind the stand-in session of the visitor sid to generation g.
+(def- bind-anon ((reg lr/LiveRegistry) (sid str) (g i64)) -> i64 (!io !actors !try)
+  (let* ((key (lr/live-key 0 sid "m")) (core (lr/liveregistry-core reg))
+         ((sp (pid lr/LsMsg)) (spawn (lambda () -> bool (fake-session core key 0 t)) nil)))
+    (bind-gen reg key g sp)))
+
+;; Each limit for visitors without a login on its own, far below the limits of bytes: at most 2 that wait for their
+;; session, and at most 3 in all once some have one. A user with a login is still let in.
+(def- test-visitor-limits () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/livecfg-with-max-anon-pending (lr/livecfg-with-max-anon-sessions (lr/live-cfg-default (key32)) 3) 2)))
+         (reg (cdr br)) (visit (lambda ((sid str)) -> lr/LiveReply (reserve reg 0 sid "" 1000)))
+         (v1 (visit "v1")) (v2 (visit "v2")) (v3 (visit "v3"))
+         (b1 (bind-anon reg "v1" (gen-of v1))) (v4 (visit "v4"))
+         (b2 (bind-anon reg "v2" (gen-of v2))) (b4 (bind-anon reg "v4" (gen-of v4))) (v5 (visit "v5"))
+         (st (lr/live-registry-stats reg)) (user (reserve reg 97 "u97" "t1" 1000)))
+    (chk "a third waiting visitor is refused" (and (fx= (status v1) 1) (fx= (status v2) 1) (fx= (status v3) 429)))
+    (chk "a visitor with a session leaves room for one that waits" (and (fx= b1 3) (fx= (status v4) 1)))
+    (chk "a fourth visitor is refused although none waits" (and (fx= b2 3) (fx= b4 3) (fx= (status v5) 429)))
+    (chk "three visitors, none waiting" (and (not (null st)) (fx= (lr/livestats-anon st) 3) (fx= (lr/livestats-anon-pending st) 0)))
+    (chk "a user is let in" (fx= (status user) 1))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop (car br))
+    t))
+
+;; Only the result of a call that is still open, from the session that has it, gives its place back. Then a logout
+;; during a retirement of 5 seconds answers a request that waits for it at once, not when the old session has ended.
+(def- test-late-results () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/live-cfg-default (key32)))) (reg (cdr br)) (core (lr/liveregistry-core reg))
+         (key (lr/live-key 98 "s98" "m")) (g (bind-fake reg 98 "s98" "t1" 0 nil)) (ref (net/acr-monotonic-ns))
+         ((me (pid lr/LiveReply)) (self))
+         (done (lambda ((k str) (gen i64) (rf i64)) -> i64
+                 (send core (lr/LrDone k gen rf)) (sleep-ms 50) (inflight-of reg))))
+    (lr/live-reg-send reg (lr/LrEvent ref key (bnd 98 "t1") (lc/make-liveevent "0123456789abcdef" "0123456789abcdef" 1 "a" nil)
+                            (lc/make-livereqctx 98 'none "t1" 1 0) (dummy-ctx) (fx+ ref 5000000000) me))
+    (sleep-ms 50)
+    (chk "one call is open" (and (fx> g 0) (fx= (inflight-of reg) 1)))
+    (chk "a result of an older session does not count" (fx= (done key (fx- g 1) ref) 1))
+    (chk "a result of a call that is not open does not count" (fx= (done key g (fx+ ref 1)) 1))
+    (chk "the result of the call counts once" (and (fx= (done key g ref) 0) (fx= (done key g ref) 0)))
+    (let* ((g2 (bind-fake reg 99 "s99" "t1" 5000 t)) ((log (pid FenceLog)) (self)) (t0 (net/acr-monotonic-ns)))
+      (spawn (lambda () -> bool (progn (send log (FenceAt 1 (status (reserve reg 99 "s99" "t2" 300000)) (net/acr-monotonic-ns))) t)) nil)
+      (sleep-ms 100)
+      (spawn (lambda () -> bool (lr/live-registry-revoke-sid! reg "s99")) nil)
+      (let ((l (fence-logs 1 nil)))
+        (chk "a logout answers a waiting request at once"
+          (and (fx> g2 0) (fx= (log-status l 1) 404) (fx< (fx- (log-at l 1) t0) 4000000000)))))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop (car br))
+    t))
+
+;; This process as the bound session. A stand-in above answers without a look at what it gets, so here every part of a
+;; forwarded call is compared: the channel of the session, the generation, the event with its two contexts, the
+;; incarnation, the numbers and the time limit. A call of another user, tenant or session never comes, and ends the
+;; session.
+(def- test-forwarded-calls () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/live-cfg-default (key32)))) (reg (cdr br)) (core (lr/liveregistry-core reg))
+         (key (lr/live-key 61 "s61" "m"))
+         ((me (pid lr/LiveReply)) (self)) ((sp (pid lr/LsMsg)) (self)) (g (gen-of (reserve reg 61 "s61" "t1" 300000)))
+         (ev (lc/make-liveevent "0123456789abcdef" "fedcba9876543210" 5 "act" (list (cons "k" "v"))))
+         (rctx (lc/make-livereqctx 61 'staff "t1" 1 7)) (ctx (dummy-ctx))
+         (dl (fx+ (net/acr-monotonic-ns) 60000000000)))
+    (chk "this process is the session" (fx= (bind-gen reg key g sp) 3))
+    (chk "it learns its generation and channel"
+      (recv-match ((lr/LsBound gg ch)
+                   (and (fx= gg g) (equal ch (lc/live-channel (key32) "m" "0123456789abcdef" 61 "s61"))))
+                   ((:after 3000) nil)))
+    ;; First, while the limit of open calls cannot be the reason.
+    (lr/live-reg-send reg (lr/LrEvent 1005 key (bnd 61 "t1") ev rctx ctx (fx- (net/acr-monotonic-ns) 1) me))
+    (send core (lr/LrEvent 1007 key (bnd 61 "t1") ev rctx ctx (fx- (net/acr-monotonic-ns) 1) me))
+    (chk "a call whose time ran out in the queue"
+      (recv-match ((lr/LvAnswer 1007 s _ _) (fx= s 503)) ((lr/LsEvent _ _ _ _ _ _ _) nil) ((:after 3000) nil)))
+    (chk "a call whose time is over" (recv-match ((lr/LvAnswer 1005 s _ _) (fx= s 503)) ((lr/LsEvent _ _ _ _ _ _ _) nil)
+                                       ((:after 3000) nil)))
+    (lr/live-reg-send reg (lr/LrEvent 1001 key (bnd 61 "t1") ev rctx ctx dl me))
+    (chk "an event with all its parts"
+      (recv-match ((lr/LsEvent gg r e rc cx d p) (and (fx= gg g) (fx= r 1001) (equal e ev) (equal rc rctx)
+                                                      (equal cx ctx) (fx= d dl) (equal p me))) ((:after 3000) nil)))
+    (lr/live-reg-send reg (lr/LrRender 1002 key (bnd 61 "t1") "aaaaaaaaaaaaaaaa" 41 (fx+ dl 1) me))
+    (chk "a drawing with all its parts"
+      (recv-match ((lr/LsRender gg r inst after d p) (and (fx= gg g) (fx= r 1002) (equal inst "aaaaaaaaaaaaaaaa")
+                                                          (fx= after 41) (fx= d (fx+ dl 1)) (equal p me)))
+                                                          ((:after 3000) nil)))
+    (lr/live-reg-send reg (lr/LrGrant 1003 key (bnd 61 "t1") "bbbbbbbbbbbbbbbb" 42 1700000005 (fx+ dl 2) me))
+    (chk "a grant with all its parts"
+      (recv-match
+        ((lr/LsGrant gg r inst after nu d p) (and (fx= gg g) (fx= r 1003) (equal inst "bbbbbbbbbbbbbbbb") (fx= after 42)
+                                                  (fx= nu 1700000005) (fx= d (fx+ dl 2)) (equal p me)))
+        ((:after 3000) nil)))
+    (chk "three calls are open" (fx= (inflight-of reg) 3))
+    (lr/live-reg-send reg (lr/LrEvent 1004 (lr/live-key 61 "s62" "m") (bnd 61 "t1") ev rctx ctx dl me))
+    (chk "a call for a session that is not there"
+         (recv-match ((lr/LvAnswer 1004 s _ _) (fx= s 404)) ((lr/LsEvent _ _ _ _ _ _ _) nil) ((:after 3000) nil)))
+    (lr/live-reg-send reg (lr/LrEvent 1006 key (bnd 61 "t2") ev rctx ctx dl me))
+    (chk "a call of another tenant ends the session and does not reach it"
+         (recv-match ((lr/LsStop gg _) (fx= gg g)) ((lr/LsEvent _ _ _ _ _ _ _) nil) ((:after 3000) nil)))
+    (send core (lr/LrStopAck key g 'quiesced))
+    (send core (lr/LrGone key g))
+    (chk "and is answered 404" (recv-match ((lr/LvAnswer 1006 s _ _) (fx= s 404)) ((:after 3000) nil)))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop (car br))
+    t))
+
+;; Refs of the next n statistics requests that reach this process as the core, in order; -1 for silence.
+(def- forwarded ((n i64) (acc (list i64))) -> (list i64) !actors
+  (if (fx= n 0) (reverse acc)
+    (recv-match
+      ((lr/LrStats r _) (forwarded (fx- n 1) (cons r acc)))
+      ((lr/LrFence r _ _ _ _) (forwarded (fx- n 1) (cons r acc)))
+      ((:after 300) (forwarded (fx- n 1) (cons -1 acc))))))
+
+;; Refs of the next n refusals (503) in order; -1 for silence.
+(def- refused ((n i64) (acc (list i64))) -> (list i64) !actors
+  (if (fx= n 0) (reverse acc)
+    (recv-match ((lr/LvAnswer r s _ _) (refused (fx- n 1) (cons (if (fx= s 503) r -2) acc))) ((:after 300) (refused (fx- n 1) (cons -1 acc))))))
+
+;; An ingress lane with a window of 8, whose core is this process and takes nothing by itself. The lane passes on 8
+;; commands and refuses the ninth until the core has taken some. Of the fences of requests, 2 may be open, not twice the
+;; same one, and other fences do not count.
+(def- test-ingress () -> bool (!io !actors !try)
+  (let* (((core (pid lr/LiveRegCmd)) (self)) ((me (pid lr/LiveReply)) (self))
+         ((lane (pid lr/LaneMsg)) (spawn (lambda () -> bool (lr/live-ingress-loop core 8 0 0 nil)) nil))
+         (stats (lambda ((r i64)) -> bool (progn (send lane (lr/LnFwd (lr/LrStats r me))) t)))
+         (fence (lambda ((r i64) (k str) (req bool)) -> bool (progn (send lane (lr/LnFwd (lr/LrFence r k req 0 me))) t))))
+    (stats 1) (stats 2) (stats 3) (stats 4) (stats 5) (stats 6) (stats 7) (stats 8) (stats 9)
+    (chk "the lane passes on its window" (equal (forwarded 9 nil) (list 1 2 3 4 5 6 7 8 -1)))
+    (chk "and refuses the next command" (equal (refused 1 nil) (list 9)))
+    (send lane (lr/LnCredit 2)) (send lane (lr/LnCredit 1))
+    (stats 10) (stats 11) (stats 12)
+    (chk "two taken commands make room for two" (and (equal (forwarded 3 nil) (list 10 11 -1)) (equal (refused 1 nil) (list 12))))
+    (send lane (lr/LnCredit 10))
+    (fence 21 "a" t) (fence 22 "a" t) (fence 23 "b" t) (fence 24 "c" t) (fence 25 "c" nil)
+    (chk "two request fences are open" (and (equal (forwarded 4 nil) (list 21 23 25 -1)) (equal (refused 2 nil) (list 22 24))))
+    (send lane (lr/LnFenceDone "a"))
+    (fence 26 "c" t)
+    (chk "a finished fence makes room" (equal (forwarded 1 nil) (list 26)))
+    (send lane (lr/LnStop))
+    t))
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-cfg)
@@ -1072,5 +1212,9 @@
   (test-hardening-extra)
   (test-r2-registry)
   (test-r3-revoke-ledger)
+  (test-visitor-limits)
+  (test-late-results)
+  (test-forwarded-calls)
+  (test-ingress)
   (print "ALL MVC W8 LIVE ACR TESTS PASSED!")
   42)

@@ -1721,21 +1721,49 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   control range and test the actual response serializer. Expanded module contains floats.
 - Bound: `bench/verify/web/WebHeaderGuardProofs.lean`. The HTTP/1.1 serializer does not call this predicate. It keeps
   `slice-hval-fast` in `lib/web/h1.aln`, compared only by `tests/web/pure/header_guard_boundary_test.aln`.
-- Covered in part (51 faults, 43 caught). Not ready to delete.
+- Covered in part (225 faults, 211 caught). Keep for now: its 153 theorems have not been gone through one by one.
   - HTML and URLs: `web/pure/html_perf_test.aln`, `pure_web_test.aln`. HTTP/1 framing: `web/fuzz_smuggling_test.aln`,
     `server/acr_web_test.aln`. WebSocket: `fuzz/fuzz_ws_autobahn_test.aln`. JWT: `pure/auth_test.aln`. Uploads:
     `pure/upload_test.aln`.
-  - Header values and asset paths: every byte and both sides of 8,192 (`pure/web_domain_test.aln`). A proof of
-    the same rule is in work.
+  - The same groups over all small cases (`pure/web_words_test.aln`, `pure/web_rules_test.aln`): escaping at every
+    length and place of the word-wise loops, WebSocket masks and lengths, the claims and header fields of a JWT,
+    headers and kinds of static files, and cache rules.
+  - Groups that this record did not name before:
+    - Routes (`routeLookup_*`): numbers, names and dot segments at every length, for GET, HEAD and other methods.
+    - PKCE, CSRF tokens and the origin of a request: every byte, every bit, repeated headers, and a token that somebody
+      made for no session (`web_words_test`).
+    - Token bucket: seeded requests against whole numbers and a plain list, with a clock that steps back
+      (`web_rules_test`).
+    - Accept-Encoding: weights, a coding named twice, and tags of variants (`web_words_test`, `web_rules_test`).
+    - Byte ranges: all of up to 8 bytes (`web_rules_test`). Trace context: see record 69.
+    - Origin, host and frames of dev reload: `server/slice_w_dev_reload_test.aln`.
+    - Duality (`dualGraph_involutive`, `builtin_protocols_dual_involutive`): `t42_acr_sessions.aln` takes the dual of
+      a dual and refuses a wrong one, and `server/acr_web_test.aln` checks the protocols of `lib/web/proto.aln`.
+  - Policies (`strict_dynamic_requires_nonce`): a bad nonce makes a policy without any (`web_rules_test`).
+  - Header values and asset paths: every byte and both sides of 8,192 (`pure/web_domain_test.aln`). The byte
+    and length rules are proved over the code in `WebHeaderGuardProofs.lean`.
   - ALNR streams: every frame in every state with small windows, and new credit (`web_domain_test`). No test noticed a
-    client that sent more bytes than its credit, or data after its end.
-  - Dev reload: a ninth client, and an error in place of the last image (`server/slice_w_dev_reload_test.aln`).
+    client that sent more bytes than its credit, or data after its end. The stream keeps its number, and each
+    direction has its own window: tests with equal windows did not tell them apart.
+  - ALNR connections (`server/acr_web_test.aln`): after stream 5 only a higher odd one is served, whether the request
+    comes alone, with the first, or with a time limit. The end names the last stream that was served.
+  - Dev reload: a ninth client, and an error in place of the last image (`server/slice_w_dev_reload_test.aln`). A client
+    that was killed leaves its place too (`module_copy_test.aln`, which runs the shipped hub alone).
   - Not caught, because a later check refuses the same input: `//` in a URL, an empty origin list, two WebSocket
-    checks that the payload decoder or the message step repeats, SVG by name beside the `+xml` rule, and two JWT
-    checks before the segments are looked for. A client that ends without leaving is removed twice, by its own message
-    and by its monitor.
-  - Missing: no fault was tried for the life of a TLS connection, the order of change events and the leases of readers.
-    They need live tests of their own.
+    checks that the payload decoder or the message step repeats, SVG by name beside the `+xml` rule, two JWT checks
+    before the segments are looked for, each of two checks for `crit`, dots in the path of a HEAD route, an expected
+    origin of `null`, and a full bucket. A route name of one letter needs no comparison, since its first letter chose
+    it. A killed TLS actor's handle is closed twice, which the runtime ignores, because a handle is not a descriptor
+    number.
+  - Leases (`web/server/web_life_test.aln`, `data_perf_test.aln`, `dst_chaos_test.aln`): they end with their owner and
+    their time, take their readers with them, and are good at one authority only.
+  - Change events (`web_life_test`, `cdc_perf_test.aln`): no event twice, a gap reported once, nothing before a resync.
+  - TLS connections (`web_life_test`): closed after a normal end and a kill, limited for each acceptor, and not served
+    after a stop, which with HTTP/1.1 is clean only when none was cut. No test noticed the limit or the last two before.
+    HTTP/2 over TLS closes its socket after a kill, once, and not while a half of it lives. Open questions about the
+    shipped code: a stop that cuts a request of HTTP/2 calls itself clean, one within 250 ms leaves the listener and the
+    client open, and the socket stays open when the coordinator of HTTP/2 dies by itself. The limit is tried with the
+    shipped acceptor and few connections (`module_copy_test`), so it needs no large number of descriptors.
 
 #### 84. `web/AlienWebWave6Safety.lean`
 
@@ -1747,20 +1775,23 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   `lib/net_mods/cidr.aln` on global, private, loopback and mapped addresses, prefix boundaries and explicit denials.
   Require both test switches for loopback; drop one and detect it. Reopen only if extraction includes the
   real IP classification and normalization, not a truth table over assumed classification results.
-- Covered in part (58 faults, 49 caught). Not ready to delete, because of the shutdown outcome.
+- Covered in part (96 faults, 85 caught). Keep for now: its 194 theorems have not been gone through one by one.
   - Webhook targets: both ends of every special IPv4 range, plain and mapped, and every first group of an IPv6 address
     (`web/pure/web_domain_test.aln`), and both test switches (`web/webhook_pure_test.aln`).
   - Signatures: age, clock, repeated headers, old keys (`webhook_pure_test`) and the border of the metadata.
   - Mail and storage: every byte of a header value and of an object key, repeated headers, overwriting and the quota
-    (`mvc/mvc_domain_test.aln`). No test noticed `/` in a namespace, a stored object overwritten, or a full quota
-    passed.
+    (`mvc/mvc_domain_test.aln`), addresses and numbers of recipients at their limits, parts of stored files, names of
+    downloads, and text that starts with a tag. No test noticed `/` in a namespace, a stored object overwritten, or a
+    full quota passed.
   - Orphans: files of an upload in progress and newer ones stay (`mvc/mvc_w6_storage_mail_acr_test.aln`). Not covered
     before.
   - Nonces of cookies: `mvc/mvc_w6_transport_acr_test.aln` and `mvc_fullstack_test.aln`. Metrics:
     `mvc_w6_telemetry_pure_test`.
   - Not caught, because nothing changes: four address classes that fall into the reserved class, which is refused too,
-    the epoch check of the nonce gate, which its shards repeat, and the second look for a busy upload during a sweep.
-  - Missing: a shutdown that reports success although a listener, the drain or an extra service did not end in time.
+    the epoch check of the nonce gate, which its shards repeat, the second look for a busy upload during a sweep, four
+    checks of a webhook address that the address parser makes too, and a quote in a file name, which is gone by then.
+  - Shutdown (`mvc/mvc_w65_saas_test.aln`, `web/module_copy_test.aln`): it reports failure when a listener, the drain,
+    an extra service, a watcher, the jobs or the maintenance did not end in time. No test noticed the opposite before.
   - The model counts at most 2,311 metric series. The code has one family more and allows 2,312.
 - References: `verify-wave6`, `verify-domains`; `docs/web-internals.md:50`; `docs/cli-and-tooling.md:687`.
 
@@ -1803,18 +1834,33 @@ These two models are not in the decision list above. Their pinned vectors run ag
   - API description: a secret field that is marked visible by hand stays out of all schemas (`mvc_domain_test`).
   - Not caught, because the decoder refuses it too: an empty compressed body.
   - For a malformed If-None-Match, a write plan answers 400 before it looks at If-Match. `cond-eval` answers 412.
-- **`web/AlienWebWave8Safety.lean`** (74 faults, 66 caught). Not ready to delete.
+- **`web/AlienWebWave8Safety.lean`** (178 faults, 171 caught). Keep for now: its 294 theorems have not been gone
+  through one by one.
   - Login: assurance table, one-time codes, lockout, and what each write must find unchanged
     (`mvc/mvc_w8_auth_pure_test.aln`, `mvc_w8_auth_acr_test.aln`, `mvc_domain_test`).
   - Administration: gate, scope, If-Match, pins and status codes (`mvc/mvc_w8_admin_pure_test.aln`).
   - Client: redirects, retries and breaker (`web/pure/w8_client_pure_test.aln`), late results (`web_domain_test`).
   - Live view: attributes and addresses. Compressed streams and Brotli: `w8_compress_stream_pure_test.aln`,
     `w8_brotli_pure_test.aln`.
-  - Not caught, because nothing changes: a second look for a stored time in the future, credentials after a redirect to
-    another host (no such header is left), and the first of two checks for a step down to HTTP.
-  - Missing: in the live registry the two limits for visitors without a login, a result for an older session, and a
-    waiting request that a logout must cancel. In Brotli a distance beyond the window. No fault was tried for the
-    lanes of live sessions, the worker leases of the client and the stored compressed files.
+  - Brotli: a distance beyond the window is a dictionary word, in both decoder loops (`w8_brotli_pure_test`).
+  - Live registry (`mvc/mvc_w8_live_acr_test.aln`): limits for visitors without a login, results of an older session or
+    of no open call, and a logout that answers a waiting request at once.
+  - Live lanes (`mvc_w8_live_acr_test`, `mvc_w8_foundations_test.aln`): credits, open fences, whole batches of at most
+    64 ops, and grants that bind user, session, epoch, tenant and time and end with their record.
+  - Client leases (`w8_client_pure_test`, `server/w8_client_acr_test.aln`): one lease for each worker, and bytes and
+    permits given back once. Stored files (`w8_brotli_pure_test`, `w7_static_conformance_test.aln`): a compressed form
+    is kept only when it decodes to the file and is smaller.
+  - Not caught, because nothing changes: credentials after a redirect to
+    another host (no such header is left), the first of two checks for a step down to HTTP, a subscriber that lags
+    without a gap (none exists), the binding of a grant at attach (retired grants are gone; without both rules a test
+    fails), and a queued call past its deadline (the worker refuses it before it connects, and the registry
+    looks at the time twice).
+  - Workers (`worker_waits_free_ack`, `wedged_free_retires`): `web/module_copy_test.aln` plays the gate against the
+    shipped worker loop. An acknowledgement of an older call or another lease does not count, and a worker that is
+    told to retire ends. The shipped code was right, but no test noticed the opposite before.
+  - Events (`ev_seq_exact`, `mvc/mvc_w8_live_pure_test.aln`): only the next number runs, not one ahead of it.
+  - Forwarding (`mvc_w8_live_acr_test`): the test is the bound session and compares every part of an event, a drawing
+    and a grant. The stand-ins for a session in the other cases look at none of it.
 
 ## Supplemental Dispositions
 

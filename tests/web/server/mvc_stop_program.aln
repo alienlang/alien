@@ -1,0 +1,72 @@
+;;; tests/web/server/mvc_stop_program.aln -- An orderly stop reports each part that did not end by itself
+;;; Built by tests/web/module_copy_test.aln with copies of mvc.app_unified and mvc.app that export the stop and two
+;;; fields of the running application. In the place of one part after the other comes an actor that does not listen,
+;;; which has to be killed. The stop may then not call itself graceful, although everything else ended in time.
+
+(import result :as res)
+(import acr_supervisor :as sup)
+(import mvc.app :as app)
+(import mvc.app_unified :as appu)
+(import mvc.migrate :as mig)
+(import mvc.router :as rt)
+(import mvc.transport_core :as trc)
+(import mvc.controller :as ctl)
+(import mvc.types :as mvc)
+(import web.proxy :as proxy)
+(import web.types :as wt)
+(import web.unified :as unified)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: mvc_stop_program: " label))))
+
+;; Actors of each kind that do not listen.
+(def- deaf-flag () -> bool !actors (recv-match (_ (deaf-flag)) ((:after 60000) t)))
+(def- deaf-signal () -> bool !actors (recv-match (_ (deaf-signal)) ((:after 60000) t)))
+(def- deaf-jobs () -> bool !actors (recv-match (_ (deaf-jobs)) ((:after 60000) t)))
+(def- deaf-care () -> bool !actors (recv-match (_ (deaf-care)) ((:after 60000) t)))
+
+;; One route, which nobody asks for.
+(ctl/defcontroller StopCtrl ((svc app/MvcServices))
+  (:action ok ((_ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs) (ctl/render-status 200 "ok")))
+(rt/defroutes stop-routes ((svc app/MvcServices))
+  (:effects !io !actors !try !fs-ro !fs)
+  (:get "/ok" (StopCtrl ok) :as ok :format :json))
+
+;; A running application on one port, in memory.
+(def- boot () -> appu/MvcUnifiedHandle (!io !actors !try !fs-ro !fs)
+  (let* ((cfg (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "stop-test-secret-32-bytes-long!!"
+                nil "stop" nil 1 1 nil nil nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+         (tcfg (appu/mvc-transport-unified (unified/make-unifiedservercfg "127.0.0.1" 0 1 nil nil t "" "" "" -1 65536 16
+                                             16 5000 nil)
+                 (unified/make-unifiedmvcopts nil t nil t) 1000 (trc/ShutdownNone)))
+         (routes (match (stop-routes) ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e))))))
+    (match (appu/mvc-serve-unified-wrapped cfg tcfg nil routes t
+             (lambda ((_rt app/MvcRuntimeHandle)) -> (res/Result bool str) (res/Ok t))
+             (lambda ((_c bool) (_rt app/MvcRuntimeHandle) (_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp
+               (wt/resp-text 200 "x"))
+             app/mvc-no-jobs
+             (lambda ((c bool) (_rt app/MvcRuntimeHandle) (_port i64) (_o str)) -> (res/Result bool str) (res/Ok c))
+             (lambda ((_c bool) (_dl i64)) -> bool t))
+      ((res/Ok p) (car p)) ((res/Err e) (error (cat "FAIL: mvc_stop_program: boot: " e))))))
+
+;; Stop an application in which an actor that does not listen has the place of part who, or of none when who is 0.
+(def- graceful ((who i64)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((h (boot)) (r (appu/mvc-unified-runtime h))
+         (r1 (case who
+               (3 (app/mvcruntimehandle-with-jobs r (spawn deaf-jobs nil)))
+               (4 (app/mvcruntimehandle-with-maintenance r (spawn deaf-care nil)))
+               (else r)))
+         ((fw (? (pid appu/FlagWatchCmd))) (if (fx= who 1) (spawn deaf-flag nil) nil))
+         ((sw (? (pid appu/SigWatchCmd))) (if (fx= who 2) (spawn deaf-signal nil) nil)))
+    (match (appu/execute-drain-stop r1 (appu/mvcunifiedhandle-uh h) fw sw (lambda ((_dl i64)) -> bool t) 1000)
+      ((trc/ShutdownGraceful) t) (_ nil))))
+
+;; Entry point: 42 when everything holds.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (check "everything ends in time" (graceful 0))
+  (check "the watcher of the flag file does not end" (not (graceful 1)))
+  (check "the watcher of signals does not end" (not (graceful 2)))
+  (check "the supervisor of jobs does not end" (not (graceful 3)))
+  (check "the actor for maintenance does not end" (not (graceful 4)))
+  42)
