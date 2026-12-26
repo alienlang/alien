@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys_perf/m13_cr18_nccl_overlap_test.aln -- Multi-GPU sharded RecSys comm-compute overlap tests.
 ;;;
 ;;; Verifies:
-;;;   * Gate 1 (pure, CPU CI): --caps none + 0 !dyn on lib/ml/recsys_overlap_sched.aln;
+;;;   * Gate 1 (pure, CPU CI): --caps none + 0 !dyn on lib/ml/recsys_serve_mods/recsys_overlap_sched.aln;
 ;;;     spec validation, table sharding, deterministic gradient bucketing, 2-stream unfused &
 ;;;     fused-opt DAG construction, critical-path speedup model, and fail-closed adversarial
 ;;;     DAG corruption checks (cycles, unlinked waits, bad buckets, missing collectives, tampered metrics).
@@ -95,9 +95,9 @@
          t
          (has-code-dyn-p (cdr lines)))))))
 
-;; Verifies lib/ml/recsys_overlap_sched.aln compiles under --caps none and contains zero !dyn.
+;; Verifies lib/ml/recsys_serve_mods/recsys_overlap_sched.aln compiles under --caps none and contains zero !dyn.
 (def- gate1-caps-and-dyn! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/recsys_overlap_sched.aln"))
+  (let* ((src (read-file "lib/ml/recsys_serve_mods/recsys_overlap_sched.aln"))
          (_d (check "recsys_overlap_sched has 0 !dyn" (not (has-code-dyn-p (s/split-lines src)))))
          (drv (sh/path-join dir "caps_check.aln"))
          (_w (check "write caps driver"

@@ -17,7 +17,7 @@ AD_PTX_SRCS := $(ALIEN_LIB)/common_util.aln $(ALIEN_LIB)/diffusion_ptx_all.aln \
                $(ALIEN_LIB)/diffusion_ptx_vae.aln $(ALIEN_LIB)/diffusion_ptx_vae2.aln \
                $(ALIEN_LIB)/diffusion_ptx_flash.aln $(ALIEN_LIB)/diffusion_ptx_flash_d128.aln \
                $(ALIEN_LIB)/diffusion_ptx_sm90.aln $(ALIEN_LIB)/diffusion_ptx_sm90_d72.aln \
-               $(ALIEN_LIB)/ml/ae_ptx_common.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln \
+               $(ALIEN_LIB)/ml/ptx_mods/ae_ptx_common.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln \
                $(ALIEN_LIB)/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln
 
 AD_ENG_SRCS := ad_cuda_ffi.aln ad_json_strict.aln ad_validate.aln ad_safetensors.aln \

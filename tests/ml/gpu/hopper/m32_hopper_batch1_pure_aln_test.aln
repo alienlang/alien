@@ -529,10 +529,10 @@
     (if (fx> (len alien-bin) 0)
       (progn
         (check-caps-none alien-bin
-          (list "lib/ml/h100_b1_common.aln" "lib/ml/h100_b1_banded_f64.aln" "lib/ml/h100_b1_flash_decode.aln"
-                "lib/ml/h100_b1_fp8_wgmma.aln" "lib/ml/h100_b1_fp8.aln" "lib/ml/h100_b1_qkv_rope.aln"
-                "lib/ml/h100_b1_swiglu.aln" "ext/ml/hopper/h100_b1_swiglu_fast.aln"
-                "lib/ml/h100_b1_kvq.aln" "ext/ml/hopper/h100_b1_host_util.aln"))
+          (list "lib/ml/ptx_mods/h100_b1_common.aln" "lib/ml/ptx_mods/h100_b1_banded_f64.aln" "lib/ml/ptx_mods/h100_b1_flash_decode.aln"
+                "lib/ml/ptx_mods/h100_b1_fp8_wgmma.aln" "lib/ml/ptx_mods/h100_b1_fp8.aln" "lib/ml/ptx_mods/h100_b1_qkv_rope.aln"
+                "lib/ml/ptx_mods/h100_b1_swiglu.aln" "ext/ml/hopper/h100_b1_swiglu_fast.aln"
+                "lib/ml/ptx_mods/h100_b1_kvq.aln" "ext/ml/hopper/h100_b1_host_util.aln"))
         (print "[PASS] m32 --caps none verified on all 10 pure Batch 1 modules"))
       (print "[SKIP] m32 alien binary not found; skipping --caps none check"))
     (let ((re (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/hopper/emit_h100_b1_ptx.aln" "--emit-ptx" d) nil)))

@@ -52,12 +52,12 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, Routing, Rollback LRU, Fuzz, Stats, Pad
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/recsys_serve_pool.aln compiles under --caps none with 0 !dyn.
+;; Verifies lib/ml/recsys_serve_mods/recsys_serve_pool.aln compiles under --caps none with 0 !dyn.
 (def- gate1-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/recsys_serve_pool.aln")) nil))
+  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/recsys_serve_mods/recsys_serve_pool.aln")) nil))
          (_nd (check "0 !dyn in recsys_serve_pool.aln" (fx= 0 (mh/count-sub code "!dyn" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (r (sh/exec-cmd (list alien "--file" "lib/ml/recsys_serve_pool.aln"
+         (r (sh/exec-cmd (list alien "--file" "lib/ml/recsys_serve_mods/recsys_serve_pool.aln"
                                "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
     (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
     (print "[PASS] Gate 1a: ml.recsys_serve_pool --caps none & 0 !dyn")

@@ -42,29 +42,29 @@
 
 ;; Expected (file expected-targets require-zero-total-bailouts) specs across all 10 Batch 3 modules (38 targets).
 (def- opt-hot-specs () -> (list any)
-  (list (vec "lib/ml/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
-        (vec "lib/ml/dmp_shard.aln"
+  (list (vec "lib/ml/recsys_core_mods/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
+        (vec "lib/ml/recsys_core_mods/dmp_shard.aln"
              (list "ml.dmp_shard/exact-scaled-ceil-res" "ml.dmp_shard/rank-heap-down" "ml.dmp_shard/verify-a2a-row")
              t)
-        (vec "lib/ml/recsys_models.aln"
+        (vec "lib/ml/recsys_core_mods/recsys_models.aln"
              (list "ml.recsys_models/count-positives" "ml.recsys_models/ece-accum-loop"
                    "ml.recsys_models/iota-i64-vec" "ml.recsys_models/metric-merge-run"
                    "ml.recsys_models/pr-auc-loop" "ml.recsys_models/roc-rank-sum-loop"
                    "ml.recsys_models/topk-extract-loop" "ml.recsys_models/topk-heapify-loop"
                    "ml.recsys_models/topk-sift-down")
              t)
-        (vec "lib/ml/recsys_serve_http.aln"
+        (vec "lib/ml/recsys_serve_mods/recsys_serve_http.aln"
              (list "ml.recsys_serve_http/any-ge-loop" "ml.recsys_serve_http/ct-xor-loop")
              nil)
-        (vec "lib/ml/recsys_http1_plain.aln"
+        (vec "lib/ml/recsys_serve_mods/recsys_http1_plain.aln"
              (list "ml.recsys_http1_plain/find-ascii-upper" "ml.recsys_http1_plain/find-strict-crlf"
                    "ml.recsys_http1_plain/valid-hdr-val-p" "ml.recsys_http1_plain/valid-token-p")
              t)
-        (vec "lib/ml/ptx_interp.aln"
+        (vec "lib/ml/ptx_mods/ptx_interp.aln"
              (list "ml.ptx_interp/bytes-match-at" "ml.ptx_interp/parse-ty-suffix-at" "ml.ptx_interp/ptx-mma-dot16")
              nil)
-        (vec "lib/ml/simt_sim.aln" (list "ml.simt_sim/mma-dot16") nil)
-        (vec "lib/ml/gpu_bank_check.aln"
+        (vec "lib/ml/gpu_mods/simt_sim.aln" (list "ml.simt_sim/mma-dot16") nil)
+        (vec "lib/ml/gpu_mods/gpu_bank_check.aln"
              (list "ml.gpu_bank_check/bump-bank-hist" "ml.gpu_bank_check/fill-bank-hists"
                    "ml.gpu_bank_check/seen-word-p" "ml.gpu_bank_check/sync-map-if"
                    "ml.gpu_bank_check/sync-map-loop" "ml.gpu_bank_check/sync-map-simple")

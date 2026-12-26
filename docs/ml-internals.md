@@ -217,13 +217,13 @@ L_7:
 
 Every kernel passes a 4-stage verification pipeline before it ever touches a GPU driver:
 
-1. **Static Verifier & Bank Check** (`lib/ml/gpu_verify.aln`, `lib/ml/gpu_bank_check.aln`):
+1. **Static Verifier & Bank Check** (`lib/ml/gpu_mods/gpu_verify.aln`, `lib/ml/gpu_mods/gpu_bank_check.aln`):
    - Control-dependence uniformity analysis rejects `sync-threads` or `warp-shfl-*` inside any divergent `if`/`while` or after a divergent exit.
    - Checks `cp.async` drain invariants, `block_size % 32 != 0` with warp shuffles, `.shared > 49152 B`, `i32` global indices, RO slice writes, cross-lane indexing on `:alias` in-place slices, and 32-bank shared-memory bounds + conflict degree.
-2. **SIMT Race Simulator** (`lib/ml/simt_sim.aln`):
+2. **SIMT Race Simulator** (`lib/ml/gpu_mods/simt_sim.aln`):
    - Tracks per-element `(write_epoch, writer, read_epoch, readers, atomic_used)` across barrier epochs on `.shared` and global buffers to catch intra-block and cross-block **`RAW`**, **`WAR`**, **`WAW`**, and **mixed atomic/non-atomic races**.
    - Dropping either `sync-threads` in `tiled_matmul_f32` fails immediately; also catches OOB faults and step-budget limits.
-3. **PTX Semantic Parity** (`lib/ml/ptx_interp.aln`):
+3. **PTX Semantic Parity** (`lib/ml/ptx_mods/ptx_interp.aln`):
    - Parses and executes the exact emitted PTX text and checks **`ptx_interp(ptx_emit(ir)) == simt_sim(ir)` bit-for-bit**, certifying emitter faithfulness on NaNs, signed zeros, `.rn` rounding, and `0x1f` shuffle clamping.
 4. **Real NVIDIA `ptxas` / `nvdisasm`** (`ptxas --gpu-name=sm_80` / `sm_90`):
    - Compiles emitted `.version 7.0` (`sm_80`) and `.version 7.8` (`sm_90`) PTX to real SASS with **0 errors and 0 bytes stack/register spills** (`FFMA`/`LDG`/`LDS`/`BAR`/`SHFL` verified via `nvdisasm`).
@@ -556,7 +556,7 @@ On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to
 - FP32 and FP16 GEMM use 64x64 `simdgroup_matrix` tiles (FP32 accumulators) when `M`, `N` and `K` are at least 16 on Apple7+ or Mac2 GPUs, and the 16x16 kernels otherwise (`ALIEN_METAL_NO_SIMDGROUP=1` or `MTL_SIMDGROUP 0` forces the fallback).
 - Without Metal, the daemon prints `ERR_NO_METAL <reason>` and exits with status 3 before creating a session; `mtl-open` returns `(err . "ERR_NO_METAL: ...")`.
 
-[`lib/ml/metal_rt.aln`](../lib/ml/metal_rt.aln) wraps the verbs and runs a Llama-style decoder (`llama-load!`, `llama-forward!`, `llama-generate!`) with FP32, FP16, Q8_0 or Q4_G32 weights:
+[`lib/ml/gpu_mods/metal_rt.aln`](../lib/ml/gpu_mods/metal_rt.aln) wraps the verbs and runs a Llama-style decoder (`llama-load!`, `llama-forward!`, `llama-generate!`) with FP32, FP16, Q8_0 or Q4_G32 weights:
 
 - **Upload & failure safety**: only token ids are uploaded and only final logits are downloaded per step; `make-llamaweights` / `make-llamalayerw` build custom models.
   - `llama-load!` validates config/tensor lengths first and uploads inside a runtime epoch so partial failures (OOM, full slot table, NaN/Inf weights) return `(err . msg)` and free everything.
@@ -589,13 +589,13 @@ On CUDA, [`ml.fuse_rt`](../lib/ml/fuse_rt.aln) exposes `ml-compile-fast-tbe!` to
 
 Build with `make ml-runtime` and link Alien programs against `libalien_ml_rt`.
 
-- [In-process plans](../lib/ml/runtime_ffi.aln) and [batched transfers](../lib/ml/rt_ffi_gpu.aln)
+- [In-process plans](../lib/ml/runtime_ffi.aln) and [batched transfers](../lib/ml/gpu_mods/rt_ffi_gpu.aln)
   accept up to 4,096 handles per input, donation, or output array.
 - [Jagged Tensor Core calls](../lib/ml/cuda_recsys_mods/cuda_jagged_attn.aln) expose full and causal softmax and
   HSTU SiLU attention, forward and backward, plus jagged-dense BMM. In-process callers use
   `rtf-jagged-attn-fwd!`, `rtf-jagged-attn-bwd!`, and `rtf-jagged-bmm!`. FP8 tensors carry
   `u8` storage and an explicit format tag; the calls complete eagerly and reject graph capture.
-- [NCCL overlap](../lib/ml/rt_ffi_gpu.aln) uses `ffi-gpu-event-record!` after a gradient bucket is
+- [NCCL overlap](../lib/ml/gpu_mods/rt_ffi_gpu.aln) uses `ffi-gpu-event-record!` after a gradient bucket is
   ready, `ffi-gpu-nccl-allreduce-async!` on the communication stream, and
   `ffi-gpu-stream-wait-event!` before the optimizer reads the reduced bucket. Submit in the same
   order on every rank; keep input and output handles live through completion. The RPC transport
@@ -616,7 +616,7 @@ Build with `make ml-runtime` and link Alien programs against `libalien_ml_rt`.
 
 For developers who want Triton's tile-level productivity without LLVM, Python tracing, or silent miscompilations, [`lib/ml/triton.aln`](../lib/ml/triton.aln) provides a pure (`--caps none`) certifying tile-level GPU DSL (`deftile` / `TileSpec`).
 
-It pairs with [`lib/ml/triton_autotune.aln`](../lib/ml/triton_autotune.aln):
+It pairs with [`lib/ml/ptx_mods/triton_autotune.aln`](../lib/ml/ptx_mods/triton_autotune.aln):
 
 ### Five Pure Automatic GPU Optimization Passes
 
@@ -754,7 +754,7 @@ Here are the bank-conflict padding logic and the built-in `tile_fused_rmsnorm_si
 - **3-Way Translation Validation (`verify-tile-opt-equiv`)**:
   - Checks every optimized `TileSpec` against its unoptimized baseline across **`simt_sim == ptx_interp == cpu_emit`**.
   - Verified in [`tests/ml/core/m8_triton_dsl_test.aln`](../tests/ml/core/m8_triton_dsl_test.aln) on `tile-fused-matmul-epilogue` (aligned, non-aligned `13x11x20`, and BF16 Tensor Core MMA configs), `tile-fused-rmsnorm-silu`, `tile-softmax-online`, and causal/non-causal `tile-flash-attn-fwd`.
-- **Real CUDA 13.3 `ptxas -v` / `nvdisasm` Occupancy Auto-Tuner (`lib/ml/triton_autotune.aln`)**:
+- **Real CUDA 13.3 `ptxas -v` / `nvdisasm` Occupancy Auto-Tuner (`lib/ml/ptx_mods/triton_autotune.aln`)**:
   - Compiles candidate `TileOptConfig` grids to real `sm_80` (A100) and `sm_90` (H100) cubins, parses `ptxas --verbose` register/smem/spill counts and `nvdisasm` SASS histograms, filters out register spills and bank conflicts, and ranks by analytical SM occupancy and arithmetic intensity.
   - On `sm_80` and `sm_90`, the winning Tensor Core matmul candidate achieves **100% occupancy, 0 register spills, `HMMA=1`, and `LDGSTS=4`**.
 
@@ -769,15 +769,15 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
 
 - **Extracted Pure `--caps none` Modules (`209` theorems, `0 sorry`; checked via `./tests/ml/run_ml_tests.aln verify` (`--verify-native` + Lean 4 `--verify`))**:
   - [`lib/ml/shape.aln`](../lib/ml/shape.aln) (`21`): Broadcast compatibility, checked element counts, strided offset bounds, FlashAttention tile counts, KV-cache position bounds.
-  - [`lib/ml/verify_num.aln`](../lib/ml/verify_num.aln) (`40`): IEEE-754 `f32`/`f16`/`bf16` pack/unpack round-trips, Philox counter advance, dynamic `GradScaler` clamp/grow/backoff bounds.
-  - [`lib/ml/verify_pytree.aln`](../lib/ml/verify_pytree.aln) (`20`): Linear donation ownership, duplicate-donate rejection, live-input aliasing rejection, post-consume use rejection.
-  - [`lib/ml/verify_gpu.aln`](../lib/ml/verify_gpu.aln) (`17`): Uniform barrier depth (`div-depth == 0`), `cp.async` commit/wait-group accounting, shared-memory bounds, exact 32-bank conflict degree.
-  - [`lib/ml/verify_fusion_laws.aln`](../lib/ml/verify_fusion_laws.aln) (`25`): Algebraic fusion rewrite soundness laws certified both in Lean 4 and by `./build/alien-verify --equiv-orig`.
-  - [`lib/ml/verify_paged_kv.aln`](../lib/ml/verify_paged_kv.aln) (`18`): Paged KV block/slot bounds, GQA head mapping, CoW exclusivity, block conservation, and fork/truncation refcount deltas.
-  - [`lib/ml/verify_infer.aln`](../lib/ml/verify_infer.aln) (`17`): Q8/Q4 group packing bounds, VNNI chunk overflow safety, speculative decoding cursor conservation, and sampling invariants.
-  - [`lib/ml/verify_mem_plan.aln`](../lib/ml/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
-  - [`lib/ml/verify_checkpoint.aln`](../lib/ml/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
-  - [`lib/ml/verify_tbe_hstu.aln`](../lib/ml/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
+  - [`lib/ml/gpu_mods/verify_num.aln`](../lib/ml/gpu_mods/verify_num.aln) (`40`): IEEE-754 `f32`/`f16`/`bf16` pack/unpack round-trips, Philox counter advance, dynamic `GradScaler` clamp/grow/backoff bounds.
+  - [`lib/ml/gpu_mods/verify_pytree.aln`](../lib/ml/gpu_mods/verify_pytree.aln) (`20`): Linear donation ownership, duplicate-donate rejection, live-input aliasing rejection, post-consume use rejection.
+  - [`lib/ml/gpu_mods/verify_gpu.aln`](../lib/ml/gpu_mods/verify_gpu.aln) (`17`): Uniform barrier depth (`div-depth == 0`), `cp.async` commit/wait-group accounting, shared-memory bounds, exact 32-bank conflict degree.
+  - [`lib/ml/gpu_mods/verify_fusion_laws.aln`](../lib/ml/gpu_mods/verify_fusion_laws.aln) (`25`): Algebraic fusion rewrite soundness laws certified both in Lean 4 and by `./build/alien-verify --equiv-orig`.
+  - [`lib/ml/gpu_mods/verify_paged_kv.aln`](../lib/ml/gpu_mods/verify_paged_kv.aln) (`18`): Paged KV block/slot bounds, GQA head mapping, CoW exclusivity, block conservation, and fork/truncation refcount deltas.
+  - [`lib/ml/gpu_mods/verify_infer.aln`](../lib/ml/gpu_mods/verify_infer.aln) (`17`): Q8/Q4 group packing bounds, VNNI chunk overflow safety, speculative decoding cursor conservation, and sampling invariants.
+  - [`lib/ml/gpu_mods/verify_mem_plan.aln`](../lib/ml/gpu_mods/verify_mem_plan.aln) (`16`): CUDA memory planning, liveness disjointness, in-place buffer reuse, dying-input handoff, and dtype slot sizing.
+  - [`lib/ml/gpu_mods/verify_checkpoint.aln`](../lib/ml/gpu_mods/verify_checkpoint.aln) (`16`): GPU activation checkpointing, segment ownership, microbatch accumulation, and peak memory bounds.
+  - [`lib/ml/gpu_mods/verify_tbe_hstu.aln`](../lib/ml/gpu_mods/verify_tbe_hstu.aln) (`19`): TBE sharding adjacency/coverage, INT8/INT4 quantization bounds, and jagged Flash-HSTU tile/sequence invariants.
 - **Hand-Modeled Standalone Init-Only Lean 4 Suites (`503` theorems, `0 sorry` inside Lean)**:
   - [`bench/verify/ml/ArenaPlanProofs.lean`](../bench/verify/ml/ArenaPlanProofs.lean) (`42`): Static arena planning, interval non-overlap, and slot reuse safety.
   - [`bench/verify/ml/QuantBoundProofs.lean`](../bench/verify/ml/QuantBoundProofs.lean) (`55`): Quantized packing/unpacking bounds and scale invariants.
@@ -805,9 +805,9 @@ Alien-ML pairs runtime test suites with **end-to-end machine-checked verificatio
 
 ### 32-Bank Static Shared-Memory Analyzer (`gpu_bank_check.aln` & `verify_gpu.aln`)
 
-[`lib/ml/gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln) evaluates `GirKernel` shared-memory index expressions over sound integer intervals (static OOB detection) and 32-lane warp traces (exact 32-bank conflict degree).
+[`lib/ml/gpu_mods/gpu_bank_check.aln`](../lib/ml/gpu_mods/gpu_bank_check.aln) evaluates `GirKernel` shared-memory index expressions over sound integer intervals (static OOB detection) and 32-lane warp traces (exact 32-bank conflict degree).
 
-It also verifies `cp.async` drain and uniform barrier invariants backed by [`lib/ml/verify_gpu.aln`](../lib/ml/verify_gpu.aln):
+It also verifies `cp.async` drain and uniform barrier invariants backed by [`lib/ml/gpu_mods/verify_gpu.aln`](../lib/ml/gpu_mods/verify_gpu.aln):
 
 - **Exact BigInt-safe interval arithmetic**: checked against each IR type (`i32`/`u32`/`i64`/`u64`, zero 61-bit `fx` ops). Potentially wrapping values or float-to-int casts become unknown (reported as possibly OOB).
 - **Clamps & bit-ops**: one-sided `min`/`max` keeps its known side; non-negative `bit-or`/`bit-xor` uses exact smallest all-ones masks (64-bit safe).
@@ -816,10 +816,10 @@ It also verifies `cp.async` drain and uniform barrier invariants backed by [`lib
   - Loop-assigned locals reset to unknown inside and after loops (except qualifying induction variables); `cp.async` counts join by max across branches and cover 0/1/+ loop trips.
 - **Counterexamples**: [`tests/ml/core/m8_formal_proofs_test.aln`](../tests/ml/core/m8_formal_proofs_test.aln) runs wrapping, 64-bit literal, bit-mask, branch-join, `cp.async`, and loop-lane counterexamples through both the analyzer and `simt_sim`.
 
-Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib/ml/verify_gpu.aln`](../lib/ml/verify_gpu.aln) rendered verbatim as C++20 via `./build/alien-render --lang cpp --file lib/ml/verify_gpu.aln`:
+Here are the core barrier, `cp.async`, and 32-bank conflict contracts from [`lib/ml/gpu_mods/verify_gpu.aln`](../lib/ml/gpu_mods/verify_gpu.aln) rendered verbatim as C++20 via `./build/alien-render --lang cpp --file lib/ml/gpu_mods/verify_gpu.aln`:
 
 ```cpp
-// Rendered directly via: ./build/alien-render --lang cpp --file lib/ml/verify_gpu.aln
+// Rendered directly via: ./build/alien-render --lang cpp --file lib/ml/gpu_mods/verify_gpu.aln
 // (C++20 runtime header preamble omitted; functions below are verbatim)
 
 /// Verify that sync-threads occurs at uniform control-flow depth (div-depth == 0).
@@ -948,7 +948,7 @@ These sit alongside the CUDA/Metal/Vulkan Alien modules under `lib/ml/` and GPU 
   - *Capabilities*: Automatic CUDA pointwise/view fusion, in-place buffer aliasing, activation checkpointing, multi-stream overlap, monotonic/safe CUDA Graph lifecycle, 64-bit grid-stride HBM2e kernels, 32k handle slots, and 4 GiB chunked streaming upload/download.
 - **RecSys v2, Flash-HSTU, CPU TBE & 4-GPU NCCL**:
   - *C11 headers*: `rt_cuda_recsys.h`, `rt_cuda_recsys_v2.h` (25 kernels), `rt_nccl_p2p.h`, `rt_tbe_ops.h`, `rt_hstu_ops.h`
-  - *Alien*: [`cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_v2.aln), [`dist_4gpu.aln`](../lib/ml/dist_4gpu.aln), [`recsys_sharded_4gpu.aln`](../lib/ml/recsys_sharded_4gpu.aln), [`tbe.aln`](../lib/ml/tbe.aln), [`flash_hstu.aln`](../lib/ml/flash_hstu.aln)
+  - *Alien*: [`cuda_recsys_v2.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_v2.aln), [`dist_4gpu.aln`](../lib/ml/dist_4gpu.aln), [`recsys_sharded_4gpu.aln`](../lib/ml/recsys_core_mods/recsys_sharded_4gpu.aln), [`tbe.aln`](../lib/ml/recsys_core_mods/tbe.aln), [`flash_hstu.aln`](../lib/ml/recsys_core_mods/flash_hstu.aln)
   - *Capabilities*: Mixed-precision BF16/F16 RecSys v2, deterministic TBE backward (`SET_DETERMINISTIC`), 4-GPU NCCL P2P / 1F1B / AllToAll sharded DLRM, jagged Flash-HSTU, and CPU INT8/INT4 quantized TBE + bucketed DDP.
 
 ### Measured NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard

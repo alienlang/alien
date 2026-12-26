@@ -38,7 +38,7 @@
              (list "ml.cpu_lower/cpu-collect-refs" "ml.cpu_lower/cpu-memo-put-pairs"
                    "ml.cpu_lower/fused-fast-ok-p" "ml.cpu_lower/leading-rows" "ml.cpu_lower/ref-reg-digits") t)
         (vec "lib/ml/triton.aln" (list "ml.triton/compare-tile-f32-loop") t)
-        (vec "lib/ml/recsys_quant_overarch.aln"
+        (vec "lib/ml/recsys_core_mods/recsys_quant_overarch.aln"
              (list "ml.recsys_quant_overarch/all-finite-f64-p" "ml.recsys_quant_overarch/auc-f64-tie"
                    "ml.recsys_quant_overarch/auc-msd-part!" "ml.recsys_quant_overarch/auc-msd-scan!"
                    "ml.recsys_quant_overarch/bce-loop" "ml.recsys_quant_overarch/bce-sl-loop"
@@ -53,7 +53,7 @@
                    "ml.recsys_quant_overarch/transpose-cols-f64v!" "ml.recsys_quant_overarch/unpack-bf16-loop"
                    "ml.recsys_quant_overarch/unpack-f32-loop")
              t)
-        (vec "lib/ml/recsys_quant_serve.aln"
+        (vec "lib/ml/recsys_serve_mods/recsys_quant_serve.aln"
              (list "ml.recsys_quant_serve/add-emb-row!" "ml.recsys_quant_serve/copy-dense-row!"
                    "ml.recsys_quant_serve/copy-row-bytes!" "ml.recsys_quant_serve/eval-mlp-u4-cols!"
                    "ml.recsys_quant_serve/eval-mlp-u8-cols!" "ml.recsys_quant_serve/f32v-f16-range-p"
@@ -64,7 +64,7 @@
                    "ml.recsys_quant_serve/str-to-u8v!" "ml.recsys_quant_serve/unpack-f16-bytes!"
                    "ml.recsys_quant_serve/vec-dot-f64")
              t)
-        (vec "lib/ml/recsys_serve_cli.aln"
+        (vec "lib/ml/recsys_serve_mods/recsys_serve_cli.aln"
              (list "ml.recsys_serve_cli/no-ctl-path-loop" "ml.recsys_serve_cli/queued-to-reqs"
                    "ml.recsys_serve_cli/scale-splits")
              t)
@@ -687,7 +687,7 @@
     (cat (sub raw 0 (fx+ ei 7)) " " probe-name (sub raw (fx+ ei 7) ci)
          "\n" body "\n)\n(import " mod-name " :as _p)\n(def main () -> i64 !io (_p/" probe-name "))\n")))
 
-;; Probe body testing live def- f64-quantiles-50-99 inside lib/ml/recsys_quant_overarch.aln.
+;; Probe body testing live def- f64-quantiles-50-99 inside lib/ml/recsys_core_mods/recsys_quant_overarch.aln.
 (def- rqo-quantiles-probe-body () -> str
   (cat "  (def- _m47-ins ((x f64) (ys (list f64))) -> (list f64)\n"
        "    (cond ((null ys) (list x)) ((not (f64> x (car ys))) (cons x ys)) (t (cons (car ys) (_m47-ins x (cdr ys))))))\n"
@@ -759,7 +759,7 @@
              (p-q (sh/path-join td "rqo_q.aln"))
              (p-r (sh/path-join td "awq_rrs.aln"))
              (_w1 (write-file p-oai (oai-cli-probe-src)))
-             (_w2 (write-file p-q (splice-priv-probe "lib/ml/recsys_quant_overarch.aln" "ml.recsys_quant_overarch"
+             (_w2 (write-file p-q (splice-priv-probe "lib/ml/recsys_core_mods/recsys_quant_overarch.aln" "ml.recsys_quant_overarch"
                                                      "m47-q-probe" (rqo-quantiles-probe-body))))
              (_w3 (write-file p-r (splice-priv-probe "lib/ml/tp4_awq_engine.aln" "ml.tp4_awq_engine"
                                                      "m47-rrs-probe" (awq-rrs-probe-body))))

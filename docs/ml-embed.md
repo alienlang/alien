@@ -11,11 +11,11 @@
   - Three independent slots (`slot in {0, 1, 2}`) follow a strict `FREE -> FILLING -> SUBMITTED -> DONE -> FREE` state machine with 64-bit generation leases, per-slot pinned host I/O buffers, per-slot device input and output buffers, and explicit 3-stream CUDA event dependencies (`S_h2d -> S_compute -> S_d2h`).
   - Each `(slot, bucket)` pair captures an isolated `CUgraphExec` across a 16-bucket geometric ladder (`64` to `16,384` tokens), eliminating per-layer CPU launch overhead while overlapping host tokenization/image-decode, H2D DMA, GPU compute, and D2H readback.
 - **Fused Zero-Spill Pure-Alien `.aln -> PTX 7.0` Kernels (`sm_80..sm_120`, zero `nvcc`):**
-  - Unpadded variable-length (`cu_seqlens`) FlashAttention-2 ([`lib/ml/ae_ptx_flash.aln`](../lib/ml/ae_ptx_flash.aln)) using hardware `ldmatrix.x4` / `ldmatrix.x4.trans`, `mma.sync.aligned.m16n8k16`, and predicated `cp.async` loads across `Dh in {64, 72->80, 128}` (causal and bidirectional, GQA).
+  - Unpadded variable-length (`cu_seqlens`) FlashAttention-2 ([`lib/ml/ptx_mods/ae_ptx_flash.aln`](../lib/ml/ptx_mods/ae_ptx_flash.aln)) using hardware `ldmatrix.x4` / `ldmatrix.x4.trans`, `mma.sync.aligned.m16n8k16`, and predicated `cp.async` loads across `Dh in {64, 72->80, 128}` (causal and bidirectional, GQA).
   - In-place zero-V-copy fused QK-RMSNorm + 1D RoPE / 3D interleaved MRoPE directly on packed QKV buffers (`ae_qknorm_rope_inplace_bf16`).
-  - Vectorized 128-bit (`uint4`, 8x BF16) single-HBM-read RMSNorm, exact two-pass centered LayerNorm, SwiGLU, GELU, segment-aware split-T ragged pooling, and subnormal-safe / overflow-safe scaled FP32 L2 normalization ([`lib/ml/ae_ptx_norms.aln`](../lib/ml/ae_ptx_norms.aln), [`lib/ml/ae_ptx_ops.aln`](../lib/ml/ae_ptx_ops.aln), [`lib/ml/ae_ptx_pool.aln`](../lib/ml/ae_ptx_pool.aln)).
+  - Vectorized 128-bit (`uint4`, 8x BF16) single-HBM-read RMSNorm, exact two-pass centered LayerNorm, SwiGLU, GELU, segment-aware split-T ragged pooling, and subnormal-safe / overflow-safe scaled FP32 L2 normalization ([`lib/ml/ptx_mods/ae_ptx_norms.aln`](../lib/ml/ptx_mods/ae_ptx_norms.aln), [`lib/ml/ptx_mods/ae_ptx_ops.aln`](../lib/ml/ptx_mods/ae_ptx_ops.aln), [`lib/ml/ptx_mods/ae_ptx_pool.aln`](../lib/ml/ptx_mods/ae_ptx_pool.aln)).
   - Empirically autotuned Pure-Alien cuBLASLt BF16 and W8A8 INT8 Tensor Core GEMM planner ([`ext/ml/embed/ae_gemm.aln`](../ext/ml/embed/ae_gemm.aln)).
-  - Complete Vision Patch Encoder ([`lib/ml/ae_ptx_vit.aln`](../lib/ml/ae_ptx_vit.aln)) supporting both `SigLIP2` (27-layer ViT + exact `SiglipMultiheadAttentionPoolingHead` MAP head with zero probe residual) and `Qwen3-VL-8B` (batched ragged 27-layer ViT with 2D Vision RoPE, bilinear 48x48 positional interpolation, Main 2x2 spatial merger, 3 DeepStack mergers at layers `[8, 16, 24]`, and two-step BF16 DeepStack residual injection into LM layers `[0, 1, 2]`).
+  - Complete Vision Patch Encoder ([`lib/ml/ptx_mods/ae_ptx_vit.aln`](../lib/ml/ptx_mods/ae_ptx_vit.aln)) supporting both `SigLIP2` (27-layer ViT + exact `SiglipMultiheadAttentionPoolingHead` MAP head with zero probe residual) and `Qwen3-VL-8B` (batched ragged 27-layer ViT with 2D Vision RoPE, bilinear 48x48 positional interpolation, Main 2x2 spatial merger, 3 DeepStack mergers at layers `[8, 16, 24]`, and two-step BF16 DeepStack residual injection into LM layers `[0, 1, 2]`).
   - Strict pre-enqueue M3 validation rejects out-of-bounds token IDs, invalid coordinates, empty sequences, orphan visual tokens/markers, and geometry mismatches before touching the GPU.
 - **Compiled Pure-Alien (`.aln`) Front-End (`ext/ml/embed/`):**
   - Multi-listener `SO_REUSEPORT` ACR HTTP/1.1 server ([`embed_serve.aln`](../ext/ml/embed/embed_serve.aln)) exposing `POST /v1/embeddings` (OpenAI-compatible JSON with `float` or `base64` encoding), `POST /v1/embed/bin` (strict checked `AE01` compact binary wire protocol), `GET /health`, and `GET /metrics`.
@@ -26,10 +26,10 @@
 ## 2. Repository Layout
 
 - [`ext/ml/embed/alien_embed_cuda.h`](../ext/ml/embed/alien_embed_cuda.h): Canonical versioned C ABI header (`AE_ABI_VERSION = 1`).
-- [`lib/ml/ae_ptx_common.aln`](../lib/ml/ae_ptx_common.aln),
-  [`ae_ptx_flash.aln`](../lib/ml/ae_ptx_flash.aln), [`ae_ptx_norms.aln`](../lib/ml/ae_ptx_norms.aln),
-  [`ae_ptx_ops.aln`](../lib/ml/ae_ptx_ops.aln), [`ae_ptx_pool.aln`](../lib/ml/ae_ptx_pool.aln),
-  [`ae_ptx_vit.aln`](../lib/ml/ae_ptx_vit.aln), [`ae_ptx_all.aln`](../lib/ml/ae_ptx_all.aln): Pure
+- [`lib/ml/ptx_mods/ae_ptx_common.aln`](../lib/ml/ptx_mods/ae_ptx_common.aln),
+  [`ae_ptx_flash.aln`](../lib/ml/ptx_mods/ae_ptx_flash.aln), [`ae_ptx_norms.aln`](../lib/ml/ptx_mods/ae_ptx_norms.aln),
+  [`ae_ptx_ops.aln`](../lib/ml/ptx_mods/ae_ptx_ops.aln), [`ae_ptx_pool.aln`](../lib/ml/ptx_mods/ae_ptx_pool.aln),
+  [`ae_ptx_vit.aln`](../lib/ml/ptx_mods/ae_ptx_vit.aln), [`ae_ptx_all.aln`](../lib/ml/ptx_mods/ae_ptx_all.aln): Pure
   `--caps none` `.aln -> PTX 7.0 sm_80` GPU kernels (`32/32` kernels verified at 0 stack and 0 spills across
   `sm_80..sm_120`, zero `nvcc`, 4-tool `compute-sanitizer` `0/0/0/0` on live A100).
 - [`ext/ml/embed/ae_safetensors.aln`](../ext/ml/embed/ae_safetensors.aln),

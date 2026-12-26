@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W15: Pure-.aln End-to-End Quantized DLRM-V2 Serving Engine
-;;; Verification Suite (lib/ml/recsys_quant_serve.aln).
+;;; Verification Suite (lib/ml/recsys_serve_mods/recsys_quant_serve.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/serving/m13_cr19_quant_serve_test.aln
@@ -81,9 +81,9 @@
 ;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Config/Stats/NaN/Safetensors
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/recsys_quant_serve.aln passes --caps none with 0 !dyn and 0 bra.uni.
+;; Verifies lib/ml/recsys_serve_mods/recsys_quant_serve.aln passes --caps none with 0 !dyn and 0 bra.uni.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/recsys_quant_serve.aln"))
+  (let* ((src (read-file "lib/ml/recsys_serve_mods/recsys_quant_serve.aln"))
          (ls (s/split-lines src))
          (_nd (check "0 !dyn in recsys_quant_serve.aln" (fx= (mh/count-code-lines ls "!dyn" 0) 0)))
          (_nb (check "0 bra.uni in recsys_quant_serve.aln" (fx= (mh/count-code-lines ls "bra.uni" 0) 0)))

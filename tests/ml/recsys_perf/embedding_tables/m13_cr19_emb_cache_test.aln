@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR19-W11: Pure-.aln 100M+ Row Hierarchical CPU-DRAM / GPU-HBM Cached
-;;; Embedding Table Engine Verification Suite (lib/ml/recsys_emb_cache.aln).
+;;; Embedding Table Engine Verification Suite (lib/ml/recsys_core_mods/recsys_emb_cache.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/embedding_tables/m13_cr19_emb_cache_test.aln
@@ -27,9 +27,9 @@
 ;; Gate 1a: --caps none, 0 !dyn, 0 bra.uni, Contracts & 28x ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/recsys_emb_cache.aln passes --caps none with 0 !dyn.
+;; Verifies lib/ml/recsys_core_mods/recsys_emb_cache.aln passes --caps none with 0 !dyn.
 (def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/recsys_emb_cache.aln"))
+  (let* ((src (read-file "lib/ml/recsys_core_mods/recsys_emb_cache.aln"))
          (_nd (check "0 !dyn in recsys_emb_cache.aln" (fx= (mh/count-code-lines (s/split-lines src) "!dyn" 0) 0)))
          (probe (cat dir "/caps_probe.aln"))
          (_w (write-file probe

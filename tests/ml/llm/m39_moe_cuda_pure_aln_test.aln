@@ -873,8 +873,8 @@
          (bad-run (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "amoe_host_engine.o" "ALIEN_RUN=/nonexistent/alien-run") ""))
          (clean (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "clean" "ALIEN_RUN=/nonexistent/alien-run") "")))
     (check! "up-to-date build does not rebuild amoe_host_engine.o" (not (dry-run-rebuilds-p moe nil)))
-    (check! "editing lib/ml/ptx_emit_sm80.aln (single-line transitive import) rebuilds amoe_host_engine.o"
-            (dry-run-rebuilds-p moe (list "-W" (sh/path-join (sh/cwd) (mp/locate "." "lib/ml/ptx_emit_sm80.aln")))))
+    (check! "editing lib/ml/ptx_mods/ptx_emit_sm80.aln (single-line transitive import) rebuilds amoe_host_engine.o"
+            (dry-run-rebuilds-p moe (list "-W" (sh/path-join (sh/cwd) (mp/locate "." "lib/ml/ptx_mods/ptx_emit_sm80.aln")))))
     (check! "touching local zz_dep.aln, reached only via a MULTILINE (import\n zz_dep) in amoe_launch.aln, rebuilds amoe_host_engine.o"
             (dry-run-rebuilds-p moe (list "-W" "zz_dep.aln")))
     (check! "touching lib/gpu_bank_sm90a.aln, reached only via the MULTILINE gpu_verify_sm90a import, rebuilds amoe_host_engine.o"
@@ -904,7 +904,7 @@
     (check! (cat "MOE_PTX_CLOSURE (emit_moe_ptx.aln + ptxas_check.aln) contains lib/sh.aln and lib/str.aln: " ptx)
             (and (has? ptx "emit_moe_ptx.aln") (has? ptx (sh/path-join lib "sh.aln")) (has? ptx (sh/path-join lib "str.aln"))))
     (check! (cat "MOE_ENG_CLOSURE walks the engine edges (local and lib): " eng)
-            (and (has? eng "amoe_launch.aln") (has? eng "zz_dep.aln") (has? eng (sh/path-join (sh/cwd) (mp/locate "." "lib/ml/ptx_emit_sm80.aln")))))
+            (and (has? eng "amoe_launch.aln") (has? eng "zz_dep.aln") (has? eng (sh/path-join (sh/cwd) (mp/locate "." "lib/ml/ptx_mods/ptx_emit_sm80.aln")))))
     (check! "MOE_ENG_CLOSURE never contains lib/sh.aln or lib/str.aln"
             (and (not (has? eng (sh/path-join lib "sh.aln"))) (not (has? eng (sh/path-join lib "str.aln")))))
     (check! "a ptx-check-only invocation skips the engine walk" (equal eng-in-ptx ""))

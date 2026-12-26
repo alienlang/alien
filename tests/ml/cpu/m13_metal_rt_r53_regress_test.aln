@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/cpu/m13_metal_rt_r53_regress_test.aln -- BugSwarm Round 53 regressions for lib/ml/metal_rt.aln,
+;;; tests/ml/cpu/m13_metal_rt_r53_regress_test.aln -- BugSwarm Round 53 regressions for lib/ml/gpu_mods/metal_rt.aln,
 ;;; the client of the `alien_ml_rt --device metal|cpu` MTL_* verbs, run on a `--device cpu` session:
 ;;;   R53-1: llama-load! raised "Division by zero" from its own config check for heads = 0 or kv-heads = 0,
 ;;;          and non-positive extents (ffn = -128; dim = -64 with heads = -4) passed it and failed mid-upload.

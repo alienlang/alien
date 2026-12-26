@@ -9,13 +9,13 @@ PTXAS ?= ptxas
 EXTRA_LDFLAGS ?=
 HOST_BUILD_DIR ?= ../../../build/ml-hopper-host
 
-B1_ALN_SRCS := ../../../lib/ml/h100_b1_common.aln ../../../lib/ml/h100_b1_banded_f64.aln ../../../lib/ml/h100_b1_flash_decode.aln \
-               ../../../lib/ml/h100_b1_fp8_wgmma.aln ../../../lib/ml/h100_b1_fp8.aln ../../../lib/ml/h100_b1_qkv_rope.aln \
-               ../../../lib/ml/h100_b1_swiglu.aln h100_b1_swiglu_fast.aln h100_b2_embed_fa_f64.aln \
-               ../../../lib/ml/h100_b1_kvq.aln h100_b1_host_util.aln \
+B1_ALN_SRCS := ../../../lib/ml/ptx_mods/h100_b1_common.aln ../../../lib/ml/ptx_mods/h100_b1_banded_f64.aln ../../../lib/ml/ptx_mods/h100_b1_flash_decode.aln \
+               ../../../lib/ml/ptx_mods/h100_b1_fp8_wgmma.aln ../../../lib/ml/ptx_mods/h100_b1_fp8.aln ../../../lib/ml/ptx_mods/h100_b1_qkv_rope.aln \
+               ../../../lib/ml/ptx_mods/h100_b1_swiglu.aln h100_b1_swiglu_fast.aln h100_b2_embed_fa_f64.aln \
+               ../../../lib/ml/ptx_mods/h100_b1_kvq.aln h100_b1_host_util.aln \
                h100_b1_host_launch.aln h100_b1_host.aln h100_b2_host_util.aln
 
-B2_ALN_SRCS := ../../../lib/ml/h100_b1_common.aln h100_b2_common.aln h100_b2_moe.aln h100_b2_moe_perm.aln \
+B2_ALN_SRCS := ../../../lib/ml/ptx_mods/h100_b1_common.aln h100_b2_common.aln h100_b2_moe.aln h100_b2_moe_perm.aln \
                h100_b2_embed.aln h100_b2_embed_fa.aln h100_b2_embed_fa_f64.aln \
                h100_b2_embed_fa_ops.aln h100_b2_embed_rope.aln h100_b2_w4a16.aln \
                h100_b2_w8a16_rms.aln h100_b2_host_util.aln h100_b2_host.aln

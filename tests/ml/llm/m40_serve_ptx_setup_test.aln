@@ -180,7 +180,7 @@
 
 ;; ============================================================================
 ;; Numeric verification of the EMITTED production sampler and speculative-acceptance PTX through the lockstep PTX
-;; interpreter (lib/ml/ptx_interp.aln): k_sample_rows / k_sample_rows_tp_finite (finite-only greedy argmax with its tie,
+;; interpreter (lib/ml/ptx_mods/ptx_interp.aln): k_sample_rows / k_sample_rows_tp_finite (finite-only greedy argmax with its tie,
 ;; -0.0 and non-finite rules, the row bound, top-k, temperature, top-p and the Philox inverse-CDF draw) and
 ;; k_spec_verify_accept (greedy accept / reject / bonus, K guards, Leviathan/Chen stochastic accept / reject and the
 ;; residual draw) run verbatim at the production 256-thread launch bound and are compared with independent host

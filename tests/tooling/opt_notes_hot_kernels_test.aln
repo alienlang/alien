@@ -90,7 +90,7 @@
     (list "zstd-lib-pwf" "bench/zstd/bench_zstd.aln"
           (list "--opt-notes-fn" "zstd_seq/seq-u8-leaf,zstd_seq/seq-u8-lit,zstd_seq/seq-u8-dict-leaf,zstd_huff/quad4-x1-cnt,zstd_huff/quad4-x2-cnt-lp"
                 "--opt-notes-pass" "pwf"))
-    (list "ml-gbdt-log-pwf" "lib/ml/gbdt.aln"
+    (list "ml-gbdt-log-pwf" "lib/ml/recsys_core_mods/gbdt.aln"
           (list "--opt-notes-fn" "ml.gbdt/scan-bins-for-leaf-log" "--opt-notes-pass" "pwf"))))
 
 ;; Generate a 20-hop invalid call chain `bad-c0 -> ... -> bad-c19 -> bad-alloc` to stress-test linear GFP pruning.

@@ -41,12 +41,12 @@
   (if (fx<= n 0) acc (make-const-f64 (fx- n 1) val (cons val acc))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 1: Pure --caps none probe on lib/ml/tbe.aln
+;; Gate 1: Pure --caps none probe on lib/ml/recsys_core_mods/tbe.aln
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles and executes a --caps none probe importing ml.tbe.
 (def test-tbe-caps-none! (tmpdir) (!io !fs !fs-ro !exec)
-  (print "[Gate 1] Pure --caps none probe on lib/ml/tbe.aln...")
+  (print "[Gate 1] Pure --caps none probe on lib/ml/recsys_core_mods/tbe.aln...")
   (let* ((src-path (sh/path-join tmpdir "tbe_caps_probe.aln"))
          (bin-path (sh/path-join tmpdir "tbe_caps_probe"))
          (probe-code (cat "(import ml.tbe :as tbe)\n"
@@ -63,7 +63,7 @@
          (_crc (assert-eq (cat "caps-none compile failed: " (at comp 2)) 0 (at comp 0)))
          (run (sh/exec-cmd (list bin-path "--call" "main") ""))
          (_rrc (assert-eq (cat "caps-none run failed: " (at run 2)) 0 (at run 0))))
-    (print "  [OK] lib/ml/tbe.aln passes --caps none compilation and execution")
+    (print "  [OK] lib/ml/recsys_core_mods/tbe.aln passes --caps none compilation and execution")
     t))
 
 ;; ---------------------------------------------------------------------------

@@ -16,7 +16,7 @@ LEAF_BUILDER ?= ../kernels/build_fs_leaf_obj.aln
 CC ?= cc
 AR ?= ar
 
-AT_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_common.aln \
+AT_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_ptx_common.aln \
                $(ALIEN_LIB_DIR)/ml/cuda_ptx_util.aln \
                $(ALIEN_LIB_DIR)/train_ptx_core.aln $(ALIEN_LIB_DIR)/train_ptx_norm.aln \
                $(ALIEN_LIB_DIR)/train_ptx_loss_opt.aln $(ALIEN_LIB_DIR)/train_ptx_fa2_fwd.aln \

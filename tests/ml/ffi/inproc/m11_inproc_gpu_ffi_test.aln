@@ -9,7 +9,7 @@
 ;;;      GEMM, TBE_FWD, FA2, PLAN_RUN, UPLOAD_MULTI/DOWNLOAD_MULTI, EXT_MULTI and CUDA Graphs,
 ;;;      plus interleaved latency/throughput benchmarks on live GPU.
 ;;;   3. Alien dual-transport driver linked via `--link-exe --link-lib alien_ml_rt` exercising
-;;;      lib/ml/rt_ffi_gpu.aln (ffi-gpu-* and GpuTransport 'daemon vs 'ffi byte-exact parity).
+;;;      lib/ml/gpu_mods/rt_ffi_gpu.aln (ffi-gpu-* and GpuTransport 'daemon vs 'ffi byte-exact parity).
 
 (import sh :as sh)
 (import str :as s)

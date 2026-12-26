@@ -215,7 +215,7 @@
            (s32 (if (fx>= u 2147483648) (fx- u 4294967296) u)))
       (bytes-to-i32-list raw (fx+ i 4) n (cons s32 acc)))))
 
-;; Derives (sr_k0 . sr_k1) matching w7_tbe_sr_step_key via lib/ml/philox.aln.
+;; Derives (sr_k0 . sr_k1) matching w7_tbe_sr_step_key via lib/ml/gpu_mods/philox.aln.
 (def- sr-step-keys ((seed i64) (step i64)) -> (pair i64 i64)
   (let ((r (ph/philox-4x32-10
              (list (fxand step 4294967295) (fxand (fxshr step 32) 4294967295) 1397771348 1262836016)

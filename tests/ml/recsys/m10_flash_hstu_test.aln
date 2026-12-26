@@ -132,7 +132,7 @@
     (fetch-list-loop! sess outs nil)))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Purity gate (--caps none) on lib/ml/flash_hstu.aln
+;; 1. Purity gate (--caps none) on lib/ml/recsys_core_mods/flash_hstu.aln
 ;; ---------------------------------------------------------------------------
 
 ;; Compiles and runs a probe importing ml.flash_hstu under --caps none.
@@ -153,7 +153,7 @@
          (_ok1 (assert-eq "caps-none build rc" 0 (at r-bld 0)))
          (r-run (sh/exec-cmd (list bin-path) ""))
          (_ok2 (assert-eq "caps-none run rc" 0 (at r-run 0))))
-    (print "  [OK] M10-1: lib/ml/flash_hstu.aln verified 100% pure under --caps none")
+    (print "  [OK] M10-1: lib/ml/recsys_core_mods/flash_hstu.aln verified 100% pure under --caps none")
     t))
 
 ;; ---------------------------------------------------------------------------

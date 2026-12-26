@@ -48,7 +48,7 @@
                    "ml.data/decode-i64-loop" "ml.data/encode-f32-loop" "ml.data/encode-f64-loop"
                    "ml.data/encode-i32-loop" "ml.data/encode-i64-loop" "ml.data/read-csr-offsets")
              t)
-        (vec "lib/ml/eval_recsys.aln"
+        (vec "lib/ml/recsys_core_mods/eval_recsys.aln"
              (list "ml.eval_recsys/any-nan-loop" "ml.eval_recsys/apply-platt-loop" "ml.eval_recsys/bce-stats-loop"
                    "ml.eval_recsys/bias-grad-hess-loop" "ml.eval_recsys/boot-one-rep" "ml.eval_recsys/copy-i64-run"
                    "ml.eval_recsys/ece-fill-loop" "ml.eval_recsys/ece-sum-loop" "ml.eval_recsys/ins-sort-f64-idx"
@@ -70,11 +70,11 @@
              (list "ml.safetensors/dec-len" "ml.safetensors/esc-chunks" "ml.safetensors/esc-first-special"
                    "ml.safetensors/esc-len" "ml.safetensors/pct-decode-chunks" "ml.safetensors/pct-first-special")
              t)
-        (vec "lib/ml/ensemble_recsys.aln"
+        (vec "lib/ml/recsys_core_mods/ensemble_recsys.aln"
              (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
                    "ml.ensemble_recsys/blend-add-model")
              t)
-        (vec "lib/ml/ptx_parse.aln"
+        (vec "lib/ml/ptx_mods/ptx_parse.aln"
              (list "ml.ptx_parse/find-comment-end" "ml.ptx_parse/parse-u64-bin-loop"
                    "ml.ptx_parse/parse-u64-dec-loop" "ml.ptx_parse/parse-u64-hex-loop"
                    "ml.ptx_parse/parse-u64-oct-loop" "ml.ptx_parse/parse-uint-loop"
@@ -82,7 +82,7 @@
                    "ml.ptx_parse/skip-ws-rev" "ml.ptx_parse/split-args-strict-loop"
                    "ml.ptx_parse/split-lines-loop" "ml.ptx_parse/valid-label-cont-loop")
              t)
-        (vec "lib/ml/ptx_opt.aln"
+        (vec "lib/ml/ptx_mods/ptx_opt.aln"
              (list "ml.ptx_opt/dsu-compress-path" "ml.ptx_opt/dsu-find-root" "ml.ptx_opt/dsu-merge-loop"
                    "ml.ptx_opt/fill-deltas" "ml.ptx_opt/init-dsu" "ml.ptx_opt/push-rev"
                    "ml.ptx_opt/skip-digits-rev" "ml.ptx_opt/split-last" "ml.ptx_opt/sweep-max-live")

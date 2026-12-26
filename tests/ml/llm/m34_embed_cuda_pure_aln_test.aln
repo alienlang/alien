@@ -2,7 +2,7 @@
 ;;; tests/ml/llm/m34_embed_cuda_pure_aln_test.aln -- Wave 3B (P2-W9) Pure-Alien AlienEmbed CUDA test suite.
 ;;;
 ;;; Verifies:
-;;;   1. --caps none purity on all 7 lib/ml/ae_ptx_*.aln modules.
+;;;   1. --caps none purity on all 7 lib/ml/ptx_mods/ae_ptx_*.aln modules.
 ;;;   2. All 32 emitted sm_80 PTX 7.0 kernels structurally (zero .local, zero bra.uni,
 ;;;      .extern .shared .align 16 .b8 ae_smem[], cp.async.cg.shared.global,
 ;;;      ldmatrix.sync.aligned.m8n8.x4{.trans}, mma.sync.aligned.m16n8k16, 128-bit vec4 paths).
@@ -470,8 +470,8 @@
   (if (fx> (len alien-bin) 0)
     (progn
       (check-caps-none-list alien-bin
-        (list "lib/ml/ae_ptx_common.aln" "lib/ml/ae_ptx_flash.aln" "lib/ml/ae_ptx_norms.aln"
-              "lib/ml/ae_ptx_ops.aln" "lib/ml/ae_ptx_pool.aln" "lib/ml/ae_ptx_vit.aln" "lib/ml/ae_ptx_all.aln"))
+        (list "lib/ml/ptx_mods/ae_ptx_common.aln" "lib/ml/ptx_mods/ae_ptx_flash.aln" "lib/ml/ptx_mods/ae_ptx_norms.aln"
+              "lib/ml/ptx_mods/ae_ptx_ops.aln" "lib/ml/ptx_mods/ae_ptx_pool.aln" "lib/ml/ptx_mods/ae_ptx_vit.aln" "lib/ml/ptx_mods/ae_ptx_all.aln"))
       (print "[PASS] m34 --caps none verified on all 7 lib/ml/ae_ptx_*.aln modules"))
     (print "[SKIP] m34 alien binary not found; skipping --caps none check"))
   (let* ((ptx-p (sh/path-join d "ae_all_kernels.ptx"))

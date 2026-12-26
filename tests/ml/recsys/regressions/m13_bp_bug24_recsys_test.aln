@@ -1,9 +1,9 @@
 ;;; tests/ml/recsys/regressions/m13_bp_bug24_recsys_test.aln -- BP-Bug24 ML/RecSys regressions (each gate fails on pre-fix code):
-;;;   1. lib/ml/recsys_serve_recommend.aln: ranked-before-p violated strict weak ordering on NaN scores,
+;;;   1. lib/ml/recsys_serve_mods/recsys_serve_recommend.aln: ranked-before-p violated strict weak ordering on NaN scores,
 ;;;      forming an intransitive cycle and ranking NaN candidates ahead of finite scores.
 ;;;   2. ext/ml/rt_cpu_fused_verbs.h: CPU_ADAMW_M / CPU_ADAMW_V divided max_norm / (norm + 1e-6) even when
 ;;;      max_norm is +Inf, turning (+Inf)/(+Inf) into NaN instead of coef=1.0 (optim.aln contract).
-;;;   3. lib/ml/recsys_quant_overarch.aln: roc-auc-f64 looped forever on NaN scores because consume-tie-group
+;;;   3. lib/ml/recsys_core_mods/recsys_quant_overarch.aln: roc-auc-f64 looped forever on NaN scores because consume-tie-group
 ;;;      consumed 0 items when (f64= NaN NaN) was false.
 ;;;   4. ext/ml/rt_safetensors.h + ext/ml/rt_gemm.h: SAFETENSORS_LOAD_INTO crashed with SIGSEGV on read-only
 ;;;      TBE_MMAP_OPEN slots and failed to invalidate live CPU_WPACK entries when overwriting a CPU weight slot.

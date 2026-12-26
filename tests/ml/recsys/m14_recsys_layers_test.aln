@@ -1,5 +1,5 @@
 ;;; tests/ml/recsys/m14_recsys_layers_test.aln -- Pure (--caps none) unit and autograd tests
-;;; for lib/ml/recsys_layers.aln (LayerNorm, RMSNorm, SwiGLU, SwishLN,
+;;; for lib/ml/recsys_core_mods/recsys_layers.aln (LayerNorm, RMSNorm, SwiGLU, SwishLN,
 ;;; FactorizationMachine, LowRankCross, LinearCompression, ReverseBackwardBucketPlanner).
 ;;;
 ;;; Run under --caps none:

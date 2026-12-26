@@ -71,7 +71,7 @@ In Alien, verification does not compete with optimization; it makes aggressive o
 - **Static types eliminate runtime checks:** Length-indexed vectors (`(vec T N)`, `(vec T (+ M N))`), closed-world `def-` helpers, and compile-time `trait`/`impl` monomorphization remove bounds checks, type guards, and vtable calls.
 - **Verifiers unlock low-level compiler wins ([`verification-and-security.md`](verification-and-security.md)):**
   - `alien-ir-verify` enforces MIR and GC-rooting soundness so call-free leaves can safely unlock pinned GC heap registers (`r12`/`r13`).
-  - [`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln) statically catches and eliminates 32-way GPU shared-memory bank conflicts.
+  - [`gpu_bank_check.aln`](../lib/ml/gpu_mods/gpu_bank_check.aln) statically catches and eliminates 32-way GPU shared-memory bank conflicts.
   - `alien-opt` ([`xa_opt.aln`](../tools/xa_opt.aln)) applies **53** Lean-4-proved algebraic and stream-fusion rewrite laws in parallel.
   - Thousands of machine-checked Lean 4.36.0 theorems (`0 sorry` inside Lean; live public/total inventory in [`verification-and-security.md`](verification-and-security.md#complete-lean-4-verification-inventory)) certify compiler, ACR, OS, crypto, DB, DW, ML, browser, touch, games, audio, and media invariants.
 - **Architectural precision note:** Arbitrary Lean 4 `requires`/`ensures` contracts are erased before AIR lowering ([`xa_air_lower.aln`](../src/air/xa_air_lower.aln)) so they carry zero runtime cost in release builds (checked only under `--check-contracts`). Machine-code bounds-check elimination comes from length-indexed vector types, pinned AIR `h.refine` facts, and `-O2` counted-loop versioning.
@@ -288,7 +288,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Cold-to-500-step A100 BF16 training runs **3.17x** faster than PyTorch.
 - **Direct PTX 7.x / `sm_80` / `sm_90a` / `sm_103` & `deftile` 0-spill kernels:**
   - **161** PTX modules (**1,380** kernel entries) audited at **0 B** stack and **0 B** spills across `ptxas 12.8`, `13.0`, and `nvJitLink`.
-  - `deftile` auto-pads shared memory to eliminate 32-way bank conflicts ([`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln)).
+  - `deftile` auto-pads shared memory to eliminate 32-way bank conflicts ([`gpu_bank_check.aln`](../lib/ml/gpu_mods/gpu_bank_check.aln)).
   - Hopper `sm_90a` WGMMA+TMA persistent FA3 reaches **665.4 TF** BF16 and **750.5 TF** FP8.
   - Blackwell `sm_103` ([`results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json), Tier-1 39-cell capture prior to final comment/`qk_scale`/SHM-deadline patches):
     - Native 2-CTA `cta_group::2` FA4 BF16 fwd: **1,551 TF** `S=8192` (**1.006x** separated win); `S=32768` **1,658 TF** (`0.991x` overlapping parity, Active WIP); `S=2048` `1,073 TF` (`0.996x` separated, Active WIP); unscored 2-CTA `E4M3 FP8` `S=8192` **1,854 TF** (**1.170x** vs BF16 cuDNN).

@@ -55,9 +55,9 @@
 ;; Gate 1: Pure (--caps none, 0 !dyn, NE, ROC-AUC, LossScaler, .safetensors)
 ;; ---------------------------------------------------------------------------
 
-;; Verifies lib/ml/recsys_metrics.aln compiles under --caps none and contains zero !dyn.
+;; Verifies lib/ml/recsys_core_mods/recsys_metrics.aln compiles under --caps none and contains zero !dyn.
 (def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (read-file "lib/ml/recsys_metrics.aln"))
+  (let* ((src (read-file "lib/ml/recsys_core_mods/recsys_metrics.aln"))
          (_nd (check "recsys_metrics has 0 !dyn" (not (s/contains src "!dyn"))))
          (drv (sh/path-join dir "caps_drv.aln"))
          (_w (check "write caps driver"

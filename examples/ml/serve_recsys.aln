@@ -1,7 +1,7 @@
 ;;; examples/ml/serve_recsys.aln -- Production ACR green-actor HTTP/1.1 RecSys serving server v2.5.
 ;;;
-;;; Thin entrypoint built on lib/ml/recsys_serve_cli.aln (daemon IPC, worker pool, CLI helpers)
-;;; and lib/ml/recsys_serve_http.aln (micro-batching coordinator, two-phase reload, HTTP/1.1 router).
+;;; Thin entrypoint built on lib/ml/recsys_serve_mods/recsys_serve_cli.aln (daemon IPC, worker pool, CLI helpers)
+;;; and lib/ml/recsys_serve_mods/recsys_serve_http.aln (micro-batching coordinator, two-phase reload, HTTP/1.1 router).
 ;;; Keeps the optional two-stage /v1/recommend retrieval actor and CLI bootstrap wiring.
 ;;;
 ;;; Compile:

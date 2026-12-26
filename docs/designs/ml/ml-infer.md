@@ -8,7 +8,7 @@
 - **Target Repo**: `alienlang/alien` (strictly scoped to `lib/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`, `bench/ml/`, `docs/`)
 - **Prerequisites (Already Landed on `origin/main`)**:
   - `M0-M7` + Perf R1 (`8054a4b`..`fbf19d8`: numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime `ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, `DT_U8`; reverse-mode AD, fusion, `hf_gpt2.aln`, `hf_llama.aln`, `bpe.aln`, `lora.aln`, `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` `deftile` tile GPU DSL).
-  - `M8` verifiability (`a503793`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate). Stdlib: `lib/acr_http.aln` (HTTP/1.1 + chunked SSE `acr-http-stream-start/chunk/end`), `lib/http/sse.aln` (WHATWG SSE + OpenAI stream parser), `lib/sjson.aln`, `lib/ml/philox.aln` (counter RNG).
+  - `M8` verifiability (`a503793`, 123 Lean 4 `0 sorry` theorems, 1,066 VCs, 811 kernel certs, turnkey JSON proof certificate). Stdlib: `lib/acr_http.aln` (HTTP/1.1 + chunked SSE `acr-http-stream-start/chunk/end`), `lib/http/sse.aln` (WHATWG SSE + OpenAI stream parser), `lib/sjson.aln`, `lib/ml/gpu_mods/philox.aln` (counter RNG).
 
 ## 1. Executive Summary & Core Thesis
 
@@ -159,7 +159,7 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
 
 **Concrete mechanized Lean 4 `0 sorry` theorem inventory (35 new theorems)**: both modules are standalone (`--caps none`, `0 !dyn`), verified by `./build/alien --verify-native` AND `./build/alien --verify` (repo Lean 4 toolchain, `0 sorry`).
 
-- **Module 1: `lib/ml/verify_paged_kv.aln` (18 theorems)**:
+- **Module 1: `lib/ml/gpu_mods/verify_paged_kv.aln` (18 theorems)**:
   - `kv-slot-block-idx-in-bounds`: `0 <= pos < nblk * bsz => pos / bsz < nblk`; `kv-slot-offset-in-bounds`: `0 <= pos`, `bsz > 0 => 0 <= pos % bsz < bsz`; `kv-slot-reconstruct`: `0 <= pos`, `bsz > 0 => (pos / bsz) * bsz + (pos % bsz) == pos`.
   - `kv-phys-offset-in-bounds`: `0 <= p < B, 0 <= h < H, 0 <= s < S, 0 <= d < D => (((p*H + h)*S + s)*D + d) < B*H*S*D`; `kv-phys-byte-offset-checked`: valid 4-byte `f32` byte offset `off * 4 + 4 <= B*H*S*D * 4`.
   - `kv-gqa-head-in-bounds`: `0 <= qh < nh, nkv > 0, nh > 0, nh % nkv == 0 => 0 <= qh / (nh / nkv) < nkv`; `kv-ceil-blocks-nonneg`: `len >= 0, bsz > 0 => ceil_div(len, bsz) >= 0`.
@@ -170,7 +170,7 @@ Both are pure single-output compute verbs (compatible with `BATCH_RUN` / `BATCH_
   - `kv-alloc-conserves-blocks`: `free > 0, free + owned == total => (free - 1) + (owned + 1) == total`; `kv-free-conserves-blocks`: `owned > 0, free + owned == total => (free + 1) + (owned - 1) == total`.
   - `kv-evict-leaf-conserves-blocks`: evicting a leaf (`child_count == 0, seq_refs == 0, radix_ref == 1`) preserves `free + owned == total` and decrements `parent_children` safely (`>= 0`).
   - `kv-truncate-blocks-monotone`: `0 <= new_len <= old_len, bsz > 0 => ceil_div(new_len, bsz) <= ceil_div(old_len, bsz)` and freed delta `>= 0`; `kv-fork-refcount-pos`: `src_refs >= 1 => after fork, src_refs + 1 >= 2` (forcing CoW on the next partial-tail write).
-- **Module 2: `lib/ml/verify_infer.aln` (17 theorems: 16 contracts + 1 law)**:
+- **Module 2: `lib/ml/gpu_mods/verify_infer.aln` (17 theorems: 16 contracts + 1 law)**:
   - `q8-packed-index-in-bounds`: `0 <= n < N, 0 <= k < K => n * K + k < N * K`; `q4-packed-byte-in-bounds`: `0 <= n < N, 0 <= k < K, K % 2 == 0 => n * (K / 2) + (k / 2) < N * (K / 2)`.
   - `q4-group-index-in-bounds`: `0 <= n < N, 0 <= k < K, G > 0, K % G == 0 => n * (K / G) + (k / G) < N * (K / G)`; `q4-nibble-range-valid`: `-7 <= q <= 7 => 1 <= q + 8 <= 15`.
   - `q4-nibble-roundtrip`: `0 <= lo <= 15, 0 <= hi <= 15 => pack_lo(pack(lo, hi)) == lo && pack_hi(pack(lo, hi)) == hi`; `q8-clamp-symmetric`: `clamp(x, -127, 127)` satisfies `-127 <= res <= 127`.
@@ -286,7 +286,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
 
 - **Wave 1 (3 parallel agents, zero cross-dependencies)**:
   - **M9-A (`wt-m9-rt-quant`)**: `ext/ml/rt_common.h`, `ext/ml/rt_ops.h`, `ext/ml/alien_ml_rt.c`, `lib/ml/runtime.aln`, `lib/ml/quant.aln`, `lib/ml/triton.aln` (add `tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`), `tests/ml/cpu/m9_quant_paged_test.aln`.
-  - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/kv_pager.aln`, `lib/ml/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/core/m9_formal_infer_test.aln`.
+  - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/kv_pager.aln`, `lib/ml/gpu_mods/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/gpu_mods/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/core/m9_formal_infer_test.aln`.
   - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/spec_decode.aln` (decoupled `ModelStepper` callback), `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
 - **Wave 2 (after Wave 1 merges to `origin/main`)**: **M9-D (`wt-m9-engine-serve`)**: `lib/ml/infer_engine.aln`, `lib/ml/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/llm/serving/m9_serve_e2e_test.aln`.
 - **Wave 3 (after M9-D merges to `origin/main`)**: **M9-E (`wt-m9-rlvr-bench`)**: `examples/ml/rlvr_loop_demo.aln`, `bench/ml/bench_infer.aln`, `tests/ml/llm/m9_rlvr_e2e_test.aln`, `tests/ml/run_ml_tests.aln` (wire `m9` + extend `verify` JSON cert to 7 formal modules, `>= 157` Lean 4 `0 sorry` theorems).

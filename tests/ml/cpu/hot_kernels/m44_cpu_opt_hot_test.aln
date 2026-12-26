@@ -45,12 +45,12 @@
 
 ;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 43 ;; @opt-hot CPU ML kernels.
 (def- opt-hot-specs () -> (list any)
-  (list (vec "lib/ml/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
+  (list (vec "lib/ml/gpu_mods/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
         (vec "lib/ml/bin_codec.aln" (list "ml.bin_codec/unpack-f64-loop") t)
         (vec "lib/ml/ann.aln" (list "ml.ann/assign-loop" "ml.ann/encode-loop" "ml.ann/lut-loop" "ml.ann/split-loop") t)
-        (vec "lib/ml/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
+        (vec "lib/ml/recsys_core_mods/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
         (vec "lib/ml/quant_ptq.aln" (list "ml.quant_ptq/matmul-w8a16-cols") t)
-        (vec "lib/ml/ensemble_recsys.aln"
+        (vec "lib/ml/recsys_core_mods/ensemble_recsys.aln"
              (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
                    "ml.ensemble_recsys/blend-add-model")
              nil)
@@ -60,11 +60,11 @@
              nil)
         (vec "lib/ml/runtime.aln" (list "ml.runtime/unpack-bf16-to-f32-loop") nil)
         (vec "lib/ml/sampling.aln" (list "ml.sampling/scan-vocab" "ml.sampling/scatter-probs") nil)
-        (vec "lib/ml/tabular_layers.aln" (list "ml.tabular_layers/list->i32-vec-loop") t)
-        (vec "lib/ml/recsys_serve_codec.aln"
+        (vec "lib/ml/recsys_core_mods/tabular_layers.aln" (list "ml.tabular_layers/list->i32-vec-loop") t)
+        (vec "lib/ml/recsys_serve_mods/recsys_serve_codec.aln"
              (list "ml.recsys_serve_codec/sb-push-f32-vec" "ml.recsys_serve_codec/sb-push-wire-offs")
              nil)
-        (vec "lib/ml/recsys_emb_cache.aln"
+        (vec "lib/ml/recsys_core_mods/recsys_emb_cache.aln"
              (list "ml.recsys_emb_cache/add-grad-row!" "ml.recsys_emb_cache/dedup-grad-loop!"
                    "ml.recsys_emb_cache/dedup-loop!" "ml.recsys_emb_cache/resolve-hits-loop!"
                    "ml.recsys_emb_cache/uniq-slot-loop!")

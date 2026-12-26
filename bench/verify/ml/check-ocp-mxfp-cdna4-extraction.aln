@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Regenerate or compare the typed alien-lean extraction of lib/ml/ocp_mxfp_cdna4_contracts.aln.
+;;; Regenerate or compare the typed alien-lean extraction of lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln.
 ;;; The whole shipped module is macro-expanded by build/alien and extracted by build/alien-lean
 ;;; --typed --import-prelude; the result must equal OcpMxfpCdna4Extracted.lean byte for byte.
 (import sh :as sh)
@@ -20,7 +20,7 @@
 (def- extract ((alien str) (lean str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
   (let* ((expanded (sh/path-join dir "OcpMxfpCdna4Extracted.expanded.aln"))
          (out (sh/path-join dir "OcpMxfpCdna4Extracted.lean"))
-         (r1 (sh/exec-cmd (list alien "--expand-macros" "--file" "lib/ml/ocp_mxfp_cdna4_contracts.aln"
+         (r1 (sh/exec-cmd (list alien "--expand-macros" "--file" "lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln"
                                 "--lib-dir" "lib" "--out" expanded) "")))
     (if (not (fx= (at r1 0) 0))
       (progn (print-err (cat "[FAIL] alien --expand-macros: " (at r1 1) (at r1 2))) 1)
