@@ -1,7 +1,7 @@
 ;;; CR8-W2 overlap-lane ordering regressions (Opus R89). A small (<= 256 KiB) in-place bulk upload returns
 ;;; with its copies still queued on the compute stream; a later UPLOAD_MULTI_INTO_ARENA_OVERLAP of the same
 ;;; tensor must fence on that stream instead of landing first and being overwritten by the older bytes.
-;;; The CUDA half runs on the deferred multi-stream mock driver (tests/ml/fixtures/m13_cr8_r89_defer_cuda.c):
+;;; The CUDA half runs on the deferred multi-stream mock driver (tests/ml/fixtures/m13_cr8_r89_defer_cuda.aln):
 ;;; every stream runs as late as CUDA allows, so a missing fence is a deterministic wrong read-back rather
 ;;; than a race that needs a busy GPU. The same sequences run on a CPU daemon (backend parity). S5 checks that
 ;;; the overlap verb refuses a staged "<upto>" part instead of publishing bytes the client declared unwritten;
@@ -181,24 +181,41 @@
       (legacy (rt/rt-sync sess))
       t)))
 
-;; Build the deferred mock CUDA shared object by linking Typed Alien-S (--lib --freestanding) with the thin mock glue.
-(def- build-defer-so! ((dir str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+;; Build the deferred mock CUDA shared object: the Alien driver over the base mock, compiled with the extra flags.
+(def- build-defer-so! ((dir str) (name str) (flags (list str))) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc (let ((c (sh/sys-which "cc"))) (if (stringp c) c "cc")))
-         (al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
-         (fs-o (sh/path-join dir "m13_cr8_r89_defer_cuda_fs.o"))
          (so (sh/path-join dir name))
-         (cu-fs-o (sh/path-join dir "mock_libcuda_fs.o"))
-         (rcu (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                 "--alien" al "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
-         (_rcu (check (fx= 0 (at rcu 0)) (cat "compile mock_libcuda_fs.o: " (at rcu 2))))
-         (ab (sh/exec-cmd (list al "--lib" "--freestanding" "-O2"
-                                "--file" "tests/ml/fixtures/m13_cr8_r89_defer_cuda_fs.aln"
-                                "--out-obj" fs-o) ""))
-         (_ab (check (fx= 0 (at ab 0)) (cat "compile defer_cuda_fs.aln: " (at ab 2))))
-         (res (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                 "-o" so "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" fs-o cu-fs-o "-lm") "")))
-    (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
+         (res (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/fuzz/build_mock_cuda.aln" "--driver"
+                                         "tests/ml/fixtures/m13_cr8_r89_defer_cuda.aln" "--out" so "--cc" cc "-O2") flags) "")))
+    (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 1) (at res 2)))
     so))
+
+;; Stderr of the mock driver's self-check: the reports of its three planted misuses.
+(def- planted-violations () -> str
+  (cat "MOCK-DEFER VIOLATION: pinned H2D source rewritten by the host before its copy executed\n"
+       "MOCK-DEFER VIOLATION: cuMemHostUnregister with a pending copy\n"
+       "MOCK-DEFER VIOLATION: bulk scatter row outside its parameter block\n"))
+
+;; Check that the mock driver so defers work and reports misuse, so that the sequences below can fail at all.
+(def- check-defer-mock ((dir str) (so str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((cc (let ((c (sh/sys-which "cc"))) (if (stringp c) c "cc")))
+         (obj (sh/path-join dir "defer_check.o"))
+         (exe (sh/path-join dir "defer_check"))
+         (al (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--strict-types" "--verify-ir"
+                                "--file" "tests/ml/fixtures/m13_cr8_r89_defer_check.aln" "--out-obj" obj) ""))
+         (_al (check (fx= 0 (at al 0)) (cat "compile the mock driver check: " (at al 2))))
+         (ld (sh/exec-cmd (list cc obj "-o" exe "-ldl" "-lm" "-pthread") ""))
+         (_ld (check (fx= 0 (at ld 0)) (cat "link the mock driver check: " (at ld 2))))
+         (r (sh/exec-timeout 60 nil (list exe so) "")))
+    (check (and (fx= 0 (at r 0)) (equal (at r 1) "DEFER_MOCK_OK\n") (equal (at r 2) (planted-violations)))
+           (cat "mock driver check (rc " (str (at r 0)) "): " (at r 1) (at r 2)))))
+
+;; Check that the mock driver still loads when mock_libcuda.c is built without optional entry point name, and lacks it. Runs the
+;; program that check-defer-mock built.
+(def- check-omitted ((dir str) (flag str) (name str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((r (sh/exec-timeout 60 nil (list (sh/path-join dir "defer_check") (build-defer-so! dir (cat "defer_no_" name ".so") (list flag)) name) "")))
+    (check (and (fx= 0 (at r 0)) (equal (at r 1) "DEFER_MOCK_OK\n"))
+           (cat "mock driver built with " flag " (rc " (str (at r 0)) "): " (at r 1) (at r 2)))))
 
 ;; Build one test-only shared object from repo sources with warnings as errors.
 (def- build-so! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
@@ -215,12 +232,13 @@
     (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
     so))
 
-;; Write a launcher that points the daemon at the deferred mock driver, the mock cuBLAS and a call log.
+;; Write a launcher that points the daemon at the deferred mock driver, the mock cuBLAS and a call log, and keeps the
+;; daemon's stderr, where the mock driver reports violations, in <log>.err.
 (def- launcher ((dir str) (bin str) (cuda-so str) (blas-so str) (log str)) -> str (!fs !try)
   (let ((path (sh/path-join dir "daemon-defer-cuda")))
     (if (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1\nexport ALIEN_ML_CUDA_LIB=" (shq cuda-so)
                                    "\nexport ALIEN_ML_CUBLAS_LIB=" (shq blas-so) "\nexport ALIEN_ML_MOCK_CUDA_LOG="
-                                   (shq log) "\nexec " (shq bin) " \"$@\"\n") 448)
+                                   (shq log) "\nexec " (shq bin) " \"$@\" 2>>" (shq (cat log ".err")) "\n") 448)
       path (error "could not write the mock daemon launcher"))))
 
 ;; Run the sequences on a fresh session of backend, check it leaks no handles, and stop it.
@@ -242,13 +260,21 @@
          ((bin str) (if (equal env-bin "") (legacy (rt/rt-build-daemon "." nil)) env-bin))
          (tmp (sh/mktemp-dir "alien-cr8-r89"))
          (res (xa-try (lambda ()
-                        (let* ((cuda-so (build-defer-so! tmp "defer_cuda.so"))
+                        (let* ((cuda-so (build-defer-so! tmp "defer_cuda.so" nil))
                                (blas-so (build-so! tmp "ext/ml/mock_libcublas.c" "mock_cublas.so"))
                                (log (sh/path-join tmp "cuda-calls.log"))
                                (wrapped (launcher tmp bin cuda-so blas-so log)))
+                          (check-defer-mock tmp cuda-so)
+                          (print "[PASS] deferred mock driver runs late and reports misuse")
+                          (check-omitted tmp "-DALIEN_ML_MOCK_OMIT_DTOD" "cuMemcpyDtoD_v2")
+                          (check-omitted tmp "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC" "cuMemcpyDtoDAsync_v2")
+                          (print "[PASS] deferred mock driver loads without either optional device-to-device copy")
                           (run-session bin "cpu")
                           (print "[PASS] CPU daemon ordering sequences")
-                          (run-session wrapped "cuda")
+                          (let ((run (xa-try (lambda () (run-session wrapped "cuda"))))
+                                (err (if (sh/file-p (cat log ".err")) (read-file (cat log ".err")) "")))
+                            (check (not (s/contains err "MOCK-DEFER VIOLATION")) (cat "mock CUDA: " err))
+                            (check (eq (at run 0) 'ok) (cat (str (at run 1)) "\n" err)))
                           ;; Non-vacuous: the overlap lane really ran on registered arenas and copy streams.
                           (let ((calls (read-file log)))
                             (check (s/contains calls "cuMemHostRegister_v2") "mock CUDA: no arena was registered")

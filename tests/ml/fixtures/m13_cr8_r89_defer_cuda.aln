@@ -1,0 +1,554 @@
+;;; tests/ml/fixtures/m13_cr8_r89_defer_cuda.aln -- Deferred multi-stream mock CUDA driver. Every stream runs its work as
+;;; late as CUDA allows, so a missing fence is a deterministic wrong read-back. It overrides the entry points that it
+;;; exports and leaves the rest to ext/ml/mock_libcuda.c (tests/ml/fuzz/mock_cuda_base.c opens up that file's statics).
+;;; Built by tests/ml/fuzz/build_mock_cuda.aln.
+;;;
+;;; Blocks (all from calloc; the base handle layouts are asserted in mock_cuda_base.c):
+;;;   state:         +0 streams, +8 last sequence number, +16 pins, +24 zombie events
+;;;   pin (32B):     +0 lo, +8 hi, +16 owned, +24 next
+;;;   stream (56B):  +0 base handle (24B), +24 head op, +32 tail op, +40 next stream, +48 busy
+;;;   event (64B):   +0 base handle (32B, +8 recorded, +16 timespec), +32 want, +40 done, +48 last stream, +56 next zombie
+;;;   op (800B):     +0 kind, +8 dst, +16 src, +24 n, +32 snap, +40 pinned, +48 hash, +56 event, +64 seq, +72 waited stream,
+;;;                  +80 next, +88 value, +96 element size, +104 host fn, +112 host context (160B), +272 graph node (520B)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-abort "abort" () -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memmove "memmove" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memalign "posix_memalign" ((pp c-ptr) (align u64) (n u64)) -> i32)
+(extern-c c-gettime "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+
+(extern-c state "mbx_state" () -> c-ptr)
+(extern-c default-stream "mbx_default_stream" () -> c-ptr)
+(extern-c log-call "mbx_log" ((name c-str)) -> void)
+(extern-c ctx-fault "mbx_ctx_fault" () -> i32)
+(extern-c capture-active "mbx_capture_active" () -> i32)
+(extern-c capturing "mbx_capturing" ((s c-ptr)) -> i32)
+(extern-c legacy-conflict "mbx_legacy_conflict" () -> i32)
+(extern-c violation "mbx_violation" ((code i32)) -> i32)
+(extern-c capture-drop "mbx_capture_drop" () -> void)
+(extern-c record-host "mbx_enqueue_host" ((s c-ptr) (fn c-ptr) (ctx c-ptr) (n u64)) -> i32)
+(extern-c record-memset "mbx_memset_async" ((d u64) (v u32) (elem u32) (n u64) (s c-ptr)) -> i32)
+(extern-c memset-exec "mbx_memset_exec" ((d u64) (v u32) (elem u32) (n u64)) -> void)
+(extern-c dispatch "mbx_dispatch" ((node c-ptr)) -> void)
+(extern-c env-is-one "mock_cu_fs_env_is_one" ((s c-ptr)) -> i32)
+(extern-c snapshot-params "mock_cu_fs_snapshot_params" ((node c-ptr) (name c-ptr) (kp c-ptr)) -> void)
+
+(extern-c base-h2d-async "mock_base_cuMemcpyHtoDAsync_v2" ((d u64) (s c-ptr) (n u64) (st c-ptr)) -> i32)
+(extern-c base-d2d-async "mock_base_cuMemcpyDtoDAsync_v2" ((d u64) (s u64) (n u64) (st c-ptr)) -> i32)
+(extern-c base-h2d "mock_base_cuMemcpyHtoD_v2" ((d u64) (s c-ptr) (n u64)) -> i32)
+(extern-c base-d2h "mock_base_cuMemcpyDtoH_v2" ((d c-ptr) (s u64) (n u64)) -> i32)
+(extern-c base-d2d "mock_base_cuMemcpyDtoD_v2" ((d u64) (s u64) (n u64)) -> i32)
+(extern-c base-memset8 "mock_base_cuMemsetD8_v2" ((d u64) (v u32) (n u64)) -> i32)
+(extern-c base-memset16 "mock_base_cuMemsetD16_v2" ((d u64) (v u32) (n u64)) -> i32)
+(extern-c base-memset32 "mock_base_cuMemsetD32_v2" ((d u64) (v u32) (n u64)) -> i32)
+(extern-c base-mem-free "mock_base_cuMemFree_v2" ((p u64)) -> i32)
+(extern-c base-graph-launch "mock_base_cuGraphLaunch" ((ex c-ptr) (s c-ptr)) -> i32)
+(extern-c base-launch "mock_base_cuLaunchKernel"
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr) (kp c-ptr) (ex c-ptr)) -> i32)
+
+;; CUDA result codes.
+(def- k-invalid () -> i64 1)
+(def- k-oom () -> i64 2)
+(def- k-not-ready () -> i64 600)
+(def- k-already-pinned () -> i64 712)
+(def- k-capture-unsupported () -> i64 900)
+(def- k-capture-implicit () -> i64 906)
+
+;; Op kinds.
+(def- op-copy () -> i64 1)
+(def- op-memset () -> i64 2)
+(def- op-host () -> i64 3)
+(def- op-kernel () -> i64 4)
+(def- op-param-scatter () -> i64 5)
+(def- op-scatter () -> i64 6)
+(def- op-record () -> i64 7)
+(def- op-wait () -> i64 8)
+
+;; Reports a fault of the runtime under test on stderr; the tests require that there is none.
+(def- violate ((what str)) -> bool (!io !ffi) (print-err (cat "MOCK-DEFER VIOLATION: " what)) t)
+
+;; n zeroed bytes; ends the process when there is no memory.
+(def- alloc ((n int)) -> int !ffi (let ((p (c-calloc 1 n))) (if (= p 0) (c-abort) nil) p))
+
+;; True iff environment variable name is "1", the base mock's switch for a planted driver failure.
+(def- fault? ((name str)) -> bool !ffi (not (fx= (env-is-one (c-getenv name)) 0)))
+(def- capturing? ((s int)) -> bool !ffi (not (fx= (capturing s) 0)))
+(def- conflict? () -> bool !ffi (not (fx= (legacy-conflict) 0)))
+
+;; ---- Stream queues ----
+
+;; Appends op to the FIFO of stream s.
+(def- push ((s int) (op int)) -> i64 !ffi
+  (let ((tail (ffi-read-ptr s 32)))
+    (if (= tail 0) (ffi-write-ptr s 24 op) (ffi-write-ptr tail 80 op))
+    (ffi-write-ptr s 32 op)
+    0))
+
+;; Unlinks the head op of stream s.
+(def- pop ((s int) (op int)) -> bool !ffi
+  (let ((nxt (ffi-read-ptr op 80)))
+    (ffi-write-ptr s 24 nxt)
+    (if (= nxt 0) (ffi-write-ptr s 32 0) nil)
+    t))
+
+;; A new op of the given kind.
+(def- new-op ((kind i64)) -> int !ffi (let ((op (alloc 800))) (ffi-write-i64 op 0 kind) op))
+
+;; Queues a copy; hash is the checksum of a pinned source, snap a private copy of a pageable one (0: none).
+(def- push-copy ((s int) (dst int) (src int) (n int) (pinned bool) (hash i64) (snap int)) -> i64 !ffi
+  (let ((op (new-op (op-copy))))
+    (ffi-write-ptr op 8 dst)
+    (ffi-write-ptr op 16 src)
+    (ffi-write-u64 op 24 n)
+    (ffi-write-ptr op 32 snap)
+    (ffi-write-i64 op 40 (if pinned 1 0))
+    (ffi-write-i64 op 48 hash)
+    (push s op)))
+
+;; Checksum of p[0..n): CRC32C in chunks of 64 MiB.
+(def- checksum ((p int) (rem int) (acc i64)) -> i64 !ffi
+  (if (<= rem 0)
+    acc
+    (let* ((chunk (if (> rem 67108864) 67108864 rem))
+           (next (fxand (fxxor (fx* (fxand acc 16777215) 16777619) (ffi-crc32c p chunk)) 4294967295)))
+      (checksum (+ p chunk) (- rem chunk) next))))
+
+;; Copies scatter rows r..n-1 (u64 dst, u32 offset, u32 length) from base; false when a row ends past lim (0: no limit).
+(def- scatter ((rows int) (base int) (r i64) (n i64) (lim i64) (ok bool)) -> bool !ffi
+  (if (fx>= r n)
+    ok
+    (let* ((ro (fx* r 16))
+           (off (ffi-read-u32 rows (fx+ ro 8)))
+           (ln (ffi-read-u32 rows (fx+ ro 12))))
+      (if (and (fx> lim 0) (fx> (fx+ off ln) lim))
+        (scatter rows base (fx+ r 1) n lim nil)
+        (progn
+          (if (fx> ln 0) (c-memcpy (ffi-read-ptr rows ro) (+ base off) ln) nil)
+          (scatter rows base (fx+ r 1) n lim ok))))))
+
+;; Runs a copy op. A pinned source must still have the checksum that it had when the copy was queued.
+(def- run-copy ((op int)) -> bool (!io !ffi)
+  (let* ((snap (ffi-read-ptr op 32)) (src (if (= snap 0) (ffi-read-ptr op 16) snap)) (n (ffi-read-u64 op 24)))
+    (if (and (fx= (ffi-read-i64 op 40) 1) (not (fx= (checksum src n 0) (ffi-read-i64 op 48))))
+      (violate "pinned H2D source rewritten by the host before its copy executed")
+      nil)
+    (c-memmove (ffi-read-ptr op 8) src n)
+    t))
+
+;; Completes the record of an event: its sequence number, the recorded flag and the time.
+(def- run-record ((ev int) (seq int)) -> bool !ffi
+  (if (> seq (ffi-read-u64 ev 40)) (ffi-write-u64 ev 40 seq) nil)
+  (ffi-write-i32 ev 8 1)
+  (c-gettime 1 (+ ev 16))
+  t)
+
+;; Runs one op. Grid sizes are read from the op's graph node.
+(def- run-op ((op int)) -> bool (!io !ffi)
+  (let ((kind (ffi-read-i64 op 0)) (snap (ffi-read-ptr op 32)))
+    (cond
+      ((fx= kind (op-copy)) (run-copy op))
+      ((fx= kind (op-memset)) (memset-exec (ffi-read-ptr op 8) (ffi-read-u32 op 88) (ffi-read-u32 op 96) (ffi-read-u64 op 24)) t)
+      ((fx= kind (op-host)) (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr op 104) (+ op 112)) t)
+      ((fx= kind (op-kernel)) (dispatch (+ op 272)) t)
+      ((fx= kind (op-param-scatter))
+       (if (scatter (+ snap 8) snap 0 (ffi-read-u32 op 288) 4096 t) t (violate "bulk scatter row outside its parameter block")))
+      ((fx= kind (op-scatter)) (scatter (ffi-read-ptr op 8) (ffi-read-ptr op 16) 0 (ffi-read-u32 op 288) 0 t))
+      ((fx= kind (op-record)) (run-record (ffi-read-ptr op 56) (ffi-read-u64 op 64)))
+      (t (drain-until (ffi-read-ptr op 72) (ffi-read-ptr op 56) (ffi-read-u64 op 64))))))
+
+;; Runs and frees the head op of stream s. A stream that is already running waits for itself.
+(def- step ((s int)) -> bool (!io !ffi)
+  (let ((op (ffi-read-ptr s 24)))
+    (if (= (ffi-read-u64 s 48) 0) nil (progn (violate "cyclic stream dependency") (c-abort)))
+    (ffi-write-u64 s 48 1)
+    (run-op op)
+    (ffi-write-u64 s 48 0)
+    (pop s op)
+    (c-free (ffi-read-ptr op 32))
+    (c-free op)
+    t))
+
+;; Runs stream s until event ev has completed record seq.
+(def- drain-until ((s int) (ev int) (seq int)) -> bool (!io !ffi)
+  (cond
+    ((>= (ffi-read-u64 ev 40) seq) t)
+    ((or (= s 0) (= (ffi-read-ptr s 24) 0))
+     (violate "waited event can never complete")
+     (ffi-write-u64 ev 40 seq)
+     t)
+    (t (step s) (drain-until s ev seq))))
+
+;; Runs everything queued on stream s.
+(def- drain ((s int)) -> bool (!io !ffi) (if (= (ffi-read-ptr s 24) 0) t (progn (step s) (drain s))))
+
+;; First stream from s on with queued work, or 0.
+(def- next-pending ((s int)) -> int !ffi
+  (if (or (= s 0) (not (= (ffi-read-ptr s 24) 0))) s (next-pending (ffi-read-ptr s 40))))
+
+;; Runs every stream, then frees the destroyed events.
+(def- drain-all () -> bool (!io !ffi)
+  (let ((s (next-pending (ffi-read-ptr (state) 0))))
+    (if (= s 0) (reap (+ (state) 24)) (progn (drain s) (drain-all)))))
+
+;; Runs every stream before a synchronous call, unless the call is about to fail because of a capture.
+(def- settle () -> bool (!io !ffi) (if (conflict?) t (drain-all)))
+
+;; ---- Events ----
+
+;; True iff an op from op on refers to event ev, and the same for the streams from s on.
+(def- op-uses? ((op int) (ev int)) -> bool !ffi
+  (cond ((= op 0) nil) ((= (ffi-read-ptr op 56) ev) t) (t (op-uses? (ffi-read-ptr op 80) ev))))
+(def- event-queued? ((s int) (ev int)) -> bool !ffi
+  (cond ((= s 0) nil) ((op-uses? (ffi-read-ptr s 24) ev) t) (t (event-queued? (ffi-read-ptr s 40) ev))))
+
+;; Frees every destroyed event of the list at pp that no queue refers to any more.
+(def- reap ((pp int)) -> bool !ffi
+  (let ((ev (ffi-read-ptr pp 0)))
+    (cond
+      ((= ev 0) t)
+      ((event-queued? (ffi-read-ptr (state) 0) ev) (reap (+ ev 56)))
+      (t (ffi-write-ptr pp 0 (ffi-read-ptr ev 56)) (c-free ev) (reap pp)))))
+
+;; The next sequence number.
+(def- next-seq () -> int !ffi
+  (let ((n (+ (ffi-read-u64 (state) 8) 1))) (ffi-write-u64 (state) 8 n) n))
+
+;; True iff event ev has been recorded and its last record has completed.
+(def- event-ready? ((ev int)) -> bool !ffi
+  (and (not (fx= (ffi-read-i32 ev 8) 0)) (>= (ffi-read-u64 ev 40) (ffi-read-u64 ev 32))))
+
+;; ---- Pinned host memory ----
+
+;; True iff [lo, hi) lies inside one pin, and iff it overlaps one.
+(def- pinned? ((q int) (lo int) (hi int)) -> bool !ffi
+  (cond
+    ((= q 0) nil)
+    ((and (>= lo (ffi-read-u64 q 0)) (<= hi (ffi-read-u64 q 8))) t)
+    (t (pinned? (ffi-read-ptr q 24) lo hi))))
+(def- pin-overlap? ((q int) (lo int) (hi int)) -> bool !ffi
+  (cond
+    ((= q 0) nil)
+    ((and (< lo (ffi-read-u64 q 8)) (> hi (ffi-read-u64 q 0))) t)
+    (t (pin-overlap? (ffi-read-ptr q 24) lo hi))))
+(def- pins () -> int !ffi (ffi-read-ptr (state) 16))
+
+;; Adds the pin [p, p+n).
+(def- add-pin ((p int) (n int) (owned i64)) -> i64 !ffi
+  (let ((q (alloc 32)))
+    (ffi-write-u64 q 0 p)
+    (ffi-write-u64 q 8 (+ p n))
+    (ffi-write-i64 q 16 owned)
+    (ffi-write-ptr q 24 (pins))
+    (ffi-write-ptr (state) 16 q)
+    0))
+
+;; True iff a queued copy still reads or writes host range [lo, hi); a snapshot no longer reads its source.
+(def- copy-touches? ((op int) (lo int) (hi int)) -> bool !ffi
+  (if (= op 0)
+    nil
+    (let ((d (ffi-read-ptr op 8)) (r (ffi-read-ptr op 16)) (n (ffi-read-u64 op 24)))
+      (if (and (fx= (ffi-read-i64 op 0) (op-copy))
+               (or (and (< d hi) (> (+ d n) lo)) (and (= (ffi-read-ptr op 32) 0) (< r hi) (> (+ r n) lo))))
+        t
+        (copy-touches? (ffi-read-ptr op 80) lo hi)))))
+(def- copy-pending? ((s int) (lo int) (hi int)) -> bool !ffi
+  (cond ((= s 0) nil) ((copy-touches? (ffi-read-ptr s 24) lo hi) t) (t (copy-pending? (ffi-read-ptr s 40) lo hi))))
+
+;; Removes the pin that starts at p, of the list at pp. No queued copy may still use it.
+(def- remove-pin ((pp int) (p int) (owned i64)) -> i64 (!io !ffi)
+  (let ((q (ffi-read-ptr pp 0)))
+    (cond
+      ((= q 0) (k-invalid))
+      ((and (= (ffi-read-u64 q 0) p) (fx= (ffi-read-i64 q 16) owned))
+       (ffi-write-ptr pp 0 (ffi-read-ptr q 24))
+       (if (copy-pending? (ffi-read-ptr (state) 0) p (ffi-read-u64 q 8))
+         (violate (cat (if (fx= owned 1) "cuMemFreeHost" "cuMemHostUnregister") " with a pending copy"))
+         nil)
+       (c-free q)
+       0)
+      (t (remove-pin (+ q 24) p owned)))))
+
+;; ---- Entry points: streams ----
+
+;; The hook that mock_libcublas.c reaches through a stream: runs fn on a copy of its argument block in stream order.
+(def enqueue-host ((s int) (fn int) (ctx int) (n int)) -> i64 !ffi
+  (cond
+    ((or (= s 0) (= fn 0) (> n 160)) (k-invalid))
+    ((capturing? s) (record-host s fn ctx n))
+    (t (let ((op (new-op (op-host))))
+         (ffi-write-ptr op 104 fn)
+         (if (> n 0) (c-memcpy (+ op 112) ctx n) nil)
+         (push s op)))))
+
+;; Creates a stream with the base mock's magic number and stores it at ph.
+(def- new-stream ((ph int) (flags i64)) -> i64 !ffi
+  (let ((s (alloc 56)))
+    (ffi-write-i32 s 0 flags)
+    (ffi-write-u64 s 8 5570745254880236081)
+    (ffi-write-ptr s 16 (ffi-callback enqueue-host ((s c-ptr) (fn c-ptr) (ctx c-ptr) (n u64)) -> i32))
+    (ffi-write-ptr s 40 (ffi-read-ptr (state) 0))
+    (ffi-write-ptr (state) 0 s)
+    (ffi-write-ptr ph 0 s)
+    0))
+
+(export-c "cuStreamCreate" stream-create ((ph c-ptr) (flags u32)) -> i32 :on-error 1)
+(def stream-create ((ph int) (flags i64)) -> i64 !ffi
+  (log-call "cuStreamCreate")
+  (cond
+    ((= ph 0) (k-invalid))
+    ((fault? "ALIEN_ML_MOCK_CUDA_FAIL_STREAM_CREATE") (k-oom))
+    (t (new-stream ph flags)
+       (if (= (ffi-read-ptr (default-stream) 0) 0) (ffi-write-ptr (default-stream) 0 (ffi-read-ptr ph 0)) nil)
+       0)))
+
+(export-c "cuStreamCreateWithPriority" stream-create-prio ((ph c-ptr) (flags u32) (prio i32)) -> i32 :on-error 1)
+(def stream-create-prio ((ph int) (flags i64) (prio i64)) -> i64 !ffi
+  (log-call "cuStreamCreateWithPriority")
+  (if (= ph 0) (k-invalid) (new-stream ph flags)))
+
+(export-c "cuCtxGetStreamPriorityRange" priority-range ((lo c-ptr) (hi c-ptr)) -> i32 :on-error 1)
+(def priority-range ((lo int) (hi int)) -> i64 !ffi
+  (if (= lo 0) nil (ffi-write-i32 lo 0 0))
+  (if (= hi 0) nil (ffi-write-i32 hi 0 -1))
+  0)
+
+(export-c "cuCtxSynchronize" ctx-sync () -> i32 :on-error 1)
+(def ctx-sync () -> i64 (!io !ffi) (drain-all) 0)
+
+(export-c "cuStreamSynchronize" stream-sync ((s c-ptr)) -> i32 :on-error 1)
+(def stream-sync ((s int)) -> i64 (!io !ffi)
+  (log-call "cuStreamSynchronize")
+  (cond
+    ((or (fault? "ALIEN_ML_MOCK_CUDA_FAIL_SYNC") (not (fx= (ctx-fault) 0))) (k-invalid))
+    ((= s 0) (if (conflict?) (violation (k-capture-implicit)) (progn (drain-all) 0)))
+    ((capturing? s) (violation (k-capture-unsupported)))
+    (t (drain s) (reap (+ (state) 24)) 0)))
+
+;; Unlinks stream s from the list at pp.
+(def- unlink-stream ((pp int) (s int)) -> bool !ffi
+  (let ((x (ffi-read-ptr pp 0)))
+    (cond ((= x 0) nil) ((= x s) (ffi-write-ptr pp 0 (ffi-read-ptr s 40)) t) (t (unlink-stream (+ x 40) s)))))
+
+(export-c "cuStreamDestroy_v2" stream-destroy ((s c-ptr)) -> i32 :on-error 1)
+(def stream-destroy ((s int)) -> i64 (!io !ffi)
+  (log-call "cuStreamDestroy_v2")
+  (if (= s 0)
+    (k-invalid)
+    (progn
+      (drain s)
+      (if (= s (ffi-read-ptr (default-stream) 0)) (progn (capture-drop) (ffi-write-ptr (default-stream) 0 0)) nil)
+      (unlink-stream (state) s)
+      (c-free s)
+      0)))
+
+(export-c "cuStreamWaitEvent" stream-wait ((s c-ptr) (ev c-ptr) (flags u32)) -> i32 :on-error 1)
+(def stream-wait ((s int) (ev int) (flags i64)) -> i64 !ffi
+  (log-call "cuStreamWaitEvent")
+  (cond
+    ((or (= s 0) (= ev 0)) (k-invalid))
+    ((>= (ffi-read-u64 ev 40) (ffi-read-u64 ev 32)) 0)
+    (t (let ((op (new-op (op-wait))))
+         (ffi-write-ptr op 56 ev)
+         (ffi-write-u64 op 64 (ffi-read-u64 ev 32))
+         (ffi-write-ptr op 72 (ffi-read-ptr ev 48))
+         (push s op)))))
+
+;; ---- Entry points: events ----
+
+(export-c "cuEventCreate" event-create ((ph c-ptr) (flags u32)) -> i32 :on-error 1)
+(def event-create ((ph int) (flags i64)) -> i64 !ffi
+  (log-call "cuEventCreate")
+  (if (= ph 0) (k-invalid) (let ((ev (alloc 64))) (ffi-write-i32 ev 4 flags) (ffi-write-ptr ph 0 ev) 0)))
+
+;; Queues a record of ev on stream s. Without a stream, or on a capturing one, the record completes at once.
+(export-c "cuEventRecord" event-record ((ev c-ptr) (s c-ptr)) -> i32 :on-error 1)
+(def event-record ((ev int) (s int)) -> i64 (!io !ffi)
+  (log-call "cuEventRecord")
+  (if (= ev 0)
+    (k-invalid)
+    (let ((now (or (= s 0) (capturing? s))))
+      (if (= s 0) (drain-all) nil)
+      (let ((seq (next-seq)))
+        (ffi-write-u64 ev 32 seq)
+        (ffi-write-ptr ev 48 (if now 0 s))
+        (if now
+          (progn (run-record ev seq) 0)
+          (let ((op (new-op (op-record)))) (ffi-write-ptr op 56 ev) (ffi-write-u64 op 64 seq) (push s op)))))))
+
+(export-c "cuEventSynchronize" event-sync ((ev c-ptr)) -> i32 :on-error 1)
+(def event-sync ((ev int)) -> i64 (!io !ffi)
+  (log-call "cuEventSynchronize")
+  (if (= ev 0) (k-invalid) (progn (drain-until (ffi-read-ptr ev 48) ev (ffi-read-u64 ev 32)) 0)))
+
+(export-c "cuEventQuery" event-query ((ev c-ptr)) -> i32 :on-error 1)
+(def event-query ((ev int)) -> i64 !ffi
+  (cond ((= ev 0) (k-invalid)) ((>= (ffi-read-u64 ev 40) (ffi-read-u64 ev 32)) 0) (t (k-not-ready))))
+
+(export-c "cuEventElapsedTime" event-elapsed ((ms c-ptr) (a c-ptr) (b c-ptr)) -> i32 :on-error 1)
+(def event-elapsed ((ms int) (a int) (b int)) -> i64 !ffi
+  (cond
+    ((or (= ms 0) (= a 0) (= b 0)) (k-invalid))
+    ((not (and (event-ready? a) (event-ready? b))) (k-not-ready))
+    (t (let ((ns (+ (* (- (ffi-read-i64 b 16) (ffi-read-i64 a 16)) 1000000000) (- (ffi-read-i64 b 24) (ffi-read-i64 a 24)))))
+         (ffi-write-f32 ms 0 (if (< ns 0) 0.0 (f64* (f64 ns) 1e-6)))
+         0))))
+
+;; A destroyed event that is still queued lives on until its last op has run.
+(export-c "cuEventDestroy_v2" event-destroy ((ev c-ptr)) -> i32 :on-error 1)
+(def event-destroy ((ev int)) -> i64 !ffi
+  (log-call "cuEventDestroy_v2")
+  (cond
+    ((= ev 0) (k-invalid))
+    ((event-queued? (ffi-read-ptr (state) 0) ev)
+     (ffi-write-ptr ev 56 (ffi-read-ptr (state) 24))
+     (ffi-write-ptr (state) 24 ev)
+     0)
+    (t (c-free ev) 0)))
+
+;; ---- Entry points: host memory ----
+
+(export-c "cuMemHostAlloc" host-alloc ((pp c-ptr) (n u64) (flags u32)) -> i32 :on-error 2)
+(def host-alloc ((pp int) (n int) (flags i64)) -> i64 !ffi
+  (log-call "cuMemHostAlloc")
+  (cond
+    ((= pp 0) (k-invalid))
+    ((not (fx= (c-memalign pp 4096 (if (= n 0) 1 n)) 0)) (k-oom))
+    (t (add-pin (ffi-read-ptr pp 0) n 1))))
+
+(export-c "cuMemFreeHost" host-free ((p c-ptr)) -> i32 :on-error 1)
+(def host-free ((p int)) -> i64 (!io !ffi)
+  (if (or (= p 0) (not (fx= (remove-pin (+ (state) 16) p 1) 0))) (k-invalid) (progn (c-free p) 0)))
+
+(export-c "cuMemHostRegister_v2" host-register ((p c-ptr) (n u64) (flags u32)) -> i32 :on-error 1)
+(def host-register ((p int) (n int) (flags i64)) -> i64 !ffi
+  (log-call "cuMemHostRegister_v2")
+  (cond
+    ((or (= p 0) (= n 0)) (k-invalid))
+    ((pin-overlap? (pins) p (+ p n)) (k-already-pinned))
+    (t (add-pin p n 0))))
+
+(export-c "cuMemHostUnregister" host-unregister ((p c-ptr)) -> i32 :on-error 1)
+(def host-unregister ((p int)) -> i64 (!io !ffi) (if (= p 0) (k-invalid) (remove-pin (+ (state) 16) p 0)))
+
+;; ---- Entry points: copies ----
+
+;; A pinned source is read when the copy runs, so its checksum is kept; a pageable one is copied now, as CUDA stages it.
+(export-c "cuMemcpyHtoDAsync_v2" h2d-async ((d u64) (s c-ptr) (n u64) (st c-ptr)) -> i32 :on-error 1)
+(def h2d-async ((d int) (s int) (n int) (st int)) -> i64 !ffi
+  (log-call "cuMemcpyHtoDAsync_v2")
+  (cond
+    ((= n 0) 0)
+    ((or (= d 0) (= s 0) (= st 0)) (k-invalid))
+    ((capturing? st) (base-h2d-async d s n st))
+    ((pinned? (pins) s (+ s n)) (push-copy st d s n t (checksum s n 0) 0))
+    (t (let ((snap (alloc n))) (c-memcpy snap s n) (push-copy st d s n nil 0 snap)))))
+
+;; A copy to pageable memory is synchronous.
+(export-c "cuMemcpyDtoHAsync_v2" d2h-async ((d c-ptr) (s u64) (n u64) (st c-ptr)) -> i32 :on-error 1)
+(def d2h-async ((d int) (s int) (n int) (st int)) -> i64 (!io !ffi)
+  (log-call "cuMemcpyDtoHAsync_v2")
+  (cond
+    ((and (not (= st 0)) (capturing? st)) (violation (k-capture-unsupported)))
+    ((= n 0) 0)
+    ((or (= d 0) (= s 0) (= st 0)) (k-invalid))
+    (t (push-copy st d s n nil 0 0)
+       (if (pinned? (pins) d (+ d n)) nil (drain st))
+       0)))
+
+(export-c "cuMemcpyDtoDAsync_v2" d2d-async ((d u64) (s u64) (n u64) (st c-ptr)) -> i32 :on-error 1)
+(def d2d-async ((d int) (s int) (n int) (st int)) -> i64 !ffi
+  (log-call "cuMemcpyDtoDAsync_v2")
+  (cond
+    ((= st 0) (k-invalid))
+    ((capturing? st) (base-d2d-async d s n st))
+    ((= n 0) 0)
+    ((or (= d 0) (= s 0)) (k-invalid))
+    (t (push-copy st d s n nil 0 0))))
+
+(export-c "cuMemcpyHtoD_v2" h2d ((d u64) (s c-ptr) (n u64)) -> i32 :on-error 1)
+(def h2d ((d int) (s int) (n int)) -> i64 (!io !ffi) (settle) (base-h2d d s n))
+(export-c "cuMemcpyDtoH_v2" d2h ((d c-ptr) (s u64) (n u64)) -> i32 :on-error 1)
+(def d2h ((d int) (s int) (n int)) -> i64 (!io !ffi) (settle) (base-d2h d s n))
+(export-c "cuMemcpyDtoD_v2" d2d ((d u64) (s u64) (n u64)) -> i32 :on-error 1)
+(def d2d ((d int) (s int) (n int)) -> i64 (!io !ffi) (settle) (base-d2d d s n))
+
+;; ---- Entry points: memset. C passes the narrow values in a register whose upper bits it leaves open. ----
+
+(export-c "cuMemsetD8_v2" memset8 ((d u64) (v u32) (n u64)) -> i32 :on-error 1)
+(def memset8 ((d int) (v i64) (n int)) -> i64 (!io !ffi) (settle) (base-memset8 d (fxand v 255) n))
+(export-c "cuMemsetD16_v2" memset16 ((d u64) (v u32) (n u64)) -> i32 :on-error 1)
+(def memset16 ((d int) (v i64) (n int)) -> i64 (!io !ffi) (settle) (base-memset16 d (fxand v 65535) n))
+(export-c "cuMemsetD32_v2" memset32 ((d u64) (v u32) (n u64)) -> i32 :on-error 1)
+(def memset32 ((d int) (v i64) (n int)) -> i64 (!io !ffi) (settle) (base-memset32 d v n))
+
+;; Queues a memset of n elements of elem bytes.
+(def- memset-async ((d int) (v i64) (elem i64) (n int) (s int)) -> i64 !ffi
+  (cond
+    ((= s 0) (k-invalid))
+    ((capturing? s) (record-memset d v elem n s))
+    ((= n 0) 0)
+    ((= d 0) (k-invalid))
+    (t (let ((op (new-op (op-memset))))
+         (ffi-write-ptr op 8 d)
+         (ffi-write-u64 op 24 n)
+         (ffi-write-i64 op 88 v)
+         (ffi-write-i64 op 96 elem)
+         (push s op)))))
+
+(export-c "cuMemsetD8Async" memset8-async ((d u64) (v u32) (n u64) (s c-ptr)) -> i32 :on-error 1)
+(def memset8-async ((d int) (v i64) (n int) (s int)) -> i64 !ffi (memset-async d (fxand v 255) 1 n s))
+(export-c "cuMemsetD16Async" memset16-async ((d u64) (v u32) (n u64) (s c-ptr)) -> i32 :on-error 1)
+(def memset16-async ((d int) (v i64) (n int) (s int)) -> i64 !ffi (memset-async d (fxand v 65535) 2 n s))
+(export-c "cuMemsetD32Async" memset32-async ((d u64) (v u32) (n u64) (s c-ptr)) -> i32 :on-error 1)
+(def memset32-async ((d int) (v i64) (n int) (s int)) -> i64 !ffi (memset-async d v 4 n s))
+
+(export-c "cuMemFree_v2" mem-free ((p u64)) -> i32 :on-error 1)
+(def mem-free ((p int)) -> i64 (!io !ffi) (if (fx= (capture-active) 0) (drain-all) nil) (base-mem-free p))
+
+;; ---- Entry points: kernels and graphs ----
+
+(export-c "cuGraphLaunch" graph-launch ((ex c-ptr) (s c-ptr)) -> i32 :on-error 1)
+(def graph-launch ((ex int) (s int)) -> i64 (!io !ffi)
+  (if (and (not (= s 0)) (fx= (capture-active) 0)) (drain s) nil)
+  (base-graph-launch ex s))
+
+;; Fills op from a kernel launch: the two bulk scatter kernels run here, every other one in the base mock.
+(def- launch-op ((f int) (name str) (kp int)) -> int !ffi
+  (cond
+    ((equal name "alien_bulk_param_scatter")
+     (let ((op (new-op (op-param-scatter))) (snap (alloc 4096)))
+       (c-memcpy snap (ffi-read-ptr kp 0) 4096)
+       (ffi-write-ptr op 32 snap)
+       op))
+    ((equal name "alien_bulk_scatter")
+     (let ((op (new-op (op-scatter))))
+       (ffi-write-ptr op 16 (ffi-read-ptr (ffi-read-ptr kp 0) 0))
+       (ffi-write-ptr op 8 (ffi-read-ptr (ffi-read-ptr kp 8) 0))
+       op))
+    (t (let ((op (new-op (op-kernel))))
+         (ffi-write-i32 op 272 1)
+         (ffi-write-ptr op 280 f)
+         op))))
+
+(export-c "cuLaunchKernel" launch-kernel
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s c-ptr) (kp c-ptr) (ex c-ptr)) -> i32 :on-error 1)
+(def launch-kernel ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (s int) (kp int) (ex int))
+  -> i64 (!io !ffi)
+  (if (or (= f 0) (= s 0))
+    (k-invalid)
+    (let ((name (or (ffi-read-cstr f 128) "")) (cap (capturing? s)))
+      (cond
+        ((or cap (equal name "alien_plan_batch_copy"))
+         (if cap nil (drain s))
+         (base-launch f gx gy gz bx by bz smem s kp ex))
+        (t (log-call "cuLaunchKernel")
+           (if (or (fx> smem (ffi-read-u32 f 128)) (= kp 0))
+             (k-invalid)
+             (let ((op (launch-op f name kp)))
+               (ffi-write-i32 op 288 gx) (ffi-write-i32 op 292 gy) (ffi-write-i32 op 296 gz)
+               (ffi-write-i32 op 300 bx) (ffi-write-i32 op 304 by) (ffi-write-i32 op 308 bz)
+               (if (fx= (ffi-read-i64 op 0) (op-kernel)) (snapshot-params (+ op 272) f kp) nil)
+               (push s op))))))))

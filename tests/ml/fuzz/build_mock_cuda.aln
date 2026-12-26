@@ -1,0 +1,77 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/fuzz/build_mock_cuda.aln -- Builds a mock libcuda.so from an Alien driver over ext/ml/mock_libcuda.c.
+;;;
+;;;   build/alien-run --lib-dir lib tests/ml/fuzz/build_mock_cuda.aln --driver <driver.aln> --out <lib.so> [--cc <cc>]
+;;;                   [cflag ...]
+;;;
+;;; Run from the repo root. Every cu* function that the driver exports replaces the base mock's, which stays callable as
+;;; mock_base_<name>. The names come from the driver's own export-c forms, so there is no list to keep in step. Objects go
+;;; next to the library. Remaining arguments are extra compiler flags, such as -fsanitize=address; the flags with which
+;;; mock_libcuda.c leaves out an optional entry point leave it out of the driver too.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Command-line options: driver source, library, C compiler and extra compiler flags.
+(defstruct Opts (driver str) (out str) (cc str) (flags (list str)))
+
+;; Parses the arguments after the script name.
+(def- parse ((args (list str)) (o Opts)) -> Opts
+  (cond
+    ((null args) (opts-with-flags o (reverse (opts-flags o))))
+    ((and (equal (car args) "--driver") (pairp (cdr args))) (parse (cdr (cdr args)) (opts-with-driver o (nth 1 args))))
+    ((and (equal (car args) "--out") (pairp (cdr args))) (parse (cdr (cdr args)) (opts-with-out o (nth 1 args))))
+    ((and (equal (car args) "--cc") (pairp (cdr args))) (parse (cdr (cdr args)) (opts-with-cc o (nth 1 args))))
+    (t (parse (cdr args) (opts-with-flags o (cons (car args) (opts-flags o)))))))
+
+;; Flags of mock_libcuda.c that drop an optional entry point, and its name.
+(def- optional () -> (list (pair str str))
+  (list (cons "-DALIEN_ML_MOCK_OMIT_DTOD" "cuMemcpyDtoD_v2") (cons "-DALIEN_ML_MOCK_OMIT_DTOD_ASYNC" "cuMemcpyDtoDAsync_v2")))
+
+;; Driver source src with the one-line exports of the entry points that flags drops commented out. The compiler then discards
+;; their functions, and with them the reference to the base mock's function.
+(def- without-omitted ((src str) (flags (list str)) (opts (list (pair str str)))) -> str
+  (if (null opts)
+    src
+    (let ((form (cat "(export-c \"" (cdr (car opts)) "\"")))
+      (without-omitted (if (member (car (car opts)) flags) (s/replace-all src (cat "\n" form) (cat "\n;; " form)) src) flags (cdr opts)))))
+
+;; The -D flag that renames the base mock's name, for each cu* name that src exports, newest first.
+(def- renames ((src str) (from i64) (acc (list str))) -> (list str)
+  (let ((at (string-find src "\n(export-c \"cu" from)))
+    (if (fx< at 0)
+      acc
+      (let* ((start (fx+ at 12)) (end (string-find src "\"" start)) (name (sub src start end)))
+        (renames src end (cons (cat "-D" name "=mock_base_" name) acc))))))
+
+;; Runs one command and ends the script with its output when it fails.
+(def- run! ((what str) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 600 nil argv "")))
+    (if (fx= (at r 0) 0) t (error (cat "build_mock_cuda: " what " failed (rc " (str (at r 0)) "):\n" (str (at r 1)) (str (at r 2)))))))
+
+;; Builds the base mock's Alien-S leaf, the driver and the library.
+(def- build ((o Opts)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((stem (s/replace-all (sh/basename (opts-driver o)) ".aln" ""))
+         (dir (sh/dirname (opts-out o)))
+         (obj (sh/path-join dir (cat stem "_aln.o")))
+         (text (cat "\n" (read-file (opts-driver o))))
+         (src (without-omitted text (opts-flags o) (optional)))
+         (file (if (equal src text) (opts-driver o) (sh/path-join dir (cat stem "_omit.aln"))))
+         (_w (if (equal src text) t (write-file file src)))
+         (defs (renames src 0 nil)))
+    (if (null defs) (error (cat "build_mock_cuda: " (opts-driver o) " exports no cu* function")) nil)
+    (run! "mock_libcuda_fs leaf" (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--alien" "build/alien"
+                                       "--out-dir" dir "--leaf" "mock_libcuda_fs"))
+    (run! "Alien driver" (list "build/alien" "--lib" "--lib-prefix" (cat stem "_") "--strict-types" "--verify-ir" "--lib-dir" "lib"
+                               "-O2" "--file" file "--out-obj" obj))
+    (run! "library" (append (list (opts-cc o) "-std=c11" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml")
+                            (append (opts-flags o)
+                                    (append defs (list "tests/ml/fuzz/mock_cuda_base.c" obj (sh/path-join dir "mock_libcuda_fs.o")
+                                                       "-o" (opts-out o) "-lm" "-lpthread")))))))
+
+;; Parses the command line and builds; a failure raises.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((o (parse (cdr (sys-argv)) (make-opts "" "" "cc" nil))))
+    (if (or (equal (opts-driver o) "") (equal (opts-out o) "")) (error "build_mock_cuda: --driver and --out are required") nil)
+    (build o)
+    0))

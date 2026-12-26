@@ -4,7 +4,7 @@
 ;;;      joined the GPU for the rest of the session (m13_cr9_async_plan_tbeio_test Gate 5b failed on CUDA and
 ;;;      under ASan: "default-stream PLAN_RUN ASYNC joined (vacuous comm probe)"). Both now use the bare pool;
 ;;;      STREAM_SET -1 still joins the unjoined replays once, and the replays stay exact. Runs on the deferred
-;;;      multi-stream mock CUDA driver (tests/ml/fixtures/m13_cr8_r89_defer_cuda.c).
+;;;      multi-stream mock CUDA driver (tests/ml/fixtures/m13_cr8_r89_defer_cuda.aln).
 ;;;   2. ext/ml/rt_dist_oneshot.h, rt_cuda_async_ckpt.h, rt_nccl_p2p.h, rt_cuda_streams.h, rt_dist.h: in-process FFI
 ;;;      contexts must not reach each other's process groups. DIST_ONESHOT / DIST_TWOSHOT configured, and
 ;;;      DIST_WATCHDOG_CHECK reported, another context's group; DIST_ABORT_EPOCH closed every context's groups; the
@@ -44,22 +44,12 @@
   (let ((c (sh/which "cc")))
     (if (stringp c) c (let ((g (sh/which "gcc"))) (if (stringp g) g "")))))
 
-;; Builds the deferred mock CUDA shared object by linking Typed Alien-S (--lib --freestanding) with the thin mock glue.
+;; Builds the deferred mock CUDA shared object: the Alien driver over the base mock.
 (def- build-defer-so! ((cc str) (dir str) (name str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
-         (fs-o (sh/path-join dir "m13_cr8_r89_defer_cuda_fs.o"))
-         (so (sh/path-join dir name))
-         (cu-fs-o (sh/path-join dir "mock_libcuda_fs.o"))
-         (rcu (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                 "--alien" al "--out-dir" dir "--leaf" "mock_libcuda_fs") ""))
-         (_rcu (check (fx= 0 (at rcu 0)) (cat "compile mock_libcuda_fs.o: " (at rcu 2))))
-         (ab (sh/exec-cmd (list al "--lib" "--freestanding" "-O2"
-                                "--file" "tests/ml/fixtures/m13_cr8_r89_defer_cuda_fs.aln"
-                                "--out-obj" fs-o) ""))
-         (_ab (check (fx= 0 (at ab 0)) (cat "compile defer_cuda_fs.aln: " (at ab 2))))
-         (res (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                 "-o" so "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" fs-o cu-fs-o "-lm") "")))
-    (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
+  (let* ((so (sh/path-join dir name))
+         (res (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/fuzz/build_mock_cuda.aln" "--driver"
+                                 "tests/ml/fixtures/m13_cr8_r89_defer_cuda.aln" "--out" so "--cc" cc "-O2") "")))
+    (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 1) (at res 2)))
     so))
 
 ;; Builds one test-only shared object from repo sources with warnings as errors.
@@ -81,7 +71,7 @@
   (let ((path (sh/path-join dir "daemon-defer-cuda")))
     (if (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_ALLOW_MOCK=1\nexport ALIEN_ML_PLAN_CGRAPH=1\n"
                                    "export ALIEN_ML_CUDA_LIB=" (sh-quote cuda-so) "\nexport ALIEN_ML_CUBLAS_LIB=" (sh-quote blas-so)
-                                   "\nexec " (sh-quote bin) " \"$@\"\n") 448)
+                                   "\nexec " (sh-quote bin) " \"$@\" 2>>" (sh-quote (cat path ".err")) "\n") 448)
       path (error "could not write the mock daemon launcher"))))
 
 ;; Fills v[q..n) with base + (q mod 64), a pattern every identity GEMM keeps exact.
@@ -162,11 +152,9 @@
     (rpc! sess (cat "PLAN_FREE " (str pid)))
     (free-all sess (list ah ih))))
 
-;; Gate 1: runs the stream-query probe on a fresh CUDA session over the deferred mock driver.
-(def- gate1-stream-query ((bin str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !net !try)
-  (let* ((cuda-so (build-defer-so! cc tmp "defer_cuda.so"))
-         (blas-so (build-so! cc tmp "ext/ml/mock_libcublas.c" "mock_cublas.so"))
-         ((sess rt/RtSession) (legacy (rt/rt-start (launcher tmp bin cuda-so blas-so) "cuda")))
+;; Runs the stream-query probe on a fresh CUDA session of the daemon launcher at path, and stops it.
+(def- stream-query-session ((path str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* (((sess rt/RtSession) (legacy (rt/rt-start path "cuda")))
          (run (xa-try (lambda ()
                         (let* ((before (counter sess "active_handles"))
                                (ul (value (bulk/rt-ul-buf-alloc sess 1048576)))
@@ -176,8 +164,18 @@
                           (value (bulk/rt-dl-buf-free dl))
                           (check (fx= (counter sess "active_handles") before) "stream-query probe leaked handles")))))
          (stop (rt/rt-stop sess)))
-    (check (equal stop (cons 'ok 0)) (cat "mock CUDA daemon stop failed: " (str stop)))
-    (if (eq (at run 0) 'ok) t (error (str (at run 1))))))
+    (if (eq (at run 0) 'ok) t (error (str (at run 1))))
+    (check (equal stop (cons 'ok 0)) (cat "mock CUDA daemon stop failed: " (str stop)))))
+
+;; Gate 1: the stream-query probe over the deferred mock driver. Any failure shows the daemon's stderr.
+(def- gate1-stream-query ((bin str) (cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((cuda-so (build-defer-so! cc tmp "defer_cuda.so"))
+         (blas-so (build-so! cc tmp "ext/ml/mock_libcublas.c" "mock_cublas.so"))
+         (path (launcher tmp bin cuda-so blas-so))
+         (run (xa-try (lambda () (stream-query-session path))))
+         (err (if (sh/file-p (cat path ".err")) (read-file (cat path ".err")) "")))
+    (check (not (s/contains err "MOCK-DEFER VIOLATION")) (cat "mock CUDA: " err))
+    (check (eq (at run 0) 'ok) (cat (str (at run 1)) "\n" err))))
 
 ;; Razor-thin C boundary shim exposing private FFI state globals as raw accessors/trampolines.
 (def- bug23-shim-src () -> str

@@ -1,0 +1,59 @@
+;;; tests/ml/fuzz/w3_fuzz_kit.aln -- Helpers shared by the Alien fuzz harnesses: C strings and buffers, sandbox directories and
+;;; the bridge from an Alien failure to the abort() that libFuzzer and the sanitizers treat as a crash.
+
+(module w3_fuzz_kit
+  (export zbuf free cstr rd-cstr getenv-str setenv unsetenv realpath-str mkdir uid pid clip fail guard)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-abort "abort" () -> void)
+  (extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+  (extern-c c-setenv "setenv" ((k c-str) (v c-str) (ow i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((k c-str)) -> i32)
+  (extern-c c-realpath "realpath" ((p c-str) (out c-ptr)) -> c-ptr)
+  (extern-c c-mkdir "mkdir" ((p c-str) (mode u32)) -> i32)
+  (extern-c c-access "access" ((p c-str) (mode i32)) -> i32)
+  (extern-c c-getuid "getuid" () -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+
+  ;; The first n bytes of v.
+  (def clip ((v str) (n i64)) -> str (if (fx> (len v) n) (sub v 0 n) v))
+
+  ;; Prints what failed, with at most 400 bytes of ctx, and aborts.
+  (def fail ((what str) (ctx str)) -> i64 (!io !ffi)
+    (print-err (cat "FUZZ FAILURE: " what
+                    (if (equal ctx "") "" (cat "\ncontext (" (str (len ctx)) " bytes): " (clip ctx 400)))))
+    (c-abort)
+    1)
+
+  ;; Runs one fuzz step and returns 0. An Alien error in it would otherwise end as a return value that libFuzzer ignores.
+  (def guard ((step (fn () i64 (!io !ffi !fs-ro !try)))) -> i64 (!io !ffi !fs-ro !try)
+    (let ((r (xa-try step)))
+      (if (eq (at r 0) 'ok) (int (at r 1)) (fail (cat "Alien error: " (str (at r 1))) ""))))
+
+  ;; n zero bytes on the C heap, a block of its own so that ASan and Memcheck see any access past it.
+  (def zbuf ((n i64)) -> int (!io !ffi) (let ((p (c-calloc n 1))) (if (and (= p 0) (fx> n 0)) (fail "calloc" (str n)) nil) p))
+  (def free ((p int)) -> bool !ffi (c-free p) t)
+
+  ;; s as a NUL-terminated C string of exactly len+1 bytes.
+  (def cstr ((v str)) -> int (!io !ffi)
+    (let* ((n (len v)) (p (zbuf (fx+ n 1)))) (if (fx> n 0) (ffi-write-bytes p n v) nil) p))
+
+  ;; The C string at p, "" for NULL and for one without a NUL in its first lim bytes.
+  (def rd-cstr ((p int) (lim i64)) -> str !ffi
+    (if (= p 0) "" (let ((v (ffi-read-cstr p lim))) (if (stringp v) v ""))))
+
+  (def getenv-str ((k str)) -> (? str) !ffi (let ((p (c-getenv k))) (if (= p 0) nil (rd-cstr p 8192))))
+  (def setenv ((k str) (v str)) -> bool !ffi (fx= (c-setenv k v 1) 0))
+  (def unsetenv ((k str)) -> bool !ffi (fx= (c-unsetenv k) 0))
+  (def uid () -> i64 !ffi (c-getuid))
+  (def pid () -> i64 !ffi (c-getpid))
+
+  ;; Canonical path of p, or nil.
+  (def realpath-str ((p str)) -> (? str) (!io !ffi)
+    (let* ((buf (zbuf 4112)) (ok (not (= (c-realpath p buf) 0))) (v (if ok (rd-cstr buf 4096) "")))
+      (free buf)
+      (if ok v nil)))
+
+  ;; Creates directory p (mode 0700); true when it exists afterwards.
+  (def mkdir ((p str)) -> bool !ffi (or (fx= (c-mkdir p 448) 0) (fx= (c-access p 0) 0))))

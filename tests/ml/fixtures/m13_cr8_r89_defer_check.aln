@@ -1,0 +1,155 @@
+;;; tests/ml/fixtures/m13_cr8_r89_defer_check.aln -- Checks that the deferred mock CUDA driver (m13_cr8_r89_defer_cuda.aln)
+;;; runs work as late as CUDA allows and reports misuse: a mock that ran everything at once would hide every missing fence.
+;;;
+;;;   defer_check <libcuda.so> [name]
+;;;
+;;; With a name, checks only that the library loads, without that entry point and with its counterpart: the runtime's tests build
+;;; mocks that lack an optional one. Prints DEFER_MOCK_OK and exits 0, or names the failed check and exits 1. Three misuses are planted, which the driver must
+;;; report on stderr; m13_cr8_r89_overlap_order_test.aln, which builds and runs this program, checks the reports.
+
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; Ends the process with status 1, naming the failed check, unless ok.
+(def- check ((ok bool) (what str)) -> bool (!io !ffi) (if ok t (progn (print-err (cat "FAIL: " what)) (c-exit 1) nil)))
+
+;; Address of entry point name.
+(def- sym ((lib int) (name str)) -> int (!io !ffi)
+  (let ((p (c-dlsym lib name))) (check (not (= p 0)) (cat "no symbol " name)) p))
+
+;; Calls entry point name with one, two, three or four integer or pointer arguments.
+(def- cu1 ((lib int) (name str) (a int)) -> i64 (!io !ffi) (call-c-fn (c-fn (u64) -> i32) (sym lib name) a))
+(def- cu2 ((lib int) (name str) (a int) (b int)) -> i64 (!io !ffi) (call-c-fn (c-fn (u64 u64) -> i32) (sym lib name) a b))
+(def- cu3 ((lib int) (name str) (a int) (b int) (c int)) -> i64 (!io !ffi)
+  (call-c-fn (c-fn (u64 u64 u64) -> i32) (sym lib name) a b c))
+(def- cu4 ((lib int) (name str) (a int) (b int) (c int) (d int)) -> i64 (!io !ffi)
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i32) (sym lib name) a b c d))
+
+;; Calls name with a result slot in front of argument a and returns the created object.
+(def- make ((lib int) (name str) (a int)) -> int (!io !ffi)
+  (let* ((slot (ffi-alloc-buf 8)) (rc (cu3 lib name slot a 0)) (v (ffi-read-ptr slot 0)))
+    (ffi-free-buf slot 8)
+    (check (and (fx= rc 0) (not (= v 0))) name)
+    v))
+
+;; True iff all n bytes at p are v.
+(def- all? ((p int) (n i64) (v i64)) -> bool !ffi
+  (cond ((fx= n 0) t) ((fx= (ffi-read-u8 p (fx- n 1)) v) (all? p (fx- n 1) v)) (t nil)))
+
+;; The first 64 bytes at p must be v.
+(def- expect ((p int) (v i64) (what str)) -> bool (!io !ffi)
+  (check (all? p 64 v) (cat what ": byte 0 is " (str (ffi-read-u8 p 0)) ", want " (str v))))
+
+;; Queued work must not run before a synchronization, and memset values must be cut to their width.
+(def- check-late ((lib int) (s int) (dev int) (pin int)) -> bool (!io !ffi)
+  (check (fx= (cu4 lib "cuMemsetD8Async" dev 305419783 64 s) 0) "cuMemsetD8Async")
+  (expect dev 0 "a queued memset ran early")
+  (check (fx= (cu4 lib "cuMemcpyDtoHAsync_v2" pin dev 64 s) 0) "cuMemcpyDtoHAsync_v2")
+  (expect pin 0 "a queued download ran early")
+  (check (fx= (cu1 lib "cuStreamSynchronize" s) 0) "cuStreamSynchronize")
+  (expect pin 7 "download after the synchronization")
+  (check (fx= (cu4 lib "cuMemsetD16Async" dev 2309685505 32 s) 0) "cuMemsetD16Async")
+  (check (fx= (cu1 lib "cuStreamSynchronize" s) 0) "cuStreamSynchronize 2")
+  (check (fx= (ffi-read-u16 dev 62) 257) "cuMemsetD16Async value"))
+
+;; A pageable source is copied when the call is made; a pinned one is read when the copy runs, and its change is reported.
+(def- check-sources ((lib int) (s int) (dev int) (pin int)) -> bool (!io !ffi)
+  (let ((page (ffi-alloc-buf 64)))
+    (ffi-memset page 1 64)
+    (check (fx= (cu4 lib "cuMemcpyHtoDAsync_v2" dev page 64 s) 0) "pageable upload")
+    (ffi-memset page 2 64)
+    (check (fx= (cu1 lib "cuStreamSynchronize" s) 0) "synchronize the pageable upload")
+    (expect dev 1 "pageable upload")
+    (ffi-memset pin 3 64)
+    (check (fx= (cu4 lib "cuMemcpyHtoDAsync_v2" dev pin 64 s) 0) "pinned upload")
+    (ffi-memset pin 4 64)
+    (check (fx= (cu1 lib "cuCtxSynchronize" 0) 0) "cuCtxSynchronize")
+    (expect dev 4 "pinned upload")
+    (check (fx= (cu4 lib "cuMemcpyDtoHAsync_v2" page dev 64 s) 0) "pageable download")
+    (expect page 4 "a pageable download is synchronous")
+    (ffi-free-buf page 64)
+    t))
+
+;; Waiting for an event runs its stream up to the record and no further. A destroyed event stays valid while it is queued: the
+;; malloc() after it would get its memory, and the 0xff bytes would read as a completed record.
+(def- check-events ((lib int) (s1 int) (s2 int) (dev int)) -> bool (!io !ffi)
+  (let ((ev (make lib "cuEventCreate" 0)) (d2 (+ dev 64)))
+    (cu4 lib "cuMemsetD8Async" dev 5 64 s1)
+    (check (fx= (cu2 lib "cuEventRecord" ev s1) 0) "cuEventRecord")
+    (cu4 lib "cuMemsetD8Async" dev 6 64 s1)
+    (check (fx= (cu1 lib "cuEventQuery" ev) 600) "an event is ready before its stream ran")
+    (check (fx= (cu3 lib "cuStreamWaitEvent" s2 ev 0) 0) "cuStreamWaitEvent")
+    (cu4 lib "cuMemcpyDtoDAsync_v2" d2 dev 64 s2)
+    (check (fx= (cu1 lib "cuEventDestroy_v2" ev) 0) "cuEventDestroy_v2")
+    (ffi-memset (c-malloc 64) 255 64)
+    (check (fx= (cu1 lib "cuStreamSynchronize" s2) 0) "synchronize the waiting stream")
+    (expect d2 5 "the waiting stream reads what was recorded")
+    (expect dev 5 "work behind the record ran early")
+    (check (fx= (cu1 lib "cuStreamSynchronize" s1) 0) "synchronize the recorded stream")
+    (expect dev 6 "work behind the record")))
+
+;; Pinned memory must not be unregistered or freed under a queued copy, nor registered twice.
+(def- check-pins ((lib int) (s int) (dev int) (pin int)) -> bool (!io !ffi)
+  (let ((page (ffi-alloc-buf 64)))
+    (check (fx= (cu3 lib "cuMemHostRegister_v2" page 64 0) 0) "cuMemHostRegister_v2")
+    (check (fx= (cu3 lib "cuMemHostRegister_v2" (+ page 8) 8 0) 712) "a second registration")
+    (cu4 lib "cuMemcpyHtoDAsync_v2" dev page 64 s)
+    (check (fx= (cu1 lib "cuMemHostUnregister" page) 0) "cuMemHostUnregister")
+    (check (fx= (cu1 lib "cuStreamSynchronize" s) 0) "synchronize the pinned upload")
+    (check (fx= (cu1 lib "cuMemFreeHost" pin) 0) "cuMemFreeHost without a pending copy")
+    (check (fx= (cu1 lib "cuMemFreeHost" page) 1) "cuMemFreeHost of foreign memory")
+    (ffi-free-buf page 64)
+    t))
+
+;; A scatter row that leaves its 4096-byte parameter block is reported and not copied; the row before it is.
+(def- check-scatter ((lib int) (s int) (dev int)) -> bool (!io !ffi)
+  (let* ((img ".visible .entry alien_bulk_param_scatter(\n") (text (ffi-alloc-buf 64)) (slot (ffi-alloc-buf 8)) (blk (ffi-alloc-buf 4096))
+         (_t (ffi-memset text 0 64)) (_w (ffi-write-bytes text (len img) img))
+         (rc (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr) -> i32) (sym lib "cuModuleLoadDataEx") slot text 0 0 0))
+         (_m (check (fx= rc 0) "cuModuleLoadDataEx"))
+         (rf (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (sym lib "cuModuleGetFunction") slot (ffi-read-ptr slot 0) "alien_bulk_param_scatter")))
+    (check (fx= rf 0) "cuModuleGetFunction")
+    (ffi-memset blk 9 4096)
+    (ffi-write-u64 blk 8 dev) (ffi-write-i32 blk 16 1024) (ffi-write-i32 blk 20 64)
+    (ffi-write-u64 blk 24 (+ dev 64)) (ffi-write-i32 blk 32 4090) (ffi-write-i32 blk 36 64)
+    (let ((f (ffi-read-ptr slot 0)))
+      (ffi-write-ptr slot 0 blk)
+      (check (fx= (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (sym lib "cuLaunchKernel")
+                             f 2 1 1 1 1 1 0 s slot 0) 0) "cuLaunchKernel"))
+    (ffi-memset blk 8 4096)
+    (check (fx= (cu1 lib "cuStreamDestroy_v2" s) 0) "cuStreamDestroy_v2")
+    (expect dev 9 "scatter row, from the parameters at launch and run by the stream's end")
+    (expect (+ dev 64) 5 "refused scatter row")))
+
+;; True iff the library has entry point name.
+(def- has? ((lib int) (name str)) -> bool !ffi (not (= (c-dlsym lib name) 0)))
+
+;; Of the two device-to-device copies, only the one called name may be missing.
+(def- check-names ((lib int) (name str)) -> bool (!io !ffi)
+  (check (not (eq (has? lib "cuMemcpyDtoD_v2") (equal name "cuMemcpyDtoD_v2"))) "cuMemcpyDtoD_v2 is there iff it should be")
+  (check (not (eq (has? lib "cuMemcpyDtoDAsync_v2") (equal name "cuMemcpyDtoDAsync_v2"))) "cuMemcpyDtoDAsync_v2 is there iff it should be"))
+
+;; Runs every check on fresh streams, one device buffer and one pinned buffer.
+(def- check-all ((lib int)) -> bool (!io !ffi)
+  (cu1 lib "cuInit" 0)
+  (let ((s1 (make lib "cuStreamCreate" 0)) (s2 (make lib "cuStreamCreateWithPriority" 1)) (dev (make lib "cuMemAlloc_v2" 128))
+        (pin (make lib "cuMemHostAlloc" 64)))
+    (cu3 lib "cuMemsetD8_v2" dev 0 128)
+    (ffi-memset pin 0 64)
+    (check-late lib s1 dev pin)
+    (check-sources lib s1 dev pin)
+    (check-events lib s1 s2 dev)
+    (check-pins lib s1 dev pin)
+    (check-scatter lib s2 dev)))
+
+;; Loads the library (RTLD_NOW, so that an undefined symbol fails here) and checks it.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv)) (name (if (pairp (cdr (cdr av))) (nth 2 av) "")) (lib (c-dlopen (nth 1 av) 2)))
+    (check (not (= lib 0)) (cat "dlopen: " (or (ffi-read-cstr (c-dlerror) 4096) "")))
+    (check-names lib name)
+    (if (equal name "") (check-all lib) t)
+    (print "DEFER_MOCK_OK")
+    0))

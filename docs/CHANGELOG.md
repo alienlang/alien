@@ -1032,6 +1032,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   wins on Grace Neoverse-V2 and Apple M4 Pro and zero x86-64/Wasm32 diff; also propagated IPRA `call-use-m`
   clobber masks through post-RA liveness and recorded IPRA leaves under both entry IR labels and AIR names
   (fixing a pre-existing `call.rt` IPRA clobber-mask drop that could clobber live `x12..x15` across leaf calls).
+- Moved the remaining test logic of the [ML host-parser fuzzers](../tests/ml/fuzz/README.md) and of the two mock CUDA drivers
+  from C to Alien. Two small C adapters over the runtime and the base mock replace seven files. The IPC fuzzer now sends
+  `SAFETENSORS_*` lines through the daemon's own dispatcher, the parked-memory fuzzer checks which pointers are freed, and a
+  self-check proves that the deferred CUDA mock really defers. Branches for a profiler, a fast IPC path and a stream tag
+  table, none of which the runtime has, are gone.
 - Replaced three C test hosts of the [in-process ML runtime](ml-internals.md) with pure Alien: the fork, `dlclose` and
   SIGBUS lifecycle harness (its pthread bodies now run Alien code, its signal handlers are Typed Alien-S), the CPU fuzz
   launcher and the Vulkan FFI smoke driver. The first and last guard every buffer and out-parameter they lend to the runtime, so a
