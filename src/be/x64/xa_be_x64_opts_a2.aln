@@ -358,7 +358,7 @@
                   (if (fx= (map-len (nth 0 col)) 0)
                     ir1
                     (car (xa-be-x64-br-clean (xa-be-x64-stub-rewrite ir1 (nth 0 col) (nth 1 col) (nth 2 col) nil))))))))
-    (xa-be-x64-drop-dead-blks ir2 (if (null keep-lbl) ref0 (put (if (null ref0) (map) ref0) keep-lbl t)))))
+    (xa-be-x64-drop-dead-blks (xa-be-x64-p3-cfg-opt ir2 keep-lbl) (if (null keep-lbl) ref0 (put (if (null ref0) (map) ref0) keep-lbl t)))))
 
 ;; Mark an 8-byte aligned range `[off .. off + n - 8]` in `!map` `used-m` for dead stack-slot store analysis.
 (def- xa-be-x64-dss-mark-span (off n (used-m !map)) -> !map
@@ -2637,22 +2637,21 @@
              (xa-be-x64-ssc-dead-after (cdr xs) r rbit lbl-to-bid live-in-m (fx- lim 1))
              nil)))))))
 
-;; Rewrite `setcc; movzx; [store;] jcc L_tgt` -> `jcc L_tgt; mov r, ft; [store]` (or `movq $ft, [rbp+off]` when
-;; `r` is proved dead) and prepend `mov r, tk; [store]` (or `movq $tk, [rbp+off]`) at `L_tgt`, widening short
-;; branches (6 -> 5, 8 -> 7) across the rewritten function so added bytes stay within rel32 range.
-(def- xa-be-x64-ssc-rw (xs keep-m acc)
+;; Rewrite `setcc; movzx; [store;] jcc L_tgt` into branch-sunk constant moves/stores at fallthrough and `L_tgt`,
+;; widening short branches (`6 -> 5`, `8 -> 7`) across the function so added bytes stay within rel32 range.
+(def- xa-be-x64-ssc-rw (xs keep-m lbl-to-bid live-in-m acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
-        ((fx= op 6) (xa-be-x64-ssc-rw r1 keep-m (cons (list 5 (nth 1 ins) (nth 2 ins)) acc)))
-        ((fx= op 8) (xa-be-x64-ssc-rw r1 keep-m (cons (list 7 (cadr ins)) acc)))
+        ((fx= op 6) (xa-be-x64-ssc-rw r1 keep-m lbl-to-bid live-in-m (cons (list 5 (nth 1 ins) (nth 2 ins)) acc)))
+        ((fx= op 8) (xa-be-x64-ssc-rw r1 keep-m lbl-to-bid live-in-m (cons (list 7 (cadr ins)) acc)))
         ((and (fx= op 0) (has keep-m (cadr ins)))
          (let* ((ent (get keep-m (cadr ins))) (r (nth 0 ent)) (tk (nth 2 ent)) (off (nth 3 ent)) (dead-r (nth 4 ent)))
            (cond
-             ((and (not (null off)) dead-r) (xa-be-x64-ssc-rw r1 keep-m (cons (list 142 5 off tk) (cons ins acc))))
-             ((not (null off)) (xa-be-x64-ssc-rw r1 keep-m (cons (list 3 5 off r) (cons (list 4 r tk) (cons ins acc)))))
-             (t (xa-be-x64-ssc-rw r1 keep-m (cons (list 4 r tk) (cons ins acc)))))))
+             ((and (not (null off)) dead-r) (xa-be-x64-ssc-rw r1 keep-m lbl-to-bid live-in-m (cons (list 142 5 off tk) (cons ins acc))))
+             ((not (null off)) (xa-be-x64-ssc-rw r1 keep-m lbl-to-bid live-in-m (cons (list 3 5 off r) (cons (xa-be-x64-p3-ssc-mov r tk r1 lbl-to-bid live-in-m) (cons ins acc)))))
+             (t (xa-be-x64-ssc-rw r1 keep-m lbl-to-bid live-in-m (cons (xa-be-x64-p3-ssc-mov r tk r1 lbl-to-bid live-in-m) (cons ins acc)))))))
         ((and (fx= op 140) (pairp r1) (fx= (car (car r1)) 141) (fx= (nth 1 (car r1)) (nth 2 ins)) (pairp (cdr r1)))
          (let* ((r (nth 2 ins)) (r2 (cdr r1)) (x2 (car r2))
                 (sp-p (and (fx= (car x2) 3) (fx= (nth 1 x2) 5) (fx= (nth 3 x2) r) (pairp (cdr r2))))
@@ -2663,11 +2662,11 @@
            (if (and (not (null ent)) (fx= (nth 0 ent) r) (equal (nth 3 ent) (if sp-p (nth 2 x2) nil)))
              (let* ((ft (nth 1 ent)) (off (nth 3 ent)) (dead-r (nth 4 ent)))
                (cond
-                 ((and (not (null off)) dead-r) (xa-be-x64-ssc-rw after keep-m (cons (list 142 5 off ft) (cons jins acc))))
-                 ((not (null off)) (xa-be-x64-ssc-rw after keep-m (cons (list 3 5 off r) (cons (list 4 r ft) (cons jins acc)))))
-                 (t (xa-be-x64-ssc-rw after keep-m (cons (list 4 r ft) (cons jins acc))))))
-             (xa-be-x64-ssc-rw r1 keep-m (cons ins acc)))))
-        (t (xa-be-x64-ssc-rw r1 keep-m (cons ins acc)))))))
+                 ((and (not (null off)) dead-r) (xa-be-x64-ssc-rw after keep-m lbl-to-bid live-in-m (cons (list 142 5 off ft) (cons jins acc))))
+                 ((not (null off)) (xa-be-x64-ssc-rw after keep-m lbl-to-bid live-in-m (cons (list 3 5 off r) (cons (xa-be-x64-p3-ssc-mov r ft after lbl-to-bid live-in-m) (cons jins acc)))))
+                 (t (xa-be-x64-ssc-rw after keep-m lbl-to-bid live-in-m (cons (xa-be-x64-p3-ssc-mov r ft after lbl-to-bid live-in-m) (cons jins acc))))))
+             (xa-be-x64-ssc-rw r1 keep-m lbl-to-bid live-in-m (cons ins acc)))))
+        (t (xa-be-x64-ssc-rw r1 keep-m lbl-to-bid live-in-m (cons ins acc)))))))
 
 ;; Annotate each spilled `keep-m` entry with whether `r` is proved dead after `jcc` on both fallthrough and `L_tgt`.
 (def- xa-be-x64-ssc-annotate (xs km lbl-to-bid live-in-m)
@@ -2700,7 +2699,7 @@
       (if (or (null sc) (fx= (map-len (vec-ref sc 4)) 0)) ir-list
         (let ((km0 (xa-be-x64-ssc-keep (map-keys (vec-ref sc 4)) (vec-ref sc 0) (vec-ref sc 1) (vec-ref sc 2) (vec-ref sc 3) (vec-ref sc 4) (map))))
           (if (fx= (map-len km0) 0) ir-list
-            (xa-be-x64-ssc-rw ir-list (if (or (null lbl-to-bid) (null live-in-m)) km0 (xa-be-x64-ssc-annotate ir-list km0 lbl-to-bid live-in-m)) nil)))))))
+            (xa-be-x64-ssc-rw ir-list (if (or (null lbl-to-bid) (null live-in-m)) km0 (xa-be-x64-ssc-annotate ir-list km0 lbl-to-bid live-in-m)) lbl-to-bid live-in-m nil)))))))
 
 ;; Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
 ;; when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.

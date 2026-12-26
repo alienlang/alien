@@ -333,7 +333,7 @@
                    (xa-be-x64-peep-slot-mode p4x fr safe-slot-min
                      (if (xa-be-x64-fr-counted-p fr) (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr))) -8) 0)))
            (p4n0 (if (fx= mode 2) (xa-be-x64-drop-noop-tmpsave p4x fr safe-slot-min nil) p4x))
-           (p4n (if (and has-spills-p (fx>= tot-b 48)) (xa-be-x64-fwd-slot-loads p4n0 safe-slot-min nil t) p4n0))
+           (p4n (if (and has-spills-p (fx>= tot-b 48)) (xa-be-x64-p3-post-fsl p4n0 (xa-be-x64-fwd-slot-loads p4n0 safe-slot-min nil t) ref0 cold-first call-arity-m safe-slot-min mv-ret-p (xa-be-x64-fr-counted-p fr)) p4n0))
            (p5 (if (fx= mode 0) p4n (xa-be-x64-dead-slot-stores p4n fr safe-slot-min nil))))
       (if (and fsl-o2-p (not has-jtbl-p)) (xa-be-x64-hoist-simd-loops p5 ref0 fr safe-slot-min has-fp-get-p mv-ret-p (if (and (pairp no-stk11-p) (numberp (cdr no-stk11-p))) (cdr no-stk11-p) 8) (not (and (pairp no-stk11-p) (eq (car no-stk11-p) 'o2-jit)))) p5))))
 ;; Parse emitted x86-64 prologue after `(1 5 4)` (`mov rbp, rsp`), returning `(frame-off . body-tail)` or nil.
