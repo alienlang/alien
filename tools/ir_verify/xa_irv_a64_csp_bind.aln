@@ -896,10 +896,24 @@
         (if (vecp tw) (at tw 0) bid))
       bid)))
 
+;; `(values k wr)`: index of the `(tst-bm r 0 2)` in v[ps, k] whose flags reach the block's final `bcond`, skipping only
+;; constant and register moves (no NZCV effect), with the GPR mask `wr` they wrote; k = -1 when none or `r` was rewritten.
+(def- xav-a64-csp-tst-setter ((v vec) (ps i64) (k i64) (wr i64)) -> (values i64 i64)
+  (let ((ins (if (fx>= k ps) (at v k) nil)))
+    (case (if (pairp ins) (car ins) nil)
+      ((movz movn movk mov-rr) (xav-a64-csp-tst-setter v ps (fx- k 1) (fxor wr (xav-a64-gpr-write-mask ins))))
+      (tst-bm
+       (let ((r (xav-i1 ins)))
+         (if (and (fixnump r) (fx>= r 0) (fx< r 31) (equal (xav-i2 ins) 0) (equal (xav-i3 ins) 2)
+                  (fx= (fxand wr (xav-bit r)) 0))
+           (values k wr)
+           (values -1 0))))
+      (else (values -1 0)))))
+
 ;; Path-sensitive constant and tag-000 refinement on CFG edge `p -> b` from predecessor `p`'s terminating branch:
 ;; `cbz`/`cbnz` proves `r == 0` on the zero edge (and `(src & 7) == 0` after `and-bm r src 0 2`); `cmp-i r K` +
-;; `bcond eq/ne` proves `r == K` on the equal edge; `tst-bm r 0 2` + `bcond eq/ne` proves `(r & 7) == 0` on the
-;; zero-tag edge (and both inputs of a preceding `orr-r`).
+;; `bcond eq/ne` proves `r == K` on the equal edge; `tst-bm r 0 2` + `bcond eq/ne` (moves may sit between them) proves
+;; `(r & 7) == 0` on the zero-tag edge (and both inputs of a preceding `orr-r`).
 (def- xav-a64-csp-edge-refine ((st vec) (v vec) (cfg vec) (p i64) (b i64) (ax vec) (bid i64)) -> vec
   (let* ((ps (at (at cfg 0) p))
          (pe (at (at cfg 1) p))
@@ -939,9 +953,13 @@
            ((and (eq (car prev) 'cmp-i) (fixnump (xav-i1 prev)) (equal (xav-i2 prev) 0)
                  (or (and taken (equal cc "ne")) (and fall (equal cc "eq"))))
             (xav-a64-csp-refine-tmap-nz st (xav-i1 prev) gcs))
-           ((and (eq (car prev) 'tst-bm) (fixnump (xav-i1 prev)) (equal (xav-i2 prev) 0) (equal (xav-i3 prev) 2)
+           ((and (member (car prev) '(tst-bm movz movn movk mov-rr))
                  (or (and taken (equal cc "eq")) (and fall (equal cc "ne"))))
-            (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-tag0-pair st v ps (fx- pe 2) (xav-i1 prev) gcs) (xav-i1 prev) gcs))
+            (bind (k wr) (xav-a64-csp-tst-setter v ps (fx- pe 2) 0)
+              (if (fx< k 0)
+                st
+                (let ((r (xav-i1 (at v k))))
+                  (xav-a64-csp-refine-tmap-zero (xav-a64-csp-refine-tag0-pair-wr st v ps k r wr gcs) r gcs)))))
            ((and (eq (car prev) 'ccmp-i) (fixnump (xav-i1 prev)) (equal (xav-i2 prev) 0)
                  (fixnump (xav-i3 prev)) (fx= (fxand (xav-i3 prev) 4) 0)
                  (or (and taken (equal cc "eq")) (and fall (equal cc "ne"))))

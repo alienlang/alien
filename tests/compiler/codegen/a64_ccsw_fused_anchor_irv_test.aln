@@ -14,15 +14,19 @@
   (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 600 "..."))))
   (if ok 0 1))
 
-;; Run standalone `alien-ir-verify --arch aarch64 --lib-dir lib --file <path>` on each file in `paths`.
-(def- check-irv-files ((irv str) (comp str) (paths list) (acc i64)) -> i64 (!io !exec)
+;; Run standalone `alien-ir-verify --arch <arch> --lib-dir lib --file <path>` on each file in `paths`.
+(def- check-irv-arch-files ((irv str) (comp str) (arch str) (paths list) (acc i64)) -> i64 (!io !exec)
   (if (null paths)
     acc
     (let* ((p (car paths))
-           (r (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--lib-dir" "lib" "--file" p) ""))
+           (r (sh/exec-cmd (list irv "--compiler" comp "--arch" arch "--lib-dir" "lib" "--file" p) ""))
            (ok (fx= (vec-ref r 0) 0))
-           (f (ck ok (cat "alien-ir-verify --arch aarch64 " p) (cat (vec-ref r 1) (vec-ref r 2)))))
-      (check-irv-files irv comp (cdr paths) (fx+ acc f)))))
+           (f (ck ok (cat "alien-ir-verify --arch " arch " " p) (cat (vec-ref r 1) (vec-ref r 2)))))
+      (check-irv-arch-files irv comp arch (cdr paths) (fx+ acc f)))))
+
+;; AArch64 shorthand of check-irv-arch-files.
+(def- check-irv-files ((irv str) (comp str) (paths list) (acc i64)) -> i64 (!io !exec)
+  (check-irv-arch-files irv comp "aarch64" paths acc))
 
 ;; Return the MIR function record in parsed `-v2` dump `recs` whose `(imap (fn name) ...)` matches `fn-name`, or nil.
 (def- find-mir-rec ((recs list) (fn-name str)) -> list
@@ -334,8 +338,12 @@
                       "lib/num/rational.aln"
                       "lib/num/dsp_spectral.aln"
                       "lib/os/net_radio_mods/net_wpan.aln"
-                      "lib/asn1.aln"))
-         (f-irv (check-irv-files irv comp files 0))
+                      "lib/asn1.aln"
+                      ;; jc-vm-capped: `tst-bm depth` split from its `bcond` by a rematerialized constant.
+                      "lib/jtools/json_par.aln"))
+         ;; os.vfs/child-names: caller proves `dir` a string on a register copied to rbx before the tag test.
+         (f-x64 (check-irv-arch-files irv comp "x86-64" (list "examples/alien_os/os_kernel.aln") 0))
+         (f-irv (check-irv-files irv comp files f-x64))
          (f-mir (check-mir-shapes irv comp work))
          (fails (fx+ f-irv f-mir)))
     (print (if (fx= fails 0) "a64_ccsw_fused_anchor_irv_test: PASS"

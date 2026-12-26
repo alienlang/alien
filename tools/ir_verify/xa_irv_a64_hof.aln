@@ -2750,7 +2750,7 @@
 ;; Intra-function MUST-dataflow worklist for `strpar`, shrinking `known` and `atks` callees.
 (def- xav-strpar-fn-wl ((wl xai-int-list) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec)
                         (llist list) (l2b xai-str-int-map) (fnm str) (has-jt bool)
-                        (jmap xai-jtbl-map) (known xai-str-set) (atks list)
+                        (jmap xai-jtbl-map) (eq-m map) (known xai-str-set) (atks list)
                         (code-lbls xai-str-set) (inm vec) (ind-u i64) (cand xai-str-int-map)
                         (has-ec xai-str-set) (qb list) (inq xai-str-set) (live xai-str-set)
                         (steps i64))
@@ -2763,16 +2763,16 @@
             (s (car rng)) (e (cdr rng)) (st0 (at inm b)))
        (if (fx>= s e)
          (if (fx>= (fx+ b 1) nb)
-           (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known atks
+           (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known atks
              code-lbls inm ind-u cand has-ec qb inq live (fx- steps 1))
            (bind (inm1 wl1) (xav-fxpar-push (fx+ b 1) st0 inm rem)
-             (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap known atks
+             (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap eq-m known atks
                code-lbls inm1 ind-u cand has-ec qb inq live (fx- steps 1))))
          (bind (trap-p st1 iu1 c1 qb1 inq1 live1)
            (xav-strpar-exec-blk s e imap nil st0 known atks code-lbls
              ind-u cand has-ec qb inq live)
            (if trap-p
-             (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known atks
+             (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known atks
                code-lbls inm iu1 c1 has-ec qb1 inq1 live1 (fx- steps 1))
              (let* ((last (at imap (fx- e 1)))
                     (lop (car last))
@@ -2780,30 +2780,30 @@
                     (obs (fxor (fxand st1 966) (fxshl obs-u 16))))
                (cond
                  ((fx= lop 21)
-                  (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known atks
+                  (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known atks
                     code-lbls inm iu1 c1 has-ec qb1 inq1 live1 (fx- steps 1)))
                  ((or (fx= lop 7) (fx= lop 8))
                   (let* ((tgt (xav-i1 last)) (tk (xav-lbl-key tgt)))
                     (cond
                       ((has l2b tk)
                        (bind (inm1 wl1) (xav-fxpar-push (get l2b tk) st1 inm rem)
-                         (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap known
+                         (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap eq-m known
                            atks code-lbls inm1 iu1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))
                       ((and (stringp tgt) (has known tgt))
                        (bind (c2 qb2 inq2) (xav-fxpar-shrink tgt obs c1 has-ec qb1 inq1)
-                         (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known
+                         (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known
                            atks code-lbls inm iu1 c2 has-ec qb2 inq2 (put live1 tgt t)
                            (fx- steps 1))))
                       ((xav-strpar-clo-rt-p tgt)
                        (bind (iu2 c2 qb2 inq2)
                          (xav-strpar-shrink-ind 0 iu1 atks c1 has-ec qb1 inq1)
-                         (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known
+                         (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known
                            atks code-lbls inm iu2 c2 has-ec qb2 inq2 live1 (fx- steps 1))))
-                      (t (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known
+                      (t (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known
                            atks code-lbls inm iu1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))))
                  ((or (fx= lop 5) (fx= lop 6))
                   (let* ((tgt (xav-i2 last)) (tk (xav-lbl-key tgt)) (fall (fx+ b 1)))
-                    (bind (t2-blk t2-m) (xav-t2-guard-edge imap s e l2b fall nil)
+                    (bind (t2-blk t2-m) (xav-t2-guard-edge imap s e l2b fall (car (get-or eq-m b nil)))
                       (let* ((v1 (fxand (fxshr st1 16) 65535))
                              (add-t2 (fxand t2-m v1))
                              (st-fall (if (fx= fall t2-blk) (fxor st1 add-t2) st1)))
@@ -2816,15 +2816,15 @@
                                     (st-t (if (fx= tb t2-blk) (fxor st1 add-t2) st1)))
                                (bind (inm2 wl2) (xav-fxpar-push tb st-t inm1 wl1)
                                  (xav-strpar-fn-wl wl2 nb bmap imap llist l2b fnm has-jt
-                                   jmap known atks code-lbls inm2 iu1 c1 has-ec qb1 inq1
+                                   jmap eq-m known atks code-lbls inm2 iu1 c1 has-ec qb1 inq1
                                    live1 (fx- steps 1)))))
                             ((and (stringp tgt) (has known tgt))
                              (bind (c2 qb2 inq2)
                                (xav-fxpar-shrink tgt obs c1 has-ec qb1 inq1)
-                               (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap
+                               (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap eq-m
                                  known atks code-lbls inm1 iu1 c2 has-ec qb2 inq2
                                  (put live1 tgt t) (fx- steps 1))))
-                            (t (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap
+                            (t (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap eq-m
                                  known atks code-lbls inm1 iu1 c1 has-ec qb1 inq1 live1
                                  (fx- steps 1)))))))))
                  ((fx= lop 60)
@@ -2833,20 +2833,20 @@
                     (cond
                       ((and is-jt (null jerr))
                        (bind (inm1 wl1) (xav-fxpar-push-all succs st1 inm rem)
-                         (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap known
+                         (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap eq-m known
                            atks code-lbls inm1 iu1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))
                       ((not (null jerr)) (values nil iu1 c1 qb1 inq1 live1))
                       (t
                        (bind (iu2 c2 qb2 inq2)
                          (xav-strpar-shrink-ind obs-u iu1 atks c1 has-ec qb1 inq1)
-                         (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known
+                         (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known
                            atks code-lbls inm iu2 c2 has-ec qb2 inq2 live1
                            (fx- steps 1)))))))
                  ((fx< (fx+ b 1) nb)
                   (bind (inm1 wl1) (xav-fxpar-push (fx+ b 1) st1 inm rem)
-                    (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap known atks
+                    (xav-strpar-fn-wl wl1 nb bmap imap llist l2b fnm has-jt jmap eq-m known atks
                       code-lbls inm1 iu1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))
-                 (t (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap known atks
+                 (t (xav-strpar-fn-wl rem nb bmap imap llist l2b fnm has-jt jmap eq-m known atks
                       code-lbls inm iu1 c1 has-ec qb1 inq1 live1 (fx- steps 1))))))))))))
 
 ;; Run one caller `fe` under `cand` for `strpar`, shrinking `known` and `atks` callees.
@@ -2871,7 +2871,8 @@
              (ent-st (get-or cand fnm 0))
              (inm (xav-fxpar-seed-roots roots addr-m ent-st (vec-make nb nil))))
         (bind (ok iu1 c1 qb1 inq1 live1)
-          (xav-strpar-fn-wl roots nb bmap imap llist l2b fnm has-jt jmap known atks
+          (xav-strpar-fn-wl roots nb bmap imap llist l2b fnm has-jt jmap
+            (xav-amir-copy-eq n nb bmap imap llist l2b fnm has-jt jmap) known atks
             code-lbls inm ind-u cand has-ec qb inq (map) (fx+ 1000 (fx* 64 nb)))
           (if ok
             (values iu1 c1 qb1 inq1 (map-keys live1))
