@@ -37,16 +37,14 @@
   (def move-up ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec (up-loop st dst src k nw))
   ;; The move-up loop (4-word unrolled raw 64-bit copy -> 0 imul; overlap-safe when dst <= src).
   (def- up-loop ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ k 4) nw)
+    (cond ((fx<= (fx+ k 4) nw)
        (let* ((d (fx+ dst k)) (s (fx+ src k)) (v0 (rd-raw st s)) (v1 (rd-raw st (fx+ s 1))) (v2 (rd-raw st (fx+ s 2))) (v3 (rd-raw st (fx+ s 3))))
          (up-loop (wr (wr (wr (wr st d v0) (fx+ d 1) v1) (fx+ d 2) v2) (fx+ d 3) v3) dst src (fx+ k 4) nw)))
       ((fx< k nw) (up-loop (wr st (fx+ dst k) (rd-raw st (fx+ src k))) dst src (fx+ k 1) nw))
       (t st)))
   ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (4-word unrolled raw 64-bit copy -> 0 imul).
   (def- down-loop ((st !i64-vec) (dtop i64) (stop i64) (j i64) (nw i64)) -> !i64-vec
-    (cond
-      ((fx<= (fx+ j 4) nw)
+    (cond ((fx<= (fx+ j 4) nw)
        (let* ((d (fx- dtop j)) (s (fx- stop j)) (v0 (rd-raw st s)) (v1 (rd-raw st (fx- s 1))) (v2 (rd-raw st (fx- s 2))) (v3 (rd-raw st (fx- s 3))))
          (down-loop (wr (wr (wr (wr st d v0) (fx- d 1) v1) (fx- d 2) v2) (fx- d 3) v3) dtop stop (fx+ j 4) nw)))
       ((fx< j nw) (down-loop (wr st (fx- dtop j) (rd-raw st (fx- stop j))) dtop stop (fx+ j 1) nw))
@@ -89,8 +87,7 @@
   ;; Remove the frame-local gap of leaf b (a no-op when absent or on internal pages whose w5 is a child id).
   (def gap-close ((st !i64-vec) (b i64)) -> !i64-vec
     (let ((gw (rd st (fx+ b (px left)))))
-      (cond
-        ((or (fx= gw 0) (not (fx= (fxshr (rd st b) 32) 2))) st)
+      (cond ((or (fx= gw 0) (not (fx= (fxshr (rd st b) 32) 2))) st)
         ((fx< gw 65536) (wr st (fx+ b (px left)) 0))
         (t (let* ((a (fxand gw 65535)) (g (fxshr gw 16)) (n (rd st (fx+ b (px n)))) (s (pstart st b))
                   (eb (fx+ b (fx+ 8 (fx* s 2)))) ((s1 !i64-vec) (wr st (fx+ b (px left)) 0)))

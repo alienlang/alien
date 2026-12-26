@@ -516,7 +516,7 @@
   ;; @opt-hot Returns 4-value (values packed-pos b m cv32) using zero-mispredict chunk + 64B-aligned cbvis SWAR scans!
   (def- vis-pos ((d RgaText) (i i64)) -> (values i64 u8-vec i64 (? u8-vec))
     (let* ((cv (rgatext-cvis d)) (nc (i32-vec-len cv)) (nvis (d-nvis d))
-           (cr1 (if (or (fx<= nc 32) (fx< i (fxshr nvis 1))) (scan-vis cv 0 i nc) (scan-vis-back cv (fx- nc 1) (fx- (fx- nvis 1) i))))
+           (cr1 (if (or (fx<= nc 8) (fx< i (fxshr nvis 1))) (scan-vis cv 0 i nc) (scan-vis-back cv (fx- nc 1) (fx- (fx- nvis 1) i))))
            (ci (fxshr cr1 30)) (rem1 (fxand cr1 1073741823))
            (bs (vec-ref (rgatext-chunks d) ci)) (n8 (fxand (fx+ (i32-vec-len bs) 7) -8)) (ix (rgatext-idx d)) (ld (rgatext-loc d))
            (hit (if (fx= (fxand (locdelta-cdirty ld) (chunk-bit ci)) 0)
@@ -1130,11 +1130,17 @@
         (if (fx= (fxand (u8-vec-u32-at b (fx+ 56 (fxshl j 3))) 16777215) id24) j
           (scan-tag-c8-fast b id24 (fxand mk (fx- mk 1)))))))
   ;; Non-inlined cold batch split computation returning BSplitOut so batch-loop-2rep self-tail-calls in O(1) Wasm32 stack!
+  ;; Non-inlined cold batch split computation returning (values so ctx1 cinfo) so batch-loop-2rep stays tiny in L1I!
   (def- batch-split-exec ((ctx BatchCtx2) (bmeta &i64-vec) (biw i64) (b u8-vec) (ser i64) (ser1 i64)
-                          (off i64) (dr i64) (ds i64) (l i64) (k i64) (rsb i64) (pk i64)) -> BSplitOut
+                          (off i64) (dr i64) (ds i64) (l i64) (k i64) (rsb i64) (pk i64)) -> (values BSplitOut BatchCtx2 i64)
     (if (fx< ser 0) (batch-split-exec ctx bmeta biw b 0 ser1 off dr ds l k rsb pk)
-      (batch-split-compute (batchctx2-cs ctx) (batchctx2-wovl ctx) bmeta biw b (i64-vec-ref bmeta ser) ser ser1 off
-        (fxshr rsb 27) (fxand (fxshr rsb 7) 1048575) l k (if (fx= ds 0) 0 (pid dr ds)) pk (cmax))))
+      (let* ((cs0 (batchctx2-cs ctx)) (ci (fxshr biw 33)) (bi (fxand (fxshr biw 27) 63))
+             (so (batch-split-compute cs0 (batchctx2-wovl ctx) bmeta biw b (i64-vec-ref bmeta ser) ser ser1 off
+                   (fxshr rsb 27) (fxand (fxshr rsb 7) 1048575) l k (if (fx= ds 0) 0 (pid dr ds)) pk (cmax)))
+             (ctx1 (make-batchctx2 (batchctx2-sc ctx) (batchctx2-zpad ctx) (batchctx2-rm4 ctx)
+                     (batchctx2-abA ctx) (batchctx2-abB ctx) (batchctx2-wbs ctx) (batchctx2-wts ctx)
+                     (bsplitout-ncs so) (bsplitout-wovl so))))
+        (values so ctx1 (fxor (fxshl (vec-len cs0) 32) (fxor (fxshl ci 14) (fxor (fxshl bi 7) (i32-vec-len (vec-ref cs0 ci)))))))))
 
   ;; Closed-world non-inlined u16 tail lookup taking pre-loaded wbl directly (eliminates duplicate wb dispatch + len!).
   (def- batch-wv-tail-ctx ((ctx BatchCtx2) (bwt &u8-vec) (dsl i64) (ds i64) (wbl i64)) -> i64
@@ -1279,17 +1285,15 @@
                                              (batch-splice-wide b bn off r (fxand (fxshr rsb 7) 1048575) l k
                                                (if (fx= ds 0) 0 (pid dr ds)) pk))))
                                   (batch-loop-2rep ctx1 sd rls1 pr1 (vec-set bufs ser nb) bmeta1 cbvis1 binfo bwt1))
-                                (let* ((ser1 (fxshr pr1 35)) (biw (fx+ (i64-vec-ref binfo ser) 0)) (cs0 (batchctx2-cs ctx))
-                                       (ci (fxshr biw 33)) (bi (fxand (fxshr biw 27) 63))
-                                       (so (batch-split-exec ctx bmeta biw b ser ser1 off dr ds l k rsb pk))
-                                       (ctx1 (make-batchctx2 (batchctx2-sc ctx) (batchctx2-zpad ctx) (batchctx2-rm4 ctx)
-                                               (batchctx2-abA ctx) (batchctx2-abB ctx) (batchctx2-wbs ctx) (batchctx2-wts ctx)
-                                               (bsplitout-ncs so) (bsplitout-wovl so))))
-                                  (batch-loop-2rep ctx1 sd rls1 (fx+ pr1 34359738368)
-                                    (batch-split-bufs bufs so ser ser1) (batch-split-bmeta bmeta so ser ser1)
-                                    (batch-split-cbvis cbvis so (vec-len cs0) ci bi (i32-vec-len (vec-ref cs0 ci)) (cmax))
-                                    (batch-split-binfo binfo so ci bi ser ser1)
-                                    (bwt-put-split2 bwt bi-wt off k (blk-cnt (bsplitout-p0 so)) ser ser1)))))))))))))))))))
+                                (let ((ser1 (fxshr pr1 35)) (biw (fx+ (i64-vec-ref binfo ser) 0)))
+                                  (bind ((so BSplitOut) (ctx1 BatchCtx2) (cinfo i64))
+                                        (batch-split-exec ctx bmeta biw b ser ser1 off dr ds l k rsb pk)
+                                    (let ((ci (fxand (fxshr cinfo 14) 262143)) (bi (fxand (fxshr cinfo 7) 127)))
+                                      (batch-loop-2rep ctx1 sd rls1 (fx+ pr1 34359738368)
+                                        (batch-split-bufs bufs so ser ser1) (batch-split-bmeta bmeta so ser ser1)
+                                        (batch-split-cbvis cbvis so (fxshr cinfo 32) ci bi (fxand cinfo 127) (cmax))
+                                        (batch-split-binfo binfo so ci bi ser ser1)
+                                        (bwt-put-split2 bwt bi-wt off k (blk-cnt (bsplitout-p0 so)) ser ser1)))))))))))))))))))))
 
   ;; 5-arg zero-branch-wbs post-bi1 ROB MLP pre-warmer: touches CL0 (u8-vec-len) + CL2 (128B) + CL4 (256B) for full-block coverage!
   (def- batch-warm-mlp ((sd i64-vec) (pe i64) (wbs (vec u8-vec)) (bufs (&vec u8-vec)) (acc i64)) -> i64

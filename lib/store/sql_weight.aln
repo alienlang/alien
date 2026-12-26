@@ -863,41 +863,42 @@
   (def- col-q3-first ((acc !f64-vec) (b i64) (gi i64) (k1 i64) (k2 i64)) -> !f64-vec
     (if (fx< b 0) (col-q3-first acc 0 gi k1 k2) (f64-vec-set (f64-vec-set (f64-vec-set acc (fx+ b 4) (f64 gi)) (fx+ b 5) (f64 k1)) (fx+ b 6) (f64 k2))))
 
-  ;; Unpacked 13-param 100%-__pwf+BCE inner PTW leaf for Q3 2-join GROUP BY (3 latches <= 4 unlocks mbce BCE on all 5 chunk vecs!).
-  (def- col-q3-lp ((dc u8-vec) (cmask i64) (l1v i64-vec) (l2v i64-vec) (qv i64-vec) (dv f64-vec)
+  ;; Unpacked 13-param 100%-__pwf+BCE inner PTW leaf for Q3 2-join GROUP BY (1-cmp excl, hoisted acc reads, 3 latches <= 4!).
+  (def- col-q3-lp ((dc u8-vec) (excl i64) (l1v i64-vec) (l2v i64-vec) (qv i64-vec) (dv f64-vec)
                    (gc1 i32-vec) (gc2 i32-vec) (pv f64-vec) (kf f64) (bn i64) (i i64) (acc !f64-vec)) -> !f64-vec
     (cond
       ((fx>= i (fxand bn 1023)) acc)
-      ((fx= (fxand cmask (fxshl 1 (u8-vec-ref dc i))) 0)
-       (col-q3-lp dc cmask l1v l2v qv dv gc1 gc2 pv kf bn (fx+ i 1) acc))
+      ((fx= (u8-vec-ref dc i) excl)
+       (col-q3-lp dc excl l1v l2v qv dv gc1 gc2 pv kf bn (fx+ i 1) acc))
       (t
        (let* ((k1 (fx- (i64-vec-ref l1v i) 1))
               (c1d2 (if (or (fx< k1 0) (fx>= k1 (i32-vec-len gc1))) -1 (i32-vec-ref gc1 k1)))
               (k2 (if (fx< c1d2 0) -1 (fx- (i64-vec-ref l2v i) 1)))
               (c2 (if (or (fx< k2 0) (fx>= k2 (i32-vec-len gc2))) -1 (i32-vec-ref gc2 k2))))
          (if (fx< c2 0)
-           (col-q3-lp dc cmask l1v l2v qv dv gc1 gc2 pv kf bn (fx+ i 1) acc)
+           (col-q3-lp dc excl l1v l2v qv dv gc1 gc2 pv kf bn (fx+ i 1) acc)
            (let ((q (fx+ (i64-vec-ref qv i) 0)))
              (if (not (fx= (fxshr (fx+ q 1073741824) 31) 0))
                (f64-vec-set acc (fx- (f64-vec-len acc) 1) 1.0)
                (let* ((b (fxshl (fx+ c1d2 c2) 3)) (cnt0 (f64-vec-ref acc b))
+                      (s1 (f64-vec-ref acc (fx+ b 1))) (s2 (f64-vec-ref acc (fx+ b 2))) (s3 (f64-vec-ref acc (fx+ b 3)))
                       (fq (f64 q)) (gross (f64* (f64-vec-ref pv k2) fq))
                       (net (f64* gross (f64- kf (f64-vec-ref dv i))))
-                      ((a1 !f64-vec) (f64-vec-set acc b (f64+ cnt0 1.0)))
-                      ((a2 !f64-vec) (f64-vec-set a1 (fx+ b 1) (f64+ (f64-vec-ref a1 (fx+ b 1)) fq)))
-                      ((a3 !f64-vec) (f64-vec-set a2 (fx+ b 2) (f64+ (f64-vec-ref a2 (fx+ b 2)) net)))
-                      ((a4 !f64-vec) (f64-vec-set a3 (fx+ b 3) (f64+ (f64-vec-ref a3 (fx+ b 3)) gross)))
+                      ((a4 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc b (f64+ cnt0 1.0))
+                                                                           (fx+ b 1) (f64+ s1 fq))
+                                                               (fx+ b 2) (f64+ s2 net))
+                                                  (fx+ b 3) (f64+ s3 gross)))
                       ((a5 !f64-vec) (if (f64= cnt0 0.0) (col-q3-first a4 b (fx+ (fxshr bn 10) i) k1 k2) a4)))
-                 (col-q3-lp dc cmask l1v l2v qv dv gc1 gc2 pv kf bn (fx+ i 1) a5)))))))))
+                 (col-q3-lp dc excl l1v l2v qv dv gc1 gc2 pv kf bn (fx+ i 1) a5)))))))))
 
   ;; Entry wrapper unpacking Q3Ctx once per 512-row chunk into zero-neg-branch col-q3-lp (accepts n+1 sentinel -1 gc1/gc2!).
-  (def- col-q3-ch-u ((dc u8-vec) (cmask i64) (l1v i64-vec) (l2v i64-vec) (qv i64-vec) (dv f64-vec)
+  (def- col-q3-ch-u ((dc u8-vec) (excl i64) (l1v i64-vec) (l2v i64-vec) (qv i64-vec) (dv f64-vec)
                      (qctx Q3Ctx) (base i64) (i i64) (n i64) (acc !f64-vec)) -> !f64-vec
     (let ((gc1 (q3ctx-gc1 qctx)) (gc2 (q3ctx-gc2 qctx)) (pv (q3ctx-pv qctx)) (n1 (q3ctx-n1 qctx)) (n2 (q3ctx-n2 qctx)))
       (if (and (or (fx= (i32-vec-len gc1) n1) (and (fx= (i32-vec-len gc1) (fx+ n1 1)) (fx< (i32-vec-ref gc1 n1) 0)))
                (or (fx= (i32-vec-len gc2) n2) (and (fx= (i32-vec-len gc2) (fx+ n2 1)) (fx< (i32-vec-ref gc2 n2) 0)))
                (fx>= (f64-vec-len pv) n2) (fx< base 1073741824) (fx<= n 512))
-        (col-q3-lp dc cmask l1v l2v qv dv gc1 gc2 pv (q3ctx-kf qctx) (fxor (fxshl base 10) n) i acc)
+        (col-q3-lp dc excl l1v l2v qv dv gc1 gc2 pv (q3ctx-kf qctx) (fxor (fxshl base 10) n) i acc)
         (f64-vec-set acc (fx- (f64-vec-len acc) 1) 1.0))))
 
   ;; Chunk driver for Q3 flat PTW GROUP BY (single call site to col-q3-ch-u enables single-caller specialization & BCE!).
@@ -906,14 +907,13 @@
                     (deq-ok bool) (dsc i64) (dtgt str) (dw0 i64) (dneg bool) (acc !f64-vec)) -> f64-vec
     (if (fx>= ci nch) acc
       (let* ((ch (pvec-ref chs ci)) (n (colchunk-nlen ch)) (ic (colchunk-icols ch)) (fc (colchunk-fcols ch)) (base (fxshl ci 9))
-             (nd (if (and deq-ok (null dels)) (vec-len (at (colchunk-dicts ch) dsc)) 0))
-             (tc (if (and (fx> nd 0) (fx<= nd 60)) (ch-dict-code ch dsc dtgt dw0) -2)))
+             (tc (if (and deq-ok (null dels)) (ch-dict-code ch dsc dtgt dw0) -2)))
         (if (and (fx= tc -1) (not dneg))
           (col-q3-chs chs (fx+ ci 1) nch hp cp dels lk1 lk2 ql dl qctx deq-ok dsc dtgt dw0 dneg acc)
-          (let* ((use-d (fx>= tc -1))
+          (let* ((use-d (and dneg (fx>= tc -1)))
                  (dc (if use-d (at (colchunk-dcols ch) dsc) (col-eval-mask-ch-d hp cp ch dels ci n (u8-vec-make 512 (if (or hp (not (null dels))) 0 1)))))
-                 (cm (if use-d (if dneg (if (fx>= tc 0) (fxand 1152921504606846975 (fxxor -1 (fxshl 1 tc))) 1152921504606846975) (fxshl 1 tc)) 2))
-                 ((a1 !f64-vec) (col-q3-ch-u dc cm (at ic lk1) (at ic lk2) (at ic ql) (at fc dl) qctx base 0 n acc)))
+                 (excl (if use-d (if (fx>= tc 0) tc 255) 0))
+                 ((a1 !f64-vec) (col-q3-ch-u dc excl (at ic lk1) (at ic lk2) (at ic ql) (at fc dl) qctx base 0 n acc)))
             (col-q3-chs chs (fx+ ci 1) nch hp cp dels lk1 lk2 ql dl qctx deq-ok dsc dtgt dw0 dneg a1))))))
 
   ;; Unpacks non-empty Q3 flat PTW groups into exact sorted SQLite output rows (bails nil on non-finite f64).
@@ -1475,24 +1475,24 @@
   ;; Loop-invariant right-join state bundled out of ctf-q2-next (drops 20 params -> 13 params!).
   (struct Q2Ctx (m1 u8-vec) (hm1 bool) (n1 i64) (m2 u8-vec) (hm2 bool) (n2 i64) (pv f64-vec) (kf f64))
 
-  ;; Specialized 13-param 100%-BCE Q2 DESC scanner when !hm2 (cmask kills neg/tcode, -inf thr kills full branch, 0 m2 checks!).
-  (def- ctf-q2-lp-d ((dc u8-vec) (cmask i64) (l1v i64-vec) (l2v i64-vec) (qv i64-vec) (dv f64-vec)
+  ;; Specialized 13-param 100%-mbce Q2 DESC scanner when !hm2 & !neg (1-cmp tcode kills shl %cl, 4 latches <= 4!).
+  (def- ctf-q2-lp-d ((dc u8-vec) (tcode i64) (l1v i64-vec) (l2v i64-vec) (qv i64-vec) (dv f64-vec)
                      (m1 u8-vec) (pv f64-vec) (kf f64) (thr f64) (n2 i64) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
-      ((fx= (fxand cmask (fxshl 1 (u8-vec-ref dc i))) 0)
-       (ctf-q2-lp-d dc cmask l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n))
+      ((not (fx= (u8-vec-ref dc i) tcode))
+       (ctf-q2-lp-d dc tcode l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n))
       (t
        (let ((k1 (fx- (i64-vec-ref l1v i) 1)))
          (if (or (fx< k1 0) (fx>= k1 (u8-vec-len m1)) (fx= (u8-vec-ref m1 k1) 0))
-           (ctf-q2-lp-d dc cmask l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n)
+           (ctf-q2-lp-d dc tcode l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n)
            (let ((k2 (fx- (i64-vec-ref l2v i) 1)))
              (if (or (fx< k2 0) (fx>= k2 n2))
-               (ctf-q2-lp-d dc cmask l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n)
+               (ctf-q2-lp-d dc tcode l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n)
                (let ((raw (f64* (f64* (f64-vec-ref pv k2) (f64 (fx+ (i64-vec-ref qv i) 0))) (f64- kf (f64-vec-ref dv i)))))
                  (cond
                    ((not (f64= (f64- raw raw) 0.0)) -2)
-                   ((f64< raw thr) (ctf-q2-lp-d dc cmask l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n))
+                   ((f64< raw thr) (ctf-q2-lp-d dc tcode l1v l2v qv dv m1 pv kf thr n2 (fx+ i 1) n))
                    (t i))))))))))
 
   ;; General Q2 inner candidate scanner (handles ASC, !hm1, hm2, and >60-entry dicts).
@@ -1522,15 +1522,9 @@
     (let ((n1 (q2ctx-n1 qctx))
           (n2 (q2ctx-n2 qctx)))
       (cond
-        ((and d1 (q2ctx-hm1 qctx) (not (q2ctx-hm2 qctx)) (fx>= tcode -1) (fx< tcode 60)
+        ((and d1 (q2ctx-hm1 qctx) (not (q2ctx-hm2 qctx)) (not neg) (fx>= tcode 0) (fx< tcode 256)
               (fx= (u8-vec-len (q2ctx-m1 qctx)) n1) (fx>= (f64-vec-len (q2ctx-pv qctx)) n2))
-         (let ((cm
-                 (cond
-                   (neg
-                    (if (fx>= tcode 0) (fxand 1152921504606846975 (fxxor -1 (fxshl 1 tcode))) 1152921504606846975))
-                   ((fx>= tcode 0) (fxshl 1 tcode))
-                   (t 0))))
-           (ctf-q2-lp-d dc cm l1v l2v qv dv (q2ctx-m1 qctx) (q2ctx-pv qctx) (q2ctx-kf qctx) (if full thr (f64- 0.0 (f64-inf))) n2 i n)))
+         (ctf-q2-lp-d dc tcode l1v l2v qv dv (q2ctx-m1 qctx) (q2ctx-pv qctx) (q2ctx-kf qctx) (if full thr (f64- 0.0 (f64-inf))) n2 i n))
         ((and (fx< n1 16777216) (fx< n2 16777216))
          (ctf-q2-lp dc (fxor (fxshl (if full 1 0) 12) (fxor (fxshl (if d1 1 0) 11) (fxor (fxshl (if neg 1 0) 10) (fx+ tcode 1))))
            l1v l2v qv dv (q2ctx-m1 qctx) (q2ctx-m2 qctx) (q2ctx-pv qctx) (q2ctx-kf qctx) thr
