@@ -551,6 +551,236 @@
          (out (combined-out res)))
     (chk (and (fx= (at res 0) 0) (s/contains out "[TRUST-DEFER]")) label fails)))
 
+;; Expected cert-generator deferral line for mvc-privacy-cert in --trusted-mode.
+(def- mvc-cert-defer-line () -> str
+  (cat "[TRUST-DEFER] mvc-privacy-cert: candidate-executing cert generator "
+       "deferred to unprivileged linux-x64 CI job"))
+
+;; Parse a canonical base-10 non-negative integer at pos (ASCII digits, no multi-digit
+;; leading zero, <= 18 digits to avoid i64 overflow). Returns (val . next) or (-1 . pos).
+(def- scan-canon-uint ((s str) (pos i64) (n i64) (acc i64) (nd i64)) -> (pair i64 i64)
+  (if (fx>= pos n)
+    (if (fx> nd 0) (cons acc pos) (cons -1 pos))
+    (let ((b (byte s pos)))
+      (cond
+        ((or (fx< b 48) (fx> b 57)) (if (fx> nd 0) (cons acc pos) (cons -1 pos)))
+        ((or (fx>= nd 18) (and (fx= nd 1) (fx= acc 0))) (cons -1 pos))
+        (t (scan-canon-uint s (fx+ pos 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ nd 1)))))))
+
+;; True iff s contains exact substring lit starting at pos within length n.
+(def- eq-at-p ((s str) (pos i64) (n i64) (lit str)) -> bool
+  (let ((ln (len lit)))
+    (and (fx>= pos 0) (fx<= (fx+ pos ln) n) (string-eq-at s pos lit))))
+
+;; True iff the tail after " checks passed" is end-of-line or " in <ms> ms (jobs=<j>)"
+;; with canonical integers and jobs >= 1.
+(def- summary-tail-ok-p ((line str) (pos i64) (n i64)) -> bool
+  (cond
+    ((fx= pos n) t)
+    ((not (eq-at-p line pos n " in ")) nil)
+    (t
+     (let* ((r-ms (scan-canon-uint line (fx+ pos 4) n 0 0))
+            (p1 (cdr r-ms)))
+       (if (or (fx< (car r-ms) 0) (not (eq-at-p line p1 n " ms (jobs=")))
+         nil
+         (let* ((r-jb (scan-canon-uint line (fx+ p1 10) n 0 0))
+                (p2 (cdr r-jb)))
+           (and (fx>= (car r-jb) 1) (eq-at-p line p2 n ")") (fx= (fx+ p2 1) n))))))))
+
+;; Parse a labeled check-lean-extraction summary line:
+;;   "[PASS] check-lean-extraction (targeted|all): <passed>/<total> checks passed..."
+;; Enforces token boundary (": " before <passed>) and exact suffix format.
+;; Returns (passed . total) on success, or (-1 . -1) when malformed.
+(def- parse-extraction-summary-line ((line str)) -> (pair i64 i64)
+  (let* ((n (len line))
+         (p-tgt "[PASS] check-lean-extraction (targeted): ")
+         (p-all "[PASS] check-lean-extraction (all): ")
+         (p0 (cond
+               ((s/starts-with line p-tgt) (len p-tgt))
+               ((s/starts-with line p-all) (len p-all))
+               (t -1))))
+    (if (fx< p0 0)
+      (cons -1 -1)
+      (let* ((r-pass (scan-canon-uint line p0 n 0 0))
+             (passed (car r-pass))
+             (p1 (cdr r-pass)))
+        (if (or (fx< passed 0) (fx>= p1 n) (not (fx= (byte line p1) 47)))
+          (cons -1 -1)
+          (let* ((r-tot (scan-canon-uint line (fx+ p1 1) n 0 0))
+                 (total (car r-tot))
+                 (p2 (cdr r-tot)))
+            (if (and (fx>= total 0)
+                     (eq-at-p line p2 n " checks passed")
+                     (summary-tail-ok-p line (fx+ p2 14) n))
+              (cons passed total)
+              (cons -1 -1))))))))
+
+;; True iff s equals one of the exact strings in xs.
+(def- str-mem-p ((s str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (str-mem-p s (cdr xs)))))
+
+;; True iff a non-summary line reports a failure, deferral, skip, bare CR, or stray summary.
+(def- bad-non-summary-line-p ((line str)) -> bool
+  (let ((lo (string-downcase line)))
+    (or (s/contains lo "[trust-defer]")
+        (s/contains lo "[skip]")
+        (s/contains lo "[fail]")
+        (s/contains lo "error:")
+        (s/contains lo "check-lean-extraction")
+        (s/contains lo "checks passed")
+        (s/contains lo "defmacro")
+        (s/contains lo "deferred")
+        (s/contains lo "skipped")
+        (s/contains lo "skipping")
+        (s/contains lo "\r"))))
+
+;; Scan output lines enforcing: exactly one valid labeled summary line with total > 0,
+;; passed == total, total >= min-checks, and zero disallowed deferral/skip/failure lines.
+(def- scan-summary-lines ((lines (list str)) (min-checks i64) (allowed-defers (list str))
+                          (seen i64)) -> bool
+  (if (null lines)
+    (fx= seen 1)
+    (let ((line (car lines)))
+      (cond
+        ((equal line "") (scan-summary-lines (cdr lines) min-checks allowed-defers seen))
+        ((s/starts-with line "[PASS] check-lean-extraction")
+         (let* ((pt (parse-extraction-summary-line line))
+                (passed (car pt))
+                (total (cdr pt)))
+           (if (and (fx= seen 0)
+                    (fx> total 0)
+                    (fx= passed total)
+                    (fx>= total min-checks))
+             (scan-summary-lines (cdr lines) min-checks allowed-defers (fx+ seen 1))
+             nil)))
+        ((str-mem-p line allowed-defers)
+         (scan-summary-lines (cdr lines) min-checks allowed-defers seen))
+        ((bad-non-summary-line-p line) nil)
+        (t (scan-summary-lines (cdr lines) min-checks allowed-defers seen))))))
+
+;; Verify check-lean-extraction output has an exact passing summary with total > 0,
+;; passed == total, total >= min-checks (requiring min-checks > 0), and no deferrals/skips
+;; outside allowed-defers.
+(def- extraction-summary-ok-with-defers-p ((out str) (min-checks i64)
+                                           (allowed-defers (list str))) -> bool
+  (and (fx> min-checks 0)
+       (scan-summary-lines (s/split-lines out) min-checks allowed-defers 0)))
+
+;; Verify check-lean-extraction output has an exact passing summary with total > 0,
+;; passed == total, total >= min-checks, and zero deferrals or skips.
+(def- extraction-summary-ok-p ((out str) (min-checks i64)) -> bool
+  (extraction-summary-ok-with-defers-p out min-checks nil))
+
+;; Build a canonical targeted summary line for unit regression tests.
+(def- mk-tgt-summary ((frac str) (tail str)) -> str
+  (cat "[PASS] check-lean-extraction (targeted): " frac " checks passed" tail "\n"))
+
+;; Unit regression tests for extraction-summary-ok-p (guards against "0/" matching "10/10").
+(def- run-summary-unit-checks ((fails i64)) -> i64 !io
+  (let* ((t10 (mk-tgt-summary "10/10" " in 13219 ms (jobs=16)"))
+         (t20 (mk-tgt-summary "20/20" " in 500 ms (jobs=4)"))
+         (t100 (cat "[PASS] check-lean-extraction (all): 100/100 checks passed"
+                    " in 900 ms (jobs=8)\n"))
+         (t1 (mk-tgt-summary "1/1" " in 0 ms (jobs=1)"))
+         (t10-short (mk-tgt-summary "10/10" ""))
+         (t00 (mk-tgt-summary "0/0" " in 0 ms (jobs=1)"))
+         (t910 (mk-tgt-summary "9/10" " in 50 ms (jobs=1)"))
+         (t010 (mk-tgt-summary "0/10" " in 50 ms (jobs=1)"))
+         (t1110 (mk-tgt-summary "11/10" " in 50 ms (jobs=1)"))
+         (t10100 (mk-tgt-summary "10/100" " in 50 ms (jobs=1)"))
+         (t0aff "[PASS] check-lean-extraction: 0 affected extraction checks (0 ms)\n")
+         (tfail "[FAIL] check-lean-extraction (targeted): 1 failure(s) out of 10\n")
+         (unlbl "10/10 checks passed in 50 ms (jobs=1)\n")
+         (nobnd "[PASS] check-lean-extraction (targeted):10/10 checks passed\n")
+         (mvc (mvc-cert-defer-line))
+         (dm-def "[TRUST-DEFER] db: candidate .aln defines (defmacro ...) (deferred)\n")
+         (skip-l "[SKIP] --verify-affected-lean: lean not found; skipping proof check\n")
+         (f1 (chk (and (extraction-summary-ok-p t10 2)
+                       (extraction-summary-ok-p t20 1)
+                       (extraction-summary-ok-p t100 1)
+                       (extraction-summary-ok-p t1 1)
+                       (extraction-summary-ok-p t10-short 1))
+               "summary helper accepts 10/10, 20/20, 100/100, and 1/1 passing aggregates"
+               fails))
+         (f2 (chk (and (not (extraction-summary-ok-p t00 1))
+                       (not (extraction-summary-ok-p t00 0))
+                       (not (extraction-summary-ok-p t10 0))
+                       (not (extraction-summary-ok-p t10 -1))
+                       (not (extraction-summary-ok-p t1 2))
+                       (not (extraction-summary-ok-p t0aff 1)))
+               "summary helper rejects 0/0, min-checks <= 0, below-minimum, and 0-affected"
+               f1))
+         (f3 (chk (and (not (extraction-summary-ok-p t910 1))
+                       (not (extraction-summary-ok-p t010 1))
+                       (not (extraction-summary-ok-p t1110 1))
+                       (not (extraction-summary-ok-p t10100 1))
+                       (not (extraction-summary-ok-p tfail 1))
+                       (not (extraction-summary-ok-p (cat "[FAIL] db: drifted\n" t10) 1)))
+               "summary helper rejects partial failures (9/10, 0/10, 11/10, 10/100, [FAIL])"
+               f2))
+         (f4 (chk (and (not (extraction-summary-ok-p (cat dm-def t10) 1))
+                       (not (extraction-summary-ok-p (cat mvc "\n" t10) 1))
+                       (not (extraction-summary-ok-p (cat skip-l t10) 1))
+                       (not (extraction-summary-ok-p
+                              (mk-tgt-summary "10/10" " (1 deferred)") 1)))
+               "summary helper rejects [TRUST-DEFER], [SKIP], and trailing deferral suffixes"
+               f3))
+         (f5 (chk (and (not (extraction-summary-ok-p "" 1))
+                       (not (extraction-summary-ok-p unlbl 1))
+                       (not (extraction-summary-ok-p nobnd 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "x10/10" "") 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "010/10" "") 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "10/010" "") 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "10/10/10" "") 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "10/" "") 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "/10" "") 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "+10/10" "") 1))
+                       (not (extraction-summary-ok-p
+                              (mk-tgt-summary "10/10" " in 50 ms (jobs=0)") 1))
+                       (not (extraction-summary-ok-p
+                              "[PASS] check-lean-extraction (other): 10/10 checks passed\n" 1))
+                       (not (extraction-summary-ok-p (cat t00 t10) 1))
+                       (not (extraction-summary-ok-p (cat t10 t10) 1)))
+               "summary helper rejects malformed, non-boundary, unlabeled, and dup summaries"
+               f4))
+         (t10-bare "[PASS] check-lean-extraction (targeted): 10/10 checks passed")
+         (lead-trunc " [PASS] check-lean-extraction (targeted): 10/")
+         (tab-trunc "\t[PASS] check-lean-extraction (targeted): 10/\n")
+         (lead-full (cat " " t10-bare))
+         (tab-full (cat "\t" t10-bare "\n"))
+         (f6 (chk (and (not (extraction-summary-ok-p (cat t10 lead-trunc) 1))
+                       (not (extraction-summary-ok-p (cat t10 lead-trunc "\n") 1))
+                       (not (extraction-summary-ok-p (cat t10 lead-trunc "\r\n") 1))
+                       (not (extraction-summary-ok-p (cat t10 tab-trunc) 1))
+                       (not (extraction-summary-ok-p lead-full 1))
+                       (not (extraction-summary-ok-p (cat lead-full "\n") 1))
+                       (not (extraction-summary-ok-p tab-full 1))
+                       (not (extraction-summary-ok-p (cat t10 lead-full "\n") 1))
+                       (not (extraction-summary-ok-p (mk-tgt-summary "10/10" " ") 1))
+                       (not (extraction-summary-ok-p
+                              (mk-tgt-summary "10/10" " in 50 ms (jobs=1) ") 1))
+                       (not (extraction-summary-ok-p (cat t10-bare " \r\n") 1))
+                       (not (extraction-summary-ok-p (cat t10-bare "\r") 1))
+                       (not (extraction-summary-ok-p
+                              (cat t10-bare " in 50 ms (jobs=1)\r") 1))
+                       (not (extraction-summary-ok-p (cat t10-bare "\r\r\n") 1)))
+               "summary helper rejects leading-ws/stray summary lines and trailing ws/CR" f5))
+         (allow (list mvc)))
+    (chk (and (extraction-summary-ok-with-defers-p (cat mvc "\n" t10) 2 allow)
+              (not (extraction-summary-ok-with-defers-p (cat mvc "\n" t10) 0 allow))
+              (not (extraction-summary-ok-with-defers-p (cat mvc "\n" t10) -1 allow))
+              (not (extraction-summary-ok-with-defers-p (cat mvc "\n" t00) 2 allow))
+              (not (extraction-summary-ok-with-defers-p (cat mvc "\n" dm-def t10) 2 allow))
+              (not (extraction-summary-ok-with-defers-p
+                     (cat "[TRUST-DEFER] mvc-privacy-cert: defines (defmacro ...)\n" t10)
+                     2 allow))
+              (not (extraction-summary-ok-with-defers-p (cat mvc "\n" skip-l t10) 2 allow)))
+      "summary helper allowlists exact cert-generator deferral while rejecting other deferrals"
+      f6)))
+
 ;; Round-5/6 One-Reader parity + trusted-diff defmacro tests (Opus H1):
 ;; pipe-quoted |defmacro|, string ";", inline comment defmacro, multiline import, mixed-case Check-Fake-Extraction.aln,
 ;; AlienOSModel.lean dep trigger, clean db/crypto zero-defer check, and live lib/db/types.aln drift fail-closed.
@@ -560,9 +790,10 @@
   (let* ((lib-dir (sh/path-join wt "lib"))
          (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
+         (f0 (run-summary-unit-checks fails))
          (f1 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/wasm_checked.aln"
                "(|defmacro| pipe-mac () 1)"
-               "One-Reader AST defers pipe-escaped (|defmacro| ...) in --trusted-mode" fails))
+               "One-Reader AST defers pipe-escaped (|defmacro| ...) in --trusted-mode" f0))
          (f2 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/wasm_checked.aln"
                "(def- _semi-s () -> str \";\") (defmacro after-semi-mac () 1)"
                "One-Reader AST defers (defmacro ...) after string literal containing ';'" f1))
@@ -600,9 +831,8 @@
                  (list "--files" "lib/db/types.aln" "--files" "lib/crypto_aes_ct.aln")))
          (cl-out (combined-out r-cl))
          (f7 (chk (and (fx= (at r-cl 0) 0)
-                       (not (s/contains cl-out "defmacro"))
-                       (s/contains cl-out "checks passed")
-                       (not (s/contains cl-out "0/")))
+                       (extraction-summary-ok-with-defers-p cl-out 2
+                         (list (mvc-cert-defer-line))))
                "clean tree in --trusted-mode runs db + crypto-aes-poly directly with 0 defmacro [TRUST-DEFER]s" f6))
          ;; Opus H1b: semantic drift in lib/db/types.aln FAILS CLOSED through check_pre_push --staged (NOT [TRUST-DEFER]!)
          (db-p (sh/path-join wt "lib/db/types.aln"))
