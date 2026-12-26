@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Expanded AArch64 peephole optimizations and R5 NEON media leaves (`src/be/a64/xa_be_a64_peep.aln`,
+  `src/be/a64/xa_be_a64_r5_leaf.aln`): shift/bitfield (`ubfm`/`sbfm`/`ubfx`/`sbfx`) + `tbz`/`tbnz` folding,
+  extended `cset`-gap fusion (`csinc`/`csinv`/`csneg`/`fcsel`/`cbz`/`tbz0`/`eor-bm`/`neg-r`), 12-bit
+  `movz`+ALU/compare & `csel` `xzr` folding, branchless PNG Paeth bpp=1, SWAR 5-insn JPEG 0xFF scan, and
+  NEON 8x8 `fdct8x8` transpose with `-1.04%` faster AArch64 `-O1` compile speed, `-288 B` compiler `.bss`,
+  `0` `f64-fma`, and `0` x86-64 template drift; verified by
+  `tests/multi_target/aarch64/a64_peep_r5_opt_test.aln`, `a64_peep_opt_test.aln` (`5200/5200` fuzz),
+  `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64 TV binding (68/68 tamper kills).
 - Proved 77 claims about decision rules of the [database](db.md), the [web framework](mvc.md), the [data warehouse](dw.md)
   and the compiler's capability check, over code extracted from the shipped sources. They cover in-doubt transactions,
   replica quorums, log frames, page slots, recovery targets, serializable isolation, redirects, session nonces,
