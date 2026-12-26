@@ -60,25 +60,17 @@
     `(let ((pe--p (m-parent ,m ,e)))
        (if (and (fx>= pe--p 0) (fx= (m-kind ,m pe--p) 1)) pe--p -1)))
   ;; True when element e passes tag/bloom prefilter (ft, fb) (skips m[e+7] load when fb == 0; zero imul/jo!).
-  (defmacro elem-pf? (m e ft fb)
-    `(and (or (fx= ,ft -3) (fx= (m-tag ,m ,e) ,ft))
-          (or (fx= ,fb 0) (bloom-has? (m-cls ,m ,e) ,fb))))
+  (defmacro elem-pf? (m e ft fb) `(and (or (fx= ,ft -3) (fx= (m-tag ,m ,e) ,ft)) (or (fx= ,fb 0) (bloom-has? (m-cls ,m ,e) ,fb))))
   ;; True when preloaded (tag, cls) passes tag/bloom prefilter (ft, fb).
-  (defmacro tc-pf? (tag cls ft fb)
-    `(and (or (fx= ,ft -3) (fx= ,tag ,ft))
-          (fx= (fxand ,cls ,fb) ,fb)))
+  (defmacro tc-pf? (tag cls ft fb) `(and (or (fx= ,ft -3) (fx= ,tag ,ft)) (fx= (fxand ,cls ,fb) ,fb)))
   ;; Returns the previous element sibling of e, or -1 (typed i64-vec-ref -> zero rt_b_at!).
-  (def- prev-elem ((m i64-vec) (e i64)) -> i64
-    (let ((p (m-prev m e))) (cond ((fx< p 0) -1) ((fx= (m-kind m p) 1) p) (t (prev-elem m p)))))
+  (def- prev-elem ((m i64-vec) (e i64)) -> i64 (let ((p (m-prev m e))) (cond ((fx< p 0) -1) ((fx= (m-kind m p) 1) p) (t (prev-elem m p)))))
   ;; Returns the next element sibling of e, or -1 (typed i64-vec-ref -> zero rt_b_at!).
-  (def- next-elem ((m i64-vec) (e i64)) -> i64
-    (let ((p (m-next m e))) (cond ((fx< p 0) -1) ((fx= (m-kind m p) 1) p) (t (next-elem m p)))))
+  (def- next-elem ((m i64-vec) (e i64)) -> i64 (let ((p (m-next m e))) (cond ((fx< p 0) -1) ((fx= (m-kind m p) 1) p) (t (next-elem m p)))))
   ;; Returns the first element child of e, or -1 (typed i64-vec-ref -> zero rt_b_at!).
-  (def- first-elem ((m i64-vec) (e i64)) -> i64
-    (let ((c (m-first m e))) (cond ((fx< c 0) -1) ((fx= (m-kind m c) 1) c) (t (next-elem m c)))))
+  (def- first-elem ((m i64-vec) (e i64)) -> i64 (let ((c (m-first m e))) (cond ((fx< c 0) -1) ((fx= (m-kind m c) 1) c) (t (next-elem m c)))))
   ;; True when bytes s[i..n) contain no NUL byte (prevents trailing-zero word collisions on escaped NUL selectors).
-  (def- no-zero? ((s str) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (and (not (fx= (byte s i) 0)) (no-zero? s (fx+ i 1) n))))
+  (def- no-zero? ((s str) (i i64) (n i64)) -> bool (or (fx>= i n) (and (not (fx= (byte s i) 0)) (no-zero? s (fx+ i 1) n))))
   ;; Packs 1..7 bytes of s (NUL allowed!) into an unboxed i64 fixnum (< 2^56) for 3-insn u64-and value compares.
   (def- word7-of-str ((s str)) -> i64
     (let ((n (len s)))
@@ -1018,6 +1010,10 @@
     `(and (fx= (u64-lo ,w0 15) 1)
           (or (fx= ,ft -3) (fx= (u64-bf ,w0 10 2097151) ,ft))
           (or (fx= ,fb 0) (bloom-has? (m-cls ,m ,p) ,fb))))
+  ;; Tag + class-bloom check on node p whose m[p] word w0 already passed kind==1 (avoids redundant m-kind check!).
+  (defmacro elem-w0-tf? (m p w0 ft fb)
+    `(and (or (fx= ,ft -3) (fx= (u64-bf ,w0 10 2097151) ,ft))
+          (or (fx= ,fb 0) (bloom-has? (m-cls ,m ,p) ,fb))))
   ;; Zero-alloc O(1)-stack flat combinator-chain matcher (typed BP param + class-w7-probe!).
   (def- flat-chain-step ((cx Ctx) (m i64-vec) (nbp BP) (cb i64) (trest (list BP)) (tcombs (list i64)) (e i64) (steps i64)) -> i64
     (case cb
@@ -1028,7 +1024,7 @@
                    ((not (fx= (u64-lo w0 15) 1)) (pk 3 steps))
                    ((and (not (null tcombs)) (not (fx= (car tcombs) 0)))
                     (flat-find-anc-det cx m nbp trest tcombs p need steps))
-                   ((and (elem-w0-pf? m p w0 (bp-ftag nbp) (bp-fbits nbp)) (bp-xs-ok? cx m nbp p))
+                   ((and (elem-w0-tf? m p w0 (bp-ftag nbp) (bp-fbits nbp)) (bp-xs-ok? cx m nbp p))
                     (if (null trest) (pk 0 (fx+ steps 1)) (flat-chain-match cx m trest tcombs p (fx+ steps 1))))
                    ((and (not (fx= need 0)) (not (bloom-has? (m-z m p) need))) (pk 3 (fx+ steps 1)))
                    (t (let ((p2 (m-parent m p)))
@@ -1036,7 +1032,7 @@
                           (let ((w2 (i64-vec-ref m p2)))
                             (cond
                               ((not (fx= (u64-lo w2 15) 1)) (pk 3 (fx+ steps 1)))
-                              ((and (elem-w0-pf? m p2 w2 (bp-ftag nbp) (bp-fbits nbp)) (bp-xs-ok? cx m nbp p2))
+                              ((and (elem-w0-tf? m p2 w2 (bp-ftag nbp) (bp-fbits nbp)) (bp-xs-ok? cx m nbp p2))
                                (if (null trest) (pk 0 (fx+ steps 2)) (flat-chain-match cx m trest tcombs p2 (fx+ steps 2))))
                               ((and (not (fx= need 0)) (not (bloom-has? (m-z m p2) need))) (pk 3 (fx+ steps 2)))
                               (t (let ((r (flat-find-anc cx m nbp (parent-elem m p2) need (fx+ steps 2))))
@@ -1560,7 +1556,7 @@
   ;; Typed-BP inline prefilter helper for scan-tidx-fast-go (zero out-of-line bp-ftag/bp-fbits calls!).
   (def- bp-mp-ok? ((m i64-vec) (mp i64) (pbp BP)) -> bool
     (and (fx>= mp 0) (elem-w0-pf? m mp (i64-vec-ref m mp) (bp-ftag pbp) (bp-fbits pbp))))
-  ;; Shared flat-chain evaluation macro for scan-tidx-fast-go & scan-tidx-go (zero code duplication, identical codegen!).
+  ;; Shared flat-chain evaluation macro for scan-tidx-fast-go & scan-tidx-go (hoisted pft/pfb/cb0 when available).
   (defmacro tidx-flat-step (recur-fn recur-pre)
     `(let ((cls (if (null xs) 0 (i64-vec-ref order (fx+ k 1)))))
        (cond
@@ -1581,8 +1577,7 @@
                         (npc (if (and (fx>= mp 0) (fx= (m-kind m mp) 1)) (fxor (fxshl mp 1) ok) -2)))
                    (if (fx> st (default-budget)) (values (cons -1 acc) st)
                      (,recur-fn ,@recur-pre npc prev (if (fx= ok 1) (cons e acc) acc) st)))))))
-         ((not (subj-xs-ok? cx s m xs cw cwm e cls))
-          (,recur-fn ,@recur-pre pc prev acc (fx+ steps 1)))
+         ((not (subj-xs-ok? cx s m xs cw cwm e cls)) (,recur-fn ,@recur-pre pc prev acc (fx+ steps 1)))
          (t (let* ((w (flat-chain-step cx m (car rest) (car combs) (cdr rest) (cdr combs) e (fx+ steps 1))) (st (pk-steps w)))
               (if (fx> st (default-budget)) (values (cons -1 acc) st)
                 (,recur-fn ,@recur-pre pc prev (if (fx= (pk-code w) 0) (cons e acc) acc) st)))))))
@@ -1926,8 +1921,7 @@
                      (all? (scan cx m cs order (fx+ k 3) end3 all? (cons e acc) (pk-steps w)))
                      (t (list e)))))))
   ;; Drops complex selectors where any compound requires a tag that does not occur in the document.
-  (def- drop-dead ((cs (list BC)) (acc (list BC))) -> (list BC)
-    (if (null cs) (reverse acc) (drop-dead (cdr cs) (if (bc-dead (car cs)) acc (cons (car cs) acc)))))
+  (def- drop-dead ((cs (list BC)) (acc (list BC))) -> (list BC) (if (null cs) (reverse acc) (drop-dead (cdr cs) (if (bc-dead (car cs)) acc (cons (car cs) acc)))))
   ;; Runs a parsed selector over element positions [from, end) of the document's L2-compact element index (stride 3).
   (def- run-query ((doc h/HtmlDoc) (sel cp/CssSelector) (scope i64) (from i64) (end i64) (all? bool)) -> (res/Result (list i64) str)
     (let ((live (drop-dead (bind-list doc (cp/cssselector-list sel) nil) nil)))
@@ -1940,20 +1934,15 @@
                                   (if (and (not (null r)) (fx< (car r) 0)) r (reverse r)))))))
           (if (and (not (null res-xs)) (fx< (car res-xs) 0)) (res/Err "css: query exceeded its work budget") (res/Ok res-xs))))))
   ;; Returns every element of doc matching sel, in document order.
-  (def css-select ((doc h/HtmlDoc) (sel cp/CssSelector)) -> (res/Result (list i64) str)
-    (run-query doc sel (h/html-root-element doc) 0 (fx/ (h/html-doc-order-len doc) 3) t))
+  (def css-select ((doc h/HtmlDoc) (sel cp/CssSelector)) -> (res/Result (list i64) str) (run-query doc sel (h/html-root-element doc) 0 (fx/ (h/html-doc-order-len doc) 3) t))
   ;; Returns the first matching element in document order, or -1.
   (def css-select-first ((doc h/HtmlDoc) (sel cp/CssSelector)) -> (res/Result i64 str)
-    (match (run-query doc sel (h/html-root-element doc) 0 (fx/ (h/html-doc-order-len doc) 3) nil)
-      ((res/Ok xs) (res/Ok (if (null xs) -1 (car xs)))) ((res/Err e) (res/Err e))))
+    (match (run-query doc sel (h/html-root-element doc) 0 (fx/ (h/html-doc-order-len doc) 3) nil) ((res/Ok xs) (res/Ok (if (null xs) -1 (car xs)))) ((res/Err e) (res/Err e))))
   ;; Returns the first position in the element order vector whose document index is at least k (binary search).
   (def- lower-bound ((m i64-vec) (order i64-vec) (lo i64) (hi i64) (k i64)) -> i64
-    (if (fx>= lo hi) lo
-      (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (fx< (d/nd-get m (fxshr (at order (fx* mid 3)) 20) idx) k) (lower-bound m order (fx+ mid 1) hi k) (lower-bound m order lo mid k)))))
+    (if (fx>= lo hi) lo (let ((mid (fxshr (fx+ lo hi) 1))) (if (fx< (d/nd-get m (fxshr (at order (fx* mid 3)) 20) idx) k) (lower-bound m order (fx+ mid 1) hi k) (lower-bound m order lo mid k)))))
   ;; Returns the first element node in preorder starting at cur, or -1 (skips compact text/comment nodes lacking idx).
-  (def- next-elem-pre ((m i64-vec) (cur i64)) -> i64
-    (cond ((fx< cur 0) -1) ((fx= (d/nd-kind m cur) 1) cur) (t (next-elem-pre m (pre-next m cur -1)))))
+  (def- next-elem-pre ((m i64-vec) (cur i64)) -> i64 (cond ((fx< cur 0) -1) ((fx= (d/nd-kind m cur) 1) cur) (t (next-elem-pre m (pre-next m cur -1)))))
   ;; Returns the matching descendants of node (querySelectorAll on an element; :scope is node).
   (def css-select-within ((doc h/HtmlDoc) (handle int) (sel cp/CssSelector)) -> (res/Result (list i64) str)
     (if (not (and (fixnump handle) (h/html-node? doc handle))) (res/Err "css: invalid node handle")
@@ -1965,23 +1954,17 @@
                  (end (if (fx< after 0) n (lower-bound m order 0 n (d/nd-get m after idx)))))
             (run-query doc sel node start end t))))))
   ;; Parses selector and returns every matching element in document order.
-  (def css-query-all ((doc h/HtmlDoc) (selector str)) -> (res/Result (list i64) str)
-    (match (cp/css-parse-selector selector) ((res/Ok sel) (css-select doc sel)) ((res/Err e) (res/Err e))))
+  (def css-query-all ((doc h/HtmlDoc) (selector str)) -> (res/Result (list i64) str) (match (cp/css-parse-selector selector) ((res/Ok sel) (css-select doc sel)) ((res/Err e) (res/Err e))))
   ;; Parses selector and returns the first matching element, or -1.
-  (def css-query-one ((doc h/HtmlDoc) (selector str)) -> (res/Result i64 str)
-    (match (cp/css-parse-selector selector) ((res/Ok sel) (css-select-first doc sel)) ((res/Err e) (res/Err e))))
+  (def css-query-one ((doc h/HtmlDoc) (selector str)) -> (res/Result i64 str) (match (cp/css-parse-selector selector) ((res/Ok sel) (css-select-first doc sel)) ((res/Err e) (res/Err e))))
   ;; True when element node matches the parsed selector.
   (def css-matches-compiled? ((doc h/HtmlDoc) (handle int) (sel cp/CssSelector)) -> bool
     (let ((node (if (and (fixnump handle) (h/html-node? doc handle)) handle -1)))
-      (and (fx>= node 0)
-           (fx= (d/nd-kind (h/html-doc-mem doc) node) 1)
-           (let* ((cs (bind-list doc (cp/cssselector-list sel) nil))
-                  (cx (query-ctx doc sel cs (h/html-root-element doc)))
+      (and (fx>= node 0) (fx= (d/nd-kind (h/html-doc-mem doc) node) 1)
+           (let* ((cs (bind-list doc (cp/cssselector-list sel) nil)) (cx (query-ctx doc sel cs (h/html-root-element doc)))
                   (w (list-match cx (ctx-m cx) cs node 0)))
              (and (fx= (pk-code w) 1) (fx<= (pk-steps w) (default-budget)))))))
   ;; True when element node matches selector (false for invalid selectors).
-  (def css-matches? ((doc h/HtmlDoc) (node int) (selector str)) -> bool
-    (match (cp/css-parse-selector selector) ((res/Ok sel) (css-matches-compiled? doc node sel)) ((res/Err _) nil)))
+  (def css-matches? ((doc h/HtmlDoc) (node int) (selector str)) -> bool (match (cp/css-parse-selector selector) ((res/Ok sel) (css-matches-compiled? doc node sel)) ((res/Err _) nil)))
   ;; Returns the (a b c) specificity of each selector in a list.
-  (def css-specificity ((selector str)) -> (res/Result (list (list i64)) str)
-    (match (cp/css-parse-selector selector) ((res/Ok sel) (res/Ok (cp/css-selector-specificity sel))) ((res/Err e) (res/Err e)))))
+  (def css-specificity ((selector str)) -> (res/Result (list (list i64)) str) (match (cp/css-parse-selector selector) ((res/Ok sel) (res/Ok (cp/css-selector-specificity sel))) ((res/Err e) (res/Err e)))))

@@ -35,8 +35,7 @@
     (hits (list HitEntry)))
   ;; Re-export BitmapAsset from browser.bitmap_types (100% type-identical, zero external API churn).
   (type BitmapAsset bt/BitmapAsset)
-  (def make-bitmapasset ((asset-id i64) (owner-dom str) (owner-gen i64) (w i64) (h i64) (rgba u8-vec)) -> BitmapAsset
-    (bt/make-bitmapasset asset-id owner-dom owner-gen w h rgba))
+  (def make-bitmapasset ((asset-id i64) (owner-dom str) (owner-gen i64) (w i64) (h i64) (rgba u8-vec)) -> BitmapAsset (bt/make-bitmapasset asset-id owner-dom owner-gen w h rgba))
   (def bitmapasset-p ((v BitmapAsset)) -> bool (bt/bitmapasset-p v))
   (def bitmapasset-asset-id ((v BitmapAsset)) -> i64 (bt/bitmapasset-asset-id v))
   (def bitmapasset-owner-dom ((v BitmapAsset)) -> str (bt/bitmapasset-owner-dom v))
@@ -45,20 +44,11 @@
   (def bitmapasset-h ((v BitmapAsset)) -> i64 (bt/bitmapasset-h v))
   (def bitmapasset-rgba ((v BitmapAsset)) -> u8-vec (bt/bitmapasset-rgba v))
   ;; Internal Okasaki two-list FIFO queue representation backing GlyphCache for O(1) amortized enqueue and eviction.
-  (struct GlyphCacheRec (entries (map str str)) (front (list str)) (back (list str)) (bytes i64) (max-entries i64)
-    (max-bytes i64))
-  ;; Owner-namespaced full-SHA-256 bounded FIFO glyph cache.
+  (struct GlyphCacheRec (entries (map str str)) (front (list str)) (back (list str)) (bytes i64) (max-entries i64) (max-bytes i64))
   (type GlyphCache GlyphCacheRec)
-  ;; Construct empty bounded FIFO glyph cache from BrowserLimits.
-  (def glyph-cache-new ((limits lim/BrowserLimits)) -> GlyphCache (let ((l (lim/browser-clamp-limits limits)))
-      (make-glyphcacherec (map) nil nil 0 (lim/browserlimits-max-glyph-cache-entries l)
-                          (lim/browserlimits-max-glyph-cache-bytes l))))
-  ;; Build full-SHA-256 owner-namespaced cache key (prevents cross-origin cache collisions & probes).
-  (def- glyph-key ((owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> str
-    (cat (cat (cat (cat (cat (cat (cat (cat owner-dom "|") (str owner-gen)) "|") font-sha256) "|") (str cp)) "|") (str size-q4)))
-  ;; Look up cached glyph payload bytes, or nil on miss.
-  (def glyph-cache-lookup ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> (? str)
-    (get-or (glyphcacherec-entries gc) (glyph-key owner-dom owner-gen font-sha256 cp size-q4) nil))
+  (def glyph-cache-new ((limits lim/BrowserLimits)) -> GlyphCache (let ((l (lim/browser-clamp-limits limits))) (make-glyphcacherec (map) nil nil 0 (lim/browserlimits-max-glyph-cache-entries l) (lim/browserlimits-max-glyph-cache-bytes l))))
+  (def- glyph-key ((owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> str (cat (cat (cat (cat (cat (cat (cat (cat owner-dom "|") (str owner-gen)) "|") font-sha256) "|") (str cp)) "|") (str size-q4)))
+  (def glyph-cache-lookup ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> (? str) (get-or (glyphcacherec-entries gc) (glyph-key owner-dom owner-gen font-sha256 cp size-q4) nil))
   ;; Evict oldest FIFO entries from the two-list queue until cache fits within max-entries and max-bytes.
   (def- glyph-evict-loop ((entries (map str str)) (front (list str)) (back (list str)) (bytes i64)
                           (need-bytes i64) (max-e i64) (max-b i64)) -> (tuple (map str str) (list str) (list str) i64) (cond
@@ -380,14 +370,15 @@
                              (acc (list BandText))) -> (values (list BandText) (list DisplayCmd))
     (let ((inset (if (and has-bdr (fx< rad 1)) 1 rad)))
       (collect-card-texts-go cmds x0 y0 x1 y1 (fx+ x0 inset) (fx- x1 inset) acc)))
-  ;; Check whether `(car cmds)` is an exact 1px opaque DStrokeRect matching `(x0, y0, x1, y1)`.
-  (def- match-card-stroke ((cmds (list DisplayCmd)) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> (values bool i64 (list DisplayCmd))
+  ;; Check whether `(car cmds)` is an exact 1px opaque DStrokeRect matching card rect `prc` / `(x0, y0, x1, y1)` (fast pointer-eq `src == prc` skips 4 rectq4 + 2 q4-end calls!).
+  (def- match-card-stroke ((cmds (list DisplayCmd)) (prc lay/RectQ4) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> (values bool i64 (list DisplayCmd))
     (if (null cmds) (values nil 0 nil) (match (car cmds) ((DStrokeRect rc bw rgba)
-         (let* ((sx0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (sy0 (fxshr (q4c (lay/rectq4-y rc)) 4))
-                (sx1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
-                (sy1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                (bwp (let ((v (fxshr (fx+ (q4c bw) 15) 4))) (if (fx< v 1) 1 v))))
-           (if (and (fx= bwp 1) (fx= (fxand rgba 255) 255) (fx= sx0 x0) (fx= sy0 y0) (fx= sx1 x1) (fx= sy1 y1))
+         (let ((bwp (let ((v (fxshr (fx+ (q4c bw) 15) 4))) (if (fx< v 1) 1 v))))
+           (if (and (fx= bwp 1) (fx= (fxand rgba 255) 255)
+                    (or (eq rc prc)
+                        (and (fx= (fxshr (q4c (lay/rectq4-x rc)) 4) x0) (fx= (fxshr (q4c (lay/rectq4-y rc)) 4) y0)
+                             (fx= (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4) x1)
+                             (fx= (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4) y1))))
              (values t rgba (cdr cmds)) (values nil 0 cmds)))) (_ (values nil 0 cmds)))))
   ;; Collect subsequent sibling cards on the exact same horizontal band `(y0, y1, rad, fill, has-bdr, bdr)`.
   (def- scan-band-siblings ((cmds (list DisplayCmd)) (y0 i64) (y1 i64) (rad i64) (fill i64)
@@ -397,11 +388,11 @@
     (if (null cmds) (values (reverse spans) (reverse texts) nil)
       (match (car cmds)
         ((DFillRoundedRect rc rad0 rgba)
-         (let* ((ny0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (ny1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4))
-                (nx0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (nx1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
+         (let* ((ry (lay/rectq4-y rc)) (ny0 (fxshr (q4c ry) 4)) (ny1 (fxshr (q4-end ry (lay/rectq4-h rc)) 4))
+                (rx (lay/rectq4-x rc)) (nx0 (fxshr (q4c rx) 4)) (nx1 (fxshr (q4-end rx (lay/rectq4-w rc)) 4))
                 (nrad (clamp-rad rad0 (fx- nx1 nx0) (fx- ny1 ny0))))
            (if (and (fx= ny0 y0) (fx= ny1 y1) (fx= nrad rad) (fx= rgba fill) (fx>= nx0 prev-x1) (fx< nx0 nx1))
-             (bind ((shas bool) (sbdr i64) (after-st (list DisplayCmd))) (match-card-stroke (cdr cmds) nx0 ny0 nx1 ny1)
+             (bind ((shas bool) (sbdr i64) (after-st (list DisplayCmd))) (match-card-stroke (cdr cmds) rc nx0 ny0 nx1 ny1)
                (if (and (if has-bdr shas (not shas)) (or (not has-bdr) (fx= sbdr bdr)))
                  (bind ((texts1 (list BandText)) (after-tx (list DisplayCmd)))
                    (collect-card-texts after-st nx0 ny0 nx1 ny1 rad has-bdr texts)
@@ -415,26 +406,24 @@
                   (fxor (fxshl (fxand (fxshr rgba 16) 255) 8)
                     (fxor (fxshl (fxand (fxshr rgba 8) 255) 16) 4278190080)))))
       (fxor (fxshl (fx- fg32 4294967296) 32) fg32)))
-  ;; Direct inline sc=2 opaque 3x5 text blitter for `[i .. n)`: single loop over chars & 5 rows so `xa-air-pwf` hoists
-  ;; the `!u8-vec` ownership probe ONCE per string instead of once per glyph row.
+  ;; Direct inline sc=2 opaque 3x5 text blitter for `[i .. n)`: 11-param bottom-up loop (`m -> m>>3`, zero `sh` / zero variable shift!)
+  ;; keeps single-loop `xa-air-pwf` ownership hoisting and skips empty top rows on lowercase letters with zero extra branches.
   (def- draw-sc2-u64-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (lut i64-vec)
-                            (fg64 i64) (txt str) (i i64) (n i64) (m i64) (sh i64) (row-off i64)) -> !u8-vec
-    (cond
-      ((fx< sh 0)
-       (if (fx>= i n) buf
-         (let* ((ch (byte txt i)) (nm (if (fx< ch 128) (i64-vec-ref lut ch) 11114)))
-           (if (fx= nm 0)
-             (draw-sc2-u64-loop! buf (fx+ base 32) stride s2 lut fg64 txt (fx+ i 1) n 0 -1 0)
-             (draw-sc2-u64-loop! buf (fx+ base 32) stride s2 lut fg64 txt (fx+ i 1) n nm 12 base)))))
-      (t
-       (let* ((pat (fxand (fxshr m sh) 7))
-              ((b1 !u8-vec) (if (fx= (fxand pat 4) 0) buf
-                              (u8-vec-set-u64 (u8-vec-set-u64 buf row-off fg64) (fx+ row-off stride) fg64)))
-              ((b2 !u8-vec) (if (fx= (fxand pat 2) 0) b1
-                              (u8-vec-set-u64 (u8-vec-set-u64 b1 (fx+ row-off 8) fg64) (fx+ (fx+ row-off 8) stride) fg64)))
-              ((b3 !u8-vec) (if (fx= (fxand pat 1) 0) b2
-                              (u8-vec-set-u64 (u8-vec-set-u64 b2 (fx+ row-off 16) fg64) (fx+ (fx+ row-off 16) stride) fg64))))
-         (draw-sc2-u64-loop! b3 base stride s2 lut fg64 txt i n m (fx- sh 3) (fx+ row-off s2))))))
+                            (fg64 i64) (txt str) (i i64) (n i64) (m i64) (row-off i64)) -> !u8-vec
+    (if (fx= m 0)
+      (if (fx>= i n) buf
+        (let* ((ch (byte txt i)) (nm (fxand (if (fx< ch 128) (i64-vec-ref lut ch) 11114) 32767)))
+          (if (fx= nm 0)
+            (draw-sc2-u64-loop! buf (fx+ base 32) stride s2 lut fg64 txt (fx+ i 1) n 0 0)
+            (draw-sc2-u64-loop! buf (fx+ base 32) stride s2 lut fg64 txt (fx+ i 1) n nm (fx+ base (fxshl s2 2))))))
+      (let* ((pat (fxand m 7))
+             ((b1 !u8-vec) (if (fx= (fxand pat 4) 0) buf
+                             (u8-vec-set-u64 (u8-vec-set-u64 buf row-off fg64) (fx+ row-off stride) fg64)))
+             ((b2 !u8-vec) (if (fx= (fxand pat 2) 0) b1
+                             (u8-vec-set-u64 (u8-vec-set-u64 b1 (fx+ row-off 8) fg64) (fx+ (fx+ row-off 8) stride) fg64)))
+             ((b3 !u8-vec) (if (fx= (fxand pat 1) 0) b2
+                             (u8-vec-set-u64 (u8-vec-set-u64 b2 (fx+ row-off 16) fg64) (fx+ (fx+ row-off 16) stride) fg64))))
+        (draw-sc2-u64-loop! b3 base stride s2 lut fg64 txt i n (fxshr m 3) (fx- row-off s2)))))
   ;; Bounds-checked entry for `draw-sc2-u64-loop!` over substring `[i0 .. i1)` at pixel `(xp, y0)`.
   (def- draw-sc2-u64-range! ((buf !u8-vec) (w i64) (lut i64-vec) (rgba i64) (txt str) (i0 i64) (i1 i64) (xp i64) (y0 i64)) -> !u8-vec
     (let ((cnt (fx- i1 i0)) (blen (u8-vec-len buf)))
@@ -442,7 +431,7 @@
               (fx< xp 0) (fx< y0 0) (fx> (fx- (fxshl cnt 3) 2) (fx- w xp))
               (fx> (fxshl (fx* (fx+ y0 10) w) 2) blen)) buf
         (let ((stride (fxshl w 2)))
-          (draw-sc2-u64-loop! buf (fxshl (fx+ (fx* y0 w) xp) 2) stride (fxshl stride 1) lut (pack-opaque-u64 rgba) txt i0 i1 0 -1 0)))))
+          (draw-sc2-u64-loop! buf (fxshl (fx+ (fx* y0 w) xp) 2) stride (fxshl stride 1) lut (pack-opaque-u64 rgba) txt i0 i1 0 0)))))
   ;; Pre-warm non-sc2 span registers for a band's text list in one bounded pass (sc=2 uses zero-alloc inline u64 / RunEnt).
   (def- warm-band-text-pr-go ((ts (list BandText)) (pr fx/PaintReg) (rem i64)) -> fx/PaintReg
     (if (or (null ts) (fx<= rem 0)) pr
@@ -451,19 +440,20 @@
           (fx/prep-text-spans-reg pr s1 rgba 0)
           (warm-band-text-pr-go (cdr ts) pr (fx- rem 1))))))
   ;; Cached pre-rasterized sc=2 text run: 10 doubled RGBA scanlines (`rb * 10` bytes) for 1-call `u8-vec-blit-2d`.
-  ;; `pfx?` marks a shared-prefix entry (returns immediately on prefix match without scanning for exact duplicates).
   (struct RunEnt (txt str) (fg i64) (bg i64) (rb i64) (pix u8-vec) (pfx? bool))
-  ;; Find an exact or prefix cached text run matching `txt` and colors (pointer-eq & first-byte fast filter before fg/bg checks!).
+  ;; Find an exact or prefix cached text run matching `txt` and colors (pointer-eq, first-byte filter, inline 4..5B prefix check!).
   (def- run-find-go ((rs (list RunEnt)) (txt str) (tl i64) (b0 i64) (fg i64) (bg i64)) -> (? RunEnt)
     (if (null rs) nil
       (let* ((e (car rs)) (et (runent-txt e)))
         (cond
           ((eq et txt) (if (and (fx= (runent-fg e) fg) (fx= (runent-bg e) bg)) e (run-find-go (cdr rs) txt tl b0 fg bg)))
-          ((not (fx= (byte et 0) b0)) (run-find-go (cdr rs) txt tl b0 fg bg))
-          ((or (not (fx= (runent-fg e) fg)) (not (fx= (runent-bg e) bg))) (run-find-go (cdr rs) txt tl b0 fg bg))
+          ((or (not (fx= (byte et 0) b0)) (not (fx= (runent-fg e) fg)) (not (fx= (runent-bg e) bg))) (run-find-go (cdr rs) txt tl b0 fg bg))
           ((let ((el (len et)))
              (or (and (fx= el tl) (string-eq-at et 0 txt))
-                 (and (runent-pfx? e) (fx< el tl) (string-eq-at txt 0 et)))) e)
+                 (and (runent-pfx? e) (fx< el tl)
+                      (cond ((and (fx= el 5) (fx>= tl 5)) (and (fx= (bytes-u32-at txt 0) (bytes-u32-at et 0)) (fx= (byte txt 4) (byte et 4))))
+                            ((and (fx= el 4) (fx>= tl 4)) (fx= (bytes-u32-at txt 0) (bytes-u32-at et 0)))
+                            (t (string-eq-at txt 0 et)))))) e)
           (t (run-find-go (cdr rs) txt tl b0 fg bg))))))
   ;; Look up an exact or prefix cached text run matching `txt` and colors, or nil.
   (def- run-find ((rs (list RunEnt)) (txt str) (fg i64) (bg i64)) -> (? RunEnt)
@@ -474,7 +464,7 @@
            ((v0 !u8-vec) (u8-vec-make (fx* rb 10) 0))
            ((v1 !u8-vec) (u8-vec-copy-str-2d v0 0 rb 10 (pb/make-solid-span rw bg)))
            (lut1 (if (fx= (i64-vec-len lut) 128) lut (ga/make-glyph3x5-lut)))
-           ((v u8-vec) (draw-sc2-u64-loop! v1 0 rb (fxshl rb 1) lut1 (pack-opaque-u64 fg) txt 0 n 0 -1 0)))
+           ((v u8-vec) (draw-sc2-u64-loop! v1 0 rb (fxshl rb 1) lut1 (pack-opaque-u64 fg) txt 0 n 0 0)))
       (make-runent txt fg bg rb v pfx?)))
   ;; True when band text `bt` lies fully inside its card interior and the clip as an opaque sc=2 run.
   (def- run-eligible? ((bt BandText) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (by0 i64) (by1 i64)) -> bool
@@ -551,11 +541,11 @@
                   (stride (fxshl w 2)) (base (fxshl (fx+ (fx* y0 w) xp) 2))
                   ((b2 !u8-vec)
                    (if (null rhit)
-                     (draw-sc2-u64-loop! buf base stride (fxshl stride 1) lut (pack-opaque-u64 rgba) txt 0 tlen 0 -1 0)
+                     (draw-sc2-u64-loop! buf base stride (fxshl stride 1) lut (pack-opaque-u64 rgba) txt 0 tlen 0 0)
                      (let* ((pl (len (runent-txt rhit)))
                             ((b1 !u8-vec) (draw-run-ent! buf base stride rhit)))
                        (if (fx< pl tlen)
-                         (draw-sc2-u64-loop! b1 (fx+ base (fxshl pl 5)) stride (fxshl stride 1) lut (pack-opaque-u64 rgba) txt pl tlen 0 -1 0)
+                         (draw-sc2-u64-loop! b1 (fx+ base (fxshl pl 5)) stride (fxshl stride 1) lut (pack-opaque-u64 rgba) txt pl tlen 0 0)
                          b1)))))
              (draw-band-texts! (cdr ts) b2 w h clip cx0 cy0 cx1 cy1 by0 by1 lut fill tk tsp1 tsp2 tsp3 bx0 nby0 runs)))
           (t (let* ((sc-b (fxshl s1 2)) (key (fxor (fxshl rgba 4) s1))
@@ -608,7 +598,7 @@
              (let* ((x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
                     (rw (fx- x1 x0)) (rh (fx- y1 y0)) (rad (clamp-rad rad0 rw rh)))
                (if (and (fx>= y0 cleared-y) (fx= (fxand fill 255) 255) (fx> rw 0) (fx> rh 0) (fx<= rad 15))
-                 (bind ((has-bdr bool) (bdr i64) (after-st (list DisplayCmd))) (match-card-stroke (cdr cmds) x0 y0 x1 y1)
+                 (bind ((has-bdr bool) (bdr i64) (after-st (list DisplayCmd))) (match-card-stroke (cdr cmds) rc x0 y0 x1 y1)
                    (bind ((t0 (list BandText)) (after-tx (list DisplayCmd))) (collect-card-texts after-st x0 y0 x1 y1 rad has-bdr nil)
                      (bind ((spans (list pb/BandSpan)) (texts (list BandText)) (rest-cmds (list DisplayCmd)))
                        (scan-band-siblings after-tx y0 y1 rad fill has-bdr bdr x1 (list (pb/make-bandspan x0 x1)) t0)
@@ -796,7 +786,7 @@
                 (x0 (fxshr (q4c (lay/rectq4-x rc)) 4)) (x1 (fxshr (q4-end (lay/rectq4-x rc) (lay/rectq4-w rc)) 4))
                 (rw (fx- x1 x0)) (rh (fx- y1 y0)) (rad (clamp-rad rad0 rw rh)))
            (if (and (fx< y0 cy1) (fx> y1 cy0) (fx= (fxand fill 255) 255) (fx> rw 0) (fx> rh 0) (fx<= rad 15))
-             (bind ((has-bdr bool) (bdr i64) (after-st (list DisplayCmd))) (match-card-stroke (cdr cmds) x0 y0 x1 y1)
+             (bind ((has-bdr bool) (bdr i64) (after-st (list DisplayCmd))) (match-card-stroke (cdr cmds) rc x0 y0 x1 y1)
                (bind ((t0 (list BandText)) (after-tx (list DisplayCmd))) (collect-card-texts after-st x0 y0 x1 y1 rad has-bdr nil)
                  (bind ((spans (list pb/BandSpan)) (_t (list BandText)) (_r (list DisplayCmd)))
                    (scan-band-siblings after-tx y0 y1 rad fill has-bdr bdr x1 (list (pb/make-bandspan x0 x1)) t0)
