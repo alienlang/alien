@@ -143,6 +143,7 @@
       "tests/compiler/inlining/w13c_wproof_airl_test.aln" "tests/compiler/codegen/w13c_abi_entry_test.aln"
       "tests/compiler/codegen/w13b_layout_sites_test.aln" "tests/multi_target/codegen/w13b_mv_f64_abi_test.aln"
       "tests/multi_target/aarch64/w13a_csp_targets_test.aln" "tests/multi_target/aarch64/a64_neon_autovec_test.aln"
+      "tests/multi_target/aarch64/a64_neon_opt_test.aln"
       "tests/multi_target/aarch64/a64_scalar_codegen_test.aln"
       "tests/multi_target/aarch64/a64_w2a_bugfix_test.aln"
       "tests/multi_target/aarch64/a64_neon_runtime_test.aln"

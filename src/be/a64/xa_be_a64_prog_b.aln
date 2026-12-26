@@ -2883,12 +2883,12 @@
       (->> a0
         (xa-rev-prepend '((mov-rr 9 0) (movz 0 1 0) (cbz 9 ".La_md_ret") (lbl ".La_md_env") (ldr-x 10 9 0) (add-i 9 9 8) (cbz 10 ".La_md_aux") (movz 11 0 0) (lbl ".La_md_cmp") (ldr-b 12 10 0) (ldr-rb 13 31 11 0) (cmp-r 12 13) (bcond "ne" ".La_md_env") (cbz 13 ".La_md_ret") (add-i 10 10 1) (add-i 11 11 1) (cmp-i 11 20) (bcond "lo" ".La_md_cmp") (b ".La_md_ret") (lbl ".La_md_aux") (ldr-x 10 9 0) (ldr-x 11 9 8) (add-i 9 9 16) (cbz 10 ".La_md_ret") (cmp-i 10 16) (bcond "ne" ".La_md_aux") (tbz 11 1 ".La_md_ret") (movz 0 5 0) (tbz 11 4 ".La_md_ret") (movz 0 7 0) (lbl ".La_md_ret") (add-i 31 31 32) (ret)))))))
 
-;; Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
-(def- xa-a64md-crc-fold-mem (acc v kv off)
+;; Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with preloaded `mv`.
+(def- xa-a64md-crc-fold-vec (acc v kv mv)
   (->> acc
-    (xa-cl4 'v-pmull 4 v kv) (xa-cl4 'v-pmull2 6 v kv) (xa-cl4 'ldr-q 7 1 off)
+    (xa-cl4 'v-pmull 4 v kv) (xa-cl4 'v-pmull2 6 v kv)
     (xa-cl4 'v-eor v 4 6)
-    (xa-cl4 'v-eor v v 7)))
+    (xa-cl4 'v-eor v v mv)))
 
 ;; Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
 (def- xa-a64md-crc-fold-reg (acc src dst kv)
@@ -2897,12 +2897,13 @@
     (xa-cl4 'v-eor dst dst 7)))
 
 ;; Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
-;; 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
+;; 4-way 64-byte PMULL/PMULL2 folding (`ldp-q` paired loads, >= 64B) or short 16-byte fold (16..48B) + Barrett reduction.
 (def- xa-a64md-crc32-ieee-ir (lbl)
   (let* ((a0 (->> (list (list 'lbl lbl))
-               (xa-rev-prepend '((cmp-i 2 64) (bcond "lo" ".La_crc_short") (ldr-q 0 1 0) (ldr-q 1 1 16) (ldr-q 2 1 32) (ldr-q 3 1 48) (mvn-r 0 0) (ubfm 0 0 0 31) (fmov-dx 4 0) (v-eor 0 0 4) (add-i 1 1 64) (sub-i 2 2 64) (cmp-i 2 64) (bcond "lo" ".La_crc_f4")))))
-         (a1 (cons '(lbl ".La_crc_lp64") (xa-a64md-load-q a0 5 5708721108 7631803798)))
-         (a2 (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem (xa-a64md-crc-fold-mem a1 0 5 0) 1 5 16) 2 5 32) 3 5 48))
+               (xa-rev-prepend '((cmp-i 2 64) (bcond "lo" ".La_crc_short") (ldp-q-off 0 1 1 0) (ldp-q-off 2 3 1 2) (mvn-r 0 0) (ubfm 0 0 0 31) (fmov-dx 4 0) (v-eor 0 0 4) (add-i 1 1 64) (sub-i 2 2 64) (cmp-i 2 64) (bcond "lo" ".La_crc_f4")))))
+         (a1 (->> (xa-a64md-load-q a0 5 5708721108 7631803798)
+               (xa-rev-prepend '((lbl ".La_crc_lp64") (ldp-q-off 7 16 1 0) (ldp-q-off 17 18 1 2)))))
+         (a2 (xa-a64md-crc-fold-vec (xa-a64md-crc-fold-vec (xa-a64md-crc-fold-vec (xa-a64md-crc-fold-vec a1 0 5 7) 1 5 16) 2 5 17) 3 5 18))
          (a3 (xa-a64md-load-q
                (->> a2 (xa-rev-prepend '((add-i 1 1 64) (sub-i 2 2 64) (cmp-i 2 64) (bcond "hs" ".La_crc_lp64") (lbl ".La_crc_f4"))))
                6 6259578832 3433693342))
@@ -2920,14 +2921,19 @@
         (xa-rev-prepend '((v-mov 4 3) (v-and b16 3 3 19) (v-pmull 3 3 5) (v-and b16 3 3 19) (v-pmull 3 3 6) (v-eor 3 3 4) (v-umov-d 0 3 0) (ubfm 0 0 32 63) (mvn-r 0 0) (ubfm 0 0 0 31) (ret)))))))
 
 ;; Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
-;; Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
-(def- xa-a64md-adler32-ir (lbl)
+;; 2x-unrolled 32B/iter (`ldp-q`) + 16B tail NEON loop (compact 16B/iter loop when `os-p` for strictly smaller `-Os`).
+(def- xa-a64md-adler32-ir (lbl os-p)
   (let* ((a0 (xa-a64md-load-q (list (list 'lbl lbl)) 4 71777214294589695 71777214294589695))
          (a1 (xa-a64md-load-q a0 5 2814801307631632 562967133683720))
-         (a2 (xa-a64md-load-q a1 6 2533322035888143 281487861940231)))
+         (a2 (xa-a64md-load-q a1 6 2533322035888143 281487861940231))
+         (body (if os-p
+                 '((lbl ".La_adl_in") (ldr-q 3 1 0) (v-add s4 2 2 0) (v-and b16 7 3 4) (v-ushr h8 16 3 8) (v-add h8 17 7 16) (v-saddlp-s4 17 17) (v-add s4 0 0 17) (v-mul h8 18 7 5) (v-mla h8 18 16 6) (v-saddlp-s4 18 18) (v-add s4 1 1 18) (add-i 1 1 16) (sub-i 6 6 1) (cbnz 6 ".La_adl_in"))
+                 '((cmp-i 6 2) (bcond "lo" ".La_adl_t") (lbl ".La_adl_in2") (ldp-q-off 3 19 1 0) (v-add s4 2 2 0) (v-and b16 7 3 4) (v-ushr h8 16 3 8) (v-and b16 20 19 4) (v-ushr h8 21 19 8) (v-add h8 17 7 16) (v-add h8 22 20 21) (v-saddlp-s4 17 17) (v-saddlp-s4 22 22) (v-add s4 0 0 17) (v-add s4 2 2 0) (v-add s4 0 0 22) (v-mul h8 18 7 5) (v-mul h8 20 20 5) (v-mla h8 18 16 6) (v-mla h8 20 21 6) (v-saddlp-s4 18 18) (v-saddlp-s4 20 20) (v-add s4 1 1 18) (v-add s4 1 1 20) (add-i 1 1 32) (sub-i 6 6 2) (cmp-i 6 2) (bcond "hs" ".La_adl_in2") (lbl ".La_adl_t") (cbz 6 ".La_adl_fin") (ldr-q 3 1 0) (v-add s4 2 2 0) (v-and b16 7 3 4) (v-ushr h8 16 3 8) (v-add h8 17 7 16) (v-saddlp-s4 17 17) (v-add s4 0 0 17) (v-mul h8 18 7 5) (v-mla h8 18 16 6) (v-saddlp-s4 18 18) (v-add s4 1 1 18) (add-i 1 1 16) (lbl ".La_adl_fin")))))
     (reverse
       (->> a2
-        (xa-rev-prepend '((ubfm 4 0 0 15) (ubfm 5 0 16 31) (movz 8 65521 0) (lbl ".La_adl_out") (ubfm 6 2 4 63) (cmp-i 6 128) (bcond "ls" ".La_adl_k") (movz 6 128 0) (lbl ".La_adl_k") (movz 7 16 0) (mul 7 6 7) (sub-r 2 2 7) (fmov-dx 0 4) (fmov-dx 1 5) (v-movi0 2) (lbl ".La_adl_in") (ldr-q 3 1 0) (v-add s4 2 2 0) (v-and b16 7 3 4) (v-ushr h8 16 3 8) (v-add h8 17 7 16) (v-saddlp-s4 17 17) (v-add s4 0 0 17) (v-mul h8 18 7 5) (v-mla h8 18 16 6) (v-saddlp-s4 18 18) (v-add s4 1 1 18) (add-i 1 1 16) (sub-i 6 6 1) (cbnz 6 ".La_adl_in") (v-shl-s4 2 2 4) (v-add s4 1 1 2) (v-addv s4 0 0) (v-umov-s 4 0 0) (v-addv s4 1 1) (v-umov-s 5 1 0) (udiv 9 4 8) (msub 4 9 8 4) (udiv 9 5 8) (msub 5 9 8 5) (cbnz 2 ".La_adl_out") (movz 9 1 1) (madd 0 5 9 4) (str-x 31 28 224) (ret)))))))
+        (xa-rev-prepend '((ubfm 4 0 0 15) (ubfm 5 0 16 31) (movz 8 65521 0) (lbl ".La_adl_out") (ubfm 6 2 4 63) (cmp-i 6 128) (bcond "ls" ".La_adl_k") (movz 6 128 0) (lbl ".La_adl_k") (ubfm 7 6 60 59) (sub-r 2 2 7) (fmov-dx 0 4) (fmov-dx 1 5) (v-movi0 2)))
+        (xa-rev-prepend body)
+        (xa-rev-prepend '((v-shl-s4 2 2 4) (v-add s4 1 1 2) (v-addv s4 0 0) (v-umov-s 4 0 0) (v-addv s4 1 1) (v-umov-s 5 1 0) (udiv 9 4 8) (msub 4 9 8 4) (udiv 9 5 8) (msub 5 9 8 5) (cbnz 2 ".La_adl_out") (movz 9 1 1) (madd 0 5 9 4) (str-x 31 28 224) (ret)))))))
 
 ;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name (forwards `os-p` for `-Os` size gating).
 (def xa-a64-media-leaf-ir (fname lbl os-p)
@@ -2936,7 +2942,7 @@
       ((not (null r4)) r4)
       ((equal fname "rt_media_hw_probe") (xa-a64md-probe-ir lbl))
       ((equal fname "rt_crc32_ieee_hw") (xa-a64md-crc32-ieee-ir lbl))
-      ((equal fname "rt_adler32_hw") (xa-a64md-adler32-ir lbl))
+      ((equal fname "rt_adler32_hw") (xa-a64md-adler32-ir lbl os-p))
       (t (error (cat "xa-a64-media-leaf-ir: unknown a64-media-hw leaf " fname))))))
 
 ;; Emit AArch64 ACR trampoline (omits full sandbox/JIT trampoline since ACR rejects JIT/sandbox at compile time, and

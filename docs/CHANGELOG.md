@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Improved AArch64 NEON/FP code generation and media/checksum leaf kernels across `src/be/a64/` (`xa_be_a64_prog_a.aln`,
+  `xa_be_a64_prog_b.aln`, `xa_be_a64_r5_leaf.aln`, `xa_be_a64_media_leaf.aln`, `xa_be_a64_api_b.aln`): added
+  `v-dup-elt` CSE/hoisting, indexed `FMUL`/`FMLA` lane folding, Q-register `LDP`/`STP` pairing, `FADDP`/`FCVTL2`
+  lowering, and `-O2` NEON unrolling across R4/R5 media and Adler-32/CRC32 leaves gated strictly off `-Os` (`<= 0 B`
+  `-Os` delta), with full MIR mutant and QEMU parity coverage in `tests/multi_target/aarch64/a64_neon_opt_test.aln`.
 - The [AlienFSM](ml-fsm.md) head-to-head benchmark suite is now driven by pure Alien (`bench/ml/fsm/bench_all_core.aln`
   with `--caps none`, `bench/ml/fsm/bench_all_ffi.aln` with `--caps ffi,io`, and `bench/ml/fsm/bench_all.aln`),
   shrinking `bench/ml/fsm/bench_all.py` in place from 589 to 189 LOC as a thin stdin/stdout worker for optional

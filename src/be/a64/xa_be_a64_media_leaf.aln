@@ -12,20 +12,54 @@
 (def xa-r4a-r2 (base rd rn)
   (list 'raw-u32 (fxor base (fxor (fxshl rn 5) rd))))
 
-;; Emit one NEON 16B/iter byte-op loop onto reversed accumulator `acc` (x1=dst, x2=a, x3=b, x4=cnt16).
-(def- xa-r4a-byte-op-arm (acc lhead ins ldone)
-  (->> acc
-    (xa-cl2 'lbl lhead)
-    (cons (xa-r4a-r2 1019282432 0 2))
-    (cons (xa-r4a-r2 1019282432 1 3))
-    (cons ins)
-    (cons (xa-r4a-r2 1015088128 0 1))
-    (cons '(sub-i 4 4 16))
-    (xa-cl3 'cbnz 4 lhead)
-    (xa-cl2 'b ldone)))
+;; Build one 16-byte NEON byte-op instruction for op-id `oid` (`0..5`) on `(vd, vd, vs)`.
+(def- xa-r4a-byte-op-ins ((oid i64) (vd i64) (vs i64))
+  (case oid
+    (0 (list 'v-add 'b16 vd vd vs))
+    (1 (list 'v-sub 'b16 vd vd vs))
+    (2 (xa-r4a-r3 1847591936 vd vd vs))
+    (3 (xa-r4a-r3 1847620608 vd vd vs))
+    (4 (xa-r4a-r3 1847618560 vd vd vs))
+    (else (xa-r4a-r3 1847616512 vd vd vs))))
 
-;; Emit `rt_r4_byte_op_hw(x0=op, x1=dst, x2=a, x3=b, x4=cnt16, x5=mode) -> x0=0`.
-(def- xa-r4a-byte-op-ir (lbl)
+;; Emit one NEON byte-op arm onto `acc` (x1=dst, x2=a, x3=b, x4=cnt16): 4x-unrolled 64B/iter (`ldp-q`/`stp-q`) + 16B tail,
+;; or compact 16B/iter loop when `os-p` (`-Os`) is true for zero size growth.
+(def- xa-r4a-byte-op-arm (acc lhead (oid i64) ldone os-p)
+  (if os-p
+    (->> acc
+      (xa-cl2 'lbl lhead)
+      (cons (xa-r4a-r2 1019282432 0 2))
+      (cons (xa-r4a-r2 1019282432 1 3))
+      (cons (xa-r4a-byte-op-ins oid 0 1))
+      (cons (xa-r4a-r2 1015088128 0 1))
+      (cons '(sub-i 4 4 16))
+      (xa-cl3 'cbnz 4 lhead)
+      (xa-cl2 'b ldone))
+    (let ((l64 (cat lhead "_64")) (l16 (cat lhead "_16")))
+      (->> acc
+        (xa-cl2 'lbl lhead)
+        (cons '(cmp-i 4 64)) (xa-cl3 'bcond "lo" l16)
+        (xa-cl2 'lbl l64)
+        (xa-rev-prepend '((ldp-q-off 0 1 2 0) (ldp-q-off 2 3 2 2) (ldp-q-off 4 5 3 0) (ldp-q-off 6 7 3 2)))
+        (cons (xa-r4a-byte-op-ins oid 0 4))
+        (cons (xa-r4a-byte-op-ins oid 1 5))
+        (cons (xa-r4a-byte-op-ins oid 2 6))
+        (cons (xa-r4a-byte-op-ins oid 3 7))
+        (xa-rev-prepend '((stp-q-off 0 1 1 0) (stp-q-off 2 3 1 2) (add-i 1 1 64) (add-i 2 2 64) (add-i 3 3 64)
+                          (sub-i 4 4 64) (cmp-i 4 64)))
+        (xa-cl3 'bcond "hs" l64)
+        (xa-cl3 'cbz 4 ldone)
+        (xa-cl2 'lbl l16)
+        (cons (xa-r4a-r2 1019282432 0 2))
+        (cons (xa-r4a-r2 1019282432 1 3))
+        (cons (xa-r4a-byte-op-ins oid 0 1))
+        (cons (xa-r4a-r2 1015088128 0 1))
+        (cons '(sub-i 4 4 16))
+        (xa-cl3 'cbnz 4 l16)
+        (xa-cl2 'b ldone)))))
+
+;; Emit `rt_r4_byte_op_hw(x0=op, x1=dst, x2=a, x3=b, x4=cnt16, x5=mode) -> x0=0` (compact 16B loop when `os-p`).
+(def- xa-r4a-byte-op-ir (lbl os-p)
   (let* ((a0 (->> (list (list 'lbl lbl))
                (cons '(cmp-i 0 0)) (cons '(bcond "eq" ".Lr4b_0"))
                (cons '(cmp-i 0 1)) (cons '(bcond "eq" ".Lr4b_1"))
@@ -33,30 +67,42 @@
                (cons '(cmp-i 0 3)) (cons '(bcond "eq" ".Lr4b_3"))
                (cons '(cmp-i 0 4)) (cons '(bcond "eq" ".Lr4b_4"))
                (cons '(b ".Lr4b_5"))))
-         (a1 (xa-r4a-byte-op-arm a0 ".Lr4b_0" '(v-add b16 0 0 1) ".Lr4b_done"))
-         (a2 (xa-r4a-byte-op-arm a1 ".Lr4b_1" '(v-sub b16 0 0 1) ".Lr4b_done"))
-         (a3 (xa-r4a-byte-op-arm a2 ".Lr4b_2" (xa-r4a-r3 1847591936 0 0 1) ".Lr4b_done"))
-         (a4 (xa-r4a-byte-op-arm a3 ".Lr4b_3" (xa-r4a-r3 1847620608 0 0 1) ".Lr4b_done"))
-         (a5 (xa-r4a-byte-op-arm a4 ".Lr4b_4" (xa-r4a-r3 1847618560 0 0 1) ".Lr4b_done"))
-         (a6 (xa-r4a-byte-op-arm a5 ".Lr4b_5" (xa-r4a-r3 1847616512 0 0 1) ".Lr4b_done")))
+         (a1 (xa-r4a-byte-op-arm a0 ".Lr4b_0" 0 ".Lr4b_done" os-p))
+         (a2 (xa-r4a-byte-op-arm a1 ".Lr4b_1" 1 ".Lr4b_done" os-p))
+         (a3 (xa-r4a-byte-op-arm a2 ".Lr4b_2" 2 ".Lr4b_done" os-p))
+         (a4 (xa-r4a-byte-op-arm a3 ".Lr4b_3" 3 ".Lr4b_done" os-p))
+         (a5 (xa-r4a-byte-op-arm a4 ".Lr4b_4" 4 ".Lr4b_done" os-p))
+         (a6 (xa-r4a-byte-op-arm a5 ".Lr4b_5" 5 ".Lr4b_done" os-p)))
     (reverse (->> a6 (xa-rev-prepend '((lbl ".Lr4b_done") (movz 0 0 0) (str-x 31 28 224) (ret)))))))
 
 ;; Emit `rt_r4_swizzle4_hw(x0=dst, x1=src, x2=perm, x3=cnt_px4, x4=mode) -> x0=0`.
-;; Builds 16B TBL index mask (`[sp..sp+15]`) and OR-0xff mask (`[sp+16..sp+31]`), then runs NEON 4 px/iter.
-(def- xa-r4a-swizzle4-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (xa-rev-prepend '((sub-i 31 31 32) (add-i 17 31 0) (movz 5 0 0) (lbl ".Lr4sw_m") (ubfm 6 5 0 1) (add-r 7 6 6)
-        (add-r 7 7 6) (lsrv 8 2 7) (ubfm 8 8 0 2) (ubfm 9 5 2 63) (ubfm 9 9 62 61) (cmp-i 8 4)
-        (bcond "ge" ".Lr4sw_c") (add-r 8 8 9) (add-r 10 17 5) (str-b 8 10 0) (str-b 31 10 16) (b ".Lr4sw_n")
-        (lbl ".Lr4sw_c") (movz 11 255 0) (add-r 10 17 5) (str-b 11 10 0) (cmp-i 8 5) (bcond "eq" ".Lr4sw_ff")
-        (str-b 31 10 16) (b ".Lr4sw_n") (lbl ".Lr4sw_ff") (str-b 11 10 16) (lbl ".Lr4sw_n") (add-i 5 5 1)
-        (cmp-i 5 16) (bcond "lo" ".Lr4sw_m") (ldr-q 1 31 0) (ldr-q 2 31 16) (lbl ".Lr4sw_lp")))
-      (cons (xa-r4a-r2 1019282432 0 1))
-      (cons (xa-r4a-r3 1308622848 0 0 1))
-      (cons '(v-orr b16 0 0 2))
-      (cons (xa-r4a-r2 1015088128 0 0))
-      (xa-rev-prepend '((sub-i 3 3 4) (cbnz 3 ".Lr4sw_lp") (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret))))))
+;; Builds 16B TBL + OR-0xff masks, then runs 4x-unrolled 16 px/iter + 4 px tail (compact 4 px/iter when `os-p`).
+(def- xa-r4a-swizzle4-ir (lbl os-p)
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (xa-rev-prepend '((sub-i 31 31 32) (add-i 17 31 0) (movz 5 0 0) (lbl ".Lr4sw_m") (ubfm 6 5 0 1) (add-r 7 6 6)
+                 (add-r 7 7 6) (lsrv 8 2 7) (ubfm 8 8 0 2) (ubfm 9 5 2 63) (ubfm 9 9 62 61) (cmp-i 8 4)
+                 (bcond "ge" ".Lr4sw_c") (add-r 8 8 9) (add-r 10 17 5) (str-b 8 10 0) (str-b 31 10 16) (b ".Lr4sw_n")
+                 (lbl ".Lr4sw_c") (movz 11 255 0) (add-r 10 17 5) (str-b 11 10 0) (cmp-i 8 5) (bcond "eq" ".Lr4sw_ff")
+                 (str-b 31 10 16) (b ".Lr4sw_n") (lbl ".Lr4sw_ff") (str-b 11 10 16) (lbl ".Lr4sw_n") (add-i 5 5 1)
+                 (cmp-i 5 16) (bcond "lo" ".Lr4sw_m") (ldp-q-off 1 2 31 0)))))
+         (a1 (if os-p
+               (cons '(lbl ".Lr4sw_lp") a0)
+               (->> a0
+                 (xa-rev-prepend '((cmp-i 3 16) (bcond "lo" ".Lr4sw_t") (lbl ".Lr4sw_64")
+                   (ldp-q-off 0 3 1 0) (ldp-q-off 4 5 1 2)))
+                 (cons (xa-r4a-r3 1308622848 0 0 1)) (cons (xa-r4a-r3 1308622848 3 3 1))
+                 (cons (xa-r4a-r3 1308622848 4 4 1)) (cons (xa-r4a-r3 1308622848 5 5 1))
+                 (xa-rev-prepend '((v-orr b16 0 0 2) (v-orr b16 3 3 2) (v-orr b16 4 4 2) (v-orr b16 5 5 2)
+                   (stp-q-off 0 3 0 0) (stp-q-off 4 5 0 2) (add-i 0 0 64) (add-i 1 1 64) (sub-i 3 3 16) (cmp-i 3 16)
+                   (bcond "hs" ".Lr4sw_64") (lbl ".Lr4sw_t") (cbz 3 ".Lr4sw_dn") (lbl ".Lr4sw_lp")))))))
+    (reverse
+      (->> a1
+        (cons (xa-r4a-r2 1019282432 0 1))
+        (cons (xa-r4a-r3 1308622848 0 0 1))
+        (cons '(v-orr b16 0 0 2))
+        (cons (xa-r4a-r2 1015088128 0 0))
+        (xa-rev-prepend '((sub-i 3 3 4) (cbnz 3 ".Lr4sw_lp") (lbl ".Lr4sw_dn")
+          (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret)))))))
 
 ;; Emit `rt_r4_deinterleave_hw(x0=dst, x1=dstr, x2=src, x3=ch, x4=cnt16, x5=mode) -> x0=0`.
 ;; Native ARMv8 NEON `ld2`/`ld3`/`ld4` 16 pixels/iter.
@@ -162,60 +208,96 @@
         (xa-rev-prepend '((sub-i 3 3 16) (cbnz 3 ".Lr4m_out") (lbl ".Lr4m_done") (add-i 31 31 48) (movz 0 0 0)
           (str-x 31 28 224) (ret)))))))
 
+;; Emit one horizontal resampler tap using tap-index GPR `treg`, scratch `vsrc`/`vw`, accumulating into `(va0, va1)`.
+(def- xa-r4a-rh-tap ((treg i64) (vsrc i64) (vw i64) (va0 i64) (va1 i64) acc)
+  (->> acc
+    (xa-cl5 'ldr-rx 15 2 treg 1) (cons '(add-r-lsl 15 1 15 2))
+    (cons (xa-r4a-r2 3175088128 vsrc 15))
+    (cons (xa-r4a-r2 789095424 vsrc vsrc)) (cons (xa-r4a-r2 789619712 vsrc vsrc))
+    (xa-cl5 'ldr-rx 15 3 treg 1) (cons (xa-r4a-r2 1308888064 vw 15))
+    (cons (xa-r4a-r3 245399552 va0 vsrc vw)) (cons (xa-r4a-r3 1319141376 va1 vsrc vw))))
+
 ;; Emit `rt_r4_resample_h_hw(x0=dst16, x1=src, x2=tidx, x3=tw, x4=toff, x5=params) -> x0=0`.
-;; NEON ch==4 horizontal resampler with exact 64-bit `smlal`/`smlal2` accumulators + deterministic clamp_i32.
-(def- xa-r4a-resample-h-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (xa-rev-prepend '((sub-i 31 31 32) (add-i 17 31 0) (ldr-x 6 5 0) (ldr-x 7 5 16) (ldr-x 8 5 24) (ldr-x 9 5 32)
-        (movz 10 0 0) (lbl ".Lr4rh_d") (cmp-r 10 6) (bcond "hs" ".Lr4rh_ok") (ubfm 11 10 61 60) (add-r 11 4 11)
-        (ldr-x 12 11 0) (ldr-x 13 11 8) (v-movi0 0) (v-movi0 1) (lbl ".Lr4rh_t") (cmp-r 12 13)
-        (bcond "hs" ".Lr4rh_fin") (ubfm 14 12 61 60) (add-r 15 2 14) (ldr-x 15 15 0) (ubfm 15 15 62 61)
-        (add-r 15 1 15)))
-      (cons (xa-r4a-r2 3175088128 2 15))
-      (cons (xa-r4a-r2 789095424 2 2)) (cons (xa-r4a-r2 789619712 2 2))
-      (xa-rev-prepend '((add-r 15 3 14) (ldr-x 15 15 0))) (cons (xa-r4a-r2 1308888064 3 15))
-      (cons (xa-r4a-r3 245399552 0 2 3)) (cons (xa-r4a-r3 1319141376 1 2 3))
-      (xa-rev-prepend '((add-i 12 12 1) (b ".Lr4rh_t") (lbl ".Lr4rh_fin") (str-q 0 31 0) (str-q 1 31 16)
-        (movz 12 0 0) (lbl ".Lr4rh_c") (ubfm 14 12 61 60) (add-r 14 17 14) (ldr-x 15 14 0) (cbnz 7 ".Lr4rh_div")
-        (add-r 15 15 8) (asrv 15 15 9) (b ".Lr4rh_cl") (lbl ".Lr4rh_div") (ubfm 15 15 56 55) (add-r 15 15 8)
-        (udiv 15 15 9) (lbl ".Lr4rh_cl") (movn 16 0 0) (ubfm 16 16 33 32) (cmp-r 15 16) (bcond "ge" ".Lr4rh_hi")
-        (mov-rr 15 16) (lbl ".Lr4rh_hi") (movz 16 32767 1) (movk 16 65535 0) (cmp-r 15 16) (bcond "le" ".Lr4rh_st")
-        (mov-rr 15 16) (lbl ".Lr4rh_st") (ubfm 14 10 62 61) (add-r 14 14 12) (ubfm 14 14 62 61) (add-r 14 0 14)
-        (str-w 15 14 0) (add-i 12 12 1) (cmp-i 12 4) (bcond "lo" ".Lr4rh_c") (add-i 10 10 1) (b ".Lr4rh_d")
-        (lbl ".Lr4rh_ok") (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret))))))
+;; 2x-unrolled NEON ch==4 horizontal resampler (compact 1x tap loop when `os-p` for strictly smaller `-Os` code size).
+(def- xa-r4a-resample-h-ir (lbl os-p)
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (xa-rev-prepend '((sub-i 31 31 32) (add-i 17 31 0) (ldr-x 6 5 0) (ldr-x 7 5 16) (ldr-x 8 5 24) (ldr-x 9 5 32)
+                 (movz 10 0 0) (lbl ".Lr4rh_d") (cmp-r 10 6) (bcond "hs" ".Lr4rh_ok") (add-r-lsl 11 4 10 3)
+                 (ldp-off 12 13 11 0) (v-movi0 0) (v-movi0 1)))))
+         (a1 (if os-p
+               (->> a0
+                 (xa-rev-prepend '((lbl ".Lr4rh_t") (cmp-r 12 13) (bcond "hs" ".Lr4rh_fin")))
+                 (xa-r4a-rh-tap 12 2 3 0 1)
+                 (xa-rev-prepend '((add-i 12 12 1) (b ".Lr4rh_t") (lbl ".Lr4rh_fin"))))
+               (->> a0
+                 (xa-rev-prepend '((v-movi0 4) (v-movi0 5)
+                   (lbl ".Lr4rh_t2") (add-i 14 12 1) (cmp-r 14 13) (bcond "hs" ".Lr4rh_t")))
+                 (xa-r4a-rh-tap 12 2 3 0 1)
+                 (xa-r4a-rh-tap 14 6 7 4 5)
+                 (xa-rev-prepend '((add-i 12 12 2) (b ".Lr4rh_t2") (lbl ".Lr4rh_t") (cmp-r 12 13) (bcond "hs" ".Lr4rh_fin")))
+                 (xa-r4a-rh-tap 12 2 3 0 1)
+                 (xa-rev-prepend '((lbl ".Lr4rh_fin") (v-add d2 0 0 4) (v-add d2 1 1 5)))))))
+    (reverse
+      (->> a1
+        (xa-rev-prepend '((stp-q-off 0 1 31 0)
+          (movz 12 0 0) (lbl ".Lr4rh_c") (ldr-rx 15 17 12 1) (cbnz 7 ".Lr4rh_div")
+          (add-r 15 15 8) (asrv 15 15 9) (b ".Lr4rh_cl") (lbl ".Lr4rh_div") (ubfm 15 15 56 55) (add-r 15 15 8)
+          (udiv 15 15 9) (lbl ".Lr4rh_cl") (movn 16 0 0) (ubfm 16 16 33 32) (cmp-r 15 16) (bcond "ge" ".Lr4rh_hi")
+          (mov-rr 15 16) (lbl ".Lr4rh_hi") (movz 16 32767 1) (movk 16 65535 0) (cmp-r 15 16) (bcond "le" ".Lr4rh_st")
+          (mov-rr 15 16) (lbl ".Lr4rh_st") (add-r-lsl 14 12 10 2) (str-rw 15 0 14 1)
+          (add-i 12 12 1) (cmp-i 12 4) (bcond "lo" ".Lr4rh_c") (add-i 10 10 1) (b ".Lr4rh_d")
+          (lbl ".Lr4rh_ok") (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret)))))))
+
+;; Emit one vertical resampler tap using tap-index GPR `treg`, scratch `vsrc`/`vw`, accumulating into `(va0, va1)`.
+(def- xa-r4a-rv-tap ((treg i64) (vsrc i64) (vw i64) (va0 i64) (va1 i64) acc)
+  (->> acc
+    (xa-cl5 'ldr-rx 15 3 treg 1) (xa-rev-prepend '((sub-r 15 15 7) (mul 15 15 2) (add-r 15 15 11) (add-r-lsl 15 1 15 2)))
+    (xa-cl4 'ldr-q vsrc 15 0) (xa-cl5 'ldr-rx 15 4 treg 1) (cons (xa-r4a-r2 1308888064 vw 15))
+    (cons (xa-r4a-r3 245399552 va0 vsrc vw)) (cons (xa-r4a-r3 1319141376 va1 vsrc vw))))
 
 ;; Emit `rt_r4_resample_v16_hw(x0=dst, x1=hbuf, x2=hstr, x3=tidx, x4=tw, x5=desc) -> x0=0`.
-;; NEON vertical resampler with exact 64-bit `smlal`/`smlal2` accumulators for all i32 hbuf values.
-(def- xa-r4a-resample-v16-ir (lbl)
-  (reverse
-    (->> (list (list 'lbl lbl))
-      (xa-rev-prepend '((sub-i 31 31 32) (add-i 17 31 0) (ldr-x 6 5 8) (ldr-x 7 5 32) (ldr-x 8 5 40) (ldr-x 9 5 48)
-        (ldr-x 10 5 56) (movz 11 0 0) (lbl ".Lr4rv_k") (cmp-r 11 6) (bcond "hs" ".Lr4rv_ok") (ldr-x 12 5 16)
-        (ldr-x 13 5 24) (v-movi0 0) (v-movi0 1) (lbl ".Lr4rv_t") (cmp-r 12 13) (bcond "hs" ".Lr4rv_fin")
-        (ubfm 14 12 61 60) (add-r 15 3 14) (ldr-x 15 15 0) (sub-r 15 15 7) (mul 15 15 2) (add-r 15 15 11)
-        (ubfm 15 15 62 61) (add-r 15 1 15) (ldr-q 2 15 0) (add-r 15 4 14) (ldr-x 15 15 0))) (cons (xa-r4a-r2 1308888064 3 15))
-      (cons (xa-r4a-r3 245399552 0 2 3)) (cons (xa-r4a-r3 1319141376 1 2 3))
-      (xa-rev-prepend '((add-i 12 12 1) (b ".Lr4rv_t") (lbl ".Lr4rv_fin") (str-q 0 31 0) (str-q 1 31 16)
-        (movz 12 0 0) (lbl ".Lr4rv_c") (ubfm 14 12 61 60) (add-r 14 17 14) (ldr-x 15 14 0) (add-r 15 15 9)
-        (cbnz 8 ".Lr4rv_div") (asrv 15 15 10) (b ".Lr4rv_cl") (lbl ".Lr4rv_div") (cmp-i 15 0)
-        (bcond "gt" ".Lr4rv_dp") (movz 15 0 0) (b ".Lr4rv_cl") (lbl ".Lr4rv_dp") (udiv 15 15 10) (lbl ".Lr4rv_cl")
-        (cmp-i 15 0) (bcond "ge" ".Lr4rv_hi") (movz 15 0 0) (lbl ".Lr4rv_hi") (cmp-i 15 255)
-        (bcond "le" ".Lr4rv_st") (movz 15 255 0) (lbl ".Lr4rv_st") (add-r 14 11 12) (add-r 14 0 14) (str-b 15 14 0)
-        (add-i 12 12 1) (cmp-i 12 4) (bcond "lo" ".Lr4rv_c") (add-i 11 11 4) (b ".Lr4rv_k") (lbl ".Lr4rv_ok")
-        (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret))))))
+;; 2x-unrolled NEON vertical resampler (compact 1x tap loop when `os-p` for strictly smaller `-Os` code size).
+(def- xa-r4a-resample-v16-ir (lbl os-p)
+  (let* ((a0 (->> (list (list 'lbl lbl))
+               (xa-rev-prepend '((sub-i 31 31 32) (add-i 17 31 0) (ldr-x 6 5 8) (ldp-off 7 8 5 4) (ldp-off 9 10 5 6)
+                 (movz 11 0 0) (lbl ".Lr4rv_k") (cmp-r 11 6) (bcond "hs" ".Lr4rv_ok") (ldp-off 12 13 5 2)
+                 (v-movi0 0) (v-movi0 1)))))
+         (a1 (if os-p
+               (->> a0
+                 (xa-rev-prepend '((lbl ".Lr4rv_t") (cmp-r 12 13) (bcond "hs" ".Lr4rv_fin")))
+                 (xa-r4a-rv-tap 12 2 3 0 1)
+                 (xa-rev-prepend '((add-i 12 12 1) (b ".Lr4rv_t") (lbl ".Lr4rv_fin"))))
+               (->> a0
+                 (xa-rev-prepend '((v-movi0 4) (v-movi0 5)
+                   (lbl ".Lr4rv_t2") (add-i 14 12 1) (cmp-r 14 13) (bcond "hs" ".Lr4rv_t")))
+                 (xa-r4a-rv-tap 12 2 3 0 1)
+                 (xa-r4a-rv-tap 14 6 7 4 5)
+                 (xa-rev-prepend '((add-i 12 12 2) (b ".Lr4rv_t2") (lbl ".Lr4rv_t") (cmp-r 12 13) (bcond "hs" ".Lr4rv_fin")))
+                 (xa-r4a-rv-tap 12 2 3 0 1)
+                 (xa-rev-prepend '((lbl ".Lr4rv_fin") (v-add d2 0 0 4) (v-add d2 1 1 5)))))))
+    (reverse
+      (->> a1
+        (xa-rev-prepend '((stp-q-off 0 1 31 0)
+          (movz 12 0 0) (lbl ".Lr4rv_c") (ldr-rx 15 17 12 1) (add-r 15 15 9)
+          (cbnz 8 ".Lr4rv_div") (asrv 15 15 10) (b ".Lr4rv_cl") (lbl ".Lr4rv_div") (cmp-i 15 0)
+          (bcond "gt" ".Lr4rv_dp") (movz 15 0 0) (b ".Lr4rv_cl") (lbl ".Lr4rv_dp") (udiv 15 15 10) (lbl ".Lr4rv_cl")
+          (cmp-i 15 0) (bcond "ge" ".Lr4rv_hi") (movz 15 0 0) (lbl ".Lr4rv_hi") (cmp-i 15 255)
+          (bcond "le" ".Lr4rv_st") (movz 15 255 0) (lbl ".Lr4rv_st") (add-r 14 11 12) (str-rb 15 0 14 0)
+          (add-i 12 12 1) (cmp-i 12 4) (bcond "lo" ".Lr4rv_c") (add-i 11 11 4) (b ".Lr4rv_k") (lbl ".Lr4rv_ok")
+          (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret)))))))
 
 ;; Dispatch R4 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R4 leaf; forwards `os-p`).
 (def xa-a64-r4-media-leaf-ir (fname lbl os-p)
   (cond
-    ((equal fname "rt_r4_byte_op_hw") (xa-r4a-byte-op-ir lbl))
-    ((equal fname "rt_r4_swizzle4_hw") (xa-r4a-swizzle4-ir lbl))
+    ((equal fname "rt_r4_byte_op_hw") (xa-r4a-byte-op-ir lbl os-p))
+    ((equal fname "rt_r4_swizzle4_hw") (xa-r4a-swizzle4-ir lbl os-p))
     ((equal fname "rt_r4_deinterleave_hw") (xa-r4a-deinterleave-ir lbl))
     ((equal fname "rt_r4_interleave_hw") (xa-r4a-interleave-ir lbl))
     ((equal fname "rt_r4_macc_u8_hw") (xa-r4a-macc-u8-ir lbl))
     ((equal fname "rt_r4_nv12_hw") (xa-r4a-nv12-ir lbl))
-    ((equal fname "rt_r4_resample_h_hw") (xa-r4a-resample-h-ir lbl))
-    ((equal fname "rt_r4_resample_v16_hw") (xa-r4a-resample-v16-ir lbl))
+    ((equal fname "rt_r4_resample_h_hw") (xa-r4a-resample-h-ir lbl os-p))
+    ((equal fname "rt_r4_resample_v16_hw") (xa-r4a-resample-v16-ir lbl os-p))
+    ((equal fname "rt_r5_png_unfilter_hw") (xa-r5a-png-unfilter-ir-os lbl os-p))
     (t (xa-a64-r5-media-leaf-ir fname lbl os-p))))
 
 ;;; ============================================================================
