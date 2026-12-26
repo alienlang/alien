@@ -2489,7 +2489,7 @@ static void rt_cfo_sdpa_kv_blk_f32(const RtCfoArgs *a, int64_t bh, int64_t j0, i
 }
 #endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
 #define RT_CFO_CAN_AVX512 1
 #define RT_CFO_AVX512_FN __attribute__((target("avx512f,avx512dq,avx512vl,fma")))
 static inline bool rt_cfo_has_avx512(void) {
