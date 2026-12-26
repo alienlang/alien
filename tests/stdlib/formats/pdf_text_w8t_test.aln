@@ -1,0 +1,337 @@
+;;; Wave-8T differential, carry-free SWAR, carry-trap, CMap, pre-baked widths, bounded-chunk, and O(1)-stack Form parity test.
+
+(import pdf_obj :as po)
+(import pdf_read :as rd)
+(import pdf_text :as tx)
+(import result :as r)
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "pdf_text_w8t_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Repeats string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Appends a tagged length-prefixed string "<tag><len>:<bytes>;" to out.
+(def- push-lstr ((out !strbuf) (tag i64) (s str)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out tag) (str (len s))) 58) s)
+    59))
+
+;; Appends a tagged integer "<tag><val>;" to out.
+(def- push-int ((out !strbuf) (tag i64) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out tag) (str v)) 59))
+
+;; Appends a Result<str, str> unambiguously ("O<lstr>" or "E<lstr>") to out.
+(def- push-res ((out !strbuf) (rv (r/Result str str))) -> !strbuf
+  (match rv
+    ((r/Ok s) (push-lstr out 79 s))
+    ((r/Err e) (push-lstr out 69 e))))
+
+;; Builds a minimal valid PDF Doc for font loading and content-stream extraction.
+(def- mk-doc () -> rd/Doc
+  (let ((s "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"))
+    (match (rd/open s) ((r/Ok d) d) ((r/Err e) (error e)))))
+
+;; Builds a simple WinAnsi Helvetica font dictionary.
+(def- mk-simple-dict () -> po/Obj
+  (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "Type1"))
+                  (cons "BaseFont" (po/PName "Helvetica")) (cons "Encoding" (po/PName "WinAnsiEncoding")))))
+
+;; Builds a Type0 composite font with CMap (bfrange + bfchar) and /W CID widths.
+(def- mk-cid-dict () -> po/Obj
+  (let* ((cm-src (cat "1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+                      "2 beginbfrange\n<0020> <007E> <0020>\n<0100> <010F> <03B1>\nendbfrange\n"
+                      "3 beginbfchar\n<0200> <00410042>\n<0201> <D83DDE80>\n<0202> <2713>\nendbfchar\n"))
+         (w-arr (po/PArr (vec (po/PInt 32) (po/PArr (vec (po/PInt 278) (po/PInt 333)))
+                              (po/PInt 65) (po/PInt 90) (po/PInt 667)
+                              (po/PInt 97) (po/PInt 122) (po/PInt 556))))
+         (desc (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "CIDFontType2"))
+                               (cons "DW" (po/PInt 500)) (cons "W" w-arr)))))
+    (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "Type0"))
+                    (cons "BaseFont" (po/PName "TestCID")) (cons "DescendantFonts" (po/PArr (vec desc)))
+                    (cons "ToUnicode" (po/PStream nil cm-src))))))
+
+;; Exercises Tw count-sp with a Td gap right around ts-sw so any +/-1 count-sp error flips space insertion before (X).
+(def- tw-probe ((fs tx/Font) (d rd/Doc) (res po/Obj) (s str) (spc i64) (out !strbuf)) -> !strbuf
+  (let* ((hx (hex-str s 0 (strbuf-new (fx+ (fxshl (len s) 1) 2))))
+         (bw (f64/ (f64* (f64+ (tx/text-width fs s) (tx/text-width fs ".")) 12.0) 1000.0))
+         (bwi (f64->int bw))
+         (dx-hi (fx+ bwi (fx+ (fx* spc 10) 5)))
+         (c-hi (cat "BT /F1 12 Tf 10.0 Tw 0 0 Td <" hx "> Tj (.) Tj " (str dx-hi) " 0 Td (X) Tj ET"))
+         ((o1 !strbuf) (push-res out (tx/text-of-content d res c-hi))))
+    (if (fx> spc 0)
+      (let* ((dx-lo (fx+ bwi (fx- (fx* spc 10) 2)))
+             (c-lo (cat "BT /F1 12 Tf 10.0 Tw 0 0 Td <" hx "> Tj (.) Tj " (str dx-lo) " 0 Td (X) Tj ET")))
+        (push-res o1 (tx/text-of-content d res c-lo)))
+      o1)))
+
+;; Records one 256-byte x 9-lane SWAR probe for scan-printable, dec1, tw1, and digest-sensitive Tw count-sp.
+(def- probe-lane ((fs tx/Font) (d rd/Doc) (res po/Obj) (b i64) (lane i64) (out !strbuf)) -> !strbuf
+  (let* ((s (cat (rep-str "a" lane (strbuf-new 16)) (bytes-byte b) (rep-str "z" (fx- 15 lane) (strbuf-new 16))))
+         ((o1 !strbuf) (push-lstr out 68 (tx/decode-bytes fs s)))
+         ((o2 !strbuf) (push-int o1 87 (f64->int (f64* (tx/text-width fs s) 100.0)))))
+    (tw-probe fs d res s (if (fx= b 32) 1 0) o2)))
+
+;; Exhaustive 256-byte x 9-lane SWAR sweep across lanes 0..7 and lane 8 (2,304 cases).
+(def- sweep-swar-lanes ((fs tx/Font) (d rd/Doc) (res po/Obj) (b i64) (lane i64) (out !strbuf) (cnt i64))
+    -> (values str i64)
+  (cond
+    ((fx>= b 256) (values (strbuf-to-str out) cnt))
+    ((fx>= lane 9) (sweep-swar-lanes fs d res (fx+ b 1) 0 out cnt))
+    (t (sweep-swar-lanes fs d res b (fx+ lane 1) (probe-lane fs d res b lane out) (fx+ cnt 1)))))
+
+;; Builds a 10-byte Type0 UTF-16BE string placing (hi, lo) in unit (0..3) and (0, 65) in all other units (>= 8B at load).
+(def- mk-u16-unit ((unit i64) (hi i64) (lo i64)) -> str
+  (let ((a (cat (bytes-byte 0) "A")) (u (cat (bytes-byte hi) (bytes-byte lo))))
+    (cat (if (fx= unit 0) u a) (if (fx= unit 1) u a) (if (fx= unit 2) u a) (if (fx= unit 3) u a) a)))
+
+;; Exhaustive 256-byte x 4-unit Type0 UTF-16BE sweep varying BOTH low and high bytes across units 0..3 (1,024 cases).
+(def- sweep-u16-units ((fc tx/Font) (b i64) (unit i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= b 256) (values (strbuf-to-str out) cnt))
+    ((fx>= unit 4) (sweep-u16-units fc (fx+ b 1) 0 out cnt))
+    (t (let* ((u-lo (mk-u16-unit unit 0 b))
+              (u-hi (mk-u16-unit unit b 65))
+              ((o1 !strbuf) (push-lstr out 85 (tx/decode-bytes fc u-lo)))
+              ((o2 !strbuf) (push-int o1 86 (f64->int (f64* (tx/text-width fc u-lo) 100.0))))
+              ((o3 !strbuf) (push-lstr o2 81 (tx/decode-bytes fc u-hi)))
+              ((o4 !strbuf) (push-int o3 82 (f64->int (f64* (tx/text-width fc u-hi) 100.0)))))
+         (sweep-u16-units fc b (fx+ unit 1) o4 (fx+ cnt 1))))))
+
+;; Sweeps 9-byte scalar tail ("aaaaaaaa" + b for all b in 0..255) across scan-printable, dec1, tw1, and count-sp (256 cases).
+(def- sweep-tail9 ((fs tx/Font) (d rd/Doc) (res po/Obj) (b i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= b 256)
+    (values (strbuf-to-str out) cnt)
+    (let* ((s9 (cat "aaaaaaaa" (bytes-byte b)))
+           ((o1 !strbuf) (push-lstr out 84 (tx/decode-bytes fs s9)))
+           ((o2 !strbuf) (push-int o1 83 (f64->int (f64* (tx/text-width fs s9) 100.0))))
+           ((o3 !strbuf) (tw-probe fs d res s9 (if (fx= b 32) 1 0) o2)))
+      (sweep-tail9 fs d res (fx+ b 1) o3 (fx+ cnt 1)))))
+
+;; Sweeps all short < 8B lengths (1..7) at every byte position (0..ln-1) for scan-printable and count-sp scalar tails (28 cases).
+(def- sweep-short-tails ((fs tx/Font) (d rd/Doc) (res po/Obj) (ln i64) (pos i64) (out !strbuf) (cnt i64))
+    -> (values str i64)
+  (cond
+    ((fx> ln 7) (values (strbuf-to-str out) cnt))
+    ((fx>= pos ln) (sweep-short-tails fs d res (fx+ ln 1) 0 out cnt))
+    (t (let* ((pfx (rep-str "a" pos (strbuf-new 8)))
+              (sfx (rep-str "z" (fx- (fx- ln 1) pos) (strbuf-new 8)))
+              (s-sp (cat pfx " " sfx))
+              (s-a0 (cat pfx (bytes-byte 160) sfx))
+              (s-1f (cat pfx (bytes-byte 31) sfx))
+              (s-7f (cat pfx (bytes-byte 127) sfx))
+              ((o1 !strbuf) (tw-probe fs d res s-sp 1 out))
+              ((o2 !strbuf) (tw-probe fs d res s-a0 0 o1))
+              ((o3 !strbuf) (push-lstr o2 112 (tx/decode-bytes fs s-a0)))
+              ((o4 !strbuf) (push-lstr o3 113 (tx/decode-bytes fs s-1f)))
+              ((o5 !strbuf) (push-lstr o4 114 (tx/decode-bytes fs s-7f))))
+         (sweep-short-tails fs d res ln (fx+ pos 1) o5 (fx+ cnt 1))))))
+
+;; Records one adjacent carry-trap pair (a, b) at offset pos (0..8, hitting 0/1..6/7, 7/8, 8/9).
+(def- probe-carry-pair ((fs tx/Font) (fc tx/Font) (a i64) (b i64) (pos i64) (out !strbuf)) -> !strbuf
+  (let* ((s (cat (rep-str "m" pos (strbuf-new 16)) (bytes-byte a) (bytes-byte b) (rep-str "n" (fx- 14 pos) (strbuf-new 16))))
+         (u16 (cat (rep-str (cat (bytes-byte 0) "A") (fxand pos 3) (strbuf-new 16))
+                   (bytes-byte a) (bytes-byte b) (bytes-byte 0) "B" (bytes-byte 0) "C" (bytes-byte 0) "D"))
+         ((o1 !strbuf) (push-lstr out 100 (tx/decode-bytes fs s)))
+         ((o2 !strbuf) (push-int o1 119 (f64->int (f64* (tx/text-width fs s) 100.0))))
+         ((o3 !strbuf) (push-lstr o2 117 (tx/decode-bytes fc u16))))
+    (push-int o3 118 (f64->int (f64* (tx/text-width fc u16) 100.0)))))
+
+;; Exercises 22 adjacent carry-trap pairs across offsets 0/1..6/7, 7/8, and 8/9 (198 cases).
+(def- sweep-carry-pairs ((fs tx/Font) (fc tx/Font) (ps (vec (pair i64 i64))) (idx i64) (pos i64) (out !strbuf) (cnt i64))
+    -> (values str i64)
+  (cond
+    ((fx>= idx (len ps)) (values (strbuf-to-str out) cnt))
+    ((fx>= pos 9) (sweep-carry-pairs fs fc ps (fx+ idx 1) 0 out cnt))
+    (t (let ((pr (at ps idx)))
+         (sweep-carry-pairs fs fc ps idx (fx+ pos 1) (probe-carry-pair fs fc (car pr) (cdr pr) pos out) (fx+ cnt 1))))))
+
+;; Appends sorted key->val entries of a CMap map deterministically into out.
+(def- ser-cmap-keys ((ks (list i64)) (m (map i64 str)) (out !strbuf)) -> !strbuf
+  (if (null ks)
+    out
+    (let ((k (car ks)))
+      (ser-cmap-keys (cdr ks) m (push-lstr (push-int out 75 k) 86 (get-or m k ""))))))
+
+;; Exercises CMap bfchar/bfrange (0..2B empty/wrap, 4B, >4B prefix, surrogates, array) + 100k cap with >512B skip sentinel (2 cases).
+(def- check-cmap-cases ((out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((cm1 (cat "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+                   "6 beginbfrange\n"
+                   "<0020> <0025> <0041>\n"
+                   "<0030> <0033> <00610062>\n"
+                   "<0040> <0042> <00410042004300440045>\n"
+                   "<0050> <0053> [<0058> <D83DDE00> <D800> <20AC>]\n"
+                   "<0070> <0071> <>\n"
+                   "<0072> <0073> <FFFF>\n"
+                   "endbfrange\n"
+                   "5 beginbfchar\n"
+                   "<0060> <41>\n"
+                   "<0061> <00E9>\n"
+                   "<0062> <0041004200430044>\n"
+                   "<0063> <D83DDE800041>\n"
+                   "<0064> <D8000041>\n"
+                   "endbfchar\nendcmap end end\n"))
+         (m1 (tx/parse-cmap cm1))
+         ;; Exhaust rem from 100,000 down to 2 via 99x1000 + 998 = 99,998 entries (fits <= 8 MiB WASI compact heap),
+         ;; then consume 1 entry via <1000> <1000> [<0041> <0042> <640-hex> <0043>] (rem stays 1, skipping >512B window),
+         ;; followed by <1010> <005A> (Z, MUST land proving exact post-']' resume) and <1011> <0059> (Y, rejected at rem == 0).
+         (big-skip (cat "101 beginbfrange\n"
+                        (rep-str "<0000> <03E7> <0020>\n" 99 (strbuf-new 2048))
+                        "<0000> <03E5> <0020>\n"
+                        "<1000> <1000> [<0041> <0042> <"
+                        (rep-str "0041" 160 (strbuf-new 640))
+                        "> <0043>]\nendbfrange\n"
+                        "2 beginbfchar <1010> <005A> <1011> <0059> endbfchar\n"))
+         (m2 (tx/parse-cmap big-skip))
+         (_ (assert-eq (fx= (len m2) 1002) (cat "expected 1002 CMap entries after 100k rem cap, got " (str (len m2)))))
+         (_ (assert-eq (equal (get-or m2 4096 "") "A") "expected 0x1000 -> A"))
+         (_ (assert-eq (equal (get-or m2 4112 "") "Z") "expected 0x1010 -> Z after >512B hex skip"))
+         (_ (assert-eq (equal (get-or m2 4113 "") "") "expected 0x1011 rejected at exact 100k cap"))
+         ((o1 !strbuf) (ser-cmap-keys (map-keys m1) m1 (push-int out 77 (len m1))))
+         ((o2 !strbuf) (push-int o1 77 (len m2)))
+         ((o3 !strbuf) (push-lstr (push-lstr (push-lstr o2 86 (get-or m2 0 "")) 86 (get-or m2 999 "")) 86 (get-or m2 1000 "")))
+         ((o4 !strbuf) (push-lstr (push-lstr (push-lstr (push-lstr o3 86 (get-or m2 4096 "")) 86 (get-or m2 4097 ""))
+                                             86 (get-or m2 4112 "")) 86 (get-or m2 4113 ""))))
+    (values (strbuf-to-str o4) (fx+ cnt 2))))
+
+;; Helper asserting a Result<str, str> is (r/Err expected) without raising.
+(def- assert-err ((rv (r/Result str str)) (want str) (tag str)) -> i64
+  (match rv
+    ((r/Err e) (assert-eq (equal e want) (cat tag ": got Err " e)))
+    ((r/Ok s) (assert-eq nil (cat tag ": expected Err, got Ok len=" (str (len s)))))))
+
+;; Exercises odd-byte Type0 dec2/tw2, short Tw tails, >4 KiB chunks, 4096B boundary flushes, >4 KiB glyph, and rem-overflow (15 cases).
+(def- check-odd-and-chunks ((fs tx/Font) (fc tx/Font) (d rd/Doc) (res po/Obj) (out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((odd1 "A")
+         (odd3 (cat (bytes-byte 0) "A" (bytes-byte 66)))
+         (odd9a (cat (bytes-byte 0) "A" (bytes-byte 0) "B" (bytes-byte 0) "C" (bytes-byte 0) "D" (bytes-byte 127)))
+         (odd9b (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 2) (bytes-byte 1) (bytes-byte 2) (bytes-byte 2) (bytes-byte 0) "A" (bytes-byte 255)))
+         (big1 (cat (rep-str (cat "MultiChunkWinAnsi" (bytes-byte 128) "ok") 260 (strbuf-new 5600)) (bytes-byte 147) "end" (bytes-byte 148)))
+         (u16-unit (cat (bytes-byte 0) "A" (bytes-byte 0) "b" (bytes-byte 0) "C" (bytes-byte 0) "d" (bytes-byte 2) (bytes-byte 2)))
+         (big2 (cat (rep-str u16-unit 900 (strbuf-new 9200)) (bytes-byte 0) "Z" (bytes-byte 65)))
+         ;; Exact 4096 B pre-append boundary tests: 4094 + 3B WinAnsi, >4096B /Differences glyph, 4092/4093 + 3B odd / 4B surrogate.
+         (b4094 (cat (rep-str "a" 4094 (strbuf-new 4096)) (bytes-byte 128) "z"))
+         (huge-nm (rep-str "g" 4200 (strbuf-new 4200)))
+         (f-huge (tx/load-font d
+                   (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "Type1"))
+                                   (cons "BaseFont" (po/PName "Helvetica"))
+                                   (cons "Encoding" (po/PDict (list (cons "BaseEncoding" (po/PName "WinAnsiEncoding"))
+                                                                    (cons "Differences" (po/PArr (vec (po/PInt 65) (po/PName huge-nm)))))))))))
+         (u4092 (rep-str (cat (bytes-byte 0) "A") 4092 (strbuf-new 8192)))
+         (u4093 (cat u4092 (bytes-byte 0) "B"))
+         (surr4 (cat (bytes-byte 216) (bytes-byte 61) (bytes-byte 222) (bytes-byte 128)))
+         ;; Bounded rem-overflow short-circuit tests via rd/open-limited (max-total = 5000): simple WinAnsi + Type0 bfchar.
+         (pdf-min "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n")
+         (d-cap (match (rd/open-limited pdf-min (po/limits-with-max-total (po/default-limits) 5000))
+                  ((r/Ok d0) d0) ((r/Err e) (error e))))
+         (r-ovf1 (tx/text-of-content d-cap res (cat "BT /F1 12 Tf (" (rep-str (bytes-byte 128) 2000 (strbuf-new 2048)) ") Tj ET")))
+         (cm-32 (cat "1 beginbfchar <0001> <" (rep-str "0041" 32 (strbuf-new 128)) "> endbfchar\n"))
+         (fc-32 (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "Type0"))
+                                (cons "BaseFont" (po/PName "BigCID"))
+                                (cons "DescendantFonts" (po/PArr (vec (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "CIDFontType2")) (cons "DW" (po/PInt 500)))))))
+                                (cons "ToUnicode" (po/PStream nil cm-32)))))
+         (res-32 (po/PDict (list (cons "Font" (po/PDict (list (cons "FC" fc-32)))))))
+         (r-ovf2 (tx/text-of-content d-cap res-32 (cat "BT /FC 12 Tf (" (rep-str (cat (bytes-byte 0) (bytes-byte 1)) 200 (strbuf-new 512)) ") Tj ET")))
+         (_ (assert-err r-ovf1 "pdf: decoded content exceeds limit" "dec1 rem overflow"))
+         (_ (assert-err r-ovf2 "pdf: decoded content exceeds limit" "dec2 rem overflow"))
+         ((o1 !strbuf) (push-int (push-lstr out 79 (tx/decode-bytes fc odd1)) 87 (f64->int (f64* (tx/text-width fc odd1) 100.0))))
+         ((o2 !strbuf) (push-int (push-lstr o1 79 (tx/decode-bytes fc odd3)) 87 (f64->int (f64* (tx/text-width fc odd3) 100.0))))
+         ((o3 !strbuf) (push-int (push-lstr o2 79 (tx/decode-bytes fc odd9a)) 87 (f64->int (f64* (tx/text-width fc odd9a) 100.0))))
+         ((o4 !strbuf) (push-int (push-lstr o3 79 (tx/decode-bytes fc odd9b)) 87 (f64->int (f64* (tx/text-width fc odd9b) 100.0))))
+         ((o5 !strbuf) (tw-probe fs d res "  " 2 (tw-probe fs d res " a " 2 (tw-probe fs d res "  a  " 4 o4))))
+         ((o6 !strbuf) (push-lstr o5 67 (tx/decode-bytes fs big1)))
+         ((o7 !strbuf) (push-lstr o6 67 (tx/decode-bytes fc big2)))
+         ((o8 !strbuf) (push-lstr o7 66 (tx/decode-bytes fs b4094)))
+         ((o9 !strbuf) (push-lstr (push-lstr o8 71 (tx/decode-bytes f-huge "xAy")) 71 (tx/decode-bytes f-huge "Ay")))
+         ((o10 !strbuf) (push-lstr (push-lstr o9 72 (tx/decode-bytes fc (cat u4092 "Z"))) 72 (tx/decode-bytes fc (cat u4093 "Z"))))
+         ((o11 !strbuf) (push-lstr (push-lstr o10 74 (tx/decode-bytes fc (cat u4092 surr4))) 74 (tx/decode-bytes fc (cat u4093 surr4))))
+         ((o12 !strbuf) (push-res (push-res o11 r-ovf1) r-ovf2)))
+    (values (strbuf-to-str o12) (fx+ cnt 15))))
+
+;; Exercises TJ kerning, q/Q Saved + pfs preservation, rotated CTM, BI..ID..EI, nested Form Do, and O(1)-stack stress (9 cases).
+(def- check-stream-and-forms ((d rd/Doc) (out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((f1 (mk-simple-dict))
+         (f2 (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "Type1"))
+                             (cons "BaseFont" (po/PName "Courier")) (cons "Encoding" (po/PName "WinAnsiEncoding")))))
+         (f-diff (po/PDict (list (cons "Type" (po/PName "Font")) (cons "Subtype" (po/PName "Type1"))
+                                 (cons "BaseFont" (po/PName "Helvetica"))
+                                 (cons "Encoding" (po/PDict (list (cons "BaseEncoding" (po/PName "WinAnsiEncoding"))
+                                                                  (cons "Differences" (po/PArr (vec (po/PInt 65) (po/PName "Euro") (po/PName "UnknownGlyph")))))))
+                                 (cons "ToUnicode" (po/PStream nil "1 beginbfchar <0042> <005A> endbfchar")))))
+         (fres (po/PDict (list (cons "Font" (po/PDict (list (cons "F1" f1) (cons "F2" f2)))))))
+         (leaf-form (po/PStream (list (cons "Type" (po/PName "XObject")) (cons "Subtype" (po/PName "Form"))
+                                      (cons "Resources" fres))
+                                "BT /F2 10 Tf 0 0 Td (LeafFormText) Tj ET"))
+         (mid-res (po/PDict (list (cons "Font" (po/PDict (list (cons "F1" f1))))
+                                  (cons "XObject" (po/PDict (list (cons "L1" leaf-form)))))))
+         (mid-form (po/PStream (list (cons "Type" (po/PName "XObject")) (cons "Subtype" (po/PName "Form"))
+                                     (cons "Resources" mid-res))
+                               "BT /F1 11 Tf 0 0 Td (MidForm) Tj ET /L1 Do"))
+         (res (po/PDict (list (cons "Font" (po/PDict (list (cons "F1" f1) (cons "F2" f2) (cons "F3" f-diff) (cons "FC" (mk-cid-dict)))))
+                              (cons "XObject" (po/PDict (list (cons "M1" mid-form)))))))
+         (s-tj "BT /F1 12 Tf 14 TL 72 720 Td [(Hel) -10 (lo) -280 (Wor) 5 (ld!)] TJ T* (Second line) Tj ET")
+         (s-qq "BT /F1 12 Tf 72 720 Td (A) Tj q /F2 8 Tf 2 0 0 2 10 20 cm (B) Tj Q (C) Tj ET")
+         ;; Q pfs preservation with no Tj between Tf and Q (both bare and gap-sensitive space check).
+         (s-qq-pfs1 "BT /F1 12 Tf 72 720 Td (A) Tj q /F2 8 Tf Q (C) Tj ET")
+         (s-qq-pfs2 "BT /F2 24 Tf 72 720 Td (A) Tj q /F1 6 Tf 0 -30 Td (B) Tj /F2 30 Tf Q 6 0 Td (C) Tj ET")
+         (s-rot "q 0 1 -1 0 100 100 cm BT /F1 12 Tf 0 0 Td (Rot1) Tj 0 -15 Td (Rot2) Tj ET Q")
+         (s-img (cat "BT /F1 12 Tf 72 720 Td (Before) Tj ET BI /W 1 /H 1 ID " (rep-str "x" 600 (strbuf-new 600)) " EI BT /F1 12 Tf 72 700 Td (After) Tj ET"))
+         (s-do (cat "BT /F1 12 Tf 72 720 Td (Top) Tj ET " (rep-str "/M1 Do " 25 (strbuf-new 200))))
+         (s-diff "BT /F3 12 Tf 72 720 Td (ABC) Tj /FC 12 Tf 72 700 Td <00480069020002010202> Tj ET")
+         ;; O(1)-stack stress test: 600 Tj ops + 4200 nested q/Q (exceeds 4096 q-cap!).
+         (s-o1 (cat (rep-str "q " 4200 (strbuf-new 8400))
+                    "BT /F1 12 Tf 14 TL 72 720 Td "
+                    (rep-str "(x) Tj " 600 (strbuf-new 4200))
+                    "ET "
+                    (rep-str "Q " 4200 (strbuf-new 8400))))
+         ((o1 !strbuf) (push-res out (tx/text-of-content d res s-tj)))
+         ((o2 !strbuf) (push-res o1 (tx/text-of-content d res s-qq)))
+         ((o3 !strbuf) (push-res o2 (tx/text-of-content d res s-qq-pfs1)))
+         ((o4 !strbuf) (push-res o3 (tx/text-of-content d res s-qq-pfs2)))
+         ((o5 !strbuf) (push-res o4 (tx/text-of-content d res s-rot)))
+         ((o6 !strbuf) (push-res o5 (tx/text-of-content d res s-img)))
+         ((o7 !strbuf) (push-res o6 (tx/text-of-content d res s-do)))
+         ((o8 !strbuf) (push-res o7 (tx/text-of-content d res s-diff)))
+         ((o9 !strbuf) (push-res o8 (tx/text-of-content d res s-o1))))
+    (values (strbuf-to-str o9) (fx+ cnt 9))))
+
+;; Computes the golden SHA-256 parity digest and exact runtime case count across all corpus categories.
+(def- compute-golden () -> (values str i64)
+  (let* ((d (mk-doc))
+         (fdict (mk-simple-dict))
+         (res (po/PDict (list (cons "Font" (po/PDict (list (cons "F1" fdict)))))))
+         (fs (tx/load-font d fdict))
+         (fc (tx/load-font d (mk-cid-dict)))
+         (pairs (vec (cons 0 32) (cons 31 32) (cons 32 32) (cons 32 33) (cons 126 127)
+                     (cons 127 128) (cons 128 127) (cons 255 127) (cons 255 255) (cons 127 127)
+                     (cons 0 65) (cons 0 126) (cons 0 127) (cons 0 128) (cons 1 65)
+                     (cons 216 0) (cons 216 61) (cons 222 128) (cons 223 255)
+                     (cons 160 32) (cons 32 160) (cons 147 148))))
+    (bind (s1 c1) (sweep-swar-lanes fs d res 0 0 (strbuf-new 262144) 0)
+      (bind (s2 c2) (sweep-u16-units fc 0 0 (strbuf-new 65536) 0)
+        (bind (s3 c3) (sweep-tail9 fs d res 0 (strbuf-new 32768) 0)
+          (bind (s4 c4) (sweep-short-tails fs d res 1 0 (strbuf-new 8192) 0)
+            (bind (s5 c5) (sweep-carry-pairs fs fc pairs 0 0 (strbuf-new 65536) 0)
+              (bind (s6 c6) (check-cmap-cases (strbuf-new 4096) 0)
+                (bind (s7 c7) (check-odd-and-chunks fs fc d res (strbuf-new 32768) 0)
+                  (bind (s8 c8) (check-stream-and-forms d (strbuf-new 16384) 0)
+                    (let* ((total (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) (fx+ (fx+ c5 c6) (fx+ c7 c8))))
+                           (payload (cat s1 s2 s3 s4 s5 s6 s7 s8 "COUNT=" (str total) ";")))
+                      (values (hex-str (sha256 payload) 0 (strbuf-new 64)) total))))))))))))
+
+;; Entrypoint executing all Wave-8T differential, SWAR, carry-trap, CMap, bounded-chunk, Form XObject, and golden assertions.
+(def main () -> str
+  (bind (dg cnt) (compute-golden)
+    (let* ((_ (assert-eq (fx= cnt 3836) (cat "expected 3836 cases, got " (str cnt))))
+           (_ (assert-eq (equal dg "a7abd1135d0d9f4c0be4bf4539981b1ba01c7d74c4554fbd17fde7746cd1c304")
+                         (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))
+      (cat "ALL_TESTS_PASSED " (str cnt) " cases DIGEST=" dg))))
