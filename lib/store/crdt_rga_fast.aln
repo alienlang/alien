@@ -666,11 +666,11 @@
     (let ((o (skip-in-blk b off l r key)))
       (if (fx< o (u8-vec-u32-at b 4))
         (values ser o b)
-        (let ((biw (i64-vec-ref binfo ser)))
+        (let ((biw (fx+ (i64-vec-ref binfo ser) 0)))
           (bind ((nci i64) (nbi i64)) (next-blk cs (fxshr biw 33) (fxand (fxshr biw 27) 63))
             (if (fx< nci 0)
               (values ser o b)
-              (let* ((nser (i32-vec-ref (vec-ref cs nci) nbi)) (nb (vec-ref bufs nser))
+              (let* (((nbs i32-vec) (vec-ref cs nci)) (nser (i32-vec-ref nbs nbi)) ((nb u8-vec) (vec-ref bufs nser))
                      (nw (not (fx= (fxand (u8-vec-u32-at nb 0) 1) 0))))
                 (if (fx> (blk-key-raw nb nw 0) key)
                   (skip-blk-batch cs binfo bufs nser nb 1 l r key)
@@ -703,7 +703,7 @@
   (def batch-find-chain ((bufs (&vec u8-vec)) (binfo &i64-vec) (wovl (map i64 i64))
                          (dr i64) (ds i64) (ser i64)) -> (values i64 i64 i64 u8-vec)
     (if (fx>= ser 0)
-      (let* ((b0 (vec-ref bufs ser))
+      (let* (((b0 u8-vec) (vec-ref bufs ser))
              (wide (not (fx= (fxand (u8-vec-u32-at b0 0) 1) 0)))
              (o
                (cond
@@ -712,13 +712,13 @@
                  (t (scan-tag-c8 b0 (id-c24 dr ds) (u8-vec-u32-at b0 4))))))
         (if (fx>= o 0)
           (values ser o (blk-lam-raw b0 o) b0)
-          (batch-find-chain bufs binfo wovl dr ds (fx- (fxand (i64-vec-ref binfo ser) 33554431) 1))))
+          (batch-find-chain bufs binfo wovl dr ds (fx- (fxand (fx+ (i64-vec-ref binfo ser) 0) 33554431) 1))))
       (let ((ov (map-get wovl (pid dr ds))))
         (if (null ov)
           (values -1 0 0 (vec-ref bufs 0))
-          (let* ((s2 (fxshr ov 7)) (b0 (vec-ref bufs s2)) (o (find-in-blk b0 (pid dr ds) (fxand ov 127))))
+          (let* ((s2 (fxshr ov 7)) ((b0 u8-vec) (vec-ref bufs s2)) (o (find-in-blk b0 (pid dr ds) (fxand ov 127))))
             (if (fx>= o 0) (values s2 o (blk-lam-raw b0 o) b0)
-              (batch-find-chain bufs binfo (map) dr ds (fx- (fxand (i64-vec-ref binfo s2) 33554431) 1))))))))
+              (batch-find-chain bufs binfo (map) dr ds (fx- (fxand (fx+ (i64-vec-ref binfo s2) 0) 33554431) 1))))))))
 
   ;; Non-inlined wide-block lookup kept out of hot batch-loop-2rep L1I.
   (def batch-lookup-wide ((bufs (&vec u8-vec)) (binfo &i64-vec) (wovl (map i64 i64))
@@ -1586,7 +1586,7 @@
             (compact-wb-3 wb0 wb1 (u8-vec-set-u16 wb2 bp s1) bufs rm ser nbpos b (fx+ p 8) endp bi))
            (t (compact-wb-3 wb0 wb1 wb2 bufs rm ser nbpos b (fx+ p 8) endp bi)))))
       ((fx>= (fx+ ser 1) nbpos) (compact-wb-done bi wb0 wb1 wb2))
-      (t (let* ((ns (fx+ ser 1)) (nb (vec-ref bufs ns)))
+      (t (let* ((ns (fx+ ser 1)) ((nb u8-vec) (vec-ref bufs ns)))
            (compact-wb-3 wb0 wb1 wb2 bufs rm ns nbpos nb 56 (fx+ 56 (fxshl (u8-vec-u32-at nb 4) 3)) bi)))))
 
   ;; Compacts u16 wb0..wb3 + 128B wt0..wt3, clears flat binfo snext chains, and re-indexes blocks [sbase..nbpos) from bufs.

@@ -485,12 +485,10 @@
     (apply vec (proj3-rev r0 w0 r1 w01 r2 pv (fx- (vec-len pv) 1) nil)))
   ;; Select one row from (r0, r1, r2) by 2-bit tag (1=r0, 2=r1, 3=r2).
   (defmacro sel3 (tag r0 r1 r2) `(let ((t# ,tag)) (if (fx= t# 1) ,r0 (if (fx= t# 2) ,r1 ,r2))))
-  ;; Inline fast DbInt == DbInt join-key check with cold ek-eq fallback (eliminates call + cfg spills in pipe-pk2-d6!).
+  ;; Inline fast DbInt == DbInt join-key check with single cold ek-eq fallback (halves code size in pipe-pk2-d6!).
   (defmacro ek-eq-in (a b)
-    `(let ((a# ,a) (b# ,b))
-       (match a#
-         ((dbt/DbInt x#) (match b# ((dbt/DbInt y#) (fx= x# y#)) (_ (ek-eq a# b#))))
-         (_ (ek-eq a# b#)))))
+    `(let* ((a# ,a) (b# ,b) (r# (match a# ((dbt/DbInt x#) (match b# ((dbt/DbInt y#) (if (fx= x# y#) 1 0)) (_ -1))) (_ -1))))
+       (if (fx>= r# 0) (fx= r# 1) (ek-eq a# b#))))
   ;; Shared 2-step PK-probe join+project body used by both dense base=0 and sparse OrdTree walkers (0 duplication!).
   (defmacro pk2-join-step (r0 cfg bw lkp1 lkp2 acc emit-expr)
     `(match (vec-ref ,r0 (fxand (fxshr ,cfg 7) 127))
@@ -510,11 +508,16 @@
                              (cons ,emit-expr ,acc))))))
                     (_ ,acc))))))))
        (_ ,acc)))
-  ;; Emit one projected 6-column 2+2+2 row from (r0, r1, r2) via packed 6-bit pmode in cfg>>49.
+  ;; Emit one projected 6-column 2+2+2 row (bitmask of 3-table perms {27,30,39,45,54,57} guards r2 width >= 2; else sel3 reads only used tables).
   (defmacro pk2-emit6 (cfg r0 r1 r2)
-    `(let* ((pm# (fxshr ,cfg 49)) (p0# (sel3 (fxand pm# 3) ,r0 ,r1 ,r2))
-            (p1# (sel3 (fxand (fxshr pm# 2) 3) ,r0 ,r1 ,r2)) (p2# (sel3 (fxshr pm# 4) ,r0 ,r1 ,r2)))
-       (vec (vec-ref p0# 0) (vec-ref p0# 1) (vec-ref p1# 0) (vec-ref p1# 1) (vec-ref p2# 0) (vec-ref p2# 1))))
+    `(let ((pm# (fxshr ,cfg 49)))
+       (if (and (fx>= pm# 0) (fx< pm# 60) (not (fx= (fxand (fxshr 162165321921200128 pm#) 1) 0)))
+         (let ((a0# (vec-ref ,r0 0)) (a1# (vec-ref ,r0 1)) (b0# (vec-ref ,r1 0)) (b1# (vec-ref ,r1 1)) (c0# (vec-ref ,r2 0)) (c1# (vec-ref ,r2 1)))
+           (case pm#
+             (57 (vec a0# a1# b0# b1# c0# c1#)) (45 (vec a0# a1# c0# c1# b0# b1#)) (54 (vec b0# b1# a0# a1# c0# c1#))
+             (30 (vec b0# b1# c0# c1# a0# a1#)) (39 (vec c0# c1# a0# a1# b0# b1#)) (t (vec c0# c1# b0# b1# a0# a1#))))
+         (let ((p0# (sel3 (fxand pm# 3) ,r0 ,r1 ,r2)) (p1# (sel3 (fxand (fxshr pm# 2) 3) ,r0 ,r1 ,r2)) (p2# (sel3 (fxshr pm# 4) ,r0 ,r1 ,r2)))
+           (vec (vec-ref p0# 0) (vec-ref p0# 1) (vec-ref p1# 0) (vec-ref p1# 1) (vec-ref p2# 0) (vec-ref p2# 1))))))
   ;; Zero-loop 4-arg single-row dense base=0 2-step PK-probe join+project (shared by n=1 fast path & pipe-pk2-d6!).
   (def- pipe-pk2-d6-row ((r0 (vec dbt/DbVal)) (l1 (vec (? (vec dbt/DbVal)))) (l2 (vec (? (vec dbt/DbVal)))) (cfg i64)) -> (? (vec dbt/DbVal))
     (match (vec-ref r0 (fxand (fxshr cfg 7) 127))

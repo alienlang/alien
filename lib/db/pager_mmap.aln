@@ -80,13 +80,20 @@
             ((fx< (mrd h (fx+ poff (fxshl (fx+ eb (fxshl g 1)) 3))) key) (mup-ix h poff eb n key g 1))
             (t (mdown-ix h poff eb key g 1)))))
   ;; == 3. 6-arg zero-spill descent, point lookup, inline row run and range scan ==
-  ;; 6-arg zero-TLS-spill point lookup on resident leaf at entry base peb (n entries, 100% __pwf via rd-fx!).
-  (def- rleaf-get ((st !i64-vec) (peb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
-    (let* ((pos (gp/lb-bounded-ix st peb n key lo hi)) (w (fx+ peb (fxshl pos 1)))
-           (hit (and (fx< pos n) (fx= (rd-fx st w) key))) (v (if hit (rd-fx st (fx+ w 1)) 0)))
-      (wr (wr (wr st (mx serv) 1) (pg/pager-ix-found) (if hit 1 0)) (pg/pager-ix-val) v)))
   ;; Write mapped leaf lookup result (serv=1, found=f, val=v) into state registers.
   (defmacro mleaf-ret (st f v) `(wr (wr (wr ,st (mx serv) 1) (pg/pager-ix-found) ,f) (pg/pager-ix-val) ,v))
+  ;; Non-inlined fallback for non-dense rleaf-get (keeps hot rleaf-get 1-load dense path tiny in L1I & Wasm32!).
+  (def- rleaf-get-slow ((st !i64-vec) (peb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
+    (if (fx< peb -1) (rleaf-get-slow st 0 n key lo hi)
+      (let* ((pos (gp/lb-bounded-ix st peb n key lo hi)) (w (fx+ peb (fxshl pos 1)))
+             (hit (and (fx< pos n) (fx= (rd-fx st w) key))) (v (if hit (rd-fx st (fx+ w 1)) 0)))
+        (mleaf-ret st (if hit 1 0) v))))
+  ;; 6-arg zero-TLS-spill point lookup on resident leaf at entry base peb (1-load dense fast path, else rleaf-get-slow).
+  (def- rleaf-get ((st !i64-vec) (peb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
+    (if (and (fx<= lo key) (fx< key hi) (in-span-p lo hi) (fx= (fx- hi lo) n))
+      (let ((w (fx+ peb (fxshl (fx- key lo) 1))))
+        (if (fx= (rd-fx st w) key) (let ((v (rd-fx st (fx+ w 1)))) (mleaf-ret st 1 v)) (rleaf-get-slow st peb n key lo hi)))
+      (rleaf-get-slow st peb n key lo hi)))
   ;; Mapped leaf point lookup: single 16-entry (32-word) window read + win-lb (3 locks vs 6..16; dense hits skip this completely).
   (def- mleaf-get-near ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
     (if (not (and (fx>= n 16) (fx<= n 1024) (fx<= lo key) (fx< key hi) (in-span-p lo hi)))
@@ -223,15 +230,19 @@
       mdesc-get-map-miss))
   ;; True when the pager carries no error and pager.db is mapped (else every call takes the pool path).
   (defmacro mapped-p (st) `(and (fx> (rd-fx ,st (mx h)) 0) (fx= (rd-fx ,st (pg/pager-ix-err)) 0)))
-  ;; pager-get through the mapping: single-frame fast path (0 mcache-ep-once on resident hits, 1 mroot-desc, 0 dup err!).
+  ;; Non-inlined cold pool fallback for pager-mmap-get (keeps pg/pager-get out of hot pager-mmap-get L1I & Wasm32!).
+  (def- mget-cold ((st !i64-vec) (key i64) (clr i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (fx= clr -99) (mget-cold st key 0)
+      (let (((s1 !i64-vec) (pg/pager-get st key))) (if (fx= clr 1) (wr s1 (mx serv) 0) s1))))
+  ;; pager-get through the mapping: single-frame L1I-compact fast path (0 inlined pg/pager-get copies!).
   (def pager-mmap-get ((st0 !i64-vec) (key i64)) -> !i64-vec (!fs !fs-ro !try)
-    (if (not (fx= (rd-fx st0 (pg/pager-ix-err)) 0)) (wr (pg/pager-get st0 key) (mx serv) 0)
+    (if (not (fx= (rd-fx st0 (pg/pager-ix-err)) 0)) (mget-cold st0 key 1)
       (let* ((wb0 (pg/pager-wb-count st0))
              ((s0 !i64-vec) (if (fx> wb0 0) (pg/pager-wb-probe st0 key) st0)))
         (cond ((and (fx> wb0 0) (fx= (rd-fx s0 (pg/pager-ix-found)) 1)) (wr s0 (mx serv) 0))
-          ((fx<= (rd-fx s0 (mx h)) 0) (wr (pg/pager-get s0 key) (mx serv) 0))
+          ((fx<= (rd-fx s0 (mx h)) 0) (mget-cold s0 key 1))
           (t (let (((s1 !i64-vec) (mroot-desc s0 key mdesc-get 0)))
-               (if (fx= (rd-fx s1 (mx serv)) 0) (pg/pager-get s1 key) s1)))))))
+               (if (fx= (rd-fx s1 (mx serv)) 0) (mget-cold s1 key 0) s1)))))))
   ;; Store scan progress (scan-n, val=sum, serv=sv) into state registers.
   (defmacro mscan-ret (st cnt sum sv) `(wr (wr (wr ,st (pg/pager-ix-scan-n) ,cnt) (pg/pager-ix-val) ,sum) (mx serv) ,sv))
   ;; 2-arm BCE tail loop for mrun-pv-dense (copies remaining 0..3 pairs from ev[e..end) into st[o..)).
@@ -447,9 +458,13 @@
         (let* ((ep (mcache-ep-once st h)) (lim (if (fx> limit (pg/pager-scan-max)) (pg/pager-scan-max) limit))
                ((s0 !i64-vec) (wr (wr (wr st (mx ref) hi) (mx n) lim) (mx eb) mask)))
           (mroot-desc s0 lo mdesc-scan (fxshl ep 6))))))
-  ;; Resident leaf run copy up to hi; leaves serv = 0 if the run reaches the end of a non-rightmost leaf.
+  ;; Resident leaf run copy up to hi (2-load exact stride-16 hit skips lb-bounded-ix + up-gallop on inline rows!).
   (def- frame-run ((st !i64-vec) (p i64) (eb i64) (n i64) (key i64) (hi i64) (lo i64) (hb i64)) -> !i64-vec
-    (let* ((peb (fx+ p eb)) (i (gp/lb-bounded-ix st peb n key lo hb))
+    (let* ((peb (fx+ p eb))
+           (g0 (if (and (fx>= n 4) (fx<= lo key) (fx< key hb) (in-span-p lo hb) (fx= (fx- hb lo) (fxshl n 4)))
+                 (fx+ (fxshr (fx- key lo) 4) (if (fx= (fxand lo 31) 31) 1 2)) -1))
+           (i (if (and (fx> g0 0) (fx< g0 n) (fx< (rd-fx st (fx+ peb (fxshl (fx- g0 1) 1))) key)
+                       (fx>= (rd-fx st (fx+ peb (fxshl g0 1))) key)) g0 (gp/lb-bounded-ix st peb n key lo hb)))
            ((s2 !i64-vec) (frame-copy st (fx+ peb (fxshl i 1)) (fx+ peb (fxshl n 1)) hi 0))
            (e (fx+ i (rd-fx s2 (pg/pager-ix-scan-n)))))
       (wr s2 (mx serv) (if (or (fx< e n) (fx= (rd-fx s2 (fx+ p 6)) 0)) 1 0))))
@@ -490,19 +505,30 @@
                                   (if (fx>= j2 8) (wr s2 30 2)
                                     (let ((k2 (i64-vec-ref wv (fxshl j2 1))))
                                       (if (and (fixnump k2) (fx> k2 hi)) (wr s2 30 2) (win-copy8-lp s2 wv j2 hi 2)))))))))))))))
-  ;; Mapped leaf run read: 16-word (8-entry) window + direct j0=g-a exact-hit shortcut skipping win-lb8 & wv[0]!
+  ;; Mapped leaf run read: 1-cache-line (8-word/4-pair) exact window for stride-16 inline rows (k<=2), else 16-word window!
   (def- mapped-run-win ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (rr i64) (key i64) (rhi i64) (lo i64) (hb i64)) -> !i64-vec (!fs-ro)
-    (if (and (fx>= n 8) (fx<= n 1024) (fx<= lo key) (fx< key hb) (in-span-p lo hb))
-      (let* ((g (interp-g key lo hb n)) (a (cond ((fx> g (fx- n 6)) (fx- n 8)) ((fx> g 2) (fx- g 3)) (t 0)))
-             (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) 16))
-             (j0 (fx- g a)) (rk0 (i64-vec-ref wv (fxshl j0 1)))
-             (hit0 (and (fixnump rk0) (fx= rk0 key) (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key))))
-             (j (if hit0 j0 (win-lb8 wv key))))
-        (if (not (or hit0 (and (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (fx< j 8)))) (wr st (mx serv) 0)
-          (let* (((s1 !i64-vec) (win-copy8 (wr st (mx serv) 1) wv j rhi)) (e (fx+ j (rd-fx s1 (pg/pager-ix-scan-n)))))
-            (cond ((fx= (rd-fx s1 (mx serv)) 0) s1) ((fx< e 8) s1)
-                  ((and (fx= (fx+ a 8) n) (fixnump rr) (fx= rr 0)) s1) (t (wr s1 (mx serv) 0))))))
-      (wr st (mx serv) 0)))
+    (if (not (and (fx>= n 8) (fx<= n 1024) (fx<= lo key) (fx< key hb) (in-span-p lo hb))) (wr st (mx serv) 0)
+      (let* ((sp (fx- hb lo)) (g0 (fxshr (fx- key lo) 4)) (a (if (fx= (fxand lo 31) 31) g0 (fx+ g0 1))))
+        (if (and (fx= sp (fxshl n 4)) (fx<= (fx- rhi key) 31) (fx<= (fx+ a 4) n))
+          (let* ((wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) 8))
+                 (kp (i64-vec-ref wv 0)) (k0 (i64-vec-ref wv 2)) (v0 (i64-vec-ref wv 3))
+                 (k1 (i64-vec-ref wv 4)) (v1 (i64-vec-ref wv 5)) (k2 (i64-vec-ref wv 6)))
+            (if (and (fixnump kp) (fx< kp key) (fixnump k0) (fx>= k0 key) (fx<= k0 rhi) (fixnump v0)
+                     (fixnump k1) (fx<= k1 rhi) (fixnump v1) (fixnump k2) (fx> k2 rhi))
+              (wr (wr (wr (wr (wr (wr st (mx serv) 1) 832 k0) 833 v0) 834 k1) 835 v1) 30 2)
+              (mapped-run-win8 st h poff eb n rr key rhi g0)))
+          (mapped-run-win8 st h poff eb n rr key rhi (interp-g key lo hb n))))))
+  ;; General 16-word (8-entry) mapped leaf run window (fallback for non-uniform stride or >2-word rows).
+  (def- mapped-run-win8 ((st !i64-vec) (h i64) (poff i64) (eb i64) (n i64) (rr i64) (key i64) (rhi i64) (g i64)) -> !i64-vec (!fs-ro)
+    (let* ((a (cond ((fx> g (fx- n 6)) (fx- n 8)) ((fx> g 2) (fx- g 3)) (t 0)))
+           (wv (fd-mmap-read-i64-vec h (fx+ poff (fxshl (fx+ eb (fxshl a 1)) 3)) 16))
+           (j0 (fx- g a)) (rk0 (i64-vec-ref wv (fxshl j0 1)))
+           (hit0 (and (fixnump rk0) (fx= rk0 key) (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key))))
+           (j (if hit0 j0 (win-lb8 wv key))))
+      (if (not (or hit0 (and (or (fx= a 0) (fx< (fxw (i64-vec-ref wv 0)) key)) (fx< j 8)))) (wr st (mx serv) 0)
+        (let* (((s1 !i64-vec) (win-copy8 (wr st (mx serv) 1) wv j rhi)) (e (fx+ j (rd-fx s1 (pg/pager-ix-scan-n)))))
+          (cond ((fx= (rd-fx s1 (mx serv)) 0) s1) ((fx< e 8) s1)
+                ((and (fx= (fx+ a 8) n) (fixnump rr) (fx= rr 0)) s1) (t (wr s1 (mx serv) 0)))))))
   ;; Cold mapped-page header read for mdesc-run (populates verified leaf-header cache when wblen == 0; preserves dep!).
   (def- mdesc-run-map-miss ((st0 !i64-vec) (h i64) (pid i64) (key i64) (dep i64) (lo i64) (hi i64)) -> !i64-vec (!fs-ro)
     (mdesc-miss-body st0 h pid key dep lo hi 2
