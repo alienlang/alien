@@ -126,16 +126,16 @@
                (rd/plan-batch (stream-src st) body (m/message-body msg) h sc sel lim)))
         (else (r/Ok nil)))))
 
-  ;; Applies the next message with its buffers decompressed ahead of time (pre, already charged up to used):
-  ;; returns the batch it yields (nil for a dictionary batch or the end) and the advanced stream.
-  (def- stream-step ((st Stream) (fr rd/Frame) (pre (map i64 m/Buf)) (used i64) (sel (vec i64))) -> (r/Result (pair (? m/Batch) Stream) str)
+  ;; Applies the next message with its buffers decompressed ahead of time (structural? defers O(N) offset/index scans).
+  (def- stream-step-mode ((st Stream) (fr rd/Frame) (pre (map i64 m/Buf)) (used i64) (sel (vec i64)) (structural? bool))
+    -> (r/Result (pair (? m/Batch) Stream) str)
     (match fr
       ((rd/EndOfStream n) (r/Ok (cons nil (make-stream (stream-src st) (stream-schema st) n (stream-dicts st) (stream-fields st)
                                                       (stream-lim st) used (stream-count st) t))))
       ((rd/Framed msg body next)
        (case (m/message-kind msg)
          ((2) (let-result ((st2 (stream-dict st msg body next pre used))) (r/Ok (cons nil st2))))
-         ((3) (stream-batch st msg body next pre used sel))
+         ((3) (stream-batch-mode st msg body next pre used sel structural?))
          (else (r/Err "arrow: unexpected schema message inside a stream"))))))
 
   ;; Reads the next frame of a stream, refusing a message past the message limit (the end of the stream is not a
@@ -152,7 +152,7 @@
       (let-result ((fr (next-frame st))
                (js (match fr ((rd/Framed msg body _n) (message-jobs st msg body sel)) (_ (r/Ok nil))))
                (pre (predecompress js (stream-used st) (stream-lim st)))
-               (x (stream-step st fr (car pre) (cdr pre) sel)))
+               (x (stream-step-mode st fr (car pre) (cdr pre) sel nil)))
         (if (or (not (null (car x))) (stream-done (cdr x))) (r/Ok x) (stream-next-sel (cdr x) sel)))))
 
   ;; Returns the next record batch (applying dictionary batches on the way; each message's compressed buffers
@@ -161,13 +161,13 @@
     (if (stream-done st) (r/Ok (cons nil st))
       (stream-next-sel st (all-indices (len (m/schema-fields (stream-schema st))) nil))))
 
-  ;; Loads a record batch message of a stream with every column.
-  (def- stream-batch ((st Stream) (msg m/Message) (body i64) (next i64) (pre (map i64 m/Buf)) (used i64) (sel (vec i64)))
-    -> (r/Result (pair (? m/Batch) Stream) str)
+  ;; Loads a record batch message of a stream with every column (structural? defers O(N) offset/index scans).
+  (def- stream-batch-mode ((st Stream) (msg m/Message) (body i64) (next i64) (pre (map i64 m/Buf)) (used i64)
+                           (sel (vec i64)) (structural? bool)) -> (r/Result (pair (? m/Batch) Stream) str)
     (let ((sc (stream-schema st)))
       (let-result ((h (m/parse-record-batch (m/message-header msg) (stream-lim st)))
-               (x (rd/load-batch (stream-src st) body (m/message-body msg) h sc sel
-                                 (stream-dicts st) (stream-lim st) used pre)))
+               (x (rd/load-batch-mode (stream-src st) body (m/message-body msg) h sc sel
+                                      (stream-dicts st) (stream-lim st) used pre (if structural? 2 0))))
         (r/Ok (cons (car x) (make-stream (stream-src st) sc next (stream-dicts st) (stream-fields st) (stream-lim st) (cdr x)
                                          (fx+ (stream-count st) 1) nil))))))
 
@@ -190,13 +190,36 @@
   (def- rev-onto ((xs (list (pair i64 rd/Job))) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
-  ;; Replays scanned frames with their pre-decompressed buffers (results from index k on), collecting batches.
+  ;; Preserves exact cross-batch and within-batch column-order errors when a frame fails after earlier batches
+  ;; loaded structurally: validates completed structural batches 1..k-1 first, then optionally reruns frame k inline.
+  (def- replay-step-err ((st Stream) (fr (? rd/Frame)) (pm (map i64 m/Buf)) (used i64) (sel (vec i64))
+                         (acc (list m/Batch)) (err str)) -> (r/Result Table str)
+    (match (if (null acc) (r/Ok t) (rd/validate-batches-parallel-post (reverse acc)))
+      ((r/Err e0) (r/Err e0))
+      ((r/Ok _v)
+       (if (null fr) (r/Err err)
+         (match (stream-step-mode st fr pm used sel nil)
+           ((r/Err e1) (r/Err e1))
+           ((r/Ok _x) (r/Err err)))))))
+
+  ;; Replays scanned frames: batch 0 validates inline (fast-fail on bad batch 0, zero second pass on 1-batch streams);
+  ;; batches >= 1 load structurally and validate in parallel post-order at the end (matching stream-next).
   (def- replay ((st Stream) (fs (list (pair rd/Frame (list (pair i64 rd/Job))))) (rs (vec (r/Result m/Buf str))) (k i64) (used i64)
-                (sel (vec i64)) (acc (list m/Batch))) -> (r/Result Table str)
-    (if (null fs) (r/Ok (make-table (stream-schema st) (reverse acc) nil))
-      (let-result ((pre (buffers-of (cdr (car fs)) rs k (map))) (x (stream-step st (car (car fs)) (car pre) used sel)))
-        (let ((b (car x)))
-          (replay (cdr x) (cdr fs) rs (cdr pre) (stream-used (cdr x)) sel (if (null b) acc (cons b acc)))))))
+                (sel (vec i64)) (b0 (? m/Batch)) (acc (list m/Batch))) -> (r/Result Table str)
+    (if (null fs)
+      (let ((bs (reverse acc)))
+        (let-result ((_v (if (null bs) (r/Ok t) (rd/validate-batches-parallel-post bs))))
+          (r/Ok (make-table (stream-schema st) (if (null b0) nil (cons b0 bs)) nil))))
+      (let* ((ent (car fs)) (fr (car ent)) (struct? (not (null b0))))
+        (match (buffers-of (cdr ent) rs k (map))
+          ((r/Err e) (replay-step-err st nil (map) used sel acc e))
+          ((r/Ok pre)
+           (match (stream-step-mode st fr (car pre) used sel struct?)
+             ((r/Err e) (if struct? (replay-step-err st fr (car pre) used sel acc e) (r/Err e)))
+             ((r/Ok x)
+              (let ((b (car x)))
+                (replay (cdr x) (cdr fs) rs (cdr pre) (stream-used (cdr x)) sel
+                        (if (null b0) b b0) (if (or (null b) (null b0)) acc (cons b acc)))))))))))
 
   ;; Reads a whole stream under explicit limits: one scan plans every message, all compressed buffers are
   ;; decompressed together in parallel (their declared sizes charged first), then the messages are applied in order.
@@ -204,7 +227,7 @@
     (let-result ((st (stream-open-limited s lim)))
       (let ((sel (all-indices (len (m/schema-fields (stream-schema st))) nil)))
         (let-result ((fs (scan st (stream-pos st) 0 sel nil)) (x (run-planned (all-jobs fs nil) 0 lim)))
-          (replay st fs (car x) 0 (cdr x) sel nil)))))
+          (replay st fs (car x) 0 (cdr x) sel nil nil)))))
 
   ;; Reads a whole stream under the default limits.
   (def read-stream ((s str)) -> (r/Result Table str) (read-stream-limited s (m/default-limits)))
@@ -285,11 +308,10 @@
   (def- loc-jobs ((f File) (l Loc) (sel (vec i64))) -> (r/Result (list (pair i64 rd/Job)) str)
     (rd/plan-batch (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-lim f)))
 
-  ;; Loads a located batch with its pre-decompressed buffers (full? t: full validation; nil: O(1) structural validation).
+  ;; Loads a located batch with its pre-decompressed buffers (full? t: full validation; nil: O(1) structural).
   (def- loc-load-mode ((f File) (l Loc) (sel (vec i64)) (pre (map i64 m/Buf)) (used i64) (full? bool)) -> (r/Result (pair m/Batch i64) str)
-    (if full?
-      (rd/load-batch (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-dicts-of f) (file-lim f) used pre)
-      (rd/load-batch-structural (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-dicts-of f) (file-lim f) used pre)))
+    (rd/load-batch-mode (file-src f) (loc-body l) (loc-size l) (loc-hdr l) (file-schema f) sel (file-dicts-of f) (file-lim f)
+                        used pre (if full? 0 2)))
 
   ;; Reads record batch i with the selected columns, decompressing its buffers in parallel.
   (def- batch-at ((f File) (i i64) (sel (vec i64)) (used i64)) -> (r/Result (pair m/Batch i64) str)
@@ -329,8 +351,9 @@
       (let-result ((pre (buffers-of (cdr (car ps)) rs k (map))) (x (loc-load-mode f (car (car ps)) sel (car pre) used nil)))
         (load-all f (cdr ps) sel rs (cdr pre) (cdr x) full? (cons (car x) acc)))))
 
-  ;; Single-pass direct loader for uncompressed files: locates and loads batches without plan-all/run-planned/buffers-of
-  ;; overhead, handing off seamlessly to parallel plan-all + run-planned if any batch uses compression.
+  ;; Single-pass direct loader for uncompressed files: 1-batch uncompressed files validate inline column-by-column
+  ;; (mode 0, preserving exact base mixed-error and post-order parity); multi-batch files load structurally and
+  ;; validate in parallel parent-first via validate-batches-parallel (matching read-file-os and mmap-validate-table).
   (def- file-table-direct ((f File) (i i64) (cnt i64) (sel (vec i64)) (used i64) (empty-pre (map i64 m/Buf))
                            (full? bool) (inline-val? bool) (acc (list m/Batch))) -> (r/Result Table str)
     (if (fx= i cnt)
@@ -348,7 +371,8 @@
             (load-all f ps-rest sel (car x) 0 (cdr x) full? acc))))))
 
   ;; Reads every record batch of an open file in order under one materialized byte budget with full validation
-  ;; (monotonic offsets and dictionary indices validated in parallel across multi-batch tables).
+  ;; (1-batch uncompressed validates inline via mode 0; multi-batch and compressed validate parent-first via
+  ;; validate-batches-parallel, matching read-file-os and mmap-validate-table).
   (def file-table ((f File)) -> (r/Result Table str)
     (let ((sel (selection-of f nil)) (cnt (file-batch-count f)))
       (file-table-direct f 0 cnt sel (file-used f) (map) t (fx< cnt 2) nil)))

@@ -516,83 +516,77 @@
           ((r/Err e) (r/Err e))
           ((r/Ok s) (r/Ok (m/make-buf s 0 (len s))))))))
 
-  ;; Prepends rev onto tail in O(1) stack.
-  (def- rev-buf-pairs ((tail (list (pair i64 m/Buf))) (rev (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
-    (if (null rev) tail (rev-buf-pairs (cons (car rev) tail) (cdr rev))))
+  ;; Tags (idx . Buf) pairs with buffer length for zero-funcall LPT sorting.
+  (def- tag-buf-w ((xs (list (pair i64 m/Buf))) (acc (list (pair i64 (pair i64 m/Buf)))))
+    -> (list (pair i64 (pair i64 m/Buf)))
+    (if (null xs) (reverse acc)
+      (let ((it (car xs))) (tag-buf-w (cdr xs) (cons (cons (m/buf-len (cdr it)) it) acc)))))
 
-  ;; Merges two descending (idx . Buf) runs by buf-len stably in O(N).
-  (def- merge-buf-lpt ((a (list (pair i64 m/Buf))) (b (list (pair i64 m/Buf)))
-                       (acc (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
-    (cond
-      ((null a) (rev-buf-pairs b acc))
-      ((null b) (rev-buf-pairs a acc))
-      ((fx>= (m/buf-len (cdr (car a))) (m/buf-len (cdr (car b))))
-       (merge-buf-lpt (cdr a) b (cons (car a) acc)))
-      (t (merge-buf-lpt a (cdr b) (cons (car b) acc)))))
+  ;; Sorts (idx . Buf) pairs descending by length (LPT) in O(N log N) via shared merge sort.
+  (def- sort-buf-lpt ((xs (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
+    (rd/sort-w-desc (tag-buf-w xs nil)))
 
-  ;; Pairwise merge pass for bottom-up tail-recursive merge sort of (idx . Buf) runs.
-  (def- merge-lpt-pass ((runs (list (list (pair i64 m/Buf)))) (acc (list (list (pair i64 m/Buf)))))
-    -> (list (list (pair i64 m/Buf)))
-    (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-lpt-pass (cdr (cdr runs)) (cons (merge-buf-lpt (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Reduces LPT run list until one sorted descending list remains.
-  (def- merge-lpt-all ((runs (list (list (pair i64 m/Buf))))) -> (list (pair i64 m/Buf))
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-lpt-all (merge-lpt-pass runs nil)))))
-
-  ;; Wraps each (idx . Buf) item into a singleton run.
-  (def- lpt-runs ((xs (list (pair i64 m/Buf))) (acc (list (list (pair i64 m/Buf))))) -> (list (list (pair i64 m/Buf)))
-    (if (null xs) acc (lpt-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Sorts (idx . Buf) pairs descending by length (LPT) in O(N log N) via tail-recursive merge sort.
-  (def- sort-buf-lpt ((xs (list (pair i64 m/Buf))) (_sorted (list (pair i64 m/Buf)))) -> (list (pair i64 m/Buf))
-    (merge-lpt-all (lpt-runs xs nil)))
-
-  ;; Collects compressible-size (> 23 B) buffers as (idx . Buf), tracking count and total bytes.
+  ;; Collects compressible-size (> 23 B) buffers as (idx . Buf), tracking count and saturating total bytes.
   (def- split-bufs ((bs (vec m/Buf)) (i i64) (n i64) (act (list (pair i64 m/Buf))) (acnt i64) (abytes i64))
     -> (tuple (list (pair i64 m/Buf)) i64 i64)
     (if (fx>= i n) (vec (reverse act) acnt abytes)
       (let* ((b (at bs i)) (bl (m/buf-len b)))
         (if (fx<= bl 23)
           (split-bufs bs (fx+ i 1) n act acnt abytes)
-          (split-bufs bs (fx+ i 1) n (cons (cons i b) act) (fx+ acnt 1) (fx+ abytes bl))))))
+          (split-bufs bs (fx+ i 1) n (cons (cons i b) act) (fx+ acnt 1) (rd/sat-add-fx abytes bl))))))
 
   ;; Extracts Buf elements from (idx . Buf) list into a vector.
   (def- active-buf-vec ((xs (list (pair i64 m/Buf))) (i i64) (out (!vec m/Buf))) -> (vec m/Buf)
     (if (null xs) out (active-buf-vec (cdr xs) (fx+ i 1) (vec-set out i (cdr (car xs))))))
 
-  ;; Scatters parallel compression results into original buffer slots.
-  (def- scatter-frame-res ((xs (list (pair i64 m/Buf))) (rs (vec (r/Result m/Buf str))) (k i64)
-                           (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
-    (if (null xs) out (scatter-frame-res (cdr xs) rs (fx+ k 1) (vec-set out (car (car xs)) (at rs k)))))
+  ;; Compresses one buffer to a flat (? str) for zero-copy worker LOS transfer ("" = empty/incompressible, nil = Err).
+  (def- frame-of-flat ((b m/Buf)) -> (? str)
+    (if (fx= (m/buf-len b) 0) ""
+      (match (z4/frame-range-if-smaller (m/buf-src b) (m/buf-off b) (m/buf-len b))
+        ((r/Ok s) s)
+        ((r/Err _e) nil))))
+
+  ;; Scatters flat parallel compression results from a vector into original buffer slots.
+  (def- scatter-frame-flat ((xs (list (pair i64 m/Buf))) (rs (vec (? str))) (k i64)
+                            (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
+    (if (null xs) out
+      (let* ((it (car xs)) (s (at rs k))
+             (v (cond ((null s)
+                       (let ((b (cdr it)))
+                         (match (z4/frame-range-if-smaller (m/buf-src b) (m/buf-off b) (m/buf-len b))
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok x) (r/Ok (m/make-buf x 0 (len x)))))))
+                      ((fx= (len s) 0) (r/Ok (m/empty-buf)))
+                      (t (r/Ok (m/make-buf s 0 (len s)))))))
+        (scatter-frame-flat (cdr xs) rs (fx+ k 1) (vec-set out (car it) v)))))
 
   ;; Runs active buffer compressions sequentially into out.
   (def- frames-active-seq ((xs (list (pair i64 m/Buf))) (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
     (if (null xs) out (frames-active-seq (cdr xs) (vec-set out (car (car xs)) (frame-of (cdr (car xs)))))))
 
   ;; Returns index (0..nb-1) of the least-loaded compression bucket.
-  (def- min-buf-load ((loads (vec i64)) (i i64) (nb i64) (bi i64) (bv i64)) -> i64
+  (def- min-buf-load ((loads (&vec i64)) (i i64) (nb i64) (bi i64) (bv i64)) -> i64
     (if (fx>= i nb) bi
       (let ((v (at loads i)))
         (if (fx< v bv) (min-buf-load loads (fx+ i 1) nb i v) (min-buf-load loads (fx+ i 1) nb bi bv)))))
 
-  ;; Packs LPT-sorted (idx . Buf) pairs greedily into nb balanced worker buckets of typed EncSpec descriptors.
-  (def- pack-enc-buckets ((xs (list (pair i64 m/Buf))) (nb i64) (loads (vec i64))
-                          (bidxs (vec (list i64))) (bspecs (vec (list z4/EncSpec))))
-    -> (pair (vec (list i64)) (vec (list z4/EncSpec)))
-    (if (null xs) (cons bidxs bspecs)
+  ;; Packs LPT-sorted (idx . Buf) pairs greedily into nb balanced worker buckets in one affine vector (zero COW).
+  (def- pack-enc-buckets ((xs (list (pair i64 m/Buf))) (nb i64) (loads (!vec i64))
+                          (bkts (!vec (pair (list i64) (list z4/EncSpec)))))
+    -> (!vec (pair (list i64) (list z4/EncSpec)))
+    (if (null xs) bkts
       (let* ((it (car xs)) (idx (car it)) (b (cdr it)) (bl (m/buf-len b))
              (k (min-buf-load loads 1 nb 0 (at loads 0)))
+             (cur (at bkts k))
              (spec (z4/make-encspec (m/buf-src b) (m/buf-off b) bl)))
         (pack-enc-buckets (cdr xs) nb
-          (vec-set loads k (fx+ (at loads k) bl))
-          (vec-set bidxs k (cons idx (at bidxs k)))
-          (vec-set bspecs k (cons spec (at bspecs k)))))))
+          (vec-set loads k (rd/sat-add-fx (at loads k) bl))
+          (vec-set bkts k (cons (cons idx (car cur)) (cons spec (cdr cur))))))))
+
+  ;; Extracts worker-transfer-only EncSpec lists from packed (idxs . specs) buckets.
+  (def- enc-specs-vec ((bkts (vec (pair (list i64) (list z4/EncSpec)))) (i i64) (n i64)
+                       (out (!vec (list z4/EncSpec)))) -> (vec (list z4/EncSpec))
+    (if (fx>= i n) out (enc-specs-vec bkts (fx+ i 1) n (vec-set out i (cdr (at bkts i))))))
 
   ;; Scatters one packed bucket's (big-str . descriptors) into original buffer slots as zero-copy m/Buf slices.
   (def- scatter-enc-one ((idxs (list i64)) (big str) (items (list (tuple i64 i64 (r/Result str str))))
@@ -609,14 +603,16 @@
         (scatter-enc-one (cdr idxs) big (cdr items) (vec-set out (car idxs) v)))))
 
   ;; Scatters all packed bucket compression results into original buffer slots.
-  (def- scatter-enc-buckets ((bidxs (vec (list i64))) (brs (vec (pair str (list (tuple i64 i64 (r/Result str str))))))
+  (def- scatter-enc-buckets ((bkts (vec (pair (list i64) (list z4/EncSpec))))
+                             (brs (vec (pair str (list (tuple i64 i64 (r/Result str str))))))
                              (k i64) (nb i64) (out (!vec (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
     (if (fx>= k nb) out
       (let ((pr (at brs k)))
-        (scatter-enc-buckets bidxs brs (fx+ k 1) nb (scatter-enc-one (at bidxs k) (car pr) (cdr pr) out)))))
+        (scatter-enc-buckets bkts brs (fx+ k 1) nb (scatter-enc-one (car (at bkts k)) (car pr) (cdr pr) out)))))
 
-  ;; LZ4 frames of buffers: skips empty/tiny buffers without worker dispatch; >= 12 buffers pack into min(count, 32) LPT
-  ;; worker buckets writing into one packed !u8-vec + one AVX2 bytes-from-tvec per worker; smaller batches run LPT pmap-vec.
+  ;; LZ4 frames of buffers: skips empty/tiny buffers without worker dispatch; 12..512 buffers pack into balanced LPT
+  ;; worker buckets writing into one packed !u8-vec + one AVX2 bytes-from-tvec per worker; 2..3 balanced buffers pad
+  ;; to 4 pmap-vec lanes; 4..11 run LPT flat pmap-vec; >512 run direct flat pmap-vec.
   (def- frames ((bs (vec m/Buf))) -> (vec (r/Result m/Buf str))
     (let ((n (len bs)))
       (if (fx= n 0) (vec)
@@ -627,20 +623,25 @@
             ((or (fx< acnt 2) (fx< abytes 131072))
              (frames-active-seq act (vec-make n (r/Ok (m/empty-buf)))))
             ((and (fx>= acnt 12) (fx<= acnt 512))
-             (let* ((ordered (sort-buf-lpt act nil))
-                    (nb (if (fx< acnt 32) acnt 32))
-                    (pk (pack-enc-buckets ordered nb (vec-make nb 0) (vec-make nb nil) (vec-make nb nil)))
-                    (bidxs (car pk))
-                    (bspecs (cdr pk))
+             (let* ((ordered (sort-buf-lpt act))
+                    (base (if (fx>= abytes 67108864) 32 16))
+                    (cap-nb (fx/ (rd/sat-add-fx abytes 10485759) 10485760))
+                    (n0 (if (fx> cap-nb base) cap-nb base))
+                    (n1 (if (fx> n0 64) 64 n0))
+                    (nb (if (fx< acnt n1) acnt n1))
+                    (bkts (pack-enc-buckets ordered nb (vec-make nb 0) (vec-make nb (cons nil nil))))
+                    (bspecs (enc-specs-vec bkts 0 nb (vec-make nb nil)))
                     (brs (pmap-vec (lambda ((bk (list z4/EncSpec)))
                                      -> (pair str (list (tuple i64 i64 (r/Result str str))))
                                      (z4/compress-bucket-packed bk)) bspecs)))
-               (scatter-enc-buckets bidxs brs 0 nb (vec-make n (r/Ok (m/empty-buf))))))
+               (scatter-enc-buckets bkts brs 0 nb (vec-make n (r/Ok (m/empty-buf))))))
             (t
-             (let* ((ordered (if (fx<= acnt 512) (sort-buf-lpt act nil) act))
-                    (bv (active-buf-vec ordered 0 (vec-make acnt (cdr (car ordered)))))
-                    (rs (pmap-vec (lambda ((b m/Buf)) -> (r/Result m/Buf str) (frame-of b)) bv)))
-               (scatter-frame-res ordered rs 0 (vec-make n (r/Ok (m/empty-buf)))))))))))
+             (let ((ordered (if (fx<= acnt 126) (sort-buf-lpt act) act)))
+               (if (and (fx< acnt 4) (fx< (fx- abytes (m/buf-len (cdr (car ordered)))) 131072))
+                 (frames-active-seq ordered (vec-make n (r/Ok (m/empty-buf))))
+                 (let* ((bv (active-buf-vec ordered 0 (vec-make (if (fx< acnt 4) 4 acnt) (m/empty-buf))))
+                        (rs (pmap-vec frame-of-flat bv)))
+                   (scatter-frame-flat ordered rs 0 (vec-make n (r/Ok (m/empty-buf)))))))))))))
 
   ;; Adds stored bytes (a buffer view or a frame) behind an 8-byte prefix, then pads them.
   (def- lay-prefixed ((l Laid) (prefix int) (body m/Buf) (align i64) (z str)) -> Laid
@@ -964,14 +965,14 @@
            (plan-parts ps cap big 0 nil (cons (make-partplan cur-n nil (reverse cur)) acc)
                        (fx+ ccnt 1) (fx+ cbytes cur-n)))))))
 
-  ;; Emits pieces into <= 8 MiB slab-pooled parts (parallelizing only copy parts via pmap-vec when >= 2 copy parts
+  ;; Emits pieces into <= 8 MiB slab-pooled parts (parallelizing copy parts via pmap-vec when >= 4 copy parts
   ;; total >= 8 MiB); whole strings >= 1 MiB pass through zero-copy on the main thread with pointer identity preserved.
   (def- to-parts ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result (list str) str)
     (let-result ((xs ps))
       (if (fx> (pieces-size xs 0) (options-limit o)) (r/Err "arrow: output exceeds the size limit")
         (let* ((pl (plan-parts xs 8388608 1048576 0 nil nil 0 0))
                (plans (at pl 0)) (ccnt (at pl 1)) (cbytes (at pl 2)))
-          (if (and (fx>= ccnt 2) (fx>= cbytes 8388608))
+          (if (and (fx>= ccnt 4) (fx>= cbytes 8388608))
             (let* ((cps (collect-copy-plans plans nil))
                    (rs (pmap-vec pack-part-plan (apply vec cps))))
               (r/Ok (splice-parts plans rs 0 nil)))

@@ -10,7 +10,7 @@
           raw-frame-span is-raw-blocks-frame?
           block-decompress-range block-decompress-to-u8-cap block-decompress-into-u8!
           EncSpec make-encspec DecSpec make-decspec decspec-src decspec-pos decspec-end decspec-lim
-          compress-bucket-packed decompress-bucket-packed)
+          lz4-frame-precheck compress-bucket-packed decompress-bucket-flat)
 
   ;; Typed compression spec for packed worker buckets (preserves exact str/i64 facts without generic tuple boxing).
   (struct EncSpec (src str) (off i64) (len i64))
@@ -554,77 +554,93 @@
                      (u8-vec-set-u32 d1 (fx- (u8-vec-len d1) 4) 2147483648)
                      (dec-blocks d1 s be end o2 cur bmax fcap indep? decl)))))))))))
 
-  ;; Decodes any standard no-checksum, no-dictionary LZ4 frame s[pos..end) (single- or multi-block, independent or
-  ;; linked, compressed or uncompressed blocks) directly into dst at cur; stores cur+produced in dst[len-4] or
-  ;; 0x80000000 to fall back to lz4/frame-decompress-limit.
-  (def- dec-one-at ((dst !u8-vec) (cur i64) (s str) (pos i64) (end i64) (limit i64)) -> !u8-vec
-    (let ((u (u8-vec-len dst)))
-      (if (or (fx< (fx- end pos) 11) (fx< limit 0) (fx> limit 67108864)
-              (not (fx= (bytes-u32-at s pos) 407708164)))
-        (u8-vec-set-u32 dst (fx- u 4) 2147483648)
-        (let* ((flags (byte s (fx+ pos 4)))
-               (bd (byte s (fx+ pos 5)))
-               (kind (fxand (fxshr bd 4) 7)))
-          (if (or (not (fx= (fxand flags 215) 64))
-                  (not (fx= (fxand bd 143) 0))
-                  (fx< kind 4))
-            (u8-vec-set-u32 dst (fx- u 4) 2147483648)
-            (let* ((size? (not (fx= (fxand flags 8) 0)))
-                   (r (fx+ pos (if size? 14 6))))
-              (if (fx> (fx+ r 5) end)
-                (u8-vec-set-u32 dst (fx- u 4) 2147483648)
-                (let* ((hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255))
-                       (decl-ok
-                        (if (not size?) t
-                          (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)
-                               (fx<= (bytes-u32-at s (fx+ pos 6)) limit)))))
-                  (if (or (not (fx= hc (byte s r))) (not decl-ok))
-                    (u8-vec-set-u32 dst (fx- u 4) 2147483648)
-                    (let* ((decl (if size? (bytes-u32-at s (fx+ pos 6)) -1))
-                           (cap (if size? decl limit))
-                           (bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
-                           (indep? (not (fx= (fxand flags 32) 0))))
-                      (if (or (fx> cap 16777216) (fx> cap (fxshl (fx- end pos) 6)) (fx< u (fx+ (fx+ cur cap) 48)))
-                        (u8-vec-set-u32 dst (fx- u 4) 2147483648)
-                        (dec-blocks dst s (fx+ r 1) end cur cur bmax (fx+ cur cap) indep? decl))))))))))))
+  ;; Validates standard LZ4 frame header (magic, FLG & fmask == 0x40, BD, kind >= 4, XXH32 HC, optional 64-bit FCS <= limit,
+  ;; and space for 4-byte end mark + optional 4-byte content checksum), returning first-block offset bp or -1 on invalid.
+  (def- lz4-hdr-bp ((s str) (pos i64) (end i64) (limit i64) (fmask i64)) -> i64
+    (if (or (not (range-ok? s pos end)) (fx< (fx- end pos) 11) (fx< limit 0) (fx> limit 67108864)
+            (not (fx= (bytes-u32-at s pos) 407708164)))
+      -1
+      (let* ((flags (byte s (fx+ pos 4))) (bd (byte s (fx+ pos 5))) (kind (fxand (fxshr bd 4) 7))
+             (size? (not (fx= (fxand flags 8) 0))) (r (fx+ pos (if size? 14 6))) (bp (fx+ r 1))
+             (trail (if (not (fx= (fxand flags 4) 0)) 4 0)))
+        (if (or (not (fx= (fxand flags fmask) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4)
+                (fx> (fx+ bp (fx+ 4 trail)) end)
+                (not (fx= (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255) (byte s r)))
+                (and size? (or (not (fx= (bytes-u32-at s (fx+ pos 10)) 0))
+                               (fx> (bytes-u32-at s (fx+ pos 6)) limit))))
+          -1 bp))))
 
-  ;; Allocation-free pre-check (needs end - pos >= 11): magic, FLG in {0x40, 0x48, 0x60, 0x68} (independent or linked,
-  ;; with or without content size, no block/content checksum or dict), valid BD, and enough bytes for header + end mark.
-  (def- fast-frame? ((s str) (pos i64) (end i64)) -> bool
-    (let* ((flags (byte s (fx+ pos 4)))
-           (bd (byte s (fx+ pos 5)))
-           (need (if (not (fx= (fxand flags 8) 0)) 19 11)))
-      (and (fx= (bytes-u32-at s pos) 407708164)
-           (fx= (fxand flags 215) 64)
-           (fx= (fxand bd 143) 0)
-           (fx>= (fxand (fxshr bd 4) 7) 4)
-           (fx>= (fx- end pos) need))))
+  ;; Decodes any standard no-checksum, no-dictionary LZ4 frame s[pos..end) (single- or multi-block, independent or
+  ;; linked, compressed or uncompressed blocks) directly into dst at cur up to ratio-cap output bytes; stores
+  ;; cur+produced in dst[len-4] or 0x80000000 to fall back to lz4/frame-decompress-limit.
+  (def- dec-one-at-cap ((dst !u8-vec) (cur i64) (s str) (pos i64) (end i64) (limit i64) (ratio-cap i64)) -> !u8-vec
+    (let ((u (u8-vec-len dst)) (bp (lz4-hdr-bp s pos end limit 215)))
+      (if (fx< bp 0)
+        (u8-vec-set-u32 dst (fx- u 4) 2147483648)
+        (let* ((flags (byte s (fx+ pos 4))) (size? (not (fx= (fxand flags 8) 0)))
+               (decl (if size? (bytes-u32-at s (fx+ pos 6)) -1))
+               (cap (if size? decl limit))
+               (kind (fxand (fxshr (byte s (fx+ pos 5)) 4) 7))
+               (bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+               (indep? (not (fx= (fxand flags 32) 0))))
+          (if (or (fx> cap 67108864) (fx> cap ratio-cap) (fx< u (fx+ (fx+ cur cap) 48)))
+            (u8-vec-set-u32 dst (fx- u 4) 2147483648)
+            (dec-blocks dst s bp end cur cur bmax (fx+ cur cap) indep? decl))))))
+
+  ;; Allocation-free O(1) LZ4 frame pre-validator BEFORE allocating dst:
+  ;; returns 1 (valid single-frame header + checksum + first block fit matching lim), 0 (possible concatenated/skippable
+  ;; frame needing fallback), or -1 (guaranteed invalid magic, flags, BD, checksum, ratio > 255x, or truncated block).
+  (def lz4-frame-precheck ((s str) (pos i64) (end i64) (lim i64)) -> i64
+    (let ((clen (fx- end pos)))
+      (if (or (not (range-ok? s pos end)) (fx< lim 0) (fx> lim 67108864) (fx< clen 4) (fx> lim (fx* clen 255)))
+        -1
+        (let ((magic (bytes-u32-at s pos)))
+          (if (fx= (fxand magic 4294967280) 407710288)
+            (if (or (fx< clen 8) (fx> (bytes-u32-at s (fx+ pos 4)) (fx- clen 8))) -1 0)
+            (let ((bp (lz4-hdr-bp s pos end lim 195)))
+              (if (fx< bp 0) -1
+                (let* ((flags (byte s (fx+ pos 4))) (size? (not (fx= (fxand flags 8) 0)))
+                       (decl (if size? (bytes-u32-at s (fx+ pos 6)) lim))
+                       (trail (if (not (fx= (fxand flags 4) 0)) 4 0))
+                       (min-end (fx+ bp (fx+ 4 trail))))
+                  (if (fx< decl lim) 0
+                    (let ((word (bytes-u32-at s bp)))
+                      (cond
+                        ((fx= lim 0) (cond ((not (fx= word 0)) -1) ((fx= min-end end) 1) (t 0)))
+                        ((fx= word 0) (if (fx< min-end end) 0 -1))
+                        (t
+                         (let* ((bn (fxand word 2147483647))
+                                (kind (fxand (fxshr (byte s (fx+ pos 5)) 4) 7))
+                                (bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+                                (q (fx+ bp 4)) (be (fx+ q bn))
+                                (need (fx+ be (fx+ (if (not (fx= (fxand flags 16) 0)) 4 0) (fx+ 4 trail)))))
+                           (cond
+                             ((or (fx> bn bmax) (fx> need end)) -1)
+                             ((and (fx< word 2147483648) (fx> bn 0))
+                              (let* ((hi (fxshr (byte s q) 4)) (p1 (fx+ (fx+ q 1) hi)))
+                                (cond ((fx= hi 15) 1)
+                                      ((fx> p1 be) -1)
+                                      ((fx= p1 be) 1)
+                                      ((fx> (fx+ p1 2) be) -1)
+                                      (t (let ((dist (bytes-u16-at s p1)))
+                                           (if (or (fx= dist 0) (fx> dist hi)) -1 1))))))
+                             (t 1)))))))))))))))
 
   ;; Validates whether s[pos..end) is a single-uncompressed-block LZ4 frame (no checksum/dict, exact header checksum,
   ;; optional content size matching block size, valid 4-byte end mark) returning (values data-off data-len), else (-1, 0).
   (def raw-frame-span ((s str) (pos i64) (end i64) (limit i64)) -> (values i64 i64)
-    (if (or (not (range-ok? s pos end)) (fx< (fx- end pos) 15) (fx< limit 0) (fx> limit 67108864)
-            (not (fx= (bytes-u32-at s pos) 407708164)))
-      (values -1 0)
-      (let* ((flags (byte s (fx+ pos 4))) (bd (byte s (fx+ pos 5))) (kind (fxand (fxshr bd 4) 7)))
-        (if (or (not (fx= (fxand flags 215) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4))
-          (values -1 0)
-          (let* ((size? (not (fx= (fxand flags 8) 0))) (r (fx+ pos (if size? 14 6))) (bp (fx+ r 1)))
-            (if (fx> (fx+ bp 8) end) (values -1 0)
-              (let* ((word (bytes-u32-at s bp)) (n (fxand word 2147483647))
-                     (q (fx+ bp 4)) (be (fx+ q n)))
-                (if (or (fx< word 2147483648) (not (fx= (fx+ be 4) end)) (not (fx= (bytes-u32-at s be) 0)))
-                  (values -1 0)
-                  (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
-                         (decl (if size? (bytes-u32-at s (fx+ pos 6)) -1))
-                         (decl-ok (if (not size?) t
-                                    (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)
-                                         (fx<= decl limit)
-                                         (fx= n decl))))
-                         (hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255)))
-                    (if (and decl-ok (fx<= n bmax) (fx<= n limit) (fx= hc (byte s r)))
-                      (values q n)
-                      (values -1 0)))))))))))
+    (let ((bp (lz4-hdr-bp s pos end limit 215)))
+      (if (or (fx< bp 0) (fx> (fx+ bp 8) end))
+        (values -1 0)
+        (let* ((word (bytes-u32-at s bp)) (n (fxand word 2147483647))
+               (q (fx+ bp 4)) (be (fx+ q n))
+               (kind (fxand (fxshr (byte s (fx+ pos 5)) 4) 7))
+               (bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+               (size? (not (fx= (fxand (byte s (fx+ pos 4)) 8) 0))))
+          (if (and (fx>= word 2147483648) (fx= (fx+ be 4) end) (fx= (bytes-u32-at s be) 0)
+                   (fx<= n bmax) (fx<= n limit) (or (not size?) (fx= n (bytes-u32-at s (fx+ pos 6)))))
+            (values q n)
+            (values -1 0))))))
 
   ;; Zero-sub raw LZ4 block decompression directly into caller-owned !u8-vec dst (requiring len(dst) >= raw + 48);
   ;; validates empty-block token and 255x LZ4 expansion bound upfront, returning empty u8-vec on any mismatch or error.
@@ -686,26 +702,16 @@
                  (raw-blocks-scan s be end bmax limit decl (fx+ acc n) (fx+ cnt 1)))))))))
 
   ;; Validates whether s[pos..end) is a no-checksum, no-dict LZ4 frame composed of >= 2 uncompressed blocks,
-  ;; returning (values bp total-bytes) on match or (values -1 0) otherwise.
-  (def- raw-blocks-span ((s str) (pos i64) (end i64) (limit i64)) -> (values i64 i64)
-    (if (or (not (range-ok? s pos end)) (fx< (fx- end pos) 15) (fx< limit 0) (fx> limit 67108864)
-            (not (fx= (bytes-u32-at s pos) 407708164)))
-      (values -1 0)
-      (let* ((flags (byte s (fx+ pos 4))) (bd (byte s (fx+ pos 5))) (kind (fxand (fxshr bd 4) 7)))
-        (if (or (not (fx= (fxand flags 215) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4))
-          (values -1 0)
-          (let* ((size? (not (fx= (fxand flags 8) 0))) (r (fx+ pos (if size? 14 6))) (bp (fx+ r 1)))
-            (if (or (fx> (fx+ bp 8) end) (fx< (bytes-u32-at s bp) 2147483648)) (values -1 0)
-              (let* ((hc (fxand (fxshr (bytes-xxh32 s (fx+ pos 4) r 0) 8) 255))
-                     (decl-ok (if (not size?) t
-                                (and (fx= (bytes-u32-at s (fx+ pos 10)) 0)
-                                     (fx<= (bytes-u32-at s (fx+ pos 6)) limit)))))
-                (if (or (not (fx= hc (byte s r))) (not decl-ok))
-                  (values -1 0)
-                  (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
-                         (decl (if size? (bytes-u32-at s (fx+ pos 6)) -1))
-                         (tot (raw-blocks-scan s bp end bmax limit decl 0 0)))
-                    (if (fx>= tot 0) (values bp tot) (values -1 0)))))))))))
+  ;; returning packed (bp << 27) | total-bytes on match (total <= 64 MiB), or -1 otherwise.
+  (def- raw-blocks-span ((s str) (pos i64) (end i64) (limit i64)) -> i64
+    (let ((bp (lz4-hdr-bp s pos end limit 215)))
+      (if (or (fx< bp 0) (fx> (fx+ bp 8) end) (fx< (bytes-u32-at s bp) 2147483648))
+        -1
+        (let* ((kind (fxand (fxshr (byte s (fx+ pos 5)) 4) 7))
+               (bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+               (decl (if (not (fx= (fxand (byte s (fx+ pos 4)) 8) 0)) (bytes-u32-at s (fx+ pos 6)) -1))
+               (tot (raw-blocks-scan s bp end bmax limit decl 0 0)))
+          (if (fx>= tot 0) (fxor (fxshl bp 27) tot) -1)))))
 
   ;; Copies every uncompressed block of a validated all-raw-blocks LZ4 frame from s[bp..end) into !strbuf sb via AVX2 slices.
   (def- copy-raw-blocks-sb! ((s str) (bp i64) (end i64) (sb !strbuf)) -> !strbuf
@@ -722,15 +728,18 @@
       (bind ((rq i64) (rn i64)) (raw-frame-span s pos end limit)
         (if (fx>= rq 0)
           (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))
-          (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end limit)
-            (if (fx>= rbp 0)
-              (r/Ok (if (fx= rtot 0) "" (strbuf-to-str (copy-raw-blocks-sb! s rbp end (strbuf-new rtot)))))
+          (let ((rb (raw-blocks-span s pos end limit)))
+            (if (fx>= rb 0)
+              (let ((rtot (fxand rb 134217727)))
+                (r/Ok (if (fx= rtot 0) "" (strbuf-to-str (copy-raw-blocks-sb! s (fxshr rb 27) end (strbuf-new rtot))))))
               (let* ((clen (fx- end pos))
-                     (cap-ok (and (fx>= limit 0) (fx<= limit 16777216) (fx>= clen 11) (fx<= limit (fxshl clen 6))
-                                  (fast-frame? s pos end))))
+                     (cap-ok (and (fx> limit 0) (fx<= limit 67108864)
+                                  (or (fx<= limit 1048576) (fx<= limit (fxshl clen 5)))
+                                  (fx= (lz4-frame-precheck s pos end limit) 1)
+                                  (fx= (fxand (byte s (fx+ pos 4)) 20) 0))))
                 (if (not cap-ok)
                   (lz4/frame-decompress-limit (sub s pos end) limit)
-                  (let* (((d1 !u8-vec) (dec-one-at (u8-vec-make (fx+ limit 48) 0) 0 s pos end limit))
+                  (let* (((d1 !u8-vec) (dec-one-at-cap (u8-vec-make (fx+ limit 48) 0) 0 s pos end limit (fx* clen 255)))
                          (st (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4))))
                     (if (fx< st 2147483648)
                       (r/Ok (if (fx= st 0) "" (freeze-u8 d1 st)))
@@ -740,95 +749,97 @@
   (def- freeze-sb ((sb !strbuf)) -> str
     (strbuf-to-str sb))
 
-  ;; Pre-scanned bucket plan item: kind 0=compressed fast, 1=single raw block (p0=off,p1=len), 2=multi raw blocks (p0=bp,p1=tot), 3=fallback.
+  ;; Pre-scanned bucket plan item: kind 0=compressed fast, 2=multi raw blocks (p0=bp,p1=tot), 3=checksummed/general.
   (struct DecPlan (spec DecSpec) (kind i64) (p0 i64) (p1 i64))
 
-  ;; Classifies every DecSpec in a worker bucket in ONE pass (eliminating triple bytes-xxh32 + block-header scans),
-  ;; returning (comp-cap, raw-cap, plans) where both caps stay <= 16 MiB for slab-pool reuse.
-  (def- plan-bucket-dec ((xs (list DecSpec)) (ccap i64) (rcap i64) (acc (list DecPlan))) -> (tuple i64 i64 (list DecPlan))
-    (if (null xs)
-      (vec ccap rcap (reverse acc))
-      (let* ((it (car xs))
-             (s (decspec-src it))
-             (pos (decspec-pos it))
-             (end (decspec-end it))
-             (lim (decspec-lim it))
-             (clen (fx- end pos)))
+  ;; Pre-scans a flat-return LZ4 bucket in one pass, validating every header BEFORE any dst allocation.
+  ;; Returns (ccap, rcap, clen, plans) or nil on any invalid/out-of-bounds/over-16MiB spec.
+  (def- plan-bucket-flat ((xs (list DecSpec)) (ccap i64) (rcap i64) (clen i64) (acc (list DecPlan)))
+    -> (? (tuple i64 i64 i64 (list DecPlan)))
+    (if (null xs) (vec ccap rcap clen (reverse acc))
+      (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it))
+             (lim (decspec-lim it)) (clen1 (fx+ clen (fx- end pos))))
         (cond
-          ((not (range-ok? s pos end))
-           (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 3 -1 0) acc)))
+          ((or (not (range-ok? s pos end)) (fx< lim 0) (fx> lim (fx- 16777216 (fx+ ccap rcap)))) nil)
           ((is-raw-blocks-frame? s pos end)
-           (bind ((rq i64) (rn i64)) (raw-frame-span s pos end lim)
-             (if (fx>= rq 0)
-               (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 1 rq rn) acc))
-               (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
-                 (if (fx>= rbp 0)
-                   (let ((r2 (fx+ rcap rtot)))
-                     (plan-bucket-dec (cdr xs) ccap (if (fx> r2 16777216) 16777216 r2) (cons (make-decplan it 2 rbp rtot) acc)))
-                   (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 3 0 0) acc)))))))
-          ((and (fx> lim 0) (fx<= lim 16777216) (fx>= clen 11) (fx<= lim (fxshl clen 6)) (fast-frame? s pos end))
-           (let ((c2 (fx+ ccap lim)))
-             (plan-bucket-dec (cdr xs) (if (fx> c2 16777216) 16777216 c2) rcap (cons (make-decplan it 0 0 0) acc))))
+           (let ((rb (raw-blocks-span s pos end lim)))
+             (if (and (fx>= rb 0) (fx= (fxand rb 134217727) lim))
+               (plan-bucket-flat (cdr xs) ccap (fx+ rcap lim) clen1 (cons (make-decplan it 2 (fxshr rb 27) lim) acc))
+               nil)))
+          ((not (fx= (lz4-frame-precheck s pos end lim) 1)) nil)
           (t
-           (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 3 0 0) acc)))))))
+           (let ((k (if (and (fx> lim 0) (fx= (fxand (byte s (fx+ pos 4)) 20) 0)) 0 3)))
+             (plan-bucket-flat (cdr xs) (fx+ ccap lim) rcap clen1 (cons (make-decplan it k 0 lim) acc))))))))
 
-  ;; Streams a pre-scanned bucket of multi-block all-raw LZ4 frames directly into ONE <= 16 MiB !strbuf via AVX2
-  ;; strbuf-push-slice! and freezes zero-copy via freeze-sb (1 scan, 1 slab, 1x memcpy, zero u8-vec zero-fill).
-  (def- raw-packed-loop ((ps (list DecPlan)) (sb !strbuf) (cur i64) (cap i64)
-                         (acc (list (tuple i64 i64 (r/Result str str)))))
-    -> (pair str (list (tuple i64 i64 (r/Result str str))))
+  ;; Copies every uncompressed block of a validated all-raw-blocks LZ4 frame from s[bp..end) into !u8-vec dst at cur.
+  (def- copy-raw-blocks-u8! ((dst !u8-vec) (cur i64) (s str) (bp i64) (end i64)) -> !u8-vec
+    (let ((word (bytes-u32-at s bp)) (q (fx+ bp 4)))
+      (if (fx= word 0) dst
+        (let* ((n (fxand word 2147483647)) (be (fx+ q n))
+               ((d1 !u8-vec) (if (fx= n 0) dst (dec-copy-lit! dst cur s q be))))
+          (copy-raw-blocks-u8! d1 (fx+ cur n) s be end)))))
+
+  ;; Streams a pure multi-raw-block LZ4 bucket into ONE zero-fill-free !strbuf and freezes zero-copy to a flat str.
+  (def- raw-flat-loop ((ps (list DecPlan)) (sb !strbuf)) -> str
     (if (null ps)
-      (cons (if (fx= cur 0) "" (freeze-sb sb)) (reverse acc))
-      (let* ((pl (car ps)) (it (decplan-spec pl)) (k (decplan-kind pl))
+      (freeze-sb sb)
+      (let* ((pl (car ps)) (it (decplan-spec pl)) (s (decspec-src it)))
+        (raw-flat-loop (cdr ps) (if (fx= (decplan-p1 pl) 0) sb (copy-raw-blocks-sb! s (decplan-p0 pl) (decspec-end it) sb))))))
+
+  ;; Freezes already-decoded prefix dst[0..cur) on a late bucket failure (len < tot so caller keeps jobs 0..k-1
+  ;; and only falls back on k..m-1); returns nil when cur <= 0.
+  (def- partial-freeze-u8 ((dst !u8-vec) (cur i64) (tot i64)) -> (? str)
+    (cond ((fx<= cur 0) nil)
+          ((fx< cur tot) (freeze-u8 dst cur))
+          ((fx> cur 1) (freeze-u8 dst (fx- cur 1)))
+          (t nil)))
+
+  ;; Decodes a pre-scanned LZ4 bucket into consecutive exact-length slices of ONE !u8-vec (lazily allocated after the
+  ;; first non-zero job succeeds when dst starts empty on high-ratio > 4 MiB buckets); returns partial prefix on late error.
+  (def- dec-flat-loop ((ps (list DecPlan)) (dst !u8-vec) (cur i64) (tot i64)) -> (? str)
+    (if (null ps)
+      (if (and (fx= cur tot) (fx> (u8-vec-len dst) 0)) (freeze-u8 dst cur) nil)
+      (let* ((pl (car ps)) (it (decplan-spec pl)) (k (decplan-kind pl)) (dlen (u8-vec-len dst))
              (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
         (cond
-          ((and (fx= k 2) (fx<= (decplan-p1 pl) (fx- cap cur)))
-           (let* ((rtot (decplan-p1 pl))
-                  ((sb2 !strbuf) (if (fx= rtot 0) sb (copy-raw-blocks-sb! s (decplan-p0 pl) end sb))))
-             (raw-packed-loop (cdr ps) sb2 (fx+ cur rtot) cap (cons (vec cur rtot (r/Ok "")) acc))))
-          ((fx= k 1)
-           (let ((rq (decplan-p0 pl)) (rn (decplan-p1 pl)))
-             (raw-packed-loop (cdr ps) sb cur cap (cons (vec -1 0 (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))) acc))))
-          ((fx< (decplan-p0 pl) 0)
-           (raw-packed-loop (cdr ps) sb cur cap (cons (vec -1 0 (r/Err "arrow: LZ4 input range out of bounds")) acc)))
-          (t
-           (raw-packed-loop (cdr ps) sb cur cap (cons (vec -1 0 (frame-decompress-range s pos end lim)) acc)))))))
-
-  ;; Decompresses a pre-scanned worker bucket of compressed LZ4 frames into ONE <= 16 MiB packed !u8-vec (1 bytes-from-tvec).
-  (def- dec-packed-loop ((ps (list DecPlan)) (dst !u8-vec) (cur i64)
-                         (acc (list (tuple i64 i64 (r/Result str str)))))
-    -> (pair str (list (tuple i64 i64 (r/Result str str))))
-    (if (null ps)
-      (cons (if (fx= cur 0) "" (freeze-u8 dst cur)) (reverse acc))
-      (let* ((pl (car ps)) (it (decplan-spec pl)) (k (decplan-kind pl))
-             (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
-        (cond
-          ((fx= k 0)
-           (let* (((d2 !u8-vec) (dec-one-at dst cur s pos end lim))
+          ((and (fx= k 0) (fx> dlen 0))
+           (let* (((d2 !u8-vec) (dec-one-at-cap dst cur s pos end lim (fx* (fx- end pos) 255)))
                   (st (u8-vec-u32-at d2 (fx- (u8-vec-len d2) 4))))
-             (if (fx< st 2147483648)
-               (dec-packed-loop (cdr ps) d2 st (cons (vec cur (fx- st cur) (r/Ok "")) acc))
-               (dec-packed-loop (cdr ps) d2 cur (cons (vec -1 0 (lz4/frame-decompress-limit (sub s pos end) lim)) acc)))))
-          ((fx= k 1)
-           (let ((rq (decplan-p0 pl)) (rn (decplan-p1 pl)))
-             (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))) acc))))
+             (if (and (fx< st 2147483648) (fx= (fx- st cur) lim))
+               (dec-flat-loop (cdr ps) d2 st tot)
+               (partial-freeze-u8 d2 cur tot))))
           ((fx= k 2)
            (let* ((rtot (decplan-p1 pl))
-                  (raw-str (if (fx= rtot 0) "" (freeze-sb (copy-raw-blocks-sb! s (decplan-p0 pl) end (strbuf-new rtot))))))
-             (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (r/Ok raw-str)) acc))))
-          ((fx< (decplan-p0 pl) 0)
-           (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (r/Err "arrow: LZ4 input range out of bounds")) acc)))
+                  ((d1 !u8-vec) (if (fx= dlen 0) (u8-vec-make (fx+ tot 48) 0) dst)))
+             (dec-flat-loop (cdr ps) (if (fx= rtot 0) d1 (copy-raw-blocks-u8! d1 cur s (decplan-p0 pl) end)) (fx+ cur rtot) tot)))
           (t
-           (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (lz4/frame-decompress-limit (sub s pos end) lim)) acc)))))))
+           (match (frame-decompress-range s pos end lim)
+             ((r/Ok x)
+              (if (not (fx= (len x) lim))
+                (partial-freeze-u8 dst cur tot)
+                (let (((d1 !u8-vec) (if (and (fx= dlen 0) (fx> lim 0)) (u8-vec-make (fx+ tot 48) 0) dst)))
+                  (dec-flat-loop (cdr ps) (if (fx= lim 0) d1 (u8-vec-copy-str d1 cur x)) (fx+ cur lim) tot))))
+             ((r/Err _e) (partial-freeze-u8 dst cur tot))))))))
 
-  ;; Decompresses a worker bucket of DecSpec LZ4 jobs in a single scan into ONE <= 16 MiB packed string + slice descriptors:
-  ;; pure multi-block raw buckets stream into ONE zero-fill-free !strbuf (freeze-sb); compressed buckets pack into ONE !u8-vec.
-  (def decompress-bucket-packed ((xs (list DecSpec)))
-    -> (pair str (list (tuple i64 i64 (r/Result str str))))
-    (let* ((pl (plan-bucket-dec xs 0 0 nil))
-           (ccap (at pl 0)) (rcap (at pl 1)) (ps (at pl 2)))
-      (if (fx= ccap 0)
-        (if (fx> rcap 0)
-          (raw-packed-loop ps (strbuf-new rcap) 0 rcap nil)
-          (dec-packed-loop ps (u8-vec-make 48 0) 0 nil))
-        (dec-packed-loop ps (u8-vec-make (fx+ ccap 48) 0) 0 nil)))))
+  ;; Decompresses a worker bucket of DecSpec LZ4 jobs into ONE flat str (1-spec up to 64 MiB; multi-spec <= 16 MiB)
+  ;; for zero-copy worker LOS / deferred-leaf transfer; pre-validates headers before allocation and declines single-raw-block.
+  (def decompress-bucket-flat ((xs (list DecSpec))) -> (? str)
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs))
+       (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
+         (if (or (fx<= lim 0) (not (fx= (lz4-frame-precheck s pos end lim) 1)))
+           nil
+           (bind ((rq i64) (_rn i64)) (raw-frame-span s pos end lim)
+             (if (fx>= rq 0) nil
+               (match (frame-decompress-range s pos end lim)
+                 ((r/Ok x) (if (fx= (len x) lim) x nil))
+                 ((r/Err _e) nil)))))))
+      (t
+       (let ((pl (plan-bucket-flat xs 0 0 0 nil)))
+         (if (null pl) nil
+           (let* ((ccap (at pl 0)) (rcap (at pl 1)) (clen (at pl 2)) (ps (at pl 3)) (tot (fx+ ccap rcap)))
+             (cond
+               ((or (fx<= tot 0) (fx> tot 16777216)) nil)
+               ((fx= ccap 0) (raw-flat-loop ps (strbuf-new tot)))
+               (t (dec-flat-loop ps (u8-vec-make (if (and (fx> tot 4194304) (fx> tot (fxshl clen 5))) 0 (fx+ tot 48)) 0) 0 tot))))))))))

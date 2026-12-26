@@ -6,6 +6,59 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Scaled pure-stdlib Arrow IPC (`lib/data/arrow_ipc{,_read,_write,_lz4}.aln`) across T=1, 4, 8, and 16 cores with
+  100% bit-exact parity (`+0 B` byte-identical on `app_dw_x64` at `1,116,256 B` vs `418576b01d`, `-Os` reader-only
+  `read-stream` + `int-at` 4-row int64 binary `553,416 -> 559,024 B` / `+5,608 B` / `+1.01%` ELF and
+  `495,687 -> 502,023 B` / `+6,336 B` / `+1.28%` RX on x86-64 and `450,936 -> 456,240 B` / `+5,304 B` / `+1.18%`
+  ELF and `393,568 -> 397,312 B` / `+3,744 B` / `+0.95%` RX on AArch64, `-Os` write+read `read-stream` 4-row int64
+  binary `714,488 -> 715,400 B` / `+912 B` / `+0.13%` ELF and `639,951 -> 639,951 B` / `+0 B` / `+0.00%` RX on
+  x86-64 and `593,264 -> 592,448 B` / `-816 B` / `-0.14%` ELF and `515,936 -> 514,400 B` / `-1,536 B` / `-0.30%`
+  RX on AArch64, 0/25,000 differential stream fuzz mismatches, 0/120,000 random nested-schema file parity
+  differences across uncompressed and compressed files, exact 1-batch uncompressed `read-ipc`/`file-batch`
+  column-by-column mixed-error and child-first parity plus exact multi-batch file-vs-stream `List<Utf8>` dual-error
+  parity, and full R3-R6 regression and mutation-killing tests):
+  - Replaced legacy `decompress-bucket-packed` with flat-`(? str)` LZ4 (`data.arrow_ipc_lz4/decompress-bucket-flat`)
+    and ZSTD (`dec-zstd-bucket-flat`, reusing `zstd/decompress-range` without pulling `zstd/make-dctx`) bucket
+    decoders supporting 1-spec jobs up to `64 MiB` and multi-spec buckets up to `16 MiB` (targeting `>= 1 MiB`
+    and `<= 8 MiB` `rt_slab_pool` power-of-2 buckets rounded to multiples of 16 for LZ4 >= 16 MiB), enabling
+    zero-copy worker LOS ownership transfer (`rt_w2p_sbin_take`), hard `<= 16 MiB` bin-packing capacity with 1-spec
+    slots for `> 8 MiB` LZ4 / `>= 1 MiB` ZSTD jobs and 2..11 homogeneous jobs, partial prefix preservation on late
+    bucket failures (reusing already-decoded jobs `0..k-1` and falling back in parallel only on `k..m-1`), and
+    parallel `pmap-vec` fallback via `run-fallback-idxs`.
+  - Added allocation-free frame and block-header pre-validators (`lz4-hdr-bp` + `lz4-frame-precheck` with
+    first-sequence bounds and 255x expansion cap; unified `zstd-scan-frame` + `zstd-blocks-precheck` walking 3-byte
+    RFC 8878 block headers, `block_type != 3`, exact Raw/RLE/Compressed bounds, `window <= 128 MiB`, FCS match, and
+    32,768x cap) plus lazy job-0-before-multi-job-alloc decoding in `dec-zstd-u8-flat` and `dec-flat-loop` so
+    `53.8 KB` hostile `200 x 4 MiB` ZSTD reserved-block (`1.02 ms`, `1.53 MiB` MaxRSS) and valid-block-chain garbage
+    (`1.98 ms`, `1.51 MiB` MaxRSS) inputs reject without worker slab blowup.
+  - Replaced O(N^2) `sort-lpt` with shared zero-`funcall` O(N log N) saturating bottom-up merge sort (`sort-w-desc`,
+    `sat-add-fx` clamped at `2^60 - 1`), unified 2-3 active read/write/validation parallel dispatch onto 4-lane
+    no-op-padded `pmap-vec` (eliminating `par-let` / `rt_b_par_run`), decoupled `validate-batches-par-core` from
+    `validate-array-full-core` so `read-stream` shakes out strict UTF-8 and popcnt code in `-Os` builds, unified
+    structural and full array/layout/offset/index validation, parallelized `read-stream-limited` with batch-0 inline
+    fast-fail, parameterized `collect-scan-work` with `post-order?` (`validate-batches-parallel-post`
+    child-before-parent for `read-stream` matching `stream-next`, vs `validate-batches-parallel` /
+    `validate-batches-parallel-full` parent-first for multi-batch files/tables matching `mmap-validate-table`, while
+    1-batch uncompressed `read-ipc` and `file-batch` validate inline via `mode 0` preserving exact base column-order
+    and child-first parity), added `replay-step-err` full rerun on failing frames for exact cross-batch and
+    within-batch column-order parity, and upgraded `validate-batches-par-core` with zero-alloc uniform `pmap-vec`
+    (gating LPT skew sorting on `hi >= 65,536`) plus LPT-balanced bucket dispatch for skewed batches.
+  - Interleaved A/B benchmarks (x86-64 CPUs 64-79 vs `ae575519` / `f1a7dd09`, exact checksum parity): T16 warm
+    `lz4 130x64k` `2.04 -> 0.48 ms` (`4.22x`) on structured repeating payloads (`1.094 -> 0.661 ms` / `1.66x` and
+    `0.984 -> 0.388 ms` / `2.54x` all-zero; candid payload note: `1.4x-1.7x` slower on random/varied-text payloads
+    where `<= 8` buckets under-utilize 16 cores), `lz4 3x4M` `4.53 -> 1.81 ms` (`2.51x`, `2.43x` at T4),
+    `zstd 64x1M` (64 x 1 MiB RLE-block ZSTD frames) `15.72 -> 1.44 ms` (`10.90x`, `5.42x` at T4), `stream_plain_48b`
+    `0.93 -> 0.16 ms` (`5.72x`, `3.04x` at T4), `val_3b_200k` `0.17 -> 0.06 ms` (`2.77x`, `2.87x` at T4),
+    `val-full 600b` 2-col `0.153 -> 0.136 ms` (`1.12x`), `write-lz4 600b` cold `2.453 -> 2.316 ms` (`1.06x`),
+    `lz4 200x1M` T1 `69.78 -> 65.45 ms` (`1.07x`) and T16 `22.05 -> 18.85 ms` (`1.17x`), `lz4 46x4M` T1
+    `115.9 -> 103.3 ms` (`1.12x`), `zstd 200x1M` T1 `256.3 -> 250.4 ms` (`1.02x`), real multi-job bucket
+    `late-lz4-multi 128x256k` (16 buckets x 8 jobs, 7 valid prefix + 1 late fail) `5.21 -> 1.02 ms` (`5.09x`) on
+    structured payloads and `5.65 -> 5.25 ms` (`1.08x`) on dense 1.78x-ratio text, alongside earlier T16 wins
+    (`lz4_skew_184b` `4.05x`, `read-stream plain_46b` `8.65x`, `val-full skew_184b` `3.10x`, `lz4 12x17M` `2.01x`,
+    `zstd 65x9M` `2.13x`); accepted tradeoffs: `read-stream 3b` cold `0.030 -> 0.041 ms` (`+11 us` sub-1ms
+    validation setup), `zstd 130x64k` T1 (`1.14x` slower warm / `1.5x` slower cold from bucket/precheck overhead),
+    `lz4 46x4M` T16 `17.07 -> 18.52 ms` (`0.92x`), `zstd 200x1M` T16 `43.06 -> 44.52 ms` (`0.97x`), and nested
+    4-way outer `pmap-vec` `lz4 200x1M` `154.7 -> 185.0 ms` (`0.84x`).
 - Fixed two AArch64 CI regressions across `tools/tv/` and `src/obj/xa_obj_elf.aln`:
   - Extended `tools/tv/tv_elf_obj_arch.aln` and `tools/tv/tv_elf_obj_a64_abi.aln` with bit-exact ARMv8-A encodings,
     fail-closed operand checks (including distinct destinations `Rt != Rt2` on `ldp-q-off`), and symbolic leaf rules

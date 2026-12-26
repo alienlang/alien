@@ -6,6 +6,7 @@
 ;;; Usage: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/stdlib/formats/arrow_ipc_scale_test.aln --run main
 (import data.arrow_ipc :as a)
 (import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_read :as rd)
 (import data.arrow_ipc_write :as w)
 (import data.arrow_ipc_lz4 :as z4)
 (import data.flatbuffers :as fb)
@@ -187,15 +188,82 @@
     (if (and (fx>= t1 0) (fx>= t4096 0) (fx< t4096 3000) (fx<= t4096 (fx+ (fx* 3 t1) 60)))
       (cat (str t4096) "/" (str t1)) "")))
 
+;; Verifies 1-spec 17 MiB flat bucket and >= 12 x 17 MiB (> 16 MiB slab cap) LZ4 parallel jobs decode cleanly.
+(def- big-lz4-17m () -> str !io
+  (let* ((sz 17825792)
+         (raw (bytes-from-tvec (u8-vec-make sz 65) 0 sz))
+         (fr (match (z4/frame raw) ((r/Ok x) x) (_ "")))
+         (d17 (z4/decompress-bucket-flat (list (z4/make-decspec fr 0 (len fr) sz))))
+         (ok1 (and (not (null d17)) (fx= (len d17) sz) (fx= (byte d17 0) 65) (fx= (byte d17 (fx- sz 1)) 65)))
+         (abuf (cat (bytes-u64 sz) fr))
+         (js (vec-make 12 (rd/make-job abuf 0 (len abuf) 0)))
+         (t0 (sys-time-ns))
+         (rs (rd/run-jobs js))
+         (dt (ms t0))
+         (ok (and ok1 (fx> (len fr) 0) (fx= (len rs) 12)
+                  (check-big-res rs 0 12 sz 65))))
+    (if (and ok (fx< dt 5000)) (str dt) "")))
+
+(def- check-big-res ((rs (vec (r/Result m/Buf str))) (i i64) (n i64) (sz i64) (b i64)) -> bool
+  (if (fx>= i n) t
+    (match (at rs i)
+      ((r/Ok buf)
+       (let ((s (m/buf-src buf)) (o (m/buf-off buf)) (ln (m/buf-len buf)))
+         (and (fx= ln sz) (fx= (byte s o) b) (fx= (byte s (fx+ o (fx- sz 1))) b)
+              (check-big-res rs (fx+ i 1) n sz b))))
+      (_ nil))))
+
+;; Builds a 2-uncompressed-block LZ4 Arrow buffer of 2 * half bytes filled with byte b (exercises raw-blocks path).
+(def- mk-raw2-lz4-arrow ((half i64) (b i64)) -> str
+  (let* ((tot (fxshl half 1))
+         (blk (bytes-from-tvec (u8-vec-make half b) 0 half))
+         (desc (cat (bytes-byte 96) (bytes-byte 112)))
+         (hc (fxand (fxshr (bytes-xxh32 desc 0 2 0) 8) 255))
+         (bw (bytes-u32 (fxor 2147483648 half))))
+    (cat (bytes-u64 tot) (bytes-u32 407708164) desc (bytes-byte hc) bw blk bw blk (bytes-u32 0))))
+
+;; Builds n alternating jobs between a (even) and b (odd).
+(def- mk-alt-jobs ((i i64) (n i64) (ja rd/Job) (jb rd/Job) (out (!vec rd/Job))) -> (vec rd/Job)
+  (if (fx>= i n) out (mk-alt-jobs (fx+ i 1) n ja jb (vec-set out i (if (fx= (fxand i 1) 0) ja jb)))))
+
+;; Checks n alternating result slots match exact length sz and byte ba (even) / bb (odd).
+(def- check-alt-res ((rs (vec (r/Result m/Buf str))) (i i64) (n i64) (sz i64) (ba i64) (bb i64)) -> bool
+  (if (fx>= i n) t
+    (let ((want (if (fx= (fxand i 1) 0) ba bb)))
+      (match (at rs i)
+        ((r/Ok buf)
+         (let ((s (m/buf-src buf)) (o (m/buf-off buf)) (ln (m/buf-len buf)))
+           (and (fx= ln sz) (fx= (byte s o) want) (fx= (byte s (fx+ o (fx- sz 1))) want)
+                (check-alt-res rs (fx+ i 1) n sz ba bb))))
+        (_ nil)))))
+
+;; Verifies 40 multi-block raw LZ4 jobs of 5.4 MiB each: 16 raw buckets hold 32 jobs (<= 16 MiB cap), forcing
+;; 8 distinct alternating jobs through copy-bkt-prefix + fill-ov-slots (kills overflow path mutants!).
+(def- ov-raw-40x5m () -> str !io
+  (let* ((half 2831155)
+         (sz (fxshl half 1))
+         (ba (mk-raw2-lz4-arrow half 65))
+         (bb (mk-raw2-lz4-arrow half 66))
+         (ja (rd/make-job ba 0 (len ba) 0))
+         (jb (rd/make-job bb 0 (len bb) 0))
+         (js (mk-alt-jobs 0 40 ja jb (vec-make 40 ja)))
+         (t0 (sys-time-ns))
+         (rs (rd/run-jobs js))
+         (dt (ms t0))
+         (ok (and (fx= (len rs) 40) (check-alt-res rs 0 40 sz 65 66))))
+    (if (and ok (fx< dt 5000)) (str dt) "")))
+
 ;; Runs the gates and prints their timings.
 (def main () -> str !io
   (let* ((tb (table 1000000)) (sc (car tb)) (b (cdr tb))
          (sp (cycle sc b nil -1 2000 1000)) (fp (cycle sc b t -1 2000 1000)) (sl (cycle sc b nil 0 6000 2000)) (fl (cycle sc b t 0 6000 2000))
-         (mb (many-batches)) (cb (compressed-batches)) (dl (deltas)) (dm (dict-many-batches)) (bm (bomb)) (tr (traps)))
-    (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal cb "") (equal dl "") (equal dm "") (equal bm "") (equal tr ""))
+         (mb (many-batches)) (cb (compressed-batches)) (dl (deltas)) (dm (dict-many-batches)) (bm (bomb)) (tr (traps))
+         (b17 (big-lz4-17m)) (ov40 (ov-raw-40x5m)))
+    (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal cb "") (equal dl "") (equal dm "")
+            (equal bm "") (equal tr "") (equal b17 "") (equal ov40 ""))
       (cat "FAIL: arrow scale stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl " batches=" mb " lz4-batches=" cb " deltas=" dl
-           " dict-20k=" dm " bomb=" bm " traps=" tr)
+           " dict-20k=" dm " bomb=" bm " traps=" tr " lz4-12x17m=" b17 " ov-40x5m=" ov40)
       (cat "ARROW_SCALE_OK rows=1000000 write/read-ms stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl
            " 20k-batches-ms=" mb " 16k-lz4-batches-ms(read-stream/cursor)=" cb " 4096-deltas-ms=" dl
            " dict-4096x20k-ms(4096/1)=" dm " lz4-bomb-ms(full/refused/frame-bytes)=" bm
-           " traps=" tr))))
+           " traps=" tr " lz4-12x17m-ms=" b17 " ov-40x5m-ms=" ov40))))
