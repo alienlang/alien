@@ -5,11 +5,11 @@
 ;;;           RT_CUDA_PLAN_OPS_PTX_ONLY compatibility.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) 0 UND, 0 relocs, per-symbol
 ;;;           STV_HIDDEN (ELF64) and full LC_SEGMENT_64/LC_SYMTAB N_PEXT audit (Mach-O 64), byte-for-byte
-;;;           determinism, exact 17+30+19=66 globals, 100% live-caller audit against alien_ml_rt.o,
-;;;           fresh temp .so/.dylib dynamic symbol leak audit (0/66 leaked), runtime_build "w7" wiring,
+;;;           determinism, exact 27+30+19=76 globals, 100% live-caller audit against alien_ml_rt.o,
+;;;           fresh temp .so/.dylib dynamic symbol leak audit (0/76 leaked), runtime_build "w7" wiring,
 ;;;           and build_fs_leaf_obj --allow-fp-simd positive/negative + cache-isolation verification.
-;;;   Gate 3: Direct C-ABI parity across all 66 exported leaves + H4/H5/H7/M1/M2/M3/M5 regressions +
-;;;           66-symbol seeded hostile fuzz (NULL/neg-len/INT64_MIN/INT64_MAX/truncated/random) with
+;;;   Gate 3: Direct C-ABI parity across all 76 exported leaves + H4/H5/H7/M1/M2/M3/M5 regressions +
+;;;           76-symbol seeded hostile fuzz (NULL/neg-len/INT64_MIN/INT64_MAX/truncated/random) with
 ;;;           0 SIGILL/SIGSEGV under Clang trapping UBSan and Valgrind Memcheck (--error-exitcode=99).
 ;;;   Gate 4: Standalone CPU/mock-CUDA build (alien_ml_rt.c + rb/w2-leaf-flags) testing live OPTIM_STATE_*
 ;;;           (incl. H4 variable-length/0x/>512B hex restore), H3 9-arg rt_topk_check, H1 mock-NCCL
@@ -206,7 +206,7 @@
          ;; (a) .rela.text sh_size = 2^63 (lo=0, hi=0x80000000)
          (rela-o (fx+ shoff (fx* rela-i shent)))
          (mut-a (patch-bytes b (fx+ rela-o 32) (wr-u64-lohi 0 2147483648)))
-         (ra (audit-elf64-bytes mut-a "mut-a-rela-2p63" 17 "w7_etbe_"))
+         (ra (audit-elf64-bytes mut-a "mut-a-rela-2p63" 27 "w7_etbe_"))
          (_ca (chk! (cat "ELF64 negative test (a) must reject .rela.text sh_size=2^63, got: " (car ra))
                     (s/contains (car ra) "0 relocs required")))
          ;; (b) .strtab truncated by 16 bytes so last symbol name lacks NUL within str-sz
@@ -217,7 +217,7 @@
          (strsz (rd-u64-bounded b (fx+ str-o 32) (fx- bl stroff)))
          (_sb (chk! "ETBE .strtab too small for 16-byte truncation self-test" (fx> strsz 32)))
          (mut-b (patch-bytes b (fx+ str-o 32) (wr-u64-lohi (fx- strsz 16) 0)))
-         (rb (audit-elf64-bytes mut-b "mut-b-strtab-trunc16" 17 "w7_etbe_"))
+         (rb (audit-elf64-bytes mut-b "mut-b-strtab-trunc16" 27 "w7_etbe_"))
          (_cb (chk! (cat "ELF64 negative test (b) must reject truncated .strtab lacking NUL, got: " (car rb))
                     (s/contains (car rb) "unterminated symbol name")))
          ;; (c) duplicate SHT_SYMTAB containing an STB_WEAK symbol (placed before clean SHT_SYMTAB)
@@ -234,7 +234,7 @@
          (new-shoff (fx+ bl (len weak-tab)))
          (mut-c0 (cat b weak-tab new-shtab))
          (mut-c (patch-bytes (patch-bytes mut-c0 40 (wr-u64-lohi new-shoff 0)) 60 (wr-u16 (fx+ shnum 1))))
-         (rc (audit-elf64-bytes mut-c "mut-c-dup-symtab-weak" 17 "w7_etbe_"))
+         (rc (audit-elf64-bytes mut-c "mut-c-dup-symtab-weak" 27 "w7_etbe_"))
          (_cc (chk! (cat "ELF64 negative test (c) must reject duplicate SHT_SYMTAB, got: " (car rc))
                     (s/contains (car rc) "duplicate SHT_SYMTAB"))))
     t))
@@ -418,7 +418,7 @@
      (drop-w7-objs (cdr xs) acc))
     (t (drop-w7-objs (cdr xs) (cons (car xs) acc)))))
 
-;; Builds a fresh temp .so/.dylib in tmp and verifies 0/66 W7 symbols leak dynamically + 66/66 live callers.
+;; Builds a fresh temp .so/.dylib in tmp and verifies 0/76 W7 symbols leak dynamically + 76/76 live callers.
 (def- audit-shared-lib-and-callers! ((cc str) (tmp str) (native-w7 (list str)) (all-syms (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((ar (find-tool "alien-run"))
          (al (find-tool "alien"))
@@ -477,7 +477,7 @@
       (chk-no-leak-loop all-syms exp lib-p))
     t))
 
-;; Gate 2: Dual-target x86-64 ELF64 + aarch64 Mach-O 64 + determinism + 66/66 live callers + fresh .so leak audit.
+;; Gate 2: Dual-target x86-64 ELF64 + aarch64 Mach-O 64 + determinism + 76/76 live callers + fresh .so leak audit.
 (def- gate2-dual-target-and-hygiene! ((cc str) (tmp str)) -> (list str) (!io !fs !fs-ro !exec)
   (let* ((e1 (sh/path-join tmp "w7_etbe_1.o")) (e2 (sh/path-join tmp "w7_etbe_2.o"))
          (o1 (sh/path-join tmp "w7_opt_1.o"))  (o2 (sh/path-join tmp "w7_opt_2.o"))
@@ -492,7 +492,7 @@
          (_de (chk! "x86-64 ELF64 determinism failed for rt_w7_etbe_leaves" (equal (file-sha256 e1) (file-sha256 e2))))
          (_do (chk! "x86-64 ELF64 determinism failed for rt_w7_optim_leaves" (equal (file-sha256 o1) (file-sha256 o2))))
          (_dp (chk! "x86-64 ELF64 determinism failed for rt_w7_planops_leaves" (equal (file-sha256 p1) (file-sha256 p2))))
-         (se (audit-elf64-leaf! e1 17 "w7_etbe_"))
+         (se (audit-elf64-leaf! e1 27 "w7_etbe_"))
          (_neg (audit-elf64-negative-mutations! e1))
          (so (audit-elf64-leaf! o1 30 "w7_opt_"))
          (sp (audit-elf64-leaf! p1 19 "w7_po_"))
@@ -521,7 +521,7 @@
                      (not (null (member "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" w7fl)))))
          (_w7o (chk! "runtime_build w7 expected 4 items (1 define + 3 .o)" (fx= (length w7fl) 4)))
          (_sl (audit-shared-lib-and-callers! cc tmp native-objs all-syms)))
-    (print "[PASS] Gate 2: dual-target x86-64 ELF64 + aarch64 Mach-O 64 (LC_SEGMENT_64/LC_SYMTAB), 0 UND, 0 relocs, per-sym HIDDEN/N_PEXT, deterministic, 66/66 live callers, 0 fresh-.so leaks")
+    (print "[PASS] Gate 2: dual-target x86-64 ELF64 + aarch64 Mach-O 64 (LC_SEGMENT_64/LC_SYMTAB), 0 UND, 0 relocs, per-sym HIDDEN/N_PEXT, deterministic, 76/76 live callers, 0 fresh-.so leaks")
     native-objs))
 
 ;; Returns the POSIX decimal inode string of path p via `ls -i -- p`.
@@ -662,7 +662,7 @@
     (print "[PASS] Gate 2b: ELF64 + Mach-O 64 --allow-fp-simd matrix (cold reject, 0 UND/0 relocs/HIDDEN/N_PEXT, inode+mtime cache hit, auto-key + --stamp-key + Astra M1 disjoint namespaces)")
     t))
 
-;; Gate 3 C harness part 1: includes + extern declarations for all 66 exported leaves + helpers.
+;; Gate 3 C harness part 1: includes + extern declarations for all 76 exported leaves + helpers.
 (def- gate3-decls-src () -> str
   (string-join
     (list
@@ -675,7 +675,7 @@
       "#include <float.h>"
       "#include <limits.h>"
       ""
-      "/* ETBE leaves (17) */"
+      "/* ETBE leaves (27) */"
       "extern int64_t w7_etbe_verb_id(const uint8_t *v, int64_t vl);"
       "extern int64_t w7_etbe_parse_u32_csv(const uint8_t *s, int64_t sl, int64_t n, uint8_t *o, int64_t ol);"
       "extern int64_t w7_etbe_parse_u64_csv(const uint8_t *s, int64_t sl, int64_t n, uint8_t *o, int64_t ol);"
@@ -693,6 +693,16 @@
       "extern int64_t w7_etbe_validate_delta_hdr(const uint8_t *h, int64_t hl, int64_t fsz, int64_t dt, int64_t d, uint8_t *ob, int64_t ol);"
       "extern int64_t w7_etbe_verify_delta_body(const uint8_t *h, int64_t hl, const uint8_t *b, int64_t bl, int64_t ad, const uint8_t *dn, int64_t dnl, int64_t nd);"
       "extern int64_t w7_etbe_plan_apply(int64_t ndi, int64_t nde, int64_t d, int64_t dt, int64_t tn, int64_t an, int64_t db, int64_t dc, int64_t dl, uint8_t *o, int64_t ol);"
+      "extern int64_t w7_etbe_parse_wire(int64_t vid, int64_t nt, const uint8_t *b, int64_t bl, const uint8_t *sp, int64_t spl, uint8_t *ou, int64_t oul, uint8_t *oi, int64_t oil);"
+      "extern int64_t w7_etbe_lifecycle_plan(int64_t m, int64_t fl, int64_t a, int64_t b);"
+      "extern int64_t w7_etbe_fn_select(int64_t op, int64_t bf);"
+      "extern int64_t w7_etbe_bwd_addrs(int64_t base, const uint8_t *pl, int64_t pll, int64_t s7, int64_t s8, uint8_t *o, int64_t ol);"
+      "extern int64_t w7_etbe_plan_a2a_schedule(const uint8_t *info, int64_t il, const uint8_t *sl, int64_t sll, const uint8_t *csv, int64_t cl, uint8_t *oh, int64_t ohl, uint8_t *oo, int64_t ool);"
+      "extern int64_t w7_etbe_plan_write_segs(const uint8_t *wp, int64_t wpl, int64_t dtot, uint8_t *o, int64_t ol);"
+      "extern int64_t w7_etbe_plan_snap_xfr(const uint8_t *m, int64_t ml, const uint8_t *g, int64_t gl, const uint8_t *dm, int64_t dml, uint8_t *oh, int64_t ohl, uint8_t *oc, int64_t ocl);"
+      "extern int64_t w7_etbe_plan_apply_xfr(int64_t md, const uint8_t *m, int64_t ml, const uint8_t *sl, int64_t sll, const uint8_t *dm, int64_t dml, const uint8_t *ap, int64_t apl, uint8_t *oc, int64_t ocl);"
+      "extern int64_t w7_etbe_pack_launch(int64_t op, const uint8_t *sl, int64_t sll, const uint8_t *u, int64_t ul, const uint8_t *iv, int64_t ivl, const uint8_t *ax, int64_t axl, uint8_t *oh, int64_t ohl, uint8_t *ow, int64_t owl);"
+      "extern int64_t w7_etbe_pack_bwd_stages(const uint8_t *pl, int64_t pll, const uint8_t *ad, int64_t adl, const uint8_t *sl, int64_t sll, const uint8_t *iv, int64_t ivl, uint8_t *os, int64_t osl);"
       ""
       "/* Optim leaves (30) */"
       "extern int64_t w7_opt_scale_ok(int64_t b);"
@@ -823,6 +833,165 @@
       "        MUST(w7_etbe_verify_delta_body(hdr, 80, fb, (int64_t)body_sz, 1, (const uint8_t *)dsz, 8, 1) == -1);"
       "        free(fb);"
       "    }"
+      "    /* BD7: Differential oracles & boundary checks for all 10 new w7_etbe_* leaves */"
+      "    /* 1. w7_etbe_fn_select: all 10 ops x BF16/F32 (including SCALE F32=15, BF16=16) + OOB */"
+      "    const int exp_fn[10][2] = {{1,0},{3,2},{10,9},{12,11},{14,13},{15,16},{18,17},{20,19},{22,21},{24,23}};"
+      "    for (int op = 0; op < 10; ++op) { MUST(w7_etbe_fn_select(op, 0) == exp_fn[op][0]); MUST(w7_etbe_fn_select(op, 1) == exp_fn[op][1]); MUST(w7_etbe_fn_select(op, 7) == exp_fn[op][1]); }"
+      "    MUST(w7_etbe_fn_select(-1, 0) == -1 && w7_etbe_fn_select(10, 1) == -1);"
+      "    /* 2. w7_etbe_lifecycle_plan: exhaustive mode 0/1/2/3 parity against reference oracle */"
+      "    for (int fl = 0; fl < 16; ++fl) {"
+      "        int64_t want0 = !(fl & 1) ? -1 : ((fl & 2) ? ((fl & 4) ? 0 : -2) : ((fl & 8) ? -3 : 1));"
+      "        MUST(w7_etbe_lifecycle_plan(0, fl, 0, 0) == want0);"
+      "    }"
+      "    for (int fl = 0; fl < 16; ++fl) {"
+      "        int64_t want1_ok = (fl & 1) ? -1 : ((!(fl & 4) && (fl & 2)) ? ((fl & 8) ? 1 : -2) : 0);"
+      "        MUST(w7_etbe_lifecycle_plan(1, fl, 4096, 0) == want1_ok);"
+      "        MUST(w7_etbe_lifecycle_plan(1, fl, 0, 0) == -1);"
+      "        MUST(w7_etbe_lifecycle_plan(1, fl, 2147483649LL, 0) == -1);"
+      "    }"
+      "    for (int fl = 0; fl < 128; ++fl) {"
+      "        int st_nn = (fl & 1) != 0, cu_live = (fl & 2) != 0, pois = (fl & 4) != 0;"
+      "        int cap = (fl & 8) != 0, stk = (fl & 16) != 0, pcu = (fl & 32) != 0, fh = (fl & 64) != 0;"
+      "        int cb = st_nn && (cap || stk), cok = cu_live && !pois && !cb;"
+      "        int64_t want2 = cok | (cb << 1) | ((!pcu) << 2) | ((pcu && cok && fh) << 3) | ((pcu && cb) << 4);"
+      "        MUST(w7_etbe_lifecycle_plan(2, fl, 0, 0) == want2);"
+      "    }"
+      "    MUST(w7_etbe_lifecycle_plan(3, 0, 0, INT64_MAX) == 1 && w7_etbe_lifecycle_plan(3, 0, 0, (int64_t)(1ULL << 63)) == 0);"
+      "    MUST(w7_etbe_lifecycle_plan(3, 0, 1, 1024) == 4194304 && w7_etbe_lifecycle_plan(3, 0, 1, 8388608) == 8388608);"
+      "    MUST(w7_etbe_lifecycle_plan(99, 0, 0, 0) == -1);"
+      "    /* 3. w7_etbe_parse_wire: strict u64/i32 boundaries, verb arity, handle reorder, opt_mask */"
+      "    uint64_t pu[20]; int64_t pi[8]; uint32_t sp[32];"
+      "    MUST(w7_etbe_parse_wire(1, 3, NULL, 0, NULL, 0, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == 0 && pu[0] == 0);"
+      "    const char *p1s = \"18446744073709551615\"; sp[0] = 0; sp[1] = 20;"
+      "    MUST(w7_etbe_parse_wire(1, 4, (const uint8_t *)p1s, 20, (const uint8_t *)sp, 8, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == 0 && pu[0] == UINT64_MAX);"
+      "    const char *p1o = \"18446744073709551616\"; sp[1] = 20;"
+      "    MUST(w7_etbe_parse_wire(1, 4, (const uint8_t *)p1o, 20, (const uint8_t *)sp, 8, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == -1);"
+      "    const char *p1p = \"+5\"; sp[1] = 2;"
+      "    MUST(w7_etbe_parse_wire(1, 4, (const uint8_t *)p1p, 2, (const uint8_t *)sp, 8, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == -1);"
+      "    /* FWD (vid=3): reorder {h0,h1,h2,h3,h5,h4} + signed INT32_MIN/INT32_MAX check */"
+      "    const char *fwdt[] = {\"10\",\"20\",\"30\",\"40\",\"50\",\"60\",\"4\",\"2\",\"64\",\"3\",\"1\",\"-2147483648\"};"
+      "    char pbuf[256]; size_t plen = 0;"
+      "    for (int k = 0; k < 12; ++k) { size_t l = strlen(fwdt[k]); sp[2*k] = (uint32_t)plen; sp[2*k+1] = (uint32_t)l; memcpy(pbuf + plen, fwdt[k], l); plen += l; }"
+      "    MUST(w7_etbe_parse_wire(3, 15, (const uint8_t *)pbuf, (int64_t)plen, (const uint8_t *)sp, 96, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == 0);"
+      "    MUST(pu[6] == 10 && pu[10] == 60 && pu[11] == 50 && pi[5] == INT32_MIN);"
+      "    /* BWD (vid=4): opt_mask = (h5?1)|(h7?2)|(h8?4) and handle reorder */"
+      "    const char *bwdt[] = {\"1\",\"2\",\"3\",\"4\",\"5\",\"0\",\"7\",\"8\",\"0\",\"4\",\"2\",\"64\",\"3\",\"0\",\"1\",\"0\"};"
+      "    plen = 0; for (int k = 0; k < 16; ++k) { size_t l = strlen(bwdt[k]); sp[2*k] = (uint32_t)plen; sp[2*k+1] = (uint32_t)l; memcpy(pbuf + plen, bwdt[k], l); plen += l; }"
+      "    MUST(w7_etbe_parse_wire(4, 22, (const uint8_t *)pbuf, (int64_t)plen, (const uint8_t *)sp, 128, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == 0);"
+      "    MUST(pu[14] == 7 && pu[15] == 0 && pu[16] == 8 && pu[18] == 2);"
+      "    /* ALLTOALLV (vid=5): W in [1..16], negative pg_id ok, W=0 and W=17 fail */"
+      "    const char *a2at[] = {\"-1\",\"11\",\"22\",\"0\",\"0\",\"16\"};"
+      "    plen = 0; for (int k = 0; k < 6; ++k) { size_t l = strlen(a2at[k]); sp[2*k] = (uint32_t)plen; sp[2*k+1] = (uint32_t)l; memcpy(pbuf + plen, a2at[k], l); plen += l; }"
+      "    MUST(w7_etbe_parse_wire(5, 13, (const uint8_t *)pbuf, (int64_t)plen, (const uint8_t *)sp, 48, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == 0 && pi[0] == -1 && pi[3] == 16);"
+      "    pbuf[sp[10]] = '1'; pbuf[sp[10] + 1] = '7';"
+      "    MUST(w7_etbe_parse_wire(5, 13, (const uint8_t *)pbuf, (int64_t)plen, (const uint8_t *)sp, 48, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == -1);"
+      "    /* MIGRATE (vid=13): ntoks == 5 + 5*n_ops */"
+      "    const char *migt[] = {\"0\",\"2\"}; plen = 0; for (int k = 0; k < 2; ++k) { sp[2*k] = (uint32_t)plen; sp[2*k+1] = 1; pbuf[plen++] = migt[k][0]; }"
+      "    MUST(w7_etbe_parse_wire(13, 15, (const uint8_t *)pbuf, (int64_t)plen, (const uint8_t *)sp, 16, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == 0);"
+      "    MUST(w7_etbe_parse_wire(13, 14, (const uint8_t *)pbuf, (int64_t)plen, (const uint8_t *)sp, 16, (uint8_t *)pu, 160, (uint8_t *)pi, 64) == -1);"
+      "    /* 4. w7_etbe_plan_a2a_schedule: ring schedule, self copy direction, invalid slots (-1), u64 byte overflow (-102) */"
+      "    int64_t ainfo[4] = { 4, 1, 0, 1 };"
+      "    uint64_t asd[8] = { 3, 8, 64, 0x10000, 3, 8, 64, 0x20000 };"
+      "    uint64_t acsv[4][16]; memset(acsv, 0, sizeof(acsv));"
+      "    uint64_t asc0[4] = {10, 5, 0, 7}, aso0[4] = {0, 10, 15, 15}, arc0[4] = {8, 5, 9, 0}, aro0[4] = {0, 8, 13, 22};"
+      "    memcpy(acsv[0], asc0, 32); memcpy(acsv[1], aso0, 32); memcpy(acsv[2], arc0, 32); memcpy(acsv[3], aro0, 32);"
+      "    uint64_t ahdr[4] = {0}; int64_t aops[32 * 6];"
+      "    int64_t na = w7_etbe_plan_a2a_schedule((const uint8_t *)ainfo, sizeof(ainfo), (const uint8_t *)asd, sizeof(asd), (const uint8_t *)acsv, sizeof(acsv), (uint8_t *)ahdr, 32, (uint8_t *)aops, sizeof(aops));"
+      "    MUST(na == 4 && ahdr[0] == 1 && ahdr[1] == 0x20010 && ahdr[2] == 0x10014 && ahdr[3] == 10);"
+      "    MUST(aops[0] == 0 && aops[1] == 0 && aops[2] == 0x20000 && aops[3] == 8 && aops[4] == 8);"
+      "    MUST(aops[6] == 3 && aops[7] == 1 && aops[8] == 0x1001E && aops[9] == 7 && aops[10] == 8);"
+      "    MUST(aops[12] == 0 && aops[13] == 1 && aops[14] == 0x10000 && aops[15] == 10 && aops[16] == 8);"
+      "    MUST(aops[18] == 2 && aops[19] == 0 && aops[20] == 0x2001A && aops[21] == 9 && aops[22] == 8);"
+      "    ainfo[2] = 1; MUST(w7_etbe_plan_a2a_schedule((const uint8_t *)ainfo, sizeof(ainfo), (const uint8_t *)asd, sizeof(asd), (const uint8_t *)acsv, sizeof(acsv), (uint8_t *)ahdr, 32, (uint8_t *)aops, sizeof(aops)) == -1);"
+      "    ainfo[2] = 0; acsv[1][3] = (1ULL << 63); MUST(w7_etbe_plan_a2a_schedule((const uint8_t *)ainfo, sizeof(ainfo), (const uint8_t *)asd, sizeof(asd), (const uint8_t *)acsv, sizeof(acsv), (uint8_t *)ahdr, 32, (uint8_t *)aops, sizeof(aops)) == -102);"
+      "    /* 5. w7_etbe_plan_write_segs: non-empty segment filtering */"
+      "    uint64_t wp_t[9] = {2, 16, 32, 48, 80, 0, 8, 8, 32}, segs[18];"
+      "    MUST(w7_etbe_plan_write_segs((const uint8_t *)wp_t, 72, 64, (uint8_t *)segs, sizeof(segs)) == 5);"
+      "    MUST(segs[0] == 0 && segs[2] == 80 && segs[3] == 2 && segs[4] == 16 && segs[12] == 2 && segs[13] == 80 && segs[14] == 64);"
+      "    uint64_t wp_z[9] = {0}; MUST(w7_etbe_plan_write_segs((const uint8_t *)wp_z, 72, 0, (uint8_t *)segs, sizeof(segs)) == 1);"
+      "    /* 6. w7_etbe_bwd_addrs + w7_etbe_pack_bwd_stages: pin ALL stage words, radix shift p*8, block size 128, ping-pong */"
+      "    uint64_t bpl[16] = {300, 50, 8, 3, 7, 256, 512, 1024, 1536, 2048, 3072, 3328, 11, 13, 17, 3}, bad[8];"
+      "    MUST(w7_etbe_bwd_addrs(0x100000, (const uint8_t *)bpl, 128, 0x5000, 0, (uint8_t *)bad, 64) == 0 && bad[6] == 0x100000 + 3072 && bad[7] == 0x5000);"
+      "    MUST(w7_etbe_bwd_addrs(0x100000, (const uint8_t *)bpl, 128, 0x5000, 0x9000, (uint8_t *)bad, 64) == 0 && bad[6] == 0x9000);"
+      "    uint64_t bsl[9 * 4] = {0};"
+      "    bsl[1] = 8; bsl[3] = 0xA000; bsl[7] = 0xB000; bsl[11] = 0xC000; bsl[15] = 0xD000; bsl[19] = 0xE000; bsl[23] = 0xF000; bsl[27] = 0x9900;"
+      "    int64_t biv[10] = {4, 2, 64, 5, 1, 1, 1, f32b(0.05f), f32b(1e-3f), f32b(0.01f)}; uint64_t bstg[15 * 18];"
+      "    MUST(w7_etbe_pack_bwd_stages((const uint8_t *)bpl, 128, (const uint8_t *)bad, 64, (const uint8_t *)bsl, sizeof(bsl), (const uint8_t *)biv, sizeof(biv), (uint8_t *)bstg, sizeof(bstg)) == 12);"
+      "    /* Stage 0: EMIT_PAIRS all 13 words */"
+      "    MUST(bstg[0] == 4 && bstg[1] == 11 && bstg[2] == 256 && bstg[3] == 13);"
+      "    MUST(bstg[4] == 0xC000 && bstg[5] == 0xD000 && bstg[6] == 0xE000 && bstg[7] == 0x9900 && bstg[8] == bad[0] && bstg[9] == bad[2]);"
+      "    MUST(bstg[10] == 4 && bstg[11] == 2 && bstg[12] == 5 && bstg[13] == 1 && bstg[14] == 1 && bstg[15] == 300 && bstg[16] == 50);"
+      "    /* Passes 0..2: RS_HIST, RS_SCAN, RS_SCATTER pin p*8 shift & ping-pong swap on EVERY pass */"
+      "    uint64_t ekin = bad[0], ekout = bad[1], evin = bad[2], evout = bad[3];"
+      "    for (int pp = 0; pp < 3; ++pp) {"
+      "        uint64_t *sh1 = bstg + (1 + 3 * pp) * 18, *sh2 = sh1 + 18, *sh3 = sh2 + 18;"
+      "        MUST(sh1[0] == 5 && sh1[1] == 7 && sh1[2] == 256 && sh1[3] == 4 && sh1[4] == ekin && sh1[5] == bad[5] && sh1[6] == 50 && sh1[7] == (uint64_t)(pp * 8));"
+      "        MUST(sh2[0] == 6 && sh2[1] == 1 && sh2[2] == 256 && sh2[3] == 2 && sh2[4] == bad[5] && sh2[5] == 7);"
+      "        MUST(sh3[0] == 7 && sh3[1] == 7 && sh3[2] == 256 && sh3[3] == 7 && sh3[4] == ekin && sh3[5] == evin && sh3[6] == ekout && sh3[7] == evout && sh3[8] == bad[5] && sh3[9] == 50 && sh3[10] == (uint64_t)(pp * 8));"
+      "        uint64_t tk = ekin, tv = evin; ekin = ekout; evin = evout; ekout = tk; evout = tv;"
+      "    }"
+      "    /* Stage 10: FIND_RUNS all 6 words; Stage 11: BWD_UPDATE bx==128 + all 14 words (lr/eps/wd order) */"
+      "    uint64_t *sfr = bstg + 10 * 18, *sup = bstg + 11 * 18;"
+      "    MUST(sfr[0] == 8 && sfr[1] == 13 && sfr[2] == 256 && sfr[3] == 6 && sfr[4] == bad[1] && sfr[5] == bad[4] && sfr[6] == bad[7] && sfr[7] == bad[6] && sfr[8] == 50 && sfr[9] == 300);"
+      "    MUST(sup[0] == 9 && sup[1] == 17 && sup[2] == 128 && sup[3] == 14);"
+      "    MUST(sup[4] == 0xA000 && sup[5] == 0xB000 && sup[6] == bad[1] && sup[7] == bad[3] && sup[8] == bad[4] && sup[9] == bad[6] && sup[10] == 0xF000);"
+      "    MUST(sup[11] == 50 && sup[12] == 64 && sup[13] == 1 && sup[14] == (uint64_t)biv[7] && sup[15] == (uint64_t)biv[8] && sup[16] == (uint64_t)biv[9] && sup[17] == 3);"
+      "    bsl[1] = 0; MUST(w7_etbe_pack_bwd_stages((const uint8_t *)bpl, 128, (const uint8_t *)bad, 64, (const uint8_t *)bsl, sizeof(bsl), (const uint8_t *)biv, sizeof(biv), (uint8_t *)bstg, sizeof(bstg)) == 12 && bstg[11 * 18] == 10);"
+      "    /* 7. w7_etbe_plan_snap_xfr (all 5 copy triples & row offset) + w7_etbe_plan_apply_xfr (all 4 copy triples) */"
+      "    uint64_t sg[10] = {2, 16, 32, 48, 304, 320, 256, 256, 256, 256}, xh[6], cp[32 * 3], dptr[4] = {0x7000, 0, 0x8000, 16};"
+      "    int64_t xm[7] = {2, 64, 2, 1024, 12, 0x40000, 0x50000};"
+      "    MUST(w7_etbe_plan_snap_xfr((const uint8_t *)xm, 56, (const uint8_t *)sg, 80, (const uint8_t *)dptr, 32, (uint8_t *)xh, 48, (uint8_t *)cp, sizeof(cp)) == 5);"
+      "    MUST(xh[0] == 12 && xh[1] == 0x40000 && xh[2] == 0x40100 && xh[3] == 0x40200 && xh[4] == 768 && xh[5] == 4194304);"
+      "    MUST(cp[0] == 0 && cp[1] == 0x50000 && cp[2] == 4);"
+      "    MUST(cp[3] == 16 && cp[4] == 0x40100 && cp[5] == 8);"
+      "    MUST(cp[6] == 32 && cp[7] == 0x40000 && cp[8] == 8);"
+      "    MUST(cp[9] == 48 && cp[10] == 0x40200 && cp[11] == 256);"
+      "    MUST(cp[12] == 304 && cp[13] == 0x8000 && cp[14] == 16);"
+      "    uint64_t asl[8] = {3, 8, 1024, 0xA000, 3, 0, 16, 0xB000}, adm[4] = {3, 0, 7, 16}, ap[9] = {8, 256, 256, 256, 256, 768, 16, 288, 16}, ap_tmp[9];"
+      "    int64_t am0[5] = {64, 2, 0, 16, 0};"
+      "    MUST(w7_etbe_plan_apply_xfr(0, (const uint8_t *)am0, 40, (const uint8_t *)asl, 64, (const uint8_t *)adm, 32, NULL, 0, (uint8_t *)ap_tmp, sizeof(ap_tmp)) == -1);"
+      "    adm[2] = 1; MUST(w7_etbe_plan_apply_xfr(0, (const uint8_t *)am0, 40, (const uint8_t *)asl, 64, (const uint8_t *)adm, 32, NULL, 0, (uint8_t *)ap_tmp, sizeof(ap_tmp)) == -3);"
+      "    am0[3] = 17; MUST(w7_etbe_plan_apply_xfr(0, (const uint8_t *)am0, 40, (const uint8_t *)asl, 64, (const uint8_t *)adm, 32, NULL, 0, (uint8_t *)ap_tmp, sizeof(ap_tmp)) == -2);"
+      "    am0[3] = 16; adm[2] = 3; MUST(w7_etbe_plan_apply_xfr(0, (const uint8_t *)am0, 40, (const uint8_t *)asl, 64, (const uint8_t *)adm, 32, NULL, 0, (uint8_t *)ap_tmp, sizeof(ap_tmp)) == 0);"
+      "    int64_t am1[5] = {2, 10, 1, 2, 0x60000};"
+      "    int64_t acnt = w7_etbe_plan_apply_xfr(1, (const uint8_t *)am1, 40, NULL, 0, (const uint8_t *)dptr, 32, (const uint8_t *)ap, 72, (uint8_t *)cp, sizeof(cp));"
+      "    MUST((acnt & 0xFFFF) == 3 && (acnt >> 16) == 1);"
+      "    MUST(cp[0] == 16 && cp[1] == 0x60000 && cp[2] == 8);"
+      "    MUST(cp[3] == 24 && cp[4] == 0x60100 && cp[5] == 8);"
+      "    MUST(cp[6] == 32 && cp[7] == 0x60200 && cp[8] == 256);"
+      "    MUST(cp[9] == 288 && cp[10] == 0x8000 && cp[11] == 16);"
+      "    /* 8. w7_etbe_pack_launch: pin EVERY parameter word across ALL 7 ops (0,1,5,6,7,8,9) */"
+      "    uint64_t lhdr[6], lw[16];"
+      "    /* op=0 INIT_TABLES */"
+      "    uint64_t lu0[4] = {1, 100, 200, 0xBEEF}, laux0[2] = {5, (uint64_t)f32b(0.25f)}; int64_t liv0[1] = {64};"
+      "    MUST(w7_etbe_pack_launch(0, (const uint8_t *)asl, 32, (const uint8_t *)lu0, 32, (const uint8_t *)liv0, 8, (const uint8_t *)laux0, 16, (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 6);"
+      "    MUST(lhdr[0] == 0 && lhdr[1] == 5 && lhdr[4] == 256 && lw[0] == 0xA000 && lw[1] == 100 && lw[2] == 200 && lw[3] == 64 && lw[4] == 0xBEEF && lw[5] == laux0[1]);"
+      "    /* op=1 FWD: pin psw (slots[5]) BEFORE out (slots[4]) and all 15 words */"
+      "    uint64_t fsd[6 * 4] = {3,8,1024,0x1010, 3,4,8,0x2020, 3,2,77,0x3030, 3,2,9,0x4040, 3,8,512,0x5050, 3,0,77,0x6060};"
+      "    int64_t fiv[6] = {4, 2, 64, 3, 1, 1}; uint64_t faux[3] = {16, 3, 9};"
+      "    MUST(w7_etbe_pack_launch(1, (const uint8_t *)fsd, sizeof(fsd), NULL, 0, (const uint8_t *)fiv, sizeof(fiv), (const uint8_t *)faux, sizeof(faux), (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 15);"
+      "    MUST(lhdr[0] == 2 && lhdr[1] == 9 && lhdr[4] == 256 && lw[0] == 0x1010 && lw[1] == 0x2020 && lw[2] == 0x3030 && lw[3] == 0x4040 && lw[4] == 0x6060 && lw[5] == 0x5050);"
+      "    MUST(lw[6] == 4 && lw[7] == 2 && lw[8] == 64 && lw[9] == 3 && lw[10] == 1 && lw[11] == 1 && lw[12] == 16 && lw[13] == 77 && lw[14] == 3);"
+      "    /* op=5 SCALE */"
+      "    uint64_t laux[2] = {7, (uint64_t)f32b(1.5f)};"
+      "    MUST(w7_etbe_pack_launch(5, (const uint8_t *)asl, 32, NULL, 0, NULL, 0, (const uint8_t *)laux, 16, (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 3);"
+      "    MUST(lhdr[0] == 16 && lhdr[1] == 7 && lw[0] == 0xA000 && lw[1] == 1024 && lw[2] == laux[1]);"
+      "    laux[0] = 0; MUST(w7_etbe_pack_launch(5, (const uint8_t *)asl, 32, NULL, 0, NULL, 0, (const uint8_t *)laux, 16, (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 0);"
+      "    /* op=6 LN_FWD & op=7 LN_BWD: pin all 11 words */"
+      "    uint64_t lnsd[8 * 4] = {0}; for (int k = 0; k < 8; ++k) { lnsd[4*k] = 3; lnsd[4*k+1] = (k==0 ? 8 : 0); lnsd[4*k+3] = 0x7000 + (uint64_t)k * 0x100; }"
+      "    int64_t lniv[2] = {12, 64}; uint64_t lnaux[1] = {(uint64_t)f32b(1e-5f)};"
+      "    MUST(w7_etbe_pack_launch(6, (const uint8_t *)lnsd, sizeof(lnsd), NULL, 0, (const uint8_t *)lniv, 16, (const uint8_t *)lnaux, 8, (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 11);"
+      "    MUST(lhdr[0] == 17 && lhdr[1] == 12 && lw[0] == 0x7000 && lw[7] == 0x7700 && lw[8] == 12 && lw[9] == 64 && lw[10] == lnaux[0]);"
+      "    MUST(w7_etbe_pack_launch(7, (const uint8_t *)lnsd, sizeof(lnsd), NULL, 0, (const uint8_t *)lniv, 16, (const uint8_t *)lnaux, 8, (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 11 && lhdr[0] == 19);"
+      "    /* op=8 GATHER_DIRTY: pin pw_p, pacc_p, prow_p, max_dirty, D, rb (all 10 words) */"
+      "    uint64_t gsd[4 * 4] = {3,8,1024,0x1100, 3,0,16,0x2200, 3,2,4,0x3300, 3,2,1,0x4400};"
+      "    int64_t giv[4] = {0, 1, 4, 64};"
+      "    MUST(w7_etbe_pack_launch(8, (const uint8_t *)gsd, sizeof(gsd), NULL, 0, (const uint8_t *)giv, 32, (const uint8_t *)xh, 32, (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 10);"
+      "    MUST(lhdr[0] == 21 && lhdr[1] == 4 && lw[0] == 0x1100 && lw[1] == 0x2200 && lw[2] == 0x3300 && lw[3] == 0x4400 && lw[4] == 0x40200 && lw[5] == 0x40000 && lw[6] == 0x40100 && lw[7] == 4 && lw[8] == 64 && lw[9] == 12);"
+      "    /* op=9 SCATTER_DIRTY: pin p_dr, p_pw, p_ac order (all 11 words) */"
+      "    uint64_t su[5] = {1, 2, 1000, 16, 4}, saux[5] = {0x60000, 0x60100, 0x60200, 3, 900}; int64_t siv[1] = {64};"
+      "    MUST(w7_etbe_pack_launch(9, (const uint8_t *)asl, 64, (const uint8_t *)su, 40, (const uint8_t *)siv, 8, (const uint8_t *)saux, 40, (uint8_t *)lhdr, 48, (uint8_t *)lw, 128) == 11);"
+      "    MUST(lhdr[0] == 23 && lhdr[1] == 3 && lw[0] == 0xA000 && lw[1] == 0xB000 && lw[2] == 0x60000 && lw[3] == 0x60200 && lw[4] == 0x60100 && lw[5] == 3 && lw[6] == 64 && lw[7] == 900 && lw[8] == 1000 && lw[9] == 16 && lw[10] == 4);"
       "    /* Optim H4 hex parser + scale_ok + decode_step + dump/restore_check */"
       "    uint64_t hv = 0;"
       "    MUST(w7_opt_parse_hex((const uint8_t *)\"0\", 1, 1, (uint8_t *)&hv, 8) == 1 && hv == 0);"
@@ -1010,7 +1179,7 @@
       "    return 0;"
       "}") "\n"))
 
-;; Gate 3 C harness part 4: 66-symbol seeded hostile fuzz + main().
+;; Gate 3 C harness part 4: 76-symbol seeded hostile fuzz + main().
 (def- gate3-fuzz-src () -> str
   (string-join
     (list
@@ -1042,6 +1211,15 @@
       "        (void)w7_etbe_validate_delta_hdr(p1, l1, a, b, c, p2, l2);"
       "        (void)w7_etbe_verify_delta_body(p1, l1, p1, l1, a, p1, l1, b);"
       "        (void)w7_etbe_plan_apply(a, b, c, d, a, b, c, d, a, p2, l2);"
+      "        (void)w7_etbe_parse_wire(a, b, p1, l1, p1, l1, p2, l2, p2, l2);"
+      "        (void)w7_etbe_lifecycle_plan(a, b, c, d); (void)w7_etbe_fn_select(a, b);"
+      "        (void)w7_etbe_bwd_addrs(a, p1, l1, b, c, p2, l2);"
+      "        (void)w7_etbe_plan_a2a_schedule(p1, l1, p1, l1, p1, l1, p2, l2, p2, l2);"
+      "        (void)w7_etbe_plan_write_segs(p1, l1, a, p2, l2);"
+      "        (void)w7_etbe_plan_snap_xfr(p1, l1, p1, l1, p1, l1, p2, l2, p2, l2);"
+      "        (void)w7_etbe_plan_apply_xfr(a, p1, l1, p1, l1, p1, l1, p1, l1, p2, l2);"
+      "        (void)w7_etbe_pack_launch(a, p1, l1, p1, l1, p1, l1, p1, l1, p2, l2, p2, l2);"
+      "        (void)w7_etbe_pack_bwd_stages(p1, l1, p1, l1, p1, l1, p1, l1, p2, l2);"
       "        (void)w7_opt_scale_ok(a); (void)w7_opt_decode_step(a); (void)w7_opt_parse_kind(p1, l1);"
       "        (void)w7_opt_kind_info(a); (void)w7_opt_parse_hex(p1, l1, a, p2, l2); (void)w7_opt_classify_verb(p1, l1);"
       "        (void)w7_opt_validate_gnorm(a, b); (void)w7_opt_validate_adamw(a, b, c, d, a, b);"
@@ -1092,7 +1270,7 @@
       "    return 0;"
       "}") "\n"))
 
-;; Gate 3: Direct C-ABI parity + 66-symbol hostile fuzz under Clang trapping UBSan + Valgrind Memcheck.
+;; Gate 3: Direct C-ABI parity + 76-symbol hostile fuzz under Clang trapping UBSan + Valgrind Memcheck.
 (def- gate3-parity-fuzz-valgrind! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((csrc (sh/path-join tmp "w7_cabi_fuzz.c"))
          (exe (sh/path-join tmp "w7_cabi_fuzz"))
@@ -1121,7 +1299,7 @@
           (chk! (cat "Gate 3 Valgrind Memcheck failed: " (at vr 1) (at vr 2))
                 (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_DIRECT_CABI_AND_FUZZ_OK"))))
         (print "[SKIP] Gate 3 Valgrind Memcheck: valgrind not found")))
-    (print "[PASS] Gate 3: direct C-ABI parity + H4/H5/H7/M1/M2/M3/M5 regressions + 66-symbol hostile fuzz + Clang trapping UBSan + Valgrind Memcheck")
+    (print "[PASS] Gate 3: direct C-ABI parity + H4/H5/H7/M1/M2/M3/M5 regressions + 76-symbol hostile fuzz + Clang trapping UBSan + Valgrind Memcheck")
     t))
 
 ;; Gate 4 C harness source: live OPTIM_STATE_* (incl. H4), H3 9-arg rt_topk_check, H1 mock-NCCL, M4 precedence.
@@ -1132,20 +1310,83 @@
       "#define main alien_ml_rt_disabled_main"
       "#include \"ext/ml/alien_ml_rt.c\""
       "#undef main"
-      "static int g_m_gs = 0, g_m_ge = 0, g_m_gs_fail = 0;"
+      "static int g_m_gs = 0, g_m_ge = 0, g_m_gs_fail = 0, g_m_send_ok = 0;"
+      "static int g_m_d2d_cnt = 0; static CUdeviceptr g_m_d2d_dst = 0, g_m_d2d_src = 0; static size_t g_m_d2d_n = 0;"
       "static ncclResult_t m_gs(void) { g_m_gs++; return g_m_gs_fail ? (ncclResult_t)3 : ncclSuccess; }"
       "static ncclResult_t m_ge(void) { g_m_ge++; return ncclSuccess; }"
       "static ncclResult_t m_send(const void *b, size_t c, ncclDataType_t d, int p, ncclComm_t cm, CUstream s) {"
-      "    (void)b; (void)c; (void)d; (void)p; (void)cm; (void)s; return (ncclResult_t)3;"
+      "    (void)b; (void)c; (void)d; (void)p; (void)cm; (void)s; return g_m_send_ok ? ncclSuccess : (ncclResult_t)3;"
       "}"
       "static ncclResult_t m_recv(void *b, size_t c, ncclDataType_t d, int p, ncclComm_t cm, CUstream s) {"
       "    (void)b; (void)c; (void)d; (void)p; (void)cm; (void)s; return ncclSuccess;"
       "}"
       "static ncclResult_t m_abort(ncclComm_t cm) { (void)cm; return ncclSuccess; }"
       "static CUresult m_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) {"
-      "    (void)d; (void)s; (void)n; (void)st; return CUDA_SUCCESS;"
+      "    (void)st; g_m_d2d_cnt++; g_m_d2d_dst = d; g_m_d2d_src = s; g_m_d2d_n = n; return CUDA_SUCCESS;"
       "}"
       "static CUresult m_sync(CUstream st) { (void)st; return CUDA_SUCCESS; }"
+      "typedef struct { uintptr_t fn; unsigned gx, bx; uint64_t w[16]; } MLaunchRec;"
+      "static MLaunchRec g_ml_recs[24]; static int g_ml_cnt = 0, g_ml_fail_at = 0;"
+      "static int g_m_memset_cnt = 0; static CUdeviceptr g_m_memset_ptrs[8];"
+      "static int g_m_ev_rec_cnt = 0, g_m_wait_ev_cnt = 0, g_m_d2h_cnt = 0, g_m_h2d_cnt = 0;"
+      "static int g_m_op_seq[32], g_m_op_seq_n = 0;"
+      "static CUdeviceptr g_m_d2h_src[16], g_m_h2d_dst[16]; static size_t g_m_d2h_n[16], g_m_h2d_n[16];"
+      "static uint8_t *g_m_d2h_dst[16]; static uint8_t g_m_h2d_dense[16];"
+      "static int g_m_cu_free_cnt = 0, g_m_mod_unload_cnt = 0, g_m_ev_dest_cnt = 0, g_m_st_dest_cnt = 0, g_m_fh_cnt = 0;"
+      "static CUdeviceptr g_m_alloc_seq = 0x500000;"
+      "static CUresult m_alloc(CUdeviceptr *p, size_t n) { (void)n; *p = (g_m_alloc_seq += 0x100000); return CUDA_SUCCESS; }"
+      "static CUresult m_cu_free(CUdeviceptr p) { (void)p; g_m_cu_free_cnt++; return CUDA_SUCCESS; }"
+      "static CUresult m_mod_unload(CUmodule m) { (void)m; g_m_mod_unload_cnt++; return CUDA_SUCCESS; }"
+      "static CUresult m_ev_dest(CUevent e) { (void)e; g_m_ev_dest_cnt++; return CUDA_SUCCESS; }"
+      "static CUresult m_st_dest(CUstream s) { (void)s; g_m_st_dest_cnt++; return CUDA_SUCCESS; }"
+      "static CUresult m_free_host(void *p) { g_m_fh_cnt++; free(p); return CUDA_SUCCESS; }"
+      "static CUresult m_memset32(CUdeviceptr d, unsigned v, size_t n, CUstream s) {"
+      "    (void)v; (void)n; (void)s; if (g_m_memset_cnt < 8) g_m_memset_ptrs[g_m_memset_cnt] = d; g_m_memset_cnt++; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult m_ev_rec(CUevent e, CUstream s) {"
+      "    (void)e; (void)s; g_m_ev_rec_cnt++; if (g_m_op_seq_n < 32) g_m_op_seq[g_m_op_seq_n++] = 2; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult m_wait_ev(CUstream s, CUevent e, unsigned fl) {"
+      "    (void)s; (void)e; (void)fl; g_m_wait_ev_cnt++; if (g_m_op_seq_n < 32) g_m_op_seq[g_m_op_seq_n++] = 3; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult m_ev_sync(CUevent e) { (void)e; return CUDA_SUCCESS; }"
+      "static CUresult m_d2h(void *dst, CUdeviceptr src, size_t n, CUstream s) {"
+      "    (void)s;"
+      "    if (g_m_d2h_cnt < 16) { g_m_d2h_dst[g_m_d2h_cnt] = (uint8_t *)dst; g_m_d2h_src[g_m_d2h_cnt] = src; g_m_d2h_n[g_m_d2h_cnt] = n; }"
+      "    if (g_m_op_seq_n < 32) g_m_op_seq[g_m_op_seq_n++] = 4;"
+      "    if (g_m_d2h_cnt == 0 && n == 4) { uint32_t nd = 2; memcpy(dst, &nd, 4); }"
+      "    else { for (size_t k = 0; k < n; ++k) ((uint8_t *)dst)[k] = (uint8_t)((g_m_d2h_cnt * 37 + k + 5) & 255); }"
+      "    g_m_d2h_cnt++; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult m_h2d(CUdeviceptr dst, const void *src, size_t n) {"
+      "    if (g_m_h2d_cnt < 16) { g_m_h2d_dst[g_m_h2d_cnt] = dst; g_m_h2d_n[g_m_h2d_cnt] = n; }"
+      "    if (g_m_h2d_cnt == 3 && n == 16) memcpy(g_m_h2d_dense, src, 16);"
+      "    g_m_h2d_cnt++; return CUDA_SUCCESS;"
+      "}"
+      "static CUresult m_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **ex) {"
+      "    (void)gy; (void)gz; (void)by; (void)bz; (void)sm; (void)s; (void)ex;"
+      "    int idx = g_ml_cnt++;"
+      "    if (g_m_op_seq_n < 32) g_m_op_seq[g_m_op_seq_n++] = 1;"
+      "    if (g_ml_fail_at && g_ml_cnt == g_ml_fail_at) return (CUresult)1;"
+      "    if (idx < 24) {"
+      "        g_ml_recs[idx].fn = (uintptr_t)f; g_ml_recs[idx].gx = gx; g_ml_recs[idx].bx = bx;"
+      "        int np = 15;"
+      "        uintptr_t fi = (uintptr_t)f - 0x1000;"
+      "        if (fi == ETBE_FN_INIT_BF16 || fi == ETBE_FN_INIT_F32) np = 6;"
+      "        else if (fi == ETBE_FN_EMIT_PAIRS) np = 13;"
+      "        else if (fi == ETBE_FN_RS_HIST) np = 4;"
+      "        else if (fi == ETBE_FN_RS_SCAN) np = 2;"
+      "        else if (fi == ETBE_FN_RS_SCATTER) np = 7;"
+      "        else if (fi == ETBE_FN_FIND_RUNS) np = 6;"
+      "        else if (fi == ETBE_FN_UPD_BF16 || fi == ETBE_FN_UPD_F32) np = 14;"
+      "        else if (fi == ETBE_FN_SCALE_F32 || fi == ETBE_FN_SCALE_BF16) np = 3;"
+      "        else if (fi >= ETBE_FN_LN_FWD_BF16 && fi <= ETBE_FN_LN_BWD_F32) np = 11;"
+      "        else if (fi == ETBE_FN_GATHER_BF16 || fi == ETBE_FN_GATHER_F32) np = 10;"
+      "        else if (fi == ETBE_FN_SCATTER_BF16 || fi == ETBE_FN_SCATTER_F32) np = 11;"
+      "        for (int i = 0; i < np && p && p[i]; ++i) memcpy(&g_ml_recs[idx].w[i], p[i], 8);"
+      "    }"
+      "    return CUDA_SUCCESS;"
+      "}"
       "static int test_h1_m4_etbe(void) {"
       "    RtState *st = (RtState *)calloc(1, sizeof(*st)); if (!st) return 10;"
       "    st->is_cuda = true; st->cu.loaded = true; st->cu.is_mock = false;"
@@ -1200,6 +1441,140 @@
       "    RtOptimList ol; memset(&ol, 0, sizeof(ol));"
       "    ol.in_use = true; ol.kind = RT_OPTIM_KIND_ADAM; ol.arity = 4; ol.n_tensors = 2; ol.n_added = 2; ol.handles = lh;"
       "    if (rt_optim_pack(st, &ol, 0, payload, sizeof(payload), ec, eb, sizeof(eb)) || !strstr(eb, \"tensor 1 member 0\")) return 20;"
+      "    /* BD7: Wire-dispatch & mock-CUDA coverage across rewritten rt_cuda_elastic_tbe.h handlers */"
+      "    st->cu.is_capturing = false;"
+      "    char *t_prep_bad[] = {\"V1\",\"80\",\"ETBE_PREPARE\",\"not_a_num\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_PREPARE\", t_prep_bad, 4, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_PARSE\") != 0) return 21;"
+      "    char *t_prep_big[] = {\"V1\",\"81\",\"ETBE_PREPARE\",\"18446744073709551615\"};"
+      "    st->is_cuda = false;"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_PREPARE\", t_prep_big, 4, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_UNSUPPORTED\") != 0) return 22;"
+      "    st->is_cuda = true; st->cu.loaded = true; st->cu.is_mock = false;"
+      "    char *t_wait[] = {\"V1\",\"82\",\"ETBE_DELTA_CKPT_WAIT\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_DELTA_CKPT_WAIT\", t_wait, 3, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1 || strcmp(payload, \"done 0.000 0.000\") != 0) return 23;"
+      "    char *t_init_bad[] = {\"V1\",\"83\",\"ETBE_INIT_TABLES\",\"1\",\"0\",\"4\",\"0\",\"7\",\"0.1\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_INIT_TABLES\", t_init_bad, 9, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_PARSE\") != 0) return 24;"
+      "    char *t_sc_bad[] = {\"V1\",\"84\",\"ETBE_SCALE_INPLACE\",h1s,\"nan\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_SCALE_INPLACE\", t_sc_bad, 5, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_PARSE\") != 0) return 25;"
+      "    char *t_dci_big[] = {\"V1\",\"85\",\"ETBE_DELTA_CKPT_INIT\",\"2147483649\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_DELTA_CKPT_INIT\", t_dci_big, 4, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 26;"
+      "    char *t_pass[] = {\"V1\",\"86\",\"NOT_ETBE\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"NOT_ETBE\", t_pass, 3, payload, sizeof(payload), ec, eb, sizeof(eb)) != 0) return 27;"
+      "    /* Mock live ETBE module + full C-caller parameter/ordering/teardown audit (BD7 R2 M2/XM-2) */"
+      "    uint64_t pw_u[20]; int64_t pw_i[8];"
+      "    if (rt_etbe_parse_wire_args(1, NULL, 0, 3, 1, pw_u, pw_i)) return 28;"
+      "    char *t_short[] = {\"V1\",\"1\"};"
+      "    if (rt_etbe_parse_wire_args(1, t_short, 2, 3, 1, pw_u, pw_i)) return 28;"
+      "    RtEtbeState *es = rt_etbe_state(st, true); if (!es) return 28;"
+      "    es->loaded = true; es->mod = (CUmodule)(uintptr_t)0x33; es->ctx = st->cu.ctx;"
+      "    for (int fi = 0; fi < ETBE_NFN; ++fi) es->fn[fi] = (CUfunction)(uintptr_t)(0x1000 + fi);"
+      "    st->cu.cuLaunchKernel = m_launch; st->cu.cuMemAlloc_v2 = m_alloc; st->cu.cuMemFree_v2 = m_cu_free;"
+      "    st->cu.cuModuleUnload = m_mod_unload; st->cu.cuMemsetD32Async = m_memset32;"
+      "    st->cu.cuEventRecord = m_ev_rec; st->cu.cuStreamWaitEvent = m_wait_ev; st->cu.cuEventSynchronize = m_ev_sync;"
+      "    st->cu.cuEventDestroy_v2 = m_ev_dest; st->cu.cuStreamDestroy_v2 = m_st_dest;"
+      "    st->cu.cuMemcpyDtoHAsync_v2 = m_d2h; st->cu.cuMemcpyHtoD_v2 = m_h2d;"
+      "    /* 1. SCALE_INPLACE */"
+      "    g_ml_cnt = 0; g_ml_fail_at = 0;"
+      "    char *t_sc_ok[] = {\"V1\",\"87\",\"ETBE_SCALE_INPLACE\",h1s,\"1.5\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_SCALE_INPLACE\", t_sc_ok, 5, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 29;"
+      "    float want_sc = 1.5f; uint32_t want_scb = 0; memcpy(&want_scb, &want_sc, 4);"
+      "    if (g_ml_cnt != 1 || g_ml_recs[0].fn != 0x1000 + ETBE_FN_SCALE_F32 || g_ml_recs[0].gx != 1 || g_ml_recs[0].w[0] != 0x10000 || g_ml_recs[0].w[1] != 16 || (uint32_t)g_ml_recs[0].w[2] != want_scb) return 30;"
+      "    /* Prepare distinct CUDA slots 3..11 for FWD, BWD_UPDATE, LN, SNAP, APPLY */"
+      "    const RtDtype sdts[9] = { DT_BF16, DT_F32, DT_I64, DT_I32, DT_I32, DT_BF16, DT_F32, DT_I32, DT_I32 };"
+      "    const int64_t snums[9] = { 300 * 64, 300, 16, 16, 16, 64 * 16, 64 * 16, 16, 16 };"
+      "    char hs_s[9][32];"
+      "    for (int k = 0; k < 9; ++k) {"
+      "        int sl = 3 + k;"
+      "        st->slots[sl].in_use = true; st->slots[sl].is_cuda = true; st->slots[sl].dtype = sdts[k];"
+      "        st->slots[sl].numel = snums[k]; st->slots[sl].nbytes = (size_t)snums[k] * rt_dtype_size(sdts[k]);"
+      "        st->slots[sl].dev_ptr = (CUdeviceptr)(0x100000 + (uint64_t)k * 0x10000); st->slots[sl].gen = 1;"
+      "        snprintf(hs_s[k], sizeof(hs_s[k]), \"%\" PRIu64, rt_make_handle(sl, 1));"
+      "    }"
+      "    /* 2. rt_etbe_h_fwd: pins fn, gx, bx==256, and psw before out */"
+      "    g_ml_cnt = 0;"
+      "    char *t_fwd[] = {\"V1\",\"88\",\"ETBE_FWD\",hs_s[0],hs_s[2],hs_s[3],hs_s[4],hs_s[6],hs_s[5],\"2\",\"2\",\"64\",\"4\",\"1\",\"1\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_FWD\", t_fwd, 15, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 31;"
+      "    if (g_ml_cnt != 1 || g_ml_recs[0].fn != 0x1000 + ETBE_FN_FWD_BF16 || g_ml_recs[0].bx != 256) return 32;"
+      "    if (g_ml_recs[0].w[0] != 0x100000 || g_ml_recs[0].w[1] != 0x120000 || g_ml_recs[0].w[2] != 0x130000 || g_ml_recs[0].w[3] != 0x140000 || g_ml_recs[0].w[4] != 0x160000 || g_ml_recs[0].w[5] != 0x150000) return 33;"
+      "    if ((uint32_t)g_ml_recs[0].w[6] != 2 || (uint32_t)g_ml_recs[0].w[7] != 2 || (uint32_t)g_ml_recs[0].w[8] != 64 || (uint32_t)g_ml_recs[0].w[9] != 4 || (uint32_t)g_ml_recs[0].w[10] != 1 || (uint32_t)g_ml_recs[0].w[11] != 1 || g_ml_recs[0].w[12] != 300 || (uint32_t)g_ml_recs[0].w[13] != 16 || (uint32_t)g_ml_recs[0].w[14] != 3) return 34;"
+      "    /* 3. rt_etbe_h_bwd_update: passes=2 (9 launches), pins radix p*8, bx==128, lr/eps/wd order, and per-stage kernel names (XL-2) */"
+      "    g_ml_cnt = 0; g_ml_fail_at = 0;"
+      "    char *t_bwd[] = {\"V1\",\"89\",\"ETBE_BWD_UPDATE\",hs_s[0],hs_s[1],hs_s[2],hs_s[3],hs_s[4],hs_s[6],hs_s[5],hs_s[7],hs_s[8],\"2\",\"2\",\"64\",\"4\",\"1\",\"1\",\"1\",\"0.05\",\"0.001\",\"0.01\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_BWD_UPDATE\", t_bwd, 22, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 35;"
+      "    float flr = 0.05f, feps = 0.001f, fwd = 0.01f; uint32_t blr = 0, beps = 0, bwd_b = 0;"
+      "    memcpy(&blr, &flr, 4); memcpy(&beps, &feps, 4); memcpy(&bwd_b, &fwd, 4);"
+      "    if (g_ml_cnt != 9 || g_ml_recs[0].fn != 0x1000 + ETBE_FN_EMIT_PAIRS || g_ml_recs[1].fn != 0x1000 + ETBE_FN_RS_HIST || (uint32_t)g_ml_recs[1].w[3] != 0 || g_ml_recs[4].fn != 0x1000 + ETBE_FN_RS_HIST || (uint32_t)g_ml_recs[4].w[3] != 8 || g_ml_recs[6].fn != 0x1000 + ETBE_FN_RS_SCATTER || (uint32_t)g_ml_recs[6].w[6] != 8) return 36;"
+      "    if (g_ml_recs[7].fn != 0x1000 + ETBE_FN_FIND_RUNS || g_ml_recs[8].fn != 0x1000 + ETBE_FN_UPD_BF16 || g_ml_recs[8].bx != 128) return 37;"
+      "    if ((uint32_t)g_ml_recs[8].w[10] != blr || (uint32_t)g_ml_recs[8].w[11] != beps || (uint32_t)g_ml_recs[8].w[12] != bwd_b) return 38;"
+      "    g_ml_cnt = 0; g_ml_fail_at = 2;"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_BWD_UPDATE\", t_bwd, 22, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || !strstr(eb, \"rs_hist\")) return 39;"
+      "    g_ml_cnt = 0; g_ml_fail_at = 8;"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_BWD_UPDATE\", t_bwd, 22, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || !strstr(eb, \"find_runs\")) return 40;"
+      "    g_ml_cnt = 0; g_ml_fail_at = 9;"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_BWD_UPDATE\", t_bwd, 22, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || !strstr(eb, \"bwd_update\")) return 41;"
+      "    g_ml_fail_at = 0;"
+      "    /* 4. rt_etbe_h_alltoallv: self-copy dst/src direction & Neon L4/XL-1 overflow wording */"
+      "    pg->active = true; pg->aborted = false; pg->nccl_comm = (ncclComm_t)(uintptr_t)0x1; g_m_send_ok = 1; g_m_d2d_cnt = 0;"
+      "    st->streams_state = NULL; ss = rt_streams_ensure(st, ec, eb, sizeof(eb)); if (!ss) return 42; ss->lanes[0].stream = st->cu.stream;"
+      "    char *t_a2a_ok[] = {\"V1\",\"90\",\"ETBE_ALLTOALLV\",\"0\",h1s,h2s,\"0\",\"0\",\"2\",\"4,4\",\"2,6\",\"4,4\",\"6,2\"};"
+      "    if (rt_etbe_h_alltoallv(st, t_a2a_ok, 13, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 43;"
+      "    if (g_m_d2d_cnt != 1 || g_m_d2d_dst != 0x20000 + 6 * 4 || g_m_d2d_src != 0x10000 + 2 * 4 || g_m_d2d_n != 16) return 44;"
+      "    char *t_a2a_ovf[] = {\"V1\",\"91\",\"ETBE_ALLTOALLV\",\"0\",h1s,h2s,\"0\",\"0\",\"2\",\"4,1\",\"0,18446744073709551615\",\"4,1\",\"0,0\"};"
+      "    if (rt_etbe_h_alltoallv(st, t_a2a_ovf, 13, payload, sizeof(payload), ec, eb, sizeof(eb)) != -1 || !strstr(eb, \"ETBE_ALLTOALLV slice/self bounds error (\")) return 45;"
+      "    pg->active = false; free(st->streams_state); st->streams_state = NULL; g_m_send_ok = 0;"
+      "    /* 5. rt_etbe_h_ln: FWD (11 params) & BWD (2 memsets + 11 params) */"
+      "    g_ml_cnt = 0;"
+      "    char *t_lnf[] = {\"V1\",\"92\",\"ETBE_LN_RES_FWD\",hs_s[5],hs_s[5],hs_s[6],hs_s[6],hs_s[5],hs_s[5],hs_s[1],hs_s[1],\"4\",\"64\",\"1e-5\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_LN_RES_FWD\", t_lnf, 14, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 46;"
+      "    float feps_ln = 1e-5f; uint32_t beps_ln = 0; memcpy(&beps_ln, &feps_ln, 4);"
+      "    if (g_ml_cnt != 1 || g_ml_recs[0].fn != 0x1000 + ETBE_FN_LN_FWD_BF16 || (uint32_t)g_ml_recs[0].w[8] != 4 || (uint32_t)g_ml_recs[0].w[9] != 64 || (uint32_t)g_ml_recs[0].w[10] != beps_ln) return 47;"
+      "    g_ml_cnt = 0; g_m_memset_cnt = 0;"
+      "    char *t_lnb[] = {\"V1\",\"93\",\"ETBE_LN_RES_BWD\",hs_s[5],hs_s[5],hs_s[6],hs_s[1],hs_s[1],hs_s[5],hs_s[6],hs_s[1],\"4\",\"64\"};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_LN_RES_BWD\", t_lnb, 13, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 48;"
+      "    if (g_m_memset_cnt != 2 || g_m_memset_ptrs[0] != 0x160000 || g_m_memset_ptrs[1] != 0x110000 || g_ml_recs[0].fn != 0x1000 + ETBE_FN_LN_BWD_BF16) return 49;"
+      "    /* 6. rt_etbe_h_dckpt_snap -> rt_etbe_write_slot -> rt_etbe_h_dckpt_wait -> rt_etbe_h_dckpt_apply */"
+      "    st->slots[12].in_use = true; st->slots[12].is_cuda = true; st->slots[12].dtype = DT_F32; st->slots[12].numel = 4; st->slots[12].nbytes = 16; st->slots[12].dev_ptr = 0x220000; st->slots[12].gen = 1;"
+      "    char h12s[32]; snprintf(h12s, sizeof(h12s), \"%\" PRIu64, rt_make_handle(12, 1));"
+      "    pthread_mutex_init(&es->mu, NULL); pthread_cond_init(&es->cv_work, NULL); pthread_cond_init(&es->cv_done, NULL); es->mu_init = true;"
+      "    es->dckpt_init = true; es->copy_stream = (CUstream)(uintptr_t)0x77; es->ev_compute = (CUevent)(uintptr_t)0x88;"
+      "    es->dslots[0].ev_d2h = (CUevent)(uintptr_t)0x91; es->dslots[1].ev_d2h = (CUevent)(uintptr_t)0x92;"
+      "    for (int s = 0; s < 2; ++s) { es->dslots[s].pinned_buf = (uint8_t *)calloc(1, 65536); es->dslots[s].pinned_cap = 65536; es->dslots[s].pinned_is_cu = false; }"
+      "    es->thread_stop = false; if (pthread_create(&es->writer_tid, NULL, rt_etbe_delta_writer_main, es) != 0) return 50; es->thread_started = true;"
+      "    char dpath[160]; snprintf(dpath, sizeof(dpath), \"/tmp/w7_g4_etbe_delta_%ld.bin\", (long)getpid());"
+      "    g_ml_cnt = 0; g_m_d2h_cnt = 0; g_m_op_seq_n = 0; g_m_ev_rec_cnt = 0; g_m_wait_ev_cnt = 0;"
+      "    char *t_snap[] = {\"V1\",\"94\",\"ETBE_DELTA_CKPT_SNAP\",dpath,\"7\",\"0\",\"1\",\"1000\",hs_s[0],hs_s[1],hs_s[7],hs_s[8],\"2\",\"64\",\"1\",h12s};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_DELTA_CKPT_SNAP\", t_snap, 16, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 51;"
+      "    /* Pin exact ordering: gather(1) -> ev_rec(2) -> wait_ev(3) -> 5x D2H(4) -> ev_rec(2) */"
+      "    if (g_ml_cnt != 1 || g_ml_recs[0].fn != 0x1000 + ETBE_FN_GATHER_BF16 || g_m_d2h_cnt != 5 || g_m_ev_rec_cnt != 2 || g_m_wait_ev_cnt != 1 || g_m_op_seq_n != 9) return 52;"
+      "    if (g_m_op_seq[0] != 1 || g_m_op_seq[1] != 2 || g_m_op_seq[2] != 3 || g_m_op_seq[3] != 4 || g_m_op_seq[7] != 4 || g_m_op_seq[8] != 2) return 53;"
+      "    if (g_m_d2h_src[0] != 0x180000 || g_m_d2h_n[0] != 4 || g_m_d2h_src[1] != es->gather_ptr + 256 || g_m_d2h_src[2] != es->gather_ptr || g_m_d2h_src[3] != es->gather_ptr + 512 || g_m_d2h_src[4] != 0x220000 || g_m_d2h_n[4] != 16) return 54;"
+      "    /* Second SNAP while ev_pending==true pins WAR wait_ev BEFORE gather_dirty */"
+      "    g_m_op_seq_n = 0; g_m_d2h_cnt = 0;"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_DELTA_CKPT_SNAP\", t_snap, 16, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 55;"
+      "    if (g_m_op_seq_n < 2 || g_m_op_seq[0] != 3 || g_m_op_seq[1] != 1) return 56;"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_DELTA_CKPT_WAIT\", t_wait, 3, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 57;"
+      "    /* APPLY on real written delta file: pins 3 scatter H2Ds, p_dr/p_pw/p_ac scatter order, and dense H2D */"
+      "    g_ml_cnt = 0; g_m_h2d_cnt = 0; memset(g_m_h2d_dense, 0, sizeof(g_m_h2d_dense));"
+      "    char *t_apply[] = {\"V1\",\"95\",\"ETBE_DELTA_CKPT_APPLY\",dpath,hs_s[0],hs_s[1],\"1000\",\"16\",\"0\",\"64\",\"1\",\"1\",h12s};"
+      "    if (rt_cuda_etbe_try_dispatch(st, \"ETBE_DELTA_CKPT_APPLY\", t_apply, 13, payload, sizeof(payload), ec, eb, sizeof(eb)) != 1) return 58;"
+      "    if (g_m_h2d_cnt != 4 || g_ml_cnt != 1 || g_ml_recs[0].fn != 0x1000 + ETBE_FN_SCATTER_BF16) return 59;"
+      "    CUdeviceptr gp = es->gather_ptr;"
+      "    if (g_m_h2d_dst[0] != gp || g_m_h2d_dst[1] != gp + 256 || g_m_h2d_dst[2] != gp + 512 || g_m_h2d_dst[3] != 0x220000 || g_m_h2d_n[3] != 16) return 60;"
+      "    for (int dk = 0; dk < 16; ++dk) if (g_m_h2d_dense[dk] != (uint8_t)((4 * 37 + dk + 5) & 255)) return 60;"
+      "    if (g_ml_recs[0].w[2] != gp || g_ml_recs[0].w[3] != gp + 512 || g_ml_recs[0].w[4] != gp + 256 || (uint32_t)g_ml_recs[0].w[5] != 2 || (uint32_t)g_ml_recs[0].w[6] != 64 || g_ml_recs[0].w[7] != 1000) return 61;"
+      "    unlink(dpath);"
+      "    /* 7. Teardown capture_stuck check: blocked when capture_stuck==true, freed when false */"
+      "    es->cuMemFreeHost = m_free_host; es->dslots[0].pinned_is_cu = true;"
+      "    g_m_cu_free_cnt = g_m_mod_unload_cnt = g_m_ev_dest_cnt = g_m_st_dest_cnt = g_m_fh_cnt = 0;"
+      "    st->cu.capture_stuck = true; uint8_t *pin0_save = es->dslots[0].pinned_buf;"
+      "    rt_etbe_shutdown(st);"
+      "    if (g_m_cu_free_cnt != 0 || g_m_mod_unload_cnt != 0 || g_m_ev_dest_cnt != 0 || g_m_st_dest_cnt != 0 || g_m_fh_cnt != 0) return 62;"
+      "    free(pin0_save); st->cu.capture_stuck = false;"
+      "    RtEtbeState *es2 = rt_etbe_state(st, true); if (!es2) return 63;"
+      "    es2->loaded = true; es2->mod = (CUmodule)(uintptr_t)0x34; es2->scratch_ptr = 0x777000; es2->gather_ptr = 0x888000;"
+      "    es2->copy_stream = (CUstream)(uintptr_t)0x77; es2->ev_compute = (CUevent)(uintptr_t)0x88; es2->dslots[0].ev_d2h = (CUevent)(uintptr_t)0x91;"
+      "    es2->cuMemFreeHost = m_free_host; es2->dslots[0].pinned_buf = (uint8_t *)malloc(64); es2->dslots[0].pinned_cap = 64; es2->dslots[0].pinned_is_cu = true;"
+      "    rt_etbe_shutdown(st);"
+      "    if (g_m_cu_free_cnt != 2 || g_m_mod_unload_cnt != 1 || g_m_ev_dest_cnt != 2 || g_m_st_dest_cnt != 1 || g_m_fh_cnt != 1) return 64;"
       "    free(st->cu.optim_ctx); free(st); return 0;"
       "}"
       "int main(void) {"
