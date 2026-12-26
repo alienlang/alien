@@ -2212,3 +2212,382 @@
   (if (null cands) bf
     (let* ((c (car cands)) (ns (if (eq (car (cdr c)) 'fwd-cand) (cdr (cdr (cdr c))) (cdr (cdr c)))))
       (xa-air-opt-cbr-bf-fill-cands (cdr cands) (xa-air-opt-cbr-bf-fill ns bf)))))
+
+;; ============================================================================
+;; Bitop-Fold `'raw`-Provenance, `'nraw` Delta-Log, Trailing-Zero, and Switch Helpers
+;; (shared with `src/air/opt/xa_air_opt_airl_b_b.aln`)
+;; ============================================================================
+
+;; Replace `ubm` (slot 5) in forward state `st` when changed.
+(def xa-air-bof-set-ub ((st vec) ub) -> vec
+  (if (eq ub (vec-ref st 5)) st
+    (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) ub (vec-ref st 6) (vec-ref st 7))))
+
+;; True iff variable `v` has an `'nraw` edge-retagging tombstone in `ubm`.
+(def xa-air-bof-nraw-has-p (ubm v) -> bool
+  (let ((nr (get ubm 'nraw))) (and (pairp nr) (has (car nr) v))))
+
+;; Delete `('raw . v)` and record `v` in `ubm`'s `(nraw-set . nraw-log)` tombstone pair (prepends only when new).
+(def xa-air-bof-nraw-put (ubm v)
+  (let* ((nr (get ubm 'nraw)) (ns (if (pairp nr) (car nr) nil)) (nl (if (pairp nr) (cdr nr) nil))
+         (u0 (if (has ubm (cons 'raw v)) (del ubm (cons 'raw v)) ubm)))
+    (if (and (not (null ns)) (has ns v))
+      u0
+      (put u0 'nraw (cons (put (if (null ns) (map) ns) v t) (cons v nl))))))
+
+;; Merge `'nraw` delta tail `cur` up to shared `stop` (`idom`'s `nraw-log`) into `ub` within `budget` steps (`'kill-all` on exhaustion).
+(def xa-air-bof-nraw-merge (cur stop ub (budget i64))
+  (cond
+    ((or (null cur) (eq cur stop)) ub)
+    ((fx<= budget 0) (put ub 'kill-all t))
+    (t (xa-air-bof-nraw-merge (cdr cur) stop (xa-air-bof-nraw-put ub (car cur)) (fx- budget 1)))))
+
+;; Resolve `(var v)` operand through `subst` (bounded by `fuel` steps).
+(def xa-air-bof-res-op (opnd subst (fuel i64))
+  (if (and (fx> fuel 0) (eq (xa-air-v-op-tag opnd) 'var) (has subst (xa-air-v-op-arg1 opnd)))
+    (xa-air-bof-res-op (get subst (xa-air-v-op-arg1 opnd)) subst (fx- fuel 1))
+    opnd))
+
+;; Extract the source operand of `l.zext`/`l.sext`/`l.trunc` fail-closed: `(cadr as)` iff `(car as)` is `imm-type`,
+;; `(car as)` iff 1-arg, else `nil`.
+(def xa-air-bof-ext-src (as)
+  (cond
+    ((not (pairp as)) nil)
+    ((eq (xa-air-v-op-tag (car as)) 'imm-type) (if (and (pairp (cdr as)) (null (cddr as))) (cadr as) nil))
+    ((null (cdr as)) (car as))
+    (t nil)))
+
+;; Operand that x64 isel may turn `(op as)` into a plain move of, or `nil`: the source of a copy, a word cast or an `i64 -> i64` extension or
+;; `l.trunc`, `x` of `c ? x : x`, or `x` of an identity (`x | 0`, `x ^ 0`, `x + 0`, `x - 0`, `p + 0`, `x & -1`, `x * 1`, shifts by `64 * n`).
+(def xa-air-bof-same-src (op as vt)
+  (cond
+    ((not (pairp as)) nil)
+    ((or (equal op "l.bitcast") (equal op "h.refine") (equal op "l.copy") (equal op "l.mov") (equal op "h.copy")
+         (equal op "l.i64.to.ptr") (equal op "l.ptr.to.i64") (equal op "l.val.bits") (equal op "l.val.from.i64"))
+     (if (and (pairp (cdr as)) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (cadr as) (car as)))
+    ((or (equal op "l.sext") (equal op "l.zext") (equal op "l.trunc"))
+     (let ((s (xa-air-bof-ext-src as)))
+       (if (and (not (null s)) (xa-air-v-type-is-p (xa-air-v-op-type s vt) "i64")
+                (or (null (cdr as)) (xa-air-v-type-is-p (xa-air-v-op-arg1 (car as)) "i64"))) s nil)))
+    ((equal op "l.select") (if (and (fx= (xa-list-len as) 3) (equal (nth 1 as) (nth 2 as))) (nth 1 as) nil))
+    ((or (null (cdr as)) (not (null (cddr as)))) nil)
+    (t (let* ((shf (or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))) (rhs (or shf (equal op "l.sub") (equal op "l.ptr.add")))
+              (k (cond ((or rhs (equal op "l.or") (equal op "l.xor") (equal op "l.add")) 0) ((equal op "l.and") -1) ((equal op "l.mul") 1) (t nil)))
+              (c1 (if (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (xa-air-bof-s64 (xa-air-v-op-arg1 (cadr as))) nil))
+              (c0 (if (and (not rhs) (eq (xa-air-v-op-tag (car as)) 'imm-i)) (xa-air-bof-s64 (xa-air-v-op-arg1 (car as))) nil)))
+         (cond ((null k) nil) ((and (not (null c1)) (= (if shf (xa-air-opt-kb-shcount c1) c1) k)) (car as))
+               ((and (not (null c0)) (= c0 k)) (cadr as)) (t nil))))))
+
+;; Resolve `opnd0` through `subst`, `same-src` copies, and `'jroot` aliases (bounded by `fuel`); `nil` on fuel exhaustion.
+(def xa-air-bof-root-op (opnd0 def-m subst vt ubm (fuel i64))
+  (if (fx<= fuel 0) nil
+    (let ((opnd (xa-air-bof-res-op opnd0 subst 8)))
+      (cond
+        ((not (eq (xa-air-v-op-tag opnd) 'var)) opnd)
+        ((has subst (xa-air-v-op-arg1 opnd)) nil)
+        (t (let* ((v (xa-air-v-op-arg1 opnd))
+                  (ins (get def-m v))
+                  (src (if (null ins)
+                         (let ((jr (get ubm (cons 'jroot v)))) (if (null jr) nil (list 'var jr)))
+                         (xa-air-bof-same-src (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins) vt))))
+             (if (null src) opnd (xa-air-bof-root-op src def-m subst vt ubm (fx- fuel 1)))))))))
+
+;; True when `a0` and `a1` resolve to the same root; returns `on-fuel` when `xa-air-bof-root-op` exhausts fuel.
+(def xa-air-bof-same-root-p (a0 a1 def-m subst vt ubm (on-fuel bool)) -> bool
+  (cond
+    ((equal a0 a1) t)
+    ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var))
+     (let ((r0 (xa-air-bof-root-op a0 def-m subst vt ubm 8))
+           (r1 (xa-air-bof-root-op a1 def-m subst vt ubm 8)))
+       (if (or (null r0) (null r1)) on-fuel (equal r0 r1))))
+    (t nil)))
+
+;; Number of trailing zero bits of signed 64-bit word `w` (`0..64`; `64` for `0`).
+(def xa-air-opt-tz-u64 (w (k i64)) -> i64
+  (cond ((fx>= k 64) 64) ((= w 0) 64) ((= (mod w 2) 1) k) (t (xa-air-opt-tz-u64 (/ w 2) (fx+ k 1)))))
+
+;; Lookup known trailing zero bit count `0..64` for `i64` operand `opnd` from `ubm` (`('tz . vn)`).
+(def xa-air-bof-op-tz (opnd ubm) -> i64
+  (cond
+    ((eq (xa-air-v-op-tag opnd) 'imm-i)
+     (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 opnd))))
+       (if (null c) 0 (xa-air-opt-tz-u64 c 0))))
+    ((eq (xa-air-v-op-tag opnd) 'var)
+     (let ((v (get ubm (cons 'tz (xa-air-v-op-arg1 opnd))))) (if (numberp v) v 0)))
+    (t 0)))
+
+;; Compute known trailing zero count `0..64` for one `i64` instruction result `(op as)` using `lm`'s cached `fix` facts.
+(def xa-air-bof-step-tz (op as ubm lm def-m subst vt) -> i64
+  (let* ((two (and (pairp as) (pairp (cdr as)) (null (cddr as))))
+         (i64-2 (and two (xa-air-v-type-is-p (xa-air-v-op-type (car as) vt) "i64")
+                     (xa-air-v-type-is-p (xa-air-v-op-type (cadr as) vt) "i64"))))
+    (cond
+      ((and i64-2 (equal op "l.shl") (eq (xa-air-v-op-tag (cadr as)) 'imm-i))
+       (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 (cadr as)))))
+         (if (null c) 0
+           (let ((s (fx+ (xa-air-bof-op-tz (car as) ubm) (xa-air-opt-kb-shcount c))))
+             (if (fx> s 64) 64 s)))))
+      ((and i64-2 (equal op "l.and"))
+       (let ((t0 (xa-air-bof-op-tz (car as) ubm)) (t1 (xa-air-bof-op-tz (cadr as) ubm)))
+         (if (fx> t0 t1) t0 t1)))
+      ((and i64-2 (or (equal op "l.xor") (equal op "l.sub"))
+            (xa-air-bof-same-root-p (xa-air-bof-res-op (car as) subst 8) (xa-air-bof-res-op (cadr as) subst 8) def-m subst vt ubm nil))
+       64)
+      ((and i64-2 (or (equal op "l.or") (equal op "l.xor") (equal op "l.add") (equal op "l.sub")))
+       (let ((t0 (xa-air-bof-op-tz (car as) ubm)) (t1 (xa-air-bof-op-tz (cadr as) ubm)))
+         (if (fx< t0 t1) t0 t1)))
+      ((and i64-2 (equal op "l.mul"))
+       (let ((s (fx+ (xa-air-bof-op-tz (car as) ubm) (xa-air-bof-op-tz (cadr as) ubm))))
+         (if (fx> s 64) 64 s)))
+      ((and (equal op "l.select") (fx= (xa-list-len as) 3)
+            (xa-air-v-type-is-p (xa-air-v-op-type (nth 1 as) vt) "i64")
+            (xa-air-v-type-is-p (xa-air-v-op-type (nth 2 as) vt) "i64"))
+       (let ((t1 (xa-air-bof-op-tz (nth 1 as) ubm)) (t2 (xa-air-bof-op-tz (nth 2 as) ubm)))
+         (if (fx< t1 t2) t1 t2)))
+      ((and (equal op "l.val.bits") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
+            (eq (get lm (cons 'fix (xa-air-v-op-arg1 (car as)))) t))
+       3)
+      ((and (equal op "l.neg") (pairp as) (null (cdr as)) (xa-air-v-type-is-p (xa-air-v-op-type (car as) vt) "i64"))
+       (xa-air-bof-op-tz (car as) ubm))
+      (t
+       (let ((s (xa-air-bof-same-src op as vt))) (if (and (not (null s)) (xa-air-v-type-is-p (xa-air-v-op-type s vt) "i64")) (xa-air-bof-op-tz s ubm) 0))))))
+
+;; True iff signed 64-bit integer `c` fits in signed 32-bit x86-64 immediate range `[-2^31, 2^31 - 1]`.
+(def xa-air-bof-i32-fits-p (c) -> bool
+  (and (not (null c)) (>= c -2147483648) (<= c 2147483647)))
+
+;; True iff operand `opnd` is an `'imm-i` whose signed 64-bit value is not divisible by 8.
+(def xa-air-bof-imm-n8-p (opnd) -> bool
+  (and (eq (xa-air-v-op-tag opnd) 'imm-i)
+       (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 opnd))))
+         (and (not (null c)) (not (= (mod c 8) 0))))))
+
+;; True iff `i64` operand `opnd0` (resolved in `subst`) is a variable proven `'raw` in `ubm` and not edge-retagged (`'nraw`/`'kill-all`).
+(def xa-air-bof-var-raw-p (opnd0 ubm def-m subst vt) -> bool
+  (if (has ubm 'kill-all) nil
+    (let ((opnd (xa-air-bof-res-op opnd0 subst 8)))
+      (and (eq (xa-air-v-op-tag opnd) 'var)
+           (let ((v (xa-air-v-op-arg1 opnd)))
+             (and (has ubm (cons 'raw v))
+                  (not (xa-air-bof-nraw-has-p ubm v))
+                  (let ((r (xa-air-bof-root-op opnd def-m subst vt ubm 8)))
+                    (and (not (null r))
+                         (or (not (eq (xa-air-v-op-tag r) 'var))
+                             (let* ((rv (xa-air-v-op-arg1 r))
+                                    (ri (get def-m rv))
+                                    (rop (if (null ri) "" (xa-air-opt-licm-opstr (xa-air-inst-op ri))))
+                                    (zs (if (equal rop "l.zext") (xa-air-bof-ext-src (xa-air-inst-args ri)) nil))
+                                    (zr (if (null zs) nil (xa-air-bof-root-op zs def-m subst vt ubm 8))))
+                               (and (not (xa-air-bof-nraw-has-p ubm rv))
+                                    (or (null zs)
+                                        (and (not (null zr))
+                                             (or (not (eq (xa-air-v-op-tag zr) 'var))
+                                                 (not (xa-air-bof-nraw-has-p ubm (xa-air-v-op-arg1 zr)))))))))))))))))
+
+;; True iff `i64` operand `opnd0` (resolved in `subst`) is provably MIR `vk = 2` (`'raw`, with `fx = 0, nfx = 0`).
+(def xa-air-bof-op-raw-p (opnd0 ubm def-m subst vt) -> bool
+  (let ((opnd (xa-air-bof-res-op opnd0 subst 8)))
+    (cond
+      ((eq (xa-air-v-op-tag opnd) 'imm-i)
+       (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 opnd))))
+         (and (not (null c)) (not (= c 7)) (not (= (mod c 8) 0)))))
+      ((eq (xa-air-v-op-tag opnd) 'var) (xa-air-bof-var-raw-p opnd ubm def-m subst vt))
+      (t nil))))
+
+;; Tail-recursive fail-closed allowlist worklist returning `nil` iff every operand in `wl` (resolved in `subst`) is
+;; proven safe against MIR `shl _ k; shr _ k` (`is-pow2-mod`) retagging; unknown ops default to `t` (risky).
+(def xa-air-bof-fx-src-wl (wl def-m ubm subst vt (fuel i64)) -> bool
+  (cond
+    ((null wl) nil)
+    ((fx<= fuel 0) t)
+    (t
+     (let* ((opnd (xa-air-bof-res-op (car wl) subst 8)) (rest (cdr wl)))
+       (cond
+         ((not (xa-air-v-type-is-p (xa-air-v-op-type opnd vt) "i64")) t)
+         ((not (eq (xa-air-v-op-tag opnd) 'var))
+          (if (xa-air-bof-op-raw-p opnd ubm def-m subst vt) (xa-air-bof-fx-src-wl rest def-m ubm subst vt (fx- fuel 1)) t))
+         (t
+          (let* ((v (xa-air-v-op-arg1 opnd)) (ins (get def-m v))
+                 (ds (if (null ins) nil (xa-air-inst-dsts ins)))
+                 (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+                 (ias (if (null ins) nil (xa-air-inst-args ins)))
+                 (src (if (null ins) nil (xa-air-bof-same-src op ias vt))))
+            (cond
+              ((fx>= (xa-air-bof-op-tz opnd ubm) 3) t)
+              ((null ins)
+               (if (has ubm (cons 'ent v)) (xa-air-bof-fx-src-wl rest def-m ubm subst vt (fx- fuel 1)) t))
+              ((not (and (pairp ds) (null (cdr ds)))) t)
+              ((or (equal op "l.shl") (equal op "l.mul") (equal op "l.fix.word")
+                   (equal op "l.val.bits") (equal op "l.ptr.to.i64")) t)
+              ((not (null src)) (xa-air-bof-fx-src-wl (cons src rest) def-m ubm subst vt (fx- fuel 1)))
+              ((equal op "l.select")
+               (if (fx= (xa-list-len ias) 3)
+                 (xa-air-bof-fx-src-wl (cons (nth 1 ias) (cons (nth 2 ias) rest)) def-m ubm subst vt (fx- fuel 1))
+                 t))
+              ((or (equal op "l.or") (equal op "l.xor") (equal op "l.and"))
+               (if (and (pairp ias) (pairp (cdr ias)) (null (cddr ias)))
+                 (xa-air-bof-fx-src-wl (cons (car ias) (cons (cadr ias) rest)) def-m ubm subst vt (fx- fuel 1))
+                 t))
+              ((or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt") (equal op "l.not")
+                   (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")
+                   (equal op "l.sar") (equal op "l.shr") (equal op "l.add") (equal op "l.sub") (equal op "l.neg"))
+               (xa-air-bof-fx-src-wl rest def-m ubm subst vt (fx- fuel 1)))
+              ((or (equal op "l.zext") (equal op "l.sext"))
+               (let* ((es (xa-air-bof-ext-src ias)) (sty (if (null es) "" (str (xa-air-v-op-type es vt)))))
+                 (if (or (equal sty "i8") (equal sty "i16") (equal sty "i32")
+                         (and (equal op "l.zext") (equal sty "b1")))
+                   (xa-air-bof-fx-src-wl rest def-m ubm subst vt (fx- fuel 1))
+                   t)))
+              (t t)))))))))
+
+;; Fail-closed allowlist: true iff single-result `i64` op `(op as)` unconditionally produces MIR `vk = 2` (`'raw`).
+;; Untracked vars, multi-result ops, `l.load*`, `l.val.bits`, `l.ptr.to.i64`, `call*`, `h.const`, `l.fix.word`, and entry/loop params stay `nil`.
+(def xa-air-bof-step-raw (op as ubm def-m subst vt) -> bool
+  (let* ((two (and (pairp as) (pairp (cdr as)) (null (cddr as))))
+         (a0 (if (pairp as) (xa-air-bof-res-op (car as) subst 8) nil))
+         (a1 (if two (xa-air-bof-res-op (cadr as) subst 8) nil)))
+    (cond
+      ((or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt") (equal op "l.not")
+           (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")) t)
+      ((equal op "l.zext")
+       (let* ((s (xa-air-bof-ext-src as)) (sty (if (null s) "" (str (xa-air-v-op-type s vt)))))
+         (or (equal sty "b1") (equal sty "i8") (equal sty "i16") (equal sty "i32")
+             (and (equal sty "i64") (xa-air-bof-op-raw-p s ubm def-m subst vt)))))
+      ((equal op "l.sext")
+       (let* ((s (xa-air-bof-ext-src as)) (sty (if (null s) "" (str (xa-air-v-op-type s vt)))))
+         (or (equal sty "i8") (equal sty "i16") (equal sty "i32")
+             (and (equal sty "i64") (xa-air-bof-op-raw-p s ubm def-m subst vt)))))
+      ((and two (equal op "l.sar"))
+       (if (eq (xa-air-v-op-tag a1) 'imm-i)
+         (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 a1))))
+           (if (and (not (null c)) (fx> (xa-air-opt-kb-shcount c) 0)) t (xa-air-bof-op-raw-p a0 ubm def-m subst vt)))
+         t))
+      ((and two (equal op "l.shr"))
+       (if (eq (xa-air-v-op-tag a1) 'imm-i)
+         (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 a1))))
+           (if (and (not (null c)) (fx> (xa-air-opt-kb-shcount c) 0))
+             (or (eq (xa-air-v-op-tag a0) 'imm-i)
+                 (not (xa-air-bof-fx-src-wl (list a0) def-m ubm subst vt 8)))
+             (xa-air-bof-op-raw-p a0 ubm def-m subst vt)))
+         t))
+      ((and two (equal op "l.and"))
+       (let ((pr (xa-air-bof-and-pair (list a0 a1))))
+         (if (pairp pr)
+           (let* ((raw-m (cdr pr)) (wm (xa-air-bof-s64 raw-m)))
+             (cond
+               ((null wm) nil)
+               ((= wm -1) (xa-air-bof-op-raw-p (car pr) ubm def-m subst vt))
+               ((and (not (= (mod wm 8) 0)) (or (= raw-m 4294967295) (xa-air-bof-i32-fits-p raw-m))) t)
+               ((not (= (mod wm 8) 0)) (xa-air-bof-var-raw-p (car pr) ubm def-m subst vt))
+               (t nil)))
+           (and (xa-air-bof-var-raw-p a0 ubm def-m subst vt) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)))))
+      ((and two (equal op "l.or"))
+       (let ((v0 (eq (xa-air-v-op-tag a0) 'var)) (v1 (eq (xa-air-v-op-tag a1) 'var)))
+         (cond
+           ((and v0 v1) (and (xa-air-bof-var-raw-p a0 ubm def-m subst vt) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)))
+           ((and v0 (eq (xa-air-v-op-tag a1) 'imm-i)) (or (xa-air-bof-imm-n8-p a1) (xa-air-bof-var-raw-p a0 ubm def-m subst vt)))
+           ((and v1 (eq (xa-air-v-op-tag a0) 'imm-i)) (or (xa-air-bof-imm-n8-p a0) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)))
+           (t nil))))
+      ((and two (equal op "l.xor"))
+       (let ((v0 (eq (xa-air-v-op-tag a0) 'var)) (v1 (eq (xa-air-v-op-tag a1) 'var)))
+         (cond
+           ((and v0 v1)
+            (and (xa-air-bof-var-raw-p a0 ubm def-m subst vt) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)
+                 (not (xa-air-bof-same-root-p a0 a1 def-m subst vt ubm t))))
+           ((and v0 (eq (xa-air-v-op-tag a1) 'imm-i)) (or (xa-air-bof-imm-n8-p a1) (xa-air-bof-var-raw-p a0 ubm def-m subst vt)))
+           ((and v1 (eq (xa-air-v-op-tag a0) 'imm-i)) (or (xa-air-bof-imm-n8-p a0) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)))
+           (t nil))))
+      ((and two (equal op "l.add"))
+       (let ((v0 (eq (xa-air-v-op-tag a0) 'var)) (v1 (eq (xa-air-v-op-tag a1) 'var)))
+         (cond
+           ((and v0 v1) (and (xa-air-bof-var-raw-p a0 ubm def-m subst vt) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)))
+           ((and v0 (eq (xa-air-v-op-tag a1) 'imm-i))
+            (and (not (equal (xa-air-bof-s64 (xa-air-v-op-arg1 a1)) -8)) (xa-air-bof-var-raw-p a0 ubm def-m subst vt)))
+           ((and v1 (eq (xa-air-v-op-tag a0) 'imm-i))
+            (and (not (equal (xa-air-bof-s64 (xa-air-v-op-arg1 a0)) -8)) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)))
+           (t nil))))
+      ((and two (equal op "l.sub"))
+       (let ((v0 (eq (xa-air-v-op-tag a0) 'var)) (v1 (eq (xa-air-v-op-tag a1) 'var)))
+         (cond
+           ((and v0 v1)
+            (and (xa-air-bof-var-raw-p a0 ubm def-m subst vt) (xa-air-bof-var-raw-p a1 ubm def-m subst vt)
+                 (not (xa-air-bof-same-root-p a0 a1 def-m subst vt ubm t))))
+           ((and v0 (eq (xa-air-v-op-tag a1) 'imm-i))
+            (and (not (equal (xa-air-bof-s64 (xa-air-v-op-arg1 a1)) 8)) (xa-air-bof-var-raw-p a0 ubm def-m subst vt)))
+           ((and v1 (eq (xa-air-v-op-tag a0) 'imm-i)) (xa-air-bof-var-raw-p a1 ubm def-m subst vt))
+           (t nil))))
+      ((and two (equal op "l.shl"))
+       (or (and (equal a0 '(imm-i 1)) (eq (xa-air-v-op-tag a1) 'var))
+           (and (xa-air-bof-op-raw-p a0 ubm def-m subst vt)
+                (eq (xa-air-v-op-tag a1) 'imm-i)
+                (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 a1))))
+                  (and (not (null c)) (fx< (xa-air-opt-kb-shcount c) 3))))))
+      ((and (equal op "l.neg") (pairp as) (null (cdr as))) (xa-air-bof-var-raw-p a0 ubm def-m subst vt))
+      ((and (equal op "l.select") (fx= (xa-list-len as) 3))
+       (and (xa-air-bof-op-raw-p (nth 1 as) ubm def-m subst vt) (xa-air-bof-op-raw-p (nth 2 as) ubm def-m subst vt)))
+      (t (let ((s (xa-air-bof-same-src op as vt)))
+           (and (not (null s)) (xa-air-v-type-is-p (xa-air-v-op-type s vt) "i64")
+                (xa-air-bof-op-raw-p s ubm def-m subst vt)))))))
+
+;; Invalidate `'raw` and record `'nraw` in `ubm` along `opnd`'s `subst`/`same-src`/`'jroot` chain
+;; (`'kill-all` on fuel exhaustion or unrooted non-entry block param absent from `ent-ps`).
+(def xa-air-bof-kill-raw-ubm (opnd def-m subst vt ent-ps ubm (fuel i64))
+  (if (fx<= fuel 0) (put ubm 'kill-all t)
+    (let* ((u0 (if (eq (xa-air-v-op-tag opnd) 'var) (xa-air-bof-nraw-put ubm (xa-air-v-op-arg1 opnd)) ubm))
+           (ro (xa-air-bof-res-op opnd subst 8)))
+      (cond
+        ((not (eq (xa-air-v-op-tag ro) 'var)) u0)
+        ((has subst (xa-air-v-op-arg1 ro)) (put u0 'kill-all t))
+        (t (let* ((v (xa-air-v-op-arg1 ro))
+                  (u1 (xa-air-bof-nraw-put u0 v))
+                  (ins (get def-m v)))
+             (if (null ins)
+               (let ((jr (get u1 (cons 'jroot v))))
+                 (cond
+                   ((not (null jr)) (xa-air-bof-kill-raw-ubm (list 'var jr) def-m subst vt ent-ps u1 (fx- fuel 1)))
+                   ((has ent-ps v) u1)
+                   (t (put u1 'kill-all t))))
+               (let ((src (xa-air-bof-same-src (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins) vt)))
+                 (if (null src) u1 (xa-air-bof-kill-raw-ubm src def-m subst vt ent-ps u1 (fx- fuel 1)))))))))))
+
+;; Return `st` with `'raw` invalidated and `'nraw` recorded on variable `v` and its copy/`'jroot` alias chain.
+(def xa-air-bof-kill-raw-st (v def-m subst vt ent-ps (st vec)) -> vec
+  (xa-air-bof-set-ub st (xa-air-bof-kill-raw-ubm (list 'var v) def-m subst vt ent-ps (vec-ref st 5) 16)))
+
+;; Resolve `b1` source of `(l.zext ...)` via `ext-src` and `root-op`; returns `(var v)`, `'kill` on fuel exhaustion, or `nil`.
+(def xa-air-bof-zext-b1 (op as def-m subst vt ubm)
+  (if (not (equal op "l.zext")) nil
+    (let ((zs (xa-air-bof-ext-src as)))
+      (if (and (not (null zs)) (xa-air-v-type-is-p (xa-air-v-op-type zs vt) "b1"))
+        (let ((zr (xa-air-bof-root-op zs def-m subst vt ubm 8)))
+          (cond ((null zr) 'kill) ((eq (xa-air-v-op-tag zr) 'var) zr) (t nil)))
+        nil))))
+
+;; Extract `(var-name . s64-imm)` from 2-arg `as` (resolved in `subst`) when one is `'var` and one is `'imm-i`, else `nil`.
+(def xa-air-bof-eq-imm-pair (as subst)
+  (if (not (and (pairp as) (pairp (cdr as)) (null (cddr as)))) nil
+    (let ((a0 (xa-air-bof-res-op (car as) subst 8)) (a1 (xa-air-bof-res-op (cadr as) subst 8)))
+      (cond
+        ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i))
+         (let ((k (xa-air-bof-s64 (xa-air-v-op-arg1 a1)))) (if (null k) nil (cons (xa-air-v-op-arg1 a0) k))))
+        ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i))
+         (let ((k (xa-air-bof-s64 (xa-air-v-op-arg1 a0)))) (if (null k) nil (cons (xa-air-v-op-arg1 a1) k))))
+        (t nil)))))
+
+;; Index `switch` arms `arms` into `{target-name -> 'z | 'fx}` in O(N) (`'z` takes precedence over `'fx`).
+(def xa-air-bof-sw-index-arms (arms (pm !map)) -> !map
+  (if (null arms) pm
+    (let ((a (car arms)))
+      (if (eq (xa-air-v-op-tag a) 'sw-arm)
+        (let* ((tnm (str (xa-air-v-op-arg1 (nth 2 a))))
+               (k0 (xa-air-v-op-arg1 a))
+               (k (cond ((numberp k0) (xa-air-bof-s64 k0))
+                        ((and (pairp k0) (eq (xa-air-v-op-tag k0) 'imm-i)) (xa-air-bof-s64 (xa-air-v-op-arg1 k0)))
+                        (t nil)))
+               ((pm1 !map)
+                (cond
+                  ((and (not (null k)) (= k 0)) (put pm tnm 'z))
+                  ((and (not (null k)) (= (mod k 8) 0) (not (eq (get pm tnm) 'z))) (put pm tnm 'fx))
+                  (t pm))))
+          (xa-air-bof-sw-index-arms (cdr arms) pm1))
+        (xa-air-bof-sw-index-arms (cdr arms) pm)))))
