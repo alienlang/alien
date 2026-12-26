@@ -1,0 +1,331 @@
+;;; Wave-8U differential, carry-free 8B SWAR, 512B-window, 4096B-chunk, error-precedence, and O(1)-stack Wasm32 parity test for query.graphql.
+
+(import query.graphql :as g)
+(import result :as res)
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "graphql_w8u_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Repeats string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Appends a length-prefixed string "<len>:<bytes>;" to out for unambiguous serialization.
+(def- push-lstr ((out !strbuf) (s str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! out (str (len s))) 58) s) 59))
+
+;; Appends an integer followed by ';' to out.
+(def- push-int ((out !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! out (str v)) 59))
+
+;; Appends a list of strings with length prefix for unambiguous hashing.
+(def- push-slist ((xs (list str)) (out !strbuf)) -> !strbuf
+  (if (null xs) (strbuf-push-byte! out 93) (push-slist (cdr xs) (push-lstr out (car xs)))))
+
+;; Appends a list of (str . str) pairs unambiguously into out.
+(def- push-plist ((xs (list (pair str str))) (out !strbuf)) -> !strbuf
+  (if (null xs)
+    (strbuf-push-byte! out 93)
+    (push-plist (cdr xs) (push-lstr (push-lstr out (car (car xs))) (cdr (car xs))))))
+
+;; Serializes gql-parse-opts + canonical/compact print + operations + fragments unambiguously into out.
+(def- (rec-parse a) ((src a) (o g/GqlOpts) (out !strbuf)) -> !strbuf
+  (match (g/gql-parse-opts src o)
+    ((res/Err e) (push-lstr (strbuf-push-byte! out 69) e))
+    ((res/Ok doc)
+     (let* ((cp (match (g/gql-print doc) ((res/Ok s) (cat "P:" s)) ((res/Err e) (cat "X:" e))))
+            (mp (match (g/gql-print-compact doc) ((res/Ok s) (cat "C:" s)) ((res/Err e) (cat "X:" e))))
+            ((o1 !strbuf) (push-int (strbuf-push-byte! out 79) (g/gql-definition-count doc)))
+            ((o2 !strbuf) (push-lstr (push-lstr o1 cp) mp))
+            ((o3 !strbuf) (push-plist (g/gql-operations doc) (strbuf-push-byte! o2 91))))
+       (push-slist (g/gql-fragment-names doc) (strbuf-push-byte! o3 91))))))
+
+;; Parses src under o-parse, then serializes gql-analyze and gql-validate-opts under o-val into out.
+(def- rec-analyze-val ((src str) (o-parse g/GqlOpts) (o-val g/GqlOpts) (out !strbuf)) -> !strbuf
+  (match (g/gql-parse-opts src o-parse)
+    ((res/Err e) (push-lstr (strbuf-push-byte! out 69) e))
+    ((res/Ok doc)
+     (let* (((o1 !strbuf)
+             (match (g/gql-analyze doc)
+               ((res/Err e) (push-lstr (strbuf-push-byte! out 65) e))
+               ((res/Ok a)
+                (push-int (push-int (push-int (push-int (push-int (strbuf-push-byte! out 77)
+                  (g/gqlanalysis-depth a)) (g/gqlanalysis-fields a)) (g/gqlanalysis-aliases a))
+                  (g/gqlanalysis-directives a)) (g/gqlanalysis-complexity a))))))
+       (push-slist (g/gql-validate-opts doc o-val) (strbuf-push-byte! o1 86))))))
+
+;; Serializes gql-parse + gql-analyze + gql-validate-opts under o unambiguously into out.
+(def- rec-analyze ((src str) (o g/GqlOpts) (out !strbuf)) -> !strbuf
+  (rec-analyze-val src o o out))
+
+;; Sweeps all 256 bytes at lane 0..8 across all 6 SWAR loops (name, ws, comment, line-col, block indent/line, digit).
+;; Every probed lane has >= 8B trailing input and bypasses any 1..2B scalar prefix guard so 8B SWAR runs at every lane.
+(def- sweep-swar-lanes ((b i64) (lane i64) (o g/GqlOpts) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= b 256) (values (strbuf-to-str out) cnt))
+    ((fx>= lane 9) (sweep-swar-lanes (fx+ b 1) 0 o out cnt))
+    (t
+     (let* ((ch (bytes-byte b))
+            (pad-a (rep-str "b" lane (strbuf-new 12)))
+            (pad-s (rep-str " " lane (strbuf-new 12)))
+            (pad-d (rep-str "2" lane (strbuf-new 12)))
+            ;; 1. g-name-swar: "aa" consumes pos + 1-byte guard so pad-a + ch sits at exact lane 0..7 of word 0 (lane 0 of word 1 at lane=8).
+            (s-name (cat "{ aa" pad-a ch "cccccccc }"))
+            ;; 2. g-skip-ws-run: "{a         " (9 spaces) consumes g-adv 1B prefix + 8B word 0 (zero 2B inline bypass!) so ch sits at exact lane 0..7 of word 1 (lane 0 of word 2 at lane=8).
+            (s-ws (cat "{a         " pad-s ch "        b}"))
+            ;; 3. g-plain-line-end (comment + line-col): "#{pad-a}{ch}yyyyyyyy\n@" exercises both comment scan and error line/col.
+            (s-cmt (cat "{#" pad-a ch "yyyyyyyy\n@}"))
+            ;; 4. g-indent-end & g-line-end (block string): pad-s/pad-a + ch sits at exact lane 0..7 of word 0 (lane 0 of word 1 at lane=8) with >= 14B tail.
+            (s-blk (cat "{a(x:\"\"\"\n" pad-s ch "        z\n" pad-a ch "qqqqqqqq\n  r\n\"\"\")}"))
+            ;; 5. g-dig-run: "1" consumes j0 so pad-d + ch sits at exact lane 0..7 of word 0 (lane 0 of word 1 at lane=8) with >= 10B tail.
+            (s-dig (cat "{a(x:1" pad-d ch "33333333)}"))
+            ((o1 !strbuf) (rec-parse s-name o out))
+            ((o2 !strbuf) (rec-parse s-ws o o1))
+            ((o3 !strbuf) (rec-parse s-cmt o o2))
+            ((o4 !strbuf) (rec-parse s-blk o o3))
+            ((o5 !strbuf) (rec-parse s-dig o o4)))
+       (sweep-swar-lanes b (fx+ lane 1) o o5 (fx+ cnt 5))))))
+
+;; Tests 20 adjacent carry-trap byte pairs at exact offsets 0/1..6/7 and 7/8 across word boundaries for all SWAR scanners.
+(def- sweep-carry-pairs ((ps (vec (pair i64 i64))) (idx i64) (off i64) (o g/GqlOpts) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= idx (vec-len ps)) (values (strbuf-to-str out) cnt))
+    ((fx>= off 8) (sweep-carry-pairs ps (fx+ idx 1) 0 o out cnt))
+    (t
+     (let* ((pr (vec-ref ps idx))
+            (ab (cat (bytes-byte (car pr)) (bytes-byte (cdr pr))))
+            (pa (rep-str "b" off (strbuf-new 10)))
+            (ps0 (rep-str " " off (strbuf-new 10)))
+            (pd (rep-str "2" off (strbuf-new 10)))
+            ((o1 !strbuf) (rec-parse (cat "{ aa" pa ab "cccccccc }") o out))
+            ((o2 !strbuf) (rec-parse (cat "{a         " ps0 ab "        b}") o o1))
+            ((o3 !strbuf) (rec-parse (cat "{#" pa ab "yyyyyyyy\n@}") o o2))
+            ((o4 !strbuf) (rec-parse (cat "{a(x:\"\"\"\n" ps0 ab "        z\n\"\"\")}") o o3))
+            ((o5 !strbuf) (rec-parse (cat "{a(x:1" pd ab "33333333)}") o o4)))
+       (sweep-carry-pairs ps idx (fx+ off 1) o o5 (fx+ cnt 5))))))
+
+;; Tests valid multi-line UTF-8 block strings with 0xC3 0x8A (U+00CA, low byte 0x80|LF) and 0xC3 0x8D (U+00CD, low byte 0x80|CR)
+;; across lanes 0..7 of pass-2 g-line-end with >= 8B trailing bytes so bit-7 UTF-8 passthrough is verified at every lane.
+(def- sweep-utf8-block-lines ((lane i64) (o g/GqlOpts) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= lane 8)
+    (values (strbuf-to-str out) cnt)
+    (let* ((pad (rep-str "a" lane (strbuf-new 10)))
+           (u-ca (cat (bytes-byte 195) (bytes-byte 138)))
+           (u-cd (cat (bytes-byte 195) (bytes-byte 141)))
+           (s1 (cat "{a(x:\"\"\"\n" pad u-ca "qqqqqqqq\n" pad u-cd "rrrrrrrr\n  tail\n\"\"\")}"))
+           (s2 (cat "{a(x:\"\"\"\r\n  " pad u-ca "qqqqqqqq\r  " pad u-cd "rrrrrrrr\n  tail\r\n\"\"\")}")))
+      (sweep-utf8-block-lines (fx+ lane 1) o (rec-parse s2 o (rec-parse s1 o out)) (fx+ cnt 2)))))
+
+;; Tests explicit 0..7B scalar tails for every SWAR scanner (name, ws, comment, digit, plain string, block pass-1 and pass-2).
+(def- sweep-scalar-tails ((k i64) (o g/GqlOpts) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= k 8)
+    (values (strbuf-to-str out) cnt)
+    (let* ((pa (rep-str "a" k (strbuf-new 8)))
+           (ps0 (rep-str " " k (strbuf-new 8)))
+           (pd (rep-str "9" k (strbuf-new 8)))
+           ((o1 !strbuf) (rec-parse (cat "{aa" pa) o out))
+           ((o2 !strbuf) (rec-parse (cat "{a} " ps0) o o1))
+           ((o3 !strbuf) (rec-parse (cat "{a}#" pa) o o2))
+           ((o4 !strbuf) (rec-parse (cat "{a(x:1" pd) o o3))
+           ((o5 !strbuf) (rec-parse (cat "{a(x:\"" pa) o o4))
+           ((o6 !strbuf) (rec-parse (cat "{a(x:\"\"\"" pa) o o5))
+           ((o7 !strbuf) (rec-parse (cat "{a(x:\"\"\"\n" ps0 "z\n" pa "\"\"\")}") o o6)))
+      (sweep-scalar-tails (fx+ k 1) o o7 (fx+ cnt 7)))))
+
+;; Tests 4092B/4096B chunked strbuf boundaries, power-of-2 growth after escapes, 512B SIMD windows, real UTF-8/BOM, and SDL.
+(def- sweep-chunk-window ((o g/GqlOpts) (out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((p50 (rep-str "g" 50 (strbuf-new 64)))
+         (p100 (rep-str "h" 100 (strbuf-new 128)))
+         (p509 (rep-str "x" 509 (strbuf-new 512)))
+         (p510 (rep-str "x" 510 (strbuf-new 512)))
+         (p511 (rep-str "x" 511 (strbuf-new 512)))
+         (p512 (rep-str "x" 512 (strbuf-new 512)))
+         (p513 (rep-str "x" 513 (strbuf-new 516)))
+         (p1200 (rep-str "k" 1200 (strbuf-new 1200)))
+         (p2040 (rep-str "j" 2040 (strbuf-new 2048)))
+         (p2048 (rep-str "j" 2048 (strbuf-new 2048)))
+         (p2500 (rep-str "v" 2500 (strbuf-new 2500)))
+         (p3000 (rep-str "w" 3000 (strbuf-new 3000)))
+         (p4090 (rep-str "a" 4090 (strbuf-new 4096)))
+         (p4091 (rep-str "a" 4091 (strbuf-new 4096)))
+         (p4092 (rep-str "a" 4092 (strbuf-new 4096)))
+         (p4093 (rep-str "a" 4093 (strbuf-new 4096)))
+         (p4094 (rep-str "a" 4094 (strbuf-new 4096)))
+         (p4096 (rep-str "a" 4096 (strbuf-new 4096)))
+         (p4097 (rep-str "a" 4097 (strbuf-new 4100)))
+         (p5000 (rep-str "m" 5000 (strbuf-new 5000)))
+         (bad (bytes-byte 255))
+         (u-e9 (cat (bytes-byte 195) (bytes-byte 169)))
+         (u-chk (cat (bytes-byte 226) (bytes-byte 156) (bytes-byte 147)))
+         (u-bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (u-ca (cat (bytes-byte 195) (bytes-byte 138)))
+         (u-cd (cat (bytes-byte 195) (bytes-byte 141)))
+         (cases
+          (list
+            ;; 512B window boundaries in plain & escaped strings, with real multi-byte UTF-8 straddling byte 512
+            (cat "{a(x:\"" p510 "\\n" p511 "\\t" p512 "\\u{1F600}" p513 "\")}")
+            (cat "{a(x:\"" p511 u-e9 p511 u-chk p510 u-chk p513 "\")}")
+            ;; Power-of-2 strbuf growth after first escape (64 -> 4096, 1024 -> 4096, 2048 -> 4096 bucket)
+            (cat "{a(x:\"abcde\\n" p100 "\\n" p1200 "\\t" p3000 "\\u{1F600}Z\")}")
+            (cat "{a(x:\"" p100 "\\n" p2500 "\\t" p2500 "\")}")
+            (cat "{a(x:\"" p2048 "\\n" p2040 "\\u{1F600}" p100 "\")}")
+            ;; 4092..4097B chunk boundaries in g-str-escaped (1-byte & 4-byte UTF-8 escape right on boundary)
+            (cat "{a(x:\"" p4090 "\\nZ\")}")
+            (cat "{a(x:\"" p4091 "\\u{1F600}Z\")}")
+            (cat "{a(x:\"" p4092 "\\nZ\")}")
+            (cat "{a(x:\"" p4093 "\\u{1F600}Z\")}")
+            (cat "{a(x:\"" p4096 "\\n" p4096 "\\t" p4097 "\")}")
+            (cat "{a(x:\"" p5000 "\\n" p5000 "\\u0041" p5000 "\")}")
+            ;; 512B window boundaries in block strings and \""" escape straddling offset 510..515
+            (cat "{a(x:\"\"\"\n  " p509 "\\\"\"\"" p510 "\\\"\"\"" p511 "\\\"\"\"" p512 "\n\"\"\")}")
+            ;; Power-of-2 block-string capacity buckets (64, 1024, 4096) and short UTF-8 pass-2 scalar tail
+            (cat "{a(x:\"\"\"\n  " p50 "\n\"\"\")}")
+            (cat "{a(x:\"\"\"\n  " p512 "\\\"\"\"x\n\"\"\")}")
+            (cat "{a(x:\"\"\"\n  " p2048 "\n  " p100 "\n\"\"\")}")
+            (cat "{a(x:\"\"\"\n  z\n" u-ca u-cd "\"\"\")}")
+            ;; 4092..4097B chunk boundaries in g-block-emit (with and without \""" escape, > 4096B plain line)
+            (cat "{a(x:\"\"\"\n  " p4091 "\n  " p4092 "\\\"\"\"end\n  " p4093 "\\\"\"\"x\n  " p4094 "\\\"\"\"y\n  " p4096 "\n  " p5000 "\n\"\"\")}")
+            ;; Block string error precedence: invalid UTF-8 with NO """ vs with later """ vs with earlier \""" only
+            (cat "{a(x:\"\"\"" p512 bad "tail")
+            (cat "{a(x:\"\"\"" p512 bad p512 "\"\"\")}")
+            (cat "{a(x:\"\"\"" p510 "\\\"\"\"" p512 bad "tail")
+            ;; Invalid UTF-8 in comment & single-line string across 512B boundary
+            (cat "{#" p512 bad "\na}")
+            (cat "{a(x:\"" p512 bad "\")}")
+            ;; CRLF, CR, LF mixed line-col and block strings
+            (cat "{a(x:\"\"\"\r\n    line1\r    line2\n    line3\r\n\"\"\")}")
+            ;; Escaped Unicode surrogate pair, braced escape, invalid escapes, real UTF-8 BOM ignored
+            "{a(x:\"\\uD83D\\uDE00\\u0041\\u{10FFFF}\\/\\b\\f\\n\\r\\t\\\"\\\\\")}"
+            "{a(x:\"\\uD83D\\u0041\")}"
+            "{a(x:\"\\u{110000}\")}"
+            "{a(x:\"\\q\")}"
+            (cat u-bom u-bom "{a" u-bom "b}")
+            ;; Valid SDL full grammar (descriptions, schema, scalar, type, interface, union, enum, input, directive, extend)
+            "\"desc\" schema @d { query: Q }\nextend schema @e\nscalar S @s\nextend scalar S @e\ntype T implements A & B @d { f(a: [Int!] = [1, 2]): String }\nextend type T implements C\ninterface I { id: ID! }\nunion U = A | B\nenum E { ONE TWO }\ninput In { k: Int = 0 }\ndirective @dir(x: Int) repeatable on FIELD | FRAGMENT_SPREAD"
+            ;; Separate negative SDL cases (unshadowed description-on-operation and extend-directive errors)
+            "\"bad\" query { a }"
+            "extend directive @d on FIELD"
+            ;; Numbers: 0, -0, leading zero error, float finiteness, exponent boundaries, invalid trailing name
+            "{a(i:0,j:-0,k:12345678901234567890,f:1.7976931348623157e+308,g:1e-308,h:0.0001e+5)}"
+            "{a(x:01)}"
+            "{a(x:1.7976931348623159e+308)}"
+            "{a(x:123abc)}")))
+    (run-case-list cases o out cnt)))
+
+;; Runs a list of parse cases and appends each tagged result to out.
+(def- run-case-list ((xs (list str)) (o g/GqlOpts) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (null xs)
+    (values (strbuf-to-str out) cnt)
+    (run-case-list (cdr xs) o (rec-parse (car xs) o out) (fx+ cnt 1))))
+
+;; Tests int-sat 0-idiv below-cap & saturating boundaries, limit precedence, diamond fragment DAG reuse, and NaN non-string.
+(def- sweep-analyze-limits ((o g/GqlOpts) (out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((o-tiny (g/gql-opts 65536 4 128 3 1 1 100))
+         (o-tok (g/gql-opts 65536 2 128 100 10 10 100))
+         (o-nod (g/gql-opts 65536 100 128 3 10 10 100))
+         (o-als (g/gql-opts 65536 100 128 100 1 10 100))
+         (o-lim (g/gql-opts 65536 10000 3 3 1 10 20))
+         (rt-nan (f64/ (if (fx= cnt -1) 1.0 0.0) 0.0))
+         (dag "query Q { x: a(first: 5) { b ...F1 ...F2 } }\nfragment F1 on T { ...Shared y: c }\nfragment F2 on T { ...Shared z: d }\nfragment Shared on T { p @d1 @d2 q { r { s } } }")
+         ((o0 !strbuf) (rec-analyze "{ a(first: 9007199254740989) { b } }" o out))
+         ((o1 !strbuf) (rec-analyze "{ a(first: 9007199254740990) { b } }" o o0))
+         ((o2 !strbuf) (rec-analyze "{ a(first: 9007199254740991) { b } }" o o1))
+         ((o3 !strbuf) (rec-analyze "{ a(first: 9007199254740992) { b } }" o o2))
+         ((o4 !strbuf) (rec-analyze "{ a(first: 9007199254740999) { b } }" o o3))
+         ((o5 !strbuf) (rec-analyze "{ a(first: 99999999999999999999) { b } }" o o4))
+         ((o6 !strbuf) (rec-analyze-val dag o o-lim o5))
+         ((o7 !strbuf) (rec-analyze "query Q { ...Missing }" o o6))
+         ((o8 !strbuf) (rec-analyze "query Q { ...A }\nfragment A on T { ...B }\nfragment B on T { ...A }" o o7))
+         ((o9 !strbuf) (rec-parse "{ a b }" o-tiny o8))
+         ((o10 !strbuf) (rec-parse "{ a b }" o-tok o9))
+         ((o11 !strbuf) (rec-parse "{ a b }" o-nod o10))
+         ((o12 !strbuf) (rec-parse "{ x: a y: b }" o-als o11))
+         ((o13 !strbuf) (rec-parse 42 o o12))
+         ((o14 !strbuf) (rec-parse rt-nan o o13)))
+    (values (strbuf-to-str o14) (fx+ cnt 15))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety on depth-512 nesting, wide selections, and 16 KiB strings.
+(def- check-o1-stack () -> i64
+  (let* ((deep (g/gqlopts-with-max-depth (g/gql-default-opts) 512))
+         (sel500 (cat "{" (rep-str "a{" 500 (strbuf-new 1024)) "b" (rep-str "}" 501 (strbuf-new 512))))
+         (_ (assert-eq (match (g/gql-parse-opts sel500 deep)
+                         ((res/Ok d)
+                          (match (g/gql-analyze d) ((res/Ok a) (fx= (g/gqlanalysis-depth a) 501)) ((res/Err _) nil)))
+                         ((res/Err _) nil)) "sel500"))
+         (val500 (cat "{a(x:" (rep-str "[" 500 (strbuf-new 512)) "1" (rep-str "]" 500 (strbuf-new 512)) ")}"))
+         (_ (assert-eq (match (g/gql-parse-opts val500 deep) ((res/Ok _) t) ((res/Err _) nil)) "val500"))
+         (ty500 (cat "query Q($x:" (rep-str "[" 500 (strbuf-new 512)) "Int" (rep-str "]!" 500 (strbuf-new 1024)) "){a}"))
+         (_ (assert-eq (match (g/gql-parse-opts ty500 deep) ((res/Ok _) t) ((res/Err _) nil)) "ty500"))
+         (esc16k (cat "{a(x:\"" (rep-str "abcdefgh\\n" 1600 (strbuf-new 16384)) "\")}"))
+         (_ (assert-eq (match (g/gql-parse esc16k) ((res/Ok _) t) ((res/Err _) nil)) "esc16k"))
+         (blk16k (cat "{a(x:\"\"\"\n" (rep-str "    indented \\\"\"\" text\n" 700 (strbuf-new 16384)) "\"\"\")}"))
+         (_ (assert-eq (match (g/gql-parse blk16k) ((res/Ok _) t) ((res/Err _) nil)) "blk16k")))
+    0))
+
+;; Computes the golden SHA-256 parity digest and exact runtime case count across all corpus categories.
+(def- compute-golden () -> (values str i64)
+  (let* ((o (g/gql-default-opts))
+         (pairs (vec (cons 0 1) (cons 127 128) (cons 255 127) (cons 255 255) (cons 128 127)
+                     (cons 64 65) (cons 90 91) (cons 94 95) (cons 96 97) (cons 122 123)
+                     (cons 47 48) (cons 57 58) (cons 8 9) (cons 9 10) (cons 10 11)
+                     (cons 12 13) (cons 31 32) (cons 43 44) (cons 33 34) (cons 91 92))))
+    (bind (s1 c1) (sweep-swar-lanes 0 0 o (strbuf-new 65536) 0)
+      (bind (s2 c2) (sweep-carry-pairs pairs 0 0 o (strbuf-new 65536) 0)
+        (bind (s2b c2b) (sweep-utf8-block-lines 0 o (strbuf-new 4096) 0)
+          (bind (s3 c3) (sweep-scalar-tails 0 o (strbuf-new 4096) 0)
+            (bind (s4 c4) (sweep-chunk-window o (strbuf-new 32768) 0)
+              (bind (s5 c5) (sweep-analyze-limits o (strbuf-new 4096) 0)
+                (let* ((total (fx+ (fx+ (fx+ c1 c2) (fx+ c2b c3)) (fx+ c4 c5)))
+                       (payload (cat s1 s2 s2b s3 s4 s5 "COUNT=" (str total) ";")))
+                  (values (hex-str (sha256 payload) 0 (strbuf-new 64)) total))))))))))
+
+;; Verifies key R2 fixtures directly so none can silently fail or be shadowed (real UTF-8/BOM, below-cap int-sat, diamond DAG, NaN, SDL).
+(def- check-r2-direct () -> i64
+  (let* ((o (g/gql-default-opts))
+         (o-lim (g/gql-opts 65536 10000 3 3 1 10 20))
+         (u-bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (u-ca (cat (bytes-byte 195) (bytes-byte 138)))
+         (u-cd (cat (bytes-byte 195) (bytes-byte 141)))
+         (_ (assert-eq (match (g/gql-parse (cat u-bom u-bom "{a" u-bom "b}")) ((res/Ok d) (fx= (g/gql-definition-count d) 1)) (_ nil)) "bom-ok"))
+         (_ (assert-eq (match (g/gql-parse (cat "{a(x:\"\"\"\n" u-ca "qqqqqqqq\n" u-cd "rrrrrrrr\n\"\"\")}"))
+                         ((res/Ok _) t) (_ nil)) "utf8-blk-ok"))
+         (_ (assert-eq (match (g/gql-parse "{ a(first: 9007199254740989) { b } }")
+                         ((res/Ok d) (match (g/gql-analyze d) ((res/Ok a) (fx= (g/gqlanalysis-complexity a) 9007199254740990)) (_ nil)))
+                         (_ nil)) "int-sat-below-cap"))
+         (dag "query Q { x: a(first: 5) { b ...F1 ...F2 } }\nfragment F1 on T { ...Shared y: c }\nfragment F2 on T { ...Shared z: d }\nfragment Shared on T { p @d1 @d2 q { r { s } } }")
+         (_ (assert-eq (match (g/gql-parse-opts dag o)
+                         ((res/Ok d)
+                          (and (match (g/gql-analyze d)
+                                 ((res/Ok a) (and (fx= (g/gqlanalysis-depth a) 4) (fx= (g/gqlanalysis-fields a) 12)
+                                                  (fx= (g/gqlanalysis-aliases a) 3) (fx= (g/gqlanalysis-directives a) 4)
+                                                  (fx= (g/gqlanalysis-complexity a) 56)))
+                                 (_ nil))
+                               (fx>= (len (g/gql-validate-opts d o-lim)) 5)))
+                         (_ nil)) "diamond-dag"))
+         (rt-nan (f64/ (if (fx= (len u-bom) 0) 1.0 0.0) 0.0))
+         (_ (assert-eq (match (g/gql-parse rt-nan) ((res/Err e) (equal e "graphql: input must be a string")) (_ nil)) "nan-err"))
+         (_ (assert-eq (match (g/gql-parse "\"desc\" schema @d { query: Q }\nextend schema @e\ntype T { f: String }")
+                         ((res/Ok d) (and (match (g/gql-print d) ((res/Ok _) t) (_ nil))
+                                          (match (g/gql-print-compact d) ((res/Ok _) t) (_ nil))))
+                         (_ nil)) "sdl-ok"))
+         (_ (assert-eq (match (g/gql-parse "\"bad\" query { a }") ((res/Err _) t) (_ nil)) "bad-desc-err"))
+         (_ (assert-eq (match (g/gql-parse "extend directive @d on FIELD") ((res/Err _) t) (_ nil)) "ext-dir-err")))
+    0))
+
+;; Entrypoint executing all Wave-8U differential, SWAR, carry-trap, chunk/window, O(1)-stack, and golden-digest checks.
+(def main () -> str
+  (let* ((_ (check-o1-stack))
+         (_ (check-r2-direct)))
+    (bind (dg cnt) (compute-golden)
+      (let* ((_ (assert-eq (fx= cnt 12442) (cat "expected exact 12442 cases, got " (str cnt))))
+             (_ (assert-eq (equal dg "a1f6a6900284940d45db60f9167f4ad3c938043d6d3871516aacac8bb04dd0e6")
+                           (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))
+        (cat "ALL_TESTS_PASSED " (str cnt) " cases DIGEST=" dg)))))
