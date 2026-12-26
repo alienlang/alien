@@ -148,7 +148,20 @@
          (cat "unexpected frame save (stp x29) in " sym))
         (t (mt-audit-frameless-syms od obj (cdr syms)))))))
 
-;; Audit `rt_w1d_eq_bytes_val` for non-empty AArch64 disassembly containing NEON `cmeq ... 16b` and `smaxv`.
+;; Match a mnemonic and operand fragment on the same decoded instruction line.
+(def- mt-has-insn-operand-p ((lines (list str)) (op str) (operand str)) -> bool
+  (mt-any-line-p lines (lambda ((ln str))
+    (and (mt-insn-line-p ln) (s/contains ln operand) (member op (s/split-ws ln))))))
+
+;; Match extraction to a scalar x register, not the MOV alias for insertion into a vector lane.
+(def- mt-has-lane-read-p ((lines (list str)) (lane str)) -> bool
+  (mt-any-line-p lines (lambda ((ln str))
+    (let* ((ts (s/split-ws ln)) (op (nth 2 ts)) (dst (nth 3 ts)) (src (nth 4 ts)))
+      (and (mt-insn-line-p ln) (or (equal op "mov") (equal op "umov"))
+           (stringp dst) (s/starts-with dst "x") (s/ends-with dst ",")
+           (stringp src) (s/starts-with src "v") (s/ends-with src lane))))))
+
+;; Audit the -O2 NEON XOR/OR comparison and both halves of its zero reduction.
 (def- mt-audit-neon-memeq ((od any) (obj str)) -> str !exec
   (let* ((r (sys-exec (list (car od) "-d" (cat (cdr od) "rt_w1d_eq_bytes_val") obj) ""))
          (out (nth 1 r))
@@ -156,10 +169,11 @@
     (cond
       ((not (fx= (nth 0 r) 0)) (cat "objdump failed for rt_w1d_eq_bytes_val: " (nth 2 r)))
       ((not (mt-disasm-has-insn-p out)) "empty disassembly (zero instructions) for rt_w1d_eq_bytes_val")
-      ((not (mt-any-line-p lines (lambda (ln) (and (s/contains ln "cmeq") (s/contains ln "16b")))))
-       "missing NEON 16B cmeq instruction in rt_w1d_eq_bytes_val")
-      ((not (mt-any-line-p lines (lambda (ln) (s/contains ln "smaxv"))))
-       "missing NEON smaxv instruction in rt_w1d_eq_bytes_val")
+      ((not (and (mt-has-insn-operand-p lines "eor" ".16b")
+                 (mt-has-insn-operand-p lines "orr" ".16b")))
+       "missing NEON 16B XOR/OR comparison in rt_w1d_eq_bytes_val")
+      ((not (and (mt-has-lane-read-p lines ".d[0]") (mt-has-lane-read-p lines ".d[1]")))
+       "missing two-lane NEON zero reduction in rt_w1d_eq_bytes_val")
       (t ""))))
 
 ;; Build Wave-11 scalar + memeq + LEB128/ZigZag Alien test source for x86-64/AArch64 parity.
@@ -304,7 +318,7 @@
                       (err-n (mt-audit-neon-memeq od a64-obj))
                       (sa (mt-check s0 "AArch64 LEB128/ZigZag & ffi-memeq leaves are 100% frameless (zero stp x29, zero bmi2_probe)"
                             (fx= (len err-f) 0) err-f)))
-                 (mt-check sa "AArch64 rt_w1d_eq_bytes_val emits NEON 16B cmeq + smaxv fastpath"
+                 (mt-check sa "AArch64 rt_w1d_eq_bytes_val emits NEON 16B XOR/OR + two-lane zero reduction"
                    (fx= (len err-n) 0) err-n))))
          (x64-host (mt-host-x64-p))
          (s2 (if (not x64-host)

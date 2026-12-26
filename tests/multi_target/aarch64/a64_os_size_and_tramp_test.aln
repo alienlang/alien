@@ -17,10 +17,12 @@
 ;;;   6. `rt_slab_pool` resides in `.bss` (`b`, zero `.data` bytes on disk) on both x86-64 and AArch64,
 ;;;      and live large-slab allocation/reuse works identically.
 
+(import elf :as elf)
+(import result :as r)
 (import str :as s)
 (import sh :as sh)
 (import runner_fixtures :only (count-substr-from))
-(import mt_test_helpers :only (disasm-fn-slice))
+(import mt_test_helpers :only (disasm-fn-slice rd-u32))
 
 ;; Print PASS or abort with a diagnostic.
 (def- os-chk ((name str) (ok bool)) -> bool (!io !try)
@@ -675,6 +677,31 @@
                    (str (car iwc)) " B loop=" (str (cdr iwc)) " vs O2=" (str (car io2)) " B loop=" (str (cdr io2)) ")")
         (and (fx> (car iwc) 0) (cdr iwc) (not (cdr io2)) (fx< (car iwc) (car io2)))))))
 
+;; Count the exact little-endian encoding of `str x16, [x28, #216]` at instruction boundaries.
+(def- os-mv-publish-loop ((b str) (p i64) (end i64) (acc i64)) -> i64
+  (if (fx> (fx+ p 4) end) acc
+    (os-mv-publish-loop b (fx+ p 4) end (if (fx= (rd-u32 b p) 4177555344) (fx+ acc 1) acc))))
+
+;; Sum the instruction count across file-backed executable PT_LOADs and check entry coverage.
+(def- os-mv-publish-segments ((b str) (ps (vec elf/ElfPhdr)) (i i64) (entry int) (found bool) (acc i64)) -> i64 (!io !try)
+  (if (fx>= i (vec-len ps))
+    (if found acc (error "MV fixture entry is not in an executable PT_LOAD"))
+    (let* ((p (vec-ref ps i)) (off (elf/elfphdr-offset p)) (size (elf/elfphdr-filesz p))
+           (va (elf/elfphdr-vaddr p)) (next (fx+ i 1)))
+      (if (and (fx= (elf/elfphdr-type p) 1) (fx= (fxand (elf/elfphdr-flags p) 1) 1) (fx> size 0))
+        (if (fx= (fxand off 3) 0)
+          (os-mv-publish-segments b ps next entry (or found (and (<= va entry) (< entry (+ va size))))
+            (os-mv-publish-loop b off (fx+ off size) acc))
+          (error "MV fixture executable PT_LOAD is not word-aligned"))
+        (os-mv-publish-segments b ps next entry found acc)))))
+
+;; Audit the same packed ELF that qemu runs. It has no section table for objdump -d.
+(def- os-mv-publish-count ((b str)) -> i64 (!io !try)
+  (match (elf/elf-parse b)
+    ((r/Err msg) (error (cat "MV fixture ELF: " msg)))
+    ((r/Ok file)
+     (os-mv-publish-segments b (elf/elffile-phdrs file) 0 (elf/elfehdr-entry (elf/elffile-ehdr file)) nil 0))))
+
 ;; Wave B1 AArch64 size & codegen regression guard:
 ;; 1) Multi-value Result framed epilogue tail-merging (7-arm Ok/Err collapses to <=4 MV pubs + live qemu parity).
 ;; 2) Live-r cset+cmp0+csel fusion, redundant duplicate cmp elision, MRS NZCV preservation, and ret-block dedup.
@@ -719,13 +746,9 @@
       (let ((out (s/trim (os-run (list qemu mv-elf)))))
         (os-chk (cat "AArch64 MV Result epilogue merge live parity (" out ")") (equal out "1,e1,e3,e6")))
       t)
-    (if (not (null objd))
-      (let* ((dm (os-run (list objd "-d" mv-elf)))
-             (mv-pubs (fx+ (count-substr-from dm "str\tx16, [x28, #0xd8]" 0 0)
-                           (count-substr-from dm "str\tx16, [x28, #216]" 0 0))))
-        (os-chk (cat "AArch64 7-arm MV Result parse-k merges MV epilogues (str x16,[x28,#216] count=" (str mv-pubs) " <= 4)")
-          (and (fx>= mv-pubs 1) (fx<= mv-pubs 4))))
-      t)
+    (let ((mv-pubs (os-mv-publish-count (read-file mv-elf))))
+      (os-chk (cat "AArch64 7-arm MV Result parse-k merges MV epilogues (str x16,[x28,#216] count=" (str mv-pubs) " <= 4)")
+        (and (fx>= mv-pubs 1) (fx<= mv-pubs 4))))
     (os-run (list alien "--target" "aarch64-none" "-O2" "--leaf-align" "4" "--file" "bench/alien_s/leaves.aln" "--out-obj" lv-obj))
     (if (not (null objd))
       (let* ((dl (os-run (list objd "-d" lv-obj)))

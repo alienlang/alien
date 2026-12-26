@@ -12,7 +12,7 @@
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (safe-home-exe))
-(import mt_test_helpers :only (report))
+(import mt_test_helpers :only (report wasi-short-write-imports-js))
 
 ;; Discover `node` on PATH or vetted `$HOME/bin`, rejecting invalid non-empty `ALIEN_NODE` overrides hard.
 (def- find-node () -> (? str) (!io !fs-ro !exec)
@@ -294,7 +294,8 @@
        "if (mode === '--o2' && (trailRet !== 0 || retCall === 0 || twRetCall === 0 || soDirectLd < 5)) { console.error('O2 AUDIT FAIL:', { trailRet, retCall, twRetCall, soDirectLd }); process.exit(2); }\n"
        "const mod = new WebAssembly.Module(bytes);\n"
        "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
-       "const inst = new WebAssembly.Instance(mod, wasi.getImportObject());\n"
+       (wasi-short-write-imports-js)
+       "const inst = new WebAssembly.Instance(mod, imports);\n"
        "const rc = wasi.start(inst);\n"
        "const memBytes = inst.exports.memory.buffer.byteLength;\n"
        "if (!(memBytes > 268435456)) { console.error('MEM PAGES AUDIT FAIL byteLength=' + memBytes); process.exit(2); }\n"
