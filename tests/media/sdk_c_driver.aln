@@ -63,9 +63,10 @@
 (extern-c amm-native-exif "amm_native_exif_orient" ((in c-ptr) (n i64) (e c-ptr) (cap i64)) -> i64)
 (extern-c amm-native-decode "amm_native_decode"
           ((in c-ptr) (n i64) (lim c-ptr) (ctx c-ptr) (meta c-ptr) (e c-ptr) (cap i64)) -> i64)
-(extern-c leaf-result "amm_s_result" ((kind i64) (raw i64) (ctx c-ptr) (n i64) (wire c-ptr) (m i64)) -> i64)
+(extern-c amm-host-alloc "amm_host_alloc" ((ctx c-ptr) (n i64)) -> c-ptr)
+(extern-c leaf-result "amm_s_result" ((kind i64) (raw i64) (own c-ptr) (n i64) (wire c-ptr) (m i64)) -> i64)
 (extern-c leaf-publish "amm_s_publish"
-  ((kind i64) (rc i64) (raw i64) (ctx c-ptr) (n i64) (wire c-ptr) (m i64) (out c-ptr) (sz i64)
+  ((kind i64) (rc i64) (raw i64) (own c-ptr) (n i64) (wire c-ptr) (m i64) (out c-ptr) (sz i64)
    (olen c-ptr) (osz i64) (err c-ptr) (cap i64)) -> i64)
 (extern-c c-usleep "usleep" ((us u32)) -> i32)
 (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
@@ -962,14 +963,14 @@
     (let ((m0 (b-msg 0)) (m1 (b-msg 1)) (m2 (b-msg 2)))
       (chk (and (not (equal m0 m1)) (not (equal m1 m2)) (not (equal m0 m2))) "s1 distinct TLS errors"))
     (chk (and (= (amm-shutdown) (e-ok)) (= (amm-shutdown) (e-ok))) "s1 double shutdown")
-    (chk (= (at (exif-call png (png-n)) 0) (e-shutdown)) "s1 post-shutdown")
+    (chk (and (= (at (exif-call png (png-n)) 0) (e-shutdown)) (equal (last-err) "amm: runtime is shut down")) "s1 post-shutdown")
     (free-all (list bad))))
 
 ;; One S1 slot: failing rc plus a non-empty diagnostic.
 (def- s1-tls-check ((i i64)) -> i64 (!io !ffi)
   (chk (and (not (= (b-rc i) 0)) (fx> (len (b-msg i)) 0)) (cat "s1 slot " (str i))))
 
-;; S2: two first-time callers race amm_shutdown while startup is held in AMM_LC_STARTING.
+;; S2: two first-time callers race two amm_shutdown calls while startup is held, so one shutdown waits for the other.
 (def- test-s2-starting-race ((png int)) -> i64 (!io !ffi)
   (progn
     (b-reset-sync)
@@ -978,15 +979,18 @@
     (b-wait-reached)
     (chk (= (b-spawn 1 (op-exif) png (png-n) 0) 0) "s2 spawn 1")
     (chk (= (b-spawn 2 (op-shutdown) 0 0 0) 0) "s2 spawn shutdown")
+    (chk (= (b-spawn 3 (op-shutdown) 0 0 0) 0) "s2 spawn second shutdown")
     (b-release-after-ms 5)
-    (join-all 0 3)
-    (chk (and (= (b-rc 2) (e-ok)) (rc-in 0 (e-ok) (e-shutdown)) (rc-in 1 (e-ok) (e-shutdown))) "s2 outcomes")))
+    (join-all 0 4)
+    (chk (and (= (b-rc 2) (e-ok)) (= (b-rc 3) (e-ok)) (rc-in 0 (e-ok) (e-shutdown)) (rc-in 1 (e-ok) (e-shutdown))) "s2 outcomes")))
 
 ;; S3/S4: forced pthread_create or amm_alien_lib_init startup failure traps permanently.
 (def- test-startup-fail ((png int) (flags i64)) -> i64 (!io !ffi)
   (progn
     (b-set-hooks flags)
-    (chk (= (at (exif-call png (png-n)) 0) (e-trapped)) "startup-fail first call")
+    (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped))
+              (equal (last-err) (if (= flags (hk-fail-init)) "amm: alien_lib_init failed" "amm: worker spawn failed")))
+         "startup-fail first call")
     (chk (and (= (amm-shutdown) (e-trapped)) (fx> (len (last-err)) 0)) "startup-fail shutdown")
     (chk (= (at (exif-call png (png-n)) 0) (e-trapped)) "startup-fail sticky")))
 
@@ -996,9 +1000,11 @@
     (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s4_td warm-up")
     (b-set-hooks (hk-fail-teardown))
     (chk (and (= (amm-shutdown) (e-trapped)) (has-sub (last-err) "teardown failed")) "s4_td shutdown")
-    (chk (= (amm-shutdown) (e-trapped)) "s4_td sticky")))
+    (chk (= (amm-shutdown) (e-trapped)) "s4_td sticky")
+    (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s4_td latches the trap")))
 
-;; S5: three queued callers race a recoverable trap and amm_shutdown during DRAINING.
+;; S5: three queued callers race a recoverable trap and amm_shutdown during DRAINING. Cancelling the shutdown caller must
+;; not interrupt it.
 (def- test-s5-trap-during-draining ((png int) (full bool)) -> i64 (!io !ffi)
   (progn
     (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s5 warm-up")
@@ -1008,9 +1014,10 @@
     (b-wait-reached)
     (chk (and (= (b-spawn 1 (op-exif) png (png-n) 0) 0) (= (b-spawn 2 (op-exif) png (png-n) 0) 0)
               (= (b-spawn 3 (op-shutdown) 0 0 0) 0)) "s5 spawn queued")
+    (chk (= (b-cancel 3) 0) "s5 cancel shutdown")
     (b-release-after-ms 10)
     (join-all 0 4)
-    (chk (and (= (b-rc 3) (e-trapped)) (fx> (len (b-msg 3)) 0) (= (b-rc 0) (e-trapped))
+    (chk (and (= (b-rc 3) (e-trapped)) (fx> (len (b-msg 3)) 0) (= (b-rc 0) (e-trapped)) (fx> (len (b-msg 0)) 0)
               (rc-in 1 (e-trapped) (e-shutdown)) (rc-in 2 (e-trapped) (e-shutdown))) "s5 outcomes")
     (s5-post-trap png)
     (if full (s5-post-trap-full png) 0)))
@@ -1043,7 +1050,8 @@
     (chk (= (amm-meta png (png-n) mt) (e-trapped)) "s5 meta trapped")
     (free-all (list pr reg bad mt))))
 
-;; S6: pthread_cancel of a caller blocked mid-command must not poison the worker.
+;; S6: pthread_cancel of a caller blocked mid-command must not poison the worker. Then a command traps while the worker keeps
+;; running: later commands must be refused before any shutdown, and the shutdown must still tear down cleanly.
 (def- test-s6-cancel-safety ((png int)) -> i64 (!io !ffi)
   (progn
     (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s6 warm-up")
@@ -1056,7 +1064,10 @@
     (join-all 0 1)
     (b-set-hooks -1)
     (chk (equal (exif-call png (png-n)) (list (e-ok) 1)) "s6 post-cancel exif")
-    (chk (= (amm-shutdown) (e-ok)) "s6 shutdown")))
+    (b-set-hooks (hk-trap-once))
+    (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (not (equal (last-err) "amm: runtime is trapped"))) "s6 trap")
+    (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s6 submit after trap")
+    (chk (and (= (amm-shutdown) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s6 shutdown")))
 
 ;; Little-endian 56-byte limits wire (6 x u64, auto_orient, max_output_bytes u32) for amm_native_decode.
 (def- s7-limits-wire () -> int (!io !ffi)
@@ -1107,22 +1118,54 @@
 
 ;; Distinguish a command's explicit -8 from a sticky runtime trap and reject mismatched ownership twice.
 (def- test-worker-result () -> i64 (!io !ffi)
-  (let* ((ctx (zalloc 48)) (wire (zalloc 32)) (out (img-new)) (err (zalloc 80)))
-    (chk (and (= (leaf-result 1 8 ctx 16 wire 32) 0) (= (leaf-result 1 9 ctx 16 wire 32) -1)
-              (= (leaf-result 2 -8 ctx 16 wire 32) 8) (= (leaf-result 2 0 ctx 16 wire 32) -1)
-              (= (leaf-result 2 -10 ctx 16 wire 32) -1)) "worker trap classification")
-    (ptr! ctx 0 err)
-    (u64! ctx 8 9)
+  (let* ((own (zalloc 48)) (wire (zalloc 32)) (out (img-new)) (err (zalloc 80))
+         (result (lambda ((kind i64) (raw i64)) -> i64 (leaf-result kind raw own 48 wire 32))))
+    (chk (and (= (result 1 8) 0) (= (result 1 9) -1) (= (result 2 -8) 8) (= (result 2 0) -1) (= (result 2 -10) -1)) "worker trap classification")
+    (ptr! own 0 err)
+    (u64! own 8 9)
     (u32! wire 20 9)
-    (chk (= (leaf-result 7 1 ctx 16 wire 32) 0) "worker exact image length")
+    (chk (= (result 7 1) 0) "worker exact image length")
     (u32! wire 20 8)
     (u32! out 24 999)
-    (chk (and (= (leaf-result 7 1 ctx 16 wire 32) -1)
-              (= (leaf-publish 7 0 1 ctx 16 wire 32 out 48 0 0 err 80) -8)
+    (chk (and (= (result 7 1) -1)
+              (= (leaf-publish 7 0 1 own 48 wire 32 out 48 0 0 err 80) -8)
               (= (img-data out) 0) (= (img-w out) 0) (= (u32@ out 0) 48)
               (equal (cstr err) "amm: internal image output length mismatch")) "worker rejects length drift")
-    (chk (= (leaf-result 8 1 ctx 48 wire 32) -1) "worker rejects unexpected metadata ownership")
-    (free-all (list ctx wire out err))))
+    (chk (= (result 8 1) -1) "worker rejects unexpected metadata ownership")
+    (free-all (list own wire out err))))
+
+;; The exported allocator callback keeps its 16-byte {pointer, length} context: one allocation, never a second.
+(def- test-host-alloc () -> i64 (!io !ffi)
+  (let* ((ctx (zalloc 16)) (p (amm-host-alloc ctx 5)))
+    (chk (and (not (= p 0)) (= (ptr@ ctx 0) p) (= (u64@ ctx 8) 5) (= (amm-host-alloc ctx 5) 0) (= (amm-host-alloc 0 5) 0))
+         "amm_host_alloc context")
+    (free-all (list p ctx))))
+
+;; Leaves a known diagnostic in this thread's amm_last_error() text and returns its address.
+(def- fresh-error ((png int)) -> int (!io !ffi)
+  (progn (chk (= (amm-exif png (png-n) 0) (e-arg)) "fresh diagnostic") (amm-last-error)))
+
+;; amm_last_error() is readable input like any other: commands must see it unchanged until they have read it, so results
+;; must equal those from a private copy, down to the pixels, file bytes and diagnostics.
+(def- test-diagnostic-as-input ((png int) (prof i64)) -> i64 (!io !ffi)
+  (let* ((n 24) (copy (dup-buf (fresh-error png) n)) (img (img-new))
+         (rc (amm-decode copy n 0 img)) (text (last-err))
+         (ori (zalloc 1)) (rc-exif (amm-exif copy n ori)) (text-exif (last-err)))
+    (chk (and (= (amm-decode (fresh-error png) n 0 img) rc) (equal (last-err) text)) "decode of the diagnostic")
+    (chk (and (= (amm-exif (fresh-error png) n ori) rc-exif) (equal (last-err) text-exif)) "exif of the diagnostic")
+    (if (fx>= prof 1)
+      (let* ((a (zalloc 16)) (b (zalloc 16))
+             (f (enc copy 6 2 1 (pix-rgb) (fmt-png) 75 0)) (g (enc (fresh-error png) 6 2 1 (pix-rgb) (fmt-png) 75 0)))
+        (chk (= (amm-nv21 copy 6 2 2 2 2 2 2 0 1 a 16) (e-ok)) "nv21 from a copy")
+        (chk (= (amm-nv21 (fresh-error png) 6 2 2 2 2 2 2 0 1 b 16) (e-ok)) "nv21 from the diagnostic")
+        (chk (mem-eq a b 16) "nv21 pixels from the diagnostic")
+        (chk (and (= (at f 0) (e-ok)) (= (at g 0) (e-ok)) (= (at f 2) (at g 2)) (ffi-memeq (at f 1) 0 (at g 1) 0 (at f 2)))
+             "encoded bytes from the diagnostic")
+        (amm-buffer-free (at f 1))
+        (amm-buffer-free (at g 1))
+        (free-all (list a b)))
+      0)
+    (free-all (list copy img ori))))
 
 ;; Match exact caller TLS strings and preserve the distinction between early and deferred output reset.
 (def- test-admission-errors ((png int) (prof i64)) -> i64 (!io !ffi)
@@ -1141,6 +1184,8 @@
 (def- run-default ((png int) (vp8 int) (prof i64) (testing bool)) -> i64 (!io !ffi)
   (progn
     (test-worker-result)
+    (test-host-alloc)
+    (test-diagnostic-as-input png prof)
     (test-admission-errors png prof)
     (test-abi-and-validation png vp8)
     (let ((psm (if (fx= prof 0) (progn (test-profile-decode-only png) 0)

@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/media/core_leaf_s_test.aln -- 7-target binary audit, AArch64 x18/x28 disassembly check,
 ;;; C99/C11 checks of the generated amm_leaf_s.h, shared-library 0 JUMP_SLOT + hidden-visibility check, and
-;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_core_leaf_s.aln` (Wave 3D).
+;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_core_leaf_s.aln` (Wave 3D). Also checks every public field of
+;;; amm_core.h against the record layouts the compiler states for the leaf, and explores every lifecycle schedule with
+;;; sdk_lifecycle_driver.aln.
 
 (import sh :as sh)
 (import str :as s)
@@ -428,14 +430,14 @@
     "  CHK(amm_s_copy_cstr(cb, 6, (const uint8_t *)\"abcdefghi\") == 5 && strcmp((char *)cb, \"abcde\") == 0, 10);\n"
     "  /* lim_span (ASan-checked 4-byte allocation!) & load_pack_limits */\n"
     "  uint32_t *short_lim = (uint32_t *)malloc(sizeof(uint32_t)); *short_lim = 4u;\n"
-    "  CHK(amm_s_lim_span(NULL) == 0 && amm_s_lim_span(short_lim) == 4, 11);\n"
+    "  CHK(amm_s_lim_span(NULL, 48) == 0 && amm_s_lim_span((const uint8_t *)short_lim, 48) == 4, 11);\n"
     "  uint8_t wire[56];\n"
     "  CHK(amm_s_load_pack_limits((const uint8_t *)short_lim, 4, wire, 56) == 0, 12);\n"
     "  free(short_lim);\n"
     "  CHK(amm_s_load_pack_limits(NULL, 0, wire, 56) == 67108864, 13);\n"
     "  CHK(ru64(wire+0)==16384u && ru64(wire+16)==16777216u && ru64(wire+24)==67108864u && ru32(wire+48)==1u && ru32(wire+52)==67108864u, 14);\n"
     "  AmmLimits lim; CHK(amm_s_limits_default((uint8_t *)&lim, sizeof(lim)) == 1 && lim.struct_size == 48u && lim.auto_orient == 1u, 15);\n"
-    "  CHK(amm_s_lim_span((const uint32_t *)(const void *)&lim) == 48, 16);\n"
+    "  CHK(amm_s_lim_span((const uint8_t *)&lim, 48) == 48, 16);\n"
     "  lim.max_input_bytes = 1234u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 1234, 17);\n"
     "  lim.max_input_bytes = 134217728u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 67108864, 18);\n"
     "  lim.max_pixels = (UINT64_C(1) << 60); CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 0, 19);\n"
@@ -486,7 +488,7 @@
     "  CHK(amm_s_check_thumb_dims(1, 65535) == 1 && amm_s_check_thumb_dims(0, 8) == 0 && amm_s_check_thumb_dims(8, 65536) == 0, 52);\n"
     "  return 0;\n}\n\n"))
 
-;; Unit test C source part 3: contracts, unpacking, host alloc guards, rc/submit state machine, main.
+;; Unit test C source part 3: contracts, unpacking, host alloc guards, result texts, main.
 (def- unit-c-part3 () -> str
   (cat
     "static int test_unpack_and_contracts(void) {\n"
@@ -508,19 +510,24 @@
     "  CHK(amm_s_unpack_probe(pw, 32, (uint8_t *)&pr, sizeof(pr)) == 1 && pr.format==4u && pr.width==1920u && pr.height==1080u && pr.progressive==1u && pr.orientation==6u, 68);\n"
     "  /* Alloc/meta contracts & unpack_meta */\n"
     "  struct { uint8_t *buf; size_t len; } ac = { NULL, 0u };\n"
-    "  CHK(amm_s_host_alloc_ok((const uint8_t *)&ac, 16, 0) == 1 && amm_s_host_alloc_ok((const uint8_t *)&ac, 16, -1) == 0, 69);\n"
+    "#define ALLOC(c, slot, n) amm_s_host_alloc_ok((const uint8_t *)&(c), sizeof(c), (slot), (n))\n"
+    "  CHK(ALLOC(ac, 0, 0) == 1 && ALLOC(ac, 0, -1) == 0 && ALLOC(ac, 0, 268435456) == 1 && ALLOC(ac, 0, 268435457) == 0 && ALLOC(ac, 1, 16) == 0 && ALLOC(ac, -1, 16) == 0, 69);\n"
     "  ac.buf = &dummy; ac.len = 1228800u;\n"
-    "  CHK(amm_s_host_alloc_ok((const uint8_t *)&ac, 16, 16) == 0 && amm_s_out_contract_ok((const uint8_t *)&ac, 16, mw, 24) == 1, 70);\n"
+    "  CHK(ALLOC(ac, 0, 16) == 0 && amm_s_host_alloc_ok(NULL, 16, 0, 16) == 0 && amm_s_out_contract_ok((const uint8_t *)&ac, 16, mw, 24) == 1, 70);\n"
+    "  ac.len = 16u; CHK(amm_s_out_contract_ok((const uint8_t *)&ac, 16, mw, 24) == 0, 109);\n"
     "  struct { uint8_t *buf[3]; size_t len[3]; } mc = { { &dummy, NULL, &dummy }, { 16u, 0u, 12u } };\n"
     "  uint8_t mlw[16] = {0}; wu32(mlw+0, 16u); wu32(mlw+4, 0u); wu32(mlw+8, 12u);\n"
-    "  CHK(amm_s_host_alloc_meta_ok((const uint8_t *)&mc, 48, 1, 26) == 1 && amm_s_host_alloc_meta_ok((const uint8_t *)&mc, 48, 0, 16) == 0, 71);\n"
+    "  CHK(ALLOC(mc, 1, 26) == 1 && ALLOC(mc, 1, 268435457) == 0 && ALLOC(mc, 1, 0) == 0 && ALLOC(mc, 0, 16) == 0 && ALLOC(mc, 2, 16) == 0 && ALLOC(mc, 3, 16) == 0 && ALLOC(mc, -1, 16) == 0 && amm_s_host_alloc_ok((const uint8_t *)&mc, 47, 1, 26) == 0, 71);\n"
     "  CHK(amm_s_unpack_meta((const uint8_t *)&mc, 48, mlw, 16, (uint8_t *)&mt, sizeof(mt)) == 1, 72);\n"
     "  CHK(mt.icc_data==&dummy && mt.icc_len==16u && mt.exif_data==NULL && mt.exif_len==0u && mt.xmp_data==&dummy && mt.xmp_len==12u, 73);\n"
     "  wu32(mlw+8, 13u); CHK(amm_s_check_meta_contract((const uint8_t *)&mc, 48, mlw, 16) == 0, 74);\n"
-    "  /* classify_raw_rc & submit_action & shutdown_action & validate_simple_op */\n"
+    "  /* classify_raw_rc & outcome & trap_text & validate_simple_op */\n"
     "  CHK(amm_s_classify_raw_rc(1, 1) == 0 && amm_s_classify_raw_rc(1, 0) == -1 && amm_s_classify_raw_rc(-4, 0) == 4 && amm_s_classify_raw_rc(-10, 0) == -1, 75);\n"
-    "  CHK(amm_s_submit_action(2, 1, 0) == -8 && amm_s_submit_action(3, 0, 0) == -9 && amm_s_submit_action(0, 0, 0) == 2 && amm_s_submit_action(2, 0, 1) == 1 && amm_s_submit_action(2, 0, 0) == 0, 76);\n"
-    "  CHK(amm_s_shutdown_action(0)==0 && amm_s_shutdown_action(1)==1 && amm_s_shutdown_action(3)==2 && amm_s_shutdown_action(4)==3 && amm_s_shutdown_action(2)==4, 77);\n"
+    "  char t[600]; uint8_t *const tp = (uint8_t *)t;\n"
+    "#define SAYS(call, code, text) ((call) == (code) && strcmp(t, \"amm: \" text) == 0)\n"
+    "  CHK(SAYS(amm_s_outcome(1, tp, 512), 8, \"runtime is trapped\") && SAYS(amm_s_outcome(2, tp, 512), 9, \"runtime is shut down\") && SAYS(amm_s_outcome(3, tp, 512), 8, \"worker spawn failed\")\n"
+    "      && SAYS(amm_s_outcome(4, tp, 512), 8, \"alien_lib_init failed\") && amm_s_outcome(0, tp, 512) == 0 && t[0] == 0, 76);\n"
+    "  CHK(SAYS(amm_s_trap_text(tp, 512, NULL), 8, \"runtime trap\") && SAYS(amm_s_trap_text(tp, 512, (const uint8_t *)\"\"), 8, \"runtime trap\") && SAYS(amm_s_trap_text(tp, 512, (const uint8_t *)\"amm: x\"), 8, \"x\"), 77);\n"
     "  CHK(amm_s_validate_simple_op(100, 16, 108, 4, 64)==1 && amm_s_validate_simple_op(0, 16, 200, 4, 64)==2 && amm_s_validate_simple_op(100, 65, 200, 4, 64)==3 && amm_s_validate_simple_op(100, 64, 200, 4, 64)==0, 78);\n"
     "  return 0;\n}\n\n"
     "static int test_tiff_teardown_and_jni(void) {\n"
@@ -592,8 +599,54 @@
     "  printf(\"[OK] core_leaf_s_test (unit + boundary + overflow + overlap + generated header)\\n\");\n"
     "  return 0;\n}\n"))
 
+;; Public C record that a generated layout name describes, or "" for records that never leave amm_core.c.
+(def- public-record ((name str)) -> str
+  (cond ((equal name "ammlimits") "AmmLimits") ((equal name "ammimage") "AmmImage") ((equal name "ammprobe") "AmmProbe")
+        ((equal name "ammmeta") "AmmMeta") (t "")))
+
+;; Turn the generated `typedef struct` bodies into C assertions on the public records: offset and width of every field.
+(def- layout-asserts ((lines (list str)) (rec str) (gen str) (n i64) (acc str)) -> (values i64 str)
+  (if (null lines)
+    (values n acc)
+    (let* ((cols (s/split-ws (car lines))) (nc (len cols)))
+      (cond
+        ((and (fx= nc 4) (equal (at cols 0) "typedef") (equal (at cols 1) "struct"))
+         (layout-asserts (cdr lines) (public-record (at cols 2)) (at cols 2) n acc))
+        ((and (fx= nc 2) (equal (at cols 0) "}")) (layout-asserts (cdr lines) "" "" n acc))
+        ((and (fx= nc 2) (fx> (len rec) 0))
+         (let ((f (s/replace-all (at cols 1) ";" "")))
+           (layout-asserts (cdr lines) rec gen (fx+ n 1)
+                           (cat acc "_Static_assert(offsetof(" rec ", " f ") == " gen "_OFF_" f " && sizeof(((" rec " *)0)->" f
+                                ") == sizeof(" (at cols 0) "), \"" rec "." f "\");\n"))))
+        (t (layout-asserts (cdr lines) rec gen n acc))))))
+
+;; Check amm_core.h against the layouts the leaf really uses, so a moved, resized or reordered public field cannot build.
+(def- check-layouts ((alien str) (src str) (cc str) (root str) (wd str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((hdr (sh/path-join wd "amm_layouts.h"))
+         (g (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "--caps" "none" "--emit-struct-defs"
+                               "--emit-header" hdr "--file" src "--out-obj" (sh/path-join wd "amm_layouts.o")) "")))
+    (bind (n asserts) (layout-asserts (if (fx= (at g 0) 0) (s/split-lines (read-file hdr)) nil) "" "" 0 "")
+      (let ((c (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-I"
+                                  (sh/path-join root "ext/media_mobile/core") "-x" "c" "-")
+                            (cat "#include \"amm_core.h\"\n#include \"" hdr "\"\n" asserts))))
+        (if (and (fx= n 34) (fx= (at c 0) 0))
+          (progn (print "[OK] core_leaf_s_test (34 public record fields match the leaf layouts)") 0)
+          (progn (print-err (cat "[FAIL] amm_core.h layout (" (str n) " fields, expected 34):\n" (at g 2) (at c 2))) -1))))))
+
+;; Explore every schedule of the worker lifecycle against this leaf object.
+(def- check-lifecycle ((alien str) (cc str) (root str) (wd str) (tgt str) (obj str)) -> i64 (!io !exec)
+  (let* ((o (sh/path-join wd "sdk_lifecycle_driver.o")) (bin (sh/path-join wd "sdk_lifecycle_driver"))
+         (b (sh/exec-cmd (list alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt "--lib-dir"
+                               (sh/path-join root "lib") "--file" (sh/path-join root "tests/media/sdk_lifecycle_driver.aln")
+                               "--out-obj" o) ""))
+         (c (if (fx= (at b 0) 0) (sh/exec-cmd (list cc o obj "-lm" "-lpthread" "-o" bin) "") b))
+         (e (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") c)))
+    (if (and (fx= (at e 0) 0) (s/starts-with (at e 1) "SDK_LIFECYCLE_OK worlds="))
+      (progn (print (cat "[OK] core_leaf_s_test (every lifecycle schedule: " (s/trim (at e 1)) ")")) 0)
+      (progn (print-err (cat "[FAIL] sdk_lifecycle_driver:\n" (at e 1) (at e 2))) -1))))
+
 ;; Run C99/C11 header checks, shared .so 0 JUMP_SLOT check, and O2 + ASan/UBSan + Valgrind unit runs.
-(def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-host-checks ((alien str) (leaf str) (root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((htgt (host-target)))
     (if (equal htgt "")
       (progn (print "[SKIP] core_leaf_s_test (host C11 checks): unsupported host target") 1)
@@ -604,7 +657,9 @@
                (_ (write-amm-stubs stub))
                (_ (write-file (sh/path-join wd "jni.h") (mj/mock-jni-header)))
                (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
-               (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd stub obj) -1))
+               (r-lay (if (fx= (at c99 0) 0) (check-layouts alien leaf cc root wd htgt) -1))
+               (r-lc (if (fx= r-lay 0) (check-lifecycle alien cc root wd htgt obj) -1))
+               (r-so (if (fx= r-lc 0) (check-shared-visibility cc root wd stub obj) -1))
                (r-pn0 (if (fx>= r-so 0) (check-prot-none-precedence cc root wd stub obj "0") -1))
                (r-pn1 (if (fx= r-pn0 0) (check-prot-none-precedence cc root wd stub obj "1") -1))
                (_ (if (fx= r-pn1 0) (print "[OK] core_leaf_s_test (PROT_NONE limits + overlap precedence p0+p1)") nil))
@@ -660,7 +715,7 @@
   (let* ((hdr (sh/path-join wd "amm_leaf_s.h"))
          (s1 (run-target-specs alien src wd hdr opt nm lnm specs t 0))
          (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
-         (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+         (s3 (if (fx>= s2 0) (run-host-checks alien src root wd hdr) -1)))
     (if (fx< s3 0) -1 (fx+ s1 (fx+ s2 s3)))))
 
 ;; Entry point: verify 7 targets, AArch64 disasm hygiene, the generated C header, 0 JUMP_SLOT, ASan/UBSan, Valgrind.

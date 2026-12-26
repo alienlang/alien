@@ -235,6 +235,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   sequences are unchanged. In Callgrind runs of 8 warm-up and 40 sampled frames, the timed regions of `w1` to `w5` ran at
   most 0.2% more instructions. A frame at the bottom of the `w3` list, which does almost no work, ran up to 0.73% more.
   The touch suite now self-checks the drivers with injected engine faults.
+- **Mobile Media core:** Move every worker lifecycle decision and the public record layouts from `amm_core.c` to Typed Alien-S, and add a test that explores every schedule of submit, startup, trap, drain and shutdown.
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity
