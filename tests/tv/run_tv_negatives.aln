@@ -435,6 +435,17 @@
       (progn (print (cat "[PASS Gate B] positive 200-cycle EH recovery ($ssp/$fp/$g_tsb) + 4/4 type-preserving runtime-premise mutations verified (" (s/trim (at rn 1)) ")")) t)
       (progn (print-err (cat "[FAIL Gate B] rc=" (str (at rn 0)) " " (at rn 2) (at rn 1))) nil))))
 
+;; Shell text that copies the library into `dst`/lib: root modules, the shared lookup, the marker and every topic folder.
+(def- copy-lib-cmd ((root str) (dst str)) -> str
+  (cat "cp '" root "/lib/'*.aln '" dst "/lib/' && cp -R '" root "/lib/devtools' '" root "/lib/TOPIC-FOLDERS' '" dst "/lib/' && "
+       "for d in '" root "/lib/'*_mods; do if [ -d \"$d\" ]; then cp -R \"$d\" '" dst "/lib/' || exit 1; fi; done"))
+
+;; The unmodified copy has to pass the closure check, or a rejection after a planted fault proves nothing.
+(def- require-clean-tcb ((tv str) (tag str)) -> nil (!io !exec)
+  (let ((r (sh/exec-cmd (list tv "--check-tcb-closure" "--strict") "")))
+    (if (fx= (at r 0) 0) (print (cat "[POS " tag "-clean] unmodified TCB copy accepted exit 0"))
+      (error (cat tag ": the unmodified TCB copy was rejected, so its faults prove nothing: " (at r 1) (at r 2))))))
+
 (def- run-round7-regressions ((root str) (td str) (lean-bin str) (olean-d str)) -> bool (!io !fs !exec !try)
   (let* ((alien-tv (sh/path-join root "build/alien-tv"))
          (alien-run (sh/path-join root "build/alien-run"))
@@ -450,12 +461,12 @@
          (_cpt (sh/exec-cmd (list "sh" "-c"
                  (cat "cp " root "/tools/tv/*.aln " tcb-d "/tools/tv/ && "
                       "cp " root "/bench/verify/*.aln " tcb-d "/bench/verify/ && "
-                      "cp " root "/lib/*.aln " tcb-d "/lib/ && mkdir " tcb-d "/lib/devtools && "
-                      "cp " root "/lib/devtools/mod_path.aln " tcb-d "/lib/devtools/")) ""))
+                      (copy-lib-cmd root tcb-d))) ""))
          (rv-p (sh/path-join tcb-d "bench/verify/run_verify.aln"))
          (rv-orig (read-file rv-p))
          (probe-p (sh/path-join tcb-d "bench/verify/r7_probe_mod.aln"))
          (sc-tv (sh/path-join tcb-d "build/alien-tv"))
+         (_pos7 (require-clean-tcb sc-tv "R7-M1"))
          ;; (a) Multiline unresolved import -> MUST exit 1!
          (_wml1 (write-file rv-p (cat rv-orig "\n(import\n  r7_probe_mod)\n")))
          (rml1 (sh/exec-cmd (list sc-tv "--check-tcb-closure" "--strict") ""))
@@ -646,6 +657,8 @@
          (tcb-d (sh/path-join td "r7_tcb")) (rv-p (sh/path-join tcb-d "bench/verify/run_verify.aln"))
          (rv-orig (read-file (sh/path-join root "bench/verify/run_verify.aln")))
          (sc-tv (sh/path-join tcb-d "build/alien-tv"))
+         (_wi0 (write-file rv-p rv-orig))
+         (_pos8 (require-clean-tcb sc-tv "R8-PC-M2"))
          (_wi1 (write-file rv-p (cat rv-orig "\n(import str :as)\n")))
          (ri1 (sh/exec-cmd (list sc-tv "--check-tcb-closure" "--strict") ""))
          (_ci1 (if (fx= (at ri1 0) 1) (print "[KILL R8-PC-M2a-miss-as] missing :as operand rejected exit 1") (error "R8-PC-M2a escaped")))
@@ -767,9 +780,10 @@
                        "cp '" alien-tv "' '" sym-repo "/build/alien-tv' && touch '" sym-repo "/build/alien' && "
                        "cp -r '" root "/tools/tv' '" sym-repo "/tools/tv' && "
                        "cp -r '" root "/bench/verify' '" sym-repo "/bench/verify' && "
-                       "cp '" root "/lib/'*.aln '" sym-repo "/lib/' && "
-                       "mkdir '" sym-repo "/lib/devtools' && cp '" root "/lib/devtools/mod_path.aln' '" sym-repo "/lib/devtools/' && "
-                       "cp '" sym-repo "/lib/str.aln' '" sym-repo "/src/str.aln' && "
+                       (copy-lib-cmd root sym-repo))) ""))
+         (_pos9 (require-clean-tcb (sh/path-join sym-repo "build/alien-tv") "R9-PC-M1"))
+         (_csyml (sh/exec-cmd (list "sh" "-c"
+                  (cat "cp '" sym-repo "/lib/str.aln' '" sym-repo "/src/str.aln' && "
                        "rm -f '" sym-repo "/lib/str.aln' && ln -s ../src/str.aln '" sym-repo "/lib/str.aln'")) ""))
          (rsym (sh/exec-cmd (list (sh/path-join sym-repo "build/alien-tv") "--check-tcb-closure" "--strict") ""))
          (_csym2 (if (fx= (at rsym 0) 1)

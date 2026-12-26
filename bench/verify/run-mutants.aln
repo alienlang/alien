@@ -345,9 +345,10 @@
     (and (fx= (at res 0) 2) (fx>= (string-find (at res 2) reason 0) 0))))
 
 ;; Build a minimal DNS checkout with real imports so unrelated missing inputs cannot mask a link.
-(def- copy-fixture ((root str) (files (list str))) -> bool (!fs-ro !exec !try)
-  (or (null files) (and (suite-file? (car files)) (sh/cp-file (car files) (sh/path-join root (car files)))
-                        (copy-fixture root (cdr files)))))
+(def- copy-fixture ((root str) (files (list str))) -> bool (!fs !exec !try)
+  (or (null files) (let ((dst (sh/path-join root (car files))))
+                     (and (suite-file? (car files)) (sh/mkdir-p (sh/dirname dst)) (sh/cp-file (car files) dst)
+                          (copy-fixture root (cdr files))))))
 
 ;; Link from a private fixture to a real input. Never move or overwrite a checkout file.
 (def- link-fixture ((root str) (path str)) -> bool (!fs-ro !exec)
@@ -359,7 +360,7 @@
     (and (sh/mkdir-p (cat root "/bench/verify/dns_checked")) (sh/mkdir-p (cat root "/lib"))
          (copy-fixture root (list "bench/verify/dns_checked/mutants.sexp" "bench/verify/dns_checked/dns_roots.txt"
                                   "bench/verify/dns_checked/DnsCheckedProof.lean" "bench/verify/AlienPrelude.lean"
-                                  "bench/verify/AlienTypedPrelude.lean" "lib/dns_checked.aln" "lib/result.aln"))
+                                  "bench/verify/AlienTypedPrelude.lean" "lib/TOPIC-FOLDERS" "lib/dns_checked.aln" "lib/result.aln"))
          (link-fixture root simp) (link-fixture root emit)
          (rejects-path? root "dns" "missing or linked AlienSimp.lean")
          (sys-unlink (sh/path-join root simp)) (copy-fixture root (list simp))
@@ -372,6 +373,7 @@
     (and (suite-file? manifest) (suite-file? fuzz)
          (sh/mkdir-p (sh/path-join root dir)) (rejects-path? root "bmp" "missing or unreadable manifest")
          (link-fixture root manifest) (rejects-path? root "bmp" linked) (sys-unlink dst) (sh/cp-file manifest dst)
+         (copy-fixture root (list "lib/TOPIC-FOLDERS" "lib/bmp_checked.aln"))
          (link-fixture root fuzz) (rejects-path? root "bmp" "missing or linked fuzz.aln")
          (sh/mkdir-p (cat root "/other")) (link-fixture (cat root "/other") "bench")
          (rejects-path? (cat root "/other") "bmp" linked) (test-imports root))))
