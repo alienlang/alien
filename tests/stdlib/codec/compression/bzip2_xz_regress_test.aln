@@ -2,6 +2,7 @@
 (import compress.bzip2 :as bz)
 (import compress.bzip2_rle :as bzr)
 (import compress.xz :as xz)
+(import compress.xz_wire :as xw)
 (import compress.lzma :as lz)
 (import compress.lzma_encode :as lze)
 (import compress.codec_limits :as lim)
@@ -223,6 +224,28 @@
                   ((fx>= (len bw) 52000) "ERR:no-matches")
                   (t "AT256M_OK")))))))))
 
+;; Pure --caps none 2 x 32 MiB oversized-block XZ parity check invoked via --file-arg from run_bzip2_xz_oracle.aln (GPT R3 H1).
+;; Verifies BOTH valid 64 MiB stream and final-block CRC64 flipped stream match scalar bit-for-bit and error-for-error at T=1/4/16.
+(def decode-xz-oversized ((wire str)) -> str
+  (let* ((dlim (lim/default-limits))
+         (n (len wire))
+         (bsize (if (fx>= n 24) (bytes-u32-at wire (fx- n 8)) 0))
+         (idx-sz (fxshl (fx+ bsize 1) 2))
+         (crc-byte (fx- (fx- (fx- n 12) idx-sz) 1))
+         (bad-wire (if (fx> crc-byte 12) (xor-byte-at wire crc-byte 1) wire))
+         (seq-ok (xz/xz-decode-opts wire dlim))
+         (seq-bad (xz/xz-decode-opts bad-wire dlim))
+         (ok-len (match seq-ok ((res/Ok d) (len d)) ((res/Err _) -1)))
+         (ts (list 1 4 16)))
+    (cond
+      ((not (fx= ok-len 67108864)) (cat "ERR:ok-len=" (str ok-len)))
+      ((not (equal seq-bad (res/Err "xz: block check mismatch"))) "ERR:seq-bad")
+      ((not (all-threads-eq? ts seq-ok (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par wire dlim th))))
+       "ERR:par-ok-mismatch")
+      ((not (all-threads-eq? ts seq-bad (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par bad-wire dlim th))))
+       "ERR:par-bad-mismatch")
+      (t "XZ_OVERSIZED_2X32M_OK"))))
+
 ;; Pins O(1) call-stack depth on Wasm32 --wasm-compact --wasm-no-tail-call across 64 LZMA1 ring wraps, dict-reset flat XZ, and 31-block XZ.
 (def- check-o1-stack-wraps () -> bool
   (let* ((s (stress-payload 0 18000 305419896 (strbuf-new 32768)))
@@ -236,10 +259,453 @@
          (roundtrip 1 (xz/xz-encode-opts ring64 4 0 262144 def-lim) ring64)
          (roundtrip 1 (xz/xz-encode-opts multi-blk 4 8 4096 def-lim) multi-blk))))
 
+;; Checks Result equality across T=1,2,3,4,8,16 against an expected Result.
+(def- all-threads-eq? ((ts (list i64)) (want (res/Result str str)) (f (fn (i64) (res/Result str str)))) -> bool
+  (if (null ts) t
+    (and (equal (funcall f (car ts)) want)
+         (all-threads-eq? (cdr ts) want f))))
+
+;; Patches one byte inside s at index idx with XOR mask m.
+(def- xor-byte-at ((s str) (idx i64) (m i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) m)) (sub s (fx+ idx 1) (len s))))
+
+;; Finds the k-th occurrence (0-indexed) of 6-byte needle inside s starting at pos, or -1.
+(def- find-kth ((s str) (pat str) (pos i64) (k i64)) -> i64
+  (let ((hit (string-find s pat pos)))
+    (cond ((fx< hit 0) -1) ((fx= k 0) hit) (t (find-kth s pat (fx+ hit 1) (fx- k 1))))))
+
+;; Verifies parallel Bzip2 encode/decode parity (T=1,2,3,4,8,16), RLE1 boundaries, concatenated streams,
+;; false-positive magic resilience, exact first-error order, limits, and nested pmap-vec safety.
+(def- check-bzip2-par () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         (slim (lim/make-codeclimits 67108864 67108864 4096))
+         (s0 "")
+         (s1 (b/repeat-pattern "hello-bzip2-par-0123456789!" 5000))
+         (s-runs (cat (b/repeat-byte 65 258) (b/repeat-byte 66 259) (b/repeat-byte 67 512)
+                      (b/repeat-pattern "ABCD0123456789" 10000)))
+         ;; Include literal bytes 0x314159265359 (bzip2 block magic) inside plaintext.
+         (magic-lit (cat (bytes-byte 49) (bytes-byte 65) (bytes-byte 89)
+                         (bytes-byte 38) (bytes-byte 83) (bytes-byte 89)))
+         (s-multi (cat (stress-payload 0 12000 305419896 (strbuf-new 24000)) magic-lit
+                       (stress-payload 0 12000 987654321 (strbuf-new 24000))))
+         (seq-e0 (bz/bzip2-encode-opts s0 1 dlim))
+         (seq-e1 (bz/bzip2-encode-opts s1 1 slim))
+         (seq-er (bz/bzip2-encode-opts s-runs 1 slim))
+         (seq-em (bz/bzip2-encode-opts s-multi 1 slim))
+         (w1 (match seq-e1 ((res/Ok w) w) ((res/Err _) "")))
+         (wm (match seq-em ((res/Ok w) w) ((res/Err _) "")))
+         (wm2 (match (bz/bzip2-encode-opts s-runs 2 slim) ((res/Ok w) w) ((res/Err _) "")))
+         (concat-w (cat wm wm2 wm))
+         (concat-plain (cat s-multi s-runs s-multi))
+         (tight-lim (lim/make-codeclimits 1000 67108864 4096))
+         (seq-tight-e (bz/bzip2-encode-opts s-multi 1 tight-lim))
+         (seq-tight-d (bz/bzip2-decode-opts wm tight-lim))
+         ;; Build 4-member concatenated stream with corrupt member 1 CRC and corrupt member 3 header -> member 1 must win.
+         (m-ok (match (bz/bzip2-encode-opts (b/repeat-pattern "member-block-data-012345" 6000) 1 dlim)
+                 ((res/Ok w) w) ((res/Err _) "")))
+         (m-bad-crc (xor-byte-at m-ok 11 1))
+         (m-bad-hdr (xor-byte-at m-ok 2 1))
+         (err-stream (cat m-ok m-bad-crc m-ok m-bad-hdr))
+         (seq-err (bz/bzip2-decode-opts err-stream dlim))
+         ;; Nested pmap-vec safety check.
+         (nested-ok
+           (let ((resv (pmap-vec
+                         (lambda ((k i64)) -> bool
+                           (let ((ew (bz/bzip2-encode-opts-par s-multi 1 slim 4)))
+                             (and (equal ew seq-em)
+                                  (equal (bz/bzip2-decode-opts-par wm slim 4) (res/Ok s-multi)))))
+                         (vec 0 1 2 3))))
+             (and (vec-ref resv 0) (vec-ref resv 1) (vec-ref resv 2) (vec-ref resv 3)))))
+    (and (res/err-p (bz/bzip2-encode-par s1 0))
+         (res/err-p (bz/bzip2-encode-par s1 257))
+         (res/err-p (bz/bzip2-decode-par wm 0))
+         (res/err-p (bz/bzip2-decode-par wm 257))
+         (all-threads-eq? ts seq-e0 (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s0 1 dlim th)))
+         (all-threads-eq? ts seq-e1 (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s1 1 slim th)))
+         (all-threads-eq? ts seq-er (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s-runs 1 slim th)))
+         (all-threads-eq? ts seq-em (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s-multi 1 slim th)))
+         (all-threads-eq? ts seq-tight-e (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s-multi 1 tight-lim th)))
+         (all-threads-eq? ts (res/Ok s1) (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par w1 slim th)))
+         (all-threads-eq? ts (res/Ok s-multi) (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par wm slim th)))
+         (all-threads-eq? ts (res/Ok concat-plain) (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par concat-w slim th)))
+         (all-threads-eq? ts seq-tight-d (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par wm tight-lim th)))
+         (res/err-p seq-err)
+         (all-threads-eq? ts seq-err (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par err-stream dlim th)))
+         nested-ok)))
+
+;; Verifies parallel XZ encode/decode parity across all 4 Check IDs and T=1,2,3,4,8,16, concatenated padded streams,
+;; up-front bomb rejection, exact first-error order, truncated stream fallback, and nested pmap-vec safety.
+(def- check-xz-par () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         (s0 "")
+         (s1 (stress-payload 0 18000 305419896 (strbuf-new 36000)))
+         (seq-e0 (xz/xz-encode-opts s0 4 8 4096 dlim))
+         (seq-c0 (xz/xz-encode-opts s1 0 8 4096 dlim))
+         (seq-c1 (xz/xz-encode-opts s1 1 8 4096 dlim))
+         (seq-c4 (xz/xz-encode-opts s1 4 8 4096 dlim))
+         (seq-c10 (xz/xz-encode-opts s1 10 8 4096 dlim))
+         (w0 (match seq-e0 ((res/Ok w) w) ((res/Err _) "")))
+         (wc0 (match seq-c0 ((res/Ok w) w) ((res/Err _) "")))
+         (wc1 (match seq-c1 ((res/Ok w) w) ((res/Err _) "")))
+         (wc4 (match seq-c4 ((res/Ok w) w) ((res/Err _) "")))
+         (wc10 (match seq-c10 ((res/Ok w) w) ((res/Err _) "")))
+         (concat-pad (cat wc4 (bytes-u32 0) wc1 (bytes-u32 0) wc10))
+         (concat-want (cat s1 s1 s1))
+         ;; Corrupt member 1 check byte AND member 2 LZMA2 payload -> member 1 check mismatch must win across all T.
+         (b-chk (xor-byte-at wc1 (fx- (len wc1) 28) 1))
+         (b-pay (xor-byte-at wc4 28 128))
+         (err-cat (cat wc0 b-chk b-pay))
+         (seq-err (xz/xz-decode-opts err-cat dlim))
+         ;; Truncated stream (missing footer) -> delegates cleanly to sequential error.
+         (trunc-s (sub wc4 0 (fx- (len wc4) 10)))
+         (seq-trunc (xz/xz-decode-opts trunc-s dlim))
+         ;; Up-front Index bomb cap rejection across all T (rejects multi-block stream exceeding max-output-bytes).
+         (small-lim (lim/make-codeclimits 8000 67108864 67108864))
+         (bomb-t1 (xz/xz-decode-opts-par wc4 small-lim 1))
+         ;; Tight encode cap parity.
+         (enc-cap-lim (lim/make-codeclimits 200 67108864 67108864))
+         (seq-enc-cap (xz/xz-encode-opts s1 4 8 4096 enc-cap-lim))
+         (nested-ok
+           (let ((resv (pmap-vec
+                         (lambda ((k i64)) -> bool
+                           (and (equal (xz/xz-encode-opts-par s1 4 8 4096 dlim 4) seq-c4)
+                                (equal (xz/xz-decode-opts-par concat-pad dlim 4) (res/Ok concat-want))))
+                         (vec 0 1 2 3))))
+             (and (vec-ref resv 0) (vec-ref resv 1) (vec-ref resv 2) (vec-ref resv 3)))))
+    (and (res/err-p (xz/xz-encode-par s1 0))
+         (res/err-p (xz/xz-encode-par s1 257))
+         (res/err-p (xz/xz-decode-par wc4 0))
+         (res/err-p (xz/xz-decode-par wc4 257))
+         (equal (xz/xz-decode-par "" 4) (xz/xz-decode ""))
+         (all-threads-eq? ts seq-e0 (lambda ((th i64)) -> (res/Result str str) (xz/xz-encode-opts-par s0 4 8 4096 dlim th)))
+         (all-threads-eq? ts seq-c0 (lambda ((th i64)) -> (res/Result str str) (xz/xz-encode-opts-par s1 0 8 4096 dlim th)))
+         (all-threads-eq? ts seq-c1 (lambda ((th i64)) -> (res/Result str str) (xz/xz-encode-opts-par s1 1 8 4096 dlim th)))
+         (all-threads-eq? ts seq-c4 (lambda ((th i64)) -> (res/Result str str) (xz/xz-encode-opts-par s1 4 8 4096 dlim th)))
+         (all-threads-eq? ts seq-c10 (lambda ((th i64)) -> (res/Result str str) (xz/xz-encode-opts-par s1 10 8 4096 dlim th)))
+         (all-threads-eq? ts seq-enc-cap (lambda ((th i64)) -> (res/Result str str) (xz/xz-encode-opts-par s1 4 8 4096 enc-cap-lim th)))
+         (all-threads-eq? ts (res/Ok "") (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w0 dlim th)))
+         (all-threads-eq? ts (res/Ok s1) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par wc0 dlim th)))
+         (all-threads-eq? ts (res/Ok s1) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par wc1 dlim th)))
+         (all-threads-eq? ts (res/Ok s1) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par wc4 dlim th)))
+         (all-threads-eq? ts (res/Ok s1) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par wc10 dlim th)))
+         (all-threads-eq? ts (res/Ok concat-want) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par concat-pad dlim th)))
+         (res/err-p seq-err)
+         (all-threads-eq? ts seq-err (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par err-cat dlim th)))
+         (res/err-p seq-trunc)
+         (all-threads-eq? ts seq-trunc (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par trunc-s dlim th)))
+         (res/err-p bomb-t1)
+         (all-threads-eq? ts bomb-t1 (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par wc4 small-lim th)))
+         nested-ok)))
+
+;; Deterministic pseudo-random incompressible bytes of length n (for high-entropy Bzip2/XZ blocks).
+(def- prng-bytes ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+           (b0 (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b0 (fxshl b0 5)) 2147483647)))
+      (prng-bytes (fx- n 1) c (strbuf-push-byte! sb (fxand c 255))))))
+
+;; Forward Delta prefilter (distance dist in 1..256) so XZ Delta+LZMA2 blocks verify unfilter for dist=1 and dist>1.
+(def- delta-fwd ((s str) (i i64) (dist i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (let* ((v (byte s i))
+           (prev (if (fx< i dist) 0 (byte s (fx- i dist)))))
+      (delta-fwd s (fx+ i 1) dist (strbuf-push-byte! sb (fxand (fx- v prev) 255))))))
+
+;; Appends (unpadded . uncomp) VLI pairs onto sb.
+(def- append-xz-recs ((recs (list (pair i64 i64))) (sb !strbuf)) -> str
+  (if (null recs) (strbuf-to-str sb)
+    (let ((p (car recs)))
+      (append-xz-recs (cdr recs) (xw/append-vli (xw/append-vli sb (car p)) (cdr p))))))
+
+;; Builds a valid XZ stream header (12 bytes) for Check ID check.
+(def- make-xz-shdr ((check i64)) -> str
+  (let ((flags (cat (bytes-byte 0) (bytes-byte check))))
+    (cat (xw/magic) flags (bytes-u32 (xw/crc32 flags)))))
+
+;; Appends a valid XZ Index + Footer for Check ID check and (unpadded . uncomp) records onto prefix.
+(def- finish-xz-stream ((prefix str) (check i64) (recs (list (pair i64 i64)))) -> str
+  (let* ((flags (cat (bytes-byte 0) (bytes-byte check)))
+         ((l0 !strbuf) (xw/append-vli (strbuf-push-byte! (strbuf-new 32) 0) (length recs)))
+         (ledger (append-xz-recs recs l0))
+         (index (cat ledger (sub (bytes-u32 0) 0 (fxand (fx- 0 (len ledger)) 3))))
+         (idx (cat index (bytes-u32 (xw/crc32 index))))
+         (footer (cat (bytes-u32 (fx- (fxshr (len idx) 2) 1)) flags)))
+    (cat prefix idx (bytes-u32 (xw/crc32 footer)) footer "YZ")))
+
+;; Builds a canonical 2-block XZ CRC32 stream from two LZMA2-encoded blocks, returning (wire . (b0-end . b0-unpad)).
+(def- make-2blk-xz-crc32 ((s0 str) (s1 str)) -> (pair str (pair i64 i64))
+  (let* ((dlim (lim/default-limits))
+         (bhdr (let ((body (cat (bytes-u32 18939906) (bytes-u32 8)))) (cat body (bytes-u32 (xw/crc32 body)))))
+         (c0 (match (lze/lzma2-encode-opts s0 8 dlim) ((res/Ok c) c) ((res/Err _) "")))
+         (c1 (match (lze/lzma2-encode-opts s1 8 dlim) ((res/Ok c) c) ((res/Err _) "")))
+         (p0 (fxand (fx- 0 (len c0)) 3))
+         (p1 (fxand (fx- 0 (len c1)) 3))
+         (u0 (fx+ 16 (len c0)))
+         (u1 (fx+ 16 (len c1)))
+         (tab (xw/check-table 1))
+         (k0 (xw/checksum-range s0 0 (len s0) 1 tab))
+         (k1 (xw/checksum-range s1 0 (len s1) 1 tab))
+         (blk0 (cat bhdr c0 (sub (bytes-u32 0) 0 p0) k0))
+         (blk1 (cat bhdr c1 (sub (bytes-u32 0) 0 p1) k1))
+         (wire (finish-xz-stream (cat (make-xz-shdr 1) blk0 blk1) 1 (list (cons u0 (len s0)) (cons u1 (len s1))))))
+    (cons wire (cons (fx+ 12 (len blk0)) u0))))
+
+;; Builds a valid 2-block XZ Check=None (ID 0) stream with Delta(dist) + LZMA2(prop=8) prefilter.
+;; Using Check=None ensures breaking Delta unfilter in xz_par returns wrong bytes (Ok raw != Ok plain) rather than a Check error.
+(def- make-2blk-xz-delta ((s0 str) (s1 str) (dist i64)) -> str
+  (let* ((dlim (lim/default-limits))
+         ;; 16-byte Block Header: hb=3, flags=1 (2 filters), Delta(3,1,dist-1), LZMA2(33,1,8), 4 zero pad bytes, CRC32.
+         (hbody (cat (bytes-byte 3) (bytes-byte 1) (bytes-byte 3) (bytes-byte 1) (bytes-byte (fx- dist 1))
+                     (bytes-byte 33) (bytes-byte 1) (bytes-byte 8) (bytes-u32 0)))
+         (bhdr (cat hbody (bytes-u32 (xw/crc32 hbody))))
+         (c0 (match (lze/lzma2-encode-opts (delta-fwd s0 0 dist (strbuf-new (len s0))) 8 dlim) ((res/Ok c) c) ((res/Err _) "")))
+         (c1 (match (lze/lzma2-encode-opts (delta-fwd s1 0 dist (strbuf-new (len s1))) 8 dlim) ((res/Ok c) c) ((res/Err _) "")))
+         (p0 (fxand (fx- 0 (len c0)) 3))
+         (p1 (fxand (fx- 0 (len c1)) 3))
+         (u0 (fx+ 16 (len c0)))
+         (u1 (fx+ 16 (len c1)))
+         (blk0 (cat bhdr c0 (sub (bytes-u32 0) 0 p0)))
+         (blk1 (cat bhdr c1 (sub (bytes-u32 0) 0 p1))))
+    (finish-xz-stream (cat (make-xz-shdr 0) blk0 blk1) 0 (list (cons u0 (len s0)) (cons u1 (len s1))))))
+
+;; Checks xz-encode-opts-par parity across a list of output caps for all thread counts ts.
+(def- check-xz-caps-eq? ((s str) (check i64) (prop i64) (span i64) (caps (list i64)) (ts (list i64))) -> bool
+  (if (null caps) t
+    (let* ((opt (lim/make-codeclimits (car caps) 67108864 67108864))
+           (want (xz/xz-encode-opts s check prop span opt)))
+      (and (all-threads-eq? ts want (lambda ((th i64)) -> (res/Result str str)
+                                      (xz/xz-encode-opts-par s check prop span opt th)))
+           (check-xz-caps-eq? s check prop span (cdr caps) ts)))))
+
+;; Kills all 3 Bzip2 R2 mutants: main-path (n1>=16384) block CRC off, output-room check off,
+;; and >= 16,384 B compressed multi-block error-order stream exercising decode-waves.
+(def- check-bzip2-par-mutants () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         ;; Build a 26 KiB member (22 KiB high-entropy + 4 KiB 'A' runs -> n1 ~ 22,080 >= 16384 exercises cut12 paged
+         ;; main path, compressed wire ~ 22.5 KiB >= 16384 exercises decode-waves, and RLE1 expands 22.1K -> 26K so
+         ;; room=23000 passes bwt-lim=28750 and hits the exact output-room check in decode-one-cand/stitch-dec-wave!).
+         (big-p (cat (prng-bytes 22000 135792468 (strbuf-new 22000)) (b/repeat-byte 65 4000)))
+         (big-m (match (bz/bzip2-encode-opts big-p 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (big-2m (cat big-m big-m))
+         ;; Mutant 1 (main-path block CRC off): flip CRC byte at offset 11 of member 1 (passes member 0, hits member 1 CRC).
+         (big-bad-crc (cat big-m (xor-byte-at big-m 11 1)))
+         (seq-crc (bz/bzip2-decode-opts big-bad-crc dlim))
+         ;; Mutant 2 (output-room check off): max-output-bytes = 49000 -> member 1 room=23000, bwt-lim=28750 >= n1.
+         (room-lim (lim/make-codeclimits 49000 67108864 67108864))
+         (seq-room (bz/bzip2-decode-opts big-2m room-lim))
+         ;; Mutant 3 (>= 16384 B compressed multi-block error-order): member 1 bad CRC + member 3 bad header.
+         (big-err-order (cat big-m (xor-byte-at big-m 11 1) big-m (xor-byte-at big-m 2 1)))
+         (seq-order (bz/bzip2-decode-opts big-err-order dlim)))
+    (and (fx>= (len big-m) 16384)
+         (equal seq-crc (res/Err "bzip2: block CRC mismatch"))
+         (all-threads-eq? ts seq-crc (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par big-bad-crc dlim th)))
+         (equal seq-room (res/Err "bzip2: output exceeds limit"))
+         (all-threads-eq? ts seq-room (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par big-2m room-lim th)))
+         (equal seq-order (res/Err "bzip2: block CRC mismatch"))
+         (all-threads-eq? ts seq-order (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par big-err-order dlim th))))))
+
+;; Kills all 6 XZ R2 mutants (block Check off, block padding off, Index unpadded-size off, stream-header CRC off,
+;; dict cap off, Delta filter dropped) + Neon H2 16,424B cap + Opus H1 500KB near-cap + all 4 dual-error/forged-Index cases.
+(def- check-xz-par-mutants () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         ;; Pick s0 whose raw LZMA2 coded length has non-zero block padding (len(coded) mod 4 != 0).
+         (s0-a (prng-bytes 120 424242 (strbuf-new 120)))
+         (c0-a (match (lze/lzma2-encode-opts s0-a 8 dlim) ((res/Ok c) c) ((res/Err _) "")))
+         (s0 (if (fx= (fxand (len c0-a) 3) 0) (cat s0-a "X") s0-a))
+         (s1 (prng-bytes 125 999999 (strbuf-new 125)))
+         (m2 (make-2blk-xz-crc32 s0 s1))
+         (w2 (car m2))
+         (b0-end (car (cdr m2)))
+         (b0-unpad (cdr (cdr m2)))
+         (b0-pad (fxand (fx- 0 b0-unpad) 3))
+         ;; Mutant 1 (XZ block Check off): valid Header/Index/Footer, ONLY block 0's CRC32 Check byte flipped!
+         (w-bad-chk (xor-byte-at w2 (fx- b0-end 1) 1))
+         (seq-chk (xz/xz-decode-opts w-bad-chk dlim))
+         ;; Mutant 2 (XZ block padding off): valid Header/Index/Footer/Check, ONLY block 0's padding byte non-zero!
+         (w-bad-pad (xor-byte-at w2 (fx- b0-end 5) 1))
+         (seq-pad (xz/xz-decode-opts w-bad-pad dlim))
+         ;; Mutant 3 (XZ Index unpadded-size off): valid Index CRC/Footer with SAME padded block end, wrong unpadded!
+         (bad-u0 (if (fx= (fxand b0-unpad 3) 3) (fx- b0-unpad 1) (fx+ b0-unpad 1)))
+         (c1 (match (lze/lzma2-encode-opts s1 8 dlim) ((res/Ok c) c) ((res/Err _) "")))
+         (u1 (fx+ 16 (len c1)))
+         (blocks-end (fx+ b0-end (fxand (fx+ u1 3) -4)))
+         (w-bad-unpad (finish-xz-stream (sub w2 0 blocks-end) 1 (list (cons bad-u0 (len s0)) (cons u1 (len s1)))))
+         (seq-unpad (xz/xz-decode-opts w-bad-unpad dlim))
+         ;; Mutant 4 (XZ stream-header CRC off): valid Blocks/Index/Footer, ONLY stream header CRC byte 8 flipped!
+         (w-bad-shdr (xor-byte-at w2 8 1))
+         (seq-shdr (xz/xz-decode-opts w-bad-shdr dlim))
+         ;; Mutant 5 (XZ dict cap off): valid 2-block prop=12 (256 KiB dict) decoded under 64 KiB max-dict-bytes!
+         (w-bigd (match (xz/xz-encode-opts (cat s0 s1) 1 12 120 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (lim-64k (lim/make-codeclimits 67108864 65536 67108864))
+         (seq-bigd (xz/xz-decode-opts w-bigd lim-64k))
+         ;; Mutant 6 (XZ Delta filter dropped, dist=1) & Mutant 7 (Delta dist>1 broken, dist=7):
+         (w-delta (make-2blk-xz-delta s0 s1 1))
+         (w-delta7 (make-2blk-xz-delta s0 s1 7))
+         ;; Mutant 8 (block-header CRC check disabled -> kills disabling check-all-hdr-crcs):
+         ;; Valid Stream Header/Blocks/Index/Footer, ONLY Block 0 Header CRC32 byte at offset 20 flipped!
+         (w-bad-bhdr (xor-byte-at w2 20 1))
+         (seq-bhdr (xz/xz-decode-opts w-bad-bhdr dlim))
+         ;; Fix 3: Dual-error & forged-Index exact sequential error-string parity.
+         ;; (a) block 0 bad Check + block 1 bad Block Header -> block 0 Check error wins!
+         (w-m0 (match (xz/xz-encode-opts s0 1 8 128 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (w-m1 (match (xz/xz-encode-opts s1 1 8 128 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (w-m1-bigd (match (xz/xz-encode-opts s1 1 12 128 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (m0-bad-chk (xor-byte-at w-m0 (fx- (len w-m0) 25) 1))
+         (dual-hdr (cat m0-bad-chk (xor-byte-at w-m1 14 255)))
+         (seq-dual-hdr (xz/xz-decode-opts dual-hdr dlim))
+         ;; (b) block 0 bad Check + block 1 oversized dict -> block 0 Check error wins!
+         (dual-dict (cat m0-bad-chk w-m1-bigd))
+         (seq-dual-dict (xz/xz-decode-opts dual-dict lim-64k))
+         ;; (c) forged Index declaring huge uncomp on valid block -> exact sequential error!
+         (forged-idx (finish-xz-stream (sub w2 0 blocks-end) 1 (list (cons b0-unpad 99999999) (cons u1 (len s1)))))
+         (seq-forged (xz/xz-decode-opts forged-idx dlim))
+         ;; (d) tight max-output-bytes -> exact sequential "lzma2: output exceeds limit"!
+         (tight-lim (lim/make-codeclimits 150 67108864 67108864))
+         (seq-tight (xz/xz-decode-opts w2 tight-lim))
+         ;; Fix 2 (Neon H2): 16,424 B input at max-output-bytes = 16592 and around exact output length!
+         (s-neon (prng-bytes 16424 1234567 (strbuf-new 16424)))
+         (neon-len (match (xz/xz-encode-opts s-neon 1 8 4096 dlim) ((res/Ok w) (len w)) ((res/Err _) 0)))
+         (ok-neon (check-xz-caps-eq? s-neon 1 8 4096
+                                     (list (fx- neon-len 1) neon-len (fx+ neon-len 1) 16592) ts))
+         ;; Fix 2 (Opus H1): 500 KB [200K text, 200K noise, 100K text], check 1, prop 12, span 100000 near exact cap!
+         (t200 (b/repeat-pattern "opus-near-cap-text-0123456789abcdef\n" 200000))
+         (n200 (prng-bytes 200000 987654321 (strbuf-new 200000)))
+         (s-opus (cat t200 n200 (sub t200 0 100000)))
+         (opus-len (match (xz/xz-encode-opts s-opus 1 12 100000 dlim) ((res/Ok w) (len w)) ((res/Err _) 0)))
+         (ok-opus (check-xz-caps-eq? s-opus 1 12 100000
+                                     (list (fx- opus-len 2) (fx- opus-len 1) opus-len (fx+ opus-len 1) 299964 300014)
+                                     (list 1 2 4 8 16))))
+    (and (fx> b0-pad 0)
+         (equal seq-chk (res/Err "xz: block check mismatch"))
+         (all-threads-eq? ts seq-chk (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-bad-chk dlim th)))
+         (equal seq-pad (res/Err "xz: truncated check or invalid block padding"))
+         (all-threads-eq? ts seq-pad (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-bad-pad dlim th)))
+         (equal seq-unpad (res/Err "xz: index record or padding mismatch"))
+         (all-threads-eq? ts seq-unpad (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-bad-unpad dlim th)))
+         (equal seq-shdr (res/Err "xz: stream header CRC mismatch"))
+         (all-threads-eq? ts seq-shdr (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-bad-shdr dlim th)))
+         (equal seq-bigd (res/Err "xz: dictionary exceeds limit"))
+         (all-threads-eq? ts seq-bigd (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-bigd lim-64k th)))
+         (equal (xz/xz-decode-opts w-delta dlim) (res/Ok (cat s0 s1)))
+         (all-threads-eq? ts (res/Ok (cat s0 s1)) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-delta dlim th)))
+         (equal (xz/xz-decode-opts w-delta7 dlim) (res/Ok (cat s0 s1)))
+         (all-threads-eq? ts (res/Ok (cat s0 s1)) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-delta7 dlim th)))
+         (equal seq-bhdr (res/Err "xz: invalid block header or unsupported filter chain"))
+         (all-threads-eq? ts seq-bhdr (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-bad-bhdr dlim th)))
+         (equal seq-dual-hdr (res/Err "xz: block check mismatch"))
+         (all-threads-eq? ts seq-dual-hdr (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par dual-hdr dlim th)))
+         (equal seq-dual-dict (res/Err "xz: block check mismatch"))
+         (all-threads-eq? ts seq-dual-dict (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par dual-dict lim-64k th)))
+         (res/err-p seq-forged)
+         (all-threads-eq? ts seq-forged (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par forged-idx dlim th)))
+         (equal seq-tight (res/Err "lzma2: output exceeds limit"))
+         (all-threads-eq? ts seq-tight (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w2 tight-lim th)))
+         ok-neon
+         ok-opus)))
+
+;; Repeats string pat k times into sb.
+(def- rep-str-buf ((pat str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (rep-str-buf pat (fx- k 1) (strbuf-push-str! sb pat))))
+
+;; R3 Bzip2 tests: (1) valid stream mixing normal + oversized 2 MB run-heavy sparse block + 16 normal blocks at T=16
+;; (kills out-room fatal-error AND dropped decode-one-seq-step CRC update mutants); (2) tight-cap encode guard.
+(def- check-bzip2-par-r3 () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         (norm0 (prng-bytes 20000 31415926 (strbuf-new 20000)))
+         ;; 2,000,000 'A's compresses into ONE Bzip2 L1 block (~39.2K RLE1 bytes), exceeding 16-worker wcap (1.57 MB)!
+         (sparse (b/repeat-byte 65 2000000))
+         (norm-tail (prng-bytes 2048 27182818 (strbuf-new 2048)))
+         (m-norm0 (match (bz/bzip2-encode-opts norm0 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (m-sparse (match (bz/bzip2-encode-opts sparse 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (m-tail (match (bz/bzip2-encode-opts norm-tail 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         ;; Single 18-block stream (1 normal + 1 oversized 2 MB sparse + 16 normal) so take=16 (wcap=1.57 MB < 2.0 MB)
+         ;; hits st=3 decode-one-seq-step, resumes parallel waves, and EOS verifies combined stream CRC across all 18!
+         (blk100 (b/repeat-pattern "ab12cd34ef56gh78ij90kl!@mn#$op%^" 100000))
+         (mixed-src (cat blk100 sparse (rep-str-buf blk100 16 (strbuf-new 1600000))))
+         (mixed-1s (match (bz/bzip2-encode-opts-par mixed-src 1 dlim 8) ((res/Ok w) w) ((res/Err _) "")))
+         ;; Also concatenated members (normal + 2 MB sparse + 16 normal members).
+         (mixed-cat (cat m-norm0 m-sparse (rep-str-buf m-tail 16 (strbuf-new 40960))))
+         (mixed-cat-want (cat norm0 sparse (rep-str-buf norm-tail 16 (strbuf-new 32768))))
+         ;; Tight-cap Bzip2 encode guard (GPT M1: max-block-bytes=5, max-output-bytes=14 must delegate without OOM).
+         (tight-lim (lim/make-codeclimits 14 67108864 5))
+         (tight-seq (bz/bzip2-encode-opts norm0 9 tight-lim)))
+    (and (equal (bz/bzip2-decode-opts mixed-1s dlim) (res/Ok mixed-src))
+         (all-threads-eq? ts (res/Ok mixed-src)
+                          (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par mixed-1s dlim th)))
+         (equal (bz/bzip2-decode-opts mixed-cat dlim) (res/Ok mixed-cat-want))
+         (all-threads-eq? ts (res/Ok mixed-cat-want)
+                          (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par mixed-cat dlim th)))
+         (equal tight-seq (res/Err "bzip2: output exceeds limit"))
+         (all-threads-eq? ts tight-seq
+                          (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par norm0 9 tight-lim th))))))
+
+;; R3 XZ tests: (1) xz -6 (8 MiB dict, prop=22) & xz -9 (64 MiB dict, prop=28) multi-block parallel decode parity;
+;; (2) payload-level dual-error stream (passes walk+validate, fails inside decode-waves with different error than seq-fallback,
+;; killing returning parallel error without seq-fallback); (3) 4096 concatenated empty XZ members under max-output=0.
+(def- check-xz-par-r3 () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         (pat (b/repeat-pattern "xz-r3-dict8m-multiblock-0123456789abcdef\n" 65536))
+         (src4 (cat pat pat pat pat))
+         ;; Real xz -6 (prop=22 -> 8 MiB dict) and xz -9 (prop=28 -> 64 MiB dict) multi-block streams (4 x 64 KiB blocks).
+         (w-xz6 (match (xz/xz-encode-opts src4 4 22 65536 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (w-xz9 (match (xz/xz-encode-opts src4 4 28 65536 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         ;; Payload-level dual-error test:
+         ;; Block 0 valid (120 B, flags=0, no header unpacked size), Index lies iuc0=60 (< 120); Block 1 has flipped Check.
+         ;; walk-members-back + check-all-hdr-crcs + validate-all-jobs ALL PASS; decode-waves worker 0 fails with
+         ;; "lzma2: output exceeds limit", while seq-fallback decodes Block 0 (120 B) and hits Block 1 "xz: block check mismatch"!
+         (s0 (prng-bytes 120 555555 (strbuf-new 120)))
+         (s1 (prng-bytes 125 666666 (strbuf-new 125)))
+         (m2 (make-2blk-xz-crc32 s0 s1))
+         (w2 (car m2))
+         (b0-end (car (cdr m2)))
+         (b0-unpad (cdr (cdr m2)))
+         (c1 (match (lze/lzma2-encode-opts s1 8 dlim) ((res/Ok c) c) ((res/Err _) "")))
+         (u1 (fx+ 16 (len c1)))
+         (blocks-end (fx+ b0-end (fxand (fx+ u1 3) -4)))
+         (w-pay-dual (finish-xz-stream (xor-byte-at (sub w2 0 blocks-end) (fx- blocks-end 1) 1)
+                                       1 (list (cons b0-unpad 60) (cons u1 (len s1)))))
+         (seq-pay-dual (xz/xz-decode-opts w-pay-dual dlim))
+         ;; Also forged-small-iuc with valid Block 1 -> parallel gives "lzma2: output exceeds limit", seq gives index mismatch!
+         (w-pay-idx (finish-xz-stream (sub w2 0 blocks-end) 1 (list (cons b0-unpad 60) (cons u1 (len s1)))))
+         (seq-pay-idx (xz/xz-decode-opts w-pay-idx dlim))
+         ;; Oversized Index iuc > 16 MiB (17 MiB) passes walk+hdr-crc+validate and exercises has-oversized-job? delegation.
+         (w-big-iuc (finish-xz-stream (sub w2 0 blocks-end) 1 (list (cons b0-unpad 17825792) (cons u1 (len s1)))))
+         (seq-big-iuc (xz/xz-decode-opts w-big-iuc dlim))
+         ;; 4096 concatenated empty XZ members under max-output-bytes=0 (O(1) walk-members-back path, GPT H2).
+         (emp1 (match (xz/xz-encode-opts "" 4 8 4096 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (emp4096 (rep-str-buf emp1 4096 (strbuf-new (fx* 4096 (len emp1)))))
+         (zlim (lim/make-codeclimits 0 67108864 67108864)))
+    (and (equal (xz/xz-decode-opts w-xz6 dlim) (res/Ok src4))
+         (all-threads-eq? ts (res/Ok src4) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-xz6 dlim th)))
+         (equal (xz/xz-decode-opts w-xz9 dlim) (res/Ok src4))
+         (all-threads-eq? ts (res/Ok src4) (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-xz9 dlim th)))
+         (equal seq-pay-dual (res/Err "xz: block check mismatch"))
+         (all-threads-eq? ts seq-pay-dual (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-pay-dual dlim th)))
+         (equal seq-pay-idx (res/Err "xz: index record or padding mismatch"))
+         (all-threads-eq? ts seq-pay-idx (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-pay-idx dlim th)))
+         (equal seq-big-iuc (res/Err "xz: index record or padding mismatch"))
+         (all-threads-eq? ts seq-big-iuc (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par w-big-iuc dlim th)))
+         (equal (xz/xz-decode-opts emp4096 zlim) (res/Ok ""))
+         (all-threads-eq? ts (res/Ok "") (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par emp4096 zlim th))))))
+
 ;; Returns a stable marker when every regression and mutant-killer check passes.
 (def main () -> str
   (if (and (check-bzip2-eob-and-limits)
            (check-lzma-fast-and-props)
            (check-golden-and-mutants)
-           (check-o1-stack-wraps))
+           (check-o1-stack-wraps)
+           (check-bzip2-par)
+           (check-bzip2-par-mutants)
+           (check-bzip2-par-r3)
+           (check-xz-par)
+           (check-xz-par-mutants)
+           (check-xz-par-r3))
     "BZIP2_XZ_REGRESS_OK" "BZIP2_XZ_REGRESS_FAILURE"))

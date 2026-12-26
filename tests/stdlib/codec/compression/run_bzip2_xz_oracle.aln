@@ -218,7 +218,20 @@
           (progn (print "[PASS] xz exact 256 MiB encode-block boundary (268435456 B, 28-bit p/min-q)") t)
           (progn (print (cat "[FAIL] xz exact 256 MiB boundary: " (at r 1) (at r 2))) nil))))))
 
-;; Exercises >64 MiB (65 MiB) xz-encode + encode-block with p >= 64 MiB, checking xz -dc exit code independently, plus 256 MiB boundary.
+;; Exercises real xz -1 --block-size=32MiB (2 x 32 MiB = 64 MiB zeros) valid + CRC64-flipped parity in xz-decode-opts-par (GPT R3 H1).
+(def- xz-2x32m-oracle ((xz str) (bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((xz-path (sh/path-join dir "xz_2x32m.xz"))
+         (mk (sh/exec-timeout 30 nil (list "/bin/sh" "-c"
+               "head -c 67108864 /dev/zero | \"$1\" -1 --block-size=33554432 -c > \"$2\"" "sh" xz xz-path) "")))
+    (if (not (fx= (at mk 0) 0))
+      (progn (print (cat "[FAIL] xz 2x32MiB fixture setup: " (at mk 2))) nil)
+      (let* ((r (sh/exec-timeout 60 nil (list bin "--call" "decode-xz-oversized" "--file-arg" xz-path) ""))
+             (_rm (sh/exec-timeout 15 nil (list "/bin/sh" "-c" "rm -f \"$1\"" "sh" xz-path) "")))
+        (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "\"XZ_OVERSIZED_2X32M_OK\""))
+          (progn (print "[PASS] xz 2x32MiB oversized-block parallel decode parity (valid + CRC64-flipped)") t)
+          (progn (print (cat "[FAIL] xz 2x32MiB parity: " (at r 1) (at r 2))) nil))))))
+
+;; Exercises >64 MiB (65 MiB) xz-encode + encode-block with p >= 64 MiB, checking xz -dc exit code independently, plus 256 MiB & 2x32MiB.
 (def- over64m-oracle ((xz str) (alien str) (dir str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((path (sh/path-join dir "over64m.raw"))
          (tail-path (sh/path-join dir "over64m.tail"))
@@ -251,7 +264,7 @@
                         (equal (sub (at want 1) 0 64) (sub (at got 1) 0 64)))
                  (progn
                    (print (cat "[PASS] xz >64 MiB encode + xz -dc oracle (68157440 B -> " (str (len coded)) " compressed bytes)"))
-                   (at256m-oracle bin dir))
+                   (and (at256m-oracle bin dir) (xz-2x32m-oracle xz bin dir)))
                  (progn (print (cat "[FAIL] xz >64 MiB xz -dc failed (rc=" (str (at dec 0)) "): " (at got 1) (at got 2))) nil))))))))))
 
 ;; Builds reference fixtures from independent tools and runs all cross-mode comparisons.

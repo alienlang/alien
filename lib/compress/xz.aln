@@ -1,7 +1,9 @@
 ;;; Pure XZ v1 stream, block, index, and footer validation.
 (module compress.xz
-  (export xz-decode xz-decode-opts xz-encode xz-encode-opts)
+  (export xz-decode xz-decode-opts xz-encode xz-encode-opts
+          xz-decode-par xz-decode-opts-par xz-encode-par xz-encode-opts-par)
   (import compress.xz_encode :as enc)
+  (import compress.xz_par :as par)
   (import compress.codec_limits :as lim)
   (import compress_bytes :as b)
   (import compress.lzma :as lz)
@@ -163,4 +165,21 @@
     (enc/encode s check dict-prop block-bytes options))
 
   ;; Defaults to CRC64, a 256 KiB dictionary and 2 MiB blocks.
-  (def xz-encode ((s str)) -> (res/Result str str) (enc/encode s 4 12 2097152 (lim/default-limits))))
+  (def xz-encode ((s str)) -> (res/Result str str) (enc/encode s 4 12 2097152 (lim/default-limits)))
+
+  ;; Encodes multi-block XZ streams in parallel via pmap-vec (bit-exact with xz-encode-opts).
+  (def xz-encode-opts-par ((s str) (check i64) (dict-prop i64) (block-bytes i64) (options lim/CodecLimits) (threads i64))
+      -> (res/Result str str)
+    (par/encode-par s check dict-prop block-bytes options threads))
+
+  ;; Encodes with CRC64, 256 KiB dictionary, and 2 MiB blocks in parallel via pmap-vec (bit-exact with xz-encode).
+  (def xz-encode-par ((s str) (threads i64)) -> (res/Result str str)
+    (par/encode-par s 4 12 2097152 (lim/default-limits) threads))
+
+  ;; Decodes multi-block and concatenated XZ streams in parallel via pmap-vec after backwards Index+Footer pre-validation.
+  (def xz-decode-opts-par ((s str) (lim lim/CodecLimits) (threads i64)) -> (res/Result str str)
+    (par/decode-par s lim threads xz-decode-opts))
+
+  ;; Decodes multi-block and concatenated XZ streams in parallel via pmap-vec with default 64 MiB limits.
+  (def xz-decode-par ((s str) (threads i64)) -> (res/Result str str)
+    (par/decode-par s (lim/default-limits) threads xz-decode-opts)))

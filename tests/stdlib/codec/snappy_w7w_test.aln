@@ -279,11 +279,192 @@
          (fast-bad-ok? rf-c2-d0)
          (fast-bad-ok? rf-c2-oob))))
 
-;; Runs all Wave-7W Snappy regression and Wasm32 stack-safety checks.
+;; Repeats unit n times into sb in O(n) time and O(1) stack.
+(def- rep-buf ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-buf unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+;; Builds deterministic pseudo-random incompressible bytes of length n.
+(def- noise-buf ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+           (b (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b (fxshl b 5)) 2147483647)))
+      (noise-buf (fx- n 1) c (strbuf-push-byte! sb (fxand c 255))))))
+
+;; Checks Result equality across T=1,2,3,4,8,16 against an expected Result.
+(def- framed-all-eq? ((ts (list i64)) (want (r/Result str str)) (f (fn (i64) (r/Result str str)))) -> bool
+  (if (null ts) t
+    (and (equal (funcall f (car ts)) want)
+         (framed-all-eq? (cdr ts) want f))))
+
+;; Patches one byte inside s at index idx with XOR mask m.
+(def- xor-byte-s ((s str) (idx i64) (m i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) m)) (sub s (fx+ idx 1) (len s))))
+
+;; Verifies Snappy Framing v1.1 sequential + pmap-vec parallel parity across T=1,2,3,4,8,16,
+;; chunk boundaries (0, 65536, 65537, 3*65536, mixed comp/uncomp), skippable/padding/concatenated frames,
+;; hostile/DoS cap checks, exact first-error order, and nested pmap-vec safety.
+(def- framed-par-ok? () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (sid (cat (bytes-u32 1791) "sNaPpY"))
+         (s0 "")
+         (s64k (rep-buf "abcdefgh01234567" 4096 (strbuf-new 65536)))
+         (s64k1 (cat s64k "Z"))
+         (s3c (cat s64k (noise-buf 65536 777 (strbuf-new 65536)) s64k))
+         (s7c (cat s3c (noise-buf 65536 999 (strbuf-new 65536)) s3c "tail!"))
+         (f0 (s/compress-framed s0))
+         (f64k (s/compress-framed s64k))
+         (f64k1 (s/compress-framed s64k1))
+         (f3c (s/compress-framed s3c))
+         (f7c (s/compress-framed s7c))
+         (w0 (match f0 ((r/Ok w) w) ((r/Err _) "")))
+         (w64k (match f64k ((r/Ok w) w) ((r/Err _) "")))
+         (w64k1 (match f64k1 ((r/Ok w) w) ((r/Err _) "")))
+         (w3c (match f3c ((r/Ok w) w) ((r/Err _) "")))
+         (w7c (match f7c ((r/Ok w) w) ((r/Err _) "")))
+         ;; Skippable (0x80 len=3) + Padding (0xFE len=4) + concatenated stream identifier (0xFF).
+         (skip-chunk (cat (bytes-u32 (fxor 128 (fxshl 3 8))) "abc"))
+         (pad-chunk (cat (bytes-u32 (fxor 254 (fxshl 4 8))) (bytes-u32 0)))
+         (with-skips (cat w64k skip-chunk pad-chunk w3c))
+         (with-skips-want (cat s64k s3c))
+         ;; Build 4-chunk stream where chunk 1 has bad CRC and chunk 3 has corrupt raw block -> chunk 1 CRC error must win.
+         (c-ok (sub w64k 10 (len w64k)))
+         (c-bad-crc (xor-byte-s c-ok 4 1))
+         (c-bad-raw (xor-byte-s c-ok (fx- (len c-ok) 1) 255))
+         (err-crc-first (cat sid c-ok c-bad-crc c-ok c-bad-raw))
+         (seq-crc-first (s/decompress-framed err-crc-first))
+         ;; Reversed: chunk 0 corrupt raw block and chunk 2 bad CRC -> chunk 0 raw error must win.
+         (err-raw-first (cat sid c-bad-raw c-ok c-bad-crc c-ok))
+         (seq-raw-first (s/decompress-framed err-raw-first))
+         ;; Hostile unskippable chunk (0x02), >65536 chunk, truncated header/body, and output-cap bomb.
+         (bad-unskip (cat sid (bytes-u32 (fxor 2 (fxshl 4 8))) (bytes-u32 0)))
+         (bad-big-uncomp (cat sid (bytes-u32 (fxor 1 (fxshl 65541 8))) (bytes-u32 0) s64k "X"))
+         (bad-trunc-hdr (cat sid "ab"))
+         (bad-trunc-body (cat sid (bytes-u32 (fxor 1 (fxshl 100 8))) "short"))
+         (cap-err (s/decompress-framed-limit w7c 100000))
+         ;; Nested pmap-vec safety check.
+         (nested-ok
+           (let ((resv (pmap-vec
+                         (lambda ((k i64)) -> bool
+                           (and (equal (s/compress-framed-par s3c 4) f3c)
+                                (equal (s/decompress-framed-par w3c 4) (r/Ok s3c))))
+                         (vec 0 1 2 3))))
+             (and (vec-ref resv 0) (vec-ref resv 1) (vec-ref resv 2) (vec-ref resv 3)))))
+    (and (equal w0 sid)
+         (r/err-p (s/compress-framed-par s3c 0))
+         (r/err-p (s/compress-framed-par s3c 257))
+         (r/err-p (s/decompress-framed-par w3c 0))
+         (r/err-p (s/decompress-framed-par w3c 257))
+         (r/err-p (s/decompress-framed-limit-par w0 -1 4))
+         (framed-all-eq? ts f0 (lambda ((th i64)) -> (r/Result str str) (s/compress-framed-par s0 th)))
+         (framed-all-eq? ts f64k (lambda ((th i64)) -> (r/Result str str) (s/compress-framed-par s64k th)))
+         (framed-all-eq? ts f64k1 (lambda ((th i64)) -> (r/Result str str) (s/compress-framed-par s64k1 th)))
+         (framed-all-eq? ts f3c (lambda ((th i64)) -> (r/Result str str) (s/compress-framed-par s3c th)))
+         (framed-all-eq? ts f7c (lambda ((th i64)) -> (r/Result str str) (s/compress-framed-par s7c th)))
+         (framed-all-eq? ts (r/Ok s0) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w0 th)))
+         (framed-all-eq? ts (r/Ok s64k) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w64k th)))
+         (framed-all-eq? ts (r/Ok s64k1) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w64k1 th)))
+         (framed-all-eq? ts (r/Ok s3c) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w3c th)))
+         (framed-all-eq? ts (r/Ok s7c) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w7c th)))
+         (framed-all-eq? ts (r/Ok with-skips-want) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par with-skips th)))
+         (equal (s/decompress-framed with-skips) (r/Ok with-skips-want))
+         (err-eq? seq-crc-first "snappy: frame crc mismatch")
+         (framed-all-eq? ts seq-crc-first (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par err-crc-first th)))
+         (r/err-p seq-raw-first)
+         (framed-all-eq? ts seq-raw-first (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par err-raw-first th)))
+         (err-eq? (s/decompress-framed-par "not-snappy" 4) "snappy: invalid stream identifier")
+         (err-eq? (s/decompress-framed-par bad-unskip 4) "snappy: unsupported unskippable chunk")
+         (err-eq? (s/decompress-framed-par bad-big-uncomp 4) "snappy: chunk exceeds 65536 bytes")
+         (err-eq? (s/decompress-framed-par bad-trunc-hdr 4) "snappy: truncated chunk header")
+         (err-eq? (s/decompress-framed-par bad-trunc-body 4) "snappy: truncated chunk body")
+         (err-eq? cap-err "snappy: output limit exceeded")
+         (framed-all-eq? ts cap-err (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-limit-par w7c 100000 th)))
+         nested-ok)))
+
+;; Builds a valid n-chunk Snappy Framed stream (each chunk is 64 B) for multi-wave (>256) and 1-chunk-tail (257) tests.
+(def- make-many-snappy-chunks ((sid str) (chunk str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (make-many-snappy-chunks sid chunk (fx- n 1) (strbuf-push-str! sb chunk))))
+
+;; Kills Snappy R2 mutants: >256-chunk multi-wave stream (300 chunks + 257-chunk 1-chunk tail),
+;; empty-chunk flood under max-output=0, bad-CRC empty chunk, and mixed empty/non-empty first-error parity.
+(def- framed-r2-mutants-ok? () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (sid (cat (bytes-u32 1791) "sNaPpY"))
+         ;; Single 64-byte framed chunk (compressed or uncompressed) extracted from compress-framed.
+         (unit64 "snappy-multiwave-chunk-0123456789abcdef-ghijklmnopqrstuvwxyz0123")
+         (w1 (match (s/compress-framed unit64) ((r/Ok w) w) ((r/Err _) "")))
+         (c1 (sub w1 10 (len w1)))
+         ;; 300-chunk multi-wave stream (> 256 chunks -> kills wave-1 truncation mutant!) + 257-chunk 1-chunk-tail stream.
+         (w300 (make-many-snappy-chunks sid c1 300 (strbuf-push-str! (strbuf-new 25000) sid)))
+         (want300 (rep-buf unit64 300 (strbuf-new 19200)))
+         (w257 (make-many-snappy-chunks sid c1 257 (strbuf-push-str! (strbuf-new 22000) sid)))
+         (want257 (rep-buf unit64 257 (strbuf-new 16448)))
+         ;; Empty-chunk flood (4000 valid 8-byte empty uncompressed + 4000 valid 9-byte empty compressed) under cap=0.
+         (emp-u (cat (bytes-u32 (fxor 1 (fxshl 4 8))) (bytes-u32 2726488792)))
+         (emp-c (cat (bytes-u32 (fxor 0 (fxshl 5 8))) (bytes-u32 2726488792) (bytes-byte 0)))
+         (emp-bad (cat (bytes-u32 (fxor 1 (fxshl 4 8))) (bytes-u32 2726488793)))
+         (emp-c-bad (cat (bytes-u32 (fxor 0 (fxshl 5 8))) (bytes-u32 2726488793) (bytes-byte 0)))
+         (w-emp-ok (cat sid (rep-buf emp-u 4000 (strbuf-new 32000)) (rep-buf emp-c 4000 (strbuf-new 36000))))
+         (w-emp-bad (cat sid (rep-buf emp-u 100 (strbuf-new 800)) emp-bad (rep-buf emp-u 100 (strbuf-new 800))))
+         (w-emp-c-bad (cat sid (rep-buf emp-c 100 (strbuf-new 900)) emp-c-bad (rep-buf emp-c 100 (strbuf-new 900))))
+         ;; Mixed: bad-CRC empty chunk BEFORE bad raw chunk vs AFTER bad raw chunk -> exact first-error parity!
+         (s64k (rep-buf "abcdefgh01234567" 4096 (strbuf-new 65536)))
+         (w64k (match (s/compress-framed s64k) ((r/Ok w) w) ((r/Err _) "")))
+         (c-bad-raw (xor-byte-s (sub w64k 10 (len w64k)) (fx- (fx- (len w64k) 10) 1) 255))
+         (mix-emp-first (cat sid emp-bad c-bad-raw))
+         (mix-raw-first (cat sid c-bad-raw emp-bad))
+         (seq-emp-first (s/decompress-framed mix-emp-first))
+         ;; Tiny-payload waves (< 64 KiB: 600 x 1 B & 300 x 128 B -> sequential fast path) & multi-wave parallel (> 64 KiB: 300 x 512 B & 257 x 512 B).
+         (w-1b (match (s/compress-framed "A") ((r/Ok w) w) ((r/Err _) "")))
+         (c-1b (sub w-1b 10 (len w-1b)))
+         (w600-1b (make-many-snappy-chunks sid c-1b 600 (strbuf-push-str! (strbuf-new 6000) sid)))
+         (want600-1b (rep-buf "A" 600 (strbuf-new 600)))
+         (unit128 (cat unit64 unit64))
+         (w-128 (match (s/compress-framed unit128) ((r/Ok w) w) ((r/Err _) "")))
+         (c-128 (sub w-128 10 (len w-128)))
+         (w300-128 (make-many-snappy-chunks sid c-128 300 (strbuf-push-str! (strbuf-new 45000) sid)))
+         (want300-128 (rep-buf unit128 300 (strbuf-new 38400)))
+         (unit512 (cat unit128 unit128 unit128 unit128))
+         (w-512 (match (s/compress-framed unit512) ((r/Ok w) w) ((r/Err _) "")))
+         (c-512 (sub w-512 10 (len w-512)))
+         (w300-512 (make-many-snappy-chunks sid c-512 300 (strbuf-push-str! (strbuf-new 60000) sid)))
+         (want300-512 (rep-buf unit512 300 (strbuf-new 153600)))
+         (w257-512 (make-many-snappy-chunks sid c-512 257 (strbuf-push-str! (strbuf-new 52000) sid)))
+         (want257-512 (rep-buf unit512 257 (strbuf-new 131584)))
+         (seq-raw-first (s/decompress-framed mix-raw-first)))
+    (and (equal (s/decompress-framed w300) (r/Ok want300))
+         (framed-all-eq? ts (r/Ok want300) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w300 th)))
+         (equal (s/decompress-framed w257) (r/Ok want257))
+         (framed-all-eq? ts (r/Ok want257) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w257 th)))
+         (equal (s/decompress-framed w600-1b) (r/Ok want600-1b))
+         (framed-all-eq? ts (r/Ok want600-1b) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w600-1b th)))
+         (equal (s/decompress-framed w300-128) (r/Ok want300-128))
+         (framed-all-eq? ts (r/Ok want300-128) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w300-128 th)))
+         (equal (s/decompress-framed w300-512) (r/Ok want300-512))
+         (framed-all-eq? ts (r/Ok want300-512) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w300-512 th)))
+         (equal (s/decompress-framed w257-512) (r/Ok want257-512))
+         (framed-all-eq? ts (r/Ok want257-512) (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par w257-512 th)))
+         (equal (s/decompress-framed-limit w-emp-ok 0) (r/Ok ""))
+         (framed-all-eq? ts (r/Ok "") (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-limit-par w-emp-ok 0 th)))
+         (err-eq? (s/decompress-framed-limit w-emp-bad 0) "snappy: frame crc mismatch")
+         (framed-all-eq? ts (r/Err "snappy: frame crc mismatch")
+                         (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-limit-par w-emp-bad 0 th)))
+         (err-eq? (s/decompress-framed-limit w-emp-c-bad 0) "snappy: frame crc mismatch")
+         (framed-all-eq? ts (r/Err "snappy: frame crc mismatch")
+                         (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-limit-par w-emp-c-bad 0 th)))
+         (err-eq? seq-emp-first "snappy: frame crc mismatch")
+         (framed-all-eq? ts seq-emp-first (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par mix-emp-first th)))
+         (r/err-p seq-raw-first)
+         (framed-all-eq? ts seq-raw-first (lambda ((th i64)) -> (r/Result str str) (s/decompress-framed-par mix-raw-first th))))))
+
+;; Runs all Wave-7W Snappy regression, Wasm32 stack-safety, and Framing v1.1 -par checks.
 (def main () -> str
   (cond
     ((not (periodic-runs-ok? 1)) "FAIL: periodic Copy2 run-coalescing / copy-doubling!")
     ((not (enc-boundaries-ok? 0)) "FAIL: 64B/iter long-match encoder & flim boundary round-trips")
     ((not (copy124-ok?)) "FAIL: interleaved Copy1/Copy2/Copy4 decode")
     ((not (exact-errors-ok?)) "FAIL: exact error string & precedence parity")
+    ((not (framed-par-ok?)) "FAIL: Snappy Framing v1.1 sequential/parallel -par parity & hostile checks")
+    ((not (framed-r2-mutants-ok?)) "FAIL: Snappy Framing v1.1 R2 multi-wave & empty-chunk mutant killers")
     (t "ALL_TESTS_PASSED")))

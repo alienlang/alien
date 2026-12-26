@@ -1,0 +1,224 @@
+;;; Parallel multi-core PKZIP DEFLATE pack and unpack helpers using byte-balanced wave-bounded pmap-vec.
+(module compress.archive_par
+  (export zip-deflate-batch-par zip-extract-batch-par)
+  (import result :as res)
+  (import deflate :as z)
+  (import archive_crc :as crc)
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Builds prefix-sum work weight vector pref[0..n] from string payload lengths (+ 4096 fixed cost per entry).
+  (def- build-str-pref ((v (vec str)) (i i64) (n i64) (acc i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      (i64-vec-set out n acc)
+      (let ((w (fx+ (string-length (vec-ref v i)) 4096)))
+        (build-str-pref v (fx+ i 1) n (fx+ acc w) (i64-vec-set out i acc)))))
+
+  ;; Builds prefix-sum work weight vector pref[0..n] from packed extract metadata (stride 6: uncomp at +3).
+  (def- build-meta-pref ((meta &i64-vec) (i i64) (n i64) (acc i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      (i64-vec-set out n acc)
+      (let ((w (fx+ (i64-vec-ref meta (fx+ (fx* i 6) 3)) 4096)))
+        (build-meta-pref meta (fx+ i 1) n (fx+ acc w) (i64-vec-set out i acc)))))
+
+  ;; Advances index hi in [lo+1..limit] until pref[hi] - pref[lo] >= target (ensuring non-empty partition).
+  (def- advance-weight ((pref &i64-vec) (lo i64) (hi i64) (limit i64) (base-w i64) (target i64)) -> i64
+    (if (or (fx>= hi limit) (fx>= (fx- (i64-vec-ref pref hi) base-w) target))
+      hi
+      (advance-weight pref lo (fx+ hi 1) limit base-w target)))
+
+  ;; Splits [base..end) into at most nc byte-weight-balanced contiguous (lo . hi) ranges.
+  (def- split-weighted ((pref &i64-vec) (lo i64) (end i64) (rem-slots i64)
+                        (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((fx>= lo end) (apply vec (reverse acc)))
+      ((fx<= rem-slots 1) (apply vec (reverse (cons (cons lo end) acc))))
+      (t
+       (let* ((rem-items (fx- end lo))
+              (base-w (i64-vec-ref pref lo))
+              (rem-w (fx- (i64-vec-ref pref end) base-w))
+              (target (fx/ (fx+ rem-w (fx- rem-slots 1)) rem-slots))
+              (max-hi (fx- end (fx- rem-slots 1)))
+              (hi0 (advance-weight pref lo (fx+ lo 1) max-hi base-w target))
+              (hi (if (fx> hi0 end) end hi0)))
+         (if (fx<= rem-items rem-slots)
+           (split-weighted pref (fx+ lo 1) end (fx- rem-slots 1) (cons (cons lo (fx+ lo 1)) acc))
+           (split-weighted pref hi end (fx- rem-slots 1) (cons (cons lo hi) acc)))))))
+
+  ;; Extracts slice v[lo..hi) into a list in ascending order.
+  (def- vec-slice->list ((v (vec str)) (lo i64) (hi i64) (acc (list str))) -> (list str)
+    (if (fx<= hi lo) acc
+      (vec-slice->list v lo (fx- hi 1) (cons (vec-ref v (fx- hi 1)) acc))))
+
+  ;; Sums byte lengths of compressed strings in xs.
+  (def- sum-list-lens ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (sum-list-lens (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Appends xs reversed onto rev-acc.
+  (def- rev-push-list ((xs (list str)) (rev-acc (list str))) -> (list str)
+    (if (null xs) rev-acc (rev-push-list (cdr xs) (cons (car xs) rev-acc))))
+
+  ;; Chooses wave end index in [base+1..n] covering at least min-take entries and <= byte-cap uncompressed bytes.
+  (def- choose-pack-wave ((v (vec str)) (base i64) (n i64) (min-take i64) (byte-cap i64)
+                          (taken i64) (bytes i64)) -> i64
+    (if (fx>= (fx+ base taken) n)
+      (fx+ base taken)
+      (let ((nb (fx+ bytes (len (vec-ref v (fx+ base taken))))))
+        (if (and (fx>= taken min-take) (fx> nb byte-cap))
+          (fx+ base taken)
+          (choose-pack-wave v base n min-take byte-cap (fx+ taken 1) nb)))))
+
+  ;; Stitches compressed worker lists parts[i..active) in exact order, enforcing total compressed budget.
+  (def- stitch-pack-wave ((parts (vec (res/Result (list str) str))) (i i64) (active i64)
+                          (budget i64) (used i64) (rev-acc (list str))) -> (values str i64 (list str))
+    (if (fx>= i active)
+      (values "" used rev-acc)
+      (match (vec-ref parts i)
+        ((res/Err _) (values "archive: output exceeds 64 MiB limit" used nil))
+        ((res/Ok xs)
+         (let ((add (sum-list-lens xs 0)))
+           (if (fx> add (fx- budget used))
+             (values "archive: output exceeds 64 MiB limit" used nil)
+             (stitch-pack-wave parts (fx+ i 1) active budget (fx+ used add) (rev-push-list xs rev-acc))))))))
+
+  ;; Wave-bounded parallel DEFLATE loop over datas[base..n).
+  (def- pack-waves ((v (vec str)) (pref i64-vec) (base i64) (n i64) (level i64) (budget i64)
+                    (used i64) (nc i64) (rev-acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= base n)
+      (res/Ok (reverse rev-acc))
+      (let* ((rem (fx- n base))
+             (min-take (if (fx< rem nc) rem nc))
+             (wend (choose-pack-wave v base n min-take 16777216 0 0))
+             (take (fx- wend base))
+             (wnc (if (fx< nc take) nc take))
+             (ranges (split-weighted pref base wend wnc nil))
+             (active (vec-len ranges))
+             (rem-b (fx- budget used))
+             (parts (pmap-vec
+                      (lambda ((rg (pair i64 i64))) -> (res/Result (list str) str)
+                        (let ((lo (car rg)) (hi (cdr rg)))
+                          (if (fx>= lo hi) (res/Ok nil)
+                            (z/deflate-compress-batch (vec-slice->list v lo hi nil) level rem-b))))
+                      (pad-ranges ranges))))
+        (bind ((err str) (used1 i64) (rev1 (list str))) (stitch-pack-wave parts 0 active budget used rev-acc)
+          (if (fx> (len err) 0)
+            (res/Err err)
+            (pack-waves v pref wend n level budget used1 nc rev1))))))
+
+  ;; Parallel byte-balanced DEFLATE batch compressor producing bit-identical output to deflate-compress-batch.
+  (def zip-deflate-batch-par ((datas (list str)) (level i64) (budget i64) (threads i64)) -> (res/Result (list str) str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "archive: threads out of allowed range"))
+      ((or (fx<= threads 1) (null datas) (null (cdr datas)))
+       (match (z/deflate-compress-batch datas level budget)
+         ((res/Err _) (res/Err "archive: output exceeds 64 MiB limit"))
+         ((res/Ok xs) (res/Ok xs))))
+      (t
+       (let* ((v (apply vec datas))
+              (n (vec-len v))
+              (nc0 (if (fx> threads 16) 16 threads))
+              (nc (if (fx< nc0 n) nc0 n))
+              (pref (build-str-pref v 0 n 0 (i64-vec-make (fx+ n 1) 0))))
+         (pack-waves v pref 0 n level budget 0 nc nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel PKZIP entry extraction (pre-validated CD+LFH spans -> pmap-vec)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decodes and CRC-32 verifies entries meta[i..hi) (stride 6: dstart, dend, method, uncomp, crc, is-dir).
+  (def- extract-range-loop ((raw str) (meta &i64-vec) (i i64) (hi i64) (max-eb i64)
+                            (cx (? z/DeflateCtx)) (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i hi)
+      (res/Ok (reverse acc))
+      (let* ((off (fx* i 6))
+             (dstart (i64-vec-ref meta off))
+             (dend (i64-vec-ref meta (fx+ off 1)))
+             (method (i64-vec-ref meta (fx+ off 2)))
+             (uncomp (i64-vec-ref meta (fx+ off 3)))
+             (want-crc (i64-vec-ref meta (fx+ off 4)))
+             (is-dir (not (fx= (i64-vec-ref meta (fx+ off 5)) 0)))
+             (cap (imin max-eb uncomp))
+             (is-def (not (fx= method 0)))
+             (cx1 (if is-def (if (null cx) (z/deflate-fixed-ctx) cx) cx))
+             (dec-res (if (not is-def)
+                        (res/Ok (if (fx= dstart dend) "" (sub raw dstart dend)))
+                        (let ((dcx (if (null cx1) (z/deflate-fixed-ctx) cx1))
+                              (hint (imin cap (imax 4096 (fxshl (fx- dend dstart) 4)))))
+                          (z/deflate-decompress-range-ctx raw dstart dend cap dcx hint)))))
+        (match dec-res
+          ((res/Err e) (res/Err (cat "archive: zip deflate failed: " e)))
+          ((res/Ok payload)
+           (cond
+             ((not (fx= (len payload) uncomp))
+              (res/Err "archive: zip uncompressed size mismatch"))
+             ((not (fx= (crc/crc32 payload) want-crc))
+              (res/Err "archive: zip crc-32 mismatch"))
+             ((and is-dir (not (fx= (len payload) 0)))
+              (res/Err "archive: directory entry must have empty payload"))
+             (t (extract-range-loop raw meta (fx+ i 1) hi max-eb cx1 (cons payload acc)))))))))
+
+  ;; Chooses wave end index in [base+1..n] covering at least min-take entries and <= byte-cap uncompressed bytes.
+  (def- choose-extract-wave ((meta &i64-vec) (base i64) (n i64) (min-take i64) (byte-cap i64)
+                             (taken i64) (bytes i64)) -> i64
+    (if (fx>= (fx+ base taken) n)
+      (fx+ base taken)
+      (let ((nb (fx+ bytes (i64-vec-ref meta (fx+ (fx* (fx+ base taken) 6) 3)))))
+        (if (and (fx>= taken min-take) (fx> nb byte-cap))
+          (fx+ base taken)
+          (choose-extract-wave meta base n min-take byte-cap (fx+ taken 1) nb)))))
+
+  ;; Stitches extracted payload lists parts[i..active) in exact entry order, propagating exact first error.
+  (def- stitch-extract-wave ((parts (vec (res/Result (list str) str))) (i i64) (active i64)
+                             (rev-acc (list str))) -> (values str (list str))
+    (if (fx>= i active)
+      (values "" rev-acc)
+      (match (vec-ref parts i)
+        ((res/Err e) (values e nil))
+        ((res/Ok xs) (stitch-extract-wave parts (fx+ i 1) active (rev-push-list xs rev-acc))))))
+
+  ;; Wave-bounded parallel ZIP extract loop over validated entries [base..n).
+  (def- extract-waves ((raw str) (meta i64-vec) (pref i64-vec) (base i64) (n i64) (max-eb i64)
+                       (nc i64) (rev-acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= base n)
+      (res/Ok (reverse rev-acc))
+      (let* ((rem (fx- n base))
+             (min-take (if (fx< rem nc) rem nc))
+             (wend (choose-extract-wave meta base n min-take 16777216 0 0))
+             (take (fx- wend base))
+             (wnc (if (fx< nc take) nc take))
+             (ranges (split-weighted pref base wend wnc nil))
+             (active (vec-len ranges))
+             (parts (pmap-vec
+                      (lambda ((rg (pair i64 i64))) -> (res/Result (list str) str)
+                        (let ((lo (car rg)) (hi (cdr rg)))
+                          (if (fx>= lo hi) (res/Ok nil)
+                            (extract-range-loop raw meta lo hi max-eb nil nil))))
+                      (pad-ranges ranges))))
+        (bind ((err str) (rev1 (list str))) (stitch-extract-wave parts 0 active rev-acc)
+          (if (fx> (len err) 0)
+            (res/Err err)
+            (extract-waves raw meta pref wend n max-eb nc rev1))))))
+
+  ;; Parallel byte-balanced ZIP entry decompressor and CRC-32 verifier preserving exact entry and first-error order.
+  (def zip-extract-batch-par ((raw str) (meta i64-vec) (cnt i64) (max-eb i64) (threads i64)) -> (res/Result (list str) str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "archive: threads out of allowed range"))
+      ((fx<= cnt 0) (res/Ok nil))
+      ((or (fx<= threads 1) (fx= cnt 1)) (extract-range-loop raw meta 0 cnt max-eb nil nil))
+      (t
+       (let* ((nc0 (if (fx> threads 16) 16 threads))
+              (nc (if (fx< nc0 cnt) nc0 cnt))
+              (pref (build-meta-pref meta 0 cnt 0 (i64-vec-make (fx+ cnt 1) 0))))
+         (extract-waves raw meta pref 0 cnt max-eb nc nil))))))

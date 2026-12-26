@@ -5,7 +5,10 @@
 (module compress.snappy
   (import result :as r)
   (import data.columnar_wire :as w)
-  (export decompress decompress-limit decompress-range decompress-into-u8! decompress-to-u8 decompress-to-u8-cap compress)
+  (import compress.snappy_framed :as sf)
+  (export decompress decompress-limit decompress-range decompress-into-u8! decompress-to-u8 decompress-to-u8-cap compress
+          compress-framed compress-framed-par decompress-framed decompress-framed-limit
+          decompress-framed-par decompress-framed-limit-par)
 
   ;; Loads up to four little-endian length or offset bytes whose extent was checked.
   (def- little ((s str) (p i64) (n i64) (i i64) (a i64)) -> i64
@@ -729,4 +732,28 @@
                         (let ((est (fx+ 32768 (fxshr n 4)))) (if (fx> est 786432) 786432 est))))
                 (hl (uvar-len n))
                 ((b0 !u8-vec) (write-uvar! (u8-vec-make (fx+ init 16576) 0) 16448 n)))
-           (scan-enc-outer s (if (fx>= n 5) 1 0) 0 n (fx- n 64) (fx+ 16448 hl) b0)))))))
+           (scan-enc-outer s (if (fx>= n 5) 1 0) 0 n (fx- n 64) (fx+ 16448 hl) b0))))))
+
+  ;; Compresses s into Snappy Framing Format v1.1 (64 KiB chunks, masked CRC-32C).
+  (def compress-framed ((s str)) -> (r/Result str str)
+    (sf/compress-framed-impl s compress))
+
+  ;; Compresses s into Snappy Framing Format v1.1 in parallel via pmap-vec (bit-exact with compress-framed).
+  (def compress-framed-par ((s str) (threads i64)) -> (r/Result str str)
+    (sf/compress-framed-par-impl s threads compress))
+
+  ;; Decompresses a Snappy Framing Format v1.1 stream under caller cap with masked CRC-32C verification.
+  (def decompress-framed-limit ((s str) (cap i64)) -> (r/Result str str)
+    (sf/decompress-framed-impl s cap decompress-range))
+
+  ;; Decompresses a Snappy Framing Format v1.1 stream up to Alien's 64 MiB string limit.
+  (def decompress-framed ((s str)) -> (r/Result str str)
+    (sf/decompress-framed-impl s (w/string-limit) decompress-range))
+
+  ;; Decompresses a Snappy Framing Format v1.1 stream in parallel via pmap-vec under caller cap.
+  (def decompress-framed-limit-par ((s str) (cap i64) (threads i64)) -> (r/Result str str)
+    (sf/decompress-framed-par-impl s cap threads decompress-range))
+
+  ;; Decompresses a Snappy Framing Format v1.1 stream in parallel via pmap-vec up to Alien's 64 MiB string limit.
+  (def decompress-framed-par ((s str) (threads i64)) -> (r/Result str str)
+    (sf/decompress-framed-par-impl s (w/string-limit) threads decompress-range)))

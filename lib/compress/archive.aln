@@ -28,11 +28,13 @@
           tar-slice-file tar-slice-dir tar-pack tar-pack-slices
           tar-unpack tar-unpack-opts tar-unpack-slices tar-unpack-slices-opts tar-unpack-fold tar-unpack-fold-opts
           targz-pack targz-pack-level targz-unpack targz-unpack-opts
-          zip-pack zip-pack-opts zip-unpack zip-unpack-opts zip-comment)
+          zip-pack zip-pack-opts zip-unpack zip-unpack-opts zip-comment
+          zip-pack-par zip-pack-opts-par zip-unpack-par zip-unpack-opts-par)
 
   (import result :as res)
   (import deflate :as z)
   (import archive_crc :as crc)
+  (import compress.archive_par :as zp)
   (import compress.tar_num :only (octal-word7 tar-parse-octal-strict parse-tar-num tar-parse-dec parse-pax-mtime
                                   dec-digits pax-rec-len pax-push-record! sum-i8-loop
                                   tar-find-split tar-ustar-split ascii-fallback-loop
@@ -1821,15 +1823,12 @@
 
   ;; Validates each Local File Header against its Central Directory record, skipping span sort when contiguous.
   (def- verify-zip-locals ((raw str) (cd-off i64) (cnt i64) (cds (list ZipCdRec))
-                           (prev-end i64) (contig bool) (work-acc (list ZipWorkRec)))
-    -> (res/Result (list ZipWorkRec) str)
+                           (prev-end i64) (contig bool) (work-acc (list ZipWorkRec))) -> (res/Result (list ZipWorkRec) str)
     (if (null cds)
-      (if (and contig (fx= prev-end cd-off))
-        (res/Ok (reverse work-acc))
+      (if (and contig (fx= prev-end cd-off)) (res/Ok (reverse work-acc))
         (bind-ok ((_ok (check-spans-loop (sort-spans (work-to-spans work-acc nil) cnt) 0 cd-off)))
           (res/Ok (reverse work-acc))))
-      (let* ((cd (car cds))
-             (lo (zipcdrec-local-off cd)))
+      (let* ((cd (car cds)) (lo (zipcdrec-local-off cd)))
         (cond
           ((fx> (fx+ lo 30) cd-off) (res/Err "archive: zip local header out of bounds"))
           ((not (fx= (bytes-u32-at raw lo) 67324752)) (res/Err "archive: zip bad local header signature"))
@@ -1837,50 +1836,35 @@
            (with-le-fields raw lo
              ((lh-flags u16 6) (lh-method u16 8) (lh-crc u32 14) (lh-comp u32 18)
               (lh-uncomp u32 22) (lh-nlen u16 26) (lh-elen u16 28))
-             (let* ((nstart (fx+ lo 30))
-                    (estart (fx+ nstart lh-nlen))
-                    (dstart (fx+ estart lh-elen))
-                    (dend (fx+ dstart (zipcdrec-comp cd)))
-                    (has-dd (not (fx= (fxand lh-flags 8) 0))))
+             (let* ((nstart (fx+ lo 30)) (estart (fx+ nstart lh-nlen)) (dstart (fx+ estart lh-elen))
+                    (dend (fx+ dstart (zipcdrec-comp cd))) (has-dd (not (fx= (fxand lh-flags 8) 0))))
                (cond
-                 ((not (fx= (fxand lh-flags 8257) 0))
-                  (res/Err "archive: zip encrypted local header unsupported"))
-                 ((not (fx= (fxand lh-flags 32) 0))
-                  (res/Err "archive: zip unsupported general purpose flags"))
-                 ((not (fx= (fxand lh-flags 2056) (fxand (zipcdrec-flags cd) 2056)))
-                  (res/Err "archive: zip local/central header flags mismatch"))
-                 ((not (fx= lh-method (zipcdrec-method cd)))
-                  (res/Err "archive: zip local/central header method mismatch"))
-                 ((fx> dend cd-off)
-                  (res/Err "archive: zip local entry payload exceeds central directory offset"))
-                 ((or (not (fx= lh-nlen (len (zipcdrec-raw-name cd))))
-                      (not (string-eq-at raw nstart (zipcdrec-raw-name cd))))
+                 ((not (fx= (fxand lh-flags 8257) 0)) (res/Err "archive: zip encrypted local header unsupported"))
+                 ((not (fx= (fxand lh-flags 32) 0)) (res/Err "archive: zip unsupported general purpose flags"))
+                 ((not (fx= (fxand lh-flags 2056) (fxand (zipcdrec-flags cd) 2056))) (res/Err "archive: zip local/central header flags mismatch"))
+                 ((not (fx= lh-method (zipcdrec-method cd))) (res/Err "archive: zip local/central header method mismatch"))
+                 ((fx> dend cd-off) (res/Err "archive: zip local entry payload exceeds central directory offset"))
+                 ((or (not (fx= lh-nlen (len (zipcdrec-raw-name cd)))) (not (string-eq-at raw nstart (zipcdrec-raw-name cd))))
                   (res/Err "archive: zip local/central header filename mismatch"))
                  (t
-                  (bind-ok ((_ex-ok (if (or (fx= lh-elen 0)
-                                            (and (fx= lh-elen 9) (fx= (bytes-u32-at raw estart) 349269)))
+                  (bind-ok ((_ex-ok (if (or (fx= lh-elen 0) (and (fx= lh-elen 9) (fx= (bytes-u32-at raw estart) 349269)))
                                       (res/Ok t) (validate-zip-extra raw estart dstart (zipcdrec-raw-name cd)))))
                     (cond
                       (has-dd
-                       (let ((dd-sz (match-data-descriptor raw dend cd-off
-                                                           (zipcdrec-crc cd) (zipcdrec-comp cd) (zipcdrec-uncomp cd))))
+                       (let ((dd-sz (match-data-descriptor raw dend cd-off (zipcdrec-crc cd) (zipcdrec-comp cd) (zipcdrec-uncomp cd))))
                          (cond
                            ((or (and (not (fx= lh-crc 0)) (not (fx= lh-crc (zipcdrec-crc cd))))
                                 (and (not (fx= lh-comp 0)) (not (fx= lh-comp (zipcdrec-comp cd))))
                                 (and (not (fx= lh-uncomp 0)) (not (fx= lh-uncomp (zipcdrec-uncomp cd)))))
                             (res/Err "archive: zip local/central header size or crc mismatch"))
-                           ((fx< dd-sz 0)
-                            (res/Err "archive: zip invalid or mismatched data descriptor"))
+                           ((fx< dd-sz 0) (res/Err "archive: zip invalid or mismatched data descriptor"))
                            (t (let ((lend (fx+ dend dd-sz)))
                                 (verify-zip-locals raw cd-off cnt (cdr cds) lend (and contig (fx= lo prev-end))
                                                    (cons (make-zipworkrec cd dstart dend lend) work-acc)))))))
-                      ((or (not (fx= lh-crc (zipcdrec-crc cd)))
-                           (not (fx= lh-comp (zipcdrec-comp cd)))
-                           (not (fx= lh-uncomp (zipcdrec-uncomp cd))))
+                      ((or (not (fx= lh-crc (zipcdrec-crc cd))) (not (fx= lh-comp (zipcdrec-comp cd))) (not (fx= lh-uncomp (zipcdrec-uncomp cd))))
                        (res/Err "archive: zip local/central header size or crc mismatch"))
-                      (t
-                       (verify-zip-locals raw cd-off cnt (cdr cds) dend (and contig (fx= lo prev-end))
-                                          (cons (make-zipworkrec cd dstart dend dend) work-acc))))))))))))))
+                      (t (verify-zip-locals raw cd-off cnt (cdr cds) dend (and contig (fx= lo prev-end))
+                                            (cons (make-zipworkrec cd dstart dend dend) work-acc))))))))))))))
 
   ;; True when span a orders before span b by start offset (tie-breaking by end offset).
   (def- span-le? ((a ZipSpan) (b ZipSpan)) -> bool
@@ -1889,11 +1873,9 @@
 
   ;; Merges two ascending ZipSpan lists.
   (def- merge-spans ((a (list ZipSpan)) (b (list ZipSpan)) (acc (list ZipSpan))) -> (list ZipSpan)
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((span-le? (car a) (car b)) (merge-spans (cdr a) b (cons (car a) acc)))
-      (t (merge-spans a (cdr b) (cons (car b) acc)))))
+    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+          ((span-le? (car a) (car b)) (merge-spans (cdr a) b (cons (car a) acc)))
+          (t (merge-spans a (cdr b) (cons (car b) acc)))))
 
   ;; Takes the first k spans reversed onto acc.
   (def- take-spans ((xs (list ZipSpan)) (k i64) (acc (list ZipSpan))) -> (list ZipSpan)
@@ -1904,82 +1886,110 @@
 
   ;; Merge-sorts n ZipSpan records by start offset in O(n log n) time.
   (def- sort-spans ((xs (list ZipSpan)) (n i64)) -> (list ZipSpan)
-    (if (fx<= n 1)
-      xs
-      (let ((h (fxshr n 1)))
-        (merge-spans (sort-spans (take-spans xs h nil) h) (sort-spans (drop-spans xs h) (fx- n h)) nil))))
+    (if (fx<= n 1) xs
+      (let ((h (fxshr n 1))) (merge-spans (sort-spans (take-spans xs h nil) h) (sort-spans (drop-spans xs h) (fx- n h)) nil))))
 
   ;; Verifies sorted local spans cover [0, cd-off) with zero overlaps and zero hidden polyglot gaps.
   (def- check-spans-loop ((spans (list ZipSpan)) (prev-end i64) (cd-off i64)) -> (res/Result bool str)
     (if (null spans)
-      (if (fx= prev-end cd-off)
-        (res/Ok t)
-        (res/Err "archive: zip unreferenced data or polyglot gap"))
+      (if (fx= prev-end cd-off) (res/Ok t) (res/Err "archive: zip unreferenced data or polyglot gap"))
       (let ((sp (car spans)))
-        (cond
-          ((fx< (zipspan-start sp) prev-end) (res/Err "archive: zip overlapping entries"))
-          ((fx> (zipspan-start sp) prev-end) (res/Err "archive: zip unreferenced data or polyglot gap"))
-          (t (check-spans-loop (cdr spans) (zipspan-end sp) cd-off))))))
+        (cond ((fx< (zipspan-start sp) prev-end) (res/Err "archive: zip overlapping entries"))
+              ((fx> (zipspan-start sp) prev-end) (res/Err "archive: zip unreferenced data or polyglot gap"))
+              (t (check-spans-loop (cdr spans) (zipspan-end sp) cd-off))))))
 
-  ;; Decompresses and CRC-verifies each verified ZIP entry under strict per-entry and total byte budgets,
-  ;; using zero-copy range inflation with one lazily shared fixed-Huffman DeflateCtx and bomb-safe exact sizing.
+  ;; Decompresses and CRC-verifies each verified ZIP entry under strict per-entry and total byte budgets.
   (def- extract-zip-entries ((raw str) (ws (list ZipWorkRec)) (max-eb i64) (max-tb i64)
                               (tot i64) (cx (? z/DeflateCtx)) (acc (list ArchiveEntry))) -> (res/Result (list ArchiveEntry) str)
-    (if (null ws)
-      (res/Ok (reverse acc))
-      (let* ((w (car ws))
-             (cd (zipworkrec-cd w))
-             (dstart (zipworkrec-data-start w))
-             (dend (zipworkrec-data-end w))
-             (uncomp (zipcdrec-uncomp cd))
-             (rem-budget (imin max-eb (fx- max-tb tot)))
-             (cap (imin rem-budget uncomp))
-             (is-def (not (fx= (zipcdrec-method cd) 0)))
-             (cx1 (if is-def (if (null cx) (z/deflate-fixed-ctx) cx) cx))
-             (dec-res (if (not is-def)
-                        (res/Ok (if (fx= dstart dend) "" (sub raw dstart dend)))
-                        (let ((dcx (if (null cx1) (z/deflate-fixed-ctx) cx1))
-                              (hint (imin cap (imax 4096 (fxshl (fx- dend dstart) 4)))))
+    (if (null ws) (res/Ok (reverse acc))
+      (let* ((w (car ws)) (cd (zipworkrec-cd w)) (dstart (zipworkrec-data-start w)) (dend (zipworkrec-data-end w))
+             (uncomp (zipcdrec-uncomp cd)) (rem-budget (imin max-eb (fx- max-tb tot))) (cap (imin rem-budget uncomp))
+             (is-def (not (fx= (zipcdrec-method cd) 0))) (cx1 (if is-def (if (null cx) (z/deflate-fixed-ctx) cx) cx))
+             (dec-res (if (not is-def) (res/Ok (if (fx= dstart dend) "" (sub raw dstart dend)))
+                        (let ((dcx (if (null cx1) (z/deflate-fixed-ctx) cx1)) (hint (imin cap (imax 4096 (fxshl (fx- dend dstart) 4)))))
                           (z/deflate-decompress-range-ctx raw dstart dend cap dcx hint)))))
         (match dec-res
           ((res/Err e) (res/Err (cat "archive: zip deflate failed: " e)))
           ((res/Ok payload)
            (cond
-             ((not (fx= (len payload) uncomp))
-              (res/Err "archive: zip uncompressed size mismatch"))
-             ((not (fx= (crc/crc32 payload) (zipcdrec-crc cd)))
-              (res/Err "archive: zip crc-32 mismatch"))
-             ((and (eq (zipcdrec-kind cd) 'dir) (not (fx= (len payload) 0)))
-              (res/Err "archive: directory entry must have empty payload"))
-             ((> (len payload) (fx- max-tb tot))
-              (res/Err "archive: total size exceeds max-total-bytes"))
+             ((not (fx= (len payload) uncomp)) (res/Err "archive: zip uncompressed size mismatch"))
+             ((not (fx= (crc/crc32 payload) (zipcdrec-crc cd))) (res/Err "archive: zip crc-32 mismatch"))
+             ((and (eq (zipcdrec-kind cd) 'dir) (not (fx= (len payload) 0))) (res/Err "archive: directory entry must have empty payload"))
+             ((> (len payload) (fx- max-tb tot)) (res/Err "archive: total size exceeds max-total-bytes"))
              (t (extract-zip-entries raw (cdr ws) max-eb max-tb (fx+ tot (len payload)) cx1
                                      (cons (make-archiveentry (zipcdrec-canon-path cd) (zipcdrec-kind cd)
-                                                              payload (zipcdrec-mode cd) (zipcdrec-mtime cd))
-                                           acc)))))))))
+                                                              payload (zipcdrec-mode cd) (zipcdrec-mtime cd)) acc)))))))))
 
   ;; Unpacks a PKZIP .zip archive using explicit security and resource limits.
-  ;; Rejects unsafe paths, encrypted/unsupported entries, header mismatches, overlapping zip bombs, and polyglot gaps.
   (def zip-unpack-opts ((raw str) (opts ArchiveUnpackOpts)) -> (res/Result (list ArchiveEntry) str)
-    (let ((max-e (clamp-nonneg (archiveunpackopts-max-entries opts)))
-          (max-eb (clamp-nonneg (archiveunpackopts-max-entry-bytes opts)))
-          (max-tb (clamp-nonneg (archiveunpackopts-max-total-bytes opts)))
-          (rej-dup (archiveunpackopts-reject-duplicates opts)))
+    (let ((max-e (clamp-nonneg (archiveunpackopts-max-entries opts))) (max-eb (clamp-nonneg (archiveunpackopts-max-entry-bytes opts)))
+          (max-tb (clamp-nonneg (archiveunpackopts-max-total-bytes opts))) (rej-dup (archiveunpackopts-reject-duplicates opts)))
       (bind-ok ((eocd (parse-zip-eocd raw)))
-        (let ((cnt (zipeocd-entries eocd))
-              (cd-off (zipeocd-cd-off eocd))
-              (cd-sz (zipeocd-cd-size eocd)))
+        (let ((cnt (zipeocd-entries eocd)) (cd-off (zipeocd-cd-off eocd)) (cd-sz (zipeocd-cd-size eocd)))
           (cond
             ((> cnt max-e) (res/Err "archive: entry count exceeds max-entries"))
-            ((fx= cnt 0)
-             (if (and (fx= cd-off 0) (fx= cd-sz 0))
-               (res/Ok nil)
-               (res/Err "archive: zip unreferenced data or polyglot gap")))
+            ((fx= cnt 0) (if (and (fx= cd-off 0) (fx= cd-sz 0)) (res/Ok nil) (res/Err "archive: zip unreferenced data or polyglot gap")))
             (t (let (((seen0 (!map str bool)) (make-map)))
                  (bind-ok ((cds (parse-zip-cd raw cd-off (fx+ cd-off cd-sz) cnt max-eb max-tb rej-dup seen0 0 nil))
                            (ws (verify-zip-locals raw cd-off cnt cds 0 t nil)))
                    (extract-zip-entries raw ws max-eb max-tb 0 nil nil)))))))))
 
   ;; Unpacks a PKZIP .zip archive with default security and resource limits.
-  (def zip-unpack ((raw str)) -> (res/Result (list ArchiveEntry) str)
-    (zip-unpack-opts raw (default-unpack-opts))))
+  (def zip-unpack ((raw str)) -> (res/Result (list ArchiveEntry) str) (zip-unpack-opts raw (default-unpack-opts)))
+
+  ;; Packs verified ZipWorkRec entries into a flat stride-6 i64-vec for parallel pmap-vec extraction.
+  (def- pack-work-meta ((ws (list ZipWorkRec)) (i i64) (dst !i64-vec)) -> i64-vec
+    (if (null ws) dst
+      (let* ((w (car ws)) (cd (zipworkrec-cd w)) (off (fx* i 6))
+             ((d1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set dst off (zipworkrec-data-start w)) (fx+ off 1) (zipworkrec-data-end w)) (fx+ off 2) (zipcdrec-method cd)))
+             ((d2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set d1 (fx+ off 3) (zipcdrec-uncomp cd)) (fx+ off 4) (zipcdrec-crc cd)) (fx+ off 5) (if (eq (zipcdrec-kind cd) 'dir) 1 0))))
+        (pack-work-meta (cdr ws) (fx+ i 1) d2))))
+
+  ;; Pairs verified ZipWorkRec metadata with extracted payload strings in exact Central Directory order.
+  (def- zip-build-entries ((ws (list ZipWorkRec)) (pays (list str)) (acc (list ArchiveEntry))) -> (list ArchiveEntry)
+    (if (or (null ws) (null pays)) (reverse acc)
+      (let ((cd (zipworkrec-cd (car ws))))
+        (zip-build-entries (cdr ws) (cdr pays)
+                           (cons (make-archiveentry (zipcdrec-canon-path cd) (zipcdrec-kind cd)
+                                                    (car pays) (zipcdrec-mode cd) (zipcdrec-mtime cd)) acc)))))
+
+  ;; Packs ArchiveEntry list into a PKZIP .zip archive in parallel via pmap-vec (bit-exact with zip-pack-opts).
+  (def zip-pack-opts-par ((entries (list ArchiveEntry)) (opts ZipPackOpts) (threads i64)) -> (res/Result str str)
+    (let ((m (zippackopts-method opts)) (lv (zippackopts-level opts)) (cmt (zippackopts-comment opts)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (res/Err "archive: threads out of allowed range"))
+        ((or (fx<= threads 1) (fx= m 0)) (zip-pack-opts entries opts))
+        ((not (fx= m 8)) (res/Err "archive: zip unsupported compression method"))
+        ((fx> (len cmt) 65535) (res/Err "archive: zip comment exceeds 65535 bytes"))
+        ((contains-eocd-sig? cmt) (res/Err "archive: zip comment contains EOCD signature"))
+        (t (let ((eocd-sz (fx+ 22 (len cmt))))
+             (bind-ok ((pre (zip-precheck entries 8 0 eocd-sz eocd-sz eocd-sz nil))
+                       (comps (zp/zip-deflate-batch-par (zippre-datas pre) lv (fx- (max-output-bytes) (zippre-hdr-tot pre)) threads)))
+               (res/Ok (strbuf-to-str (zip-emit-loop entries comps 8 cmt 0 0 0
+                         (strbuf-new (fx+ (zippre-hdr-tot pre) (sum-str-lens comps 0))) (strbuf-new (zippre-cd-tot pre)))))))))))
+
+  ;; Packs ArchiveEntry list into a PKZIP .zip archive in parallel with default DEFLATE level 6 options.
+  (def zip-pack-par ((entries (list ArchiveEntry)) (threads i64)) -> (res/Result str str)
+    (zip-pack-opts-par entries (default-zip-pack-opts) threads))
+
+  ;; Unpacks a PKZIP .zip archive in parallel via pmap-vec after full CD/LFH/overlap/limit pre-validation.
+  (def zip-unpack-opts-par ((raw str) (opts ArchiveUnpackOpts) (threads i64)) -> (res/Result (list ArchiveEntry) str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "archive: threads out of allowed range"))
+      ((fx<= threads 1) (zip-unpack-opts raw opts))
+      (t (let ((max-e (clamp-nonneg (archiveunpackopts-max-entries opts))) (max-eb (clamp-nonneg (archiveunpackopts-max-entry-bytes opts)))
+               (max-tb (clamp-nonneg (archiveunpackopts-max-total-bytes opts))) (rej-dup (archiveunpackopts-reject-duplicates opts)))
+           (bind-ok ((eocd (parse-zip-eocd raw)))
+             (let ((cnt (zipeocd-entries eocd)) (cd-off (zipeocd-cd-off eocd)) (cd-sz (zipeocd-cd-size eocd)))
+               (cond
+                 ((> cnt max-e) (res/Err "archive: entry count exceeds max-entries"))
+                 ((fx= cnt 0) (if (and (fx= cd-off 0) (fx= cd-sz 0)) (res/Ok nil) (res/Err "archive: zip unreferenced data or polyglot gap")))
+                 (t (let (((seen0 (!map str bool)) (make-map)))
+                      (bind-ok ((cds (parse-zip-cd raw cd-off (fx+ cd-off cd-sz) cnt max-eb max-tb rej-dup seen0 0 nil))
+                                (ws (verify-zip-locals raw cd-off cnt cds 0 t nil))
+                                (pays (zp/zip-extract-batch-par raw (pack-work-meta ws 0 (i64-vec-make (fx* cnt 6) 0)) cnt max-eb threads)))
+                        (res/Ok (zip-build-entries ws pays nil))))))))))))
+
+  ;; Unpacks a PKZIP .zip archive in parallel via pmap-vec with default security and resource limits.
+  (def zip-unpack-par ((raw str) (threads i64)) -> (res/Result (list ArchiveEntry) str)
+    (zip-unpack-opts-par raw (default-unpack-opts) threads)))
