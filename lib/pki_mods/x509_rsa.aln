@@ -1,0 +1,292 @@
+;;; lib/pki_mods/x509_rsa.aln -- Constant-time validation of RSA private keys
+;;;
+;;; Compiles with `--caps none --strict-types`. Works on the big-endian DER INTEGER contents of a PKCS#1 key.
+;;;   - rsa-key-check, run on every key load: exact arithmetic consistency of all eight numbers, then one CRT private
+;;;     operation per factor, on one public base, that e must undo.
+;;;   - rsa-key-primes?, run on request: Lehmann primality test of both factors, which is probabilistic.
+;;; Neither makes CRT signing safe by itself. rsa-key-check catches corrupted keys, but a key crafted with a composite factor
+;;; can pass it, and a wrong CRT signature reveals a factor. Any CRT signer must check s^e = m before it releases s.
+;;;
+;;; Constant time covers the arithmetic on secret numbers in this file: the functions marked `ct-check`, verified by
+;;; alien-ir-verify, and bytes-modexp-ct. It does not cover the steps around it in x509.aln: PEM decoding, DER parsing, which
+;;; branches on whether a number has a sign octet, and the final conversion of d, p and q to big integers. Byte lengths, the
+;;; public key, and whether a key is valid are treated as public.
+
+(module x509_rsa
+  (import result :as r)
+  (import crypto :as crypto)
+  (export RsaKeyBytes make-rsakeybytes rsakeybytes-n rsakeybytes-e rsakeybytes-d rsakeybytes-p rsakeybytes-q rsa-max-private-modulus-bits rsa-max-private-prime-bits rsa-key-check rsa-key-primes?)
+
+  ;; Largest RSA modulus accepted in a private key.
+  (def rsa-max-private-modulus-bits () -> i64 8192)
+
+  ;; Largest RSA prime accepted in a private key, which is the operand limit of bytes-modexp-ct. A key with unequal primes can
+  ;; exceed it below the modulus limit.
+  (def rsa-max-private-prime-bits () -> i64 4096)
+
+  ;; PKCS#1 RSAPrivateKey numbers as minimal big-endian bytes without a sign octet; e is an odd integer in [3, 2^32).
+  (struct RsaKeyBytes (n str) (e i64) (d str) (p str) (q str) (dp str) (dq str) (qi str))
+
+  ;; 1. Fixed-size arithmetic on little-endian 24-bit limbs
+  ;;
+  ;; Every number is a 512-entry i64-vec, although at most 344 limbs are used, and every index is masked with 511. That gives
+  ;; the constant-time checker a proven bound for each access.
+
+  ;; Number of 24-bit limbs that hold nbytes bytes.
+  (def- limbs-for ((nbytes i64)) -> i64 (fx/ (fx+ nbytes 2) 3))
+
+  ;; Byte of s at index i, or 0 when i is negative.
+  (def- byte-or-0 ((s str) (i i64)) -> i64 (if (fx< i 0) 0 (byte s i)))
+
+  ;; Store big-endian s into limbs v[i..k).
+  (def- load-loop ((v !i64-vec) (s str) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k)
+      v
+      (let ((o (fx- (len s) (fx* 3 (fx+ i 1)))))
+        (load-loop (put v (fxand i 511) (fxor (fxshl (byte-or-0 s o) 16) (fxor (fxshl (byte-or-0 s (fx+ o 1)) 8) (byte-or-0 s (fx+ o 2)))))
+          s (fx+ i 1) k))))
+
+  ;; Load big-endian s into k limbs. s must fit.
+  (def- load-limbs ((s str) (k i64)) -> i64-vec
+    (load-loop (i64-vec-make 512 0) s 0 k))
+
+  ;; Add a * b[j..nb) + c into v at offset i, keeping every limb below 2^24, and store the last carry after the row.
+  (def- mul-row ((v !i64-vec) (a i64) (b i64-vec) (i i64) (j i64) (nb i64) (c i64)) -> !i64-vec
+    (if (fx>= j nb)
+      (put v (fxand (fx+ i nb) 511) c)
+      (let ((x (fx+ (fx+ (at v (fxand (fx+ i j) 511)) c) (fx* a (at b (fxand j 511))))))
+        (mul-row (put v (fxand (fx+ i j) 511) (fxand x 16777215)) a b i (fx+ j 1) nb (fxand (fxshr x 24) 16777215)))))
+
+  ;; Add a[i..na) * b into v.
+  (def- mul-rows ((v !i64-vec) (a i64-vec) (b i64-vec) (i i64) (na i64) (nb i64)) -> !i64-vec
+    (if (fx>= i na)
+      v
+      (mul-rows (mul-row v (at a (fxand i 511)) b i 0 nb 0) a b (fx+ i 1) na nb)))
+
+  ;; Exact product of a (na limbs) and b (nb limbs) in na + nb limbs.
+  (def- mul ((a i64-vec) (b i64-vec) (na i64) (nb i64)) -> i64-vec
+    (mul-rows (i64-vec-make 512 0) a b 0 na nb))
+
+  ;; Double the value in v[i..k), add carry c, and store in v[k] an all-ones mask iff the result is at least m.
+  (def- double-cmp ((v !i64-vec) (m i64-vec) (i i64) (k i64) (c i64) (bw i64)) -> !i64-vec
+    (if (fx>= i k)
+      (put v (fxand k 511) (fx- 0 (fxor c (fx- 1 bw))))
+      (let* ((x (fxor (fxshl (at v (fxand i 511)) 1) c))
+             (lo (fxand x 16777215)))
+        (double-cmp (put v (fxand i 511) lo) m (fx+ i 1) k (fxshr x 24) (fxand (fxshr (fx- (fx- lo (at m (fxand i 511))) bw) 30) 1)))))
+
+  ;; Subtract m & mask from v[i..k).
+  (def- sub-masked ((v !i64-vec) (m i64-vec) (mask i64) (i i64) (k i64) (bw i64)) -> !i64-vec
+    (if (fx>= i k)
+      v
+      (let ((x (fx- (fx- (at v (fxand i 511)) (fxand (at m (fxand i 511)) mask)) bw)))
+        (sub-masked (put v (fxand i 511) (fxand x 16777215)) m mask (fx+ i 1) k (fxand (fxshr x 30) 1)))))
+
+  ;; Shift the bits of x from bit index i down to 0 into the remainder v modulo m.
+  (def- rem-loop ((v !i64-vec) (x i64-vec) (m i64-vec) (i i64) (k i64)) -> !i64-vec
+    (if (fx< i 0)
+      v
+      (let* (((v1 !i64-vec) (double-cmp v m 0 k (fxand (fxshr (at x (fxand (fx/ i 24) 511)) (fxand (fx- i (fx* 24 (fx/ i 24))) 31)) 1) 0))
+             (mask (at v1 (fxand k 511))))
+        (rem-loop (sub-masked v1 m mask 0 k 0) x m (fx- i 1) k))))
+
+  ;; Copy x[from + i] into v[i] for i in [i, k).
+  (def- copy-from ((v !i64-vec) (x i64-vec) (from i64) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k) v (copy-from (put v (fxand i 511) (at x (fxand (fx+ from i) 511))) x from (fx+ i 1) k)))
+
+  ;; x mod m, for nx >= k - 1 limbs of x and k limbs of m whose value is at least 2^(24 * (k - 1)), so that the top k - 1
+  ;; limbs of x are already reduced. Entry k of the result is scratch.
+  (def- rem ((x i64-vec) (m i64-vec) (nx i64) (k i64)) -> i64-vec
+    (let ((low (fx- nx (fx- k 1))))
+      (rem-loop (copy-from (i64-vec-make 512 0) x low 0 (fx- k 1)) x m (fx- (fx* 24 low) 1) k)))
+
+  ;; OR of the differences between a[i..k) and b[i..k), accumulated onto acc: 0 iff equal.
+  (def- diff-loop ((a i64-vec) (b i64-vec) (i i64) (k i64) (acc i64)) -> i64
+    (if (fx>= i k) acc (diff-loop a b (fx+ i 1) k (fxor acc (fxxor (at a (fxand i 511)) (at b (fxand i 511)))))))
+
+  ;; Final borrow of a[i..k) - b[i..k) - bw: 1 iff a < b.
+  (def- borrow-loop ((a i64-vec) (b i64-vec) (i i64) (k i64) (bw i64)) -> i64
+    (if (fx>= i k)
+      bw
+      (borrow-loop a b (fx+ i 1) k (fxand (fxshr (fx- (fx- (at a (fxand i 511)) (at b (fxand i 511))) bw) 30) 1))))
+
+  ;; The value 1 in k limbs.
+  (def- one-limbs ((k i64)) -> i64-vec (put (i64-vec-make 512 0) 0 1))
+
+  ;; Zero iff a * b = 1 (mod m), for k limbs of m.
+  (def- inverse-diff ((a i64-vec) (b i64-vec) (m i64-vec) (na i64) (nb i64) (k i64)) -> i64
+    (diff-loop (rem (mul a b na nb) m (fx+ na nb) k) (one-limbs k) 0 k 0))
+
+  ;; Copy of odd m with its lowest bit cleared, which is m - 1.
+  (def- minus-one ((m i64-vec) (k i64)) -> i64-vec
+    (let (((v !i64-vec) (copy-from (i64-vec-make 512 0) m 0 0 k)))
+      (put v 0 (fxand (at m 0) 16777214))))
+
+  ;; 2. Consistency of one key
+
+  ;; Zero iff e * d = 1 (mod f - 1) for an odd factor f.
+  ;; ct-check: 1s,3s
+  (def- exponent-diff ((ev i64-vec) (d str) (nd i64) (f str)) -> i64
+    (let ((k (limbs-for (len f))))
+      (inverse-diff (load-limbs d nd) ev (minus-one (load-limbs f k) k) nd 2 k)))
+
+  ;; Zero iff the CRT exponent df is the inverse of e modulo f - 1 and is below f - 1. df must not be longer than f.
+  ;; ct-check: 1s,2s
+  (def- crt-exponent-diff ((ev i64-vec) (df str) (f str)) -> i64
+    (let* ((k (limbs-for (len f)))
+           (fm1 (minus-one (load-limbs f k) k))
+           (dv (load-limbs df k)))
+      (fxor (inverse-diff dv ev fm1 k 2 k) (fx- 1 (borrow-loop dv fm1 0 k 0)))))
+
+  ;; Zero iff qi is the inverse of q modulo p and is below p. qi must not be longer than p.
+  ;; ct-check: 0s,1s,2s
+  (def- crt-coefficient-diff ((qi str) (q str) (p str)) -> i64
+    (let* ((k (limbs-for (len p)))
+           (nq (limbs-for (len q)))
+           (pv (load-limbs p k))
+           (qv (load-limbs qi k)))
+      (fxor (inverse-diff qv (load-limbs q nq) pv k nq k) (fx- 1 (borrow-loop qv pv 0 k 0)))))
+
+  ;; Zero iff d < n. d must not be longer than n.
+  ;; ct-check: 0s
+  (def- below-diff ((d str) (n str)) -> i64
+    (let ((k (limbs-for (len n))))
+      (fx- 1 (borrow-loop (load-limbs d k) (load-limbs n k) 0 k 0))))
+
+  ;; Zero iff p * q = n, given that n is not longer than p and q together.
+  ;; ct-check: 1s,2s
+  (def- product-diff ((n str) (p str) (q str)) -> i64
+    (let* ((np (limbs-for (len p))) (nq (limbs-for (len q))) (k (fx+ np nq)))
+      (diff-loop (mul (load-limbs p np) (load-limbs q nq) np nq) (load-limbs n k) 0 k 0)))
+
+  ;; Four big-endian bytes of e in [0, 2^32).
+  (def- e-bytes ((e i64)) -> str
+    (cat (bytes-byte (fxand (fxshr e 24) 255)) (bytes-byte (fxand (fxshr e 16) 255))
+         (bytes-byte (fxand (fxshr e 8) 255)) (bytes-byte (fxand e 255))))
+
+  ;; Public pseudorandom bytes, at least need of them, from SHA-256 over the modulus, a round number and a counter.
+  (def- public-bytes ((n str) (round i64) (ctr i64) (need i64) (acc str)) -> str
+    (if (fx>= (len acc) need)
+      acc
+      (public-bytes n round (fx+ ctr 1) need
+        (cat acc (crypto/sha256 (cat (bytes-byte (fxand round 255)) (bytes-byte (fxand ctr 255)) n))))))
+
+  ;; True iff (b ^ dp) ^ e = b modulo p, and likewise for q, for one public base b hashed from the modulus. A random composite
+  ;; factor fails, even when every number is consistent. A crafted one can pass and still sign other messages wrongly.
+  (def- crt-round-trip? ((k RsaKeyBytes)) -> bool
+    (let* ((p (rsakeybytes-p k)) (q (rsakeybytes-q k)) (np (len p))
+           (b (sub (public-bytes (rsakeybytes-n k) 0 0 (if (fx> np (len q)) np (len q)) "") 0 (if (fx> np (len q)) np (len q))))
+           (one (bytes-byte 1))
+           (e (e-bytes (rsakeybytes-e k)))
+           (s (bytes-modexp-ct-x2 b (rsakeybytes-dp k) p b (rsakeybytes-dq k) q))
+           (back (bytes-modexp-ct-x2 (sub s 0 np) e p (sub s np (len s)) e q)))
+      (crypto/ct-eq back (bytes-modexp-ct-x2 b one p b one q))))
+
+  ;; True iff f is odd and at least 3, as every RSA factor must be.
+  (def- odd-factor? ((f str)) -> bool
+    (and (fx= (fxand (byte f (fx- (len f) 1)) 1) 1) (or (fx> (len f) 1) (fx> (byte f 0) 1))))
+
+  ;; Value of at most four big-endian bytes s[i..).
+  (def- small-value ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (small-value s (fx+ i 1) (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; True iff e is odd, in [3, 2^32) and below n.
+  (def- exponent-ok? ((e i64) (n str)) -> bool
+    (and (fx>= e 3) (fx< e 4294967296) (fx= (fxand e 1) 1) (or (fx> (len n) 4) (fx< e (small-value n 0 0)))))
+
+  ;; True iff every number is non-empty and has no leading zero byte, which the fixed-size arithmetic relies on.
+  (def- all-minimal? ((xs (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((or (fx= (len (car xs)) 0) (fx= (byte (car xs) 0) 0)) nil)
+      (t (all-minimal? (cdr xs)))))
+
+  ;; Validate an RSA private key on load: limits, exact consistency of every number, and one CRT operation per factor. This
+  ;; rejects corrupted keys. It does not prove that every CRT signature is right (see the top of the file).
+  (def rsa-key-check ((k RsaKeyBytes)) -> (r/Result bool str)
+    (let* ((n (rsakeybytes-n k)) (d (rsakeybytes-d k)) (p (rsakeybytes-p k)) (q (rsakeybytes-q k))
+           (nn (limbs-for (len n))) (ev (load-limbs (e-bytes (rsakeybytes-e k)) 2)))
+      (cond
+        ((not (all-minimal? (list n d p q (rsakeybytes-dp k) (rsakeybytes-dq k) (rsakeybytes-qi k))))
+         (r/Err "x509: PKCS#1 RSA key number is empty or not minimally encoded"))
+        ((not (exponent-ok? (rsakeybytes-e k) n)) (r/Err "x509: RSA public exponent out of range (3 <= e < 2^32, odd)"))
+        ((fx> (len n) (fx/ (rsa-max-private-modulus-bits) 8))
+         (r/Err "x509: PKCS#1 RSA private key modulus exceeds 8192 bits"))
+        ((or (fx> (len p) (fx/ (rsa-max-private-prime-bits) 8)) (fx> (len q) (fx/ (rsa-max-private-prime-bits) 8))) (r/Err "x509: PKCS#1 RSA prime exceeds 4096 bits"))
+        ((or (crypto/ct-eq p (bytes-byte 1)) (crypto/ct-eq q (bytes-byte 1)))
+         (r/Err "x509: PKCS#1 RSA primes must be > 1"))
+        ((crypto/ct-eq p q) (r/Err "x509: PKCS#1 RSA primes must be distinct"))
+        ((or (fx> (len d) (len n)) (not (fx= (below-diff d n) 0)))
+         (r/Err "x509: PKCS#1 RSA private exponent must be < modulus"))
+        ((or (fx> (len n) (fx+ (len p) (len q))) (not (fx= (product-diff n p q) 0)))
+         (r/Err "x509: PKCS#1 RSA primes do not multiply to modulus"))
+        ((not (and (odd-factor? p) (odd-factor? q))) (r/Err "x509: PKCS#1 RSA factors must be odd"))
+        ((not (fx= (fxor (exponent-diff ev d nn p) (exponent-diff ev d nn q)) 0))
+         (r/Err "x509: PKCS#1 RSA private exponent does not match e, p, q"))
+        ((or (fx> (len (rsakeybytes-dp k)) (len p)) (fx> (len (rsakeybytes-dq k)) (len q))
+             (fx> (len (rsakeybytes-qi k)) (len p))
+             (not (fx= (fxor (crt-coefficient-diff (rsakeybytes-qi k) q p)
+                         (fxor (crt-exponent-diff ev (rsakeybytes-dp k) p) (crt-exponent-diff ev (rsakeybytes-dq k) q)))
+                       0)))
+         (r/Err "x509: PKCS#1 RSA CRT parameters inconsistent with p, q, d"))
+        ((not (crt-round-trip? k))
+         (r/Err "x509: PKCS#1 RSA factors must be prime (a CRT operation does not invert e)"))
+        (t (r/Ok t)))))
+
+  ;; 3. Primality on request
+
+  ;; Append s[i..) shifted right by one bit to sb, where hi is the last bit of the previous byte.
+  (def- shr1-loop ((sb !strbuf) (s str) (i i64) (hi i64)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (shr1-loop (strbuf-push-byte! sb (fxor (fxshl hi 7) (fxshr b 1))) s (fx+ i 1) (fxand b 1)))))
+
+  ;; f >> 1 in as many bytes as f.
+  ;; ct-check: 0s
+  (def- half ((f str)) -> str (shr1-loop (strbuf-new (len f)) f 0 0))
+
+  ;; OR of all bytes of y[i..end) except the last, which is instead compared with last: 0 iff y is that small value.
+  ;; ct-check: 0s,3x,4x
+  (def- small-diff ((y str) (i i64) (end i64) (last i64) (acc i64)) -> i64
+    (if (fx>= i (fx- end 1))
+      (fxor acc (fxxor (byte y i) last))
+      (small-diff y (fx+ i 1) end last (fxor acc (byte y i)))))
+
+  ;; OR of the differences between y[i..end) and odd f - 1, which only differs from f in the lowest bit: 0 iff equal.
+  ;; ct-check: 0s,1s,4x
+  (def- minus-one-diff ((y str) (f str) (i i64) (o i64) (acc i64)) -> i64
+    (if (fx>= i (fx- (len f) 1))
+      (fxor acc (fxxor (byte y (fx+ o i)) (fxand (byte f i) 254)))
+      (minus-one-diff y f (fx+ i 1) o (fxor acc (fxxor (byte y (fx+ o i)) (byte f i))))))
+
+  ;; 1 when byte-sized x is 0, else 0.
+  ;; ct-check: 0x
+  (def- zero-bit ((x i64)) -> i64 (fxand (fxshr (fx- x 1) 30) 1))
+
+  ;; One Lehmann round result y[o..o + len f) for factor f: 1 when it is 1, 2 when f - 1, 4 when 0 (f divides the base, which
+  ;; only happens for tiny factors and says nothing), and 0 for any other value, which proves f composite.
+  ;; ct-check: 0s,1s
+  (def- lehmann-code ((y str) (f str) (o i64)) -> i64
+    (fxor (zero-bit (small-diff y o (fx+ o (len f)) 1 0))
+      (fxor (fxshl (zero-bit (minus-one-diff y f 0 o 0)) 1) (fxshl (zero-bit (small-diff y o (fx+ o (len f)) 0 0)) 2))))
+
+  ;; Run rounds [i..64) of the Lehmann test on p and q together. sp and sq collect the codes seen, bad any code 0.
+  (def- lehmann-loop ((n str) (p str) (q str) (hp str) (hq str) (i i64) (sp i64) (sq i64) (bad i64)) -> bool
+    (if (fx>= i 64)
+      (and (fx= bad 0) (fx= (fxand (fxand (fxshr sp 1) (fxshr sq 1)) 1) 1))
+      (let* ((need (fx+ 16 (if (fx> (len p) (len q)) (len p) (len q))))
+             (b (public-bytes n (fx+ i 1) 0 need ""))
+             (b1 (if (fx> (len b) 512) (sub b 0 512) b))
+             (y (bytes-modexp-ct-x2 b1 hp p b1 hq q))
+             (cp (lehmann-code y p 0))
+             (cq (lehmann-code y q (len p))))
+        (lehmann-loop n p q hp hq (fx+ i 1) (fxor sp cp) (fxor sq cq) (fxor bad (fxor (zero-bit cp) (zero-bit cq)))))))
+
+  ;; True iff rsa-key-check accepts the key and both factors are probably prime. For a prime f, b ^ ((f - 1) / 2) is 1 or f - 1, and
+  ;; f - 1 for half of all b. A composite either never gives f - 1 or fails at least half of all b, so 64 rounds with
+  ;; bases hashed from the modulus leave an error of about 2^-64. The exponent f >> 1 needs no secret-dependent step.
+  (def rsa-key-primes? ((k RsaKeyBytes)) -> bool
+    (let ((p (rsakeybytes-p k)) (q (rsakeybytes-q k)))
+      (and (r/ok-p (rsa-key-check k))
+           (lehmann-loop (rsakeybytes-n k) p q (half p) (half q) 0 0 0 0)))))

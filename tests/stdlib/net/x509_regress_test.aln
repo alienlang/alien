@@ -14,6 +14,7 @@
 (import x509_ext :as xext)
 (import x509_verify :as xverify)
 (import x509 :as x509)
+(import x509_rsa :as xrsa)
 
 ;; Record a failed check message onto fails when ok is false.
 (def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
@@ -822,6 +823,187 @@
       (chk (equal (funcall signed-as (h2b "300d06092a864886f70d01010b0500")) no-ca) "v1-names: Ed25519 key declared as RSA-signed cannot issue")
       (chk (equal (funcall signed-as (h2b "300a06082a8648ce3d040302")) no-ca) "v1-names: Ed25519 key declared as ECDSA-signed cannot issue"))))
 
+;; RSA private keys as hex numbers n, e, d, p, q, dP, dQ, qInv. This one is valid, with 256-bit primes.
+(def- rsa-good () -> (list str)
+  (list "7ef6584034fd37a784c382474e0d9538cd790af2e0a4bacdffc1827deee9a5c0e5457b5152a548053ec7144387083ecc22c9fd8a8f8f36ea61c4e0c629d4efff"
+        "010001"
+        "1fb34ba2b0785f2a8d1c31cdb2fff237ce1a00715744da3db033b56cd337f48222363d76dd60e6be10718aacd15541a6ba8451d5ad4b010511c5e5e7ad1b1a3d"
+        "8db5d4412837f4186f27c1b9e3c6dedb9b792afa2a3d418da754a29ff143e545"
+        "e55b93ad8976b471dd7f57d1e45def2675eb0e8fa090360d27c7655a7b434a73"
+        "2dfa137e7c5d030e366a30b96e0464e3dd6287a618b43d238769b745ab527afd"
+        "b66aab7dee42f72948ddab5f489e5d42ddae621a61bdd0ff8d8fcd50b590c379"
+        "8512012ac69929e83266deab3470be05b9b68bd31ca37b7b33722e043948870d"))
+
+;; Every number is consistent, but p is a product of two primes, so CRT signatures are wrong and reveal q.
+(def- rsa-composite () -> (list str)
+  (list "9f16973171e4c0db092e94ea4192a16bf5de0b0d981aa3d66cdac7cc40c77e6d905029b36bc2a4cba8c20675e3073b089a84e94faa49ff6840276bc03294798f"
+        "010001"
+        "05deed0c6f920c05e944554d81c6f9fb047341c02a2d4d7f83bbdd24adfd4eae8860ff18db9846a90e096e9b1e571969f33fe3aea1a72442ad2a40072ec553a5"
+        "b191680bd81eece0268ee12dd170a3ae6ae721fc48d63775b97cd94fe1130175"
+        "e55b93ad8976b471dd7f57d1e45def2675eb0e8fa090360d27c7655a7b434a73"
+        "855f2b206257702238b3eeeca4388fa8ed40e824ff6c6f41ac6ddb28056d6a15"
+        "b66aab7dee42f72948ddab5f489e5d42ddae621a61bdd0ff8d8fcd50b590c379"
+        "578a91c0a702705bf478199022cade08148f737c98971f4b7c8e082dc90c7dac"))
+
+;; p is the Carmichael number 232250619601. CRT operations still invert e, so only the primality test can reject it.
+(def- rsa-carmichael () -> (list str)
+  (list "3072886a5a2b70939634bce5d54f5873925cbb3526822ac8e57bf9a09406f3031c5b5909e3"
+        "010001"
+        "035824aa92b70fc40a9fa81cc8ac973c1f312fdf2129b74c7998c7d21eb551217301156b81"
+        "36133736d1"
+        "e55b93ad8976b471dd7f57d1e45def2675eb0e8fa090360d27c7655a7b434a73"
+        "03d592f9b1"
+        "b66aab7dee42f72948ddab5f489e5d42ddae621a61bdd0ff8d8fcd50b590c379"
+        "1533cd0a75"))
+
+;; Every number is consistent and p = (2m + 1)(4m + 1) for two primes, chosen so that the base tested on load passes. About
+;; half of all other CRT signatures with this key are wrong and reveal a factor.
+(def- rsa-crafted () -> (list str)
+  (list "3a1892785088580bc59062c118fd5317454bfde89860f314a6adadaada16da93be57c8ea61744b1f67272385d08716c3c14f6d9fab34be46c3d2ffd4dafb81d7"
+    "010001"
+    "0562960a74009214be97e9d22caefd543e0bfe0f0b8cdfb60d80878566437c62dfcd4b030be171e94e47ee38af235625bd8e985516f7384717713bc7bae5c115"
+    "46985c0e6a75d6998256b30b056f71e9e60b371646c17408446c826c2da3e47d"
+    "d2ac932fb08a9e3d386ee75ca0517c0e2183fa25d41c74816a59ea5a251f33e3"
+    "1a0d35c39823fe5ace0fa2a9098b73f546109376a40bd5ff0b09242439bf869d"
+    "1b24d921ffe11c5a4ef71b203817c7a01a7962b5950ac5881727d6a61eba5279"
+    "264f80c854b73e9d66b72f116bae3284e523c03717ec85bd329042e8e6731d3d"))
+
+;; rsa-good with p and q exchanged, dP and dQ exchanged, and qInv recomputed. It is the same valid key.
+(def- rsa-swapped () -> (list str)
+  (let ((g (rsa-good)))
+    (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 4 g) (nth 3 g) (nth 6 g) (nth 5 g)
+      "0dfbd524a21dd93fc263b98729981b41bb061c480e856c4bf25ebb014f72ea95")))
+
+;; Encode hex numbers as DER INTEGERs with a sign octet where needed.
+(def- der-ints ((xs (list str)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let* ((b (h2b (car xs)))
+           (c (if (and (fx> (len b) 0) (fx>= (byte b 0) 128)) (cat (bytes-byte 0) b) b)))
+      (der-ints (cdr xs) (cat acc (tlv1 2 c))))))
+
+;; Load an RSA key in PKCS#8 form: "ok", or the error. With primes?, use the entry point that also tests primality.
+(def- rsa-load ((xs (list str)) (primes? bool)) -> str
+  (let* ((p1 (tlv1 48 (cat (tlv1 2 (bytes-byte 0)) (der-ints xs ""))))
+         (p8 (tlv1 48 (cat (tlv1 2 (bytes-byte 0)) (h2b "300d06092a864886f70d0101010500") (tlv1 4 p1)))))
+    (match (if primes? (x509/pkcs8-parse-der-check-primes p8) (x509/pkcs8-parse-der p8))
+      ((r/Err e) e)
+      ((r/Ok k)
+       (match k
+         ((x509/PrivRsa n _e d p q _b)
+          (if (and (= n (xc/bytes->uint (h2b (nth 0 xs)))) (= d (xc/bytes->uint (h2b (nth 2 xs)))) (= n (* p q))) "ok" "wrong key"))
+         (_ "wrong key type"))))))
+
+;; The key xs with number i replaced by hex.
+(def- with-num ((xs (list str)) (i i64) (hex str)) -> (list str)
+  (if (fx= i 0) (cons hex (cdr xs)) (cons (car xs) (with-num (cdr xs) (fx- i 1) hex))))
+
+;; hex with bit 1 of its last byte flipped, which keeps odd numbers odd.
+(def- flip-bit1 ((hex str)) -> str
+  (let* ((b (h2b hex)) (n (fx- (len b) 1)))
+    (crypto/hex-encode (cat (sub b 0 n) (bytes-byte (fxxor (byte b n) 2))))))
+
+;; Changes that only one check each can catch, on rsa-good: exponents that are right modulo their factor minus one but too
+;; large, a private exponent right for one factor only, and an even factor.
+(def- test-rsa-key-each-check ((fails (list str))) -> (list str)
+  (let* ((g (rsa-good))
+         (crt "x509: PKCS#1 RSA CRT parameters inconsistent with p, q, d")
+         (exp "x509: PKCS#1 RSA private exponent does not match e, p, q")
+         ;; dP + (p - 1), d + (p - 1) and d + (q - 1).
+         (dp-big "bbafe7bfa494f726a591f27351cb43bf78dbb2a042f17eb12ebe59e59c966041")
+         (d-only-p "1fb34ba2b0785f2a8d1c31cdb2fff237ce1a00715744da3db033b56cd337f482afec11b80598dad67f994c66b51c208255fd7ccfd7884292b91a88879e5eff81")
+         (d-only-q "1fb34ba2b0785f2a8d1c31cdb2fff237ce1a00715744da3db033b56cd337f4830791d12466d79b2fedf0e27eb5b330cd306f60654ddb3712398d4b42285e64af")
+         (even-p "8db5d4412837f4186f27c1b9e3c6dedb9b792afa2a3d418da754a29ff143e546")
+         (even-n "7ef6584034fd37a784c382474e0d9538cd790af2e0a4bacdffc1827deee9a5c1caa10efedc1bfc771c466c156b662df298b50c1a301f6cf7898c4620a5183a72"))
+    (->> fails
+      (chk (equal (rsa-load (rsa-swapped) nil) "ok") "rsa-each: valid key with p and q exchanged loads")
+      (chk (equal (rsa-load (with-num g 5 dp-big) nil) crt) "rsa-each: dP not below p - 1 rejected")
+      (chk (equal (rsa-load (with-num (rsa-swapped) 6 dp-big) nil) crt) "rsa-each: dQ not below q - 1 rejected")
+      (chk (equal (rsa-load (with-num g 2 d-only-p) nil) exp) "rsa-each: d right modulo p - 1 only rejected")
+      (chk (equal (rsa-load (with-num g 2 d-only-q) nil) exp) "rsa-each: d right modulo q - 1 only rejected")
+      (chk (equal (rsa-load (with-num (with-num g 3 even-p) 0 even-n) nil) "x509: PKCS#1 RSA factors must be odd")
+        "rsa-each: even factor rejected"))))
+
+;; Verdict of the exported module functions on a key given directly: rsa-key-check's error or "ok", then the primality result.
+(def- rsa-direct ((e i64) (xs (list str))) -> str
+  (let ((k (xrsa/make-rsakeybytes (h2b (nth 0 xs)) e (h2b (nth 1 xs)) (h2b (nth 2 xs)) (h2b (nth 3 xs)) (h2b (nth 4 xs))
+             (h2b (nth 5 xs)) (h2b (nth 6 xs)))))
+    (cat (match (xrsa/rsa-key-check k) ((r/Ok _) "ok") ((r/Err m) m)) (if (xrsa/rsa-key-primes? k) " prime" " not-prime"))))
+
+;; The exported x509_rsa functions reject what the DER parser would never pass them, and never raise. Numbers are n, d, p, q,
+;; dP, dQ, qInv of the toy key 61 * 53.
+(def- test-rsa-direct-input ((fails (list str))) -> (list str)
+  (let* ((toy (list "0ca1" "0ac1" "3d" "35" "35" "31" "26"))
+         (exp "x509: RSA public exponent out of range (3 <= e < 2^32, odd) not-prime")
+         (enc "x509: PKCS#1 RSA key number is empty or not minimally encoded not-prime"))
+    (->> fails
+      (chk (equal (rsa-direct 17 toy) "ok prime") (cat "rsa-direct: toy key: " (rsa-direct 17 toy)))
+      (chk (equal (rsa-direct 1 (list "0ca1" "01" "3d" "35" "01" "01" "26")) exp) "rsa-direct: e = 1 rejected")
+      (chk (equal (rsa-direct 16 toy) exp) "rsa-direct: even e rejected")
+      (chk (equal (rsa-direct 4294967313 toy) exp) "rsa-direct: e = 2^32 + 17 rejected, not cut to 17")
+      (chk (equal (rsa-direct 65537 toy) exp) "rsa-direct: e not below n rejected")
+      (chk (equal (rsa-direct -17 toy) exp) "rsa-direct: negative e rejected")
+      (chk (equal (rsa-direct 17 (list "3d0000b7" "0ac1" "0000003d" "01000003" "35" "31" "26")) enc) "rsa-direct: leading zeros in p rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 3 "0035")) enc) "rsa-direct: leading zero in q rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 0 "000ca1")) enc) "rsa-direct: leading zero in n rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 1 "000ac1")) enc) "rsa-direct: leading zero in d rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 4 "0035")) enc) "rsa-direct: leading zero in dP rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 5 "0031")) enc) "rsa-direct: leading zero in dQ rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 6 "0026")) enc) "rsa-direct: leading zero in qInv rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 2 "0001")) enc) "rsa-direct: p = 00 01 rejected without raising")
+      (chk (equal (rsa-direct 17 (with-num toy 2 "")) enc) "rsa-direct: empty p rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 0 "")) enc) "rsa-direct: empty n rejected")
+      (chk (equal (rsa-direct 17 (with-num toy 2 "01")) "x509: PKCS#1 RSA primes must be > 1 not-prime")
+        "rsa-direct: p = 1 is not prime and does not raise")
+      (chk (equal (rsa-direct 17 (with-num toy 2 "02")) "x509: PKCS#1 RSA primes do not multiply to modulus not-prime")
+        "rsa-direct: p = 2 is rejected and does not raise"))))
+
+;; Error for a key whose modulus and first prime have the given bit lengths and whose other numbers are not checked before
+;; the limits are.
+(def- rsa-limit-error ((nbits i64) (pbits i64)) -> str
+  (let ((num (lambda ((bits i64)) -> str
+               (crypto/hex-encode (cat (bytes-byte (fxshl 1 (fxmod (fx- bits 1) 8))) (rep-byte 0 (fx- (fx/ (fx+ bits 7) 8) 2)) (bytes-byte 1))))))
+    (rsa-load (with-num (with-num (rsa-good) 0 (funcall num nbits)) 3 (funcall num pbits)) nil)))
+
+;; Loading an RSA private key rejects corrupted numbers and random composite factors, documents what only the primality test
+;; catches, and never takes long.
+(def- test-rsa-key-load ((slack f64) (fails (list str))) -> (list str) !io
+  (let* ((g (rsa-good))
+         (bad (lambda ((i i64)) -> str (rsa-load (with-num g i (flip-bit1 (nth i g))) nil)))
+         (crt "x509: PKCS#1 RSA CRT parameters inconsistent with p, q, d")
+         (mul "x509: PKCS#1 RSA primes do not multiply to modulus")
+         (big (cat (bytes-byte 192) (rep-byte 90 1023) (bytes-byte 1)))
+         (t0 (sys-time-ns))
+         (too-big (rsa-load (with-num g 0 (crypto/hex-encode big)) nil))
+         (ms (ms-since t0)))
+    (->> fails
+      (chk (equal (rsa-load g nil) "ok") (cat "rsa-load: valid key: " (rsa-load g nil)))
+      (chk (equal (rsa-load g t) "ok") (cat "rsa-load: valid key with primality test: " (rsa-load g t)))
+      (chk (equal (funcall bad 0) mul) "rsa-load: wrong n rejected")
+      (chk (equal (funcall bad 2) "x509: PKCS#1 RSA private exponent does not match e, p, q") "rsa-load: wrong d rejected")
+      (chk (equal (funcall bad 3) mul) "rsa-load: wrong p rejected")
+      (chk (equal (funcall bad 4) mul) "rsa-load: wrong q rejected")
+      (chk (equal (funcall bad 5) crt) "rsa-load: wrong dP rejected")
+      (chk (equal (funcall bad 6) crt) "rsa-load: wrong dQ rejected")
+      (chk (equal (funcall bad 7) crt) "rsa-load: wrong qInv rejected")
+      (chk (equal (rsa-load (with-num g 5 (nth 0 g)) nil) crt) "rsa-load: dP longer than p rejected")
+      (chk (equal (rsa-load (with-num (with-num g 3 (nth 4 g)) 4 (nth 4 g)) nil) "x509: PKCS#1 RSA primes must be distinct")
+        "rsa-load: p = q rejected")
+      (chk (equal (rsa-load (rsa-composite) nil) "x509: PKCS#1 RSA factors must be prime (a CRT operation does not invert e)")
+        (cat "rsa-load: consistent key with a composite factor rejected by default: " (rsa-load (rsa-composite) nil)))
+      (chk (equal (rsa-load (rsa-crafted) nil) "ok") "rsa-load: crafted composite factor passes the default checks (known limit)")
+      (chk (equal (rsa-load (rsa-crafted) t) "x509: PKCS#1 RSA factors must be prime")
+        "rsa-load: crafted composite factor rejected by the primality test")
+      (chk (equal (rsa-limit-error 8192 4096) "x509: PKCS#1 RSA primes do not multiply to modulus")
+        (cat "rsa-load: 8192-bit modulus and 4096-bit prime are within the limits: " (rsa-limit-error 8192 4096)))
+      (chk (equal (rsa-limit-error 8193 4096) "x509: PKCS#1 RSA private key modulus exceeds 8192 bits") "rsa-load: 8193-bit modulus refused")
+      (chk (equal (rsa-limit-error 8192 4097) "x509: PKCS#1 RSA prime exceeds 4096 bits") "rsa-load: 4097-bit prime refused")
+      (chk (equal (rsa-load (rsa-carmichael) nil) "ok") "rsa-load: Carmichael factor signs correctly, so it loads by default")
+      (chk (equal (rsa-load (rsa-carmichael) t) "x509: PKCS#1 RSA factors must be prime")
+        "rsa-load: Carmichael factor rejected by the primality test")
+      (chk (equal too-big "x509: PKCS#1 RSA private key modulus exceeds 8192 bits") (cat "rsa-load: 8200-bit modulus: " too-big))
+      (chk (f64< ms (f64* slack 50.0)) (cat "rsa-load: oversized key took " (str ms) " ms")))))
+
 ;; Run every regression check and print a structured verdict.
 (def- run-regress ((slack f64) (check-timing bool)) -> i64 (!io !try)
   (let ((fails (->> nil
@@ -844,7 +1026,10 @@
                  (test-pkcs8-attr-order)
                  (test-aki-issuer-only)
                  (test-pinned-root-may-issue)
-                 (test-v1-root-names))))
+                 (test-v1-root-names)
+                 (test-rsa-key-each-check)
+                 (test-rsa-direct-input)
+                 (test-rsa-key-load slack))))
     (if (null fails)
       (progn (print "X509_REGRESS_OK") 0)
       (progn (print (cat "X509_REGRESS_FAIL " (str (reverse fails)))) 1))))

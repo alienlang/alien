@@ -97,4 +97,5 @@ x509_crypto
 x509_ext
 x509_name
 x509_pqc
+x509_rsa
 x509_verify

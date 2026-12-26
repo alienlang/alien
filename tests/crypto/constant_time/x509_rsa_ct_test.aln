@@ -1,0 +1,64 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/constant_time/x509_rsa_ct_test.aln -- Two-level CT-taint checks for RSA private-key validation
+;;;
+;;; Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR, -O1 and -O2) on x86-64 and AArch64 over every function of
+;;; lib/pki_mods/x509_rsa.aln that computes on secret numbers: the products and remainders behind the load-time checks, and the
+;;; shift and comparisons of the on-request primality test. PEM decoding, DER parsing and the final conversion to big integers
+;;; are outside this suite. Two mutants of the module that branch on a secret must fail.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Program that reaches the load-time and on-request checks, so that every checked function is compiled.
+(def- probe-src () -> str
+  (cat "(import x509_rsa :as rk)\n(import result :as r)\n"
+       "(def main () -> i64\n"
+       "  (let ((k (rk/make-rsakeybytes \"nn\" 17 \"dd\" \"p\" \"q\" \"a\" \"b\" \"c\")))\n"
+       "    (fx+ (match (rk/rsa-key-check k) ((r/Ok _) 1) ((r/Err e) (len e))) (if (rk/rsa-key-primes? k) 1 0))))\n"))
+
+;; Functions and their secret parameters.
+(def- specs () -> str
+  (cat "x509_rsa/product-diff:1s,2s,x509_rsa/exponent-diff:1s,3s,x509_rsa/crt-exponent-diff:1s,2s,"
+       "x509_rsa/crt-coefficient-diff:0s,1s,2s,x509_rsa/below-diff:0s,"
+       "x509_rsa/half:0s,x509_rsa/lehmann-code:0s,1s,x509_rsa/small-diff:0s,3x,4x,x509_rsa/minus-one-diff:0s,1s,4x,x509_rsa/zero-bit:0x"))
+
+;; Run the checker with the module taken from lib-dir and require the exit status and marker.
+(def- check ((ivf str) (comp str) (dir str) (lib-dir str) (target str) (want-rc i64) (marker str) (label str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list ivf "--compiler" comp "--target" target "--lib-dir" lib-dir "--lib-dir" "lib"
+                               "--file" (cat dir "/probe.aln") "--ct-check" (specs)) nil))
+         (out (cat (at r 1) (at r 2)))
+         (ok (and (fx= (at r 0) want-rc) (s/contains out marker))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat " (rc=" (str (at r 0)) ")\n" out))))
+    (if ok 0 1)))
+
+;; Write lib/pki_mods/x509_rsa.aln with old replaced by new into sub, and check that the mutant is rejected.
+(def- check-mutant ((ivf str) (comp str) (dir str) (sub-dir str) (old str) (new str) (label str)) -> i64 (!io !exec !fs)
+  (let* ((src (read-file "lib/pki_mods/x509_rsa.aln"))
+         (d (cat dir "/" sub-dir)))
+    (if (fx< (string-find src old 0) 0)
+      (progn (print (cat "[FAIL] " label ": mutation site not found")) 1)
+      (progn
+        (sh/mkdir-p d)
+        (write-file (cat d "/x509_rsa.aln") (s/replace-all src old new))
+        (check ivf comp dir d "x86-64-linux" 1 "secret branch" label)))))
+
+;; Check the module on both targets, then the two leaking mutants.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify"))
+        (comp (sh/realpath-existing "build/alien-compiler")))
+    (if (or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
+      (progn (print "[SKIP] x509_rsa_ct_test: build/alien-ir-verify or build/alien-compiler not found") 0)
+      (sh/with-temp-dir "x509-rsa-ct"
+        (lambda ((dir str)) -> i64
+          (let* ((_w (write-file (cat dir "/probe.aln") (probe-src)))
+                 (pass "CT-CHECK SUMMARY PASS: 20 of 20")
+                 (f1 (check ivf comp dir "lib" "x86-64-linux" 0 pass "RSA key validation CT x86-64"))
+                 (f2 (check ivf comp dir "lib" "aarch64-linux" 0 pass "RSA key validation CT aarch64"))
+                 (f3 (check-mutant ivf comp dir "m1" "(sub-masked v1 m mask 0 k 0)"
+                       "(if (fx= mask 0) v1 (sub-masked v1 m mask 0 k 0))" "mutant: reduction skipped when not needed"))
+                 (f4 (check-mutant ivf comp dir "m2" "(if (fx>= i k) acc (diff-loop "
+                       "(if (or (fx>= i k) (not (fx= acc 0))) acc (diff-loop " "mutant: comparison stops at first difference"))
+                 (fails (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+            (if (fx= fails 0)
+              (progn (print "X509_RSA_CT_PASSED") 0)
+              1)))))))
