@@ -1,0 +1,460 @@
+;;; tests/stdlib/text/merge3_w8e_test.aln -- Wave-8E carry-free SWAR, fast-path, streaming-hunk, differential-digest,
+;;; adversarial-bounds, and Wasm32 O(1)-stack regression suite for text.merge3
+;;;
+;;; 100% pure (`--caps none --strict-types`). Verifies:
+;;;   - all 37,249 non-alnum adjacent byte pairs (excluding LF) + all 255 non-LF bytes across all 8 SWAR lanes (0..7)
+;;;     including UTF-8 high bytes 0x80..0xff via public level-3 zealous-alnum merges,
+;;;   - merge3-binary-p exact 8000-byte boundary (offsets 0..7999 vs 8000..16384 and all 256 single-byte values),
+;;;   - carry-free 8B SWAR count-lines-lim / lines-over across lengths 0..33, 0x8a high-bit non-aliasing, and caps,
+;;;   - identical / one-side-unchanged / ours==theirs fast paths, zero-copy eq identity, and tight-limit error parity,
+;;;   - single-pass streaming emit-entries & finish-hunks invariants (hunk text reconstruction, coalescing, base sharing,
+;;;     union EOL handling, marker sizes 1..1024, CRLF/LF/no-EOL),
+;;;   - 1,000-case deterministic differential corpus with pinned 56-bit masked FNV-1a digest verified against baseline fe25b0e7f721,
+;;;   - O(1)-stack 2,000-line + 500-conflict + 16 KiB separator merges under --wasm-compact --wasm-no-tail-call.
+
+(import result :as r)
+(import text.diff :as df)
+(import text.merge3 :as m3)
+
+;; Running tally of executed checks and failed check labels.
+(struct Tally (count i64) (fails (list str)))
+
+;; Records one boolean check under label name.
+(def- ck ((name str) (ok bool) (t0 Tally)) -> Tally
+  (make-tally (fx+ (tally-count t0) 1) (if ok (tally-fails t0) (cons name (tally-fails t0)))))
+
+;; Independent scalar ASCII [0-9A-Za-z] oracle for one byte 0..255.
+(def- ref-alnum? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+;; Appends n copies of byte b into sb.
+(def- push-n ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-n (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Appends string s repeated n times into sb.
+(def- push-rep-str ((sb !strbuf) (s str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-rep-str (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Independent hunk-to-text renderer verifying MergeHunk list reproduces mergeresult-text byte-for-byte.
+(def- render-hunks-ref ((o m3/MergeOpts) (hs (list m3/MergeHunk)) (sb !strbuf)) -> str
+  (if (null hs)
+    (strbuf-to-str sb)
+    (let ((ms (m3/mergeopts-marker-size o))
+          (st (m3/mergeopts-style o)))
+      (match (car hs)
+        ((m3/MergeClean s) (render-hunks-ref o (cdr hs) (strbuf-push-str! sb s)))
+        ((m3/MergeConflict os bs ts cr)
+         (let* ((eol (if cr "\r\n" "\n"))
+                (w-nl (lambda ((x str)) -> str
+                        (if (and (fx> (len x) 0) (not (fx= (byte x (fx- (len x) 1)) 10))) (cat x eol) x)))
+                ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! (push-n sb 60 ms) 32) (m3/mergeopts-ours-label o)) eol))
+                ((s2 !strbuf) (strbuf-push-str! s1 (funcall w-nl os)))
+                ((s3 !strbuf) (if (eq st 'merge) s2
+                                (strbuf-push-str!
+                                  (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! (push-n s2 124 ms) 32) (m3/mergeopts-base-label o)) eol)
+                                  (funcall w-nl bs))))
+                ((s4 !strbuf) (strbuf-push-str! (strbuf-push-str! (push-n s3 61 ms) eol) (funcall w-nl ts)))
+                ((s5 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! (push-n s4 62 ms) 32) (m3/mergeopts-theirs-label o)) eol)))
+           (render-hunks-ref o (cdr hs) s5)))))))
+
+;; Verifies no empty MergeClean hunks and no two adjacent MergeClean hunks exist in hs.
+(def- hunks-canonical? ((hs (list m3/MergeHunk)) (prev-clean bool)) -> bool
+  (if (null hs)
+    t
+    (match (car hs)
+      ((m3/MergeClean s)
+       (and (not prev-clean) (fx> (len s) 0) (hunks-canonical? (cdr hs) t)))
+      ((m3/MergeConflict _o _b _t _c)
+       (hunks-canonical? (cdr hs) nil)))))
+
+;; Counts MergeConflict hunks in hs.
+(def- count-conf-hunks ((hs (list m3/MergeHunk)) (acc i64)) -> i64
+  (if (null hs)
+    acc
+    (match (car hs)
+      ((m3/MergeClean _s) (count-conf-hunks (cdr hs) acc))
+      ((m3/MergeConflict _o _b _t _c) (count-conf-hunks (cdr hs) (fx+ acc 1))))))
+
+;; Checks all MergeResult structural invariants for a non-binary text merge under opts.
+(def- result-valid? ((o m3/MergeOpts) (m m3/MergeResult)) -> bool
+  (let ((hs (m3/mergeresult-hunks m))
+        (tx (m3/mergeresult-text m))
+        (nc (m3/mergeresult-conflicts m)))
+    (and (not (m3/mergeresult-binary m))
+         (hunks-canonical? hs nil)
+         (fx= nc (count-conf-hunks hs 0))
+         (equal tx (render-hunks-ref o hs (strbuf-new (fx+ (len tx) 1)))))))
+
+;; Builds a line containing all non-alnum non-LF pairs (b0, b1) for one outer byte b0.
+(def- build-nonalnum-pairs ((b0 i64) (b1 i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= b1 256) (strbuf-to-str (strbuf-push-byte! sb 10)))
+    ((or (fx= b1 10) (ref-alnum? b1)) (build-nonalnum-pairs b0 (fx+ b1 1) sb))
+    (t
+     (build-nonalnum-pairs b0 (fx+ b1 1) (strbuf-push-byte! (strbuf-push-byte! sb b0) b1)))))
+
+;; Appends 4 separator lines built from all non-alnum non-LF pairs for outer bytes b0..hi into sb.
+(def- build-nonalnum-block ((b0 i64) (hi i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= b0 hi) (strbuf-to-str sb))
+    ((or (fx= b0 10) (ref-alnum? b0)) (build-nonalnum-block (fx+ b0 1) hi sb))
+    (t
+     (build-nonalnum-block (fx+ b0 1) hi (strbuf-push-str! sb (build-nonalnum-pairs b0 0 (strbuf-new 400)))))))
+
+;; Verifies that ALL 193 x 193 = 37,249 non-alnum non-LF adjacent byte pairs (even & odd aligned) never false-positive
+;; as ASCII alnum in carry-free 8B SWAR lines-alnum under level-3 zealous-alnum merge.
+(def- check-all-nonalnum-pairs ((b0 i64) (o m3/MergeOpts)) -> bool
+  (if (fx>= b0 256)
+    t
+    (let* ((hi (if (fx< (fx+ b0 32) 256) (fx+ b0 32) 256))
+           (blk (build-nonalnum-block b0 hi (strbuf-new 16384)))
+           (sep (cat "!\n!\n!\n!\n" blk "!\n"))
+           (base (cat "A\n" sep "B\n"))
+           (ours (cat "O1\n" sep "O2\n"))
+           (theirs (cat "T1\n" sep "T2\n")))
+      (match (m3/merge3-with o base ours theirs)
+        ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 1) (check-all-nonalnum-pairs hi o)))
+        ((r/Err _e) nil)))))
+
+;; Builds a 16-byte line placing test byte b at lane (0..15) surrounded by high-bit/boundary poison bytes (0x80, 0xff, 0x7f).
+(def- build-lane-line ((b i64) (lane i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 16)
+    (strbuf-to-str (strbuf-push-byte! sb 10))
+    (let ((ch (cond
+                ((fx= i lane) b)
+                ((fx= (fxand i 3) 0) 128)
+                ((fx= (fxand i 3) 1) 255)
+                ((fx= (fxand i 3) 2) 127)
+                (t 0))))
+      (build-lane-line b lane (fx+ i 1) (strbuf-push-byte! sb ch)))))
+
+;; Verifies byte b at lanes 0..7 (inside 16B poison word) and in scalar tail (len 1..7) matches ref-alnum? exactly.
+(def- check-byte-lanes ((b i64) (lane i64) (o m3/MergeOpts)) -> bool
+  (cond
+    ((fx>= b 256) t)
+    ((fx= b 10) (check-byte-lanes (fx+ b 1) 0 o))
+    ((fx>= lane 9) (check-byte-lanes (fx+ b 1) 0 o))
+    (t
+     (let* ((ln (if (fx< lane 8)
+                  (build-lane-line b lane 0 (strbuf-new 18))
+                  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 127) b) 10))))
+            (sep (cat "!\n!\n!\n" ln "!\n"))
+            (base (cat "A\n" sep "B\n"))
+            (ours (cat "O1\n" sep "O2\n"))
+            (theirs (cat "T1\n" sep "T2\n"))
+            (want (if (ref-alnum? b) 2 1)))
+       (match (m3/merge3-with o base ours theirs)
+         ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) want) (check-byte-lanes b (fx+ lane 1) o)))
+         ((r/Err _e) nil))))))
+
+;; Verifies merge3-binary-p across all 256 single-byte strings k..255.
+(def- check-bin-256 ((k i64)) -> bool
+  (if (fx>= k 256)
+    t
+    (and (eq (m3/merge3-binary-p (bytes-byte k)) (fx= k 0)) (check-bin-256 (fx+ k 1)))))
+
+;; Tests merge3-binary-p across all 256 single bytes and exact 8000-byte cutoff boundaries.
+(def- check-binary-p ((b i64) (t0 Tally)) -> Tally
+  (let* ((t1 (ck "binary-p-all-256-bytes" (check-bin-256 b) t0))
+         (t2 (ck "binary-p-empty" (not (m3/merge3-binary-p "")) t1))
+         (mk-at (lambda ((off i64) (tail i64)) -> str
+                  (strbuf-to-str (push-n (strbuf-push-byte! (push-n (strbuf-new (fx+ off (fx+ tail 2))) 65 off) 0) 66 tail))))
+         (t3 (ck "binary-p-nul-0" (m3/merge3-binary-p (funcall mk-at 0 16)) t2))
+         (t4 (ck "binary-p-nul-7" (m3/merge3-binary-p (funcall mk-at 7 16)) t3))
+         (t5 (ck "binary-p-nul-8" (m3/merge3-binary-p (funcall mk-at 8 16)) t4))
+         (t6 (ck "binary-p-nul-7992" (m3/merge3-binary-p (funcall mk-at 7992 16)) t5))
+         (t7 (ck "binary-p-nul-7998" (m3/merge3-binary-p (funcall mk-at 7998 16)) t6))
+         (t8 (ck "binary-p-nul-7999" (m3/merge3-binary-p (funcall mk-at 7999 16)) t7))
+         (t9 (ck "binary-p-nul-8000" (not (m3/merge3-binary-p (funcall mk-at 8000 16))) t8))
+         (t10 (ck "binary-p-nul-8001" (not (m3/merge3-binary-p (funcall mk-at 8001 16))) t9))
+         (t11 (ck "binary-p-nul-16384" (not (m3/merge3-binary-p (funcall mk-at 16384 16))) t10))
+         (clean32k (strbuf-to-str (push-n (strbuf-new 32768) 97 32768))))
+    (ck "binary-p-clean-32k" (not (m3/merge3-binary-p clean32k)) t11)))
+
+;; Helper checking merge3-with under max-lines cap ml succeeds (want-ok=t) or fails with max-lines error (want-ok=nil).
+(def- check-ml-one ((ml i64) (s str) (want-ok bool)) -> bool
+  (let ((o (m3/mergeopts-with-limits (m3/merge3-default-opts) (df/make-difflimits ml 10000 1000000 10000000))))
+    (match (m3/merge3-with o s s s)
+      ((r/Ok _m) want-ok)
+      ((r/Err e) (and (not want-ok) (equal e "merge3: input exceeds max-lines"))))))
+
+;; Checks lines-over SWAR lane boundaries for single-line and two-line strings of prefix length k..33.
+(def- check-ml-lanes ((k i64)) -> bool
+  (if (fx> k 33)
+    t
+    (let* ((s (strbuf-to-str (strbuf-push-byte! (push-n (strbuf-new 40) 65 k) 10)))
+           (s2 (cat s "z")))
+      (and (check-ml-one 1 s t) (check-ml-one 0 s nil)
+           (check-ml-one 2 s2 t) (check-ml-one 1 s2 nil)
+           (check-ml-lanes (fx+ k 1))))))
+
+;; Tests SWAR count-lines-lim / lines-over across exact boundaries, high-bit 0x8a non-aliasing, and negative limits.
+(def- check-lines-over ((t0 Tally)) -> Tally
+  (let* ((hi8a (strbuf-to-str (push-n (strbuf-new 64) 138 40)))
+         (lf25 (strbuf-to-str (push-n (strbuf-new 32) 10 25)))
+         (no-eol (cat "1234567\n1234567\n1234567\n" "tail")))
+    (->> t0
+      (ck "lines-over-neg-ml" (check-ml-one -1 "" nil))
+      (ck "lines-over-empty-0" (check-ml-one 0 "" t))
+      (ck "lines-over-1char-0" (check-ml-one 0 "a" nil))
+      (ck "lines-over-0x8a-not-lf"
+        (and (check-ml-one 1 hi8a t) (check-ml-one 0 hi8a nil)))
+      (ck "lines-over-lf25-exact"
+        (and (check-ml-one 25 lf25 t) (check-ml-one 24 lf25 nil)))
+      (ck "lines-over-no-eol-exact"
+        (and (check-ml-one 4 no-eol t) (check-ml-one 3 no-eol nil)))
+      (ck "lines-over-lengths-0-33" (check-ml-lanes 0)))))
+
+;; Tests identical, one-side-unchanged, and ours==theirs fast paths, zero-copy eq identity, and tight-limit parity.
+(def- check-fast-paths ((t0 Tally)) -> Tally
+  (let* ((d (m3/merge3-default-opts))
+         (s1 "line1\nline2\nline3\nline4\n")
+         (s2 "line1\nMOD-A\nline3\nMOD-B\n")
+         (r-id (m3/merge3 s1 s1 s1))
+         (r-bo (m3/merge3 s1 s1 s2))
+         (r-bt (m3/merge3 s1 s2 s1))
+         (r-ot3 (m3/merge3 s1 s2 s2))
+         (r-ot0 (m3/merge3-with (m3/mergeopts-with-level d 0) s1 s2 s2))
+         (r-emp (m3/merge3 "" "" ""))
+         (t1 (ck "fast-identical-eq" (match r-id ((r/Ok m) (and (eq (m3/mergeresult-text m) s1) (fx= (m3/mergeresult-conflicts m) 0) (result-valid? d m))) ((r/Err _) nil)) t0))
+         (t2 (ck "fast-bo-eq" (match r-bo ((r/Ok m) (and (eq (m3/mergeresult-text m) s2) (fx= (m3/mergeresult-conflicts m) 0) (result-valid? d m))) ((r/Err _) nil)) t1))
+         (t3 (ck "fast-bt-eq" (match r-bt ((r/Ok m) (and (eq (m3/mergeresult-text m) s2) (fx= (m3/mergeresult-conflicts m) 0) (result-valid? d m))) ((r/Err _) nil)) t2))
+         (t4 (ck "fast-ot-lvl3-clean" (match r-ot3 ((r/Ok m) (and (equal (m3/mergeresult-text m) s2) (fx= (m3/mergeresult-conflicts m) 0) (result-valid? d m))) ((r/Err _) nil)) t3))
+         (t5 (ck "fast-ot-lvl0-conflict" (match r-ot0 ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 2) (result-valid? (m3/mergeopts-with-level d 0) m))) ((r/Err _) nil)) t4))
+         (t6 (ck "fast-empty-0-hunks" (match r-emp ((r/Ok m) (and (equal (m3/mergeresult-text m) "") (null (m3/mergeresult-hunks m)))) ((r/Err _) nil)) t5))
+         (o-tight-d (m3/mergeopts-with-limits d (df/make-difflimits 100 1 10000 100000)))
+         (o-tight-w (m3/mergeopts-with-limits d (df/make-difflimits 100 100 10000 4)))
+         (o-neg-d (m3/mergeopts-with-limits d (df/make-difflimits 100 -1 10000 100000)))
+         (o-neg-w (m3/mergeopts-with-limits d (df/make-difflimits 100 100 10000 -1)))
+         (o-cap-exact (m3/mergeopts-with-limits d (df/make-difflimits 100 100 (len s2) 100000)))
+         (o-cap-short (m3/mergeopts-with-limits d (df/make-difflimits 100 100 (fx- (len s2) 1) 100000)))
+         (t7 (ck "tight-edit-d-bo-fails" (match (m3/merge3-with o-tight-d s1 s1 s2) ((r/Err e) (equal e "merge3: diff: edit distance exceeds max-edit-d")) ((r/Ok _) nil)) t6))
+         (t8 (ck "tight-work-id-fails" (match (m3/merge3-with o-tight-w s1 s1 s1) ((r/Err e) (equal e "merge3: diff: search exceeds max-work")) ((r/Ok _) nil)) t7))
+         (t9 (ck "neg-edit-d-id-fails" (match (m3/merge3-with o-neg-d s1 s1 s1) ((r/Err _) t) ((r/Ok _) nil)) t8))
+         (t10 (ck "neg-work-id-fails" (match (m3/merge3-with o-neg-w s1 s1 s1) ((r/Err _) t) ((r/Ok _) nil)) t9))
+         (t11 (ck "cap-exact-ok" (match (m3/merge3-with o-cap-exact s1 s1 s2) ((r/Ok m) (equal (m3/mergeresult-text m) s2)) ((r/Err _) nil)) t10))
+         (t12 (ck "cap-short-err" (match (m3/merge3-with o-cap-short s1 s1 s2) ((r/Err e) (equal e "merge3: output exceeds max-output-bytes")) ((r/Ok _) nil)) t11))
+         (c-ref (match (m3/merge3 "a\nb\nc\n" "a\nO\nc\n" "a\nT\nc\n") ((r/Ok m) (m3/mergeresult-text m)) ((r/Err _) "")))
+         (o-cc-ok (m3/mergeopts-with-limits d (df/make-difflimits 100 100 (len c-ref) 100000)))
+         (o-cc-err (m3/mergeopts-with-limits d (df/make-difflimits 100 100 (fx- (len c-ref) 1) 100000)))
+         (t13 (ck "cap-conflict-exact-ok"
+                (match (m3/merge3-with o-cc-ok "a\nb\nc\n" "a\nO\nc\n" "a\nT\nc\n")
+                  ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 1) (equal (m3/mergeresult-text m) c-ref)))
+                  ((r/Err _) nil)) t12))
+         (t14 (ck "cap-conflict-short-err"
+                (match (m3/merge3-with o-cc-err "a\nb\nc\n" "a\nO\nc\n" "a\nT\nc\n")
+                  ((r/Err e) (equal e "merge3: output exceeds max-output-bytes"))
+                  ((r/Ok _) nil)) t13))
+         (ou (m3/merge3-opts 'merge 'union))
+         (o-uc-ok (m3/mergeopts-with-limits ou (df/make-difflimits 100 100 5 100000)))
+         (o-uc-err (m3/mergeopts-with-limits ou (df/make-difflimits 100 100 4 100000)))
+         (t15 (ck "cap-union-exact-ok"
+                (match (m3/merge3-with o-uc-ok "a\nb" "a\nO" "a\nT")
+                  ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 0) (equal (m3/mergeresult-text m) "a\nO\nT")))
+                  ((r/Err _) nil)) t14)))
+    (ck "cap-union-short-err"
+      (match (m3/merge3-with o-uc-err "a\nb" "a\nO" "a\nT")
+        ((r/Err e) (equal e "merge3: output exceeds max-output-bytes"))
+        ((r/Ok _) nil)) t15)))
+
+;; Verifies diff3 conflict rendering and hunk invariants for every marker-size in xs.
+(def- check-ms-list ((xs (list i64))) -> bool
+  (if (null xs)
+    t
+    (let ((o (m3/mergeopts-with-marker-size (m3/merge3-opts 'diff3 'none) (car xs))))
+      (match (m3/merge3-with o "a\nb\nc\n" "a\nO\nc\n" "a\nT\nc\n")
+        ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 1) (result-valid? o m) (check-ms-list (cdr xs))))
+        ((r/Err _) nil)))))
+
+;; Tests marker sizes 1..1024, union mode without trailing EOL (LF & CRLF), and option validation errors.
+(def- check-markers-and-opts ((t0 Tally)) -> Tally
+  (let* ((d (m3/merge3-default-opts))
+         (t1 (ck "marker-sizes-1-to-1024" (check-ms-list (list 1 2 3 4 7 8 9 15 16 17 64 1024)) t0))
+         (ou (m3/merge3-opts 'merge 'union))
+         (t2 (ck "union-no-eol-lf"
+               (match (m3/merge3-with ou "a\nb" "a\nO" "a\nT")
+                 ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 0)
+                                (equal (m3/mergeresult-text m) "a\nO\nT")
+                                (result-valid? ou m)))
+                 ((r/Err _) nil)) t1))
+         (t3 (ck "union-no-eol-crlf"
+               (match (m3/merge3-with ou "a\r\nb" "a\r\nO" "a\r\nT")
+                 ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 0)
+                                (equal (m3/mergeresult-text m) "a\r\nO\r\nT")
+                                (result-valid? ou m)))
+                 ((r/Err _) nil)) t2))
+         (is-err (lambda ((o m3/MergeOpts)) -> bool (match (m3/merge3-with o "a\n" "b\n" "c\n") ((r/Err _) t) ((r/Ok _) nil))))
+         (t4 (ck "bad-style" (funcall is-err (m3/mergeopts-with-style d 'bogus)) t3))
+         (t5 (ck "bad-favor" (funcall is-err (m3/mergeopts-with-favor d 'bogus)) t4))
+         (t6 (ck "bad-ms-0" (funcall is-err (m3/mergeopts-with-marker-size d 0)) t5))
+         (t7 (ck "bad-ms-1025" (funcall is-err (m3/mergeopts-with-marker-size d 1025)) t6))
+         (t8 (ck "bad-lvl-neg" (funcall is-err (m3/mergeopts-with-level d -1)) t7))
+         (t9 (ck "bad-lvl-4" (funcall is-err (m3/mergeopts-with-level d 4)) t8))
+         (t10 (ck "bad-label-lf" (funcall is-err (m3/mergeopts-with-base-label d "x\ny")) t9))
+         (t11 (ck "bad-label-cr" (funcall is-err (m3/mergeopts-with-ours-label d "x\ry")) t10))
+         (huge-lim (df/make-difflimits 1000 1000 1152921504606846975 1000000))
+         (t12 (ck "huge-out-cap-clamped"
+                (match (m3/merge3-with (m3/mergeopts-with-limits d huge-lim) "a\n" "b\n" "c\n")
+                  ((r/Ok m) (fx= (m3/mergeresult-conflicts m) 1))
+                  ((r/Err _) nil)) t11)))
+    t12))
+
+;; Deterministic LCG step returning next positive 31-bit seed.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Folds one byte into a 56-bit FNV-1a accumulator.
+(def- fnv-b ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 1099511628211) 72057594037927935))
+
+;; Folds string s[i..n) into a 56-bit FNV-1a accumulator.
+(def- fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h (fnv-str (fnv-b h (byte s i)) s (fx+ i 1) n)))
+
+;; Folds hunk list structure into the 56-bit FNV-1a accumulator.
+(def- fnv-hunks ((h i64) (hs (list m3/MergeHunk))) -> i64
+  (if (null hs)
+    (fnv-b h 255)
+    (match (car hs)
+      ((m3/MergeClean s) (fnv-hunks (fnv-str (fnv-b h 1) s 0 (len s)) (cdr hs)))
+      ((m3/MergeConflict o b t3 cr)
+       (let* ((h1 (fnv-str (fnv-b h (if cr 3 2)) o 0 (len o)))
+              (h2 (fnv-str (fnv-b h1 254) b 0 (len b)))
+              (h3 (fnv-str (fnv-b h2 254) t3 0 (len t3))))
+         (fnv-hunks h3 (cdr hs)))))))
+
+;; Generates one random line from a small alphabet (including non-alnum separators, CRLF, and empty-EOL).
+(def- rand-line ((r0 i64) (eol str)) -> str
+  (case (fxmod r0 12)
+    (0 (cat "alpha" eol))
+    (1 (cat "beta" eol))
+    (2 (cat "gamma" eol))
+    (3 (cat "delta" eol))
+    (4 (cat "   ---   " eol))
+    (5 (cat "+++=..." eol))
+    (6 (cat "01234567" eol))
+    (7 (cat "XYZ_line" eol))
+    (8 (cat "   " eol))
+    (9 (cat "shared-long-line-0123456789" eol))
+    (10 (cat "()[]{}" eol))
+    (else eol)))
+
+;; Builds a random n-line file starting from seed s, returning (values text next-seed).
+(def- rand-doc ((s i64) (n i64) (eol str) (no-end bool) (sb !strbuf)) -> (values str i64)
+  (if (fx<= n 0)
+    (let ((txt (strbuf-to-str sb)))
+      (if (and no-end (fx> (len txt) 0) (fx= (byte txt (fx- (len txt) 1)) 10))
+        (values (sub txt 0 (fx- (len txt) (if (and (fx> (len txt) 1) (fx= (byte txt (fx- (len txt) 2)) 13)) 2 1))) s)
+        (values txt s)))
+    (let ((s1 (lcg s)))
+      (rand-doc s1 (fx- n 1) eol no-end (strbuf-push-str! sb (rand-line (fxshr s1 8) eol))))))
+
+;; Runs 1,000 deterministic randomized 3-way merges across all styles/favors/levels/marker-sizes/EOLs,
+;; checking structural invariants on every case and returning the combined 56-bit FNV-1a digest.
+(def- diff-corpus ((k i64) (seed i64) (h i64) (ok bool)) -> (values bool i64)
+  (if (fx>= k 1000)
+    (values ok h)
+    (let* ((s1 (lcg seed))
+           (s2 (lcg s1))
+           (s3 (lcg s2))
+           (s4 (lcg s3))
+           (eol (if (fx= (fxmod (fxshr s1 8) 3) 0) "\r\n" "\n"))
+           (st (case (fxmod (fxshr s1 11) 3) (0 'merge) (1 'diff3) (else 'zdiff3)))
+           (fv (case (fxmod (fxshr s2 8) 4) (0 'none) (1 'ours) (2 'theirs) (else 'union)))
+           (lvl (fxmod (fxshr s2 12) 4))
+           (ms (fx+ 1 (fxmod (fxshr s3 8) 17)))
+           (nb (fxmod (fxshr s3 14) 14))
+           (no (fxmod (fxshr s4 8) 14))
+           (nt (fxmod (fxshr s4 14) 14))
+           (o0 (m3/mergeopts-with-marker-size (m3/mergeopts-with-level (m3/merge3-opts st fv) lvl) ms)))
+      (bind ((b str) (sd1 i64)) (rand-doc s4 nb eol (fx= (fxmod k 7) 0) (strbuf-new 128))
+        (bind ((o1 str) (sd2 i64)) (rand-doc sd1 no eol (fx= (fxmod k 11) 0) (strbuf-new 128))
+          (bind ((t1 str) (sd3 i64)) (rand-doc sd2 nt eol (fx= (fxmod k 13) 0) (strbuf-new 128))
+            (let* ((o2 (if (fx= (fxmod k 19) 0) b o1))
+                   (t2 (cond ((fx= (fxmod k 23) 0) b) ((fx= (fxmod k 29) 0) o2) (t t1))))
+              (match (m3/merge3-with o0 b o2 t2)
+                ((r/Ok m)
+                 (let* ((tx (m3/mergeresult-text m))
+                        (h1 (fnv-b (fnv-b h (m3/mergeresult-conflicts m)) (if (m3/mergeresult-binary m) 1 0)))
+                        (h2 (fnv-hunks (fnv-str h1 tx 0 (len tx)) (m3/mergeresult-hunks m))))
+                   (diff-corpus (fx+ k 1) sd3 h2 (and ok (result-valid? o0 m)))))
+                ((r/Err _e) (diff-corpus (fx+ k 1) sd3 (fnv-b h 99) nil))))))))))
+
+;; Builds a 2,000-line / 500-conflict stress case to verify O(1) stack under Wasm32 --wasm-compact --wasm-no-tail-call.
+(def- build-stress ((n i64) (mode i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((ln (cond
+                ((and (fx= mode 1) (fx= (fxmod i 4) 0)) (cat "O-" (str i) "\n"))
+                ((and (fx= mode 2) (fx= (fxmod i 4) 0)) (cat "T-" (str i) "\n"))
+                ((and (fx= mode 3) (fx= (fxmod i 50) 10)) (cat "ours-clean-" (str i) "\n"))
+                ((and (fx= mode 4) (fx= (fxmod i 50) 35)) (cat "theirs-clean-" (str i) "\n"))
+                (t (cat "common-line-" (str i) "\n")))))
+      (build-stress n mode (fx+ i 1) (strbuf-push-str! sb ln)))))
+
+;; Exercises large clean, 500-conflict, and 16 KiB separator merges in O(1) stack (Wasm32 no-tail-call safe).
+(def- check-wasm-o1-stack ((t0 Tally)) -> Tally
+  (let* ((d (m3/merge3-default-opts))
+         (bc (build-stress 2000 0 0 (strbuf-new 32768)))
+         (oc (build-stress 2000 3 0 (strbuf-new 32768)))
+         (tc (build-stress 2000 4 0 (strbuf-new 32768)))
+         (t1 (ck "o1-stack-2000-clean"
+               (match (m3/merge3 bc oc tc)
+                 ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 0) (result-valid? d m)))
+                 ((r/Err _) nil)) t0))
+         (bf (build-stress 2000 0 0 (strbuf-new 32768)))
+         (of (build-stress 2000 1 0 (strbuf-new 32768)))
+         (tf (build-stress 2000 2 0 (strbuf-new 32768)))
+         (o-l1 (m3/mergeopts-with-level d 1))
+         (t2 (ck "o1-stack-500-conflicts"
+               (match (m3/merge3-with o-l1 bf of tf)
+                 ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 500) (result-valid? o-l1 m)))
+                 ((r/Err _) nil)) t1))
+         (sep16k (cat (strbuf-to-str (push-rep-str (strbuf-new 16384) "   --- === ... +++ \n" 800)) "!\n"))
+         (t3 (ck "o1-stack-16k-nonalnum-sep"
+               (match (m3/merge3 (cat "A\n" sep16k "B\n") (cat "O1\n" sep16k "O2\n") (cat "T1\n" sep16k "T2\n"))
+                 ((r/Ok m) (and (fx= (m3/mergeresult-conflicts m) 1) (result-valid? d m)))
+                 ((r/Err _) nil)) t2)))
+    t3))
+
+;; Builds an n-byte string of LF bytes using chunked copies (O(1) stack, Wasm32-safe).
+(def- build-lf-str ((n i64) (chunk str) (sb !strbuf)) -> str
+  (cond
+    ((fx<= n 0) (strbuf-to-str sb))
+    ((fx>= n (len chunk)) (build-lf-str (fx- n (len chunk)) chunk (strbuf-push-str! sb chunk)))
+    (t (build-lf-str (fx- n 1) chunk (strbuf-push-byte! sb 10)))))
+
+;; Checks one identical LF-only input of n lines against Myers dimension guard with limits (ml=n, md=0, cap=0, mw=n+1).
+(def- check-myers-dim-one ((n i64) (chunk str) (want str)) -> bool
+  (let* ((s (build-lf-str n chunk (strbuf-new (fx+ n 1))))
+         (o (m3/mergeopts-with-limits (m3/merge3-default-opts) (df/make-difflimits n 0 0 (fx+ n 1)))))
+    (match (m3/merge3-with o s s s)
+      ((r/Err e) (equal e want))
+      ((r/Ok _) nil))))
+
+;; Tests exact Myers dimension guard boundary at 8,388,607 vs 8,388,608 identical LF lines (2 * na <= 16,777,215).
+(def- check-myers-dim-guard ((t0 Tally)) -> Tally
+  (let* ((ch (strbuf-to-str (push-n (strbuf-new 4096) 10 4096)))
+         (t1 (ck "myers-dim-8388607-fast-cap-err"
+               (check-myers-dim-one 8388607 ch "merge3: output exceeds max-output-bytes") t0)))
+    (ck "myers-dim-8388608-work-err"
+      (check-myers-dim-one 8388608 ch "merge3: diff: search exceeds max-work") t1)))
+
+;; Runs all Wave-8E text.merge3 verification suites and returns ALL_TESTS_PASSED with pinned 1,000-case digest.
+(def main () -> str
+  (let* ((o-txt (m3/mergeopts-with-text (m3/merge3-default-opts) t))
+         (t0 (make-tally 0 nil))
+         (t1 (ck "swar-all-37249-nonalnum-pairs" (check-all-nonalnum-pairs 0 o-txt) t0))
+         (t2 (ck "swar-all-255-nonlf-bytes-x-9-lanes" (check-byte-lanes 0 0 o-txt) t1))
+         (t3 (check-binary-p 0 t2))
+         (t4 (check-lines-over t3))
+         (t5 (check-fast-paths t4))
+         (t6 (check-myers-dim-guard t5))
+         (t7 (check-markers-and-opts t6))
+         (t8 (check-wasm-o1-stack t7)))
+    (bind ((corp-ok bool) (dig i64)) (diff-corpus 0 2463534242 2166136261 t)
+      (let* ((t9 (ck "diff-1000-corpus-invariants" corp-ok t8))
+             (t10 (ck "diff-1000-golden-digest" (fx= dig 1845437262340779) t9)))
+        (if (null (tally-fails t10))
+          (cat "merge3_w8e: " (str (tally-count t10)) " checks PASS digest=" (str dig) "\nALL_TESTS_PASSED")
+          (error (cat "merge3_w8e FAILED: " (car (tally-fails t10)))))))))
