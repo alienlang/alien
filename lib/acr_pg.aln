@@ -213,13 +213,16 @@
   ;; Return t iff v fits an unsigned 32-bit wire field (PostgreSQL OIDs).
   (def- u32-p ((v i64)) -> bool (and (fx>= v 0) (fx<= v 4294967295)))
 
+  ;; Return t iff v is a valid PostgreSQL v3.0 column format code (0 = text, 1 = binary).
+  (def- fmt-code-p ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
+
   ;; Validate extra startup parameters: reject empty keys, NUL bytes, and keys overriding user/database.
   (def- extra-startup-params-ok-p ((ps (list (pair str str))) (has-db bool)) -> bool
     (if (null ps) t
       (let ((k (car (car ps))) (v (cdr (car ps))))
         (cond
           ((or (fx= (len k) 0) (has-nul k) (has-nul v) (equal k "user") (and has-db (equal k "database"))) nil)
-          (t (extra-startup-params-ok-p (cdr ps) has-db))))))
+          (t (extra-startup-params-ok-p (cdr ps) (or has-db (equal k "database"))))))))
 
   ;; Compute exact wire size of startup parameters, stopping early once acc exceeds limit.
   (def- startup-params-size ((ps (list (pair str str))) (acc i64) (limit i64)) -> i64
@@ -314,7 +317,8 @@
       (t (let ((c (car cols)))
            (if (and (not (has-nul (pgcoldesc-name c))) (u32-p (pgcoldesc-table-oid c))
                     (i16-p (pgcoldesc-attr-num c)) (u32-p (pgcoldesc-type-oid c))
-                    (i16-p (pgcoldesc-type-size c)) (i32-p (pgcoldesc-type-mod c)) (i16-p (pgcoldesc-fmt-code c)))
+                    (i16-p (pgcoldesc-type-size c)) (i32-p (pgcoldesc-type-mod c))
+                    (fmt-code-p (pgcoldesc-fmt-code c)))
              (let ((nlen (len (pgcoldesc-name c))))
                (col-descs-measure (cdr cols) (fx+ cnt 1)
                  (if (or (fx> blen 16777212) (fx> nlen 16777212)) 16777213 (fx+ blen (fx+ nlen 19)))))
@@ -433,10 +437,14 @@
            (if (or (fx< nul 0) (fx>= nul end)) (Err "protocol: unterminated C-string in Postgres message")
              (let ((p (fx+ nul 1)))
                (if (fx> (fx+ p 18) end) (Err "protocol: truncated RowDescription column metadata")
-                 (decode-row-desc-cols buf (fx+ p 18) end (fx- rem 1)
-                   (cons (make-pgcoldesc (sub buf pos nul) (decode-u32-be buf p) (decode-i16-be buf (fx+ p 4))
-                           (decode-u32-be buf (fx+ p 6)) (decode-i16-be buf (fx+ p 10))
-                           (decode-i32-be buf (fx+ p 12)) (decode-i16-be buf (fx+ p 16))) acc)))))))))
+                 (let ((fmt (decode-i16-be buf (fx+ p 16))))
+                   (if (not (fmt-code-p fmt))
+                     (Err "protocol: invalid RowDescription format code")
+                     (decode-row-desc-cols buf (fx+ p 18) end (fx- rem 1)
+                       (cons (make-pgcoldesc (sub buf pos nul) (decode-u32-be buf p)
+                               (decode-i16-be buf (fx+ p 4)) (decode-u32-be buf (fx+ p 6))
+                               (decode-i16-be buf (fx+ p 10))
+                               (decode-i32-be buf (fx+ p 12)) fmt) acc)))))))))))
 
   ;; Decode rem column values from a DataRow body that must end exactly at end.
   (def- decode-data-row-fields ((buf str) (pos i64) (end i64) (rem i64) (acc (list (? str)))) -> (Result (list (? str)) str)
@@ -636,7 +644,8 @@
   (def- pg-query-loop ((fd i64) (cur (pair str i64)) (deadline i64)
                        (cols (list PgColDesc)) (has-rd bool) (ncols i64)
                        (rows (list (list (? str)))) (nrows i64) (nbytes i64)
-                       (tag str) (err-msg (? str)) (steps i64) (copy-failed bool))
+                       (tag str) (err-msg (? str)) (steps i64)
+                       (copy-failed bool) (has-done bool))
       -> (Result (pair (Result PgQueryResult str) (pair str i64)) str) !io
     (match (if (fx>= steps 65536) (Err "limit: Postgres query exceeded 65536 non-DataRow messages")
              (read-one-pg-msg fd cur deadline))
@@ -644,31 +653,59 @@
       ((Ok p)
        (let ((msg (car p)) (nbuf (cdr p)) (next (fx+ steps 1)))
          (match msg
-           ((PgRowDesc cs) (pg-query-loop fd nbuf deadline cs t (len cs) rows nrows nbytes tag err-msg next copy-failed))
+           ((PgRowDesc cs)
+            ;; Fail closed on duplicate RowDescription to prevent schema-mixed row corruption.
+            (if has-rd
+              (Err "protocol: unexpected RowDescription before CommandComplete")
+              (pg-query-loop fd nbuf deadline cs t (len cs) nil nrows nbytes ""
+                err-msg next copy-failed has-done)))
            ((PgDataRow fs)
             (let ((nb (row-bytes fs nbytes)))
               (cond
                 ((or (not has-rd) (not (fx= (len fs) ncols))) (Err "protocol: DataRow column count does not match RowDescription"))
                 ((fx>= nrows 100000) (Err "limit: Postgres query result exceeded 100000 rows"))
                 ((fx> nb 67108864) (Err "limit: Postgres query result exceeded 64 MiB"))
-                (t (pg-query-loop fd nbuf deadline cols has-rd ncols (cons fs rows) (fx+ nrows 1) nb tag err-msg steps copy-failed)))))
-           ((PgCmdComplete ctag) (pg-query-loop fd nbuf deadline cols nil 0 rows nrows nbytes ctag err-msg next copy-failed))
-           ((PgEmptyQuery) (pg-query-loop fd nbuf deadline cols nil 0 rows nrows nbytes "" err-msg next copy-failed))
+                (t (pg-query-loop fd nbuf deadline cols has-rd ncols (cons fs rows)
+                     (fx+ nrows 1) nb tag err-msg steps copy-failed has-done)))))
+           ((PgCmdComplete ctag)
+            (pg-query-loop fd nbuf deadline (if has-rd cols nil) nil 0
+              (if has-rd rows nil) nrows nbytes ctag err-msg next copy-failed t))
+           ((PgEmptyQuery)
+            (if has-rd
+              (Err "protocol: unexpected EmptyQueryResponse before CommandComplete")
+              (pg-query-loop fd nbuf deadline nil nil 0 nil nrows nbytes ""
+                err-msg next copy-failed t)))
            ((PgErrorResp fs)
-            (pg-query-loop fd nbuf deadline cols nil 0 rows nrows nbytes tag (if (null err-msg) (pg-error-message fs) err-msg) next copy-failed))
+            (let ((em (if (null err-msg) (pg-error-message fs) err-msg)))
+              (pg-query-loop fd nbuf deadline nil nil 0 nil nrows nbytes ""
+                em next copy-failed t)))
            ((PgReadyForQuery _)
-            (Ok (cons (if (not (null err-msg)) (Err err-msg) (Ok (make-pgqueryresult cols (reverse rows) tag))) nbuf)))
+            (if (or has-rd (not has-done))
+              (Err "protocol: ReadyForQuery received before CommandComplete")
+              (let ((qr (if (not (null err-msg))
+                          (Err err-msg)
+                          (Ok (make-pgqueryresult cols (reverse rows) tag)))))
+                (Ok (cons qr nbuf)))))
+           ((PgNoticeResp _)
+            (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes
+              tag err-msg next copy-failed has-done))
+           ((PgParamStatus _ _)
+            (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes
+              tag err-msg next copy-failed has-done))
            ((PgUnknown utag _)
             (cond
               ((or (fx= utag 71) (fx= utag 87))
                (cond (copy-failed (Err "protocol: repeated CopyInResponse after CopyFail"))
                      ((write-msg fd (pg-encode-copy-fail "COPY is not supported by acr_pg") deadline)
-                      (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes tag err-msg next t))
+                      (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes
+                        tag err-msg next t has-done))
                      (t (Err "io: failed sending CopyFail"))))
               ((fx= utag 72) (Err "protocol: COPY TO STDOUT (CopyOutResponse) is not supported by acr_pg"))
               ((or (fx= utag 100) (fx= utag 99)) (Err "protocol: unexpected CopyData/CopyDone outside COPY"))
-              (t (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes tag err-msg next copy-failed))))
-           (_ (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes tag err-msg next copy-failed)))))))
+              (t (pg-query-loop fd nbuf deadline cols has-rd ncols rows nrows nbytes
+                   tag err-msg next copy-failed has-done))))
+           (_
+            (Err "protocol: unexpected auth or backend-key message during query")))))))
 
   ;; Tail-recursive Wave-T9A connection actor serializing PostgreSQL queries and socket lifetime.
   (def- pg-conn-loop ((fd i64) (buf str) (timeout-ms i64) (closed bool)) -> sym (!io !actors)
@@ -683,7 +720,8 @@
               (if (not (tcp-write-all fd wbytes deadline))
                 (progn (net/acr-tcp-close fd) (send reply (PgQueryReply ref (Err "io: failed writing Query message")))
                        (pg-conn-loop fd "" timeout-ms t))
-                (match (pg-query-loop fd (cons buf 0) deadline nil nil 0 nil 0 0 "" nil 0 nil)
+                (match (pg-query-loop fd (cons buf 0) deadline nil nil 0 nil 0 0 ""
+                         nil 0 nil nil)
                   ((Ok p) (send reply (PgQueryReply ref (car p))) (pg-conn-loop fd (cur-rest (cdr p)) timeout-ms nil))
                   ((Err e) (net/acr-tcp-close fd) (send reply (PgQueryReply ref (Err e))) (pg-conn-loop fd "" timeout-ms t)))))))))
       ((PgReqClose reply ref)
