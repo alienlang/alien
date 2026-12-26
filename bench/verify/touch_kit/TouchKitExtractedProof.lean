@@ -24,7 +24,7 @@ import AlienTypedPrelude
       exact virtual grid row count, and one-shot pagination terminal consumption.
 -/
 
-set_option maxRecDepth 4096
+-- Uses Lean's default recursion limit.
 set_option linter.unusedVariables false
 set_option linter.unusedSimpArgs false
 set_option linter.unusedSectionVars false
@@ -1144,40 +1144,31 @@ theorem tk_ctrl_2_slider_nearest_tick_optimal (val val2 lo hi step : Int)
   have h1 := hopt1.2.2.2 _ hopt2.2.2.1; have h2 := hopt2.2.2.2 _ hopt1.2.2.1
   dsimp only at *; omega
 
-private def srgbLutInts : List Int :=
-  [0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313,
-   340, 367, 396, 427, 458, 491, 526, 562, 599, 637, 677, 718, 761, 805, 851, 898,
-   947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863,
-   1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258,
-   3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124,
-   5257, 5392, 5530, 5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500,
-   7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417,
-   10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909,
-   14146, 14387, 14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001,
-   18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721,
-   23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094,
-   28452, 28813, 29176, 29542, 29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143,
-   34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891,
-   41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359,
-   48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567,
-   57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535]
-
-private theorem srgbLutInts_len : srgbLutInts.length = 256 := rfl
-
+-- Check the original 256 LUT entries in 16-entry blocks so each reduction stays shallow.
+private def srgbLutChunks : List (List Int) :=
+  [[0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313], [340, 367, 396, 427, 458, 491, 526, 562, 599, 637, 677, 718, 761, 805, 851, 898],
+   [947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863], [1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258],
+   [3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124], [5257, 5392, 5530, 5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500],
+   [7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417], [10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909],
+   [14146, 14387, 14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001], [18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721],
+   [23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094], [28452, 28813, 29176, 29542, 29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143],
+   [34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891], [41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359],
+   [48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567], [57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535]]
+private def srgbLutInts : List Int := srgbLutChunks.flatten
+private theorem srgbLutInts_len : srgbLutInts.length = 256 := by
+  simp only [srgbLutInts, srgbLutChunks, List.flatten_cons, List.flatten_nil, List.length_append]; rfl
 private theorem srgbLutInts_all_ok :
-    srgbLutInts.all (fun v => decide (0 <= v /\ v <= 65535)) = true := by decide
-
+    srgbLutInts.all (fun v => decide (0 <= v /\ v <= 65535)) = true := by
+  simp only [srgbLutInts, srgbLutChunks, List.flatten_cons, List.flatten_nil, List.all_append, Bool.and_eq_true]
+  repeat (first | apply And.intro | decide)
 private def wcagPow5 (x : Int) : Int := let x2 := x * x; x2 * x2 * x
 private def wcagPow12 (x : Int) : Int := let x2 := x * x; let x4 := x2 * x2; x4 * x4 * x4
 private def wcagDen12 : Int := 10761 ^ 12
 private def wcagScale5 : Int := (2 * 65535) ^ 5
-
 private theorem wcagPow5_eq (x : Int) : wcagPow5 x = x ^ 5 := by
   simp only [wcagPow5, Int.pow_succ, Int.pow_zero, Int.one_mul, Int.mul_assoc]
-
 private theorem wcagPow12_eq (x : Int) : wcagPow12 x = x ^ 12 := by
   simp only [wcagPow12, Int.pow_succ, Int.pow_zero, Int.one_mul, Int.mul_assoc]
-
 private def wcagCheckEntry (c : Nat) (y : Int) : Bool :=
   decide (0 <= y /\ y <= 65535) &&
   if c <= 10 then
@@ -1185,13 +1176,19 @@ private def wcagCheckEntry (c : Nat) (y : Int) : Bool :=
   else
     let rhs := wcagScale5 * wcagPow12 (40 * (c : Int) + 561)
     decide (1 <= y /\ wcagPow5 (2 * y - 1) * wcagDen12 <= rhs /\ rhs <= wcagPow5 (2 * y + 1) * wcagDen12)
-
 private def wcagCheckList : Nat -> List Int -> Bool
   | _, [] => true
   | c, y :: ys => wcagCheckEntry c y && wcagCheckList (c + 1) ys
-
-private theorem srgbLutInts_wcag_cert : wcagCheckList 0 srgbLutInts = true := by decide
-
+private theorem srgbLutInts_wcag_cert : wcagCheckList 0 srgbLutInts = true := by
+  have hAppend : forall (base : Nat) (l1 l2 : List Int),
+      wcagCheckList base (l1 ++ l2) = (wcagCheckList base l1 && wcagCheckList (base + l1.length) l2) := by
+    intro base l1; induction l1 generalizing base with
+    | nil => simp [wcagCheckList]
+    | cons y ys ih =>
+      intro l2; simp only [List.cons_append, wcagCheckList, List.length_cons, ih, Bool.and_assoc]
+      rw [show base + 1 + ys.length = base + (ys.length + 1) by omega]
+  simp only [srgbLutInts, srgbLutChunks, List.flatten_cons, List.flatten_nil, hAppend, Bool.and_eq_true]
+  repeat (first | apply And.intro | decide)
 private theorem wcagCheckList_getElem : forall (l : List Int) (base i : Nat) (hi : i < l.length),
     wcagCheckList base l = true -> wcagCheckEntry (base + i) (l[i]'hi) = true
   | [], _, _, hi, _ => absurd hi (Nat.not_lt_zero _)
@@ -1199,14 +1196,12 @@ private theorem wcagCheckList_getElem : forall (l : List Int) (base i : Nat) (hi
   | _ :: ys, base, i + 1, hi, h => by
     simp only [wcagCheckList, Bool.and_eq_true] at h
     rw [show base + (i + 1) = (base + 1) + i by omega]; exact wcagCheckList_getElem ys (base + 1) i _ h.2
-
 private theorem int_pow_le_of_le_nonneg {a b : Int} (ha : 0 <= a) (hab : a <= b) : forall k : Nat, a ^ k <= b ^ k
   | 0 => by simp
   | k + 1 => by
     have ih := int_pow_le_of_le_nonneg ha hab k; rw [Int.pow_succ, Int.pow_succ]
     exact Int.le_trans (Int.mul_le_mul_of_nonneg_right ih ha)
       (Int.mul_le_mul_of_nonneg_left hab (Int.le_trans (Int.pow_nonneg ha) ih))
-
 private theorem int_pow_lt_of_lt_nonneg {a b : Int} (ha : 0 <= a) (hab : a < b) :
     forall k : Nat, a ^ (k + 1) < b ^ (k + 1)
   | 0 => by simp only [Int.pow_succ, Int.pow_zero, Int.one_mul]; exact hab
@@ -1214,10 +1209,8 @@ private theorem int_pow_lt_of_lt_nonneg {a b : Int} (ha : 0 <= a) (hab : a < b) 
     rw [Int.pow_succ a (k + 1), Int.pow_succ b (k + 1)]
     exact Int.lt_of_le_of_lt (Int.mul_le_mul_of_nonneg_left (Int.le_of_lt hab) (Int.pow_nonneg ha))
       (Int.mul_lt_mul_of_pos_right (int_pow_lt_of_lt_nonneg ha hab k) (by omega))
-
 private theorem int_le_of_pow5_le {a b : Int} (ha : 0 <= a) (hb : 0 <= b) (h : a ^ 5 <= b ^ 5) : a <= b :=
   Int.not_lt.mp fun hgt => absurd h (Int.not_le.mpr (int_pow_lt_of_lt_nonneg hb hgt 4))
-
 private theorem wcag_chan_diff_from_half_ulp
     {c y s val : Int} (hc0 : 0 <= c) (hc1 : c <= 255) (hs : 0 < s)
     (hy : wcagLinHalfUlp c y) (hy1 : c > 10 -> 1 <= y) (hv : wcagChanFloor c s val) :
@@ -1243,7 +1236,6 @@ private theorem wcag_chan_diff_from_half_ulp
   have h3 := int_le_of_pow5_le (Int.mul_nonneg (Int.le_of_lt hs) (by omega)) (by omega) h1
   have h4 := int_le_of_pow5_le (by omega) (Int.mul_nonneg (Int.le_of_lt hs) (by omega)) h2
   constructor <;> grind
-
 private theorem discrete_ivt (P : Nat -> Prop) [DecidablePred P] :
     forall n : Nat, P 0 -> Not (P (n + 1)) -> exists k : Nat, k <= n /\ P k /\ Not (P (k + 1))
   | 0, h0, h1 => Exists.intro 0 (And.intro (Nat.le_refl 0) (And.intro h0 h1))
@@ -1252,7 +1244,6 @@ private theorem discrete_ivt (P : Nat -> Prop) [DecidablePred P] :
     . exact Exists.intro (n + 1) (And.intro (Nat.le_refl _) (And.intro hmid h2))
     . cases discrete_ivt P n h0 hmid; rename_i k hk
       exact Exists.intro k (And.intro (Nat.le_trans hk.1 (Nat.le_succ n)) hk.2)
-
 private theorem wcag_chan_floor_exists (c s : Int) (hc0 : 0 <= c) (hc1 : c <= 255) (hs : 0 < s) :
     exists val : Int, wcagChanFloor c s val := by
   unfold wcagChanFloor
@@ -1289,21 +1280,34 @@ private theorem srgb_chan_lin_bounds (c : Int) (hc : inFix61 c) :
       (c = 255 -> v = 65535) /\
       (0 <= c -> c <= 255 -> wcagLinHalfUlp c v /\ (c > 10 -> 1 <= v)) := by
   have hb := clamp_bounds (x := c) (lo := 0) (hi := 255) (by omega)
-  have hlt : (touch_proto_ids_am_clamp_i64_typed c 0 255).toNat < srgbLutInts.length := by
-    rw [srgbLutInts_len]; omega
+  have hlt : (touch_proto_ids_am_clamp_i64_typed c 0 255).toNat < srgbLutInts.length := by rw [srgbLutInts_len]; omega
   have hv := of_decide_eq_true (List.all_eq_true.mp srgbLutInts_all_ok _ (List.getElem_mem hlt))
   refine Exists.intro _ (And.intro ?_ (And.intro hv.1 (And.intro hv.2 (And.intro (fun h => ?_)
     (And.intro (fun h => ?_) (fun h0 h1 => ?_))))))
   . unfold touch_kit_kernel_srgb_chan_lin_q16
     rw [in61 hc, alien_aGuard_true, aval_clamp_eq hc (f61 (by omega) (by omega)) (f61 (by omega) (by omega))]
-    change aRet61 (aAt (AVal.vec (srgbLutInts.map AVal.int)) (AVal.int _)) = _
-    have hget : (srgbLutInts.map AVal.int)[(touch_proto_ids_am_clamp_i64_typed c 0 255).toNat]? =
-        some (AVal.int (srgbLutInts[(touch_proto_ids_am_clamp_i64_typed c 0 255).toNat]'hlt)) := by
-      rw [List.getElem?_map, List.getElem?_eq_getElem hlt]; rfl
-    simp only [aAt, aVecRef, show Not (touch_proto_ids_am_clamp_i64_typed c 0 255 < 0) by omega, reduceIte, hget]
-    exact ret61 (f61 (by omega) (by omega))
+    -- Match the extracted literal to the certified LUT one block at a time.
+    have peel {a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 : AVal} {t1 t2 l : List AVal}
+        (h : [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15] = l)
+        (ht : t1 = t2) : a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 :: a8 :: a9 :: a10 :: a11 :: a12 :: a13 :: a14 :: a15 :: t1 = l ++ t2 := by
+      subst h; subst ht; rfl
+    let lookup (l : List AVal) := aRet61 (aAt (AVal.vec l) (AVal.int (touch_proto_ids_am_clamp_i64_typed c 0 255)))
+    refine (fun {l1 l2 : List AVal} (h : l1 = l2) => (congrArg lookup h).trans)
+      (l2 := srgbLutInts.map AVal.int) ?_ ?_
+    . have hm : srgbLutInts.map AVal.int = (srgbLutChunks.map (List.map AVal.int)).flatten := List.map_flatten
+      refine Eq.trans ?_ hm.symm
+      repeat (refine peel rfl ?_)
+      rfl
+    . simp only [lookup, aAt, aVecRef, show Not (touch_proto_ids_am_clamp_i64_typed c 0 255 < 0) by omega,
+        reduceIte, List.getElem?_map, List.getElem?_eq_getElem hlt, Option.map_some]
+      exact ret61 (f61 (by omega) (by omega))
   . subst h; rfl
-  . subst h; rfl
+  . subst h
+    have hlast : srgbLutInts.getLast? = some 65535 := by
+      simp only [srgbLutInts, srgbLutChunks, List.flatten_cons, List.flatten_nil, List.getLast?_append, List.getLast?_nil]; rfl
+    change 255 < srgbLutInts.length at hlt; rw [List.getLast?_eq_getElem?, show srgbLutInts.length - 1 = 255 by rw [srgbLutInts_len],
+      List.getElem?_eq_getElem hlt] at hlast
+    exact Option.some.inj hlast
   have hidx : touch_proto_ids_am_clamp_i64_typed c 0 255 = c := by
     unfold touch_proto_ids_am_clamp_i64_typed; split <;> (try split) <;> omega
   have hchk := wcagCheckList_getElem srgbLutInts 0 _ hlt srgbLutInts_wcag_cert
@@ -1393,10 +1397,8 @@ private theorem wcag_lum_bounds (rgba : Int) (hc : inFix61 rgba) :
   have := hrF.1; have := hrF.2.1; have := hgF.1; have := hgF.2.1; have := hbF.1; have := hbF.2.1
   dsimp only
   refine And.intro (by omega) (And.intro (by omega) (And.intro ?_ ?_)) <;> grind
-
 private theorem or_pow2 {a b k : Nat} (hb : b < 2 ^ k) : (a * 2 ^ k) ||| b = a * 2 ^ k + b := by
   rw [Nat.mul_comm]; exact (Nat.two_pow_add_eq_or_of_lt hb a).symm
-
 private theorem rgba_pack_alpha_255 (r g b : Int)
     (hr : 0 <= r /\ r <= 255) (hg : 0 <= g /\ g <= 255) (hb : 0 <= b /\ b <= 255) :
     touch_kit_kernel_rgba_a_typed (touch_kit_kernel_rgba_pack_typed r g b 255) = 255 /\
@@ -1427,7 +1429,6 @@ private theorem rgba_pack_alpha_255 (r g b : Int)
   unfold touch_kit_kernel_rgba_pack touch_kit_kernel_rgba_pack_typed
   simp (disch := first | apply WA | apply WS | apply WO | (apply f61 <;> omega)) only [in61, alien_aGuard_true,
     fxAnd_aval, fxShl_aval, fxOr_aval, ret61]
-
 private theorem blend_chan (x y a : Int) (hx : 0 <= x /\ x <= 255) (hy : 0 <= y /\ y <= 255)
     (ha : 0 <= a /\ a <= 255) :
     0 <= Int.fdiv (x * a + y * (255 - a) + 127) 255 /\ Int.fdiv (x * a + y * (255 - a) + 127) 255 <= 255 /\
@@ -1544,7 +1545,6 @@ private theorem contrast_zero (a b : Int) (ha : inFix61 a) (hb : inFix61 b)
   simp only [show (!decide (touch_kit_kernel_rgba_a_typed a = 255) || !decide (touch_kit_kernel_rgba_a_typed b = 255))
     = true by simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]; exact hne, reduceIte]
   exact ret61 (f61 (by omega) (by omega))
-
 private theorem contrast_opaque (a b l1 l2 : Int) (ha : inFix61 a) (hb : inFix61 b)
     (hop : touch_kit_kernel_rgba_a_typed a = 255 /\ touch_kit_kernel_rgba_a_typed b = 255)
     (h1 : touch_kit_kernel_wcag_lum_q16 (AVal.int a) = AVal.int l1)
