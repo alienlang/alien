@@ -40,17 +40,17 @@ CANONICAL_PR1_IDS = [
 ]
 
 CANONICAL_PURE_ALN_SRCS = [
-    "lib/cuda_a100_p1b_opt_ptx.aln",
-    "lib/ml/cuda_hstu_sm90a.aln",
-    "lib/ml/cuda_pr1_ops.aln",
-    "lib/ml/cuda_pr1_ptx_elem.aln",
-    "lib/ml/cuda_pr1_ptx_f32.aln",
-    "lib/ml/cuda_pr1_ptx_sm90a.aln",
-    "lib/ml/cuda_pr1_ptx_tc.aln",
-    "lib/ml/cuda_recsys_adamw_fused.aln",
-    "lib/ml/cuda_recsys_fused_ln.aln",
-    "lib/ml/cuda_recsys_hstu.aln",
-    "lib/ml/cuda_recsys_sparse_emb.aln",
+    "lib/ptx_mods/cuda_a100_p1b_opt_ptx.aln",
+    "lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln",
+    "lib/ml/cuda_ops_mods/cuda_pr1_ops.aln",
+    "lib/ml/cuda_ops_mods/cuda_pr1_ptx_elem.aln",
+    "lib/ml/cuda_ops_mods/cuda_pr1_ptx_f32.aln",
+    "lib/ml/cuda_ops_mods/cuda_pr1_ptx_sm90a.aln",
+    "lib/ml/cuda_ops_mods/cuda_pr1_ptx_tc.aln",
+    "lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln",
+    "lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln",
+    "lib/ml/cuda_recsys_mods/cuda_recsys_hstu.aln",
+    "lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln",
 ]
 
 
@@ -808,7 +808,9 @@ def build_combined_doc(
         "pytorch_build_note": pt_note,
         "cuda": str(torch.version.cuda),
         "provenance": {
-            "implementation": "0 non-.aln LOC growth under ext/ml/; custom kernels in Pure-Alien (.aln -> PTX), non-eligible PR1 GEMM/Conv paths via lib/ml/cuda_cublaslt.aln (tagged per row in kernel_backend)",
+            "implementation": "0 non-.aln LOC growth under ext/ml/; custom kernels in Pure-Alien "
+            "(.aln -> PTX), non-eligible PR1 GEMM/Conv paths via lib/ml/cuda_ops_mods/cuda_cublaslt.aln "
+            "(tagged per row in kernel_backend)",
             "source_count": manifest["source_count"], "closure_count": manifest["closure_count"],
             "source_manifest_sha256": manifest["source_manifest_sha256"],
             "closure_manifest_sha256": manifest["closure_manifest_sha256"],
