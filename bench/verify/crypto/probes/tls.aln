@@ -1,12 +1,14 @@
 ;;; bench/verify/crypto/probes/tls.aln -- Live faults in the TLS 1.3 and QUIC cores
 ;;; Usage: (import probes.tls :as tls), then add its probe tables to the harness probe tables.
 ;;;
-;;; The constant roots of `TlsSansIoExtracted`: each mutant models a protocol failure, such as a second
-;;; HelloRetryRequest, a skipped handshake message, a reused packet number space or a lifted certificate cap.
+;;; - `probes-sansio`: the constant roots of `TlsSansIoExtracted`. Each mutant models a protocol failure, such as a second
+;;;   HelloRetryRequest, a skipped handshake message, a reused packet number space or a lifted certificate cap.
+;;; - `probes-tlsquic-helpers`: six helper roots of `TlsQuicKeyScheduleExtracted`. Their claims are in
+;;;   TlsQuicHelpersExtractedProof.lean, not in the `<Mod>Proof` module of the other probes, so the harness maps them.
 
 (module probes.tls
   (import probes.core :only (Probe make-Probe))
-  (export probes-sansio)
+  (export probes-sansio probes-tlsquic-helpers)
 
   ;; Build one probe on `TlsSansIoExtracted`: replace the body of a nullary constant and name the claim that must break.
   (def- const-probe ((id str) (file str) (head str) (old str) (new str) (claim str) (clause str) (bind str)) -> Probe
@@ -77,4 +79,55 @@
 
   ;; All constant-root probes, security decisions first.
   (def probes-sansio () -> (list Probe)
-    (append (probes-hrr) (append (probes-stages) (append (probes-negotiation) (probes-caps-spaces))))))
+    (append (probes-hrr) (append (probes-stages) (append (probes-negotiation) (probes-caps-spaces)))))
+
+  ;; The call that starts the comparison loop, and the binding from the exact theorem to a nil result on two strings.
+  (def- ct-call () -> str "        (bytes-ct-eq-loop a b 0 na 0))))")
+  (def- ct-nil-clause ((a str) (b str)) -> str
+    (cat "bytes_ct_eq 8 (AVal.str [" a "]) (AVal.str [" b "]) = AVal.nil"))
+  (def- ct-nil-bind ((a str) (b str)) -> str
+    (cat "exact (tls_bytes_ct_eq_exact 8 [" a "] [" b "] (by decide) (by decide)).trans (by decide)"))
+
+  ;; bytes-ct-eq: accept every equal-length pair, skip the last byte, and fold differences with XOR so that they cancel.
+  (def- ct-eq-probes () -> (list Probe)
+    (let ((last-a "1, 2, 3, 4, 5") (last-b "1, 2, 3, 4, 6")
+          (fold-a "1, 0, 0, 0, 1, 0, 0, 0") (fold-b "0, 0, 0, 0, 0, 0, 0, 0"))
+      (list
+        (make-Probe "bytes-ct-eq" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+          (ct-call) "        (or (bytes-ct-eq-loop a b 0 na 0) t))))"
+          "tls_bytes_ct_eq_exact" "" (ct-nil-clause last-a last-b) (ct-nil-bind last-a last-b))
+        (make-Probe "bytes-ct-eq__last-byte" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+          (ct-call) "        (bytes-ct-eq-loop a b 0 (fx- na 1) 0))))"
+          "tls_bytes_ct_eq_exact" "" (ct-nil-clause last-a last-b) (ct-nil-bind last-a last-b))
+        (make-Probe "bytes-ct-eq__xor-fold" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+          "(fxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))"
+          "(fxxor diff (fxxor (bytes-u32-at a i) (bytes-u32-at b i)))"
+          "tls_bytes_ct_eq_exact" "ct_loop_exact" (ct-nil-clause fold-a fold-b) (ct-nil-bind fold-a fold-b)))))
+
+  ;; One probe for each big-endian codec root and each field of the packed QUIC preference word.
+  (def- codec-and-pref-probes () -> (list Probe)
+    (list
+      (make-Probe "bytes-u24-be" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+        "(cat (bytes-byte (fxand (fxshr v 16) 255))" "(cat (bytes-byte (fxand (fxshr v 15) 255))"
+        "tls_u24_be_encode_exact" "" "bytes_u24_be (AVal.int 66051) = AVal.str [1, 2, 3]"
+        "exact (tls_u24_be_encode_exact 66051 (by decide)).trans (by decide)")
+      (make-Probe "bytes-u32-be" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+        "(cat (bytes-byte (fxshr v 24))" "(cat (bytes-byte (fxshr v 23))"
+        "tls_u32_be_encode_exact" "" "bytes_u32_be (AVal.int 16909060) = AVal.str [1, 2, 3, 4]"
+        "exact (tls_u32_be_encode_exact 16909060 (by decide)).trans (by decide)")
+      (make-Probe "u24-be-at" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+        "(fxor (fxshl (byte s i) 16)" "(fxor (fxshl (byte s i) 15)"
+        "tls_u24_be_at_exact" "" "u24_be_at (AVal.str [1, 2, 3]) (AVal.int 0) = AVal.int 66051"
+        "exact (tls_u24_be_at_exact [1, 2, 3] 0 (by decide) (by decide)).trans (by decide)")
+      (make-Probe "pref-cipher" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+        "(fxand pref 65535))" "(fxand pref 131071))"
+        "quic_pref_cipher_exact" "" "pref_cipher_typed 70401 = 4865"
+        "exact (quic_pref_cipher_exact 70401).1.trans (by decide)")
+      (make-Probe "pref-classic" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+        "(fx= (fxand pref 131072) 131072)" "(fx= (fxand pref 65536) 65536)"
+        "quic_pref_classic_exact" "" "pref_classic_typed 131072 = true"
+        "exact (quic_pref_classic_exact 131072).1.trans (by decide)")))
+
+  ;; The byte comparison, big-endian codec and QUIC preference helpers.
+  (def probes-tlsquic-helpers () -> (list Probe)
+    (append (ct-eq-probes) (codec-and-pref-probes))))
