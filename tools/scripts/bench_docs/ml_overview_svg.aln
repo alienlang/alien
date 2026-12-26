@@ -150,7 +150,7 @@
   (def- fmt-range (st) (fmt-span (at st 2) (at st 3)))
 
   ;; Formats a range, or the single value when all are equal.
-  (def- fmt-span-or-one (st) (if (f64= (at st 2) (at st 3)) (fmt-r (at st 2)) (fmt-range st)))
+  (def- fmt-span-or-one (st) (if (equal (fmt-r (at st 2)) (fmt-r (at st 3))) (fmt-r (at st 2)) (fmt-range st)))
 
   ;; Formats a range plus the direction it supports: every value faster, slower or within 2% of parity. Any value
   ;; below 1.0x also marks it as work in progress.
@@ -483,12 +483,14 @@
         (if (null (jget-raw (jreq (cdr kv) '("pytorch_standard_ce_compiled")) "error")) (funcall fn (cdr kv)) nil))
       (jpairs doc '("workloads"))))
 
+  ;; Training: one workload's speedup over the faster PyTorch loss variant, or over the chunked loss if that is the only
+  ;; one that ran.
+  (def- train-vs-faster (w)
+    (let ((std (jreq w '("pytorch_standard_ce_compiled"))) (r (train-paired w)))
+      (if (null (jget-raw std "error")) (f64-min r (f64/ (jnum std '("step_ms")) (jnum w '("alien" "step_ms" "median")))) r)))
+
   ;; Training: speedups over the faster PyTorch loss variant, where both variants ran.
-  (def- train-fastest (doc)
-    (train-std-map doc
-      (lambda (w)
-        (f64-min (train-paired w)
-          (f64/ (jnum w '("pytorch_standard_ce_compiled" "step_ms")) (jnum w '("alien" "step_ms" "median")))))))
+  (def- train-fastest (doc) (train-std-map doc train-vs-faster))
 
   ;; Training: PyTorch's reserved memory with the standard loss over Alien's footprint, where that variant ran.
   (def- train-std-vram (doc)
@@ -566,7 +568,9 @@
         (let ((rs (diffusion-class-ratios doc cls)))
           (cond
             ((null rs) nil)
-            ((equal cls "slower") (cat gpu " diffusion slower: " (fmt-span-or-one (stats rs)) " (WIP)"))
+            ((equal cls "slower")
+             (cat gpu " diffusion slower: "
+                  (if (f64> (list-min-f64 rs) 0.9995) "slightly below 1.0x" (fmt-span-or-one (stats rs))) " (WIP)"))
             ((f64> (list-min-f64 rs) 1.02)
              (cat gpu " diffusion unresolved: " (fmt-span-or-one (stats rs)) ", no clear win"))
             (t (cat gpu " diffusion unresolved: " (fmt-verdict (stats rs)))))))
@@ -864,8 +868,8 @@
           (cat "Warm-cache live start: " (fmt-verdict (stats cold)))
           (cat "p99 ITL vs " (serve-tail-note live "itl_p99_ms"))
           (cat "p99.9 vs " (serve-tail-note live "itl_p999_ms") "; both 32 clients"))
-        (list (cat "H100: " (str (at native 0)) "/" (str (fx+ (at native 0) (fx+ (at native 1) (at native 2))))
-                   " native PT, " (str (at fastest 0)) "W/" (str (at fastest 1)) "T/" (str (at fastest 2)) "L fastest")
+        (list (cat "H100 " (str (at native 0)) "/" (str (fx+ (at native 0) (fx+ (at native 1) (at native 2))))
+                   " vs native PT, " (str (at fastest 0)) "W/" (str (at fastest 1)) "T/" (str (at fastest 2)) "L vs best")
               (goal-line)))))
 
   ;; Chart 2: multi-GPU inference, training and RL against PyTorch on three GPU generations.
@@ -911,9 +915,12 @@
           (cat "1x H100 isolated kernels: " (fmt-wip-range (stats (expect "H100 kernels" 19 (h100-kernel-ratios h2))))))
         (list (cat "B300 suite: " (fmt-wins all-b4) " cells above 1.0x"
                    (if (fx> even 0) (cat ", " (str even) " tied") ""))
-              (if (null rest) (goal-line)
-                (cat (str (length rest)) (if (fx= (length rest) 1) " trails at " " trail at ") (fmt-span-or-one (stats rest))
-                     (if (f64< (geomean all-b4) 1.0) ": WIP, close the gap" ": WIP, broaden lead")))))))
+              (cond
+                ((not (null rest))
+                 (cat (str (length rest)) (if (fx= (length rest) 1) " trails at " " trail at ") (fmt-span-or-one (stats rest))
+                      (if (and (f64> (geomean all-b4) 1.0) (fx< (length rest) 10)) ": WIP, broaden lead" ": WIP")))
+                ((fx= even (length all-b4)) "WIP: take the lead")
+                (t (goal-line)))))))
 
   ;; Chart 3: single-GPU training speed, launch time and memory against torch.compile and torchao.
   (def- card-training (d)
@@ -921,7 +928,7 @@
            (rows (lambda (fn)
                    (lmap (lambda (r) (row (car r) 5 (funcall fn (get d (cdr r)))))
                      '(("A100 BF16" . "train-a100") ("H100 BF16" . "train-h100") ("H100 FP8, torchao" . "train-fp8")))))
-           (faster (lambda (doc) (let ((rs (train-fastest doc))) (if (null rs) "not run" (fmt-wip-r (geomean rs))))))
+           (faster (lambda (doc) (fmt-wip-r (geomean (train-map doc train-vs-faster)))))
            (std (flatten (lmap train-fastest docs)))
            (n-std (length std))
            (range-all (lambda (fn) (fmt-wip-range (stats (flatten (lmap fn docs)))))))

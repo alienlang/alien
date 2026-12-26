@@ -690,7 +690,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
   - 4xA100 live HTTP with real checkpoints: [70B](../bench/ml/results_msl_4gpu_live_serving_oss.json) and [235B MoE](../bench/ml/results_msl_4gpu_235b_live_serving_oss.json).
     - The A100s are connected by PCIe only, without NVLink. Cold start runs from launch to a healthy server, with warm compile caches for every engine.
     - All engines load the same 4-bit checkpoint. Alien keeps a BF16 copy of some weights for prefill.
-    - At 32 clients SGLang has the lowest p99 inter-token latency. Alien has the lowest p99.9. Each is compared with the fastest rival at that percentile.
+    - The notes on p99 and p99.9 inter-token latency at 32 clients compare Alien with the fastest rival at that percentile, and name it.
   - CPU: [GGUF vs `llama.cpp`](../bench/ml/results/results_qdecode_llamacpp.json) with real weights.
 - **Multi-GPU vs PyTorch,** in offline runs rather than live serving:
   - 2xH100: [70B TP2 and 8B FSDP2](../bench/ml/results_msl_2xh100_sm90a_oss.json). The isolated kernels in the same file ran on one H100 at matched precision.
@@ -708,7 +708,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
 - **Training** ([A100 BF16](../bench/ml/train/results.json), [H100 BF16](../bench/ml/train/results_h100.json), [H100 FP8](../bench/ml/train/results_h100_fp8.json)):
   - All bars compare with chunked-loss `torch.compile`, which computes the same loss as Alien. Throughput uses the paired speedup.
   - The 8B GRPO workload is not matched in precision: Alien computes its output logits in FP32, while PyTorch computes them in BF16 and then widens them to FP32.
-  - PyTorch's standard loss is often slightly faster but was run once. The first two notes under the bars use the faster loss per workload: the average for each suite, then the range over all 15 workloads. A workload whose standard-loss run failed is left out, and the note gives the number compared.
+  - PyTorch's standard loss is often slightly faster but was run once. The first two notes under the bars use the faster loss per workload: the average for each suite, then the range over all 15 workloads. If a standard-loss run failed, the average uses the chunked loss for that workload. The range leaves it out and gives the number compared.
   - Models start from random weights.
   - Cold start runs from launch to the first step. The bars use an empty compile cache.
   - VRAM divides PyTorch's reserved memory by Alien's driver-level footprint. The notes repeat this for the standard loss, which reserves less than Alien uses in some workloads, and for PyTorch's allocated memory.

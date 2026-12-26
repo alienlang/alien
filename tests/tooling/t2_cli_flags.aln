@@ -1442,6 +1442,20 @@
   (let* ((d (cdr (j/decode raw))) (ws (get d "workloads")) (w (get ws wl)) (arm (get w "pytorch_standard_ce_compiled")))
     (j/encode (put d "workloads" (put ws wl (put w "pytorch_standard_ce_compiled" (put arm "step_ms" ms)))))))
 
+;; Sets PyTorch's time in every cell of the B300 results res to ratio times Alien's.
+(def ml-overview-b300-scale (res names ratio)
+  (if (null names)
+    res
+    (let* ((c (get res (car names))) (ms (f64 (get (get c "alien_ml") "ms_per_step"))))
+      (ml-overview-b300-scale
+        (put res (car names) (put c "pytorch" (put (get c "pytorch") "ms_per_step" (f64* ratio ms)))) (cdr names) ratio))))
+
+;; Gives every B300 cell the same speedup ratio, with wins as the stored win total.
+(def ml-overview-b300-all (raw ratio wins)
+  (let* ((d (cdr (j/decode raw))) (res (get d "results")))
+    (j/encode (put (put d "results" (ml-overview-b300-scale res (map-keys res) ratio)) "summary"
+                (put (put (get d "summary") "alien_wins" wins) "geomean_speedup" ratio)))))
+
 ;; Records that PyTorch's standard-loss run of training workload wl failed, as the training collector does.
 (def ml-overview-std-error (raw wl)
   (let* ((d (cdr (j/decode raw))) (ws (get d "workloads")))
@@ -1519,7 +1533,7 @@
          (f2b (chk (and (s/contains even ">B300 suite: 31/38 cells above 1.0x, 1 tied</text>")
                         (s/contains even ">6 trail at 0.989x-0.998x: WIP, broaden lead</text>"))
                 "ML overview charts report exact parity as a tie" f2))
-         (f2c (chk (and (s/contains deq ">H100: 45/45 native PT, 29W/9T/7L fastest</text>")
+         (f2c (chk (and (s/contains deq ">H100 45/45 vs native PT, 29W/9T/7L vs best</text>")
                         (s/contains deq "1x H100, synthetic fixed-KV forward pass | WIP: Fastest PyTorch"))
                 "ML overview charts score H100 cells against every PyTorch mode" f2b))
          ;; Refreshes the collectors can write: a PyTorch arm timed against its own Alien run, a paired speedup that
@@ -1532,7 +1546,7 @@
                     ("\"speedup_block_ci95\":[0.996,0.999]" . "\"speedup_block_ci95\":[0.897,1.171]")) 3))
          (oom (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
                 (ml-overview-b300-oom (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json")) 2))
-         (f2d (chk (and (s/contains own "29W/9T/7L fastest") (s/contains drift ">1.009x-1.08x</text>")
+         (f2d (chk (and (s/contains own "29W/9T/7L vs best") (s/contains drift ">1.009x-1.08x</text>")
                         (s/contains oom ">All scored cells (35)</text>")
                         (s/contains oom ">B300 suite, PyTorch could not run 3 | WIP</text>"))
                 "ML overview charts accept paired estimates and explicit out-of-memory records" f2c))
@@ -1551,9 +1565,17 @@
          (f2f (chk (and (s/contains nostd ">14 of 15 vs faster loss: 0.98x-1.19x (WIP)</text>")
                         (s/contains split "H100 diffusion unresolved: ") (s/contains split "no clear win"))
                 "ML overview charts disclose a missing PyTorch loss run and an unresolved lead" f2e))
+         ;; Every B300 cell just behind PyTorch, the longest case for the badge.
+         (behind (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
+                   (ml-overview-b300-all (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json") 0.99 0) 2))
+         (level (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
+                  (ml-overview-b300-all (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json") 1.0 38) 2))
+         (f2g (chk (and (s/contains behind ">38 trail at 0.990x: WIP</text>") (s/contains level ">WIP: take the lead</text>")
+                        (s/contains nostd "faster loss: A100 1.03x"))
+                "ML overview charts fit a suite that trails or ties throughout" f2f))
          (sizes (sh/exec-cmd (list "/bin/sh" "-c" "grep -ho 'viewBox=\"[^\"]*\"' docs/assets/bench/ml-overview-*.svg | sort -u | wc -l") "")))
     (run-ml-overview-presence bench env-base root
-      (chk (equal (s/trim (at sizes 1)) "1") "ML overview charts share one height" f2f))))
+      (chk (equal (s/trim (at sizes 1)) "1") "ML overview charts share one height" f2g))))
 
 ;; Deleting a source must fail while any overview chart or the generator module is present, even if chart 1 is gone
 ;; too. Only a partial root with neither may skip the charts.

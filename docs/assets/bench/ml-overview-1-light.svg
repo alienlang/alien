@@ -89,6 +89,6 @@
   <text x="16.0" y="594.0" font-size="13.0" fill="#57606a">p99 ITL vs SGLang: 0.69x-0.72x (slower, WIP)</text>
   <text x="16.0" y="611.0" font-size="13.0" fill="#57606a">p99.9 vs vLLM: 11.0x-19.3x; both 32 clients</text>
   <rect x="16.0" y="622.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="641.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">H100: 45/45 native PT, 29W/10T/6L fastest</text>
+  <text x="193.0" y="641.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">H100 45/45 vs native PT, 29W/10T/6L vs best</text>
   <text x="193.0" y="659.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">WIP: close trailing cells, broaden lead</text>
 </svg>
