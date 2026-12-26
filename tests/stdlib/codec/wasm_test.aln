@@ -1,4 +1,4 @@
-;;; tests/stdlib/codec/wasm_test.aln -- Pure regression suite for lib/wasm.aln (run with --strict-types --caps none)
+;;; tests/stdlib/codec/wasm_test.aln -- Pure regression suite for lib/binary_mods/wasm.aln (run with --strict-types --caps none)
 ;;;
 ;;; Builds modules from byte lists with a small in-test assembler and checks the decoder (headers, canonical
 ;;; LEB128 widths, section order, UTF-8 names, limits), the validator (stack typing, labels, immutable globals,

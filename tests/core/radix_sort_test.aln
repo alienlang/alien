@@ -1,5 +1,5 @@
 ;;; tests/core/radix_sort_test.aln -- Strict pure (--caps none --strict-types) correctness, boundary,
-;;; stability, and reference-oracle differential test suite for lib/radix_sort.aln.
+;;; stability, and reference-oracle differential test suite for lib/algorithms_mods/radix_sort.aln.
 ;;; Follows tests/run_pkg_test.aln convention: exports pure (main) -> str with no top-level call,
 ;;; plus pure fail-closed error-trigger entrypoints for length/slice guard verification.
 

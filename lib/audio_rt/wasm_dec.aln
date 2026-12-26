@@ -1,6 +1,6 @@
 ;;; audio_rt.wasm_dec -- WebAssembly 2.0 + SIMD128 + Threads binary decoder for audio_rt.wasm_audit
 ;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5 and 6.6). Pure.
-;;; Reuses canonical LEB128/UTF-8 readers from `lib/wasm_bin.aln` to decode `.wasm` binaries into structured
+;;; Reuses canonical LEB128/UTF-8 readers from `lib/binary_mods/wasm_bin.aln` to decode `.wasm` binaries into structured
 ;;; sections, memory limits (shared/unshared), active data segments, exports, and exact instruction streams.
 ;;; Fails closed early on malformed binaries, multi-memory memarg flags (`al >= 64`), disallowed SIMD lane/splat
 ;;; memory or relaxed-SIMD opcodes, oversized bodies (> 7 MB) or excess function/local counts, trailing bytes,

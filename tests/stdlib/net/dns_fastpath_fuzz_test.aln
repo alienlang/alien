@@ -1,5 +1,5 @@
 ;;; tests/stdlib/net/dns_fastpath_fuzz_test.aln -- Independent oracle, differential fuzzing, error-ordering, and boundary suite
-;;; for lib/dns.aln fast paths (dec-default, dec-rrs-fwd, dec-soa-rdata, dec-ar1-glue, enc-plain-str, emit-plain-rrs,
+;;; for lib/net_mods/dns.aln fast paths (dec-default, dec-rrs-fwd, dec-soa-rdata, dec-ar1-glue, enc-plain-str, emit-plain-rrs,
 ;;; emit-soa-body, emit-opt-body, emit-txt-rare-cold, emit-plain-qs, valid-owner-wire) under --strict-types --caps none.
 
 (import dns :as dns)

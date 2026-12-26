@@ -256,11 +256,11 @@
 
 ;; All profiles use scalar, math and sample; vision/full include vision, speech/full include speech.
 (def- e10-shipping-specs () -> (list (list str))
-  (list (list "lib/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar")
-        (list "lib/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math")
-        (list "lib/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample")
-        (list "lib/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")
-        (list "lib/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")
+  (list (list "lib/ml_mobile_mods/ml_mobile_scalar_native.aln" "xa-mlm-scalar-e10-src" "scalar")
+        (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math")
+        (list "lib/ml_mobile_mods/ml_mobile_sample_native.aln" "xa-mlm-sample-e10-src" "sample")
+        (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision")
+        (list "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech")
         (list "ext/ml_mobile/ampk_scalar_s.aln" "xa-mlm-scalar-src" "packed")))
 
 ;; Compile the shipping leaves once per target and propagate the first error.
@@ -310,8 +310,8 @@
     (append '(("lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" "open_native_fits")
               ("lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" "open_native_proc")
               ("lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "metal_meta_native")
-              ("lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "metal_e3_native")
-              ("lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "host_e3_native"))
+              ("lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "metal_e3_native")
+              ("lib/ml_mobile_mods/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "host_e3_native"))
       (list (list "ext/ml_mobile/ampk_view_s.aln" (if hosted "xa-mlm-view-src" "xa-mlm-view-core-src") "ampk_view_s")
             (list "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" "ampk_plan_s")))
     (vec 0 "" "") nil))
@@ -773,7 +773,7 @@
          (sp-objs (append (cdr fsb) wt))
          (ap-e3 (cat dir (cat "/metal_apple_e3_" (cat tag ".o"))))
          (cap (if (fx= (at cop 0) 0)
-                (build-fs-leaf-obj "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" "aarch64-none"
+                (build-fs-leaf-obj "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" "aarch64-none"
                                    "macho64" op-plat op-min ap-e3) cop))
          (apple-tgt (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-darwin"))
          (e10b (if (fx= (at cap 0) 0)

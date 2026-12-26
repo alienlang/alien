@@ -1,5 +1,5 @@
 ;;; tests/stdlib/net/ws_checked_test.aln -- Pure conformance, hostile-wire rejection, Wasm32 stack safety,
-;;; and 3-way differential parity suite for lib/ws_checked.aln against lib/websocket.aln and
+;;; and 3-way differential parity suite for lib/ws_checked.aln against lib/net_mods/websocket.aln and
 ;;; lib/acr_ws_wire.aln (`--caps none --strict-types`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -106,7 +106,7 @@
        (res/err-p (wc/ws-emit-frame-hdr-checked t 0 9 nil 126 0 0 0 0))
        (res/err-p (wc/ws-emit-frame-hdr-checked t 0 3 nil 0 0 0 0 0))))
 
-;; Test 3: Hostile RFC 6455 header & CLOSE frame rejections with differential parity vs `lib/websocket.aln`.
+;; Test 3: Hostile RFC 6455 header & CLOSE frame rejections with differential parity vs `lib/net_mods/websocket.aln`.
 (def- test-hostile-frames () -> bool
   (let* ((lim-s (ws/ws-limits-default))
          (lim-c (ws/ws-limits-client))
@@ -214,7 +214,7 @@
        (check-mask-len 4097 255 128 1 254)
        (check-mask-len 65536 55 250 33 61)))
 
-;; Test 5: 2,000-case seeded differential header sweep vs `lib/websocket.aln/ws-frame-decode`.
+;; Test 5: 2,000-case seeded differential header sweep vs `lib/net_mods/websocket.aln/ws-frame-decode`.
 (def- fill-rand-buf ((v !u8-vec) (i i64) (n i64) (st i64)) -> !u8-vec
   (if (fx>= i n)
     v

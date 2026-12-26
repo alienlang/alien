@@ -1,5 +1,5 @@
 ;;; tests/stdlib/net/dns_checked_test.aln -- Pure conformance, hostile-wire rejection, Wasm32 stack safety,
-;;; and differential parity suite for lib/dns_checked.aln against lib/dns.aln
+;;; and differential parity suite for lib/dns_checked.aln against lib/net_mods/dns.aln
 ;;; (`--caps none --strict-types`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -98,7 +98,7 @@
         (sweep-reserved-tags (fx+ b 1))
         nil))))
 
-;; Test 2: Valid RFC 1035/3596/3597/6891/4034/8659 packets (uncompressed + compressed) parity vs `lib/dns.aln`.
+;; Test 2: Valid RFC 1035/3596/3597/6891/4034/8659 packets (uncompressed + compressed) parity vs `lib/net_mods/dns.aln`.
 (def- test-valid-packets () -> bool
   (let* ((q1 (res/ok-val (dns/dns-make-query 4660 "www.example.com" (dns/dns-type-a) (dns/dns-class-in))))
          (q1-w (res/ok-val (dns/dns-encode q1)))
@@ -132,7 +132,7 @@
          (fx= (dc/dnsmsgscanres-ar s-comp) 3)
          (fx= (dc/dnsmsgscanres-opt-count s-comp) 1))))
 
-;; Test 3: Hostile RFC 1035 + EDNS0 attack vectors matching `lib/dns.aln` 100%.
+;; Test 3: Hostile RFC 1035 + EDNS0 attack vectors matching `lib/net_mods/dns.aln` 100%.
 (def- test-hostile-vectors () -> bool
   (let* ((self-loop (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49164) (u16-be 1) (u16-be 1)))
          (two-cycle (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49166) (u16-be 49164) (u16-be 1) (u16-be 1)))
@@ -421,7 +421,7 @@
          (diff-default? p17 nil))))
 
 ;; True when `rrs` contains an RR whose RTYPE is validated as a domain-name RR by `dns_checked`
-;; but treated as opaque `DnsRaw` by `lib/dns.aln` (MD/MF/MB/MG/MR/MINFO/RP/AFSDB/RT/PX/NAPTR/KX/DNAME/NSEC/SVCB/HTTPS).
+;; but treated as opaque `DnsRaw` by `lib/net_mods/dns.aln` (MD/MF/MB/MG/MR/MINFO/RP/AFSDB/RT/PX/NAPTR/KX/DNAME/NSEC/SVCB/HTTPS).
 (def- has-extra-checked-rtype? ((rrs (list dns/DnsRR))) -> bool
   (if (null rrs)
     nil
@@ -432,8 +432,8 @@
         t
         (has-extra-checked-rtype? (cdr rrs))))))
 
-;; Deterministic 1,500-case mutation fuzz differential check vs `lib/dns.aln` (all 4 modes executed via high bits;
-;; zero unsafe accepts, zero raises, zero blanket `-5` waiver). Disagreement is permitted ONLY when `lib/dns.aln`
+;; Deterministic 1,500-case mutation fuzz differential check vs `lib/net_mods/dns.aln` (all 4 modes executed via high bits;
+;; zero unsafe accepts, zero raises, zero blanket `-5` waiver). Disagreement is permitted ONLY when `lib/net_mods/dns.aln`
 ;; decoded an RR of an extra domain-name RTYPE as opaque `DnsRaw` that `dns_checked` strictly validates.
 (def- fuzz-diff-loop ((base u8-vec) (i i64) (st i64) (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> bool
   (if (fx>= i 1500)

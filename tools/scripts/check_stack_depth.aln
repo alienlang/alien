@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check_stack_depth.aln -- Thin CLI wrapper over lib/stack_depth.aln.
+;;; tools/scripts/check_stack_depth.aln -- Thin CLI wrapper over lib/audit_mods/stack_depth.aln.
 ;;; Usage: check_stack_depth.aln <file.o> [--max-bytes N] [--require-guard]
 ;;;        [--allow-unguarded-cycles] [--allow-guarded-cycles] [--allow-external-calls]
 ;;;        [--allow-indirect] [--allow-runtime-unwind] [--trust-alien-rt] [--entry SYM] [--json] [--self-test]

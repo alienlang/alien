@@ -6,7 +6,7 @@
 
 ## 1. Motivation, Goals & Non-Goals
 
-- **1.1 The Boilerplate Gap on Top of a Fast Engine:** the stack has HTTP/TLS/WS/SSE (`lib/web/`: radix router, `SafeHtml`/`SafeHtmlBuilder`, `web.mw`, `StaticBundle`, `DevReloadHub`, `CdcBroker`, `LiveAdmissionController`, `LeaseAuthority`), MVCC storage (`lib/db/`: `DbSnap`, hash/ordered indexes, WAL + checkpoints, `DurableMemory`/`DurableWalBuffered`/`DurableTier2Sync`, `deftable`), and ACR actors/supervisors/cron (`lib/acr_*.aln`, `lib/cron.aln`).
+- **1.1 The Boilerplate Gap on Top of a Fast Engine:** the stack has HTTP/TLS/WS/SSE (`lib/web/`: radix router, `SafeHtml`/`SafeHtmlBuilder`, `web.mw`, `StaticBundle`, `DevReloadHub`, `CdcBroker`, `LiveAdmissionController`, `LeaseAuthority`), MVCC storage (`lib/db/`: `DbSnap`, hash/ordered indexes, WAL + checkpoints, `DurableMemory`/`DurableWalBuffered`/`DurableTier2Sync`, `deftable`), and ACR actors/supervisors/cron (`lib/acr_*.aln`, `lib/time_mods/cron.aln`).
   - Yet a 2-entity real-time CRUD app (`examples/web/alienweb_fullstack.aln`) takes ~1,036 LOC of boilerplate.
 - **1.2 Primary Goals:**
   1. ~7-8x less boilerplate (~1,036 -> ~130-150 LOC) via `defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defjob`, `defapp`.

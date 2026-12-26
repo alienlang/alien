@@ -1,4 +1,4 @@
-;;; tests/stdlib/codec/wasm_r50_regress_test.aln -- Round-50 regressions for lib/wasm.aln local declarations
+;;; tests/stdlib/codec/wasm_r50_regress_test.aln -- Round-50 regressions for lib/binary_mods/wasm.aln local declarations
 ;;; (run with --strict-types --caps io)
 ;;;
 ;;; Validation expanded every local declaration into one list cell per declared local and copied that list five
