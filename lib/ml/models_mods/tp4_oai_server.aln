@@ -20,6 +20,8 @@
           tp4-sched-submit tp4-sched-abort tp4-sched-plan
           tp4-sched-apply-outs tp4-sched-leak-check tp4-sched-idle-p tp4-sched-stats
           tp4-stop-feed tp4-dispatch-emits tp4-sse-loop
+          tp4-wake-drain! tp4-wake-drain-cap! tp4-drain-active-msgs! tp4-drain-fifo! tp4-pre-step-drain!
+          tp4-tok-max-bytes
           tp4-oai-run-main!)
 
   ;; Small pure helpers
@@ -387,7 +389,7 @@
       (let ((mb0 (imin budget 128)))
         (map 'cache (sv/rx-new nblocks) 'max-seqs max-seqs 'nblocks nblocks 'budget budget 'chunk chunk
              'mix-budget mb0 'eff-mb mb0 'pf-mode 'aged-srpf 'pf-win 12
-             'itl-target-ms 0.0 'itl-ratio 0.0 'dec-ema-ms 0.0 'min-conc 16
+             'itl-target-ms 0.0 'itl-ratio 0.0 'dec-ema-ms 0.0 'dec-calib-tried nil 'min-conc 16
              'wave-thresh 0 'max-wave-steps 0 'wave-steps 0 'wave-armed t 'in-burst nil
              'ema-ms 0.0 'good-streak 0 'over-streak 0 'cooldown 0 'fail-streak 0 'probation 0
              'tot-itls 0 'over-itls 0 'last-wave-p nil 'last-use-eff-p nil 'last-mix-full-p nil
@@ -436,7 +438,7 @@
                                 (wave-thresh i64) (max-wave-steps i64) (min-conc i64)) -> any
     (progn
       (tp4-sched-validate-itl-guard itl-target-ms itl-ratio init-mb wave-thresh max-wave-steps min-conc)
-      (let ((armed (tp4-sched-idle-p sc)))
+      (let* ((armed (tp4-sched-idle-p sc)) (sc (put sc 'dec-calib-tried nil)))
         (if (and (f64= itl-target-ms 0.0) (f64= itl-ratio 0.0))
           (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put sc 'itl-target-ms 0.0)
                                                                                  'itl-ratio 0.0)
@@ -623,6 +625,15 @@
         (if (and (not (null sq)) (fx< (get sq 'ncomp) (get sq 'plen)))
           t
           (any-pf-p seqs (cdr rids))))))
+
+  ;; Short-circuiting check: true if any running sequence finished its prefill, so the next plan decodes it.
+  (def- any-dec-p ((seqs any) (rids (list i64))) -> bool
+    (if (null rids)
+      nil
+      (let ((sq (map-get-or seqs (car rids) nil)))
+        (if (and (not (null sq)) (fx>= (get sq 'ncomp) (get sq 'plen)))
+          t
+          (any-dec-p seqs (cdr rids))))))
 
   ;; Shared burst-drain settlement: re-arms wave on idle, or clears in-burst immediately once no waiting or prefilling sequences remain (used by both tp4-sched-abort and tp4-sched-apply-outs).
   (def- settle-burst-state ((sc any)) -> any
@@ -919,7 +930,8 @@
            (steps (get sc-d 'steps))
            (age-rate (imax 64 (fx/ (get sc-d 'budget) 4)))
            (min-c (map-get-or sc-d 'min-conc 16))
-           (high-conc (fx>= (map-len (get sc-d 'seqs)) min-c))
+           (live-n (map-len (get sc-d 'seqs)))
+           (high-conc (fx>= live-n min-c))
            (armed (map-get-or sc-d 'wave-armed nil))
            (wthresh (map-get-or sc-d 'wave-thresh 0))
            (wmax (map-get-or sc-d 'max-wave-steps 0))
@@ -942,6 +954,15 @@
            ;; sticky throttling; explicit --itl-target-ms > 0 enforces an always-on cap from step 1.
            (guard-active (and guard-on (or explicit-tgt-p (map-get-or sc-d 'in-burst nil))))
            (use-eff (and guard-active high-conc))
+           ;; One-shot zero-waste pure-decode calibration on cold start once nearly all burst peers are decoding
+           ;; (n-dec >= max(min-c, live-n - 2)) so Trial 1 gets closed-loop EMA adaptation without underestimating
+           ;; full-concurrency decode latency; dec-calib-tried guarantees at most 1 calibration step per config.
+           (calib-dec (and use-eff (not explicit-tgt-p)
+                           (f64> (map-get-or sc-d 'itl-ratio 0.0) 0.0)
+                           (not (f64> (map-get-or sc-d 'dec-ema-ms 0.0) 0.0))
+                           (not (map-get-or sc-d 'dec-calib-tried nil))
+                           (fx>= n-dec (imax min-c (fx- live-n 2)))
+                           (not (null raw-pfs))))
            (mb-step (if use-eff eff-mb raw-mb))
            (use-mb (and (fx> n-dec 0) (fx> mb-step 0)))
            (want-pf (cond
@@ -951,6 +972,7 @@
                       (t 0)))
            (pf-rem (cond
                      (did-wave wave-cap)
+                     (calib-dec 0)
                      (use-mb (imin rem-d want-pf))
                      ((fx> n-dec 0) (imin rem-d (imax 16 (fx- ch n-dec))))
                      (t rem-d)))
@@ -974,7 +996,8 @@
                                'wave-armed (cond (idle-after t) (wave-full-p t) (t nil)))
                           'in-burst (cond ((or idle-after pf-drained) nil) (did-wave t) (t (map-get-or sc-d 'in-burst nil))))
                      'wave-steps (if did-wave wcnt 0)))
-           (db (collect-dirty-bt sc2 (get sc2 'running) nil)))
+           (sc3 (put sc2 'dec-calib-tried (or (map-get-or sc-d 'dec-calib-tried nil) calib-dec)))
+           (db (collect-dirty-bt sc3 (get sc3 'running) nil)))
       (list (put (car db) 'forced nil) (reverse (nth 2 pr)) (reverse (nth 3 pr)) (reverse (nth 4 pr)) (cdr db)
             (reverse (get (car db) 'forced)))))
 
@@ -1080,11 +1103,10 @@
            "alien_gpu_step_decode_tokens_total " (str (map-get-or sc 'tot-itls 0)) "\n"
            "alien_gpu_step_over_target_decode_tokens_total " (str (map-get-or sc 'over-itls 0)) "\n")))
 
-  ;; Uploads any dirty block-table rows to all 4 GPUs.
+  ;; Uploads all dirty block-table rows to all 4 GPUs: one plain RPC for a single row, else one EXT_MULTI RPC per 64
+  ;; rows. No RPC when nothing is dirty.
   (def- sync-dirty-bt! ((ss (list any)) (e any) (dirty (list any))) -> bool (!io !net !try)
-    (if (null dirty) t
-      (progn (tp4/tp4-set-row! ss e (car (car dirty)) (cdr (car dirty)))
-             (sync-dirty-bt! ss e (cdr dirty)))))
+    (tp4/tp4-set-rows! ss e dirty))
 
   ;; Removes cpid from pid-to-req only if it still maps to rid (preserves keep-alive reuse).
   (def- del-pid-req ((p2r any) (cpid pid) (rid i64)) -> any
@@ -1189,8 +1211,38 @@
         (send-box! (cdr r))
         (car r))))
 
-  ;; Handles one 'submit message from an HTTP green actor.
+  ;; Longest entry of xs in bytes, or best when larger.
+  (def- max-len ((xs (list str)) (best i64)) -> i64
+    (if (null xs) best (max-len (cdr xs) (imax best (len (car xs))))))
+
+  ;; Longest vocab entry of tok in bytes (>= 1): the most text one token can cover.
+  (def tp4-tok-max-bytes ((tok any)) -> i64
+    (max-len (l3t/l3tok-tok-list tok) 1))
+
+  ;; Total content bytes of validated chat messages ms, plus acc.
+  (def- chat-bytes ((ms (list any)) (acc i64)) -> i64
+    (if (null ms) acc (chat-bytes (cdr ms) (fx+ acc (len (get (car ms) "content"))))))
+
+  ;; True when the text of spec cannot fit in max-ctx tokens however it tokenizes: BPE merges only yield vocab entries,
+  ;; so one token covers at most 'tok-max-bytes bytes. Never rejects a prompt that fits. An engine state without
+  ;; 'tok-max-bytes has no known bound and skips the check, as do pre-tokenized prompts.
+  (def- text-too-long-p ((st any) (spec any)) -> bool
+    (let ((mb (map-get-or st 'tok-max-bytes 0)))
+      (and (fx> mb 0) (null (map-get-or spec 'prompt-ids nil))
+           (fx> (if (eq (get spec 'kind) 'chat) (chat-bytes (get spec 'messages) 0) (len (get spec 'prompt-str)))
+                (fx* mb (fx- (get st 'max-ctx) 1))))))
+
+  ;; Handles one 'submit message, rejecting text that cannot fit before paying for its synchronous tokenization.
   (def- handle-submit! ((st any) (cpid pid) (spec any) (tag i64)) -> any (!io !actors)
+    (if (text-too-long-p st spec)
+      (progn
+        (send cpid (list 'submit-err tag
+                         (cat "prompt text exceeds max context of " (str (get st 'max-ctx)) " tokens")))
+        st)
+      (admit-submit! st cpid spec tag)))
+
+  ;; Tokenizes, bounds-checks and queues one submit. Runs to completion once started, so it can outlast a drain budget.
+  (def- admit-submit! ((st any) (cpid pid) (spec any) (tag i64)) -> any (!io !actors)
     (let* ((tok (get st 'tok)) (max-ctx (get st 'max-ctx))
            (vsz (l3t/l3tok-vocab-size tok))
            (bos (l3t/l3tok-get tok 'bos))
@@ -1267,29 +1319,134 @@
        (cons t st))
       (t (cons nil st))))
 
-  ;; Drains all immediately queued mailbox messages without blocking.
-  (def- drain-msgs! ((st any)) -> (pair bool any) (!io !actors)
-    (let ((got (recv-timeout 0)))
-      (if (null got) (cons nil st)
-        (let ((r (handle-msg! st (cdr got))))
-          (if (car r) r (drain-msgs! (cdr r)))))))
+  ;; Appends to the sparse ring (head . entries). Wrapping fixnums bound HAMT depth without a resize or reversal.
+  (def- pend-push ((pend any) (msg any)) -> any
+    (if (null pend) (cons 0 (map 0 msg))
+      (let ((head (car pend)) (entries (cdr pend)))
+        (cons head (put entries (fx+ head (map-len entries)) msg)))))
 
-  ;; Coalesces simultaneous burst arrivals over a 1 ms micro-window when waking from idle.
-  (def- wake-drain! ((st any)) -> (pair bool any) (!io !actors)
-    (let ((r1 (handle-msg! st (recv))))
+  ;; Takes the oldest message as (msg . st1): deferred head, then the sparse ring, then the mailbox.
+  (def- next-msg! ((st any) (wait-ms i64)) -> any (!io !actors)
+    (let ((out (map-get-or st 'pend-out nil)) (pend (map-get-or st 'pending nil)))
+      (cond
+        ((pairp out) (cons (car out) (put st 'pend-out (cdr out))))
+        ((pairp pend)
+         (let* ((head (car pend)) (entries (cdr pend))
+                (rest (if (fx= (map-len entries) 1) nil
+                        (cons (fx+ head 1) (map-del entries head)))))
+           (cons (get entries head) (put st 'pending rest))))
+        (t (let ((got (recv-timeout wait-ms))) (if (null got) nil (cons (cdr got) st)))))))
+
+  ;; Restores a message fetched at the deadline ahead of both the pending ring and the mailbox.
+  (def- defer-msg ((nx any)) -> (pair bool any)
+    (let ((st (cdr nx)))
+      (cons nil (put st 'pend-out (cons (car nx) (map-get-or st 'pend-out nil))))))
+
+  ;; True for messages that may overtake queued submits. 'abort-tag may not: overtaking its own queued 'submit would
+  ;; leave an orphan request running. 'abort may (its rid exists only after 'submit-ok), and so may 'down (a later
+  ;; 'submit re-monitors the client).
+  (def- control-msg-p ((msg any)) -> bool
+    (and (pairp msg)
+         (let ((k (car msg)))
+           (or (eq k 'stop-main) (eq k 'health) (eq k 'metrics) (eq k 'abort) (eq k 'down)))))
+
+  ;; Messages scan-control! sets aside between clock reads.
+  (def- scan-batch () -> i64 64)
+
+  ;; Scans mailbox messages once: handles controls now and sets the rest aside in arrival order.
+  ;; Reads the clock after each control and every scan-batch others, so a late caller still makes progress.
+  (def- scan-control! ((st any) (pend any) (deadline-ns i64) (n i64)) -> (pair bool any) (!io !actors)
+    (let ((got (if (and (fx<= n 0) (fx>= (sys-time-ns) deadline-ns)) nil (recv-timeout 0))))
+      (cond
+        ((null got) (cons nil (put st 'pending pend)))
+        ((control-msg-p (cdr got))
+         (let ((r (handle-msg! st (cdr got))))
+           (if (or (car r) (fx>= (sys-time-ns) deadline-ns))
+             (cons (car r) (put (cdr r) 'pending pend))
+             (scan-control! (cdr r) pend deadline-ns (scan-batch)))))
+        (t (scan-control! st (pend-push pend (cdr got)) deadline-ns (if (fx<= n 0) (scan-batch) (fx- n 1)))))))
+
+  ;; Dispatches in order until empty, max-subs, or the deadline on clock. must-one exempts only the first message.
+  (def tp4-drain-fifo! ((st any) (deadline-ns i64) (max-subs i64) (must-one bool)
+                        (clock (fn () i64 (!io !actors)))) -> (pair bool any) (!io !actors)
+    (if (or (fx<= max-subs 0) (and (not must-one) (fx>= (clock) deadline-ns)))
+      (cons nil st)
+      (let ((nx (next-msg! st 0)))
+        (cond
+          ((null nx) (cons nil st))
+          ((and (not must-one) (fx>= (clock) deadline-ns)) (defer-msg nx))
+          (t (let* ((msg (car nx))
+                    (sub-p (and (pairp msg) (eq (car msg) 'submit)))
+                    (r (handle-msg! (cdr nx) msg)))
+               (if (car r) r
+                 (tp4-drain-fifo! (cdr r) deadline-ns (if sub-p (fx- max-subs 1) max-subs) nil clock))))))))
+
+  ;; Drains queued messages without blocking: control first, then arrival order within deadline-ns and max-subs. The
+  ;; control scan gets at most half of the remaining time, so a huge backlog still leaves time to admit submits.
+  ;; deadline-ns is a soft limit: it stops new work from starting. A submit already started tokenizes to completion.
+  (def- drain-msgs! ((st any) (deadline-ns i64) (max-subs i64) (must-one bool)) -> (pair bool any) (!io !actors)
+    (let* ((half-ns (fx/ (imax 0 (fx- deadline-ns (sys-time-ns))) 2))
+           (r (scan-control! st (map-get-or st 'pending nil) (fx- deadline-ns half-ns) (scan-batch))))
+      (if (car r) r
+        (tp4-drain-fifo! (cdr r) deadline-ns max-subs must-one (lambda () -> i64 (sys-time-ns))))))
+
+  ;; Drains the mailbox while decodes are in flight. Starts at most max-subs submits, and none after budget-ns except
+  ;; that one queued message is always handled so new requests cannot starve. The budget bounds when tokenization may
+  ;; start, not how long one prompt takes. Control messages never consume the submit cap.
+  (def tp4-drain-active-msgs! ((st any) (budget-ns i64) (max-subs i64)) -> (pair bool any) (!io !actors)
+    (drain-msgs! st (fx+ (sys-time-ns) (imax 0 budget-ns)) (imax 1 max-subs) t))
+
+  ;; Submit cap for drains that are bounded only by their deadline.
+  (def- no-sub-cap () -> i64 1000000000)
+
+  ;; Coalesces burst arrivals after idle wake up to deadline-ns: uses 1 ms quiet-gap for single-client
+  ;; (C=1 zero regression) and 2 ms quiet-gap once >= 2 requests arrive so concurrent HTTP/1.1 C=32 bursts
+  ;; coalesce completely before Step 1 plans; exits immediately on idle, quiet gap, stop-main, or max-seqs.
+  ;; Waits round down to whole milliseconds, so waiting never overshoots deadline-ns.
+  (def- wake-coalesce! ((st any) (deadline-ns i64) (max-s i64)) -> (pair bool any) (!io !actors)
+    (let* ((n-live (map-len (get (get st 'sched) 'seqs)))
+           (rem-ms (fx/ (imax 0 (fx- deadline-ns (sys-time-ns))) 1000000)))
+      (if (or (fx<= n-live 0) (fx>= n-live max-s) (fx<= rem-ms 0))
+        (cons nil st)
+        (let ((nx (next-msg! st (imin rem-ms (if (fx>= n-live 2) 2 1)))))
+          (cond
+            ((null nx) (cons nil st))
+            ((fx>= (sys-time-ns) deadline-ns) (defer-msg nx))
+            (t (let ((r (handle-msg! (cdr nx) (car nx))))
+                 (if (car r) r
+                   (let ((r2 (drain-msgs! (cdr r) deadline-ns (no-sub-cap) nil)))
+                     (if (car r2) r2 (wake-coalesce! (cdr r2) deadline-ns max-s)))))))))))
+
+  ;; Takes the first message while idle, blocking if none is queued, then coalesces the rest of its burst. No new wait
+  ;; or tokenization starts later than cap-ns after that message; one already started runs to completion.
+  (def tp4-wake-drain-cap! ((st any) (cap-ns i64)) -> (pair bool any) (!io !actors)
+    (let* ((nx (or (next-msg! st 0) (cons (recv) st)))
+           (deadline-ns (fx+ (sys-time-ns) (imax 0 cap-ns)))
+           (r1 (handle-msg! (cdr nx) (car nx))))
       (if (car r1) r1
-        (let ((r2 (drain-msgs! (cdr r1))))
-          (if (or (car r2) (tp4-sched-idle-p (get (cdr r2) 'sched))) r2
-            (let ((got (recv-timeout 1)))
-              (if (null got) r2
-                (let ((r3 (handle-msg! (cdr r2) (cdr got))))
-                  (if (car r3) r3 (drain-msgs! (cdr r3)))))))))))
+        (let ((r2 (drain-msgs! (cdr r1) deadline-ns (no-sub-cap) nil)))
+          (if (car r2) r2
+            (wake-coalesce! (cdr r2) deadline-ns (get (get (cdr r2) 'sched) 'max-seqs)))))))
+
+  ;; Coalesces simultaneous burst arrivals over a bounded quiet-gap micro-window (1 ms single / 2 ms burst,
+  ;; 12 ms soft cap) when waking from idle so concurrent HTTP/1.1 C=32 clients trigger burst-wave protection.
+  (def tp4-wake-drain! ((st any)) -> (pair bool any) (!io !actors)
+    (tp4-wake-drain-cap! st 12000000))
+
+  ;; Selects the engine loop's mailbox drain before each step: idle blocks and coalesces, prefill-only steps get
+  ;; 12 ms, and steps with decodes get 4 submits / 2 ms. A sequence whose prefill just finished counts as decoding
+  ;; even though last-n-dec is still 0, since the next step is its first decode.
+  (def tp4-pre-step-drain! ((st any)) -> (pair bool any) (!io !actors)
+    (let ((sc (get st 'sched)))
+      (cond
+        ((tp4-sched-idle-p sc) (tp4-wake-drain! st))
+        ((or (fx> (map-get-or sc 'last-n-dec 0) 0) (any-dec-p (get sc 'seqs) (get sc 'running)))
+         (tp4-drain-active-msgs! st 2000000 4))
+        (t (drain-msgs! st (fx+ (sys-time-ns) 12000000) (no-sub-cap) t)))))
 
   ;; Main engine actor loop running on the main thread (zero cross-actor copy of 128K BPE / GPU state).
   (def- engine-loop! ((st any)) -> i64 (!io !fs !net !exec !actors !try)
-    (let ((pre (if (tp4-sched-idle-p (get st 'sched))
-                 (wake-drain! st)
-                 (drain-msgs! st))))
+    (let ((pre (tp4-pre-step-drain! st)))
       (if (car pre)
         (shutdown-engine! (cdr pre))
         (let ((st1 (cdr pre)))
@@ -1300,22 +1457,21 @@
                    (pinfo (nth 3 pl)) (dirty (nth 4 pl))
                    (stf (dispatch-emits! (put st1 'sched (nth 0 pl)) (nth 5 pl))))
               (if (null segs)
-                (let ((w (recv-timeout 10)))
+                (let ((w (next-msg! stf 10)))
                   (if (null w)
                     (engine-loop! stf)
-                    (let ((r (handle-msg! stf (cdr w))))
+                    (let ((r (handle-msg! (cdr w) (car w))))
                       (if (car r) (shutdown-engine! (cdr r)) (engine-loop! (cdr r))))))
-                (progn
-                  (sync-dirty-bt! (get stf 'ss) (get stf 'eng) dirty)
-                  (let* ((step-t0 (sys-time-ns))
-                         (outs (if (eq (get stf 'backend) 'qwen3-moe)
-                                 (q3tp4/q3tp4-step! (get stf 'ss) (get stf 'eng) segs)
-                                 (tp4/tp4-step! (get stf 'ss) (get stf 'eng) segs)))
-                         (step-ms (f64/ (f64 (fx- (sys-time-ns) step-t0)) 1000000.0))
-                         (sc-rec (tp4-sched-record-step (get stf 'sched) step-ms))
-                         (ar (tp4-sched-apply-outs sc-rec lrids outs pinfo))
-                         (st2 (dispatch-emits! (put stf 'sched (car ar)) (cdr ar))))
-                    (engine-loop! st2))))))))))
+                (let* ((step-t0 (sys-time-ns))
+                       (_bt (sync-dirty-bt! (get stf 'ss) (get stf 'eng) dirty))
+                       (outs (if (eq (get stf 'backend) 'qwen3-moe)
+                               (q3tp4/q3tp4-step! (get stf 'ss) (get stf 'eng) segs)
+                               (tp4/tp4-step! (get stf 'ss) (get stf 'eng) segs)))
+                       (step-ms (f64/ (f64 (fx- (sys-time-ns) step-t0)) 1000000.0))
+                       (sc-rec (tp4-sched-record-step (get stf 'sched) step-ms))
+                       (ar (tp4-sched-apply-outs sc-rec lrids outs pinfo))
+                       (st2 (dispatch-emits! (put stf 'sched (car ar)) (cdr ar))))
+                  (engine-loop! st2)))))))))
 
   ;; Cleanly shuts down HTTP server, verifies 0 KV/handle leaks across all 4 GPUs, and stops daemons.
   (def- shutdown-engine! ((st any)) -> i64 (!io !net !exec !actors !try)
@@ -1545,5 +1701,6 @@
           (if (fx> (len ready-file) 0) (write-file ready-file (cat (str bport) "\n")) nil)
           (if (fx> (len stop-file) 0) (spawn (lambda () (stop-watcher eng-pid stop-file)) nil) nil)
           (engine-loop! (map 'ss ss 'model md 'eng eng 'backend backend 'sched sc 'tok tok 'http srv
-                             'max-ctx max-ctx 'model-id model-id 'next-id 1
+                             'max-ctx max-ctx 'tok-max-bytes (tp4-tok-max-bytes tok)
+                             'model-id model-id 'next-id 1
                              'clients (map) 'pid-to-req (map))))))))

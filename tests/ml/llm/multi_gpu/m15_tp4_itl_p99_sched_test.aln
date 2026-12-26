@@ -27,6 +27,10 @@
 ;;;      through TCP EOF to assert finish_reason and [DONE] occupy the exact same decoded HTTP chunk (GPT M7),
 ;;;      plus alien-ml-serve.aln CLI ITL-guard flag validation & env precedence checks.
 ;;;
+;;;   5. Dirty block-table batching, one-shot decode calibration, live mailbox drains (control ahead of submits, submit
+;;;      pacing, 24K-submit backlog, 200K deadline/FIFO regression, FIFO cancellation, wake timing, oversized text)
+;;;      on isolated actors, and row bounds against 4 fake rank daemons.
+;;;
 ;;; Run:
 ;;;   build/alien --acr -O1 --lib-dir lib --lib-dir tests/ml/llm --file tests/ml/llm/multi_gpu/m15_tp4_itl_p99_sched_test.aln --run main
 
@@ -34,8 +38,10 @@
 (import acr_net :as net)
 (import sh :as sh)
 (import str :as s)
-(import sjson :as j)
 (import ml.tp4_oai_server :as srv)
+(import ml.tp4_awq_engine :as tp4)
+(import ml.runtime :as rt)
+(import ml.llama3_tokenizer :as l3t)
 (import ml_llm_test_helpers :only (iota))
 (import ml_llm_pure_helpers :only (rev-app))
 
@@ -1181,7 +1187,573 @@
     (print "  [PASS] alien-ml-serve.aln CLI validation & precedence (--no-itl-guard > CLI > env > default) OK")
     t))
 
-;; Entrypoint running all 6 deterministic & live loopback verification suites.
+;; ---------------------------------------------------------------------------
+;; Suite 7: Batched Dirty-BT 1-RPC, Cold-Start Calibration & Modeled Wake Coalescing
+;; ---------------------------------------------------------------------------
+
+;; Builds n synthetic dirty (row . blocks) pairs for tp4-set-rows-cmds verification.
+(def- make-dirty-rows ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n) (reverse acc)
+    (make-dirty-rows (fx+ i 1) n (cons (cons i (list (fx* i 4) (fx+ (fx* i 4) 1))) acc))))
+
+;; Synthetic slow-mixed model where T=64 exceeds 1.55x pure decode (85 ms > 71.3 ms) while T=48 is safe (58 ms).
+(def- step-ms-slow64 ((n-dec i64) (n-pf i64)) -> f64
+  (let ((ntok (fx+ n-dec n-pf)))
+    (cond
+      ((fx<= ntok 0) 0.0)
+      ((fx= n-pf 0) (f64+ 26.0 (f64* 0.625 (f64 (if (fx> n-dec 8) (fx- n-dec 8) 0)))))
+      ((fx<= ntok 48) 58.0)
+      ((fx<= ntok 64) 85.0)
+      (t (f64+ 85.0 (f64* 0.7 (f64 (fx- ntok 64))))))))
+
+;; Runs slow-mixed discrete-event loop to verify Trial-1 cold-start calibration steps down 64 -> 48 immediately.
+(def- sim-slow64-loop ((sc any) (steps i64)) -> any
+  (if (or (srv/tp4-sched-idle-p sc) (fx<= steps 0))
+    sc
+    (let* ((pl (srv/tp4-sched-plan sc))
+           (sc1 (nth 0 pl)) (segs (nth 1 pl)) (lrids (nth 2 pl)) (pinfo (nth 3 pl))
+           (n-dec (map-get-or sc1 'last-n-dec 0))
+           (tc (count-step-toks segs n-dec 0))
+           (dt (step-ms-slow64 (car tc) (cdr tc)))
+           (sc-rec (srv/tp4-sched-record-step sc1 dt))
+           (ar (srv/tp4-sched-apply-outs sc-rec lrids (dummy-outs (length lrids) nil) pinfo)))
+      (sim-slow64-loop (car ar) (fx- steps 1)))))
+
+;; Coalesces idle-wake arrivals occurring within wake-ms of the first arrival (modeling tp4-wake-drain!).
+(def- sim-loop-wake ((model sym) (sc any) (arrs (list any)) (t-now f64) (wake-ms f64)
+                     (reqs any) (itls (list f64)) (gen-toks i64) (max-steps i64)) -> (list any)
+  (cond
+    ((and (null arrs) (srv/tp4-sched-idle-p sc)) (list sc t-now reqs itls gen-toks))
+    ((fx<= max-steps 0) (error "sim-loop-wake exceeded max-steps"))
+    (t
+     (let* ((was-idle (srv/tp4-sched-idle-p sc))
+            (t0 (if (and was-idle (not (null arrs)) (f64< t-now (nth 0 (car arrs))))
+                  (nth 0 (car arrs)) t-now))
+            (t-cut (if was-idle (f64+ t0 wake-ms) t0))
+            (sp (split-due arrs t-cut nil))
+            (ad (admit-arrivals sc (car sp) reqs))
+            (pl (srv/tp4-sched-plan (car ad)))
+            (sc1 (nth 0 pl)) (segs (nth 1 pl)) (lrids (nth 2 pl)) (pinfo (nth 3 pl))
+            (n-dec (map-get-or sc1 'last-n-dec 0))
+            (tc (count-step-toks segs n-dec 0))
+            (dt (model-step-ms model (car tc) (cdr tc)))
+            (t-end (f64+ t-cut dt))
+            (sc-rec (srv/tp4-sched-record-step sc1 dt))
+            (ar (srv/tp4-sched-apply-outs sc-rec lrids (dummy-outs (length lrids) nil) pinfo))
+            (rec (record-emits (cdr ar) t-end (cdr ad) itls)))
+       (sim-loop-wake model (car ar) (cdr sp) t-end wake-ms (car rec) (cdr rec)
+                      (fx+ gen-toks (length lrids)) (fx- max-steps 1))))))
+
+;; Runs staggered live-HTTP C=32 burst simulation with idle-wake coalescing window wake-ms.
+(def- run-wake-sim ((model sym) (sc any) (specs (list any)) (wake-ms f64)) -> any
+  (let* ((res (sim-loop-wake model sc (number-arrivals specs 1 nil) 0.0 wake-ms (map) nil 0 20000))
+         (sc-end (nth 0 res)) (wall-ms (nth 1 res)) (itls (nth 3 res)) (tot-gen (nth 4 res))
+         (s-itls (f64-list->vec (msort-f64 itls (length itls))))
+         (agg (if (f64> wall-ms 0.0) (f64/ (f64* (f64 tot-gen) 1000.0) wall-ms) 0.0)))
+    (map 'sc sc-end 'itl99 (pct-vec s-itls 990) 'itl999 (pct-vec s-itls 999)
+         'agg agg 'leak-ok (nth 0 (srv/tp4-sched-leak-check sc-end)))))
+
+;; Builds minimal host-only engine state map accepted by production tp4-wake-drain! / tp4-drain-active-msgs!.
+(def- make-mock-eng-st ((max-seqs i64)) -> any
+  (let ((sc (srv/tp4-sched-set-itl-guard
+              (srv/tp4-sched-set-policy (srv/tp4-sched-new max-seqs 512 2048 2048 t (list 128001)) 128 'aged-srpf 12)
+              0.0 1.55 64 4096 4 16)))
+    (map 'sched sc 'tok (map 'v 128256 'bos 128000 'add-bos nil) 'max-ctx 4096 'model-id "mock-tp4"
+         'next-id 1 'clients (map) 'pid-to-req (map))))
+
+;; Sends n staggered 'submit messages (with pre-tokenized prompt-ids) to target actor, sleeping 1 ms every k sends.
+(def- send-staggered-subs! ((dst pid) (reply pid) (i i64) (n i64) (k i64)) -> bool (!io !actors)
+  (if (fx>= i n) t
+    (let ((spec (map 'kind 'comp 'prompt-ids (list 10 20 30 40) 'max-tokens 8 'ignore-eos t)))
+      (send dst (list 'submit reply spec (fx+ 1000 i)))
+      (if (and (fx> k 0) (fx= (fxmod (fx+ i 1) k) 0)) (let ((_w (recv-timeout 1))) nil) nil)
+      (send-staggered-subs! dst reply (fx+ i 1) n k))))
+
+;; Verifies batched dirty-BT RPCs, Trial-1 one-shot calibration, and modeled wake coalescing.
+(def- test-live-gap1-closures () -> bool (!io !try)
+  ;; 1. Batched dirty block-table upload (tp4-set-rows-cmds): 32 dirty rows -> 1 single 4-rank EXT_MULTI RPC!
+  (let* ((fake-e (map 'bt (list 100 200 300 400) 'mbps 8 'max-seqs 64))
+         (fake-e128 (map 'bt (list 100 200 300 400) 'mbps 8 'max-seqs 128))
+         (b0 (tp4/tp4-set-rows-cmds fake-e nil))
+         (b32 (tp4/tp4-set-rows-cmds fake-e (make-dirty-rows 0 32 nil)))
+         (b65 (tp4/tp4-set-rows-cmds fake-e128 (make-dirty-rows 0 65 nil)))
+         (oob-neg (xa-try (lambda () -> any (tp4/tp4-set-rows-cmds fake-e (list (cons -1 (list 0)))))))
+         (oob-hi (xa-try (lambda () -> any (tp4/tp4-set-rows-cmds fake-e (list (cons 64 (list 0))))))))
+    (check! "tp4-set-rows-cmds empty -> nil" (null b0))
+    (check! "tp4-set-rows-cmds 32 dirty rows -> 1 batched 4-rank EXT_MULTI RPC"
+            (and (fx= (length b32) 1) (fx= (length (car b32)) 4)
+                 (s/starts-with (nth 0 (car b32)) "EXT_MULTI SV_SET_I32 100 0,1,-1,-1,-1,-1,-1,-1 ; ")
+                 (s/starts-with (nth 3 (car b32)) "EXT_MULTI SV_SET_I32 400 0,1,-1,-1,-1,-1,-1,-1 ; ")
+                 (s/contains (nth 0 (car b32)) "SV_SET_I32 100+248 124,125,-1,-1,-1,-1,-1,-1")))
+    (check! "tp4-set-rows-cmds 65 dirty rows -> 2 batches (64 + 1)" (fx= (length b65) 2))
+    (throws! "tp4-set-rows-cmds rejects negative row" oob-neg)
+    (throws! "tp4-set-rows-cmds rejects row >= max-seqs" oob-hi))
+  ;; 2. Cold-start one-shot pure-decode calibration (Trial 1 auto-adaptation + livelock-proof dec-calib-tried)
+  (let* ((l8 (list 130 213 269 352 408 476 554 274))
+         (c32-0 (make-unique-specs (repeat-list l8 4 nil) 0.0 128 500000 0 nil))
+         ;; 235B Trial 1 cold start promotes 64 -> 80 inside Trial 1 itself!
+         (q3-t1 (run-sim-on 'qwen-235b (make-sched 192 'fcfs 0.0 1.55 64 4096 4 16) c32-0))
+         ;; Slow-mixed hardware cold start steps down 64 -> 48 inside Trial 1 itself!
+         (sl0 (submit-n (make-sched 128 'aged-srpf 0.0 1.55 64 4096 4 16) 1 32 320 64))
+         (sl-end (sim-slow64-loop sl0 2000))
+         ;; Livelock safety: repeated plans WITHOUT record-step fire calib-dec at most once!
+         (lv0 (make-sched 128 'aged-srpf 0.0 1.55 64 4096 4 4))
+         (lv1 (put (submit-n lv0 1 4 1 8) 'in-burst t))
+         (lp1 (srv/tp4-sched-plan lv1))
+         (la1 (srv/tp4-sched-apply-outs (nth 0 lp1) (nth 2 lp1) (dummy-outs 4 nil) (nth 3 lp1)))
+         (lv2 (put (srv/tp4-sched-submit (car la1) 5 (iota 90000 64 nil) 4 t) 'in-burst t))
+         (lp2 (srv/tp4-sched-plan lv2))
+         (la2 (srv/tp4-sched-apply-outs (nth 0 lp2) (nth 2 lp2) (dummy-outs 4 nil) (nth 3 lp2)))
+         (lp3 (srv/tp4-sched-plan (car la2))))
+    (check! "235B Trial-1 cold start auto-calibrates dec-ema-ms and promotes eff-mb 64 -> 80 (ITL p99 <= 66 ms)"
+            (and (fx= (get q3-t1 'eff-mb) 80) (f64<= (get q3-t1 'itl99) 66.5) (get q3-t1 'leak-ok)))
+    (check! "slow-T=64 hardware cold start auto-calibrates and steps down 64 -> 48 inside Trial 1"
+            (and (srv/tp4-sched-idle-p sl-end) (fx= (srv/tp4-sched-eff-mix-budget sl-end) 48)))
+    (check! "dec-calib-tried fires at most once even without record-step (plan 2 pure-dec, plan 3 resumes prefill)"
+            (and (fx= (map-get-or (nth 0 lp2) 'last-pf-toks -1) 0)
+                 (map-get-or (nth 0 lp2) 'dec-calib-tried nil)
+                 (fx> (map-get-or (nth 0 lp3) 'last-pf-toks 0) 0))))
+  ;; 3. Live-HTTP staggered C=32 (0.5 ms spread) with 12 ms wake coalescing vs uncoalesced baseline!
+  (let* ((l8 (list 130 213 269 352 408 476 554 274))
+         (c32-http (make-unique-specs (repeat-list l8 4 nil) 0.5 128 600000 0 nil))
+         (r70-no (run-wake-sim 'llama-70b (make-sched 128 'aged-srpf 0.0 1.55 64 4096 4 16) c32-http 0.0))
+         (r70-wk (run-wake-sim 'llama-70b (make-sched 128 'aged-srpf 0.0 1.55 64 4096 4 16) c32-http 12.0))
+         (r235-no (run-wake-sim 'qwen-235b (make-sched 192 'fcfs 0.0 1.55 64 4096 4 16) c32-http 0.0))
+         (r235-wk (run-wake-sim 'qwen-235b (make-sched 192 'fcfs 0.0 1.55 64 4096 4 16) c32-http 12.0)))
+    (check! "70B live-HTTP 0.5ms staggered C=32: uncoalesced misses wave (107.7ms) -> wake-coalesced cuts p99 <= 68ms"
+            (and (f64> (get r70-no 'itl99) 105.0) (f64<= (get r70-wk 'itl99) 68.0)
+                 (f64<= (get r70-wk 'itl999) 68.0) (f64>= (get r70-wk 'agg) 285.0) (get r70-wk 'leak-ok)))
+    (check! "235B live-HTTP 0.5ms staggered C=32: uncoalesced misses wave (109.9ms) -> wake-coalesced cuts p99 <= 68ms"
+            (and (f64> (get r235-no 'itl99) 108.0) (f64<= (get r235-wk 'itl99) 68.0)
+                 (f64<= (get r235-wk 'itl999) 68.0) (get r235-wk 'leak-ok))))
+  (print "  [PASS] Batched dirty-BT (32 rows -> 1 RPC), Trial-1 calibration & modeled wake coalescing OK")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 8: Live mailbox drains (control priority, submit pacing, deadlines) on isolated actors
+;; ---------------------------------------------------------------------------
+
+;; Stand-in HTTP client owning every synthetic submit: swallows engine replies so they never reach the test mailbox.
+(def- sink-loop () -> sym (!io !actors)
+  (recv-match
+    ('sink-stop 'ok)
+    ((list 'submit-ok _tag _rid) (sink-loop))
+    ((list 'submit-err _tag _msg) (sink-loop))))
+
+;; Counts live sequences in a (stop-p . engine-state) drain result.
+(def- live-n ((r (pair bool any))) -> i64
+  (map-len (get (get (cdr r) 'sched) 'seqs)))
+
+;; Runs body in a fresh engine actor once its mailbox holds everything fill queued, and returns body's report.
+;; fill gets the actor and a sink pid for submits. The engine starts on 'go, never on a queued message.
+(def- drain-probe! ((fill (fn (pid pid) any (!io !actors))) (body (fn () (list any) (!io !actors))))
+  -> (list any) (!io !actors)
+  (let* ((me (self))
+         (sink (spawn (lambda () -> sym (sink-loop)) nil))
+         (eng (spawn (lambda () -> sym
+                       (let ((_go (recv-match ('go t))))
+                         (send me (list 'probe (body)))
+                         'ok)) nil)))
+    (fill eng sink)
+    (send eng 'go)
+    (let ((res (recv-match ((list 'probe xs) xs) ((:after 20000) nil))))
+      (send sink 'sink-stop)
+      (check! "drain probe actor reported within 20 s" (not (null res)))
+      res)))
+
+;; Takes one 'health-ok reply as (active waiting), or nil when the engine never answered. The engine replies before
+;; it reports, so a reply missing after drain-probe! returned means the probe was starved.
+(def- take-health! () -> (list any) (!io !actors)
+  (recv-match ((list 'health-ok _mid act wait) (list act wait)) ((:after 0) nil)))
+
+;; Counts and removes every queued 'health-ok reply.
+(def- count-health! ((n i64)) -> i64 (!io !actors)
+  (if (null (take-health!)) n (count-health! (fx+ n 1))))
+
+;; Sends n 'health probes answered to reply.
+(def- send-healths! ((dst pid) (reply pid) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0) t (progn (send dst (list 'health reply)) (send-healths! dst reply (fx- n 1)))))
+
+;; Sends one submit about every 1 ms until n are sent, keeping the 2 ms burst quiet gap from firing.
+(def- trickle-loop! ((dst pid) (reply pid) (i i64) (n i64)) -> sym (!io !actors)
+  (if (fx>= i n) 'ok
+    (progn
+      (send-staggered-subs! dst reply i (fx+ i 1) 1)
+      (trickle-loop! dst reply (fx+ i 1) n))))
+
+;; Sends every message of msgs in order.
+(def- send-all! ((dst pid) (msgs (list any))) -> bool (!io !actors)
+  (if (null msgs) t (progn (send dst (car msgs)) (send-all! dst (cdr msgs)))))
+
+;; Runs drain-probe! on a mailbox holding n sink-owned submits tagged 1000.. and then msgs behind them.
+(def- subs-probe! ((n i64) (msgs (list any)) (body (fn () (list any) (!io !actors)))) -> (list any) (!io !actors)
+  (drain-probe! (lambda ((e pid) (k pid)) (progn (send-staggered-subs! e k 0 n 0) (send-all! e msgs))) body))
+
+;; Budget for drains that only the submit cap should end.
+(def- long-ns () -> i64 5000000000)
+
+;; One active drain of st with a 4-submit cap and a budget too long to matter.
+(def- drain-4! ((st any)) -> (pair bool any) (!io !actors)
+  (srv/tp4-drain-active-msgs! st (long-ns) 4))
+
+;; Mock engine state already running request 999 for client p.
+(def- live-999-st ((p pid)) -> any
+  (let ((st (make-mock-eng-st 64)))
+    (put (put (put st 'sched (srv/tp4-sched-submit (get st 'sched) 999 (list 1 2 3) 4 t))
+              'clients (map 999 (map 'pid p 'tag 7)))
+         'pid-to-req (put (map) p 999))))
+
+;; Drains with an active budget until no sequence is live or tries run out, 10 ms apart; returns the live count.
+(def- drain-until-idle! ((st any) (tries i64)) -> i64 (!io !actors)
+  (let* ((r (srv/tp4-drain-active-msgs! st 50000000 4)) (n (live-n r)))
+    (if (or (fx= n 0) (fx<= tries 0)) n
+      (progn (recv-match ('never t) ((:after 10) nil)) (drain-until-idle! (cdr r) (fx- tries 1))))))
+
+;; Verifies active-step drains: submit cap, deadline, and health and stop-main ahead of submits.
+(def- test-active-drain () -> bool (!io !actors)
+  (let* ((me (self)) (hp (list 'health me))
+         (r1 (subs-probe! 12 (list hp) (lambda () (list (live-n (drain-4! (make-mock-eng-st 64)))))))
+         (h1 (take-health!))
+         (r2 (subs-probe! 12 nil
+                           (lambda ()
+                             (let* ((a (drain-4! (make-mock-eng-st 64))) (b (drain-4! (cdr a))) (c (drain-4! (cdr b))))
+                               (list (live-n a) (live-n b) (live-n c))))))
+         (r3 (subs-probe! 12 (list (list 'stop-main))
+                           (lambda () (let ((r (drain-4! (make-mock-eng-st 64)))) (list (car r) (live-n r))))))
+         ;; An already expired budget admits exactly one message past the control scan.
+         (r4 (subs-probe! 12 (list hp)
+                           (lambda () (list (live-n (srv/tp4-drain-active-msgs! (make-mock-eng-st 64) 0 1000))))))
+         (h4 (take-health!))
+         (r5 (drain-probe! (lambda ((e pid) (k pid)) (send-healths! e me 50))
+                           (lambda () (list (live-n (srv/tp4-drain-active-msgs! (make-mock-eng-st 64) 0 1000))))))
+         (h5 (count-health! 0)))
+    (check! "active drain answers health queued behind 12 submits in the same step, before admitting any (0 waiting)"
+            (and (equal r1 (list 4)) (equal h1 (list 0 0))))
+    (check! "active drain paces 12 queued submits as 4 -> 8 -> 12" (equal r2 (list 4 8 12)))
+    (check! "active drain honors stop-main queued behind 12 submits without admitting any" (equal r3 (list t 0)))
+    (check! "active drain with an expired budget admits exactly 1 submit and still answers health"
+            (and (equal r4 (list 1)) (equal h4 (list 0 0))))
+    (check! "control drain stops at its deadline: 1 control + 1 in-order message of 50"
+            (and (equal r5 (list 0)) (fx= h5 2)))))
+
+;; Verifies metrics, abort and down also overtake 12 queued submits: request 999 is gone before 4 are admitted.
+(def- test-control-priority () -> bool (!io !actors)
+  (let* ((me (self)) (gone (spawn (lambda () -> sym 'ok) nil))
+         (rm (subs-probe! 12 (list (list 'metrics me))
+                           (lambda () (list (live-n (drain-4! (make-mock-eng-st 64)))))))
+         (mt (recv-match ((list 'metrics-ok txt) txt) ((:after 0) "")))
+         (ra (subs-probe! 12 (list (list 'abort 999))
+                           (lambda () (let ((r (drain-4! (live-999-st gone))))
+                                        (list (live-n r) (has (get (cdr r) 'clients) 999))))))
+         (rd (subs-probe! 12 (list (list 'down gone 'normal))
+                           (lambda () (let ((r (drain-4! (live-999-st gone))))
+                                        (list (live-n r) (has (get (cdr r) 'clients) 999)))))))
+    (check! "metrics overtakes 12 queued submits (0 waiting when answered)"
+            (and (equal rm (list 4)) (s/contains mt "alien_waiting_requests 0\n")))
+    (check! "abort overtakes 12 queued submits" (equal ra (list 4 nil)))
+    (check! "down overtakes 12 queued submits" (equal rd (list 4 nil)))))
+
+;; Verifies cancellation and set-aside messages keep arrival order, and that an idle engine never blocks on them.
+(def- test-fifo-order () -> bool (!io !actors)
+  (let* ((r1 (drain-probe! (lambda ((e pid) (k pid))
+                             (progn (send-staggered-subs! e k 0 1 0) (send e (list 'abort-tag k 1000))))
+                           (lambda () (list (live-n (drain-4! (make-mock-eng-st 64)))))))
+         ;; Cancels the 11th submit from the mailbox while submits 5..12 are still set aside.
+         (r2 (subs-probe! 12 nil
+                           (lambda ()
+                             (let ((a (drain-4! (make-mock-eng-st 64))))
+                               (send (self) (list 'abort-tag (get (get (get (cdr a) 'clients) 1) 'pid) 1010))
+                               (let* ((b (drain-4! (cdr a))) (c (drain-4! (cdr b))) (d (drain-4! (cdr c))))
+                                 (list (live-n b) (live-n c) (live-n d) (has (get (cdr d) 'clients) 11)))))))
+         ;; Goes idle with 8 submits set aside and an empty mailbox.
+         (r3 (subs-probe! 12 nil
+                           (lambda ()
+                             (let ((a (drain-4! (make-mock-eng-st 64))))
+                               (list (live-n (srv/tp4-wake-drain-cap!
+                                               (put (cdr a) 'sched (get (make-mock-eng-st 64) 'sched)) (long-ns))))))))
+         (r4 (drain-probe! (lambda ((e pid) (k pid))
+                             (let ((dead (spawn (lambda () -> sym 'ok) nil)))
+                               (monitor dead)
+                               (recv-match ((list 'down p _why) :when (equal p dead) t))
+                               (send-staggered-subs! e dead 0 1 0)
+                               (send e (list 'down dead 'normal))))
+                           (lambda () (list (drain-until-idle! (make-mock-eng-st 64) 500))))))
+    (check! "abort-tag never overtakes its own queued submit" (equal r1 (list 0)))
+    (check! "abort-tag never overtakes its own set-aside submit" (equal r2 (list 8 12 11 nil)))
+    (check! "idle engine wakes on 8 set-aside submits with an empty mailbox" (equal r3 (list 8)))
+    (check! "down overtaking a queued submit of a dead client leaves no orphan request" (equal r4 (list 0)))))
+
+;; Submits queued by the backlog probes.
+(def- backlog-n () -> i64 24000)
+
+;; True when requests 1..n carry the tags of the first n submits, so they were admitted in arrival order.
+(def- fifo-tags-p ((clients any) (n i64)) -> bool
+  (or (fx<= n 0) (and (fx= (get (get clients n) 'tag) (fx+ 999 n)) (fifo-tags-p clients (fx- n 1)))))
+
+;; Runs decode-step drains until stop-main surfaces or lim steps ran: (stopped steps total-ms best-us fifo-p kept).
+;; kept counts every submit still accounted for, admitted or set aside.
+(def- backlog-steps! ((st any) (lim i64) (steps i64) (tot-ns i64) (best-ns i64)) -> (list any) (!io !actors)
+  (let* ((t0 (sys-time-ns)) (r (srv/tp4-pre-step-drain! st)) (dt (fx- (sys-time-ns) t0)) (st1 (cdr r))
+         (n (fx+ steps 1)) (tot (fx+ tot-ns dt)) (best (if (fx< dt best-ns) dt best-ns)))
+    (if (or (car r) (fx>= n lim))
+      (let* ((live (map-len (get st1 'clients))) (pend (map-get-or st1 'pending nil))
+             (queued (if (null pend) 0 (map-len (cdr pend)))))
+        (list (car r) n (fx/ tot 1000000) (fx/ best 1000) (fifo-tags-p (get st1 'clients) live)
+              (fx+ live (fx+ queued (length (map-get-or st1 'pend-out nil))))))
+      (backlog-steps! st1 lim n tot best))))
+
+;; Seeds the sparse ring with unique submit tags; rejected prompts keep the scheduler empty during replay.
+(def- rejected-backlog ((p pid) (spec any) (tag i64) (entries (map i64 any))) -> (map i64 any)
+  (if (fx<= tag 0) entries
+    (rejected-backlog p spec (fx- tag 1) (put entries (fx- tag 1) (list 'submit p spec tag)))))
+
+;; Verifies all replies arrived in exact tag order and no additional replies remain.
+(def- check-rejected-tags! ((tag i64) (last-tag i64)) -> bool (!io !actors)
+  (let ((got (recv-match ((list 'submit-err actual _why) actual) ((:after 0) -1))))
+    (if (fx> tag last-tag) (fx= got -1)
+      (and (fx= got tag) (check-rejected-tags! (fx+ tag 1) last-tag)))))
+
+;; Exercises expiry between the pre-pop and post-pop clock reads, then replays the entire FIFO.
+(def- test-dequeue-deadline () -> bool (!io !actors)
+  (let ((r (drain-probe! (lambda ((_e pid) (_k pid)) nil)
+             (lambda ()
+               (let* ((p (self)) (spec (map 'kind 'comp 'prompt-ids (list 1))) (n 200000)
+                      (st (put (put (make-mock-eng-st 64) 'max-ctx 1) 'pend-out (list (list 'submit p spec 0))))
+                      (seeded (put st 'pending (cons 0 (rejected-backlog p spec n (map))))))
+                 (send p 0)
+                 (send p 1)
+                 (let ((cut (srv/tp4-drain-fifo! seeded 1 2 t (lambda () -> i64 (recv)))))
+                   (if (not (check-rejected-tags! 0 0)) (list nil nil)
+                     (progn
+                       (send p (list 'submit p spec (fx+ n 1)))
+                       (srv/tp4-drain-fifo! (cdr cut) 1 (fx+ n 1) nil (lambda () -> i64 0))
+                       (list t (check-rejected-tags! 1 (fx+ n 1)))))))))))
+    (check! "200K backlog: the second submit did not start after dequeue reached the deadline" (nth 0 r))
+    (check! "200K backlog: deferred head, ring and mailbox replay exactly once in order" (nth 1 r)))
+  (print "  [PASS] 200K backlog: 0 post-deadline second submits; 200002 tags in exact FIFO order")
+  t)
+
+;; Builds n aborts of a request id that never existed: control messages with no effect.
+(def- noop-aborts ((n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (noop-aborts (fx- n 1) (cons (list 'abort -5) acc))))
+
+;; Verifies control behind a 24K submit backlog surfaces within a few decode steps, and that the backlog is scanned
+;; once: later steps cost microseconds. Rescanning 24K submits takes 700+ us every step on the same host.
+(def- test-backlog-bounded () -> bool (!io !actors)
+  (let* ((st0 (make-mock-eng-st 64))
+         (st (put st0 'sched (put (srv/tp4-sched-submit (get st0 'sched) 999 (list 1 2 3) 4 t) 'last-n-dec 8)))
+         (a (subs-probe! (backlog-n) (append (noop-aborts 400 nil) (list (list 'stop-main)))
+                         (lambda () (backlog-steps! st 400 0 0 (long-ns)))))
+         (b (subs-probe! (backlog-n) nil (lambda () (backlog-steps! st 60 0 0 (long-ns)))))
+         (la (str a)) (lb (str b)))
+    (print (cat "    24K submit backlog (stopped steps total-ms best-us fifo kept): 401 control behind it "
+                la ", 60 steps " lb))
+    (check! (cat "control behind 24K submits surfaces within 60 decode steps: " la) (and (nth 0 a) (fx<= (nth 1 a) 60)))
+    (check! (cat "a 24K backlog is scanned once, not every step: " lb) (fx< (nth 3 b) 200))
+    (check! (cat "60 drains of a 24K backlog average under 10 ms: " lb) (fx<= (nth 2 b) 600))
+    (check! (cat "a 24K backlog loses no submit and admits in arrival order: " la lb)
+            (and (nth 4 a) (fx= (nth 5 a) (backlog-n)) (nth 4 b) (fx= (nth 5 b) (backlog-n))))))
+
+;; Wakes the production drain on a submit about every 1 ms. Returns the most live requests over up to tries runs,
+;; stopping once one run coalesced 5 arrivals (a loaded host can stretch one 1 ms gap past the 2 ms quiet gap).
+(def- trickle-probe! ((tries i64) (best i64)) -> i64 (!io !actors)
+  (if (or (fx<= tries 0) (fx>= best 5)) best
+    (let ((r (drain-probe! (lambda ((e pid) (k pid))
+                             (progn (spawn (lambda () -> sym (trickle-loop! e k 0 600)) nil) nil))
+                           (lambda () (list (live-n (srv/tp4-wake-drain! (make-mock-eng-st 4096))))))))
+      (trickle-probe! (fx- tries 1) (if (fx> (nth 0 r) best) (nth 0 r) best)))))
+
+;; Fastest production idle wake in us over tries runs with n submits queued and room for max-seqs. Host load only
+;; adds time, so the minimum isolates the deliberate waits.
+(def- min-wake-us! ((max-seqs i64) (n i64) (tries i64) (best i64)) -> i64 (!io !actors)
+  (if (fx<= tries 0) best
+    (let ((r (subs-probe! n nil
+                           (lambda ()
+                             (let* ((t0 (sys-time-ns)) (_w (srv/tp4-wake-drain! (make-mock-eng-st max-seqs))))
+                               (list (fx/ (fx- (sys-time-ns) t0) 1000)))))))
+      (min-wake-us! max-seqs n (fx- tries 1) (if (fx< (nth 0 r) best) (nth 0 r) best)))))
+
+;; Verifies the idle-wake waits: 1 ms quiet gap alone, 2 ms in a burst, none at max-seqs, 12 ms cap under a backlog.
+(def- test-wake-timing () -> bool (!io !actors)
+  (let* ((big 1000000000)
+         (one (min-wake-us! 64 1 40 big)) (two (min-wake-us! 64 2 10 big)) (full (min-wake-us! 2 2 40 big))
+         (cap (min-wake-us! 64 (backlog-n) 4 big)) (tr (trickle-probe! 5 0))
+         (lbl (str (list one two full cap tr))))
+    (print (cat "    fastest idle wake us (1 submit, 2 submits, full at 2, 24K backlog), trickle live = " lbl))
+    (check! (cat "one queued client waits only a 1 ms quiet gap: " lbl) (and (fx>= one 900) (fx< one 1900)))
+    (check! (cat "a burst waits a 2 ms quiet gap: " lbl) (fx>= two 1950))
+    (check! (cat "a full engine wakes without any quiet gap: " lbl) (fx< full 900))
+    (check! (cat "a 24K backlog ends the wake at 12 ms, not 120 ms: " lbl) (and (fx>= cap 11000) (fx< cap 60000)))
+    (check! (cat "a 1 ms trickle coalesces >= 5 arrivals: " lbl) (fx>= tr 5))))
+
+;; Mock state whose request 999 just finished its real prefill step: decode-ready while last-n-dec is still 0.
+(def- just-prefilled-st () -> any
+  (let* ((st (make-mock-eng-st 64))
+         (pl (srv/tp4-sched-plan (srv/tp4-sched-submit (get st 'sched) 999 (list 1 2 3) 4 t)))
+         (ar (srv/tp4-sched-apply-outs (nth 0 pl) (nth 2 pl) (dummy-outs (length (nth 2 pl)) nil) (nth 3 pl))))
+    (put st 'sched (car ar))))
+
+;; Verifies idle-wake control handling and the production drain selection of the engine loop.
+(def- test-wake-drain () -> bool (!io !actors)
+  (let* ((me (self))
+         ;; Zero cap: the first receive admits 1 submit, then only control may run.
+         (r1 (subs-probe! 24 (list (list 'health me))
+                           (lambda ()
+                             (let ((r (srv/tp4-wake-drain-cap! (make-mock-eng-st 64) 0))) (list (car r) (live-n r))))))
+         (h1 (take-health!))
+         (r2 (subs-probe! 24 (list (list 'stop-main))
+                           (lambda ()
+                             (let ((r (srv/tp4-wake-drain! (make-mock-eng-st 64)))) (list (car r) (live-n r))))))
+         ;; Engine-loop selection: idle coalesces, decodes get the 4-submit cap, prefill-only has no cap.
+         (one (srv/tp4-sched-submit (get (make-mock-eng-st 64) 'sched) 999 (list 1 2 3) 4 t))
+         (st-dec (put (make-mock-eng-st 64) 'sched (put one 'last-n-dec 8)))
+         (st-pf (put (make-mock-eng-st 64) 'sched one))
+         (st-tr (just-prefilled-st))
+         (s-idle (subs-probe! 24 nil (lambda () (list (live-n (srv/tp4-pre-step-drain! (make-mock-eng-st 64)))))))
+         (s-dec (subs-probe! 24 nil (lambda () (list (fx- (live-n (srv/tp4-pre-step-drain! st-dec)) 1)))))
+         (s-pf (subs-probe! 24 nil (lambda () (list (fx- (live-n (srv/tp4-pre-step-drain! st-pf)) 1)))))
+         (s-tr (subs-probe! 24 nil (lambda () (list (fx- (live-n (srv/tp4-pre-step-drain! st-tr)) 1))))))
+    (check! "wake drain with a zero cap admits 1 of 24 queued submits and still answers health"
+            (and (equal r1 (list nil 1)) (equal h1 (list 0 1))))
+    (check! "wake drain honors stop-main queued behind 24 submits" (equal r2 (list t 1)))
+    (check! (cat "idle engine coalesces a queued 24-submit burst (>= 16 live before Step 1): " (str s-idle))
+            (fx>= (nth 0 s-idle) 16))
+    (check! (cat "decoding engine admits 1..4 submits per step: " (str s-dec))
+            (and (fx>= (nth 0 s-dec) 1) (fx<= (nth 0 s-dec) 4)))
+    (check! "a finished prefill step leaves its request live with last-n-dec 0"
+            (and (fx= (map-len (get (get st-tr 'sched) 'seqs)) 1) (fx= (get (get st-tr 'sched) 'last-n-dec) 0)))
+    (check! (cat "first decode after a real prefill admits 1..4 of 24 submits: " (str s-tr))
+            (and (fx>= (nth 0 s-tr) 1) (fx<= (nth 0 s-tr) 4)))
+    (check! (cat "prefill-only engine is not held to the decode submit cap: " (str s-pf)) (fx> (nth 0 s-pf) 4))))
+
+;; Submits spec through an active drain of st on behalf of this actor and returns the engine's error, or "ok".
+(def- submit-reply! ((st any) (spec any)) -> str (!io !actors)
+  (let* ((me (self))
+         (_r (drain-probe! (lambda ((e pid) (_k pid)) (send e (list 'submit me spec 1)))
+                           (lambda () (list (live-n (drain-4! st)))))))
+    (recv-match ((list 'submit-ok _t _rid) "ok") ((list 'submit-err _t msg) msg) ((:after 0) "no reply"))))
+
+;; Verifies oversized text is rejected before tokenization, exactly past the longest-token byte bound.
+(def- test-oversized-prompt () -> bool (!io !actors)
+  (let* ((tok (l3t/l3tok-make-synthetic 300)) (mb (srv/tp4-tok-max-bytes tok))
+         (base (put (make-mock-eng-st 64) 'max-ctx 8))
+         (st (put (put base 'tok tok) 'tok-max-bytes mb))
+         ;; The mock tokenizer has no byte tables, so tokenizing with it would fault instead of replying.
+         (st-notok (put base 'tok-max-bytes mb))
+         (a28 "aaaaaaaaaaaaaaaaaaaaaaaaaaaa") (a27 (sub a28 0 27))
+         (comp (lambda ((p str)) -> any (map 'kind 'comp 'prompt-str p 'prompt-ids nil 'max-tokens 4 'ignore-eos t)))
+         (chat (lambda ((p str) (q str)) -> any
+                 (map 'kind 'chat 'messages (list (map "role" "user" "content" p) (map "role" "user" "content" q))
+                      'max-tokens 4 'ignore-eos t))))
+    (check! "longest synthetic vocab entry is 4 bytes" (fx= mb 4))
+    (check! "text that fits is admitted" (equal (submit-reply! st (comp "hello")) "ok"))
+    (check! "28 bytes may fit 7 tokens of 4 bytes, so they are tokenized and measured (28 + BOS)"
+            (equal (submit-reply! st (comp a28)) "prompt length 29 out of bounds"))
+    (check! "29 bytes cannot fit and are rejected untokenized"
+            (s/starts-with (submit-reply! st-notok (comp (cat a28 "a"))) "prompt text exceeds"))
+    (check! "chat of 28 content bytes is tokenized"
+            (s/starts-with (submit-reply! st (chat a27 "a")) "prompt length "))
+    (check! "chat of 29 content bytes is rejected untokenized"
+            (s/starts-with (submit-reply! st-notok (chat a27 "aa")) "prompt text exceeds"))))
+
+;; Runs the live mailbox drain checks. Submit replies must all have gone to sinks, never to this mailbox.
+(def- test-live-mailbox-drains () -> bool (!io !actors)
+  (test-active-drain)
+  (test-control-priority)
+  (test-fifo-order)
+  (test-dequeue-deadline)
+  (test-backlog-bounded)
+  (test-wake-timing)
+  (test-wake-drain)
+  (check! "sinks swallow every submit reply"
+          (recv-match ((list 'submit-ok _t _rid) nil) ((list 'submit-err _t _msg) nil) ((:after 0) t)))
+  (test-oversized-prompt)
+  (print "  [PASS] Live mailbox drains: control priority, FIFO cancel, 4/step pacing, 24K backlog, wake timing OK")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 9: Block-table row bounds and dirty-row RPCs against 4 fake rank daemons
+;; ---------------------------------------------------------------------------
+
+;; Fake rank daemon: acknowledges each V1 command until the peer hangs up, and returns every command except rt-start and
+;; rt-stop session control (INFO, SHM_INIT, SHUTDOWN), with request ids stripped.
+(def- fake-rank-loop ((fd i64) (acc (list str))) -> (list str) (!io !net !actors)
+  (let ((line (unix-read-line-bounded fd 65536 20000)))
+    (if (or (not (stringp line)) (fx= (len line) 0)) (reverse acc)
+      (let* ((ln (s/rstrip-nl line)) (sp (string-find ln " " 3)) (cmd (sub ln (fx+ sp 1) (len ln))))
+        (unix-write-bounded fd (cat "OK " (sub ln 3 sp) "\n") 5000)
+        (fake-rank-loop fd (if (or (equal cmd "INFO") (s/starts-with cmd "SHM_INIT ") (equal cmd "SHUTDOWN")) acc
+                             (cons cmd acc)))))))
+
+;; Starts fake rank daemon r on a socket under dir and opens a session to it through production rt-start. The daemon
+;; reports (rank-log r commands) to the caller when the session closes.
+(def- fake-rank! ((dir str) (r i64)) -> any (!io !fs !net !exec !actors !try)
+  (let* ((me (self)) (sock (cat dir "/r" (str r) ".sock")) (launcher (cat dir "/r" (str r) ".sh"))
+         (lh (or (unix-listen sock) (error "fake rank: listen failed"))))
+    (write-file launcher (cat "#!/bin/sh\necho 'READY " sock " " dir " cuda'\n"))
+    (check! "fake rank launcher is executable" (fx= (at (sh/exec-cmd (list "chmod" "700" launcher) "") 0) 0))
+    (spawn (lambda () -> sym
+             (let* ((fd (or (unix-accept lh) (error "fake rank: accept failed"))) (log (fake-rank-loop fd nil)))
+               (unix-close fd)
+               (unix-close lh)
+               (send me (list 'rank-log r log))
+               'ok)) nil)
+    (let ((st (rt/rt-start launcher "cuda")))
+      (check! (cat "fake rank session: " (str (cdr st))) (eq (car st) 'ok))
+      (cdr st))))
+
+;; Uploads dirty rows and returns the xa-try result.
+(def- try-rows! ((ss (list rt/RtSession)) (e any) (dirty (list any))) -> any (!io !net !try)
+  (xa-try (lambda () -> any (tp4/tp4-set-rows! ss e dirty))))
+
+;; Asserts an xa-try result succeeded with t.
+(def- ok-t! ((lbl str) (r any)) -> bool
+  (check! lbl (and (eq (at r 0) 'ok) (eq (at r 1) t))))
+
+;; Expected command log of the fake rank whose block table is handle h.
+(def- want-rank-log ((h str)) -> (list str)
+  (list (cat "SV_SET_I32 " h " 7,8,-1,-1,-1,-1,-1,-1")
+        (cat "SV_SET_I32 " h "+504 9,-1,-1,-1,-1,-1,-1,-1")
+        (cat "SV_SET_I32 " h "+40 3,-1,-1,-1,-1,-1,-1,-1")
+        (cat "EXT_MULTI SV_SET_I32 " h " 1,-1,-1,-1,-1,-1,-1,-1 ; SV_SET_I32 " h "+8 2,-1,-1,-1,-1,-1,-1,-1")))
+
+;; Stops each fake rank from r on and checks its command log holds exactly the valid uploads.
+(def- check-rank-logs! ((ss (list rt/RtSession)) (r i64)) -> bool (!io !net !exec !actors !try)
+  (if (null ss) t
+    (progn
+      (rt/rt-stop (car ss))
+      (check! (cat "rank " (str r) " saw exactly the 4 valid uploads")
+              (equal (recv-match ((list 'rank-log k log) :when (fx= k r) log) ((:after 20000) nil))
+                     (want-rank-log (str (fx* 100 (fx+ r 1))))))
+      (check-rank-logs! (cdr ss) (fx+ r 1)))))
+
+;; Verifies first/last-row singleton and batched uploads on the wire, and that a bad row fails with no bytes sent.
+(def- test-dirty-row-rpcs () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (sh/with-temp-dir "tp4rows" (lambda ((dir str)) -> bool
+    (let* ((ss (list (fake-rank! dir 0) (fake-rank! dir 1) (fake-rank! dir 2) (fake-rank! dir 3)))
+           (e (map 'bt (list 100 200 300 400) 'mbps 8 'max-seqs 64))
+           (e-nomax (map 'bt (list 100 200 300 400) 'mbps 8)))
+      (ok-t! "empty dirty list sends nothing" (try-rows! ss e nil))
+      (ok-t! "singleton first row" (try-rows! ss e (list (cons 0 (list 7 8)))))
+      (throws! "singleton row -1" (try-rows! ss e (list (cons -1 (list 1)))))
+      (throws! "singleton row == max-seqs" (try-rows! ss e (list (cons 64 (list 1)))))
+      (throws! "tp4-set-row! row -1" (xa-try (lambda () -> any (tp4/tp4-set-row! ss e -1 (list 1)))))
+      (throws! "tp4-set-row! row == max-seqs" (xa-try (lambda () -> any (tp4/tp4-set-row! ss e 64 (list 1)))))
+      (throws! "engine with max-seqs 0 rejects row 0" (try-rows! ss (put e 'max-seqs 0) (list (cons 0 (list 1)))))
+      (throws! "engine with max-seqs -1 rejects row 0" (try-rows! ss (put e 'max-seqs -1) (list (cons 0 (list 1)))))
+      (throws! "engine map without max-seqs still rejects row -1" (try-rows! ss e-nomax (list (cons -1 (list 1)))))
+      (throws! "batch with one bad row" (try-rows! ss e (list (cons 0 (list 1)) (cons 64 (list 2)))))
+      ;; The bad row falls in the second 64-row RPC, so this fails if the first is sent before all rows are checked.
+      (throws! "64 good rows + bad row 64"
+               (try-rows! ss e (append (make-dirty-rows 0 64 nil) (list (cons 64 (list 1))))))
+      (ok-t! "singleton last row" (try-rows! ss e (list (cons 63 (list 9)))))
+      (ok-t! "engine map without max-seqs accepts row 5" (try-rows! ss e-nomax (list (cons 5 (list 3)))))
+      (ok-t! "two-row batch" (try-rows! ss e (list (cons 0 (list 1)) (cons 1 (list 2)))))
+      (check-rank-logs! ss 0)
+      (print "  [PASS] Dirty-row RPCs on 4 fake ranks: first/last/batched rows on the wire, bad rows send 0 bytes OK")
+      t))))
+
+;; Entrypoint running all 9 deterministic & live loopback verification suites.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (print "=== m15_tp4_itl_p99_sched_test ===")
   (test-70b-calibrated)
@@ -1190,5 +1762,8 @@
   (test-wave-safety-and-stability)
   (test-live-sse-loopback)
   (test-cli-itl-flags)
+  (test-live-gap1-closures)
+  (test-live-mailbox-drains)
+  (test-dirty-row-rpcs)
   (print "M15_TP4_ITL_P99_SCHED_PASS")
   0)

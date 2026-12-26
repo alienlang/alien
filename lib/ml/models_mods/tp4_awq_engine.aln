@@ -12,7 +12,8 @@
   (import ml.runtime :as rt)
   (export tp4-start! tp4-stop! tp4-active-handles! tp4-peak-bytes! tp4-nccl-version!
           tp4-load-awq! tp4-model-free!
-          tp4-engine-new! tp4-engine-free! tp4-set-row! tp4-prep-dec-half! tp4-step! tp4-check-err!
+          tp4-engine-new! tp4-engine-free! tp4-set-row! tp4-set-rows! tp4-set-rows-cmds
+          tp4-prep-dec-half! tp4-step! tp4-check-err!
           tp4-validate-tmax! tp4-ceil-bucket tp4-buckets tp4-bucket-of tp4-meta-image tp4-bt-row tp4-split-segs
           tp4-rpc-each! tp4-rpc-all! tp4-alloc4! tp4-zalloc4! tp4-free4! tp4-free4-list!
           tp4-map-parse-i tp4-parse-i! tp4-hoff tp4-j tp4-csv tp4-filter-le
@@ -1278,12 +1279,38 @@
         (tp4-rpc-each! ss (cmds4 r (cat "CGRAPH_FREE " (str (nth r gids)))) 30000)
         (free-graphs4! ss gs (cdr ks)))))
 
+  ;; Builds the 4-rank SV_SET_I32 commands publishing blocks as block-table row r of engine e. Rejects rows outside
+  ;; [0, max-seqs) so no caller can write past the table; a max-seqs <= 0 has no valid row. Every tp4/q3tp4 engine
+  ;; carries 'max-seqs. Only a hand-built map with no such key (live KV-churn parity tests) skips the upper bound.
+  (def- set-row-cmds ((e any) (r i64) (blocks (list i64))) -> (list str)
+    (let ((mbps (get e 'mbps)) (bt (get e 'bt)))
+      (if (or (fx< r 0) (and (has e 'max-seqs) (fx>= r (get e 'max-seqs))))
+        (error (cat "tp4_awq_engine: block-table row " (str r) " out of bounds for max-seqs "
+                    (if (has e 'max-seqs) (str (get e 'max-seqs)) "(unset)")))
+        (let ((off (fx* r mbps)) (c (csv (tp4-bt-row blocks mbps))))
+          (cmds4 k (j (list "SV_SET_I32" (tp4-hoff (nth k bt) off) c)))))))
+
   ;; Publishes block list for sequence row r to the authoritative block table bt.
   (def tp4-set-row! ((ss (list rt/RtSession)) (e any) (r i64) (blocks (list i64))) -> bool (!io !net !try)
-    (let* ((mbps (get e 'mbps)) (bt (get e 'bt)) (off (fx* r mbps))
-           (c (csv (tp4-bt-row blocks mbps))))
-      (tp4-rpc-each! ss (cmds4 k (j (list "SV_SET_I32" (tp4-hoff (nth k bt) off) c))) 30000)
-      t))
+    (progn (tp4-rpc-each! ss (set-row-cmds e r blocks) 30000) t))
+
+  ;; Accumulates SV_SET_I32 commands across all 4 ranks for dirty (row . blocks) pairs.
+  (def- set-rows-acc ((e any) (dirty (list any)) (acc (list (list str)))) -> (list (list str))
+    (if (null dirty) acc
+      (set-rows-acc e (cdr dirty) (tp4-batch-add4 acc (set-row-cmds e (car (car dirty)) (cdr (car dirty)))))))
+
+  ;; Compiles dirty (row . blocks) pairs into <= 64-op 4-rank EXT_MULTI batches (pure, host-testable).
+  (def tp4-set-rows-cmds ((e any) (dirty (list any))) -> (list (list str))
+    (if (null dirty) nil
+      (tp4-batch-compile (set-rows-acc e dirty (tp4-batch-empty)) 64)))
+
+  ;; Publishes all dirty (row . blocks) rows to the authoritative block table: one plain RPC for a single row, else
+  ;; one batched RPC per 64 rows. Every row is bounds-checked before the first byte is sent.
+  (def tp4-set-rows! ((ss (list rt/RtSession)) (e any) (dirty (list any))) -> bool (!io !net !try)
+    (cond
+      ((null dirty) t)
+      ((null (cdr dirty)) (tp4-set-row! ss e (car (car dirty)) (cdr (car dirty))))
+      (t (tp4-batch-run! ss (tp4-set-rows-cmds e dirty)))))
 
   ;; Checks SV_PREP error flag across all 4 ranks.
   (def tp4-check-err! ((ss (list rt/RtSession)) (e any)) -> bool (!io !net !try)
