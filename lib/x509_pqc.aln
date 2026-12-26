@@ -98,6 +98,7 @@
       (r/Err "x509_pqc: truncated DER TLV")
       (let ((id (byte s pos)) (lb (byte s (fx+ pos 1))))
         (cond
+          ((fx= (fxand id 223) 0) (r/Err "x509_pqc: reserved BER universal tag 0"))
           ((fx= (fxand id 31) 31) (r/Err "x509_pqc: unsupported high-tag DER identifier"))
           ((fx< lb 128)
            (let ((ve (fx+ (fx+ pos 2) lb)))
@@ -293,12 +294,117 @@
                          ((r/Err e) (r/Err e))
                          ((r/Ok k) (decode-pkcs8-tail der (tlv-ve kt) (tlv-ve seq) ver k))))))))))))))))
 
+  ;; Canonical X.690 Section 8.19 OID content validator: non-empty, final byte < 128, no 0x80-prefixed subidentifier.
+  (def- valid-oid-loop ((s str) (i i64) (end i64) (start? bool)) -> bool
+    (if (fx= i end)
+      start?
+      (let ((b (byte s i)))
+        (cond
+          ((and start? (fx= b 128)) nil)
+          ((fx< b 128) (valid-oid-loop s (fx+ i 1) end t))
+          (t (valid-oid-loop s (fx+ i 1) end nil))))))
+
+  ;; Validate X.690 Section 8.3.2 minimal DER INTEGER content (non-empty, no redundant sign byte).
+  (def- valid-der-int? ((s str) (vs i64) (ve i64)) -> bool
+    (let ((n (fx- ve vs)))
+      (cond
+        ((fx<= n 0) nil)
+        ((fx= n 1) t)
+        (t
+         (let ((b0 (byte s vs)) (b1 (byte s (fx+ vs 1))))
+           (and (not (and (fx= b0 0) (fx< b1 128)))
+                (not (and (fx= b0 255) (fx>= b1 128)))))))))
+
+  ;; Validate X.690 Section 8.6/10.2 DER BIT STRING content (unused-bits byte in 0..7; if 0 payload bytes, unused=0; unused pad bits zero).
+  (def- valid-der-bitstr? ((s str) (vs i64) (ve i64)) -> bool
+    (let ((n (fx- ve vs)))
+      (cond
+        ((fx<= n 0) nil)
+        (t
+         (let ((u (byte s vs)))
+           (cond
+             ((fx> u 7) nil)
+             ((fx= n 1) (fx= u 0))
+             ((fx= u 0) t)
+             (t (fx= (fxand (byte s (fx- ve 1)) (fx- (fxshl 1 u) 1)) 0))))))))
+
+  ;; True when a universal-class DER identifier has valid constructed/primitive form per X.690 Section 10.2.
+  (def- valid-univ-pc? ((id i64)) -> bool
+    (if (not (fx= (fxand id 192) 0))
+      t
+      (let ((tn (fxand id 31))
+            (cons? (not (fx= (fxand id 32) 0))))
+        (if (or (fx= tn 16) (fx= tn 17) (fx= tn 8) (fx= tn 11) (fx= tn 29))
+          cons?
+          (not cons?)))))
+
+  ;; Validate that s[pos..end) is a sequence of canonical DER TLVs within nesting depth and total TLV count budgets.
+  (def- validate-der-tlvs ((s str) (pos i64) (end i64) (depth i64) (left i64)) -> (r/Result i64 str)
+    (cond
+      ((fx= pos end) (r/Ok left))
+      ((fx<= depth 0) (r/Err "x509_pqc: PKCS#8 attribute DER nesting exceeds limit"))
+      ((fx<= left 0) (r/Err "x509_pqc: PKCS#8 attribute DER TLV count exceeds limit"))
+      (t
+       (match (read-tlv s pos end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok t0)
+          (let ((id (tlv-ident t0)) (vs (tlv-vs t0)) (ve (tlv-ve t0)) (rem (fx- left 1)))
+            (cond
+              ((not (valid-univ-pc? id))
+               (r/Err "x509_pqc: invalid DER constructed/primitive universal tag"))
+              ((not (fx= (fxand id 32) 0))
+               (match (validate-der-tlvs s vs ve (fx- depth 1) rem)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok rem2) (validate-der-tlvs s ve end depth rem2))))
+              ((and (fx= id 1)
+                    (or (not (fx= (fx- ve vs) 1))
+                        (and (not (fx= (byte s vs) 0)) (not (fx= (byte s vs) 255)))))
+               (r/Err "x509_pqc: non-canonical DER BOOLEAN"))
+              ((and (or (fx= id 2) (fx= id 10)) (not (valid-der-int? s vs ve)))
+               (r/Err "x509_pqc: non-canonical DER INTEGER"))
+              ((and (fx= id 3) (not (valid-der-bitstr? s vs ve)))
+               (r/Err "x509_pqc: non-canonical DER BIT STRING"))
+              ((and (fx= id 5) (not (fx= vs ve)))
+               (r/Err "x509_pqc: non-canonical DER NULL"))
+              ((and (fx= id 6) (or (fx= vs ve) (not (valid-oid-loop s vs ve t))))
+               (r/Err "x509_pqc: invalid DER OID"))
+              (t (validate-der-tlvs s ve end depth rem)))))))))
+
+  ;; Validate RFC 5958 [0] attributes: SET OF Attribute { attrType OBJECT IDENTIFIER, attrValues SET SIZE (1..MAX) }.
+  (def- validate-pkcs8-attrs ((s str) (pos i64) (end i64) (left i64)) -> (r/Result bool str)
+    (cond
+      ((fx= pos end) (r/Ok t))
+      ((fx<= left 0) (r/Err "x509_pqc: PKCS#8 attribute DER TLV count exceeds limit"))
+      (t
+       (match (expect-tlv s pos end 48 "PKCS#8 Attribute SEQUENCE")
+         ((r/Err e) (r/Err e))
+         ((r/Ok aseq)
+          (match (expect-tlv s (tlv-vs aseq) (tlv-ve aseq) 6 "PKCS#8 Attribute OID")
+            ((r/Err e) (r/Err e))
+            ((r/Ok oid-t)
+             (cond
+               ((fx= (tlv-vs oid-t) (tlv-ve oid-t)) (r/Err "x509_pqc: empty OID in PKCS#8 Attribute"))
+               ((not (valid-oid-loop s (tlv-vs oid-t) (tlv-ve oid-t) t))
+                (r/Err "x509_pqc: invalid OID in PKCS#8 Attribute"))
+               (t
+                (match (expect-exact s (tlv-ve oid-t) (tlv-ve aseq) 49 "PKCS#8 Attribute values SET")
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok vset)
+                   (if (fx= (tlv-vs vset) (tlv-ve vset))
+                     (r/Err "x509_pqc: empty PKCS#8 Attribute attrValues SET")
+                     (match (validate-der-tlvs s (tlv-vs vset) (tlv-ve vset) 16 (fx- left 1))
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok rem) (validate-pkcs8-attrs s (tlv-ve aseq) end rem)))))))))))))))
+
   ;; Validate the RFC 5958 tail: at most one optional [0] attributes, then (version 1 only) an optional [1] publicKey.
   (def- decode-pkcs8-tail ((der str) (pos i64) (end i64) (ver i64) (k MldsaPrivKey)) -> (r/Result MldsaPrivKey str)
     (if (and (fx< pos end) (fx= (byte der pos) 160))
       (match (read-tlv der pos end)
         ((r/Err e) (r/Err e))
-        ((r/Ok at) (decode-pkcs8-pub der (tlv-ve at) end ver k)))
+        ((r/Ok at)
+         (match (validate-pkcs8-attrs der (tlv-vs at) (tlv-ve at) 256)
+           ((r/Err e) (r/Err e))
+           ((r/Ok _) (decode-pkcs8-pub der (tlv-ve at) end ver k)))))
       (decode-pkcs8-pub der pos end ver k)))
 
   ;; True when pk is the FIPS 204 public key bound into sk (rho prefix and tr = SHAKE256(pk, 64)).

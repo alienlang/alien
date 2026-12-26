@@ -210,13 +210,19 @@
         (check-mldsa-ku cert role)
         (r/Err (cat "x509: " role " has unsupported critical extension: " (car unk))))))
 
-  ;; Check leaf KeyUsage compatibility when verifying serverAuth or clientAuth (TLS 1.3 requires digitalSignature).
+  ;; Check leaf KeyUsage compatibility: RFC 5280 Section 4.2.1.9 forbids keyCertSign without BasicConstraints.cA = true,
+  ;; and TLS 1.3 serverAuth/clientAuth/codeSigning require digitalSignature when KeyUsage is present.
   (def- check-leaf-ku ((leaf xext/X509Cert) (req-eku (? str))) -> (r/Result bool str)
-    (let ((exts (xext/x509cert-extensions leaf)))
-      (if (or (null req-eku) (not (xext/x509extensions-has-key-usage? exts)))
+    (let* ((exts (xext/x509cert-extensions leaf))
+           (bc (xext/x509extensions-basic-constraints exts)))
+      (if (not (xext/x509extensions-has-key-usage? exts))
         (r/Ok t)
         (let ((ku (xext/x509extensions-key-usage-bits exts)))
           (cond
+            ((and (not (fx= (fxand ku (xext/ku-key-cert-sign)) 0))
+                  (not (and (xext/basicconstraints-present? bc) (xext/basicconstraints-ca? bc))))
+             (r/Err "x509: leaf KeyUsage asserts keyCertSign without BasicConstraints.cA = true"))
+            ((null req-eku) (r/Ok t))
             ((or (equal req-eku (xext/oid-eku-server-auth)) (equal req-eku (xext/oid-eku-client-auth))
                  (equal req-eku (xext/oid-eku-code-signing)))
              (if (not (fx= (fxand ku (xext/ku-digital-signature)) 0))
@@ -330,17 +336,37 @@
                (names (nc-chain-name-count (reverse chain-rev) t 0)))
           (fx/ (fx+ (fx* names subs) 7) 8)))))
 
-  ;; Check that leaf RSA public keys satisfy opts.min-rsa-bits before chain search or exact-anchor shortcut.
+  ;; Validate leaf RSA / RSA-PSS modulus bounds, oddness, and exponent range.
+  (def- check-leaf-rsa-key ((n int) (e int) (bits i64) (min-rsa-bits i64) (kind str)) -> (r/Result bool str)
+    (cond
+      ((fx< bits min-rsa-bits) (r/Err (cat "x509: leaf " kind " key modulus below min-rsa-bits")))
+      ((fx> bits (xcrypto/rsa-max-modulus-bits)) (r/Err (cat "x509: leaf " kind " key modulus exceeds 16384-bit limit")))
+      ((= (mod n 2) 0) (r/Err (cat "x509: leaf " kind " key modulus must be odd")))
+      ((or (not (xcrypto/rsa-public-exponent-ok? e)) (>= e n))
+       (r/Err (cat "x509: leaf " kind " key has invalid public exponent")))
+      (t (r/Ok t))))
+
+  ;; Check leaf public key validity and strength (RSA oddness/bounds, on-curve ECDSA, exact Ed25519/ML-DSA size).
   (def- check-leaf-key-strength ((leaf xext/X509Cert) (min-rsa-bits i64)) -> (r/Result bool str)
     (match (xext/x509cert-spki leaf)
-      ((xext/PkRsa _n _e bits)
-       (if (fx< bits min-rsa-bits)
-         (r/Err "x509: leaf RSA key modulus below min-rsa-bits")
+      ((xext/PkRsa n e bits) (check-leaf-rsa-key n e bits min-rsa-bits "RSA"))
+      ((xext/PkRsaPss n e bits _pp) (check-leaf-rsa-key n e bits min-rsa-bits "RSA-PSS"))
+      ((xext/PkEcdsa _coid curve pt)
+       (if (or (eq curve 'p256) (eq curve 'p384) (eq curve 'p521))
+         (match (xcrypto/ecdsa-validate-public-key curve pt)
+           ((r/Err e) (r/Err (cat "x509: invalid leaf ECDSA public key: " e)))
+           ((r/Ok _) (r/Ok t)))
          (r/Ok t)))
-      ((xext/PkRsaPss _n _e bits _pp)
-       (if (fx< bits min-rsa-bits)
-         (r/Err "x509: leaf RSA-PSS key modulus below min-rsa-bits")
-         (r/Ok t)))
+      ((xext/PkEd25519 pk)
+       (cond
+         ((not (fx= (len pk) 32)) (r/Err "x509: invalid leaf Ed25519 public key length"))
+         ((not (eq (crypto/ed25519-point-status pk) 'valid)) (r/Err "x509: invalid Ed25519 leaf public key"))
+         (t (r/Ok t))))
+      ((xext/PkMldsa lvl pk)
+       (let ((want (pqc/mldsa-pk-len lvl)))
+         (if (and (fx> want 0) (fx= (len pk) want))
+           (r/Ok t)
+           (r/Err "x509: invalid leaf ML-DSA public key"))))
       (_ (r/Ok t))))
 
   ;; Try verifying cur directly under any candidate trusted root in roots, charging signature and NC work.
