@@ -528,7 +528,8 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
   alignment guards, `tbz`/`tbnz #63`, and `subs`; signed register compares also resolve modular offsets
   `x = y + k (mod 2^64)` (`|k| < 2^63`) by intersecting existing intervals, tightening both operands, and pruning
   infeasible always-wrapping or impossible-equality edges; a compare fact dies as soon as either compared register is
-  overwritten. Every memory access whose base or index is static-derived (base+displacement, x86-64 SIB, AArch64
+  overwritten. An adjacent x86-64 `setcc r8; movzx r, r8` pair yields exactly `[0, 1]` whatever `r` held; either half
+  alone keeps the taint. Every memory access whose base or index is static-derived (base+displacement, x86-64 SIB, AArch64
   register-indexed and pair forms) must be proven inside `[0, size)` with exact non-wrapping arithmetic (symbolic
   bounds cancel for `slice-sub` views). Atomics need an offset alignment and a row alignment of at least their
   width, so `(atomic-xadd-u64! b (* i 8) 1)` and runtime-guarded offsets verify; `:atomic` words admit only
