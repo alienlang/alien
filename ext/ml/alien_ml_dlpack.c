@@ -93,35 +93,19 @@ _Static_assert(DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_U32 == 3 && DT_I6
 #undef W7C
 #undef W7S_
 
-/* Freestanding Typed Alien-S leaves (Wave 5 rt_dlpack_leaves.o + Wave 7 rt_w7_dlpack_leaves.o). */
+/* Freestanding Typed Alien-S leaves: rt_dlpack_leaves.o (dlp_as_*) and rt_w7_dlpack_leaves.o (w7dl_*). */
 typedef int64_t w7i;
 typedef uint64_t w7u;
 typedef const void *w7c;
 #define W7M void *, w7i
 #define W7C w7c, w7i
-extern w7i c7a_ffi_finish_refs(W7M);
-extern w7i c7a_ffi_patch_survivors(W7M, W7C);
-extern int32_t dlp_as_ptr_aligned(w7u, w7u, w7u);
-extern int32_t dlp_as_ranges_overlap(w7u, w7u, w7u, w7u);
-extern w7u dlp_as_interval_last(w7u, w7u);
-extern int32_t dlp_as_sort_intervals(RtDlpInterval *, w7i);
-extern w7i dlp_as_merge_sorted_intervals(RtDlpInterval *, w7i);
-extern int32_t dlp_as_mark_overlapping_outputs(RtDlpInterval *, w7i, uint8_t *, int32_t);
-extern int32_t dlp_as_ranges_bsearch_overlap(const RtDlpInterval *, w7i, w7u, w7u);
-extern int32_t dlp_as_can_direct_output_op(int32_t);
-extern int32_t dlp_as_classify_plan_ops(const int32_t *, int32_t);
 extern int32_t dlp_as_pool_trim_decision(w7u, const char *, const char *, w7u, w7u *);
-extern int32_t dlp_as_validate_buf(int32_t, w7u, w7u, w7u, w7u *);
-extern int32_t dlp_as_validate_ptr_args(const RtDlPtrArg *, int32_t, w7u, w7u *, int32_t *);
-extern int32_t dlp_as_validate_dlpack_pre(const RtDLTensor *, w7u *);
-extern int32_t dlp_as_validate_dlpack_addr(w7u, w7u, int32_t, w7u, w7u *);
-extern int32_t dlp_as_plan_candidates(const w7u *, int32_t, const w7u *, int32_t, uint8_t *, RtDlpInterval *);
-extern int32_t dlp_as_filter_refs(const w7u *, int32_t, uint8_t *, const RtDlpInterval *, w7i, RtDlpInterval *);
-extern int32_t dlp_as_plan_static_inputs(const w7u *, int32_t, const w7u *, int32_t, uint8_t *, RtDlpInterval *);
-extern w7u dlp_as_ref_compact_cap(RtDlpInterval *, w7u *, w7u, w7u *);
 
-extern w7i w7dl_alloc_ext_slot(W7M, w7u *, w7i, w7i, w7i, w7i, w7i, w7i, w7i, w7i, w7i, w7i);
-extern w7i w7dl_rebind_ext_slot(W7M, w7u *, w7i, w7i, w7i, w7i);
+extern w7i w7dl_check_tensor(W7C, W7C, W7C, W7M);
+extern w7i w7dl_check_ptr_args(W7C, W7M);
+extern w7i w7dl_plan_modules(W7C);
+extern w7i w7dl_alloc_ext_slot(W7M, w7u *, w7i, w7i, w7i, w7i, w7i, w7i, w7i, w7i, w7i);
+extern w7i w7dl_rebind_ext_slot(W7M, w7u *, w7i, w7i, w7i);
 extern w7i w7dl_fill_run_slots(W7C, const w7u *, w7i, w7i, W7M, w7i, w7i);
 extern w7i w7dl_prep_patch(W7C, W7M, W7C, W7C, W7C, w7i, w7i);
 extern w7i w7dl_cg_check_outputs(W7C, W7C, W7C, W7C, W7M, w7i, w7i);
@@ -134,7 +118,14 @@ extern w7i w7dl_ref_probe_ops(W7C, w7i, W7M, w7i, w7i, w7i, w7i);
 extern w7i w7dl_ref_probe_arr(W7C, w7i, w7i, w7i, w7i, W7M, w7i, w7i, w7i, w7i);
 extern w7i w7dl_ref_collect_ops(W7C, w7i, W7M, w7i, w7i, W7M, w7i, w7i, w7u *, w7i);
 extern w7i w7dl_ref_collect_arr(W7C, w7i, w7i, w7i, w7i, W7M, w7i, w7i, W7M, w7i, w7i, w7u *, w7i);
-extern w7i w7dl_prep_eager(W7M, W7C, W7C, W7C, w7i, w7i, w7i);
+extern w7i w7dl_iv_sort_merge(W7M, w7i);
+extern w7i w7dl_ref_compact_cap(W7M, w7i, w7u *, w7i);
+extern w7i w7dl_ranges_overlap(w7u, w7u, w7u, w7u);
+extern w7i w7dl_admit_tensor(w7i, w7i, w7i, w7i, w7u *, w7i);
+extern w7i w7dl_plan_candidates(W7C, W7C, W7M, W7M);
+extern w7i w7dl_filter_refs(W7C, W7M, W7C, W7M);
+extern w7i w7dl_plan_static(W7C, W7C, W7M, W7M);
+extern w7i w7dl_prep_eager(W7M, W7C, W7C, W7C, W7C, w7i, w7i, w7i);
 extern w7i w7dl_check_eager_out(W7C, W7M, W7C, W7C, w7i, w7i, w7i, w7i, w7i, w7u *, w7i);
 extern w7i w7dl_stream_switch_plan(w7i, w7i, w7i, w7i, w7u *, w7i);
 extern w7i w7dl_plan_run_policy(W7M, w7i, w7i, w7i, w7i);
@@ -165,10 +156,8 @@ typedef struct {
     RtSlot *run_in_ptrs[RT_PLAN_MAX_IO];
     size_t run_out_nbytes[RT_PLAN_MAX_IO];
     uint64_t run_in_nbytes[RT_PLAN_MAX_IO];
-    int32_t plan_op_kinds[RT_PLAN_MAX_OPS];
-    bool ov_hit[RT_PLAN_MAX_IO];
 } RtDlpackScratch;
-_Static_assert(sizeof(RtDlpackScratch) == 3563520 && W7D(patch_dst, 0) && W7D(copy_dst, 32768) &&
+_Static_assert(sizeof(RtDlpackScratch) == 3493888 && W7D(patch_dst, 0) && W7D(copy_dst, 32768) &&
     W7D(in_ranges, 360448) && W7D(out_ranges, 425984) && W7D(cand_mask, 491520) &&
     W7D(detached_for_reg, 495616) && W7D(is_out, 561152) && W7D(cap_in_slots, 839680) &&
     W7D(cap_in_ptrs, 1757184) && W7D(eager_reg_to_out, 2412544) &&
@@ -176,28 +165,13 @@ _Static_assert(sizeof(RtDlpackScratch) == 3563520 && W7D(patch_dst, 0) && W7D(co
 #undef W7D
 #undef W7O
 
-/* Inline wrappers forwarding interval & overlap primitives to Wave 5 freestanding Typed Alien-S leaves. */
-static inline bool dlp_ranges_overlap(uint64_t a, size_t na, uint64_t b, size_t nb) {
-    return dlp_as_ranges_overlap(a, (uint64_t)na, b, (uint64_t)nb) != 0;
-}
-static inline uint64_t dlp_interval_last(uint64_t base, size_t nbytes) {
-    return dlp_as_interval_last(base, (uint64_t)nbytes);
-}
-static inline void dlp_sort_intervals(RtDlpInterval *a, size_t n) { (void)dlp_as_sort_intervals(a, (int64_t)n); }
-static inline void dlp_mark_overlapping_outputs(RtDlpInterval *iv, size_t n_iv, bool *out_overlapped, int32_t n_out) {
-    (void)dlp_as_mark_overlapping_outputs(iv, (int64_t)n_iv, (uint8_t *)out_overlapped, n_out);
-}
-static inline size_t dlp_merge_sorted_intervals(RtDlpInterval *iv, size_t n) {
-    return (size_t)dlp_as_merge_sorted_intervals(iv, (int64_t)n);
-}
-static inline bool dlp_ranges_bsearch_overlap(const RtDlpInterval *merged, size_t m, uint64_t lo, uint64_t last) {
-    return dlp_as_ranges_bsearch_overlap(merged, (int64_t)m, lo, last) != 0;
-}
-
 #define W7S(p, n) (p), (w7i)(n)
 #define W7PL W7S(pl, sizeof(*pl))
 #define W7DS W7S(ds, sizeof(*ds))
 #define W7SL W7S(st->slots, sizeof(st->slots))
+#define W7IN W7S(ds->in_ranges, n_in * 16LL)
+#define W7OUT W7S(ds->out_ranges, n_out * 16LL)
+#define W7OV W7S(ds->ov_intervals, sizeof(ds->ov_intervals))
 
 static inline RtDlpackScratch *dlp_ensure_scratch(RtState *st) {
     if (!st) return NULL;
@@ -221,12 +195,14 @@ static const char *dlp_ext_err_msg(int32_t rc, bool rebind) {
     return rebind ? "invalid rebind numel" : "bad external tensor dtype or numel";
 }
 
-static int32_t dlp_ptr_err_fail(const char *k, int i, int32_t rc) {
+/* Reports the refusal of entry i of the k array: rc is its w7dl_buf_bytes code minus 8 * i. */
+static int32_t dlp_ptr_err_fail(const char *k, w7i rc) {
     static const char *const msgs[4] = {
         "ERR_INVALID_ARG %s[%d] byte size overflow", "ERR_INVALID_ARG NULL pointer on %s[%d]",
         "ERR_INVALID_ARG misaligned pointer on %s[%d]", "ERR_INVALID_ARG address range overflow on %s[%d]"
     };
-    if (rc <= -2 && rc >= -5) return ffi_fail(RT_FFI_E_INVAL, msgs[-2 - rc], k, i);
+    int i = (int)(-rc >> 3), e = (int)(-rc & 7);
+    if (e >= 2 && e <= 5) return ffi_fail(RT_FFI_E_INVAL, msgs[e - 2], k, i);
     return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG bad %s[%d] dtype or numel", k, i);
 }
 
@@ -255,16 +231,12 @@ static int32_t dlp_alloc_external_slot(RtState *st, RtDtype dt, int64_t numel, b
                                        void *host_ptr, CUdeviceptr dev_ptr,
                                        void (*free_fn)(void *), void *free_ctx, uint64_t *out_h) {
     uint64_t ext_addr = is_cuda ? (uint64_t)dev_ptr : (uint64_t)(uintptr_t)host_ptr;
-    uint64_t limit = is_cuda ? UINT64_MAX : (uint64_t)UINTPTR_MAX;
-    uint64_t nb_u64 = 0;
-    int32_t brc = dlp_as_validate_buf((int32_t)dt, (uint64_t)numel, ext_addr, limit, &nb_u64);
-    if (brc != 0) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", dlp_ext_err_msg(brc, false));
     uint64_t sm[7] = {
         (w7u)(w7i)st->free_slot_head, (w7u)(w7i)st->last_new_slot, st->handle_seed,
         (w7u)st->active_handles, (w7u)st->active_bytes, (w7u)st->peak_bytes, 0u
     };
     w7i vrc = w7dl_alloc_ext_slot(W7SL, W7S(sm, sizeof(sm)), (w7i)st->epoch_depth, (w7i)dt, numel,
-                                  (w7i)nb_u64, is_cuda ? 1 : 0, (w7i)ext_addr,
+                                  is_cuda ? 1 : 0, (w7i)ext_addr,
                                   (w7i)(uintptr_t)free_fn, (w7i)(uintptr_t)free_ctx, (w7i)st->comp_epoch);
     if (vrc == -6) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM slot table full");
     if (vrc != 0) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", dlp_ext_err_msg((int32_t)vrc, false));
@@ -308,70 +280,44 @@ static int32_t dlp_validate_ptr_args(const RtState *st, const RtCompiledPlan *pl
                         pl->n_inputs, pl->n_outputs, (int)n_in, (int)n_out);
     if ((n_in > 0 && inputs == NULL) || (n_out > 0 && outputs == NULL))
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL inputs or outputs array");
-    uint64_t limit = st->is_cuda ? UINT64_MAX : (uint64_t)UINTPTR_MAX;
-    int32_t bad = 0;
-    int32_t rc = dlp_as_validate_ptr_args(inputs, n_in, limit, ds->run_in_nbytes, &bad);
-    if (rc != 0) return dlp_ptr_err_fail("input", (int)bad, rc);
-    rc = dlp_as_validate_ptr_args(outputs, n_out, limit, (uint64_t *)ds->run_out_nbytes, &bad);
-    if (rc != 0) return dlp_ptr_err_fail("output", (int)bad, rc);
+    w7i rc = w7dl_check_ptr_args(W7S(inputs, n_in * 24LL), W7S(ds->run_in_nbytes, n_in * 8LL));
+    if (rc != 0) return dlp_ptr_err_fail("input", rc);
+    rc = w7dl_check_ptr_args(W7S(outputs, n_out * 24LL), W7S(ds->run_out_nbytes, n_out * 8LL));
+    if (rc != 0) return dlp_ptr_err_fail("output", rc);
     if (!w7dl_fill_run_slots(W7S(inputs, n_in * 24LL), W7S(ds->run_in_nbytes, n_in * 8LL),
                              n_in, W7DS, st->is_cuda ? 1 : 0, (w7i)(uintptr_t)ds))
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG failed to initialize plan input slots");
     return RT_FFI_OK;
 }
 
-/* True when output j is marked patchable in pl->cg_patch->ok[pl->cg_n_in + j]. */
-static inline bool dlp_cg_patch_out_ok(const RtCompiledPlan *pl, int32_t j) {
-    if (!pl || !pl->cg_patch || !pl->cg_patch->ok || j < 0 || pl->cg_n_in < 0) return false;
-    if (j > INT_MAX - pl->cg_n_in) return false;
-    int ok_idx = pl->cg_n_in + j;
-    return ok_idx < pl->cg_patch->nbuf && pl->cg_patch->ok[ok_idx];
-}
-
 static bool dlp_any_ref_overlaps_range(RtState *st, const RtCompiledPlan *pl, uint64_t base, size_t nbytes);
 static bool dlp_collect_merged_ref_ranges(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
                                           RtDlpInterval **out_buf, size_t *out_count);
 
-/* Filters surviving candidates in ds->cand_mask[0..n_out) against pl's CUDA REF_HANDLEs. */
-static bool dlp_filter_cand_refs(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
-                                 int32_t n_out, const bool *hit) {
-    int sole = (int)c7a_ffi_patch_survivors(W7S(ds->cand_mask, n_out), W7S(hit, hit ? n_out : 0));
-    if (sole == -1) return false;
-    int32_t kept = 0;
+/* Keeps in ds->cand_mask[0..n_out) the 256B-aligned outputs that share no byte with an input (ds->in_ranges), another
+ * output (ds->out_ranges) or a CUDA REF_HANDLE of pl. Returns whether any is left. */
+static bool dlp_resolve_disjoint_outputs(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
+                                         int32_t n_in, int32_t n_out) {
+    w7i mode = w7dl_plan_candidates(W7IN, W7OUT, W7S(ds->cand_mask, n_out), W7OV);
+    if (mode == -1) return false;
+    if (mode >= 0) {
+        if (!dlp_any_ref_overlaps_range(st, pl, ds->out_ranges[2 * mode], (size_t)ds->out_ranges[2 * mode + 1])) return true;
+        ds->cand_mask[mode] = 0;
+        return false;
+    }
     RtDlpInterval *ref_iv = NULL;
     size_t n_ref = 0u;
     if (!dlp_collect_merged_ref_ranges(st, pl, ds, &ref_iv, &n_ref)) return false;
-    if (sole >= 0 && n_ref > 0u) {
-        w7u lo = ds->out_ranges[2 * sole], nb = ds->out_ranges[2 * sole + 1];
-        if (dlp_ranges_bsearch_overlap(ref_iv, n_ref, lo, dlp_interval_last(lo, (size_t)nb))) ds->cand_mask[sole] = 0;
-        else kept = 1;
-    } else {
-        kept = dlp_as_filter_refs(ds->out_ranges, n_out, ds->cand_mask, ref_iv, (w7i)n_ref, ds->filt_intervals);
-    }
-    if (ref_iv && ref_iv != ds->ov_intervals) free(ref_iv);
+    w7i kept = w7dl_filter_refs(W7OUT, W7S(ds->cand_mask, n_out), W7S(ref_iv, n_ref * 24u),
+                                W7S(ds->filt_intervals, sizeof(ds->filt_intervals)));
+    if (ref_iv != ds->ov_intervals) free(ref_iv);
     return kept > 0;
 }
 
-/* Resolves disjoint 256B-aligned output candidates in ds->cand_mask[0..n_out) against ds->in_ranges,
- * ds->out_ranges, and pl's CUDA REF_HANDLEs via Wave 5 freestanding Typed Alien-S leaves. */
-static bool dlp_resolve_disjoint_outputs(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
-                                         int32_t n_in, int32_t n_out) {
-    int32_t mode = dlp_as_plan_candidates(ds->in_ranges, n_in, ds->out_ranges, n_out, ds->cand_mask, ds->ov_intervals);
-    if (mode == -1) return false;
-    if (mode >= 0) {
-        if (dlp_any_ref_overlaps_range(st, pl, ds->out_ranges[2 * mode], (size_t)ds->out_ranges[2 * mode + 1])) {
-            ds->cand_mask[mode] = 0;
-            return false;
-        }
-        return true;
-    }
-    return dlp_filter_cand_refs(st, pl, ds, n_out, NULL);
-}
-
-static void dlp_fill_in_ranges(uint64_t *dst, RtSlot *const *in_ptrs, int32_t n_in) {
-    for (int32_t i = 0; i < n_in; ++i) {
-        dst[2 * i] = (w7u)in_ptrs[i]->dev_ptr;
-        dst[2 * i + 1] = (w7u)in_ptrs[i]->nbytes;
+static void dlp_slot_ranges(uint64_t *dst, RtSlot *const *slots, int32_t n) {
+    for (int32_t i = 0; i < n; ++i) {
+        dst[2 * i] = (w7u)slots[i]->dev_ptr;
+        dst[2 * i + 1] = (w7u)slots[i]->nbytes;
     }
 }
 
@@ -388,7 +334,7 @@ static const CUdeviceptr *dlp_cg_patch_dsts(RtState *st, const RtCompiledPlan *p
     w7i nbuf = (w7i)pl->cg_patch->nbuf;
     if (w7dl_prep_patch(W7PL, W7DS, W7S(outputs, n_out * 24LL),
                         W7S(out_nbytes, n_out * 8LL), W7S(pl->cg_patch->ok, nbuf), n_out, nbuf) > 0) {
-        dlp_fill_in_ranges(ds->in_ranges, in_ptrs, n_in);
+        dlp_slot_ranges(ds->in_ranges, in_ptrs, n_in);
         if (dlp_resolve_disjoint_outputs(st, pl, ds, n_in, n_out)) {
             for (int32_t j = 0; j < n_out; ++j)
                 if (ds->cand_mask[j] && rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)outputs[j].dev_ptr, out_nbytes[j]))
@@ -398,66 +344,43 @@ static const CUdeviceptr *dlp_cg_patch_dsts(RtState *st, const RtCompiledPlan *p
     return ds->patch_dst;
 }
 
-static inline bool dlp_reuse_slot_aligned(const RtCompiledPlan *pl, const RtSlot *s, int32_t j) {
-    return dlp_cg_patch_out_ok(pl, j) && s->dev_ptr && s->nbytes > 0 &&
-           dlp_as_ptr_aligned((w7u)s->dev_ptr, (w7u)s->nbytes, RT_CGP_ALIGN);
-}
-
-static inline bool dlp_reuse_slot_resident(RtState *st, const RtCompiledPlan *pl, const RtSlot *s) {
-    return !s->is_external || rt_cgp_ptr_device(st, pl->cg_patch, s->dev_ptr, s->nbytes);
-}
-
-/* Builds safe CG_PATCH output targets and copy destinations for REUSE_OUTS.
- * Uses Wave 5 dlp_as_ptr_aligned / dlp_as_ranges_overlap (n_cand == 1) and
- * dlp_as_mark_overlapping_outputs / dlp_as_filter_refs (n_cand >= 2). */
+/* Builds safe CG_PATCH output targets (patch_dst[j] = 0 falls back to a staged copy) and copy destinations for
+ * REUSE_OUTS, under the same alignment, overlap and residency rules. One candidate needs no scratch. */
 static void dlp_cg_patch_reuse_slots(RtState *st, const RtCompiledPlan *pl, RtSlot *const *in_slots, int32_t n_in,
                                      RtSlot *const *reuse_slots, CUdeviceptr *patch_dst, CUdeviceptr *copy_dst) {
     int32_t n_out = pl ? (int32_t)pl->cg_n_out : 0, n_cand = 0, sole = -1;
+    const RtCgPatch *cg = pl ? pl->cg_patch : NULL;
+    int32_t n_ok = cg && cg->ok && pl->cg_n_in >= 0 && pl->cg_n_in < cg->nbuf ? cg->nbuf - pl->cg_n_in : 0;
     for (int32_t j = 0; j < n_out; ++j) {
-        copy_dst[j] = reuse_slots[j]->dev_ptr;
+        const RtSlot *s = reuse_slots[j];
+        copy_dst[j] = s->dev_ptr;
         patch_dst[j] = 0;
-    }
-    if (n_out <= 0 || n_out > RT_PLAN_MAX_IO || !pl->cg_patch || !pl->cg_patch->ok ||
-        n_in < 0 || n_in > RT_PLAN_MAX_IO) return;
-    for (int32_t j = 0; j < n_out; ++j) {
-        if (dlp_reuse_slot_aligned(pl, reuse_slots[j], j)) {
+        if (j < n_ok && cg->ok[pl->cg_n_in + j] && s->dev_ptr && s->nbytes > 0 && s->dev_ptr % RT_CGP_ALIGN == 0) {
             sole = j;
             ++n_cand;
         }
     }
-    if (n_cand == 0) return;
+    if (n_cand == 0 || n_out > RT_PLAN_MAX_IO || n_in < 0 || n_in > RT_PLAN_MAX_IO) return;
+    RtDlpackScratch *ds = NULL;
     if (n_cand == 1) {
-        w7u b = (w7u)reuse_slots[sole]->dev_ptr;
-        size_t nb = reuse_slots[sole]->nbytes;
+        w7u b = (w7u)reuse_slots[sole]->dev_ptr, nb = (w7u)reuse_slots[sole]->nbytes;
         for (int32_t i = 0; i < n_in; ++i)
-            if (dlp_ranges_overlap(b, nb, (w7u)in_slots[i]->dev_ptr, in_slots[i]->nbytes)) return;
+            if (w7dl_ranges_overlap(b, nb, (w7u)in_slots[i]->dev_ptr, (w7u)in_slots[i]->nbytes)) return;
         for (int32_t j = 0; j < n_out; ++j)
-            if (j != sole && dlp_ranges_overlap(b, nb, (w7u)reuse_slots[j]->dev_ptr, reuse_slots[j]->nbytes)) return;
-        if (!dlp_any_ref_overlaps_range(st, pl, b, nb) && dlp_reuse_slot_resident(st, pl, reuse_slots[sole]))
-            patch_dst[sole] = reuse_slots[sole]->dev_ptr;
-        return;
-    }
-    RtDlpackScratch *ds = dlp_ensure_scratch(st);
-    if (!ds) return;
-    size_t n_iv = 0u;
-    for (int32_t i = 0; i < n_in; ++i) {
-        w7u b = (w7u)in_slots[i]->dev_ptr;
-        size_t nb = in_slots[i]->nbytes;
-        if (b && nb) ds->ov_intervals[n_iv++] = (RtDlpInterval){ b, dlp_interval_last(b, nb), -1 };
+            if (j != sole && w7dl_ranges_overlap(b, nb, (w7u)reuse_slots[j]->dev_ptr, (w7u)reuse_slots[j]->nbytes)) return;
+        if (dlp_any_ref_overlaps_range(st, pl, b, (size_t)nb)) return;
+    } else {
+        if (!(ds = dlp_ensure_scratch(st))) return;
+        dlp_slot_ranges(ds->in_ranges, in_slots, n_in);
+        dlp_slot_ranges(ds->out_ranges, reuse_slots, n_out);
+        for (int32_t j = 0; j < n_out; ++j) ds->cand_mask[j] = j < n_ok && cg->ok[pl->cg_n_in + j];
+        if (!dlp_resolve_disjoint_outputs(st, pl, ds, n_in, n_out)) return;
     }
     for (int32_t j = 0; j < n_out; ++j) {
-        w7u b = (w7u)reuse_slots[j]->dev_ptr;
-        size_t nb = reuse_slots[j]->nbytes;
-        ds->out_ranges[2 * j] = b;
-        ds->out_ranges[2 * j + 1] = (w7u)nb;
-        ds->cand_mask[j] = dlp_reuse_slot_aligned(pl, reuse_slots[j], j) ? 1u : 0u;
-        if (b && nb) ds->ov_intervals[n_iv++] = (RtDlpInterval){ b, dlp_interval_last(b, nb), j };
+        const RtSlot *s = reuse_slots[j];
+        if ((ds ? ds->cand_mask[j] != 0 : j == sole) &&
+            (!s->is_external || rt_cgp_ptr_device(st, cg, s->dev_ptr, s->nbytes))) patch_dst[j] = s->dev_ptr;
     }
-    dlp_mark_overlapping_outputs(ds->ov_intervals, n_iv, ds->ov_hit, n_out);
-    if (!dlp_filter_cand_refs(st, pl, ds, n_out, ds->ov_hit)) return;
-    for (int32_t j = 0; j < n_out; ++j)
-        if (ds->cand_mask[j] && dlp_reuse_slot_resident(st, pl, reuse_slots[j]))
-            patch_dst[j] = reuse_slots[j]->dev_ptr;
 }
 
 /* Validates output descriptors against captured plan output metadata before launching. */
@@ -582,7 +505,7 @@ static void dlp_prearm_static_inputs(RtDlpackScratch *ds, RtCompiledPlan *pl, in
     if (w7dl_prearm_static(W7PL, W7DS, W7S(inputs, n_in * 24LL),
                            W7S(in_slots, n_in * (w7i)sizeof(RtSlot)), W7S(outputs, n_out * 24LL),
                            W7S(out_nbytes, n_out * 8LL), n_io, (w7i)RT_PLAN_BIND_STREAK) <= 0 ||
-        dlp_as_plan_static_inputs(ds->in_ranges, n_in, ds->out_ranges, n_out, ds->cand_mask, ds->ov_intervals) <= 0)
+        w7dl_plan_static(W7IN, W7OUT, W7S(ds->cand_mask, n_in), W7OV) <= 0)
         return;
     (void)w7dl_prearm_static(W7PL, W7DS, W7S(inputs, n_in * 24LL),
                              W7S(in_slots, n_in * (w7i)sizeof(RtSlot)), W7S(outputs, n_out * 24LL),
@@ -633,8 +556,8 @@ static void dlp_free_reg_handles(RtState *st, uint64_t *reg_h, int n_ops) {
 /* Aborts capture preparation/instantiation, restores cu_pool & saved_stream, and sets fallback_eager. */
 static int32_t dlp_cap_abort(RtState *st, RtCompiledPlan *pl, const CudaPoolEntry *saved_pool,
                              int saved_len, size_t saved_bytes, CUstream saved_stream,
-                             bool free_iso, bool *fallback_eager, const char *poison_msg) {
-    dlp_restore_pool(st, saved_pool, saved_len, saved_bytes, free_iso);
+                             bool *fallback_eager, const char *poison_msg) {
+    dlp_restore_pool(st, saved_pool, saved_len, saved_bytes, true);
     (void)rt_plan_cg_destroy(st, pl);
     pl->cg_disabled = true;
     (void)dlp_switch_stream(st, saved_stream);
@@ -665,8 +588,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         return RT_FFI_OK;
     }
 
-    for (int i = 0; i < pl->n_ops; ++i) ds->plan_op_kinds[i] = (int32_t)pl->ops[i].kind;
-    int32_t op_mask = dlp_as_classify_plan_ops(ds->plan_op_kinds, pl->n_ops);
+    w7i op_mask = w7dl_plan_modules(W7S(pl->ops, pl->n_ops * 552LL));
     if (op_mask & 4) (void)rt_cuda_cast_ensure(st);
     char ec[64] = {0}, eb[256] = {0};
     int32_t pre_rc = RT_FFI_OK;
@@ -730,13 +652,13 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     }
     if (!prep_ok)
         return dlp_cap_abort(st, pl, ds->saved_pool, saved_pool_len, saved_pool_bytes, saved_stream,
-                             true, fallback_eager, "capture warm-up failed");
+                             fallback_eager, "capture warm-up failed");
 
     (void)w7dl_prep_cap_in(W7PL, W7DS, W7S(in_slots, n_in * (w7i)sizeof(RtSlot)), n_in, (w7i)(uintptr_t)ds);
     memset(ds->cap_reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     if (st->cu.cuStreamBeginCapture_v2(cap_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) != CUDA_SUCCESS)
         return dlp_cap_abort(st, pl, ds->saved_pool, saved_pool_len, saved_pool_bytes, saved_stream,
-                             true, fallback_eager, "capture begin failed");
+                             fallback_eager, "capture begin failed");
     dlp_set_cap_flags(st, cap_stream, true);
     st->plan_pool_limit = RT_MAX_POOL;
     rt_cg_alloc_log_set(st, pl->cg_patch_enable); /* CR11-W5 */
@@ -772,7 +694,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         rt_cgraph_drain_deferred_frees(st, 0);
         dlp_free_reg_handles(st, ds->cap_reg_h, pl->n_ops);
         return dlp_cap_abort(st, pl, ds->saved_pool, saved_pool_len, saved_pool_bytes, saved_stream,
-                             true, fallback_eager, "capture failed");
+                             fallback_eager, "capture failed");
     }
 
     rt_plan_cg_set_exec(st, pl, exec);
@@ -785,7 +707,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         scratch_overflow = true;
     if (scratch_overflow)
         return dlp_cap_abort(st, pl, ds->saved_pool, saved_pool_len, saved_pool_bytes, saved_stream,
-                             true, fallback_eager, "capture scratch overflow");
+                             fallback_eager, "capture scratch overflow");
     dlp_restore_pool(st, ds->saved_pool, saved_pool_len, saved_pool_bytes, false);
 
     ec[0] = '\0';
@@ -873,26 +795,20 @@ static bool dlp_trim_pool_to_cap(RtState *st, size_t cap_bytes) {
 
 /* Compacts and/or grows ref interval buffer via freestanding Typed Alien-S before resuming collection. */
 static bool dlp_grow_ref_buf(RtDlpInterval *inline_buf, RtDlpInterval **buf, size_t *n, size_t *cap) {
-    uint64_t cur_n = (uint64_t)*n, new_cap = 0u;
-    uint64_t bytes = dlp_as_ref_compact_cap(*buf, &cur_n, (uint64_t)*cap, &new_cap);
-    *n = (size_t)cur_n;
-    if (bytes == UINT64_MAX) return false;
-    if (bytes > 0u) {
+    w7u io[2] = {(w7u)*n, 0u};
+    w7i bytes = w7dl_ref_compact_cap(W7S(*buf, *cap * 24u), (w7i)*cap, io, 16);
+    *n = (size_t)io[0];
+    if (bytes == -1) return false;
+    if (bytes != 0) {
         if (RT_SCRATCH_OOM_HIT(11)) return false;
         RtDlpInterval *nb = (*buf == inline_buf) ? (RtDlpInterval *)malloc((size_t)bytes)
                                                  : (RtDlpInterval *)realloc(*buf, (size_t)bytes);
         if (!nb) return false;
         if (*buf == inline_buf && *n > 0u) memcpy(nb, inline_buf, *n * sizeof(RtDlpInterval));
         *buf = nb;
-        *cap = (size_t)new_cap;
+        *cap = (size_t)io[1];
     }
     return true;
-}
-
-/* Each nonempty tail contains at most one record per distinct live slot. */
-static inline bool dlp_finalize_iv_last(RtDlpInterval *buf, size_t from, size_t to) {
-    return from == to || (to > from && to <= RT_MAX_SLOTS &&
-                         c7a_ffi_finish_refs(W7S(buf + from, (to - from) * sizeof(*buf))) == 0);
 }
 
 static int dlp_visit_one_arr(RtState *st, w7c arr, w7i cnt, w7i str, w7i rof, w7i aof,
@@ -905,11 +821,9 @@ static int dlp_visit_one_arr(RtState *st, w7c arr, w7i cnt, w7i str, w7i rof, w7
     }
     w7u cursor = 0u;
     for (;;) {
-        size_t prev_n = *n;
         w7i rc = w7dl_ref_collect_arr(W7S(arr, cnt * str), cnt, str, rof, aof,
                                       st->slots, sb, sg, ce, W7S(*buf, *cap * 24u), (w7i)*n, (w7i)*cap, &cursor, 8);
         *n = (rc >= 0) ? (size_t)rc : (size_t)((-rc) - 1);
-        if (!dlp_finalize_iv_last(*buf, prev_n, *n)) return -1;
         if (rc >= 0) return 0;
         if (!dlp_grow_ref_buf(inline_buf, buf, n, cap)) return -1;
     }
@@ -957,18 +871,15 @@ static bool dlp_collect_merged_ref_ranges_ex(RtState *st, const RtCompiledPlan *
     size_t n = 0u, cap = inline_cap;
     w7u cursor[3] = {0, 0, 0};
     for (;;) {
-        size_t prev_n = n;
         w7i rc = w7dl_ref_collect_ops(W7S(pl->ops, pl->n_ops * 552LL), pl->n_ops, W7SL,
                                       sg, (w7i)st->comp_epoch, W7S(buf, cap * 24u), (w7i)n, (w7i)cap, W7S(cursor, sizeof(cursor)));
         n = (rc >= 0) ? (size_t)rc : (size_t)((-rc) - 1);
-        if (!dlp_finalize_iv_last(buf, prev_n, n)) goto oom;
         if (rc >= 0) break;
         if (!dlp_grow_ref_buf(inline_buf, &buf, &n, &cap)) goto oom;
     }
     if (cursor[2] && dlp_visit_extra_refs(st, pl, sg, 0, 0, inline_buf, &buf, &n, &cap) < 0) goto oom;
-    dlp_sort_intervals(buf, n);
     *out_buf = buf;
-    *out_count = dlp_merge_sorted_intervals(buf, n);
+    *out_count = (size_t)w7dl_iv_sort_merge(W7S(buf, cap * 24u), (w7i)n);
     return true;
 oom:
     if (buf != inline_buf) free(buf);
@@ -978,7 +889,7 @@ oom:
 }
 
 /* Production wrapper reusing ds->ov_intervals (8,192 inline slots; zero heap allocation up to
- * 8,192 distinct live CUDA REF_HANDLE slots once ds->ov_hit has been populated). */
+ * 8,192 distinct live CUDA REF_HANDLE slots). */
 static bool dlp_collect_merged_ref_ranges(RtState *st, const RtCompiledPlan *pl, RtDlpackScratch *ds,
                                           RtDlpInterval **out_buf, size_t *out_count) {
     return dlp_collect_merged_ref_ranges_ex(st, pl, ds->ov_intervals,
@@ -999,18 +910,11 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
     if (st->is_cuda && st->dlpack_pool_ev_pending && !rt_dlpack_pool_wait_stream(st, caller_stream))
         return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool event join before eager failed");
     if (st->is_cuda) {
-        for (int32_t j = 0; j < n_out; ++j) {
-            int ri = pl->out_regs[j];
-            ds->cand_mask[j] = (ri >= 0 && ri < pl->n_ops &&
-                                dlp_as_can_direct_output_op((int32_t)pl->ops[ri].kind)) ? 1u : 0u;
-        }
-        if (w7dl_prep_eager(W7DS, W7S(pl->out_regs, n_out * 4LL), W7S(outputs, n_out * 24LL),
-                            W7S(out_nbytes, n_out * 8LL), pl->n_ops, n_out, 0) > 0 &&
-            n_in >= 0 && n_in <= RT_PLAN_MAX_IO) {
-            dlp_fill_in_ranges(ds->in_ranges, in_ptrs, n_in);
+        if (w7dl_prep_eager(W7DS, W7S(pl->out_regs, n_out * 4LL), W7S(outputs, n_out * 24LL), W7S(out_nbytes, n_out * 8LL),
+                            W7S(pl->ops, pl->n_ops * 552LL), pl->n_ops, n_out, 0) > 0) {
+            dlp_slot_ranges(ds->in_ranges, in_ptrs, n_in);
             if (dlp_resolve_disjoint_outputs(st, pl, ds, n_in, n_out))
-                (void)w7dl_prep_eager(W7DS, W7S(pl->out_regs, n_out * 4LL), W7S(outputs, n_out * 24LL),
-                                      W7S(out_nbytes, n_out * 8LL), pl->n_ops, n_out, 1);
+                (void)w7dl_prep_eager(W7DS, W7S(pl->out_regs, n_out * 4LL), NULL, 0, NULL, 0, NULL, 0, pl->n_ops, n_out, 1);
         }
     }
     CUstream saved_stream = st->is_cuda ? st->cu.stream : NULL;
@@ -1205,55 +1109,49 @@ RT_FFI_API int32_t alien_ml_dlpack_rebind_cuda(RtFfiState *handle, uint64_t h, u
     if (!s) return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle"));
     if (!s->is_external || !s->is_cuda || s->ext_free_fn != NULL)
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG handle is not a rebindable external CUDA slot"));
-    uint64_t nb_u64 = 0;
-    int32_t brc = dlp_as_validate_buf((int32_t)s->dtype, (uint64_t)numel, dev_ptr, UINT64_MAX, &nb_u64);
-    if (brc != 0) return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", dlp_ext_err_msg(brc, true)));
     w7u acct[2] = { (w7u)st->active_bytes, (w7u)st->peak_bytes };
-    w7i vrc = w7dl_rebind_ext_slot(W7S(s, sizeof(*s)), W7S(acct, sizeof(acct)), (w7i)dev_ptr, numel, (w7i)nb_u64);
+    w7i vrc = w7dl_rebind_ext_slot(W7S(s, sizeof(*s)), W7S(acct, sizeof(acct)), (w7i)dev_ptr, numel);
     if (vrc != 0) return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", dlp_ext_err_msg((int32_t)vrc, true)));
     st->active_bytes = (size_t)acct[0];
     st->peak_bytes = (size_t)acct[1];
     return ffi_leave(RT_FFI_OK);
 }
 
+/* Reports a w7dl_check_tensor (-1..-4) or w7dl_admit_tensor (-5..-7) refusal. */
+static int32_t dlp_tensor_fail(int32_t rc) {
+    static const struct { int32_t rc; const char *msg; } errs[7] = {
+        {RT_FFI_E_INVAL, "ERR_INVALID_ARG invalid DLPack ndim or shape"},
+        {RT_FFI_E_DTYPE, "ERR_BAD_DTYPE unsupported DLPack dtype"},
+        {RT_FFI_E_INVAL, "ERR_INVALID_ARG negative or overflowing DLPack shape"},
+        {RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED non-contiguous DLPack tensor"},
+        {RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL DLPack data pointer"},
+        {RT_FFI_E_INVAL, "ERR_INVALID_ARG DLPack byte_offset overflow"},
+        {RT_FFI_E_INVAL, "ERR_INVALID_ARG misaligned DLPack data pointer"},
+    };
+    int k = rc <= -1 && rc >= -7 ? -1 - rc : 0;
+    return ffi_fail(errs[k].rc, "%s", errs[k].msg);
+}
+
 RT_FFI_API int32_t alien_ml_dlpack_from_dlpack(RtFfiState *handle, RtDLManagedTensor *mt, int32_t take_ownership,
                                                uint64_t *out_h) {
     if (mt == NULL || out_h == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL mt or out_h");
     const RtDLTensor *t = &mt->dl_tensor;
-    uint64_t meta[2] = {0, 0};
-    int32_t prc = dlp_as_validate_dlpack_pre(t, meta);
-    if (prc != 0) {
-        static const int32_t ecodes[4] = {RT_FFI_E_INVAL, RT_FFI_E_DTYPE, RT_FFI_E_INVAL, RT_FFI_E_UNSUPPORTED};
-        static const char *const emsgs[4] = {
-            "ERR_INVALID_ARG invalid DLPack ndim or shape",
-            "ERR_BAD_DTYPE unsupported DLPack dtype",
-            "ERR_INVALID_ARG negative or overflowing DLPack shape",
-            "ERR_UNSUPPORTED non-contiguous DLPack tensor"
-        };
-        int idx = (prc <= -1 && prc >= -4) ? (-1 - prc) : 0;
-        return ffi_fail(ecodes[idx], "%s", emsgs[idx]);
-    }
+    uint64_t meta[2] = {0, 0}, addr = 0;
+    int32_t rc = (int32_t)w7dl_check_tensor(W7S(t, sizeof(*t)), W7S(t->shape, t->ndim * 8LL), W7S(t->strides, t->ndim * 8LL),
+                                            W7S(meta, sizeof(meta)));
+    if (rc != 0) return dlp_tensor_fail(rc);
     RtDtype dt = (RtDtype)meta[0];
     int64_t numel = (int64_t)meta[1];
     RtState *st = NULL;
-    int32_t rc = dlp_enter_live_zero(handle, &st, out_h, NULL);
+    rc = dlp_enter_live_zero(handle, &st, out_h, NULL);
     if (rc != RT_FFI_OK) return rc;
     bool is_cuda = (t->device.device_type == RT_FFI_DEVICE_CUDA);
     if (is_cuda != st->is_cuda || (!is_cuda && t->device.device_type != RT_FFI_DEVICE_CPU))
         return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED DLPack device mismatch"));
     if (is_cuda && t->device.device_id != st->device_id)
         return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED DLPack CUDA device_id mismatch"));
-    uint64_t addr = 0;
-    int32_t arc = dlp_as_validate_dlpack_addr((uint64_t)(uintptr_t)t->data, t->byte_offset, (int32_t)dt,
-                                              (uint64_t)numel, &addr);
-    if (arc != 0) {
-        static const char *const amsgs[3] = {
-            "ERR_INVALID_ARG NULL DLPack data pointer",
-            "ERR_INVALID_ARG DLPack byte_offset overflow",
-            "ERR_INVALID_ARG misaligned DLPack data pointer"
-        };
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "%s", amsgs[(arc <= -1 && arc >= -3) ? (-1 - arc) : 2]));
-    }
+    rc = (int32_t)w7dl_admit_tensor((w7i)(uintptr_t)t->data, (w7i)t->byte_offset, (w7i)dt, numel, &addr, 8);
+    if (rc != 0) return ffi_leave(dlp_tensor_fail(rc));
     void (*fn)(void *) = (take_ownership != 0 && mt->deleter != NULL) ? dlp_release_managed_tensor : NULL;
     rc = dlp_alloc_external_slot(st, dt, numel, is_cuda, is_cuda ? NULL : (void *)(uintptr_t)addr,
                                  is_cuda ? (CUdeviceptr)addr : 0, fn, fn ? (void *)mt : NULL, out_h);
@@ -1301,14 +1199,19 @@ RT_FFI_API int32_t alien_ml_dlpack_plan_run_ptrs(RtFfiState *handle, int64_t pla
                                     ds->run_out_nbytes, (run_flags & RT_DLPACK_RUN_ASYNC) != 0));
 }
 
-RT_FFI_API int32_t alien_ml_dlpack_plan_stats(RtFfiState *handle, int64_t plan_id, RtDlPlanStats *out) {
+/* Fills the 56-byte RtDlPlanStats (patch false) or RtDlPlanPatchStats of a plan. */
+static inline int32_t dlp_read_plan_stats(RtFfiState *handle, int64_t plan_id, bool patch, void *out) {
     if (out == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL out");
     RtState *st = NULL;
     RtCompiledPlan *pl = NULL;
     int32_t rc = dlp_enter_plan(handle, plan_id, true, &st, &pl);
     if (rc != RT_FFI_OK) return rc;
-    (void)w7dl_fill_plan_stats(W7PL, 0, 0, W7S(out, sizeof(*out)));
+    (void)w7dl_fill_plan_stats(W7PL, patch, patch && pl->cg_patch ? (w7i)pl->cg_patch->node_sets : 0, out, 56);
     return ffi_leave(RT_FFI_OK);
+}
+
+RT_FFI_API int32_t alien_ml_dlpack_plan_stats(RtFfiState *handle, int64_t plan_id, RtDlPlanStats *out) {
+    return dlp_read_plan_stats(handle, plan_id, false, out);
 }
 
 RT_FFI_API int32_t alien_ml_dlpack_load_ptx(RtFfiState *handle, const char *name,
@@ -1377,14 +1280,11 @@ RT_FFI_API int32_t alien_ml_ctx_pool_stats(RtFfiState *handle, RtDlPoolStats *ou
 }
 
 RT_FFI_API int32_t alien_ml_dlpack_plan_patch_stats(RtFfiState *handle, int64_t plan_id, RtDlPlanPatchStats *out) {
-    if (out == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG NULL out");
-    RtState *st = NULL;
-    RtCompiledPlan *pl = NULL;
-    int32_t rc = dlp_enter_plan(handle, plan_id, true, &st, &pl);
-    if (rc != RT_FFI_OK) return rc;
-    (void)w7dl_fill_plan_stats(W7PL, 1, pl->cg_patch ? (w7i)pl->cg_patch->node_sets : 0, W7S(out, sizeof(*out)));
-    return ffi_leave(RT_FFI_OK);
+    return dlp_read_plan_stats(handle, plan_id, true, out);
 }
+#undef W7OV
+#undef W7OUT
+#undef W7IN
 #undef W7SL
 #undef W7DS
 #undef W7PL

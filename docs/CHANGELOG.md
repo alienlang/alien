@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- DLPack tensor and argument validation and output overlap planning in the ML runtime now run on native 64-bit words in
+  Typed Alien-S (`ext/ml/kernels/rt_w7_dlpack_leaves.aln`) with bounds-checked shape and stride reads. Planning 16 or more
+  disjoint buffers takes 0.20x to 0.40x the time, and checking two or more plan arguments 0.56x to 0.73x.
 - **CPU ANN and embedding tables:** Move index and scratch planning to Typed Alien-S, bound HNSW result
   selection by the requested top-k, and report allocated upper-link capacity in `ANN_INFO`.
 - **TP4 OpenAI server tail latency:** Idle wake now coalesces concurrent HTTP arrivals for up to 12 ms before the

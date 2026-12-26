@@ -32,7 +32,7 @@
 ;;                            +733449 cg_patch_release, +741644 cg_patch_n_in, +741648 cg_patch_n_out,
 ;;                            +741656 cg_patch_hits, +741664 cg_patch_fallbacks,
 ;;                            +741672 cg_d2d_bytes_saved, +741680 cg_patch_released
-;;   RtDlpackScratch(3563520 B): +0 patch_dst, +32768 copy_dst, +360448 in_ranges, +425984 out_ranges,
+;;   RtDlpackScratch(3493888 B): +0 patch_dst, +32768 copy_dst, +360448 in_ranges, +425984 out_ranges,
 ;;                            +491520 cand_mask, +495616 detached_for_reg, +561152 is_out,
 ;;                            +839680 cap_in_slots, +1757184 cap_in_ptrs, +2412544 eager_reg_to_out,
 ;;                            +2478080 run_in_slots, +3395584 run_in_ptrs
@@ -102,24 +102,101 @@
           (put-u64! cu_pool (+ fo 16) fe))
         (return 0)))))
 
-;; External slot allocation, rebind, and synthetic pointer-run slot initialization
-;; (buffer validation performed by Wave 5 dlp_as_validate_buf / dlp_as_validate_ptr_args).
+;; Checks of one buffer, an imported DLTensor and the RtDlPtrArg arrays of a plan run.
+(def xa-w7dl-checks-src ()
+  '(
+    ;; Size in bytes of numel elements of RtDtype dt at addr, at most 64 GiB. -1 bad dt or numel, -2 too large, -3 NULL,
+    ;; -4 misaligned, -5 past the end of the address space. An empty buffer may sit anywhere.
+    (def- w7dl_buf_bytes ((dt i64) (numel i64) (addr i64)) -> i64
+      (if (or (u> dt 9) (< numel 0)) (return -1))
+      (if (> numel 68719476736) (return -2))
+      ;; One nibble per RtDtype: its element size in bytes.
+      (let* ((es i64 (bit-and (shr 0x1221884484 (* dt 4)) 15)) (nb i64 (* numel es)))
+        (if (> nb 68719476736) (return -2))
+        (if (= nb 0) (return 0))
+        (if (= addr 0) (return -3))
+        (if (!= (bit-and addr (- es 1)) 0) (return -4))
+        (if (u> nb (bit-not addr)) (return -5))
+        (return nb)))
+
+    ;; RtDtype of a DLDataType word (code, bits << 8, lanes << 16), or -1. Only single-lane types exist here.
+    (def- w7dl_dtype ((word i64)) -> i64
+      (cond
+        ((= word 0x12002) (return 0)) ((= word 0x14002) (return 1)) ((= word 0x12000) (return 2)) ((= word 0x12001) (return 3))
+        ((= word 0x14000) (return 4)) ((= word 0x14001) (return 5)) ((= word 0x10806) (return 6)) ((= word 0x11002) (return 7))
+        ((= word 0x11004) (return 8)) ((= word 0x10801) (return 9)))
+      (return -1))
+
+    ;; Checks the shape of DLTensor dl without its data pointer. -1 bad ndim or NULL shape, -2 unknown dtype, -3 negative or
+    ;; overflowing shape, -4 strides (when given) that are not compact row-major. On 0, meta holds [RtDtype, numel].
+    (def w7dl_check_tensor ((dl (slice u8)) (shape (slice u8)) (strides (slice u8)) (meta (slice u8 mut))) -> i64
+      (if (or (slice-null? dl) (< (len dl) 48) (slice-null? meta) (< (len meta) 16)) (return -1))
+      ;; code, bits and lanes are loaded one by one: a caller that just stored them so forwards each store to its load.
+      (let ((nd i64 (load-u32 dl 16)) (i i64 0) (numel i64 1) (step i64 1)
+            (dt i64 (call-leaf w7dl_dtype (bit-or (bit-or (at dl 20) (shl (at dl 21) 8)) (shl (load-u16 dl 22) 16)))))
+        (if (or (> nd 8) (and (> nd 0) (or (slice-null? shape) (< (len shape) (* nd 8))))) (return -1))
+        (if (< dt 0) (return -2))
+        (while (< i nd)
+          (let ((d i64 (load-u64 shape (* i 8))))
+            (if (or (< d 0) (!= (umulh numel d) 0) (< (* numel d) 0)) (return -3))
+            (set! numel (* numel d)))
+          (set! i (+ i 1)))
+        (if (and (not (slice-null? strides)) (!= numel 0))
+          (progn
+            (if (< (len strides) (* nd 8)) (return -4))
+            (while (> i 0)
+              (set! i (- i 1))
+              (let ((d i64 (load-u64 shape (* i 8))))
+                (if (and (!= d 1) (!= (load-u64 strides (* i 8)) step)) (return -4))
+                (set! step (* step d))))))
+        (put-u64! meta 0 dt)
+        (put-u64! meta 8 numel)
+        (return 0)))
+
+    ;; Checks the data pointer of an imported tensor with numel elements of type dt. -5 null data, -6 byte_offset overflow,
+    ;; -7 misaligned; 0 writes base + byte_off to out.
+    (def w7dl_admit_tensor ((base i64) (byte_off i64) (dt i64) (numel i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8) (u> dt 9)) (return -7))
+      (let ((addr i64 (+ base byte_off)))
+        (if (or (< numel 0) (and (!= numel 0) (= base 0))) (return -5))
+        (if (u< addr base) (return -6))
+        ;; One nibble per RtDtype: its element size in bytes.
+        (if (and (!= numel 0) (!= (bit-and addr (- (bit-and (shr 0x1221884484 (* dt 4)) 15) 1)) 0)) (return -7))
+        (put-u64! out 0 addr)
+        (return 0)))
+
+    ;; Checks the RtDlPtrArg array args (at most 4096) and writes each byte size to out_nb. Returns 0, or for the first bad
+    ;; entry j its w7dl_buf_bytes code minus 8 * j.
+    (def w7dl_check_ptr_args ((args (slice u8)) (out_nb (slice u8 mut))) -> i64
+      (if (u> (len args) 98304) (return -1))
+      (let ((j i64 0) (n i64 (udiv (len args) 24)))
+        (if (= n 0) (return 0))
+        (if (or (slice-null? args) (slice-null? out_nb) (< (len out_nb) (* n 8))) (return -1))
+        (while (< j n)
+          (let ((nb i64 (call-leaf w7dl_buf_bytes (load-u32 args (+ (* j 24) 16)) (load-u64 args (+ (* j 24) 8))
+                                                  (load-u64 args (* j 24)))))
+            (if (< nb 0) (return (- nb (* j 8))))
+            (put-u64! out_nb (* j 8) nb))
+          (set! j (+ j 1)))
+        (return 0)))))
+
+;; External slot allocation and rebind, and synthetic pointer-run slot initialization.
 (def xa-w7dl-slots-src ()
   '(
-    ;; Allocates an external RtSlot from free list or tail (max_slots clamped <= 32768).
+    ;; Checks the buffer (w7dl_buf_bytes codes), then allocates an external RtSlot from free list or tail (max_slots clamped
+    ;; <= 32768; -6 when the table is full).
     ;; st_meta[0..6] u64: free_head, last_new, handle_seed, active_handles, active_bytes, peak_bytes, out_handle.
     (def w7dl_alloc_ext_slot ((slots (slice u8 mut)) (st_meta (slice u8 mut))
-                              (epoch i64) (dt i64) (numel i64) (nb i64) (is_cuda i64)
+                              (epoch i64) (dt i64) (numel i64) (is_cuda i64)
                               (ptr_val i64) (free_fn i64) (free_ctx i64) (comp_epoch i64)) -> i64
       (if (or (slice-null? slots) (slice-null? st_meta) (< (len slots) 448) (< (len st_meta) 56))
         (return -6))
-      (if (or (< dt 0) (> dt 9) (< numel 0)) (return -1))
-      (if (or (< nb 0) (> nb 68719476736)) (return -2))
-      (if (and (> nb 0) (= ptr_val 0)) (return -3))
-      (let* ((ms0 i64 (udiv (len slots) 224))
+      (let* ((nb i64 (call-leaf w7dl_buf_bytes dt numel ptr_val))
+             (ms0 i64 (udiv (len slots) 224))
              (max_slots i64 (if (> ms0 32768) 32768 ms0))
              (fh i64 (load-u64 st_meta 0))
              (ln i64 (load-u64 st_meta 8)))
+        (if (< nb 0) (return nb))
         (if (and (= fh 0) (or (< ln 0) (>= ln (- max_slots 1)))) (return -6))
         (let ((slot i64 (if (!= fh 0) fh (+ ln 1))))
           (if (or (<= slot 0) (>= slot max_slots)) (return -6))
@@ -153,21 +230,20 @@
               (put-u64! st_meta 48 (bit-or (shl ngen 15) (bit-and slot 32767)))
               (return 0))))))
 
-    ;; Rebinds an external CUDA slot without deleter using nb validated by Wave 5 dlp_as_validate_buf;
+    ;; Checks the buffer for the slot's dtype (w7dl_buf_bytes codes), then rebinds an external CUDA slot without deleter to it;
     ;; acct[0..1] = [active_bytes, peak_bytes].
     (def w7dl_rebind_ext_slot ((slot_buf (slice u8 mut)) (acct (slice u8 mut))
-                               (dev_ptr i64) (numel i64) (nb i64)) -> i64
+                               (dev_ptr i64) (numel i64)) -> i64
       (if (or (slice-null? slot_buf) (slice-null? acct) (< (len slot_buf) 224) (< (len acct) 16))
         (return -7))
       (if (or (= (at slot_buf 128) 0) (= (at slot_buf 48) 0) (!= (load-u64 slot_buf 136) 0))
         (return -7))
-      (if (< numel 0) (return -1))
-      (if (or (< nb 0) (> nb 68719476736)) (return -2))
-      (if (and (> nb 0) (= dev_ptr 0)) (return -3))
-      (let* ((old_nb i64 (load-u64 slot_buf 32))
+      (let* ((nb i64 (call-leaf w7dl_buf_bytes (load-u32 slot_buf 20) numel dev_ptr))
+             (old_nb i64 (load-u64 slot_buf 32))
              (ab0 i64 (load-u64 acct 0))
              (ab1 i64 (if (u>= ab0 old_nb) (- ab0 old_nb) 0))
              (ab2 i64 (+ ab1 nb)))
+        (if (< nb 0) (return nb))
         (put-u64! slot_buf 104 dev_ptr)
         (put-u64! slot_buf 24 numel)
         (put-u64! slot_buf 32 nb)
@@ -175,11 +251,11 @@
         (if (u> ab2 (load-u64 acct 8)) (put-u64! acct 8 ab2))
         (return 0)))
 
-    ;; Populates ds->run_in_slots and ds->run_in_ptrs from inputs & in_nbytes validated by Wave 5 dlp_as_validate_ptr_args.
+    ;; Populates ds->run_in_slots and ds->run_in_ptrs from inputs & in_nbytes checked by w7dl_check_ptr_args.
     ;; Returns 1 ok, 0 on bad bounds.
     (def w7dl_fill_run_slots ((inputs (slice u8)) (in_nbytes (slice u8)) (n_in i64)
                               (ds (slice u8 mut)) (is_cuda i64) (ds_base i64)) -> i64
-      (if (or (< n_in 0) (> n_in 4096) (slice-null? ds) (< (len ds) 3563520)) (return 0))
+      (if (or (< n_in 0) (> n_in 4096) (slice-null? ds) (< (len ds) 3493888)) (return 0))
       (if (= n_in 0) (return 1))
       (if (or (slice-null? inputs) (< (len inputs) (* n_in 24))
               (slice-null? in_nbytes) (< (len in_nbytes) (* n_in 8)))
@@ -214,7 +290,7 @@
     (def w7dl_prep_patch ((pl (slice u8)) (ds (slice u8 mut)) (outputs (slice u8))
                           (out_nbytes (slice u8)) (patch_ok (slice u8))
                           (n_out i64) (nbuf i64)) -> i64
-      (if (or (<= n_out 0) (> n_out 4096) (slice-null? ds) (< (len ds) 3563520)) (return 0))
+      (if (or (<= n_out 0) (> n_out 4096) (slice-null? ds) (< (len ds) 3493888)) (return 0))
       (if (not (slice-null? outputs))
         (let ((k i64 0))
           (while (< k n_out)
@@ -295,7 +371,7 @@
       (let ((n_in i64 (shr n_io 32)) (n_out i64 (bit-and n_io 4294967295))
             (phase i64 (shr mode 32)) (sv i64 (bit-and mode 4294967295)))
         (if (or (<= n_in 0) (> n_in 4096) (< n_out 0) (> n_out 4096)
-                (slice-null? pl) (< (len pl) 905736) (slice-null? ds) (< (len ds) 3563520)
+                (slice-null? pl) (< (len pl) 905736) (slice-null? ds) (< (len ds) 3493888)
                 (slice-null? inputs) (< (len inputs) (* n_in 24))
                 (slice-null? in_slots) (< (len in_slots) (* n_in 224)))
           (return 0))
@@ -344,7 +420,7 @@
     (def w7dl_cg_detach_all ((pl (slice u8 mut)) (ds (slice u8 mut)) (slots (slice u8 mut))
                              (out_regs (slice u8)) (reg_h (slice u8 mut)) (free_slots (slice u8 mut))
                              (comp_epoch i64) (tf32 i64) (seen_gen i64)) -> i64
-      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? ds) (< (len ds) 3563520)
+      (if (or (slice-null? pl) (< (len pl) 905736) (slice-null? ds) (< (len ds) 3493888)
               (slice-null? slots) (< (len slots) 224))
         (return -1))
       (let ((n_out i64 (call-leaf ml_sext32 (load-u32 pl 8)))
@@ -470,7 +546,7 @@
                            (n_in i64) (ds_base i64)) -> i64
       (if (<= n_in 0) (return 1))
       (if (or (> n_in 4096) (slice-null? pl) (< (len pl) 905736)
-              (slice-null? ds) (< (len ds) 3563520)
+              (slice-null? ds) (< (len ds) 3493888)
               (slice-null? in_slots) (< (len in_slots) (* n_in 224)))
         (return 0))
       (let ((i i64 0))
@@ -554,8 +630,7 @@
           (put-u32! slots (+ off 216) sg)
           (return (call-leaf w7dl_ovlp base nbytes dp nb)))))
 
-    ;; Appends one deduplicated live CUDA handle as raw (dev_ptr, nbytes, -1) into iv[io_n].
-    ;; The caller finalizes each newly appended tail via c7a_ffi_finish_refs.
+    ;; Appends one deduplicated live CUDA handle to iv[io_n] as an inclusive interval, saturating at UINT64_MAX, tagged -1.
     (def- w7dl_collect_one_h ((slots (slice u8 mut)) (h i64) (seen_gen i64) (comp_epoch i64)
                               (iv (slice u8 mut)) (io_n i64) (cap i64)) -> i64
       (let ((off i64 (call-leaf w7dl_lookup_off slots h comp_epoch 1)))
@@ -568,10 +643,10 @@
                   (>= io_n (udiv (len iv) 24)))
             (return -1))
           (put-u32! slots (+ off 216) sg)
-          (let ((io i64 (* io_n 24)))
+          (let ((io i64 (* io_n 24)) (last i64 (+ dp (- nb 1))))
             (put-u64! iv io dp)
-            (put-u64! iv (+ io 8) nb)
-            (put-u32! iv (+ io 16) 4294967295))
+            (put-u64! iv (+ io 8) (if (u< last dp) -1 last))
+            (put-u64! iv (+ io 16) 4294967295))
           (return 1))))
 
     ;; Scans all inline op->refs[0..7] across ops[0..n_ops) for overlap with [base, base+nbytes).
@@ -686,17 +761,291 @@
         (put-u64! cursor 0 count)
         (return n)))))
 
-;; Part 5b: Eager direct-output planner, per-output verifier, and stream switch.
+;; In-place interval sort, merge and reference-buffer compaction over RtDlpInterval records (p, q, a, b are byte offsets).
+(def xa-w7dl-intervals-src ()
+  '(
+    ;; Copies the 24-byte record at offset q over the one at p.
+    (def- w7dl_iv_copy ((iv (slice u8 mut)) (p i64) (q i64)) -> i64
+      (put-u64! iv p (load-u64 iv q))
+      (put-u64! iv (+ p 8) (load-u64 iv (+ q 8)))
+      (put-u64! iv (+ p 16) (load-u64 iv (+ q 16)))
+      (return 0))
+
+    ;; Insertion sort of the records in [a, b) by unsigned lo.
+    (def- w7dl_iv_isort ((iv (slice u8 mut)) (a i64) (b i64)) -> i64
+      (let ((i i64 (+ a 24)))
+        (while (< i b)
+          (let ((lo i64 (load-u64 iv i)) (j i64 i))
+            (if (u< lo (load-u64 iv (- i 24)))
+              (let ((la i64 (load-u64 iv (+ i 8))) (tag i64 (load-u64 iv (+ i 16))))
+                (while (and (> j a) (u< lo (load-u64 iv (- j 24))))
+                  (call-leaf w7dl_iv_copy iv j (- j 24))
+                  (set! j (- j 24)))
+                (put-u64! iv j lo)
+                (put-u64! iv (+ j 8) la)
+                (put-u64! iv (+ j 16) tag))))
+          (set! i (+ i 24)))
+        (return 0)))
+
+    ;; Splits [a, b) by one bit of lo: clear before set. Returns the offset of the first set record.
+    (def- w7dl_iv_split ((iv (slice u8 mut)) (a i64) (b i64) (bit i64)) -> i64
+      (let ((l i64 a) (r i64 b))
+        (while (< l r)
+          (if (= (bit-and (shr (load-u64 iv l) bit) 1) 0)
+            (set! l (+ l 24))
+            (progn
+              (set! r (- r 24))
+              (if (= (bit-and (shr (load-u64 iv r) bit) 1) 0)
+                (let ((lo i64 (load-u64 iv l)) (la i64 (load-u64 iv (+ l 8))) (tag i64 (load-u64 iv (+ l 16))))
+                  (call-leaf w7dl_iv_copy iv l r)
+                  (put-u64! iv r lo)
+                  (put-u64! iv (+ r 8) la)
+                  (put-u64! iv (+ r 16) tag)
+                  (set! l (+ l 24)))))))
+        (return l)))
+
+    ;; Reads one word of the radix sort's pending-range stack.
+    (def- w7dl_iv_pending ((stk (slice u8)) (p i64)) -> i64
+      (return (load-u64 stk p)))
+
+    ;; MSD binary radix sort over the bits set in diff: at most 64 passes. The larger half waits on the stack, so its depth is
+    ;; at most log2 n.
+    (def- w7dl_iv_radix ((iv (slice u8 mut)) (n i64) (diff i64)) -> i64
+      (local-buf stk 1536)
+      (let ((sp i64 0) (a i64 0) (b i64 (* n 24)) (bit i64 (- 63 (clz diff))) (live i64 1))
+        (while (!= live 0)
+          (if (or (<= (- b a) 384) (< bit 0))
+            (progn
+              (if (<= (- b a) 384) (call-leaf w7dl_iv_isort iv a b))
+              (if (= sp 0)
+                (set! live 0)
+                (progn
+                  (set! sp (- sp 24))
+                  (set! a (call-leaf w7dl_iv_pending stk sp))
+                  (set! b (call-leaf w7dl_iv_pending stk (+ sp 8)))
+                  (set! bit (call-leaf w7dl_iv_pending stk (+ sp 16))))))
+            (let ((mid i64 (call-leaf w7dl_iv_split iv a b bit)))
+              (set! bit (- 63 (clz (bit-and diff (- (shl 1 bit) 1)))))
+              (if (and (!= mid a) (!= mid b))
+                (let ((low i64 (if (<= (- mid a) (- b mid)) 1 0)))
+                  (put-u64! stk sp (if (= low 1) mid a))
+                  (put-u64! stk (+ sp 8) (if (= low 1) b mid))
+                  (put-u64! stk (+ sp 16) bit)
+                  (set! sp (+ sp 24))
+                  (if (= low 1) (set! b mid) (set! a mid)))))))
+        (return 0)))
+
+    ;; Sorts iv[0..n) by unsigned lo in O(n) without allocating. Records already in order cost one scan.
+    (def- w7dl_iv_sort ((iv (slice u8 mut)) (n i64)) -> i64
+      (if (<= n 16) (return (call-leaf w7dl_iv_isort iv 0 (* n 24))))
+      (let ((p i64 24) (first i64 (load-u64 iv 0)) (prev i64 0) (diff i64 0) (down i64 0))
+        (set! prev first)
+        (while (< p (* n 24))
+          (let ((lo i64 (load-u64 iv p)))
+            (set! diff (bit-or diff (bit-xor lo first)))
+            (if (u< lo prev) (set! down 1))
+            (set! prev lo))
+          (set! p (+ p 24)))
+        (if (!= down 0) (call-leaf w7dl_iv_radix iv n diff))
+        (return 0)))
+
+    ;; Sorts iv[0..n) and merges intervals that share a byte. Returns the merged count, or 0 when n does not fit iv.
+    (def w7dl_iv_sort_merge ((iv (slice u8 mut)) (n i64)) -> i64
+      (if (or (<= n 0) (slice-null? iv) (< (len iv) 24) (> n (udiv (len iv) 24))) (return 0))
+      (call-leaf w7dl_iv_sort iv n)
+      (let ((m i64 0) (p i64 24) (end i64 (load-u64 iv 8)))
+        (while (< p (* n 24))
+          (let ((la i64 (load-u64 iv (+ p 8))))
+            (if (u<= (load-u64 iv p) end)
+              (if (u> la end) (progn (set! end la) (put-u64! iv (+ m 8) la)))
+              (progn
+                (set! m (+ m 24))
+                (set! end la)
+                (if (!= m p) (call-leaf w7dl_iv_copy iv m p)))))
+          (set! p (+ p 24)))
+        (return (+ (udiv m 24) 1))))
+
+    ;; Makes room in a full reference buffer of cap records. io[0] is the count and becomes the merged count; io[8] receives the
+    ;; next capacity. Returns the bytes to allocate, 0 when merging left a quarter free, or -1 when the size overflows.
+    (def w7dl_ref_compact_cap ((iv (slice u8 mut)) (cap i64) (io (slice u8 mut))) -> i64
+      (if (or (slice-null? io) (< (len io) 16)) (return -1))
+      (if (u< (load-u64 io 0) cap) (return 0))
+      (if (and (u> (load-u64 io 0) 1) (not (slice-null? iv)) (>= (len iv) 24) (u<= (load-u64 io 0) (udiv (len iv) 24)))
+        (put-u64! io 0 (call-leaf w7dl_iv_sort_merge iv (load-u64 io 0))))
+      (let ((n i64 (load-u64 io 0)) (base i64 (if (= cap 0) 16 cap)))
+        (if (and (u< n cap) (u<= n (- cap (shr cap 2)))) (return 0))
+        (if (u> base 384307168202282325) (return -1))
+        (put-u64! io 8 (* base 2))
+        (return (* base 48))))))
+
+;; DLPack data pointer check and the overlap planners for patched outputs, eager outputs and static inputs.
+;; Ranges are (base, nbytes) u64 pairs. A range with a zero base or size overlaps nothing.
+(def xa-w7dl-overlap-src ()
+  '(
+    ;; Exported form of w7dl_ovlp.
+    (def w7dl_ranges_overlap ((a i64) (na i64) (b i64) (nb i64)) -> i64
+      (return (call-leaf w7dl_ovlp a na b nb)))
+
+    ;; Returns 1 iff a and b are byte lengths of arrays of at most 4096 ranges and room holds an interval record per range.
+    (def- w7dl_ranges_fit ((a i64) (b i64) (room i64)) -> i64
+      (if (or (u> a 65536) (u> b 65536) (!= (bit-and (bit-or a b) 15) 0)) (return 0))
+      (return (if (>= room (+ (+ a b) (shr (+ a b) 1))) 1 0)))
+
+    ;; Appends the nonempty ranges of rs to iv from record pos as inclusive intervals, saturating at UINT64_MAX, and returns the
+    ;; new count. Mode 0 tags them -1, 1 tags them with their index, and 2 does the same but skips range i when keep[i] is 0.
+    (def- w7dl_iv_append ((rs (slice u8)) (keep (slice u8)) (mode i64) (iv (slice u8 mut)) (pos i64)) -> i64
+      (let ((p i64 0) (w i64 (* pos 24)))
+        (while (< p (len rs))
+          (let ((b i64 (load-u64 rs p)) (nb i64 (load-u64 rs (+ p 8))))
+            (if (and (!= b 0) (!= nb 0) (or (!= mode 2) (!= (at keep (shr p 4)) 0)))
+              (let ((last i64 (+ b (- nb 1))))
+                (put-u64! iv w b)
+                (put-u64! iv (+ w 8) (if (u< last b) -1 last))
+                (put-u64! iv (+ w 16) (if (= mode 0) 4294967295 (shr p 4)))
+                (set! w (+ w 24)))))
+          (set! p (+ p 16)))
+        (return (udiv w 24))))
+
+    ;; Returns 1 iff range (b, nb) shares a byte with a range of rs other than number skip.
+    (def- w7dl_any_ovlp ((rs (slice u8)) (skip i64) (b i64) (nb i64)) -> i64
+      (let ((p i64 0) (sk i64 (* skip 16)))
+        (while (< p (len rs))
+          (let ((o i64 (load-u64 rs p)) (no i64 (load-u64 rs (+ p 8))))
+            (if (and (!= p sk) (!= o 0) (!= no 0) (if (u<= b o) (u< (- o b) nb) (u< (- b o) no))) (return 1)))
+          (set! p (+ p 16)))
+        (return 0)))
+
+    ;; Counts the nonzero bytes of m.
+    (def- w7dl_mask_count ((m (slice u8))) -> i64
+      (let ((i i64 0) (n i64 0))
+        (while (< i (len m))
+          (if (!= (at m i) 0) (set! n (+ n 1)))
+          (set! i (+ i 1)))
+        (return n)))
+
+    ;; Keeps in cm the outputs that are 256-byte aligned, nonempty and share no byte with an input or another output. iv holds a
+    ;; record per range. Returns -1 when none is left or a buffer does not fit, the index when only one was a candidate, or -2.
+    (def w7dl_plan_candidates ((in (slice u8)) (out (slice u8)) (cm (slice u8 mut)) (iv (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (slice-null? cm) (slice-null? iv) (slice-null? in)
+              (= (call-leaf w7dl_ranges_fit (len in) (len out) (len iv)) 0) (!= (len cm) (shr (len out) 4)))
+        (return -1))
+      (let ((j i64 0) (n i64 0) (sole i64 -1) (n_out i64 (shr (len out) 4)))
+        (while (< j n_out)
+          (let* ((b i64 (load-u64 out (* j 16)))
+                 (ok i64 (if (and (!= (at cm j) 0) (!= b 0) (= (bit-and b 255) 0) (!= (load-u64 out (+ (* j 16) 8)) 0)) 1 0)))
+            (put! cm j ok)
+            (if (!= ok 0) (progn (set! n (+ n 1)) (set! sole j))))
+          (set! j (+ j 1)))
+        (if (= n 0) (return -1))
+        (if (= n 1)
+          (let ((b i64 (load-u64 out (* sole 16))) (nb i64 (load-u64 out (+ (* sole 16) 8))))
+            (if (and (= (call-leaf w7dl_any_ovlp in -1 b nb) 0) (= (call-leaf w7dl_any_ovlp out sole b nb) 0)) (return sole))
+            (put! cm sole 0)
+            (return -1)))
+        (let ((k i64 (call-leaf w7dl_iv_append in cm 0 iv 0)) (p i64 0) (end i64 0) (prev i64 -1))
+          (set! k (call-leaf w7dl_iv_append out cm 1 iv k))
+          (call-leaf w7dl_iv_sort iv k)
+          ;; end is the largest last byte so far, or 0, where no record starts. A record that starts at or before it overlaps an
+          ;; earlier one. A record that reaches the start of the next one overlaps that.
+          (while (< p (* k 24))
+            (let ((lo i64 (load-u64 iv p)) (la i64 (load-u64 iv (+ p 8))) (tag i64 (load-u32 iv (+ p 16))))
+              (if (and (u<= lo end) (< tag n_out)) (put! cm tag 0))
+              (if (and (>= prev 0) (u<= lo (load-u64 iv (- p 16))) (< prev n_out)) (put! cm prev 0))
+              (set! prev tag)
+              (if (u> la end) (set! end la)))
+            (set! p (+ p 24))))
+        (return (if (= (call-leaf w7dl_mask_count cm) 0) -1 -2))))))
+
+;; Reference filter and static-input planner over the interval records above.
+(def xa-w7dl-overlap-filter-src ()
+  '(
+    ;; Clears in cm the outputs that touch one of at most 32768 sorted, merged reference intervals. iv holds a record per
+    ;; output. Returns how many outputs are left, or 0 when a buffer does not fit.
+    (def w7dl_filter_refs ((out (slice u8)) (cm (slice u8 mut)) (refs (slice u8)) (iv (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (slice-null? cm) (slice-null? iv)
+              (= (call-leaf w7dl_ranges_fit (len out) 0 (len iv)) 0) (!= (len cm) (shr (len out) 4)) (> (len refs) 786432))
+        (return 0))
+      (if (or (slice-null? refs) (< (len refs) 24)) (return (call-leaf w7dl_mask_count cm)))
+      (let ((k i64 (call-leaf w7dl_iv_append out cm 2 iv 0)) (n_ref i64 (udiv (len refs) 24)) (r i64 0) (p i64 0) (drop i64 0))
+        (if (= k 0) (return 0))
+        (call-leaf w7dl_iv_sort iv k)
+        ;; Skip the references that end before the first output.
+        (let ((hi i64 n_ref) (first i64 (load-u64 iv 0)))
+          (while (< r hi)
+            (let ((mid i64 (shr (+ r hi) 1)))
+              (if (u< (load-u64 refs (+ (* mid 24) 8)) first) (set! r (+ mid 1)) (set! hi mid)))))
+        (while (and (< p (* k 24)) (< r n_ref))
+          (if (u< (load-u64 refs (+ (* r 24) 8)) (load-u64 iv p))
+            (set! r (+ r 1))
+            (progn
+              (if (u<= (load-u64 refs (* r 24)) (load-u64 iv (+ p 8)))
+                (progn (put! cm (load-u32 iv (+ p 16)) 0) (set! drop (+ drop 1))))
+              (set! p (+ p 24)))))
+        (return (- k drop))))
+
+    ;; Clears in sm the static inputs that share a byte with an output. Empty inputs stay armed. iv holds a record per range.
+    ;; Returns how many inputs are left, or 0 when a buffer does not fit.
+    (def w7dl_plan_static ((in (slice u8)) (out (slice u8)) (sm (slice u8 mut)) (iv (slice u8 mut))) -> i64
+      (if (or (<= (len in) 0) (slice-null? in) (slice-null? out) (slice-null? sm) (slice-null? iv)
+              (= (call-leaf w7dl_ranges_fit (len in) (len out) (len iv)) 0) (!= (len sm) (shr (len in) 4)))
+        (return 0))
+      (let ((i i64 0) (n i64 0) (sole i64 0))
+        (while (< i (shr (len in) 4))
+          (if (and (!= (at sm i) 0) (!= (load-u64 in (* i 16)) 0) (!= (load-u64 in (+ (* i 16) 8)) 0))
+            (progn (set! n (+ n 1)) (set! sole i)))
+          (set! i (+ i 1)))
+        (if (= n 1)
+          (if (= (call-leaf w7dl_any_ovlp out -1 (load-u64 in (* sole 16)) (load-u64 in (+ (* sole 16) 8))) 1) (put! sm sole 0)))
+        (if (> n 1)
+          (let ((k i64 (call-leaf w7dl_iv_append out sm 0 iv 0)) (p i64 0) (seen i64 0) (end i64 0))
+            (if (> k 0)
+              (progn
+                (set! k (call-leaf w7dl_iv_append in sm 2 iv k))
+                (call-leaf w7dl_iv_sort iv k)
+                ;; Forward: clear inputs that start at or before the end of an earlier output.
+                (while (< p (* k 24))
+                  (let ((tag i64 (load-u32 iv (+ p 16))) (la i64 (load-u64 iv (+ p 8))))
+                    (if (= tag 4294967295)
+                      (progn (set! seen 1) (if (u> la end) (set! end la)))
+                      (if (and (= seen 1) (u<= (load-u64 iv p) end)) (put! sm tag 0))))
+                  (set! p (+ p 24)))
+                ;; Backward: clear inputs that reach the start of a later output. Here end is that start.
+                (set! seen 0)
+                (while (> p 0)
+                  (set! p (- p 24))
+                  (let ((tag i64 (load-u32 iv (+ p 16))))
+                    (if (= tag 4294967295)
+                      (progn (set! seen 1) (set! end (load-u64 iv p)))
+                      (if (and (= seen 1) (u<= end (load-u64 iv (+ p 8)))) (put! sm tag 0)))))))))
+        (return (call-leaf w7dl_mask_count sm))))))
+
+;; Part 5b: Plan module mask, eager direct-output planner, per-output verifier, and stream switch.
 (def xa-w7dl-eager-policy-src ()
   '(
-    ;; Eager direct-output planner (ds->cand_mask[0..n_out) populated via Wave 5 dlp_as_can_direct_output_op):
-    ;; phase=0 clears ds->eager_reg_to_out, fills ds->out_ranges from explicit outputs/out_nbytes,
-    ;; and returns candidate count (caller populates ds->in_ranges from explicit in_ptrs only when > 0);
+    ;; Lazily built CUDA modules the ops of a plan (at most 16384) need: 1 plan ops, 2 recsys, 4 half-precision cast,
+    ;; 8 optimizers.
+    (def w7dl_plan_modules ((ops (slice u8))) -> i64
+      (if (or (slice-null? ops) (< (len ops) 552) (> (len ops) 9043968)) (return 0))
+      (let ((p i64 0) (kinds i64 0) (end i64 (* (udiv (len ops) 552) 552)))
+        (while (< p end)
+          (let ((k i64 (load-u32 ops p)))
+            (if (u< k 64) (set! kinds (bit-or kinds (shl 1 k)))))
+          (set! p (+ p 552)))
+        (return (bit-or (bit-or (if (!= (bit-and kinds 0x3c00000006f8000) 0) 1 0) (if (!= (bit-and kinds 0xa017f100000) 0) 2 0))
+                        (bit-or (if (!= (bit-and kinds 0x800) 0) 4 0) (if (!= (bit-and kinds 0x1c000000000000) 0) 8 0))))))
+
+    ;; Returns 1 iff RtPlanOpKind k allocates its single output tensor as its first CUDA alloc (1 9 10 11 32 40 43).
+    (def- w7dl_direct_op ((k i64)) -> i64
+      (return (if (and (u< k 64) (!= (bit-and (shl 1 k) 0x90100000e02) 0)) 1 0)))
+
+    ;; Eager direct-output planner:
+    ;; phase=0 clears ds->eager_reg_to_out, fills ds->out_ranges from explicit outputs/out_nbytes, marks in ds->cand_mask
+    ;; the outputs whose op can write its result in place, and returns their count (the caller fills ds->in_ranges when > 0);
     ;; phase=1 maps surviving ds->cand_mask into first-claim ds->eager_reg_to_out[ri] = j.
     (def w7dl_prep_eager ((ds (slice u8 mut)) (out_regs (slice u8)) (outputs (slice u8))
-                          (out_nbytes (slice u8)) (n_ops i64) (n_out i64) (phase i64)) -> i64
+                          (out_nbytes (slice u8)) (ops (slice u8)) (n_ops i64) (n_out i64) (phase i64)) -> i64
       (if (or (< n_ops 0) (> n_ops 16384) (< n_out 0) (> n_out 4096)
-              (slice-null? ds) (< (len ds) 3563520))
+              (slice-null? ds) (< (len ds) 3493888))
         (return 0))
       (if (= phase 0)
         (progn
@@ -705,13 +1054,18 @@
               (put-u32! ds (+ 2412544 (* i 4)) 4294967295)
               (set! i (+ i 1))))
           (if (or (<= n_out 0) (slice-null? outputs) (< (len outputs) (* n_out 24))
-                  (slice-null? out_nbytes) (< (len out_nbytes) (* n_out 8)))
+                  (slice-null? out_nbytes) (< (len out_nbytes) (* n_out 8))
+                  (slice-null? out_regs) (< (len out_regs) (* n_out 4))
+                  (slice-null? ops) (< (len ops) (* n_ops 552)))
             (return 0))
           (let ((j i64 0) (cnt i64 0))
             (while (< j n_out)
               (put-u64! ds (+ 425984 (* j 16)) (load-u64 outputs (* j 24)))
               (put-u64! ds (+ (+ 425984 (* j 16)) 8) (load-u64 out_nbytes (* j 8)))
-              (if (!= (at ds (+ 491520 j)) 0) (set! cnt (+ cnt 1)))
+              (let ((ri i64 (load-u32 out_regs (* j 4))) (ok i64 0))
+                (if (< ri n_ops) (set! ok (call-leaf w7dl_direct_op (load-u32 ops (* ri 552)))))
+                (put! ds (+ 491520 j) ok)
+                (set! cnt (+ cnt ok)))
               (set! j (+ j 1)))
             (return cnt))))
       (if (or (<= n_out 0) (slice-null? out_regs) (< (len out_regs) (* n_out 4))) (return 0))

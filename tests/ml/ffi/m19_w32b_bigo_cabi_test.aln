@@ -290,6 +290,11 @@
 (def- alloc! ((n int) (sz int) (what str)) -> int (!io !ffi)
   (let ((p (c-calloc n sz))) (check! (not (= p 0)) (cat "calloc " what)) p))
 
+;; DLPack interval and overlap planner leaves of ext/ml/kernels/rt_w7_dlpack_leaves.aln; slices are (address, bytes) pairs.
+(def-externs! "w7dl_"
+  (dlp-ranges-ov "ranges_overlap" (u64 u64 u64 u64) i64) (dlp-sort-merge "iv_sort_merge" (p i64 i64) i64)
+  (dlp-plan-cand "plan_candidates" (p i64 p i64 p i64 p i64) i64) (dlp-filter-refs "filter_refs" (p i64 p i64 p i64 p i64) i64))
+
 (def-externs! "alien_ml_"
   (ffi-create "ffi_create" (s i32) p) (ffi-gpu-create "ffi_gpu_create" (s i32 i32) p)
   (ffi-destroy "ffi_destroy" (p) i32) (ffi-rpc "ffi_rpc" (p p u64 p u64 p) i32)
@@ -373,12 +378,6 @@
   (wb-hsoc-set-launch (i32 i32) v) (wb-hsoc-call-flash (p i32 i32 i32 i32 p p u64) i32)
   (wb-hsoc-init-fp8-slot (p i32 i32 i64 u64 u32) v)
   (wb-hsoc-call-fp8 "hsoc_call_fp8_verb" (p p p p p p p p u64) i32)
-  (wb-dlp-iv-last "dlp_interval_last" (u64 u64) u64)
-  (wb-dlp-ranges-ov "dlp_ranges_overlap" (u64 u64 u64 u64) i32)
-  (wb-dlp-mark-ov "dlp_mark_overlapping" (p u64 p i32) v)
-  (wb-dlp-sort-iv "dlp_sort_intervals" (p u64) v)
-  (wb-dlp-merge-iv "dlp_merge_sorted" (p u64) u64)
-  (wb-dlp-bsearch-ov "dlp_bsearch_overlap" (p u64 u64 u64) i32)
   (wb-slot-set-cuda-ext (p i32 u64 u64) v)
   (wb-dlp-prearm "dlp_prearm_static" (p p i32 p p i32 p p) v)
   (wb-rt-st-set-slot "rt_state_set_slot_cuda" (p i32 u32 u64 u64) v)
@@ -828,107 +827,102 @@
     (let ((r (u64-rem x m)))
       (if (fixnump r) r (error "u64-rem-i64: remainder out of fixnum range")))))
 
-;; Checks whether [oa, oa+on) overlaps any interval in (arr-a, arr-n)[0..lim) skipping index skip.
-(def- dlp-any-range-ov? ((oa int) (on int) (arr-a int) (arr-n int) (lim i64) (skip i64)) -> bool !ffi
-  (any-range? (i lim) (and (not (fx= i skip)) (fx= (wb-dlp-ranges-ov oa on (u64@ arr-a i) (u64@ arr-n i)) 1))))
+;; Writes byte range (a, n) as entry i of the (base, nbytes) array rg.
+(def- set-rng! ((rg int) (i i64) (a int) (n int)) -> any !ffi
+  (u64! rg (fx* i 2) a) (u64! rg (fx+ (fx* i 2) 1) n))
 
-;; Brute-force O((ni+no)*no) oracle verifying dlp_mark_overlapping_outputs.
-(def- dlp-check-oracle! ((in-a int) (in-n int) (ni i64) (out-a int) (out-n int) (no i64) (got int)) -> bool !ffi
+;; Checks whether [oa, oa+on) overlaps any range of rg[0..lim) skipping index skip.
+(def- dlp-any-range-ov? ((oa int) (on int) (rg int) (lim i64) (skip i64)) -> bool !ffi
+  (any-range? (i lim) (and (not (fx= i skip)) (fx= (dlp-ranges-ov oa on (u64@ rg (fx* i 2)) (u64@ rg (fx+ (fx* i 2) 1))) 1))))
+
+;; Brute-force O((ni+no)*no) oracle of w7dl_plan_candidates: cm[j] survives iff output j is 256-byte aligned, non-empty and
+;; overlaps nothing.
+(def- dlp-check-oracle! ((ir int) (ni i64) (outr int) (no i64) (cm int)) -> bool !ffi
   (all-range? (j no)
-    (let* ((oa (u64@ out-a j)) (on (u64@ out-n j))
-           (ov (and (not (= oa 0)) (not (= on 0))
-                    (or (dlp-any-range-ov? oa on in-a in-n ni -1)
-                        (dlp-any-range-ov? oa on out-a out-n no j)))))
-      (eq (fx= (u8@ got j) 1) ov))))
+    (let* ((oa (u64@ outr (fx* j 2))) (on (u64@ outr (fx+ (fx* j 2) 1)))
+           (keep (and (not (= oa 0)) (= (u64-rem oa 256) 0) (not (= on 0))
+                      (not (dlp-any-range-ov? oa on ir ni -1)) (not (dlp-any-range-ov? oa on outr no j)))))
+      (eq (fx= (u8@ cm j) 1) keep))))
 
-;; Packs non-empty intervals from (arr-a, arr-n)[0..lim) into iv starting at slot c0.
-(def- dlp-pack-half! ((arr-a int) (arr-n int) (lim i64) (iv int) (c0 i64) (is-out bool)) -> i64 !ffi
-  (fold-range! (i lim (c i64) c0)
-    (let ((a (u64@ arr-a i)) (n (u64@ arr-n i)))
-      (if (and (not (= a 0)) (> n 0))
-        (progn (set-iv! iv c a (wb-dlp-iv-last a n) (if is-out i -1)) (fx+ c 1)) c))))
-
-;; Fills n random interval pairs (arr-a, arr-n) over domain dom via xorshift64.
-(def- dlp-fill-rand! ((arr-a int) (arr-n int) (n i64) (dom int) (seed int)) -> int !ffi
+;; Fills n random ranges over dom 256-byte units via xorshift64. Sizes are within 2 bytes of a multiple of 256, and so are bases
+;; (one output in 8 is unaligned, by a byte), so that ends often touch or share exactly one byte.
+(def- dlp-fill-rand! ((rg int) (n i64) (dom int) (seed int) (outs bool)) -> int !ffi
   (fold-range! (i n s seed)
-    (let ((r (xs64 s)))
-      (u64! arr-a i (if (= (u64-rem r 16) 0) 0 (+ 1024 (u64-rem r dom))))
-      (u64! arr-n i (if (= (u64-rem r 11) 0) 0 (+ 1 (u64-rem (u64-shr r 16) 64))))
+    (let* ((r (xs64 s)) (jit (- (u64-rem (u64-shr r 40) 4) 1))
+           (off (cond ((not outs) jit) ((= (u64-rem (u64-shr r 40) 8) 0) 1) (t 0))))
+      (set-rng! rg i (if (= (u64-rem r 16) 0) 0 (+ (* 256 (+ 1024 (u64-rem r dom))) off))
+                (if (= (u64-rem r 11) 0) 0 (+ (* 256 (+ 1 (u64-rem (u64-shr r 16) 8))) (- (u64-rem (u64-shr r 48) 4) 1))))
       r)))
 
-;; Runs 256 directed + randomized dlp_mark_overlapping_outputs equivalence cases vs brute oracle.
+;; Runs 256 directed + randomized w7dl_plan_candidates equivalence cases vs brute oracle.
 (def- dlp-test-256-overlap! ((rng0 int)) -> int (!io !ffi)
-  (let ((in0 (vec (vec 100 100) (vec 120 60) (vec 0 64) (vec 400 0)))
-        (out0 (vec (vec 200 100) (vec 299 51) (vec 400 100) (vec 100 1) (vec 400 0))))
-    (with-res! ((in-a :u64 64 "do_ia") (in-n :u64 64 "do_in") (out-a :u64 64 "do_oa")
-                (out-n :u64 64 "do_on") (iv :iv 128 "do_iv") (got :u8 64 "do_got"))
-      (fold-range! (tc 256 rng rng0)
-        (let* ((r1 (if (fx= tc 0) rng (xs64 rng))) (ni (if (fx= tc 0) 4 (u64-rem-i64 r1 65)))
-               (r2 (if (fx= tc 0) r1 (xs64 r1))) (no (if (fx= tc 0) 5 (u64-rem-i64 r2 65)))
-               (dom (if (fx= (fxand tc 1) 1) 256 4096))
-               (r3 (if (fx= tc 0)
-                     (progn
-                       (dotimes! (k 4) (u64! in-a k (at (at in0 k) 0)) (u64! in-n k (at (at in0 k) 1)))
-                       (dotimes! (k 5) (u64! out-a k (at (at out0 k) 0)) (u64! out-n k (at (at out0 k) 1))) r2)
-                     (dlp-fill-rand! out-a out-n no dom (dlp-fill-rand! in-a in-n ni dom r2))))
-               (niv (dlp-pack-half! out-a out-n no iv (dlp-pack-half! in-a in-n ni iv 0 nil) t)))
-          (wb-dlp-mark-ov iv niv got no)
-          (check! (dlp-check-oracle! in-a in-n ni out-a out-n no got)
-                  "w32b dlpack bigo: randomized overlap case mismatch vs oracle")
-          (if (fx= tc 0)
-            (check! (and (fx= (u8@ got 0) 1) (fx= (u8@ got 1) 1) (fx= (u8@ got 2) 0)
-                         (fx= (u8@ got 3) 1) (fx= (u8@ got 4) 0))
-                    "w32b dlpack bigo: directed edge cases")
-            nil)
-          r3)))))
+  (with-res! ((ir :u64 128 "do_ir") (outr :u64 128 "do_or") (iv :iv 128 "do_iv") (cm :u8 64 "do_cm"))
+    (fold-range! (tc 256 rng rng0)
+      (let* ((r1 (if (fx= tc 0) rng (xs64 rng))) (ni (if (fx= tc 0) 4 (u64-rem-i64 r1 65)))
+             (r2 (if (fx= tc 0) r1 (xs64 r1))) (no (if (fx= tc 0) 5 (u64-rem-i64 r2 65)))
+             (dom (if (fx= (fxand tc 1) 1) 256 4096))
+             (r3 (if (fx= tc 0)
+                   (progn
+                     (set-rows! set-rng! ir (0 25600 25600) (1 30720 15360) (2 0 16384) (3 102400 0))
+                     (set-rows! set-rng! outr (0 51200 25600) (1 76544 13056) (2 102400 25600) (3 25600 256) (4 102400 0)) r2)
+                   (dlp-fill-rand! outr no dom (dlp-fill-rand! ir ni dom r2 nil) t))))
+        (wb-memset cm 1 64)
+        (dlp-plan-cand ir (fx* ni 16) outr (fx* no 16) cm no iv (fx* 128 24))
+        (check! (dlp-check-oracle! ir ni outr no cm) "w32b dlpack bigo: randomized overlap case mismatch vs oracle")
+        (if (fx= tc 0)
+          (check! (and (fx= (u8@ cm 0) 0) (fx= (u8@ cm 1) 0) (fx= (u8@ cm 2) 1) (fx= (u8@ cm 3) 0) (fx= (u8@ cm 4) 0))
+                  "w32b dlpack bigo: directed edge cases")
+          nil)
+        r3))))
 
-;; Runs 4096+4096 scale overlap test and 1-byte tail overlap injection.
+;; Runs 4096+4096 scale overlap test (reverse disjoint, then the last input reaching one byte into the last output).
 (def- dlp-test-4096-scale! () -> bool (!io !ffi)
   (let ((n 4096) (p33 8589934592) (p34 17179869184))
-    (with-res! ((biv :iv 8192 "do_biv") (bhit :u8 4096 "do_bhit"))
-      (let ((fill! (lambda ((inj bool)) -> any
+    (with-res! ((ir :u64 8192 "do_bir") (outr :u64 8192 "do_bor") (biv :iv 8192 "do_biv") (cm :u8 4096 "do_bcm"))
+      (let ((plan! (lambda ((inj bool)) -> any
                      (dotimes! (i n)
-                       (let* ((k (if inj i (fx- (fx- n 1) i))) (ib (+ p33 (* k 4096)))
-                              (ob (if (and inj (fx= i (fx- n 1))) (+ p33 4095) (+ p34 (* k 4096)))))
-                         (set-iv! biv i ib (wb-dlp-iv-last ib 4096) -1)
-                         (set-iv! biv (fx+ n i) ob (wb-dlp-iv-last ob 4096) i))))))
-        (fill! nil)
-        (let* ((t0 (wb-mono-ns)) (_m (wb-dlp-mark-ov biv 8192 bhit n))
-               (ms (elapsed-ms t0 (wb-mono-ns))) (any-hit (sum-u8-buf bhit 0 n 0)))
-          (fill! t) (wb-dlp-mark-ov biv 8192 bhit n)
-          (let ((hcnt (sum-u8-buf bhit 0 n 0)))
-            (print (cat "[INFO] w32b dlpack bigo: 4096 in + 4096 out sweep elapsed=" (str ms) " ms"))
-            (check! (and (fx= any-hit 0) (fx= hcnt 1) (fx= (u8@ bhit (fx- n 1)) 1))
-                    "w32b dlpack bigo: 4096 in + 4096 out exact disjoint & single-byte overlap detection"))))
+                       (let ((k (if inj i (fx- (fx- n 1) i))) (last (and inj (fx= i (fx- n 1)))))
+                         (set-rng! ir i (+ p33 (* k 4096)) (if last 4097 4096))
+                         (set-rng! outr i (if last (+ p33 (* n 4096)) (+ p34 (* k 4096))) 4096)))
+                     (wb-memset cm 1 n)
+                     (let ((t0 (wb-mono-ns)))
+                       (dlp-plan-cand ir (fx* n 16) outr (fx* n 16) cm n biv (fx* 8192 24)) (elapsed-ms t0 (wb-mono-ns))))))
+        (let* ((ms (plan! nil)) (kept (sum-u8-buf cm 0 n 0)))
+          (plan! t)
+          (print (cat "[INFO] w32b dlpack bigo: 4096 in + 4096 out sweep elapsed=" (str ms) " ms"))
+          (check! (and (fx= kept n) (fx= (sum-u8-buf cm 0 n 0) (fx- n 1)) (fx= (u8@ cm (fx- n 1)) 0))
+                  "w32b dlpack bigo: 4096 in + 4096 out exact disjoint & single-byte overlap detection")))
       t)))
 
-;; Tests dlp_merge_sorted_intervals + dlp_ranges_bsearch_overlap (UINT64_MAX boundary + 256 random cases).
+;; 1 when byte range (a, n) touches one of the m merged intervals; rg is scratch for one range, mask and interval.
+(def- dlp-hit ((iv int) (m i64) (rg int) (a int) (n int)) -> i64 !ffi
+  (set-rng! rg 0 a n) (ffi-write-u8 rg 16 1)
+  (fx- 1 (dlp-filter-refs rg 16 (+ rg 16) 1 iv (fx* m 24) (+ rg 24) 24)))
+
+;; Tests interval merging and the reference filter's search (UINT64_MAX boundary + 256 random cases).
 (def- dlp-test-merge-bsearch! ((rng0 int)) -> int (!io !ffi)
   (let ((um (umax)))
-    (with-res! ((iv :iv 64 "dm_iv") (in-a :u64 64 "dm_ia") (in-n :u64 64 "dm_in"))
+    (with-res! ((iv :iv 64 "dm_iv") (rg :u64 6 "dm_rg") (ir :u64 128 "dm_ir"))
       (set-rows! set-iv! iv (0 100 199 -1) (1 200 299 -1) (2 150 180 -1)
                  (3 (u64- um 10) (u64- um 2) -1) (4 (u64- um 2) um -1))
-      (wb-dlp-sort-iv iv 5)
-      (let ((em (wb-dlp-merge-iv iv 5)))
+      (let ((em (dlp-sort-merge iv (fx* 5 24) 5)))
         (check! (and (= em 3) (u64-eqs? iv (0 100) (1 199) (3 200) (4 299))
                      (u64= (u64@ iv 6) (u64- um 10)) (u64= (u64@ iv 7) um)
-                     (fx= (wb-dlp-bsearch-ov iv em 1 99) 0) (fx= (wb-dlp-bsearch-ov iv em 99 100) 1)
-                     (fx= (wb-dlp-bsearch-ov iv em 199 200) 1) (fx= (wb-dlp-bsearch-ov iv em 300 (u64- um 11)) 0)
-                     (fx= (wb-dlp-bsearch-ov iv em um um) 1) (fx= (wb-dlp-bsearch-ov iv 0 100 200) 0))
+                     (fx= (dlp-hit iv em rg 1 99) 0) (fx= (dlp-hit iv em rg 99 2) 1)
+                     (fx= (dlp-hit iv em rg 199 2) 1) (fx= (dlp-hit iv em rg 300 (u64- um 310)) 0)
+                     (fx= (dlp-hit iv em rg um 1) 1) (fx= (dlp-hit iv 0 rg 100 101) 0))
                 "w32b dlpack bigo: merge_sorted + bsearch_overlap UINT64_MAX edges"))
       (fold-range! (tc 256 rng rng0)
         (let* ((r1 (xs64 rng)) (n (u64-rem-i64 r1 65))
                (r2 (fold-range! (i n s r1)
                      (let* ((r (xs64 s)) (a (+ 1024 (u64-rem r 512))) (ln (+ 1 (u64-rem (u64-shr r 16) 64))))
-                       (u64! in-a i a) (u64! in-n i ln) (set-iv! iv i a (wb-dlp-iv-last a ln) -1) r))))
-          (wb-dlp-sort-iv iv n)
-          (let ((m (wb-dlp-merge-iv iv n)))
-            (fold-range! (q 32 s r2)
-              (let* ((r (xs64 s)) (qa (+ 1000 (u64-rem r 600))) (qn (+ 1 (u64-rem (u64-shr r 16) 80))))
-                (check! (eq (fx= (wb-dlp-bsearch-ov iv m qa (wb-dlp-iv-last qa qn)) 1)
-                            (dlp-any-range-ov? qa qn in-a in-n n -1))
-                        "w32b dlpack bigo: bsearch random oracle mismatch")
-                r))))))))
+                       (set-rng! ir i a ln) (set-iv! iv i a (+ a (- ln 1)) -1) r)))
+               (m (dlp-sort-merge iv (fx* n 24) n)))
+          (fold-range! (q 32 s r2)
+            (let* ((r (xs64 s)) (qa (+ 1000 (u64-rem r 600))) (qn (+ 1 (u64-rem (u64-shr r 16) 80))))
+              (check! (eq (fx= (dlp-hit iv m rg qa qn) 1) (dlp-any-range-ov? qa qn ir n -1))
+                      "w32b dlpack bigo: bsearch random oracle mismatch")
+              r)))))))
 
 ;; Tests dlp_prearm_static_inputs at 4096+4096 and sparse 1+4096.
 (def- dlp-test-prearm-static! () -> bool (!io !ffi)
@@ -1061,6 +1055,45 @@
               "w32b dlpack bigo: dlp_ref_gen wraparound clears stale seen marks")
       t)))
 
+;; Patch targets of three disjoint reused outputs (the third at base + 3072 + skew) for patchable flags f1..f3 after one input
+;; flag; true when exactly the outputs in want (bits 0..2) are patched.
+(def- reuse-flags? ((pst int) (ppl int) (pcg int) (in-p int) (base int) (skew i64) (f1 i64) (f2 i64) (f3 i64) (want i64)) -> bool (!io !ffi)
+  (with-res! ((okm :u8 4 "rf_ok") (sl :free (wb-slots-alloc 3)) (sp :u64 3 "rf_sp") (pa :u64 3 "rf_pa") (co :u64 3 "rf_co")
+              (a2 :let (+ base 3072 skew)))
+    (ffi-write-u8 okm 1 f1) (ffi-write-u8 okm 2 f2) (ffi-write-u8 okm 3 f3)
+    (wb-cgp-set-nbok pcg 4 okm) (wb-plan-bind-cgp ppl pcg 1 3)
+    (set-slot-ref! sl sp 0 (+ base 1024) 256) (set-slot-ref! sl sp 1 (+ base 2048) 256) (set-slot-ref! sl sp 2 a2 256)
+    (wb-plan-reuse-dsts pst ppl in-p 1 sp pa co)
+    (and (u64-eqs? pa (0 (if (fx= (fxand want 1) 0) 0 (+ base 1024))) (1 (if (fx= (fxand want 2) 0) 0 (+ base 2048)))
+                   (2 (if (fx= (fxand want 4) 0) 0 a2)))
+         (u64-eqs? co (0 (+ base 1024)) (2 a2)))))
+
+;; Plans two 256-aligned outputs [base + o0, + n0) and [base + 8192, + 256) against one input [base + 4352, + in-n) as patch
+;; targets and as reused outputs. True when both plans patch the second output, patch the first iff keep, and query the driver (4
+;; calls per buffer) only for the outputs they keep.
+(def- edge-plan? ((pst int) (ppl int) (pcg int) (base int) (in-n i64) (o0 i64) (n0 i64) (keep bool)) -> bool (!io !ffi)
+  (with-res! ((okm :u8 3 "ep_ok") (is :free (wb-slots-alloc 1)) (os :free (wb-slots-alloc 2)) (ip :u64 1 "ep_ip") (op :u64 2 "ep_op")
+              (oa :iv 2 "ep_oa") (nb :u64 2 "ep_nb") (pa :u64 2 "ep_pa") (co :u64 2 "ep_co")
+              (a0 :let (+ base o0)) (a1 :let (+ base 8192)) (calls :let (if keep 8 4)))
+    (wb-memset okm 1 3) (wb-pa-cfg base 65536) (wb-cgp-set-nbok pcg 3 okm) (wb-plan-bind-cgp ppl pcg 1 2)
+    (set-slot-ref! is ip 0 (+ base 4352) in-n) (set-slot-ref! os op 0 a0 n0) (set-slot-ref! os op 1 a1 256)
+    (set-rows! set-ptr-arg! oa (0 a0 n0 9 0) (1 a1 256 9 0)) (u64! nb 0 n0) (u64! nb 1 256)
+    (wb-pa-reset)
+    (let* ((d (wb-dlp-cg-patch pst ppl 1 ip 2 oa nb))
+           (d-ok (and (not (= d 0)) (u64-eqs? d (0 (if keep a0 0)) (1 a1)) (= (wb-pa-calls) calls))))
+      (wb-pa-reset)
+      (wb-plan-reuse-dsts pst ppl ip 1 op pa co)
+      (and d-ok (u64-eqs? pa (0 (if keep a0 0)) (1 a1)) (= (wb-pa-calls) calls) (= (u64@ co 0) a0)))))
+
+;; One shared byte at either end of the input rejects an output without a driver query; touching ranges are disjoint.
+(def- dlp-test-edges! ((pst int) (ppl int) (pcg int) (base int)) -> bool (!io !ffi)
+  (check-all!
+    ((and (edge-plan? pst ppl pcg base 256 4096 257 nil) (edge-plan? pst ppl pcg base 256 4096 256 t))
+     "w32b dlpack bigo: an output ending on the first input byte is staged, one ending before it is patched")
+    ((and (edge-plan? pst ppl pcg base 257 4608 256 nil) (edge-plan? pst ppl pcg base 256 4608 256 t))
+     "w32b dlpack bigo: an output starting on the last input byte is staged, one starting after it is patched"))
+  t)
+
 ;; Tests whitebox reuse_dsts overlap matrix, 8193-ref OOM/heap-growth (dlp+reuse), and n_out=2 dup rejection.
 (def- dlp-test-wb-reuse-and-8k! ((pst int) (ppl int) (pcg int) (in-p int) (base int)) -> bool (!io !ffi)
   (let ((ref-base (+ base 16777216)) (n-refs 8193) (n-ops 1025))
@@ -1077,6 +1110,10 @@
       (wb-plan-reuse-dsts pst ppl in-p 1 rpm rpam rcom)
       (check! (and (= (u64@ rpam 0) 0) (= (u64@ rcom 0) base))
               "w32b dlpack bigo: L1a reuse_dsts n_cand=1 input overlap")
+      (check! (and (reuse-flags? pst ppl pcg in-p base 0 1 1 0 3) (reuse-flags? pst ppl pcg in-p base 0 0 0 1 4)
+                   (reuse-flags? pst ppl pcg in-p base 0 0 1 1 6) (reuse-flags? pst ppl pcg in-p base 4 0 0 1 0)
+                   (reuse-flags? pst ppl pcg in-p base 4 1 0 1 1))
+              "w32b dlpack bigo: reuse_dsts patchable flags follow the inputs and unaligned outputs stay staged")
       (wb-rt-st-set-slot pst 1 1 ref-base 256)
       (wb-plan-op-ref ops 0 0 (wb-make-handle 1 1)) (wb-plan-set-ops ppl ops 1)
       (wb-memset okm 1 7) (u8! okm 7 0) (wb-cgp-set-nbok pcg 8 okm) (wb-plan-bind-cgp ppl pcg 1 7)
@@ -1128,6 +1165,7 @@
                 (pcg :free (wb-cgp-pa-new 0 0)) (in-s :free (wb-slots-alloc 1)) (in-p :u64 1 "wb_inp"))
       (set-slot-ref! in-s in-p 0 base 256)
       (dlp-test-cg-patch-basic! pst ppl pcg in-p base)
+      (dlp-test-edges! pst ppl pcg base)
       (dlp-test-ok-filter-and-wrap! pst ppl pcg in-p base)
       (dlp-test-wb-reuse-and-8k! pst ppl pcg in-p base))
     t))
