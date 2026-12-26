@@ -444,7 +444,7 @@
   ;; Copy the production library, checkers and committed Lean files into the disposable base snapshot.
   (def- copy-base ((root str) (tmp str) (suite LeanSuite)) -> bool (!fs !exec)
     (let* ((script (cat "set -e; cd \"$1\"; mkdir -p \"$2/base/lib\" \"$2/base/bench/verify\" \"$2/case\" \"$2/olean\"; "
-                        "cp lib/*.aln \"$2/base/lib/\"; cp -R lib/db lib/db_mobile lib/TOPIC-FOLDERS \"$2/base/lib/\"; "
+                        "cp lib/*.aln \"$2/base/lib/\"; cp -R lib/db lib/db_mobile lib/devtools lib/TOPIC-FOLDERS \"$2/base/lib/\"; "
                         "for d in lib/*_mods; do if [ -d \"$d\" ]; then cp -R \"$d\" \"$2/base/lib/\"; fi; done; "
                         "cp bench/verify/*.aln bench/verify/Alien*.lean \"$2/base/bench/verify/\"; "
                         "cp -R \"bench/verify/$3\" \"$2/base/bench/verify/\"; ln -s \"$1/build\" \"$2/base/build\""))

@@ -890,8 +890,14 @@
     "    (rc-rej \"R7-PB-L1-nonlbl-entry\" (tx-cert air-id m1 '((\"xfn_1\" 1 0 0 ((1 0 7) (21))))))"
     "    (rc-rej \"R7-PA-L1-unterminated\" (tx-cert air-id m1 '((\"xfn_1\" 1 0 0 ((0 \"xfn_1\") (1 0 7)))))) 0))"))
 
-;; Prepare scratch TCB tree `tcb-d` for R7/R8 import-closure mutation checks.
-(def- setup-scratch-tcb-tree ((root str) (tcb-d str)) -> str (!exec !try)
+;; The unmodified scratch TCB tree has to pass the closure check, or a rejection after a planted fault proves nothing.
+(def- require-clean-tcb ((sc-tv str) (tag str)) -> bool (!io !exec !try)
+  (expect-cmd-rc (list sc-tv "--check-tcb-closure" "--strict") 0 (cat "[POS " tag "-clean] unmodified TCB copy accepted exit 0")
+    (cat tag ": the unmodified TCB copy was rejected, so its faults prove nothing")))
+
+;; Prepare scratch TCB tree `tcb-d` for the import-closure mutation checks of round `tag`: tools, checkers, root library
+;; modules, the shared lookup, the marker and every topic folder. Requires the tree to pass before anything is planted.
+(def- setup-scratch-tcb-tree ((root str) (tcb-d str) (tag str)) -> str (!io !exec !try)
   (let ((alien-tv (sh/path-join root "build/alien-tv")))
     (sh/exec-cmd (list "mkdir" "-p" (sh/path-join tcb-d "build") (sh/path-join tcb-d "tools/tv")
                        (sh/path-join tcb-d "bench/verify/tv") (sh/path-join tcb-d "lib")) "")
@@ -901,15 +907,16 @@
                        (sh/path-join tcb-d "bench/verify/tv/TvCompose.lean")) "")
     (sh/exec-cmd (list "sh" "-c"
       (cat "cp " root "/tools/tv/*.aln " tcb-d "/tools/tv/ && cp " root "/bench/verify/*.aln " tcb-d "/bench/verify/ && "
-           "cp " root "/lib/*.aln " tcb-d "/lib/ && mkdir " tcb-d "/lib/devtools && "
-           "cp " root "/lib/devtools/mod_path.aln " tcb-d "/lib/devtools/")) "")
+           "cp " root "/lib/*.aln " tcb-d "/lib/ && cp -R " root "/lib/devtools " root "/lib/TOPIC-FOLDERS " tcb-d "/lib/ && "
+           "for d in " root "/lib/*_mods; do if [ -d \"$d\" ]; then cp -R \"$d\" " tcb-d "/lib/ || exit 1; fi; done")) "")
+    (require-clean-tcb (sh/path-join tcb-d "build/alien-tv") tag)
     (sh/path-join tcb-d "build/alien-tv")))
 
 ;; Round 7 regressions: scratch TCB multiline/same-line imports, converter+Lean kills, and R7-L4 positives.
 (def- run-round7-regressions ((root str) (td str) (lean-bin str) (olean-d str)) -> bool (!io !fs !exec !try)
   (let* ((alien-tv (sh/path-join root "build/alien-tv"))
          ;; 1. R7-PC-M1 / R7-PA-L2: multiline `(import\n  ...)` and same-line 2nd `(import ...)` in scratch TCB tree!
-         (tcb-d (sh/path-join td "r7_tcb")) (sc-tv (setup-scratch-tcb-tree root tcb-d))
+         (tcb-d (sh/path-join td "r7_tcb")) (sc-tv (setup-scratch-tcb-tree root tcb-d "R7-M1"))
          (rv-p (sh/path-join tcb-d "bench/verify/run_verify.aln")) (rv-orig (read-file rv-p))
          (_c1 (check-tcb-import sc-tv rv-p rv-orig "\n(import\n  r7_probe_mod)\n"
                 "[KILL R7-M1-ml-unres] multiline unresolved (import\\n  ...) rejected exit 1" "R7-M1 multiline unresolved escaped"))
@@ -1010,6 +1017,8 @@
         ;; 4. R8-PC-M2: strict AST import tail validation in scratch TCB tree!
         (let ((tcb-d (sh/path-join td "r7_tcb"))
               (rv-orig (read-file (sh/path-join root "bench/verify/run_verify.aln"))))
+          (write-file (sh/path-join tcb-d "bench/verify/run_verify.aln") rv-orig)
+          (require-clean-tcb (sh/path-join tcb-d "build/alien-tv") "R8-PC-M2")
           (table-calls! check-tcb-import
             ((sh/path-join tcb-d "build/alien-tv") (sh/path-join tcb-d "bench/verify/run_verify.aln") rv-orig)
             ("\n(import str :as)\n" "[KILL R8-PC-M2a-miss-as] missing :as operand rejected exit 1" "R8-PC-M2a escaped")
@@ -1105,7 +1114,7 @@
                     "accepted 0x9b (baseline Wasm 2.0 SIMD128 allowlist; excludes Relaxed SIMD >= 0x100)"))
         (error "R9-PC-H1 SIMD128 allowlist check failed"))
       ;; 2. R9-PC-M1: TCB closure rejects symlink `lib/str.aln -> src/str.aln`!
-      (let ((sym-tv (setup-scratch-tcb-tree root sym-repo)))
+      (let ((sym-tv (setup-scratch-tcb-tree root sym-repo "R9-PC-M1")))
         (sh/exec-cmd (list "sh" "-c"
           (cat "mkdir -p '" sym-repo "/src' && cp '" sym-repo "/lib/str.aln' '" sym-repo "/src/str.aln' && "
                "rm -f '" sym-repo "/lib/str.aln' && ln -s ../src/str.aln '" sym-repo "/lib/str.aln'")) "")
