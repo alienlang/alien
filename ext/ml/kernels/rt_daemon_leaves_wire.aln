@@ -2,6 +2,7 @@
 ;;;   Wire framing, control-byte sanitization, whitespace tokenization, V1 header parsing, CSV i64 parsing,
 ;;;   hex codecs, 36-bucket host pool sizing, recv-buffer line scanning, CLI flags, and compact reply formatters.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: digits format
 
 ;; Shared fixed-width flat struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt.c).
 (def xa-w7w-layout-src ()
@@ -54,23 +55,8 @@
 
     ;; Formats unsigned 64-bit v in decimal at dst[pos..); requires >= 20 bytes remaining. Returns new pos or -1.
     (def- w7w_fmt_u64_at ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
-      (if (or (< pos 0) (> (+ pos 20) (len dst))) (return -1))
-      (let ((cur i64 v) (cnt i64 0))
-        (while (= 1 1)
-          (let* ((q i64 (shr (umulh cur -3689348814741910323) 3))
-                 (r i64 (- cur (* q 10))))
-            (put! dst (+ pos cnt) (+ 48 r))
-            (set! cnt (+ cnt 1))
-            (set! cur q)
-            (if (= cur 0) (break))))
-        (let ((lo i64 0) (hi i64 (- cnt 1)))
-          (while (< lo hi)
-            (let ((a i64 (at dst (+ pos lo))) (b i64 (at dst (+ pos hi))))
-              (put! dst (+ pos lo) b)
-              (put! dst (+ pos hi) a))
-            (set! lo (+ lo 1))
-            (set! hi (- hi 1))))
-        (return (+ pos cnt))))
+      (if (or (< pos 0) (< (len dst) 20) (> pos (- (len dst) 20))) (return -1))
+      (return (+ pos (call-leaf ml_fmt_u64_at dst pos v))))
 
     ;; Formats signed 64-bit v in decimal at dst[pos..); handles INT64_MIN safely. Returns new pos or -1.
     (def- w7w_fmt_i64_at ((dst (slice u8 mut)) (pos i64) (v i64)) -> i64
@@ -94,18 +80,9 @@
 
     ;; Parses strict unsigned 64-bit decimal in s[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
     (def- w7w_parse_u64_span ((s (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
-      (if (or (< off 0) (<= n 0) (> (+ off n) (len s)) (< out_off 0) (> (+ out_off 8) (len out))) (return 0))
-      (let ((i i64 0) (v i64 0))
-        (while (< i n)
-          (let ((d i64 (- (at s (+ off i)) 48)))
-            (if (or (< d 0) (> d 9)) (return 0))
-            (if (or (u> v 1844674407370955161)
-                    (and (= v 1844674407370955161) (> d 5)))
-              (return 0))
-            (set! v (+ (* v 10) d)))
-          (set! i (+ i 1)))
-        (put-u64! out out_off v)
-        (return 1)))
+      (if (or (< out_off 0) (< (len out) 8) (> out_off (- (len out) 8))) (return 0))
+      (slice-sub o out out_off 8)
+      (return (call-leaf ml_parse_u64_span s off n o)))
 
     ;; Appends RtDtype name ("f32".."u8", else "unknown") at dst[pos..); returns new pos or -1.
     (def- w7w_put_dtype ((dst (slice u8 mut)) (pos i64) (dt i64)) -> i64
@@ -136,6 +113,15 @@
     (def- w7rt_wire_is_clean ((src (slice u8))) -> i64
       (if (!= (call-leaf w7w_bad_sl src) 0) (return -1))
       (let ((i i64 0) (n i64 (len src)))
+        ;; Eight bytes at a time: any lane below 0x20, or equal to 0x7f, sets a high lane bit.
+        (while (<= (+ i 8) n)
+          (let* ((x i64 (load-u64 src i)) (d i64 (bit-xor x 9187201950435737471)))
+            (if (!= (bit-and (bit-or (bit-and (- x 2314885530818453536) (bit-not x))
+                                     (bit-and (- d 72340172838076673) (bit-not d)))
+                             -9187201950435737472)
+                    0)
+              (return 0)))
+          (set! i (+ i 8)))
         (while (< i n)
           (let ((c i64 (at src i)))
             (if (or (< c 32) (= c 127)) (return 0)))
@@ -226,23 +212,33 @@
 ;; Whitespace tokenizer, V1 header parser, i64 CSV parser, hex codecs, and recv-line framing.
 (def xa-w7w-parse-src ()
   '(
-    ;; Splits buf in-place on ' ' and '\t' (up to NUL or len(buf)), writing NUL terminators and u32 token offsets
-    ;; into offs[0..max_toks*4). Returns token count (0..max_toks), or -1 on overflow / hostile input.
-    (def w7rt_split_ws ((buf (slice u8 mut)) (offs (slice u8 mut)) (max_toks i64)) -> i64
-      (if (or (!= (call-leaf w7w_bad_sl buf) 0) (!= (call-leaf w7w_bad_sl offs) 0)
-              (< max_toks 0) (> max_toks 1073741823) (< (len offs) (shl max_toks 2)))
+    ;; Splits buf in-place on ' ' and '\t' (up to NUL or len(buf)), writing NUL terminators and one u64
+    ;; (offset << 32) | length entry per token into meta[0..max_toks*8): the token table every request parser
+    ;; leaf reads, so callers never measure or copy tokens again.
+    ;; Returns token count (0..max_toks), or -1 on overflow / hostile input.
+    (def w7rt_split_ws ((buf (slice u8 mut)) (meta (slice u8 mut)) (max_toks i64)) -> i64
+      (if (or (!= (call-leaf w7w_bad_sl buf) 0) (!= (call-leaf w7w_bad_sl meta) 0) (> (len buf) 4294967295)
+              (< max_toks 0) (> max_toks 1073741823) (< (len meta) (shl max_toks 3)))
         (return -1))
       (let ((blen i64 (len buf)) (i i64 0) (n i64 0))
         (while (< i blen)
-          (while (and (< i blen) (or (= (at buf i) 32) (= (at buf i) 9))) (set! i (+ i 1)))
-          (if (or (>= i blen) (= (at buf i) 0)) (break))
+          (let ((c i64 (at buf i)))
+            (if (or (= c 32) (= c 9)) (progn (set! i (+ i 1)) (continue)))
+            (if (= c 0) (break)))
           (if (= n max_toks) (return -1))
-          (put-u32! offs (shl n 2) (bit-and i 4294967295))
+          (let ((st i64 i))
+            ;; Skip to the first byte below 33 (SWAR); the scalar loop then accepts only NUL, tab or space.
+            (while (<= (+ i 8) blen)
+              (let* ((x i64 (load-u64 buf i))
+                     (m i64 (bit-and (bit-and (- x 2387225703656530209) (bit-not x)) -9187201950435737472)))
+                (if (!= m 0) (progn (set! i (+ i (shr (ctz m) 3))) (break))))
+              (set! i (+ i 8)))
+            (while (< i blen)
+              (let ((c i64 (at buf i)))
+                (if (and (<= c 32) (or (= c 0) (= c 32) (= c 9))) (break)))
+              (set! i (+ i 1)))
+            (put-u64! meta (shl n 3) (bit-or (shl st 32) (- i st))))
           (set! n (+ n 1))
-          (while (< i blen)
-            (let ((c i64 (at buf i)))
-              (if (or (= c 0) (= c 32) (= c 9)) (break)))
-            (set! i (+ i 1)))
           (if (< i blen)
             (let ((c i64 (at buf i)))
               (if (= c 0) (break))
@@ -585,7 +581,6 @@
       (if (or (!= (call-leaf w7w_bad_sl dst) 0) (!= (call-leaf w7w_bad_sl vals) 0)
               (< count 0) (> count 4096) (< (len vals) (shl count 3)) (< (len dst) 1))
         (return -1))
-      (local-buf tmp 20)
       (let ((p i64 0) (i i64 0) (cap i64 (len dst)))
         (while (< i count)
           (if (> i 0)
@@ -593,13 +588,22 @@
               (if (>= (+ p 1) cap) (return -1))
               (put! dst p 32)
               (set! p (+ p 1))))
-          (let ((dlen i64 (call-leaf w7w_fmt_u64_at tmp 0 (load-u64 vals (shl i 3)))))
-            (if (or (< dlen 0) (>= (+ p dlen) cap)) (return -1))
-            (let ((j i64 0))
-              (while (< j dlen)
-                (put! dst (+ p j) (at tmp j))
-                (set! j (+ j 1))))
-            (set! p (+ p dlen)))
+          (let ((v i64 (load-u64 vals (shl i 3))))
+            (if (> (- cap p) 20)
+              (set! p (+ p (call-leaf ml_fmt_u64_at dst p v)))
+              ;; Under 21 bytes left: count the digits, then write them backwards only if they and the NUL fit.
+              (let ((q i64 v) (e i64 (+ p 1)))
+                (while (u> q 9)
+                  (set! q (shr (umulh q -3689348814741910323) 3))
+                  (set! e (+ e 1)))
+                (if (>= e cap) (return -1))
+                (let ((w i64 e))
+                  (while (> w p)
+                    (let ((q10 i64 (shr (umulh v -3689348814741910323) 3)))
+                      (set! w (- w 1))
+                      (put! dst w (+ 48 (- v (* q10 10))))
+                      (set! v q10))))
+                (set! p e))))
           (set! i (+ i 1)))
         (put! dst p 0)
         (return p)))))

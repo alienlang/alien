@@ -3,6 +3,7 @@
 ;;;   O(k) expiry bucketing & peak-live accounting, multi-tensor GRAD_NORM/EMB_BAG/RWAD descriptor & validation,
 ;;;   O(n) LSB radix overlap/alias span verifier, VIEW bounds, and the Plan mmap cache.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: digits
 
 ;; Shared fixed-width flat struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt.c).
 (def xa-w7b-layout-src ()
@@ -45,22 +46,13 @@
 
     ;; Parses strict unsigned 64-bit decimal in s[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
     (def- w7b_parse_u64 ((s (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
-      (if (or (< off 0) (<= n 0) (> (+ off n) (len s)) (< out_off 0) (> (+ out_off 8) (len out))) (return 0))
-      (let ((i i64 0) (v i64 0))
-        (while (< i n)
-          (let ((d i64 (- (at s (+ off i)) 48)))
-            (if (or (< d 0) (> d 9)) (return 0))
-            (if (or (u> v 1844674407370955161)
-                    (and (= v 1844674407370955161) (> d 5)))
-              (return 0))
-            (set! v (+ (* v 10) d)))
-          (set! i (+ i 1)))
-        (put-u64! out out_off v)
-        (return 1)))
+      (if (or (< out_off 0) (< (len out) 8) (> out_off (- (len out) 8))) (return 0))
+      (slice-sub o out out_off 8)
+      (return (call-leaf ml_parse_u64_span s off n o)))
 
     ;; Parses strict signed 64-bit decimal in s[off..off+n) into out[out_off..out_off+8); returns 1 ok / 0 fail.
     (def- w7b_parse_i64 ((s (slice u8)) (off i64) (n i64) (out (slice u8 mut)) (out_off i64)) -> i64
-      (if (or (< off 0) (<= n 0) (> (+ off n) (len s)) (< out_off 0) (> (+ out_off 8) (len out))) (return 0))
+      (if (or (< off 0) (<= n 0) (> n (- (len s) off)) (< out_off 0) (< (len out) 8) (> out_off (- (len out) 8))) (return 0))
       (let* ((neg i64 (if (= (at s off) 45) 1 0))
              (ok i64 (call-leaf w7b_parse_u64 s (+ off neg) (- n neg) out out_off)))
         (if (= ok 0) (return 0))
@@ -142,14 +134,32 @@
       (let ((rlen i64 (len raw)))
         (if (= allow_semi 0)
           (let ((i i64 0))
+            (while (<= (+ i 8) rlen)
+              ;; (v - 0x01..) & ~v & 0x80.. is nonzero iff v has a zero byte: test for NUL and for CR.
+              (let* ((x i64 (load-u64 raw i)) (r i64 (bit-xor x 940422246894996749)))
+                (if (!= (bit-and (bit-or (bit-and (- x 72340172838076673) (bit-not x)) (bit-and (- r 72340172838076673) (bit-not r)))
+                                 -9187201950435737472)
+                        0)
+                  (return -2)))
+              (set! i (+ i 8)))
             (while (< i rlen)
               (let ((c i64 (at raw i)))
                 (if (or (= c 0) (= c 13)) (return -2)))
               (set! i (+ i 1)))))
-        (let ((p i64 0) (nlines i64 0))
+        ;; alt repeats ';' in every lane when it separates lines, else '\n' (already covered by the control test).
+        (let ((p i64 0) (nlines i64 0) (alt i64 (if (!= allow_semi 0) 4268070197446523707 723401728380766730)))
           (while (and (< p rlen) (< nlines max_lines))
             (if (and (!= allow_semi 0) (= (at raw p) 0)) (break))
             (let ((st i64 p))
+              (while (<= (+ p 8) rlen)
+                ;; The lowest set lane bit marks the first byte below 16 (NUL, '\n' or a control byte that the
+                ;; scalar loops step over) or the first ';'.
+                (let* ((x i64 (load-u64 raw p)) (a i64 (bit-xor x alt))
+                       (m i64 (bit-and (bit-or (bit-and (- x 1157442765409226768) (bit-not x))
+                                               (bit-and (- a 72340172838076673) (bit-not a)))
+                                       -9187201950435737472)))
+                  (if (!= m 0) (progn (set! p (+ p (shr (ctz m) 3))) (break))))
+                (set! p (+ p 8)))
               (if (!= allow_semi 0)
                 (while (and (< p rlen) (!= (at raw p) 0) (!= (at raw p) 59) (!= (at raw p) 10)) (set! p (+ p 1)))
                 (while (and (< p rlen) (!= (at raw p) 10)) (set! p (+ p 1))))
@@ -164,7 +174,8 @@
           (return nlines))))
 
     ;; Deterministic O(n) worst-case duplicate check over count u64s in vals[0..count*8) using scratch[0..1024+count*16).
-    ;; Uses fixed-width 8-bit LSB radix passes (skipping constant byte lanes via XOR diff mask).
+    ;; Up to 16 values compare pairwise (at most 120 compares, below one radix pass); larger sets use
+    ;; fixed-width 8-bit LSB radix passes (skipping constant byte lanes via XOR diff mask).
     ;; Returns 0=all distinct, 1=duplicate found, -1=hostile slice/bounds.
     (def w7rt_batch_check_dups_u64 ((vals (slice u8)) (count i64) (scratch (slice u8 mut))) -> i64
       (if (or (!= (call-leaf w7b_bad_sl vals) 0) (!= (call-leaf w7b_bad_sl scratch) 0)
@@ -172,6 +183,15 @@
               (< (len scratch) (+ 1024 (shl count 4))))
         (return -1))
       (if (< count 2) (return 0))
+      (if (<= count 16)
+        (let ((a i64 1))
+          (while (< a count)
+            (let ((va i64 (load-u64 vals (shl a 3))) (b i64 0))
+              (while (< b a)
+                (if (= (load-u64 vals (shl b 3)) va) (return 1))
+                (set! b (+ b 1))))
+            (set! a (+ a 1)))
+          (return 0)))
       (let ((v0 i64 (load-u64 vals 0)) (diff i64 0) (i i64 0))
         (while (< i count)
           (let ((v i64 (load-u64 vals (shl i 3))))
@@ -208,7 +228,6 @@
       (let ((i i64 0))
         (while (< i k)
           (put-u32! expire_head (shl i 2) 4294967295)
-          (put-u32! expire_next (shl i 2) 4294967295)
           (set! i (+ i 1))))
       (let ((j i64 (- k 1)))
         (while (>= j 0)
@@ -216,7 +235,8 @@
             (let ((use i64 (sar (shl (load-u32 last_use (shl j 2)) 32) 32)))
               (if (or (< use 0) (>= use k)) (return -1))
               (put-u32! expire_next (shl j 2) (load-u32 expire_head (shl use 2)))
-              (put-u32! expire_head (shl use 2) (bit-and j 4294967295))))
+              (put-u32! expire_head (shl use 2) (bit-and j 4294967295)))
+            (put-u32! expire_next (shl j 2) 4294967295))
           (set! j (- j 1))))
       (let ((live i64 0) (peak i64 0) (i i64 0))
         (while (< i k)
@@ -297,11 +317,12 @@
                     (if (>= ro 0)
                       (if (= (at flat ro) 104)
                         (progn
-                          (if (= (call-leaf w7b_parse_u64 flat (+ ro 2) (- rn 2) out_h (shl nh 3)) 0)
+                          (slice-sub hbuf out_h (shl nh 3) 8)
+                          (if (= (call-leaf ml_parse_u64_span flat (+ ro 2) (- rn 2) hbuf) 0)
                             (progn (put-u64! out_flags 0 (bit-or fl (shl nh 8))) (return -5)))
                           (set! nh (+ nh 1)))
                         (progn
-                          (if (= (call-leaf w7b_parse_u64 flat (+ ro 2) (- rn 2) out_flags 0) 0)
+                          (if (= (call-leaf ml_parse_u64_span flat (+ ro 2) (- rn 2) out_flags) 0)
                             (progn (put-u64! out_flags 0 (bit-or fl (shl nh 8))) (return -4)))
                           (let ((r i64 (load-u64 out_flags 0)))
                             (if (u>= r cur_op)

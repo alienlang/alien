@@ -5,7 +5,7 @@
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
-;; @fs-prelude: format
+;; @fs-prelude: format slotset
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_plan.h.
 (def xa-w6v-layout-src ()
@@ -584,16 +584,15 @@
 ;; Donate bitsets, LT_GEMM/CPU_FUSED/TBE_SR/PAGED_APPEND validation, resident refs, and fast u64 formatting.
 (def xa-w6v-plan-src ()
   '(
-    ;; Returns 1 iff no output slot in out_slots[0..n_out) has its bit set in donate_bits (4096 B).
+    ;; Returns 1 iff no output slot in out_slots[0..n_out) is in the donated slot set (4096 B, see ml_slotset_has).
     (def w6v_donate_check_outputs ((out_slots (slice u8)) (donate_bits (slice u8)) (n_out i64)) -> i64
       (let ((osn i64 (len out_slots)) (dbn i64 (len donate_bits)))
         (if (or (< osn 0) (< dbn 4096) (< n_out 0) (> n_out 4096) (> n_out (shr osn 2))) (return 0))
         (let ((j i64 0))
           (while (< j n_out)
             (let ((sl i64 (sar (shl (load-u32 out_slots (shl j 2)) 32) 32)))
-              (if (and (>= sl 0) (< sl 32768))
-                (if (!= (bit-and (load-u64 donate_bits (shl (shr sl 6) 3)) (shl 1 (bit-and sl 63))) 0)
-                  (return 0))))
+              (if (and (> sl 0) (< sl 32768))
+                (if (!= (call-leaf ml_slotset_has donate_bits 0 sl) 0) (return 0))))
             (set! j (+ j 1)))
           (return 1))))
 
@@ -910,8 +909,9 @@
               (set! i (+ i 1)))
             (return 1)))))
 
-    ;; Zero-malloc donate handle resolution directly into bits[0..4096) (donate_bits).
-    ;; When len(bits) >= 8192, bits[4096..8192) holds paged_bits and is checked per-handle in
+    ;; Zero-malloc donate handle resolution directly into the slot set bits[0..4096); up to 14 handles use its
+    ;; short form, so a typical run clears no bitmap.
+    ;; When len(bits) >= 8192, bits[4096..8192) holds the paged pool set and is checked per-handle in
     ;; exact base error precedence: stale (-1) -> paged (-2) -> duplicate (-3).
     (def w6v_resolve_don_bits ((don_hs (slice u8)) (st_slots (slice u8)) (bits (slice u8 mut))) -> i64
       (let ((dn i64 (len don_hs)) (sn i64 (len st_slots)) (dbn i64 (len bits)))
@@ -919,8 +919,9 @@
         (let ((nd i64 (shr dn 3)) (has_p i64 (if (>= dbn 8192) 1 0)))
           (if (> nd 4096) (return -4))
           (if (= nd 0) (return 1))
-          ;; Clear only the first bitmap, one cache line per iteration. The second is input.
+          ;; Clear only the first set, one cache line per iteration. The second is input.
           (let ((zi i64 0))
+            (if (<= nd 14) (progn (put-u64! bits 0 1) (set! zi 4096)))
             (while (< zi 4096)
               (put-u64! bits zi 0) (put-u64! bits (+ zi 8) 0)
               (put-u64! bits (+ zi 16) 0) (put-u64! bits (+ zi 24) 0)
@@ -933,10 +934,13 @@
                 (if (or (<= sl 0) (= gn 0)) (return -1))
                 (let ((so i64 (* sl 224)))
                   (if (or (= (at st_slots so) 0) (!= (load-u64 st_slots (+ so 8)) gn)) (return -1))
-                  (let ((wo i64 (shl (shr sl 6) 3)) (bit i64 (shl 1 (bit-and sl 63))))
-                    (if (and (!= has_p 0) (!= (bit-and (load-u64 bits (+ 4096 wo)) bit) 0)) (return -2))
-                    (let ((cur i64 (load-u64 bits wo)))
-                      (if (!= (bit-and cur bit) 0) (return -3))
-                      (put-u64! bits wo (bit-or cur bit))))))
+                  (if (!= has_p 0) (if (!= (call-leaf ml_slotset_has bits 4096 sl) 0) (return -2)))
+                  (if (!= (call-leaf ml_slotset_has bits 0 sl) 0) (return -3))
+                  (if (<= nd 14)
+                    (progn
+                      (put-u32! bits (+ 8 (shl i 2)) sl)
+                      (put-u64! bits 0 (+ (shl i 1) 3)))
+                    (let ((wo i64 (shl (shr sl 6) 3)))
+                      (put-u64! bits wo (bit-or (load-u64 bits wo) (shl 1 (bit-and sl 63))))))))
               (set! i (+ i 1)))
             (return 1)))))))

@@ -78,10 +78,6 @@
     (def cmn_as_handle_slot ((h i64)) -> i64
       (return (bit-and h 32767)))
 
-    ;; Extracts the generation counter from an opaque handle.
-    (def cmn_as_handle_gen ((h i64)) -> i64
-      (return (shr h 15)))
-
     ;; Resolve before stamping. Epoch zero means peek; tensor lookups reject optimizer state
     ;; only after stamping it, just like an ordinary CUDA read followed by a type check.
     (def cmn_as_live_slot ((slots (slice u8 mut)) (h i64) (epoch i64) (tensor i64)) -> i64

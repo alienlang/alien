@@ -528,6 +528,14 @@ static bool rt_op_arange(RtState *st, RtDtype dt, int64_t n, uint64_t *out_h,
     return true;
 }
 
+/* Index of op among n names of at most 7 characters, else -1 (one word compare each: every EW op asks). */
+static inline int rt_op_name_idx(const char *op, const char (*names)[8], int n) {
+    char key[8] = {0};
+    for (int i = 0; i < 8 && op[i]; ++i) key[i] = op[i];
+    for (int i = 0; i < n; ++i) if (!memcmp(key, names[i], 8)) return i;
+    return -1;
+}
+
 /* 3. Elementwise unary */
 typedef enum {
     UOP_NEG, UOP_ABS, UOP_EXP, UOP_LOG, UOP_SQRT, UOP_RSQRT, UOP_TANH,
@@ -873,21 +881,9 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     if (!op || !in || !rt_is_std_dtype(in->dtype))
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid unary args");
-    RtUnaryOp uop;
-    if (strcmp(op, "neg") == 0) uop = UOP_NEG;
-    else if (strcmp(op, "abs") == 0) uop = UOP_ABS;
-    else if (strcmp(op, "exp") == 0) uop = UOP_EXP;
-    else if (strcmp(op, "log") == 0) uop = UOP_LOG;
-    else if (strcmp(op, "sqrt") == 0) uop = UOP_SQRT;
-    else if (strcmp(op, "rsqrt") == 0) uop = UOP_RSQRT;
-    else if (strcmp(op, "tanh") == 0) uop = UOP_TANH;
-    else if (strcmp(op, "sigmoid") == 0) uop = UOP_SIGMOID;
-    else if (strcmp(op, "relu") == 0) uop = UOP_RELU;
-    else if (strcmp(op, "silu") == 0) uop = UOP_SILU;
-    else if (strcmp(op, "gelu") == 0) uop = UOP_GELU;
-    else if (strcmp(op, "sin") == 0) uop = UOP_SIN;
-    else if (strcmp(op, "cos") == 0) uop = UOP_COS;
-    else return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "unknown unary op");
+    static const char names[][8] = { /* RtUnaryOp */ "neg", "abs", "exp", "log", "sqrt", "rsqrt", "tanh", "sigmoid", "relu", "silu", "gelu", "sin", "cos"};
+    int uop = rt_op_name_idx(op, names, 13);
+    if (uop < 0) return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "unknown unary op");
 
     int slot = rt_alloc_slot_ex(st, in->dtype, in->numel, false, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
@@ -2223,21 +2219,9 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
     if (!(a->numel == b->numel || (a->numel == 1 && b->numel > 0) || (b->numel == 1 && a->numel > 0)))
         return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "binary numel mismatch");
 
-    RtBinaryOp bop;
-    if (strcmp(op, "add") == 0) bop = BOP_ADD;
-    else if (strcmp(op, "sub") == 0) bop = BOP_SUB;
-    else if (strcmp(op, "mul") == 0) bop = BOP_MUL;
-    else if (strcmp(op, "div") == 0) bop = BOP_DIV;
-    else if (strcmp(op, "pow") == 0) bop = BOP_POW;
-    else if (strcmp(op, "max") == 0) bop = BOP_MAX;
-    else if (strcmp(op, "min") == 0) bop = BOP_MIN;
-    else if (strcmp(op, "eq") == 0) bop = BOP_EQ;
-    else if (strcmp(op, "ne") == 0) bop = BOP_NE;
-    else if (strcmp(op, "lt") == 0) bop = BOP_LT;
-    else if (strcmp(op, "le") == 0) bop = BOP_LE;
-    else if (strcmp(op, "gt") == 0) bop = BOP_GT;
-    else if (strcmp(op, "ge") == 0) bop = BOP_GE;
-    else return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "unknown binary op");
+    static const char names[][8] = { /* RtBinaryOp */ "add", "sub", "mul", "div", "pow", "max", "min", "eq", "ne", "lt", "le", "gt", "ge"};
+    int bop = rt_op_name_idx(op, names, 13);
+    if (bop < 0) return rt_op_err(errcode, errbuf, errsz, "BAD_OP", "unknown binary op");
 
     bool is_cmp = (bop >= BOP_EQ);
     RtDtype out_dt = is_cmp ? DT_BOOL : a->dtype;
@@ -10033,44 +10017,22 @@ typedef enum {
     RT_QGEMM_IMPL_AVX512 = 2
 } RtQgemmImpl;
 
-static inline bool rt_parse_quant_pack_scheme(const char *s, int64_t group_size,
-                                              RtQuantScheme *out_scheme, int64_t *out_g) {
-    if (!s) return false;
-    if (strcmp(s, "q8_0") == 0) {
-        if (group_size != 0) return false;
-        *out_scheme = RT_QUANT_Q8_0;
-        *out_g = 0;
-        return true;
-    }
-    if (strcmp(s, "q4_g32") == 0) {
-        if (group_size != 32) return false;
-        *out_scheme = RT_QUANT_Q4_G32;
-        *out_g = 32;
-        return true;
-    }
-    if (strcmp(s, "q4_g64") == 0) {
-        if (group_size != 64) return false;
-        *out_scheme = RT_QUANT_Q4_G64;
-        *out_g = 64;
-        return true;
-    }
-    if (strcmp(s, "q4_g128") == 0) {
-        if (group_size != 128) return false;
-        *out_scheme = RT_QUANT_Q4_G128;
-        *out_g = 128;
-        return true;
-    }
-    return false;
+static inline bool rt_parse_qgemm_mode(const char *s, RtQuantScheme *out_mode, int64_t *out_g) {
+    static const char names[][8] = {"q8_0", "q8_vnni", "q4_g32", "q4_g64", "q4_g128"};
+    static const uint8_t gs[5] = {0, 0, 32, 64, 128};
+    int idx = s ? rt_op_name_idx(s, names, 5) : -1;
+    if (idx < 0) return false;
+    *out_mode = (RtQuantScheme)(idx + 1);
+    *out_g = gs[idx];
+    return true;
 }
 
-static inline bool rt_parse_qgemm_mode(const char *s, RtQuantScheme *out_mode, int64_t *out_g) {
-    if (!s) return false;
-    if (strcmp(s, "q8_0") == 0) { *out_mode = RT_QUANT_Q8_0; *out_g = 0; return true; }
-    if (strcmp(s, "q8_vnni") == 0) { *out_mode = RT_QUANT_Q8_VNNI; *out_g = 0; return true; }
-    if (strcmp(s, "q4_g32") == 0) { *out_mode = RT_QUANT_Q4_G32; *out_g = 32; return true; }
-    if (strcmp(s, "q4_g64") == 0) { *out_mode = RT_QUANT_Q4_G64; *out_g = 64; return true; }
-    if (strcmp(s, "q4_g128") == 0) { *out_mode = RT_QUANT_Q4_G128; *out_g = 128; return true; }
-    return false;
+static inline bool rt_parse_quant_pack_scheme(const char *s, int64_t group_size,
+                                              RtQuantScheme *out_scheme, int64_t *out_g) {
+    RtQuantScheme m; int64_t g;
+    if (!rt_parse_qgemm_mode(s, &m, &g) || m == RT_QUANT_Q8_VNNI || group_size != g) return false;
+    *out_scheme = m; *out_g = g;
+    return true;
 }
 
 static inline RtQgemmImpl rt_qgemm_select_impl_env(void) {

@@ -109,7 +109,7 @@ extern int64_t qd_as_validate_gather_ids(const uint8_t *ids, int64_t ids_len, in
 #endif
 
 static inline RtQdFmt rt_qd_parse_fmt(const char *s) {
-    if (!s) return RT_QD_NONE;
+    if (!s || s[0] != 'g') return RT_QD_NONE;
     if (strcmp(s, "ggml_q8_0") == 0) return RT_QD_Q8_0;
     if (strcmp(s, "ggml_q4_0") == 0) return RT_QD_Q4_0;
     return RT_QD_NONE;

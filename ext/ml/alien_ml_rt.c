@@ -192,7 +192,7 @@ extern W7I w7rt_parse_tbe_rpc(W7R, W7R, W7R, W7I, W7W);
 extern W7I w7rt_verb_dispatch_id(W7R);
 extern W7I w7rt_parse_dist_a2av(W7I, W7R, W7R, W7I, W7W, W7W, W7W);
 extern W7I w7rt_parse_epoch_pop(W7R, W7I, W7W, W7W);
-extern W7I w7rt_slot_alloc_plan(W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7I, W7W);
+extern W7I w7rt_slot_alloc_plan(W7I, W7I, W7I, W7I, W7W);
 extern W7I w7rt_parse_ctrl_verb(W7I, W7R, W7R, W7I, W7W);
 #undef W7R
 #undef W7W
@@ -496,9 +496,10 @@ static void rt_batch_scratch_free(RtState *st);
 static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_init,
                             uint64_t *out_h, char *errbuf, size_t errsz) {
     uint64_t plan[3];
-    int64_t pr = w7rt_slot_alloc_plan(dt, numel, RT_MAX_SLOT_BYTES, st->is_cuda,
-        st->dlpack_out_target_armed, st->dlpack_out_target_dtype, (int64_t)st->dlpack_out_target_bytes,
-        st->arena_bind_ptr != NULL, (int64_t)st->arena_bind_nbytes, (uint8_t *)plan, sizeof(plan));
+    int64_t desc = (int64_t)((uint32_t)dt | (uint64_t)st->is_cuda << 32 | (uint64_t)st->dlpack_out_target_armed << 33 |
+                             (uint64_t)st->dlpack_out_target_dtype << 40);
+    int64_t pr = w7rt_slot_alloc_plan(desc, numel, st->arena_bind_ptr ? (int64_t)st->arena_bind_nbytes : -1,
+                                      (int64_t)st->dlpack_out_target_bytes, (uint8_t *)plan, sizeof(plan));
     if (pr == -2) { snprintf(errbuf, errsz, "invalid dtype or negative numel"); return -1; }
     if (pr == -3) { snprintf(errbuf, errsz, "buffer byte size overflow"); return -1; }
     if (pr != 1) { snprintf(errbuf, errsz, "buffer byte size exceeds limit"); return -1; }
@@ -586,11 +587,11 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->is_readonly = false; s->is_optim_state = false;
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
-    s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
-    s->flash_delta_ready = 0;
-    s->flash_delta_o_ptr = 0;
-    s->flash_delta_do_ptr = 0;
-    s->flash_delta_self_ptr = 0;
+    if (st->is_cuda) {
+        s->last_use_epoch = st->comp_epoch ? st->comp_epoch : 1u;
+        s->flash_delta_ready = 0;
+        s->flash_delta_o_ptr = s->flash_delta_do_ptr = s->flash_delta_self_ptr = 0;
+    }
     s->is_metal = metal_h != 0;
     s->metal_handle = metal_h;
     s->is_external = from_ext_out;
@@ -1425,29 +1426,21 @@ static void send_ok_u64_pair(int fd, uint64_t req_id, uint64_t a, uint64_t b) {
 #include "rt_cuda_elastic_tbe.h"
 #include "rt_nccl_opt.h"
 
-static int split_ws_with_offs(char *s, char **toks, int max_toks, uint32_t *offs_buf, int offs_cap) {
-    if (!s || max_toks < 0) return -1;
-    uint32_t stack_offs[RT_PLAN_MAX_IO + 16];
-    uint32_t *offs = stack_offs;
-    bool heap_alloc = false;
-    if (max_toks > (int)(sizeof(stack_offs) / sizeof(stack_offs[0]))) {
-        if (offs_buf && max_toks <= offs_cap) {
-            offs = offs_buf;
-        } else {
-            offs = (uint32_t *)malloc((size_t)max_toks * sizeof(uint32_t));
-            if (!offs) return -1;
-            heap_alloc = true;
-        }
-    }
-    int64_t n = w7rt_split_ws((uint8_t *)s, (int64_t)strlen(s), (uint8_t *)offs, (int64_t)max_toks * 4, (int64_t)max_toks);
-    for (int64_t i = 0; i < n; ++i) toks[i] = s + offs[i];
-    if (heap_alloc) free(offs);
+/* Splits s[0..len) in place; meta[i] = (offset << 32) | length is the token table the parser leaves read. */
+static int split_ws_n(char *s, size_t len, char **toks, int max_toks, uint64_t *meta) {
+    int64_t n = w7rt_split_ws((uint8_t *)s, (int64_t)len, (uint8_t *)meta, (int64_t)max_toks * 8, (int64_t)max_toks);
+    for (int64_t i = 0; i < n; ++i) toks[i] = s + (meta[i] >> 32);
     return (int)n;
 }
-
-static int split_ws(char *s, char **toks, int max_toks) {
-    return split_ws_with_offs(s, toks, max_toks, NULL, 0);
+static int split_ws_meta(char *s, char **toks, int max_toks, uint64_t *meta) {
+    return s ? split_ws_n(s, strlen(s), toks, max_toks, meta) : -1;
 }
+static int split_ws(char *s, char **toks, int max_toks) {
+    uint64_t meta[256];
+    return max_toks <= 256 ? split_ws_meta(s, toks, max_toks, meta) : -1;
+}
+
+static inline int64_t w7_meta_end(const uint64_t *m, int n) { return (int64_t)((m[n - 1] >> 32) + (uint32_t)m[n - 1]); }
 
 static const char RT_MMAP_OP_ERR[] = "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD";
 
@@ -1691,7 +1684,7 @@ static bool rt_comp_emit_err(const char *verb, int64_t ec, char *errcode, char *
     return rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "bad %s args", verb);
 }
 
-static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
+static bool exec_compute_op(RtState *st, char **toks, const uint64_t *meta, int ntoks, bool in_batch,
                             const uint64_t *reg_h, int cur_op,
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
 #define E_OUT out_h, errcode, errbuf, errsz
@@ -1700,25 +1693,23 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
     int mtl_r = rt_mtl_exec_compute(st, toks, ntoks, in_batch, reg_h, cur_op, E_OUT);
     if (mtl_r != 0) return mtl_r > 0;
     /* Fused inference batches use CPU_* frequently. Skip the generic verb chain. */
-    if (strncmp(verb, "CPU_", 4) == 0) {
+    if (verb[0] == 'C' && verb[1] == 'P' && strncmp(verb, "CPU_", 4) == 0) {
         int fr = rt_cpu_fused_exec(st, toks, ntoks, in_batch, reg_h, cur_op, E_OUT);
         if (fr != 0) return fr > 0;
         return E_ERR("ERR_PARSE", "unknown compute verb");
     }
-    if (fp_verb(verb)) {
-        FpRpc rpc = {st, in_batch, reg_h, cur_op, E_OUT};
-        return fp_exec(&rpc, toks, ntoks);
-    }
-    W7TokBuf tb;
-    if (!w7_pack_toks(&tb, toks, ntoks)) return E_ERR("ERR_OOM", "compute op token buffer OOM");
     W7CompReq req;
     uint64_t dummy_reg = 0;
-    int64_t pr = w7rt_parse_compute_op(tb.ptr, (int64_t)tb.len, (const uint8_t *)tb.meta, (int64_t)ntoks * 8,
+    int64_t pr = w7rt_parse_compute_op((const uint8_t *)toks[0] - (meta[0] >> 32), w7_meta_end(meta, ntoks),
+                                       (const uint8_t *)meta, (int64_t)ntoks * 8,
                                        (const uint8_t *)(reg_h ? reg_h : &dummy_reg),
                                        (reg_h && cur_op > 0) ? (int64_t)cur_op * 8 : 0,
                                        (uint8_t *)&req, (int64_t)sizeof(req),
                                        (int64_t)ntoks, in_batch ? 1 : 0, (int64_t)cur_op, st->is_cuda ? 1 : 0);
-    w7_tokbuf_free(&tb);
+    if ((pr < 0 || req.op == 0) && fp_verb(verb)) {
+        FpRpc rpc = {st, in_batch, reg_h, cur_op, E_OUT};
+        return fp_exec(&rpc, toks, ntoks);
+    }
     if (pr < 0) return E_ERR("ERR_PARSE", "unknown compute verb");
     if (req.err_code != 0 && req.err_sub == 0) return rt_comp_emit_err(verb, req.err_code, errcode, errbuf, errsz);
 
@@ -1912,9 +1903,8 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
 #undef E_OUT
 }
 
-static bool is_compute_verb(const char *v) {
-    if (!v || !v[0]) return false;
-    if (w7rt_compute_verb_id((const uint8_t *)v, (int64_t)strlen(v)) > 0) return true;
+static bool is_compute_verb(const char *v, int64_t n) {
+    if (w7rt_compute_verb_id((const uint8_t *)v, n) > 0) return true;
     return rt_cpu_fused_is_verb(v) || fp_verb(v);
 }
 
@@ -1936,6 +1926,7 @@ typedef struct {
     bool *reg_is_out;
     int *last_use;
     char *(*op_toks)[64];
+    uint64_t (*op_meta)[64];
     int *op_ntoks;
     int *expire_head;
     int *expire_next;
@@ -1968,6 +1959,7 @@ static void rt_batch_scratch_free(RtState *st) {
     free(bs->reg_is_out);
     free(bs->last_use);
     free(bs->op_toks);
+    free(bs->op_meta);
     free(bs->op_ntoks);
     free(bs->expire_head);
     free(bs->expire_next);
@@ -2003,7 +1995,8 @@ static bool rt_batch_ensure_ops(RtBatchScratch *bs, size_t need) {
 static bool rt_batch_ensure_op_toks(RtBatchScratch *bs, size_t need) {
     if (need <= bs->op_toks_cap) return true;
     int64_t ncap = w7rt_grow_cap((int64_t)bs->op_toks_cap, (int64_t)need, 64, MAX_BATCH_OPS);
-    if (ncap <= 0 || !rt_realloc_slot((void **)&bs->op_toks, (size_t)ncap * sizeof(*bs->op_toks))) return false;
+    if (ncap <= 0 || !rt_realloc_slot((void **)&bs->op_toks, (size_t)ncap * sizeof(*bs->op_toks)) ||
+        !rt_realloc_slot((void **)&bs->op_meta, (size_t)ncap * sizeof(*bs->op_meta))) return false;
     bs->op_toks_cap = (size_t)ncap;
     return true;
 }
@@ -2137,6 +2130,7 @@ RT_NOINLINE static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_i
         bs->out_buf_cap = out_cap;
     }
     char *(*op_toks)[64] = bs->op_toks, *out_buf = bs->out_buf;
+    uint64_t (*op_meta)[64] = bs->op_meta;
     bool *reg_is_out = bs->reg_is_out;
     int *last_use = bs->last_use, *op_ntoks = bs->op_ntoks, *expire_head = bs->expire_head, *expire_next = bs->expire_next;
     uint64_t *reg_h = bs->reg_h;
@@ -2147,19 +2141,17 @@ RT_NOINLINE static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_i
 
     /* Prevalidate all ops & compute last_use before running op 0 */
     for (uint64_t i = 0; i < k; ++i) {
-        op_ntoks[i] = split_ws(B_LINE(3 + i), op_toks[i], 64);
+        char *ln = B_LINE(3 + i);
+        op_ntoks[i] = split_ws_n(ln, (size_t)(raw + eff_len - ln), op_toks[i], 64, op_meta[i]);
         if (op_ntoks[i] < 1) B_FAIL(i, "ERR_PARSE", "empty op line");
-        W7TokBuf otb;
-        if (!w7_pack_toks(&otb, op_toks[i], op_ntoks[i])) B_FAIL(i, "ERR_OOM", "OOM packing batch op tokens");
         uint64_t ext_h[64];
         uint64_t op_fl = 0;
-        int64_t nh = w7rt_batch_scan_op_refs(otb.ptr, (int64_t)otb.len, (const uint8_t *)otb.meta,
+        int64_t nh = w7rt_batch_scan_op_refs((const uint8_t *)ln, w7_meta_end(op_meta[i], op_ntoks[i]), (const uint8_t *)op_meta[i],
                                              (int64_t)op_ntoks[i] * 8, (int64_t)op_ntoks[i], (int64_t)i,
-                                             is_compute_verb(op_toks[i][0]) ? 1 : 0,
+                                             is_compute_verb(op_toks[i][0], (uint32_t)op_meta[i][0]) ? 1 : 0,
                                              (uint8_t *)last_use, (int64_t)k_alloc * 4,
                                              (uint8_t *)ext_h, (int64_t)sizeof(ext_h),
                                              (uint8_t *)&op_fl, 8);
-        w7_tokbuf_free(&otb);
         if (nh == -2) B_FAIL(i, "BATCH_FORBIDDEN", "top-level verb forbidden inside BATCH_RUN");
         if (nh == -3) B_FAIL(i, "ERR_PARSE", "unknown batch op verb");
         if (nh == -1) B_FAIL(i, "ERR_STALE_HANDLE", "invalid handle in batch op");
@@ -2246,11 +2238,11 @@ RT_NOINLINE static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_i
                 }
             }
         } else {
-            if (v[0] == 'C' && strcmp(v, "CUDA_COPY_STRIDED_INTO_F32") == 0 && op_ntoks[i] >= 3 &&
+            if (v[0] == 'C' && v[1] == 'U' && strcmp(v, "CUDA_COPY_STRIDED_INTO_F32") == 0 && op_ntoks[i] >= 3 &&
                 op_toks[i][2][0] == 'h' && op_toks[i][2][1] == ':') {
                 mutated_external = true;
             }
-            step_ok = exec_compute_op(st, op_toks[i], op_ntoks[i], true, reg_h, (int)i,
+            step_ok = exec_compute_op(st, op_toks[i], op_meta[i], op_ntoks[i], true, reg_h, (int)i,
                                       &out_h, errcode, errbuf, sizeof(errbuf));
             /* TOPK_F32 writes its indices into an existing tensor; once it stored into a
              * caller handle (not a batch register) a later failure must poison the session. */
@@ -4076,7 +4068,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         char **ltoks = ds->line_toks;
         ltoks[0] = t0; ltoks[1] = t1; ltoks[2] = t2;
         int max_r = (vid == 1 || vid == 46) ? (RT_PLAN_MAX_IO + 13) : (RT_PLAN_MAX_IO * 2 + 13);
-        int nr = split_ws_with_offs(rest, ltoks + 3, max_r, ds->split_offs, RT_PLAN_MAX_IO * 2 + 16);
+        int nr = split_ws_meta(rest, ltoks + 3, max_r, ds->line_meta);
         if (nr < 0) return R_ERR("ERR_PARSE", "command too many tokens");
         if (vid == 1 || vid == 46) handle_adamw_multi_step(st, fd, req_id, ltoks, 3 + nr, vid == 46);
         else if (vid == 28) rt_qd_plan_decode_greedy(st, fd, req_id, ltoks, 3 + nr);
@@ -4188,17 +4180,15 @@ static bool handle_line(RtState *st, int fd, char *line) {
         bool is_q = (vid == 13);
         RtDispatchScratch *ds = rt_disp_ensure_scratch(st);
         if (!ds) return R_ERR("ERR_OOM", "DIST_ALL_TO_ALL_V scratch allocation failed");
-        int nr = split_ws_with_offs(rest, ds->dist_toks, RT_DIST_MAX_WORLD * 2 + 16,
-                                    ds->split_offs, RT_PLAN_MAX_IO * 2 + 16);
-        W7TokBuf dtb;
+        int nr = split_ws_meta(rest, ds->dist_toks, RT_DIST_MAX_WORLD * 2 + 16, ds->line_meta);
         int64_t dhdr[6] = {0};
-        int64_t ar = (nr >= 0 && w7_pack_toks(&dtb, ds->dist_toks, nr))
-                         ? w7rt_parse_dist_a2av(is_q ? 1 : 0, dtb.ptr, (int64_t)dtb.len, (const uint8_t *)dtb.meta,
-                                                (int64_t)nr * 8, (int64_t)nr, (uint8_t *)dhdr, (int64_t)sizeof(dhdr),
+        int64_t ar = nr > 0
+                         ? w7rt_parse_dist_a2av(is_q ? 1 : 0, (const uint8_t *)rest, w7_meta_end(ds->line_meta, nr),
+                                                (const uint8_t *)ds->line_meta, (int64_t)nr * 8, (int64_t)nr,
+                                                (uint8_t *)dhdr, (int64_t)sizeof(dhdr),
                                                 (uint8_t *)ds->dist_ss, (int64_t)sizeof(ds->dist_ss),
                                                 (uint8_t *)ds->dist_rs, (int64_t)sizeof(ds->dist_rs))
                          : -1;
-        w7_tokbuf_free(&dtb);
         if (ar != 1) return R_ERR("ERR_PARSE", is_q ? "bad DIST_ALLTOALLV_QUANT args" : "bad DIST_ALL_TO_ALL_V args");
         int pg_id = (int)dhdr[0], W = (int)dhdr[3];
         int64_t seq_num = dhdr[1];
@@ -4253,7 +4243,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             RtDispatchScratch *ds = rt_disp_ensure_scratch(st); /* fail closed on OOM */
             if (!ds || w7rt_epoch_pop_has_cuda(st->last_new_slot, cur_epoch, (const uint8_t *)st->slots, (int64_t)sizeof(st->slots),
                                                (const uint8_t *)keep_h, (int64_t)(nkeep * 8u), (int64_t)nkeep,
-                                               (uint8_t *)ds->split_offs, (int64_t)sizeof(ds->split_offs)) != 0) {
+                                               (uint8_t *)ds->line_meta, (int64_t)sizeof(ds->line_meta)) != 0) {
                 if (keep_h != stack_keep) free(keep_h);
                 return R_ERR("ERR_CAPTURE", "EPOCH_POP cannot drain pending async DMA while stream capture is active");
             }
@@ -4282,16 +4272,19 @@ static bool handle_line(RtState *st, int fd, char *line) {
     toks[0] = t0;
     toks[1] = t1;
     toks[2] = t2;
-    int nr = split_ws(rest, toks + 3, 253);
+    uint64_t meta[254]; /* offsets from the verb */
+    int nr = split_ws_meta(rest, toks + 3, 253, meta + 1);
     if (nr < 0) return R_ERR("ERR_PARSE", "too many command tokens");
+    meta[0] = (uint64_t)hdr.t2_len;
+    for (int i = 1; i <= nr; ++i) meta[i] += (uint64_t)(rest - t2) << 32;
     int ntoks = 3 + nr;
     if (rt_mtl_handle_line(st, fd, req_id, verb, toks, ntoks)) return true;
 
     /* Fast path for standalone compute verbs (GEMM, QGEMM, EW_*, PAGED_ATTN, etc.). */
-    if (is_compute_verb(verb) && !(verb[0] == 'T' && V_IS("TBE_FWD") && ntoks == 14)) {
+    if (is_compute_verb(verb, hdr.t2_len) && !(verb[0] == 'T' && V_IS("TBE_FWD") && ntoks == 14)) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!exec_compute_op(st, toks + 2, ntoks - 2, false, NULL, 0, &out_h, E_BUF)) {
+        if (!exec_compute_op(st, toks + 2, meta, ntoks - 2, false, NULL, 0, &out_h, E_BUF)) {
             (void)rt_ret_op_err(st, fd, req_id, errcode, errbuf);
             return true;
         }

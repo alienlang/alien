@@ -1081,7 +1081,7 @@ static int rt_pr_lt_gemm_lt(RtState *st, const RtPrLtReq *q, CP_DIAG) {
     return 0;
 }
 
-static bool rt_pr_lt_gemm_classic(RtState *st, const RtPrLtReq *q, CP_DIAG) {
+RT_NOINLINE static bool rt_pr_lt_gemm_classic(RtState *st, const RtPrLtReq *q, CP_DIAG) {
     if (q->ep == RT_LT_DRELU_BGRAD || q->ep == RT_LT_DGELU_BGRAD)
         return CP_ERR("ERR_UNSUPPORTED", "LT_GEMM drelu_bgrad/dgelu_bgrad requires cuBLASLt");
     RtDtype dt = q->a->dtype, odt = q->out->dtype;

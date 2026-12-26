@@ -1008,7 +1008,7 @@ RT_NOINLINE static void rt_qd_plan_decode_greedy(RtState *st, int fd, uint64_t r
         if (rk != 1) {
             if (ro.keep_len > 0 && strncmp(resp, "OK ", 3) == 0) {
                 resp[ro.keep_len] = '\0';
-                int nt = split_ws(resp, ds->qd_rt, RT_PLAN_MAX_IO + 3);
+                int nt = split_ws_meta(resp, ds->qd_rt, RT_PLAN_MAX_IO + 3, ds->line_meta);
                 for (int i = 2; i < nt; ++i) {
                     uint64_t h = 0;
                     if (rt_parse_u64(ds->qd_rt[i], &h) && rt_lookup_handle(st, h))

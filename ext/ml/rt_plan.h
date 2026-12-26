@@ -36,23 +36,6 @@ typedef struct {
 /* Compact slot descriptor passed to signature-matching freestanding leaves. */
 typedef struct { uint64_t ptr; int64_t len; uint32_t dtype, flags; } W6eSlotInfo;
 
-/* Per-session non-aliasing scratch for plan compilation and execution (owned by RtState.plan_scratch). */
-typedef struct {
-    char *create_toks[RT_PLAN_MAX_IO + 16];
-    RtPlanSink sink;
-    char out_buf[RT_PLAN_MAX_IO * 22 + 16];
-    CUdeviceptr slot_dst[RT_PLAN_MAX_IO];
-    RtCudaCopy stage_copies[RT_PLAN_MAX_IO];
-    RtCudaCopy out_copies[RT_PLAN_MAX_IO];
-    RtSlot *run_in_slots[RT_PLAN_MAX_IO];
-    W6eSlotInfo sig_info[RT_PLAN_MAX_IO];
-    uint64_t run_out_hs[RT_PLAN_MAX_IO];
-    int run_donate_slots[RT_PLAN_MAX_IO];
-    uint64_t run_reg_h[RT_PLAN_MAX_OPS];
-    uint64_t run_free_regs[RT_PLAN_MAX_OPS];
-    size_t run_arena_rec_nbytes[RT_PLAN_MAX_OPS];
-} RtPlanScratch;
-
 /* Per-session lazily allocated scratch for optional CUDA Graph plan capture (owned by
  * RtState.plan_capture_scratch; freed in rt_cleanup_all_ex and ffi_fork_drop_abandoned_ctxs). */
 typedef struct {
@@ -71,12 +54,6 @@ typedef struct {
 
 _Static_assert(((2 * RT_PLAN_MAX_IO) & ((2 * RT_PLAN_MAX_IO) - 1)) == 0,
                "2 * RT_PLAN_MAX_IO must be a power of 2 for patch segment tree scratch");
-
-static inline RtPlanScratch *rt_plan_ensure_scratch(RtState *st) {
-    if (!st) return NULL;
-    if (st->plan_scratch) return (RtPlanScratch *)st->plan_scratch;
-    return RT_SCRATCH_OOM_HIT(0) ? NULL : (RtPlanScratch *)(st->plan_scratch = calloc(1, sizeof(RtPlanScratch)));
-}
 
 static inline RtPlanCaptureScratch *rt_plan_ensure_capture_scratch(RtState *st) {
     if (!st) return NULL;
@@ -306,6 +283,7 @@ struct RtCompiledPlan {
     int n_optim_ops;
     RtPlanOp *ops;
     bool has_paged_append;
+    uint8_t is_mmap; /* 1 iff allocated via mmap in rt_plan_create_buf (fits in existing pad) */
     /* Sized once from validated CPU pools; records are live only within PLAN_RUN. */
     RtPlanKvUndo *kv_undo;
     uint8_t *kv_undo_data;
@@ -494,6 +472,30 @@ typedef struct {
     int32_t out_regs[RT_PLAN_MAX_IO];
     W6pSpan op_lines[RT_PLAN_MAX_OPS];
 } W6pHdrWork;
+
+/* Per-session non-aliasing scratch for plan compilation and execution (owned by RtState.plan_scratch). */
+typedef struct {
+    char *create_toks[RT_PLAN_MAX_IO + 16];
+    RtPlanSink sink;
+    char out_buf[RT_PLAN_MAX_IO * 22 + 16];
+    CUdeviceptr slot_dst[RT_PLAN_MAX_IO];
+    RtCudaCopy stage_copies[RT_PLAN_MAX_IO];
+    RtCudaCopy out_copies[RT_PLAN_MAX_IO];
+    RtSlot *run_in_slots[RT_PLAN_MAX_IO];
+    W6eSlotInfo sig_info[RT_PLAN_MAX_IO];
+    uint64_t run_out_hs[RT_PLAN_MAX_IO];
+    int run_donate_slots[RT_PLAN_MAX_IO];
+    uint64_t run_reg_h[RT_PLAN_MAX_OPS];
+    uint64_t run_free_regs[RT_PLAN_MAX_OPS];
+    size_t run_arena_rec_nbytes[RT_PLAN_MAX_OPS];
+    W6pHdrWork create_hdr;
+    W6pOpIo create_op;
+} RtPlanScratch;
+static inline RtPlanScratch *rt_plan_ensure_scratch(RtState *st) {
+    if (!st) return NULL;
+    if (st->plan_scratch) return (RtPlanScratch *)st->plan_scratch;
+    return RT_SCRATCH_OOM_HIT(0) ? NULL : (RtPlanScratch *)(st->plan_scratch = calloc(1, sizeof(RtPlanScratch)));
+}
 typedef struct { uint32_t is_gnorm, flags, state_idx, pad; } W6vOptimStep;
 typedef struct { uint32_t pend, exact, skip_seen, pad; uint64_t nr, ar, step_ub, sb0, smin, smax; } W6vOptimState;
 typedef struct { uint64_t dev_ptr, nbytes, slot_id; } W6vAliasRec;
@@ -688,7 +690,7 @@ _Static_assert(sizeof(RtPlanCaptureScratch) == 1724416 && CAP_AT(warm_reg_h, 950
     CAP_AT(warm_arena_elig, 1409024) && CAP_AT(view_out_src, 1425408) && sizeof(RtPlanKvUndo) == 48 &&
     offsetof(RtPlanKvUndo, k) == 0 && offsetof(RtPlanKvUndo, v) == 8 && offsetof(RtPlanKvUndo, saved) == 16 &&
     offsetof(RtPlanKvUndo, heads) == 24 && offsetof(RtPlanKvUndo, head_bytes) == 32 &&
-    offsetof(RtPlanKvUndo, head_stride) == 40 && sizeof(RtPlanScratch) == 958944 &&
+    offsetof(RtPlanKvUndo, head_stride) == 40 && offsetof(RtPlanScratch, create_hdr) == 958944 &&
     offsetof(RtPlanScratch, run_out_hs) == 516576 && offsetof(RtPlanScratch, run_reg_h) == 565728 &&
     offsetof(RtPlanScratch, run_free_regs) == 696800 && RT_MAX_PLANS == 256 &&
     offsetof(RtPlanRef, kind) == 0 && sizeof(((RtState *)0)->slots) == 7340032 &&
@@ -1007,7 +1009,7 @@ static bool rt_plan_cg_release(RtState *st, RtCompiledPlan *pl, bool clean) {
     pl->cg_arena_nbytes = NULL;
     pl->cg_arena_dtype = NULL;
     /* CR3-W1: bound inputs belong to the caller and were never cuMemFree'd above (dev_ptr 0). */
-    (void)w6e_pl_cg_reset(pl, sizeof(*pl));
+    if (!st || st->is_cuda) (void)w6e_pl_cg_reset(pl, sizeof(*pl)); /* always zero on CPU */
     return clean;
 }
 
@@ -1191,7 +1193,7 @@ static bool rt_plan_cuda_arena_build(RtState *st, RtCompiledPlan *pl, const size
     return true;
 }
 
-static void rt_plan_free_struct(RtCompiledPlan *pl) {
+static void rt_plan_free_struct(RtState *st, RtCompiledPlan *pl) {
     if (!pl) return;
     for (int i = 0; pl->ops && i < pl->n_ops; ++i) {
         RtPlanOp *o = &pl->ops[i];
@@ -1224,7 +1226,9 @@ static void rt_plan_free_struct(RtCompiledPlan *pl) {
     free(pl->kv_undo);
     rt_cgp_free(NULL, pl->cg_patch); /* CR11-W5: host tables (rt_plan_cg_destroy already ran on CUDA) */
     free(pl->cg_qchunk);
-    free(pl);
+    if (!pl->is_mmap) { free(pl); return; }
+    if (!st || st->plan_spare) munmap(pl, sizeof(*pl));
+    else { memset(pl, 0, sizeof(*pl)); pl->is_mmap = 1; st->plan_spare = pl; st->plan_spare_bytes = sizeof(*pl); }
 }
 static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
     if (!pl) return true;
@@ -1251,7 +1255,7 @@ static bool rt_plan_free_with_cg(RtState *st, RtCompiledPlan *pl) {
         }
     }
     rt_plan_arena_destroy(st, pl);
-    rt_plan_free_struct(pl);
+    rt_plan_free_struct(st, pl);
     return clean;
 }
 
@@ -1472,13 +1476,15 @@ static int rt_plan_warmup_pool_limit(RtState *st, int n) {
 static void rt_plans_free_all(RtState *st) {
     for (int i = 1; i < RT_MAX_PLANS; ++i)
         if (st->plans[i]) { (void)rt_plan_free_with_cg(st, st->plans[i]); st->plans[i] = NULL; }
+    rt_plan_spare_drop(st);
 }
 
 /* Post-fork drop: discard inherited compiled plans without making CUDA calls on
  * the parent's dead context. Only host memory owned by the plan struct is freed. */
 static inline void rt_plans_fork_drop_all(RtState *st) {
     for (int i = 1; i < RT_MAX_PLANS; ++i)
-        if (st->plans[i]) { rt_plan_free_struct(st->plans[i]); st->plans[i] = NULL; }
+        if (st->plans[i]) { rt_plan_free_struct(st, st->plans[i]); st->plans[i] = NULL; }
+    rt_plan_spare_drop(st);
 }
 /* Plan ids are (generation << RT_PLAN_SLOT_BITS) | slot, like slot handles: the
  * 23-bit generation keeps every id a positive int, and a stale or double-freed
@@ -2575,8 +2581,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     int slot_id = (int)pf;
     RtPlanScratch *ps = rt_plan_ensure_scratch(st);
     if (!ps) return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "plan scratch allocation failed");
-    W6pHdrWork *hw = (W6pHdrWork *)malloc(sizeof(*hw));
-    if (!hw) { strcpy(errcode, "ERR_OOM"); return false; }
+    W6pHdrWork *hw = &ps->create_hdr;
     int64_t hdr[4] = {0};
     if (w6p_parse_plan_header(raw, (W6I)raw_len, hw, (W6I)sizeof(*hw), hdr, 32) != 1) {
         static const char *const k_hdr_msgs[11] = {
@@ -2586,12 +2591,17 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             "malformed NOPS line", "output reg out of range",
         };
         int64_t hc = (hdr[3] >= 1 && hdr[3] <= 10) ? hdr[3] : 0;
-        free(hw);
         return rt_op_err(errcode, errbuf, errsz, (hc == 8 || hc == 10) ? "ERR_INVALID_ARG" : "ERR_PARSE", k_hdr_msgs[hc]);
     }
     uint64_t ni = (uint64_t)hdr[0], no = (uint64_t)hdr[1], k = (uint64_t)hdr[2];
     int *out_regs = (int *)malloc((no > 0 ? no : 1) * sizeof(int));
-    RtCompiledPlan *pl = (RtCompiledPlan *)calloc(1, sizeof(RtCompiledPlan));
+    /* Fresh zero pages or the session's spare: a calloc here clears and faults in 905 KB per plan. */
+    RtCompiledPlan *pl = st->plan_spare;
+    st->plan_spare = NULL; st->plan_spare_bytes = 0;
+    if (!pl) {
+        pl = mmap(NULL, sizeof(*pl), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (pl == MAP_FAILED) pl = NULL; else pl->is_mmap = 1;
+    }
     RtPlanOp *ops = (RtPlanOp *)calloc(k > 0 ? k : 1, sizeof(RtPlanOp));
     int *expire_head = (int *)malloc((k > 0 ? k : 1) * sizeof(int));
     int *expire_next = (int *)malloc((k > 0 ? k : 1) * sizeof(int));
@@ -2602,13 +2612,13 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         ? w10a_a_create_prep_arrays(hw->out_regs, (W6I)(no * 4), hw->op_lines, (W6I)(k * 8), out_regs, (W6I)(no * 4),
                                     is_out, (W6I)k, last_use, (W6I)(k * 4), ((W6I)no << 32) | (W6I)k) : -1;
     char *line_buf = max_line > 0 ? malloc((size_t)max_line + 1) : NULL;
-    W6pOpIo *op_io = malloc(sizeof(*op_io));
+    W6pOpIo *op_io = &ps->create_op;
     uint8_t *gwork = malloc(32 + (k ? k : 1) * 18);
     if (arrays_ok && max_line < 1) {
         rt_op_errf(errcode, errbuf, errsz, "ERR_INTERNAL", "plan array setup rejected");
         goto create_fail;
     }
-    if (!line_buf || !op_io || !gwork) {
+    if (!line_buf || !gwork) {
         strcpy(errcode, "ERR_OOM");
         goto create_fail;
     }
@@ -2674,9 +2684,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         for (uint64_t i = 0; i < k; ++i)
             if (gwork[32u + (size_t)k * 16u + i] && ops[i].klaunch && !ops[i].klaunch->checked) ops[i].dims[7] = 1;
     }
-    free(hw);
     free(line_buf);
-    free(op_io);
     pl->last_use = last_use;
     pl->is_out = is_out;
     pl->arena_last_n_in = -1;
@@ -2701,7 +2709,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     int nop = (int)ghdr[3];
     if (nop > 0) {
         pl->optim_ops = (int *)malloc((size_t)nop * sizeof(int));
-        if (!pl->optim_ops) { free(gwork); rt_plan_free_struct(pl); return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "plan optim_ops OOM"); }
+        if (!pl->optim_ops) { free(gwork); rt_plan_free_struct(st, pl); return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "plan optim_ops OOM"); }
         memcpy(pl->optim_ops, gwork + 32u + (size_t)k * 12u, (size_t)nop * 4u);
         pl->n_optim_ops = nop;
     }
@@ -2717,9 +2725,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     *out_plan_id = pl->id;
     return true;
 create_fail:
-    free(hw);
     free(line_buf);
-    free(op_io);
     free(gwork);
     if (!pl || !pl->out_regs) {
         free(out_regs);
@@ -2729,7 +2735,7 @@ create_fail:
     }
     free(last_use);
     free(is_out);
-    rt_plan_free_struct(pl);
+    rt_plan_free_struct(st, pl);
     return false;
 }
 /* Use the same f32 operation and exceptional-value rules as eager rt_ops: the activations are

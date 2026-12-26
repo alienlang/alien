@@ -1629,6 +1629,8 @@ typedef struct {
     /* Per-session lazily allocated scratch buffers (host-only malloc, freed in rt_cleanup_all_ex
      * and ffi_fork_drop_abandoned_ctxs so concurrent sessions never race and dlclose leaks 0 B). */
     void *plan_scratch;
+    void *plan_spare; /* one freed mmap'd RtCompiledPlan, all zero except is_mmap=1 */
+    size_t plan_spare_bytes;
     void *plan_capture_scratch;
     void *ffi_scratch;
     void *dlp_scratch;
@@ -1720,7 +1722,7 @@ static inline bool rt_scratch_oom_hit(uint32_t bit) {
  * fallback (owned by RtState.disp_scratch; freed in rt_session_scratch_free). */
 typedef struct {
     char *line_toks[RT_PLAN_MAX_IO * 2 + 16];
-    uint32_t split_offs[RT_PLAN_MAX_IO * 2 + 16];
+    uint64_t line_meta[RT_PLAN_MAX_IO * 2 + 16];
     char *qd_ptoks[RT_PLAN_MAX_IO + 8];
     char *qd_rt[RT_PLAN_MAX_IO + 4];
     char *dist_toks[RT_DIST_MAX_WORLD * 2 + 16];
@@ -1760,7 +1762,6 @@ extern int64_t cmn_as_parse_dtype(const uint8_t *s, int64_t n);
 extern int64_t cmn_as_advance_gen(int64_t gen);
 extern int64_t cmn_as_make_handle(int64_t slot, int64_t gen);
 extern int64_t cmn_as_handle_slot(int64_t h);
-extern int64_t cmn_as_handle_gen(int64_t h);
 _Static_assert(sizeof(RtSlot) == 224 && offsetof(RtSlot, in_use) == 0 &&
                offsetof(RtSlot, gen) == 8 && offsetof(RtSlot, is_cuda) == 48 && offsetof(RtSlot, is_optim_state) == 56 &&
                offsetof(RtSlot, last_use_epoch) == 160 && sizeof(((AlienArg *)0)->val) == 8, "common slot/scalar ABI");
@@ -1825,11 +1826,16 @@ static inline uint8_t *rt_png_encode_rgb(const uint8_t *rgb, uint32_t w, uint32_
     return png;
 }
 
+static inline void rt_plan_spare_drop(RtState *st) {
+    if (st && st->plan_spare) { munmap(st->plan_spare, st->plan_spare_bytes); st->plan_spare = NULL; st->plan_spare_bytes = 0; }
+}
+
 /* Releases pure-host per-session scratch allocations (safe under stuck capture and post-fork). */
 static inline void rt_session_scratch_free(RtState *st) {
     if (!st) return;
     free(st->plan_scratch);
     st->plan_scratch = NULL;
+    rt_plan_spare_drop(st);
     free(st->plan_capture_scratch);
     st->plan_capture_scratch = NULL;
     free(st->ffi_scratch);
@@ -2093,7 +2099,6 @@ static inline uint64_t rt_slot_handle(const RtState *st, const RtSlot *s) {
     return (idx > 0 && idx < RT_MAX_SLOTS) ? rt_make_handle((int)idx, s->gen) : 0;
 }
 static inline int rt_handle_slot(uint64_t h) { return (int)cmn_as_handle_slot((int64_t)h); }
-static inline uint64_t rt_handle_gen(uint64_t h) { return (uint64_t)cmn_as_handle_gen((int64_t)h); }
 
 static inline RtSlot *rt_lookup_live(RtState *st, uint64_t h, bool stamp, bool tensor) {
     uint64_t ep = stamp ? (st->comp_epoch ? st->comp_epoch : 1) : 0;
