@@ -12,11 +12,11 @@
   (export Vals Ints I32s Floats Bytes Dict Prep prep-page prep-present prep-aux prep-end
           validate-page decode-dict decode-dict-ex fill-ints fill-floats fill-index byte-segs
           float-nans nan-map f64-at f32-at count-present vals-count dict-nan-map
-          all-dense-plain? slice-vals
+          all-dense-plain? slice-vals stitch-vals recover-zstd-slices finish-f64! fill-plain-slab
           str-to-i64-into! str-to-i32v-into! str-to-f64-into!
           u8-to-i64-into! u8-to-i32v-into! u8-to-f64-into! i32-vec->i64-vec
           stream-plain-ints stream-plain-i32 stream-plain-doubles
-          sat-add-fx chunk-lpt-w job-lpt-w id-order sort-weights-desc lpt-sort-jobs
+          sat-add-fx chunk-lpt-w job-lpt-w spanslice-lpt-w id-order sort-weights-desc lpt-sort-jobs lpt-sort-parjobs
           plans-list-max-raw sort-plans-desc reorder-plans pack-lpt-buckets bkts-to-plans
           decode-plan-i64 decode-plan-i32 decode-bkt-i64 decode-bkt-i32
           decode-bkt-i64-plans decode-bkt-i32-plans)
@@ -857,6 +857,32 @@
       (sort-weights-desc (fill-job-ws chunks jobs (i64-vec-make nj 0) 0 nj) m nj)
       (id-order m)))
 
+  ;; Saturating LPT scheduling weight of a ZSTD SpanSlice (raw + 4x compressed bytes, +25% on DOUBLE).
+  (def spanslice-lpt-w ((sl p/SpanSlice) (is-f64 bool)) -> i64
+    (let* ((rtot (p/spanslice-raw-tot sl)) (comp (p/spanslice-comp sl))
+           (c4 (cond ((fx<= comp 0) 0) ((fx> comp 288230376151711743) 1152921504606846975) (t (fxshl comp 2))))
+           (w0 (sat-add-fx rtot c4)))
+      (if is-f64 (sat-add-fx w0 (fxshr w0 2)) w0)))
+
+  ;; Saturating LPT scheduling weight of a ParJob (SpanSlice weight or summed chunk weights).
+  (def- parjob-lpt-w ((chunks (vec m/Chunk)) (jb p/ParJob)) -> i64
+    (let ((ks (p/parjob-ks jb)) (sl (p/parjob-slice jb)))
+      (if (null sl)
+        (job-lpt-w chunks ks 0)
+        (spanslice-lpt-w sl (fx= (m/leaf-type (m/chunk-leaf (at chunks (car ks)))) 5)))))
+
+  ;; Fills ws[j..nj) with saturating LPT scheduling weights of ParJobs jobs[j..nj).
+  (def- fill-parjob-ws ((chunks (vec m/Chunk)) (jobs (vec p/ParJob)) (ws !i64-vec) (j i64) (nj i64)) -> i64-vec
+    (if (fx< j nj)
+      (fill-parjob-ws chunks jobs (i64-vec-set ws j (parjob-lpt-w chunks (at jobs j))) (fx+ j 1) nj)
+      (let (((wf i64-vec) ws)) wf)))
+
+  ;; Returns ParJob order ord[0..m): sorted descending by saturating LPT weight when nj <= 126, else identity [0..m).
+  (def lpt-sort-parjobs ((chunks (vec m/Chunk)) (jobs (vec p/ParJob)) (m i64) (nj i64)) -> (vec i64)
+    (if (fx<= nj 126)
+      (sort-weights-desc (fill-parjob-ws chunks jobs (i64-vec-make nj 0) 0 nj) m nj)
+      (id-order m)))
+
   ;; Returns boxed task indices 0..n-1 sorted descending by weighted PlainPlan work cost for LPT pmap-vec dispatch.
   (def sort-plans-desc ((plans (vec p/PlainPlan)) (n i64)) -> (vec i64)
     (let ((ord (sort-idx-desc (plans-costs plans 0 n (i64-vec-make n 0)) n)))
@@ -975,4 +1001,313 @@
   (def decode-bkt-i32-plans ((s str) (pls (list p/PlainPlan))) -> (vec i32-vec)
     (let ((mx (plans-list-max-raw pls 0)))
       (decode-bkt-i32 s pls nil 0 (if (fx= mx 0) (u8-vec-make 0 0) (u8-vec-make (fx+ mx 64) 0))
-                      (i32-vec-make 0 0) (vec-make (len pls) (i32-vec-make 0 0)) 0))))
+                      (i32-vec-make 0 0) (vec-make (len pls) (i32-vec-make 0 0)) 0)))
+
+  ;; Scalar tail copying src[i..m) into !i32-vec out[off+i..off+m).
+  (def- paste-i32-tail ((out !i32-vec) (src i32-vec) (off i64) (i i64) (m i64)) -> !i32-vec
+    (if (fx>= i m) out
+      (paste-i32-tail (i32-vec-set out (fx+ off i) (i32-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; 8x-unrolled copy of src[0..m) into !i32-vec out[off..off+m) (param-0 PTW, high-offset-first BCE).
+  (def- paste-i32-loop ((out !i32-vec) (src i32-vec) (off i64) (i i64) (m8 i64) (m i64)) -> !i32-vec
+    (if (fx>= i m8) (paste-i32-tail out src off i m)
+      (let* ((o (fx+ off i))
+             ((v7 !i32-vec) (i32-vec-set out (fx+ o 7) (i32-vec-ref src (fx+ i 7))))
+             ((v0 !i32-vec) (i32-vec-set v7 o (i32-vec-ref src i)))
+             ((v1 !i32-vec) (i32-vec-set v0 (fx+ o 1) (i32-vec-ref src (fx+ i 1))))
+             ((v2 !i32-vec) (i32-vec-set v1 (fx+ o 2) (i32-vec-ref src (fx+ i 2))))
+             ((v3 !i32-vec) (i32-vec-set v2 (fx+ o 3) (i32-vec-ref src (fx+ i 3))))
+             ((v4 !i32-vec) (i32-vec-set v3 (fx+ o 4) (i32-vec-ref src (fx+ i 4))))
+             ((v5 !i32-vec) (i32-vec-set v4 (fx+ o 5) (i32-vec-ref src (fx+ i 5)))))
+        (paste-i32-loop (i32-vec-set v5 (fx+ o 6) (i32-vec-ref src (fx+ i 6))) src off (fx+ i 8) m8 m))))
+
+  ;; Scalar tail copying raw 64-bit lanes of src[i..m) into !i64-vec out[off+i..off+m).
+  (def- paste-i64-tail ((out !i64-vec) (src i64-vec) (off i64) (i i64) (m i64)) -> !i64-vec
+    (if (fx>= i m) out
+      (paste-i64-tail (i64-vec-set out (fx+ off i) (u64->i64 (u64-or (i64-vec-ref src i) 0))) src off (fx+ i 1) m)))
+
+  ;; 8x-unrolled raw 64-bit copy of src[0..m) into !i64-vec out[off..off+m) (param-0 PTW, high-offset-first BCE).
+  (def- paste-i64-loop ((out !i64-vec) (src i64-vec) (off i64) (i i64) (m8 i64) (m i64)) -> !i64-vec
+    (if (fx>= i m8) (paste-i64-tail out src off i m)
+      (let* ((o (fx+ off i))
+             ((v7 !i64-vec) (i64-vec-set out (fx+ o 7) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 7)) 0))))
+             ((v0 !i64-vec) (i64-vec-set v7 o (u64->i64 (u64-or (i64-vec-ref src i) 0))))
+             ((v1 !i64-vec) (i64-vec-set v0 (fx+ o 1) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 1)) 0))))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ o 2) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 2)) 0))))
+             ((v3 !i64-vec) (i64-vec-set v2 (fx+ o 3) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 3)) 0))))
+             ((v4 !i64-vec) (i64-vec-set v3 (fx+ o 4) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 4)) 0))))
+             ((v5 !i64-vec) (i64-vec-set v4 (fx+ o 5) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 5)) 0)))))
+        (paste-i64-loop (i64-vec-set v5 (fx+ o 6) (u64->i64 (u64-or (i64-vec-ref src (fx+ i 6)) 0))) src off (fx+ i 8) m8 m))))
+
+  ;; Scalar tail copying src[i..m) into !f64-vec out[off+i..off+m).
+  (def- paste-f64-tail ((out !f64-vec) (src f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
+    (if (fx>= i m) out
+      (paste-f64-tail (put out (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) m)))
+
+  ;; 8x-unrolled copy of src[0..m) into !f64-vec out[off..off+m) (param-0 PTW, high-offset-first BCE).
+  (def- paste-f64-loop ((out !f64-vec) (src f64-vec) (off i64) (i i64) (m8 i64) (m i64)) -> !f64-vec
+    (if (fx>= i m8) (paste-f64-tail out src off i m)
+      (let* ((o (fx+ off i))
+             ((v7 !f64-vec) (put out (fx+ o 7) (f64-vec-ref src (fx+ i 7))))
+             ((v0 !f64-vec) (put v7 o (f64-vec-ref src i)))
+             ((v1 !f64-vec) (put v0 (fx+ o 1) (f64-vec-ref src (fx+ i 1))))
+             ((v2 !f64-vec) (put v1 (fx+ o 2) (f64-vec-ref src (fx+ i 2))))
+             ((v3 !f64-vec) (put v2 (fx+ o 3) (f64-vec-ref src (fx+ i 3))))
+             ((v4 !f64-vec) (put v3 (fx+ o 4) (f64-vec-ref src (fx+ i 4))))
+             ((v5 !f64-vec) (put v4 (fx+ o 5) (f64-vec-ref src (fx+ i 5)))))
+        (paste-f64-loop (put v5 (fx+ o 6) (f64-vec-ref src (fx+ i 6))) src off (fx+ i 8) m8 m))))
+
+  ;; Rebases non-canonical NaN entries from slice src[0..m) (keyed 0..m-1 in sns) into chunk-wide [off..off+m) in out.
+  (def- merge-slice-nans ((src f64-vec) (sns (map i64 int)) (off i64) (i i64) (m i64) (out (!map i64 int))) -> (!map i64 int)
+    (if (fx>= i m) out
+      (let ((x (f64-vec-ref src i)))
+        (if (f64= x x)
+          (merge-slice-nans src sns off (fx+ i 1) m out)
+          (let ((b (get sns i)))
+            (merge-slice-nans src sns off (fx+ i 1) m (if (null b) out (put out (fx+ off i) b))))))))
+
+  ;; Counts total Seg entries across a list of Bytes slice Vals.
+  (def- count-slice-segs ((xs (list Vals)) (acc i64)) -> i64
+    (if (null xs) acc
+      (match (car xs)
+        ((Bytes gs) (count-slice-segs (cdr xs) (fx+ acc (len gs))))
+        (_ -1))))
+
+  ;; Returns the first Seg in xs, or nil when all segment vectors are empty.
+  (def- first-slice-seg ((xs (list Vals))) -> (? by/Seg)
+    (if (null xs) nil
+      (match (car xs)
+        ((Bytes gs) (if (fx> (len gs) 0) (at gs 0) (first-slice-seg (cdr xs))))
+        (_ nil))))
+
+  ;; Copies one Seg vector gs[i..m) into !vec out starting at k.
+  (def- paste-segs-vec ((out (!vec by/Seg)) (gs (vec by/Seg)) (k i64) (i i64) (m i64)) -> (!vec by/Seg)
+    (if (fx>= i m) out (paste-segs-vec (vec-set out (fx+ k i) (at gs i)) gs k (fx+ i 1) m)))
+
+  ;; Concatenates per-slice Bytes segment vectors in order into a single chunk-wide Vals.
+  (def- stitch-bytes-lp ((xs (list Vals)) (k i64) (out (!vec by/Seg))) -> Vals
+    (if (null xs) (let (((done (vec by/Seg)) out)) (Bytes done))
+      (match (car xs)
+        ((Bytes gs) (let ((m (len gs))) (stitch-bytes-lp (cdr xs) (fx+ k m) (paste-segs-vec out gs k 0 m))))
+        (_ (Bytes (vec))))))
+
+  ;; Pastes I32s slice vectors in order into chunk-wide !i32-vec out (fails closed on mismatched entry counts).
+  (def- stitch-i32-lp ((xs (list Vals)) (off i64) (out !i32-vec)) -> Vals
+    (if (null xs) (let ((done out)) (if (fx= off (i32-vec-len done)) (I32s done) (I32s (i32-vec-make 0 0))))
+      (match (car xs)
+        ((I32s a)
+         (let ((m (i32-vec-len a)))
+           (if (or (fx< off 0) (fx> m (fx- (i32-vec-len out) off)))
+             (I32s (i32-vec-make 0 0))
+             (stitch-i32-lp (cdr xs) (fx+ off m)
+               (if (fx< m 8) (paste-i32-tail out a off 0 m) (paste-i32-loop out a off 0 (fx- m 7) m))))))
+        (_ (I32s (i32-vec-make 0 0))))))
+
+  ;; Pastes Ints slice vectors in order into chunk-wide !i64-vec out (fails closed on mismatched entry counts).
+  (def- stitch-i64-lp ((xs (list Vals)) (off i64) (out !i64-vec)) -> Vals
+    (if (null xs) (let ((done out)) (if (fx= off (i64-vec-len done)) (Ints done) (Ints (i64-vec-make 0 0))))
+      (match (car xs)
+        ((Ints a)
+         (let ((m (i64-vec-len a)))
+           (if (or (fx< off 0) (fx> m (fx- (i64-vec-len out) off)))
+             (Ints (i64-vec-make 0 0))
+             (stitch-i64-lp (cdr xs) (fx+ off m)
+               (if (fx< m 8) (paste-i64-tail out a off 0 m) (paste-i64-loop out a off 0 (fx- m 7) m))))))
+        (_ (Ints (i64-vec-make 0 0))))))
+
+  ;; Pastes Floats slice vectors in order into chunk-wide !f64-vec out while rebasing any non-canonical NaN entries.
+  (def- stitch-f64-lp ((xs (list Vals)) (off i64) (out !f64-vec) (ns (!map i64 int))) -> Vals
+    (if (null xs) (let ((done out)) (if (fx= off (f64-vec-len done)) (Floats done ns) (Floats (f64-vec-make 0 0.0) (map))))
+      (match (car xs)
+        ((Floats a sns)
+         (let ((m (f64-vec-len a)))
+           (if (or (fx< off 0) (fx> m (fx- (f64-vec-len out) off)))
+             (Floats (f64-vec-make 0 0.0) (map))
+             (let* (((ns1 (!map i64 int)) (if (fx= (len sns) 0) ns (merge-slice-nans a sns off 0 m ns)))
+                    ((o1 !f64-vec) (if (fx< m 8) (paste-f64-tail out a off 0 m) (paste-f64-loop out a off 0 (fx- m 7) m))))
+               (stitch-f64-lp (cdr xs) (fx+ off m) o1 ns1)))))
+        (_ (Floats (f64-vec-make 0 0.0) (map))))))
+
+  ;; Validates contiguous BYTE_ARRAY Seg coverage across gs[0..m) from cursor to target (seg-base == scur, seg-count >= 0).
+  (def- seg-cov-ok? ((gs (vec by/Seg)) (i i64) (m i64) (scur i64) (target i64)) -> bool
+    (if (fx>= i m)
+      (and (fx> m 0) (fx= scur target))
+      (let* ((g (at gs i)) (gc (by/seg-count g)))
+        (and (fx= (by/seg-base g) scur)
+             (fx>= gc 0)
+             (fx<= gc (fx- target scur))
+             (fx= (i64-vec-len (by/seg-offsets g)) (fx+ gc 1))
+             (seg-cov-ok? gs (fx+ i 1) m (fx+ scur gc) target)))))
+
+  ;; Validates every (Vals, SpanSlice) pair against expected base, entries, and contiguous [0..cnt) coverage.
+  (def- stitch-slices-ok? ((xs (list Vals)) (sls (list p/SpanSlice)) (ty i64) (cursor i64) (cnt i64)) -> bool
+    (cond
+      ((null xs) (and (null sls) (fx= cursor cnt)))
+      ((null sls) nil)
+      (t (let* ((sl (car sls)) (se (p/spanslice-entries sl)))
+           (and (fx= (p/spanslice-base sl) cursor)
+                (fx> se 0)
+                (fx<= se (fx- cnt cursor))
+                (let ((nxt (fx+ cursor se)))
+                  (and (cond
+                         ((fx= ty 1) (match (car xs) ((I32s a) (fx= (i32-vec-len a) se)) (_ nil)))
+                         ((fx= ty 2) (match (car xs) ((Ints a) (fx= (i64-vec-len a) se)) (_ nil)))
+                         ((fx= ty 5) (match (car xs) ((Floats a _ns) (fx= (f64-vec-len a) se)) (_ nil)))
+                         ((fx= ty 6) (match (car xs) ((Bytes gs) (seg-cov-ok? gs 0 (len gs) cursor nxt)) (_ nil)))
+                         (t nil))
+                       (stitch-slices-ok? (cdr xs) (cdr sls) ty nxt cnt))))))))
+
+  ;; Concatenates ordered sub-chunk Vals slices xs matching sls into (? Vals) of cnt entries (nil on any mismatch).
+  (def stitch-vals ((xs (list Vals)) (sls (list p/SpanSlice)) (ty i64) (cnt i64)) -> (? Vals)
+    (cond
+      ((or (fx<= cnt 0) (null xs) (not (stitch-slices-ok? xs sls ty 0 cnt)))
+       nil)
+      ((fx= ty 1) (stitch-i32-lp xs 0 (i32-vec-make cnt 0)))
+      ((fx= ty 2) (stitch-i64-lp xs 0 (i64-vec-make cnt 0)))
+      ((fx= ty 5) (stitch-f64-lp xs 0 (f64-vec-make cnt 0.0) (make-map)))
+      (t (let ((tot (count-slice-segs xs 0)) (g0 (first-slice-seg xs)))
+           (if (or (fx<= tot 0) (null g0)) nil (stitch-bytes-lp xs 0 (vec-make tot g0)))))))
+
+  ;; Finalizes a dense raw !f64-vec into Vals: O(n) SIMD f64-vec-sum (O(1) extra space), falling back on NaN or
+  ;; canceling +Inf/-Inf to an 8-lane unrolled in-place scan that canonicalizes NaNs and records exact 64-bit bits.
+  (def finish-f64! ((fv !f64-vec) (tab f64-vec) (i i64) (n i64) (stop i64) (cbits int) (ns (!map i64 int))) -> Vals
+    (cond
+      ((fx< i 0)
+       (let ((sum (f64-vec-sum fv)) (m (f64-vec-len fv)))
+         (if (f64= sum sum) (let ((done fv)) (Floats done ns))
+           (finish-f64! fv tab 0 m 0 (* 2146959360 4294967296) ns))))
+      ((fx>= i n) (let ((done fv)) (Floats done ns)))
+      ((and (fx>= i stop) (fx<= (fx+ i 8) n))
+       (let* ((x7 (f64-vec-ref fv (fx+ i 7)))
+              (s (f64+ (f64+ (f64+ (f64-vec-ref fv i) (f64-vec-ref fv (fx+ i 1)))
+                             (f64+ (f64-vec-ref fv (fx+ i 2)) (f64-vec-ref fv (fx+ i 3))))
+                       (f64+ (f64+ (f64-vec-ref fv (fx+ i 4)) (f64-vec-ref fv (fx+ i 5)))
+                             (f64+ (f64-vec-ref fv (fx+ i 6)) x7)))))
+         (if (f64= s s)
+           (finish-f64! fv tab (fx+ i 8) n stop cbits ns)
+           (finish-f64! fv tab i n (fx+ i 8) cbits ns))))
+      (t (let ((x (f64-vec-ref fv i)))
+           (if (f64= x x)
+             (finish-f64! fv tab (fx+ i 1) n stop cbits ns)
+             (let ((bits (f64->bits x)))
+               (finish-f64! (put fv i (f64-vec-ref tab 2048)) tab (fx+ i 1) n stop cbits
+                            (if (= bits cbits) ns (put ns i bits)))))))))
+
+  ;; Decodes one pre-planned, pre-charged required PLAIN/SNAPPY/LZ4_RAW INT64/DOUBLE slab reusing ONE scratch !u8-vec across all chunks.
+  (def fill-plain-slab ((s str) (pl p/PlainPlan) (ty i64) (tab f64-vec) (iout !i64-vec) (fout !f64-vec)) -> (? Vals)
+    (let* ((spans (p/plainplan-spans pl)) (mx (p/plainplan-max-raw pl))
+           ((sc !u8-vec) (if (fx= mx 0) (u8-vec-make 0 0) (u8-vec-make (fx+ mx 64) 0))))
+      (if (fx= ty 2)
+        (let (((iv !i64-vec) (stream-plain-ints s spans 0 sc iout))) (if (fx= (i64-vec-len iv) 0) nil (Ints iv)))
+        (let (((fv !f64-vec) (stream-plain-doubles s spans 0 sc fout))) (if (fx= (f64-vec-len fv) 0) nil (finish-f64! fv tab -1 0 0 0 (make-map)))))))
+
+  ;; Charges a succeeded SpanSlice's page spans against bg in page order without re-inflating any page.
+  (def- charge-slice-spans ((xs (list p/PlainSpan)) (bg p/Budget) (ent i64) (pgs i64)) -> (r/Result (tuple p/Budget i64 i64) str)
+    (if (null xs) (r/Ok (vec bg ent pgs))
+      (let* ((sp (car xs)) (raw (p/plainspan-raw sp)) (pn (p/plainspan-n sp))
+             (inf (if (fx= (p/plainspan-codec sp) 0) 0 raw)))
+        (cond
+          ((fx<= (p/budget-pages bg) 0) (r/Err (w/budget-error "pages")))
+          ((fx> inf (p/budget-raw bg)) (r/Err (w/budget-error "bytes")))
+          ((fx< pn 0) (r/Err "parquet: invalid page value count"))
+          ((fx> pn (p/budget-values bg)) (r/Err (w/budget-error "values")))
+          (t (charge-slice-spans (cdr xs)
+               (p/make-budget (fx- (p/budget-raw bg) inf) (fx- (p/budget-pages bg) 1) (fx- (p/budget-values bg) pn))
+               (fx+ ent pn) (fx+ pgs 1)))))))
+
+  ;; Sequentially inflates and decodes ONLY a declined SpanSlice's pages, matching scan-chunk + decode-chunk diagnostics.
+  (def- decode-declined-slice ((s str) (xs (list p/PlainSpan)) (ty i64) (sbase i64) (se i64) (loc i64) (pgs i64)
+                               (bg p/Budget) (tab f64-vec)
+                               (iout !i64-vec) (fout !f64-vec) (i32out !i32-vec) (segs (list by/Seg))) -> (r/Result (tuple Vals p/Budget i64) str)
+    (if (null xs)
+      (if (not (fx= loc se))
+        (r/Err "parquet: column chunk value count mismatch")
+        (let ((vs (cond ((fx= ty 1) (I32s i32out))
+                        ((fx= ty 2) (Ints iout))
+                        ((fx= ty 5) (finish-f64! fout tab -1 0 0 0 (make-map)))
+                        (t (Bytes (apply vec (reverse segs)))))))
+          (r/Ok (vec vs bg pgs))))
+      (let* ((sp (car xs))
+             (q (p/plainspan-q sp))
+             (e (p/plainspan-e sp))
+             (raw (p/plainspan-raw sp))
+             (pn (p/plainspan-n sp))
+             (cd (p/plainspan-codec sp))
+             (inf (if (fx= cd 0) 0 raw))
+             (tw (cond ((fx= ty 1) 4) ((fx= ty 6) 0) (t 8))))
+        (cond
+          ((fx<= (p/budget-pages bg) 0) (r/Err (w/budget-error "pages")))
+          ((fx> inf (p/budget-raw bg)) (r/Err (w/budget-error "bytes")))
+          ((fx< pn 0) (r/Err "parquet: invalid page value count"))
+          ((or (fx> pn (p/budget-values bg)) (fx> pn (fx- se loc))) (r/Err (if (fx> pn (p/budget-values bg)) (w/budget-error "values") "parquet: column chunk value count mismatch")))
+          (t
+           (match (p/inflate-page s q e raw cd)
+             ((r/Err er) (r/Err er))
+             ((r/Ok spn)
+               (let ((pg (p/span-bytes spn))
+                     (st (p/span-start spn))
+                     (en (p/span-end spn))
+                     (bg1 (p/make-budget (fx- (p/budget-raw bg) inf) (fx- (p/budget-pages bg) 1) (fx- (p/budget-values bg) pn))))
+                 (cond
+                   ((and (fx> tw 0) (fx> (fx* pn tw) raw))
+                    (r/Err "parquet: truncated PLAIN values"))
+                   ((fx= ty 6)
+                    (match (by/plain-seg pg st en (fx+ sbase loc) pn (i64-vec-make 0 0) 0 t)
+                      ((r/Err er) (r/Err er))
+                      ((r/Ok seg)
+                       (decode-declined-slice s (cdr xs) ty sbase se (fx+ loc pn) (fx+ pgs 1) bg1 tab iout fout i32out (cons seg segs)))))
+                   (t
+                    (decode-declined-slice s (cdr xs) ty sbase se (fx+ loc pn) (fx+ pgs 1) bg1 tab
+                      (if (fx= ty 2) (str-to-i64-into! pg st iout loc pn) iout)
+                      (if (fx= ty 5) (str-to-f64-into! pg st fout loc pn) fout)
+                      (if (fx= ty 1) (str-to-i32v-into! pg st i32out loc pn) i32out)
+                      segs)))))))))))
+
+  ;; Walks SpanSlices in ascending order, reusing succeeded sibling Vals (0 re-decode!) and sequentially decoding declined slices.
+  (def- recover-slices-lp ((s str) (orig-sls (list p/SpanSlice)) (sls (list p/SpanSlice)) (ovs (list (? Vals)))
+                           (ty i64) (cnt i64) (bg p/Budget) (tab f64-vec)
+                           (ent i64) (pgs i64) (dec i64) (acc (list Vals))) -> (pair i64 (r/Result (? Vals) str))
+    (cond
+      ((null sls)
+       (if (or (not (null ovs)) (not (fx= ent cnt)))
+         (cons dec (r/Err "parquet: column chunk value count mismatch"))
+         (let ((vcost (fx* 8 (if (fx= ty 6) (fx+ cnt pgs) cnt))))
+           (match (p/charge bg vcost)
+             ((r/Err er) (cons dec (r/Err er)))
+             ((r/Ok _bg2) (cons dec (r/Ok (stitch-vals (reverse acc) orig-sls ty cnt))))))))
+      ((null ovs) (cons dec (r/Err "parquet: column chunk value count mismatch")))
+      (t
+       (let* ((sl (car sls))
+              (se (p/spanslice-entries sl))
+              (xs (p/spanslice-spans sl))
+              (v0 (car ovs)))
+         (cond
+           ((or (fx<= se 0) (null xs))
+            (cons dec (r/Err "parquet: column chunk value count mismatch")))
+           ((not (null v0))
+            (match (charge-slice-spans xs bg 0 0)
+              ((r/Err er) (cons dec (r/Err er)))
+              ((r/Ok tup)
+               (if (not (fx= (at tup 1) se))
+                 (cons dec (r/Err "parquet: column chunk value count mismatch"))
+                 (recover-slices-lp s orig-sls (cdr sls) (cdr ovs) ty cnt (at tup 0) tab
+                                    (fx+ ent se) (fx+ pgs (at tup 2)) dec (cons v0 acc))))))
+           (t
+            (let ((res (decode-declined-slice s xs ty (p/spanslice-base sl) se 0 0 bg tab
+                         (if (fx= ty 2) (i64-vec-make se 0) (i64-vec-make 0 0))
+                         (if (fx= ty 5) (f64-vec-make se 0.0) (f64-vec-make 0 0.0))
+                         (if (fx= ty 1) (i32-vec-make se 0) (i32-vec-make 0 0)) nil)))
+              (match res
+                ((r/Err er) (cons (fx+ dec 1) (r/Err er)))
+                ((r/Ok tup)
+                 (recover-slices-lp s orig-sls (cdr sls) (cdr ovs) ty cnt (at tup 1) tab
+                                    (fx+ ent se) (fx+ pgs (at tup 2)) (fx+ dec 1) (cons (at tup 0) acc)))))))))))
+
+  ;; Recovers a partially-declined ZSTD SpanSlice chunk without re-decoding succeeded sibling slices;
+  ;; returns (decoded_slice_count . Result((? Vals), err)).
+  (def recover-zstd-slices ((s str) (sls (list p/SpanSlice)) (opt-vs (list (? Vals)))
+                            (ty i64) (cnt i64) (bg0 p/Budget) (tab f64-vec)) -> (pair i64 (r/Result (? Vals) str))
+    (cond
+      ((fx> cnt (p/max-entries)) (cons 0 (r/Err "parquet: column chunk exceeds 33554431 entries")))
+      ((fx> cnt (p/budget-values bg0)) (cons 0 (r/Err (w/budget-error "values"))))
+      (t (recover-slices-lp s sls sls opt-vs ty cnt bg0 tab 0 0 0 nil)))))
