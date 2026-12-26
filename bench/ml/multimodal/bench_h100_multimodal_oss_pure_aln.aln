@@ -1,0 +1,646 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/multimodal/bench_h100_multimodal_oss_pure_aln.aln -- Pure-Alien Dual-Arch (A100 sm_80 + Hopper H100 sm_90a)
+;;; Multimodal OSS Benchmark Driver (Whisper Large-v3 1.55B, Flux.1-schnell 12B, Qwen3-VL-8B ViT).
+;;;
+;;; On Hopper H100 (sm_90a), dispatches Pure-Alien (.aln -> PTX) WGMMA FA3 kernels from
+;;; cuda_h100_mm_wgmma_ptx.aln inside captured CUDA Graphs:
+;;;   - k_mm_h100_flux_attn_qkv_wgmma_bf16 (256T / 2 WG, 96 KiB SWIZZLE_128B, D=128 packed-QKV -> strided CAT)
+;;;   - k_mm_h100_qwen_vit_attn_wgmma_bf16 (256T / 2 WG, 96 KiB SWIZZLE_128B, D=72/80 BHSD -> tok72)
+;;; On Ampere A100 (sm_80), falls back cleanly to FX_ATTN_QKV / VLM_FLASH_FWD_D80 (zero regression).
+;;; Supports --parity-out DIR to save exact Flux & Qwen3-VL ViT outputs for numerical parity verification.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.safetensors :as st)
+(import ml.whisper_serve :as wh)
+(import ml.flux_serve :as fx)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_vl_serve :as vlm)
+(import cuda_h100_mm_wgmma_ptx :as mmptx)
+
+;; Unwraps (ok . v) or aborts with context.
+(def- must ((ctx str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "MM-H100 [" ctx "]: " (str (cdr r))))))
+
+;; Ceiling integer division.
+(def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+;; Scans all CLI args into a map: rejects unknown flags, duplicate flags, missing or flag-like values, and stray args.
+;; Pass literal paths starting with '-' using a './' prefix (e.g. ./--mode).
+(def- parse-mm-cli-loop! ((xs (list str)) (known (list str)) (acc (map str str))) -> (map str str) !io
+  (if (null xs) acc
+    (let ((k (car xs)))
+      (cond
+        ((not (member k known))
+         (error (cat "MM-H100: unknown or unexpected argument: " k)))
+        ((has acc k)
+         (error (cat "MM-H100: duplicate flag: " k)))
+        ((null (cdr xs))
+         (error (cat "MM-H100: missing value for " k)))
+        (t
+         (let ((v (car (cdr xs))))
+           (if (and (fx> (len v) 0) (string-eq-at v 0 "-"))
+             (error (cat "MM-H100: missing value for " k " (got flag-like token " v "; use ./ prefix for literal path)"))
+             (parse-mm-cli-loop! (cdr (cdr xs)) known (put acc k v)))))))))
+
+;; Strips optional native-binary launcher prefix (`--call <fn> --` or leading `--`) before strict CLI parsing.
+(def- strip-mm-launcher-argv ((xs (list str))) -> (list str)
+  (cond ((and (not (null xs)) (equal (car xs) "--call") (not (null (cdr xs))))
+         (strip-mm-launcher-argv (cdr (cdr xs))))
+        ((and (not (null xs)) (equal (car xs) "--"))
+         (cdr xs))
+        (t xs)))
+
+;; Parses all multimodal CLI options strictly before starting the daemon.
+(def- parse-mm-args! ((args (list str))) -> (map str str) !io
+  (parse-mm-cli-loop! (strip-mm-launcher-argv args)
+    '("--whisper-ckpt" "--flux-ckpt" "--flux-cond" "--qwen-ckpt" "--fixtures" "--parity-out" "--iters" "--out-json")
+    (map)))
+
+;; Reads an integer INFO field from the daemon, failing closed if missing or non-integer.
+(def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess)))
+         (raw (map-get-or m k "")))
+    (if (equal raw "")
+      (error (cat "MM-H100 [info]: missing integer key " k))
+      (let ((v (s/parse-int-strict raw)))
+        (if (null v)
+          (error (cat "MM-H100 [info]: invalid integer for " k ": " raw))
+          v)))))
+
+;; Formats f64 to 2 decimal places.
+(def- f2 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 100.0) 0.5)))
+         (w (fx/ sc 100)) (fr (fxmod sc 100))
+         (fs (if (fx< fr 10) (cat "0" (str fr)) (str fr))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Formats f64 to 1 decimal place.
+(def- f1 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10.0) 0.5))))
+    (cat (if neg "-" "") (str (fx/ sc 10)) "." (str (fxmod sc 10)))))
+
+;; Inserts x into an ascending f64 list.
+(def- ins-f64 ((x f64) (ys (list f64))) -> (list f64)
+  (cond ((null ys) (list x))
+        ((not (f64> x (car ys))) (cons x ys))
+        (t (cons (car ys) (ins-f64 x (cdr ys))))))
+
+;; Insertion-sorts f64 values ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Formats f64 to 5 decimal places for raw timing samples.
+(def- f5 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 100000.0) 0.5)))
+         (w (fx/ sc 100000)) (fr (fxmod sc 100000))
+         (fs (str fr))
+         (pad (cond ((fx< fr 10) "0000") ((fx< fr 100) "000") ((fx< fr 1000) "00") ((fx< fr 10000) "0") (t ""))))
+    (cat (if neg "-" "") (str w) "." pad fs)))
+
+;; Formats a list of f64 samples as a JSON array with 5 decimal places.
+(def- f64-list-json ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (f64-list-json (cdr xs) (cons (f5 (car xs)) acc))))
+
+;; Returns the exact median of a non-empty f64 list (averages middle pair for even counts).
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((sv (sort-f64 xs nil)) (n (length sv)) (h (fx/ n 2)))
+    (if (fx= (fxmod n 2) 1) (nth h sv)
+      (f64* 0.5 (f64+ (nth (fx- h 1) sv) (nth h sv))))))
+
+;; Recursive helper for join-sp.
+(def- join-sp-go ((xs (list any)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ")
+    (let ((x (car xs)))
+      (join-sp-go (cdr xs) (cons (if (stringp x) x (str x)) acc)))))
+
+;; Joins any list of values with single spaces.
+(def- join-sp ((xs (list any))) -> str (join-sp-go xs nil))
+
+;; Resolves daemon binary from env or rt-build-daemon.
+(def- resolve-rt-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((e1 (sh/getenv "ALIEN_ML_RT_BIN")) (e2 (sh/getenv "ALIEN_ML_RT")))
+    (cond ((and (stringp e1) (fx> (len e1) 0)) e1)
+          ((and (stringp e2) (fx> (len e2) 0)) e2)
+          (t (must "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
+
+;; Loads Pure-Alien Hopper sm_90a WGMMA FA3 kernels when arch is sm_90.
+(def- load-mm-kernels! ((sess rt/RtSession)) -> (map str any) (!io !fs !net !try)
+  (let* ((arch (rt/rt-session-arch sess))
+         (is90 (eq arch 'sm_90))
+         (m0 (put (map) "is90" is90)))
+    (if is90
+      (let* ((ptx (str (must "emit-mm-sm90" (mmptx/mm-h100-emit-sm90-ptx))))
+             (kf (must "load-flux-wgmma" (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_flux_attn_qkv_wgmma_bf16" ptx 256 98304)))
+             (kq (must "load-qwen-wgmma" (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_qwen_vit_attn_wgmma_bf16" ptx 256 98304))))
+        (put (put m0 "flux_attn" kf) "qwen_attn" kq))
+      m0)))
+
+;; ---- 1. Whisper Large-v3 (1.55B) ----
+
+;; Runs iters Whisper benchmark iterations collecting (enc-ms, dec-ms, tot-ms).
+(def- wh-iters! ((sess rt/RtSession) (e wh/WhEngine) (pfx (list i64)) (gen i64) (rem i64)
+                 (es (list f64)) (ds (list f64)) (ts (list f64))) -> (list (list f64)) (!io !fs !net !try)
+  (if (fx<= rem 0) (list es ds ts)
+    (let ((r (wh/wh-bench-run! sess e pfx gen)))
+      (wh-iters! sess e pfx gen (fx- rem 1) (cons (nth 0 r) es) (cons (nth 1 r) ds) (cons (nth 2 r) ts)))))
+
+;; Benchmarks one Whisper batch size (loads fixture mel from in-dir when set; dumps enc_out + dec_logits to par-dir).
+(def- wh-bench-b! ((sess rt/RtSession) (m wh/WhModel) (b i64) (gen i64) (iters i64) (in-dir str) (par-dir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((pfx (list 50258 50259 50360 50364))
+         (max-t (fx+ (fx+ (length pfx) gen) 4))
+         (c (wh/whmodel-cfg m))
+         (e (must "wh-eng" (wh/wh-engine-new! sess m b max-t t)))
+         (_fm (if (fx> (len in-dir) 0)
+                (let ((mfid (car (must "st-wm" (st/st-open! sess (cat in-dir "/whisper_mel_b" (str b) ".safetensors"))))))
+                  (must "st-wml" (st/st-load-into! sess mfid "mel" (wh/whengine-mel e) 0))
+                  (st/st-close! sess mfid))
+                (wh/wh-call! sess (cat "WHISPER_RANDN_F16 " (str (wh/whengine-mel e)) " " (str (fx+ 42 b)) " 0.0 0.25"))))
+         (_w (wh/wh-bench-run! sess e pfx gen))
+         (res (wh-iters! sess e pfx gen iters nil nil nil))
+         (enc (median-f64 (nth 0 res))) (dec (median-f64 (nth 1 res))) (tot (median-f64 (nth 2 res)))
+         (tot-reps (reverse (nth 2 res)))
+         (steps (fx+ (length pfx) gen)) (ms-tok (f64/ dec (f64 steps)))
+         (tok-s (f64/ (f64* (f64 b) (f64 steps)) (f64/ dec 1000.0)))
+         (xrt (f64/ (f64* (f64 b) 30.0) (f64/ tot 1000.0))))
+    (if (fx> (len par-dir) 0)
+      (let* ((wid (must "st-whw" (st/st-save-begin! sess (cat par-dir "/alien_whisper_b" (str b) ".safetensors"))))
+             (_a1 (must "st-whe" (st/st-save-add! sess wid "enc_out"
+                                                  (list b (wh/whconfig-max-src c) (wh/whconfig-dim c))
+                                                  (wh/whengine-enc-out e))))
+             (_a2 (must "st-whd" (st/st-save-add! sess wid "dec_logits"
+                                                  (list b (fx* 8 (cdiv (wh/whconfig-vocab c) 8)))
+                                                  (wh/whengine-dec-logits e)))))
+        (must "st-whc" (st/st-save-commit! sess wid)))
+      nil)
+    (print (cat "[ALIEN-ML] Whisper B=" (str b) " enc=" (f2 enc) "ms dec=" (f2 dec)
+                "ms (" (f2 ms-tok) "ms/tok, " (f1 tok-s) " tok/s) tot=" (f2 tot) "ms xRT=" (f1 xrt) "x"))
+    (wh/wh-engine-free! sess e)
+    (wh/wh-call! sess "L3_TRIM_POOL")
+    (cat "\"B" (str b) "\":{\"enc_ms\":" (f5 enc) ",\"dec_ms\":" (f5 dec) ",\"tot_ms\":" (f5 tot)
+         ",\"reps_ms\":" (f64-list-json tot-reps nil)
+         ",\"ms_per_tok\":" (f2 ms-tok) ",\"tok_s\":" (f1 tok-s) ",\"xrt\":" (f1 xrt) "}")))
+
+;; Benchmarks all Whisper batch sizes.
+(def- wh-batches! ((sess rt/RtSession) (m wh/WhModel) (bs (list i64)) (gen i64) (iters i64) (in-dir str) (par-dir str)
+                   (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null bs) (reverse acc)
+    (wh-batches! sess m (cdr bs) gen iters in-dir par-dir (cons (wh-bench-b! sess m (car bs) gen iters in-dir par-dir) acc))))
+
+;; Runs the full Whisper Large-v3 benchmark.
+(def- run-whisper! ((sess rt/RtSession) (ckpt str) (iters i64) (in-dir str) (par-dir str)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((m (must "wh-load" (wh/wh-load-dir! sess ckpt)))
+         (_p (print (cat "[WHISPER] Loaded in " (f1 (wh/whmodel-load-ms m)) " ms")))
+         (frags (wh-batches! sess m (list 1 4 8) 64 iters in-dir par-dir nil)))
+    (wh/wh-model-free! sess m)
+    (wh/wh-call! sess "L3_TRIM_POOL")
+    (cat "\"whisper\":{" (string-join frags ",") "}")))
+
+;; ---- 2. Flux.1-schnell (12B DiT + VAE) with Pure-Alien Hopper WGMMA D=128 FA3 ----
+
+;; Formats handle+offset token for FX_* verbs.
+(def- po ((h i64) (off i64)) -> str (if (fx= off 0) (str h) (cat (str h) "+" (str off))))
+
+;; Sends one FX_* command via l3-call!.
+(def- fx-call! ((sess rt/RtSession) (toks (list any))) -> str (!io !net !try)
+  (l3/l3-call! sess (join-sp toks)))
+
+;; Gets weight handle wk from Flux engine model.
+(def- fx-w ((e fx/FxEngine) (wk str)) -> i64 (get (fx/fxmodel-w (fx/fxengine-model e)) wk))
+
+;; Flux AdaLN double-block modulation width.
+(def- fx-moda-w ((c fx/FxConfig)) -> i64 (fx* (fx* 12 (fx/fxconfig-layers c)) (fx/fxconfig-dim c)))
+
+;; Flux AdaLN single-block + norm_out modulation width.
+(def- fx-modb-w ((c fx/FxConfig)) -> i64 (fx* (fx+ (fx* 3 (fx/fxconfig-single c)) 2) (fx/fxconfig-dim c)))
+
+;; Double-block modulation slice token.
+(def- fx-dmod ((e fx/FxEngine) (k i64) (d i64) (txt bool) (jj i64)) -> str
+  (let* ((c (fx/fxengine-cfg e)) (dm (fx/fxconfig-dim c)))
+    (po (fx/fxengine-buf e "MODA") (fx+ (fx* k (fx-moda-w c)) (fx* dm (fx+ (fx* 12 d) (fx+ (if txt 6 0) jj)))))))
+
+;; Single-block modulation slice token.
+(def- fx-smod ((e fx/FxEngine) (k i64) (i i64) (jj i64)) -> str
+  (let* ((c (fx/fxengine-cfg e)) (dm (fx/fxconfig-dim c)))
+    (po (fx/fxengine-buf e "MODB") (fx+ (fx* k (fx-modb-w c)) (fx* dm (fx+ (fx* 3 i) jj))))))
+
+;; Flux BF16 GEMM wrapper.
+(def- fx-lin! ((sess rt/RtSession) (e fx/FxEngine) (wk str) (ep str) (a str) (lda i64) (c str) (ldc i64)
+               (m i64) (n i64) (k i64)) -> bool (!io !net !try)
+  (let ((bias (if (equal ep "none") "0" (str (fx-w e (cat wk ".b"))))))
+    (fx-call! sess (list "FX_GEMM" ep a lda (fx-w e wk) k bias c ldc m n k 1))
+    t))
+
+;; Flux modulated LayerNorm + gated residual.
+(def- fx-lnmod! ((sess rt/RtSession) (e fx/FxEngine) (off i64) (gate str) (shift str) (scale str) (rows i64))
+  -> bool (!io !net !try)
+  (let ((dm (fx/fxconfig-dim (fx/fxengine-cfg e))))
+    (fx-call! sess (list "FX_LN_MOD" (po (fx/fxengine-buf e "X") off) dm (po (fx/fxengine-buf e "Y") off) dm
+                         gate shift scale (po (fx/fxengine-buf e "N") off) dm rows dm 0.000001))
+    t))
+
+;; Flux modulated LayerNorm without residual.
+(def- fx-lnmod0! ((sess rt/RtSession) (e fx/FxEngine) (off i64) (shift str) (scale str) (rows i64))
+  -> bool (!io !net !try)
+  (let ((dm (fx/fxconfig-dim (fx/fxengine-cfg e))))
+    (fx-call! sess (list "FX_LN_MOD" (po (fx/fxengine-buf e "X") off) dm "0" 0 "0"
+                         shift scale (po (fx/fxengine-buf e "N") off) dm rows dm 0.000001))
+    t))
+
+;; Flux in-place QK RMSNorm + RoPE on packed QKV.
+(def- fx-qkrope! ((sess rt/RtSession) (e fx/FxEngine) (qkv str) (qw i64) (kw i64) (rows i64) (s0 i64))
+  -> bool (!io !net !try)
+  (let ((c (fx/fxengine-cfg e)))
+    (fx-call! sess (list "FX_QKNORM_ROPE_INPLACE" qkv (fx* 3 (fx/fxconfig-dim c)) qw kw
+                         (fx/fxengine-buf e "COS") (fx/fxengine-buf e "SIN") rows
+                         (fx/fxconfig-heads c) (fx/fxengine-seq e) s0 0.000001))
+    t))
+
+;; Flux joint attention: Pure-Alien Hopper WGMMA D=128 FA3 on sm_90a, FX_ATTN_QKV on sm_80.
+(def- fx-attn-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (ldo i64)) -> bool (!io !net !try)
+  (let* ((c (fx/fxengine-cfg e)) (H (fx/fxconfig-heads c)) (S (fx/fxengine-seq e))
+         (ldqkv (fx* 3 (fx/fxconfig-dim c))))
+    (if (get ks "is90")
+      (must "launch:flux_attn_wgmma"
+            (rt/rt-kernel-launch-smem sess (get ks "flux_attn") (list (cdiv S 128) H) '(256) 98304 nil
+              (list (list "r" "bf16" (fx/fxengine-buf e "QKV"))
+                    (list "w" "bf16" (fx/fxengine-buf e "CAT"))
+                    (list "s" "i32" ldqkv) (list "s" "i32" ldo) (list "s" "i32" H) (list "s" "i32" S))))
+      (fx-call! sess (list "FX_ATTN_QKV" (fx/fxengine-buf e "QKV") ldqkv
+                           (fx/fxengine-buf e "CAT") ldo H S "0.08838834764831845")))
+    t))
+
+;; Flux double-stream block d at step k using fx-attn-fast!.
+(def- fx-double-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (k i64) (d i64)) -> bool (!io !net !try)
+  (let* ((c (fx/fxengine-cfg e)) (dm (fx/fxconfig-dim c)) (nt (fx/fxconfig-ntxt c)) (ni (fx/fxengine-nimg e))
+         (S (fx/fxengine-seq e)) (mlp (fx/fxconfig-mlp c)) (p (cat "d" (str d) ".")) (d3 (fx* 3 dm))
+         (N (fx/fxengine-buf e "N")) (Y (fx/fxengine-buf e "Y")) (QKV (fx/fxengine-buf e "QKV"))
+         (cb (fx/fxengine-buf e "CAT")) (tff (fx* S dm)) (iff (fx+ tff (fx* nt mlp)))
+         (last (fx= d (fx- (fx/fxconfig-layers c) 1))))
+    (fx-call! sess (list "FX_STREAM_FORK"))
+    (fx-lin! sess e (cat p "iqkv") "bias" (po N (fx* nt dm)) dm (po QKV (fx* nt d3)) d3 ni d3 dm)
+    (fx-qkrope! sess e (po QKV (fx* nt d3)) (fx-w e (cat p "nq")) (fx-w e (cat p "nk")) ni nt)
+    (fx-call! sess (list "FX_STREAM_USE" 1))
+    (fx-lin! sess e (cat p "tqkv") "bias" (po N 0) dm (po QKV 0) d3 nt d3 dm)
+    (fx-qkrope! sess e (po QKV 0) (fx-w e (cat p "naq")) (fx-w e (cat p "nak")) nt 0)
+    (fx-call! sess (list "FX_STREAM_JOIN"))
+    (fx-attn-fast! sess ks e dm)
+    (fx-call! sess (list "FX_STREAM_FORK"))
+    (fx-lin! sess e (cat p "iout") "bias" (po cb (fx* nt dm)) dm (po Y (fx* nt dm)) dm ni dm dm)
+    (fx-lnmod! sess e (fx* nt dm) (fx-dmod e k d nil 2) (fx-dmod e k d nil 3) (fx-dmod e k d nil 4) ni)
+    (fx-lin! sess e (cat p "iff1") "gelu_bias" (po N (fx* nt dm)) dm (po cb iff) mlp ni mlp dm)
+    (fx-lin! sess e (cat p "iff2") "bias" (po cb iff) mlp (po Y (fx* nt dm)) dm ni dm mlp)
+    (fx-lnmod! sess e (fx* nt dm) (fx-dmod e k d nil 5)
+               (if last (fx-smod e k 0 0) (fx-dmod e k (fx+ d 1) nil 0))
+               (if last (fx-smod e k 0 1) (fx-dmod e k (fx+ d 1) nil 1)) ni)
+    (fx-call! sess (list "FX_STREAM_USE" 1))
+    (fx-lin! sess e (cat p "tout") "bias" (po cb 0) dm (po Y 0) dm nt dm dm)
+    (fx-lnmod! sess e 0 (fx-dmod e k d t 2) (fx-dmod e k d t 3) (fx-dmod e k d t 4) nt)
+    (fx-lin! sess e (cat p "tff1") "gelu_bias" (po N 0) dm (po cb tff) mlp nt mlp dm)
+    (fx-lin! sess e (cat p "tff2") "bias" (po cb tff) mlp (po Y 0) dm nt dm mlp)
+    (fx-lnmod! sess e 0 (fx-dmod e k d t 5)
+               (if last (fx-smod e k 0 0) (fx-dmod e k (fx+ d 1) t 0))
+               (if last (fx-smod e k 0 1) (fx-dmod e k (fx+ d 1) t 1)) nt)
+    (fx-call! sess (list "FX_STREAM_JOIN"))
+    t))
+
+;; Flux single-stream block i at step k using fx-attn-fast!.
+(def- fx-single-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (k i64) (i i64)) -> bool (!io !net !try)
+  (let* ((c (fx/fxengine-cfg e)) (dm (fx/fxconfig-dim c)) (nt (fx/fxconfig-ntxt c)) (ni (fx/fxengine-nimg e))
+         (S (fx/fxengine-seq e)) (mlp (fx/fxconfig-mlp c)) (wc (fx+ dm mlp)) (p (cat "s" (str i) "."))
+         (ns (fx/fxconfig-single c)) (N (fx/fxengine-buf e "N")) (cb (fx/fxengine-buf e "CAT")) (d3 (fx* 3 dm))
+         (last (fx= i (fx- ns 1))) (r0 (if last nt 0)) (rows (if last ni S)) (par (fx<= S 2048)))
+    (if par (fx-call! sess (list "FX_STREAM_FORK")) nil)
+    (fx-lin! sess e (cat p "qkv") "bias" (po N 0) dm (po (fx/fxengine-buf e "QKV") 0) d3 S d3 dm)
+    (fx-qkrope! sess e (po (fx/fxengine-buf e "QKV") 0) (fx-w e (cat p "nq")) (fx-w e (cat p "nk")) S 0)
+    (fx-attn-fast! sess ks e wc)
+    (if par (fx-call! sess (list "FX_STREAM_USE" 1)) nil)
+    (fx-lin! sess e (cat p "mlp") "gelu_bias" (po N (fx* r0 dm)) dm (po cb (fx+ (fx* r0 wc) dm)) wc rows mlp dm)
+    (if par (fx-call! sess (list "FX_STREAM_JOIN")) nil)
+    (fx-lin! sess e (cat p "out") "bias" (po cb (fx* r0 wc)) wc (po (fx/fxengine-buf e "Y") (fx* r0 dm)) dm rows dm wc)
+    (if last
+      (fx-lnmod! sess e (fx* nt dm) (fx-smod e k i 2) (fx-smod e k ns 1) (fx-smod e k ns 0) ni)
+      (fx-lnmod! sess e 0 (fx-smod e k i 2) (fx-smod e k (fx+ i 1) 0) (fx-smod e k (fx+ i 1) 1) S))))
+
+;; Runs Flux double or single blocks i..n-1.
+(def- fx-blocks-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (k i64) (i i64) (n i64) (single bool))
+  -> bool (!io !net !try)
+  (if (fx>= i n) t
+    (progn
+      (if single (fx-single-fast! sess ks e k i) (fx-double-fast! sess ks e k i))
+      (fx-blocks-fast! sess ks e k (fx+ i 1) n single))))
+
+;; One Flux denoising step k using Pure-Alien Hopper WGMMA D=128 FA3 on sm_90a.
+(def- fx-step-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (k i64)) -> bool (!io !net !try)
+  (let* ((c (fx/fxengine-cfg e)) (dm (fx/fxconfig-dim c)) (nt (fx/fxconfig-ntxt c)) (ni (fx/fxengine-nimg e))
+         (X (fx/fxengine-buf e "X")) (LAT (fx/fxengine-buf e "LAT")) (VEL (fx/fxengine-buf e "VEL")))
+    (fx-lin! sess e "xemb" "bias" (po LAT 0) 64 (po X (fx* nt dm)) dm ni dm 64)
+    (fx-call! sess (list "FX_EW" 2 (fx/fxengine-buf e "CTX") 0 X (fx* nt dm) 0))
+    (fx-lnmod0! sess e (fx* nt dm) (fx-dmod e k 0 nil 0) (fx-dmod e k 0 nil 1) ni)
+    (fx-lnmod0! sess e 0 (fx-dmod e k 0 t 0) (fx-dmod e k 0 t 1) nt)
+    (fx-blocks-fast! sess ks e k 0 (fx/fxconfig-layers c) nil)
+    (fx-blocks-fast! sess ks e k 0 (fx/fxconfig-single c) t)
+    (fx-lin! sess e "pout" "bias" (po (fx/fxengine-buf e "N") (fx* nt dm)) dm (po VEL 0) 64 ni 64 dm)
+    (fx-call! sess (list "FX_EULER" LAT VEL (fx* ni 64) (fx/fx-sigma k) (fx/fx-sigma (fx+ k 1))))
+    t))
+
+;; Runs all 4 Flux denoising steps.
+(def- fx-denoise-fast! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine) (k i64)) -> bool (!io !net !try)
+  (if (fx>= k (fx/fx-steps)) t
+    (progn (fx-step-fast! sess ks e k) (fx-denoise-fast! sess ks e (fx+ k 1)))))
+
+;; Captures a CUDA graph for Flux e2e (prep + 4 steps + VAE) or a single part.
+(def- fx-cap-e2e! ((sess rt/RtSession) (ks (map str any)) (e fx/FxEngine)) -> i64 (!io !net !try)
+  (fx/fx-run-prep! sess e)
+  (fx-denoise-fast! sess ks e 0)
+  (fx/fx-run-vae! sess e)
+  (l3/l3-call! sess "SYNC")
+  (must "cg-begin-fx" (cg/cg-begin! sess))
+  (fx/fx-run-prep! sess e)
+  (fx-denoise-fast! sess ks e 0)
+  (fx/fx-run-vae! sess e)
+  (must "cg-end-fx" (cg/cg-end! sess)))
+
+;; Replays a CUDA graph gid n times, returning wall-clock ms list in chronological order.
+(def- fx-replays-ms ((sess rt/RtSession) (gid i64) (n i64) (acc (list f64))) -> (list f64) (!io !net !try)
+  (if (fx<= n 0) (reverse acc)
+    (fx-replays-ms sess gid (fx- n 1) (cons (f64/ (f64 (fx/fx-replay-gid! sess gid 1)) 1000000.0) acc))))
+
+;; Benchmarks one Flux size (and optionally dumps final latent + image for parity check).
+(def- fx-bench-size! ((sess rt/RtSession) (ks (map str any)) (md fx/FxModel) (size i64)
+                      (cond-path str) (iters i64) (par-dir str)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((_rp (rt/rt-reset-peak sess))
+         (e (must "fx-eng" (fx/fx-engine-new! sess md size)))
+         (_c (fx/fx-set-cond! sess e cond-path))
+         (ge2e (fx-cap-e2e! sess ks e))
+         (_w (fx-replays-ms sess ge2e 2 nil))
+         (reps (fx-replays-ms sess ge2e iters nil))
+         (t-e2e (median-f64 reps))
+         (peak (f64/ (f64 (info-int! sess "peak_bytes")) 1073741824.0))
+         (img-s (f64/ 1000.0 t-e2e)))
+    (if (fx> (len par-dir) 0)
+      (let* ((wid (must "st-w" (st/st-save-begin! sess (cat par-dir "/alien_flux_" (str size) ".safetensors"))))
+             (_a (must "st-add" (st/st-save-add! sess wid "latent"
+                                                 (list (fx/fxengine-nimg e) 64) (fx/fxengine-buf e "LAT"))))
+             (_b (must "st-img" (st/st-save-add! sess wid "image"
+                                                 (list size size 3) (fx/fxengine-buf e "IMG")))))
+        (must "st-end" (st/st-save-commit! sess wid)))
+      nil)
+    (print (cat "[ALIEN-ML] Flux " (str size) " e2e=" (f2 t-e2e) "ms img/s=" (f2 img-s) " peak=" (f2 peak) "GiB"))
+    (must "free-e2e" (cg/cg-free! sess ge2e))
+    (fx/fx-engine-free! sess e)
+    (cat "\"" (str size) "\":{\"e2e_ms\":" (f5 t-e2e) ",\"reps_ms\":" (f64-list-json reps nil)
+         ",\"img_s\":" (f2 img-s) ",\"peak_gib\":" (f2 peak) "}")))
+
+;; Runs the full Flux.1-schnell benchmark.
+(def- run-flux! ((sess rt/RtSession) (ks (map str any)) (ckpt str) (cond-path str)
+                 (iters i64) (par-dir str)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((md (must "fx-load" (fx/fx-load! sess (fx/fx-config-schnell)
+                              (cat ckpt "/transformer") (cat ckpt "/vae") 'bf16)))
+         (_p (print (cat "[FLUX] Loaded in " (f1 (fx/fxmodel-load-ms md)) " ms")))
+         (f1r (fx-bench-size! sess ks md 512 cond-path iters par-dir))
+         (f2r (fx-bench-size! sess ks md 1024 cond-path iters par-dir)))
+    (fx/fx-model-free! sess md)
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (cat "\"flux\":{" f1r "," f2r "}")))
+
+;; ---- 3. Qwen3-VL-8B ViT with Pure-Alien Hopper WGMMA D=72/80 FA3 ----
+
+;; Loads one BF16 tensor from open safetensors fid.
+(def- st-bf16! ((sess rt/RtSession) (fid i64) (nm str)) -> i64 (!io !net !try)
+  (must nm (st/st-load! sess fid nm "bf16")))
+
+;; Allocates zero-filled tensor via FILL.
+(def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+  (must (cat "zalloc:" dt) (rt/rt-fill sess (if (equal dt "f32") 'f32 'bf16) n 0.0)))
+
+;; Loads all 27 Qwen3-VL-8B ViT block weight maps from fid.
+(def- load-qw-blks! ((sess rt/RtSession) (fid i64) (l i64) (acc (list any))) -> (list any) (!io !net !try)
+  (if (fx>= l 27) (reverse acc)
+    (let* ((p (cat "model.visual.blocks." (str l) "."))
+           (m (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                "n1w" (st-bf16! sess fid (cat p "norm1.weight")))
+                "n1b" (st-bf16! sess fid (cat p "norm1.bias")))
+                "qkvw" (st-bf16! sess fid (cat p "attn.qkv.weight")))
+                "qkvb" (st-bf16! sess fid (cat p "attn.qkv.bias")))
+                "projw" (st-bf16! sess fid (cat p "attn.proj.weight")))
+                "projb" (st-bf16! sess fid (cat p "attn.proj.bias")))
+                "n2w" (st-bf16! sess fid (cat p "norm2.weight")))
+                "n2b" (st-bf16! sess fid (cat p "norm2.bias")))
+                "fc1w" (st-bf16! sess fid (cat p "mlp.linear_fc1.weight")))
+                "fc1b" (st-bf16! sess fid (cat p "mlp.linear_fc1.bias")))
+                "fc2w" (st-bf16! sess fid (cat p "mlp.linear_fc2.weight")))
+                "fc2b" (st-bf16! sess fid (cat p "mlp.linear_fc2.bias")))))
+      (load-qw-blks! sess fid (fx+ l 1) (cons m acc)))))
+
+;; Loads one Qwen3-VL patch merger map.
+(def- load-qw-mrg! ((sess rt/RtSession) (fid i64) (pfx str)) -> (map str any) (!io !net !try)
+  (put (put (put (put (put (put (map)
+    "nw" (st-bf16! sess fid (cat pfx ".norm.weight")))
+    "nb" (st-bf16! sess fid (cat pfx ".norm.bias")))
+    "fc1w" (st-bf16! sess fid (cat pfx ".linear_fc1.weight")))
+    "fc1b" (st-bf16! sess fid (cat pfx ".linear_fc1.bias")))
+    "fc2w" (st-bf16! sess fid (cat pfx ".linear_fc2.weight")))
+    "fc2b" (st-bf16! sess fid (cat pfx ".linear_fc2.bias"))))
+
+;; Runs one Qwen3-VL patch merger (pre-norm or post-shuffle norm).
+(def- qw-run-mrg! ((sess rt/RtSession) (mg (map str any)) (src i64) (mn i64) (mh i64)
+                   (dst i64) (nv i64) (pre-norm bool)) -> bool (!io !net !try)
+  (let ((in-h (if pre-norm src mn)))
+    (if pre-norm nil
+      (l3/l3-call! sess (join-sp (list "XFORM_LAYERNORM_FWD" src 0 0 (get mg "nw") (get mg "nb") 0 mn nv 4608 0.000001))))
+    (l3/l3-call! sess (join-sp (list "LT_GEMM" "bias" in-h (get mg "fc1w") mh nv 4608 4608 0 1 (get mg "fc1b") 0)))
+    (l3/l3-call! sess (join-sp (list "XFORM_BIAS_ACT" mh 0 0 mh nv 4608 1)))
+    (l3/l3-call! sess (join-sp (list "LT_GEMM" "bias" mh (get mg "fc2w") dst nv 4096 4608 0 1 (get mg "fc2b") 0)))
+    t))
+
+;; Emits all 27 Qwen3-VL ViT blocks using Pure-Alien Hopper WGMMA D=72/80 FA3 on sm_90a.
+(def- qw-vit-blks! ((sess rt/RtSession) (ks (map str any)) (qw (map str any)) (bu (map str any))
+                    (bs (list any)) (l i64)) -> bool (!io !net !try)
+  (if (null bs) t
+    (let* ((b (car bs)) (np (get bu "np")) (nv (get bu "nv")) (x (get bu "x")) (xn (get bu "xn"))
+           (qkv (get bu "qkv")) (qp (get bu "qp")) (kp (get bu "kp")) (vp (get bu "vp"))
+           (att (get bu "att")) (proj (get bu "proj")) (mlph (get bu "mlph")) (ws (get bu "ws"))
+           (is-last (null (cdr bs)))
+           (ds-i (cond ((fx= l 8) 0) ((fx= l 16) 1) ((fx= l 24) 2) (t -1))))
+      (if (fx= l 0)
+        (l3/l3-call! sess (join-sp (list "XFORM_LAYERNORM_FWD" x 0 0 (get b "n1w") (get b "n1b") 0 xn np 1152 0.000001)))
+        nil)
+      (l3/l3-call! sess (join-sp (list "VIT_GEMM" xn (get b "qkvw") qkv (get b "qkvb") 0 ws np 3456 1152 0 1 "bias")))
+      (l3/l3-call! sess (join-sp (list "VLM_VIT_QKV_ROPE_PAD_BF16" qkv (get bu "vcos") (get bu "vsin") qp kp vp np 16 72 80)))
+      (if (get ks "is90")
+        (must "launch:qwen_vit_wgmma"
+              (rt/rt-kernel-launch-smem sess (get ks "qwen_attn") (list (cdiv np 128) 16) '(256) 98304 nil
+                (list (list "r" "bf16" qp) (list "r" "bf16" kp) (list "r" "bf16" vp) (list "w" "bf16" att)
+                      (list "s" "i32" 16) (list "s" "i32" np))))
+        (l3/l3-call! sess (join-sp (list "VLM_FLASH_FWD_D80" qp kp vp att (get bu "lse") 0 1 16 16 np np
+                                         0.11785113019775793 0 "tok72"))))
+      (l3/l3-call! sess (join-sp (list "VIT_GEMM" att (get b "projw") proj (get b "projb") 0 ws np 1152 1152 0 1 "bias")))
+      (l3/l3-call! sess (join-sp (list "XFORM_LAYERNORM_FWD" x proj 0 (get b "n2w") (get b "n2b") x xn np 1152 0.000001)))
+      (l3/l3-call! sess (join-sp (list "VIT_GEMM" xn (get b "fc1w") mlph (get b "fc1b") 0 ws np 4304 1152 0 1 "gelu_bias")))
+      (l3/l3-call! sess (join-sp (list "VIT_GEMM" mlph (get b "fc2w") proj (get b "fc2b") 0 ws np 1152 4304 0 1 "bias")))
+      (if is-last
+        (let ((mg (get qw "mrg")))
+          (l3/l3-call! sess (join-sp (list "XFORM_LAYERNORM_FWD" x proj 0 (get mg "nw") (get mg "nb") x xn np 1152 0.000001)))
+          (qw-run-mrg! sess mg xn (get bu "mn") (get bu "mh") (get bu "vis") nv t))
+        (let ((nb (car (cdr bs))))
+          (l3/l3-call! sess (join-sp (list "XFORM_LAYERNORM_FWD" x proj 0 (get nb "n1w") (get nb "n1b") x xn np 1152 0.000001)))
+          (if (fx>= ds-i 0)
+            (qw-run-mrg! sess (nth ds-i (get qw "ds")) x (get bu "mn") (get bu "mh") (nth ds-i (get bu "ds_outs")) nv nil)
+            nil)
+          (qw-vit-blks! sess ks qw bu (cdr bs) (fx+ l 1)))))))
+
+;; Emits full Qwen3-VL ViT forward from patches.
+(def- qw-vit-fwd! ((sess rt/RtSession) (ks (map str any)) (qw (map str any)) (bu (map str any))) -> bool (!io !net !try)
+  (let ((np (get bu "np")))
+    (l3/l3-call! sess (join-sp (list "LT_GEMM" "bias" (get bu "patches") (get qw "pw") (get bu "x") np 1152 1536 0 1 (get qw "pb") 0)))
+    (l3/l3-call! sess (join-sp (list "VLM_ADD_POS_EMBED_BF16" (get bu "x") (get qw "pos") 1 (get bu "gh") (get bu "gw") 2 48 1152)))
+    (qw-vit-blks! sess ks qw bu (get qw "blks") 0)))
+
+;; Runs captured Qwen ViT graph n times and returns chronological ms list.
+(def- qw-graph-iters! ((sess rt/RtSession) (gid i64) (n i64) (acc (list f64))) -> (list f64) (!io !net !try)
+  (if (fx<= n 0) (reverse acc)
+    (let* ((t0 (sys-time-ns))
+           (_r (must "cg-run-qw" (cg/cg-run! sess gid t 1)))
+           (t1 (sys-time-ns)))
+      (qw-graph-iters! sess gid (fx- n 1) (cons (f64/ (f64 (fx- t1 t0)) 1000000.0) acc)))))
+
+;; Benchmarks Qwen3-VL ViT at one (W, H) resolution inside a CUDA Graph.
+(def- qw-bench-res! ((sess rt/RtSession) (ks (map str any)) (qw (map str any))
+                     (w i64) (h i64) (iters i64) (in-dir str) (par-dir str)) -> str (!io !fs !fs-ro !net !try)
+  (must "ep-push" (rt/rt-epoch-push sess))
+  (let* ((gh (fx/ h 16)) (gw (fx/ w 16)) (np (fx* gh gw)) (nv (fx/ np 4))
+         (vcos (zalloc! sess "f32" (fx* np 36))) (vsin (zalloc! sess "f32" (fx* np 36)))
+         (_rt (l3/l3-call! sess (join-sp (list "VLM_VIT_ROPE_TABLE" vcos vsin 1 gh gw 2 72 10000.0))))
+         (patches (zalloc! sess "bf16" (fx* np 1536)))
+         (_fp (if (fx> (len in-dir) 0)
+                (let ((pfid (car (must "st-p" (st/st-open! sess (cat in-dir "/qwen_patches_" (str w) "x" (str h) ".safetensors"))))))
+                  (must "st-pl" (st/st-load-into! sess pfid "patches" patches 0))
+                  (st/st-close! sess pfid))
+                nil))
+         (bu (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+               "gh" gh) "gw" gw) "np" np) "nv" nv) "vcos" vcos) "vsin" vsin) "patches" patches)
+               "x" (zalloc! sess "bf16" (fx* np 1152))) "xn" (zalloc! sess "bf16" (fx* np 1152)))
+               "qkv" (zalloc! sess "bf16" (fx* np 3456)))
+               "qp" (zalloc! sess "bf16" (fx* 16 (fx* np 80))))
+               "kp" (zalloc! sess "bf16" (fx* 16 (fx* np 80))))
+               "vp" (zalloc! sess "bf16" (fx* 16 (fx* np 80))))
+               "lse" (zalloc! sess "f32" (fx* 16 np)))
+               "att" (zalloc! sess "bf16" (fx* np 1152)))
+               "proj" (zalloc! sess "bf16" (fx* np 1152)))
+               "mlph" (zalloc! sess "bf16" (fx* np 4304)))
+               "ws" (zalloc! sess "f32" 8388608)))
+         (bu2 (put (put (put (put bu "mn" (zalloc! sess "bf16" (fx* nv 4608)))
+               "mh" (zalloc! sess "bf16" (fx* nv 4608)))
+               "vis" (zalloc! sess "bf16" (fx* nv 4096)))
+               "ds_outs" (list (zalloc! sess "bf16" (fx* nv 4096)) (zalloc! sess "bf16" (fx* nv 4096)) (zalloc! sess "bf16" (fx* nv 4096)))))
+         (_w1 (qw-vit-fwd! sess ks qw bu2))
+         (_w2 (qw-vit-fwd! sess ks qw bu2))
+         (_sy (l3/l3-call! sess "SYNC"))
+         (_cb (must "cg-begin-qw" (cg/cg-begin! sess)))
+         (_wf (qw-vit-fwd! sess ks qw bu2))
+         (gid (must "cg-end-qw" (cg/cg-end! sess)))
+         (_wm (qw-graph-iters! sess gid 3 nil))
+         (reps (qw-graph-iters! sess gid (if (fx< iters 10) 10 iters) nil))
+         (med (median-f64 reps)))
+    (if (fx> (len par-dir) 0)
+      (let* ((dso (get bu2 "ds_outs"))
+             (wid (must "st-qw" (st/st-save-begin! sess (cat par-dir "/alien_qwen_vit_" (str w) "x" (str h) ".safetensors"))))
+             (_a (must "st-qa" (st/st-save-add! sess wid "vis" (list nv 4096) (get bu2 "vis"))))
+             (_d0 (must "st-d0" (st/st-save-add! sess wid "ds0" (list nv 4096) (nth 0 dso))))
+             (_d1 (must "st-d1" (st/st-save-add! sess wid "ds1" (list nv 4096) (nth 1 dso))))
+             (_d2 (must "st-d2" (st/st-save-add! sess wid "ds2" (list nv 4096) (nth 2 dso)))))
+        (must "st-qe" (st/st-save-commit! sess wid)))
+      nil)
+    (must "cg-free-qw" (cg/cg-free! sess gid))
+    (must "ep-pop" (rt/rt-epoch-pop sess nil))
+    (print (cat "  ViT " (str w) "x" (str h) " (N=" (str np) "): " (f2 med) " ms"))
+    (cat "\"" (str w) "x" (str h) "\":{\"median_ms\":" (f5 med) ",\"reps_ms\":" (f64-list-json reps nil) ",\"patches\":" (str np) "}")))
+
+;; Runs Qwen3-VL-8B ViT benchmark across all 4 canonical resolutions.
+(def- run-qwen-vit! ((sess rt/RtSession) (ks (map str any)) (ckpt str) (iters i64) (in-dir str) (par-dir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (must "qw-ep-push" (rt/rt-epoch-push sess))
+  (let* ((t0 (sys-time-ns))
+         (_p1 (l3/l3-call! sess "VLM_PREPARE"))
+         (_p2 (l3/l3-call! sess "FLASH_ATTN_PREPARE"))
+         (_p3 (l3/l3-call! sess "VIT_PREPARE"))
+         (idx (sh/path-join ckpt "model.safetensors.index.json"))
+         (st-p (if (eq (at (xa-try (lambda () (read-file idx))) 0) 'ok) idx (sh/path-join ckpt "model.safetensors")))
+         (fid (car (must "qw-open" (st/st-open! sess st-p))))
+         (qw (put (put (put (put (put (put (map)
+               "pw" (st-bf16! sess fid "model.visual.patch_embed.proj.weight"))
+               "pb" (st-bf16! sess fid "model.visual.patch_embed.proj.bias"))
+               "pos" (st-bf16! sess fid "model.visual.pos_embed.weight"))
+               "blks" (load-qw-blks! sess fid 0 nil))
+               "mrg" (load-qw-mrg! sess fid "model.visual.merger"))
+               "ds" (list (load-qw-mrg! sess fid "model.visual.deepstack_merger_list.0")
+                          (load-qw-mrg! sess fid "model.visual.deepstack_merger_list.1")
+                          (load-qw-mrg! sess fid "model.visual.deepstack_merger_list.2"))))
+         (_fc (st/st-close! sess fid))
+         (lms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+         (_p (print (cat "[QWEN-VL] ViT loaded in " (f1 lms) " ms")))
+         (v1 (qw-bench-res! sess ks qw 224 224 iters in-dir par-dir))
+         (v2 (qw-bench-res! sess ks qw 448 448 iters in-dir par-dir))
+         (v3 (qw-bench-res! sess ks qw 768 512 iters in-dir par-dir))
+         (v4 (qw-bench-res! sess ks qw 1024 1024 iters in-dir par-dir))
+         (peak (f64/ (f64 (info-int! sess "peak_bytes")) 1073741824.0)))
+    (must "qw-ep-pop" (rt/rt-epoch-pop sess nil))
+    (l3/l3-call! sess "L3_TRIM_POOL")
+    (cat "\"qwen_vl\":{\"vit\":{" v1 "," v2 "," v3 "," v4 "},\"peak_vram_gib\":" (f2 peak) "}")))
+
+;; Main entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((opts (parse-mm-args! (cdr (sys-argv))))
+         (wh-ckpt (map-get-or opts "--whisper-ckpt" ""))
+         (fx-ckpt (map-get-or opts "--flux-ckpt" ""))
+         (fx-cond (map-get-or opts "--flux-cond" ""))
+         (qw-ckpt (map-get-or opts "--qwen-ckpt" ""))
+         (fix-dir (map-get-or opts "--fixtures" ""))
+         (par-dir (map-get-or opts "--parity-out" ""))
+         (in-dir fix-dir)
+         (has-fx-ckpt (fx> (len fx-ckpt) 0))
+         (has-fx-cond (fx> (len fx-cond) 0))
+         (_chk-fx (if (not (equal has-fx-ckpt has-fx-cond))
+                    (error "MM-H100: --flux-ckpt and --flux-cond must be provided together")
+                    t))
+         (_chk-any (if (or (fx> (len wh-ckpt) 0) has-fx-ckpt (fx> (len qw-ckpt) 0))
+                     t
+                     (error "MM-H100: at least one model (--whisper-ckpt, --flux-ckpt/--flux-cond, --qwen-ckpt) is required")))
+         (iters-s (map-get-or opts "--iters" "5"))
+         (iters-v (s/parse-int-strict iters-s))
+         (iters (if (or (null iters-v) (fx<= iters-v 0))
+                  (error (cat "MM-H100: invalid --iters (expected positive integer): " iters-s))
+                  iters-v))
+         (out-json (map-get-or opts "--out-json" ""))
+         (rt-bin (resolve-rt-bin))
+         (sess (must "rt-start" (rt/rt-start rt-bin "cuda")))
+         (_tf32 (must "disable-tf32" (rt/rt-set-tf32 sess nil)))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (gpu (map-get-or (must "info" (rt/rt-info sess)) "device_name" "unknown"))
+         (ks (load-mm-kernels! sess))
+         (_g (print (cat "[MM-H100] GPU=" gpu " wgmma=" (if (get ks "is90") "sm_90a" "sm_80") " tf32=false iters=" (str iters))))
+         (frags nil)
+         (frags (if (fx> (len wh-ckpt) 0) (cons (run-whisper! sess wh-ckpt iters in-dir par-dir) frags) frags))
+         (frags (if (and (fx> (len fx-ckpt) 0) (fx> (len fx-cond) 0))
+                  (cons (run-flux! sess ks fx-ckpt fx-cond iters par-dir) frags) frags))
+         (frags (if (fx> (len qw-ckpt) 0) (cons (run-qwen-vit! sess ks qw-ckpt iters in-dir par-dir) frags) frags))
+         (ah (info-int! sess "active_handles"))
+         (json-body (cat "{\"suite\":\"h100_multimodal_oss\",\"gpu\":\"" gpu
+                         "\",\"tf32_enabled\":false,\"active_handles_end\":" (str ah)
+                         "," (string-join (reverse frags) ",") "}\n")))
+    (if (fx> (len out-json) 0) (write-file out-json json-body) nil)
+    (print (cat "[MM-H100] tf32_enabled=false active_handles=" (str ah)))
+    (let ((ec (must "rt-stop" (rt/rt-stop sess))))
+      (cond
+        ((not (fx= ec 0))
+         (error (cat "MM-H100: daemon exited non-zero (" (str ec) ")")))
+        ((fx= ah 0) 0)
+        (t 1)))))

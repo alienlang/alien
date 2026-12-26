@@ -91,7 +91,7 @@ Canonical live doc: [`../media.md`](../media.md)
 - [`alien-mobile-media-w8-addendum.md`](media/alien-mobile-media-w8-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W8-ADDENDUM.md`)
 - [`alien-mobile-media-w9-addendum.md`](media/alien-mobile-media-w9-addendum.md) (formerly `docs/ALIEN-MOBILE-MEDIA-W9-ADDENDUM.md`)
 
-## Alien-ML & GPU (`docs/designs/ml/`, 23 docs)
+## Alien-ML & GPU (`docs/designs/ml/`, 24 docs)
 
 Canonical live doc: [`../ml.md`](../ml.md)
 
@@ -101,6 +101,7 @@ Canonical live doc: [`../ml.md`](../ml.md)
 - [`alien-dw-gpu-design.md`](ml/alien-dw-gpu-design.md) (formerly `docs/ALIEN-DW-GPU-DESIGN.md`)
 - [`alien-dw-pure-aln-gpu-design.md`](ml/alien-dw-pure-aln-gpu-design.md) (formerly `docs/ALIEN-DW-PURE-ALN-GPU-DESIGN.md`)
 - [`alien-fast-gpu-infer-design.md`](ml/alien-fast-gpu-infer-design.md) (formerly `docs/ALIEN-FAST-GPU-INFER-DESIGN.md`)
+- [`alien-h100-vit-multimodal-pure-aln-design.md`](ml/alien-h100-vit-multimodal-pure-aln-design.md) (Pure-Alien dual-arch A100 `sm_80` and Hopper H100 `sm_90a` ViT-B/16 and Multimodal OSS certification)
 - [`alien-h100-w4a16-oss-frameworks-pure-aln.md`](ml/alien-h100-w4a16-oss-frameworks-pure-aln.md) (Wave A W4A16 Llama-3-8B and Wave B OSS Frameworks Hopper sm_90a Pure-Alien PTX closure)
 - [`alien-h100-oss-frameworks-wave-b-pure-aln.md`](ml/alien-h100-oss-frameworks-wave-b-pure-aln.md) (Wave B 45-cell Llama-3 1B/3B/8B BF16/W8A16/W4A16 Hopper sm_90a and Ampere sm_80 Pure-Alien PTX suite)
 - [`alien-h100-wip-sweeper-pure-aln-design.md`](ml/alien-h100-wip-sweeper-pure-aln-design.md)

@@ -1,0 +1,594 @@
+{
+  "schema_version": 5,
+  "suite": "multimodal_oss_h100_pure_aln",
+  "date_utc": "2026-12-26T21:39:53Z",
+  "gpu": "NVIDIA H100 (sm_90a, cc=9.0, 132 SMs, Buck2 RE H100-exclusive)",
+  "env": "gpu=NVIDIA H100 cc=9.0 sm=132 vram_gb=102.1 2.11.0+cu128 12.8 91900 3.6.0",
+  "runner_gate_passed": true,
+  "tf32_enabled": false,
+  "tf32_all_false": true,
+  "whisper_dtype": "fp16",
+  "methodology": {
+    "weights_disclosure": "Synthetic normal-initialized weights with exact production tensor shapes/dtypes for Whisper Large-v3 (1.55B FP16), Flux.1-schnell (12B DiT + VAE BF16), and Qwen3-VL-8B ViT (27 layers BF16 + 3 deepstack mergers).",
+    "identical_inputs": "All 3 Alien timing trials and PyTorch timing runs load the exact same saved nonzero safetensors fixtures (Whisper FP16 mel whisper_mel_b{1,4,8}.safetensors, Flux cond/z0, Qwen RGB patches).",
+    "qwen_outputs": "Both Alien and PyTorch torch.compile(mode=reduce-overhead) materialize and return all 4 outputs (main vis + 3 DeepStack mergers ds0, ds1, ds2).",
+    "pairing": "Same-host sequential 3-trial Alien runs and full-iteration PyTorch runs on the same exclusive H100 host. PyTorch medians are computed from full-precision float samples before 4-decimal JSON formatting; Alien per-iteration samples are serialized by the driver to 5 decimals and published to 4 decimals (all medians reconcile at published precision).",
+    "tie_band": "+/-3% (alien if pt_ms/alien_ms > 1.03, pt if < 1/1.03, else tie)",
+    "whisper_baseline": "Both engines run apples-to-apples FP16 on the exact same saved mel fixtures. Both PyTorch FP16 eager and torch.compile(mode=reduce-overhead) were timed (3 iters each, full-precision input to median), and each batch is scored against whichever PyTorch mode was faster on that host (eager was faster on all 3 batches in mm_cert10: eager 1876.81/1851.99/1880.67 ms vs compile 1887.92/1912.45/1923.14 ms).",
+    "pytorch_modes": {
+      "whisper_large_v3": "Faster of PyTorch FP16 eager and torch.compile(mode=reduce-overhead) (eager in mm_cert10)",
+      "flux1_schnell": "torch.compile(dynamic=False) BF16 default mode (no CUDA Graphs; eager reps also recorded)",
+      "qwen3_vl_8b_vit": "torch.compile(mode=reduce-overhead) BF16 with CUDA Graphs returning (vis, ds0, ds1, ds2)"
+    },
+    "parity_coverage": "9/9 cells verified against PyTorch reference in FP64 cosine: Whisper B1/B4/B8 (enc_out + dec_logits), Flux 512/1024 (latent + VAE image), Qwen3-VL ViT 224/448/768x512/1024 (vis + deepstack ds0/ds1/ds2).",
+    "oss_reproducibility": "All PyTorch reference scripts, shared-input fixture generator (gen-inputs with exact per-resolution seed schedule 42 + idx), and fail-closed atomic 9-cell H100 faster-baseline merge command (requiring both Whisper modes, Flux compile, finite positive raw/summary samples, finite derived ratios, and explicit non-negative integer handle counts) are committed in-repo (bench/ml/multimodal/{bench_h100_multimodal_pt.py,bench_h100_whisper_pt.py,bench_h100_mm_fixtures_pt.py} and bench/ml/{bench_flux_pt.py,bench_qwen3_vl_pt.py,_bench_common.py}). Five of six ref_scripts_sha256 digests match committed files byte-for-byte; bench_h100_multimodal_pt.py received a post-cert cmd_merge-only hardening edit (see post_cert_merge_only_note; timed ref_scripts_sha256 preserved verbatim).",
+    "post_cert_merge_only_note": "The mm_cert10 H100 run executed bench_h100_multimodal_pt.py at timed SHA-256 23d45d58293365fe93be82f29e82232967b8e91dc287fad5b3219d4251ef84aa (preserved verbatim in ref_scripts_sha256; cmd_merge is not executed by the certification runner). A post-certification hardening edit to cmd_merge only (tempfile.mkstemp atomic replacement and rejecting missing active_handles_end) updated committed script_sha256 to aa04940d5b120fe43a21cc3a1e542181abd634918623db517b31ef3a53320742 without changing any timed benchmark, fixture generator, or GPU kernel code."
+  },
+  "script_sha256": {
+    "bench/ml/multimodal/bench_h100_multimodal_oss_pure_aln.aln": "c5405477e798c0eb7ec0679d6a78c8c2bb5736388775fc58baedb95b1b639682",
+    "bench/ml/multimodal/cuda_h100_mm_wgmma_ptx.aln": "45f83f55eedb7e49e7f3d406092e839d758c21b8e0509e74eb72dac893b11ea9",
+    "tests/ml/vlm/test_h100_vit_mm_pure_aln.aln": "49b99f61f879cf9a582b3f802dae0a31f0e28742cb4b3a44955fc069f669da51",
+    "bench/ml/multimodal/bench_h100_multimodal_pt.py": "aa04940d5b120fe43a21cc3a1e542181abd634918623db517b31ef3a53320742",
+    "bench/ml/multimodal/bench_h100_whisper_pt.py": "8d2becc71edabc3adc1cb765fba02d8c6592bd6a0b392d588d31dfa0636b4fa1",
+    "bench/ml/multimodal/bench_h100_mm_fixtures_pt.py": "f65a35ae289175c9f08ff07430cf890a280a6e553af84f0fe7d89c0c0b17ae68"
+  },
+  "binary_sha256": {
+    "mm_h100_bin": "eeec83f98108ce47a0539d7ff27a664f70aaae9b54d9edb59c85eb9c1fb31825",
+    "alien_ml_rt": "d0adbc8c2e2ed0a04d92c0c59dc6c450c91a2d2cd76fa4909136f8cb69b6149b"
+  },
+  "runner_sha256": "e108c5c4272b5921b4ad1d9fe101422493bbd556bc3a1fe10b3cfffb97924f87",
+  "ref_scripts_sha256": {
+    "bench_a100_multimodal_oss.py": "23d45d58293365fe93be82f29e82232967b8e91dc287fad5b3219d4251ef84aa",
+    "bench_whisper_pt.py": "8d2becc71edabc3adc1cb765fba02d8c6592bd6a0b392d588d31dfa0636b4fa1",
+    "bench_flux_pt.py": "216b527412c30013212d435fa547b7015eea9ef44a5abe474b8e4dc622897359",
+    "bench_qwen3_vl_pt.py": "9a87299b0a924bb50c8cf2320555a905c7a86cff27b445ee5c290528dd34d75c",
+    "_bench_common.py": "7a6341a7e6df104d81868c99455474c8701731d3f8646b532540aa5d07810c66",
+    "gen_mm_fixtures.py": "f65a35ae289175c9f08ff07430cf890a280a6e553af84f0fe7d89c0c0b17ae68"
+  },
+  "score": {
+    "wins": 9,
+    "ties": 0,
+    "losses": 0,
+    "total": 9
+  },
+  "parity_passed": 9,
+  "parity_total": 9,
+  "active_handles_end": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "active_handles_all_zero": true,
+  "parity": {
+    "whisper_B1": {
+      "enc_cos": 0.9999981802682929,
+      "enc_max_abs": 0.017578125,
+      "dec_cos": 0.9999978570545813,
+      "dec_max_abs": 0.0068359375,
+      "finite": true,
+      "pass": true
+    },
+    "whisper_B4": {
+      "enc_cos": 0.9999981927890355,
+      "enc_max_abs": 0.017578125,
+      "dec_cos": 0.999997813294706,
+      "dec_max_abs": 0.0078125,
+      "finite": true,
+      "pass": true
+    },
+    "whisper_B8": {
+      "enc_cos": 0.9999982070619883,
+      "enc_max_abs": 0.017578125,
+      "dec_cos": 0.999936457273543,
+      "dec_max_abs": 0.0947265625,
+      "finite": true,
+      "pass": true
+    },
+    "qwen_vit_224x224": {
+      "vis_cos": 0.9998725971155857,
+      "vis_max_abs": 0.09375,
+      "ds_min_cos": 0.9998774071752383,
+      "finite": true,
+      "pass": true
+    },
+    "qwen_vit_448x448": {
+      "vis_cos": 0.999874386160764,
+      "vis_max_abs": 0.09375,
+      "ds_min_cos": 0.9998786091767885,
+      "finite": true,
+      "pass": true
+    },
+    "qwen_vit_768x512": {
+      "vis_cos": 0.9998754859329437,
+      "vis_max_abs": 0.09375,
+      "ds_min_cos": 0.9998795356181348,
+      "finite": true,
+      "pass": true
+    },
+    "qwen_vit_1024x1024": {
+      "vis_cos": 0.9998771968172119,
+      "vis_max_abs": 0.1015625,
+      "ds_min_cos": 0.9998811495884397,
+      "finite": true,
+      "pass": true
+    },
+    "flux_512": {
+      "lat_cos": 0.9999770140538895,
+      "lat_max_abs": 0.75,
+      "vae_img_cos": 0.999877549977972,
+      "vae_img_max_abs": 0.02734375,
+      "finite": true,
+      "pass": true
+    },
+    "flux_1024": {
+      "lat_cos": 0.9999777973747053,
+      "lat_max_abs": 0.75,
+      "vae_img_cos": 0.9998802433887268,
+      "vae_img_max_abs": 0.029296875,
+      "finite": true,
+      "pass": true
+    }
+  },
+  "cells": [
+    {
+      "model": "whisper_large_v3",
+      "config": "B1_tot",
+      "alien_ms": 163.2877,
+      "pt_ms": 1876.8067,
+      "pt_mode": "eager",
+      "pt_eager_ms": 1876.8067,
+      "pt_compile_ms": 1887.9201,
+      "speedup": 11.4939,
+      "winner": "alien",
+      "alien_reps_ms": [
+        163.377,
+        163.2463,
+        163.2877
+      ],
+      "alien_raw_reps_ms": [
+        163.678,
+        163.4215,
+        163.278,
+        163.377,
+        163.2748,
+        163.2396,
+        163.2463,
+        163.353,
+        163.2082,
+        163.2815,
+        163.2081,
+        163.3181,
+        163.2721,
+        163.3328,
+        163.2877
+      ],
+      "pt_reps_ms": [
+        1873.2434,
+        1877.556,
+        1876.8067
+      ],
+      "pt_eager_reps_ms": [
+        1873.2434,
+        1877.556,
+        1876.8067
+      ],
+      "pt_compile_reps_ms": [
+        1883.2615,
+        1895.0588,
+        1887.9201
+      ]
+    },
+    {
+      "model": "whisper_large_v3",
+      "config": "B4_tot",
+      "alien_ms": 235.5403,
+      "pt_ms": 1851.9947,
+      "pt_mode": "eager",
+      "pt_eager_ms": 1851.9947,
+      "pt_compile_ms": 1912.449,
+      "speedup": 7.8628,
+      "winner": "alien",
+      "alien_reps_ms": [
+        234.4987,
+        235.9285,
+        235.5403
+      ],
+      "alien_raw_reps_ms": [
+        234.4987,
+        234.4045,
+        234.8734,
+        234.8551,
+        234.3938,
+        235.8662,
+        235.9701,
+        235.9948,
+        235.9285,
+        235.1415,
+        235.5773,
+        236.0562,
+        235.4763,
+        234.9115,
+        235.5403
+      ],
+      "pt_reps_ms": [
+        1851.9947,
+        1846.8267,
+        1852.1931
+      ],
+      "pt_eager_reps_ms": [
+        1851.9947,
+        1846.8267,
+        1852.1931
+      ],
+      "pt_compile_reps_ms": [
+        1902.0909,
+        1921.3752,
+        1912.449
+      ]
+    },
+    {
+      "model": "whisper_large_v3",
+      "config": "B8_tot",
+      "alien_ms": 294.6244,
+      "pt_ms": 1880.6749,
+      "pt_mode": "eager",
+      "pt_eager_ms": 1880.6749,
+      "pt_compile_ms": 1923.1397,
+      "speedup": 6.3833,
+      "winner": "alien",
+      "alien_reps_ms": [
+        294.523,
+        294.6244,
+        295.7195
+      ],
+      "alien_raw_reps_ms": [
+        294.5436,
+        295.0372,
+        294.3761,
+        294.523,
+        293.8594,
+        294.6244,
+        294.8184,
+        294.438,
+        294.8539,
+        293.7588,
+        295.7415,
+        295.7195,
+        296.084,
+        295.2894,
+        295.5749
+      ],
+      "pt_reps_ms": [
+        1881.6406,
+        1879.5993,
+        1880.6749
+      ],
+      "pt_eager_reps_ms": [
+        1881.6406,
+        1879.5993,
+        1880.6749
+      ],
+      "pt_compile_reps_ms": [
+        1944.7671,
+        1920.3353,
+        1923.1397
+      ]
+    },
+    {
+      "model": "flux1_schnell",
+      "config": "512_e2e",
+      "alien_ms": 131.363,
+      "pt_ms": 216.0117,
+      "pt_mode": "torch.compile(dynamic=False)",
+      "pt_compile_ms": 216.0117,
+      "pt_eager_ms": 370.8155,
+      "speedup": 1.6444,
+      "winner": "alien",
+      "alien_reps_ms": [
+        131.2886,
+        131.363,
+        131.4502
+      ],
+      "alien_raw_reps_ms": [
+        131.8281,
+        131.1443,
+        131.2886,
+        130.6701,
+        131.5951,
+        131.363,
+        132.374,
+        131.4502,
+        131.0574
+      ],
+      "pt_reps_ms": [
+        216.0117,
+        214.7843,
+        217.5246
+      ],
+      "pt_eager_reps_ms": [
+        370.8155,
+        370.7953,
+        371.5618
+      ]
+    },
+    {
+      "model": "flux1_schnell",
+      "config": "1024_e2e",
+      "alien_ms": 529.6704,
+      "pt_ms": 562.3614,
+      "pt_mode": "torch.compile(dynamic=False)",
+      "pt_compile_ms": 562.3614,
+      "pt_eager_ms": 921.716,
+      "speedup": 1.0617,
+      "winner": "alien",
+      "alien_reps_ms": [
+        529.6704,
+        530.9312,
+        528.7327
+      ],
+      "alien_raw_reps_ms": [
+        529.6704,
+        527.7914,
+        529.9033,
+        530.9312,
+        534.3287,
+        530.1347,
+        527.1713,
+        533.8462,
+        528.7327
+      ],
+      "pt_reps_ms": [
+        563.7987,
+        555.5188,
+        562.3614
+      ],
+      "pt_eager_reps_ms": [
+        921.2056,
+        921.716,
+        921.8704
+      ]
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "224x224",
+      "alien_ms": 2.1233,
+      "pt_ms": 4.2096,
+      "pt_mode": "torch.compile(mode=reduce-overhead)",
+      "pt_compile_ms": 4.2096,
+      "speedup": 1.9826,
+      "winner": "alien",
+      "alien_reps_ms": [
+        2.1187,
+        2.1285,
+        2.1233
+      ],
+      "alien_raw_reps_ms": [
+        2.123,
+        2.1219,
+        2.1177,
+        2.1158,
+        2.1178,
+        2.1194,
+        2.1209,
+        2.1179,
+        2.1201,
+        2.1161,
+        2.1309,
+        2.1317,
+        2.1289,
+        2.1245,
+        2.1272,
+        2.1276,
+        2.1281,
+        2.1295,
+        2.1296,
+        2.1255,
+        2.1168,
+        2.1171,
+        2.1194,
+        2.1169,
+        2.1205,
+        2.126,
+        2.1306,
+        2.1342,
+        2.1345,
+        2.1298
+      ],
+      "pt_reps_ms": [
+        4.2717,
+        4.2067,
+        4.2102,
+        4.2114,
+        4.2087,
+        4.2192,
+        4.2034,
+        4.2058,
+        4.2138,
+        4.2089
+      ]
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "448x448",
+      "alien_ms": 2.7422,
+      "pt_ms": 5.2744,
+      "pt_mode": "torch.compile(mode=reduce-overhead)",
+      "pt_compile_ms": 5.2744,
+      "speedup": 1.9234,
+      "winner": "alien",
+      "alien_reps_ms": [
+        2.7422,
+        2.7446,
+        2.7389
+      ],
+      "alien_raw_reps_ms": [
+        2.7382,
+        2.7391,
+        2.7405,
+        2.7436,
+        2.7427,
+        2.7425,
+        2.742,
+        2.7427,
+        2.742,
+        2.7436,
+        2.7441,
+        2.7424,
+        2.7434,
+        2.7506,
+        2.7482,
+        2.7412,
+        2.7454,
+        2.7417,
+        2.7466,
+        2.7451,
+        2.7367,
+        2.7378,
+        2.7402,
+        2.7367,
+        2.7406,
+        2.7393,
+        2.7418,
+        2.7369,
+        2.7408,
+        2.7386
+      ],
+      "pt_reps_ms": [
+        5.3547,
+        5.2783,
+        5.2597,
+        5.2673,
+        5.2708,
+        5.2805,
+        5.2767,
+        5.2798,
+        5.2683,
+        5.2722
+      ]
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "768x512",
+      "alien_ms": 5.0003,
+      "pt_ms": 7.3616,
+      "pt_mode": "torch.compile(mode=reduce-overhead)",
+      "pt_compile_ms": 7.3616,
+      "speedup": 1.4722,
+      "winner": "alien",
+      "alien_reps_ms": [
+        5.014,
+        5.0003,
+        4.9771
+      ],
+      "alien_raw_reps_ms": [
+        5.0127,
+        5.0153,
+        5.0153,
+        5.0126,
+        5.0184,
+        5.0226,
+        5.0239,
+        4.9828,
+        4.9805,
+        4.9785,
+        5.0007,
+        5.0001,
+        4.9984,
+        5.0041,
+        5.0022,
+        4.9986,
+        5.0056,
+        4.9999,
+        4.9947,
+        5.0004,
+        4.9777,
+        4.9769,
+        4.9761,
+        4.9773,
+        4.9781,
+        4.9758,
+        4.9749,
+        4.9819,
+        4.9767,
+        4.9779
+      ],
+      "pt_reps_ms": [
+        7.502,
+        7.3609,
+        7.3343,
+        7.3644,
+        7.3488,
+        7.3613,
+        7.3619,
+        7.3775,
+        7.3719,
+        7.328
+      ]
+    },
+    {
+      "model": "qwen3_vl_8b_vit",
+      "config": "1024x1024",
+      "alien_ms": 15.8253,
+      "pt_ms": 17.594,
+      "pt_mode": "torch.compile(mode=reduce-overhead)",
+      "pt_compile_ms": 17.594,
+      "speedup": 1.1118,
+      "winner": "alien",
+      "alien_reps_ms": [
+        15.8253,
+        15.815,
+        15.8664
+      ],
+      "alien_raw_reps_ms": [
+        15.1245,
+        15.6953,
+        15.7516,
+        15.753,
+        15.8375,
+        15.8754,
+        15.8696,
+        15.8524,
+        15.8231,
+        15.8274,
+        15.7282,
+        15.7516,
+        15.812,
+        15.8683,
+        15.8432,
+        15.825,
+        15.8155,
+        15.8129,
+        15.8243,
+        15.8146,
+        15.7028,
+        15.7027,
+        15.7604,
+        15.9033,
+        15.8587,
+        15.8691,
+        15.8636,
+        15.8824,
+        15.8976,
+        15.8822
+      ],
+      "pt_reps_ms": [
+        17.5717,
+        17.3388,
+        17.3589,
+        17.6491,
+        17.8736,
+        17.6837,
+        17.6139,
+        17.5741,
+        17.5718,
+        17.679
+      ]
+    }
+  ]
+}

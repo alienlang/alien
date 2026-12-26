@@ -1,0 +1,558 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/vlm/test_h100_vit_mm_pure_aln.aln -- Pure-Alien Dual-Arch (A100 sm_80 + Hopper H100 sm_90a)
+;;; Kernel Certification & 4-Tool Compute-Sanitizer Harness for ViT-B/16 + Multimodal OSS PTX Modules.
+;;;
+;;; Exercises every Pure-Alien PTX kernel in:
+;;;   - bench/ml/multimodal/cuda_h100_vit_ptx.aln
+;;;   - bench/ml/multimodal/cuda_h100_vit_bwd_ptx.aln
+;;;   - bench/ml/multimodal/cuda_h100_vit_f32_attn_ptx.aln
+;;;   - bench/ml/multimodal/cuda_h100_mm_wgmma_ptx.aln (sm_90a)
+;;; Features:
+;;;   - Uninitialized output allocations (cg-alloc!) so compute-sanitizer initcheck catches unwritten bytes.
+;;;   - Non-multiple tail shapes: M=1, 17, 197, 257, 513; N=132, 264, 1028; S=133, 196.
+;;;   - Host readback numerical accuracy assertions: IEEE c-tanhf-ieee GELU (< 1e-6 vs FP64) and nonuniform
+;;;     analytical Q/K/V/dO checks validating O, Delta, dQ, dK, and dV separately on FP32 FA2 and BF16 WGMMA FA3.
+;;;   - Fail-closed SET_TF32 0, active_handles==0 leak verification, and rt-stop exit code 0 enforcement.
+;;;   - Optional --trap-check verifying synchronous launch+sync returns exact ERR_SESSION_POISONED +
+;;;     "CUDA launch/sync failed: 719" (CUDA_ERROR_LAUNCH_FAILED from PTX `trap;`, distinct from error 700
+;;;     ILLEGAL_ADDRESS) across undersized SMEM, exact-grid (undersized and oversized), and unaligned-N probes.
+
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import cuda_h100_vit_ptx :as vptx)
+(import cuda_h100_vit_bwd_ptx :as vbptx)
+(import cuda_h100_vit_f32_attn_ptx :as faptx)
+(import cuda_h100_mm_wgmma_ptx :as mmptx)
+
+;; Unwraps (ok . v) or aborts with context.
+(def- must ((r (pair sym any)) (ctx str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "CERT_FAIL [" ctx "]: " (str (cdr r))))))
+
+;; Ceiling integer division for positive integers a, b.
+(def- cdiv ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+;; Looks up --flag value in argv.
+(def- argv-opt-go ((xs (list any)) (name str) (dflt str)) -> str
+  (cond ((null xs) dflt)
+        ((equal (car xs) name) (if (null (cdr xs)) "" (cadr xs)))
+        (t (argv-opt-go (cdr xs) name dflt))))
+
+;; Reads a command-line option.
+(def- argv-opt ((name str) (dflt str)) -> str !io (argv-opt-go (sys-argv) name dflt))
+
+;; Returns true when flag appears in argv.
+(def- argv-has-go ((xs (list any)) (flag str)) -> bool
+  (cond ((null xs) nil)
+        ((equal (car xs) flag) t)
+        (t (argv-has-go (cdr xs) flag))))
+
+;; Checks whether a boolean CLI flag is present.
+(def- argv-has ((flag str)) -> bool !io (argv-has-go (sys-argv) flag))
+
+;; Allocates a filled input device buffer of dtype dt and length n with constant value val.
+(def- fill! ((sess rt/RtSession) (dt sym) (n i64) (val f64)) -> i64 (!io !net !try)
+  (must (rt/rt-fill sess dt n val) (cat "fill:" (str dt))))
+
+;; Allocates an UNINITIALIZED output device buffer of dtype dt-str and length n so initcheck catches unwritten outputs.
+(def- uninit! ((sess rt/RtSession) (dt-str str) (n i64)) -> i64 (!io !net !try)
+  (must (cg/cg-alloc! sess dt-str n) (cat "uninit:" dt-str)))
+
+;; Loads one kernel from ptx into ks.
+(def- load-k! ((sess rt/RtSession) (ks (map str any)) (nm str) (ptx str) (bx i64) (smem i64)) -> (map str any)
+  (!io !fs !net !try)
+  (put ks nm (must (rt/rt-kernel-load-ptx-smem sess nm ptx bx smem) (cat "kload:" nm))))
+
+;; Verifies every element of an f32-vec (strided by step) is finite and within tol of expected.
+(def- check-f32-close-go ((v any) (i i64) (n i64) (step i64) (want f64) (tol f64) (ctx str)) -> bool !io
+  (if (fx>= i n) t
+    (let* ((x (f32-vec-ref v i))
+           (df (f64- x want))
+           (d (if (f64< df 0.0) (f64- 0.0 df) df)))
+      (if (or (not (f64= x x)) (f64> d tol))
+        (error (cat "CERT_VAL_FAIL [" ctx "] idx=" (str i) " got=" (str x) " want=" (str want) " tol=" (str tol)))
+        (check-f32-close-go v (fx+ i step) n step want tol ctx)))))
+
+;; Downloads an f32 buffer and checks elements [0..n) (step) against want within tol.
+(def- assert-f32! ((sess rt/RtSession) (h i64) (n i64) (step i64) (want f64) (tol f64) (ctx str)) -> bool
+  (!io !fs-ro !net !try)
+  (let ((v (must (rt/rt-download-f32 sess h) (cat "dl:" ctx))))
+    (check-f32-close-go v 0 n step want tol ctx)))
+
+;; Downloads a bf16 buffer (as f32-vec) and checks elements [0..n) (step) against want within tol.
+(def- assert-bf16! ((sess rt/RtSession) (h i64) (n i64) (step i64) (want f64) (tol f64) (ctx str)) -> bool
+  (!io !fs-ro !net !try)
+  (let ((v (must (rt/rt-download-bf16 sess h) (cat "dlb:" ctx))))
+    (check-f32-close-go v 0 n step want tol ctx)))
+
+;; Checks elements at explicit offsets in f32-vec v against want within tol.
+(def- check-at! ((v any) (idxs (list i64)) (want f64) (tol f64) (ctx str)) -> bool !io
+  (if (null idxs) t
+    (let* ((idx (car idxs))
+           (x (f32-vec-ref v idx))
+           (df (f64- x want))
+           (d (if (f64< df 0.0) (f64- 0.0 df) df)))
+      (if (or (not (f64= x x)) (f64> d tol))
+        (error (cat "CERT_VAL_FAIL [" ctx "] idx=" (str idx) " got=" (str x) " want=" (str want) " tol=" (str tol)))
+        (check-at! v (cdr idxs) want tol ctx)))))
+
+;; Builds a nonuniform packed QKV [B, 197, 3, 12, 64] f32-vec: even tok -> Q=+0.5, K=+0.5, V=1.0; odd tok -> Q=-0.5, K=-0.5, V=0.0.
+(def- fill-row-val! ((fv !f32-vec) (base i64) (i i64) (n i64) (val f64)) -> !f32-vec
+  (if (fx>= i n) fv
+    (fill-row-val! (f32-vec-set fv (fx+ base i) val) base (fx+ i 1) n val)))
+
+(def- build-nonunif-qkv-go ((fv !f32-vec) (r i64) (m i64)) -> !f32-vec
+  (if (fx>= r m) fv
+    (let* ((tok (fxmod r 197))
+           (even (fx= (fxmod tok 2) 0))
+           (qk (if even 0.5 -0.5))
+           (vv (if even 1.0 0.0))
+           (base (fx* r 2304))
+           ((fv1 !f32-vec) (fill-row-val! fv base 0 768 qk))
+           ((fv2 !f32-vec) (fill-row-val! fv1 (fx+ base 768) 0 768 qk))
+           ((fv3 !f32-vec) (fill-row-val! fv2 (fx+ base 1536) 0 768 vv)))
+      (build-nonunif-qkv-go fv3 (fx+ r 1) m))))
+
+(def- upload-nonunif-qkv! ((sess rt/RtSession) (dt sym) (b i64)) -> i64 (!io !fs !net !try)
+  (let* ((m (fx* b 197))
+         (fv (build-nonunif-qkv-go (f32-vec-make (fx* m 2304) 0.0) 0 m)))
+    (if (eq dt 'f32)
+      (must (rt/rt-upload-f32 sess fv) "up-qkv-f32")
+      (must (rt/rt-upload-bf16 sess fv) "up-qkv-bf16"))))
+
+;; Builds a nonuniform dO [B, 197, 768] f32-vec: even tok -> 0.5, odd tok -> 0.25.
+(def- build-nonunif-do-go ((fv !f32-vec) (r i64) (m i64)) -> !f32-vec
+  (if (fx>= r m) fv
+    (let* ((tok (fxmod r 197))
+           (dv (if (fx= (fxmod tok 2) 0) 0.5 0.25))
+           ((fv1 !f32-vec) (fill-row-val! fv (fx* r 768) 0 768 dv)))
+      (build-nonunif-do-go fv1 (fx+ r 1) m))))
+
+(def- upload-nonunif-do! ((sess rt/RtSession) (dt sym) (b i64)) -> i64 (!io !fs !net !try)
+  (let* ((m (fx* b 197))
+         (fv (build-nonunif-do-go (f32-vec-make (fx* m 768) 0.0) 0 m)))
+    (if (eq dt 'f32)
+      (must (rt/rt-upload-f32 sess fv) "up-do-f32")
+      (must (rt/rt-upload-bf16 sess fv) "up-do-bf16"))))
+
+;; Reads active_handles strictly, failing closed if missing or non-integer.
+(def- read-active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (must (rt/rt-info sess) "info"))
+         (raw (map-get-or info "active_handles" ""))
+         (v (if (equal raw "") nil (s/parse-int-strict raw))))
+    (if (null v) (error (cat "CERT_FAIL [info]: invalid active_handles=" raw)) v)))
+
+;; Exercises dual-arch ViT core kernels on tail shapes (M=1, 17, 197, 513; N=132, 264, 1028) with uninit outputs + value checks.
+(def- run-vit-core-tests! ((sess rt/RtSession) (ks (map str any))) -> any (!io !fs-ro !net !try)
+  (must (rt/rt-epoch-push sess) "ep-core")
+  (let* ((m0 1) (m1 17) (m197 197) (m2 513) (d 768) (n1 1028) (n2 264) (n3 132)
+         ;; M=1 and M=17 LayerNorm inputs + uninit outputs
+         (ab0 (fill! sess 'bf16 (fx* m0 d) 0.25))
+         (rb0 (fill! sess 'bf16 (fx* m0 d) 0.5))
+         (xob0 (uninit! sess "bf16" (fx* m0 d)))
+         (yb0 (uninit! sess "bf16" (fx* m0 d)))
+         (st0 (uninit! sess "f32" (fx* 2 m0)))
+         (ab (fill! sess 'bf16 (fx* m1 d) 0.25))
+         (rb (fill! sess 'bf16 (fx* m1 d) 0.5))
+         (af (fill! sess 'f32 (fx* m1 d) 0.25))
+         (rf (fill! sess 'f32 (fx* m1 d) 0.5))
+         (v0 (fill! sess 'f32 d 0.1))
+         (vw (fill! sess 'f32 d 1.0))
+         (vb (fill! sess 'f32 d 0.0))
+         (xob (uninit! sess "bf16" (fx* m1 d)))
+         (xof (uninit! sess "f32" (fx* m1 d)))
+         (yb (uninit! sess "bf16" (fx* m1 d)))
+         (yf (uninit! sess "f32" (fx* m1 d)))
+         (st (uninit! sess "f32" (fx* 2 m1)))
+         ;; M=197 and M=17 Bias-GELU (IEEE c-tanhf-ieee: GELU_tanh(0.6) = 0.43544968)
+         (gy (fill! sess 'f32 (fx* m197 n1) 0.5))
+         (gu (uninit! sess "f32" (fx* m197 n1)))
+         (gb (fill! sess 'f32 n1 0.1))
+         ;; M=513 dGELU-Bgrad + Part-Reduce
+         (upb (fill! sess 'bf16 (fx* m2 n2) 0.25))
+         (dub (fill! sess 'bf16 (fx* m2 n2) 0.5))
+         (wkb (uninit! sess "f32" (fx* 2 n2)))
+         (dbb (uninit! sess "f32" n2))
+         (upf (fill! sess 'f32 (fx* m2 n3) 0.25))
+         (duf (fill! sess 'f32 (fx* m2 n3) 0.5))
+         (bf3 (fill! sess 'f32 n3 0.1))
+         (wkf (uninit! sess "f32" (fx* 2 n3)))
+         (dbf (uninit! sess "f32" n3)))
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bbb") (list m0 1) '(96) 0 nil
+            (list (list "r" "bf16" ab0) (list "r" "bf16" rb0) (list "r" "f32" v0) (list "r" "f32" vw)
+                  (list "r" "f32" vb) (list "w" "bf16" xob0) (list "w" "bf16" yb0) (list "w" "f32" st0)
+                  (list "s" "i32" m0) (list "s" "f32" 0.000001) (list "s" "i32" 1))) "ln_bbb_m1")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bbb") (list m1 1) '(96) 0 nil
+            (list (list "r" "bf16" ab) (list "r" "bf16" rb) (list "r" "f32" v0) (list "r" "f32" vw)
+                  (list "r" "f32" vb) (list "w" "bf16" xob) (list "w" "bf16" yb) (list "w" "f32" st)
+                  (list "s" "i32" m1) (list "s" "f32" 0.000001) (list "s" "i32" 0))) "ln_bbb")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bfb") (list m1 1) '(96) 0 nil
+            (list (list "r" "bf16" ab) (list "r" "f32" rf) (list "r" "f32" v0) (list "r" "f32" vw)
+                  (list "r" "f32" vb) (list "w" "f32" xof) (list "w" "bf16" yb) (list "w" "f32" st)
+                  (list "s" "i32" m1) (list "s" "f32" 0.000001) (list "s" "i32" 1))) "ln_bfb")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_fff") (list m1 1) '(192) 0 nil
+            (list (list "r" "f32" af) (list "r" "f32" rf) (list "r" "f32" v0) (list "r" "f32" vw)
+                  (list "r" "f32" vb) (list "w" "f32" xof) (list "w" "f32" yf) (list "w" "f32" st)
+                  (list "s" "i32" m1) (list "s" "f32" 0.000001) (list "s" "i32" 1))) "ln_fff")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_bias_gelu_f32") (list (cdiv n1 1024) (cdiv m197 16)) '(256) 0 nil
+            (list (list "r" "f32" gy) (list "r" "f32" gb) (list "w" "f32" gu)
+                  (list "s" "i32" m197) (list "s" "i32" n1))) "bias_gelu_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_bias_gelu_ip_f32") (list (cdiv n1 1024) (cdiv m197 16)) '(256) 0 nil
+            (list (list "w" "f32" gy) (list "r" "f32" gb) (list "s" "i32" m197) (list "s" "i32" n1))) "bias_gelu_ip_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_dgelu_bgrad_bf16") (list (cdiv n2 256) (cdiv m2 512)) '(256) 0 nil
+            (list (list "r" "bf16" upb) (list "w" "bf16" dub) (list "w" "f32" wkb)
+                  (list "s" "i32" m2) (list "s" "i32" n2))) "dgelu_bgrad_bf16")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_part_reduce_f32") (list (cdiv n2 256) 1) '(64) 0 nil
+            (list (list "r" "f32" wkb) (list "w" "f32" dbb) (list "s" "i32" 2) (list "s" "i32" n2))) "part_red_bf16")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_dgelu_bgrad_f32") (list (cdiv n3 128) (cdiv m2 512)) '(256) 0 nil
+            (list (list "r" "f32" upf) (list "r" "f32" bf3) (list "w" "f32" duf) (list "w" "f32" wkf)
+                  (list "s" "i32" m2) (list "s" "i32" n3) (list "s" "i32" 1))) "dgelu_bgrad_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_part_reduce_f32") (list (cdiv n3 256) 1) '(64) 0 nil
+            (list (list "r" "f32" wkf) (list "w" "f32" dbf) (list "s" "i32" 2) (list "s" "i32" n3))) "part_red_f32")
+    (must (rt/rt-sync sess) "sync-core")
+    ;; Host readback numerical accuracy checks (verifies IEEE c-tanhf-ieee < 1e-6 and exact reduction sums).
+    (assert-f32! sess xof (fx* m1 d) 64 0.85 0.0001 "ln_fff_xout")
+    (assert-f32! sess yf (fx* m1 d) 64 0.0 0.0001 "ln_fff_y")
+    (assert-f32! sess gu (fx* m197 n1) 509 0.435415199 0.0000005 "bias_gelu_f32_ieee")
+    (assert-f32! sess gy (fx* m197 n1) 509 0.435415199 0.0000005 "bias_gelu_ip_f32_ieee")
+    (assert-f32! sess dbf n3 1 197.021557 0.002 "dgelu_bgrad_f32_red")
+    (must (rt/rt-epoch-pop sess nil) "ep-core-pop")
+    (print "[CERT] vit_core (8 kernels, M=1/17/197/513 N=132/264/1028, uninit+IEEE val check): PASS")))
+
+;; Exercises dual-arch backward support kernels with uninitialized outputs + readback assertions.
+(def- run-vit-bwd-core-tests! ((sess rt/RtSession) (ks (map str any))) -> any (!io !fs-ro !net !try)
+  (must (rt/rt-epoch-push sess) "ep-bcore")
+  (let* ((b 2) (m 257) (m2 513) (d 768) (nb (cdiv m 256))
+         (ob (fill! sess 'bf16 (fx* b (fx* 197 d)) 0.25))
+         (dob (fill! sess 'bf16 (fx* b (fx* 197 d)) 0.5))
+         (del (uninit! sess "f32" (fx* b (fx* 12 197))))
+         (xb (fill! sess 'bf16 (fx* m2 264) 0.25))
+         (wkb (uninit! sess "f32" (fx* 2 264)))
+         (xf (fill! sess 'f32 (fx* m2 132) 0.25))
+         (wkf (uninit! sess "f32" (fx* 2 132)))
+         (dyb (fill! sess 'bf16 (fx* m d) 0.25))
+         (dyf (fill! sess 'f32 (fx* m d) 0.25))
+         (xln (fill! sess 'f32 (fx* m d) 0.5))
+         (st (fill! sess 'f32 (fx* 2 m) 1.0))
+         (w (fill! sess 'f32 d 1.0))
+         (dres (fill! sess 'f32 (fx* m d) 0.1))
+         (dx (uninit! sess "f32" (fx* m d)))
+         (dx2 (uninit! sess "bf16" (fx* m d)))
+         (wkl (uninit! sess "f32" (fx* nb (fx* 3 d))))
+         (dw (uninit! sess "f32" d))
+         (db (uninit! sess "f32" d))
+         (dbi (uninit! sess "f32" d)))
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_delta_bf16") (list (cdiv (fx* b 2364) 4) 1) '(128) 0 nil
+            (list (list "r" "bf16" ob) (list "r" "bf16" dob) (list "w" "f32" del) (list "s" "i32" b))) "delta_bf16")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_colsum_bf16") (list (cdiv 264 256) (cdiv m2 512)) '(256) 0 nil
+            (list (list "r" "bf16" xb) (list "w" "f32" wkb) (list "s" "i32" m2) (list "s" "i32" 264))) "colsum_bf16")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_colsum_f32") (list (cdiv 132 128) (cdiv m2 512)) '(256) 0 nil
+            (list (list "r" "f32" xf) (list "w" "f32" wkf) (list "s" "i32" m2) (list "s" "i32" 132))) "colsum_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bwd_dx_bfb") (list (cdiv m 4) 1) '(128) 0 nil
+            (list (list "r" "bf16" dyb) (list "r" "f32" xln) (list "r" "f32" st) (list "r" "f32" w)
+                  (list "r" "f32" dres) (list "w" "f32" dx) (list "w" "bf16" dx2) (list "s" "i32" m) (list "s" "i32" 1))) "ln_dx_bfb")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bwd_dw_bfb") (list 6 nb) '(256) 0 nil
+            (list (list "r" "bf16" dyb) (list "r" "f32" xln) (list "r" "f32" st)
+                  (list "r" "f32" dres) (list "w" "f32" wkl) (list "s" "i32" m) (list "s" "i32" 1))) "ln_dw_bfb")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bwd_red3_f32") '(3 1) '(64) 0 nil
+            (list (list "r" "f32" wkl) (list "w" "f32" dw) (list "w" "f32" db) (list "w" "f32" dbi)
+                  (list "s" "i32" nb) (list "s" "i32" 1))) "ln_red3_bfb")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bwd_dx_f32") (list (cdiv m 4) 1) '(128) 0 nil
+            (list (list "r" "f32" dyf) (list "r" "f32" xln) (list "r" "f32" st) (list "r" "f32" w)
+                  (list "r" "f32" dres) (list "w" "f32" dx) (list "s" "i32" m) (list "s" "i32" 0))) "ln_dx_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bwd_dw_f32") (list 6 nb) '(256) 0 nil
+            (list (list "r" "f32" dyf) (list "r" "f32" xln) (list "r" "f32" st)
+                  (list "r" "f32" dres) (list "w" "f32" wkl) (list "s" "i32" m) (list "s" "i32" 0))) "ln_dw_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_ln_bwd_red3_f32") '(3 1) '(64) 0 nil
+            (list (list "r" "f32" wkl) (list "w" "f32" dw) (list "w" "f32" db) (list "w" "f32" dbi)
+                  (list "s" "i32" nb) (list "s" "i32" 0))) "ln_red3_f32")
+    (must (rt/rt-sync sess) "sync-bcore")
+    ;; Exact numerical assertions: Delta = 64 * 0.25 * 0.5 = 8.0; colsum part0 = 512*0.25 = 128.0; dB = 257*0.25 = 64.25.
+    (assert-f32! sess del (fx* b 2364) 17 8.0 0.0001 "delta_bf16_val")
+    (assert-f32! sess wkf 132 1 128.0 0.0001 "colsum_f32_p0")
+    (assert-f32! sess db d 1 64.25 0.001 "ln_bwd_db_val")
+    (must (rt/rt-epoch-pop sess nil) "ep-bcore-pop")
+    (print "[CERT] vit_bwd_core (8 kernels, M=257/513 N=132/264, uninit+val check): PASS")))
+
+;; Exercises dual-arch FP32 FlashAttention-2 forward + 5-matmul backward + dQ reduce with nonuniform analytical Q/K/V/dO.
+(def- run-vit-f32-attn-tests! ((sess rt/RtSession) (ks (map str any))) -> any (!io !fs !fs-ro !net !try)
+  (must (rt/rt-epoch-push sess) "ep-fa")
+  (let* ((b 2) (m (fx* b 197))
+         (qkv (upload-nonunif-qkv! sess 'f32 b))
+         (out (uninit! sess "f32" (fx* m 768)))
+         (dout (upload-nonunif-do! sess 'f32 b))
+         (lse (uninit! sess "f32" (fx* b (fx* 12 197))))
+         (del (uninit! sess "f32" (fx* b (fx* 12 197))))
+         (dqkv (uninit! sess "f32" (fx* m 2304)))
+         (dqp (uninit! sess "f32" (fx* 4 (fx* m 768)))))
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_fwd_f32") (list 4 (fx* b 12)) '(128) 52224 nil
+            (list (list "r" "f32" qkv) (list "w" "f32" out) (list "w" "f32" lse)
+                  (list "s" "i32" b) (list "s" "i32" 1))) "attn_fwd_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_delta_f32") (list (cdiv (fx* b 2364) 4) 1) '(128) 0 nil
+            (list (list "r" "f32" out) (list "r" "f32" dout) (list "w" "f32" del) (list "s" "i32" b))) "attn_delta_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_bwd_5mm_f32") (list 4 (fx* b 12)) '(128) 104960 nil
+            (list (list "r" "f32" qkv) (list "r" "f32" dout) (list "r" "f32" lse)
+                  (list "r" "f32" del) (list "w" "f32" dqkv) (list "w" "f32" dqp) (list "s" "i32" b))) "attn_bwd_5mm_f32")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_reduce_dq_f32") (list m 1) '(192) 0 nil
+            (list (list "r" "f32" dqp) (list "w" "f32" dqkv) (list "s" "i32" m))) "attn_reduce_dq_f32")
+    (must (rt/rt-sync sess) "sync-fa")
+    ;; Exact closed-form checks on interior + 5-token tail rows (0, 1, 194, 195, 196, 197+196) for O, dQ, dK, dV separately.
+    (let ((ov (must (rt/rt-download-f32 sess out) "dl:fa_o"))
+          (gv (must (rt/rt-download-f32 sess dqkv) "dl:fa_dqkv")))
+      (check-at! ov (list 0 (fx* 194 768) (fx+ (fx* 196 768) 767) (fx* 393 768)) 0.98219223 0.00005 "fa_f32_O_even")
+      (check-at! ov (list 768 (fx* 195 768) (fx+ (fx* 392 768) 63)) 0.01816641 0.00005 "fa_f32_O_odd")
+      (check-at! gv (list 0 (fx* 196 2304) (fx+ (fx* 393 2304) 767)) 0.06996260 0.00005 "fa_f32_dQ_even")
+      (check-at! gv (list 2304 (fx* 195 2304) (fx+ (fx* 392 2304) 63)) 0.03567278 0.00005 "fa_f32_dQ_odd")
+      (check-at! gv (list 768 (fx+ (fx* 196 2304) 768) (fx+ (fx* 393 2304) 1535)) 0.01732507 0.00005 "fa_f32_dK_even")
+      (check-at! gv (list (fx+ 2304 768) (fx+ (fx* 195 2304) 768) (fx+ (fx* 392 2304) 831)) -0.01750186 0.00005 "fa_f32_dK_odd")
+      (check-at! gv (list 1536 (fx+ (fx* 196 2304) 1536) (fx+ (fx* 393 2304) 2303)) 0.49559184 0.00005 "fa_f32_dV_even")
+      (check-at! gv (list (fx+ 2304 1536) (fx+ (fx* 195 2304) 1536) (fx+ (fx* 392 2304) 1599)) 0.25445314 0.00005 "fa_f32_dV_odd"))
+    (must (rt/rt-epoch-pop sess nil) "ep-fa-pop")
+    (print "[CERT] vit_f32_attn (4 kernels, B=2 nonuniform O/dQ/dK/dV + 5-token tails): PASS")))
+
+;; Exercises Hopper sm_90a WGMMA FA3 kernels (ViT nonuniform fwd/dQ/dKV + Flux D=128 & Qwen-VL D=72/80 at S=133/196).
+(def- run-sm90-wgmma-tests! ((sess rt/RtSession) (ks (map str any))) -> any (!io !fs !fs-ro !net !try)
+  (must (rt/rt-epoch-push sess) "ep-90")
+  (let* ((b 2) (m (fx* b 197))
+         (qkv (upload-nonunif-qkv! sess 'bf16 b))
+         (out (uninit! sess "bf16" (fx* m 768)))
+         (dout (upload-nonunif-do! sess 'bf16 b))
+         (lse (uninit! sess "f32" (fx* b (fx* 12 197))))
+         (del (uninit! sess "f32" (fx* b (fx* 12 197))))
+         (dqkv (uninit! sess "bf16" (fx* m 2304)))
+         ;; Flux D=128 non-multiple S=133 and S=196, H=4
+         (sf1 133) (sf2 196) (hf 4)
+         (fqkv1 (fill! sess 'bf16 (fx* sf1 (fx* 3 (fx* hf 128))) 0.125))
+         (fout1 (uninit! sess "bf16" (fx* sf1 (fx* hf 128))))
+         (fqkv2 (fill! sess 'bf16 (fx* sf2 (fx* 3 (fx* hf 128))) 0.125))
+         (fout2 (uninit! sess "bf16" (fx* sf2 (fx* hf 128))))
+         ;; Qwen3-VL D=72/80 non-multiple S=133 and S=196, H=4
+         (sq1 133) (sq2 196) (hq 4)
+         (qq1 (fill! sess 'bf16 (fx* hq (fx* sq1 80)) 0.125))
+         (qk1 (fill! sess 'bf16 (fx* hq (fx* sq1 80)) 0.125))
+         (qv1 (fill! sess 'bf16 (fx* hq (fx* sq1 80)) 0.125))
+         (qo1 (uninit! sess "bf16" (fx* sq1 (fx* hq 72))))
+         (qq2 (fill! sess 'bf16 (fx* hq (fx* sq2 80)) 0.125))
+         (qk2 (fill! sess 'bf16 (fx* hq (fx* sq2 80)) 0.125))
+         (qv2 (fill! sess 'bf16 (fx* hq (fx* sq2 80)) 0.125))
+         (qo2 (uninit! sess "bf16" (fx* sq2 (fx* hq 72)))))
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_fwd_wgmma_bf16") (list 4 (fx* b 12)) '(128) 40960 nil
+            (list (list "r" "bf16" qkv) (list "w" "bf16" out) (list "w" "f32" lse)
+                  (list "s" "i32" b) (list "s" "i32" 1))) "vit_fwd_wgmma")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_delta_bf16") (list (cdiv (fx* b 2364) 4) 1) '(128) 0 nil
+            (list (list "r" "bf16" out) (list "r" "bf16" dout) (list "w" "f32" del) (list "s" "i32" b))) "vit_delta_bf16")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_bwd_dq_wgmma_bf16") (list 4 (fx* b 12)) '(128) 49152 nil
+            (list (list "r" "bf16" qkv) (list "r" "bf16" dout) (list "r" "f32" lse)
+                  (list "r" "f32" del) (list "w" "bf16" dqkv) (list "s" "i32" b))) "vit_dq_wgmma")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_vit_h100_attn_bwd_dkv_wgmma_bf16") (list 4 (fx* b 12)) '(128) 65536 nil
+            (list (list "r" "bf16" qkv) (list "r" "bf16" dout) (list "r" "f32" lse)
+                  (list "r" "f32" del) (list "w" "bf16" dqkv) (list "s" "i32" b))) "vit_dkv_wgmma")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_mm_h100_flux_attn_qkv_wgmma_bf16") (list (cdiv sf1 128) hf) '(256) 98304 nil
+            (list (list "r" "bf16" fqkv1) (list "w" "bf16" fout1)
+                  (list "s" "i32" (fx* 3 (fx* hf 128))) (list "s" "i32" (fx* hf 128))
+                  (list "s" "i32" hf) (list "s" "i32" sf1))) "mm_flux_wgmma_s133")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_mm_h100_flux_attn_qkv_wgmma_bf16") (list (cdiv sf2 128) hf) '(256) 98304 nil
+            (list (list "r" "bf16" fqkv2) (list "w" "bf16" fout2)
+                  (list "s" "i32" (fx* 3 (fx* hf 128))) (list "s" "i32" (fx* hf 128))
+                  (list "s" "i32" hf) (list "s" "i32" sf2))) "mm_flux_wgmma_s196")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_mm_h100_qwen_vit_attn_wgmma_bf16") (list (cdiv sq1 128) hq) '(256) 98304 nil
+            (list (list "r" "bf16" qq1) (list "r" "bf16" qk1) (list "r" "bf16" qv1) (list "w" "bf16" qo1)
+                  (list "s" "i32" hq) (list "s" "i32" sq1))) "mm_qwen_wgmma_s133")
+    (must (rt/rt-kernel-launch-smem sess (get ks "k_mm_h100_qwen_vit_attn_wgmma_bf16") (list (cdiv sq2 128) hq) '(256) 98304 nil
+            (list (list "r" "bf16" qq2) (list "r" "bf16" qk2) (list "r" "bf16" qv2) (list "w" "bf16" qo2)
+                  (list "s" "i32" hq) (list "s" "i32" sq2))) "mm_qwen_wgmma_s196")
+    (must (rt/rt-sync sess) "sync-90")
+    ;; Nonuniform analytical verification of BF16 WGMMA FA3 O, dQ, dK, and dV separately (interior + 5-token tails).
+    (let ((ov (must (rt/rt-download-bf16 sess out) "dlb:wgmma_o"))
+          (gv (must (rt/rt-download-bf16 sess dqkv) "dlb:wgmma_dqkv")))
+      (check-at! ov (list 0 (fx* 194 768) (fx+ (fx* 196 768) 767) (fx* 393 768)) 0.98219223 0.01 "wgmma_bf16_O_even")
+      (check-at! ov (list 768 (fx* 195 768) (fx+ (fx* 392 768) 63)) 0.01816641 0.01 "wgmma_bf16_O_odd")
+      (check-at! gv (list 0 (fx* 196 2304) (fx+ (fx* 393 2304) 767)) 0.06996260 0.005 "wgmma_bf16_dQ_even")
+      (check-at! gv (list 2304 (fx* 195 2304) (fx+ (fx* 392 2304) 63)) 0.03567278 0.005 "wgmma_bf16_dQ_odd")
+      (check-at! gv (list 768 (fx+ (fx* 196 2304) 768) (fx+ (fx* 393 2304) 1535)) 0.01732507 0.005 "wgmma_bf16_dK_even")
+      (check-at! gv (list (fx+ 2304 768) (fx+ (fx* 195 2304) 768) (fx+ (fx* 392 2304) 831)) -0.01750186 0.005 "wgmma_bf16_dK_odd")
+      (check-at! gv (list 1536 (fx+ (fx* 196 2304) 1536) (fx+ (fx* 393 2304) 2303)) 0.49559184 0.01 "wgmma_bf16_dV_even")
+      (check-at! gv (list (fx+ 2304 1536) (fx+ (fx* 195 2304) 1536) (fx+ (fx* 392 2304) 1599)) 0.25445314 0.01 "wgmma_bf16_dV_odd"))
+    (assert-bf16! sess fout1 (fx* sf1 (fx* hf 128)) 127 0.125 0.002 "mm_flux_wgmma_s133_out")
+    (assert-bf16! sess fout2 (fx* sf2 (fx* hf 128)) 127 0.125 0.002 "mm_flux_wgmma_s196_out")
+    (assert-bf16! sess qo1 (fx* sq1 (fx* hq 72)) 127 0.125 0.002 "mm_qwen_wgmma_s133_out")
+    (assert-bf16! sess qo2 (fx* sq2 (fx* hq 72)) 127 0.125 0.002 "mm_qwen_wgmma_s196_out")
+    (must (rt/rt-epoch-pop sess nil) "ep-90-pop")
+    (print "[CERT] sm90_wgmma (5 WGMMA FA3 kernels, nonuniform O/dQ/dK/dV + S=133/196): PASS")))
+
+;; Stops daemon and fails closed on transport error or non-zero daemon exit code.
+(def- stop-checked! ((sess rt/RtSession) (ctx str)) -> bool (!io !net !exec !try)
+  (let ((code (must (rt/rt-stop sess) ctx)))
+    (if (fx= code 0) t
+      (error (cat "CERT_FAIL [" ctx "]: daemon exited non-zero (" (str code) ")")))))
+
+;; Returns true only when err-msg parses as the exact 8-token daemon wire frame:
+;;   "ERR <digits-id> <digits-rc> ERR_SESSION_POISONED CUDA launch/sync failed: 719"
+;; Rejects nonnumeric id/rc, arbitrary interstitial text, non-719 codes (e.g. 7190, 700), and non-poisoned statuses.
+(def- is-device-trap-err ((msg str)) -> bool
+  (let* ((trimmed (s/trim msg))
+         (toks (s/split-str trimmed " ")))
+    (and (fx= (len toks) 8)
+         (equal (nth 0 toks) "ERR")
+         (fx> (len (nth 1 toks)) 0)
+         (s/digits-p (nth 1 toks))
+         (fx> (len (nth 2 toks)) 0)
+         (s/digits-p (nth 2 toks))
+         (equal (nth 3 toks) "ERR_SESSION_POISONED")
+         (equal (nth 4 toks) "CUDA")
+         (equal (nth 5 toks) "launch/sync")
+         (equal (nth 6 toks) "failed:")
+         (equal (nth 7 toks) "719"))))
+
+;; Runs one isolated negative trap probe. Because rt-kernel-launch-smem executes synchronously in alien-ml-rt
+;; (merging launch and stream sync), a valid-buffer/oversized-grid/invalid-arg probe returning CUDA error 719
+;; proves the explicit PTX `trap;` guard executed on-device rather than an incidental memory fault (error 700).
+(def- run-trap-case! ((rt-path str) (label str) (case-id i64) (ptx str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (must (rt/rt-start-device rt-path "cuda" 0) (cat "trap-start:" label)))
+         (r (cond
+              ((fx= case-id 0)
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_attn_fwd_f32" ptx 128 52224) "ld"))
+                      (qkv (fill! sess 'f32 453888 0.1)) (out (uninit! sess "f32" 151296)) (lse (uninit! sess "f32" 2364)))
+                 (rt/rt-kernel-launch-smem sess k '(4 12) '(128) 4096 nil
+                   (list (list "r" "f32" qkv) (list "w" "f32" out) (list "w" "f32" lse)
+                         (list "s" "i32" 1) (list "s" "i32" 1)))))
+              ((fx= case-id 1)
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_attn_fwd_f32" ptx 128 52224) "ld"))
+                      (qkv (fill! sess 'f32 453888 0.1)) (out (uninit! sess "f32" 151296)) (lse (uninit! sess "f32" 2364)))
+                 (rt/rt-kernel-launch-smem sess k '(3 12) '(128) 52224 nil
+                   (list (list "r" "f32" qkv) (list "w" "f32" out) (list "w" "f32" lse)
+                         (list "s" "i32" 1) (list "s" "i32" 1)))))
+              ((fx= case-id 2)
+               ;; Oversized grid (5, 12) with valid full-size buffers and full SMEM: only our exact-grid PTX trap can fire.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_attn_fwd_f32" ptx 128 52224) "ld"))
+                      (qkv (fill! sess 'f32 453888 0.1)) (out (uninit! sess "f32" 151296)) (lse (uninit! sess "f32" 2364)))
+                 (rt/rt-kernel-launch-smem sess k '(5 12) '(128) 52224 nil
+                   (list (list "r" "f32" qkv) (list "w" "f32" out) (list "w" "f32" lse)
+                         (list "s" "i32" 1) (list "s" "i32" 1)))))
+              ((fx= case-id 3)
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_attn_bwd_5mm_f32" ptx 128 104960) "ld"))
+                      (qkv (fill! sess 'f32 453888 0.1)) (do (fill! sess 'f32 151296 0.1))
+                      (lse (fill! sess 'f32 2364 0.0)) (del (fill! sess 'f32 2364 0.0))
+                      (dqkv (uninit! sess "f32" 453888)) (dqp (uninit! sess "f32" 605184)))
+                 (rt/rt-kernel-launch-smem sess k '(4 12) '(128) 4096 nil
+                   (list (list "r" "f32" qkv) (list "r" "f32" do) (list "r" "f32" lse)
+                         (list "r" "f32" del) (list "w" "f32" dqkv) (list "w" "f32" dqp) (list "s" "i32" 1)))))
+              ((fx= case-id 4)
+               ;; Oversized grid (17, 2) with valid full-size buffers: only our exact-grid PTX trap can fire.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_ln_fff" ptx 192 0) "ld"))
+                      (a (fill! sess 'f32 (fx* 17 768) 0.1)) (v (fill! sess 'f32 768 1.0))
+                      (xo (uninit! sess "f32" (fx* 17 768))) (y (uninit! sess "f32" (fx* 17 768))) (st (uninit! sess "f32" 34)))
+                 (rt/rt-kernel-launch-smem sess k '(17 2) '(192) 0 nil
+                   (list (list "r" "f32" a) (list "r" "f32" a) (list "r" "f32" v) (list "r" "f32" v)
+                         (list "r" "f32" v) (list "w" "f32" xo) (list "w" "f32" y) (list "w" "f32" st)
+                         (list "s" "i32" 17) (list "s" "f32" 0.000001) (list "s" "i32" 0)))))
+              ((fx= case-id 5)
+               ;; Unaligned N=130 (N % 4 != 0) with exact grid (2, 1) and full valid buffers:
+               ;; CTA, positive M/N, slice bounds, 16B alignment, and exact grid all pass; ONLY the N%4 guard traps.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_vit_h100_dgelu_bgrad_f32" ptx 256 0) "ld"))
+                      (u (fill! sess 'f32 (fx* 17 130) 0.1)) (b (fill! sess 'f32 130 0.0))
+                      (du (fill! sess 'f32 (fx* 17 130) 0.1)) (wk (uninit! sess "f32" 130)))
+                 (rt/rt-kernel-launch-smem sess k '(2 1) '(256) 0 nil
+                   (list (list "r" "f32" u) (list "r" "f32" b) (list "r" "f32" du) (list "w" "f32" wk)
+                         (list "s" "i32" 17) (list "s" "i32" 130) (list "s" "i32" 1)))))
+              ((fx= case-id 6)
+               ;; Oversized grid (3, 4) for Flux S=133 (exact grid (2, 4)) with full SMEM: proves exact-grid PTX trap fires.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_flux_attn_qkv_wgmma_bf16" ptx 256 98304) "ld"))
+                      (qkv (fill! sess 'bf16 (fx* 133 1536) 0.1)) (o (uninit! sess "bf16" (fx* 133 512))))
+                 (rt/rt-kernel-launch-smem sess k '(3 4) '(256) 98304 nil
+                   (list (list "r" "bf16" qkv) (list "w" "bf16" o)
+                         (list "s" "i32" 1536) (list "s" "i32" 512) (list "s" "i32" 4) (list "s" "i32" 133)))))
+              (t
+               ;; Oversized grid (3, 4) for Qwen S=133 (exact grid (2, 4)) with full SMEM: proves exact-grid PTX trap fires.
+               (let* ((k (must (rt/rt-kernel-load-ptx-smem sess "k_mm_h100_qwen_vit_attn_wgmma_bf16" ptx 256 98304) "ld"))
+                      (q (fill! sess 'bf16 (fx* 4 (fx* 133 80)) 0.1)) (o (uninit! sess "bf16" (fx* 133 (fx* 4 72)))))
+                 (rt/rt-kernel-launch-smem sess k '(3 4) '(256) 98304 nil
+                   (list (list "r" "bf16" q) (list "r" "bf16" q) (list "r" "bf16" q) (list "w" "bf16" o)
+                         (list "s" "i32" 4) (list "s" "i32" 133)))))))
+         (sync-r (if (eq (car r) 'ok) (rt/rt-sync sess) r))
+         (err-s (if (eq (car sync-r) 'err) (str (cdr sync-r)) "")))
+    (stop-checked! sess (cat "trap-stop:" label))
+    (cond
+      ((eq (car sync-r) 'ok)
+       (error (cat "TRAP_CHECK_FAIL [" label "]: malformed launch unexpectedly succeeded!")))
+      ((not (is-device-trap-err err-s))
+       (error (cat "TRAP_CHECK_FAIL [" label "]: failed without exact CUDA error 719 trap (got: " err-s ")")))
+      (t (progn (print (cat "[TRAP-PASS] " label " trapped on device (" err-s ")")) t)))))
+
+;; Runs targeted fail-closed guard checks (--trap-check): 6 probes on A100, 8 probes on H100.
+(def- run-trap-checks! ((rt-path str) (is90 bool)) -> bool (!io !fs !net !exec !try)
+  (let* ((ptx-arch (if is90 'sm_90a 'sm_80))
+         (c-ptx (str (must (vptx/vit-h100-emit-core-ptx ptx-arch) "trap-emit-core")))
+         (fa-ptx (str (must (faptx/vit-h100-emit-f32-attn-ptx ptx-arch) "trap-emit-fa"))))
+    (run-trap-case! rt-path "attn_fwd_f32_undersized_smem" 0 fa-ptx)
+    (run-trap-case! rt-path "attn_fwd_f32_undersized_grid_x" 1 fa-ptx)
+    (run-trap-case! rt-path "attn_fwd_f32_oversized_grid_x" 2 fa-ptx)
+    (run-trap-case! rt-path "attn_bwd_5mm_f32_undersized_smem" 3 fa-ptx)
+    (run-trap-case! rt-path "ln_fff_oversized_grid_y" 4 c-ptx)
+    (run-trap-case! rt-path "dgelu_bgrad_f32_unaligned_n_130" 5 c-ptx)
+    (if is90
+      (let ((m-ptx (str (must (mmptx/mm-h100-emit-sm90-ptx) "trap-emit-mm"))))
+        (run-trap-case! rt-path "mm_flux_wgmma_oversized_grid_x" 6 m-ptx)
+        (run-trap-case! rt-path "mm_qwen_wgmma_oversized_grid_x" 7 m-ptx))
+      nil)
+    (print (cat "[CERT] trap_check (" (if is90 "8/8" "6/6") " targeted fail-closed device traps): PASS"))
+    t))
+
+;; Entry point.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-path (argv-opt "--rt" "ext/ml/build/alien-ml-rt"))
+         (trap-p (argv-has "--trap-check"))
+         (sess (must (rt/rt-start-device rt-path "cuda" 0) "start"))
+         (_tf32 (must (rt/rt-set-tf32 sess nil) "disable-tf32"))
+         (arch (rt/rt-session-arch sess))
+         (is90 (eq arch 'sm_90))
+         (ptx-arch (if is90 'sm_90a 'sm_80))
+         (c-ptx (str (must (vptx/vit-h100-emit-core-ptx ptx-arch) "emit-core")))
+         (bc-ptx (str (must (vbptx/vit-h100-emit-bwd-core-ptx ptx-arch) "emit-bwd-core")))
+         (fa-ptx (str (must (faptx/vit-h100-emit-f32-attn-ptx ptx-arch) "emit-f32-attn")))
+         (k0 (load-k! sess (map) "k_vit_h100_ln_bbb" c-ptx 96 0))
+         (k1 (load-k! sess k0 "k_vit_h100_ln_bfb" c-ptx 96 0))
+         (k2 (load-k! sess k1 "k_vit_h100_ln_fff" c-ptx 192 0))
+         (k3 (load-k! sess k2 "k_vit_h100_bias_gelu_f32" c-ptx 256 0))
+         (k4 (load-k! sess k3 "k_vit_h100_bias_gelu_ip_f32" c-ptx 256 0))
+         (k5 (load-k! sess k4 "k_vit_h100_dgelu_bgrad_bf16" c-ptx 256 0))
+         (k6 (load-k! sess k5 "k_vit_h100_dgelu_bgrad_f32" c-ptx 256 0))
+         (k7 (load-k! sess k6 "k_vit_h100_part_reduce_f32" c-ptx 64 0))
+         (k8 (load-k! sess k7 "k_vit_h100_attn_delta_bf16" bc-ptx 128 0))
+         (k9 (load-k! sess k8 "k_vit_h100_colsum_bf16" bc-ptx 256 0))
+         (k10 (load-k! sess k9 "k_vit_h100_colsum_f32" bc-ptx 256 0))
+         (k11 (load-k! sess k10 "k_vit_h100_ln_bwd_dx_bfb" bc-ptx 128 0))
+         (k12 (load-k! sess k11 "k_vit_h100_ln_bwd_dw_bfb" bc-ptx 256 0))
+         (k13 (load-k! sess k12 "k_vit_h100_ln_bwd_dx_f32" bc-ptx 128 0))
+         (k14 (load-k! sess k13 "k_vit_h100_ln_bwd_dw_f32" bc-ptx 256 0))
+         (k15 (load-k! sess k14 "k_vit_h100_ln_bwd_red3_f32" bc-ptx 64 0))
+         (k16 (load-k! sess k15 "k_vit_h100_attn_fwd_f32" fa-ptx 128 52224))
+         (k17 (load-k! sess k16 "k_vit_h100_attn_delta_f32" fa-ptx 128 0))
+         (k18 (load-k! sess k17 "k_vit_h100_attn_bwd_5mm_f32" fa-ptx 128 104960))
+         (k19 (load-k! sess k18 "k_vit_h100_attn_reduce_dq_f32" fa-ptx 192 0))
+         (ks (if is90
+               (let* ((f-ptx (str (must (vptx/vit-h100-emit-sm90-ptx) "emit-sm90-fwd")))
+                      (b-ptx (str (must (vbptx/vit-h100-emit-bwd-sm90-ptx) "emit-sm90-bwd")))
+                      (m-ptx (str (must (mmptx/mm-h100-emit-sm90-ptx) "emit-mm-sm90")))
+                      (s1 (load-k! sess k19 "k_vit_h100_attn_fwd_wgmma_bf16" f-ptx 128 40960))
+                      (s2 (load-k! sess s1 "k_vit_h100_attn_bwd_dq_wgmma_bf16" b-ptx 128 49152))
+                      (s3 (load-k! sess s2 "k_vit_h100_attn_bwd_dkv_wgmma_bf16" b-ptx 128 65536))
+                      (s4 (load-k! sess s3 "k_mm_h100_flux_attn_qkv_wgmma_bf16" m-ptx 256 98304)))
+                 (load-k! sess s4 "k_mm_h100_qwen_vit_attn_wgmma_bf16" m-ptx 256 98304))
+               k19)))
+    (print (cat "[CERT] arch=" (str arch) " kernels_loaded=" (str (if is90 25 20))))
+    (run-vit-core-tests! sess ks)
+    (run-vit-bwd-core-tests! sess ks)
+    (run-vit-f32-attn-tests! sess ks)
+    (if is90 (run-sm90-wgmma-tests! sess ks) nil)
+    (let ((ah (read-active-handles! sess)))
+      (print (cat "[CERT] ALL_PASSED tf32_enabled=false active_handles=" (str ah)))
+      (stop-checked! sess "stop")
+      (if (not (fx= ah 0)) 1
+        (progn
+          (if trap-p (run-trap-checks! rt-path is90) nil)
+          0)))))
+
+;; Exposes main for alien-run script execution.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))
