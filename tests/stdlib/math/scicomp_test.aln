@@ -10,6 +10,7 @@
 (import result :as r)
 (import num.sparse :as sp)
 (import num.sparse_core :as sc)
+(import num.sparse_spmm :as spmm)
 (import num.ode :as ode)
 (import num.interp :as ip)
 (import ml.math_pure :as m)
@@ -625,6 +626,641 @@
     (assert-err (sp/csc-to-csr csc-ninf) "csc-to-csr -Inf data")
     (assert-true (equal (sp/csrmatrix-data (ok (sp/csc-to-csr good-csc) "csc-to-csr good")) d12) "csc-to-csr finite ok")))
 
+;; Verifies strict ascending column indices in every row of a CSR matrix.
+(def- csr-strict-sorted? ((ap i32-vec) (ai i32-vec) (r i64) (nr i64) (k i64) (end i64) (prev i64)) -> bool
+  (cond
+    ((fx>= r nr) t)
+    ((fx>= k end)
+     (let ((r1 (fx+ r 1)))
+       (if (fx>= r1 nr) t (csr-strict-sorted? ap ai r1 nr (i32-vec-ref ap r1) (i32-vec-ref ap (fx+ r1 1)) -1))))
+    (t (let ((col (i32-vec-ref ai k)))
+         (if (fx> col prev) (csr-strict-sorted? ap ai r nr (fx+ k 1) end col) nil)))))
+
+;; Builds a deterministic general CSR (nr x nc) with deg entries/row and non-monotonic columns to exercise sorting.
+(def- mk-par-csr ((nr i64) (nc i64) (deg i64) (step i64)) -> sp/CsrMatrix
+  (let* ((nnz (fx* nr deg))
+         (ap (let-fill-ap (i32-vec-make (fx+ nr 1) 0) 0 nr deg))
+         (ai (let-fill-ai (i32-vec-make nnz 0) 0 0 nr nc deg step))
+         (ad (let-fill-ad (f64-vec-make nnz 0.0) 0 nnz)))
+    (sp/make-csrmatrix nr nc ap ai ad)))
+
+(def- let-fill-ap ((v !i32-vec) (i i64) (nr i64) (deg i64)) -> i32-vec
+  (if (fx> i nr) v (let-fill-ap (i32-vec-set v i (fx* i deg)) (fx+ i 1) nr deg)))
+
+(def- let-fill-ai ((v !i32-vec) (r i64) (k i64) (nr i64) (nc i64) (deg i64) (step i64)) -> i32-vec
+  (cond
+    ((fx>= r nr) v)
+    ((fx>= k deg) (let-fill-ai v (fx+ r 1) 0 nr nc deg step))
+    (t (let ((col (fxmod (fx+ (fx* r 97) (fx* (fx- (fx- deg 1) k) step)) nc)))
+         (let-fill-ai (i32-vec-set v (fx+ (fx* r deg) k) col) r (fx+ k 1) nr nc deg step)))))
+
+(def- let-fill-ad ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let-fill-ad (f64-vec-set v i (f64* (if (fx= (fxand i 1) 0) 1.0 -1.0) (f64+ 0.25 (f64* 0.01 (f64 (fxmod i 37)))))) (fx+ i 1) n)))
+
+;; Checks bit-exact equality of two f64-vecs via f64->bits.
+(def- sp-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+     (sp-bits-eq? a b (fx+ i 1) n))
+    (t nil)))
+
+;; Checks max abs diff <= tol between two f64-vecs.
+(def- sp-vec-near? ((a f64-vec) (b f64-vec) (i i64) (n i64) (tol f64)) -> bool
+  (if (fx>= i n) t
+    (let ((d (f64- (f64-vec-ref a i) (f64-vec-ref b i))))
+      (if (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol))
+        (sp-vec-near? a b (fx+ i 1) n tol) nil))))
+
+;; Builds skewed power-law CSR: row 0 has big entries, remaining rows have small entries (tests work-balanced strips).
+(def- mk-skew-csr ((nr i64) (nc i64) (big i64) (small i64)) -> sp/CsrMatrix
+  (let* ((nnz (fx+ big (fx* (fx- nr 1) small)))
+         (ap (mk-skew-ap (i32-vec-make (fx+ nr 1) 0) 0 nr big small))
+         (ai (mk-skew-ai (i32-vec-make nnz 0) 0 nnz nc))
+         (ad (let-fill-ad (f64-vec-make nnz 0.0) 0 nnz)))
+    (sp/make-csrmatrix nr nc ap ai ad)))
+
+(def- mk-skew-ap ((v !i32-vec) (i i64) (nr i64) (big i64) (small i64)) -> i32-vec
+  (cond
+    ((fx> i nr) v)
+    ((fx= i 0) (mk-skew-ap (i32-vec-set v 0 0) 1 nr big small))
+    (t (mk-skew-ap (i32-vec-set v i (fx+ big (fx* (fx- i 1) small))) (fx+ i 1) nr big small))))
+
+(def- mk-skew-ai ((v !i32-vec) (i i64) (n i64) (nc i64)) -> i32-vec
+  (if (fx>= i n) v (mk-skew-ai (i32-vec-set v i (fxmod (fx* i 13) nc)) (fx+ i 1) n nc)))
+
+;; Builds a dense nr x nc CSR with constant entry val.
+(def- mk-dense-csr ((nr i64) (nc i64) (val f64)) -> sp/CsrMatrix
+  (let* ((nnz (fx* nr nc))
+         (ap (let-fill-ap (i32-vec-make (fx+ nr 1) 0) 0 nr nc))
+         (ai (mk-dense-ai (i32-vec-make nnz 0) 0 0 nr nc))
+         (ad (f64-vec-make nnz val)))
+    (sp/make-csrmatrix nr nc ap ai ad)))
+
+(def- mk-dense-ai ((v !i32-vec) (r i64) (c i64) (nr i64) (nc i64)) -> i32-vec
+  (cond
+    ((fx>= r nr) v)
+    ((fx>= c nc) (mk-dense-ai v (fx+ r 1) 0 nr nc))
+    (t (mk-dense-ai (i32-vec-set v (fx+ (fx* r nc) c) c) r (fx+ c 1) nr nc))))
+
+;; Builds a 64 x 16000 CSR whose rows share 40 distinct non-monotonic columns (exercises chunked linear double-transpose).
+(def- mk-nonmono-b ((nr i64) (nc i64) (deg i64)) -> sp/CsrMatrix
+  (let* ((nnz (fx* nr deg))
+         (ap (let-fill-ap (i32-vec-make (fx+ nr 1) 0) 0 nr deg))
+         (ai (mk-nonmono-ai (i32-vec-make nnz 0) 0 0 nr deg))
+         (ad (let-fill-ad (f64-vec-make nnz 0.0) 0 nnz)))
+    (sp/make-csrmatrix nr nc ap ai ad)))
+
+(def- mk-nonmono-ai ((v !i32-vec) (r i64) (k i64) (nr i64) (deg i64)) -> i32-vec
+  (cond
+    ((fx>= r nr) v)
+    ((fx>= k deg) (mk-nonmono-ai v (fx+ r 1) 0 nr deg))
+    (t (let ((col (if (fx= (fxand k 1) 0) (fx* (fx- deg k) 350) (fx+ 100 (fx* k 250)))))
+         (mk-nonmono-ai (i32-vec-set v (fx+ (fx* r deg) k) col) r (fx+ k 1) nr deg)))))
+
+;; Builds a 64 x 16000 CSR with 32 canceling columns (+1/-1 across even/odd rows) and 8 reverse-ordered surviving columns.
+(def- mk-cancel-b ((nr i64) (nc i64)) -> sp/CsrMatrix
+  (let* ((nnz (fx* nr 40))
+         (ap (let-fill-ap (i32-vec-make (fx+ nr 1) 0) 0 nr 40))
+         (ai (mk-cancel-ai (i32-vec-make nnz 0) 0 0 nr))
+         (ad (mk-cancel-ad (f64-vec-make nnz 0.0) 0 0 nr)))
+    (sp/make-csrmatrix nr nc ap ai ad)))
+
+(def- mk-cancel-ai ((v !i32-vec) (r i64) (k i64) (nr i64)) -> i32-vec
+  (cond
+    ((fx>= r nr) v)
+    ((fx>= k 40) (mk-cancel-ai v (fx+ r 1) 0 nr))
+    (t (let ((col (if (fx< k 32) (fx+ 10 (fx* k 20)) (fx* (fx- 40 k) 1700))))
+         (mk-cancel-ai (i32-vec-set v (fx+ (fx* r 40) k) col) r (fx+ k 1) nr)))))
+
+(def- mk-cancel-ad ((v !f64-vec) (r i64) (k i64) (nr i64)) -> f64-vec
+  (cond
+    ((fx>= r nr) v)
+    ((fx>= k 40) (mk-cancel-ad v (fx+ r 1) 0 nr))
+    (t (let ((val (if (fx< k 32)
+                    (if (fx= (fxand r 1) 0) 1.0 -1.0)
+                    (f64+ 1.0 (f64* 0.1 (f64 (fx- k 32)))))))
+         (mk-cancel-ad (f64-vec-set v (fx+ (fx* r 40) k) val) r (fx+ k 1) nr)))))
+
+;; Builds a 100 x 1000 CSR split into 5 buckets of 20 rows with varied degrees (33, 34, 41, 65, 100) and
+;; non-monotonic column placement to verify chunked linear double-transpose across varied row lengths > 32.
+(def- mk-var-dt-b () -> sp/CsrMatrix
+  (let* ((ap (mk-var-ap (i32-vec-make 101 0) 0 0))
+         (nnz (i32-vec-ref ap 100))
+         (ai (mk-var-ai (i32-vec-make nnz 0) ap 0 0))
+         (ad (let-fill-ad (f64-vec-make nnz 0.0) 0 nnz)))
+    (sp/make-csrmatrix 100 1000 ap ai ad)))
+
+(def- var-bucket-deg ((b i64)) -> i64
+  (cond ((fx= b 0) 33) ((fx= b 1) 34) ((fx= b 2) 41) ((fx= b 3) 65) (t 100)))
+
+(def- mk-var-ap ((v !i32-vec) (r i64) (acc i64)) -> i32-vec
+  (if (fx>= r 100)
+    (i32-vec-set v 100 acc)
+    (mk-var-ap (i32-vec-set v r acc) (fx+ r 1) (fx+ acc (var-bucket-deg (fx/ r 20))))))
+
+(def- mk-var-ai ((v !i32-vec) (ap i32-vec) (r i64) (k i64)) -> i32-vec
+  (if (fx>= r 100)
+    v
+    (let ((d (var-bucket-deg (fx/ r 20))))
+      (if (fx>= k d)
+        (mk-var-ai v ap (fx+ r 1) 0)
+        (let* ((lp (fx- (fxshr d 1) 1))
+               (col (cond ((fx= k (fx- d 1)) 999) ((fx= k lp) 1) (t (fx+ 20 (fx* (fx- d k) 9))))))
+          (mk-var-ai (i32-vec-set v (fx+ (i32-vec-ref ap r) k) col) ap r (fx+ k 1)))))))
+
+;; Builds a 256 x 100 CSR where row r hits all 20 rows of bucket (r mod 5) so C has exact row lengths 33/34/41/65/100.
+(def- mk-var-dt-a () -> sp/CsrMatrix
+  (let* ((ap (let-fill-ap (i32-vec-make 257 0) 0 256 20))
+         (ai (mk-var-a-ai (i32-vec-make 5120 0) 0 0))
+         (ad (f64-vec-make 5120 1.0)))
+    (sp/make-csrmatrix 256 100 ap ai ad)))
+
+(def- mk-var-a-ai ((v !i32-vec) (r i64) (k i64)) -> i32-vec
+  (cond
+    ((fx>= r 256) v)
+    ((fx>= k 20) (mk-var-a-ai v (fx+ r 1) 0))
+    (t (mk-var-a-ai (i32-vec-set v (fx+ (fx* r 20) k) (fx+ (fx* (fxmod r 5) 20) k)) r (fx+ k 1)))))
+
+;; Builds a 160 x 70000 CSR with 140 non-monotonic columns per row including columns in 65537..69999
+;; (exercises sequential wide-matrix linear double-transpose when non-LOS > 64 MiB rejects parallel).
+(def- mk-hi-col-b ((nr i64) (nc i64) (deg i64)) -> sp/CsrMatrix
+  (let* ((nnz (fx* nr deg))
+         (ap (let-fill-ap (i32-vec-make (fx+ nr 1) 0) 0 nr deg))
+         (ai (mk-hi-col-ai (i32-vec-make nnz 0) 0 0 nr deg))
+         (ad (let-fill-ad (f64-vec-make nnz 0.0) 0 nnz)))
+    (sp/make-csrmatrix nr nc ap ai ad)))
+
+(def- mk-hi-col-ai ((v !i32-vec) (r i64) (k i64) (nr i64) (deg i64)) -> i32-vec
+  (cond
+    ((fx>= r nr) v)
+    ((fx>= k deg) (mk-hi-col-ai v (fx+ r 1) 0 nr deg))
+    (t (let ((col (if (fx= (fxand k 1) 0) (fx+ 65537 (fx* k 20)) (fx+ 500 (fx* (fx- deg k) 30)))))
+         (mk-hi-col-ai (i32-vec-set v (fx+ (fx* r deg) k) col) r (fx+ k 1) nr deg)))))
+
+;; Builds a 1 x ncb CSR with deg distinct ascending columns (for the reachable Phase-2 sequential fallback witness).
+(def- mk-p2-fb-b ((ncb i64) (deg i64)) -> sp/CsrMatrix
+  (let* ((ap (i32-vec-set (i32-vec-make 2 0) 1 deg))
+         (ai (mk-p2-fb-ai (i32-vec-make deg 0) 0 deg))
+         (ad (let-fill-ad (f64-vec-make deg 0.0) 0 deg)))
+    (sp/make-csrmatrix 1 ncb ap ai ad)))
+
+(def- mk-p2-fb-ai ((v !i32-vec) (k i64) (deg i64)) -> i32-vec
+  (if (fx>= k deg) v (mk-p2-fb-ai (i32-vec-set v k (fx* k 30)) (fx+ k 1) deg)))
+
+;; Builds a deterministic pseudo-random nr x nc CSR with deg entries/row (matches headline random-column SpMM workload).
+(def- mk-rand-csr-fill ((ai !i32-vec) (ad !f64-vec) (k i64) (end i64) (nc i64) (st i64)) -> (values i64 i32-vec f64-vec)
+  (if (fx>= k end)
+    (values st ai ad)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (col (fxmod (fxshr s1 5) nc))
+           (val (f64+ 0.25 (f64* 0.001 (f64 (fxand s1 1023))))))
+      (mk-rand-csr-fill (i32-vec-set ai k col) (f64-vec-set ad k val) (fx+ k 1) end nc s1))))
+
+(def- mk-rand-csr ((nr i64) (nc i64) (deg i64)) -> sp/CsrMatrix
+  (let* ((nnz (fx* nr deg))
+         (ap (let-fill-ap (i32-vec-make (fx+ nr 1) 0) 0 nr deg)))
+    (mv-let (_st ai ad) (mk-rand-csr-fill (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 nnz nc 1234567)
+      (sp/make-csrmatrix nr nc ap ai ad))))
+
+;; Fills 7 x 128 values canceling to 0.0 across every column (row 0 = +6.0, rows 1..6 = -1.0).
+(def- fill-full-cancel-ad ((v !f64-vec) (r i64) (c i64)) -> f64-vec
+  (cond
+    ((fx>= r 7) v)
+    ((fx>= c 128) (fill-full-cancel-ad v (fx+ r 1) 0))
+    (t (fill-full-cancel-ad (f64-vec-set v (fx+ (fx* r 128) c) (if (fx= r 0) 6.0 -1.0)) r (fx+ c 1)))))
+
+;; Runs spmm-run-with-plan on validated CSR pair (a, b) returning #(CsrMatrix-Result mode ns wave-w).
+(def- run-spmm-plan ((a sp/CsrMatrix) (b sp/CsrMatrix))
+    -> (tuple (r/Result sp/CsrMatrix str) sym i64 i64)
+  (let* ((ap (sp/csrmatrix-indptr a)) (ai (sp/csrmatrix-indices a)) (ad (sp/csrmatrix-data a))
+         (bp (sp/csrmatrix-indptr b)) (bi (sp/csrmatrix-indices b)) (bd (sp/csrmatrix-data b))
+         (work (spmm/spmm-work ap ai bp (sp/csrmatrix-nrows b) 0 (sp/csr-nnz a) 0 134217728))
+         (rp (spmm/spmm-run-with-plan (sp/csrmatrix-nrows a) (sp/csrmatrix-ncols b)
+                                      ap ai ad bp bi bd work 33554432))
+         (cres (match (at rp 0)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok t3) (r/Ok (sp/make-csrmatrix (sp/csrmatrix-nrows a) (sp/csrmatrix-ncols b)
+                                                     (at t3 0) (at t3 1) (at t3 2)))))))
+    (vec cres (at rp 1) (at rp 2) (at rp 3))))
+
+;; Builds 21,772 x 7 data with all 1.0 except row 0 col 0 = 2.0 (and optionally last row col 0 = 2.0).
+(def- fill-surviving-rows-ad ((v !f64-vec) (k i64) (n i64) (last-too bool)) -> f64-vec
+  (cond
+    ((fx>= k n) v)
+    ((or (fx= k 0) (and last-too (fx= k (fx- n 7))))
+     (fill-surviving-rows-ad (f64-vec-set v k 2.0) (fx+ k 1) n last-too))
+    (t (fill-surviving-rows-ad (f64-vec-set v k 1.0) (fx+ k 1) n last-too))))
+
+;; Fills 58,000 x 3 CSR values (every 508th row k < 114 has A[r,1] = 2.0 so 114 entries survive after cancellation).
+(def- fill-58k-ad ((v !f64-vec) (r i64) (nr i64)) -> f64-vec
+  (if (fx>= r nr)
+    v
+    (let ((b (fx* r 3))
+          (surv (and (fx= (fxmod r 508) 0) (fx< r 57912))))
+      (fill-58k-ad (f64-vec-set (f64-vec-set (f64-vec-set v b 1.0) (fx+ b 1) (if surv 2.0 1.0)) (fx+ b 2) 1.0)
+                   (fx+ r 1) nr))))
+
+;; Fills 3 x 5,680 B matrix touching 34 unsorted columns (100..132, then 0) before canceling cols 100..132 to 0.0.
+(def- fill-58k-b ((bi !i32-vec) (bd !f64-vec) (k i64)) -> (pair i32-vec f64-vec)
+  (cond
+    ((fx< k 33) (fill-58k-b (i32-vec-set bi k (fx+ 100 k)) (f64-vec-set bd k 1.0) (fx+ k 1)))
+    ((fx= k 33) (fill-58k-b (i32-vec-set bi 33 0) (f64-vec-set bd 33 1.0) 34))
+    ((fx= k 34) (fill-58k-b (i32-vec-set bi 34 0) (f64-vec-set bd 34 -1.0) 35))
+    ((fx< k 68) (fill-58k-b (i32-vec-set bi k (fx+ 100 (fx- k 35))) (f64-vec-set bd k -1.0) (fx+ k 1)))
+    (t (cons bi bd))))
+
+;; Verifies exact CSR structure (indptr, indices, f64->bits data) for the 58,000 x 3 * 3 x 5,680 regression.
+(def- check-58k-csr ((cp i32-vec) (ci i32-vec) (cd f64-vec) (r i64) (off i64)) -> bool
+  (if (fx>= r 58000)
+    (and (fx= (i32-vec-ref cp 58000) 114) (fx= off 114))
+    (let* ((surv (and (fx= (fxmod r 508) 0) (fx< r 57912)))
+           (p0 (i32-vec-ref cp r))
+           (p1 (i32-vec-ref cp (fx+ r 1))))
+      (if surv
+        (and (fx= p0 off) (fx= p1 (fx+ off 1))
+             (fx= (i32-vec-ref ci off) 0)
+             (= (f64->bits (f64-vec-ref cd off)) (f64->bits 1.0))
+             (check-58k-csr cp ci cd (fx+ r 1) (fx+ off 1)))
+        (and (fx= p0 off) (fx= p1 off)
+             (check-58k-csr cp ci cd (fx+ r 1) off))))))
+
+;; Regression for R10 M1: 58,000 x 3 * 3 x 5,680 where every row touches 34 (>= 33) unsorted columns before
+;; canceling to 114 surviving entries (cap = 3..4 <= 32 per strip), verifying transpose scratch is charged for
+;; every cap > 0 (planned W <= 7, <= 56 MiB instead of W=16 / 128 MiB) and bit-exact CSR output.
+(def- test-sparse-spmm-58k-cancel () -> bool
+  (let* ((a0 (mk-dense-csr 58000 3 1.0))
+         (a58 (sp/make-csrmatrix 58000 3 (sp/csrmatrix-indptr a0) (sp/csrmatrix-indices a0)
+                                 (fill-58k-ad (f64-vec-make 174000 0.0) 0 58000)))
+         (bp (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 1 33) 2 34) 3 68))
+         (bdp (fill-58k-b (i32-vec-make 68 0) (f64-vec-make 68 0.0) 0))
+         (b58 (sp/make-csrmatrix 3 5680 bp (car bdp) (cdr bdp)))
+         (w58-7 (spmm/spmm-wave-extra-bytes 1813 4 5680 32 7))
+         (w58-8 (spmm/spmm-wave-extra-bytes 1813 4 5680 32 8))
+         (p58 (run-spmm-plan a58 b58))
+         (c58 (ok (at p58 0) "spmm 58000x3*3x5680 partial cancel"))
+         (x58 (let-fill-ad (f64-vec-make 5680 0.0) 0 5680))
+         (y58-c (ok (sp/csr-spmv c58 x58) "spmm-58k C*x"))
+         (y58-ab (ok (sp/csr-spmv a58 (ok (sp/csr-spmv b58 x58) "spmm-58k B*x")) "spmm-58k A*(B*x)")))
+    (assert-true (sc/spmm-phase2-admit? w58-7) "58k@cap=4 admits w=7 (<= 64 MiB)")
+    (assert-true (not (sc/spmm-phase2-admit? w58-8)) "58k@cap=4 rejects w=8 (charges double-transpose old-gen block)")
+    (assert-true (and (eq (at p58 1) 'par-2phase) (fx= (at p58 2) 32) (fx<= (at p58 3) 7))
+                 "58k partial-cancel plans par-2phase ns=32 with wave cap W <= 7")
+    (assert-true (match (sp/csr-validate c58) ((r/Ok _v) t) ((r/Err _e) nil)) "58k partial-cancel csr-validate")
+    (assert-true (fx= (sp/csr-nnz c58) 114) "58k partial-cancel exact nnz == 114")
+    (assert-true (check-58k-csr (sp/csrmatrix-indptr c58) (sp/csrmatrix-indices c58) (sp/csrmatrix-data c58) 0 0)
+                 "58k partial-cancel bit-exact CSR indptr/indices/data")
+    (assert-true (sp-vec-near? y58-c y58-ab 0 58000 1.0e-9) "58k partial-cancel (A*B)x == A(Bx)")
+    t))
+
+;; Verifies exact Phase-1 post-cancellation sizing & streamed wave edge cases (closes R9 M1, L1, L2):
+;; 1) 21,772 x 7 * 7 x 128 with B[0,0] = 7.0 (partial cancellation -> exact nnz = 21,772, zero temporary 22 MiB slab),
+;; 2) 1-surviving-row (nnz = 128, non-empty wave 0 followed by all-zero waves),
+;; 3) all-zero wave sandwiched between non-empty waves 0 and 2 (rows 0 & 21771 survive, nnz = 256),
+;; 4) overflow in final strip of streamed par-2phase (caught with zero output allocation).
+(def- test-sparse-spmm-exact-p1-cancel ((a21 sp/CsrMatrix) (b21 sp/CsrMatrix) (b21z sp/CsrMatrix)) -> bool
+  (let* ((x21 (let-fill-ad (f64-vec-make 128 0.0) 0 128))
+         ;; 1) Partial cancellation B[0,0] = 7.0 -> col 0 = 1.0, cols 1..127 = 0.0 in every row (nnz = 21,772)
+         (b21-p (sp/make-csrmatrix 7 128 (sp/csrmatrix-indptr b21) (sp/csrmatrix-indices b21)
+                                   (f64-vec-set (fill-full-cancel-ad (f64-vec-make 896 0.0) 0 0) 0 7.0)))
+         (p21-p (run-spmm-plan a21 b21-p))
+         (c21-p (ok (at p21-p 0) "spmm 21772 B[0,0]=7.0 partial cancel"))
+         (y21p-c (ok (sp/csr-spmv c21-p x21) "spmm-21k-part C*x"))
+         (y21p-ab (ok (sp/csr-spmv a21 (ok (sp/csr-spmv b21-p x21) "spmm-21k-part B*x")) "spmm-21k-part A*(B*x)"))
+         ;; 2) 1-surviving-row (row 0 = +6.0 across 128 cols, rows 1..21771 cancel -> all-zero waves after non-empty wave 0)
+         (a21-1 (sp/make-csrmatrix 21772 7 (sp/csrmatrix-indptr a21) (sp/csrmatrix-indices a21)
+                                   (fill-surviving-rows-ad (f64-vec-make (fx* 21772 7) 0.0) 0 (fx* 21772 7) nil)))
+         (p21-1 (run-spmm-plan a21-1 b21z))
+         (c21-1 (ok (at p21-1 0) "spmm 21772 1-surviving-row"))
+         (y211-c (ok (sp/csr-spmv c21-1 x21) "spmm-21k-1row C*x"))
+         (y211-ab (ok (sp/csr-spmv a21-1 (ok (sp/csr-spmv b21z x21) "spmm-21k-1row B*x")) "spmm-21k-1row A*(B*x)"))
+         ;; 3) All-zero wave sandwiched between non-empty wave 0 and non-empty wave 2 (rows 0 and 21771 survive, nnz = 256)
+         (a21-s (sp/make-csrmatrix 21772 7 (sp/csrmatrix-indptr a21) (sp/csrmatrix-indices a21)
+                                   (fill-surviving-rows-ad (f64-vec-make (fx* 21772 7) 0.0) 0 (fx* 21772 7) t)))
+         (p21-s (run-spmm-plan a21-s b21z))
+         (c21-s (ok (at p21-s 0) "spmm 21772 all-zero middle wave"))
+         (cp-s (sp/csrmatrix-indptr c21-s))
+         (y21s-c (ok (sp/csr-spmv c21-s x21) "spmm-21k-sand C*x"))
+         (y21s-ab (ok (sp/csr-spmv a21-s (ok (sp/csr-spmv b21z x21) "spmm-21k-sand B*x")) "spmm-21k-sand A*(B*x)"))
+         ;; 4) Overflow in last strip of streamed par-2phase (21,772 x 7 * 7 x 128)
+         (a21-o (sp/make-csrmatrix 21772 7 (sp/csrmatrix-indptr a21) (sp/csrmatrix-indices a21)
+                                   (f64-vec-set (f64-vec-make (fx* 21772 7) 1.0) (fx- (fx* 21772 7) 1) 1.0e308)))
+         (b21-o (mk-dense-csr 7 128 1.0e10))
+         (p21-o (run-spmm-plan a21-o b21-o)))
+    (assert-true (and (eq (at p21-p 1) 'par-2phase) (fx= (at p21-p 2) 36)) "21772 B[0,0]=7.0 runs par-2phase ns=36")
+    (assert-true (match (sp/csr-validate c21-p) ((r/Ok _v) t) ((r/Err _e) nil)) "21772 B[0,0]=7.0 csr-validate")
+    (assert-true (fx= (sp/csr-nnz c21-p) 21772) "21772 B[0,0]=7.0 exact nnz == 21772")
+    (assert-true (f64= (ok (sp/csr-get c21-p 0 0) "21k-p get 0,0") 1.0) "21772 B[0,0]=7.0 (0,0) == 1.0")
+    (assert-true (f64= (ok (sp/csr-get c21-p 21771 0) "21k-p get last,0") 1.0) "21772 B[0,0]=7.0 (last,0) == 1.0")
+    (assert-true (sp-vec-near? y21p-c y21p-ab 0 21772 1.0e-9) "21772 B[0,0]=7.0 (A*B)x == A(Bx)")
+    (assert-true (and (eq (at p21-1 1) 'par-2phase) (fx= (at p21-1 2) 36)) "21772 1-row runs par-2phase ns=36")
+    (assert-true (match (sp/csr-validate c21-1) ((r/Ok _v) t) ((r/Err _e) nil)) "21772 1-row csr-validate")
+    (assert-true (fx= (sp/csr-nnz c21-1) 128) "21772 1-row exact nnz == 128")
+    (assert-true (f64= (ok (sp/csr-get c21-1 0 0) "21k-1row get 0,0") 6.0) "21772 1-row (0,0) == 6.0")
+    (assert-true (f64= (ok (sp/csr-get c21-1 21771 0) "21k-1row get last,0") 0.0) "21772 1-row (last,0) == 0.0")
+    (assert-true (sp-vec-near? y211-c y211-ab 0 21772 1.0e-9) "21772 1-row (A*B)x == A(Bx)")
+    (assert-true (and (eq (at p21-s 1) 'par-2phase) (fx= (at p21-s 2) 36)) "21772 sandwich runs par-2phase ns=36")
+    (assert-true (match (sp/csr-validate c21-s) ((r/Ok _v) t) ((r/Err _e) nil)) "21772 sandwich csr-validate")
+    (assert-true (fx= (sp/csr-nnz c21-s) 256) "21772 sandwich exact nnz == 256")
+    (assert-true (and (fx= (i32-vec-ref cp-s 0) 0) (fx= (i32-vec-ref cp-s 1) 128)
+                      (fx= (i32-vec-ref cp-s 21771) 128) (fx= (i32-vec-ref cp-s 21772) 256))
+                 "21772 sandwich indptr shifts cleanly across all-zero middle wave")
+    (assert-true (sp-vec-near? y21s-c y21s-ab 0 21772 1.0e-9) "21772 sandwich (A*B)x == A(Bx)")
+    (assert-true (and (eq (at p21-o 1) 'par-2phase) (fx= (at p21-o 2) 36) (fx= (at p21-o 3) 0))
+                 "21772 overflow caught in par-2phase with 0 Phase-2 waves")
+    (assert-err (at p21-o 0) "21772 streamed par-2phase overflow returns Err")
+    (test-sparse-spmm-58k-cancel)))
+
+;; Default-allocator & Phase-2 wave-cap regression (closes R8 M1 & L1): verifies spmm-wave-extra-bytes sums
+;; concurrent worker old-gen + LOS slabs + xf + wave decode (rejecting 10k20@ns=15/w=5 at 80.23 MiB > 64 MiB and
+;; admitting 10k20@ns=32/w=4 at 53.61 MiB <= 64 MiB) and inspects exact production (mode, ns, wave-w) from
+;; spmm-run-with-plan so bypassing Phase-2 wave batching (e.g. w2 = ns) fails immediately.
+(def- test-sparse-spmm-wave-caps ((a21 sp/CsrMatrix) (b21 sp/CsrMatrix) (b21z sp/CsrMatrix)
+                                  (a10k sp/CsrMatrix) (a16k sp/CsrMatrix)) -> bool
+  (let* ((w10k-old (spmm/spmm-wave-extra-bytes 667 261334 10000 15 5))
+         (w10k-r9  (spmm/spmm-wave-extra-bytes 313 122507 10000 32 4))
+         (w10k-w5  (spmm/spmm-wave-extra-bytes 313 122507 10000 32 5))
+         (w10k-32  (sc/spmm-strips-total-bytes 313 122507 10000 32))
+         (w21k-w6  (spmm/spmm-wave-extra-bytes 605 77440 128 36 6))
+         (w21k-w7  (spmm/spmm-wave-extra-bytes 605 77440 128 36 7))
+         (w16k-w6  (spmm/spmm-wave-extra-bytes 546 69888 128 30 6))
+         (w16k-w7  (spmm/spmm-wave-extra-bytes 546 69888 128 30 7))
+         (w20k-w4  (spmm/spmm-wave-extra-bytes 1667 239142 20000 12 4))
+         (w20k-w5  (spmm/spmm-wave-extra-bytes 1667 239142 20000 12 5))
+         (p10k (run-spmm-plan a10k a10k))
+         (c10k (ok (at p10k 0) "spmm-plan 10k20"))
+         (x10k (let-fill-ad (f64-vec-make 10000 0.0) 0 10000))
+         (y10k-c (ok (sp/csr-spmv c10k x10k) "spmm-plan 10k20 C*x"))
+         (y10k-ab (ok (sp/csr-spmv a10k (ok (sp/csr-spmv a10k x10k) "spmm-plan 10k20 A*x")) "spmm-plan 10k20 A*(A*x)"))
+         (p21  (run-spmm-plan a21 b21))
+         (p21z (run-spmm-plan a21 b21z))
+         (p16  (run-spmm-plan a16k b21)))
+    (assert-true (not (sc/spmm-phase2-admit? w10k-old)) "default-alloc regression: 10k20@ns=15/w=5 > 64 MiB (worker old-gen + 15 LOS)")
+    (assert-true (sc/spmm-phase2-admit? w10k-r9) "default-alloc regression: 10k20@ns=32/w=4 <= 64 MiB (zero LOS)")
+    (assert-true (not (sc/spmm-phase2-admit? w10k-w5)) "10k20@ns=32 rejects w=5 (> 64 MiB)")
+    (assert-true (not (sc/spmm-phase2-admit? w10k-32)) "10k20@ns=32 rejects unbatched w=32")
+    (assert-true (sc/spmm-phase2-admit? w21k-w6) "21772@ns=36 admits w=6 (<= 64 MiB)")
+    (assert-true (not (sc/spmm-phase2-admit? w21k-w7)) "21772@ns=36 rejects w=7 (> 64 MiB)")
+    (assert-true (sc/spmm-phase2-admit? w16k-w6) "16369@ns=30 admits w=6 (<= 64 MiB)")
+    (assert-true (not (sc/spmm-phase2-admit? w16k-w7)) "16369@ns=30 rejects w=7 (> 64 MiB)")
+    (assert-true (sc/spmm-phase2-admit? w20k-w4) "20k12@ns=12 admits w=4 (<= 64 MiB incl. 12 LOS + 4 old-gen)")
+    (assert-true (not (sc/spmm-phase2-admit? w20k-w5)) "20k12@ns=12 rejects w=5 (> 64 MiB)")
+    (assert-true (and (eq (at p10k 1) 'par-2phase) (fx= (at p10k 2) 32) (fx= (at p10k 3) 4))
+                 "10k20 production Phase-2 enforces wave cap w=4 < ns=32")
+    (assert-true (match (sp/csr-validate c10k) ((r/Ok _v) t) ((r/Err _e) nil)) "10k20-plan csr-validate")
+    (assert-true (sp-vec-near? y10k-c y10k-ab 0 10000 1.0e-9) "10k20-plan (A*A)x == A(Ax)")
+    (assert-true (and (eq (at p21 1) 'par-2phase) (fx= (at p21 2) 36) (fx= (at p21 3) 6))
+                 "21772 dense production Phase-2 enforces wave cap w=6 < ns=36")
+    (assert-true (and (eq (at p21z 1) 'par-2phase) (fx= (at p21z 2) 36) (fx= (at p21z 3) 0))
+                 "21772 full-cancel exact Phase 1 skips Phase 2 completely (wave-w=0)")
+    (assert-true (and (eq (at p16 1) 'par-2phase) (fx= (at p16 2) 30) (fx= (at p16 3) 6))
+                 "16369 dense production Phase-2 enforces wave cap w=6 < ns=30")
+    (test-sparse-spmm-exact-p1-cancel a21 b21 b21z)))
+
+;; Tests deterministic <= 64 MiB admission decisions (default-allocator concurrent worker old-gen + LOS slabs + xf +
+;; decode, ALIEN_MAX_HEAP non-LOS worker old-gen + xf + decode, monotonic upper bound, and production spmm-phase2-admit?),
+;; real Phase-2 fallback witness through the sole production call site, sequential double-transpose, and full cancellation.
+(def- test-sparse-spmm-admitted-cutoff () -> bool
+  (let* ((s21772-1  (sc/spmm-strip-extra-bytes 1452 185856 128))
+         (b21772-15 (sc/spmm-strips-total-bytes 1452 185856 128 15))
+         (b21772-6  (sc/spmm-strips-total-bytes 1452 185856 128 6))
+         (b10k-8    (sc/spmm-strips-total-bytes 1250 490000 10000 8))
+         (bsmall-16 (sc/spmm-strips-total-bytes 25 4000 256 16))
+         (u-cliff   (sc/spmm-strip-extra-upper 1024 140000 128))
+         (u-at-131  (sc/spmm-strip-extra-bytes 1024 131069 128))
+         (u-at-140  (sc/spmm-strip-extra-bytes 1024 140000 128))
+         ;; 1) Sequential double-transpose mutant killer: nr=32 (<64 -> seq), wide B (16000 cols), 40 non-monotonic cols/row
+         (asq (mk-dense-csr 32 32 1.0))
+         (bsq (mk-nonmono-b 32 16000 40))
+         (rm-sq (sc/csr-spmm-with-mode asq bsq))
+         (csq (ok (car rm-sq) "spmm seq double-transpose >32 non-monotonic cols"))
+         (xsq (let-fill-ad (f64-vec-make 16000 0.0) 0 16000))
+         (ysq-c (ok (sp/csr-spmv csq xsq) "spmm-seq-dt C*x"))
+         (ysq-ab (ok (sp/csr-spmv asq (ok (sp/csr-spmv bsq xsq) "spmm-seq-dt B*x")) "spmm-seq-dt A*(B*x)"))
+         ;; 2) Reachable Phase-2 sequential fallback witness: 1400x1 * 1x35000 (1000 distinct cols/row, work=1.4M).
+         (ap2 (mk-dense-csr 1400 1 1.0))
+         (bp2 (mk-p2-fb-b 35000 1000))
+         (rm-p2 (sc/csr-spmm-with-mode ap2 bp2))
+         (cp2 (ok (car rm-p2) "spmm reachable phase-2 fallback"))
+         (cp2-pub (ok (sp/csr-spmm ap2 bp2) "spmm reachable phase-2 fallback via csr-spmm"))
+         (xp2 (let-fill-ad (f64-vec-make 35000 0.0) 0 35000))
+         (yp2-c (ok (sp/csr-spmv cp2 xp2) "spmm-p2fb C*x"))
+         (yp2-ab (ok (sp/csr-spmv ap2 (ok (sp/csr-spmv bp2 xp2) "spmm-p2fb B*x")) "spmm-p2fb A*(B*x)"))
+         ;; 3) Admitted 21772x7 * 7x128 (ns=36, w=6, zero LOS, 59.33 MiB <= 64 MiB on both allocators)
+         (a21 (mk-dense-csr 21772 7 1.0))
+         (b21 (mk-dense-csr 7 128 0.25))
+         (rm-21 (sc/csr-spmm-with-mode a21 b21))
+         (c21 (ok (car rm-21) "spmm 21772x7*7x128 admitted parallel"))
+         (x21 (let-fill-ad (f64-vec-make 128 0.0) 0 128))
+         (y21-c (ok (sp/csr-spmv c21 x21) "spmm-21772 C*x"))
+         (y21-ab (ok (sp/csr-spmv a21 (ok (sp/csr-spmv b21 x21) "spmm-21772 B*x")) "spmm-21772 A*(B*x)"))
+         ;; 4) Full-cancellation 21772x7 * 7x128 (0 stored entries, 48.00 MiB <= 64 MiB on both allocators)
+         (b21z (sp/make-csrmatrix 7 128 (sp/csrmatrix-indptr b21) (sp/csrmatrix-indices b21)
+                                  (fill-full-cancel-ad (f64-vec-make 896 0.0) 0 0)))
+         (rm-21z (sc/csr-spmm-with-mode a21 b21z))
+         (c21z (ok (car rm-21z) "spmm 21772x7*7x128 full cancellation"))
+         ;; 5) Admitted headline random-column 10k x 10k deg=20 (ns=32, w=4, zero LOS, 53.61 MiB <= 64 MiB on both allocators)
+         (a10k (mk-rand-csr 10000 10000 20))
+         (rm-10k (sc/csr-spmm-with-mode a10k a10k))
+         (c10k (ok (car rm-10k) "spmm 10kx10k deg=20 admitted parallel"))
+         (x10k (let-fill-ad (f64-vec-make 10000 0.0) 0 10000))
+         (y10k-c (ok (sp/csr-spmv c10k x10k) "spmm-10k C*x"))
+         (y10k-ab (ok (sp/csr-spmv a10k (ok (sp/csr-spmv a10k x10k) "spmm-10k A*x")) "spmm-10k A*(A*x)"))
+         ;; 6) Admitted 16369x7 * 7x128 (ns=30, w=6, zero LOS, 58.81 MiB <= 64 MiB on both allocators)
+         (a16k (mk-dense-csr 16369 7 1.0))
+         (c16k (ok (sp/csr-spmm a16k b21) "spmm 16369x7*7x128 wave-batched parallel"))
+         (y16k-c (ok (sp/csr-spmv c16k x21) "spmm-16369 C*x"))
+         (y16k-ab (ok (sp/csr-spmv a16k (ok (sp/csr-spmv b21 x21) "spmm-16369 B*x")) "spmm-16369 A*(B*x)")))
+    (assert-true (fx= (sc/spmm-choose-strips 32 40960 16000) 1) "seq-dt test runs sequentially")
+    (assert-true (eq (cdr rm-sq) 'seq-gate) "seq-dt dispatch mode is seq-gate")
+    (assert-true (match (sp/csr-validate csq) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-seq-dt csr-validate")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr csq) (sp/csrmatrix-indices csq) 0 32 0 (i32-vec-ref (sp/csrmatrix-indptr csq) 1) -1) "spmm-seq-dt sorted")
+    (assert-true (fx= (sp/csr-nnz csq) (fx* 32 40)) "spmm-seq-dt nnz")
+    (assert-true (sp-vec-near? ysq-c ysq-ab 0 32 1.0e-9) "spmm-seq-dt (A*B)x == A(Bx)")
+    (assert-true (fx= (sc/spmm-choose-strips 1400 1400000 35000) 4) "p2-fallback witness enters spmm-par at ns=4")
+    (assert-true (eq (cdr rm-p2) 'seq-p2-fallback) "p2-fallback witness actually executes Phase-2 sequential fallback")
+    (assert-true (match (sp/csr-validate cp2) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-p2fb csr-validate")
+    (assert-true (fx= (sp/csr-nnz cp2) 1400000) "spmm-p2fb nnz")
+    (assert-true (fx= (sp/csr-nnz cp2-pub) 1400000) "spmm-p2fb csr-spmm nnz")
+    (assert-true (sp-vec-near? yp2-c yp2-ab 0 1400 1.0e-9) "spmm-p2fb (A*B)x == A(Bx)")
+    (assert-true (fx= (sc/spmm-choose-strips 10000 4000000 10000) 32) "choose-strips 10k deg-20 picks zero-LOS ns=32")
+    (assert-true (fx= (sc/spmm-choose-strips 21772 19507712 128) 36) "choose-strips 21772 picks zero-LOS ns=36")
+    (assert-true (fx= (sc/spmm-choose-strips 16369 14666624 128) 30) "choose-strips 16369 picks zero-LOS ns=30")
+    (assert-true (fx= (sc/spmm-choose-strips 20000 2880000 20000) 12) "choose-strips 20k deg-12 picks ns=12")
+    (assert-true (fx= (sc/spmm-choose-strips 43663 39122048 128) 1) "choose-strips 43663 rejects all ns")
+    (assert-true (fx= (sc/spmm-choose-strips 60000 3840000 70000) 1) "choose-strips 60kx70k rejects non-LOS > 64 MiB")
+    (assert-true (sc/spmm-phase2-admit? 67108864) "phase2-admit exact 64 MiB")
+    (assert-true (not (sc/spmm-phase2-admit? 67108865)) "phase2-admit rejects 64 MiB + 1 B")
+    (assert-true (fx> s21772-1 12582912) "strip-extra-bytes 21772 counts 8 MiB worker old-gen + 4 MiB xf + decode")
+    (assert-true (not (sc/spmm-phase2-admit? b21772-15)) "phase2-admit rejects 15 concurrent 21772 workers (> 64 MiB)")
+    (assert-true (not (sc/spmm-phase2-admit? b21772-6)) "phase2-admit rejects 21772@w=6 (> 64 MiB)")
+    (assert-true (not (sc/spmm-phase2-admit? b10k-8)) "phase2-admit rejects 10k20@8 (non-LOS > 64 MiB)")
+    (assert-true (sc/spmm-phase2-admit? bsmall-16) "phase2-admit admits 16 concurrent nursery-resident workers (<= 120 KiB/strip)")
+    (assert-true (and (fx>= u-cliff u-at-131) (fx>= u-cliff u-at-140)) "strip-extra-upper covers 131069 LOS cliff")
+    (assert-true (eq (cdr rm-21) 'par-2phase) "spmm-21772 runs in parallel")
+    (assert-true (fx= (sp/csr-nnz c21) (fx* 21772 128)) "spmm-21772 nnz")
+    (assert-true (f64= (ok (sp/csr-get c21 0 0) "21772 get 0,0") 1.75) "spmm-21772 (0,0)")
+    (assert-true (f64= (ok (sp/csr-get c21 21771 127) "21772 get last") 1.75) "spmm-21772 last")
+    (assert-true (sp-vec-near? y21-c y21-ab 0 21772 1.0e-9) "spmm-21772 (A*B)x == A(Bx)")
+    (assert-true (eq (cdr rm-21z) 'par-2phase) "spmm-21772 full-cancel runs in parallel")
+    (assert-true (match (sp/csr-validate c21z) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-21772 full-cancel csr-validate")
+    (assert-true (fx= (sp/csr-nnz c21z) 0) "spmm-21772 full-cancel nnz == 0")
+    (assert-true (eq (cdr rm-10k) 'par-2phase) "spmm-10k runs in parallel wave-batched Phase 2")
+    (assert-true (match (sp/csr-validate c10k) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-10k csr-validate")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr c10k) (sp/csrmatrix-indices c10k) 0 10000 0 (i32-vec-ref (sp/csrmatrix-indptr c10k) 1) -1) "spmm-10k sorted")
+    (assert-true (sp-vec-near? y10k-c y10k-ab 0 10000 1.0e-9) "spmm-10k (A*A)x == A(Ax)")
+    (assert-true (fx= (sp/csr-nnz c16k) (fx* 16369 128)) "spmm-16369 nnz")
+    (assert-true (sp-vec-near? y16k-c y16k-ab 0 16369 1.0e-9) "spmm-16369 (A*B)x == A(Bx)")
+    (test-sparse-spmm-wave-caps a21 b21 b21z a10k a16k)))
+
+;; Tests rejected 43663x7 * 7x128 64 MiB fallback, >75% dominant-row fallback, varied-length parallel chunked
+;; double-transpose (33/34/41/65/100 nonzeros), and sequential wide ncb=70000 with populated columns 65537..68317.
+(def- test-sparse-spmm-fallbacks () -> bool
+  (let* (;; 1) Exact 43663x7 * 7x128 boundary: rejected across 16..4 -> sequential fallback ('seq-gate).
+         (a43 (mk-dense-csr 43663 7 1.0))
+         (b43 (mk-dense-csr 7 128 0.25))
+         (rm-43 (sc/csr-spmm-with-mode a43 b43))
+         (c43 (ok (car rm-43) "spmm 43663x7*7x128 sequential memory fallback"))
+         (x43 (let-fill-ad (f64-vec-make 128 0.0) 0 128))
+         (y43-c (ok (sp/csr-spmv c43 x43) "spmm-43663 C*x"))
+         (y43-ab (ok (sp/csr-spmv a43 (ok (sp/csr-spmv b43 x43) "spmm-43663 B*x")) "spmm-43663 A*(B*x)"))
+         ;; 2) Dominant-row fallback: 64x256 (row 0 = 256, rows 1..63 = 1) * 256x512 dense -> row 0 > 75% -> 'seq-dom.
+         (adom (mk-skew-csr 64 256 256 1))
+         (bdom (mk-dense-csr 256 512 0.5))
+         (rm-dom (sc/csr-spmm-with-mode adom bdom))
+         (cdom (ok (car rm-dom) "spmm dominant-row fallback"))
+         (xdom (let-fill-ad (f64-vec-make 512 0.0) 0 512))
+         (ydom-c (ok (sp/csr-spmv cdom xdom) "spmm-dom C*x"))
+         (ydom-ab (ok (sp/csr-spmv adom (ok (sp/csr-spmv bdom xdom) "spmm-dom B*x")) "spmm-dom A*(B*x)"))
+         ;; 3) Varied-length parallel chunked double-transpose (nt = 33, 34, 41, 65, 100; work = 279,552, ns = 16).
+         (avh (mk-var-dt-a))
+         (bvh (mk-var-dt-b))
+         (cvh (ok (sp/csr-spmm avh bvh) "spmm varied-length parallel chunked double-transpose"))
+         (xvh (let-fill-ad (f64-vec-make 1000 0.0) 0 1000))
+         (yvh-c (ok (sp/csr-spmv cvh xvh) "spmm-var-dt C*x"))
+         (yvh-ab (ok (sp/csr-spmv avh (ok (sp/csr-spmv bvh xvh) "spmm-var-dt B*x")) "spmm-var-dt A*(B*x)"))
+         ;; 4) Sequential wide ncb = 70000 (> 65536, nt = 140, work = 2,867,200, rejected to ns = 1) with cols 65537..68317.
+         (awh (mk-dense-csr 128 160 1.0))
+         (bwh (mk-hi-col-b 160 70000 140))
+         (cwh (ok (sp/csr-spmm awh bwh) "spmm sequential wide ncb=70000 cols>65536 double-transpose"))
+         (xwh (let-fill-ad (f64-vec-make 70000 0.0) 0 70000))
+         (ywh-c (ok (sp/csr-spmv cwh xwh) "spmm-wide-dt C*x"))
+         (ywh-ab (ok (sp/csr-spmv awh (ok (sp/csr-spmv bwh xwh) "spmm-wide-dt B*x")) "spmm-wide-dt A*(B*x)")))
+    (assert-true (fx>= (sc/spmm-choose-strips 256 279552 1000) 4) "varied-length parallel chunked double-transpose")
+    (assert-true (fx= (sc/spmm-choose-strips 128 2867200 70000) 1) "wide ncb=70000 respects non-LOS 64 MiB cap")
+    (assert-true (eq (cdr rm-43) 'seq-gate) "spmm-43663 dispatch mode is seq-gate")
+    (assert-true (fx= (sp/csr-nnz c43) (fx* 43663 128)) "spmm-43663 nnz")
+    (assert-true (f64= (ok (sp/csr-get c43 0 0) "43663 get 0,0") 1.75) "spmm-43663 (0,0)")
+    (assert-true (f64= (ok (sp/csr-get c43 21831 64) "43663 get mid") 1.75) "spmm-43663 mid")
+    (assert-true (f64= (ok (sp/csr-get c43 43662 127) "43663 get last") 1.75) "spmm-43663 last")
+    (assert-true (sp-vec-near? y43-c y43-ab 0 43663 1.0e-9) "spmm-43663 (A*B)x == A(Bx)")
+    (assert-true (eq (cdr rm-dom) 'seq-dom) "spmm-dom dispatch mode is seq-dom")
+    (assert-true (match (sp/csr-validate cdom) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-dom csr-validate")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr cdom) (sp/csrmatrix-indices cdom) 0 64 0 (i32-vec-ref (sp/csrmatrix-indptr cdom) 1) -1) "spmm-dom sorted")
+    (assert-true (sp-vec-near? ydom-c ydom-ab 0 64 1.0e-9) "spmm-dom (A*B)x == A(Bx)")
+    (assert-true (match (sp/csr-validate cvh) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-var-dt csr-validate")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr cvh) (sp/csrmatrix-indices cvh) 0 256 0 (i32-vec-ref (sp/csrmatrix-indptr cvh) 1) -1) "spmm-var-dt sorted")
+    (assert-true (sp-vec-near? yvh-c yvh-ab 0 256 1.0e-9) "spmm-var-dt (A*B)x == A(Bx)")
+    (assert-true (match (sp/csr-validate cwh) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-wide-dt csr-validate")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr cwh) (sp/csrmatrix-indices cwh) 0 128 0 (i32-vec-ref (sp/csrmatrix-indptr cwh) 1) -1) "spmm-wide-dt sorted")
+    (assert-true (fx= (sp/csr-nnz cwh) (fx* 128 140)) "spmm-wide-dt nnz")
+    (assert-true (sp-vec-near? ywh-c ywh-ab 0 128 1.0e-9) "spmm-wide-dt (A*B)x == A(Bx)")
+    (test-sparse-spmm-admitted-cutoff)))
+
+;; Tests parallel chunked double-transpose, partial-cancellation sorting (nt > 32 canceling to 8), and 2-phase work > sparse-max-nnz.
+(def- test-sparse-spmm-dt-and-2phase () -> bool
+  (let* (;; 1) Parallel chunked double-transpose on sparse strips: 512x64 * 64x16000 (work=1,310,720, ns=5)
+         (ah (mk-dense-csr 512 64 1.0))
+         (bh (mk-nonmono-b 64 16000 40))
+         (ch (ok (sp/csr-spmm ah bh) "spmm chunked double-transpose sparse-strip"))
+         (xh (let-fill-ad (f64-vec-make 16000 0.0) 0 16000))
+         (yh-c (ok (sp/csr-spmv ch xh) "spmm-dt C*x"))
+         (yh-ab (ok (sp/csr-spmv ah (ok (sp/csr-spmv bh xh) "spmm-dt B*x")) "spmm-dt A*(B*x)"))
+         ;; 2) Partial-cancellation H1 regression test: 40 touched cols -> 32 cancel to 0.0 -> 8 unsorted survivors (2..32)
+         (bc (mk-cancel-b 64 16000))
+         (cc (ok (sp/csr-spmm ah bc) "spmm cancel sparse-strip"))
+         (cc2 (ok (sp/csr-add cc cc) "spmm cancel csr-add"))
+         (yc-c (ok (sp/csr-spmv cc xh) "spmm-cancel C*x"))
+         (yc-ab (ok (sp/csr-spmv ah (ok (sp/csr-spmv bc xh) "spmm-cancel B*x")) "spmm-cancel A*(B*x)"))
+         ;; 3) 2-phase work > sparse-max-nnz (33,554,432): Ok under cap (work = 33,619,968, cap = 65,664)
+         (a2ok (mk-dense-csr 128 512 1.0))
+         (b2ok (mk-dense-csr 512 513 0.25))
+         (c2ok (ok (sp/csr-spmm a2ok b2ok) "spmm 2-phase ok under cap"))
+         ;; 4) 2-phase work > sparse-max-nnz: Err over cap (work = 33,587,200, cap = 33,587,200 > 33,554,432)
+         (a2err (mk-dense-csr 4100 1 1.0))
+         (b2err (mk-dense-csr 1 8192 1.0)))
+    (assert-true (fx>= (sc/spmm-choose-strips 512 1310720 16000) 4) "sparse-strip chunked double-transpose runs in parallel")
+    (assert-true (match (sp/csr-validate ch) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-dt csr-validate")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr ch) (sp/csrmatrix-indices ch) 0 512 0 (i32-vec-ref (sp/csrmatrix-indptr ch) 1) -1) "spmm-dt sorted")
+    (assert-true (sp-vec-near? yh-c yh-ab 0 512 1.0e-9) "spmm-dt (A*B)x == A(Bx)")
+    (assert-true (match (sp/csr-validate cc) ((r/Ok _v) t) ((r/Err _e) nil)) "spmm-cancel csr-validate")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr cc) (sp/csrmatrix-indices cc) 0 512 0 (i32-vec-ref (sp/csrmatrix-indptr cc) 1) -1) "spmm-cancel sorted")
+    (assert-true (fx= (sp/csr-nnz cc) (fx* 512 8)) "spmm-cancel exact surviving nnz")
+    (assert-true (f64< (absf (f64- (ok (sp/csr-get cc 0 1700) "cancel get 1700") 108.8)) 1.0e-9) "spmm-cancel csr-get 1700")
+    (assert-true (f64< (absf (f64- (ok (sp/csr-get cc 128 13600) "cancel get 13600") 64.0)) 1.0e-9) "spmm-cancel csr-get 13600")
+    (assert-true (f64< (absf (f64- (ok (sp/csr-get cc2 0 1700) "cancel add get") 217.6)) 1.0e-9) "spmm-cancel csr-add")
+    (assert-true (sp-vec-near? yc-c yc-ab 0 512 1.0e-9) "spmm-cancel (A*B)x == A(Bx)")
+    (assert-true (fx= (sp/csr-nnz c2ok) (fx* 128 513)) "spmm 2-phase ok nnz")
+    (assert-true (f64= (ok (sp/csr-get c2ok 0 0) "2phase get 0,0") 128.0) "spmm 2-phase ok (0,0)")
+    (assert-true (f64= (ok (sp/csr-get c2ok 127 512) "2phase get last") 128.0) "spmm 2-phase ok last")
+    (assert-err (sp/csr-spmm a2err b2err) "spmm 2-phase err over cap")
+    (test-sparse-spmm-fallbacks)))
+
+;; Tests parallel Gustavson csr-spmm (8-strip, 16-strip, dense-strip double transpose, skewed, overflow)
+;; and large csr-spmv-par / csr-spmv-par-into (8-strip) with independent algebraic and scalar oracles.
+(def- test-sparse-par-spmm-and-large-spmv () -> bool
+  (let* (;; 1) 8-strip + dense-row (> 32) double-transpose per-strip path: 256x256 deg=24 (work = 147,456)
+         (a8 (mk-par-csr 256 256 24 7))
+         (c8 (ok (sp/csr-spmm a8 a8) "spmm 8-strip"))
+         (x8 (let-fill-ad (f64-vec-make 256 0.0) 0 256))
+         (y8-c (ok (sp/csr-spmv c8 x8) "spmm8 C*x"))
+         (y8-ab (ok (sp/csr-spmv a8 (ok (sp/csr-spmv a8 x8) "spmm8 A*x")) "spmm8 A*(A*x)"))
+         ;; 2) 16-strip path: 400x400 deg=28 (work = 313,600)
+         (a16 (mk-par-csr 400 400 28 11))
+         (c16 (ok (sp/csr-spmm a16 a16) "spmm 16-strip"))
+         (x16 (let-fill-ad (f64-vec-make 400 0.0) 0 400))
+         (y16-c (ok (sp/csr-spmv c16 x16) "spmm16 C*x"))
+         (y16-ab (ok (sp/csr-spmv a16 (ok (sp/csr-spmv a16 x16) "spmm16 A*x")) "spmm16 A*(A*x)"))
+         ;; 3) Skewed power-law CSR: row 0 has 180 entries, rows 1..199 have 4 entries
+         (ask (mk-skew-csr 200 200 180 4))
+         (bsk (mk-par-csr 200 200 160 1))
+         (csk (ok (sp/csr-spmm ask bsk) "spmm skewed"))
+         (xsk (let-fill-ad (f64-vec-make 200 0.0) 0 200))
+         (ysk-c (ok (sp/csr-spmv csk xsk) "spmm-skew C*x"))
+         (ysk-ab (ok (sp/csr-spmv ask (ok (sp/csr-spmv bsk xsk) "spmm-skew B*x")) "spmm-skew A*(B*x)"))
+         ;; 4) Overflow in final strip of parallel SpMM + sequential SpMM overflow guard (small & wide-row)
+         (aovf (sp/make-csrmatrix 256 256 (sp/csrmatrix-indptr a8) (sp/csrmatrix-indices a8)
+                 (f64-vec-set (f64-vec-make (sp/csr-nnz a8) 1.0) (fx- (sp/csr-nnz a8) 1) 1.0e308)))
+         (bovf (sp/make-csrmatrix 256 256 (sp/csrmatrix-indptr a8) (sp/csrmatrix-indices a8)
+                 (f64-vec-make (sp/csr-nnz a8) 1.0e10)))
+         (asovf (mk-dense-csr 4 4 1.0e308))
+         (bsovf (mk-dense-csr 4 4 1.0e10))
+         (asovf2 (mk-dense-csr 4 40 1.0e308))
+         (bsovf2 (mk-dense-csr 40 40 1.0e10))
+         ;; 5) 8-strip csr-spmv-par / csr-spmv-par-into on large CSR (nnz = 532,480, nr = 1024)
+         (amv (mk-par-csr 1024 1024 520 1))
+         (xmv (let-fill-ad (f64-vec-make 1024 0.0) 0 1024))
+         (ymv-s (ok (sp/csr-spmv amv xmv) "spmv8 seq"))
+         (ymv-p (ok (sp/csr-spmv-par amv xmv) "spmv8 par"))
+         (ymv-pi (sp/csr-spmv-par-into amv xmv (f64-vec-make 1024 0.0)))
+         (amv-ovf (sp/make-csrmatrix 1024 1024 (sp/csrmatrix-indptr amv) (sp/csrmatrix-indices amv)
+                    (f64-vec-set (f64-vec-make (sp/csr-nnz amv) 1.0) (fx- (sp/csr-nnz amv) 1) 1.0e308)))
+         (xmv-big (f64-vec-make 1024 1.0e10)))
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr c8) (sp/csrmatrix-indices c8) 0 256 0 (i32-vec-ref (sp/csrmatrix-indptr c8) 1) -1) "spmm8 sorted")
+    (assert-true (sp-vec-near? y8-c y8-ab 0 256 1.0e-10) "spmm8 (A*A)x == A(Ax)")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr c16) (sp/csrmatrix-indices c16) 0 400 0 (i32-vec-ref (sp/csrmatrix-indptr c16) 1) -1) "spmm16 sorted")
+    (assert-true (sp-vec-near? y16-c y16-ab 0 400 1.0e-10) "spmm16 (A*A)x == A(Ax)")
+    (assert-true (csr-strict-sorted? (sp/csrmatrix-indptr csk) (sp/csrmatrix-indices csk) 0 200 0 (i32-vec-ref (sp/csrmatrix-indptr csk) 1) -1) "spmm-skew sorted")
+    (assert-true (sp-vec-near? ysk-c ysk-ab 0 200 1.0e-9) "spmm-skew (A*B)x == A(Bx)")
+    (assert-err (sp/csr-spmm aovf bovf) "spmm par strip overflow")
+    (assert-err (sp/csr-spmm asovf bsovf) "spmm seq small overflow")
+    (assert-err (sp/csr-spmm asovf2 bsovf2) "spmm seq wide-row overflow")
+    (assert-true (sp-bits-eq? ymv-s ymv-p 0 1024) "spmv8 seq == par bits")
+    (assert-true (sp-bits-eq? ymv-s ymv-pi 0 1024) "spmv8 seq == par-into bits")
+    (assert-err (sp/csr-spmv-par amv-ovf xmv-big) "spmv8 last-strip overflow")
+    (test-sparse-spmm-dt-and-2phase)))
+
 ;; Runs every num.sparse / num.ode / num.interp test and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -633,6 +1269,7 @@
     (test-sparse-ops)
     (test-sparse-hostile)
     (test-sparse-validation)
+    (test-sparse-par-spmm-and-large-spmv)
     (test-solvers)
     (test-rk45)
     (test-stiff)

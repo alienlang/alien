@@ -1443,6 +1443,79 @@
          (p (fc/stockham-flat-fwd re im (car tw) (cdr tw) nr w 1)))
     (check-flat-columns re im (car p) (cdr p) 0 nr w)))
 
+;; Independently windows one frame sig[off..off+n) * win[0..n).
+(def- stft-win-local ((sig f64-vec) (off i64) (win f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) dst
+    (stft-win-local sig off win (f64-vec-set dst i (f64* (f64-vec-ref sig (fx+ off i)) (f64-vec-ref win i))) (fx+ i 1) n)))
+
+;; Independently verifies one STFT frame f bit-for-bit against direct fft/rfft on manually windowed signal.
+(def- check-stft-frame-bits ((sig f64-vec) (win f64-vec) (st fp/StftResult) (f i64) (win-sz i64) (hop i64) (bins i64) (lbl str)) -> bool
+  (let* ((wframe (stft-win-local sig (fx* f hop) win (f64-vec-make win-sz 0.0) 0 win-sz))
+         (ref (ok-cv (fft/rfft wframe) (cat lbl " ref rfft")))
+         (off (fx* f bins))
+         (got-re (fp/copy-f64-range (fft/stftresult-re st) off bins))
+         (got-im (fp/copy-f64-range (fft/stftresult-im st) off bins)))
+    (assert-true (vec-bits-eq? got-re (fft/complexvec-re ref) 0 bins) (cat lbl " re bit-exact"))
+    (assert-true (vec-bits-eq? got-im (fft/complexvec-im ref) 0 bins) (cat lbl " im bit-exact"))))
+
+;; Computes direct DC bin (0, 0) sum of a flat real/imag vector as an independent 2D DFT oracle.
+(def- sum-vec ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-vec v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+;; Tests parallel arbitrary non-pow2 fft2-par/ifft2-par and stft-par vs sequential stft with independent oracles and error parity.
+(def- test-par-stft-and-arb-fft2 () -> bool
+  (let* ((s140 (gen-sig 140000 311))
+         (w2048 (ok-v (fft/window-hann-periodic 2048) "hann 2048"))
+         ;; 16-strip parallel STFT (270 frames, work = 552,960 >= 2*262,144) vs sequential stft
+         (st16-s (ok-stft (fft/stft s140 2048 512 w2048) "stft seq 16-strip"))
+         (st16 (ok-stft (fft/stft-par s140 2048 512 w2048) "stft par 16-strip"))
+         ;; 8-strip parallel STFT (135 frames, work = 276,480 in [262144, 524288)) vs sequential stft
+         (st8-s (ok-stft (fft/stft s140 2048 1024 w2048) "stft seq 8-strip"))
+         (st8 (ok-stft (fft/stft-par s140 2048 1024 w2048) "stft par 8-strip"))
+         ;; Odd non-pow2 window parallel STFT (1090 frames, work = 280,130) vs sequential stft
+         (w257 (ok-v (fft/window-hann 257) "hann 257"))
+         (s70 (gen-sig 70000 317))
+         (st-odd-s (ok-stft (fft/stft s70 257 64 w257) "stft seq odd 257"))
+         (st-odd (ok-stft (fft/stft-par s70 257 64 w257) "stft par odd 257"))
+         ;; Parallel STFT overflow error parity on a late frame
+         (s-ovf (f64-vec-set (fp/copy-f64-range s140 0 140000) 139000 1.0e308))
+         (w-huge (f64-vec-make 2048 1.0e10)))
+    (assert-true (and (fx= (fft/stftresult-frames st16) 270) (fx= (fft/stftresult-bins st16) 1025)) "stft16 shape")
+    (assert-true (vec-bits-eq? (fft/stftresult-re st16-s) (fft/stftresult-re st16) 0 (fx* 270 1025)) "stft16 seq==par re all")
+    (assert-true (vec-bits-eq? (fft/stftresult-im st16-s) (fft/stftresult-im st16) 0 (fx* 270 1025)) "stft16 seq==par im all")
+    (assert-true (vec-bits-eq? (fft/stftresult-re st8-s) (fft/stftresult-re st8) 0 (fx* 135 1025)) "stft8 seq==par re all")
+    (assert-true (vec-bits-eq? (fft/stftresult-im st8-s) (fft/stftresult-im st8) 0 (fx* 135 1025)) "stft8 seq==par im all")
+    (assert-true (vec-bits-eq? (fft/stftresult-re st-odd-s) (fft/stftresult-re st-odd) 0 (fx* 1090 129)) "stft-odd seq==par re all")
+    (assert-true (vec-bits-eq? (fft/stftresult-im st-odd-s) (fft/stftresult-im st-odd) 0 (fx* 1090 129)) "stft-odd seq==par im all")
+    (check-stft-frame-bits s140 w2048 st16 0 2048 512 1025 "stft16 f=0")
+    (check-stft-frame-bits s140 w2048 st16 135 2048 512 1025 "stft16 f=135")
+    (check-stft-frame-bits s140 w2048 st16 269 2048 512 1025 "stft16 f=269")
+    (check-stft-frame-bits s70 w257 st-odd 545 257 64 129 "stft-odd f=545")
+    (assert-err (fft/stft-par s-ovf 2048 512 w-huge) "stft par overflow err")
+    ;; Parallel arbitrary non-pow2 fft2-par / ifft2-par: 150x150 (8-strip), 200x200 (16-strip), 130x190, 190x130, 3x6000
+    (let* ((check-arb (lambda ((r i64) (c i64) (seed i64) (lbl str)) -> bool
+                        (let* ((tot (fx* r c)) (re (gen-sig tot seed)) (im (gen-sig tot (fx+ seed 1)))
+                               (cm (ok-cm (fft/complex-matrix-new r c re im) lbl))
+                               (fs (ok-cm (fft/fft2 cm) (cat lbl " seq")))
+                               (fp1 (ok-cm (fft/fft2-par cm) (cat lbl " par")))
+                               (is (ok-cm (fft/ifft2 fs) (cat lbl " iseq")))
+                               (ip (ok-cm (fft/ifft2-par fp1) (cat lbl " ipar")))
+                               (dc-re (sum-vec re 0 tot 0.0)) (dc-im (sum-vec im 0 tot 0.0)))
+                          (assert-true (vec-bits-eq? (fft/complexmatrix-re fs) (fft/complexmatrix-re fp1) 0 tot) (cat lbl " fwd re bits"))
+                          (assert-true (vec-bits-eq? (fft/complexmatrix-im fs) (fft/complexmatrix-im fp1) 0 tot) (cat lbl " fwd im bits"))
+                          (assert-true (vec-bits-eq? (fft/complexmatrix-re is) (fft/complexmatrix-re ip) 0 tot) (cat lbl " inv re bits"))
+                          (assert-true (vec-bits-eq? (fft/complexmatrix-im is) (fft/complexmatrix-im ip) 0 tot) (cat lbl " inv im bits"))
+                          (assert-true (f64< (fabs (f64- (f64-vec-ref (fft/complexmatrix-re fp1) 0) dc-re)) 1.0e-9) (cat lbl " dc re"))
+                          (assert-true (f64< (fabs (f64- (f64-vec-ref (fft/complexmatrix-im fp1) 0) dc-im)) 1.0e-9) (cat lbl " dc im"))
+                          (assert-true (f64< (max-diff-loop re (fft/complexmatrix-re ip) 0 tot 0.0) 1.0e-11) (cat lbl " rt re"))
+                          (assert-true (f64< (max-diff-loop im (fft/complexmatrix-im ip) 0 tot 0.0) 1.0e-11) (cat lbl " rt im"))))))
+      (funcall check-arb 150 150 401 "arb150")
+      (funcall check-arb 200 200 405 "arb200")
+      (funcall check-arb 130 190 409 "arb130x190")
+      (funcall check-arb 190 130 413 "arb190x130")
+      (funcall check-arb 3 6000 417 "arb3x6000"))
+    t))
+
 ;; Runs all num.fft tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1464,4 +1537,5 @@
     (test-pow2-cobra-and-checked-exec)
     (test-flat-stockham 64 37)
     (test-flat-stockham 128 37)
+    (test-par-stft-and-arb-fft2)
     "ALL_TESTS_PASSED"))
