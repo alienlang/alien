@@ -75,6 +75,12 @@ proprietary, confidential, or employer-internal code, paths, or identifiers.
     verify the Stage-2 == Stage-3 fixed point.
   - Run `make check-pre-push` to verify formatting, link hygiene, and repo
     guardrails.
+- **Commit emails:** `check_pre_push.aln` enforces a fail-closed GitHub noreply
+  allowlist (`@users.noreply.github.com` and exact `noreply@github.com`) on both
+  Author (`%ae`) and Committer (`%ce`) emails by default. Use your GitHub
+  noreply address in `git config user.email`; maintainers/CI can explicitly
+  allowlist a contributor's public email via `ALIEN_ALLOWED_AUTHOR_EMAILS` when
+  needed.
 - **Engineering standards:** See [`AGENTS.md`](AGENTS.md) for full repository
   invariants and [`docs/how-alien-is-built.md`](docs/how-alien-is-built.md) for
   an overview of the review and verification workflow.

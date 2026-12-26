@@ -1449,7 +1449,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   activation). Stops [directories from growing past 50 files](agents/review.md) and validates staged
   (`--staged`) or committed blobs and outgoing history for zero binary blobs,
   zero net non-`.aln` growth per frozen top-level tree (outside narrow exemptions), zero OSS leak patterns
-  (supporting optional `ALIEN_EXTRA_IP_TOKENS`), zero Unicode em/en dashes or Markdown/HTML tables (with
+  (supporting optional `ALIEN_EXTRA_IP_TOKENS`, `ALIEN_BLOCKED_EMAIL_DOMAINS`, and default fail-closed
+  `@users.noreply.github.com` / `noreply@github.com` allowlist on `%ae`/`%ce`, overridable via
+  `ALIEN_ALLOWED_AUTHOR_EMAILS`), zero Unicode em/en dashes or Markdown/HTML tables (with
   exact-line `README-ICON-TABLE` enforcement), batched mode/blob lookup and path-preserving
   `alien-fmt --check --`, per-file LOC caps, hook-disabled env-isolated detached-worktree validators pinned
   to `--trusted-ref` (`origin/main`), `README.md` edit/delete guard, fast-forward `--require-ff`, and strict

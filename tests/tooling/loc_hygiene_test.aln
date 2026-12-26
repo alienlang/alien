@@ -20,6 +20,9 @@
         (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_SYSTEM" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
         (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_COMMON_DIR" nil) (cons "GIT_OBJECT_DIRECTORY" nil)
         (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil) (cons "GIT_PREFIX" nil) (cons "GIT_CONFIG_NOSYSTEM" "1")
+        (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_AUTHOR_DATE" nil)
+        (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil) (cons "GIT_COMMITTER_DATE" nil)
+        (cons "ALIEN_ALLOWED_AUTHOR_EMAILS" nil) (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil) (cons "ALIEN_EXTRA_IP_TOKENS" nil)
         (cons "ALIEN_TRUSTED_RUN" nil) (cons "ALIEN_TRUSTED_BIN_DIR" nil)))
 
 ;; Record one assertion outcome and return updated failure count.
@@ -39,7 +42,7 @@
 ;; Initialize a fresh isolated git repo inside td with clean test author identity.
 (def- init-git-repo ((td str)) -> bool (!exec !try)
   (progn (git-ok td (list "init" "-q")) (git-ok td (list "config" "--local" "user.name" "Test Dev"))
-         (git-ok td (list "config" "--local" "user.email" "dev@open.example")) t))
+         (git-ok td (list "config" "--local" "user.email" "1+dev@users.noreply.github.com")) t))
 
 ;; Invoke loc_hygiene.aln with sanitized Git env inside workdir wd.
 (def- run-loc ((run-bin str) (root str) (wd str) (args (list str))) -> (tuple i64 str str) (!io !fs-ro !exec !try)
