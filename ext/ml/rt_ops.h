@@ -1094,6 +1094,7 @@ RT_DEFINE_CMP(64, double, uint64_t, int64_t, UINT64_C(0x7fffffffffffffff), UINT6
         MT m = (CMP_EXPR); \
         RT_CMP##B##_STORE(op_p + i, m); \
     }
+/* The six scalar rows at the end must stay the same in both versions of this macro. */
 #define RT_DEFINE_EW_CMP(B, T, U, I, W, MT, ABS, INF, SIGN) \
 static void rt_ew_cmp_f##B(RtBinaryOp bop, const T * __restrict__ ap, \
                           const T * __restrict__ bp, int64_t sa, int64_t sb, \
@@ -5799,7 +5800,8 @@ static inline double rt_reduce_max_row_f64(const double * __restrict__ base, int
     return rt_f64_from_bits(rt_f64_unkey(_mm512_reduce_max_epi64(kmax)));
 }
 
-/* Lanes of the four vectors s0..s3 that hold a NaN. */
+/* Lanes of the caller's four vectors s0..s3 that hold a NaN. Without AVX-512DQ it also reads the
+ * caller's v7fff (all bits but the sign) and vinf (the bits of +Inf). */
 #if defined(__AVX512DQ__)
 #define RT_OPS_NAN4_512(B, S, MT) \
     ((MT)(_mm512_fpclass_##S##_mask(s0, 0x81) | \
