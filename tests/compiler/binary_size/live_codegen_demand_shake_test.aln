@@ -527,7 +527,7 @@
 ;; live `src/air/xa_air_ra.aln` definitions (`--jit-aln`) and the compiled `build/alien-compiler` binary.
 (def- check-ra-target-x64-parity ((comp str) (cpfx (list str)) (dir str)) -> (? str) (!exec !fs)
   (let* ((e-low (extract-defs-from-file "src/air/xa_air_lower.aln" (list "xa-tbl-find")))
-         (e-mac (extract-defs-from-file "src/comp/xa_comp_mac.aln"
+         (e-mac (extract-defs-from-file "src/comp/macro/xa_comp_mac.aln"
                   (list "xa-kv-pos" "xa-kv-uint-loop" "xa-kv-uint" "xa-set-find" "xa-set-has")))
          (e-ra (extract-defs-from-file "src/air/xa_air_ra.aln"
                  (list "xa-air-ra-reg-list" "xa-air-ra-map-from-list-loop" "xa-air-ra-map-from-list"

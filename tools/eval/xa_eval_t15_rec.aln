@@ -1,7 +1,7 @@
 ;;; xa_eval_t15_rec.aln -- Wave-T15 static record audit typing for projections out of typed values in alien-eval:
 ;;; struct accessor results, `car`/`cdr`/`nth`/`at` projections of typed containers, and the raw surface types
 ;;; they feed into generic and associated-type return inference. Mirrors the native compiler's bidirectional typing
-;;; (`src/comp/xa_comp_types_bipoly.aln` list projections, struct accessor return types) so both tools agree on which
+;;; (`src/comp/types/xa_comp_types_bipoly.aln` list projections, struct accessor return types) so both tools agree on which
 ;;; values may flow into row-polymorphic record parameters and typed record binders.
 
 ;;; ============================================================================

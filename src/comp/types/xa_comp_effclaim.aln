@@ -2,7 +2,7 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
-;;; Effect-Claim Polarity (shared by src/comp/xa_comp_types.aln's unification, join, argument and erasure guards)
+;;; Effect-Claim Polarity (shared by src/comp/types/xa_comp_types.aln's unification, join, argument and erasure guards)
 ;;;
 ;;; An effect claim is read in one of two directions. A POSITIVE claim (`xa-gtyp-eff-claim-p`) promises the
 ;;; holder a value with a definite effect contract, so an unknown value may not be cast INTO the type. A

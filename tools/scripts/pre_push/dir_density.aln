@@ -18,7 +18,6 @@
       (cons "ext/ml" "the kernel split has not started, so new kernels have nowhere else to go")
       (cons "ext/ml/kernels" "the kernel split has not started, so new kernels have nowhere else to go")
       (cons "ext/ml_mobile" "its split waits for kernel changes that are still open")
-      (cons "src/comp" "it is split last, because every compiler module list changes with it")
       (cons "bench/ml" "its split into topic folders is in progress")
       (cons "bench/verify" "its split into topic folders is in progress")
       (cons "bench/verify/os" "its split into topic folders is in progress")

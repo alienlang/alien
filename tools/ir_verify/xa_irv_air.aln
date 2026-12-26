@@ -1004,7 +1004,7 @@
     ((equal (car (car rows)) name) (car rows))
     (t (xav-air-tc-slot-row name (cdr rows)))))
 
-;; Static builtin closure names, covering every xa-builtin-info entry (src/comp/xa_comp_mac.aln) whose closure label
+;; Static builtin closure names, covering every xa-builtin-info entry (src/comp/macro/xa_comp_mac.aln) whose closure label
 ;; xa-air-rt-bclo-table (src/air/rt/xa_air_rt_link.aln) defines, plus the xa-air-l-builtin-sym-p helper tables
 ;; (src/air/xa_air_lower.aln); every entry is a 0-capture runtime closure taking and returning tagged vals.
 (def xav-air-builtin-clo-names () -> xai-str-list

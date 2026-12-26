@@ -46,7 +46,7 @@ Alien already beats Rattle (`-O3 --whole-program`) on small cold `-O2` compiles 
 
 ### 3.1 Verified Bottlenecks Across Production Drivers
 
-Inspection of [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) , [`src/xa_comp_mod_mprelude.aln`](../../../src/xa_comp_mod_mprelude.aln) , [`src/comp/xa_comp_borrow.aln`](../../../src/comp/xa_comp_borrow.aln) , [`src/comp/xa_comp_rec.aln`](../../../src/comp/xa_comp_rec.aln) , [`src/air/opt/xa_air_opt_r3.aln`](../../../src/air/opt/xa_air_opt_r3.aln) , [`src/air/opt/xa_air_opt_r5.aln`](../../../src/air/opt/xa_air_opt_r5.aln) ,
+Inspection of [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) , [`src/xa_comp_mod_mprelude.aln`](../../../src/xa_comp_mod_mprelude.aln) , [`src/comp/types/xa_comp_borrow.aln`](../../../src/comp/types/xa_comp_borrow.aln) , [`src/comp/types/xa_comp_rec.aln`](../../../src/comp/types/xa_comp_rec.aln) , [`src/air/opt/xa_air_opt_r3.aln`](../../../src/air/opt/xa_air_opt_r3.aln) , [`src/air/opt/xa_air_opt_r5.aln`](../../../src/air/opt/xa_air_opt_r5.aln) ,
 [`src/air/opt/xa_air_opt_r6.aln`](../../../src/air/opt/xa_air_opt_r6.aln) , [`src/air/opt/xa_air_opt_loop_vec_f32.aln`](../../../src/air/opt/xa_air_opt_loop_vec_f32.aln) , and [`src/comp/xa_opt_notes.aln`](../../../src/comp/xa_opt_notes.aln) shows:
 
 1. In paired whole-module x86-64 drivers (`< 64`-fn M4b), closed-world PTW wrappers run full post-RO and R2-post optimization on fallback bodies later dropped by paired `xa-air-ptw-collapse-cw-mod`.
@@ -67,7 +67,7 @@ Inspection of [`src/xa_comp_mod_m4b_b.aln`](../../../src/xa_comp_mod_m4b_b.aln) 
 
 ### 4.1 Delta Over Existing Wave 4 Dense Infrastructure
 
-Reuses and extends existing Wave 4 helpers in `src/air/xa_air.aln` (`xa-air-v-dom-euler`, `xa-air-v-bs-*`, `xa-air-opt-blks-pri-v`), `src/air/xa_air_lower_h2l.aln` (`xa-air-opt-idom-dense-pv-v`), `src/air/opt/xa_air_opt.aln` (`xa-air-opt-dense-cap = 32,768`), `src/air/opt/xa_air_opt_b.aln` (`32`-bit/word bitsets, `xa-air-opt-l-dom-prop-core-ex`), `src/comp/xa_comp_sym.aln` (`xa-air-opt-dce-slot`), and `src/air/opt/xa_air_opt_airl_b.aln` (`xa-air-opt-l-fn-core`).
+Reuses and extends existing Wave 4 helpers in `src/air/xa_air.aln` (`xa-air-v-dom-euler`, `xa-air-v-bs-*`, `xa-air-opt-blks-pri-v`), `src/air/xa_air_lower_h2l.aln` (`xa-air-opt-idom-dense-pv-v`), `src/air/opt/xa_air_opt.aln` (`xa-air-opt-dense-cap = 32,768`), `src/air/opt/xa_air_opt_b.aln` (`32`-bit/word bitsets, `xa-air-opt-l-dom-prop-core-ex`), `src/comp/types/xa_comp_sym.aln` (`xa-air-opt-dce-slot`), and `src/air/opt/xa_air_opt_airl_b.aln` (`xa-air-opt-l-fn-core`).
 
 <a id="42-flat-fbip-dense-tables-xa-stage0-p-alloc-length-cap-occupancy-gating--cfg_rev-srcxa_air_opt_densealn"></a>
 ### 4.2 Flat FBIP Dense Tables, `xa-stage0-p` Alloc-Length Cap, Occupancy Gating & `cfg_rev` (`src/air/opt/xa_air_opt_dense.aln`)

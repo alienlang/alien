@@ -1,4 +1,4 @@
-;;; src/comp/xa_comp_mac_expand_b.aln -- Sandbox AST validation, --pure syntax validation, and macro-expansion tail helpers (companion shard of src/comp/xa_comp_mac_expand.aln)
+;;; src/comp/macro/xa_comp_mac_expand_b.aln -- Sandbox AST validation, --pure syntax validation, and macro-expansion tail helpers (companion shard of src/comp/macro/xa_comp_mac_expand.aln)
 
 ;; Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
 (def- xa-sb-std-or-int-name-p (s)

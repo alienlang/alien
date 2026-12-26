@@ -943,7 +943,7 @@
 ;; Verify every compiler builtin and embedded stdlib function is resolvable in AOT, `--jit-aln`, and the Tier-1 sandbox.
 (def xat-p19-builtin-parity (cfg cli-bin comp td) (!fs !exec)
   (let* ((dir (get cfg "dir"))
-         (mac-p (let ((p (xat-path-join dir "comp/xa_comp_mac.aln"))) (if (xat-stat-exists p) p (xat-path-join dir "xa_comp_mac.aln"))))
+         (mac-p (let ((p (xat-path-join dir "comp/macro/xa_comp_mac.aln"))) (if (xat-stat-exists p) p (xat-path-join dir "xa_comp_mac.aln"))))
          (emb-p (let ((p (xat-path-join dir "stdlib/xa_stdlib_embed.aln"))) (if (xat-stat-exists p) p (xat-path-join dir "xa_stdlib_embed.aln"))))
          (anal (read-file mac-p))
          (emb (read-file emb-p))

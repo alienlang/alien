@@ -2808,7 +2808,7 @@
          (nt (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-air-opt-subst-ops (xa-air-term-args tm) sm nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
     (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) ni nt (xa-air-blk-attrs blk))))
 
-;; Public R1-H apply helper (loop driver lives in `src/comp/xa_comp_nt_erase.aln`).
+;; Public R1-H apply helper (loop driver lives in `src/comp/types/xa_comp_nt_erase.aln`).
 (def- xa-air-r1-l2-subst-all ((blocks vec) (b i64) (nb i64) (b1id i64) (b2id i64) (b3id i64) nb1 nb3 (db i64) ln hoist sm b3dom acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (let* ((b0 (cond ((fx= b b1id) nb1) ((fx= b b3id) nb3)

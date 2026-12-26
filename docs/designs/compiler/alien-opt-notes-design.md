@@ -17,7 +17,7 @@ Status: Approved (3-LLM design review settled across 15 rounds per [`docs/design
     [`src/air/opt/xa_air_opt_r7.aln`](../../../src/air/opt/xa_air_opt_r7.aln) ): loop vectorization, post-SSA checks, and phase budgets.
   - `loop_slp` ([`src/air/opt/xa_air_opt_loop_slp.aln`](../../../src/air/opt/xa_air_opt_loop_slp.aln), [`src/air/opt/xa_air_opt_r6.aln`](../../../src/air/opt/xa_air_opt_r6.aln)): single-latch SLP, wide-arm guards, and 2-latch scalar-trace fallback.
   - `bw` ([`src/air/opt/xa_air_opt_loop_bw.aln`](../../../src/air/opt/xa_air_opt_loop_bw.aln), [`src/air/opt/xa_air_opt_airl_b.aln`](../../../src/air/opt/xa_air_opt_airl_b.aln)): straight-line block/window coalescing (`xa-air-opt-bw-fn`).
-  - `pwf` ([`src/air/opt/xa_air_opt_pwf.aln`](../../../src/air/opt/xa_air_opt_pwf.aln), [`src/comp/xa_comp_rec.aln`](../../../src/comp/xa_comp_rec.aln)): proven-writable-flag FBIP ownership proofs and `ro-fns` kills.
+  - `pwf` ([`src/air/opt/xa_air_opt_pwf.aln`](../../../src/air/opt/xa_air_opt_pwf.aln), [`src/comp/types/xa_comp_rec.aln`](../../../src/comp/types/xa_comp_rec.aln)): proven-writable-flag FBIP ownership proofs and `ro-fns` kills.
   - `wide_simd` ([`src/be/x64/xa_be_x64_api_b.aln`](../../../src/be/x64/xa_be_x64_api_b.aln), [`src/be/x64/xa_be_x64_leaf.aln`](../../../src/be/x64/xa_be_x64_leaf.aln), [`src/be/a64/xa_be_a64_api_a.aln`](../../../src/be/a64/xa_be_a64_api_a.aln), [`src/be/wasm/xa_be_wasm_vec_b.aln`](../../../src/be/wasm/xa_be_wasm_vec_b.aln), [`src/be/wasm/xa_be_wasm_isel_b.aln`](../../../src/be/wasm/xa_be_wasm_isel_b.aln)): x86-64 AVX-512/AVX2 and AArch64/Wasm32 256-bit lowering.
 - Strictly separate `"fallback"` notes (witnessed optimization loss gating `--fail-on-opt-fallback`) from `"info"` notes.
 - Guarantee **0-byte compiler-owned artifact delta** on identical source across all 5 hosted routes and modes (`-O0`, `-O1`, `-Os`, `-O2`, `-g`: ELF, `.o`, `.obj`, `.wasm`, `.h`, `module.modulemap`).
@@ -40,8 +40,8 @@ No heuristic/threshold/pass-order/codegen changes; no new S-expr syntax or synth
   - Speculative attempts (thin-inline pre-budget edits, 1% private-inline losing branch, selective worker recompilation, rolled-back post-opt LICM, x64 RA/`r15b` retries) discard tentative `(N, O, I, U, A)` tuples unless committed.
   - Every concrete AIR function, clone, or `<fn>__pwf` twin gets a unique `inc_id` and `birth_epoch`. Edges are non-decreasing in `epoch` : `I` (inline splice / IPA body-copy, acyclic in `(epoch, inc_id)` ), Layer-2 synthesized per-incarnation forward carries `inc_id@e -> inc_id@(e+1)` (zero wire bloat), and epoch-stamped `U` clone-activation edges (`caller_id@e_ipa -> clone_id@e_ipa`). Candidate maps store exact snapshot
     `(inc_id, src_epoch)` (handling thin chains and stale M4b private candidates cleanly).
-- **Zero-intrusion transform-threaded origin (`u`/`l`) lineage:** Never injects sentinel forms (preserving `xa-mpp-split` [`src/comp/xa_comp_modscope.aln`](../../../src/comp/xa_comp_modscope.aln) , macro caches, and `alien-opt` [`tools/opt/xa_opt_guard.aln`](../../../tools/opt/xa_opt_guard.aln) ). Modules under `--lib-dir` are `l`, user files are `u`. Tier-2 caches store origin-independent input-ordinal maps `(src_idx_0, ...)` rather than
-  baking `u` /`l`; uncached handoff ([`src/xa_comp_mod_mprelude.aln`](../../../src/xa_comp_mod_mprelude.aln), [`src/xa_comp_mod_obj.aln`](../../../src/xa_comp_mod_obj.aln) ) threads origins through macro expansion and [`src/comp/xa_comp_traits_mono.aln`](../../../src/comp/xa_comp_traits_mono.aln) .
+- **Zero-intrusion transform-threaded origin (`u`/`l`) lineage:** Never injects sentinel forms (preserving `xa-mpp-split` [`src/comp/macro/xa_comp_modscope.aln`](../../../src/comp/macro/xa_comp_modscope.aln) , macro caches, and `alien-opt` [`tools/opt/xa_opt_guard.aln`](../../../tools/opt/xa_opt_guard.aln) ). Modules under `--lib-dir` are `l`, user files are `u`. Tier-2 caches store origin-independent input-ordinal maps `(src_idx_0, ...)` rather than
+  baking `u` /`l`; uncached handoff ([`src/xa_comp_mod_mprelude.aln`](../../../src/xa_comp_mod_mprelude.aln), [`src/xa_comp_mod_obj.aln`](../../../src/xa_comp_mod_obj.aln) ) threads origins through macro expansion and [`src/comp/traits/xa_comp_traits_mono.aln`](../../../src/comp/traits/xa_comp_traits_mono.aln) .
 - **Framed percent-encoded wire format:** Leading `M\t<opt_level>\t<target>\t<route>` (validated against active route), typed body records `S` (pre-shake source `u|l` `fn|gen` ), `D` (post-shake live), `O` (`inc_id`, `air_fn`, `owner`, `birth_epoch` ), `I` (`callee@src -> caller@dst`), `F` (surviving post-IPA codegen), `U` (clone use), `A` (module-level note), `N` (per-pass `fallback|info` ), and terminal count-verified `E\t...` with
   zero trailing bytes.
 
@@ -123,7 +123,7 @@ Carries `final_kind in {slp, scalar_trace, none}`:
 - `info`: `block_count_limit` (`> 3000`), `probe_budget_exhausted` (256 attempts), `round_or_growth_limit` (24 rounds).
 
 <a id="7-pwf-srcxa_air_opt_pwfaln-srcxa_comp_recaln"></a>
-### 7. `pwf` ([`src/air/opt/xa_air_opt_pwf.aln`](../../../src/air/opt/xa_air_opt_pwf.aln), [`src/comp/xa_comp_rec.aln`](../../../src/comp/xa_comp_rec.aln))
+### 7. `pwf` ([`src/air/opt/xa_air_opt_pwf.aln`](../../../src/air/opt/xa_air_opt_pwf.aln), [`src/comp/types/xa_comp_rec.aln`](../../../src/comp/types/xa_comp_rec.aln))
 Maintains pruned kind-aware `lost[(v, proof_kind)] in {kill, loop_barrier}` across edge transfers, loop-header barriers, and unified joins (`xa-air-pwf-join-vals` + `xa-air-pwf-join-params`):
 - `fallback`: `proof_killed` (matched writable site with `lost[(v, kind)] == kill`).
 - `info`: `proof_cleared_at_loop_header`, `opt_size_chain_skipped`, `no_writable_site_matched`.

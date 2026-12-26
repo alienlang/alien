@@ -608,7 +608,7 @@
     (else nil)))
 
 ;; Builtin argument-count ranges, mirrored from the compiler (xa-builtin-info / xa-builtin-arity-range in
-;; src/comp/xa_comp_mac.aln): (min . max), max -1 = unbounded; nil = not checked here (+ * list append vec cat
+;; src/comp/macro/xa_comp_mac.aln): (min . max), max -1 = unbounded; nil = not checked here (+ * list append vec cat
 ;; string-append and map accept any count).
 (def xal-builtin-arity-range (op)
   (case op
