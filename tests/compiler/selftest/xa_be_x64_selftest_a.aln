@@ -1842,10 +1842,10 @@
     0))
 
 ;; Direct white-box selftest for Wave 16 `_cntf` O(1) fast-exit sentinel:
-;; 1. `xa-air-dsb-edge-cnt` sets `"_cntf" -> t` on `cntub|`-only, `cntubt|`-only, and `cntlb|`-only edges,
+;; 1. `xa-air-dsb-edge-cnt` sets `"_cntf" -> t` on `'cntub`-only, `'cntubt`-only, and `'cntlb`-only edges,
 ;;    and leaves `"_cntf"` absent on non-counted edges.
 ;; 2. `xa-air-dsb-lh-seed-counted` skips seeding without touching `blks` when `"_cntf"` is absent (even when
-;;    `"cntub|"` or `"cntlb|"` keys are present), and seeds `ub|pn_i` / `lb|pn_i` when `"_cntf"` is present.
+;;    `'cntub` or `'cntlb` keys are present), and seeds `'ub` / `'lb` on `pn_i` when `"_cntf"` is present.
 (def xa-be-x64-w16-cntf-selftest ()
   (let* ((dm (xa-be-x64-sta-map
                "lm1" '("l.sub" (var "lv") (imm-i 1)) "lim_t" '("l.shl" (var "lm1") (imm-i 3))
@@ -1854,11 +1854,13 @@
                "cn" '("l.gt" (var "n1") (imm-i 0)) "p1" '("l.add" (var "pn_i") (imm-i 1))
                "p1_s" '("l.sub" (var "pn_i") (imm-i 1))))
          (lm (put (map) "lv" "v:3"))
-         (sp (xa-be-x64-sta-map "n0@ge0" t "hi30|n0" t "lb|n0" 1 "n_t@ge0" t "hi30|n_t" t "lb|n_t" 8
-                                "lm1@ge0" t "lim_t@ge0" t "lb|lv" 16 "i0@ge0" t "it@ge0" t "idx_raw@ge0" t))
+         (sp (xa-be-x64-sta-map '(ge0 . "n0") t '(hi30 . "n0") t '(lb . "n0") 1
+                                '(ge0 . "n_t") t '(hi30 . "n_t") t '(lb . "n_t") 8
+                                '(ge0 . "lm1") t '(ge0 . "lim_t") t '(lb . "lv") 16
+                                '(ge0 . "i0") t '(ge0 . "it") t '(ge0 . "idx_raw") t))
          (st-ub (xa-air-dsb-edge-cnt "i0" "hi_u" 0 dm lm sp))
          (st-ubt (xa-air-dsb-edge-cnt "it" "hi_t" 0 dm lm sp))
-         (st-lb (xa-air-dsb-edge-cnt "lo_n" "idx_raw" 0 dm lm (put sp "ub|idx_raw" '("lv" . 1))))
+         (st-lb (xa-air-dsb-edge-cnt "lo_n" "idx_raw" 0 dm lm (put sp '(ub . "idx_raw") '("lv" . 1))))
          (st-none (xa-air-dsb-edge-cnt "i0" "idx_raw" 0 dm lm sp))
          (cb0 (xa-air-mk-blk 0 "pre" nil (vec) (xa-air-mk-term "jump" '((blk-ref "hdr" ((var "n0") (var "i0")))) nil nil) nil))
          (cb1 (xa-air-mk-blk 1 "hdr" '(("pn_n" "i64" nil) ("pn_i" "i64" nil)) (vec)
@@ -1873,13 +1875,13 @@
          (sd-ub-skip1 (xa-air-dsb-lh-seed-counted bps '((var "n0") (var "i0")) '((2 (var "n1") (var "p1"))) 1 (vec cb0 cb1 cb2 cb3) cid cpc dm ub-nocntf))
          (sd-lb-run (xa-air-dsb-lh-seed-counted bps '((var "n0") (var "idx_raw")) '((2 (var "n1") (var "p1_s"))) 1 (vec cb0 cb1 cb2s cb3) cid cpc dm st-lb))
          (sd-lb-skip1 (xa-air-dsb-lh-seed-counted bps '((var "n0") (var "idx_raw")) '((2 (var "n1") (var "p1_s"))) 1 (vec cb0 cb1 cb2s cb3) cid cpc dm lb-nocntf)))
-    (and (has st-ub "cntub|i0") (not (has st-ub "cntlb|hi_u")) (equal (get st-ub "_cntf") t)
-         (has st-ubt "cntubt|it") (not (has st-ubt "cntlb|hi_t")) (equal (get st-ubt "_cntf") t)
-         (has st-lb "cntlb|idx_raw") (not (has st-lb "cntub|lo_n")) (equal (get st-lb "_cntf") t)
+    (and (has st-ub '(cntub . "i0")) (not (has st-ub '(cntlb . "hi_u"))) (equal (get st-ub "_cntf") t)
+         (has st-ubt '(cntubt . "it")) (not (has st-ubt '(cntlb . "hi_t"))) (equal (get st-ubt "_cntf") t)
+         (has st-lb '(cntlb . "idx_raw")) (not (has st-lb '(cntub . "lo_n"))) (equal (get st-lb "_cntf") t)
          (not (has st-none "_cntf"))
-         (equal (get sd-ub-run "ub|pn_i") '("v:3" . 2))
-         (not (has sd-ub-skip0 "ub|pn_i")) (not (has sd-ub-skip1 "ub|pn_i"))
-         (equal (get sd-lb-run "lb|pn_i") 1) (not (has sd-lb-skip1 "lb|pn_i")))))
+         (equal (get sd-ub-run '(ub . "pn_i")) '("v:3" . 2))
+         (not (has sd-ub-skip0 '(ub . "pn_i"))) (not (has sd-ub-skip1 '(ub . "pn_i")))
+         (equal (get sd-lb-run '(lb . "pn_i")) 1) (not (has sd-lb-skip1 '(lb . "pn_i"))))))
 
 ;; Lower a standalone verified AIR-L module to `(xa-air-mir-dump-v2 "air" nil <air-l> <mir-fns>)`
 ;; for standalone `alien-ir-verify --air-file` regression checks.

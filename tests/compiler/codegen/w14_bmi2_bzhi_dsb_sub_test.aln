@@ -2416,6 +2416,523 @@
                     "W20-R2 AIR-L unit: shl3r_bug (C2), inc_f57_bug (C3), shr_add_wrap (H2), and lroot_b0_bug preserve checks & traps"
                     atxt)))))
 
+;; Helper modules for Wave-21 cross-module PWF positive (`w21_ro`) and negative (`w21_mut`) tests.
+(def- w21-lib-src ((ro-p bool)) -> str
+  (if ro-p
+    (lines!
+      "(module w21_ro (export ro-hdr ro-vlen ro-vlen3)" "  (def ro-hdr ((v i64-vec) (idx i64) (k i64) (acc i64)) -> i64"
+      "    (if (fx<= k 0) acc\n      (let ((x (if (and (fx>= idx 0) (fx< idx (i64-vec-len v))) (fxand (i64-vec-ref v idx) 1048575) 0)))\n        (ro-hdr v idx (fx- k 1) (fx+ acc x)))))\n  (def ro-vlen ((b vec) (k i64)) -> i64 (if (fx<= k 0) (len b) (ro-vlen b (fx- k 1))))"
+      "  (def ro-vlen3 ((b vec) (c vec) (k i64)) -> i64 (if (fx<= k 0) (fx- (len b) (len c)) (ro-vlen3 b c (fx- k 1)))))")
+    (lines!
+      "(module w21_mut (export bad-mut bad-alias)" "  (def bad-mut ((w i64-vec) (k i64)) -> i64"
+      "    (if (fx<= k 0) (i64-vec-ref (i64-vec-set w 0 999) 0) (bad-mut w (fx- k 1))))"
+      "  (def bad-alias ((b vec) (k i64)) (if (fx<= k 0) (at b 0) (bad-alias b (fx- k 1)))))")))
+
+;; Wave-21 positive & boundary probe: u64 < 2^60 masks + >= 2^60 negatives, 1-IV IPA, cross-mod PWF RO, and dec-IV BCE.
+(def- w21-pos-src () -> str
+  (lines!
+    "(import w21_ro :as ro)" "(def- u64-pwf-loop ((v !i64-vec) (tbl i64-vec) (i i64) (n i64)) -> !i64-vec"
+    "  (if (or (fx>= i n) (fx>= i (i64-vec-len v))) v" "    (let* ((x (u64 i)) (m1 (u64-shr (u64 -1) 4))"
+    "           (m2 (u64-or (u64-and x 65535) (u64-shl (u64-and x 1) 59)))\n           (m3 (u64+ (u64 576460752303423487) (u64 576460752303423488)))\n           (m4 (u64-xor (u64-shr m2 2) (u64-and m1 m3)))\n           (dyn (u64-or (u64-and x 1048575) (u64-shl (u64-shr (u64+ x (u64-shl (u64 3) 40)) 40) 40)))"
+    "           (f1 (if (fixnump m4) m4 -1)) (f2 (if (fixnump dyn) dyn -1))\n           ((v1 !i64-vec) (i64-vec-set v i (fxand f1 1073741823))) (h (ro/ro-hdr tbl i 1 0))"
+    "           ((v2 !i64-vec) (i64-vec-set v1 i (fx+ h (fxand f2 65535)))))" "      (u64-pwf-loop v2 tbl (fx+ i 1) n))))"
+    "(def- u64-ge60-checks ((two i64) (m20 i64)) -> str\n  (let* ((a0 (u64+ (u64 1152921504606846975) (u64 1))) (a1 (u64+ (u64 576460752303423488) (u64 576460752303423488)))"
+    "         (a2 (u64-shl (u64-and (u64 two) 3) 59)) (a3 (u64-shl (u64 1) 60))\n         (a4 (u64-shl (u64 m20) 40)) (ok-lo (u64-shl (u64 (fx- m20 1)) 40))"
+    "         (r0 (if (fixnump a0) a0 -1)) (r1 (if (fixnump a1) a1 -1)) (r2 (if (fixnump a2) a2 -1))\n         (r3 (if (fixnump a3) a3 -1)) (r4 (if (fixnump a4) a4 -1))"
+    "         (r5 (if (fixnump ok-lo) (fxshr ok-lo 40) -1)) (r6 (if (fixnump a0) -2 (if (> a0 0) 7 -3))))\n    (cat (str r0) \",\" (str r1) \",\" (str r2) \",\" (str r3) \",\" (str r4) \",\" (str r5) \",\" (str r6))))"
+    "(def- one-iv-copy ((src str) (out !u8-vec) pos) -> !u8-vec" "  (if (or (fx>= pos (len src)) (fx>= pos (u8-vec-len out))) out"
+    "    (one-iv-copy src (u8-vec-set out pos (byte src pos)) (+ pos 1))))" "(def- dec-bs-loop ((s str) (bit i64) (acc i64)) -> i64"
+    "  (if (fx< bit 57) acc" "    (let* ((w (bytes-u64-at s (fxshr (fx- bit 57) 3))) (low (u64-and w 65535))"
+    "           (need (fx+ 8 (fxand (if (fixnump low) low 0) 7))))"
+    "      (dec-bs-loop s (fx- bit need) (fx+ acc (if (fixnump low) low 0))))))" "(def- dec-bs-run ((s str) (k i64)) -> i64"
+    "  (if (fx<= k 0) (let ((slim (fx- (fxshl (len s) 3) 64))) (if (fx>= slim 57) (dec-bs-loop s slim 0) 0))"
+    "    (dec-bs-run s (fx- k 1))))" "(def main () -> i64 !io"
+    "  (let* (((v0 !i64-vec) (i64-vec-make 16 0)) (tbl (i64-vec-make 16 5))\n         ((v1 !i64-vec) (u64-pwf-loop v0 tbl 0 8)) (bx (vec 10 20 30))\n         ((v2 !i64-vec) (i64-vec-set v1 0 (fx+ (i64-vec-ref v1 0) (fx+ (ro/ro-vlen bx 1) (ro/ro-vlen3 bx (vec) 1)))))"
+    "         (s \"0123456789abcdef0123456789abcdef\") ((u0 !u8-vec) (u8-vec-make 32 0))\n         ((u1 !u8-vec) (one-iv-copy s u0 0)) (bs (dec-bs-run s 1)))\n    (print (cat \"W21=\" (u64-ge60-checks 2 1048576) \"|\" (str (i64-vec-ref v2 0))\n                \"|\" (str (u8-vec-ref u1 5)) \"|\" (str bs)))"
+    "    0))"))
+
+;; Wave-21 negative-control sources (`'neg-step`, `'int64-min`, `'pwf-mut`).
+(def- w21-neg-src ((mode sym)) -> str
+  (cond
+    ((eq mode 'neg-step)
+     (lines!
+       "(def- bad-dec ((s str) (bit i64) (need i64) (k i64)) -> i64" "  (if (or (fx< bit 56) (fx<= k 0)) (fxand bit 255)"
+       "    (let ((w (bytes-u64-at s (fxshr (fx- bit 56) 3)))) (bad-dec s (fx- bit need) need (fx- k 1)))))"
+       "(def main () -> i64 (let* ((s \"0123456789abcdef\") (b0 (fx- (fxshl (len s) 3) 64))) (bad-dec s b0 -64 4)))"))
+    ((eq mode 'int64-min)
+     (lines!
+       "(def- min-dec ((s str) (bit i64)) -> i64\n  (if (fx> bit 64) 0 (let ((w (bytes-u64-at s (fxshr bit 3)))) (if (fixnump (u64-and w 7)) 1 0))))"
+       "(def main () -> i64 (min-dec \"0123456789abcdef\" (fxshl -1 59)))"))
+    (t
+     (lines!
+       "(import w21_mut :as m)" "(def- kill-mut ((v !i64-vec) (w i64-vec)) -> !i64-vec"
+       "  (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (x (m/bad-mut w 1))) (i64-vec-set v1 1 x)))\n(def- kill-alias ((v !i64-vec) (b vec)) -> i64\n  (let* (((v1 !i64-vec) (i64-vec-set v 0 22)) (a (m/bad-alias b 1)) ((v2 !i64-vec) (i64-vec-set v1 0 33)))"
+       "    (fx+ (i64-vec-ref v2 0) (i64-vec-ref a 0))))" "(def main () -> i64 !io"
+       "  (let* ((w0 (i64-vec-make 4 5)) (vm (kill-mut (i64-vec-make 4 0) w0))\n         (va (i64-vec-make 4 7)) (ra (kill-alias (i64-vec-make 4 0) (vec va))))\n    (print (cat \"M=\" (str (i64-vec-ref w0 0)) \",\" (str (i64-vec-ref vm 1)) \",\" (str ra)))"
+       "    0))"))))
+
+;; Run Wave-21 positive multi-target (`x86-64`, `aarch64`, `wasm32`, `-O1`/`-O2`/`GC64K`) & IR/opt-notes checks.
+(def- run-w21-pos-gates ((work str) (alien str) (src str)) -> i64 (!io !fs-ro !exec)
+  (with-files! work
+    ((ex1 "w21_o1.elf") (ex2 "w21_o2.elf") (ea1 "w21_a64_o1.elf")
+     (ea2 "w21_a64_o2.elf") (ew1 "w21_o1.wasm") (ew2 "w21_o2.wasm"))
+    (let* ((cx1 (comp-elf alien "90" (list "-O1" "--verify-ir" "--lib-dir" work) src ex1))
+           (cx2 (comp-elf alien "90" (list "-O2" "--verify-ir" "--fail-on-opt-fallback" "--opt-notes" "--lib-dir" work) src ex2))
+           (ca1 (comp-elf alien "90" (list "-O1" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" work) src ea1))
+           (ca2 (comp-elf alien "90" (list "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" work) src ea2))
+           (cw1 (comp-obj alien "90" (list "-O1" "--target" "wasm32-wasi" "--verify-ir" "--lib-dir" work) src ew1))
+           (cw2 (comp-obj alien "90" (list "-O2" "--target" "wasm32-wasi" "--verify-ir" "--lib-dir" work) src ew2))
+           (rx1 (run-main cx1 ex1 nil nil)) (rx2 (run-main cx2 ex2 nil nil))
+           (rxg (run-main cx2 ex2 nil (list "--gc-size" "65536")))
+           (ra1 (run-qemu-opt ca1 ea1 "[SKIP] W21 qemu-aarch64 run: qemu-aarch64 not found" rx1))
+           (ra2 (run-qemu-opt ca2 ea2 "[SKIP] W21 qemu-aarch64 run: qemu-aarch64 not found" rx2))
+           (rw1 (run-node-wasi-opt cw1 ew1 "[SKIP] W21 Node WASI run: node not found" rx1))
+           (rw2 (run-node-wasi-opt cw2 ew2 "[SKIP] W21 Node WASI run: node not found" rx2))
+           (al (exec-to "90" (list alien "-O2" "--emit-air-l" "--lib-dir" work "--file" src)))
+           (u-pwf (func-text (out-of al) "u64-pwf-loop__pwf"))
+           (u-dec (func-text (out-of al) "dec-bs-loop"))
+           (zfse (exec-to "90" (list alien "--file" "lib/zstd_fse.aln" "--check-only" "-O2" "--lib-dir" "lib" "--fail-on-opt-fallback")))
+           (zwk (exec-to "90" (list alien "--file" "lib/zstd_wksp.aln" "--check-only" "-O2" "--lib-dir" "lib" "--fail-on-opt-fallback")))
+           (want "W21=-1,-1,-1,-1,-1,1048575,7|11|53|"))
+      (sum! (report (and (all-ok! cx1 cx2 ca1 ca2 cw1 cw2 rx1 rx2)
+                         (has-sub (out-of rx1) want)
+                         (eq-all! (out-of rx1) (out-of rx2) (out-of rxg) (out-of ra1) (out-of ra2))
+                         (has-sub (out-of rw1) want) (equal (out-of rw1) (out-of rw2)))
+                    "W21 u64 <2^60 + >=2^60 (-1/7) + 1-IV IPA + cross-mod PWF RO + dec-IV BCE x64/AArch64/Wasm32 -O1/-O2/GC64K parity"
+                    (cat "rx1=" (out-of rx1) " rw1=" (out-of rw1) " rw2=" (out-of rw2)))
+            (report (and (all-ok! al zfse zwk) (fx> (len u-pwf) 0)
+                         (fx= (cnt u-pwf "rt_w1d_u64_to_val") 0)
+                         (fx= (cnt (out-of al) "w21_ro/ro-vlen__fx") 0)
+                         (fx> (cnt (out-of al) "w21_ro/ro-vlen3__fx") 0)
+                         (fx= (cnt u-dec "(l.ult ") 0))
+                    "W21 IR & Zstd opt-notes: 0 rt_w1d_u64_to_val, 2-param !__fx & 3-param ro-vlen3__fx, 0 dec-bs l.ult, 0 bailouts in zstd_fse & zstd_wksp"
+                    (cat "ult=" (str (cnt u-dec "(l.ult ")) " zfse=" (str (at zfse 0)) " zwk=" (str (at zwk 0))))))))
+
+;; Run Wave-21 XXH64 / XXH64-low 4-stage AVX-512VL+DQ + scalar GPR + AArch64 parity gates via `tests/stdlib/codec/xxh_test.aln`.
+(def- run-w21-xxh-gates ((work str) (alien str)) -> i64 (!io !fs-ro !exec)
+  (with-files! work ((ex1 "xxh_o1.elf") (ex2 "xxh_o2.elf") (exa "xxh_a64.elf"))
+    (let* ((xt "tests/stdlib/codec/xxh_test.aln")
+           (cx1 (comp-elf alien "60" (list "-O1") xt ex1))
+           (cx2 (comp-elf alien "60" (list "-O2") xt ex2))
+           (cxa (comp-elf alien "60" (list "-O2" "--target" "aarch64-linux") xt exa))
+           (rx1 (run-main cx1 ex1 nil nil)) (rx2 (run-main cx2 ex2 nil nil))
+           (rn5 (run-main cx2 ex2 (list "env" "ALIEN_NO_AVX512=1") nil))
+           (rn2 (run-main cx2 ex2 (list "env" "ALIEN_NO_AVX2=1") nil))
+           (rxa (run-qemu-opt cxa exa "[SKIP] W21 XXH64 qemu-aarch64 run: qemu-aarch64 not found" rx2)))
+      (report (and (all-ok! cx1 cx2 cxa rx1) (has-sub (out-of rx1) "XXH64_OK digest=")
+                   (eq-all! (out-of rx1) (out-of rx2) (out-of rn5) (out-of rn2) (out-of rxa)))
+              "W21 XXH64 4-stage AVX-512VL+DQ / ALIEN_NO_AVX512 / ALIEN_NO_AVX2 / AArch64 -O1==-O2 parity"
+              (cat "rx1=" (out-of rx1) " rx2=" (out-of rx2) " rn5=" (out-of rn5))))))
+
+;; Run Wave-21 negative soundness gates (decreasing-IV wraparound on x64/AArch64/Wasm32 + cross-mod PWF mutation/alias kill).
+(def- run-w21-gates ((work str) (alien str)) -> i64 (!io !fs !fs-ro !exec)
+  (with-files! work
+    ((rlib "w21_ro.aln" (w21-lib-src t)) (mlib "w21_mut.aln" (w21-lib-src nil))
+     (psrc "w21_pos.aln" (w21-pos-src)) (ns1 "w21_neg_step.aln" (w21-neg-src 'neg-step))
+     (ns2 "w21_neg_min.aln" (w21-neg-src 'int64-min)) (ns3 "w21_neg_mut.aln" (w21-neg-src 'pwf-mut))
+     (enx "w21_ns_x64.elf") (ena "w21_ns_a64.elf") (enw "w21_ns.wasm")
+     (emx "w21_nm_x64.elf") (em1 "w21_mut_o1.elf") (em2 "w21_mut_o2.elf"))
+    (let* ((fp (sum! (run-w21-pos-gates work alien psrc) (run-w21-xxh-gates work alien)))
+           (cnx (comp-elf alien "60" (list "-O2" "--verify-ir") ns1 enx))
+           (cna (comp-elf alien "60" (list "-O2" "--target" "aarch64-linux" "--verify-ir") ns1 ena))
+           (cnw (comp-obj alien "60" (list "-O2" "--target" "wasm32-wasi" "--verify-ir") ns1 enw))
+           (cmx (comp-elf alien "60" (list "-O2" "--verify-ir") ns2 emx))
+           (rnx (run-trap cnx enx nil nil)) (rmx (run-trap cmx emx nil nil))
+           (rna (run-qemu-opt cna ena "[SKIP] W21 neg qemu-aarch64 run: qemu-aarch64 not found" (vec 1 "" "Index out of bounds")))
+           (rnw (run-node-wasi-opt cnw enw "[SKIP] W21 neg Node WASI run: node not found" (vec 1 "" "Index out of bounds")))
+           (cf3 (exec-to "60" (list alien "--file" ns3 "--check-only" "-O2" "--lib-dir" work "--fail-on-opt-fallback")))
+           (cm1 (comp-elf alien "60" (list "-O1" "--lib-dir" work) ns3 em1))
+           (cm2 (comp-elf alien "60" (list "-O2" "--verify-ir" "--lib-dir" work) ns3 em2))
+           (rm1 (run-main cm1 em1 nil nil)) (rm2 (run-main cm2 em2 nil nil)))
+      (sum! fp
+            (report (and (all-ok! cnx cna cnw cmx)
+                         (not (ok? rnx)) (not (ok? rna)) (not (ok? rnw)) (not (ok? rmx)))
+                    "W21 negative controls: need < 0 (x64/AArch64/Wasm32) & INT64_MIN-near dec-IV trap OOB at -O2"
+                    (cat "rnx=" (str (at rnx 0)) " rna=" (str (at rna 0)) " rnw=" (str (at rnw 0)) " rmx=" (str (at rmx 0))))
+            (report (and (fx= (at cf3 0) 2) (all-ok! cm1 cm2 rm1)
+                         (equal (out-of rm1) (out-of rm2)) (has-sub (out-of rm2) "M=5,999,40"))
+                    "W21 negative control: cross-module mutating & aliasing callees kill PWF (rc=2) & preserve COW snapshot"
+                    (cat "cf3=" (str (at cf3 0)) " rm1=" (out-of rm1) " rm2=" (out-of rm2)))))))
+
+;; Part A of Wave-22B Round-2 soundness guest: R2-C1 (`dsb-dom-ord-p` `l.gt`/`l.lt` tautologies) & C2 (`*m|`/`+v|` wrap).
+(def- w22b-r2-guest-src-a () -> str
+  (lines!
+    "(def- trap-str ((r (vec any))) -> str (if (eq (vec-ref r 0) (quote ok)) (cat \"NO_TRAP=\" (str (vec-ref r 1))) \"TRAPPED_OK\"))\n(def- c1-step-gt ((s str) (bit i64) (need i64) (k i64) (acc i64)) -> i64\n  (if (or (fx<= k 0) (fx< bit 0)) acc (if (and (fx> need -1000) (fx<= need 64))"
+    "    (let* ((w (bytes-u64-at s (fxshr bit 3))) (lo (u64-and w 255)))\n      (c1-step-gt s (fx- bit need) need (fx- k 1) (fx+ acc (if (fixnump lo) lo 0)))) acc)))"
+    "(def- c1-step-lt ((s str) (bit i64) (need i64) (k i64) (acc i64)) -> i64\n  (if (or (fx<= k 0) (fx< bit 0)) acc (if (and (fx< -1000 need) (fx<= need 64))"
+    "    (let* ((w (bytes-u64-at s (fxshr bit 3))) (lo (u64-and w 255)))\n      (c1-step-lt s (fx- bit need) need (fx- k 1) (fx+ acc (if (fixnump lo) lo 0)))) acc)))\n(def- c1-raw-gt ((s str) (bit i64) (acc i64)) -> i64\n  (let* ((w (bytes-u64-at s (fxshr bit 3))) (lo (u64-and w 255)) (nxt (fx- bit 8)))"
+    "    (if (fx> nxt -64) (c1-raw-gt s nxt (fx+ acc (if (fixnump lo) lo 0))) acc)))\n(def- c1-raw-lt ((s str) (bit i64) (acc i64)) -> i64\n  (let* ((w (bytes-u64-at s (fxshr bit 3))) (lo (u64-and w 255)) (nxt (fx- bit 8)))\n    (if (fx< -64 nxt) (c1-raw-lt s nxt (fx+ acc (if (fixnump lo) lo 0))) acc)))"
+    "(def- c1-pos-m1 ((s str) (bit i64) (need i64) (k i64) (acc i64)) -> i64\n  (if (or (fx<= k 0) (fx< bit 0)) acc (if (and (fx> need -1) (fx<= need 64))\n    (let* ((w (bytes-u64-at s (fxshr bit 3))) (lo (u64-and w 255)))"
+    "      (c1-pos-m1 s (fx- bit need) need (fx- k 1) (fx+ acc (if (fixnump lo) lo 0)))) acc)))" "(def- run-c1 ((s str)) -> str !try"
+    "  (let* ((b0 (fxshl (fx- (len s) 8) 3))\n         (t1 (trap-str (xa-try (lambda () (if (fx< b0 0) -1 (c1-step-gt s b0 -64 4 0))))))\n         (t2 (trap-str (xa-try (lambda () (if (fx< b0 0) -1 (c1-step-lt s b0 -64 4 0))))))\n         (t3 (trap-str (xa-try (lambda () (if (fx< b0 0) -1 (c1-raw-gt s b0 0))))))"
+    "         (t4 (trap-str (xa-try (lambda () (if (fx< b0 0) -1 (c1-raw-lt s b0 0))))))"
+    "         (ok (if (fx< b0 0) -1 (c1-pos-m1 s b0 8 4 0))))" "    (cat t1 \",\" t2 \",\" t3 \",\" t4 \",\" (str ok))))"
+    "(def- c2a4-sink-add ((s str) (idx i64) (k i64) (out !u8-vec)) -> i64\n  (if (fx<= k 0) (u8-vec-ref out 0) (c2a4-sink-add s idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx< idx 0) 200 (if (fx>= idx (len s)) 201 (byte s idx)))))))"
+    "(def- c2a4-sink-shl1 ((s str) (idx i64) (k i64) (out !u8-vec)) -> i64\n  (if (fx<= k 0) (u8-vec-ref out 0) (c2a4-sink-shl1 s idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx< idx 0) 200 (if (fx>= idx (len s)) 201 (byte s idx)))))))"
+    "(def- c2a4-sink-mul3 ((s str) (idx i64) (k i64) (out !u8-vec)) -> i64\n  (if (fx<= k 0) (u8-vec-ref out 0) (c2a4-sink-mul3 s idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx< idx 0) 200 (if (fx>= idx (len s)) 201 (byte s idx)))))))"
+    "(def- run-c2a4 ((v i64-vec)) -> str" "  (let* ((x (i64-vec-ref v 0)) (y (i64-vec-ref v 1))"
+    "         (r1 (if (or (fx< x 0) (fx< y 0)) -1 (let ((z (fx+ x y))) (if (fx<= z 10) (c2a4-sink-add \"0123456789abcdef\" z 3 (u8-vec-make 16 0)) -2))))\n         (r2 (if (fx< x 0) -1 (let ((z (fxshl x 1))) (if (fx<= z 10) (c2a4-sink-shl1 \"0123456789abcdef\" z 3 (u8-vec-make 16 0)) -2))))"
+    "         (r3 (if (fx< x 0) -1 (let ((z (fx- (fxshl x 2) x))) (if (fx<= z 10) (c2a4-sink-mul3 \"0123456789abcdef\" z 3 (u8-vec-make 16 0)) -2)))))"
+    "    (cat \"add=\" (str r1) \" shl1=\" (str r2) \" mul3=\" (str r3))))"))
+
+;; Part B of Wave-22B Round-2 soundness guest: R2-C2 (`poc2a5`), C3 (`tighten-wl` `3*x` & `vc+vd`), and C6 (`h.fx.mul`).
+(def- w22b-r2-guest-src-b () -> str
+  (lines!
+    "(def- c2a5-sink-add ((idx i64) (k i64) (out !u8-vec)) -> i64\n  (if (fx<= k 0) (u8-vec-ref out 1) (c2a5-sink-add idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx< idx 0) 200 100)))))"
+    "(def- c2a5-sink-shl1 ((idx i64) (k i64) (out !u8-vec)) -> i64\n  (if (fx<= k 0) (u8-vec-ref out 1) (c2a5-sink-shl1 idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx< idx 0) 200 100)))))"
+    "(def- c2a5-sink-mul3 ((idx i64) (k i64) (out !u8-vec)) -> i64\n  (if (fx<= k 0) (u8-vec-ref out 1) (c2a5-sink-mul3 idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx< idx 0) 200 100)))))"
+    "(def- run-c2a5 ((v i64-vec)) -> str" "  (let* ((x (i64-vec-ref v 0)) (y (i64-vec-ref v 1))"
+    "         (r1 (if (or (fx< x 0) (fx< y 0)) -1 (let ((z (fx+ x y))) (if (fx<= z 10) (c2a5-sink-add z 3 (u8-vec-make 16 0)) -2))))\n         (r2 (if (fx< x 0) -1 (let ((z (fxshl x 1))) (if (fx<= z 10) (c2a5-sink-shl1 z 3 (u8-vec-make 16 0)) -2))))"
+    "         (r3 (if (fx< x 0) -1 (let ((z (fx- (fxshl x 2) x))) (if (fx<= z 10) (c2a5-sink-mul3 z 3 (u8-vec-make 16 0)) -2)))))"
+    "    (cat \"add=\" (str r1) \" shl1=\" (str r2) \" mul3=\" (str r3))))" "(def- c3-sink-3x ((idx i64) (k i64) (out !u8-vec)) -> i64"
+    "  (if (fx<= k 0) (u8-vec-ref out 1) (c3-sink-3x idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx<= idx 15) 111 222)))))"
+    "(def- run-c3-3x ((v i64-vec)) -> i64" "  (let ((va (i64-vec-ref v 0)) (x (i64-vec-ref v 1)) (vd (i64-vec-ref v 2)))"
+    "    (if (or (fx< va 0) (fx< x 0) (fx< vd 0) (fx> va 10) (fx> vd 10)) -1\n      (let* ((vc (fx- (fxshl x 2) x)) (vb (fx+ vc vd)) (tot (fx+ va vb)))\n        (if (or (fx< vc 0) (fx> vc 100) (fx< vb 0) (fx> vb 100) (fx< tot 0) (fx> tot 15)) -2"
+    "          (c3-sink-3x (fx+ va x) 3 (u8-vec-make 16 0)))))))" "(def- c3-sink-vcvd ((idx i64) (k i64) (out !u8-vec)) -> i64"
+    "  (if (fx<= k 0) (u8-vec-ref out 1) (c3-sink-vcvd idx (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx<= idx 15) 111 222)))))"
+    "(def- run-c3-vcvd ((v i64-vec)) -> i64" "  (let ((va (i64-vec-ref v 0)) (x (i64-vec-ref v 1)) (vd (i64-vec-ref v 2)))"
+    "    (if (or (fx< va 0) (fx< x 0) (fx< vd 0) (fx> va 10)) -1" "      (let* ((vc (fxshl x 1)) (vb (fx+ vc vd)) (tot (fx+ va vb)))"
+    "        (if (or (fx< vb 0) (fx> vb 100) (fx< tot 0) (fx> tot 15)) -2"
+    "          (c3-sink-vcvd (fx+ va vd) 3 (u8-vec-make 16 0)))))))" "(def- c6-hrel-caller ((s str) (k i64)) -> i64"
+    "  (let* ((x (if (fx= k 0) -384307168202282326 -1)) (y (fx* x 3)) (z (fxshr y 1))) (if (fx< z 0) 111 222)))\n(def- c6-sink-z ((z i64) (k i64) (out !u8-vec)) -> i64"
+    "  (if (fx<= k 0) (u8-vec-ref out 1) (c6-sink-z z (fx- k 1) (u8-vec-set out (fxand k 7) (if (fx< z 0) 111 222)))))\n(def- c6-mul-shr ((x i64) (k i64)) -> i64"
+    "  (if (fx<= k 0) (c6-sink-z (fxshr (fx* x 3) 1) 3 (u8-vec-make 16 0)) (c6-mul-shr x (fx- k 1))))" "(def main () -> i64 (!io !try)"
+    "  (let* ((big 576460752303423488) (v2 (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 big) 1 big))\n         (v3 (i64-vec-set (i64-vec-make 4 0) 1 768614336404564651))\n         (v3b (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 768614336404564651) 2 768614336404564651)))"
+    "    (print (cat \"R2=\" (run-c1 \"0123456789abcdef\") \"|\" (run-c2a4 v2) \"|\" (run-c2a5 v2)\n                \"|wrap3x=\" (str (run-c3-3x v3)) \",\" (str (run-c3-vcvd v3b))"
+    "                \"|c=\" (str (c6-hrel-caller \"abcd\" 0)) \",\" (str (c6-hrel-caller \"abcd\" 1))\n                \" ms=\" (str (c6-mul-shr -384307168202282326 2)) \",\" (str (c6-mul-shr -1 2))))"
+    "    0))"))
+
+;; AIR-L unit fixture covering R2-C4 + R2-H1 + R2-C5 + R2-M1 (`uiv2` `f56` jump2, `nn-le56` shl, R2-H1, `inc-28`).
+(def- w22b-r2-uiv2-airl-src () -> str
+  (let ((mk-nn (lambda ((fn-nm str) (msk str))
+                 (lines!
+                   (cat "  (func " fn-nm " ((z0 val (fix (range 0 7))) (x i64)) -> (i64) (attrs (effects trap div noreturn) loop-opt)")
+                   "    (block entry ((z0 val (fix (range 0 7))) (x i64))\n      (= (zero val) (h.const (i 0)) (facts fix (range 0 0))) (= (vb0 i64) (l.val.bits zero))"
+                   (cat "      (= (b0 i64) (l.and x (i " msk "))) (= (b1 i64) (l.shl b0 (i 3))) (= (b2 i64) (l.shl b1 (i 3)))")
+                   "      (= (hi i64) (l.sub vb0 b2)) (jump hdr z0 (i 0)))\n    (block hdr ((pn val (fix)) (acc i64)) (attrs loop-header)"
+                   "      (= (vb_pn i64) (l.val.bits pn)) (= (c b1) (l.le vb_pn hi)) (br c body exit))" "    (block body ()"
+                   "      (= (u0 i64) (l.sar vb_pn (i 3))) (= (sh2 i64) (l.shl vb_pn (i 29))) (= (u2 i64) (l.sar sh2 (i 3)))\n      (= (sh i64) (l.shl vb_pn (i 30))) (= (u i64) (l.sar sh (i 3)))"
+                   "      (= (acc0 i64) (l.add acc u0)) (= (acc0b i64) (l.add acc0 u2)) (= (acc1 i64) (l.add acc0b u))\n      (= (nxt_b i64) (l.add vb_pn (i 32768))) (= (nxt val) (l.fix.word nxt_b) (attr tag0 t)) (jump hdr nxt acc1))"
+                   "    (block exit () (= (shx i64) (l.shl vb_pn (i 30))) (= (ux i64) (l.sar shx (i 3))) (ret ux)))"))))
+    (lines!
+      "(air-module m_w22b_r2_uiv2\n  (func lim57 () -> (val) (block entry () (= (v val) (h.const (i 72057594037927936)) (facts fix (range 0 144115188075855871))) (ret v)))"
+      "  (func f_jump2 ((z0 val (fix (range 0 7))) (big i64)) -> (i64) (attrs (effects trap div noreturn) loop-opt)\n    (block entry ((z0 val (fix (range 0 7))) (big i64))\n      (= (lim val) (call (sym lim57)) (facts fix (range 0 144115188075855871)))"
+      "      (= (vb_lim i64) (l.val.bits lim)) (= (hi i64) (l.shl vb_lim (i 3))) (jump hdr z0 (i 0) (i 0)))\n    (block hdr ((pn val (fix)) (acc i64) (iter i64)) (attrs loop-header)"
+      "      (= (vb_pn i64) (l.val.bits pn)) (= (c0 b1) (l.lt iter (i 1))) (br c0 body exit))" "    (block body ()"
+      "      (= (u0 i64) (l.sar vb_pn (i 3))) (= (sh2 i64) (l.shl vb_pn (i 2))) (= (u2 i64) (l.sar sh2 (i 3)))\n      (= (acc1 i64) (l.add acc u0)) (= (acc2 i64) (l.add acc1 u2)) (= (cg b1) (l.ge big (i 0))) (br cg body2 exit))"
+      "    (block body2 () (= (cu b1) (l.le big hi)) (br cu body3 exit))\n    (block body3 () (= (nxt val) (l.fix.word big) (attr tag0 t)) (= (it1 i64) (l.add iter (i 1))) (jump hdr nxt acc2 it1))\n    (block exit () (= (shx i64) (l.shl vb_pn (i 2))) (= (ux i64) (l.sar shx (i 3))) (ret ux)))"
+      (s/trim-right (mk-nn "f_nnle56" "576460752303423480"))
+      (s/trim-right (mk-nn "f_r2_h1" "288230376017494016"))
+      "  (func lim28 () -> (val) (block entry () (= (v val) (h.const (i 805306368)) (facts fix (range 0 805306368))) (ret v)))\n  (func f_inc28 ((z0 val (fix (range 0 805306368))) (step i64)) -> (i64) (attrs (effects trap div noreturn) loop-opt)\n    (block entry ((z0 val (fix (range 0 805306368))) (step i64))"
+      "      (= (lim val) (call (sym lim28)) (facts fix (range 0 805306368))) (= (vb_lim i64) (l.val.bits lim)) (jump hdr z0 (i 0)))\n    (block hdr ((pn val (fix)) (acc i64)) (attrs loop-header)"
+      "      (= (vb_pn i64) (l.val.bits pn)) (= (c b1) (l.le vb_pn vb_lim)) (br c body exit))" "    (block body ()"
+      "      (= (u0 i64) (l.sar vb_pn (i 3))) (= (sh2 i64) (l.shl vb_pn (i 29))) (= (u2 i64) (l.sar sh2 (i 3)))\n      (= (sh i64) (l.shl vb_pn (i 30))) (= (u i64) (l.sar sh (i 3)))\n      (= (acc0 i64) (l.add acc u0)) (= (acc0b i64) (l.add acc0 u2)) (= (acc1 i64) (l.add acc0b u))"
+      "      (= (d0 i64) (l.and step (i 4194296))) (= (d1 i64) (l.shl d0 (i 3))) (= (d2 i64) (l.shl d1 (i 3))) (= (d3 i64) (l.shl d2 (i 3)))\n      (= (n1 i64) (l.add vb_pn d3)) (= (n2 i64) (l.add n1 d3))\n      (= (nxt val) (l.fix.word n2) (attr tag0 t)) (jump hdr nxt acc1))"
+      "    (block exit () (= (shx i64) (l.shl vb_pn (i 30))) (= (ux i64) (l.sar shx (i 3))) (ret ux)))\n  (func m_jump2 () -> (i64) (attrs (effects trap div noreturn)) (block entry () (= (z val) (h.const (i 0)) (facts fix (range 0 7))) (= (r i64) (call (sym f_jump2) z (i 4611686018427387904))) (ret r)))"
+      "  (func m_nnle56 () -> (i64) (attrs (effects trap div noreturn)) (block entry () (= (z val) (h.const (i 0)) (facts fix (range 0 7))) (= (r i64) (call (sym f_nnle56) z (i 288230376017492992))) (ret r)))"
+      "  (func m_r2_h1 () -> (i64) (attrs (effects trap div noreturn)) (block entry () (= (z val) (h.const (i 0)) (facts fix (range 0 7))) (= (r i64) (call (sym f_r2_h1) z (i 288230376017494016))) (ret r)))"
+      "  (func m_inc28 () -> (i64) (attrs (effects trap div noreturn)) (block entry () (= (z val) (h.const (i 805306368)) (facts fix (range 0 805306368))) (= (r i64) (call (sym f_inc28) z (i 4194296))) (ret r))))")))
+
+;; Helper module and main source for R2-H3 (`rt_b_assoc` / `rt_b_member` cross-module container-aliasing PWF kill).
+(def- w22b-r2-pwf-src ((mod-p bool)) -> str
+  (if mod-p
+    (lines!
+      "(module w22b_r2_mod (export ext-assoc ext-member)\n  (def ext-assoc ((al (list (pair i64 i64-vec))) (k i64) (n i64)) -> (pair i64 i64-vec)"
+      "    (if (fx<= n 0) (let ((p (assoc k al))) (if (null p) (error \"none\") p)) (ext-assoc al k (fx- n 1))))\n  (def ext-member ((x i64-vec) (xs (list i64-vec)) (n i64)) -> (list i64-vec)"
+      "    (if (fx<= n 0) (member x xs) (ext-member x xs (fx- n 1)))))")
+    (lines!
+      "(import w22b_r2_mod :as pm)" "(def- test-assoc ((v !i64-vec) (al (list (pair i64 i64-vec)))) -> i64"
+      "  (let* (((v1 !i64-vec) (i64-vec-set v 0 22)) (p (pm/ext-assoc al 1 1)) ((v2 !i64-vec) (i64-vec-set v1 0 33)))\n    (fx+ (i64-vec-ref v2 0) (i64-vec-ref (cdr p) 0))))"
+      "(def- test-member ((v !i64-vec) (x i64-vec) (xs (list i64-vec))) -> i64\n  (let* (((v1 !i64-vec) (i64-vec-set v 0 22)) (ys (pm/ext-member x xs 1)) ((v2 !i64-vec) (i64-vec-set v1 0 33)))"
+      "    (fx+ (i64-vec-ref v2 0) (if (pairp ys) (i64-vec-ref (car ys) 0) 0))))" "(def main () -> i64 !io"
+      "  (let* ((va (i64-vec-make 4 7)) (r1 (test-assoc (i64-vec-make 4 0) (list (cons 1 va))))\n         (r2 (test-member (i64-vec-make 4 0) va (list va))))\n    (print (cat \"H3=\" (str r1) \",\" (str r2) \",\" (str (i64-vec-ref va 0))))"
+      "    0))")))
+
+;; Verify all 4 `.airl` `uiv2 + sf-clean` regression entrypoints evaluate identically before/after and pass `alien-ir-verify`.
+(def- run-w22b-r2-uiv2-gates ((work str) (comp str) (irv str) (ae str)) -> i64 (!io !fs !fs-ro !exec)
+  (with-files! work ((ain "w22b_r2_uiv2.airl") (aout "w22b_r2_uiv2_out.airl"))
+    (let* ((ro (opt-airl-pass comp "xa-air-uiv2-opt-airl-file" ain aout (w22b-r2-uiv2-airl-src)))
+           (vi (if (and (car ro) (sh/exec-p irv)) (exec-to "60" (list irv "--air-file" aout)) (vec 1 "" "opt fail")))
+           (ev (lambda ((f str) (ep str)) (exec-to "60" (list ae "--fuel" "50000000" "--file" f "--call" ep))))
+           (b1 (ev ain "m_jump2")) (a1 (if (car ro) (ev aout "m_jump2") (vec 1 "" "")))
+           (b2 (ev ain "m_nnle56")) (a2 (if (car ro) (ev aout "m_nnle56") (vec 1 "" "")))
+           (b3 (ev ain "m_r2_h1")) (a3 (if (car ro) (ev aout "m_r2_h1") (vec 1 "" "")))
+           (b4 (ev ain "m_inc28")) (a4 (if (car ro) (ev aout "m_inc28") (vec 1 "" ""))))
+      (report (and (car ro) (all-ok! vi b1 a1 b2 a2 b3 a3 b4 a4)
+                   (equal (out-of b1) (out-of a1)) (equal (out-of b2) (out-of a2))
+                   (equal (out-of b3) (out-of a3)) (equal (out-of b4) (out-of a4)))
+              "W22B-R2 C4/C5/R2-H1/R2-M1: uiv2 + sf-clean exact parity (jump2, nn-le56, r2-h1, inc-28) & ir-verify"
+              (cat "vi=" (str (at vi 0)) " j2=" (out-of b1) "/" (out-of a1)
+                   " nn=" (out-of b2) "/" (out-of a2) " ah1=" (out-of b3) "/" (out-of a3)
+                   " i28=" (out-of b4) "/" (out-of a4))))))
+
+;; Run all 6 Wave-22B Round-2 AIR/IPA/UIV2/DSB/PWF soundness regression gates across x86-64, AArch64, Wasm32, and AIR-L.
+(def- run-w22b-r2-gates ((work str) (alien str) (irv str)) -> i64 (!io !fs !fs-ro !exec)
+  (with-files! work
+    ((gsrc "w22b_r2_guest.aln" (cat (w22b-r2-guest-src-a) (cat "\n" (w22b-r2-guest-src-b))))
+     (ex1 "w22b_r2_o1.elf") (ex2 "w22b_r2_o2.elf") (ea2 "w22b_r2_a64.elf") (ew2 "w22b_r2.wasm")
+     (pmod "w22b_r2_mod.aln" (w22b-r2-pwf-src t)) (pmain "w22b_r2_pwf.aln" (w22b-r2-pwf-src nil))
+     (ep1 "w22b_r2_pwf_o1.elf") (ep2 "w22b_r2_pwf_o2.elf"))
+    (let* ((comp (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+           (ae (env-or "AIR_EVAL" "build/alien-air-eval"))
+           (cx1 (comp-elf alien "90" (list "-O1" "--verify-ir") gsrc ex1))
+           (cx2 (comp-elf alien "90" (list "-O2" "--verify-ir") gsrc ex2))
+           (ca2 (comp-elf alien "90" (list "-O2" "--target" "aarch64-linux" "--verify-ir") gsrc ea2))
+           (cw2 (comp-obj alien "90" (list "-O2" "--target" "wasm32-wasi" "--verify-ir") gsrc ew2))
+           (rx1 (run-main cx1 ex1 nil nil)) (rx2 (run-main cx2 ex2 nil nil))
+           (rxg (run-main cx2 ex2 nil (list "--gc-size" "65536")))
+           (ra2 (run-qemu-opt ca2 ea2 "[SKIP] W22B-R2 qemu-aarch64 run: qemu-aarch64 not found" rx1))
+           (rw2 (run-node-wasi-opt cw2 ew2 "[SKIP] W22B-R2 Node WASI run: node not found" rx1))
+           (want "R2=TRAPPED_OK,TRAPPED_OK,TRAPPED_OK,TRAPPED_OK,218|add=0 shl1=0 mul3=0|add=200 shl1=200 mul3=200|wrap3x=222,222|c=222,111 ms=222,111")
+           (cfp (exec-to "60" (list alien "--file" pmain "--check-only" "-O2" "--lib-dir" work "--fail-on-opt-fallback")))
+           (cp1 (comp-elf alien "60" (list "-O1" "--lib-dir" work) pmain ep1))
+           (cp2 (comp-elf alien "60" (list "-O2" "--verify-ir" "--lib-dir" work) pmain ep2))
+           (rp1 (run-main cp1 ep1 nil nil)) (rp2 (run-main cp2 ep2 nil nil))
+           (cftxt (all-out cfp)))
+      (sum! (run-w22b-r2-uiv2-gates work comp irv ae)
+            (report (and (all-ok! cx1 cx2 ca2 cw2 rx1 rx2 rxg ra2 rw2)
+                         (has-sub (out-of rx1) want)
+                         (eq-all! (out-of rx1) (out-of rx2) (out-of rxg) (out-of ra2))
+                         (has-sub (out-of rw2) want))
+                    "W22B-R2 C1/C2/C3/C6 x64 (-O1/-O2/GC64K) + AArch64 + Wasm32 exact soundness & trap parity"
+                    (cat "rx1=" (out-of rx1) " rx2=" (out-of rx2) " ra2=" (out-of ra2) " rw2=" (out-of rw2)))
+            (report (and (fx= (at cfp 0) 2)
+                         (fx> (cnt cftxt "ext-assoc") 0) (fx> (cnt cftxt "ext-member") 0)
+                         (all-ok! cp1 cp2 rp1) (equal (out-of rp1) (out-of rp2))
+                         (has-sub (out-of rp2) "H3=40,40,7"))
+                    "W22B-R2 H3: cross-module assoc/member callees kill PWF (rc=2) & preserve COW snapshot"
+                    (cat "cfp=" (str (at cfp 0)) " rp1=" (out-of rp1) " rp2=" (out-of rp2)))))))
+
+;; Source for W23-R5 R5-H1 regression: `d = -1152921504606846968` wraps `(fx- d 64)` >=_s 0 while `d <=_s 1024`;
+;; both `byte` (`m5`/`g5`) and `u8-vec-ref` / unboxed `i64` `__fx` (`m5u`/`g5u`) MUST trap `Index out of bounds` (`rc != 0`).
+(def- w23-r5-r5-h1-src ((u8-p bool)) -> str
+  (if u8-p
+    (lines!
+      "(def- g5u ((v u8-vec) (p i64) (d i64) (acc i64)) -> i64" "  (let ((b (u8-vec-ref v p)))"
+      "    (if (and (fx>= (fx- d 64) 0) (fx<= d 1024))\n      (let ((np (fx- p d))) (if (fx>= np 0) (g5u v np d (fx+ acc b)) (fx+ acc b))) (fx+ acc b))))"
+      "(def m5u ((v u8-vec) (p0 i64) (d i64)) -> i64" "  (if (and (fx>= p0 0) (fx<= p0 (fx- (u8-vec-len v) 1))) (g5u v p0 d 0) 0))"
+      "(let* ((v (u8-vec-make 8 42)) (a (m5u v 7 100)) (b (m5u v 6 200)) (d -1152921504606846968))"
+      "  (print (str (fx+ a (fx+ b (m5u v 7 d))))))")
+    (lines!
+      "(def- g5 ((s str) (p i64) (d i64) (acc i64)) -> i64" "  (let ((b (byte s p)))"
+      "    (if (and (fx>= (fx- d 64) 0) (fx<= d 1024))\n      (let ((np (fx- p d))) (if (fx>= np 0) (g5 s np d (fx+ acc b)) (fx+ acc b))) (fx+ acc b))))"
+      "(def m5 ((s str) (d i64)) -> i64 (let ((n (len s))) (if (fx>= n 8) (g5 s (fx- n 1) d 0) 0)))\n(let* ((a (m5 \"abcdefgh\" 100)) (b (m5 \"ijklmnop\" 200)) (d -1152921504606846968))"
+      "  (print (str (fx+ a (fx+ b (m5 \"abcdefgh\" d))))))")))
+
+;; Locate `name` via `sh/which`, else vetted `$HOME/bin/<name>` or `$HOME/.local/bin/<name>` (`sh/safe-exe-p`).
+(def- find-w23-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (fx> (len w) 0)) w
+      (let* ((home (env-or "HOME" "")) (ok-h (and (fx> (len home) 0) (fx= (byte home 0) 47)))
+             (c1 (if ok-h (cat home (cat "/bin/" name)) "")) (c2 (if ok-h (cat home (cat "/.local/bin/" name)) "")))
+        (cond ((sh/safe-exe-p c1) c1) ((sh/safe-exe-p c2) c2) (t nil))))))
+
+;; Compile and run one W23-R5 R5-H1 reproducer across x86-64 -O1/-O2 and optional AArch64 -O2 / Wasm32 -O2.
+(def- run-w23-r5-one ((work str) (alien str) (irv str) (tag str) (u8-p bool)) -> i64 (!io !fs !fs-ro !exec)
+  (with-files! work
+    ((src (cat "w23_r5_" (cat tag ".aln")) (w23-r5-r5-h1-src u8-p))
+     (ex1 (cat "w23_r5_" (cat tag "_o1.elf"))) (ex2 (cat "w23_r5_" (cat tag "_o2.elf")))
+     (ea2 (cat "w23_r5_" (cat tag "_a64.elf"))) (ew2 (cat "w23_r5_" (cat tag ".wasm"))))
+    (let* ((cx1 (comp-elf alien "60" (list "-O1" "--verify-ir") src ex1))
+           (cx2 (comp-elf alien "60" (list "-O2" "--verify-ir") src ex2))
+           (ca2 (comp-elf alien "60" (list "-O2" "--target" "aarch64-linux" "--verify-ir") src ea2))
+           (cw2 (comp-obj alien "60" (list "-O2" "--target" "wasm32-wasi" "--verify-ir") src ew2))
+           (vx (if (sh/exec-p irv) (exec-to "60" (list irv "--file" src "--arch" "x86-64")) (vec 1 "" "no irv")))
+           (va (if (sh/exec-p irv) (exec-to "60" (list irv "--file" src "--arch" "aarch64")) (vec 1 "" "no irv")))
+           (rx1 (run-bin cx1 ex1 nil nil 0 "bx1")) (rx2 (run-bin cx2 ex2 nil nil 0 "bx2"))
+           (qemu (find-w23-tool "qemu-aarch64"))
+           (_qsk (if (null qemu) (print (cat "[SKIP] w23-r5-" (cat tag "-a64: qemu-aarch64 not found"))) nil))
+           (ra2 (if (and (ok? ca2) (stringp qemu)) (sh/exec-cmd (list qemu ea2) "") (vec 0 "" "skip")))
+           (node-bin (find-w23-tool "node"))
+           (_nsk (if (null node-bin) (print (cat "[SKIP] w23-r5-" (cat tag "-wasm: node not found"))) nil))
+           (rw2 (if (and (ok? cw2) (stringp node-bin)) (sh/exec-cmd (list node-bin "-e" (wasi-js) ew2) "") (vec 0 "" "skip")))
+           (oob-p (lambda ((r (vec any))) (and (fx= (at r 0) 1) (has-sub (all-out r) "Index out of bounds"))))
+           (tgts (cat "x64 -O1/-O2" (cat (if (stringp qemu) ", A64 -O2" "") (if (stringp node-bin) ", Wasm32 -O2" "")))))
+      (report (and (all-ok! cx1 cx2 ca2 cw2 vx va) (oob-p rx1) (oob-p rx2)
+                   (or (null qemu) (oob-p ra2)) (or (null node-bin) (oob-p rw2)))
+              (cat "W23-R5 R5-H1 (" (cat tag (cat "): d=-1152921504606846968 traps Index out of bounds on " tgts)))
+              (cat "rx1=" (str (at rx1 0)) ":" (err-of rx1) " rx2=" (str (at rx2 0)) ":" (err-of rx2)
+                   " ra2=" (str (at ra2 0)) ":" (err-of ra2) " rw2=" (str (at rw2 0)) ":" (err-of rw2))))))
+
+;; Run both `m5`/`g5` (`byte`) and `m5u`/`g5u` (`u8-vec-ref` / unboxed `i64`) W23-R5 R5-H1 gates.
+(def- run-w23-r5-r5-h1-gates ((work str) (alien str) (irv str)) -> i64 (!io !fs !fs-ro !exec)
+  (sum! (run-w23-r5-one work alien irv "m5_str" nil)
+        (run-w23-r5-one work alien irv "m5_u8_i64" t)))
+
+;; Multi-result AIR-L fixtures for W23-R6/R7 `dsb` + `ipa-lr` (`dsb-p == t`) and `uiv2` (`dsb-p == nil`).
+(def- w23-r6-mr-airl-src ((dsb-p bool)) -> str
+  (if dsb-p
+    (let ((mk-dsb (lambda ((fn-nm str) (init-v str) (step-v str))
+                    (lines!
+                      (cat "  (func " fn-nm " ((s val ((kind string))) (p0 i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)")
+                      "    (block entry ((s val ((kind string))) (p0 i64))\n      (= (len i64) (l.load (type i64) s (i 6))) (= (c0 b1) (l.ge len (i 8))) (br c0 g1 done))\n    (block g1 () (= (c1 b1) (l.ge p0 (i 0))) (br c1 g2 done))\n    (block g2 () (= (c2 b1) (l.lt p0 len)) (br c2 go done))"
+                      (cat "    (block go () (= ((a i64) (d i64)) (call (sym pair_raw)) (facts (range 8 64))) (jump hdr p0 " init-v "))")
+                      "    (block hdr ((p i64) (acc i64)) (attrs loop-header) (= (ok b1) (l.ult p len)) (br ok body bad))"
+                      "    (block body ()" "      (= (b0 i8) (l.loadx (type i8) s p (i 1) (i 14))) (= (bz i64) (l.zext (type i64) b0))"
+                      (cat "      (= (acc1 i64) (l.add acc bz)) (= (np i64) (l.sub p " step-v ")) (= (g b1) (l.ge np (i 0))) (br g latch done1))")
+                      "    (block latch () (jump hdr np acc1))"
+                      "    (block done1 () (ret acc1)) (block done () (ret (i 0))) (block bad () (trap (sym bounds))))")))
+          (mk-ipa (lambda ((fn-nm str) (owner str) (vv str))
+                    (lines!
+                      (cat "  (func " fn-nm " ((s val ((kind string)))) -> (i64)")
+                      (cat "    (attrs (ipa-owner " owner ") (effects read trap div noreturn) loop-opt)")
+                      "    (block entry ((s val ((kind string))))\n      (= (len i64) (l.load (type i64) s (i 6))) (= (cl b1) (l.ge len (i 8))) (br cl g0 done))\n    (block g0 () (= ((v0 val) (v1 val)) (call (sym pair_fix_nil)) (facts fix))"
+                      (cat "      (= (d0 i64) (l.val.bits " vv ")) (= (c1 b1) (l.ge d0 (i 1))) (br c1 g1 done))")
+                      "    (block g1 () (= (c2 b1) (l.le d0 (i 15))) (br c2 g2 done))\n    (block g2 () (= (s2 i64) (l.add d0 d0)) (= (s4 i64) (l.add s2 s2)) (= (s8 i64) (l.add s4 s4))"
+                      "      (= (w val) (l.fix.word s8) (attr tag0 t)) (jump g3 w))\n    (block g3 ((x val (fix))) (= (dx i64) (l.val.bits x)) (= (sx i64) (l.sar dx (i 3)))"
+                      "      (= (idx i64) (l.sub sx (i 8))) (= (ok b1) (l.ult idx len)) (br ok body bad))\n    (block body () (= (b0 i8) (l.loadx (type i8) s idx (i 1) (i 14))) (= (bz i64) (l.zext (type i64) b0)) (ret bz))"
+                      "    (block done () (ret (i 0))) (block bad () (trap (sym bounds))))"))))
+      (lines!
+        "(air-module m_w23_r6_dsb_mr" "  (data s8 string \"abcdefgh\")"
+        "  (func pair_raw () -> (i64 i64) (block entry () (ret (i 8) (i -1152921504606846968))))"
+        (s/trim-right (mk-dsb "dsb_mr_ctrl" "d" "a"))
+        (s/trim-right (mk-dsb "dsb_mr_raw" "a" "d"))
+        "  (func pair_val () -> (val val)" "    (block entry () (= (v0 val) (h.const (i 8)) (facts fix (range 8 64)))"
+        "      (= (v1 val) (h.const (i -144115188075855871)) (facts fix)) (ret v0 v1)))\n  (func dsb_mr_val ((s val ((kind string))) (p0 i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n    (block entry ((s val ((kind string))) (p0 i64))"
+        "      (= (len i64) (l.load (type i64) s (i 6))) (= (c0 b1) (l.ge len (i 8))) (br c0 g1 done))"
+        "    (block g1 () (= (c1 b1) (l.ge p0 (i 0))) (br c1 g2 done))" "    (block g2 () (= (c2 b1) (l.lt p0 len)) (br c2 go done))"
+        "    (block go () (= ((va val) (vd val)) (call (sym pair_val)) (facts fix (range 8 64)))\n      (= (d i64) (l.val.bits vd)) (= (vba i64) (l.val.bits va)) (= (ps0 i64) (l.shl p0 (i 3))) (jump hdr ps0 vba))"
+        "    (block hdr ((p i64) (acc i64)) (attrs loop-header) (= (ix i64) (l.sar p (i 3))) (= (ok b1) (l.ult ix len)) (br ok body bad))\n    (block body () (= (b0 i8) (l.loadx (type i8) s ix (i 1) (i 14))) (= (bz i64) (l.zext (type i64) b0))"
+        "      (= (acc1 i64) (l.add acc bz)) (= (np i64) (l.sub p d)) (= (g b1) (l.ge np (i 0))) (br g latch done1))\n    (block latch () (jump hdr np acc1))\n    (block done1 () (ret acc1)) (block done () (ret (i 0))) (block bad () (trap (sym bounds))))\n  (func pair_fix_nil () -> (val val)"
+        "    (block entry () (= (v0 val) (h.const (i 1)) (facts fix)) (= (v1 val) (h.const nil)) (ret v0 v1)))"
+        (s/trim-right (mk-ipa "ipa_lr_mr_ctrl" "m_ipa_lr_mr_ctrl" "v0"))
+        (s/trim-right (mk-ipa "ipa_lr_mr_sec" "m_ipa_lr_mr_sec" "v1"))
+        "  (func m_dsb_mr_ctrl () -> (i64) (attrs (effects read trap div noreturn)) (block entry () (= (s val) (h.const (data s8)) (facts (kind string))) (= (r i64) (call (sym dsb_mr_ctrl) s (i 7))) (ret r)))"
+        "  (func m_dsb_mr_raw () -> (i64) (attrs (effects read trap div noreturn)) (block entry () (= (s val) (h.const (data s8)) (facts (kind string))) (= (r i64) (call (sym dsb_mr_raw) s (i 7))) (ret r)))"
+        "  (func m_dsb_mr_val () -> (i64) (attrs (effects read trap div noreturn)) (block entry () (= (s val) (h.const (data s8)) (facts (kind string))) (= (r i64) (call (sym dsb_mr_val) s (i 7))) (ret r)))"
+        "  (func m_ipa_lr_mr_ctrl () -> (i64) (attrs (effects read trap div noreturn)) (block entry () (= (s val) (h.const (data s8)) (facts (kind string))) (= (r i64) (call (sym ipa_lr_mr_ctrl) s)) (ret r)))"
+        "  (func m_ipa_lr_mr_sec () -> (i64) (attrs (effects read trap div noreturn)) (block entry () (= (s val) (h.const (data s8)) (facts (kind string))) (= (r i64) (call (sym ipa_lr_mr_sec) s)) (ret r))))"))
+    (let ((uiv-tail (lines!
+                      "    (block hdr ((pn val (fix)) (acc i64) (iter i64)) (attrs loop-header)\n      (= (vb_pn i64) (l.val.bits pn)) (= (c0 b1) (l.lt iter (i 1))) (br c0 body exit))\n    (block body () (= (u0 i64) (l.sar vb_pn (i 3))) (= (sh2 i64) (l.shl vb_pn (i 2))) (= (u2 i64) (l.sar sh2 (i 3)))"
+                      "      (= (acc1 i64) (l.add acc u0)) (= (acc2 i64) (l.add acc1 u2)) (= (cg b1) (l.ge big (i 0))) (br cg body2 exit))\n    (block body2 () (= (cu b1) (l.le big hi)) (br cu body3 exit))"
+                      "    (block body3 () (= (nxt val) (l.fix.word big) (attr tag0 t)) (= (it1 i64) (l.add iter (i 1))) (jump hdr nxt acc2 it1))"
+                      "    (block exit () (= (shx i64) (l.shl vb_pn (i 2))) (= (ux i64) (l.sar shx (i 3))) (ret ux)))")))
+      (lines!
+        "(air-module m_w23_r6_uiv2_mr" "  (func pair_lim56 () -> (val val)"
+        "    (block entry () (= (a val) (h.const (i 8)) (facts fix (range 0 72057594037927935)))\n      (= (b val) (h.const (i 576460752303423488)) (facts fix)) (ret a b)))"
+        "  (func f_uiv2_mr_hi ((z0 val (fix (range 0 7))) (big i64)) -> (i64) (attrs (effects trap div noreturn) loop-opt)\n    (block entry ((z0 val (fix (range 0 7))) (big i64))"
+        "      (= ((a val) (lim val)) (call (sym pair_lim56)) (facts fix (range 0 72057594037927935)))\n      (= (vba i64) (l.val.bits a)) (= (hi i64) (l.val.bits lim)) (jump hdr z0 vba (i 0)))"
+        (s/trim-right uiv-tail)
+        "  (func pair_neg () -> (val val)" "    (block entry () (= (a val) (h.const (i 0)) (facts fix (range 0 100)))"
+        "      (= (b val) (h.const (i -576460752303423488)) (facts fix)) (ret a b)))\n  (func f_uiv2_mr_sub ((z0 val (fix (range 0 7))) (big i64)) -> (i64) (attrs (effects trap div noreturn) loop-opt)\n    (block entry ((z0 val (fix (range 0 7))) (big i64))"
+        "      (= (zero val) (h.const (i 0)) (facts fix (range 0 0))) (= (vb0 i64) (l.val.bits zero))\n      (= ((a val) (negv val)) (call (sym pair_neg)) (facts fix (range 0 100)))\n      (= (vba i64) (l.val.bits a)) (= (vbn i64) (l.val.bits negv)) (= (hi i64) (l.sub vb0 vbn)) (jump hdr z0 vba (i 0)))"
+        (s/trim-right uiv-tail)
+        "  (func m_uiv2_mr_hi () -> (i64) (attrs (effects trap div noreturn)) (block entry () (= (z val) (h.const (i 0)) (facts fix (range 0 7))) (= (r i64) (call (sym f_uiv2_mr_hi) z (i 2305843009213693952))) (ret r)))"
+        "  (func m_uiv2_mr_sub () -> (i64) (attrs (effects trap div noreturn)) (block entry () (= (z val) (h.const (i 0)) (facts fix (range 0 7))) (= (r i64) (call (sym f_uiv2_mr_sub) z (i 2305843009213693952))) (ret r))))"))))
+
+;; Verify W23-R6 R6-H1 (`dsb`), HIGH-2 (`uiv2`), and R7 (`ipa-lr`) multi-result secondary-dst facts ownership under `--check-facts`.
+(def- run-w23-r6-mr-facts-gates ((work str) (irv str)) -> i64 (!io !fs !fs-ro !exec)
+  (with-files! work
+    ((din "w23_r6_dsb_mr.airl") (dout "w23_r6_dsb_mr_out.airl")
+     (uin "w23_r6_uiv2_mr.airl") (uout "w23_r6_uiv2_mr_out.airl"))
+    (let* ((comp (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+           (ae (env-or "AIR_EVAL" "build/alien-air-eval"))
+           (rd (opt-airl-pass comp "xa-air-dsb-opt-airl-file" din dout (w23-r6-mr-airl-src t)))
+           (ru (opt-airl-pass comp "xa-air-uiv2-opt-airl-file" uin uout (w23-r6-mr-airl-src nil)))
+           (vd (if (and (car rd) (sh/exec-p irv)) (exec-to "60" (list irv "--air-file" dout)) (vec 1 "" "vd")))
+           (vu (if (and (car ru) (sh/exec-p irv)) (exec-to "60" (list irv "--air-file" uout)) (vec 1 "" "vu")))
+           (dtxt (if (car rd) (cdr rd) ""))
+           (sc (func-text dtxt "dsb_mr_ctrl")) (sr (func-text dtxt "dsb_mr_raw")) (sv (func-text dtxt "dsb_mr_val"))
+           (ic (func-text dtxt "ipa_lr_mr_ctrl")) (is (func-text dtxt "ipa_lr_mr_sec"))
+           (tr (lambda ((f str) (ep str)) (exec-to "60" (list ae "--check-facts" "--expect-trap" "bounds" "--fuel" "5000000" "--file" f "--call" ep))))
+           (ev (lambda ((f str) (ep str)) (exec-to "60" (list ae "--check-facts" "--fuel" "5000000" "--file" f "--call" ep))))
+           (dc0 (if (car rd) (ev dout "m_dsb_mr_ctrl") (vec 1 "" "")))
+           (dr1 (if (car rd) (tr dout "m_dsb_mr_raw") (vec 1 "" "")))
+           (dv1 (if (car rd) (tr dout "m_dsb_mr_val") (vec 1 "" "")))
+           (ic0 (if (car rd) (ev dout "m_ipa_lr_mr_ctrl") (vec 1 "" "")))
+           (is1 (if (car rd) (tr dout "m_ipa_lr_mr_sec") (vec 1 "" "")))
+           (ub1 (ev uin "m_uiv2_mr_hi")) (ua1 (if (car ru) (ev uout "m_uiv2_mr_hi") (vec 1 "" "")))
+           (ub2 (ev uin "m_uiv2_mr_sub")) (ua2 (if (car ru) (ev uout "m_uiv2_mr_sub") (vec 1 "" ""))))
+      (sum! (report (and (car rd) (all-ok! vd dc0 ic0 dr1 dv1 is1)
+                         (fx= (cnt sc "(l.ult p len)") 0)
+                         (fx> (cnt sr "(l.ult p len)") 0) (fx> (cnt sr "(trap (sym bounds))") 0)
+                         (fx> (cnt sv "(l.ult ix len)") 0) (fx> (cnt sv "(trap (sym bounds))") 0)
+                         (fx> (cnt ic "(l.load (type i8) s (i 14))") 0) (fx= (cnt ic "(l.ult idx len)") 0)
+                         (has-sub (out-of ic0) "97") (fx> (cnt is "(range 1 15)") 0)
+                         (fx> (cnt is "(l.ult idx len)") 0) (fx> (cnt is "(trap (sym bounds))") 0))
+                    "W23-R6/R7 multi-result secondary dsts (dsb raw/val & ipa-lr pair_fix_nil) preserve bounds while primary controls fold"
+                    (cat "vd=" (str (at vd 0)) " sc=" (str (cnt sc "(l.ult p len)"))
+                         " ic=" (str (cnt ic "(l.load (type i8) s (i 14))")) "/" (str (cnt ic "(l.ult idx len)"))
+                         " is=" (str (cnt is "(range 1 15)")) " dr1=" (str (at dr1 0)) " dv1=" (str (at dv1 0)) " is1=" (str (at is1 0))))
+            (report (and (car ru) (all-ok! vu ub1 ua1 ub2 ua2)
+                         (equal (out-of ub1) (out-of ua1)) (has-sub (out-of ua1) "-1152921504606846976")
+                         (equal (out-of ub2) (out-of ua2)) (has-sub (out-of ua2) "-1152921504606846976"))
+                    "W23-R6 R6-H2: uiv2 multi-result secondary direct & 0-negv bounds preserve -O2 AIR-L parity under --check-facts"
+                    (cat "vu=" (str (at vu 0)) " hi=" (out-of ub1) "/" (out-of ua1) " sub=" (out-of ub2) "/" (out-of ua2)))))))
+
+;; Build AIR-L module testing wide 28-param multi-backedge + 3-header `dsb` lockstep cursor (`O(E * P)` across
+;; `pre-imm-f57`, `lh-inv-p`, `inc-ub-u`, and `dec2`) and empty-`vb-by-val` sentinel (`O(H + D)`).
+(def- w23-r10-wide-dsb-airl-src () -> str
+  (let* ((mkp (lambda ((ch str)) (repeat-i 0 24 (lambda ((i i64)) (cat " (" ch (str i) " i64)")) (strbuf-new 256))))
+         (mkv (lambda ((ch str)) (repeat-i 0 24 (lambda ((i i64)) (cat " " ch (str i))) (strbuf-new 256))))
+         (z24 (repeat-i 0 24 (lambda ((_ i64)) " (i 1)") (strbuf-new 256)))
+         (p24 (mkp "p")) (q24 (mkp "q")) (r24 (mkp "r"))
+         (vp24 (mkv "p")) (vq24 (mkv "q")) (vr24 (mkv "r")))
+    (lines!
+      "(air-module w23_r10_wide_dsb" "  (data s8 string \"abcdefgh\")"
+      "  (func dsb_wide_multi ((s val ((kind string))) (idx0 i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n    (block entry ((s val ((kind string))) (idx0 i64))"
+      "      (= (len i64) (l.load (type i64) s (i 6))) (= (c0 b1) (l.ge len (i 8))) (br c0 g1 done0))\n    (block g1 () (= (c1 b1) (l.ge idx0 (i 0))) (br c1 g2 done0))"
+      "    (block g2 () (= (c2 b1) (l.lt idx0 len)) (br c2 g3 done0))\n    (block g3 () (= (z0 i64) (l.and idx0 (i 0))) (= (c3 b1) (l.le z0 idx0)) (br c3 g3a done0))"
+      "    (block g3a () (= (cz b1) (l.ge z0 (i 0))) (br cz pre done0))" "    (block done0 () (ret (i 0)))"
+      (cat "    (block pre () (jump hdr1" z24 " (i 0) idx0 z0 idx0))")
+      (cat "    (block hdr1 (" p24 " (ac1 i64) (iv1 i64) (up1 i64) (k1 i64)) (attrs loop-header) (= (oki b1) (l.ult iv1 len)) (br oki h1b oob))")
+      "    (block h1b () (= (oku b1) (l.ult up1 len)) (br oku h1c oob))"
+      "    (block h1c () (= (ok1 b1) (l.ult k1 len)) (br ok1 b1 oob))" "    (block b1 ()"
+      "      (= (x1 i8) (l.loadx (type i8) s k1 (i 1) (i 14))) (= (w1 i64) (l.zext (type i64) x1))\n      (= (y1 i8) (l.loadx (type i8) s iv1 (i 1) (i 14))) (= (vy1 i64) (l.zext (type i64) y1))"
+      "      (= (z1 i8) (l.loadx (type i8) s up1 (i 1) (i 14))) (= (vz1 i64) (l.zext (type i64) z1))\n      (= (s1a i64) (l.add vy1 vz1)) (= (s1b i64) (l.add w1 s1a))\n      (= (na1 i64) (l.add ac1 s1b)) (= (nup1 i64) (l.add up1 (i 1))) (= (nk1 i64) (l.sub k1 (i 1)))"
+      "      (= (gu1 b1) (l.le nup1 idx0)) (br gu1 b1k to2))" "    (block b1k () (= (g1 b1) (l.ge nk1 (i 0))) (br g1 b1s to2))"
+      "    (block b1s () (= (od1 i64) (l.and nk1 (i 1))) (= (ev1 b1) (l.eq od1 (i 0))) (br ev1 l1a l1b))"
+      (cat "    (block l1a () (jump hdr1" vp24 " na1 iv1 nup1 nk1))")
+      (cat "    (block l1b () (jump hdr1" vp24 " na1 iv1 nup1 nk1))")
+      (cat "    (block to2 () (jump hdr2" vp24 " na1 idx0))")
+      (cat "    (block hdr2 (" q24 " (ac2 i64) (k2 i64)) (attrs loop-header) (= (ok2 b1) (l.ult k2 len)) (br ok2 b2 oob))")
+      "    (block b2 () (= (x2 i8) (l.loadx (type i8) s k2 (i 1) (i 14))) (= (w2 i64) (l.zext (type i64) x2))\n      (= (na2 i64) (l.add ac2 w2)) (= (nk2 i64) (l.sub k2 (i 1))) (= (g2 b1) (l.ge nk2 (i 0))) (br g2 l2 to3))"
+      (cat "    (block l2 () (jump hdr2" vq24 " na2 nk2))")
+      (cat "    (block to3 () (jump hdr3" vq24 " na2 idx0))")
+      (cat "    (block hdr3 (" r24 " (ac3 i64) (k3 i64)) (attrs loop-header) (= (ok3 b1) (l.ult k3 len)) (br ok3 b3 oob))")
+      "    (block b3 () (= (x3 i8) (l.loadx (type i8) s k3 (i 1) (i 14))) (= (w3 i64) (l.zext (type i64) x3))\n      (= (na3 i64) (l.add ac3 w3)) (= (nk3 i64) (l.sub k3 (i 1))) (= (g3 b1) (l.ge nk3 (i 0))) (br g3 l3 exit))"
+      (cat "    (block l3 () (jump hdr3" vr24 " na3 nk3))")
+      "    (block oob () (trap (sym bounds))) (block exit () (= (res i64) (l.add na3 r23)) (ret res)))\n  (func m_dsb_wide () -> (i64) (attrs (effects read trap div noreturn))"
+      "    (block entry () (= (s val) (h.const (data s8)) (facts (kind string))) (= (r i64) (call (sym dsb_wide_multi) s (i 3))) (ret r))))")))
+
+;; Multi-result secondary-dst LICM `wmask` / `disj-load` source: mutating secondary `i64-vec` in-loop must not hoist `i64-vec-ref`.
+(def- w23-r10-licm-mr-src () -> str
+  (lines!
+    "(def- mk-pair ((n i64)) -> (values u8-vec i64-vec) (values (u8-vec-make 16 7) (i64-vec-make n 10)))"
+    "(def- mut-sec-loop ((uv u8-vec) (iv i64-vec) (i i64) (n i64) (acc i64)) -> i64" "  (if (fx>= i n) acc"
+    "    (let* ((cur (i64-vec-ref iv 0)) (ub (u8-vec-ref uv 0)) (iv1 (i64-vec-set iv 0 (fx+ cur (fx+ ub 1)))))"
+    "      (mut-sec-loop uv iv1 (fx+ i 1) n (fx+ acc cur)))))" "(def main () -> i64 !io"
+    "  (let ((n (if (fx> (len (sys-argv)) 100) 8 4)))"
+    "    (bind ((uv u8-vec) (iv i64-vec)) (mk-pair n) (print (str (mut-sec-loop uv iv 0 5 0))) 0)))"))
+
+;; Verify W23-R10/R12: 28-param 3-header `dsb` lockstep cursor + LICM multi-result secondary-dst `wmask`.
+(def- run-w23-r10-dsb-licm-gates ((work str) (alien str) (irv str)) -> i64 (!io !fs !fs-ro !exec)
+  (with-files! work
+    ((din "w23_r10_wide_dsb.airl") (dout "w23_r10_wide_dsb_out.airl")
+     (lsrc "w23_r10_licm_mr.aln" (w23-r10-licm-mr-src))
+     (le1 "w23_r10_licm_mr_o1.elf") (le2 "w23_r10_licm_mr_o2.elf"))
+    (let* ((comp (env-or "ALIEN_COMPILER" "build/alien-compiler"))
+           (ae (env-or "AIR_EVAL" "build/alien-air-eval"))
+           (rd (opt-airl-pass comp "xa-air-dsb-opt-airl-file" din dout (w23-r10-wide-dsb-airl-src)))
+           (vd (if (and (car rd) (sh/exec-p irv)) (exec-to "60" (list irv "--air-file" dout)) (vec 1 "" "vd")))
+           (dtxt (if (car rd) (cdr rd) ""))
+           (eb (exec-to "60" (list ae "--check-facts" "--fuel" "5000000" "--file" din "--call" "m_dsb_wide")))
+           (ea (if (car rd) (exec-to "60" (list ae "--check-facts" "--fuel" "5000000" "--file" dout "--call" "m_dsb_wide")) (vec 1 "" "")))
+           (lc1 (comp-elf alien "120" (list "-O1" "--verify-ir") lsrc le1))
+           (lc2 (comp-elf alien "120" (list "-O2" "--verify-ir") lsrc le2))
+           (lr1 (run-main lc1 le1 nil nil)) (lr2 (run-main lc2 le2 nil nil)))
+      (sum! (report (and (car rd) (all-ok! vd eb ea)
+                         (fx= (cnt dtxt "(l.ult iv1 len)") 0) (fx= (cnt dtxt "(l.ult up1 len)") 0)
+                         (fx= (cnt dtxt "(l.ult k1 len)") 0) (fx= (cnt dtxt "(l.ult k2 len)") 0)
+                         (fx= (cnt dtxt "(l.ult k3 len)") 0)
+                         (equal (out-of eb) (out-of ea)) (has-sub (out-of ea) "1977"))
+                    "W23-R12 Astra MEDIUM-1: 28-param 2-backedge 3-header dsb lockstep cursor folds inv/inc-ub-u/dec2 bounds checks"
+                    (cat "vd=" (str (at vd 0)) " ea=" (out-of ea)))
+            (report (and (all-ok! lc1 lc2 lr1 lr2)
+                         (equal (s/trim (out-of lr1)) "130\n0") (equal (s/trim (out-of lr2)) "130\n0"))
+                    "W23-R10 Astra MEDIUM-2: LICM multi-result secondary-dst wmask preserves in-loop i64-vec mutation"
+                    (cat "o1=" (s/trim (out-of lr1)) " o2=" (s/trim (out-of lr2))))))))
+
 ;; CLI entry point running all Wave 14 + Carbon BMI2, dom-span-bce, RA/sink, and PWF regression gates.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
@@ -2448,8 +2965,7 @@
                        (check-neg-o2-one work alien "w14_neg_ult_oob" (neg-ult-oob-src)
                          "negative control: unsigned (dist-1) <_u negative dst traps OOB at -O2")))
              (f6 (check-irv-triple work irv "w14" src
-                   "alien-ir-verify w14_probe x86-64"
-                   "alien-ir-verify w14_probe aarch64"
+                   "alien-ir-verify w14_probe x86-64" "alien-ir-verify w14_probe aarch64"
                    "alien-ir-verify --image w14_probe (-O2 linked ELF)"))
              (fails (sum! f1 f2 f3 f4 f5 f6
                           (run-extra-gates work alien src)
@@ -2457,7 +2973,12 @@
                           (run-w15-gates work alien irv)
                           (run-w4-gates work alien irv)
                           (run-w18-relbce-gates work alien irv)
-                          (run-w20-gates work alien irv))))
+                          (run-w20-gates work alien irv)
+                          (run-w21-gates work alien)
+                          (run-w22b-r2-gates work alien irv)
+                          (run-w23-r5-r5-h1-gates work alien irv)
+                          (run-w23-r6-mr-facts-gates work irv)
+                          (run-w23-r10-dsb-licm-gates work alien irv))))
         (if (fx= fails 0)
           (progn (print "w14_bmi2_bzhi_dsb_sub_test: PASS") 0)
           (progn (print (cat "w14_bmi2_bzhi_dsb_sub_test: FAIL (" (cat (str fails) " check(s))"))) 1))))))

@@ -1451,38 +1451,8 @@
          (ir-clean0 (if (or isr-p leaf-cabi-p) ir-dead
                       (xa-be-x64-compact-raw-frame-ex ir-dead air-l-fn fr noguard-p has-fp-get
                         (and (not (xa-tgt-win64-abi-p target)) (not (xa-cmod-sandbox-p (cdr fx-res)))))))
-         (ir-clean
-           (if (or isr-p (xa-cmod-sandbox-p (cdr fx-res)) (xa-air-v-has-attr-p fattrs "ffi-export") rt-p)
-             ir-clean0
-             (let* ((no-eh (not has-eh))
-                    (o2-reloc (xa-be-x64-o2-reloc-tok cmod1 no-eh sz-p leaf-cabi-p))
-                    (rets (xa-air-fn-rets air-l-fn))
-                    (sr0 (and (not mv-ret-p) (fx<= (xa-list-len rets) 1)
-                              (or (xa-air-v-has-attr-p fattrs "sv-nomv") (not (null (xa-be-leaf-ctx-of data-map))))))
-                    (sr (if (and sr0 (or (null rets)
-                                         (and (not (equal (str (car rets)) "i128"))
-                                              (not (equal (str (car rets)) "u128")))))
-                          'sr1 sr0))
-                    (ir-pp0a (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
-                               (and (not has-sw) no-eh)
-                               o2-reloc
-                               (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 nb))))
-                    (sysv-o2-p (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p) (not (xa-tgt-win64-abi-p target))))
-                    (fp-cnt (if sysv-o2-p (xa-be-x64-cnt-fp-params (xa-air-fn-params air-l-fn) 0) 99))
-                    (ir-pp0b (if (and sysv-o2-p (fx<= fp-cnt 3)) (xa-be-x64-pp-f64init-vec ir-pp0a) ir-pp0a))
-                    (ir-pp0 (if (and sysv-o2-p (fx<= fp-cnt 5)) (xa-be-x64-pp-pshufb-splat ir-pp0b) ir-pp0b))
-                    (ir-pp1 (if (or isr-p (xa-air-v-has-attr-p fattrs "no-tc") (xa-air-v-has-attr-p fattrs "noguard"))
-                              ir-pp0
-                              (xa-be-x64-lsr-strided-store ir-pp0 sr)))
-                    (ir-pp2 (if (xa-cmod-o2-p cmod1)
-                              (xa-be-x64-pp-mem32-fuse ir-pp1 sr (if (xa-tgt-win64-abi-p target) nil call-ar-m) (xa-tgt-win64-abi-p target))
-                              ir-pp1))
-                    (ir-pp (if (and (xa-cmod-o2-p cmod1) (not leaf-cabi-p) (not dt-unsafe) (not has-eh) loop-opt-p)
-                             (xa-be-x64-dedup-tail-jcc ir-pp2 fn-lbl)
-                             ir-pp2)))
-               (if (and noguard-p (not sz-p))
-                 (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
-                 ir-pp))))
+         (ir-clean (xa-be-x64-post-clean-peep ir-clean0 air-l-fn blks fr target data-map call-ar-m fn-lbl
+                     has-sw has-fp-get has-eh dt-unsafe mv-ret-p noguard-p isr-p leaf-cabi-p rt-p zcw-ok cmod1 (cdr fx-res)))
          (ir-fin (if (or (eq ir-clean ir-dead) (not (eq ir-dead ir-dead0))) ir-clean (xa-be-x64-guard-sink ir-clean (cdr fx-res))))
          (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (xa-be-x64-pack-nil-mode cmod1 sz-p rt-p air-l-fn mv-ret-p data-map))))
          (se-jmp (if rt-p (xa-be-x64-rt-cold-p fn-lbl) (or (not (xa-cmod-o2-p cmod1)) sz-p)))

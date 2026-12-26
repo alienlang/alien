@@ -2236,7 +2236,7 @@
 ;; True when `tgt` names a standard SysV/Alien ABI callee (clobbers RFLAGS and never reads `r11` on entry).
 (def xa-stream-abi-callee-p (tgt)
   (and (stringp tgt)
-       (not (equal tgt "rt_tail_guard")) (not (equal tgt "rt_tail_guard_chk")) (not (equal tgt "rt_err_i64_r11"))
+       (not (equal tgt "rt_tail_guard")) (not (equal tgt "rt_tail_guard_chk")) (not (string-eq-at tgt 0 "rt_err_i64_r"))
        (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
            (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
            (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))

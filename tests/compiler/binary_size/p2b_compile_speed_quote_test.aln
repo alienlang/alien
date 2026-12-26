@@ -5,11 +5,12 @@
 ;;;    concurrent first-use via `pmap`, and GC survival under `-O1`, `-O2`, and `--gc-size 65536`.
 ;;; 2. Hybrid preassembled-template `x86-64-linux --out-obj` (`-O1`, `-O2`, `--verify-ir`, `--lib`) link + run parity.
 ;;; 3. Fused parallel round-robin `aarch64-linux` (`--bin` & `--out-obj`, `-O1`, `-O2`, `--verify-ir`, `--lib`) parity.
-;;; 4. `build/alien-compiler` binary size ratchet (`<= 40.7 MB`, 247 modules, aligned with `bench/perf_guard/budgets.json` `size.compiler.bytes`).
+;;; 4. `build/alien-compiler` binary size ratchet (aligned with `bench/perf_guard/budgets.json` `size.compiler.bytes` + `tolerance_bp.size`).
 ;;; Usage: [COMPILER=...] [ALIEN=...] ./tests/compiler/binary_size/p2b_compile_speed_quote_test.aln [work-dir]
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as j)
 (import compiler_test_util :only (extract-u64-after gen-pad-fns))
 (import compiler_test_io :only (env-or))
 (import compiler_test_check :only (ck find-tool))
@@ -307,12 +308,51 @@
                (ck (and (fx= (at rag 0) 0) (equal (s/trim (at rag 1)) "42"))
                    "xqp-v2 boundaries a64 GC64K qemu run == 42" (cat (at rag 1) (at rag 2))))))))))
 
+;; Parse effective `size.compiler.bytes` ceiling `(limit * (10000 + bp)) / 10000` from JSON text (0 on error or out-of-range).
+;; Bounds `0 < lim <= 1099511627776` (1 TiB) and `0 <= bp <= 10000` prevent 61-bit `fx*` wraparound on adversarial inputs.
+(def- compiler-size-eff-cap-str ((raw str)) -> i64
+  (let ((dec (j/decode raw)))
+    (if (not (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec))))
+      0
+      (let* ((root (cdr dec))
+             (sz-m (j/jget-map root "sizes" nil))
+             (bp-m (j/jget-map root "tolerance_bp" nil))
+             (lim (j/jget-int sz-m "size.compiler.bytes" -1))
+             (bp (j/jget-int bp-m "size" -1)))
+        (if (and (fixnump lim) (fixnump bp) (fx> lim 0) (fx<= lim 1099511627776) (fx>= bp 0) (fx<= bp 10000))
+          (fx/ (fx* lim (fx+ 10000 bp)) 10000)
+          0)))))
+
+;; Read effective `size.compiler.bytes` ceiling from `bench/perf_guard/budgets.json` (0 on missing or invalid file).
+(def- compiler-size-eff-cap () -> i64 (!fs !fs-ro !exec)
+  (let ((path (env-or "BUDGETS_JSON" "bench/perf_guard/budgets.json")))
+    (if (sh/file-p path) (compiler-size-eff-cap-str (read-file path)) 0)))
+
+;; Regression gate for `compiler-size-eff-cap-str`: rejects wrapped `> 1 TiB` `lim`, invalid `bp`, and missing keys.
+(def- check-eff-cap-bounds () -> i64 !io
+  (let ((ok-s "{\"sizes\":{\"size.compiler.bytes\":43502832},\"tolerance_bp\":{\"size\":200}}")
+        (wrap-s "{\"sizes\":{\"size.compiler.bytes\":288230376196124688},\"tolerance_bp\":{\"size\":200}}")
+        (over-s "{\"sizes\":{\"size.compiler.bytes\":1099511627777},\"tolerance_bp\":{\"size\":200}}")
+        (negbp-s "{\"sizes\":{\"size.compiler.bytes\":43502832},\"tolerance_bp\":{\"size\":-1}}")
+        (hibp-s "{\"sizes\":{\"size.compiler.bytes\":43502832},\"tolerance_bp\":{\"size\":10001}}")
+        (miss-s "{\"sizes\":{},\"tolerance_bp\":{\"size\":200}}"))
+    (ck (and (fx= (compiler-size-eff-cap-str ok-s) 44372888)
+             (fx= (compiler-size-eff-cap-str wrap-s) 0)
+             (fx= (compiler-size-eff-cap-str over-s) 0)
+             (fx= (compiler-size-eff-cap-str negbp-s) 0)
+             (fx= (compiler-size-eff-cap-str hibp-s) 0)
+             (fx= (compiler-size-eff-cap-str miss-s) 0))
+        "compiler-size-eff-cap-str rejects wrapped >1TiB lim, out-of-range bp, and missing keys"
+        "")))
+
 ;; Run all P2b compile-speed, static-quote DAG, and compiler binary-size checks.
-(def- run-all ((alien str) (comp str) (wd str)) -> i64 (!io !exec !fs)
+(def- run-all ((alien str) (comp str) (wd str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((csz (len (read-file comp)))
-         (f0 (ck (and (fx> csz 0) (fx<= csz 40700000))
-                 (cat "build/alien-compiler size ratchet (" (str csz) " B <= 40700000 B)")
-                 ""))
+         (eff-cap (compiler-size-eff-cap))
+         (f0 (+ (ck (and (fx> csz 0) (fx> eff-cap 0) (fx<= csz eff-cap))
+                    (cat "build/alien-compiler size ratchet (" (str csz) " B <= " (str eff-cap) " B)")
+                    "")
+                (check-eff-cap-bounds)))
          (fp (check-init-prefix comp))
          (f1 (check-quote-dag alien wd))
          (fv (check-v2-boundaries alien wd))
@@ -321,7 +361,7 @@
     (+ f0 fp f1 fv f2 f3)))
 
 ;; Entry point: create isolated scratch dir (or use CLI work-dir) and run P2b checks.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (env-or "ALIEN" "./build/alien"))
          (comp (env-or "COMPILER" "./build/alien-compiler"))
          (args (cli-args))

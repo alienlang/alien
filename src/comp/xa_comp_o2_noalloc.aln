@@ -2886,37 +2886,18 @@
             (if (xa-air-opt-loop-fn-ok-p nf) (xa-air-uee-rounds nf (fx- rem 1)) fn)))))))
 ;; Public module pass running recursive guard-peeling (RGP) and UEE across `fns`.
 (def xa-air-opt-rec-guard-peel-fns (fns) (xa-air-rgp-mod-loop fns (xa-air-r4d2-fn-names fns (map)) nil))
-
 ;; Look up `(ctr K sh)` bound for `v` via `ub-m`, `bnd-m`, `fw-m`/`vb-m`, or `'m0`/`'pos`.
 (def xa-air-ipa-ub-get (v ub-m bnd-m vb-m fw-m)
   (let ((r (xa-air-ipa-ub-lookup v ub-m bnd-m vb-m fw-m))) (if (pairp r) r nil)))
-
 ;; True when `u` and `v` name the same SSA value across `vb-m`/`fw-m` or identical `max(0, x)` selects.
-(def- xa-air-ipa-ub-same-p (u v ub-m vb-m fw-m) -> bool
+(def xa-air-ipa-ub-same-p (u v ub-m vb-m fw-m) -> bool
   (or (equal u v)
       (let ((fu (get fw-m u)) (fv (get fw-m v)) (bu (get vb-m u)) (bv (get vb-m v)))
         (or (and (stringp fu) (equal fu v)) (and (stringp fv) (equal fv u))
             (and (stringp bu) (equal bu v)) (and (stringp bv) (equal bv u))
             (let ((mu (get ub-m (cons 'm0 u))) (mv (get ub-m (cons 'm0 v))))
               (and (stringp mu) (stringp mv) (equal mu mv)))))))
-
-;; Upper bound for `min(va, vb)` select `c`: exclude packed `sh >= 100` and drop `g0`.
-(def- xa-air-ipa-ub-min-bound (c va vb u1 bnd-m vb-m fw-m)
-  (let* ((cop (nth 0 c)) (cx (nth 1 c)) (cy (nth 2 c))
-         (lt (or (equal cop "l.lt") (equal cop "l.le")))
-         (ok (and (or lt (equal cop "l.gt") (equal cop "l.ge"))
-                  (xa-air-ipa-ub-same-p va (if lt cx cy) u1 vb-m fw-m)
-                  (xa-air-ipa-ub-same-p vb (if lt cy cx) u1 vb-m fw-m))))
-    (if (not ok) nil
-      (let* ((a0 (xa-air-ipa-ub-get va u1 bnd-m vb-m fw-m))
-             (b0 (xa-air-ipa-ub-get vb u1 bnd-m vb-m fw-m))
-             (ua (if (and (pairp a0) (fx< (nth 2 a0) 100)) a0 nil))
-             (ub (if (and (pairp b0) (fx< (nth 2 b0) 100)) b0 nil))
-             (p (or (and ua ub (equal (nth 0 ua) (nth 0 ub)) (fx= (nth 2 ua) (nth 2 ub))
-                         (if (fx>= (nth 1 ua) (nth 1 ub)) ua ub)) ua ub)))
-        (if p (list (nth 0 p) (nth 1 p) (nth 2 p)) nil)))))
-
-;; Propagate `ub-m` across one inst (`'tag`, str `+6`, bits/fix, `shl`/`sub`/`add`, `min`).
+;; Propagate `ub-m` across one inst (`'tag`, str `+6`, bits/fix, `shl`/`sub`/`add`/`or`, `min`/`max0`).
 (def xa-air-ipa-ub-step-ins (ins ub-m bnd-m cmp-m vb-m fw-m sub-m)
   (let ((ds (xa-air-inst-dsts ins)))
     (if (not (and (pairp ds) (null (cdr ds)))) ub-m
@@ -2932,9 +2913,13 @@
                        ((and has-sm (has sub-m (cons 'cm30 d0))) (put u10 (cons 'gm30 d0) t))
                        (t u10)))
              (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (opl (len op)))
-        (if (or (fx< opl 5) (and (fx= (map-len u1) 0) (fx= (map-len bnd-m) 0)
+        (if (or (fx< opl 4) (and (fx= (map-len u1) 0) (fx= (map-len bnd-m) 0)
                                  (fx<= (map-len sub-m) 1) (not (and (fx= opl 8) (equal op "l.select"))))) u1
           (case opl
+            (4 (if (not (equal op "l.or")) u1
+                 (let ((as (xa-air-inst-args ins)))
+                   (if (and (pairp as) (pairp (cdr as)) (null (cddr as)))
+                     (xa-air-ipa-ub-step-or d0 as u1 bnd-m vb-m fw-m sub-m) u1))))
             (5 (let ((c2 (byte op 2)) (as (xa-air-inst-args ins)))
                  (cond
                    ((and (fx= c2 115) (equal op "l.shl") (pairp as) (pairp (cdr as)) (null (cddr as))
@@ -2958,16 +2943,18 @@
                  (108 (if (not (equal op "l.select")) u1
                         (let ((as (xa-air-inst-args ins)))
                           (if (not (and (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 0 as)) 'var))) u1
-                            (let ((c (get cmp-m (xa-air-v-op-arg1 (nth 0 as)))) (a (nth 1 as)) (b (nth 2 as)))
+                            (let* ((c (get cmp-m (xa-air-v-op-arg1 (nth 0 as)))) (a (nth 1 as)) (b (nth 2 as))
+                                   (u1s (if (xa-air-ipa-ub-sel-ge0-p c a b u1 vb-m fw-m sub-m)
+                                          (put (put (put u1 (cons 'g0 d0) t) (cons 'ge0 d0) t) (cons 'gm30 d0) t) u1)))
                               (cond
                                 ((and (pairp c) (eq (nth 0 c) 'ci) (equal (nth 1 c) "l.gt") (equal (nth 2 c) 0)
-                                      (eq (xa-air-v-op-tag b) 'var) (xa-air-ipa-ub-same-p (xa-air-v-op-arg1 b) (nth 3 c) u1 vb-m fw-m)
-                                      (or (equal a '(imm-i 0)) (and (eq (xa-air-v-op-tag a) 'var) (has sub-m (cons 'z0 (xa-air-v-op-arg1 a))))))
-                                 (put (put u1 (cons 'm0 d0) (nth 3 c)) (cons 'ge0 d0) t))
+                                      (eq (xa-air-v-op-tag b) 'var) (xa-air-ipa-ub-same-p (xa-air-v-op-arg1 b) (nth 3 c) u1s vb-m fw-m)
+                                      (or (equal a '(imm-i 0)) (and has-sm (eq (xa-air-v-op-tag a) 'var) (has sub-m (cons 'z0 (xa-air-v-op-arg1 a))))))
+                                 (put (put u1s (cons 'm0 d0) (nth 3 c)) (cons 'ge0 d0) t))
                                 ((and (pairp c) (stringp (nth 0 c)) (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'var))
-                                 (let ((p (xa-air-ipa-ub-min-bound c (xa-air-v-op-arg1 a) (xa-air-v-op-arg1 b) u1 bnd-m vb-m fw-m)))
-                                   (if (pairp p) (put u1 d0 p) u1)))
-                                (t u1)))))))
+                                 (let ((p (xa-air-ipa-ub-min-bound c (xa-air-v-op-arg1 a) (xa-air-v-op-arg1 b) u1s bnd-m vb-m fw-m)))
+                                   (if (pairp p) (put u1s d0 p) u1s)))
+                                (t u1s)))))))
                  (else u1)))
             (10 (if (not (or (equal op "l.val.bits") (equal op "l.fix.word"))) u1
                   (let ((as (xa-air-inst-args ins)))

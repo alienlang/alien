@@ -1745,7 +1745,7 @@
         (if (and (pairp dy) (equal (car dy) "l.add") (fx= (xa-list-len (cdr dy)) 2)
                  (eq (xa-air-v-op-tag (nth 1 dy)) 'var) (eq (xa-air-v-op-tag (nth 2 dy)) 'imm-i))
           (let* ((xv (xa-air-v-op-arg1 (nth 1 dy))) (c8 (xa-air-v-op-arg1 (nth 2 dy)))
-                 (xu (get span-m (cat "sr|" xv))))
+                 (xu (get span-m (cons 'sr xv))))
             (if (and (not (null xu)) (xa-air-s3-fixnum-p c8) (fx>= c8 8) (fx<= c8 32768) (fx= (fxand c8 7) 0))
               (xa-air-mki2 (xa-air-inst-dsts ins) "l.add" (xa-air-vop xu) (list 'imm-i (fxshr c8 3)) nil (xa-air-inst-src ins) nil)
               nil))
@@ -1766,11 +1766,11 @@
           (and (xa-air-opt-kb-word-p m) (>= m 0) (< m (xa-air-opt-kb-pow2 bits))))
         (xa-air-opt-sf-sar-and-scan d0 bits insts (fx+ i 1) lim)))))
 
-;; True when `l.add`/`l.sub` with `k == 3` operates on an `m61:` var in `ak1` without `fit61` on `tv`.
+;; True when `l.add`/`l.sub` with `k == 3` operates on an `'m61` var in `ak1` without `fit61` on `tv`.
 (def xa-air-opt-sf-is-m61-p ((k i64) tv f61 x-op y-op ak1) -> bool
   (and (fx= k 3) (not (has f61 tv))
-       (or (and (eq (xa-air-v-op-tag x-op) 'var) (has ak1 (cat "m61:" (xa-air-v-op-arg1 x-op))))
-           (and (eq (xa-air-v-op-tag y-op) 'var) (has ak1 (cat "m61:" (xa-air-v-op-arg1 y-op)))))))
+       (or (and (eq (xa-air-v-op-tag x-op) 'var) (has ak1 (cons 'm61 (xa-air-v-op-arg1 x-op))))
+           (and (eq (xa-air-v-op-tag y-op) 'var) (has ak1 (cons 'm61 (xa-air-v-op-arg1 y-op)))))))
 
 ;; Single-pass dense `succs` + `pv` + `pc` + `saw-it` builder (`b = nb-1..0`), including all `h.case`/`h.catch.enter` edges even when handler-free.
 (def xa-air-opt-pri-pc-loop-v ((blocks vec) (b i64) blkidx has-hnd succ-acc (pv !vec) (pc !i64-vec) saw-it)

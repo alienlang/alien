@@ -729,13 +729,11 @@
               (sm1 (if ksm nil sm))
               (sh1 (if ksm nil sh)))
          (if (and (fx= rm1 rm) (eq sm1 sm) (eq sh1 sh)) st (vec gm rm1 sm1 cc sh1))))
-      (3
-        (let ((b (xav-i1 ins))
-              (disp (xav-i2 ins))
-              (s (xav-i3 ins)))
+      ((3 142)
+        (let ((b (xav-i1 ins)) (disp (xav-i2 ins)))
           (cond
             ((and (fx= b 5) (fixnump disp))
-             (bind (st1 _hc) (xav-pt-spill-step st disp (xav-fpx-rm-get rm s) nil) st1))
+             (bind (st1 _hc) (xav-pt-spill-step st disp (if (fx= op 3) (xav-fpx-rm-get rm (xav-i3 ins)) 0) nil) st1))
             ((and (null sm) (null sh)) st)
             (t (vec gm rm nil cc nil)))))
       (2
@@ -781,9 +779,10 @@
 
 ;; Step MIR feature-guard state across `ins`, threading per-function Patricia-trie hash-cons/memo table `hc`.
 (def xav-amir-fpx-step-hc ((st vec) (ins list) (hc any)) -> (values vec any)
-  (if (and (fx= (car ins) 3) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
-    (xav-pt-spill-step st (xav-i2 ins) (xav-fpx-rm-get (at st 1) (xav-i3 ins)) hc)
-    (values (xav-amir-fpx-step st ins) hc)))
+  (let ((op (car ins)))
+    (if (and (or (fx= op 3) (fx= op 142)) (fx= (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
+      (xav-pt-spill-step st (xav-i2 ins) (if (fx= op 3) (xav-fpx-rm-get (at st 1) (xav-i3 ins)) 0) hc)
+      (values (xav-amir-fpx-step st ins) hc))))
 
 ;; Verify MIR-level CPU feature guards across all MIR functions (`init-gm` seeds statically proven masks).
 (def xav-amir-fpx-guard-fns-ex ((fents list) (init-gm i64)) -> (? str)

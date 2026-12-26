@@ -1011,7 +1011,7 @@
 (def- xa-air-rt61-st-rescale-neg-p () -> bool
   (let* ((ak0 (put (map) 'sf-pairs t)) (f60 (put (map) "d" 'f30))
          (ak1 (xa-air-sf-rescale ak0 "a" '(var "d") 6 f60))
-         (ak-m61 (xa-air-sf-rescale (put ak0 "m61:d" t) "a" '(var "d") 6 f60))
+         (ak-m61 (xa-air-sf-rescale (put ak0 '(m61 . "d") t) "a" '(var "d") 6 f60))
          (ak-w58 (xa-air-sf-rescale ak0 "a" '(var "d") 6 (put (map) "d" 'f57)))
          (ak-w51 (xa-air-sf-rescale ak0 "a" '(var "d") 6 (put (map) "d" 'f50)))
          (mk-rf (lambda (shb use2)

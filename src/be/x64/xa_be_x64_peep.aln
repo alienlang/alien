@@ -6,7 +6,6 @@
 ;; Return true if GPR `r` appears as destination or source in register-copy alist `al`.
 (def- xa-be-x64-peep-al-has-copy-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t) (t (xa-be-x64-peep-al-has-copy-p r (cdr al)))))
-
 ;; Tail-recursively remove GPR `r` from copy alist `al`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
 (def- xa-be-x64-peep-al-del-copy-loop (r al peer acc)
   (if (null al) acc
@@ -20,35 +19,28 @@
              ((fx= other peer) (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer acc))
              (t (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer (cons (cons other peer) acc))))))
         (t (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer (cons p acc)))))))
-
 ;; Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent), preserving transitive peer links.
 (def xa-be-x64-peep-al-del-copy (r al acc)
   (if (and (null acc) (not (xa-be-x64-peep-al-has-copy-p r al))) al (xa-be-x64-peep-al-del-copy-loop r al -1 acc)))
-
 ;; Return true if GPR `r` appears as result or input in cached `and`-mask alist `al`.
 (def- xa-be-x64-peep-al-has-and-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (car (cdr (car al))) r)) t) (t (xa-be-x64-peep-al-has-and-p r (cdr al)))))
-
 ;; Tail-recursively filter cached `and`-mask facts involving GPR `r`.
 (def- xa-be-x64-peep-al-del-and-loop (r al acc)
   (if (null al) acc
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-and-loop r (cdr al) (if (or (fx= (car p) r) (fx= (car (cdr p)) r)) acc (cons p acc))))))
-
 ;; Remove all cached `and`-mask facts involving GPR `r` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-and (r al acc)
   (if (and (null acc) (not (xa-be-x64-peep-al-has-and-p r al))) al (xa-be-x64-peep-al-del-and-loop r al acc)))
-
 ;; Return true if any stack-slot cache entry currently maps to GPR `r`.
 (def- xa-be-x64-peep-al-has-slot-reg-p (r al)
   (cond ((null al) nil) ((fx= (cdr (car al)) r) t) (t (xa-be-x64-peep-al-has-slot-reg-p r (cdr al)))))
-
 ;; Tail-recursively filter stack-slot cache entries whose cached value resides in GPR `r`.
 (def- xa-be-x64-peep-al-del-slot-reg-loop (r al acc)
   (if (null al) acc
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-slot-reg-loop r (cdr al) (if (fx= (cdr p) r) acc (cons p acc))))))
-
 ;; Find another live GPR aliased to `r` in copy alist `cm`, or -1.
 (def- xa-be-x64-peep-copy-peer (r cm)
   (cond
@@ -56,7 +48,6 @@
     ((fx= (car (car cm)) r) (cdr (car cm)))
     ((fx= (cdr (car cm)) r) (car (car cm)))
     (t (xa-be-x64-peep-copy-peer r (cdr cm)))))
-
 ;; Rewrite stack-slot entries cached in `r` to peer GPR `p`.
 (def- xa-be-x64-peep-al-xfer-slot-loop (r p al acc)
   (if (null al)
@@ -2230,6 +2221,7 @@
          (if (not (null m)) m (xa-be-x64-pp-try-lea-add-jcc ins r1 lt-m no-mv-ret-p))))
       ((11 12) (xa-be-x64-pp-try-add-copy-jcc ins r1 lt-m no-mv-ret-p))
       (34 (xa-be-x64-pp-try-shl-add ins r1 lt-m no-mv-ret-p))
+      (148 (xa-be-x64-try-leasib-st ins r1 lt-m no-mv-ret-p))
       (187 (if (and (pairp r1) (equal (car r1) (list 56 (nth 1 ins) (nth 1 ins)))) (cons (list (cons 247 (cdr ins))) (cdr r1)) nil))
       ((58 67 385 386) (xa-be-x64-pp-try-sh-bt-jcc ins op r1 lt-m no-mv-ret-p))
       ((23 25 26 27 31 35) (xa-be-x64-pp-try-r2-extra ins op r1 lt-m no-mv-ret-p))
@@ -2306,14 +2298,16 @@
 (def- xa-be-x64-pp-ext-kills-r11-p (tgt)
   (and (stringp tgt) (not (xa-be-x64-peep-local-lbl-p tgt))
        (not (equal tgt "rt_sb_longjmp")) (not (equal tgt "rt_tail_guard"))
-       (not (equal tgt "rt_tail_guard_chk")) (not (equal tgt "rt_err_i64_r11")) (not (xa-be-x64-pa-rt-p tgt))
+       (not (equal tgt "rt_tail_guard_chk")) (not (string-eq-at tgt 0 "rt_err_i64_r")) (not (xa-be-x64-pa-rt-p tgt))
        (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
            (and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
            (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "__air_")))))
 
-;; True when `r` is dead at a noreturn runtime trap `lbl` (0-arg traps read no GPR args; general traps keep SysV args live).
+;; True when `r` is dead at a noreturn runtime trap `lbl` (0-arg traps read no GPR args; general traps keep SysV args live;
+;; `rt_err_i64_r0..15` read arbitrary GPRs so they always fail closed).
 (def- xa-be-x64-pp-r2-noret-dead-p ((r i64) lbl) -> bool
   (cond ((or (fx= r 3) (fx= r 4) (fx= r 5) (fx>= r 12)) nil)
+        ((and (fx>= (len lbl) 12) (string-eq-at lbl 0 "rt_err_i64_r")) nil)
         ((and (not (xa-be-x64-noreturn-rt0-p lbl)) (or (fx= r 1) (fx= r 2) (fx= r 6) (fx= r 7) (fx= r 8) (fx= r 9))) nil)
         (t t)))
 
@@ -2940,43 +2934,6 @@
                   (and (fx= op 4) (not (fx= (nth 1 ins) c)))))
          (xa-be-x64-pp-scm-loop cc c (cdr xs) (fx+ k 1) (cons ins mid) lt-m no-mv-ret-p))
         (t nil)))))
-
-;; Drop redundant `(145 32 r r)` (`movslq r32, r64`) after zero-extending `(135 r base off)` (`movl mem, r32`) when
-;; the following instruction(s) produce bit-identical results & flags:
-;;   (a) `(31 r mask)` (`and-ri`) with `0 <= mask <= 2^31-1` (bits 63..31 of mask are 0 -> identical 64-bit result & flags),
-;;   (b) `(28 r r)` + `(5|6 "e"|"ne" tgt)` (R2 Rule 18) or `(28 r r)` + `(140 "e"|"ne" r)` + `(141 r)` with flags dead after,
-;;   (c) `(10 r imm)` (`0 <= imm <= 2^31-1`) + `(5|6 "e"|"ne" tgt)` with `r` & flags dead on both taken and fallthrough edges.
-(def- xa-be-x64-pp-try-drop-sext32 (ins r2 lt-m no-mv-ret-p)
-  (let* ((r (nth 1 ins)) (nx (car r2)) (nop (car nx)) (r3 (cdr r2)))
-    (cond
-      ((and (fx= nop 31) (fx= (nth 1 nx) r) (fx>= (nth 2 nx) 0) (fx<= (nth 2 nx) 2147483647)) (cons (list ins) r2))
-      ((and (equal nx (list 28 r r)) (pairp r3))
-       (let ((b (car r3)) (bop (car (car r3))))
-         (cond
-           ((and (or (fx= bop 5) (fx= bop 6))
-                 (let ((cc (nth 1 b)) (tgt (nth 2 b)) (tl (get lt-m (nth 2 b))))
-                   (or (and (equal cc "ne") (not (null tl))
-                            (xa-be-x64-pp-r2-flags-dead-p tl 16)
-                            (xa-be-x64-pp-r2-flags-dead-p (cdr r3) 16)
-                            (or (xa-be-x64-pp-dead-at-lbl-p r tgt lt-m nil) (xa-be-x64-pp-lbl-overwrites-p r tgt lt-m)
-                                (xa-be-x64-pp-r2-dead-sr-p r tl lt-m no-mv-ret-p 120)))
-                       (and (equal cc "e") (not (null tl)) (xa-be-x64-pp-r2-flags-dead-p tl 16)
-                            (xa-be-x64-pp-flags-dead-p (cdr r3) 16)
-                            (xa-be-x64-pp-overwrites-soon-sr-p r (cdr r3) lt-m 8 nil)))))
-            (cons (list ins) r2))
-           ((and (fx= bop 140) (or (equal (nth 1 b) "e") (equal (nth 1 b) "ne")) (fx= (nth 2 b) r) (pairp (cdr r3))
-                 (equal (cadr r3) (list 141 r)) (xa-be-x64-pp-r2-flags-dead-p (cddr r3) 16))
-            (cons (list ins) r2))
-           (t nil))))
-      ((and (fx= nop 10) (fx= (nth 1 nx) r) (fx>= (nth 2 nx) 0) (fx<= (nth 2 nx) 2147483647)
-            (pairp r3) (or (fx= (car (car r3)) 5) (fx= (car (car r3)) 6))
-            (or (equal (nth 1 (car r3)) "e") (equal (nth 1 (car r3)) "ne")))
-       (let* ((tgt (nth 2 (car r3))) (tl (get lt-m tgt)))
-         (if (and (not (null tl)) (xa-be-x64-pp-r2-dead-sr-p r r3 lt-m no-mv-ret-p 40)
-                  (xa-be-x64-pp-r2-flags-dead-p (cdr r3) 16) (xa-be-x64-pp-r2-flags-dead-p tl 16))
-           (cons (list ins) r2) nil)))
-      (t nil))))
-
 ;; Single-pass prescan for `xa-be-x64-pp-ext-pass`: `-1` on indirect jump `60`, else bitmask (1=op143, 2=op148-s0,
 ;; 4=op10>=65535|op35-8, 8=op4-0xffffffff|op22+jcc) so unchanged functions skip all 4 passes and 6 HAMT map builds.
 (def xa-be-x64-ext-prescan (xs (fl i64)) -> i64

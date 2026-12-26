@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: bench/verify/tv/x86/check-x64-tv-parity.aln
 /-
   X64Syntax.lean -- Clean-room Lean 4.36.0 (Init-only) x86-64 Tier-1 instruction syntax.
 
@@ -199,6 +201,7 @@ inductive X64Inst where
   | movSIBStore64  (addr : SibDisp) (src : Reg64)
   | movSIBLoad32   (dst : Reg64) (addr : SibDisp)
   | movSIBStore32  (addr : SibDisp) (src : Reg64)
+  | movSIBStore16  (addr : SibDisp) (src : Reg64)
   | movSIBStore8   (addr : SibDisp) (src : Reg64)
   | movZX8SIB64    (dst : Reg64) (addr : SibDisp)
   | movZX16SIB64   (dst : Reg64) (addr : SibDisp)
@@ -306,7 +309,8 @@ def wfInst : X64Inst → Bool
   | .movZX8RM32 dst addr => dst.val < 8 && addr.base.val < 8 | .movZX16RM32 dst addr => dst.val < 8 && addr.base.val < 8
   | .movSIBLoad64 _ addr => addr.wf | .movSIBStore64 addr _ => addr.wf
   | .movSIBLoad32 _ addr => addr.wf | .movSIBStore32 addr _ => addr.wf
-  | .movSIBStore8 addr _ => addr.wf | .movZX8SIB64 _ addr => addr.wf && addr.sc == 0#2
+  | .movSIBStore16 addr _ => addr.wf | .movSIBStore8 addr _ => addr.wf
+  | .movZX8SIB64 _ addr => addr.wf && addr.sc == 0#2
   | .movZX16SIB64 _ addr => addr.wf && addr.sc == 0#2 | .movSXDSIB64 _ addr => addr.wf && addr.sc == 2#2
   | .leaSIB64 _ addr => addr.wf | .leaSIB32 _ addr => addr.wf
   | .aluIdxMR64 _ addr _ => addr.wf && addr.sc == 0#2 | .aluRI64_i32 _ _ imm => !i8Fits32 imm
@@ -330,7 +334,8 @@ def writesMem : X64Inst → Bool
   | .movMR64 _ _ => true | .movMR32 _ _ => true
   | .movMR16 _ _ => true | .movMR8 _ _ => true
   | .movMI64 _ _ => true | .movSIBStore64 _ _ => true
-  | .movSIBStore32 _ _ => true | .movSIBStore8 _ _ => true
+  | .movSIBStore32 _ _ => true | .movSIBStore16 _ _ => true
+  | .movSIBStore8 _ _ => true
   | .movRipStore _ _ => true | .aluIdxMR64 _ _ _ => true
   | .pushReg _ => true | .pushImm8 _ => true
   | .pushImm32 _ => true | .callRel32 _ => true
@@ -342,7 +347,8 @@ def isPlainStore : X64Inst → Bool
   | .movMR64 _ _ => true | .movMR32 _ _ => true
   | .movMR16 _ _ => true | .movMR8 _ _ => true
   | .movMI64 _ _ => true | .movSIBStore64 _ _ => true
-  | .movSIBStore32 _ _ => true | .movSIBStore8 _ _ => true
+  | .movSIBStore32 _ _ => true | .movSIBStore16 _ _ => true
+  | .movSIBStore8 _ _ => true
   | .gsStore64 _ _ => true | .gsStoreImm64 _ _ => true
   | _                  => false
 

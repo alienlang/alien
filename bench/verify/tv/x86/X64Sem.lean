@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: bench/verify/tv/x86/check-x64-tv-parity.aln
 /-
   X64Sem.lean -- Clean-room Lean 4.36.0 (Init-only) concrete `hw`-parameterized x86-64
   operational semantics, `LA48` 4-level paging memory model, per-lane `tzcnt` profile
@@ -466,6 +468,10 @@ def stepX64 (hw : CpuFeatures) (st : X64State) (ins : X64Inst) (byteLen : Nat) :
     let sv := st.regs src; if !sv.isLow32Defined then .ub else match evalSibDisp st addr with
     | none => .ub
     | some (ea, stk) => match st.mem.writeBytes stk ea (encodeU32LE (sv.val.extractLsb' 0 32)) with | .error f => .hwFault f | .ok m' => adv { st with mem := m' }
+  | .movSIBStore16 addr src =>
+    let sv := st.regs src; if !sv.isLow16Defined then .ub else match evalSibDisp st addr with
+    | none => .ub
+    | some (ea, stk) => match st.mem.writeBytes stk ea (encodeU16LE (sv.val.extractLsb' 0 16)) with | .error f => .hwFault f | .ok m' => adv { st with mem := m' }
   | .movSIBStore8 addr src =>
     let sv := st.regs src; if !sv.isLow8Defined then .ub else match evalSibDisp st addr with
     | none => .ub

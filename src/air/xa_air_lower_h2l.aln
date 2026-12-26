@@ -2729,7 +2729,7 @@
 (def xa-air-opt-r2-post-dom-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
-      (if (fx< nb 2) fn
+      (if (or (fx< nb 2) (not (xa-air-r2-has-ord-cmp-p blocks 0 nb))) fn
         (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
                (pri (xa-air-opt-blks-pri-v blocks blkidx))
                (len-m (xa-air-bp-objlen-def-blk blocks 0 nb vt (map)))
