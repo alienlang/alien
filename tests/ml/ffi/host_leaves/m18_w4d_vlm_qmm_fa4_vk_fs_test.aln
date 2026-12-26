@@ -20,7 +20,8 @@
       "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
       "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
       "(extern-c c-vlm-plan \"w4d_vlm_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c c-vlm-rope \"w4d_vlm_vit_rope_fill\" ((t c-ptr) (tn i64) (hc c-ptr) (cn i64) (hs c-ptr) (sn i64)) -> i64)"
+      "(extern-c c-vlm-rope \"w4d_vlm_vit_rope_synth\""
+      "  ((gt i64) (gh i64) (gw i64) (ms i64) (qtr i64) (th i64) (hc c-ptr) (cn i64) (hs c-ptr) (sn i64)) -> i64)"
       "(extern-c c-vit-plan \"w4d_vitf_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c c-rl-tok \"w4d_rl_parse_tok\" ((t c-ptr) (tn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c c-rl-plan \"w4d_rl_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
@@ -87,14 +88,18 @@
       "    (ffi-write-i64 r 88 2133946904) (chk! \"vlm d80 scale*log2e ovf -> -1\" (fx= (c-vlm-plan r 104 s 240 o 48) -1))"
       "    (ffi-write-i64 r 88 1035489772) (set-vlm-s! s 5 0 100 5242880 400)"
       "    (chk! \"vlm d80 short norm -> -4\" (fx= (c-vlm-plan r 104 s 240 o 48) -4))"
-      "    ;; VLM 2D-RoPE spatial-merge scatter (gt=1 gh=2 gw=2 ms=2 qtr=1)"
-      "    (let ((tb (c-calloc 16 8)) (hc (c-calloc 8 4)) (hs (c-calloc 8 4)))"
-      "      (ffi-write-i64 tb 0 1) (ffi-write-i64 tb 8 2) (ffi-write-i64 tb 16 2) (ffi-write-i64 tb 24 2) (ffi-write-i64 tb 32 1)"
-      "      (pu32! tb 40 10) (pu32! tb 44 11) (pu32! tb 48 20) (pu32! tb 52 21)"
-      "      (pu32! tb 56 30) (pu32! tb 60 31) (pu32! tb 64 40) (pu32! tb 68 41)"
-      "      (chk! \"vlm rope fill ok\" (fx= (c-vlm-rope tb 72 hc 32 hs 32) 0))"
-      "      (chk! \"vlm rope tok3=(r=1,c=1)\" (and (fx= (ffi-read-u32 hc 24) 11) (fx= (ffi-read-u32 hc 28) 31) (fx= (ffi-read-u32 hs 24) 21) (fx= (ffi-read-u32 hs 28) 41)))"
-      "      (c-free tb) (c-free hc) (c-free hs))"
+      "    ;; VLM 2D-RoPE spatial-merge synth (gt=1 gh=2 gw=2 ms=2 qtr=1 theta=10000.0)"
+      "    (let ((hc (c-calloc 8 4)) (hs (c-calloc 8 4)) (th 4666723172467343360))"
+      "      (chk! \"vlm rope synth ok\" (fx= (c-vlm-rope 1 2 2 2 1 th hc 32 hs 32) 0))"
+      "      (chk! \"vlm rope tok0=(r=0,c=0) cos=1 sin=0\""
+      "            (and (fx= (ffi-read-u32 hc 0) 1065353216) (fx= (ffi-read-u32 hc 4) 1065353216)"
+      "                 (fx= (ffi-read-u32 hs 0) 0) (fx= (ffi-read-u32 hs 4) 0)))"
+      "      (chk! \"vlm rope tok3=(r=1,c=1) nonzero\""
+      "            (and (fx= (ffi-read-u32 hc 24) (ffi-read-u32 hc 28))"
+      "                 (fx= (ffi-read-u32 hs 24) (ffi-read-u32 hs 28))"
+      "                 (not (fx= (ffi-read-u32 hs 24) 0))))"
+      "      (chk! \"vlm rope bad theta -> -1\" (fx= (c-vlm-rope 1 2 2 2 1 4607182418800017408 hc 32 hs 32) -1))"
+      "      (c-free hc) (c-free hs))"
       "    ;; Vision ViT: FA2 BR128 vs BR64, BIAS_ACT in-place vs partial overlap, 16B align"
       "    (zbuf! r 0 10) (zbuf! s 0 24) (ffi-write-i64 r 0 5) (ffi-write-i64 r 72 2)"
       "    (ffi-write-i64 r 8 2) (ffi-write-i64 r 16 129) (ffi-write-i64 r 24 4) (ffi-write-i64 r 32 64) (ffi-write-i64 r 40 0) (ffi-write-i64 r 56 1040187392)"
@@ -241,7 +246,8 @@
       "extern int64_t w4d_fp8_f32_to_bf16(int64_t u);"
       "extern int64_t w4d_fp8_load_elem_bits(const uint8_t *b, int64_t bl, int64_t idx, int64_t dt);"
       "extern int64_t w4d_fp8_store_elem_bits(uint8_t *b, int64_t bl, int64_t idx, int64_t dt, int64_t u);"
-      "extern int64_t w4d_vlm_vit_rope_fill(const uint8_t *t, int64_t tl, uint8_t *hc, int64_t cl, uint8_t *hs, int64_t sl);"
+      "extern int64_t w4d_vlm_vit_rope_synth(int64_t gt, int64_t gh, int64_t gw, int64_t ms, int64_t qtr,"
+      "  int64_t th_bits, uint8_t *hc, int64_t cl, uint8_t *hs, int64_t sl);"
       "extern int64_t w4d_shm_init_hdr(uint8_t *h, int64_t hl, int64_t cap);"
       "extern int64_t w4d_shm_write_dl_hdr(uint8_t *r, int64_t rc, int64_t nb);"
       "extern int64_t w4d_fa4_plan_tmap(const uint8_t *r, int64_t rl, uint8_t *o, int64_t ol);"
@@ -288,14 +294,11 @@
       "        ref_c[tok*half + k] = (float)cos((double)r * inv[k]); ref_s[tok*half + k] = (float)sin((double)r * inv[k]);"
       "        ref_c[tok*half + qtr + k] = (float)cos((double)col * inv[k]); ref_s[tok*half + qtr + k] = (float)sin((double)col * inv[k]);"
       "      } tok++; }"
-      "  uint8_t tbl[40 + 4 * 4 * 4 * 4];"
-      "  uint64_t thdr[5] = { (uint64_t)gt, (uint64_t)gh, (uint64_t)gw, (uint64_t)ms, (uint64_t)qtr };"
-      "  memcpy(tbl, thdr, 40);"
-      "  float *rc = (float *)(tbl + 40), *rs = rc + gh*qtr, *cc = rs + gh*qtr, *cs = cc + gw*qtr;"
-      "  for (int r = 0; r < gh; ++r) for (int k = 0; k < qtr; ++k) { rc[r*qtr+k]=(float)cos((double)r*inv[k]); rs[r*qtr+k]=(float)sin((double)r*inv[k]); }"
-      "  for (int c = 0; c < gw; ++c) for (int k = 0; k < qtr; ++k) { cc[c*qtr+k]=(float)cos((double)c*inv[k]); cs[c*qtr+k]=(float)sin((double)c*inv[k]); }"
-      "  if (w4d_vlm_vit_rope_fill(tbl, sizeof(tbl), (uint8_t *)got_c, sizeof(got_c), (uint8_t *)got_s, sizeof(got_s)) != 0) return 10;"
-      "  if (memcmp(ref_c, got_c, sizeof(ref_c)) != 0 || memcmp(ref_s, got_s, sizeof(ref_s)) != 0) return 11;"
+      "  int64_t th_bits = 0; memcpy(&th_bits, &theta, 8);"
+      "  if (w4d_vlm_vit_rope_synth(gt, gh, gw, ms, qtr, th_bits,"
+      "      (uint8_t *)got_c, sizeof(got_c), (uint8_t *)got_s, sizeof(got_s)) != 0) return 10;"
+      "  for (size_t i = 0; i < sizeof(ref_c)/sizeof(ref_c[0]); ++i)"
+      "    if (fabsf(ref_c[i] - got_c[i]) > 1e-6f || fabsf(ref_s[i] - got_s[i]) > 1e-6f) return 11;"
       "  /* 4. Unaligned +1B buffers under trapping alignment + undefined UBSan */"
       "  _Alignas(16) uint8_t unal[128]; memset(unal, 0, sizeof(unal));"
       "  if (w4d_shm_init_hdr(unal + 1, 64, 65536) != 1) return 12;"
@@ -550,9 +553,15 @@
 ;; Builds one freestanding W4D leaf .o into tmp and returns (cons ok out-path).
 (def- build-one-leaf! ((ar str) (al str) (vf str) (tmp str) (src str) (qdef str) (name str)) -> (pair bool str) (!io !fs !exec)
   (let* ((out (sh/path-join tmp name))
-         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" src "--quoted-def" qdef "--visibility" "hidden"
-                               "--out" out "--alien" al "--verifier" vf) "")))
+         (fp-f (if (or (s/contains src "rt_w4d_vlm_vit_rl_leaves.aln")
+                       (s/contains src "rt_w4d_quant_fp8_leaves.aln"))
+                 (list "--allow-fp-simd")
+                 nil))
+         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                       "--src" src "--quoted-def" qdef "--visibility" "hidden"
+                                       "--out" out "--alien" al "--verifier" vf)
+                                 fp-f)
+                         "")))
     (if (fx= (at r 0) 0)
       (cons t out)
       (progn (print-err (cat "[FAIL] build leaf " name ": " (at r 1) (at r 2))) (cons nil "")))))

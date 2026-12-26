@@ -704,16 +704,19 @@
     (if (and (stringp v) (fx> (len (s/trim v)) 0)) (split-shell-words v) nil)))
 
 ;; Builds one freestanding leaf object if not already present under ptx-dir.
-(def- build-fs-leaf! ((root str) (label str) (src-rel str) (qdef str) (out str)) -> bool (!io !fs-ro !exec)
+(def- build-fs-leaf! ((root str) (label str) (src-rel str) (qdef str) (out str) (extra (list str)))
+  -> bool (!io !fs-ro !exec)
   (if (sh/file-p out)
     t
     (run-step! label
-               (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                     (sh/path-join root "ext/ml/kernels/build_fs_leaf_obj.aln")
-                     "--src" (sh/path-join root src-rel)
-                     "--quoted-def" qdef "--visibility" "hidden"
-                     "--out" out "--alien" (sh/path-join root "build/alien")
-                     "--verifier" (sh/path-join root "build/alien-ir-verify"))
+               (append
+                 (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                       (sh/path-join root "ext/ml/kernels/build_fs_leaf_obj.aln")
+                       "--src" (sh/path-join root src-rel)
+                       "--quoted-def" qdef "--visibility" "hidden"
+                       "--out" out "--alien" (sh/path-join root "build/alien")
+                       "--verifier" (sh/path-join root "build/alien-ir-verify"))
+                 extra)
                nil nil)))
 
 ;; Compiles and runs the rt_cuda_sm90a_dense_bshd_attn_fwd static-inline host guard probe
@@ -727,9 +730,11 @@
          (w4e-o (sh/path-join ptx-dir "rt_w4e_metal_ffi_leaves.o"))
          (w10-o (sh/path-join ptx-dir "rt_w10_wgmma_leaves.o"))
          (ok-w4e (build-fs-leaf! root "build W4E metal/ffi leaf for dense_bshd probe"
-                                 "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln" "xa-w4e-metal-ffi-leaves-src" w4e-o))
+                                 "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln"
+                                 "xa-w4e-metal-ffi-leaves-src" w4e-o nil))
          (ok-w10 (build-fs-leaf! root "build W10 wgmma leaf for dense_bshd probe"
-                                 "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" w10-o))
+                                 "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" w10-o
+                                 (list "--allow-fp-simd")))
          (inc-ml (if in-ext "-I." "-Iext/ml"))
          (cppf (env-flags "WGMMA_CPPFLAGS"))
          (cf (let ((e (env-flags "WGMMA_CFLAGS"))) (if (null e) (list "-O2") e)))

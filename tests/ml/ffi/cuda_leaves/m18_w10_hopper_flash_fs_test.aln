@@ -1,15 +1,15 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w10_hopper_flash_fs_test.aln
 ;;; Comprehensive 4-gate freestanding leaf certification test for Wave 10-Hopper-Flash:
-;;;   - ext/ml/kernels/rt_w10_wgmma_leaves.aln     (16 GLOBAL HIDDEN w10_wg_* exports)
+;;;   - ext/ml/kernels/rt_w10_wgmma_leaves.aln     (14 GLOBAL HIDDEN w10_wg_* exports)
 ;;;   - ext/ml/kernels/rt_w10_flash_leaves.aln     (25 GLOBAL HIDDEN w10_fl_* exports)
 ;;;   - ext/ml/kernels/rt_w10_paged_mla_leaves.aln (24 GLOBAL HIDDEN w10_pm_* exports)
-;;; Total: 65 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
+;;; Total: 63 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
 ;;;   Gate 1: Fail-closed #error guards on all 7 consumer headers without W10 macro + prior-wave precedence.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) Pure-Alien binary
-;;;           object audit (exact 65 symset, 0 UND, 0 relocs, 0 B .data/.bss, STV_HIDDEN /
+;;;           object audit (exact 63 symset, 0 UND, 0 relocs, 0 B .data/.bss, STV_HIDDEN /
 ;;;           N_PEXT), zero dead exports across all 7 headers, zero .so dynamic symbol leaks.
-;;;   Gate 3: Direct 65-leaf C-ABI independent bit-pattern oracles + hostile INT64_MAX/overlap/
+;;;   Gate 3: Direct 63-leaf C-ABI independent bit-pattern oracles + hostile INT64_MAX/overlap/
 ;;;           non-mutation regressions + 512-iter canary-guarded fuzz under UBSan + Valgrind.
 ;;;   Gate 4: runtime_build w10-hopper-flash selector + live end-to-end runtime dispatch
 ;;;           (PA/DS/FA/FB128 zero-padded RPC + CPU FFI WGMMA K=258 & -0.0 bit-exactness).
@@ -24,12 +24,12 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w10_hopper_flash_fs_test FAIL: " msg))))
 
-;; Exact list of the 16 exported w10_wg_* symbols in rt_w10_wgmma_leaves.aln.
+;; Exact list of the 14 exported w10_wg_* symbols in rt_w10_wgmma_leaves.aln.
 (def- w10-wg-syms () -> (list str)
   (list "w10_wg_init_gate" "w10_wg_kernel_sym" "w10_wg_pack_tma_qkv3d" "w10_wg_pack_tma_ggemm"
-        "w10_wg_prep_dispatch" "w10_wg_sid_partition" "w10_wg_unpack_row_f32" "w10_wg_pack_row_f32"
-        "w10_wg_zero_row" "w10_wg_attn_cpu_plan" "w10_wg_attn_seq_plan" "w10_wg_attn_causal_klim"
-        "w10_wg_ggemm_group_plan" "w10_wg_ffi_capture_action" "w10_wg_ffi_err_class" "w10_wg_ffi_sub_ptr"))
+        "w10_wg_prep_dispatch" "w10_wg_sid_partition" "w10_wg_attn_cpu_plan"
+        "w10_wg_attn_seq_prep" "w10_wg_attn_seq_cpu" "w10_wg_grouped_gemm_cpu"
+        "w10_wg_ffi_capture_action" "w10_wg_ffi_err_class" "w10_wg_ffi_sub_ptr" "w10_wg_ffi_op_spec"))
 
 ;; Exact list of the 25 exported w10_fl_* symbols in rt_w10_flash_leaves.aln.
 (def- w10-fl-syms () -> (list str)
@@ -277,10 +277,12 @@
          (comp (find-tool "alien-compiler"))
          (vf (find-tool "alien-ir-verify"))
          (out-o (sh/path-join tmp out-name))
-         (base (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                     "--src" src "--quoted-def" "auto" "--visibility" "hidden"
-                     "--target" tgt "--format" fmt "--out" out-o
-                     "--alien" al "--compiler" comp "--verifier" vf))
+         (fp-f (if (s/contains src "rt_w10_wgmma_leaves.aln") (list "--allow-fp-simd") nil))
+         (base (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                             "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                             "--target" tgt "--format" fmt "--out" out-o
+                             "--alien" al "--compiler" comp "--verifier" vf)
+                       fp-f))
          (argv (if (equal fmt "macho64") (append base (list "--platform" "macos" "--minos" "14.0")) base))
          (r (sh/exec-cmd argv "")))
     (chk! (cat "build " out-name " (" tgt "/" fmt "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
@@ -344,9 +346,9 @@
     (audit-macho64-obj! fl-m fl-s)
     (audit-macho64-obj! pm-m pm-s)
     (print (cat "[OK] Gate 2a: Dual-target ELF64 (STV_HIDDEN) + Mach-O64 (N_PEXT) audit passed "
-                "(65/65 syms, 0 UND, 0 relocs, 0 B .data/.bss)"))
+                "(63/63 syms, 0 UND, 0 relocs, 0 B .data/.bss)"))
     (assert-no-dead-exports! all-s (read-live-caller-body (w10-headers) nil))
-    (print "[OK] Gate 2b: Zero dead exports across all 7 headers (65/65 live C callers)")
+    (print "[OK] Gate 2b: Zero dead exports across all 7 headers (63/63 live C callers)")
     (let* ((os-s (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
            (ar-s (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
            (is-mac (equal os-s "Darwin"))
@@ -373,7 +375,7 @@
                       (build-leaf! tmp spm "w10_pm_host.o" "aarch64-none" "elf64")))
         (t (list wg-x fl-x pm-x))))))
 
-;; Gate 3 C11 header: includes, ABI-pinned structs, PRNG, and all 65 extern declarations.
+;; Gate 3 C11 header: includes, ABI-pinned structs, PRNG, and all 63 extern declarations.
 (def- g3-c-decls () -> str
   (string-join
     (list
@@ -422,16 +424,19 @@
       "extern int64_t w10_wg_pack_tma_ggemm(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w10_wg_prep_dispatch(int64_t, int64_t, int64_t, int64_t, const uint8_t *, int64_t);"
       "extern int64_t w10_wg_sid_partition(uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w10_wg_unpack_row_f32(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w10_wg_pack_row_f32(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w10_wg_zero_row(uint8_t *, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t w10_wg_attn_cpu_plan(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t w10_wg_attn_seq_plan(int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w10_wg_attn_causal_klim(int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t w10_wg_ggemm_group_plan(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w10_wg_attn_seq_prep(const uint8_t *, int64_t, const uint8_t *, int64_t,"
+      "  int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w10_wg_attn_seq_cpu(const uint8_t *, int64_t, const uint8_t *, int64_t,"
+      "  const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t,"
+      "  uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w10_wg_grouped_gemm_cpu(const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t,"
+      "  const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,"
+      "  const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t w10_wg_ffi_capture_action(int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t w10_wg_ffi_err_class(int64_t, int64_t);"
       "extern int64_t w10_wg_ffi_sub_ptr(int64_t, int64_t, int64_t);"
+      "extern int64_t w10_wg_ffi_op_spec(int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t w10_fl_fa4_prepare_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w10_fl_fa4_pack_launch_req(const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t w10_fl_fa4_tmap_batch(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
@@ -486,7 +491,7 @@
       "extern int64_t w10_pm_ds_classify_verb(const uint8_t *, int64_t, int64_t);")
     "\n"))
 
-;; Gate 3 C11 tests for all 16 w10_wg_* WGMMA & FFI leaves (normal, edge, and hostile cases).
+;; Gate 3 C11 tests for all 14 w10_wg_* WGMMA & FFI leaves (normal, edge, and hostile cases).
 (def- g3-c-test-wg () -> str
   (string-join
     (list
@@ -520,33 +525,41 @@
       "  assert(w10_wg_sid_partition((uint8_t *)tbl, sizeof(tbl), 5, 16, 10) == 2);"
       "  assert(tbl[0][0] != 10 && tbl[1][0] != 10 && tbl[2][0] == 10 && tbl[3][0] == 10 && tbl[4][0] == 10);"
       "  assert(w10_wg_sid_partition(NULL, 16, 1, 16, 10) == -1 && w10_wg_sid_partition((uint8_t *)tbl, sizeof(tbl), 0, 16, 10) == 0);"
-      "  uint8_t e4[256], e4_rt[256]; uint32_t f32b[256], f32_out[256]; uint16_t bf16b[256];"
-      "  for (int i = 0; i < 256; ++i) e4[i] = (uint8_t)i;"
-      "  assert(w10_wg_unpack_row_f32(e4, 256, 0, 256, 1, (uint8_t *)f32b, sizeof(f32b)) == 0);"
-      "  assert(f32b[0x00] == 0x00000000U && f32b[0x80] == 0x80000000U && f32b[0x38] == 0x3f800000U);"
-      "  assert(f32b[0x40] == 0x40000000U && f32b[0x7e] == 0x43e00000U && f32b[0x01] == 0x3b000000U && f32b[0x02] == 0x3b800000U && (f32b[0x7f] & 0x7f800000U) == 0x7f800000U);"
-      "  assert(w10_wg_pack_row_f32((const uint8_t *)f32b, sizeof(f32b), e4_rt, 256, 0, 256, 1) == 0);"
-      "  for (int i = 0; i < 256; ++i) if ((i & 0x7f) != 0x7f) assert(e4_rt[i] == e4[i]); else assert((e4_rt[i] & 0x7f) == 0x7f);"
-      "  uint32_t bf_in[4] = {0x3f800000U, 0x3f808000U, 0x3f818000U, 0x80000000U};"
-      "  assert(w10_wg_pack_row_f32((const uint8_t *)bf_in, sizeof(bf_in), (uint8_t *)bf16b, sizeof(bf16b), 0, 4, 0) == 0);"
-      "  assert(bf16b[0] == 0x3f80U && bf16b[1] == 0x3f80U && bf16b[2] == 0x3f82U && bf16b[3] == 0x8000U);"
-      "  assert(w10_wg_unpack_row_f32((const uint8_t *)bf16b, sizeof(bf16b), 0, 4, 0, (uint8_t *)f32_out, sizeof(f32_out)) == 0);"
-      "  assert(f32_out[0] == 0x3f800000U && f32_out[1] == 0x3f800000U && f32_out[2] == 0x3f820000U && f32_out[3] == 0x80000000U);"
-      "  assert(w10_wg_pack_row_f32((const uint8_t *)bf_in, sizeof(bf_in), (uint8_t *)f32_out, sizeof(f32_out), 0, 4, 2) == 0);"
-      "  assert(memcmp(bf_in, f32_out, sizeof(bf_in)) == 0);"
-      "  uint16_t ov[4] = {0x3f80U, 0x4000U, 0, 0};"
-      "  assert(w10_wg_unpack_row_f32((const uint8_t *)ov, sizeof(ov), 0, 2, 0, (uint8_t *)ov, sizeof(ov)) == -1 && ov[0] == 0x3f80U && ov[1] == 0x4000U);"
-      "  assert(w10_wg_pack_row_f32((const uint8_t *)f32b, sizeof(f32b), (uint8_t *)f32b, sizeof(f32b), 0, 4, 2) == -1);"
-      "  assert(w10_wg_zero_row((uint8_t *)bf16b, sizeof(bf16b), 2, 10, 0) == 0 && bf16b[2] == 0 && bf16b[11] == 0);"
-      "  assert(w10_wg_zero_row(NULL, 16, 0, 4, 0) == -1 && w10_wg_unpack_row_f32(e4, 256, INT64_MAX, 2, 1, (uint8_t *)f32b, sizeof(f32b)) == -1);"
       "  WgAttnPlan ap; assert(w10_wg_attn_cpu_plan(2, 16, 10, 8, 2, 128, 1, 64, (uint8_t *)&ap, sizeof(ap)) == 0);"
       "  assert(ap.causal == 1 && ap.hstu == 0 && ap.gqa == 4 && ap.mqg == 64 && ap.sc_b == 512 && ap.qs == 1024 && ap.kvs == 256);"
       "  assert(w10_wg_attn_cpu_plan(0, 0, 0, 8, 2, 128, 0, 0, (uint8_t *)&ap, sizeof(ap)) == 1);"
       "  assert(w10_wg_attn_cpu_plan(2, 16, 10, 8, 2, 128, 0, INT64_MAX / 4, (uint8_t *)&ap, sizeof(ap)) == -2);"
-      "  assert(w10_wg_attn_seq_plan(4, 14, 0, 20, 64) == 10 && w10_wg_attn_seq_plan(10, 4, 0, 8, 64) == -1);"
-      "  assert(w10_wg_attn_causal_klim(0, 4, 8, 1) == 5 && w10_wg_attn_causal_klim(3, 4, 8, 1) == 8 && w10_wg_attn_causal_klim(0, 4, 8, 0) == 8);"
-      "  uint64_t gb[2]; assert(w10_wg_ggemm_group_plan(3, 8, 16, 32, 64, 128, (uint8_t *)gb, sizeof(gb)) == 1 && gb[0] == 24576 && gb[1] == 384);"
-      "  assert(w10_wg_ggemm_group_plan(0, 4, 4, 32, 64, 128, (uint8_t *)gb, sizeof(gb)) == 0 && w10_wg_ggemm_group_plan(0, 4, 40, 32, 64, 128, (uint8_t *)gb, sizeof(gb)) == -1);"
+      "  uint8_t ad[128] = {0}, cfg[128] = {0}; uint64_t hs[7] = {0}, meta[8] = {0};"
+      "  for (int i = 0; i < 7; ++i) { uint64_t h = (uint64_t)(i + 11); memcpy(ad + i * 8, &h, 8); }"
+      "  int64_t b1 = 1, tq1 = 1, tk1 = 1, mq1 = 1, h1 = 1, hkv1 = 1;"
+      "  int32_t d64 = 64; uint32_t m0 = 0; float sc1 = 1.0f;"
+      "  memcpy(ad + 56, &b1, 8); memcpy(ad + 64, &tq1, 8); memcpy(ad + 72, &tk1, 8); memcpy(ad + 80, &mq1, 8);"
+      "  memcpy(ad + 88, &h1, 8); memcpy(ad + 96, &hkv1, 8); memcpy(ad + 104, &d64, 4); memcpy(ad + 108, &m0, 4);"
+      "  memcpy(ad + 112, &sc1, 4); memcpy(ad + 116, &sc1, 4);"
+      "  assert(w10_wg_ffi_op_spec(0, ad, sizeof(ad), (uint8_t *)hs, sizeof(hs), (uint8_t *)meta, sizeof(meta)) == 0);"
+      "  assert(hs[0] == 11 && hs[6] == 17 && meta[0] == 7 && meta[1] == 63 && meta[2] == 96);"
+      "  assert(meta[5] == 1 && meta[7] == 6);"
+      "  assert(w10_wg_ffi_op_spec(1, ad, 96, (uint8_t *)hs, sizeof(hs), (uint8_t *)meta, sizeof(meta)) == 0);"
+      "  assert(meta[0] == 6 && meta[1] == 39 && meta[7] == 3);"
+      "  assert(w10_wg_ffi_op_spec(2, ad, sizeof(ad), (uint8_t *)hs, sizeof(hs), (uint8_t *)meta, sizeof(meta)) == -1);"
+      "  assert(meta[0] == 0);"
+      "  assert(w10_wg_attn_cpu_plan(1, 1, 1, 1, 1, 64, 0, 1, (uint8_t *)&ap, sizeof(ap)) == 0);"
+      "  int32_t cu[2] = {0, 1};"
+      "  assert(w10_wg_attn_seq_prep(ad, sizeof(ad), (const uint8_t *)&ap, sizeof(ap), 0, 1, 0, 1, 0, cfg, 128) == 1);"
+      "  uint16_t q64[64] = {0}, k64[64] = {0}, v64[64] = {0}, o64[64] = {0};"
+      "  q64[0] = 0x3f80; k64[0] = 0x3f80; v64[0] = 0x4000;"
+      "  float lse1[1] = {0}; double sc_b[4] = {0}, acc_b[256] = {0};"
+      "  assert(w10_wg_attn_seq_cpu(cfg, sizeof(cfg), (const uint8_t *)q64, sizeof(q64), (const uint8_t *)k64,"
+      "    sizeof(k64), (const uint8_t *)v64, sizeof(v64), (uint8_t *)o64, sizeof(o64), (uint8_t *)lse1,"
+      "    sizeof(lse1), (uint8_t *)sc_b, sizeof(sc_b), (uint8_t *)acc_b, sizeof(acc_b)) == 0);"
+      "  assert(o64[0] == 0x4000 && fabsf(lse1[0] - 1.0f) < 1e-5f);"
+      "  uint8_t gd[96] = {0}; int64_t g1 = 1, tm1 = 1, k1 = 2, n1 = 2; float oinv = 1.0f; uint32_t ep0 = 0;"
+      "  memcpy(gd + 48, &g1, 8); memcpy(gd + 56, &tm1, 8); memcpy(gd + 64, &k1, 8); memcpy(gd + 72, &n1, 8);"
+      "  memcpy(gd + 80, &sc1, 4); memcpy(gd + 84, &oinv, 4); memcpy(gd + 88, &ep0, 4);"
+      "  uint16_t gx[2] = {0x3f80, 0x4000}, gw[4] = {0x3f80, 0x3f80, 0x4000, 0x3f80}, go[2] = {0};"
+      "  assert(w10_wg_grouped_gemm_cpu(gd, sizeof(gd), 0, (const uint8_t *)gx, sizeof(gx), (const uint8_t *)gw,"
+      "    sizeof(gw), (const uint8_t *)cu, sizeof(cu), NULL, 0, NULL, 0, (uint8_t *)go, sizeof(go)) == 0);"
+      "  assert(go[0] == 0x4040 && go[1] == 0x4080);"
       "  assert(w10_wg_ffi_capture_action(0, 1, 1, 0) == 0 && w10_wg_ffi_capture_action(1, -1, 0, 1) == -1);"
       "  assert(w10_wg_ffi_capture_action(1, 1, 1, 1) == -2 && w10_wg_ffi_capture_action(1, 1, 0, 1) == 1 && w10_wg_ffi_capture_action(1, 0, 0, 0) == -3);"
       "  assert(w10_wg_ffi_err_class(0, 6) == 2 && w10_wg_ffi_err_class(1, 4) == 3 && w10_wg_ffi_err_class(1, 11) == 1 && w10_wg_ffi_err_class(2, 5) == 2 && w10_wg_ffi_err_class(3, 14) == 1 && w10_wg_ffi_err_class(4, 1) == -1);"
@@ -785,7 +798,7 @@
       "}")
     "\n"))
 
-;; Gate 3 C11 deterministic randomized hostile fuzzing across all 65 leaves with canary guards + main().
+;; Gate 3 C11 deterministic randomized hostile fuzzing across all 63 leaves with canary guards + main().
 (def- g3-c-fuzz-main () -> str
   (string-join
     (list
@@ -805,16 +818,14 @@
       "    sink ^= w10_wg_pack_tma_ggemm(v0 & 3, (v1 & 1) ? 64 : 128, v2 & 63, v3 & 255, v0 & 255, v1 & 255, po, lo);"
       "    sink ^= w10_wg_prep_dispatch(v0 & 7, v1, v2, v3, pa, la);"
       "    sink ^= w10_wg_sid_partition(po, lo, (v0 & 15) - 2, (v1 & 31) + 4, v2);"
-      "    sink ^= w10_wg_unpack_row_f32(pa, la, v0 & 31, v1 & 31, v2 & 3, po, lo);"
-      "    sink ^= w10_wg_pack_row_f32(pa, la, po, lo, v0 & 31, v1 & 31, v2 & 3);"
-      "    sink ^= w10_wg_zero_row(po, lo, v0 & 31, v1 & 31, v2 & 3);"
       "    sink ^= w10_wg_attn_cpu_plan(v0 & 7, v1 & 63, v2 & 63, v3 & 15, (v0 >> 4) & 15, (v1 & 7) * 32, v2 & 7, v3, po, lo);"
-      "    sink ^= w10_wg_attn_seq_plan(v0, v1, v2, v3, v0 ^ v1);"
-      "    sink ^= w10_wg_attn_causal_klim(v0, v1, v2, v3 & 1);"
-      "    sink ^= w10_wg_ggemm_group_plan(v0, v1, v2, v3, v0 & 127, v1 & 127, po, lo);"
+      "    sink ^= w10_wg_attn_seq_prep(pa, la, pb, lb, v0 & 7, v1 & 7, v2 & 7, v3 & 7, v0 & 511, po, lo);"
+      "    sink ^= w10_wg_attn_seq_cpu(pa, la, pb, lb, pa, la, pb, lb, po, lo, po, lo, po, lo, po, lo);"
+      "    sink ^= w10_wg_grouped_gemm_cpu(pa, la, v0 & 65535, pa, la, pb, lb, pa, la, pb, lb, pa, la, po, lo);"
       "    sink ^= w10_wg_ffi_capture_action(v0 & 1, (v1 % 3) - 1, v2 & 1, v3 & 1);"
       "    sink ^= w10_wg_ffi_err_class((v0 & 7) - 1, v1 & 31);"
       "    sink ^= w10_wg_ffi_sub_ptr(v0 & 1, v1, v2);"
+      "    sink ^= w10_wg_ffi_op_spec((v0 & 3) - 1, pa, la, po, lo, po, lo);"
       "    sink ^= w10_fl_fa4_prepare_plan(pa, la, v0 & 15, (int32_t)v1, v2, v3 & 1, po, lo);"
       "    sink ^= w10_fl_fa4_pack_launch_req(pa, la, po, lo);"
       "    sink ^= w10_fl_fa4_tmap_batch(pa, la, v0 & 7, v1 & 3, po, lo);"
@@ -872,19 +883,19 @@
       "}"
       "int main(void) {"
       "  test_wg_all(); test_fl_all(); test_pm_all(); fuzz_hostile_all();"
-      "  puts(\"W10_65_LEAF_C11_OK\"); return 0;"
+      "  puts(\"W10_63_LEAF_C11_OK\"); return 0;"
       "}")
     "\n"))
 
-;; Gate 3: compiles and executes the 65-leaf C11 oracle + hostile fuzz harness under UBSan + Valgrind.
+;; Gate 3: compiles and executes the 63-leaf C11 oracle + hostile fuzz harness under UBSan + Valgrind.
 (def- gate3-parity-fuzz-valgrind! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
-  (let* ((csrc (sh/path-join tmp "w10_65_leaf_test.c"))
+  (let* ((csrc (sh/path-join tmp "w10_63_leaf_test.c"))
          (_w (write-file csrc (cat (g3-c-decls) "\n" (g3-c-test-wg) "\n" (g3-c-test-fl) "\n"
                                    (g3-c-test-pm) "\n" (g3-c-fuzz-main) "\n")))
          (clang (sh/which "clang"))
          (vg (sh/which "valgrind"))
          (uc (if (stringp clang) (str clang) cc))
-         (uexe (sh/path-join tmp "w10_65_ubsan"))
+         (uexe (sh/path-join tmp "w10_63_ubsan"))
          (uflags (if (stringp clang)
                    (list uc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                          "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc)
@@ -893,19 +904,19 @@
          (_uck (chk! (cat "Gate 3 compile failed: " (at ucr 2)) (fx= (at ucr 0) 0)))
          (urr (sh/exec-cmd (list uexe) "")))
     (chk! (cat "Gate 3 run failed: " (at urr 1) (at urr 2))
-          (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W10_65_LEAF_C11_OK")))
+          (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W10_63_LEAF_C11_OK")))
     (print (if (stringp clang)
-             "[OK] Gate 3a: Clang trapping UBSan 65-leaf oracles + 512-iter canary fuzz passed"
-             "[OK] Gate 3a: C11 65-leaf oracles + 512-iter canary fuzz passed (clang absent)"))
+             "[OK] Gate 3a: Clang trapping UBSan 63-leaf oracles + 512-iter canary fuzz passed"
+             "[OK] Gate 3a: C11 63-leaf oracles + 512-iter canary fuzz passed (clang absent)"))
     (if (stringp vg)
-      (let* ((vexe (sh/path-join tmp "w10_65_vg"))
+      (let* ((vexe (sh/path-join tmp "w10_63_vg"))
              (vcr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc)
                                        objs (list "-o" vexe "-lm")) ""))
              (_vck (chk! (cat "Gate 3 valgrind binary compile failed: " (at vcr 2)) (fx= (at vcr 0) 0)))
              (vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" vexe) "")))
         (chk! (cat "Gate 3 Valgrind Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 1) (at vr 2))
-              (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W10_65_LEAF_C11_OK")))
-        (print "[OK] Gate 3b: Valgrind Memcheck passed (0 errors, 0 leaks across all 65 leaves)"))
+              (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W10_63_LEAF_C11_OK")))
+        (print "[OK] Gate 3b: Valgrind Memcheck passed (0 errors, 0 leaks across all 63 leaves)"))
       (print "[SKIP] Gate 3b: valgrind not installed"))
     t))
 

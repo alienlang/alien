@@ -108,6 +108,18 @@ extern int64_t w4d_fp8_validate_desc(const uint8_t *desc, int64_t dlen, uint8_t 
 extern int64_t w4d_fp8_validate_slots(const uint8_t *desc, int64_t dlen, const uint8_t *slots, int64_t slen,
                                       const uint8_t *plan, int64_t plen);
 extern int64_t w4d_fp8_err_is_oom(const uint8_t *msg, int64_t mlen);
+extern int64_t w4d_fp8_max_nan_f32_bits(int64_t a, int64_t b);
+extern int64_t w4d_fp8_prepare_check(int64_t scratch_bytes, int64_t max_bytes);
+extern int64_t w4d_fp8_enter_action(int64_t is_cuda, int64_t cap_st, int64_t forbid_cap, int64_t async_ok);
+extern int64_t w4d_fp8_classify_err(int64_t kind, int64_t code, const uint8_t *msg, int64_t mlen);
+extern int64_t w4d_fp8_pack_gemm_desc(const uint8_t *desc, int64_t dlen, const uint8_t *slots, int64_t slen,
+                                      const uint8_t *plan, int64_t plen, uint8_t *out, int64_t olen);
+extern int64_t w4d_fp8_cpu_row_cfg(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                                   const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                                   int64_t, uint8_t *, int64_t);
+extern int64_t w4d_fp8_cpu_gemm_row(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                                    const uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t,
+                                    const uint8_t *, int64_t, uint8_t *, int64_t);
 #endif
 
 /* -------------------------------------------------------------------------
@@ -184,144 +196,66 @@ static int32_t ffi_fp8_lt_ensure_engine(RtState *st, bool capturing, RtFp8LtEngi
     }
     char errbuf[256] = {0};
     if (!rt_fp8_lt_engine_init(st, eng, errbuf, sizeof(errbuf))) {
-        bool no_lt = strstr(errbuf, "libcublasLt unavailable") != NULL ||
-                     strstr(errbuf, "could not load cuBLASLt") != NULL ||
-                     strstr(errbuf, "missing cuBLASLt symbol") != NULL;
-        return ffi_fail(no_lt ? RT_FFI_E_UNSUPPORTED : RT_FFI_E_CUDA,
-                        "%s %s", no_lt ? "ERR_UNSUPPORTED" : "ERR_CUDA",
-                        errbuf[0] ? errbuf : "fp8_lt engine init failed");
+        bool no_lt = w4d_fp8_classify_err(1, 0, (const uint8_t *)errbuf, (int64_t)strlen(errbuf)) != 0;
+        return ffi_fail(no_lt ? RT_FFI_E_UNSUPPORTED : RT_FFI_E_CUDA, "%s %s",
+                        no_lt ? "ERR_UNSUPPORTED" : "ERR_CUDA", errbuf[0] ? errbuf : "fp8_lt engine init failed");
     }
     *out_eng = eng;
     return RT_FFI_OK;
 }
 
-/* -------------------------------------------------------------------------
- * Bit-exact OFP8 (E4M3FN & E5M2) codecs and scalar helpers for CPU reference
- * ------------------------------------------------------------------------- */
-
-static inline float ffi_fp8_lt_load_elem(const void *ptr, int64_t idx, uint32_t dt) {
-    switch (dt) {
-        case RT_FFI_FP8_DT_E4M3: return ffi_ofp8_e4m3_to_f32(((const uint8_t *)ptr)[idx]);
-        case RT_FFI_FP8_DT_E5M2: return rt_f16_to_f32((uint16_t)((uint32_t)((const uint8_t *)ptr)[idx] << 8));
-        case RT_FFI_FP8_DT_BF16: return rt_bf16_to_f32(((const uint16_t *)ptr)[idx]);
-        case RT_FFI_FP8_DT_FP16: return rt_f16_to_f32(((const uint16_t *)ptr)[idx]);
-        case RT_FFI_FP8_DT_F32:  return ((const float *)ptr)[idx];
-        default:                 return 0.0f;
+static int32_t ffi_fp8_lt_enter(RtFfiState *handle, bool forbid_cap, const char *op,
+                                RtState **out_st, bool *out_capturing) {
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    if ((rc = ffi_check_poison(st)) != RT_FFI_OK) return ffi_leave(rc);
+    int cap_st = st->is_cuda ? rt_cuda_capture_state(st) : 0;
+    int64_t async_ok = (st->is_cuda && cap_st == 0) ? (ffi_join_async_if_pending(st) ? 1 : 0) : 1;
+    int64_t act = w4d_fp8_enter_action(st->is_cuda ? 1 : 0, (int64_t)cap_st, forbid_cap ? 1 : 0, async_ok);
+    if (act == -1) {
+        st->poisoned = true;
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED CUDA stream query failed %s %s",
+                                  forbid_cap ? "in" : "before", op));
     }
-}
-
-static inline void ffi_fp8_lt_store_elem(void *ptr, int64_t idx, uint32_t dt, float val, float sc_d) {
-    switch (dt) {
-        case RT_FFI_FP8_DT_E4M3: ((uint8_t *)ptr)[idx] = ffi_swish_ln_f32_to_e4m3(val * sc_d); break;
-        case RT_FFI_FP8_DT_E5M2: ((uint8_t *)ptr)[idx] = ffi_swish_ln_f32_to_e5m2(val * sc_d); break;
-        case RT_FFI_FP8_DT_BF16: ((uint16_t *)ptr)[idx] = rt_f32_to_bf16(val); break;
-        case RT_FFI_FP8_DT_FP16: ((uint16_t *)ptr)[idx] = rt_f32_to_f16(val); break;
-        case RT_FFI_FP8_DT_F32:  ((float *)ptr)[idx] = val; break;
-        default: break;
+    if (act == -2) {
+        return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED,
+                                  "ERR_CAPTURE alien_ml_ffi_%s must be called before CUDA Graph capture", op));
     }
-}
-
-static inline double ffi_fp8_lt_apply_act(double v, uint32_t epilogue) {
-    uint32_t act = epilogue >> 1; /* 0=NONE, 1=RELU, 2=GELU, 3=SILU */
-    if (act == 0u || isnan(v)) return v;
-    if (act == 1u) {
-        return v < 0.0 ? 0.0 : v;
+    if (act == -3) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before %s", op));
     }
-    if (act == 2u) {
-        /* Matches cuBLASLt / F.gelu(..., approximate="tanh") and PTX post-epilogue. */
-        if (v < -12.0) return 0.0;
-        if (v > 12.0) return v;
-        double u = 0.7978845608028654 * (v + 0.044715 * v * v * v);
-        return 0.5 * v * (1.0 + tanh(u));
-    }
-    /* SILU: x * sigmoid(x), returning +0.0 for v < -88 (IEEE-safe against -Inf * 0 = NaN and -0.0). */
-    if (v < -88.0) return 0.0;
-    if (v >= 0.0) return v / (1.0 + exp(-v));
-    double e = exp(v);
-    return v * (e / (1.0 + e));
-}
-
-static inline float ffi_fp8_lt_max_nan_f32(float a, float b) {
-    if (isnan(a) || isnan(b)) return NAN;
-    return a >= b ? a : b;
-}
-
-/* Reuses ffi_swish_ln_invalidate_writes from rt_ffi_swish_ln.h. */
-
-/* -------------------------------------------------------------------------
- * Exact Double-Precision CPU Reference Implementation
- * ------------------------------------------------------------------------- */
-
-static int32_t ffi_fp8_lt_gemm_cpu(const RtSlot *sa, const RtSlot *sb, const RtSlot *sc, RtSlot *sd,
-                                   const RtSlot *sbias, const RtSlot *ssca, const RtSlot *sscb,
-                                   const RtSlot *sscc, const RtSlot *sscd,
-                                   RtSlot *samax, RtSlot *sramax,
-                                   const RtFfiFp8LtGemmDesc *desc) {
-    const int64_t M = desc->M;
-    const int64_t N = desc->N;
-    const int64_t K = desc->K;
-    const bool trans_a = (desc->trans_a != 0u);
-    const bool trans_b = (desc->trans_b != 0u);
-    const bool d_is_fp8 = (desc->d_dtype == RT_FFI_FP8_DT_E4M3 || desc->d_dtype == RT_FFI_FP8_DT_E5M2);
-    const bool has_bias = rt_fp8_epi_has_bias((RtFp8Epilogue)desc->epilogue);
-    const bool has_c = (desc->beta != 0.0f && sc != NULL);
-
-    const float *sca_p = ssca ? (const float *)ssca->host_ptr : NULL;
-    const float *scb_p = sscb ? (const float *)sscb->host_ptr : NULL;
-    const float sc_c = (d_is_fp8 && has_c && sscc != NULL) ? ((const float *)sscc->host_ptr)[0] : 1.0f;
-    const float sc_d = (d_is_fp8 && sscd != NULL) ? ((const float *)sscd->host_ptr)[0] : 1.0f;
-
-    double tensor_mul = (double)desc->alpha;
-    if (desc->scale_mode == RT_FFI_FP8_SCALE_TENSOR) {
-        if (sca_p) tensor_mul *= (double)sca_p[0];
-        if (scb_p) tensor_mul *= (double)scb_p[0];
-    }
-
-    float global_amax = 0.0f;
-    for (int64_t r = 0; r < M; ++r) {
-        double row_mul = tensor_mul;
-        if (desc->scale_mode == RT_FFI_FP8_SCALE_ROWWISE && sca_p) {
-            row_mul *= (double)sca_p[r];
-        }
-        float row_amax = 0.0f;
-        for (int64_t c = 0; c < N; ++c) {
-            double acc = 0.0;
-            for (int64_t p = 0; p < K; ++p) {
-                int64_t a_idx = trans_a ? (p * M + r) : (r * K + p);
-                int64_t b_idx = trans_b ? (c * K + p) : (p * N + c);
-                double av = (double)ffi_fp8_lt_load_elem(sa->host_ptr, a_idx, desc->a_dtype);
-                double bv = (double)ffi_fp8_lt_load_elem(sb->host_ptr, b_idx, desc->b_dtype);
-                acc += av * bv;
-            }
-            double v = acc * row_mul;
-            if (desc->scale_mode == RT_FFI_FP8_SCALE_ROWWISE && scb_p) {
-                v *= (double)scb_p[c];
-            }
-            int64_t out_idx = r * N + c;
-            if (has_c) {
-                double cv = (double)ffi_fp8_lt_load_elem(sc->host_ptr, out_idx, desc->d_dtype);
-                if (d_is_fp8) cv *= (double)sc_c;
-                v += (double)desc->beta * cv;
-            }
-            if (has_bias && sbias != NULL) {
-                v += (double)ffi_fp8_lt_load_elem(sbias->host_ptr, c, desc->bias_dtype);
-            }
-            v = ffi_fp8_lt_apply_act(v, desc->epilogue);
-            float vf = (float)v;
-            float abs_v = isnan(vf) ? NAN : fabsf(vf);
-            row_amax = ffi_fp8_lt_max_nan_f32(row_amax, abs_v);
-            ffi_fp8_lt_store_elem(sd->host_ptr, out_idx, desc->d_dtype, vf, sc_d);
-        }
-        if (sramax != NULL) {
-            ((float *)sramax->host_ptr)[r] = row_amax;
-        }
-        global_amax = ffi_fp8_lt_max_nan_f32(global_amax, row_amax);
-    }
-    if (samax != NULL) {
-        ((float *)samax->host_ptr)[0] = global_amax;
-    }
+    *out_st = st;
+    if (out_capturing) *out_capturing = (act == 1);
     return RT_FFI_OK;
 }
+
+/* Double-precision CPU reference wrapper (FP64 GEMM + epilogues + amax in w4d_fp8_cpu_row_cfg/gemm_row). */
+/* Reuses ffi_swish_ln_invalidate_writes from rt_ffi_swish_ln.h. */
+
+#define FP8_SL_R(s) ((s) ? (const uint8_t *)(s)->host_ptr : NULL), ((s) ? (int64_t)(s)->nbytes : 0)
+#define FP8_SL_W(s) ((s) ? (uint8_t *)(s)->host_ptr : NULL), ((s) ? (int64_t)(s)->nbytes : 0)
+
+static int32_t ffi_fp8_lt_gemm_cpu(RtSlot *const *s, const RtFfiFp8LtGemmDesc *desc, const W4dFp8Plan *pl) {
+    uint32_t g_amax = 0u;
+    for (int64_t r = 0; r < desc->M; ++r) {
+        uint8_t cfg[96];
+        uint32_t r_amax = 0u;
+        if (w4d_fp8_cpu_row_cfg((const uint8_t *)desc, (int64_t)sizeof(*desc), (const uint8_t *)pl,
+                                (int64_t)sizeof(*pl), FP8_SL_R(s[5]), FP8_SL_R(s[6]), FP8_SL_R(s[7]), FP8_SL_R(s[8]),
+                                r, cfg, (int64_t)sizeof(cfg)) != 0 ||
+            w4d_fp8_cpu_gemm_row(cfg, (int64_t)sizeof(cfg), FP8_SL_R(s[0]), FP8_SL_R(s[1]), FP8_SL_R(s[2]),
+                                 FP8_SL_W(s[3]), FP8_SL_R(s[4]), FP8_SL_R(s[6]), (uint8_t *)&r_amax, 4) != 0) {
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt_gemm_ex CPU bounds error");
+        }
+        if (s[10] != NULL) memcpy((uint8_t *)s[10]->host_ptr + (size_t)r * 4u, &r_amax, 4u);
+        g_amax = (uint32_t)w4d_fp8_max_nan_f32_bits((int64_t)g_amax, (int64_t)r_amax);
+    }
+    if (s[9] != NULL) memcpy(s[9]->host_ptr, &g_amax, 4u);
+    return RT_FFI_OK;
+}
+#undef FP8_SL_R
+#undef FP8_SL_W
 
 /* -------------------------------------------------------------------------
  * Public C ABI Entry Points
@@ -335,48 +269,24 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_prepare(RtFfiState *handle, int64_t scrat
     (void)scratch_bytes;
     return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED fp8_lt_prepare requires -DALIEN_ML_HAVE_W4D_LEAVES");
 #else
-    if (scratch_bytes < 0) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt_prepare negative scratch_bytes");
-    }
-    if ((uint64_t)scratch_bytes > SIZE_MAX) {
-        return ffi_fail(RT_FFI_E_OOM, "ERR_OOM fp8_lt_prepare scratch_bytes exceeds address space");
-    }
+    int64_t prc = w4d_fp8_prepare_check(scratch_bytes, (int64_t)SIZE_MAX);
+    if (prc == -1) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt_prepare negative scratch_bytes");
+    if (prc == -2) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM fp8_lt_prepare scratch_bytes exceeds address space");
 
     RtState *st = NULL;
-    int32_t rc = ffi_enter(handle, false, &st);
+    int32_t rc = ffi_fp8_lt_enter(handle, true, "fp8_lt_prepare", &st, NULL);
     if (rc != RT_FFI_OK) return rc;
-    rc = ffi_check_poison(st);
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
-    if (!st->is_cuda) {
-        return ffi_leave(RT_FFI_OK);
-    }
-
-    int cap_st = rt_cuda_capture_state(st);
-    if (cap_st < 0) {
-        st->poisoned = true;
-        return ffi_leave(ffi_fail(RT_FFI_E_POISONED,
-                                  "ERR_SESSION_POISONED CUDA stream query failed in fp8_lt_prepare"));
-    }
-    if (cap_st > 0) {
-        return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED,
-                                  "ERR_CAPTURE alien_ml_ffi_fp8_lt_prepare must be called before CUDA Graph capture"));
-    }
-    if (!ffi_join_async_if_pending(st)) {
-        return ffi_leave(ffi_fail(RT_FFI_E_POISONED,
-                                  "ERR_SESSION_POISONED async plan join failed before fp8_lt_prepare"));
-    }
+    if (!st->is_cuda) return ffi_leave(RT_FFI_OK);
 
     RtFp8LtEngine *eng = NULL;
     rc = ffi_fp8_lt_ensure_engine(st, false, &eng);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
 
     char errbuf[256] = {0};
-    if (!rt_fp8_lt_engine_warmup_stream(st, eng, st->cu.stream, (size_t)scratch_bytes,
-                                        errbuf, sizeof(errbuf))) {
+    if (!rt_fp8_lt_engine_warmup_stream(st, eng, st->cu.stream, (size_t)scratch_bytes, errbuf, sizeof(errbuf))) {
         bool is_oom = ffi_fp8_lt_err_is_oom(errbuf);
-        return ffi_leave(ffi_fail(is_oom ? RT_FFI_E_OOM : RT_FFI_E_CUDA,
-                                  "%s %s", is_oom ? "ERR_OOM" : "ERR_CUDA",
+        return ffi_leave(ffi_fail(is_oom ? RT_FFI_E_OOM : RT_FFI_E_CUDA, "%s %s",
+                                  is_oom ? "ERR_OOM" : "ERR_CUDA",
                                   errbuf[0] ? errbuf : "fp8_lt_prepare warmup failed"));
     }
     return ffi_leave(RT_FFI_OK);
@@ -384,9 +294,7 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_prepare(RtFfiState *handle, int64_t scrat
 }
 
 RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp8LtGemmDesc *desc) {
-    if (desc == NULL) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc");
-    }
+    if (desc == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt_gemm_ex NULL desc");
 #ifndef ALIEN_ML_HAVE_W4D_LEAVES
     (void)handle;
     return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED fp8_lt_gemm_ex requires -DALIEN_ML_HAVE_W4D_LEAVES");
@@ -396,12 +304,13 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
     int64_t drc = w4d_fp8_validate_desc((const uint8_t *)desc, (int64_t)sizeof(*desc),
                                         (uint8_t *)&pl, (int64_t)sizeof(pl));
     if (drc != 0) {
-        if (drc == -5 || drc == -6 || drc == -7 || drc == -10) {
+        int64_t dcls = w4d_fp8_classify_err(0, drc, NULL, 0);
+        if (dcls == 3) {
             return ffi_fail(RT_FFI_E_DTYPE,
                             "ERR_DTYPE fp8_lt_gemm_ex invalid dtype (%d: a=%u b=%u d=%u bias=%u)",
                             (int)drc, desc->a_dtype, desc->b_dtype, desc->d_dtype, desc->bias_dtype);
         }
-        if (drc == -3 || drc == -15) {
+        if (dcls == 2) {
             return ffi_fail(RT_FFI_E_INVAL,
                             "ERR_SHAPE fp8_lt_gemm_ex invalid dimensions or overflow (%d: M=%" PRId64 " N=%" PRId64
                             " K=%" PRId64 ")",
@@ -411,37 +320,15 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
                         "ERR_INVALID_ARG fp8_lt_gemm_ex invalid descriptor (%d: epi=%u scale_mode=%u)",
                         (int)drc, desc->epilogue, desc->scale_mode);
     }
-    bool has_bias = (pl.flags & 1u) != 0u;
 
     RtState *st = NULL;
-    int32_t rc = ffi_enter(handle, false, &st);
-    if (rc != RT_FFI_OK) return rc;
-    rc = ffi_check_poison(st);
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
     bool capturing = false;
-    if (st->is_cuda) {
-        int cap_st = rt_cuda_capture_state(st);
-        if (cap_st < 0) {
-            st->poisoned = true;
-            return ffi_leave(ffi_fail(RT_FFI_E_POISONED,
-                                      "ERR_SESSION_POISONED CUDA stream query failed before fp8_lt_gemm_ex"));
-        }
-        capturing = (cap_st > 0);
-        if (!capturing && !ffi_join_async_if_pending(st)) {
-            return ffi_leave(ffi_fail(RT_FFI_E_POISONED,
-                                      "ERR_SESSION_POISONED async plan join failed before fp8_lt_gemm_ex"));
-        }
-    }
+    int32_t rc = ffi_fp8_lt_enter(handle, false, "fp8_lt_gemm_ex", &st, &capturing);
+    if (rc != RT_FFI_OK) return rc;
 
-    enum {
-        O_A = 0, O_B, O_C, O_D, O_BIAS, O_SCA, O_SCB, O_SCC, O_SCD, O_AMAX, O_RAMAX, O_COUNT
-    };
-    const uint64_t handles[O_COUNT] = {
-        desc->a_h, desc->b_h, desc->c_h, desc->d_h, desc->bias_h,
-        desc->scale_a_h, desc->scale_b_h, desc->scale_c_h, desc->scale_d_h,
-        desc->amax_d_h, desc->row_amax_d_h
-    };
+    enum { O_D = 3, O_AMAX = 9, O_RAMAX = 10, O_COUNT = 11 };
+    uint64_t handles[O_COUNT];
+    memcpy(handles, desc, sizeof(handles));
     static const char *const names[O_COUNT] = {
         "a", "b", "c", "d", "bias", "scale_a", "scale_b", "scale_c", "scale_d", "amax_d", "row_amax_d"
     };
@@ -451,23 +338,20 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
     W4dFp8Slot sm[O_COUNT];
     memset(sm, 0, sizeof(sm));
     for (unsigned i = 0; i < O_COUNT; ++i) {
-        bool req = (pl.req_mask & (1ULL << i)) != 0u;
-        rc = ffi_common_lookup_slot(st, handles[i], req, "fp8_lt", names[i], &slots[i]);
+        rc = ffi_common_lookup_slot(st, handles[i], (pl.req_mask & (1ULL << i)) != 0u, "fp8_lt", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
         sm[i].handle = handles[i];
         if (slots[i]) {
             sm[i].present = 1u;
             sm[i].dtype = (uint64_t)slots[i]->dtype;
             sm[i].numel = slots[i]->numel;
-            sm[i].ptr = slots[i]->is_cuda ? (uint64_t)slots[i]->dev_ptr
-                                          : (uint64_t)(uintptr_t)slots[i]->host_ptr;
+            sm[i].ptr = slots[i]->is_cuda ? (uint64_t)slots[i]->dev_ptr : (uint64_t)(uintptr_t)slots[i]->host_ptr;
             sm[i].nbytes = (uint64_t)slots[i]->nbytes;
         }
     }
 
-    int64_t src = w4d_fp8_validate_slots((const uint8_t *)desc, (int64_t)sizeof(*desc),
-                                         (const uint8_t *)sm, (int64_t)sizeof(sm),
-                                         (const uint8_t *)&pl, (int64_t)sizeof(pl));
+    int64_t src = w4d_fp8_validate_slots((const uint8_t *)desc, (int64_t)sizeof(*desc), (const uint8_t *)sm,
+                                         (int64_t)sizeof(sm), (const uint8_t *)&pl, (int64_t)sizeof(pl));
     if (src != 0) {
         if (src <= -100 && src >= -110) {
             return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE fp8_lt_gemm_ex %s dtype mismatch",
@@ -477,64 +361,34 @@ RT_FFI_API int32_t alien_ml_ffi_fp8_lt_gemm_ex(RtFfiState *handle, const RtFfiFp
             return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE fp8_lt_gemm_ex %s numel mismatch",
                                       names[-(int)(src + 200)]));
         }
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL,
-                                  "ERR_INVALID_ARG fp8_lt writable output overlaps another operand"));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt writable output overlaps another operand"));
     }
 
     if (!st->is_cuda) {
-        rc = ffi_fp8_lt_gemm_cpu(slots[O_A], slots[O_B], slots[O_C], slots[O_D],
-                                 slots[O_BIAS], slots[O_SCA], slots[O_SCB],
-                                 slots[O_SCC], slots[O_SCD], slots[O_AMAX], slots[O_RAMAX],
-                                 desc);
+        rc = ffi_fp8_lt_gemm_cpu(slots, desc, &pl);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
         ffi_swish_ln_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
         return ffi_leave(RT_FFI_OK);
     }
 
     RtFp8LtEngine *eng = NULL;
-    rc = ffi_fp8_lt_ensure_engine(st, capturing, &eng);
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if ((rc = ffi_fp8_lt_ensure_engine(st, capturing, &eng)) != RT_FFI_OK) return ffi_leave(rc);
 
     RtFp8GemmDesc gd;
-    memset(&gd, 0, sizeof(gd));
-    gd.m = desc->M;
-    gd.n = desc->N;
-    gd.k = desc->K;
-    gd.trans_a = (int)desc->trans_a;
-    gd.trans_b = (int)desc->trans_b;
-    gd.a_dtype = (RtFp8Dtype)desc->a_dtype;
-    gd.b_dtype = (RtFp8Dtype)desc->b_dtype;
-    gd.d_dtype = (RtFp8Dtype)desc->d_dtype;
-    gd.bias_dtype = has_bias ? (RtFp8Dtype)desc->bias_dtype : RT_FP8_DT_F32;
-    gd.epilogue = (RtFp8Epilogue)desc->epilogue;
-    gd.scale_mode = (RtFp8ScaleMode)desc->scale_mode;
-    gd.fast_accum = (int)desc->fast_accum;
-    gd.alpha = desc->alpha;
-    gd.beta = desc->beta;
-    gd.a_ptr = slots[O_A]->dev_ptr;
-    gd.b_ptr = slots[O_B]->dev_ptr;
-    gd.c_ptr = (desc->beta != 0.0f && slots[O_C]) ? slots[O_C]->dev_ptr : 0;
-    gd.d_ptr = slots[O_D]->dev_ptr;
-    gd.bias_ptr = (has_bias && slots[O_BIAS]) ? slots[O_BIAS]->dev_ptr : 0;
-    gd.scale_a_ptr = slots[O_SCA] ? slots[O_SCA]->dev_ptr : 0;
-    gd.scale_b_ptr = slots[O_SCB] ? slots[O_SCB]->dev_ptr : 0;
-    gd.scale_c_ptr = slots[O_SCC] ? slots[O_SCC]->dev_ptr : 0;
-    gd.scale_d_ptr = slots[O_SCD] ? slots[O_SCD]->dev_ptr : 0;
-    gd.amax_d_ptr = slots[O_AMAX] ? slots[O_AMAX]->dev_ptr : 0;
-    gd.row_amax_d_ptr = slots[O_RAMAX] ? slots[O_RAMAX]->dev_ptr : 0;
+    if (w4d_fp8_pack_gemm_desc((const uint8_t *)desc, (int64_t)sizeof(*desc), (const uint8_t *)sm, (int64_t)sizeof(sm),
+                               (const uint8_t *)&pl, (int64_t)sizeof(pl), (uint8_t *)&gd, (int64_t)sizeof(gd)) != 0) {
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG fp8_lt_gemm_ex desc pack failed"));
+    }
 
-    char ec[64] = {0};
-    char eb[256] = {0};
+    char ec[64] = {0}, eb[256] = {0};
     if (!rt_fp8_lt_gemm_ex_cap(st, eng, &gd, capturing, ec, eb, sizeof(eb))) {
         ffi_swish_ln_invalidate_writes(st, slots, handles, O_COUNT, write_mask);
-        int32_t err_rc = RT_FFI_E_CUDA;
-        if (st->poisoned) err_rc = RT_FFI_E_POISONED;
-        else if (strcmp(ec, "ERR_CAPTURE") == 0) err_rc = RT_FFI_E_UNSUPPORTED;
-        else if (strcmp(ec, "BAD_DTYPE") == 0) err_rc = RT_FFI_E_DTYPE;
-        else if (strcmp(ec, "BAD_ARGS") == 0 || strcmp(ec, "BAD_SHAPE") == 0 ||
-                 strcmp(ec, "OVERFLOW") == 0) err_rc = RT_FFI_E_INVAL;
-        return ffi_leave(ffi_fail(err_rc, "%s %s", ec[0] ? ec : "ERR_CUDA",
-                                  eb[0] ? eb : "fp8_lt_gemm_ex failed"));
+        static const int32_t rc_map[6] = {
+            RT_FFI_E_CUDA, RT_FFI_E_INVAL, RT_FFI_E_CUDA, RT_FFI_E_DTYPE, RT_FFI_E_UNSUPPORTED, RT_FFI_E_POISONED
+        };
+        int64_t ecls = w4d_fp8_classify_err(2, st->poisoned ? 1 : 0, (const uint8_t *)ec, (int64_t)strlen(ec));
+        int32_t err_rc = (ecls >= 1 && ecls <= 5) ? rc_map[ecls] : RT_FFI_E_CUDA;
+        return ffi_leave(ffi_fail(err_rc, "%s %s", ec[0] ? ec : "ERR_CUDA", eb[0] ? eb : "fp8_lt_gemm_ex failed"));
     }
 
     ffi_swish_ln_invalidate_writes(st, slots, handles, O_COUNT, write_mask);

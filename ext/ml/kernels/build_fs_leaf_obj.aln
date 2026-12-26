@@ -508,7 +508,7 @@
                (rest (cdr (cdr av))))
            (cond
              ((or (equal k "--src") (equal k "--quoted-def") (equal k "--out")
-                  (equal k "--prelude") (equal k "--stamp-key")
+                  (equal k "--prelude") (equal k "--stamp-key") (equal k "--emit-header")
                   (equal k "--batch") (equal k "--batch-w2") (equal k "--out-dir")
                   (equal k "--repo-root") (equal k "--repo") (equal k "--archive")
                   (equal k "--alien") (equal k "--compiler") (equal k "--verifier") (equal k "--fs-target")
@@ -654,13 +654,6 @@
     (s/bytes-to-hex (sha256 (cat meta-key "\n" (if hidden "h" "d") "\n" (if allow-fp-simd "fp-simd" "int")
                                  "\n" qdef "\n" ph "\n" (s/bytes-to-hex (sha256 source)))))))
 
-;; Refuses symlink or directory target paths via sys-lstat.
-(def- refuse-bad-dst! ((path str) (label str)) -> i64 !fs-ro
-  (let ((st (sys-lstat path)))
-    (if (and (pairp st) (or (fx= (fxand (nth 2 st) 61440) 40960) (fx= (fxand (nth 2 st) 61440) 16384)))
-      (error (cat "build_fs_leaf_obj: refused symlink or directory " label ": " path))
-      0)))
-
 ;; Acquires kernel flock (op=1 LOCK_SH, op=2 LOCK_EX) on regular non-symlink out.lock.
 (def- lock-out! ((out str) (op i64)) -> i64 (!fs !fs-ro)
   (let* ((lpath (cat out ".lock"))
@@ -688,9 +681,39 @@
                 (cat key ":" obj-sha))))
     (if allow-fp-simd (cat base ":fp-simd") base)))
 
-;; Hashes verified private tmp-obj BEFORE publish, then atomically publishes out.sha256 + out
-;; serialized under out.lock so concurrent builds never pair build A's key with build B's bytes.
-(def- publish-pair-locked! ((tmp-obj str) (verified-bytes str) (out str) (key str) (minos-opt str) (allow-fp-simd bool)) -> i64 (!fs !fs-ro !try)
+;; Revalidates every publication destination under out.lock, before the first rename.
+;; The staged header (when present) must still be a regular file with no symlinked ancestors.
+(def- check-publish-dests! ((out str) (side str) (tmp-hdr str) (hdr-out str)) -> i64 (!fs-ro)
+  (check-dest! out)
+  (check-dest! side)
+  (if (fx> (len hdr-out) 0)
+    (progn
+      (refuse-symlink-ancestors! hdr-out 256)
+      (check-dest! hdr-out)
+      (if (regular-file-p tmp-hdr)
+        0
+        (error (cat "build_fs_leaf_obj: staged --emit-header missing or non-regular: " tmp-hdr))))
+    0))
+
+;; Renames sidecar, object, and optional header while the caller holds out.lock.
+;; A failure after the sidecar rename removes the sidecar, so no incomplete tuple can cache-hit.
+(def- publish-renames! ((tmp-side str) (side str) (tmp-obj str) (out str) (tmp-hdr str) (hdr-out str))
+  -> i64 (!fs !fs-ro !try)
+  (check-publish-dests! out side tmp-hdr hdr-out)
+  (publish-atomic! tmp-side side)
+  (let ((tr (xa-try (lambda () -> i64
+                      (progn
+                        (publish-atomic! tmp-obj out)
+                        (if (fx> (len hdr-out) 0) (publish-atomic! tmp-hdr hdr-out) 0))))))
+    (if (eq (at tr 0) 'ok)
+      0
+      (progn (sys-unlink side) (error (str (at tr 1)))))))
+
+;; Hashes verified private tmp-obj BEFORE publish, then publishes the whole tuple under one out.lock hold.
+;; Sidecar, object, and optional --emit-header renames all run before unlock-out!, so concurrent writers
+;; targeting the same --out can never interleave build A's object with build B's header or sidecar.
+(def- publish-locked! ((tmp-obj str) (verified-bytes str) (out str) (key str) (minos-opt str)
+                        (allow-fp-simd bool) (tmp-hdr str) (hdr-out str)) -> i64 (!fs !fs-ro !try)
   (let* ((side (cat out ".sha256"))
          (obj-sha (file-sha256 tmp-obj))
          (exp-sha (s/bytes-to-hex (sha256 verified-bytes))))
@@ -707,18 +730,12 @@
               (progn (sys-unlink tmp-obj) (sys-unlink tmp-side) (error (str (at tr-lk 1))))
               (let* ((lfd (at tr-lk 1))
                      (tr-pub (xa-try (lambda () -> i64
-                                       (progn
-                                         (refuse-bad-dst! out "output path")
-                                         (refuse-bad-dst! side "sidecar")
-                                         (publish-atomic! tmp-side side)
-                                         (let ((tr-o (xa-try (lambda () -> i64 (publish-atomic! tmp-obj out)))))
-                                           (if (eq (at tr-o 0) 'ok)
-                                             0
-                                             (progn (sys-unlink side) (error (str (at tr-o 1)))))))))))
+                                       (publish-renames! tmp-side side tmp-obj out tmp-hdr hdr-out)))))
                 (unlock-out! lfd)
                 (if (eq (at tr-pub 0) 'ok)
                   0
-                  (progn (sys-unlink tmp-side) (sys-unlink tmp-obj) (error (str (at tr-pub 1)))))))))))))
+                  (progn (sys-unlink tmp-side) (sys-unlink tmp-obj)
+                         (error (str (at tr-pub 1)))))))))))))
 
 ;; Returns t iff regular non-symlink out and out.sha256 exist and match key + actual SHA-256 of out + minos-opt + mode.
 ;; Holds LOCK_SH on out.lock while verifying and refreshing timestamps so concurrent publishes cannot tear.
@@ -777,20 +794,56 @@
       (if (user-exec-p p) (resolve-real-file p) ""))
     (resolve-leaf-bin real-alien repo names)))
 
-;; Compiles eff-src, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes out + sidecar.
-(def- compile-verify-publish! ((eff-src str) (qdef str) (out str) (sc-path str) (in-hash str) (minos-opt str)
-                               (alien str) (comp str) (verifier str) (tgt str) (fmt str) (hidden bool)
-                               (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str))
+;; Removes staged temporary header file and its private staging directory if active.
+(def- cleanup-hdr-stage! ((want-hdr bool) (tmp-hdr str) (tmp-dir str)) -> i64 (!fs !exec)
+  (if want-hdr
+    (progn
+      (sys-unlink tmp-hdr)
+      (sh/exec-cmd (list "rmdir" "--" tmp-dir) "")
+      0)
+    0))
+
+;; Validates --emit-header path fail-closed: regular/creatable, no symlink ancestors,
+;; and disjoint from --src, prelude, --out, sidecar, and lock.
+(def- check-hdr-dest! ((hdr-out str) (src str) (prelude str) (out str) (sc-path str)) -> i64 (!fs-ro !exec)
+  (let ((base (sh/basename hdr-out)))
+    (if (or (s/ends-with hdr-out "/") (fx= (len base) 0) (equal base ".") (equal base ".."))
+      (error (cat "build_fs_leaf_obj: invalid --emit-header filename: " hdr-out)))
+    (refuse-symlink-ancestors! hdr-out 256)
+    (check-dest! hdr-out)
+    (let* ((lk-path (cat out ".lock"))
+           (rh (resolve-real-file hdr-out))
+           (rsrc (resolve-real-file src))
+           (has-pre (fx> (len prelude) 0))
+           (rpre (if has-pre (resolve-real-file prelude) ""))
+           (ro (resolve-real-file out))
+           (rs (resolve-real-file sc-path))
+           (rl (resolve-real-file lk-path)))
+      (if (or (equal hdr-out src) (equal hdr-out out) (equal hdr-out sc-path) (equal hdr-out lk-path)
+              (and has-pre (or (equal hdr-out prelude) (equal rh rpre)))
+              (equal rh rsrc) (equal rh ro) (equal rh rs) (equal rh rl))
+        (error (cat "build_fs_leaf_obj: --emit-header must not match --src, prelude, "
+                    "--out, sidecar, or lock: " hdr-out)))
+      0)))
+
+;; Inner compile, --strict-unpriv verify, ELF64/Mach-O audit, and atomic publish (caller cleans tmp-hdr stage).
+(def- compile-verify-publish-inner! ((eff-src str) (qdef str) (out str) (sc-path str) (in-hash str) (minos-opt str)
+                                     (alien str) (comp str) (verifier str) (tgt str) (fmt str) (hidden bool)
+                                     (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str)
+                                     (hdr-out str) (tmp-hdr str))
   -> i64 (!fs !fs-ro !exec !try)
   (let* ((tmp-elf (cat out ".tmp." tok ".elf.o"))
          (tmp-mir (cat out ".tmp." tok ".mir"))
          (tmp-out (cat out ".tmp." tok ".out.o"))
+         (want-hdr (fx> (len hdr-out) 0))
          (fp-flags (if allow-fp-simd (list "--allow-fp-simd") nil))
+         (hdr-flags (if want-hdr (list "--emit-header" tmp-hdr) nil))
          (r1 (sh/exec-cmd (append (list alien "--compiler" comp "--target" tgt opt)
                                   (append fp-flags
-                                          (list "--file" eff-src "--quoted-def" qdef "--trap-mode" "inline"
-                                                "--out-obj" tmp-elf "--emit-mir" tmp-mir
-                                                "--verify-ir" "--ir-verify-bin" verifier))) "")))
+                                          (append hdr-flags
+                                                  (list "--file" eff-src "--quoted-def" qdef "--trap-mode" "inline"
+                                                        "--out-obj" tmp-elf "--emit-mir" tmp-mir
+                                                        "--verify-ir" "--ir-verify-bin" verifier)))) "")))
     (if (not (fx= (at r1 0) 0))
       (progn
         (sys-unlink tmp-elf) (sys-unlink tmp-mir)
@@ -812,14 +865,35 @@
                   ((not (eq (at tr-out 0) 'ok))
                    (progn (sys-unlink tmp-elf) (error (str (at tr-out 1)))))
                   ((and (equal fmt "elf64") (not hidden))
-                   (publish-pair-locked! tmp-elf elf-data out in-hash minos-opt allow-fp-simd))
+                   (publish-locked! tmp-elf elf-data out in-hash minos-opt allow-fp-simd
+                                    tmp-hdr hdr-out))
                   (t
                    (let* ((_u1 (sys-unlink tmp-elf))
                           (out-bytes (at tr-out 1))
                           (tr-w (xa-try (lambda () -> bool (write-file tmp-out out-bytes)))))
                      (if (or (not (eq (at tr-w 0) 'ok)) (not (at tr-w 1)))
                        (progn (sys-unlink tmp-out) (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
-                       (publish-pair-locked! tmp-out out-bytes out in-hash minos-opt allow-fp-simd)))))))))))))
+                       (publish-locked! tmp-out out-bytes out in-hash minos-opt allow-fp-simd
+                                        tmp-hdr hdr-out)))))))))))))
+
+;; Compiles eff-src, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes out + sidecar + header.
+;; Stages --emit-header in a private sibling dir under the final basename so the include guard is reproducible.
+(def- compile-verify-publish! ((eff-src str) (qdef str) (out str) (sc-path str) (in-hash str) (minos-opt str)
+                               (alien str) (comp str) (verifier str) (tgt str) (fmt str) (hidden bool)
+                               (allow-fp-simd bool) (plat-id i64) (minos-u32 i64) (tok str) (opt str) (hdr-out str))
+  -> i64 (!fs !fs-ro !exec !try)
+  (let* ((want-hdr (fx> (len hdr-out) 0))
+         (tmp-dir (if want-hdr (cat hdr-out ".tmp." tok ".d") ""))
+         (_mk (if (and want-hdr (not (sys-mkdir tmp-dir)))
+                (error (cat "build_fs_leaf_obj: header staging mkdir failed: " tmp-dir))
+                t))
+         (tmp-hdr (if want-hdr (sh/path-join tmp-dir (sh/basename hdr-out)) ""))
+         (tr (xa-try (lambda () -> i64
+                       (compile-verify-publish-inner! eff-src qdef out sc-path in-hash minos-opt alien comp verifier
+                                                      tgt fmt hidden allow-fp-simd plat-id minos-u32 tok opt
+                                                      hdr-out tmp-hdr)))))
+    (cleanup-hdr-stage! want-hdr tmp-hdr tmp-dir)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))
 
 ;; Collects top-level `(def xa-*-src ...)` symbol names from parsed forms in source order.
 (def- collect-xa-src-defs ((forms (list any)) (acc (list str))) -> (list str)
@@ -879,7 +953,7 @@
 (def- build-one-leaf! ((repo str) (src str) (qdef-raw str) (out str) (prelude-opt str) (stamp-key str)
                        (alien str) (comp str) (verifier str) (tgt str)
                        (fmt str) (hidden bool) (allow-fp-simd bool) (plat-id i64) (minos-opt str) (minos-u32 i64)
-                       (meta-key str) (no-cache bool) (opt str)) -> i64 (!fs !fs-ro !exec !try)
+                       (meta-key str) (no-cache bool) (opt str) (hdr-out str)) -> i64 (!fs !fs-ro !exec !try)
   (if (not (reg-stat-p (sys-lstat src)))
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
   (let* ((bundle (equal qdef-raw "w3a"))
@@ -897,12 +971,14 @@
          (eff-qdef (cat (if explicit "xa-w3-common-src," "")
                         (if (null groups) "" (cat "xa-ml-" (string-join groups "-src,xa-ml-") "-src,")) qdef))
          (sc-path (cat out ".sha256"))
-         (_dc (progn (check-dest! out) (check-dest! sc-path)))
+         (want-hdr (fx> (len hdr-out) 0))
+         (_dc (progn (check-dest! out) (check-dest! sc-path)
+                     (if want-hdr (check-hdr-dest! hdr-out src prelude out sc-path) 0)))
          (in-hash (if (fx> (len stamp-key) 0)
                     stamp-key
                     (leaf-input-hash src-data eff-qdef pre-text hidden allow-fp-simd meta-key)))
          (sc-minos (if (fx> (len stamp-key) 0) "" minos-opt)))
-    (if (and (not no-cache) (cache-hit-and-touch! out in-hash sc-minos allow-fp-simd))
+    (if (and (not no-cache) (not want-hdr) (cache-hit-and-touch! out in-hash sc-minos allow-fp-simd))
       0
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
              (sp (if (s/contains src-data ";; @fs-helpers:")
@@ -918,7 +994,7 @@
              (tr (xa-try (lambda () -> i64
                            (compile-verify-publish! eff-src eff-qdef out sc-path in-hash sc-minos
                                                     alien comp verifier tgt fmt hidden allow-fp-simd
-                                                    plat-id minos-u32 tok opt)))))
+                                                    plat-id minos-u32 tok opt hdr-out)))))
         (if need-tmp (sys-unlink tmp-src) nil)
         (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))
 
@@ -1039,10 +1115,10 @@
          (d-specs (if (or want-all (equal sel "w4d"))
                     (list (list "ext/ml/kernels/rt_w4d_vlm_vit_rl_leaves.aln"
                                 "xa-w4d-vlm-vit-rl-leaves-src"
-                                "rt_w4d_vlm_vit_rl_leaves.o")
+                                "rt_w4d_vlm_vit_rl_leaves.o" "" "fp-simd")
                           (list "ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln"
                                 "xa-w4d-quant-fp8-leaves-src"
-                                "rt_w4d_quant_fp8_leaves.o")
+                                "rt_w4d_quant_fp8_leaves.o" "" "fp-simd")
                           (list "ext/ml/kernels/rt_w4d_fa4_shm_rq_leaves.aln"
                                 "xa-w4d-fa4-shm-rq-leaves-src"
                                 "rt_w4d_fa4_shm_rq_leaves.o"))
@@ -1374,7 +1450,7 @@
 ;; Wave 10-Hopper-Flash freestanding Typed Alien-S leaf specs (WGMMA, Flash FA4/Attn/B128, PagedAttention/DeepSeek MLA).
 (def- w10-hopper-flash-leaf-specs ((sel str)) -> (list (list str))
   (if (w10-hopper-flash-selected-p sel)
-    (list (list "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "rt_w10_wgmma_leaves.o")
+    (list (list "ext/ml/kernels/rt_w10_wgmma_leaves.aln" "auto" "rt_w10_wgmma_leaves.o" "" "fp-simd")
           (list "ext/ml/kernels/rt_w10_flash_leaves.aln" "auto" "rt_w10_flash_leaves.o")
           (list "ext/ml/kernels/rt_w10_paged_mla_leaves.aln" "auto" "rt_w10_paged_mla_leaves.o"))
     nil))
@@ -1643,7 +1719,7 @@
            (pre (if (fx> (len pre-rel) 0) (sh/path-join repo pre-rel) ""))
            (sp-fp (or allow-fp-simd (and (fx>= (length sp) 5) (equal (nth 4 sp) "fp-simd")))))
       (build-one-leaf! repo src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp
-                       plat-id minos-opt minos-u32 meta-key no-cache "-O2")
+                       plat-id minos-opt minos-u32 meta-key no-cache "-O2" "")
       (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache (cons out acc)))))
 
 ;; Walks up directory ancestors from dir looking for the repository root containing ext/ml/kernels/build_fs_leaf_obj.aln.
@@ -1738,6 +1814,9 @@
   (let* ((opts (parse-args (cdr (sys-argv)) (map)))
          (b1 (map-get-or opts "--batch" ""))
          (batch (if (fx> (len b1) 0) b1 (map-get-or opts "--batch-w2" "")))
+         (hdr-out (map-get-or opts "--emit-header" ""))
+         (_hdr (if (and (fx> (len hdr-out) 0) (fx> (len batch) 0))
+                 (error "build_fs_leaf_obj: --emit-header is not supported with --batch / --batch-w2") nil))
          (size-opt (equal (map-get-or opts "--optimize-size" "") "1"))
          (_size (if (and size-opt (or (fx> (len batch) 0) (has opts "--stamp-key")))
                   (error "build_fs_leaf_obj: --optimize-size requires a single leaf with the default cache key") nil))
@@ -1817,4 +1896,4 @@
         (if (fx> (len prelude) 0) (refuse-symlink-ancestors! prelude 256) 0)
         (build-one-leaf! repo src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd
                          plat-id minos-opt minos-u32 (if size-opt (cat meta-key ":-Os") meta-key)
-                         no-cache (if size-opt "-Os" "-O2"))))))
+                         no-cache (if size-opt "-Os" "-O2") hdr-out)))))

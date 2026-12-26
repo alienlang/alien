@@ -1,13 +1,13 @@
 ;;; ext/ml/kernels/rt_w4e_cuda_ops_leaves.aln -- Freestanding Typed Alien-S C-ABI leaf modules for:
 ;;;   - ext/ml/rt_cuda_lora.h (QLoRA fwd/bwd & SGMV shrink/expand shape/slot/disjoint/TC-scratch planners)
-;;;   - ext/ml/rt_cuda_mla_fp8.h (all 10 MLA FP8/BF16/prefill/MoE/tiled-AR/copy validation & grid planners)
+;;;   - ext/ml/rt_cuda_mla_fp8.h (MLA verb classification, 10-op 1/2-step launch scheduling, and tiled AR planner)
 ;;;   - ext/ml/rt_cuda_llama4.h (prefix validation + all 6 Llama-4 op validation, W4T geometry & grid planners)
 ;;;   - ext/ml/rt_cuda_omni_talker.h (all 12 Qwen3-Omni Talker validation, overlap & grid planners)
 ;;;   - ext/ml/rt_cuda_sparse24.h (prune/decompress/GEMM validation, Split-K heuristic & tile selection)
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --visibility hidden
 ;;; (zero undefined symbols, zero relocations, zero libc calls, zero dynamic allocation).
-;; @fs-prelude: udiv w4t overlap divides limit eq24 finite
+;; @fs-prelude: udiv w4t overlap divides limit eq24 finite prefix mul-ok
 
 ;; Returns the Typed Alien-S module forms for LoRA, MLA FP8, Llama-4, Omni Talker, and Sparse24 leaves.
 (def xa-w4e-cuda-ops-leaves-src ()
@@ -28,6 +28,23 @@
     ;; LoRA schedule builder config (32 bytes, 4 x u64).
     (struct-layout RtLoraSchedCfg
       (use_tc u64) (scratch u64) (retry u64) (alpha_bits u64))
+
+    ;; MLA verb schema (56 bytes: 8 u32 + 11 slot_pos + 7 int_pos + 6 pad),
+    ;; per-kernel launch step (184 bytes), and 2-step schedule (440 bytes).
+    (struct-layout W4eMlaVerbMeta
+      (op u32) (expected_nargs u32) (nslots u32) (nints u32)
+      (opt_mask u32) (f64_kind u32) (f64_arg u32) (arg_layout u32)
+      (s0 u8) (s1 u8) (s2 u8) (s3 u8) (s4 u8) (s5 u8) (s6 u8) (s7 u8) (s8 u8) (s9 u8) (s10 u8)
+      (i0 u8) (i1 u8) (i2 u8) (i3 u8) (i4 u8) (i5 u8) (i6 u8)
+      (p0 u8) (p1 u8) (p2 u8) (p3 u8) (p4 u8) (p5 u8))
+    (struct-layout W4eMlaStep
+      (is_ds u32) (fn u32) (gx u32) (gy u32) (gz u32) (bx u32) (smem u32) (nargs u32)
+      (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64) (a7 u64)
+      (a8 u64) (a9 u64) (a10 u64) (a11 u64) (a12 u64) (a13 u64) (a14 u64) (a15 u64)
+      (a16 u64) (a17 u64) (a18 u64))
+    (struct-layout W4eMlaSched
+      (v0 u64) (v1 u64) (v2 u64) (v3 u64) (v4 u64) (v5 u64) (v6 u64) (v7 u64)
+      (nsteps u32) (needs_tc u32))
 
     ;; -----------------------------------------------------------------------
     ;; Shared trap-free arithmetic, slot-fit, and overlap helpers (via @fs-prelude)
@@ -772,6 +789,288 @@
           (set! rc (call-leaf w4e_mla_plan_b req slots out)))
         (field-put! CudaOpPlan v7 out 0 (if (= rc 0) op 0))
         (return rc)))
+
+    ;; Zeroes n bytes (multiple of 8) at start of out slice.
+    (def- w4e_mla_zero_u64s ((out (slice u8 mut)) (n i64)) -> i64
+      (let ((k i64 0))
+        (while (< k n)
+          (put-u64! out k 0)
+          (set! k (+ k 8)))
+        (return 0)))
+
+    ;; Returns slot dev_ptr if present, else 0 (caller validated slots >= 440).
+    (def- w4e_mla_sptr ((slots (slice u8)) (idx i64)) -> i64
+      (let ((off i64 (* idx 40)))
+        (return (if (!= (bit-and (field-get W4eCSlot flags slots off) 1) 0)
+                  (field-get W4eCSlot dev_ptr slots off) 0))))
+
+    ;; Writes W4eMlaVerbMeta (56 B) including exact slot_pos[11] and int_pos[7] maps, and checks nargs.
+    (def- w4e_mla_emit_verb ((out (slice u8 mut)) (nargs i64) (op i64) (exp_n i64) (ns i64) (ni i64)
+                             (opt_m i64) (fk i64) (fa i64) (lay i64)) -> i64
+      (field-put! W4eMlaVerbMeta op out 0 (bit-and op 4294967295))
+      (field-put! W4eMlaVerbMeta expected_nargs out 0 (bit-and exp_n 4294967295))
+      (if (!= nargs exp_n) (return -2))
+      (field-put! W4eMlaVerbMeta nslots out 0 (bit-and ns 4294967295))
+      (field-put! W4eMlaVerbMeta nints out 0 (bit-and ni 4294967295))
+      (field-put! W4eMlaVerbMeta opt_mask out 0 (bit-and opt_m 4294967295))
+      (field-put! W4eMlaVerbMeta f64_kind out 0 (bit-and fk 4294967295))
+      (field-put! W4eMlaVerbMeta f64_arg out 0 (bit-and fa 4294967295))
+      (field-put! W4eMlaVerbMeta arg_layout out 0 (bit-and lay 4294967295))
+      (if (= lay 0)
+        (let ((i i64 0))
+          (while (< i ns) (put-u8! out (+ 32 i) i) (set! i (+ i 1)))
+          (set! i 0)
+          (while (< i ni) (put-u8! out (+ 43 i) (+ ns i)) (set! i (+ i 1))))
+        (if (= lay 1)
+          (progn
+            (put-u8! out 32 0) (put-u8! out 33 2) (put-u8! out 34 5) (put-u8! out 35 6)
+            (put-u8! out 43 1) (put-u8! out 44 3) (put-u8! out 45 4))
+          (if (= lay 2)
+            (progn
+              (put-u8! out 32 2) (put-u8! out 33 3)
+              (put-u8! out 43 4) (put-u8! out 44 5) (put-u8! out 45 1))
+            (progn
+              (put-u8! out 32 0) (put-u8! out 33 2)
+              (put-u8! out 43 1) (put-u8! out 44 3) (put-u8! out 45 4)))))
+      (return (+ 10 op)))
+
+    ;; Classifies an MLA_* RPC verb and checks nargs, writing W4eMlaVerbMeta (56 B).
+    ;; Returns: 0=not MLA_ verb, 1=MLA_PREPARE, 2=MLA_TILED_COUNT, 10..19=op 0..9,
+    ;;          -1=unknown MLA_ verb (or bad slice), -2=wrong nargs (expected_nargs written).
+    (def w4e_as_mla_classify_verb ((verb (slice u8)) (nargs i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) (sizeof W4eMlaVerbMeta))) (return -1))
+      (call-leaf w4e_mla_zero_u64s out (sizeof W4eMlaVerbMeta))
+      (if (or (slice-null? verb) (< (len verb) 0)) (return -1))
+      (if (= (call-leaf ml_prefix16 verb 4 1598114893 0) 0) (return 0))
+      (if (!= (call-leaf ml_eq24 verb 11 5784119801576246349 4543041 0) 0)
+        (progn
+          (field-put! W4eMlaVerbMeta op out 0 10)
+          (if (!= nargs 0) (return -2))
+          (return 1)))
+      (if (!= (call-leaf ml_eq24 verb 15 4993446713571232845 23730026352697156 0) 0)
+        (progn
+          (field-put! W4eMlaVerbMeta op out 0 11)
+          (return 2)))
+      (if (!= (call-leaf ml_eq24 verb 16 6861322295474998349 4995698504662734411 0) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 0 13 9 3 0 1 12 0)))
+      (if (!= (call-leaf ml_eq24 verb 19 6861322295474998349 4847355750060938305 4539471) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 1 19 11 7 768 2 18 0)))
+      (if (!= (call-leaf ml_eq24 verb 24 6861322295474998349 4847355750060938305 6074592094822155343) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 2 19 11 7 768 2 18 0)))
+      (if (!= (call-leaf ml_eq24 verb 18 5644228872749796429 6864968314217907295 17236) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 3 19 11 7 768 2 18 0)))
+      (if (!= (call-leaf ml_eq24 verb 13 5142924181201046605 353349686337 0) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 4 7 4 3 0 0 0 1)))
+      (if (!= (call-leaf ml_eq24 verb 16 5063543861196966989 5644228872750517321 0) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 5 13 7 5 0 2 12 0)))
+      (if (!= (call-leaf ml_eq24 verb 14 6864980400725380173 71800266380615 0) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 6 12 7 5 0 0 0 0)))
+      (if (!= (call-leaf ml_eq24 verb 14 6864980400725380173 71800266378820 0) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 7 14 9 5 0 0 0 0)))
+      (if (!= (call-leaf ml_eq24 verb 12 6079668462697925709 1145392201 0) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 8 6 2 3 0 0 0 2)))
+      (if (!= (call-leaf ml_eq24 verb 12 6435731018291956813 842221919 0) 0)
+        (return (call-leaf w4e_mla_emit_verb out nargs 9 5 2 3 0 0 0 3)))
+      (return -1))
+
+    ;; Writes the 8 header u32 fields of a W4eMlaStep at byte offset off in out.
+    ;; Validates grid bounds (1<=gx<=2^31-1, 1<=gy<=65535, 1<=gz<=65535); returns 0 ok, -4 grid overflow.
+    (def- w4e_mla_put_step_hdr ((out (slice u8 mut)) (off i64) (is_ds i64) (fn i64)
+                                (gx i64) (gy i64) (gz i64) (bx i64) (smem i64) (nargs i64)) -> i64
+      (if (or (= gx 0) (u> gx 2147483647) (= gy 0) (u> gy 65535) (= gz 0) (u> gz 65535)) (return -4))
+      (field-put! W4eMlaStep is_ds out off (bit-and is_ds 4294967295))
+      (field-put! W4eMlaStep fn out off (bit-and fn 4294967295))
+      (field-put! W4eMlaStep gx out off (bit-and gx 4294967295))
+      (field-put! W4eMlaStep gy out off (bit-and gy 4294967295))
+      (field-put! W4eMlaStep gz out off (bit-and gz 4294967295))
+      (field-put! W4eMlaStep bx out off (bit-and bx 4294967295))
+      (field-put! W4eMlaStep smem out off (bit-and smem 4294967295))
+      (field-put! W4eMlaStep nargs out off (bit-and nargs 4294967295))
+      (return 0))
+
+    ;; Copies slots[0..cnt-1] dev_ptrs into W4eMlaStep args[0..cnt-1] at step offset off.
+    (def- w4e_mla_put_slot_args ((out (slice u8 mut)) (off i64) (slots (slice u8)) (cnt i64)) -> i64
+      (let ((i i64 0))
+        (while (< i cnt)
+          (put-u64! out (+ (+ off 32) (shl i 3)) (call-leaf w4e_mla_sptr slots i))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Validates MLA op 0..9 (including IEEE-754 float bits, AR seq/capture, and grid bounds)
+    ;; and packs the complete 1- or 2-step launch schedule into W4eMlaSched (440 B).
+    ;; Returns: 0 ok, -10 bad float/seq arg, -11 AR_TILED not capturing, -4 grid overflow, -1..-3 plan err.
+    (def w4e_as_mla_schedule ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 440)) (return -1))
+      (call-leaf w4e_mla_zero_u64s out 440)
+      (if (or (slice-null? req) (slice-null? slots) (< (len req) 96) (< (len slots) 440)) (return -1))
+      (let ((op i64 (field-get CudaOpReq op req 0))
+            (flags i64 (field-get CudaOpReq flags req 0))
+            (d0 i64 (field-get CudaOpReq d0 req 0)) (d1 i64 (field-get CudaOpReq d1 req 0))
+            (d2 i64 (field-get CudaOpReq d2 req 0)) (d3 i64 (field-get CudaOpReq d3 req 0))
+            (d4 i64 (field-get CudaOpReq d4 req 0)) (d5 i64 (field-get CudaOpReq d5 req 0))
+            (d6 i64 (field-get CudaOpReq d6 req 0)) (d8 i64 (field-get CudaOpReq d8 req 0)))
+        (if (or (< op 0) (> op 9)) (return -1))
+        ;; Op-specific scalar validation before plan (preserves exact C error precedence).
+        (if (= op 0)
+          (if (not (and (u> d8 0) (u< d8 4607182418800017408))) (return -10)))
+        (if (or (= op 1) (= op 2) (= op 3) (= op 5))
+          (if (not (and (u> d8 0) (u< d8 9218868437227405312))) (return -10)))
+        (if (= op 8)
+          (progn
+            (if (or (< d2 0) (> d2 1099511627776)) (return -10))
+            (if (= flags 0) (return -11))))
+        (let ((rc i64 (call-leaf w4e_as_mla_plan_op req slots out)))
+          (if (!= rc 0)
+            (progn (call-leaf w4e_mla_zero_u64s out 64) (return rc)))
+          (let ((v0 i64 (field-get CudaOpPlan v0 out 0))
+                (v1 i64 (field-get CudaOpPlan v1 out 0))
+                (v2 i64 (field-get CudaOpPlan v2 out 0))
+                (v3 i64 (field-get CudaOpPlan v3 out 0))
+                (s0 i64 72) (s1 i64 256) (m32 i64 4294967295))
+            (if (or (= op 8) (= op 9)) (return 0))
+            (if (= op 0)
+              (progn
+                (if (!= (call-leaf w4e_mla_put_step_hdr out s0 0 0 v0 1 1 256 0 13) 0)
+                  (progn (call-leaf w4e_mla_zero_u64s out 440) (return -4)))
+                (call-leaf w4e_mla_put_slot_args out s0 slots 9)
+                (field-put! W4eMlaStep a9 out s0 (bit-and d1 m32))
+                (field-put! W4eMlaStep a10 out s0 (bit-and d2 m32))
+                (field-put! W4eMlaStep a11 out s0 (bit-and v1 m32))
+                (field-put! W4eMlaStep a12 out s0 (bit-and flags m32))
+                (field-put! W4eMlaSched nsteps out 0 1)
+                (return 0)))
+            (if (and (>= op 1) (<= op 3))
+              (let* ((is_tc i64 (if (!= op 2) 1 0))
+                     (fn0 i64 (if (!= is_tc 0) 9 (if (<= d1 8) 2 1)))
+                     (smem0 i64 (if (!= is_tc 0) 102848 0))
+                     (fmt i64 (if (= op 3) 0 1)))
+                (if (!= (call-leaf w4e_mla_put_step_hdr out s0 0 fn0 v0 v1 v2 256 smem0 19) 0)
+                  (progn (call-leaf w4e_mla_zero_u64s out 440) (return -4)))
+                (call-leaf w4e_mla_put_slot_args out s0 slots 11)
+                (field-put! W4eMlaStep a11 out s0 (bit-and d1 m32))
+                (field-put! W4eMlaStep a12 out s0 (bit-and d2 m32))
+                (field-put! W4eMlaStep a13 out s0 (bit-and d3 m32))
+                (field-put! W4eMlaStep a14 out s0 (bit-and v3 m32))
+                (field-put! W4eMlaStep a15 out s0 (bit-and d4 m32))
+                (field-put! W4eMlaStep a16 out s0 (bit-and d5 m32))
+                (field-put! W4eMlaStep a17 out s0 (bit-and flags m32))
+                (field-put! W4eMlaStep a18 out s0 fmt)
+                (field-put! W4eMlaSched needs_tc out 0 is_tc)
+                (if (> d6 1)
+                  (progn
+                    ;; RT_DS_FN_COMBINE == 2 (pinned by _Static_assert in rt_cuda_mla_fp8.h).
+                    (if (!= (call-leaf w4e_mla_put_step_hdr out s1 1 2 d0 d1 1 128 0 5) 0)
+                      (progn (call-leaf w4e_mla_zero_u64s out 440) (return -4)))
+                    (field-put! W4eMlaStep a0 out s1 (call-leaf w4e_mla_sptr slots 8))
+                    (field-put! W4eMlaStep a1 out s1 (call-leaf w4e_mla_sptr slots 9))
+                    (field-put! W4eMlaStep a2 out s1 (call-leaf w4e_mla_sptr slots 10))
+                    (field-put! W4eMlaStep a3 out s1 (bit-and d1 m32))
+                    (field-put! W4eMlaStep a4 out s1 (bit-and d6 m32))
+                    (field-put! W4eMlaSched nsteps out 0 2))
+                  (field-put! W4eMlaSched nsteps out 0 1))
+                (return 0)))
+            (if (= op 4)
+              (progn
+                (if (!= (call-leaf w4e_mla_put_step_hdr out s0 0 3 v0 1 1 64 0 7) 0)
+                  (progn (call-leaf w4e_mla_zero_u64s out 440) (return -4)))
+                (field-put! W4eMlaStep a0 out s0 (call-leaf w4e_mla_sptr slots 0))
+                (field-put! W4eMlaStep a1 out s0 (bit-and d0 m32))
+                (field-put! W4eMlaStep a2 out s0 (call-leaf w4e_mla_sptr slots 1))
+                (field-put! W4eMlaStep a3 out s0 (bit-and d1 m32))
+                (field-put! W4eMlaStep a4 out s0 (bit-and v1 m32))
+                (field-put! W4eMlaStep a5 out s0 (call-leaf w4e_mla_sptr slots 2))
+                (field-put! W4eMlaStep a6 out s0 (call-leaf w4e_mla_sptr slots 3))
+                (field-put! W4eMlaSched nsteps out 0 1)
+                (return 0)))
+            (if (= op 5)
+              (progn
+                (if (!= (call-leaf w4e_mla_put_step_hdr out s0 0 4 v0 v1 1 128 0 13) 0)
+                  (progn (call-leaf w4e_mla_zero_u64s out 440) (return -4)))
+                (call-leaf w4e_mla_put_slot_args out s0 slots 7)
+                (field-put! W4eMlaStep a7 out s0 (bit-and d0 m32))
+                (field-put! W4eMlaStep a8 out s0 (bit-and d1 m32))
+                (field-put! W4eMlaStep a9 out s0 (bit-and d2 m32))
+                (field-put! W4eMlaStep a10 out s0 (bit-and d3 m32))
+                (field-put! W4eMlaStep a11 out s0 (bit-and d4 m32))
+                (field-put! W4eMlaStep a12 out s0 (bit-and flags m32))
+                (field-put! W4eMlaSched nsteps out 0 1)
+                (return 0)))
+            (if (= op 6)
+              (progn
+                (if (or (!= (call-leaf w4e_mla_put_step_hdr out s0 0 7 1 1 1 512 0 5) 0)
+                        (!= (call-leaf w4e_mla_put_step_hdr out s1 0 5 v0 v1 1 128 0 11) 0))
+                  (progn (call-leaf w4e_mla_zero_u64s out 440) (return -4)))
+                (field-put! W4eMlaStep a0 out s0 (call-leaf w4e_mla_sptr slots 3))
+                (field-put! W4eMlaStep a1 out s0 (call-leaf w4e_mla_sptr slots 4))
+                (field-put! W4eMlaStep a2 out s0 (call-leaf w4e_mla_sptr slots 5))
+                (field-put! W4eMlaStep a3 out s0 (bit-and v2 m32))
+                (field-put! W4eMlaStep a4 out s0 (bit-and d3 m32))
+                (field-put! W4eMlaStep a0 out s1 (call-leaf w4e_mla_sptr slots 0))
+                (field-put! W4eMlaStep a1 out s1 (call-leaf w4e_mla_sptr slots 1))
+                (field-put! W4eMlaStep a2 out s1 (call-leaf w4e_mla_sptr slots 2))
+                (field-put! W4eMlaStep a3 out s1 (call-leaf w4e_mla_sptr slots 4))
+                (field-put! W4eMlaStep a4 out s1 (call-leaf w4e_mla_sptr slots 5))
+                (field-put! W4eMlaStep a5 out s1 (call-leaf w4e_mla_sptr slots 6))
+                (field-put! W4eMlaStep a6 out s1 (bit-and d0 m32))
+                (field-put! W4eMlaStep a7 out s1 (bit-and d1 m32))
+                (field-put! W4eMlaStep a8 out s1 (bit-and d2 m32))
+                (field-put! W4eMlaStep a9 out s1 (bit-and d3 m32))
+                (field-put! W4eMlaStep a10 out s1 (bit-and d4 m32))
+                (field-put! W4eMlaSched nsteps out 0 2)
+                (return 0)))
+            ;; op 7: MOE_DN_MMA
+            (if (or (!= (call-leaf w4e_mla_put_step_hdr out s0 0 6 v0 v1 1 128 0 12) 0)
+                    (!= (call-leaf w4e_mla_put_step_hdr out s1 0 8 v2 d0 1 256 0 5) 0))
+              (progn (call-leaf w4e_mla_zero_u64s out 440) (return -4)))
+            (field-put! W4eMlaStep a0 out s0 (call-leaf w4e_mla_sptr slots 0))
+            (field-put! W4eMlaStep a1 out s0 (call-leaf w4e_mla_sptr slots 1))
+            (field-put! W4eMlaStep a2 out s0 (call-leaf w4e_mla_sptr slots 2))
+            (field-put! W4eMlaStep a3 out s0 (call-leaf w4e_mla_sptr slots 4))
+            (field-put! W4eMlaStep a4 out s0 (call-leaf w4e_mla_sptr slots 5))
+            (field-put! W4eMlaStep a5 out s0 (call-leaf w4e_mla_sptr slots 6))
+            (field-put! W4eMlaStep a6 out s0 (call-leaf w4e_mla_sptr slots 7))
+            (field-put! W4eMlaStep a7 out s0 (bit-and d0 m32))
+            (field-put! W4eMlaStep a8 out s0 (bit-and d1 m32))
+            (field-put! W4eMlaStep a9 out s0 (bit-and d2 m32))
+            (field-put! W4eMlaStep a10 out s0 (bit-and d3 m32))
+            (field-put! W4eMlaStep a11 out s0 (bit-and d4 m32))
+            (field-put! W4eMlaStep a0 out s1 (call-leaf w4e_mla_sptr slots 7))
+            (field-put! W4eMlaStep a1 out s1 (call-leaf w4e_mla_sptr slots 8))
+            (field-put! W4eMlaStep a2 out s1 (bit-and d0 m32))
+            (field-put! W4eMlaStep a3 out s1 (bit-and d1 m32))
+            (field-put! W4eMlaStep a4 out s1 (bit-and d4 m32))
+            (field-put! W4eMlaSched nsteps out 0 2)
+            (return 0)))))
+
+    ;; Computes overflow-safe per-tile (tile_seq, tile_src, tile_dst, tile_n) into out[0..32) for MLA_AR_TILED.
+    ;; Returns 0 on success, -1 (zeroing out) on invalid args, OOB tile index, or address wrap.
+    (def w4e_as_mla_ar_tile ((idx i64) (seq i64) (numel i64) (tile i64) (esz i64)
+                             (src_ptr i64) (dst_ptr i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 32)) (return -1))
+      (call-leaf w4e_mla_zero_u64s out 32)
+      (if (or (< idx 0) (>= idx 4096) (< seq 0) (> seq 1099511627776)
+              (<= numel 0) (<= tile 0) (and (!= esz 2) (!= esz 4)))
+        (return -1))
+      (if (= (call-leaf ml_mul_ok idx tile) 0) (return -1))
+      (let ((off i64 (* idx tile)))
+        (if (>= off numel) (return -1))
+        (let ((rem i64 (- numel off)))
+          (let ((tn i64 (if (< rem tile) rem tile)))
+            (if (or (= (call-leaf ml_mul_ok off esz) 0)
+                    (= (call-leaf ml_mul_ok tn esz) 0))
+              (return -1))
+            (let* ((boff i64 (* off esz))
+                   (blen i64 (* tn esz))
+                   (sp i64 (+ src_ptr boff))
+                   (dp i64 (+ dst_ptr boff)))
+              (if (or (u< sp src_ptr) (u< dp dst_ptr)
+                      (u< (+ sp blen) sp) (u< (+ dp blen) dp))
+                (return -1))
+              (put-u64! out 0 (+ (shl seq 12) idx))
+              (put-u64! out 8 sp)
+              (put-u64! out 16 dp)
+              (put-u64! out 24 tn)
+              (return 0))))))
 
     ;; -----------------------------------------------------------------------
     ;; Part G: rt_cuda_llama4.h freestanding leaves
