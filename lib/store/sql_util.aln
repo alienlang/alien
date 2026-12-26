@@ -462,19 +462,19 @@
           (let ((p0 (fxand pk 16777215)))
             (if (and (fx< p0 n) (fx= (byte s p0) 44)) (values (fi-dec2-f64 pk htbl) (fx+ p0 1)) (values 0.0 -1)))))))
 
-  ;; Pure leaf zero-call 0.d / 0.dd + comma scanner (caller guarantees i+7 <= n!; 0.d, tested first for 1-load exit).
+  ;; Pure leaf zero-call 0.d / 0.dd + comma scanner (caller guarantees i+7 <= n!; 0 imul via shift-add x*10).
   (def- fi-dec2-swar ((s str) (i i64) (htbl f64-vec)) -> (values f64 i64)
     (let ((w (bytes-u56-at s i)))
       (cond
         ((fx= (fxand w 4278255615) 738209328)
          (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)))
            (if (fx>= (fxor f1 (fx- 9 f1)) 0)
-             (values (f64-vec-ref htbl (fx* f1 10)) (fx+ i 4))
+             (values (f64-vec-ref htbl (fx+ (fxshl f1 3) (fxshl f1 1))) (fx+ i 4))
              (values 0.0 -1))))
         ((fx= (fxand w 1095216726015) 188978572848)
          (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)) (f2 (fx- (fxand (fxshr w 24) 255) 48)))
            (if (fx>= (fxor (fxor f1 (fx- 9 f1)) (fxor f2 (fx- 9 f2))) 0)
-             (values (f64-vec-ref htbl (fx+ (fx* f1 10) f2)) (fx+ i 5))
+             (values (f64-vec-ref htbl (fx+ (fx+ (fxshl f1 3) (fxshl f1 1)) f2)) (fx+ i 5))
              (values 0.0 -1))))
         (t (values 0.0 -1)))))
 
@@ -889,14 +889,16 @@
                                                  ((ncd5 !u8-vec) (u8-vec-set cd5 boff (fxand (fxshr hdr 8) 255))))
                                             (cond
                                               ((and (fx< (fx+ boff 1) lim1) (fx= (fxand sep 16777215) 2632745))
-                                               (cond
-                                                 ((not (fx= (fxand (fxshr ew sh) 255) 57))
-                                                  (cb-ins-6d-lp nc1 nc2 nc4 ncd5 cw htbl s (fx+ p6 3) (fx+ boff 1) hl (fx+ ew (fxshl 1 sh)) ctx c0 c3))
-                                                 ((and (fx>= sh 8) (not (fx= (fxand (fxshr ew (fx- sh 8)) 255) 57)))
-                                                  (cb-ins-6d-lp nc1 nc2 nc4 ncd5 cw htbl s (fx+ p6 3) (fx+ boff 1) hl (fx+ (fx- ew (fxshl 9 sh)) (fxshl 1 (fx- sh 8))) ctx c0 c3))
-                                                 ((and (fx>= sh 16) (not (fx= (fxand (fxshr ew (fx- sh 16)) 255) 57)))
-                                                  (cb-ins-6d-lp nc1 nc2 nc4 ncd5 cw htbl s (fx+ p6 3) (fx+ boff 1) hl (fx+ (fx- (fx- ew (fxshl 9 sh)) (fxshl 9 (fx- sh 8))) (fxshl 1 (fx- sh 16))) ctx c0 c3))
-                                                 (t (cb-ins-6d-exit 2 ctx cw s (fx+ p6 3) boff hl c0 nc1 nc2 c3 nc4 ncd5))))
+                                               (let ((ew1 (cond
+                                                            ((not (fx= (fxand (fxshr ew sh) 255) 57)) (fx+ ew (fxshl 1 sh)))
+                                                            ((and (fx>= sh 8) (not (fx= (fxand (fxshr ew (fx- sh 8)) 255) 57)))
+                                                             (fx+ (fx- ew (fxshl 9 sh)) (fxshl 1 (fx- sh 8))))
+                                                            ((and (fx>= sh 16) (not (fx= (fxand (fxshr ew (fx- sh 16)) 255) 57)))
+                                                             (fx+ (fx- (fx- ew (fxshl 9 sh)) (fxshl 9 (fx- sh 8))) (fxshl 1 (fx- sh 16))))
+                                                            (t -1))))
+                                                 (if (fx>= ew1 0)
+                                                   (cb-ins-6d-lp nc1 nc2 nc4 ncd5 cw htbl s (fx+ p6 3) (fx+ boff 1) hl ew1 ctx c0 c3)
+                                                   (cb-ins-6d-exit 2 ctx cw s (fx+ p6 3) boff hl c0 nc1 nc2 c3 nc4 ncd5))))
                                               ((fx= (fxand sep 255) 41) (cb-ins-6d-exit 1 ctx cw s p6 boff hl c0 nc1 nc2 c3 nc4 ncd5))
                                               (t (cb-ins-6d-exit 0 ctx cw s i boff hl c0 nc1 nc2 c3 nc4 ncd5))))))))))))))))))))))))
 
