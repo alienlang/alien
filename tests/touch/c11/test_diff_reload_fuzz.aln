@@ -809,6 +809,29 @@
     (print "[PASS] Suite 6: AUTO_MIGRATE to a schema without named types in an exact 24-byte frame")
     0))
 
+;; Unwrap `depth` one-element vecs and return the i59 inside, or -1 when a level is missing.
+(def- nested-i59 ((ctx int) (v int) (depth i64)) -> int !ffi
+  (if (fx= depth 0) (fc/val-to-i59 v)
+    (let ((o (fc/c-val-obj ctx v 3))) (if (= o 0) -1 (nested-i59 ctx (fc/rd-u64 o 8) (fx- depth 1))))))
+
+;; Migrate a State nested 40 and then 63 levels deep, the i59 being the last level allowed. Every level has its own frame
+;; in the block that am_reload.c hands to its leaf, so a block that is too short cannot pass.
+(def- test-suite-6-deep ((depth i64)) -> i64 (!io !ffi)
+  (let* ((old (dm/build-nested-mod depth 5 nil)) (new (dm/build-nested-mod depth 9 t)) (app (fc/c-am-create 0))
+         (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 16)))
+    (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car old) (cdr old)) 0)) "s6 deep base")
+    (dr/mount-viewport app)
+    (let ((rc (dr/drive-measures app (c-reload-live app (car new) (cdr new) 0 0 3 pe me rep) pe me)))
+      (fc/check-eq! rc 2 "s6 deep rc")
+      (fc/check-eq! (fc/rd-u32 rep 0) 1 "s6 deep mode")
+      (fc/check-eq! (fc/rd-u32 rep 4) 1 "s6 deep preserved")
+      (fc/check-eq! (fc/rd-u32 rep 8) 0 "s6 deep defaulted")
+      (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) "s6 deep commit"))
+    (fc/check-eq! (nested-i59 (fc/c-app-ptr app 3) (fc/c-app-u64 app 0) depth) 5 "s6 deep value")
+    (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/c-am-destroy app) (fc/xfree (car new)) (fc/xfree (car old))
+    (print (cat "[PASS] Suite 6: AUTO_MIGRATE of a State nested " (str depth) " levels deep"))
+    0))
+
 ;; Suite 6: hot_reload_live + AUTO_MIGRATE.
 (def- test-suite-6 () -> i64 (!io !ffi)
   (let* ((app (fc/c-am-create 0))
@@ -827,6 +850,8 @@
     (fc/c-am-destroy app) (fc/xfree (car base))
     (test-suite-6-part-b)
     (test-suite-6-exact-frame)
+    (test-suite-6-deep 40)
+    (test-suite-6-deep 63)
     (print "[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS/OOM-fallback/UI_V1-insets)")
     0))
 

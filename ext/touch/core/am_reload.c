@@ -257,279 +257,45 @@ int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
 /* Structural field-name State migration                                     */
 /* ========================================================================= */
 
-/* AMSD descriptor kinds (duplicated from am_codec.c for zero coupling). mig_val relies on kinds 0..7 numbering the
- * AMST constructors, and the am_core_reload_leaf_s.aln walkers on every value pinned below. */
-#define AMR_SD_NIL    0U
-#define AMR_SD_BOOL   1U
-#define AMR_SD_I59    2U
-#define AMR_SD_UTF8   3U
-#define AMR_SD_LIST   4U
-#define AMR_SD_VEC    5U
-#define AMR_SD_STRUCT 6U
-#define AMR_SD_ADT    7U
-#define AMR_SD_REF    8U
-_Static_assert(AMR_SD_NIL == AM_AMST_CTOR_NIL && AMR_SD_BOOL == AM_AMST_CTOR_BOOL && AMR_SD_I59 == AM_AMST_CTOR_I59 &&
-               AMR_SD_UTF8 == AM_AMST_CTOR_UTF8 && AMR_SD_LIST == AM_AMST_CTOR_LIST &&
-               AMR_SD_VEC == AM_AMST_CTOR_VEC && AMR_SD_STRUCT == AM_AMST_CTOR_STRUCT &&
-               AMR_SD_ADT == AM_AMST_CTOR_ADT && AM_AMST_MAX_DEPTH == 64U && AM_SCHEMA_MAX_BYTES < (1U << 17),
-               "AMSD leaf protocol drift");
+/* am_reload_s_migrate walks the AMSD descriptor, reads AMST nodes and builds the new State straight in the frame
+ * arena, so it relies on every tag, header layout, status and limit pinned below. */
+_Static_assert(AM_AMST_CTOR_NIL == 0U && AM_AMST_CTOR_BOOL == 1U && AM_AMST_CTOR_I59 == 2U && AM_AMST_CTOR_UTF8 == 3U &&
+               AM_AMST_CTOR_LIST == 4U && AM_AMST_CTOR_VEC == 5U && AM_AMST_CTOR_STRUCT == 6U &&
+               AM_AMST_CTOR_ADT == 7U && AM_AMST_TYPE_ID == 0x7F00U && AM_AMST_MAX_DEPTH == 64U &&
+               AM_SCHEMA_MAX_BYTES < (1U << 17) && AM_ARENA_FRAME == 0 && AM_TAG_FIXNUM == 0 && AM_TAG_STR == 2 &&
+               AM_TAG_VEC == 3 && AM_TAG_STRUCT == 4 && AM_TAG_PAIR == 6 && AM_NIL == 1U && AM_FALSE == 9U &&
+               AM_TRUE == 17U && AM_ERR_FUEL == -5 && AM_ERR_OOM == -7 && AM_ERR_STATE_TOO_LARGE == -9 &&
+               offsetof(AmObjHdr, arena_id) == 1U && offsetof(AmObjHdr, payload_len) == 4U &&
+               offsetof(AmStructObj, type_tag) == 8U && offsetof(AmStructObj, field_count) == 12U &&
+               sizeof(AmStructObj) == 16U && offsetof(AmPairObj, car) == 8U && offsetof(AmPairObj, cdr) == 16U,
+               "State migration leaf drift");
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_migrate(const uint8_t *d, int64_t len, const uint32_t *types, uint8_t *arena,
+                                                int64_t cap, const uint8_t *none, int64_t none_len, uint8_t *st,
+                                                int64_t st_len);
 
-typedef struct {
-    AmExecCtx     *ctx;
-    const uint8_t *d;
-    uint32_t       d_len;
-    uint32_t      *types;
-    uint32_t       type_count;
-    uint32_t       preserved;
-    uint32_t       defaulted;
-    uint8_t       *min_h;      /* default tree heights from am_reload_s_heights */
-} Mig;
-_Static_assert(_Generic(((Mig *)0)->d, const uint8_t *: 1, default: 0) &&
-               _Generic(((Mig *)0)->types, uint32_t *: 1, default: 0) &&
-               _Generic(((Mig *)0)->min_h, uint8_t *: 1, default: 0), "Mig leaf argument drift");
-
-/* Descriptor and height spans, and the key fields of am_reload_s_ctor (only default keys carry a height). */
-#define MIG_D(m) (m)->d, (int64_t)(m)->d_len
-#define MIG_H(m) (m)->min_h, (int64_t)(m)->type_count
-#define MIG_KEY_FC(k) ((uint32_t)((k) >> 33) & 0xFFFFU)
-#define MIG_KEY_CTOR(k) ((uint16_t)((k) >> 17))
-#define MIG_KEY_OFF(k) ((k) & 0x1FFFF)
-
-static AmVal *mig_amst_fields(const AmExecCtx *ctx, AmVal v, uint16_t ctor,
-                              uint32_t *out_fc) {
-    AmStructObj *so = (AmStructObj *)am_val_obj(ctx, v, AM_TAG_STRUCT);
-    if (so == NULL) return NULL;
-    if (so->type_tag != am_struct_tag(AM_AMST_TYPE_ID, ctor)) return NULL;
-    if (out_fc != NULL) *out_fc = so->field_count;
-    return am_struct_fields(so);
-}
-
-typedef struct {
-    const AmExecCtx *ctx;
-    const AmVal     *pairs;
-    uint32_t         pn;
-    uint32_t        *ht;   /* 0 = empty, else pair index + 1 */
-    uint32_t         mask;
-} MigFieldIdx;
-
-static bool mig_pair_kv(const AmExecCtx *ctx, AmVal pair,
-                        const uint8_t **kb, uint32_t *kl, AmVal *val) {
-    AmPairObj *pr = (AmPairObj *)am_val_obj(ctx, pair, AM_TAG_PAIR);
-    if (pr == NULL || !am_val_get_str(ctx, pr->car, kb, kl)) return false;
-    if (val != NULL) *val = pr->cdr;
-    return true;
-}
-
-/* Single-pass name index over old struct fields preserving first-match semantics. */
-static int mig_field_idx_init(Mig *m, const AmVal *f, uint32_t fc, uint32_t new_fc,
-                              MigFieldIdx *out) {
-    am_memset(out, 0, sizeof(*out));
-    out->ctx = m->ctx;
-    AmVal *pairs = NULL;
-    uint32_t pn = 0;
-    if (fc != 2U || !am_val_get_vec(m->ctx, f[1], &pairs, &pn) || pn == 0U) return AM_OK;
-    out->pairs = pairs;
-    out->pn = pn;
-    if (pn <= 4U || new_fc <= 1U) return AM_OK;
-    if (pn > (1U << 20)) return AM_ERR_STATE_TOO_LARGE;
-    uint32_t cap = 8U;
-    while (cap < pn * 2U) cap <<= 1U;
-    uint32_t *ht = (uint32_t *)am_arena_alloc_raw(m->ctx->arena, 4U * (size_t)cap);
-    if (ht == NULL) return AM_ERR_OOM;
-    am_memset(ht, 0, 4U * (size_t)cap);
-    uint32_t mask = cap - 1U;
-    for (uint32_t i = 0; i < pn; ++i) {
-        const uint8_t *nb; uint32_t nl;
-        if (!mig_pair_kv(m->ctx, pairs[i], &nb, &nl, NULL)) continue;
-        uint32_t slot = (uint32_t)am_reload_s_hash(nb, nl) & mask;
-        for (;;) {
-            uint32_t ent = ht[slot];
-            if (ent == 0U) { ht[slot] = i + 1U; break; }
-            const uint8_t *eb; uint32_t el;
-            if (mig_pair_kv(m->ctx, pairs[ent - 1U], &eb, &el, NULL) &&
-                el == nl && am_memcmp(eb, nb, nl) == 0) break; /* keep first match */
-            slot = (slot + 1U) & mask;
-        }
-    }
-    out->ht = ht;
-    out->mask = mask;
-    return AM_OK;
-}
-
-static bool mig_field_idx_find(const MigFieldIdx *idx, const uint8_t *fname, uint32_t fnl,
-                               AmVal *out) {
-    if (idx->pn == 0U) return false;
-    const uint8_t *nb; uint32_t nl;
-    AmVal v;
-    if (idx->ht == NULL) {
-        for (uint32_t i = 0; i < idx->pn; ++i) {
-            if (mig_pair_kv(idx->ctx, idx->pairs[i], &nb, &nl, &v) &&
-                nl == fnl && am_memcmp(nb, fname, fnl) == 0) { *out = v; return true; }
-        }
-        return false;
-    }
-    uint32_t slot = (uint32_t)am_reload_s_hash(fname, fnl) & idx->mask;
-    while (idx->ht[slot] != 0U) {
-        if (mig_pair_kv(idx->ctx, idx->pairs[idx->ht[slot] - 1U], &nb, &nl, &v) &&
-            nl == fnl && am_memcmp(nb, fname, fnl) == 0) { *out = v; return true; }
-        slot = (slot + 1U) & idx->mask;
-    }
-    return false;
-}
-
-static AmVal *mig_alloc_vals(Mig *m, uint32_t n, int *rc) {
-    *rc = AM_OK;
-    if (n == 0U) return NULL;
-    AmVal *a = (AmVal *)am_arena_alloc_raw(m->ctx->arena, 8U * (size_t)n);
-    if (a == NULL) *rc = AM_ERR_OOM;
-    return a;
-}
-
-static int mig_synth_default(Mig *m, uint32_t tpos, uint32_t depth, AmVal *out) {
-    if (depth > AM_AMST_MAX_DEPTH) return AM_ERR_STATE_TOO_LARGE;
-    if (tpos >= m->d_len) return AM_ERR_INVALID;
-    int err = 0;
-    switch (m->d[tpos]) {
-        case AMR_SD_NIL: case AMR_SD_LIST: *out = AM_NIL; return AM_OK;
-        case AMR_SD_BOOL: *out = AM_FALSE; return AM_OK;
-        case AMR_SD_I59:  *out = am_val_from_i59(0); return AM_OK;
-        case AMR_SD_UTF8: {
-            static const uint8_t empty[1] = { 0 };
-            *out = am_rt_mk_str(m->ctx, empty, 0, &err);
-            return err;
-        }
-        case AMR_SD_VEC: *out = am_rt_mk_vec(m->ctx, NULL, 0, &err); return err;
-        case AMR_SD_REF: {
-            if (m->d_len - tpos < 3U) return AM_ERR_INVALID;
-            uint16_t idx = am_rd_u16(m->d + tpos + 1U);
-            if (idx >= m->type_count) return AM_ERR_INVALID;
-            int64_t key = am_reload_s_ctor(MIG_D(m), m->types[idx], NULL, -1, MIG_H(m)), pos = MIG_KEY_OFF(key);
-            if (key <= 0) return AM_ERR_INVALID;
-            bool is_st = (m->d[m->types[idx]] == AMR_SD_STRUCT);
-            uint32_t fc = MIG_KEY_FC(key);
-            AmVal *flds = mig_alloc_vals(m, fc, &err);
-            if (err != AM_OK) return err;
-            for (uint32_t i = 0; i < fc; ++i) {
-                if (is_st) pos = am_reload_s_skip_name(MIG_D(m), pos);
-                int rc = mig_synth_default(m, (uint32_t)pos, depth + 1U, &flds[i]);
-                if (rc != AM_OK) return rc;
-                pos = am_reload_s_skip_texpr(MIG_D(m), pos);
-            }
-            *out = am_rt_mk_struct(m->ctx, am_struct_tag((uint16_t)(idx + 1U), MIG_KEY_CTOR(key)), flds, fc, &err);
-            return err;
-        }
-        default: return AM_ERR_INVALID;
-    }
-}
-
-/* Migrate one value against the type expression at tpos: a matching AMST node keeps its data and rebuilds its
- * children, anything else becomes def_val. Children take their default from def_val when it has the same shape. */
-static int mig_val(Mig *m, uint32_t tpos, AmVal old_amst, AmVal def_val,
-                   uint32_t depth, AmVal *out) {
-    if (depth > AM_AMST_MAX_DEPTH) return AM_ERR_STATE_TOO_LARGE;
-    if (tpos >= m->d_len) return AM_ERR_INVALID;
-    uint32_t t = m->d[tpos], toff = tpos, idx = 0;
-    if (t == AMR_SD_REF) {
-        if (m->d_len - tpos < 3U) return AM_ERR_INVALID;
-        idx = am_rd_u16(m->d + tpos + 1U);
-        if (idx >= m->type_count || m->types[idx] >= m->d_len) return AM_ERR_INVALID;
-        toff = m->types[idx];
-        t = m->d[toff];
-    } else if (t > AMR_SD_VEC) {
-        return AM_ERR_INVALID;
-    }
-    uint32_t fc = 0, nml, n = 0, dn = 0;
-    const uint8_t *nm;
-    int64_t x, key = 0, pos = tpos + 1U;
-    AmVal *elems = NULL, *defs = NULL, *f = mig_amst_fields(m->ctx, old_amst, (uint16_t)t, &fc);
-    if (t == AMR_SD_NIL) def_val = AM_NIL;
-    bool ok = f != NULL && fc >= (t < AMR_SD_STRUCT ? (t != AMR_SD_NIL) : t - 4U);
-    if (ok && t >= AMR_SD_STRUCT) {
-        /* An ADT node also names its constructor; a struct is found by its own name. */
-        ok = am_val_get_str(m->ctx, f[0], &nm, &nml) && am_reload_s_name_eq(MIG_D(m), toff + 1U, nm, nml) != 0 &&
-             (t == AMR_SD_STRUCT ||
-              (am_val_get_str(m->ctx, f[1], &nm, &nml) && am_val_get_vec(m->ctx, f[2], &elems, &fc)));
-        if (ok) {
-            key = am_reload_s_ctor(MIG_D(m), toff, nm, nml, MIG_H(m));
-            if (key < 0) return AM_ERR_INVALID;
-            pos = MIG_KEY_OFF(key);
-            n = MIG_KEY_FC(key);
-            ok = key != 0 && (t == AMR_SD_STRUCT || n == fc);
-        }
-    } else if (ok) {
-        ok = t == AMR_SD_NIL || (t == AMR_SD_BOOL ? am_val_is_bool(f[0]) : t == AMR_SD_I59 ? am_val_get_i64(f[0], &x) :
-             t == AMR_SD_UTF8 ? am_val_get_str(m->ctx, f[0], &nm, &nml) : am_val_get_vec(m->ctx, f[0], &elems, &n));
-        if (ok && t < AMR_SD_LIST) { m->preserved++; *out = t == AMR_SD_NIL ? AM_NIL : f[0]; return AM_OK; }
-    }
-    if (!ok) { m->defaulted++; *out = def_val; return AM_OK; }
-
-    uint32_t tag = am_struct_tag((uint16_t)(idx + 1U), MIG_KEY_CTOR(key));
-    if (t == AMR_SD_VEC) {
-        if (!am_val_get_vec(m->ctx, def_val, &defs, &dn) || dn == 0U) defs = NULL;
-    } else if (t == AMR_SD_LIST) {
-        AmPairObj *dp = (AmPairObj *)am_val_obj(m->ctx, def_val, AM_TAG_PAIR);
-        if (dp != NULL) defs = &dp->car;
-    } else {
-        AmStructObj *dso = (AmStructObj *)am_val_obj(m->ctx, def_val, AM_TAG_STRUCT);
-        if (dso != NULL && dso->type_tag == tag && dso->field_count == n) defs = am_struct_fields(dso);
-    }
-    int err = 0;
-    AmVal *vals = mig_alloc_vals(m, n, &err);
-    MigFieldIdx fidx;
-    if (err == AM_OK && t == AMR_SD_STRUCT) err = mig_field_idx_init(m, f, fc, n, &fidx);
-    for (uint32_t i = 0; i < n && err == AM_OK; ++i) {
-        AmVal old_v = AM_NIL, def_v = AM_NIL;
-        bool found = true;
-        if (t == AMR_SD_STRUCT) {
-            int64_t end = am_reload_s_skip_name(MIG_D(m), pos);
-            if (end < 0) return AM_ERR_INVALID;
-            found = mig_field_idx_find(&fidx, m->d + pos + 2, (uint32_t)(end - pos - 2), &old_v);
-            pos = end;
-        } else {
-            old_v = elems[i];
-        }
-        if (defs != NULL) def_v = defs[t < AMR_SD_STRUCT ? 0U : i];
-        else err = mig_synth_default(m, (uint32_t)pos, depth + 1U, &def_v);
-        if (err != AM_OK) break;
-        if (found) {
-            err = mig_val(m, (uint32_t)pos, old_v, def_v, depth + 1U, &vals[i]);
-        } else {
-            m->defaulted++;
-            vals[i] = def_v;
-        }
-        if (t >= AMR_SD_STRUCT) pos = am_reload_s_skip_texpr(MIG_D(m), pos);
-    }
-    if (err != AM_OK) return err;
-    if (t >= AMR_SD_STRUCT) {
-        *out = am_rt_mk_struct(m->ctx, tag, vals, n, &err);
-    } else if (t == AMR_SD_VEC) {
-        *out = am_rt_mk_vec(m->ctx, vals, n, &err);
-    } else {
-        *out = AM_NIL;
-        while (n > 0U && err == 0) *out = am_rt_mk_pair(m->ctx, vals[--n], *out, &err);
-    }
-    return err;
-}
-
-static int structural_migrate(AmApp *app, AmCodeSlot *ns, AmVal old_amst, AmVal def_val,
+static int structural_migrate(AmExecCtx *ctx, const AmCodeSlot *ns, AmVal old_amst, AmVal def_val,
                               AmLiveReloadReport *rep, AmVal *out_state) {
-    Mig m;
-    am_memset(&m, 0, sizeof(m));
-    m.ctx = &app->ctx;
-    m.d = ns->desc;
-    m.d_len = ns->desc_len;
-    int root = am_sd_index(m.ctx, m.d, m.d_len, &m.types, &m.type_count);
+    AmArena *a = ctx->arena;
+    uint32_t *types = NULL, type_count = 0;
+    int root = am_sd_index(ctx, ns->desc, ns->desc_len, &types, &type_count);
     if (root < 0) return root;
-    if (m.type_count != 0U) {
-        m.min_h = (uint8_t *)am_arena_alloc_raw(m.ctx->arena, m.type_count);
-        if (m.min_h == NULL) return AM_ERR_OOM;
-        am_memset(m.min_h, 127, m.type_count);
-        if (am_reload_s_heights(MIG_D(&m), m.types, MIG_H(&m), NULL, -1) != 0) return AM_ERR_INVALID;
-    }
-    int rc = mig_val(&m, (uint32_t)root, old_amst, def_val, 1U, out_state);
+    int64_t st[13U * (AM_AMST_MAX_DEPTH + 1U)]; /* one block, then a frame per level: see RlMig and RlFrame */
+    st[0] = (int64_t)(uintptr_t)a->base;
+    st[1] = (int64_t)a->used;
+    st[2] = ctx->work;
+    st[3] = st[4] = 0;
+    st[5] = (int64_t)old_amst;
+    st[6] = (int64_t)def_val;
+    st[7] = root;
+    st[8] = type_count;
+    int rc = (int)am_reload_s_migrate(ns->desc, ns->desc_len, types, a->base, (int64_t)a->cap, NULL, -1,
+                                      (uint8_t *)st, (int64_t)sizeof(st));
+    a->used = (size_t)st[1];
+    ctx->work = st[2];
     if (rc != AM_OK) return rc;
-    rep->fields_preserved = m.preserved;
-    rep->fields_defaulted = m.defaulted;
+    rep->fields_preserved = (uint32_t)st[3];
+    rep->fields_defaulted = (uint32_t)st[4];
+    *out_state = (AmVal)st[5];
     return AM_OK;
 }
 
@@ -577,7 +343,7 @@ static int reload_migrate_state(AmApp *app, AmCodeSlot *ns, uint32_t flags, bool
         rc = am_amst_decode_amstval(ctx, amst, amst_len, &tree);
         if (rc == AM_OK || live) rep->mode = AM_RELOAD_MODE_AUTO_MIGRATED;
         if (rc == AM_OK) rc = am_engine_init(app, ns, &aux);
-        if (rc == AM_OK) rc = structural_migrate(app, ns, tree, aux, rep, st);
+        if (rc == AM_OK) rc = structural_migrate(ctx, ns, tree, aux, rep, st);
     } else {
         return AM_ERR_SCHEMA_MISMATCH;
     }
