@@ -36,9 +36,11 @@
     "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@_@@_@________MG__________G_@_@DW__________________________@@@@_@__________________________@@@_@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
   ;; Single-byte lookup in fast-lut-str!.
   (defmacro fast-lut! (b) `(byte (fast-lut-str!) ,b))
-  ;; Shared 256-byte percent-encoding literal table (1=unreserved, 2=reserved, 4=form).
-  (defmacro enc-lut! (b)
-    `(byte "0000000000000000000000000000000002022022226225525555555555220202255555555555555555555555555202050555555555555555555555555550001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ,b))
+  ;; 256-byte percent-encoding/varchar/LDH table (1=unres, 2=unres|res, 4=form, 8=varchar A-Za-z0-9_, 16=LDH A-Za-z0-9-).
+  (defmacro enc-lut-str! ()
+    "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@B@BB@BBBBFBBWGB__________BB@B@BB__________________________B@B@O@__________________________@@@C@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
+  ;; Single-byte lookup in enc-lut-str!.
+  (defmacro enc-lut! (b) `(byte (enc-lut-str!) ,b))
   ;; Shared 256-byte query-field table literal (1=form-key, 2=rfc-key, 4=form-val, 8=rfc-val, 16=form-unchanged).
   (defmacro q-lut-str! ()
     "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@O@@O@@OOO_ZO__O__________OO@L@OO__________________________@@@@_@__________________________@@@O@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
@@ -53,36 +55,38 @@
   (def- escaped ((s str) (i i64) (end i64)) -> i64
     (if (fx>= (fx+ i 2) end) -1
       (let ((a (hex-val! (byte s (fx+ i 1)))) (b (hex-val! (byte s (fx+ i 2)))))
-        (if (or (fx< a 0) (fx< b 0)) -1 (fxor (fxshl a 4) b)))))
+        (if (fx< (fxor a b) 0) -1 (fxor (fxshl a 4) b)))))
   ;; Search a bounded component span without constructing a substring; absent separators land at end.
   (def- until ((s str) (b i64) (i i64) (end i64)) -> i64 (if (fx>= i end) end (let ((j (bytes-find-byte-in s i end b))) (if (fx< j 0) end j))))
   ;; Avoid allocating for an entire unchanged input span.
   (def- span ((s str) (lo i64) (hi i64)) -> str (cond ((fx= lo hi) "") ((and (fx= lo 0) (fx= hi (len s))) s) (t (sub s lo hi))))
-  ;; 8B u64 SWAR non-match mask: 0=A-Za-z0-9/, 1=A-Za-z0-9&()*+,-./:;= (^1 swaps '<'/'='), 2=A-Za-z0-9.-, 3=A-Za-z0-9.
+  ;; 8B carry-free u64 SWAR non-match mask: 0=A-Za-z0-9/, 1=qf-fast, 2=A-Za-z0-9.-, 3=A-Za-z0-9.
   (defmacro swar8-uri-bad (w kind)
     (let* ((c01 72340172838076673) (c20 (* 32 c01)) (c80 (* 128 c01)) (c7f (* 127 c01)) (c1f (* 31 c01)) (c05 (* 5 c01)))
       (if (= kind 1)
-        `(let* ((__sw ,w) (__ci (u64-or __sw ,c20)) (__al (u64-xor (u64+ __ci ,c1f) (u64+ __ci ,c05))) (__x1 (u64-xor __sw ,c01)))
+        `(let* ((__sw ,w) (__lo (u64-and __sw ,c7f)) (__ci (u64-or __lo ,c20))
+                (__al (u64-xor (u64+ __ci ,c1f) (u64+ __ci ,c05))) (__x1 (u64-xor __lo ,c01)))
            (u64-and (u64-or __sw (u64-not (u64-or __al (u64-xor (u64+ __x1 ,(* 89 c01)) (u64+ __x1 ,(* 67 c01)))))) ,c80))
         (let* ((lo (cond ((= kind 0) 47) ((= kind 2) 45) (t 48)))
-               (rng `(u64-xor (u64+ __sw ,(* (- 128 lo) c01)) (u64+ __sw ,(* 70 c01))))
-               (rng2 (if (= kind 2) `(u64-and ,rng (u64+ (u64-xor __sw ,(* 47 c01)) ,c7f)) rng)))
-          `(let* ((__sw ,w) (__ci (u64-or __sw ,c20)) (__al (u64-xor (u64+ __ci ,c1f) (u64+ __ci ,c05))))
+               (rng `(u64-xor (u64+ __lo ,(* (- 128 lo) c01)) (u64+ __lo ,(* 70 c01))))
+               (rng2 (if (= kind 2) `(u64-and ,rng (u64+ (u64-xor __lo ,(* 47 c01)) ,c7f)) rng)))
+          `(let* ((__sw ,w) (__lo (u64-and __sw ,c7f)) (__ci (u64-or __lo ,c20))
+                  (__al (u64-xor (u64+ __ci ,c1f) (u64+ __ci ,c05))))
              (u64-and (u64-or __sw (u64-not (u64-or __al ,rng2))) ,c80))))))
-  ;; Frameless 1-byte BCE NOGC-leaf scanner for any fast-lut-str! mask (1=path, 2=path-nodot, 4=qf, 8=reg).
+  ;; Bitwise-AND of 8 L1D-cached 256B table bytes at s[i..i+7] (highest index first for single-check BCE).
+  (defmacro lut8-and! (tb s i)
+    `(fxand (fxand (fxand (byte ,tb (byte ,s (fx+ ,i 7))) (byte ,tb (byte ,s (fx+ ,i 6)))) (fxand (byte ,tb (byte ,s (fx+ ,i 5))) (byte ,tb (byte ,s (fx+ ,i 4)))))
+            (fxand (fxand (byte ,tb (byte ,s (fx+ ,i 3))) (byte ,tb (byte ,s (fx+ ,i 2)))) (fxand (byte ,tb (byte ,s (fx+ ,i 1))) (byte ,tb (byte ,s ,i))))))
+  ;; Frameless 1-byte 0-BCE NOGC-leaf scanner for any fast-lut-str! mask (1=path, 2=path-nodot, 4=qf, 8=reg).
   (def- scan-fast-mask ((s str) (i i64) (hi i64) (mask i64)) -> i64
     (if (or (fx>= i hi) (fx= (fxand (fast-lut! (byte s i)) mask) 0)) i (scan-fast-mask s (fx+ i 1) hi mask)))
   ;; Validate standalone path component with fast-lut! scanner.
   (def- scan-path-all ((s str) (i i64) (n i64)) -> bool
-    (let ((j (scan-fast-mask s i n 1)))
-      (cond ((fx= j n) t) ((and (fx= (byte s j) 37) (fx> (escaped s j n) 0)) (scan-path-all s (fx+ j 3) n)) (t nil))))
+    (let ((j (scan-fast-mask s i n 1))) (cond ((fx= j n) t) ((and (fx= (byte s j) 37) (fx> (escaped s j n) 0)) (scan-path-all s (fx+ j 3) n)) (t nil))))
   ;; Validate standalone reg-name component with fast-lut! scanner.
   (def- scan-reg-all ((s str) (i i64) (n i64)) -> bool
     (let ((j (scan-fast-mask s i n 8)))
-      (cond ((fx= j n) t)
-            ((fx= (byte s j) 37)
-             (let ((v (escaped s j n))) (and (fx> v 0) (or (not (fx= (fxand (enc-lut! v) 1) 0)) (fx>= v 128)) (scan-reg-all s (fx+ j 3) n))))
-            (t nil))))
+      (cond ((fx= j n) t) ((fx= (byte s j) 37) (let ((v (escaped s j n))) (and (fx> v 0) (or (not (fx= (fxand (enc-lut! v) 1) 0)) (fx>= v 128)) (scan-reg-all s (fx+ j 3) n)))) (t nil))))
   ;; Extract byte at bit-shift sh from u64 w as a proven fixnum (0..255) with zero runtime tag check.
   (defmacro u64-byte! (w sh) `(let ((__ub (u64->i64 (u64-and (u64-shr ,w ,sh) 255)))) (if (fixnump __ub) __ub 0)))
   ;; Cast an already-masked 0..255 u64 value to a proven fixnum with zero runtime tag check.
@@ -150,7 +154,7 @@
   ;; Validate query+fragment s[i..hi) returning (ok, fpos-or-hi) via single-state 8B-SWAR scan-base-qf kernel.
   (def- scan-qf-only ((s str) (i i64) (hi i64) (fpos i64)) -> (values bool i64)
     (if (or (fx< i 0) (fx> hi (len s))) (values nil 0) (bind ((ok bool) (_a i64) (_q i64) (f i64)) (scan-base-qf s 0 i hi fpos) (values ok f))))
-  ;; Validate path, query, and fragment in one bounded 8-byte u64 SWAR pass, calling scan-qf-only on '?'/'#'.
+  ;; Validate path, query, and fragment in one bounded 8-byte carry-free u64 SWAR pass, calling scan-qf-only on '?'/'#'.
   (def- scan-pqf-flags ((s str) (i i64) (hi i64) (fl i64)) -> (values bool i64 i64 i64)
     (let ((j (if (fx<= (fx+ i 8) hi)
                (let ((bad (swar8-uri-bad (bytes-u64-at s i) 0)))
@@ -248,17 +252,25 @@
           (and (fx> dot (fx+ lo 1)) (fx< (fx+ dot 1) hi)
             (hexadecimal? s (fx+ lo 1) dot) (component? s (fx+ dot 1) hi 4)))
         (and (fx<= (fx- hi lo) 45) (ipv6? s lo hi)))))
-  ;; Find the first '%' or ASCII uppercase byte in s[i..n).
+  ;; 8B carry-free u64 SWAR scan for the first '%' or ASCII uppercase byte in s[i..n).
   (def- normalize-next-fold ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n (let ((b (byte s i))) (if (or (fx= b 37) (and (fx>= b 65) (fx<= b 90))) i (normalize-next-fold s (fx+ i 1) n)))))
-  ;; Lowercase and push a percent-free pure-ASCII slice s[i..hi) into out via inline 8B u64 + 4B u32 SWAR stores.
+    (cond ((fx<= (fx+ i 8) n)
+           (let* ((w (bytes-u64-at s i)) (lo7 (u64-and w 9187201950435737471)) (z37 (u64-xor lo7 2676586395008836901))
+                  (bad (u64-and (u64-and (u64-or (u64-xor (u64+ lo7 4557430888798830399) (u64+ lo7 2676586395008836901))
+                                                 (u64-not (u64-or (u64+ z37 9187201950435737471) z37))) (u64-not w)) 9259542123273814144)))
+             (if (u64= bad 0) (normalize-next-fold s (fx+ i 8) n) (fx+ i (fxshr (i64-ctz bad) 3)))))
+          ((fx>= i n) n)
+          (t (let ((b (byte s i))) (if (or (fx= b 37) (and (fx>= b 65) (fx<= b 90))) i (normalize-next-fold s (fx+ i 1) n))))))
+  ;; Lowercase ASCII A..Z in a percent-free slice s[i..hi) into out via carry-free 8B u64 + 4B u32 SWAR (preserves UTF-8).
   (def- push-lower-ascii! ((s str) (i i64) (hi i64) (out !strbuf)) -> !strbuf
     (cond
       ((fx<= (fx+ i 8) hi)
-       (let* ((w (bytes-u64-at s i)) (up (u64-and (u64-xor (u64+ w 4557430888798830399) (u64+ w 2676586395008836901)) 9259542123273814144)))
+       (let* ((w (bytes-u64-at s i)) (lo7 (u64-and w 9187201950435737471))
+              (up (u64-and (u64-and (u64-xor (u64+ lo7 4557430888798830399) (u64+ lo7 2676586395008836901)) (u64-not w)) 9259542123273814144)))
          (push-lower-ascii! s (fx+ i 8) hi (strbuf-push-u64! out (u64-or w (u64-shr up 2))))))
       ((fx<= (fx+ i 4) hi)
-       (let* ((w (bytes-u32-at s i)) (up (fxand (fxxor (fx+ w 1061109567) (fx+ w 623191333)) 2155905152)))
+       (let* ((w (bytes-u32-at s i)) (lo7 (fxand w 2139062143))
+              (up (fxand (fxand (fxxor (fx+ lo7 1061109567) (fx+ lo7 623191333)) (fxxor w -1)) 2155905152)))
          (push-lower-ascii! s (fx+ i 4) hi (strbuf-push-u32! out (fxor w (fxshr up 2))))))
       ((fx< i hi)
        (let ((b (byte s i)))
@@ -271,15 +283,16 @@
              ((out !strbuf) (if (and pct (fx= (fxand (enc-lut! v) 1) 0)) (push-escape! out v)
                               (strbuf-push-byte! out (if fold (lower v) v)))))
         (norm-push-copy s (fx+ i (if pct 3 1)) hi fold out))))
-  ;; Normalize a bounded slice s[lo..hi) directly to a string without allocating an input substring first.
+  ;; Normalize a bounded slice s[lo..hi) directly to a string using 8B SWAR lowercasing when percent-free.
   (def- normalize-slice ((s str) (lo i64) (hi i64) (fold bool)) -> str
     (let ((i (if fold (normalize-next-fold s lo hi) (until s 37 lo hi))))
       (if (fx= i hi) (span s lo hi)
         (let* (((out !strbuf) (strbuf-new (fx- hi lo)))
                ((out !strbuf) (if (fx< lo i) (strbuf-push-slice! out s lo i) out))
-               ((out !strbuf) (norm-push-copy s i hi fold out)))
+               ((out !strbuf) (if (and fold (fx< (bytes-find-byte-in s i hi 37) 0))
+                                (push-lower-ascii! s i hi out) (norm-push-copy s i hi fold out))))
           (strbuf-to-str out)))))
-  ;; Find the directory boundary or final DNS label in [lo, i] without a split allocation.
+  ;; Find the directory boundary or final DNS label in [lo, i] without a split allocation (100% frameless leaf).
   (def- after-last-in ((s str) (b i64) (lo i64) (i i64)) -> i64 (cond ((fx< i lo) lo) ((fx= (byte s i) b) (fx+ i 1)) (t (after-last-in s b lo (fx- i 1)))))
   ;; Scan inline for the next slash byte within [i, end).
   (def- find-slash ((s str) (i i64) (end i64)) -> i64 (if (or (fx>= i end) (fx= (byte s i) 47)) i (find-slash s (fx+ i 1) end)))
@@ -664,7 +677,9 @@
          (if (u64= bad 0) (scan-rel-loop s rlo (fx+ i 8) hi st)
            (let* ((tz (i64-ctz bad)) (sh (fxand tz -8)) (j (fx+ i (fxshr sh 3))) (b (u64-byte! w sh)))
              (if (fx= (fxand (fast-lut! b) 2) 0)
-               (rel-path-stop! s rlo j hi st b) (scan-rel-loop s rlo (fx+ j 1) hi st))))))
+               (rel-path-stop! s rlo j hi st b)
+               (let ((b2 (u64-and bad (u64- bad 1))))
+                 (scan-rel-loop s rlo (if (u64= b2 0) (fx+ i 8) (fx+ i (fxshr (i64-ctz b2) 3))) hi st)))))))
       (t (let ((b (byte s i)))
            (if (not (fx= (fxand (fast-lut! b) (if (not (fx= (fxand st 16) 0)) 2 16)) 0))
              (scan-rel-loop s rlo (fx+ i 1) hi st) (rel-path-stop! s rlo i hi st b))))))
@@ -867,8 +882,8 @@
                                   (t (emit-segs r (reverse rest) out))))
              ((out !strbuf) (if (fx< rq rn) (strbuf-push-slice! out r rq rn) out)))
         (res/Ok (strbuf-to-str out)))))
-  ;; Fast-path resolution of a validated relative string ref against an absolute hierarchical parsed Uri.
-  (def- resolve-parsed-rel ((base Uri) (scheme str) (host str) (r str) (rq i64) (rf i64) (rn i64)) -> (res/Result str str)
+  ;; Fast-path resolution of a validated relative string ref against an absolute hierarchical parsed Uri (rfl bit 0 = has dot).
+  (def- resolve-parsed-rel ((base Uri) (scheme str) (host str) (r str) (rq i64) (rf i64) (rn i64) (rfl i64)) -> (res/Result str str)
     (let* ((user (uri-userinfo base)) (port (uri-port-text base))
            (olen (fx+ (fx+ (len scheme) 3)
                    (fx+ (if user (fx+ 1 (len user)) 0)
@@ -885,7 +900,7 @@
                     ((out !strbuf) (if (fx> rn 0) (strbuf-push-str! out r) out)))
                (res/Ok (strbuf-to-str out))))))
         ((fx= (byte r 0) 47)
-         (if (no-slash-dot? r 0 rq)
+         (if (or (fx= (fxand rfl 1) 0) (no-slash-dot? r 0 rq))
            (finish-parsed-rel scheme user host port "" 0 r 0 0 0 nil 0 rn (fx+ olen rn))
            (bind ((_nbhi i64) (nseg i64) (s0 i64) (s1 i64) (rest (list i64)) (plen i64))
              (scan-ref-dots "" 0 0 r 0 rq nil 0 0 0 nil 0)
@@ -895,14 +910,14 @@
                   (bhi (if (fx> dir-end 0) (fx- dir-end 1) 0)))
              (if (and (fx> bhi 0) (fx>= (bytes-find-byte-in bpath 0 bhi 46) 0))
                (match (uri-parse r) ((res/Ok ru) (resolve-parts base ru)) ((res/Err e) (res/Err e)))
-               (bind ((pbhi i64) (ri i64)) (peel-leading-dots bpath 0 bhi r 0 rq)
-                 (if (and (fx< ri rq) (not (fx= (byte r ri) 46)) (no-slash-dot? r ri rq))
+               (bind ((pbhi i64) (ri i64)) (if (fx= (fxand rfl 1) 0) (values bhi 0) (peel-leading-dots bpath 0 bhi r 0 rq))
+                 (if (or (fx= (fxand rfl 1) 0) (and (fx< ri rq) (not (fx= (byte r ri) 46)) (no-slash-dot? r ri rq)))
                    (let ((total (fx+ (fx+ (fx+ olen pbhi) 1) (fx- rn ri))))
                      (if (fx> total 65536) (bad "URI output exceeds 65536 bytes")
                        (let* (((out !strbuf) (push-origin scheme user host port (strbuf-new total)))
                               ((out !strbuf) (if (fx> pbhi 0) (strbuf-push-slice! out bpath 0 pbhi) out))
                               ((out !strbuf) (strbuf-push-byte! out 47))
-                              ((out !strbuf) (strbuf-push-slice! out r ri rn)))
+                              ((out !strbuf) (if (fx= ri 0) (strbuf-push-str! out r) (strbuf-push-slice! out r ri rn))))
                          (res/Ok (strbuf-to-str out)))))
                    (bind ((nbhi i64) (nseg i64) (s0 i64) (s1 i64) (rest (list i64)) (plen i64))
                      (scan-ref-dots bpath 0 pbhi r ri rq t 0 0 0 nil pbhi)
@@ -917,8 +932,8 @@
             (let ((rn (len r)))
               (if (and (fx>= rn 2) (fx= (byte r 0) 47) (fx= (byte r 1) 47))
                 (match (uri-parse ref) ((res/Ok ru) (resolve-parts base ru)) ((res/Err e) (res/Err e)))
-                (bind ((rok bool) (rq i64) (rf i64) (_fl i64)) (scan-rel-loop r 0 0 rn 0)
-                  (if rok (resolve-parsed-rel base scheme host r rq rf rn)
+                (bind ((rok bool) (rq i64) (rf i64) (rfl i64)) (scan-rel-loop r 0 0 rn 0)
+                  (if rok (resolve-parsed-rel base scheme host r rq rf rn rfl)
                     (match (uri-parse ref) ((res/Ok ru) (resolve-parts base ru)) ((res/Err e) (res/Err e)))))))
             (match (uri-parse ref) ((res/Ok ru) (resolve-parts base ru)) ((res/Err e) (res/Err e))))))))
   ;; Resolve against absolute text or its parsed equivalent, honoring an explicit reference scheme.
@@ -1235,9 +1250,16 @@
   ;; Normalize case and escapes first. Rootless relative paths need a base before removing dots.
   (def (uri-normalize a) ((text a)) -> (res/Result str str)
     (let ((x (erase-any! text))) (if (stringp x) (normalize-str-fast x) (normalize-general text))))
-  ;; Scalar tail scan for literal bytes under enc-lut mask (1=unreserved, 4=form).
+  ;; Frameless 1-byte 0-BCE NOGC-leaf scanner for enc-lut-str! masks (1=unres, 2=unres|res, 4=form, 8=varchar, 16=LDH).
+  (def- enc-scan-1 ((s str) (i i64) (end i64) (mask i64)) -> i64 (if (or (fx>= i end) (fx= (fxand (enc-lut! (byte s i)) mask) 0)) i (enc-scan-1 s (fx+ i 1) end mask)))
+  ;; Unrolled 16-byte (8B+8B) 0-BCE L1D-LUT scanner for enc-lut-str! masks (4 args, 1 spill, guarded by i + 16 <= end).
+  (def- enc-scan-16 ((s str) (i i64) (lim i64) (mask i64)) -> i64
+    (if (fx> i lim) i
+      (let ((tb (enc-lut-str!)))
+        (cond ((fx= (fxand (lut8-and! tb s i) mask) 0) i) ((fx= (fxand (lut8-and! tb s (fx+ i 8)) mask) 0) (fx+ i 8)) (t (enc-scan-16 s (fx+ i 16) lim mask))))))
+  ;; Dispatches >=32B enc-lut-str! spans to 0-BCE enc-scan-16, tail-calling frameless enc-scan-1.
   (def- enc-scan-tail ((s str) (i i64) (end i64) (mask i64)) -> i64
-    (if (or (fx>= i end) (fx= (fxand (enc-lut! (byte s i)) mask) 0)) i (enc-scan-tail s (fx+ i 1) end mask)))
+    (if (fx<= (fx+ i 32) end) (enc-scan-1 s (enc-scan-16 s i (fx- end 16) mask) end mask) (enc-scan-1 s i end mask)))
   ;; Encode s[i..end) starting at non-literal byte i into out, tracking remaining budget rem; clears out on failure.
   (def- enc-write-tail! ((s str) (i i64) (end i64) (mask i64) (form bool) (rem i64) (out !strbuf)) -> !strbuf
     (let ((b (byte s i)))
@@ -1247,12 +1269,10 @@
             (let (((out !strbuf) (if (fx= cost 1) (strbuf-push-byte! out 43) (push-escape! out b))))
               (if (fx= next end) out
                 (let ((b1 (byte s next)))
-                  (if (fx= (fxand (enc-lut! b1) mask) 0)
-                    (enc-write-tail! s next end mask form rem1 out)
-                    (let* ((j (enc-scan-tail s (fx+ next 1) end mask))
-                           (run (fx- j next))
-                           ((out !strbuf) (if (fx= run 1) (strbuf-push-byte! out b1)
-                                            (strbuf-push-slice! out s next j))))
+                  (if (fx= (fxand (enc-lut! b1) mask) 0) (enc-write-tail! s next end mask form rem1 out)
+                    (let* ((n1 (fx+ next 1)) (p (if (fx<= (fx+ n1 8) end) (fx+ n1 8) end)) (j0 (enc-scan-1 s n1 p mask))
+                           (j (if (fx< j0 p) j0 (enc-scan-tail s j0 end mask))) (run (fx- j next))
+                           ((out !strbuf) (if (fx= run 1) (strbuf-push-byte! out b1) (strbuf-push-slice! out s next j))))
                       (if (fx= j end) out (enc-write-tail! s j end mask form (fx- rem1 run) out))))))))))))
   ;; Encode a single byte-string component in one pass; return unchanged unreserved spans zero-copy.
   (def (uri-encode-component a) ((raw a)) -> (res/Result str str)
@@ -1270,10 +1290,21 @@
                           ((out !strbuf) (enc-write-tail! s j end 1 nil (fx- 65536 j) out)))
                      (if (fx< (strbuf-len out) end) (bad "invalid component or output exceeds 65536 bytes")
                        (res/Ok (strbuf-to-str out))))))))))))
-  ;; Scalar scan for non-form percent-decoding stopping at '%' or a control byte.
+  ;; 3-constant carry-free 8B u64 SWAR mask flagging control bytes (<32 or 127) via ((w & 0x7f)+1)&0x7f < 33.
+  (defmacro swar8-ctrl-bad (w)
+    `(let* ((__cw ,w) (__c7 9187201950435737471) (__cx (u64-and (u64+ (u64-and __cw __c7) 72340172838076673) __c7)))
+       (u64-and (u64-not (u64-or (u64+ __cx 6872316419617283935) __cw)) (u64-not __c7))))
+  ;; 8B + 1B 3-constant carry-free SWAR validator rejecting control bytes (<32 or 127) in s[i..end).
+  (def- no-ctrl-swar? ((s str) (i i64) (end i64)) -> bool
+    (cond ((fx<= (fx+ i 8) end) (and (u64= (swar8-ctrl-bad (bytes-u64-at s i)) 0) (no-ctrl-swar? s (fx+ i 8) end)))
+          ((fx>= i end) t) (t (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 127)) (no-ctrl-swar? s (fx+ i 1) end))))))
+  ;; Frameless 1-byte control/% scanner over short prefix s[i..lim) before AVX2 bytes-find-byte-in.
+  (def- pct-probe-1 ((s str) (i i64) (lim i64)) -> i64
+    (if (fx>= i lim) lim (let ((b (byte s i))) (cond ((fx= b 37) i) ((or (fx< b 32) (fx= b 127)) -1) (t (pct-probe-1 s (fx+ i 1) lim))))))
+  ;; AVX2 '%' search + 8B carry-free SWAR control check for non-form percent-decoding over s[i..end).
   (def- pct-special-tail ((s str) (i i64) (end i64)) -> i64
-    (if (fx= i end) end (let ((b (byte s i))) (cond ((fx= b 37) i) ((or (fx< b 32) (fx= b 127)) -1) (t (pct-special-tail s (fx+ i 1) end))))))
-  ;; Decode one '%' escape, fast-chaining consecutive escapes and scanning literal runs with scalar BCE loop.
+    (if (fx>= i end) end (let* ((p (bytes-find-byte-in s i end 37)) (stop (if (fx< p 0) end p))) (if (no-ctrl-swar? s i stop) stop -1))))
+  ;; Decode one '%' escape, fast-chaining consecutive escapes and probing 8B gaps inline before AVX2 pct-special-tail.
   (def- pct-copy ((s str) (i i64) (end i64) (out !strbuf)) -> (? str)
     (let ((v (escaped s i end)) (next (fx+ i 3)))
       (if (fx<= v 0) nil
@@ -1281,28 +1312,32 @@
           (if (fx= next end) (strbuf-to-str out)
             (let ((b1 (byte s next)))
               (cond
-                ((fx= b1 37) (pct-copy s next end out))
-                ((or (fx< b1 32) (fx= b1 127)) nil)
-                (t (let ((stop (pct-special-tail s (fx+ next 1) end)))
+                ((fx= b1 37) (pct-copy s next end out)) ((or (fx< b1 32) (fx= b1 127)) nil)
+                (t (let* ((n1 (fx+ next 1)) (lim (if (fx<= (fx+ n1 8) end) (fx+ n1 8) end)) (q (pct-probe-1 s n1 lim))
+                          (stop (cond ((fx< q 0) -1) ((or (fx< q lim) (fx= lim end)) q) (t (pct-special-tail s lim end)))))
                      (if (fx< stop 0) nil
-                       (let (((out !strbuf) (if (fx= (fx+ next 1) stop) (strbuf-push-byte! out b1)
-                                              (strbuf-push-slice! out s next stop))))
+                       (let (((out !strbuf) (if (fx= (fx+ next 1) stop) (strbuf-push-byte! out b1) (strbuf-push-slice! out s next stop))))
                          (if (fx= stop end) (strbuf-to-str out) (pct-copy s stop end out)))))))))))))
   ;; Decode a bounded non-form span, returning the original span zero-copy when escape-free.
   (def- pct-read ((s str) (start i64) (end i64)) -> (? str)
     (let ((i (pct-special-tail s start end)))
       (cond ((fx< i 0) nil) ((fx= i end) (span s start end))
-            (t (pct-copy s i end (if (fx< start i) (strbuf-push-slice! (strbuf-new (fx- end start)) s start i)
-                                   (strbuf-new (fx- end start))))))))
+            (t (pct-copy s i end (if (fx< start i) (strbuf-push-slice! (strbuf-new (fx- end start)) s start i) (strbuf-new (fx- end start))))))))
   ;; Decode percent triplets exactly once and reject raw controls or decoded NUL.
   (def (uri-decode-component a) ((raw a)) -> (res/Result str str)
     (let ((x (erase-any! raw)))
       (if (and (stringp x) (fx<= (len x) 65536))
         (let ((s (pct-read x 0 (len x)))) (if s (res/Ok s) (bad "invalid percent-encoded component")))
         (bad "expected an encoded component of at most 65536 bytes"))))
-  ;; Tight zero-frame BCE leaf scan for a valid literal query key/value run under q-lut mask.
+  ;; Frameless 1-byte 0-BCE leaf scan for a valid literal query key/value run under q-lut-str! mask.
+  (def- q-scan-1 ((s str) (i i64) (end i64) (mask i64)) -> i64 (if (or (fx>= i end) (fx= (fxand (q-lut! (byte s i)) mask) 0)) i (q-scan-1 s (fx+ i 1) end mask)))
+  ;; Unrolled 8-byte 0-BCE L1D-LUT query key/value scanner (4 args, 1 spill, guarded by i + 8 <= end).
+  (def- q-scan-8 ((s str) (i i64) (lim i64) (mask i64)) -> i64
+    (cond ((fx> i lim) i) ((fx= (fxand (lut8-and! (q-lut-str!) s i) mask) 0) i) (t (q-scan-8 s (fx+ i 8) lim mask))))
+  ;; Adaptive query key/value scanner: probes 16B in frameless q-scan-1 before entering 0-BCE q-scan-8.
   (def- q-scan ((s str) (i i64) (end i64) (mask i64)) -> i64
-    (if (or (fx>= i end) (fx= (fxand (q-lut! (byte s i)) mask) 0)) i (q-scan s (fx+ i 1) end mask)))
+    (let* ((p (if (fx<= (fx+ i 16) end) (fx+ i 16) end)) (j (q-scan-1 s i p mask)))
+      (cond ((fx< j p) j) ((fx<= (fx+ j 16) end) (q-scan-1 s (q-scan-8 s j (fx- end 8) mask) end mask)) (t (q-scan-1 s j end mask)))))
   ;; Decode and validate a query key or value containing '%' or '+' into one strbuf; returns (str-or-nil, stop-offset).
   (def- q-decode-tail ((s str) (i i64) (end i64) (mask i64) (stop-eq bool) (form bool) (out !strbuf)) -> (values (? str) i64)
     (let* ((b (byte s i)) (pct (fx= b 37))
@@ -1380,8 +1415,7 @@
                           (let* (((out !strbuf) (if first out (strbuf-push-byte! out 38)))
                                  (jk (enc-scan-tail k 0 kn mask))
                                  ((out !strbuf) (if (fx= jk kn) (strbuf-push-str! out k)
-                                                  (enc-write-tail! k jk kn mask form (fx- r0 jk)
-                                                    (if (fx> jk 0) (strbuf-push-slice! out k 0 jk) out))))
+                                                  (enc-write-tail! k jk kn mask form (fx- r0 jk) (if (fx> jk 0) (strbuf-push-slice! out k 0 jk) out))))
                                  (r1 (if (fx= jk kn) (fx- r0 kn)
                                        (let ((l1 (strbuf-len out))) (if (fx< l1 (fx+ (fx- 65536 r0) kn)) -1 (fx- 65536 l1))))))
                             (cond
@@ -1537,25 +1571,17 @@
   ;; Append a validated Unicode scalar in its shortest UTF-8 spelling into out.
   (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
     (cond ((fx< cp 128) (strbuf-push-byte! out cp))
-          ((fx< cp 2048)
-           (strbuf-push-u16! out (fxor (fxor 192 (fxshr cp 6)) (fxshl (fxor 128 (fxand cp 63)) 8))))
-          ((fx< cp 65536)
-           (strbuf-push-byte!
-             (strbuf-push-u16! out (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8)))
-             (fxor 128 (fxand cp 63))))
-          (t (strbuf-push-u32! out
-               (fxor (fxor (fxor 240 (fxshr cp 18)) (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8))
-                     (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16) (fxshl (fxor 128 (fxand cp 63)) 24)))))))
-  ;; Decode at most 63 scalars into an affine i64-vec, write basic ASCII into out, and tail-call puny-emit.
+          ((fx< cp 2048) (strbuf-push-u16! out (fxor (fxor 192 (fxshr cp 6)) (fxshl (fxor 128 (fxand cp 63)) 8))))
+          ((fx< cp 65536) (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8))) (fxor 128 (fxand cp 63))))
+          (t (strbuf-push-u32! out (fxor (fxor (fxor 240 (fxshr cp 18)) (fxshl (fxor 128 (fxand (fxshr cp 12) 63)) 8))
+                                         (fxor (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 16) (fxshl (fxor 128 (fxand cp 63)) 24)))))))
+  ;; Decode at most 63 scalars into an affine i64-vec, write basic ASCII into out, and tail-call puny-matches.
   (def- puny-input ((s str) (i i64) (slen i64) (total i64) (basic i64) (cps !i64-vec) (out !strbuf)) -> !strbuf
-    (cond ((fx= i slen)
-           (puny-matches cps -1 total 128 basic basic 0 72 (if (fx> basic 0) (strbuf-push-byte! out 45) out)))
+    (cond ((fx= i slen) (puny-matches cps -1 total 128 basic basic 0 72 (if (fx> basic 0) (strbuf-push-byte! out 45) out)))
           ((fx= total 63) (fail-sb! out))
           (t (let ((b (byte s i)))
                (cond ((fx= b 0) (fail-sb! out))
-                     ((fx< b 128)
-                      (puny-input s (fx+ i 1) slen (fx+ total 1) (fx+ basic 1)
-                        (i64-vec-set cps total b) (strbuf-push-byte! out b)))
+                     ((fx< b 128) (puny-input s (fx+ i 1) slen (fx+ total 1) (fx+ basic 1) (i64-vec-set cps total b) (strbuf-push-byte! out b)))
                      (t (let ((k (utf-width s i slen b)))
                           (if (fx= k 0) (fail-sb! out)
                             (let* ((end (fx+ i k)) (cp (utf-value s (fx+ i 1) end (fxand b (fxshr 127 k)))))
@@ -1563,52 +1589,43 @@
   ;; The Bootstring threshold is clamped to [tmin, tmax] for every digit.
   (def- puny-threshold ((k i64) (bias i64)) -> i64 (let ((d (fx- k bias))) (cond ((fx< d 1) 1) ((fx> d 26) 26) (t d))))
   ;; Repeatedly divide out large deltas before applying RFC 3492's skew.
-  (def- puny-shrink ((d i64) (k i64)) -> i64
-    (if (fx> d 455) (puny-shrink (fx/ d 35) (fx+ k 36)) (fx+ k (fx/ (fx* 36 d) (fx+ d 38)))))
+  (def- puny-shrink ((d i64) (k i64)) -> i64 (if (fx> d 455) (puny-shrink (fx/ d 35) (fx+ k 36)) (fx+ k (fx/ (fx* 36 d) (fx+ d 38)))))
   ;; Find the next distinct non-ASCII scalar in numeric order across cps[idx..count).
   (def- puny-min ((cps i64-vec) (idx i64) (count i64) (n i64) (best i64)) -> i64
-    (if (fx= idx count) best
-      (let ((v (i64-vec-ref cps idx))) (puny-min cps (fx+ idx 1) count n (if (and (fx>= v n) (fx< v best)) v best)))))
+    (if (fx= idx count) best (let ((v (i64-vec-ref cps idx))) (puny-min cps (fx+ idx 1) count n (if (and (fx>= v n) (fx< v best)) v best)))))
   ;; Emit one generalized variable-length integer directly into out, clearing out if 256-byte limit is exceeded.
   (def- puny-digits ((q i64) (bias i64) (k i64) (out !strbuf)) -> !strbuf
     (if (fx>= (strbuf-len out) 256) (strbuf-clear! out)
       (let ((threshold (puny-threshold k bias)))
-        (if (fx< q threshold)
-          (strbuf-push-byte! out (if (fx< q 26) (fx+ q 97) (fx+ q 22)))
+        (if (fx< q threshold) (strbuf-push-byte! out (if (fx< q 26) (fx+ q 97) (fx+ q 22)))
           (let* ((base (fx- 36 threshold)) (x (fx- q threshold)) (d (fx+ threshold (fxmod x base))))
-            (puny-digits (fx/ x base) bias (fx+ k 36)
-              (strbuf-push-byte! out (if (fx< d 26) (fx+ d 97) (fx+ d 22)))))))))
+            (puny-digits (fx/ x base) bias (fx+ k 36) (strbuf-push-byte! out (if (fx< d 26) (fx+ d 97) (fx+ d 22)))))))))
   ;; Unified self-tail-recursive Punycode encoder loop (idx < 0 selects next scalar, idx >= 0 scans matches; O(1) Wasm32 stack).
-  (def- puny-matches ((cps i64-vec) (idx i64) (count i64) (n i64) (h i64) (b i64) (delta i64) (bias i64)
-                      (out !strbuf)) -> !strbuf
+  (def- puny-matches ((cps i64-vec) (idx i64) (count i64) (n i64) (h i64) (b i64) (delta i64) (bias i64) (out !strbuf)) -> !strbuf
     (cond ((fx< idx 0)
            (if (fx= h count) out
              (let* ((m (puny-min cps 0 count n 1114112)) (gap (fx- m n)))
                (if (or (fx> delta 2147483647) (fx> gap (fx/ (fx- 2147483647 delta) (fx+ h 1))))
-                 (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 1))
+                 (strbuf-push-byte! (fail-sb! out) 1)
                  (puny-matches cps 0 count m h b (fx+ delta (fx* gap (fx+ h 1))) bias out)))))
-          ((fx> delta 2147483647) (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 2)))
+          ((fx> delta 2147483647) (strbuf-push-byte! (fail-sb! out) 2))
           ((fx= idx count) (puny-matches cps -1 count (fx+ n 1) h b (fx+ delta 1) bias out))
           (t (let ((v (i64-vec-ref cps idx)))
                (cond ((fx< v n) (puny-matches cps (fx+ idx 1) count n h b (fx+ delta 1) bias out))
                      ((fx> v n) (puny-matches cps (fx+ idx 1) count n h b delta bias out))
-                     (t (let* ((l0 (strbuf-len out))
-                               ((out !strbuf) (puny-digits delta bias 36 out)))
-                          (if (fx<= (strbuf-len out) l0)
-                            (let (((out !strbuf) (fail-sb! out))) (strbuf-push-byte! out 2))
+                     (t (let* ((l0 (strbuf-len out)) ((out !strbuf) (puny-digits delta bias 36 out)))
+                          (if (fx<= (strbuf-len out) l0) (strbuf-push-byte! (fail-sb! out) 2)
                             (let ((d (fx/ delta (if (fx= h b) 700 2))))
                               (puny-matches cps (fx+ idx 1) count n (fx+ h 1) b 0 (puny-shrink (fx+ d (fx/ d (fx+ h 1))) 0) out))))))))))
   ;; Raw RFC 3492 Bootstring, with one-label bounds and no nameprep or case mapping.
   (def (punycode-encode a) ((raw a)) -> (res/Result str str)
     (let ((s (erase-any! raw)))
       (if (not (and (stringp s) (fx<= (len s) 252))) (bad "expected a bounded UTF-8 label")
-        (let* ((slen (len s))
-               ((out !strbuf) (puny-input s 0 slen 0 0 (i64-vec-make (if (fx< slen 63) slen 63) 0) (strbuf-new 64)))
+        (let* ((slen (len s)) ((out !strbuf) (puny-input s 0 slen 0 0 (i64-vec-make (if (fx< slen 63) slen 63) 0) (strbuf-new 64)))
                (res-s (strbuf-to-str out)))
           (if (and (fx> (len res-s) 0) (fx= (byte res-s 0) 0))
             (cond ((fx= (len res-s) 1) (bad "invalid UTF-8 label or too many scalars"))
-                  ((fx= (byte res-s 1) 1) (bad "Punycode integer overflow"))
-                  (t (bad "Punycode output or integer exceeds limit")))
+                  ((fx= (byte res-s 1) 1) (bad "Punycode integer overflow")) (t (bad "Punycode output or integer exceeds limit")))
             (res/Ok res-s))))))
   ;; Read a generalized integer, guarding both multiplication and addition before they happen.
   (def- puny-read-int ((s str) (i i64) (k i64) (w i64) (value i64) (bias i64)) -> (values i64 i64)
@@ -1621,78 +1638,56 @@
               ((fx> w (fx/ (fx- 2147483647 0) base)) (values -1 -1))
               (t (puny-read-int s (fx+ i 1) (fx+ k 36) (fx* w base) (fx+ value (fx* d w)) bias))))))
   ;; Shift decoded scalars v[pos..j-1] right by one slot in place to make room at pos.
-  (def- puny-shift ((v !i64-vec) (pos i64) (j i64)) -> !i64-vec
-    (if (fx<= j pos) v (puny-shift (i64-vec-set v j (i64-vec-ref v (fx- j 1))) pos (fx- j 1))))
+  (def- puny-shift ((v !i64-vec) (pos i64) (j i64)) -> !i64-vec (if (fx<= j pos) v (puny-shift (i64-vec-set v j (i64-vec-ref v (fx- j 1))) pos (fx- j 1))))
   ;; Append decoded scalar vector v[0..size) as UTF-8 into out, returning out for zero-copy freeze.
-  (def- puny-output ((v i64-vec) (i i64) (size i64) (out !strbuf)) -> !strbuf
-    (if (fx= i size) out (puny-output v (fx+ i 1) size (push-utf8 out (i64-vec-ref v i)))))
+  (def- puny-output ((v i64-vec) (i i64) (size i64) (out !strbuf)) -> !strbuf (if (fx= i size) out (puny-output v (fx+ i 1) size (push-utf8 out (i64-vec-ref v i)))))
   ;; Reconstruct each scalar and insertion index from the next encoded delta in place.
-  (def- puny-decode-tail ((s str) (j i64) (n i64) (i i64) (bias i64) (size i64) (first bool) (v !i64-vec))
-    -> (res/Result str str)
-    (cond ((fx= j (len s))
-           (let (((out !strbuf) (puny-output v 0 size (strbuf-new (fx+ (fxshl size 1) 16)))))
-             (res/Ok (strbuf-to-str out))))
+  (def- puny-decode-tail ((s str) (j i64) (n i64) (i i64) (bias i64) (size i64) (first bool) (v !i64-vec)) -> (res/Result str str)
+    (cond ((fx= j (len s)) (res/Ok (strbuf-to-str (puny-output v 0 size (strbuf-new (fx+ (fxshl size 1) 16))))))
           ((fx= size 63) (bad "Punycode has too many scalars"))
           (t (bind ((next i64) (val i64)) (puny-read-int s j 36 1 i bias)
                (if (fx< next 0) (bad "invalid Punycode digit or integer overflow")
                  (let* ((points (fx+ size 1)) (cp (fx+ n (fx/ val points))) (pos (fxmod val points)))
-                   (if (or (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))
-                     (bad "Punycode scalar outside Unicode")
+                   (if (or (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343))) (bad "Punycode scalar outside Unicode")
                      (let ((d (fx/ (fx- val i) (if first 700 2))))
-                       (puny-decode-tail s next cp (fx+ pos 1) (puny-shrink (fx+ d (fx/ d points)) 0)
-                         points nil (i64-vec-set (puny-shift v pos size) pos cp))))))))))
+                       (puny-decode-tail s next cp (fx+ pos 1) (puny-shrink (fx+ d (fx/ d points)) 0) points nil (i64-vec-set (puny-shift v pos size) pos cp))))))))))
   ;; Basic characters before the last delimiter must all be ASCII and non-NUL.
   (def- puny-basic ((s str) (j i64) (end i64) (delta-start i64) (v !i64-vec)) -> (res/Result str str)
     (if (fx= j end) (puny-decode-tail s delta-start 128 0 72 end t v)
-      (let ((b (byte s j)))
-        (if (or (fx= b 0) (fx>= b 128)) (bad "invalid Punycode basic byte")
-          (puny-basic s (fx+ j 1) end delta-start (i64-vec-set v j b))))))
+      (let ((b (byte s j))) (if (or (fx= b 0) (fx>= b 128)) (bad "invalid Punycode basic byte") (puny-basic s (fx+ j 1) end delta-start (i64-vec-set v j b))))))
   ;; Decode raw Bootstring only; reject malformed digits, invalid scalars and overlong labels.
   (def (punycode-decode a) ((raw a)) -> (res/Result str str)
     (let ((s (erase-any! raw)))
       (if (and (stringp s) (fx<= (len s) 256))
         (let* ((slen (len s)) (last (after-last-in s 45 0 (fx- slen 1))) (basic (if (fx> last 0) (fx- last 1) 0)))
-          (if (fx<= basic 63) (puny-basic s 0 basic last (i64-vec-make (if (fx< slen 63) slen 63) 0))
-            (bad "Punycode has too many basic scalars")))
+          (if (fx<= basic 63) (puny-basic s 0 basic last (i64-vec-make (if (fx< slen 63) slen 63) 0)) (bad "Punycode has too many basic scalars")))
         (bad "expected at most 256 Punycode bytes"))))
-  ;; Require LDH for every ASCII byte of a DNS label and valid UTF-8 for other bytes.
+  ;; 16B L1D-LUT LDH validator for DNS labels (plus valid UTF-8 when unicode is true).
   (def- label-body? ((s str) (i i64) (n i64) (unicode bool)) -> bool
-    (if (fx= i n) t
-      (let ((b (byte s i)))
-        (if (fx< b 128)
-          (let ((c (fxor b 32)))
-            (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
-              (label-body? s (fx+ i 1) n unicode)))
-          (let ((k (if unicode (utf-width s i n b) 0)))
-            (and (fx> k 0) (label-body? s (fx+ i k) n unicode)))))))
+    (let ((j (enc-scan-tail s i n 16)))
+      (cond ((fx= j n) t) ((fx< (byte s j) 128) nil) (t (let ((k (if unicode (utf-width s j n (byte s j)) 0))) (and (fx> k 0) (label-body? s (fx+ j k) n unicode)))))))
   ;; Apply structural DNS restrictions; Unicode validity here is not an IDNA registration policy.
   (def- dns-label? ((s str) (unicode bool)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0) (not (fx= (byte s 0) 45)) (not (fx= (byte s (fx- n 1)) 45)) (label-body? s 0 n unicode))))
+    (let ((n (len s))) (and (fx> n 0) (not (fx= (byte s 0) 45)) (not (fx= (byte s (fx- n 1)) 45)) (label-body? s 0 n unicode))))
   ;; Recognize ACE case insensitively and require a canonical, non-ASCII round trip.
   (def- decode-alabel ((s str)) -> (res/Result str str)
     (match (punycode-decode (span s 4 (len s)))
       ((res/Err e) (res/Err e))
       ((res/Ok text)
-       (if (or (not (dns-label? text t)) (string-eq-at text 0 "xn--")
-               (fx= (bytes-find-non-ascii text 0) (len text))) (bad "invalid ACE label")
+       (if (or (not (dns-label? text t)) (string-eq-at text 0 "xn--") (fx= (bytes-find-non-ascii text 0) (len text))) (bad "invalid ACE label")
          (match (punycode-encode text)
            ((res/Err e) (res/Err e))
-           ((res/Ok again)
-            (if (and (fx= (len s) (fx+ 4 (len again))) (string-eq-at s 4 again))
-              (res/Ok text) (bad "noncanonical ACE label"))))))))
+           ((res/Ok again) (if (and (fx= (len s) (fx+ 4 (len again))) (string-eq-at s 4 again)) (res/Ok text) (bad "noncanonical ACE label"))))))))
   ;; DNS names use ASCII lowercase and validate an already encoded A-label rather than double-encoding it.
   (def- convert-label ((s str) (decode bool)) -> (res/Result str str)
     (if (not (dns-label? s (not decode))) (bad "invalid DNS label")
       (let* ((text (normalize-slice s 0 (len s) t)) (n (len text))
              (non-ascii (fx< (bytes-find-non-ascii text 0) n)) (ace-pfx (string-eq-at text 0 "xn--")))
-        (cond
-          ((and ace-pfx non-ascii) (bad "non-ASCII DNS label starts with the ACE prefix"))
-          (non-ascii (match (punycode-encode text) ((res/Err e) (res/Err e))
-                       ((res/Ok ace) (if (fx<= (len ace) 59) (res/Ok (cat "xn--" ace)) (bad "ACE label exceeds 63 bytes")))))
-          ((fx> n 63) (bad "DNS label exceeds 63 bytes"))
-          (ace-pfx (match (decode-alabel text) ((res/Err e) (res/Err e)) ((res/Ok u) (res/Ok (if decode u text)))))
-          (t (res/Ok text))))))
+        (cond ((and ace-pfx non-ascii) (bad "non-ASCII DNS label starts with the ACE prefix"))
+              (non-ascii (match (punycode-encode text) ((res/Err e) (res/Err e)) ((res/Ok ace) (if (fx<= (len ace) 59) (res/Ok (cat "xn--" ace)) (bad "ACE label exceeds 63 bytes")))))
+              ((fx> n 63) (bad "DNS label exceeds 63 bytes"))
+              (ace-pfx (match (decode-alabel text) ((res/Err e) (res/Err e)) ((res/Ok u) (res/Ok (if decode u text)))))
+              (t (res/Ok text))))))
   ;; Account for each ASCII separator and DNS label, including an optional terminal root dot.
   (def- domain-loop ((s str) (i i64) (n i64) (decode bool) (left i64) (out !strbuf)) -> (res/Result str str)
     (if (fx= i n) (res/Ok (strbuf-to-str out))
@@ -1701,35 +1696,43 @@
           (match (convert-label (span s i j) decode)
             ((res/Err e) (res/Err e))
             ((res/Ok text)
-             (let* ((dot (fx< j n)) (size (if decode (fx- j i) (len text)))
-                    (rest (fx- left (fx+ size (if (and dot (fx< (fx+ j 1) n)) 1 0)))))
-               (cond
-                 ((fx< rest 0) (bad "ASCII hostname exceeds 253 bytes"))
-                 (dot (domain-loop s (fx+ j 1) n decode rest (strbuf-push-byte! (strbuf-push-str! out text) 46)))
-                 (t (res/Ok (strbuf-to-str (strbuf-push-str! out text))))))))))))
-  ;; Apply RFC 3492 ACE conversion label by label. No Unicode normalization or IDNA mapping tables.
+             (let* ((dot (fx< j n)) (size (if decode (fx- j i) (len text))) (rest (fx- left (fx+ size (if (and dot (fx< (fx+ j 1) n)) 1 0)))))
+               (cond ((fx< rest 0) (bad "ASCII hostname exceeds 253 bytes"))
+                     (dot (domain-loop s (fx+ j 1) n decode rest (strbuf-push-byte! (strbuf-push-str! out text) 46)))
+                     (t (res/Ok (strbuf-to-str (strbuf-push-str! out text))))))))))))
+  ;; Single-pass zero-alloc ASCII non-ACE DNS hostname validator (returns t if pure ASCII non-ACE LDH, else nil).
+  (def- idna-ascii-ok? ((s str) (i i64) (n i64) (left i64)) -> bool
+    (if (fx= i n) t
+      (let* ((j (enc-scan-tail s i n 16)) (ln (fx- j i)))
+        (and (fx> ln 0) (fx<= ln 63) (not (fx= (byte s i) 45)) (not (fx= (byte s (fx- j 1)) 45))
+             (not (and (fx>= ln 4) (fx= (fxor (bytes-u32-at s i) 538976288) 757952120)))
+             (or (fx= j n) (fx= (byte s j) 46))
+             (let* ((dot (fx< j n)) (rest (fx- left (fx+ ln (if (and dot (fx< (fx+ j 1) n)) 1 0)))))
+               (and (fx>= rest 0) (or (not dot) (idna-ascii-ok? s (fx+ j 1) n rest))))))))
+  ;; Shared IDNA entry point using single-pass zero-alloc ASCII LDH fast path + whole-host 8B SWAR fold check.
+  (def- idna-run ((s str) (n i64) (decode bool)) -> (res/Result str str)
+    (if (and (fx<= n 254) (idna-ascii-ok? s 0 n 253))
+      (let ((u (normalize-next-fold s 0 n)))
+        (if (fx= u n) (res/Ok s) (res/Ok (strbuf-to-str (push-lower-ascii! s u n (if (fx> u 0) (strbuf-push-slice! (strbuf-new n) s 0 u) (strbuf-new n)))))))
+      (domain-loop s 0 n decode 253 (strbuf-new (fx+ n 16)))))
+  ;; Apply RFC 3492 ACE conversion label by label (zero-alloc single-pass fast path for pure ASCII non-ACE hostnames).
   (def (idna-to-ascii a) ((hostname a)) -> (res/Result str str)
     (let ((s (erase-any! hostname)))
-      (if (and (stringp s) (fx> (len s) 0) (fx<= (len s) 1012))
-        (domain-loop s 0 (len s) nil 253 (strbuf-new (fx+ (len s) 16))) (bad "expected a bounded nonempty hostname"))))
+      (if (and (stringp s) (fx> (len s) 0) (fx<= (len s) 1012)) (idna-run s (len s) nil) (bad "expected a bounded nonempty hostname"))))
   ;; Decode canonical A-labels in a DNS hostname, preserving the optional root dot.
   (def (idna-to-unicode a) ((hostname a)) -> (res/Result str str)
     (let ((s (erase-any! hostname)))
-      (if (and (stringp s) (fx> (len s) 0) (fx<= (len s) 254))
-        (domain-loop s 0 (len s) t 253 (strbuf-new (fx+ (len s) 16))) (bad "expected a bounded nonempty ASCII hostname"))))
+      (if (and (stringp s) (fx> (len s) 0) (fx<= (len s) 254)) (idna-run s (len s) t) (bad "expected a bounded nonempty ASCII hostname"))))
   ;; A token is either a literal or an expression with validated name/modifier pairs.
   (struct TemplateToken (literal (? str)) (op sym) (specs (list (pair str i64))))
   ;; Keep a parsed program of literal strings and expression pairs; the constructor is private.
   (struct UriTemplate (tokens (list TemplateToken)))
   ;; Detect parsed templates by their nominal tag, without trusting the contents of the program.
   (def (uri-template-p a) ((x a)) -> bool (and (vecp x) (fx= (len x) 2) (uritemplate-p x)))
-  ;; Self-tail-recursive scalar scan for pure-ASCII valid template literal bytes (O(1) Wasm32 stack).
+  ;; Zero-spill 8B L1D-LUT scan for pure-ASCII valid template literal bytes (O(1) Wasm32 stack).
   (def- template-lit-ascii ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n
-      (let ((b (byte s i)))
-        (cond ((not (fx= (fxand (enc-lut! b) 3) 0)) (template-lit-ascii s (fx+ i 1) n))
-              ((and (fx= b 37) (fx> (escaped s i n) 0)) (template-lit-ascii s (fx+ i 3) n))
-              (t i)))))
+    (let ((j (enc-scan-tail s i n 2)))
+      (if (and (fx< j n) (fx= (byte s j) 37) (fx> (escaped s j n) 0)) (template-lit-ascii s (fx+ j 3) n) j)))
   ;; Find the next expression boundary checking raw literal chars and escapes (RFC 6570 Errata 6937 restores apostrophe).
   (def- template-literal-end ((s str) (i i64) (n i64)) -> i64
     (let ((j (template-lit-ascii s i n)))
@@ -1746,9 +1749,8 @@
                                 (or (fx< cp 917504) (fx>= cp 921600)))))
                      (template-literal-end s end n) -1)))
                 (t -1))))))
-  ;; Tight zero-frame BCE leaf scan for pure ASCII varchar bytes (A-Za-z0-9_ via enc-lut! bit 4 and b >= 48).
-  (def- varchar-scan ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) i (let ((b (byte s i))) (if (or (fx< b 48) (fx= (fxand (enc-lut! b) 4) 0)) i (varchar-scan s (fx+ i 1) n)))))
+  ;; Zero-spill 8B/16B L1D-LUT scan for pure ASCII varchar bytes (A-Za-z0-9_ via enc-lut-str! bit 8).
+  (defmacro varchar-scan (s i n) `(enc-scan-tail ,s ,i ,n 8))
   ;; RFC 6570 variable names contain varchar units separated by optional single dots.
   (def- template-name-end ((s str) (i i64) (n i64) (need bool)) -> i64
     (let ((j (varchar-scan s i n)))
@@ -1823,7 +1825,7 @@
         ((or (fx= b 0) (fx= v 0)) (strbuf-clear! out))
         ((fx> v 0)
          (let* (((out !strbuf) (strbuf-push-slice! out s i (fx+ i 3)))
-                (next (fx+ i 3)) (j (enc-scan-tail s next end 3)) (run (fx- j next))
+                (next (fx+ i 3)) (j (enc-scan-tail s next end 2)) (run (fx- j next))
                 ((out !strbuf) (if (fx> run 0) (strbuf-push-slice! out s next j) out)))
            (if (fx= j end) out (enc-write-res-tail! s j end (fx- (fx- rem 3) run) out))))
         (t (let ((next (fx+ i 1)) (rem1 (fx- rem 3)))
@@ -1831,8 +1833,8 @@
                (let (((out !strbuf) (push-escape! out b)))
                  (if (fx= next end) out
                    (let ((b1 (byte s next)))
-                     (if (fx= (fxand (enc-lut! b1) 3) 0) (enc-write-res-tail! s next end rem1 out)
-                       (let* ((j (enc-scan-tail s (fx+ next 1) end 3)) (run (fx- j next))
+                     (if (fx= (fxand (enc-lut! b1) 2) 0) (enc-write-res-tail! s next end rem1 out)
+                       (let* ((j (enc-scan-tail s (fx+ next 1) end 2)) (run (fx- j next))
                               ((out !strbuf) (if (fx= run 1) (strbuf-push-byte! out b1)
                                                (strbuf-push-slice! out s next j))))
                          (if (fx= j end) out (enc-write-res-tail! s j end (fx- rem1 run) out)))))))))))))
@@ -1842,87 +1844,73 @@
   ;; Emit nonempty s[0..end) into out in mode 0 or 2 with budget rem; clears out on failure.
   (def- t-write! ((s str) (end i64) (mode i64) (rem i64) (out !strbuf)) -> !strbuf
     (if (fx< rem end) (strbuf-clear! out)
-      (let* ((j (enc-scan-tail s 0 end (if (fx= mode 0) 1 3)))
-             ((out !strbuf) (cond ((fx= j 0) out)
-                                  ((fx= j 1) (strbuf-push-byte! out (byte s 0)))
+      (let* ((j (enc-scan-tail s 0 end (if (fx= mode 0) 1 2)))
+             ((out !strbuf) (cond ((fx= j 0) out) ((fx= j 1) (strbuf-push-byte! out (byte s 0)))
                                   ((and (fx= j end) (fx= end (len s))) (strbuf-push-str! out s))
                                   (t (strbuf-push-slice! out s 0 j)))))
-        (cond ((fx= j end) out)
-              ((fx= mode 0) (enc-write-tail! s j end 1 nil (fx- rem j) out))
+        (cond ((fx= j end) out) ((fx= mode 0) (enc-write-tail! s j end 1 nil (fx- rem j) out))
               (t (enc-write-res-tail! s j end (fx- rem j) out))))))
   ;; Emit a composite member prefix/separator and optional name into out; assumes capacity was pre-checked.
   (def- push-item-pfx! ((pb i64) (add-name bool) (name str) (eq? bool) (out !strbuf)) -> !strbuf
-    (let* (((out !strbuf) (if (fx> pb 0) (strbuf-push-byte! out pb) out))
-           ((out !strbuf) (if add-name (strbuf-push-str! out name) out)))
+    (let* (((out !strbuf) (if (fx> pb 0) (strbuf-push-byte! out pb) out)) ((out !strbuf) (if add-name (strbuf-push-str! out name) out)))
       (if (and add-name eq?) (strbuf-push-byte! out 61) out)))
   ;; Compute the member prefix byte for a composite item given opf, head, and explode.
   (def- composite-pb ((opf i64) (head bool) (explode bool)) -> i64
-    (cond (head (if (fx= (fxand opf 1048576) 0) (fxand (fxshr opf 8) 255) (fxand opf 255)))
-          (explode (fxand (fxshr opf 8) 255)) (t 44)))
-  ;; Compute remaining fuel and non-empty flag for a list composite before writing into out.
-  (def- (list-var-cost a) ((raw-xs a) (fuel i64) (head bool)) -> (values i64 bool)
+    (cond (head (if (fx= (fxand opf 1048576) 0) (fxand (fxshr opf 8) 255) (fxand opf 255))) (explode (fxand (fxshr opf 8) 255)) (t 44)))
+  ;; Compute remaining fuel and non-nil count (0=empty, 1=single "", 2=writes >=1B) for a list composite.
+  (def- (list-var-cost a) ((raw-xs a) (fuel i64) (st i64)) -> (values i64 i64)
     (let ((xs (erase-any! raw-xs)))
-      (cond ((null xs) (values fuel head))
-            ((or (fx<= fuel 0) (not (pairp xs))) (values -1 head))
-            (t (list-var-cost (cdr xs) (fx- fuel 1) (if (null (car xs)) head nil))))))
-  ;; Expand a list composite into out (sentinel byte 0 at index 0), returning cleared out on error.
+      (cond ((null xs) (values fuel st)) ((or (fx<= fuel 0) (not (pairp xs))) (values -1 st))
+            (t (let ((x (car xs)))
+                 (list-var-cost (cdr xs) (fx- fuel 1) (cond ((null x) st) ((not (stringp x)) 2) ((and (fx= st 0) (fx= (len x) 0)) 1) (t 2))))))))
+  ;; Expand a list composite into out (caller handles empty/single-empty cases), returning cleared out on error.
   (def- (list-var a) ((raw-xs a) (name str) (mod i64) (opf i64) (head bool) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
     (let ((xs (erase-any! raw-xs)))
-      (cond
-        ((null xs) out)
-        ((or (fx<= fuel 0) (not (pairp xs))) (strbuf-clear! out))
-        (t (let ((s (car xs)) (next (fx- fuel 1)))
-             (cond
-               ((null s) (list-var (cdr xs) name mod opf head rem out next))
-               ((or (not (stringp s)) (fx> mod 0) (fx> (len s) 65536)) (strbuf-clear! out))
-               (t (let* ((sn (len s)) (explode (fx< mod 0)) (pb (composite-pb opf head explode))
-                         (add-name (and (not (fx= (fxand opf 65536) 0)) (or head explode)))
-                         (eq? (or (not (fx= (fxand opf 131072) 0)) (not (and explode (fx= sn 0)))))
-                         (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if add-name (fx+ (len name) (if eq? 1 0)) 0)))))
-                    (if (fx< r1 sn) (strbuf-clear! out)
-                      (let (((out !strbuf) (push-item-pfx! pb add-name name eq? out)))
-                        (if (fx= sn 0) (list-var (cdr xs) name mod opf nil r1 out next)
-                          (let* (((out !strbuf) (t-write! s sn (fxand (fxshr opf 18) 3) r1 out)) (l1 (strbuf-len out)))
-                            (if (fx< l1 (fx+ (fx- 65537 r1) sn)) (strbuf-clear! out)
-                              (list-var (cdr xs) name mod opf nil (fx- 65537 l1) out next))))))))))))))
+      (cond ((null xs) out) ((or (fx<= fuel 0) (not (pairp xs))) (strbuf-clear! out))
+            (t (let ((s (car xs)) (next (fx- fuel 1)))
+                 (cond ((null s) (list-var (cdr xs) name mod opf head rem out next))
+                       ((or (not (stringp s)) (fx> mod 0) (fx> (len s) 65536)) (strbuf-clear! out))
+                       (t (let* ((sn (len s)) (explode (fx< mod 0)) (pb (composite-pb opf head explode))
+                                 (add-name (and (not (fx= (fxand opf 65536) 0)) (or head explode)))
+                                 (eq? (or (not (fx= (fxand opf 131072) 0)) (not (and explode (fx= sn 0)))))
+                                 (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if add-name (fx+ (len name) (if eq? 1 0)) 0)))))
+                            (if (fx< r1 sn) (strbuf-clear! out)
+                              (let (((out !strbuf) (push-item-pfx! pb add-name name eq? out)))
+                                (if (fx= sn 0) (list-var (cdr xs) name mod opf nil r1 out next)
+                                  (let* (((out !strbuf) (t-write! s sn (fxand (fxshr opf 18) 3) r1 out)) (l1 (strbuf-len out)))
+                                    (if (fx< l1 (fx+ (fx- 65536 r1) sn)) (strbuf-clear! out) (list-var (cdr xs) name mod opf nil (fx- 65536 l1) out next))))))))))))))
   ;; Compute remaining fuel and non-empty flag for a map composite before writing into out.
   (def- (map-var-cost k mv) ((ks (list k)) (m (map k mv)) (fuel i64) (head bool)) -> (values i64 bool)
     (if (null ks) (values fuel head)
       (let ((key (car ks)))
         (if (not (stringp key)) (values -1 head)
           (let* ((kn (len key)) (next (fx- fuel (fx+ 1 (fxshr kn 6)))))
-            (if (or (fx> kn 65536) (fx< next 0)) (values -1 head)
-              (map-var-cost (cdr ks) m next (if (null (get m key)) head nil))))))))
-  ;; Expand a map composite into out (sentinel byte 0 at index 0), returning cleared out on error.
-  (def- (map-var k mv) ((ks (list k)) (m (map k mv)) (name str) (mod i64) (opf i64) (head bool)
-                        (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
+            (if (or (fx> kn 65536) (fx< next 0)) (values -1 head) (map-var-cost (cdr ks) m next (if (null (get m key)) head nil))))))))
+  ;; Expand a non-empty map composite into out (always writes >= 1B on success), returning cleared out on error.
+  (def- (map-var k mv) ((ks (list k)) (m (map k mv)) (name str) (mod i64) (opf i64) (head bool) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
     (if (null ks) out
       (let ((key (car ks)))
         (if (not (stringp key)) (strbuf-clear! out)
           (let* ((kn (len key)) (next (fx- fuel (fx+ 1 (fxshr kn 6)))))
             (if (or (fx> kn 65536) (fx< next 0)) (strbuf-clear! out)
               (let ((value (get m key)))
-                (cond
-                  ((null value) (map-var (cdr ks) m name mod opf head rem out next))
-                  ((or (not (stringp value)) (fx> mod 0) (fx> (len value) 65536)) (strbuf-clear! out))
-                  (t (let* ((ks-s (erase-any! key)) (vs (erase-any! value)) (vn (len vs)) (explode (fx< mod 0))
-                            (named (not (fx= (fxand opf 65536) 0))) (mode (fxand (fxshr opf 18) 3))
-                            (pb (composite-pb opf head explode)) (add-name (and named (not explode) head))
-                            (sep-b (cond ((not explode) 44) ((and named (fx= (fxand opf 131072) 0) (fx= vn 0)) 0) (t 61)))
-                            (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if add-name (fx+ (len name) 1) 0)))))
-                       (if (fx< r1 (fx+ (fx+ kn vn) (if (fx> sep-b 0) 1 0))) (strbuf-clear! out)
-                         (let* (((out !strbuf) (push-item-pfx! pb add-name name t out)) (lk (fx- 65537 r1))
-                                ((out !strbuf) (if (fx= kn 0) out (t-write! ks-s kn mode r1 out)))
-                                (lk1 (if (fx= kn 0) lk (strbuf-len out))))
-                           (if (fx< lk1 (fx+ lk kn)) (strbuf-clear! out)
-                             (let ((r2 (fx- (fx- 65537 lk1) (if (fx> sep-b 0) 1 0))))
-                               (if (fx< r2 vn) (strbuf-clear! out)
-                                 (let* (((out !strbuf) (if (fx> sep-b 0) (strbuf-push-byte! out sep-b) out)) (lv (fx- 65537 r2))
-                                        ((out !strbuf) (if (fx= vn 0) out (t-write! vs vn mode r2 out)))
-                                        (lv1 (if (fx= vn 0) lv (strbuf-len out))))
-                                   (if (fx< lv1 (fx+ lv vn)) (strbuf-clear! out)
-                                     (map-var (cdr ks) m name mod opf nil (fx- 65537 lv1) out next))))))))))))))))))
-  ;; Emit a string with a prefix modifier into out (sentinel byte 0 at index 0), clearing out on error.
+                (cond ((null value) (map-var (cdr ks) m name mod opf head rem out next))
+                      ((or (not (stringp value)) (fx> mod 0) (fx> (len value) 65536)) (strbuf-clear! out))
+                      (t (let* ((ks-s (erase-any! key)) (vs (erase-any! value)) (vn (len vs)) (explode (fx< mod 0))
+                                (named (not (fx= (fxand opf 65536) 0))) (mode (fxand (fxshr opf 18) 3))
+                                (pb (composite-pb opf head explode)) (add-name (and named (not explode) head))
+                                (sep-b (cond ((not explode) 44) ((and named (fx= (fxand opf 131072) 0) (fx= vn 0)) 0) (t 61)))
+                                (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if add-name (fx+ (len name) 1) 0)))))
+                           (if (fx< r1 (fx+ (fx+ kn vn) (if (fx> sep-b 0) 1 0))) (strbuf-clear! out)
+                             (let* (((out !strbuf) (push-item-pfx! pb add-name name t out)) (lk (fx- 65536 r1))
+                                    ((out !strbuf) (if (fx= kn 0) out (t-write! ks-s kn mode r1 out))) (lk1 (if (fx= kn 0) lk (strbuf-len out))))
+                               (if (fx< lk1 (fx+ lk kn)) (strbuf-clear! out)
+                                 (let ((r2 (fx- (fx- 65536 lk1) (if (fx> sep-b 0) 1 0))))
+                                   (if (fx< r2 vn) (strbuf-clear! out)
+                                     (let* (((out !strbuf) (if (fx> sep-b 0) (strbuf-push-byte! out sep-b) out)) (lv (fx- 65536 r2))
+                                            ((out !strbuf) (if (fx= vn 0) out (t-write! vs vn mode r2 out))) (lv1 (if (fx= vn 0) lv (strbuf-len out))))
+                                       (if (fx< lv1 (fx+ lv vn)) (strbuf-clear! out) (map-var (cdr ks) m name mod opf nil (fx- 65536 lv1) out next))))))))))))))))))
+  ;; Emit string vx into out (caller precondition: vn > 0, or r1 < 0 overflow; vn > 0 & mod > 0 writes >= 1B on success), clearing out on error.
   (def- t-write-prefix! ((vx str) (name str) (mod i64) (opf i64) (rem i64) (out !strbuf)) -> !strbuf
     (let* ((n (len vx)) (mode (fxand (fxshr opf 18) 3))
            (end (cond ((fx> n 65536) -1) ((fx<= mod 0) n) ((fx>= (bytes-find-byte vx 0 0) 0) -1) (t (prefix-end vx 0 n mod mode)))))
@@ -1931,68 +1919,74 @@
                (named (not (fx= (fxand opf 65536) 0))) (eq? (or (not (fx= (fxand opf 131072) 0)) (fx> end 0)))
                (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if named (fx+ (len name) (if eq? 1 0)) 0)))))
           (if (fx< r1 end) (strbuf-clear! out)
-            (let* (((out !strbuf) (push-item-pfx! pb named name eq? out)) (l0 (fx- 65537 r1))
-                   ((out !strbuf) (if (fx= end 0) out (t-write! vx end mode r1 out))) (l1 (if (fx= end 0) l0 (strbuf-len out))))
+            (let* (((out !strbuf) (push-item-pfx! pb named name eq? out)) (l0 (fx- 65536 r1))
+                   ((out !strbuf) (t-write! vx end mode r1 out)) (l1 (strbuf-len out)))
               (if (fx< l1 (fx+ l0 end)) (strbuf-clear! out) out)))))))
-  ;; Unified self-tail-recursive template expander (specs != nil expands expression specs, else pops next token).
+  ;; Unified self-tail-recursive template expander (zero sentinel copy: returns fail-sb! NUL on error).
   (def- (template-walk a b v) ((raw-xs a) (raw-specs b) (env (map str v)) (opf i64) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
     (let ((specs (erase-any! raw-specs)))
       (if (not (null specs))
-        (if (or (fx<= fuel 0) (not (pairp specs)) (not (pairp (car specs)))) (strbuf-clear! out)
-          (let* ((spec (car specs)) (name (car spec)) (raw-mod (cdr spec))
-                 (mod (cond ((eq raw-mod 0) 0) ((eq raw-mod -1) -1)
-                            ((and (numberp raw-mod) (>= raw-mod 1) (<= raw-mod 9999)) (int raw-mod)) (t -2)))
-                 (tail (cdr specs)) (nfuel (fx- fuel 1)))
-            (if (or (fx< mod -1) (not (stringp name))) (strbuf-clear! out)
+        (if (or (fx<= fuel 0) (not (pairp specs)) (not (pairp (car specs)))) (fail-sb! out)
+          (let* ((spec (car specs)) (name (car spec)) (raw-mod (cdr spec)) (tail (cdr specs)) (nfuel (fx- fuel 1))
+                 (mod (cond ((eq raw-mod 0) 0) ((eq raw-mod -1) -1) ((and (numberp raw-mod) (>= raw-mod 1) (<= raw-mod 9999)) (int raw-mod)) (t -2))))
+            (if (or (fx< mod -1) (not (stringp name))) (fail-sb! out)
               (let ((nn (len name)))
                 (if (or (fx= nn 0) (fx> nn 65536)
-                        (and (not (fx= (varchar-scan name 0 nn) nn)) (not (fx= (template-name-end name 0 nn t) nn))))
-                  (strbuf-clear! out)
+                        (and (not (and (fx= nn 1) (not (fx= (fxand (enc-lut! (byte name 0)) 8) 0))))
+                             (not (fx= (varchar-scan name 0 nn) nn)) (not (fx= (template-name-end name 0 nn t) nn))))
+                  (fail-sb! out)
                   (let ((val (erase-any! (get env name))))
                     (cond
                       ((null val) (template-walk raw-xs tail env opf rem out nfuel))
                       ((stringp val)
-                       (let* (((o1 !strbuf) (t-write-prefix! val name mod opf rem out)) (l1 (strbuf-len o1)))
-                         (if (fx= l1 0) o1 (template-walk raw-xs tail env (fxand opf 1048575) (fx- 65537 l1) o1 nfuel))))
+                       (let* ((vn (len val)) (md (fxand (fxshr opf 18) 3))
+                              (pb (if (not (fx= (fxand opf 1048576) 0)) (fxand opf 255) (fxand (fxshr opf 8) 255)))
+                              (named (not (fx= (fxand opf 65536) 0))) (eq? (or (not (fx= (fxand opf 131072) 0)) (fx> vn 0)))
+                              (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if named (fx+ nn (if eq? 1 0)) 0)))))
+                         (if (and (or (fx<= mod 0) (fx= vn 0)) (fx<= vn 65536) (fx>= r1 vn)
+                                  (or (fx= vn 0) (fx= (enc-scan-tail val 0 vn (if (fx= md 0) 1 2)) vn)))
+                           (let* (((o1 !strbuf) (push-item-pfx! pb named name eq? out)) ((o2 !strbuf) (if (fx= vn 0) o1 (strbuf-push-str! o1 val))))
+                             (template-walk raw-xs tail env (fxand opf 1048575) (fx- r1 vn) o2 nfuel))
+                           (let* (((o1 !strbuf) (t-write-prefix! val name mod opf rem out)) (l1 (strbuf-len o1)))
+                             (if (fx= l1 0) (fail-sb! o1) (template-walk raw-xs tail env (fxand opf 1048575) (fx- 65536 l1) o1 nfuel))))))
                       ((pairp val)
-                       (bind (f1 hd1) (list-var-cost val nfuel t)
-                         (if (fx< f1 0) (strbuf-clear! out)
-                           (let* (((o1 !strbuf) (list-var val name mod opf t rem out nfuel)) (l1 (strbuf-len o1)))
-                             (if (fx= l1 0) o1 (template-walk raw-xs tail env (if hd1 opf (fxand opf 1048575)) (fx- 65537 l1) o1 f1))))))
+                       (bind (f1 st1) (list-var-cost val nfuel 0)
+                         (cond ((fx< f1 0) (fail-sb! out)) ((fx= st1 0) (template-walk raw-xs tail env opf rem out f1))
+                               ((and (fx= st1 1) (fx<= mod 0))
+                                (let* ((pb (composite-pb opf t (fx< mod 0))) (named (not (fx= (fxand opf 65536) 0)))
+                                       (eq? (or (not (fx= (fxand opf 131072) 0)) (not (fx< mod 0))))
+                                       (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if named (fx+ nn (if eq? 1 0)) 0)))))
+                                  (if (fx< r1 0) (fail-sb! out) (template-walk raw-xs tail env (fxand opf 1048575) r1 (push-item-pfx! pb named name eq? out) f1))))
+                               (t (let* (((o1 !strbuf) (list-var val name mod opf t rem out nfuel)) (l1 (strbuf-len o1)))
+                                    (if (fx= l1 0) (fail-sb! o1) (template-walk raw-xs tail env (fxand opf 1048575) (fx- 65536 l1) o1 f1)))))))
                       ((and (mapp val) (fx<= (map-len val) 4096) (fx<= (map-len val) nfuel))
                        (let ((ks (map-keys val)))
                          (bind (f1 hd1) (map-var-cost ks val nfuel t)
-                           (if (fx< f1 0) (strbuf-clear! out)
-                             (let* (((o1 !strbuf) (map-var ks val name mod opf t rem out nfuel)) (l1 (strbuf-len o1)))
-                               (if (fx= l1 0) o1 (template-walk raw-xs tail env (if hd1 opf (fxand opf 1048575)) (fx- 65537 l1) o1 f1)))))))
-                      (t (strbuf-clear! out)))))))))
+                           (cond ((fx< f1 0) (fail-sb! out)) (hd1 (template-walk raw-xs tail env opf rem out f1))
+                                 (t (let* (((o1 !strbuf) (map-var ks val name mod opf t rem out nfuel)) (l1 (strbuf-len o1)))
+                                      (if (fx= l1 0) (fail-sb! o1) (template-walk raw-xs tail env (fxand opf 1048575) (fx- 65536 l1) o1 f1))))))))
+                      (t (fail-sb! out)))))))))
         (let ((xs (erase-any! raw-xs)))
-          (cond
-            ((null xs) out)
-            ((or (fx<= fuel 0) (not (pairp xs))) (strbuf-clear! out))
-            (t (let ((part (car xs)) (next (fx- fuel 1)) (tail (cdr xs)))
-                 (if (not (and (vecp part) (fx= (len part) 4) (templatetoken-p part))) (strbuf-clear! out)
-                   (let ((literal (at part 1)) (op (at part 2)) (sp (at part 3)))
-                     (cond
-                       ((stringp literal)
-                        (let ((n (len literal)))
-                          (if (or (fx> n 65536) (fx< rem n)) (strbuf-clear! out)
-                            (let ((j (template-lit-ascii literal 0 n)))
-                              (cond
-                                ((fx= j n)
-                                 (template-walk tail nil env 0 (fx- rem n) (if (fx= n 0) out (strbuf-push-str! out literal)) next))
-                                ((or (fx< (byte literal j) 128) (not (fx= (template-literal-end literal j n) n))) (strbuf-clear! out))
-                                (t (let* ((l0 (fx- 65537 rem)) ((out !strbuf) (if (fx> j 0) (strbuf-push-slice! out literal 0 j) out))
-                                          ((out !strbuf) (enc-write-res-tail! literal j n (fx- rem j) out)) (l1 (strbuf-len out)))
-                                     (if (fx< l1 (fx+ l0 n)) (strbuf-clear! out)
-                                       (template-walk tail nil env 0 (fx- 65537 l1) out next)))))))))
-                       ((and (null literal) (pairp sp))
-                        (let ((opf1 (op-info op)))
-                          (if (fx< opf1 0) (strbuf-clear! out) (template-walk tail sp env (fxor opf1 1048576) rem out next))))
-                       (t (strbuf-clear! out))))))))))))
-  ;; Expand strings, lists, and maps from a parsed program in one pass into an affine strbuf.
+          (cond ((null xs) out) ((or (fx<= fuel 0) (not (pairp xs))) (fail-sb! out))
+                (t (let ((part (car xs)) (next (fx- fuel 1)) (tail (cdr xs)))
+                     (if (not (and (vecp part) (fx= (len part) 4) (templatetoken-p part))) (fail-sb! out)
+                       (let ((literal (at part 1)) (op (at part 2)) (sp (at part 3)))
+                         (cond
+                           ((stringp literal)
+                            (let ((n (len literal)))
+                              (if (or (fx> n 65536) (fx< rem n)) (fail-sb! out)
+                                (let ((j (template-lit-ascii literal 0 n)))
+                                  (cond ((fx= j n) (template-walk tail nil env 0 (fx- rem n) (if (fx= n 0) out (strbuf-push-str! out literal)) next))
+                                        ((or (fx< (byte literal j) 128) (not (fx= (template-literal-end literal j n) n))) (fail-sb! out))
+                                        (t (let* ((l0 (fx- 65536 rem)) ((out !strbuf) (if (fx> j 0) (strbuf-push-slice! out literal 0 j) out))
+                                                  ((out !strbuf) (enc-write-res-tail! literal j n (fx- rem j) out)) (l1 (strbuf-len out)))
+                                             (if (fx< l1 (fx+ l0 n)) (fail-sb! out) (template-walk tail nil env 0 (fx- 65536 l1) out next)))))))))
+                           ((and (null literal) (pairp sp))
+                            (let ((opf1 (op-info op))) (if (fx< opf1 0) (fail-sb! out) (template-walk tail sp env (fxor opf1 1048576) rem out next))))
+                           (t (fail-sb! out))))))))))))
+  ;; Expand strings, lists, and maps from a parsed program in one pass into an affine strbuf (zero sentinel copy).
   (def (uri-template-expand a b) ((raw-template a) (raw-bindings b)) -> (res/Result str str)
     (let ((template (erase-any! raw-template)) (bindings (erase-any! raw-bindings)))
       (if (not (and (uri-template-p template) (mapp bindings))) (bad "expected a parsed template and a bindings map")
-        (let ((s (strbuf-to-str (template-walk (at template 1) nil bindings 0 65536 (strbuf-push-byte! (strbuf-new 128) 1) 65536))))
-          (if (fx= (len s) 0) (bad "invalid template value or expansion exceeds byte or work limit") (res/Ok (sub s 1 (len s)))))))))
+        (let ((s (strbuf-to-str (template-walk (at template 1) nil bindings 0 65536 (strbuf-new 128) 65536))))
+          (if (and (fx= (len s) 1) (fx= (byte s 0) 0)) (bad "invalid template value or expansion exceeds byte or work limit") (res/Ok s)))))))
