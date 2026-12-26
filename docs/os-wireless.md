@@ -139,8 +139,8 @@ cold-boot Wasm fetch).*
   - **OS composition & hardware boundary:** Additive `PREREQ-BLE-BOND` (`VLT-KIND-OS-BLE-BOND = 12` in
     [`lib/os/vault_ui_abi.aln`](../lib/os/vault_ui_abi.aln) +
     [`lib/os/vault_ble_bridge.aln`](../lib/os/vault_ble_bridge.aln)), `AOSW3` whole-OS wireless v4 roots
-    ([`lib/os/whole_wl_v4_access.aln`](../lib/os/whole_wl_v4_access.aln)), and joint `AOSWL1` v2 +
-    `AOSN1POL` v7 boot validation ([`lib/os/boot_wl_v4_policy.aln`](../lib/os/boot_wl_v4_policy.aln)) are
+    ([`lib/os/whole_mods/whole_wl_v4_access.aln`](../lib/os/whole_mods/whole_wl_v4_access.aln)), and joint `AOSWL1` v2 +
+    `AOSN1POL` v7 boot validation ([`lib/os/boot_mods/boot_wl_v4_policy.aln`](../lib/os/boot_mods/boot_wl_v4_policy.aln)) are
     landed and verified
     ([`tests/os/net/run_os_net_wl_v4_composition_test.aln`](../tests/os/net/run_os_net_wl_v4_composition_test.aln));
     live physical radio boot entrypoints fail closed (`ERR_NOSYS`) until `AOSH1` v6 hardware bindings and
@@ -192,7 +192,7 @@ cold-boot Wasm fetch).*
 
 - **[`lib/os/net_wl_mods/net_wl_profiles.aln`](../lib/os/net_wl_mods/net_wl_profiles.aln) (`AOSWL1`):** Canonical binary wireless policy codec and 12-rule fail-closed validator (`WV1..WV12`) joining `AOSWL1`, `AOSN1` v5, and `AOSH1` v6 device attachments. Five canonical demo policies are pinned byte-for-byte by SHA-256 digest in [`bench/verify/os/net/AlienOsWlCert.lean`](../bench/verify/os/net/AlienOsWlCert.lean).
 - **[`lib/os/net_mods/net_profiles_v5.aln`](../lib/os/net_mods/net_profiles_v5.aln) (`AOSN1` v5):** Backwards-compatible v5 network policy extension adding `wl_ifc_flags` (`is_wireless`, `has_v4`, `has_v6`, `dynamic_wwan_ip`, `owe_unauth_ap`) and `V15` rules while keeping `0` wireless imports in wired `os.net_profiles`.
-- **Whole-OS Composition (`AOSW2`):** All 23 frozen decision roots in `lib/os/net_wl_mods/net_wl_access.aln` compose directly into Whole-OS Proven Access V2 ([`lib/os/whole_access.aln`](../lib/os/whole_access.aln), [`bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`](../bench/verify/whole_v2/OsWholeSystemSafetyV2.lean)).
+- **Whole-OS Composition (`AOSW2`):** All 23 frozen decision roots in `lib/os/net_wl_mods/net_wl_access.aln` compose directly into Whole-OS Proven Access V2 ([`lib/os/whole_mods/whole_access.aln`](../lib/os/whole_mods/whole_access.aln), [`bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`](../bench/verify/whole_v2/OsWholeSystemSafetyV2.lean)).
 
 ---
 

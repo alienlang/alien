@@ -132,28 +132,28 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 - **`lib/os/dev.aln` (Tier-1 typed broker wrappers):**
   - **Allowed Imports:** `result`, `os.sys`
   - **Cap:** `800`
-- **`lib/os/hal_types.aln` (pure: `DevOutcome`, `BusOp`, interface record types):**
+- **`lib/os/hal_mods/hal_types.aln` (pure: `DevOutcome`, `BusOp`, interface record types):**
   - **Allowed Imports:** `result`
   - **Cap:** `400`
-- **`lib/os/hal_leaf.aln` (freestanding native leaves: `BusOp` executor, MMIO/PIO and watchdog register leaves):**
+- **`lib/os/hal_mods/hal_leaf.aln` (freestanding native leaves: `BusOp` executor, MMIO/PIO and watchdog register leaves):**
   - **Allowed Imports:** `result`, `os.hal_types`
   - **Cap:** `700`
-- **`lib/os/hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`, `otp-uds-read-once`):**
+- **`lib/os/hal_mods/hal_stage1.aln` (`BOOT-STAGE1` only: `stage1-scrub-and-enter`, `tpm-retire-buffers`, `otp-uds-read-once`):**
   - **Allowed Imports:** `result`, `os.hal_leaf`, `os.hal_tpm`, `os.hal_otp`, `os.hal_types`
   - **Cap:** `500`
-- **`lib/os/hal_core.aln` (registry, interface records, quarantine, installed-authority registry):**
+- **`lib/os/hal_mods/hal_core.aln` (registry, interface records, quarantine, installed-authority registry):**
   - **Allowed Imports:** `result`, `os.sys`, `os.dev_access`, `os.hal_types`
   - **Cap:** `1,400`
-- **`lib/os/hal_{uart,gpio}.aln`:**
+- **`lib/os/hal_mods/hal_{uart,gpio}.aln`:**
   - **Allowed Imports:** `result`, `os.hal_core`
   - **Cap:** `600` each
-- **`lib/os/hal_{spi,i2c,dma}.aln`:**
+- **`lib/os/hal_mods/hal_{spi,i2c,dma}.aln`:**
   - **Allowed Imports:** `result`, `os.hal_core`
   - **Cap:** `800` each
-- **`lib/os/hal_flash.aln` (raw-flash reads and the boot-slot reader in v1; the companion design adds the `AOSEJ2` journal and the raw-flash `FsBackend`):**
+- **`lib/os/hal_mods/hal_flash.aln` (raw-flash reads and the boot-slot reader in v1; the companion design adds the `AOSEJ2` journal and the raw-flash `FsBackend`):**
   - **Allowed Imports:** `result`, `os.sys`, `os.dev_access`, `os.hal_core`
   - **Cap:** `1,900`
-- **`lib/os/hal_{spinor,spinand}.aln` (command sets, SFDP, supported-part tables):**
+- **`lib/os/hal_mods/hal_{spinor,spinand}.aln` (command sets, SFDP, supported-part tables):**
   - **Allowed Imports:** `result`, `os.hal_core`, `os.hal_spi`
   - **Cap:** `1,000` each
 - **`lib/os/time.aln`, `lib/os/time_auth.aln`:**
@@ -162,23 +162,23 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 - **`lib/os/rng.aln`, `lib/os/power.aln` (watchdog, reset), `lib/os/power_xn.aln` (consented transitions, quiesce):**
   - **Allowed Imports:** `result`, `os.dev_access`, `os.hal_core`; rng also the crypto DRBG (read-only); `os.power_xn` also `os.power`
   - **Cap:** `1,000` each
-- **`lib/os/hal_{fdt,acpi,pci,iommu,gic,psci}.aln`:**
+- **`lib/os/hal_mods/hal_{fdt,acpi,pci,iommu,gic,psci}.aln`:**
   - **Allowed Imports:** `result`, `os.hal_core` (pci and iommu also `os.dev_access`)
   - **Cap:** `1,000` / `1,300` / `1,400` / `1,900` / `900` / `500`
-- **`lib/os/hal_{nvme,xhci,hid,sensor,inputd}.aln`:**
+- **`lib/os/hal_mods/hal_{nvme,xhci,hid,sensor,inputd}.aln`:**
   - **Allowed Imports:** `result`, `os.dev_access`, `os.hal_core`
   - **Cap:** `1,700` / `1,900` / `700` / `500` / `800`
-- **`lib/os/hal_{tpm,otp}.aln` (freestanding transport and fuse leaves):**
+- **`lib/os/hal_mods/hal_{tpm,otp}.aln` (freestanding transport and fuse leaves):**
   - **Allowed Imports:** `result`, `os.hal_types`
   - **Cap:** `900` / `600`
-- **`lib/os/hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel):**
+- **`lib/os/hal_mods/hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel):**
   - **Allowed Imports:** `result`, `os.dev_access`, `os.hal_core`, `os.hal_tpm`, `os.hal_otp`, `os.hal_types`
   - **Cap:** `600`
-- **`lib/os/hal_sim_{flash,bus,plat,dev}.aln` (test-only models):**
+- **`lib/os/hal_mods/hal_sim_{flash,bus,plat,dev}.aln` (test-only models):**
   - **Allowed Imports:** `result`, `os.hal_core`
   - **Cap:** `1,600` / `1,400` / `1,800` / `1,900`
 
-Every module allowed to import `os.hal_core` may also import `os.hal_types` directly: the frozen types moved to `os.hal_types` when the core API was frozen, and Alien modules do not re-export their imports. Driver families never import each other: they compose through interface records in `os.hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os.hal_sim_*` models are excluded from every deployable profile. The `lib/os/hal_core.aln` cap was raised from `1,300` to `1,400` (within the Wave R0 `2,000`-line limit) for the staged teardown, ticket, vector-identity and `PH-ENABLING` rules of the `ahal-2a` review.
+Every module allowed to import `os.hal_core` may also import `os.hal_types` directly: the frozen types moved to `os.hal_types` when the core API was frozen, and Alien modules do not re-export their imports. Driver families never import each other: they compose through interface records in `os.hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os.hal_sim_*` models are excluded from every deployable profile. The `lib/os/hal_mods/hal_core.aln` cap was raised from `1,300` to `1,400` (within the Wave R0 `2,000`-line limit) for the staged teardown, ticket, vector-identity and `PH-ENABLING` rules of the `ahal-2a` review.
 
 ### 3.3 Three-Layer Driver Architecture
 
@@ -442,8 +442,8 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 - **UDS (DICE)**: a Stage-1-only transaction. `otp-uds-read-once` exists only in `BOOT-STAGE1` builds and only before the lock. It copies the 32-byte unique device secret into a caller buffer, which the caller derives from and then zeroizes. `otp-uds-lock` sets the SoC's sticky read lock until reset, which also disables any hardware KDF keyed by the UDS. On boards with a UDS, Stage 1 verifies the lock before any hand-off, and an unlocked hand-off is a boot failure; boards without one (for example TPM-only boards) report `ERR_NOSYS` and the rule does not apply. Reads after the lock fail `ERR_RO`; where the silicon has no sticky lock the capability is absent (`ERR_NOSYS`); runtime kernels never link `otp-uds-read-once`.
 - **`BOOT-STAGE1`**: a freestanding subset (Section 3.1) for the immutable pre-kernel stage: OTP read, slots, program lock and UDS lock, `wdt-arm`, and the TPM transport. It has no flash write path. Stage 1 writes boot control through the board's qualified pre-boot storage service; a board without one boots in the boot design's restricted mode, with trial boot unavailable (`D7`). Runtime adapters live in `os.hal_rot_drv`. Every Stage-1 timeout returns `DevErrIndeterminate` once and is never retried indefinitely, so Stage 1 can fail closed to "no device keys this boot". The runtime `tpm_drv` uses the same transport transducers.
 - **TPM transport buffer retirement** (`BOOT-STAGE1`, boot design SPINE-9(n)): `tpm-retire-buffers()` runs after every command or response that carries a secret in the clear and as Stage 1's last TPM action before the entry stub or any halt. On CRB it zero-fills the whole command and response buffers, sized from the CRB control registers and including firmware-reserved RAM a firmware TPM uses, and reads the zeros back; on TIS it drains the FIFO until `dataAvail` is clear with `stsValid` set, then completes the board profile's qualified benign replacement transcript (for example a `GetCapability`, or the `NV_ReadPublic` of the largest public area, since a single `GetRandom` may be capped at the digest size) whose response is at least as long as the longest secret-bearing response including its authorization area, so a response retry returns only benign bytes (boot design Section 6.2). A TIS interface without a feasible transcript gets no runtime `tpm_drv` grant. CRB and TIS are qualified separately, against the actual runtime MMIO grant, including response retry, locality changes and a short response after a longer secret-bearing one. The secret-bearing exchanges are the boot design's list (`Unseal`, the wipe-salt `NV_Read`/`NV_Write`, `NV_DefineSpace` authValues, `GetRandom` of secrets, `Create`, `HierarchyChangeAuth`).
-- **Stage-1 scrub-and-enter leaf** (`BOOT-STAGE1` only, boot design SPINE-9(m)): `stage1-scrub-and-enter(allowlist, entry)` is the final, non-returning entry stub. It runs after all fallible work, on the boot CPU with interrupts masked and on its own zero-initialized stack page, and allocates nothing. It zero-fills every writable byte of the Stage-1 image and working arena (data, BSS, TLS and runtime statics, heap, every stack including exception stacks, crypto scratch) and, before a non-vendor hand-off and before every hand-off on a boot that ran the boot design's reset phase 1 or phase 2 (vendor hand-offs included), every conventional-RAM page outside the physical allowlist (read-only text and rodata, its stack page and its page and descriptor tables, the loaded `PT_LOAD` destinations, the carrier structures of Section 7.1 with their memory maps and module lists or the DTB, the ACPI tables, the handed-over buffers, the `BootHandoff` record and the secret page, all built in zero-filled pages with firmware tables copied in). It then clears all architectural register state except what the Section 7.1 entry protocol defines: general-purpose, vector and floating-point registers, every enabled `XSAVE` component (x86-64), and the SVE `Z`/`P`/`FFR` registers and SME state where implemented (AArch64). Then it enters the image. Secondary cores are never started by Stage 1. It needs the `D4a`/`D4d` freestanding intrinsics, lives in `lib/os/hal_stage1.aln` (track `ahal-8`) and is part of the `BOOT-STAGE1` closure.
-- **Boot-slot reader** (`T0`/`T1`, boot design SPINE-9(o)): `boot-slot-read(slot, off, len)` is a read-only, in-kernel leaf in `lib/os/hal_flash.aln` that reads the boot design's slot records from raw flash at board-map-fixed locations, arbitrated with the other raw-flash reads (one bus owner, under that device's lock). `T0`/`T1` boards without it are not v1 profiles.
+- **Stage-1 scrub-and-enter leaf** (`BOOT-STAGE1` only, boot design SPINE-9(m)): `stage1-scrub-and-enter(allowlist, entry)` is the final, non-returning entry stub. It runs after all fallible work, on the boot CPU with interrupts masked and on its own zero-initialized stack page, and allocates nothing. It zero-fills every writable byte of the Stage-1 image and working arena (data, BSS, TLS and runtime statics, heap, every stack including exception stacks, crypto scratch) and, before a non-vendor hand-off and before every hand-off on a boot that ran the boot design's reset phase 1 or phase 2 (vendor hand-offs included), every conventional-RAM page outside the physical allowlist (read-only text and rodata, its stack page and its page and descriptor tables, the loaded `PT_LOAD` destinations, the carrier structures of Section 7.1 with their memory maps and module lists or the DTB, the ACPI tables, the handed-over buffers, the `BootHandoff` record and the secret page, all built in zero-filled pages with firmware tables copied in). It then clears all architectural register state except what the Section 7.1 entry protocol defines: general-purpose, vector and floating-point registers, every enabled `XSAVE` component (x86-64), and the SVE `Z`/`P`/`FFR` registers and SME state where implemented (AArch64). Then it enters the image. Secondary cores are never started by Stage 1. It needs the `D4a`/`D4d` freestanding intrinsics, lives in `lib/os/hal_mods/hal_stage1.aln` (track `ahal-8`) and is part of the `BOOT-STAGE1` closure.
+- **Boot-slot reader** (`T0`/`T1`, boot design SPINE-9(o)): `boot-slot-read(slot, off, len)` is a read-only, in-kernel leaf in `lib/os/hal_mods/hal_flash.aln` that reads the boot design's slot records from raw flash at board-map-fixed locations, arbitrated with the other raw-flash reads (one bus owner, under that device's lock). `T0`/`T1` boards without it are not v1 profiles.
 - **Not provided in v1**: an RPMB transport (no eMMC or UFS driver) and secure-world services; recorded as a `D7` gap.
 
 <a id="56-sensors-privacy-indicators--capture-permits-os_hal_sensor"></a>
@@ -512,7 +512,7 @@ Raw NOR and NAND neither erase atomically nor reveal whether an all-`0xFF` regio
 
 ### 6.5 `FsBackend` Contract & Mount Protocol
 
-Every writable backend in v1 must pass its `FsBackend` legs before it is enabled: NVMe in the drivers suite (`ahal-6`), and the RAM test backend (in `lib/os/hal_sim_flash.aln`, `ahal-2b`) in `tests/os/hal/run_alienhal_flash_test.aln`. Raw flash offers no `FsBackend` (Section 6.2), and VirtIO-Blk is unsupported in v1 (no module or track), pending a qualification of its flush and per-write guarantees:
+Every writable backend in v1 must pass its `FsBackend` legs before it is enabled: NVMe in the drivers suite (`ahal-6`), and the RAM test backend (in `lib/os/hal_mods/hal_sim_flash.aln`, `ahal-2b`) in `tests/os/hal/run_alienhal_flash_test.aln`. Raw flash offers no `FsBackend` (Section 6.2), and VirtIO-Blk is unsupported in v1 (no module or track), pending a qualification of its flush and per-write guarantees:
 
 1. Geometry (`erase-block-size`, `prog-unit`, `usable-bytes`) is constant, power-of-two where AlienFS requires it, and matches the partition.
 2. No unit of the AlienFS partition is written except under AlienFS's erase evidence for it (Section 7.4); the backend-internal `0x00` and erased-pattern passes of a `TWO-PHASE` erase are the one exception. The partition's signed evidence class selects the runtime mode exactly: a partition signed `ATOMIC-UNIT-WRITE` on a controller that does not qualify it is refused writable mode, never silently downgraded. `is-range-blank` on NVMe reads the range back and reports `true` only for an all-erased-pattern (`0xFF`) readback with no command in flight to it on the current attachment; v1 issues no Deallocate.
@@ -926,13 +926,13 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
   - **Owned Files:** `lib/os/dev_access.aln`, `lib/os/dev_profiles.aln`, `lib/os/dev_cert.aln`, `lib/os/dev.aln`, `bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety,OsDevAccessObligations,AlienOsDevCert}.lean`, `tests/os/run_os_dev_access_test.aln`
 - **`ahal-2a-core-api`** *(API freeze)*:
   - **Deps:** `ahal-1`, `D4a`
-  - **Owned Files:** `lib/os/hal_types.aln`, `lib/os/hal_leaf.aln`, `lib/os/hal_core.aln`; creates the shared `examples/alien_os/hal/build_hal.aln` and `tests/os/hal/run_os_hal_modularity_test.aln`
+  - **Owned Files:** `lib/os/hal_mods/hal_types.aln`, `lib/os/hal_mods/hal_leaf.aln`, `lib/os/hal_mods/hal_core.aln`; creates the shared `examples/alien_os/hal/build_hal.aln` and `tests/os/hal/run_os_hal_modularity_test.aln`
 - **`ahal-2b-flash`** *(v1: raw-flash reads, the boot-slot reader and the RAM test backend; the writable journal follows the companion flash-journal design and its proof gate)*:
   - **Deps:** `ahal-2a`, `ahal-3`, `D2`
-  - **Owned Files:** `lib/os/hal_flash.aln`, `lib/os/hal_sim_flash.aln`, `tests/os/hal/run_alienhal_flash_test.aln`
+  - **Owned Files:** `lib/os/hal_mods/hal_flash.aln`, `lib/os/hal_mods/hal_sim_flash.aln`, `tests/os/hal/run_alienhal_flash_test.aln`
 - **`ahal-3-embedded-bus`** *(polled first; interrupt-driven after `ahal-5`)*:
   - **Deps:** `ahal-2a`, `D4a`, `D4b`, `D4c`, `D4d`
-  - **Owned Files:** `lib/os/hal_{uart,spi,i2c,gpio,dma,spinor,spinand}.aln`, `lib/os/hal_sim_bus.aln`, `examples/alien_os/hal/hal_emit_bus.aln`, `examples/alien_os/hal/README.md`, `tests/os/hal/run_alienhal_bus_test.aln`
+  - **Owned Files:** `lib/os/hal_mods/hal_{uart,spi,i2c,gpio,dma,spinor,spinand}.aln`, `lib/os/hal_mods/hal_sim_bus.aln`, `examples/alien_os/hal/hal_emit_bus.aln`, `examples/alien_os/hal/README.md`, `tests/os/hal/run_alienhal_bus_test.aln`
 - **`ahal-4a-time-power`:**
   - **Deps:** `ahal-1`, `ahal-2a`, `D4a`, `D4b`, `D4f`
   - **Owned Files:** `lib/os/time.aln`, `lib/os/power.aln` (watchdog, reset), `tests/os/hal/run_alienhal_brokers_test.aln`
@@ -941,16 +941,16 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
   - **Owned Files:** `lib/os/time_auth.aln`, `lib/os/rng.aln`, `lib/os/power_xn.aln` (consented transitions and quiesce), `examples/alien_os/web_hal_bridge.mjs`, `tests/os/hal/run_alienhal_auth_rng_test.aln`
 - **`ahal-5-platform-iommu`:**
   - **Deps:** `ahal-2a`, `D4a`, `D4d`, `D4i`
-  - **Owned Files:** `lib/os/hal_{fdt,acpi,pci,iommu,gic,psci}.aln`, `lib/os/hal_sim_plat.aln`, `examples/alien_os/hal/hal_emit_plat.aln`, `tests/os/hal/run_alienhal_platform_test.aln`
+  - **Owned Files:** `lib/os/hal_mods/hal_{fdt,acpi,pci,iommu,gic,psci}.aln`, `lib/os/hal_mods/hal_sim_plat.aln`, `examples/alien_os/hal/hal_emit_plat.aln`, `tests/os/hal/run_alienhal_platform_test.aln`
 - **`ahal-6-ring3-drivers`** *(also the overwritable `FsBackend` legs and the joint NIC fault-join cases)*:
   - **Deps:** `ahal-5`, `D2`, `D3`, `D4b`, `D4c`, `D4e`, `D4h`, `D4i`, `D6`
-  - **Owned Files:** `lib/os/hal_{nvme,xhci,hid,sensor,inputd}.aln`, `lib/os/hal_sim_dev.aln`, `examples/alien_os/hal/hal_emit_drv.aln`, `tests/os/hal/run_alienhal_drivers_test.aln`, `tests/os/hal/run_alienhal_integration_test.aln`
+  - **Owned Files:** `lib/os/hal_mods/hal_{nvme,xhci,hid,sensor,inputd}.aln`, `lib/os/hal_mods/hal_sim_dev.aln`, `examples/alien_os/hal/hal_emit_drv.aln`, `tests/os/hal/run_alienhal_drivers_test.aln`, `tests/os/hal/run_alienhal_integration_test.aln`
 - **`ahal-7-bench`:**
   - **Deps:** `ahal-2b`, `ahal-3`, `ahal-4a`, `ahal-4b`, `ahal-5`, `ahal-6`, `ahal-8`
   - **Owned Files:** `bench/alien_os/alienhal_bench.aln`, `bench/alien_os/alienhal_results.json`, responsive benchmark SVGs
 - **`ahal-8-rot`** *(API published before `bpk-3`; `D7` is a release integration gate, not a build edge)*:
   - **Deps:** `ahal-2a`, `D4a`, `D4d`
-  - **Owned Files:** `lib/os/hal_stage1.aln` (`stage1-scrub-and-enter`, `tpm-retire-buffers`), `lib/os/hal_tpm.aln`, `lib/os/hal_otp.aln` (freestanding), `lib/os/hal_rot_drv.aln` (runtime adapters), `tests/os/hal/run_alienhal_rot_test.aln`
+  - **Owned Files:** `lib/os/hal_mods/hal_stage1.aln` (`stage1-scrub-and-enter`, `tpm-retire-buffers`), `lib/os/hal_mods/hal_tpm.aln`, `lib/os/hal_mods/hal_otp.aln` (freestanding), `lib/os/hal_mods/hal_rot_drv.aln` (runtime adapters), `tests/os/hal/run_alienhal_rot_test.aln`
 
 
 ### 13.1 Wave Plan: Recorded Deferrals (Maintainer Decision After Escalation)
@@ -1114,7 +1114,7 @@ Round-18 LOW findings stay in the review record.
 
 ### A.1 Frozen HAL Core Types (`ahal-2a`)
 
-`lib/os/hal_types.aln` (pure, `--caps none --strict-types`, imports `result` only) and `lib/os/hal_core.aln` freeze these types; later tracks extend them only by appending variants, records or fields through a design amendment. `DevInstalled` above gained `target-gen` so a CPU-alias shootdown acknowledgment names the exact driver generation it retired. Amendment (amended in `ahal-5`, purely additive): appends companion record `PlatformOpsBound` wrapping the untouched frozen 13-field `PlatformOps` with `cpu-on-begin-bound` `(fn (i64 i64 i64) DrvState)`, and `DrvStep` states the empty `drv-continue` WaitEvent rule (Section 3.3).
+`lib/os/hal_mods/hal_types.aln` (pure, `--caps none --strict-types`, imports `result` only) and `lib/os/hal_mods/hal_core.aln` freeze these types; later tracks extend them only by appending variants, records or fields through a design amendment. `DevInstalled` above gained `target-gen` so a CPU-alias shootdown acknowledgment names the exact driver generation it retired. Amendment (amended in `ahal-5`, purely additive): appends companion record `PlatformOpsBound` wrapping the untouched frozen 13-field `PlatformOps` with `cpu-on-begin-bound` `(fn (i64 i64 i64) DrvState)`, and `DrvStep` states the empty `drv-continue` WaitEvent rule (Section 3.3).
 
 ```lisp
 ;; DevOutcome (Section 4.2): payload (tag error_token value diag), tags 0..3 as lib/os/dev.aln.
@@ -1180,7 +1180,7 @@ Round-18 LOW findings stay in the review record.
 ```
 
 - **Record encodings**: `FlashChip.media` `1` SPI-NOR, `2` SPI-NAND; `part-flags` bits `1` `reprog_ok`, `2` `erase_no_rev`, `4` `erase_monotone`, `8` `unlimited_partial_program`; a NOR part above 16 MiB needs `addr-bytes = 4` and declared 4-byte opcodes. `ClockSource.kind` `1` TSC, `2` ARM-GENERIC, `3` HPET, `4` ACPI-PM, `5` HOST-MONO, `6` RTC, `7` HOST-WALL, with `quality-cap` `0` for monotonic sources and `1` (`2` only for `HOST-WALL`) for wall sources. `WatchdogOps.kind` `1` SBSA, `2` SP805, `3` BCM2835-PM, `4` I6300ESB, `5` HOST-WORKER, timeouts inside `1,000..600,000` ms. `PlatformOps.arch` `1` x86-64, `2` aarch64, `3` wasm32; `reset-methods` bits `1` PSCI, `2` FADT `RESET_REG`, `4` `0xCF9`, `8` triple fault, `16` VMM port; `off-methods` bits `1` PSCI, `2` `SLEEP_CONTROL_REG`, `4` PM1 control, `8` VMM port (ACPI power-off needs `slp-typa`); `cpu-on-begin` retains its frozen 2-arg `(mpidr entry)` signature inside the untouched 13-field `PlatformOps` (PSCI returns clean `ERR_NOSYS`, 0 ops); companion record `PlatformOpsBound` (amended in `ahal-5`, purely additive) wraps `base` (`PlatformOps`) and `cpu-on-begin-bound` `(mpidr entry ctx-id)` where the caller (kernel CPU table) supplies a fresh, monotonic, non-reused `ctx-id` in `1..2^32 - 1` (`0` refused), passed as PSCI `context_id` and echoed by the secondary as `EvComplete.status` (checked as `attempt-id`). `SensorOps` follows `SensorSpec` (`kind`, `led-class`, `flags`).
-- **Core registry** (`lib/os/hal_core.aln`):
+- **Core registry** (`lib/os/hal_mods/hal_core.aln`):
   - Isolation-group states `0 DETACHED`, `1 RUNNING`, `2 DRAINING`, `3 QUARANTINING`, `4 FENCED` (teardown complete behind a qualified barrier; only respawn leaves it), `5 DEAD` (no barrier or a timeout: frames stay pinned until platform reset); one fence owner per group; quarantine causes `1` IOMMU fault, `2` device fatal, `3` watchdog miss, `4` interrupt storm, `5` ring invariant, `6` planned (only through the planned fence), `7` BAR moved, `8` unmatched completion.
   - Teardown runs in acknowledged phases (Sections 5.4, 7.7): a fault fence stops the driver and requests the interrupt clear (`PH-IRQ`); a planned fence first unmaps the driver's MMIO with a TLB shootdown, stops it and issues the configuration readback (`PH-READBACK`), runs the normal class shutdown only after a qualified readback (`PH-SHUTDOWN`), and takes the forced path otherwise. `cleared` and the single deferred EOI are published only when the worker acknowledges the completed remapping clear and handler drain, which then sweeps, clears bus mastering and aborts the context (`PH-SWEPT`). Respawn keeps the group `FENCED` and non-admitting (`PH-ENABLING`) until the fresh context of the new attachment generation is acknowledged.
   - Reservations are registry tickets bound to the attachment generation: the transducer driver and the completion both name the ticket, so draining runs only admitted work and an old attachment's completion is `ERR_STALE`. The power latch holds the live request ticket for the rest of the boot; drain and the planned fence name it.

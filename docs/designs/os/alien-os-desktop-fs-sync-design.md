@@ -9,8 +9,8 @@
 ## 1. Scope, Goals, and Non-Negotiable Constraints
 
 Defines two cleanly separated layers:
-1. **Kernel-side persistent AlienFS for `T3-Wasm` Desktop Shell:** `lib/os/fs_desktop.aln`, `examples/alien_os/desktop/desktop_wasm.aln`, and browser persistence bridge `desktop_fs_bridge.mjs` reusing `examples/alien_os/web_fs_persist.mjs`.
-2. **Pure sans-I/O cross-node authenticated Merkle Space sync over AlienNet (`AOSYNC1`):** `lib/os/fs_net_sync.aln` composing `lib/os/fs_sync.aln` with `lib/os/net_*` on `T2` / `T3-HW`.
+1. **Kernel-side persistent AlienFS for `T3-Wasm` Desktop Shell:** `lib/os/fs_mods/fs_desktop.aln`, `examples/alien_os/desktop/desktop_wasm.aln`, and browser persistence bridge `desktop_fs_bridge.mjs` reusing `examples/alien_os/web_fs_persist.mjs`.
+2. **Pure sans-I/O cross-node authenticated Merkle Space sync over AlienNet (`AOSYNC1`):** `lib/os/fs_mods/fs_net_sync.aln` composing `lib/os/fs_mods/fs_sync.aln` with `lib/os/net_*` on `T2` / `T3-HW`.
 
 Hard constraints: zero `src/` edits, `CRYPTO_HITS = 0`, zero edits to `lib/os/ui_svc.aln` or `lib/os/ui_service.aln`, zero `os.fs_*`/`os.net_*` imports in the 6 production desktop apps, `0` Wasm imports and pinned 18-export ABI on `alien_os_desktop.wasm`, and full preservation of AlienFS/AlienNet/Desktop modularity and E2E gates.
 
@@ -20,9 +20,9 @@ Hard constraints: zero `src/` edits, `CRYPTO_HITS = 0`, zero edits to `lib/os/ui
 
 Four concentric layers:
 1. Six pure `--caps none` production apps (`examples/alien_os/desktop/apps/`) talking strictly via `os-trap`.
-2. Pure kernel-side `lib/os/fs_desktop.aln` (`<= 1,000` LOC) owning `FsStore` + `SimMedia` and emitting `DesktopCatalogProjection`.
+2. Pure kernel-side `lib/os/fs_mods/fs_desktop.aln` (`<= 1,000` LOC) owning `FsStore` + `SimMedia` and emitting `DesktopCatalogProjection`.
 3. Browser host shim (`desktop_host.mjs` holding ES-private `#hostToken` + `desktop_fs_bridge.mjs` over OPFS `AOSOPFS1` A/B / IndexedDB strict / Memory fallback).
-4. Opt-in pure `lib/os/fs_net_sync.aln` (`<= 1,200` LOC, `T2`/`T3-HW` only, excluded from `T0`/`T1`/`T3-Wasm`).
+4. Opt-in pure `lib/os/fs_mods/fs_net_sync.aln` (`<= 1,200` LOC, `T2`/`T3-HW` only, excluded from `T0`/`T1`/`T3-Wasm`).
 
 ### 2.1 Browser Storage Threat Model (v1 Plaintext `T3-Wasm`)
 
@@ -31,7 +31,7 @@ Plaintext browser origin storage is trusted for confidentiality and anti-rollbac
 ---
 
 <a id="3-kernel-side-desktop-alienfs-adapter-libos_fs_desktopaln"></a>
-## 3. Kernel-Side Desktop AlienFS Adapter (`lib/os/fs_desktop.aln`)
+## 3. Kernel-Side Desktop AlienFS Adapter (`lib/os/fs_mods/fs_desktop.aln`)
 
 ### 3.1 Module Header, Direct Imports, and LOC Budget
 
@@ -94,7 +94,7 @@ Main-thread browser v1 runs over IndexedDB strict (with OPFS A/B tested on worke
 ---
 
 <a id="5-cross-node-authenticated-merkle-space-sync-over-aliennet-libos_fs_net_syncaln"></a>
-## 5. Cross-Node Authenticated Merkle Space Sync over AlienNet (`lib/os/fs_net_sync.aln`)
+## 5. Cross-Node Authenticated Merkle Space Sync over AlienNet (`lib/os/fs_mods/fs_net_sync.aln`)
 
 ### 5.1 Module Header, Direct Imports, and LOC Budget
 
@@ -129,7 +129,7 @@ Verified in v1 over deterministic paired in-process AlienNet broker channels; li
 
 ### 6.1 AlienFS Profile & Composed Root Audits (`tests/os/fs/run_os_fs_modularity_test.aln`)
 
-Enforces `lib/os/fs_desktop.aln <= 1,000` LOC, `lib/os/fs_net_sync.aln <= 1,200` LOC, exact import allowlists, and `0 B` leakage into `T0`/`T1`/`T1-Enc`.
+Enforces `lib/os/fs_mods/fs_desktop.aln <= 1,000` LOC, `lib/os/fs_mods/fs_net_sync.aln <= 1,200` LOC, exact import allowlists, and `0 B` leakage into `T0`/`T1`/`T1-Enc`.
 
 ### 6.2 AlienNet Profile Closure Compliance (`tests/os/net/run_os_net_modularity_test.aln`)
 

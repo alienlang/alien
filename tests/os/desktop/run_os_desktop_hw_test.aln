@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/desktop/run_os_desktop_hw_test.aln -- AlienOS T3-HW hardware adapter test suite (Track osh-6-hw-wiring)
 ;;;
-;;; Verifies lib/os/ui_hw.aln against real lib/os/hal_inputd.aln (P7), lib/os/hal_sensor.aln (P6),
+;;; Verifies lib/os/ui_hw.aln against real lib/os/hal_mods/hal_inputd.aln (P7), lib/os/hal_mods/hal_sensor.aln (P6),
 ;;; lib/os/media.aln, and Section 4.2/7.7/10.3 hardware invariants across 5 groups with full
 ;;; Round-1 adversarial regression coverage.
 

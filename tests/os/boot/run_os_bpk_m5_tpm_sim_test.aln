@@ -1,9 +1,9 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
 ;;; tests/os/boot/run_os_bpk_m5_tpm_sim_test.aln -- Wave M7 live TCG libtpms + AlienFS bridge + Wave M5 super-root certification
 ;;;
-;;; Certifies Wave M5a (lib/os/keystore_user.aln), Wave M5b (lib/os/pkg_install.aln), Wave M5c (lib/os/boot_ops_v2.aln)
-;;; and Wave M3 AlienFS bridge (lib/os/keystore_fs_bridge.aln) against the live TCG TPM 2.0 reference simulator
-;;; (libtpms via alien-libtpms-sim over localhost TCP) through unmodified lib/os/keystore_tpm.aln, sharing ONE real
+;;; Certifies Wave M5a (lib/os/keystore_mods/keystore_user.aln), Wave M5b (lib/os/pkg_install.aln), Wave M5c (lib/os/boot_mods/boot_ops_v2.aln)
+;;; and Wave M3 AlienFS bridge (lib/os/keystore_mods/keystore_fs_bridge.aln) against the live TCG TPM 2.0 reference simulator
+;;; (libtpms via alien-libtpms-sim over localhost TCP) through unmodified lib/os/keystore_mods/keystore_tpm.aln, sharing ONE real
 ;;; TPM-H-FRESH (0x01A1B013) NV index via AOSHF-AGG1:
 ;;;   LM1: Live libtpms 10-step Stage-1 PROVISION -> MODE-VENDOR -> AOSHF-AGG1 Root 23 reconcile -> live AlienFS
 ;;;        AOSK commitment anchored via uf-agg-aosk-update, audited by BOTH direct Stage-1 AUTHREAD AND live

@@ -2,7 +2,7 @@
 ;;; tests/os/boot/run_os_bpk_m5_test.aln -- Wave M5 Post-v1 Amendments Test Suite (M5a, M5b, M5c; Round-3 Hardened)
 ;;;
 ;;; Certifies all 4 post-v1 opt-in modules against docs/ALIEN-OS-BOOT-PKG-POSTV1-DESIGN.md and all Round-1/2 findings:
-;;;   M5a (lib/os/keystore_user.aln):
+;;;   M5a (lib/os/keystore_mods/keystore_user.aln):
 ;;;     U1: AOSHF-AGG1 super-root aggregator (trial refusal, Root 23 reconcile required before mutate, cross-object
 ;;;         exclusion, finish-update new-c mismatch refusal, 3-way persist NOT-ISSUED abort clearing reconciled vs
 ;;;         INDET freezing HwLockState, shared AOSK+PKG+UNLOCK updates, and real crash roll-forward via Root 23).
@@ -15,7 +15,7 @@
 ;;;     U4: Full Display Lock Fence binding (boot-id, lock-epoch) on display acks + run-user-aead (rejecting cross-boot
 ;;;         persistent handles too!), UNLOCKING-DISPLAY(4) gate, begin-lock refuses BFU, unlock refuses LOCKING(3),
 ;;;         session boot_id+lock_epoch AAD, dom=18 vaultd Root 21 AEAD + KS-CAP-FLAG-ONESHOT single-use burn!
-;;;   M5b (lib/os/pkg_install.aln, ZERO os.ui_* imports, lib/os/boot_sig.aln 0 B untouched):
+;;;   M5b (lib/os/pkg_install.aln, ZERO os.ui_* imports, lib/os/boot_mods/boot_sig.aln 0 B untouched):
 ;;;     P1: Recomputed bpk-key-id anti-forgery, canonical sorted unique pkg-pub-set-digest, P2 STORE-before-parse,
 ;;;         entry & resource BlobRef checks.
 ;;;     P2: Predecessor PkgRegistry agg.c_pkg verification (C2 stale-reg rejected!), ONESHOT admin cap refused upfront
@@ -26,7 +26,7 @@
 ;;;     P3: Canonical tri-signed AOSPR1 publisher rotation (kind 10: old pub + new pub + STORE, rot_seq+1) & replay denial.
 ;;;     P4: Two-phase uninstall verifying KS-OP-ADMIN-PKG BEFORE cap revocation or Space purge (unauthorized cap leaves
 ;;;         dom caps intact!), automatic ks-cap-revoke-dom + ks-dom-has-live-cap-p + purge-spaces-fn callback!
-;;;   M5c (lib/os/boot_ops_v2.aln & lib/os/wasm_opfs_env.aln):
+;;;   M5c (lib/os/boot_mods/boot_ops_v2.aln & lib/os/wasm_opfs_env.aln):
 ;;;     O1: Recovery MODE-RECOVERY=3 re-imaging (rejects reserved mode 2!, validates AOSC & boot_seq>=1 BEFORE calling
 ;;;         write-and-readback!, full AOSSLOT1 kernel+init+SysBundle verification, preserves Slot B, flags=4 BCB-RESET!).
 ;;;     O2: AOSPV2 Stage-1 ceremony rollover (v1 AOSPV1 -> ERR_NOSYS, runtime -> ERR_RIGHTS, internal credential

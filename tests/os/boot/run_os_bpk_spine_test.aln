@@ -2,7 +2,7 @@
 ;;; tests/os/boot/run_os_bpk_spine_test.aln -- Wave M3 Live Cross-Subsystem Spine & Native build/alien-pkg Suite
 ;;;
 ;;; Certifies end-to-end live integration across the AlienOS boot/package/keystore spine:
-;;;   S1: AlienFS + Keystore live bridge (lib/os/keystore_fs_bridge.aln): anchored flash-typed-mount in sync (gen=1),
+;;;   S1: AlienFS + Keystore live bridge (lib/os/keystore_mods/keystore_fs_bridge.aln): anchored flash-typed-mount in sync (gen=1),
 ;;;       verifying mount mode, plus BE-ST-INDET freeze-latch propagation (never dropped across snapshot/mount).
 ;;;   S2: Live 4-step atomic AOSK table rewrite (gen=1 -> gen=2: prepare -> flash write -> commit) & remount,
 ;;;       plus media-write failure returning BOOT-ERR-CLEAN (ERR_IO) with in-flight cleared (never masked as BOOT-OK).

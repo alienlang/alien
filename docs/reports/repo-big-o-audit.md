@@ -236,14 +236,14 @@ SECTION 3: OS & XR -- lib/browser/, lib/os/
                and replace list queue `q` with an Okasaki two-list queue `(front . back-rev)`
                so Kahn's topological sort runs in strict O(V + E).
 
-[OS-02] [P1] lib/os/fs_net_sync.aln:440 (gc-caps-fixpoint) + 23 other `(len (map-keys m))` sites in lib/os/
-  Files      : lib/os/fs_net_sync.aln:440 (inside fixpoint loop!),
-               lib/os/fs_crypto.aln:100,854,1215,1784 (inside eviction loop!),
-               lib/os/fs_crypto_aosk.aln:1599,
-               lib/os/fs_desktop.aln:254,888 (inside inspect-spaces-loop!),
-               lib/os/fs_service.aln:710, lib/os/fs_sync.aln:1313,
-               lib/os/fs_sync_demo.aln:245,261,323,347,410,
-               lib/os/hal_flash_ej.aln:257,294,763,1204,1461,1925,
+[OS-02] [P1] lib/os/fs_mods/fs_net_sync.aln:440 (gc-caps-fixpoint) + 23 other `(len (map-keys m))` sites in lib/os/
+  Files      : lib/os/fs_mods/fs_net_sync.aln:440 (inside fixpoint loop!),
+               lib/os/fs_mods/fs_crypto.aln:100,854,1215,1784 (inside eviction loop!),
+               lib/os/fs_mods/fs_crypto_aosk.aln:1599,
+               lib/os/fs_mods/fs_desktop.aln:254,888 (inside inspect-spaces-loop!),
+               lib/os/fs_mods/fs_service.aln:710, lib/os/fs_mods/fs_sync.aln:1313,
+               lib/os/fs_mods/fs_sync_demo.aln:245,261,323,347,410,
+               lib/os/hal_mods/hal_flash_ej.aln:257,294,763,1204,1461,1925,
                lib/os/net_proto_mods/net_quic_v1.aln:1807, lib/os/net_radio_mods/net_wwand.aln:391
   Trap Class : B (`(len (map-keys m))` / `(length (map-keys m))` materializes O(N) list!)
   Bound      : Unbounded CapTable / Space entries / flash segments N (x K fixpoint iters)
@@ -261,7 +261,7 @@ SECTION 3: OS & XR -- lib/browser/, lib/os/
   Fix Sketch : Represent queues as Okasaki `(front . back-rev)` two-list deques with O(1)
                amortized enqueue/dequeue (or ring buffer `vec`).
 
-[OS-04] [P2] lib/os/fs_crypto_aosk.aln:1052 (os-fs-crypto-unwrap-all-slots)
+[OS-04] [P2] lib/os/fs_mods/fs_crypto_aosk.aln:1052 (os-fs-crypto-unwrap-all-slots)
   Trap Class : A (Snoc `append` per unwrapped slot)
   Code       : (append prev (list entry))
   Bound      : Key slots S per space
