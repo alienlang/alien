@@ -1,0 +1,21 @@
+;;; tests/multi_target/fixtures/leaf_cabi/w64_fs_threads_lib.aln -- descriptor calls for a threaded C host
+;;; Built with --lib by win64_fs_parity_test.aln, which also holds the host. It calls these from several threads at once.
+
+;; File k of the working directory.
+(def- path ((k i64)) -> str (if (fx= k 0) "victim" "other"))
+
+(def t-open ((k i64) (flags i64)) -> i64 !fs (fd-open (path k) flags 420))
+(def t-close ((fd i64)) -> i64 !fs (fd-close fd))
+(def t-append ((fd i64) (b i64)) -> i64 !fs (fd-write-append fd (bytes-byte b)))
+(def t-pwrite ((fd i64) (b i64) (off i64)) -> i64 !fs (fd-pwrite fd (bytes-byte b) off))
+
+;; The byte at `off`, or -1 past the end.
+(def t-pread ((fd i64) (off i64)) -> i64 !fs
+  (let ((s (fd-pread fd 1 off)))
+    (if (fx= (len s) 0) -1 (byte s 0))))
+
+(export-c "t_open" t-open ((k i64) (flags i64)) -> i64)
+(export-c "t_close" t-close ((fd i64)) -> i64)
+(export-c "t_append" t-append ((fd i64) (b i64)) -> i64)
+(export-c "t_pwrite" t-pwrite ((fd i64) (b i64) (off i64)) -> i64)
+(export-c "t_pread" t-pread ((fd i64) (off i64)) -> i64)

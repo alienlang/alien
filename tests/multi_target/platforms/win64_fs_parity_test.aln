@@ -1,0 +1,227 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_fs_parity_test.aln -- file, directory, and clock builtins on Linux and Win64
+;;; Builds pc_win64_fs_parity.aln for both targets at -O1 and -O2. The Linux run proves the expected values; the
+;;; Win64 objects must import the Win32 calls behind each builtin and, given a linker and a runner, print the
+;;; same lines. A C host then shares the descriptors of a library between threads. A capped heap must stop the same allocation on both. Win64 links come from `mklink`, since Wine
+;;; opens links that Linux made differently from its own.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_fs_parity_test.aln
+;;; Env: CLANG (for the C host), WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe> [<obj>]`), WIN64_RUN (Windows program runner, else `wine`
+;;; on PATH), WINEPREFIX (gains a drive for the empty-root check), TMPDIR (parent of the private scratch directory).
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (exec-argv exec-sh sh-single-quote env-or which-or-empty tally3-check tally3-skip))
+
+(def- fixture () -> str "tests/multi_target/fixtures/leaf_cabi/pc_win64_fs_parity.aln")
+
+;; Compile the fixture with the given mode and output arguments.
+(def- build ((opt str) (args (list str))) -> bool (!io !exec)
+  (let ((r (exec-argv (append (list "./build/alien" "--lib-dir" "lib" opt "--file" (fixture)) args))))
+    (if (fx= (nth 0 r) 0) t
+      (progn (print (cat "    " (nth 2 r))) nil))))
+
+;; Shell commands that fill the link directory, on Linux or through the Windows runner.
+(def- mk-links ((run str)) -> str
+  (if (equal run "") "ln -s nowhere dang && ln -s real/in deep && ln -s foo./bar dot && ln -s real dlink && ln -s real jlink && ln -s real/keep flink && ln real/keep hard"
+    (cat (sh-single-quote run) " cmd /c 'mklink dang nowhere && mklink /D deep real\\in && mklink /D dot foo.\\bar && mklink /D dlink real && mklink /J jlink real && mklink flink real\\keep && mklink /H hard real\\keep' >/dev/null")))
+
+;; Run shell-quoted command `cmd` on a fresh directory; returns its output when it passes, else nil.
+(def- run-files ((cmd str) (run str) (dir str) (tag str)) -> (? str) (!io !exec)
+  (let* ((d (cat dir "/" tag))
+         (r (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d) " && mkdir -p data links/real/in && printf keep >links/real/keep && echo r >links/ro1 && echo r >links/ro2 && chmod 444 links/ro1 links/ro2 && "
+                       "(cd links && " (mk-links run) ") && " cmd " -- files data links")))
+         (out (s/replace-all (nth 1 r) "\r" "")))
+    (if (and (fx= (nth 0 r) 0) (s/ends-with out "PASS win64_fs_parity: files\n")) out
+      (progn (print (cat "    " out (nth 2 r))) nil))))
+
+;; True when `cmd` passes the checks of standard descriptors, with its output in a pipe.
+(def- std-ok ((cmd str)) -> bool (!io !exec)
+  (let ((r (exec-sh (cat "echo x | " cmd " -- std"))))
+    (or (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "PASS win64_fs_parity: std"))
+        (progn (print (cat "    " (nth 1 r) (nth 2 r))) nil))))
+
+;; Check what only Windows does, with an empty directory as the root of drive U, whose verbatim name looks like UNC.
+(def- check-root ((st (list i64)) (dir str) (opt str) (cmd str)) -> (list i64) (!io !exec)
+  (let ((name (cat "Win64 " opt " empty volume root and device names")) (pfx (env-or "WINEPREFIX" "")))
+    (if (equal pfx "") (tally3-skip st name "WINEPREFIX")
+      (let* ((d (sh-single-quote (cat dir "/root" opt))) (link (sh-single-quote (cat pfx "/dosdevices/u:")))
+             (r (exec-sh (cat "mkdir " d " && printf keep >" d ".ro && chmod 444 " d ".ro && rm -f " link " && ln -s " d " " link " && " cmd " -- win 'U:\\' " d ".ro; rc=$?; rm -f " link "; exit $rc")))
+             (ok (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "PASS win64_fs_parity: win"))))
+        (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
+        (tally3-check st name ok)))))
+
+;; True when 32 MiB stops the heap mode of `cmd`, and no limit lets it finish.
+(def- heap-ok ((cmd str)) -> bool (!io !exec)
+  (let ((free (exec-sh (cat "unset ALIEN_MAX_HEAP; " cmd " -- heap")))
+        (capped (exec-sh (cat "ALIEN_MAX_HEAP=33554432 " cmd " -- heap")))
+        (bad (exec-sh (cat "ALIEN_MAX_HEAP=32M " cmd " -- heap")))
+        ;; Longer than any fixed buffer: leading zeros still cap, and a huge value saturates.
+        (padded (exec-sh (cat "ALIEN_MAX_HEAP=" (s/repeat "0" 3000) "33554432 " cmd " -- heap")))
+        (huge (exec-sh (cat "ALIEN_MAX_HEAP=" (s/repeat "9" 3000) " " cmd " -- heap"))))
+    (and (fx= (nth 0 free) 0) (fx= (nth 0 bad) 0) (fx= (nth 0 huge) 0) (fx= (nth 0 capped) 1) (fx= (nth 0 padded) 1)
+         (s/contains (nth 2 capped) "Out of memory") (s/contains (nth 2 padded) "Out of memory"))))
+
+;; Win32 names from `names` that object text o does not mention.
+(def- missing ((o str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (missing o (cdr names) (if (s/contains o (cat (car names) (bytes-byte 0))) acc (cons (car names) acc)))))
+
+;; The C host of check-threads. Only a C-ABI caller can start threads that enter the library on their own.
+(def- threads-host-c () -> str
+  (cat
+    "/* Threads of one Win64 host sharing descriptors of an Alien library (w64_fs_threads_lib.aln).\n"
+    " * Built without headers or a CRT. Runs in an empty directory; prints one line per check and exits 0 when all pass. */\n"
+    "typedef long long I; typedef void *H; typedef unsigned U;\n"
+    "#define W32 __declspec(dllimport)\n"
+    "W32 H CreateFileA(const char *, U, U, H, U, U, H), CreateThread(H, I, U (*)(H), H, U, H), GetStdHandle(U);\n"
+    "W32 int ReadFile(H, void *, U, U *, H), WriteFile(H, const void *, U, U *, H), CloseHandle(H), SetStdHandle(U, H);\n"
+    "W32 int SetFileAttributesA(const char *, U);\n"
+    "W32 U WaitForSingleObject(H, U), GetFileType(H); W32 void ExitProcess(U);\n"
+    "extern int alien_lib_init(void), alien_lib_thread_detach(void), alien_lib_shutdown(void);\n"
+    "extern I t_open(I, I), t_close(I), t_append(I, I), t_pwrite(I, I, I), t_pread(I, I);\n"
+    "enum { READ = 0x80000000u, WRITE = 0x40000000, APPEND = 4 | 0x100000, OPEN = 3, CREATE = 2, RDWR = 2, NEW = 22, ROUNDS = 3000, BYTES = 4000 };\n"
+    "\n"
+    "static volatile long turn, stop, failures;\n"
+    "static volatile I shared;\n"
+    "static char buf[1 << 16];\n"
+    "static H out;\n"
+    "\n"
+    "static void check(const char *name, int ok) {\n"
+    "  U n, len = 0; while (name[len]) len++;\n"
+    "  WriteFile(out, ok ? \"ok \" : \"FAIL \", ok ? 3 : 5, &n, 0); WriteFile(out, name, len, &n, 0); WriteFile(out, \"\\n\", 1, &n, 0);\n"
+    "  if (!ok) failures++;\n"
+    "}\n"
+    "/* File contents through an unrelated handle. */\n"
+    "static U slurp(const char *p) { U n = 0; H h = CreateFileA(p, READ, 7, 0, OPEN, 0, 0); ReadFile(h, buf, sizeof buf, &n, 0); CloseHandle(h); return n; }\n"
+    "\n"
+    "/* Open disk files of this process, by probing small handle values. */\n"
+    "static int disks(void) { int n = 0; for (I h = 4; h < 4096; h += 4) n += GetFileType((H)h) == 1; return n; }\n"
+    "\n"
+    "/* First positional call on whatever descriptor the main thread is about to close and reuse. */\n"
+    "static U late(H unused) {\n"
+    "  for (long i = 0; i < ROUNDS; i++) {\n"
+    "    while (turn < 2 * i + 1) if (stop) break;\n"
+    "    t_pwrite(shared, 'L', 0);\n"
+    "    turn = 2 * i + 2;\n"
+    "  }\n"
+    "  alien_lib_thread_detach(); return 0;\n"
+    "}\n"
+    "static void stale(void) {\n"
+    "  H t = CreateThread(0, 0, late, 0, 0, 0); int bad = 0;\n"
+    "  t_close(t_open(0, NEW)); t_close(t_open(1, NEW));\n"
+    "  for (long i = 0; i < ROUNDS; i++) {\n"
+    "    I a = t_open(0, RDWR), b; int c = 'a' + i % 26;\n"
+    "    shared = a; turn = 2 * i + 1;\n"
+    "    for (volatile int spin = (i % 64) * 40; spin; spin--) {}\n"
+    "    t_close(a); b = t_open(1, RDWR);\n"
+    "    t_pwrite(b, c, 100); if (t_pread(b, 100) != c) bad++;\n"
+    "    while (turn < 2 * i + 2) {}\n"
+    "    if (slurp(\"other\") < 101 || buf[100] != c) bad++;\n"
+    "    if (slurp(\"victim\") > 100) bad++;\n"
+    "    t_close(b);\n"
+    "  }\n"
+    "  WaitForSingleObject(t, ~0u); CloseHandle(t);\n"
+    "  check(\"a late positional call never reaches the next file\", !bad);\n"
+    "}\n"
+    "\n"
+    "/* Positional writes to bytes 0..2 while the main thread appends through another or the same descriptor. */\n"
+    "static U positional(H k) { while (!stop) { if (t_pwrite(shared, 'Y', (I)k) != 1) failures++; t_pread(shared, 5); } alien_lib_thread_detach(); return 0; }\n"
+    "static void mixed(const char *name, I pos, I seq) {\n"
+    "  H t[3]; int bad = 0; stop = 0; shared = pos;\n"
+    "  for (int i = 0; i < 8; i++) t_append(seq, '.');\n"
+    "  for (I k = 0; k < 3; k++) t[k] = CreateThread(0, 0, positional, (H)k, 0, 0);\n"
+    "  for (int i = 0; i < BYTES; i++) if (t_append(seq, 'a' + i % 26) != 1) bad++;\n"
+    "  stop = 1; for (int k = 0; k < 3; k++) { WaitForSingleObject(t[k], ~0u); CloseHandle(t[k]); }\n"
+    "  U n = slurp(\"victim\"); if (n != 8 + BYTES || buf[0] != 'Y' || buf[2] != 'Y' || buf[3] != '.') bad++;\n"
+    "  for (int i = 0; i < BYTES; i++) if (buf[8 + i] != 'a' + i % 26) bad++;\n"
+    "  check(name, !bad);\n"
+    "}\n"
+    "\n"
+    "int main(void) {\n"
+    "  U n; int before; I fd; H h, o = GetStdHandle(-11), e = GetStdHandle(-12); out = o;\n"
+    "  if (alien_lib_init()) ExitProcess(2);\n"
+    "  stale();\n"
+    "  fd = t_open(0, NEW); mixed(\"positional and sequential calls on one descriptor\", fd, fd); t_close(fd);\n"
+    "  fd = t_open(0, NEW); SetFileAttributesA(\"victim\", 1);\n"
+    "  mixed(\"the same on a file that became read-only\", fd, fd); t_close(fd); SetFileAttributesA(\"victim\", 128);\n"
+    "\n"
+    "  h = CreateFileA(\"victim\", READ | WRITE, 7, 0, CREATE, 0, 0); SetStdHandle(-11, h); SetStdHandle(-12, h);\n"
+    "  mixed(\"standard descriptors that share a file object\", 1, 2); CloseHandle(h);\n"
+    "  h = CreateFileA(\"victim\", WRITE, 7, 0, CREATE, 0, 0); WriteFile(h, \"START\", 5, &n, 0); CloseHandle(h);\n"
+    "  h = CreateFileA(\"victim\", APPEND, 7, 0, OPEN, 0, 0); SetStdHandle(-11, h);\n"
+    "  check(\"append-only standard output appends\", t_pwrite(1, 'W', 0) == 1 && slurp(\"victim\") == 6 && buf[0] == 'S' && buf[5] == 'W');\n"
+    "  CloseHandle(h); SetStdHandle(-11, o); SetStdHandle(-12, e);\n"
+    "  /* A new file may get the HANDLE value that a closed standard descriptor had. */\n"
+    "  SetStdHandle(-10, CreateFileA(\"other\", READ, 7, 0, CREATE, 0, 0)); t_close(0); fd = t_open(0, RDWR);\n"
+    "  check(\"a closed standard descriptor stays closed\", t_pwrite(0, 'X', 0) == -9 && t_append(0, 'X') == -9 && t_close(0) == -9 && slurp(\"victim\") == 6 && buf[0] == 'S'); t_close(fd);\n"
+    "  /* Both output descriptors on one HANDLE, as a parent often sets them: it must live until the second close. */\n"
+    "  h = CreateFileA(\"other\", WRITE, 7, 0, CREATE, 0, 0); SetStdHandle(-11, h); SetStdHandle(-12, h);\n"
+    "  t_append(1, '1'); t_close(1); fd = t_open(0, NEW); t_append(2, '2'); t_append(fd, 'D');\n"
+    "  check(\"closing one of two descriptors on a HANDLE keeps the other\", slurp(\"victim\") == 1 && buf[0] == 'D' && slurp(\"other\") == 2 && buf[1] == '2');\n"
+    "  before = disks(); check(\"the last one closes it\", t_close(2) == 0 && t_append(2, 'X') == -9 && disks() == before - 1);\n"
+    "  t_close(fd); SetStdHandle(-11, o); SetStdHandle(-12, e);\n"
+    "\n"
+    "  /* The host still owns its descriptor after shutdown, but not the HANDLEs behind it. */\n"
+    "  before = disks(); fd = t_open(0, RDWR); t_pread(fd, 0); t_pwrite(fd, 'S', 0); alien_lib_thread_detach();\n"
+    "  check(\"shutdown closes positional handles\", disks() == before + 3 && alien_lib_shutdown() == 0 && disks() == before + 1);\n"
+    "  ExitProcess(failures ? 1 : 0); return 0;\n"
+    "}\n"))
+
+;; Threads of one host share library descriptors: a positional call beside close and reuse, sequential calls, an
+;; append-only standard output, and shutdown.
+(def- check-threads ((st (list i64)) (dir str) (opt str) (link str) (run str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let ((name (cat "Win64 " opt " threads share library descriptors")) (cc (env-or "CLANG" (which-or-empty "clang")))
+        (lib (cat dir "/threads" opt ".obj")) (src (cat dir "/host" opt ".c")) (host (cat dir "/host" opt ".obj")) (exe (cat dir "/threads" opt ".exe")) (d (cat dir "/t" opt)))
+    (if (equal cc "") (tally3-skip st name "clang")
+      (let* ((r (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--lib"
+                                 "--file" "tests/multi_target/fixtures/leaf_cabi/w64_fs_threads_lib.aln" "--out-obj" lib)))
+             (_w (write-file src (threads-host-c)))
+             (c (exec-argv (list cc "--target=x86_64-pc-windows-msvc" "-O1" "-Wall" "-Werror" "-c" src "-o" host)))
+             (l (exec-argv (list link lib exe host)))
+             (h (exec-sh (cat "mkdir " (sh-single-quote d) " && cd " (sh-single-quote d) " && " (sh-single-quote run) " " (sh-single-quote exe))))
+             (ok (and (fx= (nth 0 r) 0) (fx= (nth 0 c) 0) (fx= (nth 0 l) 0) (fx= (nth 0 h) 0)
+                      (s/contains (nth 1 h) "ok shutdown closes positional handles"))))
+        (if ok nil (print (cat "    " (nth 2 r) (nth 2 c) (nth 2 l) (nth 1 h) (nth 2 h))))
+        (tally3-check st name ok)))))
+
+;; Compare the Win64 build at `opt` with the Linux output `want`.
+(def- check-win ((st (list i64)) (dir str) (opt str) (want (? str)) (link str) (run str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((obj (cat dir "/win" opt ".obj")) (exe (cat dir "/win" opt ".exe"))
+         (built (build opt (list "--target" "x86-64-pc-windows-msvc" "--out-obj" obj)))
+         (st1 (tally3-check st (cat "Win64 " opt " compiles") built))
+         (left (if built
+                 (missing (read-file obj)
+                   (list "FindFirstFileW" "FindNextFileW" "FindClose" "GetFinalPathNameByHandleW" "ReOpenFile" "GetOverlappedResult" "DeleteFileW" "GetFullPathNameW" "MoveFileExW" "CompareStringOrdinal"
+                         "SetFilePointerEx" "SetFileInformationByHandle" "FlushFileBuffers" "GetEnvironmentVariableA") nil)
+                 nil))
+         (st2 (tally3-check st1 (cat "Win64 " opt " imports each Win32 file call, missing " (str left)) (and built (null left))))
+         (name (cat "Win64 " opt " output equals Linux")))
+    (cond
+      ((not built) st2)
+      ((equal link "") (tally3-skip st2 name "WIN64_LINK"))
+      ((equal run "") (tally3-skip st2 name "wine"))
+      (t
+       (let* ((lr (exec-argv (list link obj exe))) (cmd (cat (sh-single-quote run) " " (sh-single-quote exe)))
+              (st3 (tally3-check st2 (cat "Win64 " opt " links") (fx= (nth 0 lr) 0))))
+         (if (not (fx= (nth 0 lr) 0)) st3
+           (let* ((st4 (tally3-check st3 name (let ((got (run-files cmd run dir (cat "w" opt)))) (and (not (null got)) (equal got want)))))
+                  (st5 (tally3-check st4 (cat "Win64 " opt " standard descriptors") (std-ok cmd))))
+             (check-threads (check-root (tally3-check st5 (cat "Win64 " opt " honors ALIEN_MAX_HEAP") (heap-ok cmd)) dir opt cmd)
+               dir opt link run))))))))
+
+;; Run the Linux build at `opt`, then the Win64 build against it.
+(def- check-opt ((st (list i64)) (dir str) (opt str) (link str) (run str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((bin (cat dir "/linux" opt)) (cmd (sh-single-quote bin)) (built (build opt (list "--bin" bin)))
+         (want (if built (run-files cmd "" dir (cat "l" opt)) nil))
+         (st1 (tally3-check st (cat "Linux " opt " passes") (not (null want))))
+         (st1b (tally3-check st1 (cat "Linux " opt " standard descriptors") (and built (std-ok cmd))))
+         (st2 (tally3-check st1b (cat "Linux " opt " honors ALIEN_MAX_HEAP") (and built (heap-ok cmd)))))
+    (check-win st2 dir opt want link run)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-win64-fs"
+    (lambda ((dir str)) -> i64
+      (let* ((link (env-or "WIN64_LINK" "")) (run (env-or "WIN64_RUN" (which-or-empty "wine")))
+             (st (check-opt (check-opt (list 0 0 0) dir "-O1" link run) dir "-O2" link run)))
+        (print (cat "=== win64_fs_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
+        (if (fx= (nth 1 st) 0) 0 1)))))

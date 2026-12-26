@@ -30,6 +30,12 @@
 (extern-c c-mkdir "mkdir" ((path c-ptr) (mode u32)) -> i32)
 (extern-c c-unlink "unlink" ((path c-ptr)) -> i32)
 (extern-c c-rmdir "rmdir" ((path c-ptr)) -> i32)
+(extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-realpath "realpath" ((path c-ptr) (out c-ptr)) -> c-ptr)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-symlink "symlink" ((target c-ptr) (path c-ptr)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (size i64)) -> i32)
 (extern-c c-rename "rename" ((src c-ptr) (dst c-ptr)) -> i32)
 (extern-c c-exit "_exit" ((rc i32)) -> void)
 
@@ -144,7 +150,7 @@
 ;; 64/72/80 fuses of VirtualAlloc, MultiByteToWideChar, and WideCharToMultiByte, 88 exe path,
 ;; 96/104 access and disposition of the last CreateFileW, 112 open search handles, 120 result
 ;; of the current API call, 128 flags of the last CreateFileW, 136 an address as i64, 144 fuse of
-;; VirtualQuery, 1024.. live
+;; VirtualQuery, 152 waits so far, 160 fuse of SetFilePointerEx, 168 clock in 100 ns ticks, 1024.. live
 ;; (address, size) pairs, 5120.. the page map of the pair 4096 bytes before (one byte per page, 1
 ;; when decommitted).
 (def- slot ((c int) (o i64)) -> i64 !ffi (ffi-read-i64 c o))
@@ -181,7 +187,7 @@
 ;; Win32 error for the current Linux errno.
 (def- win-errno () -> i64 !ffi
   (let ((e (ffi-read-i32 (c-errno) 0)))
-    (cond ((fx= e 2) 2) ((fx= e 20) 3) ((fx= e 13) 5) ((fx= e 21) 5) ((fx= e 17) 183)
+    (cond ((fx= e 2) 2) ((fx= e 20) 3) ((fx= e 13) 5) ((fx= e 9) 5) ((fx= e 21) 5) ((fx= e 17) 183)
           ((fx= e 36) 206) ((fx= e 39) 145) (t 31))))
 (def- bool32 ((rc i64)) -> i64 !ffi (if (fx= rc 0) (ret32 1) (fail32 (win-errno))))
 
@@ -194,9 +200,40 @@
      (s/replace-all (sub p (len (car roots)) (len p)) "\\" "/"))
     (t (unroot p (cdr roots)))))
 
+;; Segments `xs` appended to the reversed `acc`, with `.`, `..` and empty segments resolved.
+(def- resolve ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((or (equal (car xs) "") (equal (car xs) ".")) (resolve (cdr xs) acc))
+    ((equal (car xs) "..") (resolve (cdr xs) (if (null acc) nil (cdr acc))))
+    (t (resolve (cdr xs) (cons (car xs) acc)))))
+
+;; Full form of Win32 path p. A verbatim path is already full.
+(def- full-path ((p str)) -> str
+  (let* ((q (s/replace-all p "/" "\\")) (share "\\\\server\\share")
+         (tail (lambda ((root str) (r str)) -> str (cat root "\\" (s/join-nonempty (resolve (s/split-str r "\\") nil) "\\")))))
+    (cond
+      ((s/starts-with p "\\\\?\\") p)
+      ((s/starts-with q share) (tail share (sub q (len share) (len q))))
+      ((s/starts-with q "C:\\") (tail "C:" (sub q 2 (len q))))
+      ((s/starts-with q "\\") (tail "C:" q))
+      (t (tail "C:\\cwd" q)))))
+
+;; GetFullPathNameW: the length without the NUL when it fits, else the room needed with it.
+(def- full-w ((c int) (a int)) -> i64 !ffi
+  (let* ((p (ffi-alloc-buf 131072)) (n (w->u8 (arg a 0) 0 -1 p 0 131072)) (cap (arg32 a 1))
+         (u (full-path (or (ffi-read-cstr p 131072) "")))
+         (need (u8->w (w/w64-alloc-str u) 0 0 0 0 nil)))
+    (w/w64-chk (and (fx> n 0) (= (arg a 3) 0)) "GetFullPathNameW arguments")
+    (ffi-free-buf p 131072)
+    (cond
+      ((or (fx= n 1) (fx> need 32767)) (fail32 206))
+      ((fx> need cap) (ret32 need))
+      (t (u8->w (w/w64-alloc-str u) 0 (arg a 2) 0 cap nil) (ret32 (fx- need 1))))))
+
 ;; Linux path of WCHAR path w, as a C string in a fresh 8 KiB buffer. Paths past the Linux
-;; limit name a missing file. The share \\server\share and the verbatim (`\\?\`) drive C: and
-;; UNC\server\share name the Linux root, and any other verbatim path names a missing file. This
+;; limit name a missing file. The share \\server\share and the drive C:, plain or verbatim
+;; (`\\?\`), name the Linux root, and any other verbatim path names a missing file. This
 ;; removes the `?` of a leading `\\?\`, so any `?` that is left is a wildcard.
 (def- path-of ((w int)) -> int !ffi
   (let* ((p (ffi-alloc-buf 8192)) (n (w->u8 w 0 -1 p 0 8192)))
@@ -204,7 +241,7 @@
     (w/w64-chk (fx> n 0) "Win32 path is valid UTF-16")
     (if (fx> n 4096) (ffi-write-u8 p 0 0) 0)
     (let ((u (unroot (or (ffi-read-cstr p 4096) "")
-               (list "\\\\?\\UNC\\server\\share" "\\\\?\\C:" "\\\\?" "\\\\server\\share"))))
+               (list "\\\\?\\UNC\\server\\share" "\\\\?\\C:" "\\\\?" "\\\\server\\share" "C:"))))
       (copy-bytes! (w/w64-alloc-str u) p 0 (fx+ (len u) 1)))
     p))
 
@@ -244,13 +281,15 @@
 (def- put32 ((p int) (o i64) (v i64)) -> i64 !ffi
   (progn (ffi-write-i32 p o (if (fx>= v 2147483648) (fx- v 4294967296) v)) 0))
 
-;; True for the access masks and flags that the PAL passes to CreateFileW.
-(def- known-open ((access i64) (flags i64)) -> bool
-  (if (fx= flags 128)
+;; True for the access masks and flags that the PAL passes to CreateFileW. An exclusive create
+;; opens a reparse point itself; a removal asks for DELETE and FILE_READ_ATTRIBUTES, a rename for DELETE and SYNCHRONIZE.
+(def- known-open ((access i64) (disp i64) (flags i64)) -> bool
+  (if (fx= flags (if (fx= disp 1) 2097280 128))
     (or (fx= access 2147483648) (fx= access 1073741824) (fx= access 3221225472)
         (fx= access 1048580) (fx= access 2148532228))
-    (and (or (fx= access 128) (fx< access 36))
-         (or (fx= flags 33554432) (fx= flags 35651584)))))
+    (or (and (or (fx= access 65664) (fx= access 1114112)) (fx= flags 35651584))
+        (and (or (fx= access 128) (fx< access 36))
+             (or (fx= flags 33554432) (fx= flags 35651584))))))
 
 ;; Linux open flags for Win32 access and disposition.
 (def- open-flags ((access i64) (disp i64)) -> i64
@@ -264,18 +303,28 @@
 ;; True when C string path p has a wildcard.
 (def- wild ((p int)) -> bool !ffi (or (named p "*") (named p "?")))
 
-;; CreateFileW. A handle is a 72-byte object: +0 Linux fd or -1, +8 file information and tag.
-;; Names containing `denied` or `locked` refuse every open; wildcards are not file names.
+;; CreateFileW. A handle is a 96-byte object: +0 Linux fd or -1, +8 file information and tag,
+;; +72 Linux path, +80 access, +88 nonzero for an overlapped one.
+;; Names containing `denied` or `locked` refuse every open, also through a link; wildcards are not file names. A
+;; separator after a link does not matter to an open of the link itself.
+(def- link-denied ((p int)) -> bool !ffi
+  (let* ((q (ffi-alloc-buf 8192)) (r (and (not (= (c-realpath p q) 0)) (named q "denied"))))
+    (ffi-free-buf q 8192)
+    r))
+(def- drop-tail! ((p int) (n i64)) -> i64 !ffi
+  (if (and (fx> n 1) (fx= (ffi-read-u8 p (fx- n 1)) 47)) (progn (ffi-write-u8 p (fx- n 1) 0) (drop-tail! p (fx- n 1))) n))
 (def- create-file ((c int) (a int)) -> i64 !ffi
   (let* ((p (path-of (arg a 0)))
          (access (arg32 a 1))
          (disp (arg32 a 4))
          (flags (arg32 a 5))
-         (h (ffi-alloc-buf 72))
+         (nofollow (not (fx= (fxand flags 2097152) 0)))
+         (_t (if nofollow (drop-tail! p (len (or (ffi-read-cstr p 8192) ""))) 0))
+         (h (ffi-alloc-buf 96))
          (rc (file-info! p (not (fx= (fxand flags 2097152) 0)) (+ h 8)))
          (e (cond
               ((wild p) 123)
-              ((named p "denied") 5)
+              ((or (named p "denied") (and (not nofollow) (link-denied p))) 5)
               ((named p "locked") 32)
               ((and (not (fx= rc 0)) (or (fx= disp 3) (fx= disp 5))) (win-errno))
               ((and (fx= rc 0) (fx= disp 1)) 80)
@@ -283,20 +332,22 @@
                     (fx= (fxand flags 33554432) 0)) 5)
               ((and (fx= (fxand access 32) 32) (not (fx= (c-access p 1) 0))) 5)
               (t 0)))
-         (meta (or (fx= access 128) (fx< access 36)))
+         (meta (or (fx= access 128) (fx= access 65664) (fx= access 1114112) (fx< access 36)))
          (fd (if (or meta (not (fx= e 0))) -1 (c-open p (open-flags access disp) 420)))
          (e2 (if (and (fx= e 0) (not meta) (fx< fd 0)) (win-errno) e)))
     (w/w64-chk (and (fx= (arg32 a 2) 7) (= (arg a 3) 0) (= (arg a 6) 0)
-                    (known-open access flags) (or (not meta) (fx= disp 3)))
+                    (known-open access disp flags) (or (not meta) (fx= disp 3)))
       "CreateFileW arguments")
     (ffi-write-i64 c 96 access)
     (ffi-write-i64 c 104 disp)
     (ffi-write-i64 c 128 flags)
-    (ffi-free-buf p 8192)
     (ffi-write-i64 h 0 fd)
+    (ffi-write-ptr h 72 p)
+    (ffi-write-i64 h 80 access)
+    (ffi-write-i64 h 88 0)
     (if (fx= e2 0)
       (progn (bump! c 0 1) (ret-ptr c h))
-      (progn (ffi-free-buf h 72) (w/w64-set-last-err e2) -1))))
+      (progn (ffi-free-buf p 8192) (ffi-free-buf h 96) (w/w64-set-last-err e2) -1))))
 
 ;; Result of a conversion that needs n units (-1: malformed) and has room for cap (0: measure).
 (def- converted ((n i64) (cap i64)) -> i64 !ffi
@@ -444,21 +495,138 @@
 ;; The Linux descriptor behind a HANDLE; the bridge numbers its standard handles 1 and 2.
 (def- fd-of ((h int)) -> i64 !ffi (cond ((= h 1) 1) ((= h 2) 2) (t (ffi-read-i64 h 0))))
 
+;; Linux path behind a file HANDLE.
+(def- h-path ((h int)) -> int !ffi (ffi-read-ptr h 72))
+
+;; ReadFile (`wr` nil) and WriteFile. A transfer at an OVERLAPPED offset completes through GetOverlappedResult. A
+;; reopened HANDLE accepts nothing else and has no pointer. On a synchronous one the transfer also moves the
+;; pointer, which the caller must put back.
+(def- transfer ((a int) (wr bool)) -> i64 !ffi
+  (let* ((h (arg a 0)) (fd (fd-of h)) (b (arg a 1)) (n (arg32 a 2)) (ov (arg a 4)))
+    (w/w64-chk (or (< h 4096) (not (= ov 0)) (fx= (ffi-read-i64 h 88) 0)) "an overlapped HANDLE needs an offset")
+    (if (= ov 0) (io-done a (if wr (c-write fd b n) (c-read fd b n)))
+      (let* ((o (ffi-read-i64 ov 16)) (sync (fx= (ffi-read-i64 h 88) 0)) (cur (if (fx= o -1) (c-lseek fd 0 1) 0))
+             (off (if (fx= o -1) (c-lseek fd 0 2) o)) (r (if wr (c-pwrite fd b n off) (c-pread fd b n off))))
+        (if sync (c-lseek fd (fx+ off (if (fx> r 0) r 0)) 0) (c-lseek fd cur 0))
+        (w/w64-chk (and (= (arg a 3) 0) (> (ffi-read-ptr ov 24) 4096)) "overlapped calls wait on an event")
+        (ffi-write-i64 ov 0 (cond ((fx< r 0) (win-errno)) ((and (fx= r 0) (fx> n 0)) 38) (t 0)))
+        (ffi-write-i64 ov 8 r)
+        (fail32 997)))))
+(def- overlapped-w ((a int)) -> i64 !ffi
+  (let ((ov (arg a 1)))
+    (w/w64-chk (fx= (arg32 a 3) 1) "GetOverlappedResult waits")
+    (put32 (arg a 2) 0 (fxand (ffi-read-i64 ov 8) 4294967295))
+    (if (fx= (ffi-read-i64 ov 0) 0) (ret32 1) (fail32 (ffi-read-i64 ov 0)))))
+(def- event-w ((c int)) -> i64 !ffi
+  (let ((h (ffi-alloc-buf 96)) (p (ffi-alloc-buf 8192)))
+    (ffi-memset h 0 96)
+    (ffi-write-u8 p 0 0)
+    (ffi-write-i64 h 0 -1)
+    (ffi-write-ptr h 72 p)
+    (bump! c 0 1)
+    (ret-ptr c h)))
+;; SetFilePointerEx finds the end for an append, or saves and restores the pointer.
+(def- seek-w ((c int) (a int)) -> i64 !ffi
+  (progn
+    (w/w64-chk (if (fx= (arg32 a 3) 0) (= (arg a 2) 0) (and (= (arg a 1) 0) (equal (= (arg a 2) 0) (fx= (arg32 a 3) 2))))
+      "SetFilePointerEx arguments")
+    (let ((r (if (blown c 160) -1 (c-lseek (fd-of (arg a 0)) (ffi-read-i64 a 8) (arg32 a 3)))))
+      (if (= (arg a 2) 0) 0 (ffi-write-i64 (arg a 2) 0 r))
+      (bool32 (if (fx< r 0) -1 0)))))
+;; GetFinalPathNameByHandleW: the target of the last link, verbatim.
+(def- final-w ((a int)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf 8192)))
+    (w/w64-chk (and (fx= (arg32 a 2) 32768) (fx= (arg32 a 3) 0) (not (= (c-realpath (h-path (arg a 0)) p) 0))) "GetFinalPathNameByHandleW")
+    (let ((n (u8->w (w/w64-alloc-str (cat "\\\\?\\C:" (s/replace-all (or (ffi-read-cstr p 8192) "") "/" "\\"))) 0 (arg a 1) 0 32768 nil)))
+      (ffi-free-buf p 8192)
+      (ret32 (fx- n 1)))))
+
+;; DeleteFileW removes files and file links. It refuses a directory and a link to one.
+(def- delete-w ((a int)) -> i64 !ffi
+  (let* ((p (path-of (arg a 0))) (d (ffi-alloc-buf 56)) (rc (file-info! p t d)) (dir (fx= (fxand (ffi-read-u32 d 0) 16) 16)))
+    (w/w64-chk (not (s/ends-with (or (ffi-read-cstr p 8192) "") "/")) "DeleteFileW gets no trailing separator")
+    (ffi-free-buf d 56)
+    (let ((r (if (and (fx= rc 0) dir) (fail32 5) (bool32 (c-unlink p))))) (ffi-free-buf p 8192) r)))
+(def- wide-text ((w int)) -> str !ffi
+  (let* ((p (ffi-alloc-buf 131072)) (n (w->u8 w 0 -1 p 0 131072)) (s (or (ffi-read-cstr p 131072) "")))
+    (ffi-free-buf p 131072)
+    (if (fx> n 0) s "")))
+(def- compare-w ((a int)) -> i64 !ffi
+  (ret32 (if (equal (bytes-ascii-downcase (wide-text (arg a 0))) (bytes-ascii-downcase (wide-text (arg a 2)))) 2 1)))
+
+;; SetFileInformationByHandle: FileEndOfFileInfo (6), a rename over a read-only file (22), and deletion through FileDispositionInfoEx (21)
+;; or, for `legacy` names as on older systems, only FileDispositionInfo (4).
+(def- set-info-w ((a int)) -> i64 !ffi
+  (let* ((h (arg a 0)) (k (arg32 a 1)) (b (arg a 2)) (p (h-path h)))
+    (cond
+      ((fx= k 6) (bool32 (c-ftruncate (fd-of h) (ffi-read-i64 b 0))))
+      ((fx= k 22)
+       (let ((q (path-of (+ b 20))))
+         (w/w64-chk (and (fx= (ffi-read-i64 h 80) 1114112) (fx= (ffi-read-i64 b 0) 67) (fx= (ffi-read-i64 b 8) 0)
+                         (fx= (ffi-read-u32 b 16) (fx* 2 (wc-len (+ b 20) 0))) (fx= (arg32 a 3) (fx+ 24 (ffi-read-u32 b 16)))) "FileRenameInfoEx")
+         (bool32 (c-rename p q))))
+      ((and (fx= k 21) (named p "legacy")) (fail32 87))
+      (t
+       (w/w64-chk (and (fx= (ffi-read-i64 h 80) 65664)
+                       (if (fx= k 21) (and (fx= (arg32 a 3) 4) (fx= (ffi-read-u32 b 0) 19))
+                         (and (fx= k 4) (fx= (arg32 a 3) 1) (fx= (ffi-read-u8 b 0) 1))))
+         "deletion through a DELETE handle")
+       (bool32 (if (and (fx= (fxand (ffi-read-u32 h 8) 16) 16) (fx= (fxand (ffi-read-u32 h 60) 536870912) 0)) (c-rmdir p) (c-unlink p)))))))
+
+;; FlushFileBuffers refuses a handle without write access, and `badflush` files.
+(def- flush-w ((h int)) -> i64 !ffi
+  (if (or (fx= (fxand (ffi-read-i64 h 80) 1073741828) 0) (named (h-path h) "badflush")) (fail32 5) (ret32 1)))
+;; ReOpenFile to flush, or overlapped for positional I/O. `noreopen` files deny it and `noshare` files are open
+;; elsewhere without sharing.
+(def- reopen-w ((c int) (a int)) -> i64 !ffi
+  (let* ((h (arg a 0)) (p (h-path h)) (n (ffi-alloc-buf 96)) (q (ffi-alloc-buf 8192))
+         (acc (arg32 a 1)) (ovl (fx= (arg32 a 3) 1073741824)))
+    (w/w64-chk (and (or (fx= acc 1073741824) (and ovl (or (fx= acc 2147483648) (fx= acc 1048580)))) (fx= (arg32 a 2) 7)
+                    (or ovl (fx= (arg32 a 3) 0))) "ReOpenFile arguments")
+    (copy-bytes! h n 0 72)
+    (copy-bytes! p q 0 (fx+ (len (or (ffi-read-cstr p 8192) "")) 1))
+    (ffi-write-i64 n 0 (c-open p (cond ((fx= acc 2147483648) 0) ((fx= acc 1048580) 1025) (t 1)) 0))
+    (ffi-write-ptr n 72 q)
+    (ffi-write-i64 n 80 acc)
+    (ffi-write-i64 n 88 (if ovl 1 0))
+    (bump! c 0 1)
+    (if (or (named p "noreopen") (named p "noshare"))
+      (progn (close-h c n) (w/w64-set-last-err (if (named p "noshare") 32 5)) -1)
+      (ret-ptr c n))))
+(def- attrs-w ((a int)) -> i64 !ffi
+  (let* ((p (path-of (arg a 0))) (d (ffi-alloc-buf 56)) (rc (file-info! p t d)) (v (ffi-read-u32 d 0)))
+    (ffi-free-buf p 8192)
+    (ffi-free-buf d 56)
+    (if (fx= rc 0) (ret32 v) (progn (w/w64-set-last-err (win-errno)) (ret32 4294967295)))))
+
+;; Wait on the emulated clock. Win32 may wake up to a tick early, so every longer wait does.
+(def- wait-w ((c int) (ms i64) (inf bool)) -> i64 !ffi
+  (progn
+    (w/w64-chk (or (and inf (fx= ms 4294967295)) (fx<= ms 1073741824)) "waits stay far from the infinite value")
+    (bump! c 152 1)
+    (bump! c 168 (fx* 10000 (if (fx> ms 1) (fx- ms 1) ms)))
+    0))
+
 ;; Finish a ReadFile or WriteFile of n bytes.
 (def- io-done ((a int) (n i64)) -> i64 !ffi
   (if (fx< n 0) (fail32 (win-errno)) (progn (put32 (arg a 3) 0 n) (ret32 1))))
 
-;; Path operation f on argument 0.
-(def- unlink-w ((a int)) -> i64 !ffi
-  (let* ((p (path-of (arg a 0))) (r (bool32 (c-unlink p)))) (ffi-free-buf p 8192) r))
+;; CreateDirectoryW, and MoveFileExW, which does not replace a read-only file, or any other name without the flag. For a
+;; directory it replaces even a file, as Wine does, and for one moved below a file it reports an invalid parameter (87), as Windows does and Wine does not.
 (def- mkdir-w ((a int)) -> i64 !ffi
   (let* ((p (path-of (arg a 0))) (r (bool32 (c-mkdir p 493))))
     (w/w64-chk (= (arg a 1) 0) "CreateDirectoryW default security")
     (ffi-free-buf p 8192)
     r))
 (def- move-w ((a int)) -> i64 !ffi
-  (let* ((p (path-of (arg a 0))) (q (path-of (arg a 1))) (r (bool32 (c-rename p q))))
-    (w/w64-chk (fx= (arg32 a 2) 1) "MoveFileExW replaces the target")
+  (let* ((p (path-of (arg a 0))) (q (path-of (arg a 1))) (d (ffi-alloc-buf 56)) (ro (and (fx= (file-info! q t d) 0) (fx= (fxand (ffi-read-u32 d 0) 17) 1)))
+         (taken (and (fx= (arg32 a 2) 0) (fx= (file-info! q t d) 0) (not (equal (ffi-read-cstr p 8192) (ffi-read-cstr q 8192)))))
+         (dir (and (fx= (file-info! p t d) 0) (fx= (fxand (ffi-read-u32 d 0) 1040) 16)))
+         (_u (if (and (fx= (arg32 a 2) 1) (fx= (file-info! p t d) 0) (fx= (fxand (ffi-read-u32 d 0) 16) 16) (fx= (file-info! q t d) 0) (fx= (fxand (ffi-read-u32 d 0) 16) 0)) (c-unlink q) 0))
+         (r (cond (taken (fail32 183)) (ro (fail32 5)) (t (bool32 (c-rename p q))))))
+    (if (and dir (not taken) (fx= (ffi-read-i32 (c-errno) 0) 20) (fx= (fxand r 4294967295) 0)) (w/w64-set-last-err 87) nil)
+    (w/w64-chk (fx<= (arg32 a 2) 1) "MoveFileExW flags")
+    (ffi-free-buf d 56)
     (ffi-free-buf p 8192)
     (ffi-free-buf q 8192)
     r))
@@ -500,7 +668,8 @@
     (w/w64-chk (and (>= h 4096) (fx> (slot c 0) 0) (fx>= (fd-of h) -1))
       "CloseHandle gets an open HANDLE")
     (if (fx>= (fd-of h) 0) (c-close (fd-of h)) 0)
-    (ffi-free-buf h 72)
+    (ffi-free-buf (h-path h) 8192)
+    (ffi-free-buf h 96)
     (bump! c 0 -1)
     (ret32 1)))
 (def- tag-info ((a int)) -> i64 !ffi
@@ -521,9 +690,9 @@
     ((fx= k 2) (to-utf8 c a))
     ((fx= k 3) (create-file c a))
     ((fx= k 4) (close-h c (arg a 0)))
-    ((fx= k 5) (io-done a (c-read (fd-of (arg a 0)) (arg a 1) (arg32 a 2))))
-    ((fx= k 6) (io-done a (c-write (fd-of (arg a 0)) (arg a 1) (arg32 a 2))))
-    ((fx= k 7) (ret32 (cond ((>= (arg a 0) 4096) 1) ((= (arg a 0) 256) 3) (t 2))))
+    ((fx= k 5) (transfer a nil))
+    ((fx= k 6) (transfer a t))
+    ((fx= k 7) (ret32 (cond ((>= (arg a 0) 4096) (if (named (h-path (arg a 0)) "device") 2 1)) ((= (arg a 0) 256) 3) (t 2))))
     ((fx= k 8)
      (if (fx= (ffi-read-u32 (arg a 0) 60) 2)
        (fail32 1)
@@ -531,13 +700,30 @@
     ((fx= k 9) (tag-info a))
     ((fx= k 10) (find-first c a))
     ((fx= k 11) (mkdir-w a))
-    ((fx= k 12) (unlink-w a))
+    ((fx= k 12) (attrs-w a))
     ((fx= k 13) (move-w a))
     ((fx= k 14) (cwd-w c (arg32 a 0) (arg a 1)))
     ((fx= k 15) (exe-w c (arg a 0) (arg a 1) (arg32 a 2)))
     ((fx= k 16) (v-alloc c a))
     ((fx= k 17) (v-free c a))
-    ((fx= k 19) (v-query c (arg a 0) (arg a 1)))
+    ((fx= k 19) (full-w c a))
+    ((fx= k 20) (set-info-w a))
+    ((fx= k 21) (seek-w c a))
+    ((fx= k 22) (event-w c))
+    ((fx= k 23) (overlapped-w a))
+    ((fx= k 24) (flush-w (arg a 0)))
+    ((fx= k 25) (reopen-w c a))
+    ((fx= k 26) (ffi-write-i64 (arg a 0) 0 10000000) (ret32 1))
+    ((fx= k 27) (ffi-write-i64 (arg a 0) 0 (slot c 168)) (ret32 1))
+    ((fx= k 30) (delete-w a))
+    ((fx= k 31) (compare-w a))
+    ((fx= k 32) (final-w a))
+    ((fx= k 34) (ret32 1))
+    ;; Zeroing an empty range: a standard handle has FILE_WRITE_DATA here.
+    ((fx= k 33) (w/w64-chk (and (fx= (arg32 a 1) 622792) (fx= (arg32 a 3) 16) (fx= (ffi-read-i64 (arg a 2) 8) 0)) "FSCTL_SET_ZERO_DATA") (ret32 1))
+    ((fx= k 28) (wait-w c (arg32 a 0) t))
+    ((fx= k 29) (wait-w c (arg32 a 2) nil) (ret32 0))
+    ((fx= k 35) (v-query c (arg a 0) (arg a 1)))
     (t (find-close c (arg a 0)))))
 
 ;; FFI callback behind every thunk. An error that crossed the callback boundary would only make
@@ -550,9 +736,13 @@
 (def- api-names () -> (list str)
   (list "GetCommandLineW" "MultiByteToWideChar" "WideCharToMultiByte" "CreateFileW"
         "CloseHandle" "ReadFile" "WriteFile" "GetFileType" "GetFileInformationByHandle"
-        "GetFileInformationByHandleEx" "FindFirstFileW" "CreateDirectoryW" "DeleteFileW"
+        "GetFileInformationByHandleEx" "FindFirstFileW" "CreateDirectoryW" "GetFileAttributesW"
         "MoveFileExW" "GetCurrentDirectoryW" "GetModuleFileNameW" "VirtualAlloc"
-        "VirtualFree" "FindClose" "VirtualQuery"))
+        "VirtualFree" "FindClose" "GetFullPathNameW" "SetFileInformationByHandle" "SetFilePointerEx"
+        "CreateEventW" "GetOverlappedResult" "FlushFileBuffers" "ReOpenFile"
+        "QueryPerformanceFrequency" "QueryPerformanceCounter" "Sleep" "WSAPoll"
+        "DeleteFileW" "CompareStringOrdinal" "GetFinalPathNameByHandleW"
+        "DeviceIoControl" "SetStdHandle" "VirtualQuery"))
 
 ;; ---- Machine-code thunks ----
 
@@ -790,14 +980,14 @@
     (chk-rt e "rt_pal_rename" (list p "never") nil want)
     (chk-rt e "rt_pal_sys_faccessat2" nil (list -100 (w/w64-alloc-str p) 1 512) want)))
 
-;; Check that rt_win_wpath passes path p to Win32 unchanged.
-(def- chk-wpath ((e any) (p str)) -> bool (!io !ffi)
+;; Check that rt_win_wpath passes path p to Win32 as `want`: unchanged when it is short or verbatim.
+(def- chk-wpath ((e any) (p str) (want str)) -> bool (!io !ffi)
   (let* ((sb (ffi-alloc-buf 1040))
          (b (ffi-alloc-buf 8192))
          (w (rt e "rt_win_wpath" (cstrs (list p) (list sb)))))
     (w/w64-chk (> w 0) (cat "rt_win_wpath converts " p))
     (w->u8 w 0 -1 b 0 8192)
-    (w/w64-chk (equal (ffi-read-cstr b 8192) p) (cat "rt_win_wpath preserves " p))
+    (w/w64-chk (equal (ffi-read-cstr b 8192) want) (cat "rt_win_wpath form of " p))
     (rt e "rt_win_wfree" (list w sb))
     t))
 
@@ -810,8 +1000,14 @@
          (far (cat root deep "\\file.txt"))
          (far-lin (cat d (s/replace-all deep "\\" "/") "/file.txt"))
          (fd (rt e "rt_pal_open" (cstrs (list far) (list 0 0)))))
-    (chk-wpath e file)
-    (chk-wpath e far)
+    (chk-wpath e file file)
+    ;; The path of a HANDLE never confirms a share here, so at most 64 `..` in a row are entered one by one.
+    (if (s/starts-with root "\\\\server")
+      (progn
+        (chk-wpath e (cat root (s/repeat "\\deep" 64) (s/repeat "\\.." 64) "\\sub") (cat root "\\sub"))
+        (chk-rt e "rt_win_wpath" (list (cat root (s/repeat "\\deep" 65) (s/repeat "\\.." 65))) (list (ffi-alloc-buf 1040)) -36))
+      nil)
+    (chk-wpath e far (if (s/starts-with far "\\\\?\\") far (cat "\\\\?\\UNC" (sub far 1 (len far)))))
     (w/w64-chk (>= fd 3) (cat "open " far))
     (chk-rt e "rt_pal_close" nil (list fd) 0)
     (chk-rt e "rt_pal_stat" (list file) (list 0 o) 0)
@@ -891,6 +1087,200 @@
                        133801632001234567 9223372036854775807 9223372036854775808
                        18446744073709551615))))
 
+;; Check the verbatim form at the 248-WCHAR boundary, counting the NUL, and `..` as POSIX resolves it: only below a
+;; directory, and from where a link leads.
+(def- chk-full ((e any) (d str)) -> bool (!io !ffi)
+  (let ((x (cat "C:\\" (s/repeat "x" 244))) (long (s/repeat "y" 300)))
+    (chk-wpath e x x)
+    (chk-wpath e (cat x "x") (cat "\\\\?\\" x "x"))
+    (chk-wpath e (cat d "/./sub//.././" long "/x/.y/z") (cat "\\\\?\\C:" (s/replace-all d "/" "\\") "\\" long "\\x\\.y\\z"))
+    (chk-rt e "rt_win_wpath" (list (cat d "/sub/x.")) (list (ffi-alloc-buf 1040)) -2)
+    (chk-rt e "rt_win_wpath" (list (cat d "/sub/.../x")) (list (ffi-alloc-buf 1040)) -2)
+    (chk-rt e "rt_win_wpath" (list "\\\\?\\C:/a") (list (ffi-alloc-buf 1040)) -2)
+    (chk-wpath e (cat d "/sub/../sub//") (cat "C:" (s/replace-all d "/" "\\") "\\sub"))
+    (chk-wpath e "/../../a" "C:\\a")
+    (chk-wpath e "\\\\server\\share\\..\\a" "\\\\server\\share\\a")
+    (chk-wpath e "\\\\?\\C:\\a. \\b" "\\\\?\\C:\\a. \\b")
+    (chk-wpath e "//./C:/a" "//./C:/a")
+    (chk-rt e "rt_win_wpath" (list "/w/v:") (list (ffi-alloc-buf 1040)) -2)
+    (chk-rt e "rt_win_wpath" (list "//s/v:/a") (list (ffi-alloc-buf 1040)) -2)
+    (chk-rt e "rt_win_wpath" (list "\\\\?\\C:\\a\\..\\b") (list (ffi-alloc-buf 1040)) -2)
+    (chk-rt e "rt_win_wpath" (list (cat "/" long "/..")) (list (ffi-alloc-buf 1040)) -36)
+    (chk-rt e "rt_win_wpath" (list (cat d "/none/..")) (list (ffi-alloc-buf 1040)) -2)
+    (chk-rt e "rt_win_wpath" (list (cat d "/file.txt/.")) (list (ffi-alloc-buf 1040)) -20)
+    (chk-rt e "rt_win_wpath" (list (cat d "/file.txt/none/../..")) (list (ffi-alloc-buf 1040)) -20)
+    (chk-rt e "rt_win_wpath" (list (cat d "/dangling/..")) (list (ffi-alloc-buf 1040)) -2)
+    (chk-wpath e long (cat "\\\\?\\C:\\cwd\\" long))))
+
+;; Check that AT_REMOVEDIR removes only an empty directory and that a plain unlink never does.
+(def- chk-remove ((e any) (d str)) -> bool (!io !ffi)
+  (let* ((p (w/w64-alloc-str (cat d "/gone"))))
+    (chk-rt e "rt_pal_mkdir" (list (cat d "/gone")) (list 0) 0)
+    (chk-rt e "rt_pal_mkdir" (list (cat d "/gone/in")) (list 0) 0)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 p 512) -39)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 p 0) -21)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list 7 p 512) -38)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (w/w64-alloc-str (cat d "/gone/in")) 512) 0)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 p 512) 0)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 p 512) -2)))
+
+;; Check that exclusive creation refuses links and devices, that removal acts on a link itself, and that a
+;; no-replace rename knows its own name.
+(def- chk-names ((e any) (d str)) -> bool (!io !ffi)
+  (let* ((at-d (lambda ((nm str)) -> int (w/w64-alloc-str (cat d "/" nm)))) (a (at-d "made.txt")))
+    (chk-rt e "rt_pal_open" (list (cat d "/dangling")) (list 37 420) -17)
+    (chk-rt e "rt_pal_open" (list (cat d "/device")) (list 37 420) -22)
+    (chk-rt e "rt_pal_unlink" (list (cat d "/device")) nil 0)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "junction") 512) -20)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "file.txt") 512) -20)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "junction//") 0) -20)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "file.txt/") 0) -20)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "sub/./") 0) -21)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "sub/./") 512) -22)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "sub/..") 512) -39)
+    (chk-rt e "rt_pal_rename" (list (cat d "/made.txt") (cat d "/moved/")) nil -20)
+    (chk-rt e "rt_pal_rename" (list (cat d "/sub") (cat d "/file.txt/x")) nil -20)
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 (at-d "sub") -100 (at-d "file.txt/x") 1) -20)
+    (chk-rt e "rt_pal_rename" (list (cat d "/sub") (cat d "/file.txt")) nil -20)
+    (chk-rt e "rt_pal_rename" (list (cat d "/sub") (cat d "/dangling")) nil -20)
+    ;; A path below a link that may not be followed is an error, never an act on the link.
+    (w/w64-chk (fx= (c-symlink (w/w64-alloc-str "denied.txt") (at-d "via")) 0) "new link to a denied file")
+    (chk-rt e "rt_pal_unlink" (list (cat d "/via/none")) nil -13)
+    (chk-stat e d "via" 1 41471 t)
+    (chk-rt e "rt_pal_rename" (list (cat d "/via/none") (cat d "/sub")) nil -13)
+    (chk-rt e "rt_pal_unlink" (list (cat d "/via")) nil 0)
+    ;; A directory whose reparse point is no link is a directory.
+    (chk-rt e "rt_pal_mkdir" (list (cat d "/dedup.dir")) (list 0) 0)
+    (chk-rt e "rt_pal_rename" (list (cat d "/dedup.dir") (cat d "/file.txt")) nil -20)
+    (chk-stat e d "file.txt" 0 33188 t)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "dedup.dir") 512) 0)
+    ;; Windows reports a file link used as a directory as 267, also when its target is missing.
+    (chk-miss e (cat d "/dangling") 267 -2)
+    (chk-miss e (cat d "/link") 267 -20)
+    (chk-miss e (cat d "/file.txt") 267 -20)
+    (chk-miss e (cat d "/none/x") 3 -2)
+    (chk-miss e (cat d "/sub") 5 -13)
+    (chk-rt e "rt_pal_rename" (list (cat d "/made.txt") (cat d "/none/.")) nil -2)
+    (c-close (c-open (at-d "gone.ro") 65 292))
+    (chk-rt e "rt_pal_rename" (list (cat d "/made.txt") (cat d "/gone.ro")) nil 0)
+    (chk-rt e "rt_pal_rename" (list (cat d "/gone.ro") (cat d "/made.txt")) nil 0)
+    (w/w64-chk (fx= (c-symlink (w/w64-alloc-str "sub") (at-d "legacy.link")) 0) "new directory link")
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "legacy.link") 512) -20)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "legacy.link") 0) 0)
+    (chk-rt e "rt_pal_sys_unlinkat" nil (list -100 (at-d "legacy.link") 0) -2)
+    (chk-rt e "rt_pal_rename" (list (cat d "/made.txt") (cat d "/made.txt")) nil 0)
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 a -100 a 1) -17)
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 a -100 (at-d "sub/.././made.txt") 1) -17)
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 (at-d "none") -100 (at-d "none") 1) -2)
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 a -100 (at-d "link") 1) -17)
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 (at-d "sub") -100 (at-d "sub/") 1) -17)
+    (w/w64-chk (< (rt e "rt_pal_sys_renameat2" (list -100 a -100 (w/w64-alloc-str "\\\\?\\") 1)) 0) "a bare prefix names nothing")
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 a -100 (at-d "MADE.txt") 1) 0)
+    (chk-rt e "rt_pal_sys_renameat2" nil (list -100 (at-d "MADE.txt") -100 a 1) 0)))
+
+;; What a failed search of directory path p means when Win32 gives it error e.
+(def- chk-miss ((e any) (p str) (err i64) (want i64)) -> bool (!io !ffi)
+  (let ((w (rt e "rt_win_wpath_raw" (cstrs (list (cat p "/*")) (list (ffi-alloc-buf 1040))))))
+    (w/w64-chk-eq (rt e "rt_win_dir_miss" (list w err)) want (cat "failed search of " p))))
+
+;; Bytes of s in fresh memory, as an address.
+(def- text-at ((s str)) -> int !ffi (w/w64-alloc-str s))
+
+;; Check that positional I/O leaves the pointer alone and keeps one HANDLE per direction, and that a flush never
+;; passes without one.
+(def- chk-pointer ((e any) (c int) (d str)) -> bool (!io !ffi)
+  (let* ((p (cat d "/made.txt")) (fd (rt e "rt_pal_open" (cstrs (list p) (list 14 420)))) (b (ffi-alloc-buf 16)))
+    (chk-rt e "rt_pal_write" nil (list fd (text-at "ABCD") 4) 4)
+    (chk-rt e "rt_pal_sys_pwrite64" nil (list fd (text-at "Y") 1 0) 1)
+    (chk-rt e "rt_pal_sys_pread64" nil (list fd b 2 1) 2)
+    (chk-rt e "rt_pal_write" nil (list fd (text-at "XZ") 2) 2)
+    (chk-rt e "rt_pal_sys_pread64" nil (list fd b 16 0) 6)
+    (w/w64-chk (equal (ffi-read-str b 6) "YBCDXZ") "positional I/O keeps the shared pointer")
+    (chk-rt e "rt_pal_sys_pread64" nil (list fd b 16 6) 0)
+    (chk-rt e "rt_pal_sys_fsync" nil (list fd) 0)
+    (w/w64-chk-eq (slot c 0) 3 "one positional HANDLE per direction")
+    (chk-rt e "rt_pal_close" nil (list fd) 0)
+    (w/w64-chk-eq (slot c 0) 0 "close drops positional HANDLEs")
+    (chk-append e p b)
+    (chk-flush e p 0 0)
+    (chk-rt e "rt_pal_rename" (list p (cat d "/noreopen")) nil 0)
+    (chk-flush e (cat d "/noreopen") 0 -13)
+    (chk-refused e c (cat d "/noreopen") b)
+    (chk-rt e "rt_pal_rename" (list (cat d "/noreopen") (cat d "/noshare")) nil 0)
+    (chk-flush e (cat d "/noshare") 0 -13)
+    (chk-refused e c (cat d "/noshare") b)
+    (chk-rt e "rt_pal_rename" (list (cat d "/noshare") (cat d "/badflush")) nil 0)
+    (chk-flush e (cat d "/badflush") 0 -13)
+    (chk-flush e (cat d "/badflush") 1 -13)
+    (chk-rt e "rt_pal_rename" (list (cat d "/badflush") p) nil 0)))
+;; An append descriptor also appends positional writes, and has no read access.
+(def- chk-append ((e any) (p str) (b int)) -> bool (!io !ffi)
+  (let ((fd (rt e "rt_pal_open" (cstrs (list p) (list 17 0)))))
+    (chk-rt e "rt_pal_sys_pwrite64" nil (list fd (text-at "+") 1 0) 1)
+    (chk-rt e "rt_pal_sys_pread64" nil (list fd b 1 0) -9)
+    (chk-rt e "rt_pal_close" nil (list fd) 0)))
+;; When Windows refuses to open the file again, the descriptor's own HANDLE serves and gets its pointer back.
+(def- chk-refused ((e any) (c int) (p str) (b int)) -> bool (!io !ffi)
+  (let ((ro (rt e "rt_pal_open" (cstrs (list p) (list 0 0)))) (fd (rt e "rt_pal_open" (cstrs (list p) (list 14 420)))))
+    (chk-rt e "rt_pal_write" nil (list fd (text-at "ABCD") 4) 4)
+    (chk-rt e "rt_pal_sys_pwrite64" nil (list fd (text-at "Y") 1 0) 1)
+    (chk-rt e "rt_pal_sys_pread64" nil (list fd b 2 1) 2)
+    (chk-rt e "rt_pal_write" nil (list fd (text-at "XZ") 2) 2)
+    (chk-rt e "rt_pal_sys_pread64" nil (list ro b 16 0) 6)
+    (w/w64-chk (equal (ffi-read-str b 6) "YBCDXZ") "the own HANDLE keeps the shared pointer")
+    (chk-rt e "rt_pal_read" nil (list ro b 1) 1)
+    ;; Without a saved pointer nothing may be transferred, and a lost one is an error (9, then the pointer is at 1).
+    (ffi-write-i64 c 160 1)
+    (w/w64-chk (< (rt e "rt_pal_sys_pwrite64" (list fd (text-at "!") 1 0)) 0) "an unsaved pointer stops the write")
+    (ffi-write-i64 c 160 2)
+    (w/w64-chk (< (rt e "rt_pal_sys_pwrite64" (list fd (text-at "Y") 1 0)) 0) "an unrestored pointer is reported")
+    (chk-rt e "rt_pal_write" nil (list fd (text-at "B") 1) 1)
+    (chk-rt e "rt_pal_sys_pread64" nil (list fd b 16 0) 6)
+    (w/w64-chk (equal (ffi-read-str b 6) "YBCDXZ") "neither changed another byte")
+    (chk-rt e "rt_pal_sys_pread64" nil (list ro b 1 6) 0)
+    (chk-rt e "rt_pal_read" nil (list ro b 9) 5)
+    (chk-rt e "rt_pal_sys_pwrite64" nil (list ro b 1 0) -9)
+    (chk-rt e "rt_pal_close" nil (list ro) 0)
+    (chk-rt e "rt_pal_close" nil (list fd) 0)
+    (chk-append e p b)))
+(def- chk-flush ((e any) (p str) (flags i64) (want i64)) -> bool (!io !ffi)
+  (let ((fd (rt e "rt_pal_open" (cstrs (list p) (list flags 0)))))
+    (chk-rt e "rt_pal_sys_fdatasync" nil (list fd) want)
+    (chk-rt e "rt_pal_close" nil (list fd) 0)))
+
+;; Check that nm waits at least `ns` and at most 20 ms longer on the emulated clock.
+(def- chk-wait ((e any) (c int) (nm str) (as (list int)) (ns i64)) -> bool (!io !ffi)
+  (let ((t0 (slot c 168)))
+    (chk-rt e nm nil as 0)
+    (let ((got (fx* 100 (fx- (slot c 168) t0))))
+      (w/w64-chk (and (fx>= got ns) (fx<= got (fx+ ns 20000000))) (cat nm " waited " (str got) " ns, wanted " (str ns))))))
+
+;; Finite waits around the 32-bit limits, for sleep, poll without descriptors, and poll on a socket.
+(def- chk-waits ((e any) (c int)) -> bool (!io !ffi)
+  (let* ((ts (ffi-alloc-buf 16)) (pf (ffi-alloc-buf 8)) (fd (rt e "rt_win_fd_alloc" (list 5555 2))))
+    (ffi-write-i32 pf 0 fd)
+    (ffi-write-i32 pf 4 1)
+    ;; An immediate poll does not even yield.
+    (ffi-memset ts 0 16)
+    (let ((n (slot c 152)))
+      (chk-rt e "rt_pal_sys_ppoll" nil (list 0 0 ts 0 8) 0)
+      (w/w64-chk-eq (slot c 152) n "a poll without a timeout never sleeps"))
+    (chk-waits-at e c ts pf '((0 1) (0 999999) (0 1000001) (2147483 648000000) (4294967 294000000)
+                              (4294967 295000001) (4294967 296000001) (40000000 5)))
+    (ffi-write-i64 ts 0 0)
+    (ffi-write-i64 ts 8 1000000000)
+    (chk-rt e "rt_pal_sys_ppoll" nil (list 0 0 ts 0 8) -22)))
+(def- chk-waits-at ((e any) (c int) (ts int) (pf int) (rows (list (list i64)))) -> bool (!io !ffi)
+  (if (null rows)
+    t
+    (let* ((sec (nth 0 (car rows))) (nsec (nth 1 (car rows))) (ns (fx+ (fx* sec 1000000000) nsec)))
+      (ffi-write-i64 ts 0 sec)
+      (ffi-write-i64 ts 8 nsec)
+      (chk-wait e c "rt_pal_nanosleep" (list ns) ns)
+      (chk-wait e c "rt_pal_sys_ppoll" (list 0 0 ts 0 8) ns)
+      (chk-wait e c "rt_pal_sys_ppoll" (list pf 1 ts 0 8) ns)
+      (chk-waits-at e c ts pf (cdr rows)))))
+
 ;; Check path conversion, error codes, long paths, and open modes in fixture directory d.
 (def- run-paths ((e any) (c int) (d str)) -> bool (!io !ffi)
   (let* ((made0 (slot c 16))
@@ -900,28 +1290,36 @@
          (made (cat d "/" (s/repeat "./" 600) "made.txt"))
          (bad (cat d "/" (bytes-byte 192) (bytes-byte 175))))
     (chk-paths e (cat d "/missing") -2)
-    (chk-paths e (cat d "/file.txt/x") -2)
+    (chk-paths e (cat d "/file.txt/x") -20)
+    (chk-paths e (cat d "/missing/x") -2)
     (chk-paths e bad -22)
     (chk-paths e (cat (s/repeat "./" 600) bad) -22)
     (chk-paths e (cat (s/repeat "./" 600) (s/repeat "x" 5000)) -2)
     (chk-paths e (s/repeat "x" 32767) -2)
     (chk-paths e (s/repeat "x" 32768) -36)
     (chk-paths e (cat (s/repeat "x" 32768) (bytes-byte 255)) -22)
-    (w/w64-chk-eq (fx- (slot c 16) made0) 12 "long paths before the scratch boundary")
+    (w/w64-chk-eq (fx- (slot c 16) made0) 18 "long paths before the scratch boundary")
     (chk-rt e "rt_pal_unlink" (list (path-n d 519)) nil -2)
-    (w/w64-chk-eq (fx- (slot c 16) made0) 12 "519 WCHARs and a NUL fit the stack scratch")
+    (w/w64-chk-eq (fx- (slot c 16) made0) 18 "519 WCHARs and a NUL fit the stack scratch")
     (chk-rt e "rt_pal_unlink" (list (path-n d 520)) nil -2)
-    (w/w64-chk-eq (fx- (slot c 16) made0) 13 "520 WCHARs and a NUL do not")
+    (w/w64-chk-eq (fx- (slot c 16) made0) 19 "520 WCHARs and a NUL do not")
     (chk-paths e (cat far ".missing") -2)
     (chk-fuse e c 64 1 "rt_pal_unlink" (list far) nil -12)
     (chk-fuse e c 72 3 "rt_pal_unlink" (list far) nil -22)
     (chk-fuse e c 72 2 "rt_pal_unlink" (list far) nil -22)
     (chk-fuse e c 64 1 "rt_pal_stat" (list far) (list 0 (ffi-alloc-buf 48)) -12)
-    (chk-fuse e c 64 2 "rt_pal_stat" (list far-denied) (list 0 (ffi-alloc-buf 48)) -12)
+    (chk-fuse e c 64 1 "rt_pal_stat" (list far-denied) (list 0 (ffi-alloc-buf 48)) -12)
     (chk-opens e c made
       '((5 1073741824 4 1) (0 2147483648 3 1) (1 1073741824 3 1) (2 3221225472 3 1)
-        (9 1073741824 5 1) (13 1073741824 2 1) (17 1048580 3 1) (18 2148532228 3 1)
-        (21 1048580 4 1) (25 1073741824 5 3) (29 1073741824 2 3)))
+        (9 1073741824 5 1) (13 1073741824 2 1) (17 1048580 3 5) (18 2148532228 3 5)
+        (21 1048580 4 5) (25 1073741824 5 3) (29 1073741824 2 3)))
+    (chk-rt e "rt_pal_open" (list made) (list 37 420) -17)
+    (chk-rt e "rt_pal_open" (list (cat d "/sub")) (list 37 420) -17)
+    (chk-full e d)
+    (chk-remove e d)
+    (chk-names e d)
+    (chk-pointer e c d)
+    (chk-waits e c)
     (chk-access e c (cat d "/run.sh") 0)
     (chk-paths e "" -2)
     (chk-rt e "rt_pal_mkdir" (list bad) (list 0) -22)
@@ -931,16 +1329,16 @@
     (chk-rt e "rt_pal_mkdir" (list (cat far-sub "/missing/new")) (list 0) -2)
     (chk-rt e "rt_pal_mkdir" (list (cat d "/" (s/repeat "./" 600) "new")) (list 0) 0)
     (chk-rt e "rt_pal_rename" (list far bad) nil -22)
-    (chk-rt e "rt_pal_rename" (list (cat d "/file.txt") (cat d "/sub")) nil -13)
-    (chk-rt e "rt_pal_rename" (list far far-sub) nil -13)
+    (chk-rt e "rt_pal_rename" (list (cat d "/file.txt") (cat d "/sub")) nil -21)
+    (chk-rt e "rt_pal_rename" (list far far-sub) nil -21)
     (chk-rt e "rt_pal_rename" (list made (path-n d 518)) nil 0)
     (chk-rt e "rt_pal_rename" (list (path-n d 518) (path-n d 519)) nil 0)
     (chk-rt e "rt_pal_rename" (list (path-n d 519) made) nil 0)
     (chk-rt e "rt_pal_rename" (list made (cat d "/new/" (s/repeat "./" 600) "moved")) nil 0)
     (chk-rt e "rt_pal_unlink" (list (cat d "/new/" (s/repeat "./" 600) "moved")) nil 0)
     (w/w64-chk (fx= (c-rmdir (w/w64-alloc-str (cat d "/new"))) 0) "new is an empty directory")
-    (chk-rt e "rt_pal_unlink" (list (cat d "/sub")) nil -13)
-    (chk-rt e "rt_pal_unlink" (list far-sub) nil -13)
+    (chk-rt e "rt_pal_unlink" (list (cat d "/sub")) nil -21)
+    (chk-rt e "rt_pal_unlink" (list far-sub) nil -21)
     (chk-rt e "rt_pal_sys_faccessat2" nil
       (list -100 (w/w64-alloc-str (cat d "/run.sh")) 1 512) 0)
     (chk-rt e "rt_pal_sys_faccessat2" nil (list -100 (w/w64-alloc-str (cat d "/sub")) 1 512) 0)
@@ -1059,9 +1457,9 @@
          (win-d (s/replace-all d "/" "\\"))
          (live0 (slot c 8)))
     (chk-errs e '((0 0) (1 5) (2 2) (3 2) (4 24) (5 13)
-                  (6 9) (8 12) (14 12) (32 13) (80 17) (87 22)
-                  (109 32) (112 28) (122 34) (123 2) (145 39) (183 17)
-                  (206 36) (232 32) (258 110) (267 20) (1113 22) (1460 110)
+                  (6 9) (8 12) (14 12) (17 18) (19 30) (32 13) (33 13) (39 28) (53 2) (67 2) (80 17) (87 22)
+                  (109 32) (112 28) (122 34) (123 2) (145 39) (161 2) (183 17)
+                  (206 36) (232 32) (258 110) (267 20) (1113 22) (1460 110) (1921 40)
                   (10004 4) (10009 9) (10013 13) (10014 14) (10022 22) (10024 24)
                   (10035 11) (10036 115) (10037 114) (10038 88) (10040 90) (10042 92)
                   (10047 97) (10048 98) (10049 99) (10051 101) (10053 103) (10054 104)
@@ -1088,7 +1486,7 @@
          (cwd (nth 3 av))
          (extra (if (fx= (len av) 5) (nth 4 av) ""))
          (c (ffi-alloc-buf 8192))
-         (code (c-rwx 16384))
+         (code (c-rwx 32768))
          (tc (ffi-alloc-buf 131072))
          (ansi (ffi-alloc-buf 24)))
     (ffi-memset c 0 8192)
@@ -1117,4 +1515,4 @@
       (w/w64-chk-eq (slot c 112) 0 "program closes its searches")
       (if (member extra (list "" "check" "alloc" "utf8"))
         0
-        (run-pal (list img (+ code 12288) tc c) c extra cwd)))))
+        (run-pal (list img (+ code 24576) tc c) c extra cwd)))))

@@ -1298,20 +1298,20 @@
             ((pairp x) (w4-has-expr-p (cons (car x) (cons (cdr x) (cdr xs))) y))
             (t (w4-has-expr-p (cdr xs) y))))))
 
-;; acc preceded by the scratch buffer argument of each rt_win_wpath call in worklist xs, at any
-;; depth.
+;; acc preceded by the scratch buffer argument of each rt_win_wpath or rt_win_wpath_raw call in worklist xs, at
+;; any depth.
 (def w4-wpath-bufs ((xs (list any)) (acc (list any))) -> (list any)
   (if (null xs)
     acc
     (let ((x (car xs)))
       (if (pairp x)
         (w4-wpath-bufs (cons (car x) (cons (cdr x) (cdr xs)))
-          (if (and (equal (car x) 'call) (equal (nth 1 x) "rt_win_wpath"))
+          (if (and (equal (car x) 'call) (or (equal (nth 1 x) "rt_win_wpath") (equal (nth 1 x) "rt_win_wpath_raw")))
             (cons (nth 3 x) acc)
             acc))
         (w4-wpath-bufs (cdr xs) acc)))))
 
-;; Count the rt_win_wpath calls in routines rs whose scratch buffer is a 1040-byte alloca, the
+;; Count those calls in routines rs, except the one that rt_win_wpath forwards, whose scratch buffer is a 1040-byte alloca, the
 ;; 520 WCHARs that rt_win_wpath may write; -1 when another size is found. Spill slots above the
 ;; second buffer of rt_pal_rename hide a short one from the live checks.
 (def w4-wpath-scratch ((rs (list any)) (bufs (list any)) (n i64)) -> i64
@@ -1321,7 +1321,7 @@
        (w4-wpath-scratch rs (cdr bufs) (fx+ n 1))
        -1))
     ((or (null rs) (null (cdr rs))) n)
-    (t (w4-wpath-scratch (cdr rs) (w4-wpath-bufs (list (nth 1 rs)) nil) n))))
+    (t (w4-wpath-scratch (cdr rs) (if (equal (nth 1 (nth 1 rs)) "rt_win_wpath") nil (w4-wpath-bufs (list (nth 1 rs)) nil)) n))))
 
 ;; Execute Win64 programs against the emulated UTF-16 Win32 API of host_win64_pal.aln: the UCRT
 ;; argv rules, UTF-8 file names through every path builtin, and the PAL stat, path, and cwd
@@ -1348,7 +1348,7 @@
                       (w4-has-expr-p (list rts)
                         '((sb i64 (ptr->i64 (alloca 1040))) (w i64 sb) (cap i64 520)
                           (res i64 -36)))
-                      (fx= (w4-wpath-scratch (cons nil rts) nil 0) 6)))))
+                      (fx= (w4-wpath-scratch (cons nil rts) nil 0) 7)))))
     (if (fx= (len gcc) 0)
       (tally3-skip st2b "win64 PAL live: execution" "gcc")
       (let* ((exe (cat dir "/pal_host"))

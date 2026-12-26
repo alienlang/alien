@@ -59,10 +59,17 @@
     (try-op "bad utf-8 stat" (lambda () (sys-stat (cat p (bytes-byte 255)))))
     0))
 
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !dyn)
+;; Never run: links the descriptor, rename, sleep and poll routines that the host calls directly.
+(def link-more ((p str)) -> any (!io !fs !fs-ro !net)
+  (let ((fd (fd-open p 6 420)))
+    (list (fd-pwrite fd p 0) (fd-pread fd 1 0) (fd-fsync fd) (fd-fdatasync fd) (fd-ftruncate fd 0) (sys-rename-noreplace p p)
+          (fd-unlinkat -100 p 512) (unix-read-line-bounded fd 1 1))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !try !dyn)
   (let ((av (sys-argv)))
     (cond
       ((equal av (list "p" "cwd")) (try-op "cwd" (lambda () (sys-getcwd))))
+      ((equal av (list "p" "link")) (print (link-more "x")))
       ((and (fx= (len av) 4) (equal (nth 1 av) "fs")) (run-fs (nth 2 av) (nth 3 av)))
       (t (show "argv" av 0) (show "cli" (cli-args) 0)))
     0))

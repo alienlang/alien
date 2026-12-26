@@ -1,7 +1,7 @@
 # Build the native Windows ACR live suite through the public CLI and run it on a hosted Windows machine.
 #
 # cross-build  bootstraps the toolchain and emits every test as COFF at -O1 and -O2 through the public
-#              `build/alien --acr --target x86-64-pc-windows-msvc` CLI, plus the runner as a stock Windows program.
+#              `build/alien --acr --target x86-64-pc-windows-msvc` CLI, plus the runner and a file test as stock Windows programs.
 # native       links with the Windows SDK and runs win64_acr_live.exe, for both optimization levels and both
 #              supported link recipes: link.exe without a CRT, and lld-link with the static console CRT.
 #
@@ -70,6 +70,10 @@ jobs:
           done
           build/alien --target win64 --lib-dir lib --lib-dir tests/acr \
             --file tests/acr/win64/win64_acr_live.aln --out-obj stage/win64_acr_live.obj
+          for opt in 1 2; do
+            build/alien --target win64 --lib-dir lib "-O$opt" \
+              --file tests/multi_target/fixtures/leaf_cabi/pc_win64_fs_parity.aln --out-obj "stage/win64_fs_parity-o$opt.obj"
+          done
           ls -lR stage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -116,6 +120,7 @@ jobs:
             dumpbin /nologo /headers stage\%%~nf.exe | findstr /r /c:"^ *800000 size of stack reserve" || (echo stack reserve of %%~nf.exe is not 8 MiB& exit /b 1)
           )
           link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:stage\win64_acr_live.exe obj\win64_acr_live.obj %SYSLIBS% || exit /b 1
+          link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:stage\win64_fs_parity.exe obj\win64_fs_parity-%OPT%.obj %SYSLIBS% || exit /b 1
           if "%LINKER%"=="msvc" (
             >>"%GITHUB_ENV%" echo WIN64_ACR_LINKER=link.exe, MSVC %VCToolsVersion%, no CRT
           ) else (
@@ -130,15 +135,15 @@ jobs:
           .\stage\win64_acr_live.exe -- stage 2>&1 | Tee-Object -FilePath live.log
           $code = $LASTEXITCODE
           $lines = @(Get-Content -LiteralPath live.log)
-          $notes = @($lines | Where-Object { $_ -match '^(\[SKIP\]|\[FAIL\]|PASSED|FAILED|win64_acr_live:|  linker:|  sdk:)' })
+          $notes = @($lines | Where-Object { $_ -match '^(\[SKIP\]|\[NOTE\]|\[FAIL\]|PASSED|FAILED|win64_acr_live:|  linker:|  sdk:)' })
           "### $env:OPT, $env:LINKER", '', '```text', $notes, '```' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          # Require all 54 live cases to pass with 0 failures (allowing 53 only when the runner itself
+          # Require all 55 live cases to pass with 0 failures (allowing 54 only when the runner itself
           # lacks active CET shadow stacks and prints the exact fiber-abi/strict-cet skip notice).
           $cetSkipped = ($lines -contains '[SKIP] fiber-abi/strict-cet: strict shadow stacks are not active on this machine')
-          $ok54 = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 54 passed, 0 failed').Count -gt 0
-          $ok53 = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 53 passed, 0 failed').Count -gt 0)
-          if ($code -ne 0 -or (-not $ok54 -and -not $ok53)) {
-            throw "Live suite failed with status $code (expected 54 passed, 0 failed, or 53 with strict-cet hardware skip)"
+          $okAll = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 55 passed, 0 failed').Count -gt 0
+          $okNoCet = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 54 passed, 0 failed').Count -gt 0)
+          if ($code -ne 0 -or (-not $okAll -and -not $okNoCet)) {
+            throw "Live suite failed with status $code (expected 55 passed, 0 failed, or 54 with strict-cet hardware skip)"
           }
       - name: Keep child output after a failure
         if: failure()

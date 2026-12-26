@@ -1,6 +1,6 @@
 ;;; tests/acr/win64/win64_dirty_cancel.aln -- Wave 4 blocking-file and forced-cleanup checks for the Windows ACR port.
 ;;; Run with one scheduler, so that any file call made on it would stop every other actor.
-;;; Usage: win64_dirty_cancel.exe -- <mode> <empty-directory> [<release-file>]
+;;; Usage: win64_dirty_cancel.exe -- files <empty-directory> [<link-directory>] | cleanup <empty-directory> | stall <empty-directory> <release-file>
 ;;;   files    contents, Unicode names, errors, descriptors and first-class calls beside a ping pair
 ;;;   cleanup  kills with looping, waiting, closing and unlinking cleanups, then a kill storm
 ;;;   stall    a write to a full standard output pipe blocks until <release-file> exists. Pings and stat must
@@ -150,23 +150,136 @@
     (check "working directory" (fx> (len (sys-getcwd)) 1))
     (check "Unicode unlink" (sys-unlink (cat sub "/" (unicode-name))))))
 
+;; Builtins that report -errno, exclusive creation, a flush, and paths past the 260-character Win32 limit.
+(def- extended-check ((dir str)) -> bool (!io !fs !try)
+  (let* ((sub (cat dir "/ext")) (_d (sys-mkdir sub)) (a (cat sub "/a")) (b (cat sub "/b")) (_e (check "empty listing" (null (sys-readdir-result sub))))
+         (seg (repeat-to "s" 100)) (p1 (cat sub "/" seg)) (p2 (cat p1 "/" seg)) (p3 (cat p2 "/" seg)) (deep (cat p3 "/deep"))
+         (fd (fd-open a 13 420)))
+    (check "exclusive create" (and (fx>= fd 0) (fx= (sys-fd-write-bytes fd "A" 0 1) 1) (fx= (fd-fsync fd) 0) (fx= (fd-close fd) 0)))
+    (check "exclusive create of an existing file" (and (fx= (fd-open a 13 420) -17) (fx= (fd-open a 29 420) -17) (equal (read-file a) "A")))
+    (check "flush of a closed descriptor" (fx= (fd-fsync fd) -9))
+    (check "no-replace rename" (and (fx= (sys-rename-noreplace a b) 0) (null (sys-stat a))))
+    (write-file a "new")
+    (check "no-replace keeps the target" (and (fx= (sys-rename-noreplace a b) -17) (equal (read-file a) "new") (equal (read-file b) "A")))
+    (check "no-replace onto itself" (equal (list (sys-rename-noreplace a a) (sys-rename-noreplace a (cat sub "/.//a")) (sys-rename-noreplace p1 p1)) (list -17 -17 -2)))
+    (check "no-replace changes case" (equal (list (sys-rename-noreplace a (cat sub "/A")) (sys-rename-noreplace (cat sub "/A") a)) (list 0 0)))
+    (check "rename still replaces" (and (sys-rename a b) (equal (read-file b) "new")))
+    (check "listing" (equal (sys-readdir-result sub) (list "b")))
+    (check "listing errors" (equal (list (sys-readdir-result a) (sys-readdir-result b) (sys-readdir-result "")) (list -2 -20 -2)))
+    (check "listing below a file" (equal (list (sys-readdir-result (cat b "/none")) (sys-readdir-result (cat sub "/none/x")) (sys-readdir-result (cat b "/..")) (sys-readdir-result (cat sub "/none/.."))) (list -20 -2 -20 -2)))
+    (let ((ro (fd-open b 0 0)))
+      (check "flush of a read-only descriptor" (equal (list (fd-fsync ro) (fd-fdatasync ro) (fd-close ro)) (list 0 0 0))))
+    ;; Standard output is a file here or a pipe there. Either way it is open.
+    (check "flush of standard output" (and (member (fd-fsync 1) (list 0 -22)) (fx= (fd-fsync 1) (fd-fdatasync 1))))
+    (check "listing NUL" (fx= (sys-readdir-result (bytes-concat (list sub (bytes-byte 0)))) -22))
+    (check "long mkdir" (and (sys-mkdir p1) (sys-mkdir p2) (sys-mkdir p3)))
+    (write-file deep "deep")
+    (check "long read and stat" (and (equal (read-file deep) "deep") (fx= (car (sys-stat deep)) 4) (fx= (car (sys-lstat deep)) 4)))
+    (check "long listing" (and (equal (sys-readdir p3) (list "deep")) (equal (sys-readdir-result (cat p3 "/../" seg)) (list "deep"))))
+    (check "long rename and unlink" (and (sys-rename deep (cat deep "2")) (sys-unlink (cat deep "2")) (null (sys-readdir-result p3))))
+    (check "extended unlink" (sys-unlink b))))
+
+;; A trailing separator, `.` or `..` asks for a directory, and no call may act on another name instead.
+(def- dots-check ((dir str)) -> bool (!io !fs !try)
+  (let* ((x (cat dir "/dots")) (f (cat dir "/dot-file")) (none (cat dir "/none")) (far (cat dir "/" (repeat-to "m" 250) "/")))
+    (check "dot directories" (and (sys-mkdir x) (sys-mkdir (cat x "/sub"))))
+    (write-file f "F")
+    (check "rename to a directory name" (equal (list (sys-rename-noreplace f (cat none "/")) (sys-rename-noreplace f far) (sys-rename f far)) (list -20 -20 nil)))
+    (check "rename by dots" (equal (list (sys-rename-noreplace f (cat x "/.")) (sys-rename-noreplace (cat x "/.") none) (sys-rename f (cat none "/.."))) (list -17 -16 nil)))
+    (check "removal by dots" (and (null (sys-unlink (cat f "/."))) (null (sys-unlink (cat none "/../dot-file"))) (equal (read-file f) "F")))
+    (check "mkdir by dots" (and (null (sys-mkdir (cat none "/."))) (null (sys-mkdir (cat none "/../new"))) (null (sys-stat none)) (null (sys-stat (cat dir "/new")))))
+    (check "open by dots" (equal (list (fd-open (cat none "/.") 5 420) (fd-open (cat f "/.") 0 0) (fd-open (cat none "/../dot-file") 0 0) (fd-open (cat f "/") 0 0) (fd-open (cat f "/a") 5 420)) (list -2 -20 -2 -20 -20)))
+    (check "stat by dots" (and (null (sys-stat (cat f "/."))) (null (sys-lstat (cat none "/.."))) (nth 3 (sys-stat (cat x "/sub/..")))))
+    (check "listing by dots" (equal (list (sys-readdir-result (cat x "/sub/..")) (sys-readdir-result (cat f "/a/../..")) (sys-readdir-result (cat f "//.."))) (list (list "sub") -20 -20)))
+    (check "names that Win32 changes" (and (null (sys-unlink (cat x "./../dot-file"))) (null (sys-unlink (cat f "."))) (null (sys-unlink (cat f " "))) (null (sys-rename (cat x "/...") none)) (null (sys-mkdir (cat none "/x" (repeat-to "/" 2038)))) (null (sys-stat (cat f "."))) (null (sys-mkdir (cat dir "/new."))) (fx= (sys-rename-noreplace f (cat dir "/new ")) -2)))
+    (check "a directory replaces nothing" (and (null (sys-rename x f)) (null (sys-rename f x)) (equal (read-file f) "F") (pairp (sys-readdir-result x))))
+    (raises "read by dots" (lambda () (read-file (cat f "/."))))
+    (let ((fd (fd-open f 32 0)))
+      (check "read-only append" (and (fx>= fd 0) (fx= (len (sys-fd-read-bytes fd 4)) 1) (fx= (fd-close fd) 0))))
+    (check "dot unlink" (sys-unlink (cat x "/sub/../../dot-file")))))
+
+;; `deep/..` is `real`, where the link leads, and not the directory of the link.
+(def- foreign-check ((dir str)) -> bool (!io !fs !try)
+  (let ((up (cat dir "/deep/..")))
+    (write-file (cat dir "/keep") "wrong")
+    (check "listing above a link" (and (fx= (len (sys-readdir-result up)) 2) (equal (sys-readdir-result (cat up "/in")) nil)))
+    (check "read above a link" (and (equal (read-file (cat up "/keep")) "keep") (fx= (car (sys-stat (cat up "/keep"))) 4)))
+    (write-file (cat up "/new") "N")
+    (check "write above a link" (and (equal (read-file (cat dir "/real/new")) "N") (null (sys-stat (cat dir "/new")))))
+    (check "rename above a link" (equal (list (sys-rename-noreplace (cat up "/new") (cat up "/keep")) (sys-rename-noreplace (cat up "/new") (cat up "/new2"))) (list -17 0)))
+    (check "unlink above a link" (and (sys-unlink (cat up "/new2")) (null (sys-unlink (cat dir "/dang/../keep")))))
+    (check "metadata above a link" (nth 3 (sys-lstat (cat dir "/dlink/in/.."))))
+    (check "separator after a link" (and (fx< (fd-open (cat dir "/dang/") 5 420) 0) (null (sys-stat (cat dir "/nowhere"))) (nth 3 (sys-lstat (cat dir "/dlink/")))))
+    (check "nothing else changed" (and (equal (read-file (cat dir "/keep")) "wrong") (sys-unlink (cat dir "/keep")) (equal (read-file (cat dir "/real/keep")) "keep")))))
+
+;; `dot` leads to `foo./bar`, a name that Win32 would shorten to `foo`. `..` after it must not reach `foo`. Only the
+;; stock program can create that name, so without it the link leads nowhere, and the answers are the same.
+(def- dotted-check ((dir str)) -> bool (!io !fs !try)
+  (let ((up (cat dir "/dot/..")) (victim (cat dir "/foo/victim")))
+    (sys-mkdir (cat dir "/foo"))
+    (write-file victim "V")
+    (check "calls above a dotted name" (and (null (sys-unlink (cat up "/victim"))) (fx= (fd-open (cat up "/victim") 2 0) -2) (null (sys-rename (cat up "/victim") (cat dir "/moved")))))
+    (sys-mkdir (cat up "/made"))
+    (check "the shorter name is untouched" (equal (sys-readdir-result (cat dir "/foo")) (list "victim")))))
+
+;; Read-only files can be replaced and unlinked, as in POSIX.
+(def- read-only-check ((dir str)) -> bool (!io !fs)
+  (let ((a (cat dir "/ro1")) (b (cat dir "/ro2")))
+    (check "read-only files" (and (pairp (sys-stat a)) (sys-rename a b) (null (sys-stat a)) (sys-unlink b) (null (sys-stat b))))))
+
+;; True when p itself is a link.
+(def- link-p ((p str)) -> bool !fs
+  (let ((st (sys-lstat p))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; A flush that Windows refuses is an error, never a silent success. The runner made `readonly`, whose
+;; attribute refuses the writable HANDLE that flushes through a read-only descriptor.
+(def- refused-flush-check ((dir str)) -> bool (!io !fs)
+  (let ((fd (fd-open (cat dir "/readonly") 0 0)))
+    (check "refused flush" (equal (list (fx>= fd 0) (fd-fsync fd) (fd-fdatasync fd) (fd-close fd)) (list t -13 -13 0)))))
+
+;; Exclusive creation and unlinking act on a link itself. The runner made the links described in
+;; pc_win64_fs_parity.aln, unless Windows refused it the right to.
+(def- link-check ((dir str)) -> bool (!io !fs !try)
+  (let* ((dang (cat dir "/dang")) (dlink (cat dir "/dlink")))
+    (if (not (and (link-p dang) (link-p dlink))) (progn (print "[SKIP] win64_dirty_cancel links: cannot create them") t)
+      (progn
+        (check "exclusive create on a dangling link" (and (fx= (fd-open dang 13 420) -17) (link-p dang) (null (sys-stat (cat dir "/nowhere")))))
+        (check "no-replace through a linked directory" (fx= (sys-rename-noreplace (cat dir "/real/keep") (cat dlink "/keep")) -17))
+        (check "unlink through a trailing slash" (and (null (sys-unlink (cat dlink "/"))) (link-p dlink)))
+        (check "no-replace keeps a dangling link" (fx= (sys-rename-noreplace (cat dir "/real/keep") dang) -17))
+        (check (cat "listing of a dangling link: " (format-sexp (sys-readdir-result dang))) (fx= (sys-readdir-result dang) -2))
+        (check "nested link" (link-p (cat dir "/deep")))
+        (check "unlink of links" (and (sys-unlink dang) (sys-unlink dlink) (null (sys-lstat dang)) (null (sys-lstat dlink))))
+        (check "link target survives" (equal (read-file (cat dir "/real/keep")) "keep"))))))
+
+;; Run one group of checks and add the text of a failure to `acc`, so that one run reports every group.
+(def- attempt ((acc str) (f any)) -> str (!io !fs !try !dyn)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) acc (cat acc (if (equal acc "") "" "; ") (at r 1)))))
+
 ;; All file checks in sequence, returning the number of bodies.
-(def- file-checks ((dir str)) -> i64 (!io !fs !try !dyn)
+(def- file-checks ((dir str) (links (? str))) -> i64 (!io !fs !try !dyn)
   (let* ((page (repeat-to "0123456789abcdef" 4096)) (big (repeat-to (all-bytes 255 nil) 1048576))
          (n (file-rounds dir (unicode-name) (list "" (sub page 0 4090) page (cat page "Z") big) 0))
-         (keep (cat dir "/reopen")))
-    (descriptor-check dir)
-    (error-check dir)
-    (closure-check dir)
-    (directory-check dir)
+         (keep (cat dir "/reopen"))
+         (e1 (attempt "" (lambda () (descriptor-check dir))))
+         (e2 (attempt e1 (lambda () (error-check dir))))
+         (e3 (attempt e2 (lambda () (closure-check dir))))
+         (e4 (attempt e3 (lambda () (directory-check dir))))
+         (e5 (attempt e4 (lambda () (extended-check dir))))
+         (e6 (attempt e5 (lambda () (dots-check dir))))
+         (e7 (if (null links) e6 (attempt e6 (lambda () (refused-flush-check links)))))
+         (e8 (if (null links) e7 (attempt e7 (lambda () (read-only-check links)))))
+         (e9 (if (null links) e8 (attempt e8 (lambda () (if (link-p (cat links "/deep")) (progn (foreign-check links) (dotted-check links)) t)))))
+         (all (if (null links) e9 (attempt e9 (lambda () (link-check links))))))
     (write-file keep "k")
     (reopen-loop keep 0 5000)
     (sys-unlink keep)
-    n))
+    (if (equal all "") n (error all))))
 
 ;; Run them on one actor. A monitor notice carries no message, so forward the text of a failure.
-(def- file-actor ((parent pid) (dir str)) (!io !fs !actors !try !dyn)
-  (let ((r (xa-try (lambda () (file-checks dir)))))
+(def- file-actor ((parent pid) (dir str) (links (? str))) (!io !fs !actors !try !dyn)
+  (let ((r (xa-try (lambda () (file-checks dir links)))))
     (send parent (list (if (eq (at r 0) 'ok) 'filed 'failed) (at r 1)))))
 
 ;; Small concurrent writers. Their replies need the same queue as every other slow call.
@@ -188,9 +301,9 @@
       (await-writers (fx- left 1) (fxor mask (fxshl 1 (nth 1 m)))))))
 
 ;; File work and pings share one scheduler. A blocking call on it would leave the ping count low.
-(def- run-files ((dir str)) -> i64 (!io !fs !actors !try !dyn)
+(def- run-files ((dir str) (links (? str))) -> i64 (!io !fs !actors !try !dyn)
   (let* ((me (self)) (peer (spawn pong nil)) (ping (spawn ping-until (list me peer 0)))
-         (worker (spawn file-actor (list me dir))) (_m (monitor worker)) (done (next "file checks" 120000)))
+         (worker (spawn file-actor (list me dir links))) (_m (monitor worker)) (done (next "file checks" 120000)))
     (check (cat "file checks: " (format-sexp done)) (equal done (list 'filed 5)))
     (check "file actor exit" (equal (next "file actor" 5000) (list 'down worker 'normal)))
     (spawn-writers me dir 0 24)
@@ -451,7 +564,7 @@
 (def xa-cli-main () -> i64 (!io !fs !actors !try !dyn)
   (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
     (cond
-      ((and (fx= n 2) (equal mode "files")) (run-files (nth 1 av)))
+      ((and (fx>= n 2) (fx<= n 3) (equal mode "files")) (run-files (nth 1 av) (if (fx= n 3) (nth 2 av) nil)))
       ((and (fx= n 2) (equal mode "cleanup")) (run-cleanup (nth 1 av)))
       ((and (fx= n 3) (equal mode "stall")) (run-stall (nth 1 av) (nth 2 av)))
       ((and (fx= n 1) (equal mode "stdin")) (run-stdin))
@@ -460,4 +573,4 @@
       ((and (fx= n 2) (equal mode "many")) (run-many (nth 1 av)))
       ((and (fx= n 1) (equal mode "nil")) (run-nil))
       ((and (fx= n 1) (equal mode "file")) (run-file-lines))
-      (t (error "win64_dirty_cancel: expected -- files|cleanup|many <dir>, stall <dir> <release-file>, or stdin|message|limit|nil|file")))))
+      (t (error "win64_dirty_cancel: expected -- files <dir> [<links>], cleanup|many <dir>, stall <dir> <release-file>, or stdin|message|limit|nil|file")))))

@@ -626,60 +626,70 @@ tailcall \"rt_b_cons\" sz l3)))"))
 (def- xa-acr-win-dio-path-abi ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_dio_query\" ((path val) (op i64)) -> (val) (call-void \"rt_w1s_chk_cap\" 2) (if (!=
-op 12) (call-void \"rt_w1s_str_check_no_nul\" path)) (let* ((job i64 (ptr->i64 (alloca 128))) (rc i64 (
-call \"rt_acr_win_dio_job\" job op path (nil) 0 0 0))) (if (or (== op 5) (== op 10)) (progn (if (or (== rc
--2) (== rc -20) (== rc -36)) (ret (nil))) (if (== rc 0) (ret (call \"rt_acr_win_dio_box_stat\" job))))) (
-if (!= rc 0) (progn (if (!= op 13) (call-void \"rt_w1s_io_err\")) (ret (nil)))) (ret (call
+op 12) (call-void \"rt_w1s_str_check_no_nul\" path)) (let* ((job i64 (ptr->i64 (alloca 128))) (rc i64
+(call \"rt_acr_win_dio_job\" job op path (nil) 0 0 0))) (if (or (== op 5) (== op 10)) (progn (if (or (==
+rc -2) (== rc -20) (== rc -36)) (ret (nil))) (if (== rc 0) (ret (call \"rt_acr_win_dio_box_stat\"
+job))))) (if (!= rc 0) (progn (if (!= op 13) (call-void \"rt_w1s_io_err\")) (ret (nil)))) (ret (call
 \"rt_acr_win_dio_result\" job op)))) (routine \"rt_acr_io_read_file\" ((path val)) -> (val) (tailcall
 \"rt_acr_win_dio_query\" path 1)) (routine \"rt_acr_io_sys_stat\" ((path val)) -> (val) (tailcall
 \"rt_acr_win_dio_query\" path 5)) (routine \"rt_acr_io_sys_lstat\" ((path val)) -> (val) (tailcall
 \"rt_acr_win_dio_query\" path 10)) (routine \"rt_acr_io_sys_getcwd\" () -> (val) (tailcall
 \"rt_acr_win_dio_query\" (nil) 12)) (routine \"rt_acr_io_sys_readdir\" ((path val)) -> (val) (tailcall
-\"rt_acr_win_dio_query\" path 13)) (routine \"rt_acr_win_dio_mutate\" ((path val) (arg val) (op i64)) -> (
-val) (call-void \"rt_w1s_chk_cap\" 4) (call-void \"rt_w1s_str_check_no_nul\" path) (if (== op 7) (
-call-void \"rt_w1s_str_check_no_nul\" arg)) (let ((job i64 (ptr->i64 (alloca 128))) (n i64 0)) (if (<= op
-4) (progn (if (!= (and (val->i64 arg) 7) 2) (progn (call-void \"rt_err_not_str\") (ret (nil)))) (set! n (
-load i64 (i64->ptr (- (val->i64 arg) 2)) 8)))) (let ((rc i64 (call \"rt_acr_win_dio_job\" job op path arg
-0 n 0))) (if (or (== rc 0) (and (== op 6) (== rc -17))) (ret (true))) (if (<= op 4) (call-void
-\"rt_w1s_io_err\")) (ret (nil))))) (routine \"rt_acr_io_write_file\" ((path val) (s val)) -> (val) (
-tailcall \"rt_acr_win_dio_mutate\" path s 2)) (routine \"rt_acr_io_append_file\" ((path val) (s val)) -> (
-val) (tailcall \"rt_acr_win_dio_mutate\" path s 3)) (routine \"rt_acr_io_bytes_write_file\" ((s val) (path
-val) (mode val)) -> (val) (call-void \"rt_w1s_chk_cap\" 4) (call-void \"rt_w1s_str_check_no_nul\" path) (
-if (!= (and (val->i64 s) 7) 2) (progn (call-void \"rt_err_not_str\") (ret (nil)))) (if (!= (and (val->i64
-mode) 7) 0) (progn (call-void \"rt_prim_oob\") (ret (nil)))) (tailcall \"rt_acr_win_dio_mutate\" path s 4)
-) (routine \"rt_acr_io_sys_mkdir\" ((path val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" path (nil) 6)
-) (routine \"rt_acr_io_sys_rename\" ((src val) (dst val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" src
-dst 7)) (routine \"rt_acr_io_sys_unlink\" ((path val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" path (
-nil) 8))"))
+\"rt_acr_win_dio_query\" path 13)) (routine \"rt_acr_io_sys_readdir_result\" ((path val)) -> (val)
+(call-void \"rt_w1s_chk_cap\" 2) (if (!= (and (val->i64 path) 7) 2) (progn (call-void \"rt_err_not_str\")
+(ret (nil)))) (if (!= (call \"rt_w1s_str_has_nul\" path) 0) (ret (fix-word (shl -22 3)))) (let* ((job i64
+(ptr->i64 (alloca 128))) (rc i64 (call \"rt_acr_win_dio_job\" job 13 path (nil) 0 0 0))) (if (!= rc 0)
+(ret (fix-word (shl rc 3)))) (ret (call \"rt_acr_win_dio_result\" job 13)))) (routine
+\"rt_acr_io_sys_rename_noreplace\" ((src val) (dst val)) -> (val) (call-void \"rt_w1s_chk_cap\" 4)
+(call-void \"rt_w1s_str_check_no_nul\" src) (call-void \"rt_w1s_str_check_no_nul\" dst) (let ((job i64
+(ptr->i64 (alloca 128)))) (ret (fix-word (shl (call \"rt_acr_win_dio_job\" job 7 src dst 0 0 1) 3)))))
+(routine \"rt_acr_win_dio_mutate\" ((path val) (arg val) (op i64)) -> (val) (call-void \"rt_w1s_chk_cap\"
+4) (call-void \"rt_w1s_str_check_no_nul\" path) (if (== op 7) (call-void \"rt_w1s_str_check_no_nul\"
+arg)) (let ((job i64 (ptr->i64 (alloca 128))) (n i64 0)) (if (<= op 4) (progn (if (!= (and (val->i64 arg)
+7) 2) (progn (call-void \"rt_err_not_str\") (ret (nil)))) (set! n (load i64 (i64->ptr (- (val->i64 arg)
+2)) 8)))) (let ((rc i64 (call \"rt_acr_win_dio_job\" job op path arg 0 n 0))) (if (or (== rc 0) (and (==
+op 6) (== rc -17))) (ret (true))) (if (<= op 4) (call-void \"rt_w1s_io_err\")) (ret (nil))))) (routine
+\"rt_acr_io_write_file\" ((path val) (s val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" path s 2))
+(routine \"rt_acr_io_append_file\" ((path val) (s val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" path
+s 3)) (routine \"rt_acr_io_bytes_write_file\" ((s val) (path val) (mode val)) -> (val) (call-void
+\"rt_w1s_chk_cap\" 4) (call-void \"rt_w1s_str_check_no_nul\" path) (if (!= (and (val->i64 s) 7) 2) (progn
+(call-void \"rt_err_not_str\") (ret (nil)))) (if (!= (and (val->i64 mode) 7) 0) (progn (call-void
+\"rt_prim_oob\") (ret (nil)))) (tailcall \"rt_acr_win_dio_mutate\" path s 4)) (routine
+\"rt_acr_io_sys_mkdir\" ((path val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" path (nil) 6)) (routine
+\"rt_acr_io_sys_rename\" ((src val) (dst val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" src dst 7))
+(routine \"rt_acr_io_sys_unlink\" ((path val)) -> (val) (tailcall \"rt_acr_win_dio_mutate\" path (nil)
+8))"))
 
-;; Win64 accepts access, create, truncate and append only. Validate flags and mode before
+;; Win64 accepts access, create, exclusive, truncate and append only. Validate flags and mode before
 ;; path submission. Open/close/sync use negative errno, not nil, for ordinary failure.
 (def- xa-acr-win-dio-fd-abi ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_io_fd_open\" ((path val) (flags val) (mode val)) -> (val) (call-void \"rt_w1s_chk_cap\"
-4) (call-void \"rt_w1s_str_check_no_nul\" path) (if (!= (and (or (val->i64 flags) (val->i64 mode)) 7) 0) (
-progn (call-void \"rt_err_not_num\") (ret (nil)))) (let ((af i64 (sar (val->i64 flags) 3)) (job i64 (
-ptr->i64 (alloca 128)))) (if (or (== (and af 3) 3) (u> (sar (val->i64 mode) 3) 4095)) (ret (fix-word (shl
--22 3)))) (if (!= (and af -56) 0) (ret (fix-word (shl -38 3)))) (let ((rc i64 (call \"rt_acr_win_dio_job\"
-job 26 path (nil) 0 0 af))) (ret (fix-word (shl (if (== rc 0) (load i64 (i64->ptr job) 56) rc) 3)))))) (
-routine \"rt_acr_win_dio_control\" ((fd val) (op i64)) -> (val) (call-void \"rt_w1s_chk_cap\" 4) (if (!= (
-and (val->i64 fd) 7) 0) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (let* ((job i64 (ptr->i64 (
-alloca 128))) (id i64 (sar (val->i64 fd) 3)) (rc i64 (call \"rt_acr_win_dio_job\" job op (nil) (nil) 0 0
-id))) (ret (fix-word (shl rc 3))))) (routine \"rt_acr_io_fd_close\" ((fd val)) -> (val) (tailcall
-\"rt_acr_win_dio_control\" fd 27)) (routine \"rt_acr_io_fd_fdatasync\" ((fd val)) -> (val) (tailcall
-\"rt_acr_win_dio_control\" fd 24)) (routine \"rt_acr_io_sys_fd_read_bytes\" ((fd val) (nv val)) -> (val) (
-let ((id i64 (call \"rt_val_to_raw_i64\" fd)) (n i64 (call \"rt_val_to_raw_i64\" nv)) (job i64 (ptr->i64 (
-alloca 128)))) (call-void \"rt_w1s_chk_cap\" (if (u<= id 2) 1 3)) (if (u> n 268435456) (progn (call-void
-\"rt_prim_oob\") (ret (nil)))) (if (!= (call \"rt_acr_win_dio_job\" job 28 (nil) (nil) 0 n id) 0) (progn (
-call-void \"rt_w1s_io_err\") (ret (nil)))) (ret (call \"rt_acr_win_dio_result\" job 28)))) (routine
+4) (call-void \"rt_w1s_str_check_no_nul\" path) (if (!= (and (or (val->i64 flags) (val->i64 mode)) 7) 0)
+(progn (call-void \"rt_err_not_num\") (ret (nil)))) (let ((af i64 (sar (val->i64 flags) 3)) (job i64
+(ptr->i64 (alloca 128)))) (if (or (== (and af 3) 3) (u> (sar (val->i64 mode) 3) 4095)) (ret (fix-word
+(shl -22 3)))) (if (!= (and af -64) 0) (ret (fix-word (shl -38 3)))) (let ((rc i64 (call
+\"rt_acr_win_dio_job\" job 26 path (nil) 0 0 af))) (ret (fix-word (shl (if (== rc 0) (load i64 (i64->ptr
+job) 56) rc) 3)))))) (routine \"rt_acr_win_dio_control\" ((fd val) (op i64)) -> (val) (call-void
+\"rt_w1s_chk_cap\" 4) (if (!= (and (val->i64 fd) 7) 0) (progn (call-void \"rt_err_not_num\") (ret
+(nil)))) (let* ((job i64 (ptr->i64 (alloca 128))) (id i64 (sar (val->i64 fd) 3)) (rc i64 (call
+\"rt_acr_win_dio_job\" job op (nil) (nil) 0 0 id))) (ret (fix-word (shl rc 3))))) (routine
+\"rt_acr_io_fd_close\" ((fd val)) -> (val) (tailcall \"rt_acr_win_dio_control\" fd 27)) (routine
+\"rt_acr_io_fd_fdatasync\" ((fd val)) -> (val) (tailcall \"rt_acr_win_dio_control\" fd 24)) (routine
+\"rt_acr_io_fd_fsync\" ((fd val)) -> (val) (tailcall \"rt_acr_win_dio_control\" fd 24)) (routine
+\"rt_acr_io_sys_fd_read_bytes\" ((fd val) (nv val)) -> (val) (let ((id i64 (call \"rt_val_to_raw_i64\"
+fd)) (n i64 (call \"rt_val_to_raw_i64\" nv)) (job i64 (ptr->i64 (alloca 128)))) (call-void
+\"rt_w1s_chk_cap\" (if (u<= id 2) 1 3)) (if (u> n 268435456) (progn (call-void \"rt_prim_oob\") (ret
+(nil)))) (if (!= (call \"rt_acr_win_dio_job\" job 28 (nil) (nil) 0 n id) 0) (progn (call-void
+\"rt_w1s_io_err\") (ret (nil)))) (ret (call \"rt_acr_win_dio_result\" job 28)))) (routine
 \"rt_acr_io_sys_fd_write_bytes\" ((fd val) (buf val) (offv val) (nv val)) -> (val) (let ((id i64 (call
 \"rt_val_to_raw_i64\" fd)) (off i64 (call \"rt_val_to_raw_i64\" offv)) (n i64 (call \"rt_val_to_raw_i64\"
-nv)) (job i64 (ptr->i64 (alloca 128)))) (call-void \"rt_w1s_chk_cap\" (if (u<= id 2) 1 5)) (let* ((w i64 (
-val->i64 buf)) (tag i64 (and w 7)) (base i64 (and w -8))) (if (!= tag 2) (if (or (!= tag 5) (!= (and (load
-i64 (i64->ptr base) 0) 248) 248)) (progn (call-void \"rt_err_type\") (ret (nil))))) (let ((size i64 (load
-i64 (i64->ptr base) 8))) (if (or (u> off size) (u> n (- size off))) (progn (call-void \"rt_prim_oob\") (
-ret (nil)))))) (if (!= (call \"rt_acr_win_dio_job\" job 29 (nil) buf off n id) 0) (progn (call-void
-\"rt_w1s_io_err\") (ret (nil)))) (tailcall \"rt_i64_to_val\" n)))"))
+nv)) (job i64 (ptr->i64 (alloca 128)))) (call-void \"rt_w1s_chk_cap\" (if (u<= id 2) 1 5)) (let* ((w i64
+(val->i64 buf)) (tag i64 (and w 7)) (base i64 (and w -8))) (if (!= tag 2) (if (or (!= tag 5) (!= (and
+(load i64 (i64->ptr base) 0) 248) 248)) (progn (call-void \"rt_err_type\") (ret (nil))))) (let ((size i64
+(load i64 (i64->ptr base) 8))) (if (or (u> off size) (u> n (- size off))) (progn (call-void
+\"rt_prim_oob\") (ret (nil)))))) (if (!= (call \"rt_acr_win_dio_job\" job 29 (nil) buf off n id) 0)
+(progn (call-void \"rt_w1s_io_err\") (ret (nil)))) (tailcall \"rt_i64_to_val\" n)))"))
 
 ;; Match the stock argc/argv and specialized string entry ABIs. Format each argument on
 ;; the actor into one linear-time native buffer and submit one serialized op-29 write.
@@ -738,7 +748,8 @@ ret (call \"rt_acr_win_dio_result\" job 14))))"))
     ("sys_stat" . 1) ("sys_mkdir" . 1) ("sys_rename" . 2) ("sys_unlink" . 1)
     ("sys_lstat" . 1) ("sys_getcwd" . 0) ("sys_readdir" . 1) ("fd_fdatasync" . 1)
     ("fd_open" . 3) ("fd_close" . 1) ("sys_fd_read_bytes" . 2) ("sys_fd_write_bytes" . 4)
-    ("write_stdout" . 1) ("read_line" . 0)))
+    ("write_stdout" . 1) ("read_line" . 0)
+    ("sys_readdir_result" . 1) ("sys_rename_noreplace" . 2) ("fd_fsync" . 1)))
 
 ;; Keep the lane words aligned through the last native wake, separately from closure data.
 ;; Layout: +0..+63 state, +64..+127 slow lane, +128..+191 fast lane, +192..+255 stdout slot,
@@ -785,7 +796,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_expired:i:i rt_acr_win_dio_admit:i:i rt_acr_win_dio_register:i: rt_acr_win_dio_attach:iii:i "
       "rt_acr_win_dio_detach:iii:i rt_acr_win_dio_wait:iii: rt_acr_win_dio_submit:iii:i rt_acr_win_dio_complete:ii: "
       "rt_acr_win_dio_worker:i: rt_acr_win_dio_errno::i rt_acr_win_dio_bool:i:i rt_acr_win_dio_close:ii:i "
-      "rt_acr_win_dio_disk:i:i rt_acr_win_dio_stat:iii:i rt_acr_win_dio_metadata:iii:i rt_acr_win_dio_read:iiii:i "
+      "rt_acr_win_dio_disk:i:i rt_acr_win_dio_metadata:iii:i rt_acr_win_dio_read:iiii:i "
       "rt_acr_win_dio_write:iii:i rt_acr_win_dio_std:iii:i rt_acr_win_dio_open:iiii:i rt_acr_win_dio_fd:ii:i "
       "rt_acr_win_dio_utf8:iii:i rt_acr_win_dio_cwd:i:i rt_acr_win_dio_read1:ii:i rt_acr_win_dio_rl_grow:ii:i "
       "rt_acr_win_dio_rl_loop:ii:i rt_acr_win_dio_stdin:i:i rt_acr_win_dio_name:ii:i rt_acr_win_dio_dir:ii:i "
@@ -793,6 +804,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_copy:ivii:i rt_acr_win_dio_job:iivviii:i rt_acr_win_dio_unpack:ii:v rt_acr_win_dio_bytes:ii:v "
       "rt_acr_win_dio_result:ii:v rt_acr_win_dio_box_stat:i:v rt_acr_win_dio_query:vi:v rt_acr_io_read_file:v:v "
       "rt_acr_io_sys_stat:v:v rt_acr_io_sys_lstat:v:v rt_acr_io_sys_getcwd::v rt_acr_io_sys_readdir:v:v "
+      "rt_acr_io_sys_readdir_result:v:v rt_acr_io_sys_rename_noreplace:vv:v rt_acr_io_fd_fsync:v:v "
       "rt_acr_win_dio_mutate:vvi:v rt_acr_io_write_file:vv:v rt_acr_io_append_file:vv:v rt_acr_io_bytes_write_file:vvv:v "
       "rt_acr_io_sys_mkdir:v:v rt_acr_io_sys_rename:vv:v rt_acr_io_sys_unlink:v:v rt_acr_io_fd_open:vvv:v "
       "rt_acr_win_dio_control:vi:v rt_acr_io_fd_close:v:v rt_acr_io_fd_fdatasync:v:v rt_acr_io_sys_fd_read_bytes:vv:v "
