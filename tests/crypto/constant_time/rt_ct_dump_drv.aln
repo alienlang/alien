@@ -1,0 +1,86 @@
+;;; tests/crypto/constant_time/rt_ct_dump_drv.aln -- test-only driver appended to build/xa_compiler_all.aln by rt_ct_taint_test.aln
+;;;
+;;; `--call ct-rt-dump-cli -- <target> <-O1|-O2> <out.airdump> <routine>...` writes the AIR-L and post-RA MIR of the named
+;;; runtime routines and everything they call, in the format of `alien-ir-verify --air-file ... --ct-rt`. The shipped
+;;; `xa-air-rt-w1d-zc-dump-mir-cli` has a fixed root list; this one takes the roots, and defines the hardware leaves the
+;;; target lacks a stub for (their machine code is audited by --ct-leaf), so the portable path beside each is analyzed.
+
+;; Append the routine forms of stubs whose name is not defined in forms.
+(def- ct-rt-add-stubs (forms stubs defined)
+  (cond
+    ((null stubs) forms)
+    ((has defined (nth 1 (car stubs))) (ct-rt-add-stubs forms (cdr stubs) defined))
+    (t (ct-rt-add-stubs (xa-append-fast forms (list (car stubs))) (cdr stubs) defined))))
+
+;; Map of the routine names defined by forms.
+(def- ct-rt-defined (forms acc)
+  (cond
+    ((null forms) acc)
+    ((and (pairp (car forms)) (pairp (cdr (car forms))) (stringp (nth 1 (car forms))))
+     (ct-rt-defined (cdr forms) (put acc (nth 1 (car forms)) t)))
+    (t (ct-rt-defined (cdr forms) acc))))
+
+;; Leaves the verifier has an audited summary for: they must stay external, a module definition is rejected.
+(def- ct-rt-summarized-p (name)
+  (not (null (member name '("rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw" "rt_aead_aes128_gcm_hw"
+                            "rt_aead_aes256_gcm_hw" "rt_aead_aes128_gcm_fast_hw" "rt_aead_aes256_gcm_fast_hw"
+                            "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_chacha20_block_hw"
+                            "rt_aead_chacha20_xor_hw" "rt_sha256_blocks_shani")))))
+
+;; Lowered functions without the summarized leaves.
+(def- ct-rt-keep (fns acc)
+  (cond ((null fns) (reverse acc))
+        ((ct-rt-summarized-p (str (xa-air-fn-name (car fns)))) (ct-rt-keep (cdr fns) acc))
+        (t (ct-rt-keep (cdr fns) (cons (car fns) acc)))))
+
+;; Map of every i64 stub that a dump may define (value t; the one stub without a result is 'void).
+(def- ct-rt-stub-names (stubs acc)
+  (if (null stubs) acc
+    (ct-rt-stub-names (cdr stubs) (if (ct-rt-summarized-p (nth 1 (car stubs))) acc (put acc (nth 1 (car stubs)) t)))))
+
+;; Callee of the instruction line s[i, e) when it is `(call.rt (sym <stub>) ...` or `(call (sym <stub>) ...` at k, else nil.
+(def- ct-rt-callee (s k e names)
+  (let* ((p (string-find s "(sym " k)) (q (if (< p 0) -1 (string-find s ")" p))))
+    (if (or (< p 0) (> q e) (< q 0)) nil
+      (let ((nm (sub s (+ p 5) q))) (if (has names nm) nm nil)))))
+
+;; Text of one AIR-L line with a call to a stub written as a plain call, its i64 result bound even when unused: the
+;; verifier treats every `call.rt` as a safepoint and checks the result count of a defined callee.
+(def- ct-rt-line (s i e names n)
+  (let* ((k (string-find s "(call" i)) (nm (if (or (< k 0) (>= k e)) nil (ct-rt-callee s k e names))))
+    (if (null nm) (sub s i e)
+      (let ((body (cat "(call (sym " nm (sub s (string-find s ")" k) e))))
+        (if (and (= k (+ i 6)) (not (eq (get names nm) 'void))) (cat "      (= (ctv_" (str n) " i64) " body ")") (cat (sub s i k) body))))))
+
+;; Rewrite every line of the module text s from i on.
+(def- ct-rt-rewrite (s i names n acc)
+  (if (>= i (len s)) (bytes-concat (reverse acc))
+    (let* ((k (string-find s "\n" i)) (e (if (< k 0) (len s) k)))
+      (ct-rt-rewrite s (+ e 1) names (+ n 1) (cons "\n" (cons (ct-rt-line s i e names n) acc))))))
+
+;; Entry point (see the header).
+(def ct-rt-dump-cli () (!io !fs-rw !try)
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (o2-p (equal (cadr args) "-O2")) (out-path (nth 2 args)) (roots (cdr (cdr (cdr args))))
+         (td (xa-tgt-lookup (car args)))
+         (_t (if (or (null td) (null roots)) (error "ct-rt-dump: unknown target or no routine") t))
+         (forms0 (xa-air-rt-full-merged-forms-for td))
+         (stubs (xa-append-fast (xa-air-rt-w1d-aead-nonx64-stubs) (xa-air-rt-w1d-modexp-nonx64-stubs)))
+         (forms (ct-rt-add-stubs forms0 stubs (ct-rt-defined forms0 (map))))
+         (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
+         (lmap (xa-air-rt-add-tramp-lbls (nth 4 maps)))
+         (vis (xa-air-rt-raw-worklist-indexed roots (map) (nth 1 maps) (nth 0 maps) td (xa-air-rt-bclo-table) nil))
+         (dr (xa-air-rt-split-mod-items (xa-air-rt-raw-filter-forms forms vis nil) nil nil))
+         (fns (ct-rt-keep (xa-air-l-fix-effects-opts (xa-air-rt-lower-routines (cdr dr) td (nth 2 maps)) t) nil))
+         (lmod0 (xa-air-mk-mod "xa_rt_ct" (xa-air-rt-raw-live-data (car dr) vis nil) fns (list "privileged")))
+         (lmodr (if o2-p (xa-air-opt-l-mod lmod0) (xa-air-ok lmod0)))
+         (lmod (if (xa-air-err-p lmodr) (error (cat "ct-rt-dump opt: " (str (cdr lmodr)))) (cdr lmodr)))
+         (cmod0 (if o2-p (xa-cmod-set-o2 (xa-cmod-new) (list t nil nil nil)) (xa-cmod-new)))
+         (cmod (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0))
+         (dm (xa-be-x64-build-data-map-loop (xa-air-mod-data lmod) (map)))
+         (lfuncs (xa-air-mod-funcs lmod)) (x64-p (xa-tgt-x64-p td))
+         (root (if x64-p (xa-be-x64-mir-dump-root) (xa-be-a64-mir-dump-root)))
+         (smir (if x64-p (xa-dump-air-mir-fns-loop lfuncs lmap dm cmod nil nil (cons "(\n" nil))
+                 (xa-dump-air-a64-fns-loop lfuncs lmap dm cmod (xa-air-ra-target-a64) (map) nil (cons "(\n" nil)))))
+    (xa-dump-air-a64-write out-path (list (xa-cat5 "(" root " \"rt-ct\"" "\nnil\n" "") (ct-rt-rewrite (xa-air-print-mod lmod) 0 (ct-rt-stub-names stubs (put (map) "rt_sha1_blocks_shani" 'void)) 0 nil) "\n" smir ")\n"))
+    0))

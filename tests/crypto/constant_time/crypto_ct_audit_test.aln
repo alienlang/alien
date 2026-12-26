@@ -5,7 +5,8 @@
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/crypto_ct_audit_test.aln
 ;;; Verifies every audited secret-handling production function (including regressions for real CT bugs fixed in
 ;;; ed-expand-seed, acr_tls_crypto/ed-expand-secret, chacha20-poly1305-seal-span, crypto_hpke AES-128/256-GCM/GHASH,
-;;; and bech32 secret-key encoding) plus negative leak-detection controls (including Argon2d data-dependent addressing
+;;; and bech32 secret-key encoding), every `;; ct-check:` annotation in lib/ (crypto_wl, crypto_wl_ecc and the mobile
+;;; database sealing keys), plus negative leak-detection controls (including Argon2d data-dependent addressing
 ;;; vs Argon2i / Argon2id pass-0 data-independent steps) on both x86-64 and AArch64 at -O1 and -O2.
 
 (import sh :as sh)
@@ -326,7 +327,7 @@
        "           (print (dsa/ct-dsa-times-ch v256 v1024)) (print (dsa/ct-dsa-round-t v256))\n"
        "           (print (dsa/neg-dsa-diff-early k32 k32 0)) 0)))\n"))
 
-;; Positive CT-clean specs for fixture 2 (35 specs across Ed25519, TLS, ChaCha20, SHA-512, P-256, ML-KEM, ML-DSA).
+;; Positive CT-clean specs for fixture 2 (42 specs across Ed25519, TLS, ChaCha20, SHA-512, P-256, ML-KEM, ML-DSA).
 (def- f2-pass-specs () -> (list str)
   (list "crypto/ed25519-public-key:0s"
         "crypto/ed25519-sign:0s,1s"
@@ -340,6 +341,12 @@
         "crypto/hkdf-sha512:0s,1s"
         "crypto/ct-cc-seal-span1:0s,3s"
         "crypto/ct-cc-open-span:0s"
+        "crypto/chacha20-poly1305-seal:0s,3s"
+        "crypto/chacha20-poly1305-open:0s"
+        "crypto/chacha20-xor:0s,3s"
+        "crypto/ct-eq:0s,1s"
+        "crypto/hkdf-sha256:0s,1s"
+        "crypto/hkdf-expand-label:0s"
         "crypto_p256/ct-p256-limbs-be32:0x,1x,2x,3x,4x"
         "crypto_p256/ct-p256-fe-to-bytes:0x,1x,2x,3x,4x"
         "crypto_p256/ct-p256-fe-canon:0x,1x,2x,3x,4x"
@@ -362,7 +369,8 @@
         "crypto_mldsa/ct-dsa-state-probe:0[[8.7.2.60.120.524288.261888.75.64.3.20.4]Vnnnss]"
         "crypto_mldsa/ct-dsa-ct-diff:0s,1s"
         "crypto_mldsa/ct-dsa-times-ch:0n,1n"
-        "crypto_mldsa/ct-dsa-round-t:0n"))
+        "crypto_mldsa/ct-dsa-round-t:0n"
+        "crypto_mldsa/hints:0n,1n,2n"))
 
 ;; Negative leak-detection controls for fixture 2 (4 controls: spec + required diagnostic needle).
 (def- f2-findings () -> (list (list str))
@@ -490,6 +498,24 @@
             (print (cat "[FAIL] " (string-join (reverse f2) "; "))))
           f2)))))
 
+;; Library files that carry `;; ct-check:` annotations, sorted (the pattern skips prose about the marker).
+(def- annotated-files () -> (list str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" "LC_ALL=C grep -rlE '^ *;; ct-check: [0-9]' --include='*.aln' lib | sort") nil)))
+    (if (fx= (at r 0) 0) (s/split-lines (s/trim (at r 1))) nil)))
+
+;; Require every annotated definition of each file to pass --ct-check-all on one target; returns failure labels.
+(def- check-annotated ((ivf str) (comp str) (arch str) (files (list str)) (fails (list str))) -> (list str) (!io !exec)
+  (if (null files)
+    fails
+    (let* ((f (car files))
+           (r (sh/exec-cmd (list ivf "--compiler" comp "--arch" arch "--lib-dir" "lib" "--file" f "--ct-check-all") nil))
+           (out (cat (at r 1) (at r 2)))
+           (ok (and (fx= (at r 0) 0) (s/contains out "CT-CHECK SUMMARY PASS") (not (s/contains out "CT-CHECK FAIL"))))
+           (label (cat "annotated " f " (" arch ") --ct-check-all")))
+      (progn
+        (print (if ok (cat "[PASS] " label) (cat "[FAIL] " label "\n" out)))
+        (check-annotated ivf comp arch (cdr files) (if ok fails (cons label fails)))))))
+
 ;; Run both fixtures on both x86-64 and AArch64 in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let ((ivf (sh/realpath-existing "build/alien-ir-verify"))
@@ -517,6 +543,9 @@
                   (r2x (run-fixture ivf comp p2 "Ed25519/TLS/ChaCha20/P-256/ML-KEM/ML-DSA" (f2-pass-specs) (f2-findings) ex2 nil))
                   (r2a (run-fixture ivf comp p2 "Ed25519/TLS/ChaCha20/P-256/ML-KEM/ML-DSA" (f2-pass-specs) (f2-findings) ex2 t))
                   (gcm-res (check-aes-gcm-open-structure))
+                  (af (annotated-files))
+                  (an-res (if (null af) (list "no annotated library file found")
+                            (check-annotated ivf comp "aarch64" af (check-annotated ivf comp "x86-64" af nil))))
                   (alien (sh/realpath-existing "build/alien"))
                   (sf-res (if (or (null alien) (not (sh/safe-exe-p alien)))
                             (let ((msg "sign-finish 4-way zero-mask check failed: build/alien not found"))
@@ -527,8 +556,8 @@
                                 (let ((msg (cat "sign-finish 4-way zero-mask check failed: rc=" (str (at r 0))
                                                 " out=" (at r 1) " err=" (at r 2))))
                                   (progn (print (cat "[FAIL] " msg)) (list msg)))))))
-                  (fails (append gcm-res (append sf-res (append (car r1x) (append (car r1a) (append (car r2x) (car r2a)))))))
-                  (tot (fx+ (cdr r1x) (fx+ (cdr r1a) (fx+ (cdr r2x) (cdr r2a))))))
+                  (fails (append gcm-res (append an-res (append sf-res (append (car r1x) (append (car r1a) (append (car r2x) (car r2a))))))))
+                  (tot (fx+ (fx* 2 (len af)) (fx+ (cdr r1x) (fx+ (cdr r1a) (fx+ (cdr r2x) (cdr r2a)))))))
              (if (null fails)
                (progn (print (cat "CRYPTO_CT_AUDIT_PASSED " (str tot) " checks")) 0)
                1))))))))
