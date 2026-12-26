@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Linux skips redundant byte-vector zero fills on fresh slabs and untouched startup nursery spans without
+  lowering the regular-thread large-object threshold. Exclusive large byte vectors can freeze short prefixes
+  in place; parallel graph transfers charge the resulting strings by logical size. Tradeoff: sparse zero vectors
+  of `12 MiB` and up keep only touched pages resident, but writing one densely now takes its page faults at first
+  touch instead of in one batch. Buffers the compiler proves are overwritten first still populate up front.
 - **Context-parallel training:** Reduce modeled peak VRAM with phase-scoped BF16/F32 ring
   buffers, O(L) backward/optimizer wiring, and fail-closed session invalidation when an SHM CP
   phase or lean-step rollback cannot confirm quiescence. The CPU certificate exercises static and

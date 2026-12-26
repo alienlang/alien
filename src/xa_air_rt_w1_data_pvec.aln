@@ -1105,6 +1105,7 @@
 
     (routine "rt_b_u8_vec_len" len 248 "rt_w1d_err_not_u8v_val")
 
+    ;; Keep existing nursery/LOS allocation policy; omit zero stores only with a fresh backing witness.
     (parse-s "rt_w1d_u8_vec_make_slow" ((n i64) (init val)) (val) nil
       "(routine \"rt_w1d_u8_vec_make_slow\" ((n i64) (init val)) -> (val)
       (if (== (tc-load sandbox) 2) (call-void \"rt_w1d_sb_charge\" (+ (shr n 3) 1))) (let*
@@ -1117,7 +1118,9 @@
       (impl (wasm32 (progn))
         (portable
           (if (and (u>= totb 65536) (or (u>= totb 12582912) (== (tc-load non-main) 2)))
-            (let ((sr i64 (call \"rt_w1s_worker_slab_alloc\" totb 248 n)))
+            (let* ((sub i64 248) (sr i64 0))
+              (impl (linux-kernel (if (and (== (zext i64 bv) 0) (not uninit)) (set! sub 504))) (portable (progn)))
+              (set! sr (call \"rt_w1s_worker_slab_alloc\" totb sub n))
               (set! p (and sr -2)) (set! fresh (and sr 1))
               (if (and (!= p 0) (== fresh 0)) (set! uninit (== 0 1)))))))
       (if (== p 0)
@@ -1134,7 +1137,9 @@
       (if (!= pad 0) (let ((fp ptr (i64->ptr p0))) (store i64 fp 0 (or (shl pad 8) 248)) (store i64 fp 8 0)))
       (store i64 (i64->ptr p) 0 (or (shl totb 8) 248)) (store i64 (i64->ptr p) 8 n)
       (if (!= ep 0) (store i64 (i64->ptr p) base ep))
-      (if (!= tail 0) (let ((tp ptr (i64->ptr (+ p totb)))) (store i64 tp 0 (or (shl tail 8) 248)) (store i64 tp 8 0))))))
+      (if (!= tail 0) (let ((tp ptr (i64->ptr (+ p totb)))) (store i64 tp 0 (or (shl tail 8) 248)) (store i64 tp 8 0)))
+      (impl (linux-kernel (impl (static (if (and (u>= n 2097152) (== (zext i64 bv) 0) (not uninit))
+        (set! fresh (call \"rt_w1s_nursery_fresh_zero\" p0)))) (portable (progn)))) (portable (progn))))))
       (impl (wasm32 (progn)) (portable (if (and (!= fresh 0) (or uninit (== (zext i64 bv) 0))) (ret (i64->val (or p 5))))))
       (if (> n 0) (progn (store i64 (i64->ptr p) (- base 8) 0) (if (not uninit)
       (impl
@@ -1145,6 +1150,7 @@
                     (if (>= nw 24) (tailcall \"rt_w1x_fill64\" dp nw w64 (i64->val (or p 5)))) (memset dp bv n)))))))
       (ret (i64->val (or p 5)))))")
 
+    ;; Validate a byte initializer and use the aligned nursery bump path when the vector fits.
     (routine "rt_b_u8_vec_make" ((n_v val) (init val)) -> (val)
       (attrs noguard)
       (let ((wn i64 (val->i64 n_v)))
@@ -1171,6 +1177,10 @@
                     (if (!= pad 0) (let ((fp ptr (i64->ptr cur0))) (store i64 fp 0 (or (shl pad 8) 248)) (store i64 fp 8 0)))
                     (let ((pp ptr (i64->ptr cur)))
                       (store i64 pp 0 (or (shl totb 8) 248)) (store i64 pp 8 n)
+                      (impl (linux-kernel (impl (static
+                        (if (and (u>= n 2097152) (== bv 0) (not uninit)
+                                 (!= (call "rt_w1s_nursery_fresh_zero" cur0) 0))
+                          (ret (i64->val (or cur 5))))) (portable (progn)))) (portable (progn)))
                       (if (> n 0)
                         (if uninit
                           (store i64 pp (- totb 8) 0)
