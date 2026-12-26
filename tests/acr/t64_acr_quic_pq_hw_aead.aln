@@ -368,11 +368,46 @@
     (check "reassembled ClientHello selects hybrid share" (fx= (ch-share-len (sub ch 4 (len ch)) 0) 1216))
     5))
 
+;; RFC 9001 Section 4.1.3: when TLS provides keys for a higher encryption level, data left over from the previous one MUST be
+;; PROTOCOL_VIOLATION (10). Checked for the ClientHello (server) and the ServerHello (client) in the Initial space.
+(def- test-crypto-leftover-rejected () -> i64
+  (let* ((cfg (q/make-quicconfig (sha256 "t64-srv-seed") "" "h3" 0 30000 1048576 262144 100))
+         (ch (qc/tls-build-ch (sha256 "t64-crnd") (tls/x25519-base (sha256 "t64-cpriv")) "h3"
+               (qw/tp-bytes 15 "peerscid") 0))
+         (sh (qc/tls-build-sh (sha256 "t64-srnd") "" (qc/cipher-aes-128-gcm) (tls/x25519-base (sha256 "t64-spriv")))))
+    (check-leftover cfg nil ch "server after ClientHello")
+    (check-leftover cfg t sh "client after ServerHello")
+    18))
+
+;; Error code after the CRYPTO frames fs in the Initial space.
+(def- initial-err ((cfg q/QuicConfig) (client bool) (fs (list q/QFrame))) -> i64
+  (nth 0 (q/quic-debug-frames cfg client 0 fs)))
+
+;; msg is the last Initial message its receiver expects: alone, split or repeated it is accepted; any data past it is not.
+(def- check-leftover ((cfg q/QuicConfig) (client bool) (msg str) (what str)) -> bool
+  (let* ((n (len msg)) (h (fx/ n 2))
+         (part (cat (bytes-byte 20) (bytes-byte 0) (bytes-byte 63) (qw/zeros 5000)))
+         (whole (q/FCrypto 0 msg))
+         (ok (lambda ((label str) (fs (list q/QFrame))) -> bool
+               (check (cat what ": " label) (fx= (initial-err cfg client fs) -1))))
+         (bad (lambda ((label str) (fs (list q/QFrame))) -> bool
+                (let ((e (initial-err cfg client fs))) (check (cat what ": " label " must be PROTOCOL_VIOLATION, got " (str e)) (fx= e 10))))))
+    (funcall ok "the message alone" (list whole))
+    (funcall ok "the message in two frames, last part first" (list (q/FCrypto h (sub msg h n)) (q/FCrypto 0 (sub msg 0 h))))
+    (funcall ok "a retransmission" (list whole (q/FCrypto h (sub msg h n)) whole))
+    (funcall bad "1 byte more" (list (q/FCrypto 0 (cat msg (bytes-byte 20)))))
+    (funcall bad "a partial message" (list (q/FCrypto 0 (cat msg part))))
+    (funcall bad "a complete message" (list (q/FCrypto 0 (cat msg (bytes-byte 20) (qw/zeros 3)))))
+    (funcall bad "2 bytes in a later frame" (list whole (q/FCrypto n (sub part 0 2))))
+    (funcall bad "data after a gap in a later frame" (list whole (q/FCrypto (fx+ n 9) "x")))
+    (funcall bad "data after a gap that came first" (list (q/FCrypto (fx+ n 9) "x") whole))))
+
 ;; Offline checks (vectors, packets, key update, codecs, fragmentation); returns the SHA-256 hex digest of every
 ;; deterministic wire output for HW / ALIEN_NO_HW_AEAD=1 parity.
 (def- run-offline () -> (pair i64 str)
   (let* ((n (fx+ (test-block-vectors) (fx+ (test-rfc9001-vectors) (fx+ (test-legacy-parity)
-               (fx+ (test-ch-codec) (fx+ (test-unprotect-fail-closed) (test-fragmentation)))))))
+               (fx+ (test-ch-codec) (fx+ (test-unprotect-fail-closed)
+                 (fx+ (test-fragmentation) (test-crypto-leftover-rejected))))))))
          (n6 (fx+ (test-sha384-schedule) (fx+ (test-aes256-codec)
                 (fx+ (test-mldsa-codec 44) (fx+ (test-mldsa-codec 65) (test-mldsa-codec 87))))))
          (w (cat (test-suite-packets (qc/cipher-aes-128-gcm) "AES-128-GCM")

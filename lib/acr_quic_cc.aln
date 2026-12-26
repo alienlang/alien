@@ -15,7 +15,7 @@
     cids-on-peer-new cids-pop-peer
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
     cubic-on-ack cubic-on-loss cubic-burst-cap
-    stream-sendable-delta stream-del-delta close-tx-drained conn-blocked-p wake-blocked
+    stream-sendable-delta stream-del-delta close-tx-drained conn-blocked-p wake-blocked hs-level
     PendQ pendq-n pendq-raised pendq-with-raised pendq-empty pendq-empty-p pendq-list pendq-push
     pendq-push-all pendq-requeue pendq-raise pendq-take pendq-cap credit-withheld)
   (import acr_quic_wire :as w)
@@ -434,6 +434,11 @@
   ;; Put the streams ks that waited for connection credit back into send queue q.
   (def wake-blocked ((q w/SidQ) (ks (list i64))) -> w/SidQ
     (if (null ks) q (wake-blocked (w/sidq-push q (car ks)) (cdr ks))))
+
+  ;; Packet number space (0 Initial, 1 Handshake, 2 1-RTT) whose handshake messages are due at step of w/QHs. Every message
+  ;; from a lower space has been processed, so no CRYPTO data beyond them may arrive there.
+  (def hs-level ((client bool) (step i64)) -> i64
+    (let ((k (if client step (fx- step 10)))) (cond ((fx<= k 0) 0) ((fx< k (if client 5 2)) 1) (t 2))))
 
   ;; ==========================================================================
   ;; 5. Queued control frames
