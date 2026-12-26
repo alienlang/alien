@@ -228,9 +228,10 @@
          (is (lambda ((id str) (v i64)) -> bool (equal (get m (cat "runtime.mc_" id ".x100")) v))))
     (->> f
       (chk "every scaling row has a floor" (fx= (map-len m) 26))
-      (chk "floor values" (and (is "par_pfold_scale_4" 300) (is "par_pfold_scale_8" 500) (is "par_let_nested_4x2_scale_8" 346)
-                               (is "par_pmap_vec_large_ret_scale_4" 120) (is "par_pmap_vec_large_ret_scale_8" 224)
-                               (is "dw_q3_scale_4" 153) (is "dw_q4_scale_4" 217) (is "dw_q4_scale_8" 281)))
+      (chk "floor values" (and (is "par_pfold_scale_4" 300) (is "par_pfold_scale_8" 500) (is "par_let_nested_4x2_scale_8" 500)
+                               (is "par_pmap_vec_large_ret_scale_4" 220) (is "par_pmap_vec_large_ret_scale_8" 336)
+                               (is "dw_q1_scale_8" 350) (is "dw_q3_scale_4" 220) (is "dw_q3_scale_8" 350)
+                               (is "dw_q4_scale_4" 220) (is "dw_q4_scale_8" 350)))
       (chk "bad policies" (and (bad "") (bad "{}") (bad "[]") (bad "{\"a\":1}") (bad (cat "{\"dw_q1\":{}," (sub raw 1 (len raw))))
                                (bad "{\"a\":{\"ratchet_floor_4\":3.0}}") (bad "{\"a\":{\"ratchet_floor_4\":3.0,\"ratchet_floor_8\":\"5\"}}")
                                (bad "{\"a\":{\"ratchet_floor_4\":-3.0,\"ratchet_floor_8\":5.0}}")))
