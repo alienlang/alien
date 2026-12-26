@@ -362,6 +362,17 @@
     (check "woken streams follow the queued ones, once each"
       (and (fx= (car p1) 4) (fx= (car p2) 8) (fx= (car p3) 12) (w/sidq-empty-p (cdr p3))))))
 
+;; Space whose handshake messages are due at each client step 0..5 and server step 10..12: the keys change after ServerHello
+;; and the server Finished, and after ClientHello and the client Finished.
+(def- test-hs-level () -> bool
+  (progn
+    (same "client levels" (levels t 0 5 0) 11112)
+    (same "server levels" (levels nil 10 12 0) 12)))
+
+;; The levels at steps from..to as decimal digits after acc.
+(def- levels ((client bool) (from i64) (to i64) (acc i64)) -> i64
+  (if (fx> from to) acc (levels client (fx+ from 1) to (fx+ (fx* 10 acc) (qcc/hs-level client from)))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro)
   (test-path-budget)
@@ -375,5 +386,6 @@
   (test-receive-limits)
   (test-number-range)
   (test-blocked-streams)
-  (print "PASS t78_acr_quic_callers: path-budget=ok rtt=ok loss=ok packet-numbers=ok key-discard=ok limits=ok range=ok blocked=ok")
+  (test-hs-level)
+  (print "PASS t78_acr_quic_callers: path-budget=ok rtt=ok loss=ok packet-numbers=ok key-discard=ok limits=ok range=ok blocked=ok levels=ok")
   0)
