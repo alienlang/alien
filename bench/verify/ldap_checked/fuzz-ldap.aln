@@ -1,0 +1,154 @@
+#!/usr/bin/env alien-run
+;;; Deterministic RFC 4511 LDAPv3 property fuzz (500K structured + 10K raw sweep).
+;;; Clean-room checked-wire methodology inspired by https://github.com/anthropics/rattle.
+(import ldap_checked :as l)
+
+;; Nonzero xorshift32 PRNG step.
+(def- draw ((s i64)) -> i64
+  (let* ((a (fxxor s (fxand (fxshl s 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+    (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+;; Fill a byte vector with pseudorandom bytes.
+(def- rand-bytes ((b !u8-vec) (n i64) (s i64)) -> !u8-vec
+  (if (<= n 0) b (rand-bytes (u8-vec-set b (- n 1) (fxshr s 24)) (- n 1) (draw s))))
+
+;; Fill an ASCII printable byte vector (`'a'..'z'`), guaranteed NUL-free.
+(def- ascii-bytes ((b !u8-vec) (n i64) (s i64)) -> !u8-vec
+  (if (<= n 0) b (ascii-bytes (u8-vec-set b (- n 1) (+ 97 (mod (fxshr s 16) 26))) (- n 1) (draw s))))
+
+;; Build a valid 3-byte numericoid `"1.<d>"` (`'0'..'9'`).
+(def- make-oid ((d i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 3 49) 1 46) 2 (+ 48 (mod d 10))) 0 (+ 49 (mod (/ d 10) 2))))
+
+;; Verify exact acceptance, metadata fields, and one-byte truncation failure.
+(def- accept ((b &u8-vec) (f i64) (op i64) (id i64) (ctrls i64) (flts i64)) -> bool
+  (let* ((n (u8-vec-len b)) ((a !i64-vec) (l/ldap-validate-into b 0 n f n 1 16 (l/ldap-meta-new))))
+    (and (> n 4) (= (l/ldap-meta-rc a) 0) (= (i64-vec-ref a 1) 1) (= (i64-vec-ref a 2) n)
+         (= (i64-vec-ref a 3) op) (= (i64-vec-ref a 4) id)
+         (= (i64-vec-ref a 6) ctrls) (= (i64-vec-ref a 7) flts)
+         (= (l/ldap-validate b 0 n f n 1 16) 0)
+         (< (l/ldap-validate b 0 (- n 1) f n 1 16) 0))))
+
+;; Verify exact error code under generous budgets.
+(def- reject ((b &u8-vec) (f i64) (want i64)) -> bool
+  (= (l/ldap-validate b 0 (u8-vec-len b) f 4096 2 16) want))
+
+;; Inject targeted protocol, BER, policy, and budget faults into known valid messages.
+(def- corrupt ((bucket i64) (x i64) (y i64) (id i64)) -> bool
+  (let* (((dn !u8-vec) (ascii-bytes (u8-vec-make (+ 1 (mod x 8)) 0) (+ 1 (mod x 8)) (draw x)))
+         ((pw !u8-vec) (ascii-bytes (u8-vec-make (+ 1 (mod y 8)) 0) (+ 1 (mod y 8)) (draw y)))
+         ((msg !u8-vec) (l/ldap-encode-bind-simple id 3 dn pw))
+         (n (u8-vec-len msg)))
+    (case bucket
+      (14 (reject msg (+ 32 (mod x 128)) -1))
+      (15 (= (l/ldap-validate msg 0 n 1 (- n 1) 1 16) -2))
+      (16 (reject (u8-vec-set msg 0 49) 1 -2))
+      (17 (reject (u8-vec-set msg 1 128) 0 -3))
+      (18 (reject (u8-vec-set msg 1 255) 0 -3))
+      (19
+        (let* (((u !u8-vec) (u8-vec-set (u8-vec-make 8 0) 0 48))
+               ((u1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set u 1 129) 2 5) 3 2))
+               ((u2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set u1 4 1) 5 (+ 1 (mod x 127))) 6 66)))
+          (and (= (l/ldap-validate u2 0 8 0 64 1 8) 0) (= (l/ldap-validate u2 0 8 1 64 1 8) -3))))
+      (20 (and (reject (u8-vec-set (l/ldap-encode-unbind 1) 4 255) 1 -4)
+               (reject (u8-vec-set (l/ldap-encode-unbind 1) 4 0) 1 -4)
+               (= (u8-vec-len (l/ldap-encode-unbind 0)) 0)))
+      (21 (reject (u8-vec-set (l/ldap-encode-unbind 1) 5 67) 1 -5))
+      (22 (let (((b2 !u8-vec) (l/ldap-encode-bind-simple id 2 dn pw)))
+            (and (= (l/ldap-validate b2 0 (u8-vec-len b2) 1 4096 1 8) 0)
+                 (= (l/ldap-validate b2 0 (u8-vec-len b2) 2 4096 1 8) -9))))
+      (23 (let (((bn !u8-vec) (l/ldap-encode-bind-simple id 3 (u8-vec-set dn 0 0) pw)))
+            (and (= (l/ldap-validate bn 0 (u8-vec-len bn) 1 4096 1 8) 0)
+                 (= (l/ldap-validate bn 0 (u8-vec-len bn) 4 4096 1 8) -9))))
+      (24 (let (((bu !u8-vec) (l/ldap-encode-bind-simple id 3 dn (u8-vec-make 0 0))))
+            (and (= (l/ldap-validate bu 0 (u8-vec-len bu) 1 4096 1 8) 0)
+                 (= (l/ldap-validate bu 0 (u8-vec-len bu) 8 4096 1 8) -9))))
+      (25 (let* (((oid !u8-vec) (make-oid x))
+                 ((c0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 10 0) 0 48) 1 8) 2 4))
+                 ((c1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set c0 3 3) 4 (u8-vec-ref oid 0)) 5 46))
+                 ((ctrl-raw !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set c1 6 (u8-vec-ref oid 2)) 7 1) 8 1))
+                 ((w0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 19 0) 0 48) 1 17) 2 2))
+                 ((w1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set w0 3 1) 4 (+ 1 (mod x 127))) 5 66))
+                 ((w2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set w1 7 160) 8 10) 9 48))
+                 ((w3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set w2 10 8) 11 4) 12 3))
+                 ((w4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set w3 13 (u8-vec-ref oid 0)) 14 46) 15 (u8-vec-ref oid 2)))
+                 ((w !u8-vec) (u8-vec-set (u8-vec-set w4 16 1) 17 1))
+                 ((cdef !u8-vec) (l/ldap-encode-control oid t nil nil (u8-vec-make 0 0)))
+                 ((wdef !u8-vec) (l/ldap-wrap-controls (l/ldap-encode-unbind id) cdef)))
+            (and (= (u8-vec-len (l/ldap-wrap-controls (l/ldap-encode-unbind id) ctrl-raw)) 0)
+                 (= (u8-vec-len (l/ldap-encode-control oid nil t nil (u8-vec-make 0 0))) 0)
+                 (= (l/ldap-validate w 0 19 1 4096 1 8) 0)
+                 (= (l/ldap-validate w 0 19 16 4096 1 8) -9)
+                 (= (l/ldap-validate wdef 0 (u8-vec-len wdef) 31 4096 1 8) 0))))
+      (26 (= (l/ldap-validate msg 0 n 1 n 0 16) -10))
+      (else (let* (((f1 !u8-vec) (l/ldap-encode-filter-present dn))
+                   ((f2 !u8-vec) (l/ldap-encode-tlv 162 f1))
+                   ((sr !u8-vec) (l/ldap-encode-search id dn 2 0 0 0 nil f2 (u8-vec-make 0 0))))
+              (and (= (l/ldap-validate sr 0 (u8-vec-len sr) 31 4096 1 2) 0)
+                   (= (l/ldap-validate sr 0 (u8-vec-len sr) 31 4096 1 1) -10)))))))
+
+;; Disjoint RFC 4511 scenario buckets (28 total).
+(def- scenario ((bucket i64) (x i64) (y i64) (z i64)) -> bool
+  (let* ((id (+ 1 (mod z 2147483647)))
+         ((dn !u8-vec) (ascii-bytes (u8-vec-make (+ 1 (mod x 12)) 0) (+ 1 (mod x 12)) (draw x)))
+         ((val !u8-vec) (ascii-bytes (u8-vec-make (+ 1 (mod y 16)) 0) (+ 1 (mod y 16)) (draw y)))
+         ((empty !u8-vec) (u8-vec-make 0 0))
+         ((oid !u8-vec) (make-oid (mod x 20))))
+    (cond
+      ((= bucket 0) (accept (l/ldap-encode-bind-simple id 3 dn val) 31 96 id 0 0))
+      ((= bucket 1) (accept (l/ldap-encode-bind-simple id 3 empty empty) 31 96 id 0 0))
+      ((= bucket 2) (accept (l/ldap-encode-bind-sasl id 3 dn val val t) 31 96 id 0 0))
+      ((= bucket 3) (accept (if (= (fxand x 1) 0)
+                              (l/ldap-encode-bind-sasl id 3 empty empty empty nil)
+                              (l/ldap-encode-bind-sasl id 3 empty val empty nil)) 31 96 id 0 0))
+      ((= bucket 4) (accept (l/ldap-encode-unbind id) 31 66 id 0 0))
+      ((= bucket 5) (accept (l/ldap-encode-search id dn (mod x 3) (mod y 4) (mod z 100000) (mod x 1000)
+                                                  (= (fxand x 1) 1) (l/ldap-encode-filter-present dn) empty)
+                            31 99 id 0 1))
+      ((= bucket 6) (accept (l/ldap-encode-search id dn (mod x 3) (mod y 4) 0 0 nil
+                                                  (l/ldap-encode-filter-eq dn val) (l/ldap-encode-tlv 4 dn))
+                            31 99 id 0 1))
+      ((= bucket 7) (let* (((f1 !u8-vec) (l/ldap-encode-filter-present dn))
+                           ((f2 !u8-vec) (l/ldap-encode-tlv 162 f1)))
+                      (accept (l/ldap-encode-search id dn 0 0 1 1 t f2 empty) 31 99 id 0 2)))
+      ((= bucket 8) (accept (l/ldap-encode-delete id dn) 31 74 id 0 0))
+      ((= bucket 9) (accept (l/ldap-encode-abandon id (mod x 2147483648)) 31 80 id 0 0))
+      ((= bucket 10) (accept (l/ldap-encode-extended id oid val t) 31 119 id 0 0))
+      ((= bucket 11) (accept (l/ldap-encode-extended id oid empty nil) 31 119 id 0 0))
+      ((= bucket 12) (let* (((c !u8-vec) (l/ldap-encode-control oid t t t val))
+                            ((w !u8-vec) (l/ldap-wrap-controls (l/ldap-encode-unbind id) c)))
+                       (accept w 31 66 id 1 0)))
+      ((= bucket 13) (let* ((v (mod z 2147483648))
+                            ((e !u8-vec) (l/ldap-encode-int v))
+                            ((le !u8-vec) (l/ldap-encode-len v)))
+                       (and (= (l/ldap-read-int e 0 (u8-vec-len e) 2 t) v)
+                            (= (u8-vec-len le) (l/ldap-len-size v)))))
+      (t (corrupt bucket x y id)))))
+
+;; Run 500,000 structured iterations and track observed bucket mask.
+(def- properties ((left i64) (s i64) (mask i64)) -> i64
+  (if (= left 0) mask
+    (let* ((bucket (mod s 28)) (x (draw s)) (y (draw x)) (z (draw y)))
+      (if (scenario bucket x y z)
+        (properties (- left 1) (draw z) (fxor mask (fxshl 1 bucket)))
+        (error (cat "LDAP property violation: bucket=" (str bucket) " state=" (str s)))))))
+
+;; Run 10,000 raw arbitrary byte sweeps verifying totality, bounds, and untouched tail canary.
+(def- raw ((left i64) (s i64)) -> bool
+  (if (= left 0) t
+    (let* ((x (draw s)) (y (draw x)) (z (draw y)) (n (mod x 257)) (p (mod y 5)) (end (+ p n))
+           (f (mod z 32)) (cap (mod s 9)) (md (mod (fxshr s 8) 9))
+           ((b !u8-vec) (rand-bytes (u8-vec-make (+ end 1) 0) (+ end 1) (draw z)))
+           ((a !i64-vec) (l/ldap-validate-into b p end f n cap md (i64-vec-make 9 123)))
+           (rc (l/ldap-meta-rc a)) (bytes (i64-vec-ref a 2)))
+      (if (and (>= rc -10) (<= rc 0) (= rc (l/ldap-validate b p end f n cap md))
+               (>= bytes 0) (<= bytes n) (or (< rc 0) (and (= bytes n) (> n 0)))
+               (<= (i64-vec-ref a 1) cap) (= (i64-vec-ref a 8) 123))
+        (raw (- left 1) (draw (fxxor z 1431655765)))
+        (error (cat "LDAP raw violation: state=" (str s)))))))
+
+;; Fail closed on any violation or unvisited bucket (2^28 - 1 = 268435455).
+(def xa-cli-main () -> i64 !io
+  (if (and (= (properties 500000 2463534242 0) 268435455) (raw 10000 401238965))
+    (progn (print "[PASS] LDAP: 500000 property iterations, 28/28 buckets, 10000 raw sweeps, 0 violations") 0)
+    (progn (print-err "[FAIL] LDAP fuzz coverage or invariant") 1)))

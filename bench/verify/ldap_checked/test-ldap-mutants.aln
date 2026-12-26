@@ -1,0 +1,651 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; RFC 4511 LDAPv3: production semantic mutants, runtime counterexamples, direct rc=1
+;;; pinned theorem kills, and independent kernel proofs of Not(theorem).
+;;; Clean-room methodology inspired by https://github.com/anthropics/rattle.
+(import devtools.mod_path :as mp)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+
+;; Group 1: Preflight, policy, metadata, and strict definite BER lengths.
+(def- cat-bounds () -> (list (list str))
+  (list
+    (list "pf-neg-start" "preflight_exact" "(or (< p 0) (< end p) (< f 0)" "(or (< p -1) (< end p) (< f 0)"
+          "intro h; have h0 := h 10 (-1) 0 0 64 1 8; revert h0; decide +kernel")
+    (list "pf-rev-span" "preflight_exact" "(< end p) (< f 0)" "(< end (- p 1)) (< f 0)"
+          "intro h; have h0 := h 10 5 4 0 64 1 8; revert h0; decide +kernel")
+    (list "pf-neg-flags" "preflight_exact" "(< f 0) (> f 31)" "(< f -1) (> f 31)"
+          "intro h; have h0 := h 10 0 5 (-1) 64 1 8; revert h0; decide +kernel")
+    (list "pf-hi-flags" "preflight_exact" "(> f 31)" "(> f 32)"
+          "intro h; have h0 := h 10 0 5 32 64 1 8; revert h0; decide +kernel")
+    (list "pf-neg-maxmsg" "preflight_exact" "(< max-msg 0)" "(< max-msg -1)"
+          "intro h; have h0 := h 10 0 5 0 (-1) 1 8; revert h0; decide +kernel")
+    (list "pf-neg-maxmsgs" "preflight_exact" "(< max-msgs 0)" "(< max-msgs -1)"
+          "intro h; have h0 := h 10 0 5 0 64 (-1) 8; revert h0; decide +kernel")
+    (list "pf-hi-depth" "preflight_exact" "(> max-depth 64))" "(> max-depth 65))"
+          "intro h; have h0 := h 10 0 5 0 64 1 65; revert h0; decide +kernel")
+    (list "pf-zero-msgs" "preflight_exact" "((= max-msgs 0) -10)" "((<= max-msgs 1) -10)"
+          "intro h; have h0 := h 10 0 5 0 64 1 8; revert h0; decide +kernel")
+    (list "pol-lost-rc" "invalid_policy_rejects" "(result m rc 0 0 0 0 0 0 0)" "(result m 0 0 0 0 0 0 0 0)"
+          "intro h; have h0 := h [48, 5, 2, 1, 1, 66, 0] 0 7 32 64 1 8 (Or.inr (by decide)); revert h0; decide +kernel")
+    (list "meta-short-ok" "undersized_meta_rejects" "(if (< (i64-vec-len m) 8) -1 (slot m 0))"
+          "(if (< (i64-vec-len m) 8) 0 (slot m 0))"
+          "intro h; have h0 := h [48, 5, 2, 1, 1, 66, 0] 0 7 1 64 1 8 [9, 9, 9, 9, 9, 9, 9] (by decide); revert h0; decide +kernel")
+    (list "ls-neg" "len_size_exact" "((< v 0) -3)" "((< v -1) -3)"
+          "intro h; have h0 := (h (-1)).1; revert h0; decide +kernel")
+    (list "ls-128" "len_size_exact" "((< v 128) 1) ((< v 256)" "((<= v 128) 1) ((< v 256)"
+          "intro h; have h0 := (h 128).2.1; revert h0; decide +kernel")
+    (list "ls-256" "len_size_exact" "((< v 256) 2)" "((<= v 256) 2)"
+          "intro h; have h0 := (h 256).2.2.1; revert h0; decide +kernel")
+    (list "ls-65536" "len_size_exact" "((< v 65536) 3)" "((<= v 65536) 3)"
+          "intro h; have h0 := (h 65536).2.2.2.1; revert h0; decide +kernel")
+    (list "ls-max" "len_size_exact" "((<= v 2147483647) 5)" "((< v 2147483647) 5)"
+          "intro h; have h0 := (h 2147483647).2.2.2.2.2; revert h0; decide +kernel")
+    (list "lv-2b-mul" "len_val_exact" "((= k 2) (+ (* f0 256) (oct b (+ p 2))))"
+          "((= k 2) (+ (* f0 128) (oct b (+ p 2))))"
+          "intro h; have h0 := (h [130, 1, 2] 0).2.2.1 rfl; revert h0; decide +kernel")
+    (list "lv-3b-mul" "len_val_exact" "(* f0 65536)" "(* f0 32768)"
+          "intro h; have h0 := (h [131, 1, 0, 0] 0).2.2.2.1 rfl; revert h0; decide +kernel")
+    (list "lv-4b-mul" "len_val_exact" "(* f0 16777216)" "(* f0 0)"
+          "intro h; have h0 := (h [132, 1, 0, 0, 0] 0).2.2.2.2 rfl; revert h0; decide +kernel")
+    (list "len-indef" "len_indefinite_reserved_reject" "(= b0 128) (= b0 255)" "(= b0 127) (= b0 255)"
+          "intro h; have h0 := (h [128] 0 1 false (by decide) (by decide) (by decide) (Or.inl rfl)).1; revert h0; decide +kernel")
+    (list "len-resv" "len_indefinite_reserved_reject" "((or (= b0 128) (= b0 255)) -3)" "((or (= b0 128) (= b0 255)) -2)"
+          "intro h; have h0 := (h [255] 0 1 false (by decide) (by decide) (by decide) (Or.inr rfl)).1; revert h0; decide +kernel")
+    (list "len-4b-msb" "len_4b_msb_reject" "(if (or (and (= k 4) (>= f0 128)) (and strict (= f0 0))) -3"
+          "(if (or (and (= k 4) (>= f0 128)) (and strict (= f0 0))) -2"
+          "intro h; have h0 := (h [132, 128, 0, 0, 0] 0 5 false (by decide) (by decide) (by decide) rfl (by decide)).1; revert h0; decide +kernel")
+    (list "len-short-over" "len_short_exact" "(if (> b0 (- end (+ p 1))) -3 1)" "(if (> b0 (- end p)) -3 1)"
+          "intro h; have h0 := h [1] 0 1 true (by decide) (by decide) (by decide) (by decide); revert h0; decide +kernel")
+    (list "len-k-gt4" "len_wire_and_strict" "(> k 4)" "(> k 5)" "")
+    (list "len-end-oob" "len_wire_and_strict" "(> end (u8-vec-len b)) (= p end)) -3"
+          "(> end (+ (u8-vec-len b) 10)) (= p end)) -3" "")
+    (list "len-overrun" "len_wire_and_strict" "(> v (- end nx))" "(> v (- end p))" "")
+    (list "len-strict-zero" "len_wire_and_strict" "(and strict (= f0 0))" "(= f0 0)" "")
+    (list "len-strict-min" "len_wire_and_strict" "(and strict (< v 128))" "(< v 128)" "")
+    (list "tlv-start-mb" "len_wire_and_strict" "(+ (+ p 2) (- b0 128))" "(+ p 2)" "")
+    (list "strict-dn" "inner_strict_len_propagation" "(let ((stop (tlv-stop b p end 4 strict err-tag)))"
+          "(let ((stop (tlv-stop b p end 4 nil err-tag)))" "")
+    (list "strict-ldap-result" "inner_strict_len_propagation"
+          "(p3 (if (< p2 0) p2 (tlv-stop b p2 end 4 strict -5)))"
+          "(p3 (if (< p2 0) p2 (tlv-stop b p2 end 4 nil -5)))" "")
+    (list "strict-bind-sasl" "inner_strict_len_propagation"
+          "(let* ((ms (tlv-start b p2)) (m1 (tlv-stop b ms stop 4 strict -6)))"
+          "(let* ((ms (tlv-start b p2)) (m1 (tlv-stop b ms stop 4 nil -6)))" "")
+    (list "strict-filter-ava" "inner_strict_len_propagation"
+          "((or (= tag 163) (= tag 165) (= tag 166) (= tag 168))\n       (let ((p1 (tlv-stop b s stop 4 strict -7)))"
+          "((or (= tag 163) (= tag 165) (= tag 166) (= tag 168))\n       (let ((p1 (tlv-stop b s stop 4 nil -7)))" "")
+    (list "strict-search-attrs" "inner_strict_len_propagation"
+          "(let ((astop (tlv-stop b fstop end 48 strict -7)))"
+          "(let ((astop (tlv-stop b fstop end 48 nil -7)))" "")
+    (list "strict-extresp-rn" "inner_strict_len_propagation"
+          "(p2 (if has-rn (tlv-stop b p1 end 138 strict -5) p1))"
+          "(p2 (if has-rn (tlv-stop b p1 end 138 nil -5) p1))" "")
+    (list "strict-ctrl-wrap" "inner_strict_len_propagation"
+          "(let ((stop (tlv-stop b p end 160 strict -8)))"
+          "(let ((stop (tlv-stop b p end 160 nil -8)))" "")
+    (list "strict-ctrl-oid-ad" "inner_strict_len_propagation"
+          "(let ((p1 (tlv-stop b s stop 4 strict -8)))"
+          "(let ((p1 (tlv-stop b s stop 4 t -8)))" "")))
+
+;; Group 2: BER INTEGER, messageID==0, result codes, OIDs, DN NUL, and canonical BOOLEAN.
+(def- cat-prims () -> (list (list str))
+  (list
+    (list "is-neg" "int_size_exact" "((or (< v 0) (> v 2147483647)) -4)" "((or (< v -1) (> v 2147483647)) -4)"
+          "intro h; have h0 := (h (-1)).1; revert h0; decide +kernel")
+    (list "is-128" "int_size_exact" "((< v 128) 1) ((< v 32768)" "((<= v 128) 1) ((< v 32768)"
+          "intro h; have h0 := (h 128).2.1; revert h0; decide +kernel")
+    (list "is-32768" "int_size_exact" "((< v 32768) 2)" "((<= v 32768) 2)"
+          "intro h; have h0 := (h 32768).2.2.1; revert h0; decide +kernel")
+    (list "is-8388608" "int_size_exact" "((< v 8388608) 3)" "((<= v 8388608) 3)"
+          "intro h; have h0 := (h 8388608).2.2.2.1; revert h0; decide +kernel")
+    (list "int-neg-msb" "int_negative_reject" "((>= b0 128) -4)" "((> b0 128) -4)"
+          "intro h; have h0 := h [128] 0 1 (by decide) (by decide) (by decide) (by decide) (by decide); revert h0; decide +kernel")
+    (list "int-nonmin-zero" "int_nonminimal_zero_reject" "((and (= b0 0) (< b1 128)) -4)"
+          "((and (= b0 0) (< b1 127)) -4)"
+          "intro h; have h0 := h [0, 127] 0 2 (by decide) (by decide) (by decide) (by decide) rfl (by decide); revert h0; decide +kernel")
+    (list "int-len-gt4" "int_wire_boundaries" "(or (< n 1) (> n 4)" "(or (< n 1) (> n 5)" "")
+    (list "int-empty" "int_wire_boundaries" "(< n 1) (> n 4)" "(< n 0) (> n 4)" "")
+    (list "int-wrong-tag" "int_wire_boundaries" "(not (= (oct b p) tag))) -4" "(not (= (oct b p) tag))) 0" "")
+    (list "msgid-zero-req" "msgid_zero_rules" "((and (= id 0) (not (= op 120))) (status m -4))"
+          "((and (= id -1) (not (= op 120))) (status m -4))" "")
+    (list "msgid-zero-extresp" "msgid_zero_rules" "(and (= id 0) (not (= op 120)))" "(= id 0)" "")
+    (list "extresp-unsol-req-rn" "msgid_zero_rules" "((and (= id 0) (not has-rn)) (status a -5))"
+          "((and (= id 0) (not has-rn)) (status a 0))" "")
+    (list "extresp-sol-opt-rn" "msgid_zero_rules" "(and (= id 0) (not has-rn))" "(not has-rn)" "")
+    (list "rc-gap-9" "result_code_table" "(<= r 8)) (and (>= r 10)" "(<= r 9)) (and (>= r 10)"
+          "intro h; have h0 := h 9; revert h0; decide +kernel")
+    (list "rc-gap-35" "result_code_table" "(<= r 34)) (= r 36)" "(<= r 35)) (= r 36)"
+          "intro h; have h0 := h 35; revert h0; decide +kernel")
+    (list "rc-gap-70" "result_code_table" "(<= r 69)) (= r 71)" "(<= r 70)) (= r 71)"
+          "intro h; have h0 := h 70; revert h0; decide +kernel")
+    (list "rc-80" "result_code_table" "(= r 80)))" "(= r 81)))"
+          "intro h; have h0 := h 80; revert h0; decide +kernel")
+    (list "oid-no-dot" "oid_rules" "(>= dots 1))" "(>= dots 0))" "")
+    (list "oid-lead-dot" "oid_rules" "(= c 46) (if (= arc 0) nil" "(= c 46) (if (< arc 0) nil" "")
+    (list "oid-lead-zero" "oid_rules" "((= arc 1) nil)" "((= arc 1) (oid-loop b (+ p 1) end 2 dots (- fuel 1)))" "")
+    (list "oid-digit-hi" "oid_rules" "(> c 57)) nil)" "(> c 97)) nil)" "")
+    (list "dn-nul-flag" "dn_nul_policy" "(not (bit? f (FLAG-NO-NUL-DN)))" "(bit? f (FLAG-NO-NUL-DN))" "")
+    (list "dn-nul-scan" "dn_nul_policy" "((= (oct b p) 0) t)" "((= (oct b p) 1) t)" "")
+    (list "bool-len1" "bool_canonical" "(not (= (- stop s) 1))" "(not (>= (- stop s) 1))" "")
+    (list "bool-ff" "bool_canonical" "((= v 255) stop) ((= v 0)" "((>= v 1) stop) ((= v 0)" "")
+    (list "bool-def-false" "bool_canonical" "(if no-false -9 stop)" "stop" "")))
+
+;; Group 3: Operations, filters, depth caps, controls, rollback, and encoders.
+(def- cat-ops () -> (list (list str))
+  (list
+    (list "bind-v1" "bind_request_rules" "(or (< ver 2) (> ver 3))" "(or (< ver 1) (> ver 3))" "")
+    (list "bind-strict-v3" "bind_request_rules" "((and (= ver 2) (bit? f (FLAG-STRICT-V3))) -9)"
+          "((and (= ver 2) (bit? f (FLAG-STRICT-V3))) 0)" "")
+    (list "bind-unauth" "bind_request_rules" "(bit? f (FLAG-NO-UNAUTH-SIMPLE))) -9)"
+          "(bit? f (FLAG-NO-UNAUTH-SIMPLE))) 0)" "")
+    (list "bind-sasl-no-mech" "bind_request_rules" "(m1 (tlv-stop b ms stop 4 strict -6))" "(m1 stop)" "")
+    (list "bind-sasl-trail" "bind_request_rules" "(cond ((< m2 0) m2) ((= m2 stop) 0) (t -6))"
+          "(cond ((< m2 0) m2) ((= m2 stop) 0) (t 0))" "")
+    (list "bind-sasl-outer-trail" "bind_request_rules"
+          "((= (oct b p2) 163)\n              (let ((stop (tlv-stop b p2 end 163 strict -6)))\n                (cond\n                  ((< stop 0) stop)\n                  ((not (= stop end)) -6)"
+          "((= (oct b p2) 163)\n              (let ((stop (tlv-stop b p2 end 163 strict -6)))\n                (cond\n                  ((< stop 0) stop)\n                  ((not (= stop end)) 0)" "")
+    (list "bind-missing-auth" "bind_request_rules" "((>= p2 end) -6)" "((>= p2 end) 0)" "")
+    (list "res-bad-code" "bind_response_and_result" "((not (ldap-result-code-valid? code)) (status m -4))"
+          "((not (ldap-result-code-valid? code)) (status m 0))" "")
+    (list "res-sasl-tag" "bind_response_and_result"
+          "(status a (cond ((< p2 0) p2) ((= p2 stop) 0) (t -5)))))\n               (t (status a -5)))))"
+          "(status a (cond ((< p2 0) p2) ((= p2 stop) 0) (t -5)))))\n               (t (status a 0)))))" "")
+    (list "bindresp-trail" "bind_response_and_result"
+          "((= (oct b p1) 135) (let ((p2 (tlv-stop b p1 stop 135 strict -5)))\n                                     (status a (cond ((< p2 0) p2) ((= p2 stop) 0) (t -5)))))"
+          "((= (oct b p1) 135) (let ((p2 (tlv-stop b p1 stop 135 strict -5)))\n                                     (status a (cond ((< p2 0) p2) ((= p2 stop) 0) (t 0)))))" "")
+    (list "extresp-oid" "bind_response_and_result"
+          "((and has-rn (not (ldap-oid-valid? b (tlv-start b p1) p2))) (status a -8))"
+          "((and has-rn (not (ldap-oid-valid? b (tlv-start b p1) p2))) (status a 0))" "")
+    (list "extresp-trail" "bind_response_and_result"
+          "(status a (cond ((< p3 0) p3) ((= p3 end) 0) (t -5)))"
+          "(status a (cond ((< p3 0) p3) ((= p3 end) 0) (t 0)))" "")
+    (list "extresp-unknown-elem" "bind_response_and_result"
+          "(t (status a -5)))))))"
+          "(t (status a 0)))))))" "")
+    (list "unbind-nonempty" "unbind_delete_abandon_ext" "((= op 66) (status m (if (= s stop) 0 -5)))"
+          "((= op 66) (status m 0))" "")
+    (list "abandon-neg" "unbind_delete_abandon_ext"
+          "((= op 80) (status m (if (< (read-uint31 b s (- stop s)) 0) -4 0)))"
+          "((= op 80) (status m 0))" "")
+    (list "extreq-oid" "unbind_delete_abandon_ext"
+          "(status m (cond ((< p1 0) p1) ((not (ldap-oid-valid? b (tlv-start b s) p1)) -8)"
+          "(status m (cond ((< p1 0) p1) ((not (ldap-oid-valid? b (tlv-start b s) p1)) 0)" "")
+    (list "extreq-trail" "unbind_delete_abandon_ext"
+          "(let ((p2 (tlv-stop b p1 stop 129 strict -5))) (cond ((< p2 0) p2) ((= p2 stop) 0) (t -5)))"
+          "(let ((p2 (tlv-stop b p1 stop 129 strict -5))) (cond ((< p2 0) p2) ((= p2 stop) 0) (t 0)))" "")
+    (list "op-unknown" "unbind_delete_abandon_ext" "(t (status m -5))))" "(t (status m 0))))" "")
+    (list "sr-scope" "search_request_fields" "(or (< scope 0) (> scope 2))" "(or (< scope 0) (> scope 3))" "")
+    (list "sr-deref" "search_request_fields" "(or (< deref 0) (> deref 3))" "(or (< deref 0) (> deref 4))" "")
+    (list "sr-neg-slim" "search_request_fields"
+          "(p4 (if (< slim 0) slim (tlv-stop b p3 end 2 strict -4)))"
+          "(p4 (if (< slim -5) slim (tlv-stop b p3 end 2 strict -4)))" "")
+    (list "sr-neg-tlim" "search_request_fields"
+          "(p5 (if (< tlim 0) tlim (tlv-stop b p4 end 2 strict -4)))"
+          "(p5 (if (< tlim -5) tlim (tlv-stop b p4 end 2 strict -4)))" "")
+    (list "sr-empty-attr" "search_request_fields" "((= (tlv-start b p) stop) err)" "((< (tlv-start b p) 0) err)" "")
+    (list "sr-attrs-trail" "search_request_fields" "((not (= astop end)) (status m -7))"
+          "((not (= astop end)) (status m 0))" "")
+    (list "flt-empty-pres" "filter_choice_variants" "((= tag 135) (if (> stop s) 0 -7))"
+          "((= tag 135) (if (>= stop s) 0 -7))" "")
+    (list "flt-ava-trail" "filter_choice_variants"
+          "(let ((p2 (tlv-stop b p1 stop 4 strict -7))) (cond ((< p2 0) p2) ((= p2 stop) 0) (t -7)))"
+          "(let ((p2 (tlv-stop b p1 stop 4 strict -7))) (cond ((< p2 0) p2) ((= p2 stop) 0) (t 0)))" "")
+    (list "flt-substr-empty-attr" "filter_choice_variants"
+          "((= tag 164)\n       (let ((p1 (tlv-stop b s stop 4 strict -7)))\n         (cond ((< p1 0) p1) ((= (tlv-start b s) p1) -7)"
+          "((= tag 164)\n       (let ((p1 (tlv-stop b s stop 4 strict -7)))\n         (cond ((< p1 0) p1) ((< (tlv-start b s) 0) -7)" "")
+    (list "flt-substr-seq-trail" "filter_choice_variants"
+          "(cond ((< p2 0) p2) ((not (= p2 stop)) -7)"
+          "(cond ((< p2 0) p2) ((not (= p2 stop)) 0)" "")
+    (list "flt-substr-order" "filter_choice_variants" "((and (= tag 128) (= stage 0)) 1)"
+          "((and (= tag 128) (<= stage 2)) 1)" "")
+    (list "flt-substr-any-after-final" "filter_choice_variants" "((and (= tag 129) (<= stage 1)) 1)"
+          "((and (= tag 129) (<= stage 2)) 1)" "")
+    (list "flt-substr-dup-final" "filter_choice_variants" "((and (= tag 130) (<= stage 1)) 2)"
+          "((and (= tag 130) (<= stage 2)) 2)" "")
+    (list "flt-substr-empty" "filter_choice_variants" "(if (<= cn 0) -7 (substr-loop"
+          "(if (<= cn 0) 0 (substr-loop" "")
+    (list "flt-ext-req-mr" "filter_choice_variants" "((and (not has-mr) (not has-ty)) -7)"
+          "((and (not has-mr) (not has-ty)) 0)" "")
+    (list "flt-ext-empty-mr" "filter_choice_variants" "((and has-mr (= (tlv-start b s) p1)) -7)"
+          "((and has-mr (< (tlv-start b s) 0)) -7)" "")
+    (list "flt-ext-empty-ty" "filter_choice_variants" "((and has-ty (= (tlv-start b p1) p2)) -7)"
+          "((and has-ty (< (tlv-start b p1) 0)) -7)" "")
+    (list "flt-ext-trail" "filter_choice_variants" "(cond ((< p4 0) p4) ((= p4 stop) 0) (t -7))"
+          "(cond ((< p4 0) p4) ((= p4 stop) 0) (t 0))" "")
+    (list "flt-not-two" "filter_choice_variants" "(if (and exact-one (not (= stop end))) -7" "(if nil -7" "")
+    (list "flt-and-empty" "filter_choice_variants" "((= p end) (if (> count 0) count -7))"
+          "((= p end) (if (>= count 0) count -7))" "")
+    (list "flt-depth-gt" "filter_depth_bound" "((> depth max-depth) -10)" "((> depth (+ max-depth 1)) -10)"
+          "intro h; have h0 := h [135, 1, 97] 0 3 2 1 1 0 3 true true (by decide) (by decide) (by decide) (by decide); revert h0; decide +kernel")
+    (list "flt-depth-inc" "filter_depth_concrete" "(+ depth 1) max-depth" "depth max-depth" "")
+    (list "ctrl-dup" "controls_rules" "((not (= stop end)) (status m -8))" "((not (= stop end)) (status m 0))" "")
+    (list "ctrl-tag" "controls_rules" "((not (= (oct b p) 160)) (status m -8))"
+          "((not (= (oct b p) 160)) (status m 0))" "")
+    (list "ctrl-oid" "controls_rules"
+          "(let ((p1 (tlv-stop b s stop 4 strict -8)))\n      (cond ((< p1 0) p1) ((not (ldap-oid-valid? b (tlv-start b s) p1)) -8)"
+          "(let ((p1 (tlv-stop b s stop 4 strict -8)))\n      (cond ((< p1 0) p1) ((not (ldap-oid-valid? b (tlv-start b s) p1)) 0)" "")
+    (list "pipe-rollback" "pipeline_atomic_rollback" "(store c 4 sv-id)" "c" "")
+    (list "pipe-rollback-flts" "pipeline_atomic_rollback"
+          "(store (store (store (store c 4 sv-id) 5 sv-code) 6 sv-ctrls) 7 sv-flts)"
+          "(store (store (store c 4 sv-id) 5 sv-code) 6 sv-ctrls)" "")
+    (list "pipe-stale-rc" "pipeline_atomic_rollback" "(store (store m 4 id) 5 0)" "(store m 4 id)" "")
+    (list "pipe-accum-flts" "pipeline_atomic_rollback" "(store m 7 (+ cur nodes))" "(store m 7 nodes)" "")
+    (list "pipe-accum-ctrls" "pipeline_atomic_rollback" "(controls-loop b cs stop strict f cur cn)"
+          "(controls-loop b cs stop strict f 0 cn)" "")
+    (list "pipe-maxmsg" "pipeline_atomic_rollback" "(if (> (- stop p) max-msg) (status m -2)"
+          "(if (> (- stop p) (+ max-msg 100)) (status m -2)" "")
+    (list "pipe-maxmsgs" "pipeline_atomic_rollback" "((>= n max-msgs) (status a -10))"
+          "((> n max-msgs) (status a -10))" "")
+    (list "enc-wrap-guard" "wrap_msg_sound"
+          "((d !u8-vec) (copy a (+ (+ p 2) iw) op-tlv 0 on)))\n          (if (= (ldap-validate d 0 (u8-vec-len d) 1 268435456 1 64) 0) d (u8-vec-make 0 0))"
+          "((d !u8-vec) (copy a (+ (+ p 2) iw) op-tlv 0 on)))\n          d"
+          "intro h; have h0 := h 1 [67, 0]; revert h0; decide +kernel")
+    (list "enc-msgid-zero" "wrap_msg_rejects_nonpos_id"
+          "(if (or (<= msg-id 0) (< iw 0) (= on 0) (< lw 0) (> body 268435450)) (u8-vec-make 0 0)"
+          "(if (or (<= msg-id 0) (< iw 0) (= on 0) (< lw 0) (> body 268435450)) (u8-vec-make 1 0)"
+          "intro h; have h0 := h 0 [] (by decide); revert h0; decide +kernel")
+    (list "enc-wctrl-guard" "wrap_controls_sound"
+          "((d !u8-vec) (copy (copy a p msg ms mb) (+ p mb) ct 0 cn)))\n              (if (= (ldap-validate d 0 (u8-vec-len d) 17 268435456 1 64) 0) d (u8-vec-make 0 0))"
+          "((d !u8-vec) (copy (copy a p msg ms mb) (+ p mb) ct 0 cn)))\n              d"
+          "intro h; have h0 := (h [48, 5, 2, 1, 1, 66, 0] [48, 4, 4, 2, 49, 97] (by decide +kernel)).2; revert h0; decide +kernel")
+    (list "enc-wctrl-def-bool" "wrap_controls_sound"
+          "(if (= (ldap-validate d 0 (u8-vec-len d) 17 268435456 1 64) 0) d (u8-vec-make 0 0))"
+          "(if (= (ldap-validate d 0 (u8-vec-len d) 1 268435456 1 64) 0) d (u8-vec-make 0 0))"
+          "intro h; have h0 := (h [48, 5, 2, 1, 1, 66, 0] [48, 11, 4, 3, 49, 46, 50, 1, 1, 0, 4, 1, 118] (by decide +kernel)).2; revert h0; decide +kernel")
+    (list "wc-smuggle" "wrap_controls_sound"
+          "(if (not (= (ldap-validate msg 0 mn 1 268435456 1 64) 0)) (u8-vec-make 0 0)"
+          "(if (not (= (oct msg 0) 48)) (u8-vec-make 0 0)"
+          "intro h; have h0 := (h [48, 5, 2, 1, 1, 74, 15] [48, 11, 4, 3, 49, 46, 50, 1, 1, 255, 4, 1, 118] (by decide +kernel)).1; revert h0; decide +kernel")
+    (list "wc-strict" "wrap_controls_preserves_and_appends"
+          "(not (= (ldap-validate msg 0 mn 1 268435456 1 64) 0))"
+          "(not (= (ldap-validate msg 0 mn 0 268435456 1 64) 0))"
+          "intro h; have h0 := (h [48, 129, 5, 2, 1, 1, 66, 0] [48, 11, 4, 3, 49, 46, 50, 1, 1, 255, 4, 1, 118] (by decide +kernel)).1; revert h0; decide +kernel")
+    (list "wc-multi" "wrap_controls_preserves_and_appends"
+          "(= (ldap-validate msg 0 mn 1 268435456 1 64) 0)"
+          "(= (ldap-validate msg 0 mn 1 268435456 2 64) 0)"
+          "intro h; have h0 := (h [48, 5, 2, 1, 1, 66, 0, 48, 5, 2, 1, 2, 66, 0] [48, 11, 4, 3, 49, 46, 50, 1, 1, 255, 4, 1, 118] (by decide +kernel)).1; revert h0; decide +kernel")
+    (list "enc-search-smuggle" "search_filter_no_smuggle"
+          "(< (filter-seq flt 0 fn 1 64 t 17 t 0 fn) 0)) (u8-vec-make 0 0)"
+          "nil) (u8-vec-make 0 0)"
+          "intro h; have h0 := h 3 2 0 10 5 false [111, 61, 120] [135, 1, 97, 48, 4, 4, 2] [] (by decide +kernel); revert h0; decide +kernel")
+    (list "enc-search-def-bool" "search_filter_no_smuggle"
+          "(filter-seq flt 0 fn 1 64 t 17 t 0 fn)"
+          "(filter-seq flt 0 fn 1 64 t 1 t 0 fn)"
+          "intro h; have h0 := h 3 2 0 10 5 false [111, 61, 120] [169, 9, 130, 1, 97, 131, 1, 118, 132, 1, 0] [] (by decide +kernel); revert h0; decide +kernel")
+    (list "enc-ctrl-def-false" "control_default_false_omitted"
+          "(if (and has-crit crit) (emit" "(if has-crit (emit"
+          "intro h; have h0 := (h [49, 46, 50] [] false).1; revert h0; decide +kernel")
+    (list "enc-ctrl-contradict" "control_default_false_omitted"
+          "(if (or (and (not has-crit) crit) (not (ldap-oid-valid? oid 0 (u8-vec-len oid)))) (u8-vec-make 0 0)"
+          "(if (not (ldap-oid-valid? oid 0 (u8-vec-len oid))) (u8-vec-make 0 0)"
+          "intro h; have h0 := (h [49, 46, 50] [] false).2; revert h0; decide +kernel")
+    (list "enc-unbind-raw" "encoders_sound"
+          "(def ldap-encode-unbind ((msg-id i64)) -> !u8-vec (wrap-msg msg-id (ldap-encode-tlv 66 (u8-vec-make 0 0))))"
+          "(def ldap-encode-unbind ((msg-id i64)) -> !u8-vec (ldap-encode-tlv 66 (u8-vec-make 0 0)))"
+          "intro h; have h0 := (h 1 3 0 0 0 0 0 false false false [] [] [] [] [] [] [] [] []).2.2.1; revert h0; decide +kernel")
+    (list "enc-pres-empty" "encoder_reject_ranges"
+          "(def ldap-encode-filter-present ((attr &u8-vec)) -> !u8-vec (if (= (u8-vec-len attr) 0) (u8-vec-make 0 0) (ldap-encode-tlv 135 attr)))"
+          "(def ldap-encode-filter-present ((attr &u8-vec)) -> !u8-vec (ldap-encode-tlv 135 attr))"
+          "intro h; have h0 := (h 1 3 4 0 0 0 0 0 false false [] [] [] [] [] [] [] []).2.2.2.1; revert h0; decide +kernel")
+    (list "enc-tlv-tag" "encoder_reject_ranges" "(if (or (< tag 0) (> tag 255) (< lw 0)"
+          "(if (or (< tag -1) (> tag 255) (< lw 0)"
+          "intro h; have h0 := (h 1 3 (-1) 0 0 0 0 0 false false [] [] [] [] [] [] [] [1]).2.2.1 (Or.inl (by decide)); revert h0; decide +kernel")
+    (list "enc-eq-empty" "encoder_reject_ranges"
+          "(def ldap-encode-filter-eq ((attr &u8-vec) (val &u8-vec)) -> !u8-vec\n    (if (= (u8-vec-len attr) 0) (u8-vec-make 0 0)"
+          "(def ldap-encode-filter-eq ((attr &u8-vec) (val &u8-vec)) -> !u8-vec\n    (if (< (u8-vec-len attr) 0) (u8-vec-make 0 0)"
+          "intro h; have h0 := (h 1 3 4 0 0 0 0 0 false false [] [] [] [] [] [] [] [1]).2.2.2.2.1; revert h0; decide +kernel")
+    (list "enc-len-128" "encode_len_int_roundtrip" "(emit d p (+ 127 w))" "(emit d p (+ 128 w))" "")
+    (list "enc-int-tag" "encode_len_int_roundtrip" "(put-int-tlv (make-buf (+ 2 w)) 0 2 v)"
+          "(put-int-tlv (make-buf (+ 2 w)) 0 4 v)" "")
+    (list "enc-del-tag" "encoder_wire_images" "(ldap-encode-tlv 74 dn)" "(ldap-encode-tlv 75 dn)" "")
+    (list "enc-abn-tag" "encoder_wire_images" "(put-int-tlv (make-buf (+ 2 w)) 0 80 target-id)"
+          "(put-int-tlv (make-buf (+ 2 w)) 0 81 target-id)" "")
+    (list "enc-search-types-only" "encoder_wire_images" "(if types-only 255 0)" "0" "")
+    (list "enc-ctrl-crit" "encoder_wire_images" "(u8-vec-make 3 0) 0 1) 1 1) 2 255)"
+          "(u8-vec-make 3 0) 0 1) 1 1) 2 1)" "")))
+
+;; Complete production mutation catalog (133 unique-site mutants pinning 38/38 public theorems).
+(def- catalog () -> (list (list str))
+  (append (cat-bounds) (cat-prims) (cat-ops)))
+
+;; Fleet-hardened 62-marker case-insensitive OS/crash/OOM/timeout/signal/resource/sorry veto set.
+(def- vetoes () -> (list str)
+  (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "unknown tactic"
+        "unknown option" "unexpected token" "no such file" "maxheartbeats" "heartbeat"
+        "deterministic timeout" "timeout" "timed out" "deep recursion" "maxrecdepth"
+        "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc"
+        "stack overflow" "stack exhausted" "interrupted" "aborting" "aborted"
+        "segmentation fault" "segfault" "core dumped" "killed" "maximum number of steps"
+        "no space left on device" "bus error" "sigkill" "sigterm" "sigill" "internal panic"
+        "illegal instruction" "permission denied" "too many open files" "disk quota exceeded"
+        "terminated" "sorry" "`sorry`" "'sorry'" "sorryax" "oom" "warning:" "warning("
+        "linter." "sigsegv" "sigbus" "sigabrt" "sigxcpu" "resource temporarily unavailable"
+        "failed to create thread" "stack space exceeded" "llvm error:" "panic at"
+        "uncaught exception:"))
+
+;; Scan full lowercased output for any veto substring.
+(def- clean? ((d str) (ms (list str))) -> bool
+  (or (null ms) (and (not (s/contains d (car ms))) (clean? d (cdr ms)))))
+
+;; Substantive Lean proof rejection markers (never parser/name-resolution/setup errors).
+(def- rejection? ((msg str)) -> bool
+  (or (s/contains msg "unsolved goals") (s/contains msg "type mismatch")
+      (s/contains msg "omega could not prove") (s/contains msg "`grind` failed")
+      (s/contains msg "tactic `rewrite` failed") (s/contains msg "tactic `rfl` failed")
+      (s/contains msg "tactic `decide` proved") (s/contains msg "tactic `decide` failed to reduce")
+      (s/contains msg "tactic `assumption` failed") (s/contains msg "tactic `apply` failed")
+      (s/contains msg "tactic `split` failed")))
+
+;; Verify anchored `<file>:<line>:<col>: error:` / `error(<name>):` within `[lo, hi]` with zero off-target errors.
+(def- scan-lines ((xs (list str)) (file str) (lo i64) (hi i64) (hit bool)) -> bool
+  (if (null xs) hit
+    (let* ((ln (car xs)) (ys (cdr xs)) (next (if (null ys) "" (car ys))))
+      (cond
+        ((and (s/starts-with ln (cat file ":")) (vm/diag-hits-target-error? ln file lo hi)
+              (or (rejection? (bytes-ascii-downcase ln))
+                  (and (not (s/contains next ":")) (rejection? (bytes-ascii-downcase next)))))
+         (scan-lines ys file lo hi t))
+        ((or (s/starts-with ln (cat file ":")) (s/contains ln "error:") (s/contains ln "error(")
+             (s/contains ln ": error") (s/contains ln ": info:")) nil)
+        (t (scan-lines ys file lo hi hit))))))
+
+;; Strict Phase-1 runtime kill classifier: rc == 1, LDAP error marker, and zero veto markers across stdout/stderr.
+(def- runtime-killed? ((rc i64) (out str) (err str)) -> bool
+  (let ((d (cat out "\n" err)))
+    (and (= rc 1) (s/contains d "LispError: LDAP") (clean? (bytes-ascii-downcase d) (vetoes)))))
+
+;; Strict rc==1, single-channel, veto-free, in-span direct proof kill classifier.
+(def- killed? ((rc i64) (out str) (err str) (file str) (lo i64) (hi i64)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (or (= (len err) 0) (= (len out) 0))
+       (let ((d (if (= (len out) 0) err out)))
+         (and (clean? (bytes-ascii-downcase d) (vetoes))
+              (scan-lines (s/split-lines d) file lo hi nil)))))
+
+;; Validate counterexample axiom report: rc == 0, veto-free, and strictly allowlisted standard axioms only.
+(def- cex-ok? ((rc i64) (out str) (err str)) -> bool
+  (let ((d (cat out "\n" err)))
+    (and (= rc 0) (clean? (bytes-ascii-downcase d) (vetoes))
+         (vm/check-refute-axioms-ok? d (list "LdapCheckedProof.ldap_mutant_counterexample")))))
+
+;; Verify every veto marker blocks both Lean and Phase-1 runtime kills across stdout/stderr.
+(def- poison-controls ((ms (list str)) (hit str) (rt-hit str)) -> bool
+  (if (null ms) t
+    (let ((x (car ms)))
+      (and (not (killed? 1 hit x "P.lean" 7 8)) (not (killed? 1 x hit "P.lean" 7 8))
+           (not (killed? 1 (cat hit "\n" x) "" "P.lean" 7 8))
+           (not (killed? 1 "" (cat x "\n" hit) "P.lean" 7 8))
+           (not (runtime-killed? 1 rt-hit x)) (not (runtime-killed? 1 x rt-hit))
+           (not (runtime-killed? 1 (cat rt-hit "\n" x) ""))
+           (not (runtime-killed? 1 "" (cat x "\n" rt-hit)))
+           (poison-controls (cdr ms) hit rt-hit)))))
+
+;; Mixed-case and uppercase crash/resource markers as printed by Lean / OS.
+(def- mixed-markers () -> (list str)
+  (list "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "SIGKILL" "SIGTERM" "SIGILL"
+        "Core dumped" "Stack exhausted" "Unknown option"
+        "TiMeOuT" "HEARTBEAT" "maxHeartbeats" "maxRecDepth" "sorryAx"
+        "INTERNAL PANIC: x" "LLVM ERROR: out of memory" "PANIC at Lean.f"
+        "Segmentation fault" "Bus error" "Killed" "Resource temporarily unavailable" "Warning: x"))
+
+;; Compiled positive and negative self-controls (always run before any mutant).
+(def- controls () -> bool
+  (let ((hit "P.lean:7:0: error: unsolved goals")
+        (named "P.lean:8:10: error(lean.typeMismatch): Type mismatch")
+        (rt-hit "LispError: LDAP BER lengths")
+        (cex-none "'LdapCheckedProof.ldap_mutant_counterexample' does not depend on any axioms")
+        (cex-std "'LdapCheckedProof.ldap_mutant_counterexample' depends on axioms: [propext, Classical.choice, Quot.sound]"))
+    (and (= (length (vetoes)) 62)
+         (killed? 1 hit "" "P.lean" 7 8) (killed? 1 "" named "P.lean" 7 8)
+         (not (killed? 0 hit "" "P.lean" 7 8)) (not (killed? 2 "" hit "P.lean" 7 8))
+         (not (killed? 124 hit "" "P.lean" 7 8)) (not (killed? 137 named "" "P.lean" 7 8))
+         (not (killed? 139 hit "" "P.lean" 7 8)) (not (killed? 1 named "" "P.lean" 7 7))
+         (not (killed? 1 named "" "X.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: warning: text: error: Type mismatch" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: info: text: error: unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:: error: unsolved goals" "" "P.lean" 7 8))
+         (not (killed? 1 "P.lean:7:2: error:\nX.lean:7:0: error(lean.X): unsolved goals" "" "P.lean" 7 8))
+         (runtime-killed? 1 rt-hit "") (runtime-killed? 1 "" rt-hit)
+         (not (runtime-killed? 0 rt-hit "")) (not (runtime-killed? 2 "" rt-hit))
+         (not (runtime-killed? 124 rt-hit "")) (not (runtime-killed? 137 "" rt-hit))
+         (not (runtime-killed? 139 rt-hit "")) (not (runtime-killed? 1 "other failure" ""))
+         (not (runtime-killed? 1 (cat rt-hit "\nout of memory") ""))
+         (not (runtime-killed? 1 "" (cat rt-hit "\nSIGTERM")))
+         (not (runtime-killed? 1 rt-hit "SIGILL"))
+         (not (runtime-killed? 1 "core dumped" rt-hit))
+         (not (runtime-killed? 1 "" (cat "stack exhausted\n" rt-hit)))
+         (cex-ok? 0 cex-none "") (cex-ok? 0 cex-std "")
+         (not (cex-ok? 1 cex-none ""))
+         (not (cex-ok? 0 "'LdapCheckedProof.ldap_mutant_counterexample' depends on axioms: [customAx]" ""))
+         (not (cex-ok? 0 "'LdapCheckedProof.ldap_mutant_counterexample' depends on axioms: [propext, Lean.ofReduceBool]" ""))
+         (not (cex-ok? 0 "'LdapCheckedProof.ldap_mutant_counterexample' depends on axioms: [Lean.trustCompiler]" ""))
+         (not (cex-ok? 0 "'LdapCheckedProof.ldap_mutant_counterexample' depends on axioms: [propext, sorryAx]" ""))
+         (not (cex-ok? 0 "'LdapCheckedProof.other' does not depend on any axioms" ""))
+         (poison-controls (vetoes) hit rt-hit) (poison-controls (mixed-markers) hit rt-hit))))
+
+;; Minimal extraction cone for fast independent theorems; full manifest for encoder proofs.
+(def- cone ((thm str) (all str)) -> str
+  (let ((root (cond ((equal thm "preflight_exact") "ldap_checked/preflight")
+                    ((equal thm "len_size_exact") "ldap_checked/ldap-len-size")
+                    ((equal thm "len_val_exact") "ldap_checked/len-val")
+                    ((or (equal thm "len_indefinite_reserved_reject") (equal thm "len_4b_msb_reject")
+                         (equal thm "len_short_exact")) "ldap_checked/ldap-read-len")
+                    ((equal thm "len_wire_and_strict") "ldap_checked/ldap-validate,ldap_checked/ldap-read-len")
+                    ((equal thm "int_size_exact") "ldap_checked/ldap-int-size")
+                    ((or (equal thm "int_negative_reject") (equal thm "int_nonminimal_zero_reject"))
+                     "ldap_checked/read-uint31")
+                    ((equal thm "int_wire_boundaries") "ldap_checked/ldap-read-int")
+                    ((equal thm "result_code_table") "ldap_checked/ldap-result-code-valid?")
+                    ((equal thm "oid_rules") "ldap_checked/ldap-oid-valid?")
+                    ((equal thm "bool_canonical") "ldap_checked/scan-bool")
+                    ((equal thm "control_default_false_omitted") "ldap_checked/ldap-encode-control")
+                    ((equal thm "encode_len_int_roundtrip")
+                     "ldap_checked/ldap-encode-len,ldap_checked/ldap-encode-int,ldap_checked/ldap-read-int,ldap_checked/ldap-encode-tlv")
+                    ((or (equal thm "filter_choice_variants") (equal thm "filter_depth_bound")
+                         (equal thm "filter_depth_concrete")) "ldap_checked/filter-seq")
+                    ((or (equal thm "invalid_policy_rejects") (equal thm "undersized_meta_rejects")
+                         (equal thm "inner_strict_len_propagation")
+                         (equal thm "dn_nul_policy") (equal thm "bind_request_rules")
+                         (equal thm "bind_response_and_result") (equal thm "unbind_delete_abandon_ext")
+                         (equal thm "search_request_fields") (equal thm "controls_rules")
+                         (equal thm "pipeline_atomic_rollback")) "ldap_checked/ldap-validate")
+                    (t ""))))
+    (if (= (len root) 0) all root)))
+
+;; True iff `thm` uses Section-5 private helper theorems (`ite_empty_sound`, `copy_slice_*`, etc.).
+(def- needs-sec5? ((thm str)) -> bool
+  (or (equal thm "wrap_msg_sound") (equal thm "wrap_controls_sound")
+      (equal thm "wrap_controls_preserves_and_appends") (equal thm "search_filter_no_smuggle")
+      (equal thm "encoders_sound") (equal thm "encoder_reject_ranges")))
+
+;; True iff `thm` uses `private def valMsg` / `valPipe`.
+(def- needs-valdefs? ((thm str)) -> bool
+  (or (needs-sec5? thm) (equal thm "len_wire_and_strict") (equal thm "inner_strict_len_propagation")
+      (equal thm "msgid_zero_rules")
+      (equal thm "dn_nul_policy") (equal thm "bind_request_rules") (equal thm "bind_response_and_result")
+      (equal thm "unbind_delete_abandon_ext") (equal thm "search_request_fields")
+      (equal thm "controls_rules") (equal thm "pipeline_atomic_rollback") (equal thm "encoder_wire_images")))
+
+;; First top-level `:` outside parentheses/brackets/braces in a theorem header.
+(def- find-colon ((text str) (i i64) (depth i64)) -> i64
+  (if (>= i (len text)) -1
+    (let ((c (byte text i)))
+      (cond ((or (= c 40) (= c 91) (= c 123)) (find-colon text (+ i 1) (+ depth 1)))
+            ((or (= c 41) (= c 93) (= c 125)) (find-colon text (+ i 1) (- depth 1)))
+            ((and (= c 58) (= depth 0)) i) (t (find-colon text (+ i 1) depth))))))
+
+;; Build an independent `Counterexample.lean` proving `Not(verbatim theorem)` with `#print axioms`.
+(def- build-counterexample ((proof-slice str) (thm str) (script str)) -> str
+  (let* ((decl (cat "\ntheorem " thm " ")) (i (string-find proof-slice decl 0))
+         (b (+ i (len decl))) (c (if (< i 0) -1 (find-colon proof-slice b 0)))
+         (e (if (< c 0) -1 (string-find proof-slice " := by" c)))
+         (binders (if (> c b) (s/trim (sub proof-slice b c)) ""))
+         (body (if (> e c) (sub proof-slice (+ c 1) e) ""))
+         (ref (if (= (len script) 0) "decide +kernel" script))
+         (stmt (if (= (len binders) 0) body (cat "forall " binders ", " body))))
+    (cat (sub proof-slice 0 (+ i 1))
+         "set_option linter.unusedVariables false in\ntheorem ldap_mutant_counterexample : Not (" stmt ") := by\n  " ref "\n"
+         "end LdapCheckedProof\n#print axioms LdapCheckedProof.ldap_mutant_counterexample\n")))
+
+;; Slice `LdapCheckedProof.lean` preserving exact line numbers of the pinned theorem plus needed helpers.
+(def- slice-proof ((xs (list str)) (i i64) (lo i64) (hi i64) (head bool) (need-defs bool)
+                   (need-sec5 bool) (need-wrap bool) (keep-priv bool) (acc (list str))) -> str
+  (if (or (null xs) (> i hi))
+    (cat (string-join (reverse acc) "\n") "\nend LdapCheckedProof\n")
+    (let* ((ln (car xs)) (pub (s/starts-with ln "theorem "))
+           (is-pdef (s/starts-with ln "private def ")) (is-pthm (s/starts-with ln "private theorem "))
+           (is-priv (or is-pdef is-pthm))
+           (pre (and head (not pub) (not is-priv)))
+           (is-ls (and need-sec5 (s/starts-with ln "theorem len_size_exact ")))
+           (is-wrap (and need-wrap (s/starts-with ln "theorem wrap_msg_sound ")))
+           (start-keep (or (and need-defs is-pdef) (and need-sec5 is-pthm) is-ls is-wrap))
+           (keep-now (or start-keep (and keep-priv (not pub) (not is-priv) (not (s/starts-with ln "end ")))))
+           (line (if (or pre keep-now (>= i lo)) ln "")))
+      (slice-proof (cdr xs) (+ i 1) lo hi pre need-defs need-sec5 need-wrap
+                   (cond (start-keep t) ((or pub is-priv) nil) (t keep-priv)) (cons line acc)))))
+
+;; Immutable mutation suite execution context.
+(struct Context (dir str) (lean str) (jobs i64) (roots str) (src str) (proof (list str))
+                (spans (map str (pair i64 i64))))
+
+;; Lookup pinned theorem line span `[lo, hi]`.
+(def- span ((ctx Context) (name str)) -> (pair i64 i64)
+  (let ((sp (get (Context-spans ctx) name))) (if (null sp) (cons -1 -1) sp)))
+
+;; Verify 100% of all 38 public theorems are pinned by at least one mutant AND `#print axioms`-audited.
+(def- covered? ((xs (list str)) (targets (map str bool)) (body str) (n i64)) -> bool
+  (cond ((null xs) (and (= n 38) (= (length (map-keys targets)) n)))
+        ((s/starts-with (car xs) "theorem ")
+         (let ((nm (nth 1 (s/split-str (car xs) " "))))
+           (and (has targets nm) (s/contains body (cat "#print axioms LdapCheckedProof." nm "\n"))
+                (covered? (cdr xs) targets body (+ n 1)))))
+        (t (covered? (cdr xs) targets body n))))
+
+;; Prepare isolated per-mutant workspaces, checking unique IDs, unique edit sites, and 100% theorem coverage.
+(def- prepare ((ctx Context) (ms (list (list str))) (ids (map str bool)) (sites (map str bool))
+               (targets (map str bool)) (sources (map str bool))) -> bool (!io !fs !try)
+  (if (null ms) (covered? (Context-proof ctx) targets (cat (string-join (Context-proof ctx) "\n") "\n") 0)
+    (let* ((m (car ms)) (id (car m)) (thm (nth 1 m)) (old (nth 2 m)) (new (nth 3 m)) (ref (nth 4 m))
+           (sp (span ctx thm)) (dir (sh/path-join (Context-dir ctx) id)) (lib (sh/path-join dir "lib"))
+           (need-defs (needs-valdefs? thm))
+           (need-sec5 (needs-sec5? thm))
+           (need-wrap (equal thm "encoders_sound"))
+           (pslice (slice-proof (Context-proof ctx) 1 (car sp) (cdr sp) t need-defs need-sec5 need-wrap nil nil))
+           (cex (build-counterexample pslice thm ref)))
+      (bind ((ok bool) (src str)) (vm/replace-unique (Context-src ctx) old new)
+        (if (and ok (not (equal old new)) (> (car sp) 0) (not (has ids id)) (not (has sites old))
+                 (not (has sources src)) (sh/mkdir-p lib)
+                 (sh/write-atomic (sh/path-join lib "ldap_checked.aln") src 420)
+                 (sh/write-atomic (sh/path-join dir "LdapCheckedProof.lean") pslice 420)
+                 (sh/write-atomic (sh/path-join dir "Counterexample.lean") cex 420))
+          (prepare ctx (cdr ms) (put ids id t) (put sites old t) (put targets thm t) (put sources src t))
+          (progn (print-err (cat "[FAIL] catalog/workspace: " id " -> " thm)) nil))))))
+
+;; Compile one baseline `.olean` or proof positive control with `-DwarningAsError=true`.
+(def- compile-control ((ctx Context) (name str) (path str) (base bool)) -> bool (!io !exec)
+  (let* ((dir (Context-dir ctx)) (dst (if base (sh/path-join dir "base") dir))
+         (r (sh/exec-cmd (list "/usr/bin/env" "LEAN_NUM_THREADS=1" (cat "LEAN_PATH=" dst ":" dir)
+                               (Context-lean ctx) "-j1" "-DwarningAsError=true"
+                               "-o" (cat dst "/" name ".olean") (cat path name ".lean")) ""))
+         (diag (cat (at r 1) (at r 2))))
+    (if (and (= (at r 0) 0) (clean? (bytes-ascii-downcase diag) (vetoes)))
+      (progn (print (cat "[PASS] " name " positive control")) t)
+      (progn (print-err (cat "[FAIL] " name " " diag)) nil))))
+
+;; Run unmutated runtime & Lean 4.36.0 positive controls before testing any mutant.
+(def- baseline ((ctx Context)) -> bool (!io !fs !exec)
+  (let* ((dir (Context-dir ctx)) (lean (Context-lean ctx)) (ver (sh/exec-cmd (list lean "--version") ""))
+         (r (sh/exec-cmd (list "timeout" "-k" "5" "60" "build/alien" "--lib-dir" "lib" "-O1"
+                               "--strict-types" "--caps" "none" "--file"
+                               "tests/stdlib/checked/ldap_checked_test.aln" "--run" "main") "")))
+    (and (= (at ver 0) 0) (vm/exact-lean-version? (at ver 1) "4.36.0")
+         (= (at r 0) 0) (s/contains (at r 1) "LDAP_CHECKED_OK ALL_TESTS_PASSED")
+         (sh/mkdir-p (sh/path-join dir "base"))
+         (compile-control ctx "AlienPrelude" "bench/verify/" nil)
+         (compile-control ctx "AlienTypedPrelude" "bench/verify/" nil)
+         (compile-control ctx "LdapCheckedExtracted" "bench/verify/ldap_checked/" t)
+         (compile-control ctx "LdapCheckedProof" "bench/verify/ldap_checked/" t))))
+
+;; Build barriered phase commands (0: build test, 1: run test w/ timeout -k 5, 2: expand, 3: extract, 4: olean, 5: proof kill, 6: Not(thm)).
+(def- jobs-for ((ctx Context) (phase i64) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((m (car ms)) (id (car m)) (dir (sh/path-join (Context-dir ctx) id))
+           (lib (cat dir "/lib")) (bin (cat dir "/run")) (expanded (cat dir "/expanded.aln"))
+           (ext (cat dir "/LdapCheckedExtracted")) (lean (Context-lean ctx))
+           (env (list (cons "LEAN_PATH" (cat dir ":" (Context-dir ctx))) (cons "LEAN_NUM_THREADS" "1")))
+           (args (case phase
+                   (0 (list "build/alien" "--lib-dir" lib "--file" "tests/stdlib/checked/ldap_checked_test.aln"
+                            "-O1" "--caps" "none" "--strict-types" "--bin" bin))
+                   (1 (list "timeout" "-k" "5" "30" bin "--call" "main"))
+                   (2 (list "build/alien" "--expand-macros" "--file" (cat lib "/ldap_checked.aln") "--lib-dir" lib "--out" expanded))
+                   (3 (list "build/alien-lean" "--file" expanded "--module" "LdapCheckedExtracted" "--typed" "--import-prelude"
+                            "--roots" (cone (nth 1 m) (Context-roots ctx)) "--out" (cat ext ".lean")))
+                   (4 (list lean "-j1" "-R" dir "-DwarningAsError=true" "-o" (cat ext ".olean") (cat ext ".lean")))
+                   (5 (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/LdapCheckedProof.lean")))
+                   (else (list lean "-j1" "-R" dir "-DwarningAsError=true" (cat dir "/Counterexample.lean"))))))
+      (cons (vec id args env nil 180) (jobs-for ctx phase (cdr ms))))))
+
+;; Verify per-phase results with strict identity and diagnostic isolation.
+(def- check-results ((ctx Context) (phase i64) (ms (list (list str)))
+                     (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null rs) (null ms)) (and (null ms) (null rs))
+    (let* ((r (car rs)) (m (car ms)) (id (car m)) (thm (nth 1 m)) (sp (span ctx thm))
+           (file (cat (Context-dir ctx) "/" id "/LdapCheckedProof.lean"))
+           (rc (at r 1)) (out (at r 2)) (err (at r 3))
+           (ok (and (equal (at r 0) id)
+                    (cond ((= phase 1) (runtime-killed? rc out err))
+                          ((= phase 5) (killed? rc out err file (car sp) (cdr sp)))
+                          ((= phase 6) (cex-ok? rc out err))
+                          (t (= rc 0)))))
+           (_log (cond ((not ok) (print-err (cat "[FAIL] " id " phase=" (str phase) " rc=" (str rc)
+                                                 " target=" thm "\n" out "\n" err)))
+                       ((= phase 6) (print (cat "[PASS] " id " KILLED rc=1 + Not(" thm ")")))
+                       (t nil))))
+      (and (check-results ctx phase (cdr ms) (cdr rs)) ok))))
+
+;; Run all 7 barriered phases (0..6) on one batch.
+(def- phases ((ctx Context) (ms (list (list str))) (phase i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (or (> phase 6)
+      (let ((rs (sh/run-parallel (Context-jobs ctx) (jobs-for ctx phase ms))))
+        (and (check-results ctx phase ms rs) (phases ctx ms (+ phase 1))))))
+
+;; Release per-mutant scratch directories immediately after each batch completes.
+(def- release-batch ((dir str) (ms (list (list str)))) -> bool (!fs-ro !exec)
+  (or (null ms) (and (sh/rm-rf (sh/path-join dir (car (car ms)))) (release-batch dir (cdr ms)))))
+
+;; Process bounded batches of 4 mutants (strictly serialized when jobs=1).
+(def- batches ((ctx Context) (ms (list (list str))) (chunk (list (list str))) (n i64) (done i64))
+    -> bool (!io !fs-ro !exec !try !actors)
+  (cond ((and (= n 0) (null ms)) (= done 133))
+        ((or (= n 4) (null ms))
+         (let* ((_msg (print (cat "[BATCH] " (str done) "/133 complete; next " (str n))))
+                (ok (phases ctx (reverse chunk) 0)))
+           (and ok (release-batch (Context-dir ctx) chunk) (batches ctx ms nil 0 (+ done n)))))
+        (t (batches ctx (cdr ms) (cons (car ms) chunk) (+ n 1) done))))
+
+;; Top-level mutation suite runner.
+(def- suite ((dir str) (lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((path "bench/verify/ldap_checked/")
+         (proof (s/split-lines (sh/read-file-or (cat path "LdapCheckedProof.lean") "")))
+         (roots (vm/find-manifest-roots (s/split-lines (sh/read-file-or (cat path "ldap_roots.txt") "")) "LdapCheckedExtracted"))
+         (src-path (mp/locate "." "lib/ldap_checked.aln"))
+         (ctx (make-Context dir lean jobs roots (sh/read-file-or src-path "") proof (vm/index-thm-spans proof)))
+         (ms (catalog)))
+    (cond ((not (and (= (length ms) 133) (> (len roots) 0)
+                     (prepare ctx ms (make-map) (make-map) (make-map) (make-map))))
+           (progn (print-err "[FAIL] LDAP mutation catalog or 38/38 theorem coverage") 1))
+          ((not (baseline ctx)) (progn (print-err "[FAIL] LDAP positive control") 1))
+          ((not (batches ctx ms nil 0 0)) 1)
+          (t (progn (print "[PASS] LDAP: 133/133 runtime failures, direct rc=1 kills, and Not(theorem) refutations; 38/38 public theorems") 0)))))
+
+;; Entry point: always run compiled classifier self-controls first; cap jobs to 1..2 (default 1).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean (if (and (pairp args) (equal (car args) "--lean")) (cadr args) "lean"))
+         (jobs (if (and (>= (length args) 4) (equal (nth 2 args) "--jobs") (equal (nth 3 args) "2")) 2 1)))
+    (if (not (controls))
+      (progn (print-err "[FAIL] LDAP classifier self-controls") 1)
+      (progn (print "[PASS] LDAP classifier self-controls (62 vetoes + axiom allowlist + positive/negative controls)")
+             (sh/with-temp-dir "ldap-mutants" (lambda ((d str)) (suite d lean jobs)))))))
