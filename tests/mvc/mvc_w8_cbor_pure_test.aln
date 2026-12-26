@@ -337,6 +337,21 @@
       (match (cb/cbor-sub-decode indef-map 128) ((res/Err _) t) (_ nil)))
     (chk "cbor_checked rejects invalid UTF-8 text"
       (match (cb/cbor-sub-decode bad-utf8 128) ((res/Err _) t) (_ nil)))
+    ;; Wave 16 hostile-input regressions: duplicate-key bypass in int/text-keys-p & truncated map lower bound
+    (let* ((int-kvs (list (cons (cb/CbInt 1) (cb/CbInt 0)) (cons (cb/CbInt 99) (cb/CbInt 0))))
+           (txt-kvs (list (cons (cb/CbText "a") (cb/CbInt 0)) (cons (cb/CbText "evil") (cb/CbInt 0))))
+           (trunc-map (bs (list 162 1 2 3))))
+      (chk "cbor-sub-int-keys-p accepts exact distinct keys"
+        (cb/cbor-sub-int-keys-p int-kvs (list 99 1)))
+      (chk "cbor-sub-int-keys-p rejects duplicate ks hiding extra key"
+        (not (cb/cbor-sub-int-keys-p int-kvs (list 1 1))))
+      (chk "cbor-sub-text-keys-p accepts exact distinct keys"
+        (cb/cbor-sub-text-keys-p txt-kvs (list "evil" "a")))
+      (chk "cbor-sub-text-keys-p rejects duplicate ks hiding extra key"
+        (not (cb/cbor-sub-text-keys-p txt-kvs (list "a" "a"))))
+      (chk "truncated map (< 2*v bytes) rejected with exact error by decode and prefix"
+        (and (equal (cb/cbor-sub-decode trunc-map 128) (res/Err "cbor-sub: rejected by checked CBOR validator"))
+             (equal (cb/cbor-sub-decode-prefix trunc-map 0 128) (res/Err "cbor-sub: rejected by checked CBOR validator")))))
     t))
 
 ;; Run every section; 42 on success.

@@ -181,11 +181,12 @@
           (t (res/Err "cbor-sub: text is not valid UTF-8"))))))
 
   ;; Decode a container (major 4 or 5) of v entries whose body starts at p, one level below depth.
+  ;; The v (array) / 2*v (map) byte check is an early-exit lower bound (>= 1 byte per item, 2 items per map pair).
   (def- container-at ((s str) (major i64) (v i64) (p i64) (end i64) (depth i64) (items i64)) -> (res/Result CborStep str)
     (cond
       ((fx>= depth (CBOR-SUB-MAX-DEPTH)) (res/Err "cbor-sub: nesting deeper than 4"))
       ((fx> v (CBOR-SUB-MAX-ITEMS)) (res/Err "cbor-sub: more than 64 items in a container"))
-      ((fx> v (fx- end p)) (res/Err "cbor-sub: container count beyond input"))
+      ((fx> (if (fx= major 5) (fx* v 2) v) (fx- end p)) (res/Err "cbor-sub: container count beyond input"))
       ((fx= major 4) (arr-loop s p end (fx+ depth 1) items v nil))
       (t (map-loop s p end (fx+ depth 1) items v nil))))
 
@@ -260,6 +261,7 @@
 
   ;; Zero-alloc pre-scan returning exact (item-end, total-items) for one subset CBOR item at s[off..end),
   ;; or (-1, 0) if malformed/over-budget, so cbor-sub-decode-prefix copies ONLY the item bytes (never suffix).
+  ;; The v (array) / 2*v (map) remaining-bytes check is an early-exit lower bound (>= 1 byte per child item).
   (def- scan-item-end ((s str) (off i64) (end i64) (depth i64) (items i64)) -> (values i64 i64)
     (cond
       ((or (fx>= off end) (fx>= items (CBOR-SUB-MAX-DOC-ITEMS))) (values -1 0))
@@ -274,7 +276,8 @@
                 ((fx< p 0) (values -1 0))
                 ((fx<= major 1) (if (fx> v (CBOR-SUB-INT-MAX)) (values -1 0) (values p it)))
                 ((fx<= major 3) (if (fx> v (fx- end p)) (values -1 0) (values (fx+ p v) it)))
-                ((or (fx>= depth (CBOR-SUB-MAX-DEPTH)) (fx> v (CBOR-SUB-MAX-ITEMS)) (fx> v (fx- end p)))
+                ((or (fx>= depth (CBOR-SUB-MAX-DEPTH)) (fx> v (CBOR-SUB-MAX-ITEMS))
+                     (fx> (if (fx= major 5) (fx* v 2) v) (fx- end p)))
                  (values -1 0))
                 (t (scan-items-loop s p end (fx+ depth 1) it (if (fx= major 4) v (fx* v 2))))))))))))
 
@@ -338,17 +341,31 @@
   (def cbor-sub-text-of ((v (? CborV))) -> (? str)
     (if (null v) nil (match v ((CbText s) s) (_ nil))))
 
-  ;; True iff kvs has exactly the integer keys ks (any order, no other key).
+  ;; True iff every integer in ks is distinct (O(|ks|) via HAMT).
+  (def- unique-ints-p ((ks (list i64)) (seen (map i64 bool))) -> bool
+    (cond
+      ((null ks) t)
+      ((has seen (car ks)) nil)
+      (t (unique-ints-p (cdr ks) (put seen (car ks) t)))))
+
+  ;; True iff every text string in ks is distinct (O(|ks|) via HAMT).
+  (def- unique-strs-p ((ks (list str)) (seen (map str bool))) -> bool
+    (cond
+      ((null ks) t)
+      ((has seen (car ks)) nil)
+      (t (unique-strs-p (cdr ks) (put seen (car ks) t)))))
+
+  ;; True iff kvs has exactly the distinct integer keys ks (any order, no duplicates or extra keys).
   (def cbor-sub-int-keys-p ((kvs (list (pair CborV CborV))) (ks (list i64))) -> bool
-    (and (fx= (len kvs) (len ks)) (int-keys-loop kvs ks)))
+    (and (fx= (len kvs) (len ks)) (unique-ints-p ks (map)) (int-keys-loop kvs ks)))
 
   ;; True iff every key of ks is present in kvs.
   (def- int-keys-loop ((kvs (list (pair CborV CborV))) (ks (list i64))) -> bool
     (or (null ks) (and (not (null (cbor-sub-get-int kvs (car ks)))) (int-keys-loop kvs (cdr ks)))))
 
-  ;; True iff kvs has exactly the text keys ks (any order, no other key).
+  ;; True iff kvs has exactly the distinct text keys ks (any order, no duplicates or extra keys).
   (def cbor-sub-text-keys-p ((kvs (list (pair CborV CborV))) (ks (list str))) -> bool
-    (and (fx= (len kvs) (len ks)) (text-keys-loop kvs ks)))
+    (and (fx= (len kvs) (len ks)) (unique-strs-p ks (map)) (text-keys-loop kvs ks)))
 
   ;; True iff every key of ks is present in kvs.
   (def- text-keys-loop ((kvs (list (pair CborV CborV))) (ks (list str))) -> bool
